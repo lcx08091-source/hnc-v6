@@ -39,6 +39,8 @@ import (
 	"unicode/utf8"
 
 	"hnc.io/dpid/procfind"
+
+	"hnc.io/dpid/safeexec"
 )
 
 // ── 参数校验正则 ───────────────────────────────────────────────
@@ -1048,9 +1050,7 @@ func runDebugBundleIsolated(hncDir string) actionResp {
 
 // hardenCmd 给 exec.Cmd 统一挂上进程组隔离(Setpgid + Cancel 向 -pid 发 SIGKILL)与 WaitDelay(见 execWaitDelay)。
 func hardenCmd(cmd *exec.Cmd) *exec.Cmd {
-	hardenCmdSysProc(cmd)
-	cmd.WaitDelay = execWaitDelay
-	return cmd
+	return safeexec.Harden(cmd, execWaitDelay)
 }
 
 // runExe execs a binary helper directly from <hncDir>/bin/<name>.
@@ -1360,7 +1360,7 @@ func runBinDetached(hncDir, script string, args ...string) error {
 		}()
 		timer := time.AfterFunc(maxLife, func() {
 			log.Printf("runBinDetached: script=%s exceeded max lifetime %s, killing process group", script, maxLife)
-			killCmdProcessGroup(cmd)
+			_ = safeexec.KillGroup(cmd)
 		})
 		defer timer.Stop()
 		_ = cmd.Wait()

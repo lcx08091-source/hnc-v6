@@ -317,8 +317,7 @@ func (h *HistorySampler) pathFor(t time.Time) string {
 //     保留窗口边界的文件会被提前 8 小时误删。改为按 YYYYMMDD 日期字符串
 //     比较(字典序即时间序), 且 cutoff 取本地/UTC 两个基的较小者, 混合命名
 //     基(history 用 UTC、self_attrib 用本地)都只晚删不早删。
-func trimDailyFiles(dir, prefix string, retainDays int) {
-	now := time.Now()
+func trimDailyFiles(dir, prefix string, retainDays int, now time.Time) {
 	cutoffLocal := now.AddDate(0, 0, -retainDays).Format("20060102")
 	cutoffUTC := now.UTC().AddDate(0, 0, -retainDays).Format("20060102")
 	cutoff := cutoffLocal
@@ -359,7 +358,7 @@ func isDigits(s string) bool {
 // trimOldFiles deletes JSONL files older than HistoryRetainDays. Thin wrapper
 // over trimDailyFiles with the history sampler's UTC naming base.
 func (h *HistorySampler) trimOldFiles(now time.Time) {
-	trimDailyFiles(HistoryDir, HistoryFilePrefix, HistoryRetainDays)
+	trimDailyFiles(HistoryDir, HistoryFilePrefix, HistoryRetainDays, now)
 }
 
 var histMacRe = regexp.MustCompile(`^([0-9a-f]{2}:){5}[0-9a-f]{2}$`)

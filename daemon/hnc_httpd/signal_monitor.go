@@ -25,13 +25,11 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -1461,16 +1459,6 @@ func dumpTelephonyRegistryHeadCtx(parentCtx context.Context, timeout time.Durati
 	defer cancel()
 	cmd := hardenCmd(exec.CommandContext(ctx, binPath, "telephony.registry"))
 	cmd.Env = hubAppendAndroidEnv("PATH=/system/bin:/system/xbin:/vendor/bin")
-	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Cancel = func() error {
-			if cmd.Process != nil && cmd.Process.Pid > 0 {
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				return cmd.Process.Kill()
-			}
-			return nil
-		}
-	}
 	cmd.WaitDelay = 400 * time.Millisecond
 
 	stdout, err := cmd.StdoutPipe()

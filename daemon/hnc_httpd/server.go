@@ -19,6 +19,11 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"hnc_httpd/internal/loops"
+	"hnc_httpd/internal/webasset"
+
+	"hnc.io/dpid/runfs"
 )
 
 // rateSample — RateLoop 私有的"上一帧"快照: 字节计数器变化时才前移, ts 记录
@@ -65,7 +70,9 @@ type server struct {
 	// version; external writers (hotspotd/watchdog) never shared this lock
 	// anyway, so the old RLock never provided real read consistency — it only
 	// let one slow action (up to 60s: cleanup.sh) freeze every read endpoint.
-	actionMu sync.Mutex
+	actionMu        sync.Mutex
+	backgroundLoops loops.Supervisor
+	staticAssets    webasset.Cache
 	// 速率差分. 由单一后台 RateLoop 每 2s 更新, /api/devices 与 /api/live 都只读
 	// s.rates → hero 与卡片永远同源一致. 取代旧的"每个请求各自差分并覆盖 lastSamples"
 	// (两端点抢同一 map → dt 乱 → 速率发飘/掉零/hero 与卡片对不上).
@@ -258,29 +265,6 @@ func (s *server) handler() http.Handler {
 
 // ═══ 静态资源 ═══════════════════════════════════════════════════
 
-// rc2 修 G8: serveIndex loopback 路径每请求 os.ReadFile 222KB, 前端 2.5s 轮询压榨 I/O.
-// 模块路径下的 index.html 在 httpd 生命周期内不变(reinstall 会重启 httpd), 启动后
-// 第一次读缓存即可. atomic.Value 避免多 goroutine 首读竞态, sync.Once 确保只读一次.
-var (
-	indexDiskOnce  sync.Once
-	indexDiskBytes []byte
-)
-
-func loadIndexDiskOnce() []byte {
-	indexDiskOnce.Do(func() {
-		for _, diskPath := range []string{
-			"/data/adb/modules/hotspot_net_ctl/webroot/index.html",
-			"/data/adb/modules/hotspot_network_control/webroot/index.html",
-		} {
-			if data, err := os.ReadFile(diskPath); err == nil && len(data) > 0 {
-				indexDiskBytes = data
-				return
-			}
-		}
-	})
-	return indexDiskBytes
-}
-
 const defaultWebrootDiskDir = "/data/adb/modules/hotspot_network_control/webroot/"
 
 func (s *server) resolveWebrootPath(name string) string {
@@ -310,51 +294,42 @@ func (s *server) serveIndex(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if p := s.resolveWebrootPath("index.html"); p != webrootDiskDir+"index.html" {
-		if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
-			_, _ = w.Write(data)
-			return
-		}
-	}
-	if data := loadIndexDiskOnce(); data != nil {
-		_, _ = w.Write(data)
+	index, err := s.readWebAsset("index.html")
+	if err == nil {
+		index = s.staticAssets.Index(index, webuiVersionedAssets, "js/vector_v6.js", s.readWebAsset)
+		index.Serve(w, r, "index.html", "text/html; charset=utf-8", "private, no-cache")
 		return
 	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusServiceUnavailable)
 	_, _ = w.Write([]byte("<!doctype html><meta charset=utf-8><p>HNC WebUI 文件缺失(webroot/index.html),安装不完整,请重新刷入模块。</p>"))
 }
 
+func (s *server) readWebAsset(name string) (*webasset.Asset, error) {
+	return s.staticAssets.Read(s.resolveWebrootPath(name))
+}
+
 func (s *server) serveWebrootPage(name string) http.HandlerFunc {
-	ctype := "text/html; charset=utf-8"
-	asset := false
+	contentType := "text/html; charset=utf-8"
 	switch {
 	case strings.HasSuffix(name, ".js"):
-		ctype = "application/javascript; charset=utf-8"
-		asset = true
+		contentType = "application/javascript; charset=utf-8"
 	case strings.HasSuffix(name, ".css"):
-		ctype = "text/css; charset=utf-8"
-		asset = true
+		contentType = "text/css; charset=utf-8"
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", ctype)
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		diskPath := s.resolveWebrootPath(name)
-		if data, err := os.ReadFile(diskPath); err == nil && len(data) > 0 {
-			if asset {
-				w.Header().Set("Cache-Control", "no-cache")
-				var mod time.Time
-				if st, err := os.Stat(diskPath); err == nil {
-					mod = st.ModTime()
-				}
-				http.ServeContent(w, r, name, mod, bytes.NewReader(data))
-				return
-			}
-			_, _ = w.Write(data)
+		asset, err := s.readWebAsset(name)
+		if err != nil {
+			http.NotFound(w, r)
 			return
 		}
-		http.NotFound(w, r)
+		cacheControl := "no-cache"
+		if contentType != "text/html; charset=utf-8" && r.URL.Query().Get("v") == asset.Revision() {
+			cacheControl = "public, max-age=31536000, immutable"
+		}
+		asset.Serve(w, r, name, contentType, cacheControl)
 	}
 }
 
@@ -369,6 +344,8 @@ var webuiAssets = []string{
 	"js/core.js", "js/fx.js", "js/devices.js", "js/apps.js",
 	"js/stats.js", "js/settings.js", "js/sheets.js", "js/vector_v6.js", "js/main.js",
 }
+
+var webuiVersionedAssets = append([]string{"hyalite.js"}, webuiAssets...)
 
 var v6ProvidersOnce sync.Once
 
@@ -473,10 +450,12 @@ func (s *server) apiHealth(w http.ResponseWriter, r *http.Request) {
 	runtime.KeepAlive(&v6RequiredAPIMarkers)
 	runtime.KeepAlive(&dataplaneRequiredAPIMarkers)
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status":           "ok",
-		"version":          s.serverVersion(),
-		"version_code":     s.serverVersionCode(),
-		"watchdog_passive": passive,
+		"status":             "ok",
+		"version":            s.serverVersion(),
+		"version_code":       s.serverVersionCode(),
+		"watchdog_passive":   passive,
+		"loop_panics":        s.backgroundLoops.Snapshot(),
+		"run_write_rejected": runfs.Rejected(),
 		// v5.29 T3: 升级回滚信息(前端顶部横幅; 值域见 rollback.go)
 		"rollback": s.rollbackStatus(),
 		// v5.29 T4: 流量录制状态(录制结束文件消失, 前端停止轮询)

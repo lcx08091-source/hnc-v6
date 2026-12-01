@@ -42,6 +42,8 @@ import (
 	"hnc.io/dpid/devname"
 	"hnc.io/dpid/devscan"
 	"hnc.io/dpid/neigh"
+
+	"hnc.io/dpid/safeexec"
 )
 
 const (
@@ -1281,15 +1283,7 @@ func execIptablesRaw(parentCtx context.Context, nameOrPath string, args ...strin
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
-	cmd.WaitDelay = 500 * time.Millisecond
+	safeexec.Harden(cmd, 500*time.Millisecond)
 
 	runErr := cmd.Run()
 	stdout, stderr = outBuf.String(), errBuf.String()
@@ -1608,15 +1602,7 @@ func runStatsAllOverrideCmd(parentCtx context.Context, cmdStr string) (map[strin
 		cmd = exec.CommandContext(ctx, resolveM4ShellPath(), "-c", cmdStr)
 	}
 	cmd.Env = os.Environ()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
-	cmd.WaitDelay = time.Second
+	safeexec.Harden(cmd, time.Second)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
@@ -1629,15 +1615,7 @@ func runStatsAllScript(parentCtx context.Context) (map[string][2]int64, error) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, resolveM4ShellPath(), iptablesMgrPath, "stats_all")
 	cmd.Env = os.Environ()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
-	cmd.WaitDelay = time.Second
+	safeexec.Harden(cmd, time.Second)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err

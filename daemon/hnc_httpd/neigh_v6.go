@@ -397,7 +397,6 @@ func runV6SyncScript(hncDir string, full bool, macs []string) {
 		"PATH=/system/bin:/system/xbin:/vendor/bin:/usr/bin:/bin",
 	}
 	cmd.Stdout, cmd.Stderr = nil, nil // /dev/null: 脚本日志自己写 logs/v6_sync.log
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	start := time.Now()
 	err := cmd.Run()
 	rc := 0

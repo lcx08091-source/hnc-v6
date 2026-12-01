@@ -1,6 +1,8 @@
 package main
 
 import (
+	"compress/gzip"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -92,5 +94,72 @@ func TestWebUIAssetsMatchIndex(t *testing.T) {
 		if _, err := os.Stat(filepath.Join("../../webroot", a)); err != nil {
 			t.Errorf("webroot/%s missing", a)
 		}
+	}
+}
+
+func TestWebUIHTTPCompressionAndVersionedAssets(t *testing.T) {
+	dir := t.TempDir()
+	corePath := filepath.Join(dir, "webroot", "js", "core.js")
+	if err := os.MkdirAll(filepath.Dir(corePath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for path, contents := range map[string]string{
+		corePath: "test content",
+		filepath.Join(dir, "webroot", "js", "vector_v6.js"): "var vector = true;",
+		filepath.Join(dir, "webroot", "index.html"):         `<script src="js/core.js"></script><script src="js/vector_v6.js"></script>`,
+	} {
+		if err := os.WriteFile(path, []byte(contents), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := newServer(dir).handler()
+	get := func(url, encoding, etag string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, url, nil)
+		req.RemoteAddr = "127.0.0.1:1234"
+		req.Header.Set("Accept-Encoding", encoding)
+		req.Header.Set("If-None-Match", etag)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	index := get("/", "gzip", "")
+	if index.Code != 200 || index.Header().Get("Content-Encoding") != "gzip" ||
+		!strings.Contains(index.Header().Get("Vary"), "Accept-Encoding") {
+		t.Fatalf("index: %v %v", index.Code, index.Header())
+	}
+	zr, err := gzip.NewReader(index.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	html, err := io.ReadAll(zr)
+	zr.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(html), `data-hnc-src="js/vector_v6.js?v=`) ||
+		strings.Contains(string(html), `<script src="js/vector_v6.js`) {
+		t.Fatalf("vector script was not deferred: %s", html)
+	}
+	if got := get("/", "gzip", index.Header().Get("ETag")); got.Code != 304 {
+		t.Fatalf("index revalidation returned %d", got.Code)
+	}
+	match := regexp.MustCompile(`src="(js/core\.js\?v=[0-9a-f]{64})"`).FindSubmatch(html)
+	if len(match) != 2 {
+		t.Fatalf("missing content version: %s", html)
+	}
+	assetPath := "/" + string(match[1])
+	asset := get(assetPath, "br, gzip;q=0", "")
+	if asset.Code != 200 || asset.Header().Get("Content-Encoding") != "" ||
+		!strings.Contains(asset.Header().Get("Cache-Control"), "immutable") ||
+		asset.Body.String() != "test content" {
+		t.Fatalf("versioned asset: %v %v %q", asset.Code, asset.Header(), asset.Body.String())
+	}
+	if err := os.WriteFile(corePath, []byte("new source"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	updated := get(assetPath, "gzip", asset.Header().Get("ETag"))
+	if updated.Code != 200 || updated.Header().Get("Cache-Control") != "no-cache" ||
+		updated.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("stale asset revision: %v %v", updated.Code, updated.Header())
 	}
 }

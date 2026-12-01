@@ -272,7 +272,7 @@ full_restore() {
     local tc_restore_rc=$?
     if [ $tc_restore_rc -eq 12 ] || [ $tc_restore_rc -eq 11 ]; then
         echo "$(date +%s 2>/dev/null)" > "$RUN/tc_restore_pending" 2>/dev/null || true
-    else
+    elif [ "$tc_restore_rc" -eq 0 ]; then
         rm -f "$RUN/tc_restore_pending" 2>/dev/null
         rm -f "$RUN/app_limits.full_state.sig" "$RUN/app_qos.sig" 2>/dev/null
         touch "$RUN/app_limit.dirty" 2>/dev/null || true
@@ -290,6 +290,10 @@ full_restore() {
         tc_repair_record 0
     fi
     log "RESTORE complete init_rc=$tc_init_rc restore_rc=$tc_restore_rc"
+    if [ "$tc_restore_rc" -ne 0 ]; then
+        return "$tc_restore_rc"
+    fi
+    return "$tc_init_rc"
 }
 
 # do_full_init: PENDING -> ACTIVE:<iface>

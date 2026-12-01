@@ -1,8 +1,8 @@
 /* HNC WebUI · settings.js —— 设置页: VPN 检测 / 随机 MAC 合并、加密 DNS、统计健康、全部设置条目、模拟环境、外观与动效、自检报告、更新日志 */
 'use strict';
 
-var HNC_UI_VER = 'v6.1.0-rc.10';
-var HNC_UI_VC = '6009310';
+var HNC_UI_VER = 'v6.1.0-rc.11';
+var HNC_UI_VC = '6009311';
 var HNC_UI_CODE = HNC_UI_VC;
 var LG_VARIANT_FALLBACK_LABELS = { pure: '纯透无框', prism: '棱镜色散', dew: '凝脂水滴' };
 var LG_VARIANT_FALLBACK_DESCS = {
@@ -1735,6 +1735,11 @@ function dpvRateMbps(mbps) {
   return Math.max(1, Math.round(m * 1000)) + ' Kbps';
 }
 
+function dpvQueueText(queue) {
+  if (!queue || typeof queue.backlog_bytes !== 'number' || typeof queue.qlen !== 'number') return '';
+  return ' · 积压 ' + dpvBytes(queue.backlog_bytes) + ' / ' + dpvInt(queue.qlen) + ' 包';
+}
+
 function dpvObsRate(kbps) {
   var k = dpvNum(kbps, 0);
   if (k <= 0) return '';
@@ -1988,12 +1993,16 @@ function dpvNormalize(raw, leakOn) {
       down_delta_drops: dpvNum(d.down_delta_drops, 0),
       down_overlimits: dpvNum(d.down_overlimits, 0),
       down_observed_kbps: dpvNum(d.down_observed_kbps, 0),
+      down_observed_ready: d.down_observed_kbps_ready !== false,
+      down_queue: d.down_queue || null,
       up_sent_bytes: dpvNum(d.up_sent_bytes, 0),
       up_delta_bytes: dpvNum(d.up_delta_bytes, 0),
       up_drops: dpvNum(d.up_drops, 0),
       up_delta_drops: dpvNum(d.up_delta_drops, 0),
       up_overlimits: dpvNum(d.up_overlimits, 0),
       up_observed_kbps: dpvNum(d.up_observed_kbps, 0),
+      up_observed_ready: d.up_observed_kbps_ready !== false,
+      up_queue: d.up_queue || null,
       verdict: vMeta.key,
       status_label: dpvStr(d.status_label || d.status_text, vMeta.label),
       status_cls: vMeta.cls,
@@ -2473,8 +2482,8 @@ function dpvRenderDeviceItemHtml(dev, iface) {
       '</div>';
   }
 
-  var downObs = dpvObsRate(dev.down_observed_kbps);
-  var upObs = dpvObsRate(dev.up_observed_kbps);
+  var downObs = dev.down_observed_ready ? dpvObsRate(dev.down_observed_kbps) : '采样未就绪';
+  var upObs = dev.up_observed_ready ? dpvObsRate(dev.up_observed_kbps) : '采样未就绪';
 
   return (
     '<article class="dpv-dev-card">' +
@@ -2499,7 +2508,7 @@ function dpvRenderDeviceItemHtml(dev, iface) {
     '        <strong>' + dpvEsc(dpvBytes(dev.down_sent_bytes)) + '</strong>' +
     '        <span class="dpv-delta">' + dpvEsc(dpvDeltaBytes(dev.down_delta_bytes)) + '</span>' +
     '      </div>' +
-    '      <div class="dpv-counter-sub">overlimits ' + dpvInt(dev.down_overlimits) + ' · drops ' + dpvInt(dev.down_drops) + (dev.down_delta_drops > 0 ? ' (+' + dpvInt(dev.down_delta_drops) + ')' : '') + '</div>' +
+    '      <div class="dpv-counter-sub">overlimits ' + dpvInt(dev.down_overlimits) + ' · drops ' + dpvInt(dev.down_drops) + (dev.down_delta_drops > 0 ? ' (+' + dpvInt(dev.down_delta_drops) + ')' : '') + dpvEsc(dpvQueueText(dev.down_queue)) + '</div>' +
     '    </div>' +
     '    <div class="dpv-counter-box">' +
     '      <div class="dpv-counter-label">上行 HTB 队列 (ifb0 / clsact' + (upObs ? ' · ' + dpvEsc(upObs) : '') + ')</div>' +
@@ -2507,7 +2516,7 @@ function dpvRenderDeviceItemHtml(dev, iface) {
     '        <strong>' + dpvEsc(dpvBytes(dev.up_sent_bytes)) + '</strong>' +
     '        <span class="dpv-delta">' + dpvEsc(dpvDeltaBytes(dev.up_delta_bytes)) + '</span>' +
     '      </div>' +
-    '      <div class="dpv-counter-sub">overlimits ' + dpvInt(dev.up_overlimits) + ' · drops ' + dpvInt(dev.up_drops) + (dev.up_delta_drops > 0 ? ' (+' + dpvInt(dev.up_delta_drops) + ')' : '') + '</div>' +
+    '      <div class="dpv-counter-sub">overlimits ' + dpvInt(dev.up_overlimits) + ' · drops ' + dpvInt(dev.up_drops) + (dev.up_delta_drops > 0 ? ' (+' + dpvInt(dev.up_delta_drops) + ')' : '') + dpvEsc(dpvQueueText(dev.up_queue)) + '</div>' +
     '    </div>' +
     '  </div>' +
     (dev.reason ? '<div class="dpv-dev-reason">' + dpvEsc(dev.reason) + '</div>' : '') +

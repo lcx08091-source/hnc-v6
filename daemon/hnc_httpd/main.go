@@ -245,52 +245,51 @@ func main() {
 		}
 	}
 
-	// v4.0 Patch 2.b: 启动后台 goroutine
-	//   - tokens.SaveLoop: 每 30 秒把内存中 last_seen 变动 flush 到磁盘
-	//   - limiter.GCLoop:  每 5 分钟清理 rate limiter 过期 entry
-	//   - pruneLoop:      监视 $RUN/httpd_prune_request marker + 每日兜底
-	//   - writeCounter.GCLoop: 每 5 分钟清理 write rate limiter 过期 entry (Patch 3.a)
+	// Track the workers that must finish writing persistent state on shutdown.
 	stopCh := make(chan struct{})
 	var shutdownWG sync.WaitGroup
-	runTracked := func(fn func()) {
-		shutdownWG.Add(1)
+	startLoop := func(name string, run func(<-chan struct{}), tracked bool) {
+		if tracked {
+			shutdownWG.Add(1)
+		}
 		go func() {
-			defer shutdownWG.Done()
-			fn()
+			if tracked {
+				defer shutdownWG.Done()
+			}
+			srv.backgroundLoops.Run(name, stopCh, func() { run(stopCh) })
 		}()
 	}
 
-	runTracked(func() { srv.tokens.SaveLoop(stopCh) })
-	go srv.limiter.GCLoop(stopCh)
-	go srv.pruneLoop(stopCh)
-	go srv.writeCounter.GCLoop(stopCh)
-	go srv.OffloadLoop(stopCh)                      // rc3.1.26 · 30s 刷 offload_status cache, 避免 apiOffloadStatus 同步跑 check_offload.sh (含 sleep 5)
-	runTracked(func() { srv.AppUsageLoop(stopCh) }) // v5.16: 按应用真实流量统计(conntrack 字节差分)
-	go srv.CtEventLoop(stopCh)                      // v5.18: conntrack DESTROY 事件, 补短连接/连接尾巴(失败退纯轮询)
-	// v5.21: conntrack NEW 事件, 共现推断用的精确建连时间(失败退 10s 粒度)
-	go srv.CtNewEventLoop(stopCh)
-	go srv.CertProbeLoop(stopCh)                      // v5.15: 未知应用发现 · 后台取证书
-	go srv.limitCtl.Loop(stopCh)                      // 设备配额 + 分时段限速(每分钟对齐)
-	go srv.RateLoop(stopCh)                           // 单一后台速率采样器 · 2s 刷 s.rates, /api/devices 与 /api/live 同源一致
-	runTracked(func() { srv.PhoneUsageLoop(stopCh) }) // 本机/热点月度流量: 60s 采 /proc/net/dev, 停机补采落盘
-	go srv.StatsCalibrationLoop(stopCh)               // v5.21: 与系统 NetworkStats 对账 + 分流漏计检测(15 分钟)
-	go srv.V6NeighLoop(stopCh)                        // v5.20: IPv6 新邻居(临时地址轮换)→ 500ms 内 v6_sync.sh sync_macs(失败退 60s 周期)
-	go srv.MacMergeLoop(stopCh)                       // v5.21: 随机 MAC 画像 + 疑似同一设备建议(30s)
-	go srv.ActivityLoop(stopCh)                       // v5.22: 亮屏/热点/在线设备/界面 → 活动档位 + run/activity.json(15s)
-	go srv.PowerSamplerLoop(stopCh)                   // v5.22: 自测 CPU/唤醒 → run/power_stats.json(5 分钟)
-	go srv.DNSTakeoverLoop(stopCh)                    // DPI v2: 可选 DNS 接管(默认关; 开启时 10s 健康检查, 异常自动撤 DNAT)
-	go srv.fgTruthLoop(stopCh)                        // v5.24 T2: 本机前台真值采集(仅本机抓包开启且亮屏时, 10s 探测, 只记变化)
-	go srv.SelfResidentLoop(stopCh)                   // v5.37.0: 亮屏智能常驻 DPI 自训 + 熄屏静默增量蒸馏控制器
-	go srv.AutorateLoop(stopCh)                       // v5.37.0: 5G 自适应总带宽控制器(无活跃客户端时事件驱动零唤醒真休眠)
-	go srv.CoreHubLoop(stopCh)                        // v6.0.0: 四舱壁防连坐中枢与 1.5s 无锁 WorldSnapshot 刷新环
-	go srv.StartV6FeatureLoops(stopCh)                // v6.0.0: LeakGuard / Vector Express / UpdateLeash / FlowScalpel / ThermoCruise
-	go srv.StartBlackboxFlightLoop(stopCh)            // v6.0.0: 200ms 纯内存卡顿黑匣子飞行记录仪
+	startLoop("tokens", srv.tokens.SaveLoop, true)
+	startLoop("rate_limiter_gc", srv.limiter.GCLoop, false)
+	startLoop("prune", srv.pruneLoop, false)
+	startLoop("write_counter_gc", srv.writeCounter.GCLoop, false)
+	startLoop("offload", srv.OffloadLoop, false)
+	startLoop("app_usage", srv.AppUsageLoop, true)
+	startLoop("conntrack_destroy", srv.CtEventLoop, false)
+	startLoop("conntrack_new", srv.CtNewEventLoop, false)
+	startLoop("certificate_probe", srv.CertProbeLoop, false)
+	startLoop("limit_policy", srv.limitCtl.Loop, false)
+	startLoop("rate", srv.RateLoop, false)
+	startLoop("phone_usage", srv.PhoneUsageLoop, true)
+	startLoop("stats_calibration", srv.StatsCalibrationLoop, false)
+	startLoop("ipv6_neighbours", srv.V6NeighLoop, false)
+	startLoop("mac_merge", srv.MacMergeLoop, false)
+	startLoop("activity", srv.ActivityLoop, false)
+	startLoop("power_sampler", srv.PowerSamplerLoop, false)
+	startLoop("dns_takeover", srv.DNSTakeoverLoop, false)
+	startLoop("foreground_truth", srv.fgTruthLoop, false)
+	startLoop("self_resident", srv.SelfResidentLoop, false)
+	startLoop("autorate", srv.AutorateLoop, false)
+	startLoop("corehub", srv.CoreHubLoop, false)
+	srv.backgroundLoops.Guard("v6_start", func() { srv.StartV6FeatureLoops(stopCh) })
+	startLoop("blackbox", srv.StartBlackboxFlightLoop, false)
 
 	if srv.remote != nil {
 		if *flagNoTLS {
 			log.Printf("WARN: TLS disabled (development only)")
 		}
-		runTracked(func() { srv.remote.Loop(stopCh) })
+		startLoop("remote_listener", srv.remote.Loop, true)
 	}
 
 	// v5.0 loopback server(非 TLS) — 只监听 127.0.0.1:8444, 给本机 WebUI 用

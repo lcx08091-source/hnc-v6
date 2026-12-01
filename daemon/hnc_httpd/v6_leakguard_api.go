@@ -42,7 +42,8 @@ import (
 
 type v6ServerState struct {
 	// 64 位原子计数严格置于 offset 0, 保证 32 位 ARM (armeabi-v7a) 8 字节对齐
-	summaryCalls atomic.Uint64
+	summaryCalls     atomic.Uint64
+	featureLoopsOnce sync.Once
 
 	leakGuard    *leakGuardEngine
 	express      *vectorExpressEngine
@@ -134,11 +135,20 @@ func (s *server) StartV6FeatureLoops(stop <-chan struct{}) {
 		return
 	}
 	st := s.v6State()
-	go st.leakGuard.runLoop(stop)
-	go st.express.runLoop(stop)
-	go st.leash.runLoop(stop)
-	go st.scalpel.runLoop(stop)
-	go st.thermo.runLoop(stop)
+	st.featureLoopsOnce.Do(func() {
+		for _, worker := range []struct {
+			name string
+			run  func(<-chan struct{})
+		}{
+			{"leakguard", st.leakGuard.runLoop},
+			{"vector_express", st.express.runLoop},
+			{"update_leash", st.leash.runLoop},
+			{"flow_scalpel", st.scalpel.runLoop},
+			{"thermo_cruise", st.thermo.runLoop},
+		} {
+			go s.backgroundLoops.Run(worker.name, stop, func() { worker.run(stop) })
+		}
+	})
 }
 
 // ── 模块 1: LeakGuard 核心结构与常量 ─────────────────────────────────────────
@@ -1882,9 +1892,10 @@ func sameLeakTargetAndSecret(a, b LeakEvent) bool {
 }
 
 // hostEventAttributionRank 评估本机事件归属质量:
-//   2 = 真实业务 App (UID > 0 且非 VPN/代理导管)
-//   1 = VPN/代理导管 App (UID > 0 且命中导管包名/UID 集合, 如 FlClash)
-//   0 = 未归属/内核转发态 (UID <= 0)
+//
+//	2 = 真实业务 App (UID > 0 且非 VPN/代理导管)
+//	1 = VPN/代理导管 App (UID > 0 且命中导管包名/UID 集合, 如 FlClash)
+//	0 = 未归属/内核转发态 (UID <= 0)
 func hostEventAttributionRank(ev LeakEvent, conduitPkgs map[string]bool, conduitUIDs map[int]bool) int {
 	if ev.UID <= 0 {
 		return 0

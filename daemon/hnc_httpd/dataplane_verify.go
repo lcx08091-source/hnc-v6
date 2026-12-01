@@ -44,23 +44,23 @@ import (
 // ── 常量定义(显式无符号宽度, 严防 32 位 GOARCH=arm 常量溢出) ────────────
 
 const (
-	dpMarkLayoutV540       = "orthogonal_v540_0xffff0000"
-	dpMarkLayoutLegacy     = "legacy_low16_overlap"
-	dpEngineNativeNetlink  = "go_native_netlink"
-	dpEngineShellCompat    = "shell_compat"
-	dpDefaultUplinkIFB     = "ifb0"
-	dpDiagLeakFlagRelPath  = "run/diag_goroutineleak.enabled"
-	dpBPFMACMapPath          = "/sys/fs/bpf/hnc/mac_mark_map"
-	dpBPFIPMapPath           = "/sys/fs/bpf/hnc/ip_mark_map"
-	dpBPFAppPolicyPath       = "/sys/fs/bpf/hnc_app_policy"
-	dpBPFTetherLimitPath     = "/sys/fs/bpf/tethering/map_offload_tether_limit_map"
-	dpCmdTimeout             = 3 * time.Second
-	dpActiveTrafficBytes     = 4096
-	dpBypassWindowMinBytes   = 64 * 1024
-	dpBypassCaptureMinRatio  = 0.30
-	dpLeakMaxPreviewStacks   = 5
-	dpLeakMaxLinesPerStack   = 6
-	dpLeakMaxCharsPerStack   = 480
+	dpMarkLayoutV540        = "orthogonal_v540_0xffff0000"
+	dpMarkLayoutLegacy      = "legacy_low16_overlap"
+	dpEngineNativeNetlink   = "go_native_netlink"
+	dpEngineShellCompat     = "shell_compat"
+	dpDefaultUplinkIFB      = "ifb0"
+	dpDiagLeakFlagRelPath   = "run/diag_goroutineleak.enabled"
+	dpBPFMACMapPath         = "/sys/fs/bpf/hnc/mac_mark_map"
+	dpBPFIPMapPath          = "/sys/fs/bpf/hnc/ip_mark_map"
+	dpBPFAppPolicyPath      = "/sys/fs/bpf/hnc_app_policy"
+	dpBPFTetherLimitPath    = "/sys/fs/bpf/tethering/map_offload_tether_limit_map"
+	dpCmdTimeout            = 3 * time.Second
+	dpActiveTrafficBytes    = 4096
+	dpBypassWindowMinBytes  = 64 * 1024
+	dpBypassCaptureMinRatio = 0.30
+	dpLeakMaxPreviewStacks  = 5
+	dpLeakMaxLinesPerStack  = 6
+	dpLeakMaxCharsPerStack  = 480
 
 	dpBypassDualPathAdvice = "检测到系统级热点硬件加速正在绕过流控队列（大流量走内核快路径直通，导致限速与分流不完全生效）。处理办法：1. 前往手机「系统设置 -> 连接与共享 -> 个人热点」关闭热点硬件加速/WLAN 共享加速；2. 或在本页将「硬件卸载守卫」切换为「始终兜底」模式。"
 
@@ -77,14 +77,21 @@ const (
 // ── 核心数据结构与前后端 JSON 契约 ────────────────────────────────────
 
 // TCClassStats 单个 HTB 类的真实内核统计计数(Netlink 与 tc -s 文本解析共用)。
+type DPQueueStats struct {
+	BacklogBytes uint64 `json:"backlog_bytes"`
+	QLen         uint64 `json:"qlen"`
+}
+
 type TCClassStats struct {
-	ClassID    string `json:"class_id"`
-	ParentID   string `json:"parent_id,omitempty"`
-	SentBytes  uint64 `json:"sent_bytes"`
-	SentPkts   uint64 `json:"sent_pkts"`
-	Drops      uint64 `json:"drops"`
-	Overlimits uint64 `json:"overlimits"`
-	Requeues   uint64 `json:"requeues,omitempty"`
+	BytesUnavailable bool          `json:"-"`
+	Queue            *DPQueueStats `json:"queue"`
+	ClassID          string        `json:"class_id"`
+	ParentID         string        `json:"parent_id,omitempty"`
+	SentBytes        uint64        `json:"sent_bytes"`
+	SentPkts         uint64        `json:"sent_pkts"`
+	Drops            uint64        `json:"drops"`
+	Overlimits       uint64        `json:"overlimits"`
+	Requeues         uint64        `json:"requeues,omitempty"`
 }
 
 // DataplaneBPFMaps BPF Map 与 clsact / ifb0 挂载核验状态。
@@ -123,55 +130,61 @@ type DataplaneSummary struct {
 
 // DataplaneAppClassEntry 单设备下属单应用限速 HTB 子类命中明细。
 type DataplaneAppClassEntry struct {
-	AppID         string  `json:"app_id"`
-	ClassID       string  `json:"class_id"`
-	ParentClassID string  `json:"parent_class_id,omitempty"`
-	DownLimitMbps float64 `json:"down_limit_mbps"`
-	ClassPresent  bool    `json:"class_present"`
-	SentBytes     uint64  `json:"sent_bytes"`
-	DeltaBytes    uint64  `json:"delta_bytes"`
-	Drops         uint64  `json:"drops"`
-	DeltaDrops    uint64  `json:"delta_drops"`
-	Overlimits    uint64  `json:"overlimits"`
-	ObservedKbps  float64 `json:"observed_kbps"`
-	Verdict       string  `json:"verdict"` // hit | idle | missing_class
+	Queue             *DPQueueStats `json:"queue"`
+	ObservedKbpsReady bool          `json:"observed_kbps_ready"`
+	AppID             string        `json:"app_id"`
+	ClassID           string        `json:"class_id"`
+	ParentClassID     string        `json:"parent_class_id,omitempty"`
+	DownLimitMbps     float64       `json:"down_limit_mbps"`
+	ClassPresent      bool          `json:"class_present"`
+	SentBytes         uint64        `json:"sent_bytes"`
+	DeltaBytes        uint64        `json:"delta_bytes"`
+	Drops             uint64        `json:"drops"`
+	DeltaDrops        uint64        `json:"delta_drops"`
+	Overlimits        uint64        `json:"overlimits"`
+	ObservedKbps      float64       `json:"observed_kbps"`
+	Verdict           string        `json:"verdict"` // hit | idle | missing_class
 }
 
 // DataplaneDeviceEntry 单台受控设备的数据面核验结果。
 type DataplaneDeviceEntry struct {
-	MAC              string                   `json:"mac"`
-	Name             string                   `json:"name"`
-	IP               string                   `json:"ip"`
-	Online           bool                     `json:"online"`
-	Blacklisted      bool                     `json:"blacklisted,omitempty"`
-	MarkID           int                      `json:"mark_id"`
-	MarkHex          string                   `json:"mark_hex"`
-	ClassID          string                   `json:"class_id"`
-	DownLimitMbps    float64                  `json:"down_limit_mbps"`
-	UpLimitMbps      float64                  `json:"up_limit_mbps"`
-	AppQoS           bool                     `json:"app_qos"`
-	AppLimitsCount   int                      `json:"app_limits_count"`
-	DevDeltaBytes    uint64                   `json:"dev_delta_bytes,omitempty"`
-	CaptureRatio     float64                  `json:"capture_ratio,omitempty"`
-	DownSentBytes    uint64                   `json:"down_sent_bytes"`
-	DownDeltaBytes   uint64                   `json:"down_delta_bytes"`
-	DownDrops        uint64                   `json:"down_drops"`
-	DownDeltaDrops   uint64                   `json:"down_delta_drops"`
-	DownOverlimits   uint64                   `json:"down_overlimits"`
-	DownObservedKbps float64                  `json:"down_observed_kbps"`
-	UpSentBytes      uint64                   `json:"up_sent_bytes"`
-	UpDeltaBytes     uint64                   `json:"up_delta_bytes"`
-	UpDrops          uint64                   `json:"up_drops"`
-	UpDeltaDrops     uint64                   `json:"up_delta_drops"`
-	UpOverlimits     uint64                   `json:"up_overlimits"`
-	UpObservedKbps   float64                  `json:"up_observed_kbps"`
-	Verdict          string                   `json:"verdict"` // hit | idle | bypass | missing_class | missing_rule | unavailable
-	ReasonCode       string                   `json:"reason_code,omitempty"`
-	StatusLabel      string                   `json:"status_label"`
-	Reason           string                   `json:"reason"`
-	Advice           string                   `json:"advice,omitempty"`
-	Fix              string                   `json:"fix,omitempty"`
-	AppClasses       []DataplaneAppClassEntry `json:"app_classes"`
+	DownQueue             *DPQueueStats            `json:"down_queue"`
+	UpQueue               *DPQueueStats            `json:"up_queue"`
+	DownObservedKbpsReady bool                     `json:"down_observed_kbps_ready"`
+	UpObservedKbpsReady   bool                     `json:"up_observed_kbps_ready"`
+	MAC                   string                   `json:"mac"`
+	Name                  string                   `json:"name"`
+	IP                    string                   `json:"ip"`
+	Online                bool                     `json:"online"`
+	Blacklisted           bool                     `json:"blacklisted,omitempty"`
+	MarkID                int                      `json:"mark_id"`
+	MarkHex               string                   `json:"mark_hex"`
+	ClassID               string                   `json:"class_id"`
+	DownLimitMbps         float64                  `json:"down_limit_mbps"`
+	UpLimitMbps           float64                  `json:"up_limit_mbps"`
+	AppQoS                bool                     `json:"app_qos"`
+	AppLimitsCount        int                      `json:"app_limits_count"`
+	DevDeltaBytes         uint64                   `json:"dev_delta_bytes,omitempty"`
+	CaptureRatio          float64                  `json:"capture_ratio,omitempty"`
+	DownSentBytes         uint64                   `json:"down_sent_bytes"`
+	DownDeltaBytes        uint64                   `json:"down_delta_bytes"`
+	DownDrops             uint64                   `json:"down_drops"`
+	DownDeltaDrops        uint64                   `json:"down_delta_drops"`
+	DownOverlimits        uint64                   `json:"down_overlimits"`
+	DownObservedKbps      float64                  `json:"down_observed_kbps"`
+	UpSentBytes           uint64                   `json:"up_sent_bytes"`
+	UpDeltaBytes          uint64                   `json:"up_delta_bytes"`
+	UpDrops               uint64                   `json:"up_drops"`
+	UpDeltaDrops          uint64                   `json:"up_delta_drops"`
+	UpOverlimits          uint64                   `json:"up_overlimits"`
+	UpObservedKbps        float64                  `json:"up_observed_kbps"`
+	Verdict               string                   `json:"verdict"` // hit | idle | bypass | missing_class | missing_rule | unavailable
+	ReasonCode            string                   `json:"reason_code,omitempty"`
+	StatusLabel           string                   `json:"status_label"`
+	Reason                string                   `json:"reason"`
+	Advice                string                   `json:"advice,omitempty"`
+	Fix                   string                   `json:"fix,omitempty"`
+	AppClasses            []DataplaneAppClassEntry `json:"app_classes"`
 }
 
 // GoroutineLeakSummary Go 1.27 runtime/pprof goroutineleak 按需采样诊断摘要。
@@ -209,9 +222,9 @@ type DataplaneVerifyReport struct {
 // ── 内存上一帧快照差分存储(64 位原子字段严格位于偏移 0 + Mutex 保护) ──
 
 type dpCounterSnap struct {
-	tsNano    int64
-	sentBytes uint64
-	drops     uint64
+	observedAt time.Time
+	sentBytes  uint64
+	drops      uint64
 }
 
 type dpDevByteSnap struct {
@@ -243,30 +256,29 @@ func (st *dpVerifySnapshotStore) reset() {
 }
 
 // observeAndDiff 记录当前帧并返回相对上一帧的 deltaBytes、deltaDrops 与观测速率 observedKbps。
-func (st *dpVerifySnapshotStore) observeAndDiff(key string, now time.Time, sentBytes, drops uint64) (deltaBytes, deltaDrops uint64, observedKbps float64) {
-	nowNs := now.UnixNano()
+func (st *dpVerifySnapshotStore) observeAndDiff(key string, now time.Time, sentBytes, drops uint64) (deltaBytes, deltaDrops uint64, observedKbps float64, ready bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
 	prev, exists := st.snaps[key]
-	st.snaps[key] = dpCounterSnap{
-		tsNano:    nowNs,
-		sentBytes: sentBytes,
-		drops:     drops,
+	elapsed := now.Sub(prev.observedAt)
+	if exists && elapsed <= 0 {
+		return 0, 0, 0, false
 	}
-	if !exists || nowNs <= prev.tsNano || sentBytes < prev.sentBytes {
-		return 0, 0, 0
+	if !exists || sentBytes < prev.sentBytes {
+		st.snaps[key] = dpCounterSnap{observedAt: now, sentBytes: sentBytes, drops: drops}
+		return 0, 0, 0, false
 	}
+	if elapsed < 50*time.Millisecond {
+		return 0, 0, 0, false
+	}
+	st.snaps[key] = dpCounterSnap{observedAt: now, sentBytes: sentBytes, drops: drops}
 	deltaBytes = sentBytes - prev.sentBytes
 	if drops >= prev.drops {
 		deltaDrops = drops - prev.drops
 	}
-	dtSec := float64(nowNs-prev.tsNano) / 1e9
-	if dtSec >= 0.05 && deltaBytes > 0 {
-		kbps := float64(deltaBytes*8) / (dtSec * 1000.0)
-		observedKbps = math.Round(kbps*100) / 100
-	}
-	return deltaBytes, deltaDrops, observedKbps
+	kbps := float64(deltaBytes) * 8 / (elapsed.Seconds() * 1000)
+	return deltaBytes, deltaDrops, math.Round(kbps*100) / 100, true
 }
 
 // observeDeviceBytes 记录客户端收发总字节数并返回本窗口增量字节。
@@ -413,12 +425,16 @@ func dispatchDataplaneVerifyAction(s *server, action string, p map[string]string
 		return actionResp{}, false
 	}
 	if s != nil && s.hncDir != "" && (dpParamTruthy(p["resync"]) || dpParamTruthy(p["repair"])) {
-		if ifc := readHotspotIfaceName(s.hncDir); ifc != "" {
-			_, _ = runBin(s.hncDir, "hnc_offload_guard.sh", "apply")
-			_, _ = runBin(s.hncDir, "tc_manager.sh", "restore")
-			InvalidateDataplaneReconcileNative(s.hncDir, "")
-			replayVectorExpressIfActive(s, s.hncDir)
+		if readHotspotIfaceName(s.hncDir) == "" {
+			return actionResp{OK: false, Error: "restore unavailable", Detail: "no active hotspot interface"}, true
 		}
+		_, _ = runBin(s.hncDir, "hnc_offload_guard.sh", "apply")
+		rc, detail := runBin(s.hncDir, "tc_manager.sh", "restore")
+		InvalidateDataplaneReconcileNative(s.hncDir, "")
+		if rc != 0 {
+			return actionResp{OK: false, Error: "restore failed", Detail: fmt.Sprintf("tc restore rc=%d: %s", rc, detail)}, true
+		}
+		replayVectorExpressIfActive(s, s.hncDir)
 	}
 	wantLeak := dpParamTruthy(p["check_goroutineleak"]) || dpParamTruthy(p["goroutineleak"])
 	trigger := ""
@@ -488,14 +504,20 @@ func dpConvertHTBClassStatsMap(raw map[string]HTBClassStat) map[string]TCClassSt
 				parent = "root"
 			}
 		}
+		var queue *DPQueueStats
+		if st.QueueStatsPresent {
+			queue = &DPQueueStats{BacklogBytes: uint64(st.Backlog), QLen: uint64(st.QLen)}
+		}
 		out[k] = TCClassStats{
-			ClassID:    st.ClassID,
-			ParentID:   parent,
-			SentBytes:  st.SentBytes,
-			SentPkts:   pkts,
-			Drops:      uint64(st.Drops),
-			Overlimits: uint64(st.Overlimits),
-			Requeues:   uint64(st.Requeues),
+			Queue:            queue,
+			BytesUnavailable: !st.ByteStatsPresent,
+			ClassID:          st.ClassID,
+			ParentID:         parent,
+			SentBytes:        st.SentBytes,
+			SentPkts:         pkts,
+			Drops:            uint64(st.Drops),
+			Overlimits:       uint64(st.Overlimits),
+			Requeues:         uint64(st.Requeues),
 		}
 	}
 	return out
@@ -504,7 +526,8 @@ func dpConvertHTBClassStatsMap(raw map[string]HTBClassStat) map[string]TCClassSt
 // ── 纯函数 tc -s class show 文本回退解析器 ─────────────────────────────
 
 var (
-	tcSentLineRE = regexp.MustCompile(`Sent\s+(\d+)\s+bytes\s+(\d+)\s+pkts?\s*\(\s*dropped\s+(\d+)\s*,\s*overlimits\s+(\d+)(?:[\s,]+requeues\s+(\d+))?\s*\)`)
+	tcSentLineRE    = regexp.MustCompile(`Sent\s+(\d+)\s+bytes\s+(\d+)\s+pkts?\s*\(\s*dropped\s+(\d+)\s*,\s*overlimits\s+(\d+)(?:[\s,]+requeues\s+(\d+))?\s*\)`)
+	tcBacklogLineRE = regexp.MustCompile(`^backlog\s+([0-9]+)b\s+([0-9]+)p(?:\s|$)`)
 )
 
 // parseTCStatsText 解析 `tc -s class show dev <iface>` 输出文本(纯函数)。
@@ -551,8 +574,9 @@ func parseTCStatsText(out string) map[string]TCClassStats {
 					}
 				}
 				cur = &TCClassStats{
-					ClassID:  cid,
-					ParentID: parent,
+					ClassID:          cid,
+					ParentID:         parent,
+					BytesUnavailable: true,
 				}
 			}
 			continue
@@ -560,8 +584,17 @@ func parseTCStatsText(out string) map[string]TCClassStats {
 		if cur == nil {
 			continue
 		}
+		if m := tcBacklogLineRE.FindStringSubmatch(trimmed); len(m) == 3 {
+			bytes, bErr := strconv.ParseUint(m[1], 10, 64)
+			pkts, pErr := strconv.ParseUint(m[2], 10, 64)
+			if bErr == nil && pErr == nil {
+				cur.Queue = &DPQueueStats{BacklogBytes: bytes, QLen: pkts}
+			}
+		}
 		if m := tcSentLineRE.FindStringSubmatch(trimmed); len(m) >= 5 {
-			cur.SentBytes, _ = strconv.ParseUint(m[1], 10, 64)
+			var byteErr error
+			cur.SentBytes, byteErr = strconv.ParseUint(m[1], 10, 64)
+			cur.BytesUnavailable = byteErr != nil
 			cur.SentPkts, _ = strconv.ParseUint(m[2], 10, 64)
 			cur.Drops, _ = strconv.ParseUint(m[3], 10, 64)
 			cur.Overlimits, _ = strconv.ParseUint(m[4], 10, 64)
@@ -1327,16 +1360,18 @@ func dpEvaluateDevice(
 
 	var downDeltaBytes, downDeltaDrops uint64
 	var downObsKbps float64
-	if downClassPresent && iface != "" {
-		downDeltaBytes, downDeltaDrops, downObsKbps = snaps.observeAndDiff(
+	var downObsReady bool
+	if downClassPresent && !downSt.BytesUnavailable && iface != "" {
+		downDeltaBytes, downDeltaDrops, downObsKbps, downObsReady = snaps.observeAndDiff(
 			iface+"|down|"+classID, now, downSt.SentBytes, downSt.Drops,
 		)
 	}
 
 	var upDeltaBytes, upDeltaDrops uint64
 	var upObsKbps float64
-	if upClassPresent && uplinkIface != "" {
-		upDeltaBytes, upDeltaDrops, upObsKbps = snaps.observeAndDiff(
+	var upObsReady bool
+	if upClassPresent && !upSt.BytesUnavailable && uplinkIface != "" {
+		upDeltaBytes, upDeltaDrops, upObsKbps, upObsReady = snaps.observeAndDiff(
 			uplinkIface+"|up|"+classID, now, upSt.SentBytes, upSt.Drops,
 		)
 	}
@@ -1352,8 +1387,9 @@ func dpEvaluateDevice(
 		ast, present := downStats[appCID]
 		var aDeltaB, aDeltaD uint64
 		var aKbps float64
-		if present && iface != "" {
-			aDeltaB, aDeltaD, aKbps = snaps.observeAndDiff(
+		var aReady bool
+		if present && !ast.BytesUnavailable && iface != "" {
+			aDeltaB, aDeltaD, aKbps, aReady = snaps.observeAndDiff(
 				iface+"|app|"+appCID, now, ast.SentBytes, ast.Drops,
 			)
 		}
@@ -1377,18 +1413,20 @@ func dpEvaluateDevice(
 		appOverlimitsSum += ast.Overlimits
 
 		appEntries = append(appEntries, DataplaneAppClassEntry{
-			AppID:         al.item.AppID,
-			ClassID:       appCID,
-			ParentClassID: ast.ParentID,
-			DownLimitMbps: al.item.DownMbps,
-			ClassPresent:  present,
-			SentBytes:     ast.SentBytes,
-			DeltaBytes:    aDeltaB,
-			Drops:         ast.Drops,
-			DeltaDrops:    aDeltaD,
-			Overlimits:    ast.Overlimits,
-			ObservedKbps:  aKbps,
-			Verdict:       aVerdict,
+			AppID:             al.item.AppID,
+			ClassID:           appCID,
+			ParentClassID:     ast.ParentID,
+			DownLimitMbps:     al.item.DownMbps,
+			ClassPresent:      present,
+			SentBytes:         ast.SentBytes,
+			DeltaBytes:        aDeltaB,
+			Drops:             ast.Drops,
+			DeltaDrops:        aDeltaD,
+			Overlimits:        ast.Overlimits,
+			ObservedKbps:      aKbps,
+			ObservedKbpsReady: aReady,
+			Queue:             ast.Queue,
+			Verdict:           aVerdict,
 		})
 	}
 
@@ -1456,39 +1494,43 @@ func dpEvaluateDevice(
 	}
 
 	return DataplaneDeviceEntry{
-		MAC:              sp.mac,
-		Name:             sp.name,
-		IP:               sp.ip,
-		Online:           sp.online,
-		Blacklisted:      sp.blacklisted,
-		MarkID:           sp.markID,
-		MarkHex:          markHex,
-		ClassID:          classID,
-		DownLimitMbps:    effDownMbps,
-		UpLimitMbps:      effUpMbps,
-		AppQoS:           sp.appQoS,
-		AppLimitsCount:   len(sp.appLimits),
-		DevDeltaBytes:    devDeltaBytes,
-		CaptureRatio:     captureRatio,
-		DownSentBytes:    downSt.SentBytes,
-		DownDeltaBytes:   downDeltaBytes,
-		DownDrops:        downSt.Drops,
-		DownDeltaDrops:   downDeltaDrops,
-		DownOverlimits:   downSt.Overlimits,
-		DownObservedKbps: downObsKbps,
-		UpSentBytes:      upSt.SentBytes,
-		UpDeltaBytes:     upDeltaBytes,
-		UpDrops:          upSt.Drops,
-		UpDeltaDrops:     upDeltaDrops,
-		UpOverlimits:     upSt.Overlimits,
-		UpObservedKbps:   upObsKbps,
-		Verdict:          verdict,
-		ReasonCode:       reasonCode,
-		StatusLabel:      label,
-		Reason:           reason,
-		Advice:           advice,
-		Fix:              fix,
-		AppClasses:       appEntries,
+		DownQueue:             downSt.Queue,
+		UpQueue:               upSt.Queue,
+		DownObservedKbpsReady: downObsReady,
+		UpObservedKbpsReady:   upObsReady,
+		MAC:                   sp.mac,
+		Name:                  sp.name,
+		IP:                    sp.ip,
+		Online:                sp.online,
+		Blacklisted:           sp.blacklisted,
+		MarkID:                sp.markID,
+		MarkHex:               markHex,
+		ClassID:               classID,
+		DownLimitMbps:         effDownMbps,
+		UpLimitMbps:           effUpMbps,
+		AppQoS:                sp.appQoS,
+		AppLimitsCount:        len(sp.appLimits),
+		DevDeltaBytes:         devDeltaBytes,
+		CaptureRatio:          captureRatio,
+		DownSentBytes:         downSt.SentBytes,
+		DownDeltaBytes:        downDeltaBytes,
+		DownDrops:             downSt.Drops,
+		DownDeltaDrops:        downDeltaDrops,
+		DownOverlimits:        downSt.Overlimits,
+		DownObservedKbps:      downObsKbps,
+		UpSentBytes:           upSt.SentBytes,
+		UpDeltaBytes:          upDeltaBytes,
+		UpDrops:               upSt.Drops,
+		UpDeltaDrops:          upDeltaDrops,
+		UpOverlimits:          upSt.Overlimits,
+		UpObservedKbps:        upObsKbps,
+		Verdict:               verdict,
+		ReasonCode:            reasonCode,
+		StatusLabel:           label,
+		Reason:                reason,
+		Advice:                advice,
+		Fix:                   fix,
+		AppClasses:            appEntries,
 	}
 }
 

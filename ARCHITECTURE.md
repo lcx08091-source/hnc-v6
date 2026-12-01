@@ -127,10 +127,16 @@ HNC `v6.1`（Vector 架构）采用 **Go 1.27 控制与分析面 + C11 / eBPF �
 3. **32 位 ARMv7 8 字节对齐铁律**：共享内存帧及全仓 Go 结构体中所有 64 位字段（`uint64`、`int64`、`atomic.Uint64`、`atomic.Int64`）一律严格排布在 **8 字节整数倍偏移处**（结构体级 64 位原子字段统一置于 `offset 0`），防止 32 位 `armeabi-v7a` 平台触发 `SIGBUS` 或 `unaligned 64-bit atomic operation` 崩溃。
 4. **热升级无感 JSON 回退**：模块热升级切换期若新旧进程间的 `Magic`、`SchemaVersion` 或 `PayloadSize` 不一致，或文件尚未生成、超出新鲜度窗口，读端立即无感回退至 `run/dpi_state.json`，绝不强解错位字节导致乱码或假离线。
 
-### 2.4 `32MB tmpfs` 瞬态盘与持久化 `data/` 物理分离
+### 2.4 HTTP 后台恢复与静态资源
+
+`hnc_httpd` 对实际运行的后台协程分别处理 panic。异常退出后按退避间隔重试，正常返回结束该循环。`/api/health` 提供循环 panic 次数和 HTTP 进程内拒绝的大文件写入计数。
+
+静态 HTTP 响应按客户端的 `Accept-Encoding` 提供 gzip。入口页重校验并引用带内容哈希的资源。HTTP 入口延后加载护航脚本，磁盘入口继续按经典脚本启动，供管理器 WebView 和离线预览使用。
+
+### 2.5 `32MB tmpfs` 瞬态盘与持久化 `data/` 物理分离
 
 1. **瞬态内存盘 `/data/local/hnc/run/`（`32MB tmpfs`）**：
-   - 开机挂载为上限 `32MB` 的内存文件系统，保护手机 UFS 闪存免受高频状态刷写磨损。
+   - 开机挂载为上限 `32MB` 的内存文件系统，保护手机 UFS 闪存免受高频状态刷写磨损。主要 Go 写入在创建较大的临时文件前检查 tmpfs 余量，给 PID、锁和小型状态文件保留空间。
    - **严禁放入任何随时间增长的历史流水或样本文件**，仅存放固定上限的瞬态文件：`shm_vector.bin`（16KB）、`dpi_state.json`、各守护进程 `*.pid`（`httpd.pid`、`dpid.pid`、`watchdog.pid`、`launcher.pid`、`hotspotd.pid`、`dpid_guard.pid`）、`hotspotd.sock`、`local_admin.secret`（`0600`）、`iface_detect.json`、`capabilities.json`、`root_env.json` 及运行期锁文件。
 2. **持久化目录 `/data/local/hnc/data/`（硬配额轮转）**：
    - 核心配置：`rules.json`、`device_names.json`、`known_devices.json`、`remote_tokens.json`、`leakguard_config.json`、`vector_express.json`、`update_leash.json`、`thermo_cruise.json`、`rmac_policy.json`、`encdns.json`、`self_policy.json`、`self_firewall.json` 等。

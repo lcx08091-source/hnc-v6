@@ -747,7 +747,7 @@ func (a *SelfAttribAggregator) RunSampler(ctx context.Context, isEnabled func() 
 		case <-t.C:
 			if a.jsonlDir != "" {
 				if day := time.Now().Format("20060102"); day != lastTrimDay {
-					trimDailyFiles(a.jsonlDir, "self_attrib.", SelfAttribRetainDays)
+					trimDailyFiles(a.jsonlDir, "self_attrib.", SelfAttribRetainDays, time.Now())
 					lastTrimDay = day
 				}
 			}

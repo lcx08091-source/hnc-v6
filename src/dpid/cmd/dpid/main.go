@@ -45,6 +45,8 @@ import (
 	"hnc.io/dpid/probe"
 	"hnc.io/dpid/shm"
 	"hnc.io/dpid/tzlocal"
+
+	"hnc.io/dpid/runfs"
 )
 
 const engineVersion = "0.5.4"
@@ -2112,6 +2114,9 @@ func releaseLock(fd int) {
 var dpidAtomicSeq atomic.Uint64
 
 func atomicWriteBytes(path string, data []byte) error {
+	if err := runfs.CheckWrite(path, len(data)); err != nil {
+		return err
+	}
 	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), dpidAtomicSeq.Add(1))
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {

@@ -155,27 +155,29 @@ var dpStats dataplaneCounters
 
 // HTBClassStat 表示单个 HTB 类的内核实时统计与当前配置参数。
 type HTBClassStat struct {
-	ClassID    string `json:"class_id"`    // 十六进制主次类号, 如 "1:5", "1:100", "1:9001", "1:a015"
-	Parent     string `json:"parent"`      // 父类标识, 如 "root", "1:", "1:1", "1:5"
-	HandleRaw  uint32 `json:"handle_raw"`  // 原始 tcm_handle
-	ParentRaw  uint32 `json:"parent_raw"`  // 原始 tcm_parent
-	RateBps    uint64 `json:"rate_bps"`    // 当前配置保证速率 (Bytes/sec, 优先取 TCA_HTB_RATE64)
-	CeilBps    uint64 `json:"ceil_bps"`    // 当前配置上限速率 (Bytes/sec, 优先取 TCA_HTB_CEIL64)
-	RateKbit   uint64 `json:"rate_kbit"`   // 换算后保证速率 (kbit/s = RateBps * 8 / 1000)
-	CeilKbit   uint64 `json:"ceil_kbit"`   // 换算后上限速率 (kbit/s = CeilBps * 8 / 1000)
-	Buffer     uint32 `json:"buffer"`      // tc_htb_opt.buffer (psched ticks)
-	CBuffer    uint32 `json:"cbuffer"`     // tc_htb_opt.cbuffer (psched ticks)
-	Quantum    uint32 `json:"quantum"`     // tc_htb_opt.quantum (bytes)
-	Level      uint32 `json:"level"`       // tc_htb_opt.level (0 表示叶子节点)
-	Prio       uint32 `json:"prio"`        // tc_htb_opt.prio
-	SentBytes  uint64 `json:"sent_bytes"`  // TCA_STATS2 -> TCA_STATS_BASIC.bytes
-	SentPkts   uint32 `json:"sent_pkts"`   // TCA_STATS2 -> TCA_STATS_BASIC.packets
-	SentPkts64 uint64 `json:"sent_pkts64"` // 64 位包计数 (若内核提供 TCA_STATS_PKT64 则取之, 否则等于 SentPkts)
-	QLen       uint32 `json:"qlen"`        // TCA_STATS2 -> TCA_STATS_QUEUE.qlen
-	Backlog    uint32 `json:"backlog"`     // TCA_STATS2 -> TCA_STATS_QUEUE.backlog
-	Drops      uint32 `json:"drops"`       // TCA_STATS2 -> TCA_STATS_QUEUE.drops
-	Requeues   uint32 `json:"requeues"`    // TCA_STATS2 -> TCA_STATS_QUEUE.requeues
-	Overlimits uint32 `json:"overlimits"`  // TCA_STATS2 -> TCA_STATS_QUEUE.overlimits
+	ByteStatsPresent  bool   `json:"-"`
+	QueueStatsPresent bool   `json:"-"`
+	ClassID           string `json:"class_id"`    // 十六进制主次类号, 如 "1:5", "1:100", "1:9001", "1:a015"
+	Parent            string `json:"parent"`      // 父类标识, 如 "root", "1:", "1:1", "1:5"
+	HandleRaw         uint32 `json:"handle_raw"`  // 原始 tcm_handle
+	ParentRaw         uint32 `json:"parent_raw"`  // 原始 tcm_parent
+	RateBps           uint64 `json:"rate_bps"`    // 当前配置保证速率 (Bytes/sec, 优先取 TCA_HTB_RATE64)
+	CeilBps           uint64 `json:"ceil_bps"`    // 当前配置上限速率 (Bytes/sec, 优先取 TCA_HTB_CEIL64)
+	RateKbit          uint64 `json:"rate_kbit"`   // 换算后保证速率 (kbit/s = RateBps * 8 / 1000)
+	CeilKbit          uint64 `json:"ceil_kbit"`   // 换算后上限速率 (kbit/s = CeilBps * 8 / 1000)
+	Buffer            uint32 `json:"buffer"`      // tc_htb_opt.buffer (psched ticks)
+	CBuffer           uint32 `json:"cbuffer"`     // tc_htb_opt.cbuffer (psched ticks)
+	Quantum           uint32 `json:"quantum"`     // tc_htb_opt.quantum (bytes)
+	Level             uint32 `json:"level"`       // tc_htb_opt.level (0 表示叶子节点)
+	Prio              uint32 `json:"prio"`        // tc_htb_opt.prio
+	SentBytes         uint64 `json:"sent_bytes"`  // TCA_STATS2 -> TCA_STATS_BASIC.bytes
+	SentPkts          uint32 `json:"sent_pkts"`   // TCA_STATS2 -> TCA_STATS_BASIC.packets
+	SentPkts64        uint64 `json:"sent_pkts64"` // 64 位包计数 (若内核提供 TCA_STATS_PKT64 则取之, 否则等于 SentPkts)
+	QLen              uint32 `json:"qlen"`        // TCA_STATS2 -> TCA_STATS_QUEUE.qlen
+	Backlog           uint32 `json:"backlog"`     // TCA_STATS2 -> TCA_STATS_QUEUE.backlog
+	Drops             uint32 `json:"drops"`       // TCA_STATS2 -> TCA_STATS_QUEUE.drops
+	Requeues          uint32 `json:"requeues"`    // TCA_STATS2 -> TCA_STATS_QUEUE.requeues
+	Overlimits        uint32 `json:"overlimits"`  // TCA_STATS2 -> TCA_STATS_QUEUE.overlimits
 }
 
 // ── 测试桩兼容护栏 ────────────────────────────────────────────────────────────
@@ -1579,10 +1581,16 @@ func parseTCClassDumpChunkWithSeq(b []byte, wantSeq uint32, wantIfIndex int, dst
 				gotStats2 = true
 			case rtnlTcaStats:
 				if !gotStats2 && len(aval) >= 20 {
+					st.ByteStatsPresent = true
 					st.SentBytes = binary.LittleEndian.Uint64(aval[0:8])
 					st.SentPkts = binary.LittleEndian.Uint32(aval[8:12])
 					st.Drops = binary.LittleEndian.Uint32(aval[12:16])
 					st.Overlimits = binary.LittleEndian.Uint32(aval[16:20])
+					if len(aval) >= 36 {
+						st.QueueStatsPresent = true
+						st.QLen = binary.LittleEndian.Uint32(aval[28:32])
+						st.Backlog = binary.LittleEndian.Uint32(aval[32:36])
+					}
 				}
 			}
 
@@ -1689,6 +1697,7 @@ func parseTCStats2Attrs(b []byte, st *HTBClassStat, hasPkt64 *bool) error {
 			if len(val) < 12 {
 				return fmt.Errorf("rtnl stats2: truncated TCA_STATS_BASIC (%d < 12)", len(val))
 			}
+			st.ByteStatsPresent = true
 			st.SentBytes = binary.LittleEndian.Uint64(val[0:8])
 			st.SentPkts = binary.LittleEndian.Uint32(val[8:12])
 		case rtnlTcaStatsPkt64:
@@ -1701,6 +1710,7 @@ func parseTCStats2Attrs(b []byte, st *HTBClassStat, hasPkt64 *bool) error {
 			if len(val) < 20 {
 				return fmt.Errorf("rtnl stats2: truncated TCA_STATS_QUEUE (%d < 20)", len(val))
 			}
+			st.QueueStatsPresent = true
 			st.QLen = binary.LittleEndian.Uint32(val[0:4])
 			st.Backlog = binary.LittleEndian.Uint32(val[4:8])
 			st.Drops = binary.LittleEndian.Uint32(val[8:12])

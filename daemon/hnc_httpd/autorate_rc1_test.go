@@ -350,3 +350,19 @@ func TestDataplaneVerifyResyncUsesRestoreAndReplaysExpress18010(t *testing.T) {
 		t.Fatalf("expected active Vector Express 1:8010 to be replayed during resync")
 	}
 }
+
+func TestDataplaneResyncReportsRestoreFailure(t *testing.T) {
+	dir := setupNativeTierTestEnv(t, "wlan2")
+	bin := filepath.Join(dir, "bin", "tc_manager.sh")
+	if err := os.WriteFile(bin, []byte("echo restore busy\nexit 12\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bin", "hnc_offload_guard.sh"), []byte("exit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	s := &server{hncDir: dir}
+	resp, handled := dispatchDataplaneVerifyAction(s, "dataplane_verify_run", map[string]string{"resync": "1"})
+	if !handled || resp.OK || resp.Error != "restore failed" || !strings.Contains(resp.Detail, "rc=12") {
+		t.Fatalf("restore failure was lost: %+v (handled=%v)", resp, handled)
+	}
+}

@@ -193,7 +193,7 @@ func (r *httpdArm32Importer) Import(path string) (*types.Package, error) {
 		return pkg, nil
 	}
 	firstSeg, _, _ := strings.Cut(path, "/")
-	if !strings.Contains(firstSeg, ".") {
+	if !strings.Contains(firstSeg, ".") && firstSeg != "hnc_httpd" {
 		pkg, err := r.defImporter.Import(path)
 		if err != nil {
 			pkg, err = r.srcImporter.Import(path)

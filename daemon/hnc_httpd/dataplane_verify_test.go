@@ -775,3 +775,33 @@ func TestDataplaneVerifyRC4RatioBypassAndUnavailableAndHonestBPFMaps(t *testing.
 	}
 }
 
+func TestDataplaneQueueAvailableAndRateWindow(t *testing.T) {
+	raw := map[string]HTBClassStat{
+		"1:5": {ClassID: "1:5", QueueStatsPresent: true, Backlog: 8192, QLen: 4},
+		"1:6": {ClassID: "1:6", QueueStatsPresent: true},
+		"1:7": {ClassID: "1:7"},
+	}
+	stats := dpConvertHTBClassStatsMap(raw)
+	if q := stats["1:5"].Queue; q == nil || q.BacklogBytes != 8192 || q.QLen != 4 {
+		t.Fatalf("netlink queue was lost: %+v", q)
+	}
+	if stats["1:6"].Queue == nil || stats["1:7"].Queue != nil {
+		t.Fatal("empty and unavailable queues must be distinct")
+	}
+	shell := parseTCStatsText("class htb 1:5 root\n backlog 8192b 4p\n")
+	if q := shell["1:5"].Queue; q == nil || *q != *stats["1:5"].Queue {
+		t.Fatalf("shell queue: %+v", q)
+	}
+
+	store := newDPVerifySnapshotStore()
+	now := time.Now()
+	if _, _, _, ok := store.observeAndDiff("1:5", now, 1024, 0); ok {
+		t.Fatal("first sample has no rate")
+	}
+	if _, _, _, ok := store.observeAndDiff("1:5", now.Add(20*time.Millisecond), 1024, 0); ok {
+		t.Fatal("sample window too short")
+	}
+	if _, _, rate, ok := store.observeAndDiff("1:5", now.Add(60*time.Millisecond), 1024, 0); !ok || rate != 0 {
+		t.Fatalf("valid idle measurement: %v, %v", rate, ok)
+	}
+}

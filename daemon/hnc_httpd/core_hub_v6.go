@@ -23,15 +23,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"hnc.io/dpid/shm"
+
+	"hnc_httpd/internal/loops"
 )
 
 const (
@@ -253,16 +253,6 @@ func ExecIsolatedAndroidCmd(parentCtx context.Context, timeout time.Duration, bi
 
 	cmd := hardenCmd(exec.CommandContext(ctx, bin, args...))
 	cmd.Env = hubSanitizedAndroidEnv()
-	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Cancel = func() error {
-			if cmd.Process != nil && cmd.Process.Pid > 0 {
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				return cmd.Process.Kill()
-			}
-			return nil
-		}
-	}
 	cmd.WaitDelay = 400 * time.Millisecond
 
 	out, err := cmd.CombinedOutput()
@@ -1071,58 +1061,69 @@ func (h *CoreHub) Start(extStop <-chan struct{}) {
 	h.StorageBulkhead.StartActor()
 
 	go func() {
-		var tk *time.Ticker
-		var tickCh <-chan time.Time
-		var curInterval time.Duration
-		stopTicker := func() {
-			if tk != nil {
-				tk.Stop()
-				tk = nil
-				tickCh = nil
-			}
-			curInterval = 0
+		defer h.loopActive.Store(false)
+		var supervisor *loops.Supervisor
+		if h.srv == nil {
+			supervisor = &loops.Supervisor{}
+		} else {
+			supervisor = &h.srv.backgroundLoops
 		}
-		defer stopTicker()
+		supervisor.Run("corehub_refresh", h.stopCh, func() { h.refreshLoop(extStop) })
+	}()
+}
 
-		syncSchedule := func(act Activity) bool {
-			want := coreHubRefreshInterval(act)
-			wasPaused := h.paused.Load()
-			if want <= 0 {
-				stopTicker()
-				h.paused.Store(true)
-				return !wasPaused
-			}
-			h.paused.Store(false)
-			if want != curInterval {
-				stopTicker()
-				tk = time.NewTicker(want)
-				tickCh = tk.C
-				curInterval = want
-			}
-			return wasPaused || (want == worldSnapshotInterval && monoNowNs()-h.lastRefreshMono.Load() >= int64(worldSnapshotInterval))
+func (h *CoreHub) refreshLoop(extStop <-chan struct{}) {
+	var tk *time.Ticker
+	var tickCh <-chan time.Time
+	var curInterval time.Duration
+	stopTicker := func() {
+		if tk != nil {
+			tk.Stop()
+			tk = nil
+			tickCh = nil
 		}
+		curInterval = 0
+	}
+	defer stopTicker()
 
-		// 先取变更通道再读快照, 杜绝切换边缘漏唤醒
-		actCh := activityChanged()
-		syncSchedule(activityNow())
+	syncSchedule := func(act Activity) bool {
+		want := coreHubRefreshInterval(act)
+		wasPaused := h.paused.Load()
+		if want <= 0 {
+			stopTicker()
+			h.paused.Store(true)
+			return !wasPaused
+		}
+		h.paused.Store(false)
+		if want != curInterval {
+			stopTicker()
+			tk = time.NewTicker(want)
+			tickCh = tk.C
+			curInterval = want
+		}
+		return wasPaused || (want == worldSnapshotInterval && monoNowNs()-h.lastRefreshMono.Load() >= int64(worldSnapshotInterval))
+	}
 
-		for {
-			select {
-			case <-h.stopCh:
-				return
-			case <-extStop:
-				h.Close()
-				return
-			case <-actCh:
-				actCh = activityChanged()
-				if syncSchedule(activityNow()) {
-					h.RefreshSnapshotNow()
-				}
-			case <-tickCh:
+	// 先取变更通道再读快照, 杜绝切换边缘漏唤醒
+	actCh := activityChanged()
+	syncSchedule(activityNow())
+
+	for {
+		select {
+		case <-h.stopCh:
+			return
+		case <-extStop:
+			h.Close()
+			return
+		case <-actCh:
+			actCh = activityChanged()
+			if syncSchedule(activityNow()) {
 				h.RefreshSnapshotNow()
 			}
+		case <-tickCh:
+			h.RefreshSnapshotNow()
 		}
-	}()
+	}
 }
 
 // CoreHubLoop 供 main.go 以 `go srv.CoreHubLoop(stopCh)` 方式挂载。
@@ -1192,7 +1193,13 @@ func (h *CoreHub) triggerAsyncRefreshIfStale() {
 	}
 	go func() {
 		defer h.asyncFlight.Store(false)
-		h.RefreshSnapshotNow()
+		var supervisor *loops.Supervisor
+		if h.srv == nil {
+			supervisor = &loops.Supervisor{}
+		} else {
+			supervisor = &h.srv.backgroundLoops
+		}
+		supervisor.Guard("corehub_async_refresh", func() { h.RefreshSnapshotNow() })
 	}()
 }
 

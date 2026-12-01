@@ -18,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"hnc.io/dpid/runfs"
 )
 
 // SchemaVersion is bumped to 2.0 because rc29 added several arrays
@@ -1786,6 +1788,9 @@ func (w *Writer) Flush() error {
 var atomicWriteSeq atomic.Uint64
 
 func atomicWrite(path string, data []byte, mode os.FileMode) error {
+	if err := runfs.CheckWrite(path, len(data)); err != nil {
+		return err
+	}
 	// v5.12: 临时文件名带 pid + 进程内序号。旧的固定 path+".tmp" 有两类并发
 	// 写者: (1) 进程内 —— 5s 状态 goroutine、rebind 循环、runCapture 的
 	// SetMode 后都会 Flush; (2) 跨进程 —— 当年 dpid_supervisor 的

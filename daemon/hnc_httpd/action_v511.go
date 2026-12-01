@@ -36,6 +36,8 @@ import (
 
 	"hnc.io/dpid/nlroute"
 	"hnc.io/dpid/procfind" // v5.26 T3: 进程检测唯一权威
+
+	"hnc.io/dpid/runfs"
 )
 
 // ── 白名单 ────────────────────────────────────────────────────
@@ -1018,6 +1020,9 @@ func createSyncedTempFile(path string, b []byte, perm os.FileMode) (string, erro
 }
 
 func writeFileAtomicWithPerm(path string, b []byte, perm os.FileMode) error {
+	if err := runfs.CheckWrite(path, len(b)); err != nil {
+		return err
+	}
 	tmp, err := createSyncedTempFile(path, b, perm)
 	if err != nil {
 		return err

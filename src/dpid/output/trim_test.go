@@ -24,7 +24,7 @@ func mkDaily(t *testing.T, dir, prefix, suffix string, now time.Time, back int, 
 
 func TestTrimDailyFiles_LocalTZ(t *testing.T) {
 	dir := t.TempDir()
-	now := time.Now()
+	now := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
 
 	var keep, drop []string
 	// Retention window (0..retain days back) must survive.
@@ -42,7 +42,7 @@ func TestTrimDailyFiles_LocalTZ(t *testing.T) {
 	// Foreign prefix in the same dir must never be touched.
 	foreign := mkDaily(t, dir, "stats.", ".jsonl", now, 15, false)
 
-	trimDailyFiles(dir, "self_attrib.", SelfAttribRetainDays)
+	trimDailyFiles(dir, "self_attrib.", SelfAttribRetainDays, now)
 
 	for _, p := range keep {
 		if _, err := os.Stat(p); err != nil {
@@ -76,12 +76,12 @@ func TestHistoryRetainCoversCalendarMonth(t *testing.T) {
 
 	// 实跑一次 trim: 最坏情况(本地 31 号)要回看 31 天前的 UTC 日文件, 必须保留。
 	dir := t.TempDir()
-	now := time.Now()
+	now := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
 	var keep []string
 	for back := 0; back <= 31; back++ {
 		keep = append(keep, mkDaily(t, dir, "stats.", ".jsonl", now, back, true))
 	}
-	trimDailyFiles(dir, "stats.", HistoryRetainDays)
+	trimDailyFiles(dir, "stats.", HistoryRetainDays, now)
 	for _, p := range keep {
 		if _, err := os.Stat(p); err != nil {
 			t.Errorf("月度配额窗口内的文件被删: %s", p)
@@ -91,12 +91,12 @@ func TestHistoryRetainCoversCalendarMonth(t *testing.T) {
 
 func TestTrimDailyFiles_UTC(t *testing.T) {
 	dir := t.TempDir()
-	now := time.Now()
+	now := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
 
 	kept := mkDaily(t, dir, "stats.", ".jsonl", now, HistoryRetainDays, true)
 	dropped := mkDaily(t, dir, "stats.", ".jsonl", now, HistoryRetainDays+1, true)
 
-	trimDailyFiles(dir, "stats.", HistoryRetainDays)
+	trimDailyFiles(dir, "stats.", HistoryRetainDays, now)
 
 	if _, err := os.Stat(kept); err != nil {
 		t.Errorf("retained UTC file was deleted: %s", kept)

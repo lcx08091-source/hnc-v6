@@ -3,6 +3,40 @@
 
 /* ═════════════════════ 页面切换(方向感知 + 弹簧) ═════════════════════ */
 var ORDER = ['devices', 'apps', 'vector', 'stats', 'settings'];
+var vectorPlaceholder = document.querySelector('script[data-hnc-src]');
+var vectorLoad = null;
+
+function ensureVectorScript() {
+  if (!vectorPlaceholder || window.HNCVectorV6) return Promise.resolve();
+  if (vectorLoad) return vectorLoad;
+  vectorLoad = new Promise(function (resolve, reject) {
+    var script = document.createElement('script');
+    script.src = vectorPlaceholder.getAttribute('data-hnc-src');
+    function failed() {
+      script.remove();
+      reject(new Error('智能护航资源加载失败，点标签重试'));
+    }
+    script.onerror = failed;
+    script.onload = function () {
+      if (!window.HNCVectorV6) { failed(); return; }
+      resolve();
+    };
+    document.head.appendChild(script);
+  }).then(function () {
+    if (S.pendingVectorSync) {
+      var snapshot = S.pendingVectorSync;
+      delete S.pendingVectorSync;
+      v6IngestVectorSync(snapshot);
+    }
+    if (S.booted) v6BootInit();
+    if (S.page === 'devices') v6RefreshDevicesBannerDom();
+  }).catch(function (error) {
+    vectorLoad = null;
+    throw error;
+  });
+  return vectorLoad;
+}
+
 var RENDER = {
   devices: renderDevices,
   apps: renderApps,
@@ -17,7 +51,16 @@ function onEnter(name) {
   };
   if (name === 'devices') { paintHero(true); loadOnlineHours(); loadUsage(); if (typeof v6RefreshSummarySilent === 'function') v6RefreshSummarySilent(); syncPrismPage(); }
   if (name === 'apps') loadApps().then(function () { if (S.page === 'apps') { renderApps(false); syncPrismPage(); } });
-  if (name === 'vector') { if (typeof onEnterVectorPage === 'function') onEnterVectorPage(); syncPrismPage(); }
+  if (name === 'vector') {
+    if (vectorPlaceholder && !window.HNCVectorV6) {
+      ensureVectorScript().then(function () {
+        if (S.page === 'vector') { RENDER.vector(false); onEnter('vector'); }
+      }).catch(function (err) { if (S.page === 'vector') toast(errText(err), 'err'); });
+      return;
+    }
+    if (typeof onEnterVectorPage === 'function') onEnterVectorPage();
+    syncPrismPage();
+  }
   if (name === 'stats') { afterAseg(); syncPrismPage(); loadUsage().then(function () { var rk = $('#pu-dev-rank'); if (rk && typeof hsMonthRankHtml === 'function') rk.innerHTML = hsMonthRankHtml(); scheduleWpSceneSync(); }); }
   if (name === 'settings') loadSettingsData().then(function () { if (S.page === 'settings') { renderSettings(false); syncPrismPage(); } if (S.cfg.clsact_bpf_mode === 'on' && !S.clsact) clsactCheck(true); });
   schedulePoll(50);
@@ -35,6 +78,7 @@ function go(name) {
   if (ORDER.indexOf(name) < 0) return;
   markTabBtn(name);
   if (name === S.page) {
+    if (name === 'vector' && vectorPlaceholder && !window.HNCVectorV6) onEnter(name);
     $('#p-' + name).scrollTo({ top: 0, behavior: motionOn() ? 'smooth' : 'auto' });
     syncTab(name);
     if (name === 'apps' && typeof paintAppsDot === 'function') paintAppsDot();
@@ -2600,6 +2644,11 @@ function boot(retry) {
     loadAlerts(); loadOffload();
     loadOnlineHours(); loadUsage(); startSlowPolls(); startSSE();
     if (typeof v6BootInit === 'function') v6BootInit();
+    else if (vectorPlaceholder && S.page !== 'vector') {
+      setTimeout(function () {
+        ensureVectorScript().catch(function () { /* 打开护航页时可再次加载。 */ });
+      }, 1200);
+    }
     loadEncdns().then(function (e) { if (e) S.devices.forEach(function (x) { if (S.open[x.mac] || S.sel === x.mac) refreshCard(x.mac); }); });   // 设备卡的按设备加密 DNS
     api.getSafe('/api/alert_config', null, null).then(function (r) { if (r) { S.alertCfg = r; paintUsage(); } });
     if (retry) toast('已连接 HNC 后端');
@@ -2625,6 +2674,7 @@ var saved = LS.get('hnc6.page', 'devices');
 if (ORDER.indexOf(saved) >= 0) S.page = saved;
 $$('.page').forEach(function (p) { p.classList.toggle('on', p.getAttribute('data-page') === S.page); });
 RENDER[S.page](true);
+if (S.page === 'vector' && vectorPlaceholder) onEnter('vector');
 if (typeof navSync === 'function') navSync();
 layoutLens(); syncTab(S.page, true);
 // v6.1.0-rc.10: .tabbar-bg 已解耦底栏 Backdrop-Root，layoutLens 就位后统一由 rebindHyaliteTargets 挂载 #lens 真折射放大与 RGB 色散

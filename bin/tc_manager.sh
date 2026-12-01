@@ -2809,7 +2809,7 @@ restore_rules() {
     # v5.9.0: 侧信道失败计数(iptables mark / blacklist_add)。此前这些返回值被
     # 静默丢弃 —— gate/mac 自阻塞时代每台设备的 mark 都超时失败且无人知晓。
     # 失败不中断循环(尽力恢复其余设备),但计数>0 时 restore 最终 rc=1。
-    local restore_side_fail=0
+    local restore_side_fail=0 restore_tc_fail=0
     export HNC_SKIP_INNER_V6_SYNC=1
     for mac in $macs; do
         # v5.9.1 P1: 续租失败 = 锁已易主(被陈旧回收交给别人)。必须立即中止:
@@ -2960,6 +2960,7 @@ restore_rules() {
             restore_fail_streak=0
         else
             restore_fail_streak=$((restore_fail_streak + 1))
+            restore_tc_fail=$((restore_tc_fail + 1))
             log_error "restore_rules: failed for $mac mark=$mark_id streak=$restore_fail_streak"
             if [ "$restore_fail_streak" -ge 2 ]; then
                 log_error "restore_rules: abort after 2 consecutive failures to avoid holding gate_lock/UI stall"
@@ -2968,7 +2969,10 @@ restore_rules() {
         fi
         # rc20: 恢复每设备「低延迟」AQM 叶子(set_all 之后, 延迟未占叶子时才生效)
         if [ "$want_sqm" = "1" ]; then
-            set_sqm "$iface" "$mark_id" on "$ip" >/dev/null 2>&1 || log "  restore: set_sqm on failed for $mac"
+            if ! set_sqm "$iface" "$mark_id" on "$ip" >/dev/null 2>&1; then
+                restore_tc_fail=$((restore_tc_fail + 1))
+                log_error "restore_rules: set_sqm on failed for $mac"
+            fi
         fi
     done
     unset HNC_SKIP_INNER_V6_SYNC
@@ -3010,9 +3014,8 @@ restore_rules() {
     # T1 tier: ensure clsact BPF filter persists across restore
     _hnc_install_clsact_bpf "$iface"
 
-    if [ "${restore_side_fail:-0}" -gt 0 ]; then
-        log_error "restore_rules: $restore_side_fail side-channel failures (iptables mark/blacklist_add), see errors above"
-        log "Restore complete (with $restore_side_fail side failures)"
+    if [ "$restore_side_fail" -gt 0 ] || [ "$restore_tc_fail" -gt 0 ]; then
+        log_error "restore_rules: $restore_tc_fail tc failures, $restore_side_fail firewall failures"
         return 1
     fi
     log "Restore complete"

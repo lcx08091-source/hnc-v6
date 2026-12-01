@@ -132,27 +132,29 @@ type dataplaneCounters struct {
 var dpStats dataplaneCounters
 
 type HTBClassStat struct {
-	ClassID    string `json:"class_id"`
-	Parent     string `json:"parent"`
-	HandleRaw  uint32 `json:"handle_raw"`
-	ParentRaw  uint32 `json:"parent_raw"`
-	RateBps    uint64 `json:"rate_bps"`
-	CeilBps    uint64 `json:"ceil_bps"`
-	RateKbit   uint64 `json:"rate_kbit"`
-	CeilKbit   uint64 `json:"ceil_kbit"`
-	Buffer     uint32 `json:"buffer"`
-	CBuffer    uint32 `json:"cbuffer"`
-	Quantum    uint32 `json:"quantum"`
-	Level      uint32 `json:"level"`
-	Prio       uint32 `json:"prio"`
-	SentBytes  uint64 `json:"sent_bytes"`
-	SentPkts   uint32 `json:"sent_pkts"`
-	SentPkts64 uint64 `json:"sent_pkts64"`
-	QLen       uint32 `json:"qlen"`
-	Backlog    uint32 `json:"backlog"`
-	Drops      uint32 `json:"drops"`
-	Requeues   uint32 `json:"requeues"`
-	Overlimits uint32 `json:"overlimits"`
+	ByteStatsPresent  bool   `json:"-"`
+	QueueStatsPresent bool   `json:"-"`
+	ClassID           string `json:"class_id"`
+	Parent            string `json:"parent"`
+	HandleRaw         uint32 `json:"handle_raw"`
+	ParentRaw         uint32 `json:"parent_raw"`
+	RateBps           uint64 `json:"rate_bps"`
+	CeilBps           uint64 `json:"ceil_bps"`
+	RateKbit          uint64 `json:"rate_kbit"`
+	CeilKbit          uint64 `json:"ceil_kbit"`
+	Buffer            uint32 `json:"buffer"`
+	CBuffer           uint32 `json:"cbuffer"`
+	Quantum           uint32 `json:"quantum"`
+	Level             uint32 `json:"level"`
+	Prio              uint32 `json:"prio"`
+	SentBytes         uint64 `json:"sent_bytes"`
+	SentPkts          uint32 `json:"sent_pkts"`
+	SentPkts64        uint64 `json:"sent_pkts64"`
+	QLen              uint32 `json:"qlen"`
+	Backlog           uint32 `json:"backlog"`
+	Drops             uint32 `json:"drops"`
+	Requeues          uint32 `json:"requeues"`
+	Overlimits        uint32 `json:"overlimits"`
 }
 
 func useNativeDataplane(hncDir string) bool {
@@ -671,6 +673,7 @@ func parseTCClassDumpMsgs(b []byte, wantIfIndex int) (map[string]HTBClassStat, e
 						if len(nval) < 12 {
 							return nil, errors.New("rtnl stats2: truncated TCA_STATS_BASIC")
 						}
+						st.ByteStatsPresent = true
 						st.SentBytes = binary.LittleEndian.Uint64(nval[0:8])
 						st.SentPkts = binary.LittleEndian.Uint32(nval[8:12])
 					case rtnlTcaStatsPkt64:
@@ -682,6 +685,7 @@ func parseTCClassDumpMsgs(b []byte, wantIfIndex int) (map[string]HTBClassStat, e
 						if len(nval) < 20 {
 							return nil, errors.New("rtnl stats2: truncated TCA_STATS_QUEUE")
 						}
+						st.QueueStatsPresent = true
 						st.QLen = binary.LittleEndian.Uint32(nval[0:4])
 						st.Backlog = binary.LittleEndian.Uint32(nval[4:8])
 						st.Drops = binary.LittleEndian.Uint32(nval[8:12])
@@ -698,10 +702,16 @@ func parseTCClassDumpMsgs(b []byte, wantIfIndex int) (map[string]HTBClassStat, e
 				gotStats2 = true
 			case rtnlTcaStats:
 				if !gotStats2 && len(aval) >= 20 {
+					st.ByteStatsPresent = true
 					st.SentBytes = binary.LittleEndian.Uint64(aval[0:8])
 					st.SentPkts = binary.LittleEndian.Uint32(aval[8:12])
 					st.Drops = binary.LittleEndian.Uint32(aval[12:16])
 					st.Overlimits = binary.LittleEndian.Uint32(aval[16:20])
+					if len(aval) >= 36 {
+						st.QueueStatsPresent = true
+						st.QLen = binary.LittleEndian.Uint32(aval[28:32])
+						st.Backlog = binary.LittleEndian.Uint32(aval[32:36])
+					}
 				}
 			}
 			nadv := (alen + 3) &^ 3

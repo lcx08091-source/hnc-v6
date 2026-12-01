@@ -27,11 +27,12 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"syscall"
 	"time"
 
 	"hnc.io/dpid/ifacehint"
 	"hnc.io/dpid/nlroute"
+
+	"hnc.io/dpid/safeexec"
 )
 
 // ── 可注入点(native_test 用) ──────────────────────────────────────
@@ -55,15 +56,7 @@ var (
 		ctx, cancel := context.WithTimeout(context.Background(), nativeExecTimeout)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, resolveSysBinPath(name), args...)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Cancel = func() error {
-			if cmd.Process != nil && cmd.Process.Pid > 0 {
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				return cmd.Process.Kill()
-			}
-			return nil
-		}
-		cmd.WaitDelay = time.Second
+		safeexec.Harden(cmd, time.Second)
 		b, err := cmd.CombinedOutput()
 		rc := 0
 		if ctx.Err() == context.DeadlineExceeded {
@@ -134,15 +127,7 @@ func runIfaceDetect() {
 	cmd := exec.CommandContext(ctx, shellPath(), binDir+"/hnc_iface.sh", "get")
 	cmd.Env = os.Environ()
 	cmd.Stdout, cmd.Stderr = nil, nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
-	cmd.WaitDelay = time.Second
+	safeexec.Harden(cmd, time.Second)
 	err := cmd.Run()
 	rc := 0
 	if ctx.Err() == context.DeadlineExceeded {

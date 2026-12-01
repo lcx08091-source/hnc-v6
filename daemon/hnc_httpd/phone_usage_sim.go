@@ -23,11 +23,9 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -89,16 +87,6 @@ func puSanitizedAndroidEnvFrom(rawEnv []string) []string {
 func puPrepareExecCmd(cmd *exec.Cmd) *exec.Cmd {
 	cmd = hardenCmd(cmd)
 	cmd.Env = puSanitizedAndroidEnv()
-	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Cancel = func() error {
-			if cmd.Process != nil && cmd.Process.Pid > 0 {
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				return cmd.Process.Kill()
-			}
-			return nil
-		}
-	}
 	cmd.WaitDelay = 400 * time.Millisecond
 	return cmd
 }

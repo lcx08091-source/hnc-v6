@@ -1346,6 +1346,8 @@ function applyVectorSyncPayload(r) {
   }
   if (typeof v6IngestVectorSync === 'function') {
     try { v6IngestVectorSync(r); } catch (_) {}
+  } else {
+    S.pendingVectorSync = r;
   }
   return got;
 }

@@ -42,6 +42,8 @@ import (
 	"hnc.io/dpid/activity"
 	"hnc.io/dpid/alert"
 	"hnc.io/dpid/tzlocal"
+
+	"hnc.io/dpid/safeexec"
 )
 
 // ─── constants ───────────────────────────────────────────────────────────
@@ -497,15 +499,7 @@ func runAction(name string, args ...string) actionResult {
 	cmd := exec.CommandContext(ctx, shellPath(), cmdArgs...)
 	cmd.Env = os.Environ()
 	// Isolate from our own pgrp so action kills don't propagate to us.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
-	cmd.WaitDelay = 2 * time.Second
+	safeexec.Harden(cmd, 2*time.Second)
 
 	touchMainLoopStep()
 	out, err := cmd.Output()
@@ -545,15 +539,7 @@ func runBoundedShellScript(timeout time.Duration, scriptPath string, args ...str
 	cmd.Env = os.Environ()
 	// nil = /dev/null, 避免创建管道导致后台孙进程阻塞 Wait
 	cmd.Stdout, cmd.Stderr = nil, nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
-	cmd.WaitDelay = 2 * time.Second
+	safeexec.Harden(cmd, 2*time.Second)
 	_ = cmd.Run()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		logf("WARN: script %s timed out after %v (killed process group)", filepath.Base(scriptPath), timeout)
@@ -842,15 +828,7 @@ func runDNSTakeoverRemove() {
 	cmd := exec.CommandContext(ctx, shellPath(), hncDir+"/bin/dns_takeover.sh", "remove")
 	cmd.Env = os.Environ()
 	cmd.Stdout, cmd.Stderr = nil, nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
-	cmd.WaitDelay = 2 * time.Second
+	safeexec.Harden(cmd, 2*time.Second)
 	_ = cmd.Run()
 }
 

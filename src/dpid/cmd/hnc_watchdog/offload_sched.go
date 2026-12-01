@@ -28,10 +28,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"hnc.io/dpid/nlroute"
+
+	"hnc.io/dpid/safeexec"
 )
 
 const (
@@ -137,15 +138,7 @@ func runOffloadPlan() string {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, shellPath(), binDir+"/hnc_offload_guard.sh", "plan")
 	cmd.Env = os.Environ()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil || cmd.Process.Pid <= 0 {
-			return nil
-		}
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		return cmd.Process.Kill()
-	}
-	cmd.WaitDelay = 2 * time.Second
+	safeexec.Harden(cmd, 2*time.Second)
 	out, err := cmd.Output()
 	rc := 0
 	if ee, ok := err.(*exec.ExitError); ok {
@@ -350,15 +343,7 @@ func execClsactCheck(iface string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), clsactCheckTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binDir+"/hnc_clsact_ctl", "check", iface)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
-	cmd.WaitDelay = time.Second
+	safeexec.Harden(cmd, time.Second)
 	b, err := cmd.CombinedOutput()
 	if err != nil {
 		return ""

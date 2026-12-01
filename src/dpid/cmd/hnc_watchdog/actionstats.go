@@ -32,6 +32,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"hnc.io/dpid/runfs"
 )
 
 // actionNormalRC 每个动作「正常非零返回码」表(其余非零码都算失败)。
@@ -225,6 +227,9 @@ var wdAtomicSeq atomic.Uint64
 
 // wdWriteAtomic 同目录唯一临时文件写完 fsync 再 rename, 任何一步失败(含 ENOSPC)立即删除 .tmp。
 func wdWriteAtomic(path string, data []byte, mode os.FileMode) error {
+	if err := runfs.CheckWrite(path, len(data)); err != nil {
+		return err
+	}
 	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), wdAtomicSeq.Add(1))
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
 	if err != nil {

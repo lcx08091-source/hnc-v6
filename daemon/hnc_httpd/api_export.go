@@ -145,16 +145,6 @@ func runIsolatedGetpropBin(timeout time.Duration, binPath string, args ...string
 	defer cancel()
 	cmd := hardenCmd(osExec.CommandContext(ctx, binPath, args...))
 	cmd.Env = hubSanitizedAndroidEnv()
-	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Cancel = func() error {
-			if cmd.Process != nil && cmd.Process.Pid > 0 {
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				return cmd.Process.Kill()
-			}
-			return nil
-		}
-	}
 	cmd.WaitDelay = 400 * time.Millisecond
 	out, err := cmd.Output()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {

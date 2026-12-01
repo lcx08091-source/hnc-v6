@@ -4,30 +4,8 @@
 
 package main
 
-import (
-	"os/exec"
-	"syscall"
-)
+import "syscall"
 
 func detachedSysProcAttr() *syscall.SysProcAttr {
 	return nil
-}
-
-func hardenCmdSysProc(cmd *exec.Cmd) {
-	if cmd == nil {
-		return
-	}
-	if cmd.Cancel != nil {
-		cmd.Cancel = func() error {
-			killCmdProcessGroup(cmd)
-			return nil
-		}
-	}
-}
-
-func killCmdProcessGroup(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	_ = cmd.Process.Kill()
 }

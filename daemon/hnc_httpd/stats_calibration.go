@@ -37,12 +37,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -423,8 +421,8 @@ type calInput struct {
 	Xt         *nsDump // dumpsys netstats --full
 	Uid        *nsDump // dumpsys netstats --uid(UID 段开机以来)
 	Subs       []calSub
-	Days       []*puDay      // HNC cycleStart..now
-	Earliest   string        // HNC 最早的日文件(YYYYMMDD)
+	Days       []*puDay // HNC cycleStart..now
+	Earliest   string   // HNC 最早的日文件(YYYYMMDD)
 	BootTime   int64
 	AnchorAt   map[int]int64 // slot -> 手动校准锚点设置时刻 Unix 秒(可选)
 }
@@ -765,16 +763,6 @@ func calRunCmd(timeout time.Duration, name string, args ...string) (string, erro
 	defer cancel()
 	cmd := puPrepareExecCmd(exec.CommandContext(ctx, path, args...))
 	cmd.Env = puSanitizedAndroidEnv()
-	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Cancel = func() error {
-			if cmd.Process != nil && cmd.Process.Pid > 0 {
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				return cmd.Process.Kill()
-			}
-			return nil
-		}
-	}
 	cmd.WaitDelay = 400 * time.Millisecond
 	w := &calCapWriter{max: calCmdMaxOut}
 	cmd.Stdout = w
@@ -1100,6 +1088,7 @@ func calUsable(r *calResult, cycleStart time.Time, now time.Time) bool {
 // calShouldAutoPromote 统一判定 auto 模式下是否自动采信系统 NetworkStats 作为该卡周期主数值:
 //  1. 实时双快照窗口确认 IPA/MDDP 硬件加速分流漏计(OffloadKind=="hw" && OffloadGapSource=="live_window"); 或
 //  2. HNC 未满整计费周期(!WindowFull)且系统统计比 HNC 多出超过 64MB。
+//
 // 注意: 当 WindowFull == true 且仅有单次 cycle_window 历史差值时不抢切, 保持 primary_source == "hnc"。
 func calShouldAutoPromote(mode string, r *calResult, c calCellSim, hncUsed uint64) bool {
 	if mode != "auto" || r == nil {

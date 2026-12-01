@@ -1,0 +1,183 @@
+package webasset
+
+import (
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Cache struct {
+	mu       sync.Mutex
+	files    map[string]cachedFile
+	index    *Asset
+	indexKey string
+}
+
+type cachedFile struct {
+	info  os.FileInfo
+	asset *Asset
+}
+
+type Asset struct {
+	body       []byte
+	revision   string
+	modified   time.Time
+	gzipOnce   sync.Once
+	compressed []byte
+}
+
+func newAsset(body []byte, modified time.Time) *Asset {
+	digest := sha256.Sum256(body)
+	return &Asset{body: body, revision: hex.EncodeToString(digest[:]), modified: modified}
+}
+
+func (c *Cache) Read(path string) (*Asset, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || st.Size() == 0 {
+		return nil, os.ErrNotExist
+	}
+	if cached, ok := c.files[path]; ok && os.SameFile(st, cached.info) &&
+		st.Size() == cached.info.Size() && st.ModTime() == cached.info.ModTime() {
+		return cached.asset, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	st, err = file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	body, err := io.ReadAll(file)
+	if err != nil {
+		return nil, err
+	}
+	if len(body) == 0 {
+		return nil, os.ErrNotExist
+	}
+	asset := newAsset(body, st.ModTime())
+	if c.files == nil {
+		c.files = make(map[string]cachedFile)
+	}
+	c.files[path] = cachedFile{info: st, asset: asset}
+	return asset, nil
+}
+
+func (a *Asset) Revision() string {
+	return a.revision
+}
+
+// Index adds content revisions to HTTP references. The on-disk HTML keeps its
+// original relative URLs for the manager WebView and offline previews.
+func (c *Cache) Index(index *Asset, names []string, deferredScript string, lookup func(string) (*Asset, error)) *Asset {
+	var revisions strings.Builder
+	var replacements []string
+	revisions.WriteString(index.revision)
+	for _, name := range names {
+		asset, err := lookup(name)
+		if err != nil {
+			revisions.WriteByte('-')
+			continue
+		}
+		revisions.WriteString(asset.revision)
+		for _, attr := range []string{"href", "src"} {
+			prefix := attr + "=\"" + name
+			stamped := prefix + "?v=" + asset.revision + "\""
+			if attr == "src" && name == deferredScript {
+				replacements = append(replacements, "<script "+prefix+"\"", "<script data-hnc-"+stamped)
+			} else {
+				replacements = append(replacements, prefix+"\"", stamped)
+			}
+		}
+	}
+	key := revisions.String()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.index == nil || c.indexKey != key {
+		body := strings.NewReplacer(replacements...).Replace(string(index.body))
+		c.index = newAsset([]byte(body), time.Time{})
+		c.indexKey = key
+	}
+	return c.index
+}
+
+func (a *Asset) Serve(w http.ResponseWriter, r *http.Request, name, contentType, cacheControl string) {
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", cacheControl)
+	w.Header().Add("Vary", "Accept-Encoding")
+
+	gzipQ, identityQ := encodingQualities(r.Header.Values("Accept-Encoding"))
+	body := a.body
+	etag := a.revision
+	if gzipQ > 0 && (identityQ == 0 || gzipQ >= identityQ && r.Header.Get("Range") == "") {
+		a.gzipOnce.Do(func() {
+			var compressed bytes.Buffer
+			zw, _ := gzip.NewWriterLevel(&compressed, gzip.BestCompression)
+			_, _ = zw.Write(a.body)
+			_ = zw.Close()
+			a.compressed = compressed.Bytes()
+		})
+		body = a.compressed
+		etag += "-gzip"
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	} else if identityQ == 0 {
+		http.Error(w, "unsupported content encoding", http.StatusNotAcceptable)
+		return
+	}
+	w.Header().Set("ETag", "\""+etag+"\"")
+	http.ServeContent(w, r, name, a.modified, bytes.NewReader(body))
+}
+
+func encodingQualities(headers []string) (gzipQ, identityQ float64) {
+	gzipQ, identityQ, wildcard := -1.0, -1.0, -1.0
+	for _, header := range headers {
+		for item := range strings.SplitSeq(header, ",") {
+			name, params, _ := strings.Cut(item, ";")
+			q := 1.0
+			for param := range strings.SplitSeq(params, ";") {
+				key, value, found := strings.Cut(param, "=")
+				if found && strings.EqualFold(strings.TrimSpace(key), "q") {
+					var err error
+					q, err = strconv.ParseFloat(strings.TrimSpace(value), 64)
+					if err != nil || !(q >= 0 && q <= 1) {
+						q = 0
+					}
+				}
+			}
+			switch strings.ToLower(strings.TrimSpace(name)) {
+			case "gzip":
+				gzipQ = q
+			case "identity":
+				identityQ = q
+			case "*":
+				wildcard = q
+			}
+		}
+	}
+	if gzipQ < 0 {
+		gzipQ = max(0, wildcard)
+	}
+	if identityQ < 0 {
+		identityQ = 1
+		if wildcard == 0 {
+			identityQ = 0
+		}
+	}
+	return gzipQ, identityQ
+}
