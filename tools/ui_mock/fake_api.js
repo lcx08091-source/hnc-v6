@@ -17,7 +17,7 @@
   }
 
   var META = window.__HNC_MOCK_META || {};
-  var VER = (META.version && !/^(dev|unknown)$/i.test(String(META.version).trim())) ? META.version : 'v6.1.0-rc.11', VCODE = String(META.versionCode || '6009311');
+  var VER = (META.version && !/^(dev|unknown)$/i.test(String(META.version).trim())) ? META.version : 'v6.1.0-rc.12', VCODE = String(META.versionCode || '6009312');
   var GB = 1073741824, MB = 1048576, KB = 1024;
   var IFACE = 'wlan2', GW = '192.168.43.1', MOCK_HS_ACTIVE = true;
 
@@ -815,26 +815,26 @@
     });
     var idb = 0.89;
     var MOCK_L3_SUBS = [
-      'hnc-curated-v6.1.0-rc.11-dedup#00-core-meta',
-      'hnc-curated-v6.1.0-rc.11#01-short-video', 'hnc-curated-v6.1.0-rc.11#02-video-live', 'hnc-curated-v6.1.0-rc.11#03-social-im',
-      'hnc-curated-v6.1.0-rc.11#04-games-cn', 'hnc-curated-v6.1.0-rc.11#05-games-global', 'hnc-curated-v6.1.0-rc.11#06-shopping-life',
-      'hnc-curated-v6.1.0-rc.11#07-music-audio', 'hnc-curated-v6.1.0-rc.11#08-reading-news', 'hnc-curated-v6.1.0-rc.11#09-office-edu',
-      'hnc-curated-v6.1.0-rc.11#10-cloud-drive', 'hnc-curated-v6.1.0-rc.11#11-finance-bank', 'hnc-curated-v6.1.0-rc.11#12-travel-map',
-      'hnc-curated-v6.1.0-rc.11#13-ai-tools', 'hnc-curated-v6.1.0-rc.11#14-dev-tech', 'hnc-curated-v6.1.0-rc.11#15-app-stores',
-      'hnc-curated-v6.1.0-rc.11#16-oem-vendors', 'hnc-curated-v6.1.0-rc.11#17-iot-smart', 'hnc-curated-v6.1.0-rc.11#18-tv-ott',
-      'hnc-curated-v6.1.0-rc.11#19-carrier-isp', 'hnc-curated-v6.1.0-rc.11#20-gov-public', 'hnc-curated-v6.1.0-rc.11#21-auto-ev',
-      'hnc-curated-v6.1.0-rc.11#22-health-sport', 'hnc-curated-v6.1.0-rc.11#23-food-retail', 'hnc-curated-v6.1.0-rc.11#24-social-global',
-      'hnc-curated-v6.1.0-rc.11#25-stream-global', 'hnc-curated-v6.1.0-rc.11#26-browser-search', 'hnc-curated-v6.1.0-rc.11#27-mail-collab',
-      'hnc-curated-v6.1.0-rc.11#28-security-dns', 'hnc-curated-v6.1.0-rc.11#29-ad-telemetry', 'hnc-curated-v6.1.0-rc.11#30-cdn-infra',
-      'v2fly-2c892a618f4e#46-v2fly-a', 'hnc-curated-v6.1.0-rc.11#47-v2fly-b',
-      'hnc-curated-v6.1.0-rc.11#95-system-updates', 'hnc-curated-v6.1.0-rc.11#96-system-updates-v6'
+      'hnc-curated-v6.1.0-rc.12-dedup#00-core-meta',
+      'hnc-curated-v6.1.0-rc.12#01-short-video', 'hnc-curated-v6.1.0-rc.12#02-video-live', 'hnc-curated-v6.1.0-rc.12#03-social-im',
+      'hnc-curated-v6.1.0-rc.12#04-games-cn', 'hnc-curated-v6.1.0-rc.12#05-games-global', 'hnc-curated-v6.1.0-rc.12#06-shopping-life',
+      'hnc-curated-v6.1.0-rc.12#07-music-audio', 'hnc-curated-v6.1.0-rc.12#08-reading-news', 'hnc-curated-v6.1.0-rc.12#09-office-edu',
+      'hnc-curated-v6.1.0-rc.12#10-cloud-drive', 'hnc-curated-v6.1.0-rc.12#11-finance-bank', 'hnc-curated-v6.1.0-rc.12#12-travel-map',
+      'hnc-curated-v6.1.0-rc.12#13-ai-tools', 'hnc-curated-v6.1.0-rc.12#14-dev-tech', 'hnc-curated-v6.1.0-rc.12#15-app-stores',
+      'hnc-curated-v6.1.0-rc.12#16-oem-vendors', 'hnc-curated-v6.1.0-rc.12#17-iot-smart', 'hnc-curated-v6.1.0-rc.12#18-tv-ott',
+      'hnc-curated-v6.1.0-rc.12#19-carrier-isp', 'hnc-curated-v6.1.0-rc.12#20-gov-public', 'hnc-curated-v6.1.0-rc.12#21-auto-ev',
+      'hnc-curated-v6.1.0-rc.12#22-health-sport', 'hnc-curated-v6.1.0-rc.12#23-food-retail', 'hnc-curated-v6.1.0-rc.12#24-social-global',
+      'hnc-curated-v6.1.0-rc.12#25-stream-global', 'hnc-curated-v6.1.0-rc.12#26-browser-search', 'hnc-curated-v6.1.0-rc.12#27-mail-collab',
+      'hnc-curated-v6.1.0-rc.12#28-security-dns', 'hnc-curated-v6.1.0-rc.12#29-ad-telemetry', 'hnc-curated-v6.1.0-rc.12#30-cdn-infra',
+      'v2fly-2c892a618f4e#46-v2fly-a', 'hnc-curated-v6.1.0-rc.12#47-v2fly-b',
+      'hnc-curated-v6.1.0-rc.12#95-system-updates', 'hnc-curated-v6.1.0-rc.12#96-system-updates-v6'
     ];
     return {
       available: true,
       state: {
         schema_version: '2.0', generated_at: t - 2, version: VER, mode: 'af_packet', interface: MOCK_HS_ACTIVE ? IFACE : ((SIM && SIM.enabled) ? 'sim' : ''), tls_reassembly: true, ipv6_capture: true, offload_hint: false,
         uptime_s: round(up), stats: stats, clients: clients, client_count: Object.keys(clients).length, health: 'ok', rebind_count: 1,
-        unique_hostnames: 2610 + round(up / 300), unique_sni: 1843 + round(up / 400), unique_ja4: 96, l3_enabled: true, l3_rule_version: 'external-d:' + MOCK_L3_SUBS.join(','), dfp_enabled: true, dfp_rule_version: 'hnc-dfp-v6.1.0-rc.11',
+        unique_hostnames: 2610 + round(up / 300), unique_sni: 1843 + round(up / 400), unique_ja4: 96, l3_enabled: true, l3_rule_version: 'external-d:' + MOCK_L3_SUBS.join(','), dfp_enabled: true, dfp_rule_version: 'hnc-dfp-v6.1.0-rc.12',
         conntrack_available: true, conntrack_readable: true, conntrack_path: '/proc/net/nf_conntrack', conntrack_flows: 412,
         unidentified_ratio: { total_bytes: round(sumDays(1)), identified_bytes: round(sumDays(1) * idb), ratio: 1 - idb },
         evidence_summary: { total: 48211 + round(up / 10), by_source: { sni: 31022, dns: 12840, ja4: 2210, ip_owner: 2139 } },
@@ -2032,7 +2032,7 @@
   };
 
 
-  /* ═════════════ HNC v6.1.0-rc.11 · 本机+热点双栈守护、防火墙与 LeakGuard 仿真层 ═════════════ */
+  /* ═════════════ HNC v6.1.0-rc.12 · 本机+热点双栈守护、防火墙与 LeakGuard 仿真层 ═════════════ */
   function v6MockInfraGuard(host) {
     var h = String(host || '').trim().toLowerCase();
     if (!h) return null;
