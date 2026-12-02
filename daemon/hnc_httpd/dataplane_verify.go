@@ -20,7 +20,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -39,6 +38,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"hnc_httpd/internal/tcstats"
 )
 
 // ── 常量定义(显式无符号宽度, 严防 32 位 GOARCH=arm 常量溢出) ────────────
@@ -76,23 +77,8 @@ const (
 
 // ── 核心数据结构与前后端 JSON 契约 ────────────────────────────────────
 
-// TCClassStats 单个 HTB 类的真实内核统计计数(Netlink 与 tc -s 文本解析共用)。
-type DPQueueStats struct {
-	BacklogBytes uint64 `json:"backlog_bytes"`
-	QLen         uint64 `json:"qlen"`
-}
-
-type TCClassStats struct {
-	BytesUnavailable bool          `json:"-"`
-	Queue            *DPQueueStats `json:"queue"`
-	ClassID          string        `json:"class_id"`
-	ParentID         string        `json:"parent_id,omitempty"`
-	SentBytes        uint64        `json:"sent_bytes"`
-	SentPkts         uint64        `json:"sent_pkts"`
-	Drops            uint64        `json:"drops"`
-	Overlimits       uint64        `json:"overlimits"`
-	Requeues         uint64        `json:"requeues,omitempty"`
-}
+type DPQueueStats = tcstats.Queue
+type TCClassStats = tcstats.Class
 
 // DataplaneBPFMaps BPF Map 与 clsact / ifb0 挂载核验状态。
 type DataplaneBPFMaps struct {
@@ -148,6 +134,8 @@ type DataplaneAppClassEntry struct {
 
 // DataplaneDeviceEntry 单台受控设备的数据面核验结果。
 type DataplaneDeviceEntry struct {
+	DownKernelCeilKbps    uint64                   `json:"down_kernel_ceil_kbps,omitempty"`
+	UpKernelCeilKbps      uint64                   `json:"up_kernel_ceil_kbps,omitempty"`
 	DownQueue             *DPQueueStats            `json:"down_queue"`
 	UpQueue               *DPQueueStats            `json:"up_queue"`
 	DownObservedKbpsReady bool                     `json:"down_observed_kbps_ready"`
@@ -425,11 +413,12 @@ func dispatchDataplaneVerifyAction(s *server, action string, p map[string]string
 		return actionResp{}, false
 	}
 	if s != nil && s.hncDir != "" && (dpParamTruthy(p["resync"]) || dpParamTruthy(p["repair"])) {
-		if readHotspotIfaceName(s.hncDir) == "" {
+		iface := readHotspotIfaceName(s.hncDir)
+		if iface == "" {
 			return actionResp{OK: false, Error: "restore unavailable", Detail: "no active hotspot interface"}, true
 		}
 		_, _ = runBin(s.hncDir, "hnc_offload_guard.sh", "apply")
-		rc, detail := runBin(s.hncDir, "tc_manager.sh", "restore")
+		rc, detail := runBin(s.hncDir, "tc_manager.sh", "restore", iface)
 		InvalidateDataplaneReconcileNative(s.hncDir, "")
 		if rc != 0 {
 			return actionResp{OK: false, Error: "restore failed", Detail: fmt.Sprintf("tc restore rc=%d: %s", rc, detail)}, true
@@ -511,6 +500,7 @@ func dpConvertHTBClassStatsMap(raw map[string]HTBClassStat) map[string]TCClassSt
 		out[k] = TCClassStats{
 			Queue:            queue,
 			BytesUnavailable: !st.ByteStatsPresent,
+			CeilKbps:         st.CeilKbit,
 			ClassID:          st.ClassID,
 			ParentID:         parent,
 			SentBytes:        st.SentBytes,
@@ -521,107 +511,6 @@ func dpConvertHTBClassStatsMap(raw map[string]HTBClassStat) map[string]TCClassSt
 		}
 	}
 	return out
-}
-
-// ── 纯函数 tc -s class show 文本回退解析器 ─────────────────────────────
-
-var (
-	tcSentLineRE    = regexp.MustCompile(`Sent\s+(\d+)\s+bytes\s+(\d+)\s+pkts?\s*\(\s*dropped\s+(\d+)\s*,\s*overlimits\s+(\d+)(?:[\s,]+requeues\s+(\d+))?\s*\)`)
-	tcBacklogLineRE = regexp.MustCompile(`^backlog\s+([0-9]+)b\s+([0-9]+)p(?:\s|$)`)
-)
-
-// parseTCStatsText 解析 `tc -s class show dev <iface>` 输出文本(纯函数)。
-// 精确兼容:
-//
-//	class htb 1:2 parent 1:1 leaf 1002: prio 0 rate 10Mbit ceil 10Mbit ...
-//	 Sent 123456 bytes 789 pkt (dropped 12, overlimits 34 requeues 0)
-func parseTCStatsText(out string) map[string]TCClassStats {
-	res := make(map[string]TCClassStats)
-	if strings.TrimSpace(out) == "" {
-		return res
-	}
-
-	var cur *TCClassStats
-	flush := func() {
-		if cur != nil && cur.ClassID != "" {
-			res[cur.ClassID] = *cur
-			cur = nil
-		}
-	}
-
-	sc := bufio.NewScanner(strings.NewReader(out))
-	for sc.Scan() {
-		rawLine := sc.Text()
-		trimmed := strings.TrimSpace(rawLine)
-		if trimmed == "" {
-			continue
-		}
-		// 顶格或新一段 "class <kind> <maj:min> ..."
-		if strings.HasPrefix(trimmed, "class ") {
-			flush()
-			fields := strings.Fields(trimmed)
-			if len(fields) >= 3 && fields[1] == "htb" {
-				cid := normalizeTCClassID(fields[2])
-				parent := ""
-				for i := 3; i < len(fields); i++ {
-					if fields[i] == "root" {
-						parent = "root"
-						break
-					}
-					if fields[i] == "parent" && i+1 < len(fields) {
-						parent = normalizeTCClassID(fields[i+1])
-						break
-					}
-				}
-				cur = &TCClassStats{
-					ClassID:          cid,
-					ParentID:         parent,
-					BytesUnavailable: true,
-				}
-			}
-			continue
-		}
-		if cur == nil {
-			continue
-		}
-		if m := tcBacklogLineRE.FindStringSubmatch(trimmed); len(m) == 3 {
-			bytes, bErr := strconv.ParseUint(m[1], 10, 64)
-			pkts, pErr := strconv.ParseUint(m[2], 10, 64)
-			if bErr == nil && pErr == nil {
-				cur.Queue = &DPQueueStats{BacklogBytes: bytes, QLen: pkts}
-			}
-		}
-		if m := tcSentLineRE.FindStringSubmatch(trimmed); len(m) >= 5 {
-			var byteErr error
-			cur.SentBytes, byteErr = strconv.ParseUint(m[1], 10, 64)
-			cur.BytesUnavailable = byteErr != nil
-			cur.SentPkts, _ = strconv.ParseUint(m[2], 10, 64)
-			cur.Drops, _ = strconv.ParseUint(m[3], 10, 64)
-			cur.Overlimits, _ = strconv.ParseUint(m[4], 10, 64)
-			if len(m) >= 6 && m[5] != "" {
-				cur.Requeues, _ = strconv.ParseUint(m[5], 10, 64)
-			}
-		}
-	}
-	flush()
-	return res
-}
-
-func normalizeTCClassID(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	parts := strings.SplitN(s, ":", 2)
-	if len(parts) != 2 {
-		return s
-	}
-	maj := strings.TrimLeft(parts[0], "0")
-	if maj == "" {
-		maj = "0"
-	}
-	min := strings.TrimLeft(parts[1], "0")
-	if parts[1] != "" && min == "" {
-		min = "0"
-	}
-	return maj + ":" + min
 }
 
 // ── Go 1.27 runtime/pprof goroutineleak 零闲置开销按需采样模块 ──────────
@@ -900,10 +789,11 @@ type dpIndexedAppLimit struct {
 }
 
 type dpReadHealth struct {
-	downHTBReadOK  bool
-	tcFilterReadOK bool
-	iptFilterV4OK  bool
-	iptFilterV6OK  bool
+	downHTBReadOK   bool
+	upHTBUnreadable bool
+	tcFilterReadOK  bool
+	iptFilterV4OK   bool
+	iptFilterV6OK   bool
 }
 
 // runDataplaneVerify 执行一次完整的数据面命中核验与根因判定。
@@ -929,7 +819,7 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 
 	// 2. 读取下行热点口与上行 ifb0 的 HTB 队列统计(优先 Go 原生 Netlink, 失败自动回退 tc -s 文本)
 	downStats, downEngine, downHTBOK := dpCollectHTBStats(env, iface, hotspotActive)
-	upStats, _, _ := dpCollectHTBStats(env, uplinkIface, hotspotActive)
+	upStats, _, upHTBOK := dpCollectHTBStats(env, uplinkIface, hotspotActive)
 	engineMode := downEngine
 	if engineMode == "" {
 		engineMode = dpEngineShellCompat
@@ -944,10 +834,11 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 	iptFilterV4 := ""
 	iptFilterV6 := ""
 	readHealth := dpReadHealth{
-		downHTBReadOK:  downHTBOK,
-		tcFilterReadOK: true,
-		iptFilterV4OK:  true,
-		iptFilterV6OK:  true,
+		downHTBReadOK:   downHTBOK,
+		upHTBUnreadable: !upHTBOK,
+		tcFilterReadOK:  true,
+		iptFilterV4OK:   true,
+		iptFilterV6OK:   true,
 	}
 
 	if hotspotActive && iface != "" {
@@ -1101,7 +992,7 @@ func dpCollectHTBStats(env *dpVerifyEnv, dev string, hotspotActive bool) (map[st
 				if sErr != nil {
 					return stats, dpEngineNativeNetlink, true
 				}
-				parsed := parseTCStatsText(txt)
+				parsed := tcstats.ParseClasses(txt)
 				if len(parsed) == 0 {
 					return stats, dpEngineNativeNetlink, true
 				}
@@ -1114,7 +1005,7 @@ func dpCollectHTBStats(env *dpVerifyEnv, dev string, hotspotActive bool) (map[st
 		if err != nil {
 			return map[string]TCClassStats{}, dpEngineShellCompat, false
 		}
-		return parseTCStatsText(txt), dpEngineShellCompat, true
+		return tcstats.ParseClasses(txt), dpEngineShellCompat, true
 	}
 	return map[string]TCClassStats{}, dpEngineShellCompat, false
 }
@@ -1495,6 +1386,8 @@ func dpEvaluateDevice(
 
 	return DataplaneDeviceEntry{
 		DownQueue:             downSt.Queue,
+		DownKernelCeilKbps:    downSt.CeilKbps,
+		UpKernelCeilKbps:      upSt.CeilKbps,
 		UpQueue:               upSt.Queue,
 		DownObservedKbpsReady: downObsReady,
 		UpObservedKbpsReady:   upObsReady,
@@ -1664,6 +1557,11 @@ func dpComputeDeviceVerdictEx(
 			"内核队列缺失（可能被系统 netd 重置），点击立即重下发修复",
 			"",
 			"点击「立即重下发修复」重建下行 HTB 队列与正交掩码分类器"
+	}
+	if needUpClass && !policeActive && readHealth.upHTBUnreadable {
+		return "unavailable", "tc_up_read_failed", "上行队列不可读",
+			"无法读取内核上行流控队列，暂无法确认规则是否命中",
+			"确认 IFB 接口和 tc 查询可用后再次检验", ""
 	}
 	if needUpClass && !upClassPresent && !policeActive {
 		return "missing_class", "htb_up_class_missing", "上行队列缺失",
@@ -2223,7 +2121,7 @@ func parseTCFWFilterHandles(tcOut string) map[string]uint32 {
 		}
 		h64, err := strconv.ParseUint(hStr, 0, 32)
 		if err == nil {
-			out[normalizeTCClassID(cid)] = uint32(h64)
+			out[tcstats.NormalizeClassID(cid)] = uint32(h64)
 		}
 	}
 	return out
@@ -2233,7 +2131,7 @@ func parseTCFilterFlowIDs(tcOut string) map[string]bool {
 	out := make(map[string]bool)
 	for _, m := range tcFlowIDRE.FindAllStringSubmatch(tcOut, -1) {
 		if len(m) >= 2 {
-			out[normalizeTCClassID(m[1])] = true
+			out[tcstats.NormalizeClassID(m[1])] = true
 		}
 	}
 	return out

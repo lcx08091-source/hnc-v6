@@ -19,6 +19,16 @@
     <symbol id="cl-dataplane" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3L4.5 6.2v5.4c0 5.05 3.2 9.55 7.5 10.9 4.3-1.35 7.5-5.85 7.5-10.9V6.2L12 3z" fill="currentColor" fill-opacity=".16"/><path d="M12 3L4.5 6.2v5.4c0 5.05 3.2 9.55 7.5 10.9 4.3-1.35 7.5-5.85 7.5-10.9V6.2L12 3z"/><path d="M7.5 12.2h2.4l1.6-3.2 2.2 6 1.6-2.8h1.9"/></symbol>
   </defs>
 </svg>
+<div class="cl-section" id="release-v6-1-0-rc-12" data-version="v6.1.0-rc.12" data-version-code="6009312">
+  <div class="cl-title">v6.1.0-rc.12 · 限速自愈与 WebUI 首屏优化</div>
+  <ul>
+    <li>修复已禁用限速被恢复、多行配置漏读和锁竞争导致旧限速失效。</li>
+    <li>单台设备的 HTB 类丢失时重放规则并保留根队列。诊断显示配置值、内核上限和实测速率。</li>
+    <li>压缩经典脚本，默认 HTTP 首屏 JavaScript 约 683 KB，并按主题加载折射脚本。</li>
+    <li>主要 Go 写入进程共用运行盘余量检查与原子替换锁。</li>
+  </ul>
+</div>
+
 <div class="cl-section" id="release-v6-1-0-rc-11" data-version="v6.1.0-rc.11" data-version-code="6009311">
   <div class="cl-title">v6.1.0-rc.11 · 后台稳定性与 WebUI 加载修复</div>
   <ul>

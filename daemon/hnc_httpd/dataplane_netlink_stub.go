@@ -24,6 +24,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"hnc.io/dpid/dataplan"
 )
 
 const (
@@ -382,13 +384,11 @@ func mbpsStrToBytesPerSec(s string) (uint64, error) {
 }
 
 func htbClassMinorForMid(mid int) (uint16, error) {
-	if mid < 1 || mid > 99 {
+	minor := dataplan.DeviceClassMinor(mid)
+	if minor == 0 {
 		return 0, fmt.Errorf("mark_id %d out of range [1,99]", mid)
 	}
-	if mid == 1 {
-		return 0x0100, nil
-	}
-	return (uint16(mid/10) << 4) | uint16(mid%10), nil
+	return minor, nil
 }
 
 func formatTCHandle(h uint32) string {

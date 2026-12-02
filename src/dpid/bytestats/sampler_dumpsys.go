@@ -32,8 +32,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"hnc.io/dpid/safeexec"
 )
 
 const (
@@ -136,17 +137,7 @@ func (s *DumpsysSampler) runOnce() (map[int]ByteCounts, error) {
 	cmd := exec.CommandContext(ctx, dumpsysCmd, dumpsysArg, dumpsysArgDetail)
 	// 完整保留宿主环境变量(BOOTCLASSPATH / SYSTEMSERVERCLASSPATH / ANDROID_*), 严禁清空。
 	cmd.Env = os.Environ()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err == nil {
-				return nil
-			}
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
-	cmd.WaitDelay = 2 * time.Second
+	safeexec.Harden(cmd, 2*time.Second)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("dumpsys exec: %w", err)

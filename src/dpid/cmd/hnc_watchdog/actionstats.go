@@ -26,7 +26,6 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"sort"
 	"sync"
@@ -227,33 +226,7 @@ var wdAtomicSeq atomic.Uint64
 
 // wdWriteAtomic 同目录唯一临时文件写完 fsync 再 rename, 任何一步失败(含 ENOSPC)立即删除 .tmp。
 func wdWriteAtomic(path string, data []byte, mode os.FileMode) error {
-	if err := runfs.CheckWrite(path, len(data)); err != nil {
-		return err
-	}
-	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), wdAtomicSeq.Add(1))
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return runfs.WriteAtomic(path, data, mode, false)
 }
 
 // flush 原子写 run/watchdog_actions.json(tmp + fsync + rename)。

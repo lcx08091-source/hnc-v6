@@ -1,11 +1,11 @@
 // Package nlroute —— v5.29 T1(M2) / v6.1 RC2: 只读 NETLINK_ROUTE 查询, 纯 syscall 无依赖。
 //
 // 用途:
-//   1. 看门狗原生健康检查(native.go): RTM_GETQDISC + NLM_F_DUMP 查根/子队列 htb;
-//   2. 上行链路健康检查(native.go): RTM_GETTFILTER + NLM_F_DUMP 查 ingress/clsact
-//      (0xfffffff2 / 0xfffffff1 / 0xffff0000)是否存在指向目标 ifb0 ifindex 的 mirred 动作;
-//   3. clsact 周期探活(offload_sched.go): RTM_GETTFILTER 查 0xfffffff2 / 0xfffffff3
-//      是否存在 bpf 过滤器并核验 /sys/fs/bpf/hnc/ip_mark_map 可访问, 省去每 10s fork 子进程。
+//  1. 看门狗原生健康检查(native.go): RTM_GETQDISC + NLM_F_DUMP 查根/子队列 htb;
+//  2. 上行链路健康检查(native.go): RTM_GETTFILTER + NLM_F_DUMP 查 ingress/clsact
+//     (0xfffffff2 / 0xfffffff1 / 0xffff0000)是否存在指向目标 ifb0 ifindex 的 mirred 动作;
+//  3. clsact 周期探活(offload_sched.go): RTM_GETTFILTER 查 0xfffffff2 / 0xfffffff3
+//     是否存在 bpf 过滤器并核验 /sys/fs/bpf/hnc/ip_mark_map 可访问, 省去每 10s fork 子进程。
 //
 // 约束:
 //   - 只读。不做任何写操作(加 / 删 qdisc 与 filter 仍走 tc / hnc_clsact_ctl / shell 修复路径);
@@ -33,11 +33,14 @@ const (
 
 	rtmNewQdisc   = 36 // RTM_NEWQDISC (0x24)
 	rtmGetQdisc   = 38 // RTM_GETQDISC (0x26)
+	rtmNewTClass  = 40
+	rtmGetTClass  = 42
 	rtmNewTFilter = 44 // RTM_NEWTFILTER (0x2c)
 	rtmGetTFilter = 46 // RTM_GETTFILTER (0x2e)
 
-	nlmFRequest = 0x001
-	nlmFDump    = 0x300 // NLM_F_ROOT | NLM_F_MATCH
+	nlmFRequest  = 0x001
+	nlmFDump     = 0x300 // NLM_F_ROOT | NLM_F_MATCH
+	nlmFDumpIntr = 0x10
 
 	nlaTypeMask = 0x3FFF // ~(NLA_F_NESTED | NLA_F_NET_BYTEORDER)
 
@@ -189,13 +192,17 @@ func sendTcDumpReq(fd int, msgType uint16, seq uint32, ifindex int, parent uint3
 }
 
 func dumpQdiscsFromChunks(recv func() ([]byte, error), seq uint32, ifindex int) ([]Qdisc, error) {
+	return dumpTCObjectsFromChunks(recv, seq, ifindex, rtmNewQdisc)
+}
+
+func dumpTCObjectsFromChunks(recv func() ([]byte, error), seq uint32, ifindex int, messageType uint16) ([]Qdisc, error) {
 	var out []Qdisc
 	for {
 		chunk, err := recv()
 		if err != nil {
 			return nil, err
 		}
-		qs, done, perr := parseQdiscMsgsSeq(chunk, seq)
+		qs, done, perr := parseTCObjectsSeq(chunk, seq, messageType)
 		if perr != nil {
 			return nil, perr
 		}
@@ -278,6 +285,44 @@ func QdiscList(ifindex int) ([]Qdisc, error) {
 	defer syscall.Close(fd)
 	buf := make([]byte, 1<<16)
 	return dumpQdiscsOnFD(fd, 1, ifindex, buf)
+}
+
+// HTBClassHandles 读取指定接口的 HTB 类句柄。
+func HTBClassHandles(ifindex int) (map[uint32]bool, error) {
+	if ifindex <= 0 {
+		return nil, errors.New("nlroute: bad ifindex")
+	}
+	fd, err := openRouteSocket()
+	if err != nil {
+		return nil, err
+	}
+	defer syscall.Close(fd)
+	if err := sendTcDumpReq(fd, rtmGetTClass, 1, ifindex, 0); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 1<<16)
+	classes, err := dumpTCObjectsFromChunks(func() ([]byte, error) {
+		var n int
+		var err error
+		buf, n, err = recvNetlinkPacket(fd, buf)
+		if err != nil {
+			return nil, fmt.Errorf("nlroute: recv: %w", err)
+		}
+		if n <= 0 {
+			return nil, errors.New("nlroute: empty recv")
+		}
+		return buf[:n], nil
+	}, 1, ifindex, rtmNewTClass)
+	if err != nil {
+		return nil, err
+	}
+	handles := make(map[uint32]bool, len(classes))
+	for _, class := range classes {
+		if class.Kind == "htb" {
+			handles[class.Handle] = true
+		}
+	}
+	return handles, nil
 }
 
 // FilterList 查询指定网卡 ifindex 与挂载点 parent(如 TC_H_CLSACT_INGRESS)上的全部 tc 过滤器。
@@ -424,6 +469,10 @@ func parseQdiscMsgs(b []byte) ([]Qdisc, bool, error) {
 }
 
 func parseQdiscMsgsSeq(b []byte, wantSeq uint32) ([]Qdisc, bool, error) {
+	return parseTCObjectsSeq(b, wantSeq, rtmNewQdisc)
+}
+
+func parseTCObjectsSeq(b []byte, wantSeq uint32, messageType uint16) ([]Qdisc, bool, error) {
 	var out []Qdisc
 	native := binary.LittleEndian
 	for off := 0; off < len(b); {
@@ -449,6 +498,10 @@ func parseQdiscMsgsSeq(b []byte, wantSeq uint32) ([]Qdisc, bool, error) {
 			continue
 		}
 
+		if native.Uint16(msg[6:8])&nlmFDumpIntr != 0 {
+			return nil, false, errors.New("nlroute: traffic-control dump interrupted")
+		}
+
 		switch msgType {
 		case syscall.NLMSG_NOOP:
 			continue
@@ -457,8 +510,8 @@ func parseQdiscMsgsSeq(b []byte, wantSeq uint32) ([]Qdisc, bool, error) {
 		case nlMsgError:
 			return nil, false, decodeNlMsgError(msg)
 		}
-		if msgType != rtmNewQdisc {
-			continue // 其他类型(如 RTM_NEWTCLASS 混进来)跳过
+		if msgType != messageType {
+			continue
 		}
 		if len(msg) < nlMsgHdrLen+sizeofTcMsg {
 			return nil, false, errors.New("nlroute: truncated tcmsg")

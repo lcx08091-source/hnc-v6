@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ type Asset struct {
 	modified   time.Time
 	gzipOnce   sync.Once
 	compressed []byte
+	gzipETag   string
 }
 
 func newAsset(body []byte, modified time.Time) *Asset {
@@ -83,7 +85,7 @@ func (a *Asset) Revision() string {
 
 // Index adds content revisions to HTTP references. The on-disk HTML keeps its
 // original relative URLs for the manager WebView and offline previews.
-func (c *Cache) Index(index *Asset, names []string, deferredScript string, lookup func(string) (*Asset, error)) *Asset {
+func (c *Cache) Index(index *Asset, names []string, deferredScripts []string, lookup func(string) (*Asset, error)) *Asset {
 	var revisions strings.Builder
 	var replacements []string
 	revisions.WriteString(index.revision)
@@ -97,7 +99,7 @@ func (c *Cache) Index(index *Asset, names []string, deferredScript string, looku
 		for _, attr := range []string{"href", "src"} {
 			prefix := attr + "=\"" + name
 			stamped := prefix + "?v=" + asset.revision + "\""
-			if attr == "src" && name == deferredScript {
+			if attr == "src" && slices.Contains(deferredScripts, name) {
 				replacements = append(replacements, "<script "+prefix+"\"", "<script data-hnc-"+stamped)
 			} else {
 				replacements = append(replacements, prefix+"\"", stamped)
@@ -131,9 +133,11 @@ func (a *Asset) Serve(w http.ResponseWriter, r *http.Request, name, contentType,
 			_, _ = zw.Write(a.body)
 			_ = zw.Close()
 			a.compressed = compressed.Bytes()
+			digest := sha256.Sum256(a.compressed)
+			a.gzipETag = hex.EncodeToString(digest[:])
 		})
 		body = a.compressed
-		etag += "-gzip"
+		etag = a.gzipETag
 		w.Header().Set("Content-Encoding", "gzip")
 		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	} else if identityQ == 0 {

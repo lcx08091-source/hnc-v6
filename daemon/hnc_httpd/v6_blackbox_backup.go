@@ -36,6 +36,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"hnc_httpd/internal/tcstats"
 )
 
 const (
@@ -909,43 +911,12 @@ func (s *server) currentBlackboxActivity() (<-chan struct{}, Activity) {
 
 const v6BlackboxAutorateMaxAgeSec = 15
 
-func parseTcRateToBps(raw string) int64 {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	if s == "" || s == "0" {
-		return 0
-	}
-	idx := 0
-	for idx < len(s) && ((s[idx] >= '0' && s[idx] <= '9') || s[idx] == '.') {
-		idx++
-	}
-	if idx == 0 {
-		return 0
-	}
-	val, err := strconv.ParseFloat(s[:idx], 64)
-	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
-		return 0
-	}
-	unit := strings.TrimSpace(s[idx:])
-	switch unit {
-	case "gbit", "gbps":
-		return int64((val * 1_000_000_000.0) / 8.0)
-	case "mbit", "mbps", "":
-		return int64((val * 1_000_000.0) / 8.0)
-	case "kbit", "kbps":
-		return int64((val * 1_000.0) / 8.0)
-	case "bps", "bit":
-		return int64(val / 8.0)
-	default:
-		return 0
-	}
-}
-
 func extractStaticShaperFromRulesMap(m map[string]any) (downBps, upBps int64) {
 	if m == nil || !boolField(m, "global_shaper_enabled") {
 		return 0, 0
 	}
-	downBps = parseTcRateToBps(asString(m["global_shaper_down"]))
-	upBps = parseTcRateToBps(asString(m["global_shaper_up"]))
+	downBps = tcstats.ParseRateBytesPerSecond(asString(m["global_shaper_down"]))
+	upBps = tcstats.ParseRateBytesPerSecond(asString(m["global_shaper_up"]))
 	return downBps, upBps
 }
 

@@ -946,3 +946,45 @@ func TestCleanupRulesMarkerSuppressesRestoreAndAppLimitReplay(t *testing.T) {
 	}
 }
 
+func TestHealthDetectsLostOnlineDeviceClass(t *testing.T) {
+	e := newNatTestEnv(t)
+	e.inject(t, "wlan2", htbRoot(), nil)
+	oldNow, oldClasses := nowFn, nlHTBClassesFn
+	nowFn = func() time.Time { return time.Unix(1000, 0) }
+	t.Cleanup(func() { nowFn, nlHTBClassesFn = oldNow, oldClasses })
+	rules := `{"devices":{
+		"aa:bb:cc:dd:ee:01":{"mark_id":1,"down_mbps":25,"limit_enabled":true},
+		"aa:bb:cc:dd:ee:02":{"mark_id":2,"down_mbps":5,"limit_enabled":false},
+		"aa:bb:cc:dd:ee:03":{"mark_id":3,"down_mbps":5},
+		"aa:bb:cc:dd:ee:04":{"mark_id":4,"down_mbps":5}
+	}}`
+	devices := `{
+		"aa:bb:cc:dd:ee:01":{"iface":"wlan2","last_seen":999},
+		"aa:bb:cc:dd:ee:02":{"iface":"wlan2","last_seen":999},
+		"aa:bb:cc:dd:ee:03":{"iface":"wlan2","last_seen":800},
+		"aa:bb:cc:dd:ee:04":{"iface":"wlan1","last_seen":999}
+	}`
+	for name, data := range map[string]string{"rules.json": rules, "devices.json": devices} {
+		if err := os.WriteFile(filepath.Join(e.dataDir, name), []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	handles := map[uint32]bool{0x10001: true, 0x10100: true}
+	nlHTBClassesFn = func(index int) (map[uint32]bool, error) {
+		if index != 5 {
+			t.Fatalf("ifindex=%d", index)
+		}
+		return handles, nil
+	}
+	if got := nativeCheckHealth("wlan2"); got != natHealthOK {
+		t.Fatalf("healthy classes: got %d", got)
+	}
+	delete(handles, 0x10100)
+	if got := nativeCheckHealth("wlan2"); got != natHealthDeviceClassLost {
+		t.Fatalf("lost device class with an intact root: got %d", got)
+	}
+	nlHTBClassesFn = func(int) (map[uint32]bool, error) { return nil, syscall.EINTR }
+	if got := nativeCheckHealth("wlan2"); got != natHealthUnknown {
+		t.Fatalf("interrupted class dump: got %d", got)
+	}
+}

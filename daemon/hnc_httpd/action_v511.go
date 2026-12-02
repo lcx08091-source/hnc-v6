@@ -1020,9 +1020,11 @@ func createSyncedTempFile(path string, b []byte, perm os.FileMode) (string, erro
 }
 
 func writeFileAtomicWithPerm(path string, b []byte, perm os.FileMode) error {
-	if err := runfs.CheckWrite(path, len(b)); err != nil {
+	release, err := runfs.BeginWrite(path, len(b))
+	if err != nil {
 		return err
 	}
+	defer release()
 	tmp, err := createSyncedTempFile(path, b, perm)
 	if err != nil {
 		return err

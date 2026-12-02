@@ -753,11 +753,23 @@ function wrapHyaliteHandle(el, rawHandle) {
   };
 }
 
+var hyaliteRequested = false;
 function rebindHyaliteTargets(g, forceRefresh) {
   pruneDisconnectedHyalite();
   var isLow = !!(S.lowfx || (typeof PERF !== 'undefined' && PERF.low));
-  if (typeof window === 'undefined' || !window.Hyalite || S.style !== 'liquid' || S.glassMode === 'frosted' || isLow) {
+  if (S.style !== 'liquid' || S.glassMode === 'frosted' || isLow) {
     detachAllHyaliteTargets();
+    return;
+  }
+  if (!window.Hyalite) {
+    var placeholder = document.querySelector('script[data-hnc-src^="hyalite.js?"]');
+    if (placeholder && !hyaliteRequested) {
+      hyaliteRequested = true;
+      var script = document.createElement('script');
+      script.src = placeholder.getAttribute('data-hnc-src');
+      script.onload = function () { rebindHyaliteTargets(null, false); };
+      document.head.appendChild(script);
+    }
     return;
   }
   var supported = ensureHyaliteBlinkSupport();

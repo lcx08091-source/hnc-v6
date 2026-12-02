@@ -23,6 +23,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"hnc_httpd/internal/tcstats"
 )
 
 const (
@@ -107,13 +109,13 @@ type RootShaperArbiter struct {
 	thermoCurUp         float64
 
 	// 最近一次计算与实际下发缓存
-	lastSnap         ArbiterSnapshot
-	appliedActive    bool
-	appliedIface     string
-	appliedDownKbps  int
-	appliedUpKbps    int
-	applyHook        func(iface string, active bool, downKbps, upKbps int, prevActive bool) error
-	expressNotifyFn  func(downKbps, upKbps int)
+	lastSnap        ArbiterSnapshot
+	appliedActive   bool
+	appliedIface    string
+	appliedDownKbps int
+	appliedUpKbps   int
+	applyHook       func(iface string, active bool, downKbps, upKbps int, prevActive bool) error
+	expressNotifyFn func(downKbps, upKbps int)
 }
 
 var rootShaperArbiterRegistry sync.Map // map[*server]*RootShaperArbiter
@@ -167,7 +169,7 @@ func bpsToMbpsFloat(bps int64) float64 {
 }
 
 func tcRateStrToMbps(rate string) float64 {
-	bps := parseTcRateToBps(strings.TrimSpace(rate))
+	bps := tcstats.ParseRateBytesPerSecond(strings.TrimSpace(rate))
 	return bpsToMbpsFloat(bps)
 }
 

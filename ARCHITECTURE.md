@@ -131,12 +131,12 @@ HNC `v6.1`（Vector 架构）采用 **Go 1.27 控制与分析面 + C11 / eBPF �
 
 `hnc_httpd` 对实际运行的后台协程分别处理 panic。异常退出后按退避间隔重试，正常返回结束该循环。`/api/health` 提供循环 panic 次数和 HTTP 进程内拒绝的大文件写入计数。
 
-静态 HTTP 响应按客户端的 `Accept-Encoding` 提供 gzip。入口页重校验并引用带内容哈希的资源。HTTP 入口延后加载护航脚本，磁盘入口继续按经典脚本启动，供管理器 WebView 和离线预览使用。
+静态 HTTP 响应按客户端的 `Accept-Encoding` 提供 gzip，ETag 对应实际响应字节。入口页重校验并引用带内容哈希的资源。默认 HTTP 首屏延后加载护航脚本，液态玻璃的折射引擎按主题加载。打包时逐文件压缩 JavaScript，磁盘入口继续按相同顺序运行经典脚本，供管理器 WebView 和离线预览使用。
 
 ### 2.5 `32MB tmpfs` 瞬态盘与持久化 `data/` 物理分离
 
 1. **瞬态内存盘 `/data/local/hnc/run/`（`32MB tmpfs`）**：
-   - 开机挂载为上限 `32MB` 的内存文件系统，保护手机 UFS 闪存免受高频状态刷写磨损。主要 Go 写入在创建较大的临时文件前检查 tmpfs 余量，给 PID、锁和小型状态文件保留空间。
+   - 开机挂载为上限 `32MB` 的内存文件系统，保护手机 UFS 闪存免受高频状态刷写磨损。主要 Go 写入进程共用 `runfs.lock`，从较大文件的余量检查到原子替换持有同一把锁，给 PID、锁和小型状态文件保留空间。
    - **严禁放入任何随时间增长的历史流水或样本文件**，仅存放固定上限的瞬态文件：`shm_vector.bin`（16KB）、`dpi_state.json`、各守护进程 `*.pid`（`httpd.pid`、`dpid.pid`、`watchdog.pid`、`launcher.pid`、`hotspotd.pid`、`dpid_guard.pid`）、`hotspotd.sock`、`local_admin.secret`（`0600`）、`iface_detect.json`、`capabilities.json`、`root_env.json` 及运行期锁文件。
 2. **持久化目录 `/data/local/hnc/data/`（硬配额轮转）**：
    - 核心配置：`rules.json`、`device_names.json`、`known_devices.json`、`remote_tokens.json`、`leakguard_config.json`、`vector_express.json`、`update_leash.json`、`thermo_cruise.json`、`rmac_policy.json`、`encdns.json`、`self_policy.json`、`self_firewall.json` 等。
@@ -205,6 +205,8 @@ Android 系统 `netd` 依赖 `skb->mark` 的低 16 位执行策略路由（`ip r
 | `HNC_SCALPEL_HOST` | `filter / OUTPUT` | 本机连接手术刀专用链：配合内核 `SOCK_DESTROY` 即刻销毁本机目标 Socket，并对目标五元组下发精确秒断或带 TTL 的临时冻结规则 |
 
 清理或关闭热点时，`./bin/cleanup.sh` 严格校验热点转发链与 `run/tc_root_owned_*` 归属标记，100% 不触碰宿主 ROM 原生系统规则，且绝不在未确认权威 AP 模式前向本机上游 `wlan0` 挂载限速；本机防火墙策略独立持久化，仅在用户调整或模块卸载（`./uninstall.sh`）时由 `./bin/self_firewall_sync.sh` 幂等收敛或完整摘除。
+
+看门狗先核验根队列和防火墙，再通过 Netlink 检查在线设备的下行 HTB 类。单个设备类丢失时，与 WebUI 的手动修复共用 `tc_manager.sh restore <iface>`，保留根队列。根队列或防火墙丢失仍走完整恢复。数据面诊断区分用户设置、内核 HTB 上限与实际采样速率，读取失败时报告不可用。HTTP 服务的 `internal/tcstats` 负责解析 Shell 回退的统计输出。
 
 ## 四、本机守护双域架构（Host & Hotspot Dual-Domain Guardian）
 
@@ -295,4 +297,4 @@ Android 系统 `netd` 依赖 `skb->mark` 的低 16 位执行策略路由（`ip r
 
 1. **标签强一致、静态语法与老坑门禁**：Tag 推送或手动发版强制校验标签与 `module.prop` 的 `version` 完全一致；全仓 Shell 脚本 `sh -n`、前端独立脚本与 HTML 内联 `<script>` `node --check`、`sh ./bin/version_consistency_check.sh`、`sh ./bin/pitfall_lint.sh`、`sh ./bin/ci_preflight.sh`（含全仓零 Emoji Unicode 扫描与 `arm64` ELF `16KB` 页对齐校验）。
 2. **双架构编译与结构体/数组步长对齐测试**：`daemon/hnc_httpd` 与 `src/dpid` 的 `go vet ./...`、`go test ./...`、32 位 `GOOS=android GOARCH=arm GOARM=7` 编译与 64 位原子字段（含结构体切片/数组步长 `sizeof % 8 == 0`）对齐测试，以及 `sh ./test/run_all.sh` 全套单元测试。
-3. **双架构全组件现编与成品包纯净度核验**：每次 CI 从源码全新编译 `arm64-v8a` 与 `armeabi-v7a` 全套 6 大核心组件及全部辅助二进制/DEX，打包前执行 `sh ./bin/inject_version_to_docs.sh` 注入版本占位符并用 `HNC_RELEASE_CHECK=1 sh ./bin/version_consistency_check.sh` 复核，最后对双架构刷机包分别运行 `sh ./bin/artifact_sanity_check.sh` 强制校验全套编译产物齐全、字节级路由标记、架构纯净度并拦截 `fake_api.js` / `tools/` 混入刷机包。
+3. **双架构全组件现编与成品包纯净度核验**：每次 CI 从源码全新编译 `arm64-v8a` 与 `armeabi-v7a` 全套 6 大核心组件及全部辅助二进制/DEX，打包前执行 `sh ./bin/inject_version_to_docs.sh` 注入版本占位符并用 `HNC_RELEASE_CHECK=1 sh ./bin/version_consistency_check.sh` 复核，在打包前以默认 HTTP 首屏 700 KB 为门槛压缩经典脚本，最后对双架构刷机包分别运行 `sh ./bin/artifact_sanity_check.sh` 强制校验全套编译产物齐全、字节级路由标记、架构纯净度并拦截 `fake_api.js` / `tools/` 混入刷机包。

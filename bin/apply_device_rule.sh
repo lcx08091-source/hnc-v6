@@ -336,6 +336,23 @@ is_mac_blacklisted() {
         | tr 'A-Z' 'a-z' | grep -qF "\"$_m\""
 }
 
+# 整机限速与延迟、SQM 和应用子类共用设备标记与父类。
+has_other_tc_policy() {
+    local field value cid
+    for field in delay_enabled sqm_enabled; do
+        value=$(sh "$JSON_SET" device_get "$MAC" "$field" 2>/dev/null)
+        [ "$value" = "true" ] && return 0
+    done
+    for field in delay_ms jitter_ms loss_pct; do
+        value=$(sh "$JSON_SET" device_get "$MAC" "$field" 2>/dev/null)
+        num_gt0 "$value" && return 0
+    done
+    cid="$MID"; [ "$MID" = "1" ] && cid=100
+    [ -n "$IFACE" ] || return 1
+    grep -qx "$IFACE $cid" "$HNC_DIR/run/app_qos.state" 2>/dev/null ||
+        grep -qx "$IFACE $cid" "$HNC_DIR/run/app_limits.devs" 2>/dev/null
+}
+
 case "$CMD" in
     limit)
         DN_MBPS=$1
@@ -372,12 +389,21 @@ case "$CMD" in
         TC_OUT=$(HNC_CLIENT_MAC="$MAC" sh "$TC" set_limit "$IFACE" "$MID" "$DN_MBPS" "$UP_MBPS" "$IP" 2>&1)
         TC_RC=$?
         [ -n "$TC_OUT" ] && log "tc set_limit output rc=$TC_RC: $TC_OUT"
+        if [ "$TC_RC" -ne 0 ] && [ "$TC_RC" -ne 8 ]; then
+            # 修改失败时，旧限速或延迟等功能仍依赖原设备标记。
+            PREV_LIMIT=$(sh "$JSON_SET" device_get "$MAC" limit_enabled 2>/dev/null)
+            if [ "$PREV_LIMIT" != "true" ] && ! has_other_tc_policy; then
+                sh "$IPT" unmark "$IP" "$MAC" "$MID" >> "$LOG" 2>&1 || log "rollback iptables unmark warn (mid=$MID)"
+            fi
+            # 11/12 在取得锁前退出，其他失败可能已经改动部分队列。
+            if [ "$TC_RC" -ne 11 ] && [ "$TC_RC" -ne 12 ]; then
+                : > "$HNC_DIR/run/tc_restore_pending"
+            fi
+        fi
         [ -x "$HNC_DIR/bin/hnc_clsact_sync.sh" ] && \
             sh "$HNC_DIR/bin/hnc_clsact_sync.sh" >> "$LOG" 2>&1 || true
-        if [ $TC_RC -ne 0 ] && [ $TC_RC -ne 8 ]; then
-            log "tc set_limit failed, rolling back iptables mark (mid=$MID)"
-            sh "$IPT" unmark "$IP" "$MAC" "$MID" >> "$LOG" 2>&1 || log "rollback iptables unmark warn (mid=$MID)"
-            emit_err "tc set_limit failed"
+        if [ "$TC_RC" -ne 0 ] && [ "$TC_RC" -ne 8 ]; then
+            emit_err "tc set_limit failed (rc=$TC_RC)"
         fi
         PARTIAL_TC=""
         if [ $TC_RC -eq 8 ]; then
@@ -385,22 +411,7 @@ case "$CMD" in
             UP_MBPS=0
             if ! num_gt0 "$DN_MBPS"; then
                 log "tc set_limit partial rc=8 with down=0 -> effective 0/0 limit; rolling back (mac=$MAC mid=$MID)"
-                DELAY_ENABLED=$(sh "$JSON_SET" device_get "$MAC" delay_enabled 2>/dev/null)
-                DELAY_MS=$(sh "$JSON_SET" device_get "$MAC" delay_ms 2>/dev/null)
-                JITTER_MS=$(sh "$JSON_SET" device_get "$MAC" jitter_ms 2>/dev/null)
-                LOSS_PCT=$(sh "$JSON_SET" device_get "$MAC" loss_pct 2>/dev/null)
-                HAS_DELAY=0
-                [ "$DELAY_ENABLED" = "true" ] && HAS_DELAY=1
-                num_gt0 "$DELAY_MS" && HAS_DELAY=1
-                num_gt0 "$JITTER_MS" && HAS_DELAY=1
-                num_gt0 "$LOSS_PCT" && HAS_DELAY=1
-                _CID_CHK="$MID"; [ "$MID" = "1" ] && _CID_CHK=100
-                HAS_SUBCLASS=0
-                if [ -n "$IFACE" ]; then
-                    grep -qx "$IFACE $_CID_CHK" "$HNC_DIR/run/app_qos.state" 2>/dev/null && HAS_SUBCLASS=1
-                    grep -qx "$IFACE $_CID_CHK" "$HNC_DIR/run/app_limits.devs" 2>/dev/null && HAS_SUBCLASS=1
-                fi
-                if [ "$HAS_DELAY" = "0" ] && [ "$HAS_SUBCLASS" = "0" ]; then
+                if ! has_other_tc_policy; then
                     sh "$TC" remove "$IFACE" "$MID" >> "$LOG" 2>&1 || true
                     sh "$IPT" unmark "$IP" "$MAC" "$MID" >> "$LOG" 2>&1 || log "rollback iptables unmark warn (mid=$MID)"
                     is_mac_blacklisted "$MAC" || notify_offload "$MAC" 0
@@ -488,40 +499,23 @@ case "$CMD" in
             exit 0
         fi
         log "clear mac=$MAC ip=$IP mid=$MID iface=$IFACE"
-        DELAY_ENABLED=$(sh "$JSON_SET" device_get "$MAC" delay_enabled 2>/dev/null)
-        DELAY_MS=$(sh "$JSON_SET" device_get "$MAC" delay_ms 2>/dev/null)
-        JITTER_MS=$(sh "$JSON_SET" device_get "$MAC" jitter_ms 2>/dev/null)
-        LOSS_PCT=$(sh "$JSON_SET" device_get "$MAC" loss_pct 2>/dev/null)
-        HAS_DELAY=0
-        [ "$DELAY_ENABLED" = "true" ] && HAS_DELAY=1
-        num_gt0 "$DELAY_MS" && HAS_DELAY=1
-        num_gt0 "$JITTER_MS" && HAS_DELAY=1
-        num_gt0 "$LOSS_PCT" && HAS_DELAY=1
-
-        _CID_CHK="$MID"; [ "$MID" = "1" ] && _CID_CHK=100
-        HAS_SUBCLASS=0
-        if [ -n "$IFACE" ]; then
-            grep -qx "$IFACE $_CID_CHK" "$HNC_DIR/run/app_qos.state" 2>/dev/null && HAS_SUBCLASS=1
-            grep -qx "$IFACE $_CID_CHK" "$HNC_DIR/run/app_limits.devs" 2>/dev/null && HAS_SUBCLASS=1
-        fi
-
-        if [ "$HAS_DELAY" = "1" ] || [ "$HAS_SUBCLASS" = "1" ]; then
+        if has_other_tc_policy; then
             if [ -n "$IFACE" ] && { [ "$IFACE" != "wlan0" ] || is_authoritative_wlan0_ap; }; then
                 HNC_CLIENT_MAC="$MAC" sh "$TC" set_limit "$IFACE" "$MID" 0 0 "$IP" >> "$LOG" 2>&1 \
-                    || log "tc set_limit clear-rate warn (mid=$MID, delay preserved)"
+                    || emit_err "tc clear rate failed (mid=$MID)"
             else
-                log "clear warn: no active iface, preserved iptables mark because delay is still enabled"
+                log "clear warn: no active iface, preserved iptables mark for other rules"
             fi
-            log "clear limit only: delay/netem preserved (mac=$MAC mid=$MID)"
+            log "clear limit only: other rules preserved (mac=$MAC mid=$MID)"
         else
             if [ -n "$IFACE" ] && { [ "$IFACE" != "wlan0" ] || is_authoritative_wlan0_ap; }; then
-                sh "$TC" remove "$IFACE" "$MID" >> "$LOG" 2>&1 || log "tc remove warn (mid=$MID may not be applied)"
+                sh "$TC" remove "$IFACE" "$MID" >> "$LOG" 2>&1 || emit_err "tc remove failed (mid=$MID)"
             fi
             is_mac_blacklisted "$MAC" || notify_offload "$MAC" 0
             UNMARK_IP=$IP
             [ -n "$UNMARK_IP" ] || UNMARK_IP=$(get_rule_ip "$MAC")
             valid_ipv4 "$UNMARK_IP" || UNMARK_IP=""
-            sh "$IPT" unmark "$UNMARK_IP" "$MAC" "$MID" >> "$LOG" 2>&1 || log "iptables unmark warn"
+            sh "$IPT" unmark "$UNMARK_IP" "$MAC" "$MID" >> "$LOG" 2>&1 || emit_err "iptables unmark failed (mid=$MID)"
         fi
         js_set_dev down_mbps 0
         js_set_dev up_mbps 0

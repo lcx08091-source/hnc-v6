@@ -196,17 +196,18 @@ func main() {
 		rescueRunTmpfs(*flagHNCDir)
 		lockFd, lockErr = syscall.Open(lockFile, syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC, 0644)
 	}
-	if lockErr == nil {
-		if err := syscall.Flock(lockFd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-			log.Printf("FATAL: another hnc_httpd instance already holds %s (%v); exiting cleanly", lockFile, err)
-			_ = syscall.Close(lockFd)
-			os.Exit(0)
-		}
-		defer func() {
-			_ = syscall.Flock(lockFd, syscall.LOCK_UN)
-			_ = syscall.Close(lockFd)
-		}()
+	if lockErr != nil {
+		log.Fatalf("open httpd instance lock %s: %v", lockFile, lockErr)
 	}
+	if err := syscall.Flock(lockFd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = syscall.Close(lockFd)
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			log.Printf("another hnc_httpd instance already holds %s", lockFile)
+			return
+		}
+		log.Fatalf("take httpd instance lock %s: %v", lockFile, err)
+	}
+	defer syscall.Close(lockFd)
 
 	// 启动急救: 在写入 run/httpd.pid 之前执行 EXDEV 安全的 run/ 抢救迁移与孤儿 .tmp 清理
 	rescueRunTmpfs(*flagHNCDir)

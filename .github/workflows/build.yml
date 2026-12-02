@@ -560,6 +560,12 @@ jobs:
           echo "--- README 版本行 (注入后) ---"
           grep -n '^- \*\*版本\*\*' README.md || true
 
+      - name: Minify classic WebUI scripts
+        run: |
+          npm ci --prefix tools/webui --ignore-scripts --no-audit --no-fund
+          node tools/webui/minify.cjs webroot
+          for script in webroot/hyalite.js webroot/js/*.js; do node --check "$script"; done
+
       # ─── Package zip ──────────────────────────────────────
       - name: Package module zip
         run: |

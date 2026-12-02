@@ -249,16 +249,18 @@ full_restore() {
         return 0
     fi
 
-    sh "$HNC_DIR/bin/iptables_manager.sh" init >> "$LOG" 2>&1
+    sh "$HNC_DIR/bin/iptables_manager.sh" init >> "$LOG" 2>&1 || return $?
     sh "$HNC_DIR/bin/whitelist_sync.sh" >> "$LOG" 2>&1 || true
     sh "$HNC_DIR/bin/quic_block_sync.sh" >> "$LOG" 2>&1 || true
     sh "$HNC_DIR/bin/connblock_sync.sh" >> "$LOG" 2>&1 || true
     sh "$HNC_DIR/bin/encdns_sync.sh" >> "$LOG" 2>&1 || true
     sh "$HNC_DIR/bin/webui_guard.sh" apply >> "$LOG" 2>&1 || true
     run_capability_probe_active "$iface"
+    # 即使随后遇到动作锁，已发起的完整恢复仍需下一轮接续。
+    : > "$RUN/tc_restore_pending"
     if ! watchdog_tc_core_supported; then
         watchdog_mark_tc_unsupported_once tc_htb
-        sh "$HNC_DIR/bin/tc_manager.sh" restore >> "$LOG" 2>&1 || true
+        sh "$HNC_DIR/bin/tc_manager.sh" restore "$iface" >> "$LOG" 2>&1 || return $?
         log "RESTORE tc skipped: tc_htb=false; iptables + blacklist restored only"
         return 0
     fi
@@ -268,12 +270,9 @@ full_restore() {
         log "full_restore: tc init rc=$tc_init_rc, continuing to restore anyway"
     fi
     # tc_manager.sh restore 内部末尾已执行 v6_sync.sh sync, 外层无需再重复跑第二遍
-    sh "$HNC_DIR/bin/tc_manager.sh" restore >> "$LOG" 2>&1
+    sh "$HNC_DIR/bin/tc_manager.sh" restore "$iface" >> "$LOG" 2>&1
     local tc_restore_rc=$?
-    if [ $tc_restore_rc -eq 12 ] || [ $tc_restore_rc -eq 11 ]; then
-        echo "$(date +%s 2>/dev/null)" > "$RUN/tc_restore_pending" 2>/dev/null || true
-    elif [ "$tc_restore_rc" -eq 0 ]; then
-        rm -f "$RUN/tc_restore_pending" 2>/dev/null
+    if [ "$tc_restore_rc" -eq 0 ]; then
         rm -f "$RUN/app_limits.full_state.sig" "$RUN/app_qos.sig" 2>/dev/null
         touch "$RUN/app_limit.dirty" 2>/dev/null || true
         [ -f "$HNC_DIR/bin/apply_app_limits.sh" ] && sh "$HNC_DIR/bin/apply_app_limits.sh" >> "$LOG" 2>&1 || true
@@ -283,7 +282,7 @@ full_restore() {
         fi
     fi
     if [ $tc_restore_rc -eq 12 ] || [ $tc_restore_rc -eq 11 ]; then
-        log "full_restore: tc restore busy/lock lost (rc=$tc_restore_rc), not counted as repair failure; marked pending"
+        log "full_restore: tc restore busy/lock lost (rc=$tc_restore_rc), not counted as repair failure"
     elif [ $tc_init_rc -eq 0 ] && [ $tc_restore_rc -eq 0 ]; then
         tc_repair_record 1
     else
@@ -312,7 +311,7 @@ do_full_init() {
     sh "$HNC_DIR/bin/webui_guard.sh" apply >> "$LOG" 2>&1 || true
     if ! watchdog_tc_core_supported; then
         watchdog_mark_tc_unsupported_once tc_htb
-        sh "$HNC_DIR/bin/tc_manager.sh" restore >> "$LOG" 2>&1 || true
+        sh "$HNC_DIR/bin/tc_manager.sh" restore "$iface" >> "$LOG" 2>&1 || true
         log "do_full_init: tc skipped because tc_htb=false; iptables + blacklist only"
     else
         sh "$HNC_DIR/bin/tc_manager.sh" init "$iface" >> "$LOG" 2>&1
@@ -321,7 +320,7 @@ do_full_init() {
             log "do_full_init: tc init rc=$tc_init_rc, continuing to restore"
         fi
         # tc_manager.sh restore 内部已同步 v6_sync.sh sync
-        sh "$HNC_DIR/bin/tc_manager.sh" restore >> "$LOG" 2>&1
+        sh "$HNC_DIR/bin/tc_manager.sh" restore "$iface" >> "$LOG" 2>&1
     fi
     _pref=$(sh "$HNC_DIR/bin/hnc_json" get-top "$HNC_DIR/data/rules.json" hotspot_iface 2>/dev/null) || _pref=""
     _pref=$(printf '%s' "$_pref" | tr -d '[:space:]')
@@ -357,7 +356,7 @@ do_full_init() {
             ACTIVE:*)
                 echo "[$(date '+%Y-%m-%d %H:%M:%S')] [WDG] delayed re-restore fired (+15s post-init) to refresh stale IPs" >> "$LOG"
                 if watchdog_tc_core_supported; then
-                    sh "$HNC_DIR/bin/tc_manager.sh" restore >> "$LOG" 2>&1
+                    sh "$HNC_DIR/bin/tc_manager.sh" restore "${cur_state#ACTIVE:}" >> "$LOG" 2>&1
                 else
                     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [WDG] delayed re-restore skipped: tc_htb=false" >> "$LOG"
                 fi
@@ -381,7 +380,7 @@ do_migrate() {
             return $tc_init_rc
         fi
         # tc_manager.sh restore 内部已同步 v6_sync.sh sync
-        sh "$HNC_DIR/bin/tc_manager.sh" restore >> "$LOG" 2>&1
+        sh "$HNC_DIR/bin/tc_manager.sh" restore "$new" >> "$LOG" 2>&1
     else
         watchdog_mark_tc_unsupported_once tc_htb
         log "do_migrate: tc skipped because tc_htb=false"
@@ -512,6 +511,7 @@ if [ "${1:-}" = "action" ]; then
     shift 2>/dev/null || true
     case "$_action" in
         full_restore)         full_restore "${1:-go_request}"  ; exit $? ;;
+        restore_rules)        sh "$HNC_DIR/bin/tc_manager.sh" restore "$1" >> "$LOG" 2>&1; exit $? ;;
         full_init)            do_full_init "$1" "$2"           ; exit $? ;;
         migrate)              do_migrate "$1" "$2" "$3"        ; exit $? ;;
         cleanup_stale_rules)  cleanup_stale_rules_daily        ; exit $? ;;

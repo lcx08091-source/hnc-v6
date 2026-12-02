@@ -523,3 +523,16 @@ func TestBudgetBandSwitchIfIndexJumpExemptsThrottle(t *testing.T) {
 		t.Fatal("同一新 ifindex 仅允许豁免 1 次, 持续不健康必须触发 passiveMode")
 	}
 }
+
+func TestLostDeviceClassReplaysRulesWithoutRebuildingRoot(t *testing.T) {
+	clk := &fakeClock{now: time.Date(2026, 10, 4, 12, 0, 0, 0, time.Local)}
+	rec := newActionRec()
+	rec.rc["check_health"] = natHealthDeviceClassLost
+	withFakeEnv(t, clk, rec)
+
+	ls := newLoopState()
+	handleActive("wlan0", ls.throttle, &ls.aux)
+	if rec.counts["restore_rules"] != 1 || rec.counts["full_restore"] != 0 {
+		t.Fatalf("repair commands: %+v", rec.counts)
+	}
+}

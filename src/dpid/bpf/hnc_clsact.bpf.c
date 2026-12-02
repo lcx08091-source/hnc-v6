@@ -569,8 +569,10 @@ int hnc_clsact_ingress(struct __sk_buff *skb)
     if ((mac_mark & HNC_DEV_MARK_MASK) == HNC_DEV_MARK_DROP)
         return TC_ACT_SHOT;
 
-    if (h_proto == bpf_htons(ETH_P_IPV6) && is_ipv6_ndp_ctrl(skb, l3_off))
+    if (h_proto == bpf_htons(ETH_P_IPV6) && is_ipv6_ndp_ctrl(skb, l3_off)) {
+        skb->mark &= ~HNC_MARK_DEV_MASK;
         return TC_ACT_UNSPEC;
+    }
 
     if (mac_mark != 0U)
         return apply_dev_mark_and_stats(skb, mac_mark, 1, h_proto, l3_off);
@@ -632,13 +634,15 @@ int hnc_clsact_egress(struct __sk_buff *skb)
     if ((mac_mark & HNC_DEV_MARK_MASK) == HNC_DEV_MARK_DROP)
         return TC_ACT_SHOT;
 
+    if (h_proto == bpf_htons(ETH_P_IPV6) && is_ipv6_ndp_ctrl(skb, l3_off)) {
+        skb->mark &= ~HNC_MARK_DEV_MASK;
+        return TC_ACT_UNSPEC;
+    }
+
     if ((skb->mark & HNC_MARK_DEV_VALID) != 0U) {
         account_dev_stats(skb, skb->mark, 0);
         return TC_ACT_UNSPEC;
     }
-
-    if (h_proto == bpf_htons(ETH_P_IPV6) && is_ipv6_ndp_ctrl(skb, l3_off))
-        return TC_ACT_UNSPEC;
 
     if (mac_mark != 0U)
         return apply_dev_mark_and_stats(skb, mac_mark, 0, h_proto, l3_off);

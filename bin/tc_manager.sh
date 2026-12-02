@@ -2725,7 +2725,8 @@ ip_prefix24() {
 restore_rules() {
     log "Restoring rules from $RULES_FILE"
     [ -f "$RULES_FILE" ] || return 0
-    local iface; iface=$(sh "$HNC_DIR/bin/device_detect.sh" iface)
+    local iface=${1:-}
+    [ -n "$iface" ] || iface=$(sh "$HNC_DIR/bin/device_detect.sh" iface)
     # v5.9.91 修: 空 iface 提前退出(对齐 init_tc 的守卫)。启动早期 device_detect
     # 可能探测失败,旧代码 iface="" 时整条恢复链空跑,末尾的 clsact 安装也拿到
     # 空 iface 只打 WARN —— watchdog 以为恢复完成,实际什么都没恢复。
@@ -2830,15 +2831,16 @@ restore_rules() {
         # 字符串内的 brace 不计入 depth. 同时识别 `\"` (转义引号不结束字符串)
         # 和 `\\` (转义反斜杠).
         local fields; fields=$(awk -v mac="$mac" '
-        {
+        { doc = doc $0 "\n" }
+        END {
             pat = "\"" mac "\"[[:space:]]*:[[:space:]]*\\{"
-            if (match($0, pat)) {
+            if (match(doc, pat)) {
                 start = RSTART + RLENGTH
                 depth = 1
                 in_string = 0
                 i = start
-                while (i <= length($0) && depth > 0) {
-                    c = substr($0, i, 1)
+                while (i <= length(doc) && depth > 0) {
+                    c = substr(doc, i, 1)
                     if (in_string) {
                         if (c == "\\") {
                             # 转义序列, 跳过下一字符 (\" \\ 都不算字符串边界)
@@ -2853,8 +2855,8 @@ restore_rules() {
                     }
                     i++
                 }
-                block = substr($0, start, i - start - 1)
-                mark_id = ""; ip = ""; down = "0"; up = "0"; delay = "0"; jitter = "0"; loss = "0"; sqm = "false"
+                block = substr(doc, start, i - start - 1)
+                mark_id = ""; ip = ""; down = "0"; up = "0"; delay = "0"; jitter = "0"; loss = "0"; sqm = "false"; limit_disabled = 0
                 n = split(block, parts, ",")
                 for (j = 1; j <= n; j++) {
                     if (match(parts[j], /"mark_id"[[:space:]]*:[[:space:]]*[0-9]+/)) {
@@ -2869,6 +2871,8 @@ restore_rules() {
                     } else if (match(parts[j], /"up_mbps"[[:space:]]*:[[:space:]]*[0-9.]+/)) {
                         s = substr(parts[j], RSTART, RLENGTH)
                         sub(/.*:[[:space:]]*/, "", s); up = s
+                    } else if (match(parts[j], /"limit_enabled"[[:space:]]*:[[:space:]]*(false|"false")/)) {
+                        limit_disabled = 1
                     } else if (match(parts[j], /"delay_ms"[[:space:]]*:[[:space:]]*[0-9.]+/)) {
                         s = substr(parts[j], RSTART, RLENGTH)
                         sub(/.*:[[:space:]]*/, "", s); delay = s
@@ -2887,6 +2891,7 @@ restore_rules() {
                     }
                 }
                 if (mark_id != "") {
+                    if (limit_disabled) { down = "0"; up = "0" }
                     print mark_id "|" ip "|" down "|" up "|" delay "|" jitter "|" loss "|" sqm
                     exit
                 }
@@ -3278,17 +3283,26 @@ case "$1" in
         exit $rc ;;
     restore)
         tc_action_lock restore || exit 12
-        gate_lock || { tc_action_unlock; exit 11; }
+        restore_pending="$HNC_DIR/run/tc_restore_pending"
+        gate_lock || { : > "$restore_pending"; tc_action_unlock; exit 11; }
         # v5.9.0 gate 传递: restore 循环内 fork 的 iptables_manager(mark/
         # blacklist_add)要抢 mac_lock,而 mac_lock 见 gate 目录会等满 5s 退 11
         # (自阻塞,且失败此前被静默丢弃)。export 持有者 pid,hnc_lock.sh 校验
         # 其与 gate/pid 一致时豁免门禁等待(per-MAC 锁照常取)。
         export HNC_GATE_HELD=$$
-        restore_rules
+        restore_rules "$2"
         rc=$?
         unset HNC_GATE_HELD
+        # 所有调用共用恢复状态，只有仍持有动作锁的一方更新。
+        if tc_action_lock_renew; then
+            if [ "$rc" -eq 0 ]; then
+                rm -f "$restore_pending"
+            else
+                : > "$restore_pending"
+            fi
+        fi
         gate_unlock
-        tc_snapshot_async "$(head -n 1 "$HNC_DIR/run/iface.cache" 2>/dev/null)"
+        tc_snapshot_async "${2:-$(head -n 1 "$HNC_DIR/run/iface.cache" 2>/dev/null)}"
         tc_action_unlock
         exit $rc ;;
     ensure_ingress)
