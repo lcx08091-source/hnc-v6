@@ -33,11 +33,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
 	"hnc.io/dpid/runfs"
+
+	"hnc.io/dpid/safeexec"
 )
 
 // ──────────── config and storage paths ────────────
@@ -418,17 +419,7 @@ func postNotification(title, body string) error {
 		"hnc_alert",
 		body)
 	cmd.Env = os.Environ()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err == nil {
-				return nil
-			}
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
-	cmd.WaitDelay = 2 * time.Second
+	safeexec.Harden(cmd, 2*time.Second)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("cmd notification: %v (out=%q)", err, string(out))
@@ -994,38 +985,10 @@ func PurgeLeakGuard(cfg Config, keepFn func(Alert) bool) error {
 	})
 }
 
-var alertAtomicSeq atomic.Uint64
-
 // writeFileAtomic v5.12: 写同目录临时文件 → fsync → rename, 读者要么看到旧
 // 内容要么看到新内容。临时文件名带 pid 与递增序号, 避免多进程/并发互踩。
 func writeFileAtomic(path string, b []byte) error {
-	if err := runfs.CheckWrite(path, len(b)); err != nil {
-		return err
-	}
-	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), alertAtomicSeq.Add(1))
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
+	return runfs.WriteAtomic(path, b, 0o644, false)
 }
 
 // _ keeps the strconv import used even if we drop one helper later.

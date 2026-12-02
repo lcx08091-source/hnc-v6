@@ -23,8 +23,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"hnc.io/dpid/safeexec"
 )
 
 var (
@@ -367,17 +368,7 @@ func runSubproc(timeout time.Duration, name string, args ...string) ([]byte, err
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err == nil {
-				return nil
-			}
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
-	cmd.WaitDelay = subprocWaitDelay
+	safeexec.Harden(cmd, subprocWaitDelay)
 	return cmd.Output()
 }
 

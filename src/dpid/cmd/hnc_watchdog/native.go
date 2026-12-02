@@ -26,9 +26,12 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"hnc.io/dpid/dataplan"
+	"hnc.io/dpid/devscan"
 	"hnc.io/dpid/ifacehint"
 	"hnc.io/dpid/nlroute"
 
@@ -42,7 +45,8 @@ var natRunDir, natDataDir = runDir, dataDir
 
 var (
 	// nlQdiscListFn 查询某网卡的 qdisc(默认 nlroute.QdiscList)。
-	nlQdiscListFn = nlroute.QdiscList
+	nlQdiscListFn  = nlroute.QdiscList
+	nlHTBClassesFn = nlroute.HTBClassHandles
 	// nlIngressMirredFn 原生 netlink RTM_GETTFILTER 查热点口 ingress/clsact 是否存在
 	// 指向目标 ifb0 ifindex 的 mirred 动作(默认 nlroute.HasIngressMirred; 失败回退 tc filter show)。
 	nlIngressMirredFn = nlroute.HasIngressMirred
@@ -237,10 +241,11 @@ func nativeProbeHotspot() nativeProbeResult {
 
 // 规则健康的结论码(语义照抄 v5.32 及以前的 shell check_health)。
 const (
-	natHealthUnknown = -1 // 判不了 → checkHealth 按「跳过本轮」处理并计数
-	natHealthOK      = 0
-	natHealthLost    = 1 // 规则真丢 → full_restore
-	natHealthBusy    = 2 // 锁忙等临时故障 → 跳过本轮
+	natHealthUnknown         = -1 // 判不了 → checkHealth 按「跳过本轮」处理并计数
+	natHealthOK              = 0
+	natHealthLost            = 1 // 规则真丢 → full_restore
+	natHealthBusy            = 2 // 锁忙等临时故障 → 跳过本轮
+	natHealthDeviceClassLost = 3 // 热点根队列正常，只重放设备规则
 )
 
 // capBool 读 run/capabilities.json 的布尔能力键(与 shell
@@ -340,9 +345,9 @@ func nativeCheckHealth(iface string) int {
 	if _, err := os.Stat(natRunDir + "/tc_restore_pending"); err == nil {
 		return natHealthLost
 	}
-	if tcCore, known := capBool("tc_htb"); known && !tcCore {
-		// 跳过 tc 检查, 继续看 iptables
-	} else {
+	tcCore, known := capBool("tc_htb")
+	checkClasses := !known || tcCore
+	if checkClasses {
 		qs, err := nlQdiscListFn(ifIndex(iface))
 		if err != nil {
 			return natHealthUnknown
@@ -371,6 +376,65 @@ func nativeCheckHealth(iface string) int {
 	}
 	if !strings.Contains(out, "CONNMARK") && !connmarkUnsupported() {
 		return natHealthLost
+	}
+	if checkClasses {
+		return checkOnlineDownlinkClasses(iface)
+	}
+	return natHealthOK
+}
+
+// 只对当前接口仍在线、且启用了下行限速的设备检查类。其他接口
+// 或已经离线的设备无需触发恢复。
+func checkOnlineDownlinkClasses(iface string) int {
+	data, err := os.ReadFile(filepath.Join(natDataDir, "rules.json"))
+	if err != nil {
+		return natHealthOK
+	}
+	var rules struct {
+		Devices map[string]struct {
+			MarkID   json.Number     `json:"mark_id"`
+			DownMbps json.Number     `json:"down_mbps"`
+			Enabled  json.RawMessage `json:"limit_enabled"`
+		} `json:"devices"`
+	}
+	if json.Unmarshal(data, &rules) != nil || len(rules.Devices) == 0 {
+		return natHealthOK
+	}
+	data, err = os.ReadFile(filepath.Join(natDataDir, "devices.json"))
+	if err != nil {
+		return natHealthOK
+	}
+	var devices map[string]devscan.Device
+	if json.Unmarshal(data, &devices) != nil {
+		return natHealthOK
+	}
+	now := nowFn().Unix()
+	var wanted []uint32
+	for mac, rule := range rules.Devices {
+		device, ok := devices[strings.ToLower(mac)]
+		if !ok || device.Iface != iface || device.Status == "blocked" || device.LastSeen <= 0 ||
+			now-device.LastSeen > int64(devscan.OfflineThreshold/time.Second) {
+			continue
+		}
+		enabled := string(rule.Enabled)
+		if enabled == "false" || enabled == `"false"` {
+			continue
+		}
+		mid, _ := rule.MarkID.Int64()
+		kbps, _ := rule.DownMbps.Float64()
+		if minor := dataplan.DeviceClassMinor(int(mid)); minor != 0 && kbps > 0 {
+			wanted = append(wanted, nlroute.TC_HMaj(1)|uint32(minor))
+		}
+	}
+	if len(wanted) == 0 {
+		return natHealthOK
+	}
+	observed, err := nlHTBClassesFn(ifIndex(iface))
+	if err != nil {
+		return natHealthUnknown
+	}
+	if dataplan.MissingClass(wanted, observed) {
+		return natHealthDeviceClassLost
 	}
 	return natHealthOK
 }

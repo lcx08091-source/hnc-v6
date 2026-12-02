@@ -34,6 +34,8 @@ import (
 	"time"
 
 	"hnc.io/dpid/hostname"
+
+	"hnc.io/dpid/safeexec"
 )
 
 //go:embed oui_table.txt
@@ -432,15 +434,7 @@ func (r *Resolver) dhcpOut(ctx context.Context) []byte {
 	subCtx, cancel := context.WithTimeout(ctx, dumpsysTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(subCtx, "dumpsys", "network_stack")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
-	cmd.WaitDelay = time.Second
+	safeexec.Harden(cmd, time.Second)
 	b, err := cmd.Output()
 	if err != nil {
 		return nil
@@ -519,15 +513,7 @@ func (r *Resolver) execMDNSBin(ctx context.Context, ip string) ([]byte, error) {
 	subCtx, cancel := context.WithTimeout(ctx, mdnsTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(subCtx, r.MDNSBin, "-t", "800", ip)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
-	cmd.WaitDelay = time.Second
+	safeexec.Harden(cmd, time.Second)
 	return cmd.Output()
 }
 

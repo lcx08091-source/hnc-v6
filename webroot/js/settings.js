@@ -1994,6 +1994,7 @@ function dpvNormalize(raw, leakOn) {
       down_overlimits: dpvNum(d.down_overlimits, 0),
       down_observed_kbps: dpvNum(d.down_observed_kbps, 0),
       down_observed_ready: d.down_observed_kbps_ready !== false,
+      down_kernel_ceil_kbps: dpvNum(d.down_kernel_ceil_kbps, 0),
       down_queue: d.down_queue || null,
       up_sent_bytes: dpvNum(d.up_sent_bytes, 0),
       up_delta_bytes: dpvNum(d.up_delta_bytes, 0),
@@ -2002,6 +2003,7 @@ function dpvNormalize(raw, leakOn) {
       up_overlimits: dpvNum(d.up_overlimits, 0),
       up_observed_kbps: dpvNum(d.up_observed_kbps, 0),
       up_observed_ready: d.up_observed_kbps_ready !== false,
+      up_kernel_ceil_kbps: dpvNum(d.up_kernel_ceil_kbps, 0),
       up_queue: d.up_queue || null,
       verdict: vMeta.key,
       status_label: dpvStr(d.status_label || d.status_text, vMeta.label),
@@ -2498,6 +2500,9 @@ function dpvRenderDeviceItemHtml(dev, iface) {
     (dev.class_id && dev.class_id !== '—' ? '<span class="dpv-mono-tag">HTB ' + dpvEsc(dev.class_id) + ' (mid=' + dpvInt(dev.mark_id) + ')</span>' : '') +
     (dev.mark_hex && dev.mark_hex !== '—' ? '<span class="dpv-mono-tag">Mark ' + dpvEsc(dev.mark_hex) + '</span>' : '') +
     '    <span class="dpv-mono-tag">限速 ↓' + dpvEsc(dpvRateMbps(dev.down_limit_mbps)) + ' / ↑' + dpvEsc(dpvRateMbps(dev.up_limit_mbps)) + '</span>' +
+    (dev.down_kernel_ceil_kbps || dev.up_kernel_ceil_kbps ? '<span class="dpv-mono-tag">内核上限 ↓' +
+      (dev.down_kernel_ceil_kbps ? dpvObsRate(dev.down_kernel_ceil_kbps) : '—') + ' / ↑' +
+      (dev.up_kernel_ceil_kbps ? dpvObsRate(dev.up_kernel_ceil_kbps) : '—') + '</span>' : '') +
     (dev.app_qos ? '<span class="dpv-mono-tag is-quic">三档 fq_codel QoS</span>' : '') +
     (dev.blacklisted ? '<span class="dpv-mono-tag">双栈 MAC 黑名单</span>' : '') +
     '  </div>' +

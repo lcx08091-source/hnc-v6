@@ -3,7 +3,7 @@
 
 /* ═════════════════════ 页面切换(方向感知 + 弹簧) ═════════════════════ */
 var ORDER = ['devices', 'apps', 'vector', 'stats', 'settings'];
-var vectorPlaceholder = document.querySelector('script[data-hnc-src]');
+var vectorPlaceholder = document.querySelector('script[data-hnc-src^="js/vector_v6.js?"]');
 var vectorLoad = null;
 
 function ensureVectorScript() {

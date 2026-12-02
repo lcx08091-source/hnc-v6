@@ -2111,40 +2111,8 @@ func releaseLock(fd int) {
 	}
 }
 
-var dpidAtomicSeq atomic.Uint64
-
 func atomicWriteBytes(path string, data []byte) error {
-	if err := runfs.CheckWrite(path, len(data)); err != nil {
-		return err
-	}
-	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), dpidAtomicSeq.Add(1))
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if d, err := os.Open(filepath.Dir(path)); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
-	return nil
+	return runfs.WriteAtomic(path, data, 0o644, true)
 }
 
 func atomicWriteString(path, data string) error {

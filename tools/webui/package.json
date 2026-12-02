@@ -1,0 +1,7 @@
+{
+  "name": "hnc-webui-build",
+  "private": true,
+  "dependencies": {
+    "terser": "5.51.4"
+  }
+}

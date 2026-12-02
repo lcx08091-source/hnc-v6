@@ -299,3 +299,20 @@ func TestClsactStatusOK(t *testing.T) {
 		t.Fatal("缺 ingress bpf 不应 OK")
 	}
 }
+
+func TestClassDumpRejectsInterruptedSnapshot(t *testing.T) {
+	msg := append(buildTcMsg(0x10100, 0x10001), buildAttr("htb")...)
+	done := buildMsg(nlMsgDone, nil)
+	buf := append(buildMsg(rtmNewTClass, msg), done...)
+	recv := func() ([]byte, error) { return buf, nil }
+	classes, err := dumpTCObjectsFromChunks(recv, 0, 7, rtmNewTClass)
+	if err != nil || len(classes) != 1 || classes[0].Handle != 0x10100 {
+		t.Fatalf("complete dump: %v, %v", classes, err)
+	}
+	binary.LittleEndian.PutUint16(done[6:8], nlmFDumpIntr)
+	copy(buf[len(buf)-len(done):], done)
+	classes, err = dumpTCObjectsFromChunks(recv, 0, 7, rtmNewTClass)
+	if err == nil || classes != nil {
+		t.Fatalf("interrupted dump: %v, %v", classes, err)
+	}
+}

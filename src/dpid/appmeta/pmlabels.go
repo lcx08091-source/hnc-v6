@@ -23,8 +23,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
+
+	"hnc.io/dpid/safeexec"
 )
 
 // liveLabelTTL is how often the dex helper is re-run. Matched roughly to
@@ -133,17 +134,7 @@ func runAppLabelHelper(ctx context.Context, dexPath string) (map[string]string, 
 		env = append(env, "LD_LIBRARY_PATH=/system/lib64:/system/lib")
 	}
 	cmd.Env = env
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err == nil {
-				return nil
-			}
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
-	cmd.WaitDelay = 2 * time.Second
+	safeexec.Harden(cmd, 2*time.Second)
 	var out, errb bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errb

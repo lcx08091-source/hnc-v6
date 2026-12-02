@@ -296,7 +296,7 @@ func (s *server) serveIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	index, err := s.readWebAsset("index.html")
 	if err == nil {
-		index = s.staticAssets.Index(index, webuiVersionedAssets, "js/vector_v6.js", s.readWebAsset)
+		index = s.staticAssets.Index(index, webuiVersionedAssets, []string{"hyalite.js", "js/vector_v6.js"}, s.readWebAsset)
 		index.Serve(w, r, "index.html", "text/html; charset=utf-8", "private, no-cache")
 		return
 	}

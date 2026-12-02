@@ -2,6 +2,8 @@ package main
 
 import (
 	"compress/gzip"
+	"crypto/sha256"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -139,6 +141,10 @@ func TestWebUIHTTPCompressionAndVersionedAssets(t *testing.T) {
 	if !strings.Contains(string(html), `data-hnc-src="js/vector_v6.js?v=`) ||
 		strings.Contains(string(html), `<script src="js/vector_v6.js`) {
 		t.Fatalf("vector script was not deferred: %s", html)
+	}
+	gzipAsset := get("/", "gzip", "")
+	if expected := fmt.Sprintf(`"%x"`, sha256.Sum256(gzipAsset.Body.Bytes())); gzipAsset.Header().Get("ETag") != expected {
+		t.Fatalf("gzip ETag does not describe the compressed bytes: %q", gzipAsset.Header().Get("ETag"))
 	}
 	if got := get("/", "gzip", index.Header().Get("ETag")); got.Code != 304 {
 		t.Fatalf("index revalidation returned %d", got.Code)

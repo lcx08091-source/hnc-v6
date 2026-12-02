@@ -1,11 +1,12 @@
 package probe
 
 import (
+	"hnc.io/dpid/runfs"
+
 	"bufio"
 	"encoding/json"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -277,34 +278,7 @@ func WriteJSON(path string, r Result) error {
 }
 
 func atomicWrite(path string, data []byte, mode os.FileMode) error {
-	tmp := path + ".tmp." + itoaInt(os.Getpid()) + "." + itoaInt(int(time.Now().UnixNano()&0xfffffff))
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if d, err := os.Open(filepath.Dir(path)); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
-	return nil
+	return runfs.WriteAtomic(path, data, mode, true)
 }
 
 func itoaInt(v int) string {

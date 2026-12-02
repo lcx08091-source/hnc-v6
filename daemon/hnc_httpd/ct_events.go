@@ -373,6 +373,13 @@ func (s *server) CtEventLoop(stop <-chan struct{}) {
 			continue
 		}
 
+		onClose := conn.onClose
+		conn.onClose = func() {
+			ctEventsSetState(false, "")
+			if onClose != nil {
+				onClose()
+			}
+		}
 		ctEventsSetState(true, "")
 		lastErr = ""
 		sessDone := make(chan struct{})

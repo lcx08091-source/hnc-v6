@@ -1380,12 +1380,15 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		if !throttle.onHealthFail() {
 			return intervalNormal
 		}
-		res := runActionFn("full_restore",
-			fmt.Sprintf("health_fail (total=%d, window=%d/%d)",
-				throttle.totalRestores, throttle.windowCount, restoreWindowMax))
+		action, arg := "full_restore", fmt.Sprintf("health_fail (total=%d, window=%d/%d)",
+			throttle.totalRestores, throttle.windowCount, restoreWindowMax)
+		if healthRC == natHealthDeviceClassLost {
+			action, arg = "restore_rules", newIface
+		}
+		res := runActionFn(action, arg)
 		touchMainLoopStep()
 		if res.exitCode != 0 {
-			logf("full_restore rc=%d", res.exitCode)
+			logf("%s rc=%d", action, res.exitCode)
 		}
 		throttle.onRestoreDone()
 		aux.recoveryRounds = 3

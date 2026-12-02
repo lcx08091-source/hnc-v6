@@ -680,3 +680,65 @@ assert_contains "$_hw_json" '"state":"disabled"' "mtk_hwnat.json 应含 state �
 assert_contains "$_og_json" '"tether_offload_disabled":true' "天玑 NOMAP 时应主动压制 Tether Offload HAL 并落盘 tether_offload_disabled:true" && \
 test_pass
 mock_teardown
+
+test_start "恢复多行规则：禁用设备的历史速率不再安装，旧格式限速仍可恢复"
+mock_setup
+v540_seed_al
+mock_set_stdout tc "qdisc htb 1: root refcnt 2 default 0x9999
+class htb 1:1 root rate 1000Mbit ceil 1000Mbit
+class htb 1:9999 parent 1:1 rate 1000Mbit ceil 1000Mbit"
+cat > "$HNC_TEST_DIR/data/rules.json" <<'RULES'
+{
+  "devices": {
+    "aa:bb:cc:dd:ee:05": {
+      "mark_id": 5,
+      "ip": "192.168.43.55",
+      "down_mbps": 27,
+      "limit_enabled": false
+    },
+    "aa:bb:cc:dd:ee:06": {
+      "mark_id": 6,
+      "ip": "192.168.43.56",
+      "down_mbps": 8
+    }
+  }
+}
+RULES
+touch "$HNC_TEST_DIR/run/tc_restore_pending"
+HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/tc_manager.sh" restore wlan2 > "$HNC_TEST_DIR/restore.log" 2>&1
+_restore_rc=$?
+if [ "$_restore_rc" -ne 0 ]; then
+    cat "$HNC_TEST_DIR/restore.log" "$HNC_TEST_DIR/logs/tc.log" 2>/dev/null
+fi
+assert_eq "0" "$_restore_rc" "恢复成功" && \
+assert_mock_not_called "classid 1:5" "不得恢复禁用限速的旧速率" && \
+assert_mock_called "classid 1:6" "应恢复仍有效的旧格式规则" && \
+assert_file_not_exists "$HNC_TEST_DIR/run/tc_restore_pending" "成功后应清除待恢复标记" && test_pass
+mock_teardown
+
+test_start "限速修改与关闭遇到 tc 动作锁时保留现有规则"
+mock_setup
+v540_seed_al
+cat > "$HNC_TEST_DIR/data/rules.json" <<'RULES'
+{"devices":{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","mark_id":5,"down_mbps":5,"limit_enabled":true}}}
+RULES
+cat > "$HNC_TEST_DIR/bin/device_detect.sh" <<'DETECT'
+#!/system/bin/sh
+echo wlan2
+DETECT
+cat > "$HNC_TEST_DIR/bin/iptables_manager.sh" <<'IPT'
+#!/system/bin/sh
+echo "iptables_manager|$*" >> "$MOCK_LOG"
+IPT
+mkdir -p "$HNC_TEST_DIR/run/tc_action.lock"
+echo "$$ set_limit $(date +%s)" > "$HNC_TEST_DIR/run/tc_action.lock/owner"
+HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_device_rule.sh" limit aa:bb:cc:dd:ee:05 10 0 >/dev/null 2>&1
+_limit_rc=$?
+HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_device_rule.sh" clear aa:bb:cc:dd:ee:05 >/dev/null 2>&1
+_clear_rc=$?
+assert_eq "1" "$_limit_rc" "锁竞争应通知修改失败" && \
+assert_eq "1" "$_clear_rc" "锁竞争应通知清除失败" && \
+assert_mock_not_called "iptables_manager|unmark" "旧限速仍需要设备标记" && \
+assert_eq "5" "$(sh "$HNC_TEST_DIR/bin/hnc_json" get-device "$HNC_TEST_DIR/data/rules.json" aa:bb:cc:dd:ee:05 down_mbps)" "旧速率保持有效" && \
+assert_file_not_exists "$HNC_TEST_DIR/run/tc_restore_pending" "锁竞争未修改队列，不安排重建" && test_pass
+mock_teardown

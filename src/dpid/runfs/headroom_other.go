@@ -2,5 +2,5 @@
 
 package runfs
 
-func CheckWrite(string, int) error { return nil }
-func Rejected() uint64             { return 0 }
+func BeginWrite(string, int) (func(), error) { return func() {}, nil }
+func Rejected() uint64                       { return 0 }

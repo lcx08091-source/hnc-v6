@@ -33,6 +33,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"hnc.io/dpid/dataplan"
 )
 
 // ── RTNetlink / TC UAPI 常量（严格对应 linux/rtnetlink.h、pkt_sched.h、pkt_cls.h、gen_stats.h） ──
@@ -482,15 +484,11 @@ func mbpsStrToBytesPerSec(s string) (uint64, error) {
 //   - mid=1   -> "1:100" -> 0x0100 (避开根父类 1:1)
 //   - mid=2..99 -> 十进制字面量按 tc 十六进制解析, 如 mid=5 -> 0x0005("1:5"), mid=15 -> 0x0015("1:15")
 func htbClassMinorForMid(mid int) (uint16, error) {
-	if mid < 1 || mid > 99 {
+	minor := dataplan.DeviceClassMinor(mid)
+	if minor == 0 {
 		return 0, fmt.Errorf("mark_id %d out of range [1,99]", mid)
 	}
-	if mid == 1 {
-		return 0x0100, nil
-	}
-	hi := uint16(mid / 10)
-	lo := uint16(mid % 10)
-	return (hi << 4) | lo, nil
+	return minor, nil
 }
 
 // formatTCHandle 将 32 位 tc handle 格式化为 iproute2 风格字符串 (如 "root", "1:", "1:5", "1:100", "1:a015")。
