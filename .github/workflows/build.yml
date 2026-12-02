@@ -1,7 +1,7 @@
 name: Build HNC (arm64 + armv7)
 
 # Triggers:
-#   - push to main: full build + zip artifact
+#   - push to main or release/v*: full build + zip artifact
 #     v5.16.1 自动发版: module.prop 的 version 对应的 tag 还不存在时, 构建完
 #     直接创建 tag + 正式 Release 并挂 zip(升了版本号推 main = 发版);
 #     tag 已存在(没升版本号)则只构建不发版, 不会重复发。
@@ -18,7 +18,7 @@ name: Build HNC (arm64 + armv7)
 #   - tags v*: also creates a GitHub Release with the zip attached
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/v*']
     tags: ['v*']
   pull_request:
   workflow_dispatch:
@@ -163,8 +163,9 @@ jobs:
             [ "$TAG" = "$MODULE_VERSION" ] \
               || { echo "ERROR: git tag '$TAG' != module.prop version '$MODULE_VERSION'" >&2; exit 1; }
             echo "Tag-push mode: release for $TAG (verified == module.prop)"
-          elif [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
-            # v5.16.1: push main 自动发版 —— 以 module.prop 版本为 tag
+          elif [ "$GITHUB_EVENT_NAME" = "push" ] && { [ "$GITHUB_REF" = "refs/heads/main" ] || [ "$GITHUB_REF" = "refs/heads/release/$MODULE_VERSION" ]; }; then
+            # 以 module.prop 版本发布。正式包可先从发布分支构建，
+            # 下载就绪后再将同一提交同步到 main，切换稳定 OTA。
             CAND="$MODULE_VERSION"
             if ! echo "$CAND" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.?[0-9]+(\.[0-9]+){0,3})?(-(hotfix|hf)[0-9]+(\.[0-9]+)?)?$'; then
               echo "module.prop version '$CAND' 格式不合发版规则, 只构建不发版"
@@ -175,7 +176,7 @@ jobs:
                 echo "tag $CAND 已存在(版本号没升), 只构建不发版"
               elif [ "$LS_RC" -eq 2 ]; then
                 TAG="$CAND"
-                echo "Auto-release mode: push main, will create tag+release $TAG at $GITHUB_SHA"
+                echo "Auto-release mode: $GITHUB_REF, will create tag+release $TAG at $GITHUB_SHA"
               else
                 echo "ERROR: git ls-remote 查询 origin tag $CAND 失败 (rc=$LS_RC，疑似网络或鉴权故障)" >&2
                 exit 1
