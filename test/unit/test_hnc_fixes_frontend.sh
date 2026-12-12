@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # test/unit/test_hnc_fixes_frontend.sh — HNC-01..08 前端修复回归。
 # 用 test/js/hnc_fixes_ui.js 从 webroot/js/*.js 抽出真实函数在 node 里跑(模拟 API 记录请求)。
-# 其中 handoff-checker 用例直接运行随源码树交付的权威检查器 handoff/check-ui.cjs(fixed 模式)。
+# 其中 handoff-checker 用例直接运行随源码树交付的权威检查器 test/js/check-ui.cjs(fixed 模式)。
 # 严格模式: 抽不到函数即失败, 不容忍缺失函数, 也不接受固定返回值式的假实现。
 
 _HNCFIX_STANDALONE=0

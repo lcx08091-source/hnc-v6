@@ -1,6 +1,6 @@
 // test/js/hnc_fixes_ui.js — HNC-01..08 前端修复的严格回归检查器。
 //
-// 与交接包的 handoff/check-ui.cjs 同源: 用 test/js/extract_fns.js 从 webroot/js/*.js 抽出
+// 与交接包的 test/js/check-ui.cjs 同源: 用 test/js/extract_fns.js 从 webroot/js/*.js 抽出
 // 「真实函数体」放进干净的 vm 上下文执行 —— 测的是仓库里的真实代码, 不是测试里重写的一份。
 // 严格模式: 抽取不到函数直接失败(不再容忍缺失函数), 也不接受任何固定返回值式的假实现。
 //
@@ -243,14 +243,20 @@ cases['hnc03-04-strict'] = async function () {
   console.log('ok: hnc03-04-strict');
 };
 
-// ── 交接包权威检查器(必须随源码树一起交付) ────────────────────────────
-cases['handoff-checker'] = function () {
-  const checker = path.join(root, 'handoff/check-ui.cjs');
-  if (!fs.existsSync(checker)) fail('源码树缺少 handoff/check-ui.cjs');
-  const r = spawnSync(process.execPath, [checker, root, 'fixed'], { encoding: 'utf8' });
-  if (r.status !== 0) fail('handoff/check-ui.cjs fixed 模式未通过:\n' + (r.stdout || '') + (r.stderr || ''));
-  console.log('ok: handoff-checker');
-};
+// 单独运行原检查器和新增的快照、写盘与恢复用例，让 Shell 测试套件自动覆盖两组检查。
+for (const [name, file, args] of [
+  ['handoff-checker', 'check-ui.cjs', ['fixed']],
+  ['r2-health-regressions', 'review-ui.cjs', []]
+]) {
+  cases[name] = function () {
+    const checker = path.join(root, 'test/js', file);
+    if (!fs.existsSync(checker)) fail('源码树缺少 ' + file);
+    const r = spawnSync(process.execPath, [checker, root, ...args], { encoding: 'utf8' });
+    if (r.error) throw r.error;
+    if (r.status !== 0) fail(file + ' 未通过\n' + (r.stdout || '') + (r.stderr || ''));
+    console.log('ok: ' + name);
+  };
+}
 
 // ── HNC-03-3: 模板附加延迟 / 批量入口 / 撤销 必须消费结构化结果 ──────────
 cases['hnc03-template-delay-batch-undo'] = async function () {
