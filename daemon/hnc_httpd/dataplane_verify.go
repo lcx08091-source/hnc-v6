@@ -166,7 +166,8 @@ type DataplaneDeviceEntry struct {
 	UpDeltaDrops          uint64                   `json:"up_delta_drops"`
 	UpOverlimits          uint64                   `json:"up_overlimits"`
 	UpObservedKbps        float64                  `json:"up_observed_kbps"`
-	Verdict               string                   `json:"verdict"` // hit | idle | bypass | missing_class | missing_rule | unavailable
+	Verdict               string                   `json:"verdict"`            // hit | idle | bypass | missing_class | missing_rule | unavailable
+	Evidence              string                   `json:"evidence,omitempty"` // HNC-02: 黑名单 hit 只证明「规则就绪」(rule_ready), 不代表真实流量命中
 	ReasonCode            string                   `json:"reason_code,omitempty"`
 	StatusLabel           string                   `json:"status_label"`
 	Reason                string                   `json:"reason"`
@@ -412,18 +413,31 @@ func dispatchDataplaneVerifyAction(s *server, action string, p map[string]string
 	if action != dataplaneRequiredAPIMarkers[4] {
 		return actionResp{}, false
 	}
+	// HNC-07: 恢复收尾的结论(verified / applied / pending_sync), 随响应一起返回。
+	finalizeStatus := ""
 	if s != nil && s.hncDir != "" && (dpParamTruthy(p["resync"]) || dpParamTruthy(p["repair"])) {
 		iface := readHotspotIfaceName(s.hncDir)
 		if iface == "" {
 			return actionResp{OK: false, Error: "restore unavailable", Detail: "no active hotspot interface"}, true
 		}
+		restoreIfidx, _ := resolveIfaceIndexForRestore(iface)
 		_, _ = runBin(s.hncDir, "hnc_offload_guard.sh", "apply")
 		rc, detail := runBin(s.hncDir, "tc_manager.sh", "restore", iface)
 		InvalidateDataplaneReconcileNative(s.hncDir, "")
 		if rc != 0 {
 			return actionResp{OK: false, Error: "restore failed", Detail: fmt.Sprintf("tc restore rc=%d: %s", rc, detail)}, true
 		}
-		replayVectorExpressIfActive(s, s.hncDir)
+		// HNC-07: 脚本只从持久配置恢复静态上限 —— 必须走统一收尾把动态仲裁结果重放并读回核验。
+		fin := finalizeDataplaneRestore(s, s.hncDir, iface, restoreIfidx)
+		recordRestoreFinalize(fin)
+		// 本次已自行收尾: 清掉脚本写的完成标记, 避免低频轮询重复重放。
+		dropRestoreDoneMarker(s.hncDir)
+		// 只有真实错误(重放失败 / 读回不一致)才不能让一键修复报成功;
+		// 无热点(pending_sync)与读不回来(applied)保持旧行为, 由 status 区分。
+		if !fin.OK && fin.Status != actionStatusPendingSync {
+			return actionResp{OK: false, Error: "restore partial", Detail: fin.Detail, Status: actionStatusPartial}, true
+		}
+		finalizeStatus = fin.Status
 	}
 	wantLeak := dpParamTruthy(p["check_goroutineleak"]) || dpParamTruthy(p["goroutineleak"])
 	trigger := ""
@@ -441,7 +455,7 @@ func dispatchDataplaneVerifyAction(s *server, action string, p map[string]string
 	if err != nil {
 		return actionResp{OK: false, Error: "marshal failed", Detail: err.Error()}, true
 	}
-	return actionResp{OK: true, Detail: string(jb)}, true
+	return actionResp{OK: true, Detail: string(jb), Status: finalizeStatus}, true
 }
 
 func dpParamTruthy(v string) bool {
@@ -794,6 +808,34 @@ type dpReadHealth struct {
 	tcFilterReadOK  bool
 	iptFilterV4OK   bool
 	iptFilterV6OK   bool
+	// HNC-02: v6 侧是否需要核验。协议栈确认未启用 / 热点口确认没有 IPv6 地址 → false(不适用);
+	// 状态未知一律按 true 处理, 绝不能把「读取成功但只有默认链」当成双栈生效。
+	iptFilterV6Applicable bool
+	iptFilterV6SkipWhy    string
+}
+
+// dpEvidenceRuleReady: 黑名单命中的证据等级 —— 规则就绪, 未核验真实流量命中。
+const dpEvidenceRuleReady = "rule_ready"
+
+// dpEvidenceOf 只对黑名单命中标注证据等级, 其余裁决沿用原有语义(HTB 队列计数即流量证据)。
+func dpEvidenceOf(sp dpControlledSpec, verdict string) string {
+	if sp.blacklisted && verdict == "hit" {
+		return dpEvidenceRuleReady
+	}
+	return ""
+}
+
+// dpIPv6Applicable 判断 v6 侧是否需要核验(HNC-02)。
+func dpIPv6Applicable(iface string) (bool, string) {
+	if ipv6StackStateFn() == fwStackDisabled {
+		return false, "IPv6 协议栈未启用"
+	}
+	if iface != "" {
+		if has, known := ifaceHasIPv6AddrFn(iface); known && !has {
+			return false, "热点接口 " + iface + " 没有 IPv6 地址"
+		}
+	}
+	return true, ""
 }
 
 // runDataplaneVerify 执行一次完整的数据面命中核验与根因判定。
@@ -865,6 +907,11 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 			readHealth.iptFilterV4OK = false
 			readHealth.iptFilterV6OK = false
 		}
+	}
+
+	// HNC-02: v6 侧是否需要核验(确认未启用 / 热点口无 IPv6 → 不适用, 未知按需要)
+	if hotspotActive && readHealth.iptFilterV6OK {
+		readHealth.iptFilterV6Applicable, readHealth.iptFilterV6SkipWhy = dpIPv6Applicable(iface)
 	}
 
 	markLayout, low16Protected := checkNetdLow16Protection(iptMangleV4, iptMangleV6, tcEgressFilters)
@@ -1418,6 +1465,7 @@ func dpEvaluateDevice(
 		UpOverlimits:          upSt.Overlimits,
 		UpObservedKbps:        upObsKbps,
 		Verdict:               verdict,
+		Evidence:              dpEvidenceOf(sp, verdict),
 		ReasonCode:            reasonCode,
 		StatusLabel:           label,
 		Reason:                reason,
@@ -1457,7 +1505,7 @@ func dpComputeDeviceVerdict(
 	v, _, lbl, rsn, _, fx := dpComputeDeviceVerdictEx(
 		hotspotActive,
 		sp,
-		dpReadHealth{downHTBReadOK: true, tcFilterReadOK: true, iptFilterV4OK: true, iptFilterV6OK: true},
+		dpReadHealth{downHTBReadOK: true, tcFilterReadOK: true, iptFilterV4OK: true, iptFilterV6OK: true, iptFilterV6Applicable: true},
 		classID,
 		downClassPresent,
 		upClassPresent,
@@ -1522,22 +1570,36 @@ func dpComputeDeviceVerdictEx(
 				"请确认后台服务具备完整 Root 权限并点击重新检验",
 				"检查 Root 权限后重试数据面检验"
 		}
-		macUpper := strings.ToUpper(sp.mac)
-		macLower := strings.ToLower(sp.mac)
-		if iptFilterV4 != "" && !strings.Contains(iptFilterV4, macUpper) && !strings.Contains(iptFilterV4, macLower) {
+		// HNC-02: 逐协议栈按规则行解析「链存在 + 已挂接 + 该 MAC 的全量阻断」。
+		// 注释里的 MAC、其他链里的 MAC、只有 ACCEPT、只封一个协议、链未挂接都不算阻断;
+		// 读取成功但只有默认链(没有 HNC_CTRL)同样不能算双栈生效。
+		v4 := parseFWBlockVerdict(iptFilterV4, sp.mac)
+		if !v4.Effective() {
 			return "missing_rule", "blacklist_v4_missing", "阻断规则缺失",
-				"设备处于黑名单，但内核 HNC_CTRL 链缺少对应 MAC 阻断规则，点击立即重下发修复",
+				"设备处于黑名单，但 IPv4 侧未形成有效全量阻断：" + fwBlockWhy(v4) + "，点击立即重下发修复",
 				"",
 				"点击「重新下发规则」同步双栈黑名单防火墙链"
 		}
-		if iptFilterV6 != "" && strings.Contains(iptFilterV6, "HNC_CTRL") &&
-			!strings.Contains(iptFilterV6, macUpper) && !strings.Contains(iptFilterV6, macLower) {
-			return "missing_rule", "blacklist_v6_missing", "IPv6 阻断缺失",
-				"IPv4 黑名单已挂载，但 ip6tables HNC_CTRL 缺少对应 MAC 规则",
-				"",
-				"点击「重新下发规则」补齐 IPv6 黑名单规则"
+		if readHealth.iptFilterV6Applicable {
+			v6 := parseFWBlockVerdict(iptFilterV6, sp.mac)
+			if !v6.Effective() {
+				return "missing_rule", "blacklist_v6_missing", "IPv6 阻断缺失",
+					"IPv4 黑名单已生效，但 IPv6 侧未形成有效全量阻断：" + fwBlockWhy(v6),
+					"",
+					"点击「重新下发规则」补齐 IPv6 黑名单规则"
+			}
+			// 保留旧 hit 值兼容 UI, 但用 reason_code / 文案明确证据等级: 只是规则就绪, 不是流量命中。
+			return "hit", "blacklist_rules_ready", "黑名单阻断生效",
+				"双栈防火墙 HNC_CTRL MAC 全量阻断规则已挂接就绪（iptables -S 只能证明规则就绪，真实流量命中需看规则计数器）",
+				"", ""
 		}
-		return "hit", "", "黑名单阻断生效", "双栈防火墙 HNC_CTRL MAC 阻断规则已就绪并拦截该设备转发流量", "", ""
+		why := readHealth.iptFilterV6SkipWhy
+		if why == "" {
+			why = "IPv6 侧不适用"
+		}
+		return "hit", "blacklist_v4_only", "黑名单阻断生效（仅 IPv4）",
+			"IPv4 防火墙 HNC_CTRL MAC 全量阻断规则已挂接就绪；" + why + "，按单栈显示（规则就绪≠流量命中）",
+			"", ""
 	}
 
 	// 若内核 tc HTB 类或过滤器读取失败, 严禁假报 idle 或误报 missing!

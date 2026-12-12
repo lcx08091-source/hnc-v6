@@ -287,6 +287,14 @@ func (a *DataplaneActor) runGuardedJob(job dataplaneActorJob) (err error) {
 
 // Do 向单写者协程提交串行任务并等待结果, 保证所有 Netlink 套接字写与增量缓存更新严格单线程顺序执行。
 func (a *DataplaneActor) Do(op string, fn func(a *DataplaneActor) error) error {
+	// HNC-06: 真实执行路径观测(不改变单写者语义, 也不引入任何等待)。
+	finish := laneDataplaneActor.begin()
+	err := a.doInner(op, fn)
+	finish(err)
+	return err
+}
+
+func (a *DataplaneActor) doInner(op string, fn func(a *DataplaneActor) error) error {
 	if a == nil {
 		return errors.New("nil DataplaneActor")
 	}
@@ -295,6 +303,7 @@ func (a *DataplaneActor) Do(op string, fn func(a *DataplaneActor) error) error {
 	}
 	a.start()
 	respCh := make(chan error, 1)
+	laneDataplaneActor.setQueueDepth(len(a.reqCh) + 1)
 	job := dataplaneActorJob{
 		op:     op,
 		fn:     fn,
@@ -1406,19 +1415,23 @@ func resolveActiveVectorExpressParams(s *server, hncDir string) (active bool, ga
 }
 
 // replayVectorExpressIfActive 在数据面 resync / 全量恢复后若 Vector Express 处于活跃态则幂等重放 1:8010。
-func replayVectorExpressIfActive(s *server, hncDir string) {
+func replayVectorExpressIfActive(s *server, hncDir string) (bool, error) {
 	if hncDir == "" && s != nil {
 		hncDir = s.hncDir
 	}
 	if hncDir == "" {
-		return
+		return false, nil
 	}
 	active, gameMark, bgCeilKbps, upBgCeilKbps := resolveActiveVectorExpressParamsFull(s, hncDir)
 	if !active {
-		return
+		return false, nil
 	}
 	InvalidateDataplaneReconcileNative(hncDir, "")
-	_ = ApplyVectorExpressNative(hncDir, true, gameMark, bgCeilKbps, upBgCeilKbps)
+	// HNC-07: 重放错误必须传播给恢复收尾, 不得吞掉后报完整成功。
+	if err := ApplyVectorExpressNative(hncDir, true, gameMark, bgCeilKbps, upBgCeilKbps); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 // ── 导出接口 3: ApplyUpdateLeashNative (1:9990 后台细流限速类) ───────────────

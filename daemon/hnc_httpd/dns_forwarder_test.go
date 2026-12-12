@@ -1123,7 +1123,7 @@ func TestDNSForwarderPutIfSeqAcrossFlushInHandleAndFastStale(t *testing.T) {
 	}()
 	<-arrived
 	f.FlushCache()
-	close(release)
+	release <- struct{}{}
 	_ = mustResp(t, <-done1)
 	if f.cache.Len() != 0 {
 		t.Fatalf("in-flight pre-flush response in handle() must NOT pollute flushed cache, len=%d", f.cache.Len())
@@ -1135,7 +1135,6 @@ func TestDNSForwarderPutIfSeqAcrossFlushInHandleAndFastStale(t *testing.T) {
 	seedResp := buildTestAReply(q2, pq2, net.IPv4(1, 2, 3, 4), 1, false)
 	f.cache.put(dnsCacheKey(pq2), seedResp, mustResp(t, seedResp), time.Now().Add(-5*time.Second))
 
-	release = make(chan struct{})
 	replyIP.Store(net.IPv4(5, 5, 5, 5))
 	done2 := make(chan []byte, 1)
 	go func() {
@@ -1143,7 +1142,7 @@ func TestDNSForwarderPutIfSeqAcrossFlushInHandleAndFastStale(t *testing.T) {
 	}()
 	<-arrived
 	f.FlushCache() // 模拟切网清空缓存 (此时上游响应尚在 <500ms 前台等待窗口内)
-	close(release)
+	release <- struct{}{}
 	m2 := mustResp(t, <-done2)
 	if len(m2.Answers) != 1 || m2.Answers[0].Value != "5.5.5.5" {
 		t.Fatalf("expected foreground reply 5.5.5.5, got %+v", m2)
@@ -1571,4 +1570,3 @@ func TestDNSTakeoverSameSubnetGatewayMACSwitchAndStandbySleep(t *testing.T) {
 		t.Fatal("expected actionDNSTakeoverSet(enabled=true) to wake DNSTakeoverLoop from standby")
 	}
 }
-

@@ -863,6 +863,14 @@ func (rs *rulesStoreEngine) ReadAll(hncDir string) (map[string]interface{}, erro
 // Mutate 在全局互斥锁与跨进程排他锁(flock + json.lock)双重保护下对 data/rules.json 执行原子读-改-写事务,
 // 先拿锁再读磁盘最新状态, 锁超时立即返回错误严禁脱锁裸 Rename。
 func (rs *rulesStoreEngine) Mutate(hncDir string, fn func(root map[string]interface{}) error) error {
+	// HNC-06: 真实写盘路径观测(不改变进程内互斥 + 跨进程锁语义)。
+	finish := laneRulesStore.begin()
+	err := rs.mutateInner(hncDir, fn)
+	finish(err)
+	return err
+}
+
+func (rs *rulesStoreEngine) mutateInner(hncDir string, fn func(root map[string]interface{}) error) error {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	unlock, err := acquireCrossProcJSONLock(hncDir)

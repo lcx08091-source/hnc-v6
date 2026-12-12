@@ -830,7 +830,7 @@ var S = {
   lgVariant: normLgVariant((typeof window !== 'undefined' && window.__HNC_PREVIEW_VARIANT__) || LS.get('hnc6.lg_variant', 'pure')),
   dpi: null, probe: null, dpiHist: {}, dpiDays: 1, dpiFilter: 'all', dpiSpark: { packets: [], dns_events: [], tls_events: [], kernel_drops: [] },
   self: null, selfCfg: {}, logFile: 'combined',
-  vectorSyncState: 'unknown', vecDevSig: '', coreHealthy: true, coreUptimeSec: 0, bulkheads: null, v6: null
+  vectorSyncState: 'unknown', vecDevSig: '', coreHealthy: null, coreUptimeSec: 0, bulkheads: null, coreSnap: null, coreSyncErr: '', v6: null
 };
 if (['recent', 'online_only', 'all', 'offline_rules'].indexOf(S.filter) < 0) S.filter = 'recent';
 /* 折叠状态记在本机(设置分组、「高级」「诊断」、设备卡里的「更多控制」和各小节); 设备卡本身展开与否、自检分组不记 */
@@ -1252,12 +1252,55 @@ function patchVectorDevicesInPlace(arr) {
   });
   return true;
 }
+// HNC-05: 记录健康快照的观测元数据(序号 / 后端生成时间 / 后端启动信息 / 本地接收时间)。
+// 只有「快照确实更新过」才刷新观测时间: 连续收到同一旧快照不得无限续期;
+// 后端重启(运行时长回退)时接受序号重置; 旧版后端没有 seq 时退化为按内容签名判断是否更新。
+function noteCoreSnap(r, nowMs) {
+  if (!r || typeof r !== 'object') return;
+  var hasBulk = !!(r.bulkheads && typeof r.bulkheads === 'object' && !Array.isArray(r.bulkheads));
+  if (!hasBulk && typeof r.healthy !== 'boolean') return; // 没有健康数据就不建立观测
+  var prev = (S.coreSnap && typeof S.coreSnap === 'object') ? S.coreSnap : null;
+  var seq = (typeof r.seq === 'number' && isFinite(r.seq)) ? r.seq : null;
+  var genAt = (r.generated_at != null && isFinite(num(r.generated_at, 0))) ? num(r.generated_at, 0) : null;
+  var upSec = (r.core_uptime_sec != null) ? num(r.core_uptime_sec, 0) : null;
+  var refreshMs = (r.refresh_interval_ms != null) ? num(r.refresh_interval_ms, 0) : 0;
+  var sig = (seq == null) ? JSON.stringify([r.healthy, r.bulkheads, genAt]) : '';
+  var restarted = !!(prev && prev.upSec != null && upSec != null && upSec + 2 < prev.upSec);
+  var changed;
+  if (!prev) {
+    changed = true;
+  } else if (seq != null && prev.seq != null) {
+    if (seq === prev.seq) changed = restarted && genAt != null && genAt > prev.genAt;
+    else if (seq < prev.seq) changed = (restarted && (genAt == null || prev.genAt == null || genAt >= prev.genAt)) || (genAt != null && prev.genAt != null && genAt > prev.genAt); // 序号回退: 只有重启/更新的生成时间才接受
+    else changed = true;
+  } else if (seq != null) {
+    changed = true;
+  } else {
+    changed = (sig !== prev.sig) || restarted || (genAt != null && prev.genAt != null && genAt > prev.genAt);
+  }
+  var ttlMs = refreshMs > 0 ? Math.max(60000, refreshMs * 4) : 60000;
+  if (ttlMs > 300000) ttlMs = 300000;
+  // 先判定快照次序，再一起替换健康值、各组件和时间戳。迟到的响应不应覆盖任何新值。
+  if (prev && genAt != null && prev.genAt != null && genAt < prev.genAt) return false;
+  if (!prev || changed) {
+    S.coreHealthy = typeof r.healthy === 'boolean' ? r.healthy : null;
+    S.coreUptimeSec = upSec;
+    S.bulkheads = hasBulk ? r.bulkheads : null;
+    S.workLanes = r.work_lanes && typeof r.work_lanes === 'object' ? r.work_lanes : null;
+    S.coreSnap = {
+      seq: seq, genAt: genAt, upSec: upSec, sig: sig,
+      observedAt: nowMs, lastSeenAt: nowMs, ttlMs: ttlMs,
+      hasBulkheads: hasBulk, source: seq != null ? 'seq' : 'signature'
+    };
+  } else {
+    if (seq !== prev.seq) return false;
+    prev.lastSeenAt = nowMs;
+  }
+}
 function applyVectorSyncPayload(r) {
   if (!r || typeof r !== 'object') return {};
   var got = { health: false, live: false, devices: false, cfg: false, caps: false, alerts: false, offload: false, appLimits: false, templates: false };
-  if (typeof r.healthy === 'boolean') S.coreHealthy = r.healthy;
-  if (r.core_uptime_sec != null) S.coreUptimeSec = num(r.core_uptime_sec);
-  if (r.bulkheads && typeof r.bulkheads === 'object') S.bulkheads = r.bulkheads;
+  if (noteCoreSnap(r, Date.now()) === false) return got;
 
   var hObj = (r.health && typeof r.health === 'object') ? r.health : null;
   if (hObj || r.rollback || typeof r.healthy === 'boolean') {
@@ -1361,15 +1404,23 @@ function loadVectorSync(params, guardGen) {
   }
   return api.get(V6_SYNC_PATH, params || null, { timeout: 8000 }).then(function (r) {
     S.vectorSyncState = 'supported';
+    S.coreSyncErr = '';
     if (guardGen != null && (guardGen !== api.writeGen || api.writeInFlight > 0)) {
       return { raw: r, got: {}, stale: true, live: S.live || r.live || r };
     }
     var got = applyVectorSyncPayload(r);
     return { raw: r, got: got, live: S.live || r.live || r };
   }, function (e) {
+    // HNC-05: 失败 / 旧版不支持一律不得沿用旧健康数据冒充新鲜观测(观测时间不续期, 自然过期)。
+    S.coreSyncErr = String((e && (e.message || e.error)) || e || 'vector_sync failed');
+    S.coreSyncErrAt = Date.now();
     if (e && (e.status === 404 || e.status === 405 || e.status === 501)) {
       S.vectorSyncState = 'unsupported';
       e.isVectorSyncUnsupported = true;
+      S.bulkheads = null;
+      S.workLanes = null;
+      S.coreSnap = null;
+      S.coreHealthy = null;
     }
     throw e;
   });

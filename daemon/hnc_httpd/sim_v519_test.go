@@ -284,9 +284,9 @@ func TestSimMergePhoneUsage(t *testing.T) {
 func TestSimQuotaScheduleViews(t *testing.T) {
 	s, marker := simTestEnv(t)
 	var applied []string
-	s.limitCtl.apply = func(mac string, from, to limitRule) error {
+	s.limitCtl.apply = func(mac string, from, to limitRule) applyResult {
 		applied = append(applied, mac)
-		return nil
+		return applyResult{Status: actionStatusApplied}
 	}
 	s.limitCtl.tick(time.Now())
 	_, base := s.buildDevicesPayload()

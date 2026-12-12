@@ -1198,7 +1198,7 @@ var (
 	v6DumpHTBClassStatsOnSockFn = func(_, _ int) (map[string]HTBClassStat, error) {
 		return nil, nil
 	}
-	v6ClearIngressPoliceFn = func(_ string, _ int) {}
+	v6ClearIngressPoliceFn = func(_ string, _ int) error { return nil }
 )
 
 func subtreeDeviceNeedsMark(hncDir, mac string, mid int, dm map[string]any) bool {
@@ -1894,7 +1894,7 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 			if ifbIdx <= 0 {
 				for _, downName := range rep.DownstreamIfaces {
 					for _, mid := range upInactiveMids {
-						v6ClearIngressPoliceFn(downName, mid)
+						_ = v6ClearIngressPoliceFn(downName, mid)
 					}
 				}
 			}
@@ -1942,7 +1942,7 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 			} else {
 				for _, downName := range rep.DownstreamIfaces {
 					for _, mid := range upInactiveMids {
-						v6ClearIngressPoliceFn(downName, mid)
+						_ = v6ClearIngressPoliceFn(downName, mid)
 					}
 				}
 			}
@@ -2097,17 +2097,19 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 	if len(rep.DownstreamIfaces) > 0 {
 		primaryIface = rep.DownstreamIfaces[0]
 	}
-	s.replayRootShaperArbiterAfterRestore(primaryIface)
+	// HNC-07: 统一恢复收尾 —— 重放动态带宽仲裁结果 + 按依赖重放 Express + 读回核验, 传播每一步错误。
+	fin := finalizeDataplaneRestore(s, s.hncDir, primaryIface, 0)
+	recordRestoreFinalize(fin)
+	if !fin.OK {
+		rep.Warnings = append(rep.Warnings, "restore finalize: "+fin.Detail)
+	}
+	dropRestoreDoneMarker(s.hncDir)
 
 	if rep.AppQoSDevices > 0 && useNativeDataplane(s.hncDir) && len(rep.DownstreamIfaces) > 0 {
 		_ = os.MkdirAll(filepath.Join(s.hncDir, "run"), 0o755)
 		_ = os.WriteFile(filepath.Join(s.hncDir, "run", "app_limit.dirty"), nil, 0o644)
 		writeNativeRestoreAppQoSPlan(s.hncDir, rep.DownstreamIfaces[0], root, liveIPv4)
 		v6TriggerAppQoSFn(s.hncDir)
-	}
-
-	if expActive && useNativeDataplane(s.hncDir) {
-		replayVectorExpressIfActive(s, s.hncDir)
 	}
 
 	rep.DurationMs = math.Round(float64(time.Since(t0).Microseconds())/10.0) / 100.0

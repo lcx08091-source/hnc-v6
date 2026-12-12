@@ -264,6 +264,7 @@ func main() {
 	startLoop("tokens", srv.tokens.SaveLoop, true)
 	startLoop("rate_limiter_gc", srv.limiter.GCLoop, false)
 	startLoop("prune", srv.pruneLoop, false)
+	startLoop("restore_finalize", srv.restoreFinalizeLoop, false)
 	startLoop("write_counter_gc", srv.writeCounter.GCLoop, false)
 	startLoop("offload", srv.OffloadLoop, false)
 	startLoop("app_usage", srv.AppUsageLoop, true)

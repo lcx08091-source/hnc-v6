@@ -141,17 +141,13 @@ func TestWorldSnapshotConcurrentReadWriteRaceFree(t *testing.T) {
 func TestBulkheadCircuitBreakerTripAndHalfOpenRecovery(t *testing.T) {
 	var fakeMono atomic.Int64
 	fakeMono.Store(int64(10 * time.Second))
-	oldMono := monoNowFn
-	monoNowFn = fakeMono.Load
-	t.Cleanup(func() { monoNowFn = oldMono })
-
-	bh := NewBulkhead(BulkheadConfig{
+	bh := newBulkheadWithClock(BulkheadConfig{
 		Name:             "android_bridge_test",
 		QueueSize:        8,
 		DefaultTimeout:   40 * time.Millisecond,
 		TripThreshold:    2,
 		CooldownDuration: 45 * time.Second,
-	})
+	}, fakeMono.Load)
 	t.Cleanup(bh.Close)
 
 	slowTask := func(ctx context.Context) error {
@@ -345,7 +341,7 @@ func TestLimitPolicyNotificationOutsideActionLock(t *testing.T) {
 
 	var actionMu sync.Mutex
 	c := newLimitCtl(dir, &actionMu)
-	c.apply = func(mac string, from, to limitRule) error { return nil }
+	c.apply = func(mac string, from, to limitRule) applyResult { return applyResult{Status: actionStatusApplied} }
 
 	notifyEntered := make(chan struct{}, 1)
 	releaseNotify := make(chan struct{})
@@ -442,18 +438,14 @@ func BenchmarkWorldSnapshotLoad(b *testing.B) {
 func TestBulkheadIdleHealthAndCanceledTaskCircuitGuard(t *testing.T) {
 	var fakeMono atomic.Int64
 	fakeMono.Store(int64(10 * time.Second))
-	oldMono := monoNowFn
-	monoNowFn = fakeMono.Load
-	t.Cleanup(func() { monoNowFn = oldMono })
-
-	bh := NewBulkhead(BulkheadConfig{
+	bh := newBulkheadWithClock(BulkheadConfig{
 		Name:             "idle_and_cancel_test",
 		QueueSize:        4,
 		DefaultTimeout:   40 * time.Millisecond,
 		TripThreshold:    2,
 		CooldownDuration: 30 * time.Second,
 		MaxStaleAge:      10 * time.Second,
-	})
+	}, fakeMono.Load)
 	t.Cleanup(bh.Close)
 
 	// 1. 启动 Actor 执行一次正常任务后, 单调时钟推进 1 小时(模拟整夜零唤醒休眠): 必须保持 Healthy=true 且 BeatAgeMs=0

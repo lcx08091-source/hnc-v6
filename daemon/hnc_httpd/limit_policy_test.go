@@ -205,11 +205,11 @@ func newFixture(t *testing.T) *ctlFixture {
 
 func (f *ctlFixture) newCtl() {
 	f.c = newLimitCtl(f.dir, nil)
-	f.c.apply = func(mac string, from, to limitRule) error {
+	f.c.apply = func(mac string, from, to limitRule) applyResult {
 		f.calls = append(f.calls, mac)
 		f.rules[mac] = to
 		f.writeRules()
-		return nil
+		return applyResult{Status: actionStatusApplied}
 	}
 }
 

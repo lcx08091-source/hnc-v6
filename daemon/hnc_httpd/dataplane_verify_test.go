@@ -493,13 +493,14 @@ func TestBlacklistedDeviceVerdictPrecedenceOverNeedsHTB(t *testing.T) {
 	}
 
 	// 场景 1: 双栈 HNC_CTRL 已挂载该 MAC, 即使 downClassPresent=false / anyAppMissing=true 也必须判为 hit("黑名单阻断生效")
+	// HNC-02: 旧夹具缺少 -N HNC_CTRL 与 -A FORWARD -j HNC_CTRL 挂接行, 按新解析器补齐(保留原测试意图)。
 	v1, lbl1, _, _ := dpComputeDeviceVerdict(
 		true, sp, "1:6", false, false,
 		TCClassStats{}, TCClassStats{}, 0, 0,
 		true, false, false,
 		nil, nil, nil, false,
-		"-A HNC_CTRL -m mac --mac-source aa:bb:cc:dd:ee:66 -j DROP\n",
-		"-A HNC_CTRL -m mac --mac-source aa:bb:cc:dd:ee:66 -j DROP\n",
+		"-N HNC_CTRL\n-A FORWARD -j HNC_CTRL\n-A HNC_CTRL -m mac --mac-source aa:bb:cc:dd:ee:66 -j DROP\n",
+		"-N HNC_CTRL\n-A FORWARD -j HNC_CTRL\n-A HNC_CTRL -m mac --mac-source aa:bb:cc:dd:ee:66 -j DROP\n",
 		DataplaneBPFMaps{}, DataplaneOffloadGuard{}, "IDLE",
 	)
 	if v1 != "hit" || lbl1 != "黑名单阻断生效" {
@@ -521,12 +522,13 @@ func TestBlacklistedDeviceVerdictPrecedenceOverNeedsHTB(t *testing.T) {
 	}
 
 	// 场景 3: IPv4 已挂载但 ip6tables HNC_CTRL 缺失该 MAC -> 判为 missing_rule("IPv6 阻断缺失")
+	// HNC-02: v4 夹具同样补挂接行, 保留「v4 生效 / v6 缺失」的原意图。
 	v3, lbl3, _, _ := dpComputeDeviceVerdict(
 		true, sp, "1:6", false, false,
 		TCClassStats{}, TCClassStats{}, 0, 0,
 		false, false, false,
 		nil, nil, nil, false,
-		"-A HNC_CTRL -m mac --mac-source AA:BB:CC:DD:EE:66 -j DROP\n",
+		"-N HNC_CTRL\n-A FORWARD -j HNC_CTRL\n-A HNC_CTRL -m mac --mac-source AA:BB:CC:DD:EE:66 -j DROP\n",
 		"-N HNC_CTRL\n-A FORWARD -j HNC_CTRL\n",
 		DataplaneBPFMaps{}, DataplaneOffloadGuard{}, "IDLE",
 	)

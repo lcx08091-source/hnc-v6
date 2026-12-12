@@ -486,6 +486,7 @@ case "$CMD" in
             js_set_dev down_mbps 0
             js_set_dev up_mbps 0
             js_set_dev limit_enabled false
+            js_set_dev limit_pending_sync false
             js_set_dev_flush
             mkdir -p "$HNC_DIR/run" 2>/dev/null || true
             : > "$HNC_DIR/run/app_limit.dirty" 2>/dev/null || true
@@ -520,6 +521,7 @@ case "$CMD" in
         js_set_dev down_mbps 0
         js_set_dev up_mbps 0
         js_set_dev limit_enabled false
+        js_set_dev limit_pending_sync false
         js_set_dev_flush
         # 触发 apply_app_limits 重算并抬高单应用 1:9eXX 兜底 ceil(消除旧整机限速 ceil 残留钳制)
         mkdir -p "$HNC_DIR/run" 2>/dev/null || true

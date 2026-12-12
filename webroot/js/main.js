@@ -2048,7 +2048,7 @@ document.addEventListener('click', function (e) {
             if (typeof clearDirtyInputs === 'function') clearDirtyInputs(bwScope);
             return res;
           });
-        }, lv[0] || lv[1] ? '已应用限速到 ' + nmL : '已清除 ' + nmL + ' 的限速', a, {
+        }, function (res) { return limitDoneText(res, nmL); }, a, {
           undo: function () {
             return devAct(macL, function () {
               var curD = devBy(macL) || { mac: macL, sim: simL };
@@ -2056,7 +2056,10 @@ document.addEventListener('click', function (e) {
                 if (typeof clearDirtyInputs === 'function') clearDirtyInputs(bwScope);
                 return res;
               });
-            }, prevLimOn && (prevDn > 0 || prevUp > 0) ? '已恢复 ' + nmL + ' 原有限速' : '已撤销 ' + nmL + ' 的限速');
+            }, function (res) {
+              if (res && res.mode) return limitDoneText(res, nmL);
+              return prevLimOn && (prevDn > 0 || prevUp > 0) ? '已恢复 ' + nmL + ' 原有限速' : '已撤销 ' + nmL + ' 的限速';
+            });
           }
         });
       })();
@@ -2078,7 +2081,7 @@ document.addEventListener('click', function (e) {
                 if (typeof clearDirtyInputs === 'function') clearDirtyInputs(bwScopeCL);
                 return res;
               });
-            }, '已恢复 ' + nmCL + ' 的限速');
+            }, function (res) { return res && res.mode ? limitDoneText(res, nmCL) : '已恢复 ' + nmCL + ' 的限速'; });
           }
         } : null);
       })();

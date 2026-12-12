@@ -1137,8 +1137,53 @@ func tryNativeRuleClear(_, _ string) bool {
 	return false
 }
 
+// tryNativeRuleSetEx / tryNativeRuleClearEx 非 Linux 平台: 原生路径不可用, 交给调用方回退 Shell。
+func tryNativeRuleSetEx(_, _, _, _ string) limitNativeResult {
+	return limitNativeResult{}
+}
+
+func tryNativeRuleClearEx(_, _ string) limitNativeResult {
+	return limitNativeResult{}
+}
+
+// verifyDeviceLimitApplied 非 Linux 平台读不回内核 → 不凭空报错。
+func verifyDeviceLimitApplied(_, _, _, _ string) (bool, string) {
+	return true, ""
+}
+
+// finalizeDataplaneRestore / resolveIfaceIndexForRestore 非 Linux 平台: 无法读写内核队列。
+func finalizeDataplaneRestore(_ *server, _, _ string, _ int) restoreFinalizeResult {
+	return restoreFinalizeResult{
+		Status: actionStatusUnsupported,
+		Detail: "native dataplane unavailable on this platform; nothing replayed",
+	}
+}
+
+func resolveIfaceIndexForRestore(string) (int, error) {
+	return 0, errors.New("resolveIfaceIndexForRestore: unsupported on this platform")
+}
+
 func tryNativeBlacklistSet(_, _ string, _ bool) bool {
 	return false
+}
+
+// tryNativeBlacklistSetEx 非 Linux 平台: 原生路径不可用, 交给调用方回退 Shell。
+func tryNativeBlacklistSetEx(_, _ string, _ bool) blNativeResult {
+	return blNativeResult{}
+}
+
+// ifaceHasIPv6AddrFn / nlResolveRestoreBinFn: 非 Linux 平台无法读 /proc, 也找不到 iptables。
+var (
+	ifaceHasIPv6AddrFn    = func(string) (bool, bool) { return false, false }
+	nlResolveRestoreBinFn = func(string) string { return "" }
+)
+
+// fwV6Needed 非 Linux 平台无法确认 IPv6 状态 → 按「需要保护」处理(保守)。
+func fwV6Needed(string) (bool, string) { return true, "" }
+
+// readbackDeviceBlockVerdict 非 Linux 平台读不回内核 → known=false(unknown)。
+func readbackDeviceBlockVerdict(string) (fwBlockVerdict, fwBlockVerdict, bool, bool) {
+	return fwBlockVerdict{}, fwBlockVerdict{}, false, false
 }
 
 var (
@@ -2089,4 +2134,14 @@ func sendConntrackDeleteNetlink(_ ScalpelTuple, _ uint32) error {
 
 func dumpNativeIPv6NeighborsOS(_ map[int]bool) (map[string][]net.IP, error) {
 	return nil, errNetlinkUnsupportedOS
+}
+
+func cancelFirewallCompensation(_, _ string) {}
+func storedBlacklistIntent(dir, mac string) (bool, error) {
+	return rulesStore.IsBlacklisted(dir, mac), nil
+}
+
+func captureClearTarget(_, _ string) clearTarget { return clearTarget{} }
+func checkClearedLimit(_, _ string, _ clearTarget, _ limitNativeResult) actionResp {
+	return actionResp{OK: true, Status: actionStatusApplied, Detail: "limit cleared"}
 }

@@ -1,0 +1,192 @@
+//go:build linux || android
+
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// dataplane_restore_finalize.go — HNC-07: 统一的「恢复收尾」实现(Linux / Android)。
+//
+// 任何路径重建 tc 树之后(原生全量恢复 / 一键修复 / Watchdog 脚本恢复)都必须走这里,
+// 把动态带宽仲裁结果重新压回去 —— 脚本只从持久配置恢复静态上限, 温控或自适应更低的上限会在
+// 恢复期间丢失。
+//
+// 步骤(全部在调用方释放原有数据面锁之后执行):
+//  1. 确认接口仍有效, 记录 ifindex 是否与恢复开始时不同;
+//  2. 作废去重缓存;
+//  3. 重算并强制应用 RootShaperArbiter 仲裁值(传播错误);
+//  4. 按依赖重放活跃策略(VectorExpress 依赖根速率, 必须排在根速率之后);
+//  5. 读回核验 —— 只有「已下发 + 已核验」才算成功。
+//
+// 绝不调用 tc_manager.sh restore: 避免与 Watchdog 互相触发重复重建或递归。
+func finalizeDataplaneRestore(s *server, hncDir, iface string, restoreIfindex int) restoreFinalizeResult {
+	res := restoreFinalizeResult{Status: actionStatusFailed}
+	hncDir = strings.TrimSpace(hncDir)
+	res.Iface = strings.TrimSpace(iface)
+	if hncDir == "" {
+		res.Detail = "no hnc dir"
+		return res
+	}
+	if res.Iface == "" {
+		res.Iface = readHotspotIfaceName(hncDir)
+	}
+	if res.Iface == "" {
+		// 无热点: 不做任何写入, 保留待重试(与旧行为一致)。
+		res.Status = actionStatusPendingSync
+		res.Retryable = true
+		res.Detail = "no active hotspot interface; nothing replayed"
+		return res
+	}
+	// 用 Actor 的 tier hooks 解析 ifindex(与真实下发路径一致, 也便于测试注入)。
+	curIdx, iErr := resolveIfaceIndexForRestore(res.Iface)
+	if iErr != nil || curIdx <= 0 {
+		res.Status = actionStatusPendingSync
+		res.Retryable = true
+		res.Detail = fmt.Sprintf("接口 %s 当前不可用: %v", res.Iface, iErr)
+		return res
+	}
+	res.Ifindex = curIdx
+	if restoreIfindex > 0 && restoreIfindex != curIdx {
+		// 接口名相同但 ifindex 变化 = 接口被重建: 仍在「当前」接口上重放并核验,
+		// 但绝不沿用恢复开始时的旧 ifindex。
+		res.IfindexChanged = true
+	}
+
+	// 1) 作废缓存: 恢复期间静态配置可能已覆盖动态仲裁结果。
+	InvalidateDataplaneReconcileNative(hncDir, "")
+
+	// 2) 重算并强制应用仲裁值(传播错误)。
+	var snap ArbiterSnapshot
+	if s != nil {
+		var aErr error
+		snap, aErr = s.shaperArbiter().ReplayAfterRestoreErr(time.Now(), res.Iface)
+		if aErr != nil {
+			res.RootErr = aErr.Error()
+			res.addErr("root shaper replay: %v", aErr)
+		} else {
+			res.RootApplied = true
+		}
+	}
+	res.RootActive = snap.EffectiveDownKbps > 0 || snap.EffectiveUpKbps > 0
+
+	// 3) 读回核验根类 1:1: 读回不一致是错误; 读不回来只标记「未核验」, 不等于失败。
+	if res.RootApplied {
+		mm, unavail := verifyRootShaperReadback(res.Iface, curIdx, snap)
+		switch {
+		case mm != nil:
+			res.RootErr = mm.Error()
+			res.addErr("root shaper readback: %v", mm)
+		case unavail:
+			res.RootVerifyUnavailable = true
+		default:
+			res.RootVerified = true
+		}
+	}
+
+	// 4) 按依赖重放活跃策略: VectorExpress 依赖根速率, 必须放在根速率之后。
+	expActive, eErr := replayVectorExpressIfActive(s, hncDir)
+	res.ExpressActive = expActive
+	if eErr != nil {
+		res.ExpressErr = eErr.Error()
+		res.addErr("vector express replay: %v", eErr)
+	} else {
+		res.ExpressApplied = true
+		if expActive {
+			if _, existed, unavail := nlReadDeviceClassState(curIdx, v6ExpressClassMinor); unavail {
+				res.ExpressVerifyUnavailable = true
+			} else if !existed {
+				res.ExpressErr = fmt.Sprintf("class 1:%x missing", v6ExpressClassMinor)
+				res.addErr("vector express readback: %s", res.ExpressErr)
+			} else {
+				res.ExpressVerified = true
+			}
+		} else {
+			res.ExpressVerified = true
+		}
+	}
+
+	// 5) 汇总: 只有全部已下发且已核验才算「已核验」; 读不回来时只算「已下发」。
+	switch {
+	case len(res.Errors) == 0 && res.RootVerified && res.ExpressVerified:
+		res.OK = true
+		res.Status = actionStatusVerified
+		res.Detail = "动态带宽仲裁结果已重放并读回核验"
+	case len(res.Errors) == 0:
+		res.OK = true
+		res.Status = actionStatusApplied
+		res.Detail = "动态带宽仲裁结果已重放, 但当前无法读回核验"
+	case res.RootApplied || res.ExpressApplied:
+		res.OK = false
+		res.Status = actionStatusPartial
+		res.Detail = "恢复收尾未完全生效: " + strings.Join(res.Errors, "; ")
+	default:
+		res.OK = false
+		res.Status = actionStatusFailed
+		res.Detail = "恢复收尾失败: " + strings.Join(res.Errors, "; ")
+	}
+	if res.IfindexChanged {
+		res.Detail += fmt.Sprintf(" (接口 ifindex 已变化 %d → %d, 已在当前接口上重放并核验)", restoreIfindex, curIdx)
+	}
+	return res
+}
+
+// verifyRootShaperReadback 读回核验根类 1:1 是否等于仲裁结果。
+// 返回 (不一致错误, 是否读不回来): 读回不一致必须报错; 读不回来只是无法核验。
+// 未启用根整形时不允许残留旧限速(恢复可能把静态上限写回去)。
+func verifyRootShaperReadback(iface string, ifidx int, snap ArbiterSnapshot) (error, bool) {
+	var errs []string
+	unavailable := false
+	if snap.EffectiveDownKbps > 0 {
+		want := kbpsToBytesPerSec(snap.EffectiveDownKbps)
+		rate, existed, unavail := nlReadDeviceClassState(ifidx, 1)
+		switch {
+		case unavail:
+			unavailable = true
+		case !existed:
+			errs = append(errs, fmt.Sprintf("%s 下行 1:1 缺失", iface))
+		case !limitRateMatch(rate, want):
+			errs = append(errs, fmt.Sprintf("%s 下行 1:1 rate=%d want=%d", iface, rate, want))
+		}
+	} else if rate, existed, unavail := nlReadDeviceClassState(ifidx, 1); unavail {
+		unavailable = true
+	} else if existed && rate > 0 && rate*10 < DefaultHTBRootRateBps*9 {
+		errs = append(errs, fmt.Sprintf("%s 下行 1:1 仍残留限速 %d B/s", iface, rate))
+	}
+	idx, uErr := resolveIfaceIndexForRestore("ifb0")
+	if snap.EffectiveUpKbps > 0 {
+		if uErr != nil || idx <= 0 {
+			// 未读到上行根类时，下行核验不能代表整套整形已核验。
+			unavailable = true
+		} else {
+			want := kbpsToBytesPerSec(snap.EffectiveUpKbps)
+			rate, existed, unavail := nlReadDeviceClassState(idx, 1)
+			switch {
+			case unavail:
+				unavailable = true
+			case !existed:
+				errs = append(errs, "ifb0 上行 1:1 缺失")
+			case !limitRateMatch(rate, want):
+				errs = append(errs, fmt.Sprintf("ifb0 上行 1:1 rate=%d want=%d", rate, want))
+			}
+		}
+	} else if uErr == nil && idx > 0 {
+		if rate, existed, unavail := nlReadDeviceClassState(idx, 1); unavail {
+			unavailable = true
+		} else if existed && rate > 0 && rate*10 < DefaultHTBRootRateBps*9 {
+			errs = append(errs, fmt.Sprintf("ifb0 上行 1:1 仍残留限速 %d B/s", rate))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; ")), unavailable
+	}
+	return nil, unavailable
+}
+
+// resolveIfaceIndexForRestore 解析接口 ifindex(走 Actor 的 tier hooks, 与真实下发路径一致)。
+func resolveIfaceIndexForRestore(iface string) (int, error) {
+	return getDPTierHooks().ifaceIndex(iface)
+}
