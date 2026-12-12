@@ -56,8 +56,23 @@ function effWhat(e) {
 function effLine(d) {
   var e = d.eff; if (!e) return '';
   var w = effWhat(e), src = EFF_SRC[e.reason] || e.reason || '';
-  return '<div class="eff">当前生效：<b>' + esc(w) + '</b>' + (src && !(e.reason === 'manual' && w === '不限速') ? '<span class="src">· 来自' + esc(src) + '</span>' : '') + '</div>' +
-    (e.apply_error ? '<div class="note err">自动策略落地失败：' + esc(e.apply_error) + '</div>' : '');
+  var srcHtml = src && !(e.reason === 'manual' && w === '不限速') ? '<span class="src">· 来自' + esc(src) + '</span>' : '';
+  /* HNC-04: 触发 ≠ 生效。失败 / 部分生效 / 待同步 / 模拟设备一律不能显示成「当前生效：断网」。
+   * 注意: 本函数会被 test/js/extract_fns.js 单独抽进干净上下文执行(见 handoff/check-ui.cjs),
+   * 只能引用 effWhat / EFF_SRC / esc 等已注入符号, 不要调用别的模块级辅助函数。 */
+  var q = d.quota || {};
+  var st = String(e.apply_state || q.apply_state || '');
+  var fail = !!e.apply_error || st === 'failed' || st === 'partial' || st === 'unsupported';
+  var pend = !fail && (st === 'pending_sync' || e.pending_sync === true || q.pending_sync === true);
+  var sim = d.sim === true || e.sim === true || q.sim === true;
+  var head;
+  if (fail) head = '<div class="eff">自动策略未生效：目标 <b>' + esc(w) + '</b>' + srcHtml + '</div>';
+  else if (pend) head = '<div class="eff">待同步：目标 <b>' + esc(w) + '</b>（设备上线后生效）' + srcHtml + '</div>';
+  else if (sim) head = '<div class="eff">模拟预览：<b>' + esc(w) + '</b>（未下发真机）' + srcHtml + '</div>';
+  else head = '<div class="eff">当前生效：<b>' + esc(w) + '</b>' + srcHtml + '</div>';
+  var note = e.apply_error ? '<div class="note err">自动策略落地失败：' + esc(e.apply_error) + '</div>'
+    : pend ? '<div class="note warn">已保存预设，设备上线后自动补挂</div>' : '';
+  return head + note;
 }
 function quotaPct(q) {
   var a = num(q.daily_gb) > 0 ? num(q.used_today) / (num(q.daily_gb) * GB) : 0, b = num(q.monthly_gb) > 0 ? num(q.used_month) / (num(q.monthly_gb) * GB) : 0;
@@ -65,9 +80,23 @@ function quotaPct(q) {
 }
 function policyBadges(d) {
   var b = '', q = d.quota, e = d.eff;
-  if (q && q.state === 'exceeded') b += '<span class="badge b-red">超配额' + (q.applied ? ' · ' + (q.action === 'block' ? '断网' : '限速') : '') + '</span>';
-  else if (q && q.state === 'warn') b += '<span class="badge b-warn">配额 ' + Math.round(quotaPct(q)) + '%</span>';
-  if (e && e.reason === 'schedule') b += '<span class="badge b-acc">时段' + (e.blocked ? '断网' : '限速') + '</span>';
+  /* HNC-04: 徽章不能只凭 quota.applied 就宣称「已断网 / 已限速」——失败、待同步、模拟要如实显示。
+   * 同 effLine: 只能引用已注入符号, 不调用别的模块级辅助函数。 */
+  if (q && q.state === 'exceeded') {
+    var st = String((e && e.apply_state) || q.apply_state || '');
+    var fail = !!(e && e.apply_error) || st === 'failed' || st === 'partial' || st === 'unsupported';
+    var pend = !fail && (st === 'pending_sync' || (e && e.pending_sync === true) || q.pending_sync === true);
+    var sim = d.sim === true || (e && e.sim === true) || q.sim === true;
+    var tail = fail ? ' · 未生效' : pend ? ' · 待同步' : sim ? ' · 预览' : q.applied ? ' · ' + (q.action === 'block' ? '断网' : '限速') : '';
+    b += '<span class="badge b-red">超配额' + tail + '</span>';
+  } else if (q && q.state === 'warn') b += '<span class="badge b-warn">配额 ' + Math.round(quotaPct(q)) + '%</span>';
+  if (e && e.reason === 'schedule') {
+    var st2 = String(e.apply_state || '');
+    var fail2 = !!e.apply_error || st2 === 'failed' || st2 === 'partial' || st2 === 'unsupported';
+    var pend2 = !fail2 && (st2 === 'pending_sync' || e.pending_sync === true);
+    var sim2 = d.sim === true || e.sim === true;
+    b += '<span class="badge b-acc">时段' + (fail2 ? '未生效' : pend2 ? '待同步' : sim2 ? '预览' : e.blocked ? '断网' : '限速') + '</span>';
+  }
   var ex = d.atl.filter(function (x) { return x.exhausted; }).length;
   if (ex) b += '<span class="badge b-warn">' + ex + ' 个应用时长用完</span>';
   if (d.cblocks.length) b += '<span class="badge b-red">封锁 ' + d.cblocks.length + ' 类应用</span>';
@@ -89,7 +118,22 @@ function quotaFold(d) {
   if (q) {
     if (num(q.daily_gb)) body += qBar('今日', q.used_today, q.daily_gb);
     if (num(q.monthly_gb)) body += qBar('本月' + (num(q.billing_day) > 1 ? '（' + num(q.billing_day) + ' 号起）' : ''), q.used_month, q.monthly_gb);
-    if (q.state === 'exceeded') body += '<div class="note ' + (q.applied ? 'err' : 'warn') + '">' + (q.exceeded_period === 'monthly' ? '本月' : '今日') + '用量已超出配额' + (q.applied ? '，已自动' + (act === 'block' ? '断网' : '限速到 ' + (mbpsToMBs(q.throttle_mbps) || '?') + ' MB/s') + '，下个周期自动恢复' : '') + '</div>';
+    if (q.state === 'exceeded') {
+      /* HNC-04: 超额(触发) ≠ 已自动断网/限速(生效)。失败优先, 待同步与模拟设备如实说明。 */
+      var est = String((d.eff && d.eff.apply_state) || q.apply_state || '');
+      var efail = !!(d.eff && d.eff.apply_error) || est === 'failed' || est === 'partial' || est === 'unsupported';
+      var epend = !efail && (est === 'pending_sync' || (d.eff && d.eff.pending_sync === true) || q.pending_sync === true);
+      var esim = d.sim === true || (d.eff && d.eff.sim === true) || q.sim === true;
+      var what = act === 'block' ? '断网' : '限速到 ' + (mbpsToMBs(q.throttle_mbps) || '?') + ' MB/s';
+      var per = q.exceeded_period === 'monthly' ? '本月' : '今日';
+      var note;
+      if (efail) note = per + '用量已超出配额，自动' + what + '未生效' + (d.eff && d.eff.apply_error ? '：' + esc(d.eff.apply_error) : '');
+      else if (epend) note = per + '用量已超出配额，自动' + what + '待同步（设备上线后生效）';
+      else if (esim) note = per + '用量已超出配额，模拟预览：将自动' + what + '（未下发真机）';
+      else if (q.applied) note = per + '用量已超出配额，已自动' + what + '，下个周期自动恢复';
+      else note = per + '用量已超出配额';
+      body += '<div class="note ' + (efail || (q.applied && !epend && !esim) ? 'err' : 'warn') + '">' + note + '</div>';
+    }
   }
   body += '<div class="grid2"><label class="field">每日上限<span class="box"><input type="number" inputmode="decimal" min="0" step="0.1" placeholder="不限" data-f="q-daily" value="' + (q && num(q.daily_gb) ? trim0(num(q.daily_gb).toFixed(2)) : '') + '"><span class="u">GB</span></span></label>' +
     '<label class="field">每月上限<span class="box"><input type="number" inputmode="decimal" min="0" step="1" placeholder="不限" data-f="q-month" value="' + (q && num(q.monthly_gb) ? trim0(num(q.monthly_gb).toFixed(2)) : '') + '"><span class="u">GB</span></span></label></div>' +
@@ -1009,7 +1053,8 @@ function rollNum(el, str, unit) {
   tween(el, parseFloat(str), (str.split('.')[1] || '').length);
 }
 function shapeOf() { return S.devices.map(function (d) { return [d.mac, d.merge ? d.merge.old_mac + '/' + d.merge.score : '', d.vpn ? d.vpn.level : '', d.rmac ? 1 : 0, d.mergedInto, d.mergedFrom || '', d.mergedFromName || '', d.autoInhFrom || '', d.iface || '', d.online ? 1 : 0, d.blocked ? 1 : 0, d.down, d.up, d.delay, d.jitter, d.loss, d.sqm ? 1 : 0, d.wl ? 1 : 0, d.appQos ? 1 : 0, d.name, d.limitMode, d.delayMode, d.applyError, d.sim ? 1 : 0,
-  d.eff ? [d.eff.reason, d.eff.blocked ? 1 : 0, d.eff.down_mbps, d.eff.up_mbps, d.eff.apply_error || ''].join(',') : '', d.quota ? [d.quota.state, d.quota.applied ? 1 : 0, d.quota.daily_gb, d.quota.monthly_gb, d.quota.action].join(',') : '',
+  /* HNC-04: 新增的下发/核验状态也要进签名, 否则设备卡不会随状态变化重绘 */
+  d.eff ? [d.eff.reason, d.eff.blocked ? 1 : 0, d.eff.down_mbps, d.eff.up_mbps, d.eff.apply_error || '', d.eff.apply_state || '', d.eff.applied ? 1 : 0, d.eff.verified ? 1 : 0, d.eff.pending_sync ? 1 : 0].join(',') : '', d.quota ? [d.quota.state, d.quota.applied ? 1 : 0, d.quota.daily_gb, d.quota.monthly_gb, d.quota.action, d.quota.triggered ? 1 : 0, d.quota.apply_state || '', d.quota.verified ? 1 : 0, d.quota.pending_sync ? 1 : 0].join(',') : '',
   d.sched ? d.sched.windows.length + ',' + d.sched.active_window_index : '', d.atl.map(function (x) { return x.app_id + (x.exhausted ? '!' : '') + x.minutes; }).join(','), d.cblocks.map(function (x) { return x.category; }).join(','), typeof v6DeviceShapeSig === 'function' ? v6DeviceShapeSig(d) : ''].join(':'); }).join('|'); }
 function refreshCard(mac) {
   var d = devBy(mac); if (!d) return;
@@ -1041,9 +1086,10 @@ function busyWhile(el, p) { pend(el, true); return Promise.resolve(p).then(funct
 function devAct(mac, fn, okMsg, src, undoOpt) {
   if (S.busy[mac]) { toast('这台设备还有操作在进行', 'warn'); return Promise.resolve(false); }
   setBusy(mac, true); pend(src, true); freezeList(5600);
-  var ok = false, msg = '';
+  var ok = false, msg = '', tone = '';
   return Promise.resolve().then(fn).then(function (r) {
     ok = true; msg = okMsg ? (typeof okMsg === 'function' ? okMsg(r) : okMsg) : '';
+    tone = (r && r.tone) || '';   /* HNC-03: 部分生效 / 待同步用 warn 提示, 不能算完整成功 */
   }, function (e) { toast(errText(e), 'err'); }).then(function () {
     return loadDevices().catch(function () {});
   }).then(sheetSettled).then(function () {
@@ -1054,9 +1100,9 @@ function devAct(mac, fn, okMsg, src, undoOpt) {
     updateStatsCounters(); freezeList(5600);
     if (ok && msg) {
       if (undoOpt && typeof undoOpt.undo === 'function' && typeof undoToast === 'function') {
-        undoToast(msg, undoOpt.undo, undoOpt);
+        undoToast(msg, undoOpt.undo, tone ? Object.assign({}, undoOpt, { kind: tone }) : undoOpt);
       } else {
-        toast(msg);
+        toast(msg, tone || undefined);
       }
     }
     return ok;
@@ -1069,11 +1115,69 @@ function limitParams(d, downMbps, upMbps) {
   if (upMbps > 0 && ((d && d.sim) || upOk())) p.rate_up = fmtRate(upMbps);
   return p;
 }
+/* HNC-03: doLimit → 结构化结果 { mode: cleared|applied|partial|pending, down, up, wantDown, wantUp, upDropped, tone, resp }。
+ * 先判「用户是否明确要双零」, 再判上行能力:
+ *   仅上行 + 上行不支持 → 整项拒绝(不发任何请求; 已有下行与延迟原样保留, 绝不能转成 rule_clear);
+ *   双向但只能下行   → 照常发 rule_set(只带下行) 并回报部分生效。
+ * 注意: 本函数会被 test/js/extract_fns.js 单独抽进干净上下文执行(见 handoff/check-ui.cjs),
+ * 只能引用 limitParams / upOk / htbOk / api / Promise, 不要调用别的模块级辅助函数。 */
 function doLimit(d, downMbps, upMbps) {
-  var canUp = (d && d.sim) || upOk(), canHtb = (d && d.sim) || htbOk();
-  if (!(downMbps > 0) && !(upMbps > 0 && canUp)) return api.action('rule_clear', { mac: d.mac });
-  if (!canHtb) return Promise.reject(new Error('当前内核 / tc 不支持 HTB，限速不可用'));
-  return api.action('rule_set', limitParams(d, downMbps, upMbps));
+  var sim = !!(d && d.sim);
+  var wantDown = downMbps > 0, wantUp = upMbps > 0;
+  var canUp = sim || upOk(), canHtb = sim || htbOk();
+  if (!wantDown && !wantUp) {
+    return api.action('rule_clear', { mac: d.mac }).then(function (r) {
+      return { mode: 'cleared', ok: true, down: false, up: false, wantDown: false, wantUp: false, upDropped: false, tone: '', resp: r };
+    });
+  }
+  /* 整项跳过: 调用方(模板 / 撤销)不得再动延迟, 也不得把它算成成功 */
+  if (!wantDown && wantUp && !canUp) {
+    var e = new Error('当前设备不支持上行限速（IFB 与 ingress police 都不可用），未做任何修改');
+    e.hncSkip = true; e.hncReason = 'uplink_unsupported';
+    return Promise.reject(e);
+  }
+  if (!canHtb) {
+    var e2 = new Error('当前内核 / tc 不支持 HTB，限速不可用');
+    e2.hncSkip = true; e2.hncReason = 'htb_unsupported';
+    return Promise.reject(e2);
+  }
+  var upPlanned = wantUp && canUp;
+  return api.action('rule_set', limitParams(d, downMbps, upMbps)).then(function (r) {
+    var steps = (r && r.steps) || {}, st = (r && r.status) || '';
+    var upState = wantUp ? (steps.up || (upPlanned ? 'applied' : 'unsupported')) : '';
+    var upUnsupported = upState === 'unsupported';
+    var mode = 'applied';
+    if (st === 'pending_sync') mode = 'pending';
+    if (upUnsupported) mode = 'partial';
+    return {
+      mode: mode, ok: true,
+      down: wantDown, up: wantUp && !upUnsupported,
+      wantDown: wantDown, wantUp: wantUp, upDropped: upUnsupported,
+      tone: (mode === 'partial' || mode === 'pending') ? 'warn' : '',
+      resp: r
+    };
+  }, function (err) {
+    /* 后端独立校验: HTTP 400 + status/error=unsupported 表示「未做任何修改」, 同样按整项跳过处理 */
+    var b = err && err.body;
+    if (b && (b.status === 'unsupported' || b.error === 'unsupported')) {
+      var upMiss = !!(b.steps && b.steps.up === 'unsupported');
+      var ue = new Error(upMiss
+        ? '当前设备不支持上行限速（IFB 与 ingress police 都不可用），未做任何修改'
+        : '当前内核 / ROM 不支持该限速方式，未做任何修改');
+      ue.hncSkip = true; ue.hncReason = upMiss ? 'uplink_unsupported' : 'unsupported';
+      ue.detail = b.detail || '';
+      throw ue;
+    }
+    throw err;
+  });
+}
+/* 按 doLimit 的结构化结果给出真实结论(只清除了 / 已下发 / 仅下行生效 / 待上线补挂) */
+function limitDoneText(res, name) {
+  var m = res && res.mode;
+  if (m === 'cleared') return '已清除 ' + name + ' 的限速';
+  if (m === 'partial') return '已应用下行限速到 ' + name + ' · 上行未生效（当前设备不支持上行限速）';
+  if (m === 'pending') return '已保存 ' + name + ' 的限速预设，设备上线后生效';
+  return '已应用限速到 ' + name;
 }
 function doDelay(d, delay, jitter, loss) {
   if (!(delay > 0) && !(jitter > 0) && !(loss > 0)) return api.action('delay_clear', { mac: d.mac });
@@ -1149,23 +1253,36 @@ function applyTemplate(targets, t) {
   if (!targets || !targets.length || !t) return Promise.resolve(false);
   _tplApplying = true;
   freezeList(1500);
-  var ok = 0, fail = 0, skipped = 0, wantDelay = t.delay > 0 || t.jitter > 0 || t.loss > 0;
+  var ok = 0, partial = 0, fail = 0, skipped = 0, rejected = 0, rejectWhy = '', wantDelay = t.delay > 0 || t.jitter > 0 || t.loss > 0;
   toast('正在把「' + t.name + '」应用到 ' + targets.length + ' 台…');
   var chain = Promise.resolve();
   targets.forEach(function (d) {
     chain = chain.then(function () {
       setBusy(d.mac, true); freezeList(1500);
-      return doLimit(d, t.down, t.up).then(function () {
+      var stepFail = function (e) {
+        /* HNC-03: 仅上行不支持 → 整项跳过(连延迟也不动), 不算成功也不算失败 */
+        if (e && e.hncSkip) { rejected++; rejectWhy = e.message; return; }
+        fail++;
+      };
+      return doLimit(d, t.down, t.up).then(function (res) {
+        var partialItem = !!(res && res.mode === 'partial');
+        var done = function () { if (partialItem) partial++; ok++; };
         if (wantDelay) {
-          if (!(d.sim || netemOk()) || d.sqm || d.appQos) { skipped++; return; }
-          return doDelay(d, t.delay, t.jitter, t.loss);
+          if (!(d.sim || netemOk()) || d.sqm || d.appQos) { skipped++; return done(); }
+          return doDelay(d, t.delay, t.jitter, t.loss).then(done);
         }
-        if (d.hasDelay) return api.action('delay_clear', { mac: d.mac });
-      }).then(function () { ok++; }, function () { fail++; }).then(function () { setBusy(d.mac, false); });
+        if (d.hasDelay) return api.action('delay_clear', { mac: d.mac }).then(done);
+        return done();
+      }).catch(stepFail).then(function () { setBusy(d.mac, false); });
     });
   });
   return chain.then(function () {
-    toast('「' + t.name + '」已应用 ' + ok + '/' + targets.length + ' 台' + (fail ? ' · 失败 ' + fail : '') + (skipped ? ' · ' + skipped + ' 台跳过延迟（已开低延迟/应用优先级或不支持 netem）' : ''), fail ? 'warn' : 'ok');
+    var msg = '「' + t.name + '」已应用 ' + ok + '/' + targets.length + ' 台';
+    if (partial) msg += ' · ' + partial + ' 台仅下行生效（上行限速不可用）';
+    if (rejected) msg += ' · ' + rejected + ' 台未改动：' + rejectWhy;
+    if (fail) msg += ' · 失败 ' + fail;
+    if (skipped) msg += ' · ' + skipped + ' 台跳过延迟（已开低延迟/应用优先级或不支持 netem）';
+    toast(msg, (fail || rejected || partial) ? 'warn' : 'ok');
     return loadDevices().catch(function () {});
   }).then(function () {
     targets.forEach(function (d) { clearDevDirty(d.mac); });

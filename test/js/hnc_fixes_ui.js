@@ -1,0 +1,344 @@
+// test/js/hnc_fixes_ui.js — HNC-01..08 前端修复的严格回归检查器。
+//
+// 与交接包的 test/js/check-ui.cjs 同源: 用 test/js/extract_fns.js 从 webroot/js/*.js 抽出
+// 「真实函数体」放进干净的 vm 上下文执行 —— 测的是仓库里的真实代码, 不是测试里重写的一份。
+// 严格模式: 抽取不到函数直接失败(不再容忍缺失函数), 也不接受任何固定返回值式的假实现。
+//
+// 用法: node test/js/hnc_fixes_ui.js <仓库根> [用例名|--list]   (通过 exit 0, 失败打印原因 exit 1)
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const { load } = require('./extract_fns.js');
+
+const root = process.argv[2] || path.resolve(__dirname, '../..');
+const which = process.argv[3] || '__all__';
+const js = (n) => path.join(root, 'webroot/js', n + '.js');
+const srcOf = (n) => fs.readFileSync(js(n), 'utf8');
+const plain = (h) => String(h).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+// 本地增强抽取器: 与 test/js/extract_fns.js 同样「按名字抽真实函数体」,
+// 但额外跳过正则字面量(共享抽取器遇到 /[&<>"']/ 这类正则会误判引号导致括号失配)。
+// 只用于 settings.js 的联查提示用例, 不改动共享抽取器, 避免影响交接检查器的行为。
+function extractSafe(src, name) {
+  const re = new RegExp('(^|\\n)function ' + name + '\\s*\\(');
+  const m = re.exec(src);
+  if (!m) throw new Error('function not found: ' + name);
+  const start = m.index + m[1].length;
+  let i = src.indexOf('{', m.index + m[0].length);
+  let depth = 0;
+  let prev = '';
+  for (; i < src.length; i++) {
+    const c = src[i];
+    if (c === '"' || c === "'" || c === '`') {
+      const q = c;
+      for (i++; i < src.length && src[i] !== q; i++) if (src[i] === '\\') i++;
+      prev = q;
+      continue;
+    }
+    if (c === '/' && src[i + 1] === '/') { const nl = src.indexOf('\n', i); i = nl < 0 ? src.length : nl; continue; }
+    if (c === '/' && src[i + 1] === '*') { i = src.indexOf('*/', i) + 1; continue; }
+    if (c === '/' && '(,=:[!&|?{};+-*%<>~^'.indexOf(prev) >= 0) {
+      let inClass = false;
+      for (i++; i < src.length; i++) {
+        const r = src[i];
+        if (r === '\\') { i++; continue; }
+        if (r === '[') inClass = true;
+        else if (r === ']') inClass = false;
+        else if (r === '/' && !inClass) break;
+      }
+      prev = '/';
+      continue;
+    }
+    if (c === '{') depth++;
+    else if (c === '}' && --depth === 0) return src.slice(start, i + 1);
+    if (!/\s/.test(c)) prev = c;
+  }
+  throw new Error('unbalanced function: ' + name);
+}
+
+function loadSafe(file, names, globals) {
+  const vm = require('vm');
+  const src = fs.readFileSync(file, 'utf8');
+  const ctx = vm.createContext(Object.assign({}, globals || {}));
+  vm.runInContext(names.map((n) => extractSafe(src, n)).join('\n'), ctx, { filename: file });
+  return ctx;
+}
+
+
+function fail(msg) { console.log('FAIL: ' + msg); process.exit(1); }
+function assert(cond, msg) { if (!cond) fail(msg); }
+
+const cases = {};
+
+// ── HNC-02 前端: 黑名单联查提示 ────────────────────────────────────────
+cases['hnc02-blacklist-hint'] = function () {
+  const h = loadSafe(js('settings'), ['dpvBlacklistHintHtml', 'dpvStr', 'dpvEsc', 'dpvHasBadToken'], {});
+  const ready = plain(h.dpvBlacklistHintHtml({ reason_code: 'blacklist_rules_ready', evidence: 'rule_ready', verdict: 'hit' }));
+  assert(/规则就绪/.test(ready) && /流量命中/.test(ready), 'rule_ready 必须说明「规则就绪≠流量命中」: ' + ready);
+  assert(/blacklist_rules_ready/.test(ready), '必须显示原因码: ' + ready);
+  const v4 = plain(h.dpvBlacklistHintHtml({ reason_code: 'blacklist_v4_only', evidence: 'rule_ready', verdict: 'hit' }));
+  assert(/仅 IPv4/.test(v4), '单栈必须写明仅 IPv4: ' + v4);
+  const unavail = plain(h.dpvBlacklistHintHtml({ reason_code: 'iptables_read_failed', verdict: 'unavailable' }));
+  assert(/不可读/.test(unavail) && !/正常/.test(unavail), '不可读不得显示正常: ' + unavail);
+  const missing = plain(h.dpvBlacklistHintHtml({ reason_code: 'blacklist_v6_missing', verdict: 'missing_rule' }));
+  assert(/未形成有效全量阻断/.test(missing) && /blacklist_v6_missing/.test(missing), '缺失必须提示重下发并带原因码: ' + missing);
+  console.log('ok: hnc02-blacklist-hint');
+};
+
+cases['hnc02-source-guards'] = function () {
+  const src = srcOf('settings');
+  assert(/reason_code: dpvStr\(d\.reason_code/.test(src), 'normalize 必须透传设备 reason_code');
+  assert(/evidence: dpvStr\(d\.evidence/.test(src), 'normalize 必须透传设备 evidence');
+  assert(/var blStats = \{/.test(src), '必须汇总黑名单联查统计');
+  assert(/blacklistLine \+/.test(src), '详情页必须渲染黑名单汇总行');
+  assert(/dpvBlacklistHintHtml\(dev\)/.test(src), '设备卡必须挂黑名单联查提示');
+  console.log('ok: hnc02-source-guards');
+};
+
+// ── HNC-05 前端: 五态健康判定 ──────────────────────────────────────────
+function bhAll(overrides) {
+  const base = {
+    dataplane: { healthy: true, circuit_state: 'closed' },
+    dpi_shm: { healthy: true, circuit_state: 'closed' },
+    android_bridge: { healthy: true, circuit_state: 'closed' },
+    storage: { healthy: true, circuit_state: 'closed' }
+  };
+  return Object.assign(base, overrides || {});
+}
+
+cases['hnc05-bulkhead-states'] = function () {
+  const S = { bulkheads: null };
+  const h = load(js('vector_v6'), ['v6BulkheadHumanHtml', 'v6DataplaneTierZh'], { S, V6: {}, escapeHtml: String });
+
+  // 1) 没有任何数据 → 全部未知, 不得出现「：正常」
+  let words = plain(h.v6BulkheadHumanHtml());
+  assert(!/：正常/.test(words), '无数据时不得出现正常: ' + words);
+  assert(/待检测/.test(words), '无数据应显示待检测: ' + words);
+  assert(h.v6BulkheadHumanHtml(true).overall.state === 'unknown', '总判定应为 unknown');
+
+  // 2) 有数据但没有观测元数据(未确认新鲜) → 不得显示正常
+  S.bulkheads = bhAll();
+  words = plain(h.v6BulkheadHumanHtml());
+  assert(!/：正常/.test(words), '没有新鲜观测时不得显示正常: ' + words);
+  assert(/待确认/.test(words), '应显示待确认: ' + words);
+
+  // 3) 新鲜 + 四项都正常 → 才显示总体正常
+  S.coreSnap = { observedAt: Date.now(), ttlMs: 60000 };
+  words = plain(h.v6BulkheadHumanHtml());
+  assert((words.match(/：正常/g) || []).length === 4, '四项新鲜正常才显示正常: ' + words);
+  let v = h.v6BulkheadHumanHtml(true);
+  assert(v.overall.ok === true && v.overall.state === 'ok', '总判定应为 ok: ' + JSON.stringify(v.overall));
+
+  // 4) 观测过期 → 数据过期, 不得显示正常
+  S.coreSnap = { observedAt: Date.now() - 120000, ttlMs: 60000 };
+  words = plain(h.v6BulkheadHumanHtml());
+  assert(!/：正常/.test(words) && /数据过期/.test(words), '过期必须显示数据过期: ' + words);
+  assert(h.v6BulkheadHumanHtml(true).overall.state === 'stale', '总判定应为 stale');
+
+  // 5) 真实异常即使观测过期也必须显示
+  S.bulkheads = bhAll({ dataplane: { healthy: false, circuit_state: 'open' } });
+  words = plain(h.v6BulkheadHumanHtml());
+  assert(/熔断降级/.test(words), '熔断必须显示降级: ' + words);
+  assert(!/：正常/.test(words), '有异常时其余项不得显示正常: ' + words);
+  assert(h.v6BulkheadHumanHtml(true).overall.state === 'bad', '总判定应为 bad');
+
+  // 6) 未接入(后端明确标记未接入) → 不得报业务正常
+  S.bulkheads = bhAll({ storage: { healthy: true, wired: false } });
+  S.coreSnap = { observedAt: Date.now(), ttlMs: 60000 };
+  words = plain(h.v6BulkheadHumanHtml());
+  assert(/未接入/.test(words), '未接入必须显示未接入: ' + words);
+  assert((words.match(/：正常/g) || []).length === 3, '未接入项不得显示正常: ' + words);
+  v = h.v6BulkheadHumanHtml(true);
+  assert(v.overall.ok === false && v.overall.state === 'partial', '未接入不得判总体正常: ' + JSON.stringify(v.overall));
+
+  // 7) 旧版接口不支持 → 全部未接入
+  S.vectorSyncState = 'unsupported';
+  words = plain(h.v6BulkheadHumanHtml());
+  assert(!/：正常/.test(words) && /未接入/.test(words), '接口不支持必须显示未接入: ' + words);
+  assert(h.v6BulkheadHumanHtml(true).overall.state === 'not_integrated', '总判定应为 not_integrated');
+  console.log('ok: hnc05-bulkhead-states');
+};
+
+cases['hnc05-freshness'] = function () {
+  const S = {};
+  const h = load(js('core'), ['noteCoreSnap', 'num'], { S });
+  const t0 = 1000000;
+  const snap = (seq, gen, up) => ({ seq: seq, generated_at: gen, core_uptime_sec: up, refresh_interval_ms: 1500, healthy: true, bulkheads: { dataplane: { healthy: true } } });
+
+  h.noteCoreSnap(snap(10, 100, 50), t0);
+  assert(S.coreSnap && S.coreSnap.seq === 10 && S.coreSnap.observedAt === t0, '首次观测应记录');
+  assert(S.coreSnap.ttlMs === 60000, '刷新周期 1.5s 时新鲜度窗口应不低于 60s, got ' + S.coreSnap.ttlMs);
+
+  // 连续收到同一旧快照 → 不得续期
+  h.noteCoreSnap(snap(10, 100, 51), t0 + 30000);
+  assert(S.coreSnap.observedAt === t0, '同一快照不得续期: ' + S.coreSnap.observedAt);
+  assert(S.coreSnap.lastSeenAt === t0 + 30000, '应记录最近接收时间');
+
+  // 新快照 → 续期
+  h.noteCoreSnap(snap(11, 130, 81), t0 + 31000);
+  assert(S.coreSnap.observedAt === t0 + 31000 && S.coreSnap.seq === 11, '新快照应刷新观测时间');
+
+  // 服务重启(运行时长回退 + 序号重置) → 接受
+  h.noteCoreSnap(snap(1, 200, 1), t0 + 40000);
+  assert(S.coreSnap.observedAt === t0 + 40000 && S.coreSnap.seq === 1, '重启后应接受序号重置');
+
+  // 旧快照重放(序号更小且生成时间更旧) → 不得续期
+  h.noteCoreSnap(snap(0, 50, 1), t0 + 50000);
+  assert(S.coreSnap.observedAt === t0 + 40000, '旧快照重放不得续期: ' + S.coreSnap.observedAt);
+
+  // 旧版后端(没有 seq) → 按内容签名判断是否更新
+  const S2 = {};
+  const h2 = load(js('core'), ['noteCoreSnap', 'num'], { S: S2 });
+  h2.noteCoreSnap({ healthy: true, bulkheads: { a: { healthy: true } } }, t0);
+  const first = S2.coreSnap.observedAt;
+  assert(S2.coreSnap.source === 'signature', '无 seq 时应退化为签名判定');
+  h2.noteCoreSnap({ healthy: true, bulkheads: { a: { healthy: true } } }, t0 + 20000);
+  assert(S2.coreSnap.observedAt === first, '内容不变不得续期');
+  h2.noteCoreSnap({ healthy: true, bulkheads: { a: { healthy: false } } }, t0 + 40000);
+  assert(S2.coreSnap.observedAt === t0 + 40000, '内容变化应视为新观测');
+
+  // 没有健康数据的响应不建立观测
+  const S3 = {};
+  const h3 = load(js('core'), ['noteCoreSnap', 'num'], { S: S3 });
+  h3.noteCoreSnap({ live: {} }, t0);
+  assert(!S3.coreSnap, '没有健康数据不得建立观测');
+  console.log('ok: hnc05-freshness');
+};
+
+cases['hnc05-source-guards'] = function () {
+  const vec = srcOf('vector_v6');
+  assert(!/已稳定运行/.test(vec), '运行时间不得表述为「已稳定运行」');
+  assert(/进程已运行/.test(vec), '运行时间只标运行时长');
+  assert(/v6BulkheadHumanHtml\(true\)/.test(vec), '首页必须与详情共用同一判定');
+  const core = srcOf('core');
+  assert(/coreHealthy: null/.test(core), '初始健康必须为未知');
+  assert(/function noteCoreSnap/.test(core), '必须记录快照观测元数据');
+  assert(/S\.coreSnap = null/.test(core), '接口不支持时必须清空观测');
+  console.log('ok: hnc05-source-guards');
+};
+
+// ── HNC-03 / HNC-04 前端: 严格复算(不依赖交接检查器是否存在) ──────────
+cases['hnc03-04-strict'] = async function () {
+  const S = { caps: { tc_htb: true, uplink_supported: false, uplink_police_supported: false } };
+  const core = load(js('core'), ['cap', 'htbOk', 'upOk', 'fmtRate', 'num', 'trim0', 'mbpsToMBs'], { S });
+  const calls = [], messages = [];
+  const noop = () => {};
+  const d = load(js('devices'), ['limitParams', 'doLimit', 'applyTemplate', 'effLine', 'effWhat', 'quotaFold', 'policyBadges'], {
+    ...core, S,
+    api: { action: async (op, args) => { calls.push([op, args]); return { ok: true }; } },
+    _tplApplying: false,
+    toast: (m, k) => messages.push([m, k]),
+    freezeList: noop, setBusy: noop, loadDevices: async () => {}, clearDevDirty: noop, resetCleanDevInputs: noop,
+    esc: String, EFF_SRC: { quota: '流量配额' }, seg: () => '', dFold: (k, c, t, s, body) => body
+  });
+  const mac = '02:00:00:00:00:01', target = { mac: mac, limitOn: true, down: 10 };
+  await d.applyTemplate([target], { name: '仅上行', down: 0, up: 2, delay: 0, jitter: 0, loss: 0 });
+  assert(calls.length === 0, '仅上行模板在不支持上行时不得发出任何写请求: ' + JSON.stringify(calls));
+  assert(messages.some(([s, k]) => (k === 'warn' || k === 'err') && /不支持|跳过|失败|不可用/.test(s)), '必须给出未改动提示: ' + JSON.stringify(messages));
+
+  const x = { mac: mac, atl: [], cblocks: [], quota: { state: 'exceeded', applied: true, action: 'block' }, eff: { reason: 'quota', blocked: true, apply_error: 'mock failure' } };
+  const words = plain(d.effLine(x) + ' ' + d.quotaFold(x).split('</div>')[0] + ' ' + d.policyBadges(x));
+  assert(/失败|未生效/.test(words), '矛盾响应必须显示失败/未生效: ' + words);
+  assert(!(/已自动断网|当前生效.{0,4}断网|超配额\s*·\s*断网/.test(words)), '落地失败时不得显示已自动断网: ' + words);
+  console.log('ok: hnc03-04-strict');
+};
+
+// 单独运行原检查器和新增的快照、写盘与恢复用例，让 Shell 测试套件自动覆盖两组检查。
+for (const [name, file, args] of [
+  ['handoff-checker', 'check-ui.cjs', ['fixed']],
+  ['r2-health-regressions', 'review-ui.cjs', []]
+]) {
+  cases[name] = function () {
+    const checker = path.join(root, 'test/js', file);
+    if (!fs.existsSync(checker)) fail('源码树缺少 ' + file);
+    const r = spawnSync(process.execPath, [checker, root, ...args], { encoding: 'utf8' });
+    if (r.error) throw r.error;
+    if (r.status !== 0) fail(file + ' 未通过\n' + (r.stdout || '') + (r.stderr || ''));
+    console.log('ok: ' + name);
+  };
+}
+
+// ── HNC-03-3: 模板附加延迟 / 批量入口 / 撤销 必须消费结构化结果 ──────────
+cases['hnc03-template-delay-batch-undo'] = async function () {
+  const S = { caps: { tc_htb: true, uplink_supported: false, uplink_police_supported: false }, busy: {}, page: 'devices', devices: [] };
+  const core = load(js('core'), ['cap', 'htbOk', 'upOk', 'fmtRate', 'num', 'trim0', 'mbpsToMBs'], { S });
+  const calls = [], messages = [], undos = [];
+  const noop = () => {};
+  const d = loadSafe(js('devices'), ['limitParams', 'doLimit', 'doDelay', 'applyTemplate', 'limitDoneText', 'devAct'], {
+    ...core, S,
+    api: { action: async (op, args) => { calls.push([op, args]); return { ok: true, status: 'applied', steps: { down: 'applied', up: 'applied' } }; } },
+    _tplApplying: false,
+    toast: (m, k) => messages.push([m, k]),
+    undoToast: (m, fn, opt) => { undos.push({ m: m, fn: fn, opt: opt }); },
+    freezeList: noop, setBusy: noop, pend: noop,
+    loadDevices: async () => {}, clearDevDirty: noop, resetCleanDevInputs: noop,
+    refreshCard: noop, updateStatsCounters: noop, renderDevList: noop,
+    sheetSettled: () => Promise.resolve(),
+    errText: (e) => String((e && e.message) || e),
+    netemOk: () => true,
+    clamp: (v, lo, hi) => Math.max(lo, Math.min(hi, v)),
+    esc: String, EFF_SRC: { quota: '流量配额' }, seg: () => '', dFold: (k, c, t, s, body) => body
+  });
+
+  // 1) 模板带附加延迟 + 仅上行不支持 → 整项跳过: 不得发 rule_clear, 也不得动原有延迟
+  const real = { mac: '02:00:00:00:00:02', name: '真机', limitOn: true, down: 10, hasDelay: true, delay: 40 };
+  await d.applyTemplate([real], { name: '仅上行+延迟', down: 0, up: 2, delay: 30, jitter: 0, loss: 0 });
+  assert(calls.length === 0, '仅上行不支持时不得发出任何写请求(含延迟): ' + JSON.stringify(calls));
+  assert(messages.some(([m, k]) => (k === 'warn' || k === 'err') && /未改动/.test(m)), '必须提示未改动: ' + JSON.stringify(messages));
+
+  // 2) 批量入口: 混合设备 —— 计数必须反映真实生效台数, 被跳过的设备不得被清掉原有延迟
+  calls.length = 0; messages.length = 0;
+  const sim = { mac: '02:5e:00:00:00:01', name: '模拟', sim: true, limitOn: true, down: 10 };
+  const real2 = { mac: '02:00:00:00:00:03', name: '真机2', limitOn: true, down: 10, hasDelay: true, delay: 40 };
+  await d.applyTemplate([sim, real2], { name: '仅上行+延迟', down: 0, up: 2, delay: 30, jitter: 0, loss: 0 });
+  const ops = calls.map(([op]) => op);
+  assert(ops.indexOf('rule_clear') < 0, '批量入口不得发 rule_clear: ' + JSON.stringify(calls));
+  assert(ops.indexOf('rule_set') >= 0 && ops.indexOf('delay_set') >= 0, '可下发设备应同时拿到限速与延迟: ' + JSON.stringify(calls));
+  assert(!calls.some(([op, a]) => (op === 'delay_clear' || op === 'delay_set') && a.mac === real2.mac),
+    '被整项跳过的设备不得被改延迟: ' + JSON.stringify(calls));
+  const lastMsg = messages.length ? messages[messages.length - 1][0] : '';
+  assert(/已应用 1\/2 台/.test(lastMsg) && /1 台未改动/.test(lastMsg), '批量计数必须反映真实生效台数: ' + lastMsg);
+
+  // 3) 撤销必须消费结构化结果: 部分生效时提示实际生效方向, 并用 warn 语气
+  calls.length = 0; messages.length = 0; undos.length = 0;
+  d.api.action = async (op, args) => { calls.push([op, args]); return { ok: true, status: 'partial', steps: { down: 'applied', up: 'unsupported' } }; };
+  const target = { mac: '02:00:00:00:00:04', name: '设备D', limitOn: true, down: 10, up: 0 };
+  const prev = { down: 10, up: 0 };
+  const okApply = await d.devAct(target.mac, () => d.doLimit(target, 10, 2), (res) => d.limitDoneText(res, target.name), null, {
+    undo: function () {
+      return d.devAct(target.mac, () => d.doLimit(target, prev.down, prev.up), (res) => d.limitDoneText(res, target.name));
+    }
+  });
+  assert(okApply === true, 'devAct 应完成');
+  assert(undos.length === 1, '必须提供撤销入口');
+  assert(/上行未生效/.test(undos[0].m), '撤销胶囊必须显示实际生效方向: ' + undos[0].m);
+  assert(undos[0].opt && undos[0].opt.kind === 'warn', '部分生效必须用 warn 提示: ' + JSON.stringify(undos[0].opt));
+
+  // 执行撤销: 必须按原有限速恢复, 不得退化成 rule_clear
+  calls.length = 0;
+  await undos[0].fn();
+  assert(calls.length === 1 && calls[0][0] === 'rule_set', '撤销必须按原有限速下发: ' + JSON.stringify(calls));
+  assert(calls[0][1].rate_down === '10mbit' && !calls[0][1].rate_up, '撤销参数必须是原值: ' + JSON.stringify(calls[0][1]));
+
+  // 4) 撤销/应用在仅上行不支持时不得报成功, 也不得给出撤销胶囊
+  calls.length = 0; messages.length = 0; undos.length = 0;
+  const okSkip = await d.devAct(target.mac, () => d.doLimit(target, 0, 2), (res) => d.limitDoneText(res, target.name), null, {
+    undo: function () { return d.devAct(target.mac, () => d.doLimit(target, 0, 2), (res) => d.limitDoneText(res, target.name)); }
+  });
+  assert(okSkip === false, '仅上行不支持时不得算成功');
+  assert(undos.length === 0, '失败时不得提供撤销胶囊');
+  assert(calls.length === 0, '不得发出任何写请求: ' + JSON.stringify(calls));
+  assert(messages.some(([m, k]) => k === 'err'), '必须给出错误提示: ' + JSON.stringify(messages));
+  console.log('ok: hnc03-template-delay-batch-undo');
+};
+
+async function main() {
+  const names = Object.keys(cases);
+  if (which === '--list') { console.log(names.join(' ')); return; }
+  const run = which === '__all__' ? names : [which];
+  for (const n of run) {
+    if (!cases[n]) fail('未知用例: ' + n);
+    await cases[n]();
+  }
+}
+main().catch((e) => { console.log('FAIL: ' + (e && e.stack || e)); process.exit(1); });

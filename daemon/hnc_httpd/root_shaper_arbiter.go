@@ -694,8 +694,15 @@ func (a *RootShaperArbiter) IsThermoRecovering() bool {
 
 // ReplayAfterRestore 在 NativeFullRestoreV6 重建 tc 树后强制重放当前仲裁器生效上限(含 0 总带宽复位旧 1:1)。
 func (a *RootShaperArbiter) ReplayAfterRestore(now time.Time, iface string) ArbiterSnapshot {
+	snap, _ := a.ReplayAfterRestoreErr(now, iface)
+	return snap
+}
+
+// ReplayAfterRestoreErr 与 ReplayAfterRestore 相同, 但传播底层下发错误(HNC-07):
+// 恢复收尾必须能区分「已下发」与「已核验」, 不能把重放失败吞掉后报完整成功。
+func (a *RootShaperArbiter) ReplayAfterRestoreErr(now time.Time, iface string) (ArbiterSnapshot, error) {
 	if a == nil {
-		return ArbiterSnapshot{ThrottleSources: []string{}}
+		return ArbiterSnapshot{ThrottleSources: []string{}}, nil
 	}
 	a.mu.Lock()
 	a.syncPassiveInputsLocked()
@@ -704,9 +711,11 @@ func (a *RootShaperArbiter) ReplayAfterRestore(now time.Time, iface string) Arbi
 	a.mu.Unlock()
 
 	if snap.EffectiveDownKbps > 0 || snap.EffectiveUpKbps > 0 || prevActive {
-		_ = a.applyArbitratedState(snap, true, false)
+		if err := a.applyArbitratedState(snap, true, false); err != nil {
+			return snap, err
+		}
 	}
-	return snap
+	return snap, nil
 }
 
 func absInt(x int) int {
@@ -856,12 +865,13 @@ func executeRootShaperDataplane(hncDir, iface string, active bool, downKbps, upK
 	return nil
 }
 
-func (s *server) replayRootShaperArbiterAfterRestore(iface string) {
+func (s *server) replayRootShaperArbiterAfterRestore(iface string) error {
 	if s == nil {
-		return
+		return nil
 	}
 	InvalidateDataplaneReconcileNative(s.hncDir, "")
-	s.shaperArbiter().ReplayAfterRestore(time.Now(), iface)
+	_, err := s.shaperArbiter().ReplayAfterRestoreErr(time.Now(), iface)
+	return err
 }
 
 func (s *server) notifyVectorExpressRootRateChanged(downKbps, upKbps int) {

@@ -128,6 +128,9 @@ type actionResp struct {
 	OK     bool   `json:"ok"`
 	Error  string `json:"error,omitempty"`
 	Detail string `json:"detail,omitempty"`
+	// v6.1.1 (HNC-01/03/04/08): 结构化结果, 旧客户端只读上面三个字段。
+	Status string            `json:"status,omitempty"`
+	Steps  map[string]string `json:"steps,omitempty"`
 }
 
 // handleAction POST /api/action
@@ -305,26 +308,7 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 	}
 	auditLog(s.hncDir, tid, req.Action, auditParams, result, auditDetail)
 
-	status := http.StatusOK
-	if !resp.OK {
-		switch {
-		case resp.Error == "unknown action",
-			resp.Error == "bad params",
-			resp.Error == "protected mac",
-			resp.Error == "protected_uid",
-			resp.Error == "protected_package",
-			isBadParamErr(resp.Error):
-			status = http.StatusBadRequest
-		case resp.Error == "forbidden":
-			status = http.StatusForbidden
-		case resp.Error == "conflict", // v5.21 device_merge: 目标已有不同设置, 需 force
-			resp.Error == "self_lockout": // v5.22 webui_access_set: 会把请求者自己锁在外面
-			status = http.StatusConflict
-		default:
-			status = http.StatusInternalServerError
-		}
-	}
-	writeActionResp(w, status, resp)
+	writeActionResp(w, actionHTTPStatus(resp), resp)
 }
 
 // dispatchAction 按 action 白名单分发(已通过 auth + rate limit + CSRF)
@@ -816,34 +800,60 @@ func actionRuleSet(hncDir string, p map[string]string) actionResp {
 		return actionResp{OK: false, Error: "bad params", Detail: "rate_up: " + err.Error()}
 	}
 
-	// 上下行均为零速率时直接转调 actionRuleClear, 严禁将双 0 落入 apply_device_rule.sh limit 触发离线报错
-	if !numberStringPositive(dnMbps) && !numberStringPositive(upMbps) {
+	wantDown := numberStringPositive(dnMbps)
+	wantUp := numberStringPositive(upMbps)
+
+	// 上下行均为零速率时直接转调 actionRuleClear, 严禁将双 0 落入 apply_device_rule.sh limit 触发离线报错。
+	// HNC-03: 只有「用户明确要双零」才允许清除; 仅上行 + 上行不支持必须走下面的拒绝分支。
+	if !wantDown && !wantUp {
 		return actionRuleClear(hncDir, p)
 	}
 
 	// hotfix16.9: capabilities.json is authoritative for unsupported HTB too.
 	// Do not call shell/tc paths that would block/timeout on ROMs where HTB probing failed.
-	if supported, known := tcHTBSupported(hncDir); known && !supported && (numberStringPositive(dnMbps) || numberStringPositive(upMbps)) {
-		return actionResp{OK: false, Error: "unsupported", Detail: "tc_htb=false; current kernel/TC does not support HTB downlink shaping"}
+	if supported, known := tcHTBSupported(hncDir); known && !supported {
+		return actionResp{OK: false, Error: "unsupported",
+			Detail: "tc_htb=false; current kernel/TC does not support HTB downlink shaping",
+			Status: actionStatusUnsupported,
+			Steps:  map[string]string{"htb": actionStepUnsupported}}
 	}
 
 	// hotfix16.5: capabilities.json is authoritative for unsupported uplink.
 	// Do not call shell paths that would try IFB/mirred and block/timeout on MIUI14.
-	if supported, known := readUplinkCapability(hncDir); known && !supported && numberStringPositive(upMbps) {
+	// HNC-03: 仅上行且上行不支持 → 整项拒绝(ok=false + unsupported), 绝不能转成 clear,
+	// 也不能返回 ok=true 的 skipped 让旧客户端误报成功; 已有下行 / 延迟保持原样。
+	// 双向且上行不支持 → 只下发下行, 并以 status=partial 回报实际生效方向。
+	upSupported, upKnown := readUplinkCapability(hncDir)
+	upBlocked := upKnown && !upSupported && wantUp
+	if upBlocked && !wantDown {
+		log.Printf("rule_set: uplink-only rejected (uplink unsupported) mac=%s up=%s; no rules changed", mac, upMbps)
+		return actionResp{OK: false, Error: "unsupported",
+			Detail: "uplink unsupported on this ROM; uplink-only limit rejected, no rules changed",
+			Status: actionStatusUnsupported,
+			Steps:  map[string]string{"up": actionStepUnsupported}}
+	}
+	if upBlocked {
 		upMbps = "0"
-		if !numberStringPositive(dnMbps) {
-			return actionResp{OK: true, Detail: "uplink unsupported on this ROM; no downlink rate requested, skipped"}
-		}
 		log.Printf("rule_set: uplink unsupported; applying downlink-only mac=%s down=%s", mac, dnMbps)
 	}
 
 	// v5.40.0 T3: 真机优先走 Go 原生 RTNetlink + 双栈 iptables-restore --noflush 快速通道; 任何失败无缝回退脚本
 	if useNativeDataplane(hncDir) {
-		if natDetail, ok := tryNativeRuleSet(hncDir, mac, dnMbps, upMbps); ok {
-			if supported, known := readUplinkCapability(hncDir); known && !supported && rateStringPositive(p["rate_up"]) {
-				return actionResp{OK: true, Detail: "download limit applied; uplink unsupported on this ROM, kept up=0"}
+		res := tryNativeRuleSetEx(hncDir, mac, dnMbps, upMbps)
+		if res.OK {
+			return ruleSetOKResp(res.Detail, wantDown, wantUp, upBlocked)
+		}
+		if res.PendingRepair {
+			// HNC-08: 补偿或读回核验没能回到上一次有效状态 → 明确标为部分失效 + 可重试,
+			// 不再叠加脚本回退(避免在不确定的内核状态上二次写入)。
+			detail := "limit partially applied and not restored: " + res.Cause
+			if res.CompensateErr != "" {
+				detail += "; compensate: " + res.CompensateErr
 			}
-			return actionResp{OK: true, Detail: natDetail}
+			if res.VerifyErr != "" {
+				detail += "; verify: " + res.VerifyErr
+			}
+			return actionResp{OK: false, Error: "partial", Detail: detail, Status: actionStatusPartial, Steps: res.Steps}
 		}
 	}
 
@@ -851,16 +861,67 @@ func actionRuleSet(hncDir string, p map[string]string) actionResp {
 	rc, out := runBin(hncDir, "apply_device_rule.sh", "limit", mac, dnMbps, upMbps)
 	detail := strings.TrimSpace(out)
 	if rc != 0 {
-		return actionResp{OK: false, Error: "apply failed", Detail: detail}
+		return actionResp{OK: false, Error: "apply failed", Detail: detail, Status: actionStatusFailed}
 	}
 	rulesStore.Invalidate(hncDir)
+	// HNC-08: 脚本回退成功后读回核验最终值 —— 配置回写成功不能证明内核已恢复。
+	if okV, why := verifyDeviceLimitApplied(hncDir, mac, dnMbps, upMbps); !okV {
+		return actionResp{OK: false, Error: "verify failed",
+			Detail: "shell apply reported success but kernel readback disagrees: " + why,
+			Status: actionStatusPartial,
+			Steps:  map[string]string{"down": actionStepFailed, "up": actionStepFailed}}
+	}
 	if strings.Contains(detail, "partial_tc_fail=uplink") || strings.Contains(detail, "limit_apply_mode=down_only") {
-		return actionResp{OK: true, Detail: "download limit applied; uplink unsupported/disabled on this ROM, kept up=0"}
+		return actionResp{OK: true, Detail: "download limit applied; uplink unsupported/disabled on this ROM, kept up=0",
+			Status: actionStatusPartial,
+			Steps:  map[string]string{"down": actionStepApplied, "up": actionStepUnsupported}}
 	}
-	if supported, known := readUplinkCapability(hncDir); known && !supported && rateStringPositive(p["rate_up"]) {
-		return actionResp{OK: true, Detail: "download limit applied; uplink unsupported on this ROM, kept up=0"}
+	if upBlocked {
+		return actionResp{OK: true, Detail: "download limit applied; uplink unsupported on this ROM, kept up=0",
+			Status: actionStatusPartial,
+			Steps:  map[string]string{"down": actionStepApplied, "up": actionStepUnsupported}}
 	}
-	return actionResp{OK: true, Detail: "limit applied"}
+	return actionResp{OK: true, Detail: "limit applied",
+		Status: actionStatusApplied,
+		Steps:  map[string]string{"down": stepStateOf(wantDown), "up": stepStateOf(wantUp)}}
+}
+
+// stepStateOf 把「本次是否请求了该方向」映射成结构化步骤状态。
+func stepStateOf(wanted bool) string {
+	if wanted {
+		return actionStepApplied
+	}
+	return actionStepNotApplicable
+}
+
+// ruleSetOKResp 组装 rule_set 成功响应: 区分 已下发 / 待同步(离线预设) / 部分生效(上行不支持)。
+// detail 文案保持与旧版一致, 新增 status/steps 供新客户端按方向展示。
+func ruleSetOKResp(natDetail string, wantDown, wantUp, upBlocked bool) actionResp {
+	pending := natDetail == nativeLimitPresetDetail
+	resp := actionResp{OK: true, Detail: natDetail}
+	if wantDown {
+		resp = resp.withStep("down", map[bool]string{true: actionStepPending, false: actionStepApplied}[pending])
+	}
+	if wantUp {
+		if upBlocked {
+			resp = resp.withStep("up", actionStepUnsupported)
+		} else {
+			resp = resp.withStep("up", map[bool]string{true: actionStepPending, false: actionStepApplied}[pending])
+		}
+	}
+	switch {
+	case upBlocked && pending:
+		resp.Status = actionStatusPartial
+		resp.Detail = natDetail + "; uplink unsupported on this ROM, kept up=0"
+	case upBlocked:
+		resp.Status = actionStatusPartial
+		resp.Detail = "download limit applied; uplink unsupported on this ROM, kept up=0"
+	case pending:
+		resp.Status = actionStatusPendingSync
+	default:
+		resp.Status = actionStatusApplied
+	}
+	return resp
 }
 
 // actionRuleClear · 清除限速
@@ -870,15 +931,23 @@ func actionRuleClear(hncDir string, p map[string]string) actionResp {
 	if !macRE.MatchString(mac) {
 		return actionResp{OK: false, Error: "bad params", Detail: "invalid mac"}
 	}
-	if useNativeDataplane(hncDir) && tryNativeRuleClear(hncDir, mac) {
-		return actionResp{OK: true, Detail: "limit cleared"}
+	// 脚本可能移除 mark_id，必须在写入前记录旧队列的身份。
+	before := captureClearTarget(hncDir, mac)
+	var res limitNativeResult
+	if useNativeDataplane(hncDir) {
+		res = tryNativeRuleClearEx(hncDir, mac)
+		if res.PendingRepair {
+			return actionResp{Error: "partial", Status: actionStatusPartial, Steps: res.Steps, Detail: strings.TrimSpace(res.Cause + " " + res.CompensateErr + " " + res.VerifyErr)}
+		}
 	}
-	rc, out := runBin(hncDir, "apply_device_rule.sh", "clear", mac)
-	if rc != 0 {
-		return actionResp{OK: false, Error: "apply failed", Detail: strings.TrimSpace(out)}
+	if !res.OK {
+		rc, out := runBin(hncDir, "apply_device_rule.sh", "clear", mac)
+		rulesStore.Invalidate(hncDir)
+		if rc != 0 {
+			return actionResp{Error: "apply failed", Detail: strings.TrimSpace(out), Status: actionStatusFailed, Steps: res.Steps}
+		}
 	}
-	rulesStore.Invalidate(hncDir)
-	return actionResp{OK: true, Detail: "limit cleared"}
+	return checkClearedLimit(hncDir, mac, before, res)
 }
 
 // rateToMbpsStr · v5.1 P2-8: 保留小数精度把速率转 mbps 字符串.
@@ -943,15 +1012,7 @@ func actionBLAdd(hncDir string, p map[string]string) actionResp {
 	if blocked, why := isProtectedTargetForBlacklist(hncDir, mac); blocked {
 		return actionResp{OK: false, Error: "protected mac", Detail: why}
 	}
-	if useNativeDataplane(hncDir) && tryNativeBlacklistSet(hncDir, mac, true) {
-		return actionResp{OK: true, Detail: "blacklisted"}
-	}
-	rc, out := runBin(hncDir, "apply_device_rule.sh", "bl_add", mac)
-	if rc != 0 {
-		return actionResp{OK: false, Error: "apply failed", Detail: strings.TrimSpace(out)}
-	}
-	rulesStore.Invalidate(hncDir)
-	return actionResp{OK: true, Detail: "blacklisted"}
+	return applyBlacklistAction(hncDir, mac, true)
 }
 
 // actionBLDel · 移出黑名单
@@ -961,15 +1022,129 @@ func actionBLDel(hncDir string, p map[string]string) actionResp {
 	if !macRE.MatchString(mac) {
 		return actionResp{OK: false, Error: "bad params", Detail: "invalid mac"}
 	}
-	if useNativeDataplane(hncDir) && tryNativeBlacklistSet(hncDir, mac, false) {
-		return actionResp{OK: true, Detail: "removed from blacklist"}
+	return applyBlacklistAction(hncDir, mac, false)
+}
+
+func applyBlacklistAction(dir, mac string, blocked bool) actionResp {
+	op, detail := "bl_del", "removed from blacklist"
+	if blocked {
+		op, detail = "bl_add", "blacklisted"
 	}
-	rc, out := runBin(hncDir, "apply_device_rule.sh", "bl_del", mac)
+	var res blNativeResult
+	if useNativeDataplane(dir) {
+		res = tryNativeBlacklistSetEx(dir, mac, blocked)
+		if res.OK {
+			return blacklistResp(dir, mac, blocked, detail, res.Commit, true)
+		}
+		// 已有补偿任务时不再并行用脚本覆盖同一份规则。
+		if res.Partial {
+			return actionResp{OK: false, Status: actionStatusPartial, Error: "partial", Detail: "firewall pending repair: " + strings.Join(res.Missing, ", "), Steps: res.Commit.steps()}
+		}
+	}
+	cancelFirewallCompensation(dir, mac)
+	rc, out := runBin(dir, "apply_device_rule.sh", op, mac)
+	rulesStore.Invalidate(dir)
 	if rc != 0 {
-		return actionResp{OK: false, Error: "apply failed", Detail: strings.TrimSpace(out)}
+		r := actionResp{OK: false, Error: "apply failed", Detail: strings.TrimSpace(out), Status: actionStatusFailed}
+		if res.RolledBack {
+			r.Steps = res.Commit.steps()
+		}
+		return r
 	}
-	rulesStore.Invalidate(hncDir)
-	return actionResp{OK: true, Detail: "removed from blacklist"}
+	r := blacklistResp(dir, mac, blocked, detail, fwCommitResult{}, false)
+	if res.RolledBack {
+		// 已知原生提交失败时，脚本退出码无法证明回退成功。
+		stored, err := storedBlacklistIntent(dir, mac)
+		if r.Status != actionStatusVerified || err != nil || stored != blocked {
+			r.OK = false
+			r.Status, r.Error, r.Detail = actionStatusPartial, "partial", "firewall fallback not confirmed in rules and kernel"
+			for k, v := range res.Commit.steps() {
+				r = r.withStep("native_"+k, v)
+			}
+		}
+	}
+	return r
+}
+
+// blacklistStackState 单个协议栈的读回结论: 拉黑要「链已挂接 + 全量阻断」, 解封要「不再被全量阻断」。
+func blacklistStackState(v fwBlockVerdict, known, blocked bool) string {
+	if !known {
+		return actionStepUnknown
+	}
+	if blocked {
+		switch {
+		case v.Effective():
+			return actionStepVerified
+		case v.PartialBlock:
+			return actionStepPartial
+		default:
+			return actionStepFailed
+		}
+	}
+	switch {
+	case v.FullBlock && v.ChainPresent:
+		return actionStepFailed
+	case v.PartialBlock:
+		return actionStepPartial
+	default:
+		return actionStepVerified
+	}
+}
+
+// blacklistResp 组装拉黑/解封响应(HNC-01): 逐协议栈读回核验, 未满足请求时不能报完整成功。
+//
+// 旧客户端只看 ok: 因此「必需协议栈没生效」时 ok=false(error=partial / apply failed);
+// 读不回内核(没有 iptables / 读取失败)时只能报 applied, 不能声称 verified。
+func blacklistResp(hncDir, mac string, blocked bool, detail string, commit fwCommitResult, haveCommit bool) actionResp {
+	resp := actionResp{OK: true, Detail: detail}
+	if haveCommit {
+		for k, v := range commit.steps() {
+			resp = resp.withStep(k, v)
+		}
+	}
+	v4, v6, v4Known, v6Known := readbackDeviceBlockVerdict(mac)
+	v6Need, v6Why := fwV6Needed(hncDir)
+	if haveCommit {
+		v6Need = commit.v6Required()
+		if !v6Need {
+			v6Why = commit.V6Skip
+			if v6Why == "" && commit.V6Stack == fwStackDisabled {
+				v6Why = "ipv6 stack disabled"
+			}
+		}
+	}
+	v4State := blacklistStackState(v4, v4Known, blocked)
+	v6State := blacklistStackState(v6, v6Known, blocked)
+	resp = resp.withStep("v4_block", v4State)
+	if v6Need {
+		resp = resp.withStep("v6_block", v6State)
+	} else {
+		resp = resp.withStep("v6_block", actionStepNotApplicable)
+	}
+
+	bad := func(s string) bool { return s == actionStepFailed || s == actionStepPartial }
+	v4Bad := bad(v4State)
+	v6Bad := v6Need && bad(v6State)
+	switch {
+	case v4Bad && v6Bad:
+		resp.OK, resp.Error, resp.Status = false, "apply failed", actionStatusFailed
+		resp.Detail = detail + "; 内核读回: IPv4 与 IPv6 均未生效"
+	case v4Bad:
+		resp.OK, resp.Error, resp.Status = false, "partial", actionStatusPartial
+		resp.Detail = detail + "; 内核读回: IPv4 未生效"
+	case v6Bad:
+		resp.OK, resp.Error, resp.Status = false, "partial", actionStatusPartial
+		resp.Detail = detail + "; 内核读回: IPv6 未生效"
+	case v4State == actionStepVerified && (!v6Need || v6State == actionStepVerified):
+		resp.Status = actionStatusVerified
+	default:
+		// 读不回(unknown) → 只能报已下发, 不能声称已核验
+		resp.Status = actionStatusApplied
+		if !v6Need && v6Why != "" {
+			resp.Detail = detail + " (v6 不适用: " + v6Why + ")"
+		}
+	}
+	return resp
 }
 
 // ── helper ─────────────────────────────────────────────────────
@@ -1084,6 +1259,18 @@ func runExe(hncDir, name string, args ...string) (int, string) {
 // runBin exec "sh <hncDir>/bin/<script>" with args, 返回 (rc, combined_output)
 // 绝对不做 shell 字符串拼接, args 直接作为 argv 传入
 func runBin(hncDir, script string, args ...string) (int, string) {
+	// HNC-06: 真实外部命令执行观测(rc != 0 记为失败, 空闲不算故障)。
+	finish := laneShellExec.begin()
+	rc, out := runBinInner(hncDir, script, args...)
+	if rc != 0 {
+		finish(fmt.Errorf("%s rc=%d", script, rc))
+	} else {
+		finish(nil)
+	}
+	return rc, out
+}
+
+func runBinInner(hncDir, script string, args ...string) (int, string) {
 	// rc3 修 N-7: 按 script 分级超时. cleanup / hotspot 整条链耗时 30s+,
 	// 默认 10s 会在高负载下误杀 (比如并发 apply 多台设备时)
 	timeoutSec := execTimeoutSec

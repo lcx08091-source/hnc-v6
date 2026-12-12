@@ -49,12 +49,12 @@ import (
 )
 
 const (
-	limitSimPrefix     = "02:5e:00" // 模拟设备(sim.go), 永不进 tc/iptables
-	bytesPerGB         = 1 << 30    // 与 WebUI 月度配额换算(1073741824)一致
-	quotaWarnPct       = 80
-	limitHistEvery     = 15 * time.Minute
-	limitStatePersist  = 5 * time.Minute
-	maxScheduleWindows = 16
+	limitSimPrefix         = "02:5e:00" // 模拟设备(sim.go), 永不进 tc/iptables
+	bytesPerGB             = 1 << 30    // 与 WebUI 月度配额换算(1073741824)一致
+	quotaWarnPct           = 80
+	limitHistEvery         = 15 * time.Minute
+	limitStatePersist      = 5 * time.Minute
+	maxScheduleWindows     = 16
 	defThrottleDownKb      = 1000
 	defThrottleUpKb        = 500
 	limitAuditTID          = "limitctl"
@@ -440,6 +440,13 @@ type ctlDevState struct {
 	AlertedDay   string    `json:"alerted_day,omitempty"`
 	AlertedMonth string    `json:"alerted_month,omitempty"`
 	LastErr      string    `json:"last_err,omitempty"`
+	// HNC-04: 触发 ≠ 目标 ≠ 下发 ≠ 核验。记录最近一次落地的结构化结论, 供视图区分
+	// 「已下发 / 已核验 / 部分生效 / 待同步 / 失败」, 并驱动有上限的退避重试。
+	LastApplyStatus string            `json:"last_apply_status,omitempty"`
+	LastApplySteps  map[string]string `json:"last_apply_steps,omitempty"`
+	LastApplyAt     int64             `json:"last_apply_at,omitempty"`
+	LastTried       limitRule         `json:"last_tried"`
+	RetryCount      int               `json:"retry_count,omitempty"`
 }
 
 type ctlStateFile struct {
@@ -491,7 +498,8 @@ type limitCtl struct {
 
 	poke chan struct{}
 	// apply 把 obs → to 的差异落到系统; 测试注入。
-	apply     func(mac string, from, to limitRule) error
+	// HNC-04: 返回结构化结论(已下发 / 已核验 / 部分生效 / 待同步 / 失败), 不再只是一个 error。
+	apply     func(mac string, from, to limitRule) applyResult
 	jsonCache *jsonFileCache
 }
 
@@ -891,7 +899,7 @@ func (c *limitCtl) hasActivePolicyOrOverrideLocked() bool {
 		return true
 	}
 	for _, s := range c.st.Devices {
-		if s != nil && s.Adopted && s.LastDesired != s.Base {
+		if s != nil && s.Adopted && (s.LastDesired != s.Base || s.LastObserved != s.Base) {
 			return true
 		}
 	}
@@ -905,11 +913,20 @@ func readObserved(hncDir string) (map[string]limitRule, int, bool) {
 }
 
 func readObservedWithCache(hncDir string, cache *jsonFileCache) (map[string]limitRule, int, bool) {
+	obs, _, bd, ok := readObservedEx(hncDir, cache)
+	return obs, bd, ok
+}
+
+// readObservedEx 额外返回每台设备的「限速预设待同步」标记(limit_pending_sync=true:
+// 配置已写入但内核还没挂接, 等设备上线后由 syncPendingOnlineDeviceLimits 补挂)。
+// HNC-04: 只看配置值会把「已存预设」误判成「已生效」, 必须带上这个标记。
+func readObservedEx(hncDir string, cache *jsonFileCache) (map[string]limitRule, map[string]bool, int, bool) {
 	bd, root, ok := readBillingDayCached(hncDir, cache)
 	if !ok || root == nil {
-		return nil, 1, false
+		return nil, nil, 1, false
 	}
 	out := map[string]limitRule{}
+	pending := map[string]bool{}
 	if devs, ok := root["devices"].(map[string]interface{}); ok {
 		for mac, raw := range devs {
 			d, _ := raw.(map[string]interface{})
@@ -921,7 +938,11 @@ func readObservedWithCache(hncDir string, cache *jsonFileCache) (map[string]limi
 				r.DownKbit = mbpsToKbit(numOf(d["down_mbps"]))
 				r.UpKbit = mbpsToKbit(numOf(d["up_mbps"]))
 			}
-			out[strings.ToLower(mac)] = r
+			key := strings.ToLower(mac)
+			out[key] = r
+			if p, _ := d["limit_pending_sync"].(bool); p || asString(d["limit_pending_sync"]) == "true" {
+				pending[key] = true
+			}
 		}
 	}
 	if bl, ok := root["blacklist"].([]interface{}); ok {
@@ -933,7 +954,7 @@ func readObservedWithCache(hncDir string, cache *jsonFileCache) (map[string]limi
 			}
 		}
 	}
-	return out, bd, true
+	return out, pending, bd, true
 }
 
 // sumStatsHistory 汇总 data/dpi_history/stats.YYYYMMDD.jsonl(回退 run/stats.YYYYMMDD.jsonl) 在 [from,to) 的每 MAC tx+rx。
@@ -1086,6 +1107,7 @@ func (c *limitCtl) tick(now time.Time) {
 		devs       map[string]devObs
 		devsOK     bool
 		obs        map[string]limitRule
+		pendingCfg map[string]bool
 		billingDay int
 		rulesOK    bool
 	)
@@ -1094,7 +1116,7 @@ func (c *limitCtl) tick(now time.Time) {
 		billingDay, _, rulesOK = readBillingDayCached(c.hncDir, c.jsonCache)
 	} else {
 		devs, devsOK = c.readDevices()
-		obs, billingDay, rulesOK = readObserved(c.hncDir)
+		obs, pendingCfg, billingDay, rulesOK = readObservedEx(c.hncDir, nil)
 	}
 
 	ms := billingPeriodStart(now, billingDay)
@@ -1163,7 +1185,7 @@ func (c *limitCtl) tick(now time.Time) {
 		macs[m] = true
 	}
 	for m, s := range c.st.Devices {
-		if s.Adopted && s.LastDesired != s.Base {
+		if s.Adopted && (s.LastDesired != s.Base || s.LastObserved != s.Base) {
 			macs[m] = true
 		}
 	}
@@ -1204,6 +1226,8 @@ func (c *limitCtl) tick(now time.Time) {
 			if !s.Adopted || o != s.LastObserved {
 				// 首次 / 外部修改(用户 rule_set、bl_add、模板、清理): 采纳为新基线
 				s.Adopted, s.Base, s.LastDesired, s.LastObserved = true, o, o, o
+				// HNC-04: 外部改动后允许立即重新尝试(清零失败退避); 上次结论与错误保留到真正成功
+				s.RetryCount = 0
 				c.dirty = true
 			}
 		}
@@ -1236,11 +1260,35 @@ func (c *limitCtl) tick(now time.Time) {
 			}
 		}
 
-		if !sim && rulesOK && s.Adopted && eff.Rule != s.LastDesired {
-			c.reconcile(mac, s, eff.Rule, devs[mac].online)
+		if !sim && rulesOK && s.Adopted && (eff.Rule != s.LastDesired || eff.Rule != s.LastObserved) && c.retryAllowed(s, eff.Rule, now) {
+			c.reconcile(mac, s, eff.Rule, devs[mac].online, now)
 		}
 
+		// HNC-04: 触发(超额) ≠ 目标(eff) ≠ 下发(apply 结果) ≠ 核验(读回)。
+		triggered := exceeded && eff.Reason == "quota"
+		applyState := s.LastApplyStatus
+		if applyState == "" && s.LastErr != "" {
+			applyState = actionStatusFailed
+		}
+		// HNC-04: 配置里仍是「待同步预设」时, 即使配置值已等于目标也不能算已生效。
+		if pendingCfg[mac] {
+			applyState = actionStatusPendingSync
+		}
+		satisfied := s.LastDesired == eff.Rule &&
+			(applyState == "" || applyState == actionStatusApplied || applyState == actionStatusVerified)
+		verified := satisfied && applyState == actionStatusVerified
+		pendingSync := applyState == actionStatusPendingSync
+
 		v := limitView{Effective: effView(eff)}
+		v.Effective["apply_state"] = applyState
+		v.Effective["applied"] = satisfied
+		v.Effective["verified"] = verified
+		v.Effective["pending_sync"] = pendingSync
+		v.Effective["observed"] = map[string]interface{}{
+			"down_mbps": kbitToMbps(s.LastObserved.DownKbit),
+			"up_mbps":   kbitToMbps(s.LastObserved.UpKbit),
+			"blocked":   s.LastObserved.Blocked,
+		}
 		if q != nil {
 			v.Quota = map[string]interface{}{
 				"daily_gb":         q.DailyGB,
@@ -1252,9 +1300,14 @@ func (c *limitCtl) tick(now time.Time) {
 				"used_month":       usedMon,
 				"state":            qState,
 				"exceeded_period":  period,
-				"applied":          exceeded && eff.Reason == "quota",
-				"billing_day":      billingDay,
-				"month_start":      ms.Unix(),
+				// HNC-04: applied 只在目标已满足时为真; triggered 保留原「超额且策略来源」语义。
+				"triggered":    triggered,
+				"applied":      triggered && satisfied,
+				"apply_state":  applyState,
+				"verified":     verified,
+				"pending_sync": pendingSync,
+				"billing_day":  billingDay,
+				"month_start":  ms.Unix(),
 			}
 		}
 		if len(ws) > 0 {
@@ -1269,8 +1322,14 @@ func (c *limitCtl) tick(now time.Time) {
 		if sim {
 			// applied/reason 表示「真机上会怎样」; enforced=false 表示实际什么都没下发
 			v.Effective["sim"], v.Effective["enforced"] = true, false
+			v.Effective["apply_state"] = applyStateSimulated
+			v.Effective["applied"], v.Effective["verified"], v.Effective["pending_sync"] = false, false, false
+			delete(v.Effective, "observed")
 			if v.Quota != nil {
 				v.Quota["sim"], v.Quota["enforced"] = true, false
+				// 模拟设备: applied 保留「真机上会怎样」的预览语义, 前端必须按预览展示, 不能声称真机已断网。
+				v.Quota["applied"], v.Quota["apply_state"] = triggered, applyStateSimulated
+				v.Quota["verified"], v.Quota["pending_sync"] = false, false
 			}
 			if v.Schedule != nil {
 				v.Schedule["sim"] = true
@@ -1302,6 +1361,8 @@ func (c *limitCtl) tick(now time.Time) {
 
 func kbitToMbps(k int) float64 { return float64(k) / 1000 }
 
+// effView 发布「计算目标」(策略想要的结果), 不是内核实测。
+// HNC-04: 是否真的生效由调用方追加的 apply_state / applied / verified / pending_sync / observed 表达。
 func effView(e effectiveResult) map[string]interface{} {
 	return map[string]interface{}{
 		"down_mbps": kbitToMbps(e.Rule.DownKbit),
@@ -1311,49 +1372,220 @@ func effView(e effectiveResult) map[string]interface{} {
 	}
 }
 
+// 自动策略走与 WebUI 同一条动作链路; 抽成变量便于单测替换(生产路径不变)。
+var (
+	limitActRuleSet   = actionRuleSet
+	limitActRuleClear = actionRuleClear
+	limitActBLAdd     = actionBLAdd
+	limitActBLDel     = actionBLDel
+)
+
+// applyResult 一次策略落地的结构化结果(HNC-03/04/08)。
+// 触发(超额) ≠ 目标(effectiveRule) ≠ 下发(apply) ≠ 核验(读回), 四层必须分开表达:
+// 调用方不能只看「有没有报错」, 还要看是已下发 / 已核验 / 部分生效 / 待同步 / 不支持 / 失败。
+type applyResult struct {
+	Status string            // actionStatus*(applied|verified|partial|pending_sync|unsupported|failed)
+	Steps  map[string]string // block / limit / up / down / v4_block / v6_block … → actionStep*
+	Err    error             // 未满足目标时的原因(部分生效也算)
+}
+
+// applyStatusRank 结论严重度: 数字越大越「没完成」, 多个动作取最差。
+func applyStatusRank(st string) int {
+	switch st {
+	case actionStatusVerified:
+		return 1
+	case actionStatusApplied:
+		return 2
+	case actionStatusPendingSync:
+		return 3
+	case actionStatusPartial:
+		return 4
+	case actionStatusUnsupported:
+		return 5
+	case actionStatusFailed:
+		return 6
+	default:
+		return 0
+	}
+}
+
+// stepsText 把步骤表拼成可读文本(日志 / 错误详情用)。
+func stepsText(steps map[string]string) string {
+	if len(steps) == 0 {
+		return "unknown"
+	}
+	keys := make([]string, 0, len(steps))
+	for k := range steps {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+steps[k])
+	}
+	return strings.Join(parts, ",")
+}
+
+// 失败重试: 指数退避(30s 起, 15min 封顶); 快速重试有上限(limitApplyMaxRetries),
+// 之后退到 15 分钟一次的慢速探测 —— 既不每轮都写内核, 也不永久放弃策略。
+const (
+	limitApplyMaxRetries = 5
+	limitApplyRetryBase  = 30 * time.Second
+	limitApplyRetryMax   = 15 * time.Minute
+	limitApplyPendingGap = 30 * time.Second
+	applyStateSimulated  = "simulated" // 模拟设备: 只算视图, 不下发
+)
+
+func applyRetryDelay(retryCount int) time.Duration {
+	if retryCount <= 0 {
+		return 0
+	}
+	d := limitApplyRetryBase
+	for i := 1; i < retryCount; i++ {
+		d *= 2
+		if d >= limitApplyRetryMax {
+			return limitApplyRetryMax
+		}
+	}
+	return d
+}
+
+// retryAllowed 决定本轮是否还要为 desired 再下发一次。
+// 目标变了立即重试; 待同步只做轻量节流; 失败按退避, 快速重试有上限, 之后慢速探测。
+func (c *limitCtl) retryAllowed(s *ctlDevState, desired limitRule, now time.Time) bool {
+	if s.LastApplyStatus == "" || s.LastTried != desired || s.LastApplyAt <= 0 {
+		return true
+	}
+	since := now.Sub(time.Unix(s.LastApplyAt, 0))
+	switch s.LastApplyStatus {
+	case actionStatusApplied, actionStatusVerified:
+		return true // 已满足: 交给 reconcile 走幂等分支(不会重复写)
+	case actionStatusPendingSync:
+		return since >= limitApplyPendingGap
+	}
+	if s.RetryCount >= limitApplyMaxRetries {
+		return since >= limitApplyRetryMax
+	}
+	return since >= applyRetryDelay(s.RetryCount)
+}
+
 // reconcile 把 desired 落地。离线设备只做黑名单变化(apply_device_rule.sh limit
 // 需要在线 IP), 限速部分待上线后下一轮再做。无论成败都刷新 LastObserved,
 // 防止"半生效"被下一轮误判为外部修改。调用方持 actionMu + mu。
-func (c *limitCtl) reconcile(mac string, s *ctlDevState, desired limitRule, online bool) {
+//
+// HNC-04: 记录结构化结论; 未满足目标(失败 / 部分生效 / 待同步)时不刷新 LastDesired,
+// 由 tick 的 retryAllowed 决定何时重试, 视图据此区分「策略触发了」和「目标真的生效了」。
+func (c *limitCtl) reconcile(mac string, s *ctlDevState, desired limitRule, online bool, now time.Time) {
 	cur := s.LastObserved
 	target := desired
-	partial := false
+	offlinePending := false
 	if !online && !cur.sameLimit(desired) {
 		target = limitRule{DownKbit: cur.DownKbit, UpKbit: cur.UpKbit, Blocked: desired.Blocked}
-		partial = true
+		offlinePending = true
 	}
-	var err error
-	if target != cur {
+	res := applyResult{Status: actionStatusApplied}
+	attempted := false
+	// 配置可能已写入而内核只完成了一部分。失败方向从上一次成功值重新下发，
+	// 否则 applyViaActions 会把同值配置当作无需操作。已确认成功的方向无需重写。
+	from := cur
+	retryLimitWhenOnline := false
+	if s.LastTried == desired && (s.LastErr != "" || applyStatusRank(s.LastApplyStatus) >= applyStatusRank(actionStatusPartial) || s.LastApplySteps["retry_limit"] == actionStepPending) {
+		completed := func(k string) bool {
+			v := s.LastApplySteps[k]
+			return v == actionStatusApplied || v == actionStatusVerified
+		}
+		if !completed("block") && cur.Blocked == target.Blocked {
+			from.Blocked = s.LastDesired.Blocked
+		}
+		if !online && !completed("limit") && !s.LastDesired.sameLimit(desired) {
+			// 设备离线时保留未完成的方向，不能因为配置落盘就把状态升级为已应用。
+			offlinePending = true
+			retryLimitWhenOnline = true
+		}
+		if online && !completed("limit") && cur.sameLimit(target) {
+			from.DownKbit, from.UpKbit = s.LastDesired.DownKbit, s.LastDesired.UpKbit
+		}
+	}
+	if target != from {
 		// 预写目标状态防 apply 改写 rules.json 后进程崩溃把临时限速误认作手动 Base
 		prevObs := s.LastObserved
 		s.LastObserved = target
+		s.LastTried, s.LastApplyStatus, s.LastApplySteps = desired, actionStatusPartial, nil
+		s.LastApplyAt = now.Unix()
 		c.dirty = true
-		c.saveStateLocked(time.Now(), true)
-		err = c.apply(mac, cur, target)
-		if err != nil {
+		c.saveStateLocked(now, true)
+		res = c.apply(mac, from, target)
+		attempted = true
+		if res.Err != nil {
 			s.LastObserved = prevObs
 		}
 	}
-	if o, _, ok := readObserved(c.hncDir); ok {
+	pendingCfg := false
+	if o, pend, _, ok := readObservedEx(c.hncDir, nil); ok {
 		s.LastObserved = o[mac]
-	} else if err == nil {
+		pendingCfg = pend[mac]
+	} else if attempted && res.Err == nil {
 		s.LastObserved = target
 	}
-	c.dirty = true
-	c.saveStateLocked(time.Now(), true)
+	if res.Status == "" {
+		res.Status = actionStatusApplied
+	}
+	if res.Err == nil && applyStatusRank(res.Status) >= applyStatusRank(actionStatusPartial) {
+		res.Err = fmt.Errorf("incomplete apply: %s", res.Status)
+	}
+	if res.Err != nil && (res.Status == actionStatusApplied || res.Status == actionStatusVerified) {
+		res.Status = actionStatusFailed
+	}
+	if (offlinePending || pendingCfg) && res.Err == nil {
+		// 限速部分等上线后补挂, 或配置里仍是待同步预设: 目标没有完全落地, 不能当成功。
+		res.Status = actionStatusPendingSync
+		if res.Steps == nil {
+			res.Steps = map[string]string{}
+		}
+		res.Steps["limit"] = actionStepPending
+		if retryLimitWhenOnline {
+			res.Steps["retry_limit"] = actionStepPending
+		}
+	}
 	switch {
-	case err != nil:
-		s.LastErr = err.Error()
+	case attempted:
+		s.LastApplyStatus, s.LastApplySteps, s.LastApplyAt = res.Status, res.Steps, now.Unix()
+		s.LastTried = desired
+	case res.Status == actionStatusPendingSync:
+		// 本轮无需下发但目标仍待同步: 保持待同步, 不刷新 LastDesired, 也不写 LastApplyAt
+		// (待同步本来就是「等上线」, 不该被 30s 节流挡住上线后的补挂)。
+		s.LastApplyStatus = actionStatusPendingSync
+		if res.Steps != nil {
+			s.LastApplySteps = res.Steps
+		}
+	default:
+		// 本轮无需下发: 配置已等于目标, 按已下发处理(不把已核验降级)。
+		if s.LastApplyStatus != actionStatusVerified {
+			s.LastApplyStatus = actionStatusApplied
+		}
+	}
+	switch {
+	case res.Err != nil:
+		s.LastErr = res.Err.Error()
+		s.RetryCount++
 		c.logOnce(mac, "apply failed: "+s.LastErr)
-	case partial:
+	case res.Status == actionStatusPendingSync:
 		s.LastErr = ""
-		c.logOnce(mac, "device offline; limit change pending")
+		s.RetryCount = 0
+		if offlinePending {
+			c.logOnce(mac, "device offline; limit change pending")
+		} else {
+			c.logOnce(mac, "apply pending sync: "+stepsText(res.Steps))
+		}
 	default:
 		s.LastErr = ""
+		s.RetryCount = 0
 		s.LastDesired = desired
 		c.logOnce(mac, "")
-		log.Printf("limitctl: %s applied down=%dkbit up=%dkbit blocked=%v", mac, desired.DownKbit, desired.UpKbit, desired.Blocked)
+		log.Printf("limitctl: %s applied down=%dkbit up=%dkbit blocked=%v status=%s", mac, desired.DownKbit, desired.UpKbit, desired.Blocked, res.Status)
 	}
+	c.dirty = true
+	c.saveStateLocked(now, true)
 }
 
 func kbitRateStr(k int) string {
@@ -1365,14 +1597,45 @@ func kbitRateStr(k int) string {
 
 // applyViaActions 与 WebUI 同一条链路(调用方已持 actionMu)。
 // 顺序: 要封 → 先封再改速; 要解封 → 先改速再解封。
-func (c *limitCtl) applyViaActions(mac string, from, to limitRule) error {
+//
+// HNC-03/04: 不再只看 ok —— 逐个动作消费 status/steps, 把「部分生效 / 待同步 / 不支持」
+// 如实带回 reconcile, 避免自动策略把没落地的目标当成已完成。
+func (c *limitCtl) applyViaActions(mac string, from, to limitRule) applyResult {
 	p := map[string]string{"mac": mac}
-	run := func(name string, f func(string, map[string]string) actionResp, params map[string]string) error {
+	out := applyResult{Steps: map[string]string{}}
+	var firstErr error
+	okOps := 0
+	worst := ""
+	run := func(name, key string, f func(string, map[string]string) actionResp, params map[string]string) error {
 		r := f(c.hncDir, params)
 		auditLog(c.hncDir, limitAuditTID, name, params, map[bool]string{true: "ok", false: "error"}[r.OK], r.Error+" "+r.Detail)
-		if !r.OK {
-			return fmt.Errorf("%s: %s %s", name, r.Error, strings.TrimSpace(r.Detail))
+		st := r.Status
+		if st == "" {
+			st = map[bool]string{true: actionStatusApplied, false: actionStatusFailed}[r.OK]
 		}
+		if applyStatusRank(st) > applyStatusRank(worst) {
+			worst = st
+		}
+		if key != "" {
+			out.Steps[key] = st
+		}
+		for k, v := range r.Steps {
+			out.Steps[k] = v
+		}
+		if !r.OK {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s: %s %s", name, r.Error, strings.TrimSpace(r.Detail))
+			}
+			return firstErr
+		}
+		if st == actionStatusPartial {
+			// ok=true 但只完成了一部分(例如上行不支持): 不能当成功。
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s: partial (%s)", name, stepsText(r.Steps))
+			}
+			return firstErr
+		}
+		okOps++
 		return nil
 	}
 	setLimit := func() error {
@@ -1380,24 +1643,42 @@ func (c *limitCtl) applyViaActions(mac string, from, to limitRule) error {
 			return nil
 		}
 		if to.DownKbit == 0 && to.UpKbit == 0 {
-			return run("rule_clear", actionRuleClear, p)
+			return run("rule_clear", "limit", limitActRuleClear, p)
 		}
-		return run("rule_set", actionRuleSet, map[string]string{
+		return run("rule_set", "limit", limitActRuleSet, map[string]string{
 			"mac": mac, "rate_down": kbitRateStr(to.DownKbit), "rate_up": kbitRateStr(to.UpKbit)})
 	}
-	if to.Blocked && !from.Blocked {
-		if err := run("bl_add", actionBLAdd, p); err != nil {
-			return err
+	switch {
+	case to.Blocked && !from.Blocked:
+		if err := run("bl_add", "block", limitActBLAdd, p); err != nil {
+			break // 封锁没落地就不要再改速
 		}
-		return setLimit()
+		_ = setLimit()
+	case !to.Blocked && from.Blocked:
+		if err := setLimit(); err != nil {
+			break // 改速没落地就先别解封
+		}
+		_ = run("bl_del", "block", limitActBLDel, p)
+	default:
+		_ = setLimit()
 	}
-	if err := setLimit(); err != nil {
-		return err
+	switch {
+	case firstErr != nil:
+		out.Err = firstErr
+		switch {
+		case okOps > 0 || worst == actionStatusPartial:
+			out.Status = actionStatusPartial
+		case worst == actionStatusUnsupported:
+			out.Status = actionStatusUnsupported
+		default:
+			out.Status = actionStatusFailed
+		}
+	case worst == "":
+		out.Status = actionStatusApplied
+	default:
+		out.Status = worst
 	}
-	if !to.Blocked && from.Blocked {
-		return run("bl_del", actionBLDel, p)
-	}
-	return nil
+	return out
 }
 
 // maybeAlert 写入持久化告警文件并返回待在锁外异步投递的系统通知载荷。

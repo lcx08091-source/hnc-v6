@@ -2008,11 +2008,29 @@ function dpvNormalize(raw, leakOn) {
       verdict: vMeta.key,
       status_label: dpvStr(d.status_label || d.status_text, vMeta.label),
       status_cls: vMeta.cls,
+      reason_code: dpvStr(d.reason_code, ''),
+      evidence: dpvStr(d.evidence, ''),
       reason: dpvStr(d.reason || d.reason_cn || d.detail, ''),
       fix: dpvStr(d.fix || d.guidance_cn || d.guidance, ''),
       guidance_paths: dpvExtractGuidancePaths(d, null, null),
       app_classes: normApps
     });
+  }
+
+  // HNC-02: 黑名单联查汇总 —— 区分「规则就绪」「仅 IPv4」「阻断规则缺失」「不可读」。
+  var blStats = { total: 0, rule_ready: 0, v4_only: 0, missing: 0, unavailable: 0 };
+  for (var bi = 0; bi < normDevs.length; bi++) {
+    var bd = normDevs[bi];
+    if (!bd || !bd.blacklisted) continue;
+    blStats.total++;
+    if (bd.verdict === 'hit') {
+      if (bd.reason_code === 'blacklist_v4_only') blStats.v4_only++;
+      else blStats.rule_ready++;
+    } else if (bd.verdict === 'unavailable') {
+      blStats.unavailable++;
+    } else {
+      blStats.missing++;
+    }
   }
 
   var engineMode = dpvStr(src.engine_mode || eng.mode, 'unknown');
@@ -2171,6 +2189,7 @@ function dpvNormalize(raw, leakOn) {
       overall_status: rawOverall,
       headline: dpvStr(sum.headline || sum.verdict, defaultHeadline)
     },
+    blacklist: blStats,
     devices: normDevs,
     goroutineleak: leakObj
   };
@@ -2200,6 +2219,22 @@ function dpvRunVerifyAction(leakOn, resync) {
   if (typeof api === 'object' && api && typeof api.action === 'function') {
     return api.action(DPV_RUN_ACT, payload, { timeout: 25000, maxTime: 22 }).then(function (res) {
       if (res && typeof res === 'object') {
+        // HNC-07: 修复未完全生效(重放动态带宽 / 读回核验失败)时不得静默回退成「读取成功」。
+        if (res.ok === false && (res.status === 'partial' || res.status === 'failed' || res.error)) {
+          var issue = {
+            status: res.status || 'failed',
+            error: res.error || '',
+            detail: typeof res.detail === 'string' ? res.detail : ''
+          };
+          return dpvFetchVerifyStrict(leakOn).then(function (norm) {
+            norm.restore_issue = issue;
+            return norm;
+          }, function () {
+            var e = new Error(issue.detail || issue.error || '修复未完全生效');
+            e.restoreIssue = issue;
+            throw e;
+          });
+        }
         if (res.summary || Array.isArray(res.devices) || res.verdict) {
           return dpvNormalize(res, leakOn);
         }
@@ -2451,6 +2486,24 @@ function dpvRenderSettingsSlotHtml() {
   return '<div id="dpv-settings-mount" data-dpv-mount="1">' + dpvRenderCardHtml(DPV_STATE.lastData, DPV_STATE.loading) + '</div>';
 }
 
+// HNC-02: 黑名单联查诊断提示 —— 规则就绪 ≠ 真实流量命中, 缺失/不可读必须说清楚。
+function dpvBlacklistHintHtml(dev) {
+  var code = dpvStr(dev && dev.reason_code, '');
+  var ev = dpvStr(dev && dev.evidence, '');
+  var line;
+  if (code === 'blacklist_v4_only') {
+    line = '仅 IPv4 侧全量阻断规则就绪，IPv6 侧不适用（按单栈显示）';
+  } else if (ev === 'rule_ready') {
+    line = '双栈 HNC_CTRL 全量阻断规则已挂接就绪 —— 规则就绪 ≠ 真实流量命中（真实命中需看内核规则计数器）';
+  } else if (dev && dev.verdict === 'unavailable') {
+    line = '防火墙规则不可读，无法核验黑名单阻断状态（不伪报生效）';
+  } else {
+    line = '黑名单未形成有效全量阻断，请点击「一键修复限速」重新下发双栈规则';
+  }
+  return '<div class="dpv-dev-fix">黑名单联查：' + dpvEsc(line) +
+    (code ? '（原因码：' + dpvEsc(code) + '）' : '') + '</div>';
+}
+
 function dpvRenderDeviceItemHtml(dev, iface) {
   var subHtml = '';
   if (dev.app_classes && dev.app_classes.length > 0) {
@@ -2526,6 +2579,7 @@ function dpvRenderDeviceItemHtml(dev, iface) {
     '  </div>' +
     (dev.reason ? '<div class="dpv-dev-reason">' + dpvEsc(dev.reason) + '</div>' : '') +
     (dev.fix ? '<div class="dpv-dev-fix">修复建议：' + dpvEsc(dev.fix) + '</div>' : '') +
+    (dev.blacklisted ? dpvBlacklistHintHtml(dev) : '') +
     (dev.guidance_paths && dev.guidance_paths.length ? '<div class="dpv-dev-fix">' + dev.guidance_paths.map(function (gp) { return '<div>' + dpvEsc(gp) + '</div>'; }).join('') + '</div>' : '') +
     subHtml +
     '</article>'
@@ -2630,6 +2684,17 @@ function dpvRenderSheetContentHtml(data, isBusy) {
         : '检测到低 16 位 netd 掩码冲突 (' + dpvEsc(d.mark_layout) + ')，建议点击「一键修复限速」恢复 <code>0xffff0000</code> 正交掩码保护');
 
   var hasAnomaly = sampled && !d.is_unavailable && (d.is_bypass || sum.bypass_or_missing_count > 0);
+
+  // HNC-02: 黑名单联查汇总行(规则就绪 / 仅 IPv4 / 缺失 / 不可读 分开报)。
+  var blacklistLine = '';
+  if (sampled && d.blacklist && d.blacklist.total > 0) {
+    var bl = d.blacklist;
+    blacklistLine = '<div class="dpv-dev-fix">黑名单联查：共 ' + dpvInt(bl.total) + ' 台 · 双栈规则就绪 ' + dpvInt(bl.rule_ready) + ' 台' +
+      (bl.v4_only > 0 ? ' · 仅 IPv4 就绪 ' + dpvInt(bl.v4_only) + ' 台' : '') +
+      (bl.missing > 0 ? ' · 阻断规则缺失 ' + dpvInt(bl.missing) + ' 台' : '') +
+      (bl.unavailable > 0 ? ' · 防火墙不可读 ' + dpvInt(bl.unavailable) + ' 台' : '') +
+      '。规则就绪 ≠ 真实流量命中。</div>';
+  }
   var sheetRepairCls = 'dpv-btn dpv-btn-compact press' + (hasAnomaly ? ' dpv-btn-warn' : '');
 
   return (
@@ -2676,6 +2741,7 @@ function dpvRenderSheetContentHtml(data, isBusy) {
     '      </button>' +
     '    </div>' +
     '  </div>' +
+    blacklistLine +
     '  <div class="dpv-dev-list">' +
     devListHtml +
     '  </div>' +
@@ -2887,6 +2953,11 @@ function dpvTriggerVerify(runAction, resync, isManualToggle) {
           toast('数据面状态暂不可读：' + (norm.unavailable_reason || '请确认热点与内核状态'), 'warn');
         } else if (norm.is_bypass) {
           toast('检测到高通 tether_limit_map / 系统热点硬件加速绕过截流，请查看双路径指引或切为始终兜底', 'warn');
+        } else if (doResync && norm.restore_issue) {
+          toast(
+            '修复未完全生效：' + (norm.restore_issue.detail || norm.restore_issue.error || '请查看日志'),
+            'warn'
+          );
         } else if (doResync) {
           toast(
             norm.summary.bypass_or_missing_count > 0

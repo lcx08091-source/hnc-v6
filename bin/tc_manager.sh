@@ -1622,6 +1622,22 @@ _hnc_install_clsact_bpf() {
     fi
 }
 
+# HNC-07: 恢复完成通知 —— 只写标记, 由 HTTPD 低频轮询消费并执行统一恢复收尾
+# (重放动态带宽仲裁结果 + 读回核验)。绝不回调 tc_manager.sh restore, 避免重复重建或递归。
+_hnc_mark_restore_done() {
+    local _rd_iface=$1 _rd_idx _rd_epoch
+    [ -n "$_rd_iface" ] || return 0
+    [ -d "$HNC_DIR/run" ] || return 0
+    _rd_idx=$(cat "/sys/class/net/$_rd_iface/ifindex" 2>/dev/null)
+    case "$_rd_idx" in *[!0-9]*|'') _rd_idx=0 ;; esac
+    _rd_epoch=$(date +%s 2>/dev/null)
+    case "$_rd_epoch" in *[!0-9]*|'') _rd_epoch=0 ;; esac
+    printf 'iface=%s ifindex=%s attempt=0 epoch=%s\n' "$_rd_iface" "$_rd_idx" "$_rd_epoch" \
+        > "$HNC_DIR/run/tc_restore_done.tmp" 2>/dev/null || return 0
+    mv -f "$HNC_DIR/run/tc_restore_done.tmp" "$HNC_DIR/run/tc_restore_done" 2>/dev/null \
+        || rm -f "$HNC_DIR/run/tc_restore_done.tmp" 2>/dev/null
+}
+
 apply_global_shaper_if_enabled() {
     local _gs_iface=$1
     [ -n "$_gs_iface" ] || return 0
@@ -3304,6 +3320,10 @@ case "$1" in
         gate_unlock
         tc_snapshot_async "${2:-$(head -n 1 "$HNC_DIR/run/iface.cache" 2>/dev/null)}"
         tc_action_unlock
+        # HNC-07: 必须在释放动作锁之后再写标记 —— 收尾会重放根带宽, 不能与本次恢复抢锁。
+        if [ "$rc" -eq 0 ]; then
+            _hnc_mark_restore_done "${2:-$(head -n 1 "$HNC_DIR/run/iface.cache" 2>/dev/null)}"
+        fi
         exit $rc ;;
     ensure_ingress)
         tc_action_lock ensure_ingress || exit 12

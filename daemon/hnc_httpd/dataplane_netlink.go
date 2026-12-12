@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"net"
 	"os"
@@ -2256,38 +2257,225 @@ func pipeIptablesRestore(binPath string, payload []byte) error {
 	return pipeIptablesRestoreWithTimeout(binPath, payload, iptRestoreTimeout)
 }
 
-// pipeRestoreTablesIsolated 先尝试整包原子提交(含三级 -w 回退与 REJECT->DROP 自动降级);
+// fwStackSubmit 单个协议栈一次提交的结论。
+type fwStackSubmit struct {
+	Mangle   fwTableState
+	Filter   fwTableState
+	WholeOK  bool
+	Attempts int
+	Err      error
+}
+
+// submitFirewallStack 先尝试整包原子提交(含三级 -w 回退与 REJECT->DROP 自动降级);
 // 若整包仍失败则按表(*mangle / *filter)拆分独立提交, 确保 *filter 异常绝不连坐回滚 *mangle 限速打标规则。
-func pipeRestoreTablesIsolated(binPath string, payload []byte) (mangleOK bool, filterOK bool, anyOK bool, lastErr error) {
-	if binPath == "" {
-		return false, false, false, errors.New("restore binary not found")
+//
+// HNC-01: 这里不再只回 anyOK, 而是逐表给出 applied / failed / unsupported / not_applicable,
+// 由调用方按操作判定必需步骤(拉黑看 filter, 依赖打标的限速看 mangle)。
+func submitFirewallStack(binPath string, payload []byte) fwStackSubmit {
+	hasMangle := bytes.Contains(payload, []byte("*mangle"))
+	hasFilter := bytes.Contains(payload, []byte("*filter"))
+	out := fwStackSubmit{
+		Mangle: fwState(map[bool]string{true: actionStepNotApplicable, false: actionStepNotApplicable}[hasMangle], ""),
+		Filter: fwState(map[bool]string{true: actionStepNotApplicable, false: actionStepNotApplicable}[hasFilter], ""),
 	}
+	if binPath == "" {
+		out.Mangle = fwState(actionStepUnsupported, "restore binary not found")
+		out.Filter = fwState(actionStepUnsupported, "restore binary not found")
+		out.Err = errors.New("restore binary not found")
+		return out
+	}
+	out.Attempts++
 	if err := pipeIptablesRestore(binPath, payload); err == nil {
-		hasMangle := bytes.Contains(payload, []byte("*mangle"))
-		hasFilter := bytes.Contains(payload, []byte("*filter"))
-		return hasMangle, hasFilter, true, nil
+		out.WholeOK = true
+		if hasMangle {
+			out.Mangle = fwState(actionStepApplied, "")
+		}
+		if hasFilter {
+			out.Filter = fwState(actionStepApplied, "")
+		}
+		return out
 	}
 	blocks := splitRestorePayloadByTable(payload)
 	if len(blocks) == 0 {
+		out.Attempts++
 		err := pipeIptablesRestore(binPath, payload)
-		return false, false, err == nil, err
+		if err == nil {
+			out.WholeOK = true
+			if hasMangle {
+				out.Mangle = fwState(actionStepApplied, "")
+			}
+			if hasFilter {
+				out.Filter = fwState(actionStepApplied, "")
+			}
+			return out
+		}
+		out.Mangle = fwState(actionStepFailed, err.Error())
+		out.Filter = fwState(actionStepFailed, err.Error())
+		out.Err = err
+		return out
 	}
 	for _, blk := range blocks {
 		isMangle := bytes.HasPrefix(bytes.TrimSpace(blk), []byte("*mangle"))
 		isFilter := bytes.HasPrefix(bytes.TrimSpace(blk), []byte("*filter"))
+		out.Attempts++
 		if bErr := pipeIptablesRestore(binPath, blk); bErr == nil {
-			anyOK = true
 			if isMangle {
-				mangleOK = true
+				out.Mangle = fwState(actionStepApplied, "")
 			}
 			if isFilter {
-				filterOK = true
+				out.Filter = fwState(actionStepApplied, "")
 			}
 		} else {
-			lastErr = bErr
+			out.Err = bErr
+			if isMangle {
+				out.Mangle = fwState(actionStepFailed, bErr.Error())
+			}
+			if isFilter {
+				out.Filter = fwState(actionStepFailed, bErr.Error())
+			}
 		}
 	}
-	return mangleOK, filterOK, anyOK, lastErr
+	return out
+}
+
+// pipeRestoreTablesIsolated 兼容旧签名(调用方仍按 mangleOK / filterOK / anyOK 读)。
+// 内部已改为逐表结构化判定, anyOK 只表示「至少有一张表提交成功」, 不代表本次操作已满足。
+func pipeRestoreTablesIsolated(binPath string, payload []byte) (mangleOK bool, filterOK bool, anyOK bool, lastErr error) {
+	s := submitFirewallStack(binPath, payload)
+	mangleOK = s.Mangle.State == actionStepApplied
+	filterOK = s.Filter.State == actionStepApplied
+	anyOK = s.WholeOK || mangleOK || filterOK
+	return mangleOK, filterOK, anyOK, s.Err
+}
+
+// fwMergeState 两次尝试的结果合并: 任一次 applied 视为已生效(内核里确实有规则)。
+func fwMergeState(a, b fwTableState) fwTableState {
+	if a.State == actionStepApplied {
+		return a
+	}
+	if b.State == actionStepApplied {
+		return b
+	}
+	return b
+}
+
+var (
+	// ifaceHasIPv6AddrFn 热点接口是否真的有 IPv6 地址(读 /proc/net/if_inet6); 读不到 → known=false。
+	ifaceHasIPv6AddrFn = ifaceHasIPv6Addr
+	// nlResolveRestoreBinFn restore/iptables 二进制解析替身(HNC-01 测试用)。
+	nlResolveRestoreBinFn = resolveIptablesRestoreBin
+)
+
+// ifaceHasIPv6Addr 返回 (该接口是否有 IPv6 地址, 是否能确认)。
+func ifaceHasIPv6Addr(iface string) (bool, bool) {
+	iface = strings.TrimSpace(iface)
+	if iface == "" {
+		return false, false
+	}
+	b, err := os.ReadFile("/proc/net/if_inet6")
+	if err != nil {
+		return false, false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 6 && f[5] == iface {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+// commitDeviceFirewallNative 双栈提交设备防火墙规则, 返回逐表结构化结果(HNC-01)。
+func commitDeviceFirewallNative(hncDir, iface, mac, ipv4 string, mid int, enableMark, enableBlock bool) fwCommitResult {
+	res := fwCommitResult{V6Stack: ipv6StackStateFn()}
+	v4Payload, v6Payload, err := buildDeviceFirewallRestorePayloads(hncDir, iface, mac, ipv4, mid, enableMark, enableBlock, false)
+	if err != nil {
+		fail := fwState(actionStepFailed, err.Error())
+		res.V4Mangle, res.V4Filter, res.V6Mangle, res.V6Filter = fail, fail, fail, fail
+		return res
+	}
+
+	v4Bin := nlResolveRestoreBinFn("iptables-restore")
+	v4 := submitFirewallStack(v4Bin, v4Payload)
+	res.V4Mangle, res.V4Filter, res.Attempts = v4.Mangle, v4.Filter, v4.Attempts
+
+	// v6 侧是否需要保护: 协议栈确认未启用, 或热点接口确认没有 IPv6 地址 → 不适用(不算失败)。
+	if res.V6Stack == fwStackDisabled {
+		na := fwState(actionStepNotApplicable, "ipv6 stack disabled")
+		res.V6Mangle, res.V6Filter = na, na
+		return res
+	}
+	if has, known := ifaceHasIPv6AddrFn(iface); known && !has {
+		res.V6Skip = "hotspot iface has no IPv6 address"
+		na := fwState(actionStepNotApplicable, res.V6Skip)
+		res.V6Mangle, res.V6Filter = na, na
+		return res
+	}
+
+	// v4 必需表没生效且载荷含 REJECT: 显式重建纯 DROP 载荷再试一次(字符串降级之外的兜底)。
+	if !fwRequiredSatisfied(res.V4Mangle, res.V4Filter, enableMark, enableBlock) && bytes.Contains(v4Payload, []byte("REJECT")) {
+		if v4Drop, v6Drop, bErr := buildDeviceFirewallRestorePayloads(hncDir, iface, mac, ipv4, mid, enableMark, enableBlock, true); bErr == nil {
+			v4b := submitFirewallStack(v4Bin, v4Drop)
+			res.Attempts += v4b.Attempts
+			res.V4Mangle = fwMergeState(res.V4Mangle, v4b.Mangle)
+			res.V4Filter = fwMergeState(res.V4Filter, v4b.Filter)
+			v6Payload = v6Drop
+		}
+	}
+
+	v6Bin := nlResolveRestoreBinFn("ip6tables-restore")
+	if v6Bin == "" {
+		uns := fwState(actionStepUnsupported, "ip6tables-restore not found")
+		res.V6Mangle, res.V6Filter = uns, uns
+		return res
+	}
+	v6 := submitFirewallStack(v6Bin, v6Payload)
+	res.V6Mangle, res.V6Filter = v6.Mangle, v6.Filter
+	res.Attempts += v6.Attempts
+	return res
+}
+
+// fwRequiredSatisfied 单个协议栈上本次操作所需的表是否都已生效。
+func fwRequiredSatisfied(mangle, filter fwTableState, needMark, needBlock bool) bool {
+	if needMark && !fwStateSatisfied(mangle.State) {
+		return false
+	}
+	if needBlock && !fwStateSatisfied(filter.State) {
+		return false
+	}
+	return true
+}
+
+// synthesizeFirewallResult 旧签名替身只知道整体成败: 成功 → 必需表 applied; 失败 → failed。
+func synthesizeFirewallResult(err error, enableMark, enableBlock bool) fwCommitResult {
+	res := fwCommitResult{V6Stack: fwStackEnabled}
+	st, detail := actionStepApplied, ""
+	if err != nil {
+		st, detail = actionStepFailed, err.Error()
+	}
+	res.V4Mangle = fwState(map[bool]string{true: st, false: actionStepNotApplicable}[enableMark], detail)
+	res.V4Filter = fwState(st, detail) // 删除过滤规则也要记录提交结果
+	res.V6Mangle, res.V6Filter = res.V4Mangle, res.V4Filter
+	return res
+}
+
+// commitDeviceFirewall 结构化提交入口(测试可替换 nlFirewallCommitFn / nlPipeFirewallOnlyFn)。
+func commitDeviceFirewall(hncDir, iface, mac, ipv4 string, mid int, enableMark, enableBlock bool) fwCommitResult {
+	if nlFirewallCommitFn != nil {
+		return nlFirewallCommitFn(hncDir, iface, mac, ipv4, mid, enableMark, enableBlock)
+	}
+	if nlPipeFirewallOnlyFn != nil {
+		return synthesizeFirewallResult(nlPipeFirewallOnlyFn(hncDir, iface, mac, ipv4, mid, enableMark, enableBlock), enableMark, enableBlock)
+	}
+	return commitDeviceFirewallNative(hncDir, iface, mac, ipv4, mid, enableMark, enableBlock)
+}
+
+// pipeFirewallOnly 兼容旧签名的调用点: 必需步骤未生效才返回错误。
+func pipeFirewallOnly(hncDir, iface, mac, ipv4 string, mid int, enableMark, enableBlock bool) error {
+	if nlPipeFirewallOnlyFn != nil {
+		return nlPipeFirewallOnlyFn(hncDir, iface, mac, ipv4, mid, enableMark, enableBlock)
+	}
+	return commitDeviceFirewallNative(hncDir, iface, mac, ipv4, mid, enableMark, enableBlock).errFor(enableMark, enableBlock)
 }
 
 func fallbackApplyDeviceRuleScript(hncDir, mac string, mid int, enableMark, enableBlock bool) error {
@@ -2350,34 +2538,14 @@ func applyDeviceFirewallAtomic(hncDir, iface, mac, ipv4 string, mid int, enableM
 		return nil
 	}
 
-	v4Payload, v6Payload, err := buildDeviceFirewallRestorePayloads(hncDir, iface, mac, ipv4, mid, enableMark, enableBlock, false)
-	if err != nil {
+	// HNC-01: 并行入口同样按「本次操作所需的表 × 协议栈」判定, 不再吞掉 IPv6 的最后一次错误。
+	res := commitDeviceFirewallNative(hncDir, iface, mac, ipv4, mid, enableMark, enableBlock)
+	if err := res.errFor(enableMark, enableBlock); err != nil {
 		unlock()
-		return err
-	}
-
-	v4Bin := resolveIptablesRestoreBin("iptables-restore")
-	if err := pipeIptablesRestore(v4Bin, v4Payload); err != nil {
-		// 若内核未编译 ipt_REJECT 模块导致 REJECT 失败, 先重试一次纯 DROP 载荷; 仍失败则释放锁优雅回退脚本
-		v4Drop, v6Drop, bErr := buildDeviceFirewallRestorePayloads(hncDir, iface, mac, ipv4, mid, enableMark, enableBlock, true)
-		if bErr != nil || pipeIptablesRestore(v4Bin, v4Drop) != nil {
-			unlock()
-			if fbErr := fallbackApplyDeviceRuleScript(hncDir, mac, mid, enableMark, enableBlock); fbErr != nil {
-				return fmt.Errorf("applyDeviceFirewallAtomic: restore failed (%v) and fallback failed (%w)", err, fbErr)
-			}
-			return nil
+		if fbErr := fallbackApplyDeviceRuleScript(hncDir, mac, mid, enableMark, enableBlock); fbErr != nil {
+			return fmt.Errorf("applyDeviceFirewallAtomic: %v and fallback failed (%w)", err, fbErr)
 		}
-		v6Payload = v6Drop
-	}
-
-	// IPv6 双栈同步: 若系统具备 ip6tables-restore 则单次提交; 部分裁剪内核缺 ip6t_REJECT 时自动降级为 DROP 重试
-	// (即便当前设备 enableBlock=false, rules.json 中其他黑名单设备仍会生成 REJECT 规则, 因此须无条件触发 DROP 降级重试)
-	if v6Bin := resolveIptablesRestoreBin("ip6tables-restore"); v6Bin != "" {
-		if err6 := pipeIptablesRestore(v6Bin, v6Payload); err6 != nil {
-			if _, v6Drop, bErr := buildDeviceFirewallRestorePayloads(hncDir, iface, mac, ipv4, mid, enableMark, enableBlock, true); bErr == nil {
-				_ = pipeIptablesRestore(v6Bin, v6Drop)
-			}
-		}
+		return nil
 	}
 	if enableMark && validStrictIPv4(ipv4) {
 		ensureNativeIPv4StatsRule(resolveIptablesRestoreBin("iptables"), ipv4)
@@ -2705,13 +2873,15 @@ func hasActiveAppLimitsState(hncDir string) bool {
 	return false
 }
 
-func markAppLimitsDirtyIfNeeded(hncDir string) {
+func markAppLimitsDirtyIfNeeded(hncDir string) error {
 	if !hasActiveAppLimitsState(hncDir) {
-		return
+		return nil
 	}
 	runDir := filepath.Join(hncDir, "run")
-	_ = os.MkdirAll(runDir, 0o755)
-	_ = os.WriteFile(filepath.Join(runDir, "app_limit.dirty"), []byte("1\n"), 0o644)
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(runDir, "app_limit.dirty"), []byte("1\n"), 0o644)
 }
 
 func syncNativeDataplaneSideEffects(hncDir, mac string) {
@@ -2720,19 +2890,51 @@ func syncNativeDataplaneSideEffects(hncDir, mac string) {
 	if hncDir == "" {
 		return
 	}
+	// HNC-06: 异步副作用接入数据面隔离队列 —— 调用方此时已释放数据面锁, 不阻塞、不自我等待;
+	// 队列满 / 熔断时立即降级为就地执行, 副作用幂等(脏标记 + 同步), 滞后执行不会覆盖更新的规则。
+	run := func() error {
+		finish := laneSideEffects.begin()
+		err := syncNativeDataplaneSideEffectsNow(hncDir, mac)
+		finish(err)
+		return err
+	}
+	if hub := defaultGlobalHub.Load(); hub != nil && hub.DataplaneBulkhead != nil {
+		if err := hub.DataplaneBulkhead.TrySubmit(func(context.Context) error {
+			return run()
+		}); err == nil {
+			return
+		} else {
+			laneSideEffects.markRejected(err)
+		}
+	}
+	run()
+}
+
+func syncNativeDataplaneSideEffectsNow(hncDir, mac string) error {
+	var errs []error
+	hncDir = strings.TrimSpace(hncDir)
+	mac = strings.ToLower(strings.TrimSpace(mac))
+	if hncDir == "" {
+		return nil
+	}
 	if nativeBPFDirPath != "" {
 		if _, err := os.Stat(nativeBPFDirPath); err == nil {
 			if _, sErr := os.Stat(filepath.Join(hncDir, "bin", "hnc_clsact_sync.sh")); sErr == nil {
-				_, _ = runBin(hncDir, "hnc_clsact_sync.sh")
+				if rc, _ := runBin(hncDir, "hnc_clsact_sync.sh"); rc != 0 {
+					errs = append(errs, fmt.Errorf("hnc_clsact_sync.sh rc=%d", rc))
+				}
 			}
 		}
 	}
 	if macRE.MatchString(mac) && os.Getenv("HNC_TEST_MODE") == "" {
 		if _, err := os.Stat(filepath.Join(hncDir, "bin", "v6_sync.sh")); err == nil {
-			_ = runBinDetached(hncDir, "v6_sync.sh", "sync_macs", mac)
+			if err := runBinDetached(hncDir, "v6_sync.sh", "sync_macs", mac); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
-	markAppLimitsDirtyIfNeeded(hncDir)
+	errs = append(errs, markAppLimitsDirtyIfNeeded(hncDir))
+	return errors.Join(errs...)
 }
 
 // ── 核心 API 5: action.go 原生数据面快速通道编排器（任何异常即时无损回退脚本） ──
@@ -2843,9 +3045,12 @@ var (
 	nlEnsureFWBaseHooksFn  = ensureFirewallBaseHooksLinked
 	nlUpsertDevHTBFn       = nlUpsertDeviceHTBWithDir
 	nlDeleteDevHTBFn       = nlDeleteDeviceHTB
-	nlPipeFirewallOnlyFn   = pipeNativeFirewallOnly
-	nlOpenRuleSocketFn     = openRTNetlinkSocket
-	nlSendSingleRtnlAckFn  = rtnlSendAndWaitAck
+	// nlPipeFirewallOnlyFn: 旧签名替身(现有单测覆盖点); nil = 使用真实实现。
+	nlPipeFirewallOnlyFn func(hncDir, iface, mac, ipv4 string, mid int, enableMark, enableBlock bool) error
+	// nlFirewallCommitFn: 结构化提交替身(HNC-01 新增覆盖点); nil = 使用真实实现。
+	nlFirewallCommitFn    func(hncDir, iface, mac, ipv4 string, mid int, enableMark, enableBlock bool) fwCommitResult
+	nlOpenRuleSocketFn    = openRTNetlinkSocket
+	nlSendSingleRtnlAckFn = rtnlSendAndWaitAck
 )
 
 func restoreDeviceMapSnapshot(hncDir, mac string, prevDM map[string]interface{}, prevExisted bool) {
@@ -3181,356 +3386,48 @@ func ensureFirewallBaseHooksLinked() bool {
 	return checkTable("mangle", "HNC_MARK") && checkTable("filter", "HNC_CTRL")
 }
 
+// pipeNativeFirewallOnly 真实实现: 双栈提交后按「本次操作所需的表」判定成败。
+// HNC-01: 拉黑/解封看 filter, 依赖打标的限速看 mangle; v6 侧只在协议栈确认启用时才是必需步骤。
 func pipeNativeFirewallOnly(hncDir, iface, mac, ipv4 string, mid int, enableMark, enableBlock bool) error {
-	v4Payload, v6Payload, err := buildDeviceFirewallRestorePayloads(hncDir, iface, mac, ipv4, mid, enableMark, enableBlock, false)
-	if err != nil {
+	res := commitDeviceFirewallNative(hncDir, iface, mac, ipv4, mid, enableMark, enableBlock)
+	if err := res.errFor(enableMark, enableBlock); err != nil {
 		return err
-	}
-	v4Bin := resolveIptablesRestoreBin("iptables-restore")
-	if _, _, anyOK, rErr := pipeRestoreTablesIsolated(v4Bin, v4Payload); !anyOK {
-		v4Drop, v6Drop, bErr := buildDeviceFirewallRestorePayloads(hncDir, iface, mac, ipv4, mid, enableMark, enableBlock, true)
-		if bErr != nil {
-			return rErr
-		}
-		if _, _, dropOK, _ := pipeRestoreTablesIsolated(v4Bin, v4Drop); !dropOK {
-			return rErr
-		}
-		v6Payload = v6Drop
-	}
-	if v6Bin := resolveIptablesRestoreBin("ip6tables-restore"); v6Bin != "" {
-		if _, _, v6OK, _ := pipeRestoreTablesIsolated(v6Bin, v6Payload); !v6OK {
-			if _, v6Drop, bErr := buildDeviceFirewallRestorePayloads(hncDir, iface, mac, ipv4, mid, enableMark, enableBlock, true); bErr == nil {
-				_, _, _, _ = pipeRestoreTablesIsolated(v6Bin, v6Drop)
-			}
-		}
 	}
 	dpStats.iptAtomicCommits.Add(1)
 	return nil
 }
 
-// tryNativeRuleSet 尝试通过 Go 原生 RTNetlink + 双栈 iptables-restore --noflush 执行单设备调速。
-//   - 若热点未开启或设备当前离线, 原子持久化限速预设(limit_pending_sync=true)并返回 ("limit preset saved", true), 待上线后自动补挂;
-//   - 在线执行中任何内核步骤失败均严格回滚 rulesStore 至调用前快照再返回 ("", false), 杜绝脏基线残留。
-func tryNativeRuleSet(hncDir, mac, dnMbps, upMbps string) (string, bool) {
-	if !useNativeDataplane(hncDir) {
-		return "", false
-	}
-	mac = strings.ToLower(strings.TrimSpace(mac))
-	if !macRE.MatchString(mac) {
-		return "", false
-	}
-	dnBps, err1 := mbpsStrToBytesPerSec(dnMbps)
-	upBps, err2 := mbpsStrToBytesPerSec(upMbps)
-	if err1 != nil || err2 != nil || (dnBps == 0 && upBps == 0) {
-		return "", false
-	}
+// 原生限速路径返回给 actionRuleSet 的 detail 文案(旧客户端按文案展示, 保持不变)。
+const (
+	nativeLimitPresetDetail  = "limit preset saved"
+	nativeLimitAppliedDetail = "limit applied"
+)
 
-	iface := readHotspotIfaceName(hncDir)
-	liveIP, devOnline := isDeviceCurrentlyOnlineForLimit(hncDir, iface, mac)
-	if iface == "" || !devOnline {
-		unlockPreset, pErr := acquireNativeDataplaneLock(hncDir, "preset_limit")
-		if pErr != nil {
-			return "", false
-		}
-		defer unlockPreset()
-		mid, uErr := rulesStore.UpdateDeviceLimit(hncDir, mac, "", dnMbps, upMbps, true)
-		if uErr != nil || mid < 1 || mid > 99 {
-			return "", false
-		}
-		_ = rulesStore.SetDeviceField(hncDir, mac, "limit_pending_sync", true)
-		return "limit preset saved", true
-	}
-
-	if !nlEnsureFWBaseHooksFn() {
-		return "", false
-	}
-	ifidx, err := nlResolveIfaceIndexFn(iface)
-	if err != nil || ifidx <= 0 {
-		return "", false
-	}
-
-	unlock, lockErr := acquireNativeDataplaneLock(hncDir, "set_limit")
-	if lockErr != nil {
-		return "", false
-	}
-	locked := true
-	defer func() {
-		if locked {
-			unlock()
-		}
-	}()
-
-	ifbIdx := 0
-	usePoliceUplink := false
-	if upBps > 0 {
-		idx, uErr := nlResolveIfaceIndexFn("ifb0")
-		if uErr == nil && idx > 0 {
-			// 确认 ifb0 根树与重定向已由首次建链就绪, 否则交由脚本完成首次 clsact+mirred 挂载
-			upClasses, dErr := nlDumpClassesForRuleFn(idx)
-			if dErr != nil || len(upClasses) == 0 {
-				return "", false
-			}
-			ifbIdx = idx
-		} else {
-			// 若设备支持 IFB (或能力尚未探明) 但 ifb0 尚未建好, 交由脚本完成首次 ifb0 创建与重定向挂载, 避免过早退化到 ingress police
-			ifbSup, ifbKnown := readCapabilityBool(hncDir, "ifb_supported")
-			if !ifbKnown || ifbSup {
-				return "", false
-			}
-			if polSup, polKnown := readCapabilityBool(hncDir, "uplink_police_supported"); polKnown && polSup {
-				usePoliceUplink = true
-			} else {
-				return "", false
-			}
-		}
-	}
-
-	prevDM, prevExisted, _ := rulesStore.GetDeviceMap(hncDir, mac)
-	rollback := func(fwTouched bool) {
-		restoreDeviceMapSnapshot(hncDir, mac, prevDM, prevExisted)
-		if fwTouched {
-			rMid, rKeep := deviceActiveMarkInStore(hncDir, mac)
-			rBlocked := rulesStore.IsBlacklisted(hncDir, mac)
-			rIP := liveIP
-			if rIP == "" {
-				rIP = strings.TrimSpace(anyToRuleString(prevDM["ip"]))
-			}
-			rIP = filterActiveSubnetIPv4(iface, rIP)
-			_ = nlPipeFirewallOnlyFn(hncDir, iface, mac, rIP, rMid, rKeep, rBlocked)
-		}
-	}
-
-	ip := liveIP
-	if ip == "" {
-		ip = lookupCurrentDeviceIP(hncDir, mac)
-	}
-	mid, err := rulesStore.UpdateDeviceLimit(hncDir, mac, ip, dnMbps, upMbps, true)
-	if err != nil || mid < 1 || mid > 99 {
-		rollback(false)
-		return "", false
-	}
-	deleteDeviceRuleField(hncDir, mac, "limit_pending_sync")
-
-	if ip == "" {
-		ip, _ = rulesStore.GetDeviceField(hncDir, mac, "ip")
-	}
-	ip = filterActiveSubnetIPv4(iface, ip)
-	minor, err := htbClassMinorForMid(mid)
-	if err != nil {
-		rollback(false)
-		return "", false
-	}
-	markVal, markMask := readDeviceMarkSpec(hncDir, mid)
-	alreadyBlocked := rulesStore.IsBlacklisted(hncDir, mac)
-
-	if err := nlPipeFirewallOnlyFn(hncDir, iface, mac, ip, mid, true, alreadyBlocked); err != nil {
-		rollback(false)
-		return "", false
-	}
-	if validStrictIPv4(ip) {
-		ensureNativeIPv4StatsRule(resolveIptablesRestoreBin("iptables"), ip)
-	}
-
-	curDM, _, _ := rulesStore.GetDeviceMap(hncDir, mac)
-	if dnBps > 0 {
-		if err := nlUpsertDevHTBFn(hncDir, ifidx, minor, dnBps, dnBps, 0, 0, 0, markVal, markMask, ip, false); err != nil {
-			rollback(true)
-			return "", false
-		}
-		nlRefreshAppLimitDefaultClassIfPresent(hncDir, iface, mac, ifidx, minor, mid, dnBps, curDM)
-	} else {
-		if deviceHasSecondaryQdiscOwner(hncDir, iface, mac, mid, curDM) {
-			// 存在 delay / sqm / app_qos / app_limits 二级子树持有者:
-			// 保留 HNC_MARK 与根 fw/u32 过滤器, 仅将 1:<cid> 自身及 1:9eXX 恢复为默认 1000mbit!
-			if err := nlUpsertDevHTBFn(
-				hncDir, ifidx, minor,
-				DefaultHTBRootRateBps, DefaultHTBRootRateBps,
-				DefaultHTBRootBurstB, DefaultHTBRootBurstB, DefaultHTBRootQuantumB,
-				markVal, markMask, ip, false,
-			); err != nil {
-				rollback(true)
-				return "", false
-			}
-			nlRefreshAppLimitDefaultClassIfPresent(hncDir, iface, mac, ifidx, minor, mid, DefaultHTBRootRateBps, curDM)
-		} else {
-			_ = nlDeleteDevHTBFn(ifidx, minor, markVal, markMask)
-		}
-	}
-
-	if upBps > 0 && ifbIdx > 0 {
-		if err := nlUpsertDevHTBFn(hncDir, ifbIdx, minor, upBps, upBps, 0, 0, 0, markVal, markMask, ip, true); err != nil {
-			rollback(true)
-			return "", false
-		}
-	} else if upBps > 0 && usePoliceUplink {
-		if applyNativeIngressPolice(hncDir, iface, mid, mac, ip, upBps, markVal, markMask) != nil {
-			rollback(true)
-			return "", false
-		}
-	} else if upBps == 0 {
-		if idx, uErr := nlResolveIfaceIndexFn("ifb0"); uErr == nil && idx > 0 {
-			if deviceHasDelayOwner(curDM) {
-				_ = nlUpsertDevHTBFn(
-					hncDir, idx, minor,
-					DefaultHTBRootRateBps, DefaultHTBRootRateBps,
-					DefaultHTBRootBurstB, DefaultHTBRootBurstB, DefaultHTBRootQuantumB,
-					markVal, markMask, ip, true,
-				)
-			} else {
-				_ = nlDeleteDevHTBFn(idx, minor, markVal, markMask)
-			}
-		} else if polSup, polKnown := readCapabilityBool(hncDir, "uplink_police_supported"); polKnown && polSup {
-			clearNativeIngressPolice(iface, mid)
-		}
-	}
-
-	locked = false
-	unlock()
-
-	syncNativeDataplaneSideEffects(hncDir, mac)
-	notifyOffloadLimit(hncDir, mac, true)
-	return "limit applied", true
-}
-
-// tryNativeRuleClear 尝试通过 Go 原生快速通道清除单设备限速(保留黑名单或独立延迟/SQM/QoS/app_limits 状态)。
-func tryNativeRuleClear(hncDir, mac string) bool {
-	if !useNativeDataplane(hncDir) {
-		return false
-	}
-	mac = strings.ToLower(strings.TrimSpace(mac))
-	if !macRE.MatchString(mac) {
-		return false
-	}
-	iface := readHotspotIfaceName(hncDir)
-	if iface == "" {
-		unlockOff, lErr := acquireNativeDataplaneLock(hncDir, "clear_limit_offline")
-		if lErr != nil {
-			return false
-		}
-		defer unlockOff()
-		if _, err := rulesStore.UpdateDeviceLimit(hncDir, mac, "", "0", "0", false); err != nil {
-			return false
-		}
-		deleteDeviceRuleField(hncDir, mac, "limit_pending_sync")
-		markAppLimitsDirtyIfNeeded(hncDir)
-		return true
-	}
-	if !nlEnsureFWBaseHooksFn() {
-		return false
-	}
-	ifidx, err := nlResolveIfaceIndexFn(iface)
-	if err != nil || ifidx <= 0 {
-		return false
-	}
-
-	unlock, lockErr := acquireNativeDataplaneLock(hncDir, "clear_limit")
-	if lockErr != nil {
-		return false
-	}
-	locked := true
-	defer func() {
-		if locked {
-			unlock()
-		}
-	}()
-
-	prevDM, prevExisted, _ := rulesStore.GetDeviceMap(hncDir, mac)
-	mid := anyToRuleInt(prevDM["mark_id"])
-	ip := lookupCurrentDeviceIP(hncDir, mac)
-	if ip == "" {
-		ip = strings.TrimSpace(anyToRuleString(prevDM["ip"]))
-	}
-	ip = filterActiveSubnetIPv4(iface, ip)
-
-	if _, err := rulesStore.UpdateDeviceLimit(hncDir, mac, ip, "0", "0", false); err != nil {
-		return false
-	}
-	deleteDeviceRuleField(hncDir, mac, "limit_pending_sync")
-
-	curDM, _, _ := rulesStore.GetDeviceMap(hncDir, mac)
-	keepSecondary := deviceHasSecondaryQdiscOwner(hncDir, iface, mac, mid, curDM)
-	alreadyBlocked := rulesStore.IsBlacklisted(hncDir, mac)
-
-	rollback := func(fwTouched bool) {
-		restoreDeviceMapSnapshot(hncDir, mac, prevDM, prevExisted)
-		if fwTouched {
-			rMid, rKeep := deviceActiveMarkInStore(hncDir, mac)
-			rBlocked := rulesStore.IsBlacklisted(hncDir, mac)
-			_ = nlPipeFirewallOnlyFn(hncDir, iface, mac, ip, rMid, rKeep, rBlocked)
-		}
-	}
-
-	if err := nlPipeFirewallOnlyFn(hncDir, iface, mac, ip, mid, keepSecondary && mid >= 1 && mid <= 99, alreadyBlocked); err != nil {
-		rollback(false)
-		return false
-	}
-
-	if mid >= 1 && mid <= 99 {
-		if minor, mErr := htbClassMinorForMid(mid); mErr == nil {
-			markVal, markMask := readDeviceMarkSpec(hncDir, mid)
-			if keepSecondary {
-				// 保留根 fw/u32 过滤器与二级子树, 将 1:<cid> 自身及已存在的 1:9eXX 同步恢复为默认 1000mbit(禁发 RTM_DELTCLASS)
-				if err := nlUpsertDevHTBFn(
-					hncDir, ifidx, minor,
-					DefaultHTBRootRateBps, DefaultHTBRootRateBps,
-					DefaultHTBRootBurstB, DefaultHTBRootBurstB, DefaultHTBRootQuantumB,
-					markVal, markMask, ip, false,
-				); err != nil {
-					rollback(true)
-					return false
-				}
-				nlRefreshAppLimitDefaultClassIfPresent(hncDir, iface, mac, ifidx, minor, mid, DefaultHTBRootRateBps, curDM)
-				if ifbIdx, uErr := nlResolveIfaceIndexFn("ifb0"); uErr == nil && ifbIdx > 0 {
-					if deviceHasDelayOwner(curDM) {
-						_ = nlUpsertDevHTBFn(
-							hncDir, ifbIdx, minor,
-							DefaultHTBRootRateBps, DefaultHTBRootRateBps,
-							DefaultHTBRootBurstB, DefaultHTBRootBurstB, DefaultHTBRootQuantumB,
-							markVal, markMask, ip, true,
-						)
-					} else {
-						_ = nlDeleteDevHTBFn(ifbIdx, minor, markVal, markMask)
-					}
-				} else {
-					clearNativeIngressPolice(iface, mid)
-				}
-			} else {
-				if err := nlDeleteDevHTBFn(ifidx, minor, markVal, markMask); err != nil {
-					rollback(true)
-					return false
-				}
-				if ifbIdx, uErr := nlResolveIfaceIndexFn("ifb0"); uErr == nil && ifbIdx > 0 {
-					_ = nlDeleteDevHTBFn(ifbIdx, minor, markVal, markMask)
-				} else {
-					clearNativeIngressPolice(iface, mid)
-				}
-			}
-		}
-	}
-
-	locked = false
-	unlock()
-
-	syncNativeDataplaneSideEffects(hncDir, mac)
-	if !keepSecondary && !alreadyBlocked {
-		notifyOffloadLimit(hncDir, mac, false)
-	}
-	return true
-}
-
-// tryNativeBlacklistSet 尝试通过双栈 iptables-restore --noflush 原子增删黑名单(完整保留设备限速打标),
-// 并在释放数据面锁后立即联动踢除硬件加速快路径与同步 eBPF clsact 黑名单映射。
+// tryNativeBlacklistSet 旧签名: 只看「本次操作所需步骤是否全部生效」。
 func tryNativeBlacklistSet(hncDir, mac string, blocked bool) bool {
+	return tryNativeBlacklistSetEx(hncDir, mac, blocked).OK
+}
+
+// tryNativeBlacklistSetEx 尝试通过双栈 iptables-restore --noflush 原子增删黑名单(完整保留设备限速打标),
+// 并在释放数据面锁后立即联动踢除硬件加速快路径与同步 eBPF clsact 黑名单映射。
+//
+// HNC-01: 拉黑/解封必须看 filter(mangle 只在设备仍需打标时才是必需步骤):
+//   - 必需步骤全部生效 → OK;
+//   - 部分生效(例如 v4 已阻断、v6 提交失败)→ 保留成功侧的内核保护与持久化状态,
+//     报告未完成方向并安排有界补偿(不是静默成功);
+//   - 一个必需步骤都没生效 → 回滚持久化状态, 交给调用方回退 Shell。
+func tryNativeBlacklistSetEx(hncDir, mac string, blocked bool) blNativeResult {
+	cancelFirewallCompensation(hncDir, mac)
 	if !useNativeDataplane(hncDir) || !nlEnsureFWBaseHooksFn() {
-		return false
+		return blNativeResult{}
 	}
 	mac = strings.ToLower(strings.TrimSpace(mac))
 	if !macRE.MatchString(mac) {
-		return false
+		return blNativeResult{}
 	}
 	unlock, lockErr := acquireNativeDataplaneLock(hncDir, "blacklist_set")
 	if lockErr != nil {
-		return false
+		return blNativeResult{}
 	}
 	locked := true
 	defer func() {
@@ -3539,11 +3436,12 @@ func tryNativeBlacklistSet(hncDir, mac string, blocked bool) bool {
 		}
 	}()
 
+	cancelFirewallCompensation(hncDir, mac) // 等待锁期间可能又有操作入队
 	wasBlocked := rulesStore.IsBlacklisted(hncDir, mac)
 	prevBlockedIP, _ := rulesStore.GetDeviceField(hncDir, mac, "blocked_ip")
 
 	if err := rulesStore.SetBlacklist(hncDir, mac, blocked); err != nil {
-		return false
+		return blNativeResult{}
 	}
 	mid, keepMark := deviceActiveMarkInStore(hncDir, mac)
 	ip := lookupCurrentDeviceIP(hncDir, mac)
@@ -3553,14 +3451,24 @@ func tryNativeBlacklistSet(hncDir, mac string, blocked bool) bool {
 	if blocked && validStrictIPv4(ip) {
 		_ = rulesStore.SetDeviceField(hncDir, mac, "blocked_ip", ip)
 	}
-	if err := nlPipeFirewallOnlyFn(hncDir, readHotspotIfaceName(hncDir), mac, ip, mid, keepMark, blocked); err != nil {
-		_ = rulesStore.SetBlacklist(hncDir, mac, wasBlocked)
-		if prevBlockedIP != "" {
-			_ = rulesStore.SetDeviceField(hncDir, mac, "blocked_ip", prevBlockedIP)
-		} else if blocked {
-			_ = rulesStore.SetDeviceField(hncDir, mac, "blocked_ip", "")
+
+	res := commitDeviceFirewall(hncDir, readHotspotIfaceName(hncDir), mac, ip, mid, keepMark, blocked)
+	// blocked 描述目标，拉黑和解封都必须成功提交 filter。
+	missing := res.missingRequired(keepMark, true)
+	if len(missing) > 0 {
+		if !res.anyRequiredApplied(keepMark, true) {
+			// 必需步骤一个都没生效 → 回滚持久化状态(与旧行为一致), 由调用方回退 Shell
+			_ = rulesStore.SetBlacklist(hncDir, mac, wasBlocked)
+			if prevBlockedIP != "" {
+				_ = rulesStore.SetDeviceField(hncDir, mac, "blocked_ip", prevBlockedIP)
+			} else if blocked {
+				_ = rulesStore.SetDeviceField(hncDir, mac, "blocked_ip", "")
+			}
+			return blNativeResult{Commit: res, Missing: missing, RolledBack: true}
 		}
-		return false
+		// 部分生效: 保留成功侧的内核保护与持久化状态, 报告未完成方向; 持锁登记任务，补偿执行前会重新拿锁。
+		scheduleFirewallCompensation(hncDir, mac, blocked)
+		return blNativeResult{Commit: res, Missing: missing, Partial: true}
 	}
 	if !blocked {
 		_ = rulesStore.SetDeviceField(hncDir, mac, "blocked_ip", "")
@@ -3578,7 +3486,157 @@ func tryNativeBlacklistSet(hncDir, mac string, blocked bool) bool {
 	}
 	syncNativeDataplaneSideEffects(hncDir, mac)
 	triggerOffloadGuardApplyAsync(hncDir)
-	return true
+	return blNativeResult{OK: true, Commit: res}
+}
+
+// ── HNC-01: 有界补偿 + 读回核验 ───────────────────────────────────────────
+
+const (
+	fwCompensateMaxAttempts = 3
+	fwCompensateBaseBackoff = 2 * time.Second
+)
+
+var (
+	fwCompensatePending sync.Map // fwDeviceKey → 当前任务的唯一取消通道
+	fwCompensateActive  atomic.Int32
+	// fwCompensateDelayFn 退避时间(单测可改成 0, 避免等待)。
+	fwCompensateDelayFn = func(attempt int) time.Duration {
+		return time.Duration(attempt) * fwCompensateBaseBackoff
+	}
+)
+
+type fwDeviceKey struct{ dir, mac string }
+
+func firewallDeviceKey(dir, mac string) fwDeviceKey {
+	return fwDeviceKey{filepath.Clean(dir), strings.ToLower(strings.TrimSpace(mac))}
+}
+
+func cancelFirewallCompensation(dir, mac string) {
+	if old, ok := fwCompensatePending.LoadAndDelete(firewallDeviceKey(dir, mac)); ok {
+		close(old.(chan struct{}))
+	}
+}
+
+// 读取真实文件，避免缺失或损坏的规则被默认空列表解释成解封。
+func storedBlacklistIntent(dir, mac string) (bool, error) {
+	b, err := os.ReadFile(rulesFilePath(dir))
+	if err != nil {
+		return false, err
+	}
+	var rules struct {
+		Blacklist []string `json:"blacklist"`
+	}
+	if err = json.Unmarshal(b, &rules); err != nil {
+		return false, err
+	}
+	if rules.Blacklist == nil {
+		return false, errors.New("missing blacklist")
+	}
+	for _, item := range rules.Blacklist {
+		if strings.EqualFold(strings.TrimSpace(item), mac) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// 登记与前台提交共用数据面锁。同一实例、同一 MAC 的正反操作共用一个任务槽。
+// 每次登记都生成新通道作为版本，旧任务退出时只能删除自己的版本。
+func scheduleFirewallCompensation(dir, mac string, blocked bool) {
+	key := firewallDeviceKey(dir, mac)
+	cancel := make(chan struct{})
+	if old, ok := fwCompensatePending.Swap(key, cancel); ok {
+		close(old.(chan struct{}))
+	}
+	delay := fwCompensateDelayFn
+	fwCompensateActive.Add(1)
+	go func() {
+		defer fwCompensateActive.Add(-1)
+		defer fwCompensatePending.CompareAndDelete(key, cancel)
+		for n := 1; n <= fwCompensateMaxAttempts; n++ {
+			timer := time.NewTimer(delay(n))
+			select {
+			case <-cancel:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			if !useNativeDataplane(dir) {
+				return
+			}
+			unlock, err := acquireNativeDataplaneLock(dir, "fw_compensate")
+			if err != nil {
+				continue
+			}
+			current, _ := fwCompensatePending.Load(key)
+			if current != cancel {
+				unlock()
+				return
+			}
+			want, err := storedBlacklistIntent(dir, mac)
+			if err != nil {
+				unlock()
+				log.Printf("firewall compensation: read intent: %v", err)
+				continue
+			}
+			if want != blocked {
+				unlock()
+				return
+			}
+			mid, keepMark := deviceActiveMarkInStore(dir, mac)
+			ip := lookupCurrentDeviceIP(dir, mac)
+			if ip == "" {
+				ip, _ = rulesStore.GetDeviceField(dir, mac, "ip")
+			}
+			res := commitDeviceFirewall(dir, readHotspotIfaceName(dir), mac, ip, mid, keepMark, want)
+			missing := res.missingRequired(keepMark, true)
+			if len(missing) == 0 && !want {
+				_ = rulesStore.SetDeviceField(dir, mac, "blocked_ip", "")
+			}
+			unlock()
+			if len(missing) == 0 {
+				syncNativeDataplaneSideEffects(dir, mac)
+				triggerOffloadGuardApplyAsync(dir)
+				return
+			}
+			log.Printf("firewall compensation: %s attempt %d missing %v", mac, n, missing)
+		}
+	}()
+}
+
+// waitFirewallCompensationIdle 单测用: 等补偿 goroutine 收尾。
+func waitFirewallCompensationIdle() {
+	for i := 0; i < 300 && fwCompensateActive.Load() > 0; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// fwV6Needed 当前环境是否需要保护 v6 侧(协议栈确认启用, 且热点接口确实有 IPv6 地址或无法确认)。
+func fwV6Needed(hncDir string) (bool, string) {
+	if ipv6StackStateFn() == fwStackDisabled {
+		return false, "ipv6 stack disabled"
+	}
+	if has, known := ifaceHasIPv6AddrFn(readHotspotIfaceName(hncDir)); known && !has {
+		return false, "hotspot iface has no IPv6 address"
+	}
+	return true, ""
+}
+
+// readbackDeviceBlockVerdict 读回内核 filter 表, 逐协议栈判断该 MAC 是否被有效全量阻断。
+// 读不到(二进制缺失 / 读取失败)→ known=false, 结论是 unknown, 不能当成「正常」。
+func readbackDeviceBlockVerdict(mac string) (v4, v6 fwBlockVerdict, v4Known, v6Known bool) {
+	mac = strings.ToLower(strings.TrimSpace(mac))
+	if bin := nlResolveRestoreBinFn("iptables"); bin != "" {
+		if out, err := runIptWithWaitFallback(bin, "-t", "filter", "-S"); err == nil {
+			v4, v4Known = parseFWBlockVerdict(out, mac), true
+		}
+	}
+	if bin := nlResolveRestoreBinFn("ip6tables"); bin != "" {
+		if out, err := runIptWithWaitFallback(bin, "-t", "filter", "-S"); err == nil {
+			v6, v6Known = parseFWBlockVerdict(out, mac), true
+		}
+	}
+	return
 }
 
 // ── HNC v6.0.0 · Vector (T2): 原生特快护航 (1:8010) / 更新细流 (1:9990) 报文构造器 ──
@@ -4948,7 +5006,10 @@ func applyNativeIngressPolice(hncDir, iface string, mid int, mac, ip string, upB
 	return nil
 }
 
-func clearNativeIngressPoliceWithHook(tcBin, iface string, cid int, hookArgs []string) {
+// clearNativeIngressPoliceWithHook 清除 ingress police 过滤器。
+// HNC-08: 区分「已不存在」与「真实失败」—— 只是本来就不存在时不算失败。
+func clearNativeIngressPoliceWithHook(tcBin, iface string, cid int, hookArgs []string) error {
+	var realErrs []string
 	delAllForHook := func(hk []string) (anyOK bool) {
 		for _, base := range []int{int(nativeIngressPolicePrioBase), int(legacyNativeIngressPolicePrioBase)} {
 			for _, item := range []struct {
@@ -4966,8 +5027,10 @@ func clearNativeIngressPoliceWithHook(tcBin, iface string, cid int, hookArgs []s
 				args = append(args, "filter", "del", "dev", iface)
 				args = append(args, hk...)
 				args = append(args, "protocol", item.proto, "prio", strconv.Itoa(item.prio))
-				if runNativeTC(tcBin, args...) == nil {
+				if err := runNativeTC(tcBin, args...); err == nil {
 					anyOK = true
+				} else if !nativeTCAbsentErr(err) {
+					realErrs = append(realErrs, fmt.Sprintf("tc filter del %s prio %d: %v", item.proto, item.prio, err))
 				}
 			}
 		}
@@ -4977,17 +5040,22 @@ func clearNativeIngressPoliceWithHook(tcBin, iface string, cid int, hookArgs []s
 		delAllForHook([]string{"parent", "ffff:fff2"})
 		delAllForHook([]string{"parent", "ffff:"})
 	}
+	if len(realErrs) > 0 {
+		return errors.New(strings.Join(realErrs, "; "))
+	}
+	return nil
 }
 
-func clearNativeIngressPolice(iface string, mid int) {
+// clearNativeIngressPolice 清除指定 mid 的 ingress police; 没有可清的东西不算失败。
+func clearNativeIngressPolice(iface string, mid int) error {
 	tcBin := nativeResolveSystemBinFn("tc")
 	cidStr := classIDStringForMid(mid)
 	cid, err := strconv.Atoi(cidStr)
 	if tcBin == "" || iface == "" || err != nil || cid <= 0 {
-		return
+		return nil
 	}
 	hookArgs, _ := nativeIngressFilterHookArgs(tcBin, iface)
-	clearNativeIngressPoliceWithHook(tcBin, iface, cid, hookArgs)
+	return clearNativeIngressPoliceWithHook(tcBin, iface, cid, hookArgs)
 }
 
 func init() {

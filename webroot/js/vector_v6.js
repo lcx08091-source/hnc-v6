@@ -1873,9 +1873,13 @@ function v6DevicesStripHtml() {
 
   var parts = [];
   var dotCls = 'ok';
-  if (S.coreHealthy === false) {
+  var hv = v6BulkheadHumanHtml(true);
+  if (hv.overall.state === 'bad') {
     parts.push('部分后台组件降级运行');
     dotCls = 'bad';
+  } else if (!hv.overall.ok) {
+    parts.push(hv.overall.text);
+    dotCls = 'warn';
   } else if (V6.thermo.enabled && !sensorUnreadable && V6.thermo.stage >= 2) {
     parts.push('机身偏热已启动降温保护' + (tempTxt ? '（' + tempTxt + '）' : ''));
     dotCls = 'bad';
@@ -2036,7 +2040,8 @@ function v6HeroHeadlineInfo() {
   var unreadLg = v6UnreadLeakHits();
   var effTemp = v6EffectiveTempC(V6.thermo);
 
-  if (S.coreHealthy === false) {
+  var hv = v6BulkheadHumanHtml(true);
+  if (hv.overall.state === 'bad') {
     return { dot: 'bad', title: '部分底层服务异常，已自动隔离降级', sub: '基础联网不受影响，点击右侧状态按钮可查看具体模块' };
   }
   if (V6.thermo.enabled && !v6IsThermoSensorUnreadable(V6.thermo) && V6.thermo.stage >= 2) {
@@ -2089,7 +2094,11 @@ function v6HeroHeadlineInfo() {
   return { dot: 'ok', title: '热点网络通畅 · 正在守护 ' + onlineCnt + ' 台设备', sub: '有人打游戏、开视频会议或遇到大更新时将自动介入保护网速' };
 }
 
-function v6BulkheadHumanHtml() {
+// HNC-05: 四舱壁健康判定 —— 首页与详情共用同一份判定。
+//   传 true 返回结构化总判定 { overall, items, fresh, ageMs, ttlMs }; 不传返回 HTML。
+//   只有「明确存在 + 新鲜」的观测才能显示正常; 真实异常无论是否新鲜都必须显示;
+//   未知 / 未接入 / 过期一律不得给出绿色正常提示。
+function v6BulkheadHumanHtml(wantVerdict) {
   var dpTierTxt = v6DataplaneTierZh(V6.express && V6.express.tier);
   var map = [
     ['dataplane', '流量限速引擎' + (dpTierTxt ? '（' + dpTierTxt + '）' : '')],
@@ -2098,14 +2107,66 @@ function v6BulkheadHumanHtml() {
     ['storage', '规则配置存储']
   ];
   var bh = (S.bulkheads && typeof S.bulkheads === 'object') ? S.bulkheads : null;
-  var pills = map.map(function (it) {
+  var snap = (S.coreSnap && typeof S.coreSnap === 'object') ? S.coreSnap : null;
+  var nowMs = (typeof Date !== 'undefined' && Date.now) ? Date.now() : 0;
+  var ageMs = (snap && snap.observedAt) ? (nowMs - snap.observedAt) : -1;
+  var ttlMs = (snap && snap.ttlMs > 0) ? snap.ttlMs : 60000;
+  var fresh = !!(snap && !S.coreSyncErr && ageMs >= 0 && ageMs <= ttlMs);
+  var unsupported = S.vectorSyncState === 'unsupported';
+  var items = map.map(function (it) {
     var st = bh ? bh[it[0]] : null;
-    var ok = !st || (st.healthy !== false && st.circuit_state !== 'open');
-    return '<span class="v6-mono-badge ' + (ok ? 'b-ok' : 'b-bad') + '"><span class="v6-dot ' + (ok ? 'ok' : 'bad') + '"></span>' + escapeHtml(it[1]) + '：' + (ok ? '正常' : '降级') + '</span>';
+    var lanes = S.workLanes || {};
+    // 存储队列不承接写盘。仅在有真实写入结果时用 rules_store 替代队列状态。
+    var writer = lanes.rules_store;
+    var label = it[1];
+    if (it[0] === 'storage' && st && st.wired === false && writer && writer.enabled && writer.last_result) {
+      label += '（最近写入）';
+      st = { healthy: writer.last_result === 'ok' };
+    }
+    if (it[0] === 'dataplane' && st && [lanes.dataplane_actor, lanes.dataplane_side_effects].some(function (lane) {
+      return lane && lane.enabled && lane.last_result === 'failed';
+    })) st = Object.assign({}, st, { healthy: false });
+    var state, text, cls, dot;
+    if (unsupported) {
+      state = 'not_integrated'; text = '未接入'; cls = 'b-gray'; dot = 'idle';
+    } else if (!st || typeof st !== 'object') {
+      state = 'unknown'; text = bh ? '未上报' : '待检测'; cls = 'b-gray'; dot = 'idle';
+    } else if (st.wired === false || st.enabled === false) {
+      state = 'not_integrated'; text = '未接入'; cls = 'b-gray'; dot = 'idle';
+    } else if (st.healthy === false || st.circuit_state === 'open') {
+      state = 'bad'; text = (st.circuit_state === 'open' ? '熔断降级' : '降级'); cls = 'b-bad'; dot = 'bad';
+    } else if (st.healthy !== true) {
+      state = 'unknown'; text = '未上报'; cls = 'b-gray'; dot = 'idle';
+    } else if (!fresh) {
+      state = 'stale'; text = snap ? '数据过期' : '待确认'; cls = 'b-warn'; dot = 'warn';
+    } else {
+      state = 'ok'; text = '正常'; cls = 'b-ok'; dot = 'ok';
+    }
+    return { key: it[0], label: label, state: state, text: text, cls: cls, dot: dot };
+  });
+  var badCnt = 0, okCnt = 0;
+  items.forEach(function (x) { if (x.state === 'bad') badCnt++; else if (x.state === 'ok') okCnt++; });
+  var overall;
+  if (badCnt > 0 || (!unsupported && S.coreHealthy === false)) {
+    overall = { state: 'bad', ok: false, text: '查看异常' };
+  } else if (okCnt === items.length) {
+    overall = { state: 'ok', ok: true, text: '系统正常' };
+  } else if (unsupported) {
+    overall = { state: 'not_integrated', ok: false, text: '健康数据未接入' };
+  } else if (!snap) {
+    overall = { state: 'unknown', ok: false, text: '健康数据待检测' };
+  } else if (!fresh) {
+    overall = { state: 'stale', ok: false, text: '健康数据已过期' };
+  } else {
+    overall = { state: 'partial', ok: false, text: '部分组件未上报' };
+  }
+  if (wantVerdict === true) return { overall: overall, items: items, fresh: fresh, ageMs: ageMs, ttlMs: ttlMs };
+  var pills = items.map(function (it) {
+    return '<span class="v6-mono-badge ' + it.cls + '"><span class="v6-dot ' + it.dot + '"></span>' + escapeHtml(it.label) + '：' + escapeHtml(it.text) + '</span>';
   }).join('');
   var upMin = S.coreUptimeSec > 0 ? Math.max(1, Math.floor(S.coreUptimeSec / 60)) : 0;
   return '<div style="display:flex;flex-wrap:wrap;gap:6px">' + pills + '</div>' +
-    (upMin > 0 ? '<span class="note" style="margin:0">已稳定运行 ' + upMin + ' 分钟</span>' : '');
+    (upMin > 0 ? '<span class="note" style="margin:0">进程已运行 ' + upMin + ' 分钟（仅运行时长，不代表健康）</span>' : '');
 }
 
 function v6RenderArbiterBarHtml() {
@@ -2132,7 +2193,8 @@ function v6RenderArbiterBarHtml() {
 
 function v6RenderHeroCardHtml() {
   var hl = v6HeroHeadlineInfo();
-  var allOk = S.coreHealthy !== false;
+  var hv = v6BulkheadHumanHtml(true);
+  var allOk = hv.overall.ok;
   var showHealth = V6.healthOpen || !allOk;
   var hsActive = v6IsHotspotActive();
   var onlineCnt = v6OnlineClientCount();
@@ -2171,8 +2233,8 @@ function v6RenderHeroCardHtml() {
         '<div class="v6-hero-sub">' + escapeHtml(hl.sub) + '</div>' +
       '</div>' +
       '<button type="button" class="v6-health-pill press" data-v6-act="toggle-health">' +
-        '<span class="v6-dot ' + (allOk ? 'ok' : 'bad') + '"></span>' +
-        '<span>' + (allOk ? '系统正常' : '查看异常') + '</span>' +
+        '<span class="v6-dot ' + (allOk ? 'ok' : (hv.overall.state === 'bad' ? 'bad' : 'warn')) + '"></span>' +
+        '<span>' + escapeHtml(allOk ? '系统正常' : hv.overall.text) + '</span>' +
       '</button>' +
     '</div>' +
     '<div class="v6-health-drawer" id="v6-health-drawer"' + (showHealth ? '' : ' hidden') + '>' + v6BulkheadHumanHtml() + '</div>' +

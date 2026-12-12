@@ -53,20 +53,7 @@ var (
 // coreBootEpoch 进程启动单调时钟锚点: time.Since(coreBootEpoch) 纯走单调时钟, 免受 NTP 墙钟跳变干扰。
 var coreBootEpoch = time.Now()
 
-// monoNowFn 供单测注入可控单调时钟(生产环境恒为 monoSinceBootNs)。
-var monoNowFn = monoSinceBootNs
-
-func monoSinceBootNs() int64 {
-	d := time.Since(coreBootEpoch)
-	if d < 0 {
-		return 0
-	}
-	return int64(d)
-}
-
-func monoNowNs() int64 {
-	return monoNowFn()
-}
+func monoNowNs() int64 { return max(0, int64(time.Since(coreBootEpoch))) }
 
 func coreUptimeSeconds() int64 {
 	ns := monoNowNs()
@@ -315,6 +302,7 @@ type Bulkhead struct {
 	queue            chan *bulkheadTask
 	runawaySem       chan struct{}
 	stopCh           chan struct{}
+	nowNs            func() int64
 	actorOnce        sync.Once
 	stopOnce         sync.Once
 	defaultTimeout   time.Duration
@@ -327,6 +315,11 @@ type Bulkhead struct {
 }
 
 func NewBulkhead(cfg BulkheadConfig) *Bulkhead {
+	return newBulkheadWithClock(cfg, monoNowNs)
+}
+
+// 时钟在启动 actor 前绑定到单个实例，测试替身不影响其他后台任务。
+func newBulkheadWithClock(cfg BulkheadConfig, nowNs func() int64) *Bulkhead {
 	if cfg.QueueSize <= 0 {
 		cfg.QueueSize = 32
 	}
@@ -343,6 +336,7 @@ func NewBulkhead(cfg BulkheadConfig) *Bulkhead {
 		cfg.MaxStaleAge = bulkheadHealthyMaxAge
 	}
 	b := &Bulkhead{
+		nowNs:            nowNs,
 		name:             cfg.Name,
 		queue:            make(chan *bulkheadTask, cfg.QueueSize),
 		runawaySem:       make(chan struct{}, maxDetachedRunaways),
@@ -352,7 +346,7 @@ func NewBulkhead(cfg BulkheadConfig) *Bulkhead {
 		cooldownDuration: cfg.CooldownDuration,
 		maxStaleAge:      cfg.MaxStaleAge,
 	}
-	b.actorBeatMonoNs.Store(monoNowNs())
+	b.actorBeatMonoNs.Store(b.nowNs())
 	return b
 }
 
@@ -371,7 +365,7 @@ func (b *Bulkhead) Name() string { return b.name }
 // Beat 在真实事件循环中推进舱壁单调时钟心跳槽。
 func (b *Bulkhead) Beat() {
 	if b != nil {
-		b.actorBeatMonoNs.Store(monoNowNs())
+		b.actorBeatMonoNs.Store(b.nowNs())
 	}
 }
 
@@ -383,7 +377,7 @@ func (b *Bulkhead) BeatAge() time.Duration {
 	if !b.inFlight.Load() && len(b.queue) == 0 {
 		return 0
 	}
-	nowMono := monoNowNs()
+	nowMono := b.nowNs()
 	ref := b.actorBeatMonoNs.Load()
 	if b.inFlight.Load() {
 		if start := b.taskStartMonoNs.Load(); start > 0 {
@@ -399,7 +393,7 @@ func (b *Bulkhead) BeatAge() time.Duration {
 
 // CircuitState 返回当前熔断器状态: "closed" | "open" | "half_open"。
 func (b *Bulkhead) CircuitState() string {
-	return b.circuitStateAt(monoNowNs())
+	return b.circuitStateAt(b.nowNs())
 }
 
 func (b *Bulkhead) circuitStateAt(nowMono int64) string {
@@ -474,7 +468,7 @@ func (b *Bulkhead) TrySubmit(fn func(ctx context.Context) error) error {
 	if b == nil || fn == nil {
 		return nil
 	}
-	isProbe, err := b.allowSubmission(monoNowNs())
+	isProbe, err := b.allowSubmission(b.nowNs())
 	if err != nil {
 		return err
 	}
@@ -487,7 +481,7 @@ func (b *Bulkhead) TrySubmit(fn func(ctx context.Context) error) error {
 	}
 	// 空闲休眠后首次入队先刷新心跳锚点, 避免入队到 actorLoop 取出间的微秒窗口出现伪老化
 	if !b.inFlight.Load() && len(b.queue) == 0 {
-		b.actorBeatMonoNs.Store(monoNowNs())
+		b.actorBeatMonoNs.Store(b.nowNs())
 	}
 	select {
 	case b.queue <- task:
@@ -511,7 +505,7 @@ func (b *Bulkhead) Execute(parentCtx context.Context, timeout time.Duration, fn 
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
-	isProbe, err := b.allowSubmission(monoNowNs())
+	isProbe, err := b.allowSubmission(b.nowNs())
 	if err != nil {
 		return err
 	}
@@ -525,7 +519,7 @@ func (b *Bulkhead) Execute(parentCtx context.Context, timeout time.Duration, fn 
 		isProbe: isProbe,
 	}
 	if !b.inFlight.Load() && len(b.queue) == 0 {
-		b.actorBeatMonoNs.Store(monoNowNs())
+		b.actorBeatMonoNs.Store(b.nowNs())
 	}
 	select {
 	case b.queue <- task:
@@ -572,7 +566,7 @@ func (b *Bulkhead) executeInlineWithRetry(fn func() (retrySlow bool, err error))
 	if b == nil || fn == nil {
 		return false, nil
 	}
-	startMono := monoNowNs()
+	startMono := b.nowNs()
 	isProbe, allowErr := b.allowSubmission(startMono)
 	if allowErr != nil {
 		return false, allowErr
@@ -582,7 +576,7 @@ func (b *Bulkhead) executeInlineWithRetry(fn func() (retrySlow bool, err error))
 
 	defer func() {
 		if p := recover(); p != nil {
-			endMono := monoNowNs()
+			endMono := b.nowNs()
 			b.actorBeatMonoNs.Store(endMono)
 			b.lastExecNs.Store(endMono - startMono)
 			b.totalPanics.Add(1)
@@ -602,7 +596,7 @@ func (b *Bulkhead) executeInlineWithRetry(fn func() (retrySlow bool, err error))
 	}()
 
 	retrySlow, err = fn()
-	endMono := monoNowNs()
+	endMono := b.nowNs()
 	b.actorBeatMonoNs.Store(endMono)
 	b.lastExecNs.Store(endMono - startMono)
 
@@ -656,7 +650,7 @@ func (b *Bulkhead) actorLoop() {
 				b.Beat()
 				continue
 			}
-			nowMono := monoNowNs()
+			nowMono := b.nowNs()
 			b.actorBeatMonoNs.Store(nowMono)
 			b.taskStartMonoNs.Store(nowMono)
 			b.inFlight.Store(true)
@@ -679,7 +673,7 @@ func (b *Bulkhead) executeTaskIsolated(task *bulkheadTask) error {
 		task.releaseProbe(b)
 		return ErrBulkheadTimeout
 	}
-	startMono := monoNowNs()
+	startMono := b.nowNs()
 	timeout := task.timeout
 	if timeout <= 0 {
 		timeout = b.defaultTimeout
@@ -729,7 +723,7 @@ func (b *Bulkhead) executeTaskIsolated(task *bulkheadTask) error {
 
 	select {
 	case out := <-resCh:
-		b.lastExecNs.Store(monoNowNs() - startMono)
+		b.lastExecNs.Store(b.nowNs() - startMono)
 		// 若调用方已取消或因 waitTimer 超时离开, 滞后完成绝不污染熔断器与后续半开探测状态
 		if task.canceled.Load() {
 			task.releaseProbe(b)
@@ -757,7 +751,7 @@ func (b *Bulkhead) executeTaskIsolated(task *bulkheadTask) error {
 		return out.err
 
 	case <-ctx.Done():
-		b.lastExecNs.Store(monoNowNs() - startMono)
+		b.lastExecNs.Store(b.nowNs() - startMono)
 		if task.canceled.Load() {
 			task.releaseProbe(b)
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -785,7 +779,7 @@ func (b *Bulkhead) recordTimeoutOrTrip(task *bulkheadTask) {
 	} else {
 		b.halfOpenProbe.Store(false)
 	}
-	nowMono := monoNowNs()
+	nowMono := b.nowNs()
 	if ct >= b.tripThreshold || b.circuitOpenUntil.Load() > 0 {
 		until := nowMono + int64(b.cooldownDuration)
 		b.circuitOpenUntil.Store(until)
@@ -817,13 +811,17 @@ type BulkheadHealth struct {
 	CircuitTrips      uint64 `json:"circuit_trips"`
 	LastExecUs        int64  `json:"last_exec_us"`
 	LastError         string `json:"last_error,omitempty"`
+
+	// HNC-06: 该舱壁是否已接入生产任务; 未接入时 Healthy 只表示队列未阻塞, 不代表业务正常。
+	Wired    bool   `json:"wired"`
+	Coverage string `json:"coverage,omitempty"`
 }
 
 func (b *Bulkhead) Health() BulkheadHealth {
 	if b == nil {
 		return BulkheadHealth{Healthy: false, CircuitState: "closed"}
 	}
-	nowMono := monoNowNs()
+	nowMono := b.nowNs()
 	qDepth := len(b.queue)
 	inFlight := b.inFlight.Load()
 	if !b.actorRunning.Load() && !b.closed.Load() {
@@ -912,21 +910,25 @@ type VectorDevice struct {
 
 // WorldSnapshot 全栈不可变只读态势快照。一旦发布至 atomic.Pointer 永不原地修改。
 type WorldSnapshot struct {
-	OK              bool                      `json:"ok"`
-	Schema          int                       `json:"schema"`
-	Seq             uint64                    `json:"seq"`
-	GeneratedAt     int64                     `json:"generated_at"`
-	GeneratedMonoNs int64                     `json:"generated_mono_ns"`
-	Version         string                    `json:"version"`
-	VersionCode     string                    `json:"version_code"`
-	DPIDVersion     string                    `json:"dpid_version,omitempty"`
-	WatchdogVersion string                    `json:"watchdog_version,omitempty"`
-	CoreUptimeSec   int64                     `json:"core_uptime_sec"`
-	Healthy         bool                      `json:"healthy"`
-	Bulkheads       map[string]BulkheadHealth `json:"bulkheads"`
-	Live            VectorLiveSummary         `json:"live"`
-	Extensions      map[string]any            `json:"extensions"`
-	Modules         map[string]any            `json:"modules"`
+	OK              bool   `json:"ok"`
+	Schema          int    `json:"schema"`
+	Seq             uint64 `json:"seq"`
+	GeneratedAt     int64  `json:"generated_at"`
+	GeneratedMonoNs int64  `json:"generated_mono_ns"`
+	Version         string `json:"version"`
+	VersionCode     string `json:"version_code"`
+	DPIDVersion     string `json:"dpid_version,omitempty"`
+	WatchdogVersion string `json:"watchdog_version,omitempty"`
+	CoreUptimeSec   int64  `json:"core_uptime_sec"`
+	// HNC-05: 当前刷新周期(ms); 0 = 休眠/按需刷新。前端据此决定健康数据的新鲜度窗口。
+	RefreshIntervalMs int64                     `json:"refresh_interval_ms,omitempty"`
+	Healthy           bool                      `json:"healthy"`
+	Bulkheads         map[string]BulkheadHealth `json:"bulkheads"`
+	// HNC-06: 真实执行路径(单写者 Actor / rules.json 写盘 / Shell / 异步副作用)的观测。
+	WorkLanes  map[string]WorkLaneHealth `json:"work_lanes,omitempty"`
+	Live       VectorLiveSummary         `json:"live"`
+	Extensions map[string]any            `json:"extensions"`
+	Modules    map[string]any            `json:"modules"`
 
 	// rawJSON 后台刷快照时预先用 JSONv2 编码好的不可变字节切片, 使 HTTP 读取彻底零序列化。
 	rawJSON []byte
@@ -1222,7 +1224,15 @@ func (h *CoreHub) RefreshSnapshotNow() *WorldSnapshot {
 		"android_bridge": h.AndroidBridgeBulkhead.Health(),
 		"storage":        h.StorageBulkhead.Health(),
 	}
+	applyBulkheadCoverage(bhMap)
+	lanes := snapshotWorkLanes()
 	allHealthy := true
+	for _, name := range []string{"dataplane_actor", "dataplane_side_effects", "rules_store"} {
+		if lane := lanes[name]; lane.Enabled && lane.LastResult == "failed" {
+			allHealthy = false
+			break
+		}
+	}
 	for _, bh := range bhMap {
 		if !bh.Healthy {
 			allHealthy = false
@@ -1230,7 +1240,9 @@ func (h *CoreHub) RefreshSnapshotNow() *WorldSnapshot {
 		}
 	}
 
-	allowAsyncSignal := h.loopActive.Load() && activityNow().WebUIActive
+	act := activityNow()
+	allowAsyncSignal := h.loopActive.Load() && act.WebUIActive
+	refreshIntervalMs := coreHubRefreshInterval(act).Milliseconds()
 	live := buildVectorLiveSummaryInternal(h.srv, now, shmRes, allowAsyncSignal)
 	calibrateCoreHubFlowCounts(h.srv, &live, &shmRes)
 	exts := collectVectorSyncProviders(h.srv)
@@ -1244,21 +1256,23 @@ func (h *CoreHub) RefreshSnapshotNow() *WorldSnapshot {
 		hncDir = h.srv.hncDir
 	}
 	snap := &WorldSnapshot{
-		OK:              true,
-		Schema:          1,
-		Seq:             seq,
-		GeneratedAt:     now.Unix(),
-		GeneratedMonoNs: nowMono,
-		Version:         ServerVersion(hncDir),
-		VersionCode:     ServerVersionCode(hncDir),
-		DPIDVersion:     h.srv.dpidVersion(),
-		WatchdogVersion: h.srv.watchdogVersion(),
-		CoreUptimeSec:   coreUptimeSeconds(),
-		Healthy:         allHealthy,
-		Bulkheads:       bhMap,
-		Live:            live,
-		Extensions:      exts,
-		Modules:         exts,
+		OK:                true,
+		Schema:            1,
+		Seq:               seq,
+		GeneratedAt:       now.Unix(),
+		GeneratedMonoNs:   nowMono,
+		Version:           ServerVersion(hncDir),
+		VersionCode:       ServerVersionCode(hncDir),
+		DPIDVersion:       h.srv.dpidVersion(),
+		WatchdogVersion:   h.srv.watchdogVersion(),
+		CoreUptimeSec:     coreUptimeSeconds(),
+		RefreshIntervalMs: refreshIntervalMs,
+		Healthy:           allHealthy,
+		Bulkheads:         bhMap,
+		WorkLanes:         lanes,
+		Live:              live,
+		Extensions:        exts,
+		Modules:           exts,
 	}
 	if encoded, err := MarshalJSONv2(snap); err == nil {
 		snap.rawJSON = encoded
