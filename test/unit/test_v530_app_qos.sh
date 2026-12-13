@@ -55,7 +55,7 @@ if [ -f "$AQ_GOLDEN" ] && [ "$(wc -l < "$AQ_GOLDEN")" -ge 100 ] \
    && grep -q '^tc|qdisc replace dev wlan2 parent 1:5 handle 1005: netem delay 25ms 10ms' "$AQ_GOLDEN" \
    && grep -q '^tc|qdisc replace dev ifb0 parent 1:5 handle 2005: netem delay 25ms 10ms' "$AQ_GOLDEN" \
    && grep -q '^tc|qdisc replace dev wlan2 parent 1:5 handle 3005: cake' "$AQ_GOLDEN" \
-   && grep -q '^tc|qdisc replace dev ifb0 parent 1:5 handle 4005: cake' \
+   && grep -q '^tc|qdisc replace dev ifb0 parent 1:5 handle 4005: cake' "$AQ_GOLDEN" \
    && grep -q '^tc|filter add dev wlan2 parent 1: protocol all pref 1 handle 0x00850000/0x00ff0000 fw flowid 1:5' "$AQ_GOLDEN" \
    && grep -q '^tc|class add dev wlan2 parent 1:1 classid 1:100 htb' "$AQ_GOLDEN" \
    && grep -q '^tc|class del dev wlan2 classid 1:5' "$AQ_GOLDEN"; then
