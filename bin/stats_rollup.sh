@@ -85,6 +85,116 @@ _stats_lock() {
     fi
 }
 
+# 采样归属与归档名称共用已有的对象扫描器，只提取顶层 MAC 对象的直接字段。
+_stats_devices() {
+    LC_ALL=C awk -v lookup="$1" -v existing="${3:-}" -v now="${4:-0}" '
+    function ch(i){ return substr(s, i, 1) }
+    function skip_ws(i){ while (i <= n && ch(i) ~ /[ \t\r\n]/) i++; return i }
+    function parse_string(i,   j, c, out, esc) {
+        out = ""; esc = 0
+        if (ch(i) != "\"") return 0
+        for (j = i + 1; j <= n; j++) {
+            c = ch(j)
+            if (esc) {
+                if (c == "n" || c == "r" || c == "t" || c == "b" || c == "f") out = out " "
+                else out = out c
+                esc = 0
+                continue
+            }
+            if (c == "\\") { esc = 1; continue }
+            if (c == "\"") { str_val = out; return j + 1 }
+            if (c == "\t" || c == "\r" || c == "\n") out = out " "
+            else if (c >= " " && c != sprintf("%c", 127)) out = out c
+        }
+        return 0
+    }
+    function skip_val(i,   j, c, dep, ins, esc, ni) {
+        i = skip_ws(i); c = ch(i)
+        if (c == "\"") { ni = parse_string(i); return ni ? ni : n + 1 }
+        if (c == "{" || c == "[") {
+            dep = 0; ins = 0; esc = 0
+            for (j = i; j <= n; j++) {
+                c = ch(j)
+                if (ins) { if (esc) esc = 0; else if (c == "\\") esc = 1; else if (c == "\"") ins = 0; continue }
+                if (c == "\"") { ins = 1; continue }
+                if (c == "{" || c == "[") dep++
+                else if (c == "}" || c == "]") { dep--; if (dep <= 0) return j + 1 }
+            }
+            return n + 1
+        }
+        for (j = i; j <= n; j++) { c = ch(j); if (c == "," || c == "}" || c == "]" || c ~ /[ \t\r\n]/) return j }
+        return n + 1
+    }
+    function device(os, oe, mac,    p, c, ni, key, v, ip, iface, name, active) {
+        active = 1
+        p = skip_ws(os + 1)
+        while (p < oe-1) {
+            ni = parse_string(p); if (!ni) exit 1
+            key = str_val; p = skip_ws(ni)
+            if (ch(p) != ":") exit 1
+            p = skip_ws(p + 1)
+            ni = skip_val(p)
+            if (ni <= p || ni >= oe) exit 1
+            if (lookup == "map" && key ~ /^(ip|mac|iface|online|last_seen)$/) {
+                if (seen[mac, key]++) exit 1
+                v = (ch(p)=="\"" ? str_val : substr(s, p, ni-p))
+                if (key=="mac" && v != "" && tolower(v) != mac) exit 1
+                if (key=="ip") ip = v
+                if (key=="iface") iface = v
+                if (key=="online" && v !~ /^(1|true)$/) active = 0
+                if (key=="last_seen" && (v !~ /^[0-9]+$/ || v+0<now-90 || v+0>now+5)) active = 0
+            }
+            if (key=="hostname" && ch(p)=="\"") name = str_val
+            p = skip_ws(ni)
+            if (ch(p)==",") p = skip_ws(p+1)
+            else if (p!=oe-1) exit 1
+        }
+        if (lookup != "map") {
+            if (name != "" && !(mac in have)) print mac "\t" name
+        } else if (active && ip != "" && ip != "-" && ip !~ /:/) {
+            if (ip !~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/ || iface ~ /[^a-zA-Z0-9_.:-]/) exit 1
+            print "json",ip,mac,(iface=="" ? "-" : iface)
+        }
+    }
+    BEGIN {
+        if (existing != "") {
+            while ((r = getline line < existing) > 0) {
+                t = index(line, "\t")
+                if (t > 1) have[substr(line, 1, t - 1)] = 1
+            }
+            close(existing)
+            if (r < 0) exit 1
+        }
+        s = ""
+    }
+    { s = s $0 "\n" }
+    END {
+        n = length(s); i = skip_ws(1)
+        if (i > n && lookup != "map") exit 0
+        if (ch(i) != "{") exit 1
+        i=skip_ws(i+1)
+        while (i <= n && ch(i)!="}") {
+            ni = parse_string(i); if (!ni) exit 1
+            k = tolower(str_val); i = skip_ws(ni)
+            if (ch(i) != ":") exit 1
+            i = skip_ws(i + 1)
+            ve = skip_val(i)
+            if (k ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) {
+                if (lookup=="manual") {
+                    if (ch(i)=="\"" && str_val!="") print k "\t" str_val
+                } else {
+                    if (ch(i)!="{" || ch(ve-1)!="}" || used[k]++) exit 1
+                    device(i,ve,k)
+                }
+            } else if (lookup=="map") exit 1
+            i = skip_ws(ve)
+            if (ch(i)==",") i=skip_ws(i+1)
+            else if (ch(i)!="}") exit 1
+        }
+        if (ch(i)!="}" || skip_ws(i+1)<=n) exit 1
+    }' "$2"
+}
+
 if [ "${_stats_load_only:-}" = "$$" ]; then return 0; fi
 _sr_dir=
 _sr_fd=0
@@ -235,164 +345,11 @@ fi
 MAC_NAMES_TMP="$WORK/names"
 : > "$MAC_NAMES_TMP" || exit 1
 
-# device_names.json (扁平 {"mac":"name",...}) — 识别 \" 等转义序列
 if [ -f "$NAMES_FILE" ]; then
-    awk '
-    function ch(i){ return substr(s, i, 1) }
-    function skip_ws(i){ while (i <= n && ch(i) ~ /[ \t\r\n]/) i++; return i }
-    function parse_string(i,   j, c, out, esc) {
-        out = ""; esc = 0
-        if (ch(i) != "\"") return 0
-        for (j = i + 1; j <= n; j++) {
-            c = ch(j)
-            if (esc) {
-                if (c == "n" || c == "r" || c == "t" || c == "b" || c == "f") out = out " "
-                else out = out c
-                esc = 0
-                continue
-            }
-            if (c == "\\") { esc = 1; continue }
-            if (c == "\"") { str_val = out; return j + 1 }
-            if (c == "\t" || c == "\r" || c == "\n") out = out " "
-            else if (c >= " " && c != sprintf("%c", 127)) out = out c
-        }
-        return 0
-    }
-    function skip_val(i,   j, c, dep, ins, esc, ni) {
-        i = skip_ws(i); c = ch(i)
-        if (c == "\"") { ni = parse_string(i); return ni ? ni : n + 1 }
-        if (c == "{" || c == "[") {
-            dep = 0; ins = 0; esc = 0
-            for (j = i; j <= n; j++) {
-                c = ch(j)
-                if (ins) { if (esc) esc = 0; else if (c == "\\") esc = 1; else if (c == "\"") ins = 0; continue }
-                if (c == "\"") { ins = 1; continue }
-                if (c == "{" || c == "[") dep++
-                else if (c == "}" || c == "]") { dep--; if (dep <= 0) return j + 1 }
-            }
-            return n + 1
-        }
-        for (j = i; j <= n; j++) { c = ch(j); if (c == "," || c == "}" || c == "]" || c ~ /[ \t\r\n]/) return j }
-        return n + 1
-    }
-    BEGIN { s = "" }
-    { s = s $0 "\n" }
-    END {
-        n = length(s); i = skip_ws(1)
-        if (ch(i) != "{") exit 0
-        i++
-        while (i <= n) {
-            i = skip_ws(i); c = ch(i)
-            if (c == "}" || c == "") break
-            if (c == ",") { i++; continue }
-            if (c != "\"") break
-            ni = parse_string(i); if (!ni) break
-            k = tolower(str_val); i = skip_ws(ni)
-            if (ch(i) != ":") break
-            i = skip_ws(i + 1)
-            if (ch(i) == "\"") {
-                ni = parse_string(i); if (!ni) break
-                v = str_val; i = ni
-                if (k ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/ && v != "") print k "\t" v
-            } else {
-                i = skip_val(i)
-            }
-        }
-    }' "$NAMES_FILE" >> "$MAC_NAMES_TMP" 2>/dev/null || exit 1
+    _stats_devices manual "$NAMES_FILE" >> "$MAC_NAMES_TMP" || exit 1
 fi
-
-# devices.json hostname 兜底(不覆盖已有的 manual, 识别字符串转义与花括号嵌套)
 if [ -f "$DEVICES_FILE" ]; then
-    awk -v existing="$MAC_NAMES_TMP" '
-    function ch(i){ return substr(s, i, 1) }
-    function skip_ws(i){ while (i <= n && ch(i) ~ /[ \t\r\n]/) i++; return i }
-    function parse_string(i,   j, c, out, esc) {
-        out = ""; esc = 0
-        if (ch(i) != "\"") return 0
-        for (j = i + 1; j <= n; j++) {
-            c = ch(j)
-            if (esc) {
-                if (c == "n" || c == "r" || c == "t" || c == "b" || c == "f") out = out " "
-                else out = out c
-                esc = 0
-                continue
-            }
-            if (c == "\\") { esc = 1; continue }
-            if (c == "\"") { str_val = out; return j + 1 }
-            if (c == "\t" || c == "\r" || c == "\n") out = out " "
-            else if (c >= " " && c != sprintf("%c", 127)) out = out c
-        }
-        return 0
-    }
-    function skip_val(i,   j, c, dep, ins, esc, ni) {
-        i = skip_ws(i); c = ch(i)
-        if (c == "\"") { ni = parse_string(i); return ni ? ni : n + 1 }
-        if (c == "{" || c == "[") {
-            dep = 0; ins = 0; esc = 0
-            for (j = i; j <= n; j++) {
-                c = ch(j)
-                if (ins) { if (esc) esc = 0; else if (c == "\\") esc = 1; else if (c == "\"") ins = 0; continue }
-                if (c == "\"") { ins = 1; continue }
-                if (c == "{" || c == "[") dep++
-                else if (c == "}" || c == "]") { dep--; if (dep <= 0) return j + 1 }
-            }
-            return n + 1
-        }
-        for (j = i; j <= n; j++) { c = ch(j); if (c == "," || c == "}" || c == "]" || c ~ /[ \t\r\n]/) return j }
-        return n + 1
-    }
-    function extract_hostname(os, oe,   p, c, ni, fk) {
-        p = skip_ws(os + 1)
-        while (p < oe) {
-            p = skip_ws(p); c = ch(p)
-            if (c == "}" || c == "") return ""
-            if (c == ",") { p++; continue }
-            if (c != "\"") return ""
-            ni = parse_string(p); if (!ni) return ""
-            fk = str_val; p = skip_ws(ni)
-            if (ch(p) != ":") return ""
-            p = skip_ws(p + 1)
-            if (fk == "hostname" && ch(p) == "\"") {
-                ni = parse_string(p)
-                return ni ? str_val : ""
-            }
-            p = skip_val(p)
-        }
-        return ""
-    }
-    BEGIN {
-        while ((getline line < existing) > 0) {
-            t = index(line, "\t")
-            if (t > 1) have[substr(line, 1, t - 1)] = 1
-        }
-        close(existing)
-        s = ""
-    }
-    { s = s $0 "\n" }
-    END {
-        n = length(s); i = skip_ws(1)
-        if (ch(i) != "{") exit 0
-        i++
-        while (i <= n) {
-            i = skip_ws(i); c = ch(i)
-            if (c == "}" || c == "") break
-            if (c == ",") { i++; continue }
-            if (c != "\"") break
-            ni = parse_string(i); if (!ni) break
-            k = tolower(str_val); i = skip_ws(ni)
-            if (ch(i) != ":") break
-            i = skip_ws(i + 1)
-            ve = skip_val(i)
-            if (k ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/ && ch(i) == "{" && !(k in have)) {
-                hn = extract_hostname(i, ve)
-                if (hn != "") {
-                    have[k] = 1
-                    print k "\t" hn
-                }
-            }
-            i = ve
-        }
-    }' "$DEVICES_FILE" >> "$MAC_NAMES_TMP" 2>/dev/null || exit 1
+    _stats_devices hostname "$DEVICES_FILE" "$MAC_NAMES_TMP" >> "$MAC_NAMES_TMP" || exit 1
 fi
 
 # ═══════════════════════════════════════════════════════════════

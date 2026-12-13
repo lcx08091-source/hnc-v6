@@ -104,7 +104,7 @@ _check_daily_rollup() {
     if [ -f "$MARKER" ]; then last_date=$(cat "$MARKER") || return 1; fi
     if [ -n "$last_date" ]; then
         [ "$today" != "$last_date" ] || return 0
-        [ -z "$CLOCK_JUMPED" ] && : || log "date change coincides with a clock jump (${CLOCK_JUMPED}s)"
+        [ -z "$CLOCK_JUMPED" ] || log "date change coincides with a clock jump (${CLOCK_JUMPED}s)"
         log "date changed: $last_date -> $today, triggering rollup"
         # 归档器独立取锁。返回后复查上次日期，避免覆盖另一个成功发布的新标记。
         _stats_unlock || return 1
@@ -135,6 +135,14 @@ fi
 # ═══════════════════════════════════════════════════════════════
 # 1. 从 iptables 拿当前累计 stats(IP -> rx,tx)
 # ═══════════════════════════════════════════════════════════════
+_stats_map_version() {
+    local f
+    for f in "$DEVICES_FILE" "$DEVICES_FLAT"; do
+        _stats_file "$f" 4194304 || return 1
+        if [ -f "$f" ]; then stat -c '%d:%i:%s:%Y' "$f" || return 1; else echo -; fi
+    done
+}
+map_version=$(_stats_map_version) || exit 1
 stats_out=$(_run_stats_all 2>/dev/null) || { log "ERROR: stats_all failed"; exit 1; }
 if [ -z "$stats_out" ]; then
     _check_daily_rollup 0 || exit 1
@@ -142,16 +150,16 @@ if [ -z "$stats_out" ]; then
 fi
 
 # ═══════════════════════════════════════════════════════════════
-# 2. 构建 IP -> MAC 映射(优先读 run/devices.flat, 回退单趟 awk 解析 devices.json, 消除逐设备 sed 风暴)
-# ═══════════════════════════════════════════════════════════════
-if [ ! -s "$DEVICES_FLAT" ] && [ ! -f "$DEVICES_FILE" ]; then
-    log "WARN: devices.flat and devices.json missing, sample skipped"
-    _check_daily_rollup 0 || exit 1
-    exit 0
+# 2. 按同一批设备快照核对归属。JSON 已有时，旧 flat 不得重新启用离线设备
+#    或把 IP 让给不同 MAC/接口。只有 flat 的旧版仍允许同一 MAC 使用多个地址。
+MAP_TMP=$(mktemp "$HNC_DIR/run/.stats-map.XXXXXX") || exit 1
+has_json=0
+if [ -f "$DEVICES_FILE" ]; then
+    _stats_devices map "$DEVICES_FILE" "" "$ts" > "$MAP_TMP" || exit 1
+    has_json=1
 fi
-
 if [ -s "$DEVICES_FLAT" ]; then
-    ip_to_mac=$(awk '
+    awk -F'[ \t|]+' '
         !/^[[:space:]]*(#|$)/ {
             mac = ""; ip = ""
             for (i = 1; i <= NF; i++) {
@@ -159,44 +167,26 @@ if [ -s "$DEVICES_FLAT" ]; then
                 if (mac == "" && tok ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) mac = tok
                 else if (ip == "" && tok ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/) ip = tok
             }
-            if (ip != "" && mac != "") print ip, mac
+            if (ip == "" || mac == "") exit 1
+            print "flat",ip,mac,(NF==3 ? $3 : "-")
         }
-    ' "$DEVICES_FLAT" 2>/dev/null) || exit 1
-else
-    ip_to_mac=$(awk '
-        { s = s $0 " " }
-        END {
-            rest = s
-            while (match(rest, /"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}"[[:space:]]*:[[:space:]]*\{[^{}]*\}/)) {
-                blk = substr(rest, RSTART, RLENGTH)
-                rest = substr(rest, RSTART + RLENGTH)
-                mac = tolower(substr(blk, 2, 17))
-                if (match(blk, /"ip"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
-                    ip = substr(blk, RSTART, RLENGTH)
-                    sub(/.*"ip"[[:space:]]*:[[:space:]]*"/, "", ip)
-                    sub(/"$/, "", ip)
-                    if (ip != "") print ip, mac
-                }
-            }
-        }
-    ' "$DEVICES_FILE" 2>/dev/null) || exit 1
+    ' "$DEVICES_FLAT" >> "$MAP_TMP" || exit 1
 fi
 
-if [ -z "$ip_to_mac" ]; then
-    _check_daily_rollup 0 || exit 1
-    exit 0
-fi
-
-# ═══════════════════════════════════════════════════════════════
 # 3. 按 MAC 聚合(同一 MAC 多个 IP 的字节相加)。任一行残缺时拒绝整批，
 #    真实的 0 计数仍按原格式记录。
-MAP_TMP=$(mktemp "$HNC_DIR/run/.stats-map.XXXXXX") || exit 1
-printf '%s\n' "$ip_to_mac" > "$MAP_TMP" || exit 1
-aggregated=$(printf '%s\n' "$stats_out" | awk -v mapfile="$MAP_TMP" -v ts="$ts" '
+aggregated=$(printf '%s\n' "$stats_out" | awk -v mapfile="$MAP_TMP" -v ts="$ts" -v has_json="$has_json" '
 BEGIN {
     while ((r = getline line < mapfile) > 0) {
-        if (split(line, a, " ") != 2 || (a[1] in ip2mac && ip2mac[a[1]] != a[2])) exit 1
-        ip2mac[a[1]] = a[2]
+        if (split(line, a, " ") != 4) exit 1
+        ip=a[2]
+        if (has_json && a[1]=="flat" && !(ip in ip2mac)) exit 1
+        if (ip in ip2mac && ip2mac[ip]!=a[3]) exit 1
+        if (a[4]!="-") {
+            if (ip in on_iface && on_iface[ip]!=a[4]) exit 1
+            on_iface[ip]=a[4]
+        }
+        ip2mac[ip]=a[3]
     }
     close(mapfile)
     if (r < 0) exit 1
@@ -217,6 +207,10 @@ END {
 }
 ') || { log "ERROR: incomplete counters or ambiguous client mapping"; exit 1; }
 
+map_after=$(_stats_map_version) && [ "$map_version" = "$map_after" ] || {
+    log "WARN: client snapshot changed during collection"
+    exit 1
+}
 if [ -z "$aggregated" ]; then
     _check_daily_rollup 0 || exit 1
     exit 0
