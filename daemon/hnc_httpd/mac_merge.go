@@ -41,7 +41,6 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -98,6 +97,7 @@ type macMergeCand struct {
 }
 
 type macMergeFile struct {
+	readErr      error
 	Version      int                       `json:"version"`
 	Bootstrapped bool                      `json:"bootstrapped"`
 	Profiles     map[string]*macProfile    `json:"profiles"`
@@ -126,8 +126,10 @@ func macMergePath(hncDir string) string { return filepath.Join(hncDir, macMergeR
 
 func loadMacMergeFile(hncDir string) *macMergeFile {
 	f := &macMergeFile{}
-	if b, err := os.ReadFile(macMergePath(hncDir)); err == nil {
-		_ = json.Unmarshal(b, f)
+	if err := optionalMergeObject(macMergePath(hncDir), f); err != nil {
+		f = &macMergeFile{readErr: err}
+	} else if f.Version < 0 || f.Version > 1 {
+		f = &macMergeFile{readErr: fmt.Errorf("不支持的合并建议版本")}
 	}
 	f.Version = 1
 	if f.Profiles == nil {
@@ -154,11 +156,17 @@ func loadMacMergeFile(hncDir string) *macMergeFile {
 }
 
 func saveMacMergeFile(hncDir string, f *macMergeFile) error {
+	if f.readErr != nil {
+		return f.readErr
+	}
 	b, err := json.Marshal(f)
 	if err != nil {
 		return err
 	}
-	return discoverWriteAtomic(macMergePath(hncDir), b)
+	if len(b) > mergeSnapshotMax {
+		return fmt.Errorf("设备画像过大")
+	}
+	return writeFileAtomicWithPerm(macMergePath(hncDir), b, 0600)
 }
 
 func macMergeDismissKey(newMAC, oldMAC string) string { return newMAC + "|" + oldMAC }
@@ -317,7 +325,7 @@ func (o *macObs) setHostname(name, src string) {
 }
 
 func readJSONMap(path string) map[string]interface{} {
-	b, err := os.ReadFile(path)
+	b, err := readCurrentConfig(path, nil)
 	if err != nil {
 		return nil
 	}
@@ -1004,6 +1012,10 @@ func (s *server) macMergeStep(now time.Time, obs map[string]*macObs) {
 
 	macMergeMu.Lock()
 	f := loadMacMergeFile(s.hncDir)
+	if f.readErr != nil {
+		macMergeMu.Unlock()
+		return
+	}
 	before, _ := json.Marshal(f)
 
 	for _, pair := range activePairs {
@@ -1244,6 +1256,11 @@ func (s *server) apiMacMerge(w http.ResponseWriter, r *http.Request) {
 	macMergeMu.Lock()
 	f := loadMacMergeFile(s.hncDir)
 	macMergeMu.Unlock()
+	if f.readErr != nil || rmacSt.readErr != nil {
+		configReadUnavailable(w, "设备合并建议或自动继承记录")
+		return
+	}
+	_, policyErr := checkedRMACPolicy(s.hncDir)
 	aliases, aliasTs, readErr := checkedAliases(s.hncDir, nowU)
 	if readErr != nil {
 		configReadUnavailable(w, "设备别名")
@@ -1253,7 +1270,7 @@ func (s *server) apiMacMerge(w http.ResponseWriter, r *http.Request) {
 	names, _ := loadDeviceNames(filepath.Join(s.hncDir, deviceNamesRelPath))
 	online := map[string]bool{}
 	for mac, raw := range readJSONMap(filepath.Join(s.hncDir, "data", "devices.json")) {
-		if d, _ := raw.(map[string]interface{}); d != nil && asString(d["ip"]) != "" {
+		if rmacLiveIP(raw, nowU) != "" {
 			online[strings.ToLower(mac)] = true
 		}
 	}
@@ -1372,13 +1389,15 @@ func (s *server) apiMacMerge(w http.ResponseWriter, r *http.Request) {
 	})
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"ok":                true,
-		"suggestions":       list,
-		"aliases":           aliases,
-		"merged_list":       mergedList,
-		"mutex_apart_count": mutexApartCount,
-		"min_score":         macMergeMinScore,
-		"alert_score":       macMergeAlertScore,
+		"ok":                     true,
+		"suggestions":            list,
+		"aliases":                aliases,
+		"merged_list":            mergedList,
+		"mutex_apart_count":      mutexApartCount,
+		"legacy_guard_pending":   len(rmacSt.Guarded),
+		"auto_inherit_available": policyErr == nil,
+		"min_score":              macMergeMinScore,
+		"alert_score":            macMergeAlertScore,
 	})
 }
 

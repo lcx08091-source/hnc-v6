@@ -1,5 +1,5 @@
 // rmac_guard.go — HNC v5.38.0: 随机 MAC 高置信度无感继承 + 短命随机 MAC 槽位回收 + 客户端互访隔离
-// (v5.38.0 移除陌生新随机 MAC 默认限速/默认隔离护栏，避免新连入设备被误限速或隔离；升级时自动解除旧护栏残留)
+// (v5.38.0 移除陌生新随机 MAC 默认限速/默认隔离护栏，避免新连入设备被误限速或隔离；旧版残留没有所有权凭据，保留现有限制供人工核对)
 package main
 
 import (
@@ -45,9 +45,10 @@ type rmacGuardEntry struct {
 }
 
 type rmacStateFile struct {
+	readErr       error
 	Version       int                           `json:"version"`
 	AutoInherited map[string]rmacAutoInheritRec `json:"auto_inherited,omitempty"`
-	Guarded       map[string]rmacGuardEntry     `json:"guarded,omitempty"` // 仅用于 v5.37 旧版残留自动清理
+	Guarded       map[string]rmacGuardEntry     `json:"guarded,omitempty"` // v5.37 旧护栏，不能据此删除当前用户规则
 }
 
 // 严格锁序: rmacReconcileMu -> s.actionMu -> 子模块锁 -> macArchiveMu -> rmacMu -> macMergeMu -> macAliasMu。
@@ -121,17 +122,27 @@ func rmacStatePath(hncDir string) string {
 	return filepath.Join(hncDir, "data", "rmac_guard_state.json")
 }
 
-func loadRMACPolicy(hncDir string) rmacPolicy {
+// 只有首装缺省才启用自动继承，损坏文件不能回退为启用。
+func checkedRMACPolicy(hncDir string) (rmacPolicy, error) {
+	b, _, err := readBackupRegular(rmacPolicyPath(hncDir), mergeSnapshotMax)
 	def := defaultRMACPolicy()
-	b, err := os.ReadFile(rmacPolicyPath(hncDir))
-	if err != nil {
-		return def
+	if os.IsNotExist(err) {
+		return def, nil
 	}
-	var p rmacPolicy
-	if json.Unmarshal(b, &p) != nil {
-		return def
+	var p *rmacPolicy
+	if err == nil {
+		err = json.Unmarshal(b, &p)
 	}
-	return normalizeRMACPolicy(p)
+	if err != nil || p == nil || p.AutoInherit && p.AutoInheritScore != 0 && (p.AutoInheritScore < 65 || p.AutoInheritScore > 100) {
+		def.AutoInherit = false
+		return def, errors.New("随机 MAC 策略读取失败，已暂停自动继承")
+	}
+	return normalizeRMACPolicy(*p), nil
+}
+
+func loadRMACPolicy(hncDir string) rmacPolicy {
+	p, _ := checkedRMACPolicy(hncDir)
+	return p
 }
 
 func saveRMACPolicy(hncDir string, p rmacPolicy) error {
@@ -140,7 +151,10 @@ func saveRMACPolicy(hncDir string, p rmacPolicy) error {
 	if err != nil {
 		return err
 	}
-	return discoverWriteAtomic(rmacPolicyPath(hncDir), append(b, '\n'))
+	if _, err := checkedRMACPolicy(hncDir); err != nil {
+		return err
+	}
+	return writeFileAtomicWithPerm(rmacPolicyPath(hncDir), append(b, '\n'), 0600)
 }
 
 // pruneRMACAutoInherited 按 90 天 TTL 与 1024 条容量上限裁剪 AutoInherited, 返回是否有变动。
@@ -182,16 +196,12 @@ func pruneRMACAutoInherited(m map[string]rmacAutoInheritRec, now int64) bool {
 }
 
 func loadRMACState(hncDir string) rmacStateFile {
-	st := rmacStateFile{
-		Version:       2,
-		AutoInherited: map[string]rmacAutoInheritRec{},
-		Guarded:       map[string]rmacGuardEntry{},
+	st := rmacStateFile{Version: 2}
+	if err := optionalMergeObject(rmacStatePath(hncDir), &st); err != nil {
+		st = rmacStateFile{readErr: err}
+	} else if st.Version < 0 || st.Version > 2 {
+		st = rmacStateFile{readErr: errors.New("不支持的自动继承记录版本")}
 	}
-	b, err := os.ReadFile(rmacStatePath(hncDir))
-	if err != nil {
-		return st
-	}
-	_ = json.Unmarshal(b, &st)
 	if st.AutoInherited == nil {
 		st.AutoInherited = map[string]rmacAutoInheritRec{}
 	}
@@ -201,28 +211,96 @@ func loadRMACState(hncDir string) rmacStateFile {
 	return st
 }
 
-func saveRMACState(hncDir string, st rmacStateFile) {
-	st.Version = 2
-	if st.AutoInherited != nil {
-		pruneRMACAutoInherited(st.AutoInherited, time.Now().Unix())
-	}
-	if b, err := json.Marshal(st); err == nil {
-		_ = discoverWriteAtomic(rmacStatePath(hncDir), b)
-	}
+func saveRMACState(hncDir string, st rmacStateFile) error {
+	return saveRMACStateAt(hncDir, st, time.Now().Unix())
 }
 
-func saveRMACStateAt(hncDir string, st rmacStateFile, now int64) {
+func saveRMACStateAt(hncDir string, st rmacStateFile, now int64) error {
+	if st.readErr != nil {
+		return st.readErr
+	}
 	st.Version = 2
-	if st.AutoInherited != nil {
-		pruneRMACAutoInherited(st.AutoInherited, now)
+	pruneRMACAutoInherited(st.AutoInherited, now)
+	b, err := json.Marshal(st)
+	if err != nil {
+		return err
 	}
-	if b, err := json.Marshal(st); err == nil {
-		_ = discoverWriteAtomic(rmacStatePath(hncDir), b)
+	if len(b) > mergeSnapshotMax {
+		return errors.New("自动继承记录过大")
 	}
+	return writeFileAtomicWithPerm(rmacStatePath(hncDir), b, 0600)
+}
+
+func rmacLiveIP(raw any, now int64) string {
+	dm, _ := raw.(map[string]any)
+	ip := strings.TrimSpace(asString(dm["ip"]))
+	ls, _ := toInt64(dm["last_seen"])
+	if !rmacValidCleanIP(ip) || dm["online"] == false || ls != 0 && (ls < now-120 || ls > now+5) {
+		return ""
+	}
+	return ip
+}
+
+// 旧版只保存模式和时间，无法证明当前规则仍是旧版加的。仅在确认
+// 对应限制已不存在时移除记录，绝不据此放开用户后来设置的黑名单或限速。
+func pruneLegacyGuards(hncDir string, now int64) rmacStateFile {
+	rmacMu.Lock()
+	st := loadRMACState(hncDir)
+	var rules map[string]ruleState
+	if st.readErr == nil && len(st.Guarded) > 0 {
+		rmacMu.Unlock()
+		var err error
+		rules, err = readRuleStates(hncDir)
+		if _, statErr := os.Lstat(rulesFilePath(hncDir)); err != nil || statErr != nil {
+			return st
+		}
+		rmacMu.Lock()
+		st = loadRMACState(hncDir)
+	}
+	defer rmacMu.Unlock()
+	changed := pruneRMACAutoInherited(st.AutoInherited, now)
+	for mac, g := range st.Guarded {
+		if rules == nil || !validMAC(mac) {
+			continue
+		}
+		r := rules[strings.ToLower(mac)]
+		if g.Mode == "quarantine" && !r.bl || (g.Mode == "limit" || g.Mode == "throttle") && !r.limit {
+			delete(st.Guarded, mac)
+			changed = true
+		}
+	}
+	if changed {
+		st.readErr = saveRMACStateAt(hncDir, st, now)
+	}
+	return st
+}
+
+func rmacReconnected(arch *macMergeArchive, raw any, now int64) bool {
+	if rmacLiveIP(raw, now) == "" {
+		return false
+	}
+	dm, _ := raw.(map[string]any)
+	ls, _ := toInt64(dm["last_seen"])
+	rx, _ := toInt64(dm["rx_bytes"])
+	tx, _ := toInt64(dm["tx_bytes"])
+	return !arch.OldInDevicesAtMerge || ls > arch.OldLastSeenAtMerge && ls > arch.MergedAt ||
+		arch.OldBytesAtMerge > 0 && max(rx, 0)+max(tx, 0) > arch.OldBytesAtMerge
+}
+
+func (st *rmacStateFile) canAutoMigrate(a, b string) bool {
+	if st.readErr != nil {
+		return false
+	}
+	for k := range st.Guarded {
+		if strings.EqualFold(k, a) || strings.EqualFold(k, b) {
+			return false
+		}
+	}
+	return true
 }
 
 // rmacReconcile 在后台 MacMergeLoop 周期或策略变更异步唤醒协程内串行执行:
-//  0. 自动解除旧版本遗留的陌生随机 MAC 默认限速/隔离护栏, 并裁剪过期 AutoInherited;
+//  0. 核对旧版本遗留的陌生随机 MAC 默认限速/隔离护栏, 并裁剪过期 AutoInherited;
 //     0.5 旧 MAC 重新上线自动无损秒拆(核验合并后真实重连水位);
 //  1. 高置信度随机 MAC 自动无感继承(旧设备离线 + 未命中 MutexApart + 综合评分 >= auto_inherit_score);
 //  2. 离线短命无规则随机 MAC 自动清理陈旧邻居与记录, 防止 /24 租约池膨胀。
@@ -236,33 +314,12 @@ func (s *server) rmacReconcile(now time.Time) {
 	pol := loadRMACPolicy(s.hncDir)
 	nowU := now.Unix()
 
-	// 0. 自动清理 v5.37 遗留的默认限速/隔离护栏状态 + AutoInherited 30 天长稳裁剪(1024 上限 / 90 天 TTL)
-	rmacMu.Lock()
-	st0 := loadRMACState(s.hncDir)
-	legacyGuarded := make(map[string]rmacGuardEntry, len(st0.Guarded))
-	for m, g := range st0.Guarded {
-		legacyGuarded[m] = g
+	if s.draining.Load() {
+		return
 	}
-	if len(legacyGuarded) == 0 && pruneRMACAutoInherited(st0.AutoInherited, nowU) {
-		saveRMACStateAt(s.hncDir, st0, nowU)
-	}
-	rmacMu.Unlock()
-	if len(legacyGuarded) > 0 {
-		for mac, g := range legacyGuarded {
-			s.actionMu.Lock()
-			if g.Mode == "quarantine" {
-				_ = actionBLDel(s.hncDir, map[string]string{"mac": mac})
-			} else {
-				_ = actionRuleClear(s.hncDir, map[string]string{"mac": mac})
-			}
-			s.actionMu.Unlock()
-		}
-		rmacMu.Lock()
-		stClean := loadRMACState(s.hncDir)
-		stClean.Guarded = nil
-		pruneRMACAutoInherited(stClean.AutoInherited, nowU)
-		saveRMACStateAt(s.hncDir, stClean, nowU)
-		rmacMu.Unlock()
+	st0 := pruneLegacyGuards(s.hncDir, nowU)
+	if st0.readErr != nil {
+		return
 	}
 
 	devsRaw := readJSONMap(filepath.Join(s.hncDir, "data", "devices.json"))
@@ -270,7 +327,7 @@ func (s *server) rmacReconcile(now time.Time) {
 	onlineIPSet := map[string]bool{}
 	offlineIPs := map[string][]string{}
 	lastSeenMap := map[string]int64{}
-	bytesMap := map[string]int64{}
+	byMAC := map[string]any{}
 	for m, v := range devsRaw {
 		dm, _ := v.(map[string]interface{})
 		if dm == nil {
@@ -278,18 +335,10 @@ func (s *server) rmacReconcile(now time.Time) {
 		}
 		mac := strings.ToLower(strings.TrimSpace(m))
 		ls, _ := toInt64(dm["last_seen"])
-		rx, _ := toInt64(dm["rx_bytes"])
-		tx, _ := toInt64(dm["tx_bytes"])
-		if rx < 0 {
-			rx = 0
-		}
-		if tx < 0 {
-			tx = 0
-		}
 		lastSeenMap[mac] = ls
-		bytesMap[mac] = rx + tx
+		byMAC[mac] = dm
 		ip := strings.TrimSpace(asString(dm["ip"]))
-		if ip != "" && ip != "-" && (ls == 0 || nowU-ls <= 120) {
+		if rmacLiveIP(v, nowU) != "" {
 			onlineIP[mac] = ip
 			onlineIPSet[ip] = true
 		} else {
@@ -319,12 +368,7 @@ func (s *server) rmacReconcile(now time.Time) {
 				if arch == nil {
 					continue
 				}
-				ls := lastSeenMap[oldMAC]
-				curBytes := bytesMap[oldMAC]
-				reconnected := !arch.OldInDevicesAtMerge ||
-					(ls > arch.OldLastSeenAtMerge && ls > arch.MergedAt) ||
-					(arch.OldBytesAtMerge > 0 && curBytes > arch.OldBytesAtMerge)
-				if !reconnected {
+				if !st0.canAutoMigrate(oldMAC, toMAC) || !rmacReconnected(arch, byMAC[oldMAC], nowU) {
 					continue
 				}
 				oldName := arch.FromName
@@ -339,9 +383,20 @@ func (s *server) rmacReconcile(now time.Time) {
 					toName = toMAC
 				}
 				s.actionMu.Lock()
-				_, err := s.deviceUnmerge(oldMAC, toMAC, true, now)
+				// 等待其他动作期间，用户可能已经改绑、拆分或重新合并，设备也可能再次离线。
+				latest := findMacMergeArchive(s.hncDir, oldMAC, toMAC, nowU)
+				devLatest := readJSONMap(filepath.Join(s.hncDir, "data", "devices.json"))
+				if s.draining.Load() || latest == nil || latest.MergedAt != arch.MergedAt || !rmacReconnected(latest, devLatest[oldMAC], nowU) {
+					s.actionMu.Unlock()
+					continue
+				}
+				res, err := s.deviceUnmerge(oldMAC, toMAC, true, now)
 				s.actionMu.Unlock()
 				if err == nil {
+					detail := fmt.Sprintf("检测到旧设备「%s」(%s)重新连入热点，已自动拆分与「%s」(%s)的合并", oldName, oldMAC, toName, toMAC)
+					if len(res.Warnings) > 0 {
+						detail += "，部分设置待核验"
+					}
 					cfg := alert.NewConfig(s.hncDir)
 					if alert.LoadConfig(cfg.AlertsConfigPath).Enabled {
 						_ = alert.Append(cfg.AlertsJSONLPath, alert.Alert{
@@ -349,7 +404,7 @@ func (s *server) rmacReconcile(now time.Time) {
 							Ts:     nowU,
 							Kind:   "mac_merge_unmerge_auto",
 							MAC:    oldMAC,
-							Detail: fmt.Sprintf("检测到被合并的旧设备「%s」(%s)重新连入热点活跃，已自动无损拆分与「%s」(%s)的合并并恢复双方设置", oldName, oldMAC, toName, toMAC),
+							Detail: detail,
 							Extra: map[string]interface{}{
 								"from_mac": oldMAC, "to_mac": toMAC,
 								"old_mac": oldMAC, "new_mac": toMAC,
@@ -362,7 +417,10 @@ func (s *server) rmacReconcile(now time.Time) {
 		}
 	}
 
-	rulesSnap := readJSONMap(filepath.Join(s.hncDir, "data", "rules.json"))
+	rulesSnap, rulesErr := readControlRules(s.hncDir, nil)
+	if rulesErr != nil && !os.IsNotExist(rulesErr) {
+		return
+	}
 	blSet := rmacBlacklistedMACSet(rulesSnap)
 	names, _ := loadDeviceNames(filepath.Join(s.hncDir, deviceNamesRelPath))
 
@@ -385,7 +443,7 @@ func (s *server) rmacReconcile(now time.Time) {
 				continue
 			}
 			best := cands[0]
-			if best.Score < pol.AutoInheritScore || onlineIP[best.OldMAC] != "" {
+			if best.Score < pol.AutoInheritScore || best.Score > 100 || onlineIP[best.OldMAC] != "" || !st0.canAutoMigrate(newMAC, best.OldMAC) {
 				continue
 			}
 			if _, gone := aliases[newMAC]; gone {
@@ -410,7 +468,12 @@ func (s *server) rmacReconcile(now time.Time) {
 
 			s.actionMu.Lock()
 			polLatest := loadRMACPolicy(s.hncDir)
-			blLatest := rmacBlacklistedMACSet(readJSONMap(filepath.Join(s.hncDir, "data", "rules.json")))
+			latestRules, rulesErr := readControlRules(s.hncDir, nil)
+			blLatest := rmacBlacklistedMACSet(latestRules)
+			devLatest := readJSONMap(filepath.Join(s.hncDir, "data", "devices.json"))
+			rmacMu.Lock()
+			stLatest := loadRMACState(s.hncDir)
+			rmacMu.Unlock()
 			macMergeMu.Lock()
 			mfLatest := loadMacMergeFile(s.hncDir)
 			_, disNow := mfLatest.Dismissed[macMergeDismissKey(newMAC, best.OldMAC)]
@@ -422,13 +485,19 @@ func (s *server) rmacReconcile(now time.Time) {
 			_, newGone := alLatest[newMAC]
 			_, oldGone := alLatest[best.OldMAC]
 			blBlocked := blLatest[strings.ToLower(best.OldMAC)] &&
-				!rmacHasMatchedRealHostname(npLatest, opLatest, devsRaw[newMAC], devsRaw[best.OldMAC])
+				!rmacHasMatchedRealHostname(npLatest, opLatest, devLatest[newMAC], devLatest[best.OldMAC])
 
+			latest := mfLatest.Suggestions[newMAC]
+			stale := s.draining.Load() || !stLatest.canAutoMigrate(newMAC, best.OldMAC) ||
+				(rulesErr != nil && !os.IsNotExist(rulesErr)) || rmacLiveIP(devLatest[newMAC], nowU) == "" || rmacLiveIP(devLatest[best.OldMAC], nowU) != "" ||
+				len(latest) == 0 || latest[0].OldMAC != best.OldMAC || latest[0].Score != best.Score
 			var err error
-			if !polLatest.AutoInherit || best.Score < polLatest.AutoInheritScore || disNow || apartNow || newGone || oldGone || blBlocked {
+			partial := false
+			if stale || !polLatest.AutoInherit || best.Score < polLatest.AutoInheritScore || disNow || apartNow || newGone || oldGone || blBlocked {
 				err = errors.New("stale auto-inherit candidate")
 			} else {
-				_, err = s.deviceMerge(best.OldMAC, newMAC, true, now)
+				var res *mergeResult
+				res, err = s.deviceMerge(best.OldMAC, newMAC, true, now)
 				if err == nil {
 					rmacMu.Lock()
 					st := loadRMACState(s.hncDir)
@@ -438,7 +507,7 @@ func (s *server) rmacReconcile(now time.Time) {
 						Score:   best.Score,
 						Ts:      nowU,
 					}
-					saveRMACStateAt(s.hncDir, st, nowU)
+					partial = saveRMACStateAt(s.hncDir, st, nowU) != nil || len(res.Warnings) > 0
 					rmacMu.Unlock()
 				}
 			}
@@ -446,6 +515,10 @@ func (s *server) rmacReconcile(now time.Time) {
 
 			if err == nil {
 				aliases[best.OldMAC] = newMAC
+				detail := fmt.Sprintf("设备更换随机 MAC 后已自动继承「%s」(置信度 %d)", oldName, best.Score)
+				if partial {
+					detail += "，部分设置待核验"
+				}
 				cfg := alert.NewConfig(s.hncDir)
 				if alert.LoadConfig(cfg.AlertsConfigPath).Enabled {
 					_ = alert.Append(cfg.AlertsJSONLPath, alert.Alert{
@@ -453,7 +526,7 @@ func (s *server) rmacReconcile(now time.Time) {
 						Ts:     nowU,
 						Kind:   "mac_merge_auto",
 						MAC:    newMAC,
-						Detail: fmt.Sprintf("设备更换随机 MAC 后已无感自动继承「%s」(置信度 %d)", oldName, best.Score),
+						Detail: detail,
 					})
 				}
 			}
@@ -528,7 +601,10 @@ var rmacExecNeighDel = func(ipStr, iface string) {
 }
 
 func actionRMACPolicySet(s *server, p map[string]string) actionResp {
-	cur := loadRMACPolicy(s.hncDir)
+	cur, err := checkedRMACPolicy(s.hncDir)
+	if err != nil {
+		return actionResp{Error: "read failed", Detail: err.Error()}
+	}
 	if v, ok := p["auto_inherit"]; ok && strings.TrimSpace(v) != "" {
 		b, valid := parseBoolStr(v)
 		if !valid {
@@ -680,4 +756,3 @@ func rmacValidCleanIP(s string) bool {
 	ip := net.ParseIP(s)
 	return ip != nil && !ip.IsUnspecified() && !ip.IsLoopback() && !ip.IsMulticast()
 }
-
