@@ -136,7 +136,7 @@ if [ -f "$HNC_DIR/bin/hotspot_autostart.sh" ]; then
     HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hotspot_autostart.sh" cancel-pending >> "$LOG" 2>&1 ||
         cleanup_error "cannot cancel queued hotspot worker"
 fi
-_cleanup_stop_group service sentinel watchdog dpid_guard launcher dpid hotspot httpd
+_cleanup_stop_group service sentinel watchdog dpid_guard launcher dpid dpid.child hotspot httpd
 _guard="${0%/*}/hnc_offload_guard.sh"
 [ -f "$_guard" ] || _guard="$HNC_DIR/bin/hnc_offload_guard.sh"
 if [ -f "$_guard" ]; then

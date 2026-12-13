@@ -225,7 +225,7 @@ hnc_pid_for_role() {
         service|sentinel) hnc_is_service_sh_pid "$_p" ;;
         watchdog) pid_matches "$_p" hnc_watchdog || hnc_is_script_pid "$_p" "bin/watchdog.sh" ;;
         dpid_guard|launcher) pid_matches "$_p" hnc_launcher ;;
-        dpid) pid_matches "$_p" hnc_dpid ;;
+        dpid|dpid.child) pid_matches "$_p" hnc_dpid ;;
         hotspotd) pid_matches "$_p" hotspotd ;;
         hotspot) hnc_is_script_pid "$_p" "bin/hotspot_autostart.sh" || hnc_is_service_sh_pid "$_p" ;;
         httpd) pid_matches "$_p" hnc_httpd ;;

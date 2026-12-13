@@ -5,7 +5,7 @@
  *   - fork + execv 启动 hnc_dpid
  *   - 子进程挂掉自动重启 (带 crash loop 保护)
  *   - 优雅处理 SIGTERM / SIGINT / SIGHUP
- *   - 写 PID 文件 (dpid.pid + dpid_guard.pid)
+ *   - 登记自身及子进程 (dpid_guard.pid + dpid.child.pid)，持锁的 DPID 自行发布 dpid.pid
  *   - 维护 crash flag 给上游知道发生过崩溃
  *   - 检测自身重复启动 (基于 dpid_guard.pid)
  *
@@ -62,6 +62,7 @@
 #define DPID_CONFIG             "/data/local/hnc/etc/dpi_config.json"
 #define DPID_LOCK               "/data/local/hnc/run/dpid.lock"
 #define PID_DPID                "/data/local/hnc/run/dpid.pid"
+#define PID_CHILD               "/data/local/hnc/run/dpid.child.pid"
 #define PID_GUARD               "/data/local/hnc/run/dpid_guard.pid"
 #define CRASH_FLAG              "/data/local/hnc/run/dpid.crashflag"
 #define LOG_LAUNCHER            "/data/local/hnc/logs/dpid_launcher.log"
@@ -890,9 +891,9 @@ static pid_t spawn_dpid(void)
 		_exit(127);
 	}
 
-	/* 父进程 */
-	if (write_pid_file(PID_DPID, pid) != 0 && read_pid_file(PID_DPID) != pid)
-		log_msg("could not publish verified %s", PID_DPID);
+	/* fork 成功时子进程尚未取得 dpid.lock。不得覆盖现有持有者的登记。 */
+	if (write_pid_file(PID_CHILD, pid) != 0 && read_pid_file(PID_CHILD) != pid)
+		log_msg("could not publish verified %s", PID_CHILD);
 	g_child_pid = pid;
 	log_msg("dpid spawned, pid=%d", (int)pid);
 	return pid;
@@ -924,7 +925,7 @@ static int wait_dpid(pid_t pid, int *out_rc, int *out_signum)
 	}
 
 	g_child_pid = 0;
-	unlink_pid_if_match(PID_DPID, pid); /* 仅当 dpid.pid 内 PID 匹配刚退出的子进程时才删 */
+	unlink_pid_if_match(PID_CHILD, pid); /* 仅清理 launcher 登记的本次子进程 */
 
 	if (WIFEXITED(status)) {
 		int rc = WEXITSTATUS(status);
@@ -1088,7 +1089,7 @@ static int run_supervise_loop(void)
 				;
 		}
 		g_child_pid = 0;
-		unlink_pid_if_match(PID_DPID, cpid);
+		unlink_pid_if_match(PID_CHILD, cpid);
 	}
 
 	return 0;
