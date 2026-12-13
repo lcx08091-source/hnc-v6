@@ -175,7 +175,7 @@ func (s *server) syncConnFilters(x connSources, prev filterSync, force bool) act
 
 func (s *server) connBlockApplyLocked(force bool) actionResp {
 	prev := lastFilterSync(s.hncDir, connSyncFile)
-	x, err := readConnSources(s.hncDir, prev)
+	x, err := s.readConnSources(prev)
 	if err != nil {
 		return filterRejected("read failed", err.Error())
 	}
@@ -191,6 +191,11 @@ func (s *server) connBlockSyncLocked(force bool) (string, error) {
 }
 
 func (s *server) connBlockRefresh() {
+	// 前台写入已经串行化。后台轮次不排队，也不让 API 在 60 秒脚本后再等待一次。
+	if s.draining.Load() || !s.actionMu.TryLock() {
+		return
+	}
+	defer s.actionMu.Unlock()
 	s.retryEncdns(time.Now())
 	connBlockMu.Lock()
 	r := s.connBlockApplyLocked(false)

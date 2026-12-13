@@ -298,3 +298,75 @@ func TestFilterConnPartialOrPending(t *testing.T) {
 	filterStubConn(t, dir)
 	assertFilter(t, actionConnBlockAdd(s, p), true, "verified", "verified", "verified")
 }
+
+func TestFilterReadOnlyObservationAndTransientLoss(t *testing.T) {
+	dir, s := filterEnv(t)
+	// GET 能读取空白首装状态，不能替用户移入默认配置或伪造已应用回执。
+	read := func() int {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.apiEncdns(rec, httptest.NewRequest("GET", "/api/encdns", nil))
+		return rec.Code
+	}
+	if read() != 200 {
+		t.Fatal("fresh install lost defaults")
+	}
+	for _, path := range []string{encdnsPath(dir), connBlocksPath(dir), appControlsPath(dir)} {
+		var file string
+		switch path {
+		case encdnsPath(dir):
+			file = `{"policy":"dot","devices":{}}`
+		case connBlocksPath(dir):
+			file = `{"items":[]}`
+		default:
+			file = `{"category_blocks":[],"time_limits":[]}`
+		}
+		filterWrite(t, path, file)
+		_, ok, _ := s.blocksForAPI(filterMAC, time.Now())
+		if read() != 200 || !ok {
+			t.Fatal("could not observe initial source", path)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if path == encdnsPath(dir) {
+			if read() != 503 {
+				t.Fatal("transient loss was mistaken for default off")
+			}
+		} else if _, ok, _ := s.blocksForAPI(filterMAC, time.Now()); ok {
+			t.Fatal("missing source shown as empty list", path)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatal("GET wrote defaults", path)
+		}
+		filterWrite(t, path, file)
+	}
+	for _, marker := range []string{encSyncFile, connSyncFile} {
+		if _, err := os.Stat(filepath.Join(dir, "run", marker)); !os.IsNotExist(err) {
+			t.Fatalf("GET published receipt %s", marker)
+		}
+	}
+}
+func TestFilterRefreshYieldsToForegroundWriter(t *testing.T) {
+	dir, s := filterEnv(t)
+	filterStubConn(t, dir)
+	filterWrite(t, connBlocksPath(dir), `{"items":[{"mac":"aa:bb:cc:00:00:07","kind":"ip","value":"198.51.100.55"}]}`)
+	s.actionMu.Lock()
+	done := make(chan struct{})
+	go func() { s.connBlockRefresh(); close(done) }()
+	select {
+	case <-done:
+		s.actionMu.Unlock()
+	case <-time.After(2 * time.Second):
+		s.actionMu.Unlock()
+		<-done
+		t.Fatal("background sync waited for foreground queue")
+	}
+	if _, err := os.Stat(connBlocksFlat(dir)); !os.IsNotExist(err) {
+		t.Fatal("background refresh competed with foreground")
+	}
+	s.connBlockRefresh()
+	if got := filterRead(t, filepath.Join(dir, "run", "synced")); got != filterMAC+" 198.51.100.55\n" {
+		t.Fatal(got)
+	}
+}

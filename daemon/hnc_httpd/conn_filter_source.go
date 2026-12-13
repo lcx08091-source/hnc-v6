@@ -77,12 +77,19 @@ func decodeAppControls(b []byte) (appControlsFile, error) {
 	return f, nil
 }
 
-func readConnSources(dir string, prev filterSync) (connSources, error) {
+func (s *server) readConnSources(prev filterSync) (connSources, error) {
+	dir := s.hncDir
+	seen := s.filterSeen.Load()
+	prev.HadConfig = prev.HadConfig || seen&seenConnBlocks != 0
+	prev.HadApps = prev.HadApps || seen&seenAppControls != 0
 	var x connSources
 	var err error
 	x.blockData, err = filterConfigBytes(dir, connBlocksPath(dir), prev.HadConfig)
 	if err != nil {
 		return x, err
+	}
+	if x.blockData != nil {
+		s.filterSeen.Or(seenConnBlocks)
 	}
 	x.blocks, err = decodeConnBlocks(x.blockData)
 	if err != nil {
@@ -91,6 +98,9 @@ func readConnSources(dir string, prev filterSync) (connSources, error) {
 	x.appData, err = filterConfigBytes(dir, appControlsPath(dir), prev.HadApps)
 	if err != nil {
 		return x, err
+	}
+	if x.appData != nil {
+		s.filterSeen.Or(seenAppControls)
 	}
 	x.apps, err = decodeAppControls(x.appData)
 	return x, err
@@ -165,7 +175,7 @@ func (s *server) effectiveBlocks(x connSources, now time.Time) connBlockFile {
 
 func (s *server) blocksForAPI(mac string, now time.Time) ([]connBlock, bool, bool) {
 	prev := lastFilterSync(s.hncDir, connSyncFile)
-	x, err := readConnSources(s.hncDir, prev)
+	x, err := s.readConnSources(prev)
 	if err != nil {
 		return nil, false, true
 	}

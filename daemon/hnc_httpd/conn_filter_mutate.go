@@ -74,7 +74,7 @@ func (s *server) editConnBlocks(edit connEdit) actionResp {
 		return filterRejected("write failed", err.Error())
 	}
 	prev := lastFilterSync(dir, connSyncFile)
-	x, err := readConnSources(dir, prev)
+	x, err := s.readConnSources(prev)
 	if err != nil {
 		unlock()
 		return filterRejected("read failed", err.Error())
@@ -96,6 +96,7 @@ func (s *server) editConnBlocks(edit connEdit) actionResp {
 			return filterRejected("write failed", err.Error())
 		}
 		x.blockData = b
+		s.filterSeen.Or(seenConnBlocks)
 	}
 	unlock()
 	force := changed || prev.State != "" && prev.State != actionStepVerified

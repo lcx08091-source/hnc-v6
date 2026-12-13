@@ -45,6 +45,7 @@ type server struct {
 	blackboxLoopMode         atomic.Int32
 	draining                 atomic.Bool
 	manualRepair             atomic.Bool
+	filterSeen               atomic.Uint32 // 只读配置存在性，仅当前服务实例有效
 
 	blackboxWakeOnce       sync.Once
 	blackboxWakeCh         chan struct{}

@@ -28,6 +28,12 @@ type filterSync struct {
 }
 
 const (
+	seenConnBlocks uint32 = 1 << iota
+	seenAppControls
+	seenEncdns
+)
+
+const (
 	connSyncFile = "conn_blocks.sync"
 	encSyncFile  = "encdns.sync"
 )

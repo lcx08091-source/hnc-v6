@@ -80,6 +80,15 @@ func readEncdns(dir string, prev filterSync) (encdnsConf, []byte, error) {
 	return c, b, err
 }
 
+func (s *server) readEncdns(prev filterSync) (encdnsConf, []byte, error) {
+	prev.HadConfig = prev.HadConfig || s.filterSeen.Load()&seenEncdns != 0
+	c, raw, err := readEncdns(s.hncDir, prev)
+	if raw != nil {
+		s.filterSeen.Or(seenEncdns)
+	}
+	return c, raw, err
+}
+
 func loadEncdns(dir string) encdnsConf {
 	// 兼容只读旧调用者。写入与规则应用一律使用能区分读取失败的 readEncdns。
 	c, _, _ := readEncdns(dir, lastFilterSync(dir, encSyncFile))
@@ -127,7 +136,7 @@ func actionEncdnsSet(s *server, p map[string]string) actionResp {
 		return filterRejected("write failed", err.Error())
 	}
 	prev := lastFilterSync(dir, encSyncFile)
-	c, old, err := readEncdns(dir, prev)
+	c, old, err := s.readEncdns(prev)
 	if err != nil {
 		unlock()
 		return filterRejected("read failed", err.Error())
@@ -164,6 +173,7 @@ func actionEncdnsSet(s *server, p map[string]string) actionResp {
 		// 只有本代同一目标已读回才允许幂等快返，避免清掉已累计的计数器。
 		return actionResp{OK: true, Status: actionStatusApplied, Detail: "no change"}.withStep("config", actionStepVerified).withStep("firewall", actionStepSkipped)
 	}
+	s.filterSeen.Or(seenEncdns)
 	return s.applyEncdnsLocked(c, data, prev)
 }
 
@@ -213,7 +223,7 @@ func (s *server) retryEncdns(now time.Time) {
 	if !prev.HadConfig || prev.State == actionStepVerified {
 		return
 	}
-	c, data, err := readEncdns(s.hncDir, prev)
+	c, data, err := s.readEncdns(prev)
 	if err != nil || (prev.Target == encdnsTarget(s.hncDir, c, data) && prev.cooling(now)) {
 		return
 	}
@@ -328,7 +338,7 @@ func (s *server) apiEncdns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	prev := lastFilterSync(s.hncDir, encSyncFile)
-	c, data, err := readEncdns(s.hncDir, prev)
+	c, data, err := s.readEncdns(prev)
 	if err != nil {
 		configReadUnavailable(w, "加密 DNS 策略")
 		return
