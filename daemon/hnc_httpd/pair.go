@@ -480,11 +480,14 @@ func (s *server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	// 自己解 cookie. cookie 不存在或无效都 fall-through 到清浏览器 cookie + 200.
 	cookie, err := r.Cookie(CookieName)
 	if err == nil && cookie != nil && cookie.Value != "" {
-		tokenID, _, verr := VerifyCookie(s.tokens, cookie.Value)
+		tokenID, verified, verr := s.tokens.verifyCookie(r.Context(), cookie.Value, false, s.syncRemoteSessions)
+		if verr == errSessionUnavailable {
+			http.SetCookie(w, clearCookieForReq(r))
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "revoke_persist_failed", "detail": revokeFailureDetail})
+			return
+		}
 		if verr == nil && tokenID != "" {
-			// v5.9.0: 统一走 Revoke(单写者入口),取代 Get+Put 手工翻转
-			// (rc2 修 G5 的"单次 saveAtomic"性质不变)。
-			if _, err := s.tokens.revoke([]string{tokenID}, false); err != nil {
+			if _, err := s.tokens.revokeMatching([]string{tokenID}, false, &verified); err != nil {
 				log.Printf("logout: save failed: %v", err)
 				http.SetCookie(w, clearCookieForReq(r))
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "revoke_persist_failed", "detail": revokeFailureDetail})

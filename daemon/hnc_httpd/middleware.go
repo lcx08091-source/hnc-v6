@@ -7,14 +7,11 @@
 // authMiddleware:
 //   1. public 路径直接放行(/pair, /api/pair/verify, /css/*, /js/*)
 //   2. 读 cookie hnc_token,无则 302 /pair(或 API 401)
-//   3. VerifyCookie → O(1) 查 tokens + 单次 bcrypt
-//   4. 失败 → 清 cookie(MaxAge=-1 + Expires=1970 双保险) + 302/401
-//   5. 成功 → 更新 last_seen + 把 TokenID 塞进 context + 放行
+//   3. 合并相同 Cookie 的并发比对，慢路径后再同步撤销
+//   4. 确认失效才清 Cookie 并返回 302/401。状态不可核对时返回 503
+//   5. 在锁内复查会话代次和续期，再向处理器传递身份
 //
-// remote_auth_required 开关(v2.1 §10.3):
-//   rules.json.remote_auth_required=false 时, 无 cookie 也放行(过渡期友好)
-//   true 时强制鉴权(Patch 3 会强升 true)
-//   2.b 默认 false, 用户 opt-in 启用
+// 受保护的远程入口默认要求会话。旧配置的开关不会放行匿名请求。
 
 package main
 
@@ -241,14 +238,6 @@ func (s *server) authMiddleware(next http.Handler) http.Handler {
 			// 不 return · 继续走下面 cookie 鉴权路径
 		}
 
-		// v5.9.0: 先消费 shell 侧的撤销请求(run/token_revoke.request),
-		// 再做 token 校验 —— CLI 撤销对下一个请求即刻生效,零延迟窗口。
-		// ENOENT 快路径只是一次 stat,与下面 SyncIfChanged 的 stat 同级开销。
-		s.consumeTokenRevokeRequests("request")
-		// 同步 tokens.json 如果被外部整文件替换过(json_doctor 恢复/手工修复;
-		// 运行期唯一写者是本进程,见 tokens.go 单写者声明)
-		_ = s.tokens.SyncIfChanged()
-
 		cookie, err := r.Cookie(CookieName)
 		if err != nil || cookie.Value == "" {
 			// rc30.12.18: 默认拒绝重构.
@@ -276,15 +265,17 @@ func (s *server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		tokenID, tok, err := VerifyCookie(s.tokens, cookie.Value)
+		tokenID, tok, err := s.tokens.verifyCookie(r.Context(), cookie.Value, true, s.syncRemoteSessions)
+		if err == errSessionUnavailable || r.Context().Err() != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "session_unavailable", "detail": "会话状态暂时无法核实，请稍后重试"})
+			return
+		}
 		if err != nil {
 			// cookie 无效,清掉
 			respondUnauthorized(w, r, true)
 			return
 		}
 
-		// 成功:更新 last_seen + 塞 context
-		s.tokens.UpdateLastSeen(tokenID)
 		log.Printf("auth ok: %s %s tid=%s ip=%s",
 			r.Method, r.URL.Path, TokenIDLogPrefix(tokenID), ipOnly(r.RemoteAddr))
 

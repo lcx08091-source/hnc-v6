@@ -9,22 +9,23 @@ import (
 
 // v5.12: bcrypt 结果缓存 —— 相同 cookie 命中; token 换密钥(Hash 变)或过期即失效。
 func TestVerifyCacheInvalidatesOnHashChange(t *testing.T) {
+	var c cookieChecks
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	var k [32]byte
 	k[0] = 7
-	verifyCachePut(k, "tid", "hashA")
-	if !verifyCacheHit(k, "tid", "hashA") {
+	c.putLocked(k, "tid", "hashA")
+	if !c.hitLocked(k, "tid", "hashA") {
 		t.Fatal("expected hit")
 	}
-	if verifyCacheHit(k, "tid", "hashB") {
+	if c.hitLocked(k, "tid", "hashB") {
 		t.Fatal("hash changed must miss")
 	}
-	verifyCachePut(k, "tid", "hashA")
-	verifyCacheMu.Lock()
-	e := verifyCache[k]
+	c.putLocked(k, "tid", "hashA")
+	e := c.cache[k]
 	e.expires = time.Now().Add(-time.Second)
-	verifyCache[k] = e
-	verifyCacheMu.Unlock()
-	if verifyCacheHit(k, "tid", "hashA") {
+	c.cache[k] = e
+	if c.hitLocked(k, "tid", "hashA") {
 		t.Fatal("expired entry must miss")
 	}
 }

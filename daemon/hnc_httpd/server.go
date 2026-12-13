@@ -1298,7 +1298,8 @@ var tokenRevokeIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{8,256}$`)
 // 删掉另一个 goroutine 刚 rename 出、尚未读取的 .working,该批撤销永久丢失。
 // 调用点: 启动时(startup)、middleware 每请求鉴权前(request,ENOENT
 // 一次 stat 即返回 —— 保证撤销零延迟生效)、pruneLoop 60s 兜底(poll)。
-func (s *server) consumeTokenRevokeRequests(reason string) {
+// 返回 false 表示当前无法确认撤销队列已处理，远程请求需稍后重试。
+func (s *server) consumeTokenRevokeRequests(reason string) bool {
 	marker := filepath.Join(s.hncDir, "run", "token_revoke.request")
 	work := marker + ".working"
 
@@ -1306,10 +1307,11 @@ func (s *server) consumeTokenRevokeRequests(reason string) {
 	// 这是 middleware 每请求调用的常态(两次 stat,与下方 SyncIfChanged 同级
 	// 开销),不进临界区、不与任何请求排队。漏检不丢数据:此刻才被 shell
 	// 追加出来的 marker 完好留在盘上,由下一个请求或 60s poll 消费。
-	_, errWork := os.Lstat(work)
+	// 先查改名前的路径。并发消费者将 marker 换名为 work 时不能漏过两者。
 	_, errMarker := os.Lstat(marker)
+	_, errWork := os.Lstat(work)
 	if os.IsNotExist(errWork) && os.IsNotExist(errMarker) {
-		return
+		return true
 	}
 
 	s.revokeMu.Lock()
@@ -1361,21 +1363,29 @@ func (s *server) consumeTokenRevokeRequests(reason string) {
 	// 存储不可写时，已处理的队列不应每个 HTTP 请求都反复写盘。
 	// 新的撤销请求与定时补偿不受限制。
 	if reason == "request" && os.IsNotExist(errMarker) && s.tokens.pendingRevocation() {
-		return
+		return false
 	}
 	if !apply(work, true) {
 		if _, err := os.Lstat(marker); err == nil {
 			apply(marker, false)
 		}
-		return
+		return false
 	}
-	if st, err := os.Lstat(marker); err != nil || !st.Mode().IsRegular() {
-		return
+	st, err := os.Lstat(marker)
+	if err != nil {
+		return os.IsNotExist(err)
 	}
-	if err := os.Rename(marker, work); err != nil {
-		return
+	if !st.Mode().IsRegular() || os.Rename(marker, work) != nil {
+		return false
 	}
-	apply(work, true)
+	return apply(work, true)
+}
+
+func (s *server) syncRemoteSessions() error {
+	if !s.consumeTokenRevokeRequests("request") {
+		return errSessionUnavailable
+	}
+	return s.tokens.SyncIfChanged()
 }
 
 // pruneLoop Patch 2.b: 监视 $RUN/httpd_prune_request marker 触发 tokens.Prune()

@@ -5,7 +5,7 @@
 //   TokenID: 8 字节 random base64url (约 11 字符,非保密,审计可记)
 //   Secret:  24 字节 random base64url (约 32 字符,永不存磁盘 / 永不 log)
 //   签发: bcrypt(Secret, cost=10) 存 tokens[TokenID].hash
-//   验证: 解析 TokenID → O(1) 查 tokens → 1 次 bcrypt(Secret vs hash) → 恒定 100ms
+//   验证: 解析 TokenID → O(1) 查 tokens → 缓存命中或合并同一会话的 bcrypt 比对 → 复核会话
 //
 // 安全属性(Gemini v2 审查 1.1 核心):
 //   - TokenID 未命中 tokens map → 立即返回 false,不碰 bcrypt(关闭 CPU DoS 向量)
@@ -15,6 +15,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -95,54 +96,49 @@ func randomBase64URL(n int) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-// VerifyCookie 验证 cookie value 是否有效。
-// 成功返回 (tokenID, token, nil)。失败返回 (_, _, err)。
-// 可能的失败原因:
-//   - cookie 格式错(不是 TokenID.Secret)
-//   - TokenID 不存在 tokens 中(此时不做 bcrypt,防 DoS)
-//   - token 已 revoked
-//   - token 硬过期(last_seen > 60 天)
-//   - Secret 错(bcrypt 不匹配)
-//
-// 调用者应先调 store.SyncIfChanged() 保证 tokens 是最新的。
+// VerifyCookie 核对会话，不续期。HTTP 入口还要处理 CLI 撤销和请求取消。
 func VerifyCookie(store *TokensStore, cookieValue string) (string, Token, error) {
-	tokenID, secret, err := parseCookie(cookieValue)
+	return store.verifyCookie(context.Background(), cookieValue, false, store.SyncIfChanged)
+}
+
+var (
+	errSessionUnavailable = errors.New("session temporarily unavailable")
+	errSecretMismatch     = errors.New("secret mismatch")
+)
+
+// 共享的只有同一份凭据与同一散列的比对结果。每个请求在返回前分别检查会话，
+// 慢路径结束后还要重新消费等待期间的撤销并同步磁盘。存储锁不跨越 bcrypt。
+func (s *TokensStore) verifyCookie(ctx context.Context, value string, renew bool, refresh func() error) (string, Token, error) {
+	id, secret, err := parseCookie(value)
 	if err != nil {
 		return "", Token{}, err
 	}
-
-	tok, ok := store.Get(tokenID)
-	if !ok {
-		// 关键: TokenID 不存在时立即返回,不碰 bcrypt
-		// 这是防御 O(N) CPU DoS 的核心
-		return "", Token{}, errors.New("unknown token")
+	if ctx.Err() != nil || refresh() != nil {
+		return "", Token{}, errSessionUnavailable
 	}
-
-	if tok.Revoked {
-		return "", Token{}, errors.New("token revoked")
+	tok, err := s.currentSession(ctx, id, nil, false)
+	if err != nil {
+		return "", Token{}, err
 	}
-
-	// 硬过期
-	if tok.LastSeen > 0 && time.Now().Unix()-tok.LastSeen > hardExpireSec {
-		return "", Token{}, errors.New("token hard expired")
+	digest := sha256.Sum256([]byte(value))
+	cached, err := s.checks.verify(ctx, digest, id, tok.Hash, func() bool {
+		return bcrypt.CompareHashAndPassword([]byte(tok.Hash), []byte(secret)) == nil
+	})
+	if ctx.Err() != nil {
+		return "", Token{}, errSessionUnavailable
 	}
-
-	// v5.12: 验证结果缓存。远程页每秒轮询, 每个请求都做一次 bcrypt(arm64 约
-	// 100-300ms CPU)会持续占满一个核。缓存键 = sha256(完整 cookie), 值里带
-	// 当时的 token.Hash: 撤销(上面已先判 Revoked)、换密钥(Hash 变)、过期(TTL)
-	// 都会让缓存自然失效; 只有持有完全相同 cookie 的请求才能命中。
-	key := sha256.Sum256([]byte(cookieValue))
-	if verifyCacheHit(key, tokenID, tok.Hash) {
-		return tokenID, tok, nil
+	if err != nil {
+		return "", Token{}, err
 	}
-
-	// 单次 bcrypt 比对(恒定 100ms)
-	if err := bcrypt.CompareHashAndPassword([]byte(tok.Hash), []byte(secret)); err != nil {
-		return "", Token{}, errors.New("secret mismatch")
+	if !cached && refresh() != nil {
+		return "", Token{}, errSessionUnavailable
 	}
-	verifyCachePut(key, tokenID, tok.Hash)
-
-	return tokenID, tok, nil
+	current, err := s.currentSession(ctx, id, &tok, renew)
+	if err != nil {
+		return "", Token{}, err
+	}
+	// id 是请求 Cookie 的切片，避免上下文或审计记录长期引用整个字符串。
+	return strings.Clone(id), current, nil
 }
 
 const verifyCacheTTL = 5 * time.Minute
@@ -154,32 +150,88 @@ type verifyCacheEntry struct {
 	expires time.Time
 }
 
-var (
-	verifyCacheMu sync.Mutex
-	verifyCache   = map[[32]byte]verifyCacheEntry{}
-)
+type comparisonKey struct {
+	digest [32]byte
+	hash   string
+}
 
-func verifyCacheHit(key [32]byte, tokenID, hash string) bool {
-	verifyCacheMu.Lock()
-	defer verifyCacheMu.Unlock()
-	e, ok := verifyCache[key]
+type cookieComparison struct {
+	done  chan struct{}
+	valid bool
+}
+
+// 每个 TokensStore 独立持有，零值可用。缓存与正在计算的表均有上限。
+// 不保留 Cookie 明文，不缓存失败。等待者可以独立退出，不创建后台 goroutine。
+type cookieChecks struct {
+	mu     sync.Mutex
+	cache  map[[32]byte]verifyCacheEntry
+	active map[comparisonKey]*cookieComparison
+}
+
+func (c *cookieChecks) hitLocked(key [32]byte, tokenID, hash string) bool {
+	e, ok := c.cache[key]
 	if !ok {
 		return false
 	}
-	if time.Now().After(e.expires) || e.tokenID != tokenID || e.hash != hash {
-		delete(verifyCache, key)
+	if !time.Now().Before(e.expires) || e.tokenID != tokenID || e.hash != hash {
+		delete(c.cache, key)
 		return false
 	}
 	return true
 }
 
-func verifyCachePut(key [32]byte, tokenID, hash string) {
-	verifyCacheMu.Lock()
-	defer verifyCacheMu.Unlock()
-	if len(verifyCache) >= verifyCacheMax {
-		verifyCache = map[[32]byte]verifyCacheEntry{} // 超限整体清空: 简单且有界
+func (c *cookieChecks) putLocked(key [32]byte, tokenID, hash string) {
+	if c.cache == nil || len(c.cache) >= verifyCacheMax {
+		c.cache = make(map[[32]byte]verifyCacheEntry)
 	}
-	verifyCache[key] = verifyCacheEntry{tokenID: tokenID, hash: hash, expires: time.Now().Add(verifyCacheTTL)}
+	c.cache[key] = verifyCacheEntry{tokenID: strings.Clone(tokenID), hash: hash, expires: time.Now().Add(verifyCacheTTL)}
+}
+
+// 返回值 cached 仅表示直接命中已完成的缓存。参加在途校验的所有人都需重新同步。
+func (c *cookieChecks) verify(ctx context.Context, key [32]byte, tokenID, hash string, compare func() bool) (cached bool, err error) {
+	c.mu.Lock()
+	if c.hitLocked(key, tokenID, hash) {
+		c.mu.Unlock()
+		return true, nil
+	}
+	k := comparisonKey{key, hash}
+	if f := c.active[k]; f != nil {
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false, errSessionUnavailable
+		case <-f.done:
+			if !f.valid {
+				return false, errSecretMismatch
+			}
+			return false, nil
+		}
+	}
+	if len(c.active) >= verifyCacheMax {
+		c.mu.Unlock()
+		return false, errSessionUnavailable
+	}
+	if c.active == nil {
+		c.active = make(map[comparisonKey]*cookieComparison)
+	}
+	f := &cookieComparison{done: make(chan struct{})}
+	c.active[k] = f
+	c.mu.Unlock()
+
+	defer func() {
+		c.mu.Lock()
+		if f.valid {
+			c.putLocked(key, tokenID, hash)
+		}
+		delete(c.active, k)
+		close(f.done)
+		c.mu.Unlock()
+	}()
+	f.valid = compare()
+	if !f.valid {
+		return false, errSecretMismatch
+	}
+	return false, nil
 }
 
 // parseCookie 把 "TokenID.Secret" 拆开并做格式校验。

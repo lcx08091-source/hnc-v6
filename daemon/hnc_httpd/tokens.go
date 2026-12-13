@@ -10,6 +10,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,7 +47,8 @@ type tokensFile struct {
 // tokens.json,用户也可能手工修复 —— 这些是"整文件替换"而非并发字段写,
 // mtime 同步足以吸收。
 type TokensStore struct {
-	path          string // tokens.json 的绝对路径
+	checks        cookieChecks // 每份存储独立，校验期间不持会话文件锁
+	path          string       // tokens.json 的绝对路径
 	mu            sync.RWMutex
 	tokens        map[string]Token
 	dirty         bool        // v5.12: 内存有未落盘的变化; SaveLoop 只在 dirty 时写盘(此前每 30s 无条件全量重写, 闪存写放大)
@@ -141,6 +143,34 @@ func (s *TokensStore) Get(tokenID string) (Token, bool) {
 	defer s.mu.RUnlock()
 	t, ok := s.tokens[tokenID]
 	return t, ok
+}
+
+func sameSession(a, b Token) bool {
+	return a.Created == b.Created && a.Hash == b.Hash
+}
+
+// 首次读取与比对结束时共用校验。续期和最后一次检查在同一临界区内完成。
+func (s *TokensStore) currentSession(ctx context.Context, id string, expected *Token, renew bool) (Token, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil || s.diskIssue != nil {
+		return Token{}, errSessionUnavailable
+	}
+	t, ok := s.tokens[id]
+	if !ok || expected != nil && !sameSession(t, *expected) {
+		return Token{}, errors.New("unknown token")
+	}
+	if t.Revoked {
+		return Token{}, errors.New("token revoked")
+	}
+	now := time.Now().Unix()
+	if t.LastSeen > 0 && now-t.LastSeen > hardExpireSec {
+		return Token{}, errors.New("token hard expired")
+	}
+	if renew {
+		t = s.updateLastSeenLocked(id, t, now)
+	}
+	return t, nil
 }
 
 // 硬过期相关常量
@@ -253,13 +283,18 @@ const revokeFailureDetail = "会话撤销未能持久保存，重启后可能恢
 // 一次撤销批量落盘。不存在的 ID 保持幂等，已在内存撤销但上次保存失败时重试。
 // 内存先禁用，不能把磁盘错误当成持久撤销成功。
 func (s *TokensStore) revoke(ids []string, all bool) (int, error) {
+	return s.revokeMatching(ids, all, nil)
+}
+
+// 登出只撤销刚核验的那一代。管理员指定 ID 或全部撤销的语义保持不变。
+func (s *TokensStore) revokeMatching(ids []string, all bool, expected *Token) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	err := s.reloadLocked()
 	n := 0
 	disable := func(id string) {
 		t, ok := s.tokens[id]
-		if !ok || t.Revoked {
+		if !ok || t.Revoked || expected != nil && !sameSession(t, *expected) {
 			return
 		}
 		t.Revoked = true
@@ -300,16 +335,18 @@ func (s *TokensStore) UpdateLastSeen(tokenID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if t, ok := s.tokens[tokenID]; ok {
-		now := time.Now().Unix()
-		// v5.12: last_seen 只用于 14 天硬过期与界面显示, 分钟级精度足够;
-		// 1 分钟内的重复访问不再标脏, 远程页每秒轮询时不会每 30s 触发一次写盘。
-		if now-t.LastSeen < 60 {
-			return
-		}
+		s.updateLastSeenLocked(tokenID, t, time.Now().Unix())
+	}
+}
+
+func (s *TokensStore) updateLastSeenLocked(tokenID string, t Token, now int64) Token {
+	// 同一分钟内的重复访问不标脏，避免频繁落盘。
+	if !t.Revoked && now-t.LastSeen >= 60 && (t.LastSeen <= 0 || now-t.LastSeen <= hardExpireSec) {
 		t.LastSeen = now
 		s.tokens[tokenID] = t
 		s.dirty = true
 	}
+	return t
 }
 
 // FlushIfDirty v5.12: 只在有未落盘变化时写盘(SaveLoop 周期调用)。
