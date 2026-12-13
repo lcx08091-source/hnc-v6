@@ -15,6 +15,11 @@ if [ "$_he_loaded" = "0" ] && [ -z "${HNC_SKIP_PATH_HARDENING:-}" ] && [ -z "${H
 fi
 unset _he _he_loaded
 
+for _owner in "${0%/*}/tc_ownership.sh" "$HNC/bin/tc_ownership.sh"; do
+    if [ -f "$_owner" ] && [ ! -L "$_owner" ]; then . "$_owner" || exit 1; break; fi
+done
+command -v tc_marker_value >/dev/null 2>&1 || exit 1
+
 RUN="$HNC/run"
 LOGDIR="$HNC/logs"
 OUT="$RUN/capabilities.json"
@@ -353,7 +358,7 @@ compute_sqm
 
 IFACE="${HNC_PROBE_IFACE:-}"
 if [ -z "$IFACE" ] && [ -f "$RUN/iface.cache" ]; then
-    IFACE=$(head -1 "$RUN/iface.cache" 2>/dev/null | tr -d '\r\n')
+    IFACE=$(tc_marker_value "$RUN/iface.cache" | tr -d '\r\n')
     [ "$IFACE" != wlan0 ] || IFACE=""
 fi
 case "$IFACE" in -*|.|..|*[!a-zA-Z0-9_.:-]*|????????????????*) IFACE="" ;; esac
@@ -365,23 +370,14 @@ if [ -n "$IFACE" ]; then
 fi
 
 # hotfix17.5: surface root-HTB fallback and QoS profile to WebUI.
-QOS_MODE=$(cat "$RUN/tc_qos_mode" 2>/dev/null | head -1 | tr -d '\r\n ' | tr 'A-Z' 'a-z')
-case "$QOS_MODE" in precise|precision|strict|accurate) QOS_MODE=precise ;; *) QOS_MODE=compat ;; esac
+QOS_MODE=unknown
+if tc_load_qos "$HNC"; then QOS_MODE=$TC_QOS_PROFILE; fi
 QOS_FALLBACK_REQUIRED=false
 # 真实接口是否降级由 tc_manager 判定。沙箱无法证明真实网卡精确模式已恢复，
 # 也不能清理其它接口（或同名旧一代）的标记。
-if [ "$IFINDEX" -gt 0 ] && [ -s "$RUN/tc_qos_fallback" ] && [ "$DOWNLINK_MODE" = htb ]; then
-    read -r _mode _dev _idx _extra < "$RUN/tc_qos_fallback"
-    if [ "$_mode" = root_htb ] && [ -z "$_extra" ]; then
-        if [ -z "$_dev$_idx" ] && [ -s "$RUN/tc_ifindex_$IFACE" ]; then
-            read -r _idx < "$RUN/tc_ifindex_$IFACE"
-            _dev="$IFACE"
-        fi
-        if [ "$_dev" = "$IFACE" ] && [ "$_idx" = "$IFINDEX" ]; then
-            QOS_FALLBACK_REQUIRED=true
-            DOWNLINK_MODE=root_htb
-        fi
-    fi
+if [ "$DOWNLINK_MODE" = htb ] && tc_qos_fallback_same "$RUN" "$IFACE" "$IFINDEX"; then
+    QOS_FALLBACK_REQUIRED=true
+    DOWNLINK_MODE=root_htb
 fi
 
 
@@ -411,7 +407,7 @@ SELECTED_LAUNCHER="unknown"
 # v5.33: 只剩 C launcher 与 direct(看门狗直接盯 dpid)两种
 if pidof hnc_launcher >/dev/null 2>&1; then
     SELECTED_LAUNCHER="c_launcher"
-elif [ "$(cat "$HNC/run/dpid_launcher.choice" 2>/dev/null)" = "direct" ]; then
+elif [ "$(tc_marker_value "$RUN/dpid_launcher.choice")" = "direct" ]; then
     SELECTED_LAUNCHER="direct"
 fi
 
@@ -559,7 +555,8 @@ EOF_JSON
 # 仅记录同一活动接口从降级到可用的变化，通知看门狗恢复规则。
 # 单看设备数或已有 HTB 根无法发现之前未装上的上行、延迟规则。
 CAP_PROMOTED=0
-if [ -s "$OUT" ] && [ -n "$IFACE" ] && [ "$(cat "$RUN/hnc_state" 2>/dev/null)" = "ACTIVE:$IFACE" ]; then
+if [ -f "$OUT" ] && [ ! -L "$OUT" ] && [ -s "$OUT" ] && [ -n "$IFACE" ] &&
+   [ "$(tc_marker_value "$RUN/hnc_state")" = "ACTIVE:$IFACE" ]; then
     for _cap in tc_htb tc_netem uplink_supported uplink_police_supported; do
         case "$_cap" in
             tc_htb) _v=$TC_HTB ;;
@@ -580,7 +577,7 @@ write_caps_json || exit 1
 if [ "$QDISC_PROBE_STATE" = pending ]; then
     _qc_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d '\r\n')
     _qc_noload=""
-    if [ -n "$_qc_boot" ] && [ "$(cat "$RUN/qdisc_caps_timeout" 2>/dev/null | head -1 | tr -d '\r\n')" = "$_qc_boot" ]; then
+    if [ -n "$_qc_boot" ] && [ "$(tc_marker_value "$RUN/qdisc_caps_timeout")" = "$_qc_boot" ]; then
         _qc_noload=1   # 本次开机已超时过一次: 只做 tc 探测, 不再碰内核模块
     fi
     _qc_out="$RUN/cap_qdisc_out.$$"
@@ -593,7 +590,9 @@ if [ "$QDISC_PROBE_STATE" = pending ]; then
         _qc_rc=$?
         if [ "$_qc_rc" = 124 ]; then
             QDISC_PROBE_STATE=timeout
-            [ -n "$_qc_boot" ] && echo "$_qc_boot" > "$RUN/qdisc_caps_timeout" 2>/dev/null
+            if [ -n "$_qc_boot" ] && tc_regular_or_missing "$RUN/qdisc_caps_timeout"; then
+                tc_save_marker "$RUN/qdisc_caps_timeout" "$_qc_boot" || log "cannot persist qdisc timeout"
+            fi
             log "qdisc_caps.sh probe timed out after ${CAP_QDISC_TIMEOUT}s; module loading disabled for this boot"
         else
             QDISC_PROBE_STATE=failed
@@ -625,7 +624,7 @@ fi
 
 
 if [ "$CAP_PROMOTED" = 1 ] && [ "$IFINDEX" = "$(cap_index "$IFACE")" ] &&
-   [ "$(cat "$RUN/hnc_state" 2>/dev/null)" = "ACTIVE:$IFACE" ] &&
+   [ "$(tc_marker_value "$RUN/hnc_state")" = "ACTIVE:$IFACE" ] &&
    [ ! -e "$HNC/data/hnc.paused" ]; then
     # 每次晋级都是独立的新请求，不能复用已被上一轮恢复领取的文件。
     RESTORE_TMP=$(mktemp "$RUN/.tc_restore_pending.XXXXXX") || exit 1
@@ -637,7 +636,7 @@ if [ "$CAP_PROMOTED" = 1 ] && [ "$IFINDEX" = "$(cap_index "$IFACE")" ] &&
 fi
 [ "$PROBE_COMPLETE" = true ] || exit 75
 # 仅确认能力晋级时解除历史的能力门禁。实际 IFB 故障的退避由 watchdog 管理。
-if [ "$UPLINK_SUPPORTED" = true ] && grep -q 'capability_probe uplink_supported=false' "$RUN/uplink_unsupported" 2>/dev/null; then
+if [ "$UPLINK_SUPPORTED" = true ] && tc_marker_value "$RUN/uplink_unsupported" | grep -q 'capability_probe uplink_supported=false'; then
     rm -f "$RUN/uplink_unsupported" "$RUN/uplink_fail_count" "$RUN/uplink_unsupported_logged" 2>/dev/null || true
 fi
 if [ "$TC_HTB" = true ] && [ "$TC_NETEM" = true ]; then

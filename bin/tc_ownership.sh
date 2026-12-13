@@ -61,6 +61,64 @@ tc_marker_value() {
     [ -n "$line" ] && printf '%s\n' "$line"
 }
 
+# 一次 TC 操作只读一次校准设置。有效的持久配置优先于运行时缓存，
+# 两个字段分别兼容升级前仅保留在 run 下的设置。
+TC_QOS_PROFILE=compat
+TC_QOS_PERCENT=100
+TC_QOS_READY=0
+qos_normalize_mode() {
+    case "$1" in
+        precise|precision|strict|accurate) echo precise ;;
+        compat|compatible|safe|balance|balanced) echo compat ;;
+        *) return 1 ;;
+    esac
+}
+tc_load_qos() {
+    local base=$1 saved="" profile="" scale="" n
+    local rules="$base/data/rules.json"
+    TC_QOS_READY=0
+    if [ -e "$rules" ] || [ -L "$rules" ]; then
+        [ -f "$rules" ] && [ ! -L "$rules" ] &&
+            n=$(stat -c %s "$rules" 2>/dev/null) && [ "$n" -le 4194304 ] || return 1
+        if grep -Eq '"tc_qos_(mode|scale)"' "$rules" 2>/dev/null; then
+            [ -f "$base/bin/tc_restore_plan.sh" ] && [ ! -L "$base/bin/tc_restore_plan.sh" ] || return 1
+            saved=$(HNC_DIR="$base" sh "$base/bin/tc_restore_plan.sh" - --qos 2>/dev/null) || return 1
+            case "$saved" in ?*" "?*) ;; *) return 1 ;; esac
+            profile=${saved% *}
+            scale=${saved##* }
+        else
+            [ "$?" = 1 ] || return 1
+        fi
+    fi
+    if ! TC_QOS_PROFILE=$(qos_normalize_mode "$profile"); then
+        profile=$(tc_marker_value "$base/run/tc_qos_mode" | tr -d '\r ' | tr 'A-Z' 'a-z')
+        TC_QOS_PROFILE=$(qos_normalize_mode "$profile") || TC_QOS_PROFILE=compat
+    fi
+    case "$scale" in
+        -|"") scale=$(tc_marker_value "$base/run/tc_qos_scale" | tr -d '\r %') ;;
+    esac
+    case "$scale" in
+        ""|*[!0-9]*|??????????*)
+            scale=100
+            [ "$TC_QOS_PROFILE" != precise ] || scale=85 ;;
+        *)
+            [ "$scale" -ge 50 ] || scale=50
+            [ "$scale" -le 120 ] || scale=120 ;;
+    esac
+    TC_QOS_PERCENT=$scale
+    TC_QOS_READY=1
+}
+# 新标记直接绑定网口和代次。旧单值还需要根归属证明。
+tc_qos_fallback_same() {
+    local run=$1 dev=$2 idx=$3 token
+    tc_valid_iface "$dev" || return 1
+    case "$idx" in ""|0*|*[!0-9]*) return 1 ;; esac
+    token=$(tc_marker_value "$run/tc_qos_fallback") || return 1
+    [ "$token" = "root_htb $dev $idx" ] ||
+        { [ "$token" = root_htb ] && [ "$(tc_marker_value "$run/tc_ifindex_$dev")" = "$idx" ] &&
+          [ "$(tc_marker_value "$run/tc_root_owned_$dev")" = "$dev" ]; }
+}
+
 tc_regular_or_missing() {
     [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }
 }
@@ -163,12 +221,11 @@ tc_forget_generation() {
     local dev=$1 idx=$2 run="$HNC_DIR/run" f
     tc_valid_iface "$dev" || return 1
     case "$idx" in ''|0*|*[!0-9]*) return 1 ;; esac
-    if [ "$(tc_marker_value "$run/tc_ifindex_$dev")" = "$idx" ]; then
-        if [ "$(cat "$QOS_FALLBACK_MARKER" 2>/dev/null)" = root_htb ]; then rm -f "$QOS_FALLBACK_MARKER" || return 1; fi
-        rm -f "$run/tc_root_owned_$dev" "$run/tc_mq_child_$dev" "$run/tc_ifindex_$dev" || return 1
+    if tc_qos_fallback_same "$run" "$dev" "$idx"; then
+        rm -f "$run/tc_qos_fallback" || return 1
     fi
-    if [ "$(cat "$QOS_FALLBACK_MARKER" 2>/dev/null)" = "root_htb $dev $idx" ]; then
-        rm -f "$QOS_FALLBACK_MARKER" || return 1
+    if [ "$(tc_marker_value "$run/tc_ifindex_$dev")" = "$idx" ]; then
+        rm -f "$run/tc_root_owned_$dev" "$run/tc_mq_child_$dev" "$run/tc_ifindex_$dev" || return 1
     fi
     for f in "$run/tc_ifb_root_$dev" "$run/tc_ifb_owned_$dev" "$run/tc_ifb_up_$dev" "$run/tc_netem_$dev."*; do
         [ -f "$f" ] || continue
@@ -258,8 +315,10 @@ tc_ensure_root() {
                 [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
                 tc qdisc replace dev "$dev" parent "$parent" handle 1: htb default 9999 2>/dev/null || continue
                 tc_save_marker "$HNC_DIR/run/tc_mq_child_$dev" "$dev parent=$parent" || return 1
-                rm -f "$HNC_DIR/run/tc_root_owned_$dev"
-                if [ "$(cat "$QOS_FALLBACK_MARKER" 2>/dev/null)" = "root_htb $dev $idx" ]; then rm -f "$QOS_FALLBACK_MARKER"; fi
+                if tc_qos_fallback_same "$HNC_DIR/run" "$dev" "$idx"; then
+                    rm -f "$QOS_FALLBACK_MARKER" || return 1
+                fi
+                rm -f "$HNC_DIR/run/tc_root_owned_$dev" || return 1
                 break
             done
         fi

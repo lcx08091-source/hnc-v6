@@ -148,7 +148,9 @@ case "$1 $2" in
                         replaced) echo 15 > "$HNC_SYS_NET/$dev/ifindex" ;;
                         taken) echo 7Mbit > "$base.rate" ;;
                         foreign) echo 22 > "$HNC_DIR/run/tc_class_owned_$dev.5.$cid" ;;
+                        ownerlost) rm -f "$HNC_DIR/run/tc_ifb_root_$dev" ;;
                         denied) echo 'RTNETLINK answers: Operation not permitted' >&2; exit 2 ;;
+                        silent) exit 1 ;;
                         timeout) exit 124 ;;
                     esac
                     echo 'What is "prio"?' >&2
