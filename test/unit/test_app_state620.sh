@@ -226,3 +226,67 @@ if ! app620_run qos && app620_untouched && grep -qx 'iface wlan2' "$ar/app_qos.p
     grep -qx 'wlan2 5' "$ar/app_qos.state"; then test_pass
 else test_fail "并发保存的计划未被识别，rc=$app620_rc"; fi
 mock_teardown
+
+# 既有状态行也会被其它模块用于保护设备父类。不能只解析第一行后按已知项清空全表。
+for name in app_limits.devs app_limits.tree app_qos.state app_qos.pending; do
+    test_start "异常归属行不允许触发清场 ($name)"
+    app620_seed
+    echo 'wlan2 5' > "$ar/app_qos.state"
+    : > "$ar/app_qos.plan"
+    case "$name" in
+        app_limits.tree) printf 'DEV wlan2 5 6 -\nAPP wlan2 1:5 1:9001\n' > "$ar/$name" ;;
+        app_limits.devs) printf 'wlan2 5\nwlan2 1\n' > "$ar/$name" ;;
+        app_qos.state) printf 'wlan2 5\nwlan2 0\n' > "$ar/$name" ;;
+        app_qos.pending) printf 'wlan2 5\nwlan..2 5\n' > "$ar/$name" ;;
+    esac
+    cp "$ar/$name" "$HNC_DIR/old"
+    if ! app620_run limits && app620_untouched && ! app620_run qos && app620_untouched &&
+        cmp -s "$ar/$name" "$HNC_DIR/old"; then test_pass
+    else test_fail "已知行掩盖无效记录或误删旧状态，rc=$app620_rc"; fi
+    mock_teardown
+done
+
+test_start "应用限速：恰好 1 MiB 的历史表仍可读取，用户应用 ID 和科学记数法保持兼容"
+app620_seed
+echo '{"version":1,"items":[{"mac":"aa:bb:cc:dd:ee:05","app_id":"user:test","down_mbps":0.00001}]}' > "$aj"
+echo 'aa:bb:cc:dd:ee:05 user:test 1e-05' > "$af"
+n=$(stat -c %s "$af")
+printf '#' >> "$af"
+head -c "$((1048576 - n - 2))" /dev/zero | tr '\000' 'x' >> "$af"
+printf '\n' >> "$af"
+echo '203.0.113.5 user:test aa:bb:cc:dd:ee:05' > "$ar/ip_app_map.flat"
+if [ "$(stat -c %s "$af")" = 1048576 ] && app620_run limits &&
+    grep -q 'class htb 1:9001 parent 1:5 .*ceil 1kbit' "$ac" &&
+    [ ! -e "$ar/app_limit.dirty" ]; then test_pass
+else test_fail "合法上界被误拒或设备槽未生效，rc=$app620_rc"; fi
+mock_teardown
+
+test_start "应用状态发布不继承过宽的调用方文件权限"
+app620_seed
+app620_rules
+if (umask 000; app620_run limits) &&
+    [ "$(stat -c '%a' "$ar/app_limits.devs")" = 600 ] &&
+    [ "$(stat -c '%a' "$ar/app_limits.tree")" = 600 ] &&
+    [ "$(stat -c '%a' "$ar/app_limits_ipstats.flat")" = 600 ] &&
+    [ "$(stat -c '%a' "$ar/app_limits.applied.sig")" = 600 ]; then test_pass
+else test_fail "包含 IP 或 MAC 的文件授予了额外权限：$(stat -c '%a' "$ar/app_limits.devs" "$ar/app_limits.tree" "$ar/app_limits_ipstats.flat" "$ar/app_limits.applied.sig" | tr '\n' ' ')"; fi
+mock_teardown
+
+test_start "三档调度：计划读完前应用归属表被替换，不得按旧表撤销"
+app620_seed
+echo 'wlan2 5' > "$ar/app_qos.state"
+: > "$ar/app_qos.plan"
+real_head=$(command -v head)
+cat > "$MOCK_BIN_DIR/head" <<REPLACE
+#!$HNC_TEST_SH
+"$real_head" "\$@" || exit 1
+if [ "\$3" = "\$HNC_DIR/run/app_qos.plan" ]; then
+    echo 'wlan2 5' > "\$HNC_DIR/run/new.devs"
+    mv -f "\$HNC_DIR/run/new.devs" "\$HNC_DIR/run/app_limits.devs"
+fi
+REPLACE
+chmod +x "$MOCK_BIN_DIR/head"
+if ! app620_run qos && app620_untouched && grep -qx 'wlan2 5' "$ar/app_limits.devs" &&
+    grep -qx 'wlan2 5' "$ar/app_qos.state"; then test_pass
+else test_fail "未识别并发写入的持有者，rc=$app620_rc"; fi
+mock_teardown
