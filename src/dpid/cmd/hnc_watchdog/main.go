@@ -866,11 +866,54 @@ func terminateFrozenDaemon(pid int) {
 func runDNSTakeoverRemove() {
 	ctx, cancel := context.WithTimeout(watchdogCtx, auxScriptTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, shellPath(), hncDir+"/bin/dns_takeover.sh", "remove")
-	cmd.Env = os.Environ()
-	cmd.Stdout, cmd.Stderr = nil, nil
-	safeexec.Harden(cmd, 2*time.Second)
-	_ = cmd.Run()
+	if err := removeDNSTakeover(ctx, hncDir); err != nil && !errors.Is(err, context.Canceled) {
+		logf("WARN: DNS cleanup unverified before httpd restart: %v", err)
+	}
+}
+
+// 只保留足以核对 DNSTK=off 的有限输出，异常脚本写入再多内容也不会扩容。
+type dnsRemovalAck struct {
+	buf [64]byte
+	n   int
+}
+
+func (a *dnsRemovalAck) Write(p []byte) (int, error) {
+	a.n += copy(a.buf[a.n:], p)
+	return len(p), nil
+}
+
+// 与 HTTPD 的关闭清理可能短暂争用同一把锁。共用一次超时预算做一次补撤，
+// 不因为权限故障永久阻止 HTTPD 重启，由新进程首轮核对继续恢复。
+func removeDNSTakeover(ctx context.Context, dir string) error {
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(150 * time.Millisecond):
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		cmd := exec.CommandContext(ctx, shellPath(), dir+"/bin/dns_takeover.sh", "remove")
+		cmd.Env = append(os.Environ(), "HNC_DIR="+dir, "HNC="+dir)
+		var ack dnsRemovalAck
+		cmd.Stdout = &ack
+		safeexec.Harden(cmd, 2*time.Second)
+		err = cmd.Run()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil {
+			if ack.n < len(ack.buf) && strings.TrimSpace(string(ack.buf[:ack.n])) == "DNSTK=off" {
+				return nil
+			}
+			err = errors.New("missing DNS cleanup acknowledgement")
+		}
+	}
+	return err
 }
 
 // ensureDaemonRunning checks the daemon's pidfile, repairs it if a live

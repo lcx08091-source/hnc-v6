@@ -9,42 +9,55 @@ DSCRIPT="$HNC_REPO_ROOT/bin/dns_takeover.sh"
 dseed() {
 mkdir -p "$HNC_TEST_DIR/data" "$HNC_TEST_DIR/run" "$HNC_TEST_DIR/logs"
 rm -f "$HNC_TEST_DIR"/fail.* "$HNC_TEST_DIR"/list.* "$HNC_TEST_DIR"/has_chain.* "$HNC_TEST_DIR"/save.*
-# 桩: 记录 "<族> 参数"; -D 永远失败(链上没挂过); fail.<族> 里的子串命中则失败;
-# -nL HNC_DNSTK 看 has_chain.<族>; -nvxL 输出 list.<族>; -t <tbl> -S 输出 save.<族>.<tbl>
+# 桩保存 HNC 本次实际写入的链、跳转及规则，外部只读规则另存 save.*。
+# fail.* 模拟非零退出，noop.* 模拟命令返回 0 却没有实际修改。
+rm -f "$HNC_TEST_DIR"/rules.* "$HNC_TEST_DIR"/noop.* "$HNC_TEST_DIR/run/dns_takeover.v6"
 cat > "$HNC_TEST_DIR/ipt_stub.sh" <<'STUB'
-case " $* " in
-    *" -S"|*" -S "*)
-        tbl="filter"
-        prev=""
-        for a in "$@"; do
-            [ "$prev" = "-t" ] && tbl="$a"
-            prev="$a"
-        done
-        [ -f "$STUB_DIR/save.$FAM.$tbl" ] && cat "$STUB_DIR/save.$FAM.$tbl"
-        exit 0
-        ;;
-esac
 echo "$FAM $*" >> "$IPT_LOG"
-if [ -f "$STUB_DIR/fail.$FAM" ]; then
+for mode in fail noop; do
+    [ -f "$STUB_DIR/$mode.$FAM" ] || continue
     while read -r pat; do
         [ -n "$pat" ] || continue
-        case " $* " in *"$pat"*) exit 1 ;; esac
-    done < "$STUB_DIR/fail.$FAM"
-fi
-case " $* " in
-    *" -D "*) exit 1 ;;
-    *" -nvxL "*) [ -f "$STUB_DIR/list.$FAM" ] && cat "$STUB_DIR/list.$FAM"; exit 0 ;;
-    *" -nL HNC_DNSTK "*) [ -f "$STUB_DIR/has_chain.$FAM" ] && exit 0; exit 1 ;;
+        case " $* " in *"$pat"*) [ "$mode" = fail ] && exit 1; exit 0 ;; esac
+    done < "$STUB_DIR/$mode.$FAM"
+done
+[ "$1" = "-t" ] || exit 2
+tbl=$2; shift 2
+rules="$STUB_DIR/rules.$FAM.$tbl"
+case "$1" in
+    -S)
+        case "$tbl" in filter) echo "-P INPUT ACCEPT";; *) echo "-P PREROUTING ACCEPT";; esac
+        [ ! -f "$STUB_DIR/save.$FAM.$tbl" ] || cat "$STUB_DIR/save.$FAM.$tbl"
+        [ ! -f "$rules" ] || cat "$rules"
+        ;;
+    -N|-A) echo "$*" >> "$rules" ;;
+    -I) chain=$2; shift 3; echo "-A $chain $*" >> "$rules" ;;
+    -D)
+        shift; [ -f "$rules" ] && grep -F -x -q -- "-A $*" "$rules" || exit 1
+        awk -v row="-A $*" '$0 == row && !removed++ {next} {print}' "$rules" > "$rules.new" && mv "$rules.new" "$rules"
+        ;;
+    -F|-X)
+        [ -f "$rules" ] || exit 1
+        awk -v ch="$2" -v op="$1" '($1=="-A" || op=="-X" && $1=="-N") && $2==ch {next} {print}' "$rules" > "$rules.new" && mv "$rules.new" "$rules"
+        ;;
+    -nvxL)
+        if [ -f "$STUB_DIR/list.$FAM" ]; then cat "$STUB_DIR/list.$FAM"; else
+            echo "Chain HNC_DNSTK (1 references)"
+            echo "  0 0 DNAT udp"
+            echo "  0 0 DNAT tcp"
+        fi ;;
+    -nL) [ -f "$rules" ] && grep -F -x -q -- "-N HNC_DNSTK" "$rules" || exit 1 ;;
 esac
 exit 0
 STUB
 : > "$HNC_TEST_DIR/ipt.log"
 }
-drun() {
+drun_raw() {
     STUB_DIR="$HNC_TEST_DIR" IPT_LOG="$HNC_TEST_DIR/ipt.log" \
     HNC_IPT="env FAM=4 sh $HNC_TEST_DIR/ipt_stub.sh" HNC_IP6T="env FAM=6 sh $HNC_TEST_DIR/ipt_stub.sh" \
-    HNC_DIR="$HNC_TEST_DIR" sh "$DSCRIPT" "$@" 2>/dev/null | tail -1
+    HNC_DIR="$HNC_TEST_DIR" sh "$DSCRIPT" "$@" 2>/dev/null
 }
+drun() { drun_raw "$@" | tail -1; }
 L() { cat "$HNC_TEST_DIR/ipt.log"; }
 
 test_start "dns_takeover: apply v4 → DNAT per gateway addr (udp+tcp), INPUT accept, PREROUTING linked last"
@@ -166,7 +179,7 @@ o2=$(rm -f "$HNC_TEST_DIR/fail.6"; printf '%s\n%s\n' "-j DNAT" "-j REDIRECT" > "
 test_start "dns_takeover: counters → present + DNAT/REDIRECT pkts (v4/v6), absent chain → present=false"
 dseed
 out0=$(drun counters)
-touch "$HNC_TEST_DIR/has_chain.4" "$HNC_TEST_DIR/has_chain.6"
+drun apply wlan2 15353 192.168.43.1 192.168.43.1 2408:1:2::1 >/dev/null
 cat > "$HNC_TEST_DIR/list.4" <<'EOF'
 Chain HNC_DNSTK (1 references)
     pkts      bytes target     prot opt in     out     source               destination
@@ -213,3 +226,59 @@ test_start "dns_takeover: cleanup.sh and watchdog (httpd dead) call remove"
 # ensureDaemonRunning 执行(原 watchdog.sh 两处调用点合并为 Go 一处)。
 grep -q 'dns_takeover.sh" remove' "$HNC_REPO_ROOT/bin/cleanup.sh" \
   && grep -q 'dns_takeover.sh", "remove' "$HNC_REPO_ROOT/src/dpid/cmd/hnc_watchdog/main.go" && test_pass || test_fail "remove hook missing"
+
+test_start "dns_takeover: failed rule readback is unknown, not zero or removed"
+dseed
+drun apply wlan2 15353 192.168.43.1 192.168.43.1 >/dev/null
+echo "-nvxL" >"$HNC_TEST_DIR/fail.4"
+badcount=$(drun_raw counters); count_rc=$?
+echo "-t nat -S" >"$HNC_TEST_DIR/fail.4"
+badremove=$(drun_raw remove); remove_rc=$?
+[ "$count_rc" -ne 0 ] && [ "$remove_rc" -ne 0 ] && [ "$badremove" != "DNSTK=off" ] &&
+  grep -q -- "-A PREROUTING -j HNC_DNSTK" "$HNC_TEST_DIR/rules.4.nat" &&
+  test_pass || test_fail "count=$badcount/$count_rc remove=$badremove/$remove_rc"
+
+test_start "dns_takeover: successful exit without hook never publishes active, partial family rolled back"
+dseed
+echo "-I PREROUTING" >"$HNC_TEST_DIR/noop.4"
+bad=$(drun_raw apply wlan2 15353 192.168.43.1 192.168.43.1); rc=$?
+[ "$rc" -ne 0 ] && [ "$bad" = "DNSTK=error apply_failed" ] &&
+  ! grep -q HNC_DNSTK "$HNC_TEST_DIR"/rules.4.* && test_pass || test_fail "apply=$bad/$rc"
+
+test_start "dns_takeover: undeleted hook keeps removal pending, next cleanup verifies absence"
+dseed
+drun apply wlan2 15353 192.168.43.1 192.168.43.1 >/dev/null
+echo "-D PREROUTING" >"$HNC_TEST_DIR/fail.4"
+bad=$(drun_raw remove); rc=$?
+rm -f "$HNC_TEST_DIR/fail.4"
+again=$(drun_raw remove); rc2=$?
+[ "$rc" -ne 0 ] && [ "$bad" != "DNSTK=off" ] && [ "$rc2" = 0 ] && [ "$again" = "DNSTK=off" ] &&
+  ! grep -q HNC_DNSTK "$HNC_TEST_DIR"/rules.4.* && test_pass || test_fail "remove=$bad/$rc retry=$again/$rc2"
+
+test_start "dns_takeover: foreign content in a reserved chain is never flushed or overlaid"
+dseed
+printf '%s\n' '-N HNC_DNSTK' '-A HNC_DNSTK -i unrelated0 -p tcp --dport 443 -j ACCEPT' > "$HNC_TEST_DIR/rules.4.nat"
+cp "$HNC_TEST_DIR/rules.4.nat" "$HNC_TEST_DIR/original"
+bad=$(drun_raw apply wlan2 15353 192.168.43.1 192.168.43.1); rc=$?
+bad2=$(drun_raw remove); rc2=$?
+[ "$rc" -ne 0 ] && [ "$rc2" -ne 0 ] && cmp -s "$HNC_TEST_DIR/original" "$HNC_TEST_DIR/rules.4.nat" &&
+  ! grep -q -- '^4 .* -F HNC_DNSTK' "$HNC_TEST_DIR/ipt.log" && test_pass || test_fail "apply=$bad remove=$bad2"
+
+test_start "dns_takeover: deleted INPUT or NAT hooks are missing even with counters"
+dseed
+drun apply wlan2 15353 192.168.43.1 192.168.43.1 2408:1:2::1 >/dev/null
+sed -i '/^-A INPUT /d' "$HNC_TEST_DIR/rules.4.filter"
+sed -i '/^-A PREROUTING /d' "$HNC_TEST_DIR/rules.6.nat"
+out=$(drun_raw counters); rc=$?
+[ "$rc" = 0 ] && [ "$out" = '{"present":false,"pkts":0,"v6_present":false,"pkts_v6":0}' ] &&
+  test_pass || test_fail "counters=$out/$rc"
+
+test_start "dns_takeover: IPv6 probe failure cannot hide previous redirection"
+dseed
+drun apply wlan2 15353 192.168.43.1 192.168.43.1 2408:1:2::1 >/dev/null
+echo "-t filter -L" >"$HNC_TEST_DIR/fail.6"
+bad=$(drun_raw remove); rc=$?
+rm "$HNC_TEST_DIR/fail.6"
+again=$(drun_raw remove); rc2=$?
+[ "$rc" -ne 0 ] && [ "$rc2" = 0 ] && [ "$again" = "DNSTK=off" ] &&
+  ! grep -q HNC_DNSTK "$HNC_TEST_DIR"/rules.6.* && test_pass || test_fail "remove=$bad/$rc retry=$again/$rc2"
