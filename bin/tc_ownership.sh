@@ -502,7 +502,7 @@ function leaf_allowed(cid,kind,handle,up,   main){
     if (cid=="9999") return handle=="9999:" || handle=="7999:"
     if (cid=="8010") return handle==(up?"8110:":"8010:")
     if (cid=="9990") return handle==(up?"9991:":"9990:")
-    if (cid=="fffe") return handle=="fffe:"
+    if (cid=="fffe") return !up && kind=="fq_codel" && handle=="fffe:"
     if (cid!~/^([2-9]|[1-9][0-9]|100)$/) return 0
     main=cid+(up?2000:1000)
     return handle==main ":" || handle==(main+2000) ":"
@@ -782,9 +782,13 @@ tc_cleanup_ingress() {
 # 一次快照生成精确的删除清单。共享根仅处理有创建记录或快照后
 # 可凭正交 fw 身份确认的设备类。HNC 根出现不认识的对象时不能整根删除。
 tc_htb_cleanup_plan() {
-    local dev=$1 idx=$2 scope=$3 want=$4 run="$HNC_DIR/run" f cid classes filters marker markers="" existing=""
+    local dev=$1 idx=$2 scope=$3 want=$4 run="$HNC_DIR/run" f cid classes filters marker markers="" existing="" lan
     classes=$(tc_dump_dev class "$dev") || return 1
     filters=$(tc filter show dev "$dev" parent 1: 2>/dev/null) || return 1
+    if [ "$want" = all ] && [ "$scope" != shared ]; then
+        lan=$(printf '%s\n' "$classes" | awk '$1=="class" && $3=="1:fffe"') || return 1
+        [ -z "$lan" ] || tc_rate_matches "$lan" 2500mbit || return 1
+    fi
     for f in "$run/tc_class_owned_$dev.$idx."*; do
         tc_regular_or_missing "$f" || return 1
         [ -f "$f" ] || continue
@@ -808,7 +812,24 @@ tc_htb_cleanup_plan() {
             for(i=0;i<checks;i++)if(!parts[start+4*i])bad[c]=1
             checks=found=0
         }
+        # 原生 LAN 只有下行可创建，必须同时有同代根、主类、fw 和可信的可选双键。
+        # 不靠编号认领共享根的类，也不以现有网段替代创建时的网段。
+        function hex32(s,    i,n){
+            if(length(s)!=8 || s!~/^[0-9a-f]+$/)return -1
+            for(i=1;i<=8;i++)n=n*16+index("0123456789abcdef",substr(s,i,1))-1
+            return n
+        }
+        function private_network(ip,mask,   span,n){
+            span=4294967296-mask
+            if(ip<0 || span<4 || span>16777216 || ip%span)return 0
+            for(n=span;n>1;n/=2)if(n%2)return 0
+            # 10/8, 172.16/12, 192.168/16, 100.64/10 (CGNAT)，整个前缀都必须在私网。
+            return (int(ip/16777216)==10 || (int(ip/1048576)==2753 && span<=1048576) ||
+                    (int(ip/65536)==49320 && span<=65536) || (int(ip/4194304)==401 && span<=4194304))
+        }
         function ours(c){
+            if(c=="1:fffe")return full && !up && lan==1 && laneprio && parent[c]=="1:1" &&
+                sig[c] && !index(" " old " "," " c " ")
             return index(m," " c " ") || (sig[c] && old!="unknown" && !index(" " old " "," " c " "))
         }
         function nested(c,p,  mid){
@@ -826,6 +847,7 @@ tc_htb_cleanup_plan() {
                 c="1:" (i==1 ? 100 : i)
                 id[c]=i;expected[c]=sprintf("0x%x0000/0xff0000",128+i)
             }
+            expected["1:fffe"]="0xfe0000/0xff0000"
             expected["1:8010"]="0x1000000/0x3000000"
             expected["1:9990"]="0x3000000/0x3000000"
         }
@@ -833,6 +855,10 @@ tc_htb_cleanup_plan() {
             c=$3
             for(i=4;i<NF;i++)if($i=="parent")parent[c]=$(i+1)
             if(c=="1:1"&&$4=="root")base=1
+            if(c=="1:fffe"){
+                lan++
+                for(i=4;i<NF;i++)if($i=="prio" && $(i+1)=="0")laneprio=1
+            }
             next
         }
         $1=="filter" {
@@ -851,14 +877,21 @@ tc_htb_cleanup_plan() {
             if(h=="" || c=="" || chain!=0 || pr!~/^(ip|ipv6|all)$/ || p!~/^[0-9]+$/){if(full || c!="")bad[c]=1;next}
             if(k=="fw"){
                 key=h;gsub(/0x0+/,"0x",key)
-                if(expected[c]!=key ||
+                if(c=="1:fffe"){
+                    if(expected[c]!=key || /police|mirred|action order|indev / ||
+                        !((p==1 && (pr=="ip" || pr=="all")) || (p==3 && pr=="ipv6")) ||
+                        lane_fw[p]++)bad[c]=1
+                } else if(expected[c]!=key ||
                     !(((p==1 || p==50 || ((p==3 || p==51) && pr=="ipv6")) && (c in id)) ||
                     (c=="1:8010" && (p==4 || p==5)) || (c=="1:9990" && (p==6 || p==7)))){bad[c]=1;next}
                 sig[c]=1
             } else if(k=="u32"){
                 if(h!~/^[[:xdigit:]]+::[[:xdigit:]]+$/ || !((c in id) && (p==100+id[c] || p==200+id[c]) ||
                     c=="1:fffe" || c=="1:8010" || c=="1:9990")){bad[c]=1;next}
-                if(c in id){
+                if(c=="1:fffe"){
+                    if(pr!="ip" || p!=2 || /police|mirred|action order|indev /){bad[c]=1;next}
+                    checks=2;start=12;parts[12]=parts[16]=0
+                } else if(c in id){
                     if(pr=="ip" && p==100+id[c]){checks=1;start=(up?12:16)}
                     else if(pr=="ipv6" && p==200+id[c]){checks=4;start=(up?8:24)}
                     else {bad[c]=1;next}
@@ -869,15 +902,17 @@ tc_htb_cleanup_plan() {
         }
         checks && $1=="match" {
             found++;split(tolower($2),a,"/")
-            if(length(a[1])!=8 || a[1]!~/^[0-9a-f]+$/ || a[2]!="ffffffff" || $3!="at")bad[c]=1
+            if(c=="1:fffe"){
+                if(NF!=4 || $3!="at" || $4!=8+4*found || split(tolower($2),a,"/")!=2 ||
+                    !private_network(hex32(a[1]),hex32(a[2])))bad[c]=1
+            } else if(length(a[1])!=8 || a[1]!~/^[0-9a-f]+$/ || a[2]!="ffffffff" || $3!="at")bad[c]=1
             parts[$4]=1
         }
         (checks || (k=="fw" && h!="")) && /police|mirred|action order|indev / {bad[c]=1}
         END {
             end_u32()
             for(c in parent){
-                if(parent[c]=="1:1" && (ours(c) || (full && (c=="1:9999" || c=="1:fffe"))))owned[c]=1
-                if(c=="1:fffe" && full)owned[c]=1
+                if(parent[c]=="1:1" && (ours(c) || (full && c=="1:9999")))owned[c]=1
             }
             for(c in parent){
                 p=parent[c]
@@ -910,7 +945,7 @@ tc_validate_cleanup_plan() {
             if(!full && !($5 in own))next
             if (++seen[$5]>1 || !leaf_allowed(substr($5,3),$2,$3,iface==ifb))bad=1
         }
-        END{if(bad)exit 1;for(parent in parents)print substr(parent,3)}') || return 1
+        END{if(bad || (own["1:fffe"] && !seen["1:fffe"]))exit 1;for(parent in parents)print substr(parent,3)}') || return 1
     [ -n "$parents" ] || return 0
     command -v tc_app_tree_owned >/dev/null 2>&1 || return 1
     while read -r cid; do
