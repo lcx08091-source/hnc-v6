@@ -656,6 +656,13 @@ func analyzeMultiInputs(seq uint64, inputs []V6IfaceProbeInput, preferredPrimary
 	})
 
 	var shapeTargets []string
+	// 已观察到的空列表必须能清除客户端旧接口。只有接口枚举失败才返回 null。
+	if inputs != nil {
+		shapeTargets = []string{}
+		if managed == nil {
+			managed = []V6ManagedDownstream{}
+		}
+	}
 	var allSubnets []string
 	seenSubAll := map[string]bool{}
 	for _, m := range managed {
@@ -675,8 +682,6 @@ func analyzeMultiInputs(seq uint64, inputs []V6IfaceProbeInput, preferredPrimary
 	primary := ""
 	if len(shapeTargets) > 0 {
 		primary = shapeTargets[0]
-	} else if preferredPrimary != "" {
-		primary = preferredPrimary
 	}
 
 	tunPlan := buildTun0AntiLoopPlanDetail(vpnIfaces, physUpstreams, minVPNMTU, managed, allSubnets, existingIPRules, known, reason)
@@ -1074,6 +1079,10 @@ func (s *server) reconcileMultiDownstreamV6(locked bool) (V6MultiIfaceSnapshot, 
 	snap, liveRules := analyzeMultiInterfacesWithLiveRulesDetail(inputs, preferred)
 	changed := false
 	defer func() { publishV6Snapshot(snap, changed) }()
+	// 传空接口给能力探测会回退到上次 ACTIVE，可能已经变为 STA。
+	if snap.PrimaryDownstream == "" {
+		clearDataplaneTierCache(hncDir)
+	}
 	// 采集失败返回 nil，成功读取且没有下游接口返回非 nil 空切片。
 	if inputs == nil {
 		return snap, errors.New("multi-iface: interface probe unavailable")
@@ -1092,7 +1101,7 @@ func (s *server) reconcileMultiDownstreamV6(locked bool) (V6MultiIfaceSnapshot, 
 		// 此入口由用户显式全量重放或恢复备份触发。自动恢复冷却由自动调用方检查。
 		snap, liveRules = analyzeMultiInterfacesWithLiveRulesDetail(inputs, preferred)
 	}
-	if native {
+	if native && snap.PrimaryDownstream != "" {
 		RefreshDataplaneTierIfNeeded(hncDir, snap.PrimaryDownstream)
 	}
 	if s != nil {
