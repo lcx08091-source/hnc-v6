@@ -220,7 +220,7 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 		}
 		// 清除和重挂是两次独立的 TC 操作，旧地址可能已分配给另一台设备。
 		d.refreshIP()
-		if !hasLimit && !tryNativeResetDeviceRateToDefault(hncDir, d.iface, d.mac, d.ip, d.mid) {
+		if !hasLimit && !d.ratesAlreadyDefault() {
 			if rc, out := d.runTC("set_limit"); rc != 0 {
 				return d.compensate(delayTCFailure("rate reset failed", rc, out))
 			} else if !delayRateCleared(out, true) {

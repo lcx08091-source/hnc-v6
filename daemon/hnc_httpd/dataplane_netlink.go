@@ -2757,63 +2757,38 @@ func isDeviceCurrentlyOnlineForLimit(hncDir, iface, mac string) (string, bool) {
 	return "", len(collectDeviceIPv6Addrs(hncDir, iface, mac)) > 0
 }
 
-// tryNativeResetDeviceRateToDefault 在保留 HNC_MARK 打标与根 fw/u32 过滤器的前提下,
-// 将设备下行 1:<cid> 速率恢复为默认 1000mbit(不发 RTM_DELTCLASS, 避免撞子类 -EBUSY)。
-func tryNativeResetDeviceRateToDefault(hncDir, iface, mac, ip string, mid int) bool {
-	if !useNativeDataplane(hncDir) || mid < 1 || mid > 99 {
+// 设备仅保留 SQM 或应用策略时，只有双向限速均已解除，才能省去脚本重置。
+// 原生路径只作核验。避免只改下行后提前返回，让旧 IFB、police 或子类继续限速。
+func (d *delayChange) ratesAlreadyDefault() bool {
+	if !useNativeDataplane(d.dir) {
 		return false
 	}
-	ifidx, err := nlResolveIfaceIndexFn(iface)
-	if err != nil || ifidx <= 0 {
-		return false
-	}
-	minor, err := htbClassMinorForMid(mid)
+	minor, err := htbClassMinorForMid(d.mid)
 	if err != nil {
 		return false
 	}
-	unlock, lErr := acquireNativeDataplaneLock(hncDir, "reset_default_rate")
-	if lErr != nil {
+	unlock, err := acquireNativeDataplaneLock(d.dir, "verify_default_rate")
+	if err != nil {
 		return false
 	}
-	locked := true
-	defer func() {
-		if locked {
-			unlock()
-		}
-	}()
-
-	if !limitRootLive(hncDir, iface, ifidx) {
+	defer unlock()
+	if !d.ownerCurrent() {
 		return false
 	}
-	dm, _, readErr := rulesStore.GetDeviceMap(hncDir, mac)
-	if readErr != nil {
+	idx, err := nlResolveIfaceIndexFn(d.iface)
+	if err != nil || idx <= 0 || !limitRootLive(d.dir, d.iface, idx) {
 		return false
 	}
-	child, childErr := limitDefaultChildRate(hncDir, iface, mac, ifidx, minor, mid, dm)
-	if childErr != nil {
+	ifb, err := nlResolveIfaceIndexFn("ifb0")
+	if err != nil || ifb <= 0 || !limitRootLive(d.dir, "ifb0", ifb) {
 		return false
 	}
-	markVal, markMask := readDeviceMarkSpec(hncDir, mid)
-	if err := nlUpsertDevHTBFn(
-		hncDir, ifidx, minor,
-		DefaultHTBRootRateBps, DefaultHTBRootRateBps,
-		DefaultHTBRootBurstB, DefaultHTBRootBurstB, DefaultHTBRootQuantumB,
-		markVal, markMask, ip, false,
-	); err != nil {
+	d.refreshIP()
+	if checkLimitQueues(d.dir, d.iface, d.mac, d.ip, d.mid, idx, ifb, 0, 0, true, false) != nil {
 		return false
 	}
-	if nlVerifyDeviceClass(ifidx, minor, true, DefaultHTBRootRateBps) != nil || (child > 0 && syncLimitDefaultChild(ifidx, minor, mid, DefaultHTBRootRateBps) != nil) {
-		markAppLimitsDirtyIfNeeded(hncDir)
-		return false
-	}
-	if validStrictIPv4(ip) {
-		ensureNativeIPv4StatsRule(resolveIptablesRestoreBin("iptables"), ip)
-	}
-	locked = false
-	unlock()
-
-	markAppLimitsDirtyIfNeeded(hncDir)
-	return true
+	child, err := limitDefaultChildRate(d.dir, d.iface, d.mac, idx, minor, d.mid, d.before)
+	return err == nil && (child == 0 || limitRateMatch(child, DefaultHTBRootRateBps)) && d.ownerCurrent()
 }
 
 // ensureFirewallBaseHooksLinked 确认顶层 FORWARD -> HNC_MARK / HNC_CTRL 挂点已由首次建链挂载。

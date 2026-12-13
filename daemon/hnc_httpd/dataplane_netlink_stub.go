@@ -1108,7 +1108,7 @@ func deviceHasNonDelaySecondaryOwner(hncDir, iface, mac string, mid int) bool {
 	return deviceHasSecondaryQdiscOwner(hncDir, iface, mac, mid, cleanDM)
 }
 
-func tryNativeResetDeviceRateToDefault(_, _, _, _ string, _ int) bool {
+func (*delayChange) ratesAlreadyDefault() bool {
 	return false
 }
 
