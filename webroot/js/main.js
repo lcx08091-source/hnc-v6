@@ -2170,7 +2170,7 @@ document.addEventListener('click', function (e) {
       }).catch(function (e2) { toast(errText(e2), 'err'); });
       break;
     case 'disc-open': case 'disc-back': case 'disc-manage': case 'disc-scan': case 'disc-probe': case 'disc-ignore': case 'disc-confirm': discAct(act); break;
-    case 'dpi-rebind': busyWhile(a, api.action('dpi_rebind')).then(function () { toast('已请求 dpid 重新绑定'); setTimeout(function () { loadDpi(true); }, 2500); setTimeout(function () { loadDpi(true); }, 6000); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
+    case 'dpi-rebind': rebindDpi(a); break;
     case 'rules-export': case 'rules-import': case 'rules-reset': case 'rules-update': rulesAct(act); break;
     // 设置页
     case 'log-refresh': S.logFile = $('#log-file').value; loadLog(); break;

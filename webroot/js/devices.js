@@ -1426,15 +1426,18 @@ function renameSheet(mac, name, after) {
 }
 function loadTrend(d, box) {
   var el = $('[data-trend]', box); if (!el) return;
-  el.className = ''; el.setAttribute('data-keep', ''); el.innerHTML = '<div class="note">加载中…</div>';   // data-keep: 后台刷新卡片时不把图表冲掉
+  var slot = el._trendRead = {};
+  el.className = ''; el.setAttribute('data-keep', ''); el.innerHTML = '<div class="note">加载中…</div>';
   return api.get('/api/dpi_history', { days: 7, mac: d.mac }, { timeout: 12000 }).then(function (r) {
-    var hrs = r.by_hour || [], tot = num(r.total_rx) + num(r.total_tx);
-    if (!hrs.length || !tot) { el.innerHTML = '<div class="note">这台设备 7 天内没有 DPI 流量记录</div>'; return; }
-    var mx = Math.max.apply(null, hrs.map(function (h) { return num(h.rx) + num(h.tx); })) || 1;
-    el.innerHTML = '<div class="mini-bars">' + hrs.map(function (h, i) { var v = num(h.rx) + num(h.tx); return '<i title="' + i + ':00 · ' + bytes(v) + '" style="height:' + Math.max(1.5, v / mx * 100).toFixed(1) + '%;animation-delay:' + (i * 15) + 'ms"></i>'; }).join('') + '</div>' +
+    if (el._trendRead !== slot) return;
+    var view = dpiHistoryReading(r), hrs = view.hours || [];
+    var note = '<div class="note' + (view.warn ? ' warn' : '') + '">' + esc(view.note) + '</div>';
+    if (!view.total || !hrs.length) { el.innerHTML = note; return; }
+    var mx = Math.max.apply(null, hrs.map(function (h) { return h.rx + h.tx; })) || 1;
+    el.innerHTML = note + '<div class="mini-bars">' + hrs.map(function (h, i) { var v = h.rx + h.tx; return '<i title="' + i + ':00 · ' + bytes(v) + '" style="height:' + Math.max(1.5, v / mx * 100).toFixed(1) + '%;animation-delay:' + (i * 15) + 'ms"></i>'; }).join('') + '</div>' +
       '<div class="mini-axis"><span>0 时</span><span>6</span><span>12</span><span>18</span><span>23</span></div>' +
-      '<div class="note" style="margin-top:6px">7 天合计 ↓ ' + bytes(r.total_rx) + ' · ↑ ' + bytes(r.total_tx) + '</div>';
-  }).catch(function (e) { el.innerHTML = '<div class="note err">' + esc(errText(e)) + '</div>'; });
+      '<div class="note" style="margin-top:6px">7 天样本合计 ↓ ' + bytes(r.total_rx) + ' · ↑ ' + bytes(r.total_tx) + '</div>';
+  }).catch(function (e) { if (el._trendRead === slot) el.innerHTML = '<div class="note err">' + esc(errText(e)) + '</div>'; });
 }
 
 /* ═════════════════════ 模板(限速 + 延迟一起生效) ═════════════════════ */

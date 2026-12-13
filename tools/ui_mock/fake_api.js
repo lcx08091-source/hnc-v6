@@ -647,7 +647,7 @@
     var tot = by.reduce(function (a, b) { return a + b; }, 0), r = srand('dh' + days + (mac || ''));
     var list = d ? d.hist.map(function (id, i) { return [id, [0.5, 0.25, 0.12, 0.08, 0.05][i] || 0.03]; }) : SHARE.filter(function (x) { return x[0].charAt(0) !== '_'; });
     return {
-      ok: true, generated_at: now(), days_requested: days, window_start: ymdDash(dayAt(days - 1)), window_end: ymdDash(dayAt(0)), sample_count: 96 * days - 3,
+      ok: true, history_status: 'available', history_reason: '', generated_at: now(), days_requested: days, window_start: ymdDash(dayAt(days - 1)), window_end: ymdDash(dayAt(0)), sample_count: 96 * days - 3,
       total_rx: round(tot * 0.93), total_tx: round(tot * 0.07),
       by_app: list.map(function (x) { var v = tot * x[1] * (0.85 + r() * 0.3); return { app_id: x[0], name: appName(x[0]), cat: appCat(x[0]), rx: round(v * 0.93), tx: round(v * 0.07) }; }),
       by_hour: by.map(function (v, h) { return { hour: h, rx: round(v * 0.93), tx: round(v * 0.07) }; })
@@ -2032,6 +2032,9 @@
       return { ok: true, status: waitForHotspot ? 'pending_sync' : 'verified', detail: det || '',
         steps: { config: 'verified', firewall: waitForHotspot ? 'pending' : 'verified' } };
     }
+    if (name === 'dpi_rebind') return MOCK_HS_ACTIVE ?
+      { ok: true, status: 'verified', steps: { binding: 'verified' }, detail: '演示 · 已核验采集接口，流量可见性以新采样为准' } :
+      { ok: false, status: 'pending_sync', steps: { binding: 'pending' }, detail: '演示 · 等待热点开启' };
     if (name === 'webui_access_set') return { ok: true, status: 'verified', steps: { http: 'verified', firewall: 'verified' } };
     if (name === 'dns_takeover_set') {
       var pending = DNS.enabled && !MOCK_HS_ACTIVE;
