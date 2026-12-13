@@ -44,6 +44,8 @@ func TestWebUISettingsLazyContract(t *testing.T) {
 `;
 
 function apiFixture(f) {
+  if (f === '/api/dns') return {enabled:true,log_queries:true,active:true};
+  if (f === '/api/dns/log') return {entries:[{qname:'late.example'}]};
   if (f === '/api/stats_health') return {issues:[{id:'ct_events_off',level:'warn',text_cn:'连接事件未订阅'}]};
   if (f === '/api/devices') return {devices:[],devices_available:true,rules_available:true,hotspot_active:false};
   if (f === '/api/live') return {hotspot_active:false,online:0,total:0,rx_bps:0,tx_bps:0};
@@ -212,8 +214,15 @@ const verify = async (page, _html, call) => {
     const url = new URL(route.request().url());
     if (url.origin !== origin) { external.push(url.origin); return route.abort(); }
     const f = url.pathname;
+    if (f === '/pair') {
+      return route.fulfill({contentType:'text/html', body:'<input id="lab-pair-pin">'});
+    }
     if (f.startsWith('/api/')) {
       calls.push(f);
+      if (f === '/api/logout') {
+        assert.equal(route.request().method(), 'POST');
+        return route.fulfill({status:503, json:{ok:false,error:'revoke_persist_failed',detail:'撤销记录未能持久保存'}});
+      }
       return route.fulfill({json:apiFixture(f)});
     }
     if (f !== '/' && !/^\/(css\/|js\/|hyalite\.js)/.test(f)) return route.abort();
@@ -306,6 +315,40 @@ const verify = async (page, _html, call) => {
     assert.deepEqual(external,[]);
     assert.deepEqual(issues,[]);
     console.log('通过 · HTTP 索引、按需加载、传输中断、真实 12 秒超时、快速切页、重试、刷新恢复');
+    // 撤销失败回执来自夹具。通过真实按钮、弹窗历史记录和页面导航验证最终落点。
+    await page.locator('#p-settings [data-seg="set-lv"] [data-v="all"]').tap();
+    await page.locator('#p-settings [data-key="scard-dpi"]').tap();
+    await page.getByRole('button',{name:/^DNS 解析接管/}).tap();
+    // 只控制日志响应的交付顺序，模拟退出前发出的读取迟到。
+    await page.evaluate(() => {
+      const api = window.__hnc6.api, get = api.get;
+      api.get = function (path, ...args) {
+        const data = get.call(this, path, ...args);
+        if (path !== '/api/dns/log') return data;
+        api.get = get;
+        const gate = new Promise(resolve => { window.deliverLog = resolve; });
+        return window.pendingLog = data.then(result => gate.then(() => result));
+      };
+    });
+    await page.locator('#p-settings [data-act="dns-log-open"]').tap();
+    await page.locator('#p-settings [data-key="scard-about"]').tap();
+    await page.locator('#p-settings [data-act="logout"]').tap();
+    await page.locator('#cf-ok').tap();
+    await page.getByText('当前会话已停用', {exact:true}).waitFor();
+    assert.equal(page.url(),origin+'/');
+    assert.equal(calls.filter(x=>x==='/api/logout').length,1);
+    assert.equal(calls.filter(x=>x==='/api/dns/log').length,1);
+    assert.equal(await page.evaluate(async () => {
+      window.deliverLog();
+      await window.pendingLog;
+      return document.querySelector('#sheet').dataset.kind;
+    }), 'logout-warning', '迟到的日志不得覆盖退出告警或代替用户确认');
+    await page.getByText('前往配对', {exact:true}).tap();
+    await page.waitForURL(origin+'/pair');
+    await page.locator('#lab-pair-pin').waitFor();
+    assert.deepEqual(external,[]);
+    assert.deepEqual(issues,[]);
+    console.log('通过 · 退出告警关闭后进入配对页，弹窗回退不能取消跳转');
   } finally { late(); }
   await optionalAssets(page, root, call);
   await localEntry(page, root);

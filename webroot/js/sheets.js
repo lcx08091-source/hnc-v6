@@ -39,6 +39,22 @@ function _mhClearFlight() {
     _mh.pending = false;
     syncModalHistory();
   }
+  if (_mh.settle) {
+    _mh.settle();
+    _mh.settle = _mh.settled = null;
+  }
+}
+// closeSheet 会在微任务中安排 history.go。若 onClose 立即导航，回退可能
+// 取消这次跳转。先等调度，再等 popstate 或已有的 WebView 超时兜底。
+function afterModalHistory(fn) {
+  if (_mh.scheduled) {
+    Promise.resolve().then(function () { afterModalHistory(fn); });
+  } else if (_mh.inFlight) {
+    if (!_mh.settled) _mh.settled = new Promise(function (resolve) { _mh.settle = resolve; });
+    _mh.settled.then(function () { afterModalHistory(fn); });
+  } else {
+    fn();
+  }
 }
 function _mhFlush() {
   _mh.scheduled = false;

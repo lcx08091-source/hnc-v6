@@ -1754,7 +1754,9 @@ cases['logout-revocation-feedback'] = async function () {
     S, location, fetch: async () => ({ status: 401, text: async () => '{}' }),
     setTimeout: (fn, delay) => { if (delay === 600) timers.push(fn); }, clearTimeout: () => {}
   });
-  const h = loadSafe(js('main'), ['logoutCurrentSession', 'hncControlBlocked'], {
+  const _mh = {};
+  const h = loadSafe([js('sheets'), js('main')], ['afterModalHistory', '_mhClearFlight', 'logoutCurrentSession', 'hncControlBlocked'], {
+    _mh,
     S, location, ...req, api: { post: async () => { if (response && response.message) throw response; return response; } },
     pollT: 0, clearTimeout: () => {}, stopSSE: () => stopped++, stopSlowPolls: () => stopped++, v6OnVisibility: () => stopped++,
     esc: msg => String(msg).replace(/</g, '&lt;'), controlBusy: false, controlPaused: false,
@@ -1777,6 +1779,13 @@ cases['logout-revocation-feedback'] = async function () {
   location.href = '/';
   response = { ok: true };
   assert(await h.logoutCurrentSession() && location.href === '/pair', '正常退出沿用原流程');
+  S.logoutPending = false;
+  location.href = '/';
+  _mh.inFlight = true;
+  assert(await h.logoutCurrentSession() && location.href === '/', '回退还在进行时不可与配对页抢导航');
+  h._mhClearFlight();
+  await new Promise(resolve => setImmediate(resolve));
+  assert(location.href === '/pair' && !_mh.settle && !_mh.settled, '回退结束后继续跳转并释放等待回调');
 };
 
 cases['studio-write-and-privacy-sync'] = async function () {

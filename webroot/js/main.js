@@ -2325,12 +2325,14 @@ document.addEventListener('click', function (e) {
     case 'dns-read': busyWhile(a, loadDNS()); break;
     case 'dns-log-open':
       api.get('/api/dns/log', { limit: 60 }).then(function (r) {
+        // 退出前的读取可能晚于撤销回执。替换告警会触发它的 onClose。
+        if (S.logoutPending || S.logoutNotice) return;
         var es = Array.isArray(r.entries) ? r.entries : [];
         var rows = es.length ? es.map(function (x) {
           return '<div class="row" style="padding:7px 0;min-height:0"><span class="tx"><div class="t mono">' + esc(x.qname || x.domain || '—') + '</div><div class="s">' + esc((x.mac || x.ip || '') + (x.qtype ? ' · ' + x.qtype : '') + (x.rcode ? ' · ' + x.rcode : '')) + '</div></span>' + val(x.blocked ? '已拦截' : (x.ms != null ? x.ms + 'ms' : '放行'), x.blocked ? 'warn' : 'ok') + '</div>';
         }).join('') : '<div class="note">暂无查询记录（确认热点设备正在通过网关发起明文 DNS 查询）</div>';
         sheet('<h3>最近 DNS 查询日志</h3><div class="sub">来自 /api/dns/log（最多显示最近 60 条）</div><div class="rows">' + rows + '</div><div class="btns" style="margin-top:12px"><button class="btn sec wide press" data-close>关闭</button></div>', { tall: true });
-      }).catch(function (e) { toast('读取 DNS 日志失败：' + errText(e), 'err'); });
+      }).catch(function (e) { if (!S.logoutPending && !S.logoutNotice) toast('读取 DNS 日志失败：' + errText(e), 'err'); });
       break;
     case 'logout': confirmSheet('退出登录？', '这台设备需要重新配对才能访问。', '退出').then(function (ok) { if (ok) logoutCurrentSession(); }); break;
   }
@@ -2651,9 +2653,10 @@ function hncControlBlocked() { return controlBusy || controlPaused || !!S.logout
 function logoutCurrentSession() {
   if (S.logoutPending) return Promise.resolve(false);
   S.logoutPending = true;
+  function returnToPair() { afterModalHistory(function () { location.href = '/pair'; }); }
   return api.post('/api/logout', {}).then(function (r) {
     if (!r || r.ok !== true) throw HttpError(r && r.error || '未收到退出确认', 200, r);
-    location.href = '/pair';
+    returnToPair();
     return true;
   }).catch(function (e) {
     var body = e && e.body;
@@ -2665,7 +2668,7 @@ function logoutCurrentSession() {
       sheet('<h3>当前会话已停用</h3><div class="note warn">' +
         esc(body.detail || '撤销记录未能保存，重启后会话可能恢复。请在本机检查存储并重试撤销。') +
         '</div><button type="button" class="btn pri wide press" data-close>前往配对</button>',
-        { kind: 'logout-warning', onClose: function () { location.href = '/pair'; } });
+        { kind: 'logout-warning', onClose: returnToPair });
     } else {
       S.logoutPending = false;
       toast('退出未确认，请重试 · ' + errText(e), 'err');
