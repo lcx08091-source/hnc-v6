@@ -547,19 +547,23 @@ func TestHTTPTCKernel(t *testing.T) {
 		t.Fatalf("SQM should wait: %+v", r)
 	}
 	act("delay_clear")
-	for _, dev := range []string{"wlan2", "ifb0"} {
-		out, err := exec.CommandContext(ctx, "tc", "qdisc", "show", "dev", dev).CombinedOutput()
-		t.Logf("SQM on %s: %s", dev, out)
-		found := false
-		for _, line := range strings.Split(string(out), "\n") {
-			if strings.Contains(line, "parent 1:5 ") && (strings.HasPrefix(line, "qdisc fq_codel ") || strings.HasPrefix(line, "qdisc cake ")) {
-				found = true
+	checkSQM := func(phase string) {
+		t.Helper()
+		for _, dev := range []string{"wlan2", "ifb0"} {
+			out, err := exec.CommandContext(ctx, "tc", "qdisc", "show", "dev", dev).CombinedOutput()
+			t.Logf("SQM %s on %s: %s", phase, dev, out)
+			found := false
+			for _, line := range strings.Split(string(out), "\n") {
+				if strings.Contains(line, "parent 1:5 ") && (strings.HasPrefix(line, "qdisc fq_codel ") || strings.HasPrefix(line, "qdisc cake ")) {
+					found = true
+				}
+			}
+			if err != nil || !found {
+				t.Errorf("SQM not restored at %s on %s", phase, dev)
 			}
 		}
-		if err != nil || !found {
-			t.Fatal("SQM not restored", dev)
-		}
 	}
+	checkSQM("delay_clear")
 	inspect("idle")
 	if med := rtt() - base; med > 40*time.Millisecond {
 		t.Fatalf("RTT did not recover: %v", med)
@@ -589,8 +593,25 @@ func TestHTTPTCKernel(t *testing.T) {
 		}
 	}
 	refreshDevices(live)
-	// SQM 仍占用设备类，限速已撤销。模拟一次先前中断留下的孤立上行限速。
+	// 关闭普通叶子的默认 AQM，不应撤掉用户明确启用的 SQM。
+	aqmPath := filepath.Join(dir, "run", "tc_leaf_aqm")
+	was, readErr := os.ReadFile(aqmPath)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		t.Fatal(readErr)
+	}
+	writeFileT(t, aqmPath, "off\n")
+	act("rule_set", "rate_down", "2mbit", "rate_up", "0")
+	checkSQM("down_only")
+	act("rule_set", "rate_down", "2mbit", "rate_up", "1mbit")
+	checkSQM("limit_restored")
 	act("rule_clear")
+	checkSQM("limit_cleared")
+	if readErr == nil {
+		writeFileT(t, aqmPath, string(was))
+	} else if err := os.Remove(aqmPath); err != nil {
+		t.Fatal(err)
+	}
+	// SQM 仍占用设备类，限速已撤销。模拟一次先前中断留下的孤立上行限速。
 	act("delay_set", "delay_ms", "40", "jitter_ms", "0", "loss_pct", "0")
 	if raw, err := exec.CommandContext(ctx, "tc", "class", "change", "dev", "ifb0", "parent", "1:1", "classid", "1:5", "htb", "rate", "1mbit", "ceil", "1mbit").CombinedOutput(); err != nil {
 		t.Fatalf("cannot inject stale IFB class %v: %s", err, raw)
