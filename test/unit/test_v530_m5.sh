@@ -18,7 +18,7 @@ mkdir -p "$M5_TD/run" "$M5_TD/logs" "$M5_TD/bin"
 SVC="$HNC_REPO_ROOT/service.sh"
 
 # 抽代码段(与线上同一份)
-sed -n '/^LAUNCHER_CHOICE=""$/,/^unset _dpid_choice$/p' "$SVC" > "$M5_TD/select.sh"
+sed -n '/^find_live_dpid_guard_pid() {$/,/^unset _dpid_choice$/p' "$SVC" > "$M5_TD/select.sh"
 sed -n '/^# ─── rc30.12.16: 进程哨兵循环/,/^) >> "\$HNC_DIR\/logs\/sentinel.log"/p' "$SVC" > "$M5_TD/sentinel.sh"
 
 # 跑开机选择段。$1 = launcher 状态: ok / abort / none。
@@ -27,16 +27,26 @@ m5_select() {
     rm -f "$M5_TD/run/"* "$M5_TD/bin/"*
     : > "$M5_TD/run/wd_m5.disabled"
     _m5_sh="${HNC_TEST_SH:-/system/bin/sh}"
+    mkdir -p "$M5_TD/proc/820801"
+    printf 'foreign_launcher\000' > "$M5_TD/proc/820801/cmdline"
     printf '#!%s\n' "$_m5_sh" > "$M5_TD/bin/hnc_dpid_guard.sh"
     printf '#!%s\n' "$_m5_sh" > "$M5_TD/bin/hnc_dpid_supervisor"
     printf '#!%s\nexit 0\n' "$_m5_sh" > "$M5_TD/bin/fork_probe"
     case "$1" in
         ok)    printf '#!%s\necho "hnc_launcher 1.0"\n' "$_m5_sh" > "$M5_TD/bin/hnc_launcher" ;;
+        status) printf '#!%s\necho "not available"\nexit 1\n' "$_m5_sh" > "$M5_TD/bin/hnc_launcher" ;;
+        empty) printf '#!%s\nexit 0\n' "$_m5_sh" > "$M5_TD/bin/hnc_launcher" ;;
         abort) printf '#!%s\necho "FATAL: TLS segment is underaligned"\nexit 134\n' "$_m5_sh" > "$M5_TD/bin/hnc_launcher" ;;
     esac
     chmod +x "$M5_TD/bin/"*
     (
         RUN="$M5_TD/run"
+        HNC_PROC_ROOT="$M5_TD/proc"
+        HNC_DIR="$M5_TD"
+        DPID_GUARD_PID="$RUN/dpid_guard.pid"
+        . "$HNC_REPO_ROOT/bin/hnc_proc.sh"
+        # 选择逻辑不允许影响测试宿主的任何进程。
+        kill() { echo "$*" >> "$M5_TD/kill"; return 1; }
         log() { :; }
         DPID_BIN="$M5_TD/bin/hnc_dpid"
         DPID_LAUNCHER="$DPID_BIN"
@@ -64,6 +74,21 @@ assert_eq "|direct|hnc_dpid" "$(m5_select none)" "launcher missing" && test_pass
 
 test_start "m5: C launcher 一跑就 abort → direct"
 assert_eq "|direct|hnc_dpid" "$(m5_select abort)" "launcher abort" && test_pass
+
+test_start "m5: launcher 非零退出或空响应均不能判定为可用"
+assert_eq "|direct|hnc_dpid" "$(m5_select status)" "launcher nonzero" &&
+assert_eq "|direct|hnc_dpid" "$(m5_select empty)" "launcher empty" &&
+assert_file_not_exists "$M5_TD/kill" && test_pass
+
+test_start "m5: 选择文件是目录时拒绝成功，不改写目录下内容"
+rm -f "$M5_TD/run/dpid_launcher.choice"
+mkdir "$M5_TD/run/dpid_launcher.choice"
+if m5_select ok >/dev/null 2>&1 || [ -n "$(ls -A "$M5_TD/run/dpid_launcher.choice")" ]; then
+    test_fail "invalid choice target accepted"
+else
+    test_pass
+fi
+rmdir "$M5_TD/run/dpid_launcher.choice"
 
 test_start "m5: 哨兵循环不判 dpid / launcher(救命路径在 Go 看门狗)"
 if grep -v '^[[:space:]]*#' "$M5_TD/sentinel.sh" | grep -qE 'DPID_LAUNCHER"|DPID_BIN|dpid_launcher\.choice|wd_m5'; then

@@ -781,14 +781,16 @@ find_live_dpid_guard_pid() {
 
 LAUNCHER_CHOICE=""
 if [ -x "$DPID_LAUNCHER_C" ] && [ -x "$FORK_PROBE" ]; then
-    if "$FORK_PROBE" /system/bin/true >/dev/null 2>&1; then
-        _launcher_test=$("$DPID_LAUNCHER_C" --version 2>&1)
+    _probe_timeout=""
+    if command -v timeout >/dev/null 2>&1; then _probe_timeout="timeout 5"; fi
+    if $_probe_timeout "$FORK_PROBE" /system/bin/true >/dev/null 2>&1; then
+        _launcher_test=$($_probe_timeout "$DPID_LAUNCHER_C" --version 2>&1)
         _launcher_test_rc=$?
         if echo "$_launcher_test" | grep -qE 'underaligned|Aborted|cannot execute|error:.*executable'; then
             log "dpid launcher: hnc_launcher binary broken (TLS/Bionic mismatch), skip"
             log "  diag: $(echo "$_launcher_test" | head -n 1)"
-        elif [ "$_launcher_test_rc" = "134" ] || [ "$_launcher_test_rc" = "137" ]; then
-            log "dpid launcher: hnc_launcher aborted (rc=$_launcher_test_rc), skip"
+        elif [ "$_launcher_test_rc" != "0" ] || ! printf '%s\n' "$_launcher_test" | grep -qE '^hnc_launcher [^[:space:]]'; then
+            log "dpid launcher: version probe failed or returned no version (rc=$_launcher_test_rc), skip"
         else
             DPID_LAUNCHER="$DPID_LAUNCHER_C"
             LAUNCHER_CHOICE="c_launcher"
@@ -798,6 +800,7 @@ if [ -x "$DPID_LAUNCHER_C" ] && [ -x "$FORK_PROBE" ]; then
     else
         log "dpid launcher: fork_probe FAIL on this device"
     fi
+    unset _probe_timeout
 fi
 
 if [ -z "$LAUNCHER_CHOICE" ]; then
@@ -809,14 +812,17 @@ case "$LAUNCHER_CHOICE" in
     *)              _dpid_choice="direct" ;;
 esac
 _dlc_tmp="$RUN/dpid_launcher.choice.tmp.$$"
-if printf '%s\n' "$_dpid_choice" > "$_dlc_tmp" 2>/dev/null && [ -s "$_dlc_tmp" ]; then
-    mv -f "$_dlc_tmp" "$RUN/dpid_launcher.choice" 2>/dev/null || rm -f "$_dlc_tmp" 2>/dev/null || true
+_dlc_file="$RUN/dpid_launcher.choice"
+if [ ! -d "$_dlc_file" ] && (umask 077; set -C; printf '%s\n' "$_dpid_choice" > "$_dlc_tmp") 2>/dev/null &&
+    mv -f "$_dlc_tmp" "$_dlc_file" 2>/dev/null &&
+    [ -f "$_dlc_file" ] && [ "$(cat "$_dlc_file" 2>/dev/null)" = "$_dpid_choice" ]; then
+    log "dpid launcher choice persisted: $_dpid_choice (raw=$LAUNCHER_CHOICE)"
 else
-    rm -f "$_dlc_tmp" 2>/dev/null || true
-    printf '%s\n' "$_dpid_choice" > "$RUN/dpid_launcher.choice" 2>/dev/null || true
+    rm -f "$_dlc_tmp" 2>/dev/null
+    log "ERROR: cannot persist launcher choice, deferring watchdog startup"
+    exit 1
 fi
-unset _dlc_tmp
-log "dpid launcher choice persisted: $_dpid_choice (raw=$LAUNCHER_CHOICE)"
+unset _dlc_tmp _dlc_file
 
 if [ "$_dpid_choice" = "direct" ]; then
     _res_lps=""
@@ -837,7 +843,7 @@ if [ "$_dpid_choice" = "direct" ]; then
     _res_lps=$(printf '%s\n' $_res_lps | awk 'NF && !seen[$1]++ { print $1 }' | tr '\n' ' ')
     if [ -n "$_res_lps" ]; then
         for _lp in $_res_lps; do
-            [ -n "$_lp" ] && [ "$_lp" != "$$" ] && [ "$_lp" != "${PPID:-}" ] && kill "$_lp" 2>/dev/null || true
+            [ -n "$_lp" ] && [ "$_lp" != "$$" ] && [ "$_lp" != "${PPID:-}" ] && pid_matches "$_lp" hnc_launcher && kill "$_lp" 2>/dev/null || true
         done
         usleep 200000 2>/dev/null || sleep 1
         for _lp in $_res_lps; do
