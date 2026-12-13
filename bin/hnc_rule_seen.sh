@@ -55,6 +55,13 @@ _hnc_rule_seen_read() {
     ' "$file") || return 1
     [ "$id" = "$(stat -c '%h:%d:%i:%Y:%s' "$file")" ] && [ ! -L "$file" ] &&
         [ ! -e "$pending" ] && [ ! -L "$pending" ] || return 1
-    if [ "$4" = one ]; then _hnc_clock_wall "$stamp" || return 1; fi
-    printf '%s\n' "$stamp"
+    if [ "$4" = one ]; then
+        _hnc_clock_wall "$stamp" && printf '%s\n' "$stamp"
+    else
+        # mksh 可能调用外部 printf。整表接近 512 KiB，超过单个 argv
+        # 的长度限制，校验成功后经标准输入输出，保留写入失败状态。
+        cat <<HNC_SEEN_TABLE
+$stamp
+HNC_SEEN_TABLE
+    fi
 }

@@ -59,3 +59,16 @@ $seen_mac 1800000000
 else
     test_fail "批量读取结果不一致，输出 $table"
 fi
+
+test_start "最近在线：整表 16384 行不得超出外部命令单参数预算"
+if awk 'BEGIN{
+        printf "v1\t1735689600\t1797000000\t16384\n"
+        for(i=0;i<16384;i++) printf "ce:11:22:33:%02x:%02x\t1797000000\n",int(i/256),i%256
+    }' > "$p" && seen_table > "$HNC_TEST_DIR/run/seen" &&
+    awk 'NR==1 {if ($0!="- 1735689600") exit 1;next}
+         {i=NR-2; if($0!=sprintf("ce:11:22:33:%02x:%02x 1797003600",int(i/256),i%256))exit 1}
+         END{if(NR!=16385)exit 1}' "$HNC_TEST_DIR/run/seen"; then
+    test_pass
+else
+    test_fail "大表输出丢失或截止时间错误"
+fi
