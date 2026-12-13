@@ -44,7 +44,8 @@ test_start "应用只读快照：非法文档、重复键和错误条目不产�
 app_input_setup
 err=0
 for doc in 'null' '{"version":2}' '{"version":"1"}' '{"items":{}}' '{"items":[null]}' \
-    '{"items":[1,]}' '{"items":[],}' '{}{}' '{"version":1 "items":[]}' '{"items":[],"items":[]}' \
+    '[1,]' '{"items":[1,]}' '{"items":[],}' '{}{}' '{"version":1 "items":[]}' '{"items":[],"items":[]}' \
+    '{"items":[{"mac":"aa:bb:cc:dd:ee:05","app_id":"x","down_mbps":2},]}' \
     '{"items":[{"mac":"aa:bb:cc:dd:ee:05","app_id":"x","down_mbps":0,"down_mbps":2}]}' \
     '{"items":[{"mac":"aa:bb:cc:dd:ee:05","app_id":"test","down_mbps":10001}]}' \
     '{"items":[{"mac":"aa:bb:cc:dd:ee:05","app_id":"user:","down_mbps":1}]}' \
@@ -66,8 +67,32 @@ if app_private && [ -f "$ad/app_limits.flat" ] && [ ! -s "$ad/app_limits.flat" ]
     ln -s "$ar/other" "$ar/app_qos.pending" && ! tc_app_states_safe "$HNC_DIR" && ! app_private &&
     [ "$(cat "$ar/other")" = untouched ] && rm "$ar/app_qos.pending" &&
     mkfifo "$ar/app_limits.tree" && ! tc_app_states_safe "$HNC_DIR" && ! app_private &&
-    rm "$ar/app_limits.tree" && head -c 1048576 /dev/zero > "$ar/app_limits.devs" &&
+    rm "$ar/app_limits.tree" && head -c 1048576 /dev/zero | tr '\000' ' ' > "$ar/app_limits.devs" &&
     tc_app_states_safe "$HNC_DIR" && printf a >> "$ar/app_limits.devs" && ! tc_app_states_safe "$HNC_DIR" &&
     ! app_private; then test_pass
 else test_fail "文件类型、长度或复制错误"; fi
+
+test_start "应用只读快照：损坏的行不可掩盖其它有效持有者，实时与私有检查一致"
+app_input_setup
+err=0
+for line in 'wlan2' 'wlan2 05' 'wlan2 101' 'wlan2 1' 'wlan2 5 extra' ':ap 5' 'wlan..2 5' 'wlan2. 5'; do
+    for f in app_limits.devs app_qos.state app_qos.pending; do
+        printf 'wlan2 5\n%s\n' "$line" > "$ar/$f"
+        st=0; tc_app_recorded_parent "$ar" wlan2 5 || st=$?
+        if [ "$st" != 2 ] || tc_app_states_safe "$HNC_DIR" || app_private; then err=1; break 2; fi
+        rm "$ar/$f"
+    done
+done
+for line in 'DEV wlan2 5 1 -' 'APP wlan2 1:5' 'DEF wlan2 1:1 1:9e01' 'unknown wlan2 1:5 1:9001'; do
+    echo "$line" > "$ar/app_limits.tree"
+    st=0; tc_app_recorded_parent "$ar" wlan2 5 || st=$?
+    if [ "$st" != 2 ] || tc_app_states_safe "$HNC_DIR" || app_private; then err=1; break; fi
+done
+printf 'DEV ap:1 100 1 -\nDEV wlan2 5 5 -\nAPP ap:1 1:100 1:9001\nDEF wlan2 1:6 1:9e06\n' > "$ar/app_limits.tree"
+printf 'wlan3 99\r\n\n\t\n' > "$ar/app_qos.pending"
+st=0; tc_app_recorded_parent "$ar" wlan2 5 || st=$?
+if [ "$err" = 0 ] && [ "$st" = 1 ] && tc_app_states_safe "$HNC_DIR" && app_private &&
+    tc_app_recorded_parent "$ad" ap:1 100 && tc_app_recorded_parent "$ad" wlan2 6 &&
+    tc_app_recorded_parent "$ad" wlan3 99; then test_pass
+else test_fail "错误接纳损坏的运行记录，或把退役 DEV 当成持有者"; fi
 unset HNC_DIR
