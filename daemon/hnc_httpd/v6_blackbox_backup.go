@@ -1665,6 +1665,16 @@ func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error
 		if !validRuleContainers(rootObj) {
 			return errors.New("rules.json: invalid devices or access lists")
 		}
+		for _, key := range []string{"quic_block", "whitelist_mode"} {
+			if v, has := rootObj[key]; has {
+				if _, ok := v.(bool); !ok {
+					return fmt.Errorf("rules.json: invalid %s", key)
+				}
+			}
+		}
+		if rootObj["whitelist_mode"] == true && len(whitelistMembers(rootObj)) == 0 {
+			return errEmptyWhitelist
+		}
 		if day, ok := rootObj["billing_day"]; ok && checkedBillingDay(day, 31) == 0 {
 			return errors.New("rules.json: invalid billing_day")
 		}
@@ -1739,20 +1749,16 @@ func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error
 			}
 		}
 	case "conn_blocks.json":
-		var cbf connBlockFile
-		if err := json.Unmarshal(canon, &cbf); err != nil {
+		if _, err := decodeConnBlocks(canon); err != nil {
 			return fmt.Errorf("conn_blocks.json: %w", err)
 		}
-		if len(cbf.Items) > connBlockMaxItems {
-			return fmt.Errorf("conn_blocks.json: exceeds %d max items", connBlockMaxItems)
+	case "app_controls.json":
+		if _, err := decodeAppControls(canon); err != nil {
+			return fmt.Errorf("app_controls.json: %w", err)
 		}
-		for _, it := range cbf.Items {
-			if !macRE.MatchString(strings.ToLower(strings.TrimSpace(it.MAC))) {
-				return fmt.Errorf("conn_blocks.json: invalid mac %q", it.MAC)
-			}
-			if it.Kind != "ip" && it.Kind != "domain" {
-				return fmt.Errorf("conn_blocks.json: invalid kind %q", it.Kind)
-			}
+	case "encdns.json":
+		if _, err := decodeEncdns(canon); err != nil {
+			return fmt.Errorf("encdns.json: %w", err)
 		}
 	case "webui_access.json":
 		if _, err := decodeWebUIACL(canon); err != nil {
@@ -2010,9 +2016,6 @@ func (s *server) reloadAfterBackupRestore(replaceRules bool) {
 		s.limitCtl.ReloadPoliciesFromDisk(replaceRules)
 	}
 	if s.hncDir != "" {
-		connBlockMu.Lock()
-		_, _ = s.connBlockSyncLocked(true)
-		connBlockMu.Unlock()
 		s.refreshDNSTKBlocklist(time.Now())
 		s.dnsTK().wake()
 	}
@@ -2032,14 +2035,18 @@ func (s *server) reloadAfterBackupRestore(replaceRules bool) {
 	s.shaperArbiter().ReplayAfterRestore(time.Now(), s.currentHotspotIface())
 }
 
-func reloadRuntimeCachesAndV6Engines(hncDir string, replaceRules bool, optSrv ...*server) {
+func reloadRuntimeCachesAndV6Engines(hncDir string, replaceRules bool, optSrv ...*server) *server {
+	var primary *server
 	cleanDir := filepath.Clean(strings.TrimSpace(hncDir))
 	if cleanDir != "" {
 		rulesStore.Invalidate(cleanDir)
 	}
 	seen := make(map[*server]bool)
 	for _, s := range optSrv {
-		if s != nil && !seen[s] {
+		if s != nil && !seen[s] && filepath.Clean(s.hncDir) == cleanDir {
+			if primary == nil {
+				primary = s
+			}
 			seen[s] = true
 			s.reloadAfterBackupRestore(replaceRules)
 		}
@@ -2050,6 +2057,9 @@ func reloadRuntimeCachesAndV6Engines(hncDir string, replaceRules bool, optSrv ..
 			return true
 		}
 		if cleanDir != "" && filepath.Clean(strings.TrimSpace(srv.hncDir)) == cleanDir {
+			if primary == nil {
+				primary = srv
+			}
 			seen[srv] = true
 			srv.reloadAfterBackupRestore(replaceRules)
 		}
@@ -2058,6 +2068,7 @@ func reloadRuntimeCachesAndV6Engines(hncDir string, replaceRules bool, optSrv ..
 	if len(seen) == 0 {
 		((*server)(nil)).invalidateServerJSONCaches()
 	}
+	return primary
 }
 
 // 该错误只在事务提交后返回。调用方仍应展示已恢复的文件和后续同步警告。
@@ -2164,6 +2175,7 @@ func restoreBackupFiles(hncDir string, canonMap map[string][]byte, reload bool, 
 		}
 	}
 	sort.Strings(restored)
+	filters := planFilterRestore(hncDir, formatted)
 	items, err := stageBackupTransaction(dataDir, formatted)
 	if err != nil {
 		return nil, fmt.Errorf("stage restore: %w", err)
@@ -2189,13 +2201,13 @@ func restoreBackupFiles(hncDir string, canonMap map[string][]byte, reload bool, 
 	notifyErr := triggerAppLimitApply(hncDir)
 
 	// 清空服务端 JSON 缓存并触发全部活跃 v6 引擎从磁盘热重载最新配置
-	reloadRuntimeCachesAndV6Engines(hncDir, replaceRules, optSrv...)
+	primary := reloadRuntimeCachesAndV6Engines(hncDir, replaceRules, optSrv...)
 	// 严守叶子锁序: 在全部外层锁释放后的末尾独立短持 macAliasMu 清空 macAliasCache(防同秒同字节恢复命中旧缓存)
 	invalidateMACAliasCache()
 	if notifyErr != nil {
-		return restored, fmt.Errorf("%w: %w", errBackupWatchdog, notifyErr)
+		notifyErr = fmt.Errorf("%w: %w", errBackupWatchdog, notifyErr)
 	}
-	return restored, nil
+	return restored, errors.Join(notifyErr, filters.apply(primary))
 }
 
 func isEmptyBackupSensitiveValue(v any) bool {
@@ -2393,7 +2405,7 @@ func (s *server) apiBackupPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	restored, rErr := restoreValidatedBackupBundle(s.hncDir, canonMap, s)
-	if rErr != nil && !errors.Is(rErr, errBackupWatchdog) {
+	if rErr != nil && !restoreCommitted(rErr) {
 		s.actionMu.Unlock()
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": rErr.Error()})
 		return
@@ -2405,7 +2417,13 @@ func (s *server) apiBackupPost(w http.ResponseWriter, r *http.Request) {
 	warnings := []string{}
 	if rErr != nil {
 		log.Printf("backup restore: %v", rErr)
-		warnings = append(warnings, errBackupWatchdog.Error())
+		if errors.Is(rErr, errBackupWatchdog) {
+			warnings = append(warnings, errBackupWatchdog.Error())
+		}
+		var extra filterRestoreWarnings
+		if errors.As(rErr, &extra) {
+			warnings = append(warnings, extra...)
+		}
 	}
 	if useNativeDataplane(s.hncDir) {
 		rep, nErr := s.NativeFullRestoreV6()
@@ -2426,7 +2444,6 @@ func (s *server) apiBackupPost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	syncScript("webui_guard.sh", 20*time.Second, "apply")
-	syncScript("encdns_sync.sh", 25*time.Second)
 	s.actionMu.Unlock()
 
 	status, detail := actionStatusApplied, "配置已恢复"

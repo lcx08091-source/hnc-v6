@@ -255,6 +255,10 @@ func TestLongevityBackupRC2_BackupAllowlistLegacySchemaAndReload(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(dstDir, "data"), 0o755)
 	_ = os.MkdirAll(filepath.Join(dstDir, "run"), 0o755)
 	_ = os.WriteFile(filepath.Join(dstDir, "data", "rules.json"), []byte(`{"version":1,"whitelist_mode":true,"devices":{},"blacklist":[],"whitelist":[]}`), 0o600)
+	if err := os.MkdirAll(filepath.Join(dstDir, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeStub(t, dstDir, "whitelist_sync.sh", `echo off > "$HNC_DIR/run/verified-off"; echo WHITELIST=off`)
 
 	srv := newServer(dstDir)
 	srv.limitCtl = newLimitCtl(dstDir, &srv.actionMu)
@@ -268,6 +272,9 @@ func TestLongevityBackupRC2_BackupAllowlistLegacySchemaAndReload(t *testing.T) {
 	}
 	if _, err := restoreValidatedBackupBundle(dstDir, canonMap, srv); err != nil {
 		t.Fatalf("restoreValidatedBackupBundle: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "run", "verified-off")); err != nil {
+		t.Fatalf("恢复为关闭白名单时未核验旧规则撤销: %v", err)
 	}
 
 	// Verify schema_version="6.0" is also accepted
