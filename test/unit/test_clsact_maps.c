@@ -20,7 +20,7 @@ static int mock_close(int);
 #undef unlink
 #undef syscall
 
-enum { IP = 10, MAC, STATS, NEWFD };
+enum { IP = 10, MAC, STATS, NEWFD, PROG };
 static struct fake_map {
     struct bpf_map_info info;
     int present, count;
@@ -29,7 +29,7 @@ static struct fake_map {
 
 static struct {
     int deny_open, deny_info, deny_lookup, deny_next, fail_write, drop_write;
-    int writes, reads, unlinks;
+    int writes, reads, unlinks, bad_ids;
 } ctl;
 
 static void reset(void)
@@ -62,7 +62,7 @@ static int err(int e)
 
 static int mock_close(int fd)
 {
-    assert(fd >= IP && fd <= NEWFD);
+    assert(fd >= IP && fd <= PROG);
     return 0;
 }
 
@@ -82,6 +82,10 @@ static long mock_syscall(long num, ...)
     union bpf_attr_pad *pad = va_arg(ap, union bpf_attr_pad *);
     va_end(ap);
     union bpf_attr *a = &pad->attr;
+    if (cmd == BPF_PROG_GET_FD_BY_ID) {
+        if (a->prog_id != 101 || ctl.deny_open == PROG) return err(EPERM);
+        return PROG;
+    }
     if (cmd == BPF_OBJ_GET) {
         const char *path = (const char *)(uintptr_t)a->pathname;
         int fd = !strcmp(path, MAP_PIN) ? IP : !strcmp(path, MAC_MAP_PIN) ? MAC :
@@ -92,8 +96,18 @@ static long mock_syscall(long num, ...)
     }
     if (cmd == HNC_BPF_OBJ_GET_INFO_BY_FD) {
         int fd = (int)a->info.bpf_fd;
-        assert(fd >= IP && fd <= NEWFD);
+        assert(fd >= IP && fd <= PROG);
         if (ctl.deny_info == fd) return err(EPERM);
+        if (fd == PROG) {
+            struct bpf_prog_info *p = (struct bpf_prog_info *)(uintptr_t)a->info.info;
+            assert(a->info.info_len == sizeof(*p) && p->nr_map_ids >= 3);
+            p->type = BPF_PROG_TYPE_SCHED_CLS;
+            p->id = 101;
+            uint32_t ids[3] = {2, 3, 1};
+            p->nr_map_ids = ctl.bad_ids ? 22 : 3;
+            memcpy((void *)(uintptr_t)p->map_ids, ids, sizeof(ids));
+            return 0;
+        }
         struct bpf_map_info info = maps[fd == NEWFD ? 0 : fd-IP].info;
         if (fd == NEWFD) { info.id = 4; info.value_size = 4; }
         memcpy((void *)(uintptr_t)a->info.info, &info, sizeof(info));
@@ -150,6 +164,22 @@ static int run_sync(const char *input)
 
 static void test_schema(void)
 {
+    reset();
+    CHECK(verify_program_maps(101, 1, 2, 3) == 1);
+    CHECK(verify_program_maps(101, 0, 2, 3) == 1);
+    CHECK(verify_program_maps(101, 4, 2, 3) == 0);
+    CHECK(verify_program_maps(101, 0, 4, 3) == 0);
+    CHECK(verify_program_maps(101, 0, 2, 4) == 0);
+    CHECK(verify_program_maps(0, 1, 2, 3) < 0);
+    ctl.bad_ids = 1;
+    CHECK(verify_program_maps(101, 1, 2, 3) < 0);
+    ctl.bad_ids = 0;
+    ctl.deny_info = PROG;
+    CHECK(verify_program_maps(101, 1, 2, 3) < 0);
+    ctl.deny_info = 0;
+    ctl.deny_open = PROG;
+    CHECK(verify_program_maps(101, 1, 2, 3) < 0);
+    CHECK(!ctl.writes && !ctl.unlinks);
     int existed = 0;
     reset();
     CHECK(get_or_pin_map(NEWFD, MAP_PIN, BPF_MAP_TYPE_HASH, 4, 4, &existed) == IP && existed);
