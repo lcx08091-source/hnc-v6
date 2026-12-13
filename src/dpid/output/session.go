@@ -33,26 +33,47 @@ func (w *Writer) ResetHotspotEvidence(now time.Time) error {
 	DefaultECHBlindEngine.resetHotspot()
 	var errs []error
 	if names := w.ipNames.Load(); names != nil {
-		names.mu.Lock()
-		for ip, el := range names.m {
-			if el.Value.(*ipNameItem).e.Client != SelfCaptureScope {
-				names.ll.Remove(el)
-				delete(names.m, ip)
-			}
-		}
-		// 即使内存是空的，磁盘仍可能留着上次进程崩溃时的有效长 TTL。
-		names.dirty = true
-		names.mu.Unlock()
-		errs = append(errs, names.Flush(now))
+		errs = append(errs, names.resetHotspot(now))
 	}
 	if m := w.IPAppMap; m != nil {
-		m.mu.Lock()
-		clear(m.entries)
-		m.recent.Init()
-		m.mu.Unlock()
-		errs = append(errs, m.Flush(now))
+		errs = append(errs, m.resetHotspot(now))
 	}
 	return errors.Join(errs...)
+}
+
+func (names *IPNameTable) resetHotspot(now time.Time) error {
+	names.flushMu.Lock()
+	defer names.flushMu.Unlock()
+	names.published.rotating = true
+	names.mu.Lock()
+	for ip, el := range names.m {
+		if el.Value.(*ipNameItem).e.Client != SelfCaptureScope {
+			names.ll.Remove(el)
+			delete(names.m, ip)
+		}
+	}
+	// 即使内存是空的，磁盘仍可能留着上次进程崩溃时的有效长 TTL。
+	names.dirty = true
+	names.mu.Unlock()
+	if err := names.flushWithRules(now, loadL3Rules()); err != nil {
+		return errors.Join(err, names.published.revoke(names.path))
+	}
+	return nil
+}
+
+func (m *IPAppMap) resetHotspot(now time.Time) error {
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
+	m.published.rotating, m.flat.rotating = true, true
+	m.mu.Lock()
+	clear(m.entries)
+	m.recent.Init()
+	m.mu.Unlock()
+	if err := m.flushLocked(now); err != nil {
+		// JSON 写失败时，还没轮到 flat。若仅 flat 失败，保留已提交的空 JSON。
+		return errors.Join(err, m.published.revoke(m.path), m.flat.revoke(appFlatPath(m.path)))
+	}
+	return nil
 }
 
 func (e *ECHBlindEngine) resetHotspot() {

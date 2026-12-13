@@ -80,6 +80,8 @@ type IPAppMap struct {
 	mu         sync.Mutex
 	entries    map[string]*IPAppObs // ip → most recent observation
 	path       string
+
+	published, flat sessionSnapshot
 }
 
 func NewIPAppMap() *IPAppMap {
@@ -90,6 +92,8 @@ func NewIPAppMap() *IPAppMap {
 }
 
 func (m *IPAppMap) SetPath(p string) {
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
 	m.mu.Lock()
 	m.path = p
 	m.wroteEmpty = false
@@ -193,6 +197,10 @@ func AppTier(category string) int {
 func (m *IPAppMap) Flush(now time.Time) error {
 	m.flushMu.Lock()
 	defer m.flushMu.Unlock()
+	return m.flushLocked(now)
+}
+
+func (m *IPAppMap) flushLocked(now time.Time) error {
 	m.mu.Lock()
 	if len(m.entries) == 0 && m.wroteEmpty {
 		m.mu.Unlock()
@@ -250,7 +258,7 @@ func (m *IPAppMap) Flush(now time.Time) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	if err := atomicWrite(path, b, 0o644); err != nil {
+	if err := m.published.publish(path, b, len(out) != 0); err != nil {
 		return err
 	}
 
@@ -258,12 +266,6 @@ func (m *IPAppMap) Flush(now time.Time) error {
 	// apply_app_limits.sh — no JSON parser dependency.
 	// Path: same dir, ".flat" replacing ".json" suffix
 	// (e.g. /run/ip_app_map.json -> /run/ip_app_map.flat).
-	flatPath := path
-	if l := len(flatPath); l > 5 && flatPath[l-5:] == ".json" {
-		flatPath = flatPath[:l-5] + ".flat"
-	} else {
-		flatPath = flatPath + ".flat"
-	}
 	var flat []byte
 	for _, e := range out {
 		if AppTier(e.Category) != TierApp || strings.HasPrefix(e.AppID, "_") {
@@ -276,7 +278,7 @@ func (m *IPAppMap) Flush(now time.Time) error {
 		}
 		flat = append(flat, e.IP+"\t"+e.AppID+"\t"+mac+"\n"...)
 	}
-	if err := atomicWrite(flatPath, flat, 0o644); err != nil {
+	if err := m.flat.publish(appFlatPath(path), flat, len(flat) != 0); err != nil {
 		return fmt.Errorf("写入应用限速地址失败: %w", err)
 	}
 	if snapshotSize == 0 {
@@ -285,6 +287,13 @@ func (m *IPAppMap) Flush(now time.Time) error {
 		m.mu.Unlock()
 	}
 	return nil
+}
+
+func appFlatPath(path string) string {
+	if len(path) > 5 {
+		path = strings.TrimSuffix(path, ".json")
+	}
+	return path + ".flat"
 }
 
 // Size returns the current map cardinality. Used for stats.

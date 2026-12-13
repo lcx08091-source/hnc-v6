@@ -125,6 +125,8 @@ type IPNameTable struct {
 	ll       *list.List // Front = 最近写入/刷新
 	m        map[string]*list.Element
 	dirty    bool
+
+	published sessionSnapshot
 }
 
 func NewIPNameTable() *IPNameTable {
@@ -138,6 +140,8 @@ func NewIPNameTable() *IPNameTable {
 
 // SetPath 设置输出文件路径(默认 DefaultIPNamePath)。
 func (t *IPNameTable) SetPath(p string) {
+	t.flushMu.Lock()
+	defer t.flushMu.Unlock()
 	t.mu.Lock()
 	t.path = p
 	t.mu.Unlock()
@@ -509,6 +513,7 @@ func (t *IPNameTable) flushWithRules(now time.Time, rules loadedRules) error {
 	}
 	out := ipNameFile{Schema: 1, GeneratedAt: n, Entries: make(map[string]IPNameEntry, t.ll.Len())}
 	oldExp := make(map[*ipNameItem]int64, len(t.m))
+	var hotspot bool
 	for ip, el := range t.m {
 		it := el.Value.(*ipNameItem)
 		e := it.e
@@ -526,6 +531,7 @@ func (t *IPNameTable) flushWithRules(now time.Time, rules loadedRules) error {
 		oldExp[it] = it.fileExp
 		it.fileExp = it.expire
 		out.Entries[ip] = e
+		hotspot = hotspot || e.Client != SelfCaptureScope
 	}
 	path := t.path
 	t.dirty = false
@@ -536,7 +542,7 @@ func (t *IPNameTable) flushWithRules(now time.Time, rules loadedRules) error {
 	if err != nil {
 		return err
 	}
-	if err := atomicWrite(path, b, 0o644); err != nil {
+	if err := t.published.publish(path, b, hotspot); err != nil {
 		// 写失败: 恢复 dirty 与 fileExp, 下个周期重试。
 		t.mu.Lock()
 		t.dirty = true
