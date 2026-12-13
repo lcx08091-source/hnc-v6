@@ -113,8 +113,22 @@ if [ "$1" = filter ]; then
                     [ ! -f "$base.wrong-offset" ] || off=24
                     key=$(echo "$address" | awk -F. '{printf "%02x%02x%02x%02x",$1,$2,$3,$4}')
                     echo "  match $key/ffffffff at $off" >> "$path"
-                elif [ "$address" = '2408:8000::55' ]; then
-                    printf '  match 24088000/ffffffff at 8\n  match 00000000/ffffffff at 12\n  match 00000000/ffffffff at 16\n  match 00000055/ffffffff at 20\n' >> "$path"
+                elif [ "$proto" = ipv6 ]; then
+                    # 这里只编码测试已知前缀，保持与生产端 IPv6 解析互相独立。
+                    case "$address" in
+                        2408:8000::*) head=24088000 ;;
+                        2408:1::*) head=24080001 ;;
+                        fd00:1::*) head=fd000001 ;;
+                        *) echo "unknown test address $address" >&2; exit 2 ;;
+                    esac
+                    [ "$direction" = src ] && off=8 || off=24
+                    [ ! -f "$base.wrong-offset" ] || off=40
+                    tail=$(printf '%08x' "0x${address##*:}")
+                    [ ! -f "$base.wrong-ip" ] || tail=00000032
+                    for part in "$head" 00000000 00000000 "$tail"; do
+                        echo "  match $part/ffffffff at $off" >> "$path"
+                        off=$((off+4))
+                    done
                 fi
             fi
             if [ "$action" = police ]; then

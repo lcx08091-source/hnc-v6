@@ -1020,7 +1020,16 @@ ensure_device_class() {
         [ "$rc" != 0 ] || u32_ok=1
     fi
     # IFB 的转发先于 PREROUTING，单独 fw 无法证明上传已进入该设备类。
-    if [ "$dev" = "$IFB_IFACE" ] && [ "$u32_ok" != 1 ]; then return 1; fi
+    if [ "$dev" = "$IFB_IFACE" ] && [ "$u32_ok" != 1 ]; then
+        # IFB 在常规 mangle 打标之前接收上行包。纯 IPv6 设备必须有
+        # 同代、当前邻居的源地址 filter；单独 fw 或旧快照均不能替代。
+        case "$ip" in ''|-|*:*) ;; *) return 1 ;; esac
+        local ap=${5:-} client=${HNC_CLIENT_MAC:-}
+        [ -n "$client" ] || client=$(_resolve_mac_by_mid "$_mid")
+        tc_valid_iface "$ap" && [ -n "$client" ] || return 1
+        sh "$HNC_DIR/bin/v6_sync.sh" sync_target "$client" "$ap" "$_mid" up >> "$LOG" 2>&1 || return 1
+        u32_ok=1
+    fi
     rc=0
     tc_filter_fw_set "$dev" "$mark" "$class_id" || rc=$?
     if [ "$rc" != 0 ] && { [ "$rc" != 1 ] || [ "$u32_ok" != 1 ]; }; then return 1; fi
@@ -1569,7 +1578,7 @@ set_sqm() {
         if device_sqm_leaf "$iface" "$class_id" on; then
             kind=$LOWLAT_APPLIED
             if uplink_supported_runtime && tc_ifb_path_ready "$iface" &&
-                ensure_device_class "$IFB_IFACE" "$class_id" "$ip" keep_rate &&
+                ensure_device_class "$IFB_IFACE" "$class_id" "$ip" keep_rate "$iface" &&
                 device_sqm_leaf "$IFB_IFACE" "$class_id" on; then
                 echo "SQM_APPLY_MODE=on"
             else
@@ -2067,7 +2076,10 @@ init_tc() {
 
 _maybe_v6_sync_in_set_limit() {
     [ "${HNC_SKIP_INNER_V6_SYNC:-0}" = "1" ] && return 0
-    sh "$HNC_DIR/bin/v6_sync.sh" sync >> "$LOG" 2>&1 || true
+    # 常规调用已携带 MAC。只同步本次目标，避免一台设备故障劫持
+    # 其他设备的限速设置。批量恢复仍在末尾集中核验。
+    [ -n "${HNC_CLIENT_MAC:-}" ] || return 0
+    sh "$HNC_DIR/bin/v6_sync.sh" sync_target "$HNC_CLIENT_MAC" "$1" "$2" >> "$LOG" 2>&1
 }
 
 tc_apply_device_rate() {
@@ -2075,7 +2087,7 @@ tc_apply_device_rate() {
     [ "$dev" != "$IFB_IFACE" ] || direction=up
     if ! gt0 "$mbps"; then tc_reset_rate "$dev" "$cid"; return $?; fi
     if [ "$direction" = down ]; then ensure_egress_htb_ready "$dev" set_limit || return 1; fi
-    ensure_device_class "$dev" "$cid" "$ip" || return 1
+    ensure_device_class "$dev" "$cid" "$ip" rate "${5:-}" || return 1
     args=$(class_args_for "$mbps" "$direction" "$dev") || return 1
     read -r eff rate burst quantum scale fb <<EOF
 $args
@@ -2105,7 +2117,7 @@ set_limit() {
     # 下发/移除时均需检查另一条链路，避免旧 IFB 与 police 双重限速。
     if gt0 "$up"; then
         if uplink_supported_runtime && { tc_ifb_path_ready "$iface" || ensure_ingress_mirred_v1 "$iface"; } &&
-            tc_apply_device_rate "$IFB_IFACE" "$cid" "$up" "$ip" && tc_ifb_path_ready "$iface"; then
+            tc_apply_device_rate "$IFB_IFACE" "$cid" "$up" "$ip" "$iface" && tc_ifb_path_ready "$iface"; then
             clear_uplink_police "$iface" "$cid" || return 14
         elif [ "$(cap_uplink_mode_value)" = police ] &&
             set_uplink_police "$iface" "$cid" "$ip" "$(mbps_to_rate "$up")" "${HNC_CLIENT_MAC:-}"; then
@@ -2121,7 +2133,7 @@ set_limit() {
         clear_uplink_police "$iface" "$cid" && tc_reset_rate "$IFB_IFACE" "$cid" || return 14
     fi
     tc_apply_device_rate "$iface" "$cid" "$down" "$ip" || return 14
-    _maybe_v6_sync_in_set_limit || return 14
+    if gt0 "$down" || gt0 "$up"; then _maybe_v6_sync_in_set_limit "$iface" "$mark_id" || return 14; fi
     echo "LIMIT_APPLY_MODE=$mode"
     echo "LIMIT_VERIFY=verified"
     return "$rc"
@@ -2187,7 +2199,7 @@ delay_apply_leaves() {
     eg=${half% *}
     ig=${half#* }
     if [ "$policy" != strict_egress ] && uplink_supported_runtime && tc_ifb_path_ready "$iface" &&
-        ensure_device_class "$IFB_IFACE" "$cid" "$ip" keep_rate &&
+        ensure_device_class "$IFB_IFACE" "$cid" "$ip" keep_rate "$iface" &&
         set_netem_only "$IFB_IFACE" "$cid" "$ig" "$jitter" "$loss"; then
         ifb_ok=1
     fi

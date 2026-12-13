@@ -102,3 +102,41 @@ for mode in historical reused duplicate; do
     else test_fail "旧版认领条件不完整或删除了未知导流"; fi
     mock_teardown
 done
+
+for tuple in '1 100 a005 a006 a007' '5 5 a015 a016 a017' '99 99 a18d a18e a18f'; do
+    set -- $tuple
+    test_start "TC 回收：mark=$1 映射至 1:$2，正确识别 0xa000 + 4*mid 的三档"
+    cleanup_ready
+    echo "$2" > "$HNC_DIR/tc-cid"
+    echo "$2" > "$HNC_DIR/run/tc_class_owned_wlan2.5.$2"
+    echo "$2" > "$HNC_DIR/run/tc_class_owned_ifb0.6.$2"
+    for child in "$3" "$4" "$5"; do echo "class htb 1:$child parent 1:$2 rate 1Mbit"; done > "$HNC_DIR/tc-wlan2.classes"
+    if tc_state_run remove wlan2 "$1" >/dev/null &&
+        [ ! -s "$HNC_DIR/tc-wlan2.classes" ] && [ ! -f "$HNC_DIR/tc-wlan2.rate" ] &&
+        [ "$(grep -c 'class del dev wlan2 classid 1:a' "$MOCK_LOG")" = 3 ]; then test_pass
+    else test_fail "层级归属误判"; fi
+    mock_teardown
+done
+
+for scenario in wrong_direction short_mask other_child; do
+    test_start "TC 回收：拒绝删除 $scenario 的同类号外部对象"
+    cleanup_ready
+    case "$scenario" in
+        wrong_direction) printf 'filter protocol ip pref 105 u32 fh 800::800 flowid 1:5\n  match c0a82b05/ffffffff at 12\n' > "$HNC_DIR/tc-wlan2.filters" ;;
+        short_mask) printf 'filter protocol ip pref 105 u32 fh 800::800 flowid 1:5\n  match c0a82b05/ffffff00 at 16\n' > "$HNC_DIR/tc-wlan2.filters" ;;
+        other_child) echo 'class htb 1:a018 parent 1:5 rate 1Mbit' > "$HNC_DIR/tc-wlan2.classes" ;;
+    esac
+    if ! tc_state_run remove wlan2 5 >/dev/null &&
+        ! grep -Eq 'tc\|(filter|class) del dev wlan2 parent 1:|tc\|class del' "$MOCK_LOG" &&
+        [ -f "$HNC_DIR/tc-wlan2.rate" ]; then test_pass
+    else test_fail "删除了无法确认归属的目标"; fi
+    mock_teardown
+done
+
+test_start "IFB 回收：旧热点同名换代后，旧代引用不能永久阻止回收"
+cleanup_ready
+echo 6 > "$HNC_DIR/run/tc_ifb_user_wlan2.3"
+if tc_state_run cleanup ifb0 >/dev/null &&
+    [ ! -f "$HNC_DIR/run/tc_ifb_user_wlan2.3" ] && [ ! -f "$HNC_DIR/tc-ifb0.rate" ]; then test_pass
+else test_fail "残留上代引用或 IFB 类"; fi
+mock_teardown

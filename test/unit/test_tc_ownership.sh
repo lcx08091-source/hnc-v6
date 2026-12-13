@@ -7,18 +7,19 @@ tc_query_owner() (
     . "$HNC_REPO_ROOT/bin/tc_ownership.sh"
     "$@"
 )
-for mode in own wrong_epoch wrong_parent snapshot native before wrong_mask wrong_handle other; do
+for mode in own wrong_value wrong_epoch wrong_parent snapshot native before wrong_mask wrong_handle other; do
     test_start "共享 HTB：$mode 精确区分设备类归属"
     tc_state_env
     rm -f "$HNC_DIR/run/tc_root_owned_wlan2" "$HNC_DIR/run/tc_class_owned_wlan2.5.5"
     echo 'filter protocol all pref 1 fw chain 0 handle 0x00850000/0x00ff0000 classid 1:5' > "$HNC_DIR/tc-wlan2.filters"
     expected=1
     case "$mode" in
-        own) touch "$HNC_DIR/run/tc_class_owned_wlan2.5.5"; expected=0 ;;
+        own) echo 5 > "$HNC_DIR/run/tc_class_owned_wlan2.5.5"; expected=0 ;;
+        wrong_value) echo 7 > "$HNC_DIR/run/tc_class_owned_wlan2.5.5" ;;
         wrong_epoch) touch "$HNC_DIR/run/tc_class_owned_wlan2.2.5" ;;
         wrong_parent)
             rm -f "$HNC_DIR/tc-wlan2.rate"
-            touch "$HNC_DIR/run/tc_class_owned_wlan2.5.5"
+            echo 5 > "$HNC_DIR/run/tc_class_owned_wlan2.5.5"
             echo "class htb 1:5 parent 1:7" > "$HNC_DIR/tc-wlan2.classes" ;;
         snapshot) echo 1:7 > "$HNC_DIR/run/tc_class_before_wlan2.5"; expected=0 ;;
         native) echo wlan2 > "$HNC_DIR/run/tc_root_owned_wlan2"; expected=0 ;;

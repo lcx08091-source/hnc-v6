@@ -446,7 +446,12 @@ tc_device_class_owned() {
     case "$classes " in "class htb 1:$cid parent 1:1 "*) ;; *) return 1 ;; esac
     dump=$(tc_dump_dev qdisc "$dev") || return 1
     printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: (root|parent 0?:1)( |$)' || return 1
-    if [ -f "$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid" ]; then return 0; fi
+    if [ -f "$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid" ]; then
+        before=""
+        IFS= read -r before < "$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid" || [ -n "$before" ] || return 1
+        [ "$before" = "$cid" ]
+        return $?
+    fi
     before="$HNC_DIR/run/tc_class_before_$dev.$idx"
     if [ -f "$before" ]; then
         [ -r "$before" ] && ! grep -Fxq "1:$cid" "$before" || return 1
@@ -459,29 +464,75 @@ tc_device_class_owned() {
 
 # u32 使用四个网络字节序 /32 关键字。压缩或大小写不同的同一地址必须
 # 匹配同一条规则。空字段仅允许连续一处 "::"，混合 IPv4 地址交由上层处理。
+TC_IPV6_AWK='
+function v6hex(v) {return substr("0000",length(v)+1) v}
+function v6key(s,   p,x,y,l,r,a,b,i,out){
+    s=tolower(s)
+    if(s!~/^[0-9a-f:]+$/ || length(s)>39 || index(s,":::"))return ""
+    p=index(s,"::")
+    if(!p){
+        x=split(s,a,":"); y=0
+        if(x!=8)return ""
+    }else{
+        l=substr(s,1,p-1);r=substr(s,p+2)
+        x=(l==""?0:split(l,a,":"));y=(r==""?0:split(r,b,":"))
+        if(x+y>=8)return ""
+    }
+    for(i=1;i<=x;i++){
+        if(a[i]==""||length(a[i])>4)return ""
+        out=out v6hex(a[i])
+    }
+    for(i=x+y;i<8;i++)out=out "0000"
+    for(i=1;i<=y;i++){
+        if(b[i]==""||length(b[i])>4)return ""
+        out=out v6hex(b[i])
+    }
+    if(out~/^(fe[89ab]|ff|00000000000000000000ffff)/ || out~/^0+([01])$/)return ""
+    return out
+}
+'
+
 tc_ipv6_key() {
-    case "$1" in ''|*[!a-fA-F0-9:]*|*:::*) return 1 ;; esac
-    awk -v s="$1" '
-        function hex(v) {
-            if(v!~/^[0-9a-f]+$/ || length(v)>4)exit 1
-            return substr("0000",length(v)+1) v
+    case "$1" in ''|*[!a-fA-F0-9:]*) return 1 ;; esac
+    awk -v s="$1" "$TC_IPV6_AWK"'BEGIN{k=v6key(s);if(k=="")exit 1;print k}'
+}
+
+# tc filter show 中 u32 表头、哈希桶、同优先级其他分类器都不能作为
+# 此设备的生效依据。只接受四段完整 /32 和正确偏移，返回句柄与 /128。
+tc_v6_rows() {
+    local dev=$1 cid=$2 dump base=24
+    [ "$dev" != "$IFB_IFACE" ] || base=8
+    dump=$(tc filter show dev "$dev" parent 1: 2>/dev/null) || return 1
+    printf '%s\n' "$dump" | awk -v base="$base" -v cid="$cid" '
+        function finish(   key,i){
+            if(!selected)return
+            if(h!~/^[[:xdigit:]]+::[[:xdigit:]]+$/ || n!=4 || chain!=0)bad=1
+            for(i=0;i<4;i++)key=key part[base+4*i]
+            if(length(key)!=32)bad=1
+            if(!bad)print h,key
         }
-        BEGIN{
-            s=tolower(s)
-            p=index(s,"::")
-            if(!p){
-                n=split(s,a,":");if(n!=8)exit 1
-                for(i=1;i<=n;i++)out=out hex(a[i])
-            } else {
-                l=substr(s,1,p-1);r=substr(s,p+2)
-                x=(l==""?0:split(l,a,":"));y=(r==""?0:split(r,b,":"))
-                if(x+y>=8)exit 1
-                for(i=1;i<=x;i++)out=out hex(a[i])
-                for(i=x+y;i<8;i++)out=out "0000"
-                for(i=1;i<=y;i++)out=out hex(b[i])
+        BEGIN{want=200+(cid==100?1:cid)}
+        $1=="filter" {
+            finish()
+            c="";p="";h="";pr="";u=0;n=0;chain=0
+            for(i=0;i<4;i++)part[base+4*i]=""
+            for(i=2;i<=NF;i++){
+                if($i=="pref"||$i=="prio")p=$(i+1)
+                if($i=="protocol")pr=$(i+1)
+                if($i=="u32")u=1
+                if($i=="fh")h=$(i+1)
+                if($i=="flowid"||$i=="classid")c=$(i+1)
+                if($i=="chain")chain=$(i+1)
             }
-            print out
-        }'
+            selected=(p==want && pr=="ipv6" && u && c=="1:" cid)
+        }
+        selected && $1=="match" {
+            n++;split(tolower($2),a,"/")
+            if(length(a[1])!=8 || a[1]!~/^[0-9a-f]+$/ || a[2]!="ffffffff" || $3!="at")bad=1
+            part[$4]=a[1]
+        }
+        selected && /police|mirred|action order/ {bad=1}
+        END{finish();exit bad+0}'
 }
 
 # 导出设备实际 police 规则。表头和哈希桶不计作规则。任一优先级混入
@@ -644,27 +695,42 @@ tc_cleanup_ingress() {
 # 一次快照生成精确的删除清单。共享根仅处理有创建记录或快照后
 # 可凭正交 fw 身份确认的设备类。HNC 根出现不认识的对象时不能整根删除。
 tc_htb_cleanup_plan() {
-    local dev=$1 idx=$2 scope=$3 want=$4 run="$HNC_DIR/run" f cid classes filters markers="" existing=""
+    local dev=$1 idx=$2 scope=$3 want=$4 run="$HNC_DIR/run" f cid classes filters marker markers="" existing=""
     classes=$(tc_dump_dev class "$dev") || return 1
     filters=$(tc filter show dev "$dev" parent 1: 2>/dev/null) || return 1
     for f in "$run/tc_class_owned_$dev.$idx."*; do
         [ -f "$f" ] || continue
         cid=${f##*.}
-        case "$cid" in 1|[2-9]|[1-9][0-9]|100|8010|9990|9999) markers="$markers 1:$cid " ;; esac
+        [ "$f" = "$run/tc_class_owned_$dev.$idx.$cid" ] || continue
+        case "$cid" in 1|[2-9]|[1-9][0-9]|100|8010|9990|9999)
+            marker=""
+            IFS= read -r marker < "$f" || [ -n "$marker" ] || return 1
+            [ "$marker" = "$cid" ] || return 1
+            markers="$markers 1:$cid " ;;
+        esac
     done
     f="$run/tc_class_before_$dev.$idx"
     if [ -f "$f" ]; then existing=$(tr '\n' ' ' < "$f") || return 1
     elif [ "$scope" = shared ]; then existing=unknown; fi
-    printf '%s\n%s\n' "$classes" "$filters" | awk -v m="$markers" -v old="$existing" -v scope="$scope" -v want="$want" '
+    printf '%s\n%s\n' "$classes" "$filters" | awk -v m="$markers" -v old="$existing" -v scope="$scope" -v want="$want" -v up="$([ "$dev" = "$IFB_IFACE" ] && echo 1 || echo 0)" '
         function selected(c){return want=="all" || c=="1:" want}
+        function end_u32(  i) {
+            if(!checks)return
+            if(found!=checks)bad[c]=1
+            for(i=0;i<checks;i++)if(!parts[start+4*i])bad[c]=1
+            checks=found=0
+        }
         function ours(c){
             return index(m," " c " ") || (sig[c] && old!="unknown" && !index(" " old " "," " c " "))
         }
         function nested(c,p,  mid){
+            if(!(p in id))return 0
             mid=id[p]
+            # 单设备应用 QoS 的 3 档为 0xa000 + 4*mid + (1..3)。
             return (c~/^1:9[0-9][0-9a-f][0-9a-f]$/ && c!="1:9999" && c!="1:9990") ||
-                c==sprintf("1:%x",40448+mid) || c==sprintf("1:%x",40963+mid*4) ||
-                c==sprintf("1:%x",40961+mid*4) || c==sprintf("1:%x",40962+mid*4)
+                c==sprintf("1:%x",40448+mid) ||
+                c==sprintf("1:%x",40960+mid*4+1) || c==sprintf("1:%x",40960+mid*4+2) ||
+                c==sprintf("1:%x",40960+mid*4+3)
         }
         BEGIN{
             full=(want=="all" && scope!="shared")
@@ -682,6 +748,7 @@ tc_htb_cleanup_plan() {
             next
         }
         $1=="filter" {
+            end_u32()
             p="";h="";k="";c="";pr="";chain=0
             for(i=2;i<=NF;i++){
                 if($i=="pref"||$i=="prio")p=$(i+1)
@@ -703,10 +770,23 @@ tc_htb_cleanup_plan() {
             } else if(k=="u32"){
                 if(h!~/^[[:xdigit:]]+::[[:xdigit:]]+$/ || !((c in id) && (p==100+id[c] || p==200+id[c]) ||
                     c=="1:fffe" || c=="1:8010" || c=="1:9990")){bad[c]=1;next}
+                if(c in id){
+                    if(pr=="ip" && p==100+id[c]){checks=1;start=(up?12:16)}
+                    else if(pr=="ipv6" && p==200+id[c]){checks=4;start=(up?8:24)}
+                    else {bad[c]=1;next}
+                    for(i=0;i<checks;i++)parts[start+4*i]=0
+                }
             } else {bad[c]=1;next}
             filter[++n]=p " " pr " " h " " k;target[n]=c
         }
+        checks && $1=="match" {
+            found++;split(tolower($2),a,"/")
+            if(length(a[1])!=8 || a[1]!~/^[0-9a-f]+$/ || a[2]!="ffffffff" || $3!="at")bad[c]=1
+            parts[$4]=1
+        }
+        checks && /police|mirred|action order/ {bad[c]=1}
         END {
+            end_u32()
             for(c in parent){
                 if(parent[c]=="1:1" && (ours(c) || (full && (c=="1:9999" || c=="1:fffe"))))owned[c]=1
                 if(c=="1:fffe" && full)owned[c]=1
@@ -824,14 +904,17 @@ tc_missing_dev() {
 }
 
 tc_ifb_in_use() {
-    local path iface idx
+    local path iface idx current
     for path in "$HNC_DIR/run/tc_ifb_user_"*; do
         [ -f "$path" ] && [ "$(cat "$path" 2>/dev/null)" = "$1" ] || continue
         iface=${path##*/tc_ifb_user_}
         idx=${iface##*.}
         iface=${iface%.*}
-        if [ "$(tc_ifindex "$iface")" = "$idx" ]; then return 0; fi
-        tc_missing_dev "$iface" || return 0
+        if current=$(tc_ifindex "$iface"); then
+            [ "$current" != "$idx" ] || return 0
+        else
+            tc_missing_dev "$iface" || return 0
+        fi
         rm -f "$path" 2>/dev/null || return 0
     done
     return 1
@@ -908,7 +991,7 @@ tc_pid_live() {
 }
 
 tc_lock_reclaim() {
-    local dir=$1 now=$2 stamp owner pid op ts extra inode claim="$1/reclaim" holder legacy=0 grave
+    local dir=$1 now=$2 stamp owner pid op ts extra inode claim="$1/reclaim" holder legacy=0 grave grace=25
     inode=$(stat -c %i "$dir" 2>/dev/null) || return 1
     owner=""
     if [ -f "$dir/owner" ]; then owner=$(cat "$dir/owner" 2>/dev/null) || return 1; fi
@@ -923,7 +1006,12 @@ EOF
     tc_pid_live "$pid" && return 1
     case "$ts" in ''|0*|*[!0-9]*) ts=$(stat -c %Y "$dir" 2>/dev/null) || return 1 ;; esac
     case "$ts" in ''|0*|*[!0-9]*) return 1 ;; esac
-    [ "${#ts}" -le 11 ] && [ $((now-ts)) -ge 25 ] || return 1
+    if [ "${4:-}" = v6 ]; then
+        # 兼容原生 v6_sync.lock/pid，已死 PID 可立即回收；缺 PID
+        # 保留五秒写入窗口。其他 tc 锁保持旧协议的 25 秒宽限。
+        case "$pid" in ''|0*|*[!0-9]*) grace=5 ;; *) grace=0 ;; esac
+    fi
+    [ "${#ts}" -le 11 ] && [ $((now-ts)) -ge "$grace" ] || return 1
 
     # 先在旧目录内排他登记，再次读取目录代次与 owner。一旦另一个候选
     # 已经接管，绝不把它刚建的同名锁重命名或递归删除。
