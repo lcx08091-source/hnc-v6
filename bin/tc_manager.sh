@@ -2033,6 +2033,11 @@ set_limit() {
     fi
     tc_apply_device_rate "$iface" "$cid" "$down" "$ip" || return 14
     if gt0 "$down" || gt0 "$up"; then _maybe_v6_sync_in_set_limit "$iface" "$mark_id" || return 14; fi
+    if [ "${6:-}" = 1 ]; then
+        [ "$rc" = 0 ] || up=0
+        tc_repair_extra "$iface" "$cid" "$down" "$up" 1 || return 14
+        if [ "$TC_EXTRA_APPS" = 1 ] || subclasses_own_class "$iface" "$cid"; then echo LIMIT_PARENT=shared; fi
+    fi
     echo "LIMIT_APPLY_MODE=$mode"
     echo "LIMIT_VERIFY=verified"
     return "$rc"
@@ -2218,6 +2223,161 @@ remove_device() {
     return 0
 }
 
+# 当原生全量恢复曾经建立多个出口时，单设备动作仍可能只经过主热点。
+# 只对有同代凭据的其它出口核对速率，不在旧口重建类，不向其它接口复制 IP。
+# 归属或读回不明必须保留待办；共享 IFB 和主口由下方一次性核验。
+tc_repair_extra() {
+    local primary=$1 cid=$2 down=$3 up=$4 shared=$5 path dev idx cur line args eff rate burst quantum rest
+    local plan row mid
+    TC_EXTRA_APPS=0
+    for path in "$HNC_DIR/run/tc_class_owned_"*."$cid" "$HNC_DIR/run/tc_police_"*."$cid"; do
+        [ -e "$path" ] || [ -L "$path" ] || continue
+        case "$path" in
+            */tc_class_owned_*) dev=${path##*/tc_class_owned_} ;;
+            *) dev=${path##*/tc_police_} ;;
+        esac
+        dev=${dev%.*}
+        idx=${dev##*.}
+        dev=${dev%.*}
+        [ "$dev" != "$primary" ] && [ "$dev" != "$IFB_IFACE" ] || continue
+        tc_valid_iface "$dev" && tc_regular_or_missing "$path" || return 1
+        case "$idx" in ''|0*|*[!0-9]*) return 1 ;; esac
+        if ! cur=$(tc_ifindex "$dev"); then tc_missing_dev "$dev" && continue; return 1; fi
+        [ "$cur" = "$idx" ] || continue
+        case "$path" in
+            */tc_police_*)
+                # 不能凭主口的 MAC / 地址或上传降级回执推断另一条 police 已生效。
+                if gt0 "$up"; then
+                    mid=$(_mark_for_class_id "$cid")
+                    plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$dev" --repairs) || return 1
+                    row=$(tc_repair_row_for "$plan" "$mid") || return 1
+                    set -- $row
+                    [ "$2" = "${HNC_CLIENT_MAC:-}" ] && [ "$4" != - ] &&
+                        [ "$idx" = "$(tc_ifindex "$dev")" ] &&
+                        set_uplink_police "$dev" "$cid" "$4" "$(mbps_to_rate "$up")" "$2" || return 1
+                else
+                    clear_uplink_police "$dev" "$cid" || return 1
+                fi ;;
+            *)
+                [ "$(tc_marker_value "$path")" = "$cid" ] || return 1
+                line=$(tc_class_line "$dev" "$cid") || return 1
+                if [ -n "$line" ]; then
+                    tc_htb_owned "$dev" && tc_device_class_owned "$dev" "$cid" || return 1
+                    if subclasses_own_class "$dev" "$cid"; then TC_EXTRA_APPS=1; fi
+                fi
+                if gt0 "$down"; then
+                    [ -n "$line" ] || return 1
+                    args=$(class_args_for "$down" down "$dev") || return 1
+                    read -r eff rate burst quantum rest <<EOF
+$args
+EOF
+                    [ "$quantum" != - ] || quantum=""
+                    [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+                    tc_rate_matches "$line" "$rate" || set_rate_only "$dev" "$cid" "$rate" "$burst" "$quantum" || return 1
+                elif [ "$shared" = 1 ] || gt0 "$up" || [ "$TC_EXTRA_APPS" = 1 ]; then
+                    tc_reset_rate "$dev" "$cid" || return 1
+                else
+                    tc_cleanup_htb "$dev" "$idx" "$cid" || return 1
+                    line=$(tc_class_line "$dev" "$cid") || return 1
+                    [ -z "$line" ] && [ "$idx" = "$(tc_ifindex "$dev")" ] &&
+                        tc_class_owner "$dev" "$cid" del && netem_remember "$dev" "$cid" 0 0 0 || return 1
+                fi ;;
+        esac
+        [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+    done
+}
+
+tc_repair_limit_row() {
+    local iface=$1 mid=$2 mac=$3 ip=$4 down=$5 up=$6 shared=$7 replay=$8 cid apps=0
+    local HNC_CLIENT_MAC="$mac" HNC_SKIP_INNER_V6_SYNC=0
+    cid=$(_class_id_for_mark "$mid")
+    # 应用子树可能正在撤销，除配置外仍检查现存子类。不能据修复记录删共享队列。
+    if subclasses_own_class "$iface" "$cid"; then shared=1; apps=1; fi
+    tc_repair_extra "$iface" "$cid" "$down" "$up" "$shared" || return 1
+    if [ "$TC_EXTRA_APPS" = 1 ]; then shared=1; apps=1; fi
+    if [ "$shared" = 0 ] && [ "$down" = 0 ] && [ "$up" = 0 ]; then
+        remove_device "$iface" "$mid" >> "$LOG" 2>&1 &&
+            sh "$HNC_DIR/bin/iptables_manager.sh" unmark "$ip" "$mac" "$mid" >> "$LOG" 2>&1 || return 1
+    elif [ -n "$replay" ] && { gt0 "$down" || gt0 "$up"; }; then
+        # 完整恢复本轮已执行且核实了这条限速。仅在当前用户意图、实际地址仍
+        # 与该条重放相符时复用，避免旧快照吞掉新策略或以降级结果冒充成功。
+        printf '%s\n' "$replay" | awk -v m="$mac" -v i="$mid" -v ip="$ip" -v d="$down" -v u="$up" '
+            $1=="device" && $2==m && $3==i && $4==ip && $5==d && $6==u && !$11 {ok=1}
+            END{exit !ok}' || return 1
+        if printf '%s' "$RESTORE_PARTIAL" | awk -v i="$mid" '$2==i && ($3=="unsupported" || $3=="down_only"){bad=1} END {exit !bad}'; then
+            # 已持久化的仅下行降级（up=0，target>0）与当前生效目标相符。
+            [ "$up" = 0 ] && tc_limit_supported_runtime || return 1
+        fi
+    else
+        sh "$HNC_DIR/bin/iptables_manager.sh" mark "$ip" "$mac" "$mid" >> "$LOG" 2>&1 &&
+            set_limit "$iface" "$mid" "$down" "$up" "$ip" >> "$LOG" 2>&1 || return 1
+    fi
+    if [ "$apps" = 1 ] || { [ -s "$HNC_DIR/data/app_limits.flat" ] &&
+        awk -v m="$mac" 'tolower($1)==m && $3+0>0{ok=1} END{exit !ok}' "$HNC_DIR/data/app_limits.flat"; }; then
+        tc_save_marker "$HNC_DIR/run/app_limit.dirty" "" || return 1
+    fi
+}
+
+tc_repair_row_for() {
+    printf '%s\n' "$1" | awk -v mid="$2" '
+        $1=="repair" && $3==mid && NF==10 {n++; print}
+        END {exit n!=1}'
+}
+
+tc_repair_state() {
+    local file="$HNC_DIR/run/hnc_state" state
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then echo absent; return 0; fi
+    state=$(tc_marker_value "$file") || return 1
+    # 迁移时看门狗先退回 PENDING，再为新接口重放，最后才写 ACTIVE。
+    case "$state" in "ACTIVE:$1"|PENDING) echo "$state" ;; *) return 1 ;; esac
+}
+
+tc_repair_one() {
+    local iface=$1 idx=$2 requested=$3 expected=$4 replay=$5 path=$6 state=$7
+    local ticket mac mid row plan current inode
+    mid=${path##*_}
+    inode=$(stat -c '%d:%i' "$path") || return 1
+    ticket=$(tc_marker_value "$path") || return 1
+    mac=${ticket% *}
+    [ "$ticket" = "$mac $mid" ] && printf '%s\n' "$mac" | grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || return 1
+    [ -z "$expected" ] || [ "$expected" = "$mac" ] || return 1
+    plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --repairs) || return 1
+    row=$(tc_repair_row_for "$plan" "$mid") || return 1
+    tc_lock_verify && [ "$idx" = "$(tc_ifindex "$iface")" ] && [ "$state" = "$(tc_repair_state "$iface")" ] &&
+        [ "$ticket" = "$(tc_marker_value "$path")" ] && [ "$inode" = "$(stat -c '%d:%i' "$path")" ] || return 1
+    set -- $row
+    if [ "$2" != "$mac" ]; then
+        # 仅有新预约不能证明旧限速已消失。只有完整重放确已下发新主的
+        # 设备策略，才能按新主的目标检查其它下游，绝不按旧 MAC 删除。
+        [ -z "$requested" ] && printf '%s\n' "$replay" | awk -v m="$2" -v i="$mid" '
+            $1=="device" && $2==m && $3==i && !$11 && $5+$6+$7+$8+$9+$10>0 {ok=1}
+            END{exit !ok}' || return 1
+    fi
+    tc_repair_limit_row "$iface" "$mid" "$2" "$4" "$5" "$6" "$7" "$replay" || return 1
+    current=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --repairs) || return 1
+    [ "$row" = "$(tc_repair_row_for "$current" "$mid")" ] &&
+        tc_lock_verify && [ "$idx" = "$(tc_ifindex "$iface")" ] && [ "$state" = "$(tc_repair_state "$iface")" ] &&
+        [ "$inode" = "$(stat -c '%d:%i' "$path")" ] &&
+        [ "$ticket" = "$(tc_marker_value "$path")" ] && rm -f "$path"
+}
+
+# 记录仅指向待核验的槽，不能证明当前规则、地址或内核对象归属。
+# 普通重放没有记录时不额外启动子进程。单槽失败不阻挡其它槽的独立恢复。
+tc_repair_limits() {
+    local iface=$1 idx=$2 requested=$3 expected=$4 replay=$5 path state="" found=0 failed=0
+    for path in "$HNC_DIR/run/tc_limit_repair_"[1-9] "$HNC_DIR/run/tc_limit_repair_"[1-9][0-9]; do
+        [ -e "$path" ] || [ -L "$path" ] || continue
+        [ -z "$requested" ] || [ "$requested" = "${path##*_}" ] || continue
+        found=1
+        [ -n "$state" ] || state=$(tc_repair_state "$iface") || return 1
+        if ! tc_repair_one "$iface" "$idx" "$requested" "$expected" "$replay" "$path" "$state"; then
+            failed=1
+            log_error "limit repair incomplete: slot=${path##*_} interface=$iface"
+        fi
+    done
+    [ "$failed" = 0 ] && { [ -z "$requested" ] || [ "$found" = 1 ]; }
+}
+
 # 仅能力不足或等待上线时返回 8，保留原因供能力/设备变化时重新同步。
 # 数据无效、命令失败或无法回读都应返回硬错误，保留恢复待办。
 restore_partial() {
@@ -2336,6 +2496,10 @@ EOF
     esac
     _hnc_install_clsact_bpf "$iface"
     [ "$failures" = 0 ] || return 1
+    tc_repair_limits "$iface" "$idx" "" "" "$plan" || {
+        log_error "restore_rules: per-device limit repair unverified"
+        return 1
+    }
     tc_action_lock_renew || return 12
     [ "$idx" = "$(tc_ifindex "$iface")" ] || return 1
     if [ -n "$RESTORE_PARTIAL" ]; then
@@ -2430,6 +2594,14 @@ fi
 if [ -f "$HNC_DIR/data/hnc.paused" ]; then
     case "$1" in cleanup|status) ;; *) exit 1 ;; esac
 fi
+# 给操作排队期间的热点换代留一道入口校验，不能在新口上把同名视作同设备。
+case "$1" in
+    set_limit|remove|repair_limit)
+        if [ "${HNC_LIMIT_TXN:-}" = 1 ]; then
+            [ -n "${HNC_LIMIT_IFINDEX:-}" ] && [ "$HNC_LIMIT_IFINDEX" = "$(tc_ifindex "$2")" ] || exit 14
+            [ -n "${HNC_LIMIT_STATE:-}" ] && [ "$HNC_LIMIT_STATE" = "$(tc_repair_state "$2")" ] || exit 14
+        fi ;;
+esac
 case "$1" in
     init)
         tc_action_lock init || exit 12
@@ -2449,6 +2621,21 @@ case "$1" in
         tc_snapshot_async "$2"
         tc_action_unlock
         exit $rc ;;
+    repair_limit)
+        tc_valid_iface "$2" && [ "$2" != "$IFB_IFACE" ] && _validate_mark_id "$3" &&
+            [ -n "$4" ] && [ "$#" = 4 ] || exit 14
+        tc_action_lock repair_limit || exit 12
+        gate_lock || { tc_action_unlock; exit 11; }
+        export HNC_GATE_HELD=$$
+        rc=14
+        if idx=$(tc_ifindex "$2") && tc_repair_limits "$2" "$idx" "$3" "$4" ""; then
+            echo LIMIT_ROLLBACK=verified
+            rc=0
+        fi
+        unset HNC_GATE_HELD
+        gate_unlock
+        tc_action_unlock
+        exit "$rc" ;;
     restore)
         tc_action_lock restore || exit 12
         restore_pending="$HNC_DIR/run/tc_restore_pending"
@@ -2495,7 +2682,7 @@ case "$1" in
 
     set_limit)
         tc_interactive_lock set_limit || exit 12
-        set_limit "$2" "$3" "$4" "$5" "$6"
+        set_limit "$2" "$3" "$4" "$5" "$6" "${HNC_LIMIT_TXN:-}"
         rc=$?
         tc_snapshot_async "$2"
         tc_action_unlock
@@ -2579,8 +2766,24 @@ case "$1" in
         exit $rc ;;
     remove)
         tc_interactive_lock remove || exit 12
-        remove_device "$2" "$3"
-        rc=$?
+        # 配置或状态文件缺失时，内核中仍可能有其它管理器持有的应用子类。
+        # 仅撤设备限速与完整拆除设备分开处理，不能凭空状态摘掉真实的子树。
+        if [ "${HNC_LIMIT_TXN:-}" = 1 ] && tc_valid_iface "$2" && _validate_mark_id "$3"; then
+            cid=$(_class_id_for_mark "$3")
+            if ! tc_repair_extra "$2" "$cid" 0 0 0; then
+                rc=14
+            elif [ "$TC_EXTRA_APPS" = 1 ] || subclasses_own_class "$2" "$cid"; then
+                set_limit "$2" "$3" 0 0
+                rc=$?
+                if [ "$rc" = 0 ]; then echo LIMIT_PARENT=shared; fi
+            else
+                remove_device "$2" "$3"
+                rc=$?
+            fi
+        else
+            remove_device "$2" "$3"
+            rc=$?
+        fi
         tc_snapshot_async "$2"
         tc_action_unlock
         exit $rc ;;
