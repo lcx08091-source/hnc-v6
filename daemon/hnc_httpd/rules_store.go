@@ -175,9 +175,16 @@ func acquireCrossProcJSONLock(hncDir string) (func(), error) {
 	deadline := time.Now().Add(waitMax)
 
 	fdPath := filepath.Join(runDir, ".json_fd")
-	fdFile, err := os.OpenFile(fdPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if st, err := os.Lstat(runDir); err != nil || !st.IsDir() {
+		return nil, fmt.Errorf("invalid JSON run directory %s", runDir)
+	}
+	fdFile, err := os.OpenFile(fdPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
 		return nil, err
+	}
+	if st, err := fdFile.Stat(); err != nil || !st.Mode().IsRegular() {
+		_ = fdFile.Close()
+		return nil, fmt.Errorf("invalid JSON lock file %s", fdPath)
 	}
 	flockHeld := false
 	releaseFlock := func() {
@@ -217,15 +224,15 @@ func acquireCrossProcJSONLock(hncDir string) (func(), error) {
 	for {
 		merr := os.Mkdir(lockDir, 0o700)
 		if merr == nil {
-			tsStr := strconv.FormatInt(time.Now().Unix(), 10)
-			_ = os.WriteFile(filepath.Join(lockDir, "pid"), []byte(selfPidStr+"\n"), 0o600)
-			_ = os.WriteFile(filepath.Join(lockDir, "ts"), []byte(tsStr+"\n"), 0o600)
-			return func() {
-				if pb, rerr := os.ReadFile(filepath.Join(lockDir, "pid")); rerr != nil || strings.TrimSpace(string(pb)) == "" || strings.TrimSpace(string(pb)) == selfPidStr {
-					_ = os.RemoveAll(lockDir)
-				}
+			st, err := initJSONLock(lockDir, selfPidStr)
+			if err != nil {
 				releaseFlock()
-			}, nil
+				return nil, err
+			}
+			return sync.OnceFunc(func() {
+				removeJSONLock(lockDir, st, selfPidStr)
+				releaseFlock()
+			}), nil
 		}
 		if !os.IsExist(merr) {
 			releaseFlock()
@@ -248,42 +255,6 @@ func acquireCooperativeJSONLock(hncDir string) func() {
 		return func() {}
 	}
 	return unlock
-}
-
-func reclaimStaleJSONLockDir(lockDir string) {
-	reclaimGuard := lockDir + ".reclaim"
-	pidBytes, err := os.ReadFile(filepath.Join(lockDir, "pid"))
-	if err == nil {
-		pidStr := strings.TrimSpace(string(pidBytes))
-		if pid, perr := strconv.Atoi(pidStr); perr == nil && pid > 0 && pid != os.Getpid() {
-			if _, procRootErr := os.Stat("/proc/self"); procRootErr == nil {
-				if _, pErr := os.Stat("/proc/" + strconv.Itoa(pid)); os.IsNotExist(pErr) {
-					if os.Mkdir(reclaimGuard, 0o700) == nil {
-						defer os.Remove(reclaimGuard)
-						if pb2, e2 := os.ReadFile(filepath.Join(lockDir, "pid")); e2 == nil && strings.TrimSpace(string(pb2)) == pidStr {
-							if _, pErr2 := os.Stat("/proc/" + strconv.Itoa(pid)); os.IsNotExist(pErr2) {
-								_ = os.RemoveAll(lockDir)
-								return
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	if tsBytes, err := os.ReadFile(filepath.Join(lockDir, "ts")); err == nil {
-		tsStr := strings.TrimSpace(string(tsBytes))
-		if ts, terr := strconv.ParseInt(tsStr, 10, 64); terr == nil && ts > 0 {
-			if time.Now().Unix()-ts >= 30 {
-				if os.Mkdir(reclaimGuard, 0o700) == nil {
-					defer os.Remove(reclaimGuard)
-					if tb2, e2 := os.ReadFile(filepath.Join(lockDir, "ts")); e2 == nil && strings.TrimSpace(string(tb2)) == tsStr {
-						_ = os.RemoveAll(lockDir)
-					}
-				}
-			}
-		}
-	}
 }
 
 func (rs *rulesStoreEngine) recoverCorruptRulesLocked(hncDir, path string, holdingCrossLock bool) (map[string]interface{}, error) {
