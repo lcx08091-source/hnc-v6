@@ -61,6 +61,9 @@ func writeTestShmFrameWithHost(t *testing.T, runDir string, slots []shm.DeviceSl
 }
 
 func TestCoreHubDpiShmSeqlockReadAndStandbyFallback(t *testing.T) {
+	if runInFreshHubProcess(t) {
+		return
+	}
 	if shm.SchemaVersion != 3 {
 		t.Fatalf("expected shm.SchemaVersion == 3, got %d", shm.SchemaVersion)
 	}
@@ -181,6 +184,9 @@ func TestCoreHubDpiShmSeqlockReadAndStandbyFallback(t *testing.T) {
 }
 
 func TestCoreHubNoStartZeroGoroutineLeak(t *testing.T) {
+	if runInFreshHubProcess(t) {
+		return
+	}
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "data"), 0o755); err != nil {
 		t.Fatal(err)

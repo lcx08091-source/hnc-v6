@@ -37,6 +37,9 @@ func setupTestV6Server(t *testing.T) (*server, string) {
 }
 
 func TestWorldSnapshotLockFreeAndProviderHook(t *testing.T) {
+	if runInFreshHubProcess(t) {
+		return
+	}
 	s, _ := setupTestV6Server(t)
 
 	RegisterVectorSyncProvider("thermo_cruise", func() any {
