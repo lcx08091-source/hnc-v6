@@ -27,6 +27,9 @@ func TestDNSTKNameScope620(t *testing.T) {
 	}
 	h.advance(time.Minute)
 	observe(b, "two.example.org", 600)
+	if n := dnsSnapshot620(t, h)["ip_names"]; n != float64(0) {
+		t.Errorf("count includes an ambiguous mapping: %v", n)
+	}
 	if n, ok := h.s.loadIPNames()[remote]; ok {
 		t.Errorf("ambiguous answer published: %+v", n)
 	}

@@ -123,6 +123,8 @@ type dnsForwarder struct {
 	cache   *dnsCache
 	limiter *dnsRateLimiter
 
+	// 与缓存换代共用发布边界，避免在途旧网络答案在清空之后重新写入 DPI。
+	answerMu   sync.RWMutex
 	netSigMu   sync.Mutex
 	lastNetSig string
 
@@ -174,7 +176,17 @@ func (f *dnsForwarder) baseCtx() context.Context {
 	return context.Background()
 }
 
+func (f *dnsForwarder) publishAnswer(seq uint64, ev dnsAnswerEvent) {
+	f.answerMu.RLock()
+	defer f.answerMu.RUnlock()
+	if f.baseCtx().Err() == nil && f.cache.seq() == seq && f.onAnswer != nil {
+		f.onAnswer(ev)
+	}
+}
+
 func (f *dnsForwarder) FlushCache() {
+	f.answerMu.Lock()
+	defer f.answerMu.Unlock()
 	f.cache.Flush()
 	f.st.staleFlush.Add(1)
 	if f.onFlush != nil {
@@ -589,7 +601,7 @@ func (f *dnsForwarder) handle(query []byte, src net.IP, proto string) []byte {
 	}
 	if !internal && !isProbe && !captiveHijack && f.onAnswer != nil && m.Rcode == dnsRcodeNoError {
 		if ips, cn := dnsAnswerIPs(q.QName, m.Answers); len(ips) > 0 {
-			f.onAnswer(dnsAnswerEvent{MAC: mac, QName: q.QName, CNAME: cn, IPs: ips, Ts: t0})
+			f.publishAnswer(seq, dnsAnswerEvent{MAC: mac, QName: q.QName, CNAME: cn, IPs: ips, Ts: t0})
 		}
 	}
 	logIt(resp, dnsLogEntry{Answers: dnsLogAnswers(m)})
@@ -779,7 +791,7 @@ func (f *dnsForwarder) handleWithStale(
 	}
 	if !captiveHijack && !isCaptivePortalProbeDomain(q.QName) && f.onAnswer != nil && m.Rcode == dnsRcodeNoError {
 		if ips, cn := dnsAnswerIPs(q.QName, m.Answers); len(ips) > 0 {
-			f.onAnswer(dnsAnswerEvent{MAC: mac, QName: q.QName, CNAME: cn, IPs: ips, Ts: now})
+			f.publishAnswer(seq, dnsAnswerEvent{MAC: mac, QName: q.QName, CNAME: cn, IPs: ips, Ts: now})
 		}
 	}
 	logIt(outResp, dnsLogEntry{Answers: dnsLogAnswers(m)})

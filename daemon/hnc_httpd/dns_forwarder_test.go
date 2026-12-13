@@ -1118,6 +1118,8 @@ func TestDNSForwarderPutIfSeqAcrossFlushInHandleAndFastStale(t *testing.T) {
 	f.SetUpstream(uc.LocalAddr().String())
 
 	// 1. 验证普通冷未命中 handle(): 在途期间发生 FlushCache(), 旧网在途包绝不能写回缓存!
+	var published atomic.Int32
+	f.onAnswer = func(dnsAnswerEvent) { published.Add(1) }
 	done1 := make(chan []byte, 1)
 	go func() {
 		done1 <- f.handle(dnsBuildQuery(0x21, "race-cold.test", dnsTypeA, 0, false), dnsTestClient, "udp")
@@ -1131,6 +1133,10 @@ func TestDNSForwarderPutIfSeqAcrossFlushInHandleAndFastStale(t *testing.T) {
 	}
 
 	// 2. 验证 handleWithStale `<800ms` 前台快速返回分支: 在途期间发生 FlushCache(), 同样受 putIfSeq 保护!
+	if n := published.Load(); n != 0 {
+		t.Errorf("cold query promoted %d old-network DNS answers into DPI", n)
+	}
+	published.Store(0)
 	q2 := dnsBuildQuery(0x22, "race-stale.test", dnsTypeA, 0, false)
 	pq2, _ := dnsParseQuery(q2)
 	seedResp := buildTestAReply(q2, pq2, net.IPv4(1, 2, 3, 4), 1, false)
@@ -1150,6 +1156,19 @@ func TestDNSForwarderPutIfSeqAcrossFlushInHandleAndFastStale(t *testing.T) {
 	}
 	if f.cache.Len() != 0 {
 		t.Fatalf("in-flight pre-flush response in <800ms handleWithStale must NOT pollute flushed cache, len=%d", f.cache.Len())
+	}
+	if n := published.Load(); n != 0 {
+		t.Errorf("stale refresh promoted %d old-network DNS answers into DPI", n)
+	}
+	done3 := make(chan []byte, 1)
+	go func() {
+		done3 <- f.handle(dnsBuildQuery(0x23, "current-network.test", dnsTypeA, 0, false), dnsTestClient, "udp")
+	}()
+	<-arrived
+	release <- struct{}{}
+	_ = mustResp(t, <-done3)
+	if n := published.Load(); n != 1 {
+		t.Errorf("expected one current-network DNS answer, got %d", n)
 	}
 }
 
