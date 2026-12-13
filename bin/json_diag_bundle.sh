@@ -1,4 +1,5 @@
 #!/system/bin/sh
+# HNC-JSON-DIAG-V1
 # HNC JSON/debug bundle collector
 # Collects JSON health status, backup inventory, guard results, and TC snapshot
 # without modifying live JSON files. Safe to run from Termux/root:
@@ -6,6 +7,7 @@
 
 [ -z "$HNC_SKIP_PATH_HARDENING" ] && [ -z "$HNC_TEST_MODE" ] && export PATH=/system/bin:/system/xbin:/vendor/bin:$PATH:/data/local/hnc/bin
 set +e
+umask 077
 
 HNC="${HNC:-${HNC_DIR:-/data/local/hnc}}"
 if [ -z "$MODDIR" ]; then [ -d /data/adb/modules/hotspot_net_ctl ] && MODDIR=/data/adb/modules/hotspot_net_ctl || MODDIR=/data/adb/modules/hotspot_network_control; fi
@@ -15,16 +17,48 @@ DATA="$HNC/data"
 LOGS="$HNC/logs"
 TS="$(date +%Y%m%d-%H%M%S 2>/dev/null || echo now)"
 OUT_BASE="${HNC_JSON_DIAG_OUT:-/sdcard/Download}"
-OUT="$OUT_BASE/hnc-json-debug-$TS"
+# 明文只在 HNC 私有目录暂存。下载目录仅接收本次唯一的压缩文件。
+fail() { printf '%s\n' "$1" >&2; exit "${2:-1}"; }
+json_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/	/ /g'
+}
+case "$OUT_BASE" in /*) ;; *) OUT_BASE="$PWD/$OUT_BASE" ;; esac
+while [ "$OUT_BASE" != / ] && [ "${OUT_BASE%/}" != "$OUT_BASE" ]; do OUT_BASE="${OUT_BASE%/}"; done
+for value in "$OUT_BASE" "$HNC" "$MODDIR"; do
+  [ "$(printf '%s' "$value" | LC_ALL=C tr -d '[:cntrl:]')" = "$value" ] || fail "Invalid path"
+done
+[ -d "$HNC" ] && [ ! -L "$HNC" ] || fail "Invalid HNC directory"
+[ ! -L "$OUT_BASE" ] && mkdir -p "$OUT_BASE" 2>/dev/null || fail "Cannot create export directory"
+stat -c '%d:%i' "$OUT_BASE" >/dev/null || fail "Cannot identify export directory"
+WORK="$(mktemp -d "$HNC/.json-diag.XXXXXX")" || fail "Cannot create private workspace"
+PART_ID=
+cleanup() {
+  if [ -n "$PART_ID" ] && [ ! -L "$PART" ] && [ "$(stat -c '%d:%i' "$PART" 2>/dev/null)" = "$PART_ID" ]; then
+    rm -f "$PART"
+  fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+# Web 由调用方传入一次性名称，CLI 也保留原文件名前缀和两行回执。
+ID="$TS-${WORK##*.}"
+if [ "$1" = "--web" ]; then ID="$2"; fi
+case "$ID" in ''|*[!a-zA-Z0-9-]*) fail "Invalid export ID" ;; esac
+NAME="hnc-json-debug-$ID"
+OUT="$WORK/$NAME"
 CMD="$OUT/cmd"
-mkdir -p "$OUT" "$CMD" 2>/dev/null
+ARCHIVE="$OUT_BASE/$NAME.tar.gz"
+PART="$OUT_BASE/.$NAME.part"
+[ ! -e "$ARCHIVE" ] && [ ! -L "$ARCHIVE" ] || fail "Export name already exists"
+mkdir -p "$CMD" || fail "Cannot create private workspace"
 
 log() { echo "$*" | tee -a "$OUT/collect.log" >/dev/null; }
 copy_if_exists() {
   src="$1"; dst="$2"
-  [ -e "$src" ] || return 0
+  [ -f "$src" ] && [ ! -L "$src" ] || return 0
   mkdir -p "$(dirname "$dst")" 2>/dev/null
-  cp -af "$src" "$dst" 2>/dev/null
+  cp "$src" "$dst" 2>/dev/null
 }
 run_cmd() {
   name="$1"; shift
@@ -67,7 +101,7 @@ fi
 
 if [ -x "$BIN/json_guard.sh" ]; then
   for f in rules.json device_names.json templates.json remote_tokens.json devices.json; do
-    [ -f "$DATA/$f" ] || continue
+    [ -f "$DATA/$f" ] && [ ! -L "$DATA/$f" ] || continue
     safe="$(echo "$f" | tr '/.' '__')"
     run_cmd "json_guard_$safe" sh "$BIN/json_guard.sh" "$DATA/$f"
   done
@@ -100,8 +134,8 @@ if [ -x "$BIN/stats_health_summary.sh" ]; then
   run_cmd stats_health_summary_text sh "$BIN/stats_health_summary.sh" text
 fi
 mkdir -p "$OUT/stats_tail" 2>/dev/null
-[ -f "$DATA/stats_raw.jsonl" ] && tail -n 200 "$DATA/stats_raw.jsonl" > "$OUT/stats_tail/stats_raw.tail.jsonl" 2>/dev/null
-[ -f "$DATA/stats_daily.jsonl" ] && tail -n 200 "$DATA/stats_daily.jsonl" > "$OUT/stats_tail/stats_daily.tail.jsonl" 2>/dev/null
+[ -f "$DATA/stats_raw.jsonl" ] && [ ! -L "$DATA/stats_raw.jsonl" ] && tail -n 200 "$DATA/stats_raw.jsonl" > "$OUT/stats_tail/stats_raw.tail.jsonl" 2>/dev/null
+[ -f "$DATA/stats_daily.jsonl" ] && [ ! -L "$DATA/stats_daily.jsonl" ] && tail -n 200 "$DATA/stats_daily.jsonl" > "$OUT/stats_tail/stats_daily.tail.jsonl" 2>/dev/null
 copy_if_exists "$RUN/stats_last_date" "$OUT/run/stats_last_date"
 copy_if_exists "$RUN/stats_health_summary.json" "$OUT/run/stats_health_summary.json"
 copy_if_exists "$RUN/stats_health_summary.txt" "$OUT/run/stats_health_summary.txt"
@@ -128,14 +162,14 @@ redact_stream() {
 
 copy_redacted_json() {
   src="$1"; dst="$2"
-  [ -f "$src" ] || return 0
+  [ -f "$src" ] && [ ! -L "$src" ] || return 0
   mkdir -p "$(dirname "$dst")" 2>/dev/null
   redact_stream < "$src" > "$dst" 2>/dev/null
 }
 
 # Backup inventory and small latest backup samples for recovery debugging.
 BACKUP_DIR="$DATA/.json_backups"
-if [ -d "$BACKUP_DIR" ]; then
+if [ -d "$BACKUP_DIR" ] && [ ! -L "$BACKUP_DIR" ]; then
   ls -la "$BACKUP_DIR" > "$OUT/json_backups.list.txt" 2>&1
   # Copy only newest non-credential backups, redacted and capped, so secrets never leak to /sdcard/Download.
   mkdir -p "$OUT/json_backups_latest" 2>/dev/null
@@ -167,7 +201,7 @@ done
 # Recent logs: limited tail only (redacted to prevent credential/hotspot_pass leaks).
 mkdir -p "$OUT/log_tail" 2>/dev/null
 for lf in "$LOGS"/*.log; do
-  [ -f "$lf" ] || continue
+  [ -f "$lf" ] && [ ! -L "$lf" ] || continue
   bn="$(basename "$lf")"
   tail -n 300 "$lf" 2>/dev/null | redact_stream > "$OUT/log_tail/$bn.tail.txt" 2>/dev/null
 done
@@ -177,8 +211,8 @@ done
   echo "{"
   echo "  \"ok\": true,"
   echo "  \"timestamp\": \"$TS\","
-  echo "  \"hnc\": \"$HNC\","
-  echo "  \"moddir\": \"$MODDIR\","
+  printf '  "hnc": "%s",\n' "$(json_escape "$HNC")"
+  printf '  "moddir": "%s",\n' "$(json_escape "$MODDIR")"
   echo "  \"has_json_doctor\": $([ -x "$BIN/json_doctor.sh" ] && echo true || echo false),"
   echo "  \"has_json_guard\": $([ -x "$BIN/json_guard.sh" ] && echo true || echo false),"
   echo "  \"has_tc_snapshot\": $([ -x "$BIN/tc_state_snapshot.sh" ] && echo true || echo false),"
@@ -190,22 +224,29 @@ done
   echo "}"
 } > "$OUT/manifest.json"
 
-# Pack automatically and remove plaintext temp directory from /sdcard/Download on success.
-ARCHIVE="$OUT_BASE/hnc-json-debug-$TS.tar.gz"
-if (cd "$OUT_BASE" 2>/dev/null && { tar -czf "$ARCHIVE" "hnc-json-debug-$TS" 2>/dev/null || { [ -x /system/bin/tar ] && PATH="/system/bin:$PATH" /system/bin/tar -czf "$ARCHIVE" "hnc-json-debug-$TS" 2>/dev/null; }; }) && [ -s "$ARCHIVE" ]; then
-  rm -rf "$OUT" 2>/dev/null
-  chmod 644 "$ARCHIVE" 2>/dev/null
-  cat <<EOF2
-HNC JSON debug bundle created:
-  $ARCHIVE
-EOF2
-else
-  rm -f "$ARCHIVE" 2>/dev/null
-  cat <<EOF2
-HNC JSON debug bundle created:
-  $OUT
+[ -s "$OUT/summary.txt" ] && [ -s "$OUT/manifest.json" ] || fail "Incomplete diagnostics"
 
-Send this file if present:
-  $ARCHIVE
-EOF2
+# 以 noclobber 独占创建，tar 只写已打开的描述符。冲突或中断不删旧包。
+[ ! -e "$PART" ] && [ ! -L "$PART" ] || fail "Export name already exists"
+set -C
+exec 5>"$PART"
+set +C
+PART_ID="$(stat -c '%d:%i' "$PART")" || fail "Cannot identify output"
+[ -n "$PART_ID" ] && [ -f "$PART" ] && [ ! -L "$PART" ] || fail "Invalid output"
+(cd "$WORK" && tar -czf - "$NAME" >&5) || fail "Cannot create archive" "$?"
+exec 5>&-
+[ -f "$PART" ] && [ ! -L "$PART" ] && [ -s "$PART" ] &&
+  snapshot="$(stat -c '%d:%i:%s' "$PART")" && [ "${snapshot%:*}" = "$PART_ID" ] ||
+  fail "Missing archive"
+listed="$(tar -tzf "$PART" "$NAME/manifest.json")" && [ "$listed" = "$NAME/manifest.json" ] ||
+  fail "Cannot verify archive"
+# mv -n 遇到同名文件可能返回 0，必须同时核对暂存文件消失、目标身份不变。
+[ ! -e "$ARCHIVE" ] && [ ! -L "$ARCHIVE" ] && mv -n "$PART" "$ARCHIVE" &&
+  [ ! -e "$PART" ] && [ ! -L "$PART" ] && [ -f "$ARCHIVE" ] && [ ! -L "$ARCHIVE" ] &&
+  [ -s "$ARCHIVE" ] && [ "$(stat -c '%d:%i:%s' "$ARCHIVE")" = "$snapshot" ] ||
+  fail "Cannot publish archive"
+if [ "$1" = "--web" ]; then
+  printf 'HNC_JSON_DIAG=%s.tar.gz %s\n' "$NAME" "$snapshot"
+else
+  printf 'HNC JSON debug bundle created:\n  %s\n' "$ARCHIVE"
 fi
