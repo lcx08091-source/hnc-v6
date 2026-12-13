@@ -255,6 +255,74 @@ func labClassBytes(t *testing.T, ctx context.Context, minor string) uint64 {
 	return 0
 }
 
+// AOSP tc 显示 60.0ms 15.0ms，较新的 iproute2 显示 60ms 15ms。
+// 只接受该方向的目标设备叶子。其它类的延迟不能充当补偿成功的证据。
+func labDelayRestored(raw, handle string) bool {
+	found := false
+	for _, line := range strings.Split(raw, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 || fields[0] != "qdisc" {
+			continue
+		}
+		if fields[2] != handle {
+			continue
+		}
+		if found || fields[1] != "netem" {
+			return false
+		}
+		var parent, delay bool
+		for i, token := range fields {
+			switch token {
+			case "parent":
+				if parent || i+1 >= len(fields) || fields[i+1] != "1:5" {
+					return false
+				}
+				parent = true
+			case "loss":
+				// 预期没有丢包，恢复前强制注入了 100% 丢包。
+				return false
+			case "delay":
+				if delay || i+2 >= len(fields) {
+					return false
+				}
+				d, de := time.ParseDuration(fields[i+1])
+				j, je := time.ParseDuration(fields[i+2])
+				if de != nil || je != nil || d != 60*time.Millisecond || j != 15*time.Millisecond {
+					return false
+				}
+				delay = true
+			}
+		}
+		if !parent || !delay {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+func TestLabDelayReadback(t *testing.T) {
+	const target = "qdisc netem 3005: parent 1:5 limit 100 delay 60ms 15ms 25%"
+	for _, line := range []string{target, strings.Replace(target, "60ms 15ms", "60.0ms  15.0ms", 1)} {
+		if !labDelayRestored("qdisc htb 1: root\n"+line+"\n", "3005:") {
+			t.Errorf("valid queue rejected: %s", line)
+		}
+	}
+	for _, line := range []string{
+		strings.Replace(target, "3005:", "4005:", 1),
+		strings.Replace(target, "1:5 ", "1:50 ", 1),
+		strings.Replace(target, "60ms", "60us", 1),
+		strings.Replace(target, "15ms", "15.1ms", 1),
+		strings.Replace(target, "15ms", "15msx", 1),
+		strings.Replace(target, "delay 60ms 15ms", "delay 60ms", 1),
+		target + " loss 100%", target + " loss 1%", target + "\n" + target,
+	} {
+		if labDelayRestored(line, "3005:") {
+			t.Errorf("wrong queue accepted: %s", line)
+		}
+	}
+}
+
 func TestHTTPTCKernel(t *testing.T) {
 	requireHTTPLab(t)
 	dir := os.Getenv("HNC_DIR")
@@ -573,11 +641,12 @@ func TestHTTPTCKernel(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, "run", "tc_action.lock")); !os.IsNotExist(err) {
 			t.Fatal("abandoned lock", err)
 		}
-		for _, dev := range []string{"wlan2", "ifb0"} {
+		for _, queue := range []struct{ dev, handle string }{{"wlan2", "3005:"}, {"ifb0", "4005:"}} {
+			dev := queue.dev
 			b, err := exec.CommandContext(ctx, "tc", "qdisc", "show", "dev", dev).CombinedOutput()
 			normalized := strings.Join(strings.Fields(string(b)), " ")
 			t.Logf("ROLLED BACK %s %s", dev, normalized)
-			if err != nil || !strings.Contains(normalized, "delay 60ms 15ms") || strings.Contains(normalized, "loss 100%") {
+			if err != nil || !labDelayRestored(string(b), queue.handle) {
 				t.Fatal("not restored", dev, err, normalized)
 			}
 		}
