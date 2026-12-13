@@ -162,8 +162,24 @@ func TestR2SideEffectFailure(t *testing.T) {
 	if shell.Failed == sh.Failed {
 		t.Fatal("fixture: missing shell execution")
 	}
-	if after.Completed > before.Completed && after.Failed == before.Failed {
+	if after.Completed != before.Completed || after.Failed != before.Failed+1 || after.LastResult != "failed" {
 		t.Error("failed synchronous effect counted as success")
+	}
+	// 车道统计为进程级。先验证本次故障的快照，再验证同一路径恢复，
+	// 防止注入的 rc=7 残留在其他实例的首次健康检查中。
+	s := newServer(dir)
+	h := NewCoreHub(s)
+	defer h.Close()
+	if snap := h.RefreshSnapshotNow(); snap == nil || snap.Healthy || snap.WorkLanes["dataplane_side_effects"].LastResult != "failed" {
+		t.Fatal("missing failure in health report")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bin", "hnc_clsact_sync.sh"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	syncNativeDataplaneSideEffects(dir, "")
+	healed := h.RefreshSnapshotNow().WorkLanes["dataplane_side_effects"]
+	if healed.Completed != after.Completed+1 || healed.Failed != after.Failed || healed.LastResult != "ok" || healed.InFlight != 0 {
+		t.Fatalf("health did not recover: %+v", healed)
 	}
 }
 

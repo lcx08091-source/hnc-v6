@@ -29,6 +29,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -134,6 +135,8 @@ type simStore struct {
 	once      sync.Once
 	mu        sync.Mutex
 	f         simFile
+	loadErr   error
+	revision  [sha256.Size]byte
 	on        atomic.Bool // enabled && len(devices)>0 的快路径标志由 hasDev 配合
 	hasDev    atomic.Bool
 	hasOnline atomic.Bool
@@ -157,10 +160,36 @@ func simPath(hncDir string) string { return filepath.Join(hncDir, "data", "sim.j
 func (st *simStore) load() {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	var f simFile
-	if b, err := os.ReadFile(simPath(st.hncDir)); err == nil {
-		_ = json.Unmarshal(b, &f)
+	st.loadFileLocked()
+}
+
+const maxSimConfigSize = 4 << 20
+
+func simConfigBytes(dir string) ([]byte, error) {
+	b, err := readDPIRulesFile(simPath(dir), maxSimConfigSize)
+	if os.IsNotExist(err) {
+		return nil, nil
 	}
+	return b, err
+}
+func (st *simStore) loadFileLocked() {
+	b, err := simConfigBytes(st.hncDir)
+	var f simFile
+	if err == nil && b != nil {
+		var decoded *simFile
+		if err = json.Unmarshal(b, &decoded); err == nil {
+			if decoded == nil || len(decoded.Devices) > simMaxDevices {
+				err = fmt.Errorf("invalid sim.json")
+			} else {
+				f = *decoded
+			}
+		}
+	}
+	st.loadErr = err
+	if err != nil {
+		return
+	}
+	st.revision = sha256.Sum256(b)
 	kept := f.Devices[:0]
 	seen := map[string]bool{}
 	for _, d := range f.Devices {
@@ -198,13 +227,44 @@ func (st *simStore) syncFlagsLocked() {
 	st.recalcFlagsLocked()
 }
 
-func (st *simStore) saveLocked() error {
-	st.syncFlagsLocked()
-	b, err := json.MarshalIndent(st.f, "", "  ")
+// 规则、模拟开关和设备列表先以候选副本写盘。失败时读路径、原子标志及
+// 今日内存计费均维持上一代，后续重试也不能把失败的修改一并提交。
+func (st *simStore) commitLocked(next simFile) error {
+	if st.loadErr != nil {
+		return st.loadErr
+	}
+	old, err := simConfigBytes(st.hncDir)
 	if err != nil {
 		return err
 	}
-	return discoverWriteAtomic(simPath(st.hncDir), b)
+	if sha256.Sum256(old) != st.revision {
+		return fmt.Errorf("sim.json 已改变，请重新载入")
+	}
+	b, err := json.MarshalIndent(next, "", "  ")
+	if err != nil {
+		return err
+	}
+	if len(b) > maxSimConfigSize {
+		return fmt.Errorf("sim.json 过大")
+	}
+	if err = writeFileAtomicWithPerm(simPath(st.hncDir), b, 0600); err != nil {
+		return err
+	}
+	st.revision = sha256.Sum256(b)
+	st.f = next
+	st.syncFlagsLocked()
+	return nil
+}
+func (st *simStore) commitDeviceLocked(mac string, device simDevice) error {
+	next := st.f
+	next.Devices = append([]simDevice(nil), next.Devices...)
+	for i := range next.Devices {
+		if next.Devices[i].MAC == mac {
+			next.Devices[i] = device
+			return st.commitLocked(next)
+		}
+	}
+	return fmt.Errorf("sim device not found")
 }
 
 func (st *simStore) findLocked(mac string) *simDevice {
@@ -1185,12 +1245,16 @@ func actionSimSet(s *server, p map[string]string) actionResp {
 	}
 	st := simFor(s.hncDir)
 	st.mu.Lock()
-	st.f.Enabled = v
-	if !v {
+	if st.loadErr != nil {
+		st.loadFileLocked()
+	}
+	next := st.f
+	next.Enabled = v
+	devCount := len(next.Devices)
+	err := st.commitLocked(next)
+	if err == nil && !v {
 		st.acc = map[string]*simAcc{}
 	}
-	devCount := len(st.f.Devices)
-	err := st.saveLocked()
 	st.mu.Unlock()
 	if err != nil {
 		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
@@ -1233,8 +1297,9 @@ func actionSimDeviceAdd(s *server, p map[string]string) actionResp {
 		st.mu.Unlock()
 		return *r
 	}
-	st.f.Devices = append(st.f.Devices, d)
-	saveErr := st.saveLocked()
+	next := st.f
+	next.Devices = append(next.Devices[:len(next.Devices):len(next.Devices)], d)
+	saveErr := st.commitLocked(next)
 	enabled := st.f.Enabled
 	st.mu.Unlock()
 	if saveErr != nil {
@@ -1268,11 +1333,12 @@ func actionSimDeviceUpdate(s *server, p map[string]string) actionResp {
 			q[k] = v
 		}
 	}
-	if r := simApplyFields(s.hncDir, d, q); r != nil {
+	next := *d
+	if r := simApplyFields(s.hncDir, &next, q); r != nil {
 		st.mu.Unlock()
 		return *r
 	}
-	saveErr := st.saveLocked()
+	saveErr := st.commitDeviceLocked(mac, next)
 	enabled := st.f.Enabled
 	st.mu.Unlock()
 	if saveErr != nil {
@@ -1291,7 +1357,7 @@ func actionSimDeviceDel(s *server, p map[string]string) actionResp {
 	}
 	st := simFor(s.hncDir)
 	st.mu.Lock()
-	kept := st.f.Devices[:0]
+	kept := make([]simDevice, 0, len(st.f.Devices))
 	found := false
 	for _, d := range st.f.Devices {
 		if d.MAC == mac {
@@ -1304,9 +1370,12 @@ func actionSimDeviceDel(s *server, p map[string]string) actionResp {
 		st.mu.Unlock()
 		return actionResp{OK: false, Error: "not found", Detail: "sim device not found"}
 	}
-	st.f.Devices = kept
-	delete(st.acc, mac)
-	saveErr := st.saveLocked()
+	next := st.f
+	next.Devices = kept
+	saveErr := st.commitLocked(next)
+	if saveErr == nil {
+		delete(st.acc, mac)
+	}
 	st.mu.Unlock()
 	if saveErr != nil {
 		return actionResp{OK: false, Error: "write failed", Detail: saveErr.Error()}
@@ -1320,9 +1389,12 @@ func actionSimClear(s *server) actionResp {
 	st := simFor(s.hncDir)
 	st.mu.Lock()
 	n := len(st.f.Devices)
-	st.f.Devices = nil
-	st.acc = map[string]*simAcc{}
-	saveErr := st.saveLocked()
+	next := st.f
+	next.Devices = nil
+	saveErr := st.commitLocked(next)
+	if saveErr == nil {
+		st.acc = map[string]*simAcc{}
+	}
 	st.mu.Unlock()
 	if saveErr != nil {
 		return actionResp{OK: false, Error: "write failed", Detail: saveErr.Error()}
@@ -1379,8 +1451,10 @@ func actionSimPreset(s *server, p map[string]string) actionResp {
 	rng := simRNG()
 	var built []simDevice
 	keepSet := make(map[string]bool, len(items))
+	// 同一批预设也必须互斥分配 MAC 和 IP，保留此前设备以免换代后混用旧配置。
+	allocator := simStore{hncDir: st.hncDir, f: simFile{Devices: append([]simDevice(nil), st.f.Devices...)}}
 	for _, it := range items {
-		d, err := st.newDeviceLocked(it.typ, rng)
+		d, err := allocator.newDeviceLocked(it.typ, rng)
 		if err != nil {
 			st.mu.Unlock()
 			return actionResp{OK: false, Error: "sim preset failed", Detail: err.Error()}
@@ -1390,12 +1464,16 @@ func actionSimPreset(s *server, p map[string]string) actionResp {
 			return *r
 		}
 		built = append(built, d)
+		allocator.f.Devices = append(allocator.f.Devices, d)
 		keepSet[d.MAC] = true
 	}
-	st.f.Devices = built
-	st.acc = map[string]*simAcc{}
-	st.f.Enabled = true
-	saveErr := st.saveLocked()
+	next := st.f
+	next.Devices = built
+	next.Enabled = true
+	saveErr := st.commitLocked(next)
+	if saveErr == nil {
+		st.acc = map[string]*simAcc{}
+	}
 	st.mu.Unlock()
 	if saveErr != nil {
 		return actionResp{OK: false, Error: "write failed", Detail: saveErr.Error()}
@@ -1422,6 +1500,10 @@ func simInterceptAction(s *server, action string, p map[string]string) (actionRe
 	}
 	st := simFor(s.hncDir)
 	st.mu.Lock()
+	if st.loadErr != nil {
+		st.mu.Unlock()
+		return actionResp{Error: "read failed", Detail: "模拟设备配置不可用，未向系统下发操作"}, true
+	}
 	d := st.findLocked(mac)
 	if d == nil {
 		enabled := st.f.Enabled
@@ -1447,8 +1529,7 @@ func simInterceptAction(s *server, action string, p map[string]string) (actionRe
 		}
 		return r, true
 	}
-	*d = n
-	saveErr := st.saveLocked()
+	saveErr := st.commitDeviceLocked(mac, n)
 	enabled := st.f.Enabled
 	st.mu.Unlock()
 	if saveErr != nil {
@@ -1704,6 +1785,14 @@ func (s *server) apiSim(w http.ResponseWriter, r *http.Request) {
 	st := simFor(s.hncDir)
 	now := time.Now()
 	st.mu.Lock()
+	if st.loadErr != nil {
+		st.loadFileLocked()
+		if st.loadErr != nil {
+			st.mu.Unlock()
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "模拟设备配置不可用"})
+			return
+		}
+	}
 	enabled, seed := st.f.Enabled, st.f.Seed
 	if enabled {
 		st.advanceLocked(now)

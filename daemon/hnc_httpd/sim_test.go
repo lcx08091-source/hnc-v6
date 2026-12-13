@@ -34,7 +34,20 @@ func simTestEnv(t *testing.T) (*server, string) {
 	}
 	script := "#!" + testShellBin() + "\necho \"$0 $*\" >> '" + marker + "'\necho 1\nexit 0\n"
 	for n := range names {
-		if err := os.WriteFile(filepath.Join(dir, "bin", n), []byte(script), 0o755); err != nil {
+		probe := script
+		if n == "apply_device_rule.sh" {
+			// 真实 MAC 的对照组仍需满足脚本回执和持久化读回两层契约。
+			probe = "#!" + testShellBin() + "\necho \"$0 $*\" >> '" + marker + "'\n" + `
+case "$1:$2" in
+ limit:aa:bb:cc:dd:ee:01)
+    printf '%s\n' '{"devices":{"aa:bb:cc:dd:ee:01":{"limit_enabled":true,"down_mbps":10,"up_mbps":0,"limit_target_up_mbps":0,"mark_id":2}}}' > "$HNC_DIR/data/rules.json" || exit 1
+    echo "ok limit_verified=1" ;;
+ clear:02:5e:00:99:99:99) echo "ok no_target=1" ;;
+ *) exit 9 ;;
+esac
+`
+		}
+		if err := os.WriteFile(filepath.Join(dir, "bin", n), []byte(probe), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
