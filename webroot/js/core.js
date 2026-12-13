@@ -89,7 +89,7 @@ function fieldNumber(el) {
 }
 // 单设备、时段和全局沿用后端 validateRate 的 64..10485760 kbit/s 边界。
 function rateIssue(down, up, kind) {
-  var max = kind === 'template' ? 10240 : kind === 'app' ? 10000 : 10485.76;
+  var max = kind === 'template' ? 10240 : (kind === 'app' || kind === 'policy') ? 10000 : 10485.76;
   if (![down, up].every(function (v) { return typeof v === 'number' && isFinite(v) && v >= 0 && v <= max; })) {
     return '速率应为 0 到 ' + (kind === 'global' ? max + ' Mbps' : trim0((max / 8).toFixed(6)) + ' MB/s');
   }
@@ -1131,12 +1131,18 @@ function mapDevice(d) {
     : (isMac(d.merged_from) ? [String(d.merged_from).toLowerCase()] : []);
   var mfPrimary = mfList[0] || autoFrom;
   var mfName = d.merged_from_name || (Array.isArray(d.merged_from) && d.merged_from[0] && d.merged_from[0].old_name) || d.auto_inherited_name || '';
+  var limitEnabled = d.limit_enabled !== false && d.limit_enabled !== 'false';
+  var delayEnabled = d.delay_enabled !== false && d.delay_enabled !== 'false';
   var o = {
     mac: mac, ip: d.ip || '', name: name, manual: d.hostname_src === 'manual', vendor: d.vendor || '', lastSeen: num(d.last_seen),
     blocked: d.status === 'blocked', online: (active || d.sim === true) && d.online === true,
-    down: num(d.down_mbps), up: num(d.up_mbps), targetUp: num(d.limit_target_up_mbps),
-    limitOn: d.limit_enabled !== false && (num(d.down_mbps) > 0 || num(d.up_mbps) > 0 || num(d.limit_target_up_mbps) > 0),
-    delay: num(d.delay_ms), jitter: num(d.jitter_ms), loss: num(d.loss_pct),
+    down: limitEnabled ? num(d.down_mbps) : 0, up: limitEnabled ? num(d.up_mbps) : 0,
+    targetUp: limitEnabled ? num(d.limit_target_up_mbps) : 0,
+    limitOn: limitEnabled && (num(d.down_mbps) > 0 || num(d.up_mbps) > 0 || num(d.limit_target_up_mbps) > 0),
+    delay: delayEnabled ? num(d.delay_ms) : 0, jitter: delayEnabled ? num(d.jitter_ms) : 0,
+    loss: delayEnabled ? num(d.loss_pct) : 0,
+    limitPending: d.limit_pending_sync === true || d.limit_pending_sync === 'true',
+    delayPending: d.delay_pending_sync === true || d.delay_pending_sync === 'true',
     sqm: d.sqm_enabled === true || d.sqm_enabled === 'true', wl: d.whitelist === true || d.whitelist === 'true', appQos: appQosOf(d),
     rx: 0, tx: 0, apps: Array.isArray(d.dpi_apps) ? d.dpi_apps : [], live: Array.isArray(d.live_apps) ? d.live_apps : [], call: d.live_call && d.live_call.label ? d.live_call : null,
     limitMode: d.limit_apply_mode || '', delayMode: d.delay_apply_mode || '', applyError: d.apply_error || '',
@@ -1167,7 +1173,7 @@ function mapDevice(d) {
   o.idText = identText(o.ident); o.idShort = identText(o.ident, 2);
   if (o.online) { o.rx = num(d.rx_bps); o.tx = num(d.tx_bps); }
   o.hasDelay = o.delay > 0 || o.jitter > 0 || o.loss > 0;
-  o.hasRule = o.limitOn || o.hasDelay || o.blocked || o.sqm || o.wl || !!o.quota || !!o.sched;
+  o.hasRule = o.limitOn || o.limitPending || o.hasDelay || o.delayPending || o.blocked || o.sqm || o.wl || !!o.quota || !!o.sched;
   o.icon = devIcon(o);
   return o;
 }

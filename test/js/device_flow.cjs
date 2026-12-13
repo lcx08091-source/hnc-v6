@@ -213,6 +213,47 @@ async function check(page, preview) {
   assert.equal(await field('down').inputValue(), '0.3');
   console.log('PASS 暂时撤销不会被误认为永久清空或抹掉未提交内容');
 
+  await setup({ dev: {
+    eff: { reason: 'quota', blocked: true, apply_state: 'unavailable', observation_available: false },
+    quota: { state: 'exceeded', action: 'throttle', triggered: true, applied: true, daily_gb: 0.001,
+      monthly_gb: 1.234, throttle_mbps: 1.001, throttle_up_mbps: 0.125 }
+  } });
+  await open();
+  const limitPane = card(0).locator('[data-dev-pane="limit"]');
+  assert.doesNotMatch(await limitPane.innerText(), /当前生效/);
+  assert.match(await limitPane.innerText(), /无法读取|不可观测|无法核验/);
+  await tap(card(0).locator('[data-seg="dev-tab"] [data-v="quota"]'));
+  await tap(card(0).locator('[data-key^="q-"]'));
+  assert.equal(await field('q-daily').inputValue(), '0.001');
+  assert.equal(await field('q-month').inputValue(), '1.234');
+  assert.equal(Number(await field('q-thr-up').inputValue()), 0.125 / 8);
+  await field('q-month').fill('2.008');
+  await action('quota-save'); await finish();
+  assert.deepEqual(posts, [{ action: 'quota_set', params: {
+    mac: devs[0].mac, daily_gb: '0.001', monthly_gb: '2.008', action: 'throttle',
+    throttle_mbps: '1.001', throttle_up_mbps: '0.125'
+  } }]);
+  console.log('PASS 配额状态不虚报，修改月上限保留小配额和双向限速');
+
+  const sqm = card(0).locator('[data-cc-tog="sqm"]');
+  const appqos = card(0).locator('[data-cc-tog="appqos"]');
+  await setup(); await open();
+  answer = () => partial;
+  await tap(sqm); [msg, tone] = await finish();
+  assert.equal(tone, 'warn'); assert.match(msg, /仅下行/);
+  assert.equal(posts[0].action, 'rule_sqm');
+  await setup({ dev: { sqm: true } }); await open();
+  assert.equal(await appqos.isDisabled(), true);
+  await delayInputs();
+  await field('delay').fill('101'); await action('apply-delay'); await finish();
+  assert.equal(posts[0].action, 'delay_set');
+  await setup({ dev: { sqm: true, appQos: true, hasDelay: true, loss: 2 }, caps: { tc_htb: false } });
+  await open();
+  assert.equal(await sqm.isEnabled(), true); assert.equal(await appqos.isEnabled(), true);
+  await tap(sqm); await finish();
+  assert.deepEqual(posts.map(x => x.params.enabled), ['false']);
+  console.log('PASS 队列冲突只能阻止开启，弱网可以临时覆盖低延迟配置');
+
 }
 
 async function main() {

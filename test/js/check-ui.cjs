@@ -12,7 +12,7 @@ const core=load(js('core'),['cap','htbOk','upOk','fmtRate','num','trim0','mbpsTo
 const noop=()=>{};
 let calls=[],messages=[], failures=0;
 const action=async (op,args)=>{calls.push([op,args]);return {ok:true}};
-const d=load(js('devices'),['limitParams','limitIssue','delayControlIssue','doLimit','applyTemplate','effLine','effWhat','quotaFold','policyBadges'],{
+const d=load(js('devices'),['limitParams','limitIssue','delayControlIssue','doLimit','applyTemplate','policyState','effLine','effWhat','quotaFold','policyBadges'],{
   ...core, S, api:{action}, _tplApplying:false, toast:(m,k)=>messages.push([m,k]),
   freezeList:noop,setBusy:noop,loadDevices:async()=>{},templateDraft: () => noop, clearDevDirty:noop,resetCleanDevInputs:noop,
   esc:String,EFF_SRC:{quota:'流量配额'},seg:()=>'',dFold:(k,c,t,s,body)=>body

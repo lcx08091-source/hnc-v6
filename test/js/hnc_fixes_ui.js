@@ -244,7 +244,7 @@ cases['hnc03-04-strict'] = async function () {
   const core = load(js('core'), ['cap', 'htbOk', 'upOk', 'fmtRate', 'num', 'trim0', 'mbpsToMBs','rateIssue','delayIssue','controlOutcome','controlText'], { S });
   const calls = [], messages = [];
   const noop = () => {};
-  const d = load(js('devices'), ['limitParams', 'limitIssue', 'delayControlIssue', 'doLimit', 'applyTemplate', 'effLine', 'effWhat', 'quotaFold', 'policyBadges'], {
+  const d = load(js('devices'), ['limitParams', 'limitIssue', 'delayControlIssue', 'doLimit', 'applyTemplate', 'policyState','effLine', 'effWhat', 'quotaFold', 'policyBadges'], {
     ...core, S,
     api: { action: async (op, args) => { calls.push([op, args]); return { ok: true }; } },
     _tplApplying: false,
@@ -403,7 +403,72 @@ cases['templates-and-addresses'] = function () {
   assert(d.tplDesc(items[1]).includes('有误') && d.tplDesc(items[2]).includes('有误'), '损坏的模板不可变成解除限速');
   const note = d.appLimNote({ down_mbps: 1, ips_total: 7, ips_shared_skipped: 2, ips_limited: 5 });
   assert(note.includes('5 个候选') && note.includes('跳过 2') && !note.includes('已限速'), '候选地址不能被认为已生效');
+  assert(d.appLimNote({ down_mbps: 1, ips_total: 7, ips_candidates: 3, ips_limited: 5 }).includes('3 个候选'), '优先采用新候选字段');
   assert(!d.appLimNote({ down_mbps: 1, ips_total: 0 }).includes('自动生效'), '尚未识别服务器时不保证效果');
+};
+
+cases['policy-observation'] = function () {
+  const S = { hotspot: { active: true }, appLimits: [] };
+  const h = load(js('core'), ['num', 'trim0', 'mbpsToMBs', 'mapDevice'], {
+    S, devName: (d, m) => m, isMac: () => false, isRandomMac: () => false,
+    identText: () => '', devIcon: () => '', appQosOf: () => false
+  });
+  const c = loadSafe(js('devices'), ['policyState', 'effWhat', 'effLine', 'policyBadges', 'modeSuffix', 'shapeOf', 'queueConflict'], {
+    ...h, S, EFF_SRC: { quota: '配额' }, esc: String
+  });
+  const old = h.mapDevice({ mac: 'a', online: true, limit_enabled: false, down_mbps: 2,
+    delay_enabled: false, delay_ms: 21, jitter_ms: 5, loss_pct: 0.01, delay_pending_sync: true });
+  assert(!old.limitOn && !old.down && !old.hasDelay && !old.delay && old.delayPending && old.hasRule, '关闭时旧值不再回填，保留待同步标志');
+  const doc = { mac: 'a', online: true, limit_target_up_mbps: 1, down_mbps: 2, delay_ms: 7,
+    delay_apply_mode: 'egress_only', limit_apply_mode: 'down_only', limit_pending_sync: true };
+  const d = h.mapDevice(doc);
+  assert(c.modeSuffix('delay', d).includes('仅下行') && c.modeSuffix('limit', d).includes('待同步'), '降级和待同步要区分');
+  S.devices = [d];
+  const sig = c.shapeOf(); d.limitPending = false;
+  assert(c.shapeOf() !== sig, '待同步完成必须刷新卡片');
+  d.quota = { action: 'block', state: 'exceeded', triggered: true, applied: true, verified: true };
+  const stable = { reason: 'quota', applied: true, verified: true, apply_state: 'verified', blocked: true,
+    observation_available: true, observed: { blocked: true } };
+  d.eff = stable;
+  assert(c.policyState(d, true) === '规则已核验', '成功须有动作及核验');
+  for (const [extra, expect] of [
+    [{ apply_state: 'saved', applied: false }, '已保存'],
+    [{ apply_state: 'unavailable', observation_available: false }, '无法读取'],
+    [{ observed: { blocked: false } }, '未同步'],
+    [{ pending_sync: true }, '待同步'],
+    [{ steps: { up: 'unknown' } }, '待核验'],
+    [{ steps: { up: 'failed' } }, '部分完成'],
+    [{ apply_error: '不可写' }, '失败'],
+    [{ sim: true }, '模拟']
+  ]) {
+    d.eff = { ...stable, ...extra };
+    for (const t of [c.policyBadges(d), c.effLine(d)]) assert(t.includes(expect) && !t.includes('规则已核验'), '状态错误 ' + t);
+  }
+  d.eff = { ...stable, blocked: false, down_mbps: 1.25, blocked_pending_release: true };
+  assert(c.effLine(d).includes('仍保持断网') && c.effLine(d).includes('规则读回 · 断网'), '阻断待解除必须明说');
+  const saved = c.shapeOf(); d.eff.observed = { blocked: false, down_mbps: 0.125 };
+  assert(saved !== c.shapeOf(), '规则观察变化需要重绘');
+  assert(c.queueConflict(d, 'sqm') && c.queueConflict(d, 'app'), '弱网互斥');
+  d.hasDelay = false; d.sqm = true;
+  assert(c.queueConflict(d, 'appqos') && c.queueConflict(d, 'app'), '单设备低延迟与应用队列互斥');
+  d.sqm = false; S.appLimits.push({ mac: 'A', down_mbps: 1 });
+  assert(c.queueConflict(d, 'sqm') && !c.queueConflict(d, 'appqos'), '同设备应用队列允许共存');
+};
+
+cases['restore-warnings'] = async function () {
+  const rec = [], S = { page: 'devices' }, vault = {};
+  let result = { ok: true, restored_count: 3, policy_warning: '请核对原手动速度', dataplane_reloaded: false, warnings: ['部分未同步'] };
+  const h = loadSafe(js('settings'), ['backupWarnings', 'setVaultConfirmAndRestore', 'setVaultSyncMeta'], {
+    api: { post: async () => result }, confirmSheet: async () => true, toast: (msg, tone) => rec.push([msg, tone]),
+    SET_VAULT: vault, S, num: Number, esc: String, errText: e => e.message
+  });
+  const restore = () => h.setVaultConfirmAndRestore({ files: {}, file_count: 3, sha256: 'abcd' }, '快照');
+  assert(await restore() && rec[0][1] === 'warn', '配置已保存但规则未同步必须告警');
+  assert(['原手动速度', '重载未确认', '部分未同步'].every(t => vault.lastWarning.includes(t)), '恢复问题在设置页持久可见');
+  result = { ok: true };
+  assert(!(await restore()) && rec[1][1] === 'err', '缺少实际恢复数不能宣称成功');
+  result = { ok: true, restored_count: 2, dataplane_reloaded: true };
+  assert(await restore() && !vault.lastWarning && rec[2][0].includes('2 项'), '按实际恢复数展示，成功后移除旧告警');
 };
 
 async function main() {

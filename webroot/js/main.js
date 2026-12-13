@@ -1911,8 +1911,7 @@ document.addEventListener('click', function (e) {
     if (ta === 'wl-mode') { setWhitelistMode(nv, q); return; }
     if (!tc.d) return;
     var tMac = tc.d.mac, tNm = tc.d.name;
-    if (ta === 'sqm') devAct(tMac, function () { return api.action('rule_sqm', { mac: tMac, enabled: String(nv) }); }, nv ? '已开启低延迟模式' : '已关闭低延迟模式', q, { undo: function () { return devAct(tMac, function () { return api.action('rule_sqm', { mac: tMac, enabled: String(!nv) }); }, !nv ? '已恢复开启低延迟模式' : '已撤销开启低延迟模式'); } });
-    if (ta === 'appqos') devAct(tMac, function () { return api.action('app_qos_set', { mac: tMac, enabled: String(nv) }); }, nv ? '已开启按应用分优先级（约 3 秒内生效）' : '已关闭按应用分优先级', q, { undo: function () { return devAct(tMac, function () { return api.action('app_qos_set', { mac: tMac, enabled: String(!nv) }); }, !nv ? '已恢复开启按应用分优先级' : '已撤销开启按应用分优先级'); } });
+    if (ta === 'sqm' || ta === 'appqos') toggleQueue(tc.d, q, ta, nv);
     if (ta === 'wl') devAct(tMac, function () { return api.action('device_whitelist_set', { mac: tMac, enabled: String(nv) }); }, nv ? tNm + ' 已加入白名单' : tNm + ' 已移出白名单', q, { undo: function () { return devAct(tMac, function () { return api.action('device_whitelist_set', { mac: tMac, enabled: String(!nv) }); }, !nv ? tNm + ' 已恢复加入白名单' : tNm + ' 已移出白名单'); } });
     return;
   }
@@ -2079,9 +2078,9 @@ document.addEventListener('click', function (e) {
       var row2 = a.closest('[data-app]'); if (!row2) break;
       (function () {
         var app = row2.getAttribute('data-app'), lim = act === 'applim-clear' ? 0 : mbsToMbps(fieldNumber($('input', row2)));
-        var issue = rateIssue(lim, 0, 'app');
+        var issue = rateIssue(lim, 0, 'app') || (lim > 0 && queueConflict(d, 'app'));
         if (issue) { toast(issue, 'err'); return; }
-        var aMac = d.mac;
+        var aMac = d.mac, appAck = acknowledgeInputs(row2);
         var prevIt = (S.appLimits || []).filter(function (x) { return String(x.mac || '').toLowerCase() === aMac && x.app_id === app; })[0];
         var prevAppLim = prevIt ? num(prevIt.down_mbps) : 0;
         var catItem = (typeof APP_CATALOG !== 'undefined' && APP_CATALOG && APP_CATALOG[app]);
@@ -2089,7 +2088,7 @@ document.addEventListener('click', function (e) {
         // 应用限速表先刷新再重绘卡片: 此前卡片先按旧表画一遍, 再按新表画一遍(两次整卡重绘, 保存的值闪回旧值)
         devAct(aMac, function () {
           return (lim > 0 ? api.action('app_limit_set', { mac: aMac, app_id: app, down_mbps: trim0(lim.toFixed(3)) }) : api.action('app_limit_clear', { mac: aMac, app_id: app })).then(function (r) {
-            if (typeof clearDirtyInputs === 'function') clearDirtyInputs(row2);
+            if (r.status !== 'partial') appAck({ complete: true });
             return loadAppLimits().then(function () { return r; });
           });
         }, lim > 0 ? '已保存 ' + nm + ' 限速配置，待下发' : '已删除 ' + nm + ' 限速配置，待同步', a, (lim !== prevAppLim) ? {
@@ -2099,7 +2098,6 @@ document.addEventListener('click', function (e) {
                 ? api.action('app_limit_set', { mac: aMac, app_id: app, down_mbps: trim0(prevAppLim.toFixed(3)) })
                 : api.action('app_limit_clear', { mac: aMac, app_id: app })
               ).then(function (r) {
-                if (typeof clearDirtyInputs === 'function') clearDirtyInputs(row2);
                 return loadAppLimits().then(function () { return r; });
               });
             }, prevAppLim > 0 ? '已恢复 ' + nm + ' 原限速配置，待下发' : '已撤销 ' + nm + ' 限速配置，待同步');
@@ -2139,18 +2137,28 @@ document.addEventListener('click', function (e) {
       tplSheet(tg, true); break;
     case 'quota-save':
       if (!d || !box) break;
-      var qd = readNum(box, 'q-daily'), qm = readNum(box, 'q-month'), qt = mbsToMbps(readNum(box, 'q-thr')), qab = $('[data-seg="q-act"] button.on', box), qa = qab ? qab.getAttribute('data-v') : 'throttle';
-      if (!(qd > 0) && !(qm > 0)) { toast('每日或每月至少填一个上限', 'warn'); break; }
-      if (!isFinite(qd) || !isFinite(qm) || (qd > 0 && qd < 0.001) || (qm > 0 && qm < 0.001)) {
-        toast('配额应为 0 或至少 0.001 GB', 'err'); break;
+      var qd = readNum(box, 'q-daily'), qm = readNum(box, 'q-month'), qt = mbsToMbps(readNum(box, 'q-thr')), qu = mbsToMbps(readNum(box, 'q-thr-up')), qab = $('[data-seg="q-act"] button.on', box), qa = qab ? qab.getAttribute('data-v') : 'throttle';
+      if (!isFinite(qd) || !isFinite(qm) || qd > 1000000 || qm > 10000000 ||
+          (qd > 0 && qd * GB < 1) || (qm > 0 && qm * GB < 1)) {
+        toast('配额应为 0 或至少 1 字节，每日不超过 100 万 GB，每月不超过 1000 万 GB', 'err'); break;
       }
-      var qi = rateIssue(qt, 0);
+      if (!(qd > 0) && !(qm > 0)) { toast('每日或每月至少填一个上限', 'warn'); break; }
+      var qi = rateIssue(qt, qu, 'policy');
       if (qi) { toast(qi, 'err'); break; }
       var qScopeS = a.closest('[data-foldkey]') || box;
-      devAct(d.mac, function () { var qp = { mac: d.mac, daily_gb: trim0(qd.toFixed(3)), monthly_gb: trim0(qm.toFixed(3)), action: qa }; if (qt > 0) qp.throttle_mbps = trim0(qt.toFixed(3)); return api.action('quota_set', qp).then(function (res) { if (typeof clearDirtyInputs === 'function') clearDirtyInputs(qScopeS); return res; }); }, '已保存 ' + d.name + ' 的流量配额', a); break;
+      var qAck = acknowledgeInputs(qScopeS);
+      devAct(d.mac, function () {
+        var qp = { mac: d.mac, daily_gb: String(qd), monthly_gb: String(qm), action: qa };
+        if (qt > 0) qp.throttle_mbps = trim0(qt.toFixed(3));
+        if (qu > 0) qp.throttle_up_mbps = trim0(qu.toFixed(3));
+        return api.action('quota_set', qp).then(function (res) {
+          if (res.status !== 'partial') qAck({ complete: true });
+          return res;
+        });
+      }, '已保存 ' + d.name + ' 的流量配额', a); break;
     case 'quota-clear': if (!d || !box) break; (function () { var qScopeC = a.closest('[data-foldkey]') || box; devAct(d.mac, function () { return api.action('quota_clear', { mac: d.mac }).then(function (res) { if (typeof clearDirtyInputs === 'function') clearDirtyInputs(qScopeC); return res; }); }, '已删除流量配额', a); })(); break;
     case 'sched-edit': if (!d || !box) break; schedSheet(d); break;
-    case 'sched-clear': if (!d || !box) break; confirmSheet('清除分时段？', '删除 ' + esc(d.name) + ' 的全部时段，恢复手动限速。', '清除').then(function (ok) { if (ok) devAct(d.mac, function () { return api.action('schedule_clear', { mac: d.mac }); }, '已清除分时段'); }); break;
+    case 'sched-clear': if (!d || !box) break; confirmSheet('清除分时段？', '删除 ' + esc(d.name) + ' 的全部时段，恢复手动限速。', '清除').then(function (ok) { if (ok) devAct(d.mac, function () { return api.action('schedule_clear', { mac: d.mac }); }, '已删除时段配置'); }); break;
     case 'pu-save': puSave(); break;
     case 'sim-off': simSet(false).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'sim-add': simAddSheet(); break;
@@ -2363,7 +2371,7 @@ function setWpDim(rawVal) {
 document.addEventListener('keydown', function (e) {
   var el = e.target; if (e.key !== 'Enter' || !el.closest) return;
   var box = el.closest('[data-dev],[data-side]'); if (!box || el.tagName !== 'INPUT') return;
-  var f = el.getAttribute('data-f'), ba = { down: 'apply-limit', up: 'apply-limit', delay: 'apply-delay', jitter: 'apply-delay', loss: 'apply-delay', 'q-daily': 'quota-save', 'q-month': 'quota-save', 'q-thr': 'quota-save' }[f];
+  var f = el.getAttribute('data-f'), ba = { down: 'apply-limit', up: 'apply-limit', delay: 'apply-delay', jitter: 'apply-delay', loss: 'apply-delay', 'q-daily': 'quota-save', 'q-month': 'quota-save', 'q-thr': 'quota-save', 'q-thr-up': 'quota-save' }[f];
   var btn = ba && $('[data-act="' + ba + '"]', box); if (btn) { e.preventDefault(); btn.click(); }
 });
 /* 柱子点选气泡 */
@@ -2942,16 +2950,9 @@ function showRollbackBanner(rb) {
       var kind = cc.getAttribute('data-cc-tog');
       var nextOn = !cc.classList.contains('on');
       cc.classList.toggle('on', nextOn);
-      if (kind === 'sqm') {
-        cc.classList.toggle('sqm-on', nextOn);
-        devAct(cMac, function () { return api.action('rule_sqm', { mac: cMac, enabled: String(nextOn) }); }, nextOn ? '已开启低延迟优先' : '已关闭低延迟优先', cc, {
-          undo: function () { return devAct(cMac, function () { return api.action('rule_sqm', { mac: cMac, enabled: String(!nextOn) }); }, !nextOn ? '已恢复开启低延迟优先' : '已撤销开启低延迟优先'); }
-        });
-      } else if (kind === 'appqos') {
-        cc.classList.toggle('qos-on', nextOn);
-        devAct(cMac, function () { return api.action('app_qos_set', { mac: cMac, enabled: String(nextOn) }); }, nextOn ? '已开启应用级分流（约 3 秒内生效）' : '已关闭应用级分流', cc, {
-          undo: function () { return devAct(cMac, function () { return api.action('app_qos_set', { mac: cMac, enabled: String(!nextOn) }); }, !nextOn ? '已恢复开启应用级分流' : '已撤销开启应用级分流'); }
-        });
+      if (kind === 'sqm' || kind === 'appqos') {
+        cc.classList.toggle(kind === 'sqm' ? 'sqm-on' : 'qos-on', nextOn);
+        toggleQueue(dTarget, cc, kind, nextOn);
       } else if (kind === 'wl') {
         cc.classList.toggle('wl-on', nextOn);
         devAct(cMac, function () { return api.action('device_whitelist_set', { mac: cMac, enabled: String(nextOn) }); }, nextOn ? cNm + ' 已加入白名单' : cNm + ' 已移出白名单', cc, {

@@ -521,6 +521,7 @@ function setVaultRowsHtml() {
       '<span class="tx"><div class="t">配置保险箱 · 导出全量快照</div><div class="s">' + expSub + '</div></span><span class="hint-a">导出</span></button>' +
     '<button type="button" class="row" data-set-vault="import">' + gi('green', 'refresh') +
       '<span class="tx"><div class="t">配置保险箱 · 恢复整机配置</div><div class="s">' + impSub + '</div></span><span class="hint-a">恢复</span></button>' +
+    (SET_VAULT.lastWarning ? '<div class="note warn">' + esc(SET_VAULT.lastWarning) + '</div>' : '') +
     '<input id="set-vault-file" type="file" accept=".json,application/json" hidden>';
 }
 function renderSettings(anim1) {
@@ -3234,6 +3235,17 @@ function setVaultParseBundle(txt) {
   }
   return parsed;
 }
+function backupWarnings(res) {
+  var notes = [];
+  function append(t) {
+    if (typeof t !== 'string' || !t.trim() || notes.indexOf(t.trim()) >= 0) return;
+    notes.push(t.trim());
+  }
+  append(res.policy_warning);
+  if (Array.isArray(res.warnings)) res.warnings.forEach(append);
+  if (res.dataplane_reloaded !== true) append('网络规则重载未确认，请核对设备状态');
+  return notes.join(' · ');
+}
 function setVaultConfirmAndRestore(parsed, srcLabel) {
   var cnt = num(parsed.file_count, Object.keys(parsed.files || {}).length);
   var sha = String(parsed.sha256 || '');
@@ -3249,15 +3261,21 @@ function setVaultConfirmAndRestore(parsed, srcLabel) {
   ).then(function (ok) {
     if (!ok) return false;
     return api.post('/api/backup', parsed, { timeout: 60000, maxTime: 58 }).then(function (res) {
-      if (res && res.ok === false) throw new Error(res.error || '配置恢复失败');
-      var restoredCnt = num(res && res.restored_count, cnt);
-      setVaultSyncMeta(res && res.sha256 ? res.sha256 : sha, cnt, restoredCnt);
-      toast('整机配置已原子恢复 · 共 ' + restoredCnt + ' 项生效');
+      if (!res || res.ok !== true || !Number.isInteger(res.restored_count) || res.restored_count < 0) {
+        throw new Error(res && res.error || '未收到完整的恢复结果，请核对配置');
+      }
+      var restoredCnt = res.restored_count, warning = backupWarnings(res);
+      setVaultSyncMeta(res.sha256 || sha, cnt, restoredCnt);
+      SET_VAULT.lastWarning = warning;
       return Promise.all([
-        typeof loadSettingsData === 'function' ? loadSettingsData().catch(function () {}) : null,
-        typeof globalRefresh === 'function' ? Promise.resolve(globalRefresh()).catch(function () {}) : null
-      ]).then(function () {
+        typeof loadSettingsData === 'function' ? loadSettingsData().catch(function () { return false; }) : null,
+        typeof globalRefresh === 'function' ? globalRefresh().catch(function () { return false; }) : null
+      ]).then(function (results) {
+        if (results.indexOf(false) >= 0) SET_VAULT.lastWarning = [warning, '状态刷新失败，请重试'].filter(Boolean).join(' · ');
         if (S.page === 'settings') renderSettings(false);
+        var msg = '已恢复 ' + restoredCnt + ' 项配置';
+        if (SET_VAULT.lastWarning) toast(msg + ' · ' + SET_VAULT.lastWarning, 'warn');
+        else toast(msg + '，已重载网络规则');
         return true;
       });
     }).catch(function (e) {
