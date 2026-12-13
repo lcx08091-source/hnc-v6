@@ -19,6 +19,13 @@ cat > "$HNC_TEST_DIR/ipt_stub.sh" <<'STUB'
 db=$1; shift
 touch "$db"
 echo "$*" >> "$db.calls"
+if [ "$1" = -t ]; then shift 2; fi
+if [ "$1" = -S ]; then
+  echo "-P INPUT ACCEPT"
+  echo "-P FORWARD ACCEPT"
+  awk '$1=="CHAIN"{$1="-N";print} $1=="RULE"{$1="-A";print}' "$db"
+  exit 0
+fi
 op=$1; chain=$2; shift 2
 case "$op" in
   -I) case "$1" in [0-9]*) shift ;; esac ;;
@@ -146,7 +153,8 @@ test_start "webui_guard: injection-looking entries never reach iptables argv"
 gseed '{"mode":"allowlist","macs":["aa:bb:cc:dd:ee:07","-j ACCEPT","$(reboot)","1.2.3.4;id","10.0.0.0/8"]}'
 out=$(grun apply)
 calls=$(cat "$HNC_TEST_DIR/db4.calls" "$HNC_TEST_DIR/db6.calls" 2>/dev/null)
-[ "$out" = "WEBUI_GUARD=applied mode=allowlist entries=1 v6=1" ] \
+# 与 HTTPD 读取损坏文件一致：单个非法元素令整份配置回退为仅本机。
+[ "$out" = "WEBUI_GUARD=applied mode=local_only entries=0 v6=1" ] \
   && ! printf '%s\n' "$calls" | grep -qE 'reboot|ACCEPT|;id|/8' \
   && test_pass || test_fail "out=$out calls=$calls"
 
