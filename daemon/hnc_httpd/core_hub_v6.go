@@ -2277,7 +2277,7 @@ func (s *server) mergeLiveObservationsReadonly(devMap map[string]any, shmRes dpi
 // isDeviceEntryOnline 统一 /api/devices、/api/live、/api/vector_sync 与手术刀热点在线判定:
 //   - 若只读 SHM 槽位确认活跃(FlagOnline 或 ActiveFlows>0), 即使纯 IPv6 流量期间 IPv4 ARP 已老化亦判为在线;
 //   - 无实时证据时尊重显式离线。时间戳只允许过去 90 秒至未来 5 秒的时钟偏差。
-//   - 仅在合成单测省略 last_seen 字段时回退检查显式 online 布尔值或有效 IP。
+//   - 旧版省略 last_seen 时允许显式 online 或有效 IP，读文件的调用方先检查名单新鲜度。
 func isDeviceEntryOnline(dm map[string]any, devIP string, nowUnix int64, shmLive bool) bool {
 	if shmLive {
 		return true
@@ -2321,11 +2321,8 @@ func buildVectorLiveSummaryInternal(s *server, now time.Time, shmRes dpiShmReadR
 	devicesPath := filepath.Join(s.hncDir, "data", "devices.json")
 	var devMap map[string]any
 	if s.jsonCache != nil {
-		if raw, err := s.jsonCache.read(devicesPath); err == nil {
-			devMap, _ = raw.(map[string]any)
-		}
+		devMap, sum.DevicesAvailable, _ = s.jsonCache.readDeviceListing(devicesPath, now.Unix())
 	}
-	sum.DevicesAvailable = deviceSnapshotAvailable(devMap)
 	devMap, shmOnline := s.mergeLiveObservationsReadonly(devMap, shmRes, now)
 	devMap = s.mergeReadonlyNeighFallback(devicesPath, devMap, now.Unix())
 	var ruleDevs map[string]any

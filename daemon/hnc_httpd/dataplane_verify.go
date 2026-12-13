@@ -358,6 +358,7 @@ type dpVerifyEnv struct {
 	BPFTetherLimitPin  string
 	Now                func() time.Time
 	ReadFile           func(path string) ([]byte, error)
+	ReadDeviceListing  func(path string, nowUnix int64) (map[string]any, bool, error)
 	Exists             func(path string) bool
 	Ifindex            func(iface string) int
 	DumpHTBNetlink     func(ifindex int) (map[string]TCClassStats, error)
@@ -373,8 +374,10 @@ var dpVerifyHTBDumpHook = dpDumpHTBStatsViaNetlink
 
 func realDPVerifyEnv(s *server) *dpVerifyEnv {
 	hncDir := "/data/local/hnc"
+	var cache *jsonFileCache
 	if s != nil && s.hncDir != "" {
 		hncDir = s.hncDir
+		cache = s.jsonCache
 	}
 	return &dpVerifyEnv{
 		HNCDir:            hncDir,
@@ -383,6 +386,7 @@ func realDPVerifyEnv(s *server) *dpVerifyEnv {
 		BPFIPMapPin:       dpBPFIPMapPath,
 		BPFTetherLimitPin: dpBPFTetherLimitPath,
 		Now:               time.Now,
+		ReadDeviceListing: cache.readDeviceListing,
 		ReadFile: func(path string) ([]byte, error) {
 			switch filepath.Dir(path) {
 			case filepath.Join(hncDir, "run"):
