@@ -446,6 +446,46 @@ func TestHTTPTCKernel(t *testing.T) {
 	}
 	t.Logf("EXPRESS forwarded bytes=%d", afterExp-beforeExp)
 	express(false)
+	// 来宾 veth 不是 Android mq 驱动，仅注入降级标记。配置、应用、
+	// 冷缓存重放、内核读回与上游传输均走真实路径。
+	refreshDevices(live)
+	downIndex := sysIfindex("wlan2")
+	if downIndex <= 0 {
+		t.Fatal("热点接口没有索引")
+	}
+	qosMarkerPath := filepath.Join(dir, "run", "tc_qos_fallback")
+	writeFileT(t, qosMarkerPath, fmt.Sprintf("root_htb wlan2 %d\n", downIndex))
+	saved := act("qos_set", "mode", "precise", "scale", "75")
+	if saved.Status != actionStatusPendingSync || saved.Steps["config"] != actionStepVerified {
+		t.Fatalf("校准设置误报已应用 %+v", saved)
+	}
+	for _, name := range []string{"tc_qos_mode", "tc_qos_scale"} {
+		if err := os.Remove(filepath.Join(dir, "run", name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var cfg configResp
+	request("/api/config", nil, &cfg)
+	if !cfg.QosFallback || !cfg.TcQosScaleExplicit || cfg.TcQosScale != 75 || cfg.TcQosMode != "precise" {
+		t.Fatal("冷启动的持久化校准或归属错误", cfg.QosFallback, cfg.TcQosScaleExplicit, cfg.TcQosScale, cfg.TcQosMode)
+	}
+	act("rule_set", "rate_down", "2mbit", "rate_up", "1mbit")
+	restore(1)
+	cal := inspect("idle")
+	if cal.DownLimitMbps != 2 || cal.DownCalibratedKbps != 1500 || cal.DownScalePercent != 75 || cal.DownKernelCeilKbps != 1500 || cal.UpKernelCeilKbps != 1000 {
+		t.Fatalf("校准与实际内核上限不符 %+v", cal)
+	}
+	if rate := labWAN(t, ctx, "down"); rate < 1.0 || rate > 1.74 {
+		t.Fatalf("校准后下行实测速率 %.3f", rate)
+	}
+	// 切换回原比例尚未重放时，读回应提示不符，不得显示已经同步。
+	act("qos_set", "mode", "compat", "scale", "100")
+	if check := inspect("missing_rule"); check.ReasonCode != "htb_down_rate_mismatch" || check.DownCalibratedKbps != 0 {
+		t.Fatal("未识别旧内核速率", check)
+	}
+	if err := os.Remove(qosMarkerPath); err != nil {
+		t.Fatal(err)
+	}
 	refreshDevices(live)
 	act("rule_set", "rate_down", "2mbit", "rate_up", "1mbit")
 	// 直接重放两次，覆盖 HTTP 互斥、持久化重建及跨栈重复提交。
