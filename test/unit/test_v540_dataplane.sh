@@ -217,8 +217,8 @@ fi
 
 # ═══ 7. ifb0 mirred prio 2 平滑迁移 + hnc_clsact_sync 双栈正交同步 ══════
 test_start "v5.40 T2-4: ensure_ingress 将旧 pref 1 mirred 迁至 pref 2, hnc_clsact_sync 输出双栈正交 0x00850000"
-mock_setup
-mkdir -p "$HNC_TEST_DIR/sysnet/wlan2"
+. "$HNC_REPO_ROOT/test/fixtures/tc_env.sh"
+tc_state_env
 echo "ACTIVE:wlan2" > "$HNC_TEST_DIR/run/hnc_state"
 cat > "$HNC_TEST_DIR/data/devices.json" <<'EOF'
 {"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","online":true}}
@@ -240,40 +240,14 @@ EOF
 } > "$HNC_TEST_DIR/bin/hnc_clsact_ctl"
 chmod +x "$HNC_TEST_DIR/bin/hnc_clsact_ctl"
 
-# 状态感知 tc mock: 初始在 pref 1 占 mirred; 执行 filter del ... pref 1 后自动切到 pref 2, 且 filter add 输出空串表示成功
-echo "pref1" > "$HNC_TEST_DIR/tc_mirred_state"
-{
-    printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
-    cat <<'EOF'
-echo "tc|$*" >> "$MOCK_LOG"
-case "$*" in
-    *"qdisc show"*)
-        echo "qdisc clsact ffff: parent ffff:fff1"
-        ;;
-    *"filter del dev wlan2 ingress pref 1"*)
-        echo "none" > "$HNC_DIR/tc_mirred_state"
-        ;;
-    *"filter add dev wlan2 ingress prio 2"*)
-        echo "pref2" > "$HNC_DIR/tc_mirred_state"
-        ;;
-    *"filter show"*)
-        st=$(cat "$HNC_DIR/tc_mirred_state" 2>/dev/null)
-        if [ "$st" = "pref1" ]; then
-            echo "filter parent ffff: protocol all pref 1 matchall chain 0 action order 1: mirred (Egress Redirect to device ifb0) stolen"
-        elif [ "$st" = "pref2" ]; then
-            echo "filter parent ffff: protocol all pref 2 matchall chain 0 action order 1: mirred (Egress Redirect to device ifb0) stolen"
-        fi
-        ;;
-esac
-exit 0
-EOF
-} > "$MOCK_BIN_DIR/tc"
-chmod +x "$MOCK_BIN_DIR/tc"
-mock_set_stdout ip "2408:8000::55 dev wlan2 lladdr aa:bb:cc:dd:ee:05 REACHABLE"
-
-HNC_DIR="$HNC_TEST_DIR" HNC_SYS_NET="$HNC_TEST_DIR/sysnet" sh "$HNC_REPO_ROOT/bin/tc_manager.sh" ensure_ingress wlan2 >/dev/null 2>&1
+# 先装优先级 2 再撤回历史导流，保留无归属的同优先级策略。
+echo "1 all matchall" > "$HNC_TEST_DIR/run/tc_mirred_wlan2.5"
+echo "filter parent ffff: protocol all pref 1 matchall chain 0 action order 1: mirred (Egress Redirect to device ifb0) stolen" > "$HNC_TEST_DIR/tc-wlan2.ingress"
+echo "2408:8000::55 dev wlan2 lladdr aa:bb:cc:dd:ee:05 REACHABLE" > "$HNC_TEST_DIR/tc-neigh6"
+out=$(tc_state_run ensure_ingress wlan2)
 sync_entries=$(cat "$MOCK_LOG.clsact_sync" 2>/dev/null)
-assert_mock_called "tc|filter del dev wlan2 ingress pref 1" "应删旧 pref 1 mirred" && \
+assert_contains "$out" "TC_IFB_PATH=verified" "已读回双栈导流和 IFB 就绪" && \
+assert_mock_called "tc|filter del dev wlan2 ingress pref 1 protocol all matchall" "应删旧 pref 1 mirred" && \
 assert_mock_called "tc|filter add dev wlan2 ingress prio 2 protocol all matchall action mirred egress redirect dev ifb0" "迁至 prio 2" && \
 assert_mock_called "ctl|install wlan2" "安装 pref 1 clsact" && \
 assert_contains "$sync_entries" "aa:bb:cc:dd:ee:05 0x00850000" "MAC 正交编码" && \

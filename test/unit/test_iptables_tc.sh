@@ -100,32 +100,33 @@ assert_exit_zero "$?" "whitelist_remove must return 0 when iptables fails (idemp
 mock_teardown
 
 # ═══ tc_manager.sh: set_limit ════════════════════════════
+. "$HNC_REPO_ROOT/test/fixtures/tc_env.sh"
+test_tc_single_device() {
+    tc_state_env
+    echo "$1" > "$HNC_DIR/tc-cid"
+    rm -f "$HNC_DIR/tc-wlan2.rate" "$HNC_DIR/tc-ifb0.rate" "$HNC_DIR/tc-wlan2.leaf" "$HNC_DIR/tc-ifb0.leaf"
+}
 test_start "set_limit calls tc class for download direction"
-mock_setup
-mock_set_stdout tc ""  # 让 class_exists 返回空(不存在)
+test_tc_single_device 100
 tcm set_limit wlan2 1 10 0 192.168.43.5 >/dev/null 2>&1
-# 应该调 tc class add for iface 1:1
-assert_mock_called "tc|" && test_pass
+assert_exit_zero "$?" "下行限速失败" && assert_mock_called "class add dev wlan2 parent 1:1 classid 1:100" && test_pass
 mock_teardown
 
 test_start "set_limit calls tc class for upload direction (ifb0)"
-mock_setup
-mock_set_stdout tc ""
+test_tc_single_device 100
 tcm set_limit wlan2 1 0 10 192.168.43.5 >/dev/null 2>&1
-assert_mock_called "ifb0" "upload should use ifb0" && test_pass
+assert_exit_zero "$?" "上行限速失败" && assert_mock_called "class add dev ifb0 parent 1:1 classid 1:100" "upload should use ifb0" && test_pass
 mock_teardown
 
 test_start "set_limit with both dl and ul touches both interfaces"
-mock_setup
-mock_set_stdout tc ""
+test_tc_single_device 100
 tcm set_limit wlan2 1 5 10 192.168.43.5 >/dev/null 2>&1
 assert_mock_called "wlan2" && \
     assert_mock_called "ifb0" && test_pass
 mock_teardown
 
 test_start "set_limit with 0 dl 0 ul does not crash"
-mock_setup
-mock_set_stdout tc ""
+test_tc_single_device 100
 tcm set_limit wlan2 1 0 0 192.168.43.5 >/dev/null 2>&1
 rc=$?
 assert_eq "0" "$rc" "should succeed with all-zero" && test_pass
@@ -133,31 +134,22 @@ mock_teardown
 
 # ═══ set_delay ═══════════════════════════════════════════
 test_start "set_delay with delay only generates netem"
-mock_setup
-mock_set_stdout tc "qdisc htb 1: root refcnt 2 r2q 10 default 0x270f
-class htb 1:1 root rate 1Gbit ceil 1Gbit
-class htb 1:1 parent 1:1 prio 0 rate 1Gbit
-qdisc ingress ffff: parent ffff:fff1"  # v5.11: set_delay 先校验 HTB 树, mock 要给出真实的 tc 状态
+test_tc_single_device 100
 tcm set_delay wlan2 1 100 0 0 192.168.43.5 >/dev/null 2>&1
-assert_mock_called "netem" && test_pass
+assert_exit_zero "$?" && assert_mock_called "netem" && test_pass
 mock_teardown
 
 # v3.4.11 P0-3 回归: loss-only 必须有效
 test_start "set_delay with loss-only (delay=0 jitter=0 loss=5) still generates netem"
-mock_setup
-mock_set_stdout tc "qdisc htb 1: root refcnt 2 r2q 10 default 0x270f
-class htb 1:1 root rate 1Gbit ceil 1Gbit
-class htb 1:1 parent 1:1 prio 0 rate 1Gbit
-qdisc ingress ffff: parent ffff:fff1"  # v5.11: set_delay 先校验 HTB 树, mock 要给出真实的 tc 状态
+test_tc_single_device 100
 tcm set_delay wlan2 1 0 0 5 192.168.43.5 >/dev/null 2>&1
 # v3.4.11 P0-3 回归: 必须调用 tc qdisc 设 netem,且参数包含 loss
-assert_mock_called "netem" "loss-only must produce netem qdisc" && \
+assert_exit_zero "$?" && assert_mock_called "netem" "loss-only must produce netem qdisc" && \
     assert_mock_called "loss" "must include loss param" && test_pass
 mock_teardown
 
 test_start "set_delay with all zero clears delay"
-mock_setup
-mock_set_stdout tc "class htb 1:1 parent 1:1 leaf 1001: prio 0 rate 1Gbit"
+test_tc_single_device 100
 tcm set_delay wlan2 1 0 0 0 192.168.43.5 >/dev/null 2>&1
 rc=$?
 assert_eq "0" "$rc" "should succeed" && test_pass
@@ -165,23 +157,23 @@ mock_teardown
 
 # ═══ v3.4.12 clsact ingress filter parent ═══════════════
 test_start "init_tc on clsact attaches the ingress filter with the ingress alias"
-mock_setup
-mock_set_stdout tc "qdisc clsact ffff: parent ffff:fff1"
-mock_set_stdout ip "5: wlan2: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc clsact"
-tcm init wlan2 >/dev/null 2>&1
+tc_state_env
+touch "$HNC_DIR/tc-wlan2.no-redirect"
+out=$(tcm init wlan2 2>&1)
 # v5.11: 期望已变更 —— hotfix3 真机验证 ColorOS 的 tc 不认 parent ffff:fff2,
 # 只认 ingress 简写(见 tc_manager.sh 注释), 代码早已改用 "filter add dev <if> ingress"。
 output=$(cat "$MOCK_LOG" 2>/dev/null)
+assert_contains "$out" "TC_IFB_PATH=verified" && \
 assert_contains "$output" "filter add dev wlan2 ingress prio 2" "clsact: mirred filter must use ingress prio 2" && \
     assert_not_contains "$output" "parent ffff:fff2" "ColorOS tc rejects parent ffff:fff2" && test_pass
 mock_teardown
 
 test_start "init_tc on legacy ingress uses bare ffff:"
-mock_setup
-mock_set_stdout tc ""  # 没有 clsact
-tcm init wlan2 >/dev/null 2>&1
-# 应该 add ingress qdisc
-assert_mock_called "ingress" && test_pass
+tc_state_env
+rm -f "$HNC_DIR/tc-wlan2.clsact"
+touch "$HNC_DIR/tc-wlan2.no-redirect" "$HNC_DIR/tc-wlan2.ingress-qdisc"
+out=$(tcm init wlan2 2>&1)
+assert_contains "$out" "TC_IFB_PATH=verified" && assert_mock_called "filter add dev wlan2 ingress prio 2" && test_pass
 mock_teardown
 
 # ═══ remove_device ═══════════════════════════════════════
@@ -194,11 +186,10 @@ mock_teardown
 
 # ═══ HTB rate calculation ═════════════════════════════════
 test_start "set_limit with 24 Mbps generates correct rate string"
-mock_setup
-mock_set_stdout tc ""
+test_tc_single_device 59
 tcm set_limit wlan2 59 0 24 192.168.43.5 >/dev/null 2>&1
 # HNC 内部用 kbit 表示(24Mbps = 24000kbit)
 # 同时验证 ifb0 上的 class 1:59 被建好
-assert_mock_called "24000kbit" "rate should be 24000kbit (=24Mbps)" && \
+assert_exit_zero "$?" "24 Mbps 下发失败" && assert_mock_called "24000kbit" "rate should be 24000kbit (=24Mbps)" && \
     assert_mock_called "1:59" "should target class 1:59 (mark_id=59)" && test_pass
 mock_teardown

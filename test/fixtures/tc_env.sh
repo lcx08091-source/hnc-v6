@@ -11,6 +11,8 @@ tc_state_bind() {
     echo 5 > "$HNC_DIR/run/tc_ifindex_wlan2"
     echo 6 > "$HNC_DIR/run/tc_ifb_root_ifb0"
     echo wlan2 > "$HNC_DIR/run/tc_root_owned_wlan2"
+    echo '2 all matchall' > "$HNC_DIR/run/tc_mirred_wlan2.5"
+    touch "$HNC_DIR/tc-wlan2.clsact"
     echo '{"devices":{"aa:bb:cc:00:00:05":{"mark_id":5,"ip":"192.168.43.5"}}}' > "$HNC_DIR/data/rules.json"
     for _nic in wlan2 ifb0; do
         echo 3Mbit > "$HNC_DIR/tc-$_nic.rate"
@@ -25,14 +27,31 @@ tc_state_bind() {
     { echo "#!$HNC_TEST_SH"; cat <<'TC_IP'
 echo "ip|$*" >> "$MOCK_LOG"
 case "$*" in
+    *'-6 '*neigh*) [ ! -f "$HNC_DIR/tc-neigh6" ] || cat "$HNC_DIR/tc-neigh6" ;;
     'link show dev ifb0'|'link show ifb0')
-        if [ -f "$HNC_DIR/tc-ifb0.absent" ]; then exit 1; fi
+        if [ -f "$HNC_DIR/tc-ifb0.absent" ]; then echo 'Device "ifb0" does not exist.' >&2; exit 1; fi
         if [ -f "$HNC_DIR/tc-ifb0.down" ]; then
             echo "6: ifb0: <BROADCAST,NOARP> mtu 1500 qdisc htb state DOWN"
         else
             echo "6: ifb0: <BROADCAST,NOARP,UP> mtu 1500 qdisc htb state UNKNOWN"
         fi ;;
-    'link show dev wlan2'|'link show wlan2') echo "5: wlan2: <UP,BROADCAST> mtu 1500 qdisc htb state UP" ;;
+    'link set dev ifb0 up'|'link set ifb0 up')
+        [ ! -f "$HNC_DIR/tc-ifb0.reject-up" ] || exit 2
+        rm -f "$HNC_DIR/tc-ifb0.down" ;;
+    'link set dev ifb0 down'|'link set ifb0 down') touch "$HNC_DIR/tc-ifb0.down" ;;
+    'link add ifb0 type ifb')
+        [ ! -f "$HNC_DIR/tc-ifb0.reject-add" ] || exit 2
+        rm -f "$HNC_DIR/tc-ifb0.absent"
+        echo 6 > "$HNC_DIR/net/ifb0/ifindex"
+        echo 'qdisc noqueue 0: root' > "$HNC_DIR/tc-ifb0.root"
+        touch "$HNC_DIR/tc-ifb0.down" "$HNC_DIR/tc-ifb0.no-main" ;;
+    'link del ifb0'|'link del dev ifb0'|'link delete dev ifb0')
+        [ ! -f "$HNC_DIR/tc-ifb0.reject-del" ] || exit 2
+        rm -f "$HNC_DIR/net/ifb0/ifindex"
+        touch "$HNC_DIR/tc-ifb0.absent" ;;
+    'link show dev wlan2'|'link show wlan2')
+        if [ -f "$HNC_DIR/tc-wlan2.absent" ]; then echo 'Device "wlan2" does not exist.' >&2; exit 1; fi
+        echo "5: wlan2: <UP,BROADCAST> mtu 1500 qdisc htb state UP" ;;
 esac
 exit 0
 TC_IP
