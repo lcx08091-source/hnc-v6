@@ -306,3 +306,89 @@ if [ "$queue_rc" = 0 ] &&
     [ "$(grep -c 'filter del .* protocol ip pref 105 handle 800::80[56] u32' "$MOCK_LOG")" = 4 ]; then test_pass
 else test_fail "多行旧地址清理失败或越过分类器归属，rc=$queue_rc"; fi
 mock_teardown
+
+# police 读回的键带 ip/ 前缀，不能把相同数字表示的两个地址当作相同来源。
+for sample in original other; do
+    test_start "上行 police 的 IPv4 来源精确核对（$sample）"
+    queue_env620
+    tc_state_caps false police
+    touch "$HNC_DIR/tc-wlan2.no-redirect"
+    if [ "$sample" = other ]; then
+        mv "$MOCK_BIN_DIR/tc" "$MOCK_BIN_DIR/tc.real"
+        { echo "#!$HNC_TEST_SH"; cat <<'WRAP'
+real=${0%/*}/tc.real
+if [ "$1 $2 $4 $5" = 'filter show wlan2 ingress' ] && [ -s "$HNC_DIR/tc-wlan2.ingress" ]; then
+    : > "$HNC_DIR/fired"
+    "$real" "$@" | sed 's/64400200/644002e2/'
+    exit $?
+fi
+exec "$real" "$@"
+WRAP
+        } > "$MOCK_BIN_DIR/tc"
+        chmod +x "$MOCK_BIN_DIR/tc"
+    fi
+    rc=0
+    tc_state_run set_uplink_police wlan2 5 100.64.2.0 2000kbit aa:bb:cc:00:00:05 > "$HNC_DIR/out" || rc=$?
+    if [ "$sample" = original ] && [ "$rc" = 0 ] &&
+        grep -q '64400200/ffffffff at 12' "$HNC_DIR/tc-wlan2.ingress"; then test_pass
+    elif [ "$sample" = other ] && [ "$rc" != 0 ] && [ -e "$HNC_DIR/fired" ] &&
+        ! grep -q '64400200/ffffffff at 12' "$HNC_DIR/tc-wlan2.ingress"; then test_pass
+    else test_fail "上行来源地址验证与申请不一致，rc=$rc"; fi
+    mock_teardown
+done
+
+for mode in multi edge all8 eof other space symlink huge fw_none fw_empty fw_blank fw_nul fw_mixed fw_bad fw_symlink fw_huge fw_dir fw_fifo; do
+    test_start "上行 police 按完整三元组或配套 fw 核实，拒绝异常凭据（$mode）"
+    queue_env620
+    marker="$HNC_DIR/run/tc_police_wlan2.5.5"
+    printf '6305 ip fw\n305 ip u32\n7305 ipv6 fw\n' > "$HNC_DIR/owned"
+    case "$mode" in
+        multi) cp "$HNC_DIR/owned" "$marker" ;;
+        all8) printf '305 ip u32\n5305 ipv6 u32\n6305 ip fw\n7305 ipv6 fw\n20005 ip u32\n25005 ipv6 u32\n26005 ip fw\n27005 ipv6 fw\n' > "$marker" ;;
+        eof) printf '%s' '305 ip u32' > "$marker" ;;
+        fw_empty) : > "$marker" ;;
+        fw_blank) printf '\n' > "$marker" ;;
+        fw_nul) printf '305 ip u32\000bad\n' > "$marker" ;;
+        fw_mixed) printf '305 ip u32\n306 ip u32\n' > "$marker" ;;
+        fw_bad) printf '305 ip u32 \n' > "$marker" ;;
+        edge|huge|fw_huge)
+            n=4096; [ "$mode" = edge ] || n=4097
+            # 11 和 14 字节的合法记录组成精确的 4096、4097 字节。
+            awk -v n="$n" 'BEGIN{
+                x=(n==4096 ? 366 : 361); y=(n==4096 ? 5 : 9)
+                for(i=0;i<x;i++)print "305 ip u32"
+                for(i=0;i<y;i++)print "5305 ipv6 u32"
+            }' > "$marker" ;;
+        other) echo '1305 ip u32' > "$marker" ;;
+        fw_none) : ;;
+        space) echo ' 305 ip u32' > "$marker" ;;
+        symlink|fw_symlink) ln -s "$HNC_DIR/owned" "$marker" ;;
+        fw_fifo) mkfifo "$marker" ;;
+        fw_dir)
+            mkdir "$HNC_DIR/real"
+            ln -s "$HNC_DIR/real" "$HNC_DIR/linked"
+            marker="$HNC_DIR/linked/tc_police_wlan2.5.5" ;;
+    esac
+    dump='filter protocol ip pref 305 u32 chain 0 fh 800::805 order 2053
+  match 64400200/ffffffff at 12
+  police 0x1 rate 2000kbit burst 64Kb mtu 64Kb action drop overhead 0b'
+    case "$mode" in
+        fw_*) dump="$dump
+filter protocol ip pref 6305 fw chain 0 handle 0x850000/0xff0000
+  police 0x2 rate 2000kbit burst 64Kb mtu 64Kb action drop overhead 0b" ;;
+    esac
+    rc=0
+    rows=$(
+        . "$HNC_DIR/bin/tc_ownership.sh"
+        tc_police_rows 5 "$marker" "$dump"
+    ) || rc=$?
+    case "$mode" in
+        multi|edge|all8|eof|fw_none|fw_empty)
+            if [ "$rc" = 0 ] && printf '%s\n' "$rows" | grep -qx '305 ip u32 64400200 2000kbit'; then test_pass
+            else test_fail "有效的完整凭据或 fw 兼容路径被拒，rc=$rc"; fi ;;
+        *)
+            if [ "$rc" != 0 ] && [ -z "$rows" ]; then test_pass
+            else test_fail "不应授权，rc=$rc"; fi ;;
+    esac
+    mock_teardown
+done
