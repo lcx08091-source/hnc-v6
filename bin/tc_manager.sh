@@ -110,36 +110,52 @@ json_top_string() {
         | sed 's/^[^:]*:[[:space:]]*"//; s/"$//'
 }
 
-qos_mode_raw() {
-    local v
-    v=$(cat "$QOS_MODE_FILE" 2>/dev/null | head -1 | tr -d '\r\n ' | tr 'A-Z' 'a-z')
-    [ -n "$v" ] || v=$(json_top_string tc_qos_mode | tr -d '\r\n ' | tr 'A-Z' 'a-z')
-    case "$v" in
+# 一次 TC 操作只读一次校准设置。有效的持久配置优先于运行时缓存，
+# 两个字段分别兼容升级前仅保留在 run 下的设置。
+TC_QOS_PROFILE=compat
+TC_QOS_PERCENT=100
+TC_QOS_READY=0
+qos_normalize_mode() {
+    case "$1" in
         precise|precision|strict|accurate) echo precise ;;
-        compat|compatible|safe|balance|balanced|"") echo compat ;;
-        *) echo compat ;;
+        compat|compatible|safe|balance|balanced) echo compat ;;
+        *) return 1 ;;
     esac
 }
-
-qos_mode() { qos_mode_raw; }
-
-# hotfix17.6: root-HTB fallback rate calibration.
-# Android Wi-Fi root HTB can report higher real throughput than configured rate
-# because of driver/airtime buffering and speed-test bursts. The calibration scale
-# is only applied when root HTB fallback is active, so normal full-path devices are
-# unaffected.
-qos_scale_raw() {
-    local v
-    v=$(cat "$QOS_SCALE_FILE" 2>/dev/null | head -1 | tr -d '\r\n %')
-    [ -n "$v" ] || v=$(json_top_string tc_qos_scale | tr -d '\r\n %')
-    case "$v" in
-        ''|*[!0-9]*) v=100 ;;
+tc_load_qos() {
+    local saved="" profile="" scale="" n
+    TC_QOS_READY=0
+    if [ -e "$RULES_FILE" ] || [ -L "$RULES_FILE" ]; then
+        [ -f "$RULES_FILE" ] && [ ! -L "$RULES_FILE" ] &&
+            n=$(stat -c %s "$RULES_FILE" 2>/dev/null) && [ "$n" -le 4194304 ] || return 1
+        if grep -Eq '"tc_qos_(mode|scale)"' "$RULES_FILE" 2>/dev/null; then
+            saved=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" - --qos 2>/dev/null) || return 1
+            case "$saved" in ?*" "?*) ;; *) return 1 ;; esac
+            profile=${saved% *}
+            scale=${saved##* }
+        else
+            [ "$?" = 1 ] || return 1
+        fi
+    fi
+    if ! TC_QOS_PROFILE=$(qos_normalize_mode "$profile"); then
+        profile=$(tc_marker_value "$QOS_MODE_FILE" | tr -d '\r ' | tr 'A-Z' 'a-z')
+        TC_QOS_PROFILE=$(qos_normalize_mode "$profile") || TC_QOS_PROFILE=compat
+    fi
+    case "$scale" in
+        -|"") scale=$(tc_marker_value "$QOS_SCALE_FILE" | tr -d '\r %') ;;
     esac
-    [ "$v" -lt 50 ] && v=50
-    [ "$v" -gt 120 ] && v=120
-    echo "$v"
+    case "$scale" in
+        ""|*[!0-9]*|??????????*)
+            scale=100
+            [ "$TC_QOS_PROFILE" != precise ] || scale=85 ;;
+        *)
+            [ "$scale" -ge 50 ] || scale=50
+            [ "$scale" -le 120 ] || scale=120 ;;
+    esac
+    TC_QOS_PERCENT=$scale
+    TC_QOS_READY=1
 }
-qos_scale_percent() { qos_scale_raw; }
+qos_mode() { echo "$TC_QOS_PROFILE"; }
 
 qos_root_fallback_active() {
     local dev=${1:-} idx current
@@ -150,27 +166,11 @@ qos_root_fallback_active() {
         return $?
     fi
     idx=$(tc_ifindex "$dev") || return 1
-    current=$(cat "$QOS_FALLBACK_MARKER" 2>/dev/null)
+    current=$(tc_marker_value "$QOS_FALLBACK_MARKER") || return 1
     [ "$current" = "root_htb $dev $idx" ] && return 0
     if [ "$current" = root_htb ] && [ "$(tc_marker_value "$HNC_DIR/run/tc_ifindex_$dev")" = "$idx" ] &&
         [ "$(tc_marker_value "$HNC_DIR/run/tc_root_owned_$dev")" = "$dev" ]; then return 0; fi
     return 1
-}
-qos_effective_mbps_for_downlink() {
-    local requested=${1:-0} scale mode saved
-    mode=$(qos_mode)
-    saved=$(cat "$QOS_SCALE_FILE" 2>/dev/null | head -1 | tr -d '\r\n %')
-    [ -n "$saved" ] || saved=$(json_top_string tc_qos_scale 2>/dev/null | tr -d '\r\n %')
-    scale=$(qos_scale_percent)
-    # Precise mode defaults to 85% only when user has not saved a scale.
-    if qos_root_fallback_active "${2:-}"; then
-        if [ -z "$saved" ] && [ "$mode" = "precise" ]; then
-            scale=85
-        fi
-        awk -v v="$requested" -v s="$scale" 'BEGIN{printf "%.6f", (v+0)*s/100}'
-    else
-        awk -v v="$requested" 'BEGIN{printf "%.6f", v+0}'
-    fi
 }
 
 sqm_mode_raw() {
@@ -715,7 +715,12 @@ mbps_to_rate() {
     mbps=$(rate_to_mbps_num "$val")
     # 统一换算为 kbit 输出，兼顾小数精度；避免 tc 不接受 1.5mbit。
     if gt0 "$mbps"; then
-        local kbps; kbps=$(awk -v v="$mbps" 'BEGIN{printf "%d", v*1000 + 0.5}')
+        # Mbps 此时已是六位小数。按整数位舍入，避免 0.501500 的浮点
+        # 近似值乘千后略低于 501.5，使下发的速率与后端读回相差 1 kbit。
+        local kbps; kbps=$(awk -v v="$mbps" 'BEGIN{
+            split(v,a,"[.]")
+            printf "%d", a[1]*1000 + substr(a[2],1,3) + (substr(a[2],4,1)+0>=5)
+        }')
         [ "${kbps:-0}" -lt 1 ] && kbps=1
         echo "${kbps}kbit"
     else
@@ -1094,21 +1099,11 @@ tc_reset_rate() {
 # 校准比例(tc_qos_scale 100/85/75)语义: 只在 root-HTB 兜底激活时作用于下行;
 # precise 模式且用户未保存比例时默认 85; 上行(ifb0/police)永不缩放。
 class_args_for() {
-    local mbps=${1:-0} dir=${2:-down} eff scale fb=false
+    local mbps=${1:-0} dir=${2:-down} eff scale=100 fb=false
+    [ "$TC_QOS_READY" = 1 ] || return 1
     qos_root_fallback_active "${3:-}" && fb=true
-    if [ "$dir" = "down" ]; then
-        eff=$(qos_effective_mbps_for_downlink "$mbps" "${3:-}")
-        scale=100
-        if [ "$fb" = true ]; then
-            local saved; saved=$(cat "$QOS_SCALE_FILE" 2>/dev/null | head -1 | tr -d '\r\n %')
-            [ -n "$saved" ] || saved=$(json_top_string tc_qos_scale 2>/dev/null | tr -d '\r\n %')
-            scale=$(qos_scale_percent)
-            [ -z "$saved" ] && [ "$(qos_mode)" = "precise" ] && scale=85
-        fi
-    else
-        eff=$(awk -v v="$mbps" 'BEGIN{printf "%.6f", v+0}')
-        scale=100
-    fi
+    if [ "$dir" = down ] && [ "$fb" = true ]; then scale=$TC_QOS_PERCENT; fi
+    eff=$(awk -v v="$mbps" -v s="$scale" 'BEGIN{printf "%.6f", (s==100?v+0:(v+0)*s/100)}')
     local q; q=$(quantum_for_rate "$eff")
     echo "$eff $(mbps_to_rate "$eff") $(burst_for_rate "$eff") ${q:--} $scale $fb"
 }
@@ -2001,6 +1996,7 @@ set_limit() {
         BEGIN{exit !(valid(d)&&valid(u))}' || return 1
     tc_valid_client_ip "$ip" || return 1
     cid=$(_class_id_for_mark "$mark_id")
+    if [ "$TC_QOS_READY" != 1 ] && { gt0 "$down" || gt0 "$up"; }; then return 14; fi
     if ! tc_limit_supported_runtime && { gt0 "$down" || gt0 "$up"; }; then
         log_tc_unsupported_once set_limit tc_htb
         echo "LIMIT_APPLY_MODE=unsupported"
@@ -2566,7 +2562,10 @@ cleanup_tc() {
 }
 
 tc_action_lock() {
-    tc_lock_enter "$1" && return 0
+    if tc_lock_enter "$1"; then
+        case "$1" in cleanup|ensure_ingress|set_uplink_police) ;; *) tc_load_qos || log_error "QoS settings unavailable" ;; esac
+        return 0
+    fi
     if [ "${2:-}" != quiet ]; then
         log "tc_action_lock: busy requester=$1"
         echo "TC_ACTION_BUSY=1"
@@ -2834,6 +2833,7 @@ case "$1" in
     calc_class_args)
         # v5.20 只读自检: 打印某个限速值实际会下发的 HTB 参数(不调用 tc)。
         # 用法: tc_manager.sh calc_class_args <mbps> [down|up]
+        tc_load_qos || exit 1
         set -- $(class_args_for "${2:-0}" "${3:-down}")
         echo "effective_mbps=$1 rate=$2 ceil=$2 burst=$3 cburst=$3 quantum=$4 scale=$5 root_fallback=$6 qos_mode=$(qos_mode)"
         exit 0 ;;
