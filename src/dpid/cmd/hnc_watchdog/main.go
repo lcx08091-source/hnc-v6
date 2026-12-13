@@ -492,22 +492,18 @@ type actionResult struct {
 }
 
 // shellPath returns the shell interpreter to run business-logic scripts with.
-// Prefers /system/bin/sh, falls back to binDir/sh, then /bin/sh or PATH sh.
+// Never use a shell from inherited PATH.
 func shellPath() string {
-	const sysSh = "/system/bin/sh"
-	if _, err := os.Stat(sysSh); err == nil {
-		return sysSh
+	for _, path := range []string{"/system/bin/sh", binDir + "/sh", "/bin/sh", "/usr/bin/sh"} {
+		stat := os.Stat
+		if path == binDir+"/sh" {
+			stat = os.Lstat
+		}
+		if st, err := stat(path); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0 {
+			return path
+		}
 	}
-	if fb := binDir + "/sh"; func() bool { _, e := os.Stat(fb); return e == nil }() {
-		return fb
-	}
-	if _, err := os.Stat("/bin/sh"); err == nil {
-		return "/bin/sh"
-	}
-	if p, err := exec.LookPath("sh"); err == nil && p != "" {
-		return p
-	}
-	return sysSh
+	return "/system/bin/sh"
 }
 
 // runAction forks watchdog.sh with the action subcommand. Returns the

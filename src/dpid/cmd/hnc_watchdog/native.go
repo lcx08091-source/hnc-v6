@@ -62,19 +62,13 @@ var (
 	execCommandFn = func(name string, args ...string) (string, int, error) {
 		ctx, cancel := context.WithTimeout(watchdogCtx, nativeExecTimeout)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, resolveSysBinPath(name), args...)
-		safeexec.Harden(cmd, time.Second)
-		b, err := cmd.CombinedOutput()
-		rc := 0
-		if ctx.Err() == context.DeadlineExceeded {
-			rc = -1
-			err = ctx.Err()
-		} else if ee, ok := err.(*exec.ExitError); ok {
-			rc = ee.ExitCode()
-		} else if err != nil {
-			rc = -1
+		path := resolveSysBinPath(name)
+		if path == "" {
+			return "", -1, os.ErrNotExist
 		}
-		return string(b), rc, err
+		cmd := safeexec.Harden(exec.CommandContext(ctx, path, args...), time.Second)
+		out, rc, err := watchdogCapture(ctx, cmd, wdDumpLimit, true)
+		return string(out), rc, err
 	}
 	// netIfAddrsFn 网卡地址列表(默认真实 Addrs 方法; 测试注入假地址)。
 	netIfAddrsFn = func(ni *net.Interface) ([]net.Addr, error) { return ni.Addrs() }
@@ -93,27 +87,11 @@ var (
 	checkHealthFn  = checkHealth
 )
 
-func resolveSysBinPath(name string) string {
-	if strings.Contains(name, "/") {
-		return name
-	}
-	if p, err := exec.LookPath(name); err == nil && p != "" {
-		return p
-	}
-	for _, dir := range []string{"/system/bin", "/system/xbin", "/vendor/bin"} {
-		cand := dir + "/" + name
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
-			return cand
-		}
-	}
-	return name
-}
-
-// execSysCmd 先按命令名调 execCommandFn; 若启动失败(rc < 0)且为裸命令名(如 iptables / tc),
-// 自动兜底试一次 /system/bin/<name>, 防止 Magisk/KSU 极简 PATH 丢失 /system/bin。
+// Only retry genuine missing tools. Cancellation, permission denial and a
+// lost pipe are not reasons to execute the same probe a second time.
 func execSysCmd(name string, args ...string) (string, int, error) {
 	out, rc, err := execCommandFn(name, args...)
-	if rc < 0 && !strings.Contains(name, "/") {
+	if rc < 0 && (errors.Is(err, os.ErrNotExist) || errors.Is(err, exec.ErrNotFound)) && !strings.Contains(name, "/") {
 		if out2, rc2, err2 := execCommandFn("/system/bin/"+name, args...); rc2 >= 0 {
 			return out2, rc2, err2
 		}
@@ -318,10 +296,12 @@ func iptablesDumpChain(chain string) (string, int) {
 	if isXtablesLockBusy(out, rc) {
 		return out, natHealthBusy
 	}
-	if rc == 1 || rc == 2 || isXtablesChainMissing(out) {
+	if isXtablesChainMissing(out) {
 		return out, natHealthLost
 	}
-	return out, natHealthBusy
+	// A denied or unsupported query can return rc=1/2 too. Do not rebuild
+	// working traffic control merely because a chain cannot be inspected.
+	return out, natHealthUnknown
 }
 
 // connmarkUnsupported 判断内核是否明确缺少 xt_CONNMARK target 支持:

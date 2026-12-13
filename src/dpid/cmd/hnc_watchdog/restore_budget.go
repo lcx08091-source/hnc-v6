@@ -35,23 +35,9 @@ func invokeAction(ctx context.Context, root, driver, name string, args ...string
 	argv := append([]string{driver, "action", name}, args...)
 	cmd := safeexec.Harden(exec.CommandContext(ctx, shellPath(), argv...), 2*time.Second)
 	cmd.Env = append(os.Environ(), "HNC_DIR="+root, "HNC="+root, "HNC_WATCHDOG_GO=1")
-	out, over, err := safeexec.Capture(ctx, cmd, 64<<10, false)
-	rc := 0
-	switch {
-	case ctx.Err() != nil:
-		return actionResult{exitCode: -1, err: fmt.Errorf("action %s: %w", name, ctx.Err())}
-	case over:
-		return actionResult{exitCode: -1, err: fmt.Errorf("action %s output exceeds budget", name)}
-	case errors.Is(err, exec.ErrWaitDelay):
-		// The parent exited but descendants still held the action pipe.
-		// Do not use its stdout to acknowledge the transition.
-		return actionResult{exitCode: -1, err: err}
-	case err != nil:
-		var ee *exec.ExitError
-		if !errors.As(err, &ee) || ee.ExitCode() < 0 {
-			return actionResult{exitCode: -1, err: err}
-		}
-		rc = ee.ExitCode()
+	out, rc, err := watchdogCapture(ctx, cmd, wdControlLimit, false)
+	if rc < 0 {
+		return actionResult{exitCode: -1, err: fmt.Errorf("action %s: %w", name, err)}
 	}
 	return actionResult{exitCode: rc, stdout: strings.TrimSpace(string(out))}
 }

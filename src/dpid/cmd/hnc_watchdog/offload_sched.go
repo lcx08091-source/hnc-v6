@@ -129,7 +129,7 @@ func offloadNeedsCleanup(runPath string) bool {
 			}
 		}
 	}
-	if b, err := os.ReadFile(offloadGuardStatusPath); err == nil {
+	if b, err := readWDFile(offloadGuardStatusPath, wdControlLimit); err == nil {
 		var st struct {
 			OffloadState   string `json:"offload_state"`
 			FallbackActive bool   `json:"fallback_active"`
@@ -164,13 +164,7 @@ func runOffloadPlan() string {
 	cmd := exec.CommandContext(ctx, shellPath(), binDir+"/hnc_offload_guard.sh", "plan")
 	cmd.Env = offloadPlanEnv()
 	safeexec.Harden(cmd, 2*time.Second)
-	out, err := cmd.Output()
-	rc := 0
-	if ee, ok := err.(*exec.ExitError); ok {
-		rc = ee.ExitCode()
-	} else if err != nil {
-		rc = -1
-	}
+	out, rc, err := watchdogCapture(ctx, cmd, wdControlLimit, false)
 	elapsed := nowFn().Sub(start).Seconds() * 1000
 	runStatsFn("offload_guard_plan", rc, err, elapsed, nowFn())
 	line := ""
@@ -382,7 +376,7 @@ func execClsactCheck(iface string) string {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binDir+"/hnc_clsact_ctl", "check", iface, "--hooks")
 	safeexec.Harden(cmd, time.Second)
-	b, err := cmd.Output()
+	b, _, err := watchdogCapture(ctx, cmd, wdControlLimit, false)
 	if err != nil {
 		return ""
 	}
@@ -393,7 +387,7 @@ func execClsactCheck(iface string) string {
 // 否则 ""(不盯)。clsact 闸门(产物在、模式、pref 1 没被上行 mirred 占用、auto 下
 // 兜底状态)只在 shell 的 clsact_wanted 里判一次, 结论体现在这个状态里。
 func clsactTarget() string {
-	b, err := os.ReadFile(offloadGuardStatusPath)
+	b, err := readWDFile(offloadGuardStatusPath, wdControlLimit)
 	if err != nil {
 		return ""
 	}
