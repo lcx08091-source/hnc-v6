@@ -429,7 +429,7 @@ function ingestSignalSample(sig) {
   if (!sig || typeof sig !== 'object' || !sig.available) return _sigClientHist;
   var arRaw = S.autorate || (S.cfg && S.cfg.autorate);
   var ar = (arRaw && arRaw.enabled === true) ? arRaw : {};
-  var rttFb = num(ar.rtt_ms, 0);
+  var rttFb = autorateRttReading(ar).current;
   var isWifi = sig.mode === 'wifi_sta';
   var map = {};
   var i, p, np;
@@ -1010,7 +1010,7 @@ function signalSheetHtml() {
   var hasSinr = _sigHasSinr(sig, isWifi);
   var hasRsrq = _sigHasRsrq(sig, isWifi);
   var sinr = Math.round(num(sig.sinr_db, 0)), rsrq = Math.round(num(sig.rsrq_db, 0));
-  var rtt = num(ar.rtt_ms), dRtt = num(ar.delta_rtt_ms);
+  var reading = autorateRttReading(ar), rtt = reading.current, dRtt = reading.delta;
   var wGen = isWifi && sig.wifi_gen ? String(sig.wifi_gen) : '';
   var dRat = sig.display_rat || (sig.is_5ga ? '5G-A' : (isWifi ? ((wGen || 'Wi-Fi 中继') + (isMlo && String(wGen).indexOf('MLO') < 0 ? ' MLO' : '')) : (sig.rat || '5G')));
   var combo = sig.band_combo || sig.band || '';
@@ -1170,7 +1170,9 @@ function signalSheetHtml() {
           '<div class="row2"><span class="k">近 5 分钟' + (isWifi ? '频段/漫游切换' : '基站切换') + '次数</span><span class="v mono">' + waveRes.handoverCount + ' 次</span></div>' +
           (lteSegs.length ? '<div class="row2"><span class="k">4G 锚点信号 (NSA/LTE)</span><span class="v mono">' + esc(lteSegs.join(' · ')) + '</span></div>' : '') +
           (hasSp ? '<div class="row2"><span class="k">Autorate 射频上限系数</span><span class="v mono">' + Math.round(num(sig.rf_ceiling_factor, 1) * 100) + '%</span></div>' : '') +
-          (rtt > 0 ? '<div class="row2"><span class="k">实测链路延迟 / 排队增量</span><span class="v mono">' + rtt.toFixed(1) + ' ms (Δ ' + dRtt.toFixed(1) + ' ms)</span></div>' : '') +
+          (rtt > 0 ? '<div class="row2"><span class="k">链路延迟 / 平滑增量</span><span class="v mono">' + rtt.toFixed(1) + ' ms' +
+            (dRtt == null ? '' : ' (Δ ' + dRtt.toFixed(1) + ' ms)') + '</span></div>' :
+            reading.last ? '<div class="row2"><span class="k">链路延迟 · 上次读数</span><span class="v mono">' + reading.last.toFixed(1) + ' ms</span></div>' : '') +
         '</div>' +
       '</div>' +
     '</details>' +
@@ -2307,7 +2309,7 @@ document.addEventListener('click', function (e) {
         sheet('<h3>最近 DNS 查询日志</h3><div class="sub">来自 /api/dns/log（最多显示最近 60 条）</div><div class="rows">' + rows + '</div><div class="btns" style="margin-top:12px"><button class="btn sec wide press" data-close>关闭</button></div>', { tall: true });
       }).catch(function (e) { toast('读取 DNS 日志失败：' + errText(e), 'err'); });
       break;
-    case 'logout': confirmSheet('退出登录？', '这台设备需要重新配对才能访问。', '退出').then(function (ok) { if (ok) api.post('/api/logout', {}).catch(function () {}).then(function () { location.href = '/pair'; }); }); break;
+    case 'logout': confirmSheet('退出登录？', '这台设备需要重新配对才能访问。', '退出').then(function (ok) { if (ok) logoutCurrentSession(); }); break;
   }
 });
 document.addEventListener('change', function (e) {
@@ -2615,7 +2617,32 @@ document.addEventListener('visibilitychange', function () {
 var booting = null;
 // 直接使用管理器本机桥接。后端已停止时仍能读取状态和恢复服务。
 var controlBusy = false, controlPaused = false;
-function hncControlBlocked() { return controlBusy || controlPaused; }
+function hncControlBlocked() { return controlBusy || controlPaused || !!S.logoutNotice; }
+function logoutCurrentSession() {
+  if (S.logoutPending) return Promise.resolve(false);
+  S.logoutPending = true;
+  return api.post('/api/logout', {}).then(function (r) {
+    if (!r || r.ok !== true) throw HttpError(r && r.error || '未收到退出确认', 200, r);
+    location.href = '/pair';
+    return true;
+  }).catch(function (e) {
+    var body = e && e.body;
+    if (body && body.error === 'revoke_persist_failed') {
+      // 服务端已清除本机 Cookie。暂停会话轮询，避免并发 401 抢在告警前跳转。
+      S.logoutNotice = true;
+      clearTimeout(pollT); stopSSE(); stopSlowPolls();
+      if (typeof v6OnVisibility === 'function') v6OnVisibility(true);
+      sheet('<h3>当前会话已停用</h3><div class="note warn">' +
+        esc(body.detail || '撤销记录未能保存，重启后会话可能恢复。请在本机检查存储并重试撤销。') +
+        '</div><button type="button" class="btn pri wide press" data-close>前往配对</button>',
+        { kind: 'logout-warning', onClose: function () { location.href = '/pair'; } });
+    } else {
+      S.logoutPending = false;
+      toast('退出未确认，请重试 · ' + errText(e), 'err');
+    }
+    return false;
+  });
+}
 function localControlAvailable() { return KSU && !window.__HNC_MOCK_PREVIEW__; }
 function localControlRequest(action) {
   if (!localControlAvailable() || ['pause', 'resume', 'status'].indexOf(action) < 0) return Promise.reject(new Error('需要本机管理器'));

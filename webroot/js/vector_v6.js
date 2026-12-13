@@ -1459,7 +1459,9 @@ function v6ApplyBlackboxData(r) {
   else if (typeof sumObj.rtt_probe_active === 'boolean') V6.blackbox.rtt_probe_active = sumObj.rtt_probe_active;
   if (r.granularity_ms != null) V6.blackbox.granularity_ms = Math.max(50, Math.round(num(r.granularity_ms, 200)));
   if (r.total_ticks != null) V6.blackbox.total_ticks = Math.max(0, Math.round(num(r.total_ticks, 0)));
-  if (r.latest_jitter_ms != null) V6.blackbox.latest_jitter_ms = Math.max(0, num(r.latest_jitter_ms, 0));
+  V6.blackbox.jitter_sample_ok = r.jitter_sample_ok === true;
+  V6.blackbox.jitter_sampled_at = r.jitter_sampled_at;
+  V6.blackbox.latest_jitter_ms = Number.isFinite(r.latest_jitter_ms) && r.latest_jitter_ms >= 0 ? r.latest_jitter_ms : null;
   if (r.latest_rtt_ms != null) V6.blackbox.latest_rtt_ms = Math.max(0, num(r.latest_rtt_ms, 0));
   if (Array.isArray(r.incidents)) {
     V6.blackbox.incidents = r.incidents.slice(0, 12);
@@ -1912,7 +1914,7 @@ function v6DevicesStripHtml() {
     parts.push('机身偏热已启动降温保护' + (tempTxt ? '（' + tempTxt + '）' : ''));
     dotCls = 'bad';
   } else if (!hsActive) {
-    parts.push('热点待机中 · 本机守护运行中');
+    parts.push('热点待机中');
     dotCls = 'acc';
   } else if (onlineCnt <= 0) {
     parts.push('热点已就绪 · 暂无接入设备');
@@ -2023,41 +2025,49 @@ window.v6DeviceEscortStripHtml = function (d) {
   '</div>';
 };
 
-function v6RenderLatencyCompareHtml() {
-  var rawAr = (typeof S !== 'undefined' && S.autorate) ? S.autorate : null;
-  var ar = (rawAr && rawAr.enabled === true) ? rawAr : {};
-  var ex = V6.express || {};
-  var bb = V6.blackbox || {};
-  var hsActive = v6IsHotspotActive();
-  var onlineCnt = v6OnlineClientCount();
-  var baseRtt = num(ar.base_rtt_ms, 0);
-  var curRtt = num(ar.rtt_ms, 0);
-  var hasRealRtt = hsActive && baseRtt > 0 && curRtt > 0;
-  var jitterMs = bb.rtt_probe_active === false ? 0 : num(bb.latest_jitter_ms, 0);
-  var incCnt = Math.round(num(bb.incident_count, 0));
+function v6BlackboxAction(clear, button) {
+  var request = api.post(V6_API.blackbox, { action: clear ? 'clear' : 'sample_now' }, { timeout: 6000 }).then(function (res) {
+    if (!res || res.ok !== true) throw new Error(res && res.error || '未收到有效操作确认');
+    return api.get(V6_API.blackbox, { limit: 12, incidents_only: '1' }, { timeout: 6000 }).then(function (r) {
+      if (!r || !Array.isArray(r.incidents)) throw new Error('未能读取最新卡顿记录');
+      v6ApplyBlackboxData(r);
+      v6RefreshActiveSubviewDom();
+      if (clear) {
+        if (r.incidents.length) toast('重新读取后仍有卡顿记录，请核对发生时间', 'warn');
+        else toast('卡顿事件列表已清空');
+      } else if (res.idle_skipped) toast('热点待机，本次未采样，保留之前的记录', 'warn');
+      else if (!res.frame || !(res.frame.seq > 0)) toast('尚未取得本次采样结果', 'warn');
+      else if (!(res.frame.rtt_ms > 0) || res.frame.jitter_sample_ok !== true || v6CurrentJitter(V6.blackbox) == null) {
+        toast('已读取流量快照，等待连续的 RTT 样本', 'warn');
+      } else toast('已读取最近的延迟波动样本');
+    });
+  });
+  return busyWhile(button, request).catch(function (e) { toast(errText(e), 'err'); });
+}
 
-  if (!hsActive) {
-    return '<div class="lgd-summary-line" data-mkey="v6-exp-lat"><span style="display:inline-flex;align-items:center;gap:7px"><span class="v6-dot idle"></span><span>当前未开启热点，网速护航队列处于零唤醒待机；开启热点后自动接管转发优先级</span></span></div>';
-  }
-  if (onlineCnt <= 0 && !hasRealRtt) {
-    return '<div class="lgd-summary-line" data-mkey="v6-exp-lat"><span style="display:inline-flex;align-items:center;gap:7px"><span class="v6-dot ' + (ex.enabled ? 'ok' : 'idle') + '"></span><span>热点已开启，等待设备接入后自动守护游戏通话低延迟</span></span></div>';
-  }
-  if (!hasRealRtt && !(jitterMs > 0) && !(incCnt > 0)) {
-    return '<div class="lgd-summary-line" data-mkey="v6-exp-lat"><span style="display:inline-flex;align-items:center;gap:7px"><span class="v6-dot ' + (ex.enabled ? 'ok' : 'idle') + '"></span><span>当前网络通畅，暂无排队拥塞波动' + (ex.enabled ? '（优先护航待命中）' : '（开启后遇拥塞自动插队保护）') + '</span></span></div>';
-  }
-  if (hasRealRtt) {
-    var delta = Math.max(0, Math.round(curRtt - baseRtt));
-    var congested = delta >= 25;
-    var badgeCls = congested ? 'b-warn' : 'b-ok';
-    var badgeTxt = congested ? ('排队增量 +' + delta + 'ms') : (ex.enabled ? '延迟平稳' : '当前平稳');
-    return '<div class="v6-lat-cmp" data-mkey="v6-exp-lat">' +
-      '<div class="v6-lat-top">' +
-        '<div><b>实时延迟与拥塞观测</b><small>实测基线 ' + Math.round(baseRtt) + 'ms · 当前 ' + Math.round(curRtt) + 'ms' + (jitterMs > 0 ? (' · 抖动 ' + jitterMs.toFixed(1) + 'ms') : '') + '</small></div>' +
-        '<span class="badge ' + badgeCls + '">' + badgeTxt + '</span>' +
-      '</div>' +
-    '</div>';
-  }
-  return '<div class="lgd-summary-line" data-mkey="v6-exp-lat"><span style="display:inline-flex;align-items:center;gap:7px"><span class="v6-dot ' + (incCnt > 0 ? 'warn' : 'ok') + '"></span><span>' + (incCnt > 0 ? ('近期已捕捉 ' + incCnt + ' 次短暂延迟波动' + (jitterMs > 0 ? (' · 最新抖动 ' + jitterMs.toFixed(1) + 'ms') : '')) : ('最新采样抖动 ' + jitterMs.toFixed(1) + 'ms · 当前网络整体平稳')) + '</span></span></div>';
+function v6CurrentJitter(bb) {
+  if (!bb || bb.rtt_probe_active !== true || bb.jitter_sample_ok !== true ||
+      !freshNetworkSample(bb.jitter_sampled_at) || !Number.isFinite(bb.latest_jitter_ms) || bb.latest_jitter_ms < 0) return null;
+  return bb.latest_jitter_ms;
+}
+
+function v6RenderLatencyCompareHtml() {
+  var rtt = autorateRttReading(S.autorate);
+  var jitter = v6CurrentJitter(V6.blackbox);
+  var text, badge = '', cls = 'b-gray';
+  if (!v6IsHotspotActive()) text = '热点未开启，等待新的延迟样本';
+  else if (rtt.current) {
+    text = '上游 RTT ' + rtt.current + ' ms' + (rtt.base ? ' · 基线 ' + rtt.base + ' ms' : '');
+    if (rtt.delta != null) {
+      cls = rtt.delta >= num(S.autorate.rtt_delta_ms, 25) ? 'b-warn' : 'b-ok';
+      badge = '平滑增量 +' + rtt.delta + ' ms';
+    }
+  } else if (rtt.last) text = '上次读数 ' + rtt.last + ' ms · 等待新样本';
+  else text = '尚无有效 RTT 样本，暂不能判断网络是否拥塞';
+  if (jitter != null && v6IsHotspotActive()) text += ' · 抖动 ' + jitter.toFixed(1) + ' ms';
+  return '<div class="v6-lat-cmp" data-mkey="v6-exp-lat"><div class="v6-lat-top">' +
+    '<div><b>延迟与拥塞观测</b><small>' + escapeHtml(text) + '</small></div>' +
+    (badge ? '<span class="badge ' + cls + '">' + escapeHtml(badge) + '</span>' : '') + '</div></div>';
 }
 
 function v6HeroHeadlineInfo() {
@@ -2090,7 +2100,7 @@ function v6HeroHeadlineInfo() {
     return {
       dot: 'ok',
       title: '热点待机中 · 本机守护运行中',
-      sub: '热点关闭时护航队列零额外耗电；本机应用联网、防火墙与明文安检正常值守'
+      sub: '可在本机守护中查看应用联网、防火墙和明文安检状态'
     };
   }
   if (onlineCnt <= 0) {
@@ -2119,7 +2129,7 @@ function v6HeroHeadlineInfo() {
   if (unreadLg > 0) {
     return { dot: 'warn', title: '热点守护 ' + onlineCnt + ' 台设备 · 新发现 ' + unreadLg + ' 次明文外发', sub: '可在下方「隐私安检」查看具体应用域名并一键拦截' };
   }
-  return { dot: 'ok', title: '热点网络通畅 · 正在守护 ' + onlineCnt + ' 台设备', sub: '有人打游戏、开视频会议或遇到大更新时将自动介入保护网速' };
+  return { dot: 'ok', title: '热点已连接 ' + onlineCnt + ' 台设备', sub: '可查看已启用的护航策略与延迟样本' };
 }
 
 // HNC-05: 四舱壁健康判定 —— 首页与详情共用同一份判定。
@@ -4546,19 +4556,18 @@ function v6RenderBlackboxCardHtml() {
       '</div>' +
       (canLocate ? '<button type="button" class="v6-mini-btn press" data-jump-mac="' + escapeHtml(inc.culprit_mac) + '">定位设备</button>' : '') +
     '</div>';
-  }).join('') + '</div>') : '<div class="lgd-summary-line"><span style="display:inline-flex;align-items:center;gap:7px"><span class="v6-dot ok"></span><span>近期网络平稳，未捕捉到明显跳 Ping 卡顿事件</span></span></div>';
+  }).join('') + '</div>') : '<div class="lgd-summary-line"><span style="display:inline-flex;align-items:center;gap:7px"><span class="v6-dot ok"></span><span>当前列表没有卡顿记录，采样不足时也可能为空</span></span></div>';
 
   var ifacesTxt = mi.shape_targets && mi.shape_targets.length ? mi.shape_targets.join(' + ') : (mi.primary_downstream || '自动跟随热点接口');
-  var rttProbeOff = bb.rtt_probe_active === false ||
-    (bb.rtt_probe_active == null && !(num(bb.latest_jitter_ms) > 0) && !(num(bb.latest_rtt_ms) > 0) && !(typeof S !== 'undefined' && S.autorate && S.autorate.enabled === true && num(S.autorate.rtt_ms) > 0));
-  var rttKpiHtml = rttProbeOff
-    ? '<div class="v6-kpi"><span>上游 RTT</span><b style="font-size:13px;color:var(--text-3);font-weight:650">未开启延迟探测</b></div>'
-    : '<div class="v6-kpi ' + (bb.latest_jitter_ms > 25 ? 'is-warn' : 'is-ok') + '"><span>当前延迟波动</span><b>' + num(bb.latest_jitter_ms).toFixed(1) + '<small>ms</small></b></div>';
+  var jitter = v6CurrentJitter(bb);
+  var rttKpiHtml = jitter == null
+    ? '<div class="v6-kpi"><span>上游抖动</span><b style="font-size:13px;color:var(--text-3);font-weight:650">等待连续样本</b></div>'
+    : '<div class="v6-kpi ' + (jitter > 25 ? 'is-warn' : 'is-ok') + '"><span>当前延迟波动</span><b>' + jitter.toFixed(1) + '<small>ms</small></b></div>';
 
   return '<div class="sgrp scard glass open" id="v6-card-blackbox">' +
     '<div class="sgrp-h scard-h scard-head">' +
       gi('purple', 'heart') +
-      '<span class="tx"><b>卡顿抓拍与多网状态</b><small>每 0.2 秒监测延迟抖动，精准区分设备抢网、上行占满、基站抖动与高温降速</small></span>' +
+      '<span class="tx"><b>卡顿抓拍与多网状态</b><small>根据流量、延迟和温度样本分析可能原因</small></span>' +
       '<div style="display:inline-flex;gap:6px;flex-wrap:wrap">' +
         '<button type="button" class="v6-mini-btn press" data-v6-act="bb-sample">检测</button>' +
         (hasInc ? '<button type="button" class="v6-mini-btn dan press" data-v6-act="bb-clear">清空</button>' : '') +
@@ -4567,7 +4576,7 @@ function v6RenderBlackboxCardHtml() {
     '<div class="v6-scard-body">' +
       '<div class="v6-kpi-row">' +
         rttKpiHtml +
-        '<div class="v6-kpi ' + (bb.incident_count > 0 ? 'is-warn' : '') + '"><span>抓拍卡顿事件</span><b>' + num(bb.incident_count) + '<small>次</small></b></div>' +
+        '<div class="v6-kpi ' + (hasInc ? 'is-warn' : '') + '"><span>列表内卡顿事件</span><b>' + (bb.incidents || []).length + '<small>次</small></b></div>' +
         '<div class="v6-kpi is-acc"><span>三档网速配比</span><b>' + sb.tier1_pct + '/' + sb.tier2_pct + '/' + sb.tier3_pct + '</b></div>' +
       '</div>' +
       latestVerdictBoxHtml +
@@ -6572,22 +6581,8 @@ function v6BindEvents() {
         }, actEl, '温控触发温度已保存：' + t1 + '°C / ' + t2 + '°C');
         break;
       case 'bb-sample':
-        busyWhile(actEl, api.post(V6_API.blackbox, { action: 'sample_now' }, { timeout: 6000 })).then(function () {
-          return api.get(V6_API.blackbox, { limit: 12, incidents_only: '1' }, { timeout: 6000 });
-        }).then(function (r) {
-          v6ApplyBlackboxData(r);
-          v6RefreshActiveSubviewDom();
-          toast('已完成网络延迟波动即时检测');
-        }).catch(function (e) { toast(errText(e), 'err'); });
-        break;
       case 'bb-clear':
-        if (api && typeof api.bumpWriteGen === 'function') api.bumpWriteGen();
-        busyWhile(actEl, api.post(V6_API.blackbox, { action: 'clear' }, { timeout: 6000 })).then(function () {
-          V6.blackbox.incidents = [];
-          V6.blackbox.incident_count = 0;
-          v6RefreshActiveSubviewDom();
-          toast('已清空卡顿事件记录');
-        }).catch(function (e) { toast(errText(e), 'err'); });
+        v6BlackboxAction(act === 'bb-clear', actEl);
         break;
       case 'subtrees-sync':
         if (api && typeof api.bumpWriteGen === 'function') api.bumpWriteGen();
