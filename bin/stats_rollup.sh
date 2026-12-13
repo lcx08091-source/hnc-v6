@@ -9,7 +9,7 @@
 # 输出: data/stats_daily.jsonl    (每日 delta,每 MAC 一条)
 #
 # 算法:
-# 1. 从 raw 里筛出 target_date 的所有行,按 MAC 分组,时间排序
+# 1. 按小写 MAC 和时间排序，同秒同值去重，同秒冲突丢弃该点并断开基线。
 # 2. 对每个 MAC: 当天 delta = max(0, cur - prev) 的累加
 #    其中 prev:
 #      - 第一个采样点: 有跨日基线就计算差值，无基线时仅记为起点
@@ -28,11 +28,23 @@ _stats_file() {
     [ -f "$path" ] && [ -r "$path" ] || return 1
     info=$(stat -c '%h:%s' "$path") || return 1
     [ "${info%%:*}" = 1 ] || return 1
-    [ -z "${2:-}" ] || [ "${info#*:}" -le "$2" ]
+    [ -n "${2:-}" ] || return 0
+    info=${info#*:}
+    [ "${#info}" -le "${#2}" ] && [ "$info" -le "$2" ]
+}
+
+# 与 HTTP 读取端的大小预算一致。超过上限时保留原件，避免继续写出不可读的数据。
+_stats_history_ok() {
+    _stats_file "$RAW_FILE" "$_stats_raw_limit" &&
+        _stats_file "$HNC_DIR/data/stats_daily.jsonl" "$_stats_daily_limit" && return 0
+    log "ERROR: 请备份并检查 data 下的 stats_raw.jsonl（32 MiB）和 stats_daily.jsonl（16 MiB），修复后自动重试"
+    return 1
 }
 
 _stats_prepare() {
     local path
+    _stats_raw_limit=33554432
+    _stats_daily_limit=16777216
     # 与 stats_all 一致，最多接收 20 位十进制字节数并按 int64 饱和。
     # 两数各不超过 15 位时加减仍可用 double 精确表示。减法回卷返回 -1。
     _stats_counts='
@@ -227,36 +239,6 @@ _stats_devices() {
     }' "$2"
 }
 
-if [ "${_stats_load_only:-}" = "$$" ]; then return 0; fi
-_sr_dir=
-_sr_fd=0
-
-HNC_DIR=${HNC_DIR:-/data/local/hnc}
-
-_he_loaded=0
-for _he in "${MODDIR:-}/bin/hnc_env.sh" "$HNC_DIR/bin/hnc_env.sh" "${0%/*}/hnc_env.sh"; do
-    case "$_he" in /bin/hnc_env.sh) continue ;; esac
-    if [ -f "$_he" ]; then . "$_he"; _he_loaded=1; break; fi
-done
-if [ "$_he_loaded" = "0" ] && [ -z "${HNC_SKIP_PATH_HARDENING:-}" ] && [ -z "${HNC_TEST_MODE:-}" ]; then
-    export PATH="/system/bin:/system/xbin:/vendor/bin:/apex/com.android.runtime/bin:${PATH:-}:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:/data/local/hnc/bin"
-fi
-unset _he _he_loaded
-
-RAW_FILE="$HNC_DIR/data/stats_raw.jsonl"
-DAILY_FILE="$HNC_DIR/data/stats_daily.jsonl"
-DEVICES_FILE="$HNC_DIR/data/devices.json"
-NAMES_FILE="$HNC_DIR/data/device_names.json"
-LOG="$HNC_DIR/logs/stats.log"
-
-RAW_RETAIN_HOURS=${RAW_RETAIN_HOURS:-48}    # raw 保留窗口
-DAILY_RETAIN_DAYS=${DAILY_RETAIN_DAYS:-90}  # daily 保留窗口
-
-log() {
-    [ -d "$HNC_DIR/logs" ] && [ ! -L "$HNC_DIR/logs" ] && _stats_file "$LOG" || return 0
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [ROLLUP] $*" >> "$LOG" 2>/dev/null || true
-}
-
 # 纯 POSIX awk 儒略日/格里高利历 <-> Unix 纪元秒换算(兼容 Android 15/16 one-true-awk)
 _tz_offset_str() {
     date +%z 2>/dev/null || echo "+0000"
@@ -304,15 +286,34 @@ ymd_to_start_epoch_posix() {
     }'
 }
 
-uint_gt() {
-    _ug_a="${1:-0}"; _ug_b="${2:-0}"
-    case "$_ug_a" in ''|*[!0-9]*) _ug_a=0 ;; esac
-    case "$_ug_b" in ''|*[!0-9]*) _ug_b=0 ;; esac
-    while [ "${_ug_a#0}" != "$_ug_a" ]; do _ug_a=${_ug_a#0}; done; [ -n "$_ug_a" ] || _ug_a=0
-    while [ "${_ug_b#0}" != "$_ug_b" ]; do _ug_b=${_ug_b#0}; done; [ -n "$_ug_b" ] || _ug_b=0
-    [ "${#_ug_a}" -gt "${#_ug_b}" ] && return 0
-    [ "${#_ug_a}" -lt "${#_ug_b}" ] && return 1
-    awk 'BEGIN { exit !(ARGV[1] > ARGV[2]) }' "$_ug_a" "$_ug_b"
+if [ "${_stats_load_only:-}" = "$$" ]; then return 0; fi
+_sr_dir=
+_sr_fd=0
+
+HNC_DIR=${HNC_DIR:-/data/local/hnc}
+
+_he_loaded=0
+for _he in "${MODDIR:-}/bin/hnc_env.sh" "$HNC_DIR/bin/hnc_env.sh" "${0%/*}/hnc_env.sh"; do
+    case "$_he" in /bin/hnc_env.sh) continue ;; esac
+    if [ -f "$_he" ]; then . "$_he"; _he_loaded=1; break; fi
+done
+if [ "$_he_loaded" = "0" ] && [ -z "${HNC_SKIP_PATH_HARDENING:-}" ] && [ -z "${HNC_TEST_MODE:-}" ]; then
+    export PATH="/system/bin:/system/xbin:/vendor/bin:/apex/com.android.runtime/bin:${PATH:-}:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:/data/local/hnc/bin"
+fi
+unset _he _he_loaded
+
+RAW_FILE="$HNC_DIR/data/stats_raw.jsonl"
+DAILY_FILE="$HNC_DIR/data/stats_daily.jsonl"
+DEVICES_FILE="$HNC_DIR/data/devices.json"
+NAMES_FILE="$HNC_DIR/data/device_names.json"
+LOG="$HNC_DIR/logs/stats.log"
+
+RAW_RETAIN_HOURS=${RAW_RETAIN_HOURS:-48}    # raw 保留窗口
+DAILY_RETAIN_DAYS=${DAILY_RETAIN_DAYS:-90}  # daily 保留窗口
+
+log() {
+    [ -d "$HNC_DIR/logs" ] && [ ! -L "$HNC_DIR/logs" ] && _stats_file "$LOG" || return 0
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [ROLLUP] $*" >> "$LOG" 2>/dev/null || true
 }
 
 _stats_prepare && _stats_file "$DAILY_FILE" && _stats_file "$NAMES_FILE" 4194304 || exit 1
@@ -349,7 +350,7 @@ fi
 WORK=""
 _rollup_cleanup() {
     if [ -n "$WORK" ] && [ -d "$WORK" ] && [ ! -L "$WORK" ]; then
-        rm -f "$WORK/names" "$WORK/agg" "$WORK/raw" "$WORK/daily"
+        rm -f "$WORK/names" "$WORK/agg" "$WORK/raw" "$WORK/daily" "$WORK/count" "$WORK/points" "$WORK/ordered"
         rmdir "$WORK"
     fi
     _stats_unlock
@@ -360,17 +361,12 @@ trap 'exit 143' TERM HUP
 
 # 从第一次读取 raw 起覆盖两个发布动作，防止并发日归档互相覆盖。
 _stats_lock || exit 11
-_stats_file "$RAW_FILE" && _stats_file "$DAILY_FILE" || exit 1
+_stats_history_ok || exit 1
 if [ ! -f "$RAW_FILE" ]; then
     log "raw file missing, skipping stats rollup (logs backup will still run)"
 else
 WORK=$(mktemp -d "$HNC_DIR/data/.stats.XXXXXX") || exit 1
 log "rollup for $TARGET_DATE"
-_raw_bytes=$(wc -c < "$RAW_FILE" 2>/dev/null | tr -dc '0-9')
-if uint_gt "${_raw_bytes:-0}" "2147483647"; then
-    log "WARN: $RAW_FILE exceeds 2.14GB (${_raw_bytes} bytes), processing with 64-bit float awk"
-fi
-
 # ═══════════════════════════════════════════════════════════════
 # 1. 先构建 MAC → name 映射(给输出的 daily 行加可读名, 识别 \" 与 \\ 转义)
 # ═══════════════════════════════════════════════════════════════
@@ -400,12 +396,60 @@ if [ -z "$DATE_START" ] || [ "$DATE_START" = "0" ]; then
     exit 1
 fi
 
+# 原始样本不一定按时序追加。把有效行转成按小写 MAC、定宽时间戳
+# 排序的记录。两份临时文件都在 data 下，打开后立即解除路径引用，
+# 即使被看门狗强制终止，最后一个进程退出时也会释放空间。
 AGG_TMP="$WORK/agg"
-awk -v ds="$DATE_START" -v de="$DATE_END" -v target="$TARGET_DATE" \
-    -v namesfile="$MAC_NAMES_TMP" "$_stats_counts"'
+exec 4>"$WORK/points" 5<"$WORK/points" 6>"$WORK/ordered" 7<"$WORK/ordered"
+rm -f "$WORK/points" "$WORK/ordered" || exit 1
+LC_ALL=C awk -v de="$DATE_END" -v report="$WORK/count" "$_stats_counts"'
+function unpack(    s) {
+    if ($0 !~ /^[[:space:]]*[{].*[}][[:space:]]*$/) return 0
+    if (!match($0, /"ts"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*[,}]/)) return 0
+    s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", s)
+    ts = s + 0
+    if (ts <= 0) return 0
+    if (ts > de) return 1
+
+    if (!match($0, /"mac"[[:space:]]*:[[:space:]]*"[^"]*"/)) return 0
+    s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*"/, "", s); sub(/"$/, "", s)
+    mac = tolower(s)
+    if (mac !~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) return 0
+    clipped = 0
+
+    if (!match($0, /"rx"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*[,}]/)) return 0
+    s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", s)
+    sub(/[[:space:]]*[,}]$/, "", s)
+    rx = count_text(s)
+
+    if (!match($0, /"tx"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*[,}]/)) return 0
+    s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", s)
+    sub(/[[:space:]]*[,}]$/, "", s)
+    tx = count_text(s)
+    printf "%s %19.0f %s %s %d\n", mac, ts, rx, tx, clipped
+    rows++
+    return 1
+}
+length($0) >= 65536 { exit 1 }
+!/^[[:space:]]*$/ {
+    if (!unpack()) bad=1
+    else valid=1
+}
+END {
+    if (bad && !valid) exit 1
+    printf "%d %d\n", rows, bad > report
+}' "$RAW_FILE" >&4 || { log "ERROR: 检查 stats_raw.jsonl 的可读性、行格式和 64 KiB 行上限，原件已保留"; exit 1; }
+exec 4>&-
+read -r expected damaged < "$WORK/count" || exit 1
+TMPDIR="$WORK" LC_ALL=C sort <&5 >&6 || { log "ERROR: 统计样本排序失败，请检查 sort 和 data 可用空间"; exit 1; }
+exec 5<&- 6>&-
+
+# 整个归档只保留当前设备的上一点和同秒待确认点。冲突秒不能
+# 参与相邻任一段求差，午夜前也只能用最后一秒的无冲突基线。
+LC_ALL=C awk -v ds="$DATE_START" -v target="$TARGET_DATE" -v expected="$expected" \
+    -v damaged="$damaged" -v namesfile="$MAC_NAMES_TMP" "$_stats_counts"'
 BEGIN {
     ds = ds + 0
-    de = de + 0
     while ((r = getline line < namesfile) > 0) {
         t = index(line, "\t")
         if (t > 1) names[substr(line, 1, t - 1)] = substr(line, t + 1)
@@ -413,7 +457,6 @@ BEGIN {
     close(namesfile)
     if (r < 0) exit 1
 }
-# BusyBox awk 和其他 awk 对 gsub 的反斜杠替换规则不同。
 function json_name(value,    i,c,out) {
     out = ""
     for (i = 1; i <= length(value); i++) {
@@ -423,70 +466,64 @@ function json_name(value,    i,c,out) {
     }
     return out
 }
-{
-    if ($0 !~ /^[[:space:]]*[{].*[}][[:space:]]*$/) next
-    if (!match($0, /"ts"[[:space:]]*:[[:space:]]*[0-9]+/)) next
-    s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", s)
-    ts = s + 0
-    if (ts > de) next
-
-    if (!match($0, /"mac"[[:space:]]*:[[:space:]]*"[^"]*"/)) next
-    s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*"/, "", s); sub(/"$/, "", s)
-    mac = s
-    clipped = 0
-
-    if (!match($0, /"rx"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*[,}]/)) next
-    s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", s)
-    sub(/[[:space:]]*[,}]$/, "", s)
-    rx_cur = count_text(s)
-
-    if (!match($0, /"tx"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*[,}]/)) next
-    s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", s)
-    sub(/[[:space:]]*[,}]$/, "", s)
-    tx_cur = count_text(s)
-
+function point(    dx,dy) {
     if (ts < ds) {
-        if (!(mac in pre_ts) || ts >= pre_ts[mac]) {
-            pre_ts[mac] = ts
-            pre_rx[mac] = rx_cur
-            pre_tx[mac] = tx_cur
-            pre_clipped[mac] = clipped
+        partial = conflict || clipped
+    } else {
+        seen = 1
+        if (conflict) partial = 1
+        else if (have_prev) {
+            dx = count_calc(rx, prev_rx, -1)
+            dy = count_calc(tx, prev_tx, -1)
+            if (dx=="-1" || dy=="-1") {
+                partial=1
+                if (dx=="-1") dx="0"
+                if (dy=="-1") dy="0"
+            } else sampled=1
+            if (dx!="0" || dy!="0") sampled=1
+            sum_rx = count_calc(sum_rx, dx, 1)
+            sum_tx = count_calc(sum_tx, dy, 1)
         }
+        if (clipped) partial=1
+    }
+    have_prev = !conflict
+    prev_rx = rx
+    prev_tx = tx
+}
+function publish(    name,flags) {
+    if (!seen) return
+    name = (mac in names) ? json_name(names[mac]) : ""
+    flags = sampled ? "" : ",\"sampled\":false"
+    if (partial || damaged) flags = flags ",\"partial\":true"
+    printf "{\"date\":\"%s\",\"mac\":\"%s\",\"rx\":%s,\"tx\":%s,\"name\":\"%s\"%s}\n", \
+        target, mac, sum_rx, sum_tx, name, flags
+}
+{
+    if (NF!=5 || $1<mac || ($1==mac && $2+0<ts)) exit 1
+    if ($1==mac && $2+0==ts) {
+        # 加前缀强制精确字符串比较，避免 2^53 以上的相邻值被视作同一计数。
+        if (("x" $3)!=("x" rx) || ("x" $4)!=("x" tx)) conflict=1
+        if ($5) clipped=1
         next
     }
-
-    if (!(mac in last_rx) && (mac in pre_rx)) {
-        last_rx[mac] = pre_rx[mac]
-        last_tx[mac] = pre_tx[mac]
-        if (pre_clipped[mac]) partial[mac] = 1
+    if (NR>1) point()
+    if ($1!=mac) {
+        publish()
+        mac=$1
+        seen=have_prev=sampled=partial=0
+        sum_rx=sum_tx="0"
     }
-
-    if (mac in last_rx) {
-        d_rx = count_calc(rx_cur, last_rx[mac], -1)
-        d_tx = count_calc(tx_cur, last_tx[mac], -1)
-        if (d_rx=="-1" || d_tx=="-1") {
-            partial[mac] = 1
-            if (d_rx=="-1") d_rx="0"
-            if (d_tx=="-1") d_tx="0"
-        } else sampled[mac]=1
-        if (d_rx!="0" || d_tx!="0") sampled[mac]=1
-        sum_rx[mac] = count_calc(sum_rx[mac], d_rx, 1)
-        sum_tx[mac] = count_calc(sum_tx[mac], d_tx, 1)
-    }
-    if (clipped) partial[mac]=1
-    last_rx[mac] = rx_cur
-    last_tx[mac] = tx_cur
-    seen[mac] = 1
+    ts=$2+0
+    rx=$3
+    tx=$4
+    clipped=$5+0
+    conflict=0
 }
 END {
-    for (mac in seen) {
-        name = (mac in names) ? json_name(names[mac]) : ""
-        flags = sampled[mac] ? "" : ",\"sampled\":false"
-        if (partial[mac]) flags = flags ",\"partial\":true"
-        printf "{\"date\":\"%s\",\"mac\":\"%s\",\"rx\":%s,\"tx\":%s,\"name\":\"%s\"%s}\n", \
-            target, mac, (mac in sum_rx ? sum_rx[mac] : "0"), (mac in sum_tx ? sum_tx[mac] : "0"), name, flags
-    }
-}' "$RAW_FILE" > "$AGG_TMP" || { log "ERROR: rollup read or aggregation failed"; exit 1; }
+    if (NR!=expected) exit 1
+    if (NR>0) { point(); publish() }
+}' <&7 > "$AGG_TMP" || { log "ERROR: 统计排序不完整或聚合失败，原件已保留"; exit 1; }
+exec 7<&-
 
 agg_count=$(wc -l < "$AGG_TMP" 2>/dev/null | tr -d ' ')
 log "aggregated $agg_count device-days for $TARGET_DATE"
@@ -501,6 +538,7 @@ awk -v cutoff="$CUTOFF" '
         s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", s)
         if ((s + 0) >= cutoff + 0) print
     }' "$RAW_FILE" > "$WORK/raw" || exit 1
+_stats_file "$WORK/raw" "$_stats_raw_limit" || exit 1
 
 if [ -f "$DAILY_FILE" ] || [ -s "$AGG_TMP" ]; then
     DAILY_CUTOFF_TS=$(awk -v now="$NOW_TS" -v d="$DAILY_RETAIN_DAYS" 'BEGIN { printf "%.0f\n", now - d * 86400 }') || exit 1
@@ -511,12 +549,16 @@ if [ -f "$DAILY_FILE" ] || [ -s "$AGG_TMP" ]; then
     [ ! -f "$DAILY_FILE" ] || set -- "$DAILY_FILE" "$AGG_TMP"
     replace=""
     [ ! -s "$AGG_TMP" ] || replace=$TARGET_DATE
-    awk -v cutoff="$CUTOFF_DATE" -v target="$replace" -v fresh="$AGG_TMP" '
+    LC_ALL=C awk -v cutoff="$CUTOFF_DATE" -v target="$replace" -v fresh="$AGG_TMP" '
+        length($0) >= 65536 { exit 1 }
         match($0, /"date"[[:space:]]*:[[:space:]]*"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]"/) {
             s = substr($0, RSTART, RLENGTH)
             sub(/.*:[[:space:]]*"/, "", s); sub(/"$/, "", s)
             if (s >= cutoff && (s != target || FILENAME == fresh)) print
-        }' "$@" > "$WORK/daily" || exit 1
+        }' "$@" > "$WORK/daily" && _stats_file "$WORK/daily" "$_stats_daily_limit" || {
+        log "ERROR: 请检查 stats_daily.jsonl 的 16 MiB 文件上限、64 KiB 行上限和 data 可用空间，原件已保留"
+        exit 1
+    }
     # 先发布 daily。若替换 raw 失败，原始计数仍在，下一轮可以按日期幂等重算。
     _stats_owned && _stats_file "$DAILY_FILE" && mv -f "$WORK/daily" "$DAILY_FILE" || exit 1
 fi
