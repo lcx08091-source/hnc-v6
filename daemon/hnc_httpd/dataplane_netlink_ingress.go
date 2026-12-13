@@ -41,15 +41,16 @@ func (a tcFilterAttrs) u32(attr uint16) uint32 {
 
 // 独立于 tc 的文本显示。协议、优先级和 police 参数也用于切换上行路径及清除时的归属核验。
 type tcIngressFilter struct {
-	priority, protocol uint16
-	handle, markMask   uint32
-	kind               string
-	redirect           int
-	hncBPF             bool
-	police, drop       bool
-	rate               uint64 // 字节/秒
-	source             string
-	hash, matchAny     bool
+	priority, protocol        uint16
+	handle, markMask, classID uint32
+	kind                      string
+	redirect                  int
+	hncBPF                    bool
+	police, drop              bool
+	rate                      uint64 // 字节/秒
+	source, destination       string
+	hasActions                bool
+	hash, matchAny            bool
 }
 
 func (f *tcIngressFilter) parsePolice(data []byte) bool {
@@ -108,7 +109,11 @@ func (f *tcIngressFilter) parseActions(data []byte) bool {
 
 // 仅承认在源地址固定偏移上的完整 /32 或 /128 条件。其它 u32 选择器不作为本设备依据。
 func ingressSource(sel []byte, proto uint16) string {
-	if len(sel) < rtnlU32SelHdrSize {
+	return u32ExactAddress(sel, proto, true)
+}
+
+func u32ExactAddress(sel []byte, proto uint16, source bool) string {
+	if len(sel) < rtnlU32SelHdrSize || sel[0] != rtnlTcU32Terminal {
 		return ""
 	}
 	n, offset := 1, rtnlIPv4SrcOff
@@ -116,6 +121,9 @@ func ingressSource(sel []byte, proto uint16) string {
 		n, offset = 4, 8
 	} else if proto != rtnlEthPIP {
 		return ""
+	}
+	if !source {
+		offset += 4 * n
 	}
 	if int(sel[2]) != n || len(sel) < rtnlU32SelHdrSize+n*rtnlU32KeySize {
 		return ""
@@ -156,9 +164,15 @@ func (f *tcIngressFilter) parseOptions(data []byte) bool {
 		f.hash = a.u32(4) > 0 && a[rtnlTcaU32Sel] == nil
 		sel := a[rtnlTcaU32Sel]
 		f.matchAny = len(sel) >= rtnlU32SelHdrSize+rtnlU32KeySize && sel[2] == 1 && sel[0]&rtnlTcU32Terminal != 0 && binary.LittleEndian.Uint32(sel[rtnlU32SelHdrSize:]) == 0
-		f.source = ingressSource(a[rtnlTcaU32Sel], f.protocol)
+		f.source = ingressSource(sel, f.protocol)
+		f.destination = u32ExactAddress(sel, f.protocol, false)
+		f.classID = a.u32(rtnlTcaU32ClassID)
+		f.hasActions = a[act] != nil || a[police] != nil || a[3] != nil // 链接至其他 hash 表也不是设备的简单地址分类。
+
 	case "fw":
 		f.markMask = a.u32(rtnlTcaFwMask)
+		f.classID = a.u32(rtnlTcaFwClassID)
+		f.hasActions = a[act] != nil || a[police] != nil || a[3] != nil
 	case "bpf":
 		// TCA_BPF_NAME 与 TCA_BPF_FLAGS。对应 hnc_clsact_ctl 安装的入口程序。
 		f.hncBPF = rtnlCString(a[7]) == "hnc_clsact" && a.u32(8)&1 != 0
@@ -191,6 +205,10 @@ func (f tcIngressFilter) summary(ifb int) string {
 }
 
 func parseIngressFilterChunk(b []byte, seq uint32, ifidx int, filters *[]tcIngressFilter) (bool, error) {
+	return parseTCFilterChunk(b, seq, ifidx, rtnlTcHIngress, filters)
+}
+
+func parseTCFilterChunk(b []byte, seq uint32, ifidx int, wantParent uint32, filters *[]tcIngressFilter) (bool, error) {
 	for len(b) > 0 {
 		if len(b) < rtnlMsgHdrLen {
 			return false, errors.New("tc filter: truncated header")
@@ -218,7 +236,11 @@ func parseIngressFilterChunk(b []byte, seq uint32, ifidx int, filters *[]tcIngre
 			continue
 		}
 		parent := binary.LittleEndian.Uint32(msg[28:])
-		if parent != 0xfffffff2 && parent != 0xffff0000 && parent != rtnlTcHIngress {
+		if wantParent == rtnlTcHIngress {
+			if parent != 0xfffffff2 && parent != 0xffff0000 && parent != rtnlTcHIngress {
+				continue
+			}
+		} else if parent != wantParent {
 			continue
 		}
 		info := binary.LittleEndian.Uint32(msg[32:])
@@ -270,6 +292,10 @@ func nlReadIngressFilters(ifidx int) ([]tcIngressFilter, error) {
 	if parent == 0 {
 		return nil, nil
 	}
+	return nlReadTCFilters(fd, ifidx, parent)
+}
+
+func nlReadTCFilters(fd, ifidx int, parent uint32) ([]tcIngressFilter, error) {
 	seq := rtnlNextSeq()
 	req := rtnlBuildTCMsg(rtnlGetTFilter, rtnlFRequest|rtnlFDump, seq, ifidx, 0, parent, 0, nil)
 	if err := rtnlSendtoRetry(fd, req); err != nil {
@@ -288,7 +314,11 @@ func nlReadIngressFilters(ifidx int) ([]tcIngressFilter, error) {
 		if n <= 0 {
 			break
 		}
-		done, err := parseIngressFilterChunk(buf[:n], seq, ifidx, &filters)
+		wantParent := parent
+		if parent == 0xfffffff2 || parent == 0xffff0000 {
+			wantParent = rtnlTcHIngress
+		}
+		done, err := parseTCFilterChunk(buf[:n], seq, ifidx, wantParent, &filters)
 		if err != nil {
 			return nil, err
 		}
