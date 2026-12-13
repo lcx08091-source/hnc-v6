@@ -955,13 +955,7 @@ func main() {
 
 	var explicitSelfCapture atomic.Bool
 	hasExplicitSelfCaptureFlag := func() bool {
-		if _, err := os.Stat(selfAttribFlag); err == nil {
-			return true
-		}
-		if _, err := os.Stat(selfAttribAltFlag); err == nil {
-			return true
-		}
-		return false
+		return output.ControlFlagEnabled(selfAttribFlag) || output.ControlFlagEnabled(selfAttribAltFlag)
 	}
 	explicitSelfCapture.Store(hasExplicitSelfCaptureFlag())
 
@@ -979,16 +973,14 @@ func main() {
 		curated, overridden, dexPath, appLabelsOverride)
 	var selfCaptureOn atomic.Bool
 	byteSwitch := make(chan struct{}, 1)
+	selfStatusCh := make(chan struct{}, 1)
+	var selfWorkers sync.WaitGroup
+	selfWorkers.Add(2)
 	go func() {
+		defer selfWorkers.Done()
 		checkFlags := func() (captureEnabled bool, explicitEnabled bool) {
-			_, err := os.Stat(selfAttribFlag)
-			captureEnabled = err == nil
-			explicitEnabled = captureEnabled
-			if !explicitEnabled {
-				if _, err2 := os.Stat(selfAttribAltFlag); err2 == nil {
-					explicitEnabled = true
-				}
-			}
+			captureEnabled = output.ControlFlagEnabled(selfAttribFlag)
+			explicitEnabled = captureEnabled || output.ControlFlagEnabled(selfAttribAltFlag)
 			changed := selfCaptureOn.Swap(captureEnabled) != captureEnabled
 			explicitSelfCapture.Store(explicitEnabled)
 			if captureEnabled {
@@ -1077,6 +1069,11 @@ func main() {
 				return
 			case <-wakeSelfCh:
 				step(false)
+			case <-selfStatusCh:
+				step(true)
+				if err := sw.Flush(); err != nil {
+					log.Printf("WARN: publish self capture change: %v", err)
+				}
 			case <-tk.C:
 				step(true)
 			}
@@ -1084,15 +1081,23 @@ func main() {
 	}()
 
 	// v5.6.0-rc1 + v6.1.0: self-iface AF_PACKET capture supervisor (TLS SNI + HTTP LeakGuard + DNS ipNames).
-	go runSelfCaptures(ctx, cfg, selfAttrib, ipNames, leakEngine, func() string {
-		if cur := resolveCurrentIface(cfg); cur != "" {
-			return cur
-		}
-		if pr.APIface == "wlan0" && !isWlan0AllowedAsAP(cfg.RunDir) {
-			return ""
-		}
-		return pr.APIface
-	})
+	go func() {
+		defer selfWorkers.Done()
+		runSelfCaptures(ctx, cfg, selfAttrib, ipNames, leakEngine, func() string {
+			if cur := resolveCurrentIface(cfg); cur != "" {
+				return cur
+			}
+			if pr.APIface == "wlan0" && !isWlan0AllowedAsAP(cfg.RunDir) {
+				return ""
+			}
+			return pr.APIface
+		}, func() {
+			select {
+			case selfStatusCh <- struct{}{}:
+			default:
+			}
+		})
+	}()
 
 	// v5.6.0-rc2: auto-expander goroutine.
 	go selfAttrib.RunAutoExpander(ctx, cfg.RunDir)
@@ -1134,6 +1139,15 @@ func main() {
 		})
 	}
 
+	cancel()
+	selfStopped := make(chan struct{})
+	go func() { selfWorkers.Wait(); close(selfStopped) }()
+	select {
+	case <-selfStopped:
+	case <-time.After(1200 * time.Millisecond):
+		log.Print("WARN: self capture shutdown timed out")
+	}
+	sw.SetSelf(nil)
 	if !cfg.DisableCapture {
 		sw.SetMode(string(ModeBlind), "capture stopped", "", false, false, false)
 	}

@@ -146,16 +146,23 @@ type ClientProfile struct {
 // omitted when self-capture is disabled, so rc30.x WebUIs that don't
 // know about it keep working.
 
+// ControlFlagEnabled 只接受显式普通文件，目录、管道、软链接不能代表采集或写规则授权。
+func ControlFlagEnabled(path string) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && fi.Mode().IsRegular()
+}
+
 // SelfIfaceState is per-self-interface capture state.
 type SelfIfaceState struct {
-	Name      string `json:"name"`
-	StartedAt int64  `json:"started_at"`
-	Restarts  int64  `json:"restarts"`
-	LastError string `json:"last_error,omitempty"`
-	RxBytes   uint64 `json:"rx_bytes,omitempty"`
-	Packets   uint64 `json:"packets"`
-	TLSEvents uint64 `json:"tls_events"`
-	DNSEvents uint64 `json:"dns_events"`
+	CaptureOpen bool   `json:"capture_open"`
+	Name        string `json:"name"`
+	StartedAt   int64  `json:"started_at"`
+	Restarts    int64  `json:"restarts"`
+	LastError   string `json:"last_error,omitempty"`
+	RxBytes     uint64 `json:"rx_bytes,omitempty"`
+	Packets     uint64 `json:"packets"`
+	TLSEvents   uint64 `json:"tls_events"`
+	DNSEvents   uint64 `json:"dns_events"`
 }
 
 // SelfApp is one app's aggregated state, keyed by uid in
@@ -207,6 +214,7 @@ type SelfApp struct {
 
 // SelfState is the top-level container written into State.Self.
 type SelfState struct {
+	ObservedAt     int64               `json:"observed_at,omitempty"`
 	Enabled        bool                `json:"enabled"`
 	Reason         string              `json:"reason,omitempty"` // why disabled (e.g. "no eligible ifaces")
 	Interfaces     []SelfIfaceState    `json:"interfaces,omitempty"`

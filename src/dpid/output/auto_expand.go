@@ -344,7 +344,7 @@ func (a *SelfAttribAggregator) RunAutoExpander(ctx context.Context, runDir strin
 		a.processCandidates(pending, acc, promoted, runDir, time.Now().Unix())
 
 		// Same-apex auto-expand: gated by auto_expand.enabled.
-		if _, err := os.Stat(flagPath); err != nil {
+		if !ControlFlagEnabled(flagPath) {
 			continue
 		}
 		if len(pending) == 0 {

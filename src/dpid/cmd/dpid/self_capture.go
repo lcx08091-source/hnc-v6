@@ -140,6 +140,8 @@ type liveCap struct {
 	tlsEvents atomic.Uint64
 	dnsEvents atomic.Uint64
 	restarts  atomic.Int64
+	opened    atomic.Bool
+	changed   chan<- struct{}
 
 	iface     string
 	cancel    context.CancelFunc
@@ -170,6 +172,14 @@ func (lc *liveCap) hasTUNSelfIP(ip net.IP) bool {
 	return false
 }
 
+func (lc *liveCap) setOpen(open bool) {
+	lc.opened.Store(open)
+	select {
+	case lc.changed <- struct{}{}:
+	default:
+	}
+}
+
 func (lc *liveCap) setErr(s string) {
 	lc.lastErrMu.Lock()
 	defer lc.lastErrMu.Unlock()
@@ -194,6 +204,7 @@ func runSelfCaptures(
 	ipNames *output.IPNameTable,
 	leakEngine *leakguard.Engine,
 	getAPIface func() string,
+	onStatus func(),
 ) {
 	flagPath := filepath.Join(cfg.RunDir, "self_capture.enabled")
 	if leakEngine != nil && selfAttrib != nil {
@@ -204,6 +215,7 @@ func runSelfCaptures(
 	}
 
 	live := map[string]*liveCap{}
+	changed := make(chan struct{}, 1)
 	var liveMu sync.Mutex
 
 	// cancelOne stops and waits for one iface's capture. Caller holds liveMu.
@@ -225,14 +237,15 @@ func runSelfCaptures(
 		statuses := make([]output.SelfIfaceState, 0, len(live))
 		for name, lc := range live {
 			statuses = append(statuses, output.SelfIfaceState{
-				Name:      name,
-				StartedAt: lc.startedAt,
-				Restarts:  lc.restarts.Load(),
-				LastError: lc.getErr(),
-				RxBytes:   lc.rxBytes.Load(),
-				Packets:   lc.packets.Load(),
-				TLSEvents: lc.tlsEvents.Load(),
-				DNSEvents: lc.dnsEvents.Load(),
+				Name:        name,
+				CaptureOpen: lc.opened.Load(),
+				StartedAt:   lc.startedAt,
+				Restarts:    lc.restarts.Load(),
+				LastError:   lc.getErr(),
+				RxBytes:     lc.rxBytes.Load(),
+				Packets:     lc.packets.Load(),
+				TLSEvents:   lc.tlsEvents.Load(),
+				DNSEvents:   lc.dnsEvents.Load(),
 			})
 		}
 		selfAttrib.SetIfaceState(statuses)
@@ -261,8 +274,7 @@ func runSelfCaptures(
 
 		// Flag re-read on every tick — no caching. Cheap stat call,
 		// keeps the loop honest about user toggling via WebUI.
-		_, flagErr := os.Stat(flagPath)
-		tracking = flagErr == nil
+		tracking = output.ControlFlagEnabled(flagPath)
 		if !tracking {
 			if len(live) > 0 {
 				log.Printf("self-capture: flag file absent, cancelling %d capture(s)", len(live))
@@ -328,6 +340,7 @@ func runSelfCaptures(
 			childCtx, childCancel := context.WithCancel(ctx)
 			lc := &liveCap{
 				iface:     c.Name,
+				changed:   changed,
 				cancel:    childCancel,
 				done:      make(chan struct{}),
 				startedAt: time.Now().Unix(),
@@ -363,7 +376,7 @@ func runSelfCaptures(
 		}
 		if _, err := os.Stat(pokePath); err == nil {
 			reconcile()
-			if _, enErr := os.Stat(flagPath); enErr == nil {
+			if output.ControlFlagEnabled(flagPath) {
 				selfAttrib.SampleNow()
 			}
 			flushLabelSamplesNow()
@@ -389,6 +402,14 @@ func runSelfCaptures(
 		select {
 		case <-ctx.Done():
 			return
+		case <-changed:
+			// 只发布句柄状态，避免 Open 失败通知反向触发无限重开。
+			liveMu.Lock()
+			pushState()
+			liveMu.Unlock()
+			if onStatus != nil {
+				onStatus()
+			}
 		case evName := <-notifyCh:
 			if evName == "dpi_rules.reload" || evName == "dpi_fp_compiled.json" {
 				output.InvalidateRuleCache()
@@ -410,8 +431,7 @@ func runSelfCaptures(
 }
 
 func selfFlagChanged(path string, tracking bool) bool {
-	_, err := os.Stat(path)
-	return (err == nil) != tracking
+	return output.ControlFlagEnabled(path) != tracking
 }
 
 // runOneSelfCapture opens a single capture handle and pumps events through
@@ -436,8 +456,12 @@ func runOneSelfCapture(
 	leakEngine *leakguard.Engine,
 ) {
 	defer close(lc.done)
+	defer lc.setOpen(false)
+	if ctx.Err() != nil || !output.ControlFlagEnabled(filepath.Join(cfg.RunDir, "self_capture.enabled")) {
+		return
+	}
 
-	h, err := capture.Open(capture.Options{
+	h, err := openCaptureFn(capture.Options{
 		Iface:       lc.iface,
 		Snaplen:     cfg.Snaplen,
 		RcvBufBytes: cfg.RcvBufBytes,
@@ -449,6 +473,7 @@ func runOneSelfCapture(
 	}
 	defer h.Close()
 	lc.setErr("") // clear stale error on successful open
+	lc.setOpen(true)
 	lc.tunSelfIPs = detectSelfTUNIPv4s(lc.iface)
 
 	// v5.6.0-rc3: log linkType so the right parser dispatch is visible
@@ -457,7 +482,9 @@ func runOneSelfCapture(
 	// that produced zero events on cellular because rmnet has no L2
 	// header. If you see linkType=519 here and still pkts=0 below, the
 	// kernel isn't delivering — try `ip link show <iface>` for state.
-	log.Printf("self-capture[%s]: capture handle open (linkType=%d)", lc.iface, h.LinkType())
+	if native, ok := h.(interface{ LinkType() int }); ok {
+		log.Printf("self-capture[%s]: capture handle open (linkType=%d)", lc.iface, native.LinkType())
+	}
 
 	err = h.Run(ctx, func(ev capture.Event) {
 		dispatchSelfCaptureEvent(ev, lc, selfAttrib, ipNames, leakEngine)

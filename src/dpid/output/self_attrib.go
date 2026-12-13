@@ -628,6 +628,7 @@ func (a *SelfAttribAggregator) Snapshot() *SelfState {
 	a.mu.Lock()
 	resolver := a.appMeta
 	s := &SelfState{
+		ObservedAt:     time.Now().Unix(),
 		Enabled:        a.enabled,
 		Reason:         a.reason,
 		Interfaces:     append([]SelfIfaceState(nil), a.ifaceState...),
