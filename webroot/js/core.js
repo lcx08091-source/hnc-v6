@@ -989,7 +989,7 @@ function offloadGuardTakenOver(og) {
   if (!g || g.stale === true || g.mode === 'off' || g.hwnat === 'detected_no_knob' || g.hwnat === 'failed' ||
       g.clsact === 'degraded' || g.clsact === 'failed') return false;
   // 挂载 clsact、写入系统偏好、清零映射都不能单独证明已切换转发路径。
-  return g.fallback_active === true || g.slowpath === 'ok' || g.slowpath_active === true ||
+  return (g.fallback_active === true && g.hwnat !== 'already_disabled') || g.slowpath === 'ok' || g.slowpath_active === true ||
     g.hwnat === 'disabled' || g.hwnat === 'suppressed';
 }
 function applyOffloadStatus(o) {
@@ -1031,6 +1031,7 @@ function offloadPresentation() {
   var unobserved = g.sample_available === false || state === 'UNKNOWN' || state === 'CAPABLE';
   var label = idle ? '热点未开启 · 待机' : degraded ? '硬件加速控制受限' :
     active ? '采样发现硬件转发' : taken ? '已报告慢路径或硬件开关介入' :
+    g.hwnat === 'already_disabled' ? '硬件开关原已关闭' :
     state === 'PENDING' ? '等待检测' : state === 'IDLE' ? '采样未见活跃转发' :
     state === 'NOMAP' ? '未发现系统加速映射' : '硬件转发状态未确认';
   var hint = idle ? '' : o.hint || (degraded ? '缺少可用控制开关或挂载受限，请核对实际限速' :

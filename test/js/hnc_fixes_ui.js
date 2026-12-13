@@ -493,7 +493,7 @@ cases['diagnostics-observations'] = function () {
   const d = loadSafe(js('settings'), [
     'dpvHasBadToken', 'dpvStr', 'dpvEsc', 'dpvNum', 'dpvInt', 'dpvBytes', 'dpvDeltaBytes',
     'dpvRateMbps', 'dpvQueueText', 'dpvObsRate', 'dpvFormatMarkHex', 'dpvFormatCheckedTime',
-    'dpvVerdictMeta', 'dpvAppLabel', 'dpvExtractGuidancePaths', 'dpvDefaultData', 'dpvNormalize',
+    'dpvVerdictMeta', 'dpvAppLabel', 'dpvExtractGuidancePaths', 'dpvDefaultData', 'dpvNormalize', 'dpvSummaryState',
     'dpvBlacklistHintHtml', 'dpvRenderDeviceItemHtml', 'dpvRenderBypassOrUnavailBoxHtml', 'dpvRenderCardHtml'
   ], { S, ...h, DPV_APP_NAMES: {}, DPV_STATE: {}, DPV_ICONS: {}, setHasActiveControlPolicy: () => true });
   const raw = {
@@ -531,15 +531,52 @@ cases['diagnostics-observations'] = function () {
   const item = d.dpvRenderDeviceItemHtml(zero, 'ap0');
   assert(zero.down_observed_ready && item.includes('0 Kbps') && item.includes('3 包'), '真零值及应用队列应保留');
   assert(!d.dpvRenderCardHtml({ ...raw, verdict: 'bypass' }, false).includes('高通'), '通用旁路迹象不能推断芯片厂商');
+  for (const reason_code of ['tether_bpf_bypass', 'hw_offload_bypass', 'qcom_tether_bpf_bypass']) {
+    const old = reason_code.startsWith('qcom') ? '高通平台' : '';
+    const report = d.dpvNormalize({ ...raw, devices: [{ ...dev, reason_code, verdict: 'bypass', reason: old, status_label: old, fix: old }],
+      summary: { overall_status: 'fail', reason_code, headline: old, advice: old } });
+    const body = d.dpvRenderCardHtml(report, false) + d.dpvRenderDeviceItemHtml(report.devices[0], 'ap0');
+    assert(report.is_bypass && body.includes('疑似') && !/高通|100%/.test(body), '旁路只作风险提示 ' + reason_code);
+  }
+  for (const ready of [false, true, null]) {
+    const report = d.dpvNormalize({ ...raw, bpf_maps: {
+      bpf_map_readable: ready !== true, tether_bpf_detected: true, tether_limit_readable: ready, tether_limit_zeroed: true
+    } });
+    const body = d.dpvRenderCardHtml(report, false);
+    assert(body.includes('已观察到清零') === (ready === true), '两种映射独立核验，未读取的值不能证明清零');
+    if (ready === false) assert(body.includes('tether_limit 不可读') && !body.includes('未清零'), '读取失败并非未清零');
+  }
+  for (const summary of [{ hitting_count: 2 }, { hitting_count: 1, rule_ready_count: 1 }]) {
+    const report = d.dpvNormalize({ ...raw, summary, devices: [
+      { mac: 'a', verdict: 'hit', blacklisted: true, reason_code: 'blacklist_rules_ready', evidence: 'rule_ready' },
+      { mac: 'b', verdict: 'hit', down_delta_bytes: 1 }
+    ] });
+    const body = d.dpvRenderCardHtml(report, false);
+    assert(report.summary.hitting_count === 1 && report.summary.rule_ready_count === 1 && body.includes('队列命中 1 台 · 规则就绪 1 台'), '新旧 API 均应区分规则就绪与队列实际命中');
+  }
+  for (const reason_code of ['baseline', 'pending_sync', 'tc_read_failed']) {
+    const verdict = reason_code === 'tc_read_failed' ? 'unavailable' : 'idle';
+    const report = d.dpvNormalize({ ...raw, devices: [{ ...dev, reason_code, verdict, down_observed_kbps: 55000 }] });
+    assert(JSON.stringify(report) === JSON.stringify(d.dpvNormalize(report)), '归一化应保持稳定 ' + reason_code);
+    const body = d.dpvRenderDeviceItemHtml(report.devices[0], 'ap0');
+    const hint = d.dpvSummaryState(report);
+    assert(!/55(?:\.00)? Mbps|0 Kbps/.test(body), '无有效增量不能展示实测速率 ' + reason_code);
+    if (reason_code === 'baseline') assert(hint.text === '首次采样' && body.includes('等待第二次采样'), '建立基线须等待后续计数');
+    else assert(body.includes('队列统计不可用') && hint.text === (verdict === 'idle' ? '待同步' : '暂不可读'), '待同步与不可读应区分');
+  }
 };
 
 cases['offload-and-lan'] = function () {
   const S = { hotspot: { active: true }, cfg: { clsact_bpf_mode: 'on' }, offload: {}, appLimits: [], devices: [] };
   const guard = load(js('core'), ['num', 'offloadGuardTakenOver', 'applyOffloadStatus', 'offloadPresentation', 'hasActiveControlPolicy', 'offloadRisk'], { S });
   for (const og of [{ clsact: 'installed' }, { clsact_attached: true }, { tether_offload_disabled: true },
-    { tether_limit_zeroed: true }, { fallback_active: true, clsact: 'degraded' }, { fallback_active: true, hwnat: 'detected_no_knob' }]) {
+    { tether_limit_zeroed: true }, { fallback_active: true, hwnat: 'already_disabled' }, { fallback_active: true, clsact: 'degraded' }, { fallback_active: true, hwnat: 'detected_no_knob' }]) {
     assert(!guard.offloadGuardTakenOver(og), '证据不足或降级不能显示全面接管 ' + JSON.stringify(og));
   }
+  const c = loadSafe(js('settings'), ['clsactSummary'], { S });
+  assert(!c.clsactSummary({ check_available: false, clsact: false }).repair, '未读到不能提示修复缺失队列');
+  assert(c.clsactSummary({ check_available: true, clsact: false }).repair, '明确缺少队列可修复');
+  assert(c.clsactSummary({ check_available: true }).label.includes('未上报'), '未报告的巡检情况不能认定为异常');
   assert(guard.offloadGuardTakenOver({ slowpath: 'ok' }) && guard.offloadGuardTakenOver({ fallback_active: true }), '真实接管信息不应丢失');
   guard.applyOffloadStatus({ active: true, detail: 'CAPABLE', hint: '缺少采样', offload_guard: { sample_available: false } });
   assert(!S.offload.active && guard.offloadPresentation().hint === '缺少采样', '能力并非活跃，保留提示');
