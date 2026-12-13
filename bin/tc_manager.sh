@@ -787,8 +787,9 @@ tc_u32_ip_rows() {
     dump=$(tc filter show dev "$dev" parent 1: 2>/dev/null) || return 2
     printf '%s\n' "$dump" | awk -v prio="$prio" -v c="1:$cid" -v off="$off" '
         function finish(){
-            if(!picked || h=="")return
-            if(h!~/^[[:xdigit:]]+::[[:xdigit:]]+$/ || n!=1 || !key || target!=c)bad=1
+            if(!picked)return
+            if(h==""){if(target!="" || n)bad=1; return}
+            if(h!~/^[[:xdigit:]]+::[[:xdigit:]]+$/ || seen[h]++ || n!=1 || !key || target!=c)bad=1
             else print h,key
         }
         $1=="filter"{
@@ -807,7 +808,8 @@ tc_u32_ip_rows() {
             if(/ ht divisor /)h=""
         }
         picked && $1=="match"{
-            split(tolower($2),a,"/");n++
+            if(split(tolower($2),a,"/")!=2)bad=1
+            n++
             if(length(a[1])==8 && a[1]~/^[0-9a-f]+$/ && a[2]=="ffffffff" && $3=="at" && $4==off)key=a[1]
         }
         picked && /police|mirred|action order/{bad=1}
@@ -817,22 +819,33 @@ tc_u32_ip_rows() {
 # 地址已不再属于本设备时，先移除本设备旧 IPv4 分类器。不能因 fw
 # 标记仍存在而把 DHCP 重分配后的流量继续送入旧队列。
 tc_filter_u32_clear() {
-    local dev=$1 prio=$2 cid=$3 direction=$4 rows h key
+    local dev=$1 prio=$2 cid=$3 direction=$4 idx=${5:-} rows h key
     rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") || return 1
+    [ -z "$idx" ] || tc_ifindex "$dev" "$idx" || return 1
     [ -n "$rows" ] || return 0
+    [ -z "$idx" ] || tc_device_class_owned "$dev" "$cid" || return 1
     while read -r h key; do
         [ -n "$h" ] || continue
+        [ -z "$idx" ] || tc_ifindex "$dev" "$idx" || return 1
         tc filter del dev "$dev" parent 1: protocol ip pref "$prio" handle "$h" u32 2>/dev/null || return 1
     done <<EOF
 $rows
 EOF
-    rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") && [ -z "$rows" ]
+    rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") && [ -z "$rows" ] &&
+        { [ -z "$idx" ] || tc_ifindex "$dev" "$idx"; }
 }
 tc_filter_u32_set() {
-    local dev=$1 prio=$2 ip=$3 cid=$4 direction=$5 key rows h addr kept=0 changed=0
+    local dev=$1 prio=$2 ip=$3 cid=$4 direction=$5 idx=${6:-} key rows h addr kept=0 changed=0
     key=$(tc_ipv4_key "$ip") || return 2
     rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") || return 2
+    if [ "${7:-}" = existing ]; then
+        # 关闭或降级只跟随原有匹配换址，不能给未使用 u32 的旁路类加地址。
+        tc_ifindex "$dev" "$idx" || return 2
+        if [ -z "$rows" ] || [ "${rows#* }" = "$key" ]; then return 0; fi
+        tc_device_class_owned "$dev" "$cid" || return 2
+    fi
     if ! printf '%s\n' "$rows" | awk -v k="$key" '$2==k{ok=1} END{exit !ok}'; then
+        [ -z "$idx" ] || tc_ifindex "$dev" "$idx" || return 2
         tc filter add dev "$dev" parent 1: protocol ip prio "$prio" u32 \
             match ip "$direction" "$ip/32" flowid "1:$cid" 2>/dev/null || return 1
         rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") || return 2
@@ -841,6 +854,7 @@ tc_filter_u32_set() {
     while read -r h addr; do
         [ -n "$addr" ] || continue
         if [ "$addr" = "$key" ] && [ "$kept" = 0 ]; then kept=1; continue; fi
+        [ -z "$idx" ] || tc_ifindex "$dev" "$idx" || return 2
         tc filter del dev "$dev" parent 1: protocol ip pref "$prio" handle "$h" u32 2>/dev/null || return 2
         changed=1
     done <<EOF
@@ -850,7 +864,37 @@ EOF
         rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") || return 2
         printf '%s\n' "$rows" | awk -v k="$key" '$2==k{ok++} END{exit !(ok==1&&NR==1)}' || return 2
     fi
+    [ -z "$idx" ] || tc_ifindex "$dev" "$idx" || return 2
     return 0
+}
+
+# 设备队列由限速与弱网等共享。空地址表示未知，"-" 明确撤销旧 IPv4。
+# 正向地址只信任已按 MAC 核验槽位的控制面或同锁重放，旧脚本调用不变。
+tc_queue_address_needed() {
+    case "$1" in
+        '') return 1 ;;
+        -) return 0 ;;
+        *:*) return 1 ;;
+    esac
+    local oct='[0123456789abcdefABCDEF][0123456789abcdefABCDEF]'
+    case "${HNC_CLIENT_MAC:-}" in
+        $oct:$oct:$oct:$oct:$oct:$oct) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# 调用方在同锁内已取 netem_snapshot，缺类时不能凭同号过滤器推断归属。
+# 只更改原方向的精确 u32；类、速率、共享叶子、fw 和 IPv6 均保持不动。
+tc_queue_address_sync() {
+    local dev=$1 mid=$2 cid=$3 ip=$4 before=$5 idx=$6 direction=dst
+    [ "$before" != absent ] && tc_queue_address_needed "$ip" || return 0
+    tc_ifindex "$dev" "$idx" || return 1
+    [ "$dev" != "$IFB_IFACE" ] || direction=src
+    if [ "$ip" = - ]; then
+        tc_filter_u32_clear "$dev" "$((FILTER_PRIO_BASE+mid))" "$cid" "$direction" "$idx"
+    else
+        tc_filter_u32_set "$dev" "$((FILTER_PRIO_BASE+mid))" "$ip" "$cid" "$direction" "$idx" existing
+    fi
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -1587,8 +1631,14 @@ set_sqm() {
         echo "SQM_APPLY_MODE=unsupported"
         return 66
     fi
+    local down_idx="" up_idx=""
+    if tc_queue_address_needed "$ip"; then
+        down_idx=$(tc_ifindex "$iface") || return 14
+        up_idx=$(tc_ifindex "$IFB_IFACE") || up_idx=-
+    fi
     down=$(netem_snapshot "$iface" "$class_id") || return 14
     up=$(netem_snapshot "$IFB_IFACE" "$class_id") || return 14
+    netem_same_port "$iface" "$down_idx" && netem_same_port "$IFB_IFACE" "$up_idx" || return 14
     if [ "$want" = on ]; then
         if netem_active "$down" || netem_active "$up" ||
             subclasses_own_class "$iface" "$class_id" || subclasses_own_class "$IFB_IFACE" "$class_id"; then
@@ -1604,15 +1654,18 @@ set_sqm() {
                 device_sqm_leaf "$IFB_IFACE" "$class_id" on; then
                 echo "SQM_APPLY_MODE=on"
                 echo "SQM_QDISC_UP=$LOWLAT_APPLIED"
-            else
+            elif tc_queue_address_sync "$IFB_IFACE" "$mark_id" "$class_id" "$ip" "$up" "$up_idx"; then
                 echo "SQM_APPLY_MODE=egress_only"
+            else
+                rc=14
             fi
-            echo "SQM_QDISC=$kind"
-            return 0
+            if [ "$rc" = 0 ]; then echo "SQM_QDISC=$kind"; return 0; fi
+        else
+            rc=67
+            echo "SQM_APPLY_MODE=no_aqm"
         fi
-        rc=67
-        echo "SQM_APPLY_MODE=no_aqm"
-    else
+    elif tc_queue_address_sync "$iface" "$mark_id" "$class_id" "$ip" "$down" "$down_idx" &&
+        tc_queue_address_sync "$IFB_IFACE" "$mark_id" "$class_id" "$ip" "$up" "$up_idx"; then
         # 关闭脏状态时，仅还原没有被弱网或单应用策略占用的叶子。
         if [ "$down" != absent ] && ! netem_active "$down" && ! subclasses_own_class "$iface" "$class_id"; then
             device_sqm_leaf "$iface" "$class_id" off || rc=1
@@ -1621,11 +1674,15 @@ set_sqm() {
             device_sqm_leaf "$IFB_IFACE" "$class_id" off || rc=1
         fi
         if [ "$rc" = 0 ]; then echo "SQM_APPLY_MODE=off"; return 0; fi
+    else
+        rc=14
     fi
 
+    # DHCP 旧地址已不再属于本设备，补偿只还原队列，不得重挂旧地址。
     local failed=0
-    netem_restore_leaf "$iface" "$class_id" "$down" || failed=1
-    netem_restore_leaf "$IFB_IFACE" "$class_id" "$up" || failed=1
+    [ "$rc" != 14 ] || failed=1
+    netem_restore_leaf "$iface" "$class_id" "$down" "$down_idx" || failed=1
+    netem_restore_leaf "$IFB_IFACE" "$class_id" "$up" "$up_idx" || failed=1
     if [ "$failed" != 0 ]; then
         tc_save_marker "$HNC_DIR/run/tc_restore_pending" ""
         return 14
@@ -2122,8 +2179,10 @@ delay_runtime_state() {
 # 不再产生弱网效果时才允许把全部 RTT 放在下行。
 delay_apply_leaves() {
     local iface=$1 cid=$2 delay=$3 jitter=$4 loss=$5 ip=$6 down_before=$7 up_before=$8 policy=$9
-    local half eg ig ifb_ok=0 down_idx=${10} fresh
+    local half eg ig ifb_ok=0 down_idx=${10} mid=${11} fresh
     if ! gt0 "$delay" && ! gt0 "$jitter" && ! gt0 "$loss"; then
+        tc_queue_address_sync "$iface" "$mid" "$cid" "$ip" "$down_before" "$down_idx" &&
+            tc_queue_address_sync "$IFB_IFACE" "$mid" "$cid" "$ip" "$up_before" "$DELAY_UP_IDX" || return 14
         if netem_active "$down_before"; then
             set_netem_only "$iface" "$cid" 0 0 0 "$down_idx" || return 1
         fi
@@ -2160,6 +2219,7 @@ delay_apply_leaves() {
     else
         # 上行安装失败可能遗留旧参数。先读回，残留清不掉则整体回滚。
         local up_now
+        tc_queue_address_sync "$IFB_IFACE" "$mid" "$cid" "$ip" "$up_before" "$DELAY_UP_IDX" || return 14
         up_now=$(netem_snapshot "$IFB_IFACE" "$cid") || return 1
         if netem_active "$up_now"; then
             set_netem_only "$IFB_IFACE" "$cid" 0 0 0 "$DELAY_UP_IDX" || return 1
@@ -2204,8 +2264,9 @@ set_delay() {
     netem_same_port "$iface" "$down_idx" && netem_same_port "$IFB_IFACE" "$DELAY_UP_IDX" || return 14
     DELAY_MODE=""
     DELAY_VERIFY=verified
-    if delay_apply_leaves "$iface" "$cid" "$delay_ms" "$jitter_ms" "$loss" "$ip" "$down_before" "$up_before" "${7:-}" "$down_idx" &&
-        netem_same_port "$IFB_IFACE" "$DELAY_UP_IDX" &&
+    local rc=0
+    delay_apply_leaves "$iface" "$cid" "$delay_ms" "$jitter_ms" "$loss" "$ip" "$down_before" "$up_before" "${7:-}" "$down_idx" "$mark_id" || rc=$?
+    if [ "$rc" = 0 ] && netem_same_port "$IFB_IFACE" "$DELAY_UP_IDX" &&
         delay_runtime_state "$iface" "$mark_id" "$delay_ms" "$jitter_ms" "$loss" "$DELAY_MODE" "$down_idx"; then
         echo "DELAY_APPLY_MODE=$DELAY_MODE"
         echo "DELAY_VERIFY=$DELAY_VERIFY"
@@ -2213,6 +2274,7 @@ set_delay() {
         return 0
     fi
 
+    [ "$rc" != 14 ] || rollback=1
     netem_restore_leaf "$iface" "$cid" "$down_before" "$down_idx" || rollback=1
     netem_restore_leaf "$IFB_IFACE" "$cid" "$up_before" "$DELAY_UP_IDX" || rollback=1
     netem_same_port "$iface" "$down_idx" && netem_same_port "$IFB_IFACE" "$DELAY_UP_IDX" || rollback=1
