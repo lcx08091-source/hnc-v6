@@ -17,7 +17,7 @@ import (
 	"hnc.io/dpid/rebind"
 )
 
-// Keep older capture fixtures on the same watch and dispatch code as the daemon.
+// 旧采集测试也使用守护进程的监听和事件分发逻辑。
 func startHotspotHintInotify(ctx context.Context, runDir string, onWake func()) {
 	startHotspotHintInotifyFull(ctx, runDir, onWake, nil, nil)
 }
@@ -43,8 +43,8 @@ func putIdleActivity(t *testing.T, dir string, ui bool) {
 	}
 }
 
-// Synthetic time tests the full idle backoff without a real inotify watch.
-// Only file reads, callbacks and the supervisor timers run in this test.
+// 用模拟时钟验证完整的空闲退避过程，不注册真实的 inotify 监听。
+// 本测试仅执行文件读取、回调和监控定时器。
 func TestRunWatchBackoff620(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
@@ -117,9 +117,9 @@ func waitWatchCondition(t *testing.T, condition func() bool) {
 	}
 }
 
-// First registration fails, then a live Linux watch is removed by the
-// kernel. Reacquire exactly one descriptor, retire the old session, ignore
-// stale requests, and immediately observe a flag deletion after recovery.
+// 首次注册失败，重试成功后再由 Linux 内核移除监听。
+// 恢复时只重新取得一个描述符，结束旧会话并忽略过期请求。
+// 恢复后删除标志文件，应立即收到事件。
 func TestRunWatchRecovery620(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "run")
 	if err := os.Mkdir(dir, 0700); err != nil {

@@ -12,9 +12,9 @@ import (
 	"time"
 )
 
-// Private Linux guest only. The driver creates two isolated dummy interfaces
-// and injects deterministic errors in the firewall/TC backends. We run real
-// watchdog actions, JSON readers, capability probes, sysfs and RTNL discovery.
+// 仅在隔离的 Linux 虚拟机中运行。驱动脚本创建两个隔离的 dummy 接口，
+// 并向防火墙和 TC 后端注入可重复的故障。看门狗动作、JSON 读取、
+// 能力探测、sysfs 和 RTNL 接口发现都走真实实现。
 func TestWDGuestActivation(t *testing.T) {
 	if os.Getenv("HNC_WD_VM") != "1" {
 		t.Skip("isolated wd_guest fixture required")
@@ -62,8 +62,8 @@ func TestWDGuestActivation(t *testing.T) {
 		t.Fatalf("wrong-generation init: %+v", res)
 	}
 
-	// The core failure must remain pending. The same generation cannot
-	// immediately spin on the broken backend.
+	// 核心步骤失败后必须保留待办。
+	// 同一代接口不能立即反复调用已出错的后端。
 	write("iptables_manager.init.rc", "11")
 	var cold restoreThrottle
 	delay := handlePending(&cold)
@@ -81,7 +81,7 @@ func TestWDGuestActivation(t *testing.T) {
 	}
 	t.Logf("cold core failure retained, real probe ap6/%d %+v", a, probe)
 
-	// Simulate restart by releasing the lease and creating fresh retry state.
+	// 释放锁并重新创建重试状态，模拟看门狗重启。
 	releaseLock()
 	if !acquireLock() {
 		t.Fatal("watchdog restart lost lease")
@@ -109,8 +109,8 @@ func TestWDGuestActivation(t *testing.T) {
 	}
 	t.Log("auxiliary recovery succeeded without duplicate TC, firewall or offload execution")
 
-	// A stale migration must not even clean the old AP. A busy cleanup
-	// preserves ACTIVE on the old AP. A partial (8) new AP can still be active.
+	// 过期的迁移请求不得清理旧热点。清理遇到锁忙时，旧热点保持 ACTIVE。
+	// 新热点仅部分恢复时（退出码 8）也可能处于 ACTIVE。
 	hint("ap7", "192.168.47.1")
 	res = runAction("migrate", "ap6", "ap7", "192.168.47.1", strconv.Itoa(a))
 	if res.exitCode != 75 || calls("tc_manager.cleanup") != 0 || !activeGeneration("ap6", a) {

@@ -97,8 +97,8 @@ func (r *actionRec) call(name string, args ...string) actionResult {
 		b := capFixture(args[0], readPositiveIfIndex(args[0]), nowFn(), true, true)
 		res.err = wdWriteAtomic(filepath.Join(natRunDir, "capabilities.json"), []byte(b), 0600)
 	}
-	// d84d597 and 751c1d9 make the driver responsible for publishing ACTIVE
-	// under its lock. The fixture must perform both sides of the protocol.
+	// 自 d84d597 和 751c1d9 起，驱动脚本在持锁时发布 ACTIVE。
+	// 测试替身也要模拟协议双方的操作。
 	if (name == "full_init" || name == "migrate") && (res.exitCode == 0 || res.exitCode == 8) {
 		n := len(args)
 		if n < 3 || !validWDInterface(args[n-3]) || args[n-1] != strconv.Itoa(readPositiveIfIndex(args[n-3])) {
@@ -154,8 +154,8 @@ func withFakeEnv(t *testing.T, clk *fakeClock, rec *actionRec) {
 		probeHotspotFn, checkHealthFn, ifaceDetectFn = oldProbe, oldHealth, oldDetect
 	})
 	withNativeUnknown(t)
-	// The simulated probe above reports a real AP. Individual negative
-	// tests can still make its index unreadable or replace the generation.
+	// 上面的探测替身默认报告热点存在。负例仍可模拟
+	// 接口索引不可读或接口已换代。
 	sysIfIndexFn = func(string) (string, error) { return "5", nil }
 	oldPlan, oldApp, oldCls := offloadWakeCh, appLimitWakeCh, clsactWakeCh
 	offloadWakeCh, appLimitWakeCh, clsactWakeCh = make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)

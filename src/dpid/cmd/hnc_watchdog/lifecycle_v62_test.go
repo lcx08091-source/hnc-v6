@@ -144,8 +144,8 @@ func TestWatchdogReapsShortLivedDaemon(t *testing.T) {
 	}
 }
 
-// Exercise a real signal in an isolated copy of the test binary. No
-// production paths, cgroup writes or device/network probes are involved.
+// 在独立的测试进程中发送真实信号。
+// 测试不访问生产路径、不写 cgroup，也不探测设备或网络。
 func TestWatchdogProcessLeaseAndSignal(t *testing.T) {
 	const key = "HNC_TEST_WD_LEASE_HELPER"
 	if root := os.Getenv(key); root != "" {

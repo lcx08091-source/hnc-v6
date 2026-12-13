@@ -12,15 +12,15 @@ import (
 )
 
 const (
-	// Full tc/xtables dumps can cover both address families. A truncated
-	// prefix is never usable as a negative or positive health observation.
+	// tc 和 xtables 的完整输出可能涵盖 IPv4 和 IPv6。
+	// 截断的输出不能用来判定规则正常或异常。
 	wdDumpLimit    = 1 << 20
 	wdControlLimit = 64 << 10
 )
 
-// Root probes never search the inherited PATH. Match the bundled tc
-// preference in tc_manager.sh. Keep Android's system symlinks (toybox and
-// xtables multicall) and require regular executables for module copies.
+// Root 探测不搜索继承的 PATH。与 ./bin/tc_manager.sh 一样优先使用随模块提供的 tc。
+// Android 系统工具允许使用指向 toybox 和 xtables 多调用程序的符号链接。
+// 模块自带的工具必须是可执行的普通文件。
 func resolveSysBinPath(name string) string {
 	if name == "" {
 		return ""
@@ -61,9 +61,9 @@ func resolveSysBinPath(name string) string {
 	return ""
 }
 
-// The command has already been isolated with safeexec.Harden. Only a
-// complete, normally exited command can supply an exit code and output.
-// Combined stderr is needed for xtables' wait-option and lock diagnostics.
+// 调用方已通过 safeexec.Harden 隔离命令。仅在进程正常退出且输出完整时
+// 才使用其退出码和输出。
+// 合并标准错误后才能识别 xtables 等待选项不兼容和锁冲突。
 func watchdogCapture(ctx context.Context, cmd *exec.Cmd, limit int, combined bool) ([]byte, int, error) {
 	out, over, err := safeexec.Capture(ctx, cmd, limit, combined)
 	if ctx.Err() != nil {

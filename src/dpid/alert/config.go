@@ -12,9 +12,9 @@ import (
 
 const maxConfigBytes = 1 << 20
 
-// DecodeConfig overlays only explicitly supplied fields. An unset master switch
-// keeps its default even when the user has configured a single detector.
-// Preserve unknown extensions and exact JSON numbers for read-modify-write.
+// DecodeConfig 只覆盖明确传入的字段。即使单独配置了某项检测，
+// 未指定的总开关也保留默认值。
+// 回写时保留未知扩展字段和 JSON 数字的原始精度。
 func DecodeConfig(b []byte) (AlertConfig, map[string]any, error) {
 	var raw map[string]any
 	invalid := func(reason string) (AlertConfig, map[string]any, error) {
@@ -92,8 +92,8 @@ func ReadConfig(path string) (AlertConfig, map[string]any, error) {
 	return DecodeConfig(b)
 }
 
-// Compatibility for callers that only read settings. On error no detector
-// should emit a notification on the basis of an invented configuration.
+// LoadConfig 兼容只读设置的调用方。读取出错时关闭各项检测，
+// 避免根据错误的配置发出通知。
 func LoadConfig(path string) AlertConfig {
 	cfg, _, _ := ReadConfig(path)
 	return cfg

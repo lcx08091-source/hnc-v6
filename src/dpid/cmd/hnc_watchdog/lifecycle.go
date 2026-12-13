@@ -13,11 +13,11 @@ import (
 	"time"
 )
 
-// The pidfile is an observation shared with service.sh. It can be written
-// by the launcher, removed by cleanup or stale after a crash. The stable
-// runtime directory itself is not a cleanup target while HNC is installed.
-// Holding its open description avoids a delete/recreate race on lockfiles.
-// The kernel releases it on exit, including SIGKILL; exec does not inherit it.
+// PID 文件供 ./service.sh 等读取。启动器可能写入它，
+// 清理时可能删除它，崩溃后也可能留下旧值。
+// HNC 安装期间，清理操作会保留运行根目录。
+// 锁住已打开的目录，避免锁文件被删后重建导致多个实例同时持锁。
+// 即使进程被 SIGKILL 终止，内核也会释放锁。exec 不继承该描述符。
 var instance struct {
 	sync.Mutex
 	root    *os.File
@@ -73,7 +73,7 @@ func acquireLock() bool {
 	return true
 }
 
-// The passive window belongs to this watchdog instance only.
+// 被动等待期只对当前看门狗实例有效。
 func clearPassiveMarker(run string) {
 	path := filepath.Join(run, "watchdog_passive.marker")
 	if st, err := os.Lstat(path); err == nil && st.Mode().IsRegular() {
@@ -106,8 +106,8 @@ func instanceCurrentLocked() bool {
 	return err == nil && rootErr == nil && runErr == nil && os.SameFile(held, root) && os.SameFile(instance.run, run)
 }
 
-// The outer launcher can write the losing PID after the winning process
-// acquired the lease. Repair only while we still own this exact runtime.
+// 一个进程取得锁后，外层启动器仍可能写入竞争失败者的 PID。
+// 仅在仍持有原运行目录的锁且目录未被替换时修正。
 func publishHeartbeat() error {
 	instance.Lock()
 	defer instance.Unlock()
@@ -174,8 +174,8 @@ func openWDLog(path string, flags int) (*os.File, error) {
 	return f, nil
 }
 
-// Managed daemons outlive a watchdog restart. Reap them on ordinary exit,
-// without waiting on a healthy daemon during supervisor shutdown.
+// 看门狗重启时受管守护进程可以继续运行。它们自行退出时才回收，
+// 看门狗停机时不等待仍在正常运行的守护进程。
 func reapDaemon(cmd *exec.Cmd, pidFile string) {
 	_ = cmd.Wait()
 	spawnedProcsMu.Lock()
@@ -189,8 +189,8 @@ func reapDaemon(cmd *exec.Cmd, pidFile string) {
 	forgetProtectedPID(cmd.Process.Pid)
 }
 
-// Give transient helpers a chance to process CommandContext cancellation,
-// kill their own groups, drain files and Wait before dropping the lease.
+// 释放锁前，给短时任务留出响应 CommandContext 取消的时间，
+// 以便终止各自的进程组、读完输出并调用 Wait 回收子进程。
 func stopWatchdogWorkers(workers *sync.WaitGroup) {
 	cancelWatchdog()
 	done := make(chan struct{})

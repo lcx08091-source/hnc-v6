@@ -7,8 +7,8 @@ import (
 	"hnc.io/dpid/shm"
 )
 
-// The SHM worker owns this handle. Failed paths are retried from normal activity
-// ticks only. A broken snapshot must not keep the radio-idle worker awake.
+// 共享内存写入协程独占这个句柄，仅在正常活动周期内重试。
+// 快照损坏时不能为重试而持续唤醒空闲的协程。
 type shmPublisher struct {
 	runDir   string
 	writer   *shm.Writer
@@ -44,8 +44,8 @@ func (p *shmPublisher) flush(now time.Time, sample func(*shm.Writer) error) (boo
 			return true, nil
 		}
 		closeErr := p.close()
-		// A directory move or file replacement invalidates the old mapping.
-		// Reopen once on this tick so the last pre-standby frame isn't lost.
+		// 移动目录或替换文件会使旧映射失效。
+		// 本轮立即尝试重新打开一次，尽量保住待机前的最后一帧。
 		if closeErr != nil || !errors.Is(err, shm.ErrSnapshotChanged) {
 			err = errors.Join(err, closeErr)
 			break

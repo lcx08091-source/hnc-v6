@@ -44,8 +44,8 @@ func finishRetirement(r *restoreThrottle) bool {
 		res := runActionFn("retire_iface", string(old))
 		touchMainLoopStep()
 		if res.err == nil && res.exitCode == 0 {
-			// A cleanup request can be replaced during the shell call. Only
-			// consume the exact request we completed, including its inode.
+			// 脚本执行期间可能收到新的清理请求。
+			// 只移除本次已完成的请求，文件的 inode 也必须一致。
 			after, seen := os.Lstat(path)
 			if os.IsNotExist(seen) {
 				return true
@@ -97,9 +97,9 @@ type activationRetry struct {
 	delay         time.Duration
 }
 
-// Only the shell driver can commit ACTIVE. Bind dispatch to the observed
-// ifindex, then require both its explicit acknowledgement and an independent
-// readback before starting M4 or scheduling work for this generation.
+// 只有驱动脚本可以提交 ACTIVE。下发动作时绑定已观测的 ifindex，
+// 收到脚本的明确确认后还要独立读回核对，
+// 两者都通过后才可启动 M4 或为这一代接口安排任务。
 func (r *restoreThrottle) activate(source, iface, ip string) time.Duration {
 	if r == nil {
 		r = &restoreThrottle{}
@@ -195,8 +195,8 @@ func (r *restoreThrottle) refreshDue(iface string, idx int, now time.Time) bool 
 	return !cleanupRulesMarkerActive(natRunDir, now)
 }
 
-// A lock refusal can occur before the driver writes any pending marker.
-// Preserve the delayed DHCP refresh until it succeeds or a full repair owns it.
+// 脚本可能在写入待处理标记前就因锁忙退出。
+// 保留延迟的 DHCP 刷新请求，直到刷新成功或由全量恢复接手。
 func (r *restoreThrottle) deferRefresh(iface string, idx int) {
 	if !activeGeneration(iface, idx) || pendingForGeneration(iface, idx).core() {
 		return

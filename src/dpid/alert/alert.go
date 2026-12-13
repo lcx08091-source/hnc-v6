@@ -17,8 +17,8 @@
 // device discovered via OUI fallback ("Xiaomi 设备") is still unknown
 // until the user confirms it.
 //
-// Unknown-device and anomaly detectors use the same settings as the HTTP API.
-// Monthly quota evaluation uses limitCtl's billing-period counters in httpd.
+// 未知设备和流量异常检测与 HTTP API 共用同一份设置。
+// httpd 使用 limitCtl 的账期计数判断月度配额。
 package alert
 
 import (

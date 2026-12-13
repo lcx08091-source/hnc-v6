@@ -10,13 +10,13 @@ import (
 	"hnc.io/dpid/runfs"
 )
 
-// ErrSnapshotChanged indicates that an open descriptor no longer represents
-// the file consumed by the other process. Discard that descriptor and reopen.
+// ErrSnapshotChanged 表示已打开的描述符不再对应另一进程读取的文件。
+// 应丢弃旧描述符并重新打开。
 var ErrSnapshotChanged = errors.New("shm: snapshot path changed or unsafe")
 
-// Check the directory and the file before opening. Also check the descriptor
-// itself and the directory entry before touching a byte, including during v1/v2
-// migration. O_NONBLOCK covers a pipe substituted after the first Lstat.
+// 打开前检查目录和文件。读写前再次核对描述符和目录项，
+// 迁移 v1/v2 时也要核对。
+// 使用 O_NONBLOCK 防止首次 Lstat 后文件被换成管道而导致阻塞。
 func openSnapshotFile(path string, writer bool) (*os.File, os.FileInfo, error) {
 	dir := filepath.Dir(path)
 	parent, err := os.Lstat(dir)
@@ -53,7 +53,7 @@ func openSnapshotFile(path string, writer bool) (*os.File, os.FileInfo, error) {
 	return f, info, nil
 }
 
-// Size and inode must match. Modification time necessarily changes on writes.
+// 核对大小和 inode 即可。写入会改变修改时间。
 func snapshotCurrent(path string, owner os.FileInfo, size int64) bool {
 	st, err := os.Lstat(path)
 	return err == nil && runfs.ValidRegular(st) && st.Size() == size && os.SameFile(owner, st)

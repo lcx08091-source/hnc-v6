@@ -45,8 +45,8 @@ func TestBoundedHints(t *testing.T) {
 						t.Fatal("trusted a non-regular or oversized hint")
 					}
 				case <-time.After(time.Second):
-					// Open the FIFO writer to release a regressed blocking
-					// reader before reporting the failure.
+					// 如果回归导致读取阻塞，先打开 FIFO 写端解除阻塞，
+					// 然后报告测试失败。
 					if kind == "fifo" {
 						if f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
 							_ = os.Remove(path)

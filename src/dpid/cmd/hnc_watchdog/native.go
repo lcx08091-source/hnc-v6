@@ -85,8 +85,8 @@ var (
 	checkHealthFn  = checkHealth
 )
 
-// Only retry genuine missing tools. Cancellation, permission denial and a
-// lost pipe are not reasons to execute the same probe a second time.
+// 仅在确实找不到工具时重试。命令被取消、权限不足
+// 或管道中断时，不再重复执行同一探测。
 func execSysCmd(name string, args ...string) (string, int, error) {
 	out, rc, err := execCommandFn(name, args...)
 	if rc < 0 && (errors.Is(err, os.ErrNotExist) || errors.Is(err, exec.ErrNotFound)) && !strings.Contains(name, "/") {
@@ -125,8 +125,8 @@ func runIfaceDetectAt(script string) bool {
 	} else if err != nil {
 		rc = -1
 	}
-	// rc=1 is also used for shell/open failures. Require a fresh explicit
-	// empty interface before allowing retirement of the previous AP.
+	// Shell 执行或文件打开失败也可能返回 rc=1。
+	// 只有最新探测明确报告接口为空，才允许清理旧热点。
 	if rc == 0 || rc == 1 {
 		iface, valid := ifacehint.ReadDetectState(natRunDir, nowFn(), natHintFresh)
 		if !valid || (rc == 1) != (iface == "") {
@@ -292,8 +292,8 @@ func iptablesDumpChain(chain string) (string, int) {
 	if isXtablesChainMissing(out) {
 		return out, natHealthLost
 	}
-	// A denied or unsupported query can return rc=1/2 too. Do not rebuild
-	// working traffic control merely because a chain cannot be inspected.
+	// 权限不足或查询不受支持时也可能返回 rc=1/2。
+	// 仅凭无法查看某条链，不能重建正在工作的流控队列。
 	return out, natHealthUnknown
 }
 

@@ -170,7 +170,7 @@ func (ls *loopState) tick(state wdState) time.Duration {
 	case stateActive:
 		ls.currentInterval = handleActive(state.iface, ls.throttle, &ls.aux)
 	case stateUnavailable:
-		// An unreadable transition is neither a closed nor a running AP.
+		// 无法读取切换状态时，热点是否开启仍然未知。
 		ls.currentInterval = intervalRecovery
 	}
 

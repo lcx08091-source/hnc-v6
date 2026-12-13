@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// A missing tool, a partial write or a stale result is not a shutdown event.
+// 工具缺失、文件写到一半或结果过期，都不能判定热点已关闭。
 func TestProbeRequiresExplicitOff(t *testing.T) {
 	e := newNatTestEnv(t)
 	e.inject(t, "", nil, nil)

@@ -360,8 +360,8 @@ func heartbeatTickOnce() bool {
 			Kind:   "watchdog_stall",
 			Detail: fmt.Sprintf("hnc_watchdog 主循环卡死 %v, 已主动退出由哨兵重拉恢复", stall.Round(time.Second)),
 		})
-		// Keep the lease until process exit. Dropping it while the main loop
-		// is still executing would let another writer start prematurely.
+		// 保持单实例锁直到进程退出。主循环仍在执行时提前解锁，
+		// 可能让另一个写入进程同时启动。
 		wdStallExitFn(1)
 		return false
 	}
@@ -459,7 +459,7 @@ type actionResult struct {
 }
 
 // shellPath returns the shell interpreter to run business-logic scripts with.
-// Never use a shell from inherited PATH.
+// 不从继承的 PATH 查找 Shell。
 func shellPath() string {
 	for _, path := range []string{"/system/bin/sh", binDir + "/sh", "/bin/sh", "/usr/bin/sh"} {
 		stat := os.Stat
@@ -555,8 +555,8 @@ func readState() wdState {
 	return wdState{kind: stateUnavailable}
 }
 
-// watchdog.sh owns ACTIVE transitions inside its restore lock. The Go
-// supervisor publishes only PENDING before retiring the former interface.
+// ./bin/watchdog.sh 在持有恢复锁时切换到 ACTIVE。
+// Go 看门狗只在清理旧接口前发布 PENDING。
 func writeState(s wdState) {
 	if s.kind != statePending {
 		return
@@ -974,8 +974,8 @@ func spawnDaemon(bin string, args []string, logPath, pidFile string) error {
 		defer out.Close()
 		cmd.Stdout, cmd.Stderr = out, out
 	} else {
-		// A nil output points to /dev/null; io.Discard creates a pipe that
-		// can keep Wait blocked after the launcher exits.
+		// 输出设为 nil 时指向 /dev/null。使用 io.Discard 则会创建管道，
+		// 启动器退出后，仍持有管道的进程可能让 Wait 一直阻塞。
 		logf("daemon log %s unavailable: %v", filepath.Base(logPath), err)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -1254,8 +1254,8 @@ func mainLoop() {
 			if isDozeFn() {
 				interval = intervalDoze
 			}
-			// The first lease refresh has a specific deadline even when the
-			// last activity sample still describes a sleeping, offline AP.
+			// 即使上次活动快照仍显示热点离线且处于休眠状态，
+			// 也要按首次租约刷新期限安排唤醒。
 			if d := ls.throttle.refreshAt.Sub(nowFn()); d > 0 && d < interval {
 				interval = d
 			}
@@ -1374,7 +1374,7 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 	newIface, newIP := parts[0], parts[1]
 
 	if newIface != activeIface {
-		// Do not keep attributing traffic to the previous AP during retries.
+		// 重试期间停止把流量归到原热点接口。
 		m4Writer.hotspotDown()
 		if throttle != nil {
 			throttle.resetActiveIface()
@@ -1391,13 +1391,13 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 	now := nowFn()
 	onlineAcc.sample(now)
 	m4Writer.tick(newIface, now)
-	// If sysfs is temporarily hidden, allow passive discovery to continue
-	// but do not trigger writes without an interface-generation token.
+	// 暂时看不到 sysfs 时可继续被动发现设备，
+	// 但无法确认接口代次时不能触发写操作。
 	idx := readPositiveIfIndex(newIface)
 	if idx <= 0 {
 		return intervalRecovery
 	}
-	// Refresh an evicted snapshot without defeating failure backoff.
+	// 补查已被清除的快照，同时遵守失败后的退避时间。
 	proof, valid := activeCapabilities(natRunDir, newIface, idx, now)
 	if aux.cap.due(newIface, now) || !valid && aux.cap.retry == 0 {
 		res := runActionFn("capability_probe", newIface)
@@ -1410,8 +1410,8 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		if res.exitCode != 0 || res.err != nil || !valid {
 			aux.cap.failed(newIface, now)
 		} else {
-			// A previously unsupported uplink may now be usable, even on
-			// the same generation. Check it in this round.
+			// 即使接口代次不变，原先不支持的上行功能也可能恢复。
+			// 本轮就要重新检查上行。
 			aux.lastUplink = time.Time{}
 			aux.cap.mark(newIface, proof.when)
 		}
