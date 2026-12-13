@@ -310,10 +310,16 @@ func statsHealth(hncDir string, env shEnv, st *shState, now time.Time) map[strin
 		sampleAge = age
 	}
 
-	guard := readOffloadGuard(hncDir)
-	guardActive, _ := guard["fallback_active"].(bool)
+	guard := currentOffloadGuard(hncDir, now)
+	if guard["iface"] != hs {
+		guard = nil
+	}
+	guardActive := offloadIntervening(guard)
 	guardMode, _ := guard["mode"].(string)
 	offloadState, _ := guard["offload_state"].(string)
+	if guard == nil || (offloadState == "ACTIVE" && guard["sample_available"] != true) {
+		offloadState = "UNKNOWN"
+	}
 
 	cfg := puLoadConfig(hncDir)
 	mode := cfg.netstatsMode()
@@ -359,6 +365,7 @@ func statsHealth(hncDir string, env shEnv, st *shState, now time.Time) map[strin
 		"last_stats_sample_age":     sampleAge,
 		"clock_sane":                in.ClockSane,
 		"offload_guard_active":      guardActive,
+		"offload_guard_known":       guard != nil,
 		"offload_guard_mode":        guardMode,
 		"offload_state":             offloadState,
 		"offload_gap_pct":           gap,

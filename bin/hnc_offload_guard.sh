@@ -389,10 +389,17 @@ slowpath_restore_ipc_only() {
 # v5.40.0 T2 第 4 项: ifb0 mirred 已迁至 prio 2 (pref 2)!
 # 仅当旧版或无 pref 标记的 mirred 占在 pref 1 时才返回 0(阻塞 clsact); 若 mirred 明确在 pref 2+ 则返回 1(放行 clsact)!
 pref1_held_by_mirred() {
-    local ifc="$1" dump
-    command -v tc >/dev/null 2>&1 || return 1
-    dump=$(tc filter show dev "$ifc" ingress 2>/dev/null)
-    [ -z "$dump" ] && dump=$(tc filter show dev "$ifc" parent ffff: 2>/dev/null)
+    local ifc="$1" dump candidate tc_bin="${TC_BIN:-}"
+    # BusyBox standalone ash may resolve its incomplete tc applet before
+    # PATH. Use the same explicit binary selection as tc_manager.
+    if [ -z "$tc_bin" ]; then
+        for candidate in "$HNC_DIR/bin/hnc_tc" "$HNC_DIR/bin/tc" /system/bin/tc /vendor/bin/tc /system/xbin/tc; do
+            [ -x "$candidate" ] && { tc_bin=$candidate; break; }
+        done
+    fi
+    [ -n "$tc_bin" ] || tc_bin=$(command -v tc 2>/dev/null) || return 1
+    dump=$("$tc_bin" filter show dev "$ifc" ingress 2>/dev/null)
+    [ -z "$dump" ] && dump=$("$tc_bin" filter show dev "$ifc" parent ffff: 2>/dev/null)
     [ -n "$dump" ] || return 1
     printf '%s\n' "$dump" | awk -v ifb="$IFB_IFACE" '
         BEGIN { cur = 0; hit = 0; ifb_lc = tolower(ifb) }

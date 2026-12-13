@@ -902,7 +902,7 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 
 	// 1. 读取配置与在线设备元数据
 	var readHealth dpReadHealth
-	specs, quicBlockCfg := dpLoadSpecsWithHealth(env, &readHealth)
+	specs, _ := dpLoadSpecsWithHealth(env, &readHealth)
 	if hotspotActive && env.Ifindex != nil {
 		readHealth.downIndex = env.Ifindex(iface)
 		readHealth.upIndex = env.Ifindex(uplinkIface)
@@ -973,7 +973,11 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 	markLayout, low16Protected := checkNetdLow16Protection(iptMangleV4, iptMangleV6, tcEgressFilters)
 	offGuard, offloadRawState := dpGuardForWindow(env, iface, hotspotActive)
 	bpfMaps := dpInspectBPFMaps(env, iface, hotspotActive, tcIngressFilters, offGuard)
-	ipv6QUICControlled := dpCheckIPv6QUICControlled(quicBlockCfg, iptFilterV6)
+	// Do not run the controller twice. Use this window’s quota readback to
+	// invalidate an old IPC success when the system has restored its limit.
+	offGuard.SlowpathActive = offGuard.SlowpathActive && bpfMaps.TetherLimitReadable && bpfMaps.TetherLimitZeroed
+	ipv6QUICControlled := hotspotActive && readHealth.downIndex > 0 && env.Ifindex != nil &&
+		env.Ifindex(iface) == readHealth.downIndex && dpCheckIPv6QUICControlled(readHealth.iptFilterV6OK, iptFilterV6, iface)
 
 	downEvidence := dpParseRootEvidence(tcEgressFilters, false)
 	upEvidence := dpParseRootEvidence(tcIFBFilters, true)
@@ -2097,63 +2101,73 @@ func parseTetherLimitMapZeroed(raw string) (entries int, allZero, parsed bool) {
 	if text == "" {
 		return 0, false, false
 	}
+	seen := make(map[uint64]bool)
+	allZero = true
 	if strings.HasPrefix(text, "[") {
 		var arr []map[string]any
-		if json.Unmarshal([]byte(text), &arr) != nil {
+		dec := json.NewDecoder(strings.NewReader(text))
+		dec.UseNumber()
+		if dec.Decode(&arr) != nil || len(arr) > 256 || strings.TrimSpace(text[dec.InputOffset():]) != "" {
 			return 0, false, false
 		}
-		zero := true
 		for _, elem := range arr {
-			if elem["value"] == nil {
+			key, ok := dpUnsignedMapValue(elem["key"], 32)
+			value, vok := dpUnsignedMapValue(elem["value"], 64)
+			if !ok || !vok || seen[key] {
 				return 0, false, false
 			}
-			if !dpLimitValueIsZero(elem["value"]) {
-				zero = false
-			}
+			seen[key] = true
+			allZero = allZero && value == 0
 		}
-		return len(arr), len(arr) > 0 && zero, true
+		return len(arr), len(arr) > 0 && allZero, true
 	}
-	allZero = true
 	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		key, value, ok := strings.Cut(line, ":")
-		if _, e := strconv.ParseUint(strings.TrimSpace(key), 10, 32); !ok || e != nil {
+		k, v, found := strings.Cut(line, ":")
+		key, err := strconv.ParseUint(strings.TrimSpace(k), 10, 32)
+		v = strings.TrimSpace(v)
+		if strings.HasPrefix(v, "{") && strings.HasSuffix(v, "}") {
+			v = strings.TrimSpace(v[1 : len(v)-1])
+		}
+		val, verr := strconv.ParseUint(v, 0, 64)
+		if !found || err != nil || verr != nil || seen[key] || entries >= 256 {
 			return 0, false, false
 		}
-		v, e := strconv.ParseUint(strings.TrimSpace(value), 0, 64)
-		if e != nil {
-			return 0, false, false
-		}
+		seen[key] = true
 		entries++
-		if v != 0 {
-			allZero = false
-		}
+		allZero = allZero && val == 0
 	}
 	return entries, entries > 0 && allZero, entries > 0
 }
 
-func dpLimitValueIsZero(v interface{}) bool {
-	switch tv := v.(type) {
-	case float64:
-		return tv == 0
+// bpftool can print scalars or byte arrays. Both Android ABIs supported
+// by this module use little-endian words, including 64-bit tether quotas.
+func dpUnsignedMapValue(v any, bits int) (uint64, bool) {
+	switch x := v.(type) {
+	case json.Number:
+		n, err := strconv.ParseUint(x.String(), 10, bits)
+		return n, err == nil
 	case string:
-		u, err := strconv.ParseUint(strings.TrimSpace(tv), 0, 64)
-		return err == nil && u == 0
-	case []interface{}:
-		if len(tv) == 0 {
-			return false
+		n, err := strconv.ParseUint(strings.TrimSpace(x), 0, bits)
+		return n, err == nil
+	case []any:
+		if bits == 8 || len(x) != bits/8 {
+			return 0, false
 		}
-		for _, b := range tv {
-			if !dpLimitValueIsZero(b) {
-				return false
+		var word uint64
+		for i, b := range x {
+			n, ok := dpUnsignedMapValue(b, 8)
+			if !ok {
+				return 0, false
 			}
+			word |= n << (8 * i)
 		}
-		return true
+		return word, true
 	}
-	return false
+	return 0, false
 }
 
 // parseIngressPrioLayout 解析 `tc filter show dev <iface> ingress`, 验证:
@@ -2327,11 +2341,19 @@ func dpInspectOffloadGuard(env *dpVerifyEnv) (DataplaneOffloadGuard, string) {
 	return dpParseOffloadGuard(env, dpReadJSONMap(env, filepath.Join(env.HNCDir, "run", "offload_guard.json")))
 }
 func dpGuardForWindow(env *dpVerifyEnv, iface string, active bool) (DataplaneOffloadGuard, string) {
-	m := dpReadJSONMap(env, filepath.Join(env.HNCDir, "run", "offload_guard.json"))
+	m := readOffloadGuard(env.HNCDir)
 	og, state := dpParseOffloadGuard(env, m)
-	if !active || !offloadFreshAt(m, iface, !active, offloadSampleTTL, env.Now()) {
+	if !active || m["generation_current"] != true || !offloadFreshAt(m, iface, !active, offloadSampleTTL, env.Now()) {
 		return DataplaneOffloadGuard{Mode: og.Mode, HWNAT: "unknown", Stale: true}, "UNKNOWN"
 	}
+	if state == "ACTIVE" && m["sample_available"] != true {
+		state = "UNKNOWN"
+	}
+	if m["hwnat"] == nil {
+		og.HWNAT = "unknown"
+	}
+	og.SlowpathActive = offloadIntervening(m) && m["slowpath"] == "ok"
+	og.TetherOffloadDisabled = og.TetherOffloadDisabled && m["tether_setting_known"] == true
 	return og, state
 }
 func dpParseOffloadGuard(env *dpVerifyEnv, m map[string]any) (DataplaneOffloadGuard, string) {
@@ -2363,49 +2385,66 @@ func dpParseOffloadGuard(env *dpVerifyEnv, m map[string]any) (DataplaneOffloadGu
 	}, rawState
 }
 
-func isIptChainIdentByte(c byte) bool {
-	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
-}
-
-func hasExactIptChainToken(s, chain string) bool {
-	if s == "" || chain == "" {
+// Match the global chain as installed by quic_block_sync.sh, not a
+// configured switch or another chain mentioning port 443. This confirms
+// the hook and rule, not traffic or hardware forwarding behaviour.
+func dpCheckIPv6QUICControlled(readable bool, table, iface string) bool {
+	if !readable || !isValidHotspotIfaceName(iface) {
 		return false
 	}
-	for off := 0; off < len(s); {
-		idx := strings.Index(s[off:], chain)
-		if idx < 0 {
-			return false
-		}
-		pos := off + idx
-		end := pos + len(chain)
-		leftOK := pos == 0 || !isIptChainIdentByte(s[pos-1])
-		rightOK := end == len(s) || !isIptChainIdentByte(s[end])
-		if leftOK && rightOK {
-			return true
-		}
-		off = pos + 1
-	}
-	return false
-}
-
-func dpCheckIPv6QUICControlled(quicBlockCfg bool, iptFilterV6 string) bool {
-	if iptFilterV6 == "" {
-		return quicBlockCfg
-	}
-	hasGlobalChain := false
-	hasPort443OutsideAppLim := false
-	for _, line := range strings.Split(iptFilterV6, "\n") {
-		if strings.Contains(line, "HNC_QUIC_APPLIM") {
+	defined, linked, rule := false, false, false
+	for _, ln := range strings.Split(table, "\n") {
+		fields := strings.Fields(ln)
+		if len(fields) < 2 {
 			continue
 		}
-		if hasExactIptChainToken(line, "HNC_QUIC") {
-			hasGlobalChain = true
+		if fields[0] == "-N" && fields[1] == "HNC_QUIC" && len(fields) == 2 {
+			defined = true
+			continue
 		}
-		if strings.Contains(line, "443") {
-			hasPort443OutsideAppLim = true
+		if fields[0] != "-A" {
+			continue
+		}
+		switch fields[1] {
+		case "FORWARD":
+			if linked {
+				continue
+			}
+			f := fields[2:]
+			if len(f) == 4 && f[0] == "-i" && f[1] == iface {
+				f = f[2:]
+			}
+			if len(f) == 2 && f[0] == "-j" {
+				switch f[1] {
+				case "HNC_QUIC":
+					linked = true
+				case "ACCEPT", "RETURN", "DROP", "REJECT":
+					return false
+				}
+			}
+		case "HNC_QUIC":
+			if rule {
+				continue
+			}
+			if len(fields) < 10 || fields[2] != "-i" || fields[3] != iface || fields[4] != "-p" || fields[5] != "udp" {
+				return false
+			}
+			f := fields[6:]
+			if f[0] == "-m" && f[1] == "udp" {
+				f = f[2:]
+			}
+			if len(f) < 4 || f[0] != "--dport" || f[1] != "443" || f[2] != "-j" {
+				return false
+			}
+			switch strings.Join(f[3:], " ") {
+			case "DROP", "REJECT", "REJECT --reject-with icmp6-port-unreachable":
+				rule = true
+			default:
+				return false
+			}
 		}
 	}
-	return hasGlobalChain && hasPort443OutsideAppLim
+	return defined && linked && rule
 }
 
 // ── 辅助映射与格式化纯函数 ────────────────────────────────────────────

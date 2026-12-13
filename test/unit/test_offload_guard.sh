@@ -37,7 +37,7 @@ STUB
     chmod +x "$HNC_TEST_DIR/stub/tc"
 }
 grun() {
-    HNC_TEST_MODE=1 HNC_DIR="$HNC_TEST_DIR" HNC_SYS_NET="$HNC_TEST_DIR/sysnet" \
+    HNC_TEST_MODE=1 HNC_DIR="$HNC_TEST_DIR" HNC_SYS_NET="$HNC_TEST_DIR/sysnet" TC_BIN="$HNC_TEST_DIR/stub/tc" \
     HNC_GUARD_CHECK_CMD="cat $HNC_TEST_DIR/check_state" PATH="$HNC_TEST_DIR/stub:$PATH" \
         sh "$GSCRIPT" "$@" 2>/dev/null
 }
@@ -160,7 +160,7 @@ grun apply >/dev/null
 
 test_start "offload guard: daemon 子命令已删(回 usage), apply 不起任何后台进程"
 gseed '{"clsact_bpf_mode":"auto"}'
-timeout 10 env HNC_TEST_MODE=1 HNC_DIR="$HNC_TEST_DIR" HNC_SYS_NET="$HNC_TEST_DIR/sysnet" \
+timeout 10 env HNC_TEST_MODE=1 HNC_DIR="$HNC_TEST_DIR" HNC_SYS_NET="$HNC_TEST_DIR/sysnet" TC_BIN="$HNC_TEST_DIR/stub/tc" \
     HNC_GUARD_CHECK_CMD="cat $HNC_TEST_DIR/check_state" PATH="$HNC_TEST_DIR/stub:$PATH" \
     sh "$GSCRIPT" daemon >/dev/null 2>&1; rc=$?
 HNC_GUARD_SPAWN_LOG="$HNC_TEST_DIR/spawn.log" grun apply >/dev/null 2>&1

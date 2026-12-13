@@ -232,7 +232,7 @@ func TestDataplaneVerifyFourVerdictsAndDelta(t *testing.T) {
 			case strings.Contains(joined, "ip6tables -w 2 -t mangle -S"):
 				return "-A HNC_MARK -m mac --mac-source AA:BB:CC:DD:EE:01 -j CONNMARK --set-xmark 0x00810000/0x00ff0000\n", nil
 			case strings.Contains(joined, "ip6tables -w 2 -t filter -S"):
-				return "-A HNC_QUIC -i wlan2 -p udp -m udp --dport 443 -j REJECT --reject-with icmp6-port-unreachable\n", nil
+				return "-N HNC_QUIC\n-A FORWARD -j HNC_QUIC\n-A HNC_QUIC -i wlan2 -p udp -m udp --dport 443 -j REJECT --reject-with icmp6-port-unreachable\n", nil
 			}
 			return "", nil
 		},
@@ -563,15 +563,15 @@ func TestCheckIPv6QUICControlledExactChainMatch(t *testing.T) {
 		"-A HNC_QUIC_APPLIM -m mac --mac-source aa:bb:cc:dd:ee:01 -p udp -m udp --dport 443 -d 2400:3200::1/128 -j REJECT --reject-with icmp6-port-unreachable\n"
 
 	// 1. 仅含单应用限速链 HNC_QUIC_APPLIM 且 quic_block=false 时, IPv6QUICControlled 必须为 false
-	if dpCheckIPv6QUICControlled(false, appLimOnly) {
+	if dpCheckIPv6QUICControlled(false, appLimOnly, "wlan2") {
 		t.Fatalf("dpCheckIPv6QUICControlled(false, HNC_QUIC_APPLIM) must be false")
 	}
-	if dpCheckIPv6QUICControlled(true, appLimOnly) {
+	if dpCheckIPv6QUICControlled(true, appLimOnly, "wlan2") {
 		t.Fatalf("dpCheckIPv6QUICControlled(true, HNC_QUIC_APPLIM without HNC_QUIC) must be false")
 	}
 
 	// 2. 存在空的 HNC_QUIC 链定义但 443 规则仅在 HNC_QUIC_APPLIM 中时, 仍为 false
-	if dpCheckIPv6QUICControlled(false, "-N HNC_QUIC\n-A FORWARD -j HNC_QUIC\n"+appLimOnly) {
+	if dpCheckIPv6QUICControlled(true, "-N HNC_QUIC\n-A FORWARD -j HNC_QUIC\n"+appLimOnly, "wlan2") {
 		t.Fatalf("empty HNC_QUIC chain + HNC_QUIC_APPLIM 443 rule must be false")
 	}
 
@@ -579,10 +579,13 @@ func TestCheckIPv6QUICControlledExactChainMatch(t *testing.T) {
 	globalQUIC := "-N HNC_QUIC\n" +
 		"-A FORWARD -j HNC_QUIC\n" +
 		"-A HNC_QUIC -i wlan2 -p udp -m udp --dport 443 -j REJECT --reject-with icmp6-port-unreachable\n"
-	if !dpCheckIPv6QUICControlled(false, globalQUIC) {
+	if dpCheckIPv6QUICControlled(false, globalQUIC, "wlan2") {
+		t.Fatal("non-zero command with stdout claimed a verified rule")
+	}
+	if !dpCheckIPv6QUICControlled(true, globalQUIC, "wlan2") {
 		t.Fatalf("expected true when global HNC_QUIC 443 rule is present")
 	}
-	if !dpCheckIPv6QUICControlled(true, appLimOnly+globalQUIC) {
+	if !dpCheckIPv6QUICControlled(true, appLimOnly+globalQUIC, "wlan2") {
 		t.Fatalf("expected true when both HNC_QUIC_APPLIM and global HNC_QUIC 443 rules are present")
 	}
 

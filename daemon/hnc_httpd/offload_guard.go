@@ -58,6 +58,9 @@ func guardBootMatches(id any) bool {
 // Older status files can still describe a sample. Only new status files
 // with a confirmed boot and a current hotspot generation can prove control.
 func readOffloadGuard(hncDir string) map[string]any {
+	if hncDir == "" {
+		return nil
+	}
 	b, st := readOffloadSnapshot(offloadGuardPath(hncDir), 4096)
 	m := flatProbeFields(string(b))
 	if m == nil {
@@ -76,7 +79,9 @@ func readOffloadGuard(hncDir string) map[string]any {
 	if id, ok := m["boot_id"]; ok {
 		delete(m, "boot_id")
 		state, err := os.Lstat(filepath.Join(hncDir, "run", "hnc_state"))
-		m["generation_current"] = err == nil && state.Mode().IsRegular() && !state.ModTime().After(st.ModTime()) && guardBootMatches(id)
+		_, pauseErr := os.Lstat(filepath.Join(hncDir, "data", "hnc.paused"))
+		m["generation_current"] = os.IsNotExist(pauseErr) && err == nil && state.Mode().IsRegular() &&
+			!state.ModTime().After(st.ModTime()) && guardBootMatches(id)
 	}
 	return m
 }
@@ -85,6 +90,9 @@ const offloadSampleTTL = 90 * time.Second
 
 // hnc_state 是状态机发布的物理接口。不能用缓存中过期的 ACTIVE 冒充新一代的流量。
 func offloadBinding(hncDir string) (iface string, down bool) {
+	if hncDir == "" {
+		return "", false
+	}
 	b, st := readOffloadSnapshot(filepath.Join(hncDir, "run", "hnc_state"), 128)
 	if st == nil {
 		return "", false
@@ -140,7 +148,7 @@ func offloadFreshAt(g map[string]any, iface string, down bool, maxAge time.Durat
 	if bound && iface != "" && (!valid || idx <= 0) {
 		return false
 	}
-	if idx > 0 && (!isValidHotspotIfaceName(iface) || int64(sysIfindex(iface)) != idx) {
+	if idx > 0 && (!isValidHotspotIfaceName(iface) || int64(offloadIfindex(iface)) != idx) {
 		return false
 	}
 	switch state {
@@ -206,17 +214,34 @@ func clsactCount(v any, limit int) (int, bool) {
 	return int(i), true
 }
 
+// Use the same resolution as the native ingress preflight. Some ROMs
+// grant RTNL read access but restrict the sysfs ifindex file.
+func offloadIfindex(iface string) int {
+	if !isValidHotspotIfaceName(iface) {
+		return 0
+	}
+	idx, err := nlResolveIfaceIndexFn(iface)
+	if err != nil {
+		return 0
+	}
+	return idx
+}
+
+func controllerProbeEnv(dir string) *dpVerifyEnv {
+	env := realDPVerifyEnv(&server{hncDir: dir})
+	env.Ifindex = offloadIfindex
+	return env
+}
+
 func readControllerProbe(env *dpVerifyEnv, iface, option string) (clsactCheckResult, map[string]any) {
 	r := clsactCheckResult{Iface: iface, Reason: "iface_unavailable"}
 	if env == nil || env.HNCDir == "" || env.Ifindex == nil || env.ReadFile == nil || !isValidHotspotIfaceName(iface) {
 		return r, nil
 	}
-	current := func() bool {
-		raw, err := env.ReadFile(filepath.Join(env.HNCDir, "run", "hnc_state"))
-		return err == nil && strings.TrimSpace(string(raw)) == "ACTIVE:"+iface
-	}
+	statePath := filepath.Join(env.HNCDir, "run", "hnc_state")
+	before, st := readOffloadSnapshot(statePath, 128)
 	idx := env.Ifindex(iface)
-	if idx <= 0 || !current() {
+	if idx <= 0 || st == nil || strings.TrimSpace(string(before)) != "ACTIVE:"+iface {
 		return r, nil
 	}
 	r.Reason = "check_unavailable"
@@ -229,7 +254,9 @@ func readControllerProbe(env *dpVerifyEnv, iface, option string) (clsactCheckRes
 		args = append(args, option)
 	}
 	raw, err := dpRunQuickErr(env, ctl, args...)
-	if env.Ifindex(iface) != idx || !current() {
+	after, current := readOffloadSnapshot(statePath, 128)
+	if env.Ifindex(iface) != idx || current == nil || !os.SameFile(st, current) ||
+		!st.ModTime().Equal(current.ModTime()) || string(before) != string(after) {
 		r.Reason = "iface_changed"
 		return r, nil
 	}
@@ -317,17 +344,11 @@ func verifyCurrentOffload(hncDir, iface string) bool {
 	if hncDir == "" || !isValidHotspotIfaceName(iface) {
 		return false
 	}
-	if _, err := os.Lstat(filepath.Join(hncDir, "data", "hnc.paused")); !os.IsNotExist(err) {
-		return false
-	}
 	g := readOffloadGuard(hncDir)
 	if !offloadControlCandidate(g, iface) {
 		return false
 	}
-	if current, _ := offloadBinding(hncDir); current != iface {
-		return false
-	}
-	env := realDPVerifyEnv(&server{hncDir: hncDir})
+	env := controllerProbeEnv(hncDir)
 	_, quota := readControllerProbe(env, iface, "--quota")
 	entries, ok := clsactCount(quota["tether_limit_entries"], 256)
 	nonzero, nok := clsactCount(quota["tether_limit_nonzero"], 256)
@@ -336,4 +357,24 @@ func verifyCurrentOffload(hncDir, iface string) bool {
 	}
 	after := readOffloadGuard(hncDir)
 	return after["last_check"] == g["last_check"] && after["ifindex"] == g["ifindex"] && offloadControlCandidate(after, iface)
+}
+
+// Consumers that display intervention require a bound, current sample.
+// Keep this separate from raw, potentially historical config diagnostics.
+func currentOffloadGuard(dir string, now time.Time) map[string]any {
+	iface, down := offloadBinding(dir)
+	if iface == "" || down {
+		return nil
+	}
+	g := readOffloadGuard(dir)
+	if g["generation_current"] != true || !offloadFreshAt(g, iface, false, offloadSampleTTL, now) {
+		return nil
+	}
+	return g
+}
+
+// This describes the guard refresh cadence, not measured forwarding.
+func offloadIntervening(g map[string]any) bool {
+	return (g["mode"] == "on" || g["mode"] == "auto") && g["fallback_active"] == true &&
+		(g["slowpath"] == "ok" || g["hwnat"] == "disabled")
 }

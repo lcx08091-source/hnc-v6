@@ -570,11 +570,11 @@ func (s *server) powerReport(now time.Time) map[string]interface{} {
 	}
 	loops := powerLoopsView(a, f, now)
 	// 镜像条目里只有 shell 知道的状态: offload guard 兜底中时永远 60s 重申
-	if g := readOffloadGuard(s.hncDir); g != nil && g["fallback_active"] == true {
+	if offloadIntervening(currentOffloadGuard(s.hncDir, now)) {
 		for i := range loops {
 			if loops[i].Name == "offload_guard" {
 				loops[i].CurrentS, loops[i].Multiplier = loops[i].BaseS, 1
-				loops[i].Reason = "兜底生效中: 每 60s 重申 limit_map(不随状态放慢)"
+				loops[i].Reason = "兜底策略按基础周期复核，实际效果需看流量统计"
 			}
 		}
 	}

@@ -1460,7 +1460,25 @@ func TestRC10IPv6DownlinkMarkAppLimitAutoMidAndTierRefresh(t *testing.T) {
 			return nil
 		})
 	})
+	oldIndex := nlResolveIfaceIndexFn
+	nlResolveIfaceIndexFn = func(name string) (int, error) {
+		if name == "wlan2" {
+			return 11, nil
+		}
+		return 0, errors.New("unknown interface")
+	}
+	defer func() { WaitDataplaneTierRefreshIdle(); nlResolveIfaceIndexFn = oldIndex }()
 	clearDataplaneTierCache(dir)
+	RefreshDataplaneTierIfNeeded(dir, "wlan2")
+	WaitDataplaneTierRefreshIdle()
+	if got := CurrentDataplaneTierStatus().ActiveTier; got != DataplaneTierNativeNetlink {
+		t.Fatalf("legacy markers promoted tier to %s", got)
+	}
+	// Use the live controller protocol in both directions, with a guard
+	// bound to the same generation. The renewal changes the cache signature.
+	writeProbeController(t, dir, "wlan2", 11)
+	writeFileT(t, offloadGuardPath(dir), clsactReportText(verifiedGuardFixture(t, "wlan2", 11, time.Now())))
+
 	RefreshDataplaneTierIfNeeded(dir, "wlan2")
 	WaitDataplaneTierRefreshIdle()
 	if gotTier := CurrentDataplaneTierStatus().ActiveTier; gotTier != DataplaneTierEDT {

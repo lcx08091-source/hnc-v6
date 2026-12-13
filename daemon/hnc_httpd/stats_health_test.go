@@ -90,9 +90,9 @@ func TestStatsHealthGather(t *testing.T) {
 	ipt := uint64(5000)
 	jump := true
 	env := shEnv{
-		hotspotIface: func() string { return "wlan2" },
+		hotspotIface: func() string { return "lo" },
 		readNetDev: func() ([]byte, error) {
-			return []byte(fmt.Sprintf(" wlan2: %d 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", hsBytes)), nil
+			return []byte(fmt.Sprintf(" lo: %d 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", hsBytes)), nil
 		},
 		iptForward: func() (string, error) {
 			out := "Chain FORWARD (policy ACCEPT 1 packets, 2 bytes)\n"
@@ -103,8 +103,7 @@ func TestStatsHealthGather(t *testing.T) {
 		},
 		ctAcct: func() int { return 1 },
 	}
-	os.WriteFile(filepath.Join(dir, "run", "offload_guard.json"),
-		[]byte(`{"mode":"auto","offload_state":"ACTIVE","fallback_active":true,"last_check":1}`), 0o644)
+	testGuardSnapshot(t, dir, now)
 	st := &shState{}
 
 	h := statsHealth(dir, env, st, now)
@@ -123,6 +122,9 @@ func TestStatsHealthGather(t *testing.T) {
 	ctEvents.mu.Unlock()
 	hsBytes += 16 << 20
 	h = statsHealth(dir, env, st, now.Add(2*time.Minute))
+	if h["offload_guard_active"] != false || h["offload_guard_known"] != false || h["offload_state"] != "UNKNOWN" {
+		t.Errorf("expired guard accepted: %v", h)
+	}
 	if h["ct_destroy_events_per_min"] != 150.0 {
 		t.Errorf("rate %v", h["ct_destroy_events_per_min"])
 	}
