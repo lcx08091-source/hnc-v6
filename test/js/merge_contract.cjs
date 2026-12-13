@@ -2,6 +2,7 @@
 // Chromium 触控 + Go httptest。真实配置/别名/归档存储，规则通过仓库已有 fakeMergeOps 执行。
 // 仅临时目录，不联网，不执行设备命令。断链、过期回包和内容不符在传输层单独注入。
 'use strict';
+const pausePreview = require('./preview_idle.cjs');
 const assert=require('node:assert/strict'),runContract=require('./ui_contract.cjs');
 const source=String.raw`package main
 
@@ -129,10 +130,10 @@ async function verify(page,html,call) {
   });
   await page.addInitScript(()=>{window.testFetch=window.fetch.bind(window);});
   await page.goto(base+'/');
-  await page.waitForFunction(()=>S.booted && !booting && !pollBusy && tickN>0);
+  await pausePreview(page);
   await page.evaluate(async()=>{
     if (!window.__HNC_MOCK_PREVIEW__) throw Error('仅允许隔离预览');
-    clearTimeout(pollT);stopSlowPolls();await api._q;
+    await api._q;
     const fake=req,show=toast;
     window.fetch=window.testFetch;window.notices=[];
     window.toast=function(text,tone){notices.push([text,tone]);return show(...arguments);};

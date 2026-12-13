@@ -1,6 +1,7 @@
 // node test/js/vector_contract.cjs [后端仓库根目录]
 // 移动页面 + Go httptest，临时目录、热点关闭、后台循环停用；验证保存、CAS、回读和重启，不操作宿主网络。
 'use strict';
+const pausePreview = require('./preview_idle.cjs');
 const assert=require('node:assert/strict'),{createHash}=require('node:crypto'),runContract=require('./ui_contract.cjs');
 const source=String.raw`package main
 
@@ -129,10 +130,10 @@ async function verify(page,html,call) {
   });
   await page.addInitScript(()=>{window.testFetch=window.fetch.bind(window);});
   await page.goto(base+'/');
-  await page.waitForFunction(()=>S.booted&&!booting&&!pollBusy&&tickN>0);
+  await pausePreview(page);
   await page.evaluate(async()=>{
     if (!window.__HNC_MOCK_PREVIEW__)throw Error('仅允许隔离预览');
-    clearTimeout(pollT);stopSlowPolls();await api._q;
+    await api._q;
     if(v6CockpitRead) await v6CockpitRead.promise;
     const fake=req,show=toast,undo=undoToast;
     window.fetch=window.testFetch;window.notices=[];

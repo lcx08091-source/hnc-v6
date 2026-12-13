@@ -2,6 +2,7 @@
 // 移动 Chromium 和真实 Go API 配置、回读、重建服务联动。只有临时目录和固定脚本回执，
 // 设备为空，不操作任何网络规则，不代表内核或真机的隔离效果。
 'use strict';
+const pausePreview = require('./preview_idle.cjs');
 const assert=require('node:assert/strict'),runContract=require('./ui_contract.cjs');
 const source=String.raw`package main
 
@@ -119,10 +120,10 @@ async function verify(page,html,call) {
   });
   await page.addInitScript(()=>{window.testFetch=window.fetch.bind(window);});
   await page.goto(base+'/');
-  await page.waitForFunction(()=>S.booted&&!booting&&!pollBusy&&tickN>0);
+  await pausePreview(page);
   await page.evaluate(async()=>{
     if(!window.__HNC_MOCK_PREVIEW__)throw Error('只允许隔离预览');
-    clearTimeout(pollT);stopSlowPolls();await api._q;
+    await api._q;
     const fake=req,show=toast;
     window.fetch=window.testFetch;window.notices=[];
     window.toast=function(text,tone){notices.push([text,tone]);return show(...arguments);};

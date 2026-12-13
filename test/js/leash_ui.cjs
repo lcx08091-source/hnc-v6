@@ -1,6 +1,7 @@
 // node test/js/leash_ui.cjs [预览 HTML]
 // 移动 Chromium 真实页面，仅使用拦截后的演示数据验证共享下载上限、更新会话归属、预检和回执。
 'use strict';
+const pausePreview = require('./preview_idle.cjs');
 const assert=require('node:assert/strict'),{execFileSync}=require('node:child_process');
 const {chromium}=require('playwright');
 const path=require('node:path'),fs=require('node:fs'),os=require('node:os');
@@ -11,10 +12,10 @@ async function check(page,html) {
   page.on('pageerror',e=>errors.push(String(e)));
   await page.route('**/*',r=>r.request().url()===base ? r.fulfill({path:html,contentType:'text/html;charset=utf-8'}) : r.abort());
   await page.goto(base);
-  await page.waitForFunction(()=>S.booted && !booting && !pollBusy && tickN>0);
+  await pausePreview(page);
   await page.evaluate(async()=>{
     if(!window.__HNC_MOCK_PREVIEW__) throw Error('只允许隔离预览');
-    clearTimeout(pollT);stopSlowPolls();await api._q;
+    await api._q;
     if(v6CockpitRead) await v6CockpitRead.promise;
     const fake=req,show=toast,undo=undoToast;
     window.notices=[];window.writes=[];window.reads=0;window.scenario='ok';

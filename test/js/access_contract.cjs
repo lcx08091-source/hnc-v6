@@ -2,6 +2,7 @@
 // 触控页面与 Go 的入口、磁盘配置、回执和回读联测。明确隔离临时目录，
 // 防火墙脚本只输出预设的回执，不操作网络。不覆盖外层鉴权和真机防火墙效果。
 'use strict';
+const pausePreview = require('./preview_idle.cjs');
 const assert = require('node:assert/strict');
 const runContract = require('./ui_contract.cjs');
 
@@ -130,10 +131,10 @@ async function verify(page,html,call) {
   });
   await page.addInitScript(()=>{window.testFetch=window.fetch.bind(window);});
   await page.goto(base+'/');
-  await page.waitForFunction(()=>S.booted && !booting && !pollBusy && tickN>0);
+  await pausePreview(page);
   await page.evaluate(async()=>{
     if (!window.__HNC_MOCK_PREVIEW__) throw Error('仅允许隔离预览');
-    clearTimeout(pollT); stopSlowPolls(); await api._q;
+    await api._q;
     const local=req,show=toast;
     window.fetch=window.testFetch; window.notices=[];
     window.toast=function(text,tone){notices.push([text,tone]);return show(...arguments);};
