@@ -276,3 +276,33 @@ if [ "$queue_rc" = 14 ] && [ -f "$HNC_DIR/fired" ] && [ -e "$HNC_DIR/run/tc_rest
     grep -qx 'fq_codel limit 2048' "$HNC_DIR/tc-wlan2.leaf"; then test_pass
 else test_fail "跨代修改新口叶子或误报 SQM 成功，rc=$queue_rc"; fi
 mock_teardown
+
+test_start "同一 /22 热点内换址：十六进制 644002e2 与 64400200 不可按科学计数法比较"
+queue_env620
+for dev in wlan2 ifb0; do sed -i 's/c0a82b05/644002e2/' "$HNC_DIR/tc-$dev.filters"; done
+HNC_CLIENT_MAC=aa:bb:cc:00:00:05 queue_run620 delay 100.64.2.0
+if [ "$queue_rc" = 0 ] &&
+    grep -q '64400200/ffffffff at 16' "$HNC_DIR/tc-wlan2.filters" &&
+    grep -q '64400200/ffffffff at 12' "$HNC_DIR/tc-ifb0.filters" &&
+    ! grep -q '644002e2' "$HNC_DIR/tc-wlan2.filters" "$HNC_DIR/tc-ifb0.filters" &&
+    ! grep -q '^tc|class change' "$MOCK_LOG"; then test_pass
+else test_fail "原地址 100.64.2.226 与新地址 100.64.2.0 被判为同一值，rc=$queue_rc"; fi
+mock_teardown
+
+test_start "同一设备有多个原 IPv4 时，换址不得把多行记录作为 awk 的单个参数"
+queue_env620
+for dev in wlan2 ifb0; do
+    if [ "$dev" = wlan2 ]; then off=16; else off=12; fi
+    cat >> "$HNC_DIR/tc-$dev.filters" <<ROWS
+filter protocol ip pref 105 u32 chain 0 fh 800::806 order 2054 flowid 1:5
+  match c0a82b06/ffffffff at $off
+ROWS
+done
+HNC_CLIENT_MAC=aa:bb:cc:00:00:05 queue_run620 delay 192.168.43.9
+if [ "$queue_rc" = 0 ] &&
+    grep -q 'c0a82b09/ffffffff at 16' "$HNC_DIR/tc-wlan2.filters" &&
+    grep -q 'c0a82b09/ffffffff at 12' "$HNC_DIR/tc-ifb0.filters" &&
+    ! grep -Eq 'c0a82b0[56]' "$HNC_DIR/tc-wlan2.filters" "$HNC_DIR/tc-ifb0.filters" &&
+    [ "$(grep -c 'filter del .* protocol ip pref 105 handle 800::80[56] u32' "$MOCK_LOG")" = 4 ]; then test_pass
+else test_fail "多行旧地址清理失败或越过分类器归属，rc=$queue_rc"; fi
+mock_teardown

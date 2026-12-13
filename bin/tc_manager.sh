@@ -858,7 +858,8 @@ tc_filter_u32_set() {
         if [ -z "$rows" ] || [ "${rows#* }" = "$key" ]; then return 0; fi
         tc_device_class_owned "$dev" "$cid" || return 2
     fi
-    if ! printf '%s\n' "$rows" | awk -v k="$key" '$2==k{ok=1} END{exit !ok}'; then
+    # 例如 644002e2 与 64400200 会被 awk 当成相同数字。加前缀强制按原串比较。
+    if ! printf '%s\n' "$rows" | awk -v k="$key" '("ip/" $2)==("ip/" k){ok=1} END{exit !ok}'; then
         before=$rows
         tc_ifindex "$dev" "$idx" || return 2
         if ! tc filter add dev "$dev" parent 1: protocol ip prio "$prio" u32 \
@@ -869,9 +870,12 @@ tc_filter_u32_set() {
         fi
         rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") || return 2
         # 写入期间同一 handle 可能被复用。回读除本次新增地址外只能包含已知旧行。
-        if ! printf '%s\n' "$rows" | awk -v k="$key" -v old="$before" '
-            BEGIN{n=split(old,a,"\n");for(i=1;i<=n;i++)seen[a[i]]=1}
-            $2==k{ok++;next}
+        # 旧行只含已验证的句柄和八位十六进制地址，单独的 "-" 不可能是记录。
+        # 部分 Android awk 拒绝 -v 参数中包含换行。
+        if ! printf '%s\n' "$before" - "$rows" | awk -v k="$key" '
+            $0=="-"{current=1; next}
+            !current{seen[$0]=1; next}
+            ("ip/" $2)==("ip/" k){ok++;next}
             !($0 in seen){bad=1}
             END{exit (ok!=1 || bad)}'; then
             [ -n "$before" ] || return 2
@@ -894,7 +898,7 @@ $rows
 EOF
     if [ "$changed" = 1 ]; then
         rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") || return 2
-        printf '%s\n' "$rows" | awk -v k="$key" '$2==k{ok++} END{exit !(ok==1&&NR==1)}' || return 2
+        printf '%s\n' "$rows" | awk -v k="$key" '("ip/" $2)==("ip/" k){ok++} END{exit !(ok==1&&NR==1)}' || return 2
     fi
     tc_ifindex "$dev" "$idx" || return 2
     return 0
