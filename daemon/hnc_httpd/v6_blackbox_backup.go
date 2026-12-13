@@ -89,6 +89,8 @@ type BlackboxFrame struct {
 	BaseRTTMs        float64  `json:"base_rtt_ms"`
 	DeltaRTTMs       float64  `json:"delta_rtt_ms"`
 	JitterMs         float64  `json:"jitter_ms"`
+	JitterSampleOK   bool     `json:"jitter_sample_ok"`
+	JitterSampledAt  int64    `json:"jitter_sampled_at"`
 	TotalRxBps       int64    `json:"total_rx_bps"`
 	TotalTxBps       int64    `json:"total_tx_bps"`
 	ActualDownBps    int64    `json:"actual_down_bps,omitempty"`
@@ -149,6 +151,7 @@ type BlackboxIncident struct {
 
 // BlackboxTickInput 封装一次 200ms 采样的原始输入。
 type BlackboxTickInput struct {
+	rttSampledAtMs  int64
 	Now             time.Time
 	RTTProbeActive  bool
 	RTTMs           float64
@@ -177,6 +180,7 @@ type JitterBlackbox struct {
 	lastTickUnixMs   atomic.Int64
 	lastSpikeUnixMs  atomic.Int64
 	latestJitterBits atomic.Uint64
+	latestJitterAtMs atomic.Int64
 
 	mu             sync.RWMutex
 	ring           []BlackboxFrame
@@ -186,6 +190,7 @@ type JitterBlackbox struct {
 	incHead        int
 	incCount       int
 	prevRTTMs      float64
+	prevRTTAtMs    int64
 	hasPrevRTT     bool
 	ewmaJitterMs   float64
 	lastIncidentMs int64
@@ -207,9 +212,59 @@ func NewJitterBlackbox(ringCap, maxIncidents int) *JitterBlackbox {
 	}
 }
 
-// LatestJitterMs 无锁读取最近一次采样的平滑 RTT 抖动(ms), 供动态 QoS 控制器联动使用。
+// LatestJitterMs 供动态 QoS 使用。只有连续两个有效 RTT 样本才能计算抖动。
 func (jb *JitterBlackbox) LatestJitterMs() float64 {
-	return math.Float64frombits(jb.latestJitterBits.Load())
+	jitter, _ := jb.latestJitter(time.Now())
+	return jitter
+}
+
+// 保留无锁读取和采样零分配。写入期间时间戳为 0，读取前后须属于同一次发布。
+func (jb *JitterBlackbox) latestJitter(now time.Time) (value float64, atMs int64) {
+	atMs = jb.latestJitterAtMs.Load()
+	if atMs <= 0 || now.UnixMilli() < atMs || now.UnixMilli()-atMs > v6BlackboxAutorateMaxAgeSec*1000 {
+		return 0, 0
+	}
+	value = math.Float64frombits(jb.latestJitterBits.Load())
+	if atMs != jb.latestJitterAtMs.Load() {
+		return 0, 0
+	}
+	return value, atMs
+}
+
+func (jb *JitterBlackbox) resetJitterLocked() {
+	jb.latestJitterAtMs.Store(0)
+	jb.latestJitterBits.Store(0)
+	jb.prevRTTAtMs = 0
+	jb.prevRTTMs = 0
+	jb.hasPrevRTT = false
+	jb.ewmaJitterMs = 0
+}
+
+// 黑匣子的轮询快于 RTT 探测。重复读取同一个样本既不能使 EWMA 衰减，也不能重复触发事件。
+func (jb *JitterBlackbox) updateJitterLocked(in BlackboxTickInput, tsMs int64) (jitter float64, sampledAtMs int64, fresh bool) {
+	at := in.rttSampledAtMs
+	if at == 0 {
+		at = tsMs
+	}
+	if in.RTTMs <= 0 || at <= 0 || at > tsMs || tsMs-at > v6BlackboxAutorateMaxAgeSec*1000 {
+		jb.resetJitterLocked()
+		return 0, 0, false
+	}
+	if in.rttSampledAtMs != 0 && at == jb.prevRTTAtMs {
+		return jb.ewmaJitterMs, jb.latestJitterAtMs.Load(), false
+	}
+	if jb.hasPrevRTT && at >= jb.prevRTTAtMs && at-jb.prevRTTAtMs <= v6BlackboxAutorateMaxAgeSec*1000 {
+		diff := math.Abs(in.RTTMs - jb.prevRTTMs)
+		// RFC 3550 风格抖动估计和快速突刺包络捕获。
+		jitter = math.Max(jb.ewmaJitterMs+(diff-jb.ewmaJitterMs)/4, diff*0.75)
+		sampledAtMs = at
+	}
+	jb.prevRTTMs, jb.prevRTTAtMs = in.RTTMs, at
+	jb.hasPrevRTT, jb.ewmaJitterMs = true, jitter
+	jb.latestJitterAtMs.Store(0)
+	jb.latestJitterBits.Store(math.Float64bits(jitter))
+	jb.latestJitterAtMs.Store(sampledAtMs)
+	return jitter, sampledAtMs, true
 }
 
 func blackboxDimLabelZh(dim string) string {
@@ -503,23 +558,8 @@ func (jb *JitterBlackbox) RecordSample(in BlackboxTickInput) (BlackboxFrame, *Bl
 	jb.mu.Lock()
 	defer jb.mu.Unlock()
 
-	jitter := jb.ewmaJitterMs
-	if in.RTTMs > 0 {
-		if jb.hasPrevRTT {
-			instDiff := math.Abs(in.RTTMs - jb.prevRTTMs)
-			// RFC 3550 风格抖动估计 + 快速突刺包络捕获
-			jitter = jb.ewmaJitterMs + (instDiff-jb.ewmaJitterMs)/4.0
-			if instDiff*0.75 > jitter {
-				jitter = instDiff * 0.75
-			}
-		}
-		jb.prevRTTMs = in.RTTMs
-		jb.hasPrevRTT = true
-		jb.ewmaJitterMs = jitter
-	}
-	jb.latestJitterBits.Store(math.Float64bits(jitter))
-
-	rttSpike := deltaRTT >= v6BlackboxSpikeDeltaRTTMs || jitter >= v6BlackboxSpikeJitterMs
+	jitter, jitterAt, freshRTT := jb.updateJitterLocked(in, tsMs)
+	rttSpike := freshRTT && (deltaRTT >= v6BlackboxSpikeDeltaRTTMs || jitter >= v6BlackboxSpikeJitterMs)
 	downBwSpike := (in.CapacityBps > 0 && downUtilPct >= v6BlackboxSaturateUtilPct) ||
 		(in.CapacityBps > 0 && in.UpCapacityBps <= 0 && utilPct >= v6BlackboxSaturateUtilPct) ||
 		(in.CapacityBps <= 0 && (effDownBps+effUpBps) >= v6BlackboxBurstFloorBps*4)
@@ -561,6 +601,8 @@ func (jb *JitterBlackbox) RecordSample(in BlackboxTickInput) (BlackboxFrame, *Bl
 		BaseRTTMs:        math.Round(in.BaseRTTMs*100) / 100,
 		DeltaRTTMs:       math.Round(deltaRTT*100) / 100,
 		JitterMs:         math.Round(jitter*100) / 100,
+		JitterSampleOK:   jitterAt > 0,
+		JitterSampledAt:  jitterAt / 1000,
 		TotalRxBps:       totalRx,
 		TotalTxBps:       totalTx,
 		ActualDownBps:    in.ActualDownBps,
@@ -662,12 +704,9 @@ func (jb *JitterBlackbox) Clear() {
 	jb.count = 0
 	jb.incHead = 0
 	jb.incCount = 0
-	jb.prevRTTMs = 0
-	jb.hasPrevRTT = false
-	jb.ewmaJitterMs = 0
+	jb.resetJitterLocked()
 	jb.lastIncidentMs = 0
 	jb.mu.Unlock()
-	jb.latestJitterBits.Store(0)
 }
 
 // LatestFrameAndIncident 只读读取最近一帧飞行记录与最近一次定格事件，绝不推入空帧或冲刷环形现场(Law 7)。
@@ -729,12 +768,13 @@ const (
 )
 
 type blackboxAutorateReading struct {
-	RTTMs         float64
-	BaseRTTMs     float64
-	CapacityBps   int64
-	UpCapacityBps int64
-	ActualDownBps int64
-	ActualUpBps   int64
+	rttSampledAtMs int64
+	RTTMs          float64
+	BaseRTTMs      float64
+	CapacityBps    int64
+	UpCapacityBps  int64
+	ActualDownBps  int64
+	ActualUpBps    int64
 }
 
 func (s *server) ensureBlackboxWakeCh() chan struct{} {
@@ -973,6 +1013,7 @@ func (s *server) readBlackboxAutorate() (blackboxAutorateReading, bool) {
 	}
 	var out blackboxAutorateReading
 	out.RTTMs = ar.RTTMs
+	out.rttSampledAtMs = ar.rttSampledAtMs
 	out.BaseRTTMs = ar.BaseRTTMs
 	if ar.CurDownMbps > 0 {
 		out.CapacityBps = int64((ar.CurDownMbps * 1_000_000.0) / 8.0)
@@ -1034,6 +1075,7 @@ func (s *server) sampleBlackbox(now time.Time, force bool) (BlackboxFrame, *Blac
 	if ar, ok := s.readBlackboxAutorate(); ok {
 		in.RTTProbeActive = ar.RTTMs > 0
 		in.RTTMs = ar.RTTMs
+		in.rttSampledAtMs = ar.rttSampledAtMs
 		in.BaseRTTMs = ar.BaseRTTMs
 		in.CapacityBps = ar.CapacityBps
 		in.UpCapacityBps = ar.UpCapacityBps
@@ -1070,6 +1112,12 @@ func (s *server) sampleBlackbox(now time.Time, force bool) (BlackboxFrame, *Blac
 	s.rateMu.Unlock()
 
 	if !force && !hasTraffic && !hasSpike {
+		if in.RTTMs <= 0 {
+			// 不推入空帧，但后续不能跨过断样计算波动。
+			globalJitterBlackbox.mu.Lock()
+			globalJitterBlackbox.resetJitterLocked()
+			globalJitterBlackbox.mu.Unlock()
+		}
 		s.blackboxShortCircuits.Add(1)
 		return BlackboxFrame{}, nil
 	}
@@ -1273,6 +1321,14 @@ func (s *server) StartBlackboxFlightLoop(stop <-chan struct{}) {
 	}
 }
 
+func (s *server) blackboxJitterSnapshot() (probeActive bool, jitter float64, sampledAtMs int64) {
+	if !s.isBlackboxRTTProbeActive() {
+		return false, 0, 0
+	}
+	jitter, sampledAtMs = globalJitterBlackbox.latestJitter(time.Now())
+	return true, jitter, sampledAtMs
+}
+
 func (s *server) apiV6BlackboxGet(w http.ResponseWriter, r *http.Request) {
 	limit := 60
 	if q := strings.TrimSpace(r.URL.Query().Get("limit")); q != "" {
@@ -1282,17 +1338,20 @@ func (s *server) apiV6BlackboxGet(w http.ResponseWriter, r *http.Request) {
 	}
 	incOnly := r.URL.Query().Get("incidents_only") == "1"
 	frames, incidents := globalJitterBlackbox.Snapshot(limit, incOnly)
+	probeActive, jitter, jitterAt := s.blackboxJitterSnapshot()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                true,
-		"rtt_probe_active":  s.isBlackboxRTTProbeActive(),
+		"rtt_probe_active":  probeActive,
 		"granularity_ms":    v6BlackboxIntervalMs,
 		"ring_capacity":     v6BlackboxRingCapacity,
 		"total_ticks":       globalJitterBlackbox.totalTicks.Load(),
 		"incident_count":    globalJitterBlackbox.totalIncidents.Load(),
 		"last_tick_unix_ms": globalJitterBlackbox.lastTickUnixMs.Load(),
 		"last_spike_ms":     globalJitterBlackbox.lastSpikeUnixMs.Load(),
-		"latest_jitter_ms":  math.Round(globalJitterBlackbox.LatestJitterMs()*100) / 100,
+		"latest_jitter_ms":  math.Round(jitter*100) / 100,
+		"jitter_sample_ok":  jitterAt > 0,
+		"jitter_sampled_at": jitterAt / 1000,
 		"incidents":         incidents,
 		"frames":            frames,
 	})
@@ -2414,6 +2473,7 @@ func (s *server) v6ScreenshotPackSummary() map[string]any {
 		globalV6Subtrees.mu.RUnlock()
 	}
 	_, incidents := globalJitterBlackbox.Snapshot(0, true)
+	probeActive, jitter, jitterAt := s.blackboxJitterSnapshot()
 	var latestIncident any
 	if len(incidents) > 0 {
 		latestIncident = incidents[0]
@@ -2451,14 +2511,16 @@ func (s *server) v6ScreenshotPackSummary() map[string]any {
 			"v6_neigh_syncs":  globalV6Subtrees.v6NeighSyncs.Load(),
 		},
 		"blackbox": map[string]any{
-			"rtt_probe_active": s.isBlackboxRTTProbeActive(),
-			"granularity_ms":   v6BlackboxIntervalMs,
-			"ring_capacity":    v6BlackboxRingCapacity,
-			"total_ticks":      globalJitterBlackbox.totalTicks.Load(),
-			"incident_count":   globalJitterBlackbox.totalIncidents.Load(),
-			"latest_jitter_ms": math.Round(globalJitterBlackbox.LatestJitterMs()*100) / 100,
-			"latest_incident":  latestIncident,
-			"incidents":        recentIncidents,
+			"rtt_probe_active":  probeActive,
+			"granularity_ms":    v6BlackboxIntervalMs,
+			"ring_capacity":     v6BlackboxRingCapacity,
+			"total_ticks":       globalJitterBlackbox.totalTicks.Load(),
+			"incident_count":    globalJitterBlackbox.totalIncidents.Load(),
+			"latest_jitter_ms":  math.Round(jitter*100) / 100,
+			"jitter_sample_ok":  jitterAt > 0,
+			"jitter_sampled_at": jitterAt / 1000,
+			"latest_incident":   latestIncident,
+			"incidents":         recentIncidents,
 		},
 		"backup": map[string]any{
 			"schema_version": v6BackupSchemaVersion,
