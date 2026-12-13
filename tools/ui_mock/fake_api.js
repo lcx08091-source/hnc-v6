@@ -524,7 +524,7 @@
     _recalcMockSignalMeta();
   }
   var PU_CFG = { billing_day: 1, warn_percent: 80, plan_sim1_gb: 30, plan_sim2_gb: 100, anchor_sim1_gb: 0, anchor_sim2_gb: 0, use_netstats: 'auto' };
-  var SELF_ON = { toggle: true, auto_expand: true, auto_promote: false };
+  var SELF_ON = { toggle: true, auto_expand: true, auto_promote: false }, evalCleared = false;
   var DNS = { enabled: false, block_mode: 'nxdomain', log_queries: false, log_redact: true };
   var FG_ENGINE = 'hmm';
   var SIM = { enabled: false, devices: [] };
@@ -1423,8 +1423,12 @@
       };
     },
     '/api/stats_health': function () {
+      var guard = CFG.offload_guard, known = !!(MOCK_HS_ACTIVE && guard && guard.iface === IFACE);
       return { issues: [], precise_mode: true, ct_events_active: true, ct_destroy_events_per_min: 186, ct_poll_fallback: false, ct_acct: 1, iptables_stats_ok: true, iptables_checked: true,
-        last_stats_sample_age: 12, clock_sane: true, offload_gap_pct: 1.8, offload_kind: 'none', offload_guard_active: false, offload_guard_mode: 'auto',
+        last_stats_sample_age: 12, stats_sample_status: 'ok', stats_sample_reason: 'ok', clock_sane: true,
+        hotspot_iface: MOCK_HS_ACTIVE ? IFACE : '', offload_gap_pct: 1.8, offload_kind: 'none', offload_guard_known: known,
+        offload_guard_active: known && guard.mode !== 'off' && guard.fallback_active === true && guard.slowpath === 'active',
+        offload_guard_mode: known ? guard.mode : '',
         netstats_mode: PU_CFG.use_netstats, calibration_status: 'ok', hnc_vs_netstats_pct: -1.3, checked_at: now() - 95 };
     },
     '/api/logs': function () { return { ok: true, content: logText() }; },
@@ -1447,17 +1451,21 @@
     },
     '/api/dpi_eval': function (q) {
       var dd = +q.days === 7 ? 7 : 1, k = dd === 7 ? 6.4 : 1;
-      return { ok: true, enabled: SELF_ON.toggle, days: dd, samples: round(1842 * k), apps: dd === 7 ? 37 : 23,
+      var lan = { checked_ips: 386, paired_dual_stack: 124, cm_conflict_rate: 0.018, he_v4v6_parity: 0.976, active_escape_alerts: 0 };
+      if (!SELF_ON.toggle) return { ok: true, enabled: false, days: dd, samples: 0, apps: 0, lan_self_consistency: lan, fg_truth: { source: 'none', switches_24h: 0 } };
+      if (evalCleared) return { ok: true, enabled: true, days: dd, history_status: 'empty', samples: 0, apps: 0, lan_self_consistency: lan,
+        fg_truth: { history_status: 'empty', source: 'none', switches_24h: 0 } };
+      return { ok: true, enabled: true, days: dd, history_status: 'available', samples: round(1842 * k), apps: dd === 7 ? 37 : 23,
         methods: { combined: { coverage: 0.91, accuracy: 0.96, judged: round(1400 * k), predicted: round(1676 * k), samples: round(1842 * k) }, rule: { coverage: 0.84, accuracy: 0.97, predicted: round(1547 * k), samples: round(1842 * k), judged: round(1300 * k) },
           fp: { coverage: 0.31, accuracy: 0.92, predicted: round(571 * k), samples: round(1842 * k), judged: round(480 * k) }, owner: { coverage: 0.22, accuracy: 0.81, predicted: round(405 * k), samples: round(1842 * k), judged: round(350 * k) } },
         quic: { samples: round(212 * k), fp_with_qtp: { coverage: 0.72, accuracy: 0.93 }, fp_ja4_only: { coverage: 0.58, accuracy: 0.88 } },
         startup: { apps_learned: 7, days: 5, switch_rate: 0.64, event_accuracy: 0.9, switches: 52, switch_hit: 33 },
         discover: { samples: 412, purity: 0.88, completeness: 0.71, groups: 26, hubs: 3 },
         flow_cls: { samples: 640, model_acc: 0.83, manual_acc: 0.71, classes: 7 },
-        lan_self_consistency: { checked_ips: 386, paired_dual_stack: 124, cm_conflict_rate: 0.018, he_v4v6_parity: 0.976, active_escape_alerts: 0 },
+        lan_self_consistency: lan,
         top_wrong: [{ name: '淘宝', truth: 'taobao', pred_name: '支付宝', pred: 'alipay', n: 14 }, { name: '高德地图', truth: 'amap', pred_name: '阿里系 SDK', pred: 'ali_sdk', n: 6 }],
         top_unknown: [{ name: '番茄小说', truth: 'fanqie', n: 31, snis: ['api.fqnovel.com', 'p3-novel.snssdk-novel.com'] }, { name: '得物', truth: 'dewu', n: 22, snis: ['app.dewu.com'] }],
-        fg_truth: { source: 'usagestats', switches_24h: 146, last_pkg: 'com.tencent.mm', last_ts: now() - 120 } };
+        fg_truth: { history_status: 'available', source: 'usagestats', switches_24h: 146, last_pkg: 'com.tencent.mm', last_ts: now() - 120 } };
     },
     '/api/fg_compare': function (q) { return { ok: true, engine: FG_ENGINE, days: Number(q && q.days) || 1, rounds: 2880, agree_rounds: 2506, device_hours: 8.0, classic: { switches: 59, switches_per_hour: 7.4, short_segments: 19, short_per_hour: 2.4 }, hmm: { switches: 33, switches_per_hour: 4.1, short_segments: 6, short_per_hour: 0.75 }, agree_pct: 87 }; },
     '/api/dpi_rulepack': function () { return { ok: true, exportable: { domain_rules: 38, fingerprints: 12, startup: 7 }, imported: { domain_rules: 0, fingerprints: 0, startup: 0, suffixes: 0 },
@@ -1847,7 +1855,7 @@
     clsact_repair: function () { return J({ ok: true, clsact: true, bpf_filter: true, map: true, watchdog: true, iface: IFACE }); },
     capture_record: function (p) { var m = lim(+p.minutes || 10, 1, 30); REC_STATE = { recording: true, minutes: m, started_at: now() }; return J({ requested: true, recording: true, minutes: m }); },
     capture_record_stop: function () { REC_STATE.recording = false; var nm = 'rec-' + ymd(dayAt(0)) + '-120000.pcap'; pushExport(nm, 612480); return J({ recording: false, stopping: true, name: nm }); },
-    dpi_eval_clear: function () { return 'cleared eval samples'; },
+    dpi_eval_clear: function () { evalCleared = true; },
     dpi_rulepack_clear: function () { return 'cleared imported rulepack'; },
     sim_clear: function () { SIM.enabled = false; CFG.sim_enabled = false; SIM.devices = []; syncSimToDevs(); return 'cleared sim devices'; },
     sim_device_del: function (p) { var m = String(p.mac || '').toLowerCase(); SIM.devices = SIM.devices.filter(function (d) { return d.mac !== m; }); DEVS = DEVS.filter(function (d) { return d.mac.toLowerCase() !== m; }); return 'deleted ' + m; },
@@ -2030,6 +2038,7 @@
     var name = body && body.action, p = (body && body.params) || {}, fn = name ? ACT[name] : null;
     if (!fn) throw err('unknown action', 400, { detail: String(name || '') });
     var det = fn(p);
+    if (name === 'dpi_eval_clear') return { ok: true, status: 'verified', steps: { data: 'verified', run: 'verified', cache: 'verified' } };
     if (/^(whitelist_set|device_whitelist_set|quic_block_set|encdns_set|conn_block_add|conn_block_del|category_block_set|app_time_limit_set|app_time_limit_del)$/.test(name)) {
       var waitForHotspot = !MOCK_HS_ACTIVE && (name === 'whitelist_set' || name === 'quic_block_set') && bool(p.enabled);
       return { ok: true, status: waitForHotspot ? 'pending_sync' : 'verified', detail: det || '',
