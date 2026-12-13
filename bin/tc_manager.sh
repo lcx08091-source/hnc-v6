@@ -390,36 +390,63 @@ leaf_has_active_netem() {
     netem_remembered "$dev" "$class_id" | awk '{if($1+0==0 && $2+0>0) hidden=1} END{exit !hidden}'
 }
 
-sqm_leaf_replace() {
-    local dev=$1 class_id=$2 leaf_handle=$3 kind=${4:-}
-    subclasses_own_class "$dev" "$class_id" && return 0  # v5.40: 子类持有叶子
-    [ -n "$kind" ] || kind=$(sqm_preferred_leaf)
-    case "$kind" in
-        fq_codel)
-            tc qdisc replace dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" fq_codel target 5ms interval 100ms quantum 1514 limit 1024 2>/dev/null && return 0
-            tc qdisc replace dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" fq_codel 2>/dev/null && return 0
-            ;;
-        cake)
-            # CAKE is optional and not universally present on Android. Keep options minimal.
-            tc qdisc replace dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" cake besteffort 2>/dev/null && return 0
-            tc qdisc replace dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" cake 2>/dev/null && return 0
-            ;;
+# Linux 对同 handle 的不同 qdisc 类型返回 Invalid qdisc name。换类型时
+# 使用另一组保留 handle 做一次 replace，保留旧队列直到内核接受新队列。
+# 候选 handle 已挂在其他父类时拒绝，避免嫁接到非本模块的队列。
+tc_leaf_handle() {
+    local dev=$1 cid=$2 primary=$3 wanted=$4 force=${5:-} alt dump
+    case "$primary" in
+        9999) alt=7999 ;;
+        1[0-9][0-9][0-9]|2[0-9][0-9][0-9]) alt=$((primary+2000)) ;;
+        *) return 1 ;;
     esac
+    dump=$(tc_dump_dev qdisc "$dev") || return 1
+    printf '%s\n' "$dump" | awk -v p="1:$cid" -v a="$primary:" -v b="$alt:" -v k="$wanted" -v force="$force" '
+        $1=="qdisc" {
+            parent=""
+            for(i=3;i<NF;i++) if($i=="parent") parent=$(i+1)
+            if(parent==p){current=$3; kind=$2}
+            else used[$3]=1
+        }
+        END {
+            chosen=a
+            if(current==a && (kind!=k || force=="new")) chosen=b
+            if(current==b && kind==k && force!="new") chosen=b
+            if(used[chosen]) exit 1
+            sub(/:$/,"",chosen); print chosen
+        }'
+}
+
+tc_leaf_matches() {
+    local line
+    line=$(tc_leaf "$1" "$2") || return 1
+    case "$line" in "qdisc $4 $3:"|"qdisc $4 $3: "*) return 0 ;; esac
     return 1
 }
 
+sqm_leaf_replace() {
+    local dev=$1 class_id=$2 leaf_handle=$3 kind=${4:-}
+    [ -n "$kind" ] || kind=$(sqm_preferred_leaf)
+    lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$kind"
+}
+
 netem_leaf_replace_zero() {
-    local dev=$1 class_id=$2 leaf_handle=$3
-    subclasses_own_class "$dev" "$class_id" && return 0  # v5.40: 子类持有叶子
-    # rc18: generous limit (assume high rate) so the unlimited default class is
-    # never the bottleneck; per-device classes get this re-tuned to their actual
-    # rate by tune_leaf_netem_limit right after set_rate_only.
-    local lim; lim=$(netem_limit_pkts 0 0 0)
-    tc qdisc replace dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem delay 0ms limit "$lim" 2>/dev/null && return 0
-    tc qdisc del dev "$dev" parent "1:$class_id" 2>/dev/null || true
-    tc qdisc add dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem delay 0ms limit "$lim" 2>/dev/null && return 0
-    log "netem_leaf_replace_zero: sch_netem unavailable on $dev 1:$class_id; falling back to default FIFO leaf"
-    return 0
+    local dev=$1 class_id=$2 leaf_handle=$3 lim current
+    subclasses_own_class "$dev" "$class_id" && return 0
+    leaf_handle=$(tc_leaf_handle "$dev" "$class_id" "$leaf_handle" netem) || return 1
+    lim=$(netem_limit_pkts 0 0 0)
+    if tc qdisc replace dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem delay 0ms limit "$lim" 2>/dev/null ||
+        tc qdisc add dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem delay 0ms limit "$lim" 2>/dev/null; then
+        current=$(tc_leaf "$dev" "$class_id") || return 1
+        case "$current" in
+            "qdisc netem $leaf_handle: "*) netem_verify "$dev" "$class_id" 0 0 0; return $? ;;
+        esac
+    else
+        current=$(tc_leaf "$dev" "$class_id") || return 1
+    fi
+    # HTB-only 内核可保留内建 FIFO，不把仍在的 AQM 当成已关闭。
+    case "$current" in ''|'qdisc pfifo '*|'qdisc bfifo '*) return 0 ;; esac
+    return 1
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -466,11 +493,12 @@ lowlat_chain_default() {
 # lowlat_leaf_set <dev> <parent 1:N> <handle 不带冒号> [chain] [add|replace]
 # 成功: LOWLAT_APPLIED=<kind>, return 0。链上全失败 return 1(不碰 pfifo)。
 lowlat_leaf_set() {
-    local dev=$1 parent=$2 handle=$3 chain=${4:-} op=${5:-replace} k
+    local dev=$1 parent=$2 primary=$3 chain=${4:-} op=${5:-replace} k handle
     LOWLAT_APPLIED=""
     subclasses_own_class "$dev" "${parent#1:}" && return 0  # v5.40: 子类持有叶子
     [ -n "$chain" ] || chain=$(lowlat_chain)
     for k in $chain; do
+        handle=$(tc_leaf_handle "$dev" "${parent#1:}" "$primary" "$k") || return 1
         case "$k" in
             cake)
                 tc qdisc "$op" dev "$dev" parent "$parent" handle "${handle}:" cake besteffort 2>/dev/null \
@@ -486,6 +514,7 @@ lowlat_leaf_set() {
                 tc qdisc "$op" dev "$dev" parent "$parent" handle "${handle}:" sfq perturb 10 2>/dev/null || continue ;;
             *) continue ;;
         esac
+        tc_leaf_matches "$dev" "${parent#1:}" "$handle" "$k" || return 1
         LOWLAT_APPLIED=$k
         return 0
     done
@@ -1199,20 +1228,14 @@ netem_verify() {
 }
 
 set_netem_only() {
-    local prev line
-    # 某些 tc 隐藏零基础延迟的抖动。显式关闭此类规则时，先核验旧叶子
-    # 确已摘除，避免把与旧输出相同的空白参数误当作已清除。
+    local prev force=""
+    # AOSP 在基础延迟为零时隐藏 jitter。清除时换 handle 后读回，
+    # 以排除原叶子保留旧参数而命令却返回 0 的情况。
     if ! gt0 "$3" && ! gt0 "$4" && ! gt0 "$5" && prev=$(netem_remembered "$1" "$2") &&
         printf '%s\n' "$prev" | awk '{exit !($1+0==0 && $2+0>0)}'; then
-        line=$(tc_leaf "$1" "$2") || return 1
-        case "$line" in 'qdisc netem '*)
-            tc qdisc del dev "$1" parent "1:$2" 2>/dev/null || return 1
-            line=$(tc_leaf "$1" "$2") || return 1
-            case "$line" in 'qdisc netem '*) return 1 ;; esac
-            ;;
-        esac
+        force=new
     fi
-    apply_netem_leaf "$@" || return 1
+    apply_netem_leaf "$@" "$force" || return 1
     netem_verify "$@" || { log_error "netem readback mismatch on $1 1:$2"; return 1; }
     netem_remember "$@" || return 1
 }
@@ -1285,7 +1308,11 @@ apply_netem_leaf() {
 
     # 幂等：优先 replace，兼容当前 leaf 不是 netem 的 v5.3 SQM 情况。
     # shellcheck disable=SC2086
-    tc qdisc replace dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem $args 2>/dev/null && return 0
+    leaf_handle=$(tc_leaf_handle "$dev" "$class_id" "$leaf_handle" netem "${6:-}") || return 1
+    if tc qdisc replace dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem $args 2>/dev/null; then
+        tc_leaf_matches "$dev" "$class_id" "$leaf_handle" netem
+        return $?
+    fi
     # Android 上 tc 可能没有配套 normal.dist。先保留全部数字参数，
     # 改用内置均匀分布重试，避免删除原有叶子后才发现分布表不可用。
     case "$args" in
@@ -1294,12 +1321,14 @@ apply_netem_leaf() {
             # shellcheck disable=SC2086
             if tc qdisc replace dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem $args 2>/dev/null; then
                 log "set_netem_only: using built-in jitter distribution on $dev 1:$class_id"
-                return 0
+                tc_leaf_matches "$dev" "$class_id" "$leaf_handle" netem
+                return $?
             fi ;;
     esac
     # 旧 ROM 可能只支持 add。不能先删旧叶子再发现新参数不可用。
     # shellcheck disable=SC2086
-    tc qdisc add dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem $args 2>/dev/null && return 0
+    tc qdisc add dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem $args 2>/dev/null &&
+        tc_leaf_matches "$dev" "$class_id" "$leaf_handle" netem && return 0
     return 1
 }
 
@@ -1314,6 +1343,7 @@ tune_leaf_netem_limit() {
     leaf_has_active_netem "$dev" "$class_id" && return 0
     local leaf_handle
     if [ "$dev" = "$IFB_IFACE" ]; then leaf_handle=$((class_id + 2000)); else leaf_handle=$((class_id + 1000)); fi
+    leaf_handle=$(tc_leaf_handle "$dev" "$class_id" "$leaf_handle" netem) || return 1
     local bps; bps=$(awk -v m="${mbps:-0}" 'BEGIN{v=(m+0)*1000000; if(v<0)v=0; printf "%.0f\n", (v - (v % 1))}')
     tc qdisc change dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem delay 0ms limit "$(netem_limit_pkts "$bps" 0 0)" 2>/dev/null || true
 }
@@ -1533,7 +1563,6 @@ clear_uplink_police() {
 # ═══════════════════════════════════════════════════════════════
 device_sqm_leaf() {
     local dev=$1 class_id=$2 want=$3
-    leaf_has_active_netem "$dev" "$class_id" && return 0   # 真实延迟/丢包占着叶子,不抢
     local leaf_handle
     if [ "$dev" = "$IFB_IFACE" ]; then leaf_handle=$((class_id + 2000)); else leaf_handle=$((class_id + 1000)); fi
     if [ "$want" = on ]; then
@@ -1551,7 +1580,7 @@ device_sqm_leaf() {
         fi
         lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$(lowlat_chain_default)" && return 0
     fi
-    netem_leaf_replace_zero "$dev" "$class_id" "$leaf_handle"
+    netem_leaf_replace_zero "$dev" "$class_id" "$leaf_handle" || return 1
     local _mbps; _mbps=$(rate_to_mbps_num "$(tc_class_rate "$dev" "$class_id")")
     tune_leaf_netem_limit "$dev" "$class_id" "$_mbps"
     return 0
@@ -1559,30 +1588,58 @@ device_sqm_leaf() {
 
 # set_sqm <iface> <mark_id> <on|off> [ip]
 set_sqm() {
-    local iface=$1 mark_id=$2 want=$3 ip=${4:-}
-    _validate_mark_id "$mark_id" || return 1
-    local class_id; class_id=$(_class_id_for_mark "$mark_id")  # v5.12: mid=1 → 1:100
-    log "set_sqm: mark=$mark_id ip=${ip:-(none)} want=$want"
-    if [ "$want" = on ]; then
-        if ! tc_limit_supported_runtime; then
-            log_tc_unsupported_once "set_sqm" "tc_htb"
-            echo "SQM_APPLY_MODE=unsupported"
-            return 66
-        fi
-        ensure_egress_htb_ready "$iface" "set_sqm" || return 1
-        ensure_device_class "$iface" "$class_id" "$ip" || return 1
-        device_sqm_leaf "$iface" "$class_id" on || { log "set_sqm: no cake/fq_codel/fq/sfq leaf available on $iface (chain: $(lowlat_chain))"; echo "SQM_APPLY_MODE=no_aqm"; return 67; }
-        local _sqm_kind="$LOWLAT_APPLIED"
-        if class_exists "$IFB_IFACE" "$class_id"; then device_sqm_leaf "$IFB_IFACE" "$class_id" on || true; fi
-        log "set_sqm: leaf=${_sqm_kind:-active_netem_kept} chosen=$(lowlat_chosen)"
-        echo "SQM_APPLY_MODE=on"
-        echo "SQM_QDISC=${_sqm_kind:-netem_kept}"
-    else
-        class_exists "$iface" "$class_id" && device_sqm_leaf "$iface" "$class_id" off || true
-        class_exists "$IFB_IFACE" "$class_id" && device_sqm_leaf "$IFB_IFACE" "$class_id" off || true
-        echo "SQM_APPLY_MODE=off"
+    local iface=$1 mark_id=$2 want=$3 ip=${4:-} class_id down up kind rc=0
+    _validate_mark_id "$mark_id" && tc_valid_iface "$iface" || return 1
+    case "$want" in on|off) ;; *) return 1 ;; esac
+    class_id=$(_class_id_for_mark "$mark_id")
+    if [ "$want" = on ] && ! tc_limit_supported_runtime; then
+        log_tc_unsupported_once set_sqm tc_htb
+        echo "SQM_APPLY_MODE=unsupported"
+        return 66
     fi
-    return 0
+    down=$(netem_snapshot "$iface" "$class_id") || return 14
+    up=$(netem_snapshot "$IFB_IFACE" "$class_id") || return 14
+    if [ "$want" = on ]; then
+        if netem_active "$down" || netem_active "$up" ||
+            subclasses_own_class "$iface" "$class_id" || subclasses_own_class "$IFB_IFACE" "$class_id"; then
+            echo "SQM_APPLY_MODE=conflict"
+            return 13
+        fi
+        ensure_egress_htb_ready "$iface" set_sqm || return 1
+        ensure_device_class "$iface" "$class_id" "$ip" keep_rate || return 1
+        if device_sqm_leaf "$iface" "$class_id" on; then
+            kind=$LOWLAT_APPLIED
+            if uplink_supported_runtime && tc_ifb_path_ready "$iface" &&
+                ensure_device_class "$IFB_IFACE" "$class_id" "$ip" keep_rate &&
+                device_sqm_leaf "$IFB_IFACE" "$class_id" on; then
+                echo "SQM_APPLY_MODE=on"
+            else
+                echo "SQM_APPLY_MODE=egress_only"
+            fi
+            echo "SQM_QDISC=$kind"
+            return 0
+        fi
+        rc=67
+        echo "SQM_APPLY_MODE=no_aqm"
+    else
+        # 关闭脏状态时，仅还原没有被弱网或单应用策略占用的叶子。
+        if [ "$down" != absent ] && ! netem_active "$down" && ! subclasses_own_class "$iface" "$class_id"; then
+            device_sqm_leaf "$iface" "$class_id" off || rc=1
+        fi
+        if [ "$rc" = 0 ] && [ "$up" != absent ] && ! netem_active "$up" && ! subclasses_own_class "$IFB_IFACE" "$class_id"; then
+            device_sqm_leaf "$IFB_IFACE" "$class_id" off || rc=1
+        fi
+        if [ "$rc" = 0 ]; then echo "SQM_APPLY_MODE=off"; return 0; fi
+    fi
+
+    local failed=0
+    netem_restore_leaf "$iface" "$class_id" "$down" || failed=1
+    netem_restore_leaf "$IFB_IFACE" "$class_id" "$up" || failed=1
+    if [ "$failed" != 0 ]; then
+        : > "$HNC_DIR/run/tc_restore_pending"
+        return 14
+    fi
+    return "$rc"
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -2836,7 +2893,7 @@ delay_runtime_state() {
 # 同一个 tc_action.lock 内先保存两侧，后写入并核验。只有确认旧上行
 # 不再产生弱网效果时才允许把全部 RTT 放在下行。
 delay_apply_leaves() {
-    local iface=$1 cid=$2 delay=$3 jitter=$4 loss=$5 ip=$6 down_before=$7 up_before=$8
+    local iface=$1 cid=$2 delay=$3 jitter=$4 loss=$5 ip=$6 down_before=$7 up_before=$8 policy=$9
     local half eg ig ifb_ok=0
     if ! gt0 "$delay" && ! gt0 "$jitter" && ! gt0 "$loss"; then
         if netem_active "$down_before"; then
@@ -2856,7 +2913,7 @@ delay_apply_leaves() {
     half=$(awk -v d="$delay" 'BEGIN{print int((d+1)/2),int(d/2)}')
     eg=${half% *}
     ig=${half#* }
-    if uplink_supported_runtime && tc_ifb_path_ready "$iface" &&
+    if [ "$policy" != strict_egress ] && uplink_supported_runtime && tc_ifb_path_ready "$iface" &&
         ensure_device_class "$IFB_IFACE" "$cid" "$ip" keep_rate &&
         set_netem_only "$IFB_IFACE" "$cid" "$ig" "$jitter" "$loss"; then
         ifb_ok=1
@@ -2906,7 +2963,7 @@ set_delay() {
     up_before=$(netem_snapshot "$IFB_IFACE" "$cid") || return 14
     DELAY_MODE=""
     DELAY_VERIFY=verified
-    if delay_apply_leaves "$iface" "$cid" "$delay_ms" "$jitter_ms" "$loss" "$ip" "$down_before" "$up_before" &&
+    if delay_apply_leaves "$iface" "$cid" "$delay_ms" "$jitter_ms" "$loss" "$ip" "$down_before" "$up_before" "$7" &&
         delay_runtime_state "$iface" "$mark_id" "$delay_ms" "$jitter_ms" "$loss" "$DELAY_MODE"; then
         echo "DELAY_APPLY_MODE=$DELAY_MODE"
         echo "DELAY_VERIFY=$DELAY_VERIFY"

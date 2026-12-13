@@ -1611,27 +1611,14 @@ func collectActiveAppLimitMACsForRestore(hncDir string) []string {
 // tc_action.lock 后再交给与手动设置相同的脚本，并检查当前规则是否仍属于本设备。
 func replayNativeDelay(hncDir string, ifaces []string, mac, ip string, mid int) error {
 	dm, ok, err := rulesStore.GetDeviceMap(hncDir, mac)
-	if err != nil || !ok || anyToRuleInt(dm["mark_id"]) != mid {
+	if err != nil || !ok || anyToRuleInt(dm["mark_id"]) != mid || mid < 1 || mid > 99 {
 		return errors.New("设备标记已变化，请重试")
 	}
-	if enabled, present := dm["delay_enabled"]; present && !anyToRuleBool(enabled) {
-		return nil
+	target, err := savedDelayTarget(dm)
+	if err != nil {
+		return err
 	}
-	value := func(field string) string {
-		v := strings.TrimSpace(anyToRuleString(dm[field]))
-		if v == "" {
-			return "0"
-		}
-		return v
-	}
-	delay, validDelay := atoiClamp(value("delay_ms"), 0, 10000)
-	jitter, validJitter := atoiClamp(value("jitter_ms"), 0, 5000)
-	lossStr := value("loss_pct")
-	loss, err := strconv.ParseFloat(lossStr, 64)
-	if !validDelay || !validJitter || !floatRE.MatchString(lossStr) || err != nil || loss > 100 {
-		return errors.New("弱网参数无效")
-	}
-	if delay == 0 && jitter == 0 && loss == 0 {
+	if !target.active() {
 		return nil
 	}
 	if len(ifaces) == 0 {
@@ -1647,13 +1634,38 @@ func replayNativeDelay(hncDir string, ifaces []string, mac, ip string, mid int) 
 		if conflict := delayLeafConflict(hncDir, iface, mac, mid); conflict.Error != "" {
 			return errors.New(conflict.Detail)
 		}
+	}
+	// 多个下游共用同一 IFB 类。任一接口缺重定向时需要把前面已下发的
+	// 半程 RTT 一并改成全程，避免后一个接口清空上行后前面只剩半程。
+	policy := "strict"
+	for i := 0; i < len(ifaces); i++ {
+		iface := ifaces[i]
 		rc, out := runBin(hncDir, "tc_manager.sh", "set_delay", iface, strconv.Itoa(mid),
-			strconv.Itoa(delay), strconv.Itoa(jitter), lossStr, ip, "strict")
+			strconv.Itoa(target.delay), strconv.Itoa(target.jitter), target.lossString(), ip, policy)
 		if rc != 0 {
 			return fmt.Errorf("%s: %s", iface, delayTCFailure("netem apply failed", rc, out).Detail)
 		}
+		mode, _ := delayReceipt(out)
+		switch mode {
+		case "full":
+			if policy != "strict" {
+				return errors.New("多接口弱网回退未生效")
+			}
+		case "egress_only":
+			if policy == "strict" {
+				policy = "strict_egress"
+				if i > 0 {
+					i = -1
+				}
+			}
+		default:
+			return fmt.Errorf("%s: 弱网脚本未返回有效的下发方向", iface)
+		}
 	}
 	notifyOffloadLimit(hncDir, mac, true)
+	if policy == "strict_egress" {
+		return errors.New("仅恢复下行，当前上行队列不可用")
+	}
 	return nil
 }
 

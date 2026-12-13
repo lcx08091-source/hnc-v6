@@ -114,7 +114,7 @@ func TestDelayFailureKeepsRules(t *testing.T) {
 }
 
 func TestDelayNativeReplay(t *testing.T) {
-	dir := delayTestEnv(t, `"delay_enabled":true,"jitter_ms":20,"loss_pct":"0.25"`, "exit 0")
+	dir := delayTestEnv(t, `"delay_enabled":true,"jitter_ms":20,"loss_pct":"0.25"`, "echo DELAY_APPLY_MODE=full")
 	if err := replayNativeDelay(dir, []string{"wlan2"}, delayTestMAC, "", 5); err != nil {
 		t.Fatal(err)
 	}

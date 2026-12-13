@@ -186,9 +186,14 @@ assert_contains "$o1" "default_leaf_aqm=false" && \
     assert_contains "$o2" "chain=cake,fq_codel,fq,sfq" && test_pass
 mock_teardown
 
+. "$HNC_REPO_ROOT/test/fixtures/tc_env.sh"
+tc_empty_leaves() {
+    tc_state_env
+    rm -f "$HNC_DIR/tc-wlan2.leaf" "$HNC_DIR/tc-ifb0.leaf"
+}
+
 test_start "set_sqm on: chosen=sfq → 只下发 sfq, 不试 cake/fq_codel, 输出 SQM_QDISC=sfq"
-mock_setup
-mock_set_stdout tc "$TC_TREE"
+tc_empty_leaves
 write_caps sfq
 out=$(tcm set_sqm wlan2 5 on 192.168.43.5 2>/dev/null)
 assert_mock_called "parent 1:5 handle 1005: sfq perturb 10" && \
@@ -198,8 +203,7 @@ assert_mock_called "parent 1:5 handle 1005: sfq perturb 10" && \
 mock_teardown
 
 test_start "set_sqm on: chosen=cake → cake besteffort 叶子"
-mock_setup
-mock_set_stdout tc "$TC_TREE"
+tc_empty_leaves
 write_caps cake
 out=$(tcm set_sqm wlan2 5 on 192.168.43.5 2>/dev/null)
 assert_mock_called "handle 1005: cake besteffort" && \
@@ -207,8 +211,7 @@ assert_mock_called "handle 1005: cake besteffort" && \
 mock_teardown
 
 test_start "set_limit: tc_leaf_aqm auto + chosen=fq_codel → 设备叶子 fq_codel 而非 netem 占位"
-mock_setup
-mock_set_stdout tc "$TC_TREE"
+tc_empty_leaves
 write_caps fq_codel
 tcm set_limit wlan2 5 10 0 192.168.43.5 >/dev/null 2>&1
 assert_mock_called "parent 1:5 handle 1005: fq_codel target 5ms" && \
@@ -216,8 +219,7 @@ assert_mock_called "parent 1:5 handle 1005: fq_codel target 5ms" && \
 mock_teardown
 
 test_start "set_limit: tc_leaf_aqm=off → 保持旧 netem-0ms 占位"
-mock_setup
-mock_set_stdout tc "$TC_TREE"
+tc_empty_leaves
 write_caps fq_codel
 echo '{"devices":{},"tc_leaf_aqm":"off"}' > "$HNC_TEST_DIR/data/rules.json"
 tcm set_limit wlan2 5 10 0 192.168.43.5 >/dev/null 2>&1
@@ -226,14 +228,13 @@ assert_mock_called "parent 1:5 handle 1005: netem delay 0ms" && \
 mock_teardown
 
 test_start "set_delay 真实延迟: 即使默认叶子 AQM 开也必须用 netem"
-. "$HNC_REPO_ROOT/test/fixtures/tc_env.sh"
 tc_state_env
 echo "fq_codel limit 10240p" > "$HNC_DIR/tc-wlan2.leaf"
 write_caps fq_codel
 tcm set_delay wlan2 5 80 0 0 192.168.43.5 > "$HNC_DIR/out" 2>&1
-# ensure_device_class 可能先放默认叶子, 但最后一次落在 1005: 上的必须是 netem
-last=$(grep 'handle 1005: ' "$MOCK_LOG" | tail -1)
-assert_mock_called "handle 1005: netem delay 40ms" "RTT 80 → 下行 40ms netem" && \
+# Linux 不允许同一 handle 从 fq_codel 切换 netem，使用备用 3005:。
+last=$(grep 'handle 3005: ' "$MOCK_LOG" | tail -1)
+assert_mock_called "handle 3005: netem delay 40ms" "RTT 80 → 下行 40ms netem" && \
     assert_contains "$last" "netem delay 40ms" "最终叶子必须是 netem" && \
     assert_contains "$(cat "$HNC_DIR/out")" "DELAY_APPLY_MODE=full" "上下行都应成功" && test_pass
 mock_teardown

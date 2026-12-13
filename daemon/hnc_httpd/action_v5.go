@@ -118,7 +118,7 @@ func delayTCFailure(kind string, rc int, out string) actionResp {
 	switch rc {
 	case 66:
 		return actionResp{Error: "unsupported", Status: actionStatusUnsupported, Detail: "当前内核或 tc 缺少弱网模拟所需的 HTB 或 netem。"}
-	case 12:
+	case 11, 12:
 		return actionResp{Error: "tc_busy", Status: actionStatusFailed, Detail: "流量控制队列正在更新，弱网设置未保存。请稍后重试。"}
 	case 13:
 		return actionResp{Error: "conflict", Status: actionStatusFailed, Detail: "应用限速或优先级正在占用该设备的下行队列。请先关闭对应功能，再尝试弱网模拟。"}
@@ -134,259 +134,122 @@ func appLimitDelayConflict() actionResp {
 	return actionResp{Error: "conflict", Detail: "该设备已启用弱网模拟。请先关闭延迟、抖动和丢包，再设置单应用限速。整机限速可以与弱网模拟同时使用。"}
 }
 
-// actionDelaySet · 延迟注入
-// params: mac, delay_ms(0-10000), jitter_ms(0-5000), loss_pct(0-100)
+// actionDelaySet 对零目标执行清除，其他请求必须拿到脚本下发收据后才能保存。
 func actionDelaySet(hncDir string, p map[string]string) actionResp {
-	mac := p["mac"]
-	if !macRE.MatchString(mac) {
-		return actionResp{OK: false, Error: "bad params", Detail: "invalid mac"}
+	t, err := parseDelayTarget(p["delay_ms"], p["jitter_ms"], p["loss_pct"])
+	if err != nil {
+		return actionResp{Error: "bad params", Detail: err.Error()}
 	}
-	delay, ok1 := atoiClamp(p["delay_ms"], 0, 10000)
-	jitter, ok2 := atoiClamp(p["jitter_ms"], 0, 5000)
-	if !ok1 || !ok2 {
-		return actionResp{OK: false, Error: "bad params", Detail: "delay_ms(0-10000)/jitter_ms(0-5000) out of range"}
-	}
-	lossStr := p["loss_pct"]
-	if !floatRE.MatchString(lossStr) {
-		return actionResp{OK: false, Error: "bad params", Detail: "loss_pct must be number"}
-	}
-	loss, err := strconv.ParseFloat(lossStr, 64)
-	if err != nil || loss < 0 || loss > 100 {
-		return actionResp{OK: false, Error: "bad params", Detail: "loss_pct out of range (0-100)"}
-	}
-
-	if delay == 0 && jitter == 0 && loss == 0 {
+	if !t.active() {
 		return actionDelayClear(hncDir, p)
 	}
-	// 先查已保存的策略，避免为冲突请求分配 mark_id。脚本拿到锁后再检查实际子类。
-	if conflict := delayLeafConflict(hncDir, "", mac, 0); conflict.Error != "" {
+	d, r := startDelayChange(hncDir, p["mac"])
+	if d == nil {
+		return r
+	}
+	if conflict := delayLeafConflict(hncDir, "", d.mac, d.mid); conflict.Error != "" {
 		return conflict
 	}
 	if supported, known := tcHTBSupported(hncDir); known && !supported {
-		return actionResp{Error: "unsupported", Detail: "tc_htb=false，当前内核缺少弱网模拟所需的 HTB。"}
+		return actionResp{Error: "unsupported", Status: actionStatusUnsupported, Detail: "tc_htb=false，当前内核缺少弱网模拟所需的 HTB。"}
 	}
 	if supported, known := tcNetemSupported(hncDir); known && !supported {
-		return actionResp{Error: "unsupported", Detail: "tc_netem=false，当前内核或 tc 不支持弱网模拟。"}
+		return actionResp{Error: "unsupported", Status: actionStatusUnsupported, Detail: "tc_netem=false，当前内核或 tc 不支持弱网模拟。"}
 	}
-
-	// 需要 iface + mark_id — 从 device_detect.sh iface + rules.json 查
-	rc, out := runBin(hncDir, "device_detect.sh", "iface")
+	if r = d.detectIface(); r.Error != "" {
+		return r
+	}
+	if r = d.allocate(); r.Error != "" {
+		return r
+	}
+	rc, out := d.apply(t)
 	if rc != 0 {
-		return actionResp{OK: false, Error: "iface detect failed", Detail: out}
+		return d.failTC("netem apply failed", rc, out)
 	}
-	iface := strings.TrimSpace(out)
-	if iface == "" {
-		return actionResp{OK: false, Error: "no hotspot iface"}
+	mode, verified := delayReceipt(out)
+	if mode != "full" && mode != "egress_only" {
+		return d.compensate(actionResp{Error: "netem apply failed", Detail: "弱网脚本未返回有效的下发方向。"})
 	}
-
-	// rc3 修 N-1: mark_id 是 per-device, 不是顶层. v5.40.0 真机优先走 rulesStore + 原生双栈防火墙快速通道
-	mid := ""
-	newMid := false
-	if useNativeDataplane(hncDir) {
-		existMid, readErr := rulesStore.GetDeviceField(hncDir, mac, "mark_id")
-		if readErr != nil {
-			return actionResp{Error: "mid read failed", Detail: readErr.Error()}
-		}
-		existMid = strings.TrimSpace(existMid)
-		if _, ok := atoiClamp(existMid, 1, 99); ok {
-			mid = existMid
-		} else {
-			allocN, aErr := rulesStore.AllocMarkID(hncDir, mac)
-			if aErr != nil {
-				return actionResp{OK: false, Error: "mid assign failed", Detail: aErr.Error()}
-			}
-			mid = strconv.Itoa(allocN)
-			newMid = true
-			curIP := lookupCurrentDeviceIP(hncDir, mac)
-			if fwErr := applyDeviceFirewallAtomic(hncDir, iface, mac, curIP, allocN, true, rulesStore.IsBlacklisted(hncDir, mac)); fwErr != nil {
-				return actionResp{OK: false, Error: "mid assign failed", Detail: fwErr.Error()}
-			}
-		}
-	} else {
-		rcM, outM := runBin(hncDir, "json_set.sh", "device_get", mac, "mark_id")
-		mid = strings.TrimSpace(outM)
-		if rcM != 0 || mid == "" || mid == "0" {
-			rc0, out0 := runBin(hncDir, "apply_device_rule.sh", "alloc_mid", mac)
-			if rc0 != 0 {
-				return actionResp{OK: false, Error: "mid assign failed", Detail: out0}
-			}
-			mid = strings.TrimSpace(out0)
-			newMid = true
-			if _, ok := atoiClamp(mid, 1, 99); !ok {
-				return actionResp{OK: false, Error: "mid assign failed",
-					Detail: "alloc_mid returned invalid mid (must be 1..99): " + mid}
-			}
-		} else if _, ok := atoiClamp(mid, 1, 99); !ok {
-			return actionResp{OK: false, Error: "mid invalid",
-				Detail: "device_get returned invalid mid (must be 1..99): " + mid}
-		}
+	if err := d.save(t, mode); err != nil {
+		return d.compensate(actionResp{Error: "json write failed", Detail: err.Error()})
 	}
-
-	// rc3 修 N-1: tc_manager.sh 实际子命令是 set_delay, 不是 set_netem
-	// 签名: set_delay <iface> <mark_id> <delay_ms> <jitter_ms> <loss_pct> [ip]
-	// v5.1.0-rc1 hotfix: delay-only 场景也传当前 IP,确保 ifb0 u32 src filter 能创建。
-	ip := lookupCurrentDeviceIP(hncDir, mac)
-	rc3, out3 := runBin(hncDir, "tc_manager.sh", "set_delay", iface, mid,
-		strconv.Itoa(delay), strconv.Itoa(jitter), lossStr, ip, "strict")
-	if rc3 != 0 {
-		// 并发下分配的标记可能已经被其他限速或子类接管。归属不明时禁止清除。
-		dm, exists, readErr := rulesStore.GetDeviceMap(hncDir, mac)
-		midInt, _ := strconv.Atoi(mid)
-		if newMid && readErr == nil && exists && anyToRuleInt(dm["mark_id"]) == midInt &&
-			!anyToRuleBool(dm["limit_enabled"]) && !deviceHasSecondaryQdiscOwner(hncDir, iface, mac, midInt, dm) &&
-			!rulesStore.IsBlacklisted(hncDir, mac) && rc3 != 13 {
-			rollbackIP := ip
-			if rollbackIP == "" {
-				rollbackIP = lookupRuleDeviceField(hncDir, mac, "ip")
-			}
-			if rc, _ := runBin(hncDir, "iptables_manager.sh", "unmark", rollbackIP, mac, mid); rc == 0 {
-				if err := rulesStore.SetDeviceField(hncDir, mac, "mark_id", 0); err != nil {
-					log.Printf("WARN: delay_set rollback mark_id failed: %v", err)
-				}
-			}
-		}
-		return delayTCFailure("netem apply failed", rc3, out3)
-	}
-	notifyOffloadLimit(hncDir, mac, true)
-	// rc3.1.13.2 修 P1 (review §一致性-1): 之前 4 次 json_set 用 _, _= 吞错,
-	// 任意一次失败 → JSON 半状态 (tc 应用了但 rules.json 部分字段没更新),
-	// 下次 watchdog restore 行为不可预测. 现在累计失败再上报.
-	jsonWrites := []struct{ field, value string }{
-		{"delay_enabled", "true"},
-		{"delay_ms", strconv.Itoa(delay)},
-		{"jitter_ms", strconv.Itoa(jitter)},
-		{"loss_pct", lossStr},
-	}
-	// rc38 (DELAY-1): 原子批量写 4 字段(json_set_batch → hnc_json set-device-batch:
-	// 一次校验/备份/锁/提交),避免逐字段写中途失败留半状态。hnc_json 缺失时该脚本
-	// 自动退回逐字段串行(与旧行为等价)。
-	if useNativeDataplane(hncDir) {
-		fields := make(map[string]interface{}, len(jsonWrites))
-		for _, w := range jsonWrites {
-			fields[w.field] = w.value
-		}
-		if err := rulesStore.SetDeviceBatch(hncDir, mac, fields); err != nil {
-			return actionResp{OK: false, Error: "json write failed", Detail: err.Error()}
-		}
-	} else {
-		batchArgs := make([]string, 0, 2+2*len(jsonWrites))
-		batchArgs = append(batchArgs, "device", mac)
-		for _, w := range jsonWrites {
-			batchArgs = append(batchArgs, w.field, w.value)
-		}
-		if rc, out := runBin(hncDir, "json_set_batch.sh", batchArgs...); rc != 0 {
-			// tc 已应用但 JSON 写失败。返回失败让 UI 不显示“假成功”，用户可重试收敛。
-			return actionResp{OK: false, Error: "json write failed", Detail: strings.TrimSpace(out)}
-		}
-	}
-	if strings.Contains(out3, "DELAY_APPLY_MODE=egress_only") {
+	notifyOffloadLimit(hncDir, d.mac, true)
+	if mode == "egress_only" {
 		return actionResp{OK: true, Status: actionStatusPartial, Detail: "弱网模拟仅应用于下行，当前上行队列不可用。",
 			Steps: map[string]string{"down": actionStepApplied, "up": actionStepUnsupported}}
 	}
-	return actionResp{OK: true, Detail: "delay injected"}
+	status := actionStatusApplied
+	if verified {
+		status = actionStatusVerified
+	}
+	return actionResp{OK: true, Status: status, Detail: "delay injected", Steps: map[string]string{"down": status, "up": status}}
 }
 
-// actionDelayClear · 清除延迟
+// actionDelayClear 有其他持有者时只清 netem，否则清类、过滤器和标记。
+// 清除导致的配置变更一次性落盘；任一步失败均不得提前通知 offload 已解除。
 func actionDelayClear(hncDir string, p map[string]string) actionResp {
-	mac := p["mac"]
-	if !macRE.MatchString(mac) {
-		return actionResp{OK: false, Error: "bad params", Detail: "invalid mac"}
+	d, r := startDelayChange(hncDir, p["mac"])
+	if d == nil {
+		return r
 	}
-	rc, out := runBin(hncDir, "device_detect.sh", "iface")
-	if rc != 0 {
-		return actionResp{OK: false, Error: "iface detect failed", Detail: out}
-	}
-	iface := strings.TrimSpace(out)
-	// rc3 修 N-1: 读 per-device mark_id
-	mid := ""
-	if useNativeDataplane(hncDir) {
-		v, err := rulesStore.GetDeviceField(hncDir, mac, "mark_id")
-		if err != nil {
-			return actionResp{Error: "mid read failed", Detail: err.Error()}
-		}
-		mid = strings.TrimSpace(v)
-	} else {
-		rcM, outM := runBin(hncDir, "json_set.sh", "device_get", mac, "mark_id")
-		if rcM != 0 {
-			return actionResp{Error: "mid read failed", Detail: strings.TrimSpace(outM)}
-		}
-		mid = strings.TrimSpace(outM)
-	}
-	if mid == "" || mid == "0" {
-		return actionResp{OK: true, Detail: "already cleared (no mid)"}
-	}
-	// rc3.1.33 修 #2: 同 delay_set, 防垃圾 mid 传给 tc
-	midInt, ok := atoiClamp(mid, 1, 99)
-	if !ok {
-		return actionResp{OK: false, Error: "mid invalid",
-			Detail: "device_get returned invalid mid (must be 1..99): " + mid}
-	}
-	// 读取配置失败时不能把仍在使用的 HTB 父类当作纯延迟队列删除。
-	dm, _, readErr := rulesStore.GetDeviceMap(hncDir, mac)
-	if readErr != nil {
-		return actionResp{Error: "rules read failed", Detail: "读取设备限速配置失败，保留现有队列。"}
-	}
-	hasLimit := anyToRuleBool(dm["limit_enabled"]) || deviceHasPositiveLimit(hncDir, mac)
-	hasSecondary := deviceHasNonDelaySecondaryOwner(hncDir, iface, mac, midInt)
-	ip := lookupCurrentDeviceIP(hncDir, mac)
-	if ip == "" {
-		ip = lookupRuleDeviceField(hncDir, mac, "ip")
-	}
-
-	// 有限速时只清 netem，保留 class/rate；
-	// 无整机限速但存在二级子树持有者(sqm / app_qos / app_limits)时，清 netem 并将 1:<cid> 恢复默认 1000mbit，保留 HNC_MARK 与根过滤器；
-	// 纯 delay-only 时清理整套 tc/iptables，避免残留 mark/class。
-	if hasLimit || hasSecondary {
-		rc2, out2 := runBin(hncDir, "tc_manager.sh", "set_delay", iface, mid, "0", "0", "0", ip)
-		if rc2 != 0 {
-			return delayTCFailure("netem clear failed", rc2, out2)
-		}
-		if !hasLimit && !tryNativeResetDeviceRateToDefault(hncDir, iface, mac, ip, midInt) {
-			if rcL, outL := runBin(hncDir, "tc_manager.sh", "set_limit", iface, mid, "0", "0", ip); rcL != 0 {
-				return delayTCFailure("rate reset failed", rcL, outL).withStatus(actionStatusPartial)
+	if d.mid == 0 {
+		if d.old.active() || anyToRuleBool(d.before["delay_enabled"]) || anyToRuleBool(d.before["delay_pending_sync"]) {
+			if err := d.save(delayTarget{}, "none"); err != nil {
+				return actionResp{Error: "json write failed", Detail: err.Error()}
 			}
 		}
-		if hasSecondary {
-			markAppLimitsDirtyIfNeeded(hncDir)
+		return actionResp{OK: true, Status: actionStatusApplied, Detail: "already cleared (no mid)"}
+	}
+	if r = d.detectIface(); r.Error != "" {
+		return r
+	}
+	if d.ip == "" {
+		if ip := strings.TrimSpace(anyToRuleString(d.before["ip"])); validStrictIPv4(ip) {
+			d.ip = ip
+		}
+	}
+	hasLimit := anyToRuleBool(d.before["limit_enabled"]) || deviceHasPositiveLimit(hncDir, d.mac)
+	hasSecondary := deviceHasNonDelaySecondaryOwner(hncDir, d.iface, d.mac, d.mid)
+	if hasLimit || hasSecondary {
+		rc, out := d.apply(delayTarget{})
+		if rc != 0 {
+			return d.failTC("netem clear failed", rc, out)
+		}
+		if !hasLimit && !tryNativeResetDeviceRateToDefault(hncDir, d.iface, d.mac, d.ip, d.mid) {
+			if rc, out := runBin(hncDir, "tc_manager.sh", "set_limit", d.iface, d.midString(), "0", "0", d.ip); rc != 0 {
+				return d.compensate(delayTCFailure("rate reset failed", rc, out))
+			}
+		}
+		if anyToRuleBool(d.before["sqm_enabled"]) && delayLeafConflict(hncDir, d.iface, d.mac, d.mid).Error == "" {
+			if rc, out := runBin(hncDir, "tc_manager.sh", "set_sqm", d.iface, d.midString(), "on", d.ip); rc != 0 {
+				return d.compensate(delayTCFailure("sqm restore failed", rc, out))
+			}
 		}
 	} else {
-		if rc2, out2 := runBin(hncDir, "tc_manager.sh", "remove", iface, mid); rc2 != 0 {
-			return delayTCFailure("netem clear failed", rc2, out2)
+		rc, out := runBin(hncDir, "tc_manager.sh", "remove", d.iface, d.midString())
+		if rc != 0 {
+			if rc == 11 || rc == 12 || rc == 13 {
+				return d.failTC("netem clear failed", rc, out)
+			}
+			return d.compensate(delayTCFailure("netem clear failed", rc, out))
 		}
-		if rc, out := runBin(hncDir, "iptables_manager.sh", "unmark", ip, mac, mid); rc != 0 {
-			return actionResp{Error: "unmark failed", Status: actionStatusPartial, Detail: "弱网队列已移除，但设备标记未清理完成，请重试。" + strings.TrimSpace(out)}
-		}
-		if !rulesStore.IsBlacklisted(hncDir, mac) {
-			notifyOffloadLimit(hncDir, mac, false)
-		}
-	}
-
-	clearFields := []struct{ key, val string }{
-		{"delay_enabled", "false"},
-		{"delay_ms", "0"},
-		{"jitter_ms", "0"},
-		{"loss_pct", "0"},
-	}
-	// rc38 (DELAY-1): 原子批量写(同 delay_set)。
-	if useNativeDataplane(hncDir) {
-		fields := make(map[string]interface{}, len(clearFields))
-		for _, f := range clearFields {
-			fields[f.key] = f.val
-		}
-		if err := rulesStore.SetDeviceBatch(hncDir, mac, fields); err != nil {
-			return actionResp{OK: false, Error: "json write failed", Detail: err.Error()}
-		}
-	} else {
-		batchArgs := make([]string, 0, 2+2*len(clearFields))
-		batchArgs = append(batchArgs, "device", mac)
-		for _, f := range clearFields {
-			batchArgs = append(batchArgs, f.key, f.val)
-		}
-		if rcJ, outJ := runBin(hncDir, "json_set_batch.sh", batchArgs...); rcJ != 0 {
-			return actionResp{OK: false, Error: "json write failed", Detail: strings.TrimSpace(outJ)}
+		if !rulesStore.IsBlacklisted(hncDir, d.mac) {
+			d.unmarked = true
+			if err := d.iptables("unmark"); err != nil {
+				return d.compensate(actionResp{Error: "unmark failed", Detail: err.Error()})
+			}
 		}
 	}
-	return actionResp{OK: true, Detail: "delay cleared"}
+	if err := d.save(delayTarget{}, "none"); err != nil {
+		return d.compensate(actionResp{Error: "json write failed", Detail: err.Error()})
+	}
+	if d.unmarked {
+		notifyOffloadLimit(hncDir, d.mac, false)
+	}
+	if hasSecondary {
+		markAppLimitsDirtyIfNeeded(hncDir)
+	}
+	return actionResp{OK: true, Status: actionStatusApplied, Detail: "delay cleared"}
 }
 
 // ────────────────────────────────────────────────────────────────
