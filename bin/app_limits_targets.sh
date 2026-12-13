@@ -129,7 +129,9 @@ al_preflight_targets() {
     if [ "$AL_MULTI" != 1 ] && [ -z "$AL_RETIRED" ]; then
         IFACE=$AL_PRIMARY
         IFACE_IDX=$AL_PRIMARY_IDX
-        al_still_owned
+        # 单口也须在拆 iptables 入口前识别读失败及外来同号类。
+        # 稳态命中已核验的快照时不进入本函数。
+        reset_tc_app_limits check
         return $?
     fi
     while read -r IFACE IFACE_IDX mode; do

@@ -325,6 +325,11 @@ for fault in unreadable foreign leaf; do
         mock_teardown
         continue
     fi
+    if [ "$fault" != leaf ] && ! app620_untouched; then
+        test_fail "内核类读取失败或归属不明时已改动流量入口"
+        mock_teardown
+        continue
+    fi
     case "$fault" in
         unreadable)
             grep -qx 'tc|class show dev wlan2' "$MOCK_LOG" &&
