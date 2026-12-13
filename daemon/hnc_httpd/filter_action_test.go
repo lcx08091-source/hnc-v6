@@ -290,6 +290,21 @@ func TestFilterCrossWriteDuringSync(t *testing.T) {
 	filterStubConn(t, dir)
 	assertFilter(t, actionConnBlockDel(s, p), true, "verified", "verified", "verified")
 }
+
+func TestFilterRejectsPriorHotspotReceipt(t *testing.T) {
+	dir, _ := filterEnv(t)
+	state := filepath.Join(dir, "run", "hnc_state")
+	filterWrite(t, state, "ACTIVE:wlan2\n")
+	p := map[string]string{"enabled": "true"}
+	writeStub(t, dir, "whitelist_sync.sh", `echo ACTIVE:wlan3 > "$HNC_DIR/run/hnc_state";echo WHITELIST=on count=1`)
+	assertFilter(t, actionWhitelistSet(dir, p), false, "partial", "verified", "unknown")
+	writeStub(t, dir, "quic_block_sync.sh", "echo QUIC_BLOCK=on iface=wlan2\n")
+	assertFilter(t, actionQUICBlockSet(dir, p), false, "partial", "verified", "unknown")
+	writeStub(t, dir, "quic_block_sync.sh", `echo ACTIVE:wlan2 > "$HNC_DIR/run/hnc_state";echo QUIC_BLOCK=on iface=wlan3`)
+	assertFilter(t, actionQUICBlockSet(dir, p), false, "partial", "verified", "unknown")
+	writeStub(t, dir, "quic_block_sync.sh", "echo QUIC_BLOCK=on iface=wlan2\n")
+	assertFilter(t, actionQUICBlockSet(dir, p), true, "verified", "verified", "verified")
+}
 func TestFilterConnPartialOrPending(t *testing.T) {
 	dir, s := filterEnv(t)
 	p := map[string]string{"mac": allHotspotMAC, "kind": "domain", "value": "test-filter.example"}
