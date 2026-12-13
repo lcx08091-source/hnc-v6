@@ -64,6 +64,11 @@ func TestOffloadEvidenceAndCache(t *testing.T) {
 		t.Fatalf("cached stale active state: %v", m)
 	}
 	write("hnc_state", "ACTIVE:ap0")
+	// 测试机无需真的存在该网卡，不能核对正 ifindex 时也不应采信。
+	write("offload_guard.json", fmt.Sprintf("{\"offload_state\":\"ACTIVE\",\"iface\":\"ap0\",\"ifindex\":2147483647,\"last_check\":%d}", now))
+	if _, ok := offloadGuardFreshState(dir, 90*time.Second); ok {
+		t.Fatal("old AP generation accepted")
+	}
 	guard("ACTIVE", "none", false, now+3600)
 	if _, ok := offloadGuardFreshState(dir, 90*time.Second); ok {
 		t.Fatal("future sample accepted")

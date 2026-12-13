@@ -645,7 +645,11 @@ chmod +x "$HNC_TEST_DIR/bin/check_offload.sh"
 HNC_DIR="$HNC_TEST_DIR" HNC_SOC="mtk" HNC_HWNAT_ROOT="$HNC_TEST_DIR/fake_hw" sh "$HNC_REPO_ROOT/bin/hnc_mtk_hwnat.sh" disable >/dev/null 2>&1
 _hw_json=$(cat "$HNC_TEST_DIR/run/mtk_hwnat.json" 2>/dev/null)
 _hnat_val=$(cat "$HNC_TEST_DIR/fake_hw/proc/sys/net/nf_conntrack_hnat_offload" 2>/dev/null)
-HNC_DIR="$HNC_TEST_DIR" HNC_SOC="mtk" HNC_HWNAT_ROOT="$HNC_TEST_DIR/fake_hw" sh "$HNC_TEST_DIR/bin/hnc_offload_guard.sh" apply wlan2 >/dev/null 2>&1
+# 显式网卡名不是策略授权，构造当前真实活动口与启用的限速策略。
+mkdir -p "$HNC_TEST_DIR/sysnet/wlan2"
+echo ACTIVE:wlan2 > "$HNC_TEST_DIR/run/hnc_state"
+echo '{"devices":{"aa:bb:cc:dd:ee:55":{"limit_enabled":true}}}' > "$HNC_TEST_DIR/data/rules.json"
+HNC_DIR="$HNC_TEST_DIR" HNC_SYS_NET="$HNC_TEST_DIR/sysnet" HNC_SOC="mtk" HNC_HWNAT_ROOT="$HNC_TEST_DIR/fake_hw" sh "$HNC_TEST_DIR/bin/hnc_offload_guard.sh" apply wlan2 >/dev/null 2>&1
 _og_json=$(cat "$HNC_TEST_DIR/run/offload_guard.json" 2>/dev/null)
 assert_eq "0" "$_hnat_val" "nf_conntrack_hnat_offload 应被置 0" && \
 assert_contains "$_hw_json" '"/dev/mddp"' "应识别 /dev/mddp 硬件卸载特征" && \

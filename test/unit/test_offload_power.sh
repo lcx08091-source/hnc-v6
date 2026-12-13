@@ -191,3 +191,121 @@ rc=$?
     mv "$D/run/offload_quota.state" "$D/recovered" &&
     og_run restore_stop && [ ! -f "$D/run/offload_guard.ipc" ] &&
     test_pass || test_fail "守卫忽略了未归还的配额"
+
+test_start "MTK: 系统设置已读回但没有 HWNAT 开关或慢路径时，不能声称兜底生效"
+og_seed
+r=$(og_run apply)
+echo '{}' > "$D/data/rules.json"
+og_run apply >/dev/null
+assert_contains "$r" '"hwnat":"detected_no_knob"' &&
+    assert_contains "$r" '"tether_offload_disabled":true' &&
+    assert_contains "$r" '"fallback_active":false' &&
+    assert_contains "$(cat "$D/run/mtk_hwnat.json")" '"action":"none"' &&
+    assert_eq 0 "$(cat "$D/setting")" && test_pass
+
+test_start "MTK: auto 显式接口不能绕过策略，非法和旧接口不得写设置"
+og_seed
+echo 1 > "$D/hw/sys/kernel/mddp/enable"
+echo '{}' > "$D/data/rules.json"
+og_run apply mock0 >/dev/null
+r=$(cat "$D/setting")
+echo '{"clsact_bpf_mode":"on"}' > "$D/data/rules.json"
+og_run apply ../mock0 >/dev/null; rc=$?
+og_run apply oldap0 >/dev/null; rc2=$?
+assert_eq "0,64,75" "$r,$rc,$rc2" "只允许当前活跃口的授权动作" &&
+    assert_eq 1 "$(cat "$D/hw/sys/kernel/mddp/enable")" && test_pass
+
+test_start "MTK: 只读开关与可写开关并存不能误称全部关闭"
+og_seed
+mkdir -p "$D/hw/proc/mddp"
+a="$D/hw/sys/kernel/mddp/enable"
+b="$D/hw/proc/mddp/enable"
+echo 1 > "$a"; echo 1 > "$b"; chmod 400 "$b"
+if [ -w "$b" ]; then
+    test_skip "当前用户可覆盖只读位"
+else
+    r=$(og_run apply)
+    assert_contains "$r" '"hwnat":"failed"' &&
+        assert_contains "$r" '"fallback_active":false' &&
+        assert_eq 1 "$(cat "$b")" && og_run restore_stop &&
+        assert_eq 1 "$(cat "$a")" && test_pass
+fi
+
+test_start "MTK: 备份中的伪模块路径和指向无关文件的符号链接均不得写"
+og_seed
+mkdir -p "$D/hw/sys/module/testhnat/fake/parameters"
+echo 0 > "$D/hw/sys/module/testhnat/fake/parameters/hook_toggle"
+echo "/sys/module/testhnat/fake/parameters/hook_toggle=1" > "$D/run/mtk_hwnat.state"
+og_run restore_stop >/dev/null; rc=$?
+rm -f "$D/run/mtk_hwnat.state"
+echo 1 > "$D/unrelated"
+ln -s "$D/unrelated" "$D/hw/sys/kernel/mddp/enable"
+r=$(og_run apply)
+assert_eq "1" "$rc" "恶意模块名不得恢复" &&
+    assert_eq 0 "$(cat "$D/hw/sys/module/testhnat/fake/parameters/hook_toggle")" &&
+    assert_eq 1 "$(cat "$D/unrelated")" &&
+    assert_contains "$r" '"fallback_active":false' && test_pass
+
+test_start "守卫: 旧口退出 NOMAP 迟滞后不再反复重发策略"
+og_seed
+og_mock_ipc
+mv "$D/hw/sys/kernel/mddp" "$D/hw/sys/kernel/no-mddp"
+echo '{"devices":{"aa:bb:cc:00:00:01":{"limit_enabled":true}}}' > "$D/data/rules.json"
+og_qcom() {
+    HNC_TEST_MODE=1 HNC_DIR="$D" HNC_SYS_NET="$D/net" HNC_SOC=qcom HNC_HWNAT_ROOT="$D/hw" \
+        HNC_SETTINGS_BIN="$D/bin/settings" HNC_GUARD_CHECK_CMD="cat $D/check" \
+        sh "$D/bin/hnc_offload_guard.sh" apply >/dev/null
+}
+echo CAPABLE > "$D/check"; og_qcom
+echo NOMAP > "$D/check"; og_qcom; og_qcom; og_qcom; og_qcom
+assert_eq 1 "$(grep -c RESTORE_GLOBAL "$D/ipc.log")" &&
+    assert_eq 0 "$(grep -c NOTIFY_LIMIT "$D/ipc.log")" "守卫不应擅自重发离线设备的限速" && test_pass
+
+test_start "守卫: 活着的锁不能因时长被抢，忙时也不返回旧状态"
+og_seed
+mkdir -p "$D/run/offload_guard.lock"
+echo "$$" > "$D/run/offload_guard.lock/pid"
+echo "$(($(date +%s)-61))" > "$D/run/offload_guard.lock/ts"
+echo '{"fallback_active":true}' > "$D/run/offload_guard.json"
+r=$(HNC_GUARD_LOCK_TICKS=1 og_run apply)
+rc=$?
+assert_eq "12" "$rc" "应报告锁冲突" && assert_eq "" "$r" "不打印旧成功" &&
+    assert_eq "$$" "$(cat "$D/run/offload_guard.lock/pid")" && assert_eq 0 "$(cat "$D/setting")" && test_pass
+
+test_start "守卫与真实探测脚本联动：缺统计但有配额时仍按策略压制，状态明确不可观测"
+og_seed
+og_mock_ipc
+mkdir -p "$D/maps"
+echo "7: 100" > "$D/maps/map_offload_tether_limit_map"
+echo '{"reason_code":"permission_denied"}' > "$D/run/check_offload.json"
+r=$(HNC_TEST_MODE=1 HNC_DIR="$D" HNC_SYS_NET="$D/net" HNC_SOC=qcom HNC_HWNAT_ROOT="$D/hw" \
+    HNC_BPF_TETHER_DIR="$D/maps" HNC_SETTINGS_BIN="$D/bin/settings" sh "$D/bin/hnc_offload_guard.sh" apply)
+assert_contains "$r" '"sample_available":false' && assert_contains "$r" '"sample_reason":"node_missing"' &&
+    assert_contains "$r" '"offload_state":"CAPABLE"' && assert_contains "$r" '"slowpath":"ok"' &&
+    assert_contains "$r" '"fallback_active":true' && assert_json_valid "$D/run/offload_guard.json" && test_pass
+
+test_start "守卫：采样时同名热点换代应中止，避免误用旧代证据"
+og_seed
+echo 80 > "$D/net/mock0/ifindex"
+echo 'echo 81 > "$HNC_SYS_NET/mock0/ifindex"; echo ACTIVE' > "$D/bin/check_offload.sh"
+HNC_TEST_MODE=1 HNC_DIR="$D" HNC_SYS_NET="$D/net" HNC_SOC=mtk HNC_HWNAT_ROOT="$D/hw" \
+    HNC_SETTINGS_BIN="$D/bin/settings" sh "$D/bin/hnc_offload_guard.sh" apply >/dev/null
+rc=$?
+assert_eq 75 "$rc" "旧采样失效" && assert_eq 0 "$(cat "$D/setting")" && test_pass
+
+test_start "守卫：无法保存状态不能输出成功，备份仍可恢复"
+og_seed
+mkdir "$D/run/offload_guard.json"
+r=$(og_run apply); rc=$?
+rmdir "$D/run/offload_guard.json" 2>/dev/null || true
+assert_eq "1" "$rc" "状态写入失败需显式返回" &&
+    assert_eq "" "$r" && og_run restore_stop && assert_eq 0 "$(cat "$D/setting")" && test_pass
+
+test_start "MTK: 开关本来为关闭且系统已禁用，不创建无主备份或虚报干预"
+og_seed
+echo 1 > "$D/setting"; echo 0 > "$D/hw/sys/kernel/mddp/enable"
+r=$(og_run apply)
+assert_contains "$r" '"hwnat":"already_disabled"' &&
+    assert_contains "$r" '"fallback_active":false' &&
+    assert_file_not_exists "$D/run/mtk_hwnat.state" && assert_file_not_exists "$D/data/orig_tether_offload_disabled" &&
+    assert_eq 0 "$(grep -c '^put ' "$D/settings.log")" && test_pass

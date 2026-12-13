@@ -22,7 +22,7 @@
 #
 # 状态文件 run/mtk_hwnat.json:
 #   {"experimental":true,"ts","soc","detected":bool,"paths":[..],"knobs":[..],
-#    "action":"none|disabled|restored|skipped_qcom|skipped_not_mtk|detected_no_knob|failed",
+#    "action":"none|disabled|already_disabled|restored|skipped_qcom|skipped_not_mtk|detected_no_knob|failed",
 #    "detail":".."}
 # 用法: hnc_mtk_hwnat.sh detect|disable|restore|status   (disable/restore 末行打印 action)
 
@@ -33,6 +33,7 @@ if [ -f "$HNC_DIR/bin/hnc_env.sh" ]; then
 elif [ -f "${0%/*}/hnc_env.sh" ]; then
     . "${0%/*}/hnc_env.sh"
 fi
+umask 077
 RUN="$HNC_DIR/run"
 R=${HNC_HWNAT_ROOT:-}
 STATE="$RUN/mtk_hwnat.state"
@@ -116,20 +117,54 @@ write_json() {  # $1 soc $2 paths $3 knobs $4 action $5 reason_code $6 detail
     if printf '{"experimental":true,"ts":%s,"soc":"%s","detected":%s,"paths":%s,"knobs":%s,"action":"%s","state":"%s","reason_code":"%s","detail":"%s"}\n' \
         "$(date +%s 2>/dev/null || echo 0)" "$1" "$det" "$(jlist "$2")" "$(jlist "$3")" "$4" "$4" "$5" \
         "$(printf '%s' "$6" | tr -d '"\\\r\n')" > "$_tmp" 2>/dev/null && [ -s "$_tmp" ]; then
-        mv -f "$_tmp" "$OUT" 2>/dev/null || rm -f "$_tmp" 2>/dev/null || true
+        [ ! -d "$OUT" ] && mv -f "$_tmp" "$OUT" 2>/dev/null || { rm -f "$_tmp"; exit 1; }
     else
-        rm -f "$_tmp" 2>/dev/null || true
+        rm -f "$_tmp" 2>/dev/null
+        exit 1
     fi
     echo "$4"
+}
+
+# 模块名只允许一个路径段。恢复清单不授予额外写权限，不能跨目录或经链接写其它节点。
+valid_knob() {
+    local k="$1" mod path
+    case "$k" in
+        /sys/kernel/debug/hnat/hook_toggle|/proc/hnat/hook_toggle|/sys/kernel/mddp/enable|/proc/mddp/enable|/proc/sys/net/nf_conntrack_hnat_offload) ;;
+        /sys/module/*hnat*/parameters/*)
+            mod=${k#/sys/module/}; mod=${mod%%/*}
+            case "$mod" in ''|*[!a-zA-Z0-9_-]*) return 1 ;; esac
+            case "$k" in
+                "/sys/module/$mod/parameters/hook_toggle"|"/sys/module/$mod/parameters/hnat_enable"|"/sys/module/$mod/parameters/ppe_enable") ;;
+                *) return 1 ;;
+            esac ;;
+        *) return 1 ;;
+    esac
+    path=$k
+    while [ -n "$path" ]; do
+        [ ! -L "$R$path" ] || return 1
+        path=${path%/*}
+    done
+}
+
+valid_state() {
+    local line
+    [ ! -L "$STATE" ] || return 1
+    [ -e "$STATE" ] || return 0
+    [ -f "$STATE" ] && [ -s "$STATE" ] && [ -r "$STATE" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "${line#*=}" in 0|1) ;; *) return 1 ;; esac
+        valid_knob "${line%%=*}" || return 1
+    done < "$STATE"
 }
 
 # 仅接受明确的 0/1 及内核 bool 参数，不能把读失败猜成“原来开启”。
 knob_val() {
     local val
+    valid_knob "$1" && [ -f "$R$1" ] && [ -r "$R$1" ] || return 1
     val=$(head -c 64 "$R$1" 2>/dev/null) || return 1
     case "$val" in
-        0|N|n|*=0) echo 0 ;;
-        1|Y|y|*=1) echo 1 ;;
+        0|N|n|enable=0|hook_toggle=0|hnat_enable=0|ppe_enable=0) echo 0 ;;
+        1|Y|y|enable=1|hook_toggle=1|hnat_enable=1|ppe_enable=1) echo 1 ;;
         *) return 1 ;;
     esac
 }
@@ -162,8 +197,9 @@ do_disable() {
         fi
         return 0
     fi
-    mkdir -p "$RUN" 2>/dev/null || true
-    for k in $knobs; do
+    mkdir -p "$RUN" 2>/dev/null || return 1
+    valid_state || { write_json "$s" "$paths" "$knobs" failed invalid_backup "备份记录或节点路径无效，未操作"; return 1; }
+    for k in $exist_knobs; do
         if [ ! -e "$R$k" ]; then
             missing_err=1
             failed=1
@@ -176,8 +212,11 @@ do_disable() {
             continue
         fi
         [ "$v" = 0 ] && continue
+        if [ ! -w "$R$k" ]; then
+            failed=1; log "开关仍为开启且不可写 $k"; continue
+        fi
         # 首次关闭才记原值。原值持久化失败时禁止继续写节点。
-        if ! grep -Fq "$k=" "$STATE" 2>/dev/null; then
+        if ! grep -Fxq "$k=$v" "$STATE" 2>/dev/null; then
             _stmp="$STATE.tmp.$$"
             if ! { { [ ! -e "$STATE" ] || cat "$STATE"; } && printf '%s=%s\n' "$k" "$v"; } > "$_stmp" 2>/dev/null ||
                ! mv -f "$_stmp" "$STATE" 2>/dev/null; then
@@ -186,12 +225,20 @@ do_disable() {
                 continue
             fi
         fi
-        if ( printf '0\n' > "$R$k" ) 2>/dev/null && [ "$(knob_val "$k")" = 0 ]; then
+        if [ "$(knob_val "$k")" = "$v" ] && ( printf '0\n' > "$R$k" ) 2>/dev/null && [ "$(knob_val "$k")" = 0 ]; then
             log "disabled $k (was $v)"
         else
             failed=1; log "关闭或读回失败 $k"
         fi
     done
+    if [ -s "$STATE" ]; then
+        # 曾改动的开关也必须仍能逐个核验，不能因为本轮枚举不到就宣称全部成功。
+        while IFS='=' read -r k v; do
+            [ "$(knob_val "$k")" = 0 ] && continue
+            [ -e "$R$k" ] || missing_err=1
+            failed=1
+        done < "$STATE"
+    fi
     if [ "$failed" = 1 ]; then
         if [ "$missing_err" = 1 ]; then
             write_json "$s" "$paths" "$knobs" failed node_missing "开关节点在写入前消失"
@@ -200,22 +247,22 @@ do_disable() {
         fi
         return 1
     fi
-    write_json "$s" "$paths" "$knobs" disabled ok "已确认 HWNAT 开关关闭，撤销兜底时恢复原值"
+    if [ -s "$STATE" ]; then
+        write_json "$s" "$paths" "$knobs" disabled ok "已核验可见的 HWNAT 开关为关闭，撤销时恢复原值"
+    else
+        write_json "$s" "$paths" "$knobs" already_disabled ok "可见开关原本已关闭，HNC 未改动"
+    fi
 }
 
 do_restore() {
-    local s paths knobs line k v current n=0 missing_err=0 perm_err=0 _rtmp
+    local s paths knobs line k v current n=0 perm_err=0 _rtmp
+    valid_state || { log "备份记录异常，保留待核验"; return 1; }
     if [ ! -f "$STATE" ]; then
         if [ -f "$OUT" ]; then
-            _rtmp="$OUT.tmp.$$"
-            if sed -e 's/"action":"[a-z_]*"/"action":"none"/' \
-                   -e 's/"state":"[a-z_]*"/"state":"none"/' "$OUT" > "$_rtmp" 2>/dev/null && [ -s "$_rtmp" ]; then
-                mv -f "$_rtmp" "$OUT" 2>/dev/null || rm -f "$_rtmp" 2>/dev/null || true
-            else
-                rm -f "$_rtmp" 2>/dev/null || true
-            fi
+            write_json "$(soc)" "" "" none ok "无需归还节点"
+        else
+            echo none
         fi
-        echo none
         return 0
     fi
     # 仅移除确认已恢复的记录。中断或写盘失败时原始清单仍可在下次使用。
@@ -223,16 +270,9 @@ do_restore() {
     : > "$_rtmp" || return 1
     while IFS= read -r line || [ -n "$line" ]; do
         k=${line%%=*}; v=${line#*=}
-        case "$k" in
-            /sys/kernel/debug/hnat/hook_toggle|/proc/hnat/hook_toggle|/sys/kernel/mddp/enable|/proc/mddp/enable|/proc/sys/net/nf_conntrack_hnat_offload|/sys/module/*hnat*/parameters/hook_toggle|/sys/module/*hnat*/parameters/hnat_enable|/sys/module/*hnat*/parameters/ppe_enable) ;;
-            *) log "备份节点不合法，保留原记录"; rm -f "$_rtmp"; return 1 ;;
-        esac
-        case "$k=$v" in
-            *..*|*[!a-zA-Z0-9_/=.:-]*) rm -f "$_rtmp"; return 1 ;;
-        esac
-        case "$v" in 0|1) ;; *) rm -f "$_rtmp"; return 1 ;; esac
+        valid_knob "$k" || { rm -f "$_rtmp"; return 1; }
         if [ ! -e "$R$k" ]; then
-            missing_err=1
+            log "开关暂时缺失 $k"
         elif ! current=$(knob_val "$k"); then
             # 节点可能在驱动重载后改变语义，无法识别当前值时不盲写。
             perm_err=1
@@ -261,6 +301,13 @@ do_restore() {
     rm -f "$STATE" "$_rtmp" || return 1
     write_json "$s" "$paths" "$knobs" restored ok "已恢复 $n 个开关"
 }
+
+# 隔离测试必须显式提供假节点根，不能意外访问宿主的真实系统节点。
+if [ "${HNC_TEST_MODE:-0}" = 1 ] && [ -z "$R" ]; then
+    case "$1" in disable|restore) echo none; exit 0 ;; esac
+fi
+trap 'rm -f "$STATE.tmp.$$" "$STATE.pending.$$" "$OUT.tmp.$$"' EXIT
+trap 'exit 1' INT TERM
 
 case "${1:-status}" in
     detect)

@@ -33,7 +33,7 @@ SUPPRESSED_FLAG_DATA="$DATA_DIR/offload_suppressed_by_hnc"
 ORIG_TETHER_FILE="$RUN/orig_tether_offload_disabled"
 IPC="$HNC_DIR/bin/hnc_ipc"
 CTL="$HNC_DIR/bin/hnc_clsact_ctl"
-CHECK_CMD="${HNC_GUARD_CHECK_CMD:-sh $HNC_DIR/bin/check_offload.sh}"
+CHECK_CMD="${HNC_GUARD_CHECK_CMD:-}"
 SYS_NET="${HNC_SYS_NET:-/sys/class/net}"
 SETTINGS_BIN="${HNC_SETTINGS_BIN:-settings}"
 INTERVAL="${HNC_GUARD_INTERVAL:-60}"
@@ -59,6 +59,12 @@ GUARD_LAST_FB=0
 GUARD_LAST_STATE=""
 TETHER_VALUE=""
 TETHER_ERROR=0
+SAMPLE_AVAILABLE=false
+SAMPLE_REASON=not_sampled
+HOTSPOT_IFACE=""
+HOTSPOT_IFINDEX=0
+SYS_NET_ERR=""
+umask 077
 
 guard_soc() {
     if [ -n "${HNC_SOC:-}" ]; then
@@ -80,12 +86,13 @@ guard_soc() {
 }
 
 is_mtk_platform() {
-    [ "$(guard_soc)" = "mtk" ] && return 0
+    case "$(guard_soc)" in mtk|mediatek) return 0 ;; unknown|"") ;; *) return 1 ;; esac
     local _r="${HNC_HWNAT_ROOT:-}"
     if [ "${HNC_TEST_MODE:-0}" = "1" ] && [ -z "$_r" ]; then
         return 1
     fi
-    [ -e "$_r/dev/mddp" ] || [ -e "$_r/proc/mddp" ] || [ -e "$_r/sys/kernel/mddp" ]
+    [ -e "$_r/dev/mddp" ] || [ -e "$_r/proc/mddp" ] || [ -e "$_r/sys/kernel/mddp" ] ||
+        [ -e "$_r/sys/kernel/debug/hnat" ] || [ -e "$_r/proc/hnat" ] || [ -e "$_r/proc/sys/net/nf_conntrack_hnat_offload" ]
 }
 
 guard_mode() {
@@ -145,8 +152,21 @@ has_active_policy() {
 }
 
 SYS_NET_ERR=""
+guard_valid_iface() {
+    case "$1" in ''|.|..|lo|ifb0|-*|*[!a-zA-Z0-9_.:-]*|????????????????*) return 1 ;; esac
+    return 0
+}
+
+guard_ifindex() {
+    local idx
+    { read -r idx < "$SYS_NET/$1/ifindex"; } 2>/dev/null || idx=""
+    case "$idx" in ''|0*|*[!0-9]*|???????????*) echo 0 ;; *) echo "$idx" ;; esac
+}
+
 hotspot_iface() {
     local s=""
+    HOTSPOT_IFACE=""
+    HOTSPOT_IFINDEX=0
     SYS_NET_ERR=""
     if [ ! -e "$SYS_NET" ]; then
         SYS_NET_ERR="node_missing"
@@ -160,9 +180,12 @@ hotspot_iface() {
         SYS_NET_ERR="permission_denied"
         return 1
     fi
-    s=$(sed -n 's/^ACTIVE://p' "$RUN/hnc_state" 2>/dev/null | head -n1 | tr -d ' \r\n')
-    case "$s" in *[!a-zA-Z0-9_.:-]*) s="" ;; esac
-    if [ -n "$s" ] && [ -e "$SYS_NET/$s" ]; then
+    s=$(cat "$RUN/hnc_state" 2>/dev/null) || return 1
+    case "$s" in ACTIVE:*) s=${s#ACTIVE:} ;; *) return 1 ;; esac
+    guard_valid_iface "$s" || return 1
+    if [ -e "$SYS_NET/$s" ]; then
+        HOTSPOT_IFACE="$s"
+        HOTSPOT_IFINDEX=$(guard_ifindex "$s")
         echo "$s"
         return 0
     fi
@@ -190,10 +213,10 @@ st_get() { [ -r "$STATE" ] || return 0; sed -n "s/^$1=//p" "$STATE" 2>/dev/null 
 st_save() {
     local _stmp="$STATE.tmp.$$"
     if { echo "fallback=$1"; echo "since=$2"; echo "calm=$3"; echo "qos_only=${QOS_ONLY:-0}"; } > "$_stmp" 2>/dev/null && [ -s "$_stmp" ]; then
-        mv -f "$_stmp" "$STATE" 2>/dev/null || rm -f "$_stmp" 2>/dev/null || true
-    else
-        rm -f "$_stmp" 2>/dev/null || true
+        [ ! -d "$STATE" ] && mv -f "$_stmp" "$STATE" 2>/dev/null && return 0
     fi
+    rm -f "$_stmp"
+    return 1
 }
 
 json_str() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\r\n'; }
@@ -231,18 +254,16 @@ read_tether_value() {
 }
 
 write_status() {
-    local fb=false tod=false _rc_code="${9:-ok}" _stmp="$STATUS.tmp.$$"
+    local fb=false tod=false known=false _rc_code="${9:-ok}" _stmp="$STATUS.tmp.$$"
     [ "$3" = 1 ] && fb=true
-    if [ -z "$TETHER_VALUE" ] && [ "${HNC_TEST_MODE:-0}" != 1 ]; then
-        read_tether_value || true
-    fi
     [ "$TETHER_VALUE" = 1 ] && tod=true
-    if printf '{"mode":"%s","offload_state":"%s","fallback_active":%s,"tether_offload_disabled":%s,"since":%s,"reason_code":"%s","detail":"%s","last_check":%s,"slowpath":"%s","clsact":"%s","iface":"%s","hwnat":"%s"}\n' \
-        "$1" "$2" "$fb" "$tod" "${4:-0}" "$(json_str "$_rc_code")" "$(json_str "$5")" "$(now_s)" "$6" "$7" "$8" "${HWNAT_ST:-n/a}" > "$_stmp" 2>/dev/null && [ -s "$_stmp" ]; then
-        mv -f "$_stmp" "$STATUS" 2>/dev/null || rm -f "$_stmp" 2>/dev/null || true
-    else
-        rm -f "$_stmp" 2>/dev/null || true
+    [ -n "$TETHER_VALUE" ] && known=true
+    if printf '{"mode":"%s","offload_state":"%s","fallback_active":%s,"tether_offload_disabled":%s,"since":%s,"reason_code":"%s","detail":"%s","last_check":%s,"slowpath":"%s","clsact":"%s","iface":"%s","hwnat":"%s","tether_setting_known":%s,"sample_available":%s,"sample_reason":"%s","ifindex":%s}\n' \
+        "$1" "$2" "$fb" "$tod" "${4:-0}" "$(json_str "$_rc_code")" "$(json_str "$5")" "$(now_s)" "$6" "$7" "$8" "${HWNAT_ST:-n/a}" "$known" "$SAMPLE_AVAILABLE" "$SAMPLE_REASON" "$HOTSPOT_IFINDEX" > "$_stmp" 2>/dev/null && [ -s "$_stmp" ]; then
+        [ ! -d "$STATUS" ] && mv -f "$_stmp" "$STATUS" 2>/dev/null && return 0
     fi
+    rm -f "$_stmp"
+    return 1
 }
 
 # Android Settings.Global.tether_offload_disabled 三态(null/0/1)持久化无损备份(data/ 主备 + run/ 镜像)与恢复
@@ -253,6 +274,8 @@ tether_hal_suppress() {
     fi
     local orig tmp="$ORIG_TETHER_DATA.tmp.$$"
     read_tether_value || return 1
+    # 设置原本已处于要求的状态，HNC 没有需要归还的修改。
+    if [ "$TETHER_VALUE" = 1 ] && ! has_orig_tether_backup; then return 0; fi
     # 旧版 run/ 备份优先于系统当前值，避免重启后误记已压制的 1。
     if [ -f "$ORIG_TETHER_DATA" ]; then
         orig=$(strip_ws < "$ORIG_TETHER_DATA")
@@ -339,6 +362,7 @@ slowpath_restore_ipc_only() {
         required=1
         [ -f "$IPC_FLAG" ] || : > "$IPC_FLAG"
     fi
+    [ "$required" = 1 ] || return 0
     if [ ! -x "$IPC" ] || ! out=$("$IPC" OFFLOAD_RESTORE_GLOBAL 2>/dev/null); then
         [ "$required" = 0 ]
         return $?
@@ -350,23 +374,8 @@ slowpath_restore_ipc_only() {
     esac
     [ ! -e "$QUOTA_STATE" ] || return 1
     rm -f "$IPC_FLAG" || return 1
-    # 暂停、卸载后不再派发旧限速通知，避免刚恢复又被调度器压制。
-    [ "$1" = restore_stop ] && return 0
-    [ "$1" = restore_idle ] && return 0
-    [ -f "$DATA_DIR/hnc.paused" ] && return 0
-    local mac flat
-    flat=$(tr -d '\r\n' < "$RULES" 2>/dev/null)
-    for mac in $( {
-        printf '%s\n' "$flat" \
-            | grep -oE '"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}"[[:space:]]*:[[:space:]]*\{[^{}]*\}' \
-            | grep -E '"(limit_enabled|delay_enabled)"[[:space:]]*:[[:space:]]*true' \
-            | grep -oE '^"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}"'
-        printf '%s\n' "$flat" \
-            | grep -oE '"blacklist"[[:space:]]*:[[:space:]]*\[[^]]*\]' \
-            | grep -oE '"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}"'
-    } | tr -d '"' | tr 'A-F' 'a-f' | sort -u); do
-        "$IPC" OFFLOAD_NOTIFY_LIMIT "$mac" 1 >/dev/null 2>&1 || true
-    done
+    # 归还操作结束于实际恢复，不根据历史配置重发在线状态未确认的旧限速。
+    return 0
 }
 
 # v5.40.0 T2 第 4 项: ifb0 mirred 已迁至 prio 2 (pref 2)!
@@ -460,15 +469,26 @@ HWNAT="$HNC_DIR/bin/hnc_mtk_hwnat.sh"
 HWNAT_ST="n/a"
 hwnat_disable() {
     [ -f "$HWNAT" ] || { echo n/a; return 0; }
-    HNC_DIR="$HNC_DIR" sh "$HWNAT" disable 2>/dev/null | tail -n1
+    local action
+    if ! action=$(HNC_DIR="$HNC_DIR" sh "$HWNAT" disable 2>/dev/null); then
+        echo failed
+        return
+    fi
+    case "$action" in
+        disabled|already_disabled|none|skipped_qcom|skipped_not_mtk|detected_no_knob) echo "$action" ;;
+        *) echo failed ;;
+    esac
+}
+hwnat_pending() {
+    [ -e "$RUN/mtk_hwnat.state" ] || grep -qE '"action":"(detected_no_knob|disabled|already_disabled|failed)"' "$RUN/mtk_hwnat.json" 2>/dev/null
 }
 hwnat_restore() {
-    [ -f "$RUN/mtk_hwnat.state" ] || return 0
+    hwnat_pending || return 0
     [ -f "$HWNAT" ] && HNC_DIR="$HNC_DIR" sh "$HWNAT" restore >/dev/null 2>&1
 }
 
 needs_restore() {
-    [ -f "$CLSACT_FLAG" ] || [ -f "$IPC_FLAG" ] || [ -e "$QUOTA_STATE" ] || [ -f "$RUN/mtk_hwnat.state" ] || has_orig_tether_backup
+    [ -f "$CLSACT_FLAG" ] || [ -f "$IPC_FLAG" ] || [ -e "$QUOTA_STATE" ] || has_orig_tether_backup || hwnat_pending
 }
 
 do_restore() {
@@ -482,11 +502,44 @@ do_restore() {
     return "$failed"
 }
 
+# 状态与原因必须来自同一次采样，不能拼接上一次落盘结果。旧版探测器可返回纯状态词。
+sample_offload() {
+    local raw
+    state=UNKNOWN
+    SAMPLE_AVAILABLE=false
+    SAMPLE_REASON=probe_failed
+    if [ -n "$CHECK_CMD" ] && [ "${HNC_TEST_MODE:-0}" = 1 ]; then
+        # shellcheck disable=SC2086
+        raw=$($CHECK_CMD 2>/dev/null) || return 1
+    else
+        raw=$(HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/check_offload.sh" --json 2>/dev/null) || return 1
+    fi
+    case "$raw" in
+        NOMAP|IDLE|CAPABLE|ACTIVE)
+            state=$raw; SAMPLE_REASON=legacy_sample
+            case "$state" in ACTIVE|IDLE) SAMPLE_AVAILABLE=true ;; esac ;;
+        '{"state":"'*)
+            state=${raw#*'"state":"'}; state=${state%%'"'*}
+            case "$state" in NOMAP|IDLE|CAPABLE|ACTIVE|UNKNOWN) ;; *) state=UNKNOWN; return 1 ;; esac
+            case "$raw" in *'"available":true,'*) SAMPLE_AVAILABLE=true ;; esac
+            SAMPLE_REASON=${raw#*'"reason_code":"'}; SAMPLE_REASON=${SAMPLE_REASON%%'"'*}
+            case "$SAMPLE_REASON" in ''|*[!a-zA-Z0-9_]*) SAMPLE_REASON=probe_failed ;; esac
+            if [ "$state" = ACTIVE ] && [ "$SAMPLE_AVAILABLE" != true ]; then state=UNKNOWN; fi ;;
+        *) return 1 ;;
+    esac
+}
+
 tick() {
-    local mode _explicit_ifc="${1:-}" ifc="${1:-}" state fb since calm sp="n/a" cl="off" detail policy_on=0 mtk_plat=0 rcode="ok" _co_rc="" _hw_rc=""
-    local restore_failed=0 restore_kind=restore
+    local mode ifc="${1:-}" state fb since calm sp="n/a" cl="off" detail policy_on=0 mtk_plat=0 rcode="ok" _co_rc="" _hw_rc=""
+    local restore_failed=0 restore_kind=restore idx
     mode=$(guard_mode)
-    [ -n "$ifc" ] || ifc=$(hotspot_iface) || ifc=""
+    hotspot_iface >/dev/null || true
+    if [ -n "$ifc" ]; then
+        guard_valid_iface "$ifc" || return 64
+        [ "$ifc" = "$HOTSPOT_IFACE" ] || return 75
+    else
+        ifc=$HOTSPOT_IFACE
+    fi
     fb=$(st_get fallback); [ "$fb" = 1 ] || fb=0
     since=$(st_get since); case "$since" in ''|*[!0-9]*) since=0 ;; esac
     calm=$(st_get calm);   case "$calm" in ''|*[!0-9]*) calm=0 ;; esac
@@ -500,8 +553,8 @@ tick() {
                 restore_failed=1
             fi
         fi
-        st_save 0 0 0
-        write_status off "SKIPPED" 0 0 "$detail" "n/a" "off" "$ifc" "$rcode"
+        st_save 0 0 0 || return 1
+        write_status off "SKIPPED" 0 0 "$detail" "n/a" "off" "$ifc" "$rcode" || return 1
         GUARD_LAST_MODE=off; GUARD_LAST_FB=$restore_failed
         return 0
     fi
@@ -510,11 +563,13 @@ tick() {
         state="NOHOTSPOT"
         restore_kind=restore_idle
     else
-        state=$($CHECK_CMD 2>/dev/null | tail -n1 | tr -d ' \r\n')
-        case "$state" in NOMAP|IDLE|CAPABLE|ACTIVE) ;; *) state="UNKNOWN" ;; esac
-        if [ -r "$RUN/check_offload.json" ]; then
-            _co_rc=$(grep -oE '"reason_code"[[:space:]]*:[[:space:]]*"[^"]*"' "$RUN/check_offload.json" 2>/dev/null | head -n1 | sed 's/.*"\([^"]*\)"$/\1/')
-        fi
+        idx=$HOTSPOT_IFINDEX
+        sample_offload || true
+        _co_rc=$SAMPLE_REASON
+        # 采样可能等待数秒，期间关停、暂停或切到其它热点时不能继续对旧接口操作。
+        [ ! -e "$DATA_DIR/hnc.paused" ] || return 75
+        hotspot_iface >/dev/null || true
+        [ "$ifc" = "$HOTSPOT_IFACE" ] && [ "$idx" = "$HOTSPOT_IFINDEX" ] || return 75
     fi
 
     has_active_policy "$ifc" "$state" && policy_on=1
@@ -531,8 +586,8 @@ tick() {
             want=1
             t0_preempt=1
             calm=0
-        elif [ "$mtk_plat" = "1" ] && [ -n "$ifc" ] && { [ "$policy_on" = 1 ] || [ -n "$_explicit_ifc" ]; }; then
-            # 天玑(MTK)平台存在激活策略(或显式指定接口 apply <iface>)且热点在线时, 收敛至 want=1 压制 MDDP 旁路!
+        elif [ "$mtk_plat" = "1" ] && [ -n "$ifc" ] && [ "$policy_on" = 1 ]; then
+            # 显式传入网卡名也必须遵从自动模式的策略判断。
             want=1
             t0_preempt=1
             calm=0
@@ -568,32 +623,33 @@ tick() {
     fi
 
     if [ "$want" = 1 ] && [ "$state" = NOHOTSPOT ]; then
-        st_save "$fb" "$since" "$calm"
+        st_save "$fb" "$since" "$calm" || return 1
         detail="热点接口暂时消失，等待确认后恢复"
     elif [ "$want" = 1 ]; then
         tether_hal_suppress || TETHER_ERROR=1
         sp=$(slowpath_disable)
         case "$sp" in ok|empty) : > "$IPC_FLAG" ;; esac
         cl=$(clsact_apply "$ifc")
-        if [ "$mode" = on ] || [ "$t0_preempt" = 1 ] || { [ "$state" = ACTIVE ] && [ "$policy_on" = 1 ]; }; then
+        if [ "$mtk_plat" = 1 ]; then
             HWNAT_ST=$(hwnat_disable)
+        else
+            HWNAT_ST=skipped_not_mtk
         fi
-        if [ "$sp" = ok ] || [ "$cl" = installed ] || [ "$HWNAT_ST" = disabled ] ||
-           { [ "$mtk_plat" = 1 ] && [ "$TETHER_VALUE" = 1 ]; } ||
-           { [ "$fb" = 1 ] && [ "$calm" -gt 0 ]; }; then
+        # clsact 打标和 Settings 写入不能证明数据已经经过慢路径。
+        if [ "$sp" = ok ] || [ "$HWNAT_ST" = disabled ]; then
             if [ "$fb" != 1 ]; then
                 since=$(now_s)
             fi
             fb=1
-            st_save "$fb" "$since" "$calm"
+            st_save "$fb" "$since" "$calm" || return 1
             log "fallback ON (mode=$mode offload=$state t0=$t0_preempt iface=$ifc slowpath=$sp clsact=$cl)"
         else
             fb=0; since=0; calm=0
-            st_save 0 0 0
+            st_save 0 0 0 || return 1
             log "fallback DEGRADED (mode=$mode offload=$state t0=$t0_preempt iface=$ifc slowpath=$sp clsact=$cl)"
         fi
         case "$sp" in
-            ok)          detail="已强制 offload 走慢路径(limit_map=0, 每轮重申)" ;;
+            ok)          detail="已核验 tether 配额为 0，实际限速需结合命中统计" ;;
             empty)       detail="offload map 暂无条目, 下一轮重试" ;;
             unavailable) detail="hotspotd 未运行或无 hnc_ipc, 无法强制慢路径" ;;
             unsupported) detail="设备不支持 BPF 慢路径压制" ;;
@@ -601,16 +657,17 @@ tick() {
         esac
         if [ "$mtk_plat" = "1" ] && [ "$state" = NOMAP ]; then
             if [ "$TETHER_VALUE" = 1 ]; then
-                detail="联发科平台无 BPF offload map，已确认系统共享加速开关关闭"
+                detail="联发科平台未观测到 tether 统计，已读回系统共享加速禁用设置"
             else
-                detail="联发科平台无 BPF offload map，未确认系统共享加速关闭"
+                detail="联发科平台未观测到 tether 统计，系统共享加速设置未核验"
             fi
         fi
-        [ "$mode" = auto ] && [ "$state" = ACTIVE ] && detail="检测到 offload 正在旁路限速; $detail"
-        [ "$mode" = auto ] && [ "$t0_preempt" = 1 ] && [ "$state" != NOMAP ] && detail="检测到激活策略(T+0 零延迟抢占); $detail"
+        [ "$mode" = auto ] && [ "$state" = ACTIVE ] && detail="检测到 tether BPF 流量; $detail"
+        [ "$mode" = auto ] && [ "$t0_preempt" = 1 ] && [ "$state" != NOMAP ] && detail="检测到已启用的控制策略; $detail"
         [ "$cl" = skipped_pref1_mirred ] && detail="$detail; clsact 打标跳过(pref 1 为旧版 mirred)"
         case "$HWNAT_ST" in
-            disabled) detail="$detail; 已关闭 MTK HWNAT" ;;
+            disabled) detail="$detail，已确认可见 MTK 开关关闭" ;;
+            already_disabled) detail="$detail，可见 MTK 开关原本已关闭" ;;
             failed) detail="$detail; MTK 部分开关操作失败" ;;
             detected_no_knob) detail="$detail; 检测到 MTK HWNAT 但无运行期开关" ;;
         esac
@@ -625,13 +682,13 @@ tick() {
         fb=0; since=0; calm=0; sp="n/a"; cl="off"
         case "$state" in
             NOHOTSPOT) detail="热点未开启" ;;
-            NOMAP)     detail="本机无 tether offload map(非 GKI 或未启用), 无需兜底" ;;
+            NOMAP)     detail="未观测到 tether 计数，无法确认硬件转发状态" ;;
             IDLE)      detail="offload 未在转发, 无需兜底" ;;
             CAPABLE)   detail="本机具备 offload, 当前无激活策略, 持续监测" ;;
-            ACTIVE)    detail="硬件加速正常运行中(当前无激活策略, 无需慢路径压制)" ;;
+            ACTIVE)    detail="观测到 tether BPF 流量，当前无激活策略" ;;
             *)         detail="状态未知, 持续监测" ;;
         esac
-        st_save "$fb" "$since" "$calm"
+        st_save "$fb" "$since" "$calm" || return 1
     fi
 
     if [ -r "$RUN/mtk_hwnat.json" ]; then
@@ -649,21 +706,24 @@ tick() {
         rcode="sta_ap_same_iface"
     elif [ -z "$ifc" ] && [ -n "$SYS_NET_ERR" ]; then
         rcode="$SYS_NET_ERR"
-    elif [ "$_co_rc" = "permission_denied" ] || [ "$HWNAT_ST" = "failed" ] || { [ "$HWNAT_ST" = "detected_no_knob" ] && [ "$_hw_rc" = "permission_denied" ]; }; then
+    elif [ "$HWNAT_ST" = failed ]; then
+        rcode=${_hw_rc:-hwnat_failed}
+        [ "$rcode" != ok ] || rcode=hwnat_failed
+    elif [ "$_co_rc" = "permission_denied" ] || { [ "$HWNAT_ST" = "detected_no_knob" ] && [ "$_hw_rc" = "permission_denied" ]; }; then
         rcode="permission_denied"
+    elif [ "$HWNAT_ST" = detected_no_knob ]; then
+        rcode=node_missing
     elif [ "$state" = "ACTIVE" ] && [ "$want" = "1" ]; then
-        rcode="qcom_tether_bpf_active"
+        rcode="tether_bpf_active"
     elif [ "$HWNAT_ST" = "skipped_not_mtk" ] && [ "$state" = "NOMAP" ]; then
         rcode="unsupported_soc"
-    elif [ "$HWNAT_ST" = "detected_no_knob" ]; then
-        rcode="node_missing"
     elif [ "$state" = "NOMAP" ] && [ "$mtk_plat" = "0" ] && [ "$want" = "0" ]; then
-        rcode="${_co_rc:-node_missing}"
+        rcode=node_missing
     else
         rcode="ok"
     fi
 
-    write_status "$mode" "$state" "$fb" "$since" "$detail" "$sp" "$cl" "$ifc" "$rcode"
+    write_status "$mode" "$state" "$fb" "$since" "$detail" "$sp" "$cl" "$ifc" "$rcode" || return 1
     GUARD_LAST_MODE=$mode; GUARD_LAST_FB=$fb; GUARD_LAST_STATE=$state
     [ "$restore_failed" = 1 ] && GUARD_LAST_FB=1
     return 0
@@ -708,18 +768,19 @@ clsact_repair() {
 OG_LOCK="$RUN/offload_guard.lock"
 _OG_LOCK_REENTRANT=0
 og_lock() {
-    if [ "${HNC_OFFLOAD_GUARD_LOCK_HELD:-}" = "$$" ] && [ -d "$OG_LOCK" ]; then
+    if [ "${HNC_OFFLOAD_GUARD_LOCK_HELD:-}" = "$$" ] && [ "$(cat "$OG_LOCK/pid" 2>/dev/null)" = "$$" ]; then
         _OG_LOCK_REENTRANT=1
         return 0
     fi
     mkdir -p "$RUN" 2>/dev/null
-    rm -rf "$OG_LOCK".stale.* 2>/dev/null || true
-    local _n=0 _max_ticks="${1:-150}" _lp _ts _now _mtime _grave
+    local _n=0 _max_ticks="${1:-150}" _lp _now _mtime _grave
+    if [ "${HNC_TEST_MODE:-0}" = 1 ] && [ -n "$HNC_GUARD_LOCK_TICKS" ]; then _max_ticks=$HNC_GUARD_LOCK_TICKS; fi
     while ! mkdir "$OG_LOCK" 2>/dev/null; do
         _lp=$(cat "$OG_LOCK/pid" 2>/dev/null)
-        _ts=$(cat "$OG_LOCK/ts" 2>/dev/null)
+        case "$_lp" in ''|0*|*[!0-9]*|??????????*) _lp="" ;; esac
         _now=$(now_s)
-        if [ -n "$_lp" ] && ! kill -0 "$_lp" 2>/dev/null; then
+        if [ -n "$_lp" ] && [ ! -d "/proc/$_lp" ] && ! kill -0 "$_lp" 2>/dev/null &&
+           [ "$(cat "$OG_LOCK/pid" 2>/dev/null)" = "$_lp" ]; then
             _grave="${OG_LOCK}.stale.$$.$_now"
             if mv "$OG_LOCK" "$_grave" 2>/dev/null; then
                 rm -rf "$_grave" 2>/dev/null
@@ -735,18 +796,7 @@ og_lock() {
                 fi
             fi
         fi
-        case "$_ts:$_now" in
-            *[!0-9:]*|:*) ;;
-            *)
-                if [ "$_ts" -gt 0 ] && [ $((_now - _ts)) -ge 30 ]; then
-                    _grave="${OG_LOCK}.stale.$$.$_now"
-                    if mv "$OG_LOCK" "$_grave" 2>/dev/null; then
-                        rm -rf "$_grave" 2>/dev/null
-                        continue
-                    fi
-                fi
-                ;;
-        esac
+        # 活进程可能正在等待 ipc 或内核，不因锁年龄到期抢锁。
         if usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null; then
             _n=$((_n + 1))
         else
@@ -755,7 +805,7 @@ og_lock() {
         fi
         [ "$_n" -ge "$_max_ticks" ] && return 1
     done
-    echo "$$" > "$OG_LOCK/pid" 2>/dev/null
+    echo "$$" > "$OG_LOCK/pid" 2>/dev/null || { rmdir "$OG_LOCK" 2>/dev/null; return 1; }
     now_s > "$OG_LOCK/ts" 2>/dev/null
     export HNC_OFFLOAD_GUARD_LOCK_HELD="$$"
     return 0
@@ -783,21 +833,20 @@ case "${1:-}" in
         trap 'og_unlock; trap - EXIT; exit 143' TERM
         trap 'og_unlock; trap - EXIT; exit 130' INT
         [ -e "$DATA_DIR/hnc.paused" ] && { echo "$IDLE_INTERVAL none"; exit 0; }
-        tick
+        tick || { echo "$INTERVAL none"; exit 1; }
         guard_plan_sleep
         echo "$GUARD_PLAN_TOTAL ${GUARD_PLAN_WAKE:-none}"
         ;;
     apply)
         if ! og_lock; then
             log "WARN: offload_guard.lock busy on apply"
-            cat "$STATUS" 2>/dev/null
-            exit 0
+            exit 12
         fi
         trap 'og_unlock' EXIT
         trap 'og_unlock; trap - EXIT; exit 143' TERM
         trap 'og_unlock; trap - EXIT; exit 130' INT
         [ -e "$DATA_DIR/hnc.paused" ] && exit 1
-        tick "${2:-}"
+        tick "${2:-}" || exit $?
         cat "$STATUS" 2>/dev/null
         ;;
     restore|restore_stop)
@@ -808,13 +857,13 @@ case "${1:-}" in
         trap 'og_unlock' EXIT
         trap 'og_unlock; trap - EXIT; exit 143' TERM
         trap 'og_unlock; trap - EXIT; exit 130' INT
-        _rifc=$(hotspot_iface) || _rifc=$(head -n 1 "$RUN/iface.cache" 2>/dev/null | tr -d ' \r\n')
+        _rifc=$(hotspot_iface) || _rifc=""
         if ! do_restore "$_rifc" "$1"; then
             # 保存实际失败项，避免下一轮把部分失败误判成已全部恢复。
             write_status "$(guard_mode)" UNKNOWN 0 0 "恢复未完成，保留原值待重试" n/a off "$_rifc" restore_failed
             exit 1
         fi
-        st_save 0 0 0
+        st_save 0 0 0 || exit 1
         rm -f "$STATUS" 2>/dev/null
         ;;
     mode)
