@@ -433,7 +433,7 @@ function morphAttrs(a, b) {
   if (isTextInp && keepDirty) {
     var baseVal = a.getAttribute('data-dirty-base');
     if (baseVal == null) baseVal = '';
-    var control = a.closest && a.closest('.bw-ctrl, [data-foldkey^="dly-"], [data-foldkey="gs"], [data-foldkey="autorate"], #webacc-macs');
+    var control = a.closest && a.closest('.bw-ctrl, [data-foldkey^="dly-"], [data-foldkey="gs"], [data-foldkey="autorate"], [data-foldkey="hs"], [data-foldkey="hsched"], [data-foldkey="iface"], #webacc-macs');
     if (bVal === a.value || (!control && bVal !== baseVal)) {
       keepDirty = false;
       a.removeAttribute('data-dirty');
@@ -1361,10 +1361,10 @@ function applyLive(l) {
   } else S.spark.length = 0;
   if (typeof renderOffloadBanner === 'function') renderOffloadBanner();
 }
-function loadLive(guardGen) {
+function loadLive(guardGen, requireFresh) {
   var accept = statusReader(guardGen);
   return api.get('/api/live', null, { timeout: 7000 }).then(function (l) {
-    if (!accept('liveReadSeq')) return S.live || l;
+    if (!accept('liveReadSeq')) return requireFresh ? null : S.live || l;
     applyLive(l);
     if ((l.devices_available === false || l.rules_available === false) && accept('devicesReadSeq')) deviceSnapshotError(l, true);
     return l;

@@ -1027,6 +1027,9 @@ function execQuickHealthFix(fixActRaw, fixParamsObj, btnEl) {
   }
   var feedback = function (r) {
     var status = r && r.status;
+    if (spec.name === 'hotspot_start' && r && r.ok === true && status === 'queued') {
+      return { ok: true, text: '热点启动请求已提交，等待系统确认', tone: 'warn' };
+    }
     var ok = !!r && r.ok === true && (!status || status === 'applied' || status === 'verified');
     var state = status === 'partial' ? '仅部分完成' : status === 'pending_sync' ? '待同步' :
       !ok ? '执行未确认' : status === 'verified' ? '已核验' : '请求已下发';

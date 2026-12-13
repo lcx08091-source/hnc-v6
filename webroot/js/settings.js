@@ -606,9 +606,9 @@ function renderSettings(anim1) {
     '<div style="display:flex;gap:8px"><select class="selbox" id="log-file" style="flex:1">' + LOG_FILES.map(function (f) { return '<option' + (f === S.logFile ? ' selected' : '') + '>' + f + '</option>'; }).join('') + '</select><button class="btn sec press" data-act="log-refresh">' + ico('refresh') + '刷新</button><button class="btn sec press" data-act="log-copy">' + ico('copy') + '</button></div>' +
     '<div class="logv" id="logv"><div class="t">展开后自动加载</div></div>')]);
   groups.push(['热点', sFold('hs', ['blue', 'wifi'], '开机自动开热点', '开机后自动开 WiFi 热点；ColorOS 可能不放行命令行开热点',
-      '<div class="grid2"><label class="field">SSID<span class="box"><input id="hs-ssid" maxlength="32" placeholder="留空 = 用系统热点设置" value="' + esc(c.hotspot_ssid || '') + '" style="font-family:var(--font)"></span></label>' +
+      '<div class="grid2"><label class="field">SSID<span class="box"><input id="hs-ssid" maxlength="32" placeholder="留空 = 不改" value="' + esc(c.hotspot_ssid || '') + '" style="font-family:var(--font)"></span></label>' +
       '<label class="field">密码<span class="box"><input id="hs-pass" type="password" maxlength="63" placeholder="留空 = 不改" autocomplete="new-password"></span></label></div>' +
-      '<label class="field">开机后延迟<span class="box"><input id="hs-delay" type="number" min="0" max="3600" value="' + esc(c.hotspot_delay_sec == null ? '' : c.hotspot_delay_sec) + '" placeholder="0"><span class="u">秒</span></span></label>' +
+      '<label class="field">开机后延迟<span class="box"><input id="hs-delay" type="number" min="0" max="3600" step="1" value="' + esc(c.hotspot_delay_sec == null ? '' : c.hotspot_delay_sec) + '" placeholder="留空不改"><span class="u">秒</span></span></label>' +
       '<div class="btns"><button class="btn sec press" data-act="hs-start">' + ico('power') + '立即开启</button><button class="btn sec press" data-act="hs-stop">立即关闭</button><button class="btn pri press" data-act="hs-save">保存</button></div>',
       toggle(hsAuto, 'data-set="hs-auto" aria-label="开机自动开热点"')) +
     sFold('hsched', ['purple', 'bolt'], '定时与充电', schedDesc(c),
@@ -777,7 +777,7 @@ function renderSettings(anim1) {
   };
   var basicCards = [
     scard('scard-hs', ['blue', 'wifi'], '热点与接口设置',
-      '接口 ' + esc(S.hotspot.iface || 'wlan2') + ' · ' + (hsAuto ? '开机自启已开' : '手动开启') + ' · 定时与接口偏好',
+      '接口 ' + esc(S.hotspot.iface || '待确认') + ' · ' + (hsAuto ? '开机自启已开' : '手动开启') + ' · 定时与接口偏好',
       '<span class="badge ' + (S.hotspot.active === false ? 'b-gray' : 'b-ok') + '">' + (S.hotspot.active === false ? '未开启' : '运行中') + '</span>',
       gMap['热点'] || ''),
     scard('scard-rem', ['indigo', 'globe'], '远程访问与设备授权',
@@ -1710,42 +1710,149 @@ function clsactCheck(quiet) {
   });
 }
 var hotspotStarting = false;
-function hsStart() {
-  if (hotspotStarting) { toast('正在等待热点开启，请稍后核对', 'warn'); return Promise.resolve(); }
+function hsStart(stop) {
+  // 命令仅代表已发送。只接受本次 /api/live 的明确状态，不能使用较早读到的开关。
+  var want = stop !== true, name = want ? '开启' : '关闭';
+  if (hotspotStarting) { toast('正在等待热点响应，请稍后核对', 'warn'); return Promise.resolve(); }
   hotspotStarting = true;
-  return api.action('hotspot_start').then(function () {
-    toast('已发出开热点命令，等待系统响应…');
+  return api.action(want ? 'hotspot_start' : 'hotspot_stop').then(function () {
+    toast('已提交热点' + name + '请求，等待系统确认', 'warn');
     var deadline = Date.now() + 24000;
     var next = function () {
       if (!backgroundReadsAllowed()) { hotspotStarting = false; return; }
       if (Date.now() >= deadline) {
         hotspotStarting = false;
-        toast('尚未确认热点开启，请检查系统设置或 hotspot.log', 'warn');
+        toast('尚未确认热点' + name + '，请检查系统设置或 hotspot.log', 'warn');
         return;
       }
       setTimeout(check, 2000);
     };
     var check = function () {
       if (!backgroundReadsAllowed()) { hotspotStarting = false; return; }
-      loadLive().then(function (l) {
+      loadLive(undefined, true).then(function (l) {
         if (!backgroundReadsAllowed()) { hotspotStarting = false; return; }
-        if (!l || !l.hotspot_active) { next(); return; }
+        if (!l || l.hotspot_active !== want) { next(); return; }
         hotspotStarting = false;
-        toast('热点已开启 · ' + (l.hotspot_iface || ''));
+        toast(want ? '热点接口已开启 · ' + (l.hotspot_iface || '请核对接入设备的联网状态') : '已确认热点关闭');
         globalRefresh();
       }, next);
     };
     next();
-  }).catch(function (e) { hotspotStarting = false; toast(errText(e), 'err'); });
+  }).catch(function (e) {
+    hotspotStarting = false;
+    if (!e || e.status !== 0 || !backgroundReadsAllowed()) { toast(errText(e), 'err'); return; }
+    var msg = '请求未确认';
+    return loadLive(undefined, true).then(function (l) {
+      var current = l && typeof l.hotspot_active === 'boolean' ? (l.hotspot_active ? '接口当前开启' : '接口当前关闭') : '请刷新核对';
+      toast(msg + ' · ' + current, 'warn');
+    }, function () { toast(msg + ' · 状态读取失败', 'warn'); });
+  });
+}
+function hotspotBytes(s) {
+  if (/[\x00-\x1f\x7f-\x9f]/.test(s)) return -1;
+  try { return encodeURIComponent(s).replace(/%[0-9a-f]{2}/gi, '_').length; } catch (_) { return -1; }
+}
+var hotspotSettingsBusy = false;
+function saveHotspotConfig(action, params, wanted, inputs, label) {
+  if (hotspotSettingsBusy || api.repairBusy || api.syncBusy || api.writeInFlight || api.queuedActions) {
+    toast('正在处理其他设置，本次未提交', 'warn'); return Promise.resolve(false);
+  }
+  if (S.cfgError || !configSnapshotValid(S.cfg)) { toast('配置尚未读到，请重新读取', 'warn'); return Promise.resolve(false); }
+  if (!Object.keys(params).length) { toast('没有需要保存的修改', 'warn'); return Promise.resolve(false); }
+  var previous = S.cfg, gen = api.writeGen, submitted = false, result, failed;
+  var fieldKeys = Object.keys(wanted), guarded = fieldKeys.slice();
+  if (params.password && !params.ssid) guarded.push('hotspot_ssid');
+  var value = function (c, k) { return k === 'hotspot_ssid' || k === 'hotspot_iface' ? c[k] || '' : c[k]; };
+  var inputValue = function (el) { return el.hasAttribute('aria-checked') ? el.getAttribute('aria-checked') : el.value; };
+  var draft = inputs.map(inputValue);
+  hotspotSettingsBusy = true;
+  var finish = function (ok) {
+    if (ok) inputs.forEach(function (el, i) { if (inputValue(el) === draft[i]) clearDirtyInputs(el); });
+    hotspotSettingsBusy = false;
+    if (S.page === 'settings') renderSettings(false);
+    return ok;
+  };
+  var task = loadConfig().then(function (c) {
+    if (!c || api.writeGen !== gen || api.writeInFlight || S.page !== 'settings' || !backgroundReadsAllowed() ||
+        inputs.some(function (el, i) { return !el.isConnected || inputValue(el) !== draft[i]; })) {
+      toast('页面状态或输入已变化，本次未提交', 'warn'); return false;
+    }
+    if (guarded.some(function (k) { return value(previous, k) !== value(c, k); })) {
+      toast(label + '已有其他修改，请核对后再保存', 'warn'); return false;
+    }
+    submitted = true;
+    return api.action(action, params).then(function (r) { result = r; }, function (e) { failed = e; }).then(function () {
+      // 仅清除本次已保存的密码。输入框新的内容不能被较早的回执清掉。
+      var pwd = $('#hs-pass');
+      if (params.password && result && pwd && inputs.indexOf(pwd) >= 0 && pwd.value === params.password) {
+        pwd.value = ''; clearDirtyInputs(pwd);
+      }
+      return readAfterSettingChange(loadConfig);
+    }).then(function (current) {
+      if (!current) { toast(label + '保存后状态未确认，请重新读取', 'warn'); return false; }
+      var body = result || (failed && failed.body) || {};
+      var same = fieldKeys.every(function (k) { return value(current, k) === wanted[k]; });
+      if (body.status === 'partial' && body.steps && body.steps.config === 'verified' && same) {
+        toast(body.detail || label + '已保存，运行状态待确认', 'warn'); return false;
+      }
+      if (failed || (body.status && !/^(saved|applied|verified)$/.test(body.status))) {
+        // 密码可能包含特殊字符，旧版错误响应也可能包含原始参数。只显示通用提示。
+        toast(label + '提交未确认，已重新读取当前配置' + (params.password ? ' · 密码不回传' : failed ? ' · ' + errText(failed) : ''), 'warn');
+        return false;
+      }
+      if (!same) { toast(label + '回读与请求不一致，请核对设置', 'warn'); return false; }
+      var legacy = !!params.password && !result.status;
+      toast(label + (legacy ? '请求已接收，旧版无法核对密码' : '已保存' + (params.password ? ' · 密码不回传' : '')), legacy ? 'warn' : 'ok');
+      return true;
+    });
+  });
+  return task.then(finish, function () {
+    toast(label + (submitted ? '回读失败，请重新读取' : '读取失败，本次未提交'), 'warn');
+    return finish(false);
+  });
 }
 function hsSave() {
-  var ssid = $('#hs-ssid').value.trim(), pass = $('#hs-pass').value, delay = $('#hs-delay').value.trim();
-  if (pass && (pass.length < 8 || pass.length > 63)) { toast('密码需要 8~63 个字符', 'err'); return; }
-  if (delay && !(num(delay) >= 0 && num(delay) <= 3600)) { toast('延迟需在 0~3600 秒', 'err'); return; }
-  // 修旧版 bug: 旧版漏传 autostart, 每次保存都把「开机自启」关掉
-  var p = { autostart: S.cfg.hotspot_autostart === true ? 'true' : 'false' };
-  if (ssid) p.ssid = ssid; if (pass) p.password = pass; if (delay) p.delay_sec = String(Math.round(num(delay)));
-  return api.action('hotspot_save', p).then(function () { $('#hs-pass').value = ''; toast('热点配置已保存'); return loadConfig(); }).catch(function (e) { toast(errText(e), 'err'); });
+  var name = $('#hs-ssid'), pwd = $('#hs-pass'), delay = $('#hs-delay');
+  var ssid = name.value, pass = pwd.value, seconds = delay.value.trim(), params = {}, wanted = {};
+  if (ssid && ssid !== name.getAttribute('value')) {
+    var n = hotspotBytes(ssid);
+    if (n < 1 || n > 32) { toast('SSID 需为 1~32 个 UTF-8 字节，不能含控制字符', 'err'); return; }
+    params.ssid = wanted.hotspot_ssid = ssid;
+  }
+  if (pass) {
+    var size = hotspotBytes(pass);
+    if (size < 8 || size > 63) { toast('密码需为 8~63 个 UTF-8 字节，不能含控制字符', 'err'); return; }
+    params.password = pass;
+  }
+  if ((delay.validity && delay.validity.badInput) || (seconds && (!/^\d+$/.test(seconds) || Number(seconds) > 3600))) {
+    toast('延迟需为 0~3600 的整数秒', 'err'); return;
+  }
+  if (seconds && seconds !== delay.getAttribute('value')) {
+    wanted.hotspot_delay_sec = Number(seconds); params.delay_sec = String(wanted.hotspot_delay_sec);
+  }
+  // 自启由单独开关负责，此处禁止夹带表单上次读取的开关值。
+  return saveHotspotConfig('hotspot_save', params, wanted, [name, pwd, delay], '热点配置');
+}
+function hsSaveIface() {
+  var input = $('#iface-pref'), iface = input.value.trim();
+  if (iface === 'auto') iface = '';
+  if (iface && (!/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}$/.test(iface) || iface.indexOf('..') >= 0)) {
+    toast('接口名不合法', 'err'); return;
+  }
+  return saveHotspotConfig('hotspot_iface_set', { iface: iface }, { hotspot_iface: iface }, [input], '热点接口偏好');
+}
+function hsSaveSchedule() {
+  var time = $('[data-local="sched-time"]'), charge = $('[data-local="sched-charge"]');
+  var start = $('#hs-t-start'), end = $('#hs-t-end'), pattern = /^([01]\d|2[0-3]):[0-5]\d$/;
+  var on = time.getAttribute('aria-checked') === 'true', plugged = charge.getAttribute('aria-checked') === 'true';
+  if (on && !(pattern.test(start.value) && pattern.test(end.value))) {
+    toast('请填好开始和结束时间', 'err'); return;
+  }
+  var params = { time_enable: String(on), charging_only: String(plugged) };
+  var wanted = { hotspot_time_enable: on, hotspot_charging_only: plugged };
+  if (pattern.test(start.value) && (on || start.value !== start.getAttribute('value'))) params.start = wanted.hotspot_time_start = start.value;
+  if (pattern.test(end.value) && (on || end.value !== end.getAttribute('value'))) params.end = wanted.hotspot_time_end = end.value;
+  return saveHotspotConfig('hotspot_schedule_set', params, wanted, [time, charge, start, end], '定时和充电配置');
 }
 function bandwidthParams(auto, enabled) {
   if (!enabled) return auto ? { autorate_enabled: 'false' } : { enabled: 'false' };

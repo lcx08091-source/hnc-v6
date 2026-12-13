@@ -3,7 +3,7 @@
 #   - 内联 JS 与 webroot/js/*.js 都能被 node 解析
 #   - 前端用到的每个 /api/action 动作名, 后端 dispatchAction 都有对应 case
 #   - 前端请求的每个 /api/* 路径, 后端 server.go 都注册了路由
-#   - 旧版已知 bug 不回归: 保存热点配置带 autostart / 配对链接用 ?prefill= /
+#   - 旧版已知 bug 不回归: 保存热点配置保留独立自启开关 / 配对链接用 ?prefill= /
 #     curl 取 HTTP 状态码 / 告警拉黑走网关保护
 # v5.22: 页面拆成 index.html + css/*.css + js/*.js —— 内容类检查对三者拼接后的
 #   $SRC 做(webui_src 按 index.html 的引用顺序拼); 另查每个引用文件存在、
@@ -148,7 +148,16 @@ done
 [ -z "$missing" ] && ok "all frontend API paths are registered" || bad "routes missing in backend:$missing"
 
 # 旧版 bug 不回归
-grep -q "autostart: S.cfg.hotspot_autostart === true" "$SRC" && ok "hotspot_save keeps autostart" || bad "hotspot_save may drop autostart"
+# 后端未传 autostart 即保留旧值。回填网页缓存的旧开关会覆盖其他客户端已保存的修改。
+if command -v node >/dev/null 2>&1; then
+  node "$ROOT/test/js/hnc_fixes_ui.js" "$ROOT" hotspot-autostart-isolation &&
+    ok "hotspot_save preserves concurrent autostart changes and toggles independently" || bad "hotspot_save changed unrelated fields"
+else
+  grep -q "case 'hs-auto': saveSetting(el, 'hotspot_save', { autostart: String(on) }" "$SRC" &&
+    grep -q "function hsSave()" "$SRC" &&
+    ! sed -n '/^function hsSave()/,/^}/p' "$SRC" | grep -q 'autostart' &&
+    ok "hotspot_save separates the autostart switch" || bad "hotspot_save may drop autostart"
+fi
 grep -q "/pair?prefill=" "$SRC" && ok "pair link uses ?prefill=" || bad "pair link not using ?prefill="
 grep -q "__HNC_HTTP__%{http_code}" "$SRC" && ok "bridge curl reads HTTP status" || bad "bridge curl ignores HTTP status"
 grep -q "return blockDevice(d)" "$SRC" && ok "alert block goes through gateway guard" || bad "alert block bypasses gateway guard"
