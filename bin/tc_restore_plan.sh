@@ -26,6 +26,7 @@ data="$base/data"
 flat="$base/run/devices.flat"
 lookup=${2:-}
 report_stale=0
+snapshot_bytes=0
 if [ "$lookup" = --stale ]; then
     [ "$#" = 2 ] && [ -f "$data/rules.json" ] && [ -f "$data/devices.json" ] || exit 1
     lookup=--clients; report_stale=1
@@ -52,6 +53,9 @@ fi
 tmp=$(mktemp -d "$base/run/.tc-plan.XXXXXX")
 cleanup() {
     rm -f "$tmp/rules" "$tmp/live" "$tmp/apps" "$tmp/flat" "$tmp/app_json"
+    if [ "$report_stale" = 1 ]; then
+        rm -f "$tmp/limit_policies" "$tmp/app_controls" "$tmp/conn_blocks"
+    fi
     rmdir "$tmp"
 }
 trap cleanup EXIT
@@ -64,7 +68,9 @@ snapshot() {
     stamp=${ident##*:}
     size=${ident%:*}
     size=${size##*:}
+    case "$size" in ''|*[!0-9]*|????????*) exit 1 ;; esac
     [ "$size" -ge 0 ] && [ "$size" -le "$3" ] || exit 1
+    snapshot_bytes=$((snapshot_bytes + size))
     head -c "$(($3+1))" "$1" > "$2" || exit 1
     [ ! -L "$1" ] && [ -f "$1" ] && [ "$ident" = "$(stat -c '%d:%i:%s:%Y' "$1")" ] &&
         [ "$size" = "$(stat -c %s "$2")" ] || exit 1
@@ -106,7 +112,24 @@ if { [ "$report_stale" = 1 ] || [ "$lookup" = --repairs ] || [ "$lookup" = --off
 fi
 sh "$base/bin/json_guard.sh" "$tmp/rules" >/dev/null
 sh "$base/bin/json_guard.sh" "$tmp/live" >/dev/null
-awk -v report_stale="$report_stale" -v now="$now" -v iface="$1" -v lookup="$lookup" \
+iface=$1
+set -- "$tmp/rules" "$tmp/live" "$tmp/apps" "$tmp/flat" "$tmp/app_json"
+# 仅回收需要核实独立策略。每份只读一次，文件存在但不可读时不得按空配置处理。
+if [ "$report_stale" = 1 ]; then
+    for name in limit_policies app_controls conn_blocks; do
+        missing "$data/$name.json" && continue
+        cap=524288
+        [ "$name" != limit_policies ] || cap=1048576
+        snapshot "$data/$name.json" "$tmp/$name" "$cap"
+        sh "$base/bin/json_guard.sh" "$tmp/$name" >/dev/null
+        set -- "$@" "$tmp/$name"
+    done
+    # 有些 awk 把空字节当作行尾。按所有私有快照的实际字节数一次核对，
+    # 不允许合法前缀掩盖后续的在线设备或用户策略。
+    text_bytes=$(cat "$@" | tr -d '\000' | wc -c) || exit 1
+    [ "$snapshot_bytes" -eq "$text_bytes" ] || exit 1
+fi
+awk -v report_stale="$report_stale" -v now="$now" -v iface="$iface" -v lookup="$lookup" \
     -v has_json="$app_json" -v has_flat="$app_flat" -v compare_apps="$compare_apps" -v report_apps="$report_apps" '
 function skip() { while (ch() ~ /[ \t\r\n]/) pos++ }
 # 固定两段缓存，避免部分 awk 每次取字符都回到整张表的开头。
@@ -166,13 +189,30 @@ function ipok(ip,    b,i) {
     for (i=1;i<=4;i++) if (b[i]!~/^(0|[1-9][0-9]?[0-9]?)$/ || b[i]+0>255) return 0
     return b[1]>0 && b[1]<224 && b[1]!=127 && !(b[1]==169 && b[2]==254)
 }
-function blacklist(    m) {
+function mac_list(kind,    m) {
     if (ch()!="[") bad()
     pos++; skip()
     while (ch()!="]") {
         m=tolower(string()); if (!macok(m)) bad()
-        denied[m]=1; skip()
+        if (kind=="blacklist") denied[m]=1
+        if (report_stale) protect[m]=1
+        skip()
         if (ch()==",") { pos++; skip() }
+    }
+    pos++
+}
+# 只按直接归属保留，昵称、嵌套扩展和封锁值中的 MAC 不证明归属。
+# 不重算配额和时段，目标存在即可阻止回收；无法定位目标则拒绝本轮。
+function target_list(kind,    i) {
+    if (ch()=="n" && value()=="null") return
+    if (ch()!="[") bad()
+    pos++; skip()
+    while (ch()!="]") {
+        i++
+        if (i>(kind=="category_blocks" ? 100 : 200)) bad()
+        object(kind,i)
+        if (!((kind,i,"mac") in seen)) bad()
+        skip(); if (ch()==",") { pos++; skip() }
     }
     pos++
 }
@@ -208,18 +248,34 @@ function read_apps(    i) {
     }
     pos++
 }
-function object(kind,m,    k,n,v,key) {
+function object(kind,m,    k,n,v,key,external) {
     if (ch()!="{") bad()
+    external=report_stale && kind~/^(limit_policies|policies|app_controls|conn_blocks|items|time_limits|category_blocks)$/
     pos++; skip()
     while (ch()!="}") {
         k=string()
         if (index(k,"\\") || index(k,SUBSEP)) bad()
-        if (kind=="appdoc" || kind=="appitem") k=tolower(k)
+        if (kind=="appdoc" || kind=="appitem" || external) k=tolower(k)
         skip(); if (ch()!=":") bad()
         pos++; skip()
         key=kind SUBSEP m SUBSEP k
         if (seen[key]++) bad()
-        if (kind=="appdoc") {
+        if (external) {
+            if (kind=="limit_policies" && k=="devices") object("policies","")
+            else if (kind=="limit_policies" && k=="version") {
+                if (ch()=="\"" || value()!~/^[01]$/) bad()
+            } else if (kind=="policies") {
+                if (!macok(k) || ch()!="{") bad()
+                protect[k]=1
+                value()
+            } else if ((kind=="app_controls" && (k=="time_limits" || k=="category_blocks")) ||
+                       (kind=="conn_blocks" && k=="items")) target_list(k)
+            else if ((kind=="items" || kind=="time_limits" || kind=="category_blocks") && k=="mac") {
+                n=tolower(string())
+                if (!macok(n)) bad()
+                protect[n]=1
+            } else value()
+        } else if (kind=="appdoc") {
             if (k=="items") read_apps()
             else if (k=="version") {
                 if (ch()=="\"" || value()!~/^[01]$/) bad()
@@ -255,8 +311,8 @@ function object(kind,m,    k,n,v,key) {
             }
         }
         else if (kind=="root" && k=="devices") object("rules","")
-        else if (kind=="root" && k=="blacklist" && lookup!="--whitelist") blacklist()
-        else if (lookup=="--whitelist" && kind=="root" && k=="whitelist_mode") {
+        else if (kind=="root" && ((k=="blacklist" && lookup!="--whitelist") || (report_stale && k=="whitelist"))) mac_list(k)
+        else if ((lookup=="--whitelist" || report_stale) && kind=="root" && k=="whitelist_mode") {
             v=value()
             if (v=="true" || v=="1") wlmode=1
             else if (v!="false" && v!="0") bad()
@@ -279,8 +335,18 @@ function object(kind,m,    k,n,v,key) {
             if (kind=="rules") { order[++count]=n; object("rule",n) }
             else { clients[n]=1; object("client",n) }
         } else {
+            if (report_stale && kind=="rule") n=ch()
             v=value()
-            if (kind=="rule" && k~/^(delay_pending_sync|mark_id|limit_enabled|limit_pending_sync|limit_target_up_mbps|down_mbps|up_mbps|delay_enabled|delay_ms|jitter_ms|loss_pct|sqm_enabled|app_qos)$/) rule[m,k]=v
+            if (kind=="rule") {
+                if (k~/^(delay_pending_sync|mark_id|limit_enabled|limit_pending_sync|limit_target_up_mbps|down_mbps|up_mbps|delay_enabled|delay_ms|jitter_ms|loss_pct|sqm_enabled|app_qos)$/) {
+                    rule[m,k]=v
+                    if (report_stale && n=="\"") protect[m]=1
+                } else if (report_stale) {
+                    # 删除的是整行。只放行能够确认无独立意图的附属字段。
+                    if (n!="\"" || !((k=="ip" && ipok(v)) || (k=="blocked_ip" && v=="") ||
+                        (k=="delay_apply_mode" && v=="none"))) protect[m]=1
+                }
+            }
             if (kind=="client" && k~/^(mac|ip|iface|online|last_seen)$/) live[m,k]=v
         }
         skip()
@@ -353,19 +419,24 @@ function ip6ok(ip,    n,i,b) {
     if (ip~/::/) return n-(substr(ip,1,1)==":")-(substr(ip,length(ip),1)==":") <= 8
     return n==8
 }
-function client(m,    mid,d,enabled,conflict,app,ip,online) {
+function client(m,    mid,d,u,enabled,conflict,app,ip,online,delay,netem) {
     invalid=""
     mid=rule[m,"mark_id"]
     if (mid!="" && mid!~/^0$/ && (mid!~/^[1-9][0-9]?$/ || owners[mid]!=1)) bad()
     enabled=flag(m,"limit_enabled",1)
-    d=enabled ? number(m,"down_mbps",10485.76,1,0) : 0
-    if (!((m,"limit_enabled") in rule)) enabled=(mid+0>0 && d+number(m,"up_mbps",10485.76,1,0)>0)
+    # 过期清理会删除整份记录，不能让显式开关跳过另一方向或隐藏字段的校验。
+    d=(enabled || report_stale) ? number(m,"down_mbps",10485.76,1,0) : 0
+    if (!enabled) d=0
+    if (report_stale || (mid+0>0 && !((m,"limit_enabled") in rule))) u=number(m,"up_mbps",10485.76,1,0)
+    if (!((m,"limit_enabled") in rule)) enabled=(mid+0>0 && d+u>0)
     conflict=flag(m,"sqm_enabled",0)
-    if (flag(m,"delay_enabled",1) && (number(m,"delay_ms",10000,0,1)+number(m,"jitter_ms",5000,0,1)+number(m,"loss_pct",100,0,0))>0) conflict=1
+    delay=flag(m,"delay_enabled",1)
+    if (delay || report_stale) netem=number(m,"delay_ms",10000,0,1)+number(m,"jitter_ms",5000,0,1)+number(m,"loss_pct",100,0,0)
+    if (delay && netem>0) conflict=1
     app=flag(m,"app_qos",0)
     if (report_stale) {
         if (number(m,"limit_target_up_mbps",10485.76,1,0)>0 || apps[m]) protect[m]=1
-        if (mid+0==0 && d+number(m,"up_mbps",10485.76,1,0)>0) protect[m]=1
+        if ((mid+0==0 && d+u>0) || (enabled && d+u==0)) protect[m]=1
     }
     if (invalid!="") bad()
     ip=address[m]; online=(active[m] && (ip=="" || refs[ip]==1))
@@ -434,7 +505,15 @@ FILENAME==ARGV[3] && NF && $1!~/^#/ {
     if (NF==3) app_record("flat",$1,$2,$3)
     else app_error=1
 }
+report_stale && FILENAME!=ARGV[3] && FILENAME!=ARGV[4] { extra[FILENAME]=extra[FILENAME] $0 "\n" }
 END {
+    for (i=6;i<ARGC;i++) {
+        path=ARGV[i]; source=path; sub(/^.*\//,"",source)
+        parse(extra[path],source)
+        if (source=="limit_policies" && !((source,"","devices") in seen)) bad()
+        if (source=="app_controls" && !((source,"","time_limits") in seen) && !((source,"","category_blocks") in seen)) bad()
+        if (source=="conn_blocks" && !((source,"","items") in seen)) bad()
+    }
     if (has_json) parse(app_doc,"appdoc")
     if (app_error && (lookup=="--offload" || lookup=="--app-limits" || lookup=="--repairs" || lookup=="")) bad()
     if (lookup=="--app-limits") {
@@ -515,4 +594,4 @@ END {
     }
     for (m in denied) print "blacklist",m
     for (i=1;i<=count;i++) device(order[i])
-}' "$tmp/rules" "$tmp/live" "$tmp/apps" "$tmp/flat" "$tmp/app_json"
+}' "$@"
