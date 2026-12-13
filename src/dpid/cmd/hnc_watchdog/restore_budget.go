@@ -123,9 +123,16 @@ func (r *auxiliaryRecovery) resume(job pendingRecovery) {
 	}
 	res := runActionFn("restore_aux", job.iface, strconv.Itoa(job.idx))
 	touchMainLoopStep()
-	if res.exitCode == 0 && res.err == nil && pendingForGeneration(job.iface, job.idx).stage == "" {
+	_, markerErr := os.Lstat(filepath.Join(natRunDir, "watchdog_restore_pending"))
+	if (res.exitCode == 0 || res.exitCode == 8) && res.err == nil && os.IsNotExist(markerErr) && activeGeneration(job.iface, job.idx) {
 		*r = auxiliaryRecovery{}
-		wakeAppLimitLoop()
+		// HNC_WATCHDOG_GO=1 defers these two steps to their existing loops.
+		if job.stage == "offload" || job.stage == "aux" {
+			wakeOffloadPlan()
+		}
+		if job.stage == "app" || job.stage == "aux" {
+			wakeAppLimitLoop()
+		}
 		return
 	}
 	r.since = nowFn()
