@@ -111,12 +111,14 @@ func (g *hotspotLease) notify() {
 }
 
 // 只在换代未完成时利用既有的流日志刷新节拍补写，不新增轮询。
-func (g *hotspotLease) flush(sw *output.Writer, flows *output.FlowLog, now time.Time) error {
+func (g *hotspotLease) flush(sw *output.Writer, flows *output.FlowLog, _ time.Time) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.stopped {
 		return nil
 	}
+	// 定时器可能在深睡、调度延迟或等锁前已经触发。过时的时刻会把新握手当成未来记录丢弃。
+	now := time.Now()
 	err := flows.Flush(now)
 	if !g.pending {
 		return err
@@ -124,11 +126,22 @@ func (g *hotspotLease) flush(sw *output.Writer, flows *output.FlowLog, now time.
 	if err = errors.Join(err, sw.RetryHotspotEvidence(now)); err != nil {
 		return err
 	}
-	if err = g.commit(); err != nil {
+	if err = sw.CommitHotspotEvidence(flows, g.commit); err != nil {
 		return err
 	}
 	g.notify()
 	return nil
+}
+
+// 无效墙钟恢复或明显回拨后，在采集循环的安全点重新绑定一次。
+func (g *hotspotLease) clockNeedsReset(now time.Time) bool {
+	if g == nil || now.Unix() < 1_000_000_000 {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	ns, err := strconv.ParseInt(g.session, 10, 64)
+	return !g.stopped && g.session != "" && (err != nil || ns < 1_000_000_000_000_000_000 || ns > now.Add(5*time.Second).UnixNano())
 }
 
 func (g *hotspotLease) stop() {

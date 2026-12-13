@@ -35,7 +35,7 @@ func (g *hotspotLease) resetHotspotSession(sw *output.Writer, tracker *shmRuntim
 		if g != nil {
 			g.session = session
 			if err == nil {
-				err = g.commit()
+				err = sw.CommitHotspotEvidence(flowLog, g.commit)
 			}
 			g.notify()
 		}

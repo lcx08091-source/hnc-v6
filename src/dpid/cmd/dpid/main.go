@@ -940,8 +940,8 @@ func main() {
 					return
 				case <-wakeIPMapCh:
 					retime()
-				case t := <-tk.C:
-					if err := sw.IPAppMap.Flush(t); err != nil {
+				case <-tk.C:
+					if err := sw.IPAppMap.Flush(time.Now()); err != nil {
 						log.Printf("ip_app_map flush: %v", err)
 					}
 					retime()
@@ -1331,8 +1331,8 @@ func flushEvery(ctx context.Context, every time.Duration, name string, flush fun
 		select {
 		case <-ctx.Done():
 			return
-		case t := <-tk.C:
-			if err := flush(t); err != nil {
+		case <-tk.C:
+			if err := flush(time.Now()); err != nil {
 				log.Printf("WARN: %s flush: %v", name, err)
 			}
 		}
@@ -2309,6 +2309,9 @@ func rebindCheckLoop(ctx context.Context, h captureRunner, cfg Config, pr probe.
 				return
 			}
 		case <-ticker.C:
+			if cfg.lease.clockNeedsReset(time.Now()) && evict("hotspot clock corrected") {
+				return
+			}
 			if !isHotspotActiveOrUnknown(cfg.RunDir) && evict("hotspot inactive") {
 				return
 			}

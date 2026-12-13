@@ -71,6 +71,52 @@ func (w *Writer) RetryHotspotEvidence(now time.Time) error {
 	return err
 }
 
+// CommitHotspotEvidence 只在换代时核验四份截面，避免补写期间被换入的表
+// 通过 dirty / wroteEmpty 快退。锁顺序固定，日常采包不等待文件核验。
+func (w *Writer) CommitHotspotEvidence(log *FlowLog, commit func() error) error {
+	names, apps := w.ipNames.Load(), w.IPAppMap
+	if log == nil || names == nil || apps == nil {
+		return errors.New("incomplete hotspot writers")
+	}
+	names.flushMu.Lock()
+	defer names.flushMu.Unlock()
+	apps.flushMu.Lock()
+	defer apps.flushMu.Unlock()
+	log.flushMu.Lock()
+	defer log.flushMu.Unlock()
+	check := func(snapshot *sessionSnapshot, path string) error {
+		if snapshot.path == path {
+			if err := snapshot.checkOld(false); err == nil {
+				return nil
+			}
+		}
+		snapshot.rotating = true
+		return errors.New("无法核实换代发布 " + path)
+	}
+	dnsErr := check(&names.published, names.path)
+	if dnsErr != nil {
+		names.mu.Lock()
+		names.dirty = true
+		names.mu.Unlock()
+	}
+	appErr := errors.Join(check(&apps.published, apps.path), check(&apps.flat, appFlatPath(apps.path)))
+	if appErr != nil {
+		apps.mu.Lock()
+		apps.wroteEmpty = false
+		apps.mu.Unlock()
+	}
+	flowErr := check(&log.published, log.path)
+	if flowErr != nil {
+		log.mu.Lock()
+		log.dirty = true
+		log.mu.Unlock()
+	}
+	if err := errors.Join(dnsErr, appErr, flowErr); err != nil {
+		return err
+	}
+	return commit()
+}
+
 func (names *IPNameTable) resetHotspot(now time.Time) error {
 	names.flushMu.Lock()
 	defer names.flushMu.Unlock()

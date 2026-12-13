@@ -220,7 +220,12 @@ func (l *FlowLog) ResetSession(now time.Time) error {
 	defer l.flushMu.Unlock()
 	l.published.rotating = true
 	l.mu.Lock()
-	l.session = max(l.session+1, now.UnixNano())
+	if l.session > now.Add(5*time.Second).UnixNano() {
+		// 墙钟明显回拨后，旧代次不能被当作未来的采集起点。Seq 仍保持单调。
+		l.session, l.boot = now.UnixNano(), now.Unix()
+	} else {
+		l.session = max(l.session+1, now.UnixNano())
+	}
 	l.ring = nil
 	l.next = 0
 	clear(l.idx)

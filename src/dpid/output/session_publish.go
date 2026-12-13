@@ -36,15 +36,9 @@ func (s *sessionSnapshot) publish(path string, data []byte, hotspot bool) error 
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	if err := atomicWrite(path, data, 0644); err != nil {
-		return err
-	}
-	st, err = os.Lstat(path)
+	st, err = runfs.PublishSnapshot(path, data, 0644, st)
 	if err != nil {
 		return err
-	}
-	if !runfs.ValidRegular(st) || st.Size() != int64(len(data)) {
-		return fmt.Errorf("快照发布后已变化 %s", path)
 	}
 	*s = sessionSnapshot{path: path, file: st, digest: sha256.Sum256(data), hotspot: hotspot}
 	return nil
