@@ -3,6 +3,8 @@
 package main
 
 import (
+	"encoding/binary"
+	"fmt"
 	"net"
 	"path/filepath"
 	"strings"
@@ -104,5 +106,37 @@ func TestRestoreBindingCorruptInput(t *testing.T) {
 	writeFileT(t, filepath.Join(dir, "data", "devices.json"), "{")
 	if _, _, err := buildDeviceFirewallRestorePayloads(dir, "wlan2", oldLeaseMAC, "", 5, true, false, false); err == nil {
 		t.Fatal("invalid device source must not silently replace unrelated rules")
+	}
+}
+
+// 即使另一个 MAC 的声明排在它的第 17 个地址，裁剪前也必须发现冲突。
+func TestNeighborDumpRefusesPartialIdentity(t *testing.T) {
+	var blob []byte
+	for i := 0; i < 17; i++ {
+		blob = append(blob, encodeTestNeighIPv6Msg(11, nudReachable, fmt.Sprintf("fd42::%x", i+1), oldLeaseMAC, uint32(i))...)
+	}
+	blob = append(blob, encodeTestNeighIPv6Msg(12, nudReachable, "fd42::11", newLeaseMAC, 1)...)
+	done := buildTestNLMsgDone(0)
+	got, ok, err := parseIPv6NeighDumpMsgs(append(blob, done...), map[int]bool{11: true, 12: true})
+	if err != nil || !ok || len(got[oldLeaseMAC]) != 16 || len(got[newLeaseMAC]) != 0 {
+		t.Errorf("lost conflict before ranking %+v %v", got, err)
+	}
+	for _, fault := range []string{"interrupted", "overrun", "status", "attr"} {
+		d := append([]byte{}, done...)
+		prefix := append([]byte{}, blob...)
+		switch fault {
+		case "interrupted":
+			binary.LittleEndian.PutUint16(d[6:], 0x10)
+		case "overrun":
+			binary.LittleEndian.PutUint16(d[4:], 4)
+			d = append(d, done...)
+		case "status":
+			binary.LittleEndian.PutUint32(d[16:], 0xfffffffb)
+		case "attr":
+			binary.LittleEndian.PutUint16(prefix[28:], 0xfff0)
+		}
+		if _, ok, err := parseIPv6NeighDumpMsgs(append(prefix, d...), map[int]bool{11: true, 12: true}); ok || err == nil {
+			t.Errorf("%s accepted as complete", fault)
+		}
 	}
 }

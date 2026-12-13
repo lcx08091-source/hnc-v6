@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"net"
 	"os"
@@ -25,6 +26,18 @@ func installLimitRestoreKernel(t *testing.T, s *server) *hnc08Kernel {
 	hnc07Install(t, root)
 	hnc07HookArbiter(s.shaperArbiter(), root, nil)
 	up, dump, clean, reconcile := v6UpsertDeviceHTBWithDirFn, v6DumpHTBClassStatsOnSockFn, v6CleanupOwnedHTBFn, v6ReconcileRestoreFn
+	ip6, stack := ifaceHasIPv6AddrFn, ipv6StackStateFn
+	t.Cleanup(func() { ifaceHasIPv6AddrFn, ipv6StackStateFn = ip6, stack })
+	ifaceHasIPv6AddrFn = func(string) (bool, bool) { return true, true }
+	ipv6StackStateFn = func() string { return fwStackEnabled }
+	syncV6 := v6SyncOwnedDeviceFn
+	t.Cleanup(func() { v6SyncOwnedDeviceFn = syncV6 })
+	v6SyncOwnedDeviceFn = func(dir string, fd, idx, mid int, ips []net.IP, up bool) (int, error) {
+		if dir != s.hncDir || idx != 99 || mid != 2 || up {
+			return 0, errors.New("unexpected IPv6 sync owner")
+		}
+		return len(ips), nil
+	}
 	base, bins, neigh, resolve, owned := v6EnsureBaseHooksFn, v6ResolveRestoreBinFn, v6DumpIPv6NeighborsFn, v6ResolveIfaceIndexFn, nlLimitRootOwnedFn
 	t.Cleanup(func() {
 		v6UpsertDeviceHTBWithDirFn, v6DumpHTBClassStatsOnSockFn, v6CleanupOwnedHTBFn, v6ReconcileRestoreFn = up, dump, clean, reconcile
@@ -55,7 +68,7 @@ func installLimitRestoreKernel(t *testing.T, s *server) *hnc08Kernel {
 
 func TestLimitRestoreCountsOnlyVerifiedDevices(t *testing.T) {
 	const mac = "aa:bb:cc:dd:ee:11"
-	for _, scenario := range []string{"offline-preset", "upsert-failure", "no-op", "bad-rate", "missing-dump", "cleanup-failure", "no-downstream", "police-failure", "preflight-noop", "post-write-never-fallback", "ok"} {
+	for _, scenario := range []string{"offline-preset", "upsert-failure", "no-op", "bad-rate", "missing-dump", "cleanup-failure", "no-downstream", "police-failure", "preflight-noop", "post-write-never-fallback", "neighbor-incomplete", "ipv6-disabled", "stale-cleanup-failure", "neighbor-changed", "ok"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir := setupNativeTierTestEnv(t, "ap0")
 			origProbe := v6CollectProbeInputsFn
@@ -79,6 +92,28 @@ func TestLimitRestoreCountsOnlyVerifiedDevices(t *testing.T) {
 			case "no-op":
 				v6UpsertDeviceHTBWithDirFn = func(string, int, uint16, uint64, uint64, uint32, uint32, uint32, uint32, uint32, string, bool) error {
 					return nil
+				}
+			case "ipv6-disabled":
+				ipv6StackStateFn = func() string { return fwStackDisabled }
+				v6DumpIPv6NeighborsFn = func(map[int]bool) (map[string][]net.IP, error) {
+					t.Fatal("IPv6 dump with stack disabled")
+					return nil, nil
+				}
+				v6SyncOwnedDeviceFn = func(_ string, _, _, _ int, _ []net.IP, _ bool) (int, error) {
+					t.Fatal("filters touched with stack disabled")
+					return 0, nil
+				}
+			case "neighbor-incomplete":
+				v6DumpIPv6NeighborsFn = func(map[int]bool) (map[string][]net.IP, error) { return nil, errors.New("interrupted dump") }
+			case "stale-cleanup-failure":
+				v6SyncOwnedDeviceFn = func(_ string, _, _, _ int, _ []net.IP, _ bool) (int, error) {
+					return 0, errors.New("cannot remove obsolete filter")
+				}
+			case "neighbor-changed":
+				before := v6SyncOwnedDeviceFn
+				v6SyncOwnedDeviceFn = func(dir string, fd, idx, mid int, ips []net.IP, up bool) (int, error) {
+					v6ResolveIfaceIndexFn = func(string) (int, error) { return 100, nil }
+					return before(dir, fd, idx, mid, ips, up)
 				}
 			case "bad-rate":
 				v6UpsertDeviceHTBWithDirFn = func(string, int, uint16, uint64, uint64, uint32, uint32, uint32, uint32, uint32, string, bool) error {
@@ -104,8 +139,19 @@ func TestLimitRestoreCountsOnlyVerifiedDevices(t *testing.T) {
 				}
 			}
 			rep, err := s.NativeFullRestoreV6()
+			if scenario == "neighbor-incomplete" && len(k.upserts) != 0 {
+				t.Fatal("overwrote state after incomplete dump")
+			}
 			_, script := os.Stat(filepath.Join(dir, "run", "called"))
-			if scenario == "ok" {
+			data, readErr := os.ReadFile(filepath.Join(dir, "run", "v6_native_restore.json"))
+			var snapshot V6NativeRestoreReport
+			if readErr != nil || json.Unmarshal(data, &snapshot) != nil || rep.Complete != (err == nil) || snapshot.Complete != rep.Complete || len(snapshot.Warnings) != len(rep.Warnings) || snapshot.RestoredAtMs != rep.RestoredAtMs {
+				t.Fatalf("wrong restore report %s %v %+v", data, readErr, rep)
+			}
+			if scenario == "ipv6-disabled" && snapshot.IPv6Skipped == "" {
+				t.Fatal("missing IPv6 skip reason")
+			}
+			if scenario == "ok" || scenario == "ipv6-disabled" {
 				if err != nil || rep.DevicesRestored != 1 {
 					t.Fatalf("%+v %v", rep, err)
 				}
