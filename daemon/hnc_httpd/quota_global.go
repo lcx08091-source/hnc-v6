@@ -69,7 +69,7 @@ func (c *limitCtl) monthUsageLocked(ms time.Time) map[string]uint64 {
 	for mac, s := range c.st.Devices {
 		var own uint64
 		if s.Usage.MonthKey == monKey {
-			own = s.Usage.MonthBytes
+			own = maxU(s.Usage.MonthBytes, s.Usage.HistMonthRx+s.Usage.HistMonthTx)
 		}
 		if useHist {
 			out[mac] = maxU(own, c.histMon[mac])
@@ -95,6 +95,9 @@ func (c *limitCtl) MonthUsage() map[string]uint64 {
 		return nil
 	}
 	billingDay := c.readBillingDay()
+	if billingDay == 0 {
+		return nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.monthUsageLocked(billingPeriodStart(time.Now(), billingDay))
@@ -110,6 +113,9 @@ func (c *limitCtl) MonthUsageSplit() (devices map[string]rxTxPair, periodStart t
 		return nil, time.Time{}, 0, false
 	}
 	billingDay := c.readBillingDay()
+	if billingDay == 0 {
+		return nil, time.Time{}, 0, false
+	}
 	now := time.Now()
 	ms := billingPeriodStart(now, billingDay)
 	c.mu.Lock()

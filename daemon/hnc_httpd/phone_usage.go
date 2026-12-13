@@ -534,10 +534,7 @@ func puSlotBytesForDays(hncDir string, days []*puDay, cycStart, now time.Time, s
 		return 0
 	}
 	agg := puAggSIM(days)
-	var eng *puEngine
-	if puEng != nil && puEng.hncDir == hncDir {
-		eng = puEng
-	}
+	eng := activePhoneUsage(hncDir)
 	var calRes *calResult
 	if cal := calGet(hncDir); cal != nil {
 		if r := cal.result(); calUsable(r, cycStart, now) {
@@ -565,8 +562,8 @@ func puSlotBytesBetweenDays(hncDir string, slotNum int, dStart, dEndExcl, cycSta
 	endStr := dEndExcl.Format("20060102")
 	inclusiveEnd := dEndExcl.Add(-time.Second)
 	var rawDays []*puDay
-	if puEng != nil && puEng.hncDir == hncDir {
-		rawDays = puEng.days(dStart, inclusiveEnd)
+	if eng := activePhoneUsage(hncDir); eng != nil {
+		rawDays = eng.days(dStart, inclusiveEnd)
 	} else {
 		rawDays = puReadDaysFromDisk(hncDir, dStart, inclusiveEnd)
 	}
@@ -635,8 +632,8 @@ func puMigrateCycleAnchors(hncDir string, c *puConfig, prevCycleStr string, newC
 		} else {
 			anchorTime := time.Unix(anchorAt, 0).In(now.Location())
 			var days []*puDay
-			if puEng != nil && puEng.hncDir == hncDir {
-				days = puEng.days(newCycStart, anchorTime)
+			if eng := activePhoneUsage(hncDir); eng != nil {
+				days = eng.days(newCycStart, anchorTime)
 			} else {
 				days = puReadDaysFromDisk(hncDir, newCycStart, anchorTime)
 			}
@@ -743,8 +740,8 @@ func actionPhoneUsageSetAt(hncDir string, p map[string]string, now time.Time) ac
 			}
 			slotNum, _ := strconv.Atoi(slot)
 			var cycDays []*puDay
-			if puEng != nil && puEng.hncDir == hncDir {
-				cycDays = puEng.days(cycStart, now)
+			if eng := activePhoneUsage(hncDir); eng != nil {
+				cycDays = eng.days(cycStart, now)
 			} else {
 				cycDays = puReadDaysFromDisk(hncDir, cycStart, now)
 			}
@@ -2082,14 +2079,24 @@ func (e *puEngine) report(period string, now time.Time) map[string]interface{} {
 
 var (
 	puOnce sync.Once
-	puEng  *puEngine
+	puEng  atomic.Pointer[puEngine]
 )
+
+// 手机套餐设置可能与信号采样、PhoneUsageLoop 的首次初始化并发。
+// 配置读路径不启动采样器，仅采用同安装目录已完整初始化的单例。
+func activePhoneUsage(hncDir string) *puEngine {
+	eng := puEng.Load()
+	if eng != nil && eng.hncDir == hncDir {
+		return eng
+	}
+	return nil
+}
 
 func (s *server) phoneUsage() *puEngine {
 	puOnce.Do(func() {
 		hncDir := s.hncDir
 		acfg := alert.NewConfig(hncDir)
-		puEng = newPuEngine(hncDir, puEnv{
+		eng := newPuEngine(hncDir, puEnv{
 			readNetDev: func() ([]byte, error) { return os.ReadFile("/proc/net/dev") },
 			ifindex: func(name string) int {
 				b, err := os.ReadFile(filepath.Join("/sys/class/net", name, "ifindex"))
@@ -2114,8 +2121,9 @@ func (s *server) phoneUsage() *puEngine {
 			alertsOn:   func() bool { return alert.LoadConfig(acfg.AlertsConfigPath).Enabled },
 			simHotspot: s.simHotspotHours,
 		})
+		puEng.Store(eng)
 	})
-	return puEng
+	return puEng.Load()
 }
 
 // 原套餐告警追加副本 v5.26 T7 删除: 统一走 alert.Append(带 flock)。
