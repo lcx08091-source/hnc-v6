@@ -633,7 +633,7 @@ _hnat_val=$(cat "$HNC_TEST_DIR/fake_hw/proc/sys/net/nf_conntrack_hnat_offload" 2
 mkdir -p "$HNC_TEST_DIR/sysnet/wlan2"
 echo 7 > "$HNC_TEST_DIR/sysnet/wlan2/ifindex"
 echo ACTIVE:wlan2 > "$HNC_TEST_DIR/run/hnc_state"
-echo '{"devices":{"aa:bb:cc:dd:ee:55":{"limit_enabled":true}}}' > "$HNC_TEST_DIR/data/rules.json"
+echo '{"devices":{"aa:bb:cc:dd:ee:55":{"mark_id":1,"limit_enabled":true,"down_mbps":5}}}' > "$HNC_TEST_DIR/data/rules.json"
 HNC_DIR="$HNC_TEST_DIR" HNC_SYS_NET="$HNC_TEST_DIR/sysnet" HNC_SOC="mtk" HNC_HWNAT_ROOT="$HNC_TEST_DIR/fake_hw" sh "$HNC_TEST_DIR/bin/hnc_offload_guard.sh" apply wlan2 >/dev/null 2>&1
 _og_json=$(cat "$HNC_TEST_DIR/run/offload_guard.json" 2>/dev/null)
 assert_eq "0" "$_hnat_val" "nf_conntrack_hnat_offload 应被置 0" && \

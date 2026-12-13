@@ -10,7 +10,7 @@ gseed() {
     echo "ACTIVE:wlan2" > "$HNC_TEST_DIR/run/hnc_state"
     echo 7 > "$HNC_TEST_DIR/sysnet/wlan2/ifindex"
     _rules=$1
-    [ -n "$_rules" ] || _rules='{"devices":{"aa:bb:cc:00:00:01":{"limit_enabled":true}}}'
+    [ -n "$_rules" ] || _rules='{"devices":{"aa:bb:cc:00:00:01":{"mark_id":1,"limit_enabled":true,"down_mbps":5}}}'
     printf '%s\n' "$_rules" > "$HNC_TEST_DIR/data/rules.json"
     echo IDLE > "$HNC_TEST_DIR/check_state"
     : > "$HNC_TEST_DIR/ipc.log"
