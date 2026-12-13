@@ -309,7 +309,7 @@
     clsact_bpf_mode: 'auto', tc_leaf_aqm: 'auto', stale_rule_ttl_days: 30, quic_block: false, discover_cert_probe: true,
     conn_block_dns_layer: 'available', sim_enabled: false,
     offload_guard: { mode: 'auto', offload_state: 'IDLE', fallback_active: true, since: T - 3600, detail: '受控限速策略活跃，eBPF 二层加速与慢路径整形已协同生效', last_check: T - 18, slowpath: 'active', clsact: 'on', iface: IFACE },
-    webui_access: { mode: 'all', macs: [], port: 8443, firewall: 'applied mode=all entries=0 v4=ok v6=ok' }
+    webui_access: { config_valid: true, mode: 'all', macs: [], port: 8443, firewall: 'applied mode=all entries=0 v4=ok v6=ok' }
   };
   var ALERT_CFG = {
     enabled: true,
@@ -1827,7 +1827,13 @@
     clsact_check: function () { return J({ ok: true, clsact: true, bpf_filter: true, map: true, watchdog: true, iface: IFACE }); },
     tc_leaf_aqm_set: function (p) { CFG.tc_leaf_aqm = p.mode; return ''; },
     qos_set: function (p) { if (p.mode) CFG.tc_qos_mode = p.mode; if (p.scale) CFG.tc_qos_scale = +p.scale; return ''; },
-    webui_access_set: function (p) { CFG.webui_access.mode = p.mode; if (p.macs != null) CFG.webui_access.macs = String(p.macs).split(',').filter(Boolean); return 'webui access mode=' + p.mode; },
+    webui_access_set: function (p) {
+      var a = CFG.webui_access;
+      if (['all', 'allowlist', 'local_only'].indexOf(p.mode) < 0) throw err('bad params', 400);
+      if (p.macs != null) a.macs = String(p.macs).split(',').filter(Boolean);
+      a.mode = p.mode; a.config_valid = true;
+      a.firewall = 'applied mode=' + p.mode + ' entries=' + a.macs.length + ' v6=1';
+    },
     phone_usage_set: function (p) {
       ['billing_day', 'warn_percent', 'plan_sim1_gb', 'plan_sim2_gb'].forEach(function (k) { if (p[k] != null && p[k] !== '') PU_CFG[k] = +p[k]; });
       if (p.use_netstats) PU_CFG.use_netstats = p.use_netstats;
@@ -2021,6 +2027,7 @@
     var name = body && body.action, p = (body && body.params) || {}, fn = name ? ACT[name] : null;
     if (!fn) throw err('unknown action', 400, { detail: String(name || '') });
     var det = fn(p);
+    if (name === 'webui_access_set') return { ok: true, status: 'verified', steps: { http: 'verified', firewall: 'verified' } };
     if (name === 'dns_takeover_set') {
       var pending = DNS.enabled && !MOCK_HS_ACTIVE;
       return { ok: true, status: pending ? 'pending_sync' : 'verified', steps: { config: 'verified', runtime: pending ? 'pending' : 'verified' } };

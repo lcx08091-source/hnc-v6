@@ -617,11 +617,7 @@ function renderSettings(anim1) {
     (remOn || !IS_LOCAL ? '<div class="row">' + gi('gray', 'link') + '<span class="tx"><div class="t">访问地址</div><div class="s mono">' + esc(rUrl || '无法获取本机 IP · 请确认热点已开启') + '</div></span>' + (rUrl ? '<button class="linkish" data-act="url-copy">复制</button><button class="linkish" data-act="url-share">分享</button>' : '') + '</div>' : '') +
     (IS_LOCAL ? sItem(['purple', 'lock'], '远程 PIN 配对鉴权', '安全基线常驻保护 · 局域网浏览器首次访问必须验证 6 位配对码', val('强制开启', 'ok')) : '') +
     (IS_LOCAL ? sBtn(['orange', 'star'], '生成配对码', '远端新设备首次连接用 · 120 秒有效', 'pair-new', '生成') : '') +
-    (c.webui_access ? sFold('webacc', ['red', 'shield'], 'WebUI 访问控制', { all: '热点内所有设备都能打开登录页', allowlist: '只有名单里的设备能连接', local_only: '只有本机能打开' }[c.webui_access.mode || 'all'] || '',
-      seg('webacc-mode', [['all', '全部'], ['allowlist', '白名单'], ['local_only', '仅本机']], S.webaccMode || c.webui_access.mode || 'all', 'small') +
-      '<label class="field" style="margin-top:10px">白名单（MAC 或 IP，逗号分隔，最多 32 个）' + inp('webacc-macs', (c.webui_access.macs || []).join(', '), '', 'placeholder="aa:bb:cc:dd:ee:ff, 192.168.43.25"') + '</label>' +
-      '<div class="note">在防火墙层直接断开不允许的设备；蜂窝网络上任何模式都连不上。本机和 KSU 里的 WebUI 永远可用。设置会把你自己锁在外面时会被拒绝。' + (c.webui_access.firewall ? '<br>防火墙状态：' + esc(c.webui_access.firewall) : '') + '</div>' +
-      '<button class="btn pri wide press" data-act="webacc-save">保存</button>', val({ all: '全部', allowlist: '白名单', local_only: '仅本机' }[c.webui_access.mode || 'all'] || '—')) : '') +
+    webAccessPanel(c.webui_access) +
     tokenRows]);
   groups.push(['运行状态',
     sItem(['cyan', 'link'], '活跃连接分流', '热点转发流与本机应用套接字正交分离（关热点不影响本机计数）', val(esc(flowSt.text), flowSt.hs > 0 || flowSt.host > 0 ? 'ok' : '')) +
@@ -1407,6 +1403,101 @@ function retrySettingsRead(el, alerts) {
 function readAfterSettingChange(load) {
   var read = function () { return Promise.resolve(api._q).then(function () { return load(); }); };
   return read().then(function (c) { return c === null ? read() : c; });
+}
+var webAccessBusy = false;
+var webAccessModes = { all: '全部', allowlist: '白名单', local_only: '仅本机' };
+function webAccessKnown(a) {
+  return !!a && Object.prototype.hasOwnProperty.call(webAccessModes, a.mode) && Array.isArray(a.macs);
+}
+function webAccessPanel(a) {
+  if (!a) return '';
+  if (!webAccessKnown(a)) return sBtn(['orange', 'shield'], 'WebUI 访问控制', '访问配置缺失', 'cfg-retry', '重新读取');
+  var invalid = a.config_valid === false, mode = invalid ? 'local_only' : a.mode;
+  var summary = invalid ? '访问配置不可读，HTTP 已退回仅本机' : '当前 HTTP 访问策略 · ' + webAccessModes[mode];
+  if (invalid && !IS_LOCAL) return sItem(['orange', 'shield'], 'WebUI 访问控制', summary + '。请在本机重建名单', val('仅本机', 'warn'));
+  return sFold('webacc', ['red', 'shield'], 'WebUI 访问控制', summary,
+    seg('webacc-mode', [['all', '全部'], ['allowlist', '白名单'], ['local_only', '仅本机']], S.webaccMode || mode, 'small') +
+    '<label class="field" style="margin-top:10px">白名单（MAC 或 IP，逗号分隔，最多 32 个）' + inp('webacc-macs', invalid ? '' : a.macs.join(', '), '', 'placeholder="aa:bb:cc:dd:ee:ff, 192.168.43.25"') + '</label>' +
+    '<div class="note">保存后按所选模式限制登录页访问。名单为空时，白名单模式仅允许本机。防火墙规则单独核验。' +
+    (invalid ? '<br>原名单无法读取，只有主动确认重建才会覆盖。' : a.firewall ? '<br>上次防火墙记录 · ' + esc(a.firewall) : '') + '</div>' +
+    (S.webaccNotice ? '<div class="note warn">上次提交 · ' + esc(S.webaccNotice) + '</div>' : '') +
+    '<button class="btn pri wide press" data-act="webacc-save">' + (invalid ? '重建名单' : '保存') + '</button>', val(webAccessModes[mode], invalid ? 'warn' : ''));
+}
+// 仅用于比较回读值。有效性和自锁校验由后端执行，原始输入不在浏览器里改写为其他地址。
+function webAccessEntries(entries) {
+  var seen = Object.create(null);
+  entries.forEach(function (item) {
+    var key = String(item).toLowerCase().trim().replace(/-/g, ':');
+    if (!key) return;
+    if (/^[a-f0-9:.]+$/.test(key) && key.indexOf(':') !== -1 && !/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(key)) {
+      try {
+        key = new URL('http://[' + key + ']/').hostname.slice(1, -1);
+        var m = /^::ffff:([a-f0-9]+):([a-f0-9]+)$/.exec(key);
+        if (m) {
+          var hi = parseInt(m[1], 16), lo = parseInt(m[2], 16);
+          key = [hi >> 8, hi & 255, lo >> 8, lo & 255].join('.');
+        }
+      } catch (_) {} // 较旧 WebView 不支持 URL 时仅按文本比较。
+    }
+    seen[key] = true;
+  });
+  return Object.keys(seen).sort().join(',');
+}
+function saveWebUIAccess(btn) {
+  if (api.repairBusy) { toast(errText(repairConflict()), 'warn'); return; }
+  if (webAccessBusy) { toast('访问控制正在提交', 'warn'); return; }
+  var a = S.cfg && S.cfg.webui_access, input = $('#webacc-macs');
+  if (S.cfgError || !webAccessKnown(a) || !input) { toast('请重新读取访问配置', 'warn'); return; }
+  var rebuild = a.config_valid === false;
+  if (rebuild && !IS_LOCAL) { toast('请在本机重建名单', 'warn'); return; }
+  var draft = S.webaccMode, mode = draft || (rebuild ? 'local_only' : a.mode), raw = input.value;
+  var entries = raw.split(/[\s,，;；]+/).filter(Boolean), params = { mode: mode, macs: entries.join(',') };
+  var submit = function () {
+    if (api.repairBusy) { toast(errText(repairConflict()), 'warn'); return; }
+    if (webAccessBusy || S.cfgError || S.webaccMode !== draft || input.value !== raw ||
+        $('#webacc-macs') !== input || !webAccessKnown(S.cfg.webui_access) || rebuild !== (S.cfg.webui_access.config_valid === false)) {
+      toast('访问配置已有变化，请重新核对', 'warn'); return;
+    }
+    webAccessBusy = true;
+    var result, error, observed;
+    // webui_guard.sh 最多运行 30 秒。断线后只回读，不重放写入。
+    var task = api.action('webui_access_set', params, { timeout: 36000, maxTime: 34 })
+      .then(function (r) { result = r; }, function (e) { error = e; })
+      .then(function () { return readAfterSettingChange(loadConfig); })
+      .then(function (c) { if (c) observed = c.webui_access; else S.cfgError = '其他设置正在变更'; }, function (e) { S.cfgError = errText(e); });
+    return busyWhile(btn, task).then(function () {
+      webAccessBusy = false;
+      var steps = result && result.steps || {}, code = error && error.body && error.body.error;
+      var known = webAccessKnown(observed) && observed.config_valid !== false;
+      var same = known && observed.mode === mode && webAccessEntries(observed.macs) === webAccessEntries(entries);
+      var msg, tone = 'warn';
+      if (error && error.status === 409 && code === 'self_lockout') {
+        msg = '这样设置会把当前设备锁在外面，请将它加入名单或在本机修改'; tone = 'err';
+      } else if (error && error.status === 409 && code === 'repair_busy') {
+        msg = '限速修复进行中，访问设置未提交';
+      } else if (error) {
+        msg = '访问设置提交未确认 · ' + errText(error);
+      } else if (known && !same) {
+        msg = '访问配置回读与请求不一致，请核对模式和名单';
+      } else if (steps.http === 'verified' && (steps.firewall === 'failed' || steps.firewall === 'partial')) {
+        msg = result.detail || ('HTTP 已核验，防火墙' + (steps.firewall === 'partial' ? '仅部分生效' : '未完整核验'));
+      } else if (same && result.status === 'verified' && steps.http === 'verified' && steps.firewall === 'verified') {
+        msg = '访问控制 · ' + webAccessModes[mode] + ' · HTTP 与防火墙已核验'; tone = 'ok';
+      } else {
+        msg = same ? '访问配置已读回，防火墙未核验' : '访问设置已提交';
+      }
+      if (!known) msg += ' · 当前状态未确认，请重新读取';
+      else if (error) msg += ' · 回读模式为' + webAccessModes[observed.mode];
+      if (same && !error && input.value === raw) clearDirtyInputs(input);
+      if ((same || !known) && S.webaccMode === draft) S.webaccMode = null;
+      S.webaccNotice = tone === 'ok' ? '' : msg;
+      if (S.page === 'settings') renderSettings(false);
+      toast(msg, tone);
+    });
+  };
+  if (!rebuild) return submit();
+  return confirmSheet('确认重建 WebUI 白名单？', '原访问配置不可读。将使用当前输入重建名单并切换为「' +
+    webAccessModes[mode] + '」。原有条目会被覆盖。', '重建名单').then(function (ok) { if (ok) return submit(); });
 }
 // 开关写入回执与配置回读是独立结果。网络故障可能发生在落盘之后，禁止重放写入或直接回拨开关。
 function saveSetting(el, action, params, label) {
