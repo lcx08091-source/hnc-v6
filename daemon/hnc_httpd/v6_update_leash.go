@@ -1192,23 +1192,22 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 		return false
 	}
 	if r.Method == http.MethodGet {
-		if isOffReadOnly() {
-			writeJSON(w, http.StatusOK, eng.ReadOnlySnapshot())
-			return
-		}
 		// 采样和恢复由后台循环驱动，网页轮询不触发 conntrack 或内核写入。
-		writeJSON(w, http.StatusOK, eng.leashSnapshot(false, false))
+		snap := eng.leashSnapshot(isOffReadOnly(), false)
+		eng.addRepairState(snap)
+		writeJSON(w, http.StatusOK, snap)
 		return
 	}
 	s.requireMutation(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Action     string `json:"action"` // "" | "config" | "bypass_once" | "pause_update" | "resume_update"
-			Enabled    *bool  `json:"enabled"`
-			GraceMB    *int   `json:"grace_mb"`
-			LeashKbps  *int   `json:"leash_kbps"`
-			SessionKey string `json:"session_key"`
-			MAC        string `json:"mac"`
-			DstHost    string `json:"dst_host"`
+			RepairSHA256 json.RawMessage `json:"repair_sha256"`
+			Action       string          `json:"action"` // "" | "config" | "bypass_once" | "pause_update" | "resume_update"
+			Enabled      *bool           `json:"enabled"`
+			GraceMB      *int            `json:"grace_mb"`
+			LeashKbps    *int            `json:"leash_kbps"`
+			SessionKey   string          `json:"session_key"`
+			MAC          string          `json:"mac"`
+			DstHost      string          `json:"dst_host"`
 		}
 		raw, readErr := io.ReadAll(r.Body)
 		if readErr != nil {
@@ -1223,6 +1222,10 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 		}
 
 		act := strings.ToLower(strings.TrimSpace(req.Action))
+		if req.RepairSHA256 != nil && act != "config" {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": "bad params", "detail": "修复需要显式提交完整配置"})
+			return
+		}
 		switch act {
 		case "", "config":
 			p, err := parseLeashPatch(raw, false)

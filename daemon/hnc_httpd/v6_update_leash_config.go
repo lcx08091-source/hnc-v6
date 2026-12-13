@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
@@ -14,9 +16,10 @@ import (
 const leashConfigLimit = 128 << 10
 
 type leashPatch struct {
-	Enabled   *bool `json:"enabled"`
-	GraceMB   *int  `json:"grace_mb"`
-	LeashKbps *int  `json:"leash_kbps"`
+	RepairSHA256 *string `json:"repair_sha256"`
+	Enabled      *bool   `json:"enabled"`
+	GraceMB      *int    `json:"grace_mb"`
+	LeashKbps    *int    `json:"leash_kbps"`
 }
 
 func (p leashPatch) full() bool {
@@ -47,7 +50,7 @@ func parseLeashPatch(b []byte, disk bool) (leashPatch, error) {
 		}
 		switch k {
 		case "enabled", "grace_mb", "leash_kbps":
-		case "action":
+		case "action", "repair_sha256":
 			if disk {
 				return p, errors.New("配置包含请求专用字段")
 			}
@@ -57,6 +60,14 @@ func parseLeashPatch(b []byte, disk bool) (leashPatch, error) {
 	}
 	if json.Unmarshal(b, &p) != nil {
 		return p, errors.New("更新限速配置字段类型错误")
+	}
+	if key := p.RepairSHA256; key != nil {
+		if !p.full() || len(*key) != sha256.Size*2 {
+			return p, errors.New("重建需要完整配置及原文件摘要")
+		}
+		if b, err := hex.DecodeString(*key); err != nil || hex.EncodeToString(b) != *key {
+			return p, errors.New("更新限速配置摘要无效")
+		}
 	}
 	// 兼容仅保留 enabled 开关的旧配置；存在文件时绝不猜测用户同意启用。
 	if disk && p.Enabled == nil || p.Enabled == nil && p.GraceMB == nil && p.LeashKbps == nil {
@@ -107,6 +118,36 @@ func readLeashDisk(path string) (leashDisk, error) {
 	}
 	d.cfg = p.apply(d.cfg)
 	return d, nil
+}
+
+func (d leashDisk) repairSHA256() string {
+	if !d.damaged {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(d.raw))
+}
+
+// 仅在直接读取损坏配置时提供原件摘要。常规轮询与聚合读取无需碰磁盘。
+func (e *updateLeashEngine) addRepairState(out map[string]any) {
+	if out["config_available"] != false {
+		return
+	}
+	out["config_repairable"] = false
+	if e.srv == nil || e.srv.hncDir == "" || checkConfigWriteTarget(e.srv.hncDir) != nil {
+		out["config_error"] = "更新限速配置不可用，需先核对目录与配置恢复状态"
+		return
+	}
+	d, err := readLeashDisk(e.configPath())
+	switch {
+	case err != nil:
+		out["config_error"] = leashUnreadable
+	case d.damaged:
+		out["config_error"] = leashDamaged
+		out["config_repairable"] = true
+		out["repair_sha256"] = d.repairSHA256()
+	default:
+		out["config_error"] = "磁盘配置已变化，请重新载入服务后核对"
+	}
 }
 
 func (d leashDisk) matches(path string) bool {
@@ -210,7 +251,14 @@ func (s *server) saveLeashConfig(e *updateLeashEngine, p leashPatch, explicit bo
 		e.suspendForConfig(leashUnreadable)
 		return 503, errors.New(leashUnreadable)
 	}
-	if d.damaged && (!explicit || !p.full()) {
+	// 同步锁内重新读原件。修复请求不能覆盖已恢复或被替换为另一份损坏内容的文件。
+	if p.RepairSHA256 != nil && (!explicit || !d.damaged || *p.RepairSHA256 != d.repairSHA256()) {
+		if d.damaged {
+			e.suspendForConfig(leashDamaged)
+		}
+		return 409, errors.New("更新限速配置已变化，本次未覆盖，请重新核对")
+	}
+	if d.damaged && (!explicit || !p.full() || p.RepairSHA256 == nil) {
 		e.suspendForConfig(leashDamaged)
 		return 409, errors.New(leashDamaged)
 	}
