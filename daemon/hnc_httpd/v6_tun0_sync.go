@@ -104,6 +104,13 @@ func tun0CleanupNeeded(dir string) bool {
 }
 
 func finishTun0CleanupLocked(dir string) error {
+	defer publishV6Snapshot(V6MultiIfaceSnapshot{}, true)
+	if tun0Pending(dir) {
+		raw, mode, err := readBackupRegular(filepath.Join(dir, "run", tun0CleanupName), 16)
+		if err != nil || mode.Perm() != 0600 || string(raw) != "pending\n" {
+			return errors.New("tun0: invalid cleanup marker; preserved")
+		}
+	}
 	if e := cleanupTun0Locked(dir); e != nil {
 		return errors.Join(e, markTun0Cleanup(dir))
 	}

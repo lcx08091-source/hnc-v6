@@ -199,6 +199,14 @@ _tun0_evidence() {
     [ -e "$RUN/tun0_owned.json" ] || [ -L "$RUN/tun0_owned.json" ] ||
         [ -e "$RUN/tun0_cleanup.pending" ] || [ -L "$RUN/tun0_cleanup.pending" ]
 }
+_tun0_mark_pending() {
+    local tmp="$RUN/.tun0_cleanup.$$"
+    [ ! -d "$RUN/tun0_cleanup.pending" ] || return 1
+    (umask 077; set -C; echo pending > "$tmp") 2>/dev/null || return 1
+    mv -f "$tmp" "$RUN/tun0_cleanup.pending" && return 0
+    rm -f "$tmp"
+    return 1
+}
 if [ "$_tun0_daemon" = 0 ] && _tun0_evidence; then
     _httpd="$HNC_DIR/daemon/hnc_httpd/hnc_httpd"
     if [ -L "$HNC_DIR" ] || [ -L "$HNC_DIR/daemon" ] || [ -L "$HNC_DIR/daemon/hnc_httpd" ] ||
@@ -246,10 +254,7 @@ fi
 
 if _tun0_evidence; then
     # 新写者抢先创建台账、维护入口失败、活跃 HTTPD 等情况都不能返回全部成功。
-    _tun0_tmp="$RUN/.tun0_cleanup.$$"
-    if [ -d "$RUN/tun0_cleanup.pending" ] ||
-       ! (set -C; echo pending > "$_tun0_tmp") 2>/dev/null ||
-       ! mv -f "$_tun0_tmp" "$RUN/tun0_cleanup.pending"; then
+    if ! _tun0_mark_pending; then
         cleanup_error "cannot record pending VPN cleanup"
     elif [ "$_tun0_daemon" = 1 ]; then
         _tun0_pending=1
@@ -418,6 +423,11 @@ if [ "$MODE" = "all" ]; then
     rm -f "$RUN"/conn_blocks.* "$RUN/connblock_caps.json" "$RUN/encdns_caps.json" 2>/dev/null
 fi
 
+# 前面的清理可能超过交接窗口。仍在同一把锁内刷新时间，避免后台误认领
+# 尚在执行的请求。较早的标记用于本进程意外退出后的恢复。
+if [ "$_tun0_pending" = 1 ]; then
+    _tun0_mark_pending || cleanup_error "cannot renew VPN cleanup handoff"
+fi
 tc_lock_release || cleanup_error "cannot release cleanup lock"
 trap - EXIT INT TERM HUP
 

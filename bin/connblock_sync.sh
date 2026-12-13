@@ -25,7 +25,7 @@
 # 回 ICMP 不可达可能让客户端把整个解析器判死, 影响其它域名; DROP 只让这一个名字超时。
 # 需要 xt_string: 首次用到时在临时链里试加一条规则探测, 结果写
 # run/connblock_caps.json {"dns_layer":bool,"dns_layer_v6":bool,"checked":ts}
-# (httpd /api/config 的 conn_block_dns_layer 读它); 不支持则静默只做 IP 层。
+# (httpd /api/config 的 conn_block_dns_layer 读它); 明确不支持则只做 IP 层，返回 8。
 # DoT(tcp/853): 仅对「有域名封锁的设备」REJECT(tcp-reset)。取舍: Android「私人
 # DNS=自动」会因此回落明文 53, DNS 层才看得见; 代价是该设备若设了「私人 DNS=指定
 # 主机名」(严格模式)将整体无法解析 —— 只影响主动设了域名封锁的设备, 可接受。
@@ -119,206 +119,61 @@ elif [ -z "$IFACE" ]; then
         case "$_cbc" in auto|null|"") ;; *) IFACE="$_cbc" ;; esac
     fi
 fi
-case "$IFACE" in *[!a-zA-Z0-9_.-]*) IFACE="" ;; esac
+case "$IFACE" in [-.]*|lo|ifb0|*[!a-zA-Z0-9_.-]*|????????????????*) IFACE="" ;; esac
 
 log() { { echo "$(date '+%Y-%m-%d %H:%M:%S') [connblock] $*" >> "$LOG"; } 2>/dev/null; }
-run() {
-    if [ "$DRY" = "1" ]; then echo "DRY: $*"; return 0; fi
-    "$@" 2>/dev/null
+umask 077
+. "$HNC_DIR/bin/hnc_filter_verify.sh" || exit 14
+cb_fail() { echo "CONN_BLOCK=unverified rc=$1"; exit "$1"; }
+hncf_dns_start connblock || {
+    rc=$?
+    if [ "$rc" = 12 ]; then echo "CONN_BLOCK=lock_timeout"; exit 11; fi
+    cb_fail "$rc"
 }
-
-_cb_link_fwd_ordered() {
-    local _cmd="$1" _ch="$2" _st _pos _k
-    [ -n "$_cmd" ] && [ -n "$_ch" ] || return 1
-    if [ "$DRY" = "1" ]; then
-        run $_cmd -t filter -I FORWARD 1 -j "$_ch"
-        return $?
-    fi
-    _st=$($_cmd -t filter -S FORWARD 2>/dev/null | awk -v target="$_ch" '
-        BEGIN {
-            ord["HNC_SCALPEL"]=1; ord["HNC_ISOLATE"]=2; ord["HNC_CTRL"]=3
-            ord["HNC_WHITELIST"]=4; ord["HNC_QUIC"]=5; ord["HNC_QUIC_APPLIM"]=6
-            ord["HNC_ENCDNS"]=7; ord["HNC_CONNBLK_DNS"]=8; ord["HNC_CONNBLK"]=9
-            t_ord = ord[target] + 0; idx = 0; cnt = 0; t_idx = 0; max_pred = 0; min_succ = 0
-        }
-        $1 == "-A" && $2 == "FORWARD" {
-            idx++; ch = ""
-            for (i = 3; i < NF; i++) if ($i == "-j" || $i == "-g") { ch = $(i+1); break }
-            if (ch == target) { cnt++; t_idx = idx }
-            else if (ch != "" && (ch in ord)) {
-                if (ord[ch] < t_ord) max_pred = idx
-                else if (ord[ch] > t_ord && min_succ == 0) min_succ = idx
-            }
-        }
-        END {
-            if (idx == 0) { print "empty"; exit }
-            if (cnt == 0) { print "missing"; exit }
-            if (cnt > 1 || (max_pred > 0 && t_idx < max_pred) || (min_succ > 0 && t_idx > min_succ)) {
-                print "misordered"; exit
-            }
-            print "ok"
-        }
-    ' 2>/dev/null)
-    case "$_st" in
-        ok) return 0 ;;
-        misordered)
-            _k=0
-            while $_cmd -t filter -D FORWARD -j "$_ch" 2>/dev/null; do
-                _k=$((_k + 1)); [ "$_k" -ge 20 ] && break
-            done
-            ;;
-    esac
-    _pos=$(hnc_fwd_insert_pos "$_cmd" "$_ch")
-    $_cmd -t filter -I FORWARD "$_pos" -j "$_ch" 2>/dev/null
-}
-
-# 互斥锁: 防止 hnc_httpd 与 watchdog full_restore 并发拆建 HNC_CONNBLK* 链
-CB_LOCK="$HNC_DIR/run/connblock.lock"
-cb_lock() {
-    [ "$DRY" = 1 ] && return 0
-    mkdir -p "$HNC_DIR/run" 2>/dev/null
-    local _n=0 _lp _ts _now
-    while ! mkdir "$CB_LOCK" 2>/dev/null; do
-        _lp=$(cat "$CB_LOCK/pid" 2>/dev/null)
-        _ts=$(cat "$CB_LOCK/ts" 2>/dev/null)
-        _now=$(date +%s 2>/dev/null || echo 0)
-        if [ -n "$_lp" ] && ! kill -0 "$_lp" 2>/dev/null; then
-            rm -rf "$CB_LOCK" 2>/dev/null
-            continue
-        fi
-        case "$_ts:$_now" in
-            *[!0-9:]*|:*) ;;
-            *) [ "$_ts" -gt 0 ] && [ $((_now - _ts)) -ge 30 ] && rm -rf "$CB_LOCK" 2>/dev/null && continue ;;
-        esac
-        _n=$((_n + 1))
-        [ "$_n" -ge 30 ] && return 1
-        sleep 0.1 2>/dev/null || sleep 1
-    done
-    echo "$$" > "$CB_LOCK/pid" 2>/dev/null
-    date +%s > "$CB_LOCK/ts" 2>/dev/null
-    return 0
-}
-cb_unlock() {
-    rm -f "$HNC_DIR/run"/.cb_r*.$$ 2>/dev/null
-    [ "$DRY" = 1 ] && return 0
-    [ "$(cat "$CB_LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$CB_LOCK" 2>/dev/null
-}
-if ! cb_lock; then
-    log "WARN: connblock.lock timeout, aborting sync to prevent unlocked concurrent iptables-restore"
-    echo "CONN_BLOCK=lock_timeout"
-    exit 11
-fi
-trap 'cb_unlock' EXIT
-trap 'cb_unlock; trap - EXIT; exit 130' INT
-trap 'cb_unlock; trap - EXIT; exit 143' TERM
-
-v6=0
-command -v "${IP6T%% *}" >/dev/null 2>&1 && $IP6T -t filter -L -n >/dev/null 2>&1 && v6=1
-
-_cb_teardown_all() {
-    local T i C
-    for T in "$IPT" "$([ "$v6" = 1 ] && echo "$IP6T")"; do
-        [ -n "$T" ] || continue
-        i=0
-        while run $T -t filter -D FORWARD -j HNC_CONNBLK; do i=$((i + 1)); [ "$i" -ge 20 ] && break; [ "$DRY" = 1 ] && break; done
-        run $T -t filter -F HNC_CONNBLK
-        run $T -t filter -X HNC_CONNBLK
-        for C in INPUT FORWARD; do
-            i=0
-            while run $T -t filter -D "$C" -j HNC_CONNBLK_DNS; do i=$((i + 1)); [ "$i" -ge 20 ] && break; [ "$DRY" = 1 ] && break; done
-        done
-        run $T -t filter -F HNC_CONNBLK_DNS
-        run $T -t filter -X HNC_CONNBLK_DNS
-    done
-}
-
+hncf_dns_snapshot "$FLAT" "$HNCF_TMP/flat" &&
+    hncf_dns_snapshot "$DNSLIST" "$HNCF_TMP/dns" || cb_fail 14
+FLAT="$HNCF_TMP/flat"
+DNSLIST="$HNCF_TMP/dns"
 if [ ! -s "$FLAT" ] && [ ! -s "$DNSLIST" ]; then
-    _cb_teardown_all
+    hncf_dns_sync connblock || cb_fail $?
     echo "CONN_BLOCK=off"
     exit 0
 fi
-
-# ── xt_string 探测(结果缓存到 CAPS, 每次开机/强制时重测)────────────
-probe_string() {
-    # $1 = iptables 命令; 在临时链里试加一条 string 规则
-    [ "$DRY" = 1 ] && return 0
-    $1 -t filter -N HNC_CBPROBE 2>/dev/null
-    $1 -t filter -A HNC_CBPROBE -m string --algo bm --icase --hex-string '|03|com|00|' -j RETURN 2>/dev/null
-    _prc=$?
-    $1 -t filter -F HNC_CBPROBE 2>/dev/null
-    $1 -t filter -X HNC_CBPROBE 2>/dev/null
-    return $_prc
-}
-caps_get() { grep -o "\"$1\":[a-z0-9]*" "$CAPS" 2>/dev/null | head -n1 | sed 's/.*://'; }
-# 缓存早于本次开机(内核/模块可能变了)就重测
-caps_stale() {
-    [ -n "$(caps_get dns_layer)" ] || return 0
-    _chk=$(caps_get checked); _up=$(cut -d. -f1 /proc/uptime 2>/dev/null); _now=$(date +%s 2>/dev/null)
-    [ -n "$_chk" ] && [ -n "$_up" ] && [ -n "$_now" ] || return 1
-    case "$_chk$_up$_now" in *[!0-9]*) return 1 ;; esac
-    [ "$_chk" -lt $((_now - _up)) ]
-}
-[ -f "$FLAT" ] || FLAT=/dev/null
 DNS4=0; DNS6=0
 if [ -s "$DNSLIST" ]; then
-    if [ "${HNC_CONNBLK_REPROBE:-0}" = 1 ] || caps_stale; then
-        probe_string "$IPT" && DNS4=1
-        [ "$v6" = 1 ] && probe_string "$IP6T" && DNS6=1
-        _b4=false; [ "$DNS4" = 1 ] && _b4=true
-        _b6=false; [ "$DNS6" = 1 ] && _b6=true
-        [ "$DRY" = 1 ] || printf '{"dns_layer":%s,"dns_layer_v6":%s,"checked":%s}\n' "$_b4" "$_b6" "$(date +%s 2>/dev/null || echo 0)" > "$CAPS" 2>/dev/null
-        log "xt_string probe: v4=$DNS4 v6=$DNS6"
-    else
-        [ "$(caps_get dns_layer)" = true ] && DNS4=1
-        [ "$(caps_get dns_layer_v6)" = true ] && [ "$v6" = 1 ] && DNS6=1
-    fi
+    hncf_dns_caps dns_layer HNC_CBPROBE "${HNC_CONNBLK_REPROBE:-0}" || cb_fail 14
+    DNS4=$HNCF_S4; DNS6=$HNCF_S6
 fi
 
-_cb_restore_try() {
-    local _bin="$1" _file="$2" _rc
-    "$_bin" -w 2 --noflush < "$_file" 2>/dev/null
-    _rc=$?
-    [ "$_rc" -eq 0 ] && return 0
-    if [ "$_rc" -eq 2 ]; then
-        "$_bin" -w --noflush < "$_file" 2>/dev/null
-        _rc=$?
-        [ "$_rc" -eq 0 ] && return 0
-        [ "$_rc" -eq 2 ] && { "$_bin" --noflush < "$_file" 2>/dev/null && return 0; }
-    fi
-    return 1
-}
-
-_cb_restore_commit() {
-    local _bin="$1" _f="$2" _fdrop="${2}.drop"
-    _cb_restore_try "$_bin" "$_f" && return 0
-    # REJECT -> DROP 原子回退(部分裁剪内核无 ipt_REJECT / ip6t_REJECT 模块)
-    sed -e 's/-j REJECT --reject-with [^ ]*/-j DROP/g' -e 's/-j REJECT$/-j DROP/g' "$_f" > "$_fdrop" 2>/dev/null || return 1
-    _cb_restore_try "$_bin" "$_fdrop" && return 0
-    return 1
-}
-
-# ── 真机原子快路径: 单趟 awk + iptables-restore -w 2 --noflush ────────
-_USE_FAST=0
-if [ "$DRY" != "1" ] && [ "$_CB_CUSTOM_IPT" = "0" ] && command -v iptables-restore >/dev/null 2>&1; then
-    if [ "$v6" != "1" ] || command -v ip6tables-restore >/dev/null 2>&1; then
-        _USE_FAST=1
-    fi
-fi
-
-if [ "$_USE_FAST" = "1" ]; then
-    _R4="$HNC_DIR/run/.cb_r4.$$"
-    _R6="$HNC_DIR/run/.cb_r6.$$"
-    _META="$HNC_DIR/run/.cb_rmeta.$$"
-    _DNS_IN="$DNSLIST"
-    [ -s "$_DNS_IN" ] || _DNS_IN=/dev/null
-    if awk -v f4="$_R4" -v f6="$_R6" -v v6="$v6" -v d4="$DNS4" -v d6="$DNS6" -v cap="$MAX_RULES" -v iface="$IFACE" '
-        function valid_mac(m) {
-            return (m ~ /^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$/)
+# 无论第一份 IP 列表是否为空，都以输入文件身份区分 IP 与 DNS。
+# 兼容路径与批量路径严格复用同一份计划及对应的读回校验。
+_R4="$HNCF_TMP/4"; _R6="$HNCF_TMP/6"
+awk -v f4="$_R4" -v f6="$_R6" -v v6="$v6" -v d4="$DNS4" -v d6="$DNS6" -v cap="$MAX_RULES" -v iface="$IFACE" '
+        function valid_mac(m,    i,a) {
+            if (split(m,a,":")!=6) return 0
+            for (i=1;i<=6;i++) if(a[i]!~/^[a-fA-F0-9][a-fA-F0-9]$/)return 0
+            return tolower(m)!="ff:ff:ff:ff:ff:ff" && tolower(m)!~/^02:5e:00:/
+        }
+        function valid_ip(ip,    n,i,a,b,l,r) {
+            # 不让纯十六进制的主机名落入 iptables 的名称解析。
+            if (!index(ip,":")) {
+                if (split(ip,a,/[.]/)!=4) return 0
+                for (i=1;i<=4;i++) if(a[i]!~/^(0|[1-9][0-9]?[0-9]?)$/ || a[i]+0>255) return 0
+                return 1
+            }
+            if (ip~/[^a-fA-F0-9:]/ || ip~/:::/ || (ip~/^:/ && ip!~/^::/) || (ip~/:$/ && ip!~/::$/)) return 0
+            n=split(ip,a,"::")
+            if(n>2)return 0
+            l=a[1]==""?0:split(a[1],b,":")
+            for(i=1;i<=l;i++)if(!length(b[i]) || length(b[i])>4)return 0
+            r=a[2]==""?0:split(a[2],b,":")
+            for(i=1;i<=r;i++)if(!length(b[i]) || length(b[i])>4)return 0
+            return n==2?(l+r<8):(l==8)
         }
         function sel_for(m,    lm) {
             lm = tolower(m)
             if (lm == "00:00:00:00:00:00") {
-                if (iface == "") return ""
+                if (iface == "") { pending=1; return "" }
                 return "-i " iface
             }
             return "-m mac --mac-source " m
@@ -345,17 +200,15 @@ if [ "$_USE_FAST" = "1" ]; then
                 print ":HNC_CONNBLK - [0:0]" >> f6
                 if (d6 == 1) print ":HNC_CONNBLK_DNS - [0:0]" >> f6
             }
-            phase = 1
         }
-        FNR == 1 && NR > 1 { phase = 2 }
-        phase == 1 {
-            if (n >= cap) next
+        FILENAME == ARGV[1] {
             mac = $1; ip = $2
-            if (!valid_mac(mac) || ip == "" || ip ~ /[^0-9a-fA-F:.]/) next
+            if (!valid_mac(mac) || !valid_ip(ip) || NF!=2) next
             sel = sel_for(mac)
             if (sel == "") next
+            if (n >= cap) {overflow=1;next}
             if (index(ip, ":") > 0) {
-                if (v6 != 1) next
+                if (v6 != 1) { skipped=1; next }
                 printf "-A HNC_CONNBLK %s -d %s -j REJECT\n", sel, ip >> f6
                 n++
             } else {
@@ -364,22 +217,21 @@ if [ "$_USE_FAST" = "1" ]; then
             }
             next
         }
-        phase == 2 {
-            if (d4 != 1 && d6 != 1) next
-            if (dn >= cap) next
+        FILENAME == ARGV[2] {
             mac = tolower($1); dom = tolower($2)
-            if (!valid_mac(mac)) next
+            if (!valid_mac(mac) || NF!=2) next
             sel = sel_for(mac)
             if (sel == "") next
             hex = build_hex(dom)
-            if (hex == "") next
+            if (hex == "" || (d4 != 1 && d6 != 1)) next
+            if (dn >= cap) {overflow=1;next}
             if (d4 == 1) {
-                printf "-A HNC_CONNBLK_DNS %s -p udp --dport 53 -m string --algo bm --icase --hex-string \"%s\" -j DROP\n", sel, hex >> f4
-                printf "-A HNC_CONNBLK_DNS %s -p tcp --dport 53 -m string --algo bm --icase --hex-string \"%s\" -j DROP\n", sel, hex >> f4
+                printf "-A HNC_CONNBLK_DNS %s -p udp --dport 53 -m string --algo bm --icase --hex-string %s -j DROP\n", sel, hex >> f4
+                printf "-A HNC_CONNBLK_DNS %s -p tcp --dport 53 -m string --algo bm --icase --hex-string %s -j DROP\n", sel, hex >> f4
             }
             if (d6 == 1 && v6 == 1) {
-                printf "-A HNC_CONNBLK_DNS %s -p udp --dport 53 -m string --algo bm --icase --hex-string \"%s\" -j DROP\n", sel, hex >> f6
-                printf "-A HNC_CONNBLK_DNS %s -p tcp --dport 53 -m string --algo bm --icase --hex-string \"%s\" -j DROP\n", sel, hex >> f6
+                printf "-A HNC_CONNBLK_DNS %s -p udp --dport 53 -m string --algo bm --icase --hex-string %s -j DROP\n", sel, hex >> f6
+                printf "-A HNC_CONNBLK_DNS %s -p tcp --dport 53 -m string --algo bm --icase --hex-string %s -j DROP\n", sel, hex >> f6
             }
             dn++
             if (!(mac in dot_seen)) {
@@ -396,172 +248,21 @@ if [ "$_USE_FAST" = "1" ]; then
         }
         END {
             print "COMMIT" >> f4
-            close(f4)
+            if (close(f4)!=0) overflow=1
             if (v6 == 1) {
                 print "COMMIT" >> f6
-                close(f6)
+                if (close(f6)!=0) overflow=1
             }
-            printf "%d %d\n", n, dn
+            if(overflow)exit 1
+            printf "%d %d %d %d\n", n, dn, pending, skipped
         }
-    ' "$FLAT" "$_DNS_IN" > "$_META" 2>/dev/null; then
-        _fast_ok=1
-        _cb_restore_commit iptables-restore "$_R4" || _fast_ok=0
-        if [ "$_fast_ok" = "1" ] && [ "$v6" = "1" ]; then
-            _cb_restore_commit ip6tables-restore "$_R6" || _fast_ok=0
-        fi
-        if [ "$_fast_ok" = "1" ]; then
-            read -r n dn < "$_META" 2>/dev/null
-            rm -f "$HNC_DIR/run"/.cb_r*.$$ 2>/dev/null
-            _cb_link_fwd_ordered "$IPT" HNC_CONNBLK || log "WARN: v4 link failed"
-            if [ "$v6" = "1" ]; then
-                _cb_link_fwd_ordered "$IP6T" HNC_CONNBLK || log "WARN: v6 link failed"
-            fi
-            if [ "${dn:-0}" -gt 0 ]; then
-                if [ "$DNS4" = "1" ]; then
-                    $IPT -t filter -C INPUT -j HNC_CONNBLK_DNS 2>/dev/null || $IPT -t filter -I INPUT 1 -j HNC_CONNBLK_DNS 2>/dev/null || log "WARN: v4 dns link INPUT failed"
-                    _cb_link_fwd_ordered "$IPT" HNC_CONNBLK_DNS || log "WARN: v4 dns link FORWARD failed"
-                fi
-                if [ "$DNS6" = "1" ] && [ "$v6" = "1" ]; then
-                    $IP6T -t filter -C INPUT -j HNC_CONNBLK_DNS 2>/dev/null || $IP6T -t filter -I INPUT 1 -j HNC_CONNBLK_DNS 2>/dev/null || log "WARN: v6 dns link INPUT failed"
-                    _cb_link_fwd_ordered "$IP6T" HNC_CONNBLK_DNS || log "WARN: v6 dns link FORWARD failed"
-                fi
-            else
-                for T in "$IPT" "$([ "$v6" = 1 ] && echo "$IP6T")"; do
-                    [ -n "$T" ] || continue
-                    for C in INPUT FORWARD; do
-                        i=0; while $T -t filter -D "$C" -j HNC_CONNBLK_DNS 2>/dev/null; do i=$((i + 1)); [ "$i" -ge 20 ] && break; done
-                    done
-                    $T -t filter -F HNC_CONNBLK_DNS 2>/dev/null
-                    $T -t filter -X HNC_CONNBLK_DNS 2>/dev/null
-                done
-            fi
-            log "rules=${n:-0} dns=${dn:-0} dns_layer=$DNS4/$DNS6 v6=$v6 (fast-restore)"
-            if [ -s "$DNSLIST" ]; then
-                echo "CONN_BLOCK=on rules=${n:-0} dns=${dn:-0} dns_layer=$DNS4"
-            else
-                echo "CONN_BLOCK=on rules=${n:-0}"
-            fi
-            exit 0
-        fi
-        log "WARN: iptables-restore fast path failed, falling back to per-rule mode"
-    fi
-    rm -f "$HNC_DIR/run"/.cb_r*.$$ 2>/dev/null
-fi
-
-# ── 兼容逐条路径(--dry-run / HNC_IPT / HNC_TEST_MODE / 无 iptables-restore) ──
-_cb_teardown_all
-
-# 域名 → DNS 线格式 hex-string(|len|label...|00|); 非法返回 1
-dns_hex() {
-    case "$1" in
-        ""|*[!a-z0-9.-]*|.*|*.|*..*) return 1 ;;
-    esac
-    [ "${#1}" -le 253 ] || return 1
-    _out=""
-    for _lab in $(echo "$1" | tr '.' ' '); do
-        _len=${#_lab}
-        [ "$_len" -ge 1 ] && [ "$_len" -le 63 ] || return 1
-        _out="$_out|$(printf '%02x' "$_len")|$_lab"
-    done
-    echo "$_out|00|"
-}
-
-run $IPT -t filter -N HNC_CONNBLK
-[ "$v6" = 1 ] && run $IP6T -t filter -N HNC_CONNBLK
-n=0
-while read -r mac ip _; do
-    case "$mac" in
-        [0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]) ;;
-        *) continue ;;
-    esac
-    case "$ip" in
-        *[!0-9a-fA-F:.]*|"") continue ;;   # 只接受 IP 字面量, 防注入
-        *:*) [ "$v6" = 1 ] || continue; T=$IP6T ;;
-        *) T=$IPT ;;
-    esac
-    _lmac=$(echo "$mac" | tr 'A-F' 'a-f')
-    if [ "$_lmac" = "00:00:00:00:00:00" ]; then
-        [ -n "$IFACE" ] || continue
-        set -- -i "$IFACE"
-    else
-        set -- -m mac --mac-source "$mac"
-    fi
-    if run $T -t filter -A HNC_CONNBLK "$@" -d "$ip" -j REJECT; then
-        n=$((n + 1))
-    elif run $T -t filter -A HNC_CONNBLK "$@" -d "$ip" -j DROP; then
-        n=$((n + 1))
-    fi
-    [ "$n" -ge "$MAX_RULES" ] && { log "WARN: rule cap $MAX_RULES reached"; break; }
-done < "$FLAT"
-if [ "$DRY" = "1" ]; then _cbp4=1; else _cbp4=$(hnc_fwd_insert_pos "$IPT" HNC_CONNBLK); fi
-run $IPT -t filter -I FORWARD "$_cbp4" -j HNC_CONNBLK || log "WARN: v4 link failed"
-if [ "$v6" = 1 ]; then
-    if [ "$DRY" = "1" ]; then _cbp6=1; else _cbp6=$(hnc_fwd_insert_pos "$IP6T" HNC_CONNBLK); fi
-    run $IP6T -t filter -I FORWARD "$_cbp6" -j HNC_CONNBLK || log "WARN: v6 link failed"
-fi
-
-# ── DNS 层 ───────────────────────────────────────────────────────────
-dn=0
-if [ -s "$DNSLIST" ] && { [ "$DNS4" = 1 ] || [ "$DNS6" = 1 ]; }; then
-    [ "$DNS4" = 1 ] && run $IPT -t filter -N HNC_CONNBLK_DNS
-    [ "$DNS6" = 1 ] && run $IP6T -t filter -N HNC_CONNBLK_DNS
-    dot_macs=" "
-    while read -r mac dom _; do
-        case "$mac" in
-            [0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]) ;;
-            *) continue ;;
-        esac
-        mac=$(echo "$mac" | tr 'A-F' 'a-f')
-        if [ "$mac" = "00:00:00:00:00:00" ]; then
-            [ -n "$IFACE" ] || continue
-            set -- -i "$IFACE"
-        else
-            set -- -m mac --mac-source "$mac"
-        fi
-        dom=$(echo "$dom" | tr 'A-Z' 'a-z')
-        hex=$(dns_hex "$dom") || continue
-        for T in "$([ "$DNS4" = 1 ] && echo "$IPT")" "$([ "$DNS6" = 1 ] && echo "$IP6T")"; do
-            [ -n "$T" ] || continue
-            for P in udp tcp; do
-                run $T -t filter -A HNC_CONNBLK_DNS "$@" -p "$P" --dport 53 \
-                    -m string --algo bm --icase --hex-string "$hex" -j DROP
-            done
-        done
-        dn=$((dn + 1))
-        case "$dot_macs" in
-            *" $mac "*) ;;
-            *)
-                dot_macs="$dot_macs$mac "
-                if [ "$DNS4" = 1 ]; then
-                    run $IPT -t filter -A HNC_CONNBLK_DNS "$@" -p tcp --dport 853 -j REJECT --reject-with tcp-reset \
-                        || run $IPT -t filter -A HNC_CONNBLK_DNS "$@" -p tcp --dport 853 -j DROP
-                    run $IPT -t filter -A HNC_CONNBLK_DNS "$@" -p udp --dport 853 -j REJECT --reject-with icmp-port-unreachable \
-                        || run $IPT -t filter -A HNC_CONNBLK_DNS "$@" -p udp --dport 853 -j DROP
-                fi
-                if [ "$DNS6" = 1 ]; then
-                    run $IP6T -t filter -A HNC_CONNBLK_DNS "$@" -p tcp --dport 853 -j REJECT --reject-with tcp-reset \
-                        || run $IP6T -t filter -A HNC_CONNBLK_DNS "$@" -p tcp --dport 853 -j DROP
-                    run $IP6T -t filter -A HNC_CONNBLK_DNS "$@" -p udp --dport 853 -j REJECT --reject-with icmp6-port-unreachable \
-                        || run $IP6T -t filter -A HNC_CONNBLK_DNS "$@" -p udp --dport 853 -j DROP
-                fi
-                ;;
-        esac
-        [ "$dn" -ge "$MAX_RULES" ] && { log "WARN: dns rule cap $MAX_RULES reached"; break; }
-    done < "$DNSLIST"
-    if [ "$DNS4" = 1 ]; then
-        run $IPT -t filter -I INPUT 1 -j HNC_CONNBLK_DNS || log "WARN: v4 dns link INPUT failed"
-        if [ "$DRY" = "1" ]; then _cbdp4=1; else _cbdp4=$(hnc_fwd_insert_pos "$IPT" HNC_CONNBLK_DNS); fi
-        run $IPT -t filter -I FORWARD "$_cbdp4" -j HNC_CONNBLK_DNS || log "WARN: v4 dns link FORWARD failed"
-    fi
-    if [ "$DNS6" = 1 ]; then
-        run $IP6T -t filter -I INPUT 1 -j HNC_CONNBLK_DNS || log "WARN: v6 dns link INPUT failed"
-        if [ "$DRY" = "1" ]; then _cbdp6=1; else _cbdp6=$(hnc_fwd_insert_pos "$IP6T" HNC_CONNBLK_DNS); fi
-        run $IP6T -t filter -I FORWARD "$_cbdp6" -j HNC_CONNBLK_DNS || log "WARN: v6 dns link FORWARD failed"
-    fi
-fi
-log "rules=$n dns=$dn dns_layer=$DNS4/$DNS6 v6=$v6 iface=${IFACE:-none}"
-if [ -s "$DNSLIST" ]; then
-    echo "CONN_BLOCK=on rules=$n dns=$dn dns_layer=$DNS4"
-else
-    echo "CONN_BLOCK=on rules=$n"
-fi
+    ' "$FLAT" "$DNSLIST" > "$HNCF_TMP/meta" || cb_fail 14
+read -r n dn pending skipped < "$HNCF_TMP/meta" || cb_fail 14
+if [ "$skipped" != 0 ]; then HNCF_PARTIAL=8; fi
+hncf_dns_sync connblock || cb_fail $?
+log "rules=$n dns=$dn dns_layer=$DNS4/$DNS6 v6=$v6 iface=${IFACE:-none} fast=$HNCF_FAST"
+suffix=""
+if [ -s "$DNSLIST" ]; then suffix=" dns=$dn dns_layer=$DNS4"; fi
+if [ "$pending" != 0 ]; then suffix="$suffix global=pending"; fi
+echo "CONN_BLOCK=on rules=$n$suffix"
+exit "$HNCF_PARTIAL"

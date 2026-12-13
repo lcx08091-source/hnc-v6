@@ -58,8 +58,7 @@ const (
 	wdLog    = logDir + "/watchdog.log"
 	stateFil = runDir + "/hnc_state"
 
-	hbFile      = runDir + "/watchdog.heartbeat"
-	passiveMark = runDir + "/watchdog_passive.marker"
+	hbFile = runDir + "/watchdog.heartbeat"
 
 	intervalNormal     = 60 * time.Second
 	intervalRecovery   = 30 * time.Second
@@ -530,6 +529,7 @@ type stateKind int
 const (
 	statePending stateKind = iota
 	stateActive
+	stateUnavailable
 )
 
 type wdState struct {
@@ -538,24 +538,36 @@ type wdState struct {
 }
 
 func readState() wdState {
-	data, _ := os.ReadFile(stateFil)
-	s := strings.TrimSpace(string(data))
-	if strings.HasPrefix(s, "ACTIVE:") && validWDInterface(strings.TrimPrefix(s, "ACTIVE:")) {
-		return wdState{kind: stateActive, iface: strings.TrimPrefix(s, "ACTIVE:")}
+	data, err := readWDFile(filepath.Join(natRunDir, "hnc_state"), 128)
+	if os.IsNotExist(err) {
+		return wdState{kind: statePending}
 	}
-	return wdState{kind: statePending}
+	if err != nil {
+		return wdState{kind: stateUnavailable}
+	}
+	raw := strings.TrimSuffix(string(data), "\n")
+	if raw == "PENDING" {
+		return wdState{kind: statePending}
+	}
+	if iface, ok := strings.CutPrefix(raw, "ACTIVE:"); ok && validWDInterface(iface) {
+		return wdState{kind: stateActive, iface: iface}
+	}
+	return wdState{kind: stateUnavailable}
 }
 
+// watchdog.sh owns ACTIVE transitions inside its restore lock. The Go
+// supervisor publishes only PENDING before retiring the former interface.
 func writeState(s wdState) {
-	var str string
-	switch s.kind {
-	case stateActive:
-		str = "ACTIVE:" + s.iface
-	default:
-		str = "PENDING"
+	if s.kind != statePending {
+		return
 	}
-	if err := wdWriteAtomic(stateFil, []byte(str), 0600); err != nil {
-		logf("write state %s failed: %v", str, err)
+	path := filepath.Join(natRunDir, "hnc_state")
+	if err := checkRuntimeTarget(path); err != nil {
+		logf("state: %v", err)
+		return
+	}
+	if err := wdWriteAtomic(path, []byte("PENDING"), 0600); err != nil {
+		logf("state: %v", err)
 	}
 }
 
@@ -1088,10 +1100,13 @@ type restoreThrottle struct {
 	activeIfIndex   int
 	exemptedIfIndex int
 	refreshAt       time.Time
+	refreshDelay    time.Duration
+	activation      activationRetry
 	cleanupAfter    time.Time
 }
 
 func (r *restoreThrottle) resetActiveIface() {
+	r.refreshDelay = 0
 	r.refreshAt = time.Time{}
 	r.activeIface = ""
 	r.activeIfIndex = 0
@@ -1150,8 +1165,7 @@ func (r *restoreThrottle) currentWindowDur() time.Duration {
 	return dur
 }
 
-func (r *restoreThrottle) onHealthFail() bool {
-	now := nowFn()
+func (r *restoreThrottle) refreshWindow(now time.Time) {
 	if r.windowStart.IsZero() || now.Sub(r.windowStart) >= r.currentWindowDur() {
 		r.windowStart = now
 		r.windowCount = 0
@@ -1166,9 +1180,13 @@ func (r *restoreThrottle) onHealthFail() bool {
 			r.passiveMode = false
 			r.passiveLogged = false
 			r.passiveExitTS = now
-			_ = os.Remove(passiveMark)
+			clearPassiveMarker(natRunDir)
 		}
 	}
+}
+
+func (r *restoreThrottle) onHealthFail() bool {
+	r.refreshWindow(nowFn())
 	if r.passiveMode {
 		if !r.passiveLogged {
 			logf("health_fail in passive mode, skipping restore")
@@ -1185,7 +1203,9 @@ func (r *restoreThrottle) onRestoreDone() {
 	if r.windowCount >= restoreWindowMax {
 		logf("RESTORE window limit hit, entering passive mode")
 		r.passiveMode = true
-		_ = os.WriteFile(passiveMark, []byte{}, 0o644)
+		if err := wdWriteAtomic(filepath.Join(natRunDir, "watchdog_passive.marker"), nil, 0644); err != nil {
+			logf("passive marker: %v", err)
+		}
 	}
 }
 
@@ -1227,6 +1247,11 @@ func mainLoop() {
 			interval := ls.currentInterval
 			if isDozeFn() {
 				interval = intervalDoze
+			}
+			// The first lease refresh has a specific deadline even when the
+			// last activity sample still describes a sleeping, offline AP.
+			if d := ls.throttle.refreshAt.Sub(nowFn()); d > 0 && d < interval {
+				interval = d
 			}
 			if d := hsSched.maxSleep(nowFn()); d >= 0 && d < interval {
 				interval = d
@@ -1293,31 +1318,17 @@ func handlePending(throttle *restoreThrottle) time.Duration {
 	touchMainLoopStep()
 	res := probeHotspotFn()
 	touchMainLoopStep()
-	if res.exitCode != 0 || res.stdout == "" {
+	if res.err != nil || res.exitCode != 0 || res.stdout == "" {
+		if throttle != nil && res.err == nil && res.exitCode == 1 {
+			throttle.activation = activationRetry{}
+		}
 		return intervalProbe
 	}
 	parts := strings.Fields(res.stdout)
-	if len(parts) < 2 {
-		logf("probe_hotspot: unexpected result %q", res.stdout)
+	if len(parts) != 2 {
 		return intervalProbe
 	}
-	iface, ip := parts[0], parts[1]
-	if cleanupRulesMarkerActive(natRunDir, nowFn()) {
-		logf("STATE PENDING: cleanup_rules.marker active, deferring full_init on %s", iface)
-		return intervalProbe
-	}
-	logf("STATE PENDING -> ACTIVE:%s (ip=%s); running full_init", iface, ip)
-	res = runActionFn("full_init", iface, ip)
-	touchMainLoopStep()
-	if !activated(res, iface) {
-		logf("full_init returned rc=%d; staying PENDING", res.exitCode)
-		return intervalProbe
-	}
-	writeStateFn(wdState{kind: stateActive, iface: iface})
-	m4Writer.tick(iface, nowFn())
-	wakeAppLimitLoop()
-	wakeOffloadSched()
-	return throttle.afterActivation(iface, res)
+	return throttle.activate("", parts[0], parts[1])
 }
 
 func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux) time.Duration {
@@ -1340,6 +1351,9 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 			return intervalRecovery
 		}
 		writeStateFn(wdState{kind: statePending})
+		if readState().kind != statePending {
+			return intervalRecovery
+		}
 		// 关热点后立即处理上一次的 offload 压制，避免等满整轮待机间隔。
 		wakeOffloadPlan()
 		if !finishRetirement(throttle) {
@@ -1348,31 +1362,22 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		return intervalProbe
 	}
 	parts := strings.Fields(probe.stdout)
-	if len(parts) < 2 {
-		return intervalNormal
+	if len(parts) != 2 || !validWDInterface(parts[0]) {
+		return intervalRecovery
 	}
 	newIface, newIP := parts[0], parts[1]
 
 	if newIface != activeIface {
-		logf("iface changed %s -> %s; migrating", activeIface, newIface)
-		res := runActionFn("migrate", activeIface, newIface, newIP)
-		touchMainLoopStep()
-		if activated(res, newIface) {
-			writeStateFn(wdState{kind: stateActive, iface: newIface})
-			m4Writer.tick(newIface, nowFn())
-			wakeAppLimitLoop()
-			wakeOffloadSched()
-			return throttle.afterActivation(newIface, res)
-		} else {
-			if throttle != nil {
-				throttle.resetActiveIface()
-			}
-			logf("migrate rc=%d; stopping stale m4 writer", res.exitCode)
-			m4Writer.hotspotDown()
+		// Do not keep attributing traffic to the previous AP during retries.
+		m4Writer.hotspotDown()
+		if throttle != nil {
+			throttle.resetActiveIface()
 		}
-		return intervalNormal
+		return throttle.activate(activeIface, newIface, newIP)
 	}
-
+	if throttle != nil {
+		throttle.activation = activationRetry{}
+	}
 	if throttle != nil && throttle.activeIface != "" && throttle.activeIface != newIface {
 		throttle.resetActiveIface()
 	}
@@ -1380,22 +1385,37 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 	now := nowFn()
 	onlineAcc.sample(now)
 	m4Writer.tick(newIface, now)
-	if aux.cap.due(newIface, now) {
+	// If sysfs is temporarily hidden, allow passive discovery to continue
+	// but do not trigger writes without an interface-generation token.
+	idx := readPositiveIfIndex(newIface)
+	if idx <= 0 {
+		return intervalRecovery
+	}
+	// Refresh an evicted snapshot without defeating failure backoff.
+	proof, valid := activeCapabilities(natRunDir, newIface, idx, now)
+	if aux.cap.due(newIface, now) || !valid && aux.cap.retry == 0 {
 		res := runActionFn("capability_probe", newIface)
 		touchMainLoopStep()
-		if res.exitCode != 0 || res.err != nil {
+		if readPositiveIfIndex(newIface) != idx {
+			return intervalRecovery
+		}
+		now = nowFn()
+		proof, valid = activeCapabilities(natRunDir, newIface, idx, now)
+		if res.exitCode != 0 || res.err != nil || !valid {
 			aux.cap.failed(newIface, now)
 		} else {
-			if aux.cap.retry > 0 || aux.cap.iface != newIface || aux.cap.ifindex != readPositiveIfIndex(newIface) {
-				aux.lastUplink = time.Time{}
-			}
-			aux.cap.mark(newIface, now)
+			// A previously unsupported uplink may now be usable, even on
+			// the same generation. Check it in this round.
+			aux.lastUplink = time.Time{}
+			aux.cap.mark(newIface, proof.when)
 		}
 	}
 
 	healthRC := checkHealthFn(newIface)
 	touchMainLoopStep()
-	idx := readPositiveIfIndex(newIface)
+	if readPositiveIfIndex(newIface) != idx {
+		return intervalRecovery
+	}
 	job := pendingForGeneration(newIface, idx)
 	if job.core() && (healthRC == natHealthOK || healthRC == natHealthDeviceClassLost) {
 		healthRC = natHealthLost
@@ -1409,9 +1429,14 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		if throttle.refreshDue(newIface, idx, nowFn()) {
 			res := runActionFn("restore_rules", newIface, strconv.Itoa(idx))
 			touchMainLoopStep()
-			if res.exitCode != 0 && res.exitCode != 8 {
+			if readPositiveIfIndex(newIface) != idx {
 				return intervalRecovery
 			}
+			if res.err != nil || res.exitCode != 0 && res.exitCode != 8 {
+				throttle.deferRefresh(newIface, idx)
+				return intervalRecovery
+			}
+			throttle.refreshDelay = 0
 		}
 		if throttle != nil {
 			throttle.recordHealthyIface(newIface, idx)
@@ -1433,7 +1458,7 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		}
 		if recovering || now.Sub(aux.lastUplink) >= tcUplinkEvery {
 			// 已知不支持 IFB 时只保留能力重探测，不每三分钟空跑 shell。
-			if supported, known := capBool("uplink_supported"); (!known || supported) && !uplinkCooling(newIface, now) {
+			if (!valid || proof.uplink) && !uplinkCooling(newIface, now) {
 				if ok, unknown := nativeUplinkOK(newIface); !ok || unknown {
 					touchMainLoopStep()
 					_ = runActionFn("tc_uplink_healthy", newIface, strconv.Itoa(idx))
@@ -1455,6 +1480,9 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 			return intervalNormal
 		}
 		curIdx := readPositiveIfIndex(newIface)
+		if curIdx != idx {
+			return intervalRecovery
+		}
 		if throttle == nil {
 			throttle = &restoreThrottle{}
 		}

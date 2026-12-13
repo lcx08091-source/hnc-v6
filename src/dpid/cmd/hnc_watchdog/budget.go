@@ -147,6 +147,9 @@ func newLoopState() *loopState {
 // 热点未开的 120 秒兜底探测也在这里, 与 mainLoop 原逻辑一致。
 func (ls *loopState) tick(state wdState) time.Duration {
 	now := nowFn()
+	if ls.throttle.passiveMode {
+		ls.throttle.refreshWindow(now)
+	}
 
 	// v5.25: 定时开关热点 / 只在充电时开热点(旧 Go 版从未调用, 该功能在 Go 版下不生效)
 	hsSched.runIfDue(now)
@@ -166,6 +169,9 @@ func (ls *loopState) tick(state wdState) time.Duration {
 
 	case stateActive:
 		ls.currentInterval = handleActive(state.iface, ls.throttle, &ls.aux)
+	case stateUnavailable:
+		// An unreadable transition is neither a closed nor a running AP.
+		ls.currentInterval = intervalRecovery
 	}
 
 	// rc17 hotspotd dedupe —— v5.25: 纯防御性清理, 每 10 分钟一次即可(原来每轮 fork 一次 watchdog.sh)
@@ -184,7 +190,7 @@ func (ls *loopState) tick(state wdState) time.Duration {
 
 	// v5.25: 热点未开(httpd 的 activity 新鲜可信)→ 兜底探测放宽到 120 秒, 开热点靠网卡事件即时唤醒。
 	// 规则恢复 / 健康检查节拍(热点开着时)不受影响。
-	if ls.currentInterval < intervalIdleProbe && hotspotIdleFn() {
+	if state.kind == statePending && ls.currentInterval == intervalProbe && hotspotIdleFn() {
 		ls.currentInterval = intervalIdleProbe
 	}
 	return ls.currentInterval

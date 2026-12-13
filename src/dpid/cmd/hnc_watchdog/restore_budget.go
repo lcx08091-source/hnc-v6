@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -123,9 +122,16 @@ func (r *auxiliaryRecovery) resume(job pendingRecovery) {
 	}
 	res := runActionFn("restore_aux", job.iface, strconv.Itoa(job.idx))
 	touchMainLoopStep()
-	if res.exitCode == 0 && res.err == nil && pendingForGeneration(job.iface, job.idx).stage == "" {
+	_, markerErr := os.Lstat(filepath.Join(natRunDir, "watchdog_restore_pending"))
+	if (res.exitCode == 0 || res.exitCode == 8) && res.err == nil && os.IsNotExist(markerErr) && activeGeneration(job.iface, job.idx) {
 		*r = auxiliaryRecovery{}
-		wakeAppLimitLoop()
+		// HNC_WATCHDOG_GO=1 defers these two steps to their existing loops.
+		if job.stage == "offload" || job.stage == "aux" {
+			wakeOffloadPlan()
+		}
+		if job.stage == "app" || job.stage == "aux" {
+			wakeAppLimitLoop()
+		}
 		return
 	}
 	r.since = nowFn()
@@ -137,21 +143,10 @@ func (r *auxiliaryRecovery) resume(job pendingRecovery) {
 // dirty notifications while HTB is unavailable, and retry as soon as that
 // conclusion expires or the interface changes.
 func appQueuesUnavailable(runPath string, now time.Time) bool {
-	b, err := readWDFile(filepath.Join(runPath, "capabilities.json"), 256<<10)
-	if err != nil {
-		return false
-	}
-	var probe struct {
-		Complete  bool   `json:"probe_complete"`
-		HTB       *bool  `json:"tc_htb"`
-		Iface     string `json:"probe_iface"`
-		Index     int    `json:"probe_ifindex"`
-		Generated int64  `json:"generated_at"`
-	}
-	if json.Unmarshal(b, &probe) != nil || !probe.Complete || probe.HTB == nil || *probe.HTB || probe.Index <= 0 || !validWDInterface(probe.Iface) {
-		return false
-	}
-	age := now.Sub(time.Unix(probe.Generated, 0))
 	state := appQosStateFn()
-	return age >= 0 && age <= capProbeEvery && state.kind == stateActive && state.iface == probe.Iface && readPositiveIfIndex(probe.Iface) == probe.Index
+	if state.kind != stateActive {
+		return false
+	}
+	probe, ok := activeCapabilities(runPath, state.iface, readPositiveIfIndex(state.iface), now)
+	return ok && !probe.htb
 }

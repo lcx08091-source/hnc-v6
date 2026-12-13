@@ -172,7 +172,7 @@ func TestLANFastlaneReconcileLockBoundary(t *testing.T) {
 	dir := t.TempDir()
 	s := &server{hncDir: dir}
 	owner := filepath.Join(dir, "run", "tc_action.lock", "owner")
-	v6CollectProbeInputsFn = func(string) []V6IfaceProbeInput { return nil }
+	v6CollectProbeInputsFn = func(string) []V6IfaceProbeInput { return []V6IfaceProbeInput{} }
 	v6ReadLiveIPRulesFn = func() ([]string, string, bool) { return nil, "", true }
 	v6ExecTun0IPCmdFn = func(...string) (string, error) { t.Fatal("unexpected ip write"); return "", os.ErrPermission }
 	v6ExecTun0IptRestoreFn = func([]byte) error { t.Fatal("unexpected iptables write"); return os.ErrPermission }

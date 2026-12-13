@@ -3,25 +3,32 @@
 
 CSCRIPT="$HNC_REPO_ROOT/bin/connblock_sync.sh"
 
+. "$HNC_REPO_ROOT/test/helpers/iptables_mock.sh"
 cseed() {
-mkdir -p "$HNC_TEST_DIR/data" "$HNC_TEST_DIR/run" "$HNC_TEST_DIR/logs"
-cat > "$HNC_TEST_DIR/ipt_stub.sh" <<'STUB'
-echo "$*" >> "$IPT_LOG"
-case " $* " in *" -D "*) exit 1 ;; esac
-exit 0
-STUB
-cat > "$HNC_TEST_DIR/ip6t_stub.sh" <<'STUB'
-echo "$*" >> "$IP6T_LOG"
-case " $* " in *" -D "*) exit 1 ;; esac
-exit 0
-STUB
-: > "$HNC_TEST_DIR/ipt.log"
-: > "$HNC_TEST_DIR/ip6t.log"
+    mkdir -p "$HNC_TEST_DIR/data" "$HNC_TEST_DIR/run" "$HNC_TEST_DIR/logs" "$HNC_TEST_DIR/stub"
+    install_iptables_mock "$HNC_TEST_DIR/stub"
+    : > "$HNC_TEST_DIR/ipt.log"
+    : > "$HNC_TEST_DIR/ip6t.log"
 }
-crun() { IPT_LOG="$HNC_TEST_DIR/ipt.log" IP6T_LOG="$HNC_TEST_DIR/ip6t.log" HNC_IPT="sh $HNC_TEST_DIR/ipt_stub.sh" HNC_IP6T="sh $HNC_TEST_DIR/ip6t_stub.sh" HNC_DIR="$HNC_TEST_DIR" sh "$CSCRIPT" "$@" 2>/dev/null | tail -1; }
+cstale() {
+    cat > "$HNC_TEST_DIR/run/iptables.filter" <<'OLD'
+-P FORWARD ACCEPT
+-P INPUT ACCEPT
+-N HNC_CONNBLK
+-N HNC_CONNBLK_DNS
+-A FORWARD -j HNC_CONNBLK
+-A FORWARD -j HNC_CONNBLK_DNS
+-A INPUT -j HNC_CONNBLK_DNS
+OLD
+}
+crun() {
+    HNC_IPT="$HNC_TEST_DIR/stub/iptables" HNC_IP6T="$HNC_TEST_DIR/stub/ip6tables" \
+        HNC_DIR="$HNC_TEST_DIR" sh "$CSCRIPT" "$@" 2>/dev/null | tail -1
+}
 
 test_start "connblock: empty flat → chain removed"
 cseed
+cstale
 : > "$HNC_TEST_DIR/run/conn_blocks.flat"
 out=$(crun)
 [ "$out" = "CONN_BLOCK=off" ] && grep -q -- "-X HNC_CONNBLK" "$HNC_TEST_DIR/ipt.log" && ! grep -q REJECT "$HNC_TEST_DIR/ipt.log" && test_pass || test_fail "out=$out"
@@ -77,16 +84,7 @@ out=$(crun)
 
 test_start "connblock dns: no xt_string → IP layer only, capability recorded unavailable"
 cseed
-cat > "$HNC_TEST_DIR/ipt_stub.sh" <<'STUB'
-echo "$*" >> "$IPT_LOG"
-case " $* " in *" -D "*|*" -m string "*) exit 1 ;; esac
-exit 0
-STUB
-cat > "$HNC_TEST_DIR/ip6t_stub.sh" <<'STUB'
-echo "$*" >> "$IP6T_LOG"
-case " $* " in *" -D "*|*" -m string "*) exit 1 ;; esac
-exit 0
-STUB
+echo 'missing -m string' > "$HNC_TEST_DIR/ipt.fault"
 printf 'aa:bb:cc:00:00:01 1.2.3.4\n' > "$HNC_TEST_DIR/run/conn_blocks.flat"
 printf 'aa:bb:cc:00:00:01 google.com\n' > "$HNC_TEST_DIR/run/conn_blocks.dns"
 out=$(crun)
@@ -97,6 +95,7 @@ out=$(crun)
 
 test_start "connblock dns: cached capability reused (no re-probe), teardown removes DNS chain from INPUT/FORWARD"
 cseed
+cstale
 printf '{"dns_layer":true,"dns_layer_v6":false,"checked":%s}\n' "$(date +%s)" > "$HNC_TEST_DIR/run/connblock_caps.json"
 : > "$HNC_TEST_DIR/run/conn_blocks.flat"
 printf 'aa:bb:cc:00:00:01 google.com\n' > "$HNC_TEST_DIR/run/conn_blocks.dns"
@@ -107,6 +106,7 @@ out=$(crun)
 
 test_start "connblock dns: both lists empty → off"
 cseed
+cstale
 : > "$HNC_TEST_DIR/run/conn_blocks.flat"
 : > "$HNC_TEST_DIR/run/conn_blocks.dns"
 out=$(crun)

@@ -41,7 +41,7 @@ for mode in ifb_down no_redirect wrong_target unsupported only_ip; do
         no_redirect) touch "$HNC_DIR/tc-wlan2.no-redirect" ;;
         wrong_target) printf 'filter protocol all pref 2 matchall\n mirred redirect dev ifb01\n' > "$HNC_DIR/tc-wlan2.ingress" ;;
         only_ip) printf 'filter protocol ip pref 2 matchall\n mirred redirect dev ifb0\n' > "$HNC_DIR/tc-wlan2.ingress" ;;
-        unsupported) echo '{"uplink_supported":false}' > "$HNC_DIR/run/capabilities.json" ;;
+        unsupported) tc_state_caps false ;;
     esac
     if tc_state_run set_delay wlan2 5 101 0 0 192.168.43.5 strict > "$HNC_DIR/set.out" &&
         grep -qx 'DELAY_APPLY_MODE=egress_only' "$HNC_DIR/set.out" &&
@@ -101,7 +101,7 @@ mock_teardown
 
 test_start "弱网：受限机型无 IFB 设备允许明确仅下行，拒绝访问 IFB 则不能断言已清理"
 tc_state_env
-echo '{"uplink_supported":false}' > "$HNC_DIR/run/capabilities.json"
+tc_state_caps false
 touch "$HNC_DIR/tc-ifb0.absent"
 if tc_state_run set_delay wlan2 5 101 0 0 192.168.43.5 strict > "$HNC_DIR/set.out" &&
     grep -qx DELAY_APPLY_MODE=egress_only "$HNC_DIR/set.out"; then

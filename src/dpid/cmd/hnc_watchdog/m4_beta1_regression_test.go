@@ -405,32 +405,27 @@ func TestOnExitStopsM4WriterGracefully(t *testing.T) {
 func TestWatchdogPendingAndMigrateImmediateM4Tick(t *testing.T) {
 	clk := &fakeClock{now: time.Date(2026, 11, 21, 12, 0, 0, 0, time.Local)}
 	rec := newActionRec()
-	rec.probeOut = "lo 192.168.43.1\n"
+	rec.probeOut = "wlan2 192.168.43.1\n"
 	withFakeEnv(t, clk, rec)
-
-	var saved wdState
-	oldWrite := writeStateFn
-	writeStateFn = func(s wdState) { saved = s }
-	t.Cleanup(func() { writeStateFn = oldWrite })
 
 	// 1. handlePending -> full_init succeeds -> m4Writer must start on round 1 immediately!
 	wait := handlePending(&restoreThrottle{})
 	if wait != intervalNormal {
 		t.Fatalf("handlePending wait=%v, want %v", wait, intervalNormal)
 	}
-	if saved.kind != stateActive || saved.iface != "lo" {
-		t.Fatalf("saved state=%+v, want ACTIVE:lo", saved)
+	if saved := readState(); saved.kind != stateActive || saved.iface != "wlan2" {
+		t.Fatalf("saved state=%+v, want ACTIVE:wlan2", saved)
 	}
 	m4Writer.mu.Lock()
 	r1 := m4Writer.runner
 	m4Writer.mu.Unlock()
-	if r1 == nil || r1.iface != "lo" {
+	if r1 == nil || r1.iface != "wlan2" {
 		t.Fatalf("expected m4Writer started immediately after full_init, got %v", r1)
 	}
 
-	// 2. handleActive -> migrate lo -> ap0 -> m4Writer must switch to ap0 immediately!
+	// 2. handleActive -> migrate wlan2 -> ap0 -> m4Writer must switch to ap0 immediately!
 	rec.probeOut = "ap0 192.168.42.129\n"
-	wait2 := handleActive("lo", &restoreThrottle{}, &activeAux{})
+	wait2 := handleActive("wlan2", &restoreThrottle{}, &activeAux{})
 	if wait2 != intervalNormal {
 		t.Fatalf("handleActive migrate wait=%v, want %v", wait2, intervalNormal)
 	}

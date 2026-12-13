@@ -22,7 +22,6 @@ chmod 0755 "$HNC_DIR"/bin/*
 echo ACTIVE:wlan2 > "$HNC_DIR/run/hnc_state"
 echo wlan2 > "$HNC_DIR/run/iface.cache"
 echo wlan2 > "$HNC_DIR/run/active_iface"
-echo '{"ifb_supported":true,"tc_htb":true,"tc_netem":true,"uplink_supported":true,"uplink_mode":"ifb_htb","tc_fq_codel_supported":true,"tc_cake_supported":true}' > "$HNC_DIR/run/capabilities.json"
 echo '{"auth_required":true,"remote_enabled":false,"devices":{"02:5a:00:00:00:05":{"mark_id":5,"ip":"192.168.43.5"}},"blacklist":[]}' > "$HNC_DIR/data/rules.json"
 echo '{"02:5a:00:00:00:05":{"mac":"02:5a:00:00:00:05","ip":"192.168.43.5","iface":"wlan2","online":true}}' > "$HNC_DIR/data/devices.json"
 ip link set lo up
@@ -34,6 +33,9 @@ ip netns exec peer ip link set lo up
 ip netns exec peer ip link set eth0 up
 ip addr add 192.168.43.1/24 dev wlan2
 ip link set wlan2 up
+# 只有能力列表为夹具，必须绑定本次启动时刻与当前接口。队列和生效结果仍实测。
+printf '{"schema":2,"probe_complete":true,"qdisc_probe":"complete","generated_at":%s,"probe_iface":"wlan2","probe_ifindex":%s,"ifb_supported":true,"tc_htb":true,"tc_netem":true,"uplink_supported":true,"uplink_mode":"ifb_htb","tc_fq_codel_supported":true,"tc_cake_supported":true}\n' \
+    "$(date +%s)" "$(cat /sys/class/net/wlan2/ifindex)" > "$HNC_DIR/run/capabilities.json"
 ping -q -c 1 192.168.43.5
 # 第二个网络空间代替上游。由测试拓扑开启路由，允许检查 init/cleanup 不越权改全局开关。
 ip netns add upstream

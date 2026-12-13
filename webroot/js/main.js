@@ -1881,8 +1881,8 @@ document.addEventListener('click', function (e) {
     else if (k === 'rmode') { S.refreshMode = v; LS.set('hnc.refresh-mode', v); toast('刷新模式：' + q.textContent); schedulePoll(50); }
     else if (k === 'qos-mode') setQos('mode', v, q);
     else if (k === 'qos-scale') setQos('scale', v, q);
-    else if (k === 'encdns') { var encOk = false; busyWhile(q, api.action('encdns_set', { policy: v }, { timeout: 30000, maxTime: 28 }).then(function (r) { encOk = true; return loadEncdns().then(function () { return r; }); }, function (e) { toast(errText(e), 'err'); return loadEncdns(); })).then(function (r) { if (S.page === 'settings') renderSettings(false); if (encOk) toast('加密 DNS 拦截：' + (ENC_T[v] || v) + encdnsDetailTxt(r)); }); }
-    else if (k === 'encdns-dev') { var ec = ctxDev(q); if (ec.d) { var ed = ec.d; devAct(ed.mac, function () { return api.action('encdns_set', { scope: 'device', mac: ed.mac, policy: v }, { timeout: 30000, maxTime: 28 }).then(function (r) { return loadEncdns().then(function () { return r; }); }); }, function (r) { return ed.name + ' · 加密 DNS：' + (ENC_T[v] || v) + encdnsDetailTxt(r); }, q); } }
+    else if (k === 'encdns') { var encOk = false; busyWhile(q, api.action('encdns_set', { policy: v }).then(function (r) { encOk = true; return loadEncdns().then(function () { return r; }); }, function (e) { toast(errText(e), 'err'); return loadEncdns(); })).then(function (r) { if (S.page === 'settings') renderSettings(false); if (encOk) toast('加密 DNS 拦截：' + (ENC_T[v] || v) + encdnsDetailTxt(r)); }); }
+    else if (k === 'encdns-dev') { var ec = ctxDev(q); if (ec.d) { var ed = ec.d; devAct(ed.mac, function () { return api.action('encdns_set', { scope: 'device', mac: ed.mac, policy: v }).then(function (r) { return loadEncdns().then(function () { return r; }); }); }, function (r) { return ed.name + ' · 加密 DNS：' + (ENC_T[v] || v) + encdnsDetailTxt(r); }, q); } }
     else if (k === 'pu-ns') { if (!S.puCfg) { toast('请先重新读取套餐配置', 'err'); return; } busyWhile(q, api.action('phone_usage_set', { use_netstats: v })).then(function () { toast('流量数据来源：' + q.textContent); if (S.puCfg) S.puCfg.use_netstats = v; S.pu = {}; return refreshPU(true); }).catch(function (e) { toast(errText(e), 'err'); }); }
     else if (k === 'delay-pre') {
       var cx = ctxDev(q);
@@ -2121,11 +2121,11 @@ document.addEventListener('click', function (e) {
     case 'clear-all':
       confirmSheet('暂时撤销运行中的规则？', '仅撤销 HNC 当前下发的规则，已保存的配置和设备列表会保留。10 分钟后可自动恢复，重启服务也可能提前恢复。', '暂时撤销').then(function (ok) {
         if (!ok) return;
-        return busyWhile(a, api.action('cleanup_rules', {}, { timeout: 30000, maxTime: 28 }).then(function (r) {
+        return busyWhile(a, api.action('cleanup_rules', {}).then(function (r) {
           if (r.status !== 'applied' && r.status !== 'verified') return globalRefresh('撤销未确认，请核对规则状态', 'warn');
           return globalRefresh('已暂时撤销 · 10 分钟后或服务重启时可恢复');
         }, function (e2) {
-          return globalRefresh((e2.body && e2.body.status === 'partial' ? '撤销未完整执行' : '撤销失败') + ' · ' + errText(e2), 'err');
+          return globalRefresh((e2.body && e2.body.status === 'partial' ? '撤销未完整执行' : e2.status ? '撤销失败' : '撤销结果未确认') + ' · ' + errText(e2), 'err');
         }));
       });
       break;
@@ -2246,14 +2246,7 @@ document.addEventListener('click', function (e) {
         });
         return loadConfig();
       }).then(function () { if (S.page === 'settings') renderSettings(false); if (S.page === 'apps') renderApps(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
-    case 'webacc-save': (function () {
-      var mode = S.webaccMode || ((S.cfg.webui_access || {}).mode) || 'all', mi = $('#webacc-macs');
-      busyWhile(a, api.action('webui_access_set', { mode: mode, macs: mi ? mi.value.replace(/[\s，]+/g, ',').replace(/,+/g, ',').replace(/^,|,$/g, '') : '' })).then(function () {
-        S.webaccMode = null; toast('WebUI 访问控制：' + ({ all: '全部', allowlist: '白名单', local_only: '仅本机' }[mode] || mode)); return loadConfig();
-      }).then(function () { if (S.page === 'settings') renderSettings(false); }).catch(function (e) {
-        toast(e && e.status === 409 ? '这样设置会把当前设备锁在外面：请把它加进白名单，或在本机 WebUI 里修改' : errText(e), 'err');
-      });
-    })(); break;
+    case 'webacc-save': saveWebUIAccess(a); break;
     case 'url-copy': copyText(remoteUrl()).then(function (ok) { toast(ok ? '已复制访问地址' : '复制失败', ok ? 'ok' : 'err'); }); break;
     case 'url-share': if (navigator.share) navigator.share({ title: 'HNC', url: remoteUrl() }).catch(function () {}); else copyText(remoteUrl()).then(function () { toast('已复制访问地址'); }); break;
     case 'pair-new': busyWhile(a, pairNew()); break;

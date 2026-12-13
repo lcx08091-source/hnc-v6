@@ -3,7 +3,10 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
+	"net"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // 测试只使用独立临时目录和有状态的命令替身，绝不访问宿主路由或防火墙。
@@ -435,7 +439,7 @@ func TestTun0ReadOnlySnapshot(t *testing.T) {
 	check := func(risk bool) {
 		t.Helper()
 		p := analyzeMultiInterfacesWithLiveRules(v6CollectProbeInputsFn(k.dir), "wlan2").Tun0Guard
-		verifyTun0Snapshot(k.dir, &p)
+		verifyTun0Snapshot(k.dir, &p, k.routes)
 		if p.LoopRiskDetected != risk || len(k.writes) != n {
 			t.Fatalf("inspection state %v wanted risk=%t, writes=%v", p, risk, k.writes[n:])
 		}
@@ -535,5 +539,193 @@ func TestTun0CleanupAPIRequiresBothReceipts(t *testing.T) {
 				t.Fatalf("leftovers: %s %v", k.snapshot(), k.routes)
 			}
 		})
+	}
+}
+
+func TestTun0ChangedGuardDuringTeardown(t *testing.T) {
+	k := newTun0Fixture(t)
+	k.routes = append(k.routes, "8958: from all to 192.168.43.0/24 lookup main")
+	if _, e := k.run(true); e != nil {
+		t.Fatal(e)
+	}
+	k.writes = nil
+	k.fault = func(line string) (bool, error) {
+		if strings.Contains(line, "-X HNC_TUN_GUARD") {
+			k.chains[v6Tun0LocalChainName] = []string{"-A HNC_TUN_LOCAL -i wlan2 -d 192.168.43.2/32 -j ACCEPT"}
+		}
+		return false, nil
+	}
+	if e := cleanupTun0(k.dir); e == nil || !tun0Pending(k.dir) || !slices.Contains(k.hooks, "-A PREROUTING -j HNC_TUN_LOCAL") {
+		t.Fatalf("changed owner lost its hook: %v %s %v", k.writes, k.snapshot(), e)
+	}
+	// 即便整轮失败，也不能在重启后根据已删除的空链台账认领一个新建的同名空链。
+	s, e := loadTun0Claims(k.dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, still := s.Chains[v6Tun0GuardChainName]; still {
+		t.Fatalf("already removed guard still claimed: %+v", s.Chains)
+	}
+}
+
+func TestTun0SnapshotDuplicatePriority(t *testing.T) {
+	k := newTun0Fixture(t)
+	if _, e := k.run(true); e != nil {
+		t.Fatal(e)
+	}
+	k.routes = append(k.routes, "8960: from all fwmark 0xc9 lookup 201")
+	p := analyzeMultiInterfacesWithLiveRules(v6CollectProbeInputsFn(k.dir), "wlan2").Tun0Guard
+	verifyTun0Snapshot(k.dir, &p, k.routes)
+	if !p.LoopRiskDetected {
+		t.Fatalf("ambiguous ownership presented as healthy: %v", p)
+	}
+}
+
+func TestTun0FailedInterfaceProbePreservesState(t *testing.T) {
+	k := newTun0Fixture(t)
+	if _, e := k.run(true); e != nil {
+		t.Fatal(e)
+	}
+	k.writes = nil
+	v6CollectProbeInputsFn = func(string) []V6IfaceProbeInput { return nil }
+	if p, e := k.run(false); e == nil || !p.LoopRiskDetected || len(k.writes) > 0 || len(k.chains) != 2 || len(k.routes) != 3 {
+		t.Fatalf("failed observation caused teardown: %v %v %v", k.writes, p, e)
+	}
+}
+
+func TestTun0DuplicateLedgerKeysRejected(t *testing.T) {
+	k := newTun0Fixture(t)
+	if _, e := k.run(true); e != nil {
+		t.Fatal(e)
+	}
+	k.writes = nil
+	ledger := filepath.Join(k.dir, "run", tun0OwnershipName)
+	raw, e := os.ReadFile(ledger)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(ledger, append([]byte("{\"Chains\":{},"), raw[1:]...), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := cleanupTun0(k.dir); e == nil || len(k.writes) != 0 {
+		t.Fatalf("ambiguous ledger trusted: %v %v", k.writes, e)
+	}
+}
+
+func TestTun0APIAndSharedSnapshotAgree(t *testing.T) {
+	k := newTun0Fixture(t)
+	if _, e := k.run(true); e != nil {
+		t.Fatal(e)
+	}
+	server := &server{hncDir: k.dir}
+	// 注入测试拓扑，禁用宿主接口探测。
+	live := v6LiveInterfacesFn
+	v6LiveInterfacesFn = func() ([]net.Interface, error) { return nil, syscall.EPERM }
+	t.Cleanup(func() { v6LiveInterfacesFn = live })
+	probe := func(wantRisk bool) {
+		t.Helper()
+		n := globalV6MultiIface.tun0GuardChecks.Load()
+		rec := httptest.NewRecorder()
+		server.apiV6MultiIface(rec, httptest.NewRequest("GET", "/api/v6/multi_iface", nil))
+		var got struct{ Snapshot V6MultiIfaceSnapshot }
+		if e := json.Unmarshal(rec.Body.Bytes(), &got); e != nil {
+			t.Fatal(e)
+		}
+		globalV6MultiIface.mu.RLock()
+		shared := globalV6MultiIface.lastSnap
+		globalV6MultiIface.mu.RUnlock()
+		if rec.Code != 200 || !got.Snapshot.Tun0Guard.VPNActive || got.Snapshot.Tun0Guard.LoopRiskDetected != wantRisk || shared.Tun0Guard.LoopRiskDetected != wantRisk || globalV6MultiIface.tun0GuardChecks.Load() != n+1 {
+			t.Fatalf("snapshot divergence or duplicate planning. status %d expected risk=%v shared=%v response=%s", rec.Code, wantRisk, shared.Tun0Guard, rec.Body.String())
+		}
+	}
+	probe(false)
+	k.hooks = k.hooks[:1]
+	probe(true)
+	if err := cleanupTun0(k.dir); err != nil {
+		t.Fatal(err)
+	}
+	if globalV6MultiIface.lastSnap.UpdatedAt != 0 {
+		t.Fatal("cached an obsolete snapshot after cleanup")
+	}
+}
+
+func TestTun0LateObservationCannotReplaceNewerState(t *testing.T) {
+	k := newTun0Fixture(t)
+	k.active = true
+	older, _ := analyzeMultiInterfacesWithLiveRulesDetail(v6CollectProbeInputsFn(k.dir), "wlan2")
+	if !older.Tun0Guard.LoopRiskDetected || globalV6MultiIface.lastSnap.UpdatedAt != 0 {
+		t.Fatalf("unverified initial snapshot leaked: %+v", globalV6MultiIface.lastSnap)
+	}
+	if _, e := k.run(true); e != nil {
+		t.Fatal(e)
+	}
+	publishV6Snapshot(older, false)
+	if !globalV6MultiIface.lastSnap.Tun0Guard.VPNActive || globalV6MultiIface.lastSnap.Tun0Guard.LoopRiskDetected {
+		t.Fatalf("outdated request replaced installed guard: %+v", globalV6MultiIface.lastSnap)
+	}
+	if e := cleanupTun0(k.dir); e != nil {
+		t.Fatal(e)
+	}
+	publishV6Snapshot(older, false)
+	if globalV6MultiIface.lastSnap.UpdatedAt != 0 {
+		t.Fatal("outdated request replaced invalidation")
+	}
+}
+
+// 复用策略与硬件分级夹具，故意保留过期 ACTIVE:wlan2。
+// 设备表确认为空时，API 必须返回 []，WebUI 才能移除上一轮的整形目标。
+func TestV6MultiIfaceConfirmedEmptyAndUnknown(t *testing.T) {
+	dir := tierActivityFixture(t)
+	k := newTun0Fixture(t)
+	k.dir = dir
+	srv := &server{hncDir: dir}
+	probes := 0
+	withMockDPTierHooks(t, func(h *dpTierHooks) {
+		h.ifaceIndex = func(name string) (int, error) { return 11, nil }
+		h.probeKernel = func(int) (bool, bool, bool) { probes++; return true, true, true }
+		h.offloadValidUntil = func(string, string) time.Time { return time.Now().Add(offloadSampleTTL) }
+		h.clsactPinnedReady = func(string, string) bool { return true }
+	})
+	defer WaitDataplaneTierRefreshIdle()
+	actual := v6CollectProbeInputsFn
+	for _, tt := range []struct {
+		name   string
+		inputs []V6IfaceProbeInput
+		want   string
+	}{
+		{"empty", []V6IfaceProbeInput{}, "[]"},
+		{"down", []V6IfaceProbeInput{{Name: "wlan2", OperUp: false, IPv4CIDRs: []string{"192.168.43.1/24"}}}, "[]"},
+		{"sta", []V6IfaceProbeInput{{Name: "wlan2", IsDefaultWAN: true, OperUp: true, IPv4CIDRs: []string{"192.168.43.1/24"}}}, "[]"},
+		{"unavailable", nil, "null"},
+	} {
+		v6CollectProbeInputsFn = func(string) []V6IfaceProbeInput { return tt.inputs }
+		rec := httptest.NewRecorder()
+		srv.apiV6MultiIface(rec, httptest.NewRequest("GET", "/api/v6/multi_iface", nil))
+		var view struct{ Snapshot map[string]json.RawMessage }
+		if e := json.Unmarshal(rec.Body.Bytes(), &view); e != nil {
+			t.Fatal(e)
+		}
+		if string(view.Snapshot["shape_targets"]) != tt.want || string(view.Snapshot["managed_downstreams"]) != tt.want || string(view.Snapshot["primary_downstream"]) != "\"\"" {
+			t.Errorf("stale or ambiguous %s response: %s", tt.name, rec.Body.String())
+		}
+		snap, err := srv.ReconcileMultiDownstreamV6()
+		WaitDataplaneTierRefreshIdle()
+		if (err != nil) != (tt.inputs == nil) || snap.PrimaryDownstream != "" || probes != 0 {
+			t.Errorf("stale %s target used by tier probe: %q probes=%d err=%v", tt.name, snap.PrimaryDownstream, probes, err)
+		}
+	}
+	v6CollectProbeInputsFn = actual
+	snap, e := srv.ReconcileMultiDownstreamV6()
+	WaitDataplaneTierRefreshIdle()
+	if e != nil || snap.PrimaryDownstream != "wlan2" || !slices.Equal(snap.ShapeTargets, []string{"wlan2"}) || probes != 1 || CurrentDataplaneTierStatus().ProbeStale {
+		t.Fatalf("confirmed return did not refresh tier: %v %d %v", snap, probes, e)
+	}
+	v6CollectProbeInputsFn = func(string) []V6IfaceProbeInput { return []V6IfaceProbeInput{} }
+	if _, e := srv.ReconcileMultiDownstreamV6(); e != nil {
+		t.Fatal(e)
+	}
+	WaitDataplaneTierRefreshIdle()
+	if st := CurrentDataplaneTierStatus(); !st.ProbeStale || st.OffloadControlled || probes != 1 {
+		t.Fatalf("retained stale tier or reprobed retired target: %+v count=%d", st, probes)
 	}
 }

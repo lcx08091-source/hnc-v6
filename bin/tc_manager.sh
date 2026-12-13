@@ -190,12 +190,9 @@ sqm_mode_raw() {
 sqm_mode() { sqm_mode_raw; }
 
 cap_string_value() {
-    local key=$1
-    [ -f "$CAP_FILE" ] || return 1
-    tr -d '\n' < "$CAP_FILE" 2>/dev/null \
-        | grep -oE '"'"$key"'"[[:space:]]*:[[:space:]]*"[^"]*"' 2>/dev/null \
-        | head -1 \
-        | sed 's/^[^:]*:[[:space:]]*"//; s/"$//'
+    tc_runtime_caps
+    [ "$1" = sqm_recommended_mode ] && [ "$TC_CAP_SQM" != unknown ] || return 1
+    printf '%s\n' "$TC_CAP_SQM"
 }
 
 sqm_cap_bool() { cap_bool_value "$1" 2>/dev/null || echo unknown; }
@@ -486,40 +483,52 @@ leaf_is_lowlat() {
     return 1
 }
 
+if [ -r "${0%/*}/hnc_capability_read.sh" ]; then
+    . "${0%/*}/hnc_capability_read.sh" || exit 1
+elif [ -r "$HNC_DIR/bin/hnc_capability_read.sh" ]; then
+    . "$HNC_DIR/bin/hnc_capability_read.sh" || exit 1
+else
+    log_error "missing hnc_capability_read.sh"
+    case "$1" in cleanup|status) ;; *) exit 1 ;; esac
+fi
+
+# 调用各处理函数的 local iface 是热点口，即使当前叶子在共享 ifb0 上。
+# 一条命令只解析一次同代快照，恢复多个设备时不重复启动 awk 或 sh。
+TC_CAP_GENERATION=
+tc_runtime_caps() {
+    local ap=${iface:-} index= row
+    if tc_valid_iface "$ap" && { read -r index < "${HNC_SYS_NET:-/sys/class/net}/$ap/ifindex"; } 2>/dev/null; then
+        case "$index" in ''|0*|*[!0-9]*) index= ;; esac
+    fi
+    [ "$TC_CAP_GENERATION" != "$ap/$index" ] || return 0
+    TC_CAP_GENERATION="$ap/$index"
+    TC_CAP_HTB=unknown TC_CAP_NETEM=unknown TC_CAP_UP=unknown TC_CAP_UP_MODE=unknown
+    TC_CAP_CAKE=unknown TC_CAP_FQ=unknown TC_CAP_SQM=unknown TC_CAP_COOLING=0
+    [ -n "$index" ] || return 0
+    if [ -f "$UPLINK_MARKER" ] && hnc_cap_read "$ap" "$index" 0 cooling >/dev/null; then TC_CAP_COOLING=1; fi
+    [ -f "$CAP_FILE" ] && row=$(hnc_cap_read "$ap" "$index" 0 tc) || return 0
+    read -r TC_CAP_HTB TC_CAP_NETEM TC_CAP_UP TC_CAP_UP_MODE TC_CAP_CAKE TC_CAP_FQ TC_CAP_SQM <<EOF_CAP
+$row
+EOF_CAP
+}
+
 cap_bool_value() {
-    local key=$1
-    [ -f "$CAP_FILE" ] || return 1
-    if grep -Eq "\"${key}\"[[:space:]]*:[[:space:]]*true" "$CAP_FILE" 2>/dev/null; then
-        echo true
-        return 0
-    fi
-    if grep -Eq "\"${key}\"[[:space:]]*:[[:space:]]*false" "$CAP_FILE" 2>/dev/null; then
-        echo false
-        return 0
-    fi
-    return 1
+    tc_runtime_caps
+    case "$1" in
+        tc_cake_supported) echo "$TC_CAP_CAKE" ;;
+        tc_fq_codel_supported) echo "$TC_CAP_FQ" ;;
+        *) return 1 ;;
+    esac
 }
 
-tc_htb_supported_runtime() {
-    local v
-    v=$(cap_bool_value tc_htb 2>/dev/null || echo unknown)
-    [ "$v" = "false" ] && return 1
-    return 0
-}
-
-tc_netem_supported_runtime() {
-    local v
-    v=$(cap_bool_value tc_netem 2>/dev/null || echo unknown)
-    [ "$v" = "false" ] && return 1
-    return 0
-}
-
+# 无法观测时仍允许真实操作并核验；只有当前代次明确不支持才提前返回。
 tc_limit_supported_runtime() {
-    tc_htb_supported_runtime
+    tc_runtime_caps
+    [ "$TC_CAP_HTB" != false ]
 }
 
 tc_delay_supported_runtime() {
-    tc_htb_supported_runtime && tc_netem_supported_runtime
+    tc_limit_supported_runtime && [ "$TC_CAP_NETEM" != false ]
 }
 
 log_tc_unsupported_once() {
@@ -532,34 +541,15 @@ log_tc_unsupported_once() {
     fi
 }
 
-cap_uplink_value() {
-    [ -f "$CAP_FILE" ] || return 1
-    if grep -q '"uplink_supported"[[:space:]]*:[[:space:]]*true' "$CAP_FILE" 2>/dev/null; then
-        echo true
-        return 0
-    fi
-    if grep -q '"uplink_supported"[[:space:]]*:[[:space:]]*false' "$CAP_FILE" 2>/dev/null; then
-        echo false
-        return 0
-    fi
-    return 1
-}
-
 uplink_supported_runtime() {
-    [ -f "$UPLINK_MARKER" ] && return 1
-    local v
-    v=$(cap_uplink_value 2>/dev/null || echo unknown)
-    [ "$v" = "false" ] && return 1
-    # Unknown keeps legacy best-effort behavior so older installs without capabilities.json still work.
-    return 0
+    tc_runtime_caps
+    [ "$TC_CAP_COOLING" = 0 ] && [ "$TC_CAP_UP" != false ]
 }
 
-# rc18: capability_probe records uplink_mode = ifb_htb | police | unsupported.
-# When IFB/mirred is unavailable but tc supports ingress `police`, we can still
-# rate-limit uplink per client (ingress police by src IP, no IFB needed).
 cap_uplink_mode_value() {
-    [ -f "$CAP_FILE" ] || return 1
-    sed -n 's/.*"uplink_mode"[[:space:]]*:[[:space:]]*"\([a-z_]*\)".*/\1/p' "$CAP_FILE" 2>/dev/null | head -1
+    tc_runtime_caps
+    [ "$TC_CAP_UP_MODE" != unknown ] || return 1
+    printf '%s\n' "$TC_CAP_UP_MODE"
 }
 
 log_uplink_unsupported_once() {

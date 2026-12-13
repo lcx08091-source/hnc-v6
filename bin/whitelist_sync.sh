@@ -11,7 +11,7 @@
 #   1. 先整链清空(whitelist_off);
 #   2. whitelist_mode=false → 到此为止;
 #   3. whitelist_mode=true  → 把 rules.json.devices 里 "whitelist":true 的
-#      每台设备按 MAC(+当前 IP)放行, 最后在链尾追加 DROP。
+#      每台设备按 MAC 放行, 最后在链尾追加 DROP。
 # 链挂在 filter/FORWARD 上, 只拦截经热点转发出去的流量; 设备访问本机
 # (DHCP/DNS/WebUI :8443)走 INPUT, 不受影响, 所以不会把管理端锁在外面。
 #
@@ -27,9 +27,6 @@ if [ -f "$HNC_DIR/bin/hnc_env.sh" ]; then
 elif [ -f "${0%/*}/hnc_env.sh" ]; then
     . "${0%/*}/hnc_env.sh"
 fi
-RULES="$HNC_DIR/data/rules.json"
-DEVICES_FLAT="$HNC_DIR/run/devices.flat"
-DEVICES="$HNC_DIR/data/devices.json"
 IPTM="$HNC_DIR/bin/iptables_manager.sh"
 [ -f "$IPTM" ] || IPTM="${0%/*}/iptables_manager.sh"
 LOG="$HNC_DIR/logs/service.log"
@@ -47,7 +44,19 @@ ipt() {
 }
 
 . "$HNC_DIR/bin/hnc_filter_verify.sh" || exit 14
-mode=$(hncf_enabled whitelist_mode) || { echo 'WHITELIST=invalid_config'; exit 14; }
+if [ "$DRY" != 1 ]; then
+    hncf_lock whitelist_sync || { echo "WHITELIST=busy"; exit 12; }
+fi
+# 同一份已验证的规则快照决定模式和名单。任何解析失败或无有效授权的
+# 开启请求都不得先清空正在使用的链，也不能挂只有 DROP 的空白名单。
+wl_plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" - --whitelist) || { echo 'WHITELIST=invalid_config'; exit 14; }
+set -- $wl_plan
+case "$1" in
+    false) ;;
+    true) [ "$#" -gt 1 ] || { echo 'WHITELIST=empty'; exit 14; } ;;
+    *) echo 'WHITELIST=invalid_config'; exit 14 ;;
+esac
+mode=$1; shift; macs="$*"
 IPT=${HNC_IPT:-"iptables -w 2"}
 IP6T=${HNC_IP6T:-"ip6tables -w 2"}
 if command -v hnc_ipt_wait_args >/dev/null 2>&1 && [ "$DRY" != 1 ]; then
@@ -55,6 +64,20 @@ if command -v hnc_ipt_wait_args >/dev/null 2>&1 && [ "$DRY" != 1 ]; then
     [ -n "${HNC_IP6T:-}" ] || IP6T="ip6tables $(hnc_ipt_wait_args ip6tables)"
 fi
 
+# HNC 初始化负责创建空链。只接管兼容旧版的 MAC 项、回程放行和拒绝规则。
+# 不能因为目标名吻合就把其他模块附加的条件跳转或内容一起清除。
+wl_owned() {
+    printf '%s\n' "$1" | awk '
+        $1=="-A" && $NF=="HNC_WHITELIST" && $(NF-1)~/^-[jg]$/ {
+            if(NF!=4 || $2!="FORWARD" || $3!="-j")exit 1
+        }
+        $1=="-A" && $2=="HNC_WHITELIST" {
+            if($0~/^-A HNC_WHITELIST ([-]s [0-9.]+(\/32)? )?-m mac --mac-source [0-9A-Fa-f:]+ -j (ACCEPT|RETURN)$/)next
+            if($0~/^-A HNC_WHITELIST (! -i [a-zA-Z0-9_.-]+ )?-m conntrack --ctstate (ESTABLISHED,RELATED|RELATED,ESTABLISHED) -j RETURN$/)next
+            if($0~/^-A HNC_WHITELIST (-i [a-zA-Z0-9_.-]+ )?(-j DROP|-p tcp -j REJECT --reject-with tcp-reset)$/)next
+            exit 1
+        }'
+}
 wl_matches() {
     printf '%s\n' "$1" | awk -v iface="$wl_iface" -v mode="$mode" -v allowed="$macs" '
         BEGIN {n=split(allowed,a);for(i=1;i<=n;i++)want[a[i]]=1}
@@ -87,9 +110,11 @@ wl_both() {
     wl_matches "$HNCF4" && { [ "$v6" != 1 ] || wl_matches "$HNCF6"; }
 }
 
-wl_iface="" macs="" v6=0 HNCF_PARTIAL=0
+wl_iface="" v6=0 HNCF_PARTIAL=0
 if [ "$DRY" != 1 ]; then
     hncf_tables || { echo 'WHITELIST=unreadable'; exit 14; }
+    wl_owned "$HNCF4" && { [ "$v6" != 1 ] || wl_owned "$HNCF6"; } ||
+        { echo 'WHITELIST=conflict'; exit 13; }
 fi
 if [ "$mode" != true ]; then
     if [ "$DRY" = 1 ] || ! wl_both; then
@@ -99,20 +124,6 @@ if [ "$mode" != true ]; then
     echo "WHITELIST=off"
     exit 0
 fi
-
-# 只取 devices 对象里 "whitelist":true 的条目。块内不含嵌套对象(与
-# cleanup_offline_devices.sh 的 device_has_rule 同一约定)。
-# rules.json / devices.json 可能是多行格式化的, grep 按行匹配会漏掉跨行的块 ——
-# 先压成一行再匹配。优先读 run/devices.flat, 缺失或未命中时回退 data/devices.json。
-FLAT_RULES=$(sh "$HNC_DIR/bin/hnc_json" get-top "$RULES" devices 2>/dev/null) || {
-    [ "$?" = 3 ] || exit 14
-    FLAT_RULES="{}"
-}
-FLAT_RULES=$(printf '%s' "$FLAT_RULES" | tr -d '\r\n')
-FLAT_DEVS=""
-[ -f "$DEVICES" ] && FLAT_DEVS=$(tr -d '\r\n' < "$DEVICES" 2>/dev/null)
-macs=$(printf '%s' "$FLAT_RULES" | grep -oE '"[0-9a-fA-F:]{17}"[[:space:]]*:[[:space:]]*\{[^}]*"whitelist"[[:space:]]*:[[:space:]]*true[^}]*\}' 2>/dev/null \
-       | grep -oE '^"[0-9a-fA-F:]{17}"' | tr -d '"' | tr 'A-F' 'a-f' | sort -u)
 
 # C038: 解析当前热点接口透传给 whitelist_on(在 iptables_manager.sh 中执行 ! -i $iface 回包放行、
 # -i $iface TCP RST/DROP 切断存量长连接及 filter/FORWARD 链序锚点挂载)
@@ -126,7 +137,7 @@ elif [ -z "$wl_iface" ]; then
         [ -n "$wl_iface" ] && break
     done
 fi
-case "$wl_iface" in *[!A-Za-z0-9_.-]*) wl_iface="" ;; esac
+case "$wl_iface" in [-.]*|lo|ifb0|*[!A-Za-z0-9_.-]*|????????????????*) wl_iface="" ;; esac
 if [ -z "$wl_iface" ]; then
     # 没有热点口时不得对全部 FORWARD 流量追加全局 DROP。
     echo "WHITELIST=pending"
@@ -140,28 +151,8 @@ fi
 ipt whitelist_off || exit $?
 count=0 failed=0
 for mac in $macs; do
-    # MAC 已由正则约束为 17 位 hex+冒号; IP 只接受点分十进制, 否则只按 MAC 放行
-    ip=""
-    if [ -s "$DEVICES_FLAT" ]; then
-        ip=$(awk -v target="$mac" '
-            BEGIN { FS="[ \t|]+" }
-            /^#/ || NF < 2 { next }
-            {
-                m = ""; a = ""
-                for (i = 1; i <= NF; i++) {
-                    t = tolower($i)
-                    if (m == "" && t ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) m = t
-                    else if (a == "" && $i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) a = $i
-                }
-                if (m == target && a != "") { print a; exit }
-            }
-        ' "$DEVICES_FLAT" 2>/dev/null)
-    fi
-    if [ -z "$ip" ] && [ -n "$FLAT_DEVS" ]; then
-        blk=$(printf '%s' "$FLAT_DEVS" | grep -oiE "\"$mac\"[[:space:]]*:[[:space:]]*\\{[^}]*\\}" 2>/dev/null | head -1)
-        ip=$(printf '%s' "$blk" | grep -oE '"ip"[[:space:]]*:[[:space:]]*"[0-9.]+"' | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+')
-    fi
-    ipt whitelist_add "$ip" "$mac" || failed=1
+    # 现有 MAC 规则已覆盖该设备的所有地址，额外按旧 IPv4 配对不会增加覆盖。
+    ipt whitelist_add "" "$mac" || failed=1
     count=$((count + 1))
 done
 

@@ -154,7 +154,7 @@ func linkWatchIdle(s activity.Snapshot, statePath string) bool {
 	if !s.HotspotOff() || s.Level != activity.LevelHotspotOff {
 		return false
 	}
-	b, err := os.ReadFile(statePath)
+	b, err := readWDFile(statePath, 128)
 	return err == nil && strings.TrimSpace(string(b)) == "PENDING"
 }
 

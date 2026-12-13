@@ -741,8 +741,11 @@ func (c *limitCtl) Loop(stop <-chan struct{}) {
 	}
 	// 复用策略时钟，补挂不依赖 WebUI 请求，不另起后台协程或高频轮询。
 	var pending pendingLimitQueue
+	var vpn tun0CleanupQueue
+	defer vpn.finish()
 	c.tick(time.Now())
 	c.syncPendingLimits(stop, &pending, time.Now())
+	vpn.poll(c.hncDir, stop, time.Now())
 	for {
 		now := time.Now()
 		next := now.Truncate(time.Minute).Add(time.Minute + time.Second)
@@ -767,6 +770,7 @@ func (c *limitCtl) Loop(stop <-chan struct{}) {
 		}
 		c.tick(time.Now())
 		c.syncPendingLimits(stop, &pending, time.Now())
+		vpn.poll(c.hncDir, stop, time.Now())
 		powerRecord("limit_policy", time.Minute, "执法: 每分钟对齐, 不随状态变化", time.Now())
 	}
 }

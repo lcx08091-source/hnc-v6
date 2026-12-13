@@ -53,7 +53,8 @@ func TestUplinkUnsupportedSkipsRepairWhileProbePending(t *testing.T) {
 	clk := &fakeClock{now: time.Unix(1800000000, 0)}
 	rec := newActionRec()
 	withFakeEnv(t, clk, rec)
-	if err := os.WriteFile(natRunDir+"/capabilities.json", []byte("{\"uplink_supported\":false}"), 0600); err != nil {
+	rec.rc["capability_probe"] = 75
+	if err := os.WriteFile(natRunDir+"/capabilities.json", []byte(capFixture("wlan0", 5, clk.now, true, false)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	driveHour(newLoopState(), clk, func(int) wdState { return wdState{kind: stateActive, iface: "wlan0"} }, time.Minute)
@@ -89,7 +90,7 @@ func TestWatchdogPendingCleanupSurvivesRestart(t *testing.T) {
 	rec.rc["retire_iface"] = 0
 	clk.now = clk.now.Add(time.Minute)
 	handlePending(restarted)
-	if saved.iface != "ap0" || rec.counts["full_init"] != 1 || rec.counts["retire_iface"] != 3 {
+	if saved := readState(); saved.kind != stateActive || saved.iface != "ap0" || rec.counts["full_init"] != 1 || rec.counts["retire_iface"] != 3 {
 		t.Fatalf("resume: %v state=%+v", rec.counts, saved)
 	}
 	if _, err := os.Stat(natRunDir + "/tc_cleanup_pending"); !os.IsNotExist(err) {
@@ -139,17 +140,9 @@ func TestWatchdogPartialInitKeepsPhysicalState(t *testing.T) {
 	clk := &fakeClock{now: time.Unix(1800000000, 0)}
 	rec := newActionRec()
 	withFakeEnv(t, clk, rec)
-	var saved wdState
-	old := writeStateFn
-	writeStateFn = func(s wdState) { saved = s }
-	t.Cleanup(func() { writeStateFn = old })
-	runActionFn = func(name string, args ...string) actionResult {
-		if name == "full_init" {
-			return actionResult{exitCode: 8, stdout: "ACTIVE:wlan0"}
-		}
-		return rec.call(name, args...)
-	}
+	rec.rc["full_init"] = 8
 	handlePending(&restoreThrottle{})
+	saved := readState()
 	if saved.kind != stateActive || saved.iface != "wlan0" {
 		t.Fatalf("partial TC activation lost physical state %+v", saved)
 	}

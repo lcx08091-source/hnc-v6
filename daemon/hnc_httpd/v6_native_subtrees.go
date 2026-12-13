@@ -1474,8 +1474,14 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 	// 包括锁冲突与输入缺失的早退也必须替换上一次「成功」摘要。
 	defer func() {
 		rep.Complete = retErr == nil
-		if retErr != nil && len(rep.Warnings) == 0 {
-			rep.Warnings = append(rep.Warnings, retErr.Error())
+		if retErr != nil {
+			// VPN 警告可能已经存在，仍要保留其后发生的独立错误。
+			reported := strings.Join(rep.Warnings, "\n")
+			for _, line := range strings.Split(retErr.Error(), "\n") {
+				if line != "" && !strings.Contains(reported, line) {
+					rep.Warnings = append(rep.Warnings, line)
+				}
+			}
 		}
 		rep.DurationMs = math.Round(float64(time.Since(t0).Microseconds())/10.0) / 100.0
 		globalV6Subtrees.mu.Lock()
@@ -1504,19 +1510,6 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 		}
 	}()
 
-	// 1. 多口发现与 1:fffe 直通类就绪
-	miSnap, miErr := v6ReconcileRestoreFn(s)
-	if miErr != nil {
-		return rep, errors.Join(miErr, markLimitRepair(s.hncDir))
-	}
-	var downIfindexes []int
-	for _, ds := range miSnap.ManagedDownstreams {
-		if ds.ShapeEnabled && ds.Ifindex > 0 {
-			rep.DownstreamIfaces = append(rep.DownstreamIfaces, ds.Name)
-			downIfindexes = append(downIfindexes, ds.Ifindex)
-		}
-	}
-	ifbIdx, _ := v6ResolveIfaceIndexFn("ifb0")
 	// 只统计各接口均已核验的设备。全局错误使整轮结果不可核实，单设备错误只影响该设备。
 	var deviceErr error
 	failed := make(map[string]bool)
@@ -1533,12 +1526,7 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 			deviceErr = err
 		}
 	}
-	if ifbIdx > 0 && !limitRootLive(s.hncDir, "ifb0", ifbIdx) {
-		deviceFailure("", errors.New("ifb0 非 HNC 所有，停止写入"))
-		ifbIdx = 0
-	}
-
-	// 2. 读取 rules.json 与在线 IP 表, 并对仅配置单应用限速(尚无 mark_id)的设备预分配持久 mark_id(limit_enabled=false)
+	// 1. 先校验配置、地址与设备策略。接口协调可能实际写入 LAN/VPN 规则。
 	root, appFile, appMACs, err := readRestoreInputs(s.hncDir)
 	if err != nil {
 		return rep, errors.Join(err, markLimitRepair(s.hncDir))
@@ -1634,6 +1622,33 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 	if deviceErr != nil {
 		return rep, errors.Join(deviceErr, markLimitRepair(s.hncDir))
 	}
+	// 2. 独立的 VPN 失败不应阻断限速恢复，但整轮仍须报告部分失败。
+	miSnap, miErr := v6ReconcileRestoreFn(s)
+	if miErr != nil {
+		if !errors.Is(miErr, errTun0Partial) {
+			return rep, errors.Join(miErr, markLimitRepair(s.hncDir))
+		}
+		rep.Warnings = append(rep.Warnings, miErr.Error())
+		defer func() { retErr = errors.Join(retErr, miErr) }()
+	}
+	var downIfindexes []int
+	seenTargets := make(map[int]bool)
+	for _, ds := range miSnap.ManagedDownstreams {
+		if !ds.ShapeEnabled {
+			continue
+		}
+		if !isValidHotspotIfaceName(ds.Name) || ds.Ifindex <= 0 || seenTargets[ds.Ifindex] || !limitRootLive(s.hncDir, ds.Name, ds.Ifindex) {
+			return rep, errors.Join(fmt.Errorf("恢复前无法核验接口或 HNC 队列归属: %s (%d)", ds.Name, ds.Ifindex), markLimitRepair(s.hncDir))
+		}
+		seenTargets[ds.Ifindex] = true
+		rep.DownstreamIfaces = append(rep.DownstreamIfaces, ds.Name)
+		downIfindexes = append(downIfindexes, ds.Ifindex)
+	}
+	ifbIdx, _ := v6ResolveIfaceIndexFn("ifb0")
+	if ifbIdx > 0 && !limitRootLive(s.hncDir, "ifb0", ifbIdx) {
+		return rep, errors.Join(errors.New("ifb0 非 HNC 所有，停止写入"), markLimitRepair(s.hncDir))
+	}
+
 	byDevAsg := make(map[int][]V6AppLimitSlotAssignment)
 	var families []fwRestoreFamily
 	type pendingUplinkPoliceFallback struct {
@@ -1982,7 +1997,11 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 		primaryIface = rep.DownstreamIfaces[0]
 	}
 	// HNC-07: 统一恢复收尾 —— 重放动态带宽仲裁结果 + 按依赖重放 Express + 读回核验, 传播每一步错误。
-	fin := finishRestoreNow(s, primaryIface, 0, false)
+	var primaryIdx int
+	if len(downIfindexes) > 0 {
+		primaryIdx = downIfindexes[0]
+	}
+	fin := finishRestoreNow(s, primaryIface, primaryIdx, false)
 	if !fin.OK {
 		deviceFailure("", errors.New("restore finalize: "+fin.Detail))
 	}

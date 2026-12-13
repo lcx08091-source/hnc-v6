@@ -38,7 +38,6 @@ const (
 
 	// tun0 共存策略路由防环路优先级: 位于 Android VPN uidrange 规则(通常 pref 9000..13000)之前、local 规则之后
 	v6Tun0BypassRulePrefBase int = 8960
-	v6Tun0SafeClampMSS       int = 1360
 )
 
 // DownstreamRole 标识下游接口类型。
@@ -93,6 +92,7 @@ type V6Tun0GuardPlan struct {
 
 // V6MultiIfaceSnapshot 汇总多下游并管 + tun0 防环路 + 1:fffe 局域网直通状态。
 type V6MultiIfaceSnapshot struct {
+	probeSeq           uint64                // 仅供本进程防止旧读请求覆盖更新后的状态。
 	UpdatedAt          int64                 `json:"updated_at"`
 	PrimaryDownstream  string                `json:"primary_downstream"`
 	ManagedDownstreams []V6ManagedDownstream `json:"managed_downstreams"`
@@ -395,6 +395,9 @@ func CollectLiveIfaceProbeInputs(hncDir string) []V6IfaceProbeInput {
 		}
 	}
 
+	if v6LiveInterfacesFn == nil {
+		return nil
+	}
 	ifs, err := v6LiveInterfacesFn()
 	if err != nil {
 		return nil
@@ -484,13 +487,30 @@ func CollectLiveIfaceProbeInputs(hncDir string) []V6IfaceProbeInput {
 	return out
 }
 
-// AnalyzeMultiInterfaces 纯函数分析接口拓扑:
+// 只发布完整结果。写操作完成后使早先仍在读取路由或钩子的查询失效。
+func publishV6Snapshot(snap V6MultiIfaceSnapshot, changed bool) {
+	engine := globalV6MultiIface
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	if changed {
+		snap.probeSeq = engine.probeRuns.Load() + 1
+	}
+	if snap.probeSeq >= engine.lastSnap.probeSeq {
+		engine.lastSnap = snap
+	}
+}
+
+// AnalyzeMultiInterfaces 分析接口拓扑:
 //  1. 自动发现 Wi-Fi 7 MLO / 双频并发热点 (wlan1+wlan2+ap0+ap_br_*) 与 USB/蓝牙共享 (rndis0/ncm0/usb0/bt-pan);
 //  2. 自动识别桥接从属关系(若 wlan1+wlan2 挂在 ap_br_wlan 下, 仅对主桥整形防止双重限速; 若各自独立持私网段则双口并管整形);
 //  3. 生成本机 tun0/wg0 VPN 共存策略路由防环路方案。
 func AnalyzeMultiInterfaces(inputs []V6IfaceProbeInput, preferredPrimary string, existingIPRules []string) V6MultiIfaceSnapshot {
-	globalV6MultiIface.probeRuns.Add(1)
+	snap := analyzeMultiInputs(globalV6MultiIface.probeRuns.Add(1), inputs, preferredPrimary, existingIPRules, existingIPRules != nil, "")
+	publishV6Snapshot(snap, false)
+	return snap
+}
 
+func analyzeMultiInputs(seq uint64, inputs []V6IfaceProbeInput, preferredPrimary string, existingIPRules []string, known bool, reason string) V6MultiIfaceSnapshot {
 	bridgeMembers := make(map[string][]string)
 	for _, in := range inputs {
 		if in.MasterBridge != "" && in.OperUp {
@@ -636,6 +656,13 @@ func AnalyzeMultiInterfaces(inputs []V6IfaceProbeInput, preferredPrimary string,
 	})
 
 	var shapeTargets []string
+	// 已观察到的空列表必须能清除客户端旧接口。只有接口枚举失败才返回 null。
+	if inputs != nil {
+		shapeTargets = []string{}
+		if managed == nil {
+			managed = []V6ManagedDownstream{}
+		}
+	}
 	var allSubnets []string
 	seenSubAll := map[string]bool{}
 	for _, m := range managed {
@@ -655,13 +682,15 @@ func AnalyzeMultiInterfaces(inputs []V6IfaceProbeInput, preferredPrimary string,
 	primary := ""
 	if len(shapeTargets) > 0 {
 		primary = shapeTargets[0]
-	} else if preferredPrimary != "" {
-		primary = preferredPrimary
 	}
 
-	tunPlan := BuildTun0AntiLoopPlan(vpnIfaces, physUpstreams, minVPNMTU, managed, allSubnets, existingIPRules)
-
-	snap := V6MultiIfaceSnapshot{
+	tunPlan := buildTun0AntiLoopPlanDetail(vpnIfaces, physUpstreams, minVPNMTU, managed, allSubnets, existingIPRules, known, reason)
+	if inputs == nil {
+		tunPlan.LoopRiskDetected = true
+		tunPlan.LoopRiskReasons = append(tunPlan.LoopRiskReasons, "接口列表不可用，已保留原有规则")
+	}
+	return V6MultiIfaceSnapshot{
+		probeSeq:           seq,
 		UpdatedAt:          time.Now().Unix(),
 		PrimaryDownstream:  primary,
 		ManagedDownstreams: managed,
@@ -672,11 +701,6 @@ func AnalyzeMultiInterfaces(inputs []V6IfaceProbeInput, preferredPrimary string,
 		LANFastlaneGbps:    2.5,
 		Tun0Guard:          tunPlan,
 	}
-
-	globalV6MultiIface.mu.Lock()
-	globalV6MultiIface.lastSnap = snap
-	globalV6MultiIface.mu.Unlock()
-	return snap
 }
 
 // BuildTun0AntiLoopPlan 构建本机 tun0 VPN 与多下游热点共存的策略路由防环路方案。
@@ -748,13 +772,8 @@ func buildTun0AntiLoopPlanDetail(
 		}
 	}
 
-	clampMSS := v6Tun0SafeClampMSS
-	if minVPNMTU >= 1280 && minVPNMTU-40 < clampMSS {
-		clampMSS = minVPNMTU - 40
-	}
 	if minVPNMTU > 0 && minVPNMTU < 1500 {
-		plan.LoopRiskReasons = append(plan.LoopRiskReasons,
-			fmt.Sprintf("检测到 VPN 虚拟口 MTU=%d (<1500)，已生成双向 TCPMSS clamp-mss-to-pmtu (安全上限 %d) 防大包黑洞", minVPNMTU, clampMSS))
+		plan.LoopRiskReasons = append(plan.LoopRiskReasons, fmt.Sprintf("VPN 接口 MTU=%d，双向 TCPMSS 由内核根据路径 MTU 调整", minVPNMTU))
 	}
 
 	for _, ds := range downstreams {
@@ -816,6 +835,7 @@ func analyzeMultiInterfacesWithLiveRules(inputs []V6IfaceProbeInput, preferredPr
 }
 
 func analyzeMultiInterfacesWithLiveRulesDetail(inputs []V6IfaceProbeInput, preferredPrimary string) (V6MultiIfaceSnapshot, []string) {
+	seq := globalV6MultiIface.probeRuns.Add(1)
 	var (
 		rules       []string
 		rulesKnown  bool
@@ -826,21 +846,7 @@ func analyzeMultiInterfacesWithLiveRulesDetail(inputs []V6IfaceProbeInput, prefe
 	} else {
 		rulesReason = "ip_rule_reader_disabled"
 	}
-	snap := AnalyzeMultiInterfaces(inputs, preferredPrimary, rules)
-	snap.Tun0Guard = buildTun0AntiLoopPlanDetail(
-		snap.Tun0Guard.VPNIfaces,
-		snap.Tun0Guard.PhysicalUpstreams,
-		snap.Tun0Guard.MinVPNMTU,
-		snap.ManagedDownstreams,
-		snap.Tun0Guard.ProtectedSubnets,
-		rules,
-		rulesKnown,
-		rulesReason,
-	)
-	globalV6MultiIface.mu.Lock()
-	globalV6MultiIface.lastSnap = snap
-	globalV6MultiIface.mu.Unlock()
-	return snap, rules
+	return analyzeMultiInputs(seq, inputs, preferredPrimary, rules, rulesKnown, rulesReason), rules
 }
 
 // ── 1:fffe 局域网互传 2.5Gbps 免限速直通类 Netlink 报文编码器 ──────────────
@@ -1071,19 +1077,31 @@ func (s *server) reconcileMultiDownstreamV6(locked bool) (V6MultiIfaceSnapshot, 
 	}
 	inputs := v6CollectProbeInputsFn(hncDir)
 	snap, liveRules := analyzeMultiInterfacesWithLiveRulesDetail(inputs, preferred)
+	changed := false
+	defer func() { publishV6Snapshot(snap, changed) }()
+	// 传空接口给能力探测会回退到上次 ACTIVE，可能已经变为 STA。
+	if snap.PrimaryDownstream == "" {
+		clearDataplaneTierCache(hncDir)
+	}
+	// 采集失败返回 nil，成功读取且没有下游接口返回非 nil 空切片。
+	if inputs == nil {
+		return snap, errors.New("multi-iface: interface probe unavailable")
+	}
 	if !native && !v6Tun0ForceDataplane {
+		verifyTun0Snapshot(hncDir, &snap.Tun0Guard, liveRules)
 		return snap, nil
 	}
+	changed = true
 	if tun0Pending(hncDir) {
 		if err := finishTun0CleanupLocked(hncDir); err != nil {
+			snap.Tun0Guard.LoopRiskDetected = true
+			snap.Tun0Guard.LoopRiskReasons = append(snap.Tun0Guard.LoopRiskReasons, "VPN 规则清理尚未完成")
 			return snap, err
 		}
-		if cleanupRulesSuppressed(hncDir) {
-			return snap, nil
-		}
+		// 此入口由用户显式全量重放或恢复备份触发。自动恢复冷却由自动调用方检查。
 		snap, liveRules = analyzeMultiInterfacesWithLiveRulesDetail(inputs, preferred)
 	}
-	if native {
+	if native && snap.PrimaryDownstream != "" {
 		RefreshDataplaneTierIfNeeded(hncDir, snap.PrimaryDownstream)
 	}
 	if s != nil {
@@ -1100,9 +1118,6 @@ func (s *server) reconcileMultiDownstreamV6(locked bool) (V6MultiIfaceSnapshot, 
 	if tunErr != nil {
 		errs = append(errs, "tun0_guard: "+tunErr.Error())
 	}
-	globalV6MultiIface.mu.Lock()
-	globalV6MultiIface.lastSnap = snap
-	globalV6MultiIface.mu.Unlock()
 
 	var allSubnets []string
 	for _, ds := range snap.ManagedDownstreams {
@@ -1153,8 +1168,9 @@ func (s *server) apiV6MultiIface(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	preferred := s.currentHotspotIface()
-	snap := analyzeMultiInterfacesWithLiveRules(CollectLiveIfaceProbeInputs(s.hncDir), preferred)
-	verifyTun0Snapshot(s.hncDir, &snap.Tun0Guard)
+	snap, lines := analyzeMultiInterfacesWithLiveRulesDetail(v6CollectProbeInputsFn(s.hncDir), preferred)
+	verifyTun0Snapshot(s.hncDir, &snap.Tun0Guard, lines)
+	publishV6Snapshot(snap, false)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"snapshot": snap,

@@ -184,6 +184,7 @@ func (s *tun0Claims) migrateLegacy(dir string, snap V6MultiIfaceSnapshot, v tun0
 // 发现同名链被外部更改时停止，不依靠旧缓存判定“已装好”。
 func (s *tun0Claims) inspectGuards(v tun0Table) error {
 	changed := false
+	var result error
 	for _, h := range tun0Hooks {
 		c := v[h.name]
 		claim, owned := s.Chains[h.name]
@@ -196,17 +197,19 @@ func (s *tun0Claims) inspectGuards(v tun0Table) error {
 		}
 		got := tun0Digest(c.rules)
 		if !owned || c.legacyPre || c.linked && !claim.Linked || (got != claim.Digest && got != claim.Next) {
-			return fmt.Errorf("tun0: unverified %s or hook; preserved", h.name)
+			result = errors.Join(result, fmt.Errorf("tun0: unverified %s or hook; preserved", h.name))
+			continue
 		}
 		if claim.Digest != got || claim.Next != "" || claim.Linked != c.linked {
 			s.Chains[h.name] = tun0ChainClaim{Digest: got, Linked: c.linked}
 			changed = true
 		}
 	}
+	// 另一条链出现冲突时，也必须及时注销已确认消失的链，防止误认之后的同名空链。
 	if changed {
-		return s.save()
+		result = errors.Join(result, s.save())
 	}
-	return nil
+	return result
 }
 
 func (s *tun0Claims) dropGuard(name, parent string, c *tun0Chain) error {
@@ -263,8 +266,8 @@ func (s *tun0Claims) dropGuard(name, parent string, c *tun0Chain) error {
 	if after[name].exists {
 		return fmt.Errorf("tun0: %s still exists", name)
 	}
-	delete(s.Chains, name)
-	return s.save()
+	// 刚删除第一条链时，另一条链可能已被外部模块接管。
+	return s.inspectGuards(after)
 }
 
 func tun0Desired(plan V6Tun0GuardPlan) (map[string][]string, []string, error) {
@@ -286,8 +289,8 @@ func tun0Desired(plan V6Tun0GuardPlan) (map[string][]string, []string, error) {
 }
 
 // 查询仅观察，不修复、不写入台账。即使直连已存在，也要核对双向 MSS 与网关入口。
-func verifyTun0Snapshot(dir string, p *V6Tun0GuardPlan) {
-	if tun0Pending(dir) {
+func verifyTun0Snapshot(dir string, p *V6Tun0GuardPlan, lines []string) {
+	if tun0Pending(dir) || (!p.VPNActive || len(p.ProtectedSubnets) == 0) && tun0Record(dir, tun0OwnershipName) {
 		p.LoopRiskDetected = true
 		p.LoopRiskReasons = append(p.LoopRiskReasons, "VPN 规则清理尚未完成")
 		return
@@ -295,14 +298,17 @@ func verifyTun0Snapshot(dir string, p *V6Tun0GuardPlan) {
 	if !p.VPNActive || p.LoopRiskDetected || len(p.MangleGuardRules) == 0 {
 		return
 	}
-	desired, _, e := tun0Desired(*p)
-	if e == nil {
-		if s, err := loadTun0Claims(dir); err == nil && s.verifyGuards(desired) == nil {
-			return
-		}
+	s, err := loadTun0Claims(dir)
+	if err != nil || !s.routesCurrent(lines, p.ProtectedSubnets) {
+		p.LoopRiskDetected = true
+		p.LoopRiskReasons = append(p.LoopRiskReasons, "VPN 直连路由的归属或优先级存在冲突")
+		return
 	}
-	p.LoopRiskDetected = true
-	p.LoopRiskReasons = append(p.LoopRiskReasons, "VPN 的 TCPMSS 或网关规则未能核验")
+	desired, _, e := tun0Desired(*p)
+	if e != nil || s.verifyGuards(desired) != nil {
+		p.LoopRiskDetected = true
+		p.LoopRiskReasons = append(p.LoopRiskReasons, "VPN 的 TCPMSS 或网关规则未能核验")
+	}
 }
 
 func (s *tun0Claims) verifyGuards(desired map[string][]string) error {
