@@ -60,7 +60,7 @@ func TestLimitSlotConcurrentCommit(t *testing.T) {
 			cmd.Stderr = &report
 			// Shell 已按旧快照选择 5；Go 先持有写锁并提交同槽。
 			err := rulesStore.Mutate(dir, func(root map[string]any) error {
-				id, e := allocMarkIDFromRootLocked(root, slotMAC1)
+				id, e := allocMarkIDFromRootLocked(dir, root, slotMAC1)
 				if e != nil || id != 5 {
 					return fmt.Errorf("alloc %d: %v", id, e)
 				}

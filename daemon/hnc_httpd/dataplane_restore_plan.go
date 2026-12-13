@@ -136,7 +136,7 @@ func readRestoreInputs(dir string) (map[string]any, AppLimitFile, map[string]boo
 				return e
 			}
 			for _, mac := range names {
-				if _, e := allocMarkIDFromRootLocked(r, mac); e != nil {
+				if _, e := allocMarkIDFromRootLocked(dir, r, mac); e != nil {
 					return e
 				}
 			}

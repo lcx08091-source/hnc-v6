@@ -2514,6 +2514,10 @@ func markAppLimitsDirtyIfNeeded(hncDir string) error {
 }
 
 func syncNativeDataplaneSideEffects(hncDir, mac string) {
+	queueNativeSideEffects(hncDir, mac, true)
+}
+
+func queueNativeSideEffects(hncDir, mac string, notifyApps bool) {
 	hncDir = strings.TrimSpace(hncDir)
 	mac = strings.ToLower(strings.TrimSpace(mac))
 	if hncDir == "" {
@@ -2523,7 +2527,7 @@ func syncNativeDataplaneSideEffects(hncDir, mac string) {
 	// 队列满 / 熔断时立即降级为就地执行, 副作用幂等(脏标记 + 同步), 滞后执行不会覆盖更新的规则。
 	run := func() error {
 		finish := laneSideEffects.begin()
-		err := syncNativeDataplaneSideEffectsNow(hncDir, mac)
+		err := syncNativeDataplaneSideEffectsNow(hncDir, mac, notifyApps)
 		finish(err)
 		return err
 	}
@@ -2541,7 +2545,7 @@ func syncNativeDataplaneSideEffects(hncDir, mac string) {
 	run()
 }
 
-func syncNativeDataplaneSideEffectsNow(hncDir, mac string) error {
+func syncNativeDataplaneSideEffectsNow(hncDir, mac string, notifyApps bool) error {
 	var errs []error
 	hncDir = strings.TrimSpace(hncDir)
 	mac = strings.ToLower(strings.TrimSpace(mac))
@@ -2564,7 +2568,9 @@ func syncNativeDataplaneSideEffectsNow(hncDir, mac string) error {
 			}
 		}
 	}
-	errs = append(errs, markAppLimitsDirtyIfNeeded(hncDir))
+	if notifyApps {
+		errs = append(errs, markAppLimitsDirtyIfNeeded(hncDir))
+	}
 	return errors.Join(errs...)
 }
 

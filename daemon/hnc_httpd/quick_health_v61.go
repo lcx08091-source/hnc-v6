@@ -597,8 +597,19 @@ func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now
 
 	var tcRepairFails int64
 	qosFallback := false
-	restorePending := false
+	restorePending, appPending := false, false
 	if hncDir != "" {
+		// Go 看门狗和兼容脚本分别用 .applying 和 .processing 认领。
+		for _, name := range []string{"app_limit.dirty", "app_limit.dirty.applying", "app_limit.dirty.processing"} {
+			info, err := os.Lstat(filepath.Join(hncDir, "run", name))
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil || !info.Mode().IsRegular() {
+				appsReady = false
+			}
+			appPending = true
+		}
 		if b, err := os.ReadFile(filepath.Join(hncDir, "run", "tc_repair_fail_count")); err == nil {
 			if n, nerr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); nerr == nil && n > 0 {
 				tcRepairFails = n
@@ -639,6 +650,7 @@ func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now
 		"controlled_devices":    controlledDevices,
 		"blacklisted_count":     blacklistedCount,
 		"app_limits_count":      appLimitsCount,
+		"app_limits_pending":    appPending,
 		"global_shaper":         globalShaper,
 		"total_policies":        totalPolicies,
 		"clsact_mode":           clsactMode,
@@ -703,6 +715,12 @@ func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now
 		item.FixLabel = "一键校准规则"
 		item.FixAction = "dataplane_verify_run"
 		item.FixParams = map[string]string{"resync": "1"}
+	case hotspotActive && appPending:
+		item.Status = qhStatusWarn
+		item.ReasonCode = "app_limits_pending"
+		item.Badge = "应用队列待同步"
+		item.Verdict = "应用限速或应用优先级正在等待同步。"
+		item.Detail = "设备限速与应用子队列分别核验，稍后刷新查看结果。"
 	case hotspotActive && !offloadGuardPresent:
 		item.Status = qhStatusWarn
 		item.ReasonCode = "offload_guard_missing"

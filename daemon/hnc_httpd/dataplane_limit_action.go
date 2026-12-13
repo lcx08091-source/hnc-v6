@@ -15,7 +15,7 @@ func nativeLimitFailure(res limitNativeResult) actionResp {
 	if res.Precondition != "" {
 		return actionResp{Error: "conflict", Status: actionStatusFailed, Detail: res.Precondition}
 	}
-	if res.Steps["repair"] == actionStepFailed {
+	if res.Steps["repair"] == actionStepFailed || res.Steps["app_limits"] == actionStepFailed {
 		return actionResp{Error: "partial", Status: actionStatusPartial, Detail: strings.TrimSpace(res.Cause + " " + res.VerifyErr + " " + res.CompensateErr), Steps: res.Steps}
 	}
 	if res.Busy {
@@ -190,7 +190,11 @@ func scriptSetLimit(dir, mac, down, up, targetUp string, wantDown, wantUp, block
 	if pending {
 		return ruleSetOKResp(nativeLimitPresetDetail, wantDown, wantUp, blocked)
 	}
-	return ruleSetOKResp(nativeLimitAppliedDetail, wantDown, wantUp, blocked).withStep("readback", actionStepVerified)
+	r := ruleSetOKResp(nativeLimitAppliedDetail, wantDown, wantUp, blocked).withStep("readback", actionStepVerified)
+	if limitReceipt(out, "app_limits_pending", "1") {
+		r = r.withStep("app_limits", actionStepPending)
+	}
+	return r
 }
 
 func scriptClearLimit(dir, mac string) actionResp {
@@ -228,6 +232,9 @@ func scriptClearLimit(dir, mac string) actionResp {
 	}
 	if !r.OK {
 		return repairScriptLimit(dir, mac, prev, "0", "0", false, r)
+	}
+	if limitReceipt(out, "app_limits_pending", "1") {
+		r = r.withStep("app_limits", actionStepPending)
 	}
 	return r
 }

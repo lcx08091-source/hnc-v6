@@ -1003,7 +1003,7 @@ func (rs *rulesStoreEngine) limitDeviceAndSlot(hncDir, mac string) (map[string]a
 	return dm, dm != nil, err
 }
 
-func allocMarkIDFromRootLocked(root map[string]interface{}, mac string) (int, error) {
+func allocMarkIDFromRootLocked(hncDir string, root map[string]interface{}, mac string) (int, error) {
 	dm, used, err := inspectDeviceSlots(root, mac)
 	if err != nil {
 		return 0, err
@@ -1024,6 +1024,14 @@ func allocMarkIDFromRootLocked(root map[string]interface{}, mac string) (int, er
 	for k := 0; k < 99; k++ {
 		cand := (start-1+k)%99 + 1
 		if !used[cand] {
+			// 旧规则可能已被删除，但该槽位的系统状态尚未核验或撤销。
+			// 普通分配仅读一次候选号，不跟随链接也不复用异常的标记。
+			if _, err := os.Lstat(limitRepairPath(hncDir, cand)); !os.IsNotExist(err) {
+				if err != nil {
+					return 0, err
+				}
+				continue
+			}
 			dm["mark_id"] = json.Number(strconv.Itoa(cand))
 			if _, hasLE := dm["limit_enabled"]; !hasLE {
 				dm["limit_enabled"] = false
@@ -1376,7 +1384,7 @@ func (rs *rulesStoreEngine) AllocMarkID(hncDir, mac string) (int, error) {
 
 	var assigned int
 	err := rs.Mutate(hncDir, func(root map[string]interface{}) error {
-		mid, err := allocMarkIDFromRootLocked(root, mac)
+		mid, err := allocMarkIDFromRootLocked(hncDir, root, mac)
 		if err != nil {
 			return err
 		}
@@ -1481,7 +1489,7 @@ func (rs *rulesStoreEngine) writeDeviceLimit(hncDir, mac, ipv4, downMbps, upMbps
 		}
 		w.setSchedule(dm, false)
 		if limitEnabled {
-			mid, err := allocMarkIDFromRootLocked(root, mac)
+			mid, err := allocMarkIDFromRootLocked(hncDir, root, mac)
 			if err != nil {
 				return err
 			}
@@ -1573,7 +1581,7 @@ func (rs *rulesStoreEngine) SetDeviceAppQoS(hncDir, mac string, enabled bool) (i
 	err := rs.Mutate(hncDir, func(root map[string]interface{}) error {
 		dm, _ := getOrEnsureDeviceEntryLocked(root, mac, true)
 		if enabled {
-			mid, err := allocMarkIDFromRootLocked(root, mac)
+			mid, err := allocMarkIDFromRootLocked(hncDir, root, mac)
 			if err != nil {
 				return err
 			}

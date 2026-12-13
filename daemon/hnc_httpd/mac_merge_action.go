@@ -136,7 +136,7 @@ func (o realMergeOps) persistOfflineRule(mac string, r ruleState) error {
 			return nil
 		}
 		if r.limit || r.delay || r.sqm || r.appQos {
-			if _, err := allocMarkIDFromRootLocked(root, mac); err != nil {
+			if _, err := allocMarkIDFromRootLocked(h, root, mac); err != nil {
 				return err
 			}
 		}

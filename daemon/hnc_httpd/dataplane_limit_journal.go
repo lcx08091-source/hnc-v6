@@ -18,13 +18,17 @@ type limitRepairTicket struct {
 	previous bool
 }
 
+func limitRepairPath(dir string, mid int) string {
+	return filepath.Join(dir, "run", fmt.Sprintf("tc_limit_repair_%d", mid))
+}
+
 func beginLimitRepair(dir, mac string, mid int) (limitRepairTicket, error) {
 	var ticket limitRepairTicket
 	mac = strings.ToLower(mac)
 	if mid < 1 || mid > 99 || !macRE.MatchString(mac) {
 		return ticket, errors.New("限速槽位无效")
 	}
-	ticket.path = filepath.Join(dir, "run", fmt.Sprintf("tc_limit_repair_%d", mid))
+	ticket.path = limitRepairPath(dir, mid)
 	ticket.owner = fmt.Sprintf("%s %d\n", mac, mid)
 	if info, err := os.Lstat(ticket.path); !os.IsNotExist(err) {
 		if err != nil {

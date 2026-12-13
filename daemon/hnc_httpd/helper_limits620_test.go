@@ -18,3 +18,12 @@ func TestIsolationBudget620(t *testing.T) {
 		}
 	}
 }
+
+func TestLimitScriptBudget620(t *testing.T) {
+	for action, want := range map[string]int{"limit": 15, "clear": 15, "alloc_mid": execTimeoutSec, "": execTimeoutSec, "mark": execTimeoutSec} {
+		got, limit := scriptExecutionLimits("apply_device_rule.sh", action, "aa:bb:cc:dd:ee:08")
+		if got != want || limit != commandTextLimit {
+			t.Fatalf("apply_device_rule %q %ds %dB", action, got, limit)
+		}
+	}
+}

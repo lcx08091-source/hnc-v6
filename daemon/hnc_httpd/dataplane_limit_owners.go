@@ -20,7 +20,11 @@ func deviceHasUplinkQdiscOwner(dm map[string]any) bool {
 
 // 清限速时保护其它仍然存在的叶子与应用子树，包括尚未写回设备配置的运行时状态。
 func deviceHasSecondaryQdiscOwner(hncDir, iface, mac string, mid int, dm map[string]interface{}) bool {
-	if deviceHasUplinkQdiscOwner(dm) || anyToRuleBool(dm["app_qos"]) {
+	return deviceHasUplinkQdiscOwner(dm) || deviceHasApplicationOwner(hncDir, iface, mac, mid, dm)
+}
+
+func deviceHasApplicationOwner(hncDir, iface, mac string, mid int, dm map[string]any) bool {
+	if anyToRuleBool(dm["app_qos"]) {
 		return true
 	}
 	if strings.TrimSpace(hncDir) == "" {

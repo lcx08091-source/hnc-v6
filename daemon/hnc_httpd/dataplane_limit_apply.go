@@ -187,7 +187,8 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		return res
 	}
 	mark, mask := readDeviceMarkSpec(dir, mid)
-	sharedDn, sharedUp := deviceHasSecondaryQdiscOwner(dir, iface, mac, mid, dm), deviceHasUplinkQdiscOwner(dm)
+	apps, sharedUp := deviceHasApplicationOwner(dir, iface, mac, mid, dm), deviceHasUplinkQdiscOwner(dm)
+	sharedDn := apps || sharedUp
 	blocked := rulesStore.IsBlacklisted(dir, mac)
 
 	// 读不回基线则禁止原生改动，以免失败后用配置猜测内核原值。
@@ -319,12 +320,25 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 	if !write.enabled {
 		res.Detail = "limit cleared"
 	}
+	// 应用部分按原协议由看门狗重算。先确认通知可交接，避免回包后
+	// 异步任务失败时向用户显示全部成功，或进程中断丢失本次变更。
+	if apps {
+		if err := triggerAppLimitApply(dir); err != nil {
+			res.OK = false
+			res.PendingRepair = true
+			res.mark("readback", actionStepVerified)
+			res.Cause = "设备限速已核验，应用队列通知失败: " + err.Error()
+			res.mark("app_limits", actionStepFailed)
+		} else {
+			res.mark("app_limits", actionStepPending)
+		}
+	}
 	ticket.complete(&res)
 	finish()
 	if write.enabled && validStrictIPv4(ip) {
 		ensureNativeIPv4StatsRule(resolveIptablesRestoreBin("iptables"), ip)
 	}
-	syncNativeDataplaneSideEffects(dir, mac)
+	queueNativeSideEffects(dir, mac, false)
 	if write.enabled || (!sharedDn && !blocked) {
 		notifyOffloadLimit(dir, mac, write.enabled)
 	}

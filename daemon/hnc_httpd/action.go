@@ -873,7 +873,14 @@ func actionSetLimit(hncDir string, p map[string]string, policy bool, expected ma
 		res := tryNativeLimit(hncDir, mac, dnMbps, upMbps, write)
 		switch {
 		case res.OK:
-			return ruleSetOKResp(res.Detail, wantDown, wantUp, upBlocked)
+			r := ruleSetOKResp(res.Detail, wantDown, wantUp, upBlocked)
+			if res.Verified {
+				r = r.withStep("readback", actionStepVerified)
+			}
+			if state := res.Steps["app_limits"]; state != "" {
+				r = r.withStep("app_limits", state)
+			}
+			return r
 		case res.PendingRepair || res.Busy || res.Precondition != "":
 			return nativeLimitFailure(res)
 		}
@@ -1279,6 +1286,11 @@ func scriptExecutionLimits(script string, args ...string) (int, int) {
 	timeoutSec := execTimeoutSec
 	limit := commandTextLimit
 	switch script {
+	case "apply_device_rule.sh":
+		if len(args) > 0 && (args[0] == "limit" || args[0] == "clear") {
+			// 此流程还要在同一把锁下核验两端及保存结果，失败时有一次补偿。
+			timeoutSec = 15
+		}
 	case "tc_manager.sh":
 		if len(args) > 0 && args[0] == "restore" {
 			// 与守护进程冷重放相同的边界。保留末行回执，超出上限视为无法核验。

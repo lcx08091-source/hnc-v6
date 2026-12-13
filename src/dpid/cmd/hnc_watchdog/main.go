@@ -1655,6 +1655,7 @@ func appLimitHasWork(dataPath, runPath string) bool {
 		"app_limits.full_state.sig",
 		"app_limits_inactive.marker",
 		"app_limit.dirty.processing",
+		"app_limit.dirty.applying",
 	} {
 		if _, err := os.Lstat(filepath.Join(runPath, name)); !os.IsNotExist(err) {
 			return true
