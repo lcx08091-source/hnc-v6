@@ -1008,7 +1008,7 @@ func TestV6SelfStudioMigrationAndTmpfsRescue(t *testing.T) {
 		t.Fatalf("self_fg daily cap violated: err=%v size=%d max=%d", err, fiCap.Size(), selfFGMaxDayBytes)
 	}
 
-	// 2) main.go rescueRunTmpfs: 抢救 >4 MiB 膨胀文件(仅保留尾部 <=4 MiB) + 迁出 fg_timeline/apk_domains/app_labels_live + 立即删 run/ 原文件与 *.tmp*
+	// 2) main.go rescueRunTmpfs: 抢救 >4 MiB JSONL(仅保留完整尾行 <=4 MiB) + 迁出 fg_timeline/apk_domains/app_labels_live + 核验后删 run/ 原件与过期无主临时文件
 	bloatedAttrib := filepath.Join(dir, "run", "self_attrib."+day+".jsonl")
 	var sb strings.Builder
 	row := `{"t":1800000000,"conns":[{"remote":"1.1.1.1:443"}]}` + "\n"
@@ -1033,7 +1033,12 @@ func TestV6SelfStudioMigrationAndTmpfsRescue(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "run", "app_labels_live.json"), []byte(`{"com.demo.app":"DemoApp"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "run", "orphan_crash.json.tmp.999"), []byte("stale"), 0o644); err != nil {
+	orphan := filepath.Join(dir, "run", "orphan_crash.json.tmp.99999999")
+	if err := os.WriteFile(orphan, []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	staleOrphan := time.Now().Add(-2 * orphanTmpMinAge)
+	if err := os.Chtimes(orphan, staleOrphan, staleOrphan); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "run", "self_capture.enabled"), []byte("enabled\n"), 0o644); err != nil {
@@ -1060,7 +1065,7 @@ func TestV6SelfStudioMigrationAndTmpfsRescue(t *testing.T) {
 		"fg_timeline." + day + ".json",
 		"apk_domains.json",
 		"app_labels_live.json",
-		"orphan_crash.json.tmp.999",
+		"orphan_crash.json.tmp.99999999",
 	} {
 		if _, err := os.Stat(filepath.Join(dir, "run", mustGone)); !os.IsNotExist(err) {
 			t.Fatalf("run/%s should have been removed by rescueRunTmpfs", mustGone)

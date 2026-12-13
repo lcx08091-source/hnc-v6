@@ -198,6 +198,11 @@ func isProtectedRunSelfFile(name string) bool {
 
 func actionCacheClear(hncDir string) actionResp {
 	n := 0
+	for _, sub := range []string{"", "run", "cache", "data", "data/self_studio", "data/dpi_history"} {
+		if e := backupDirCheck(filepath.Join(hncDir, sub), false); e != nil && !os.IsNotExist(e) {
+			return actionResp{Error: "unsafe cache directory", Detail: e.Error()}
+		}
+	}
 	for _, f := range []string{"hostname_cache", "dev_class_cache"} {
 		if err := os.Remove(filepath.Join(hncDir, "cache", f)); err == nil {
 			n++
@@ -220,13 +225,8 @@ func actionCacheClear(hncDir string) actionResp {
 			if e.IsDir() {
 				continue
 			}
-			name := e.Name()
-			if isOrphanTmpFileName(name) {
-				info, ierr := e.Info()
-				if ierr != nil || !info.ModTime().Before(cutoff) {
-					continue
-				}
-				if os.Remove(filepath.Join(dir, name)) == nil {
+			if expiredTemporary(dir, e, cutoff) {
+				if os.Remove(filepath.Join(dir, e.Name())) == nil {
 					n++
 				}
 			}
@@ -240,10 +240,10 @@ func actionCacheClear(hncDir string) actionResp {
 				continue
 			}
 			name := e.Name()
-			if isProtectedRunSelfFile(name) {
+			if isProtectedRunSelfFile(name) || isOrphanTmpFileName(name) || !e.Type().IsRegular() {
 				continue
 			}
-			if strings.HasPrefix(name, "self_") || strings.HasPrefix(name, "label_samples.") {
+			if rescueRunTargetDir(hncDir, name) == selfStudioDir(hncDir) {
 				if os.Remove(filepath.Join(runDir, name)) == nil {
 					n++
 				}
