@@ -1,7 +1,7 @@
 #!/bin/sh
 # 隔离 tc 状态与命令日志。测试内从不调用系统 tc。
 set -eu
-base=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
+base=${HNC_REPO_ROOT:-$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)}
 . "$base/bin/app_tree_ownership.sh"
 state=$(mktemp -d)
 trap 'rm -rf "$state"' EXIT
@@ -97,3 +97,4 @@ filter protocol ipv6 pref 10 matchall handle 0x1 flowid 1:a016
 QOS
 tc_app_tree_owned wlan2 5 || bad 'app + qos shared parent'
 echo 'PASS app tree ownership'
+exit 0

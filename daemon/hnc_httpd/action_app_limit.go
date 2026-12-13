@@ -113,6 +113,10 @@ func actionAppLimitSet(hncDir string, p map[string]string) actionResp {
 			// Nothing to clear and nothing to set.
 			return actionResp{OK: true, Detail: "no-op (rate=0 and no existing entry)"}
 		}
+		// 应用标记仅占 [31:26]，0 表示未分类。仍允许编辑、清除或缩减旧版超额配置。
+		if len(file.Items) >= v6AppLimitMaxSlots {
+			return actionResp{Error: "conflict", Status: actionStatusFailed, Detail: "应用限速最多同时保存 63 条规则。请先移除不再使用的规则。"}
+		}
 		file.Items = append(file.Items, AppLimitItem{MAC: mac, AppID: appID, DownMbps: rate})
 	}
 	// Rate=0 means: clear this entry.
