@@ -123,6 +123,65 @@ tc_regular_or_missing() {
     [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }
 }
 
+# 单文件上限与 HTTPD 读入契约相同。缺失兼容旧版；链接、FIFO、
+# 不可读与过大文件代表无法确认归属，不能当成「没有应用策略」。
+tc_app_state_safe() {
+    local path=$1 n
+    tc_regular_or_missing "$path" || return 1
+    [ -e "$path" ] || return 0
+    [ -r "$path" ] && n=$(stat -c %s "$path" 2>/dev/null) &&
+        [ "$n" -ge 0 ] && [ "$n" -le 1048576 ]
+}
+
+tc_app_states_safe() {
+    local base=$1 path
+    for path in "$base/run/app_qos.state" "$base/run/app_qos.pending" \
+        "$base/run/app_limits.devs" "$base/run/app_limits.tree" \
+        "$base/data/app_limits.flat" "$base/data/app_limits.json"; do
+        tc_app_state_safe "$path" || return 1
+    done
+}
+
+# 目标位于调用方独占的临时目录，禁止覆盖已有文件。原文件在读取过程
+# 中被替换或内容不完整时保留真实状态，调用方中止本轮写入。
+tc_app_state_copy() {
+    local src=$1 dst=$2 id size
+    [ ! -L "$dst" ] && [ ! -e "$dst" ] && tc_app_state_safe "$src" || return 1
+    [ -e "$src" ] || return 0
+    id=$(stat -c '%d:%i:%s:%Y' "$src" 2>/dev/null) || return 1
+    size=${id%:*}; size=${size##*:}
+    [ "$size" -ge 0 ] && [ "$size" -le 1048576 ] || return 1
+    (umask 077; set -C; head -c 1048577 "$src" > "$dst") &&
+        [ -f "$src" ] && [ ! -L "$src" ] &&
+        [ "$id" = "$(stat -c '%d:%i:%s:%Y' "$src" 2>/dev/null)" ] &&
+        [ "$size" = "$(stat -c %s "$dst" 2>/dev/null)" ]
+}
+
+tc_app_snapshot_current() {
+    tc_app_state_safe "$1" && tc_app_state_safe "$2" || return 1
+    if [ ! -e "$1" ]; then [ ! -e "$2" ]; return $?; fi
+    [ -f "$2" ] && cmp -s "$1" "$2"
+}
+
+# 两个应用脚本共享只读输入。调用方持有 tc_action.lock，创建和回收自身私有目录。
+tc_app_prepare_inputs() {
+    local dir=$1 file
+    case "$dir" in
+        "$HNC_DIR"/run/.al_input.[a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9]) ;;
+        *) return 1 ;;
+    esac
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ ! -L "$HNC_DIR/run" ] && [ ! -L "$HNC_DIR/data" ] || return 1
+    for file in app_limits.flat app_limits.json; do
+        tc_app_state_copy "$HNC_DIR/data/$file" "$dir/$file" || return 1
+    done
+    for file in app_limits.devs app_limits.tree app_qos.state app_qos.pending; do
+        tc_app_state_copy "$HNC_DIR/run/$file" "$dir/$file" || return 1
+    done
+    [ ! -L "$dir/limits" ] && [ ! -e "$dir/limits" ] &&
+        (umask 077; set -C; HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/tc_restore_plan.sh" - --app-limits "$dir" > "$dir/limits") || return 1
+    [ ! -s "$dir/limits" ] || [ -f "$dir/app_limits.flat" ]
+}
+
 tc_root_records_safe() {
     local dev=$1 run="$HNC_DIR/run"
     if [ "$dev" = "$IFB_IFACE" ]; then
