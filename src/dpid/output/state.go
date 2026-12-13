@@ -264,19 +264,24 @@ type CandidateSample struct {
 }
 
 type State struct {
-	SchemaVersion string `json:"schema_version"`
-	GeneratedAt   int64  `json:"generated_at"`
-	Version       string `json:"version"`
-	ModuleVersion string `json:"module_version,omitempty"`
-	VersionCode   string `json:"version_code,omitempty"`
-	Mode          string `json:"mode"`
-	BlindReason   string `json:"blind_reason,omitempty"`
-	Interface     string `json:"interface,omitempty"`
-	TLSReassembly bool   `json:"tls_reassembly"`
-	IPv6Capture   bool   `json:"ipv6_capture"`
-	OffloadHint   bool   `json:"offload_hint"`
-	UptimeS       int64  `json:"uptime_s"`
-	Stats         Stats  `json:"stats"`
+	SchemaVersion      string `json:"schema_version"`
+	GeneratedAt        int64  `json:"generated_at"`
+	Version            string `json:"version"`
+	ModuleVersion      string `json:"module_version,omitempty"`
+	VersionCode        string `json:"version_code,omitempty"`
+	Mode               string `json:"mode"`
+	BlindReason        string `json:"blind_reason,omitempty"`
+	Interface          string `json:"interface,omitempty"`
+	TLSReassembly      bool   `json:"tls_reassembly"`
+	IPv6Capture        bool   `json:"ipv6_capture"`
+	OffloadHint        bool   `json:"offload_hint"`
+	UptimeS            int64  `json:"uptime_s"`
+	Stats              Stats  `json:"stats"`
+	StatsSampledAt     int64  `json:"stats_sampled_at,omitempty"`
+	LastCaptureEventAt int64  `json:"last_capture_event_at,omitempty"`
+	CaptureAvailable   bool   `json:"capture_available"`
+	CaptureStatus      string `json:"capture_status"`
+	CaptureReason      string `json:"capture_reason"`
 
 	// Devices is legacy / from arp+probe.
 	Devices     map[string]Device        `json:"devices"`
@@ -329,7 +334,7 @@ type State struct {
 	RebindCount int `json:"rebind_count"`
 
 	// v5.9.6 BUG-003: 抓包健康自报。"ok" / "degraded"; StallSeconds 是距上次
-	// 收到包的秒数, 有新包即清零。由 main.go 的 5s 看门狗 goroutine 维护,
+	// 采集有效事件的秒数。随样本一起更新，不再独立唤醒空闲设备。
 	// WebUI/上层可据此判断 DPI 是否真的在抓包 (mode=ok 只代表 socket 开成功)。
 	Health       string `json:"health,omitempty"`
 	StallSeconds int64  `json:"stall_seconds,omitempty"`
@@ -435,10 +440,13 @@ type clientAgg struct {
 // ─── Writer ────────────────────────────────────────────────────────────
 
 type Writer struct {
-	mu        sync.Mutex
-	state     State
-	startTime time.Time
-	path      string
+	flushMu         sync.Mutex
+	captureEpoch    uint64
+	captureProgress time.Time
+	mu              sync.Mutex
+	state           State
+	startTime       time.Time
+	path            string
 
 	clients map[string]*clientAgg
 	// rc29.2 mac→client-key index. Lets us look up a client by MAC even when
@@ -523,21 +531,30 @@ func (w *Writer) SetModuleVersion(moduleVersion, versionCode string) {
 	w.state.VersionCode = versionCode
 }
 
-func (w *Writer) SetMode(mode, reason, iface string, tlsReassembly, offloadHint, ipv6Capture bool) {
+func (w *Writer) SetMode(mode, reason, iface string, tlsReassembly, offloadHint, ipv6Capture bool) uint64 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.captureEpoch++
+	w.captureProgress = time.Now()
+	w.state.Health = ""
+	w.state.StallSeconds = 0
+	w.state.StatsSampledAt = 0
+	w.state.LastCaptureEventAt = 0
+	w.state.Stats = Stats{}
 	w.state.Mode = mode
 	w.state.BlindReason = reason
 	w.state.Interface = iface
 	w.state.TLSReassembly = tlsReassembly
 	w.state.OffloadHint = offloadHint
 	w.state.IPv6Capture = ipv6Capture // BUG-013: 从探测结果透传,不再硬编码
+	return w.captureEpoch
 }
 
 func (w *Writer) UpdateStats(s Stats) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.state.Stats = s
+	epoch := w.captureEpoch
+	w.mu.Unlock()
+	w.ObserveCaptureStats(epoch, s, true, time.Now())
 }
 
 // UpdateConntrack sets the conntrack telemetry block. Called from main.go
@@ -559,7 +576,7 @@ func (w *Writer) SetRebindCount(n int) {
 }
 
 // SetHealth 更新抓包健康自报字段 (BUG-003)。
-// 由 main.go 的 5s 看门狗 goroutine 调用。
+// 兼容旧接口。新采集使用 ObserveCaptureStats 和同一份采样。
 func (w *Writer) SetHealth(health string, stallSeconds int64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -1670,6 +1687,9 @@ func portStr(p uint16) string {
 // ─── Flush: build State snapshot and atomically write JSON ─────────────
 
 func (w *Writer) Flush() error {
+	// 绑定切换和周期性采样可能并发写同一路径，较旧的快照不可覆盖新状态。
+	w.flushMu.Lock()
+	defer w.flushMu.Unlock()
 	// 死定律四: 可能触发磁盘目录扫描与文件读取的规则版本查询移出 w.mu 互斥锁。
 	l3Ver := currentL3RuleVersion()
 	dfpVer := currentDFPRuleVersion()
@@ -1677,7 +1697,10 @@ func (w *Writer) Flush() error {
 	w.mu.Lock()
 	snap := w.state
 	snap.SchemaVersion = SchemaVersion
-	snap.GeneratedAt = time.Now().Unix()
+	now := time.Now()
+	snap.GeneratedAt = now.Unix()
+	snap.CaptureStatus, snap.CaptureReason = snap.CaptureObservation(now)
+	snap.CaptureAvailable = snap.CaptureStatus == "active"
 	snap.UptimeS = int64(time.Since(w.startTime).Seconds())
 	if len(w.state.Devices) > 0 {
 		snap.Devices = make(map[string]Device, len(w.state.Devices))

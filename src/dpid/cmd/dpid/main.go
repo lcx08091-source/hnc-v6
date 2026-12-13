@@ -707,7 +707,11 @@ func main() {
 	}
 
 	mode, blindReason := decideMode(cfg, pr)
-	sw.SetMode(string(mode), blindReason, pr.APIface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
+	if mode == ModeOK {
+		sw.SetMode(string(ModeBlind), "opening capture", pr.APIface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
+	} else {
+		sw.SetMode(string(mode), blindReason, pr.APIface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
+	}
 	_ = sw.Flush()
 	if blindReason != "" {
 		log.Printf("startup mode: %s: %s", mode, blindReason)
@@ -1148,6 +1152,9 @@ func main() {
 		}
 	}
 
+	if !cfg.DisableCapture {
+		sw.SetMode(string(ModeBlind), "capture stopped", "", false, false, false)
+	}
 	_ = sw.Flush()
 	_ = devID.Flush(time.Now())
 	_ = ipNames.Flush(time.Now())
@@ -1512,7 +1519,7 @@ func runCapture(
 		}()
 
 		log.Printf("capture started on %s (snaplen=%d, rcvbuf=%d, attempt=%d)", iface, cfg.Snaplen, cfg.RcvBufBytes, attempt)
-		sw.SetMode(string(ModeOK), "", iface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
+		epoch := sw.SetMode(string(ModeOK), "", iface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
 		_ = sw.Flush()
 		if wakeStandbyLoops != nil {
 			wakeStandbyLoops()
@@ -1564,7 +1571,8 @@ func runCapture(
 					return
 				case <-tk.C:
 					s := local.Stats()
-					sw.UpdateStats(output.Stats{
+					active := actReader.Get()
+					sw.ObserveCaptureStats(epoch, output.Stats{
 						Packets:        s.Packets,
 						KernelDrops:    s.KernelDrops,
 						DNSEvents:      s.DNSEvents,
@@ -1574,7 +1582,7 @@ func runCapture(
 						ParseErrors:    s.ParseErrors,
 						IPAppMapSize:   sw.IPAppMapSize(),
 						HTTPEvents:     s.HTTPEvents,
-					})
+					}, active.OK && active.Hotspot && active.Clients > 0, time.Now())
 					if err := sw.Flush(); err != nil {
 						log.Printf("WARN: flush state: %v", err)
 					}
@@ -1605,39 +1613,6 @@ func runCapture(
 						s.QUICInitial, s.QUICDecryptOK, s.QUICDecryptFail, s.QUICSNI, s.GQUICSNI, s.GQUICSkipped,
 						s.HTTPEvents, leakEngine.TotalLeaks(), leakEngine.DroppedCount(),
 						s.TLSPartial, s.TLSPending, s.TLSReassembled, s.TLSGaveUp, ipNames.Len())
-				}
-			}
-		}(h)
-
-		// BUG-003: 5s health watchdog.
-		attemptWG.Add(1)
-		go func(local captureRunner) {
-			defer attemptWG.Done()
-			tk := time.NewTicker(5 * time.Second)
-			defer tk.Stop()
-			var (
-				lastPkts       uint64
-				lastProgressAt = time.Now()
-			)
-			lastPkts = local.Stats().Packets
-			for {
-				select {
-				case <-attemptCtx.Done():
-					return
-				case <-tk.C:
-					s := local.Stats()
-					if s.Packets != lastPkts {
-						lastPkts = s.Packets
-						lastProgressAt = time.Now()
-						sw.SetHealth("ok", 0)
-					} else {
-						stall := int64(time.Since(lastProgressAt).Seconds())
-						if stall >= 180 {
-							sw.SetHealth("degraded", stall)
-						} else {
-							sw.SetHealth("ok", 0)
-						}
-					}
 				}
 			}
 		}(h)
@@ -2710,7 +2685,7 @@ func rebindCheckLoop(ctx context.Context, h captureRunner, cfg Config, pr probe.
 					if rebindCount != nil {
 						cnt = int(rebindCount.Add(1))
 					}
-					sw.SetMode(string(ModeOK), "", currentIface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
+					sw.SetMode(string(ModeBlind), "capture rebinding", currentIface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
 					sw.SetRebindCount(cnt)
 					_ = sw.Flush()
 					log.Printf("REBIND OK: now on %s (ifindex=%d, rebind_count=%d)",
