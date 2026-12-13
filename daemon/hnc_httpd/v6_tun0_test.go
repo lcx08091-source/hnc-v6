@@ -543,6 +543,7 @@ func TestTun0CleanupAPIRequiresBothReceipts(t *testing.T) {
 
 func TestTun0ChangedGuardDuringTeardown(t *testing.T) {
 	k := newTun0Fixture(t)
+	k.routes = append(k.routes, "8958: from all to 192.168.43.0/24 lookup main")
 	if _, e := k.run(true); e != nil {
 		t.Fatal(e)
 	}
@@ -555,6 +556,14 @@ func TestTun0ChangedGuardDuringTeardown(t *testing.T) {
 	}
 	if e := cleanupTun0(k.dir); e == nil || !tun0Pending(k.dir) || !slices.Contains(k.hooks, "-A PREROUTING -j HNC_TUN_LOCAL") {
 		t.Fatalf("changed owner lost its hook: %v %s %v", k.writes, k.snapshot(), e)
+	}
+	// 即便整轮失败，也不能在重启后根据已删除的空链台账认领一个新建的同名空链。
+	s, e := loadTun0Claims(k.dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, still := s.Chains[v6Tun0GuardChainName]; still {
+		t.Fatalf("already removed guard still claimed: %+v", s.Chains)
 	}
 }
 
