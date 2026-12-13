@@ -2222,6 +2222,7 @@ document.addEventListener('click', function (e) {
         });
         return loadConfig();
       }).then(function () { if (S.page === 'settings') renderSettings(false); if (S.page === 'apps') renderApps(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
+    case 'mm-retry': busyWhile(a, loadMacMerge()).then(function () { if (S.page === 'settings') renderSettings(false); }); break;
     case 'encdns-retry': busyWhile(a, loadEncdns()).then(function () { if (S.page === 'settings') renderSettings(false); }); break;
     case 'webacc-save': saveWebUIAccess(a); break;
     case 'url-copy': copyText(remoteUrl()).then(function (ok) { toast(ok ? '已复制访问地址' : '复制失败', ok ? 'ok' : 'err'); }); break;
