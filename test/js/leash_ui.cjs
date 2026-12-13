@@ -70,11 +70,13 @@ async function check(page,html) {
   const card=page.locator('#v6-card-leash');
   await card.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}));
   // Chromium 在慢帧可以先给出标题，下一帧才把已经挂载的会话写入 innerText。
-  // 等待两个独立的测试域名均可见，再对同一帧做断言，不用预期的成功或失败状态作等待条件。
+  // 两个测试域名与各自的标签都已进入可见文本后再取同帧结果。等待条件不依赖标签的预期值。
   const firstFrame=await page.waitForFunction(()=>{
     const root=document.getElementById('v6-card-leash'),text=root&&root.innerText;
     if(!text||!text.includes('update0.example')||!text.includes('update1.example'))return false;
-    return {text,states:Array.from(root.querySelectorAll('.v6-flow-item .v6-mono-badge'),el=>el.innerText)};
+    const states=Array.from(root.querySelectorAll('.v6-flow-item .v6-mono-badge'),el=>el.innerText);
+    if(states.length!==2||states.some(label=>!label||!text.includes(label)))return false;
+    return {text,states};
   });
   const initial=await firstFrame.jsonValue();
   await firstFrame.dispose();
