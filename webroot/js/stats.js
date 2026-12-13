@@ -85,7 +85,13 @@ function renderStats(anim1) {
   var h = '<div class="wrap">' + seg('aseg', [['stats', '流量账单'], ['dpi', 'DPI 与自训']], S.aseg) + '<div id="aseg-body" class="subview">' + (S.aseg === 'stats' ? statsBody() : dpiBody()) + '</div></div>';
   var p = $('#p-stats'); if (!anim1 && p.firstElementChild) morph(p, h); else p.innerHTML = h; placeSegs(p);
   if (anim1) stagger($('.wrap', p));
-  afterAseg();
+  // 启动预绘、主题和屏幕尺寸变化都可能走到这里。只重画已有结果，
+  // 数据读取由进入分析页或切换子页的入口负责。
+  if (S.page !== 'stats' || !S.booted) return;
+  if (S.aseg === 'stats') {
+    if (S.statsStatus) { paintDay(); renderBars(); }
+    paintStatsApps(); paintPU();
+  } else paintDpi();
 }
 /* ═══ 本机 / 热点流量(按 SIM 卡、计费周期) ═══ */
 S.puPeriod = 'cycle'; S.pu = {};
@@ -301,8 +307,15 @@ function puSave(btn, slot) {
   }).catch(function (e) { toast(errText(e), 'err'); });
 }
 function afterAseg() {
-  if (S.aseg === 'stats') { updateStatsCounters(); refreshStats(); refreshPU(); }
-  else {
+  if (S.aseg === 'stats') {
+    updateStatsCounters(); refreshStats(); refreshPU();
+    loadUsage().then(function () {
+      if (S.page !== 'stats' || S.aseg !== 'stats') return;
+      var rk = $('#pu-dev-rank'); if (rk) morph(rk, hsMonthRankHtml());
+      scheduleWpSceneSync();
+    });
+  } else {
+    S.dpiEntryTick = tickN; S.dpiEntryAt = performance.now();
     paintDpi(); loadDpi(true);
     if (S.open.deval) {
       if (S.eval && !S.eval.err && typeof paintEval === 'function') paintEval();
@@ -405,7 +418,8 @@ function refreshStats() {
   paintDay(); renderBars();
   return Promise.all(reads)
     .then(function () {
-      if (seq !== statsRefreshSeq) return;
+      if (seq !== statsRefreshSeq || S.page !== 'stats' || S.aseg !== 'stats') return;
+      if (document.hidden) { statsEntryPending = true; return; }
       paintDay(); renderBars();
       loadAppUsage(RANGE_DAYS[S.statsRange]).then(function () { if (seq === statsRefreshSeq) paintStatsApps(); });
     })
@@ -785,15 +799,9 @@ function paintDpi() {
     stRow('L5 · 被动终端画像', !dpiAlive ? esc(obs.label) : st.dfp_enabled === true ? '已配置' : '基础模式', '',
       dpiAlive ? '从可见的握手与协议特征推断' : '暂不展示历史画像为实时状态'));
   paintDpiHist(); paintClients(); paintUnknown(); paintUnkTraffic(); paintIdent(); paintDiscEntry();
-  if (S.open.deval) {
+  if (S.open.deval && S.eval && typeof paintEval === 'function') {
     var evEl0 = $('#eval-body');
-    if (evEl0 && !evEl0.hasAttribute('data-keep')) {
-      if (S.eval && !S.eval.err && typeof paintEval === 'function') paintEval();
-      else if (typeof loadEval === 'function' && !S._evalAutoLoading) {
-        S._evalAutoLoading = true;
-        Promise.resolve(loadEval()).then(function () { S._evalAutoLoading = false; }, function () { S._evalAutoLoading = false; });
-      }
-    }
+    if (evEl0 && !evEl0.hasAttribute('data-keep')) paintEval();
   }
 }
 /* 未识别流量(按字节) —— 连接表里没被规则库认出来的域名 / IP */

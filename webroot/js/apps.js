@@ -435,29 +435,38 @@ function exportDiagBoxHtml() {
         return '<button class="chip press' + (x[0] === (S.expMin || 60) ? ' on' : '') + '" data-exp-min="' + x[0] + '">' + x[1] + '</button>'; }).join('') + '</div></div>' +
       '<div class="grid2"><label class="field">起始<span class="box"><input type="datetime-local" id="exp-from" value="' + dtLocal(Date.now() - (S.expMin || 60) * 60000) + '"></span></label><label class="field">结束<span class="box"><input type="datetime-local" id="exp-to" value="' + dtLocal(Date.now()) + '"></span></label></div>' +
       '<label class="field">备注（可选）<span class="box ta"><textarea id="exp-notes" maxlength="2000" placeholder="例如：某游戏 UDP 未命中，附上时间段分析"></textarea></span></label>' +
-      '<button class="btn pri wide press" data-act="export-build">' + ico('down') + '打包导出样本</button><div id="exp-result"></div>' +
-      '<div class="sec" style="margin-top:6px"><span>最近的导出</span><button class="linkish" data-act="export-list">刷新</button></div><div class="rows" id="exp-list"><div class="note">点「刷新」加载列表</div></div>' +
+      '<button class="btn pri wide press" data-act="export-build"' + (S.exporting ? ' disabled' : '') + '>' + ico('down') + (S.exporting ? '正在打包…' : '打包导出样本') + '</button><div id="exp-result" data-keep></div>' +
+      '<div class="sec" style="margin-top:6px"><span>最近的导出</span><button class="linkish" data-act="export-list">刷新</button></div><div class="rows" id="exp-list" data-keep><div class="note">点「刷新」加载列表</div></div>' +
     '</div></div></div></div>';
 }
+var exportListSeq = 0;
 function loadExports() {
+  var seq = ++exportListSeq, el = $('#exp-list');
   return api.get('/api/exports').then(function (r) {
-    var el = $('#exp-list'); if (!el) return;
+    if (seq !== exportListSeq || !el || el !== $('#exp-list')) return;
     var l = r.exports || [];
     el.innerHTML = l.length ? l.slice(0, 20).map(function (x) {
       return '<button class="row" data-dl="' + esc(x.name) + '" data-url="' + esc(x.download_url || '') + '">' + gi('blue', 'down') + '<span class="tx"><div class="t mono" style="font-size:12.5px;word-break:break-all">' + esc(x.name) + '</div><div class="s">' + esc(x.modified || '') + ' · ' + bytes(x.size) + '</div></span><span class="hint-a">' + (KSU ? '存到下载' : '下载') + '</span></button>';
     }).join('') : '<div class="empty">还没有导出过</div>';
-  }).catch(function (e) { var el = $('#exp-list'); if (el) el.innerHTML = '<div class="empty">' + esc(errText(e)) + '</div>'; });
+  }).catch(function (e) { if (seq === exportListSeq && el && el === $('#exp-list')) el.innerHTML = '<div class="empty">' + esc(errText(e)) + '</div>'; });
 }
 function buildExport(btn) {
+  if (S.exporting) return;
   var f = Date.parse($('#exp-from').value), t = Date.parse($('#exp-to').value), notes = $('#exp-notes').value.trim();
   if (!(f > 0) || !(t > 0) || t <= f) { toast('时间范围不对', 'err'); return; }
-  btn.disabled = true; btn.lastChild.textContent = '正在打包…';
+  S.exporting = true; btn.disabled = true; btn.lastChild.textContent = '正在打包…';
   api.post('/api/export', { from: Math.floor(f / 1000), to: Math.floor(t / 1000), notes: notes ? [notes] : [] }, { timeout: 90000, maxTime: 85 }).then(function (r) {
     if (r.status !== 'ok') throw new Error(r.error || '打包失败');
     var tr = (r.manifest && r.manifest.tracks) || {};
-    $('#exp-result').innerHTML = '<div class="note" style="margin-top:4px">' + uiSvg('check') + ' ' + esc(r.name) + ' · ' + bytes(r.size_bytes) + '<br>' + Object.keys(tr).map(function (k) { return esc(k) + (tr[k].included ? ' ' + tr[k].file_count + ' 个文件' : ' 无'); }).join(' · ') + '</div>';
-    toast('导出完成 · ' + bytes(r.size_bytes)); loadExports();
-  }).catch(function (e) { toast(errText(e), 'err'); }).then(function () { btn.disabled = false; btn.lastChild.textContent = '打包导出样本'; });
+    var result = $('#exp-result');
+    if (result) result.innerHTML = '<div class="note" style="margin-top:4px">' + uiSvg('check') + ' ' + esc(r.name) + ' · ' + bytes(r.size_bytes) + '<br>' + Object.keys(tr).map(function (k) { return esc(k) + (tr[k].included ? ' ' + tr[k].file_count + ' 个文件' : ' 无'); }).join(' · ') + '</div>';
+    toast('导出完成 · ' + bytes(r.size_bytes));
+    if (result && !document.hidden && S.page === 'stats' && S.aseg === 'dpi') loadExports();
+  }).catch(function (e) { toast(errText(e), 'err'); }).then(function () {
+    S.exporting = false;
+    var current = $('[data-act="export-build"]');
+    if (current) { current.disabled = false; current.lastChild.textContent = '打包导出样本'; }
+  });
 }
 function downloadExport(name, url) {
   if (!/^[A-Za-z0-9._-]+$/.test(name)) { toast('文件名不合法', 'err'); return; }

@@ -1130,9 +1130,7 @@ function jumpQuickHealthTarget(target, cardId) {
     return;
   }
   if (t === 'dpi-studio' || t === 'self_studio') {
-    S.aseg = 'dpi';
-    if (typeof go === 'function') go('stats');
-    if (typeof renderStats === 'function') renderStats(false);
+    goDpiStudio();
     return;
   }
   if (t === 'hotspot' || t === 'hotspot_forward' || t === 'scard-hs') {

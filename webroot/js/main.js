@@ -58,6 +58,12 @@ var RENDER = {
   settings: renderSettings
 };
 function onEnter(name) {
+  if (name === 'stats') {
+    if (S.page !== name || !S.booted) return;
+    clearTimeout(enterT); enterT = 0;
+    statsEntryPending = document.hidden;
+    if (statsEntryPending) return;
+  }
   var syncPrismPage = function () {
     if (S.style === 'liquid' && S.lgVariant === 'prism' && typeof rebindHyaliteTargets === 'function') rebindHyaliteTargets();
     scheduleWpSceneSync();
@@ -69,7 +75,7 @@ function onEnter(name) {
     if (typeof onEnterVectorPage === 'function') onEnterVectorPage();
     syncPrismPage();
   }
-  if (name === 'stats') { afterAseg(); syncPrismPage(); loadUsage().then(function () { var rk = $('#pu-dev-rank'); if (rk && typeof hsMonthRankHtml === 'function') rk.innerHTML = hsMonthRankHtml(); scheduleWpSceneSync(); }); }
+  if (name === 'stats') { afterAseg(); syncPrismPage(); }
   if (name === 'settings' && !window.HNCSettingsPanel) {
     if (!settingsPanelError) requestSettingsPanel();
     else renderSettings(false);
@@ -79,7 +85,15 @@ function onEnter(name) {
   if (name === 'settings') loadSettingsData().then(function () { if (S.page === 'settings') { renderSettings(false); syncPrismPage(); } if (S.cfg.clsact_bpf_mode === 'on' && !S.clsact) clsactCheck(true); });
   schedulePoll(50);
 }
-var enterT = 0;
+var enterT = 0, statsEntryPending = false;
+// 跨页由 go 在过渡后按最终子页读取。同页跳转不会再触发 go 的进入回调。
+function goDpiStudio() {
+  var here = S.page === 'stats';
+  S.aseg = 'dpi';
+  go('stats');
+  if (!$('#dpi-hero')) renderStats(false);
+  if (here && !enterT) onEnter('stats');
+}
 function markTabBtn(name) {
   $$('#tabs [data-tab]').forEach(function (el) {
     var on = el.getAttribute('data-tab') === name;
@@ -101,6 +115,7 @@ function go(name) {
     return;
   }
   if (S.page === 'devices') S.cleanupView = (S.cleanupView || 0) + 1;
+  if (S.page === 'stats') { statsEntryPending = false; statsRefreshSeq++; }
   // 导航离开时取消尚未消费的深链，否则晚到的旧请求会抢回用户新选的子页。
   if (S.page === 'vector' && window.__pendingV6Subtab) window.__pendingV6Subtab = null;
   var from = $('#p-' + S.page), to = $('#p-' + name);
@@ -120,7 +135,7 @@ function go(name) {
   // v5.35 升级: 严禁对 .page 本身施加位移或半透明组隔离(彻底保护子层 .glass backdrop-filter 采样根与零水平漂移)
   if (typeof runPageEnterFx === 'function') runPageEnterFx(to);
   clearTimeout(enterT);
-  enterT = setTimeout(function () { onEnter(name); }, 90);
+  enterT = setTimeout(function () { enterT = 0; if (S.page === name) onEnter(name); }, 90);
 }
 
 /* ═════════════════════ 底栏: 微信 / iOS 26 液态玻璃滑动膨胀放大折射引擎 + 根治卡片展开乱滑 ═════════════════════ */
@@ -1855,8 +1870,12 @@ document.addEventListener('click', function (e) {
     $$('button', sg).forEach(function (b) { b.classList.toggle('on', b === q); });
     sg.classList.remove('jelly'); placeSegs(sg.parentNode);
     if (k === 'apps-sub') { S.appsSub = v; if (typeof paintAppsDot === 'function') paintAppsDot(); var bx = $('#apps-sub'); bx.innerHTML = appsSub(); placeSegs(bx); stagger(bx); if (v === 'rules') { if (typeof paintUnknown === 'function') paintUnknown(); if (S.open.fpl) loadFP(); if (S.open.rpack) loadRulepack(); } }
-    else if (k === 'aseg') { S.aseg = v; var ab = $('#aseg-body'); ab.innerHTML = v === 'stats' ? statsBody() : dpiBody(); placeSegs(ab); stagger(ab); afterAseg(); }
-    else if (k === 'range') { S.statsRange = v; refreshStats(); }
+    else if (k === 'aseg') {
+      S.aseg = v; statsRefreshSeq++;
+      var ab = $('#aseg-body'); ab.innerHTML = v === 'stats' ? statsBody() : dpiBody(); placeSegs(ab); stagger(ab);
+      if (!enterT && S.booted && !document.hidden) afterAseg();
+    }
+    else if (k === 'range') { S.statsRange = v; if (!enterT && S.booted && !document.hidden) refreshStats(); }
     else if (k === 'hist') { S.dpiDays = +v; paintDpiHist(); paintUnkTraffic(); Promise.all([loadDpiHist(S.dpiDays), loadAppUsage(S.dpiDays)]).then(paintDpiHist); loadDpiUnk(S.dpiDays).then(paintUnkTraffic); }
     else if (k === 'pu-period') { S.puPeriod = v; refreshPU(); }
     else if (k === 'dflt') { S.dpiFilter = v; paintClients(); }
@@ -2222,7 +2241,7 @@ document.addEventListener('click', function (e) {
     case 'go-rules-hub':
       S.appsSub = 'rules'; closeSheet(); go('apps'); renderApps(false); break;
     case 'go-dpi-studio':
-      S.aseg = 'dpi'; closeSheet(); go('stats'); renderStats(false); break;
+      closeSheet(); goDpiStudio(); break;
     case 'rmac-save': saveRMACChange(a); break;
     case 'aa-save': saveAlertSetting(a, 'aa', true); break;
     case 'gs-apply': gsApply(a); break;
@@ -2257,7 +2276,7 @@ document.addEventListener('click', function (e) {
         return loadEval(S.evalDays, true);
       }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'eval-refresh': busyWhile(a, loadEval(S.evalDays, true)); break;
-    case 'go-self-studio': S.aseg = 'dpi'; go('stats'); renderStats(false); break;
+    case 'go-self-studio': goDpiStudio(); break;
     case 'studio-recipe': S.studioRecipeOpen = !S.studioRecipeOpen; if (S.page === 'stats' && S.aseg === 'dpi') paintDpi(); else if (S.page === 'apps') renderApps(false); break;
     case 'studio-start':
       busyWhile(a, api.action('self_studio_start', { mode: 'full', auto_stop_min: '15' }, { timeout: 20000, maxTime: 18 })).then(function (r) {
@@ -2561,7 +2580,11 @@ function pollOnce() {
     if (stopped()) return;
     if (!S.connected || pollGen !== api.writeGen || api.writeInFlight > 0) { schedulePoll(); return; }
     if (!api.writeInFlight && typeof v6OnPollTick === 'function') v6OnPollTick(tickN);
-    if (S.page === 'stats' && S.aseg === 'dpi' && tickN % 3 === 0) loadDpi(tickN % 12 === 0);
+    if (S.page === 'stats' && S.aseg === 'dpi' && tickN % 3 === 0 && !enterT && !statsEntryPending) {
+      // 刚进入时已全量加载。避免同一轮或紧接着的聚合轮询重复发起，后续周期照常刷新。
+      var justEntered = S.dpiEntryAt != null && tickN <= S.dpiEntryTick + 1 && performance.now() - S.dpiEntryAt < 1000;
+      if (!justEntered) loadDpi(tickN % 12 === 0);
+    }
     // 设备页 —— 每 5 轮刷新各设备连接数; 展开着的在线设备卡每 3 轮刷新连接摘要(弹层开着时由弹层自己 2s 刷)
     if (S.page === 'devices' && !S.devicesStale && !S.rulesStale && (num((S.live || {}).online) > 0 || S.devices.some(function (x) { return x.online; }))) {
       if (tickN % 5 === 1) loadConnCounts();
@@ -2610,7 +2633,10 @@ document.addEventListener('visibilitychange', function () {
     clearTimeout(pollT); stopSSE(); stopSlowPolls();
   } else {
     if (isSignalSheetOpen()) { startSignalSheetPoll(); tickSignalSheetPoll(); }
-    if (S.booted) { startSlowPolls(); burstUntil = Date.now() + 2000; schedulePoll(0); loadAlerts(); startSSE(); }
+    if (S.booted) {
+      if (S.page === 'stats' && statsEntryPending) onEnter('stats');
+      startSlowPolls(); burstUntil = Date.now() + 2000; schedulePoll(0); loadAlerts(); startSSE();
+    }
     else if (!booting) { boot(true); }
   }
 });
@@ -2776,7 +2802,8 @@ function boot(retry) {
       });
     }, 220);
     loadAlerts(); loadOffload();
-    loadOnlineHours(); loadUsage(); startSlowPolls(); startSSE();
+    // 设备和分析页已由 onEnter 加载本页所需的数据。
+    startSlowPolls(); startSSE();
     if (typeof v6BootInit === 'function') v6BootInit();
     else if (vectorPlaceholder && S.page !== 'vector') {
       setTimeout(function () {

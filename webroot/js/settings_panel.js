@@ -288,7 +288,6 @@ function renderSettingsPanel(anim1) {
   if (S.open.tokens) loadTokens();
   if (S.open.dnst) { if (S.dns) paintDNS(); else loadDNS(); }
   if (S.open.fpl) { if (S.fpl) paintFP(); else loadFP(); }
-  if (S.open.deval) { if (S.eval) paintEval(); else loadEval(); }
   if (S.open.fgeng) { if (S.fgcmp) paintFgEngine(); else loadFgEngine(); }
   if (S.open.rpack) { if (S.rpack) paintRulepack(); else loadRulepack(); }
 }

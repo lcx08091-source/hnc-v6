@@ -1914,7 +1914,7 @@ cases['online-hours-recovery'] = async function () {
 };
 
 cases['stats-availability'] = async function () {
-  const S = { stats: {}, statsRange: 'today' }, elements = {}, req = [];
+  const S = { page: 'stats', aseg: 'stats', stats: {}, statsRange: 'today' }, elements = {}, req = [];
   const api = { writeGen: 0, get: (path, q) => new Promise((resolve, reject) => req.push({ resolve, reject, range: q.range })) };
   const rect = () => ({ left: 0, width: 250 }), col = { getAttribute: () => '0', getBoundingClientRect: rect, classList: { add() {} } };
   const h = loadSafe(js('stats'), ['loadStats', 'paintDay', 'renderBars', 'niceTop', 'refreshStats', 'barTip'], {

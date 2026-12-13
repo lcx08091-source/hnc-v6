@@ -192,6 +192,12 @@
 
 `http-manual.4` 在 `9c08789`、QEMU 无外接网卡、Linux 6.12.117 上运行。2/1 Mbps 实收 1.926/0.985 Mbps，75% 下载校准实收 1.446 Mbps。设置 101 ms 时 9 次 RTT 的中位数约 105.4 ms。100% 丢包时接收 0/9，目标队列增加 9 个丢包，清除后恢复 9/9。在线设备跳过，断开 veth 对端后只撤销目标设备，双向类、双栈标记和弱网回执都已清除。重连恢复双栈转发，两次清理后外部链完好。测试使用受控设备清单，未启动真实 Android 热点、硬件卸载或管理器。
 
+### 分析页恢复、快捷入口及列表竞态
+
+在 `a16c01f` 上，标准输入输出的接口测试通过，额外的 HTTP 回环测试发现账单请求重复。跟踪记录表明，设备页预绘会提前读取今日与近一周统计，实际进入时再读一遍。恢复分析页会重复取数，从其他页面直达 DPI 最多触发三次全量加载。改为只在实际进入、主动操作和必要轮询时请求。预绘和宽度变化保留缓存。切换子页时原导出面板被移除，打包成功后访问空元素会误报失败，已将结果提示与面板更新分开。
+
+`node test/js/stats_entry.cjs` 使用 Chromium 和隔离预览，覆盖 19 个场景，包括第十二轮刷新恰逢进入、后台响应、返回补读、缩放、导出故障和列表乱序。通过 `HNC_STATS_LOOPBACK=1 node test/js/stats_contract.cjs` 另测真实 HTTP。定向修复后，标准输入输出和回环各有 14 组、30 次 GET，均无额外统计请求。预览中模拟可见性事件。实际息屏与耗电仍需 Android 测试。
+
 ### 复核入口及交付边界
 
 在私有源码快照中运行两个模块的 `go test -count=1 ./...`、`go vet ./...`、`go test -race -count=1 -shuffle=620410 ./...`，再从根目录运行 `sh ./bin/ci_preflight.sh`、`sh ./test/run_all.sh`。页面和服务使用 `python3 test/js/run_contracts.py --ref HEAD --out <新目录>`。`test/sim/run_http_tc_lab.sh` 只用于专用内核来宾。HTTP 稳定性检查在 `daemon/hnc_httpd` 下按实际时长设定 `HNC_SOAK`，用 `go test -tags hnc_soak -run '^TestSoakHTTP$' -count=1 -timeout=12h -v .` 执行短于 12 小时的测试。长测结果与对应提交单独记录，不能跨提交累计。
