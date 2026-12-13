@@ -523,9 +523,9 @@ func TestLabelSamplesSkipsVPNConduits(t *testing.T) {
 	_, _ = refreshDynamicVPNConduits()
 
 	w := lsvNew(t)
-	w.Observe(lsvInput(lsvDay1, 10599, "com.follow.clash", "capcom.co.jp", "j1"))           // 内置 VPN 列表
-	w.Observe(lsvInput(lsvDay1, 10777, "com.rebrand.mysteryproxy", "bilibili.com", "j2"))   // 动态 TUN OwnerUid
-	w.Observe(lsvInput(lsvDay1, 10234, "tv.danmaku.bili", "api.bilibili.com", "j3"))        // 真实业务 App
+	w.Observe(lsvInput(lsvDay1, 10599, "com.follow.clash", "capcom.co.jp", "j1"))         // 内置 VPN 列表
+	w.Observe(lsvInput(lsvDay1, 10777, "com.rebrand.mysteryproxy", "bilibili.com", "j2")) // 动态 TUN OwnerUid
+	w.Observe(lsvInput(lsvDay1, 10234, "tv.danmaku.bili", "api.bilibili.com", "j3"))      // 真实业务 App
 
 	for {
 		select {
@@ -539,5 +539,61 @@ done:
 	st := w.Stats()
 	if st.Written != 1 || st.SkippedExcluded != 2 {
 		t.Fatalf("expected Written=1 SkippedExcluded=2, got %+v", st)
+	}
+}
+
+func TestLabelSamplesRotationAndFailedWrite(t *testing.T) {
+	w := lsvNew(t)
+	path := lsvPath(w, lsvDay1, labelSamplesJSONLEXT)
+	if !w.handle(lsvSample(lsvDay1, "com.x", "first.example", "j1")) {
+		t.Fatal("missing initial sample")
+	}
+	if err := os.Rename(path, path+".removed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0640); err != nil {
+		t.Fatal(err)
+	}
+	if !w.handle(lsvSample(lsvDay1, "com.x", "next.example", "j1")) {
+		t.Fatal("replacement not writable")
+	}
+	if got := lsvLines(t, path); len(got) != 1 || !strings.Contains(got[0], "next.example") {
+		t.Fatalf("wrote into replaced inode: %v", got)
+	}
+
+	first := lsvSample(lsvDay1, "com.x", "retry.example", "j1")
+	w.closeFile()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if w.handle(first) {
+		t.Fatal("write to directory reported success")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if !w.handle(first) {
+		t.Fatal("failed append marked as duplicate")
+	}
+}
+
+func TestLabelSamplesRefuseSymlink(t *testing.T) {
+	w := lsvNew(t)
+	path := lsvPath(w, lsvDay1, labelSamplesJSONLEXT)
+	target := filepath.Join(w.dir, "other")
+	if err := os.WriteFile(target, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	if w.handle(lsvSample(lsvDay1, "com.x", "first.example", "j1")) {
+		t.Fatal("accepted non-regular destination")
+	}
+	if st, err := os.Stat(target); err != nil || st.Size() != 0 {
+		t.Fatal("changed symlink target")
 	}
 }
