@@ -248,11 +248,18 @@ func main() {
 	defer syscall.Close(lockFd)
 	// 持有单实例锁时优先恢复被中断的配置事务。在确认旧文件一致前不读取配置或启动后台写者。
 	if err := recoverInterruptedBackup(*flagHNCDir); err != nil {
+		if maintenance && errors.Is(err, errRulesLockTimeout) {
+			log.Printf("cannot recover while JSON lock is held: %v", err)
+			os.Exit(75)
+		}
 		log.Fatalf("启动暂停，配置恢复失败，已保留事务现场: %v", err)
 	}
 	if *flagRollbackConfig != "" {
 		if err := rollbackConfig(*flagHNCDir, *flagRollbackConfig); err != nil {
 			log.Printf("rollback configuration failed: %v", err)
+			if errors.Is(err, errRulesLockTimeout) {
+				os.Exit(75)
+			}
 			os.Exit(65)
 		}
 		return

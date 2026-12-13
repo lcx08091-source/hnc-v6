@@ -11,7 +11,8 @@
 #       是空操作, 只为钉住时跳过同步): 模块 versionCode 与
 #       data/runtime_version 不同(= 刚升级)时, 把运行目录 bin/ daemon/
 #       webroot/ 打包到 .prev/(先写临时目录再整体换, 失败不影响开机),
-#       开始观察期; 记录新版本。返回 3 = 已钉住(pinned), 调用方跳过同步。
+#       开始观察期; 记录新版本。3 = 已钉住，沿用旧版；75 = 旧实例或升级锁忙，
+#       本次启动在配置迁移、运行目录同步和拉起新进程之前退出。
 #   hnc_rollback.sh observe <hncdir>
 #       观察期内每 30 秒调一次(哨兵): 连续 6 次(3 分钟)核心没起来
 #       (httpd 活 + 8444 在听 + watchdog 活, 任一项不满足即算这轮失败),
@@ -122,11 +123,20 @@ rb_take_runtime_lock() {
     if ! mkdir "$_guard" 2>/dev/null; then
         [ -d "$_guard" ] && [ ! -L "$_guard" ] || return 1
         set -- "$_guard"/pid.*
-        [ "$#" = 1 ] && [ -f "$1" ] && [ ! -L "$1" ] || return 1
-        _guard_pid=${1##*.}
-        case "$_guard_pid" in ''|0*|*[!0-9]*) return 1 ;; esac
-        [ ! -d "/proc/$_guard_pid" ] || return 1
-        rm -f "$1" && rmdir "$_guard" && mkdir "$_guard" || return 1
+        [ "$#" = 1 ] && [ ! -L "$1" ] || return 1
+        if [ -f "$1" ]; then
+            _guard_pid=${1##*.}
+            case "$_guard_pid" in ''|0*|*[!0-9]*) return 1 ;; esac
+            [ ! -d "/proc/$_guard_pid" ] || return 1
+            rm -f "$1" || return 1
+        else
+            # mkdir 后即被中断时留下空目录，短时间内保留给正在初始化的调用者。
+            _guard_ts=$(stat -c %Y "$_guard" 2>/dev/null) || return 1
+            _guard_now=$(date +%s) || return 1
+            case "$_guard_ts$_guard_now" in ''|*[!0-9]*) return 1 ;; esac
+            [ $((_guard_now - _guard_ts)) -ge 5 ] || return 1
+        fi
+        rmdir "$_guard" && mkdir "$_guard" || return 1
     fi
     : > "$_guard/pid.$$" || return 1
     trap 'rm -f "$_guard/pid.$$"; rmdir "$_guard" 2>/dev/null || true' EXIT
@@ -134,18 +144,28 @@ rb_take_runtime_lock() {
 
 # 中断于运行树替换时，仅将已搬走的原目录移回；配置提交完成后中断则补发
 # 版本及钉住标记。对不明目录、未知文件、链接和第三方改动一律保留现场。
-rb_resume_runtime() {
+rb_resume_runtime() (
     _rr_home="$1"; _rr_stage="$1/.rollback-runtime"
     [ ! -L "$_rr_stage" ] || return 1
     [ -e "$_rr_stage" ] || return 0
+    rb_check_instance "$1" || return 75
     [ -d "$_rr_stage" ] && [ ! -L "$_rr_stage/owner" ] && [ -f "$_rr_stage/owner" ] &&
         [ "$(cat "$_rr_stage/owner")" = hnc-v1 ] || return 1
-    for _rr_p in "$_rr_stage/"* "$_rr_stage"/.[!.]*; do
+    for _rr_p in "$_rr_stage/"* "$_rr_stage"/.[!.]* "$_rr_stage"/..?*; do
         [ ! -L "$_rr_p" ] || return 1
         [ -e "$_rr_p" ] || continue
         case "${_rr_p##*/}" in
             old|new) [ -d "$_rr_p" ] || return 1 ;;
             owner|version|pinned|committed|commit.tmp) [ -f "$_rr_p" ] || return 1 ;;
+            *) return 1 ;;
+        esac
+    done
+    for _rr_p in "$_rr_stage"/old/* "$_rr_stage"/new/*; do
+        [ ! -L "$_rr_p" ] || return 1
+        [ -e "$_rr_p" ] || continue
+        case "${_rr_p##*/}" in
+            bin|daemon|webroot) [ -d "$_rr_p" ] || return 1 ;;
+            module.prop) [ -f "$_rr_p" ] || return 1 ;;
             *) return 1 ;;
         esac
     done
@@ -171,6 +191,14 @@ rb_resume_runtime() {
             [ ! -L "$_rr_saved" ] && [ ! -L "$_rr_live" ] && [ ! -L "$_rr_new" ] || return 1
             [ -e "$_rr_saved" ] || continue
             if [ -e "$_rr_live" ]; then
+                case "$_rr_sub" in
+                    bin) _rr_file=bin/hnc_watchdog ;;
+                    webroot) _rr_file=webroot/index.html ;;
+                    daemon) _rr_file=daemon/hnc_httpd/hnc_httpd ;;
+                    module.prop) _rr_file=module.prop ;;
+                esac
+                [ ! -L "$1/$_rr_file" ] && [ ! -L "$1/.prev/$_rr_file" ] &&
+                    cmp -s "$1/$_rr_file" "$1/.prev/$_rr_file" || return 1
                 [ ! -e "$_rr_new" ] && mv "$_rr_live" "$_rr_new" || return 1
             fi
             mv "$_rr_saved" "$_rr_live" || return 1
@@ -178,7 +206,7 @@ rb_resume_runtime() {
     fi
     rb_log "rollback: recovered interrupted runtime switch"
     rm -rf "$_rr_stage"
-}
+)
 
 rb_runtime_ok() {
     for _rt_dir in "$1/bin" "$1/daemon" "$1/daemon/hnc_httpd" "$1/webroot"; do
@@ -225,17 +253,25 @@ rb_native_config() {
     return 127
 }
 
+# 在生成新快照、保留黄金底包和从旧版初始化之前检查，避免热升级覆盖活跃实例。
+# 调用者限定在子 shell 内持锁，原生命令会再次用同一把实例锁保护实际配置事务。
+rb_check_instance() {
+    if command -v flock >/dev/null 2>&1; then
+        exec 7>>"$1/run/httpd.lock"
+        flock -n -x 7 || return 75
+    elif [ -s "$1/run/httpd.pid" ]; then
+        _instance_pid=$(tr -d ' \r\n' < "$1/run/httpd.pid")
+        case "$_instance_pid" in ''|0*|*[!0-9]*) return 75 ;; esac
+        [ ! -d "/proc/$_instance_pid" ] || return 75
+    fi
+}
+
 # 旧版本没有离线命令。仅在实例锁空闲且能独占与 hnc_json 共用的目录锁时回退。
 rb_legacy_lock() {
     [ ! -e "$1/data/.hnc-restore-v1" ] && [ ! -L "$1/data/.hnc-restore-v1" ] || return 1
-    if command -v flock >/dev/null 2>&1; then
-        exec 7>>"$1/run/httpd.lock"
-        flock -n -x 7 || return 1
-    elif [ -s "$1/run/httpd.pid" ]; then
-        return 1
-    fi
+    rb_check_instance "$1" || return 75
     _rl_dir="$1/run/json.lock"
-    mkdir "$_rl_dir" || return 1
+    mkdir "$_rl_dir" || return 75
     printf '%s\n' "$$" > "$_rl_dir/pid" || { rmdir "$_rl_dir"; return 1; }
     trap 'if [ "$(cat "$_rl_dir/pid" 2>/dev/null)" = "$$" ]; then rm -f "$_rl_dir/pid"; rmdir "$_rl_dir"; fi' EXIT
 }
@@ -251,13 +287,13 @@ rb_pack_cfg_snapshot() (
     rb_native_config snapshot "$1" "$2" "$1"
     _pc_rc=$?
     case "$_pc_rc" in
-        0) [ -s "$_pc_dir/manifest.sha256" ] && [ -s "$_pc_dir/rules.json" ] &&
+        0) [ -s "$_pc_dir/manifest.sha256" ] && { [ -s "$_pc_dir/rules.json" ] || [ ! -e "$1/data/rules.json" ]; } &&
                 printf '1\n' > "$1/.prev.tmp/config.version"; return $? ;;
         127) ;;
         *) return "$_pc_rc" ;;
     esac
     rb_log "snapshot: helper unavailable, using legacy configuration snapshot"
-    rb_legacy_lock "$_pc_home" || return 1
+    rb_legacy_lock "$_pc_home" || return $?
     mkdir "$_pc_dir" || return 1
     for _pc_src in "$1/data/"*.json; do
         _pc_name=${_pc_src##*/}
@@ -407,7 +443,7 @@ rb_recover_pending() {
             rb_log "recovery: previous configuration transaction resolved"
             return 0
         fi
-        [ "$_br_rc" = 75 ] && break
+        [ "$_br_rc" = 75 ] && { rb_log "recovery: instance busy, defer startup"; return 75; }
     done
     rb_log "recovery: transaction unresolved, preserving files and stopping initialization"
     return 1
@@ -415,7 +451,9 @@ rb_recover_pending() {
 
 rb_snapshot() {
     rb_safe_home "$2" && [ ! -L "$1" ] && [ ! -L "$1/module.prop" ] || { rb_log "snapshot: unsafe paths"; return 1; }
-    rb_take_runtime_lock "$2" && rb_recover_pending "$1" "$2" && rb_resume_runtime "$2" || return 1
+    rb_take_runtime_lock "$2" || { rb_log "snapshot: upgrade lock busy, defer startup"; return 75; }
+    rb_recover_pending "$1" "$2" || return $?
+    rb_resume_runtime "$2" || return $?
     _moddir="$1"; _hnc="$2"; _d=$(rb_data "$_hnc")
     _mod_bn=$(basename "$_moddir" 2>/dev/null)
     if [ -e "$_moddir/update" ] && [ -n "$_mod_bn" ] && [ -d "${HNC_MODULES_UPDATE_ROOT:-/data/adb/modules_update}/$_mod_bn" ]; then
@@ -435,9 +473,9 @@ rb_snapshot() {
         rb_log "snapshot: pinned at $_new (module unchanged), skip sync"
         return 3
     fi
-    if [ -n "$_pin" ] && [ "$_pin" != "$_new" ]; then
-        rb_log "snapshot: new version $_new != pinned $_pin, unpin"
-        rm -f "$_d/rollback.pinned" "$_d/rollback.json" "$_d/rollback.ack" 2>/dev/null || true
+    if [ "$_new" != "$_old" ] && ! ( rb_check_instance "$_hnc" ); then
+        rb_log "snapshot: previous httpd still active, defer version $_new"
+        return 75
     fi
 
     if [ "$_new" = "$_old" ] || [ -z "$_old" ]; then
@@ -480,11 +518,20 @@ rb_snapshot() {
                 : > "$_d/rollback.lastpid_httpd" 2>/dev/null || true
                 : > "$_d/rollback.lastpid_watchdog" 2>/dev/null || true
             else
-                rb_log "snapshot WARN: pack failed, previous snapshot preserved, boot continues"
+                _pack_rc=$?
                 rm -rf "$_tmp" 2>/dev/null || true
+                if [ "$_pack_rc" = 75 ]; then
+                    rb_log "snapshot: instance became busy, defer version $_new"
+                    return 75
+                fi
+                rb_log "snapshot WARN: pack failed, previous snapshot preserved, boot continues"
                 rb_observe_cleanup "$_d"
             fi
         fi
+    fi
+    if [ -n "$_pin" ] && [ "$_pin" != "$_new" ]; then
+        rb_log "snapshot: new version $_new != pinned $_pin, unpin"
+        rm -f "$_d/rollback.pinned" "$_d/rollback.json" "$_d/rollback.ack" 2>/dev/null || true
     fi
     echo "$_new" > "$_d/runtime_version.tmp" 2>/dev/null \
         && mv -f "$_d/runtime_version.tmp" "$_d/runtime_version" 2>/dev/null \
@@ -673,8 +720,9 @@ rb_stage_runtime() {
 rb_pack_snapshot() (
     umask 077
     rm -rf "$_tmp" "$_bak" || return 1
-    rb_stage_runtime "$_hnc" "$_tmp" && rb_pack_cfg_snapshot "$_hnc" "$_moddir" &&
-        printf '%s\n' "$_old" > "$_tmp/version" || return 1
+    rb_stage_runtime "$_hnc" "$_tmp" || return 1
+    rb_pack_cfg_snapshot "$_hnc" "$_moddir" || return $?
+    printf '%s\n' "$_old" > "$_tmp/version" || return 1
     if [ -d "$_prev" ]; then
         mv "$_prev" "$_bak" || return 1
     fi

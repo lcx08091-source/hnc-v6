@@ -71,9 +71,11 @@ def scenario(binary, mode):
         run, data = home / "run", home / "data"
         cfg = home / ".prev/data_cfg"
         httpd = Path("daemon/hnc_httpd/hnc_httpd")
-        for path in (run, data, home / "bin", home / "webroot", (home / httpd).parent, (mod / httpd).parent):
+        for path in (run, data, home / "logs", home / "bin", home / "webroot", (home / httpd).parent, (mod / httpd).parent):
             path.mkdir(mode=0o700, exist_ok=True, parents=True)
         shutil.copy2(binary, mod / httpd)
+        (mod / "bin").mkdir()
+        shutil.copy2(SCRIPT, mod / "bin/hnc_rollback.sh")
         (mod / "module.prop").write_text("versionCode=6019301\n")
         (data / "runtime_version").write_text("6010001\n")
         watchdog = home / "bin/hnc_watchdog"
@@ -110,10 +112,44 @@ def scenario(binary, mode):
 
         def command(*args):
             result = subprocess.run(["sh", SCRIPT, *args], env=env, timeout=30, capture_output=True)
-            if result.returncode not in (0, 1, 3, 9):
+            if result.returncode not in (0, 1, 3, 9, 75):
                 raise RuntimeError((result, log.read_text()))
             return result.returncode
 
+        if mode == "first-install":
+            rules.unlink()
+            state.unlink()
+            (data / "runtime_version").unlink()
+            assert command("snapshot", mod, home) == 0
+            assert not (home / ".prev").exists() and not (data / "rollback.observing").exists()
+            assert not rules.exists() and (data / "runtime_version").read_text().strip() == "6019301"
+            print("PASS", mode)
+            return
+        if mode == "busy-json":
+            with (run / ".json_fd").open("a") as fd:
+                fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
+                assert command("snapshot", mod, home) == 75, log.read_text()
+                assert not (home / ".prev").exists() and not (data / "rollback.pinned").exists()
+                assert (data / "runtime_version").read_text().strip() == "6010001"
+        if mode == "busy-snapshot":
+            with (run / "httpd.lock").open("a") as fd:
+                fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
+                assert command("snapshot", mod, home) == 75, log.read_text()
+                for name in ("post-fs-data.sh", "service.sh"):
+                    body = (ROOT / name).read_text()
+                    start = body.index('if [ -e "$HNC_DIR/data/.hnc-restore-v1"')
+                    check = body.index('snapshot "$MODDIR" "$HNC_DIR"', start)
+                    end = body.index("\nfi\n", check) + 4
+                    for later in ('clsact_bpf_enabled', 'self_firewall_sync.sh', 'hnc_runtime_sync.sh" sync'):
+                        if later in body:
+                            assert end < body.index(later), name
+                    # Run just the real recovery/upgrade prefix, never Android initialization.
+                    prefix = body[start:end] + '\nexit 99\n'
+                    boot_env = dict(env, MODDIR=str(mod), HNC_DIR=str(home), LOG=str(log))
+                    result = subprocess.run(["sh", "-c", prefix], env=boot_env, timeout=5, capture_output=True)
+                    assert result.returncode == 75 and not result.stderr, (name, result)
+                assert not (home / ".prev").exists() and not (data / "rollback.pinned").exists()
+                assert (data / "runtime_version").read_text().strip() == "6010001"
         assert command("snapshot", mod, home) == 0
         assert (cfg / "manifest.sha256").stat().st_size == 65, log.read_text()
         assert not (cfg / state.name).exists() and not (cfg / "remote_tokens.json").exists()
@@ -190,7 +226,10 @@ def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
     start = time.monotonic()
     print("linux binary SHA256", hashlib.sha256(binary.read_bytes()).hexdigest())
-    for case in ("normal", "busy", "tampered", "fallback-httpd", "both-unavailable", "interrupted-swap", "interrupted-publish"):
+    for case in (
+        "first-install", "busy-snapshot", "busy-json", "normal", "busy", "tampered",
+        "fallback-httpd", "both-unavailable", "interrupted-swap", "interrupted-publish",
+    ):
         scenario(binary, case)
     print(f"elapsed_s {time.monotonic()-start:.3f}")
 
