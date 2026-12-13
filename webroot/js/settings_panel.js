@@ -158,11 +158,11 @@ function renderSettingsPanel(anim1) {
   groups.push(['模拟环境（调试）', simGroupHtml()]);
   var l = S.live || {};
   var wLabel = S.whoami && (S.whoami.session_label || S.whoami.label);
-  var HNC_UI_VC = HNC_UI_CODE;
-  var bVer = cleanVer(l.backend_version, HNC_UI_VER);
-  var bVc = cleanVer(l.backend_version_code, HNC_UI_VC);
+  var backend = moduleUpdateBuild(l.backend_version, l.backend_version_code);
+  var bVer = backend.known ? backend.version : HNC_UI_VER;
+  var bVc = backend.known ? backend.code : HNC_UI_CODE;
   var bChan = /-alpha/i.test(bVer) ? 'ALPHA 内测通道' : /-beta/i.test(bVer) ? 'BETA 公测通道' : /-rc/i.test(bVer) ? 'RC 准正式通道' : 'STABLE 稳定通道';
-  groups.push(['关于', sItem(['blue', 'info'], '版本', 'HNC 后端 · ' + bChan + ' · versionCode ' + esc(bVc), val(esc(bVer))) +
+  groups.push(['关于', sItem(['blue', 'info'], '版本', (backend.known ? 'HNC 后端 · ' : '页面版本 · 后端待确认 · ') + bChan + ' · versionCode ' + esc(bVc), val(esc(bVer))) +
     sBtn(['blue', 'refresh'], '模块更新', '稳定版 / Dev 开发版', 'module-update', '检查') +
     sBtn(['green', 'doc'], '更新日志', '查看完整变更记录', 'changelog', '查看') +
     (KSU || (S.whoami && S.whoami.authenticated === false) ? '' : '<button class="row" data-act="logout">' + gi('red', 'lock') + '<span class="tx"><div class="t">退出登录' + (wLabel ? '（' + esc(wLabel) + '）' : '') + '</div><div class="s">清除这台设备的远程访问凭据</div></span><span class="hint-a danger">退出</span></button>')]);
@@ -262,7 +262,7 @@ function renderSettingsPanel(anim1) {
       '<span class="badge b-acc">' + ({ realtime: '实时', balanced: '均衡', powersave: '省电' }[S.refreshMode]) + '</span>',
       (gMap['刷新与功耗'] || '') + (gMap['维护'] || '')),
     scard('scard-about', ['gray', 'info'], '模拟环境与关于本模块',
-      '调试模拟设备 · 后端版本 ' + esc(bVer) + ' · 模块更新与日志',
+      '调试模拟设备 · ' + (backend.known ? '后端版本 ' : '页面版本 ') + esc(bVer) + ' · 模块更新与日志',
       '<span class="badge b-gray">' + esc(bVer) + '</span>',
       (gMap['模拟环境（调试）'] || '') + (gMap['关于'] || ''))
   ];
@@ -280,7 +280,7 @@ function renderSettingsPanel(anim1) {
     lvSec('basic', '一、基础常用', '热点 · 远程 · 外观 · 告警', basicCards) +
     lvSec('adv', '二、进阶与识别', '智能识别 · 带宽队列 · 加速兜底 · 设备合并', advCards) +
     lvSec('diag', '三、诊断与系统', '自检日志 · 运行健康 · 维护备份 · 模拟与关于', diagCards) +
-    '<div class="foot hnc-build-wm" id="hnc-build-wm">' + (/-alpha/i.test(bVer) ? '<span class="wm-chan">[ALPHA]</span>' : /-beta/i.test(bVer) ? '<span class="wm-chan">[BETA]</span>' : /-rc/i.test(bVer) ? '<span class="wm-chan">[RC]</span>' : '') + '<span>HNC · ' + esc(bVer) + ' · VC ' + esc(bVc) + (bVer !== HNC_UI_VER ? ' · 页面 ' + esc(HNC_UI_VER) : '') + '</span></div></div>';
+    '<div class="foot hnc-build-wm" id="hnc-build-wm">' + (/-alpha/i.test(bVer) ? '<span class="wm-chan">[ALPHA]</span>' : /-beta/i.test(bVer) ? '<span class="wm-chan">[BETA]</span>' : /-rc/i.test(bVer) ? '<span class="wm-chan">[RC]</span>' : '') + '<span>HNC · ' + (backend.known ? '' : '页面 ') + esc(bVer) + ' · VC ' + esc(bVc) + (bVer !== HNC_UI_VER ? ' · 页面 ' + esc(HNC_UI_VER) : '') + '</span></div></div>';
   var p = $('#p-settings');
   if (!anim1 && p.firstElementChild) morph(p, h); else p.innerHTML = h;
   placeSegs(p);
@@ -431,19 +431,41 @@ function scStatusRows() {
   return sItem(['cyan', 'layers'], 'IPv6 新地址跟踪', '设备换了新的 IPv6 临时地址后是否及时纳入限速 · ' + (nb && cov ? esc(nb.value) + ' · ' : '') + when, val(esc(v6v), v6c)) +
     sItem(['gray', 'refresh'], '系统时间', '按天统计、配额、定时规则都依赖系统时间 · ' + when, val(tv, tc));
 }
+// 页面、最近一次状态和手动检查可能来自不同代次。版本号和版本码只在同一响应内成对使用。
+function moduleUpdateBuild(tag, code) {
+  var v = typeof tag === 'string' ? cleanVer(tag, '') : '';
+  var vc = typeof code === 'string' || typeof code === 'number' ? cleanVer(code, '') : '';
+  var n = /^[1-9]\d{5,8}$/.test(vc) ? Number(vc) : 0;
+  var m = /^v(\d{1,3})\.(\d{1,2})\.(\d+)(?:-(alpha|beta|rc)\.?(\d+)((?:\.\d+){0,3}))?(-(?:hf|hotfix)\d+(?:\.\d+)?)?$/.exec(v);
+  if (m && n >= 1000000 && Number(m[1]) < 6 && Math.floor(n / 10000) !== Number(m[1]) * 100 + Number(m[2])) n = 0;
+  if (m && n && Number(m[1]) >= 6) {
+    // 兼容只校验预发布区间的旧服务。单段版本码的含义与 module_update.go 一致。
+    var stage = m[4], base = stage === 'alpha' ? 9100 : stage === 'beta' ? 9200 : 9300;
+    var tail = n % 10000, series = Number(m[1]) * 100 + Number(m[2]);
+    if (Number(m[3]) >= 9100 || Math.floor(n / 10000) !== series - (stage ? 1 : 0) ||
+        (stage ? tail <= base || tail > (stage === 'rc' ? 9999 : base + 99) : tail >= 9100) ||
+        (!m[6] && !m[7] && tail !== (stage ? base + Number(m[5]) : Number(m[3])))) n = 0;
+  }
+  return { version: v, code: n, known: !!(m && n), preview: !!(m && m[4]) };
+}
+function moduleUpdateCaption(build) {
+  return (build.known ? '当前版本 ' + build.version : '页面版本 ' + HNC_UI_VER + ' · ' +
+    (build.code ? '后端版本码 ' + build.code : '后端版本待确认')) + ' · 仅在点击检查时访问 GitHub';
+}
 // 手动检查与管理器订阅分开。浏览器仅保存本地偏好，不通过 HTTP 修改模块。
 // 订阅写入由管理器独立执行，关闭弹层不能取消。重开后先等这次写入结束，再读实际订阅。
 var managerChannelWrite = null;
 function showModuleUpdate() {
   var key = 'hnc6.updateChannel', chosen = LS.get(key, '') === 'dev' ? 'dev' : 'stable';
   var subscribed = '', generation = 0, closed = false, touched = false, reload = false;
-  sheet('<h3>模块更新</h3><div class="sub">当前版本 ' + esc(cleanVer(S.live && S.live.backend_version, HNC_UI_VER)) + ' · 仅在点击检查时访问 GitHub</div>' +
+  var live = S.live || {};
+  sheet('<h3>模块更新</h3><div class="sub" id="upd-source">' + esc(moduleUpdateCaption(moduleUpdateBuild(live.backend_version, live.backend_version_code))) + '</div>' +
     '<div class="btns" role="group" aria-label="检查通道"><button class="btn press" id="upd-stable">稳定版</button><button class="btn press" id="upd-dev">Dev 开发版</button></div>' +
     '<p class="note" id="upd-desc"></p><div class="note" role="status" id="upd-result"></div>' +
     '<div class="btns"><button class="btn sec press" data-close>关闭</button><button class="btn pri press" id="upd-check">检查更新</button></div>' +
     '<div class="note" id="upd-manager"></div><button hidden class="btn sec wide press" id="upd-apply"></button>',
     { onClose: function () { closed = true; } });
-  var check = $('#upd-check'), result = $('#upd-result'), info = $('#upd-manager'), save = $('#upd-apply');
+  var source = $('#upd-source'), check = $('#upd-check'), result = $('#upd-result'), info = $('#upd-manager'), save = $('#upd-apply');
   function display() {
     var dev = chosen === 'dev';
     ['stable','dev'].forEach(function (c) {
@@ -503,14 +525,22 @@ function showModuleUpdate() {
     result.textContent = '正在检查…';
     api.get('/api/module_update', {channel: chosen}, {timeout: 12000, maxTime: 10}).then(function (r) {
       if (closed || id !== generation) return;
-      if (r.channel !== chosen || !r.version || !r.version_code) throw Error('更新信息不完整');
-      var delta = r.version_code - r.current_code;
-      var msg = !r.current_code ? '通道版本' : delta > 0 ? '发现新版本' : delta < 0 ? '当前版本较新，通道版本' : '已是最新版本';
-      result.textContent = msg + ' ' + r.version + (r.preview ? '（预发布）' : '（正式版）');
-      var link = r.download_url || r.release_url;
-      if (!link || !/^https:\/\/github\.com\/lcx08091-source\/hnc-v6\/releases\//.test(link) || delta < 0) return;
+      var release = moduleUpdateBuild(r.version, r.version_code);
+      if (r.channel !== chosen || !release.known || (chosen === 'stable' && release.preview) ||
+          (typeof r.preview === 'boolean' && r.preview !== release.preview) ||
+          (typeof r.prerelease === 'boolean' && r.prerelease !== release.preview)) throw Error('更新信息不完整或与通道不符');
+      var current = moduleUpdateBuild(r.current || r.current_version, r.current_code);
+      source.textContent = moduleUpdateCaption(current);
+      var delta = release.code - current.code;
+      var msg = !current.code ? '通道版本' : delta > 0 ? '发现新版本' : delta < 0 ? '当前版本较新，通道版本' : '已是最新版本';
+      result.textContent = msg + ' ' + release.version + (release.preview ? '（预发布）' : '（正式版）');
+      var base = 'https://github.com/lcx08091-source/hnc-v6/releases/';
+      var asset = base + 'download/' + release.version + '/HNC-' + release.version.replace(/\./g, '_');
+      var download = r.download_url === asset + '-arm64.zip' || r.download_url === asset + '-armv7.zip';
+      var link = download ? r.download_url : r.release_url === base + 'tag/' + release.version ? r.release_url : '';
+      if (!link || delta < 0) return;
       var copy = document.createElement('button');
-      copy.className = 'btn sec wide press'; copy.textContent = r.download_url ? '复制适配本机的安装包链接' : '复制 GitHub 发布页链接';
+      copy.className = 'btn sec wide press'; copy.textContent = download ? '复制适配本机的安装包链接' : '复制 GitHub 发布页链接';
       copy.onclick = function () { copyText(link).then(function (ok) { toast(ok ? '已复制' : '复制失败'); }); };
       result.appendChild(copy);
     }).catch(function (e) { if (!closed && id === generation) result.textContent = errText(e); })

@@ -1473,8 +1473,16 @@
     '/api/dpi_startup': function () { return { ok: true, stats: { events_total: 342 }, learned: [['抖音', 'douyin', 14, 5], ['微信', 'wechat', 22, 4], ['B站', 'bilibili', 9, 4], ['王者荣耀', 'honor_of_kings', 6, 3], ['高德地图', 'amap', 5, 3], ['小红书', 'xiaohongshu', 4, 3], ['淘宝', 'taobao', 3, 2]].map(function (x) { return { name: x[0], app_id: x[1], starts: x[2], feat: x[3], usable: true }; }) }; },
     '/api/whoami': function () { return { ok: true, authenticated: true, token_id: '7f3a9c21', session_label: '演示浏览器 · Safari', label: '演示浏览器 · Safari', ip_hint: '192.168.43.31', created: T - 86400, last_seen: now() }; },
     '/api/module_update': function (q) {
-      var meta = window.__HNC_MOCK_META || {};
-      return {channel: q.channel === 'dev' ? 'dev' : 'stable', version: meta.version, version_code: Number(meta.versionCode) || 1, current_code: Number(meta.versionCode) || 1, preview: false};
+      var meta = window.__HNC_MOCK_META || {}, dev = q.channel === 'dev';
+      var version = meta.version, code = Number(meta.versionCode);
+      if (!dev && /-(alpha|beta|rc)/.test(version)) {
+        // 预览只读取本地内嵌的正式版记录，不构造安装包链接。
+        var stable = /data-version="(v\d+\.\d+\.\d+)"\s+data-version-code="(\d+)"/.exec(window.__HNC_MOCK_CHANGELOG || '');
+        if (!stable) throw err('演示模式没有稳定版记录', 503);
+        version = stable[1]; code = Number(stable[2]);
+      }
+      return {channel:dev?'dev':'stable', current:meta.version, current_code:Number(meta.versionCode),
+        version:version, version_code:code, preview:/-(alpha|beta|rc)/.test(version)};
     },
     '/api/power': function () {
       return { ts: now(), sampled_at: now(), available: true, reason_code: '', sample_every_s: 300, samples: 12, level: 'active', level_label: '活跃',
