@@ -142,6 +142,24 @@ func TestLimitIsolatedKernel(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer closeRTNetlinkSocket(fd)
+		// 一个已归属的设备类上，第三方也可能更换队列。即使类型相同也不能迁移或删掉它。
+		show("qdisc replace dev wlan2 parent 1:5 handle 77ab: fq_codel")
+		beforeLeaf := show("qdisc show dev wlan2")
+		beforeRate := show("class show dev wlan2")
+		beforeFilter := show("filter show dev wlan2 parent 1:")
+		if err := nlUpsertDeviceHTBWithDir(dir, idx, 5, 2500000, 2500000, 0, 0, 0, mark, mask, "192.168.43.5", false); err == nil {
+			t.Fatal("upsert accepted an OEM leaf")
+		}
+		if err := nlDeleteDeviceHTB(dir, idx, 5, mark, mask); err == nil {
+			t.Fatal("deleted a class holding an OEM leaf")
+		}
+		if n, err := cleanupOwnedHTB(dir, "wlan2", fd, idx, false, nil, nil); err == nil || n != 0 {
+			t.Fatalf("stale cleanup modified OEM leaf n=%d err=%v", n, err)
+		}
+		if show("qdisc show dev wlan2") != beforeLeaf || show("class show dev wlan2") != beforeRate || show("filter show dev wlan2 parent 1:") != beforeFilter {
+			t.Fatal("foreign leaf or related rules changed")
+		}
+		show("qdisc del dev wlan2 parent 1:5 handle 77ab:")
 		for _, ip := range []string{"2001:db8::5", "2001:db8::6", "2001:db8::6"} {
 			if n, err := syncOwnedDeviceV6(dir, fd, idx, 5, []net.IP{net.ParseIP(ip)}, false); err != nil || n != 1 {
 				t.Fatalf("IPv6 %s=%d %v", ip, n, err)

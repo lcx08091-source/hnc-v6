@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -135,6 +134,10 @@ func inspectRootDevice(fd, idx int, dir string, minor uint16, mark, mask uint32,
 		mid: mid, classID: rtnlHtbRootMaj | uint32(minor), mark: mark, mask: mask, uplink: link.Name == "ifb0",
 		marker: filepath.Join(dir, "run", fmt.Sprintf("tc_class_owned_%s.%d.%x", link.Name, idx, minor)),
 	}
+	main, alt := deviceLeafHandles(res.classID, res.uplink)
+	if _, err := managedLeaf(qdiscs, res.classID, main, alt); err != nil {
+		return res, err
+	}
 	dump, err := deviceRootFiltersOnSocket(fd, idx)
 	if err != nil {
 		return res, err
@@ -152,7 +155,7 @@ func inspectRootDevice(fd, idx int, dir string, minor uint16, mark, mask uint32,
 				return res, nil
 			}
 		}
-		if b, err := os.ReadFile(res.marker); err != nil || strings.TrimSpace(string(b)) != fmt.Sprintf("%x", minor) {
+		if b, _, err := readBackupRegular(res.marker, 128); err != nil || strings.TrimSpace(string(b)) != fmt.Sprintf("%x", minor) {
 			return res, fmt.Errorf("tc: no ownership proof for 1:%x", minor)
 		}
 	}
@@ -224,41 +227,58 @@ func (t *rootDeviceTarget) readBack(fd, idx int, ipv4 string, present bool) erro
 	return nil
 }
 
-// tc 不允许不同的 qdisc kind 重用同一 handle。与 tc_manager 使用相同的主、备号段。
-// 不向已被别的类占用的 handle 发送 replace，以免内核把其他队列移过来。
-func deviceLeafTarget(qdiscs []rtnlQdiscBrief, parent uint32, uplink bool, aqm string) (uint32, error) {
+func deviceLeafHandles(parent uint32, uplink bool) (uint32, uint32) {
 	base := uint32(0x1000)
 	if uplink {
 		base = 0x2000
 	}
 	main := (base + (parent & 0xfff)) << 16
-	alt := main + 0x20000000
+	return main, main + 0x20000000
+}
+
+// 同类队列不等于 HNC 叶。只接受本方向的主/备句柄或内核自动生成的 0: 默认叶。
+// replace 一个被其他 class 使用的句柄可能迁移那个 class 的队列。
+func managedLeaf(qdiscs []rtnlQdiscBrief, parent, main, alt uint32) (rtnlQdiscBrief, error) {
 	var leaf rtnlQdiscBrief
 	for _, q := range qdiscs {
-		if q.parent == parent {
-			leaf = q
+		if q.parent != parent {
+			if q.handle == main || q.handle == alt {
+				return leaf, fmt.Errorf("tc: leaf %x: occupied by %s", q.handle>>16, formatTCHandle(q.parent))
+			}
+			continue
 		}
+		if leaf.kind != "" || q.handle != 0 && q.handle != main && q.handle != alt {
+			return leaf, fmt.Errorf("tc: ambiguous or foreign leaf %x: on %s", q.handle>>16, formatTCHandle(parent))
+		}
+		switch q.kind {
+		case "pfifo", "pfifo_fast", "bfifo", "fq", "fq_codel", "sfq":
+		case "netem", "cake":
+			if q.handle == 0 {
+				return leaf, fmt.Errorf("tc: cannot prove ownership of %s 0:", q.kind)
+			}
+		default:
+			return leaf, fmt.Errorf("tc: foreign leaf %q", q.kind)
+		}
+		leaf = q
 	}
-	switch leaf.kind {
-	case "", "pfifo", "pfifo_fast", "bfifo", "fq", "fq_codel", "sfq":
-	case "netem", "cake":
+	return leaf, nil
+}
+
+// tc 不允许不同的 qdisc kind 重用同一 handle。与 tc_manager 使用相同的主、备号段。
+func deviceLeafTarget(qdiscs []rtnlQdiscBrief, parent uint32, uplink bool, aqm string) (uint32, error) {
+	main, alt := deviceLeafHandles(parent, uplink)
+	leaf, err := managedLeaf(qdiscs, parent, main, alt)
+	if err != nil {
+		return 0, err
+	}
+	if leaf.kind == "netem" || leaf.kind == "cake" {
 		return 0, nil
-	default:
-		return 0, fmt.Errorf("tc: foreign leaf %q", leaf.kind)
 	}
-	if leaf.kind != "" {
-		if aqm == "off" && leaf.kind == "pfifo" || aqm != "off" && (leaf.kind == "fq" || leaf.kind == "fq_codel" || leaf.kind == "sfq") {
-			return 0, nil
-		}
+	if aqm == "off" && leaf.kind == "pfifo" || aqm != "off" && (leaf.kind == "fq" || leaf.kind == "fq_codel" || leaf.kind == "sfq") {
+		return 0, nil
 	}
-	handle := main
 	if leaf.handle == main {
-		handle = alt
+		return alt, nil
 	}
-	for _, q := range qdiscs {
-		if q.parent != parent && q.handle == handle {
-			return 0, fmt.Errorf("tc: leaf %x: occupied", handle>>16)
-		}
-	}
-	return handle, nil
+	return main, nil
 }

@@ -120,3 +120,45 @@ func TestDeviceFilterConflictIsNotOwnership(t *testing.T) {
 		}
 	}
 }
+
+func TestDeviceLeafRejectsOtherOwnerEvenWhenKindMatches(t *testing.T) {
+	const parent = 0x10005
+	for _, bad := range []rtnlQdiscBrief{
+		{parent: parent, handle: 0x55550000, kind: "fq_codel"},
+		{parent: parent, handle: 0x20050000, kind: "netem"},
+		{parent: parent, handle: 0x55550000, kind: "cake"},
+		{parent: parent, handle: 0x10050001, kind: "pfifo"},
+		{parent: parent, kind: "netem"},
+		{parent: parent, kind: "unknown"},
+	} {
+		if got, err := deviceLeafTarget([]rtnlQdiscBrief{bad}, parent, false, "auto"); err == nil {
+			t.Errorf("accepted foreign leaf %+v, handle %08x", bad, got)
+		}
+		if staleLeafOwned(staleHTBEvidence{leaves: map[uint32]rtnlQdiscBrief{parent: bad}}, parent, 5, true, false) {
+			t.Errorf("would delete foreign leaf %+v", bad)
+		}
+	}
+	for _, q := range []rtnlQdiscBrief{
+		{parent: parent, kind: "pfifo"}, {parent: parent, handle: 0x10050000, kind: "netem"}, {parent: parent, handle: 0x30050000, kind: "cake"},
+	} {
+		if _, err := deviceLeafTarget([]rtnlQdiscBrief{q}, parent, false, "auto"); err != nil {
+			t.Fatalf("owned or default leaf rejected %+v %v", q, err)
+		}
+		if !staleLeafOwned(staleHTBEvidence{leaves: map[uint32]rtnlQdiscBrief{parent: q}}, parent, 5, true, false) {
+			t.Errorf("could not clean owned leaf %+v", q)
+		}
+	}
+}
+
+func TestDeviceLeafRejectsAmbiguousParentAndAlternateCollision(t *testing.T) {
+	const parent = 0x10005
+	current := rtnlQdiscBrief{parent: parent, handle: 0x10050000, kind: "fq_codel"}
+	for _, other := range []rtnlQdiscBrief{
+		{parent: parent, handle: 0x30050000, kind: "pfifo"},
+		{parent: 0x10008, handle: 0x30050000, kind: "pfifo"},
+	} {
+		if _, err := deviceLeafTarget([]rtnlQdiscBrief{current, other}, parent, false, "auto"); err == nil {
+			t.Fatalf("missed conflict %+v", other)
+		}
+	}
+}

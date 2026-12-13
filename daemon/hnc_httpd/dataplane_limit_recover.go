@@ -36,6 +36,9 @@ func readStaleHTBEvidence(dir, iface string, fd, idx int, existing map[string]HT
 	}
 	for _, q := range qdiscs {
 		if q.parent&0xffff0000 == rtnlHtbRootMaj {
+			if _, duplicate := ev.leaves[q.parent]; duplicate {
+				return ev, fmt.Errorf("同一父类 %s 出现多个叶子", formatTCHandle(q.parent))
+			}
 			ev.leaves[q.parent] = q
 		}
 	}
@@ -49,7 +52,7 @@ func readStaleHTBEvidence(dir, iface string, fd, idx int, existing map[string]HT
 		}
 		minor := uint16(st.HandleRaw)
 		if st.ParentRaw == rtnlHtbRootCls && !isReservedRootHTBMinor(minor) {
-			b, e := os.ReadFile(classProofPath(dir, iface, idx, minor))
+			b, _, e := readBackupRegular(classProofPath(dir, iface, idx, minor), 128)
 			ev.marker[minor] = e == nil && strings.TrimSpace(string(b)) == fmt.Sprintf("%x", minor)
 			ev.filters[st.HandleRaw], err = nlReadTCFilters(fd, idx, st.HandleRaw)
 			if err != nil {
@@ -123,31 +126,24 @@ func matchesAppChild(mid int, minor uint16, f tcIngressFilter) bool {
 
 func staleLeafOwned(ev staleHTBEvidence, parent uint32, mid int, device, up bool) bool {
 	q, ok := ev.leaves[parent]
-	if !ok || q.handle == 0 {
+	if !ok {
 		return true
-	} // 无显式叶子或内核默认队列。
+	}
+	if device {
+		main, alt := deviceLeafHandles(parent, up)
+		q.parent = parent
+		_, err := managedLeaf([]rtnlQdiscBrief{q}, parent, main, alt)
+		return err == nil
+	}
 	switch q.kind {
 	case "fq_codel", "fq", "sfq", "pfifo", "pfifo_fast", "bfifo":
-	case "cake", "netem":
-		if !device {
-			return false
-		}
 	default:
 		return false
 	}
-	minor := uint16(parent)
-	if device {
-		base := uint32(0x1000)
-		if up {
-			base = 0x2000
-		}
-		for _, offset := range []uint32{0, 0x1000, 0x2000} {
-			if q.handle == (base+offset+uint32(minor))<<16 {
-				return true
-			}
-		}
-		return false
+	if q.handle == 0 {
+		return true
 	}
+	minor := uint16(parent)
 	if q.handle == uint32(minor)<<16 || q.handle == (uint32(minor)<<16)+0x30000000 {
 		return true
 	}
@@ -408,6 +404,14 @@ func restoreOwnedSubtree(dir, iface string, fd, idx, mid int, needV6 bool, batch
 	if err != nil {
 		return 0, err
 	}
+	mark, mask := readDeviceMarkSpec(dir, mid)
+	current, err := inspectRootDevice(fd, idx, dir, minor, mark, mask, leaves, classes)
+	if err != nil {
+		return 0, err
+	}
+	if !current.exists || current.uplink {
+		return 0, errors.New("应用子树缺少已核验的下行设备父类")
+	}
 	want := extractBatchParentCeilRates(batch)
 	delete(want, parent)
 	if len(want) == 0 {
@@ -418,6 +422,22 @@ func restoreOwnedSubtree(dir, iface string, fd, idx, mid int, needV6 bool, batch
 			return 0, fmt.Errorf("设备 1:%x 存在非 HNC 过滤器", minor)
 		}
 	}
+	for _, cl := range classes {
+		if cl.ParentRaw != parent {
+			continue
+		}
+		signed := false
+		for _, f := range before {
+			if f.classID == cl.HandleRaw && matchesAppChild(mid, uint16(cl.HandleRaw), f) {
+				signed = true
+				break
+			}
+		}
+		if !signed {
+			return 0, fmt.Errorf("设备子类 %s 缺少 HNC 过滤器", cl.ClassID)
+		}
+	}
+	wantLeaf := make(map[uint32]uint32)
 	var filtered [][]byte
 	for _, msg := range batch {
 		if len(msg) < 36 || int(binary.LittleEndian.Uint32(msg[20:])) != idx {
@@ -467,19 +487,20 @@ func restoreOwnedSubtree(dir, iface string, fd, idx, mid int, needV6 bool, batch
 				return 0, errors.New("应用叶子配置损坏")
 			}
 			kind := rtnlCString(attrs[rtnlTcaKind])
-			for _, q := range leaves {
-				if q.parent == p && q.handle == h && kind != q.kind {
-					h += 0x30000000
-					msg = append([]byte(nil), msg...)
-					binary.LittleEndian.PutUint32(msg[24:], h)
-					break
-				}
+			alt := h + 0x30000000
+			cur, e := managedLeaf(leaves, p, h, alt)
+			if e != nil {
+				return 0, e
 			}
-			for _, q := range leaves {
-				if q.handle == h && q.parent != p {
-					return 0, fmt.Errorf("叶子句柄 %x 已被占用", h)
-				}
+			if cur.kind == "netem" || cur.kind == "cake" {
+				return 0, fmt.Errorf("应用子类 %s 有外部叶子", formatTCHandle(p))
 			}
+			if (cur.handle == h && kind != cur.kind) || (cur.handle == alt && kind == cur.kind) {
+				h = alt
+				msg = append([]byte(nil), msg...)
+				binary.LittleEndian.PutUint32(msg[24:], h)
+			}
+			wantLeaf[p] = h
 		default:
 			return 0, errors.New("拒绝非应用子树消息")
 		}
@@ -496,6 +517,25 @@ func restoreOwnedSubtree(dir, iface string, fd, idx, mid int, needV6 bool, batch
 	attached, err := nlReadTCFilters(fd, idx, parent)
 	if err != nil {
 		return sent, err
+	}
+	installed, err := rtnlDumpQdiscsOnSocket(fd, idx)
+	if err != nil {
+		return sent, err
+	}
+	for p, h := range wantLeaf {
+		verified := false
+		for _, q := range installed {
+			if q.parent != p || q.handle != h {
+				continue
+			}
+			switch q.kind {
+			case "fq_codel", "fq", "sfq", "pfifo":
+				verified = true
+			}
+		}
+		if !verified {
+			return sent, fmt.Errorf("应用子类 %s 的叶子未挂载", formatTCHandle(p))
+		}
 	}
 	for class, rate := range want {
 		stat, ok := after[formatTCHandle(class)]
