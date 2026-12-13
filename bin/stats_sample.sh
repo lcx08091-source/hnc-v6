@@ -144,7 +144,7 @@ _check_daily_rollup() {
         log "date changed: $last_date -> $today, triggering rollup"
         # 归档器独立取锁。返回后复查上次日期，避免覆盖另一个成功发布的新标记。
         _stats_unlock || return 1
-        if ! sh "$HNC_DIR/bin/stats_rollup.sh" "$last_date" >> "$LOG" 2>&1; then
+        if ! HNC_STATS_SAMPLE_TS="$ts" sh "$HNC_DIR/bin/stats_rollup.sh" "$last_date" >> "$LOG" 2>&1; then
             log "ERROR: rollup failed, keeping stats_last_date=$last_date for retry"
             return 1
         fi

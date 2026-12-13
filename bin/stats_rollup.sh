@@ -389,10 +389,22 @@ for window in "$RAW_RETAIN_HOURS" "$DAILY_RETAIN_DAYS" "${BACKUP_RETAIN_DAYS:-7}
     case "$window" in ''|*[!0-9]*) log "ERROR: invalid retention"; exit 1 ;; esac
 done
 
-# v5.20: 时钟不可信时整轮跳过 —— raw/daily 保留期清理用当前时间算截止点(跑到
-# 未来的时钟会把历史全删), .backup-YYYYMMDD 也会用错的日期。见 hnc_clock.sh。
+# 从采样到裁剪使用同一个已核验的时刻。长时间排序后复查高水位和
+# 当前墙钟，防止时钟回拨或前跳把尚应保留的记录当成过期历史。
+_stats_rollup_clock_ok() {
+    local wall delta
+    [ -n "$NOW_TS" ] && hnc_clock_sane "$NOW_TS" &&
+        wall=$(hnc_clock_now) && [ -n "$wall" ] || return 1
+    [ "$wall" != "$NOW_TS" ] || return 0
+    hnc_clock_sane "$wall" || return 1
+    delta=$((wall-NOW_TS))
+    [ "$delta" -ge "$((0-HNC_CLOCK_JUMP))" ] && [ "$delta" -le "$HNC_CLOCK_JUMP" ]
+}
+
 _stats_load_clock || { log "ERROR: 请检查 bin/hnc_clock.sh，未归档或裁剪记录"; exit 1; }
-if ! hnc_clock_sane; then
+NOW_TS=${HNC_STATS_SAMPLE_TS:-}
+[ -n "$NOW_TS" ] || NOW_TS=$(hnc_clock_now) || exit 1
+if ! _stats_rollup_clock_ok; then
     # 采样器以退出码确认日表已提交，时钟改变后跳过归档不能返回成功。
     log "clock not trustworthy (now=$(date +%s 2>/dev/null) high_water=$(hnc_clock_hwm)), rollup skipped"
     exit 1
@@ -400,7 +412,7 @@ fi
 
 TARGET_DATE=${1:-}
 if [ -z "$TARGET_DATE" ]; then
-    now=$(hnc_clock_now) && today=$(_stats_local_date "$now") &&
+    today=$(_stats_local_date "$NOW_TS") &&
         first=$(_stats_day_edge "$today" start) &&
         TARGET_DATE=$(_stats_local_date "$((first-1))") || {
         log "ERROR: 无法验证本地昨日，请检查 date 和时区设置，原件已保留"
@@ -588,8 +600,6 @@ log "aggregated $agg_count device-days for $TARGET_DATE"
 
 # ═══════════════════════════════════════════════════════════════
 # 3. 先把两张表全部暂存到同一文件系统。任一读取或写入失败均不裁剪原始计数。
-NOW_TS=$(date +%s) || exit 1
-case "$NOW_TS" in ''|*[!0-9]*) exit 1 ;; esac
 CUTOFF=$(awk -v now="$NOW_TS" -v h="$RAW_RETAIN_HOURS" 'BEGIN { printf "%.0f\n", now - h * 3600 }') || exit 1
 awk -v cutoff="$CUTOFF" '
     match($0, /"ts"[[:space:]]*:[[:space:]]*[0-9]+/) {
@@ -598,6 +608,7 @@ awk -v cutoff="$CUTOFF" '
     }' "$RAW_FILE" > "$WORK/raw" || exit 1
 _stats_file "$WORK/raw" "$_stats_raw_limit" || exit 1
 
+publish_daily=0
 if [ -f "$DAILY_FILE" ] || [ -s "$AGG_TMP" ]; then
     DAILY_CUTOFF_TS=$(awk -v now="$NOW_TS" -v d="$DAILY_RETAIN_DAYS" 'BEGIN { printf "%.0f\n", now - d * 86400 }') || exit 1
     CUTOFF_DATE=$(_stats_local_date "$DAILY_CUTOFF_TS") || {
@@ -618,6 +629,10 @@ if [ -f "$DAILY_FILE" ] || [ -s "$AGG_TMP" ]; then
         log "ERROR: 请检查 stats_daily.jsonl 的 16 MiB 文件上限、64 KiB 行上限和 data 可用空间，原件已保留"
         exit 1
     }
+    publish_daily=1
+fi
+_stats_rollup_clock_ok || { log "ERROR: 归档期间时钟变化，保留原件和待重试日期"; exit 1; }
+if [ "$publish_daily" = 1 ]; then
     # 先发布 daily。若替换 raw 失败，原始计数仍在，下一轮可以按日期幂等重算。
     _stats_owned && _stats_file "$DAILY_FILE" && mv -f "$WORK/daily" "$DAILY_FILE" || exit 1
 fi

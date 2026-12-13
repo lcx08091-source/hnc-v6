@@ -216,6 +216,45 @@ if stats620_call sample && [ -d "$st/data/clock_hwm.tmp.$(cat "$st/old-pid")" ] 
     grep -Fq '"rx":41,"tx":14' "$raw" && grep -qx "$today" "$marker"; then test_pass
 else test_fail "废弃临时文件被接管或阻塞了新写入器"; fi
 
+for change in clock hwm handoff; do
+    test_start "归档期间时钟跳变，不能按新时钟裁剪或提前确认日期 ($change)"
+    stats620_seed
+    stats620_raw
+    echo "$mid" > "$marker"
+    echo "$change" > "$st/clock-change"
+    cat >> "$st/hooks" <<'CLOCK_GUARD'
+sh() {
+    case "$1" in
+        */stats_rollup.sh)
+            if [ -f "$HNC_DIR/clock-change" ] && [ "$(cat "$HNC_DIR/clock-change")" = handoff ]; then
+                HNC_CLOCK_NOW=2145916700 command sh -c '. "$HNC_DIR/hooks"; . "$0"' "$@"
+                return
+            fi
+            command sh -c '. "$HNC_DIR/hooks"; . "$0"' "$@" ;;
+        *) command sh "$@" ;;
+    esac
+}
+sort() {
+    command sort "$@" || return 1
+    [ -f "$HNC_DIR/clock-change" ] || return 0
+    case "$(cat "$HNC_DIR/clock-change")" in
+        hwm) echo 2145916700 > "$HNC_DIR/data/clock_hwm" ;;
+        clock) echo jump > "$HNC_DIR/jumped" ;;
+    esac
+}
+date() {
+    if [ "$1" = +%s ] && [ -s "$HNC_DIR/jumped" ]; then echo 2145916700
+    else command date "$@"; fi
+}
+CLOCK_GUARD
+    if stats620_rejected sample && grep -qx "$mid" "$marker" &&
+        cmp -s "$raw" "$st/original-raw" && cmp -s "$daily" "$st/original-daily" &&
+        rm -f "$st/clock-change" "$st/jumped" "$st/data/clock_hwm" &&
+        stats620_call sample && grep -qx "$today" "$marker" &&
+        grep -Fq '"rx":500,"tx":40' "$daily" && grep -Fq '"rx":41,"tx":14' "$raw"; then test_pass
+    else test_fail "日表或原始记录已变动，或时钟恢复后无法继续"; fi
+done
+
 for len in 64 65; do
     test_start "采样和归档与时钟辅助共用 64 字节高水位上限 ($len)"
     stats620_seed
