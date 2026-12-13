@@ -18,10 +18,13 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	"hnc.io/dpid/output"
 )
@@ -185,24 +188,36 @@ func appLimitIncludeShared(hncDir string) bool {
 func loadIPAppFlat(hncDir string) map[string][]string {
 	noteAppLimitDir(hncDir)
 	out := map[string][]string{}
-	f, err := os.Open(filepath.Join(hncDir, ipAppMapFlatRelPath))
+	f, err := os.OpenFile(filepath.Join(hncDir, ipAppMapFlatRelPath), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return out
 	}
 	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 1<<20 || !freshDPIObservation(st.ModTime().Unix(), time.Now().Unix()) {
+		return out
+	}
 	seen := map[string]bool{}
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		fs := strings.Fields(sc.Text())
-		if len(fs) < 2 || strings.HasPrefix(fs[0], "#") {
+		if len(fs) != 2 || strings.HasPrefix(fs[0], "#") || !validAppID(fs[1]) {
 			continue
 		}
+		addr, err := netip.ParseAddr(fs[0])
+		if err != nil || addr.Zone() != "" || !addr.IsGlobalUnicast() || addr.IsPrivate() {
+			continue
+		}
+		fs[0] = addr.Unmap().String()
 		k := fs[1] + " " + fs[0]
 		if seen[k] {
 			continue
 		}
 		seen[k] = true
 		out[fs[1]] = append(out[fs[1]], fs[0])
+	}
+	if sc.Err() != nil {
+		return map[string][]string{}
 	}
 	return out
 }
@@ -252,7 +267,9 @@ type appLimitView struct {
 	AppLimitItem
 	IPsTotal         int    `json:"ips_total"`
 	IPsSharedSkipped int    `json:"ips_shared_skipped"`
-	IPsLimited       int    `json:"ips_limited"`
+	IPsLimited       int    `json:"ips_limited"` // 旧接口的候选数别名，非内核回读。
+	IPsCandidates    int    `json:"ips_candidates"`
+	IPEffectVerified bool   `json:"ip_effect_verified"`
 	IPStatsSource    string `json:"ip_stats_source"` // computed | sim
 }
 
@@ -270,7 +287,8 @@ func appLimitViews(items []AppLimitItem, realN int, appIPs map[string][]string, 
 		kept, shared := appLimitSplitShared(it.AppID, ips, nameApp, includeShared)
 		v.IPsTotal = len(ips)
 		v.IPsSharedSkipped = len(shared)
-		v.IPsLimited = len(kept)
+		v.IPsCandidates = len(kept)
+		v.IPsLimited = v.IPsCandidates
 		out = append(out, v)
 	}
 	return out

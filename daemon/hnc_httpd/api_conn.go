@@ -773,20 +773,23 @@ type ipName struct {
 // loadIPNames 读 IP→域名: dpid 的 dpi_ipname.json(v6.x 起 nDPI 实验已移除, 不再读 ip_to_host.json)
 func (s *server) loadIPNames() map[string]ipName {
 	out := map[string]ipName{}
-	if raw, err := s.jsonCache.read(filepath.Join(s.hncDir, "run", "dpi_ipname.json")); err == nil {
+	now := time.Now().Unix()
+	path := filepath.Join(s.hncDir, "run", "dpi_ipname.json")
+	if raw, err := s.jsonCache.read(path); err == nil {
+		legacyFresh := freshDPIFile(path, now)
 		if root, ok := raw.(map[string]interface{}); ok {
 			if ents, ok := root["entries"].(map[string]interface{}); ok {
 				for ip, v := range ents {
 					m, _ := v.(map[string]interface{})
+					if !currentDPIName(m, now, legacyFresh) {
+						continue
+					}
 					if name := asString(m["name"]); name != "" {
 						src := asString(m["src"])
 						if src == "" {
 							src = "dns"
 						}
 						ts, _ := toInt64(m["ts"])
-						if ts == 0 {
-							ts, _ = toInt64(m["exp"])
-						}
 						out[ip] = ipName{Name: name, Src: src, Ts: ts, App: asString(m["app"]),
 							AppName: asString(m["app_name"]), Category: asString(m["category"])}
 					}
@@ -803,14 +806,25 @@ type ipApp struct{ ID, Name, Category string }
 
 func (s *server) loadIPApps() map[string]ipApp {
 	out := map[string]ipApp{}
-	raw, err := s.jsonCache.read(filepath.Join(s.hncDir, "run", "ip_app_map.json"))
+	now := time.Now().Unix()
+	path := filepath.Join(s.hncDir, "run", "ip_app_map.json")
+	raw, err := s.jsonCache.read(path)
 	if err != nil {
 		return out
 	}
 	root, _ := raw.(map[string]interface{})
+	_, hasEpoch := root["generated_ts"]
+	generated, _ := toInt64(root["generated_ts"])
+	if hasEpoch && !freshDPIObservation(generated, now) {
+		return out
+	}
+	legacyFresh := !hasEpoch && freshDPIFile(path, now)
 	list, _ := root["entries"].([]interface{})
 	for _, it := range list {
 		m, _ := it.(map[string]interface{})
+		if !currentDPIApp(m, now, legacyFresh, hasEpoch) {
+			continue
+		}
 		ip := asString(m["ip"])
 		if ip == "" {
 			continue
@@ -826,56 +840,7 @@ func (s *server) loadIPApps() map[string]ipApp {
 
 // deviceIPsByMAC: MAC(小写) → 该设备所有已知 IP(devices.json 的 ip + dpid 见过的 client_ips)
 func (s *server) deviceIPsByMAC() map[string][]string {
-	out := map[string][]string{}
-	add := func(mac, ip string) {
-		mac = strings.ToLower(strings.TrimSpace(mac))
-		ip = strings.TrimSpace(ip)
-		if mac == "" || ip == "" || ip == "-" {
-			return
-		}
-		if addr, err := netip.ParseAddr(ip); err == nil {
-			ip = addr.String()
-		} else {
-			return
-		}
-		for _, x := range out[mac] {
-			if x == ip {
-				return
-			}
-		}
-		out[mac] = append(out[mac], ip)
-	}
-	if raw, err := s.jsonCache.read(filepath.Join(s.hncDir, "data", "devices.json")); err == nil {
-		if m, ok := raw.(map[string]interface{}); ok {
-			for mac, v := range m {
-				d, _ := v.(map[string]interface{})
-				add(mac, asString(d["ip"]))
-			}
-		}
-	}
-	if raw, err := s.jsonCache.read(filepath.Join(s.hncDir, "run", "dpi_state.json")); err == nil {
-		root, _ := raw.(map[string]interface{})
-		cl, _ := root["clients"].(map[string]interface{})
-		for _, v := range cl {
-			c, _ := v.(map[string]interface{})
-			mac := asString(c["client_mac"])
-			add(mac, asString(c["client_ip"]))
-			if ips, ok := c["client_ips"].([]interface{}); ok {
-				for _, ip := range ips {
-					add(mac, asString(ip))
-				}
-			}
-		}
-	}
-	if s.simActive() {
-		views, _ := s.simViews(time.Now())
-		for i := range views {
-			if !views[i].D.Offline {
-				add(views[i].D.MAC, views[i].D.IP)
-			}
-		}
-	}
-	return out
+	return s.currentDeviceIPs(time.Now())
 }
 
 // ─── handler ──────────────────────────────────────────────────────────
@@ -1166,14 +1131,16 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ips := ipsBy[mac]
-	if q := strings.TrimSpace(r.URL.Query().Get("ip")); q != "" {
-		if addr, err := netip.ParseAddr(q); err == nil {
-			ips = append(ips, addr.String())
-		}
-	}
 	mine := map[string]bool{}
 	for _, ip := range ips {
 		mine[ip] = true
+	}
+	if q := strings.TrimSpace(r.URL.Query().Get("ip")); q != "" {
+		addr, err := netip.ParseAddr(q)
+		if err != nil || !mine[addr.Unmap().String()] {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "设备与地址的当前归属无法确认"})
+			return
+		}
 	}
 	names := s.loadIPNames()
 	apps := s.loadIPApps()

@@ -204,8 +204,8 @@ type dpiLANConflictItem struct {
 type dpiLANSelfConsistency struct {
 	CheckedIPs         int                  `json:"checked_ips"`
 	PairedDualStack    int                  `json:"paired_dual_stack"`
-	CMConflictRate     float64              `json:"cm_conflict_rate"`
-	HEV4V6Parity       float64              `json:"he_v4v6_parity"`
+	CMConflictRate     *float64             `json:"cm_conflict_rate"`
+	HEV4V6Parity       *float64             `json:"he_v4v6_parity"`
 	ActiveEscapeAlerts int                  `json:"active_escape_alerts"`
 	TopConflicts       []dpiLANConflictItem `json:"top_conflicts,omitempty"`
 }
@@ -214,30 +214,26 @@ func evalLANSelfConsistency(hncDir string, now time.Time) *dpiLANSelfConsistency
 	if hncDir == "" {
 		return nil
 	}
-	ipMapRaw, err1 := os.ReadFile(filepath.Join(hncDir, "run", "ip_app_map.json"))
-	ipNameRaw, err2 := os.ReadFile(filepath.Join(hncDir, "run", "dpi_ipname.json"))
-	if err1 != nil && err2 != nil {
+	appPath := filepath.Join(hncDir, "run", "ip_app_map.json")
+	namePath := filepath.Join(hncDir, "run", "dpi_ipname.json")
+	appRaw, appErr := readJSON(appPath)
+	namesRaw, nameErr := readJSON(namePath)
+	if appErr != nil && nameErr != nil {
 		return nil
 	}
-	var ipm struct {
-		Entries []struct {
-			IP    string `json:"ip"`
-			AppID string `json:"app_id"`
-		} `json:"entries"`
+	apps, _ := appRaw.(map[string]interface{})
+	names, _ := namesRaw.(map[string]interface{})
+	if entries, ok := names["entries"].(map[string]interface{}); ok {
+		names = entries
 	}
-	_ = json.Unmarshal(ipMapRaw, &ipm)
-	type ipNameItem struct {
-		Name string `json:"name"`
-		App  string `json:"app"`
-	}
-	var ipnWrap struct {
-		Entries map[string]ipNameItem `json:"entries"`
-	}
-	var ipn map[string]ipNameItem
-	if json.Unmarshal(ipNameRaw, &ipnWrap) == nil && len(ipnWrap.Entries) > 0 {
-		ipn = ipnWrap.Entries
-	} else {
-		_ = json.Unmarshal(ipNameRaw, &ipn)
+	n := now.Unix()
+	_, stamped := apps["generated_ts"]
+	gen, _ := toInt64(apps["generated_ts"])
+	freshApps := freshDPIFile(appPath, n)
+	freshNames := freshDPIFile(namePath, n)
+	entries, _ := apps["entries"].([]interface{})
+	if stamped && !freshDPIObservation(gen, n) {
+		entries = nil
 	}
 
 	shared := loadSharedInfra(hncDir)
@@ -255,39 +251,53 @@ func evalLANSelfConsistency(hncDir string, now time.Time) *dpiLANSelfConsistency
 	checked := 0
 	conflicts := 0
 	var topC []dpiLANConflictItem
-	byHost := map[string]struct{ v4App, v6App string }{}
-
-	for _, e := range ipm.Entries {
-		if e.IP == "" || e.AppID == "" {
+	byHost := map[string]struct {
+		v4App, v6App string
+		conflict     bool
+	}{}
+	for _, entry := range entries {
+		e, _ := entry.(map[string]interface{})
+		if !currentDPIApp(e, n, freshApps, stamped) {
 			continue
 		}
-		nm, ok := ipn[e.IP]
-		if !ok || nm.Name == "" || isSharedHost(nm.Name) {
+		ip, appID := asString(e["ip"]), asString(e["app_id"])
+		nip := net.ParseIP(ip)
+		if nip == nil || appID == "" {
 			continue
 		}
-		if nm.App != "" {
+		nm, _ := names[ip].(map[string]interface{})
+		if !currentDPIName(nm, n, freshNames) {
+			continue
+		}
+		host := strings.ToLower(strings.TrimSpace(asString(nm["name"])))
+		if isSharedHost(host) {
+			continue
+		}
+		// IP→应用本身源于同一个域名反查时，不能拿这两份数据互证。
+		if app := asString(nm["app"]); app != "" && asString(e["src"]) != "ipname" {
 			checked++
-			if nm.App != e.AppID {
+			if app != appID {
 				conflicts++
 				if len(topC) < 5 {
-					topC = append(topC, dpiLANConflictItem{Host: nm.Name, DNSApp: nm.App, RuleApp: e.AppID})
+					topC = append(topC, dpiLANConflictItem{Host: host, DNSApp: app, RuleApp: appID})
 				}
 			}
 		}
-		rec := byHost[nm.Name]
-		if nip := net.ParseIP(e.IP); nip != nil {
-			if nip.To4() != nil {
-				rec.v4App = e.AppID
-			} else {
-				rec.v6App = e.AppID
-			}
-			byHost[nm.Name] = rec
+		rec := byHost[host]
+		addrFamily := &rec.v4App
+		if nip.To4() == nil {
+			addrFamily = &rec.v6App
 		}
+		if *addrFamily != "" && *addrFamily != appID {
+			rec.conflict = true
+		}
+		*addrFamily = appID
+		byHost[host] = rec
 	}
 
 	pairedDS, sameDS := 0, 0
 	for _, r := range byHost {
-		if r.v4App != "" && r.v6App != "" {
+		if !r.conflict && r.v4App != "" && r.v6App != "" {
 			pairedDS++
 			if r.v4App == r.v6App {
 				sameDS++
@@ -295,21 +305,21 @@ func evalLANSelfConsistency(hncDir string, now time.Time) *dpiLANSelfConsistency
 		}
 	}
 
-	cmRate := 0.0
-	if checked > 0 {
-		cmRate = math.Round(float64(conflicts)/float64(checked)*1000) / 1000
-	}
-	parity := 1.0
-	if pairedDS > 0 {
-		parity = math.Round(float64(sameDS)/float64(pairedDS)*1000) / 1000
+	// 没有分母时保持同名 JSON 键并输出 null；真实零冲突率仍输出 0。
+	measured := func(count, total int) *float64 {
+		if total == 0 {
+			return nil
+		}
+		v := math.Round(float64(count)/float64(total)*1000) / 1000
+		return &v
 	}
 
 	escapes := fgSt.countActiveEscapes(now)
 	return &dpiLANSelfConsistency{
 		CheckedIPs:         checked,
 		PairedDualStack:    pairedDS,
-		CMConflictRate:     cmRate,
-		HEV4V6Parity:       parity,
+		CMConflictRate:     measured(conflicts, checked),
+		HEV4V6Parity:       measured(sameDS, pairedDS),
 		ActiveEscapeAlerts: escapes,
 		TopConflicts:       topC,
 	}

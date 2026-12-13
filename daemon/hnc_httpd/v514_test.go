@@ -50,7 +50,8 @@ func TestLiveAppsAndDNSCorrelation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	w("data/devices.json", `{"aa:bb:cc:00:00:01":{"ip":"192.168.43.12","last_seen":1}}`)
+	// 此用例验证当前设备的实时速率；过期租约的拒绝见 TestDPIOwnersAreExclusiveAndFresh。
+	w("data/devices.json", `{"aa:bb:cc:00:00:01":{"ip":"192.168.43.12","last_seen":`+itoa(int(time.Now().Unix()))+`}}`)
 	// 9.9.9.9: 只有 DNS 反查 → 靠 DNS 关联归到哔哩哔哩(典型: QUIC 看不到 SNI)
 	// 1.1.1.1: 规则直接命中的 SDK(友盟) → 不算应用
 	// 2.2.2.2: 系统服务 → 有真应用时不显示
