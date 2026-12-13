@@ -333,14 +333,19 @@ function appTimeFold(d) {
     d.atl.length ? d.atl.length + ' 个限时' + (ex ? ' · ' + ex + ' 个已用完' : '') :
     history ? (history.partial ? '部分记录' : history.note || '今天 ' + fmtDur(c.r.total_active_sec)) : '今日时长 · 限时';
   atNeed(d);
-  return dFold('at-' + d.mac, 'var(--pink,#FF2D55)', '应用使用时长', esc(sum2), fgNowHtml(d) + '<div data-at>' + appTimeInner(d) + '</div>');
+  return dFold('at-' + d.mac, 'var(--pink,#FF2D55)', '应用使用时长', esc(sum2), '<div data-fg-now>' + fgNowHtml(d) + '</div><div data-at>' + appTimeInner(d) + '</div>');
 }
 /* DPI v2 前台模型: 「正在用 / 后台」+ 前台时间线入口 */
 var FG_ST = { active: '正在用', paused: '缓冲保持', idle: '空闲待机', stale: '数据过期', unknown: '未知' };
 var FG_SCR = { active: '亮屏交互', idle_audio: '息屏伴随', doze: '锁屏休眠' };
 function fgNowHtml(d) {
-  var f = d.fg; if (!f) return '';
-  var scr = f.screen_state || (f.state === 'active' ? 'active' : 'doze');
+  var f = d.online && !S.devicesStale && !S.rulesStale ? d.fg : null;
+  var link = '<button class="linkish" data-act="fg-tl" style="margin-left:auto">前台时间线</button>';
+  if (!f || f.stale || f.state === 'unknown' || f.state === 'stale') {
+    var note = S.devicesStale || S.rulesStale ? '设备状态待刷新' : d.online ? '暂无实时判断' : '设备离线，可查看历史';
+    return '<div class="fg-intent-box"><div class="fg-intent-top"><span class="note" style="margin:0">' + note + '</span>' + link + '</div></div>';
+  }
+  var scr = Object.prototype.hasOwnProperty.call(FG_SCR, f.screen_state) ? f.screen_state : '';
   var main = f.state === 'active' && f.name ? esc(f.label || '正在用：' + f.name) + ' <small class="num">' + pct100(f.confidence) + '%</small>' : esc(FG_ST[f.state] || f.state);
   var tags = Array.isArray(f.evidence_tags) ? f.evidence_tags.slice(0, 3).map(function (t) {
     return '<span class="fg-ev-tag' + (/逃逸|告警/.test(t) ? ' warn' : '') + '">' + esc(t) + '</span>';
@@ -354,9 +359,10 @@ function fgNowHtml(d) {
       (ds.escape_alert ? '<b style="color:var(--badge-red)">' + uiSvg('warn') + ' IPv6 流量超限告警 (' + ds.actual_mbps + 'M > ' + ds.limit_mbps + 'M)</b>' : '双栈策略已同步') +
       '</span></div><div class="fg-ds-bar' + (ds.escape_alert ? ' is-escape' : '') + '"><i style="width:' + v6 + '%"></i></div></div>';
   }
-  return '<div class="fg-intent-box"><div class="fg-intent-top"><span class="fg-scr-dot ' + esc(scr) + '" title="' + esc(FG_SCR[scr] || '') + '"></span>' +
-    '<b>' + main + '</b><span class="note" style="margin:0">· ' + esc(FG_SCR[scr] || '在线') + '</span>' + tags + comp + ttTag(d) +
-    '<button class="linkish" data-act="fg-tl" style="margin-left:auto">前台时间线</button></div>' +
+  return '<div class="fg-intent-box"><div class="fg-intent-top">' +
+    (scr ? '<span class="fg-scr-dot ' + scr + '" title="' + FG_SCR[scr] + '"></span>' : '') +
+    '<b>' + main + '</b>' + (scr ? '<span class="note" style="margin:0">· ' + FG_SCR[scr] + '</span>' : '') +
+    tags + comp + ttTag(d) + link + '</div>' +
     (f.bg_label ? '<div class="note" style="margin:0">' + esc(f.bg_label) + '</div>' : '') + dsHtml + '</div>';
 }
 var FG_COL = ['#007AFF', '#FF2D55', '#34C759', '#FF9500', '#AF52DE', '#5AC8FA', '#FFCC00', '#8E8E93'];
@@ -364,15 +370,30 @@ function fgTimelineSheet(d, days) {
   days = days || 1;
   sheet('<h3>前台时间线 · ' + esc(d.name) + '</h3><div class="sub">根据流量形态推断「屏幕上正在用哪个应用」，后台下载 / 播放不算前台</div>' +
     '<div style="margin:10px 0 6px">' + seg('fgdays', [[1, '今天'], [3, '3 天'], [7, '7 天']], days, 'small') + '</div><div id="fgtl-body"><div class="note">加载中…</div></div>' +
-    '<button class="btn sec wide press" data-close style="margin-top:12px">关闭</button>', { tall: true });
+    '<button class="btn sec wide press" data-close style="margin-top:12px">关闭</button>', { tall: true, onClose: function () { fgTlSeq++; S.fgMac = ''; } });
   S.fgMac = d.mac; loadFgTl(d, days);
 }
 var fgTlSeq = 0;
+function fgCurrentKey(mac, current) {
+  var d = devBy(mac), f = d && d.fg;
+  if (!d || !d.online || !f || f.stale || f.state === 'unknown' || f.state === 'stale' ||
+      S.devicesStale || S.rulesStale || S.connected === false) return '';
+  if (current && (current.stale || current.app_id !== f.app_id || current.state !== f.state)) return '';
+  return JSON.stringify([S.hotspot.iface, S.hotspot.ip, d.ip, f.app_id, f.state]);
+}
+function refreshFgReason() {
+  var note = $('#fgtl-body [data-fg-why]');
+  if (note && note.getAttribute('data-fg-why') !== fgCurrentKey(S.fgMac)) note.remove();
+}
 function loadFgTl(d, days) {
-  var seq = ++fgTlSeq;
+  var seq = ++fgTlSeq, session = S.dpiSession || 0, key = fgCurrentKey(d.mac);
+  function current(el) {
+    return el && el === el0 && S.fgMac === d.mac && seq === fgTlSeq && session === (S.dpiSession || 0);
+  }
   var el0 = $('#fgtl-body'); if (el0 && el0.firstElementChild) el0.style.opacity = '.5';
   api.get('/api/fg_timeline', { mac: d.mac, days: days }, { timeout: 10000 }).then(function (r) {
-    var el = $('#fgtl-body'); if (!el || S.fgMac !== d.mac || seq !== fgTlSeq) return;
+    var el = $('#fgtl-body'); if (!current(el)) return;
+    if (!r || r.ok === false || !Array.isArray(r.sessions) || !Array.isArray(r.by_app)) throw new Error('前台时间线暂不可用');
     var ss = Array.isArray(r.sessions) ? r.sessions : [], ba = Array.isArray(r.by_app) ? r.by_app : [], col = {};
     ba.forEach(function (x, i) { col[x.app_id] = FG_COL[i % FG_COL.length]; });
     var t1 = Date.now() / 1000, t0 = days === 1 ? new Date(new Date().setHours(0, 0, 0, 0)).getTime() / 1000 : t1 - days * 86400, span = Math.max(1, t1 - t0);
@@ -383,11 +404,17 @@ function loadFgTl(d, days) {
     var list = ba.length ? ba.map(function (x) {
       return '<div class="row2"><span class="k" style="color:var(--text-1)"><i style="display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px;background:' + col[x.app_id] + '"></i>' + appNmH(x.app_id, x.name) + '</span><span class="v">前台 ' + fmtDur(num(x.fg_sec)) + (num(x.active_sec) ? ' · 有流量 ' + fmtDur(num(x.active_sec)) : '') + '</span></div>';
     }).join('') : '<div class="note">这段时间还没有前台记录（设备需要在线并产生流量）</div>';
-    var cur = r.current || d.fg, why = cur && Array.isArray(cur.reasons) && cur.reasons.length ? '<div class="note">判断依据：' + esc(cur.reasons.slice(0, 4).join('；')) + '</div>' : '';
-    if (S.fgMac !== d.mac) return; el.style.opacity = '';
+    var cur = r.current;
+    var why = cur && key && key === fgCurrentKey(d.mac, cur) &&
+      Array.isArray(cur.reasons) && cur.reasons.length ? '<div class="note" data-fg-why="' + esc(key) + '">判断依据：' + esc(cur.reasons.slice(0, 4).join('；')) + '</div>' : '';
+    el.style.opacity = '';
     el.innerHTML = bar + '<div class="dbox" style="margin-top:10px">' + list + '</div>' + why +
       '<div class="note">「有流量」是按字节阈值算的使用时长（应用限时用这个口径）；「前台」会排除后台下载、后台播放等。</div>';
-  }).catch(function (e) { var el = $('#fgtl-body'); if (el) el.innerHTML = '<div class="note err">' + esc(errText(e)) + '</div>'; });
+  }).catch(function (e) {
+    var el = $('#fgtl-body'); if (!current(el)) return;
+    el.style.opacity = '';
+    el.innerHTML = '<div class="note err">' + esc(errText(e)) + '</div>';
+  });
 }
 function catBlockInner(d) {
   if (appControlsMissing(d, S.appTime[d.mac])) return '<div class="note warn">类别封锁配置不可读，请稍后刷新</div>';
@@ -574,7 +601,7 @@ function devBody(d) {
     encdnsDevBlock(d) +
     '<div class="ctrl"><div class="ctrl-t" style="justify-content:space-between"><span style="display:flex;gap:6px;align-items:center"><i style="background:var(--cyan)"></i>近 7 天每小时流量</span><button class="linkish" data-act="trend">加载</button></div><div data-trend class="note">点「加载」查看 7 天内各时段流量分布</div></div>' +
     '<div class="btns"><button class="btn sec press" data-act="rename">' + ico('edit') + '重命名</button><button class="btn sec press" data-act="copy-mac">' + ico('copy') + '复制 MAC</button>' +
-      (d.online ? '<button class="btn sec press" data-act="fg-tl">前台时间线</button>' : '') + '</div>' +
+      '<button class="btn sec press" data-act="fg-tl">前台时间线</button></div>' +
     (d.blocked ? '<button class="btn ok wide press" data-act="unblock"' + busy + '>' + uiSvg('check') + ' 解除封锁</button>'
       : '<button class="btn dan wide hold" data-act="hold"' + busy + '><i class="fill"></i><span>长按 0.8s 封锁此设备</span></button>') +
     '<dl class="kv" style="padding:0 4px"><dt>IP / MAC</dt><dd class="mono">' + esc(d.ip || '—') + ' · ' + esc(d.mac) + '</dd>' +
@@ -631,9 +658,9 @@ function paintConnCounts() {
   var lf = document.getElementById('list-hs-flows'); if (lf) lf.textContent = devHotspotFlows();
 }
 function loadConnCounts() {
-  var accept = statusReader();
+  var accept = statusReader(), rev = S.connRev || 0;
   return api.getSafe('/api/connections', null, null).then(function (r) {
-    if (!accept('countsReadSeq')) return;
+    if (rev !== (S.connRev || 0) || S.devicesStale || S.rulesStale || !accept('countsReadSeq')) return;
     S.connCountsUnavailable = !r || r.ok === false || r.readable === false || r.hotspot_readable === false || r.count_partial ||
       (r.sampled_at != null && !freshNetworkSample(r.sampled_at)) || !r.counts;
     S.connCounts = S.connCountsUnavailable ? {} : r.counts;
@@ -942,7 +969,7 @@ function callBadge(d) {
 var CAT_T = { video: '视频', social: '社交', social_voip: '通话', game: '游戏', shopping: '购物', music: '音乐', office: '办公', ai: 'AI', reading: '阅读', news: '资讯', travel: '出行', navigation: '地图', life_service: '生活', download: '下载', browser: '浏览', photo: '图片', finance: '金融', education: '教育', cloud: '云服务', system: '系统' };
 /* 此刻流量按分类的占比(来自「在用」的实时速率) */
 function catShare(d) {
-  if (!d.live || !d.live.length) return '';
+  if (!d.online || !d.live || !d.live.length) return '';
   var m = {}, tot = 0;
   d.live.forEach(function (a) { var c = CAT_T[a.category] || (String(a.category || '').indexOf('system') === 0 ? '系统' : '其他'); m[c] = (m[c] || 0) + num(a.bps); tot += num(a.bps); });
   if (!tot) return '';
@@ -950,8 +977,8 @@ function catShare(d) {
 }
 /* DPI v2: 前台应用推断(fg) + 此刻的流量形态(traffic_type) */
 function pct100(v) { v = num(v); return Math.round(v <= 1 ? v * 100 : v); }
-function fgActive(d) { var f = d.fg; return d.online && f && f.state === 'active' && f.name ? f : null; }
-function ttTag(d) { var t = d.ttype; return d.online && t && t.label && t.type !== 'background' ? '<span class="tt">此刻在：' + esc(t.label) + '</span>' : ''; }
+function fgActive(d) { var f = d.fg; return d.online && f && !f.stale && f.state === 'active' && f.name ? f : null; }
+function ttTag(d) { var t = d.ttype; return d.online && t && t.label && t.type !== 'unknown' && t.type !== 'background' ? '<span class="tt">此刻在：' + esc(t.label) + '</span>' : ''; }
 function appsLine(d) {
   if (S.devicesStale || S.rulesStale) return '';
   var cb = callBadge(d), f = fgActive(d);
@@ -962,7 +989,7 @@ function appsLine(d) {
     return '<span class="lb">' + (f.screen_state === 'idle_audio' ? '息屏伴随' : '正在用') + '</span><span class="a fg">' + appNmH(f.app_id, f.name) + ' <small class="num">' + pct100(f.confidence) + '%</small>' + ev0 + '</span>' + cp0 + ttTag(d) + cb + v6Tag +
       d.live.filter(function (a) { var aid = a.id || a.app_id; return aid !== f.app_id && !(f.companion && aid === f.companion.app_id); }).slice(0, 1).map(function (a) { return '<span class="a dim' + (a.system ? ' sys' : '') + '">' + appNmH(a.id, a.name) + '</span>'; }).join('');
   }
-  if (d.online && d.fg && d.fg.screen_state === 'doze' && !cb && !d.live.length) {
+  if (d.online && d.fg && !d.fg.stale && d.fg.state !== 'unknown' && d.fg.state !== 'stale' && d.fg.screen_state === 'doze' && !cb && !d.live.length) {
     return '<span class="lb">待机</span><span class="a dim">锁屏休眠保护中（抑制后台同步抢前台）</span>';
   }
   if (cb && !d.live.length) return '<span class="lb">正在</span>' + cb;
@@ -1218,6 +1245,7 @@ function devListCount() {
   return (count < S.devices.length ? '显示 ' + count + ' / ' : '') + '共 ' + S.devices.length;
 }
 function renderDevList(animate) {
+  if (S.fgMac) refreshFgReason();
   var list = $('#dev-list'); if (!list) return;
   var count = $('#list-count'); if (count) count.textContent = devListCount();
   var before = {}, flip = !animate && motionOn() && list.firstElementChild;
@@ -1274,7 +1302,17 @@ function drawSpark() {
 }
 /* 轮询里的就地刷新: 只改速率数字, 不重建卡片(展开中的卡片与正在输入的框不受影响) */
 function patchRates() {
+  if (S.fgMac) refreshFgReason();
   if (S.devicesStale || S.rulesStale) return;
+  // 只更新展开卡片中的实时区，不重建相邻的限速、配额和时长表单。
+  function patchIntent(box, d) {
+    var el = box && $('[data-fg-now]', box);
+    if (el) morph(el, fgNowHtml(d));
+  }
+  if (S.sel && wide()) {
+    var picked = devBy(S.sel);
+    if (picked) patchIntent($('#dev-side'), picked);
+  }
   S.devices.forEach(function (d) {
     var c = document.querySelector('.dev[data-dev="' + cssEscMac(d.mac) + '"]'); if (!c) return;
     if (!d.online) {
@@ -1283,7 +1321,15 @@ function patchRates() {
     }
     var rx = $('[data-rx]', c), tx = $('[data-tx]', c);
     if (rx) { var a = bps(d.rx), b = bps(d.tx); rollNum(rx, a.v, a.u); rollNum(tx, b.v, b.u); rx.parentNode.lastChild.textContent = ' ' + a.u; tx.parentNode.lastChild.textContent = ' ' + b.u; }
-    var al = $('[data-apps]', c); if (al) { var h = appsLine(d); if (al._h !== h) { al._h = h; al.innerHTML = h; al.hidden = !h; } }
+    var al = $('[data-apps]', c);
+    if (al) {
+      var h = appsLine(d);
+      if (al._h !== h || al._painted !== al.innerHTML) {
+        al.innerHTML = h; al._h = h; al._painted = al.innerHTML;
+      }
+      al.hidden = !h;
+    }
+    if (S.open && S.open[d.mac]) patchIntent(c, d);
   });
 }
 // 苹果风「数字滚动」—— 单位没变时从旧值滚到新值; 否则直接替换

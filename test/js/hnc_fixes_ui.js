@@ -429,7 +429,7 @@ cases['templates-and-addresses'] = function () {
 
 cases['offline-evidence'] = function () {
   const S = { hotspot: { active: false }, appLimits: [] };
-  const h = load(js('core'), ['num', 'ago', 'trim0', 'mbpsToMBs', 'mapDevice'], {
+  const h = load(js('core'), ['num', 'ago', 'trim0', 'mbpsToMBs', 'clearDeviceActivity', 'mapDevice'], {
     S, devName: (d, m) => m, isMac: () => false, isRandomMac: () => false,
     identText: () => '', devIcon: () => '', appQosOf: () => false
   });
@@ -455,7 +455,7 @@ cases['offline-evidence'] = function () {
 
 cases['policy-observation'] = function () {
   const S = { hotspot: { active: true }, appLimits: [] };
-  const h = load(js('core'), ['num', 'trim0', 'mbpsToMBs', 'mapDevice'], {
+  const h = load(js('core'), ['num', 'trim0', 'mbpsToMBs', 'clearDeviceActivity', 'mapDevice'], {
     S, devName: (d, m) => m, isMac: () => false, isRandomMac: () => false,
     identText: () => '', devIcon: () => '', appQosOf: () => false
   });
@@ -1300,7 +1300,7 @@ cases['snapshot-read-order'] = async function () {
   const requests = [];
   const api = { writeGen: 0, writeInFlight: 0, get: path => new Promise((resolve, reject) => requests.push({ path, resolve, reject })) };
   const h = loadSafe(js('core'), [
-    'statusReader', 'deviceSnapshotError', 'num', 'isMac', 'applyDevices', 'loadDevices', 'applyLive', 'loadLive', 'loadLiveAndDevices',
+    'statusReader', 'clearDeviceActivity', 'resetConnectionReads', 'hotspotChanged', 'deviceSnapshotError', 'num', 'isMac', 'applyDevices', 'loadDevices', 'applyLive', 'loadLive', 'loadLiveAndDevices',
     'patchVectorDevicesInPlace', 'computeVecDevSig', 'noteCoreSnap', 'configSnapshotValid', 'applyVectorSyncPayload', 'loadVectorSync'
   ], {
     S, api, statusReadSeq: 0, deviceRead: null, V6_SYNC_PATH: '/api/vector_sync',
@@ -2334,7 +2334,7 @@ cases['settings-read-recovery'] = async function () {
   const S = { devices: [], hotspot: {}, spark: [], cfg: {} }, requests = [];
   const api = { writeGen: 0, writeInFlight: 0, get: path => new Promise((resolve, reject) => requests.push({ path, resolve, reject })) };
   const h = loadSafe(js('core'), [
-    'statusReader', 'errText', 'configSnapshotValid', 'readSettingsSnapshot', 'loadConfig', 'loadAlertConfig', 'num', 'applyLive', 'noteCoreSnap', 'applyVectorSyncPayload'
+    'statusReader', 'errText', 'configSnapshotValid', 'readSettingsSnapshot', 'loadConfig', 'loadAlertConfig', 'num', 'clearDeviceActivity', 'resetConnectionReads', 'hotspotChanged', 'applyLive', 'noteCoreSnap', 'applyVectorSyncPayload'
   ], { S, api, statusReadSeq: 0, cleanVer: x => x || '' });
   const c = { remote_enabled: true, hotspot_autostart: false, whitelist_mode: false, global_shaper_enabled: false };
   const a = { enabled:true, unknown_device:{enabled:false}, anomaly_traffic:{enabled:false}, monthly_quota:{enabled:true} };

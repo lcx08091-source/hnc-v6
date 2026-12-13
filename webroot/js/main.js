@@ -2605,6 +2605,12 @@ function pollOnce() {
 // 断连时废弃全部实时读取。已经发出的旧请求即使在重连之后返回，也不再持有当前读取槽。
 function invalidateDpiSession(reason) {
   S.dpiSession = (S.dpiSession || 0) + 1;
+  deviceRead = null;
+  (S.devices || []).forEach(clearDeviceActivity);
+  resetConnectionReads();
+  S.devRefreshPending = (S.devRefreshPending || 0) + 1;
+  var timeline = $('#fgtl-body');
+  if (timeline) { timeline.style.opacity = ''; timeline.textContent = reason || '等待重新连接'; }
   dpiRead = studioRead = dpiProbeRead = null;
   S.studio = S.selfCfg = S.selfIfaces = S.probe = S.proc = null;
   S.studioReadAt = 0;

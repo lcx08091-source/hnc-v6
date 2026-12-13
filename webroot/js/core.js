@@ -1262,6 +1262,31 @@ function devName(d, mac) {
   var hn = d.hostname_src === 'manual' ? d.hostname : (isJunkName(d.hostname) ? '' : d.hostname);
   return String(hn || (isJunkName(d.name) ? '' : d.name) || d.vendor || mac || '');
 }
+// 简版快照只有在线和速率。旧的实时推断不能跟着设备地址或热点一起变化。
+function clearDeviceActivity(d) {
+  d.live = [];
+  d.call = d.fg = d.ttype = d.vpn = null;
+}
+// 同一个地址在重新接入后仍可复用。撤掉请求槽，避免旧响应写回新网络。
+function resetConnectionReads(mac) {
+  // 详情页清理按钮绑定打开时的地址。换网或设备失联时连同轮询一起收回。
+  if (S.connMac && (!mac || S.connMac === mac)) closeSheet();
+  S.connRev = (S.connRev || 0) + 1;
+  S.connCountsUnavailable = true;
+  if (mac) {
+    if (S.conn) delete S.conn[mac];
+    if (S.connCounts) delete S.connCounts[mac];
+    if (typeof connReads !== 'undefined') delete connReads[mac];
+  } else {
+    S.conn = {};
+    S.connCounts = {};
+    if (typeof connReads !== 'undefined') connReads = Object.create(null);
+  }
+}
+function hotspotChanged(active, iface, ip) {
+  return (typeof active === 'boolean' && active !== S.hotspot.active) ||
+    (iface && S.hotspot.iface && iface !== S.hotspot.iface) || (ip && S.hotspot.ip && ip !== S.hotspot.ip);
+}
 function mapDevice(d) {
   var mac = String(d.mac || '').toLowerCase();
   var active = S.hotspot.active !== false;
@@ -1318,6 +1343,7 @@ function mapDevice(d) {
   };
   o.idText = identText(o.ident); o.idShort = identText(o.ident, 2);
   if (o.online) { o.rx = num(d.rx_bps); o.tx = num(d.tx_bps); }
+  else clearDeviceActivity(o);
   o.hasDelay = o.delay > 0 || o.jitter > 0 || o.loss > 0;
   o.hasRule = o.limitOn || o.limitPending || o.hasDelay || o.delayPending || o.blocked || o.sqm || o.wl || !!o.quota || !!o.sched;
   o.icon = devIcon(o);
@@ -1347,8 +1373,9 @@ function backgroundReadsAllowed() {
 // 同一写入代次内，手动刷新和轮询也会交错。分开记录汇总与设备的接收次序。
 var statusReadSeq = 0, deviceRead;
 function statusReader(guardGen) {
-  var id = ++statusReadSeq, gen = guardGen == null ? api.writeGen : guardGen;
+  var id = ++statusReadSeq, gen = guardGen == null ? api.writeGen : guardGen, session = S.dpiSession || 0;
   return function (area) {
+    if (session !== (S.dpiSession || 0)) return false;
     if (gen !== api.writeGen || api.writeInFlight > 0 || (typeof hncControlBlocked === 'function' && hncControlBlocked())) return false;
     if (id < (S[area] || 0)) return false;
     S[area] = id;
@@ -1360,6 +1387,8 @@ function deviceSnapshotError(r, brief) {
   S.devicesStale = !r || r.devices_available === false;
   S.rulesStale = !r || r.rules_available === false;
   if (!S.devicesStale && !S.rulesStale) S.devicesStale = true;
+  (S.devices || []).forEach(clearDeviceActivity);
+  resetConnectionReads();
   if (!brief || !S.devRetryAt) S.devRetryAt = Date.now() + 4000;
   if (typeof paintFresh === 'function') paintFresh();
   return S.devices;
@@ -1374,9 +1403,17 @@ function applyLive(l) {
   var bvc = cleanVer(l.backend_version_code, '');
   if (bvc) l.backend_version_code = bvc; else delete l.backend_version_code;
   S.live = l; S.lastOk = Date.now(); S.connected = true;
+  var oldIface = S.hotspot.iface, oldActive = S.hotspot.active, oldIP = S.hotspot.ip;
   var act = l.hotspot_active; S.hotspot.active = typeof act === 'boolean' ? act : S.hotspot.active;
   S.hotspot.iface = l.hotspot_iface || l.iface || (S.hotspot.active === false ? '' : S.hotspot.iface);
-  S.hotspot.ip = S.hotspot.active === false ? '' : (l.hotspot_ip || S.hotspot.ip);
+  S.hotspot.ip = S.hotspot.active === false ? '' : (l.hotspot_ip || (oldIface !== S.hotspot.iface ? '' : oldIP));
+  if (hotspotChanged(oldActive, oldIface, oldIP)) {
+    deviceRead = null;
+    S.devicesStale = true;
+    resetConnectionReads();
+    (S.devices || []).forEach(function (d) { if (!d.sim) clearDeviceActivity(d); });
+    S.devRefreshPending = (S.devRefreshPending || 0) + 1;
+  }
   if (l && l.autorate && typeof l.autorate === 'object' && l.autorate.enabled !== false) {
     S.autorate = l.autorate;
     if (S.cfg) S.cfg.autorate = l.autorate;
@@ -1433,11 +1470,11 @@ function loadDevices(guardGen, requireSnapshot) {
   var accept = statusReader(gen), request = deviceRead = { gen: gen };
   var finish = function () { if (deviceRead === request) deviceRead = null; };
   request.promise = api.get('/api/devices', null, { timeout: 8000 }).then(function (r) {
-    if (!accept('devicesReadSeq')) return S.devices;
+    if (deviceRead !== request || !accept('devicesReadSeq')) return S.devices;
     request.payload = r; request.seq = S.devicesReadSeq;
     return applyDevices(r);
   }, function (e) {
-    if (!accept('devicesReadSeq')) return S.devices;
+    if (deviceRead !== request || !accept('devicesReadSeq')) return S.devices;
     deviceSnapshotError(null);
     throw e;
   }).then(function (v) { finish(); return v; }, function (e) { finish(); throw e; });
@@ -1446,6 +1483,7 @@ function loadDevices(guardGen, requireSnapshot) {
 function applyDevices(r) {
   if (!r || !Array.isArray(r.devices) || r.devices_available === false || r.rules_available === false ||
       r.devices.some(function (d) { return !d || !isMac(d.mac); })) return deviceSnapshotError(r);
+  var oldIface = S.hotspot.iface, oldActive = S.hotspot.active, oldIP = S.hotspot.ip, oldDevices = S.devices;
   if (typeof r.hotspot_active === 'boolean') S.hotspot.active = r.hotspot_active;
   if (S.hotspot.active === false) {
     S.hotspot.ip = '';
@@ -1453,7 +1491,9 @@ function applyDevices(r) {
   } else {
     if (r.hotspot_iface) S.hotspot.iface = r.hotspot_iface;
     if (r.hotspot_ip) S.hotspot.ip = r.hotspot_ip;
+    else if (oldIface !== S.hotspot.iface) S.hotspot.ip = '';
   }
+  if (hotspotChanged(oldActive, oldIface, oldIP)) resetConnectionReads();
   S.devices = r.devices.map(mapDevice).sort(function (a, b) {
     // 稳定排序: 在线在前、封锁在后、再按名字 —— 不按实时速率, 否则每次轮询卡片都会跳来跳去
     return (b.online - a.online) || (a.blocked - b.blocked) || (a.online ? 0 : b.lastSeen - a.lastSeen) || a.name.localeCompare(b.name, 'zh-CN') || a.mac.localeCompare(b.mac);
@@ -1472,6 +1512,10 @@ function applyDevices(r) {
   if (S.conn) {
     var known = Object.create(null);
     S.devices.forEach(function (d) { known[d.mac] = d; });
+    (oldDevices || []).forEach(function (p) {
+      var d = known[p.mac];
+      if (!d || d.online !== p.online || d.ip !== p.ip || !!d.sim !== !!p.sim) resetConnectionReads(p.mac);
+    });
     Object.keys(S.conn).forEach(function (mac) {
       var d = known[mac], c = S.conn[mac];
       if (!d || !d.online || !c || d.ip !== c.ip || !!d.sim !== c.sim) delete S.conn[mac];
@@ -1831,16 +1875,24 @@ function patchVectorDevicesInPlace(arr) {
     var mk = String(vd.mac || '').toLowerCase(), d = byMac[mk];
     if (!d) return;
     seen[mk] = 1;
+    var online = (active || d.sim === true || vd.sim === true) && vd.online === true;
+    if (d.ip !== (vd.ip || '') || d.online !== online) {
+      clearDeviceActivity(d);
+      resetConnectionReads(mk);
+    }
     d.ip = vd.ip || '';
-    var isSim = d.sim === true || vd.sim === true;
-    d.online = (active || isSim) && vd.online === true;
+    d.online = online;
     if (S.hiddenOffline && (vd.online || vd.cleanup_has_entry === true || vd.limit_enabled === true || vd.status === 'blocked')) delete S.hiddenOffline[mk];
     // 简版快照不能覆盖完整规则，变化由签名触发完整拉取。
     d.rx = d.online ? num(vd.rx_bps) : 0;
     d.tx = d.online ? num(vd.tx_bps) : 0;
   });
   S.devices.forEach(function (d) {
-    if (!seen[d.mac] && !d.sim) { d.online = false; d.rx = 0; d.tx = 0; }
+    if (!seen[d.mac] && !d.sim) {
+      if (d.online) resetConnectionReads(d.mac);
+      d.online = false; d.rx = 0; d.tx = 0;
+      clearDeviceActivity(d);
+    }
   });
   return true;
 }
