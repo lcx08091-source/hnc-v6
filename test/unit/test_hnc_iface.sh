@@ -36,8 +36,16 @@ M
         cat <<'M'
 echo "ip $*" >> "$FX/calls"
 case "$*" in
-    "-4 -o addr show") cat "$FX/ip_addr" ;;
-    "route show table all") cat "$FX/ip_route" ;;
+    "-4 -o addr show")
+        [ ! -e "$FX/legacy" ] && [ ! -e "$FX/deny-addr" ] || exit 2
+        cat "$FX/ip_addr" ;;
+    "-4 addr show")
+        [ ! -e "$FX/deny-addr" ] || exit 2
+        cat "$FX/legacy" 2>/dev/null ;;
+    "-4 route show table all")
+        [ ! -e "$FX/legacy" ] && [ ! -e "$FX/deny-route" ] || exit 2
+        cat "$FX/ip_route" ;;
+    "route show table all") [ ! -e "$FX/deny-route" ] || exit 2; cat "$FX/ip_route" ;;
     "route get "*) cat "$FX/route_get" ;;
 esac
 exit 0
@@ -348,6 +356,47 @@ upstream rmnet_data0
 tether_state wlan2 TetheredState
 out=$(irun detect)
 assert_eq "wlan2" "$out" "legacy timeout -t must succeed" && assert_eq '"tethering"' "$(jf method)" && test_pass
+
+
+for reason in addr route; do
+    test_start "hnc_iface: ip $reason 暂不可用不发布关机、移除缓存或猜测 STA"
+    fx_init
+    link wlan0 up 192.168.0.188; link ap0 up 192.168.44.1; defroute wlan0
+    irun detect >/dev/null
+    cp "$HNC_TEST_DIR/run/iface_detect.json" "$FX/before"
+    touch "$FX/deny-$reason"
+    active=$(irun get); a=$?
+    detected=$(irun detect); b=$?
+    info=$(irun info); c=$?
+    detector=$(HNC_DIR="$HNC_TEST_DIR" HNC_SKIP_PATH_HARDENING=1 HNC_SYS_NET="$FX/sys" HNC_PROC_NET_ARP="$FX/arp" \
+        PATH="$FX/mock:$PATH" sh "$HNC_TEST_DIR/bin/device_detect.sh" iface 2>/dev/null); d=$?
+    same=0; cmp -s "$FX/before" "$HNC_TEST_DIR/run/iface_detect.json" && same=1
+    retained=$(cat "$HNC_TEST_DIR/run/iface.cache" 2>/dev/null)
+    status=$(HNC_DIR="$HNC_TEST_DIR" HNC_SKIP_PATH_HARDENING=1 HNC_SYS_NET="$FX/sys" HNC_PROC_NET_ARP="$FX/arp" \
+        PATH="$FX/mock:$PATH" sh "$HNC_TEST_DIR/bin/hotspot_autostart.sh" status 2>/dev/null); st=$?
+    rm -f "$FX/deny-$reason"
+    restored=$(irun get); e=$?
+    assert_eq '75,75,75,75,75,0' "$a,$b,$c,$d,$st,$e" &&
+    assert_eq '' "$active$detected$info$detector$status" &&
+    assert_eq 1 "$same" "旧快照必须完整保留" &&
+    assert_eq "ap0/ap0" "$retained/$restored" && test_pass
+done
+
+test_start "hnc_iface: 旧版 ip 不支持 -o 时仍能识别多行 IPv4 和策略路由"
+fx_init
+link wlan0 up 192.168.0.50; link ap0 up 192.168.45.1; defroute wlan0
+printf '%s\n' '4: wlan0: <UP>' '    inet 192.168.0.50/24 scope global wlan0' \
+ '7: ap0: <UP>' '    inet 192.168.45.1/24 scope global ap0' > "$FX/legacy"
+out=$(irun detect); rc=$?
+assert_eq '0/ap0' "$rc/$out" && assert_eq '"192.168.45.1"' "$(jf ipv4)" && test_pass
+
+test_start "hnc_iface: 发布结果路径为目录时拒绝假成功"
+fx_init
+link ap0 up 192.168.45.1
+mkdir "$HNC_TEST_DIR/run/iface_detect.json"
+out=$(irun detect); rc=$?
+assert_eq 75 "$rc" && assert_eq '' "$out" &&
+assert_eq '' "$(ls -A "$HNC_TEST_DIR/run/iface_detect.json")" && test_pass
 
 if [ "$_HNC_IFACE_STANDALONE" = 1 ]; then
     print_test_summary

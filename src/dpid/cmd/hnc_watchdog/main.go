@@ -1335,11 +1335,11 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 	touchMainLoopStep()
 	probe := probeHotspotFn()
 	touchMainLoopStep()
-	if probe.err != nil || probe.exitCode == 2 {
+	if probe.err != nil || (probe.exitCode != 0 && probe.exitCode != 1) || (probe.exitCode == 0 && probe.stdout == "") {
 		// 探测命令暂不可用，不能把读权限错误当作用户主动关闭热点。
 		return intervalRecovery
 	}
-	if probe.exitCode != 0 || probe.stdout == "" {
+	if probe.exitCode == 1 {
 		logf("STATE ACTIVE:%s -> PENDING (hotspot closed)", activeIface)
 		if throttle != nil {
 			throttle.resetActiveIface()

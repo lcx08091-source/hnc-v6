@@ -135,7 +135,7 @@ func withFakeEnv(t *testing.T, clk *fakeClock, rec *actionRec) {
 	runActionFn = rec.call
 	probeHotspotFn = rec.probe
 	checkHealthFn = rec.health
-	ifaceDetectFn = func() { rec.counts["iface_detect"]++ }
+	ifaceDetectFn = func() bool { rec.counts["iface_detect"]++; return true }
 	runV6SyncFn = func() {}
 	runStatsSampleFn = func() {}
 	runScriptFn = func(string, ...string) {}
@@ -435,9 +435,10 @@ func withDetectFreshness(rec *actionRec, iface string) {
 		}
 		return "", "", false
 	}
-	ifaceDetectFn = func() {
+	ifaceDetectFn = func() bool {
 		rec.counts["iface_detect"]++
 		last = nowFn()
+		return false
 	}
 }
 

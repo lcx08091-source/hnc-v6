@@ -138,22 +138,26 @@ case "${1:-scan}" in
         ;;
     iface)
         IFACE_CACHE="$HNC_DIR/run/iface.cache"
-        if [ -f "$IFACE_CACHE" ]; then
+        if [ -f "$IFACE_CACHE" ] && [ ! -L "$IFACE_CACHE" ]; then
             cache_ts=$(stat -c %Y "$IFACE_CACHE" 2>/dev/null || echo 0)
             now_ts=$(date +%s)
-            if [ -n "$cache_ts" ] && [ $((now_ts - cache_ts)) -lt 300 ]; then
-                cached=$(cat "$IFACE_CACHE" 2>/dev/null)
-                if [ -n "$cached" ] && { [ "$cached" != "wlan0" ] || is_authoritative_wlan0_ap; } && \
-                   ip addr show "$cached" 2>/dev/null | grep -q 'inet '; then
+            { IFS=. read -r up rest < /proc/uptime; } 2>/dev/null || up=0
+            if [ -n "$cache_ts" ] && [ "$now_ts" -ge "$cache_ts" ] &&
+                    [ $((now_ts - cache_ts)) -le $((up+1)) ] && [ $((now_ts - cache_ts)) -lt 300 ]; then
+                cached=$(head -c 32 "$IFACE_CACHE" 2>/dev/null)
+                case "$cached" in ''|wlan0|lo|ifb0|-*|*[!a-zA-Z0-9_.:-]*|????????????????*) cached= ;; esac
+                if [ -n "$cached" ] && addresses=$(ip addr show "$cached" 2>/dev/null) &&
+                        printf '%s\n' "$addresses" | grep -q 'inet ' &&
+                        routes=$(ip -4 route show table all 2>/dev/null) &&
+                        printf '%s\n' "$routes" | awk -v n="$cached" '$1=="default"{for(i=1;i<NF;i++) if($i=="dev" && $(i+1)==n) exit 1}'; then
                     echo "$cached"
                     exit 0
                 fi
             fi
         fi
         mkdir -p "$HNC_DIR/run" 2>/dev/null
-        detected=$(get_hotspot_iface)
+        detected=$(get_hotspot_iface) || exit $?
         if [ -n "$detected" ] && { [ "$detected" != "wlan0" ] || is_authoritative_wlan0_ap; }; then
-            [ "$detected" != "wlan0" ] && echo "$detected" > "$IFACE_CACHE" 2>/dev/null
             echo "$detected"
         else
             exit 1

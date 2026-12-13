@@ -51,7 +51,7 @@
 #   封锁只作用于 Wi-Fi 热点口 —— 这些共享方式的客户端不在管控范围内(见 COMPATIBILITY)。
 #
 # ── 用法 ───────────────────────────────────────────────────────────────────────
-#   hnc_iface.sh detect        强制重新探测, stdout 输出接口名(失败 exit 1)
+#   hnc_iface.sh detect        强制重新探测, stdout 输出接口名(已确认关闭 exit 1，暂不可观测 exit 75)
 #   hnc_iface.sh get           读缓存(TTL + 候选签名未变 + 接口仍有 IPv4), 否则重新探测
 #   hnc_iface.sh info          get 后输出 run/iface_detect.json
 #   hnc_iface.sh invalidate    删除缓存(热点开关/切换后调用)
@@ -198,17 +198,25 @@ _hi_is_up() {
 # ─── 一次性采集(每次 detect 只 fork 一次 ip addr / ip route)──────────────────
 # _HI_ADDR4: 每行 "<iface> <ipv4>"
 _hi_collect() {
-    _HI_ADDR4=$(ip -4 -o addr show 2>/dev/null | awk '
-        { for (i = 1; i < NF; i++) if ($i == "inet") {
-              n = $2; sub(/:$/, "", n); sub(/@.*/, "", n)
-              a = $(i+1); sub(/\/.*/, "", a); print n, a; break } }')
-    # 任意路由表里带 IPv4 default route 的接口(STA / 蜂窝 / VPN)—— 优先 ip -4 route 防混入 IMS IPv6 RA
-    _HI_DEFRT=$(ip -4 route show table all 2>/dev/null | awk '
-        $1 == "default" { for (i = 1; i < NF; i++) if ($i == "dev") print $(i+1) }' | sort -u | tr '\n' ' ')
-    if [ -z "$_HI_DEFRT" ]; then
-        _HI_DEFRT=$(ip route show table all 2>/dev/null | awk '
-            $1 == "default" && $0 !~ / via [^ ]*:/ { for (i = 1; i < NF; i++) if ($i == "dev") print $(i+1) }' | sort -u | tr '\n' ' ')
-    fi
+    # 保存命令本身的退出码。Android 老版 ip 可能没有 -o 或不接受
+    # "-4 route ... table all"。两种格式均失败时，不能借空输出宣告热点已关。
+    local addr routes route4=0
+    addr=$(ip -4 -o addr show 2>/dev/null) ||
+        addr=$(ip -4 addr show 2>/dev/null) || return 75
+    _HI_ADDR4=$(printf '%s\n' "$addr" | awk '
+        $1 ~ /^[0-9]+:$/ { n=$2; sub(/:$/, "", n); sub(/@.*/, "", n) }
+        { for(i=1;i<NF;i++) if($i=="inet" && n!="") {
+              a=$(i+1); sub(/\/.*/, "", a); print n, a; break } }') || return 75
+    if routes=$(ip -4 route show table all 2>/dev/null); then route4=1; else routes=""; fi
+    case "$routes" in
+        *default*) ;;
+        *) if ! routes=$(ip route show table all 2>/dev/null); then
+               [ "$route4" = 1 ] || return 75
+               routes=""
+           fi ;;
+    esac
+    _HI_DEFRT=$(printf '%s\n' "$routes" | awk '
+        $1=="default" && $0 !~ / via [^ ]*:/ {for(i=1;i<NF;i++)if($i=="dev") print $(i+1)}' | sort -u | tr '\n' ' ')
     _HI_UPSTREAM=""
     local t r
     for t in 1.1.1.1 223.5.5.5 8.8.8.8; do
@@ -216,6 +224,7 @@ _hi_collect() {
         [ -n "$r" ] || r=$(ip route get "$t" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i+1); exit } }')
         [ -n "$r" ] && { _HI_UPSTREAM="$r"; break; }
     done
+    return 0
 }
 
 _hi_ipv4_of() {
@@ -336,6 +345,20 @@ _hi_sig() {
     echo "${s}ov=$2"
 }
 
+# 只发布本次实际采集到的结果。拒绝特殊文件，包括会阻塞读者的 FIFO。
+_hi_regular_or_missing() {
+    [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }
+}
+
+_hi_publish_hint() {
+    local tmp
+    _hi_regular_or_missing "$1" || return 1
+    tmp=$(umask 077; mktemp "$1.XXXXXX") || return 1
+    printf '%s\n' "$2" > "$tmp" && mv -f "$tmp" "$1" && return 0
+    rm -f "$tmp"
+    return 1
+}
+
 # ─── 主探测 ───────────────────────────────────────────────────────────────────
 # 设置 HI_IFACE HI_METHOD HI_AUTH, 写 run/iface_detect.json; 成功 return 0
 hnc_iface_detect() {
@@ -343,7 +366,7 @@ hnc_iface_detect() {
     local ov ov_state=none cands states="" tethered="" local_only="" wifi_t="" usb_t="" bt_t="" eth_t=""
     local n st c ip up upc best bestscore score
     _HI_TETHER_RAW=""
-    _hi_collect
+    _hi_collect || return 75
     cands=$(_hi_candidates)
 
     # 0. 用户偏好(防误绑带默认路由或当前上游的 wlan0 STA / VPN 口)
@@ -462,20 +485,26 @@ EOF
     upc=$(_hi_upclass "$up")
     local wl0=false; [ "$HI_IFACE" = wlan0 ] && wl0=true
 
-    mkdir -p "$_HI_RUN" 2>/dev/null
+    local tmp stamp
+    mkdir -p "$_HI_RUN" 2>/dev/null && _hi_regular_or_missing "$_HI_JSON" &&
+        _hi_regular_or_missing "$_HI_RUN/hotspot_iface" &&
+        _hi_regular_or_missing "$_HI_RUN/iface.cache" || return 75
+    stamp=$(date +%s) || return 75
+    tmp=$(umask 077; mktemp "$_HI_JSON.XXXXXX") || return 75
     printf '{"schema":1,"ts":%s,"iface":"%s","method":"%s","authoritative":%s,"ipv4":"%s","wlan0_ap":%s,"override":"%s","override_state":"%s","tethered":%s,"local_only":%s,"wifi_tether":%s,"usb_tether":%s,"bt_tether":%s,"eth_tether":%s,"upstream":"%s","upstream_class":"%s","upstream_source":"%s","tether_upstream":"%s","local_upstream":"%s","local_upstream_class":"%s","vpn_active":%s,"default_route_ifaces":%s,"candidates":%s,"sig":"%s","scope_note":"limits apply to the Wi-Fi hotspot iface only; USB/BT/Ethernet tethering clients are reported but not managed"}\n' \
-        "$(date +%s 2>/dev/null || echo 0)" "$HI_IFACE" "$HI_METHOD" "$HI_AUTH" "$ip" "$wl0" "$ov" "$ov_state" \
+        "$stamp" "$HI_IFACE" "$HI_METHOD" "$HI_AUTH" "$ip" "$wl0" "$ov" "$ov_state" \
         "$(_hi_jlist "$tethered")" "$(_hi_jlist "$local_only")" "$(_hi_jlist "$wifi_t")" "$(_hi_jlist "$usb_t")" \
         "$(_hi_jlist "$bt_t")" "$(_hi_jlist "$eth_t")" "$up" "$upc" "$upsrc" "$tup" "$lup" "$lupc" "$vpn" "$(_hi_jlist "$_HI_DEFRT")" "$(_hi_jlist "$cands")" "$(_hi_sig "$cands" "$ov")" \
-        > "$_HI_JSON.tmp.$$" 2>/dev/null && mv -f "$_HI_JSON.tmp.$$" "$_HI_JSON" 2>/dev/null
+        > "$tmp" 2>/dev/null && mv -f "$tmp" "$_HI_JSON" 2>/dev/null ||
+        { rm -f "$tmp"; return 75; }
 
     if [ -n "$HI_IFACE" ]; then
         if [ "$(head -n1 "$_HI_RUN/hotspot_iface" 2>/dev/null)" != "$HI_IFACE" ]; then
-            echo "$HI_IFACE" > "$_HI_RUN/hotspot_iface.tmp.$$" 2>/dev/null && mv -f "$_HI_RUN/hotspot_iface.tmp.$$" "$_HI_RUN/hotspot_iface" 2>/dev/null
+            _hi_publish_hint "$_HI_RUN/hotspot_iface" "$HI_IFACE" || return 75
             _hi_log "hotspot iface -> $HI_IFACE (method=$HI_METHOD usb=[${usb_t# }] bt=[${bt_t# }] upstream=$up)"
         fi
         if [ "$HI_IFACE" != wlan0 ]; then
-            echo "$HI_IFACE" > "$_HI_RUN/iface.cache" 2>/dev/null
+            _hi_publish_hint "$_HI_RUN/iface.cache" "$HI_IFACE" || return 75
         elif [ -f "$_HI_RUN/iface.cache" ]; then
             rm -f "$_HI_RUN/iface.cache" 2>/dev/null || true
         fi
@@ -494,15 +523,18 @@ _hi_json_field() {
 
 # 带缓存的读取: TTL 内、候选签名未变、接口无默认路由且仍有 IPv4(或为 tetherctrl 结果)→ 直接用
 hnc_iface_get() {
-    local ts now iface sig method cands
-    if [ -f "$_HI_JSON" ]; then
+    local ts now iface sig method cands up rest size
+    _hi_regular_or_missing "$_HI_JSON" || return 75
+    if [ -f "$_HI_JSON" ] && size=$(stat -c %s "$_HI_JSON" 2>/dev/null) && [ "$size" -le 65536 ]; then
         ts=$(sed -n 's/.*"ts":\([0-9]*\).*/\1/p' "$_HI_JSON" 2>/dev/null | head -n1)
         now=$(date +%s 2>/dev/null || echo 0)
-        if [ -n "$ts" ] && [ $((now - ts)) -ge 0 ] && [ $((now - ts)) -lt "$_HI_TTL" ]; then
+        case "$ts" in 0*|*[!0-9]*|????????????*) ts= ;; esac
+        { IFS=. read -r up rest < /proc/uptime; } 2>/dev/null || up=0
+        if [ -n "$ts" ] && [ $((now - ts)) -ge 0 ] && [ $((now - ts)) -le $((up+1)) ] && [ $((now - ts)) -lt "$_HI_TTL" ]; then
             iface=$(_hi_json_field iface)
             sig=$(_hi_json_field sig)
             method=$(_hi_json_field method)
-            _hi_collect
+            _hi_collect || return 75
             cands=$(_hi_candidates)
             if [ "$sig" = "$(_hi_sig "$cands" "$(_hi_read_override)")" ]; then
                 if [ -z "$iface" ]; then
@@ -524,10 +556,10 @@ if [ "${HNC_IFACE_LIB:-0}" != 1 ]; then
     case "${1:-get}" in
         detect) hnc_iface_detect && echo "$HI_IFACE" ;;
         get) hnc_iface_get ;;
-        info) hnc_iface_get >/dev/null; cat "$_HI_JSON" 2>/dev/null ;;
+        info) hnc_iface_get >/dev/null; case $? in 0|1) cat "$_HI_JSON" 2>/dev/null ;; *) exit 75 ;; esac ;;
         invalidate) hnc_iface_invalidate ;;
         upstream)
-            _hi_collect
+            _hi_collect || exit 75
             [ -n "$_HI_UPSTREAM" ] || exit 1
             echo "$_HI_UPSTREAM $(hnc_iface_class "${_HI_UPSTREAM#v4-}")" ;;
         classify) hnc_iface_class "$2" ;;
