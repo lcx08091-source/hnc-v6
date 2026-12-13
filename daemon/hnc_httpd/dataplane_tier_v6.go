@@ -831,49 +831,8 @@ func probeDataplaneTierOnActor(actor *DataplaneActor, hncDir, iface string) stri
 	return selected
 }
 
-func parseOffloadControlledStateContent(raw string) bool {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	if s == "" || strings.Contains(s, "bypass_uncontrolled") {
-		return false
-	}
-	hasKV := false
-	for _, ln := range strings.Split(s, "\n") {
-		ln = strings.TrimSpace(ln)
-		if ln == "" || strings.HasPrefix(ln, "#") {
-			continue
-		}
-		if k, v, ok := strings.Cut(ln, "="); ok {
-			hasKV = true
-			k = strings.TrimSpace(k)
-			v = strings.TrimSpace(v)
-			if (k == "fallback" || k == "active" || k == "fallback_active") && (v == "1" || v == "true") {
-				return true
-			}
-		}
-	}
-	if hasKV {
-		return false
-	}
-	return s == "1" || s == "true" || s == "active"
-}
-
 func defaultCheckOffloadControlled(hncDir, iface string) bool {
-	if hncDir == "" || !isValidHotspotIfaceName(iface) {
-		return false
-	}
-	if og := readOffloadGuard(hncDir); og != nil {
-		if dev := asString(og["iface"]); dev != "" && dev != iface {
-			return false
-		}
-		return dpJSONBool(og["fallback_active"]) && !strings.EqualFold(asString(og["mode"]), "off")
-	}
-	// 仅兼容旧守护进程的明确活动标记。共享 BPF 表存在和 ip_forward 不能证明流量已进入软件队列。
-	for _, rel := range []string{"run/offload_guard.state", "run/offload_slowpath.active"} {
-		if b, err := os.ReadFile(filepath.Join(hncDir, rel)); err == nil && parseOffloadControlledStateContent(string(b)) {
-			return true
-		}
-	}
-	return false
+	return verifyCurrentOffload(hncDir, iface)
 }
 
 // A pin or marker may outlive either hook. Confirm that the two live programs

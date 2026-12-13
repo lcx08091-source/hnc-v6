@@ -317,6 +317,12 @@ grun clsact_repair wlan2 >/dev/null; _b=$?
     [ "$(sed -n 2p "$HNC_TEST_DIR/run/offload_guard.clsact")" = 7 ] &&
     test_pass || test_fail "$_a $_wrong $_b $(cat "$HNC_TEST_DIR/ctl.log")"
 
+test_start "offload guard: 状态绑定本次开机与当前 ifindex"
+gseed '{"clsact_bpf_mode":"on"}'
+_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+grun apply >/dev/null && [ "$(gstatus boot_id)" = "$_boot" ] && [ "$(gstatus ifindex)" = 7 ] &&
+    test_pass || test_fail "guard 未记录当前启动或接口代次"
+
 test_start "clsact_verify 只读核验程序与当前 map，拒绝旧代、错口、残缺、写入与重入锁"
 gseed '{"clsact_bpf_mode":"on"}'
 mkctl
