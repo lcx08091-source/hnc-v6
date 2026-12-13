@@ -2,6 +2,7 @@
 set -eu
 echo "tc|$*" >> "$MOCK_LOG"
 base="$HNC_DIR/app-tc"
+case " $* " in *" dev wlan3 "*) base="$base.wlan3";; esac
 if [ -f "$base.reject" ] && printf '%s\n' "$*" | grep -Eq "$(cat "$base.reject")"; then exit 2; fi
 if [ -f "$base.noop" ] && printf '%s\n' "$*" | grep -Eq "$(cat "$base.noop")"; then exit 0; fi
 while [ "${1#-}" != "$1" ];do shift;done
@@ -23,7 +24,11 @@ for word in "$@";do
     case "$word" in fw|u32|matchall|fq_codel|pfifo|sfq|netem|cake|fq) kind=$word;; esac
     key=$word
 done
-case "$dev" in wlan2|'') ;; *) echo 'Cannot find device' >&2;exit 1;; esac
+case "$dev" in
+    wlan2|'') ;;
+    wlan3) [ -f "$base.classes" ] || { echo 'Cannot find device' >&2; exit 1; } ;;
+    *) echo 'Cannot find device' >&2;exit 1;;
+esac
 case "$parent" in *[!0-9a-f:]*) exit 2;;esac
 f="$base.filters.$parent"
 if [ "$act" = show ] || [ "$act" = list ]; then

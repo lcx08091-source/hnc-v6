@@ -1716,6 +1716,10 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 		if err != nil {
 			return rep, errors.Join(err, markLimitRepair(s.hncDir))
 		}
+		appTargets, err := beginNativeAppTargets(s.hncDir, rep.DownstreamIfaces, downIfindexes, len(appMACs) > 0)
+		if err != nil {
+			return rep, errors.Join(err, markLimitRepair(s.hncDir))
+		}
 		for _, f := range families {
 			if err := f.apply(); err != nil {
 				return rep, errors.Join(err, markLimitRepair(s.hncDir))
@@ -1918,8 +1922,12 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 
 		}
 
-		if len(assignments) == 0 && deviceErr == nil {
-			if err := os.Remove(filepath.Join(s.hncDir, "run", "app_limits.devs")); err != nil && !os.IsNotExist(err) {
+		if deviceErr == nil {
+			err := appTargets.finish(s.hncDir, len(appMACs) > 0, assignments, wantChild, liveIPv4)
+			if errors.Is(err, errAppTargetsRetiring) {
+				// 已登记应用专项清理，不触发整轮 TC 重放，也不报告完全成功。
+				defer func() { retErr = errors.Join(retErr, errAppTargetsRetiring) }()
+			} else {
 				deviceFailure("", err)
 			}
 		}

@@ -1649,6 +1649,7 @@ func appLimitHasWork(dataPath, runPath string) bool {
 		return true
 	}
 	for _, name := range []string{
+		"app_limits.targets",
 		"app_limits.devs",
 		"app_limits.tree",
 		"app_limits.full_state.sig",
