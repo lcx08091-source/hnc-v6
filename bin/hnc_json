@@ -39,7 +39,7 @@ Usage:
   hnc_json get-device <file> <mac> <key>
   hnc_json set-device <file> <mac> <key> <value> [TYPE]
   hnc_json set-device-batch <file> <mac> <key> <value> <TYPE> [<key> <value> <TYPE> ...]
-  hnc_json del-device <file> <mac>
+  hnc_json del-device <file> <mac> [dev:ino:size:mtime:sha256]
   hnc_json get-object-key <file> <key>
   hnc_json set-object-key <file> <key> <value> [TYPE]
   hnc_json del-object-key <file> <key>
@@ -940,6 +940,22 @@ get_object_key() {
   get_top "$target" "$key"
 }
 
+# 过期回收先撤销网络规则，再提交删除。两步之间若 HTTP 或其它写者
+# 刷新了配置，必须保留新记录。只在 JSON 写锁内复核，命中前不得创建空表。
+device_generation_matches() {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  _gen=$(stat -c '%d:%i:%s:%Y' "$1") || return 1
+  [ "$_gen" = "${2%:*}" ] || return 1
+  _size=${_gen%:*}; _size=${_size##*:}
+  case "$_size" in ''|*[!0-9]*|????????*) return 1 ;; esac
+  [ "$_size" -le 4194304 ] || return 1
+  _digest=$(sha256sum < "$1") || return 1
+  _digest=${_digest%% *}
+  case "$_digest" in *[!0-9a-f]*) return 1 ;; esac
+  [ "${#_digest}" = 64 ] && [ "$_gen:$_digest" = "$2" ] &&
+    [ ! -L "$1" ] && [ "$_gen" = "$(stat -c '%d:%i:%s:%Y' "$1")" ]
+}
+
 del_object_key() {
   target="$1"; key="$2"; parent="${3:-}"
   [ -n "$key" ] || { echo "hnc_json: empty object key" >&2; return 2; }
@@ -947,6 +963,10 @@ del_object_key() {
   target_base="$(basename "$target")"
   mkdir -p "$target_dir" "$BACKUP_DIR" 2>/dev/null || true
   acquire_lock || return 1
+  if [ "$#" = 4 ] && ! device_generation_matches "$target" "$4"; then
+    echo "hnc_json: device snapshot changed" >&2
+    return 1
+  fi
   ensure_json_file_locked "$target" '{}' || return 1
   validate_file "$target" || { echo "hnc_json: refusing to write invalid input file: $target" >&2; return 1; }
   ts="$(date +%Y%m%d-%H%M%S 2>/dev/null || echo now)"
@@ -970,6 +990,10 @@ del_object_key() {
 del_device() {
   target="$1"; mac="$2"
   [ -n "$mac" ] || { echo "hnc_json: empty mac" >&2; return 2; }
+  if [ "$#" = 3 ]; then
+    del_object_key "$target" "$mac" devices "$3"
+    return $?
+  fi
   [ -f "$target" ] || return 0
   del_object_key "$target" "$mac" devices
 }
@@ -1208,8 +1232,9 @@ case "$cmd" in
     del_object_key "$2" "$3"
     ;;
   del-device|device-del)
-    [ $# -eq 3 ] || { usage >&2; exit 2; }
-    del_device "$2" "$3"
+    [ $# -eq 3 ] || [ $# -eq 4 ] || { usage >&2; exit 2; }
+    shift
+    del_device "$@"
     ;;
   replace)
     [ $# -eq 2 ] || { usage >&2; exit 2; }
