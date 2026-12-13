@@ -4143,57 +4143,7 @@ function showRollbackBanner(rb) {
     t.value = '';
   });
 
-  /* ── 3. 重构 DPI 分析页「活跃设备 (#dpi-clients)」与「设备画像 (#dpi-ident)」为精致紧凑 Bento ── */
-  window.paintClients = function() {
-    var el = $('#dpi-clients');
-    if (!el) return;
-    var obs = dpiObservation();
-    if (!obs.active) {
-      el.innerHTML = '<div class="empty">' + esc(obs.reason) + '</div>';
-      return;
-    }
-    var st = S.dpi && S.dpi.available && S.dpi.state;
-    var cl = st && st.clients ? Object.keys(st.clients).map(function(k){ return st.clients[k]; }) : [];
-    var nowS = Date.now() / 1000;
-    cl = cl.filter(function(c) {
-      if (S.dpiFilter === 'active') return nowS - num(c.last_seen) < 120;
-      if (S.dpiFilter === 'high') return (c.top_apps || []).some(function(a){ return a.confidence === 'high'; });
-      return true;
-    }).sort(function(a, b){ return num(b.last_seen) - num(a.last_seen); });
-
-    if (!cl.length) {
-      el.innerHTML = '<div class="empty">' + (st ? '没有符合条件的设备' : '等待 dpid 数据…') + '</div>';
-      return;
-    }
-    el.innerHTML = cl.slice(0, 30).map(function(c) {
-      var d = c.client_mac ? devBy(c.client_mac) : null;
-      var ips = c.client_ips && c.client_ips.length ? c.client_ips : [c.client_ip];
-      var iconHtml = d ? d.icon : ico('dev');
-      return '<div class="dpi-client-card">' +
-        '<span class="dpi-dev-av">' + iconHtml + '</span>' +
-        '<div class="dpi-dev-main">' +
-          '<div class="dpi-dev-head">' +
-            '<span class="dpi-dev-nm">' + esc(d ? d.name : (c.last_hostname || c.client_mac || c.client_ip)) +
-              (c.sim || (d && d.sim) ? ' <span class="badge b-sim">模拟</span>' : '') +
-            '</span>' +
-            '<span class="pill-count">' + ago(c.last_seen) + '</span>' +
-          '</div>' +
-          (d && d.idText ? '<div class="dpi-dev-id">' + esc(d.idText) + '</div>' : '') +
-          '<div class="dpi-meta-pills">' +
-            '<span class="dpi-mpill">' + esc(ips[0] || '—') + (ips.length > 1 ? ' +' + (ips.length - 1) : '') + '</span>' +
-            '<span class="dpi-mpill">DNS ' + num(c.dns_events) + ' · TLS ' + num(c.tls_events) + '</span>' +
-            (c.rx_bytes || c.tx_bytes ? '<span class="dpi-mpill">↓' + bytes(c.rx_bytes) + ' ↑' + bytes(c.tx_bytes) + '</span>' : '') +
-            (c.last_sni ? '<span class="dpi-mpill sni">' + esc(c.last_sni) + '</span>' : '') +
-          '</div>' +
-          ((c.top_apps || []).length ? '<div class="apps" style="display:flex;gap:4px;flex-wrap:wrap;margin-top:2px">' +
-            c.top_apps.slice(0, 6).map(function(a) {
-              return '<span class="badge ' + (a.id === TUNNEL_ID ? 'b-gray' : a.confidence === 'high' ? 'b-acc' : a.confidence === 'low' ? 'b-gray' : 'b-pur') + '">' +
-                appNmH(a.id, a.name) + (a.confidence === 'low' ? '?' : '') + '</span>';
-            }).join('') + '</div>' : '') +
-        '</div></div>';
-    }).join('');
-  };
-
+  /* ── 3. 设备画像。DPI 客户端卡片和筛选由 stats.js 统一绘制。 ── */
   window.paintIdent = function() {
     var el = $('#dpi-ident');
     if (!el) return;
