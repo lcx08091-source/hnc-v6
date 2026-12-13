@@ -790,9 +790,10 @@ function isDataplaneRepair(name, params) {
 // 只有这些写入会等待跨进程恢复或较长的规则同步。秒数给 curl，外层控制器多预留 2~5 秒。
 var syncWriteLabels = {
   webui_access_set: 'WebUI 访问设置', whitelist_set: '全局白名单', device_whitelist_set: '设备白名单',
+  delay_set: '弱网设置', delay_clear: '清除弱网',
   encdns_set: '加密 DNS', conn_block_add: '连接封锁', conn_block_del: '解除连接封锁',
   app_time_limit_set: '应用时长设置', app_time_limit_del: '清除应用时长', category_block_set: '应用分类设置',
-  device_merge: '设备合并', device_unmerge: '设备拆分', cleanup_rules: '规则撤销', dpi_rebind: 'DPI 接口重绑',
+  device_merge: '设备合并', device_unmerge: '设备拆分', hotspot_stop: '关闭热点', cleanup_rules: '规则撤销', dpi_rebind: 'DPI 接口重绑',
   '/api/leakguard/block-domain': '访问规则设置', '/api/leakguard/undo-block': '撤销访问规则',
   '/api/v6/update_leash': '后台更新限幅', '/api/backup': '配置恢复', '/api/restore': '配置恢复', '/api/v6/native_subtrees': '分流规则重放'
 };
@@ -801,11 +802,12 @@ function syncWriteBudget(key, body) {
   if (key === '/api/v6/native_subtrees' && String(body && body.action || '').trim() !== 'full_restore') return null;
   var scope = String(body && body.target_scope || '').toLowerCase().trim();
   var seconds = 95;
-  if (key === '/api/backup' || key === '/api/restore') seconds = 425;
+  if (key === '/api/backup' || key === '/api/restore' || key === 'device_merge' || key === 'device_unmerge') seconds = 425;
+  else if (key === 'delay_set' || key === 'delay_clear') seconds = 125;
   else if (key === '/api/v6/native_subtrees') seconds = 175;
   else if ((key === '/api/leakguard/block-domain' && scope === 'both') ||
            (key === '/api/leakguard/undo-block' && (!scope || scope === 'both'))) seconds = 185;
-  else if (/^(webui_access_set|whitelist_set|device_whitelist_set|dpi_rebind)$/.test(key)) seconds = 50;
+  else if (/^(webui_access_set|whitelist_set|device_whitelist_set|dpi_rebind|hotspot_stop)$/.test(key)) seconds = 50;
   var margin = seconds === 50 ? 2 : seconds === 95 ? 3 : 5;
   return { label: syncWriteLabels[key], maxTime: seconds, timeout: (seconds + margin) * 1000 };
 }
