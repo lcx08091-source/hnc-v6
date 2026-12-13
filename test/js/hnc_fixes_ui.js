@@ -810,6 +810,47 @@ cases['offload-and-lan'] = function () {
   assert(d.evalAcc({ judged: 0, accuracy: 1 }) === '—' && d.evalAcc({}) === '—' && d.evalAcc({ judged: 1, accuracy: 0 }) === '0%', '准确率仅使用可判定样本');
 };
 
+cases['eval-history'] = async function () {
+  const S = { evalDays: 1 }, body = { setAttribute() {} }, sum = {}, replies = [];
+  const ui = loadSafe(js('settings'), ['loadEval', 'paintEval', 'evalSumTxt', 'evalFootHtml',
+    'evalReadError', 'evalHistoryState', 'evalHistoryReason', 'evalForegroundHtml',
+    'evalAcc', 'evalCoverage', 'lanSelfConsistencyHtml'], {
+    S, api: { get: (_p, args) => new Promise((resolve, reject) => replies.push({ args, resolve, reject })) },
+    evalReqSeq: 0, errText: e => e.message, num: n => Number(n) || 0, esc: String, ago: () => '刚刚', pct100: n => 100 * n,
+    $: id => id === '#eval-sum' ? sum : body, seg: () => '', placeSegs: () => {}, EVAL_M: []
+  });
+  const output = () => [sum.textContent, plain(body.innerHTML)].join(' ');
+  const fg = { switches_24h: 3, source: 'usage', last_pkg: 'test.app', last_ts: 123 };
+  const sample = { samples: 4, apps: 2, methods: { combined: { samples: 4, coverage: .5, judged: 1, accuracy: 0 } } };
+  const paint = values => {
+    S.eval = { enabled: true, ok: true, ...values };
+    ui.paintEval();
+    return output();
+  };
+  let text = paint({ ...sample, history_status: 'unavailable', history_reason: 'read_failed', fg_truth: { ...fg, history_status: 'available' } });
+  assert(/样本.*不可用/.test(sum.textContent) && /读取失败/.test(text) && /切换 3 次/.test(text) && /test\.app/.test(text) &&
+    !/准确率|覆盖率|条样本|暂无评估/.test(text) && /data-act="eval-refresh"/.test(body.innerHTML), '标签失效要隐藏统计并单独保留可用前台样本和刷新');
+  text = paint({ history_status: 'empty', fg_truth: { ...fg, history_status: 'partial', history_reason: 'invalid_record' } });
+  assert(/暂无评估样本/.test(text) && /前台.*不完整/.test(text) && /已读.*3 次/.test(text) && /test\.app/.test(text), '评估窗口空时仍展示已读前台数据');
+  text = paint({ ...sample, history_status: 'partial', history_reason: 'changed', capped: true,
+    fg_truth: { ...fg, history_status: 'unavailable', history_reason: 'too_large' } });
+  assert(/部分/.test(sum.textContent) && /仅基于已读样本/.test(text) && /50%/.test(text) && /准确 0%/.test(text) && /单日上限/.test(text) &&
+    /前台.*不可用/.test(text) && !/test\.app|切换 3 次|暂时还没有/.test(text), '部分统计保留实测零，前台异常不能复用旧读数');
+  text = paint({ ...sample, history_status: 'available', fg_truth: { ...fg, history_status: 'empty' } });
+  assert(/暂无.*切换/.test(text) && !/系统限制|test\.app/.test(text), '空窗口不能推断系统限制');
+  text = paint({ ...sample, fg_truth: fg });
+  assert(/4 条样本.*50%.*0%/.test(text) && /切换 3 次/.test(text) && !/不完整|不可用/.test(text), '兼容旧版成功响应');
+  assert(/未开启/.test(paint({enabled:false})) && /data-act="eval-enable"/.test(body.innerHTML), '保留开启入口');
+  const first = ui.loadEval(7), last = ui.loadEval(1, true);
+  replies[1].reject(Error('连接中断')); await last;
+  replies[0].resolve({ enabled: true, ...sample }); await first;
+  assert(/不可用/.test(sum.textContent) && /连接中断/.test(output()) && /data-act="eval-refresh"/.test(body.innerHTML) &&
+    !/未开启|条样本/.test(output()), '断线及迟到旧请求均不能伪造关闭状态或旧统计');
+  const restored = ui.loadEval(1, true);
+  replies[2].resolve({ enabled:true, history_status:'available', ...sample }); await restored;
+  assert(replies[2].args.refresh === 1 && /4 条样本/.test(output()) && !/不可用|连接中断/.test(output()), '刷新后恢复到新统计');
+};
+
 cases['diagnostics-stale'] = async function () {
   const state = { loading: false, seq: 0, lastData: null };
   const responses = [];

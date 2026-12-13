@@ -1084,12 +1084,30 @@ function paintFP() {
 }
 /* ── 识别自评(只用这台手机自己的流量当标准答案) ── */
 S.eval = null; S.evalDays = 1;
+function evalReadError(r) {
+  if (r.err || r.ok === false || typeof r.enabled !== 'boolean') return r.err || r.detail || r.error || '识别自评暂不可用';
+  return '';
+}
+function evalHistoryState(info, count) {
+  var state = info.history_status;
+  if (state === undefined) return num(count) > 0 ? 'available' : 'empty';
+  if (state === 'empty') return state;
+  return (state === 'available' || state === 'partial') && Number.isInteger(count) && count > 0 ? state : 'unavailable';
+}
+function evalHistoryReason(info) {
+  var msg = { read_failed: '读取失败', invalid_record: '存在无效记录', too_large: '文件过大',
+    changed: '读取期间文件有变化', limit_reached: '达到读取上限' }[info.history_reason];
+  return typeof msg === 'string' ? '（' + msg + '）' : '';
+}
 function evalSumTxt() {
   var r = S.eval; if (!r) return '用这台手机自己的流量当标准答案，看 HNC 认得准不准';
+  if (evalReadError(r)) return '识别自评暂不可用 · 请刷新';
   if (!r.enabled) return '未开启本机流量归因 · 开启后才会采集样本并自评';
-  if (!num(r.samples)) return '已开启 · 还没有样本，正常用手机一会儿再看';
+  var state = evalHistoryState(r, r.samples);
+  if (state === 'unavailable') return '评估样本不可用 · 请刷新';
+  if (state === 'empty') return '已开启 · 所选时段暂无评估样本';
   var m = (r.methods || {}).combined || {};
-  return num(r.samples) + ' 条样本 · 综合覆盖 ' + evalCoverage(m) + ' · 准确 ' + evalAcc(m);
+  return (state === 'partial' ? '部分记录 · ' : '') + num(r.samples) + ' 条样本 · 综合覆盖 ' + evalCoverage(m) + ' · 准确 ' + evalAcc(m);
 }
 function evalFold() {
   return sFold('deval', ['blue', 'gauge'], '识别自评', '<span id="eval-sum">' + esc(evalSumTxt()) + '</span>',
@@ -1099,7 +1117,7 @@ var evalReqSeq = 0;
 function loadEval(days, refresh) {
   var seq = ++evalReqSeq, d = days || S.evalDays || 1, q = { days: d };
   if (refresh) q.refresh = 1;   // 展开 / 切换范围用 10 分钟缓存, 只有「刷新」按钮才强制重算
-  return api.get('/api/dpi_eval', q, { timeout: 12000 }).then(function (r) { if (seq === evalReqSeq) S.eval = r; })
+  return api.get('/api/dpi_eval', q, { timeout: 12000 }).then(function (r) { if (seq === evalReqSeq) S.eval = r || { ok: false }; })
     .catch(function (e) { if (seq === evalReqSeq) S.eval = { ok: false, err: errText(e) }; }).then(function () { if (seq === evalReqSeq) paintEval(); });
 }
 /* 准确率: 没有可判对错的样本(全是系统应用等无标准答案的)时显示「—」而不是 0% */
@@ -1126,11 +1144,30 @@ function lanSelfConsistencyHtml(r) {
     '<div class="row2"><span class="k">IPv6 旁路告警</span><span class="v num">' +
       (Number.isInteger(alerts) && alerts >= 0 ? alerts > 0 ? alerts + ' 台异常' : '暂无告警' : '未上报') + '</span></div></div>';
 }
+// 前台切换读的是独立的 24 小时记录，标签历史为空或读取失败时仍可能有数据。
+function evalForegroundHtml(fg) {
+  if (!fg) return '';
+  var state = evalHistoryState(fg, fg.history_status === undefined && fg.source === 'none' ? 0 : fg.switches_24h);
+  var partial = state === 'partial', text;
+  if (state === 'unavailable') text = '前台切换记录不可用' + evalHistoryReason(fg) + '，请刷新。';
+  else if (state === 'empty') text = '近 24 小时暂无前台切换记录。';
+  else {
+    text = (partial ? '前台记录不完整' + evalHistoryReason(fg) + '，近 24 小时已读切换 ' : '近 24 小时切换 ') + num(fg.switches_24h) + ' 次';
+    if (fg.last_pkg) text += (partial ? ' · 最后读到 ' : ' · 最近 ') + esc(fg.last_pkg) + (fg.last_ts ? '（' + ago(fg.last_ts) + '）' : '');
+    if (fg.source && fg.source !== 'none') text += ' · 来源 ' + esc(fg.source);
+  }
+  return '<div class="note" style="margin-bottom:-2px">本机前台切换记录（辅助校验识别准确度）</div>' +
+    '<div class="note' + (partial || state === 'unavailable' ? ' warn' : '') + '">' + text + '</div>';
+}
 function paintEval() {
   var el = $('#eval-body'), r = S.eval; if (!el || !r) return;
   el.setAttribute('data-keep', '');
   var sm = $('#eval-sum'); if (sm) sm.textContent = evalSumTxt();
-  if (r.err) { el.innerHTML = '<div class="note err">' + esc(r.err) + '（后端可能还不支持识别自评）</div>'; return; }
+  var error = evalReadError(r);
+  if (error) {
+    el.innerHTML = '<div class="note err">' + esc(error) + '</div><button class="btn sec press" data-act="eval-refresh">刷新</button>';
+    return;
+  }
   if (!r.enabled) {
     el.innerHTML = '<div class="note">「识别自评」用这台手机自己的联网记录做标准答案：系统一边记录每次联网实际是哪个本机 App 发起的，一边检验识别规则有没有猜对。</div>' +
       '<div class="note warn">当前尚未开启本机联网学习，因此还没有对比样本。</div>' +
@@ -1140,10 +1177,14 @@ function paintEval() {
   }
   var m = r.methods || {}, comb = m.combined || {};
   var h = lanSelfConsistencyHtml(r) + '<div class="note" style="margin-bottom:-2px">自测统计时间范围</div>' + seg('eval-days', [[1, '24 小时'], [7, '7 天']], r.days || S.evalDays, 'small');
-  if (!num(r.samples)) {
-    h += '<div class="note">暂无评估样本，请在有网络活动后重新采样。</div>' + evalFootHtml();
-    el.innerHTML = h; placeSegs(el); return;
+  var state = evalHistoryState(r, r.samples);
+  if (r.capped) h += '<div class="note warn">记录达到单日上限，部分样本可能未采集。</div>';
+  if (state === 'unavailable' || state === 'empty') {
+    h += state === 'unavailable' ? '<div class="note warn">评估样本不可用' + evalHistoryReason(r) + '，请刷新。</div>' :
+      '<div class="note">所选时段暂无评估样本，请在有网络活动后重新采样。</div>';
+    el.innerHTML = h + evalForegroundHtml(r.fg_truth) + evalFootHtml(); placeSegs(el); return;
   }
+  if (state === 'partial') h += '<div class="note warn">以下统计仅基于已读样本，数据不完整' + evalHistoryReason(r) + '。</div>';
   // 顶部四个数字
   h += '<div class="eval-nums">' +
     '<div class="en"><b class="num">' + num(r.samples) + '</b><span>样本</span></div>' +
@@ -1186,7 +1227,6 @@ function paintEval() {
     h += '<div class="note">按流量特征猜应用类别：智能模型 ' + pct100(fc.model_acc) + '% · 固定规则 ' + pct100(fc.manual_acc) + '%（今日 ' + num(fc.samples) + ' 条样本 · ' + num(fc.classes) + ' 类）</div>';
   }
   if (r.note) h += '<div class="note">' + esc(r.note) + '</div>';
-  if (r.capped) h += '<div class="note warn">今天样本太多，超过单日上限后停止记录了（不影响已有统计）。</div>';
   // 最常认错 / 最常认不出
   var tw = Array.isArray(r.top_wrong) ? r.top_wrong.slice(0, 5) : [];
   if (tw.length) {
@@ -1201,16 +1241,7 @@ function paintEval() {
       return '<div class="row2"><span class="k" style="min-width:0;overflow-wrap:anywhere">' + esc(x.name || x.truth) + (snis.length ? '<div class="note mono" style="white-space:normal;overflow-wrap:anywhere;font-size:11px">' + esc(snis.join(' · ')) + '</div>' : '') + '</span><span class="v num" style="white-space:nowrap">' + num(x.n) + ' 次</span></div>';
     }).join('') + '</div>';
   }
-  // 前台切换记录
-  var fg = r.fg_truth || {};
-  var fgTxt = '近 24 小时切换 ' + num(fg.switches_24h) + ' 次' + (fg.last_pkg ? ' · 最近 ' + esc(fg.last_pkg) + (fg.last_ts ? '（' + ago(fg.last_ts) + '）' : '') : '');
-  if (fg.source === 'none' || !num(fg.switches_24h)) {
-    fgTxt = '暂时还没有本机前台切换记录。正常亮屏使用一会儿手机后会自动生成；若一直没有，说明当前手机系统限制读取前台应用状态，不影响热点识别与限速';
-  } else {
-    fgTxt += ' · 来源 ' + esc(fg.source);
-  }
-  h += '<div class="note" style="margin-bottom:-2px">本机前台切换记录（辅助校验识别准确度）</div><div class="note">' + fgTxt + '</div>';
-  h += evalFootHtml();
+  h += evalForegroundHtml(r.fg_truth) + evalFootHtml();
   el.innerHTML = h; placeSegs(el);
 }
 /* 前台应用判断模式(智能防抖 / 灵敏实时) + 近 24 小时对比 */
