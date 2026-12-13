@@ -125,6 +125,57 @@ for item in sample:data/stats_raw.jsonl sample:run/stats_last_date sample:run/st
     done
 done
 
+for issue in missing fifo symlink hardlink empty incomplete; do
+    test_start "缺失或异常的时钟脚本不得绕过采样与归档闸门 ($issue)"
+    stats620_seed
+    stats620_raw
+    echo "$mid" > "$marker"
+    echo "$((now+1800))" > "$st/data/clock_hwm"
+    clock="$st/bin/hnc_clock.sh"
+    mv "$clock" "$st/original-clock"
+    case "$issue" in
+        fifo) mkfifo "$clock" ;;
+        symlink)
+            printf '%s\n' 'echo loaded > "$HNC_DIR/loaded-clock"' > "$st/other-clock"
+            ln -s "$st/other-clock" "$clock"
+            ;;
+        hardlink) ln "$st/original-clock" "$clock" ;;
+        empty) : > "$clock" ;;
+        incomplete) echo 'hnc_clock_now() { date +%s; }' > "$clock" ;;
+    esac
+    if stats620_rejected sample && stats620_rejected rollup "$mid" &&
+        [ ! -e "$st/loaded-clock" ] && grep -qx "$mid" "$marker" &&
+        cmp -s "$raw" "$st/original-raw" && cmp -s "$daily" "$st/original-daily" &&
+        rm -f "$clock" "$st/data/clock_hwm" && mv "$st/original-clock" "$clock" &&
+        stats620_call sample && grep -qx "$today" "$marker" &&
+        grep -Fq '"rx":500,"tx":40' "$daily" && grep -Fq '"rx":41,"tx":14' "$raw"; then test_pass
+    else test_fail "时钟异常时仍执行了脚本、更新了账目或修复后不能恢复"; fi
+done
+
+test_start "采样到跨日归档之间时钟变为不可信，保留原件和日期供恢复"
+stats620_seed
+stats620_raw
+echo "$mid" > "$marker"
+echo "$((now+1800))" > "$st/advance"
+cat >> "$st/hooks" <<'CLOCK_CHANGE'
+sh() {
+    case "$1" in
+        */stats_rollup.sh)
+            if [ -s "$HNC_DIR/advance" ]; then
+                cat "$HNC_DIR/advance" > "$HNC_DIR/data/clock_hwm" || return 1
+            fi
+            ;;
+    esac
+    command sh "$@"
+}
+CLOCK_CHANGE
+if stats620_rejected sample && grep -qx "$mid" "$marker" &&
+    cmp -s "$raw" "$st/original-raw" && cmp -s "$daily" "$st/original-daily" &&
+    rm "$st/advance" "$st/data/clock_hwm" && stats620_call sample &&
+    grep -qx "$today" "$marker" && grep -Fq '"rx":500,"tx":40' "$daily" &&
+    grep -Fq '"rx":41,"tx":14' "$raw"; then test_pass
+else test_fail "归档虽跳过仍推进了日期，或解除故障后未恢复"; fi
+
 for len in 64 65; do
     test_start "采样和归档与时钟辅助共用 64 字节高水位上限 ($len)"
     stats620_seed
