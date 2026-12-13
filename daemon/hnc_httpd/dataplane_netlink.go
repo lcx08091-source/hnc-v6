@@ -1207,9 +1207,12 @@ func nlUpsertDeviceHTBWithDir(
 		}
 	}
 
-	aqmMode := readTCLeafAQMMode(hncDir)
+	var aqmMode string
 	var leafMajor uint32
 	if !hasChildren {
+		if aqmMode, err = deviceLeafAQMMode(hncDir, target.mid); err != nil {
+			return err
+		}
 		if leafMajor, err = deviceLeafTarget(qdiscs, classHandle, isUplink, aqmMode); err != nil {
 			return err
 		}

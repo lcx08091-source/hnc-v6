@@ -244,7 +244,7 @@ func verifyDeviceLimitApplied(dir, mac, down, up string) (bool, string) {
 	if !online {
 		return false, "限速客户端已离线或地址归属未确认"
 	}
-	if err := checkLimitQueues(dir, iface, mac, ip, mid, idx, ifb, dnBps, upBps, deviceHasSecondaryQdiscOwner(dir, iface, mac, mid, dm), deviceHasDelayOwner(dm)); err != nil {
+	if err := checkLimitQueues(dir, iface, mac, ip, mid, idx, ifb, dnBps, upBps, deviceHasSecondaryQdiscOwner(dir, iface, mac, mid, dm), deviceHasUplinkQdiscOwner(dm)); err != nil {
 		return false, err.Error()
 	}
 	return true, ""
@@ -266,7 +266,7 @@ func captureClearTarget(dir, mac string) clearTarget {
 	t.idx, _ = nlResolveIfaceIndexFn(t.iface)
 	t.ifb, _ = nlResolveIfaceIndexFn("ifb0")
 	t.sharedDown = deviceHasSecondaryQdiscOwner(dir, t.iface, mac, t.mid, dm)
-	t.sharedUp = deviceHasDelayOwner(dm)
+	t.sharedUp = deviceHasUplinkQdiscOwner(dm)
 	return t
 }
 

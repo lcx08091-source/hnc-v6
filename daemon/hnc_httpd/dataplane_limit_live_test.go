@@ -198,3 +198,105 @@ func TestLimitClearIncompleteSnapshot620(t *testing.T) {
 		}
 	}
 }
+
+func TestLimitSharedSQMUplink620(t *testing.T) {
+	for _, op := range []string{"down_only", "clear", "no_sqm", "app_only", "delay"} {
+		t.Run(op, func(t *testing.T) {
+			k, dir, minor := hnc08Env(t)
+			wait := nativeSideEffectBarrier(t, dir)
+			fields := map[string]any{"sqm_enabled": true}
+			switch op {
+			case "no_sqm":
+				fields["sqm_enabled"] = false
+			case "app_only":
+				fields = map[string]any{"app_qos": true}
+			case "delay":
+				fields = map[string]any{"delay_enabled": true, "delay_ms": 20}
+			}
+			if err := rulesStore.SetDeviceBatch(dir, hnc08MAC, fields); err != nil {
+				t.Fatal(err)
+			}
+			p := map[string]string{"mac": hnc08MAC, "rate_down": "10mbit", "rate_up": "0"}
+			var r actionResp
+			if op == "clear" {
+				r = actionRuleClear(dir, p)
+			} else {
+				r = actionRuleSet(dir, p)
+			}
+			wait()
+			if !r.OK {
+				t.Fatalf("无法撤销上行限速 %+v", r)
+			}
+			bps, exists := k.rate(hnc08Up, minor)
+			hold := op != "no_sqm" && op != "app_only"
+			if hold != exists || hold && (bps != DefaultHTBRootRateBps || k.countDeletes(hnc08Up) != 0) {
+				t.Fatalf("共享队列保护不符，预期保留=%v 实际存在=%v 速率=%d 删除次数=%d %+v", hold, exists, bps, k.countDeletes(hnc08Up), r)
+			}
+			if dm, ok, err := rulesStore.GetDeviceMap(dir, hnc08MAC); err != nil || !ok || anyToRuleBool(dm["sqm_enabled"]) != anyToRuleBool(fields["sqm_enabled"]) {
+				t.Fatalf("用户 SQM 预设被改写 %+v %v", dm, err)
+			}
+		})
+	}
+}
+
+func TestSQMDeviceLeafOverridesDefaultOff620(t *testing.T) {
+	for _, state := range []string{"on", "off", "other", "reused", "broken"} {
+		t.Run(state, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, name := range []string{"run", "data"} {
+				if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeFileT(t, filepath.Join(dir, "run", "tc_leaf_aqm"), "off\n")
+			data := `{"devices":{"aa:bb:cc:00:00:05":{"mark_id":5,"sqm_enabled":true}}}`
+			switch state {
+			case "off":
+				data = strings.Replace(data, "true", "false", 1)
+			case "other":
+				data = strings.Replace(data, `"mark_id":5`, `"mark_id":15`, 1)
+			case "reused":
+				data = strings.Replace(data, `"devices":{`, `"devices":{"aa:bb:cc:00:00:09":{"mark_id":5},`, 1)
+			case "broken":
+				data = "{"
+			}
+			writeFileT(t, filepath.Join(dir, "data", "rules.json"), data)
+			mode, err := deviceLeafAQMMode(dir, 5)
+			if state == "reused" || state == "broken" {
+				if err == nil {
+					t.Fatal("无法确认设备持有者却变更叶子")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, kind := range []string{"fq_codel", "fq", "sfq"} {
+				for _, up := range []bool{false, true} {
+					parent := uint32(0x10005)
+					main, alt := deviceLeafHandles(parent, up)
+					got, e := deviceLeafTarget([]rtnlQdiscBrief{{handle: main, parent: parent, kind: kind}}, parent, up, mode)
+					if e != nil || state == "on" && got != 0 || state != "on" && got != alt {
+						t.Errorf("状态=%s 队列=%s 上行=%v 返回=%x %v", state, kind, up, got, e)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSQMClearWithNoIFB620(t *testing.T) {
+	k, dir, minor := hnc08Env(t)
+	wait := nativeSideEffectBarrier(t, dir)
+	delete(k.idx, "ifb0")
+	mockLimitLink(t, hnc08Down, 0)
+	if err := rulesStore.SetDeviceField(dir, hnc08MAC, "sqm_enabled", true); err != nil {
+		t.Fatal(err)
+	}
+	res := actionRuleClear(dir, map[string]string{"mac": hnc08MAC})
+	wait()
+	rate, ok := k.rate(hnc08Down, minor)
+	if !res.OK || !ok || rate != DefaultHTBRootRateBps || k.countDeletes(hnc08Up)+k.countUpserts(hnc08Up) != 0 {
+		t.Errorf("无 IFB 时误写上行或删除 SQM %+v", res)
+	}
+}

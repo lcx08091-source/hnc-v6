@@ -184,7 +184,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		return res
 	}
 	mark, mask := readDeviceMarkSpec(dir, mid)
-	sharedDn, sharedUp := deviceHasSecondaryQdiscOwner(dir, iface, mac, mid, dm), deviceHasDelayOwner(dm)
+	sharedDn, sharedUp := deviceHasSecondaryQdiscOwner(dir, iface, mac, mid, dm), deviceHasUplinkQdiscOwner(dm)
 	blocked := rulesStore.IsBlacklisted(dir, mac)
 
 	// 读不回基线则禁止原生改动，以免失败后用配置猜测内核原值。
