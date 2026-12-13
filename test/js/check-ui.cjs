@@ -8,13 +8,13 @@ const js = name => path.join(root,'webroot/js',name+'.js');
 const mode = process.argv[3] || 'observe';
 if(!['baseline','observe','fixed'].includes(mode)) throw Error('Expected baseline, observe or fixed');
 const S = {caps:{tc_htb:true,uplink_supported:false,uplink_police_supported:false}};
-const core=load(js('core'),['cap','htbOk','upOk','fmtRate','num','trim0','mbpsToMBs','rateIssue','delayIssue'],{S});
+const core=load(js('core'),['cap','htbOk','upOk','fmtRate','num','trim0','mbpsToMBs','rateIssue','delayIssue','controlOutcome','controlText'],{S});
 const noop=()=>{};
 let calls=[],messages=[], failures=0;
 const action=async (op,args)=>{calls.push([op,args]);return {ok:true}};
-const d=load(js('devices'),['limitParams','doLimit','applyTemplate','effLine','effWhat','quotaFold','policyBadges'],{
+const d=load(js('devices'),['limitParams','limitIssue','delayControlIssue','doLimit','applyTemplate','effLine','effWhat','quotaFold','policyBadges'],{
   ...core, S, api:{action}, _tplApplying:false, toast:(m,k)=>messages.push([m,k]),
-  freezeList:noop,setBusy:noop,loadDevices:async()=>{},clearDevDirty:noop,resetCleanDevInputs:noop,
+  freezeList:noop,setBusy:noop,loadDevices:async()=>{},templateDraft: () => noop, clearDevDirty:noop,resetCleanDevInputs:noop,
   esc:String,EFF_SRC:{quota:'流量配额'},seg:()=>'',dFold:(k,c,t,s,body)=>body
 });
 const h=load(js('vector_v6'),['v6BulkheadHumanHtml','v6DataplaneTierZh'],{S,V6:{},escapeHtml:String});

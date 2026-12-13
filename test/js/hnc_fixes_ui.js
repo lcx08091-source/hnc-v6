@@ -241,15 +241,15 @@ cases['hnc05-source-guards'] = function () {
 // ── HNC-03 / HNC-04 前端: 严格复算(不依赖交接检查器是否存在) ──────────
 cases['hnc03-04-strict'] = async function () {
   const S = { caps: { tc_htb: true, uplink_supported: false, uplink_police_supported: false } };
-  const core = load(js('core'), ['cap', 'htbOk', 'upOk', 'fmtRate', 'num', 'trim0', 'mbpsToMBs','rateIssue','delayIssue'], { S });
+  const core = load(js('core'), ['cap', 'htbOk', 'upOk', 'fmtRate', 'num', 'trim0', 'mbpsToMBs','rateIssue','delayIssue','controlOutcome','controlText'], { S });
   const calls = [], messages = [];
   const noop = () => {};
-  const d = load(js('devices'), ['limitParams', 'doLimit', 'applyTemplate', 'effLine', 'effWhat', 'quotaFold', 'policyBadges'], {
+  const d = load(js('devices'), ['limitParams', 'limitIssue', 'delayControlIssue', 'doLimit', 'applyTemplate', 'effLine', 'effWhat', 'quotaFold', 'policyBadges'], {
     ...core, S,
     api: { action: async (op, args) => { calls.push([op, args]); return { ok: true }; } },
     _tplApplying: false,
     toast: (m, k) => messages.push([m, k]),
-    freezeList: noop, setBusy: noop, loadDevices: async () => {}, clearDevDirty: noop, resetCleanDevInputs: noop,
+    freezeList: noop, setBusy: noop, loadDevices: async () => {}, templateDraft: () => noop, clearDevDirty: noop, resetCleanDevInputs: noop,
     esc: String, EFF_SRC: { quota: '流量配额' }, seg: () => '', dFold: (k, c, t, s, body) => body
   });
   const mac = '02:00:00:00:00:01', target = { mac: mac, limitOn: true, down: 10 };
@@ -282,17 +282,17 @@ for (const [name, file, args] of [
 // ── HNC-03-3: 模板附加延迟 / 批量入口 / 撤销 必须消费结构化结果 ──────────
 cases['hnc03-template-delay-batch-undo'] = async function () {
   const S = { caps: { tc_htb: true, uplink_supported: false, uplink_police_supported: false }, busy: {}, page: 'devices', devices: [] };
-  const core = load(js('core'), ['cap', 'htbOk', 'upOk', 'fmtRate', 'num', 'trim0', 'mbpsToMBs','rateIssue','delayIssue'], { S });
+  const core = load(js('core'), ['cap', 'htbOk', 'upOk', 'fmtRate', 'num', 'trim0', 'mbpsToMBs','rateIssue','delayIssue','controlOutcome','controlText'], { S });
   const calls = [], messages = [], undos = [];
   const noop = () => {};
-  const d = loadSafe(js('devices'), ['limitParams', 'doLimit', 'doDelay', 'applyTemplate', 'limitDoneText', 'devAct'], {
+  const d = loadSafe(js('devices'), ['limitParams', 'limitIssue', 'delayControlIssue', 'doLimit', 'doDelay', 'applyTemplate', 'limitDoneText', 'devAct'], {
     ...core, S,
     api: { action: async (op, args) => { calls.push([op, args]); return { ok: true, status: 'applied', steps: { down: 'applied', up: 'applied' } }; } },
     _tplApplying: false,
     toast: (m, k) => messages.push([m, k]),
     undoToast: (m, fn, opt) => { undos.push({ m: m, fn: fn, opt: opt }); },
     freezeList: noop, setBusy: noop, pend: noop,
-    loadDevices: async () => {}, clearDevDirty: noop, resetCleanDevInputs: noop,
+    loadDevices: async () => {}, templateDraft: () => noop, clearDevDirty: noop, resetCleanDevInputs: noop,
     refreshCard: noop, updateStatsCounters: noop, renderDevList: noop,
     sheetSettled: () => Promise.resolve(),
     errText: (e) => String((e && e.message) || e),
@@ -367,6 +367,43 @@ cases['control-fields'] = function () {
   assert(h.fieldNumber({ value: '' }) === 0, '明确留空表示不限速');
   assert(!h.delayIssue(10000, 5000, 100) && !h.delayIssue(0, 0, 0.01), '弱网边界');
   assert(h.delayIssue(5001, 0, 0, true) && h.delayIssue(0, 0, 0.001) && h.delayIssue(0, 0.01, 0), '禁止越界与隐式舍入');
+};
+
+cases['control-results'] = function () {
+  const h = load(js('core'), ['controlOutcome', 'controlText']);
+  function result(status, down, up) {
+    return h.controlOutcome({ ok: true, status, steps: { down, up } }, true, true, true, false);
+  }
+  const verified = result('verified', 'verified', 'verified');
+  assert(verified.complete && verified.mode === 'verified' && h.controlText(verified, '限速').includes('已核验'), '双向核验');
+  assert(result('applied', 'applied', 'verified').mode === 'applied', '单方向核验不可泛化');
+  assert(result('applied', 'applied', 'failed').mode === 'partial', '上行失败应覆盖整体成功');
+  assert(result('partial', 'pending', 'unsupported').mode === 'pending', '离线优先待同步');
+  assert(result('partial', 'pending', 'failed').mode === 'partial', '已知失败不可被待同步掩盖');
+  for (const up of [undefined, 'unknown', 'not_applicable']) {
+    const r = result('applied', 'applied', up);
+    assert(!r.complete && r.tone === 'warn', '不应确认未下发的方向 ' + up);
+  }
+  assert(h.controlOutcome({ ok: true }, true, false, true).mode === 'unknown', '兼容旧版的应答');
+  for (const r of [null, {}, { ok: false, status: 'partial' }, { ok: true, status: 'failed' }]) {
+    let failed = false;
+    try { h.controlOutcome(r, true, true, true); } catch (e) { failed = true; }
+    assert(failed, '不能把失败标成已完成');
+  }
+};
+
+cases['templates-and-addresses'] = function () {
+  const h = load(js('core'), ['parseTemplates', 'num', 'trim0', 'rateIssue', 'delayIssue'], { DEFAULT_TEMPLATES: [] });
+  const d = load(js('devices'), ['appLimNote', 'tplDesc'], { num: h.num, rateIssue: h.rateIssue, delayIssue: h.delayIssue, S: {} });
+  const items = h.parseTemplates({
+    '旧版': { down_mbps: '1.001' }, '损坏': { up_mbps: null }, '非数': { down_mbps: 'NaN' },
+    '意外空对象': {}
+  }, [{ name: '旧版', down: 10 }, { name: '本机', loss: '1.23' }]);
+  assert(items.length === 4 && items[0].down === 1.001 && items[0].up === 0 && items[3].loss === 1.23, '合并时优先后端兼容旧版，禁止空对象');
+  assert(d.tplDesc(items[1]).includes('有误') && d.tplDesc(items[2]).includes('有误'), '损坏的模板不可变成解除限速');
+  const note = d.appLimNote({ down_mbps: 1, ips_total: 7, ips_shared_skipped: 2, ips_limited: 5 });
+  assert(note.includes('5 个候选') && note.includes('跳过 2') && !note.includes('已限速'), '候选地址不能被认为已生效');
+  assert(!d.appLimNote({ down_mbps: 1, ips_total: 0 }).includes('自动生效'), '尚未识别服务器时不保证效果');
 };
 
 async function main() {

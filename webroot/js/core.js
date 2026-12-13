@@ -109,6 +109,56 @@ function delayIssue(delay, jitter, loss, sim) {
       (loss > 0 && loss < 0.01) || Math.abs(loss * 100 - Math.round(loss * 100)) > 1e-8) return '丢包率应为 0 到 100%，最多两位小数';
   return '';
 }
+// status 是整体结果，steps 保留每个方向的细节。待同步可与上行不支持同时出现。
+// 旧服务只返回 ok 时只能确认请求已接收。已下发与核验成功分别展示。
+function controlOutcome(r, wantDown, wantUp, canUp, simulated) {
+  var st = r && r.status || '', steps = r && r.steps || {};
+  if (!r || r.ok !== true || st === 'failed' || st === 'unsupported') {
+    var error = new Error(r && (r.detail || r.error) || '未收到执行结果');
+    error.body = r;
+    throw error;
+  }
+  var down = steps.down, up = steps.up;
+  var accepted = function (v) { return v === 'applied' || v === 'verified'; };
+  if (wantUp && canUp === false && !accepted(up) && (!up || up === 'not_applicable')) up = 'unsupported';
+  var partial = st === 'partial', pending = st === 'pending_sync', unknown = false;
+  var states = Object.keys(steps).map(function (k) { return steps[k]; });
+  if (up && up !== steps.up) states.push(up);
+  states.forEach(function (v) {
+    if (v === 'pending' || v === 'pending_sync') pending = true;
+    else if (v === 'failed' || v === 'partial' || v === 'unsupported' || v === 'compensated') partial = true;
+    else if (v !== 'not_applicable' && !accepted(v)) unknown = true;
+  });
+  // 对请求过的方向，缺项和 not_applicable 都不能当作已完成。
+  var incomplete = function (v) { return v === 'not_applicable' || (!v && (down || up)); };
+  if ((wantDown && incomplete(down)) || (wantUp && incomplete(up))) unknown = true;
+  if (st && !accepted(st) && st !== 'partial' && st !== 'pending_sync') unknown = true;
+  if (!st && !simulated && !states.some(accepted)) unknown = true;
+  var verified = st === 'verified' && !states.some(function (v) { return v === 'applied'; });
+  var failed = states.some(function (v) { return v === 'failed' || v === 'compensated'; });
+  var mode = failed ? 'partial' : pending ? 'pending' : partial ? 'partial' : unknown ? 'unknown' : verified ? 'verified' : 'applied';
+  var complete = mode === 'verified' || mode === 'applied';
+  return {
+    mode: mode, complete: complete, tone: complete ? '' : 'warn', resp: r, simulated: !!simulated,
+    clearing: !wantDown && !wantUp, upDropped: up === 'unsupported',
+    down: accepted(down) || (!down && wantDown && complete),
+    up: accepted(up) || (!up && wantUp && complete)
+  };
+}
+function controlText(res, label, name) {
+  var suffix = name ? ' · ' + name : '';
+  var action = (res.clearing ? '清除' : '') + label;
+  if (res.mode === 'pending') return action + '已保存，待同步' + (res.upDropped ? ' · 上行暂不可用' : '') + suffix;
+  if (res.mode === 'partial') {
+    if (!res.clearing && res.down && !res.up) return label + '仅下行已下发 · 上行未生效' + suffix;
+    if (!res.clearing && res.up && !res.down) return label + '仅上行已下发 · 下行未生效' + suffix;
+    return action + '仅部分完成，请检查设备状态' + suffix;
+  }
+  if (res.mode === 'unknown') return action + '请求已提交，结果未核验' + suffix;
+  if (res.simulated) return '已更新模拟设备的' + label + '设置' + suffix;
+  if (res.mode === 'verified') return action + '已核验' + suffix;
+  return action + '指令已下发' + suffix;
+}
 function fmtRate(mbps) { return (mbps >= 1 && Math.abs(mbps - Math.round(mbps)) < 1e-9) ? Math.round(mbps) + 'mbit' : Math.max(1, Math.round(mbps * 1000)) + 'kbit'; }
 function bps(b) { b = num(b); if (b >= 1048576) return { v: (b / 1048576).toFixed(2), u: 'MB/s' }; if (b >= 1024) return { v: String(Math.round(b / 1024)), u: 'KB/s' }; return { v: String(Math.round(b)), u: 'B/s' }; }
 function bytes(b) { b = num(b); if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB'; if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB'; if (b >= 1024) return Math.round(b / 1024) + ' KB'; return Math.round(b) + ' B'; }
@@ -383,7 +433,8 @@ function morphAttrs(a, b) {
   if (isTextInp && keepDirty) {
     var baseVal = a.getAttribute('data-dirty-base');
     if (baseVal == null) baseVal = '';
-    if (bVal === a.value || bVal !== baseVal) {
+    var control = a.closest && a.closest('.bw-ctrl, [data-foldkey^="dly-"]');
+    if (bVal === a.value || (!control && bVal !== baseVal)) {
       keepDirty = false;
       a.removeAttribute('data-dirty');
       a.removeAttribute('data-dirty-base');
@@ -859,6 +910,13 @@ function undoToast(msg, undoFn, opt) {
   if (btn) btn.disabled = false;
   var btnTxt = document.getElementById('undo-btn-t');
   if (btnTxt) btnTxt.textContent = String(opt.label || '撤销');
+  var statusIcon = document.getElementById('undo-ic');
+  if (statusIcon) {
+    var warn = opt.kind === 'warn';
+    statusIcon.innerHTML = warn ? I.warn : I.check;
+    statusIcon.style.color = warn ? 'var(--orange)' : '';
+    statusIcon.style.background = warn ? 'var(--badge-warn-bg)' : '';
+  }
   msgEl.textContent = String(msg == null ? '' : msg);
   undoCur = { fn: undoFn, opt: opt };
   pill.hidden = false;
@@ -1234,17 +1292,33 @@ function onlineMinMap(r) {
   return out;
 }
 function loadOnlineHours() { return api.getSafe('/api/online_hours', { days: 7 }, null).then(function (r) { var m = onlineMinMap(r); if (m) S.onlineMin = m; paintOnlineHours(); }); }
-function loadTemplates() {
-  var local = []; try { local = JSON.parse(LS.get('hnc.templates', '[]')) || []; } catch (_) {}
-  return api.getSafe('/api/templates', null, {}).then(function (r) {
-    var list = [], seen = {};
-    Object.keys(r || {}).forEach(function (n) {
-      var t = r[n] || {}; seen[n] = 1;
-      list.push({ name: n, down: num(t.down_mbps), up: num(t.up_mbps), delay: num(t.delay_ms), jitter: num(t.jitter_ms), loss: num(t.loss_pct) });
+// 统一处理启动聚合与独立读取。旧模板允许省略某个方向，损坏值不能被解释成解除限制。
+function parseTemplates(remote, local) {
+  var list = [], seen = Object.create(null);
+  function append(name, t, fromServer) {
+    if (!t || typeof t !== 'object' || typeof name !== 'string' || !name.trim() || seen[name]) return;
+    var fields = fromServer ? ['down_mbps', 'up_mbps', 'delay_ms', 'jitter_ms', 'loss_pct'] : ['down', 'up', 'delay', 'jitter', 'loss'];
+    if (!fields.some(function (key) { return t[key] !== undefined; })) return;
+    var values = fields.map(function (key) {
+      var v = t[key];
+      if (v === undefined) return 0;
+      if (typeof v === 'string' && /^\d+(?:\.\d+)?$/.test(v.trim())) return Number(v);
+      return typeof v === 'number' ? v : NaN;
     });
-    local.forEach(function (t) { if (t && t.name && !seen[t.name]) { seen[t.name] = 1; list.push(t); } });
-    S.templates = list.length ? list : DEFAULT_TEMPLATES.slice();
-  });
+    seen[name] = true;
+    list.push({ name: name, down: values[0], up: values[1], delay: values[2], jitter: values[3], loss: values[4] });
+  }
+  Object.keys(remote || {}).forEach(function (n) { append(n, remote[n], true); });
+  if (Array.isArray(local)) local.forEach(function (t) { if (t) append(t.name, t, false); });
+  return list.length ? list : DEFAULT_TEMPLATES.slice();
+}
+function applyTemplates(remote) {
+  var local = [];
+  try { local = JSON.parse(LS.get('hnc.templates', '[]')); } catch (_) {}
+  S.templates = parseTemplates(remote, local);
+}
+function loadTemplates() {
+  return api.getSafe('/api/templates', null, {}).then(applyTemplates);
 }
 /* 每台设备本自然月流量(与月度配额告警同源); 开了配额时显示占比 */
 S.usage = null;
@@ -1440,12 +1514,7 @@ function applyVectorSyncPayload(r) {
     got.appLimits = true;
   }
   if (r.templates && typeof r.templates === 'object') {
-    var tList = [], tSeen = {};
-    Object.keys(r.templates).forEach(function (n) {
-      var t = r.templates[n] || {}; tSeen[n] = 1;
-      tList.push({ name: n, down: num(t.down_mbps), up: num(t.up_mbps), delay: num(t.delay_ms), jitter: num(t.jitter_ms), loss: num(t.loss_pct) });
-    });
-    if (tList.length) S.templates = tList;
+    applyTemplates(r.templates);
     got.templates = true;
   }
   if (typeof v6IngestVectorSync === 'function') {

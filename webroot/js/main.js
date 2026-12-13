@@ -1781,17 +1781,39 @@ function selectedDevs() { return S.devices.filter(function (x) { return S.picked
 function runBatch(act) {
   var sel = selectedDevs(); if (!sel.length) { toast('先勾选设备', 'warn'); return; }
   if (act === 'b-tpl') { tplSheet(sel); return; }
-  var T = { 'b-clear': ['清除限速', function (d) { return api.action('rule_clear', { mac: d.mac }); }],
-    'b-cdelay': ['清除延迟', function (d) { return api.action('delay_clear', { mac: d.mac }); }],
-    'b-block': ['封锁', function (d) { return api.action('bl_add', { mac: d.mac }); }],
-    'b-unblock': ['解除封锁', function (d) { return d.blocked ? api.action('bl_del', { mac: d.mac }) : Promise.resolve(); }] }[act];
+  var label = { 'b-clear': '清除限速', 'b-cdelay': '清除弱网', 'b-block': '封锁', 'b-unblock': '解除封锁' }[act];
   var gw = act === 'b-block' ? sel.filter(looksLikeGateway) : [];
-  confirmSheet('批量' + T[0], '将对 ' + sel.length + ' 台设备执行「' + T[0] + '」' + (gw.length ? '<br><b style="color:var(--red)">其中 ' + gw.map(function (d) { return esc(d.name); }).join('、') + ' 看起来像网关，封锁可能让热点断网</b>' : ''), T[0], { safe: act === 'b-unblock' }).then(function (ok) {
+  confirmSheet('批量' + label, '将对 ' + sel.length + ' 台设备执行「' + label + '」' + (gw.length ? '<br><b style="color:var(--red)">其中 ' + gw.map(function (d) { return esc(d.name); }).join('、') + ' 看起来像网关，封锁可能让热点断网</b>' : ''), label, { safe: act === 'b-unblock' }).then(function (ok) {
     if (!ok) return;
-    var okN = 0, chain = Promise.resolve();
-    sel.forEach(function (d) { chain = chain.then(function () { return T[1](d).then(function () { okN++; }, function () {}); }); });
-    chain.then(function () { toast(T[0] + ' ' + okN + '/' + sel.length + ' 台完成', okN === sel.length ? 'ok' : 'warn'); return globalRefresh(); });
-  });
+    var counts = { complete: 0, pending: 0, partial: 0, unknown: 0, skipped: 0, failed: 0 };
+    var chain = Promise.resolve();
+    sel.forEach(function (target) {
+      chain = chain.then(function () {
+        var d = devBy(target.mac);
+        if (!d || !!d.sim !== !!target.sim || S.busy[d.mac] || (act === 'b-unblock' && !d.blocked)) {
+          counts.skipped++; return;
+        }
+        setBusy(d.mac, true);
+        return Promise.resolve().then(function () {
+          if (act === 'b-clear') return doLimit(d, 0, 0);
+          if (act === 'b-cdelay') return doDelay(d, 0, 0, 0);
+          return api.action(act === 'b-block' ? 'bl_add' : 'bl_del', { mac: d.mac }).then(function (r) {
+            return controlOutcome(r, false, false, true, d.sim);
+          });
+        }).then(function (res) {
+          counts[res.complete ? 'complete' : res.mode]++;
+        }, function (e) {
+          counts[e.body && e.body.status === 'partial' ? 'partial' : 'failed']++;
+        }).then(function () { setBusy(d.mac, false); });
+      });
+    });
+    return chain.then(function () {
+      var msg = label + ' ' + counts.complete + '/' + sel.length + ' 台完成';
+      var text = { pending: '待同步', partial: '部分完成', unknown: '未核验', skipped: '未改动', failed: '失败' };
+      Object.keys(text).forEach(function (k) { if (counts[k]) msg += ' · ' + counts[k] + ' 台' + text[k]; });
+      return globalRefresh(msg, counts.complete === sel.length ? 'ok' : 'warn');
+    });
+  }).catch(function (e) { toast(errText(e), 'err'); });
 }
 document.addEventListener('click', function (e) {
   var t = evEl(e), q;
@@ -2037,101 +2059,8 @@ document.addEventListener('click', function (e) {
       if ($('#sheet') && $('#sheet').dataset.kind === 'quick-health') renderQuickHealthSheet(S.quickHealth, true);
       if (S.page === 'settings') renderSettings(false);
       break;
-    case 'apply-limit':
-      if (!d || !box) break;
-      (function () {
-        var lv = [readNum(box, 'down'), readNum(box, 'up')];
-        var macL = d.mac, nmL = d.name, simL = d.sim, prevLimOn = d.limitOn, prevDn = d.down, prevUp = upTarget(d);
-        var newDn = mbsToMbps(lv[0]), newUp = mbsToMbps(lv[1]);
-        var bwScope = a.closest('.bw-ctrl') || box;
-        devAct(macL, function () {
-          return doLimit(d, newDn, newUp).then(function (res) {
-            if (typeof clearDirtyInputs === 'function') clearDirtyInputs(bwScope);
-            return res;
-          });
-        }, function (res) { return limitDoneText(res, nmL); }, a, {
-          undo: function () {
-            return devAct(macL, function () {
-              var curD = devBy(macL) || { mac: macL, sim: simL };
-              return (prevLimOn && (prevDn > 0 || prevUp > 0) ? doLimit(curD, prevDn, prevUp) : api.action('rule_clear', { mac: macL })).then(function (res) {
-                if (typeof clearDirtyInputs === 'function') clearDirtyInputs(bwScope);
-                return res;
-              });
-            }, function (res) {
-              if (res && res.mode) return limitDoneText(res, nmL);
-              return prevLimOn && (prevDn > 0 || prevUp > 0) ? '已恢复 ' + nmL + ' 原有限速' : '已撤销 ' + nmL + ' 的限速';
-            });
-          }
-        });
-      })();
-      break;
-    case 'clear-limit':
-      if (!d || !box) break;
-      (function () {
-        var macCL = d.mac, nmCL = d.name, simCL = d.sim, hadLim = d.limitOn && (d.down > 0 || upTarget(d) > 0), prevDnCL = d.down, prevUpCL = upTarget(d);
-        var bwScopeCL = a.closest('.bw-ctrl') || box;
-        devAct(macCL, function () {
-          return api.action('rule_clear', { mac: macCL }).then(function (res) {
-            if (typeof clearDirtyInputs === 'function') clearDirtyInputs(bwScopeCL);
-            return res;
-          });
-        }, '已清除 ' + nmCL + ' 的限速', a, hadLim ? {
-          undo: function () {
-            return devAct(macCL, function () {
-              return doLimit(devBy(macCL) || { mac: macCL, sim: simCL }, prevDnCL, prevUpCL).then(function (res) {
-                if (typeof clearDirtyInputs === 'function') clearDirtyInputs(bwScopeCL);
-                return res;
-              });
-            }, function (res) { return res && res.mode ? limitDoneText(res, nmCL) : '已恢复 ' + nmCL + ' 的限速'; });
-          }
-        } : null);
-      })();
-      break;
-    case 'apply-delay':
-      if (!d || !box) break;
-      (function () {
-        var dv = [readNum(box, 'delay'), readNum(box, 'jitter'), readNum(box, 'loss')];
-        var macD = d.mac, nmD = d.name, simD = d.sim, prevHasD = d.hasDelay, prevDly = d.delay, prevJit = d.jitter, prevLoss = d.loss;
-        var dlyScope = a.closest('[data-foldkey]') || box;
-        devAct(macD, function () {
-          return doDelay(d, dv[0], dv[1], dv[2]).then(function (res) {
-            if (typeof clearDirtyInputs === 'function') clearDirtyInputs(dlyScope);
-            return res;
-          });
-        }, dv[0] || dv[1] || dv[2] ? '已对 ' + nmD + ' 注入延迟' : '已清除延迟', a, {
-          undo: function () {
-            return devAct(macD, function () {
-              var curD = devBy(macD) || { mac: macD, sim: simD };
-              return (prevHasD ? doDelay(curD, prevDly, prevJit, prevLoss) : api.action('delay_clear', { mac: macD })).then(function (res) {
-                if (typeof clearDirtyInputs === 'function') clearDirtyInputs(dlyScope);
-                return res;
-              });
-            }, prevHasD ? '已恢复 ' + nmD + ' 原有延迟参数' : '已撤销 ' + nmD + ' 的延迟注入');
-          }
-        });
-      })();
-      break;
-    case 'clear-delay':
-      if (!d || !box) break;
-      (function () {
-        var macCD = d.mac, nmCD = d.name, simCD = d.sim, hadDly = d.hasDelay, prevDlyCD = d.delay, prevJitCD = d.jitter, prevLossCD = d.loss;
-        var dlyScopeCD = a.closest('[data-foldkey]') || box;
-        devAct(macCD, function () {
-          return api.action('delay_clear', { mac: macCD }).then(function (res) {
-            if (typeof clearDirtyInputs === 'function') clearDirtyInputs(dlyScopeCD);
-            return res;
-          });
-        }, '已清除 ' + nmCD + ' 的延迟', a, hadDly ? {
-          undo: function () {
-            return devAct(macCD, function () {
-              return doDelay(devBy(macCD) || { mac: macCD, sim: simCD }, prevDlyCD, prevJitCD, prevLossCD).then(function (res) {
-                if (typeof clearDirtyInputs === 'function') clearDirtyInputs(dlyScopeCD);
-                return res;
-              });
-            }, '已恢复 ' + nmCD + ' 的延迟参数');
-          }
-        } : null);
-      })();
+    case 'apply-limit': case 'clear-limit': case 'apply-delay': case 'clear-delay':
+      if (d && box) deviceControl(d, box, a, act.indexOf('delay') >= 0, act.indexOf('clear-') === 0);
       break;
     case 'unblock':
       if (!d || !box) break;
@@ -2163,7 +2092,7 @@ document.addEventListener('click', function (e) {
             if (typeof clearDirtyInputs === 'function') clearDirtyInputs(row2);
             return loadAppLimits().then(function () { return r; });
           });
-        }, lim > 0 ? '已限速 ' + nm : nm + ' 不再限速', a, (lim !== prevAppLim) ? {
+        }, lim > 0 ? '已保存 ' + nm + ' 限速配置，待下发' : '已删除 ' + nm + ' 限速配置，待同步', a, (lim !== prevAppLim) ? {
           undo: function () {
             return devAct(aMac, function () {
               return (prevAppLim > 0
@@ -2173,13 +2102,27 @@ document.addEventListener('click', function (e) {
                 if (typeof clearDirtyInputs === 'function') clearDirtyInputs(row2);
                 return loadAppLimits().then(function () { return r; });
               });
-            }, prevAppLim > 0 ? '已恢复 ' + nm + ' 原有限速' : '已撤销 ' + nm + ' 限速');
+            }, prevAppLim > 0 ? '已恢复 ' + nm + ' 原限速配置，待下发' : '已撤销 ' + nm + ' 限速配置，待同步');
           }
         } : null);
       })();
       break;
-    case 'refresh': busyWhile(a, api.action('refresh', {}, { timeout: 15000, maxTime: 13 }).catch(function () {})).then(function () { return globalRefresh('已刷新 · ' + S.devices.filter(function (x) { return x.online; }).length + ' 台在线'); }); break;
-    case 'clear-all': confirmSheet('清空所有规则', '移除全部限速、延迟、黑名单（设备列表保留）', '清空').then(function (ok) { if (ok) api.action('cleanup_rules', {}, { timeout: 30000, maxTime: 28 }).then(function () { if (typeof clearDirtyInputs === 'function') clearDirtyInputs(); return globalRefresh('已清空所有规则'); }).catch(function (e2) { toast(errText(e2), 'err'); }); }); break;
+    case 'refresh':
+      busyWhile(a, api.action('refresh', {}, { timeout: 15000, maxTime: 13 }).then(function () {
+        return globalRefresh(function () { return '已刷新 · ' + S.devices.filter(function (x) { return x.online; }).length + ' 台在线'; });
+      })).catch(function (e2) { toast('刷新失败 · ' + errText(e2), 'err'); });
+      break;
+    case 'clear-all':
+      confirmSheet('暂时撤销运行中的规则？', '仅撤销 HNC 当前下发的规则，已保存的配置和设备列表会保留。10 分钟后可自动恢复，重启服务也可能提前恢复。', '暂时撤销').then(function (ok) {
+        if (!ok) return;
+        return busyWhile(a, api.action('cleanup_rules', {}, { timeout: 30000, maxTime: 28 }).then(function (r) {
+          if (r.status !== 'applied' && r.status !== 'verified') return globalRefresh('撤销未确认，请核对规则状态', 'warn');
+          return globalRefresh('已暂时撤销 · 10 分钟后或服务重启时可恢复');
+        }, function (e2) {
+          return globalRefresh((e2.body && e2.body.status === 'partial' ? '撤销未完整执行' : '撤销失败') + ' · ' + errText(e2), 'err');
+        }));
+      });
+      break;
     case 'clean-offline': doCleanOffline(); break;
     case 'release': doRelease(); break;
     case 'batch': S.batch = !S.batch; S.picked = {}; renderDevices(false); break;

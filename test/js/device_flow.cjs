@@ -62,7 +62,7 @@ async function check(page, preview) {
     answer = () => ok;
     posts.length = 0;
     await page.evaluate(({ caps, dev, tpl, batch }) => {
-      clearTimeout(pollT); stopSlowPolls();
+      clearTimeout(pollT); stopSlowPolls(); dismissUndo(true);
       S.page = 'devices'; S.open = {}; S.batch = batch; S.devTab = {}; S.filter = 'all'; S.q = '';
       S.caps = { tc_htb: true, tc_netem: true, uplink_supported: true, uplink_police_supported: true, ...caps };
       S.devices = testDevices.map(d => ({ ...d, ...dev }));
@@ -136,6 +136,83 @@ async function check(page, preview) {
     assert.equal(await field(f).inputValue(), value, '输入有误时要保留原值');
   }
   console.log('PASS 非法参数不会变成清除请求');
+
+  const partial = { ok: true, status: 'partial', steps: { down: 'applied', up: 'unsupported' } };
+  const pending = { ok: true, status: 'partial', steps: { down: 'pending', up: 'unsupported' } };
+  const busy = { http: 409, ok: false, status: 'failed', error: 'tc_busy', detail: '队列正忙' };
+  await setup(); await open(); await delayInputs(); await field('jitter').fill('25');
+  answer = () => partial;
+  await action('apply-delay');
+  let [msg, tone] = await finish();
+  assert.match(msg, /仅下行/); assert.equal(tone, 'warn');
+  assert.ok(await page.locator('#undo-ic').evaluate(el => el.style.color.includes('--orange')));
+  answer = () => ({ ok: true, status: 'applied', steps: { down: 'unknown', up: 'unknown' } });
+  await tap(page.locator('#undo-btn'));
+  await page.waitForFunction(() => testToasts.length > 1);
+  [msg, tone] = await finish();
+  assert.equal(posts[1].action, 'delay_clear'); assert.match(msg, /未核验|待核验|无法核验/); assert.equal(tone, 'warn');
+  await setup({ caps: noUp, dev: { targetUp: 5, down: 10, up: 0, limitOn: true } }); await open();
+  assert.equal(await field('up').inputValue(), '0.625');
+  answer = () => pending;
+  await action('apply-limit');
+  [msg, tone] = await finish();
+  assert.equal(posts[0].params.rate_up, '5mbit');
+  assert.match(msg, /待同步/); assert.match(msg, /上行/); assert.doesNotMatch(msg, /已应用下行/);
+  assert.equal(tone, 'warn');
+  console.log('PASS 弱网、撤销和离线限速按方向确认');
+
+  await setup({ batch: true });
+  answer = q => q.action === 'delay_set' ? partial : ok;
+  await template(true);
+  [msg, tone] = await finish();
+  assert.equal(posts.length, 4); assert.match(msg, /已应用 0\/2/); assert.match(msg, /2 台.*仅下行/);
+  assert.equal(tone, 'warn');
+  await setup({ tpl: { delay: 0, jitter: 0, loss: 0 } }); await open();
+  answer = () => ({ ok: true, status: 'pending_sync', steps: { down: 'pending', up: 'pending' } });
+  await template();
+  [msg, tone] = await finish();
+  assert.match(msg, /待同步/); assert.equal(tone, 'warn');
+  await setup({ dev: { down: 4, up: 2, limitOn: true }, caps: { tc_netem: false }, tpl: { down: 0, up: 0 } });
+  await open(); await template();
+  [msg, tone] = await finish();
+  assert.deepEqual(posts, []); assert.match(msg, /未改动/); assert.equal(tone, 'warn');
+  console.log('PASS 模板全量预检、部分下发、待同步与批量统计');
+
+  for (const firstFails of [true, false]) {
+    await setup(); await open(); await field('down').fill('1.25');
+    answer = q => (q.action === 'delay_set' || firstFails) ? busy : ok;
+    await template();
+    [msg, tone] = await finish();
+    assert.equal(tone, 'warn');
+    assert.match(msg, /失败|未完成/);
+    assert.equal(await field('down').inputValue(), '1.25');
+    assert.equal(posts.length, firstFails ? 1 : 2);
+    if (!firstFails) { assert.match(msg, /限速/); assert.match(msg, /弱网/); }
+  }
+  console.log('PASS 模板失败保留输入并说明已执行步骤');
+
+  await setup({ batch: true });
+  answer = (_, index) => index === 0 ? partial : pending;
+  await tap(page.locator('[data-act="b-clear"]'));
+  await tap(page.locator('#cf-ok'));
+  [msg, tone] = await finish();
+  assert.equal(posts.length, 2);
+  assert.match(msg, /0\/2/); assert.match(msg, /部分/); assert.match(msg, /待同步/);
+  assert.equal(tone, 'warn');
+  console.log('PASS 批量清除逐项核对回包');
+
+  await setup(); await open(); await field('down').fill('0.3');
+  await tap(page.locator('[data-key="gops"]'));
+  await tap(page.locator('[data-act="clear-all"]'));
+  const warning = await page.locator('#sheet .sub').textContent();
+  assert.match(warning, /10 分钟/); assert.match(warning, /重启/);
+  await tap(page.locator('#cf-ok'));
+  [msg, tone] = await finish();
+  assert.equal(posts[0].action, 'cleanup_rules');
+  assert.match(msg, /暂时|临时/); assert.match(msg, /恢复/);
+  assert.equal(await field('down').inputValue(), '0.3');
+  console.log('PASS 暂时撤销不会被误认为永久清空或抹掉未提交内容');
+
 }
 
 async function main() {
