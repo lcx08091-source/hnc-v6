@@ -93,10 +93,10 @@ func inspectV6SpecialTree(dir, iface string, idx int, spec v6SpecialClassSpec, q
 		if !recoverable && !slot.hasFW() {
 			return fmt.Errorf("tc: %s missing filter signature on %s", iface, name)
 		}
-		if !recoverable && slot == &st.legacy && (q.handle != handle || !slot.all && !(slot.ipv4 && slot.ipv6)) {
+		slot.class = c
+		if !recoverable && slot == &st.legacy && (q.handle != handle || !slot.all && !(slot.ipv4 && slot.ipv6)) && !spec.unfinishedClass.matchesInterruptedLegacy(*slot) {
 			return fmt.Errorf("tc: %s legacy signature incomplete on %s", iface, name)
 		}
-		slot.class = c
 		return nil
 	}
 	if err := check(&st.target, spec.classID, spec.leafHandle); err != nil {

@@ -112,8 +112,12 @@ func installExpressReadbacks(t *testing.T, dir string, states ...expressReadback
 			return orig(dir, iface, idx, fd, spec)
 		}
 		i := seen[iface]
-		seen[iface]++
-		if i >= len(states) {
+		if spec.unfinishedClass != nil {
+			i--
+		} else {
+			seen[iface]++
+		}
+		if i < 0 || i >= len(states) {
 			return v6SpecialState{}, errors.New("意外的额外读回")
 		}
 		state := states[i]
@@ -125,8 +129,12 @@ func installExpressReadbacks(t *testing.T, dir string, states ...expressReadback
 		v.root.RateBps, v.root.CeilBps = uint64(root)*125, uint64(root)*125
 		v.def.RateBps, v.def.CeilBps = uint64(def)*125, uint64(def)*125
 		switch state.slot {
-		case "legacy":
-			v.legacy.class.HandleRaw = 0x10010
+		case "legacy", "legacy-active":
+			v.legacy.class = HTBClassStat{HandleRaw: 0x10010, ParentRaw: rtnlHtbRootCls, RateBps: 1250000, CeilBps: uint64(root) * 125}
+			if state.slot == "legacy-active" {
+				v.target.class = HTBClassStat{HandleRaw: 0x18010, ParentRaw: rtnlHtbRootCls, RateBps: 1250000, CeilBps: uint64(root) * 125}
+				v.target.oldIPv6, v.target.ipv6 = true, true
+			}
 			v.legacy.leafHandle, v.legacy.leafKind = spec.legacyLeaf, "fq_codel"
 			v.legacy.ipv4, v.legacy.ipv6 = true, true
 			v.legacy.oldIPv4, v.legacy.oldIPv6 = true, true
@@ -134,6 +142,10 @@ func installExpressReadbacks(t *testing.T, dir string, states ...expressReadback
 			v.target.class = HTBClassStat{HandleRaw: 0x18010, RateBps: uint64(min(root, max(20000, root/4))) * 125, CeilBps: uint64(root) * 125}
 			v.target.leafHandle, v.target.leafKind = spec.leafHandle, "fq_codel"
 			v.target.ipv4, v.target.ipv6 = true, true
+		}
+		if spec.unfinishedClass != nil {
+			// 独占 ADD 后的中间读回。实际内核的 ACK/速率由隔离来宾单独核实。
+			v.target.class = HTBClassStat{HandleRaw: 0x18010, ParentRaw: rtnlHtbRootCls, RateBps: uint64(min(root, max(20000, root/4))) * 125, CeilBps: uint64(root) * 125}
 		}
 		return v, nil
 	}

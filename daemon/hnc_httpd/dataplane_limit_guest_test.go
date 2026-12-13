@@ -90,6 +90,7 @@ func TestLimitIsolatedKernel(t *testing.T) {
 		}
 		runTCBatchGuest(t, dir, idx, show)
 		runUpdateLeashGuest(t, dir, show)
+		runExpressInterruptedGuest(t, dir, show)
 		runLANFastlaneGuest(t, dir, idx, show)
 		func() {
 			prev := nativeIptCmdRunner

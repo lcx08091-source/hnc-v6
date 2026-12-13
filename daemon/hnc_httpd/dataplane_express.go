@@ -28,6 +28,7 @@ type expressSide struct {
 	root, bg   uint64
 	spec       v6SpecialClassSpec
 	before     v6SpecialState
+	generation dpTierSignature
 }
 
 func expressSlotCanMigrate(dir, iface string, idx int) bool {
@@ -66,27 +67,31 @@ func newExpressSide(dir, iface string, idx, fd int, up, enable bool, mark, mask 
 			spec.legacyLeaf = v6ExpressLegacyLeafUp
 		}
 	}
+	generation, err := expressGeneration(dir, iface)
+	if err != nil {
+		return expressSide{}, err
+	}
 	st, err := inspectV6SpecialClass(dir, iface, idx, fd, spec)
 	if err != nil {
 		return expressSide{}, err
 	}
 	root := st.root.CeilBps
-	if root < 125 || root/125 > 1<<31-1 {
+	if root < 125 || root/125 > 1<<31-1 || st.root.RateBps == 0 || st.root.RateBps > root || st.def.RateBps == 0 || st.def.RateBps > st.def.CeilBps {
 		return expressSide{}, fmt.Errorf("护航根速率不可用: %s", iface)
 	}
 	bg := root
 	if enable && bgKbps > 0 && kbpsToBytesPerSec(bgKbps) < root {
 		bg = kbpsToBytesPerSec(bgKbps)
 	}
-	return expressSide{iface, idx, up, enable, root, bg, spec, st}, nil
+	return expressSide{iface, idx, up, enable, root, bg, spec, st, generation}, nil
 }
 
 func (side expressSide) satisfied(st v6SpecialState) bool {
-	if !st.legacy.absent() || !limitRateMatch(st.root.CeilBps, side.root) {
+	if !st.legacy.absent() || st.root.CeilBps != side.root || st.root.RateBps != side.before.root.RateBps {
 		return false
 	}
 	if !side.enable && side.before.target.absent() && side.before.legacy.absent() {
-		return st.target.absent() && st.def.CeilBps == side.before.def.CeilBps
+		return st.target.absent() && st.def.CeilBps == side.before.def.CeilBps && st.def.RateBps == side.before.def.RateBps
 	}
 	if !limitRateMatch(st.def.CeilBps, side.bg) || !limitRateMatch(st.def.RateBps, side.bg) {
 		return false
@@ -102,93 +107,117 @@ func (side expressSide) satisfied(st v6SpecialState) bool {
 }
 
 // 只生成实际出现、归属已核实的分类器删除。两个后端使用同一组选择器。
-func (side expressSide) teardown(legacy, oldOnly bool) (msgs [][]byte, lines []string) {
-	s, id, p4, p6 := side.before.target, side.spec.classID, side.spec.prio4, side.spec.prio6
+type expressChange struct {
+	msgs  [][]byte
+	lines []string
+}
+
+func (c *expressChange) add(m []byte, line string) {
+	c.msgs = append(c.msgs, m)
+	c.lines = append(c.lines, line)
+}
+
+func (c *expressChange) removeFW(side expressSide, found bool, prio, proto uint16, name string) {
+	if !found {
+		return
+	}
+	// 删除 fw 时内核按已验证的协议、优先级和句柄查询，旧 tc 不接受带掩码的删除语法。
+	c.add(buildDelFilterMsg(rtnlNextSeq(), side.idx, rtnlHtbRootMaj, side.spec.mark, prio, proto, "fw"),
+		fmt.Sprintf("filter del dev %s parent 1: protocol %s prio %d handle 0x%x fw", side.iface, name, prio, side.spec.mark))
+}
+
+func (c *expressChange) removeSlotFW(side expressSide, s v6SpecialSlot, legacy bool) {
+	p4, p6 := side.spec.prio4, side.spec.prio6
 	if legacy {
-		s, id, p4, p6 = side.before.legacy, side.spec.legacyClassID, v6ExpressLegacyPrioV4, v6ExpressLegacyPrioV6
+		p4, p6 = v6ExpressLegacyPrioV4, v6ExpressLegacyPrioV6
+	}
+	c.removeFW(side, s.ipv6, p6, rtnlEthPIPv6, "ipv6")
+	c.removeFW(side, s.ipv4, p4, rtnlEthPIP, "ip")
+	c.removeFW(side, s.all, p4, rtnlEthPAll, "all")
+}
+
+func (c *expressChange) teardown(side expressSide, legacy bool) {
+	s, id := side.before.target, side.spec.classID
+	if legacy {
+		s, id = side.before.legacy, side.spec.legacyClassID
 	}
 	if s.absent() {
 		return
 	}
-	for _, f := range []struct {
-		found, old  bool
-		prio, proto uint16
-		name        string
-	}{
-		{s.all, s.oldAll, p4, rtnlEthPAll, "all"}, {s.ipv4, s.oldIPv4, p4, rtnlEthPIP, "ip"}, {s.ipv6, s.oldIPv6, p6, rtnlEthPIPv6, "ipv6"},
-	} {
-		if !f.found || oldOnly && !f.old {
-			continue
-		}
-		msgs = append(msgs, buildDelFilterMsg(rtnlNextSeq(), side.idx, rtnlHtbRootMaj, side.spec.mark, f.prio, f.proto, "fw"))
-		// 删除 fw 时内核按已验证的协议、优先级和句柄查询，旧 tc 不接受带掩码的删除语法。
-		lines = append(lines, fmt.Sprintf("filter del dev %s parent 1: protocol %s prio %d handle 0x%x fw", side.iface, f.name, f.prio, side.spec.mark))
-	}
-	if oldOnly {
-		return
-	}
+	c.removeSlotFW(side, s, legacy)
 	if s.leafHandle != 0 {
-		msgs = append(msgs, buildDelQdiscMsg(rtnlNextSeq(), side.idx, id, s.leafHandle))
-		lines = append(lines, fmt.Sprintf("qdisc del dev %s parent 1:%x handle %x:", side.iface, id&0xffff, s.leafHandle>>16))
+		c.add(buildDelQdiscMsg(rtnlNextSeq(), side.idx, id, s.leafHandle),
+			fmt.Sprintf("qdisc del dev %s parent 1:%x handle %x:", side.iface, id&0xffff, s.leafHandle>>16))
 	}
-	msgs = append(msgs, buildDelClassMsg(rtnlNextSeq(), side.idx, rtnlHtbRootCls, id))
-	lines = append(lines, fmt.Sprintf("class del dev %s parent 1:1 classid 1:%x", side.iface, id&0xffff))
-	return
+	c.add(buildDelClassMsg(rtnlNextSeq(), side.idx, rtnlHtbRootCls, id),
+		fmt.Sprintf("class del dev %s parent 1:1 classid 1:%x", side.iface, id&0xffff))
 }
 
 func (side expressSide) plan(dir string, fd int, tick float64) ([][]byte, []string) {
 	if side.satisfied(side.before) {
 		return nil, nil
 	}
-	msgs, lines := side.teardown(true, false)
+	var c expressChange
 	if !side.enable {
-		m, l := side.teardown(false, false)
-		msgs = append(msgs, m...)
-		lines = append(lines, l...)
-		// 仅复用默认类复位消息，禁止对未观察到的 pref 作推测删除。
+		// 若先拆完签名，最后一步复位失败后下一轮就无从判断背景限速属于谁。
+		// 恢复到刚核实的本端根速率。失败立即停止，保留可供重试的归属。
 		reset := buildVectorExpressRemoveBatch(side.idx, side.up, side.root, side.spec.mark, side.spec.mask, tick)
-		msgs = append(msgs, reset[len(reset)-1])
-		lines = append(lines, fmt.Sprintf("class replace dev %s parent 1:1 classid 1:9999 htb rate %dkbit ceil %dkbit prio 7", side.iface, side.bg/125, side.bg/125))
-		return msgs, lines
+		c.add(reset[len(reset)-1], fmt.Sprintf("class replace dev %s parent 1:1 classid 1:9999 htb rate %dkbit ceil %dkbit prio 7", side.iface, side.bg/125, side.bg/125))
+		c.teardown(side, true)
+		c.teardown(side, false)
+		return c.msgs, c.lines
 	}
 	p := side.before.target
-	if p.oldMask() {
-		m, l := side.teardown(false, true)
-		msgs, lines = append(msgs, m...), append(lines, l...)
-		p.all, p.ipv4, p.ipv6 = p.all && !p.oldAll, p.ipv4 && !p.oldIPv4, p.ipv6 && !p.oldIPv6
-	}
 	b := buildVectorExpressUpsertBatch(side.idx, side.up, side.root, side.bg, side.spec.mark, side.spec.mask, tick)
 	rate, bg := int(side.root/125), int(side.bg/125)
 	next := buildTier3VectorExpressBatchLinesWithCaps(dir, side.iface, false, true, false, false, side.spec.mark, side.spec.mask, bg, rate, 0)
 	if side.up {
 		next[1] = strings.Replace(next[1], "handle 8010:", "handle 8110:", 1)
 	}
-	add := func(i int) {
-		if fd >= 0 {
-			msgs = append(msgs, b[i])
-		} else {
-			lines = append(lines, next[i])
+	if p.absent() {
+		b[0] = exclusiveSpecialAdd(b[0])
+		next[0] = strings.Replace(next[0], "class replace ", "class add ", 1)
+	}
+	c.add(b[0], next[0])
+	// 两族分步迁移。保留一份有效签名直到另一族安装成功，失败时仍能重新核验。
+	update4 := func() {
+		c.removeFW(side, p.oldAll, side.spec.prio4, rtnlEthPAll, "all")
+		c.removeFW(side, p.oldIPv4, side.spec.prio4, rtnlEthPIP, "ip")
+		if p.all && !p.oldAll || p.ipv4 && !p.oldIPv4 {
+			return
+		}
+		if p.ipv4 || p.oldIPv6 && !p.all {
+			b[2] = buildFwFilterMsg(rtnlNextSeq(), side.idx, rtnlHtbRootMaj, side.spec.prio4, rtnlEthPIP, side.spec.mark, side.spec.mask, side.spec.classID)
+		}
+		c.add(b[2], next[2])
+	}
+	update6 := func() {
+		c.removeFW(side, p.oldIPv6, side.spec.prio6, rtnlEthPIPv6, "ipv6")
+		if !p.ipv6 || p.oldIPv6 {
+			c.add(b[3], next[3])
 		}
 	}
-	add(0)
-	// 保留匹配的协议，避免在同一 pref 强行将 IPv4 改为 all。仅换掉旧掩码。
-	if !p.all && !p.ipv4 {
-		add(2)
-	}
-	if !p.ipv6 {
-		add(3)
+	if p.oldAll || p.oldIPv4 || p.absent() && !side.before.legacy.absent() {
+		// 新旧类共用 pref 4。先用不冲突的 pref 5 证明 1:8010 归属，再动旧 1:10。
+		update6()
+		c.teardown(side, true)
+		update4()
+	} else {
+		c.teardown(side, true)
+		update4()
+		update6()
 	}
 	want := "fq_codel"
 	if fd < 0 {
 		want = strings.Fields(resolveTier3LeafQdiscSpec(dir, true, rate))[0]
 	}
 	if p.leafHandle != 0 && p.leafKind != want {
-		msgs = append(msgs, buildDelQdiscMsg(rtnlNextSeq(), side.idx, side.spec.classID, side.spec.leafHandle))
-		lines = append(lines, fmt.Sprintf("qdisc del dev %s parent 1:8010 handle %x:", side.iface, side.spec.leafHandle>>16))
+		c.add(buildDelQdiscMsg(rtnlNextSeq(), side.idx, side.spec.classID, side.spec.leafHandle),
+			fmt.Sprintf("qdisc del dev %s parent 1:8010 handle %x:", side.iface, side.spec.leafHandle>>16))
 	}
-	add(1)
-	add(4)
-	return msgs, lines
+	c.add(b[1], next[1])
+	c.add(b[4], next[4])
+	return c.msgs, c.lines
 }
 
 func liveExpressTargets(dir, primary string) ([]V6ManagedDownstream, error) {
@@ -244,6 +273,10 @@ func verifyExpressGeneration(h dpTierHooks, dir string, sides []expressSide, sig
 	for _, side := range sides {
 		if idx, e := h.ifaceIndex(side.iface); e != nil || idx != side.idx {
 			return fmt.Errorf("护航接口已重建: %s", side.iface)
+		}
+		gen, e := expressGeneration(dir, side.iface)
+		if e != nil || !side.generation.same(gen) {
+			return fmt.Errorf("护航根或持锁代次已改变: %s", side.iface)
 		}
 		if !side.before.legacy.absent() && !expressSlotCanMigrate(dir, side.iface, side.idx) {
 			return errors.New("旧护航编号已有设备在用")
@@ -320,47 +353,12 @@ func runExpressChecked(a *DataplaneActor, h dpTierHooks, dir, iface string, down
 	if err != nil {
 		return false, err
 	}
-	var batch [][]byte
-	var lines []string
-	tick := readPschedTickInUsec()
-	for _, s := range sides {
-		ms, ls := s.plan(dir, fd, tick)
-		batch = append(batch, ms...)
-		lines = append(lines, ls...)
-	}
-	if err := verifyExpressGeneration(h, dir, sides, sig); err != nil {
-		return false, err
-	}
-	wrote := false
-	switch {
-	case fd >= 0 && len(batch) > 0:
-		wrote = true
-		_, err = h.applyBatchOnSock(fd, batch)
-		a.nlOpsTotal.Add(1)
+	wrote, err := executeExpress(a, h, dir, fd, sides, sig)
+	if wrote {
 		a.lastApplyUsec.Store(max(int64(1), time.Since(start).Microseconds()))
-	case fd < 0 && len(lines) > 0:
-		wrote = true
-		err = execTier3AtomicBatch(h, lines, nil, nil)
-		a.tier3Batches.Add(1)
-	default:
-		a.dedupHits.Add(1)
 	}
 	if err != nil {
 		return wrote, err
-	}
-	if wrote {
-		for _, s := range sides {
-			st, e := inspectV6SpecialClass(dir, s.iface, s.idx, fd, s.spec)
-			if e != nil {
-				return wrote, e
-			}
-			if !s.satisfied(st) {
-				return wrote, fmt.Errorf("护航队列、分类器或速率未确认: %s", s.iface)
-			}
-		}
-		if err := verifyExpressGeneration(h, dir, sides, sig); err != nil {
-			return wrote, err
-		}
 	}
 	if enable && (!upReady || !allEarly()) {
 		return wrote, errExpressDownOnly

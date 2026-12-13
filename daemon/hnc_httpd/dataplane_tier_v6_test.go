@@ -230,7 +230,7 @@ func TestVectorExpressAndUpdateLeashNativeBatches(t *testing.T) {
 			return 0, errors.New("missing")
 		}
 		h.applyBatchOnSock = func(_ int, msgs [][]byte) (int, error) {
-			captured = append([][]byte(nil), msgs...)
+			captured = append(captured, msgs...)
 			return len(msgs), nil
 		}
 	})
@@ -375,7 +375,8 @@ func TestTier3AtomicBatchCapAndTestCompatGuardrail(t *testing.T) {
 	var gotBins []string
 	var lastStdin string
 	installExpressReadbacks(t, dir,
-		expressReadback{160000, 40000, 160000, 40000, "legacy"},
+		// 上次中断时新类仅保留旧 IPv6，完整 1:10 仍在。已有类迁移应保持一次批处理。
+		expressReadback{160000, 40000, 160000, 40000, "legacy-active"},
 		expressReadback{160000, 40000, 85000, 40000, "active"})
 	withMockDPTierHooks(t, func(h *dpTierHooks) {
 		h.openSocket = func() (int, error) { return -1, errors.New("无 netlink") }
