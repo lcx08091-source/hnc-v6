@@ -1,23 +1,11 @@
 package main
 
-// hnc_dpid (DPI passive capture daemon) exposes two state files in /data/local/hnc/run/:
-//   dpid.probe.json — one-shot capability snapshot written at daemon startup
-//   dpi_state.json  — 采集时通常每 5 秒更新快照，无在线设备时改为 30 秒
-//
-// This file adds two read-only HTTP endpoints so the WebUI can render a DPI
-// page without needing direct filesystem access. Both endpoints are file-backed
-// and fall back to a well-formed "unavailable" shape when the dpid daemon is
-// not running or has not yet written its first snapshot.
-//
-// Route registration is in server.go (apiDPIState, apiDPIProbe) and the
-// unauth-readable allow list is in middleware.go.
-//
-// v5.3.0-rc12 (rc11 + dpid integration).
+// dpid.probe.json 保存启动探测结果。dpi_state.json 采集时通常每 5 秒更新，
+// 无在线设备时降为每 30 秒。两个接口都要区分文件可读与当前有观测证据。
 
 import (
 	"net/http"
 	"path/filepath"
-
 	"time"
 
 	"hnc.io/dpid/output"
@@ -35,15 +23,15 @@ func normalizeDPIState(raw interface{}, now time.Time) map[string]interface{} {
 	state.Mode, _ = src["mode"].(string)
 	state.BlindReason, _ = src["blind_reason"].(string)
 	state.Health, _ = src["health"].(string)
-	state.GeneratedAt, _ = toInt64(src["generated_at"])
-	if state.GeneratedAt == 0 {
+	state.GeneratedAt, _ = evidenceInteger(src["generated_at"])
+	if _, present := src["generated_at"]; !present {
 		// 手动重绑脚本的过渡快照沿用 timestamp。
-		state.GeneratedAt, _ = toInt64(src["timestamp"])
+		state.GeneratedAt, _ = evidenceInteger(src["timestamp"])
 	}
-	state.StatsSampledAt, _ = toInt64(src["stats_sampled_at"])
-	state.LastCaptureEventAt, _ = toInt64(src["last_capture_event_at"])
+	state.StatsSampledAt, _ = evidenceInteger(src["stats_sampled_at"])
+	state.LastCaptureEventAt, _ = evidenceInteger(src["last_capture_event_at"])
 	stats, _ := src["stats"].(map[string]interface{})
-	if n, ok := toInt64(stats["packets"]); ok && n >= 0 {
+	if n, ok := evidenceInteger(stats["packets"]); ok && n >= 0 {
 		state.Stats.Packets = uint64(n)
 	} else if state.Mode == "ok" {
 		state.StatsSampledAt = 0
@@ -58,7 +46,7 @@ func normalizeDPIState(raw interface{}, now time.Time) map[string]interface{} {
 //go:noinline
 func (s *server) apiDPIState(w http.ResponseWriter, r *http.Request) {
 	path := filepath.Join(s.hncDir, "run", "dpi_state.json")
-	raw, err := readJSON(path)
+	raw, err := s.jsonCache.read(path)
 	state := normalizeDPIState(s.simMergeDPIState(raw), time.Now())
 	response := map[string]interface{}{
 		"available":         false,
@@ -88,7 +76,11 @@ func normalizeDPIProbeOffloadHint(hncDir string, raw interface{}) interface{} {
 	for k, v := range src {
 		out[k] = v
 	}
-	staticHint := dpJSONBool(out["offload_hint"])
+	// 只有本次接口代次的卸载守护样本可以设置实时字段。
+	for _, key := range []string{"offload_sample_iface", "offload_sample_ttl_ms", "offload_static_hint", "offload_static_evidence"} {
+		delete(out, key)
+	}
+	staticHint, _ := out["offload_hint"].(bool)
 	if staticHint {
 		out["offload_static_hint"] = true
 	}
@@ -103,26 +95,59 @@ func normalizeDPIProbeOffloadHint(hncDir string, raw interface{}) interface{} {
 	if guard["sample_available"] != true {
 		return out
 	}
+	checked, ok := evidenceInteger(guard["last_check"])
+	if !ok {
+		return out
+	}
+	// 按采样时间计算剩余有效期，避免重新请求后把快过期的样本再延长 90 秒。
+	remaining := min(offloadSampleTTL, time.Until(time.Unix(checked, 0).Add(offloadSampleTTL))).Milliseconds()
+	if remaining <= 0 {
+		return out
+	}
 	switch guard["offload_state"] {
 	case "ACTIVE":
 		out["offload_hint"] = true
-		out["offload_sample_available"] = true
 		out["offload_evidence"] = []string{"tether_bpf_active"}
 	case "IDLE", "CAPABLE":
-		out["offload_sample_available"] = true
+	default:
+		return out
 	}
+	out["offload_sample_available"] = true
+	out["offload_sample_iface"] = guard["iface"]
+	out["offload_sample_ttl_ms"] = remaining
 	return out
+}
+
+// 老版探测不一定包含全部字段。明确的 false 仍是有效结果，缺项不能伪装成 false。
+func validDPIProbe(src map[string]any) bool {
+	if stamp, present := src["timestamp"]; present {
+		if sec, ok := evidenceInteger(stamp); !ok || sec <= 0 {
+			return false
+		}
+	}
+	known := false
+	for _, key := range []string{"af_packet_available", "conntrack_readable", "netd_log_readable",
+		"tls_reassembly", "ipv6_capture", "offload_supported", "offload_hint"} {
+		if value, present := src[key]; present {
+			if _, ok := value.(bool); !ok {
+				return false
+			}
+			known = true
+		}
+	}
+	return known
 }
 
 //go:noinline
 func (s *server) apiDPIProbe(w http.ResponseWriter, r *http.Request) {
 	path := filepath.Join(s.hncDir, "run", "dpid.probe.json")
-	raw, err := readJSON(path)
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]interface{}{
+	raw, err := s.jsonCache.read(path)
+	probe, _ := raw.(map[string]any)
+	if err != nil || !validDPIProbe(probe) {
+		writeJSON(w, http.StatusOK, map[string]any{
 			"available": false,
-			"error":     err.Error(),
-			"hint":      "hnc_dpid not running or capability probe failed; check $HNC_DIR/logs/dpid.log",
+			"error":     "DPI 探测尚未就绪或格式无效",
+			"hint":      "请检查 hnc_dpid 启动状态与日志",
 		})
 		return
 	}

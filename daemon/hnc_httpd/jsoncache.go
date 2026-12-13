@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -82,12 +83,35 @@ func invalidateJSONCaches(path string) {
 	}
 }
 
+// 状态时间、包数、接口代次只接受确切的整数。失败时也返回零，避免把截断的结果当成证据。
+func evidenceInteger(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case float64:
+		if i := int64(n); float64(i) == n {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
 func decodeCachedJSON(path string, data []byte) (any, error) {
+	name := filepath.Base(path)
+	if (name == "dpi_state.json" || name == "dpid.probe.json") && filepath.Base(filepath.Dir(path)) == "run" {
+		// 采集和探测的关键字段即使在嵌套统计中也不能重复。保留未知扩展字段供旧前端读取。
+		var state map[string]any
+		if err := jsonv2.Unmarshal(data, &state); err != nil || state == nil {
+			return nil, os.ErrInvalid
+		}
+		return state, nil
+	}
 	var v any
 	if err := json.Unmarshal(data, &v); err != nil {
 		return nil, err
 	}
-	name := filepath.Base(path)
 	if (name == "capabilities.json" || name == "qdisc_caps.json") && filepath.Base(filepath.Dir(path)) == "run" {
 		if _, ok := v.(map[string]any); !ok {
 			return nil, fmt.Errorf("invalid capability object: %s", name)
