@@ -27,7 +27,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -558,15 +557,18 @@ func isLoopbackRequest(r *http.Request) bool {
 //   3. KSU WebUI 通过 ksu.exec (有 root 权限) 读 secret 注入 X-HNC-Local-Admin header
 //   4. 普通 App (无 root) 读不到该文件 → 无法构造 valid header → 走 cookie 鉴权流程
 //
-// 向后兼容: secret 不存在时 (老部署 / service.sh 没生成) 仍 fallback 到 v5.0 行为.
+// secret 不可用时保持默认拒绝，仅允许原有的健康探测。
 
 const localAdminSecretRelPath = "run/local_admin.secret"
 
 // localAdminSecretExists 检查 secret 文件是否存在
 func (s *server) localAdminSecretExists() bool {
 	p := filepath.Join(s.hncDir, localAdminSecretRelPath)
-	_, err := os.Stat(p)
-	return err == nil
+	if backupDirCheck(filepath.Dir(p), false) != nil {
+		return false
+	}
+	fi, err := os.Lstat(p)
+	return err == nil && fi.Mode().IsRegular()
 }
 
 // checkLocalAdminSecret 比对请求 header 跟磁盘 secret.
@@ -580,52 +582,22 @@ func (s *server) localAdminSecretExists() bool {
 //
 // 威胁面有限 (文件 mode 0600 + owner root, 普通进程写不进), 但前端做了后端必须严,
 // 否则下一次某个写者把文件写坏, 整条防线松动. 这是 defense-in-depth.
-type adminSecretStamp struct {
-	size  int64
-	mtime int64
-}
-
-func adminStatOf(fi os.FileInfo) adminSecretStamp {
-	return adminSecretStamp{size: fi.Size(), mtime: fi.ModTime().UnixNano()}
-}
-
-var localSecretCache struct {
-	sync.Mutex
-	path  string
-	stamp adminSecretStamp
-	val   string
-}
-
-func readCachedAdminSecret(p string) (string, error) {
-	fi, err := os.Stat(p)
-	if err != nil {
-		return "", err
-	}
-	st := adminStatOf(fi)
-	localSecretCache.Lock()
-	defer localSecretCache.Unlock()
-	if localSecretCache.path == p && localSecretCache.stamp == st && localSecretCache.val != "" {
-		return localSecretCache.val, nil
-	}
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return "", err
-	}
-	s := strings.TrimSpace(string(b))
-	localSecretCache.path, localSecretCache.stamp, localSecretCache.val = p, st, s
-	return s, nil
-}
-
 func (s *server) checkLocalAdminSecret(r *http.Request) bool {
 	got := strings.TrimSpace(r.Header.Get("X-HNC-Local-Admin"))
 	if !isValid64Hex(got) {
 		return false
 	}
 	p := filepath.Join(s.hncDir, localAdminSecretRelPath)
-	want, err := readCachedAdminSecret(p)
+	// 本机密钥仅 64 字节。每次核对当前常规文件，避免同时间戳的
+	// 热轮换或原地改写仍命中旧值，且不跟随链接或等候管道。
+	if backupDirCheck(filepath.Dir(p), false) != nil {
+		return false
+	}
+	raw, _, err := readBackupRegular(p, 128)
 	if err != nil {
 		return false
 	}
+	want := strings.TrimSpace(string(raw))
 	if !isValid64Hex(want) {
 		// 磁盘 secret 不是合法 64 hex (被截断/写坏), 拒绝. service.sh 应重新生成.
 		log.Printf("checkLocalAdminSecret: on-disk secret invalid (not 64 hex), rejecting all requests until regenerated")
