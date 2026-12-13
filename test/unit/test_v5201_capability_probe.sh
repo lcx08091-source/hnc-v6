@@ -231,3 +231,19 @@ cap_run
 second=0; [ ! -f "$HNC_TEST_DIR/run/tc_restore_pending" ] || second=1
 assert_eq '1,0' "$first,$second" '普通成功重测不可重复触发重放' && test_pass
 unset HNC_PROBE_IFACE HNC_SYS_NET MOCK_DMESG_FILE
+
+test_start "capability_probe: 能力晋级原子替换旧请求，不能复用正在被确认的文件"
+cap_mock_setup
+export HNC_PROBE_IFACE=ap0 HNC_SYS_NET="$HNC_TEST_DIR/sys/net"
+mkdir -p "$HNC_SYS_NET/ap0"
+echo 9 > "$HNC_SYS_NET/ap0/ifindex"
+echo "ACTIVE:ap0" > "$HNC_TEST_DIR/run/hnc_state"
+echo '{"tc_htb":true,"uplink_supported":null}' > "$HNC_TEST_DIR/run/capabilities.json"
+p="$HNC_TEST_DIR/run/tc_restore_pending"
+echo old > "$p"
+if ln "$p" "$p.old" && cap_run && [ -f "$p" ] &&
+    [ "$(cat "$p.old")" = old ] && [ "$(cat "$p")" = capability ] &&
+    [ "$(stat -c %i "$p")" != "$(stat -c %i "$p.old")" ];then
+    test_pass
+else test_fail "本轮领取不能删除晋级后的重放请求";fi
+unset HNC_PROBE_IFACE HNC_SYS_NET MOCK_DMESG_FILE

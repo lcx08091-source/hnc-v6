@@ -71,11 +71,13 @@ cap_del_owned() {
 DUMMY_OWN=""
 PEER_OWN=""
 IFB_OWN=""
+RESTORE_TMP=""
 cleanup() {
     local err=0
     cap_del_owned "$DUMMY" "$DUMMY_OWN" || err=1
     cap_del_owned "$PEER" "$PEER_OWN" || err=1
     cap_del_owned "$IFB" "$IFB_OWN" || err=1
+    [ -z "$RESTORE_TMP" ] || rm -f "$RESTORE_TMP" 2>/dev/null
     rm -f "$TMPERR" "$TMP" "$RUN/cap_qdisc_out.$$" 2>/dev/null || true
     if [ "$err" != 0 ]; then
         log "scratch cleanup incomplete pid=$$"
@@ -625,7 +627,13 @@ fi
 if [ "$CAP_PROMOTED" = 1 ] && [ "$IFINDEX" = "$(cap_index "$IFACE")" ] &&
    [ "$(cat "$RUN/hnc_state" 2>/dev/null)" = "ACTIVE:$IFACE" ] &&
    [ ! -e "$HNC/data/hnc.paused" ]; then
-    touch "$RUN/tc_restore_pending" || exit 1
+    # 每次晋级都是独立的新请求，不能复用已被上一轮恢复领取的文件。
+    RESTORE_TMP=$(mktemp "$RUN/.tc_restore_pending.XXXXXX") || exit 1
+    printf '%s\n' capability > "$RESTORE_TMP" &&
+        chmod 600 "$RESTORE_TMP" &&
+        [ ! -d "$RUN/tc_restore_pending" ] &&
+        mv -f "$RESTORE_TMP" "$RUN/tc_restore_pending" || exit 1
+    RESTORE_TMP=""
 fi
 [ "$PROBE_COMPLETE" = true ] || exit 75
 # 仅确认能力晋级时解除历史的能力门禁。实际 IFB 故障的退避由 watchdog 管理。

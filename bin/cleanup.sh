@@ -438,7 +438,7 @@ if [ "$cleanup_rc" = 0 ]; then
         cleanup_error "cannot clear limit repair records"
 fi
 if [ "$cleanup_rc" = 0 ]; then
-    rm -f "$RUN/tc_restore_pending" "$RUN/tc_restore_partial" "$RUN/tc_restore_done" "$RUN/tc_restore_done.working" "$RUN/tc_cleanup_pending"
+    rm -f "$RUN/tc_restore_pending" "$RUN/tc_restore_pending.working" "$RUN/tc_restore_partial" "$RUN/tc_restore_done" "$RUN/tc_restore_done.working" "$RUN/tc_cleanup_pending"
 fi
 if [ "$MODE" = "all" ] || [ "$MODE" = "restart" ]; then
     # 各进程记录已在对应停机阶段处理，禁止扫删锁、其他模块或后到实例的 PID。

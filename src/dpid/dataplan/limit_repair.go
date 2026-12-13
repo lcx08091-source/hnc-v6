@@ -46,3 +46,14 @@ func LimitRepairPending(run string) (bool, error) {
 		}
 	}
 }
+
+// RestorePending 同时识别等待领取和已领取但尚未确认的全量恢复。
+// 后者可能来自上一次进程中断。只检查存在性，实际接手由 TC 锁内的脚本完成。
+func RestorePending(run string) (bool, error) {
+	for _, name := range []string{"tc_restore_pending", "tc_restore_pending.working"} {
+		if _, err := os.Lstat(filepath.Join(run, name)); !os.IsNotExist(err) {
+			return err == nil, err
+		}
+	}
+	return false, nil
+}

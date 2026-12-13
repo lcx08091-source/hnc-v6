@@ -619,7 +619,9 @@ func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now
 			qosFallback = true
 		}
 		run := filepath.Join(hncDir, "run")
-		if _, err := os.Lstat(filepath.Join(run, "tc_restore_pending")); err == nil {
+		if pending, err := dataplan.RestorePending(run); err != nil {
+			rulesReady = false
+		} else if pending {
 			restorePending = true
 		} else if waiting, err := dataplan.LimitRepairPending(run); err == nil {
 			restorePending = waiting

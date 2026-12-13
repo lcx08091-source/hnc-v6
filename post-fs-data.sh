@@ -106,7 +106,7 @@ rm -f "$HNC_DIR"/run/offload_guard.* "$HNC_DIR/run/offload_quota.state" "$HNC_DI
       "$HNC_DIR/run/cleanup_rules.marker" "$HNC_DIR/run/app_limit.dirty.processing" 2>/dev/null
 rm -f "$HNC_DIR"/run/tc_class_before_* "$HNC_DIR"/run/tc_class_owned_* "$HNC_DIR"/run/tc_root_owned_* "$HNC_DIR"/run/tc_mq_child_* "$HNC_DIR"/run/tc_ifindex_* \
       "$HNC_DIR/run/tc_qos_fallback" "$HNC_DIR/run/iface.cache" \
-      "$HNC_DIR/run/tc_restore_pending" "$HNC_DIR/run/stats_v6_map" \
+      "$HNC_DIR/run/tc_restore_pending" "$HNC_DIR/run/tc_restore_pending.working" "$HNC_DIR/run/stats_v6_map" \
       "$HNC_DIR/run/stats_v6_retired" "$HNC_DIR/run/app_limits.full.sig" \
       "$HNC_DIR/run/app_limits.devs" "$HNC_DIR/run/app_limits.targets" "$HNC_DIR/run/app_limits.tree" \
       "$HNC_DIR/run/app_limits.applied.sig" "$HNC_DIR/run/app_limits.full_state.sig" \

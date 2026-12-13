@@ -1089,3 +1089,13 @@ func TestHealthNativeInterruptedLimit620(t *testing.T) {
 	e.write(t, "tc_restore_pending", "limit\n")
 	check(natHealthLost)
 }
+
+func TestHealthNativeRestoreInterrupted620(t *testing.T) {
+	e := newNatTestEnv(t)
+	e.inject(t, "wlan2", htbRoot(), nil)
+	e.write(t, "tc_ifindex_wlan2", "5")
+	e.write(t, "tc_restore_pending.working", "limit\n")
+	if rc := nativeCheckHealth("wlan2"); rc != natHealthLost {
+		t.Fatalf("恢复进程中断后没有识别已领取请求: %d", rc)
+	}
+}

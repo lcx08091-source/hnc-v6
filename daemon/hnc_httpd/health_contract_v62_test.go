@@ -137,3 +137,12 @@ func TestQuickHealthInterruptedLimit620(t *testing.T) {
 		t.Fatal(card)
 	}
 }
+
+func TestQuickHealthRestoreInterrupted620(t *testing.T) {
+	dir := setupQuickHealthTestDir(t)
+	writeFileT(t, filepath.Join(dir, "run", "tc_restore_pending.working"), "limit\n")
+	c := (&server{}).evalShapingOffloadCard(dir, true)
+	if c.Metrics["restore_pending"] != true || c.ReasonCode != "tc_restore_pending" {
+		t.Fatal(c)
+	}
+}

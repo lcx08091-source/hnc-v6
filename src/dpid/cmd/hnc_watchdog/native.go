@@ -313,7 +313,7 @@ func connmarkUnsupported(probe capSnapshot) bool {
 }
 
 // nativeCheckHealth 规则健康检查:
-//  0. iface 为空或 run/tc_restore_pending 存在 → 1;
+//  0. iface 为空或恢复请求等待处理、已领取后中断 → 1;
 //  1. 能力 tc_htb 显式 false → 跳过 tc 检查; 否则要求存在 kind=htb 且(parent=root 或 handle="1:");
 //  2. /sys/class/net/<口>/ifindex 与 run/tc_ifindex_<口> 不一致 → 1;
 //  3. iptables mangle HNC_MARK: 链丢失(rc=1/2, 非锁忙)→ 1; 锁忙(rc=4)→ 2;
@@ -322,7 +322,9 @@ func nativeCheckHealth(iface string) int {
 	if iface == "" {
 		return natHealthLost
 	}
-	if _, err := os.Stat(natRunDir + "/tc_restore_pending"); err == nil {
+	if pending, err := dataplan.RestorePending(natRunDir); err != nil {
+		return natHealthUnknown
+	} else if pending {
 		return natHealthLost
 	}
 	probe, known := currentCapabilities(iface)
