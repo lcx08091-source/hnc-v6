@@ -1659,6 +1659,12 @@ func (s *server) fgTimelinePayload(m *fgModel, mac string, days int, now time.Ti
 		resolve = func(x string) string { return x }
 	}
 	sample := s.usageObservation(now)
+	// 一个采样窗口内也可能已断开或换主。只为仍有归属的原始设备标记进行中，
+	// 合并后的历史时段不能借用另一台当前在线设备的地址。
+	var online map[string][]string
+	if sample != nil {
+		online = s.currentDeviceIPs(now)
+	}
 	sessions := []fgOutSess{}
 	byApp := map[string]*fgOutApp{}
 	since := ""
@@ -1688,7 +1694,7 @@ func (s *server) fgTimelinePayload(m *fgModel, mac string, days int, now time.Ti
 						sec = 0
 					}
 					o := fgOutSess{MAC: dm, AppID: ss.App, Name: ss.Name, Category: ss.Cat, Start: ss.Start, End: ss.End,
-						Sec: sec, Confidence: int(math.Round(ss.Conf)), Open: open[raw] && j == len(l)-1, Eng: ss.Eng}
+						Sec: sec, Confidence: int(math.Round(ss.Conf)), Open: open[raw] && j == len(l)-1 && len(online[raw]) != 0, Eng: ss.Eng}
 					if i := fgEngIdx(ss.Eng); i >= 0 {
 						engMix[i] += sec
 					}
@@ -1758,7 +1764,7 @@ func (s *server) fgTimelinePayload(m *fgModel, mac string, days int, now time.Ti
 	}
 	if mac != "" {
 		out["current"] = nil
-		if sample != nil {
+		if len(online[mac]) != 0 {
 			if v, ok := m.views(now, activityNow().Level, powerCurrent("app_usage"))[mac]; ok {
 				out["current"] = v
 			}

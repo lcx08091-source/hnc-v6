@@ -613,6 +613,29 @@ func TestFgAPIShapes(t *testing.T) {
 	if all["days"].(float64) != 8 || len(all["sessions"].([]interface{})) != 1 {
 		t.Fatalf("all: %s", rec.Body.String())
 	}
+	// 计量采样尚未过期时，设备也可能已断开或失去原来的地址。
+	path := filepath.Join(dir, "data", "devices.json")
+	live, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, records := range []string{
+		`{"` + fgMAC + `":{"ip":"192.168.43.10","online":false}}`,
+		`{"aa:bb:cc:00:00:32":{"ip":"192.168.43.10","online":true}}`,
+	} {
+		writeFileT(t, path, records)
+		for _, mac := range []string{fgMAC, ""} {
+			view := s.fgTimelinePayload(fgSt, mac, 1, now, nil)
+			rows := view["sessions"].([]fgOutSess)
+			if view["current"] != nil || len(rows) != 1 || rows[0].Open || float64(rows[0].Sec) != resp.Total {
+				t.Errorf("设备离线后历史秒数必须保留，实时标记应撤下，mac=%s current=%v sessions=%v", mac, view["current"] != nil, rows)
+			}
+		}
+	}
+	writeFileT(t, path, string(live))
+	if s.fgTimelinePayload(fgSt, fgMAC, 1, now, nil)["current"] == nil {
+		t.Fatal("恢复测试的在线地址后，当前采样应仍有效")
+	}
 	for _, stale := range []*usageObservation{
 		{dir: dir, session: dpiSession(dir), at: now.Add(-time.Hour)},
 		{dir: dir, session: "1767225600000000101", at: now},
