@@ -12,6 +12,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -916,9 +917,9 @@ func ensureV6TacticalMangleHooksOnBin(iptBin, chainName string, insertTop bool) 
 	}
 }
 
-func (e *vectorExpressEngine) syncExpressMangleDataplane(hncDir string, active bool, escortedMACs []string) {
+func (e *vectorExpressEngine) syncExpressMangleDataplane(hncDir string, active bool, escortedMACs []string) error {
 	if e.mangleApplyFn == nil && !useNativeDataplane(hncDir) {
-		return
+		return nil
 	}
 	var devIPs map[string][]string
 	if active && len(escortedMACs) > 0 && e.srv != nil {
@@ -926,56 +927,26 @@ func (e *vectorExpressEngine) syncExpressMangleDataplane(hncDir string, active b
 	}
 	v4Payload, v6Payload := BuildVectorExpressManglePayloads(active, escortedMACs, devIPs)
 
-	e.dpMu.Lock()
-	needV4 := e.lastMangleDigestV4 != v4Payload
-	needV6 := e.lastMangleDigestV6 != v6Payload
-	e.dpMu.Unlock()
-	if !needV4 && !needV6 {
-		return
+	if e.mangleApplyFn == nil {
+		return syncTacticalMangle(hncDir, expressMangleChainName, v4Payload, v6Payload, active && len(escortedMACs) > 0, false)
 	}
-
-	if e.mangleApplyFn != nil {
-		if needV4 {
-			if err := e.mangleApplyFn(false, v4Payload); err == nil {
-				e.dpMu.Lock()
-				e.lastMangleDigestV4 = v4Payload
-				e.dpMu.Unlock()
-			}
+	// 外部注入的独立执行器各自负责验证一族，只有成功的结果可缓存。
+	apply := func(six bool, p string, digest *string) error {
+		e.dpMu.Lock()
+		same := *digest == p
+		e.dpMu.Unlock()
+		if same {
+			return nil
 		}
-		if needV6 {
-			if err := e.mangleApplyFn(true, v6Payload); err == nil {
-				e.dpMu.Lock()
-				e.lastMangleDigestV6 = v6Payload
-				e.dpMu.Unlock()
-			}
+		if err := e.mangleApplyFn(six, p); err != nil {
+			return err
 		}
-		return
+		e.dpMu.Lock()
+		*digest = p
+		e.dpMu.Unlock()
+		return nil
 	}
-
-	if needV4 {
-		if v4Bin := v6ResolveRestoreBinFn("iptables-restore"); v4Bin != "" {
-			if err := pipeIptablesRestoreWithTimeout(v4Bin, []byte(v4Payload), iptRestoreTimeout); err == nil {
-				if active && len(escortedMACs) > 0 {
-					ensureV6TacticalMangleHooksOnBin(v6ResolveRestoreBinFn("iptables"), expressMangleChainName, false)
-				}
-				e.dpMu.Lock()
-				e.lastMangleDigestV4 = v4Payload
-				e.dpMu.Unlock()
-			}
-		}
-	}
-	if needV6 {
-		if v6Bin := v6ResolveRestoreBinFn("ip6tables-restore"); v6Bin != "" {
-			if err := pipeIptablesRestoreWithTimeout(v6Bin, []byte(v6Payload), iptRestoreTimeout); err == nil {
-				if active && len(escortedMACs) > 0 {
-					ensureV6TacticalMangleHooksOnBin(v6ResolveRestoreBinFn("ip6tables"), expressMangleChainName, false)
-				}
-				e.dpMu.Lock()
-				e.lastMangleDigestV6 = v6Payload
-				e.dpMu.Unlock()
-			}
-		}
-	}
+	return errors.Join(apply(false, v4Payload, &e.lastMangleDigestV4), apply(true, v6Payload, &e.lastMangleDigestV6))
 }
 
 func (e *vectorExpressEngine) resolveCurrentIfaceAndLast() (iface, lastIface string) {
