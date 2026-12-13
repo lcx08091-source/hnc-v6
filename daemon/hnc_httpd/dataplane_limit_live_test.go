@@ -20,7 +20,7 @@ func limitTestDevices(t *testing.T, dir, body string) {
 }
 
 func TestLimitSkipStaleOrAmbiguousWithoutTouchingTC(t *testing.T) {
-	for _, mode := range []string{"offline", "expired", "future", "expired-file", "foreign-iface", "duplicate-ip", "bad-mac", "corrupt", "null", "legacy-grep", "cleanup"} {
+	for _, mode := range []string{"offline", "expired", "future", "expired-file", "foreign-iface", "duplicate-ip", "bad-mac", "corrupt", "null", "legacy-grep", "cleanup", "simulation", "duplicate-key", "duplicate-field"} {
 		t.Run(mode, func(t *testing.T) {
 			k, dir, _ := hnc08Env(t)
 			if err := rulesStore.SetDeviceField(dir, hnc08MAC, "limit_pending_sync", true); err != nil {
@@ -45,6 +45,12 @@ func TestLimitSkipStaleOrAmbiguousWithoutTouchingTC(t *testing.T) {
 				limitTestDevices(t, dir, row("\"iface\":\"wlan99\""))
 			case "duplicate-ip":
 				limitTestDevices(t, dir, fmt.Sprintf("{%q:{\"ip\":%q,\"online\":true},\"02:5a:00:00:00:78\":{\"ip\":%q,\"online\":true}}", hnc08MAC, hnc08IP, hnc08IP))
+			case "simulation":
+				limitTestDevices(t, dir, row(`"online":true,"sim":true`))
+			case "duplicate-key":
+				limitTestDevices(t, dir, fmt.Sprintf(`{%q:{"online":false},%q:{"ip":%q,"online":true}}`, hnc08MAC, hnc08MAC, hnc08IP))
+			case "duplicate-field":
+				limitTestDevices(t, dir, row(`"online":false,"online":true`))
 			case "bad-mac":
 				limitTestDevices(t, dir, row("\"mac\":\"02:5a:00:00:00:78\""))
 			case "corrupt":
@@ -73,6 +79,23 @@ func TestLimitSkipStaleOrAmbiguousWithoutTouchingTC(t *testing.T) {
 			}
 			checkSchedule(t, dir, true, "")
 		})
+	}
+}
+
+func TestLimitSkipSimulatedPrefix(t *testing.T) {
+	_, dir, _ := hnc08Env(t)
+	const mac = "02:5e:00:00:00:08"
+	limitTestDevices(t, dir, fmt.Sprintf(`{%q:{"ip":%q,"online":true}}`, mac, hnc08IP))
+	for _, source := range []string{"json", "flat"} {
+		if source == "flat" {
+			if err := os.Remove(filepath.Join(dir, "data", "devices.json")); err != nil {
+				t.Fatal(err)
+			}
+			mockScriptExit(t, dir, "devices.flat", mac+" "+hnc08IP+" "+hnc08Iface+"\n")
+		}
+		if m, e := readLimitLiveDevices(dir, hnc08Iface, time.Now()); e != nil || m[mac].Online || m[mac].IP != "" {
+			t.Errorf("%s simulator recognized as live client: %v %v", source, m, e)
+		}
 	}
 }
 

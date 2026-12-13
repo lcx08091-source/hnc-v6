@@ -1,7 +1,7 @@
 package main
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -59,6 +59,9 @@ func readLimitLiveDevices(dir, iface string, now time.Time) (map[string]limitLiv
 	live := make(map[string]limitLiveDevice)
 	holder := make(map[string]string)
 	record := func(mac, ip string, online bool) {
+		if isSimMAC(mac) {
+			return
+		}
 		if _, seen := live[mac]; seen {
 			online = false
 		}
@@ -99,6 +102,7 @@ func readLimitLiveDevices(dir, iface string, now time.Time) (map[string]limitLiv
 		return nil, err
 	}
 	var raw map[string]map[string]any
+	// v2 拒绝同名键和重复字段，不能用后一个 online 覆盖先前的离线证据。
 	if err = json.Unmarshal(b, &raw); err != nil {
 		return nil, fmt.Errorf("devices.json: %w", err)
 	}
@@ -109,6 +113,9 @@ func readLimitLiveDevices(dir, iface string, now time.Time) (map[string]limitLiv
 		mac := strings.ToLower(strings.TrimSpace(name))
 		if !macRE.MatchString(mac) || dev == nil {
 			return nil, errors.New("devices.json: invalid device entry")
+		}
+		if anyToRuleBool(dev["sim"]) {
+			continue
 		}
 		ip := strings.TrimSpace(anyToRuleString(dev["ip"]))
 		if ip == "-" {
