@@ -635,14 +635,7 @@ func puMigrateCycleAnchors(hncDir string, c *puConfig, prevCycleStr string, newC
 		return
 	}
 	newStartUnix := newCycStart.Unix()
-	var oldCycStart time.Time
-	hasOldStart := false
-	if len(prevCycleStr) == 8 {
-		if t, err := time.ParseInLocation("20060102", prevCycleStr, now.Location()); err == nil {
-			oldCycStart = t
-			hasOldStart = true
-		}
-	}
+	oldCycStart, hasOldStart := calDayTime(prevCycleStr, now.Location())
 	for _, slot := range []string{"1", "2"} {
 		hasGB := false
 		if c.AnchorGB != nil {

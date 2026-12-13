@@ -279,3 +279,67 @@ func TestCalendar620SkippedDay(t *testing.T) {
 		}
 	}
 }
+
+func TestCalendar620Calibration(t *testing.T) {
+	calendarCases620(t, func(t *testing.T, first, end time.Time) {
+		now := first.Add(12 * time.Hour)
+		d := newPuDay(first.Format("20060102"))
+		d.Hours[fmt.Sprint(first.Hour())] = &puHour{}
+		if got, ok := calDayTime(d.Date, first.Location()); !ok || !got.Equal(first) {
+			t.Errorf("校准日期 %s 还原为 %v，预期 %v", d.Date, got, first)
+		}
+		ws, full, why := calWindowStart(first, []*puDay{d}, d.Date, now)
+		if !full || why != "" || !ws.Equal(first) {
+			t.Errorf("完整账期起点 %v 完整=%t 原因=%q，预期 %v", ws, full, why, first)
+		}
+		d.Hours = map[string]*puHour{"3": {}}
+		ws, full, why = calWindowStart(first.Add(-24*time.Hour), []*puDay{d}, d.Date, now)
+		expected := time.Date(first.Year(), first.Month(), first.Day(), 4, 0, 0, 0, first.Location())
+		if full || why != "" || !ws.Equal(expected) {
+			t.Errorf("首个不完整时段为 03 点，校准窗口为 %v 完整=%t 原因=%q，预期当地 %v", ws, full, why, expected)
+		}
+		ws, full, why = calWindowStart(first.Add(-24*time.Hour), []*puDay{d}, d.Date, end.Add(12*time.Hour))
+		if full || why != "" || !ws.Equal(end) {
+			t.Errorf("已有 24h 后，校准窗口为 %v 完整=%t 原因=%q，预期下一日首 %v", ws, full, why, end)
+		}
+	})
+}
+
+func TestCalendar620Anchor(t *testing.T) {
+	calendarCases620(t, func(t *testing.T, first, end time.Time) {
+		dir := clockTestDir(t)
+		for i, at := range []time.Time{first.Add(-time.Minute), first, end} {
+			d := newPuDay(at.Format("20060102"))
+			d.Cell["1|Carrier"] = [2]uint64{[]uint64{100, 3, 7}[i], 0}
+			if err := puSaveDay(dir, d); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c := puConfig{AnchorGB: map[string]float64{"1": 1}, AnchorBase: map[string]uint64{"1": 1000}, AnchorAt: map[string]int64{"1": end.Add(10 * time.Minute).Unix()}}
+		puMigrateCycleAnchors(dir, &c, first.Format("20060102"), end, end.Add(time.Hour))
+		if got := c.AnchorBase["1"]; got != 997 {
+			t.Errorf("计费日后移一天，手动校准锚点基准 %d，预期仅扣除 3 B 后为 997 B", got)
+		}
+	})
+}
+
+func TestCalendar620CalibrationBuckets(t *testing.T) {
+	calendarCases620(t, func(t *testing.T, first, end time.Time) {
+		// 对账按本地整点合并，只有真实完整的小时才能参与比较。
+		boundary := time.Date(first.Year(), first.Month(), first.Day(), 4, 0, 0, 0, first.Location())
+		for _, at := range []time.Time{boundary, boundary.Add(-time.Minute)} {
+			if got := calCeilHour(at); !got.Equal(boundary) {
+				t.Errorf("校准热点起点 %v 舍入为 %v，预期 %v", at, got, boundary)
+			}
+		}
+		now := first.Add(6 * time.Hour)
+		d := newPuDay(first.Format("20060102"))
+		d.Hours[fmt.Sprint(first.Hour())] = &puHour{}
+		key := &nsKey{Section: "xt", UID: nsUIDAll, Tag: "0x0", Idents: []nsIdent{{Type: "MOBILE", Metered: 1}}, BucketSec: 60, Buckets: []nsBucket{{St: first.Add(-time.Minute).Unix(), Rx: 100}, {St: first.Unix(), Rx: 3}}}
+		dump := &nsDump{Keys: []*nsKey{key}, Sections: map[string]bool{"xt": true}}
+		result := calCompute(calInput{Now: now, CycleStart: first, Earliest: d.Date, Days: []*puDay{d}, Xt: dump})
+		if r := result.NetstatsCellBySim; len(r) != 1 || r[0].TodayTotal != 3 {
+			t.Errorf("系统 netstats 今日明细 %+v，预期 3 B", r)
+		}
+	})
+}

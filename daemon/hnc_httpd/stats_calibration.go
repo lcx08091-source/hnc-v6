@@ -42,6 +42,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"hnc.io/dpid/tzlocal"
 )
 
 const (
@@ -332,8 +334,14 @@ func u64p(v uint64) *uint64 { return &v }
 // ─── HNC 侧窗口 ───────────────────────────────────────────────────
 
 func calDayTime(date string, loc *time.Location) (time.Time, bool) {
-	t, err := time.ParseInLocation("20060102", date, loc)
-	return t, err == nil
+	civil, err := time.Parse("20060102", date)
+	if err != nil {
+		return time.Time{}, false
+	}
+	y, m, d := civil.Date()
+	start := tzlocal.DateStart(y, m, d, loc)
+	// 整天不存在的旧日表不能代替下一天。
+	return start, start.Format("20060102") == date
 }
 
 // calWindowStart 对账窗口起点。HNC 覆盖了整个周期 → 周期起点; 否则从最早那天第一个
@@ -358,20 +366,20 @@ func calWindowStart(cycleStart time.Time, days []*puDay, earliest string, now ti
 	h0 := -1
 	if first != nil {
 		for k := range first.Hours {
-			if n, err := strconv.Atoi(k); err == nil && (h0 < 0 || n < h0) {
+			if n, err := strconv.Atoi(k); err == nil && n >= 0 && n < 24 && (h0 < 0 || n < h0) {
 				h0 = n
 			}
 		}
 	}
-	if et.Equal(cycleStart) && h0 == 0 {
+	if et.Equal(cycleStart) && h0 == et.Hour() {
 		return cycleStart, true, ""
 	}
 	if h0 < 0 {
-		h0 = 0
+		h0 = et.Hour()
 	}
-	ws := et.Add(time.Duration(h0+1) * time.Hour)
+	ws := tzlocal.HourStart(et, h0+1)
 	if now.Sub(ws) >= 24*time.Hour {
-		ws = et.AddDate(0, 0, 1)
+		ws = tzlocal.DayStart(et, 1)
 	}
 	if now.Sub(ws) < time.Hour {
 		return ws, false, "hnc_history_too_short"
@@ -428,11 +436,11 @@ type calInput struct {
 }
 
 func calCeilHour(t time.Time) time.Time {
-	tr := t.Truncate(time.Hour)
-	if tr.Equal(t) {
+	// 小时桶按本地钟点合并。若当前是重复钟点的第二次出现，该桶已含更早的流量。
+	if tzlocal.HourStart(t, t.Hour()).Equal(t) {
 		return t
 	}
-	return tr.Add(time.Hour)
+	return tzlocal.HourStart(t, t.Hour()+1)
 }
 
 // calCompute 纯函数: netstats + HNC 日数据 → 对账结果(不含实时分流窗口)
@@ -463,7 +471,7 @@ func calCompute(in calInput) calResult {
 	}
 	res.NetstatsOK = true
 	res.TodayDate = in.Now.Format("20060102")
-	todayStart := time.Date(in.Now.Year(), in.Now.Month(), in.Now.Day(), 0, 0, 0, 0, in.Now.Location()).Unix()
+	todayStart := localDayStart(in.Now).Unix()
 
 	cs := in.CycleStart.Unix()
 	ws, full, why := calWindowStart(in.CycleStart, in.Days, in.Earliest, in.Now)
