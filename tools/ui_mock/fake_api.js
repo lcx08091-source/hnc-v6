@@ -1307,7 +1307,8 @@
       return l;
     },
     '/api/devices': function () { return devicesPayload(); },
-    '/api/config': function () { return Object.assign({}, CFG, { sim_enabled: SIM.enabled, autorate: AUTORATE, rmac_policy: RMAC_POL, client_isolation_enabled: RMAC_POL.client_isolation }); },
+    '/api/config': function () { return Object.assign({}, CFG, { sim_enabled: SIM.enabled, autorate: AUTORATE, rmac_policy: RMAC_POL, rmac_policy_available: true, client_isolation_enabled: RMAC_POL.client_isolation,
+      client_isolation_available: true, client_isolation_status: MOCK_HS_ACTIVE ? 'verified' : 'pending' }); },
     '/api/capabilities': function () {
       return { available: true, capabilities: { tc_htb: true, tc_netem: true, uplink_supported: true, tc_cake: false, tc_fq_codel: true, ifb: true, ifb_supported: true, sqm_supported: true,
         sqm_recommended_mode: 'fq_codel', tc_ingress_supported: true, tc_clsact_supported: true, tc_u32_supported: true, tc_flower_supported: false, tc_matchall: true, tc_police_supported: true,
@@ -2034,6 +2035,11 @@
       return { ok: true, status: waitForHotspot ? 'pending_sync' : 'verified', detail: det || '',
         steps: { config: 'verified', firewall: waitForHotspot ? 'pending' : 'verified' } };
     }
+    if (name === 'client_isolation_set' || name === 'rmac_policy_set' && p.client_isolation != null) {
+      return { ok: true, status: MOCK_HS_ACTIVE ? 'verified' : 'pending_sync',
+        steps: { config: 'verified', firewall: MOCK_HS_ACTIVE ? 'verified' : 'pending' } };
+    }
+    if (name === 'rmac_policy_set') return { ok: true, status: 'verified', steps: { config: 'verified', firewall: 'not_applicable' } };
     if (name === 'device_merge' || name === 'device_unmerge') return { ok: true, status: 'applied', steps: { config: 'verified' }, detail: det };
     if (name === 'hotspot_start') return { ok: true, status: 'queued', detail: '演示 · 热点启动请求已提交' };
     if (name === 'hotspot_stop') return { ok: true, status: 'requested', detail: '演示 · 热点关闭请求已提交' };

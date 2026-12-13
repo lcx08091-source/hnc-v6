@@ -448,8 +448,10 @@ function morphAttrs(a, b) {
   if (isTextInp && keepDirty) {
     var baseVal = a.getAttribute('data-dirty-base');
     if (baseVal == null) baseVal = '';
-    var control = a.closest && a.closest('.bw-ctrl, [data-foldkey^="dly-"], [data-foldkey="gs"], [data-foldkey="autorate"], [data-foldkey="hs"], [data-foldkey="hsched"], [data-foldkey="iface"], #v6-card-leash, #webacc-macs');
-    if (bVal === a.value || (!control && bVal !== baseVal)) {
+    var control = a.closest && a.closest('.bw-ctrl, [data-foldkey^="dly-"], [data-foldkey="gs"], [data-foldkey="autorate"], [data-foldkey="hs"], [data-foldkey="hsched"], [data-foldkey="iface"], [data-foldkey="rmacpol"], #v6-card-leash, #webacc-macs');
+    // 编辑后又改回原值时，未聚焦的数字框应接受其他终端更新，避免用旧值覆盖新配置。
+    var unchangedNumber = a !== activeEl && a.type === 'number' && baseVal !== '' && a.value === baseVal;
+    if (bVal === a.value || unchangedNumber || (!control && bVal !== baseVal)) {
       keepDirty = false;
       a.removeAttribute('data-dirty');
       a.removeAttribute('data-dirty-base');
@@ -805,6 +807,7 @@ function isDataplaneRepair(name, params) {
 // 只有这些写入会等待跨进程恢复或较长的规则同步。秒数给 curl，外层控制器多预留 2~5 秒。
 var syncWriteLabels = {
   webui_access_set: 'WebUI 访问设置', whitelist_set: '全局白名单', device_whitelist_set: '设备白名单',
+  client_isolation_set: '客户端隔离', rmac_policy_set: '随机 MAC 策略',
   delay_set: '弱网设置', delay_clear: '清除弱网',
   encdns_set: '加密 DNS', conn_block_add: '连接封锁', conn_block_del: '解除连接封锁',
   app_time_limit_set: '应用时长设置', app_time_limit_del: '清除应用时长', category_block_set: '应用分类设置',
@@ -818,12 +821,13 @@ function syncWriteBudget(key, body) {
   var scope = String(body && body.target_scope || '').toLowerCase().trim();
   var seconds = 95;
   if (key === '/api/backup' || key === '/api/restore' || key === 'device_merge' || key === 'device_unmerge') seconds = 425;
+  else if (key === 'client_isolation_set' || key === 'rmac_policy_set') seconds = 52;
   else if (key === 'delay_set' || key === 'delay_clear') seconds = 125;
   else if (key === '/api/v6/native_subtrees') seconds = 175;
   else if ((key === '/api/leakguard/block-domain' && scope === 'both') ||
            (key === '/api/leakguard/undo-block' && (!scope || scope === 'both'))) seconds = 185;
   else if (/^(webui_access_set|whitelist_set|device_whitelist_set|dpi_rebind|hotspot_stop)$/.test(key)) seconds = 50;
-  var margin = seconds === 50 ? 2 : seconds === 95 ? 3 : 5;
+  var margin = seconds === 50 ? 2 : (seconds === 52 || seconds === 95) ? 3 : 5;
   return { label: syncWriteLabels[key], maxTime: seconds, timeout: (seconds + margin) * 1000 };
 }
 function syncBusyError(label) {

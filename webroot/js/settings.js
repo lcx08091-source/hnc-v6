@@ -586,16 +586,128 @@ function autorateFoldHtml(c) {
   return sFold('autorate', ['blue', 'gauge'], '上游 5G 信号自适应总带宽', on ? stTxt + (num(ar.cur_down_mbps) ? ' · ↓' + num(ar.cur_down_mbps) + '/↑' + num(ar.cur_up_mbps) + 'M' : '') : '随 5G 基站信号波动动态伸缩热点总带宽上限',
     body, toggle(on, 'data-set="autorate" aria-label="5G 自适应总带宽"' + (on || htbOk() ? '' : ' disabled')));
 }
+function rmacPolicyValue(c) {
+  var p = c && c.rmac_policy;
+  if (!p || c.rmac_policy_available === false || typeof p.auto_inherit !== 'boolean' ||
+      !Number.isInteger(p.auto_inherit_score) || p.auto_inherit_score < 65 || p.auto_inherit_score > 100 ||
+      !Number.isInteger(p.ephemeral_gc_minutes) || p.ephemeral_gc_minutes < 5 || p.ephemeral_gc_minutes > 1440) return null;
+  return p;
+}
+function isolationConfig(c) {
+  if (!c || c.client_isolation_available === false || c.client_isolation_status === 'unavailable') return null;
+  var saved = c.client_isolation_enabled, mirror = c.rmac_policy && c.rmac_policy.client_isolation;
+  if (typeof saved === 'boolean' && typeof mirror === 'boolean' && saved !== mirror) return null;
+  if (typeof saved === 'boolean') return saved;
+  return c.client_isolation_available == null && typeof mirror === 'boolean' ? mirror : null;
+}
+function isolationRow(c, editable) {
+  var state = isolationConfig(c), label = '热点客户端互访隔离';
+  if (state === null) return sBtn(['orange', 'isolate'], label, '隔离配置不可读或不一致', 'cfg-retry', '重读');
+  var note = { verified: '上次规则已核验', pending: '防火墙待同步', partial: '防火墙仅部分生效',
+    failed: '防火墙同步失败' }[c.client_isolation_status] || '防火墙未核验';
+  var desc = '热点内设备之间的转发规则 · ' + note;
+  if (!editable) desc += '。请先恢复随机 MAC 策略';
+  return sItem(['indigo', 'isolate'], label, desc, editable ?
+    toggle(state, 'data-set="client-iso" aria-label="热点客户端互访隔离"') :
+    val(state ? '配置开启' : '配置关闭', 'warn'));
+}
 function rmacPolicyHtml(c) {
-  var rp = (c && c.rmac_policy) || {};
-  var body = '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t">高置信度老设备自动无感继承</div><div class="s">同一台手机换了随机 MAC 后，指纹匹配得分达标时自动迁移原有限速、配额与设备名；全新陌生设备正常放行，绝不默认限速或断网折腾</div></span>' +
-      toggle(rp.auto_inherit !== false, 'id="rmac-auto" data-local="rmac-auto" aria-label="随机MAC自动无感继承"') + '</div>' +
-    '<div class="grid2"><label class="field">无感继承置信阈值' + inp('rmac-score', num(rp.auto_inherit_score, 85), '分', 'type="number" min="65" max="100"') + '</label>' +
-    '<label class="field">短命随机 MAC 离线回收' + inp('rmac-gc', num(rp.ephemeral_gc_minutes, 30), '分钟', 'type="number" min="5" max="1440"') + '</label></div>' +
-    '<div class="note">离线超过回收时间且无手动规则的短命随机 MAC 会自动清理陈旧邻居表槽位，防止 <span class="mono">mark_id</span> 池耗尽。</div>' +
+  var rp = rmacPolicyValue(c), title = '随机 MAC 无感继承与槽位回收';
+  var iso = isolationRow(c, !!rp);
+  if (!rp) return sBtn(['orange', 'rmac'], title, '随机 MAC 策略不可读，请核对配置', 'cfg-retry', '重读') + iso;
+  var draft = S.rmacAutoDraft;
+  var body = '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t">高置信度老设备自动无感继承</div>' +
+    '<div class="s">随机 MAC 变化时，匹配分数达标且通过设备归属和冲突检查后，尝试迁移原有规则。请在设备列表核对结果。</div></span>' +
+    toggle(draft ? draft.value : rp.auto_inherit, 'id="rmac-auto" data-local="rmac-auto" data-rmac-base="' + rp.auto_inherit + '" aria-label="随机 MAC 自动无感继承"') + '</div>' +
+    '<div class="grid2"><label class="field">无感继承置信阈值' + inp('rmac-score', rp.auto_inherit_score, '分', 'type="number" min="65" max="100" step="1"') + '</label>' +
+    '<label class="field">短期随机 MAC 离线回收' + inp('rmac-gc', rp.ephemeral_gc_minutes, '分钟', 'type="number" min="5" max="1440" step="1"') + '</label></div>' +
+    '<div class="note">离线达到回收时间后，后台会尝试清理无手动规则的短期随机 MAC。此处的开关和数值需保存后才会提交。</div>' +
     '<button class="btn pri press" data-act="rmac-save">保存随机 MAC 策略</button>';
-  var isoRow = sItem(['indigo', 'isolate'], '热点客户端互访隔离 (AP Isolation)', '在转发层阻断热点内客户端之间的互相扫描与私自投屏，不影响各自正常上网', toggle(rp.client_isolation === true || c.client_isolation_enabled === true, 'data-set="client-iso" aria-label="热点客户端互访隔离"'));
-  return sFold('rmacpol', ['green', 'rmac'], '随机 MAC 无感继承与槽位回收', (rp.auto_inherit !== false ? '≥' + num(rp.auto_inherit_score, 85) + '分无感继承 · 新设备零阻断放行' : '手动合并 · 新设备零阻断放行'), body, val(rp.auto_inherit !== false ? '无感继承' : '手动', rp.auto_inherit !== false ? 'ok' : '')) + isoRow;
+  var summary = rp.auto_inherit ? '已设自动继承 · 匹配阈值 ' + rp.auto_inherit_score + ' 分' : '已设手动合并';
+  return sFold('rmacpol', ['green', 'rmac'], title, summary, body, val(rp.auto_inherit ? '自动' : '手动')) + iso;
+}
+// 继承策略与隔离开关共享持久化，互斥直到读回。只提交发生变化的值。
+var rmacSaving = false;
+function saveRMACChange(el, isolate) {
+  var iso = typeof isolate === 'boolean', rp = rmacPolicyValue(S.cfg);
+  var before = isolationConfig(S.cfg);
+  if (iso) el.setAttribute('aria-checked', before === null ? 'mixed' : String(before));
+  if (rmacSaving || api.syncBusy || api.repairBusy || api.writeInFlight || api.queuedActions) {
+    toast('其他设置正在执行，本次未提交', 'warn'); return Promise.resolve(false);
+  }
+  if (S.cfgError || !rp || iso && before === null) { toast('配置不可读，请重新核对', 'warn'); return Promise.resolve(false); }
+  var auto = $('#rmac-auto'), score = $('#rmac-score'), minutes = $('#rmac-gc');
+  var draft = S.rmacAutoDraft, values = {}, baseline = {};
+  var scoreDraft = score && score.value, timeDraft = minutes && minutes.value;
+  if (iso) values.enabled = isolate;
+  else {
+    var n = fieldNumber(score), m = fieldNumber(minutes);
+    if (!auto || !Number.isInteger(n) || n < 65 || n > 100 || !Number.isInteger(m) || m < 5 || m > 1440) {
+      toast('匹配阈值应为 65–100，回收时间为 5–1440 分钟，均填整数', 'warn'); return Promise.resolve(false);
+    }
+    baseline = { auto_inherit: draft ? draft.base : rp.auto_inherit,
+      auto_inherit_score: Number(score.defaultValue), ephemeral_gc_minutes: Number(minutes.defaultValue) };
+    if (draft && draft.value !== draft.base) values.auto_inherit = draft.value;
+    if (n !== baseline.auto_inherit_score) values.auto_inherit_score = n;
+    if (m !== baseline.ephemeral_gc_minutes) values.ephemeral_gc_minutes = m;
+  }
+  var keys = Object.keys(values), gen = api.writeGen, posted = false, result, failure;
+  if (!keys.length) { toast('没有需要保存的修改', 'warn'); return Promise.resolve(false); }
+  var sync = function (current, accepted) {
+    if (iso || !current) return;
+    if ('auto_inherit_score' in values) syncNumberDraft(score, scoreDraft, current.auto_inherit_score, accepted);
+    if ('ephemeral_gc_minutes' in values) syncNumberDraft(minutes, timeDraft, current.ephemeral_gc_minutes, accepted);
+    if (auto && auto.isConnected) {
+      var latest = auto.getAttribute('aria-checked') === 'true';
+      if (draft || draft !== S.rmacAutoDraft) S.rmacAutoDraft = latest !== current.auto_inherit ? { value: latest, base: current.auto_inherit } : null;
+    }
+  };
+  rmacSaving = true;
+  var task = loadConfig().then(function (snap) {
+    var live = rmacPolicyValue(snap);
+    if (!live || gen !== api.writeGen || api.writeInFlight || S.page !== 'settings' || !backgroundReadsAllowed() ||
+        !el.isConnected || !iso && (score.value !== scoreDraft || minutes.value !== timeDraft || draft !== S.rmacAutoDraft)) {
+      toast('页面、输入或配置状态已变化，本次未提交', 'warn'); return false;
+    }
+    if (iso ? isolationConfig(snap) !== before : keys.some(function (k) { return live[k] !== baseline[k]; })) {
+      sync(live, false);
+      toast('配置已变化，已重读，本次未覆盖', 'warn'); return false;
+    }
+    posted = true;
+    return api.action(iso ? 'client_isolation_set' : 'rmac_policy_set', values)
+      .then(function (r) { result = r; }, function (e) { failure = e; })
+      .then(function () { return readAfterSettingChange(loadConfig); }).then(function (c) {
+        if (!c) { S.cfgError = '其他配置正在修改，请重新读取'; toast('提交后读回未确认，请重新读取配置', 'warn'); return false; }
+        var current = rmacPolicyValue(c);
+        if (iso) {
+          var checked = isolationConfig(c);
+          var f = filterFeedback('客户端隔离', result, failure, checked === null ? null : checked === isolate);
+          if (f.tone === 'ok' && (!current || c.client_isolation_status !== 'verified')) {
+            f.text = '客户端隔离已保存，当前规则待重新核验'; f.tone = 'warn';
+          }
+          toast(f.text, f.tone);
+          return f.tone === 'ok';
+        }
+        var same = current && keys.every(function (k) { return current[k] === values[k]; });
+        sync(current, same);
+        var ack = result || failure && failure.body || {}, steps = ack.steps || {};
+        if (failure) {
+          if (steps.config === 'failed') toast('随机 MAC 策略未保存 · ' + errText(failure), 'err');
+          else toast('随机 MAC 策略回执未确认，已重读配置 · ' + errText(failure), 'warn');
+        } else if (!same) toast('随机 MAC 策略回读不一致，请核对当前值', 'warn');
+        else if (ack.status === 'verified' && steps.config === 'verified') toast('随机 MAC 策略配置已核验，迁移结果请查看设备列表', 'ok');
+        else toast('随机 MAC 策略已读回，保存回执未核验', 'warn');
+        return Promise.all([loadMacMerge(), loadDevices().catch(function () { return null; })]).then(function () { return !!same; });
+      });
+  }).catch(function (e) {
+    toast((posted ? '提交后状态未确认，请重读配置' : '配置读取失败，未提交') + ' · ' + errText(e), 'warn');
+    return false;
+  });
+  return busyWhile(el, task).then(function (ok) {
+    rmacSaving = false;
+    if (S.page === 'settings') renderSettings(false);
+    return ok;
+  });
 }
 var SET_VAULT = { lastSha: '', lastCount: 0, lastRestored: 0 };
 function setDualFlowStats(lv, rs) {
@@ -897,7 +1009,7 @@ function renderSettings(anim1) {
       '<span class="badge ' + (guardView.warning ? 'b-warn' : gm === 'off' || S.hotspot.active === false ? 'b-gray' : 'b-acc') + '">' + ({ auto: '自动模式', on: '始终模式', off: '配置为关闭' }[gm] || '模式未确认') + '</span>',
       gMap['硬件加速兜底'] || ''),
     scard('scard-devm', ['green', 'merge'], '随机 MAC 继承、隔离与合并',
-      '高置信无感继承（新设备不默认限速）· 客户端隔离 · VPN 排除（' + fx.length + ' 个）',
+      '随机 MAC 策略 · 客户端隔离 · VPN 排除（' + fx.length + ' 个）',
       mmCnt ? '<span class="badge b-warn">' + mmCnt + ' 条建议</span>' : '<span class="badge b-gray">正常</span>',
       (gMap['设备'] || '') + (gMap['飞轮排除名单'] || ''))
   ];
@@ -1638,8 +1750,7 @@ function saveSetting(el, action, params, label) {
       if (alerts) {
         observed = params.section === 'master' ? c.enabled : c[params.section].enabled;
         sameValues = alertValuesConfirmed(c, params);
-      } else if (action === 'client_isolation_set') observed = c.rmac_policy ? c.rmac_policy.client_isolation : c.client_isolation_enabled;
-      else observed = c[{
+      } else observed = c[{
         hotspot_save: 'hotspot_autostart', remote_enabled_set: 'remote_enabled',
         discover_cert_probe_set: 'discover_cert_probe', quic_block_set: 'quic_block'
       }[action]];
@@ -1680,7 +1791,7 @@ function setToggleCfg(kind, el) {
     case 'aq': return saveAlertSetting(el, kind, on);
     case 'aa': return saveAlertSetting(el, kind, on);
     case 'autorate': applyBandwidth(el, true, on); return;
-    case 'client-iso': return saveSetting(el, 'client_isolation_set', { enabled: String(on) }, '客户端隔离');
+    case 'client-iso': return saveRMACChange(el, on);
     case 'gs':
       if (on) { var gw = el.closest('[data-foldkey]'); if (gw && !gw.classList.contains('open')) foldToggle(gw, 'gs'); el.setAttribute('aria-checked', 'false'); toast('填好上限后点「应用」启用'); return; }
       applyBandwidth(el, false, false); return;
