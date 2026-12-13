@@ -210,7 +210,7 @@ func hnc08Install(t *testing.T, k *hnc08Kernel) {
 	nlOpenRuleSocketFn = func() (int, error) { return -1, nil }
 	nlSendSingleRtnlAckFn = func(_ int, _ []byte, _ uint32) error { return nil }
 	applyNativeIngressPoliceFn = func(string, string, int, string, string, uint64, uint32, uint32) error { return nil }
-	clearNativeIngressPoliceFn = func(string, int) error { return nil }
+	clearNativeIngressPoliceFn = func(string, string, int) error { return nil }
 }
 
 func hnc08Online(t *testing.T, dir string) {
@@ -444,7 +444,7 @@ func TestHNC08PoliceClearRealFailureVsAbsent(t *testing.T) {
 	minor := hnc08Minor(t, mid)
 	k.put(hnc08Down, minor, hnc08Bps(t, "10"))
 
-	clearNativeIngressPoliceFn = func(string, int) error {
+	clearNativeIngressPoliceFn = func(string, string, int) error {
 		return errors.New("tc filter del ip prio 6005: permission denied")
 	}
 	res := tryNativeRuleClearEx(dir, hnc08MAC)
@@ -458,7 +458,7 @@ func TestHNC08PoliceClearRealFailureVsAbsent(t *testing.T) {
 		t.Fatalf("配置必须回滚到 10/2, got %s/%s", dn, up)
 	}
 
-	clearNativeIngressPoliceFn = func(string, int) error { return nil }
+	clearNativeIngressPoliceFn = func(string, string, int) error { return nil }
 	res2 := tryNativeRuleClearEx(dir, hnc08MAC)
 	if !res2.OK {
 		t.Fatalf("没有可清的 police 过滤器时不应算失败: %+v", res2)

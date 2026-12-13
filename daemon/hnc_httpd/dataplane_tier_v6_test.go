@@ -596,11 +596,12 @@ func TestIngressPolicePrioUnificationIPv6FallbackAndStatsPos3(t *testing.T) {
 		nativeIptCmdRunner = origIptRunner
 	})
 
+	readbackTC := installCompatPoliceFixture(t, true)
 	nativeResolveSystemBinFn = func(_ string) string { return "/system/bin/tc" }
 	var tcCmds []string
 	nativeTCExecFn = func(_ string, args ...string) error {
 		tcCmds = append(tcCmds, strings.Join(args, " "))
-		return nil
+		return readbackTC("", args...)
 	}
 	nativeTCQdiscShowFn = func(_, _ string) string { return "qdisc ingress ffff: parent ffff:fff1" }
 
