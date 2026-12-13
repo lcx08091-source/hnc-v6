@@ -2388,6 +2388,70 @@ cases['alert-readback-precision'] = function () {
   }
 };
 
+cases['module-update-version-source'] = async function () {
+  const elements={}, calls=[], storage={};
+  let close;
+  function el(id) {
+    return elements[id] || (elements[id]={setAttribute(k,v){this[k]=v;},appendChild(n){this.button=n;}});
+  }
+  const page=loadSafe([js('settings_panel'),js('core')],['showModuleUpdate','cleanVer','moduleUpdateBuild','moduleUpdateCaption'],{
+    HNC_UI_VER:'v6.2.0-rc.1', S:{live:{}}, managerChannelWrite:null, $:el, esc:s=>s, localControlAvailable:()=>false,
+    sheet:(html,opt)=>{close=opt.onClose;el('#upd-source').textContent=html;},
+    LS:{get:(k,d)=>storage[k]||d,set:(k,v)=>{storage[k]=v;}},
+    api:{get:(path,q)=>new Promise(resolve=>calls.push({path,channel:q.channel,resolve}))},
+    document:{createElement:()=>({})},errText:e=>e.message
+  });
+  const title=()=>el('#upd-source').textContent;
+  const result=()=>el('#upd-result').textContent;
+  const choose=k=>el('#upd-'+k).onclick();
+  const check=()=>{el('#upd-result').button=null;el('#upd-check').onclick();return calls[calls.length-1];};
+  const answer=async(req,response)=>{req.resolve(response);await new Promise(resolve=>setImmediate(resolve));};
+  const stable={channel:'stable',version:'v6.1.1',version_code:6010001,current:'v6.2.0-rc.1',current_code:6019301};
+  const dev={channel:'dev',version:'v6.2.0-rc.1',version_code:6019301,current:'v6.1.1',current_code:6010001,preview:true};
+  page.showModuleUpdate();
+  assert(!calls.length && /页面版本/.test(title()) && /待确认/.test(title()),'缺失后端版本时只标页面，不自动请求');
+  choose('dev');
+  const late=check();
+  choose('stable');
+  const now=check();
+  assert(late.channel==='dev'&&now.channel==='stable'&&now.path==='/api/module_update','仅请求所选通道');
+  await answer(now,stable);
+  assert(/当前版本 v6\.2\.0-rc\.1/.test(title())&&/当前版本较新/.test(result())&&!el('#upd-result').button,'当前 RC 检查稳定版不应引导降级');
+  const latest=[title(),result()];
+  await answer(late,dev);
+  assert(title()===latest[0]&&result()===latest[1],'晚到的 Dev 回复不得更改稳定版标题或结果');
+  choose('dev');
+  await answer(check(),dev);
+  assert(/当前版本 v6\.1\.1/.test(title())&&/发现新版本.*预发布/.test(result()),'核对当前后端与通道预发布版');
+  await answer(check(),{...dev,current:undefined,preview:undefined});
+  assert(/页面版本/.test(title())&&/发现新版本.*预发布/.test(result()),'旧接口只返回版本码时保留比较并按标签识别预发布');
+  await answer(check(),{...dev,current_code:0});
+  assert(/待确认/.test(title())&&/^通道版本/.test(result()),'只有当前版本文本不能比较');
+  await answer(check(),{...dev,current:undefined,current_version:'v6.1.1',preview:undefined,prerelease:true});
+  assert(/当前版本 v6\.1\.1/.test(title())&&/预发布/.test(result()),'兼容旧接口来源字段');
+  const repo='https://github.com/lcx08091-source/hnc-v6/releases/';
+  await answer(check(),{...dev,download_url:repo+'download/v6.1.1/HNC-v6_1_1-arm64.zip'});
+  assert(!el('#upd-result').button,'其他版本的安装包链接不得展示');
+  for(const abi of ['arm64','armv7']){
+    await answer(check(),{...dev,download_url:repo+'download/v6.2.0-rc.1/HNC-v6_2_0-rc_1-'+abi+'.zip'});
+    assert(/安装包/.test(el('#upd-result').button.textContent),'已确认版本的两个 ABI 链接均可复制');
+  }
+  await answer(check(),{...dev,release_url:repo+'tag/v6.2.0-rc.1'});
+  assert(/发布页/.test(el('#upd-result').button.textContent),'无匹配安装包时保留该版本的发布页');
+  await answer(check(),{...dev,preview:false});
+  assert(!/发现新版本|已是最新/.test(result()),'标签与预发布标记冲突时不声称发现可用版本');
+  await answer(check(),{...dev,version_code:6019101});
+  assert(!/发现新版本|已是最新/.test(result()),'版本码与标签矛盾不应提示升级');
+  choose('stable');
+  await answer(check(),{...dev,channel:'stable'});
+  assert(!/发现新版本|已是最新/.test(result()),'稳定通道不能显示候选版更新');
+  const closed=check();
+  close(); page.showModuleUpdate();
+  const reopened=title();
+  await answer(closed,stable);
+  assert(title()===reopened&&el('#upd-stable')['aria-pressed']==='true','保留检查偏好，已关弹层不能影响新页面');
+};
+
 cases['stale-cleanup-setting'] = async function () {
   const writes=[], input={value:'',isConnected:true,hasAttribute:()=>false};
   const S={page:'settings',cfg:{stale_rule_ttl_days:30}};
