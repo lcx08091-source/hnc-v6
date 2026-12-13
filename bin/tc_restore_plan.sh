@@ -2,33 +2,78 @@
 # 校验同一批只读快照，再一次提取顶层白名单字段。
 # tc_restore_plan.sh IFACE [MID] 输出 TC 重放计划或指定槽的唯一 MAC。
 # tc_restore_plan.sh IFACE --firewall [SNAPSHOT_DIR] 仅列出需持有的 MARK 与黑名单。
+# tc_restore_plan.sh IFACE --clients [SNAPSHOT_DIR] 输出规则与当前设备并集
+# client mac ipv4|- online mid down enabled delay_or_sqm app_qos present
+# present=1 且 online=0 是明确拒绝，present=0 时仍可查实时 IPv6 邻居。
+# --clients 缺失或过期返回 3，非法表返回 1。不在失败时产生部分计划。
 # 禁止把历史规则的 ip 用作设备的现地址。没有唯一实时地址时仅使用 MAC。
 set -eu
 umask 077
 base=${HNC_DIR:-/data/local/hnc}
+export LC_ALL=C
 data="$base/data"
-if [ "${2:-}" = --firewall ]; then data=${3:-$data}; fi
+flat="$base/run/devices.flat"
+lookup=${2:-}
+[ "$#" -gt 0 ] && [ "$#" -le 3 ] && [ -n "$1" ] || exit 1
+[ ! -L "$base" ] && [ -d "$base/run" ] && [ ! -L "$base/run" ] || exit 1
+if [ "$#" -gt 2 ]; then
+    case "$lookup" in --firewall|--clients) ;; *) exit 1 ;; esac
+    case "$3" in
+        "$base"/run/.iptables.[a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9]) ;;
+        *) exit 1 ;;
+    esac
+    data=$3
+    flat="$data/devices.flat"
+fi
+[ -d "$data" ] && [ ! -L "$data" ] || exit 1
 tmp=$(mktemp -d "$base/run/.tc-plan.XXXXXX")
 cleanup() {
-    rm -f "$tmp/rules" "$tmp/live" "$tmp/apps"
+    rm -f "$tmp/rules" "$tmp/live" "$tmp/apps" "$tmp/flat"
     rmdir "$tmp"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-cat "$data/rules.json" > "$tmp/rules"
-if [ -z "${2:-}" ] && [ -f "$base/data/devices.json" ]; then
-    cat "$base/data/devices.json" > "$tmp/live"
+# 先拒绝链接和非普通文件，拷贝有上限，并发替换或写入留下的半份数据不能参与计划。
+missing() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+snapshot() {
+    [ ! -L "$1" ] && [ -f "$1" ] || exit 1
+    ident=$(stat -c '%d:%i:%s:%Y' "$1") || exit 1
+    stamp=${ident##*:}
+    size=${ident%:*}
+    size=${size##*:}
+    [ "$size" -ge 0 ] && [ "$size" -le "$3" ] || exit 1
+    head -c "$(($3+1))" "$1" > "$2" || exit 1
+    [ ! -L "$1" ] && [ -f "$1" ] && [ "$ident" = "$(stat -c '%d:%i:%s:%Y' "$1")" ] &&
+        [ "$size" = "$(stat -c %s "$2")" ] || exit 1
+}
+now=$(date +%s)
+if [ "$lookup" = --clients ] && missing "$data/rules.json"; then
+    printf '{}\n' > "$tmp/rules"
 else
-    printf '{}\n' > "$tmp/live"
+    snapshot "$data/rules.json" "$tmp/rules" 4194304
 fi
-if [ -f "$data/app_limits.flat" ]; then
-    cat "$data/app_limits.flat" > "$tmp/apps"
-else
-    : > "$tmp/apps"
+printf '{}\n' > "$tmp/live"
+: > "$tmp/flat"
+: > "$tmp/apps"
+if [ -z "$lookup" ] || [ "$lookup" = --clients ]; then
+    stamp=0
+    if ! missing "$data/devices.json"; then
+        snapshot "$data/devices.json" "$tmp/live" 4194304
+    elif ! missing "$flat"; then
+        snapshot "$flat" "$tmp/flat" 4194304
+    fi
+    if [ "$stamp" -lt "$((now-90))" ] || [ "$stamp" -gt "$((now+5))" ]; then
+        [ "$lookup" != --clients ] || exit 3
+        printf '{}\n' > "$tmp/live"
+        : > "$tmp/flat"
+    fi
+fi
+if [ "$lookup" != --clients ] && ! missing "$data/app_limits.flat"; then
+    snapshot "$data/app_limits.flat" "$tmp/apps" 1048576
 fi
 sh "$base/bin/json_guard.sh" "$tmp/rules" >/dev/null
 sh "$base/bin/json_guard.sh" "$tmp/live" >/dev/null
-LC_ALL=C awk -v now="$(date +%s)" -v iface="$1" -v lookup="${2:-}" '
+awk -v now="$now" -v iface="$1" -v lookup="$lookup" '
 function skip() { while (substr(doc,pos,1) ~ /[ \t\r\n]/) pos++ }
 function ch() { return substr(doc,pos,1) }
 function bad() { exit 1 }
@@ -70,7 +115,7 @@ function macok(m,    i,b) {
 function ipok(ip,    b,i) {
     if (split(ip,b,"[.]")!=4) return 0
     for (i=1;i<=4;i++) if (b[i]!~/^(0|[1-9][0-9]?[0-9]?)$/ || b[i]+0>255) return 0
-    return b[1]>0 && b[1]<224 && b[1]!=127
+    return b[1]>0 && b[1]<224 && b[1]!=127 && !(b[1]==169 && b[2]==254)
 }
 function blacklist(    m) {
     if (ch()!="[") bad()
@@ -102,7 +147,7 @@ function object(kind,m,    k,n,v,key) {
         } else {
             v=value()
             if (kind=="rule" && k~/^(mark_id|limit_enabled|limit_pending_sync|limit_target_up_mbps|down_mbps|up_mbps|delay_enabled|delay_ms|jitter_ms|loss_pct|sqm_enabled|app_qos)$/) rule[m,k]=v
-            if (kind=="client" && k~/^(ip|iface|online|last_seen)$/) live[m,k]=v
+            if (kind=="client" && k~/^(mac|ip|iface|online|last_seen)$/) live[m,k]=v
         }
         skip()
         if (ch()==",") { pos++; skip() }
@@ -128,6 +173,30 @@ function number(m,k,maxv,rate,integer,    n) {
         (integer && n!~/^[0-9]+$/) || (rate && n+0>0 && n+0<0.001)) invalid=k
     if (integer) return n+0
     return (n+0==0 ? 0 : n)
+}
+# 仅识别可路由 IPv6 形式，地址本身仍由实时邻居表取得。
+function ip6ok(ip,    n,i,b) {
+    ip=tolower(ip)
+    if (ip!~/^[0-9a-f:]+$/ || ip~/^(ff|fe[89ab])/ || ip~/^::(1|ffff:.*)?$/ ||
+        ip~/:::/ || ip~/::.*::/ || ip~/^:[^:]/ || ip~/[^:]:$/) return 0
+    n=split(ip,b,":")
+    for (i=1;i<=n;i++) if (length(b[i])>4) return 0
+    if (ip~/::/) return n-(substr(ip,1,1)==":")-(substr(ip,length(ip),1)==":") <= 8
+    return n==8
+}
+function client(m,    mid,d,enabled,conflict,app,ip,online) {
+    invalid=""
+    mid=rule[m,"mark_id"]
+    if (mid!="" && mid!="0" && (mid!~/^[1-9][0-9]?$/ || owners[mid]!=1)) bad()
+    enabled=flag(m,"limit_enabled",1)
+    d=enabled ? number(m,"down_mbps",10485.76,1,0) : 0
+    if (!((m,"limit_enabled") in rule)) enabled=(d+0>0)
+    conflict=flag(m,"sqm_enabled",0)
+    if (flag(m,"delay_enabled",1) && (number(m,"delay_ms",10000,0,1)+number(m,"jitter_ms",5000,0,1)+number(m,"loss_pct",100,0,0))>0) conflict=1
+    app=flag(m,"app_qos",0)
+    if (invalid!="") bad()
+    ip=address[m]; online=(active[m] && (ip=="" || refs[ip]==1))
+    result[m]="client " m " " ((online && ip!="") ? ip : "-") " " (online+0) " " (mid+0) " " d " " enabled " " conflict " " app " " ((m in clients)+0)
 }
 function device(m,    mid,d,u,rtt,jitter,loss,ip,pending,target,sqm,app) {
     invalid=""
@@ -168,6 +237,12 @@ function device(m,    mid,d,u,rtt,jitter,loss,ip,pending,target,sqm,app) {
 }
 FILENAME==ARGV[1] { config=config $0 "\n"; next }
 FILENAME==ARGV[2] { current=current $0 "\n"; next }
+FILENAME==ARGV[4] && NF && $1!~/^#/ {
+    m=tolower($1)
+    if ((NF!=2 && NF!=3) || !macok(m) || !ipok($2) || (m in clients)) flat_error=1
+    clients[m]=1; live[m,"ip"]=$2; live[m,"iface"]=$3
+    next
+}
 FILENAME==ARGV[3] && NF && $1!~/^#/ {
     if (macok(tolower($1)) && NF==3 && $3~/^[0-9]+([.][0-9]+)?$/ && $3+0>0 && $3+0<=10000)
         apps[tolower($1)]=1
@@ -189,21 +264,31 @@ END {
         }
         exit 0
     }
-    if (lookup!="") {
+    if (lookup!="" && lookup!="--clients") {
         if (owners[lookup]!=1) bad()
         print byid[lookup]
         exit 0
     }
+    if (flat_error) bad()
     parse(current,"live")
     for (m in clients) {
+        if (live[m,"iface"]!="" && live[m,"iface"]!=iface) continue
+        if (live[m,"mac"]!="" && tolower(live[m,"mac"])!=m) continue
         ip=live[m,"ip"]
         if (((m,"online") in live) && live[m,"online"]!~/^(true|1)$/) continue
         if ((m,"last_seen") in live) {
             ts=live[m,"last_seen"]
             if (ts!~/^[0-9]+$/ || ts+0<now-90 || ts+0>now+5) continue
         }
-        if (ipok(ip)) { refs[ip]++; address[m]=ip }
+        if (ipok(ip)) { refs[ip]++; address[m]=ip; active[m]=1 }
+        else if ((m,"online") in live && (ip=="" || ip=="-" || ip6ok(ip))) active[m]=1
+    }
+    if (lookup=="--clients") {
+        for (i=1;i<=count;i++) client(order[i])
+        for (m in clients) if (!(m in result)) client(m)
+        for (m in result) print result[m]
+        exit 0
     }
     for (m in denied) print "blacklist",m
     for (i=1;i<=count;i++) device(order[i])
-}' "$tmp/rules" "$tmp/live" "$tmp/apps"
+}' "$tmp/rules" "$tmp/live" "$tmp/apps" "$tmp/flat"
