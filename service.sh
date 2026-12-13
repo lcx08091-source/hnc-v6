@@ -131,17 +131,15 @@ if { [ -z "$HNC_TEST_MODE" ] && [ "$RUN" = "/data/local/hnc/run" ]; } || [ "${HN
             fi
             unset _early_proot _ed _ep _ekw
         fi
-        if [ "$_live_daemon" -eq 0 ]; then
+        # 同代普通目录可能已有写者和归属记录。禁止重试挂载时遮住它们。
+        if [ "$_live_daemon" -eq 0 ] && [ ! -f "$RUN/tmpfs_unavailable" ]; then
             if [ "${HNC_TEST_TMPFS_FALLBACK:-0}" != "1" ]; then
                 mount -t tmpfs -o size=32M,mode=0700,nosuid,nodev tmpfs "$RUN" 2>/dev/null || true
             fi
             if grep -q " $RUN tmpfs " /proc/mounts 2>/dev/null; then
                 rm -f "$RUN/tmpfs_unavailable" 2>/dev/null || true
             else
-                # tmpfs 挂载失败退回普通目录: 清空跨重启残留的运行态与锁目录并记标记
-                # 冷启动残留已在 post-fs-data 清除，热恢复不得丢失尚未还原的硬件状态。
-                rm -rf "$RUN/app_limits.devs" \
-                       "$RUN/clsact.state" "$RUN"/*.lock "$RUN/daemon.spawn" 2>/dev/null || true
+                # 回落普通目录只登记诊断。锁、归属和硬件恢复凭据由创建者管理。
                 printf 'tmpfs mount failed at %s\n' "$(date +%s 2>/dev/null || echo 0)" > "$RUN/tmpfs_unavailable" 2>/dev/null \
                     || : > "$RUN/tmpfs_unavailable" 2>/dev/null || true
                 chmod 644 "$RUN/tmpfs_unavailable" 2>/dev/null || true

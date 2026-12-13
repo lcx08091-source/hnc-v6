@@ -39,6 +39,25 @@ mkdir -p "$HNC_DIR/run"
 chmod 700 "$HNC_DIR" "$HNC_DIR/data" "$HNC_DIR/logs" "$HNC_DIR/run" 2>/dev/null
 
 # rc3.1.30 Bug A 修复 · 清内核重启跨不过去的运行时状态
+# 仅按已识别的内核代次清除目录锁。在 service 热重入、重启升级或厂商重放
+# post-fs-data 时，不能 unlink 持有中的 httpd.lock / .json_fd 等 flock 文件。
+_hnc_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+case "$_hnc_boot" in ''|*[!a-fA-F0-9-]*) _hnc_boot="" ;; esac
+[ "${#_hnc_boot}" = 36 ] || _hnc_boot=""
+_hnc_prev=$(cat "$HNC_DIR/data/hnc.boot_id" 2>/dev/null)
+_hnc_hot=0
+if [ -n "$_hnc_boot" ] && [ "$_hnc_boot" = "$_hnc_prev" ]; then
+    _hnc_hot=1
+elif [ -z "$_hnc_boot" ] || [ -z "$_hnc_prev" ]; then
+    # 旧版本没有代次文件。若可能有服务在运行，优先保留其锁、归属与恢复信息。
+    for _hnc_pf in "$HNC_DIR/run"/httpd.pid "$HNC_DIR/run"/hotspotd.pid "$HNC_DIR/run"/watchdog.pid "$HNC_DIR/run"/dpid.pid; do
+        [ -f "$_hnc_pf" ] || continue
+        _hnc_p=$(cat "$_hnc_pf" 2>/dev/null)
+        case "$_hnc_p" in ''|0*|1|*[!0-9]*) continue ;; esac
+        if kill -0 "$_hnc_p" 2>/dev/null; then _hnc_hot=1; break; fi
+    done
+fi
+if [ "$_hnc_hot" = 0 ]; then
 # 旧 $RUN/hnc_state 是 watchdog 持久化的 "PENDING" / "ACTIVE:<iface>" 状态.
 # 内核重启后 iptables/tc/ifb 全空,但这个文件还是 ACTIVE:wlan2 (磁盘持久),
 # 导致 watchdog 启动时跳过 do_full_init 永远不恢复规则 (Ling 真机实证:
@@ -46,6 +65,7 @@ chmod 700 "$HNC_DIR" "$HNC_DIR/data" "$HNC_DIR/logs" "$HNC_DIR/run" 2>/dev/null
 # 清掉 → watchdog 进 PENDING → 配合 rc3.1.30 watchdog.sh 的"首轮立刻 probe"
 # 改动, ~100ms 内跑完 iptables init + tc init + tc restore.
 rm -f "$HNC_DIR/run/hnc_state" 2>/dev/null
+if [ -n "$_hnc_boot" ]; then
 rm -rf "$HNC_DIR/run/hnc_json.lock" "$HNC_DIR/run/json.lock" 2>/dev/null
 # v5.12: 同理清掉其它"只对本次开机有效"的运行期状态(内核 tc/iptables 已全空):
 #   - run/lock(gate / per-MAC 锁)、tc_action.lock: 上次关机时若正持锁,目录连同
@@ -58,12 +78,20 @@ rm -rf "$HNC_DIR/run/hnc_json.lock" "$HNC_DIR/run/json.lock" 2>/dev/null
 #   - v6/(v6_sync 快照)、iface.cache: 上次会话的地址/接口,开机后必须重新探测。
 # 冷启动清理上次启停的互斥锁及临时文件，保留 data/hnc.paused。
 rm -rf "$HNC_DIR/data/hnc_control.lock" "$HNC_DIR/data/hnc_control.lock.reclaim" 2>/dev/null
-rm -f "$HNC_DIR/data/hnc_control.lock.action" "$HNC_DIR"/data/hnc.paused.tmp.* "$HNC_DIR"/run/tc_ifb_owned_* "$HNC_DIR"/run/tc_ifb_root_* 2>/dev/null
+rm -f "$HNC_DIR/data/hnc_control.lock.action" "$HNC_DIR"/data/hnc.paused.tmp.* 2>/dev/null
 rm -rf "$HNC_DIR/run/tc_tuning" "$HNC_DIR/run/lock" "$HNC_DIR/run/tc_action.lock" "$HNC_DIR/run/v6" \
        "$HNC_DIR/run/stats_v6.lock" "$HNC_DIR/run/app_limits.lock" \
        "$HNC_DIR/run/app_qos.lock" "$HNC_DIR/run/connblock.lock" \
-       "$HNC_DIR/run/daemon.spawn" "$HNC_DIR"/run/*.lock 2>/dev/null
-rm -rf "$HNC_DIR"/run/tc_action.lock.stale.* "$HNC_DIR"/run/offload_guard.* 2>/dev/null
+       "$HNC_DIR/run/daemon.spawn" "$HNC_DIR/run/v6_sync.lock" "$HNC_DIR/run/self_firewall.lock" \
+       "$HNC_DIR/run/offload_guard.lock" "$HNC_DIR"/run/tc_action.lock.stale.* 2>/dev/null
+fi
+rm -f "$HNC_DIR"/run/offload_guard.* "$HNC_DIR/run/offload_quota.state" "$HNC_DIR/run/offload_quota.state.tmp" \
+      "$HNC_DIR"/run/tc_ingress_* "$HNC_DIR"/run/tc_mirred_* "$HNC_DIR"/run/tc_police_* \
+      "$HNC_DIR"/run/tc_ifb_user_* "$HNC_DIR"/run/tc_ifb_owned_* "$HNC_DIR"/run/tc_ifb_root_* "$HNC_DIR"/run/tc_ifb_up_* \
+      "$HNC_DIR"/run/tc_u32_* "$HNC_DIR"/run/tc_netem_* "$HNC_DIR"/run/tc_delay_[0-9]* \
+      "$HNC_DIR/run/tc_state.json" "$HNC_DIR/run/tc_cleanup_pending" "$HNC_DIR/run/tc_restore_partial" \
+      "$HNC_DIR/run/tc_restore_done" "$HNC_DIR/run/tc_restore_done.working" "$HNC_DIR/run/tc_restore_done.tmp" \
+      "$HNC_DIR/run/cleanup_rules.marker" "$HNC_DIR/run/app_limit.dirty.processing" 2>/dev/null
 rm -f "$HNC_DIR"/run/tc_class_before_* "$HNC_DIR"/run/tc_class_owned_* "$HNC_DIR"/run/tc_root_owned_* "$HNC_DIR"/run/tc_mq_child_* "$HNC_DIR"/run/tc_ifindex_* \
       "$HNC_DIR/run/tc_qos_fallback" "$HNC_DIR/run/iface.cache" \
       "$HNC_DIR/run/tc_restore_pending" "$HNC_DIR/run/stats_v6_map" \
@@ -88,6 +116,14 @@ rm -f "$HNC_DIR/data/m4_owner" "$HNC_DIR/run/m4_owner.current" "$HNC_DIR/run/wd_
       "$HNC_DIR/run/json_legacy_fallback.log" "$HNC_DIR/run/json_legacy_fallback.count" \
       "$HNC_DIR/run/.ahnc_migration_done" "$HNC_DIR/run/dpid_crashflag" "$HNC_DIR/run/dpid.crashflag" \
       "$HNC_DIR/etc/dpi_rules.json" 2>/dev/null
+if [ -n "$_hnc_boot" ]; then
+    _hnc_tmp="$HNC_DIR/data/.hnc.boot.$$"
+    if (set -C; printf '%s\n' "$_hnc_boot" > "$_hnc_tmp") 2>/dev/null && chmod 600 "$_hnc_tmp"; then
+        mv -f "$_hnc_tmp" "$HNC_DIR/data/hnc.boot_id" || rm -f "$_hnc_tmp"
+    fi
+fi
+fi
+unset _hnc_boot _hnc_prev _hnc_hot _hnc_pf _hnc_p _hnc_tmp
 # 运行目录里从没用过的 api/(模块里就没有)和 test/(测试不进安装包): 空的就删
 rmdir "$HNC_DIR/api" "$HNC_DIR/test" 2>/dev/null
 
