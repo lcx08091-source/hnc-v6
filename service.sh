@@ -50,12 +50,20 @@ fi
 
 # v5.29 T3: 升级快照 + 钉住检查
 _RB=0
+if [ ! -f "$MODDIR/bin/hnc_rollback.sh" ] && { [ -e "$HNC_DIR/.rollback-runtime" ] || [ -L "$HNC_DIR/.rollback-runtime" ]; }; then
+    echo "[HNC] rollback: recovery helper missing, defer startup" >> "$LOG"
+    exit 74
+fi
 if [ -f "$MODDIR/bin/hnc_rollback.sh" ]; then
     HNC_RB_LOG="$HNC_DIR/logs/rollback.log" sh "$MODDIR/bin/hnc_rollback.sh" snapshot "$MODDIR" "$HNC_DIR"
     _RB=$?
     if [ "$_RB" = 75 ]; then
         echo "[HNC] rollback: upgrade busy, defer startup before migration" >> "$LOG"
         exit 75
+    fi
+    if [ "$_RB" = 74 ] || [ -e "$HNC_DIR/.rollback-runtime" ] || [ -L "$HNC_DIR/.rollback-runtime" ]; then
+        echo "[HNC] rollback: recovery unresolved, defer startup before migration" >> "$LOG"
+        exit 74
     fi
 fi
 
@@ -1089,6 +1097,16 @@ check_pause
 
     while true; do
         check_pause
+        # 哨兵进程可能仍在运行，而上轮回滚脚本被中断。切换未结束时运行目录下
+        # 的脚本或 watchdog 可能只替换了一部分，只能由模块副本先恢复。
+        if [ -e "$HNC_DIR/.rollback-runtime" ] || [ -L "$HNC_DIR/.rollback-runtime" ]; then
+            HNC_RB_LOG="$HNC_DIR/logs/rollback.log" sh "$MODDIR/bin/hnc_rollback.sh" observe "$HNC_DIR"
+            if [ -e "$HNC_DIR/.rollback-runtime" ] || [ -L "$HNC_DIR/.rollback-runtime" ]; then
+                log "sentinel: rollback unresolved, defer watchdog"
+                sleep 30
+                continue
+            fi
+        fi
         prune_duplicate_watchdogs "sentinel-loop"
         if ! find_live_watchdog_pid >/dev/null 2>&1; then
             check_pause

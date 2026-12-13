@@ -30,13 +30,23 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def interrupt_move(home, env, destination):
-    """Stop the child just before one specific rename, then release its test shim."""
+def interrupt_move(home, env, destination, *args):
+    """Stop this script's private session at a rename or a real helper invocation."""
     shim = home / "shim"
-    shim.mkdir()
-    mv = shim / "mv"
-    mv.write_text("""#!/bin/sh
+    shim.mkdir(exist_ok=True)
+    # 初次替换和恢复中的换名可能在不同的子 shell 中。新会话使每次中断只影响本次调用。
+    for tool in ("mv", "timeout"):
+        stub = shim / tool
+        stub.write_text("""#!/bin/sh
 for last in "$@"; do :; done
+if [ "${0##*/}" = timeout ]; then
+    if [ "$last" = -rollback-config=restore ] && [ "$PAUSE_AT" = after-restore ]; then
+        "$REAL_TIMEOUT" "$@" || exit $?
+        last=after-restore
+    else
+        exec "$REAL_TIMEOUT" "$@"
+    fi
+fi
 if [ "$last" = "$PAUSE_AT" ]; then
     printf '%s' "$PPID" > "$STOP_FILE"
     while [ ! -f "$RELEASE_FILE" ]; do sleep 0.01; done
@@ -44,19 +54,26 @@ if [ "$last" = "$PAUSE_AT" ]; then
 fi
 exec "$REAL_MV" "$@"
 """)
-    mv.chmod(0o755)
+        stub.chmod(0o755)
     stop, release = shim / "stopped", shim / "released"
-    guarded = dict(env, REAL_MV=shutil.which("mv"), PATH=str(shim) + ":" + env["PATH"],
+    for marker in (stop, release):
+        marker.unlink(missing_ok=True)
+    guarded = dict(env, REAL_MV=shutil.which("mv"), REAL_TIMEOUT=shutil.which("timeout"),
+                   PATH=str(shim) + ":" + env["PATH"],
                    STOP_FILE=str(stop), RELEASE_FILE=str(release), PAUSE_AT=str(destination))
-    with subprocess.Popen(["sh", SCRIPT, "observe", home], env=guarded, stdout=subprocess.PIPE) as child:
+    if not args:
+        args = ("observe", home)
+    with subprocess.Popen(["sh", SCRIPT, *args], env=guarded, stdout=subprocess.PIPE,
+                          start_new_session=True) as child:
         end = time.monotonic() + 8
         try:
             while time.monotonic() < end and child.poll() is None:
-                if stop.is_file() and stop.read_text() == str(child.pid):
-                    child.kill()
+                if stop.is_file() and (pid := stop.read_text()).isdigit():
+                    assert os.getsid(int(pid)) == child.pid == os.getpgid(int(pid))
+                    os.killpg(child.pid, 9)
                     break
                 time.sleep(0.01)
-            assert child.wait(timeout=2) == -9, "rollback did not reach the requested rename"
+            assert child.wait(timeout=2) == -9, ("rollback did not reach", destination)
         finally:
             release.touch()
             if child.poll() is None:
@@ -112,9 +129,39 @@ def scenario(binary, mode):
 
         def command(*args):
             result = subprocess.run(["sh", SCRIPT, *args], env=env, timeout=30, capture_output=True)
-            if result.returncode not in (0, 1, 3, 9, 75):
+            if result.returncode not in (0, 1, 3, 9, 74, 75):
                 raise RuntimeError((result, log.read_text()))
             return result.returncode
+
+        def boot_prefix(expected):
+            for name in ("post-fs-data.sh", "service.sh"):
+                body = (ROOT / name).read_text()
+                start = body.index('if [ -e "$HNC_DIR/data/.hnc-restore-v1"')
+                check = body.index('snapshot "$MODDIR" "$HNC_DIR"', start)
+                end = body.index("\nfi\n", check) + 4
+                for later in ('clsact_bpf_enabled', 'self_firewall_sync.sh', 'hnc_runtime_sync.sh" sync'):
+                    if later in body:
+                        assert end < body.index(later), name
+                # Run just the real recovery/upgrade prefix, never Android initialization.
+                prefix = body[start:end] + '\nexit 99\n'
+                boot_env = dict(env, MODDIR=str(mod), HNC_DIR=str(home), LOG=str(log))
+                result = subprocess.run(["sh", "-c", prefix], env=boot_env, timeout=5, capture_output=True)
+                assert result.returncode == expected and not result.stderr, (name, result)
+
+        if mode == "foreign-dirs":
+            for name in (".prev", ".prev.tmp", ".prev.old", ".rollback-runtime"):
+                foreign = home / name
+                foreign.mkdir()
+                sentinel = foreign / ".preserve-me"
+                sentinel.write_text("external")
+                assert command("snapshot", mod, home) == 74, name
+                boot_prefix(74)
+                assert sentinel.read_text() == "external"
+                assert (data / "runtime_version").read_text().strip() == "6010001"
+                sentinel.unlink()
+                foreign.rmdir()
+            print("PASS", mode)
+            return
 
         if mode == "first-install":
             rules.unlink()
@@ -135,19 +182,7 @@ def scenario(binary, mode):
             with (run / "httpd.lock").open("a") as fd:
                 fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
                 assert command("snapshot", mod, home) == 75, log.read_text()
-                for name in ("post-fs-data.sh", "service.sh"):
-                    body = (ROOT / name).read_text()
-                    start = body.index('if [ -e "$HNC_DIR/data/.hnc-restore-v1"')
-                    check = body.index('snapshot "$MODDIR" "$HNC_DIR"', start)
-                    end = body.index("\nfi\n", check) + 4
-                    for later in ('clsact_bpf_enabled', 'self_firewall_sync.sh', 'hnc_runtime_sync.sh" sync'):
-                        if later in body:
-                            assert end < body.index(later), name
-                    # Run just the real recovery/upgrade prefix, never Android initialization.
-                    prefix = body[start:end] + '\nexit 99\n'
-                    boot_env = dict(env, MODDIR=str(mod), HNC_DIR=str(home), LOG=str(log))
-                    result = subprocess.run(["sh", "-c", prefix], env=boot_env, timeout=5, capture_output=True)
-                    assert result.returncode == 75 and not result.stderr, (name, result)
+                boot_prefix(75)
                 assert not (home / ".prev").exists() and not (data / "rollback.pinned").exists()
                 assert (data / "runtime_version").read_text().strip() == "6010001"
         assert command("snapshot", mod, home) == 0
@@ -170,6 +205,29 @@ def scenario(binary, mode):
         before = rules.read_bytes(), state.read_bytes()
         (data / "rollback.failstreak").write_text("5\n")
         finished = False
+        stage = home / ".rollback-runtime"
+        if mode in ("config-cut", "commit-cut", "resume-twice", "resume-guard"):
+            at = stage / "committed" if mode == "commit-cut" else "after-restore"
+            interrupt_move(home, env, at)
+            assert read(rules)["devices"][MAC]["down_mbps"] == 10
+            assert not (data / "rollback.pinned").exists() and not (stage / "committed").exists()
+            if mode == "resume-twice":
+                interrupt_move(home, env, "after-restore", "snapshot", mod, home)
+                interrupt_move(home, env, stage / "committed", "snapshot", mod, home)
+                interrupt_move(home, env, data / "rollback.pinned", "snapshot", mod, home)
+            if mode == "resume-guard":
+                with (run / "httpd.lock").open("a") as fd:
+                    fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
+                    boot_prefix(75)
+                for damaged in (stage / "owner", cfg / "rules.json"):
+                    alive = damaged.read_bytes()
+                    damaged.write_bytes(b"corrupt")
+                    boot_prefix(74)
+                    assert stage.is_dir() and not (data / "rollback.pinned").exists()
+                    assert watchdog.read_text().strip() == "old-watchdog"
+                    damaged.write_bytes(alive)
+            assert command("snapshot", mod, home) == 3, log.read_text()
+            finished = True
         if mode == "interrupted-swap":
             interrupt_move(home, env, home / "daemon")
             assert not (home / "daemon").exists()
@@ -229,6 +287,7 @@ def main():
     for case in (
         "first-install", "busy-snapshot", "busy-json", "normal", "busy", "tampered",
         "fallback-httpd", "both-unavailable", "interrupted-swap", "interrupted-publish",
+        "config-cut", "commit-cut", "resume-twice", "resume-guard", "foreign-dirs",
     ):
         scenario(binary, case)
     print(f"elapsed_s {time.monotonic()-start:.3f}")

@@ -138,12 +138,20 @@ fi
 # rollback.observing, 防止随后 NTP 跳变提前击穿 10 分钟观察窗。
 # rc=3 = 坏版本已钉住且模块没换新包 → 跳过同步, 用 .prev 恢复过的旧文件开机。
 _HNC_RB=0
+if [ ! -f "$MODDIR/bin/hnc_rollback.sh" ] && { [ -e "$HNC_DIR/.rollback-runtime" ] || [ -L "$HNC_DIR/.rollback-runtime" ]; }; then
+    echo "[HNC] rollback: recovery helper missing, defer startup" >> "$HNC_DIR/logs/boot.log"
+    exit 74
+fi
 if [ -f "$MODDIR/bin/hnc_rollback.sh" ]; then
     HNC_RB_LOG="$HNC_DIR/logs/rollback.log" sh "$MODDIR/bin/hnc_rollback.sh" snapshot "$MODDIR" "$HNC_DIR"
     _HNC_RB=$?
     if [ "$_HNC_RB" = 75 ]; then
         echo "[HNC] rollback: upgrade busy, defer startup before migration" >> "$HNC_DIR/logs/boot.log"
         exit 75
+    fi
+    if [ "$_HNC_RB" = 74 ] || [ -e "$HNC_DIR/.rollback-runtime" ] || [ -L "$HNC_DIR/.rollback-runtime" ]; then
+        echo "[HNC] rollback: recovery unresolved, defer startup before migration" >> "$HNC_DIR/logs/boot.log"
+        exit 74
     fi
     # 兜底确保升级开启的观察窗携带单调秒与 boot_id
     if [ -f "$HNC_DIR/data/rollback.observing" ] && [ -r /proc/uptime ] && [ -r /proc/sys/kernel/random/boot_id ]; then
