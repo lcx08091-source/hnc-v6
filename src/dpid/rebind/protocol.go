@@ -5,8 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
-	"io"
+	"encoding/json/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -117,19 +116,7 @@ func (r Runtime) read(name string, limit int64) ([]byte, error) {
 	if !r.dirOK() {
 		return nil, os.ErrInvalid
 	}
-	f, err := os.OpenFile(filepath.Join(r.RunDir, name), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() || st.Size() > limit {
-		return nil, os.ErrInvalid
-	}
-	b, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil || int64(len(b)) > limit {
-		return nil, os.ErrInvalid
-	}
-	return b, nil
+	return runfs.ReadRegular(filepath.Join(r.RunDir, name), limit)
 }
 
 func (r Runtime) readJSON(name string, v any) error {
@@ -278,12 +265,21 @@ func (r Runtime) Verify(id, target string, start time.Time) Receipt {
 		return fail(WrongIface)
 	}
 	var state struct {
-		Mode, Interface string
-		At              int64 `json:"generated_at"`
+		Mode      string `json:"mode"`
+		Interface string `json:"interface"`
+		At        int64  `json:"generated_at"`
 	}
 	b, err := r.read("dpi_state.json", 8<<20)
 	if err != nil || json.Unmarshal(b, &state) != nil || state.Mode != "ok" || state.Interface != ack.Iface || state.At < ack.Created/1000 || state.At > now.Unix()+1 {
 		return fail("unverified_state")
+	}
+	// 接口查询与状态文件解析期间守护可能重启，旧回执也可能已被下一请求替换。
+	if sess, reason := r.session(); reason != "" || sess != ack.Session {
+		return fail("daemon_changed")
+	}
+	var current Receipt
+	if r.readJSON(ackFile, &current) != nil || current != ack {
+		return fail("unverified_response")
 	}
 	return ack
 }

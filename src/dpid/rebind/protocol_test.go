@@ -249,3 +249,54 @@ func TestRebindMalformedInputNeverCreatesRequest(t *testing.T) {
 		t.Fatal("invalid input wrote request")
 	}
 }
+
+func TestRebindRejectsAmbiguousReceipts620(t *testing.T) {
+	for _, mode := range []string{"重复结果", "重复状态", "回执硬链", "状态硬链", "读取后进程换代"} {
+		t.Run(mode, func(t *testing.T) {
+			r, sess := fixture(t)
+			start := time.Now()
+			id := NewID()
+			ack := Receipt{Ticket: Ticket{Session: sess, ID: id, Target: "ap0", Created: start.UnixMilli()}, Result: Bound, Iface: "ap0", IfIndex: 23}
+			if err := r.write(ackFile, ack); err != nil {
+				t.Fatal(err)
+			}
+			ackPath, state := filepath.Join(r.RunDir, ackFile), filepath.Join(r.RunDir, "dpi_state.json")
+			put(t, state, fmt.Sprintf(`{"mode":"ok","interface":"ap0","generated_at":%d}`, start.Unix()))
+			if got := r.Verify(id, "ap0", start); got.Result != Bound {
+				t.Fatalf("对照失败 %+v", got)
+			}
+			switch mode {
+			case "重复结果", "重复状态":
+				path, field := ackPath, `"Result":"wrong_iface",`
+				if mode == "重复状态" {
+					path, field = state, `"mode":"blind",`
+				}
+				b, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				put(t, path, "{"+field+string(b[1:]))
+			case "回执硬链", "状态硬链":
+				path := ackPath
+				if mode == "状态硬链" {
+					path = state
+				}
+				if err := os.Link(path, path+".alias"); err != nil {
+					t.Fatal(err)
+				}
+			case "读取后进程换代":
+				r.IfIndex = func(name string) int {
+					newSess := sess
+					newSess.Epoch = NewID()
+					if err := r.write(readyFile, newSess); err != nil {
+						t.Fatal(err)
+					}
+					return 23
+				}
+			}
+			if got := r.Verify(id, "ap0", start); got.Result == Bound {
+				t.Error("不完整或已失效的证据不能确认成功")
+			}
+		})
+	}
+}
