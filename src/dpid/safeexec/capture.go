@@ -10,11 +10,11 @@ import (
 	"time"
 )
 
-// Capture drains both noisy and quiet commands with a bounded retained prefix.
-// The caller has already isolated the process group with Harden. Use a private
-// pipe so we can detect a descendant holding it open even if its parent
-// returned a nonzero exit code (exec.Cmd.Wait hides ErrWaitDelay in that case).
-// With combined=false, stderr goes to the caller's chosen file or /dev/null.
+// Capture 持续读取命令输出，无论输出量多大，都只保留指定长度的前缀。
+// 调用方已用 Harden 隔离进程组。这里单独创建管道，
+// 以便在父进程异常退出后仍能检测到持有管道的后代进程。
+// 父进程退出码非零时，exec.Cmd.Wait 会隐藏 ErrWaitDelay。
+// combined=false 时，标准错误写入调用方指定的文件或 /dev/null。
 func Capture(ctx context.Context, cmd *exec.Cmd, limit int, combined bool) (out []byte, overflow bool, err error) {
 	if limit < 1 || cmd == nil || cmd.Stdout != nil || combined && cmd.Stderr != nil || cmd.WaitDelay <= 0 {
 		return nil, false, errors.New("invalid bounded command")
@@ -40,8 +40,8 @@ func Capture(ctx context.Context, cmd *exec.Cmd, limit int, combined bool) (out 
 	done := make(chan error, 1)
 	go func() { _, readErr := io.Copy(&buf, r); done <- readErr }()
 	waitErr := cmd.Wait()
-	// Wait has now reaped the direct child. A helper may have exited with
-	// descendants still producing output or silently keeping the pipe open.
+	// Wait 已回收直接子进程。辅助命令退出后，
+	// 后代进程仍可能继续输出，或仅保持管道打开。
 	select {
 	case readErr := <-done:
 		return buf.Bytes(), buf.overflow, errors.Join(waitErr, readErr)
@@ -58,8 +58,8 @@ func Capture(ctx context.Context, cmd *exec.Cmd, limit int, combined bool) (out 
 		err = exec.ErrWaitDelay
 	}
 	_ = KillGroup(cmd)
-	// Give terminated descendants a chance to close their own descriptors.
-	// Only force-close our side if a process outside the group kept the pipe.
+	// 先给已终止的后代进程留出关闭描述符的时间。
+	// 若组外进程仍持有管道，再强制关闭本端。
 	forceClose := time.NewTimer(200 * time.Millisecond)
 	defer forceClose.Stop()
 	select {

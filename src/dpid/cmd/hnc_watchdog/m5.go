@@ -166,8 +166,8 @@ func pidfileAlive(pidFile, name string) int {
 	return m5AlivePID(pidFile, name, pid)
 }
 
-// A missing pidfile is normal before the child obtains its lease. Use the
-// process handle even in this window (pid == 0), without publishing a PID.
+// 子进程取得锁前可能还没有 PID 文件。此时即使 pid == 0，
+// 也可通过进程句柄检查存活状态，无需代写 PID。
 func m5AlivePID(path, name string, pid int) int {
 	spawnedProcsMu.Lock()
 	proc := spawnedProcs[path]
@@ -208,8 +208,8 @@ func procScan(name string) int {
 	return 0
 }
 
-// dpid.pid belongs exclusively to the dpid.lock holder. The launcher's
-// dpid_guard.pid is itself a flock inode, not a watchdog display file.
+// 只有 dpid.lock 的持有者可以管理 dpid.pid。启动器直接在
+// dpid_guard.pid 上加 flock 锁，看门狗不能把它当作状态文件改写。
 func workerOwnsPID(bin, path string) bool {
 	return filepath.Base(bin) == m5NameDpid || filepath.Base(path) == "dpid.pid" || filepath.Base(path) == "dpid_guard.pid"
 }
@@ -235,9 +235,9 @@ func m5Alive(name string, pidFiles ...string) int {
 	return pid
 }
 
-// Probe only in the missing-process path. A lock with no readable PID can
-// be a concurrent startup or a /proc visibility limit. Do not create, replace
-// or carry this file across exec. Only the daemon can claim its exclusive lock.
+// 仅在找不到进程时探测锁。读不到 PID 可能是进程正在启动，也可能受 /proc 可见性限制。
+// 探测时不创建或替换锁文件，描述符也不能跨 exec 继承。
+// 只有守护进程可以取得独占锁。
 func m5LeaseFree(path string) bool {
 	st, err := os.Lstat(path)
 	if os.IsNotExist(err) {

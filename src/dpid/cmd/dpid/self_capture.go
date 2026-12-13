@@ -24,7 +24,7 @@
 // capture.Open with the default BPF (TCP/443 + UDP/53 + UDP/443 — same as
 // the AP capture; IsSelfBPFFilter() currently returns "" by design).
 //
-// TLS ClientHello attribution waits for a verified local socket tuple.
+// 核实本机套接字的连接信息后，才能确定 TLS ClientHello 的归属。
 // On any error (open / run): log, exit; reconciler restarts on next tick.
 //
 // ── Why this isn't fused into runCapture ──────────────────────────────
@@ -227,7 +227,7 @@ func runSelfCaptures(
 	changed := make(chan struct{}, 1)
 	var liveMu sync.Mutex
 
-	// cancelSelected stops all selected capture workers. Caller holds liveMu.
+	// cancelSelected 停止选中的全部采集协程。调用方须持有 liveMu。
 	cancelSelected := func(names []string) {
 		// 先全部唤醒再等待，多个回退到 recvfrom 的接口共用一次 500ms 接收超时。
 		for _, name := range names {
@@ -432,7 +432,7 @@ func runSelfCaptures(
 			}
 			handleSignals()
 		case <-tk.C:
-			// Bound the effect of a full notification queue, including during screen-off.
+			// 定期检查可弥补通知队列满时遗漏的事件，熄屏时也要检查。
 			if selfFlagChanged(flagPath, tracking) || tracking && !actReader.Get().Quiet {
 				reconcile()
 			}

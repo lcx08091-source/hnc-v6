@@ -34,7 +34,7 @@ func TestRestorePending620(t *testing.T) {
 		t.Fatalf("invalid job executed: %+v", rec.counts)
 	}
 	place("wlan0 19 security")
-	// Even an exit code of zero is not proof when the marker is still present.
+	// 即使退出码为零，只要标记仍在就不能确认恢复成功。
 	for _, d := range []time.Duration{0, time.Second, 59 * time.Second, time.Minute, time.Minute, 3 * time.Minute, time.Minute} {
 		tick(d)
 	}

@@ -17,13 +17,13 @@ import (
 )
 
 const (
-	// Keep the fallback shorter than the HTTP reader's 15s freshness window.
+	// 回退间隔应短于 HTTP 读取端的 15 秒有效期。
 	watchMinDelay = 500 * time.Millisecond
 	watchMaxDelay = 8 * time.Second
 )
 
-// One run directory and one inotify descriptor for both hotspot and self
-// capture. Only this worker owns the descriptor and schedules retries.
+// 热点和本机采集共用一个运行目录和一个 inotify 描述符。
+// 只有这个工作协程管理描述符并安排重试。
 type runDirWatch struct {
 	dir                             string
 	reader                          *activity.Reader
@@ -47,8 +47,8 @@ func openRunWatch(dir string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), "dpid-run-inotify"), nil
 }
 
-// start arms the first watch synchronously. A false result means no current
-// descriptor. The worker can still recover after a registration failure.
+// start 同步注册首次监听。返回 false 表示当前没有可用的描述符。
+// 注册失败后，工作协程仍可重试恢复。
 func (w runDirWatch) start(ctx context.Context, workers *sync.WaitGroup) bool {
 	if w.dir == "" || w.onWake == nil || ctx.Err() != nil {
 		return false
@@ -75,7 +75,7 @@ func (w runDirWatch) run(ctx context.Context, f *os.File, err error) {
 				w.onManual = w.manual.notify
 			}
 			if warned && ctx.Err() == nil {
-				// The watch is armed before reconciling updates missed in the gap.
+				// 先恢复监听，再补查中断期间遗漏的更新。
 				w.resync()
 			}
 			start := time.Now()
@@ -84,13 +84,13 @@ func (w runDirWatch) run(ctx context.Context, f *os.File, err error) {
 				w.manual.retire()
 				w.onManual = nil
 			}
-			// A repeatedly invalidated watch should retain the failure backoff.
+			// 监听反复失效时保留已有的重试退避时间。
 			if time.Since(start) >= watchMaxDelay {
 				warned = false
 				delay = watchMinDelay
 			}
 			last = activity.Snapshot{}
-			// Recheck consent on a broken watch, before waiting for repair.
+			// 监听失效后先复查采集授权，再等待恢复。
 			if ctx.Err() == nil {
 				flags = w.selfFlags()
 				w.selfSignal("")
@@ -130,8 +130,8 @@ func (w runDirWatch) selfFlags() selfFlags {
 	}
 }
 
-// Retry at 0.5/1/2/4/8s while idle. Only a live self capture needs the
-// 500ms revocation check. Short checks do not attempt to allocate new FDs.
+// 空闲时按 0.5、1、2、4、8 秒的间隔重试。仅本机采集开启时
+// 每 500 毫秒检查一次授权是否撤销，这项检查不申请新描述符。
 func (w runDirWatch) wait(ctx context.Context, delay time.Duration, prior *selfFlags) bool {
 	until := time.Now().Add(delay)
 	for {
@@ -149,8 +149,8 @@ func (w runDirWatch) wait(ctx context.Context, delay time.Duration, prior *selfF
 			return false
 		case <-timer.C:
 			current := w.selfFlags()
-			// The capture reconciler checks its own tracking state. It may
-			// have processed an earlier studio request between these polls.
+			// 两次轮询之间可能已经处理过自训请求，
+			// 由采集协程自行核对当前跟踪状态。
 			w.selfSignal("")
 			if current != *prior && w.onSelf != nil {
 				w.onSelf()
@@ -208,7 +208,7 @@ func (w runDirWatch) read(ctx context.Context, f *os.File) error {
 	return ctx.Err()
 }
 
-// Linux inotify_event has a 16-byte fixed header on both Android ABIs.
+// 两种 Android ABI 上的 Linux inotify_event 都有 16 字节的固定头。
 func (w runDirWatch) dispatch(data []byte) error {
 	var wake, seenActivity, self bool
 	for len(data) > 0 {

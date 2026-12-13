@@ -100,16 +100,16 @@ func validIface(s string) bool {
 	return true
 }
 
-// readHint rejects special files before open and checks the open descriptor
-// again. A writer swapping the path must not block a capture or health loop.
+// readHint 打开前拒绝特殊文件，打开后再次核验描述符。
+// 即使写入方替换了路径，采集或健康检查循环也不能被阻塞。
 func readHint(path string, limit int64) ([]byte, bool) {
 	b, err := runfs.ReadRegular(path, limit)
 	return b, err == nil
 }
 
-// ReadDetectState returns ("",true) only for an explicit, fresh OFF report.
-// In particular, a missing iface field is not an instruction to retire an AP.
-// This state API never falls back to the older single-line interface hint.
+// ReadDetectState 仅在最新报告明确表示热点关闭时返回 ("", true)。
+// 缺少 iface 字段时不能据此清理原热点。
+// 这个状态接口不回退到旧版单行接口提示文件。
 func ReadDetectState(runDir string, now time.Time, window time.Duration) (string, bool) {
 	d, ok := readCurrentDetect(runDir, now, window)
 	if !ok {
@@ -124,8 +124,8 @@ func readCurrentDetect(runDir string, now time.Time, window time.Duration) (dete
 	if !ok {
 		return empty, false
 	}
-	// Parse exact field names. Reject duplicate fields and explicit null
-	// instead of letting encoding/json silently choose the final occurrence.
+	// 按确切字段名解析，拒绝显式 null 和重复字段，
+	// 避免 encoding/json 悄悄采用最后一次出现的值。
 	decoder := json.NewDecoder(bytes.NewReader(b))
 	if tok, err := decoder.Token(); err != nil || tok != json.Delim('{') {
 		return empty, false

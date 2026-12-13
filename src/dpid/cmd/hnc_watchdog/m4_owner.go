@@ -1240,8 +1240,8 @@ func macFallback(mac string) string {
 	return nc
 }
 
-// Tests can supply the interpreter explicitly. Production uses the same
-// fixed candidates as the main watchdog and never inherited PATH.
+// 测试可显式指定解释器。生产环境与看门狗主程序使用相同的固定路径，
+// 不搜索继承的 PATH。
 func resolveM4ShellPath() string {
 	if shBin != "" && shBin != "/system/bin/sh" && filepath.IsAbs(shBin) {
 		if st, err := os.Stat(shBin); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0 {
@@ -1564,8 +1564,8 @@ func aggregateDualStackStats(v4Out, v6Out string, macIP map[string]string, v6Map
 	return stats
 }
 
-// The compatibility fixture is a plain, bounded "cat /absolute/file"
-// snapshot. Never evaluate unrecognised environment text with a root shell.
+// 兼容测试只接受形如 "cat /absolute/file" 的普通文件快照，并限制读取大小。
+// 禁止将无法识别的环境变量内容交给 Root Shell 执行。
 func runStatsAllOverrideCmd(parentCtx context.Context, cmdStr string) (map[string][2]int64, error) {
 	if err := parentCtx.Err(); err != nil {
 		return nil, err

@@ -16,9 +16,9 @@ import (
 	"hnc.io/dpid/safeexec"
 )
 
-// Some cold replays need dozens of seconds. Keep the long budget below
-// mainLoopHbMaxStale (including pipe drain); short unrelated calls retain
-// their existing deadlines.
+// 冷启动时重放规则可能需要数十秒。长任务的超时加上读完管道的时间
+// 必须小于 mainLoopHbMaxStale。
+// 其他短任务沿用原有超时。
 const restoreScriptTimeout = 80 * time.Second
 
 func watchdogActionTimeout(name string) time.Duration {
@@ -41,8 +41,8 @@ func invokeAction(ctx context.Context, root, driver, name string, args ...string
 	return actionResult{exitCode: rc, stdout: strings.TrimSpace(string(out))}
 }
 
-// Runtime snapshots are ordinary files. A damaged run/ must not stop the
-// main loop on open(2) of a FIFO or an unbounded read from a device.
+// 运行快照只接受普通文件。即使 run/ 目录内容异常，
+// 主循环也不能阻塞在 FIFO 的 open(2) 上或无限读取设备文件。
 func readWDFile(path string, limit int64) ([]byte, error) {
 	st, err := os.Lstat(path)
 	if err != nil {
@@ -103,9 +103,9 @@ type auxiliaryRecovery struct {
 
 func (job pendingRecovery) core() bool { return job.stage == "core" || job.stage == "tc_init" }
 
-// Auxiliary failures do not justify rebuilding working network queues or
-// spending a slot from the throttle for full restores. The script owns and
-// clears the marker. A successful exit with unchanged pending work backs off.
+// 辅助步骤失败时，不重建正常的网络队列，也不占用全量恢复的次数。
+// 待处理标记由脚本管理和清除。即使脚本成功退出，
+// 只要待办仍未完成就要退避后再试。
 func (r *auxiliaryRecovery) resume(job pendingRecovery) {
 	if job != r.task {
 		*r = auxiliaryRecovery{task: job}
@@ -125,7 +125,7 @@ func (r *auxiliaryRecovery) resume(job pendingRecovery) {
 	_, markerErr := os.Lstat(filepath.Join(natRunDir, "watchdog_restore_pending"))
 	if (res.exitCode == 0 || res.exitCode == 8) && res.err == nil && os.IsNotExist(markerErr) && activeGeneration(job.iface, job.idx) {
 		*r = auxiliaryRecovery{}
-		// HNC_WATCHDOG_GO=1 defers these two steps to their existing loops.
+		// HNC_WATCHDOG_GO=1 时，这两步分别交给原有循环处理。
 		if job.stage == "offload" || job.stage == "aux" {
 			wakeOffloadPlan()
 		}
@@ -139,9 +139,9 @@ func (r *auxiliaryRecovery) resume(job pendingRecovery) {
 	logf("auxiliary restore %s on %s/%d pending rc=%d err=%v retry=%s", job.stage, job.iface, job.idx, res.exitCode, res.err, r.delay)
 }
 
-// A completed negative probe belongs to a single AP generation. Preserve
-// dirty notifications while HTB is unavailable, and retry as soon as that
-// conclusion expires or the interface changes.
+// 不支持 HTB 的结论只对本次探测的热点接口代次有效。
+// 等待期间保留待处理的变更通知，
+// 结论过期或接口改变后立即重试。
 func appQueuesUnavailable(runPath string, now time.Time) bool {
 	state := appQosStateFn()
 	if state.kind != stateActive {

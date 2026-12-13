@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// On regressions release a reader we actually saw stall so a failing test
-// cannot leave a blocked goroutine in the rest of the watchdog suite.
+// 如果回归导致读取阻塞，先解除已确认的阻塞再报告失败，
+// 避免遗留的协程影响后续看门狗测试。
 func m5CheckPipe(t *testing.T, path string, lookup func() bool) {
 	t.Helper()
 	if err := syscall.Mkfifo(path, 0600); err != nil {
@@ -137,8 +137,8 @@ func TestM5BusyOwnership620(t *testing.T) {
 			w.makeLive = true
 			superviseDpid()
 			if tc.mode == "direct" {
-				// The legacy test stub writes a speculative PID. Exercise
-				// the real startup window before a child publishes its PID.
+				// 旧测试替身会预写一个猜测的 PID。这里模拟真实启动过程，
+				// 覆盖子进程尚未发布 PID 的时段。
 				if err = os.Remove(m5Pid("dpid.pid")); err != nil {
 					t.Fatal(err)
 				}
@@ -167,7 +167,7 @@ func TestM5DpidLaunchAndReapOwnership620(t *testing.T) {
 	if err := os.WriteFile(path, []byte("7777\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	// The lock can change between the outer decision and the launch guard.
+	// 外层判断完成后，启动前再次检查时锁的状态可能已经改变。
 	lease, err := os.Create(filepath.Join(root, "run", "dpid.lock"))
 	if err != nil {
 		t.Fatal(err)
@@ -199,8 +199,8 @@ func TestM5DpidLaunchAndReapOwnership620(t *testing.T) {
 	if got := m5Alive(m5NameDpid, path); got != child.Pid {
 		t.Errorf("lost tracked child before self-publication: %d want %d", got, child.Pid)
 	}
-	// The child can retire its own file; a watchdog cannot assume a
-	// remaining numeric PID still identifies the file it saw at exec.
+	// 子进程可以自行删除 PID 文件。即使仍能读到相同的 PID，
+	// 看门狗也不能据此认定文件仍是启动时的那一个。
 	published := strconv.Itoa(child.Pid) + "\n"
 	if err := os.WriteFile(path, []byte(published), 0600); err != nil {
 		t.Fatal(err)

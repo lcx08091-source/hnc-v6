@@ -50,7 +50,7 @@ func TestCapProbeSuccessRequiresResult(t *testing.T) {
 		}
 		n++
 		switch n {
-		case 1: // child returned 0 without producing anything
+		case 1: // 子进程返回 0，但没有生成任何结果
 		case 2, 3:
 			if err := os.WriteFile(natRunDir+"/capabilities.json", []byte(capFixture("wlan0", 5, clk.now, false, false)), 0600); err != nil {
 				t.Fatal(err)
@@ -123,7 +123,7 @@ func TestWatchdogPassiveMarkerLifetime(t *testing.T) {
 	}
 }
 
-// A boot boundary can be much more recent than the normal six-hour TTL.
+// 即使还没到 6 小时有效期，设备也可能已经重启。
 func TestCapProbeCacheAgeAndBootBoundary(t *testing.T) {
 	clk := &fakeClock{now: time.Unix(1800000000, 0)}
 	rec := newActionRec()
@@ -144,7 +144,7 @@ func TestCapProbeCacheAgeAndBootBoundary(t *testing.T) {
 			calls++
 			if calls == 1 {
 				return actionResult{}
-			} // shell reused a cache close to expiry
+			} // 脚本复用了即将过期的缓存
 		}
 		return rec.call(name, args...)
 	}

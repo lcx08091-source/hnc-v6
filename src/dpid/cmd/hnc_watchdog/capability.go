@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// A six-hour success belongs to the generation that was probed, not the
-// watchdog process that read it. Boottime includes suspended intervals.
+// 成功结果的 6 小时有效期从探测该代接口时算起，
+// 看门狗重启不续期。开机时长包括挂起时间。
 var capUptime = func() int64 {
 	var info syscall.Sysinfo_t
 	if syscall.Sysinfo(&info) != nil {
@@ -26,8 +26,8 @@ type capSnapshot struct {
 	noConnmark  bool
 }
 
-// capability_probe.sh schema 2 is a flat object. Do not accept a prefix,
-// duplicate keys, nested lookalikes or null in place of a measured boolean.
+// ./bin/capability_probe.sh 的 schema 2 使用单层对象。拒绝截断内容、
+// 重复键和嵌套的同名字段，实测布尔值也不能用 null 代替。
 func activeCapabilities(run, iface string, idx int, now time.Time) (capSnapshot, bool) {
 	var empty capSnapshot
 	if idx <= 0 || !validWDInterface(iface) {
