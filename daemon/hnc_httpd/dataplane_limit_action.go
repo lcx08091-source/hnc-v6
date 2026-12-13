@@ -79,6 +79,26 @@ func repairScriptLimit(dir, mac string, before map[string]any, down, up string, 
 	return r
 }
 
+// 只解析动作脚本独立的 ok 回执行；重复、冲突、子串或其他日志中的字段不能证明生效。
+func limitReceipt(out, key, value string) bool {
+	count := 0
+	for _, line := range strings.Split(out, "\n") {
+		fs := strings.Fields(line)
+		if len(fs) < 2 || fs[0] != "ok" {
+			continue
+		}
+		for _, f := range fs[1:] {
+			if k, v, ok := strings.Cut(f, "="); ok && k == key {
+				if v != value {
+					return false
+				}
+				count++
+			}
+		}
+	}
+	return count == 1
+}
+
 func scriptSetLimit(dir, mac, down, up, targetUp string, wantDown, wantUp, blocked bool, expected map[string]any) actionResp {
 	prev, _, err := rulesStore.GetDeviceMap(dir, mac)
 	if err != nil {
@@ -98,23 +118,23 @@ func scriptSetLimit(dir, mac, down, up, targetUp string, wantDown, wantUp, block
 		}
 		return r
 	}
-	if strings.Contains(out, "partial_tc_fail=uplink") || strings.Contains(out, "limit_apply_mode=down_only") {
+	if limitReceipt(out, "partial_tc_fail", "uplink") || limitReceipt(out, "limit_apply_mode", "down_only") {
 		blocked = true
 		up = "0"
 	}
-	verified := strings.Contains(out, "limit_verified=1")
-	pending := strings.Contains(out, "limit_pending_sync=1")
+	verified := limitReceipt(out, "limit_verified", "1")
+	pending := limitReceipt(out, "limit_pending_sync", "1")
 	ok, why := true, ""
 	if !pending {
 		ok, why = verifyDeviceLimitApplied(dir, mac, down, up)
 	}
-	if !pending && why != "" && strings.Contains(out, "limit_verified=0") {
+	if !pending && why != "" && !verified {
 		ok = false
 	}
 	if blocked && !wantDown {
 		ok, why = false, "单上行请求未生效"
 	}
-	if ok && (pending || verified || useNativeDataplane(dir)) {
+	if ok {
 		wantTarget := "0"
 		if blocked {
 			wantTarget = targetUp
@@ -132,12 +152,7 @@ func scriptSetLimit(dir, mac, down, up, targetUp string, wantDown, wantUp, block
 	if pending {
 		return ruleSetOKResp(nativeLimitPresetDetail, wantDown, wantUp, blocked)
 	}
-	r := ruleSetOKResp(nativeLimitAppliedDetail, wantDown, wantUp, blocked)
-	if why != "" && !verified {
-		r = r.withStep("readback", actionStepUnknown)
-		r.Detail += "; " + why
-	}
-	return r
+	return ruleSetOKResp(nativeLimitAppliedDetail, wantDown, wantUp, blocked).withStep("readback", actionStepVerified)
 }
 
 func scriptClearLimit(dir, mac string) actionResp {
@@ -159,13 +174,16 @@ func scriptClearLimit(dir, mac string) actionResp {
 		return r
 	}
 	r := checkClearedLimit(dir, mac, target, limitNativeResult{})
-	if r.OK && strings.Contains(out, "limit_verified=0") && (r.Steps[limitStepDown] == actionStepUnknown || r.Steps[limitStepUp] == actionStepUnknown) {
+	verified := limitReceipt(out, "limit_verified", "1")
+	if r.OK && !verified && (r.Steps[limitStepDown] == actionStepUnknown || r.Steps[limitStepUp] == actionStepUnknown) {
 		r.OK = false
 		r.Error, r.Status = "verify failed", actionStatusPartial
 	}
-	if r.OK && strings.Contains(out, "limit_verified=1") {
+	if r.OK && (verified || len(prev) > 0) {
 		if err := checkScriptLimitStored(dir, mac, "0", "0", "0", false, false); err != nil {
 			r = actionResp{Error: "verify failed", Detail: err.Error(), Status: actionStatusPartial}
+		} else if !verified && (target.iface == "" || target.mid < 1 || target.mid > 99) {
+			r = r.withStep(limitStepDown, actionStepNotApplicable).withStep(limitStepUp, actionStepNotApplicable)
 		} else {
 			r.Detail = "limit cleared"
 			r = r.withStep(limitStepDown, actionStepVerified).withStep(limitStepUp, actionStepVerified)
