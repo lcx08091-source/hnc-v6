@@ -23,7 +23,7 @@
 #   dns_takeover.sh apply <iface> <port> <listen4> <dst4,dst4..> [<v6addr,v6addr..>]
 #     → 最后一行 DNSTK=on iface=<iface> port=<port> rules=<n> v6=<n|0|unsupported>
 #   dns_takeover.sh remove      → DNSTK=off
-#   dns_takeover.sh counters    → {"present":bool,"pkts":N,"v6_present":bool,"pkts_v6":N}
+#   dns_takeover.sh counters [iface port listen4 dst4 [dst6]] → {"present":bool,"pkts":N,"v6_present":bool,"pkts_v6":N}
 #                                 (DNAT 规则命中包数; nat 表只看每条连接的首包)
 # 环境: HNC_IPT / HNC_IP6T 覆盖 iptables 命令(测试用)
 
@@ -280,7 +280,7 @@ has_tproxy_dns() {
     return 1
 }
 
-valid_iface() { case "$1" in ""|*[!a-zA-Z0-9_.-]*) return 1 ;; esac; [ "${#1}" -le 32 ]; }
+valid_iface() { case "$1" in ""|-*|.*|*..*|*[!a-zA-Z0-9_.-]*) return 1 ;; esac; [ "${#1}" -le 32 ]; }
 valid_port() {
     case "$1" in ""|*[!0-9]*) return 1 ;; esac
     [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]
@@ -298,7 +298,7 @@ valid_v6() {
 # 统计某族 HNC_DNSTK 里 DNAT/REDIRECT 规则的包数; 链不存在输出 "0 0"
 counters_family() {
     local cmd="$1" family="$2" rc
-    dns_scan "$cmd" "$family" live
+    dns_scan "$cmd" "$family" live "$3"
     rc=$?
     case "$rc" in
         1|3) echo "0 0"; return 0 ;;
@@ -320,14 +320,28 @@ case "$1" in
         exit 0
         ;;
     counters)
+        iface=""; port=""; listen4=""; d4=""; d6=""
+        if [ "$#" -gt 1 ]; then
+            iface=$2; port=$3; listen4=$4
+            valid_iface "$iface" && valid_port "$port" && valid_v4 "$listen4" || dns_error bad_args
+            for a in $(echo "$5" | tr ',' ' '); do
+                valid_v4 "$a" || dns_error bad_args
+                d4="$d4 $a"
+            done
+            [ -n "$d4" ] || dns_error bad_args
+            for a in $(echo "$6" | tr ',' ' '); do
+                valid_v6 "$a" || dns_error bad_args
+                d6="$d6 $a"
+            done
+        fi
         dns_lock || dns_error lock_busy
         _ipt_resolve
-        pair=$(counters_family "$IPT" 4) || dns_error counters_unavailable
+        pair=$(counters_family "$IPT" 4 "$d4") || dns_error counters_unavailable
         set -- $pair
         p4=$1; k4=$2
         p6=0; k6=0
         if has_v6; then
-            pair=$(counters_family "$IP6T" 6) || dns_error counters_unavailable
+            pair=$(counters_family "$IP6T" 6 "$d6") || dns_error counters_unavailable
             set -- $pair
             p6=$1; k6=$2
         elif [ -e "$V6_MARK" ] || [ -L "$V6_MARK" ]; then
@@ -432,10 +446,9 @@ if [ -n "$d6" ]; then
             done
         done
         if [ "$f6" = 0 ] && [ "$n6" -gt 0 ]; then
-            if ! $IP6T -t filter -N "$C_IN" 2>/dev/null; then
-                teardown_all || dns_error rollback_unverified
-                dns_error apply_failed
-            fi
+            $IP6T -t filter -N "$C_IN" 2>/dev/null || f6=1
+        fi
+        if [ "$f6" = 0 ] && [ "$n6" -gt 0 ]; then
             for p in udp tcp; do
                 $IP6T -t filter -A "$C_IN" -i "$iface" -p "$p" --dport "$port" -j ACCEPT 2>/dev/null || f6=1
             done
