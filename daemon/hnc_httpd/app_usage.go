@@ -117,6 +117,83 @@ func validAppDate(date string) bool {
 	return err == nil
 }
 
+// 老日表有补零小时。读取和保存时按数值判断同一表内的重复小时，
+// 遇到冲突保留原文件，不能把相同用量加两次。流量和时长各自独立。
+func validAppHours[T any](hours map[string]map[string]T) bool {
+	var seen [24]bool
+	for h, cells := range hours {
+		i, err := strconv.Atoi(h)
+		if err != nil || i < 0 || i >= len(seen) || seen[i] || cells == nil {
+			return false
+		}
+		seen[i] = true
+	}
+	return true
+}
+
+// 给旧表继续记账时复用其原键，仅新小时使用当前的非补零格式。
+func appHourKey[T any](hours map[string]map[string]T, hour int) string {
+	key := strconv.Itoa(hour)
+	if hours[key] != nil {
+		return key
+	}
+	for h := range hours {
+		if i, err := strconv.Atoi(h); err == nil && i == hour {
+			return h
+		}
+	}
+	return key
+}
+
+// out 为空时只校验。判定封锁时复用同一组边界，同时汇总有效秒数。
+func sumAppActive(d *appUsageDay, out map[string]int) bool {
+	if d == nil {
+		return true
+	}
+	if d.Hours == nil || !validAppHours(d.Hours) || !validAppHours(d.Active) {
+		return false
+	}
+	for _, cells := range d.Active {
+		for key, sec := range cells {
+			mac, app, ok := strings.Cut(key, "|")
+			if !ok || mac == "" || app == "" || sec > 86400 {
+				return false
+			}
+			if out != nil {
+				out[key] += int(sec)
+			}
+		}
+	}
+	return true
+}
+
+func validAppCells(d *appUsageDay) bool {
+	if !sumAppActive(d, nil) {
+		return false
+	}
+	for _, cells := range d.Hours {
+		for key := range cells {
+			_, app, ok := strings.Cut(key, "|")
+			if !ok || app == "" {
+				return false
+			}
+		}
+	}
+	for _, a := range d.Unknown {
+		if a == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func marshalAppDay(d *appUsageDay) ([]byte, error) {
+	if !validAppDate(d.Date) || !validAppCells(d) {
+		return nil, errAppDay
+	}
+	return json.Marshal(d)
+}
+
 // 只有主文件确实缺失时才查看旧目录。已有文件损坏、读失败或日期不符，
 // 均不得用空白日表或旧副本覆盖。旧版只含 hours 的文件仍然可读。
 func readAppDay(path, date string) (*appUsageDay, error) {
@@ -129,35 +206,8 @@ func readAppDay(path, date string) (*appUsageDay, error) {
 		return nil, fmt.Errorf("read app day: %w", err)
 	}
 	var d appUsageDay
-	if jsonv2.Unmarshal(b, &d, jsonv2.MatchCaseInsensitiveNames(true), appDayValues) != nil || d.Hours == nil || d.Date != "" && d.Date != date {
+	if jsonv2.Unmarshal(b, &d, jsonv2.MatchCaseInsensitiveNames(true), appDayValues) != nil || !validAppCells(&d) || d.Date != "" && d.Date != date {
 		return nil, errAppDay
-	}
-	for h, cells := range d.Hours {
-		if i, err := strconv.Atoi(h); err != nil || i < 0 || i > 23 || cells == nil {
-			return nil, errAppDay
-		}
-		for key := range cells {
-			_, app, ok := strings.Cut(key, "|")
-			if !ok || app == "" {
-				return nil, errAppDay
-			}
-		}
-	}
-	for h, cells := range d.Active {
-		if i, err := strconv.Atoi(h); err != nil || i < 0 || i > 23 || cells == nil {
-			return nil, errAppDay
-		}
-		for key, sec := range cells {
-			mac, app, ok := strings.Cut(key, "|")
-			if !ok || mac == "" || app == "" || sec > 86400 { // 包括重叠时段在内，单小时不可能超过整日。
-				return nil, errAppDay
-			}
-		}
-	}
-	for _, a := range d.Unknown {
-		if a == nil {
-			return nil, errAppDay
-		}
 	}
 	if d.Apps == nil {
 		d.Apps = map[string]appUsageMeta{}
@@ -339,7 +389,7 @@ func appUsageRecord(d *appUsageDay, deltas []appUsageDelta, owner map[string]str
 // 隧道归属(_tunnel)、共现推断(记 d.Inferred)与新连接暂缓(ix.released 在本轮补记)。
 func appUsageRecordIdent(d *appUsageDay, deltas []appUsageDelta, owner map[string]string,
 	apps map[string]ipApp, names map[string]ipName, now time.Time, tickSec int, ix *identCtx) uint64 {
-	hour := strconv.Itoa(now.Hour())
+	hour := appHourKey(d.Hours, now.Hour())
 	var added uint64
 	tick := map[string]uint64{}
 	cats := map[string]string{}
@@ -538,10 +588,10 @@ func appUsageAcctStep(prev *map[string][2]uint64, init *bool, entries []ctEntry,
 }
 
 func saveAppUsageDay(dir string, d *appUsageDay) error {
-	if dir == "" || d == nil || d.dir != "" && d.dir != dir || !validAppDate(d.Date) || d.Hours == nil {
+	if dir == "" || d == nil || d.dir != "" && d.dir != dir {
 		return errAppDay
 	}
-	b, err := json.Marshal(d)
+	b, err := marshalAppDay(d)
 	if err != nil {
 		return err
 	}
@@ -628,7 +678,7 @@ func (s *server) appUsageFlush(now time.Time) {
 	var snapshot []byte
 	current := appUsage.day
 	if appUsage.dirty && current.belongsTo(s.hncDir) {
-		if b, err := json.Marshal(current); err == nil {
+		if b, err := marshalAppDay(current); err == nil {
 			snapshot = b
 			appUsage.dirty = false
 		}

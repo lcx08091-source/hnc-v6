@@ -110,7 +110,7 @@ func appTimeActive(bytes uint64, tickSec int) bool {
 
 // appTimeStep tick: "mac|app" → 本轮字节; cats: app → 类别。调用方持锁。
 func appTimeStep(d *appUsageDay, tick map[string]uint64, cats map[string]string, now time.Time, tickSec int) {
-	hour := strconv.Itoa(now.Hour())
+	hour := appHourKey(d.Active, now.Hour())
 	ts := now.Unix()
 	for mk, b := range tick {
 		sep := strings.IndexByte(mk, '|')
@@ -223,7 +223,7 @@ func copyAppUsageDay(dir, date string) (*appUsageDay, error) {
 		appUsage.mu.Unlock()
 		return readAppUsageDay(dir, date)
 	}
-	b, err := json.Marshal(d)
+	b, err := marshalAppDay(d)
 	appUsage.mu.Unlock()
 	var snapshot appUsageDay
 	if err != nil || json.Unmarshal(b, &snapshot) != nil {
@@ -295,19 +295,11 @@ func appTimeUsedToday(dir string, now time.Time) (map[string]int, bool, error) {
 			return nil, false, err
 		}
 	}
-	return appActiveSeconds(d), d != nil || rolled, nil
-}
-
-func appActiveSeconds(d *appUsageDay) map[string]int {
 	out := map[string]int{}
-	if d != nil {
-		for _, cells := range d.Active {
-			for key, sec := range cells {
-				out[key] += int(sec)
-			}
-		}
+	if !sumAppActive(d, out) {
+		return nil, false, errAppDay
 	}
-	return out
+	return out, d != nil || rolled, nil
 }
 
 // 同一天的回执只用来保护本设备本应用已展开的目标。部分支持的设备
@@ -329,7 +321,11 @@ func (s *server) appHistoryGap(now time.Time, d *appUsageDay) string {
 	if err != nil {
 		return ""
 	}
-	return missingAppSource(x, prev, now, appActiveSeconds(d), d != nil)
+	used := map[string]int{}
+	if !sumAppActive(d, used) {
+		return "invalid_day"
+	}
+	return missingAppSource(x, prev, now, used, d != nil)
 }
 
 func missingAppSource(x connSources, prev filterSync, now time.Time, used map[string]int, found bool) string {
