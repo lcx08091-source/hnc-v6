@@ -38,7 +38,6 @@ const (
 
 	// tun0 共存策略路由防环路优先级: 位于 Android VPN uidrange 规则(通常 pref 9000..13000)之前、local 规则之后
 	v6Tun0BypassRulePrefBase int = 8960
-	v6Tun0SafeClampMSS       int = 1360
 )
 
 // DownstreamRole 标识下游接口类型。
@@ -748,13 +747,8 @@ func buildTun0AntiLoopPlanDetail(
 		}
 	}
 
-	clampMSS := v6Tun0SafeClampMSS
-	if minVPNMTU >= 1280 && minVPNMTU-40 < clampMSS {
-		clampMSS = minVPNMTU - 40
-	}
 	if minVPNMTU > 0 && minVPNMTU < 1500 {
-		plan.LoopRiskReasons = append(plan.LoopRiskReasons,
-			fmt.Sprintf("检测到 VPN 虚拟口 MTU=%d (<1500)，已生成双向 TCPMSS clamp-mss-to-pmtu (安全上限 %d) 防大包黑洞", minVPNMTU, clampMSS))
+		plan.LoopRiskReasons = append(plan.LoopRiskReasons, fmt.Sprintf("VPN 接口 MTU=%d，双向 TCPMSS 由内核根据路径 MTU 调整", minVPNMTU))
 	}
 
 	for _, ds := range downstreams {
@@ -1078,9 +1072,7 @@ func (s *server) reconcileMultiDownstreamV6(locked bool) (V6MultiIfaceSnapshot, 
 		if err := finishTun0CleanupLocked(hncDir); err != nil {
 			return snap, err
 		}
-		if cleanupRulesSuppressed(hncDir) {
-			return snap, nil
-		}
+		// 此入口由用户显式全量重放或恢复备份触发。自动恢复冷却由自动调用方检查。
 		snap, liveRules = analyzeMultiInterfacesWithLiveRulesDetail(inputs, preferred)
 	}
 	if native {

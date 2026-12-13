@@ -287,7 +287,7 @@ func tun0Desired(plan V6Tun0GuardPlan) (map[string][]string, []string, error) {
 
 // 查询仅观察，不修复、不写入台账。即使直连已存在，也要核对双向 MSS 与网关入口。
 func verifyTun0Snapshot(dir string, p *V6Tun0GuardPlan) {
-	if tun0Pending(dir) {
+	if tun0Pending(dir) || (!p.VPNActive || len(p.ProtectedSubnets) == 0) && tun0Record(dir, tun0OwnershipName) {
 		p.LoopRiskDetected = true
 		p.LoopRiskReasons = append(p.LoopRiskReasons, "VPN 规则清理尚未完成")
 		return
