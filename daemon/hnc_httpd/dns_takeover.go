@@ -74,6 +74,7 @@ import (
 	"unsafe"
 
 	"hnc.io/dpid/alert"
+	"hnc.io/dpid/neigh"
 )
 
 const (
@@ -342,6 +343,7 @@ func buildDNSBlockSet(connDNS []string, enc encdnsConf, resolverHosts []string) 
 type dnsIPName struct {
 	name, cname, mac string
 	ts, expire       int64
+	ambiguousUntil   int64
 }
 
 type dnsIPNames struct {
@@ -376,10 +378,22 @@ func (t *dnsIPNames) record(ev dnsAnswerEvent) {
 		}
 		k := ip.String()
 		if e, ok := t.m[k]; ok {
-			e.name, e.cname, e.mac, e.ts = ev.QName, ev.CNAME, ev.MAC, now
-			if now+keep > e.expire {
+			// 解析结果是某一客户端的证据。共享地址出现重叠归属时，
+			// 旧租约到期之前不把其中任一答案发布为唯一归属。
+			same := e.mac == ev.MAC && strings.EqualFold(e.name, ev.QName)
+			if now < e.ts {
+				if !same {
+					e.ambiguousUntil = max(e.ambiguousUntil, now+keep)
+				}
+				continue
+			}
+			if same {
+				e.expire = max(e.expire, now+keep)
+			} else {
+				e.ambiguousUntil = max(e.ambiguousUntil, e.expire)
 				e.expire = now + keep
 			}
+			e.name, e.cname, e.mac, e.ts = ev.QName, ev.CNAME, ev.MAC, now
 			continue
 		}
 		if len(t.m) >= dnsTKNamesMax {
@@ -401,7 +415,7 @@ func (t *dnsIPNames) clear() {
 // evictLocked 先删过期, 仍满则删最旧的 1/8
 func (t *dnsIPNames) evictLocked(now int64) {
 	for k, e := range t.m {
-		if e.expire <= now {
+		if max(e.expire, e.ambiguousUntil) <= now {
 			delete(t.m, k)
 		}
 	}
@@ -427,7 +441,11 @@ func (t *dnsIPNames) snapshot(now int64) map[string]dnsIPName {
 	defer t.mu.Unlock()
 	out := make(map[string]dnsIPName, len(t.m))
 	for k, e := range t.m {
-		if e.expire > now {
+		if max(e.expire, e.ambiguousUntil) <= now {
+			delete(t.m, k)
+			continue
+		}
+		if e.expire > now && e.ambiguousUntil <= now && e.ts <= now+5 {
 			out[k] = *e
 		}
 	}
@@ -448,7 +466,7 @@ func dnsMergeIPNames(out map[string]ipName, snap map[string]dnsIPName) {
 		if ok && (cur.Src == "sni" || cur.Src == "http") {
 			continue
 		}
-		if ok && strings.EqualFold(cur.Name, e.name) {
+		if ok && strings.EqualFold(cur.Name, e.name) && strings.EqualFold(cur.Client, e.mac) {
 			cur.Src = "dns"
 			if e.ts > cur.Ts {
 				cur.Ts = e.ts
@@ -456,7 +474,7 @@ func dnsMergeIPNames(out map[string]ipName, snap map[string]dnsIPName) {
 			out[ip] = cur
 			continue
 		}
-		out[ip] = ipName{Name: e.name, Src: "dns", Ts: e.ts}
+		out[ip] = ipName{Client: e.mac, Name: e.name, Src: "dns", Ts: e.ts}
 	}
 }
 
@@ -769,9 +787,10 @@ type dnsTakeover struct {
 	top   *dnsTopDomains
 	logw  *dnsLogWriter
 
-	arpMu sync.Mutex
-	arp   map[string]string
-	arpAt time.Time
+	arp, ndp   dnsNeighborCache
+	neighEpoch atomic.Uint64
+	v6RetryAt  time.Time // 仅 tickMu 内访问
+	v6Backoff  time.Duration
 
 	wakeCh       chan struct{}
 	tickerActive atomic.Bool
@@ -1309,30 +1328,114 @@ func dnsSystemServers(parent context.Context) []string {
 	return out
 }
 
-func (t *dnsTakeover) macOf(ip net.IP) string {
-	if ip == nil {
-		return ""
+type dnsNeighborCache struct {
+	mu     sync.Mutex
+	epoch  uint64
+	iface  string
+	at     time.Time
+	owners map[string]string
+}
+
+func dnsClientMAC(mac string) bool {
+	return validMAC(mac) && mac != "00:00:00:00:00:00" && !isSimMAC(mac) && strings.ContainsRune("02468ace", rune(mac[1]))
+}
+
+func dnsAddNeighbor(owners map[string]string, ip net.IP, mac string) {
+	mac = strings.ToLower(mac)
+	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsMulticast() || !dnsClientMAC(mac) {
+		return
 	}
-	var mac string
-	if ip4 := ip.To4(); ip4 != nil {
-		t.arpMu.Lock()
-		if t.arp == nil || time.Since(t.arpAt) > 5*time.Second {
-			m := map[string]string{}
-			if f, err := os.Open(neighArpPath); err == nil {
-				parseArpTable(bufio.NewScanner(f), m)
-				f.Close()
+	key := ip.String()
+	if prev, ok := owners[key]; ok && prev != mac {
+		owners[key] = ""
+		return
+	}
+	owners[key] = mac
+}
+
+func dnsNeighbors(iface string, family int) map[string]string {
+	owners := map[string]string{}
+	if !isValidHotspotIfaceName(iface) {
+		return owners
+	}
+	if family == syscall.AF_INET {
+		if b, _, err := readBackupRegular(neighArpPath, 1<<20); err == nil {
+			for _, line := range strings.Split(string(b), "\n") {
+				f := strings.Fields(line)
+				if len(f) != 6 || f[5] != iface {
+					continue
+				}
+				flags, err := strconv.ParseUint(f[2], 0, 32)
+				if err != nil || flags&2 == 0 || flags&4 != 0 {
+					continue
+				}
+				dnsAddNeighbor(owners, net.ParseIP(f[0]).To4(), f[3])
 			}
-			t.arp, t.arpAt = m, time.Now()
+			return owners
 		}
-		mac = t.arp[ip4.String()]
-		t.arpMu.Unlock()
-	} else {
-		mac = neighborMAC(ip)
 	}
-	if isSimMAC(mac) {
+	dev, err := net.InterfaceByName(iface)
+	if err != nil || dev.Index <= 0 {
+		return owners
+	}
+	if rows, err := neigh.Dump(family); err == nil {
+		for _, e := range rows {
+			if e.IfIndex == dev.Index && e.Family == family && e.Usable() {
+				dnsAddNeighbor(owners, e.IP, e.MAC)
+			}
+		}
+	} else if family == syscall.AF_INET6 {
+		if v6, err := DumpNativeIPv6Neighbors(map[int]bool{dev.Index: true}); err == nil {
+			for mac, ips := range v6 {
+				for _, ip := range ips {
+					dnsAddNeighbor(owners, ip, mac)
+				}
+			}
+		}
+	}
+	return owners
+}
+
+func (t *dnsTakeover) macOf(ip net.IP) string {
+	t.mu.Lock()
+	iface, enabled := t.iface, t.cfg.Enabled && t.active
+	t.mu.Unlock()
+	if ip == nil || !enabled || t.stopped() {
 		return ""
 	}
-	return mac
+	cache, family := &t.arp, syscall.AF_INET
+	if ip.To4() == nil {
+		cache, family = &t.ndp, syscall.AF_INET6
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	epoch := t.neighEpoch.Load()
+	if cache.iface != iface || cache.epoch != epoch || time.Since(cache.at) > 2*time.Second {
+		cache.epoch = epoch
+		cache.owners = dnsNeighbors(iface, family)
+		cache.iface, cache.at = iface, time.Now()
+	}
+	return cache.owners[ip.String()]
+}
+
+func (t *dnsTakeover) recordAnswer(ev dnsAnswerEvent) {
+	ev.MAC = strings.ToLower(ev.MAC)
+	if !dnsClientMAC(ev.MAC) {
+		return
+	}
+	t.mu.Lock()
+	enabled := t.cfg.Enabled && t.active
+	t.mu.Unlock()
+	if enabled && !t.stopped() {
+		t.names.record(ev)
+	}
+}
+
+func (t *dnsTakeover) activeBlock(mac, qname string) bool {
+	t.mu.Lock()
+	enabled := t.cfg.Enabled
+	t.mu.Unlock()
+	return enabled && !t.stopped() && t.blocked(mac, qname)
 }
 
 func (t *dnsTakeover) blocked(mac, qname string) bool {
@@ -1458,6 +1561,7 @@ func (t *dnsTakeover) closeForwarderLocked() {
 	t.mu.Unlock()
 	if fwd != nil {
 		fwd.Close()
+		t.neighEpoch.Add(1)
 	}
 }
 
@@ -1743,6 +1847,20 @@ func (t *dnsTakeover) onFakeIPRejected() {
 }
 
 // chooseUpstream custom > tether(各 v4 地址 :53)> system。返回 ("", "") = 都不通
+func (t *dnsTakeover) pointsAtListener(addr string) bool {
+	t.mu.Lock()
+	f := t.fwd
+	t.mu.Unlock()
+	if f != nil {
+		for _, local := range f.ListenAddrs() {
+			if local == addr {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (t *dnsTakeover) chooseUpstream(cfg dnsTKConf, v4 []string) (string, string) {
 	now := t.now()
 	ok := func(addr string) bool {
@@ -1750,7 +1868,7 @@ func (t *dnsTakeover) chooseUpstream(cfg dnsTKConf, v4 []string) (string, string
 		return err == nil
 	}
 	if cfg.Upstream != "" {
-		if up := dnsNormUpstream(cfg.Upstream); up != "" && ok(up) {
+		if up := dnsNormUpstream(cfg.Upstream); up != "" && !t.pointsAtListener(up) && ok(up) {
 			return up, "custom"
 		}
 		return "", ""
@@ -1893,7 +2011,8 @@ func (t *dnsTakeover) tickLocked() {
 	// 1. 转发器: 监听地址变了就重开
 	t.mu.Lock()
 	fwd := t.fwd
-	needRestart := fwd == nil || !sameStrings(t.listen, listen)
+	changed := t.iface != "" && (t.iface != iface || !sameStrings(t.dst4, v4))
+	needRestart := fwd == nil || changed || !sameStrings(t.listen, listen)
 	t.mu.Unlock()
 	if needRestart {
 		if fwd != nil && !t.stopLocked("waiting_hotspot", "") {
@@ -1902,6 +2021,10 @@ func (t *dnsTakeover) tickLocked() {
 		if t.stopped() {
 			return
 		}
+		if changed {
+			t.names.clear()
+		}
+		t.v6Backoff, t.v6RetryAt = 0, time.Time{}
 		nf, got, err := t.openForwarder(listen)
 		if err != nil {
 			t.failOpenLocked("listen: "+err.Error(), false)
@@ -1910,14 +2033,21 @@ func (t *dnsTakeover) tickLocked() {
 		nf.AddLocal(v4)
 		nf.AddLocal(v6)
 		t.mu.Lock()
+		t.iface, t.dst4 = iface, v4
 		t.fwd, t.listen = nf, listen // listen 保持「期望值」, 地址不变就不反复重开
 		t.mu.Unlock()
 		fwd = nf
-		if len(got) == 1 {
+		if len(got) == 1 && len(v6) > 0 {
+			t.scheduleV6Retry(now)
 			v6 = nil
 		}
-	} else if len(fwd.ListenAddrs()) == 1 {
-		v6 = nil // v6 监听没开成(DAD 中等), 只接管 v4
+	} else if len(v6) > 0 && len(fwd.ListenAddrs()) == 1 {
+		if now.Before(t.v6RetryAt) {
+			v6 = nil
+		} else if err := fwd.Listen(v6, t.port); err != nil {
+			t.scheduleV6Retry(now)
+			v6 = nil
+		}
 	}
 	fwd.SetBlockMode(cfg.BlockMode)
 	t.refreshBlocklist(now)
@@ -1941,7 +2071,7 @@ func (t *dnsTakeover) tickLocked() {
 	if cfg.Upstream != "" {
 		wantUp = dnsNormUpstream(cfg.Upstream)
 	}
-	if up == "" || checked.IsZero() || (wantUp != "" && up != wantUp) || (wantUp == "" && kind == "custom") ||
+	if up == "" || checked.IsZero() || (wantUp != "" && (up != wantUp || t.pointsAtListener(wantUp))) || (wantUp == "" && kind == "custom") ||
 		(kind != "tether" && now.Sub(checked) > time.Minute) {
 		nu, nk := t.chooseUpstream(cfg, v4)
 		fwd.SetUpstream(nu)
@@ -1999,7 +2129,8 @@ func (t *dnsTakeover) tickLocked() {
 	t.mu.Lock()
 	curSig := t.ruleSig
 	t.mu.Unlock()
-	if curSig != sig {
+	retry6 := len(v6) > 0 && !t.v6RetryAt.IsZero() && !now.Before(t.v6RetryAt)
+	if curSig != sig || retry6 {
 		if perr != nil {
 			if !t.removeRulesLocked() {
 				return
@@ -2114,7 +2245,7 @@ func (t *dnsTakeover) onForwarderFlush() {
 func (t *dnsTakeover) openForwarder(listen []string) (*dnsForwarder, []string, error) {
 	mk := func() *dnsForwarder {
 		nf := newDNSForwarder()
-		nf.macOf, nf.blocked, nf.onLog, nf.onAnswer = t.macOf, t.blocked, t.onLog, t.names.record
+		nf.macOf, nf.blocked, nf.onLog, nf.onAnswer = t.macOf, t.activeBlock, t.onLog, t.recordAnswer
 		nf.onFlush = t.onForwarderFlush
 		nf.netSig = t.currentUpstreamSig
 		nf.rejectFakeIP = t.shouldRejectUntetheredFakeIP
@@ -2122,20 +2253,22 @@ func (t *dnsTakeover) openForwarder(listen []string) (*dnsForwarder, []string, e
 		return nf
 	}
 	nf := mk()
-	err := nf.Listen(listen, t.port)
-	if err == nil {
-		return nf, listen, nil
-	}
-	nf.Close()
-	if len(listen) == 1 {
-		return nil, nil, err
-	}
-	nf = mk()
 	if err := nf.Listen(listen[:1], t.port); err != nil {
 		nf.Close()
 		return nil, nil, err
 	}
-	return nf, listen[:1], nil
+	if len(listen) > 1 {
+		if err := nf.Listen(listen[1:], t.port); err != nil {
+			return nf, listen[:1], nil
+		}
+	}
+	return nf, listen, nil
+}
+
+// IPv6 地址还在 DAD，或内核暂时不能提供重定向时保留 IPv4，逐步退避重试。
+func (t *dnsTakeover) scheduleV6Retry(now time.Time) {
+	t.v6Backoff = min(dnsTKBackoffMax, max(dnsTKBackoffMin, 2*t.v6Backoff))
+	t.v6RetryAt = now.Add(t.v6Backoff)
 }
 
 func (t *dnsTakeover) lastErrSnapshot() string {
@@ -2197,20 +2330,18 @@ func (t *dnsTakeover) applyLocked(iface, listen4 string, v4, v6 []string, sig st
 		}
 		return
 	}
-	v6st, v6r := "untouched", "热点口没有全局 IPv6 地址, IPv6 DNS 未接管"
-	for _, f := range strings.Fields(last) {
-		if strings.HasPrefix(f, "v6=") {
-			switch strings.TrimPrefix(f, "v6=") {
-			case "0", "":
-			case "unsupported":
-				v6r = "内核/ip6tables 不支持 nat DNAT, IPv6 DNS 未接管(仍由系统处理, dpid 被动嗅探照常)"
-			default:
-				v6st, v6r = "active", ""
-			}
+	v6st, v6r := "untouched", "热点口没有全局 IPv6 地址，IPv6 DNS 未接管"
+	switch v6count {
+	case "0":
+		if !t.v6RetryAt.IsZero() {
+			v6r = "IPv6 地址暂未绑定，使用系统 DNS，稍后重试"
 		}
-	}
-	if len(v6) == 0 && v6st == "untouched" && v6r == "" {
-		v6r = "热点口没有全局 IPv6 地址"
+	case "unsupported":
+		t.scheduleV6Retry(now)
+		v6r = "IPv6 重定向暂不可用，使用系统 DNS，稍后重试"
+	default:
+		t.v6Backoff, t.v6RetryAt = 0, time.Time{}
+		v6st, v6r = "active", ""
 	}
 	t.mu.Lock()
 	t.active, t.healthy, t.state, t.lastErr = true, true, "active", ""
@@ -2469,6 +2600,9 @@ func (t *dnsTakeover) saveDNSTKConfLocked(p map[string]string, written *dnsTKCon
 			c.Upstream = ""
 		case validDNSUpstream(v):
 			c.Upstream = dnsNormUpstream(v)
+			if t.pointsAtListener(c.Upstream) {
+				return actionResp{Error: "bad params", Detail: "upstream matches DNS listener"}
+			}
 		default:
 			return actionResp{OK: false, Error: "bad params", Detail: "upstream must be auto | ip | ip:port"}
 		}
