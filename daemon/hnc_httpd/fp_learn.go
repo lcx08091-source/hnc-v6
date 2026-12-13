@@ -56,6 +56,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/output"
+	"hnc.io/dpid/runfs"
 )
 
 const (
@@ -290,6 +291,7 @@ type fpStore struct {
 	snapshotAt      int64
 	cursor          int64
 	flowsKey        string
+	flowsFile       os.FileInfo
 	seed            map[string]fpSeedEntry
 	seedKey         string
 	imp             map[string]rulepackFP // v5.27 T6: 导入的指纹(data/fp_imported.json), key = fpKeyQ
@@ -535,22 +537,23 @@ func (st *fpStore) pruneBindsLocked(now int64, force bool) {
 // ─── 摄入 dpi_flows.json ─────────────────────────────────────────────
 
 type fpFlowRec struct {
-	Seq      int64  `json:"seq"`
-	Ts       int64  `json:"ts"`
-	MAC      string `json:"mac"`
-	CIP      string `json:"cip"`
-	Sport    int    `json:"sport"`
-	DIP      string `json:"dip"`
-	Dport    int    `json:"dport"`
-	Proto    string `json:"proto"`
-	JA4      string `json:"ja4"`
-	ALPN     string `json:"alpn"`
-	SNI      string `json:"sni"`
-	ECHOuter bool   `json:"ech_outer"`
-	App      string `json:"app"`
-	AppName  string `json:"app_name"`
-	Category string `json:"category"`
-	QTP      string `json:"qtp"` // v5.27 T2
+	sourceSession string // 仅内存传递，避免旧批次在启动识别器中跨代
+	Seq           int64  `json:"seq"`
+	Ts            int64  `json:"ts"`
+	MAC           string `json:"mac"`
+	CIP           string `json:"cip"`
+	Sport         int    `json:"sport"`
+	DIP           string `json:"dip"`
+	Dport         int    `json:"dport"`
+	Proto         string `json:"proto"`
+	JA4           string `json:"ja4"`
+	ALPN          string `json:"alpn"`
+	SNI           string `json:"sni"`
+	ECHOuter      bool   `json:"ech_outer"`
+	App           string `json:"app"`
+	AppName       string `json:"app_name"`
+	Category      string `json:"category"`
+	QTP           string `json:"qtp"` // v5.27 T2
 }
 
 type fpFlowFile struct {
@@ -569,25 +572,32 @@ func (st *fpStore) tick(now time.Time, names map[string]ipName) []fpFlowRec {
 	defer st.tickMu.Unlock()
 	dpiUserRulesRefresh(st.hncDir)
 	var f fpFlowFile
+	session := dpiSession(st.hncDir)
 	p := filepath.Join(st.hncDir, "run", "dpi_flows.json")
 	key := ""
-	if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() && fi.Size() <= fpFlowsMaxBytes {
-		key = strconv.FormatInt(fi.ModTime().UnixNano(), 10) + ":" + strconv.FormatInt(fi.Size(), 10)
+	fi, err := statusFileInfo(p, fpFlowsMaxBytes)
+	if session != "" && err == nil && runfs.ValidRegular(fi) {
+		key = session + ":" + strconv.FormatInt(fi.ModTime().UnixNano(), 10) + ":" + strconv.FormatInt(fi.Size(), 10)
 	}
 	st.mu.Lock()
-	changed := key != "" && key != st.flowsKey
+	changed := key != "" && (key != st.flowsKey || !sameStatusFile(fi, st.flowsFile))
 	st.mu.Unlock()
 	n := now.Unix()
 	valid := false
 	if changed {
-		b, err := readDPIRulesFile(p, fpFlowsMaxBytes)
+		b, err := runfs.ReadRegularTail(p, fi, fpFlowsMaxBytes)
 		valid = err == nil && json.Unmarshal(b, &f) == nil && f.Boot > 0
 		if valid && f.GeneratedAt == 0 {
 			// 旧版文件可能只有逐条时间，实际学习仍须逐条核验。
 			f.GeneratedAt = n
 		}
-		valid = valid && validFlowSample(f.GeneratedAt, n)
+		valid = valid && validFlowSample(f.GeneratedAt, n) && sessionMatches(session, strconv.FormatInt(f.Session, 10))
 	}
+	if session == "" || session != dpiSession(st.hncDir) {
+		valid = false
+		key = ""
+	}
+
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.loadLocked()
@@ -601,14 +611,16 @@ func (st *fpStore) tick(now time.Time, names map[string]ipName) []fpFlowRec {
 			st.cursor = 0
 			st.clearBindingsLocked()
 		}
-		st.flowsKey, st.snapshotAt = key, f.GeneratedAt
+		st.flowsKey, st.snapshotAt, st.flowsFile = key, f.GeneratedAt, fi
+		filterDPINames(names, session)
 		fresh = st.ingestLocked(f.Boot, f.Flows, names, now)
+		for i := range fresh {
+			fresh[i].sourceSession = session
+		}
 	} else if st.flowsKey != "" && (changed || key == "" || !validFlowSample(st.snapshotAt, n)) {
 		st.clearBindingsLocked()
 		st.snapshotAt = 0
-		if key == "" {
-			st.flowsKey = ""
-		}
+		st.flowsKey, st.flowsFile = "", nil
 	}
 	if now.Sub(st.lastPrune) >= fpPruneEvery {
 		st.lastPrune = now

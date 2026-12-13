@@ -34,6 +34,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"math"
 	"math/rand"
 	"net"
@@ -1025,10 +1026,11 @@ func (s *server) purgeSimRuntimeState(targetMAC string) {
 			delete(s.rates, k)
 		}
 	}
-	for k := range s.lastSamples {
-		if matchSim(k) {
-			delete(s.lastSamples, k)
-		}
+	// 黑匣子已在锁内取得此轮采样的只读引用。低频清理时复制，避免与采样并发写同一张表。
+	if len(s.lastSamples) > 0 {
+		kept := maps.Clone(s.lastSamples)
+		maps.DeleteFunc(kept, func(k string, _ rateSample) bool { return matchSim(k) })
+		s.lastSamples = kept
 	}
 	s.rateMu.Unlock()
 

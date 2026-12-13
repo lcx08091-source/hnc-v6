@@ -22,6 +22,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"hnc.io/dpid/runfs"
 )
 
 type jsonCacheEntry struct {
@@ -144,6 +146,14 @@ func (c *jsonFileCache) readSnapshotVersion(path string, exact bool, revision *s
 	}
 	limit := statusJSONLimit(path)
 	st, err := statusFileInfo(path, limit)
+	if err == nil {
+		switch filepath.Base(path) {
+		case "dpi_state.json", "ip_app_map.json", "dpi_ipname.json":
+			if !runfs.ValidRegular(st) {
+				err = os.ErrInvalid
+			}
+		}
+	}
 	if err != nil {
 		c.Invalidate(path)
 		return nil, nil, err

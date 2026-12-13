@@ -795,10 +795,11 @@ func wellKnownSvc(proto string, port int) string {
 }
 
 type ipName struct {
-	Client string
-	Name   string
-	Src    string
-	Ts     int64
+	session string // 仅 dpid 的反查表有代次，独立 DNS 和本机线索不依赖热点
+	Client  string
+	Name    string
+	Src     string
+	Ts      int64
 	// v5.14: dpid 按规则库给域名归的类(DNS 关联: 看不到 SNI 的 QUIC 也能算给应用)
 	App, AppName, Category string
 }
@@ -807,6 +808,7 @@ type ipName struct {
 func (s *server) loadIPNames() map[string]ipName {
 	out := map[string]ipName{}
 	now := time.Now().Unix()
+	session := dpiSession(s.hncDir)
 	path := filepath.Join(s.hncDir, "run", "dpi_ipname.json")
 	if raw, err := s.jsonCache.read(path); err == nil {
 		legacyFresh := freshDPIFile(path, now)
@@ -823,7 +825,11 @@ func (s *server) loadIPNames() map[string]ipName {
 							src = "dns"
 						}
 						ts, _ := toInt64(m["ts"])
-						out[ip] = ipName{Client: asString(m["client"]), Name: name, Src: src, Ts: ts, App: asString(m["app"]),
+						client := asString(m["client"])
+						if session == "" && client != selfDPIClient {
+							continue
+						}
+						out[ip] = ipName{session: session, Client: client, Name: name, Src: src, Ts: ts, App: asString(m["app"]),
 							AppName: asString(m["app_name"]), Category: asString(m["category"])}
 					}
 				}
@@ -831,6 +837,9 @@ func (s *server) loadIPNames() map[string]ipName {
 		}
 	}
 	// DPI v2: DNS 接管开启时, 解析器的权威答案并入(dns_takeover.go; 未开启时零开销)
+	if session != "" && session != dpiSession(s.hncDir) {
+		filterDPINames(out, "")
+	}
 	dnsTKMergeIPNames(s, out)
 	return out
 }
@@ -840,6 +849,10 @@ type ipApp struct{ ID, Name, Category, Client string }
 func (s *server) loadIPApps() map[string]ipApp {
 	out := map[string]ipApp{}
 	now := time.Now().Unix()
+	session := dpiSession(s.hncDir)
+	if session == "" {
+		return out
+	}
 	path := filepath.Join(s.hncDir, "run", "ip_app_map.json")
 	raw, err := s.jsonCache.read(path)
 	if err != nil {
@@ -867,6 +880,9 @@ func (s *server) loadIPApps() map[string]ipApp {
 			name = asString(m["app_id"])
 		}
 		out[ip] = ipApp{ID: asString(m["app_id"]), Name: name, Category: asString(m["category"]), Client: asString(m["client"])}
+	}
+	if session != dpiSession(s.hncDir) {
+		clear(out)
 	}
 	return out
 }
@@ -1181,9 +1197,8 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	names := s.loadIPNames()
-	apps := s.loadIPApps()
-	fpSt, now := fpFor(s.hncDir), time.Now() // v6.x DPI v2
+	names, apps := s.currentAppEvidence()
+	fpSt, now := fpForCurrentSession(s.hncDir), time.Now() // v6.x DPI v2
 	blocked := map[string]bool{}
 	devBlocks, blocksOK, blocksPending := s.blocksForAPI(mac, now) // v6.x: 含时长用完 / 类别封锁的派生项(带 source)
 	for _, l := range s.expandConnBlocks(connBlockFile{Items: devBlocks}) {
@@ -1551,21 +1566,29 @@ type liveAppAcc struct {
 }
 
 var liveAppState struct {
-	mu     sync.Mutex
-	calls  map[string]*liveCall // v5.16: mac → 正在进行的通话
-	snapAt time.Time
-	lastAt time.Time
-	m      map[string]map[string]*liveAppAcc // mac → app id → acc
+	dir, session string
+	mu           sync.Mutex
+	calls        map[string]*liveCall // v5.16: mac → 正在进行的通话
+	snapAt       time.Time
+	lastAt       time.Time
+	m            map[string]map[string]*liveAppAcc // mac → app id → acc
 }
 
 func (s *server) liveAppsByMAC() map[string][]map[string]interface{} {
 	sn := conntrackSnapshot()
 	out := map[string][]map[string]interface{}{}
-	if !sn.readable || !sn.acct {
-		return out
-	}
+	session := dpiSession(s.hncDir)
 	liveAppState.mu.Lock()
 	defer liveAppState.mu.Unlock()
+	// 同一 MAC 和五元组也会在不同热点代次复用。指数平滑和通话均只能属于当前会话。
+	if liveAppState.dir != s.hncDir || liveAppState.session != session || session == "" || !sn.readable || !sn.acct || sn.partial || sn.err != "" {
+		liveAppState.dir, liveAppState.session = s.hncDir, session
+		liveAppState.m, liveAppState.calls = nil, nil
+		liveAppState.snapAt, liveAppState.lastAt = time.Time{}, time.Time{}
+	}
+	if !sn.readable || !sn.acct || sn.partial || sn.err != "" || !sessionCovers(session, sn.deltaStart.UnixNano()) {
+		return out
+	}
 	if liveAppState.m == nil {
 		liveAppState.m = map[string]map[string]*liveAppAcc{}
 	}
@@ -1576,8 +1599,8 @@ func (s *server) liveAppsByMAC() map[string][]map[string]interface{} {
 				owner[ip] = mac
 			}
 		}
-		names := s.loadIPNames()
-		apps := s.loadIPApps()
+		names, apps := s.currentAppEvidence()
+		fpSt := fpForCurrentSession(s.hncDir)
 		inst := map[string]map[string]*liveAppAcc{}
 		callNow := map[string]liveCall{}
 		for _, e := range sn.entries {
@@ -1597,7 +1620,7 @@ func (s *server) liveAppsByMAC() map[string][]map[string]interface{} {
 			a, ok := appForIP(e.Dst, flowApps, flowNames)
 			if !ok && !isPrivateIP(e.Dst) { // v6.x DPI v2: 无域名连接按指纹/用户纠正归属
 				var fa flowAttr
-				if fa, ok = fpFor(s.hncDir).attribute(k, flowApps, flowNames, sn.at, mac); ok {
+				if fa, ok = fpSt.attribute(k, flowApps, flowNames, sn.at, mac); ok {
 					a = fa.App
 				}
 			}
@@ -1654,6 +1677,11 @@ func (s *server) liveAppsByMAC() map[string][]map[string]interface{} {
 		updateCallsLocked(callNow, sn.at)
 		liveAppState.snapAt = sn.at
 		liveAppState.lastAt = sn.at
+	}
+	if session != dpiSession(s.hncDir) {
+		liveAppState.m, liveAppState.calls = nil, nil
+		liveAppState.snapAt, liveAppState.lastAt = time.Time{}, time.Time{}
+		return out
 	}
 	for mac, accs := range liveAppState.m {
 		var list []*liveAppAcc

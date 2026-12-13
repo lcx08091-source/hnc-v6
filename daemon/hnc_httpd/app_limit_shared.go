@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/output"
+	"hnc.io/dpid/runfs"
 )
 
 const (
@@ -220,13 +221,17 @@ func appLimitIPs(m map[string][]string, mac, app string) []string {
 func loadIPAppFlat(hncDir string) map[string][]string {
 	noteAppLimitDir(hncDir)
 	out := map[string][]string{}
+	session := dpiSession(hncDir)
+	if session == "" {
+		return out
+	}
 	f, err := os.OpenFile(filepath.Join(hncDir, ipAppMapFlatRelPath), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return out
 	}
 	defer f.Close()
 	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() > 1<<20 || !freshDPIObservation(st.ModTime().Unix(), time.Now().Unix()) {
+	if err != nil || !runfs.ValidRegular(st) || st.Size() > 1<<20 || !freshDPIObservation(st.ModTime().Unix(), time.Now().Unix()) {
 		return out
 	}
 	seen := map[string]bool{}
@@ -256,7 +261,7 @@ func loadIPAppFlat(hncDir string) map[string][]string {
 		seen[k] = true
 		out[key] = append(out[key], fs[0])
 	}
-	if sc.Err() != nil {
+	if sc.Err() != nil || !runfs.StillSource(filepath.Join(hncDir, ipAppMapFlatRelPath), st) || session != dpiSession(hncDir) {
 		return map[string][]string{}
 	}
 	return out

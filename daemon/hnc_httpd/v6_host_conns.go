@@ -1882,9 +1882,8 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 	ifSnap := hostConnLocalIfaceSnapshot(hsIface)
 	nameByMAC, macByIP := scalpelBuildDeviceDirectory(s)
 	v6PfxOwners := scalpelBuildTetherV6PrefixOwners(macByIP, hsIP, ifSnap, procSnap)
-	names := s.loadIPNames()
-	apps := s.loadIPApps()
-	fpSt, now := fpFor(s.hncDir), time.Now()
+	names, apps := s.currentAppEvidence()
+	fpSt, now := fpForCurrentSession(s.hncDir), time.Now()
 
 	isGatewayAddr := func(ip string) bool {
 		return scalpelIsSelfLocalAddr(ip, hsIP, ifSnap, procSnap)

@@ -35,7 +35,7 @@ func snapshotSelfPolicy(s *server) selfStudioPolicy {
 // 缓存只保存原始快照。每次响应按当前时间计算可观测性，避免采集停止后永久显示活跃。
 func (s *server) dpiObservation() map[string]any {
 	raw, _ := s.jsonCache.read(filepath.Join(s.hncDir, "run", "dpi_state.json"))
-	return normalizeDPIState(s.simMergeDPIState(raw), time.Now())
+	return s.observeDPI(raw, time.Now())
 }
 
 func (s *server) apiAppsOverview(w http.ResponseWriter, r *http.Request) {

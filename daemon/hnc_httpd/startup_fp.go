@@ -595,23 +595,24 @@ type startupImported struct {
 }
 
 type startupStore struct {
-	mu        sync.Mutex
-	hncDir    string
-	loaded    bool
-	loadErr   error
-	revision  os.FileInfo
-	table     *startupTable
-	seg       *startupSegmenter
-	cursor    startupCursor
-	stats     startupStats
-	model     *startupModel
-	modelAt   int64
-	impKey    string
-	imported  map[string]startupImported
-	rec       *startupRecognizer
-	events    []startupEvent
-	lastLearn time.Time
-	learning  bool
+	sourceSession string
+	mu            sync.Mutex
+	hncDir        string
+	loaded        bool
+	loadErr       error
+	revision      os.FileInfo
+	table         *startupTable
+	seg           *startupSegmenter
+	cursor        startupCursor
+	stats         startupStats
+	model         *startupModel
+	modelAt       int64
+	impKey        string
+	imported      map[string]startupImported
+	rec           *startupRecognizer
+	events        []startupEvent
+	lastLearn     time.Time
+	learning      bool
 }
 
 var startupStores struct {
@@ -953,6 +954,15 @@ func (st *startupStore) observe(recs []fpFlowRec, now time.Time) {
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	session := recs[0].sourceSession
+	if session != "" && session != dpiSession(st.hncDir) {
+		return
+	}
+	if st.sourceSession != session {
+		// 仅丢弃尚未形成事件的临时窗口，已落盘模型和历史事件都保留。
+		st.rec = newStartupRecognizer()
+		st.sourceSession = session
+	}
 	st.loadLocked()
 	m := st.modelLocked(now.Unix())
 	if len(m.apps) == 0 {

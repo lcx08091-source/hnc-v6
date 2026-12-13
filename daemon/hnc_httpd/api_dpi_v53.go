@@ -49,7 +49,7 @@ func normalizeDPIState(raw interface{}, now time.Time) map[string]interface{} {
 func (s *server) apiDPIState(w http.ResponseWriter, r *http.Request) {
 	path := filepath.Join(s.hncDir, "run", "dpi_state.json")
 	raw, err := s.jsonCache.read(path)
-	state := normalizeDPIState(s.simMergeDPIState(raw), time.Now())
+	state := s.observeDPI(raw, time.Now())
 	response := map[string]interface{}{
 		"available":         false,
 		"capture_available": state["capture_available"],

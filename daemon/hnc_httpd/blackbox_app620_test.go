@@ -117,6 +117,13 @@ func TestBlackboxCurrentApp620(t *testing.T) {
 				t.Fatalf("应归于 %q，帧=%q 事件=%q 原因=%s", id, frame.ActiveAppID, inc.ActiveAppID, inc.RootCauseZh)
 			}
 			if id != "" {
+				// 即使握手文件尚未改变，进入换代也不能复用上一帧的缓存。
+				set := holdDPISession620(t, dir)
+				set("reset", f.log.Session)
+				if blocked, _ := s.SampleBlackboxOnce(now.Add(100 * time.Millisecond)); blocked.ActiveAppID != "" || blocked.CulpritMAC != mac {
+					t.Fatalf("换代仍用缓存应用或丢失设备 %+v", blocked)
+				}
+				set("ready", f.log.Session)
 				// 连接表尚未刷新时重绑，清空过的握手文件必须立即使上一帧的应用失效。
 				f.log.Session = now.UnixNano()
 				f.log.Flows = nil

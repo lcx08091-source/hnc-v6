@@ -392,7 +392,13 @@ func appLimitPending(hncDir, detail string) actionResp {
 // loadAppLimitMapsWithUserRules 将 data/dpi_user_rules.json 用户纠正规则(含 user:xxx 自定义应用)
 // 合并进应用限速的 app_id→IP 候选表与 IP→应用共享判据表, 与 bin/apply_app_limits.sh 严格同源。
 func loadAppLimitMapsWithUserRules(hncDir string, names map[string]ipName, now time.Time) (map[string][]string, map[string]string) {
+	session := dpiSession(hncDir)
 	appIPs := loadIPAppFlat(hncDir)
+	if session != dpiSession(hncDir) {
+		session = ""
+		clear(appIPs)
+	}
+	filterDPINames(names, session)
 	nameApp := ipNameAppMapForDir(hncDir, names)
 	userRules := readDPIUserRules(hncDir)
 	if len(userRules) == 0 {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/output"
+	"hnc.io/dpid/runfs"
 	"hnc.io/dpid/shm"
 )
 
@@ -56,7 +57,7 @@ type deviceAddressClaim struct {
 // 只判断是否能采纳目录中的近期地址证据。链路本身能否观测流量由
 // CaptureObservation 单独判断。无时间戳的历史快照必须有新鲜的文件时间。
 func currentDPIClientSource(root map[string]any, path string, now int64) bool {
-	if root == nil {
+	if root == nil || !sessionMatches(runfs.HotspotSession(filepath.Dir(path)), root["hotspot_session_ns"]) {
 		return false
 	}
 	if raw, has := root["mode"]; has && raw != "" && raw != "ok" {

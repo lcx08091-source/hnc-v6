@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/output"
+	"hnc.io/dpid/runfs"
 )
 
 // 累计榜和指数平滑值都可能跨越热点重绑。黑匣子只接受当前会话内
@@ -79,9 +80,12 @@ func (s *server) blackboxCurrentApps(now time.Time, devices os.FileInfo, devs ma
 		return nil
 	}
 	root, _ := raw.(map[string]any)
+	if !sessionMatches(dpiSession(s.hncDir), root["hotspot_session_ns"]) {
+		return nil
+	}
 	path := filepath.Join(run, "dpi_flows.json")
 	flows, err := statusFileInfo(path, fpFlowsMaxBytes)
-	if err != nil {
+	if err != nil || !runfs.ValidRegular(flows) {
 		return nil
 	}
 	hotspot, err := statusFileInfo(filepath.Join(run, "hnc_state"), 128)
@@ -101,7 +105,7 @@ func (s *server) blackboxCurrentApps(now time.Time, devices os.FileInfo, devs ma
 	if sameLog {
 		next.log = old.log
 	} else {
-		b, _, err := readRegularSnapshot(path, flows, fpFlowsMaxBytes)
+		b, err := runfs.ReadRegularTail(path, flows, fpFlowsMaxBytes)
 		if err != nil {
 			return nil
 		}

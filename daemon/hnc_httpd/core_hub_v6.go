@@ -1677,6 +1677,7 @@ func (h *CoreHub) pollDpiShmVector(now time.Time) dpiShmReadResult {
 		return out
 	}
 
+	out = h.srv.currentDPIFrame(out)
 	if out.Valid {
 		h.shmSeqlockHits.Add(1)
 	} else {
@@ -2179,7 +2180,7 @@ func (s *server) readDpiShmSnapshotReadonly(now time.Time) dpiShmReadResult {
 			}
 		}
 	}
-	return dpiShmReadResult{
+	return s.currentDPIFrame(dpiShmReadResult{
 		Valid:         true,
 		Attached:      true,
 		Mmapped:       r.IsMmapped(),
@@ -2194,7 +2195,7 @@ func (s *server) readDpiShmSnapshotReadonly(now time.Time) dpiShmReadResult {
 		HeaderFlags:   hdr.Flags,
 		Source:        "shm_seqlock",
 		ByMAC:         byMAC,
-	}
+	})
 }
 
 // mergeLiveObservationsReadonly 纯内存只读叠加 SHM 活跃槽位(或回退 dpi_state.json), 绝不写 data/devices.json(严守 m4_owner 唯一写者铁律)。
