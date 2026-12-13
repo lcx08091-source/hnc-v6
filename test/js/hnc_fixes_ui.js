@@ -1241,6 +1241,59 @@ cases['day-stats-no-sample'] = async function () {
   assert(elements['#day-tx'].textContent === '—' && statsErrors.today, '不完整的流量统计不可作为当前读数');
 };
 
+cases['host-read-generation'] = async function () {
+  const V6 = { host: { privacy: {}, power: {}, traffic: {}, appSheet: {} }, mutUntil: { hostFw: 0, selfCap: 0 } };
+  const req = [];
+  const names = ['v6LoadHostTraffic', 'v6LoadHostPrivacy', 'v6LoadHostPower', 'v6LoadHostFirewall'];
+  names.push('v6HostRead', 'v6HostRefreshFeedback');
+  const h = loadSafe(js('vector_v6'), names, {
+    V6, S: { page: 'stats' }, V6_API: {}, errText: e => e.message, v6ApplyHostFirewallData: r => { V6.host.firewall = r; },
+    api: { get: () => new Promise((resolve, reject) => req.push({ resolve, reject })) }
+  });
+  assert(h.v6HostRefreshFeedback([{}, null], ['流量', '耗电']).tone === 'warn', '部分读取失败不得提示全部已刷新');
+  assert(h.v6HostRefreshFeedback([{ cached: true }], ['耗电']).text.includes('缓存'), '刷新时提示数据来自缓存');
+  assert(h.v6HostRefreshFeedback([{ sync_dirty: true }], ['防火墙']).tone === 'warn', '未同步的防火墙须提示');
+  for (const [kind, name, field] of [
+    ['power', 'v6LoadHostPower', 'apps'], ['privacy', 'v6LoadHostPrivacy', 'findings'],
+    ['traffic', 'v6LoadHostTraffic', 'apps'], ['fw', 'v6LoadHostFirewall', 'uid_rules']
+  ]) {
+    const reqOk = id => ({ ok: true, available: true, [field]: [{ id }], blocked_domains: [], summary: {}, device_summary: {} });
+    const state = () => V6.host[kind === 'fw' ? 'firewall' : kind];
+    const older = h[name](false), newer = h[name](true);
+    req.pop().resolve(reqOk(2)); await newer;
+    req.pop().resolve(reqOk(1)); await older;
+    assert(state()[field][0].id === 2, kind + ' 迟到快照不可覆盖手动刷新的结果');
+    const bad = h[name](true);
+    req.pop().resolve({});
+    assert(await bad === null && V6.host[kind + 'Err'] && state()[field][0].id === 2, kind + ' 无效回包不能算刷新成功');
+    const deny = h[name](true);
+    req.pop().resolve({ ...reqOk(4), available: false, reason_code: 'unavailable' });
+    assert(await deny === null && V6.host[kind + 'Err'] && state()[field][0].id === 2, kind + ' 无权限时不丢失旧快照');
+    const restored = h[name](false);
+    req.pop().resolve(reqOk(3)); await restored;
+    assert(!V6.host[kind + 'Err'] && state()[field][0].id === 3, kind + ' 重读成功后解除失败提示');
+  }
+};
+
+cases['privacy-read-recovery'] = async function () {
+  const lg = { events: [], whitelist: [] }, V6 = { lg, apiSupported: {}, mutUntil: { lg: 0 } };
+  let reply = {}, updates = 0;
+  const h = loadSafe(js('vector_v6'), ['v6LoadLeakGuard', 'v6LeakStreamHtml', 'v6LeakSummaryInnerHtml'], {
+    V6, V6_API: {}, S: { page: 'stats' }, v6LeakRead: null, escapeHtml: String, num: n => Number(n) || 0,
+    api: { get: async () => reply }, backgroundReadsAllowed: () => true, errText: e => e.message,
+    v6RefreshDevicesBannerDom: () => {}, v6FilteredLeakEvents: () => [],
+    v6ApplyLeakGuardData: r => { updates++; lg.loadedAt = Date.now(); lg.readErr = ''; lg.events = r.events; }
+  });
+  assert(h.v6LeakStreamHtml().includes('等待') && !h.v6LeakSummaryInnerHtml().includes('0'), '未加载不显示零告警');
+  assert(await h.v6LoadLeakGuard(true) === null && !updates && lg.readErr, '缺少记录数组不能认作已刷新');
+  assert(h.v6LeakSummaryInnerHtml().includes('失败') && h.v6LeakStreamHtml().includes('刷新'), '失败状态必须可见');
+  reply = { ok: true, events: [] };
+  assert(await h.v6LoadLeakGuard(true) === reply && updates === 1, '恢复后正常展示');
+  assert(h.v6LeakStreamHtml().includes('当前可见') && !h.v6LeakStreamHtml().includes('隐私安全'), '零告警不等同安全结论');
+  reply = { ok: false, events: [] };
+  assert(await h.v6LoadLeakGuard(true) === null && h.v6LeakSummaryInnerHtml().includes('已保留'), '不可用时保留旧数据并标明确已过期');
+};
+
 async function main() {
   const names = Object.keys(cases);
   if (which === '--list') { console.log(names.join(' ')); return; }

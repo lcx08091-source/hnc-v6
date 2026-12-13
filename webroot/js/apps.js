@@ -119,9 +119,9 @@ function selfStudioCardHtml() {
     : '<span class="badge ' + (report.cls === 'warn' ? 'b-warn' : 'b-gray') + '">' + report.v + (report.cls === 'warn' ? ' · ' + report.s : '') + '</span>';
   var recipe = S.studioRecipeOpen ? (
     '<div class="studio-recipe">' +
-      '<div class="studio-step"><b>1</b><span><b>零样本即刻生效</b>：无任何本机样本时，8 跳 DNS CNAME 专属链回溯与 120ms 门控时间因果突发传播（<span class="mono">CausalBurstEngine</span>）自动覆盖并发无 SNI / ECH 流。</span></div>' +
-      '<div class="studio-step"><b>2</b><span><b>1~3 条极少样本原型激活</b>：告别旧版 ≥50 条高门槛，IDF-Jaccard 离散栈特征 + 8 包归一化 SPLT 余弦质心（<span class="mono">PrototypeStore</span>）冷启动 1~2 次即可建立专属应用原型。</span></div>' +
-      '<div class="studio-step"><b>3</b><span><b>亮屏采集</b>：亮屏无感采集双路 <span class="mono">/proc/net</span> UID 真值，熄屏 25 秒自动增量蒸馏去瞬态 <span class="mono">TLSFP + QUICGeom</span> 指纹并热同步热点。</span></div>' +
+      '<div class="studio-step"><b>1</b><span><b>应用归属</b> · 利用可见的 DNS、握手特征与连接时间推断应用。加密或多应用共用地址会影响结果。</span></div>' +
+      '<div class="studio-step"><b>2</b><span><b>实验训练数据</b> · 自训可保存 IDF-Jaccard 和 SPLT 原型，当前未用于在线识别。数量仅代表已训练的应用。</span></div>' +
+      '<div class="studio-step"><b>3</b><span><b>亮屏采集</b> · 依照可见的本机连接与 UID 生成样本。熄屏后暂停并按需蒸馏，结果以采集接口和同步状态为准。</span></div>' +
     '</div>'
   ) : '';
   var c = S.selfCfg || {};
@@ -134,7 +134,7 @@ function selfStudioCardHtml() {
           '<button type="button" class="studio-guide-pill press" data-act="studio-recipe">' + (S.studioRecipeOpen ? '收起原理' : '引擎原理') + '</button>' +
         '</div>' +
         '<div class="studio-badge-line">' + badge + '</div>' +
-        '<div class="studio-sub">亮屏无感采训 + 熄屏自动蒸馏 · K≥1 少样本 IDF-Jaccard/SPLT 原型与 TLSFP 稳定栈引擎</div>' +
+        '<div class="studio-sub">按采集策略记录本机样本，蒸馏后尝试同步指纹与启动特征</div>' +
       '</div>' +
     '</div>' +
     '<div class="studio-mode-bar">' +
@@ -142,11 +142,11 @@ function selfStudioCardHtml() {
     '</div>' +
     (st.counters ? '<div class="studio-metrics">' +
       '<div class="studio-m"><span class="l">累计真值样本</span><b class="num">' + smp + '</b><small>' + (appCnt ? appCnt + ' 个本机应用' : '按可见 UID 归属') + '</small></div>' +
-      '<div class="studio-m"><span class="l">少样本应用原型</span><b class="num">' + protoApps + '</b><small>专属栈 ' + fpUse + ' · 按实测数据更新</small></div>' +
+      '<div class="studio-m"><span class="l">实验训练原型</span><b class="num">' + protoApps + '</b><small>未用于在线识别 · 可用指纹 ' + fpUse + ' 个</small></div>' +
       '<div class="studio-m"><span class="l">冷启动与扩展规则</span><b class="num">' + (suCnt + domCnt) + '</b><small>启动 ' + suCnt + ' · 域名 ' + domCnt + '</small></div>' +
       '<div class="studio-m"><span class="l">自训网卡</span><b class="mono" style="font-size:12.5px">' + esc(ifTxt) + '</b><small>' + esc(ifNote) + '</small></div>' +
     '</div>' : '<div class="note">自训统计暂不可用</div>') +
-    (distObj && distObj.ts ? '<div class="note" style="margin-top:4px">最近蒸馏：' + esc(ago(distObj.ts)) + ' · 扫描 ' + num(distObj.samples_read) + ' 条样本 · 专属指纹 ' + num(distObj.exclusive_fps) + ' 个 · 少样本原型 ' + num(distObj.prototype_apps, protoApps) + ' 个</div>' : '') +
+    (distObj && distObj.ts ? '<div class="note" style="margin-top:4px">最近蒸馏：' + esc(ago(distObj.ts)) + ' · 扫描 ' + num(distObj.samples_read) + ' 条样本 · 专属指纹 ' + num(distObj.exclusive_fps) + ' 个 · 实验原型 ' + (Number.isFinite(distObj.prototype_apps) ? distObj.prototype_apps : '—') + ' 个</div>' : '') +
     '<div class="studio-actions studio-actions-2col">' +
       '<button type="button" class="btn pri press" data-act="studio-distill">立即蒸馏并同步热点</button>' +
       '<button type="button" class="btn sec press" data-act="studio-export">导出规则包</button>' +
