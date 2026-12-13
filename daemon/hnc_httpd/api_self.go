@@ -17,6 +17,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -25,6 +26,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+
+	"hnc.io/dpid/output"
 )
 
 func (s *server) selfFlagPath() string {
@@ -47,144 +51,117 @@ func (s *server) autoPromoteFlagPath() string {
 // apiSelf returns just the `self` block from dpi_state.json. Cheaper
 // than the full /api/dpi_state for WebUI tabs that only need self.
 func (s *server) apiSelf(w http.ResponseWriter, r *http.Request) {
-	_, selfErr := os.Stat(s.selfFlagPath())
-	selfEnabled := selfErr == nil
-	path := filepath.Join(s.hncDir, "run", "dpi_state.json")
-	raw, err := readJSON(path)
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"available": false,
-			"enabled":   selfEnabled,
-			"error":     err.Error(),
-		})
-		return
+	now := time.Now().Unix()
+	res := map[string]any{
+		"available":            false,
+		"enabled":              output.ControlFlagEnabled(s.selfFlagPath()),
+		"auto_expand_enabled":  output.ControlFlagEnabled(s.autoExpandFlagPath()),
+		"auto_promote_enabled": output.ControlFlagEnabled(s.autoPromoteFlagPath()),
 	}
-	m, ok := raw.(map[string]interface{})
+	b, err := readDPIRulesFile(filepath.Join(s.hncDir, "run", "dpi_state.json"), 8<<20)
+	var state struct {
+		GeneratedAt int64          `json:"generated_at"`
+		Self        map[string]any `json:"self"`
+	}
+	switch {
+	case err != nil:
+		res["error"] = err.Error()
+	case json.Unmarshal(b, &state) != nil || state.Self == nil:
+		res["error"] = "本机采集状态尚未生成"
+	case !currentSelfSample(state.GeneratedAt, now):
+		res["error"] = "本机采集状态已过期"
+	default:
+		observed, _ := toInt64(state.Self["observed_at"])
+		if observed != 0 && !currentSelfSample(observed, now) {
+			res["error"] = "本机采集样本已过期"
+		} else {
+			res["available"] = true
+			res["self"] = state.Self
+		}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// 所有开关先完整校验再进入同一策略事务。无效请求不读取、不写入策略和运行授权。
+func studioToggleValue(w http.ResponseWriter, r *http.Request) (bool, bool) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST only"})
+		return false, false
+	}
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	invalid := func() (bool, bool) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "expected one enabled boolean"})
+		return false, false
+	}
+	tok, err := d.Token()
+	if err != nil || tok != json.Delim('{') {
+		return invalid()
+	}
+	var enabled *bool
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return invalid()
+		}
+		if key == "enabled" {
+			if enabled != nil || d.Decode(&enabled) != nil || enabled == nil {
+				return invalid()
+			}
+		} else {
+			var ignored json.RawMessage
+			if d.Decode(&ignored) != nil {
+				return invalid()
+			}
+		}
+	}
+	end, err := d.Token()
+	if err != nil || end != json.Delim('}') || enabled == nil || d.Decode(new(any)) != io.EOF {
+		return invalid()
+	}
+	return *enabled, true
+}
+
+func (s *server) studioToggle(w http.ResponseWriter, r *http.Request, kind string) {
+	enabled, ok := studioToggleValue(w, r)
 	if !ok {
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"available": false,
-			"enabled":   selfEnabled,
-			"error":     "dpi_state.json: top-level not an object",
-		})
 		return
 	}
-	selfBlock, _ := m["self"]
-	// v5.6.0-rc6: include the auto-expand flag state so the WebUI can
-	// reflect it in the settings toggle on initial load (without an extra
-	// round-trip).
-	_, aeErr := os.Stat(s.autoExpandFlagPath())
-	autoExpandEnabled := aeErr == nil
-	_, apErr := os.Stat(s.autoPromoteFlagPath())
-	autoPromoteEnabled := apErr == nil
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"available":            true,
-		"enabled":              selfEnabled,
-		"self":                 selfBlock, // may be nil if disabled / not yet populated
-		"auto_expand_enabled":  autoExpandEnabled,
-		"auto_promote_enabled": autoPromoteEnabled,
+	result, err := changeStudioPolicy(s, !enabled, func(next *selfStudioPolicy, now time.Time) {
+		switch kind {
+		case "expand":
+			next.AutoExpand = enabled
+		case "promote":
+			next.AutoPromote = enabled
+		default:
+			// 打开已存在的快训不会偷偷延长租约或改成常驻授权。
+			if enabled && next.Mode == "lease_15m" {
+				return
+			}
+			next.Mode = "off"
+			if enabled {
+				next.Mode = "smart_screen"
+			}
+			next.PrevMode = next.Mode
+			next.LeaseEndUnix = 0
+		}
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "本机采集策略未完全应用", "detail": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "status": result.Status, "enabled": enabled, "mode": result.Mode,
+		"self_capture_enabled": result.SelfCaptureEnabled, "capture_requested": result.CaptureRequested, "dpid_synced": result.Synced,
 	})
 }
 
-// flipFlagFile is the shared implementation for any "POST /api/x/toggle"
-// endpoint that maps a boolean to the presence/absence of a flag file.
-// Centralized in v5.6.0-rc6 so adding more toggle endpoints (auto-expand,
-// future v5.7 candidate-approval, etc) doesn't grow boilerplate.
-//
-// note: short human-readable hint for the response (e.g. "dpid picks up
-// the change within 5s on its next sampler tick").
-func (s *server) flipFlagFile(w http.ResponseWriter, r *http.Request, flagPath, note string) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		http.Error(w, "POST only", http.StatusMethodNotAllowed)
-		return
-	}
-	var body struct {
-		Enabled *bool `json:"enabled"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	if body.Enabled == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing 'enabled' field"})
-		return
-	}
-	if *body.Enabled {
-		if err := writeFileAtomic(flagPath, []byte("enabled\n")); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-			return
-		}
-	} else {
-		if err := os.Remove(flagPath); err != nil && !os.IsNotExist(err) {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-			return
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status":  "ok",
-		"enabled": *body.Enabled,
-		"note":    note,
-	})
-}
-
-// apiSelfToggle is the POST endpoint that flips the self_capture flag.
-// body: {"enabled": true | false}. Empty body / missing key is rejected.
-func (s *server) apiSelfToggle(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		http.Error(w, "POST only", http.StatusMethodNotAllowed)
-		return
-	}
-	var body struct {
-		Enabled *bool `json:"enabled"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Enabled == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing 'enabled' field"})
-		return
-	}
-	mode := "off"
-	if *body.Enabled {
-		mode = "smart_screen"
-		studioMu.Lock()
-		ensureStudioPolicyLocked(s)
-		if studioPolicy.Mode == "lease_15m" {
-			mode = "lease_15m"
-		}
-		studioMu.Unlock()
-		if mode == "smart_screen" {
-			_ = actionSelfStudioStart(s, map[string]string{"mode": mode})
-		}
-	} else {
-		_ = actionSelfStudioStart(s, map[string]string{"mode": "off"})
-	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status":  "ok",
-		"enabled": *body.Enabled,
-		"mode":    mode,
-		"note":    "synced with unified screen-aware resident controller",
-	})
-}
-
+func (s *server) apiSelfToggle(w http.ResponseWriter, r *http.Request) { s.studioToggle(w, r, "self") }
 func (s *server) apiAutoExpandToggle(w http.ResponseWriter, r *http.Request) {
-	s.flipFlagFile(w, r, s.autoExpandFlagPath(),
-		"auto-expander goroutine will pick up the change within 60s on its next tick")
-	studioMu.Lock()
-	ensureStudioPolicyLocked(s)
-	_, err := os.Stat(s.autoExpandFlagPath())
-	studioPolicy.AutoExpand = err == nil
-	saveStudioPolicyLocked(s.hncDir)
-	studioMu.Unlock()
+	s.studioToggle(w, r, "expand")
 }
-
 func (s *server) apiAutoPromoteToggle(w http.ResponseWriter, r *http.Request) {
-	s.flipFlagFile(w, r, s.autoPromoteFlagPath(),
-		"candidate goroutine will pick up the change within 60s on its next tick")
-	studioMu.Lock()
-	ensureStudioPolicyLocked(s)
-	_, err := os.Stat(s.autoPromoteFlagPath())
-	studioPolicy.AutoPromote = err == nil
-	saveStudioPolicyLocked(s.hncDir)
-	studioMu.Unlock()
+	s.studioToggle(w, r, "promote")
 }
 
 // apiSelfIfaces returns the current /sys/class/net enumeration filtered
