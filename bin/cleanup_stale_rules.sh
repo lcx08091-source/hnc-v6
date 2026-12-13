@@ -106,6 +106,13 @@ csr_time_ok() {
 csr_generation() {
     sh "$JSON" device-generation "$RULES" "$mid" "$iface"
 }
+# 空闲记录来自已成功的弱网关闭操作，不再持有队列。只接受同代的原始回执。
+# 真正的文件删除仍由 tc_manager remove 在双向撤销核实后完成。
+csr_delay_idle() {
+    local file="$HNC_DIR/run/tc_delay_$mid"
+    { [ ! -e "$file" ] && [ ! -L "$file" ]; } ||
+        [ "$(tc_marker_value "$file")" = "$iface $idx 0 0 0 none" ]
+}
 csr_ttl() {
     local days rc=0
     days=$(sh "$JSON" get-top "$RULES" stale_rule_ttl_days) || rc=$?
@@ -169,6 +176,7 @@ csr_unshared() {
     tc_app_recorded_parent "$HNC_DIR/run" "$iface" "$cid" || rc=$?
     case "$rc" in 0) return 1 ;; 1) ;; *) return 2 ;; esac
     [ ! -e "$HNC_DIR/run/tc_limit_repair_$mid" ] && [ ! -L "$HNC_DIR/run/tc_limit_repair_$mid" ] || return 2
+    if [ "$1" = before ]; then csr_delay_idle; return $?; fi
     [ ! -e "$HNC_DIR/run/tc_delay_$mid" ] && [ ! -L "$HNC_DIR/run/tc_delay_$mid" ] || return 1
 }
 csr_defer() { stop_cleanup 14 "$mac $1"; }
@@ -498,7 +506,7 @@ while read -r kind mac ip online mid down enabled shared qos present saved prote
         [ "$ttl_days" = "$(csr_ttl)" ] || csr_defer ttl_changed
     fi
     # 正在恢复的弱网动作仍可持有队列。跳过该台，不应挡住本批的其他设备。
-    if [ "$mid" != 0 ] && { [ -e "$HNC_DIR/run/tc_delay_$mid" ] || [ -L "$HNC_DIR/run/tc_delay_$mid" ]; }; then
+    if [ "$mid" != 0 ] && ! csr_delay_idle; then
         skipped_protected=$((skipped_protected + 1))
         continue
     fi
@@ -512,14 +520,14 @@ while read -r kind mac ip online mid down enabled shared qos present saved prote
     csr_offline || check=$?
     case "$check" in 1) skipped_online=$((skipped_online + 1)); continue ;; 0) ;; *) csr_defer offline_unknown ;; esac
     check=0
-    csr_unshared || check=$?
+    csr_unshared before || check=$?
     case "$check" in 1) skipped_protected=$((skipped_protected + 1)); continue ;; 0) ;; *) csr_defer shared_unknown ;; esac
     csr_slot_matches || csr_defer slot_conflict
     csr_current && [ "$generation" = "$(csr_generation)" ] || csr_defer changed
     # 普通 clear 还会把保留的限速写成零。过期清理先仅撤销系统规则，
     # 所有读回通过后才一次性删记录，期间重新上线或配置变化都能按原意重放。
     if [ "$mid" != 0 ]; then csr_remove || csr_defer clear_failed; fi
-    csr_current && csr_unshared && csr_offline && current=$(hnc_clock_now) && csr_time_ok "$current" &&
+    csr_current && csr_unshared after && csr_offline && current=$(hnc_clock_now) && csr_time_ok "$current" &&
         { [ "$mac" = "$confirmed_mac" ] || [ "$last_seen" -lt "$((current - ttl_days * 86400))" ]; } ||
         csr_defer changed_after_clear
     sh "$JSON" del-device "$RULES" "$mac" "$generation" >> "$LOG" 2>&1 || csr_defer delete_failed

@@ -760,7 +760,8 @@ func TestHTTPTCKernel(t *testing.T) {
 	forward(false)
 	act("rule_set", "rate_down", "3mbit", "rate_up", "2mbit")
 	// 用真实规则验证手动清理。此前该设备曾开关过弱网、SQM 与黑名单。
-	// 先尝试清理在线机，再停止发流并清空来宾专属 veth 的邻居记录，模拟离开。
+	// 先尝试清理在线机，再断开来宾专属 veth 对端。仅停止发流时对端
+	// 仍会用 IPv6 链路本地地址重建邻居，此时 HNC 应当保护这台设备。
 	checkOffline := func(wantOnline bool) {
 		t.Helper()
 		var page struct {
@@ -803,6 +804,14 @@ func TestHTTPTCKernel(t *testing.T) {
 	}
 	refreshDevices(live)
 	checkOffline(true)
+	peerIP := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "ip", append([]string{"-n", "peer"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("来宾对端 %v %v %s", args, err, out)
+		}
+	}
+	peerIP("link", "set", "dev", "eth0", "down")
 	for _, family := range []string{"-4", "-6"} {
 		if out, err := exec.CommandContext(ctx, "ip", family, "neigh", "flush", "dev", "wlan2").CombinedOutput(); err != nil {
 			t.Fatalf("清理隔离邻居 %s %v", out, err)
@@ -810,7 +819,13 @@ func TestHTTPTCKernel(t *testing.T) {
 	}
 	refreshDevices("{}")
 	time.Sleep(2100 * time.Millisecond)
+	if out, err := exec.CommandContext(ctx, "ip", "neigh", "show").CombinedOutput(); err != nil || bytes.Contains(bytes.ToLower(out), []byte(labMAC)) {
+		t.Fatalf("来宾对端仍有邻居证据 %s %v", out, err)
+	}
 	checkOffline(false)
+	if _, err := os.Lstat(filepath.Join(dir, "run", "tc_delay_5")); !os.IsNotExist(err) {
+		t.Fatal("撤销后仍有弱网回执", err)
+	}
 	for _, cmd := range []string{"iptables", "ip6tables"} {
 		lines, err := exec.CommandContext(ctx, cmd, "-t", "mangle", "-S", "HNC_MARK").CombinedOutput()
 		if err != nil || bytes.Contains(bytes.ToLower(lines), []byte(labMAC)) || bytes.Contains(lines, []byte("0x850000/")) {
@@ -819,6 +834,11 @@ func TestHTTPTCKernel(t *testing.T) {
 	}
 	t.Log("OFFLINE_CLEANUP_KERNEL_OK")
 	// 重新连接、重建规则，再走原有的两次清理和外部归属检查。
+	peerIP("link", "set", "dev", "eth0", "up")
+	peerIP("addr", "replace", "192.168.43.5/24", "dev", "eth0")
+	peerIP("route", "replace", "198.51.100.0/24", "via", "192.168.43.1")
+	peerIP("-6", "addr", "replace", "2001:db8:1::5/64", "dev", "eth0", "nodad")
+	peerIP("-6", "route", "replace", "2001:db8:2::/64", "via", "2001:db8:1::1")
 	refreshDevices(live)
 	forward(false)
 	act("rule_set", "rate_down", "3mbit", "rate_up", "2mbit")

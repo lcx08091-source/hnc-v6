@@ -962,7 +962,7 @@ get_object_key() {
 # 它们也持有 JSON 锁。将代次和内容一并核对，防同秒等长替换或原地更新。
 device_generation() (
   _base="$HNC_BASE"
-  _mid="$2"; _iface="$3"
+  _mid="$2"; _iface="$3"; _phase="${4:-commit}"
   [ "$1" = "$_base/data/rules.json" ] && [ ! -L "$_base" ] &&
     [ ! -L "$_base/data" ] && [ ! -L "$_base/run" ] || return 1
   case "$_mid" in 0|[1-9]|[1-9][0-9]) ;; *) return 1 ;; esac
@@ -988,10 +988,18 @@ device_generation() (
     END {exit (bad || NR!=n)}
   ' || return 1
   _sums=$(sha256sum "$@") && [ "$_meta" = "$(stat -c '%d:%i:%s:%Y' "$@")" ] || return 1
-  for _file in "$_base/data/hnc.paused" "$_base/run/rule_seen.pending" "$_base/run/tc_limit_repair_$_mid" \
-      "$_base/run/tc_delay_$_mid"; do
+  for _file in "$_base/data/hnc.paused" "$_base/run/rule_seen.pending" "$_base/run/tc_limit_repair_$_mid"; do
     [ ! -e "$_file" ] && [ ! -L "$_file" ] || return 1
   done
+  # 取快照时可有同代的弱网清零回执。进入 JSON 写锁后必须已经被 remove
+  # 释放，任何新出现的记录（包括另一份清零回执）都让本次提交失效。
+  _delay="$_base/run/tc_delay_$_mid"
+  if [ -e "$_delay" ] || [ -L "$_delay" ]; then
+    [ "$_phase" = before ] && [ "$_mid" != 0 ] && [ -f "$_delay" ] && [ ! -L "$_delay" ] || return 1
+    _idx=$(cat "$_net") || return 1
+    case "$_idx" in ''|0*|*[!0-9]*) return 1 ;; esac
+    printf '%s %s 0 0 0 none\n' "$_iface" "$_idx" | cmp -s - "$_delay" || return 1
+  fi
   _digest=$(printf '%s\n%s\n' "$_meta" "$_sums" | sha256sum) || return 1
   _digest=${_digest%% *}
   case "$_digest" in *[!0-9a-f]*) return 1 ;; esac
@@ -1291,7 +1299,7 @@ case "$cmd" in
     ;;
   device-generation)
     [ $# -eq 4 ] || { usage >&2; exit 2; }
-    device_generation "$2" "$3" "$4"
+    device_generation "$2" "$3" "$4" before
     ;;
   del-device|device-del)
     [ $# -eq 3 ] || [ $# -eq 4 ] || { usage >&2; exit 2; }
