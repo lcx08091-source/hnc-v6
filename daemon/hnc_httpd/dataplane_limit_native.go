@@ -111,7 +111,7 @@ func nlRestoreDeviceClasses(hncDir string, prev limitPrevKernel, down, up, keepS
 				errs = append(errs, fmt.Sprintf("%s restore rate: %v", dir, err))
 			}
 		default:
-			if err := nlDeleteDevHTBFn(ifidx, prev.Minor, prev.MarkVal, prev.MarkMask); !limitDelAbsent(err) {
+			if err := nlDeleteDevHTBFn(hncDir, ifidx, prev.Minor, prev.MarkVal, prev.MarkMask); !limitDelAbsent(err) {
 				errs = append(errs, fmt.Sprintf("%s delete: %v", dir, err))
 			}
 		}

@@ -73,3 +73,50 @@ func TestDeviceRootSnapshot(t *testing.T) {
 		}
 	}
 }
+
+func TestDeviceLeafSwitchUsesFreeHandle(t *testing.T) {
+	const cls = 0x10100 // mark_id=1
+	for _, tt := range []struct {
+		old, mate  uint32
+		kind, mode string
+		up         bool
+		want       uint32
+		fail       bool
+	}{
+		{0x1100, 0, "fq_codel", "off", false, 0x3100, false},
+		{0x3100, 0, "pfifo", "auto", false, 0x1100, false},
+		{0x2100, 0, "pfifo", "auto", true, 0x4100, false},
+		{0x4100, 0, "fq", "off", true, 0x2100, false},
+		{0x1100, 0x3100, "fq_codel", "off", false, 0, true},
+		{0x1100, 0, "netem", "off", false, 0, false},
+		{0x1100, 0, "cake", "auto", false, 0, false},
+		{0x1100, 0, "other", "auto", false, 0, true},
+	} {
+		got, err := deviceLeafTarget([]rtnlQdiscBrief{{handle: tt.old << 16, parent: cls, kind: tt.kind}, {handle: tt.mate << 16, parent: 0x10007, kind: "sfq"}}, cls, tt.up, tt.mode)
+		if (err != nil) != tt.fail || got != tt.want<<16 {
+			t.Fatalf("%+v got=%x err=%v", tt, got, err)
+		}
+	}
+}
+
+func TestDeviceFilterConflictIsNotOwnership(t *testing.T) {
+	mark, mask := readDeviceMarkSpec("", 5)
+	target := rootDeviceTarget{mid: 5, mark: mark, mask: mask, classID: 0x10005}
+	base := deviceRootFilter{Kind: "fw", Priority: 1, Protocol: 3, ClassID: target.classID, Handle: mark, Mask: mask}
+	u32 := deviceRootFilter{Kind: "u32", Priority: 105, Protocol: 0x800, ClassID: target.classID, Handle: 0x80000800, Destination: "192.168.43.5"}
+	foreign := deviceRootFilter{Kind: "fw", Priority: 1, Protocol: 3, ClassID: 0x10006, Handle: mark + 0x10000, Mask: mask}
+	if err := target.inspectFilters([]deviceRootFilter{base, u32, foreign}); err != nil || len(target.current) != 2 {
+		t.Fatalf("%+v %v", target.current, err)
+	}
+	for _, other := range []deviceRootFilter{
+		{Kind: "bpf", Priority: 105, Protocol: 0x800, Handle: 777},
+		{Kind: "fw", Priority: 1, Protocol: 3, ClassID: 0x10009, Handle: mark, Mask: mask},
+		{Kind: "u32", Priority: 105, Protocol: 0x800, ClassID: target.classID, Handle: 0x80000800, Source: "192.168.43.5"},
+		{Kind: "fw", Priority: 1, Protocol: 3, ClassID: target.classID, Handle: mark, Mask: mask, HasActions: true},
+		{Kind: "fw", Priority: 1, Protocol: 3, ClassID: target.classID, Handle: mark, Mask: mask ^ 0x00010000},
+	} {
+		if err := target.inspectFilters([]deviceRootFilter{base, u32, other}); err == nil {
+			t.Fatalf("not rejected: %+v", other)
+		}
+	}
+}

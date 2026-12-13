@@ -70,6 +70,21 @@ func TestLimitIsolatedKernel(t *testing.T) {
 		t.Logf("mode=%s target=%s/%s result=%+v", mode, pair[0], pair[1], result)
 		dn := show("class show dev wlan2")
 		ingress := show("filter show dev wlan2 ingress")
+		filters, err := readDeviceRootFilters(idx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("root filters: %+v", filters)
+		fw, u32 := false, false
+		for _, f := range filters {
+			if f.MatchesDevice(5, "192.168.43.5", nil, false) {
+				fw = fw || f.Kind == "fw"
+				u32 = u32 || f.Kind == "u32"
+			}
+		}
+		if fw != (pair[0] != "0") || u32 != (pair[0] != "0") {
+			t.Fatalf("unexpected forward classifier status fw=%v u32=%v", fw, u32)
+		}
 		if !result.OK || !result.Verified {
 			t.Fatalf("unsafe result, ingress=%+v", nlDumpIngressFilterSummary(idx))
 		}
@@ -82,6 +97,37 @@ func TestLimitIsolatedKernel(t *testing.T) {
 			}
 		} else if strings.Contains(ingress, "police") != (pair[1] != "0") {
 			t.Fatalf("unexpected police state: %s", fmt.Sprint(pair))
+		}
+	}
+
+	// 同一优先级被第三方占用时不得清空整组再安装。独立 QEMU 内预置该条目并验证内容未变。
+	if mode == "police" {
+		for _, testcase := range []struct{ name, spec, remove string }{
+			{"u32", "protocol ip pref 105 u32 match ip dst 198.51.100.5/32 flowid 1:9999", "protocol ip pref 105"},
+			{"fw", "protocol all pref 1 handle 0x850000/0xff0000 fw flowid 1:9999", "protocol all pref 1"},
+		} {
+			t.Run(testcase.name, func(t *testing.T) {
+				show("filter add dev wlan2 parent 1: " + testcase.spec)
+				defer func() {
+					_, _ = exec.Command("tc", strings.Fields("filter del dev wlan2 parent 1: "+testcase.remove)...).CombinedOutput()
+				}()
+				before := show("filter show dev wlan2 parent 1:")
+				mark, mask := readDeviceMarkSpec(dir, 5)
+				err := nlUpsertDeviceHTBWithDir(dir, idx, 5, 1250000, 1250000, 0, 0, 0, mark, mask, "192.168.43.5", false)
+				if err == nil {
+					t.Error("expected conflict")
+				}
+				if after := show("filter show dev wlan2 parent 1:"); after != before {
+					t.Error("foreign filter changed")
+				}
+				if strings.Contains(show("class show dev wlan2"), "class htb 1:5 ") {
+					t.Error("device remained after preflight failure")
+				}
+				_ = nlDeleteDeviceHTB(dir, idx, 5, mark, mask)
+				if after := show("filter show dev wlan2 parent 1:"); after != before {
+					t.Error("foreign filter deleted")
+				}
+			})
 		}
 	}
 }

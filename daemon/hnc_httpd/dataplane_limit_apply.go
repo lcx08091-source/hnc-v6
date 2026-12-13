@@ -323,7 +323,7 @@ func applyLimitClass(dir, iface string, idx int, minor uint16, mark, mask uint32
 		return errors.New("根队列归属已变化")
 	}
 	if rate == 0 && !shared {
-		if err := nlDeleteDevHTBFn(idx, minor, mark, mask); !limitDelAbsent(err) {
+		if err := nlDeleteDevHTBFn(dir, idx, minor, mark, mask); !limitDelAbsent(err) {
 			return err
 		}
 		return nlVerifyDeviceClass(idx, minor, false, 0)

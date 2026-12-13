@@ -4,7 +4,11 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"net"
+	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -95,4 +99,166 @@ func (f deviceRootFilter) MatchesDevice(mid int, ipv4 string, ipv6 []string, upl
 		}
 	}
 	return false
+}
+
+// classID 不能独自证明归属。先核实接口代次、已登记的根、父 class 与分类器，
+// 存量类还要有创建凭据或完整 fw 签名。任一冲突均在首次写入之前返回。
+type rootDeviceTarget struct {
+	mid                 int
+	classID, mark, mask uint32
+	uplink              bool
+	marker              string
+	current             []deviceRootFilter
+	exists              bool
+}
+
+func inspectRootDevice(fd, idx int, dir string, minor uint16, mark, mask uint32, qdiscs []rtnlQdiscBrief, classes map[string]HTBClassStat) (rootDeviceTarget, error) {
+	var res rootDeviceTarget
+	mid, ok := midFromHTBClassMinor(minor)
+	if !ok || mask == 0 || mask&0xffff != 0 {
+		return res, errors.New("tc: invalid device mark")
+	}
+	link, err := net.InterfaceByIndex(idx)
+	if err != nil || dir == "" {
+		return res, errors.New("tc: interface missing")
+	}
+	rootOK := false
+	for _, q := range qdiscs {
+		if q.kind == "htb" && q.handle == rtnlHtbRootMaj && matchesHTBMarker(dir, link.Name, idx, q.parent) {
+			rootOK = true
+		}
+	}
+	if _, ok := classes["1:1"]; !ok || !rootOK {
+		return res, errors.New("tc: missing HNC parent")
+	}
+	res = rootDeviceTarget{
+		mid: mid, classID: rtnlHtbRootMaj | uint32(minor), mark: mark, mask: mask, uplink: link.Name == "ifb0",
+		marker: filepath.Join(dir, "run", fmt.Sprintf("tc_class_owned_%s.%d.%x", link.Name, idx, minor)),
+	}
+	dump, err := deviceRootFiltersOnSocket(fd, idx)
+	if err != nil {
+		return res, err
+	}
+	if err := res.inspectFilters(dump); err != nil {
+		return res, err
+	}
+	if prior, found := classes[formatTCHandle(res.classID)]; found {
+		res.exists = true
+		if prior.ParentRaw != rtnlHtbRootCls {
+			return res, fmt.Errorf("tc: unexpected parent for 1:%x", minor)
+		}
+		for _, f := range res.current {
+			if f.Kind == "fw" {
+				return res, nil
+			}
+		}
+		if b, err := os.ReadFile(res.marker); err != nil || strings.TrimSpace(string(b)) != fmt.Sprintf("%x", minor) {
+			return res, fmt.Errorf("tc: no ownership proof for 1:%x", minor)
+		}
+	}
+	return res, nil
+}
+
+func (t *rootDeviceTarget) inspectFilters(filters []deviceRootFilter) error {
+	t.current = nil
+	for _, f := range filters {
+		if f.Hash {
+			continue
+		}
+		if f.deviceSignature(t.mid, t.mark, t.mask, t.uplink) {
+			if f.Handle == 0 {
+				return fmt.Errorf("tc: missing filter handle at pref %d", f.Priority)
+			}
+			t.current = append(t.current, f)
+			continue
+		}
+		if f.Priority == uint16(100+t.mid) || f.Priority == uint16(200+t.mid) || f.ClassID == t.classID ||
+			(f.Kind == "fw" && f.Handle == t.mark&t.mask && (f.Priority == 1 || f.Priority == 3 || f.Priority == 50 || f.Priority == 51)) {
+			return fmt.Errorf("tc: occupied filter pref %d for device %d", f.Priority, t.mid)
+		}
+	}
+	return nil
+}
+
+func deleteRootFilter(fd, idx int, f deviceRootFilter) error {
+	if f.Handle == 0 || f.Hash {
+		return errors.New("tc: refusing wildcard filter delete")
+	}
+	seq := rtnlNextSeq()
+	msg := buildDelFilterMsg(seq, idx, rtnlHtbRootMaj, f.Handle, f.Priority, f.Protocol, f.Kind)
+	if err := rtnlSendAndWaitAck(fd, msg, seq); !limitDelAbsent(err) {
+		return fmt.Errorf("tc: delete %s pref %d: %w", f.Kind, f.Priority, err)
+	}
+	return nil
+}
+
+func (t *rootDeviceTarget) readBack(fd, idx int, ipv4 string, present bool) error {
+	dump, err := deviceRootFiltersOnSocket(fd, idx)
+	if err != nil {
+		return err
+	}
+	if err := t.inspectFilters(dump); err != nil {
+		return err
+	}
+	if !present {
+		if len(t.current) > 0 {
+			return fmt.Errorf("tc: device %d filters remain", t.mid)
+		}
+		return nil
+	}
+	fw, ip := false, false
+	for _, f := range t.current {
+		if f.Kind == "fw" && (f.Protocol == rtnlEthPAll || f.Protocol == rtnlEthPIP) {
+			fw = true
+		}
+		if f.Kind == "u32" && f.Protocol == rtnlEthPIP {
+			if ipv4 == "" || !(f.Source == ipv4 || f.Destination == ipv4) || ip {
+				return fmt.Errorf("tc: duplicate or stale IPv4 filter at pref %d", f.Priority)
+			}
+			ip = true
+		}
+	}
+	if !fw && !ip {
+		return fmt.Errorf("tc: no active device filter for %d", t.mid)
+	}
+	return nil
+}
+
+// tc 不允许不同的 qdisc kind 重用同一 handle。与 tc_manager 使用相同的主、备号段。
+// 不向已被别的类占用的 handle 发送 replace，以免内核把其他队列移过来。
+func deviceLeafTarget(qdiscs []rtnlQdiscBrief, parent uint32, uplink bool, aqm string) (uint32, error) {
+	base := uint32(0x1000)
+	if uplink {
+		base = 0x2000
+	}
+	main := (base + (parent & 0xfff)) << 16
+	alt := main + 0x20000000
+	var leaf rtnlQdiscBrief
+	for _, q := range qdiscs {
+		if q.parent == parent {
+			leaf = q
+		}
+	}
+	switch leaf.kind {
+	case "", "pfifo", "pfifo_fast", "bfifo", "fq", "fq_codel", "sfq":
+	case "netem", "cake":
+		return 0, nil
+	default:
+		return 0, fmt.Errorf("tc: foreign leaf %q", leaf.kind)
+	}
+	if leaf.kind != "" {
+		if aqm == "off" && leaf.kind == "pfifo" || aqm != "off" && (leaf.kind == "fq" || leaf.kind == "fq_codel" || leaf.kind == "sfq") {
+			return 0, nil
+		}
+	}
+	handle := main
+	if leaf.handle == main {
+		handle = alt
+	}
+	for _, q := range qdiscs {
+		if q.parent != parent && q.handle == handle {
+			return 0, fmt.Errorf("tc: leaf %x: occupied", handle>>16)
+		}
+	}
+	return handle, nil
 }

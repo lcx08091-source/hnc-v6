@@ -22,11 +22,11 @@ func TestLimitRoundTripRequiresBothDirections(t *testing.T) {
 				}
 				return upsert(d, idx, m, r, c, b, cb, q, v, mask, ip, up)
 			}
-			nlDeleteDevHTBFn = func(idx int, m uint16, v, mask uint32) error {
+			nlDeleteDevHTBFn = func(d string, idx int, m uint16, v, mask uint32) error {
 				if mode == "no-op-clear" || (idx == hnc08Up && mode == "keep-up") || (idx == hnc08Down && mode == "keep-down") {
 					return nil
 				}
-				return del(idx, m, v, mask)
+				return del(d, idx, m, v, mask)
 			}
 			switch {
 			case strings.HasPrefix(mode, "shell-"):

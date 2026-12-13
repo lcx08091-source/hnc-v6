@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"strings"
+	"syscall"
 )
 
 // 只有此错误表示 police 尚未改变任何系统状态，调用者可安全切换兼容实现。
@@ -18,7 +19,7 @@ var errLimitChanged = errors.New("设备限速或队列占用已更改")
 // 这里把「本次操作做过哪些步骤 / 失败后如何补偿 / 补偿后是否读回核验」做成结构化结果:
 //   - 只补偿本操作拥有的变更(未触碰的方向不动; 共享子树只恢复默认速率, 不删队列);
 //   - 补偿前确认接口没变(接口变化时绝不碰新接口上的其他设备), 且补偿幂等(已回到目标态则跳过);
-//   - 已不存在(ENOENT/ESRCH/EINVAL)不算失败, 真实失败必须报告;
+//   - 已不存在(ENOENT/ESRCH)不算失败, 真实失败必须报告;
 //   - 补偿或核验没能回到上一次有效状态 → 明确标为待修复(PendingRepair), 禁止静默成功。
 //
 // 本文件不带构建标签: Linux / Android 真实现与 !linux 编译桩共用同一套判定。
@@ -88,7 +89,7 @@ func (r *limitNativeResult) mark(step, state string) {
 
 // limitDelAbsent 区分「已不存在」与「真实失败」: 已不存在不算失败。
 func limitDelAbsent(err error) bool {
-	return err == nil || isIgnorableDelErr(err)
+	return err == nil || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH)
 }
 
 // nativeTCAbsentErr 判定 tc filter del 的失败是否只是「本来就不存在」。

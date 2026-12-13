@@ -538,7 +538,7 @@ func nlUpsertDeviceHTB(_ int, _ uint16, _, _ uint64, _, _, _, _, _ uint32, _ str
 	return errNetlinkUnsupportedOS
 }
 
-func nlDeleteDeviceHTB(_ int, _ uint16, _, _ uint32) error {
+func nlDeleteDeviceHTB(_ string, _ int, _ uint16, _, _ uint32) error {
 	return errNetlinkUnsupportedOS
 }
 
