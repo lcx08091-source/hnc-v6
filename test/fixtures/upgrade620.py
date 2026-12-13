@@ -2,8 +2,9 @@
 """从仓库根运行 python3 -Bu ./test/fixtures/upgrade620.py /绝对路径/hnc_httpd。
 
 可在 hnc_httpd 后追加 Linux BusyBox 可执行文件路径，以其 timeout 复测。
-默认从 v6.1.1 升级。加 --from-rc1 改用 RC1 的发布提交。
-加 --via-rc1 /路径/RC1版Linux助手，验证 v6.1.1 → RC1 → 当前候选的连续升级与回退。
+默认从 v6.1.1 升级。加 --from-rc1 或 --from-rc2 改用对应的发布提交。
+加 --via-rc1 /路径/RC1版Linux助手 和/或 --via-rc2 /路径/RC2版Linux助手，
+按发布顺序验证 v6.1.1 经指定候选到当前候选的连续升级与回退。
 宿主 Linux 和 Python 3.12，需可读的原版提交和当前源码构建的 Linux hnc_httpd。
 在临时目录重放两版打包的相关文件、安装与引导脚本。老版及其他原生
 组件是不可工作的占位文件。只运行指定的 Linux httpd 离线命令。服务脚本只取
@@ -30,6 +31,7 @@ REPO = Path(__file__).resolve().parents[2]
 BASE = "ada83189ba92daf7b0e297136b14d531f15acb55"
 OLD, OLD_TAG = "6010001", "v6.1.1"
 RC1 = ("45e4613181c15aa838dc2e71ff3b1177098ac57d", "6019301", "v6.2.0-rc.1")
+RC2 = ("4c64051f79d2c13220974aa1bd6b9b4624d61e0a", "6019302", "v6.2.0-rc.2")
 HTTPD = Path("daemon/hnc_httpd/hnc_httpd")
 DEV = "https://raw.githubusercontent.com/lcx08091-source/hnc-v6/dev/update-dev.json"
 MAC = "02:00:00:00:00:11"
@@ -111,7 +113,7 @@ def verify_tree(root, expected):
     assert not mismatch, f"运行文件不一致 {mismatch}"
 
 
-def scenario(tmp, binary, busybox, via=None):
+def scenario(tmp, binary, busybox, via=()):
     adb = tmp / "data/adb"
     live = adb / "modules/hotspot_net_ctl"
     stage = adb / "modules_update/hotspot_net_ctl"
@@ -260,7 +262,7 @@ exec "$HNC_HELPER_TIMEOUT" "$@"
         assert result["from"] == new and result["to"] == OLD and result["action"] == "rolled_back", result
         assert (data / "rollback.pinned").read_text().strip() == new
 
-    if via is not None:
+    if via:
         def advance(helper, source, saved):
             target = package(stage, helper, source)
             install(stage)
@@ -273,7 +275,9 @@ exec "$HNC_HELPER_TIMEOUT" "$@"
             assert_user()
             return target
 
-        assert advance(via, RC1, "stable") == RC1[1]
+        first, source = via[0]
+        assert advance(first, source, "stable") == source[1]
+        path = [OLD, source[1]]
         prev = home / ".prev"
         verify_tree(prev, baseline)
         assert (prev / "version").read_text().strip() == OLD
@@ -289,15 +293,24 @@ exec "$HNC_HELPER_TIMEOUT" "$@"
         put(data / "app_limits.json", apps)
         write(data / "app_limits.flat", app_flat)
         put(data / "remote_tokens.json", tokens)
-        new = advance(binary, None, "rc1")
-        assert int(new) > int(RC1[1]) > int(OLD)
+        for helper, source in via[1:]:
+            target = advance(helper, source, "save-" + path[-1])
+            assert target == source[1] and int(target) > int(path[-1])
+            verify_tree(prev, baseline)
+            assert (prev / "version").read_text().strip() == OLD
+            assert manifest.read_bytes() == saved_manifest
+            (data / "rollback.observing").unlink()
+            path.append(target)
+        new = advance(binary, None, "save-" + path[-1])
+        assert int(new) > int(path[-1]) > int(OLD)
+        path.append(new)
         verify_tree(prev, baseline)
         assert (prev / "version").read_text().strip() == OLD
         assert manifest.read_bytes() == saved_manifest
         assert read(prev / "data_cfg/rules.json")["devices"][MAC]["down_mbps"] == 11.25
         assert read(prev / "data_cfg/app_limits.json")["items"][0]["down_mbps"] == 1.75
         assert not (prev / "data_cfg/remote_tokens.json").exists()
-        print(f"PASS {OLD} → {RC1[1]} → {new} 运行树保留 4.75/0.75，正式版底包及 11.25/1.75 未覆盖")
+        print(f"PASS {' → '.join(path)} 运行树保留 4.75/0.75，正式版底包及 11.25/1.75 未覆盖")
         put(data / "rules.json", dict(rules, devices={}, hotspot_pass="changed-test-only"))
         tokens = {"token": "current-fixture-only"}
         put(data / "remote_tokens.json", tokens)
@@ -532,10 +545,15 @@ if __name__ == "__main__":
     parser.add_argument("busybox", type=Path, nargs="?")
     history = parser.add_mutually_exclusive_group()
     history.add_argument("--from-rc1", action="store_true", help="从 v6.2.0-rc.1 的发布提交升级")
-    history.add_argument("--via-rc1", type=Path, help="使用指定的 RC1 版 Linux 助手，从正式版连续升级")
+    history.add_argument("--from-rc2", action="store_true", help="从 v6.2.0-rc.2 的发布提交升级")
+    parser.add_argument("--via-rc1", type=Path, help="使用指定的 RC1 版 Linux 助手，从正式版连续升级")
+    parser.add_argument("--via-rc2", type=Path, help="使用指定的 RC2 版 Linux 助手，从正式版连续升级")
     args = parser.parse_args()
-    if args.from_rc1:
-        BASE, OLD, OLD_TAG = RC1
+    if args.from_rc1 or args.from_rc2:
+        if args.via_rc1 or args.via_rc2:
+            parser.error("连续升级仅能从正式版开始")
+        BASE, OLD, OLD_TAG = RC1 if args.from_rc1 else RC2
+    via = [(p.resolve(strict=True), rev) for p, rev in ((args.via_rc1, RC1), (args.via_rc2, RC2)) if p]
     helper = args.httpd.resolve(strict=True)
     if not helper.is_file() or not os.access(helper, os.X_OK):
         raise SystemExit(__doc__)
@@ -545,7 +563,7 @@ if __name__ == "__main__":
         raise RuntimeError("不能接管测试子进程")
     try:
         with tempfile.TemporaryDirectory(prefix="hnc-upgrade620-") as scratch:
-            scenario(Path(scratch), helper, busybox, args.via_rc1.resolve(strict=True) if args.via_rc1 else None)
+            scenario(Path(scratch), helper, busybox, via)
     finally:
         if busybox:
             while True:

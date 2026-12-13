@@ -375,6 +375,10 @@ HTTP 200。`available` 指状态文件是否可读取和识别。可读时另有
 
 读时重新检查。状态超过 90 秒或快于当前时间超过 5 秒即失效，近期事件和采样的有效窗口为 45 秒。启动能力、累计包数和文件可读性都不能单独证明正在采集。也不能仅凭采集盲区认定硬件转发是原因。
 
+RC3 的 `state.capture_checked_at` 为本次服务端核验的 Unix 秒数。客户端按它和本地经过的时间计算剩余有效期，不把再次收到旧文件视为采集刷新。客户端地址需要能对应设备的有效 MAC、IP 且最近观察不足 120 秒。超过窗口的历史计数可以保留，不可继续表示在线。
+
+`state.hotspot_session_ns` 是十进制字符串，禁止转成 JavaScript 数字。`state.hotspot_evidence_ready` 表示热点快照与当前采集会话的校验结果。它不能证明抓包有效，也不等于限速命中。会话失效时，原本处于 `active` 或 `waiting` 的正常采集快照改报 `blind`。独立本机采集、手工纠正和历史用量仍按各自来源判断。
+
 ### 5.2 GET `/api/dpi_probe`
 
 HTTP 200。`available=false` 表示启动探测尚未就绪或格式错误。可用时返回 `probe`。`af_packet_available`、`conntrack_readable` 等表示启动时的能力，旧版未上报的字段应显示未知。

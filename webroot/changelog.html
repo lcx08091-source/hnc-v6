@@ -19,6 +19,15 @@
     <symbol id="cl-dataplane" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3L4.5 6.2v5.4c0 5.05 3.2 9.55 7.5 10.9 4.3-1.35 7.5-5.85 7.5-10.9V6.2L12 3z" fill="currentColor" fill-opacity=".16"/><path d="M12 3L4.5 6.2v5.4c0 5.05 3.2 9.55 7.5 10.9 4.3-1.35 7.5-5.85 7.5-10.9V6.2L12 3z"/><path d="M7.5 12.2h2.4l1.6-3.2 2.2 6 1.6-2.8h1.9"/></symbol>
   </defs>
 </svg>
+<div class="cl-section" id="release-v6-2-0-rc-3" data-version="v6.2.0-rc.3" data-version-code="6019303">
+  <div class="cl-title">v6.2.0-rc.3 候选版 · 热点切换与应用归属</div>
+  <ul>
+    <li>热点重开、采集异常或 IP 换设备后撤下过时的应用分类，保留手工 IP 纠正和设备限速。</li>
+    <li>修复计数短暂缺失和旧连接事件导致的重复统计。黑匣子按拥堵方向和当期流量判断主要应用。</li>
+    <li>过期的设备地址、采集事件和包统计分别退出实时显示。保留历史记录，不增加轮询。</li>
+    <li>Dev 候选，待 Android Root 真机验收。备份配置和旧包，关闭热点后安装并重启。稳定版仍为 v6.1.1。</li>
+  </ul>
+</div>
 <div class="cl-section" id="release-v6-2-0-rc-2" data-version="v6.2.0-rc.2" data-version-code="6019302">
   <div class="cl-title">v6.2.0-rc.2 候选版 · 远程管理和会话恢复</div>
   <ul>

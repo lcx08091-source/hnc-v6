@@ -2538,6 +2538,15 @@ cases['module-update-version-source'] = async function () {
   assert(/已是最新版本/.test(result()) && !el('#upd-result').button,'已安装 RC2 时不可重复提示升级');
   await answer(check(),{...rc2,version_code:6019301});
   assert(!/发现新版本|已是最新/.test(result()),'版本码仍为 RC1 的 RC2 清单不能使用');
+  const rc3={...dev,version:'v6.2.0-rc.3',version_code:6019303,current:rc2.version,current_code:rc2.version_code};
+  for(const abi of ['arm64','armv7']){
+    await answer(check(),{...rc3,download_url:repo+'download/v6.2.0-rc.3/HNC-v6_2_0-rc_3-'+abi+'.zip'});
+    assert(/发现新版本.*预发布/.test(result()) && /安装包/.test(el('#upd-result').button.textContent),'RC2 应识别 RC3 对应的安装包');
+  }
+  await answer(check(),{...rc3,current:rc3.version,current_code:rc3.version_code});
+  assert(/已是最新版本/.test(result()) && !el('#upd-result').button,'已安装 RC3 时不可重复提示升级');
+  await answer(check(),{...rc3,version_code:6019302});
+  assert(!/发现新版本|已是最新/.test(result()),'版本码仍为 RC2 的 RC3 清单不能使用');
   await answer(check(),{...dev,preview:false});
   assert(!/发现新版本|已是最新/.test(result()),'标签与预发布标记冲突时不声称发现可用版本');
   await answer(check(),{...dev,version_code:6019101});
