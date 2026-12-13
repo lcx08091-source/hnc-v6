@@ -94,7 +94,9 @@ func (v filterSync) finish(dir, name string, r actionResp) actionResp {
 // 一次真实失败后允许下一轮立刻补挂，连续失败最多退避五分钟。手动重试不退避。
 func (v filterSync) cooling(now time.Time) bool {
 	age := now.Sub(time.Unix(v.At, 0))
-	if age < 0 {
+	// 同一轮的检查时间可能略早于刚写入的整秒回执。给它 5 秒容差，
+	// 防止跨秒时重复执行。更大的回拨仍放行，避免受未来时间长期阻塞。
+	if age < -5*time.Second {
 		return false
 	}
 	if v.State == actionStepPending || v.State == actionStepPartial {
