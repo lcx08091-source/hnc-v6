@@ -3572,10 +3572,14 @@ func nlApplyBatchWithFWFallbackOnSocket(fd int, msgs [][]byte) (int, error) {
 }
 
 func nlApplyOwnedBatchOnSocket(dir string, fd int, msgs [][]byte) (int, error) {
+	ops, err := verifiedBatchOps(msgs)
+	if err != nil {
+		return 0, err
+	}
 	if err := ensureBatchHTBRoots(dir, fd, msgs); err != nil {
 		return 0, err
 	}
-	return nlSendBatchWithCompatFallback(fd, msgs, false)
+	return sendVerifiedTCOps(fd, ops, false)
 }
 
 // nlProbeKernelCapabilities 通过只读 AF_NETLINK RTM_GETQDISC 实测内核 RTNetlink、clsact 与 sch_fq 可用性。

@@ -438,12 +438,7 @@ func TestDataplaneRC2LegacyKernelEthPAllDualStackAndLeafFallback(t *testing.T) {
 	})
 
 	htbDir := mockOwnedHTBLinks(t, 9)
-	nlBatchDumpQdiscsFn = func(_ int, ifidx int) ([]rtnlQdiscBrief, error) {
-		return mockHTBRootQdiscs(ifidx), nil
-	}
-	nlBatchDumpClassesFn = func(_ int, _ int) (map[string]HTBClassStat, error) {
-		return mockHTBRootClasses(), nil
-	}
+	installTCBatchFixtures(t, tcBatchFixture{}, leashReadbackFixture(rtnlEthPIP, "sfq", 250000))
 	nlBatchEnsureHTBRootFn = func(_ string, _ int, _ int, _ uint16, _ uint64) error { return nil }
 
 	var seenFilterProtos []string
