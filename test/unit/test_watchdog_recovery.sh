@@ -3,6 +3,10 @@
 wd_seed() {
     mock_setup
     WD="$HNC_TEST_DIR"
+    export HNC_SYS_NET="$WD/net"
+    mkdir -p "$HNC_SYS_NET/wlan2" "$HNC_SYS_NET/ap0"
+    echo 5 > "$HNC_SYS_NET/wlan2/ifindex"
+    echo 9 > "$HNC_SYS_NET/ap0/ifindex"
     echo ACTIVE:wlan2 > "$WD/run/hnc_state"
     echo wlan2 > "$WD/run/iface.cache"
     echo '{"hotspot_iface":"auto","devices":{}}' > "$WD/data/rules.json"
@@ -10,7 +14,6 @@ wd_seed() {
     for f in iptables_manager whitelist_sync quic_block_sync connblock_sync encdns_sync webui_guard \
              hnc_offload_guard apply_app_limits apply_app_qos; do echo 'exit 0' > "$WD/bin/$f.sh"; done
     echo 'echo wlan2' > "$WD/bin/device_detect.sh"
-    echo 'echo auto' > "$WD/bin/hnc_json"
     echo 'echo "json_set $*" >> "$HNC_DIR/run/order"' > "$WD/bin/json_set.sh"
     echo 'echo "probe $HNC_PROBE_IFACE" >> "$HNC_DIR/run/order"' > "$WD/bin/capability_probe.sh"
     chmod +x "$WD/bin/capability_probe.sh"
