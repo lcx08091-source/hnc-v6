@@ -272,6 +272,9 @@ func TestV6UpdateLeashSleepPreservesPausedAndOneShotRelease(t *testing.T) {
 	s, mux, dir := newV6TestMux(t)
 	filterStubConn(t, dir)
 	leash := s.v6State().leash
+	// 独立测试后台循环与限速回执，标记使用双栈成功替身。
+	leash.mangleApplyFn = func(bool, string) error { return nil }
+	leash.applyDataplaneFn = func(string, uint32, int) error { return nil }
 	leash.pollInterval = 25 * time.Millisecond
 	leash.idleExpire = 80 * time.Millisecond
 
@@ -738,6 +741,8 @@ func TestSignalMonitorPeekCachedZeroWakeAndLanBottleneck(t *testing.T) {
 func TestV6UpdateLeashBoundaryExpiryAndForwardApplyClosedLoop(t *testing.T) {
 	s, mux, _ := newV6TestMux(t)
 	leash := s.v6State().leash
+	// 独立测试后台循环与限速回执，标记使用双栈成功替身。
+	leash.mangleApplyFn = func(bool, string) error { return nil }
 	leash.idleExpire = 100 * time.Millisecond
 
 	var applyMu sync.Mutex

@@ -12,6 +12,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -124,13 +125,14 @@ type UpdateLeashSession struct {
 	DownBps         int64  `json:"down_bps"`
 	GraceLimitBytes uint64 `json:"grace_limit_bytes"`
 	GraceRemainingB uint64 `json:"grace_remaining_bytes"`
-	AppliedKbps     int    `json:"applied_kbps"` // 0 = 100% 满速无干预
+	AppliedKbps     int    `json:"applied_kbps"` // 0 表示没有已核验速率，包括待同步及失败。
 	State           string `json:"state"`        // grace_fullspeed | leashed | bypassed | paused
 	BypassOnce      bool   `json:"bypass_once"`
 	Paused          bool   `json:"paused"`
 	FirstSeen       int64  `json:"first_seen"`
 	UpdatedAt       int64  `json:"updated_at"`
 
+	endpoints      []leashEndpoint
 	lastFlowTotals map[string]uint64
 	accumFromEnded uint64
 	updatedTime    time.Time
@@ -156,7 +158,9 @@ type updateLeashEngine struct {
 	applyHook          func(active []UpdateLeashSession)
 	lastPersistedKey   string
 	hasPersistedState  bool
-	lastAppliedKbps    int
+	dpMu               sync.Mutex // 单次采样、同步、读回和落盘串行；不持有 mu 等待内核。
+	dp                 leashRuntime
+	dpStatus, dpError  string
 	lastMangleDigestV4 string
 	lastMangleDigestV6 string
 	cfgSaveMu          sync.Mutex
@@ -291,6 +295,7 @@ func (e *updateLeashEngine) ReloadFromDisk() {
 	e.loadConfigLocked()
 	e.suffixCache = nil
 	e.reloadRuleSuffixesLocked()
+	e.dpStatus = "pending_sync"
 	e.lastMangleDigestV4 = ""
 	e.lastMangleDigestV6 = ""
 	e.hasPersistedState = false
@@ -517,6 +522,8 @@ func (e *updateLeashEngine) collectLiveFlows() []UpdateFlowInput {
 
 // ObserveFlows 推演一轮 200MB 免死缓冲与 1500 Kbps 拴绳状态机。
 func (e *updateLeashEngine) ObserveFlows(now time.Time, flows []UpdateFlowInput) []UpdateLeashSession {
+	e.dpMu.Lock()
+	defer e.dpMu.Unlock()
 	nameByMAC, _ := e.srv.buildDeviceDirectory()
 
 	e.mu.Lock()
@@ -526,6 +533,7 @@ func (e *updateLeashEngine) ObserveFlows(now time.Time, flows []UpdateFlowInput)
 
 	// 按会话键 (mac + "|" + canonicalHost) 汇总当前活跃连接字节
 	activeFlowSums := make(map[string]map[string]uint64)
+	endpoints := make(map[string][]leashEndpoint)
 	activeUpSums := make(map[string]uint64)
 	activeBpsSums := make(map[string]int64)
 	metaSample := make(map[string]UpdateFlowInput)
@@ -559,6 +567,7 @@ func (e *updateLeashEngine) ObserveFlows(now time.Time, flows []UpdateFlowInput)
 			activeFlowSums[skey] = make(map[string]uint64)
 		}
 		activeFlowSums[skey][fk] = fl.DownBytes
+		endpoints[skey] = append(endpoints[skey], leashEndpoint{fl.SrcIP, fl.DstIP})
 		activeUpSums[skey] += fl.UpBytes
 		activeBpsSums[skey] += fl.DownBps
 		if _, exists := metaSample[skey]; !exists {
@@ -602,7 +611,8 @@ func (e *updateLeashEngine) ObserveFlows(now time.Time, flows []UpdateFlowInput)
 		sess.DownBytes = totalDown
 		sess.UpBytes = activeUpSums[skey]
 		sess.DownBps = activeBpsSums[skey]
-		sess.DstIP = fl.DstIP
+		sess.SrcIP, sess.DstIP = fl.SrcIP, fl.DstIP
+		sess.endpoints = endpoints[skey]
 		sess.UpdatedAt = nowUnix
 		sess.updatedTime = now
 	}
@@ -652,7 +662,7 @@ func (e *updateLeashEngine) ObserveFlows(now time.Time, flows []UpdateFlowInput)
 			sess.AppliedKbps = 0
 		case sess.DownBytes >= graceBytes:
 			sess.State = leashStateLeashed
-			sess.AppliedKbps = cfg.LeashKbps
+			sess.AppliedKbps = 0
 			leashedCnt++
 			leashedList = append(leashedList, *sess)
 		default:
@@ -663,30 +673,29 @@ func (e *updateLeashEngine) ObserveFlows(now time.Time, flows []UpdateFlowInput)
 	}
 	e.leashedCount.Store(leashedCnt)
 
-	needApplyDP := cfg.Enabled && leashedCnt > 0 && (prevLeashed == 0 || e.lastAppliedKbps != cfg.LeashKbps)
-	applyKbps := cfg.LeashKbps
-	needRemoveDP := leashedCnt == 0 && (prevLeashed > 0 || e.lastAppliedKbps > 0)
-	if needRemoveDP {
-		e.lastAppliedKbps = 0
-	}
-
-	out := e.sortedSessionsLocked()
+	// 对外只发布核实过的速率。判定与提交分开，变更期间状态明确为待同步。
+	reload := e.dpStatus == "pending_sync"
+	e.dpStatus, e.dpError = "pending_sync", ""
 	hook := e.applyHook
 	e.mu.Unlock()
 
-	e.persistActiveLeash(leashedList)
-	e.syncLeashMangleDataplane(leashedList)
-	if needApplyDP {
-		if e.applyLeashDataplane(applyKbps) == nil {
-			e.mu.Lock()
-			if e.cfg.Enabled && e.leashedCount.Load() > 0 && e.cfg.LeashKbps == applyKbps {
-				e.lastAppliedKbps = applyKbps
-			}
-			e.mu.Unlock()
-		}
-	} else if needRemoveDP {
-		e.removeLeashDataplane(false)
+	verified, detail := e.syncLeashTargets(now, leashedList, cfg.LeashKbps, prevLeashed > 0, reload, false)
+	e.mu.Lock()
+	if e.cfg != cfg {
+		verified = nil
+		detail = "配置已变更，正在重新核验"
 	}
+	for i, target := range leashedList {
+		sess := e.sessions[target.SessionKey]
+		if verified[target.SessionKey] && sess != nil && sess.State == leashStateLeashed && !e.pausedSet[target.SessionKey] && !e.bypassedSet[target.SessionKey] {
+			sess.AppliedKbps = cfg.LeashKbps
+			leashedList[i].AppliedKbps = cfg.LeashKbps
+		}
+	}
+	e.finishLeashStatusLocked(len(leashedList) > 0, detail)
+	out := e.sortedSessionsLocked()
+	e.mu.Unlock()
+	e.persistActiveLeash(leashedList)
 	if hook != nil {
 		hook(leashedList)
 	}
@@ -723,6 +732,9 @@ func BuildUpdateLeashManglePayloads(leashed []UpdateLeashSession, devIPsByMAC ma
 			if sorted[i].DstIP != sorted[j].DstIP {
 				return sorted[i].DstIP < sorted[j].DstIP
 			}
+			if sorted[i].SrcIP != sorted[j].SrcIP {
+				return sorted[i].SrcIP < sorted[j].SrcIP
+			}
 			return sorted[i].SessionKey < sorted[j].SessionKey
 		})
 
@@ -738,15 +750,21 @@ func BuildUpdateLeashManglePayloads(leashed []UpdateLeashSession, devIPsByMAC ma
 			isDstV4 := dstIP.To4() != nil
 
 			var cliIPs []string
-			if sIP := net.ParseIP(strings.TrimSpace(sess.SrcIP)); sIP != nil && (sIP.To4() != nil) == isDstV4 {
-				cliIPs = append(cliIPs, sIP.String())
+			src := net.ParseIP(strings.TrimSpace(sess.SrcIP))
+			if devIPsByMAC == nil && src != nil && (src.To4() != nil) == isDstV4 {
+				cliIPs = append(cliIPs, src.String())
 			}
 			for _, rawCli := range devIPsByMAC[mac] {
 				cIP := net.ParseIP(strings.TrimSpace(rawCli))
 				if cIP == nil || (cIP.To4() != nil) != isDstV4 || cIP.IsLoopback() || cIP.IsUnspecified() || cIP.IsLinkLocalUnicast() {
 					continue
 				}
-				cliIPs = append(cliIPs, cIP.String())
+				if src == nil || src.Equal(cIP) {
+					cliIPs = append(cliIPs, cIP.String())
+				}
+			}
+			if devIPsByMAC != nil && len(cliIPs) == 0 {
+				continue
 			}
 			sort.Strings(cliIPs)
 
@@ -795,71 +813,9 @@ func BuildUpdateLeashManglePayloads(leashed []UpdateLeashSession, devIPsByMAC ma
 	return b4.String(), b6.String()
 }
 
-func (e *updateLeashEngine) syncLeashMangleDataplane(leashed []UpdateLeashSession) {
-	hncDir := ""
-	if e.srv != nil {
-		hncDir = e.srv.hncDir
-	}
-	if e.mangleApplyFn == nil && !useNativeDataplane(hncDir) {
-		return
-	}
-	var devIPs map[string][]string
-	if len(leashed) > 0 && e.srv != nil {
-		devIPs = e.srv.deviceIPsByMAC()
-	}
-	v4Payload, v6Payload := BuildUpdateLeashManglePayloads(leashed, devIPs)
-
-	e.mu.Lock()
-	needV4 := e.lastMangleDigestV4 != v4Payload
-	needV6 := e.lastMangleDigestV6 != v6Payload
-	mangleFn := e.mangleApplyFn
-	e.mu.Unlock()
-	if !needV4 && !needV6 {
-		return
-	}
-
-	if mangleFn != nil {
-		if needV4 {
-			if err := mangleFn(false, v4Payload); err == nil {
-				e.mu.Lock()
-				e.lastMangleDigestV4 = v4Payload
-				e.mu.Unlock()
-			}
-		}
-		if needV6 {
-			if err := mangleFn(true, v6Payload); err == nil {
-				e.mu.Lock()
-				e.lastMangleDigestV6 = v6Payload
-				e.mu.Unlock()
-			}
-		}
-		return
-	}
-
-	if needV4 {
-		if v4Bin := v6ResolveRestoreBinFn("iptables-restore"); v4Bin != "" {
-			if err := pipeIptablesRestoreWithTimeout(v4Bin, []byte(v4Payload), iptRestoreTimeout); err == nil {
-				if len(leashed) > 0 {
-					ensureV6TacticalMangleHooksOnBin(v6ResolveRestoreBinFn("iptables"), leashMangleChainName, true)
-				}
-				e.mu.Lock()
-				e.lastMangleDigestV4 = v4Payload
-				e.mu.Unlock()
-			}
-		}
-	}
-	if needV6 {
-		if v6Bin := v6ResolveRestoreBinFn("ip6tables-restore"); v6Bin != "" {
-			if err := pipeIptablesRestoreWithTimeout(v6Bin, []byte(v6Payload), iptRestoreTimeout); err == nil {
-				if len(leashed) > 0 {
-					ensureV6TacticalMangleHooksOnBin(v6ResolveRestoreBinFn("ip6tables"), leashMangleChainName, true)
-				}
-				e.mu.Lock()
-				e.lastMangleDigestV6 = v6Payload
-				e.mu.Unlock()
-			}
-		}
-	}
+func (e *updateLeashEngine) syncLeashMangleDataplane(leashed []UpdateLeashSession) error {
+	v4, v6 := BuildUpdateLeashManglePayloads(leashed, nil)
+	return e.applyLeashMarks(v4, v6, len(leashed) > 0)
 }
 
 func (e *updateLeashEngine) sortedSessionsLocked() []UpdateLeashSession {
@@ -885,7 +841,7 @@ func (e *updateLeashEngine) applyLeashDataplane(leashKbps int) error {
 		hncDir = e.srv.hncDir
 	}
 	if hncDir == "" && e.applyDataplaneFn == nil {
-		return nil
+		return errors.New("UpdateLeash: missing HNC directory")
 	}
 	apFn := ApplyUpdateLeashNative
 	if e.applyDataplaneFn != nil {
@@ -894,13 +850,13 @@ func (e *updateLeashEngine) applyLeashDataplane(leashKbps int) error {
 	return apFn(hncDir, 0, leashKbps)
 }
 
-func (e *updateLeashEngine) removeLeashDataplane(invalidate bool) {
+func (e *updateLeashEngine) removeLeashDataplane(invalidate bool) error {
 	hncDir := ""
 	if e.srv != nil {
 		hncDir = e.srv.hncDir
 	}
 	if hncDir == "" && e.removeNativeFn == nil && e.invalidateFn == nil {
-		return
+		return errors.New("UpdateLeash: missing HNC directory")
 	}
 	rmFn := RemoveUpdateLeashNative
 	if e.removeNativeFn != nil {
@@ -910,18 +866,21 @@ func (e *updateLeashEngine) removeLeashDataplane(invalidate bool) {
 	if e.invalidateFn != nil {
 		invFn = e.invalidateFn
 	}
-	_ = rmFn(hncDir, 0)
+	err := rmFn(hncDir, 0)
 	if invalidate {
 		invFn(hncDir, "")
 	}
+	return err
 }
 
 // resetForHotspotOff 在热点关闭时即刻删除非 pausedSet 动态会话(严格保留 pausedSet 与 conn_blocks),
 // 归零 leashedCount、刷新 active JSON 并调用原生接口移除 1:9990 限速类及清空对账缓存。
 func (e *updateLeashEngine) resetForHotspotOff() {
+	e.dpMu.Lock()
+	defer e.dpMu.Unlock()
 	e.mu.Lock()
 	hadLeashed := e.leashedCount.Load() > 0
-	e.lastAppliedKbps = 0
+	e.dpStatus, e.dpError = "pending_sync", ""
 	for skey, sess := range e.sessions {
 		if !e.pausedSet[skey] {
 			delete(e.sessions, skey)
@@ -937,9 +896,11 @@ func (e *updateLeashEngine) resetForHotspotOff() {
 	hook := e.applyHook
 	e.mu.Unlock()
 
+	_, detail := e.syncLeashTargets(time.Now(), nil, 0, hadLeashed, true, true)
+	e.mu.Lock()
+	e.finishLeashStatusLocked(false, detail)
+	e.mu.Unlock()
 	e.persistActiveLeash(nil)
-	e.syncLeashMangleDataplane(nil)
-	e.removeLeashDataplane(true)
 	if hadLeashed && hook != nil {
 		hook(nil)
 	}
@@ -999,7 +960,8 @@ func (e *updateLeashEngine) persistActiveLeash(leashed []UpdateLeashSession) {
 	if err != nil {
 		return
 	}
-	digestKey := string(digestBytes)
+	pending := e.dp.dirty && len(leashed) == 0
+	digestKey := fmt.Sprintf("%t|%s", pending, digestBytes)
 	e.mu.Lock()
 	if e.hasPersistedState && e.lastPersistedKey == digestKey {
 		e.mu.Unlock()
@@ -1008,8 +970,9 @@ func (e *updateLeashEngine) persistActiveLeash(leashed []UpdateLeashSession) {
 	e.mu.Unlock()
 
 	payload := map[string]any{
-		"updated_at": time.Now().Unix(),
-		"leashed":    sorted,
+		"updated_at":      time.Now().Unix(),
+		"leashed":         sorted,
+		"pending_cleanup": pending,
 	}
 	if b, err := json.MarshalIndent(payload, "", "  "); err == nil {
 		if discoverWriteAtomic(e.activeRunPath(), b) == nil {
@@ -1027,36 +990,11 @@ func (e *updateLeashEngine) snapshot(refreshLive bool) map[string]any {
 	} else {
 		e.ObserveFlows(time.Now(), nil)
 	}
-	e.mu.Lock()
-	cfg := e.cfg
-	sessions := e.sortedSessionsLocked()
-	e.mu.Unlock()
-
-	return map[string]any{
-		"ok":            true,
-		"enabled":       cfg.Enabled,
-		"grace_mb":      cfg.GraceMB,
-		"grace_bytes":   uint64(cfg.GraceMB) * 1024 * 1024,
-		"leash_kbps":    cfg.LeashKbps,
-		"leashed_count": e.leashedCount.Load(),
-		"sessions":      sessions,
-		"config":        cfg,
-	}
+	return e.leashSnapshot(false, false)
 }
 
 func (e *updateLeashEngine) summary() map[string]any {
-	e.mu.Lock()
-	cfg := e.cfg
-	sessions := e.sortedSessionsLocked()
-	e.mu.Unlock()
-	return map[string]any{
-		"enabled":         cfg.Enabled,
-		"grace_mb":        cfg.GraceMB,
-		"leash_kbps":      cfg.LeashKbps,
-		"active_sessions": len(sessions),
-		"leashed_count":   e.leashedCount.Load(),
-		"sessions":        sessions,
-	}
+	return e.leashSnapshot(false, true)
 }
 
 func (e *updateLeashEngine) readActivity() (<-chan struct{}, Activity, bool) {
@@ -1115,9 +1053,6 @@ func (e *updateLeashEngine) evalNoClientsRelease(now time.Time) (time.Duration, 
 	minRem, found, anyExpired := findEarliestRem(now)
 	if anyExpired {
 		e.ObserveFlows(now, nil)
-		if e.leashedCount.Load() == 0 {
-			e.removeLeashDataplane(true)
-		}
 		minRem, found, _ = findEarliestRem(now)
 	}
 	if !found && e.leashedCount.Load() > 0 {
@@ -1237,9 +1172,6 @@ func (e *updateLeashEngine) runLoop(stop <-chan struct{}) {
 			relTimer = nil
 			relTimerCh = nil
 			e.ObserveFlows(timerNow, nil)
-			if e.leashedCount.Load() == 0 {
-				e.removeLeashDataplane(true)
-			}
 		}
 	}
 }
@@ -1257,20 +1189,7 @@ func (e *updateLeashEngine) isHotspotOffReadOnly() bool {
 // ReadOnlySnapshot 在 HotspotOff 期间返回零副作用的纯内存只读快照,
 // 严禁采样 conntrack 或调用 ObserveFlows 覆写磁盘状态与触发数据面。
 func (e *updateLeashEngine) ReadOnlySnapshot() map[string]any {
-	e.mu.Lock()
-	cfg := e.cfg
-	sessions := e.sortedSessionsLocked()
-	e.mu.Unlock()
-	return map[string]any{
-		"ok":            true,
-		"enabled":       cfg.Enabled,
-		"grace_mb":      cfg.GraceMB,
-		"grace_bytes":   uint64(cfg.GraceMB) * 1024 * 1024,
-		"leash_kbps":    cfg.LeashKbps,
-		"leashed_count": int64(0),
-		"sessions":      sessions,
-		"config":        cfg,
-	}
+	return e.leashSnapshot(true, false)
 }
 
 func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
@@ -1289,11 +1208,7 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, eng.ReadOnlySnapshot())
 			return
 		}
-		live := eng.sampleLiveFlows()
-		if len(live) > 0 {
-			eng.ObserveFlows(time.Now(), live)
-		}
-		writeJSON(w, http.StatusOK, eng.snapshot(false))
+		writeJSON(w, http.StatusOK, eng.snapshot(true))
 		return
 	}
 	s.requireMutation(func(w http.ResponseWriter, r *http.Request) {
