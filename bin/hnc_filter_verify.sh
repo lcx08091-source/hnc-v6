@@ -1,6 +1,12 @@
 #!/system/bin/sh
 # 由安全策略脚本加载。只读 filter 表，识别内核明确缺失的 IPv6 能力。
 # 锁忙、无权限、读空或 ip6tables 程序异常都不能作为「本机不支持」的证据。
+_HC_TIMEOUT=$(command -v timeout 2>/dev/null) || _HC_TIMEOUT=""
+if [ "${DRY:-}" != 1 ] && [ -f "$HNC_DIR/bin/hnc_xt_timeout.sh" ] && [ ! -L "$HNC_DIR/bin/hnc_xt_timeout.sh" ] &&
+    [ -r "$HNC_DIR/bin/hnc_xt_timeout.sh" ]; then
+    . "$HNC_DIR/bin/hnc_xt_timeout.sh"
+fi
+
 # 只串行化同一策略的重放和配置更新，避免占用 TC / 恢复主锁。
 hncf_unlock() {
     local owner
@@ -39,8 +45,8 @@ hncf_read() {
         if [ "$family" = 6 ] && [ ! -d /proc/sys/net/ipv6 ]; then return 3; fi
         return 14
     fi
-    if command -v timeout >/dev/null 2>&1; then
-        out=$(timeout 5 $cmd -t filter -S 2>&1) || rc=$?
+    if [ -n "$_HC_TIMEOUT" ]; then
+        out=$("$_HC_TIMEOUT" 5 $cmd -t filter -S 2>&1) || rc=$?
     else
         out=$($cmd -t filter -S 2>&1) || rc=$?
     fi
@@ -203,7 +209,7 @@ hncf_dns_snapshot() {
         [ "$(wc -c < "$dst")" -le 1048576 ]
 }
 hncf_dns_cmd() {
-    if command -v timeout >/dev/null 2>&1; then timeout 6 "$@"; else "$@"; fi
+    if [ -n "$_HC_TIMEOUT" ]; then "$_HC_TIMEOUT" 6 "$@"; else "$@"; fi
 }
 hncf_probe_string() {
     local cmd=$1 family=$2 chain="$3$$" out err=0 rc=0
@@ -396,7 +402,9 @@ hncf_restore_try() {
 hncf_dns_batch() {
     local bin=$1 plan=$2 rc=0
     hncf_restore_try "$bin" "$plan" || rc=$?
-    case "$rc" in 0) return 0 ;; 4|124|137|143) return 14 ;; esac
+    # 仅 xtables 自身的兼容错误允许改用 DROP。回执不明时整批可能已经提交。
+    case "$rc" in 0) return 0 ;; 1|2|3) ;; *) return 14 ;; esac
+    grep -q " -j REJECT" "$plan" || return 14
     sed 's/ -j REJECT.*$/ -j DROP/' "$plan" > "$HNCF_TMP/drop" || return 14
     hncf_restore_try "$bin" "$HNCF_TMP/drop" || return 14
 }
@@ -413,12 +421,13 @@ hncf_dns_slow() (
         case "$line" in
             :*) chain=${line%% *}; hncf_dns_put $cmd -t filter -N "${chain#:}" || exit 14 ;;
             "-A "*)
-                if ! hncf_dns_put $cmd -t filter $line; then
+                hncf_dns_put $cmd -t filter $line || {
+                    case "$?" in 1|2|3) ;; *) exit 14 ;; esac
                     case "$line" in
                         *" -j REJECT"*) line=${line% -j REJECT*}; hncf_dns_put $cmd -t filter $line -j DROP || exit 14 ;;
                         *) exit 14 ;;
                     esac
-                fi ;;
+                } ;;
         esac
     done < "$plan"
 )
