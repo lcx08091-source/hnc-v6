@@ -1011,7 +1011,7 @@ func (s *server) editAppControls(mac string, edit func(*appControlsFile) actionR
 		return filterRejected("write failed", err.Error())
 	}
 	prev := lastFilterSync(dir, connSyncFile)
-	x, err := readConnSources(dir, prev)
+	x, err := s.readConnSources(prev)
 	if err != nil {
 		unlock()
 		appCtlMu.Unlock()
@@ -1036,6 +1036,9 @@ func (s *server) editAppControls(mac string, edit func(*appControlsFile) actionR
 			err = commitFilterConfig(dir, appControlsPath(dir), x.appData, b)
 		}
 		x.appData = b
+		if err == nil {
+			s.filterSeen.Or(seenAppControls)
+		}
 	}
 	unlock()
 	appCtlMu.Unlock()
@@ -1196,7 +1199,7 @@ func (s *server) appControlsByMAC(now time.Time) map[string]map[string]interface
 // 匹配应用目录、实际展开出规则、下发成功是四个不同的状态。
 func (s *server) appControlsView(now time.Time) (map[string]map[string]interface{}, bool, bool) {
 	prev := lastFilterSync(s.hncDir, connSyncFile)
-	x, err := readConnSources(s.hncDir, prev)
+	x, err := s.readConnSources(prev)
 	if err != nil {
 		return nil, false, true
 	}

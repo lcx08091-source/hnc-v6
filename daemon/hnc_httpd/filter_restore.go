@@ -77,7 +77,7 @@ func (p filterRestorePlan) apply(s *server) error {
 	if p.enc {
 		encdnsMu.Lock()
 		old := lastFilterSync(dir, encSyncFile)
-		c, b, err := readEncdns(dir, old)
+		c, b, err := s.readEncdns(old)
 		if err == nil && b != nil {
 			check("加密 DNS", s.applyEncdnsLocked(c, b, old))
 		} else {

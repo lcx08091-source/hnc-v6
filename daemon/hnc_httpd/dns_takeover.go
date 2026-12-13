@@ -872,30 +872,15 @@ func newDNSTakeover(s *server) *dnsTakeover {
 	t.hotspotIface = func() string { return readHotspotIfaceName(s.hncDir) }
 	t.systemDNS = func() []string { return dnsSystemServers(t.ctx) }
 	t.upstreamSig = func(iface string) string { return defaultUpstreamSig(iface) }
-	var hadConn, hadApps, hadEnc atomic.Bool
 	t.blockSources = func(now time.Time) *dnsBlockSet {
 		// 默认配置只适用于没有载入过策略的首装。恢复中、损坏或临时断档保留当前规则。
-		synced := lastFilterSync(s.hncDir, connSyncFile)
-		synced.HadConfig = synced.HadConfig || hadConn.Load()
-		synced.HadApps = synced.HadApps || hadApps.Load()
-		src, err := readConnSources(s.hncDir, synced)
+		src, err := s.readConnSources(lastFilterSync(s.hncDir, connSyncFile))
 		if err != nil {
 			return nil
 		}
-		if src.blockData != nil {
-			hadConn.Store(true)
-		}
-		if src.appData != nil {
-			hadApps.Store(true)
-		}
-		encState := lastFilterSync(s.hncDir, encSyncFile)
-		encState.HadConfig = encState.HadConfig || hadEnc.Load()
-		enc, raw, err := readEncdns(s.hncDir, encState)
+		enc, _, err := s.readEncdns(lastFilterSync(s.hncDir, encSyncFile))
 		if err != nil {
 			return nil
-		}
-		if raw != nil {
-			hadEnc.Store(true)
 		}
 		return buildDNSBlockSet(expandConnBlockDomains(s.effectiveBlocks(src, now)), enc, dnsResolverHosts(s.hncDir))
 	}
