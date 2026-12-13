@@ -151,7 +151,7 @@ const (
 	debugEventsPerSec = 20
 
 	shmFlowTTLSec      = 60
-	shmOnlineWindowSec = 300
+	shmOnlineWindowSec = output.ClientIPWindowSec
 	shmMaxFlowsPerDev  = 64
 	shmMaxIPv6PerDev   = 16
 
@@ -170,6 +170,7 @@ const (
 type shmDevEntry struct {
 	mac      [6]byte
 	ipv4     [4]byte
+	v4Seen   int64
 	ipv6     [16]byte
 	rxBytes  uint64
 	txBytes  uint64
@@ -253,7 +254,7 @@ func isGatewayMgmtPacket(remoteIP string, port uint16) bool {
 
 func (t *shmRuntimeTracker) observePacket(macRaw, clientIP, remoteIP string, isUDP bool, port uint16, pktBytes int, txFromClient bool, nowUnix int64) {
 	macBytes, ok := shm.ParseMAC(macRaw)
-	if !ok {
+	if !ok || !macOwnedByClient(macBytes) {
 		return
 	}
 	v4, v6, isV4, isV6 := shm.ParseIPAddr(clientIP)
@@ -293,38 +294,14 @@ func (t *shmRuntimeTracker) observePacket(macRaw, clientIP, remoteIP string, isU
 		}
 		t.devs[macBytes] = d
 	}
-	d.lastSeen = nowUnix
-	if isV4 {
-		d.ipv4 = v4
+	if nowUnix > d.lastSeen {
+		d.lastSeen = nowUnix
 	}
-	if isV6 && v6 != ([16]byte{}) {
-		if !isLinkLocalV6Bytes(v6) || d.ipv6 == ([16]byte{}) {
-			d.ipv6 = v6
-		}
-		if d.ipv6s == nil {
-			d.ipv6s = make(map[[16]byte]int64, 4)
-		}
-		if _, exists := d.ipv6s[v6]; !exists && len(d.ipv6s) >= shmMaxIPv6PerDev {
-			for k6, ts6 := range d.ipv6s {
-				if nowUnix-ts6 > shmOnlineWindowSec*2 {
-					delete(d.ipv6s, k6)
-				}
-			}
-			if len(d.ipv6s) >= shmMaxIPv6PerDev {
-				var oldV6 [16]byte
-				var oldTs int64
-				first := true
-				for k6, ts6 := range d.ipv6s {
-					if first || ts6 < oldTs {
-						oldV6, oldTs, first = k6, ts6, false
-					}
-				}
-				if !first {
-					delete(d.ipv6s, oldV6)
-				}
-			}
-		}
-		d.ipv6s[v6] = nowUnix
+	if isV4 {
+		t.bindIPv4Locked(d, v4, nowUnix)
+	}
+	if isV6 {
+		t.bindIPv6Locked(d, v6, nowUnix)
 	}
 	if pktBytes > 0 {
 		if txFromClient {
@@ -360,7 +337,7 @@ func (t *shmRuntimeTracker) seedARPClient(macRaw, clientIP string, nowUnix int64
 		return
 	}
 	macBytes, ok := shm.ParseMAC(macRaw)
-	if !ok || macBytes == ([6]byte{}) || macBytes[0]&0x01 != 0 || macBytes == ([6]byte{0x02, 0, 0, 0, 0, 0}) {
+	if !ok || !macOwnedByClient(macBytes) {
 		return
 	}
 	v4, _, isV4, _ := shm.ParseIPAddr(clientIP)
@@ -384,7 +361,7 @@ func (t *shmRuntimeTracker) seedARPClient(macRaw, clientIP string, nowUnix int64
 	if nowUnix > d.lastSeen {
 		d.lastSeen = nowUnix
 	}
-	d.ipv4 = v4
+	t.bindIPv4Locked(d, v4, nowUnix)
 	t.mu.Unlock()
 }
 
@@ -437,10 +414,12 @@ func (t *shmRuntimeTracker) conntrackClients(nowUnix int64) (online []output.Con
 			}
 		}
 		if d.ipv4 != ([4]byte{}) {
-			addIP(net.IPv4(d.ipv4[0], d.ipv4[1], d.ipv4[2], d.ipv4[3]).String())
-		}
-		if d.ipv6 != ([16]byte{}) {
-			addIP(net.IP(d.ipv6[:]).String())
+			addr := net.IPv4(d.ipv4[0], d.ipv4[1], d.ipv4[2], d.ipv4[3]).String()
+			if nowUnix-d.v4Seen > shmOnlineWindowSec || d.v4Seen > nowUnix+5 {
+				inactiveIPs = append(inactiveIPs, addr)
+			} else {
+				addIP(addr)
+			}
 		}
 		for v6, ts6 := range d.ipv6s {
 			if v6 == ([16]byte{}) {
@@ -450,7 +429,12 @@ func (t *shmRuntimeTracker) conntrackClients(nowUnix int64) (online []output.Con
 				delete(d.ipv6s, v6)
 				continue
 			}
-			addIP(net.IP(v6[:]).String())
+			addr := net.IP(v6[:]).String()
+			if nowUnix-ts6 > shmOnlineWindowSec || ts6 > nowUnix+5 {
+				inactiveIPs = append(inactiveIPs, addr)
+			} else {
+				addIP(addr)
+			}
 		}
 		if len(ips) == 0 {
 			continue
@@ -499,7 +483,12 @@ func (t *shmRuntimeTracker) snapshot(nowUnix int64, act activity.Snapshot) (slot
 				delete(d.flows, fk)
 			}
 		}
-		isOnline := !act.HotspotOff() && nowUnix-d.lastSeen <= shmOnlineWindowSec
+		v4 := d.ipv4
+		if nowUnix-d.v4Seen > shmOnlineWindowSec || d.v4Seen > nowUnix+5 {
+			v4 = [4]byte{}
+		}
+		v6 := d.bestIPv6(nowUnix)
+		isOnline := !act.HotspotOff() && nowUnix-d.lastSeen <= shmOnlineWindowSec && d.lastSeen <= nowUnix+5 && (v4 != ([4]byte{}) || v6 != ([16]byte{}))
 		var af uint32
 		if isOnline && !hotspotZero {
 			onlineCount++
@@ -513,10 +502,10 @@ func (t *shmRuntimeTracker) snapshot(nowUnix int64, act activity.Snapshot) (slot
 		if isOnline {
 			flags |= shm.FlagOnline
 		}
-		if d.ipv4 != ([4]byte{}) {
+		if v4 != ([4]byte{}) {
 			flags |= shm.FlagIPv4
 		}
-		if d.ipv6 != ([16]byte{}) {
+		if v6 != ([16]byte{}) {
 			flags |= shm.FlagIPv6
 		}
 		if d.leakHit {
@@ -524,8 +513,8 @@ func (t *shmRuntimeTracker) snapshot(nowUnix int64, act activity.Snapshot) (slot
 		}
 		slots = append(slots, shm.DeviceSlot{
 			MAC:         d.mac,
-			IPv4:        d.ipv4,
-			IPv6:        d.ipv6,
+			IPv4:        v4,
+			IPv6:        v6,
 			RxBytes:     d.rxBytes,
 			TxBytes:     d.txBytes,
 			ActiveFlows: af,
@@ -1220,10 +1209,10 @@ func appendARPClientsForIface(iface string, existing []output.ConntrackClient) [
 	if err != nil {
 		return existing
 	}
-	seenIP := make(map[string]struct{}, len(existing)*2)
+	seenIP := make(map[string]string, len(existing)*2)
 	for _, c := range existing {
 		for _, ip := range c.IPs {
-			seenIP[ip] = struct{}{}
+			seenIP[ip] = c.MAC
 		}
 	}
 	lines := strings.Split(string(b), "\n")
@@ -1234,14 +1223,15 @@ func appendARPClientsForIface(iface string, existing []output.ConntrackClient) [
 		}
 		ipStr := strings.TrimSpace(fields[0])
 		macBytes, ok := shm.ParseMAC(fields[3])
-		if !ok || net.ParseIP(ipStr) == nil {
+		if !ok || !macOwnedByClient(macBytes) || net.ParseIP(ipStr) == nil {
 			continue
 		}
-		if _, dup := seenIP[ipStr]; dup {
-			continue
-		}
-		seenIP[ipStr] = struct{}{}
 		slot := shm.DeviceSlot{MAC: macBytes}
+		if strings.EqualFold(seenIP[ipStr], slot.MACString()) {
+			continue
+		}
+		// 重复地址但 MAC 不同交给分类器降级为匿名；禁止让首条记录静默抢占。
+		seenIP[ipStr] = slot.MACString()
 		existing = append(existing, output.ConntrackClient{
 			MAC: slot.MACString(),
 			IPs: []string{ipStr},
