@@ -87,10 +87,17 @@ now_ts() {
 # 持有 gate 后重读，否则输入快照可能早于另一台设备的分配。
 # hnc_json 在最终写锁内再次复核，竞争失败时不能占走其他设备的槽。
 get_or_assign_mid() {
-    local mac=$1 plan last start
+    local mac=$1 plan last start file reserved=""
     plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" - --slots) || return 1
+    # 规则可能先于内核被撤销。旧限速仍待核验的槽不能抢给新设备，
+    # 但已有明确持有人的槽仍由该设备继续核验、重试。
+    for file in "$HNC_DIR/run/tc_limit_repair_"[1-9] "$HNC_DIR/run/tc_limit_repair_"[1-9][0-9]; do
+        [ -e "$file" ] || [ -L "$file" ] || continue
+        reserved="$reserved ${file##*_}"
+    done
     last=${mac##*:}; start=$((0x$last % 99 + 1))
-    printf '%s\n' "$plan" | awk -v m="$mac" -v start="$start" '
+    printf '%s\n' "$plan" | awk -v m="$mac" -v start="$start" -v reserved="$reserved" '
+        BEGIN { n=split(reserved,a," "); for(i=1;i<=n;i++) used[a[i]]=1 }
         $1=="client" && $5>0 { used[$5]=1; if ($2==m) found=$5 }
         END {
             if (found>0) { print found; exit }
@@ -253,7 +260,9 @@ limit_marker() {
 # 取 TC 锁时持 gate。超时被杀后，记录仍可供看门狗按最新规则恢复。
 limit_lock() {
     local attempt=1 lib="$HNC_DIR/bin/tc_ownership.sh"
-    [ -f "$lib" ] && [ ! -L "$lib" ] && . "$lib" || emit_err "missing queue owner helper"
+    [ -f "$lib" ] && [ ! -L "$lib" ] || emit_err "missing queue owner helper"
+    # shellcheck source=bin/tc_ownership.sh
+    . "$lib" || emit_err "cannot load queue owner helper"
     until tc_lock_enter limit; do
         [ "$attempt" -lt 12 ] || emit_err "TC_ACTION_BUSY=1 limit"
         sleep 0.25 2>/dev/null || usleep 250000 2>/dev/null || sleep 1
@@ -276,7 +285,13 @@ limit_row() {
 
 limit_current() {
     tc_lock_verify && [ "$LIMIT_IDX" = "$(tc_ifindex "$IFACE")" ] &&
+        [ "$LIMIT_INODE" = "$(stat -c '%d:%i' "$LIMIT_FILE" 2>/dev/null)" ] &&
         [ "$(tc_marker_value "$LIMIT_FILE")" = "$MAC $MID" ]
+}
+
+limit_tc() {
+    limit_current || return 14
+    HNC_LIMIT_TXN=1 HNC_CLIENT_MAC="$MAC" HNC_LIMIT_IFINDEX="$LIMIT_IDX" sh "$TC" "$@"
 }
 
 limit_arm() {
@@ -295,9 +310,10 @@ limit_arm() {
     tc_lock_verify && tc_regular_or_missing "$LIMIT_FILE" || emit_err "invalid limit repair ticket"
     if [ -f "$LIMIT_FILE" ]; then
         # 未核完的上一次写入不能被本轮成功覆盖，尤其是其它下游的旧类。
+        LIMIT_INODE=$(stat -c '%d:%i' "$LIMIT_FILE") || emit_err "unreadable limit ticket"
         limit_current && limit_repair || limit_pending_error "previous limit repair incomplete"
     fi
-    tc_save_marker "$LIMIT_FILE" "$MAC $MID" && limit_current ||
+    tc_save_marker "$LIMIT_FILE" "$MAC $MID" && LIMIT_INODE=$(stat -c '%d:%i' "$LIMIT_FILE") && limit_current ||
         emit_err "cannot record limit repair"
     LIMIT_ARMED=1
 }
@@ -308,6 +324,16 @@ limit_finish() {
     printf '%s\n' "$row" | awk -v dn="$1" -v up="$2" -v enabled="$3" -v target="$4" '
         NF==10 && $5+0==dn+0 && $6+0==up+0 && $8==enabled && $9==0 && $10+0==target+0 {ok=1}
         END {exit !ok}' || return 1
+    if printf '%s\n' "$TC_OUT" | grep -Fxq 'LIMIT_PARENT=shared' ||
+        { [ -s "$HNC_DIR/data/app_limits.flat" ] &&
+        awk -v m="$MAC" 'tolower($1)==m && $3+0>0{ok=1} END{exit !ok}' "$HNC_DIR/data/app_limits.flat"; }; then
+        # 仅父级已经核实。子树按其独立锁重算，在通知落地前不能清除修复记录。
+        if ! limit_marker app_limit.dirty; then
+            limit_marker tc_restore_pending || log "cannot set tc_restore_pending"
+            emit_err "app_limits_notify=failed limit_repair_pending=1"
+        fi
+        RESULT="$RESULT app_limits_pending=1"
+    fi
     limit_current && rm -f "$LIMIT_FILE" || return 1
     LIMIT_ARMED=0
 }
@@ -315,10 +341,16 @@ limit_finish() {
 limit_repair() {
     local result rc=0
     limit_current || return 1
-    result=$(sh "$TC" repair_limit "$IFACE" "$MID" "$MAC" 2>&1) || rc=$?
+    result=$(limit_tc repair_limit "$IFACE" "$MID" "$MAC" 2>&1) || rc=$?
     log "repair mid=$MID rc=$rc: $result"
-    [ "$rc" = 0 ] && [ "$(printf '%s\n' "$result" | tail -n 1)" = LIMIT_ROLLBACK=verified ] &&
-        [ ! -e "$LIMIT_FILE" ] && [ ! -L "$LIMIT_FILE" ]
+    [ ! -e "$LIMIT_FILE" ] && [ ! -L "$LIMIT_FILE" ] || return 1
+    if [ "$rc" = 0 ] && [ "$LIMIT_IDX" = "$(tc_ifindex "$IFACE")" ] && tc_lock_verify &&
+        printf '%s\n' "$result" | awk '/^LIMIT_ROLLBACK=/{n++} END{exit !(n==1 && $0=="LIMIT_ROLLBACK=verified")}'; then
+        return 0
+    fi
+    # 子进程可能在删记录到发回执之间中断。无回执不认成功，也不能丢掉重试对象。
+    tc_lock_verify && tc_save_marker "$LIMIT_FILE" "$MAC $MID"
+    return 1
 }
 
 # 明确发生在 TC 写入前的拒绝只需要撤销本次新增的 MARK。已有策略及其
@@ -509,7 +541,7 @@ case "$CMD" in
             js_set_dev_flush
             gate_unlock
             [ -z "$JSON_FAILED" ] || emit_err "offline preset write failed"
-            echo "ok limit_pending_sync=1"
+            echo "ok limit_pending_sync=1 limit_mid=$MID"
             exit 0
         fi
         if ! sh "$JSON_SET" device "$MAC" mark_id "$MID" >> "$LOG" 2>&1; then
@@ -521,7 +553,7 @@ case "$CMD" in
         log "limit mac=$MAC ip=${IP:-(v6-only)} mid=$MID dn=$DN_MBPS up=$UP_MBPS iface=$IFACE"
         sh "$IPT" mark "${IP:--}" "$MAC" "$MID" >> "$LOG" 2>&1 ||
             limit_pending_error "iptables mark failed (mid=$MID)"
-        TC_OUT=$(HNC_CLIENT_MAC="$MAC" sh "$TC" set_limit "$IFACE" "$MID" "$DN_MBPS" "$UP_MBPS" "$IP" 2>&1)
+        TC_OUT=$(limit_tc set_limit "$IFACE" "$MID" "$DN_MBPS" "$UP_MBPS" "$IP" 2>&1)
         TC_RC=$?
         log "tc set_limit output rc=$TC_RC: $TC_OUT"
         if [ "$TC_RC" != 0 ] && [ "$TC_RC" != 8 ]; then
@@ -551,13 +583,10 @@ case "$CMD" in
         js_set_dev_flush || limit_pending_error "partial_json_fail=$JSON_FAILED"
         limit_finish "$DN_MBPS" "$UP_MBPS" 1 "$PENDING_UP" || limit_pending_error "unverified limit commit"
         notify_offload "$MAC" 1
-        if [ -s "$HNC_DIR/data/app_limits.flat" ]; then
-            limit_marker app_limit.dirty || limit_pending_error "cannot notify app limits"
-        fi
         if [ -x "$HNC_DIR/bin/hnc_clsact_sync.sh" ]; then
             sh "$HNC_DIR/bin/hnc_clsact_sync.sh" >> "$LOG" 2>&1 || log "clsact map sync pending"
         fi
-        echo "$RESULT limit_verified=1"
+        echo "$RESULT limit_verified=1 limit_mid=$MID"
         ;;
 
     alloc_mid)
@@ -598,12 +627,12 @@ case "$CMD" in
         elif [ -n "$IFACE" ] && { [ "$IFACE" != wlan0 ] || is_authoritative_wlan0_ap; }; then
             limit_arm
             if has_other_tc_policy; then
-                TC_OUT=$(HNC_CLIENT_MAC="$MAC" sh "$TC" set_limit "$IFACE" "$MID" 0 0 "$IP" 2>&1)
+                TC_OUT=$(limit_tc set_limit "$IFACE" "$MID" 0 0 "$IP" 2>&1)
                 TC_RC=$?
             else
-                TC_OUT=$(sh "$TC" remove "$IFACE" "$MID" 2>&1)
+                TC_OUT=$(limit_tc remove "$IFACE" "$MID" 2>&1)
                 TC_RC=$?
-                RELEASE=true
+                if ! printf '%s\n' "$TC_OUT" | grep -Fxq 'LIMIT_PARENT=shared'; then RELEASE=true; fi
             fi
             log "tc clear mid=$MID rc=$TC_RC: $TC_OUT"
             case "$TC_RC" in
@@ -627,7 +656,7 @@ case "$CMD" in
         js_set_dev_flush || limit_pending_error "partial_json_fail=$JSON_FAILED"
         [ "${LIMIT_ARMED:-0}" != 1 ] || limit_finish 0 0 0 0 || limit_pending_error "unverified clear commit"
         if [ "$RELEASE" = true ]; then is_mac_blacklisted "$MAC" || notify_offload "$MAC" 0; fi
-        limit_marker app_limit.dirty || limit_pending_error "cannot notify app limits"
+        if [ -n "$MID" ]; then RESULT="$RESULT limit_mid=$MID"; fi
         echo "$RESULT"
         ;;
 
