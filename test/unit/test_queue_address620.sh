@@ -392,3 +392,81 @@ filter protocol ip pref 6305 fw chain 0 handle 0x850000/0xff0000
     esac
     mock_teardown
 done
+
+for cas in missing valid empty invalid symlink fifo directory run_link blocked switch gone disappear unreadable; do
+    test_start "入口没有任何过滤器时核实并清理上行 police 凭据（$cas）"
+    queue_env620
+    marker="$HNC_DIR/run/tc_police_wlan2.5.5"
+    case "$cas" in
+        missing) : ;;
+        valid|blocked|switch|gone|disappear|unreadable) echo '305 ip u32' > "$marker" ;;
+        empty) : > "$marker" ;;
+        invalid) echo '306 ip u32' > "$marker" ;;
+        symlink) echo '305 ip u32' > "$HNC_DIR/foreign"; ln -s "$HNC_DIR/foreign" "$marker" ;;
+        fifo) mkfifo "$marker" ;;
+        directory) mkdir "$marker" ;;
+        run_link)
+            mv "$HNC_DIR/run" "$HNC_DIR/other-dir"
+            ln -s "$HNC_DIR/other-dir" "$HNC_DIR/run"
+            echo '305 ip u32' > "$marker" ;;
+    esac
+    case "$cas" in
+        gone|unreadable) rm -f "$HNC_SYS_NET/wlan2/ifindex" ;;
+        switch) echo '305 ip u32' > "$HNC_DIR/run/tc_police_wlan2.7.5" ;;
+    esac
+    case "$cas" in gone|disappear) : > "$HNC_DIR/tc-wlan2.absent" ;; esac
+    rc=0
+    (
+        . "$HNC_DIR/bin/tc_ownership.sh"
+        ip() { command "$MOCK_BIN_DIR/ip" "$@"; }
+        tc_ingress_rules() {
+            case "$cas" in
+                disappear) rm -f "$HNC_SYS_NET/wlan2/ifindex" ;;
+                switch) echo 7 > "$HNC_SYS_NET/wlan2/ifindex" ;;
+            esac
+            return 0
+        }
+        case "$cas" in
+            missing) tc_police_rows() { return 1; } ;;
+            blocked) rm() { return 1; } ;;
+        esac
+        clear_uplink_police wlan2 5
+    ) || rc=$?
+    case "$cas" in
+        missing|valid|empty)
+            if [ "$rc" = 0 ] && [ ! -e "$marker" ]; then test_pass
+            else test_fail "无过滤器时未能清理有效凭据，rc=$rc"; fi ;;
+        gone|disappear)
+            if [ "$rc" = 0 ] && [ -f "$marker" ]; then test_pass
+            else test_fail "接口确认消失后不应认领旧凭据，rc=$rc"; fi ;;
+        switch)
+            if [ "$rc" != 0 ] && [ -f "$marker" ] && [ -f "$HNC_DIR/run/tc_police_wlan2.7.5" ]; then test_pass
+            else test_fail "接口代次变化时不应认领任一凭据，rc=$rc"; fi ;;
+        *)
+            if [ "$rc" != 0 ] && [ -e "$marker" ]; then test_pass
+            else test_fail "误删或未上报异常凭据，rc=$rc"; fi ;;
+    esac
+    mock_teardown
+done
+
+test_start "撤销 police 第一条删除失败且接口已换代，不得再试新接口的另一种语法"
+queue_env620
+echo '305 ip u32' > "$HNC_DIR/run/tc_police_wlan2.5.5"
+rc=0
+(
+    . "$HNC_DIR/bin/tc_ownership.sh"
+    tc_ingress_rules() {
+        printf '%s\n' 'filter protocol ip pref 305 u32 chain 0 fh 800::805 order 2053' \
+            '  match 64400200/ffffffff at 12' '  police 0x1 rate 2000kbit burst 64Kb mtu 64Kb action drop overhead 0b'
+    }
+    tc() {
+        echo "$*" >> "$HNC_DIR/deletions"
+        echo 7 > "$HNC_SYS_NET/wlan2/ifindex"
+        return 1
+    }
+    clear_uplink_police wlan2 5
+) || rc=$?
+if [ "$rc" != 0 ] && [ -f "$HNC_DIR/run/tc_police_wlan2.5.5" ] &&
+    [ "$(wc -l < "$HNC_DIR/deletions")" -eq 1 ]; then test_pass
+else test_fail "未阻止换代后继续删除，rc=$rc"; fi
+mock_teardown

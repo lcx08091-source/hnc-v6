@@ -942,29 +942,39 @@ tc_ingress_rules() {
 
 clear_uplink_police() {
     local iface=$1 cid=$2 idx dump marker plan pref proto kind extra seen=""
+    case "$cid" in [2-9]|[1-9][0-9]|100) ;; *) return 1 ;; esac
+    idx=$(tc_ifindex "$iface") || idx=""
     dump=$(tc_ingress_rules "$iface") || return 1
-    if [ -z "$dump" ]; then
-        if idx=$(tc_ifindex "$iface"); then rm -f "$HNC_DIR/run/tc_police_$iface.$idx.$cid"; fi
+    # 仅读取不到 ifindex 不能证明接口消失。确认消失时保留旧代凭据，不认领新代。
+    if [ -z "$idx" ] || ! tc_ifindex "$iface" "$idx"; then
+        [ -z "$dump" ] && tc_missing_dev "$iface" || return 1
         return 0
     fi
-    idx=$(tc_ifindex "$iface") || return 1
     marker="$HNC_DIR/run/tc_police_$iface.$idx.$cid"
+    if [ -z "$dump" ]; then
+        [ -d "$HNC_DIR/run" ] && [ ! -L "$HNC_DIR/run" ] && [ -x "$HNC_DIR/run" ] || return 1
+        # 没有规则且没有凭据时无需启动解析器或调用 rm。
+        [ -e "$marker" ] || [ -L "$marker" ] || return 0
+    fi
     plan=$(tc_police_rows "$cid" "$marker" "$dump") || return 1
     while read -r pref proto kind extra; do
         [ -n "$kind" ] || continue
         case "$seen" in *" $pref "*) continue ;; esac
         seen="$seen $pref "
-        [ "$idx" = "$(tc_ifindex "$iface")" ] || return 1
-        tc filter del dev "$iface" ingress protocol "$proto" prio "$pref" "$kind" 2>/dev/null ||
+        tc_ifindex "$iface" "$idx" || return 1
+        if ! tc filter del dev "$iface" ingress protocol "$proto" prio "$pref" "$kind" 2>/dev/null; then
+            tc_ifindex "$iface" "$idx" || return 1
             tc filter del dev "$iface" parent ffff: protocol "$proto" prio "$pref" "$kind" 2>/dev/null || return 1
+        fi
     done <<EOF
 $plan
 EOF
     if [ -n "$plan" ]; then
         dump=$(tc_ingress_rules "$iface") || return 1
         plan=$(tc_police_rows "$cid" "$marker" "$dump") || return 1
-        [ -z "$plan" ] && [ "$idx" = "$(tc_ifindex "$iface")" ] || return 1
+        [ -z "$plan" ] || return 1
     fi
+    tc_ifindex "$iface" "$idx" && [ ! -L "$HNC_DIR/run" ] && tc_regular_or_missing "$marker" || return 1
     rm -f "$marker"
 }
 
