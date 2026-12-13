@@ -111,6 +111,7 @@ const tcUplinkEvery = 3 * time.Minute
 // activeAux handleActive 的辅助状态。抽出来是因为 budget_test 要用假
 // 时钟反复驱动 handleActive, 不能依赖闭包里的局部变量。
 type activeAux struct {
+	pending         auxiliaryRecovery
 	recoveryRounds  int
 	lastV6Sync      time.Time
 	lastStatsSample time.Time

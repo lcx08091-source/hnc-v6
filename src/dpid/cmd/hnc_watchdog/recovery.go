@@ -20,7 +20,7 @@ func finishRetirement(r *restoreThrottle) bool {
 		return false
 	}
 	path := filepath.Join(natRunDir, "tc_cleanup_pending")
-	old, err := os.ReadFile(path)
+	old, err := readWDFile(path, 128)
 	if errors.Is(err, os.ErrNotExist) {
 		return true
 	}
@@ -95,7 +95,7 @@ func (r *restoreThrottle) afterActivation(iface string, res actionResult) time.D
 	if r.activeIfIndex <= 0 {
 		return intervalNormal
 	}
-	b, err := os.ReadFile(filepath.Join(natDataDir, "rules.json"))
+	b, err := readWDFile(filepath.Join(natDataDir, "rules.json"), 16<<20)
 	if err != nil {
 		return intervalNormal
 	}
@@ -126,7 +126,7 @@ func (r *restoreThrottle) refreshDue(iface string, idx int, now time.Time) bool 
 
 // 运行中 IFB 读回持续失败时，脚本设置半小时冷却；代次变化时立即再试。
 func uplinkCooling(iface string, now time.Time) bool {
-	b, err := os.ReadFile(filepath.Join(natRunDir, "uplink_unsupported"))
+	b, err := readWDFile(filepath.Join(natRunDir, "uplink_unsupported"), 4096)
 	if err != nil {
 		return false
 	}

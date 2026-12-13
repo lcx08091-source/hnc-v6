@@ -517,39 +517,16 @@ func runAction(name string, args ...string) actionResult {
 		return actionResult{exitCode: -1, err: context.Canceled}
 	}
 	start := nowFn() // v5.28 A2: 耗时统计
-	ctx, cancel := context.WithTimeout(watchdogCtx, actionTimeout)
+	ctx, cancel := context.WithTimeout(watchdogCtx, watchdogActionTimeout(name))
 	defer cancel()
-
-	cmdArgs := append([]string{wdShell, "action", name}, args...)
-	cmd := exec.CommandContext(ctx, shellPath(), cmdArgs...)
-	cmd.Env = os.Environ()
-	// Isolate from our own pgrp so action kills don't propagate to us.
-	safeexec.Harden(cmd, 2*time.Second)
-
 	touchMainLoopStep()
-	out, err := cmd.Output()
+	res := invokeAction(ctx, hncDir, wdShell, name, args...)
 	touchMainLoopStep()
-	rc := 0
-	if err != nil {
-		rc = -1 // 包括根本没成功启动 shell 的情况。
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			rc = ee.ExitCode()
-			err = nil
-		} else if errors.Is(err, exec.ErrWaitDelay) {
-			if cmd.ProcessState != nil {
-				rc = cmd.ProcessState.ExitCode()
-			}
-			err = nil
-		}
+	runStatsFn(name, res.exitCode, res.err, nowFn().Sub(start).Seconds()*1000, nowFn())
+	if res.err == nil && (res.exitCode == 0 || res.exitCode == 8) && (name == "full_restore" || name == "restore_rules") {
+		wakeAppLimitLoop()
 	}
-	if ctx.Err() == context.DeadlineExceeded {
-		err = fmt.Errorf("action %s timed out after %v", name, actionTimeout)
-		rc = -1
-	}
-	elapsed := nowFn().Sub(start).Seconds() * 1000
-	runStatsFn(name, rc, err, elapsed, nowFn())
-	return actionResult{exitCode: rc, stdout: strings.TrimSpace(string(out)), err: err}
+	return res
 }
 
 // runBoundedShellScript 以独立进程组 + 硬超时(15s)执行辅助脚本, 超时瞬间连根 SIGKILL 整个进程组。
@@ -1314,9 +1291,10 @@ func cleanupRulesMarkerActive(runPath string, now time.Time) bool {
 		return false
 	}
 	markerPath := filepath.Join(runPath, "cleanup_rules.marker")
-	b, err := os.ReadFile(markerPath)
+	b, err := readWDFile(markerPath, 96)
 	if err != nil {
-		return false
+		// 不能读取已存在的抑制标记时，不自动恢复被用户手动停止的规则。
+		return !os.IsNotExist(err)
 	}
 	mts, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
 	if err == nil && mts > 0 {
@@ -1442,9 +1420,17 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 
 	healthRC := checkHealthFn(newIface)
 	touchMainLoopStep()
+	idx := readPositiveIfIndex(newIface)
+	job := pendingForGeneration(newIface, idx)
+	if job.core() && (healthRC == natHealthOK || healthRC == natHealthDeviceClassLost) {
+		healthRC = natHealthLost
+	}
 	switch healthRC {
-	case 0:
-		idx := readPositiveIfIndex(newIface)
+	case natHealthOK:
+		aux.pending.resume(job)
+		if job.stage != "" && readPositiveIfIndex(newIface) != idx {
+			return intervalRecovery
+		}
 		if throttle.refreshDue(newIface, idx, nowFn()) {
 			res := runActionFn("restore_rules", newIface, strconv.Itoa(idx))
 			touchMainLoopStep()
@@ -1486,7 +1472,7 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		}
 		return intervalNormal
 
-	case 2:
+	case natHealthBusy, natHealthUnknown:
 		return intervalNormal
 
 	default:
@@ -1662,8 +1648,8 @@ func appLimitHasWork(dataPath, runPath string) bool {
 			return true
 		}
 	}
-	b, err := os.ReadFile(filepath.Join(dataPath, "rules.json"))
-	if err == nil && len(b) < 8<<20 && bytes.Contains(b, []byte(`"app_qos"`)) {
+	b, err := readWDFile(filepath.Join(dataPath, "rules.json"), 16<<20)
+	if err == nil && bytes.Contains(b, []byte(`"app_qos"`)) {
 		var r struct {
 			Devices map[string]map[string]interface{} `json:"devices"`
 		}
@@ -1709,8 +1695,16 @@ func appLimitNextWait(idle, hasWork, quietOrNoClients bool, sinceLastApply time.
 func appLimitApplyLoop() {
 	script := binDir + "/apply_app_limits.sh"
 	dirty := runDir + "/app_limit.dirty"
-	if !sleepUntil(45 * time.Second) {
+	// 初始冷却期间若初始化已完成，立即接手通知，不让冷启动后的
+	// 应用限速空窗固定持续 45 秒。
+	start := time.NewTimer(45 * time.Second)
+	select {
+	case <-stopCh:
+		start.Stop()
 		return
+	case <-appLimitWakeCh:
+		start.Stop()
+	case <-start.C:
 	}
 	var lastApply time.Time
 	var retry appLimitRetry

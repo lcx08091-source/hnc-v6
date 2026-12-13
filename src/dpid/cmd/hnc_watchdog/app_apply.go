@@ -9,7 +9,7 @@ import (
 
 // 限速与 QoS 共用通知，独立执行并分别传播失败，避免一个脚本失败掩盖另一个结果。
 var runAppScriptFn = func(path string) error {
-	return runBoundedShellScript(auxScriptTimeout, path)
+	return runBoundedShellScript(restoreScriptTimeout, path)
 }
 
 func appApplyOnce(script string) error {
@@ -83,6 +83,9 @@ func (r *appLimitRetry) step(script, dirty, dataPath, runPath string, lastApply 
 	}
 	now := nowFn()
 	if cleanupRulesMarkerActive(runPath, now) {
+		return false
+	}
+	if appQueuesUnavailable(runPath, now) {
 		return false
 	}
 	if r.remaining(now) > 0 {

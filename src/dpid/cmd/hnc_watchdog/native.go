@@ -21,6 +21,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -261,7 +262,7 @@ const (
 // watchdog_cap_bool_value, watchdog.sh:90 同口径: 显式 true / false,
 // 其余 unknown)。
 func capBool(key string) (bool, bool) {
-	b, err := os.ReadFile(natRunDir + "/capabilities.json")
+	b, err := readWDFile(natRunDir+"/capabilities.json", 256<<10)
 	if err != nil {
 		return false, false
 	}
@@ -395,9 +396,12 @@ func nativeCheckHealth(iface string) int {
 // 只对当前接口仍在线、且启用了下行限速的设备检查类。其他接口
 // 或已经离线的设备无需触发恢复。
 func checkOnlineDownlinkClasses(iface string) int {
-	data, err := os.ReadFile(filepath.Join(natDataDir, "rules.json"))
-	if err != nil {
+	data, err := readWDFile(filepath.Join(natDataDir, "rules.json"), 16<<20)
+	if os.IsNotExist(err) {
 		return natHealthOK
+	}
+	if err != nil {
+		return natHealthUnknown
 	}
 	var rules struct {
 		Devices map[string]struct {
@@ -406,22 +410,25 @@ func checkOnlineDownlinkClasses(iface string) int {
 			Enabled  json.RawMessage `json:"limit_enabled"`
 		} `json:"devices"`
 	}
-	if json.Unmarshal(data, &rules) != nil || len(rules.Devices) == 0 {
+	if json.Unmarshal(data, &rules) != nil || string(bytes.TrimSpace(data)) == "null" {
+		return natHealthUnknown
+	}
+	if len(rules.Devices) == 0 {
 		return natHealthOK
 	}
-	data, err = os.ReadFile(filepath.Join(natDataDir, "devices.json"))
+	data, err = readWDFile(filepath.Join(natDataDir, "devices.json"), 16<<20)
 	if err != nil {
-		return natHealthOK
+		return natHealthUnknown
 	}
 	var devices map[string]devscan.Device
-	if json.Unmarshal(data, &devices) != nil {
-		return natHealthOK
+	if json.Unmarshal(data, &devices) != nil || devices == nil {
+		return natHealthUnknown
 	}
 	now := nowFn().Unix()
 	var wanted []uint32
 	for mac, rule := range rules.Devices {
 		device, ok := devices[strings.ToLower(mac)]
-		if !ok || device.Iface != iface || device.Status == "blocked" || device.LastSeen <= 0 ||
+		if !ok || device.Iface != iface || device.Status == "blocked" || device.LastSeen <= 0 || device.LastSeen > now+5 ||
 			now-device.LastSeen > int64(devscan.OfflineThreshold/time.Second) {
 			continue
 		}
@@ -431,6 +438,9 @@ func checkOnlineDownlinkClasses(iface string) int {
 		}
 		mid, _ := rule.MarkID.Int64()
 		kbps, _ := rule.DownMbps.Float64()
+		if mid < 1 || mid > 99 {
+			continue
+		}
 		if minor := dataplan.DeviceClassMinor(int(mid)); minor != 0 && kbps > 0 {
 			wanted = append(wanted, nlroute.TC_HMaj(1)|uint32(minor))
 		}
@@ -476,7 +486,7 @@ func readSysIfIndex(iface string) (string, error) {
 }
 
 func readFileTrim(p string) (string, error) {
-	b, err := os.ReadFile(p)
+	b, err := readWDFile(p, 8192)
 	if err != nil {
 		return "", err
 	}
