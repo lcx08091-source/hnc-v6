@@ -177,12 +177,91 @@ static void test_scheduler(void)
     offload_set_active_adapter(NULL);
 }
 
+/* 开机时内核映射未创建。只在有需要时重新选举，失败时不执行写入。 */
+static int ready, adapter_attempts, invalid_schema, adapter_shutdowns;
+static offload_err_t delayed_init(void)
+{
+    adapter_attempts++;
+    return ready ? OFFLOAD_OK : OFFLOAD_ENOENT;
+}
+static offload_err_t delayed_check(void)
+{
+    return invalid_schema ? OFFLOAD_EINVAL : OFFLOAD_OK;
+}
+static void delayed_shutdown(void) { adapter_shutdowns++; }
+
+static void test_late_adapter(void)
+{
+    extern offload_adapter_t adapter_null;
+    offload_adapter_t mock = adapter_null;
+    mock.name = "delayed";
+    mock.granularity = OFFLOAD_GRAN_GLOBAL;
+    mock.disable_global = fake_disable;
+    mock.init = delayed_init;
+    mock.self_check = delayed_check;
+    mock.shutdown = delayed_shutdown;
+    g_adapters[0] = &mock;
+    put(RULES_JSON_PATH, "{\"clsact_bpf_mode\":\"auto\"}");
+    put("run/hnc_state", "PENDING\n");
+    put("run/offload_guard.state", "fallback=0\n");
+    int start = disabled;
+    assert(hnc_scheduler_init() == 0 && adapter_attempts == 1);
+    ready = 1;
+    assert(hnc_scheduler_force_disable_global() == OFFLOAD_EAGAIN && adapter_attempts == 1);
+    put("run/hnc_state", "ACTIVE:lo\n");
+    assert(hnc_scheduler_force_disable_global() == OFFLOAD_OK);
+    hnc_offload_summary_t out;
+    hnc_scheduler_get_summary(&out);
+    assert(strcmp(out.adapter_name, "delayed") == 0 && disabled == start + 1 && adapter_attempts == 2);
+    hnc_scheduler_shutdown();
+
+    invalid_schema = 1;
+    int stops = adapter_shutdowns;
+    assert(hnc_scheduler_init() == 0);
+    for (int i = 0; i < 100; ++i) {
+        assert(hnc_scheduler_force_disable_global() == OFFLOAD_ENOTSUP);
+    }
+    assert(adapter_attempts == 4 && adapter_shutdowns == stops + 2 && disabled == start + 1);
+    hnc_scheduler_shutdown();
+
+    ready = invalid_schema = 0;
+    assert(hnc_scheduler_init() == 0);
+    ready = 1;
+    hnc_scheduler_notify_device_limit_changed("aa:bb:cc:dd:ee:01", 1);
+    hnc_scheduler_get_summary(&out);
+    assert(strcmp(out.adapter_name, "delayed") == 0 && out.limited_device_count == 1);
+    hnc_scheduler_shutdown();
+
+    /* 启动时已经有待执行规则，映射就绪后只需刷新即可重选并补挂。 */
+    ready = 0;
+    put(RULES_JSON_PATH, "{\"devices\":{\"aa:bb:cc:dd:ee:01\":{\"limit_enabled\":true}}}");
+    assert(hnc_scheduler_init() == 0);
+    hnc_scheduler_get_summary(&out);
+    char json[2048];
+    assert(hnc_scheduler_summary_to_json(&out, json, sizeof(json)) > 0);
+    assert(strstr(json, "\"sample_available\":false") && out.limited_device_count == 1);
+    start = disabled;
+    ready = 1;
+    hnc_scheduler_request_refresh();
+    for (int i = 0; i < 1000; i++) {
+        hnc_scheduler_get_summary(&out);
+        if (out.worker_refresh_count > 0) break;
+        usleep(1000);
+    }
+    assert(out.worker_refresh_count == 1 && strcmp(out.adapter_name, "delayed") == 0);
+    assert(out.sample_error == OFFLOAD_OK && disabled == start + 1);
+    hnc_scheduler_shutdown();
+    g_adapters[0] = &adapter_null;
+    offload_set_active_adapter(NULL);
+}
+
 int main(void)
 {
     assert(setenv("HNC_DIR", ".", 1) == 0);
     assert(mkdir("run", 0700) == 0 && mkdir("data", 0700) == 0);
     test_quota();
     test_scheduler();
+    test_late_adapter();
     puts("OK test_offload_power");
     return 0;
 }
