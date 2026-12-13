@@ -1068,7 +1068,7 @@ cases['quick-health-feedback'] = async function () {
     get: async () => { if (health instanceof Error) throw health; return health; }
   };
   const q = loadSafe(js('sheets'), ['execQuickHealthFix', 'qhParseActionSpec', 'qhPickCards'], {
-    S, api, QH_FIX_LABELS: { clsact_mode_set: '始终', cache_clear: '清理', self_attrib_purge: '清理归属',
+    S, api, ...load(js('core'), ['isDataplaneRepair']), QH_FIX_LABELS: { clsact_mode_set: '始终', cache_clear: '清理', self_attrib_purge: '清理归属',
       dataplane_verify_run: '下发', restart_service: '重启' },
     $: () => ({ classList: { contains: () => true }, dataset: { kind: 'quick-health' } }),
     changeGuardMode: async mode => ({ ok: false, text: mode + ' 已保存 · 待同步', tone: 'warn' }),

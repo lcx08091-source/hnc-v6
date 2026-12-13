@@ -1402,6 +1402,11 @@ function retrySettingsRead(el, alerts) {
 }
 // 开关写入回执与配置回读是独立结果。网络故障可能发生在落盘之后，禁止重放写入或直接回拨开关。
 function saveSetting(el, action, params, label) {
+  if (api.repairBusy) {
+    if (el.hasAttribute('aria-checked')) el.setAttribute('aria-checked', String(el.getAttribute('aria-checked') !== 'true'));
+    toast(errText(repairConflict()), 'warn');
+    return;
+  }
   var alerts = action === 'alert_config_set', load = alerts ? loadAlertConfig : loadConfig;
   var wanted = (action === 'hotspot_save' ? params.autostart : params.enabled) === 'true';
   var error, result, observed, readError, sameValues = true;
@@ -2746,7 +2751,7 @@ function dpvRunVerifyAction(leakOn, resync) {
     : { check_goroutineleak: '0' };
   if (resync) payload.resync = '1';
   if (typeof api === 'object' && api && typeof api.action === 'function') {
-    return api.action(DPV_RUN_ACT, payload, { timeout: 25000, maxTime: 22 }).then(function (res) {
+    return api.action(DPV_RUN_ACT, payload, resync ? undefined : { timeout: 25000, maxTime: 22 }).then(function (res) {
       if (res && typeof res === 'object') {
         // HNC-07: 修复未完全生效(重放动态带宽 / 读回核验失败)时不得静默回退成「读取成功」。
         if (resync && (res.ok === false || res.status === 'partial' || res.status === 'failed' || res.status === 'pending_sync')) {
@@ -2773,10 +2778,11 @@ function dpvRunVerifyAction(leakOn, resync) {
         }
       }
       return dpvFetchVerifyStrict(leakOn);
-    }).catch(function (actErr) {
+    }, function (actErr) {
+      if (actErr.body && actErr.body.error === 'repair_busy') throw actErr;
       if (resync) {
         return dpvFetchVerifyStrict(leakOn).then(function (norm) {
-          norm.restore_issue = { status: 'failed', detail: errText(actErr) };
+          norm.restore_issue = { status: actErr.status === 0 ? 'unknown' : 'failed', detail: errText(actErr) };
           return norm;
         }, function () {
           throw actErr;
@@ -3472,6 +3478,14 @@ function dpvSetOffloadGuardAlways() {
 }
 
 function dpvTriggerVerify(runAction, resync, isManualToggle) {
+  if (DPV_STATE.loading || S.quickRepairBusy || api.repairBusy) {
+    if (runAction && typeof toast === 'function') toast('限速核验或修复正在进行，请稍候', 'warn');
+    return Promise.resolve(DPV_STATE.lastData);
+  }
+  if (runAction && resync && (api.queuedActions || api.writeInFlight)) {
+    toast(errText(repairConflict()), 'warn');
+    return Promise.resolve(DPV_STATE.lastData);
+  }
   var mySeq = ++DPV_STATE.seq;
   var doResync = Boolean(runAction && resync);
   DPV_STATE.loading = true;
@@ -3479,6 +3493,7 @@ function dpvTriggerVerify(runAction, resync, isManualToggle) {
   DPV_STATE.guardSwitching = false;
   dpvRefreshRenderedViews();
 
+  if (doResync && typeof toast === 'function') toast('正在修复限速，最长约 3 分钟。其他修改请在完成后提交。', 'warn');
   var p = runAction
     ? dpvRunVerifyAction(DPV_STATE.leakEnabled, doResync)
     : dpvFetchVerifyStrict(DPV_STATE.leakEnabled);
@@ -3498,7 +3513,7 @@ function dpvTriggerVerify(runAction, resync, isManualToggle) {
           toast('疑似热点硬件加速绕过限速队列，请查看双路径指引或切为始终兜底', 'warn');
         } else if (doResync && norm.restore_issue) {
           toast(
-            '修复未完全生效：' + (norm.restore_issue.detail || norm.restore_issue.error || '请查看日志'),
+            (norm.restore_issue.status === 'unknown' ? '修复响应中断，当前仅重新读取状态 · ' : '修复未完全生效 · ') + (norm.restore_issue.detail || norm.restore_issue.error || '请查看日志'),
             'warn'
           );
         } else if (norm.reason_code === 'pending_sync' || norm.reason_code === 'baseline' || !norm.hotspot_active || norm.summary.unavailable_count > 0 || norm.verdict === 'fail' || norm.verdict === 'warn') {

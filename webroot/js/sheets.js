@@ -859,7 +859,7 @@ function qhParseActionSpec(specStr, extraParams) {
   if (act === 'clsact_mode_set') {
     if (!p.mode || p.mode === 'always') p.mode = 'on';
   }
-  if (act === 'dataplane_verify_run' && !p.resync) { p.resync = '1'; p.check_goroutineleak = '0'; }
+  if (act === 'dataplane_verify_run' && p.resync == null && p.repair == null) { p.resync = '1'; p.check_goroutineleak = '0'; }
   return { name: act, params: p };
 }
 function renderQuickHealthSheet(raw, keepScroll) {
@@ -1015,6 +1015,15 @@ function execQuickHealthFix(fixActRaw, fixParamsObj, btnEl) {
     return Promise.resolve(false);
   }
   var label = QH_FIX_LABELS[spec.name] || '解除连接封锁';
+  var repair = isDataplaneRepair(spec.name, spec.params);
+  if (api.repairBusy || (repair && (S.quickRepairBusy || (typeof DPV_STATE !== 'undefined' && DPV_STATE.loading) || api.queuedActions || api.writeInFlight))) {
+    toast('有其他操作正在执行，本次未提交，请稍后重试', 'warn');
+    return Promise.resolve(false);
+  }
+  if (repair) {
+    S.quickRepairBusy = true;
+    toast('正在修复限速，最长约 3 分钟。其他修改请在完成后提交。', 'warn');
+  }
   var feedback = function (r) {
     var status = r && r.status;
     var ok = !!r && r.ok === true && (!status || status === 'applied' || status === 'verified');
@@ -1068,6 +1077,8 @@ function execQuickHealthFix(fixActRaw, fixParamsObj, btnEl) {
     toast(errText(e), 'err');
     return false;
   });
+  if (repair) run = run.then(function (ok) { S.quickRepairBusy = false; return ok; },
+    function (e) { S.quickRepairBusy = false; throw e; });
   return btnEl && typeof busyWhile === 'function' ? busyWhile(btnEl, run) : run;
 }
 function jumpQuickHealthTarget(target, cardId) {

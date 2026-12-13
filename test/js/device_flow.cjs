@@ -777,6 +777,54 @@ async function checkSettings(page, preview) {
   assert.deepEqual(demo,[{enabled:false,limit_bytes:96636764,warn_at_pct:92},0,'pending_sync','waiting_hotspot',true,true,'off',true,false]);
   assert.deepEqual(errors,[]);
   console.log('PASS 仅开发预览的告警阈值、DNS 待热点、接管和撤销契约');
+
+  await page.evaluate(() => {
+    const previous = req;
+    const sample = {ok:true,hotspot_active:true,summary:{controlled_devices:1,hitting_count:1},devices:[{mac:'0a:00:00:00:00:01',verdict:'hit',down_delta_bytes:1}]};
+    window.calls = [];
+    window.req = function (method,url,data,opt) {
+      if (url === '/api/action' && data.action === 'dataplane_verify_run') {
+        calls.push([method,opt.timeout,opt.maxTime]);
+        if (data.params.resync === '1') return new Promise((resolve,reject) => {
+          window.breakRepair = () => { window.breakRepair = null; reject(HttpError('回执中断',0)); };
+        });
+        return Promise.resolve(sample);
+      }
+      if (url.startsWith('/api/dataplane_verify')) { calls.push([method,'sample']); return Promise.resolve(sample); }
+      if (url.startsWith('/api/health_check')) { calls.push([method,'health']); return Promise.resolve({cards:[{id:'dataplane',status:'ok'}]}); }
+      return previous(...arguments);
+    };
+  });
+  const diag = await open('scard-dpv');
+  const repair = diag.locator('[data-dpv-act="repair"]');
+  await repair.tap();
+  await page.waitForFunction(() => api.repairBusy && window.breakRepair);
+  assert.equal(await repair.isDisabled(),true);
+  assert.deepEqual(await page.evaluate(async () => {
+    const conflict = api.action('alert_config_set',{section:'master',enabled:'false'}).then(()=>0,e=>e.status);
+    const duplicate = execQuickHealthFix('dataplane_verify_run');
+    return Promise.race([Promise.all([conflict,duplicate]),new Promise(resolve => setTimeout(()=>resolve(null),600))]);
+  }), [409,false]);
+  await page.evaluate(() => breakRepair());
+  await page.waitForFunction(() => !DPV_STATE.loading && DPV_STATE.lastData.restore_issue);
+  assert.match(await diag.innerText(),/重下发未确认/);
+  assert.equal(await repair.isDisabled(),false);
+  await diag.locator('[data-dpv-act="run"]').tap();
+  await page.waitForFunction(() => !DPV_STATE.loading && !DPV_STATE.lastData.restore_issue);
+  await page.evaluate(() => renderQuickHealthSheet({cards:[{id:'dataplane',status:'fail',fix_action:'dataplane_verify_run'}]}));
+  const healthRepair = page.locator('[data-qh-fix="dataplane_verify_run"]');
+  await healthRepair.tap();
+  await page.waitForFunction(() => api.repairBusy && window.breakRepair);
+  assert.equal(await healthRepair.isDisabled(),true);
+  await page.evaluate(async () => { await HNCDataPlaneVerify.repair(); breakRepair(); });
+  await page.waitForFunction(() => !S.quickRepairBusy && S.quickHealth && S.quickHealth.subline && S.quickHealth.subline.includes('未确认'));
+  assert.deepEqual(await page.evaluate(() => calls), [
+    ['POST',180000,175], ['GET','sample'], ['POST',25000,22], ['POST',180000,175], ['GET','health']
+  ]);
+  assert.equal(posts.length,12);
+  assert.deepEqual(errors,[]);
+  console.log('PASS 设置和健康页仅手动修复使用长预算，跨入口防重、占用即拒绝、断连只读');
+
 }
 
 async function main() {
