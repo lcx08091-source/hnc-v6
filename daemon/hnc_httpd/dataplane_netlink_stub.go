@@ -1073,30 +1073,6 @@ func markAppLimitsDirtyIfNeeded(hncDir string) {
 	_ = os.WriteFile(filepath.Join(runDir, "app_limit.dirty"), []byte("1\n"), 0o644)
 }
 
-func deviceHasSecondaryQdiscOwner(hncDir, iface, mac string, mid int, dm map[string]interface{}) bool {
-	if len(dm) > 0 {
-		if anyToRuleBool(dm["delay_enabled"]) || anyToRuleBool(dm["sqm_enabled"]) || anyToRuleBool(dm["app_qos"]) {
-			return true
-		}
-		for _, f := range []string{"delay_ms", "jitter_ms", "loss_pct"} {
-			if numFieldGT0(dm[f]) {
-				return true
-			}
-		}
-	}
-	if strings.TrimSpace(hncDir) != "" {
-		if deviceHasAppLimitsForMAC(hncDir, iface, mac, mid) {
-			return true
-		}
-		if cidStr := classIDStringForMid(mid); cidStr != "" {
-			if stateFileHasDevClass(filepath.Join(hncDir, "run", "app_qos.state"), iface, cidStr) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func deviceHasNonDelaySecondaryOwner(hncDir, iface, mac string, mid int) bool {
 	b, err := os.ReadFile(filepath.Join(hncDir, "data", "rules.json"))
 	var cleanDM map[string]interface{}
@@ -1910,21 +1886,6 @@ func readLiveDeviceIPv4Map(hncDir string) map[string]string {
 		}
 	}
 	return out
-}
-
-func deviceHasDelayOwner(dm map[string]interface{}) bool {
-	if len(dm) == 0 {
-		return false
-	}
-	if anyToRuleBool(dm["delay_enabled"]) {
-		return true
-	}
-	for _, f := range []string{"delay_ms", "jitter_ms", "loss_pct"} {
-		if numFieldGT0(dm[f]) {
-			return true
-		}
-	}
-	return false
 }
 
 func nlEnsureHTBRootOnSocket(_ int, _ int, _ uint16, _ uint64) error {

@@ -2963,48 +2963,6 @@ func deviceActiveMarkInStore(hncDir, mac string) (int, bool) {
 	return mid, deviceNeedsMarkRule(dm) || deviceHasSecondaryQdiscOwner(hncDir, "", mac, mid, dm)
 }
 
-func deviceHasDelayOwner(dm map[string]interface{}) bool {
-	if len(dm) == 0 {
-		return false
-	}
-	if anyToRuleBool(dm["delay_enabled"]) {
-		return true
-	}
-	for _, f := range []string{"delay_ms", "jitter_ms", "loss_pct"} {
-		if numFieldGT0(dm[f]) {
-			return true
-		}
-	}
-	return false
-}
-
-// deviceHasSecondaryQdiscOwner 判定设备 1:<cid> 是否存在二级子树或独立叶子持有者:
-// 涵盖 delay_enabled/delay_ms/jitter_ms/loss_pct、sqm_enabled、app_qos(含 run/app_qos.state)
-// 以及单应用限速 app_limits(run/app_limits.devs、data/app_limits.flat、data/app_limits.json)。
-func deviceHasSecondaryQdiscOwner(hncDir, iface, mac string, mid int, dm map[string]interface{}) bool {
-	if len(dm) > 0 {
-		if anyToRuleBool(dm["delay_enabled"]) || anyToRuleBool(dm["sqm_enabled"]) || anyToRuleBool(dm["app_qos"]) {
-			return true
-		}
-		for _, f := range []string{"delay_ms", "jitter_ms", "loss_pct"} {
-			if numFieldGT0(dm[f]) {
-				return true
-			}
-		}
-	}
-	if strings.TrimSpace(hncDir) != "" {
-		if deviceHasAppLimitsForMAC(hncDir, iface, mac, mid) {
-			return true
-		}
-		if cidStr := classIDStringForMid(mid); cidStr != "" {
-			if stateFileHasDevClass(filepath.Join(hncDir, "run", "app_qos.state"), iface, cidStr) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func readDeviceMapReadOnly(hncDir, mac string) map[string]interface{} {
 	if strings.TrimSpace(hncDir) == "" || strings.TrimSpace(mac) == "" {
 		return nil
