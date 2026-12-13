@@ -460,7 +460,7 @@ for failure in exit short reversed; do
     else test_fail "排序失败未拦截、临时目录错误或原始计数被破坏"; fi
 done
 
-for which in raw daily line; do
+for which in raw daily line dailyline; do
     test_start "统计读写预算超限保留原件与日期，原件修复后重试 ($which)"
     stats620_seed
     stats620_raw
@@ -469,10 +469,11 @@ for which in raw daily line; do
         raw) dd if=/dev/zero of="$raw" bs=1 count=1 seek=33554432 2>/dev/null ;;
         daily) dd if=/dev/zero of="$daily" bs=1 count=1 seek=16777216 2>/dev/null ;;
         line) head -c 65536 /dev/zero | tr '\000' x >> "$raw"; echo >> "$raw" ;;
+        dailyline) head -c 65536 /dev/zero | tr '\000' x >> "$daily"; echo >> "$daily" ;;
     esac
     before=$(stat -c '%d:%i:%s' "$raw" "$daily")
     if stats620_rejected rollup "$mid" && [ "$before" = "$(stat -c '%d:%i:%s' "$raw" "$daily")" ] &&
-        { [ "$which" = line ] || { stats620_rejected sample && [ "$before" = "$(stat -c '%d:%i:%s' "$raw" "$daily")" ]; }; } &&
+        stats620_rejected sample && [ "$before" = "$(stat -c '%d:%i:%s' "$raw" "$daily")" ] &&
         grep -qx "$mid" "$marker" && cp "$st/original-daily" "$daily" && cp "$st/original-raw" "$raw" &&
         stats620_call sample && grep -qx "$today" "$marker" && grep -Fq '"rx":500,"tx":40,' "$daily"; then test_pass
     else test_fail "超过处理预算仍被使用，或原件修复后无法继续"; fi
@@ -500,11 +501,22 @@ for scenario in missing archived; do
     else test_fail "丢失上次归档或按残缺历史覆盖了已提交的值"; fi
 done
 
+test_start "旧日期标记已丢且无新流量时，归档失败保留昨日，修复后可重试"
+stats620_seed
+stats620_raw
+: > "$st/in"
+echo short > "$st/fail-sort"
+if stats620_rejected sample && [ ! -e "$marker" ] &&
+    cmp -s "$st/original-raw" "$raw" && cmp -s "$st/original-daily" "$daily" &&
+    rm "$st/fail-sort" && stats620_call sample && grep -qx "$today" "$marker" &&
+    grep -Fq '"rx":500,"tx":40' "$daily"; then test_pass
+else test_fail "丢失日期的失败归档不可恢复或误推进日期"; fi
+
 STATS620_BACKUPS=1
 stats620_log_done() {
     local n=0
     while [ "$n" -lt 100 ]; do
-        grep -q 'logs backup created:\|logs backup skipped' "$st/logs/stats.log" 2>/dev/null && return 0
+        grep -Eq 'logs backup created:|logs backup skipped' "$st/logs/stats.log" 2>/dev/null && return 0
         sleep 0.02 || return 1
         n=$((n+1))
     done
