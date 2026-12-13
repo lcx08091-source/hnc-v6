@@ -53,6 +53,9 @@ var (
 	// 启动时给它赋 true 的代码也一并删. 只保留 SECURITY log 提醒.
 )
 
+// 升级快照和开机早恢复前使用同一套单实例锁与事务恢复逻辑，不启动服务。
+var flagRecoverBackup = flag.Bool("recover-backup", false, "recover interrupted backup and exit")
+
 // rc5.1.1 修 X-G2: 之前硬编码 "v4.1.0-rc3.1.14", 每次发版都要手动改.
 // 改成 build 时 ldflags 注入(-X main.version=xxx). fallback 为 "dev".
 // build.sh 会在编译时读 module.prop 的 version 字段注入此变量.
@@ -192,19 +195,34 @@ func main() {
 		}
 	}
 
-	setupLog(*flagHNCDir)
-
-	log.Printf("hnc_httpd %s starting, remote=%s(:%d, follows remote_enabled) loopback=%v(127.0.0.1:%d) tls=%v hnc_dir=%s",
-		ServerVersion(*flagHNCDir), *flagBind, *flagPort, haveLocal, *flagLoopbackPort, !*flagNoTLS, *flagHNCDir)
+	if *flagRecoverBackup {
+		if !filepath.IsAbs(*flagHNCDir) {
+			log.Fatal("recovery requires an absolute hnc-dir")
+		}
+		for _, dir := range []string{*flagHNCDir, filepath.Join(*flagHNCDir, "data")} {
+			if err := backupDirCheck(dir, false); err != nil {
+				log.Fatal(err)
+			}
+		}
+	} else {
+		setupLog(*flagHNCDir)
+		log.Printf("hnc_httpd %s starting, remote=%s(:%d, follows remote_enabled) loopback=%v(127.0.0.1:%d) tls=%v hnc_dir=%s",
+			ServerVersion(*flagHNCDir), *flagBind, *flagPort, haveLocal, *flagLoopbackPort, !*flagNoTLS, *flagHNCDir)
+	}
 
 	// v5.40.2: 进程级非阻塞排他锁防双实例并发抢占 :8443 / 误删存活实例 httpd.pid
-	_ = os.MkdirAll(*flagHNCDir+"/run", 0755)
+	if err := os.MkdirAll(*flagHNCDir+"/run", 0700); err != nil {
+		log.Fatal(err)
+	}
+	if err := backupDirCheck(*flagHNCDir+"/run", false); err != nil {
+		log.Fatal(err)
+	}
 	lockFile := *flagHNCDir + "/run/httpd.lock"
-	lockFd, lockErr := syscall.Open(lockFile, syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC, 0644)
-	if lockErr != nil && errors.Is(lockErr, syscall.ENOSPC) {
+	lockFd, lockErr := syscall.Open(lockFile, syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0644)
+	if !*flagRecoverBackup && lockErr != nil && errors.Is(lockErr, syscall.ENOSPC) {
 		// 升级前 32M tmpfs 已 100% 写满连锁文件都建不出时, 先抢救清理 run/ 再重试加锁
 		rescueRunTmpfs(*flagHNCDir)
-		lockFd, lockErr = syscall.Open(lockFile, syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC, 0644)
+		lockFd, lockErr = syscall.Open(lockFile, syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0644)
 	}
 	if lockErr != nil {
 		log.Fatalf("open httpd instance lock %s: %v", lockFile, lockErr)
@@ -212,6 +230,9 @@ func main() {
 	if err := syscall.Flock(lockFd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = syscall.Close(lockFd)
 		if errors.Is(err, syscall.EWOULDBLOCK) {
+			if *flagRecoverBackup {
+				log.Fatalf("cannot recover while another instance holds %s", lockFile)
+			}
 			log.Printf("another hnc_httpd instance already holds %s", lockFile)
 			return
 		}
@@ -221,6 +242,9 @@ func main() {
 	// 持有单实例锁时优先恢复被中断的配置事务。在确认旧文件一致前不读取配置或启动后台写者。
 	if err := recoverInterruptedBackup(*flagHNCDir); err != nil {
 		log.Fatalf("启动暂停，配置恢复失败，已保留事务现场: %v", err)
+	}
+	if *flagRecoverBackup {
+		return
 	}
 
 	// 启动急救: 在写入 run/httpd.pid 之前执行 EXDEV 安全的 run/ 抢救迁移与孤儿 .tmp 清理

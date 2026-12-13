@@ -220,6 +220,11 @@ for _mp in "$MODDIR/module.prop" "$HNC_DIR/module.prop" "/data/adb/modules/hotsp
 done
 unset _mp
 
+# 事务目录只由本模块整机恢复创建。先回滚中断的事务，再读规则、迁移或制作升级快照。
+if [ -e "$HNC_DIR/data/.hnc-restore-v1" ] || [ -L "$HNC_DIR/data/.hnc-restore-v1" ]; then
+    HNC_RB_LOG="$HNC_DIR/logs/rollback.log" sh "$MODDIR/bin/hnc_rollback.sh" recover-pending "$MODDIR" "$HNC_DIR" || exit 1
+fi
+
 # 兼容性环境快照
 _HNC_COMPAT="$MODDIR/bin/hnc_compat.sh"
 [ -f "$_HNC_COMPAT" ] || _HNC_COMPAT="$HNC_DIR/bin/hnc_compat.sh"

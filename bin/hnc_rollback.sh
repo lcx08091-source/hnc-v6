@@ -183,7 +183,28 @@ rb_write_observing() {
 # ── 快照 ─────────────────────────────────────────────────────────────
 # 返回: 0 = 正常(继续 sync); 3 = pinned 且模块版本没变(跳过 sync);
 #       1 = 内部错误(照常继续 sync, 失败不影响开机)。
+# 启动前必须先处理被中断的配置事务。只有存在事务目录才运行一次短命命令。
+# 它会检查单实例锁，不能与正在运行的 httpd 同时修改配置。
+rb_recover_pending() {
+    _br_mod="$1"; _br_home="$2"; _br_dir="$2/data/.hnc-restore-v1"
+    [ -e "$_br_dir" ] || [ -L "$_br_dir" ] || return 0
+    [ -d "$_br_dir" ] && [ ! -L "$_br_dir" ] || { rb_log "recovery: unsafe transaction path"; return 1; }
+    _br_bin="$_br_mod/daemon/hnc_httpd/hnc_httpd"
+    if [ ! -f "$_br_bin" ] || [ ! -x "$_br_bin" ]; then
+        _br_bin="$_br_home/daemon/hnc_httpd/hnc_httpd"
+    fi
+    if [ -f "$_br_bin" ] && [ -x "$_br_bin" ] && [ ! -L "$_br_bin" ] && \
+       "$_br_bin" -hnc-dir "$_br_home" -recover-backup >> "$HNC_RB_LOG" 2>&1 && \
+       [ ! -e "$_br_dir" ] && [ ! -L "$_br_dir" ]; then
+        rb_log "recovery: previous configuration transaction resolved"
+        return 0
+    fi
+    rb_log "recovery: transaction unresolved, preserving files and stopping initialization"
+    return 1
+}
+
 rb_snapshot() {
+    rb_recover_pending "$1" "$2" || return 1
     _moddir="$1"; _hnc="$2"; _d=$(rb_data "$_hnc")
     _mod_bn=$(basename "$_moddir" 2>/dev/null)
     if [ -e "$_moddir/update" ] && [ -n "$_mod_bn" ] && [ -d "${HNC_MODULES_UPDATE_ROOT:-/data/adb/modules_update}/$_mod_bn" ]; then
@@ -514,9 +535,10 @@ rb_observe_cleanup() {
 }
 
 case "${1:-}" in
+    recover-pending) [ "$#" -eq 3 ] || exit 4; rb_recover_pending "$2" "$3"; exit $? ;;
     snapshot) rb_snapshot "$2" "$3"; exit $? ;;
     observe)  rb_observe "$2"; exit $? ;;
     *)
-        echo "usage: $0 snapshot <moddir> <hncdir> | observe <hncdir>" >&2
+        echo "usage: $0 recover-pending <moddir> <hncdir> | snapshot <moddir> <hncdir> | observe <hncdir>" >&2
         exit 4 ;;
 esac
