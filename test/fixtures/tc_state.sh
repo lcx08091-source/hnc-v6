@@ -17,7 +17,9 @@ if [ "$2" = show ]; then
     case "$1" in
         class)
             [ "$5" != classid ] || { echo 'What is "classid"?' >&2; exit 255; }
-            [ -f "$base.no-main" ] || echo "class htb 1:1 root rate 1Gbit ceil 1Gbit"
+            main=1Gbit
+            [ ! -s "$base.main-rate" ] || main=$(cat "$base.main-rate")
+            [ -f "$base.no-main" ] || echo "class htb 1:1 root rate $main ceil $main"
             [ ! -f "$base.default" ] || echo "class htb 1:9999 parent 1:1 rate 1Gbit ceil 1Gbit"
             [ ! -f "$base.classes" ] || cat "$base.classes"
             if [ -s "$base.rate100" ] && [ "$cid" != 100 ]; then
@@ -51,6 +53,7 @@ if [ "$2" = show ]; then
                         echo '    action order 1: mirred (Egress Redirect to device ifb0) stolen'
                     fi ;;
                 *' egress') [ ! -f "$base.egress" ] || cat "$base.egress" ;;
+                *' parent 1:'[[:xdigit:]]*) [ ! -f "$base.childfilters" ] || cat "$base.childfilters" ;;
                 *) [ ! -f "$base.filters" ] || cat "$base.filters" ;;
             esac ;;
     esac
@@ -58,8 +61,75 @@ if [ "$2" = show ]; then
 fi
 [ ! -f "$base.$1-reject" ] || { echo "RTNETLINK answers: Operation not permitted" >&2; exit 2; }
 [ ! -f "$base.$1-ignore" ] || exit 0
+if [ "$1" = filter ]; then
+    args=$*
+    proto="" pref="" fh="" flow="" address="" action="" rate="" kind="" direction=""
+    last=""
+    for v in "$@"; do
+        case "$last" in
+            protocol) proto=$v ;;
+            pref|prio) pref=$v ;;
+            handle) fh=$v ;;
+            flowid|classid) flow=$v ;;
+            src|dst) address=${v%/*}; direction=$last ;;
+            rate) rate=$v ;;
+        esac
+        case "$v" in u32|fw|matchall) kind=$v ;; police) action=police ;; esac
+        last=$v
+    done
+    case "$args" in *' ingress '*|*' parent ffff: '*) path="$base.ingress" ;; *' parent 1:'[[:xdigit:]]*' '*) path="$base.childfilters" ;; *) path="$base.filters" ;; esac
+    if [ "$2" = del ]; then
+        [ -n "$pref" ] || exit 2
+        [ -f "$path" ] || : > "$path"
+        awk -v p="$pref" -v want="$fh" -v proto="$proto" '
+            /^filter / {
+                prio="";handle="";pr=""
+                for(i=1;i<NF;i++){
+                    if($i=="pref")prio=$(i+1)
+                    if($i=="handle"||$i=="fh")handle=$(i+1)
+                    if($i=="protocol")pr=$(i+1)
+                }
+                del=prio==p && (proto==""||proto==pr) && (want==""||want==handle)
+            }
+            !del' "$path" > "$base.tmp" && mv "$base.tmp" "$path"
+        exit $?
+    fi
+    if [ "$2" = add ] && { [ "$kind" = u32 ] || [ "$kind" = fw ]; }; then
+        case "$args" in *' mirred '*) ;; *)
+            [ ! -f "$base.no-add-$kind" ] && [ ! -f "$base.no-add-$proto" ] || exit 2
+            if [ "$kind" = fw ]; then
+                row="filter protocol $proto pref $pref fw chain 0 handle $fh"
+                if [ -n "$flow" ]; then row="$row classid $flow"; fi
+                echo "$row" >> "$path"
+            else
+                seq=800
+                if [ -f "$base.seq" ]; then seq=$(cat "$base.seq"); fi
+                echo $((seq+1)) > "$base.seq"
+                row="filter protocol $proto pref $pref u32 chain 0 fh 800::$seq order 2048"
+                if [ -n "$flow" ]; then row="$row flowid $flow"; fi
+                echo "$row" >> "$path"
+                if [ "$proto" = ip ]; then
+                    [ "$direction" = src ] && off=12 || off=16
+                    [ ! -f "$base.wrong-offset" ] || off=24
+                    key=$(echo "$address" | awk -F. '{printf "%02x%02x%02x%02x",$1,$2,$3,$4}')
+                    echo "  match $key/ffffffff at $off" >> "$path"
+                elif [ "$address" = '2408:8000::55' ]; then
+                    printf '  match 24088000/ffffffff at 8\n  match 00000000/ffffffff at 12\n  match 00000000/ffffffff at 16\n  match 00000055/ffffffff at 20\n' >> "$path"
+                fi
+            fi
+            if [ "$action" = police ]; then
+                [ ! -f "$base.wrong-rate" ] || rate=1000Kbit
+                echo " police 0x1 rate $rate burst 64Kb mtu 64Kb action drop overhead 0b" >> "$path"
+            fi
+            exit 0 ;;
+        esac
+    fi
+fi
 case "$1 $2" in
     'class add'|'class change')
+        case "$*" in
+            *'quantum 60000') [ ! -f "$base.reject-quantum" ] || exit 2 ;;
+        esac
         case "$*" in
             *'classid 1:1 '*) rm -f "$base.no-main" ;;
             *'classid 1:9999 '*) touch "$base.default" ;;
@@ -73,6 +143,9 @@ case "$1 $2" in
                 echo "${args%% *}" > "$base.rate100" ;;
         esac ;;
     'class del')
+        if [ -s "$base.classes" ]; then
+            awk -v c="$6" '$3!=c' "$base.classes" > "$base.tmp" && mv "$base.tmp" "$base.classes"
+        fi
         case "$*" in
             *'classid 1:9999') rm -f "$base.default" "$base.default-leaf" ;;
             *'classid 1:1') touch "$base.no-main" ;;
@@ -125,12 +198,6 @@ case "$1 $2" in
             echo "filter protocol $proto pref $pref $kind chain 0" >> "$base.ingress"
             echo '    action order 1: mirred (Egress Redirect to device ifb0) stolen' >> "$base.ingress"
         ;; esac ;;
-    'filter del')
-        case "$*" in *' ingress '*|*' parent ffff: '*)
-            pref=$(echo "$*" | awk '{for(i=1;i<=NF;i++) if($i=="pref"||$i=="prio")print $(i+1)}')
-            [ -n "$pref" ] || exit 2
-            [ -f "$base.ingress" ] || : > "$base.ingress"
-            awk -v p="$pref" '/^filter / {del=0; for(i=1;i<NF;i++) if($i=="pref"&&$(i+1)==p)del=1} !del' "$base.ingress" > "$base.tmp" && mv "$base.tmp" "$base.ingress"
-        ;; esac ;;
+
 esac
 exit 0

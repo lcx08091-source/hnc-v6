@@ -10,6 +10,8 @@ tc_state_bind() {
     echo 6 > "$HNC_SYS_NET/ifb0/ifindex"
     echo 5 > "$HNC_DIR/run/tc_ifindex_wlan2"
     echo 6 > "$HNC_DIR/run/tc_ifb_root_ifb0"
+    echo 5 > "$HNC_DIR/run/tc_class_owned_wlan2.5.5"
+    echo 5 > "$HNC_DIR/run/tc_class_owned_ifb0.6.5"
     echo wlan2 > "$HNC_DIR/run/tc_root_owned_wlan2"
     echo '2 all matchall' > "$HNC_DIR/run/tc_mirred_wlan2.5"
     touch "$HNC_DIR/tc-wlan2.clsact"
@@ -18,7 +20,9 @@ tc_state_bind() {
         echo 3Mbit > "$HNC_DIR/tc-$_nic.rate"
         echo 'netem delay 10ms loss 1% limit 100' > "$HNC_DIR/tc-$_nic.leaf"
     done
-    for _bin in v6_sync.sh iptables_manager.sh; do echo 'exit 0' > "$HNC_DIR/bin/$_bin"; done
+    if [ "${2:-}" != keep_helpers ]; then
+        for _bin in v6_sync.sh iptables_manager.sh; do echo 'exit 0' > "$HNC_DIR/bin/$_bin"; done
+    fi
     for _bin in ethtool modprobe insmod; do
         printf '#!%s\nexit 1\n' "$HNC_TEST_SH" > "$MOCK_BIN_DIR/$_bin"
         chmod +x "$MOCK_BIN_DIR/$_bin"
@@ -27,6 +31,7 @@ tc_state_bind() {
     { echo "#!$HNC_TEST_SH"; cat <<'TC_IP'
 echo "ip|$*" >> "$MOCK_LOG"
 case "$*" in
+    *'addr show wlan2'*|*'addr show dev wlan2'*) echo '    inet 192.168.43.1/24 scope global wlan2' ;;
     *'-6 '*neigh*) [ ! -f "$HNC_DIR/tc-neigh6" ] || cat "$HNC_DIR/tc-neigh6" ;;
     'link show dev ifb0'|'link show ifb0')
         if [ -f "$HNC_DIR/tc-ifb0.absent" ]; then echo 'Device "ifb0" does not exist.' >&2; exit 1; fi

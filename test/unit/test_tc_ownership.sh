@@ -10,7 +10,7 @@ tc_query_owner() (
 for mode in own wrong_epoch wrong_parent snapshot native before wrong_mask wrong_handle other; do
     test_start "共享 HTB：$mode 精确区分设备类归属"
     tc_state_env
-    rm -f "$HNC_DIR/run/tc_root_owned_wlan2"
+    rm -f "$HNC_DIR/run/tc_root_owned_wlan2" "$HNC_DIR/run/tc_class_owned_wlan2.5.5"
     echo 'filter protocol all pref 1 fw chain 0 handle 0x00850000/0x00ff0000 classid 1:5' > "$HNC_DIR/tc-wlan2.filters"
     expected=1
     case "$mode" in

@@ -78,6 +78,7 @@ test_pass
 mock_teardown
 
 # ═══ 3. 单应用限速父子层级归位 + ceil 钳制 + 1:9eXX 兜底不逃逸 ═════════
+. "$HNC_REPO_ROOT/test/fixtures/tc_env.sh"
 v540_seed_al() {
     mkdir -p "$HNC_TEST_DIR/data" "$HNC_TEST_DIR/run" "$HNC_TEST_DIR/logs"
     echo "ACTIVE:wlan2" > "$HNC_TEST_DIR/run/hnc_state"
@@ -130,11 +131,15 @@ assert_mock_called "parent 1:6 classid 1:9e06 htb rate 996000kbit ceil 1000000kb
 
 if [ -n "$MOCK_BIN_DIR" ]; then
     : > "$MOCK_LOG"
-    mock_set_stdout tc "qdisc htb 1: root refcnt 2 default 0x9999
-class htb 1:1 root rate 1000Mbit ceil 1000Mbit
-class htb 1:6 parent 1:1 prio 0 rate 1000Mbit ceil 1000Mbit
+    tc_state_bind "$HNC_TEST_DIR"
+    echo 6 > "$HNC_TEST_DIR/tc-cid"
+    echo 6 > "$HNC_TEST_DIR/run/tc_class_owned_wlan2.5.6"
+    echo 1000Mbit > "$HNC_TEST_DIR/tc-wlan2.rate"
+    rm -f "$HNC_TEST_DIR/tc-wlan2.leaf"
+    cat > "$HNC_TEST_DIR/tc-wlan2.classes" <<'EOF'
 class htb 1:9001 parent 1:6 prio 0 rate 4000Kbit ceil 4000Kbit
-class htb 1:9e06 parent 1:6 prio 2 rate 996000Kbit ceil 1000Mbit"
+class htb 1:9e06 parent 1:6 prio 2 rate 996000Kbit ceil 1000Mbit
+EOF
     : > "$HNC_TEST_DIR/data/app_limits.flat"
     HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_limits.sh" >/dev/null 2>&1
     assert_mock_called "filter del dev wlan2 parent 1:6 prio 1" && \
@@ -190,24 +195,28 @@ fi
 
 # ═══ 6. tc_manager 保护 app_limits 内部节点叶子 + remove 先拆子类再删父类 ══
 test_start "v5.40 T2-2/8: tc_manager 对 app_limits 管理的 1:5 跳过下行叶子覆盖, remove 先拆子类再删 1:5"
-mock_setup
+tc_state_env
 echo "wlan2 5" > "$HNC_TEST_DIR/run/app_limits.devs"
 printf 'DEV wlan2 5 5 192.168.43.55\nAPP wlan2 1:5 1:9001\n' > "$HNC_TEST_DIR/run/app_limits.tree"
-mock_set_stdout tc "qdisc htb 1: root refcnt 2 default 0x9999
-class htb 1:1 root rate 1000Mbit ceil 1000Mbit
-class htb 1:5 parent 1:1 prio 0 rate 10Mbit ceil 10Mbit"
+rm -f "$HNC_TEST_DIR/tc-wlan2.leaf"
+echo 10Mbit > "$HNC_TEST_DIR/tc-wlan2.rate"
+cat > "$HNC_TEST_DIR/tc-wlan2.classes" <<'EOF'
+class htb 1:9001 parent 1:5 prio 0 rate 4000Kbit ceil 4000Kbit
+class htb 1:9e05 parent 1:5 prio 2 rate 6000Kbit ceil 10000Kbit
+EOF
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/tc_manager.sh" set_delay wlan2 5 60 0 0 192.168.43.55 >/dev/null 2>&1
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/tc_manager.sh" set_limit wlan2 5 12 0 192.168.43.55 >/dev/null 2>&1
-assert_mock_not_called "dev wlan2 parent 1:5 handle 1005:" "app_limits 内部节点 1:5 不得挂直接叶子" && \
+assert_exit_zero "$?" && assert_mock_not_called "dev wlan2 parent 1:5 handle 1005:" "app_limits 内部节点 1:5 不得挂直接叶子" && \
 assert_mock_called "classid 1:5 htb rate 12000kbit" "父设备自身 rate/ceil 正常更新" || { mock_teardown; true; }
 
 if [ -n "$MOCK_BIN_DIR" ]; then
     : > "$MOCK_LOG"
     HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/tc_manager.sh" remove wlan2 5 >/dev/null 2>&1
+    _rmrc=$?
     _l_sub=$(grep -n 'class del dev wlan2 classid 1:9001' "$MOCK_LOG" | head -1 | cut -d: -f1)
     _l_def=$(grep -n 'class del dev wlan2 classid 1:9e05' "$MOCK_LOG" | head -1 | cut -d: -f1)
     _l_par=$(grep -n 'class del dev wlan2 classid 1:5$' "$MOCK_LOG" | head -1 | cut -d: -f1)
-    if [ -n "$_l_sub" ] && [ -n "$_l_def" ] && [ -n "$_l_par" ] && [ "$_l_sub" -lt "$_l_par" ] && [ "$_l_def" -lt "$_l_par" ]; then
+    if [ "$_rmrc" = 0 ] && [ -f "$HNC_TEST_DIR/run/app_limit.dirty" ] && [ -n "$_l_sub" ] && [ -n "$_l_def" ] && [ -n "$_l_par" ] && [ "$_l_sub" -lt "$_l_par" ] && [ "$_l_def" -lt "$_l_par" ]; then
         test_pass
     else
         test_fail "删除顺序错: 9001=$_l_sub 9e05=$_l_def 1:5=$_l_par"
@@ -217,7 +226,6 @@ fi
 
 # ═══ 7. ifb0 mirred prio 2 平滑迁移 + hnc_clsact_sync 双栈正交同步 ══════
 test_start "v5.40 T2-4: ensure_ingress 将旧 pref 1 mirred 迁至 pref 2, hnc_clsact_sync 输出双栈正交 0x00850000"
-. "$HNC_REPO_ROOT/test/fixtures/tc_env.sh"
 tc_state_env
 echo "ACTIVE:wlan2" > "$HNC_TEST_DIR/run/hnc_state"
 cat > "$HNC_TEST_DIR/data/devices.json" <<'EOF'
@@ -258,14 +266,13 @@ mock_teardown
 
 # ═══ 8. 无 ifb0 时双栈 tc police: burst >= 64KB (65536b) + mtu 65535 ═══
 test_start "v5.40 T2-5: 无 ifb0 时 set_uplink_police 强制 burst>=65536b + mtu 65535 + IPv4/IPv6/fw 双栈全覆盖"
-mock_setup
-cat > "$HNC_TEST_DIR/data/devices.json" <<'EOF'
-{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","online":true}}
-EOF
-mock_set_stdout ip "2408:8000::55 dev wlan2 lladdr aa:bb:cc:dd:ee:05 REACHABLE"
+tc_state_env
+v540_seed_al
+echo "2408:8000::55 dev wlan2 lladdr aa:bb:cc:dd:ee:05 REACHABLE" > "$HNC_DIR/tc-neigh6"
+touch "$HNC_DIR/tc-wlan2.no-redirect"
 # 低速率 2000kbit (250000 B/s / 8 = 31250 < 65536 -> 必须提升至 65536b!)
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/tc_manager.sh" set_uplink_police wlan2 5 192.168.43.55 2000kbit >/dev/null 2>&1
-assert_mock_called "protocol ip prio 305 u32 match ip src 192.168.43.55/32 police rate 2000kbit burst 65536b mtu 65535 drop" && \
+assert_exit_zero "$?" && assert_mock_called "protocol ip prio 305 u32 match ip src 192.168.43.55/32 police rate 2000kbit burst 65536b mtu 65535 drop" && \
 assert_mock_called "protocol ipv6 prio 5305 u32 match ip6 src 2408:8000::55/128 police rate 2000kbit burst 65536b mtu 65535 drop" && \
 assert_mock_called "protocol ip prio 6305 handle 0x00850000/0x00ff0000 fw police rate 2000kbit burst 65536b mtu 65535 drop" && \
 assert_mock_called "protocol ipv6 prio 7305 handle 0x00850000/0x00ff0000 fw police rate 2000kbit burst 65536b mtu 65535 drop" || { mock_teardown; true; }
@@ -274,7 +281,7 @@ if [ -n "$MOCK_BIN_DIR" ]; then
     : > "$MOCK_LOG"
     # 高速率 80000kbit (10,000,000 B/s / 8 = 1250000b > 65536b)
     HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/tc_manager.sh" set_uplink_police wlan2 5 192.168.43.55 80000kbit >/dev/null 2>&1
-    assert_mock_called "police rate 80000kbit burst 1250000b mtu 65535 drop" && test_pass
+    assert_exit_zero "$?" && assert_mock_called "police rate 80000kbit burst 1250000b mtu 65535 drop" && test_pass
     mock_teardown
 fi
 
@@ -424,11 +431,10 @@ fi
 
 # ═══ 12. Wave 4 [BLOCKER-04]: 显式 teardown 补叶子 + 状态缺失内核扫描反推补叶子 + ensure_class 退避重试 ═══
 test_start "v5.40 W4-B04: apply_app_qos teardown 补回叶子、apply_app_limits 缺 tree 文件内核扫描反推补叶子、ensure_class 锁竞争重试"
-mock_setup
+tc_state_env
 v540_seed_al
-mock_set_stdout tc "qdisc htb 1: root refcnt 2 default 0x9999
-class htb 1:1 root rate 1000Mbit ceil 1000Mbit
-class htb 1:5 parent 1:1 prio 0 rate 20Mbit ceil 20Mbit"
+rm -f "$HNC_TEST_DIR/tc-wlan2.leaf"
+echo 20Mbit > "$HNC_TEST_DIR/tc-wlan2.rate"
 echo "wlan2 5" > "$HNC_TEST_DIR/run/app_qos.state"
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_qos.sh" teardown wlan2 5 >/dev/null 2>&1
 assert_mock_called "parent 1:5 handle 1005:" "显式 teardown 无 app_limits 时必须补回 1:5 默认叶子" || { mock_teardown; true; }
@@ -437,11 +443,11 @@ if [ -n "$MOCK_BIN_DIR" ]; then
     # 模拟 run/app_limits.tree 状态文件丢失, 仅内核存在 1:9001 / 1:9e05 parent 1:5
     : > "$MOCK_LOG"
     rm -f "$HNC_TEST_DIR/run/app_limits.tree" "$HNC_TEST_DIR/run/app_limits.devs" "$HNC_TEST_DIR/run/app_qos.state"
-    mock_set_stdout tc "qdisc htb 1: root refcnt 2 default 0x9999
-class htb 1:1 root rate 1000Mbit ceil 1000Mbit
-class htb 1:5 parent 1:1 prio 0 rate 20Mbit ceil 20Mbit
+    rm -f "$HNC_TEST_DIR/tc-wlan2.leaf"
+    cat > "$HNC_TEST_DIR/tc-wlan2.classes" <<'EOF'
 class htb 1:9001 parent 1:5 prio 0 rate 4000Kbit ceil 4000Kbit
-class htb 1:9e05 parent 1:5 prio 2 rate 16000Kbit ceil 20Mbit"
+class htb 1:9e05 parent 1:5 prio 2 rate 16000Kbit ceil 20Mbit
+EOF
     : > "$HNC_TEST_DIR/data/app_limits.flat"
     HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_limits.sh" >/dev/null 2>&1
     assert_mock_called "class del dev wlan2 classid 1:9001" && \
@@ -451,6 +457,7 @@ fi
 
 if [ -n "$MOCK_BIN_DIR" ]; then
     # 模拟短暂持有 tc_action.lock (300ms 后释放), 验证 ensure_class 退避重试成功不报 exit 12
+    rm -f "$HNC_TEST_DIR/tc-wlan2.leaf"
     : > "$MOCK_LOG"
     mkdir -p "$HNC_TEST_DIR/run/tc_action.lock"
     echo "$$ set_limit $(date +%s)" > "$HNC_TEST_DIR/run/tc_action.lock/owner"
@@ -480,13 +487,18 @@ assert_file_not_exists "$HNC_TEST_DIR/run/offload_guard.lock" "offload_guard 应
 
 if [ -n "$MOCK_BIN_DIR" ]; then
     : > "$MOCK_LOG"
-    # 预置陈旧死锁(>25s)验证 tc_action_lock 抢占与 cleanup_tc 5301..7400 清理
+    tc_state_bind "$HNC_TEST_DIR"
+    v540_seed_al
+    echo "2408:8000::55 dev wlan2 lladdr aa:bb:cc:dd:ee:05 REACHABLE" > "$HNC_DIR/tc-neigh6"
+    touch "$HNC_DIR/tc-wlan2.no-redirect"
+    tc_state_run set_uplink_police wlan2 5 192.168.43.55 2000kbit
     mkdir -p "$HNC_TEST_DIR/run/tc_action.lock"
     echo "99999999 set_limit 1000" > "$HNC_TEST_DIR/run/tc_action.lock/owner"
     HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/tc_manager.sh" cleanup wlan2 >/dev/null 2>&1
-    assert_mock_called "filter del dev wlan2 parent ffff: prio 5305 protocol ipv6" && \
-    assert_mock_called "filter del dev wlan2 parent ffff: prio 6305 protocol ip" && \
-    assert_mock_called "filter del dev wlan2 parent ffff: prio 7305 protocol ipv6" || { mock_teardown; true; }
+    assert_exit_zero "$?" && \
+    assert_mock_called "filter del dev wlan2 ingress protocol ipv6 prio 5305 u32" && \
+    assert_mock_called "filter del dev wlan2 ingress protocol ip prio 6305 fw" && \
+    assert_mock_called "filter del dev wlan2 ingress protocol ipv6 prio 7305 fw" || { mock_teardown; true; }
 fi
 
 if [ -n "$MOCK_BIN_DIR" ]; then
@@ -564,24 +576,10 @@ fi
 
 # ═══ 16. RC2: GKI 无 sch_netem 退回 FIFO 不中断 set_limit + >=2.5Gbit Vector Express 无 32位溢出 + 禁写 bridge-nf ═══
 test_start "RC2 GKI/32bit: 无 sch_netem 内核 set_limit 平滑退回默认 FIFO; >=2.5Gbit _ve_root_kbps 零溢出; 禁强开 bridge-nf-call-iptables"
-mock_setup
-cat > "$MOCK_BIN_DIR/tc" <<EOF
-#!${HNC_TEST_SH:-/system/bin/sh}
-echo "tc|\$*" >> "\$MOCK_LOG"
-case "\$*" in
-    *" netem "*) exit 2 ;;
-    "qdisc show dev wlan2"*)
-        echo "qdisc htb 1: root refcnt 2 default 0x9999"
-        exit 0
-        ;;
-    "class show dev wlan2"*)
-        echo "class htb 1:1 root rate 2500Mbit ceil 2500Mbit"
-        exit 0
-        ;;
-esac
-exit 0
-EOF
-chmod +x "$MOCK_BIN_DIR/tc"
+tc_state_env
+echo 2500Mbit > "$HNC_DIR/tc-wlan2.main-rate"
+touch "$HNC_DIR/fail_netem"
+rm -f "$HNC_DIR/tc-wlan2.leaf" "$HNC_DIR/tc-wlan2.rate"
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/tc_manager.sh" set_limit wlan2 5 10 0 192.168.43.5 >/dev/null 2>&1
 _rc_lim=$?
 : > "$MOCK_LOG"
@@ -656,11 +654,11 @@ test_pass
 mock_teardown
 
 test_start "恢复多行规则：禁用设备的历史速率不再安装，旧格式限速仍可恢复"
-mock_setup
+tc_state_env
 v540_seed_al
-mock_set_stdout tc "qdisc htb 1: root refcnt 2 default 0x9999
-class htb 1:1 root rate 1000Mbit ceil 1000Mbit
-class htb 1:9999 parent 1:1 rate 1000Mbit ceil 1000Mbit"
+touch "$HNC_DIR/tc-wlan2.default"
+echo 6 > "$HNC_DIR/tc-cid"
+rm -f "$HNC_DIR"/tc-*.rate "$HNC_DIR"/tc-*.leaf
 cat > "$HNC_TEST_DIR/data/rules.json" <<'RULES'
 {
   "devices": {

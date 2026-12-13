@@ -178,10 +178,11 @@ mock_teardown
 
 # ═══ remove_device ═══════════════════════════════════════
 test_start "remove_device deletes class on both interfaces"
-mock_setup
-tcm remove wlan2 1 >/dev/null 2>&1
-assert_mock_called "wlan2" && \
-    assert_mock_called "ifb0" && test_pass
+tc_state_env
+tcm remove wlan2 5 >/dev/null 2>&1
+assert_exit_zero "$?" && \
+    assert_mock_called "class del dev wlan2 classid 1:5" && \
+    assert_mock_called "class del dev ifb0 classid 1:5" && test_pass
 mock_teardown
 
 # ═══ HTB rate calculation ═════════════════════════════════
