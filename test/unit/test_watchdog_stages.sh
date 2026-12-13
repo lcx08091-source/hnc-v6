@@ -263,3 +263,22 @@ printf '{"schema":2,"probe_complete":true,"generated_at":%s,"probe_iface":"wlan2
 repair_action full_restore audit wlan2 5
 assert_eq 0 "$repair_rc" && assert_contains "$(cat "$rr/actions")" 'tc_manager.init' && test_pass
 mock_teardown
+for worker in 0 1; do
+  for stub in app_limit.dirty.processing app_limits.targets; do
+    test_start "watchdog 恢复：Go=$worker 仅剩 $stub 时继续核实应用子树"
+    repair_setup
+    repair_go=$worker
+    echo 'wlan2 5 active' > "$rr/$stub"
+    repair_action full_restore audit wlan2 5
+    if [ "$worker" = 1 ]; then
+        assert_eq 0 "$repair_rc" &&
+        assert_file_exists "$rr/app_limit.dirty" &&
+        assert_not_contains "$(cat "$rr/actions")" "apply_app_" && test_pass
+    else
+        assert_eq 0 "$repair_rc" &&
+        assert_contains "$(cat "$rr/actions")" "apply_app_limits " &&
+        assert_contains "$(cat "$rr/actions")" "apply_app_qos " && test_pass
+    fi
+    mock_teardown
+  done
+done

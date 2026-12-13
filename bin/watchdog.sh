@@ -394,7 +394,7 @@ wd_isolation() {
 wd_has_apps() {
     local item
     [ -s "$HNC_DIR/data/app_limits.flat" ] && return 0
-    for item in app_limit.dirty app_limit.dirty.applying app_limits.devs app_limits.tree \
+    for item in app_limit.dirty app_limit.dirty.processing app_limit.dirty.applying app_limits.devs app_limits.tree app_limits.targets \
             app_limits.applied.sig app_limits.full_state.sig app_limits_inactive.marker \
             app_qos.state app_qos.pending app_qos.sig; do
         [ ! -e "$RUN/$item" ] || return 0

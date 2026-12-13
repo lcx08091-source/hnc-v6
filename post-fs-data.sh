@@ -107,7 +107,9 @@ rm -f "$HNC_DIR"/run/tc_class_before_* "$HNC_DIR"/run/tc_class_owned_* "$HNC_DIR
       "$HNC_DIR/run/tc_qos_fallback" "$HNC_DIR/run/iface.cache" \
       "$HNC_DIR/run/tc_restore_pending" "$HNC_DIR/run/stats_v6_map" \
       "$HNC_DIR/run/stats_v6_retired" "$HNC_DIR/run/app_limits.full.sig" \
-      "$HNC_DIR/run/app_limits.devs" "$HNC_DIR/run/mtk_hwnat.state" \
+      "$HNC_DIR/run/app_limits.devs" "$HNC_DIR/run/app_limits.targets" "$HNC_DIR/run/app_limits.tree" \
+      "$HNC_DIR/run/app_limits.applied.sig" "$HNC_DIR/run/app_limits.full_state.sig" \
+      "$HNC_DIR/run/vector_express_state.json" "$HNC_DIR/run/mtk_hwnat.state" \
       "$HNC_DIR/run/clsact.state" "$HNC_DIR/run/tmpfs_unavailable" \
       "$HNC_DIR/run/app_qos.sig" "$HNC_DIR/run/app_qos.state" 2>/dev/null
 # v5.26 T2: dpid 守护者选择是本次开机的探测结果。上次会话的 choice(尤其 sentinel
