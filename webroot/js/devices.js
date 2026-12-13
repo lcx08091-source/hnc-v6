@@ -561,7 +561,8 @@ function loadConnCounts() {
   var accept = statusReader();
   return api.getSafe('/api/connections', null, null).then(function (r) {
     if (!accept('countsReadSeq')) return;
-    S.connCountsUnavailable = !r || r.readable === false || !r.counts;
+    S.connCountsUnavailable = !r || r.ok === false || r.readable === false || r.hotspot_readable === false || r.count_partial ||
+      (r.sampled_at != null && !freshNetworkSample(r.sampled_at)) || !r.counts;
     S.connCounts = S.connCountsUnavailable ? {} : r.counts;
     paintConnCounts();
   });
@@ -581,8 +582,11 @@ function loadConns(mac) {
   var finish = function () { if (connReads[mac] === slot) delete connReads[mac]; };
   slot.promise = api.get('/api/connections', { mac: mac }, { timeout: 8000 }).then(function (r) {
     if (!valid()) return;
-    if (!r || (r.mac && String(r.mac).toLowerCase() !== mac) ||
+    if (!r || r.ok === false || (r.mac && String(r.mac).toLowerCase() !== mac) ||
         (r.readable !== false && !Array.isArray(r.conns))) throw new Error('未收到该设备的完整连接列表');
+    if (r.readable !== false && (r.hotspot_readable === false || (r.sampled_at != null && !freshNetworkSample(r.sampled_at)))) {
+      throw new Error('热点连接快照不可用，请刷新');
+    }
     S.conn[mac] = { at: Date.now(), ip: ip, sim: sim, r: r };
     return r;
   }).catch(function (e) {
@@ -698,6 +702,7 @@ function bpsTxt(v) { var b = bps(num(v)); return b.v + ' ' + b.u; }
 function connNotes(r) {
   if (!r) return '';
   if (r.readable === false) return '<div class="note err">读不到内核连接表（' + esc(r.error || 'nf_conntrack') + '）</div>';
+  if (r.count_partial) return '<div class="note warn">读取中断，仅显示可见的部分连接</div>';
   if (r.acct === false && r.total) return '<div class="note warn">内核没开连接字节计数，已尝试打开（只对新连接生效），暂时看不到速率</div>';
   return '';
 }
@@ -707,7 +712,7 @@ function connMiniHtml(mac) {
   if (!c) return '<div class="note">加载中…</div>';
   if (c.err) return '<div class="note err">' + esc(c.err) + '</div>';
   var r = c.r || {}, list = r.conns || [];
-  if (r.readable === false) return connNotes(r);
+  if (r.readable === false || (r.count_partial && !list.length)) return connNotes(r);
   if (!list.length) return connNotes(r) + '<div class="note">当前没有连接</div>';
   var d0 = devBy(mac), cs = d0 ? catShare(d0) : '';
   return '<div class="cn-sum"><span>共 <b>' + num(r.total) + '</b> 条</span><span>↓↑ <b>' + (r.acct === false ? '—' : bpsTxt(r.bps)) + '</b></span>' + (r.groups && r.groups[0] ? '<span>最多 <b>' + esc(r.groups[0].label) + '</b></span>' : '') + '</div>' + (cs ? '<div class="note" style="margin:-4px 0 6px">' + esc(cs) + '</div>' : '') + connNotes(r) + list.slice(0, 4).map(function (item) { return connRow(item, r.acct); }).join('');
@@ -768,7 +773,7 @@ function paintConnSheet() {
     var right = auto ? '<span class="badge ' + (b.source === 'category' ? 'b-red' : 'b-warn') + '" title="' + esc(b.source === 'category' ? '在设备卡「按类别封锁」里解除' : '次日 0 点自动恢复，或在「应用使用时长」里修改限时') + '">' + auto + (b.source === 'category' && b.ref ? ' · ' + esc(catLabel(b.ref)) : '') + (num(b.until) ? ' · 至 ' + pad2(new Date(num(b.until) * 1000).getHours()) + ':' + pad2(new Date(num(b.until) * 1000).getMinutes()) : '') + '</span>'
       : '<button class="linkish" data-cbdel="' + esc(b.kind + '|' + b.value) + '">解除</button>';
     return '<div class="row2" data-mkey="cb:' + esc(b.kind + '|' + b.value) + '"><span class="k" style="color:var(--text-1)">' + uiSvg('ban') + ' ' + esc(b.label ? b.label + ' · ' : '') + '<span class="mono">' + esc(b.value) + '</span>' + (b.kind === 'domain' ? '<span class="note"> 及子域名</span>' : '') + '</span>' + right + '</div>'; }).join('') + '</div>' : '';
-  if (r.readable === false) { morph(el, blocks + connNotes(r)); return; }
+  if (r.readable === false || (r.count_partial && !list.length)) { morph(el, blocks + connNotes(r)); return; }
   var head = blocks + '<div class="cn-sum" data-mkey="cn-sum"><span>共 <b>' + num(r.total) + '</b> 条' + (num(r.total) > list.length ? '（显示前 ' + list.length + '）' : '') + '</span><span>↓↑ <b>' + (r.acct === false ? '—' : bpsTxt(r.bps)) + '</b></span><span>累计 <b>' + (r.acct === false ? '—' : bytes(num(r.down_bytes) + num(r.up_bytes))) + '</b></span></div>' + connNotes(r);
   if (r.acct === false && S.connView !== 'all') { morph(el, head + '<div class="note">缺少字节计数，请切到全部连接。</div>'); return; }
   if (S.connView === 'group') {

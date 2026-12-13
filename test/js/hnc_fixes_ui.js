@@ -1294,6 +1294,35 @@ cases['privacy-read-recovery'] = async function () {
   assert(await h.v6LoadLeakGuard(true) === null && h.v6LeakSummaryInnerHtml().includes('已保留'), '不可用时保留旧数据并标明确已过期');
 };
 
+cases['flow-source-freshness'] = function () {
+  const sc = { readable: false, globalTotalFlows: 42 };
+  const { freshNetworkSample } = load(js('core'), ['freshNetworkSample']);
+  const h = loadSafe(js('vector_v6'), ['v6FlowNumber', 'v6HotspotFlowCount', 'v6HostFlowCount',
+    'v6ValidateFlowReply', 'v6ApplyScalpelData'], {
+    V6: { scalpel: sc }, S: { live: {}, devicesStale: true }, freshNetworkSample,
+    num: Number, v6IsHotspotActive: () => true, v6OnlineClientCount: () => 0
+  });
+  assert(h.v6HotspotFlowCount() === '—' && h.v6HostFlowCount() === '—', '不可读时不能把总流量按本机填写，也不能认为热点没有连接');
+  const time = Math.floor(Date.now() / 1000);
+  const sample = { readable: true, hotspot_readable: false, host_readable: true, host_uid_readable: true, hotspot_flows: 0, host_flows: 3, sampled_at: time };
+  h.v6ApplyScalpelData(sample, false);
+  assert(h.v6HostFlowCount() === 3 && h.v6HotspotFlowCount() === '—', '只有本机来源不能推断热点为零');
+  h.v6ApplyScalpelData({ ...sample, hotspot_readable: true, host_flows: 0 }, false);
+  assert(h.v6HostFlowCount() === 0 && h.v6HotspotFlowCount() === 0, '两侧可见能呈现零');
+  h.v6ApplyScalpelData({ ...sample, hotspot_readable: true, hotspot_flows: 2 }, false);
+  assert(h.v6HotspotFlowCount() === 2, '设备快照缺失不能抹掉实际观测的热点数');
+  for (const bad of [{ sampled_at: time - 30 }, { sampled_at: time + 50 }, { count_partial: true }, { readable: false }]) {
+    h.v6ApplyScalpelData({ ...sample, ...bad }, false);
+    assert(h.v6HostFlowCount() === '—', '过期、未来或读取中断的来源不作为当前连接总量');
+  }
+  for (const [scope, flags] of [['hotspot', {}], ['host', { host_uid_readable: false }], ['all', { count_partial: true }], ['host', { sampled_at: time-45 }]]) {
+    let rejected = false;
+    try { h.v6ValidateFlowReply({ ...sample, ...flags, flows: [] }, scope, true); } catch (_) { rejected = true; }
+    assert(rejected, '不可见的来源不能展示空列表 ' + scope);
+  }
+  h.v6ValidateFlowReply({ ...sample, flows: [] }, 'host', true);
+};
+
 async function main() {
   const names = Object.keys(cases);
   if (which === '--list') { console.log(names.join(' ')); return; }
