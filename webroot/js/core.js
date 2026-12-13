@@ -985,13 +985,27 @@ function qdiscNote() {
 }
 var IFM_T = { override: '手动指定', tethering: '系统共享服务', tetherctrl: 'tetherctrl 转发表', wifi_softap: 'WiFi 热点服务', scan: '接口扫描（兜底）', none: '未识别' };
 function offloadGuardTakenOver(og) {
-  var g = og || (S.offload && S.offload.guard) || (S.cfg && S.cfg.offload_guard) || null;
-  return !!(g && (
-    g.fallback_active === true ||
-    g.clsact === 'installed' || g.clsact_attached === true ||
-    g.slowpath === 'ok' || g.slowpath_active === true ||
-    g.tether_offload_disabled === true || g.tether_limit_zeroed === true
-  ));
+  var g = og || (S.offload && S.offload.guard) || (S.cfg && S.cfg.offload_guard);
+  if (!g || g.stale === true || g.mode === 'off' || g.hwnat === 'detected_no_knob' || g.hwnat === 'failed' ||
+      g.clsact === 'degraded' || g.clsact === 'failed') return false;
+  // 挂载 clsact、写入系统偏好、清零映射都不能单独证明已切换转发路径。
+  return g.fallback_active === true || g.slowpath === 'ok' || g.slowpath_active === true ||
+    g.hwnat === 'disabled' || g.hwnat === 'suppressed';
+}
+function applyOffloadStatus(o) {
+  if (!o || typeof o !== 'object') {
+    S.offload = { active: false, detail: 'UNKNOWN', hint: '状态读取失败，等待重新检测', guard: null, unavailable: true };
+    return;
+  }
+  var guard = o.offload_guard || o.guard || {};
+  if (guard.stale === true) guard = {};
+  if (typeof o.sample_available === 'boolean') guard = Object.assign({}, guard, { sample_available: o.sample_available, sample_reason: o.sample_reason });
+  if (!guard.hwnat && o.hwnat) guard = Object.assign({}, guard, { hwnat: o.hwnat });
+  var detail = o.detail || guard.offload_state || 'UNKNOWN';
+  S.offload = {
+    active: detail === 'ACTIVE' && o.active !== false && guard.sample_available !== false,
+    detail: detail, hint: typeof o.hint === 'string' ? o.hint : '', guard: guard
+  };
 }
 function hasActiveControlPolicy(cfg) {
   var c = cfg || S.cfg || {};
@@ -1006,11 +1020,27 @@ function hasActiveControlPolicy(cfg) {
   if (S.live && S.live.active_limiter_reason && S.live.active_limiter_reason !== 'none') return true;
   return false;
 }
+function offloadPresentation() {
+  var o = S.offload || {}, c = S.cfg || {}, g = o.guard || (!o.unavailable && c.offload_guard) || {};
+  if (g.stale === true) g = {};
+  var state = o.detail || g.offload_state || 'UNKNOWN';
+  var idle = S.hotspot.active === false || state === 'NOHOTSPOT';
+  var degraded = g.hwnat === 'detected_no_knob' || g.hwnat === 'failed' || g.clsact === 'degraded' || g.clsact === 'failed';
+  var active = o.active === true && state === 'ACTIVE' && g.sample_available !== false;
+  var taken = !idle && !degraded && c.clsact_bpf_mode !== 'off' && offloadGuardTakenOver(g);
+  var unobserved = g.sample_available === false || state === 'UNKNOWN' || state === 'CAPABLE';
+  var label = idle ? '热点未开启 · 待机' : degraded ? '硬件加速控制受限' :
+    active ? '采样发现硬件转发' : taken ? '已报告慢路径或硬件开关介入' :
+    state === 'PENDING' ? '等待检测' : state === 'IDLE' ? '采样未见活跃转发' :
+    state === 'NOMAP' ? '未发现系统加速映射' : '硬件转发状态未确认';
+  var hint = idle ? '' : o.hint || (degraded ? '缺少可用控制开关或挂载受限，请核对实际限速' :
+    active ? '硬件转发可能绕过队列，请产生流量后重新核验' :
+    unobserved ? '未取得有效计数样本，不能判断是否绕过队列' : '');
+  var warning = !idle && (degraded || active || o.unavailable || !!o.hint || g.bypass_detected === true);
+  return { label: label, hint: hint, warning: !!warning, idle: idle, taken: taken, key: [state, g.hwnat, g.clsact, hint].join('|') };
+}
 function offloadRisk() {
-  return S.hotspot.active !== false &&
-    hasActiveControlPolicy() &&
-    (S.offload.detail === 'ACTIVE' || S.offload.detail === 'CAPABLE') &&
-    !offloadGuardTakenOver();
+  return hasActiveControlPolicy() && offloadPresentation().warning;
 }
 
 /* ═════════════════════ 数据加载 ═════════════════════ */
@@ -1268,7 +1298,12 @@ function loadCaps() {
     return S.caps;
   }).catch(function () { S.caps = {}; S.capsLoaded = true; return {}; });
 }
-function loadOffload() { return api.getSafe('/api/offload_status', null, null).then(function (o) { if (o) S.offload = { active: o.active === true, detail: o.detail || '', guard: o.offload_guard || null }; renderOffloadBanner(); }); }
+function loadOffload() {
+  return api.getSafe('/api/offload_status', null, null).then(function (o) {
+    applyOffloadStatus(o);
+    renderOffloadBanner();
+  });
+}
 function loadAlerts() {
   return api.getSafe('/api/alerts', null, null).then(function (a) {
     if (!a) return; S.alerts = { unread: num(a.unread), list: a.alerts || [] };
@@ -1519,7 +1554,7 @@ function applyVectorSyncPayload(r) {
   }
   var offObj = r.offload_status || r.offload;
   if (offObj && typeof offObj === 'object') {
-    S.offload = { active: offObj.active === true, detail: offObj.detail || '', guard: offObj.offload_guard || offObj.guard || null };
+    applyOffloadStatus(offObj);
     if (typeof renderOffloadBanner === 'function') renderOffloadBanner();
     got.offload = true;
   }

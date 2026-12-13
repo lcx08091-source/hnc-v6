@@ -486,6 +486,98 @@ cases['shaper-capability-and-actual'] = function () {
   assert(view.shaperObservationText(S.shaper).includes('暂无'), '能力探测不能充当实际下发信息');
 };
 
+cases['diagnostics-observations'] = function () {
+  const S = { hotspot: { active: true }, cfg: {}, offload: {}, appLimits: [], devices: [] };
+  const h = load(js('core'), ['num', 'hasActiveControlPolicy', 'offloadGuardTakenOver'], { S });
+  const d = loadSafe(js('settings'), [
+    'dpvHasBadToken', 'dpvStr', 'dpvEsc', 'dpvNum', 'dpvInt', 'dpvBytes', 'dpvDeltaBytes',
+    'dpvRateMbps', 'dpvQueueText', 'dpvObsRate', 'dpvFormatMarkHex', 'dpvFormatCheckedTime',
+    'dpvVerdictMeta', 'dpvAppLabel', 'dpvExtractGuidancePaths', 'dpvDefaultData', 'dpvNormalize',
+    'dpvBlacklistHintHtml', 'dpvRenderDeviceItemHtml', 'dpvRenderBypassOrUnavailBoxHtml', 'dpvRenderCardHtml'
+  ], { S, ...h, DPV_APP_NAMES: {}, DPV_STATE: {}, DPV_ICONS: {}, setHasActiveControlPolicy: () => true });
+  const raw = {
+    ok: true, hotspot_active: true, engine: { label: '报告引擎' },
+    bpf_maps: { bpf_map_readable: false, tether_limit_zeroed: true, tether_bpf_detected: false },
+    offload_guard: { mode: 'on', tether_offload_disabled: true, hwnat: 'detected_no_knob' },
+    devices: [{ mac: 'a', online: true, down_observed_kbps_ready: false, up_observed_kbps_ready: false,
+      down_observed_kbps: 0, up_observed_kbps: 0, down_sent_bytes: 4096,
+      app_classes: [{ app_id: 'foo', app_name: '应用示例', observed_kbps_ready: false,
+        observed_kbps: 1099, queue: { backlog_bytes: 50, qlen: 3 }, class_present: false }] }]
+  };
+  const a = d.dpvNormalize(raw), b = d.dpvNormalize(a);
+  for (const report of [a, b]) {
+    const dev = report.devices[0], app = dev.app_classes[0];
+    assert(dev.down_observed_ready === false && dev.up_observed_ready === false, '重复归一化时不能把尚未就绪变成实测');
+    assert(app.observed_kbps_ready === false && app.queue && app.queue.qlen === 3, '丢失应用队列或采样状态');
+    assert(app.app_label === '应用示例' && app.class_present === false, '不应丢失应用名或虚报队列');
+    assert(dev.verdict !== 'hit', '历史累计字节不代表当前命中');
+    assert(report.bpf_maps.bpf_map_readable === false && !report.netd_low16_known, '未知不能显示为已知');
+    const item = d.dpvRenderDeviceItemHtml(dev, 'ap0');
+    assert(item.includes('采样未就绪') && !item.includes('1.10 Mbps'), '未就绪时不能显示上次观测速率');
+    const card = d.dpvRenderCardHtml(report, false);
+    assert(!/已压制防绕过|硬件加速已受控|高通|100% 生效/.test(card) && /不可读|未确认/.test(card), 'BPF 不可读时错误承诺接管');
+  }
+  assert(JSON.stringify(a) === JSON.stringify(b), '重复处理同一份诊断应得到同一份语义');
+  const dev = raw.devices[0];
+  dev.down_observed_kbps_ready = true;
+  dev.app_classes[0].observed_kbps_ready = true;
+  dev.app_classes[0].observed_kbps = 0;
+  dev.app_classes[0].class_present = true;
+  const sampled = d.dpvNormalize(raw);
+  const card = d.dpvRenderCardHtml(sampled, false);
+  assert(card.includes('映射不可读') && card.includes('控制受限') && !card.includes('已压制防绕过'), '计数器和 eBPF 能力须分别判读');
+  const zero = sampled.devices[0];
+  const item = d.dpvRenderDeviceItemHtml(zero, 'ap0');
+  assert(zero.down_observed_ready && item.includes('0 Kbps') && item.includes('3 包'), '真零值及应用队列应保留');
+  assert(!d.dpvRenderCardHtml({ ...raw, verdict: 'bypass' }, false).includes('高通'), '通用旁路迹象不能推断芯片厂商');
+};
+
+cases['offload-and-lan'] = function () {
+  const S = { hotspot: { active: true }, cfg: { clsact_bpf_mode: 'on' }, offload: {}, appLimits: [], devices: [] };
+  const guard = load(js('core'), ['num', 'offloadGuardTakenOver', 'applyOffloadStatus', 'offloadPresentation', 'hasActiveControlPolicy', 'offloadRisk'], { S });
+  for (const og of [{ clsact: 'installed' }, { clsact_attached: true }, { tether_offload_disabled: true },
+    { tether_limit_zeroed: true }, { fallback_active: true, clsact: 'degraded' }, { fallback_active: true, hwnat: 'detected_no_knob' }]) {
+    assert(!guard.offloadGuardTakenOver(og), '证据不足或降级不能显示全面接管 ' + JSON.stringify(og));
+  }
+  assert(guard.offloadGuardTakenOver({ slowpath: 'ok' }) && guard.offloadGuardTakenOver({ fallback_active: true }), '真实接管信息不应丢失');
+  guard.applyOffloadStatus({ active: true, detail: 'CAPABLE', hint: '缺少采样', offload_guard: { sample_available: false } });
+  assert(!S.offload.active && guard.offloadPresentation().hint === '缺少采样', '能力并非活跃，保留提示');
+  guard.applyOffloadStatus({ active: false, detail: 'IDLE', hwnat: 'detected_no_knob', offload_guard: {} });
+  assert(guard.offloadPresentation().warning && !guard.offloadPresentation().taken, '未控制硬件路径需提示核验');
+  guard.applyOffloadStatus({ active: true, detail: 'ACTIVE', sample_available: false, offload_guard: { fallback_active: true, stale: true } });
+  assert(!S.offload.active && !guard.offloadPresentation().taken, '过期 guard 和未取得计数样本不能证明接管或活跃');
+  const stat = loadSafe(js('stats'), ['dpiL3ProbeRow', 'stRow'], { ...guard, S, esc: String });
+  const text = stat.dpiL3ProbeRow({}, false);
+  assert(!/接管中|满速|零损耗/.test(text), '配置和有策略不能证明已接管');
+  const d = loadSafe(js('settings'), ['lanSelfConsistencyHtml', 'evalAcc', 'evalCoverage'], { ...guard, pct100: n => 100 * n });
+  const lan = obj => d.lanSelfConsistencyHtml({ lan_self_consistency: obj });
+  for (const lc of [{}, { checked_ips: 0, paired_dual_stack: 0, cm_conflict_rate: 0, he_v4v6_parity: 1 }]) {
+    assert(!/%|未绕过|正常/.test(lan(lc)), '无样本不能展示 100% 一致或 0% 冲突');
+  }
+  const sampled = lan({ checked_ips: 2, paired_dual_stack: 1, cm_conflict_rate: 0, he_v4v6_parity: 1 });
+  assert(sampled.includes('0.0%') && sampled.includes('100.0%'), '真实样本应保留上下边界');
+  assert(d.evalCoverage({ samples: 0, coverage: 1 }) === '—' && d.evalCoverage({ samples: 2, coverage: 0 }) === '0%', '覆盖率仅使用有效样本');
+  assert(d.evalAcc({ judged: 0, accuracy: 1 }) === '—' && d.evalAcc({}) === '—' && d.evalAcc({ judged: 1, accuracy: 0 }) === '0%', '准确率仅使用可判定样本');
+};
+
+cases['diagnostics-stale'] = async function () {
+  const state = { loading: false, seq: 0, lastData: null };
+  const responses = [];
+  const c = loadSafe(js('settings'), ['dpvSummaryState', 'dpvLoadSilent', 'dpvReadFailure'], {
+    DPV_STATE: state, dpvFetchVerifyStrict: () => new Promise((resolve, reject) => responses.push({ resolve, reject })),
+    dpvRefreshRenderedViews: () => {}, errText: e => e.message,
+    dpvNormalize: r => ({ ...r, sampled_ok: true, is_unavailable: !r.available })
+  });
+  const a = c.dpvLoadSilent(), b = c.dpvLoadSilent();
+  responses[1].reject(new Error('读取失败')); await b;
+  responses[0].resolve({ sampled_ok: true, id: '旧结果' }); await a;
+  assert(state.lastData.is_unavailable && c.dpvSummaryState(state.lastData).text === '暂不可读', '过期成功不得覆盖新一轮失败');
+  state.loading = true;
+  await c.dpvLoadSilent();
+  assert(responses.length === 2, '手工检查进行中不应再发起后台核验');
+  assert(c.dpvSummaryState({ sampled_ok: true, restore_issue: { detail: '部分失败' } }).cls === 'b-warn', '仅获取新报告不证明重下发已完成');
+};
+
 async function main() {
   const names = Object.keys(cases);
   if (which === '--list') { console.log(names.join(' ')); return; }

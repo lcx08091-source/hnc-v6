@@ -314,18 +314,7 @@ function statsHealthHtml() {
 
 /* ═════════════════════ 设置页(原版全部条目, 就地展开) ═════════════════════ */
 var LOG_FILES = ['combined', 'service', 'watchdog', 'hotspot', 'hotspotd', 'dpid', 'dpid_guard', 'httpd', 'tc', 'iptables', 'apply', 'detect', 'stats', 'audit'];
-var OG_T = { NOMAP: '本机没有系统热点加速，无需兜底', IDLE: '自动按需待命：当前无硬件分流绕过，保持零损耗直通', CAPABLE: '自动按需待命：无活跃限速时保持硬件满速，设限速即刻接管', ACTIVE: '加速正在转发流量', NOHOTSPOT: '热点未开启 · 待机无需检测', UNKNOWN: '未知', SKIPPED: '已关闭' };
-var OFFLOAD_T = { ACTIVE: '正在接管转发', CAPABLE: '可接管（未激活）', IDLE: '空闲', NOMAP: '未发现 offload', PENDING: '检测中', NOHOTSPOT: '热点未开启' };
-function setHasActiveControlPolicy(cfg) {
-  var c = cfg || S.cfg || {};
-  var og = c.offload_guard || (S.offload && S.offload.guard) || null;
-  if (og && (og.policy_active === true || og.has_active_policy === true)) return true;
-  if (c.global_shaper_enabled === true || (c.autorate && c.autorate.enabled === true) || c.quic_block === true || c.whitelist_enabled === true) return true;
-  if ((S.appLimits || []).length > 0) return true;
-  if ((S.devices || []).some(function (d) { return !d.sim && (d.limitOn || d.hasDelay || d.blocked || d.sqm || d.appQos || !!d.quota || (d.cblocks && d.cblocks.length > 0)); })) return true;
-  if (S.live && S.live.active_limiter_reason && S.live.active_limiter_reason !== 'none') return true;
-  return false;
-}
+function setHasActiveControlPolicy(cfg) { return hasActiveControlPolicy(cfg); }
 S.alertCfg = null; S.sla = null; S.metrics = null; S.tokens = null; S.runStatus = null; S.clsact = null; S.ifaceInfo = null; S.logText = '';
 function loadSettingsData() {
   return Promise.all([
@@ -397,7 +386,8 @@ function rateToMbps(r) { r = String(r || '').toLowerCase().trim(); var n = parse
 function capsSummary() {
   var c = S.caps || {}, keys = ['tc_htb', 'tc_netem', 'uplink_supported', 'tc_cake', 'tc_fq_codel', 'ifb', 'sqm_supported'], ok = 0, n = 0;
   keys.forEach(function (k) { if (typeof c[k] === 'boolean') { n++; if (c[k]) ok++; } });
-  return n ? ok + ' / ' + n + ' 可用' : '未知';
+  var detected = n ? ok + ' / ' + n + ' 可用' : '未知';
+  return c.probe_complete === false ? detected + ' · 待重测' : detected;
 }
 function schedDesc(c) {
   var a = [];
@@ -541,6 +531,7 @@ function setVaultRowsHtml() {
 }
 function renderSettings(anim1) {
   var c = S.cfg || {}, ac = S.alertCfg || {}, mq = ac.monthly_quota || {}, an = ac.anomaly_traffic || {}, ud = ac.unknown_device || {}, sla = S.sla || {}, rs = S.runStatus || {};
+  var guardView = offloadPresentation();
   var gsOn = c.global_shaper_enabled === true, hsAuto = c.hotspot_autostart === true, lv = S.live || {};
   var flowSt = setDualFlowStats(lv, rs), tempSt = setDualTempStats(lv, rs);
   var groups = [];
@@ -562,7 +553,7 @@ function renderSettings(anim1) {
       '<button class="btn pri press" data-act="sched-save">保存</button>') +
     sItem(['blue', 'wifi'], '热点接口', '当前热点使用的接口（实时）' + (lv.iface_method ? ' · 识别方式：' + esc(IFM_T[lv.iface_method] || lv.iface_method) : ''), val(esc(S.hotspot.iface || '—') + (S.hotspot.active === false ? ' · 未开启' : ''))) + tetherNote(lv) +
     sFold('iface', ['cyan', 'wifi'], '热点接口偏好', '默认自动识别；ColorOS 常见 wlan2', '<div style="display:flex;gap:8px">' + inp('iface-pref', c.hotspot_iface || 'auto', '', 'maxlength="15" placeholder="auto" style="font-family:var(--mono)"') + '<button class="btn pri press" data-act="iface-save">保存</button></div><div class="note">填 auto 让 HNC 自动识别；手动填接口名（如 wlan2 / ap0）用于识别不准的机型。</div>', val(esc(c.hotspot_iface || 'auto'))) +
-    sItem(['orange', 'rocket'], '硬件 offload', 'BPF tether 是否绕过 tc 限速', S.hotspot.active === false ? val('热点未开启 · 待机', '') : val(esc(OFFLOAD_T[S.offload.detail] || S.offload.detail || '—') + (S.offload.guard && S.offload.guard.fallback_active ? ' · 已兜底' : ''), S.offload.detail === 'ACTIVE' && !(S.offload.guard && S.offload.guard.fallback_active) && setHasActiveControlPolicy(c) ? 'warn' : 'ok')) +
+    sItem(['orange', 'rocket'], '硬件 offload', '热点转发路径采样', val(esc(guardView.label), guardView.warning ? 'warn' : '')) +
     sItem(['red', 'shield'], '网站封锁 · DNS 层', '封锁网站时顺带拦掉该设备对这个域名的 DNS 查询，第一次连接就拦住', val({ available: '可用', unavailable: '内核不支持（只按 IP 拦）', unknown: '首次封锁时检测' }[c.conn_block_dns_layer] || '—', c.conn_block_dns_layer === 'unavailable' ? 'warn' : 'ok'))]);
   groups.push(['设备', rmacPolicyHtml(c) + mergeSettingsHtml()]);   // 随机 MAC 无感继承 + 防绕过护栏 + 合并建议
   // 告警总开关 + 新设备接入提醒(后端早就有, 旧新界面都没做设置)
@@ -592,7 +583,7 @@ function renderSettings(anim1) {
     sItem(['gray', 'info'], '数据新鲜度', '/api/live 最近一次成功返回', val(age == null ? '—' : age <= 2 ? '刚刚' : age + ' 秒前', age != null && age <= 8 ? 'ok' : 'warn'), ' id="fresh-row"') +
     sItem(['gray', 'cpu'], '控制面指标', m.instrumented === false ? '实时读取（未开启埋点）' : 'snapshot ' + (m.snapshot_age_ms != null ? m.snapshot_age_ms + 'ms' : '—') + ' · cache ' + num(m.json_cache_hits) + '/' + num(m.json_cache_misses) + ' · shell 兜底 ' + num(m.shell_fallback_count), val(S.metrics ? '正常' : '—', S.metrics ? 'ok' : '')) +
     powerFold() +
-    sFold('caps', ['gray', 'flask'], '兼容性能力', 'tc / IFB / netem / 队列 / 启动器', '<dl class="kv">' + Object.keys(S.caps || {}).filter(function (k) { var v = S.caps[k]; return v !== null && typeof v !== 'object'; }).sort().map(function (k) { var v = S.caps[k]; return '<dt>' + esc(k) + '</dt><dd style="color:' + (v === true ? 'var(--badge-ok)' : v === false ? 'var(--badge-red)' : 'inherit') + '">' + esc(String(v)) + '</dd>'; }).join('') + '</dl>', val(capsSummary()))]);
+    sFold('caps', ['gray', 'flask'], '兼容性能力', 'tc / IFB / netem / 队列 / 启动器', '<dl class="kv">' + Object.keys(S.caps || {}).filter(function (k) { var v = S.caps[k]; return v === null || typeof v !== 'object'; }).sort().map(function (k) { var v = S.caps[k]; return '<dt>' + esc(k) + '</dt><dd style="color:' + (v === true ? 'var(--badge-ok)' : v === false ? 'var(--badge-red)' : 'inherit') + '">' + esc(v == null || v === 'unknown' ? '未知 · 待重测' : String(v)) + '</dd>'; }).join('') + '</dl>', val(capsSummary()))]);
   var rUrl = remoteUrl(), remOn = c.remote_enabled === true;
   groups.push(['远程访问', (IS_LOCAL ? sItem(['blue', 'globe'], '启用远程访问服务', '开启后 :8443 监听，热点内其他设备可用浏览器访问（约 1 分钟生效）', toggle(remOn, 'data-set="remote" aria-label="远程访问服务"')) : sItem(['blue', 'globe'], '远程访问服务', '你正在通过远程访问使用 HNC；开关只能在本机 WebUI 里改', val('已开启', 'ok'))) +
     (remOn || !IS_LOCAL ? '<div class="row">' + gi('gray', 'link') + '<span class="tx"><div class="t">访问地址</div><div class="s mono">' + esc(rUrl || '无法获取本机 IP · 请确认热点已开启') + '</div></span>' + (rUrl ? '<button class="linkish" data-act="url-copy">复制</button><button class="linkish" data-act="url-share">分享</button>' : '') + '</div>' : '') +
@@ -637,21 +628,12 @@ function renderSettings(anim1) {
     sBtn(['purple', 'rule_hub'], '应用规则中心', '新发现应用、候选晋级、识别纠正与规则包已统一整合至此', 'go-rules-hub', '前往') +
     sBtn(['cyan', 'flask'], '应用识别学习与准确率自测', '利用本机日常联网自动学习新应用特征、查看识别准确率，已整合至「分析」页', 'go-dpi-studio', '前往')]);
   var cs = S.clsact;
-  var gm = c.clsact_bpf_mode || 'auto', og = c.offload_guard || S.offload.guard || null;
-  var ogS = gm === 'off'
-    ? '已关闭：不做任何处理'
-    : (S.hotspot.active === false && (!og || og.offload_state === 'NOHOTSPOT' || og.offload_state === 'UNKNOWN'))
-      ? '热点未开启 · 待机无需检测'
-      : !og
-        ? (gm === 'auto' && !setHasActiveControlPolicy(c) ? '自动按需待命：无活跃限速时保持硬件满速' : '等待首次检测（热点开启后自动执行）')
-        : og.fallback_active
-          ? '兜底生效中：已让系统加速退回常规转发' + (og.since ? '（' + ago(og.since) + '起）' : '')
-          : (gm === 'auto' && !setHasActiveControlPolicy(c) && og.offload_state !== 'NOMAP' && og.offload_state !== 'NOHOTSPOT')
-            ? '自动按需待命：无活跃限速时保持硬件满速，设限速即刻接管'
-            : (OG_T[og.offload_state] || og.offload_state || '—');
+  var gm = c.clsact_bpf_mode || 'auto', og = S.offload.guard || c.offload_guard || null;
+  if (og && og.stale) og = null;
+  var ogS = guardView.label + (guardView.hint ? ' · ' + guardView.hint : '');
   groups.push(['硬件加速兜底', sItem(['orange', 'rocket'], '防止系统热点加速绕过限速', '自动：检测到加速正在转发流量时，才让它退回常规路径，保证限速 / 封锁 / 统计都生效', '') +
     '<div class="row" style="padding-top:0">' + seg('guard-mode', [['auto', '自动'], ['on', '始终'], ['off', '关闭']], gm, 'small') + '</div>' +
-    '<div class="row">' + gi(og && og.fallback_active ? 'green' : 'gray', 'layers') + '<span class="tx"><div class="t">当前状态</div><div class="s" id="guard-s">' + esc(ogS) + (og && og.detail && gm !== 'off' && S.hotspot.active !== false ? '<br>' + esc(og.detail) : '') + (og && og.last_check && S.hotspot.active !== false ? ' · ' + ago(og.last_check) + '检测' : '') + '</div></span></div>' +
+    '<div class="row">' + gi(guardView.warning ? 'orange' : guardView.taken ? 'green' : 'gray', 'layers') + '<span class="tx"><div class="t">当前状态</div><div class="s" id="guard-s">' + esc(ogS) + (og && og.detail && gm !== 'off' && S.hotspot.active !== false ? '<br>' + esc(og.detail) : '') + (og && og.last_check && S.hotspot.active !== false ? ' · ' + ago(og.last_check) + '检测' : '') + '</div></span></div>' +
     (gm === 'on' ? '<div class="row">' + gi('gray', 'flask') + '<span class="tx"><div class="t">clsact 打标（附带）</div><div class="s" id="clsact-s">' + (cs ? (S.hotspot.active === false ? '热点未开启 · 待机省电未挂载' : [['clsact', '队列挂点'], ['bpf_filter', '分流程序'], ['map', '状态表'], ['watchdog', '守护巡检']].map(function (it) { return it[1] + (cs[it[0]] ? ':正常' : ':异常'); }).join(' · ')) : '点「检查」查看') + '</div></span><button class="linkish" data-act="clsact-check">检查</button>' + (cs && S.hotspot.active !== false && !(cs.clsact && cs.bpf_filter && cs.map && cs.watchdog) ? '<button class="linkish danger" data-act="clsact-repair">修复</button>' : '') + '</div>' : '')]);
   if (S.open.look === undefined) S.open.look = true;
   var curStyleKey = S.style === 'liquid' ? (S.glassMode === 'frosted' ? 'frosted' : 'liquid') : (S.style === 'cyber' ? 'cyber' : 'default');
@@ -757,7 +739,7 @@ function renderSettings(anim1) {
       gMap['全局带宽整形'] || ''),
     scard('scard-guard', ['orange', 'rocket'], '硬件加速兜底',
       esc(ogS),
-      '<span class="badge ' + (gm === 'off' || S.hotspot.active === false ? 'b-gray' : 'b-ok') + '">' + ({ auto: S.hotspot.active === false ? '待机就绪' : '自动兜底', on: S.hotspot.active === false ? '待机就绪' : '始终开启', off: '已关闭' }[gm] || '自动') + '</span>',
+      '<span class="badge ' + (guardView.warning ? 'b-warn' : gm === 'off' || S.hotspot.active === false ? 'b-gray' : 'b-acc') + '">' + ({ auto: S.hotspot.active === false ? '待机就绪' : '自动兜底', on: S.hotspot.active === false ? '待机就绪' : '始终开启', off: '已关闭' }[gm] || '自动') + '</span>',
       gMap['硬件加速兜底'] || ''),
     scard('scard-devm', ['green', 'merge'], '随机 MAC 继承、隔离与合并',
       '高置信无感继承（新设备不默认限速）· 客户端隔离 · VPN 排除（' + fx.length + ' 个）',
@@ -765,35 +747,11 @@ function renderSettings(anim1) {
       (gMap['设备'] || '') + (gMap['飞轮排除名单'] || ''))
   ];
   var dpvNorm = typeof dpvNormalize === 'function' ? dpvNormalize(DPV_STATE.lastData, DPV_STATE.leakEnabled) : null;
-  var dpvIsUnavail = !!(dpvNorm && dpvNorm.sampled_ok && dpvNorm.is_unavailable);
-  var dpvHsOff = !!(dpvNorm && dpvNorm.sampled_ok && !dpvIsUnavail && !dpvNorm.hotspot_active);
-  var dpvIsBypass = !!(dpvNorm && dpvNorm.sampled_ok && !dpvHsOff && dpvNorm.is_bypass);
-  var dpvHasErr = !!(dpvNorm && dpvNorm.sampled_ok && !dpvIsUnavail && !dpvHsOff && (dpvIsBypass || (dpvNorm.summary && dpvNorm.summary.bypass_or_missing_count > 0)));
+  var dpvStatus = dpvSummaryState(dpvNorm);
+  var dpvHasErr = dpvStatus.cls === 'b-warn';
   if (dpvHasErr && S.open['scard-dpv'] === undefined) S.open['scard-dpv'] = true;
-  var dpvSubTxt = !dpvNorm || !dpvNorm.sampled_ok
-    ? '检验给设备设的限速是否真正管用，有无被手机系统加速绕过'
-    : dpvIsUnavail
-      ? ('暂不可读 · ' + esc(dpvNorm.unavailable_reason || '未能读取内核队列状态'))
-      : dpvHsOff
-        ? '热点未开启 · 待机省电无需检验（开启热点后自动就绪）'
-        : dpvIsBypass
-          ? '检测到高通 tether_limit_map / 系统硬件加速绕过截流 · 点开一键兜底'
-          : dpvHasErr
-            ? ('发现 ' + dpvInt(dpvNorm.summary.bypass_or_missing_count) + ' 台设备限速可能被绕过 · 点开一键修复')
-            : ('已设限速 ' + dpvInt(dpvNorm.summary.controlled_devices) + ' 台 · 正在生效 ' + dpvInt(dpvNorm.summary.hitting_count) + ' 台 · 未被硬件加速绕过');
-  var dpvBadgeHtml = !dpvNorm || !dpvNorm.sampled_ok
-    ? '<span class="badge b-gray" id="dpv-scard-badge">点开检验</span>'
-    : dpvIsUnavail
-      ? '<span class="badge b-gray" id="dpv-scard-badge">暂不可读</span>'
-      : dpvHsOff
-        ? '<span class="badge b-gray" id="dpv-scard-badge">热点待机</span>'
-        : dpvIsBypass
-          ? '<span class="badge b-warn" id="dpv-scard-badge">硬件截流</span>'
-          : dpvHasErr
-            ? '<span class="badge b-warn" id="dpv-scard-badge">待修复</span>'
-            : (dpvNorm.summary.hitting_count > 0
-                ? '<span class="badge b-ok" id="dpv-scard-badge">真实生效</span>'
-                : '<span class="badge b-acc" id="dpv-scard-badge">待命就绪</span>');
+  var dpvSubTxt = dpvStatus.sub;
+  var dpvBadgeHtml = '<span class="badge ' + dpvStatus.cls + '" id="dpv-scard-badge">' + esc(dpvStatus.text) + '</span>';
   var diagCards = [
     (function () {
       var qh = S.quickHealth && !S.quickHealth._err ? S.quickHealth : null;
@@ -804,7 +762,7 @@ function renderSettings(anim1) {
         gi('green', 'shield') + '<span class="tx"><b>一句话省电与健康体检</b><small>' + esc(qhSub) + '</small></span>' +
         qhBdg + ico('right', 'chev') + '</button></div>';
     })(),
-    scard('scard-dpv', [dpvHasErr ? 'orange' : 'green', 'shield'], '限速真实生效检验',
+    scard('scard-dpv', [dpvHasErr ? 'orange' : 'green', 'shield'], '限速队列核验',
       esc(dpvSubTxt),
       dpvBadgeHtml,
       dpvRenderSettingsSlotHtml()),
@@ -979,7 +937,7 @@ function evalSumTxt() {
   if (!r.enabled) return '未开启本机流量归因 · 开启后才会采集样本并自评';
   if (!num(r.samples)) return '已开启 · 还没有样本，正常用手机一会儿再看';
   var m = (r.methods || {}).combined || {};
-  return num(r.samples) + ' 条样本 · 综合覆盖 ' + pct100(m.coverage) + '% · 准确 ' + evalAcc(m);
+  return num(r.samples) + ' 条样本 · 综合覆盖 ' + evalCoverage(m) + ' · 准确 ' + evalAcc(m);
 }
 function evalFold() {
   return sFold('deval', ['blue', 'gauge'], '识别自评', '<span id="eval-sum">' + esc(evalSumTxt()) + '</span>',
@@ -993,18 +951,28 @@ function loadEval(days, refresh) {
     .catch(function (e) { if (seq === evalReqSeq) S.eval = { ok: false, err: errText(e) }; }).then(function () { if (seq === evalReqSeq) paintEval(); });
 }
 /* 准确率: 没有可判对错的样本(全是系统应用等无标准答案的)时显示「—」而不是 0% */
-function evalAcc(m) { return m && m.accuracy_na ? '—' : m && m.judged === 0 ? '—' : pct100(m && m.accuracy) + '%'; }
+function evalAcc(m) {
+  return m && !m.accuracy_na && m.judged > 0 && Number.isFinite(m.accuracy) && m.accuracy >= 0 && m.accuracy <= 1 ? pct100(m.accuracy) + '%' : '—';
+}
+function evalCoverage(m) {
+  return m && m.samples > 0 && Number.isFinite(m.coverage) && m.coverage >= 0 && m.coverage <= 1 ? pct100(m.coverage) + '%' : '—';
+}
 var EVAL_M = [['rule', '规则库'], ['fp', '加密特征'], ['owner', 'IP 归属']];
 
 function lanSelfConsistencyHtml(r) {
   var lc = r && r.lan_self_consistency;
   if (!lc) return '';
-  var okParity = lc.he_v4v6_parity == null || lc.he_v4v6_parity >= 0.9;
-  var escCnt = num(lc.active_escape_alerts);
-  return '<div class="dbox" style="margin:8px 0"><div class="note" style="margin:0 0 6px;font-weight:600;color:var(--text-1)">热点接入设备识别与双栈一致性自检（无需开启本机学习）</div>' +
-    '<div class="row2"><span class="k">域名解析与加密握手不一致率（越低越准）</span><span class="v num">' + (lc.cm_conflict_rate != null ? (lc.cm_conflict_rate * 100).toFixed(1) + '%' : '0.0%') + '</span></div>' +
-    '<div class="row2"><span class="k">IPv4 与 IPv6 双路连接识别一致率</span><span class="v num" style="color:' + (okParity ? 'var(--badge-ok)' : 'var(--badge-warn)') + '">' + (lc.he_v4v6_parity != null ? (lc.he_v4v6_parity * 100).toFixed(1) + '%' : '100%') + '</span></div>' +
-    '<div class="row2"><span class="k">IPv6 应用限速绕过监测</span><span class="v num" style="color:' + (escCnt > 0 ? 'var(--badge-red)' : 'var(--badge-ok)') + '">' + (escCnt > 0 ? escCnt + ' 台异常' : '正常（未绕过限速）') + '</span></div></div>';
+  var measured = function (count, rate) {
+    return count > 0 && Number.isFinite(rate) && rate >= 0 && rate <= 1 ? (rate * 100).toFixed(1) + '%' : '暂无样本';
+  };
+  var conflict = measured(lc.checked_ips, lc.cm_conflict_rate);
+  var parity = measured(lc.paired_dual_stack, lc.he_v4v6_parity);
+  var alerts = lc.active_escape_alerts;
+  return '<div class="dbox" style="margin:8px 0"><div class="note" style="margin:0 0 6px;font-weight:600;color:var(--text-1)">热点接入设备识别与双栈一致性自检</div>' +
+    '<div class="row2"><span class="k">域名解析与加密握手不一致率</span><span class="v num">' + conflict + '</span></div>' +
+    '<div class="row2"><span class="k">IPv4 与 IPv6 双路识别一致率</span><span class="v num">' + parity + '</span></div>' +
+    '<div class="row2"><span class="k">IPv6 旁路告警</span><span class="v num">' +
+      (Number.isInteger(alerts) && alerts >= 0 ? alerts > 0 ? alerts + ' 台异常' : '暂无告警' : '未上报') + '</span></div></div>';
 }
 function paintEval() {
   var el = $('#eval-body'), r = S.eval; if (!el || !r) return;
@@ -1021,13 +989,13 @@ function paintEval() {
   var m = r.methods || {}, comb = m.combined || {};
   var h = lanSelfConsistencyHtml(r) + '<div class="note" style="margin-bottom:-2px">自测统计时间范围</div>' + seg('eval-days', [[1, '24 小时'], [7, '7 天']], r.days || S.evalDays, 'small');
   if (!num(r.samples)) {
-    h += '<div class="note">还没有样本。正常用手机（刷视频、聊微信）十来分钟，回来点刷新就有了。</div>' + evalFootHtml();
+    h += '<div class="note">暂无评估样本，请在有网络活动后重新采样。</div>' + evalFootHtml();
     el.innerHTML = h; placeSegs(el); return;
   }
   // 顶部四个数字
   h += '<div class="eval-nums">' +
     '<div class="en"><b class="num">' + num(r.samples) + '</b><span>样本</span></div>' +
-    '<div class="en"><b class="num">' + pct100(comb.coverage) + '<i>%</i></b><span>覆盖率</span></div>' +
+    '<div class="en"><b class="num">' + evalCoverage(comb) + '</b><span>覆盖率</span></div>' +
     '<div class="en"><b class="num">' + (evalAcc(comb) === '—' ? '—' : pct100(comb.accuracy) + '<i>%</i>') + '</b><span>准确率</span></div>' +
     '<div class="en"><b class="num">' + num(r.apps) + '</b><span>涉及应用</span></div></div>' +
     '<div class="note">覆盖率＝这些连接里成功认出应用的比例；准确率＝认出来的结果里完全认对的比例。（综合优先级：手动纠正 &gt; 规则库 &gt; 加密特征）</div>';
@@ -1035,14 +1003,14 @@ function paintEval() {
   h += '<dl class="kv">';
   EVAL_M.forEach(function (x) {
     var mm = m[x[0]] || {};
-    h += '<dt>' + x[1] + '</dt><dd class="num">覆盖 ' + pct100(mm.coverage) + '% · 准确 ' + evalAcc(mm) + ' <span class="note">(' + num(mm.predicted) + '/' + num(mm.samples) + (mm.judged != null && !mm.accuracy_na ? ' · 可判 ' + num(mm.judged) : '') + ')</span></dd>';
+    h += '<dt>' + x[1] + '</dt><dd class="num">覆盖 ' + evalCoverage(mm) + ' · 准确 ' + evalAcc(mm) + ' <span class="note">(' + num(mm.predicted) + '/' + num(mm.samples) + (mm.judged != null && !mm.accuracy_na ? ' · 可判 ' + num(mm.judged) : '') + ')</span></dd>';
   });
   h += '</dl>';
   // QUIC 样本特征对比
   var qq = r.quic || {};
   if (num(qq.samples) > 0) {
     var qw = qq.fp_with_qtp || {}, qj = qq.fp_ja4_only || {};
-    h += '<div class="note">QUIC 加密流量特征覆盖 ' + pct100(qw.coverage) + '% · 准确 ' + evalAcc(qw) + '（基础特征：覆盖 ' + pct100(qj.coverage) + '% · 准确 ' + evalAcc(qj) + '）· 共 ' + num(qq.samples) + ' 条样本</div>';
+    h += '<div class="note">QUIC 加密流量特征覆盖 ' + evalCoverage(qw) + ' · 准确 ' + evalAcc(qw) + '（基础特征：覆盖 ' + evalCoverage(qj) + ' · 准确 ' + evalAcc(qj) + '）· 共 ' + num(qq.samples) + ' 条样本</div>';
   }
   // 应用打开瞬间特征学习
   var su = r.startup;
@@ -1761,7 +1729,7 @@ function recStop() {
     .catch(function (e) { toast(errText(e), 'err'); });
 }
 
-/* ═════════════════════ 限速真实生效检验面板 & 后台服务卡死自检（协程泄漏扫描） ═════════════════════
+/* ═════════════════════ 限速队列核验面板 & 后台服务卡死自检（协程泄漏扫描） ═════════════════════
  * 100% 双向兼容专线 3 dataplane_verify.go JSON 契约与动作返回格式 (actionResp.Detail JSON 字符串)
  * 全量 24×24 viewBox · stroke-width="1.85" 双层光学纯矢量 SVG · 零位图 · 零坏词安全兜底
  */
@@ -1906,9 +1874,9 @@ function dpvQueueText(queue) {
 
 function dpvObsRate(kbps) {
   var k = dpvNum(kbps, 0);
-  if (k <= 0) return '';
-  if (k >= 1000) return (k / 1000).toFixed(2) + ' Mbps';
-  return Math.round(k) + ' Kbps';
+  if (k < 0) return '';
+  if (k >= 1000) return (k / 1000).toFixed(3) + ' Mbps';
+  return k > 0 && k < 1 ? '<1 Kbps' : Math.round(k) + ' Kbps';
 }
 
 /* v5.40.0 正交设备 mark 编码：0x00800000 | (mid << 16)，如 mid=1 -> 0x00810000，mid=5 -> 0x00850000 */
@@ -1933,13 +1901,14 @@ function dpvFormatCheckedTime(tsSec, fallbackStr) {
 
 function dpvVerdictMeta(verdict) {
   var v = dpvStr(verdict, 'idle').toLowerCase();
-  if (v === 'hit') return { key: 'hit', label: '队列真实命中', cls: 'dpv-status-hit' };
+  if (v === 'hit') return { key: 'hit', label: '队列计数命中', cls: 'dpv-status-hit' };
   if (v === 'bypass') return { key: 'bypass', label: '硬件加速绕过截流', cls: 'dpv-status-bypass' };
   if (v === 'bypass_offload') return { key: 'bypass_offload', label: '疑似快径旁路', cls: 'dpv-status-bypass' };
   if (v === 'unavailable' || v === 'unknown') return { key: 'unavailable', label: '状态不可读', cls: 'dpv-status-idle' };
   if (v === 'missing_class' || v === 'missing') return { key: 'missing_class', label: '内核队列缺失', cls: 'dpv-status-missing' };
   if (v === 'missing_rule') return { key: 'missing_rule', label: '掩码过滤器缺失', cls: 'dpv-status-missing' };
-  return { key: 'idle', label: '链路就绪（空闲）', cls: 'dpv-status-idle' };
+  if (v === 'idle') return { key: 'idle', label: '本次未见流量', cls: 'dpv-status-idle' };
+  return { key: 'unavailable', label: '状态待核验', cls: 'dpv-status-idle' };
 }
 
 function dpvAppLabel(appId, rawName) {
@@ -2102,14 +2071,18 @@ function dpvNormalize(raw, leakOn) {
         : dpvNum(a.ceil_kbps, 0) / 1000;
       var aSent = dpvNum(a.sent_bytes, 0);
       var aDelta = dpvNum(a.delta_bytes, 0);
-      var aVerdict = dpvStr(a.verdict || a.status, (aDelta > 0 || aSent > 0) ? 'hit' : 'idle');
+      var aReady = a.observed_kbps_ready === true && Number.isFinite(a.observed_kbps) && a.observed_kbps >= 0;
+      var aVerdict = dpvStr(a.verdict || a.status, aDelta > 0 ? 'hit' : aReady ? 'idle' : 'unavailable');
+      if (a.class_present === false && aVerdict !== 'unavailable') aVerdict = 'missing_class';
       normApps.push({
         app_id: dpvStr(a.app_id, 'app_' + (j + 1)),
-        app_label: dpvAppLabel(a.app_id, a.app_name),
+        app_label: dpvAppLabel(a.app_id, a.app_name || a.app_label),
         class_id: aClassId,
         parent_class_id: aParent,
         down_limit_mbps: aDownMbps,
-        class_present: a.class_present === true,
+        class_present: typeof a.class_present === 'boolean' ? a.class_present : null,
+        observed_kbps_ready: aReady && a.class_present !== false,
+        queue: a.queue || null,
         sent_bytes: aSent,
         delta_bytes: aDelta,
         drops: dpvNum(a.drops, 0),
@@ -2120,9 +2093,15 @@ function dpvNormalize(raw, leakOn) {
       });
     }
 
+    // 详情、首页和刷新路径都可能复用已经归一化的结果。保留不可读与真实零速率的区别。
+    var downReady = (d.down_observed_kbps_ready === true || (d.down_observed_kbps_ready == null && d.down_observed_ready === true)) &&
+      Number.isFinite(d.down_observed_kbps) && d.down_observed_kbps >= 0;
+    var upReady = (d.up_observed_kbps_ready === true || (d.up_observed_kbps_ready == null && d.up_observed_ready === true)) &&
+      Number.isFinite(d.up_observed_kbps) && d.up_observed_kbps >= 0;
     var rawVerdict = dpvStr(d.verdict || d.status, '');
     if (!rawVerdict) {
-      rawVerdict = (dpvNum(d.down_delta_bytes, 0) + dpvNum(d.up_delta_bytes, 0) + dpvNum(d.down_sent_bytes, 0) > 0) ? 'hit' : 'idle';
+      var hasDelta = dpvNum(d.down_delta_bytes, 0) + dpvNum(d.up_delta_bytes, 0) > 0;
+      rawVerdict = hasDelta ? 'hit' : downReady || upReady ? 'idle' : 'unavailable';
     }
     var vMeta = dpvVerdictMeta(rawVerdict);
     if (vMeta.key === 'hit') hitCnt++;
@@ -2150,6 +2129,10 @@ function dpvNormalize(raw, leakOn) {
       down_limit_mbps: downLimitMbps,
       up_limit_mbps: upLimitMbps,
       app_qos: Boolean(d.app_qos),
+      limit_apply_mode: dpvStr(d.limit_apply_mode, ''),
+      limit_pending_sync: d.limit_pending_sync === true,
+      delay_apply_mode: dpvStr(d.delay_apply_mode, ''),
+      delay_pending_sync: d.delay_pending_sync === true,
       app_limits_count: typeof d.app_limits_count !== 'undefined' ? dpvNum(d.app_limits_count, normApps.length) : normApps.length,
       down_sent_bytes: dpvNum(d.down_sent_bytes, 0),
       down_delta_bytes: dpvNum(d.down_delta_bytes, 0),
@@ -2157,7 +2140,7 @@ function dpvNormalize(raw, leakOn) {
       down_delta_drops: dpvNum(d.down_delta_drops, 0),
       down_overlimits: dpvNum(d.down_overlimits, 0),
       down_observed_kbps: dpvNum(d.down_observed_kbps, 0),
-      down_observed_ready: d.down_observed_kbps_ready !== false,
+      down_observed_ready: downReady,
       down_kernel_ceil_kbps: dpvNum(d.down_kernel_ceil_kbps, 0),
       down_queue: d.down_queue || null,
       up_sent_bytes: dpvNum(d.up_sent_bytes, 0),
@@ -2166,7 +2149,7 @@ function dpvNormalize(raw, leakOn) {
       up_delta_drops: dpvNum(d.up_delta_drops, 0),
       up_overlimits: dpvNum(d.up_overlimits, 0),
       up_observed_kbps: dpvNum(d.up_observed_kbps, 0),
-      up_observed_ready: d.up_observed_kbps_ready !== false,
+      up_observed_ready: upReady,
       up_kernel_ceil_kbps: dpvNum(d.up_kernel_ceil_kbps, 0),
       up_queue: d.up_queue || null,
       verdict: vMeta.key,
@@ -2199,19 +2182,19 @@ function dpvNormalize(raw, leakOn) {
 
   var engineMode = dpvStr(src.engine_mode || eng.mode, 'unknown');
   var engineLabel = dpvStr(
-    eng.label,
+    src.engine_label || eng.label,
     engineMode === 'shell_compat'
       ? 'tc -s 兼容解析引擎'
       : (engineMode === 'go_native_netlink' ? 'Go 原生 RTNetlink 统计引擎' : (engineMode === 'unknown' ? '引擎未上报' : engineMode))
   );
-  var low16Known = typeof src.netd_low16_protected === 'boolean' || typeof eng.netd_low16_preserved === 'boolean';
+  var low16Known = typeof src.netd_low16_known === 'boolean' ? src.netd_low16_known : (typeof src.netd_low16_protected === 'boolean' || typeof eng.netd_low16_preserved === 'boolean');
   var low16Protected = typeof src.netd_low16_protected === 'boolean'
     ? src.netd_low16_protected
     : (eng.netd_low16_preserved === true);
   var markLayout = dpvStr(src.mark_layout, '');
   var fwmarkMask = markLayout.indexOf('0xffff0000') !== -1
     ? '0xffff0000'
-    : dpvStr(eng.fwmark_mask, low16Protected ? '0xffff0000' : (markLayout || '—'));
+    : dpvStr(src.fwmark_mask || eng.fwmark_mask, low16Protected ? '0xffff0000' : (markLayout || '—'));
   var ipv6Quic = typeof src.ipv6_quic_controlled === 'boolean'
     ? src.ipv6_quic_controlled
     : (sum.quic_guard_dualstack === true);
@@ -2235,8 +2218,8 @@ function dpvNormalize(raw, leakOn) {
   if (rawOverall === 'healthy') rawOverall = 'ok';
   if (rawOverall === 'error') rawOverall = 'fail';
   if (rawOverall === 'bypass_offload') rawOverall = 'bypass';
-  var isUnavailable = rawOverall === 'unavailable' || (ctrlTotal === 0 && unavailCnt > 0) || (src.available === false);
-  var isBypass = rawOverall === 'bypass' || bypassDevCnt > 0 || src.bypass_detected === true || off.bypass_detected === true;
+  var isUnavailable = rawOverall === 'unavailable' || (unavailCnt > 0 && unavailCnt === normDevs.length && !hittingCount) || (src.available === false);
+  var isBypass = src.is_bypass === true || rawOverall === 'bypass' || bypassDevCnt > 0 || src.bypass_detected === true || off.bypass_detected === true;
   if (isUnavailable) rawOverall = 'unavailable';
   else if (isBypass && rawOverall !== 'fail') rawOverall = 'bypass';
   else if (rawOverall !== 'ok' && rawOverall !== 'idle' && rawOverall !== 'warn' && rawOverall !== 'fail') {
@@ -2260,24 +2243,24 @@ function dpvNormalize(raw, leakOn) {
   var bypassPaths = dpvExtractGuidancePaths(src, sum, off);
   if (isBypass && !bypassPaths.length && !bypassGuidance) {
     bypassPaths = [
-      '路径一（系统设置根治）：前往手机「设置 -> 连接与共享 -> 个人热点」，关闭「热点硬件加速 / WLAN 共享加速」，阻止高通 IPA / tether_limit_map 硬件快径绕过限速队列。',
-      '路径二（HNC 始终兜底）：若系统界面无此开关或不便重开热点，点击下方「一键切为始终兜底」将硬件加速兜底切换为「始终」常驻压制模式。'
+      '若系统热点设置中有「热点硬件加速 / WLAN 共享加速」，可暂时关闭并重测。不同机型入口可能不同。',
+      '若没有系统开关，可切换 HNC 的「始终」模式后复测。常驻模式可能增加耗电。'
     ];
   }
 
   var defaultHeadline = isUnavailable
     ? ('数据面核验暂不可读：' + unavailReason)
     : !hsActive
-      ? '当前未开启热点，开启热点后即可检验设备限速是否真实生效'
+      ? '当前未开启热点，开启热点后即可查看设备队列计数'
       : isBypass
-        ? '检测到高通 tether_limit_map / 系统热点硬件加速绕过截流，限速流量未完整经过内核队列'
+        ? '疑似热点硬件加速绕过限速队列，限速流量未完整经过内核队列'
         : bypassMissingCount > 0
           ? '发现 ' + bypassMissingCount + ' 台设备的限速队列或规则异常，请点击下方「一键修复限速」'
           : hittingCount > 0
-            ? '限速已真实生效：' + hittingCount + '/' + ctrlTotal + ' 台限速设备的上网流量正经过限速通道（其余 ' + idleCount + ' 台当前无流量待命）'
+            ? '队列命中采样 · ' + hittingCount + '/' + ctrlTotal + ' 台受控设备有命中记录，' + idleCount + ' 台待观察。队列命中无法证明实际吞吐符合目标。'
             : ctrlTotal > 0
-              ? '全部 ' + ctrlTotal + ' 台设备的限速通道已准备就绪，设备开始上网下载后即可看到生效计数'
-              : '热点运行正常，目前还没有给任何设备单独设置限速或封锁';
+              ? '全部 ' + ctrlTotal + ' 台设备暂无流量命中证据，请产生流量后重新检验'
+              : '当前没有发现受控设备';
 
   var ipEntries = typeof bpf.ip_mark_entries !== 'undefined'
     ? dpvNum(bpf.ip_mark_entries, 0)
@@ -2315,6 +2298,7 @@ function dpvNormalize(raw, leakOn) {
     verdict: rawOverall,
     is_unavailable: isUnavailable,
     unavailable_reason: unavailReason,
+    restore_issue: src.restore_issue && typeof src.restore_issue === 'object' ? src.restore_issue : null,
     reason_code: reasonCode,
     is_bypass: isBypass,
     bypass_guidance: bypassGuidance,
@@ -2331,6 +2315,8 @@ function dpvNormalize(raw, leakOn) {
     netd_low16_protected: low16Protected,
     ipv6_quic_controlled: ipv6Quic,
     bpf_maps: {
+      bpf_map_readable: typeof bpf.bpf_map_readable === 'boolean' ? bpf.bpf_map_readable : null,
+      tether_bpf_detected: bpf.tether_bpf_detected === true,
       mac_mark_entries: dpvNum(bpf.mac_mark_entries, 0),
       ip_mark_entries: ipEntries,
       tether_limit_zeroed: bpf.tether_limit_zeroed === true,
@@ -2339,7 +2325,9 @@ function dpvNormalize(raw, leakOn) {
     },
     offload_guard: {
       mode: dpvStr(off.mode || (typeof S === 'object' && S && S.cfg && S.cfg.clsact_bpf_mode), ''),
-      slowpath_active: off.slowpath_active === true,
+      fallback_active: off.fallback_active === true,
+      clsact: dpvStr(off.clsact, ''),
+      slowpath_active: off.slowpath_active === true || off.slowpath === 'ok',
       tether_offload_disabled: off.tether_offload_disabled === true,
       hwnat: dpvStr(off.hwnat, 'unknown')
     },
@@ -2349,7 +2337,7 @@ function dpvNormalize(raw, leakOn) {
       idle_count: idleCount,
       unavailable_count: unavailCnt,
       bypass_or_missing_count: bypassMissingCount,
-      app_classes_total: dpvNum(sum.app_classes_active, appTotal),
+      app_classes_total: dpvNum(sum.app_classes_total, dpvNum(sum.app_classes_active, appTotal)),
       overall_status: rawOverall,
       headline: dpvStr(sum.headline || sum.verdict, defaultHeadline)
     },
@@ -2359,6 +2347,18 @@ function dpvNormalize(raw, leakOn) {
   };
 }
 
+function dpvSummaryState(d) {
+  if (!d || !d.sampled_ok) return { text: '待检验', sub: '检查限速队列与硬件加速旁路风险', cls: 'b-gray' };
+  if (d.restore_issue) return { text: '未完整执行', sub: d.restore_issue.detail || d.restore_issue.error || '规则重下发未确认', cls: 'b-warn' };
+  if (d.is_unavailable) return { text: '暂不可读', sub: d.unavailable_reason || '未能读取内核队列状态', cls: 'b-gray' };
+  if (!d.hotspot_active) return { text: '热点待机', sub: '热点未开启，连接设备后重测', cls: 'b-gray' };
+  if (d.is_bypass) return { text: '旁路风险', sub: '硬件加速可能绕过限速队列，请复测', cls: 'b-warn' };
+  var sum = d.summary;
+  if (sum.bypass_or_missing_count > 0 || sum.unavailable_count > 0 || d.verdict === 'warn' || d.verdict === 'fail') {
+    return { text: '待核验', sub: '队列异常或缺失 ' + sum.bypass_or_missing_count + ' 台 · 不可读 ' + sum.unavailable_count + ' 台', cls: 'b-warn' };
+  }
+  return { text: sum.hitting_count > 0 ? '有命中' : '待观察', sub: '受控 ' + sum.controlled_devices + ' 台 · 队列命中 ' + sum.hitting_count + ' 台', cls: 'b-acc' };
+}
 function dpvFetchVerifyStrict(leakOn) {
   var params = leakOn ? { goroutineleak: '1' } : null;
   if (typeof api === 'object' && api && typeof api.get === 'function') {
@@ -2369,7 +2369,9 @@ function dpvFetchVerifyStrict(leakOn) {
       if (res.ok === false && !res.verdict && !res.summary) {
         throw new Error(res.error || '数据面核验响应无效');
       }
-      return dpvNormalize(res, leakOn);
+      var norm = dpvNormalize(res, leakOn);
+      if (!norm.sampled_ok) throw new Error('限速队列核验没有有效样本');
+      return norm;
     });
   }
   return Promise.reject(new Error('API 请求通道不可用'));
@@ -2384,7 +2386,7 @@ function dpvRunVerifyAction(leakOn, resync) {
     return api.action(DPV_RUN_ACT, payload, { timeout: 25000, maxTime: 22 }).then(function (res) {
       if (res && typeof res === 'object') {
         // HNC-07: 修复未完全生效(重放动态带宽 / 读回核验失败)时不得静默回退成「读取成功」。
-        if (res.ok === false && (res.status === 'partial' || res.status === 'failed' || res.error)) {
+        if (resync && (res.ok === false || res.status === 'partial' || res.status === 'failed' || res.status === 'pending_sync')) {
           var issue = {
             status: res.status || 'failed',
             error: res.error || '',
@@ -2411,8 +2413,8 @@ function dpvRunVerifyAction(leakOn, resync) {
     }).catch(function (actErr) {
       if (resync) {
         return dpvFetchVerifyStrict(leakOn).then(function (norm) {
-          DPV_STATE.lastData = norm;
-          throw actErr;
+          norm.restore_issue = { status: 'failed', detail: errText(actErr) };
+          return norm;
         }, function () {
           throw actErr;
         });
@@ -2426,22 +2428,23 @@ function dpvRunVerifyAction(leakOn, resync) {
   return dpvFetchVerifyStrict(leakOn);
 }
 
+function dpvReadFailure(e) {
+  return dpvNormalize({ ok: false, verdict: 'unavailable', available: false, unavailable_reason: errText(e) });
+}
 function dpvLoadSilent() {
-  return dpvFetchVerifyStrict(DPV_STATE.leakEnabled).then(function (norm) {
+  if (DPV_STATE.loading) return Promise.resolve(DPV_STATE.lastData);
+  var seq = ++DPV_STATE.seq;
+  return dpvFetchVerifyStrict(DPV_STATE.leakEnabled).catch(dpvReadFailure).then(function (norm) {
+    if (seq !== DPV_STATE.seq) return DPV_STATE.lastData;
     DPV_STATE.lastData = norm;
     dpvRefreshRenderedViews();
     return norm;
-  }).catch(function () {
-    if (!DPV_STATE.lastData) {
-      DPV_STATE.lastData = dpvDefaultData(DPV_STATE.leakEnabled);
-    }
-    dpvRefreshRenderedViews();
-    return DPV_STATE.lastData;
   });
 }
 
 function dpvRenderBypassOrUnavailBoxHtml(d, isBusy) {
   if (!d || !d.sampled_ok) return '';
+  if (d.restore_issue) return '<div class="note warn">规则重下发未确认 · ' + dpvEsc(d.restore_issue.detail || d.restore_issue.error || '请检查运行日志') + '</div>';
   if (d.is_unavailable) {
     return '<div class="dbox" style="margin:8px 0;padding:12px 14px">' +
       '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">' +
@@ -2462,8 +2465,8 @@ function dpvRenderBypassOrUnavailBoxHtml(d, isBusy) {
   var guardAlwaysOn = guardMode === 'on' || guardMode === 'always';
   return '<div class="dbox" style="margin:8px 0;padding:12px 14px;border:1px solid rgba(255,149,0,.35);background:rgba(255,149,0,.08)">' +
     '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:4px">' +
-      '<b style="color:var(--text-1)">高通 tether_limit_map / 系统热点硬件加速绕过截流告警</b>' +
-      '<span class="badge b-warn">硬件快径截流</span>' +
+      '<b style="color:var(--text-1)">热点硬件加速旁路风险</b>' +
+      '<span class="badge b-warn">疑似旁路</span>' +
     '</div>' +
     (d.bypass_guidance ? '<div class="note" style="margin:0;color:var(--text-1);line-height:1.5;white-space:pre-line">' + dpvEsc(d.bypass_guidance) + '</div>' : '') +
     pathsHtml +
@@ -2490,7 +2493,7 @@ function dpvDiagRowHtml() {
         ? ('暂不可读 · ' + dpvEsc(d.unavailable_reason))
         : (d.is_bypass
             ? '检测到系统热点硬件加速绕过截流 · 点开查看双路径指引或一键兜底'
-            : ('已设限速 ' + dpvInt(s.controlled_devices) + ' 台 · 正在生效 ' + dpvInt(s.hitting_count) + ' 台 · ' + maskSummary)));
+            : ('已设限速 ' + dpvInt(s.controlled_devices) + ' 台 · 队列命中 ' + dpvInt(s.hitting_count) + ' 台 · ' + maskSummary)));
   var icoTone = !d.sampled_ok || d.is_unavailable
     ? 'gray'
     : (d.is_bypass || s.bypass_or_missing_count > 0 || (d.netd_low16_known && !d.netd_low16_protected) ? 'orange' : 'blue');
@@ -2515,29 +2518,21 @@ function dpvRenderCardHtml(data, isBusy) {
   var guardModeEff = off.mode || (typeof S === 'object' && S && S.cfg && S.cfg.clsact_bpf_mode) || 'auto';
   var autoNoPolicyIdle = kpiReady && d.hotspot_active && guardModeEff === 'auto' && sum.controlled_devices === 0 && !setHasActiveControlPolicy() && !d.is_bypass;
 
-  var hwnatLow = String(off.hwnat || '').toLowerCase();
-  var hwnatSkipped = hwnatLow === 'skipped_qcom' || hwnatLow === 'skipped_not_mtk' || hwnatLow === 'n/a';
-  var offloadHealthy = kpiReady && !d.is_bypass && (hsStandby || autoNoPolicyIdle || off.tether_offload_disabled || off.slowpath_active || hwnatSkipped) &&
-    off.hwnat !== 'detected_no_knob' && off.hwnat !== 'failed';
-  var hwnatLabel = !kpiReady
-    ? '系统加速接管状态：' + (d.is_unavailable ? '不可读' : '待检验')
-    : hsStandby
-      ? '热点未开启 · 后台待机'
-      : (d.is_bypass
-          ? '系统硬件加速正在绕过限速'
-          : autoNoPolicyIdle
-            ? '自动按需待命（无策略满速直通）'
-            : (off.hwnat === 'none' || off.hwnat === 'disabled' || off.hwnat === 'suppressed'
-                ? '系统硬件加速已受控（不绕过限速）'
-                : hwnatSkipped
-                  ? '当前平台无需额外内核卸载干预'
-                  : '硬件加速状态：' + off.hwnat));
+  var degraded = off.clsact === 'degraded' || off.clsact === 'failed' || off.hwnat === 'failed' || off.hwnat === 'detected_no_knob';
+  var offloadHealthy = kpiReady && !d.is_bypass && !degraded && offloadGuardTakenOver(off);
+  var hwnatLabel = !kpiReady ? '硬件加速 · ' + (d.is_unavailable ? '不可读' : '待检验') :
+    hsStandby ? '热点未开启 · 待机' :
+    d.is_bypass ? '检测到硬件加速旁路风险' :
+    degraded ? '硬件加速控制受限，请核验' :
+    offloadHealthy ? '已报告慢路径或硬件开关介入' :
+    autoNoPolicyIdle ? '无活跃策略 · 自动待命' :
+    off.tether_offload_disabled ? '系统开关已设置，实际状态未确认' : '硬件加速状态未确认';
 
   var fwmarkBadgeCls = !kpiReady || !low16Known ? '' : (low16Protected ? 'dpv-chip-ok' : (hsStandby ? '' : 'dpv-chip-warn'));
   var fwmarkBadgeText = !kpiReady || !low16Known
     ? '系统网络标记隔离（' + (d.is_unavailable ? '不可读' : (hsStandby ? '热点待机' : '待检验')) + '）'
     : (low16Protected
-        ? '与系统路由互不冲突 (' + dpvEsc(d.fwmark_mask) + ')'
+        ? '保留系统路由标记位 (' + dpvEsc(d.fwmark_mask) + ')'
         : '存在标记冲突 (' + dpvEsc(markLayout || '未保护') + ')');
 
   var hasAnomaly = kpiReady && !hsStandby && (d.is_bypass || sum.bypass_or_missing_count > 0);
@@ -2545,37 +2540,21 @@ function dpvRenderCardHtml(data, isBusy) {
   var runLabel = isBusy && !DPV_STATE.resyncing && !DPV_STATE.guardSwitching ? '正在检验限速通道…' : '立即重新检验';
   var repairLabel = isBusy && DPV_STATE.resyncing ? '正在修复限速规则…' : '一键修复限速';
 
-  var clsactCls = !kpiReady || hsStandby ? 'is-muted' : (bpf.clsact_attached || autoNoPolicyIdle ? 'is-ok' : 'is-warn');
-  var clsactTxt = !kpiReady
-    ? (d.is_unavailable ? '不可读' : '待采样')
-    : hsStandby
-      ? '热点未开启 · 待机省电'
-      : bpf.clsact_attached
-        ? '正常 · ' + dpvInt(bpf.mac_mark_entries) + ' 项'
-        : (autoNoPolicyIdle ? '自动按需待命' : '未挂载');
-
-  var ifbCls = !kpiReady || hsStandby ? 'is-muted' : (bpf.ifb_redirect_prio2 || autoNoPolicyIdle ? 'is-ok' : 'is-warn');
-  var ifbTxt = !kpiReady
-    ? (d.is_unavailable ? '不可读' : '待采样')
-    : hsStandby
-      ? '热点未开启 · 待机省电'
-      : bpf.ifb_redirect_prio2
-        ? '就绪 · ' + dpvInt(bpf.ip_mark_entries) + ' 项'
-        : (autoNoPolicyIdle ? '自动按需待命' : dpvInt(bpf.ip_mark_entries) + ' 项');
-
-  var tlCls = !kpiReady || hsStandby ? 'is-muted' : (bpf.tether_limit_zeroed || autoNoPolicyIdle ? 'is-ok' : 'is-warn');
-  var tlTxt = !kpiReady
-    ? (d.is_unavailable ? '不可读' : '待采样')
-    : hsStandby
-      ? '热点未开启 · 待机无需压制'
-      : bpf.tether_limit_zeroed
-        ? '已压制防绕过'
-        : (autoNoPolicyIdle ? '自动按需待命' : '未清零（存在截流风险）');
+  var mapsKnown = bpf.bpf_map_readable === true;
+  var mapNote = !kpiReady ? (d.is_unavailable ? '不可读' : '待采样') :
+    hsStandby ? '热点未开启' : !mapsKnown ? (bpf.bpf_map_readable === false ? '映射不可读' : '映射状态未确认') : '';
+  var clsactCls = mapNote ? 'is-muted' : (bpf.clsact_attached ? 'is-ok' : 'is-warn');
+  var clsactTxt = mapNote || (bpf.clsact_attached ? '已挂载 · ' + dpvInt(bpf.mac_mark_entries) + ' 项' : autoNoPolicyIdle ? '按需待命' : '未挂载');
+  var ifbCls = mapNote ? 'is-muted' : (bpf.ifb_redirect_prio2 ? 'is-ok' : 'is-warn');
+  var ifbTxt = mapNote || (bpf.ifb_redirect_prio2 ? '就绪 · ' : '待核验 · ') + dpvInt(bpf.ip_mark_entries) + ' 项';
+  var tlCls = mapNote || !bpf.tether_bpf_detected ? 'is-muted' : bpf.tether_limit_zeroed ? 'is-ok' : 'is-warn';
+  var tlTxt = mapNote || (!bpf.tether_bpf_detected ? '未检测到 tether BPF' :
+    bpf.tether_limit_zeroed ? '已观察到清零' : autoNoPolicyIdle ? '按需待命' : '未清零，请核验');
 
   return (
-    '<div class="dpv-inline-wrap" id="dpv-settings-card" aria-label="限速真实生效检验">' +
+    '<div class="dpv-inline-wrap" id="dpv-settings-card" aria-label="限速队列核验">' +
     '  <div class="dpv-plain-intro">' +
-    '    部分手机开启自带热点硬件加速后，网页里显示的限速可能会被系统底层直接绕过（俗称“假限速”）。这里通过核对每台限速设备的真实过包流量，帮您确认限速 100% 生效。' +
+    '核对限速队列与过包计数。硬件加速可能影响观测，请结合客户端测速确认上下行效果。' +
     (sampled ? ' <span class="note">（热点接口 ' + dpvEsc(d.iface && d.iface !== '—' ? d.iface : '未绑定接口') + ' · 检验时间 ' + dpvEsc(d.checked_at_str) + '）</span>' : '') +
     '  </div>' +
     '  <div class="dpv-kpi-grid">' +
@@ -2585,7 +2564,7 @@ function dpvRenderCardHtml(data, isBusy) {
     '    </div>' +
     '    <div class="dpv-kpi-cell ' + (kpiReady ? 'is-hit' : '') + '">' +
     '      <span class="dpv-kpi-num">' + (kpiReady ? dpvInt(sum.hitting_count) : '—') + '</span>' +
-    '      <span class="dpv-kpi-label">正在生效</span>' +
+    '      <span class="dpv-kpi-label">队列命中</span>' +
     '    </div>' +
     '    <div class="dpv-kpi-cell ' + (kpiReady ? 'is-idle' : '') + '">' +
     '      <span class="dpv-kpi-num">' + (kpiReady ? dpvInt(sum.idle_count) : '—') + '</span>' +
@@ -2675,19 +2654,19 @@ function dpvRenderDeviceItemHtml(dev, iface) {
     for (var i = 0; i < dev.app_classes.length; i++) {
       var sub = dev.app_classes[i];
       var dotCls = sub.verdict === 'missing_class' ? 'is-err' : (sub.verdict === 'hit' ? 'is-hit' : 'is-idle');
-      var obsTxt = dpvObsRate(sub.observed_kbps);
+      var obsTxt = sub.observed_kbps_ready ? '采样 ' + dpvObsRate(sub.observed_kbps) : sub.class_present === false ? '队列缺失' : '采样未就绪';
       rows +=
         '<div class="dpv-subapp-row">' +
         '  <div class="dpv-subapp-main">' +
         '    <span class="dpv-subapp-dot ' + dotCls + '"></span>' +
         '    <span class="dpv-subapp-name">' + dpvEsc(sub.app_label) + '</span>' +
         '    <span class="dpv-mono-tag">' + dpvEsc(sub.class_id) + ' ← ' + dpvEsc(sub.parent_class_id) + '</span>' +
-        (obsTxt ? '<span class="dpv-tier-tag">实测 ' + dpvEsc(obsTxt) + '</span>' : '') +
+        '<span class="dpv-tier-tag">' + dpvEsc(obsTxt) + '</span>' +
         '  </div>' +
         '  <div class="dpv-subapp-metrics">' +
         '    <span>限速 ' + dpvEsc(dpvRateMbps(sub.down_limit_mbps)) + '</span>' +
         '    <span>累计 ' + dpvEsc(dpvBytes(sub.sent_bytes)) + ' <em>(' + dpvEsc(dpvDeltaBytes(sub.delta_bytes)) + ')</em></span>' +
-        '    <span>整形 ' + dpvInt(sub.overlimits) + ' / 丢包 ' + dpvInt(sub.drops) + '</span>' +
+        '    <span>整形 ' + dpvInt(sub.overlimits) + ' / 丢包 ' + dpvInt(sub.drops) + dpvEsc(dpvQueueText(sub.queue), '') + '</span>' +
         '  </div>' +
         '</div>';
     }
@@ -2703,6 +2682,10 @@ function dpvRenderDeviceItemHtml(dev, iface) {
 
   var downObs = dev.down_observed_ready ? dpvObsRate(dev.down_observed_kbps) : '采样未就绪';
   var upObs = dev.up_observed_ready ? dpvObsRate(dev.up_observed_kbps) : '采样未就绪';
+  if (dev.limit_pending_sync) upObs = downObs = '限速待同步';
+  else if (dev.limit_apply_mode === 'down_only') upObs = '仅下行，未设置上行';
+  if (dev.delay_pending_sync) downObs += ' · 弱网待同步';
+  else if (dev.delay_apply_mode === 'egress_only') downObs += ' · 弱网仅下行';
 
   return (
     '<article class="dpv-dev-card">' +
@@ -2834,11 +2817,12 @@ function dpvRenderSheetContentHtml(data, isBusy) {
     : (d.is_unavailable
         ? ('暂不可读：' + dpvEsc(d.unavailable_reason || '未能读取内核队列状态'))
         : (d.is_bypass
-            ? '检测到高通 tether_limit_map / 系统热点硬件加速正在绕过限速队列，请参考下方双路径指引处理'
+            ? '热点硬件加速可能绕过限速队列，请参考下方双路径指引处理'
+            : bpf.bpf_map_readable !== true ? 'BPF 映射不可读或未上报，无法确认分流项数'
             : (!d.netd_low16_known
                 ? ('路由标记状态待上报 · 已登记设备地址 ' + dpvInt(bpf.mac_mark_entries) + ' 项 / IP ' + dpvInt(bpf.ip_mark_entries) + ' 项')
                 : (d.netd_low16_protected
-                    ? '系统网络路由与限速标记互不干扰 · ' + (d.ipv6_quic_controlled ? 'IPv4 / IPv6 双栈限速闭环正常' : '按需启用双栈 QUIC 管控') + ' · 已登记设备地址 ' + dpvInt(bpf.mac_mark_entries) + ' 项 / IP ' + dpvInt(bpf.ip_mark_entries) + ' 项'
+                    ? '已保留路由标记低 16 位 · ' + (d.ipv6_quic_controlled ? '已上报双栈 QUIC 管控' : '按需启用双栈 QUIC 管控') + ' · 已登记设备地址 ' + dpvInt(bpf.mac_mark_entries) + ' 项 / IP ' + dpvInt(bpf.ip_mark_entries) + ' 项'
                     : '检测到限速标记可能与手机系统网络冲突，建议点击下方「一键修复限速」自动恢复'))));
 
   var pipeMaskLine = !sampled || d.is_unavailable || !d.netd_low16_known
@@ -2924,14 +2908,14 @@ function dpvRenderSelfCheckSummaryHtml(data) {
         ? '与系统路由互不冲突'
         : '存在系统网络标记冲突 (' + dpvEsc(d.mark_layout || '未保护') + ')');
   var titleTxt = !sampled
-    ? '限速真实生效检验：待检验'
+    ? '限速队列核验：待检验'
     : (d.is_unavailable
-        ? '限速真实生效检验：暂不可读'
+        ? '限速队列核验：暂不可读'
         : !d.hotspot_active
-          ? '限速真实生效检验：热点待机省电中'
+          ? '限速队列核验：热点待机省电中'
           : (d.is_bypass
-              ? '限速真实生效检验：检测到系统加速绕过截流'
-              : ('限速真实生效检验：' + dpvInt(sum.hitting_count) + ' / ' + dpvInt(sum.controlled_devices) + ' 台设备正在生效')));
+              ? '限速队列核验：疑似系统加速绕过限速队列'
+              : ('限速队列核验：' + dpvInt(sum.hitting_count) + ' / ' + dpvInt(sum.controlled_devices) + ' 台设备队列命中')));
   var subTxt = !sampled
     ? '点击右侧「核验明细」查看每台设备的限速过包情况'
     : (d.is_unavailable
@@ -2939,8 +2923,8 @@ function dpvRenderSelfCheckSummaryHtml(data) {
         : !d.hotspot_active
           ? '热点未开启 · 待机无需挂载内核限速队列'
           : (d.is_bypass
-              ? '高通 tether_limit_map / 热点硬件加速截流中 · 点击右侧查看双路径指引与一键兜底'
-              : (maskTxt + ' · ' + (d.bpf_maps.clsact_attached ? '底层分流已就绪' : (gm === 'auto' && sum.controlled_devices === 0 && !setHasActiveControlPolicy() ? '自动按需待命' : '底层分流待挂载')))));
+              ? '热点硬件加速可能绕过限速队列 · 点击右侧查看双路径指引与一键兜底'
+              : (maskTxt + ' · ' + (d.bpf_maps.clsact_attached ? '已检测到 clsact 挂载' : (gm === 'auto' && sum.controlled_devices === 0 && !setHasActiveControlPolicy() ? '自动按需待命' : '底层分流待挂载')))));
   return (
     '<div class="dpv-selfcheck-bar" data-dpv-selfcheck="1">' +
     '  <div class="dpv-selfcheck-left">' +
@@ -2970,21 +2954,11 @@ function dpvRefreshRenderedViews() {
       var dn = dpvNormalize(DPV_STATE.lastData, DPV_STATE.leakEnabled);
       var subEl = scardEl.querySelector('.scard-h small');
       var bdgEl = document.getElementById('dpv-scard-badge');
-      var hasErr2 = !dn.is_unavailable && dn.hotspot_active && (dn.is_bypass || dn.summary.bypass_or_missing_count > 0);
-      if (subEl) {
-        subEl.textContent = dn.is_unavailable
-          ? ('暂不可读 · ' + (dn.unavailable_reason || '未能读取内核队列状态'))
-          : !dn.hotspot_active
-            ? '热点未开启 · 待机省电无需检验（开启热点后自动就绪）'
-            : dn.is_bypass
-              ? '检测到高通 tether_limit_map / 系统硬件加速绕过截流 · 点开一键兜底'
-              : hasErr2
-                ? ('发现 ' + dpvInt(dn.summary.bypass_or_missing_count) + ' 台设备限速可能被绕过 · 点开一键修复')
-                : ('已设限速 ' + dpvInt(dn.summary.controlled_devices) + ' 台 · 正在生效 ' + dpvInt(dn.summary.hitting_count) + ' 台 · 未被硬件加速绕过');
-      }
+      var status = dpvSummaryState(dn);
+      if (subEl) subEl.textContent = status.sub;
       if (bdgEl) {
-        bdgEl.className = 'badge ' + (dn.is_unavailable || !dn.hotspot_active ? 'b-gray' : (hasErr2 ? 'b-warn' : (dn.summary.hitting_count > 0 ? 'b-ok' : 'b-acc')));
-        bdgEl.textContent = dn.is_unavailable ? '暂不可读' : (!dn.hotspot_active ? '热点待机' : (dn.is_bypass ? '硬件截流' : (hasErr2 ? '待修复' : (dn.summary.hitting_count > 0 ? '真实生效' : '待命就绪'))));
+        bdgEl.className = 'badge ' + status.cls;
+        bdgEl.textContent = status.text;
       }
     }
   }
@@ -3029,7 +3003,7 @@ function dpvOpenSheet() {
   if (typeof sheet === 'function' && typeof document !== 'undefined' && document.getElementById('sheet')) {
     sheet(
       '<h3>' + dpvEsc(title) + '</h3>' +
-      '<div class="sub">实时核对每台限速设备的上下行过包流量，确认限速规则真实生效、未被系统加速绕过</div>' +
+      '<div class="sub">查看每台设备上下行队列计数与硬件加速旁路风险</div>' +
       contentHtml +
       '<button type="button" class="btn sec wide press" data-close style="margin-top:12px">关闭</button>',
       { tall: true, kind: 'dpv', onClose: function () { DPV_STATE.sheetOpen = false; } }
@@ -3071,12 +3045,9 @@ function dpvSetOffloadGuardAlways() {
         renderSettings(false);
       }
       if (typeof toast === 'function') {
-        toast(
-          norm.is_bypass
-            ? '已切换为始终兜底模式，若系统硬件快径仍截流请配合关闭系统热点加速开关'
-            : '已切换硬件加速兜底为「始终」模式并重新核验限速状态',
-          norm.is_bypass ? 'warn' : 'ok'
-        );
+        var result = dpvSummaryState(norm);
+        var guard = offloadPresentation();
+        toast('已设置「始终」模式 · ' + result.sub, result.cls === 'b-acc' && !guard.warning && guard.taken ? 'ok' : 'warn');
       }
     }
     return norm;
@@ -3084,6 +3055,7 @@ function dpvSetOffloadGuardAlways() {
     if (mySeq === DPV_STATE.seq) {
       DPV_STATE.loading = false;
       DPV_STATE.guardSwitching = false;
+      DPV_STATE.lastData = dpvReadFailure(err);
       dpvRefreshRenderedViews();
       if (typeof toast === 'function') {
         var msg = typeof errText === 'function' ? errText(err) : String((err && err.message) || err || '切换始终兜底失败');
@@ -3113,20 +3085,24 @@ function dpvTriggerVerify(runAction, resync, isManualToggle) {
       DPV_STATE.resyncing = false;
       dpvRefreshRenderedViews();
       if (runAction && typeof toast === 'function') {
-        if (norm.is_unavailable) {
+        if (!norm.sampled_ok) {
+          toast('限速队列核验暂无样本', 'warn');
+        } else if (norm.is_unavailable) {
           toast('数据面状态暂不可读：' + (norm.unavailable_reason || '请确认热点与内核状态'), 'warn');
         } else if (norm.is_bypass) {
-          toast('检测到高通 tether_limit_map / 系统热点硬件加速绕过截流，请查看双路径指引或切为始终兜底', 'warn');
+          toast('疑似热点硬件加速绕过限速队列，请查看双路径指引或切为始终兜底', 'warn');
         } else if (doResync && norm.restore_issue) {
           toast(
             '修复未完全生效：' + (norm.restore_issue.detail || norm.restore_issue.error || '请查看日志'),
             'warn'
           );
+        } else if (!norm.hotspot_active || norm.summary.unavailable_count > 0 || norm.verdict === 'fail' || norm.verdict === 'warn') {
+          toast(dpvSummaryState(norm).sub, 'warn');
         } else if (doResync) {
           toast(
             norm.summary.bypass_or_missing_count > 0
               ? '已执行重下发修复，仍有 ' + dpvInt(norm.summary.bypass_or_missing_count) + ' 台设备异常，请检查内核状态'
-              : '一键重下发修复完成：' + dpvInt(norm.summary.hitting_count) + '/' + dpvInt(norm.summary.controlled_devices) + ' 台受控设备命中内核队列',
+              : '已提交重下发 · ' + dpvInt(norm.summary.hitting_count) + '/' + dpvInt(norm.summary.controlled_devices) + ' 台受控设备命中内核队列',
             norm.summary.bypass_or_missing_count > 0 ? 'warn' : 'ok'
           );
         } else {
@@ -3151,9 +3127,7 @@ function dpvTriggerVerify(runAction, resync, isManualToggle) {
     if (mySeq === DPV_STATE.seq) {
       DPV_STATE.loading = false;
       DPV_STATE.resyncing = false;
-      if (!DPV_STATE.lastData) {
-        DPV_STATE.lastData = dpvDefaultData(DPV_STATE.leakEnabled);
-      }
+      DPV_STATE.lastData = dpvReadFailure(err);
       dpvRefreshRenderedViews();
       if ((runAction || isManualToggle) && typeof toast === 'function') {
         var msg = typeof errText === 'function' ? errText(err) : String((err && err.message) || err || '请求失败');
@@ -3306,6 +3280,7 @@ function backupWarnings(res) {
     notes.push(t.trim());
   }
   append(res.policy_warning);
+  if (res.status === 'partial') append(res.detail || '部分网络或安全设置未同步');
   if (Array.isArray(res.warnings)) res.warnings.forEach(append);
   if (res.dataplane_reloaded !== true) append('网络规则重载未确认，请核对设备状态');
   return notes.join(' · ');
