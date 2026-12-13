@@ -721,14 +721,21 @@ func main() {
 	wakeSelfCh := make(chan struct{}, 1)
 	wakeCaptureCh := make(chan struct{}, 1)
 	wakeAppMetaCh := make(chan struct{}, 1)
-	wakeStandbyLoops := func() {
-		for _, ch := range []chan struct{}{wakeHistCh, wakeIPMapCh, wakeSelfCh, wakeCaptureCh, wakeAppMetaCh} {
+	wakeCapturePeers := func() {
+		for _, ch := range []chan struct{}{wakeHistCh, wakeIPMapCh, wakeSelfCh, wakeAppMetaCh} {
 			select {
 			case ch <- struct{}{}:
 			default:
 			}
 		}
 		shmTracker.notifyPoke()
+	}
+	wakeStandbyLoops := func() {
+		wakeCapturePeers()
+		select {
+		case wakeCaptureCh <- struct{}{}:
+		default:
+		}
 	}
 	wakeSelfAndAppMeta := func() {
 		for _, ch := range []chan struct{}{wakeSelfCh, wakeAppMetaCh} {
@@ -1117,29 +1124,14 @@ func main() {
 	apkScanner := apkscan.New(apkscan.Options{OutPath: filepath.Join(dataDir, apkDomainsFile), Label: appResolver.Display})
 	go apkscan.RunDaemon(ctx, apkScanner, apkscan.DaemonOptions{RequestFile: filepath.Join(cfg.RunDir, apkScanRequest)})
 
-	// RC2: Decouple true blind/disabled mode (AF_PACKET unavailable or explicit
-	// disable_capture=true) from cold-start standby (hotspot temporarily off at
-	// boot, iface==""). Whenever canCapture(cfg, pr) is true, enter runCapture so
-	// dpid wakes up as soon as the hotspot interface appears.
-	if !canCapture(cfg, pr) {
+	if cfg.DisableCapture {
 		clearCrashFlag(cfg.RunDir)
 		log.Printf("no capture in %s mode; idling for state writes", mode)
 		idleWithFlush(ctx, sw, wakeStandbyLoops)
 	} else {
-		if pr.APIface != "" {
-			armCrashFlag(cfg.RunDir)
-		} else {
-			clearCrashFlag(cfg.RunDir)
-		}
-		if err := runCapture(ctx, cfg, pr, sw, devID, ipNames, leakEngine, shmTracker, wakeCaptureCh, wakeStandbyLoops); err != nil {
-			// Capture open/run failure is capability failure, not daemon crash.
-			reason := "open/run capture failed: " + err.Error()
-			log.Printf("ERROR: %s", reason)
-			sw.SetMode(string(ModeBlind), reason, pr.APIface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
-			_ = sw.Flush()
-			clearCrashFlag(cfg.RunDir)
-			idleWithFlush(ctx, sw, wakeStandbyLoops)
-		}
+		superviseCapture(ctx, cfg, pr, sw, 30*time.Second, probe.CheckAFPacket, func(current probe.Result) error {
+			return runCapture(ctx, cfg, current, sw, devID, ipNames, leakEngine, shmTracker, wakeCaptureCh, wakeCapturePeers)
+		})
 	}
 
 	if !cfg.DisableCapture {
@@ -1436,7 +1428,7 @@ func runCapture(
 		} else if iface != "" && (!isIfaceAliveUp(iface) || (iface == "wlan0" && !isWlan0AllowedAsAP(cfg.RunDir))) {
 			iface = ""
 		}
-		if iface != "" && !isHotspotActiveOrUnknown(cfg.RunDir) && (!isIfaceAliveUp(iface) || iface == "wlan0") {
+		if iface != "" && !isHotspotActiveOrUnknown(cfg.RunDir) {
 			iface = ""
 		}
 		if iface == "wlan0" && !isWlan0AllowedAsAP(cfg.RunDir) {
@@ -1487,7 +1479,7 @@ func runCapture(
 			}
 			return fmt.Errorf("open capture: %w", err)
 		}
-		retry = 0
+		openedAt := time.Now()
 		if !skipNextArmCrash {
 			armCrashFlag(cfg.RunDir)
 		}
@@ -1497,6 +1489,8 @@ func runCapture(
 
 		attemptCtx, attemptCancel := context.WithCancel(ctx)
 		var attemptWG sync.WaitGroup
+		epoch := sw.SetMode(string(ModeOK), "", iface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
+		_ = sw.Flush()
 
 		// Launch rebind-check goroutine for this capture attempt.
 		// It monitors iface/ifindex/subnet changes, zero-packet conditions,
@@ -1510,8 +1504,6 @@ func runCapture(
 		}()
 
 		log.Printf("capture started on %s (snaplen=%d, rcvbuf=%d, attempt=%d)", iface, cfg.Snaplen, cfg.RcvBufBytes, attempt)
-		epoch := sw.SetMode(string(ModeOK), "", iface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
-		_ = sw.Flush()
 		if wakeStandbyLoops != nil {
 			wakeStandbyLoops()
 		}
@@ -1733,14 +1725,21 @@ func runCapture(
 					ev.ClientMAC, ev.ClientIP, ev.RemoteIP, ev.IsUDP, ev.SrcPort, ev.DstPort, ev.Bytes, ev.IsIPv6)
 			}
 		})
+		evicted := attemptCtx.Err() != nil
 		attemptCancel()
 		rebindCancel()
 		rebindWG.Wait()
 		attemptWG.Wait()
 		h.Close()
+		if ctx.Err() != nil {
+			return nil
+		}
+		if time.Since(openedAt) >= 30*time.Second {
+			retry = 0
+		}
 		if err == nil {
-			if ctx.Err() != nil {
-				return nil
+			if !evicted {
+				return errors.New("capture stopped unexpectedly")
 			}
 			iface = ""
 			skipNextArmCrash = true
@@ -2656,24 +2655,30 @@ func rebindCheckLoop(ctx context.Context, h captureRunner, cfg Config, pr probe.
 	ticker := time.NewTicker(tickDur)
 	defer ticker.Stop()
 
-	var (
-		zeroPktStart time.Time
-		lastRxBytes  uint64
-		lastNetsSig  string
-	)
-	lastRxBytes = readIfaceRxBytes(h.Iface())
-	lastNetsSig = netsSignature(ifaceNetsFn(h.Iface()))
+	progress := captureProgress{rx: readIfaceRxBytes(h.Iface())}
+	lastNetsSig := netsSignature(ifaceNetsFn(h.Iface()))
+	evict := func(reason string) bool {
+		if len(onEvict) == 0 || onEvict[0] == nil {
+			return false
+		}
+		log.Printf("REBIND-EVICT: stopping capture on %s (%s)", h.Iface(), reason)
+		sw.SetMode(string(ModeBlind), reason, h.Iface(), pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
+		onEvict[0]()
+		_ = sw.Flush()
+		return true
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if !isHotspotActiveOrUnknown(cfg.RunDir) && evict("hotspot inactive") {
+				return
+			}
 			currentIface := resolveCurrentIface(cfg)
 			if currentIface == "" {
-				if h.Iface() == "wlan0" && !isWlan0AllowedAsAP(cfg.RunDir) && len(onEvict) > 0 && onEvict[0] != nil {
-					log.Printf("REBIND-EVICT: stopping capture on %s (hotspot off or STA default route active)", h.Iface())
-					onEvict[0]()
+				if (!isIfaceAliveUp(h.Iface()) || h.Iface() == "wlan0" && !isWlan0AllowedAsAP(cfg.RunDir)) && evict("hotspot interface unavailable") {
 					return
 				}
 				continue
@@ -2683,7 +2688,10 @@ func rebindCheckLoop(ctx context.Context, h captureRunner, cfg Config, pr probe.
 			handleIfindex := h.CurrentIfindex()
 
 			ifc, err := ifaceByNameFn(currentIface)
-			if err != nil || ifc == nil {
+			if err != nil || ifc == nil || ifc.Flags&net.FlagUp == 0 {
+				if (handleIface == currentIface || !isIfaceAliveUp(handleIface)) && evict("hotspot interface down") {
+					return
+				}
 				continue
 			}
 
@@ -2703,24 +2711,20 @@ func rebindCheckLoop(ctx context.Context, h captureRunner, cfg Config, pr probe.
 			if !needRebind {
 				s := h.Stats()
 				rxBytes := readIfaceRxBytes(currentIface)
-				if s.Packets == 0 {
-					if zeroPktStart.IsZero() {
-						zeroPktStart = time.Now()
-					} else if time.Since(zeroPktStart) >= 3*time.Minute && rxBytes > lastRxBytes {
-						needRebind = true
-						reason = fmt.Sprintf("zero DPI packets for 3m but %s rx_bytes growing (%d -> %d)",
-							currentIface, lastRxBytes, rxBytes)
-					}
-				} else {
-					zeroPktStart = time.Time{}
+				act := actReader.Get()
+				if progress.stalled(time.Now(), s.Packets, rxBytes, !act.OK || act.Clients > 0) {
+					needRebind = true
+					reason = fmt.Sprintf("DPI packet counter stuck at %d for 3m while %s rx_bytes grew", s.Packets, currentIface)
 				}
-				lastRxBytes = rxBytes
 			}
 
 			if needRebind {
 				log.Printf("REBIND: %s", reason)
 				if err := rebindHandleFn(h, currentIface); err != nil {
 					log.Printf("REBIND FAILED: %v", err)
+					if evict("rebind failed: " + err.Error()) {
+						return
+					}
 				} else {
 					nets := refreshHotspotContext(currentIface)
 					lastNetsSig = netsSignature(nets)
@@ -2734,7 +2738,7 @@ func rebindCheckLoop(ctx context.Context, h captureRunner, cfg Config, pr probe.
 					log.Printf("REBIND OK: now on %s (ifindex=%d, rebind_count=%d)",
 						currentIface, ifc.Index, cnt)
 				}
-				zeroPktStart = time.Time{}
+				progress = captureProgress{}
 				continue
 			}
 
