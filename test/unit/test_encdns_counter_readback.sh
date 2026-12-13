@@ -4,6 +4,8 @@ enc_count_seed() {
     test_start "$1"
     mock_setup
     export HNC_DIR="$HNC_TEST_DIR"
+    # 依赖缺失时不得执行任何命令。预建审计日志，避免把 grep 读取错误当成没有写操作。
+    : > "$HNC_DIR/counters.log" || return 1
     count4="$HNC_DIR/count4"
     count6="$HNC_DIR/count6"
     cat > "$HNC_DIR/counter.sh" <<'MOCK'
@@ -66,7 +68,10 @@ for error in denied timeout empty unavailable missing_family missing_leaf invali
     esac
     enc_count_call
     if [ "$count_rc" = 14 ] && printf '%s' "$count_out" | grep -Eq '^ENCDNS_COUNTERS=unavailable reason=[a-z_46]+$' &&
-        ! grep -Eq -- '(^| )-[AIFXD] ' "$HNC_DIR/counters.log"; then test_pass
+        awk -v dep="$error" '
+            $0 != "-v -t filter -S" && $0 !~ /^-t filter -nvxL HNC_ENCDNS_(DOT|STRICT)$/ {bad=1}
+            END {exit (bad || (dep=="dependency" ? NR!=0 : NR==0))}
+        ' "$HNC_DIR/counters.log"; then test_pass
     else test_fail "rc=$count_rc out=$count_out"; fi
     mock_teardown
 done
