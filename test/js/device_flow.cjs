@@ -12,7 +12,8 @@ async function check(page, preview) {
   const base = 'http://hnc.invalid';
   const issues = [], posts = [];
   const ok = { ok: true, status: 'applied', steps: { down: 'applied', up: 'applied' } };
-  let answer = () => ok, devicesReply;
+  let answer = () => ok, devicesReply, flowReply;
+  const cuts = [];
   page.setDefaultTimeout(8000);
   page.on('pageerror', e => issues.push(String(e)));
   await page.route('**/*', async route => {
@@ -21,6 +22,20 @@ async function check(page, preview) {
     if (req.url() === base + '/api/devices' && devicesReply) {
       assert.equal(req.method(), 'GET');
       return route.fulfill({ json: devicesReply });
+    }
+    if (req.url().startsWith(base + '/api/v6/scalpel/flows?') && flowReply) {
+      assert.equal(req.method(), 'GET');
+      const query = new URL(req.url()).searchParams;
+      assert.equal(query.get('scope'), 'hotspot');
+      assert.equal(query.get('mac'), observed.mac);
+      assert.equal(query.get('ip'), observed.ip);
+      return route.fulfill({ json: flowReply });
+    }
+    if (req.url() === base + '/api/v6/scalpel/cut') {
+      assert.equal(req.method(), 'POST');
+      assert.equal(req.headers()['x-hnc-csrf'], '1');
+      cuts.push(req.postDataJSON());
+      return route.fulfill({ json: { ok: false, error: '未清理' } });
     }
     if (req.url() !== base + '/api/action') return route.abort();
     const body = req.postDataJSON();
@@ -407,6 +422,42 @@ async function check(page, preview) {
   assert.equal(await field('up').inputValue(), '0.5');
   assert.deepEqual(issues, []);
   console.log('PASS 设备或规则不可读保留上次完整值，恢复时仅更新未修改的表单');
+
+  const sample = { scope: 'hotspot', mac: observed.mac, src_ip: observed.ip, sport: 49152,
+    dst_ip: '198.51.100.1', dport: 443, proto: 'tcp' };
+  flowReply = { ok: true, readable: false, flows: [] };
+  await page.evaluate(() => {
+    const previous = req;
+    window.req = function (method, url, data, options) {
+      if (url.startsWith(V6_API.scalpelFlows + '?') || url === V6_API.scalpelCut) return fetchReq(method, url, data, options);
+      return previous(...arguments);
+    };
+    const d = S.devices[0];
+    S.conn[d.mac] = { at: Date.now(), ip: d.ip, sim: !!d.sim, r: { readable: true, mac: d.mac,
+      conns: [{ name: '只读样本', dst: '198.51.100.1', dport: 443, bps: 1000 }] } };
+    openScalpelDrawer(d.mac, d.ip, d.name, 'hotspot');
+    v6StopScalpelTimer();
+  });
+  const list = page.locator('#v6-scalpel-list');
+  await page.waitForFunction(() => !V6.scalpel.loading);
+  assert.match(await list.innerText(), /仅供参考/);
+  assert.match(await page.locator('#v6-sc-cnt-pill').innerText(), /读取失败/);
+  assert.equal(await list.locator('button').count(), 0);
+  flowReply = { ok: true, readable: true, scope: 'hotspot', flows: [
+    sample, { ...sample, sport: 49153, proto: '' }, { ...sample, sport: 49154 }
+  ] };
+  await page.evaluate(() => v6FetchScalpelFlows());
+  assert.match(await list.innerText(), /只读/);
+  const actions = list.locator('[data-v6-act="scalpel-cut-once"]');
+  assert.equal(await actions.count(), 2);
+  await page.locator('[data-v6-act="scalpel-pause"]').click();
+  await actions.nth(1).click();
+  await page.waitForFunction(() => testToasts.some(t => t[0] === '未清理' && t[1] === 'err'));
+  assert.deepEqual(cuts, [{ ...sample, sport: 49154, mode: 'cut_once' }]);
+  assert.equal(await actions.count(), 2);
+  await page.locator('[data-v6-act="scalpel-close"]').click();
+  assert.deepEqual(issues, []);
+  console.log('PASS 实时连接失效后缓存只读，恢复后仅提交所选完整记录，失败不隐藏原记录');
 
 }
 

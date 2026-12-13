@@ -829,6 +829,125 @@ cases['connection-reading'] = async function () {
   assert(!S.conn.m.err && Object.keys(h.connReads).length === 0, '旧请求不能覆盖写后状态，完成后应回收并发记录');
 };
 
+cases['connection-target'] = async function () {
+  const mac = '02:00:00:00:00:41';
+  const base = { origin: 'hotspot', mac, src_ip: '192.0.2.41', sport: 59111, dst_ip: '198.51.100.25', dport: 443, proto: 'tcp' };
+  const S = { devices: [{ mac, ip: base.src_ip, online: true, name: 'A' }] };
+  const candidates = [base, { ...base, sport: 59112 }, { ...base, sport: 59113, dport: 8080 }];
+  let reads = 0, reply = { ok: true, conntrack_deleted: true };
+  const messages = [], writes = [], sheets = [];
+  const api = { get: async () => { reads++; return { flows: candidates }; }, post: async (_, params) => { writes.push(params); return reply; } };
+  const h = loadSafe(js('vector_v6'), ['v6CutLeakEventConn', 'v6CutFlow', 'v6BuildScalpelCutPayload',
+    'v6ValidIp', 'v6ValidMac', 'v6FmtHostPort', 'v6FlowAddress', 'v6FlowNumber', 'v6UniqueFlowById', 'v6FlowDevice',
+    'v6NormLeakEvent', 'v6NormScalpelFlowList', 'v6CleanHostRealPkg', 'v6HostEventAppLabel'], {
+    api, S, V6_API: {}, URL, V6: { scalpel: {}, host: { appSheet: {} }, lg: { hit_ledger: {}, blocked_set: {} } },
+    devBy: m => S.devices.find(d => d.mac === m), v6RefreshScalpelDrawerList: () => {},
+    v6NormInfraGuard: () => ({}), leakTypeBadgeCode: x => x, leakTypeZh: x => x, extractHttpMetaFromSnippet: () => ({}),
+    leakHitKey: () => 'test', fmtClockTs: () => '--',
+    num: (x, def) => isFinite(Number(x)) ? Number(x) : def, clamp: (x, a, b) => Math.min(b, Math.max(x, a)),
+    sheet: body => sheets.push(body), escapeHtml: text => String(text).replace(/</g, '&lt;'),
+    errText: e => e.message, toast: (text, type) => messages.push([text, type]), busyWhile: (_, promise) => promise
+  });
+  await h.v6CutLeakEventConn({ ...base, sport: 0, dst_host: '<test>' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert(!writes.length && !reads && sheets.length === 1 && !sheets[0].includes('<test>'),
+    '历史事件缺少源端口应只读，不能批量操作同地址其他连接，实际写入 ' + writes.length);
+  const bad = [{ dport: undefined }, { src_ip: '' }, { dst_ip: '' }, { proto: '' }, { mac: '' }, { proto: 'icmp' },
+    { dport: 0 }, { dport: 65536 }, { dport: 1.1 }, { sport: null }, { sport: '1.2' }, { sport: -1 }, { sport: true },
+    { src_ip: '192.0.2.51' }, { dst_ip: '198.51.100.025' }, { origin: 'other' }, { mac: '02:00:00:00:00:00' }];
+  for (const invalid of bad) {
+    const raw = { ...base, ...invalid };
+    const ev = h.v6NormLeakEvent(raw);
+    await h.v6CutLeakEventConn(ev);
+    const row = h.v6NormScalpelFlowList([{ ...raw, scope: raw.origin }])[0];
+    assert(!h.v6BuildScalpelCutPayload(row, 'cut_once'), '无效列表记录应为只读 ' + JSON.stringify(invalid));
+    if (!raw.mac) assert(!row.mac && !ev.mac, '缺少设备标识不能从地址推导操作目标');
+    if (!raw.src_ip) assert(!ev.src_ip, '历史事件不能补入设备当前地址');
+    if (invalid.mac && invalid.mac !== mac) assert(row.devName !== 'A' && ev.devName !== 'A', 'MAC 冲突不可借用其他设备名称');
+  }
+  assert(!writes.length && !reads && sheets.length === 1 + bad.length, '不完整记录仅打开说明，不读写连接');
+  const duplicate = h.v6NormScalpelFlowList(candidates.map(f => ({ ...f, flow_key: 'same' })));
+  assert(!h.v6UniqueFlowById(duplicate, 'same') && duplicate.every(r => !h.v6BuildScalpelCutPayload(r, 'cut_once')), '重复标识不得自动选择首项');
+  assert(!h.v6UniqueFlowById(duplicate, 'absent'), '过期记录不得重定向到相邻记录');
+  const event = h.v6NormLeakEvent(base);
+  await h.v6CutLeakEventConn(event);
+  assert(writes.length === 1 && writes[0].sport === base.sport && writes[0].mac === mac && writes[0].dport === base.dport && writes[0].mode === 'cut_once', '准确事件仅操作原始连接');
+  const host = { ...base, origin: 'host', mac: '', uid: 12345, proto: 'quic', src_ip: '[2001:db8::1]', dst_ip: '2001:db8::7' };
+  const payload = h.v6BuildScalpelCutPayload(host, 'cut_once');
+  assert(payload.uid === host.uid && payload.proto === 'udp' && payload.src_ip === '2001:db8::1', '精确本机 IPv6 记录应保留归属与两端参数');
+  for (const invalid of [{ uid: null }, { uid: -1 }, { uid: 100.4 }, { uid: 0, leak_type: 'test' }, { dst_ip: '1:::7' }, { dst_ip: base.dst_ip }]) {
+    assert(!h.v6BuildScalpelCutPayload({ ...host, ...invalid }, 'cut_once'), '排除无效 UID、IPv6 或混用地址族');
+  }
+  const drawer = h.V6.scalpel;
+  Object.assign(drawer, { open: true, paused: true, drawerFlows: [event] });
+  for (reply of [{ ok: false }, {}, { ok: true, mode: 'other' }]) {
+    await h.v6CutFlow(event, false);
+    assert(messages.at(-1)[1] === 'err' && drawer.drawerFlows.length === 1, '未确认成功不可修改已暂停列表');
+  }
+  reply = { ok: true, conntrack_deleted: false };
+  await h.v6CutFlow(event, true);
+  assert(messages.at(-1)[1] === 'warn' && !event.frozen, '缺少回执不可推算冻结时间');
+  reply = { ok: true, conntrack_deleted: true, frozen_until: Math.floor(Date.now() / 1000) + 420, sim: true };
+  await h.v6CutFlow(event, true);
+  assert(messages.at(-1)[0].includes('模拟') && event.frozen_until === reply.frozen_until, '模拟操作应使用回执的真实截止时间');
+  await h.v6CutFlow(event, false);
+  assert(!drawer.drawerFlows.length, '确认清理后移除准确记录');
+};
+
+cases['connection-visibility'] = async function () {
+  const mac = '02:00:00:00:00:41', ip = '192.0.2.41';
+  const raw = { scope: 'hotspot', mac, src_ip: ip, sport: 59111, dst_ip: '198.51.100.25', dport: 443, proto: 'tcp' };
+  const S = { devices: [{ mac, ip, online: true }], conn: { [mac]: {
+    ip, at: Date.now(), sim: false, r: { mac, readable: true, conns: [{ name: '<test>', dst: raw.dst_ip, bps: 1000 }] }
+  } } };
+  const sc = { open: true, scopeMac: mac, scopeIp: ip, scopeDomain: 'hotspot', drawerFlows: [{ id: 'previous' }] };
+  const app = { open: true, uid: 110011, flows: [] };
+  let response = { readable: false, flows: [] };
+  const h = loadSafe(js('vector_v6'), ['v6FetchScalpelFlows', 'v6FetchHostAppFlows', 'v6ScalpelListHtml', 'v6FlowAddress',
+    'v6CachedFlowNote', 'v6ValidateFlowReply', 'v6ApplyScalpelData', 'v6NormScalpelFlowList', 'v6FlowDevice',
+    'v6HostAppFlowsInnerHtml', 'v6CleanHostRealPkg', 'v6HostEventAppLabel', 'v6BuildScalpelCutPayload',
+    'v6ValidIp', 'v6ValidMac', 'v6FmtHostPort', 'v6FlowNumber', 'v6FilteredScalpelDrawerFlows'], {
+    S, V6_API: {}, V6: { scalpel: sc, host: { appSheet: app } }, document: { hidden: false, getElementById: () => null },
+    devBy: m => S.devices.find(d => d.mac === m), num: (x, def) => isFinite(Number(x)) ? Number(x) : def, URL,
+    api: { get: async () => response }, errText: e => e.message, escapeHtml: text => String(text).replace(/</g, '&lt;'),
+    v6RefreshScalpelDrawerList: () => {}, v6Svg: () => '', v6IsHotspotActive: () => true, bps: n => ({ v: n, u: 'B/s' })
+  });
+  const cached = S.conn[mac];
+  for (response of [{ readable: false, flows: [] }, {}, { ok: false, flows: [] }, { flows: [{ ...raw, mac: '02:00:00:00:00:42' }] },
+    { scope: 'host', flows: [] }, { flows: [null] }]) {
+    await h.v6FetchScalpelFlows();
+    const body = h.v6ScalpelListHtml();
+    assert(body.includes('仅供参考') && body.includes('&lt;test>') && !body.includes('<test>') && !body.includes('scalpel-cut') &&
+      !body.includes('没有活跃连接') && !body.includes('↓') && !sc.drawerFlows.length, '失效时仅允许只读摘要，不能推测方向或清空为正常');
+  }
+  for (const invalid of [{ ip: '192.0.2.9' }, { sim: true }, { at: Date.now() - 16000 }, { r: { ...cached.r, readable: false } },
+    { r: { ...cached.r, mac: '02:00:00:00:00:42' } }]) {
+    S.conn[mac] = { ...cached, ...invalid };
+    assert(!h.v6CachedFlowNote(), '过期或错配缓存不可再展示');
+  }
+  response = { readable: true, scope: 'hotspot', flows: [] };
+  await h.v6FetchScalpelFlows();
+  assert(h.v6ScalpelListHtml().includes('没有活跃连接'), '真实空列表应可见');
+  response.flows = [{ ...raw, proto: undefined }];
+  await h.v6FetchScalpelFlows();
+  const noProto = h.v6ScalpelListHtml();
+  assert(noProto.includes('只读') && noProto.includes('协议未知') && !noProto.includes('scalpel-cut') && noProto.includes('↓ —') &&
+    !sc.drawerFlows[0].state, '不可补成 TCP、已建立和零流量');
+  response.flows = [{ ...raw, up_bps: 0 }];
+  await h.v6FetchScalpelFlows();
+  assert(h.v6ScalpelListHtml().includes('scalpel-cut') && h.v6ScalpelListHtml().includes('↑ 0 B/s'), '确认目标和实际采样零流量应正常展示');
+  const host = { ...raw, scope: 'host', mac: '', uid: 110011 };
+  for (const uid of [110011, 120011]) {
+    response = { scope: 'host', flows: [{ ...host, uid }] };
+    await h.v6FetchHostAppFlows();
+    assert(h.v6HostAppFlowsInnerHtml().includes('host-sheet-cut'), '主应用与配对 SDK 沙盒应该可区分');
+  }
+  for (response of [{ readable: false, flows: [] }, {}, { flows: [{ ...host, uid: 10011 }] }, { flows: [raw] }]) {
+    await h.v6FetchHostAppFlows();
+    assert(!app.flows.length && app.err && !h.v6HostAppFlowsInnerHtml().includes('没有活跃'), '错误用户空间或数据缺失不可展示前一应用记录');
+  }
+};
+
 async function main() {
   const names = Object.keys(cases);
   if (which === '--list') { console.log(names.join(' ')); return; }
