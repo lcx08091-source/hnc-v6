@@ -71,7 +71,7 @@ func TestLimitIsolatedKernel(t *testing.T) {
 		oldQueue := show("qdisc show dev wlan2")
 		oldRates := show("class show dev wlan2")
 		if err := nlEnsureHTBRootWithDir(dir, idx, rtnlDefMinor, 1250000); err == nil ||
-			show("qdisc show dev wlan2") != oldQueue || show("class show dev wlan2") != oldRates {
+			show("qdisc show dev wlan2") != oldQueue || guestStaticClasses(show("class show dev wlan2")) != guestStaticClasses(oldRates) {
 			t.Fatal("default class with external leaf was changed")
 		}
 		show("qdisc del dev wlan2 parent 1:9999 handle 77aa:")
@@ -194,7 +194,7 @@ func TestLimitIsolatedKernel(t *testing.T) {
 		if n, err := cleanupOwnedHTB(dir, "wlan2", fd, idx, false, nil, nil); err == nil || n != 0 {
 			t.Fatalf("stale cleanup modified OEM leaf n=%d err=%v", n, err)
 		}
-		if show("qdisc show dev wlan2") != beforeLeaf || show("class show dev wlan2") != beforeRate || show("filter show dev wlan2 parent 1:") != beforeFilter {
+		if show("qdisc show dev wlan2") != beforeLeaf || guestStaticClasses(show("class show dev wlan2")) != guestStaticClasses(beforeRate) || show("filter show dev wlan2 parent 1:") != beforeFilter {
 			t.Fatal("foreign leaf or related rules changed")
 		}
 		show("qdisc del dev wlan2 parent 1:5 handle 77ab:")
@@ -656,4 +656,23 @@ func runTun0WorkflowGuest(t *testing.T, scripts string, snapshot func() (V6Multi
 		t.Fatal(e)
 	}
 	check("VPN exit")
+}
+
+// fq_codel 会为途经该队列的流临时生成只含哈希桶号的统计行（含内核自发的邻居发现）。
+// 只排除这些流计数行，保留所有 HTB 速率、父子、叶引用和异常输出；完整 qdisc 另行比较。
+func guestStaticClasses(rows string) string {
+	var stable []string
+	for _, line := range strings.Split(rows, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 5 && f[0] == "class" && f[1] == "fq_codel" && f[3] == "parent" {
+			major, bucket, ok := strings.Cut(f[2], ":")
+			_, e1 := strconv.ParseUint(major, 16, 16)
+			_, e2 := strconv.ParseUint(bucket, 16, 16)
+			if ok && e1 == nil && e2 == nil && f[4] == major+":" {
+				continue
+			}
+		}
+		stable = append(stable, line)
+	}
+	return strings.Join(stable, "\n")
 }
