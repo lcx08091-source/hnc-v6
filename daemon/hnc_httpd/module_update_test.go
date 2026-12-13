@@ -85,3 +85,109 @@ func TestModuleUpdateRejectsOtherInputs(t *testing.T) {
 		}
 	}
 }
+
+// 使用版本脚本中保留的区间，兼容旧版的补丁、hotfix 和多段候选标签。
+func TestModuleUpdateVersionPairs(t *testing.T) {
+	for _, tc := range []struct {
+		tag         string
+		code        int
+		stable, dev bool
+	}{
+		{"v6.1.1", 6010001, true, true},
+		{"v6.1.1", 6020000, false, false},
+		{"v6.1.1", 6010002, false, false},
+		{"v6.1.1", 6019100, false, false},
+		{"v6.1.0-alpha.1", 6009101, false, true},
+		{"v6.1.0-beta.2", 6009202, false, true},
+		{"v6.1.0-rc.12", 6009312, false, true},
+		{"v6.2.0-rc.1", 6019301, false, true},
+		{"v6.2.0", 6020000, true, true},
+		{"v6.2.0-rc.1", 6009301, false, false},
+		{"v6.2.0-rc.1", 6019101, false, false},
+		{"v6.2.0-rc.1", 6019200, false, false},
+		{"v6.2.0-rc.1", 6019300, false, false},
+		{"v6.2.0-beta.1", 6019301, false, false},
+		{"v6.2.0-alpha.1", 6019201, false, false},
+		{"v6.2.0-alpha.1", 6019200, false, false},
+		{"v6.2.0-rc.2", 6019301, false, false},
+		{"v6.2.0-rc.699", 6019999, false, true},
+		{"v6.2.0-rc.700", 6020000, false, false},
+		{"v6.1.1-hf1", 6010002, true, true},
+		{"v6.2.0-rc.1-hotfix2", 6019303, false, true},
+		{"v5.40.3", 5400300, true, true},
+		{"v5.40.3-hf1", 5400301, true, true},
+		{"v5.40.3", 6020000, false, false},
+		{"v5.3.0-rc30.12.28-hf1", 530147, false, false}, // 历史六位码本来就不在 OTA 支持范围
+		{"v9999999999999999999.1.0", 6010000, false, false},
+		{"v5.101.1", 6010001, false, false},
+		{"v6.1.4294967297", 6010001, false, false},
+	} {
+		m := moduleManifest{Version: tc.tag, Code: tc.code, Changelog: hncUpdateRaw + tc.tag + "/CHANGELOG.md"}
+		m.Zip = m.packageURL("arm64")
+		for channel, want := range map[string]bool{"stable": tc.stable, "dev": tc.dev} {
+			if got := m.valid(channel); got != want {
+				t.Errorf("%s %s (%d) valid=%v, want %v", channel, tc.tag, tc.code, got, want)
+			}
+		}
+	}
+}
+
+// 同一个处理函数读取旧稳定版与新候选清单。网络完全由本地 transport 替代。
+func TestModuleUpdateReadback(t *testing.T) {
+	dir := t.TempDir()
+	err := os.WriteFile(dir+"/module.prop", []byte("version=v6.1.1\nversionCode=6010001\n"), 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &server{hncDir: dir}
+	prior, oldV, oldCode := http.DefaultTransport, version, versionCode
+	defer func() { http.DefaultTransport, version, versionCode = prior, oldV, oldCode }()
+	stable := "{\"version\":\"v6.1.1\",\"versionCode\":6010001,\"zipUrl\":\"" + hncReleases + "download/v6.1.1/HNC-v6_1_1-arm64.zip\",\"changelog\":\"" + hncUpdateRaw + "v6.1.1/CHANGELOG.md\"}"
+	dev := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(stable, "v6.1.1", "v6.2.0-rc.1"), "6010001", "6019301"), "v6_1_1", "v6_2_0-rc_1")
+	for _, tc := range []struct {
+		channel, body string
+		status        int
+		current, tag  string
+		code, remote  int
+	}{
+		{"dev", dev, 200, "v6.1.1", "v6.2.0-rc.1", 6010001, 6019301},
+		{"stable", stable, 200, "v6.2.0-rc.1", "v6.1.1", 6019301, 6010001},
+		{"dev", stable, 200, "v6.2.0-rc.1", "v6.1.1", 6019301, 6010001},
+		{"stable", dev, 502, "", "", 0, 0},
+		{"stable", strings.Replace(stable, "6010001", "6020000", 1), 502, "", "", 0, 0},
+		{"stable", strings.Replace(stable, "6010001", "6010001,\"versionCode\":6010001", 1), 502, "", "", 0, 0},
+		{"dev", strings.Replace(dev, "6019301", "6019301,\"version\\u0043ode\":6019301", 1), 502, "", "", 0, 0},
+	} {
+		version, versionCode = "v6.2.0-rc.1", "6019301"
+		if tc.code == 6010001 {
+			version, versionCode = "dev", "0"
+		}
+		source := hncUpdateRaw + "main/update.json"
+		if tc.channel == "dev" {
+			source = hncUpdateRaw + "dev/update-dev.json"
+		}
+		calls := 0
+		http.DefaultTransport = moduleUpdateTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.Method != "GET" || r.URL.String() != source {
+				t.Fatalf("unexpected request %s %s", r.Method, r.URL)
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+		})
+		rec := httptest.NewRecorder()
+		s.apiModuleUpdate(rec, httptest.NewRequest("GET", "/api/module_update?channel="+tc.channel, nil))
+		if rec.Code != tc.status || calls != 1 {
+			t.Errorf("%s status %d, requests %d, body %s", tc.channel, rec.Code, calls, rec.Body.String())
+			continue
+		}
+		var got struct {
+			Current, Version string
+			CurrentCode      int `json:"current_code"`
+			Code             int `json:"version_code"`
+			Preview          bool
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || got.Current != tc.current || got.CurrentCode != tc.code || got.Version != tc.tag || got.Code != tc.remote || got.Preview != (tc.tag == "v6.2.0-rc.1") {
+			t.Errorf("unexpected response %s (err %v)", rec.Body.String(), err)
+		}
+	}
+}
