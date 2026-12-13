@@ -103,3 +103,125 @@ func TestNativeTCDeleteErrorsPreserveDetails(t *testing.T) {
 		t.Errorf("找不到 tc 本身不能当作过滤器已不存在: %v", missing)
 	}
 }
+
+func TestIngressRequiresVerifiedTargetAndBPFName(t *testing.T) {
+	oldResolve := nlResolveIfaceIndexFn
+	t.Cleanup(func() { nlResolveIfaceIndexFn = oldResolve })
+	nlResolveIfaceIndexFn = func(name string) (int, error) {
+		if name != "ifb0" {
+			t.Fatal(name)
+		}
+		return 25, nil
+	}
+	for _, tc := range []struct {
+		kind       string
+		actionAttr uint16
+		ifidx      uint32
+		eaction    uint32
+		valid      bool
+	}{
+		{"matchall", 2, 25, 1, true}, {"u32", 7, 25, 1, true}, {"matchall", 2, 25, 2, false},
+		{"matchall", 2, 12, 1, false}, {"matchall", 5, 25, 1, false},
+	} {
+		mirred := make([]byte, 28)
+		binary.LittleEndian.PutUint32(mirred[8:], 4)
+		binary.LittleEndian.PutUint32(mirred[20:], tc.eaction)
+		binary.LittleEndian.PutUint32(mirred[24:], tc.ifidx)
+		act := rtnlPutAttrString(nil, 1, "mirred")
+		act = rtnlPutAttr(act, 2|0x8000, rtnlPutAttr(nil, 2, mirred))
+		opts := rtnlPutAttr(nil, tc.actionAttr|0x8000, rtnlPutAttr(nil, 1, act))
+		line := limitSummaryOf(t, tc.kind, 2, opts)
+		if strings.Contains(line, "Redirect to device ifb0") != tc.valid {
+			t.Errorf("条件 %+v，输出 %q", tc, line)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		flags uint32
+		valid bool
+	}{
+		{"hnc_clsact", 1, true}, {"hnc_clsact_eg", 1, false}, {"hnc_clsact_old", 1, false}, {"hnc_clsact", 0, false}, {"ifb0_mirred_police", 1, false},
+	} {
+		opts := rtnlPutAttrString(nil, 7, tc.name)
+		opts = rtnlPutAttrU32(opts, 8, tc.flags)
+		line := limitSummaryOf(t, "bpf", 1, opts)
+		if strings.Contains(line, "hnc_clsact direct-action") != tc.valid || strings.Contains(line, "ifb0") || strings.Contains(line, "police") {
+			t.Errorf("条件 %+v，输出 %q", tc, line)
+		}
+	}
+}
+func limitSummaryOf(t *testing.T, kind string, prio int, opts []byte) string {
+	t.Helper()
+	attrs := rtnlPutAttr(rtnlPutAttrString(nil, rtnlTcaKind, kind), rtnlTcaOptions, opts)
+	msg := rtnlBuildTCMsg(rtnlNewTFilter, rtnlFMulti, 1, 11, 1, 0xfffffff2, uint32(prio)<<16|uint32(rtnlHtons(rtnlEthPAll)), attrs)
+	var lines []string
+	if _, bad := parseIngressFilterSummaryChunkWithSeq(msg, 1, 11, &lines); bad || len(lines) != 1 {
+		t.Fatalf("解析失败: %v", lines)
+	}
+	return lines[0]
+}
+
+func FuzzLimitNetlinkReadback(f *testing.F) {
+	for _, v := range [][]byte{
+		nil, buildTestNLMsgDone(1),
+		buildHTBClassUpsertMsg(1, 11, rtnlHtbRootMaj, rtnlHtbRootCls, 250000, 250000, 65536, 65536, 1000, 0, pschedDefaultTickUsec),
+		rtnlBuildTCMsg(rtnlNewTFilter, rtnlFMulti, 1, 11, 1, 0xfffffff2, 2<<16, rtnlPutAttr(rtnlPutAttrString(nil, rtnlTcaKind, "u32"), rtnlTcaOptions, []byte{1, 2, 3, 4})),
+	} {
+		f.Add(v)
+	}
+	f.Fuzz(func(t *testing.T, b []byte) {
+		if len(b) > 65536 {
+			return
+		}
+		_, _ = parseTCClassDumpChunkWithSeq(b, 0, 11, map[string]HTBClassStat{})
+		_, _ = parseQdiscBriefChunkWithSeq(b, 0, 11, &[]rtnlQdiscBrief{})
+		_, _ = parseIngressFilterSummaryChunkWithSeq(b, 0, 11, &[]string{})
+	})
+}
+
+func parseIngressFilterSummaryChunkWithSeq(b []byte, wantSeq uint32, wantIfIndex int, lines *[]string) (bool, bool) {
+	var filters []tcIngressFilter
+	done, err := parseIngressFilterChunk(b, wantSeq, wantIfIndex, &filters)
+	if err != nil {
+		return false, true
+	}
+	summarizeIngressFilters(filters, lines)
+	return done, false
+}
+
+func TestIngressValidatesRateAndAddress(t *testing.T) {
+	// 由已知的 IPv4 u32 分类消息抽取协议层选择器，另行注入两种 police ABI。
+	msg, err := buildU32IPv4FilterMsg(1, 11, 0x10000, 305, []byte{192, 168, 43, 8}, true, 0x10005)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := readTCFilterAttrs(msg[36:])
+	addr, _ := readTCFilterAttrs(raw[rtnlTcaOptions])
+	sel := addr[rtnlTcaU32Sel]
+	if got := ingressSource(sel, rtnlEthPIP); got != "192.168.43.8" {
+		t.Fatalf("IPv4: %s", got)
+	}
+	if got := ingressSource(sel[:len(sel)-1], rtnlEthPIP); got != "" {
+		t.Fatalf("truncated: %s", got)
+	}
+	for _, legacy := range []bool{true, false} {
+		tbf := make([]byte, 56)
+		binary.LittleEndian.PutUint32(tbf[4:], 2)
+		binary.LittleEndian.PutUint32(tbf[28:], 250000)
+		parms := rtnlPutAttr(nil, 1, tbf)
+		opts := rtnlPutAttr(nil, rtnlTcaU32Sel, sel)
+		want := uint64(250000)
+		if legacy {
+			opts = rtnlPutAttr(opts, 6, parms)
+		} else {
+			want = 500000
+			parms = rtnlPutAttrU64(parms, 8, want)
+			act := rtnlPutAttr(rtnlPutAttrString(nil, 1, "police"), 2, parms)
+			opts = rtnlPutAttr(opts, 7, rtnlPutAttr(nil, 1, act))
+		}
+		f := tcIngressFilter{kind: "u32", protocol: rtnlEthPIP}
+		if !f.parseOptions(opts) || f.source != "192.168.43.8" || !f.police || !f.drop || f.rate != want {
+			t.Errorf("legacy=%t %+v", legacy, f)
+		}
+	}
+}
