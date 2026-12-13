@@ -171,3 +171,151 @@ assert_eq 0 "$app_rc" &&
 assert_contains "$(cat "$HNC_DIR/app-tc.classes")" 'class htb 1:9e05 parent 1:5 ' &&
 test_pass
 mock_teardown
+
+test_start "应用限速：切换中旧 flat 和域名回填均退出，静态 IP 纠正仍可用"
+app_contract_seed
+echo 'HNC1 ready 1797218550000000000' > "$HNC_DIR/run/dpid.lock"
+exec 4< "$HNC_DIR/run/dpid.lock"
+flock -n -x 4 4>&4 || exit 1
+echo '{"rules":[{"kind":"domain","value":"example.org","app_id":"douyin"}]}' > "$HNC_DIR/data/dpi_user_rules.json"
+echo '{"entries":{"203.0.113.10":{"name":"a.example.org","client":"aa:bb:cc:dd:ee:05","exp":2111111111}}}' > "$HNC_DIR/run/dpi_ipname.json"
+app_contract_run
+first=$app_rc
+xt4="$HNC_DIR/app-xt.iptables.mangle"
+installed=$(cat "$xt4")
+# 模拟更新失败：两个旧表仍存在且 mtime 和 exp 都有效。
+echo 'HNC1 reset 1797218550000000001' > "$HNC_DIR/run/dpid.lock"
+app_contract_run
+second=$app_rc
+cleared=$(cat "$xt4")
+retired=$(cat "$HNC_DIR/app-tc.classes")
+echo '{"rules":[{"kind":"domain","value":"example.org","app_id":"douyin"},{"kind":"ip","value":"203.0.113.7","app_id":"douyin","port":0}]}' > "$HNC_DIR/data/dpi_user_rules.json"
+app_contract_run
+corrected=$(cat "$xt4")
+assert_eq 0 "$first" &&
+assert_contains "$installed" 'HNC_AL_C1 -s 203.0.113.5 ' &&
+assert_contains "$installed" 'HNC_AL_C1 -s 203.0.113.10 ' &&
+assert_eq 0 "$second" &&
+assert_not_contains "$cleared" 'HNC_AL_C1 -s ' &&
+assert_not_contains "$retired" 'class htb 1:9001 ' &&
+assert_contains "$retired" 'class htb 1:5 parent 1:1 ' &&
+assert_eq 0 "$app_rc" &&
+assert_contains "$corrected" 'HNC_AL_C1 -s 203.0.113.7 ' &&
+assert_not_contains "$corrected" 'HNC_AL_C1 -s 203.0.113.5 ' &&
+assert_not_contains "$corrected" 'HNC_AL_C1 -s 203.0.113.10 ' &&
+test_pass
+exec 4<&-
+mock_teardown
+
+test_start "应用限速：写入地址期间热点换代，不发布旧分类；下一轮按新会话恢复"
+app_contract_seed
+echo 'HNC1 ready 1797218550000000000' > "$HNC_DIR/run/dpid.lock"
+exec 4< "$HNC_DIR/run/dpid.lock"
+flock -n -x 4 4>&4 || exit 1
+{
+    echo "#!$HNC_TEST_SH"
+    cat <<'MOCK'
+case "$*" in
+    *"-A HNC_AL_C1 -s 203.0.113.5 "*) echo 'HNC1 reset 1797218550000000001' > "$HNC_DIR/run/dpid.lock" ;;
+esac
+MOCK
+    cat "$HNC_REPO_ROOT/test/fixtures/tc_app_xt.sh"
+} > "$MOCK_BIN_DIR/iptables"
+app_contract_run
+if [ "$app_rc" != 0 ] && [ -f "$HNC_DIR/run/app_limit.dirty" ] &&
+    [ "$(cat "$HNC_DIR/run/dpid.lock")" = 'HNC1 reset 1797218550000000001' ] &&
+    ! grep -q '^-A POSTROUTING -j HNC_APP_LIMIT_DOWN' "$HNC_DIR/app-xt.iptables.mangle"; then
+    printf '203.0.113.8\tdouyin\taa:bb:cc:dd:ee:05\n' > "$HNC_DIR/run/ip_app_map.flat"
+    echo 'HNC1 ready 1797218550000000001' > "$HNC_DIR/run/dpid.lock"
+    app_contract_run
+    assert_eq 0 "$app_rc" &&
+    assert_file_not_exists "$HNC_DIR/run/app_limit.dirty" &&
+    assert_contains "$(cat "$HNC_DIR/app-xt.iptables.mangle")" 'HNC_AL_C1 -s 203.0.113.8 ' &&
+    assert_not_contains "$(cat "$HNC_DIR/app-xt.iptables.mangle")" 'HNC_AL_C1 -s 203.0.113.5 ' &&
+    test_pass
+else test_fail "写入期间发生切换仍发布旧地址或遗失重试"; fi
+exec 4<&-
+mock_teardown
+
+test_start "热点会话严格校验 19 位整数、整行、锁和 PID，异常时不使用旧档"
+app_contract_seed
+tc_app_session_cases() {
+    local r="$HNC_DIR/run" f="$HNC_DIR/run/dpid.lock" id
+    . "$HNC_DIR/bin/app_tree_ownership.sh"
+    [ "$(tc_app_hotspot_session "$r")" = - ] || return 1
+    touch "$r/dpid.pid"
+    [ -z "$(tc_app_hotspot_session "$r")" ] || return 1
+    echo 'HNC1 ready 1797218550000000001' > "$f"
+    [ -z "$(tc_app_hotspot_session "$r")" ] || return 1
+    exec 4< "$f"
+    flock -n -x 4 4>&4 || return 1
+    for id in 1000000000000000000 1797218550000000001 9223372036854775807; do
+        echo "HNC1 ready $id" > "$f"
+        [ "$(tc_app_hotspot_session "$r")" = "$id" ] || return 1
+    done
+    for id in 123 0999999999999999999 +797218550000000000 9223372036854775808 9999999999999999999; do
+        echo "HNC1 ready $id" > "$f"
+        [ -z "$(tc_app_hotspot_session "$r")" ] || return 1
+    done
+    for id in '' 'HNC1 ready 1797218550000000001' 'HNC1 ready 1797218550000000001\n\n' 'HNC1 ready 179721855000000000\n\n' 'HNC1 reset 1797218550000000001\n'; do
+        printf '%b' "$id" > "$f"
+        [ -z "$(tc_app_hotspot_session "$r")" ] || return 1
+    done
+    rm -f "$r/dpid.pid"
+    echo 'HNC1 ready 1797218550000000001' > "$f"
+    ln "$f" "$f.alias" && [ -z "$(tc_app_hotspot_session "$r")" ] || return 1
+    rm "$f"
+    ln -s "$f.alias" "$f" && [ -z "$(tc_app_hotspot_session "$r")" ] || return 1
+    rm "$f.alias"
+    [ -z "$(tc_app_hotspot_session "$r")" ] || return 1
+    rm "$f"
+    mkfifo "$f" && [ -z "$(tc_app_hotspot_session "$r")" ]
+}
+if (tc_app_session_cases); then test_pass
+else test_fail "锁记录解析或文件归属不严格"; fi
+mock_teardown
+
+test_start "应用限速：复核旧签名时换代，不保留旧分类入口"
+app_contract_seed
+app_contract_run
+first=$app_rc
+{
+    echo "#!$HNC_TEST_SH"
+    cat <<'MOCK'
+case "$*" in
+    *"-C POSTROUTING -j HNC_APP_LIMIT_DOWN"*) echo 'HNC1 reset 1797218550000000001' > "$HNC_DIR/run/dpid.lock" ;;
+esac
+MOCK
+    cat "$HNC_REPO_ROOT/test/fixtures/tc_app_xt.sh"
+} > "$MOCK_BIN_DIR/iptables"
+app_contract_run
+assert_eq 0 "$first" &&
+assert_ne 0 "$app_rc" &&
+assert_eq 'HNC1 reset 1797218550000000001' "$(cat "$HNC_DIR/run/dpid.lock")" &&
+assert_file_exists "$HNC_DIR/run/app_limit.dirty" &&
+assert_not_contains "$(cat "$HNC_DIR/app-xt.iptables.mangle")" '-A POSTROUTING -j HNC_APP_LIMIT_DOWN' &&
+test_pass
+mock_teardown
+
+test_start "热点会话：无可用 flock 命令时，按真实持锁进程和描述符识别"
+if flock --help 2>&1 | grep -q -- '--no-fork'; then
+    fr="$HNC_TEST_DIR/run"
+    echo 'HNC1 ready 1797218550000000001' > "$fr/dpid.lock"
+    {
+        echo "#!$HNC_TEST_SH"
+        cat <<'MOCK'
+. "$1/bin/app_tree_ownership.sh"
+echo $$ > "$2/dpid.pid"
+flock() { return 1; }
+tc_app_hotspot_session "$2"
+MOCK
+    } > "$fr/hnc_dpid"
+    chmod 700 "$fr/hnc_dpid"
+    # util-linux 不派生子进程，令夹具的 PID、comm 和独占者与真实发布者一样可核验。
+    exclusive=$(flock -n -x -F "$fr/dpid.lock" "$fr/hnc_dpid" "$HNC_TEST_DIR" "$fr")
+    shared=$(flock -n -s -F "$fr/dpid.lock" "$fr/hnc_dpid" "$HNC_TEST_DIR" "$fr")
+    assert_eq 1797218550000000001 "$exclusive" &&
+    assert_eq '' "$shared" && test_pass
+else
+    test_skip "本环境没有用于创建同 PID 持锁夹具的 flock --no-fork"
+fi

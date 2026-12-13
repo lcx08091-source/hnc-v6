@@ -296,3 +296,15 @@ for worker in 0 1; do
     mock_teardown
   done
 done
+
+test_start "watchdog：兼容入口迁移仅保留设备配置，不能把旧热点动态分类带到新接口"
+repair_setup
+repair_go=0
+echo '{"devices":{"aa:bb:cc:dd:ee:05":{"app_qos":true,"mark_id":5}}}' > "$HNC_DIR/data/rules.json"
+printf '%s\n' 'iface wlan2' 'dev 5 aa:bb:cc:dd:ee:05 192.168.43.5' 'epoch 1797218550000000000' 'ip 1 1.1.1.1' > "$rr/app_qos.plan"
+repair_action migrate wlan2 ap0 192.168.43.1 9
+assert_eq 0 "$repair_rc" &&
+assert_contains "$(cat "$rr/actions")" 'apply_app_qos' &&
+assert_eq 'iface ap0
+dev 5 aa:bb:cc:dd:ee:05' "$(cat "$rr/app_qos.plan")" && test_pass
+mock_teardown

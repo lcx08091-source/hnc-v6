@@ -838,7 +838,7 @@ ipt_build() {
         [ -n "$T" ] || continue
         if [ "$T" = "$IPT" ]; then batch=$v4_batch; rbin=$IPT_RESTORE_BIN
         else batch=$v6_batch; rbin=$IP6T_RESTORE_BIN; fi
-        [ -s "$batch" ] && rows=$(aq_family_rows "$T") || return 1
+        aq_session_current && [ -s "$batch" ] && rows=$(aq_family_rows "$T") || return 1
         if aq_family_matches "$batch" "$rows" && $T -t mangle -C POSTROUTING -j "$CHAIN" 2>/dev/null; then
             continue
         fi
@@ -848,7 +848,7 @@ ipt_build() {
                 replay_qos_batch_fallback "$T" "$batch" || return 1
             rows=$(aq_family_rows "$T") || return 1
         fi
-        aq_reconcile_hooks "$T" "$rows" || return 1
+        aq_session_current && aq_reconcile_hooks "$T" "$rows" || return 1
         rows=$(aq_family_rows "$T") && aq_family_matches "$batch" "$rows" || return 1
     done
 }
@@ -867,7 +867,7 @@ _aq_hash_stream() {
 
 # 完整校验后才允许计划中的字符串进入 tc / iptables / restore。
 aq_validate_plan() {
-    awk "$TC_IPV6_AWK"'
+    LC_ALL=C awk "$TC_IPV6_AWK"'
         function ipv4(v,   b,i) {
             if(split(v,b,"[.]")!=4)return 0
             for(i=1;i<=4;i++)if(b[i]!~/^(0|[1-9][0-9]?[0-9]?)$/ || b[i]+0>255)return 0
@@ -888,13 +888,36 @@ aq_validate_plan() {
                 mids[$2]++ || macs[tolower($3)]++ || (NF==4 && (!ipv4($4)||ips[$4]++)))exit 1
             devices++; next
         }
+        $1=="epoch" {
+            if(!devices || epoch!="" || addresses || $0!~/^epoch [1-9][0-9]*$/ ||
+                length($2)!=19 || ("x" $2)>"x9223372036854775807")exit 1
+            epoch=substr($0,7); next
+        }
         $1=="ip" {
             if(!devices || NF!=3 || $2!~/^[13]$/)exit 1
             key=ipv4($3)?$3:v6key($3)
             if(!key || targets[key]++)exit 1
-            next
+            addresses++; next
         }
-        {exit 1}' "$PLAN"
+        {exit 1}
+        END{
+            if(epoch!="" && !addresses)exit 1
+            if(addresses)print (epoch!=""?epoch:"-")
+        }' "$PLAN"
+}
+
+# 仅带动态地址的计划需要核对会话。无代次的旧地址只供无锁、无 PID 的旧档使用。
+aq_session_current() {
+    [ -z "$AQ_SESSION" ] || [ "$AQ_SESSION" = "$(tc_app_hotspot_session "$RUN")" ]
+}
+
+# 原始快照留给 aq_inputs_current 比对，实际签名和下发均使用去掉旧地址的副本。
+aq_drop_ips() {
+    # 旧租约可能已经换主。仍核对配置中的 MAC 和槽位，不用旧 IPv4 阻塞分类撤回。
+    awk '$1=="dev" {print $1,$2,$3; next}
+         $1!="ip" && $1!="epoch"' "$AQ_RAW_PLAN" > "$AQ_TMP/no_ips" || return 1
+    PLAN="$AQ_TMP/no_ips"
+    AQ_SESSION=""
 }
 
 # 计划由调度器生成，安装前后重新核对持久化开关、槽号与在线表。
@@ -938,8 +961,8 @@ aq_saved_rows() {
 }
 
 aq_inputs_current() {
-    tc_lock_verify &&
-        { [ -z "$SOURCE" ] || tc_app_snapshot_current "$SOURCE" "$PLAN"; } &&
+    tc_lock_verify && aq_session_current &&
+        { [ -z "$SOURCE" ] || tc_app_snapshot_current "$SOURCE" "$AQ_RAW_PLAN"; } &&
         tc_app_snapshot_current "$HNC_DIR/data/app_limits.json" "$AQ_TMP/app_limits.json" &&
         tc_app_snapshot_current "$HNC_DIR/data/app_limits.flat" "$AQ_TMP/app_limits.flat" &&
         tc_app_snapshot_current "$RUN/app_limits.devs" "$AQ_TMP/app_limits.devs" &&
@@ -1059,6 +1082,7 @@ aq_tc_lock || { log "busy: preserve previous application QoS state"; exit 12; }
 
 AQ_TMP=$(mktemp -d "$RUN/.al_input.XXXXXX") || exit 14
 SOURCE=""
+AQ_SESSION=""
 if ! tc_app_prepare_inputs "$AQ_TMP"; then
     log_error "application state unavailable or inconsistent; preserving previous queues"
     if [ ! -e "$RUN/app_limit.dirty" ] && [ ! -L "$RUN/app_limit.dirty" ]; then
@@ -1075,9 +1099,10 @@ if [ "$1" = teardown ]; then
 fi
 
 SOURCE=$PLAN
-PLAN="$AQ_TMP/plan"
+AQ_RAW_PLAN="$AQ_TMP/plan"
+PLAN=$AQ_RAW_PLAN
 tc_app_state_copy "$SOURCE" "$PLAN" || exit 14
-[ -f "$PLAN" ] && aq_validate_plan || {
+[ -f "$PLAN" ] && AQ_SESSION=$(aq_validate_plan) || {
     log_error "invalid or missing plan"
     exit 1
 }
@@ -1085,7 +1110,13 @@ IFACE=$(awk '$1=="iface"{print $2;exit}' "$PLAN")
 if [ -n "$IFACE" ]; then
     tc_valid_iface "$IFACE" && AQ_IDX=$(tc_ifindex "$IFACE") || exit 14
 fi
+aq_session_current || aq_drop_ips || exit 14
 if ! aq_sync; then
+    # 双栈写入期间换代，仍持有原锁时立即重建默认档。只退一次，不带旧 IP 重试。
+    if [ -n "$AQ_SESSION" ] && ! aq_session_current &&
+        [ "$AQ_IDX" = "$(tc_ifindex "$IFACE")" ] && aq_drop_ips && aq_sync; then
+        exit 0
+    fi
     log_error "incomplete application QoS sync; retry required"
     tc_app_snapshot_current "$SIG" "$AQ_TMP/sig" && rm -f "$SIG"
     exit 14

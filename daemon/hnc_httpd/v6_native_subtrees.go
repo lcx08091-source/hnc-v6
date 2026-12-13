@@ -1306,8 +1306,7 @@ func writeNativeRestoreAppQoSPlan(hncDir, iface string, root map[string]any, liv
 		}
 	}
 
-	ipMapRaw := dataplan.ReadAppMap(filepath.Join(hncDir, "run", "ip_app_map.json"))
-	sb.WriteString(dataplan.AppQoSIPLines(ipMapRaw, time.Now().Unix()))
+	sb.WriteString(dataplan.CurrentAppQoSIPLines(filepath.Join(hncDir, "run"), time.Now().Unix()))
 	return discoverWriteAtomic(filepath.Join(hncDir, "run", "app_qos.plan"), []byte(sb.String()))
 }
 

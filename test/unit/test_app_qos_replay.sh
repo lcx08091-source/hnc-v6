@@ -156,3 +156,95 @@ RULES
     else test_fail "入口数量或顺序不符，未发现写入无效或误碰其他规则"; fi
     mock_teardown
 done
+
+aq_no_dynamic() {
+    grep -qx 'wlan2 5' "$state" && [ -s "$sig" ] &&
+    [ "$(grep -c '^class htb 1:a01[567] parent 1:5 ' "$classes")" = 3 ] &&
+    ! grep -q '^-A HNC_APP_QOS_IP -s ' "$HNC_DIR/app-xt.iptables.mangle" "$HNC_DIR/app-xt.ip6tables.mangle"
+}
+
+test_start "应用调度：旧档迁移、同代重放和换代撤销，保留设备子树和原计划"
+aq_replay_env
+marker="$HNC_DIR/run/dpid.lock"
+aq_session_replay() {
+    aq_replay && aq_valid || return 1
+    echo 'HNC1 ready 1797218550000000000' > "$marker"
+    exec 4< "$marker"
+    flock -n -x 4 4>&4 || return 1
+    aq_replay && aq_no_dynamic || return 1
+    sed -i '2a\epoch 1797218550000000000' "$plan"
+    aq_replay && aq_valid || return 1
+    cp "$plan" "$plan.original"
+    echo 'HNC1 ready 1797218550000000001' > "$marker"
+    aq_replay && aq_no_dynamic && cmp -s "$plan" "$plan.original" || return 1
+    sed -i 's/1797218550000000000/1797218550000000001/' "$plan"
+    aq_replay && aq_valid || return 1
+    echo 'HNC1 reset 1797218550000000002' > "$marker"
+    aq_replay && aq_no_dynamic
+}
+if (aq_session_replay); then test_pass
+else test_fail "会话变化后 IP 分类或设备子树不符合预期"; fi
+mock_teardown
+
+for bad in 'epoch 9223372036854775808' 'epoch 0000000000000000001' 'epoch 1797218550000000000 x' 'epoch 1' 'epoch abc' 'epoch +797218550000000000'; do
+    test_start "应用调度：非法代次 [$bad] 不下发"
+    aq_replay_env
+    sed -i "2a\\$bad" "$plan"
+    if ! aq_replay && aq_unchanged && [ ! -f "$state" ]; then test_pass
+    else test_fail "非法代次进入了命令路径"; fi
+    mock_teardown
+done
+
+test_start "应用调度：防火墙写入之间热点切换，当前轮撤销旧地址并保留设备"
+aq_replay_env
+{
+    echo "#!$HNC_TEST_SH"
+    cat <<'MOCK'
+case "$*" in
+    *"-A HNC_APP_QOS_IP -s 8.8.4.4 "*) echo 'HNC1 reset 1797218550000000001' > "$HNC_DIR/run/dpid.lock" ;;
+esac
+MOCK
+    cat "$HNC_REPO_ROOT/test/fixtures/tc_app_xt.sh"
+} > "$MOCK_BIN_DIR/iptables"
+if aq_replay && [ "$(cat "$HNC_DIR/run/dpid.lock")" = 'HNC1 reset 1797218550000000001' ] && aq_no_dynamic; then
+    test_pass
+else test_fail "应用期间切换热点未撤销旧地址或损坏设备策略"; fi
+mock_teardown
+
+test_start "应用调度：旧计划与 DHCP 换主并发，撤销旧租约及双栈分类，不拆设备或外部链"
+aq_replay_env
+aq_lease_switch() {
+    local marker="$HNC_DIR/run/dpid.lock" xt="$HNC_DIR/app-xt.iptables.mangle"
+    echo 'HNC1 ready 1797218550000000000' > "$marker"
+    exec 4< "$marker"
+    flock -n -x 4 4>&4 || return 1
+    sed -i '2a\epoch 1797218550000000000' "$plan"
+    echo '-A HNC_APP_QOS_OTHER -s 1.1.1.1 -j ACCEPT' > "$xt"
+    aq_replay && aq_valid && grep -q '^-A HNC_APP_QOS -d 192.168.43.5 ' "$xt" || return 1
+    echo '{"aa:bb:cc:dd:ee:07":{"online":true,"ip":"192.168.43.5"},"aa:bb:cc:dd:ee:05":{"online":true,"ip":"192.168.43.8"}}' > "$HNC_DIR/data/devices.json"
+    echo 'HNC1 reset 1797218550000000001' > "$marker"
+    aq_replay && aq_no_dynamic && ! grep -q '^-A HNC_APP_QOS -d ' "$xt" &&
+        grep -q '^-A HNC_APP_QOS_MARK .*--mac-source aa:bb:cc:dd:ee:05 ' "$xt" &&
+        grep -qx -- '-A HNC_APP_QOS_OTHER -s 1.1.1.1 -j ACCEPT' "$xt" || return 1
+    sed -i 's/192.168.43.5$/192.168.43.8/;s/1797218550000000000/1797218550000000001/' "$plan"
+    echo 'HNC1 ready 1797218550000000001' > "$marker"
+    aq_replay && aq_valid && grep -q '^-A HNC_APP_QOS -d 192.168.43.8 ' "$xt" &&
+        ! grep -q '^-A HNC_APP_QOS -d 192.168.43.5 ' "$xt"
+}
+if (aq_lease_switch); then test_pass
+else test_fail "换主后套用了旧地址、遗留旧分类或未恢复新一代"; fi
+mock_teardown
+
+for bad in duplicate late orphan; do
+    test_start "应用调度：代次行必须唯一、位于首个 IP 之前且有对应 IP ($bad)"
+    aq_replay_env
+    case "$bad" in
+        duplicate) sed -i '2a\epoch 1797218550000000000
+                    2a\epoch 1797218550000000001' "$plan" ;;
+        late) echo 'epoch 1797218550000000000' >> "$plan" ;;
+        orphan) sed -i '/^ip /d' "$plan"; echo 'epoch 1797218550000000000' >> "$plan" ;;
+    esac
+    if ! aq_replay && aq_unchanged && [ ! -f "$state" ]; then test_pass
+    else test_fail "非法结构进入了命令路径"; fi
+    mock_teardown
+done
