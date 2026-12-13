@@ -18,11 +18,15 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"time"
+
+	"hnc.io/dpid/runfs"
 )
 
 const (
@@ -61,8 +65,16 @@ func newOnlineAccum(file, devices string) *onlineAccum {
 		failLog: logf,
 	}
 	a.readDev = func() ([]byte, bool) {
-		b, err := os.ReadFile(a.devices)
-		if err != nil || len(b) > 8<<20 {
+		if err := checkOnlineParent(a.devices); err != nil {
+			return nil, false
+		}
+		st, err := os.Lstat(a.devices)
+		if err != nil || !runfs.ValidRegular(st) {
+			return nil, false
+		}
+		// 和看门狗其他设备表读取使用相同预算。采样期间换代的文件留待下轮。
+		b, err := readWDFile(a.devices, 16<<20)
+		if err != nil || !runfs.StillSource(a.devices, st) {
 			return nil, false
 		}
 		return b, true
@@ -203,69 +215,116 @@ func (a *onlineAccum) flush(now time.Time) {
 	a.flushed = now
 }
 
-// appendCappedLines 追加行数据并确保目标文件不超过 maxBytes;
-// 超限时自动裁剪保留最近约一半的完整行并原子替换, 严防撑爆 32M tmpfs。
+// run/ 和 data/ 只能是本实例实际使用的目录，不经挂在旧目录名下的符号链接读写。
+func checkOnlineParent(path string) error {
+	st, err := os.Lstat(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() {
+		return errors.New("unsafe online statistics directory")
+	}
+	return nil
+}
+
+// 从尾部取完整行。多看前一字节，以免恰好从行首裁剪时又跳过一行。
+func completeLineSuffix(rows []byte, limit int64) []byte {
+	if int64(len(rows)) <= limit {
+		return rows
+	}
+	rows = rows[int64(len(rows))-limit-1:]
+	i := bytes.IndexByte(rows, '\n')
+	if i < 0 {
+		return nil
+	}
+	return rows[i+1:]
+}
+
+// appendCappedLines 将低频分钟批次一次提交，避免短写后重试时同一分钟重复记账。
+// 两个调用方分别由看门狗主循环和 m4WriteMu 保证单写者。
 func appendCappedLines(path string, extra []byte, maxBytes int64) error {
 	if len(extra) == 0 {
 		return nil
 	}
-	fi, statErr := os.Stat(path)
-	if statErr != nil || fi.Size()+int64(len(extra)) <= maxBytes {
-		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-		if err != nil {
+	if maxBytes <= 0 || extra[len(extra)-1] != '\n' {
+		return errors.New("invalid log batch or capacity")
+	}
+	cropped := int64(len(extra)) > maxBytes
+	extra = completeLineSuffix(extra, maxBytes)
+	if len(extra) == 0 {
+		return errors.New("latest log record exceeds capacity")
+	}
+	if err := checkOnlineParent(path); err != nil {
+		return err
+	}
+	st, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return wdWriteAtomic(path, extra, 0644)
+	}
+	if err != nil {
+		return err
+	}
+	remaining := maxBytes - int64(len(extra))
+	keep := remaining
+	if cropped {
+		// 新批次已经裁掉较早记录，保留连续的最新记录，不把更早历史填回去。
+		keep = 0
+	} else if st.Size() > remaining {
+		keep = min(remaining, maxBytes/2)
+	}
+	raw, err := runfs.ReadRegularTail(path, st, keep+1)
+	if err != nil {
+		return err
+	}
+	tail := completeLineSuffix(raw, keep)
+	if len(tail) > 0 && tail[len(tail)-1] != '\n' {
+		// 历史 JSONL 的完整末条允许没有换行；中断留下的残行不可拼入下一条。
+		start := bytes.LastIndexByte(tail, '\n') + 1
+		last := bytes.TrimSpace(tail[start:])
+		if len(last) > 0 && last[0] == '{' && json.Valid(last) {
+			tail = completeLineSuffix(append(tail, '\n'), remaining)
+		} else {
+			tail = tail[:start]
+		}
+	}
+	merged := append(tail, extra...)
+	if !runfs.StillSource(path, st) {
+		return errors.New("log changed before replacement")
+	}
+	return wdWriteAtomic(path, merged, st.Mode().Perm()&0644)
+}
+
+// 高频 M4 诊断日志只读末字节并原位追加，超限或上次短写才走完整行原子整理。
+func appendCappedLogLine(path string, extra []byte, maxBytes int64) (err error) {
+	if len(extra) == 0 || int64(len(extra)) > maxBytes || extra[len(extra)-1] != '\n' {
+		return appendCappedLines(path, extra, maxBytes)
+	}
+	if err := checkOnlineParent(path); err != nil {
+		return err
+	}
+	f, err := openWDLog(path, os.O_CREATE|os.O_RDWR|os.O_APPEND)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	var last [1]byte
+	if st.Size() > 0 {
+		if _, err := f.ReadAt(last[:], st.Size()-1); err != nil {
 			return err
 		}
-		_, werr := f.Write(extra)
-		cerr := f.Close()
-		if werr != nil {
-			return werr
-		}
-		return cerr
 	}
-
-	if int64(len(extra)) > maxBytes {
-		extra = extra[len(extra)-int(maxBytes):]
-		if idx := bytes.IndexByte(extra, '\n'); idx >= 0 && idx+1 < len(extra) {
-			extra = extra[idx+1:]
-		}
+	if !runfs.StillSource(path, st) {
+		return errors.New("log changed before append")
 	}
-
-	keep := maxBytes / 2
-	if keep+int64(len(extra)) > maxBytes {
-		keep = maxBytes - int64(len(extra))
+	if st.Size() > maxBytes-int64(len(extra)) || st.Size() > 0 && last[0] != '\n' {
+		return appendCappedLines(path, extra, maxBytes)
 	}
-
-	var tail []byte
-	if keep > 0 && fi.Size() > 0 {
-		if f, err := os.Open(path); err == nil {
-			if fi.Size() > keep {
-				if _, sErr := f.Seek(fi.Size()-keep, io.SeekStart); sErr == nil {
-					raw := make([]byte, keep)
-					n, _ := io.ReadFull(f, raw)
-					raw = raw[:n]
-					if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
-						tail = raw[idx+1:]
-					}
-				}
-			} else {
-				raw, _ := io.ReadAll(f)
-				half := len(raw) / 2
-				if idx := bytes.IndexByte(raw[half:], '\n'); idx >= 0 {
-					tail = raw[half+idx+1:]
-				}
-			}
-			_ = f.Close()
-		}
-		if len(tail) > 0 && tail[len(tail)-1] != '\n' {
-			tail = append(tail, '\n')
-		}
-	}
-
-	merged := make([]byte, 0, len(tail)+len(extra))
-	merged = append(merged, tail...)
-	merged = append(merged, extra...)
-
-	return wdWriteAtomic(path, merged, 0o644)
+	_, err = f.Write(extra)
+	return err
 }
 
 // hotspotDown 热点关闭时调用: 先落盘已累计分钟, 再重置采样基线 a.last,

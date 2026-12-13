@@ -1068,14 +1068,19 @@ func clearOnlineDevicesIfNonEmpty() {
 	}
 }
 
-// m4Log 写入 m4_go_write.log 并封顶 256 KiB(超限时保留最近一半完整行或原地截断, 防撑爆 32M tmpfs)。
+var m4LogWarnAt time.Time // 同 m4Log 由 m4WriteMu 保护
+
+// m4Log 写入 m4_go_write.log 并封顶 256 KiB(超限时保留最近一半完整行, 防撑爆 32M tmpfs)。
 func m4Log(line string) {
 	if m4GoWriteLog == "" {
 		return
 	}
 	payload := []byte(line + "\n")
-	if err := appendCappedLines(m4GoWriteLog, payload, m4GoWriteLogMaxBytes); err != nil {
-		_ = wdWriteAtomic(m4GoWriteLog, payload, 0o644)
+	if err := appendCappedLogLine(m4GoWriteLog, payload, m4GoWriteLogMaxBytes); err != nil {
+		if now := time.Now(); now.Sub(m4LogWarnAt) >= time.Minute {
+			m4LogWarnAt = now
+			logf("m4_owner: 追加诊断日志失败，保留历史: %v", err)
+		}
 	}
 }
 
