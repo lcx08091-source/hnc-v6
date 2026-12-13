@@ -106,3 +106,30 @@ func TestSpecialReadbackFromTC(t *testing.T) {
 		}
 	}
 }
+
+func TestSpecialReadbackOldMasksAreDirectional(t *testing.T) {
+	dir := mockOwnedHTBLinks(t, 9)
+	for _, spec := range []v6SpecialClassSpec{
+		{classID: 0x19990, leafHandle: 0x99900000, mark: 0x3000000, mask: v6SpecialFilterMask, prio4: 6, prio6: 7},
+		{classID: 0x18010, leafHandle: 0x80100000, mark: 0x1000000, mask: v6SpecialFilterMask, prio4: 4, prio6: 5},
+	} {
+		cs := mockHTBRootClasses()
+		name := formatTCHandle(spec.classID)
+		cs[name] = HTBClassStat{ClassID: name, HandleRaw: spec.classID, ParentRaw: 0x10001, RateBps: 125000, CeilBps: 125000}
+		qs := append(mockHTBRootQdiscs(9), rtnlQdiscBrief{ifIndex: 9, parent: spec.classID, handle: spec.leafHandle, kind: "fq_codel"})
+		for _, pair := range [][2]uint32{{0x3000000, 0x3800000}, {0x3800000, 0x3000000}, {0x3800000, 0x3800000}, {0x3000000, 0x3000000}, {0x3ff0000, 0x3800000}} {
+			fs := []tcIngressFilter{{priority: spec.prio4, kind: "fw", protocol: rtnlEthPIP, handle: spec.mark, markMask: pair[0], classID: spec.classID},
+				{priority: spec.prio6, kind: "fw", protocol: rtnlEthPIPv6, handle: spec.mark, markMask: pair[1], classID: spec.classID}}
+			st, e := inspectV6SpecialTree(dir, "wlan9", 9, spec, qs, cs, fs)
+			if pair[0] == 0x3ff0000 {
+				if e == nil {
+					t.Fatal("unrecognized mask accepted")
+				}
+				continue
+			}
+			if e != nil || st.target.oldAll || st.target.oldIPv4 != (pair[0] == 0x3000000) || st.target.oldIPv6 != (pair[1] == 0x3000000) || st.target.oldMask() != (pair[0] != spec.mask || pair[1] != spec.mask) {
+				t.Fatalf("%s: masks=%x target=%+v err=%v", name, pair, st.target, e)
+			}
+		}
+	}
+}

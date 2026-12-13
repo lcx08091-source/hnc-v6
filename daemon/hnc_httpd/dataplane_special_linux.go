@@ -43,17 +43,21 @@ func inspectV6SpecialTree(dir, iface string, idx int, spec v6SpecialClassSpec, q
 		if inLegacy || legacyFW {
 			slot, id, p4, p6 = &st.legacy, spec.legacyClassID, v6ExpressLegacyPrioV4, v6ExpressLegacyPrioV6
 		}
-		if id == 0 || f.classID != id || f.kind != "fw" || f.hasActions || f.handle != spec.mark || f.markMask != spec.mask {
+		old := spec.mask == v6SpecialFilterMask && f.markMask == DefaultAppQoSMarkMask
+		if id == 0 || f.classID != id || f.kind != "fw" || f.hasActions || f.handle != spec.mark || (!old && f.markMask != spec.mask) {
 			return st, fmt.Errorf("tc: %s foreign root filter at pref %d", iface, f.priority)
 		}
 		var matched *bool
 		switch {
 		case f.priority == p4 && f.protocol == rtnlEthPAll:
 			matched = &slot.all
+			slot.oldAll = old
 		case f.priority == p4 && f.protocol == rtnlEthPIP:
 			matched = &slot.ipv4
+			slot.oldIPv4 = old
 		case f.priority == p6 && f.protocol == rtnlEthPIPv6:
 			matched = &slot.ipv6
+			slot.oldIPv6 = old
 		}
 		if matched == nil || *matched {
 			return st, fmt.Errorf("tc: %s unexpected or duplicate classifier for %s", iface, formatTCHandle(id))
