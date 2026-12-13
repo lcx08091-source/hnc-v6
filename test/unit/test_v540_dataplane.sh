@@ -240,9 +240,9 @@ case "$1" in
     install) : > "$HNC_DIR/ctl.installed" ;;
     check)
         if [ -f "$HNC_DIR/ctl.installed" ]; then
-            echo '{"iface":"wlan2","check_available":true,"ok":true,"qdisc":true,"bpf_filter":true,"map":true,"mac_map":true,"stats_map":true,"egress_expected":true,"egress_filter":true,"egress_degraded":false}'
+            echo '{"iface":"wlan2","ifindex":5,"check_available":true,"ok":true,"reason_code":"ok","map_binding_verified":true,"bpf_map_readable":true,"ip_entries":1,"mac_entries":1,"downlink_stats_ok":true,"qdisc":true,"bpf_filter":true,"map":true,"mac_map":true,"stats_map":true,"egress_expected":true,"egress_filter":true,"egress_degraded":false}'
         else
-            echo '{"iface":"wlan2","check_available":true,"ok":false,"qdisc":true,"bpf_filter":false,"map":false,"egress_filter":false}'
+            echo '{"iface":"wlan2","ifindex":5,"check_available":true,"ok":false,"qdisc":true,"bpf_filter":false,"map":false,"egress_filter":false}'
         fi ;;
     sync)  cat >> "$MOCK_LOG.clsact_sync" ;;
 esac

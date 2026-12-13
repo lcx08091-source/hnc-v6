@@ -42,7 +42,7 @@ RESTORE_AFTER="${HNC_GUARD_RESTORE_AFTER:-3}"
 IDLE_INTERVAL="${HNC_GUARD_IDLE_INTERVAL:-300}"
 IFB_IFACE="${IFB_IFACE:-ifb0}"
 
-mkdir -p "$RUN" "$DATA_DIR" "$HNC_DIR/logs" 2>/dev/null
+[ "${1:-}" = clsact_verify ] || mkdir -p "$RUN" "$DATA_DIR" "$HNC_DIR/logs" 2>/dev/null
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') [offload-guard] $*" >> "$LOG_FILE" 2>/dev/null; }
 now_s() { date +%s 2>/dev/null || echo 0; }
 strip_ws() { tr -d ' \t\r\n'; }
@@ -414,35 +414,55 @@ clsact_current() {
 }
 
 clsact_read() {
-    local snapshot idx
-    snapshot=$("$CTL" check "$1" --hooks 2>/dev/null) || return 1
-    case "$snapshot" in
-        '{'*'}') ;;
-        *) return 1 ;;
-    esac
-    case "$snapshot" in *'"check_available":true'*) ;; *) return 1 ;; esac
-    case "$snapshot" in
-        *'"ifindex":'*)
-            idx=${snapshot#*'"ifindex":'}; idx=${idx%%[!0-9]*}
-            [ "$idx" = "$2" ] || return 1 ;;
-    esac
-    case "$snapshot" in *'"iface":'*) case "$snapshot" in *"\"iface\":\"$1\""*) ;; *) return 1 ;; esac ;; esac
-    CLSACT_CHECK=$snapshot
+    local snapshot
+    CLSACT_CHECK=""
+    [ -f "$CTL" ] && [ ! -L "$CTL" ] && [ -x "$CTL" ] || return 1
+    if command -v timeout >/dev/null 2>&1; then
+        snapshot=$(timeout 4 "$CTL" check "$1" --hooks 2>/dev/null) || return 1
+    else
+        snapshot=$("$CTL" check "$1" --hooks 2>/dev/null) || return 1
+    fi
+    # ctl 输出的扁平对象只有单行，接口名与状态码均不含转义符。
+    # 拒绝重名字段、截断、跨接口/代际数据。输出不完整不能授权替换或清理。
+    CLSACT_CHECK=$(printf '%s\n' "$snapshot" | awk -v iface="$1" -v idx="$2" '
+        NR != 1 || length($0) > 4096 || !/^\{.*\}$/ { exit 1 }
+        {
+            n=split(substr($0,2,length($0)-2), f, ",")
+            for(i=1;i<=n;i++){
+                if(f[i] !~ /^"[a-z0-9_]+":(true|false|null|0|[1-9][0-9]*|"[A-Za-z0-9_.:-]*")$/) exit 1
+                j=index(f[i],":")
+                k=substr(f[i],2,j-3)
+                if(k in val) exit 1
+                val[k]=substr(f[i],j+1)
+            }
+            if(val["iface"]!="\"" iface "\"" || idx+0<=0 || val["ifindex"]!=idx ||
+               val["check_available"]!="true") exit 1
+            n=split("ok qdisc bpf_filter egress_filter map", keys, " ")
+            for(i=1;i<=n;i++) if(val[keys[i]] !~ /^(true|false)$/) exit 1
+            if(val["bpf_filter"]=="false" && val["egress_filter"]=="false") print "absent"
+            else if(val["qdisc"]!="true" || val["bpf_filter"]!="true" || val["map"]!="true") print "partial"
+            else if(val["ok"]=="true" && val["reason_code"]=="\"ok\"" &&
+                    val["egress_filter"]=="true" && val["egress_expected"]=="true" &&
+                    val["egress_degraded"]=="false" && val["mac_map"]=="true" &&
+                    val["stats_map"]=="true" && val["downlink_stats_ok"]=="true" &&
+                    val["map_binding_verified"]=="true" && val["bpf_map_readable"]=="true" &&
+                    val["ip_entries"]~/^[0-9]+$/ && val["mac_entries"]~/^[0-9]+$/ &&
+                    val["ip_entries"]+0<=256 && val["mac_entries"]+0<=256) print "complete"
+            else print "ingress"
+        }
+    ') || return 1
+    [ -n "$CLSACT_CHECK" ]
 }
 
-clsact_ingress() {
-    case "$CLSACT_CHECK" in *'"qdisc":true'*) ;; *) return 1 ;; esac
-    case "$CLSACT_CHECK" in *'"bpf_filter":true'*) ;; *) return 1 ;; esac
-    case "$CLSACT_CHECK" in *'"map":true'*) return 0 ;; *) return 1 ;; esac
-}
+clsact_ingress() { [ "$CLSACT_CHECK" = complete ] || [ "$CLSACT_CHECK" = ingress ]; }
+clsact_complete() { [ "$CLSACT_CHECK" = complete ]; }
 
-clsact_complete() {
-    clsact_ingress || return 1
-    case "$CLSACT_CHECK" in *'"ok":true'*) ;; *) return 1 ;; esac
-    case "$CLSACT_CHECK" in *'"egress_filter":true'*) ;; *) return 1 ;; esac
-    case "$CLSACT_CHECK" in *'"egress_degraded":false'*) ;; *) return 1 ;; esac
-    case "$CLSACT_CHECK" in *'"mac_map":true'*) ;; *) return 1 ;; esac
-    case "$CLSACT_CHECK" in *'"stats_map":true'*) return 0 ;; *) return 1 ;; esac
+# Vector 与诊断只读入口，不拿写锁，不触发自动修复、同步或记录创建。
+clsact_verify() {
+    local idx
+    clsact_current "$1" || return 1
+    idx=$HOTSPOT_IFINDEX
+    clsact_read "$1" "$idx" && clsact_complete && clsact_current "$1" "$idx"
 }
 
 clsact_marker() {
@@ -483,8 +503,7 @@ clsact_remove() {
     fi
     if [ -e "$SYS_NET/$old" ] && [ "$(guard_ifindex "$old")" = "$idx" ]; then
         clsact_read "$old" "$idx" || return 1
-        case "$CLSACT_CHECK" in *'"bpf_filter":false'*) ;; *) return 1 ;; esac
-        case "$CLSACT_CHECK" in *'"egress_filter":false'*) ;; *) return 1 ;; esac
+        [ "$CLSACT_CHECK" = absent ] || return 1
     fi
     rm -f "$CLSACT_FLAG" "$CLSACT_RETRY"
 }
@@ -980,6 +999,10 @@ case "${1:-}" in
         clsact_wanted "${2:-$(hotspot_iface)}"
         exit $?
         ;;
+    clsact_verify)
+        [ "$#" = 2 ] && clsact_verify "$2"
+        exit $?
+        ;;
     clsact_repair)
         if ! og_lock; then
             log "WARN: offload_guard.lock busy on clsact_repair"
@@ -994,7 +1017,7 @@ case "${1:-}" in
         exit $?
         ;;
     *)
-        echo "usage: $0 plan|apply|restore|restore_stop|mode|clsact_wanted [iface]|clsact_repair [iface]" >&2
+        echo "usage: $0 plan|apply|restore|restore_stop|mode|clsact_wanted [iface]|clsact_repair [iface]|clsact_verify iface" >&2
         exit 4
         ;;
 esac

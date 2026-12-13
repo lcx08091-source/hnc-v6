@@ -179,7 +179,7 @@ echo "$out" | grep -qE '^[0-9]+ (none|hotspot|clients)$' && [ -f "$HNC_TEST_DIR/
 
 # 假 hnc_clsact_ctl: check 的结果由 $HNC_DIR/ctl_check 决定, 记下每次调用
 mkctl() {
-    echo '{"check_available":true,"ok":true,"qdisc":true,"bpf_filter":true,"map":true,"egress_expected":true,"egress_filter":true,"egress_degraded":false,"mac_map":true,"stats_map":true}' > "$HNC_TEST_DIR/ctl_full"
+    echo '{"check_available":true,"ok":true,"reason_code":"ok","map_binding_verified":true,"bpf_map_readable":true,"ip_entries":0,"mac_entries":0,"downlink_stats_ok":true,"qdisc":true,"bpf_filter":true,"map":true,"egress_expected":true,"egress_filter":true,"egress_degraded":false,"mac_map":true,"stats_map":true}' > "$HNC_TEST_DIR/ctl_full"
     echo '{"check_available":true,"ok":false,"qdisc":true,"bpf_filter":false,"map":false,"egress_filter":false}' > "$HNC_TEST_DIR/ctl_none"
     cp "$HNC_TEST_DIR/ctl_none" "$HNC_TEST_DIR/ctl_check"
     : > "$HNC_TEST_DIR/bin/hnc_clsact.o"
@@ -190,7 +190,10 @@ echo "$*" >> "$HNC_DIR/ctl.log"
 case "$1" in
     check)
         [ ! -e "$HNC_DIR/deny" ] || exit 3
-        cat "$HNC_DIR/ctl_check" ;;
+        if [ -f "$HNC_DIR/custom" ]; then cat "$HNC_DIR/custom"; exit 0; fi
+        idx=$(cat "$HNC_SYS_NET/$2/ifindex")
+        [ ! -f "$HNC_DIR/change" ] || echo 123 > "$HNC_SYS_NET/$2/ifindex"
+        sed "s/^{/{\"iface\":\"$2\",\"ifindex\":$idx,/" "$HNC_DIR/ctl_check" ;;
     install)
         [ ! -e "$HNC_DIR/drop" ] || exit 0
         if [ -e "$HNC_DIR/partial" ]; then
@@ -313,3 +316,24 @@ grun clsact_repair wlan2 >/dev/null; _b=$?
     grep -q '^uninstall wlan2 --ifindex 6' "$HNC_TEST_DIR/ctl.log" &&
     [ "$(sed -n 2p "$HNC_TEST_DIR/run/offload_guard.clsact")" = 7 ] &&
     test_pass || test_fail "$_a $_wrong $_b $(cat "$HNC_TEST_DIR/ctl.log")"
+
+test_start "clsact_verify 只读核验程序与当前 map，拒绝旧代、错口、残缺、写入与重入锁"
+gseed '{"clsact_bpf_mode":"on"}'
+mkctl
+cp "$HNC_TEST_DIR/ctl_full" "$HNC_TEST_DIR/ctl_check"
+rm -rf "$HNC_TEST_DIR/logs" "$HNC_TEST_DIR/data"
+_bad=0
+grun clsact_verify wlan2 || _bad=1
+for _fields in '' '"iface":"wlan2",' '"iface":"wlan2","ifindex":1,' '"iface":"ap0","ifindex":7,' \
+               '"iface":"wlan2","ifindex":7,"ifindex":6,'; do
+    sed "s/^{/{$_fields/" "$HNC_TEST_DIR/ctl_full" > "$HNC_TEST_DIR/custom"
+    if grun clsact_verify wlan2; then _bad=1; fi
+done
+sed 's/^{/{"iface":"wlan2","ifindex":7,/;s/"map_binding_verified":true/"map_binding_verified":false/' "$HNC_TEST_DIR/ctl_full" > "$HNC_TEST_DIR/custom"
+if grun clsact_verify wlan2; then _bad=1; fi
+rm -f "$HNC_TEST_DIR/custom"
+: > "$HNC_TEST_DIR/change"
+if grun clsact_verify wlan2; then _bad=1; fi
+if grep -qv '^check wlan2 --hooks$' "$HNC_TEST_DIR/ctl.log"; then _bad=1; fi
+[ "$_bad" = 0 ] && [ ! -d "$HNC_TEST_DIR/logs" ] && [ ! -d "$HNC_TEST_DIR/data" ] &&
+    [ "$(ls -A "$HNC_TEST_DIR/run")" = hnc_state ] && test_pass || test_fail "bad=$_bad $(ls -A "$HNC_TEST_DIR/run") $(cat "$HNC_TEST_DIR/ctl.log")"

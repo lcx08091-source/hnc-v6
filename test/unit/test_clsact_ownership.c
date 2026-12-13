@@ -111,6 +111,8 @@ static ssize_t emit_reply(void *data, size_t maxlen)
             assert(addattr_nest(&reply.n, sizeof(reply), TCA_OPTIONS | NLA_F_NESTED, &off) == 0);
             assert(addattr_l(&reply.n, sizeof(reply), TCA_BPF_NAME, fake.name, strlen(fake.name) + 1) == 0);
             assert(addattr_l(&reply.n, sizeof(reply), TCA_BPF_FLAGS, &direct, sizeof(direct)) == 0);
+            uint32_t id = 101;
+            assert(addattr_l(&reply.n, sizeof(reply), TCA_BPF_ID, &id, sizeof(id)) == 0);
             addattr_nest_end(&reply.n, off);
             if (fake.fault == BAD_ATTR) reply.attr_buf[0] = 0;
         }
@@ -144,6 +146,11 @@ int main(void)
     const uint32_t in = TC_H_INGRESS_PARENT;
     const uint32_t eg = TC_H_EGRESS_PARENT;
     reset(HNC_PROG_NAME, NORMAL);
+    uint32_t id = 0;
+    CHECK(tc_object_exists(9, 7, in, RTM_GETTFILTER, &id) == 1 && id == 101);
+    id = 0;
+    CHECK(tc_object_exists(9, 7, eg, RTM_GETTFILTER, &id) == 0 && id == 0);
+    CHECK(!fake.writes);
     CHECK(bpf_filter_exists_dir(9, 7, in) == 1);
     CHECK(bpf_filter_exists_dir(9, 7, eg) == 0);
     reset(HNC_EGRESS_NAME, NORMAL);
