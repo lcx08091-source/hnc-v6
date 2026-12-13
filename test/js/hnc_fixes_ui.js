@@ -777,6 +777,25 @@ cases['offload-and-lan'] = function () {
   assert(guard.offloadPresentation().warning && !guard.offloadPresentation().taken, '未控制硬件路径需提示核验');
   guard.applyOffloadStatus({ active: true, detail: 'ACTIVE', sample_available: false, offload_guard: { fallback_active: true, stale: true } });
   assert(!S.offload.active && !guard.offloadPresentation().taken, '过期 guard 和未取得计数样本不能证明接管或活跃');
+  const healthState = { hotspot: { active: true, iface: 'ap1' } };
+  const health = loadSafe(js('settings'), ['statsHealthHtml'], {
+    S: healthState, val: String, uiSvg: () => '', esc: String, sFold: (_id, _icon, _title, _sub, body) => body
+  });
+  for (const [fields, expected] of [
+    [{ hotspot_iface: 'ap1', offload_guard_known: true, offload_guard_active: true }, '已介入，效果待核验'],
+    [{ hotspot_iface: 'ap2', offload_guard_known: true, offload_guard_active: true }, '状态不可用'],
+    [{ offload_guard_known: null, offload_guard_active: true }, '状态不可用'],
+    [{ offload_guard_known: true, offload_guard_active: false }, '未介入'],
+    [{ offload_guard_known: false, offload_guard_active: true }, '状态不可用'],
+    [{ hotspot_up: false, offload_guard_active: true }, '热点未开启 · 待命'],
+    [{ offload_guard_active: true }, '已介入，效果待核验'],
+    [{ offload_guard_active: false, offload_guard_mode: 'auto' }, '未介入 · 自动'],
+    [{}, '状态不可用']
+  ]) {
+    healthState.sh = fields;
+    const row = health.statsHealthHtml().match(/<dt>分流兜底<\/dt><dd>([^<]*)<\/dd>/);
+    assert(row && row[1].includes(expected) && !/生效/.test(row[1]), '分流介入与效果应分开显示 ' + JSON.stringify(fields));
+  }
   const stat = loadSafe(js('stats'), ['dpiL3ProbeRow', 'stRow'], { ...guard, S, esc: String });
   const text = stat.dpiL3ProbeRow({}, false);
   assert(!/接管中|满速|零损耗/.test(text), '配置和有策略不能证明已接管');
