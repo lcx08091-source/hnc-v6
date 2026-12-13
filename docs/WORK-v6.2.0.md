@@ -59,3 +59,15 @@
 | `0508b19`、`d224fce`、`93a6535` | 标记入口核实双栈顺序、归属和写入结果。DPI 历史读取按行聚合，空窗口、不可读、部分数据分开，见 `dpi/resource/REPORT.md`。加密 DNS 在两族独立发包后核对 853 命中，损坏 IPv6 子链报告不可用，保留 Android 旧命令回退。 |
 | `b4716c0` 至 `93a6535` | 专用队列读取根、双栈过滤器、叶子和目标速率后再确认生效，网卡切换失效。热点自动开启配置单事务保存和回读，区分请求与系统效果。共享运行目录锁竞争 250 毫秒后退出，保留待迁移数据。证据为 `express.before`、`express.3`、`round14.meta` 和分支的各项专项测试。 |
 | `9ca5367`、`16d2b0b`、`19f0498` | MAC 迁移与拆分 HTTP 预算覆盖多步同步及失败检查，`mac.budget.before` 复现原 90 秒时限，`mac.budget.1` 验证 420 秒。保护设备分类，允许以精确旧签名识别已安装专属队列。护航界面区分目标与执行结果，保存时带上原名单。 |
+
+### 三次交叉检查和故障回放
+
+| 检查点 | 缺口、修复及实测证据 |
+| --- | --- |
+| `c557f56`、`19d6b92`、`8414ddc`、`143b6ef` | 护航名单并发更新按旧配置核对，GET 只读。Linux 的 `xt_mac` 不能从 POSTROUTING 调用，改用 FORWARD。沿用连接五元组也要以当前名单为准。`exp.sync.before` 至 `exp.sync.4` 与 `limits/leash-flow-a2.log` 至 `leash-flow-a3.log` 记录修复。 |
+| `d337ae2`、`2c17898`、`21c88b0`、`7c60fff`、`ab75f72` | `http-lab.9` 和 `delay.timeout.before` 重现双向 netem 已生效却超时、残锁及旧效果丢失。改为父进程持锁，回收进程组，复核原代次并补偿。`http-lab.10` 在 Linux 6.12.117 来宾、独立拓扑与 HTTP 下完成双栈护航重挂、限速 2/1 Mbps 实传 1.953/0.913、局域网 337.094 Mbps、故障后两侧 60 ms + 15 ms 抖动、UDP 9/9 → 100% 丢包 0/9 → SQM 9/9。用例耗时 95.86 秒，未接入 Android 硬件 IPC。`delay.ack.before`、`delay.ack.1` 覆盖核验字段缺失、冲突和隐藏抖动，能力不足不会无限重放整树。 |
+| `9e94faf`、`ad52af4`、`129a271`、`e6067f6` | 清空应用上限后移除空签名，恢复识别处理中记录。定时、充电、夏令时边界和取消纳入同一生命周期，手工共享先检查精确选择器可用性。`boot.targets.1`、`wd.targets.2`、`offload/STATUS.md` 记录脚本、模拟节点和来宾结果。 |
+| `3824155`、`84f5533`、`cb06381`、`64046a4` | 限定专属类的中断补偿证明，真实共享端点在同一设备内保守放行，名单查询无重放副作用。冷启可清孤立凭据。损坏配置不触发默认启用，显式恢复保留原始字节。`limits/leash-final.log`、`limits/leash-final-real.log` 为专项证据。 |
+| `a6bf01d`、`b107fd7`、`1c04745`、`0f565aa` | 客户端隔离以规则为准，双文件事务和回执分离，未开热点时等待同步。已知设备、别名与归档共用读写检查。移动页面处理并发、部分提交和损坏配置。`policy/filter-index.md`、`ui/47-contract3.log`、`ui/48-contract2.log` 使用临时根、真实控制端与隔离的系统依赖。跨磁盘配置和内核变更中断后仍需重核。 |
+| `b078435`、`ea361b6`、`43ae9e1`、`9e6f379` | `dpid_guard.pid` 是启动器的持久锁文件。修复开机和清理摘除活锁、二次读取 PID 换主、启动时抢写采集器记录。`guard.race.before`、`guard.race.2.*`、`guard.lock.1`、`launcher.child.*`、`cleanup.guard.*` 和 `offload/39-final-evidence.txt` 包含真实 flock 与受控的子进程、PID、IPC 和规则回执。 |
+| `5da6acc` | 保持 16 KiB v3 双槽布局。修复文件替换后仍写旧 inode、链接别名、管道阻塞和启动瞬间不可用后不再发布。读端复核已缓存对象，发布端仅在既有活动事件重试，休眠停表。`shm.main.before`、`shm.main.1`、`shm.main.2`、`hub.shm.before`、`hub.shm.1` 覆盖 mmap、pread/pwrite、文件截短、原子发布和核验失败后恢复。退避间隔用合成时钟，未测手机能耗。 |
