@@ -48,11 +48,19 @@ if [ "${UPDATE_TESTDATA:-0}" = "1" ]; then
     mock_teardown
 fi
 
+# 仅设备类使用与 Go 一致的 prio 3。隔离 Linux 来宾验证初建和调速后
+# 的实际优先级、速率与 quantum；防止默认值和较低的上行速率混用。
 test_start "app_qos: golden(设备规则命令序列)不是空壳"
 if [ -f "$AQ_GOLDEN" ] && [ "$(wc -l < "$AQ_GOLDEN")" -ge 100 ] \
    && ! grep -q '^tc|qdisc show dev .* parent ' "$AQ_GOLDEN" \
    && grep -q '^tc|class add dev wlan2 parent 1:1 classid 1:5 htb' "$AQ_GOLDEN" \
    && grep -q '^tc|class change dev wlan2 parent 1:1 classid 1:5 htb rate 10000kbit' "$AQ_GOLDEN" \
+   && grep -q '^tc|class add dev ifb0 parent 1:1 classid 1:5 htb .* quantum 60000 prio 3$' "$AQ_GOLDEN" \
+   && grep -q '^tc|class change dev ifb0 parent 1:1 classid 1:5 htb rate 2000kbit .* quantum 25000 prio 3$' "$AQ_GOLDEN" \
+   && grep -q '^tc|class add dev wlan2 parent 1:1 classid 1:5 htb .* quantum 60000 prio 3$' "$AQ_GOLDEN" \
+   && grep -q '^tc|class change dev wlan2 parent 1:1 classid 1:5 htb rate 10000kbit .* quantum 60000 prio 3$' "$AQ_GOLDEN" \
+   && grep -q '^tc|class add dev wlan2 parent 1:1 classid 1:100 htb .* quantum 60000 prio 3$' "$AQ_GOLDEN" \
+   && grep -q '^tc|class change dev wlan2 parent 1:1 classid 1:100 htb rate 3000kbit .* quantum 37500 prio 3$' "$AQ_GOLDEN" \
    && grep -q '^tc|qdisc replace dev wlan2 parent 1:5 handle 1005: netem delay 25ms 10ms' "$AQ_GOLDEN" \
    && grep -q '^tc|qdisc replace dev ifb0 parent 1:5 handle 2005: netem delay 25ms 10ms' "$AQ_GOLDEN" \
    && grep -q '^tc|qdisc replace dev wlan2 parent 1:5 handle 3005: cake' "$AQ_GOLDEN" \
@@ -72,7 +80,7 @@ if diff "$AQ_GOLDEN" "$AQ_TD.now" > "$AQ_TD.diff" 2>&1; then
     test_pass
 else
     test_fail "与已审核样本不一致:
-$(head -20 "$AQ_TD.diff")"
+$(head -60 "$AQ_TD.diff")"
 fi
 mock_teardown
 rm -f "$AQ_TD.now" "$AQ_TD.diff"

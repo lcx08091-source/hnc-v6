@@ -37,7 +37,7 @@ tc|qdisc show dev ifb0
 tc|class show dev ifb0
 tc|filter show dev wlan2 ingress
 tc|class show dev ifb0
-tc|class add dev ifb0 parent 1:1 classid 1:5 htb rate 1000mbit ceil 1000mbit burst 200k cburst 200k
+tc|class add dev ifb0 parent 1:1 classid 1:5 htb rate 1000mbit ceil 1000mbit burst 200k cburst 200k quantum 60000 prio 3
 tc|class show dev ifb0
 tc|qdisc show dev ifb0
 tc|class show dev ifb0
@@ -55,7 +55,7 @@ tc|filter show dev ifb0 parent 1:
 tc|filter show dev ifb0 parent 1:
 tc|filter add dev ifb0 parent 1: protocol all pref 1 handle 0x00850000/0x00ff0000 fw flowid 1:5
 tc|filter show dev ifb0 parent 1:
-tc|class change dev ifb0 parent 1:1 classid 1:5 htb rate 2000kbit ceil 2000kbit burst 16k cburst 16k quantum 25000
+tc|class change dev ifb0 parent 1:1 classid 1:5 htb rate 2000kbit ceil 2000kbit burst 16k cburst 16k quantum 25000 prio 3
 tc|class show dev ifb0
 tc|class show dev ifb0
 tc|qdisc show dev ifb0
@@ -77,7 +77,7 @@ ip|link show wlan2
 ip|link show wlan2
 tc|qdisc show dev wlan2
 tc|class show dev wlan2
-tc|class add dev wlan2 parent 1:1 classid 1:5 htb rate 1000mbit ceil 1000mbit burst 200k cburst 200k
+tc|class add dev wlan2 parent 1:1 classid 1:5 htb rate 1000mbit ceil 1000mbit burst 200k cburst 200k quantum 60000 prio 3
 tc|class show dev wlan2
 tc|qdisc show dev wlan2
 tc|class show dev wlan2
@@ -95,7 +95,7 @@ tc|filter show dev wlan2 parent 1:
 tc|filter show dev wlan2 parent 1:
 tc|filter add dev wlan2 parent 1: protocol all pref 1 handle 0x00850000/0x00ff0000 fw flowid 1:5
 tc|filter show dev wlan2 parent 1:
-tc|class change dev wlan2 parent 1:1 classid 1:5 htb rate 10000kbit ceil 10000kbit burst 25k cburst 25k quantum 60000
+tc|class change dev wlan2 parent 1:1 classid 1:5 htb rate 10000kbit ceil 10000kbit burst 25k cburst 25k quantum 60000 prio 3
 tc|class show dev wlan2
 tc|class show dev wlan2
 tc|qdisc show dev wlan2
@@ -215,7 +215,7 @@ ip|link show wlan2
 ip|link show wlan2
 tc|qdisc show dev wlan2
 tc|class show dev wlan2
-tc|class add dev wlan2 parent 1:1 classid 1:100 htb rate 1000mbit ceil 1000mbit burst 200k cburst 200k
+tc|class add dev wlan2 parent 1:1 classid 1:100 htb rate 1000mbit ceil 1000mbit burst 200k cburst 200k quantum 60000 prio 3
 tc|class show dev wlan2
 tc|qdisc show dev wlan2
 tc|class show dev wlan2
@@ -232,7 +232,7 @@ tc|filter show dev wlan2 parent 1:
 tc|filter show dev wlan2 parent 1:
 tc|filter add dev wlan2 parent 1: protocol all pref 1 handle 0x00810000/0x00ff0000 fw flowid 1:100
 tc|filter show dev wlan2 parent 1:
-tc|class change dev wlan2 parent 1:1 classid 1:100 htb rate 3000kbit ceil 3000kbit burst 16k cburst 16k quantum 37500
+tc|class change dev wlan2 parent 1:1 classid 1:100 htb rate 3000kbit ceil 3000kbit burst 16k cburst 16k quantum 37500 prio 3
 tc|class show dev wlan2
 tc|class show dev wlan2
 tc|qdisc show dev wlan2
