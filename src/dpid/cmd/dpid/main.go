@@ -568,6 +568,7 @@ func resolveAppLabelDex() string {
 }
 
 type Config struct {
+	invalidConfig  bool
 	Iface          string `json:"iface,omitempty"`
 	Snaplen        int    `json:"snaplen,omitempty"`
 	RcvBufBytes    int    `json:"rcv_buf_bytes,omitempty"`
@@ -1897,6 +1898,9 @@ func canCapture(cfg Config, pr probe.Result) bool {
 }
 
 func decideMode(cfg Config, pr probe.Result) (Mode, string) {
+	if cfg.invalidConfig {
+		return ModeBlind, "invalid capture configuration"
+	}
 	if cfg.DisableCapture {
 		return ModeDisabled, "disable_capture=true"
 	}
@@ -2030,22 +2034,74 @@ func startHotspotHintInotifyFull(ctx context.Context, runDir string, onWake func
 }
 
 func loadConfig(path string) Config {
-	cfg := defaultConfig()
-	b, err := os.ReadFile(path)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			log.Printf("WARN: read config %s: %v", path, err)
-		}
+	cfg, err := readCaptureConfig(path)
+	if err == nil {
 		return cfg
+	}
+	// 配置存在但损坏时不能推测用户同意抓包，恢复合法配置并重启即可重新评估。
+	log.Printf("WARN: invalid capture config %s: %v; hotspot capture suspended", path, err)
+	cfg = defaultConfig()
+	cfg.invalidConfig = true
+	cfg.DisableCapture = true
+	return cfg
+}
+
+func readCaptureConfig(path string) (Config, error) {
+	cfg := defaultConfig()
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if os.IsNotExist(err) {
+		return cfg, nil
+	}
+	if err != nil {
+		return cfg, err
+	}
+	defer f.Close()
+	const maxBytes = 1 << 20
+	info, err := f.Stat()
+	if err != nil {
+		return cfg, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxBytes {
+		return cfg, errors.New("invalid capture configuration file")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return cfg, err
+	}
+	if len(b) > maxBytes {
+		return cfg, errors.New("capture configuration too large")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(b, &fields); err != nil {
+		return cfg, err
+	}
+	if fields == nil {
+		return cfg, errors.New("capture configuration must be an object")
+	}
+	for key, value := range fields {
+		if strings.EqualFold(key, "disable_capture") && string(value) == "null" {
+			return cfg, errors.New("invalid disable_capture value")
+		}
 	}
 	var raw Config
 	if err := json.Unmarshal(b, &raw); err != nil {
-		log.Printf("WARN: parse config %s: %v (using defaults)", path, err)
-		return cfg
+		return cfg, err
 	}
-	if raw.Iface != "" {
-		cfg.Iface = raw.Iface
+	if err := capture.ValidateOptions(capture.Options{Iface: raw.Iface, Snaplen: raw.Snaplen, RcvBufBytes: raw.RcvBufBytes}); err != nil {
+		return cfg, err
 	}
+	if raw.RunDir != "" {
+		clean := filepath.Clean(raw.RunDir)
+		if !filepath.IsAbs(raw.RunDir) || clean == "/" || clean != strings.TrimRight(raw.RunDir, "/") || strings.IndexByte(clean, 0) >= 0 {
+			return cfg, errors.New("invalid run_dir path")
+		}
+		if fi, err := os.Lstat(clean); err == nil && !fi.IsDir() || err != nil && !os.IsNotExist(err) {
+			return cfg, errors.New("invalid run_dir directory")
+		}
+		cfg.RunDir = clean
+	}
+	cfg.Iface = raw.Iface
+	cfg.DisableCapture = raw.DisableCapture
 	if raw.Snaplen > 0 {
 		cfg.Snaplen = raw.Snaplen
 	}
@@ -2055,19 +2111,18 @@ func loadConfig(path string) Config {
 	if raw.LogLevel != "" {
 		cfg.LogLevel = raw.LogLevel
 	}
-	if raw.RunDir != "" {
-		cfg.RunDir = raw.RunDir
-	}
-	if raw.DisableCapture {
-		cfg.DisableCapture = true
-	}
-	return cfg
+	return cfg, nil
 }
 
 func acquireLock(path string) (int, error) {
-	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC, 0o644)
+	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o644)
 	if err != nil {
 		return -1, fmt.Errorf("open %s: %w", path, err)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		_ = syscall.Close(fd)
+		return -1, fmt.Errorf("invalid lock file: %s", path)
 	}
 	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = syscall.Close(fd)

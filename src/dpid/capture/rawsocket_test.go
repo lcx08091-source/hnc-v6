@@ -59,3 +59,16 @@ func TestRun_ReturnsErrReboundAfterSwap(t *testing.T) {
 		t.Fatal("Close 后新 fd 应已关闭")
 	}
 }
+
+func TestCaptureOptionBoundsBeforeSocketCreation(t *testing.T) {
+	for _, opts := range []Options{{Iface: "wlan2", Snaplen: 1 << 30}, {Iface: "../wlan2"}, {Iface: "wlan2", RcvBufBytes: 1 << 30}, {Iface: "wlan2", Snaplen: -1}} {
+		if err := ValidateOptions(opts); err == nil {
+			t.Errorf("accepted invalid options %+v", opts)
+		}
+	}
+	for _, opts := range []Options{{Iface: "wlan2", Snaplen: 1024, RcvBufBytes: 4 << 20}, {Iface: "ap0"}, {Iface: "wlan1", Snaplen: 65535}} {
+		if err := ValidateOptions(opts); err != nil {
+			t.Errorf("rejected valid options %+v: %v", opts, err)
+		}
+	}
+}
