@@ -125,6 +125,22 @@ for item in sample:data/stats_raw.jsonl sample:run/stats_last_date sample:run/st
     done
 done
 
+for len in 64 65; do
+    test_start "采样和归档与时钟辅助共用 64 字节高水位上限 ($len)"
+    stats620_seed
+    stats620_raw
+    printf "%$((len-1))s\n" "$now" > "$st/data/clock_hwm"
+    echo "$mid" > "$marker"
+    if [ "$len" = 64 ]; then
+        if stats620_call sample && grep -qx "$today" "$marker" &&
+            grep -Fq '"rx":500,"tx":40' "$daily" && grep -Fq '"rx":41,"tx":14' "$raw"; then test_pass
+        else test_fail "合法的高水位因采样器或归档器的额外限制被误拒"; fi
+    elif stats620_rejected sample && stats620_rejected rollup "$mid" &&
+        cmp -s "$st/original-raw" "$raw" && cmp -s "$st/original-daily" "$daily" &&
+        grep -qx "$mid" "$marker"; then test_pass
+    else test_fail "高水位超限仍写入或推动日期"; fi
+done
+
 test_start "采样写失败后不可初始化跨日标志，修复后可重试"
 stats620_seed
 mkdir "$raw"

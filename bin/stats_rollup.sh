@@ -81,7 +81,7 @@ _stats_prepare() {
         [ ! -L "$path" ] && { [ -d "$path" ] || mkdir -p "$path"; } || return 1
     done
     _stats_file "$LOG" && _stats_file "$RAW_FILE" && _stats_file "$DEVICES_FILE" 4194304 &&
-        _stats_file "$HNC_DIR/data/clock_hwm" 32 && _stats_file "$HNC_DIR/run/stats_raw.lock"
+        _stats_file "$HNC_DIR/data/clock_hwm" 64 && _stats_file "$HNC_DIR/run/stats_raw.lock"
 }
 
 # 新版始终用原子 mkdir 互斥，即使两个写入器看到的 PATH 不同也能串行。
