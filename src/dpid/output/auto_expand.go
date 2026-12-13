@@ -559,15 +559,7 @@ func loadExistingExpansions() (map[string]autoExpandedRule, error) {
 	return out, nil
 }
 
-// invalidateRuleCache forces classifyHost to reload rules from disk on its
-// next call, picking up our new _auto_expanded.json entries.
-//
-// The cache in rule.go is keyed by mtime+size of the rules dir, but since
-// we just wrote a file inside that dir, the dir's mtime updated and the
-// next loadL3Rules() will recompile.
-//
-// We don't need a function here; loadL3Rules() handles it. This is a
-// docstring placeholder for the design intent.
+// 递增版本使下一次分类立即刷新，即使更新前后的文件大小、时间或路径相同。
 func invalidateRuleCache() {
 	bumpRuleReloadGen()
 	BumpCompiledFPGen()

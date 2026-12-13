@@ -27,11 +27,14 @@ import (
 //   - 同一后缀被多条规则声明时, 规则列表中靠前的胜出(旧实现 len > bestLen
 //     严格大于, 先到先得)。
 func classifyHost(host string) (l3Rule, bool) {
+	return loadL3Rules().classifyHost(host)
+}
+
+func (lr loadedRules) classifyHost(host string) (l3Rule, bool) {
 	host = normalizeName(host)
 	if host == "" {
 		return l3Rule{}, false
 	}
-	lr := loadL3Rules()
 	idx := hostIndexFor(lr)
 	if i, ok := idx.lookup(host); ok {
 		return lr.rules[i], true
@@ -46,6 +49,9 @@ func classifyHost(host string) (l3Rule, bool) {
 type hostIndex struct {
 	rulesSeq uint64
 	rulesLen int
+	byExact  map[string][2]int32
+	ipv4     []int
+	ipv6     []int
 	bySuffix map[string][2]int32 // [PrioritySpecific, PriorityFallback] → 规则下标, -1 = 无
 }
 
@@ -53,6 +59,9 @@ var hostIndexCache atomic.Pointer[hostIndex]
 
 // hostIndexFor 使用单调递增序号 lr.seq 判断规则是否重载（根治切片底层数组复用的 ABA 漏重建漏洞）。
 func hostIndexFor(lr loadedRules) *hostIndex {
+	if lr.index != nil {
+		return lr.index
+	}
 	if cur := hostIndexCache.Load(); cur != nil && cur.rulesSeq != 0 && cur.rulesSeq == lr.seq && cur.rulesLen == len(lr.rules) {
 		return cur
 	}
@@ -63,32 +72,60 @@ func hostIndexFor(lr loadedRules) *hostIndex {
 
 func buildHostIndex(rules []l3Rule, seq uint64) *hostIndex {
 	idx := &hostIndex{rulesSeq: seq, rulesLen: len(rules), bySuffix: make(map[string][2]int32, 1024)}
-	for i := range rules {
-		r := &rules[i]
-		pri := 0
-		switch r.Priority {
-		case PrioritySpecific:
-			pri = 0
-		case PriorityFallback:
-			pri = 1
-		default:
-			continue // 旧实现只遍历这两个桶, 其余优先级永不命中
-		}
-		for _, suf := range r.Suffixes {
-			// 与旧实现相同的逐后缀规范化。
-			suf = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(suf), "."))
+	add := func(table map[string][2]int32, names []string, i int) {
+		pri := rules[i].Priority
+		for _, v := range names {
+			suf := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(v), "."))
 			if suf == "" {
 				continue
 			}
-			slot, ok := idx.bySuffix[suf]
+			slot, ok := table[suf]
 			if !ok {
 				slot = [2]int32{-1, -1}
 			}
-			if slot[pri] < 0 || (r.userCustom && !rules[slot[pri]].userCustom) { // 普通规则先到先得; 99-user-custom 优先覆盖非自定义规则
+			if slot[pri] < 0 || (rules[i].userCustom && !rules[slot[pri]].userCustom) {
 				slot[pri] = int32(i)
 			}
-			idx.bySuffix[suf] = slot
+			table[suf] = slot
 		}
+	}
+	// 域名和 IP 使用同一优先级。仅扫描含对应地址族匹配器的规则，
+	// 避免让数百条纯域名规则参与每次流量归属。
+	for _, pri := range []PriorityClass{PrioritySpecific, PriorityFallback} {
+		for _, custom := range []bool{true, false} {
+			for i := range rules {
+				r := &rules[i]
+				if r.Priority != pri || r.userCustom != custom {
+					continue
+				}
+				if len(r.IPMatchers) > 0 {
+					idx.ipv4 = append(idx.ipv4, i)
+				}
+				if len(r.IPv6Matchers) > 0 {
+					idx.ipv6 = append(idx.ipv6, i)
+				}
+				add(idx.bySuffix, r.Suffixes, i)
+				if len(r.ExactDomains) > 0 {
+					if idx.byExact == nil {
+						idx.byExact = make(map[string][2]int32)
+					}
+					add(idx.byExact, r.ExactDomains, i)
+				}
+			}
+		}
+	}
+	// 等长同优先级时精确域名优先；用户后缀仍可覆盖非用户的同名精确规则。
+	for name, exact := range idx.byExact {
+		suf, ok := idx.bySuffix[name]
+		if !ok {
+			continue
+		}
+		for pri, i := range exact {
+			if i >= 0 && suf[pri] >= 0 && rules[suf[pri]].userCustom && !rules[i].userCustom {
+				exact[pri] = suf[pri]
+			}
+		}
+		idx.byExact[name] = exact
 	}
 	return idx
 }
@@ -96,6 +133,9 @@ func buildHostIndex(rules []l3Rule, seq uint64) *hostIndex {
 // lookup 返回命中规则下标。先在 Specific 桶里找最长后缀, 找不到再找 Fallback。
 func (idx *hostIndex) lookup(host string) (int, bool) {
 	for pri := 0; pri < 2; pri++ {
+		if slot, ok := idx.byExact[host]; ok && slot[pri] >= 0 {
+			return int(slot[pri]), true
+		}
 		tail := host
 		for {
 			if slot, ok := idx.bySuffix[tail]; ok && slot[pri] >= 0 {
@@ -122,21 +162,7 @@ func classifyFlowIP(remoteIP net.IP, proto matchProto, port uint16) (l3Rule, boo
 	if v4 == nil {
 		return l3Rule{}, false
 	}
-	rules := loadL3Rules().rules
-
-	for _, want := range []PriorityClass{PrioritySpecific, PriorityFallback} {
-		for _, r := range rules {
-			if r.Priority != want {
-				continue
-			}
-			for i := range r.IPMatchers {
-				if r.IPMatchers[i].matches(v4, proto, port) {
-					return r, true
-				}
-			}
-		}
-	}
-	return l3Rule{}, false
+	return loadL3Rules().classifyIP(v4, proto, port, false)
 }
 
 // classifyFlowIPv6 looks up an IPv6 endpoint against rule ipv6_matchers.
@@ -147,17 +173,24 @@ func classifyFlowIPv6(remoteIP net.IP, proto matchProto, port uint16) (l3Rule, b
 	if remoteIP.To4() != nil {
 		return l3Rule{}, false // it's actually v4
 	}
-	rules := loadL3Rules().rules
+	return loadL3Rules().classifyIP(remoteIP, proto, port, true)
+}
 
-	for _, want := range []PriorityClass{PrioritySpecific, PriorityFallback} {
-		for _, r := range rules {
-			if r.Priority != want {
-				continue
-			}
-			for i := range r.IPv6Matchers {
-				if r.IPv6Matchers[i].matches(remoteIP, proto, port) {
-					return r, true
-				}
+func (lr loadedRules) classifyIP(addr net.IP, proto matchProto, port uint16, v6 bool) (l3Rule, bool) {
+	index := hostIndexFor(lr)
+	ids := index.ipv4
+	if v6 {
+		ids = index.ipv6
+	}
+	for _, i := range ids {
+		r := &lr.rules[i]
+		matchers := r.IPMatchers
+		if v6 {
+			matchers = r.IPv6Matchers
+		}
+		for j := range matchers {
+			if matchers[j].matches(addr, proto, port) {
+				return *r, true
 			}
 		}
 	}

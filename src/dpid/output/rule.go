@@ -34,7 +34,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
+	"time"
 )
 
 const (
@@ -73,6 +75,7 @@ type l3Rule struct {
 	Category      string
 	Priority      PriorityClass
 	Suffixes      []string
+	ExactDomains  []string
 	IPMatchers    []ipMatcher
 	IPv6Matchers  []ipMatcher
 	SubCategories []subCategory
@@ -128,10 +131,12 @@ func (m *ipMatcher) matches(ip net.IP, proto matchProto, port uint16) bool {
 	if !m.Net.Contains(ip) {
 		return false
 	}
-	if m.Proto != protoAny && proto != protoAny {
-		if !protoCompatible(m.Proto, proto) {
-			return false
-		}
+	if m.Proto != protoAny && !protoCompatible(m.Proto, proto) {
+		return false
+	}
+	// IANA Dynamic/Private Ports (49152–65535)。未知端口不得命中受限规则。
+	if m.PortsPattern == "dynamic_high" && port < 49152 {
+		return false
 	}
 	if len(m.Ports) == 0 {
 		return true
@@ -280,64 +285,68 @@ type loadedRules struct {
 	seq     uint64
 	version string
 	rules   []l3Rule
+	index   *hostIndex
 }
 
-var ruleSeqGen uint64 = 1
+// 规则文件通过原子替换及已有的 reload 通道发布。轮询只兜底手工变更，
+// 不在每个 DNS、TLS、HTTP 事件或流量包上重新列目录、排序和逐文件 stat。
+const ruleRefreshEvery = 5 * time.Second
 
-var ruleCache = struct {
-	sync.Mutex
-	mtime  int64
-	size   int64
-	digest uint64
-	val    loadedRules
-}{val: loadedRules{seq: 1, version: "builtin-v6", rules: builtinRules}}
+type ruleSnapshot struct {
+	loadedRules
+	generation uint64
+	digest     uint64
+	refreshAt  time.Time
+}
 
-// currentL3RuleVersion returns the version tag (refreshing if mtime changed).
-func currentL3RuleVersion() string {
-	lr := loadL3Rules()
-	if lr.version == "" {
-		return "builtin-v6"
+type ruleSource struct {
+	dir     string
+	mu      sync.Mutex
+	current atomic.Pointer[ruleSnapshot]
+}
+
+var ruleSeqGen atomic.Uint64
+var systemRules = ruleSource{dir: externalRulesDir}
+var fallbackRules = indexedRules("builtin-v6", builtinRules)
+
+func indexedRules(version string, rules []l3Rule) loadedRules {
+	seq := ruleSeqGen.Add(1)
+	return loadedRules{seq: seq, version: version, rules: rules, index: buildHostIndex(rules, seq)}
+}
+
+func currentL3RuleVersion() string { return loadL3Rules().version }
+
+func loadL3Rules() loadedRules { return systemRules.load(time.Now()) }
+
+func (src *ruleSource) load(now time.Time) loadedRules {
+	gen := currentRuleReloadGen()
+	if r := src.current.Load(); r != nil && r.generation == gen && now.Before(r.refreshAt) {
+		return r.loadedRules
 	}
-	return lr.version
-}
-
-// loadL3Rules loads etc/dpi_rules.d/; builtinRules when the dir is missing,
-// empty or unusable so dpid always has a working set.
-func loadL3Rules() loadedRules {
-	if lr, ok := loadL3RulesFromDir(); ok {
-		return lr
+	// 仅一次冷加载。不可变快照整体发布，其余读者不会看见一半旧一半新。
+	src.mu.Lock()
+	defer src.mu.Unlock()
+	gen = currentRuleReloadGen()
+	prev := src.current.Load()
+	if prev != nil && prev.generation == gen && now.Before(prev.refreshAt) {
+		return prev.loadedRules
 	}
-	return loadedRules{version: "builtin-v6", rules: builtinRules}
+	next := &ruleSnapshot{generation: gen, refreshAt: now.Add(ruleRefreshEvery)}
+	if !src.loadFromDir(prev, next) {
+		next.loadedRules = fallbackRules
+	}
+	src.current.Store(next)
+	return next.loadedRules
 }
 
-// loadL3RulesFromDir tries the dpi_rules.d/ glob path.
-//
-// Returns (rules, true) on success.
-// Returns (_, false) when the directory does not exist, contains no usable
-// subset files, or yields zero compiled rules — in all these cases the
-// caller falls back to builtinRules. A subset file that fails to parse
-// is skipped with a WARN log but does NOT cause a fallback: partial loads
-// are acceptable, since some rules > zero rules.
-//
-// Cache: keyed on (max child mtime, sum of child sizes) plus the "external-d:"
-// version prefix (the initial builtin entry never matches).
-//
-// v5.9.0 two-pass load: this function is on the per-packet classify hot path
-// (RecordDNS/RecordTLS/RecordFlow → classifyHost → loadL3Rules), and the old
-// single-pass shape did ReadFile+Unmarshal on every subset BEFORE the cache
-// check — the cache only saved the compile step, never the I/O. Now pass 1
-// stats every file (cheap), the cache check runs on the aggregate key, and
-// pass 2 (read+parse) happens only on a cache miss. The (mtime,size) key is
-// computed identically to before: oversized files still contribute their
-// size to the key even though their content is skipped.
-func loadL3RulesFromDir() (loadedRules, bool) {
-	st, err := os.Stat(externalRulesDir)
+func (src *ruleSource) loadFromDir(prev, next *ruleSnapshot) bool {
+	st, err := os.Lstat(src.dir)
 	if err != nil || !st.IsDir() {
-		return loadedRules{}, false
+		return false
 	}
-	files, err := filepath.Glob(filepath.Join(externalRulesDir, "*.json"))
+	files, err := filepath.Glob(filepath.Join(src.dir, "*.json"))
 	if err != nil || len(files) == 0 {
-		return loadedRules{}, false
+		return false
 	}
 	// Filename prefix (00- .. 99-) controls merge precedence. sort.Strings
 	// gives lexicographic order which matches the proposal's intent
@@ -368,8 +377,6 @@ func loadL3RulesFromDir() (loadedRules, bool) {
 
 	// Pass 1: stat + FNV-1a 结构摘要(含文件数、文件名、大小、纳秒 mtime, 彻底修复删空文件或 mtime 遮蔽漏检)。
 	var (
-		aggrMtime  int64
-		aggrSize   int64
 		aggrDigest uint64 = 14695981039346656037
 		readable          = make([]string, 0, len(files))
 	)
@@ -378,16 +385,19 @@ func loadL3RulesFromDir() (loadedRules, bool) {
 		aggrDigest *= 1099511628211
 	}
 	for _, f := range files {
-		fst, err := os.Stat(f)
+		fst, err := os.Lstat(f)
 		if err != nil {
 			log.Printf("WARN dpi_rules.d: stat %s err=%v (skipping subset)", f, err)
 			continue
 		}
-		mt := fst.ModTime().UnixNano()
-		if mt > aggrMtime {
-			aggrMtime = mt
+		if !fst.Mode().IsRegular() {
+			continue
 		}
-		aggrSize += fst.Size()
+		mt := fst.ModTime().UnixNano()
+		// 有些安装器保留 mtime。同尺寸的原子替换仍有新 inode。
+		if st, ok := fst.Sys().(*syscall.Stat_t); ok {
+			mixU64(uint64(st.Ino))
+		}
 		for _, ch := range []byte(filepath.Base(f)) {
 			mixU64(uint64(ch))
 		}
@@ -402,17 +412,11 @@ func loadL3RulesFromDir() (loadedRules, bool) {
 	}
 	mixU64(uint64(len(readable)))
 
-	gen := currentRuleReloadGen()
-	mixU64(gen)
-	ruleCache.Lock()
-	if ruleCache.mtime == aggrMtime && ruleCache.size == aggrSize && ruleCache.digest == aggrDigest &&
-		len(ruleCache.val.rules) > 0 &&
-		strings.HasPrefix(ruleCache.val.version, "external-d:") {
-		v := ruleCache.val
-		ruleCache.Unlock()
-		return v, true
+	next.digest = aggrDigest
+	if prev != nil && prev.generation == next.generation && prev.digest == aggrDigest && prev.seq != fallbackRules.seq {
+		next.loadedRules = prev.loadedRules
+		return true
 	}
-	ruleCache.Unlock()
 
 	// Pass 2: read+parse, cache miss only.
 	var (
@@ -423,6 +427,7 @@ func loadL3RulesFromDir() (loadedRules, bool) {
 	for _, f := range readable {
 		b, err := readRuleSubset(f)
 		if err != nil || len(b) == 0 {
+			next.digest = 0 // 权限或 I/O 暂时失败，下一次刷新继续尝试。
 			log.Printf("WARN dpi_rules.d: read %s err=%v (skipping subset)", f, err)
 			continue
 		}
@@ -443,17 +448,14 @@ func loadL3RulesFromDir() (loadedRules, bool) {
 		usableFiles++
 	}
 
-	// No usable subset → builtin. We do NOT cache "empty dir"
-	// because tomorrow the user might drop a subset file in and we want
-	// the next load to pick it up. (This check must stay after the read
-	// pass: stat-time knowledge alone cannot tell usable from unparsable.)
+	// 暂时不可读或全空时使用内置规则，下次刷新仍可自动恢复。
 	if usableFiles == 0 || len(allRules) == 0 {
-		return loadedRules{}, false
+		return false
 	}
 
 	compiled := compileExternalRules(allRules)
 	if len(compiled) == 0 {
-		return loadedRules{}, false
+		return false
 	}
 
 	compiledIDs := make(map[string]struct{}, len(compiled))
@@ -475,17 +477,8 @@ func loadL3RulesFromDir() (loadedRules, bool) {
 	if len(versionParts) == 0 {
 		version = "external-d:" // unnamed subsets
 	}
-	lr := loadedRules{version: version, rules: merged}
-
-	ruleCache.Lock()
-	ruleSeqGen++
-	lr.seq = ruleSeqGen
-	ruleCache.mtime = aggrMtime
-	ruleCache.size = aggrSize
-	ruleCache.digest = aggrDigest
-	ruleCache.val = lr
-	ruleCache.Unlock()
-	return lr, true
+	next.loadedRules = indexedRules(version, merged)
+	return true
 }
 
 // compileExternalRules turns the loose external schema into compiled l3Rule.
@@ -514,9 +507,12 @@ func compileExternalRules(in []externalRule) []l3Rule {
 		// Suffixes: from .Suffixes, .Domains, and legacy .Matchers entries.
 		suffixes := normalizeSuffixList(r.Suffixes)
 		suffixes = append(suffixes, normalizeSuffixList(r.Domains)...)
+		var exact []string
 		for _, m := range r.Matchers {
-			t := strings.ToLower(strings.TrimSpace(m.Type))
-			if t == "domain_suffix" || t == "sni_suffix" || t == "suffix" || t == "domain" || t == "exact_domain" {
+			switch strings.ToLower(strings.TrimSpace(m.Type)) {
+			case "exact_domain":
+				exact = append(exact, normalizeSuffixList([]string{m.Value})...)
+			case "domain_suffix", "sni_suffix", "suffix", "domain":
 				suffixes = append(suffixes, normalizeSuffixList([]string{m.Value})...)
 			}
 		}
@@ -526,7 +522,7 @@ func compileExternalRules(in []externalRule) []l3Rule {
 		ipv6ms := compileIPMatchers(r.IPv6Matchers, true)
 		subs := compileSubCategories(r.SubCategories)
 
-		if len(suffixes) == 0 && len(ipms) == 0 && len(ipv6ms) == 0 {
+		if len(suffixes) == 0 && len(exact) == 0 && len(ipms) == 0 && len(ipv6ms) == 0 {
 			continue
 		}
 
@@ -537,6 +533,7 @@ func compileExternalRules(in []externalRule) []l3Rule {
 			Category:      cat,
 			Priority:      priorityFromString(r.Priority),
 			Suffixes:      suffixes,
+			ExactDomains:  uniqueStrings(exact),
 			IPMatchers:    ipms,
 			IPv6Matchers:  ipv6ms,
 			SubCategories: subs,
@@ -684,6 +681,7 @@ func attachChildRules(in []l3Rule) []l3Rule {
 	// 成环的链上每个节点都会返回 -1(环里任一节点出发都回到自己), 链尾挂到环上
 	// 的节点在跟到环时也会因过深返回 -1 —— 都保持独立。
 	extraSuf := map[int][]string{}
+	extraExact := map[int][]string{}
 	extraIP := map[int][]ipMatcher{}
 	extraIP6 := map[int][]ipMatcher{}
 	for i, t := range target {
@@ -695,6 +693,7 @@ func attachChildRules(in []l3Rule) []l3Rule {
 			continue
 		}
 		extraSuf[t] = append(extraSuf[t], in[i].Suffixes...)
+		extraExact[t] = append(extraExact[t], in[i].ExactDomains...)
 		extraIP[t] = append(extraIP[t], in[i].IPMatchers...)
 		extraIP6[t] = append(extraIP6[t], in[i].IPv6Matchers...)
 	}
@@ -706,6 +705,9 @@ func attachChildRules(in []l3Rule) []l3Rule {
 		r := in[i]
 		if add, ok := extraSuf[i]; ok {
 			r.Suffixes = uniqueStrings(append(append(make([]string, 0, len(r.Suffixes)+len(add)), r.Suffixes...), add...))
+			if extra := extraExact[i]; len(extra) > 0 {
+				r.ExactDomains = uniqueStrings(append(append([]string(nil), r.ExactDomains...), extra...))
+			}
 			if ips := extraIP[i]; len(ips) > 0 {
 				r.IPMatchers = append(append(make([]ipMatcher, 0, len(r.IPMatchers)+len(ips)), r.IPMatchers...), ips...)
 			}
@@ -737,17 +739,30 @@ func compileIPMatchers(in []externalIPMatcher, wantV6 bool) []ipMatcher {
 		if !wantV6 && !is4 {
 			continue
 		}
+		// 未知协议、端口模式、全部非法的非空端口列表都不能退化为通配。
+		protoText := strings.ToLower(strings.TrimSpace(m.Proto))
+		proto := protoFromString(protoText)
+		if proto == protoAny && protoText != "" && protoText != "any" {
+			continue
+		}
+		pattern := strings.ToLower(strings.TrimSpace(m.PortsPattern))
+		if pattern != "" && pattern != "dynamic_high" {
+			continue
+		}
 		ports := make([]uint16, 0, len(m.Ports))
 		for _, p := range m.Ports {
 			if p > 0 && p <= 0xffff {
 				ports = append(ports, uint16(p))
 			}
 		}
+		if len(ports) == 0 && len(m.Ports) != 0 {
+			continue
+		}
 		out = append(out, ipMatcher{
 			Net:          ipnet,
-			Proto:        protoFromString(m.Proto),
+			Proto:        proto,
 			Ports:        ports,
-			PortsPattern: strings.TrimSpace(m.PortsPattern),
+			PortsPattern: pattern,
 			Purpose:      strings.TrimSpace(m.Purpose),
 		})
 		if len(out) >= 32 {
