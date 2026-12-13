@@ -476,6 +476,15 @@ func CheckClsactBPF(ifindex int, mapPinPath string) (ClsactStatus, error) {
 	return st, nil
 }
 
+// NLMSG_DONE 的可选状态码为 0 代表正常结束，只有 NLMSG_ERROR
+// 带 0 才是这里不期望出现的 ACK。短状态或非零状态均不可信。
+func decodeNlMsgDone(msg []byte) error {
+	if len(msg) == nlMsgHdrLen || (len(msg) >= nlMsgHdrLen+4 && binary.LittleEndian.Uint32(msg[nlMsgHdrLen:]) == 0) {
+		return nil
+	}
+	return decodeNlMsgError(msg)
+}
+
 func decodeNlMsgError(msg []byte) error {
 	if len(msg) < nlMsgHdrLen+4 {
 		return errors.New("nlroute: truncated nlmsgerr")
@@ -536,10 +545,8 @@ func parseTCObjectsSeq(b []byte, wantSeq uint32, messageType uint16) ([]Qdisc, b
 		case syscall.NLMSG_OVERRUN:
 			return nil, false, errors.New("nlroute: traffic-control dump overrun")
 		case nlMsgDone:
-			if len(msg) > nlMsgHdrLen {
-				if err := decodeNlMsgError(msg); err != nil {
-					return nil, false, err
-				}
+			if err := decodeNlMsgDone(msg); err != nil {
+				return nil, false, err
 			}
 			return out, true, nil
 		case nlMsgError:
@@ -618,10 +625,8 @@ func parseFilterMsgsSeq(b []byte, wantSeq uint32) ([]TFilter, bool, error) {
 		case syscall.NLMSG_OVERRUN:
 			return nil, false, errors.New("nlroute: traffic-control dump overrun")
 		case nlMsgDone:
-			if len(msg) > nlMsgHdrLen {
-				if err := decodeNlMsgError(msg); err != nil {
-					return nil, false, err
-				}
+			if err := decodeNlMsgDone(msg); err != nil {
+				return nil, false, err
 			}
 			return out, true, nil
 		case nlMsgError:

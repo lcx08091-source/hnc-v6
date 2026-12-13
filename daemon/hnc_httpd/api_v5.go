@@ -77,6 +77,10 @@ type configResp struct {
 func (s *server) apiConfig(w http.ResponseWriter, r *http.Request) {
 	resp := configResp{ClsactBpfMode: "auto", TcLeafAqm: "auto"}
 	resp.OffloadGuard = readOffloadGuard(s.hncDir)
+	if resp.OffloadGuard != nil {
+		iface, down := offloadBinding(s.hncDir)
+		resp.OffloadGuard["stale"] = !offloadFresh(resp.OffloadGuard, iface, down, offloadSampleTTL)
+	}
 	resp.ConnBlockDNSLayer = connBlockDNSLayer(s.hncDir)
 	// rules.json 一次读全部字段 (v5.1: rules.json 同时存 top-level hotspot_* 和 remote_enabled/auth_required)
 	// 兼容两套命名: shell 写 hotspot_auto/_pass/_delay, 旧版 Go 写 hotspot_autostart/_delay_sec
@@ -318,110 +322,81 @@ func isHotspotPrivateIPv4(ip net.IP) bool {
 // 前端 init 每次都调会同步阻塞 ksu.exec bridge 5 秒 · 占着 bridge 锁
 // 导致其他 API 排队等, 是 Ling 真机"加载 5 秒"的根因.
 
-const mtkHwnatNoKnobHintText = "检测到天玑 MDDP/HWNAT 硬件直通且无运行期开关；HNC 已设置 tether_offload_disabled=1，请关闭并重新开启一次手机热点使其生效"
+func mtkNoKnobHint(settingVerified bool) string {
+	if settingVerified {
+		return "检测到联发科 HWNAT/MDDP 节点，缺少可用的运行期开关。已读回 tether_offload_disabled=1，可重开热点后实测限速和统计。"
+	}
+	return "检测到联发科 HWNAT/MDDP 节点，缺少可用的运行期开关。系统共享加速设置尚未核实，请检查权限并实测限速和统计。"
+}
 
 type offloadResp struct {
-	Active bool   `json:"active"`
-	Detail string `json:"detail"`
-	HWNAT  string `json:"hwnat,omitempty"`
-	Hint   string `json:"hint,omitempty"`
-	// v5.18: 兜底状态(同 /api/config 的 offload_guard), 无则 null
-	Guard map[string]interface{} `json:"offload_guard"`
+	Active          bool           `json:"active"`
+	Detail          string         `json:"detail"`
+	HWNAT           string         `json:"hwnat,omitempty"`
+	Hint            string         `json:"hint,omitempty"`
+	Guard           map[string]any `json:"offload_guard"`
+	SampleAvailable bool           `json:"sample_available"`
+	SampleReason    string         `json:"sample_reason"`
+	iface           string
+	checkedAt       time.Time
 }
 
-func detectMtkHwnatNoKnob(hncDir string, guard map[string]interface{}) bool {
-	if guard != nil && strings.EqualFold(asString(guard["hwnat"]), "detected_no_knob") {
-		return true
+func offloadFromGuard(g map[string]any) offloadResp {
+	state := asString(g["offload_state"])
+	ts, _ := toInt64(g["last_check"])
+	available, ok := g["sample_available"].(bool)
+	if !ok {
+		available = state == "ACTIVE" || state == "IDLE"
 	}
-	if b, err := os.ReadFile(filepath.Join(hncDir, "run", "mtk_hwnat.json")); err == nil && len(b) > 0 {
-		var m map[string]interface{}
-		if json.Unmarshal(b, &m) == nil && strings.EqualFold(asString(m["action"]), "detected_no_knob") {
-			return true
-		}
+	reason := asString(g["sample_reason"])
+	if reason == "" {
+		reason = "legacy_sample"
 	}
-	return false
+	return offloadResp{Detail: state, Active: state == "ACTIVE" && available, SampleAvailable: available,
+		SampleReason: reason, checkedAt: time.Unix(ts, 0), iface: asString(g["iface"])}
 }
 
-func isHotspotOnlineForOffloadHint(hncDir string, resp *offloadResp, guard map[string]interface{}) bool {
-	if resp != nil {
-		switch strings.ToUpper(strings.TrimSpace(resp.Detail)) {
-		case "NOHOTSPOT", "SKIPPED":
-			return false
-		}
-	}
-	if guard != nil {
-		gst := strings.ToUpper(strings.TrimSpace(asString(guard["offload_state"])))
-		if gst == "NOHOTSPOT" || gst == "SKIPPED" {
-			return false
-		}
-		if _, hasIface := guard["iface"]; hasIface && strings.TrimSpace(asString(guard["iface"])) == "" {
-			return false
-		}
-	}
-	if hncDir != "" {
-		if b, err := os.ReadFile(filepath.Join(hncDir, "run", "hnc_state")); err == nil {
-			line := strings.ToUpper(strings.TrimSpace(string(b)))
-			if !strings.HasPrefix(line, "ACTIVE:") || strings.TrimSpace(line[len("ACTIVE:"):]) == "" {
-				return false
-			}
-			return true
-		}
-		if _, err := os.Stat(filepath.Join(hncDir, "run", "iface_detect.json")); err == nil {
-			if strings.TrimSpace(readIfaceDetect(hncDir).Iface) == "" {
-				return false
-			}
-		}
-	}
-	if act := activityNow(); act.Known && act.Level == lvlHotspotOff {
-		return false
-	}
-	return true
-}
-
-func applyMtkNoKnobHint(resp *offloadResp, hncDir string, guard map[string]interface{}) {
-	if !isHotspotOnlineForOffloadHint(hncDir, resp, guard) {
+// 硬件节点与开关状态不证明有流量。提示仅来自当前热点的最新守护快照，绝不写入流量缓存。
+func applyMtkNoKnobHint(resp *offloadResp, guard map[string]any) {
+	if guard == nil || guard["mode"] == "off" || resp.Detail == "NOHOTSPOT" || resp.Detail == "SKIPPED" {
 		return
 	}
-	if strings.EqualFold(resp.Detail, "detected_no_knob") || detectMtkHwnatNoKnob(hncDir, guard) {
-		resp.Active = true
+	if guard["hwnat"] == "detected_no_knob" {
 		resp.HWNAT = "detected_no_knob"
-		resp.Hint = mtkHwnatNoKnobHintText
-		switch strings.ToUpper(strings.TrimSpace(resp.Detail)) {
-		case "", "IDLE", "NOMAP", "CAPABLE", "PENDING":
-			resp.Detail = "detected_no_knob"
-		}
+		resp.Hint = mtkNoKnobHint(guard["tether_offload_disabled"] == true)
 	}
 }
 
-// runOffloadCheck · 跑一次 check_offload.sh 并把结果写入 s.offloadCache
-// 由 OffloadLoop 周期调用 · 30s 一次
 func (s *server) runOffloadCheck() {
-	// v5.18: offload guard 守护进程已在 60s 内采样过就直接复用, 不再并行再跑一遍
-	// check_offload.sh(两路同时 sleep 5 采样 stats_map, 白费 CPU)。兜底生效时
-	// guard 报的是被压下去之后的状态(IDLE/CAPABLE), 横幅随之消失 —— 旁路已被打掉。
-	var out string
-	if st, ok := offloadGuardFreshState(s.hncDir, 90*time.Second); ok {
-		out = st
-	} else {
-		rc, o := runBin(s.hncDir, "check_offload.sh")
-		_ = rc // check_offload.sh 约定 stdout 带状态关键字, rc 不重要
-		out = o
-	}
-	out = strings.TrimSpace(out)
-	if out == "" {
-		out = "IDLE"
-	}
-	// v5.9.1: 整词判定取代子串 contains; 额外联动天玑 detected_no_knob 硬件直通提示。
-	low := strings.ToLower(strings.TrimSpace(out))
-	active := false
-	for _, kw := range []string{"active", "warning", "bpf_on", "offload_on", "detected_no_knob"} {
-		if low == kw {
-			active = true
-			break
+	iface, down := offloadBinding(s.hncDir)
+	g := readOffloadGuard(s.hncDir)
+	cached := offloadResp{Detail: "UNKNOWN", SampleReason: "probe_failed", iface: iface}
+	switch {
+	case down:
+		cached.Detail = "NOHOTSPOT"
+		cached.SampleReason = "no_hotspot"
+	case offloadFresh(g, iface, down, offloadSampleTTL):
+		cached = offloadFromGuard(g)
+	default:
+		rc, out := runBin(s.hncDir, "check_offload.sh", "--json")
+		var sample struct {
+			State     string `json:"state"`
+			Available bool   `json:"available"`
+			Reason    string `json:"reason_code"`
+		}
+		if rc == 0 && json.Unmarshal([]byte(out), &sample) == nil {
+			switch sample.State {
+			case "ACTIVE", "IDLE", "CAPABLE", "NOMAP", "UNKNOWN":
+				cached.Detail = sample.State
+				cached.SampleAvailable = sample.Available
+				cached.SampleReason = sample.Reason
+				cached.Active = sample.State == "ACTIVE" && sample.Available
+			}
 		}
 	}
-	cached := offloadResp{Active: active, Detail: out}
-	applyMtkNoKnobHint(&cached, s.hncDir, readOffloadGuard(s.hncDir))
+	if cached.checkedAt.IsZero() {
+		cached.checkedAt = time.Now()
+	}
 	s.offloadMu.Lock()
 	s.offloadCache = cached
 	s.offloadReady = true
@@ -448,11 +423,23 @@ func (s *server) apiOffloadStatus(w http.ResponseWriter, r *http.Request) {
 	ready := s.offloadReady
 	resp := s.offloadCache
 	s.offloadMu.RUnlock()
-	if !ready {
-		resp = offloadResp{Active: false, Detail: "PENDING"}
+	iface, down := offloadBinding(s.hncDir)
+	g := readOffloadGuard(s.hncDir)
+	age := time.Since(resp.checkedAt)
+	if !ready || age > offloadSampleTTL || age < -5*time.Second || iface != resp.iface {
+		resp = offloadResp{Detail: "PENDING", SampleReason: "not_sampled"}
 	}
-	resp.Guard = readOffloadGuard(s.hncDir)
-	applyMtkNoKnobHint(&resp, s.hncDir, resp.Guard)
+	if down {
+		resp = offloadResp{Detail: "NOHOTSPOT", SampleReason: "no_hotspot"}
+	}
+	if offloadFresh(g, iface, down, offloadSampleTTL) {
+		latest := offloadFromGuard(g)
+		if !down && (resp.checkedAt.IsZero() || latest.checkedAt.Unix() >= resp.checkedAt.Unix()) {
+			resp = latest
+		}
+		resp.Guard = g
+		applyMtkNoKnobHint(&resp, g)
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 

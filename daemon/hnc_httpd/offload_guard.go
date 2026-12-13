@@ -45,20 +45,51 @@ func readOffloadGuard(hncDir string) map[string]interface{} {
 	return m
 }
 
-// offloadGuardFreshState guard 在 maxAge 内采样过且结果是已知有效状态时返回该状态词。
+const offloadSampleTTL = 90 * time.Second
+
+// hnc_state 是状态机发布的物理接口。不能用缓存中过期的 ACTIVE 冒充新一代的流量。
+func offloadBinding(hncDir string) (iface string, down bool) {
+	b, err := os.ReadFile(filepath.Join(hncDir, "run", "hnc_state"))
+	if err != nil {
+		return "", false
+	}
+	line := strings.TrimSpace(string(b))
+	if strings.HasPrefix(line, "ACTIVE:") {
+		return strings.TrimPrefix(line, "ACTIVE:"), false
+	}
+	return "", line == "PENDING"
+}
+
+func offloadFresh(g map[string]any, iface string, down bool, maxAge time.Duration) bool {
+	if g == nil {
+		return false
+	}
+	lc, _ := toInt64(g["last_check"])
+	age := time.Since(time.Unix(lc, 0))
+	if lc <= 0 || age > maxAge || age < -5*time.Second {
+		return false
+	}
+	state := asString(g["offload_state"])
+	if down {
+		return state == "NOHOTSPOT" || state == "SKIPPED"
+	}
+	if iface != "" && iface != asString(g["iface"]) {
+		return false
+	}
+	switch state {
+	case "ACTIVE", "IDLE", "NOMAP", "CAPABLE", "UNKNOWN", "SKIPPED":
+		return true
+	case "NOHOTSPOT":
+		return iface == ""
+	}
+	return false
+}
+
 func offloadGuardFreshState(hncDir string, maxAge time.Duration) (string, bool) {
-	m := readOffloadGuard(hncDir)
-	if m == nil {
+	g := readOffloadGuard(hncDir)
+	iface, down := offloadBinding(hncDir)
+	if !offloadFresh(g, iface, down, maxAge) {
 		return "", false
 	}
-	lc, _ := m["last_check"].(float64)
-	if lc <= 0 || time.Since(time.Unix(int64(lc), 0)) > maxAge {
-		return "", false
-	}
-	st, _ := m["offload_state"].(string)
-	switch st {
-	case "NOMAP", "IDLE", "CAPABLE", "ACTIVE", "NOHOTSPOT", "SKIPPED":
-		return st, true
-	}
-	return "", false
+	return asString(g["offload_state"]), true
 }

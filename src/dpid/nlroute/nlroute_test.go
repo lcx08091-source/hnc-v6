@@ -2,7 +2,9 @@ package nlroute
 
 import (
 	"encoding/binary"
+	"errors"
 	"net"
+	"syscall"
 	"testing"
 )
 
@@ -111,7 +113,7 @@ func TestParseQdiscMsgsSkipOtherTypes(t *testing.T) {
 func TestQdiscListLiveSmoke(t *testing.T) {
 	qs, err := QdiscList(1)
 	if err != nil {
-		t.Skipf("live netlink 不可用(权限?): %v", err)
+		checkLiveDumpError(t, err)
 	}
 	for _, q := range qs {
 		if q.Kind == "" && q.Handle == 0 && q.Parent == 0 {
@@ -150,7 +152,7 @@ func TestQdiscListLiveOnlyRequestedIf(t *testing.T) {
 	for _, ifc := range ifs {
 		qs, err := QdiscList(ifc.Index)
 		if err != nil {
-			t.Skipf("live netlink 不可用: %v", err)
+			checkLiveDumpError(t, err)
 		}
 		for _, q := range qs {
 			if q.IfIndex != ifc.Index {
@@ -395,4 +397,33 @@ func FuzzReadOnlyTrafficControl(f *testing.F) {
 		_, _, _ = parseFilterMsgs(b)
 		_, _, _ = parseQdiscMsgs(b)
 	})
+}
+
+func checkLiveDumpError(t *testing.T, err error) {
+	t.Helper()
+	if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT) {
+		t.Skipf("live netlink unavailable: %v", err)
+	}
+	t.Fatalf("read-only dump failed: %v", err)
+}
+
+func TestNetlinkDoneStatusAndUnexpectedAck(t *testing.T) {
+	for _, c := range []struct {
+		typ  uint16
+		data []byte
+		ok   bool
+	}{
+		{nlMsgDone, nil, true},
+		{nlMsgDone, []byte{0, 0, 0, 0}, true},
+		{nlMsgDone, []byte{1}, false},
+		{nlMsgDone, []byte{255, 255, 255, 255}, false},
+		{nlMsgError, []byte{0, 0, 0, 0}, false},
+	} {
+		msg := buildMsg(c.typ, c.data)
+		_, doneQ, qerr := parseQdiscMsgs(msg)
+		_, doneF, ferr := parseFilterMsgs(msg)
+		if (doneQ && qerr == nil) != c.ok || (doneF && ferr == nil) != c.ok || (!c.ok && (qerr == nil || ferr == nil)) {
+			t.Fatalf("status %v qdisc done=%v err=%v filter done=%v err=%v", c, doneQ, qerr, doneF, ferr)
+		}
+	}
 }
