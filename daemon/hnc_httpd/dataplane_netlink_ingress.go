@@ -169,6 +169,10 @@ func (f *tcIngressFilter) parseOptions(data []byte) bool {
 		f.classID = a.u32(rtnlTcaU32ClassID)
 		f.hasActions = a[act] != nil || a[police] != nil || a[3] != nil // 链接至其他 hash 表也不是设备的简单地址分类。
 
+	case "matchall":
+		f.classID = a.u32(1)
+		f.matchAny = true
+		f.hasActions = a[act] != nil
 	case "fw":
 		f.markMask = a.u32(rtnlTcaFwMask)
 		f.classID = a.u32(rtnlTcaFwClassID)

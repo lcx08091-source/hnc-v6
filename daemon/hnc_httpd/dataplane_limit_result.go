@@ -127,3 +127,8 @@ type clearTarget struct {
 	idx, ifb, mid        int
 	sharedDown, sharedUp bool
 }
+
+// 隔离测试只替换实际 HTB 读写，恢复汇总、重试与状态判断仍走正式路径。
+var v6CleanupOwnedHTBFn = cleanupOwnedHTB
+
+var v6ReconcileRestoreFn = (*server).ReconcileMultiDownstreamV6

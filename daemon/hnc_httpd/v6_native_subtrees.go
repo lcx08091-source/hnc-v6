@@ -1117,46 +1117,28 @@ func nativeSyncIPv6FiltersCore(hncDir string, downIfindexes []int, ifbIfindex in
 		if len(ips) == 0 || mid < 1 || mid > 99 {
 			continue
 		}
-		minor, mErr := htbClassMinorForMid(mid)
-		if mErr != nil {
-			continue
-		}
-		clsHandle := rtnlHtbRootMaj | uint32(minor)
-		prio := uint16(200 + mid)
 		hasIngress := ifbIfindex > 0 && upLimitedMAC[macKey]
-
-		var syncedAddrs []string
-		seenSynced := make(map[string]bool, len(ips))
-		for _, downIdx := range downIfindexes {
-			delSeq := rtnlNextSeq()
-			_ = nlBatchSendAckFn(fd, buildDelFilterMsg(delSeq, downIdx, rtnlHtbRootMaj, 0, prio, rtnlEthPIPv6, ""), delSeq)
-			for _, ip6 := range ips {
-				seq := rtnlNextSeq()
-				msg, bErr := BuildU32IPv6FilterMsg(seq, downIdx, rtnlHtbRootMaj, prio, ip6, false, clsHandle)
-				if bErr == nil {
-					if nlBatchSendAckFn(fd, msg, seq) == nil {
-						totalSynced++
-						s := ip6.String()
-						if !seenSynced[s] {
-							seenSynced[s] = true
-							syncedAddrs = append(syncedAddrs, s)
-						}
-					}
-				}
+		for _, idx := range downIfindexes {
+			count, err := syncOwnedDeviceV6(hncDir, fd, idx, mid, ips, false)
+			if err != nil {
+				return totalSynced, fmt.Errorf("IPv6 下行 %s/%d: %w", macKey, idx, err)
 			}
+			totalSynced += count
 		}
 		if hasIngress {
-			delSeq := rtnlNextSeq()
-			_ = nlBatchSendAckFn(fd, buildDelFilterMsg(delSeq, ifbIfindex, rtnlHtbRootMaj, 0, prio, rtnlEthPIPv6, ""), delSeq)
-			for _, ip6 := range ips {
-				seq := rtnlNextSeq()
-				msg, bErr := BuildU32IPv6FilterMsg(seq, ifbIfindex, rtnlHtbRootMaj, prio, ip6, true, clsHandle)
-				if bErr == nil {
-					_ = nlBatchSendAckFn(fd, msg, seq)
-				}
+			if _, err := syncOwnedDeviceV6(hncDir, fd, ifbIfindex, mid, ips, true); err != nil {
+				return totalSynced, fmt.Errorf("IPv6 上行 %s: %w", macKey, err)
 			}
 		}
-		if hncDir != "" && len(syncedAddrs) > 0 {
+		if hncDir != "" {
+			var syncedAddrs []string
+			seen := make(map[string]bool)
+			for _, ip := range ips {
+				if key := ip.String(); !seen[key] {
+					syncedAddrs = append(syncedAddrs, key)
+					seen[key] = true
+				}
+			}
 			writeNativeV6SyncSnapshot(hncDir, primaryIface, macKey, mid, hasIngress, syncedAddrs, nowUnix)
 		}
 	}
@@ -1689,7 +1671,7 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 	}()
 
 	// 1. 多口发现与 1:fffe 直通类就绪
-	miSnap, miErr := s.ReconcileMultiDownstreamV6()
+	miSnap, miErr := v6ReconcileRestoreFn(s)
 	if miErr != nil {
 		rep.Warnings = append(rep.Warnings, miErr.Error())
 	}
@@ -1701,6 +1683,26 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 		}
 	}
 	ifbIdx, _ := v6ResolveIfaceIndexFn("ifb0")
+	// 只统计各接口均已核验的设备。全局错误使整轮结果不可核实，单设备错误只影响该设备。
+	var deviceErr error
+	failed := make(map[string]bool)
+	deviceFailure := func(mac string, err error) {
+		if err == nil {
+			return
+		}
+		failed[mac] = true
+		if mac != "" {
+			err = fmt.Errorf("%s: %w", mac, err)
+		}
+		rep.Warnings = append(rep.Warnings, err.Error())
+		if deviceErr == nil {
+			deviceErr = err
+		}
+	}
+	if ifbIdx > 0 && !limitRootLive(s.hncDir, "ifb0", ifbIdx) {
+		deviceFailure("", errors.New("ifb0 非 HNC 所有，停止写入"))
+		ifbIdx = 0
+	}
 
 	// 2. 读取 rules.json 与在线 IP 表, 并对仅配置单应用限速(尚无 mark_id)的设备预分配持久 mark_id(limit_enabled=false)
 	root, err := rulesStore.ReadAll(s.hncDir)
@@ -1752,10 +1754,9 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 	var devSpecs []devRestoreSpec
 	midByMAC := make(map[string]int)
 	upLimitedMAC := make(map[string]bool)
-	var inactiveMids []int
 	var upInactiveMids []int
-	seenInactiveMid := make(map[int]bool)
 	seenUpInactiveMid := make(map[int]bool)
+	seenDeviceMid := make(map[int]string)
 
 	if devs, ok := root["devices"].(map[string]any); ok {
 		for rawMAC, rawObj := range devs {
@@ -1766,8 +1767,16 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 			}
 			mid := anyToRuleInt(dm["mark_id"])
 			if mid < 1 || mid > 99 {
+				if anyToRuleBool(dm["limit_enabled"]) || anyToRuleBool(dm["app_qos"]) || anyToRuleBool(dm["sqm_enabled"]) || deviceHasDelayOwner(dm) {
+					deviceFailure("", fmt.Errorf("设备 %s 的 mark_id 无效", mac))
+				}
 				continue
 			}
+			if prior, ok := seenDeviceMid[mid]; ok && prior != mac {
+				deviceFailure("", fmt.Errorf("设备 %s 与 %s 的 mark_id 重复", mac, prior))
+				continue
+			}
+			seenDeviceMid[mid] = mac
 			ip := liveIPv4[mac]
 			if ip == "" {
 				if sIP := strings.TrimSpace(anyToRuleString(dm["ip"])); validStrictIPv4(sIP) {
@@ -1778,22 +1787,23 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 				liveIPv4[mac] = ip
 			}
 			var dnBps, upBps uint64
-			if anyToRuleBool(dm["limit_enabled"]) {
-				dnBps, _ = mbpsStrToBytesPerSec(anyToRuleString(dm["down_mbps"]))
-				upBps, _ = mbpsStrToBytesPerSec(anyToRuleString(dm["up_mbps"]))
+			if anyToRuleBool(dm["limit_enabled"]) && !anyToRuleBool(dm["limit_pending_sync"]) {
+				var de, ue error
+				dnBps, de = mbpsStrToBytesPerSec(anyToRuleString(dm["down_mbps"]))
+				upBps, ue = mbpsStrToBytesPerSec(anyToRuleString(dm["up_mbps"]))
+				if de != nil || ue != nil {
+					deviceFailure("", fmt.Errorf("设备 %s 的限速配置无效", mac))
+					continue
+				}
 			}
 			hasDelay := deviceHasDelayOwner(dm)
 			appQoS := anyToRuleBool(dm["app_qos"]) && !hasDelay
 			hasAppLim := deviceHasAppLimitsForMAC(s.hncDir, "", mac, mid)
-			if upBps == 0 && !hasDelay && !seenUpInactiveMid[mid] {
+			if upBps == 0 && !seenUpInactiveMid[mid] {
 				seenUpInactiveMid[mid] = true
 				upInactiveMids = append(upInactiveMids, mid)
 			}
 			if dnBps == 0 && upBps == 0 && !appQoS && !hasAppLim && !hasDelay && !anyToRuleBool(dm["sqm_enabled"]) {
-				if !seenInactiveMid[mid] {
-					seenInactiveMid[mid] = true
-					inactiveMids = append(inactiveMids, mid)
-				}
 				continue
 			}
 			midByMAC[mac] = mid
@@ -1812,7 +1822,6 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 			})
 		}
 	}
-	sort.Ints(inactiveMids)
 	sort.Ints(upInactiveMids)
 	sort.Slice(devSpecs, func(i, j int) bool { return devSpecs[i].mac < devSpecs[j].mac })
 
@@ -1821,18 +1830,14 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 	for _, asg := range assignments {
 		byDevAsg[asg.Mid] = append(byDevAsg[asg.Mid], asg)
 	}
-	rep.AppLimitClasses = len(assignments)
-
-	globalV6Subtrees.mu.RLock()
-	prevAppLimCnt := globalV6Subtrees.lastRestore.AppLimitClasses
-	globalV6Subtrees.mu.RUnlock()
-
 	type pendingUplinkPoliceFallback struct {
 		iface  string
 		mid    int
 		ipv4   string
 		mac    string
 		upKbit uint64
+		idx    int
+		upBps  uint64
 	}
 	var pendingPoliceFallbacks []pendingUplinkPoliceFallback
 
@@ -1893,113 +1898,75 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 			}
 		}
 
-		var clearedPendingMACs []string
+		// 离线预设只能在单设备事务核实在线身份、双向分类及速率后提交。
+		// 全量重放不会预先删除 limit_pending_sync，也不会将待同步设备计为成功。
+		activeDownMinors := make(map[uint16]bool)
+		activeUpMinors := make(map[uint16]bool)
+		wantChild := make(map[uint16]uint16)
 		for _, ds := range devSpecs {
-			if ds.pendingSync && (onlineLiveIPv4[ds.mac] != "" || len(devIPv6ByMAC[ds.mac]) > 0) {
-				clearedPendingMACs = append(clearedPendingMACs, ds.mac)
+			minor, _ := htbClassMinorForMid(ds.mid)
+			activeDownMinors[minor] = true
+			if ds.upBps > 0 || ds.hasDelay {
+				activeUpMinors[minor] = true
 			}
-		}
-		if len(clearedPendingMACs) > 0 {
-			_ = rulesStore.Mutate(s.hncDir, func(r map[string]any) error {
-				if devsMap, ok := r["devices"].(map[string]any); ok {
-					for _, cm := range clearedPendingMACs {
-						for rk, rv := range devsMap {
-							if strings.EqualFold(strings.TrimSpace(rk), cm) {
-								if dm, ok := rv.(map[string]any); ok {
-									delete(dm, "limit_pending_sync")
-								}
-							}
-						}
-					}
-				}
-				return nil
-			})
-		}
-
-		activeDownMinors := make(map[uint16]bool, len(devSpecs))
-		activeUpMinors := make(map[uint16]bool, len(devSpecs))
-		activeAppQoSMids := make(map[int]bool, len(devSpecs))
-		wantAppMinors := make(map[uint16]bool, len(assignments)+len(devSpecs))
-		for _, ds := range devSpecs {
-			if mn, mErr := htbClassMinorForMid(ds.mid); mErr == nil {
-				activeDownMinors[mn] = true
-				if ds.upBps > 0 || ds.hasDelay {
-					activeUpMinors[mn] = true
-				}
+			for _, asg := range byDevAsg[ds.mid] {
+				wantChild[asg.ClassMinor] = minor
 			}
 			if ds.appQoSOn {
-				activeAppQoSMids[ds.mid] = true
+				for tier := 1; tier <= 3; tier++ {
+					child, _ := appQoSChildMinor(ds.mid, tier)
+					wantChild[child] = minor
+				}
+			} else if len(byDevAsg[ds.mid]) > 0 {
+				wantChild[v6AppLimitDefBase+uint16(ds.mid)] = minor
 			}
-			if len(byDevAsg[ds.mid]) > 0 && !ds.appQoSOn {
-				wantAppMinors[v6AppLimitDefBase+uint16(ds.mid)] = true
-			}
-		}
-		for _, asg := range assignments {
-			wantAppMinors[asg.ClassMinor] = true
 		}
 
 		fd, sErr := openRTNetlinkSocket()
 		if sErr != nil {
-			rep.Warnings = append(rep.Warnings, sErr.Error())
-			if ifbIdx <= 0 {
-				for _, downName := range rep.DownstreamIfaces {
-					for _, mid := range upInactiveMids {
-						_ = v6ClearIngressPoliceFn(s.hncDir, downName, mid)
-					}
-				}
-			}
-			for _, ds := range devSpecs {
-				if ds.upBps > 0 && ifbIdx <= 0 {
-					markVal, markMask := readDeviceMarkSpec(s.hncDir, ds.mid)
-					for _, downName := range rep.DownstreamIfaces {
-						_ = applyNativeIngressPolice(s.hncDir, downName, ds.mid, ds.mac, ds.ipv4, ds.upBps, markVal, markMask)
-					}
-				}
-				if ds.appQoSOn {
-					rep.AppQoSDevices++
-				}
-				rep.DevicesRestored++
-			}
+			deviceFailure("", sErr)
 		} else {
 			defer closeRTNetlinkSocket(fd)
 			tick := readPschedTickInUsec()
 			aqmMode := readTCLeafAQMMode(s.hncDir)
 
-			// 3a. 先按 子过滤器 -> 子叶子 -> 1:9001+/1:9eXX/1:a0XX 子类 -> 父设备类(1:<cid> 与旧 1:10+mid) 逆序拆除已清空节点
-			for _, downIdx := range downIfindexes {
-				existing, _ := v6DumpHTBClassStatsOnSockFn(fd, downIdx)
-				tdBatch := buildStaleHTBTeardownBatch(
-					s.hncDir, downIdx, false, existing,
-					activeDownMinors, inactiveMids,
-					wantAppMinors, byDevAsg, activeAppQoSMids, prevAppLimCnt,
-				)
-				if len(tdBatch) > 0 {
-					nSent, _ := sendNetlinkBatchBestEffort(fd, tdBatch)
-					rep.NetlinkMessages += nSent
+			for i, idx := range downIfindexes {
+				if failed[""] {
+					break
 				}
+				sent, err := v6CleanupOwnedHTBFn(s.hncDir, rep.DownstreamIfaces[i], fd, idx, false, activeDownMinors, wantChild)
+				rep.NetlinkMessages += sent
+				deviceFailure("", err)
 			}
-			if ifbIdx > 0 {
-				existingUp, _ := v6DumpHTBClassStatsOnSockFn(fd, ifbIdx)
-				tdUpBatch := buildStaleHTBTeardownBatch(
-					s.hncDir, ifbIdx, true, existingUp,
-					activeUpMinors, upInactiveMids,
-					nil, nil, nil, 0,
-				)
-				if len(tdUpBatch) > 0 {
-					nSent, _ := sendNetlinkBatchBestEffort(fd, tdUpBatch)
-					rep.NetlinkMessages += nSent
+			if ifbIdx > 0 && !failed[""] {
+				sent, err := v6CleanupOwnedHTBFn(s.hncDir, "ifb0", fd, ifbIdx, true, activeUpMinors, nil)
+				rep.NetlinkMessages += sent
+				deviceFailure("", err)
+			}
+			clearPolice := func(iface string, mid int) error {
+				if err := v6ClearIngressPoliceFn(s.hncDir, iface, mid); err != nil {
+					return err
 				}
-			} else {
-				for _, downName := range rep.DownstreamIfaces {
-					for _, mid := range upInactiveMids {
-						_ = v6ClearIngressPoliceFn(s.hncDir, downName, mid)
+				return checkDevicePolice(s.hncDir, iface, "", "", mid, 0)
+			}
+			for _, downName := range rep.DownstreamIfaces {
+				if failed[""] {
+					break
+				}
+				for _, mid := range upInactiveMids {
+					if err := clearPolice(downName, mid); err != nil {
+						deviceFailure("", fmt.Errorf("清理 %s/%d 残留 police: %w", downName, mid, err))
 					}
 				}
 			}
 
 			for _, ds := range devSpecs {
+				if failed[""] {
+					break
+				}
 				minor, mErr := htbClassMinorForMid(ds.mid)
 				if mErr != nil {
+					deviceFailure(ds.mac, mErr)
 					continue
 				}
 				markVal, markMask := readDeviceMarkSpec(s.hncDir, ds.mid)
@@ -2007,55 +1974,115 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 				if effDn == 0 {
 					effDn = DefaultHTBRootRateBps
 				}
-				for _, downIdx := range downIfindexes {
-					_ = v6UpsertDeviceHTBWithDirFn(s.hncDir, downIdx, minor, effDn, effDn, 0, 0, 0, markVal, markMask, ds.ipv4, false)
+				needV6 := len(devIPv6ByMAC[ds.mac]) != 0
+				for i, idx := range downIfindexes {
+					name := rep.DownstreamIfaces[i]
+					if err := v6UpsertDeviceHTBWithDirFn(s.hncDir, idx, minor, effDn, effDn, 0, 0, 0, markVal, markMask, ds.ipv4, false); err != nil {
+						deviceFailure(ds.mac, fmt.Errorf("%s 下行: %w", name, err))
+						continue
+					}
+					applyChild := func(batch [][]byte, err error) bool {
+						if err == nil {
+							var sent int
+							sent, err = restoreOwnedSubtree(s.hncDir, name, fd, idx, ds.mid, needV6, batch)
+							rep.NetlinkMessages += sent
+						}
+						deviceFailure(ds.mac, err)
+						return err == nil
+					}
 					if len(byDevAsg[ds.mid]) > 0 {
-						if batch, bErr := buildAppLimitSubtreeNetlinkBatchWithAQM(downIdx, ds.mid, effDn, effDn, markVal, markMask, byDevAsg[ds.mid], ds.appQoSOn, tick, aqmMode); bErr == nil {
-							nSent, _ := sendNetlinkBatchBestEffort(fd, batch)
-							rep.NetlinkMessages += nSent
+						if applyChild(buildAppLimitSubtreeNetlinkBatchWithAQM(idx, ds.mid, effDn, effDn, markVal, markMask, byDevAsg[ds.mid], ds.appQoSOn, tick, aqmMode)) {
 							globalV6Subtrees.appLimitApplies.Add(1)
 						}
 					}
-					if ds.appQoSOn {
-						if batch, bErr := BuildAppQoSSubtreeNetlinkBatch(downIdx, ds.mid, effDn, effDn, markVal, markMask, rep.QoSRatios, tick); bErr == nil {
-							nSent, _ := sendNetlinkBatchBestEffort(fd, batch)
-							rep.NetlinkMessages += nSent
+					if ds.appQoSOn && !failed[ds.mac] {
+						if applyChild(BuildAppQoSSubtreeNetlinkBatch(idx, ds.mid, effDn, effDn, markVal, markMask, rep.QoSRatios, tick)) {
 							globalV6Subtrees.appQoSApplies.Add(1)
 						}
 					}
 				}
-				if ds.upBps > 0 && ifbIdx > 0 {
-					_ = v6UpsertDeviceHTBWithDirFn(s.hncDir, ifbIdx, minor, ds.upBps, ds.upBps, 0, 0, 0, markVal, markMask, ds.ipv4, true)
-				} else if ds.upBps > 0 {
-					// GKI 6.1/6.6/6.12 无 CONFIG_IFB 场景: 全量恢复时补齐双栈入口 ingress police 上行限速
-					for _, downName := range rep.DownstreamIfaces {
-						if pErr := applyNativeIngressPolice(s.hncDir, downName, ds.mid, ds.mac, ds.ipv4, ds.upBps, markVal, markMask); pErr != nil {
-							upKbit := (ds.upBps * 8) / 1000
-							if upKbit < 64 {
-								upKbit = 64
-							}
-							if _, stErr := os.Stat(filepath.Join(s.hncDir, "bin", "tc_manager.sh")); stErr == nil {
-								pendingPoliceFallbacks = append(pendingPoliceFallbacks, pendingUplinkPoliceFallback{
-									iface:  downName,
-									mid:    ds.mid,
-									ipv4:   ds.ipv4,
-									mac:    ds.mac,
-									upKbit: upKbit,
-								})
-							} else {
-								rep.Warnings = append(rep.Warnings, fmt.Sprintf("ingress police (%s/%s): %v", downName, ds.mac, pErr))
-							}
+				if failed[ds.mac] {
+					continue
+				}
+				if ifbIdx > 0 && (ds.upBps > 0 || ds.hasDelay) {
+					effUp := ds.upBps
+					if effUp == 0 {
+						effUp = DefaultHTBRootRateBps
+					}
+					for _, idx := range downIfindexes {
+						deviceFailure(ds.mac, limitIFBReady(idx, ifbIdx, needV6))
+					}
+					if failed[ds.mac] {
+						continue
+					}
+					deviceFailure(ds.mac, v6UpsertDeviceHTBWithDirFn(s.hncDir, ifbIdx, minor, effUp, effUp, 0, 0, 0, markVal, markMask, ds.ipv4, true))
+					if !failed[ds.mac] && ds.upBps > 0 {
+						for _, name := range rep.DownstreamIfaces {
+							deviceFailure(ds.mac, clearPolice(name, ds.mid))
 						}
 					}
+				} else if ds.upBps > 0 {
+					for i, name := range rep.DownstreamIfaces {
+						err := applyNativeIngressPolice(s.hncDir, name, ds.mid, ds.mac, ds.ipv4, ds.upBps, markVal, markMask)
+						if err == nil {
+							err = checkDevicePolice(s.hncDir, name, ds.mac, ds.ipv4, ds.mid, ds.upBps)
+						}
+						if errors.Is(err, errLimitPolicePreflight) {
+							if info, e := os.Stat(filepath.Join(s.hncDir, "bin", "tc_manager.sh")); e == nil && info.Mode().IsRegular() {
+								pendingPoliceFallbacks = append(pendingPoliceFallbacks, pendingUplinkPoliceFallback{
+									iface: name, idx: downIfindexes[i], mac: ds.mac, mid: ds.mid, ipv4: ds.ipv4, upBps: ds.upBps, upKbit: max(uint64(64), ds.upBps/125),
+								})
+								continue
+							}
+						}
+						deviceFailure(ds.mac, err)
+					}
 				}
-				if ds.appQoSOn {
-					rep.AppQoSDevices++
+			}
+			// 每个接口只批量读回一次设备类。ACK 成功不能替代核对实际父级和 ceil。
+			checkTree := func(idx int, up bool) {
+				current, err := v6DumpHTBClassStatsOnSockFn(fd, idx)
+				if err != nil {
+					deviceFailure("", err)
+					return
 				}
-				rep.DevicesRestored++
+				if _, ok := current["1:1"]; !ok {
+					deviceFailure("", errors.New("恢复后未找到 HTB 根类"))
+					return
+				}
+				for _, ds := range devSpecs {
+					minor, _ := htbClassMinorForMid(ds.mid)
+					id := fmt.Sprintf("1:%x", minor)
+					rate := ds.dnBps
+					if up {
+						rate = ds.upBps
+					}
+					stat, ok := current[id]
+					if up && rate == 0 && !ds.hasDelay {
+						if ok {
+							deviceFailure(ds.mac, fmt.Errorf("上行类 %s 残留", id))
+						}
+						continue
+					}
+					if rate == 0 {
+						rate = DefaultHTBRootRateBps
+					}
+					if !ok || stat.ParentRaw != rtnlHtbRootCls || !limitRateMatch(stat.CeilBps, rate) {
+						deviceFailure(ds.mac, fmt.Errorf("ifindex=%d %s 设备类速率或父级读回不一致", idx, id))
+					}
+				}
+			}
+			if !failed[""] {
+				for _, idx := range downIfindexes {
+					checkTree(idx, false)
+				}
+				if ifbIdx > 0 {
+					checkTree(ifbIdx, true)
+				}
 			}
 
 			// 若 Vector Express 活跃, 对全部并管下游口与 ifb0 重放 1:8010 特快通道
-			if expActive {
+			if expActive && !failed[""] {
 				expMask := resolveOrthogonalFilterMask(expMark, DefaultAppQoSMarkMask)
 				bgBps := kbpsToBytesPerSec(expBgCeilKbps)
 				upBgBps := kbpsToBytesPerSec(expUpBgCeilKbps)
@@ -2119,17 +2146,17 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 			teardownEmptyAppLimitChainsOnBin(v6ResolveRestoreBinFn("ip6tables"))
 		}
 
-		// 同步原生 IPv6 邻居过滤器 (持 run/v6_sync.lock 防与脚本竞态)
-		if synced, nErr := NativeSyncIPv6FiltersWithDirV6(s.hncDir, downIfindexes, ifbIdx, midByMAC, upLimitedMAC); nErr == nil {
-			rep.IPv6AddrsSynced = synced
-		}
-	} else {
-		for _, ds := range devSpecs {
-			if ds.appQoSOn {
-				rep.AppQoSDevices++
+		// 全部邻居确认后才可写已同步快照，避免失败后脚本误判为无需重试。
+		if !failed[""] {
+			for mac := range failed {
+				delete(midByMAC, mac)
 			}
-			rep.DevicesRestored++
+			synced, nErr := NativeSyncIPv6FiltersWithDirV6(s.hncDir, downIfindexes, ifbIdx, midByMAC, upLimitedMAC)
+			rep.IPv6AddrsSynced = synced
+			deviceFailure("", nErr)
 		}
+	} else if len(devSpecs) > 0 {
+		deviceFailure("", errors.New("无可用的原生下游整形接口"))
 	}
 
 	locked = false
@@ -2138,11 +2165,11 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 	var delayErr error
 	if useNativeDataplane(s.hncDir) {
 		for _, ds := range devSpecs {
-			if !ds.hasDelay {
+			if failed[""] || failed[ds.mac] || !ds.hasDelay {
 				continue
 			}
 			if err := replayNativeDelay(s.hncDir, rep.DownstreamIfaces, ds.mac, ds.ipv4, ds.mid); err != nil {
-				rep.DevicesRestored--
+				failed[ds.mac] = true
 				msg := fmt.Sprintf("弱网模拟未完整恢复 (%s): %v", ds.mac, err)
 				rep.Warnings = append(rep.Warnings, msg)
 				if delayErr == nil {
@@ -2152,10 +2179,22 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 		}
 	}
 	for _, pf := range pendingPoliceFallbacks {
+		if failed[""] || failed[pf.mac] {
+			continue
+		}
+		dm, ok, err := rulesStore.GetDeviceMap(s.hncDir, pf.mac)
+		rate, re := mbpsStrToBytesPerSec(anyToRuleString(dm["up_mbps"]))
+		if err != nil || !ok || re != nil || !anyToRuleBool(dm["limit_enabled"]) || rate != pf.upBps ||
+			anyToRuleInt(dm["mark_id"]) != pf.mid || !limitRootLive(s.hncDir, pf.iface, pf.idx) {
+			deviceFailure(pf.mac, errors.New("兼容路径启动前设备或接口已改变"))
+			continue
+		}
 		rc, _ := runBin(s.hncDir, "tc_manager.sh", "set_uplink_police", pf.iface, strconv.Itoa(pf.mid), pf.ipv4, strconv.FormatUint(pf.upKbit, 10)+"kbit")
 		if rc != 0 {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("set_uplink_police fallback (%s/%s): exit %d", pf.iface, pf.mac, rc))
+			deviceFailure(pf.mac, fmt.Errorf("set_uplink_police (%s): exit %d", pf.iface, rc))
+			continue
 		}
+		deviceFailure(pf.mac, checkDevicePolice(s.hncDir, pf.iface, pf.mac, pf.ipv4, pf.mid, pf.upBps))
 	}
 
 	// 重建 tc 树后立即重放 RootShaperArbiter 当前仲裁生效上限, 防止设备规则刷新冲掉温控/5G 自适应/静态总限速
@@ -2167,9 +2206,23 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 	fin := finalizeDataplaneRestore(s, s.hncDir, primaryIface, 0)
 	recordRestoreFinalize(fin)
 	if !fin.OK {
-		rep.Warnings = append(rep.Warnings, "restore finalize: "+fin.Detail)
+		deviceFailure("", errors.New("restore finalize: "+fin.Detail))
 	}
-	dropRestoreDoneMarker(s.hncDir)
+	if deviceErr == nil && delayErr == nil {
+		dropRestoreDoneMarker(s.hncDir)
+	} else if err := markLimitRepair(s.hncDir); err != nil {
+		deviceFailure("", fmt.Errorf("无法登记恢复重试: %w", err))
+	}
+	for _, ds := range devSpecs {
+		if failed[""] || failed[ds.mac] || ds.pendingSync {
+			continue
+		}
+		rep.DevicesRestored++
+		rep.AppLimitClasses += len(byDevAsg[ds.mid])
+		if ds.appQoSOn {
+			rep.AppQoSDevices++
+		}
+	}
 
 	if rep.AppQoSDevices > 0 && useNativeDataplane(s.hncDir) && len(rep.DownstreamIfaces) > 0 {
 		_ = os.MkdirAll(filepath.Join(s.hncDir, "run"), 0o755)
@@ -2188,7 +2241,7 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 		_ = os.MkdirAll(filepath.Join(s.hncDir, "run"), 0o755)
 		_ = discoverWriteAtomic(filepath.Join(s.hncDir, "run", "v6_native_restore.json"), append(b, '\n'))
 	}
-	return rep, delayErr
+	return rep, errors.Join(deviceErr, delayErr)
 }
 
 func isReservedRootHTBMinor(minor uint16) bool {
@@ -2198,210 +2251,6 @@ func isReservedRootHTBMinor(minor uint16) bool {
 	default:
 		return false
 	}
-}
-
-// buildStaleHTBTeardownBatch 按 (二级过滤器 -> 子叶子 -> 1:9001+/1:9eXX/1:a0XX 子类 -> 根过滤器 -> 父设备叶子 -> 1:<cid>/1:10+mid 父类)
-// 严格逆序生成幂等清理报文序列, 彻底杜绝清空限速或热恢复减量备份后残留孤儿 HTB 类。
-func buildStaleHTBTeardownBatch(
-	hncDir string,
-	ifindex int,
-	isUplink bool,
-	existing map[string]HTBClassStat,
-	activeDevMinors map[uint16]bool,
-	inactiveMids []int,
-	wantAppMinors map[uint16]bool,
-	byDevAsg map[int][]V6AppLimitSlotAssignment,
-	activeAppQoSMids map[int]bool,
-	prevAppLimCnt int,
-) [][]byte {
-	var msgs [][]byte
-
-	if !isUplink {
-		// 1. 拆除已清空或缩减的 1:9001..1:9998 与 1:9e01..1:9e63 应用限速子类及 1:a0XX AppQoS 子类
-		type childPair struct {
-			minor  uint16
-			parent uint32
-		}
-		var staleChildren []childPair
-		seenChild := make(map[uint16]bool)
-		for _, st := range existing {
-			if (st.HandleRaw & 0xffff0000) != rtnlHtbRootMaj {
-				continue
-			}
-			mn := uint16(st.HandleRaw & 0xffff)
-			isAppLim := (mn >= v6AppLimitMinorStart && mn <= v6AppLimitMinorEnd) ||
-				(mn > v6AppLimitDefBase && mn <= v6AppLimitDefBase+99)
-			if isAppLim && !wantAppMinors[mn] {
-				seenChild[mn] = true
-				staleChildren = append(staleChildren, childPair{minor: mn, parent: st.ParentRaw})
-				continue
-			}
-			if mn >= v6AppQoSMinorBase && mn < v6AppQoSMinorBase+400 {
-				mid := int(mn-v6AppQoSMinorBase) / 4
-				if mid < 1 || mid > 99 || !activeAppQoSMids[mid] {
-					seenChild[mn] = true
-					staleChildren = append(staleChildren, childPair{minor: mn, parent: st.ParentRaw})
-				}
-			}
-		}
-		sort.Slice(staleChildren, func(i, j int) bool { return staleChildren[i].minor < staleChildren[j].minor })
-
-		cleanedAppLimParent := make(map[uint32]bool)
-		for _, ch := range staleChildren {
-			chHandle := rtnlHtbRootMaj | uint32(ch.minor)
-			if ch.parent != 0 {
-				pMinor := uint16(ch.parent & 0xffff)
-				pMid, _ := midFromHTBClassMinor(pMinor)
-				if ch.minor >= v6AppLimitMinorStart && ch.minor <= v6AppLimitMinorEnd {
-					if len(byDevAsg[pMid]) == 0 {
-						if !cleanedAppLimParent[ch.parent] {
-							cleanedAppLimParent[ch.parent] = true
-							msgs = append(msgs,
-								buildDelFilterMsg(rtnlNextSeq(), ifindex, ch.parent, 0, v6InnerPrioAppLim, rtnlEthPAll, ""),
-								buildDelFilterMsg(rtnlNextSeq(), ifindex, ch.parent, 0, v6InnerPrioAppLim, rtnlEthPIP, ""),
-								buildDelFilterMsg(rtnlNextSeq(), ifindex, ch.parent, 0, 3, rtnlEthPIPv6, ""),
-							)
-						}
-					} else {
-						slot := int(ch.minor-v6AppLimitMinorStart) + 1
-						if slot >= 1 && slot <= v6AppLimitMaxSlots {
-							h := (uint32(slot) << 26) & DefaultAppLimitMarkMask
-							msgs = append(msgs,
-								buildDelFilterMsg(rtnlNextSeq(), ifindex, ch.parent, h, v6InnerPrioAppLim, rtnlEthPAll, "fw"),
-								buildDelFilterMsg(rtnlNextSeq(), ifindex, ch.parent, h, v6InnerPrioAppLim, rtnlEthPIP, "fw"),
-								buildDelFilterMsg(rtnlNextSeq(), ifindex, ch.parent, h, 3, rtnlEthPIPv6, "fw"),
-							)
-						}
-					}
-				} else if ch.minor > v6AppLimitDefBase && ch.minor <= v6AppLimitDefBase+99 {
-					if !activeAppQoSMids[pMid] {
-						msgs = append(msgs,
-							buildDelFilterMsg(rtnlNextSeq(), ifindex, ch.parent, 0, v6InnerPrioDefAll, rtnlEthPAll, ""),
-							buildDelFilterMsg(rtnlNextSeq(), ifindex, ch.parent, 0, v6InnerPrioDefAll, rtnlEthPIP, ""),
-							buildDelFilterMsg(rtnlNextSeq(), ifindex, ch.parent, 0, 10, rtnlEthPIPv6, ""),
-						)
-					}
-				} else if ch.minor >= v6AppQoSMinorBase {
-					msgs = append(msgs,
-						buildDelFilterMsg(rtnlNextSeq(), ifindex, ch.parent, 0, v6InnerPrioAppQoS, rtnlEthPAll, ""),
-						buildDelFilterMsg(rtnlNextSeq(), ifindex, ch.parent, 0, v6InnerPrioAppQoS, rtnlEthPIP, ""),
-						buildDelFilterMsg(rtnlNextSeq(), ifindex, ch.parent, 0, 4, rtnlEthPIPv6, ""),
-					)
-					if len(byDevAsg[pMid]) == 0 {
-						msgs = append(msgs, buildDelFilterMsg(rtnlNextSeq(), ifindex, ch.parent, 0, v6InnerPrioDefAll, rtnlEthPAll, ""))
-					}
-				}
-			}
-			if ch.minor >= v6AppQoSMinorBase && ch.minor < v6AppQoSMinorBase+400 {
-				mid := int(ch.minor-v6AppQoSMinorBase) / 4
-				tier := int(ch.minor-v6AppQoSMinorBase) % 4
-				if mid >= 1 && mid <= 99 && tier >= 1 && tier <= 3 {
-					msgs = append(msgs, buildDelQdiscMsg(rtnlNextSeq(), ifindex, chHandle, appQoSLeafMajor(mid, tier)))
-				}
-			} else {
-				msgs = append(msgs, buildDelQdiscMsg(rtnlNextSeq(), ifindex, chHandle, uint32(ch.minor)<<16))
-			}
-			parent := ch.parent
-			if parent == 0 {
-				parent = rtnlHtbRootCls
-			}
-			msgs = append(msgs, buildDelClassMsg(rtnlNextSeq(), ifindex, parent, chHandle))
-		}
-
-		// 无内核 dump 数据时(如 mock 环境), 根据上次 AppLimitClasses 与退场 mid 补齐幂等拆子树报文
-		if len(existing) == 0 && prevAppLimCnt > len(wantAppMinors) {
-			for slot := 1; slot <= prevAppLimCnt && slot <= v6AppLimitMaxSlots; slot++ {
-				appMinor := v6AppLimitMinorStart + uint16(slot-1)
-				if wantAppMinors[appMinor] || seenChild[appMinor] {
-					continue
-				}
-				appHandle := rtnlHtbRootMaj | uint32(appMinor)
-				for _, mid := range inactiveMids {
-					if pm, err := htbClassMinorForMid(mid); err == nil {
-						pHandle := rtnlHtbRootMaj | uint32(pm)
-						msgs = append(msgs,
-							buildDelFilterMsg(rtnlNextSeq(), ifindex, pHandle, 0, v6InnerPrioAppLim, rtnlEthPAll, ""),
-							buildDelFilterMsg(rtnlNextSeq(), ifindex, pHandle, 0, v6InnerPrioDefAll, rtnlEthPAll, ""),
-							buildDelQdiscMsg(rtnlNextSeq(), ifindex, appHandle, uint32(appMinor)<<16),
-							buildDelClassMsg(rtnlNextSeq(), ifindex, pHandle, appHandle),
-						)
-					}
-				}
-			}
-		}
-		for _, mid := range inactiveMids {
-			if pm, err := htbClassMinorForMid(mid); err == nil {
-				pHandle := rtnlHtbRootMaj | uint32(pm)
-				defMinor := v6AppLimitDefBase + uint16(mid)
-				if !seenChild[defMinor] && !wantAppMinors[defMinor] {
-					defHandle := rtnlHtbRootMaj | uint32(defMinor)
-					msgs = append(msgs,
-						buildDelFilterMsg(rtnlNextSeq(), ifindex, pHandle, 0, v6InnerPrioAppLim, rtnlEthPAll, ""),
-						buildDelFilterMsg(rtnlNextSeq(), ifindex, pHandle, 0, v6InnerPrioDefAll, rtnlEthPAll, ""),
-						buildDelQdiscMsg(rtnlNextSeq(), ifindex, defHandle, uint32(defMinor)<<16),
-						buildDelClassMsg(rtnlNextSeq(), ifindex, pHandle, defHandle),
-					)
-				}
-			}
-		}
-	}
-
-	// 2. 拆除已清空设备的父 HTB 类 (覆盖标准 htbClassMinorForMid 1:<cid> 与旧式 1:10+mid 残留节点)
-	staleDevMinors := make(map[uint16]int) // minor -> mid (0 if unknown)
-	for _, st := range existing {
-		if (st.HandleRaw&0xffff0000) != rtnlHtbRootMaj || st.ParentRaw != rtnlHtbRootCls {
-			continue
-		}
-		mn := uint16(st.HandleRaw & 0xffff)
-		if isReservedRootHTBMinor(mn) || activeDevMinors[mn] {
-			continue
-		}
-		mid, _ := midFromHTBClassMinor(mn)
-		staleDevMinors[mn] = mid
-	}
-	for _, mid := range inactiveMids {
-		if mn, err := htbClassMinorForMid(mid); err == nil && !isReservedRootHTBMinor(mn) && !activeDevMinors[mn] {
-			staleDevMinors[mn] = mid
-		}
-		for _, legacyMn := range []uint16{uint16(10 + mid), uint16(0x0010 + mid)} {
-			if legacyMn > 1 && !isReservedRootHTBMinor(legacyMn) && !activeDevMinors[legacyMn] {
-				if _, exists := staleDevMinors[legacyMn]; !exists {
-					staleDevMinors[legacyMn] = mid
-				}
-			}
-		}
-	}
-
-	sortedDevMinors := make([]uint16, 0, len(staleDevMinors))
-	for mn := range staleDevMinors {
-		sortedDevMinors = append(sortedDevMinors, mn)
-	}
-	sort.Slice(sortedDevMinors, func(i, j int) bool { return sortedDevMinors[i] < sortedDevMinors[j] })
-
-	for _, mn := range sortedDevMinors {
-		mid := staleDevMinors[mn]
-		clsHandle := rtnlHtbRootMaj | uint32(mn)
-		u32Prio := u32FilterPrioForMinor(mn)
-		msgs = append(msgs, buildDelFilterMsg(rtnlNextSeq(), ifindex, rtnlHtbRootMaj, 0, u32Prio, rtnlEthPIP, ""))
-		if mid >= 1 && mid <= 99 {
-			msgs = append(msgs, buildDelFilterMsg(rtnlNextSeq(), ifindex, rtnlHtbRootMaj, 0, uint16(200+mid), rtnlEthPIPv6, ""))
-			markVal, markMask := readDeviceMarkSpec(hncDir, mid)
-			if h := markVal & markMask; h != 0 {
-				for _, spec := range deviceFWDeleteSpecs() {
-					msgs = append(msgs, buildDelFilterMsg(rtnlNextSeq(), ifindex, rtnlHtbRootMaj, h, spec[0], spec[1], "fw"))
-				}
-			}
-		}
-		leafMaj := uint32(0x2000+(uint32(mn)&0x0fff)) << 16
-		if isUplink {
-			leafMaj = uint32(0x3000+(uint32(mn)&0x0fff)) << 16
-		}
-		msgs = append(msgs,
-			buildDelQdiscMsg(rtnlNextSeq(), ifindex, clsHandle, leafMaj),
-			buildDelClassMsg(rtnlNextSeq(), ifindex, rtnlHtbRootCls, clsHandle),
-		)
-	}
-	return msgs
 }
 
 func buildEmptyAppLimitFirewallPayloads() ([]byte, []byte) {

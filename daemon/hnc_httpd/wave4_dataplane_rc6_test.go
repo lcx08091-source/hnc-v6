@@ -110,7 +110,7 @@ func TestWave4NativeDataplaneFixes(t *testing.T) {
 	binary.LittleEndian.PutUint32(rtMsg[0:4], uint32(len(rtMsg)))
 	binary.LittleEndian.PutUint16(rtMsg[4:6], rtnlNewRoute)
 	binary.LittleEndian.PutUint32(rtMsg[8:12], 444)
-	rtMsg[16] = 2              // AF_INET
+	rtMsg[16] = 2 // AF_INET
 	rtMsg[16+7] = rtnlRtnUnicast
 	binary.LittleEndian.PutUint16(rtMsg[28:30], 8)
 	binary.LittleEndian.PutUint16(rtMsg[30:32], rtnlRtaOif)
@@ -143,7 +143,18 @@ func TestWave4NativeDataplaneFixes(t *testing.T) {
 		"1:9001": {ClassID: "1:9001", HandleRaw: 0x00019001, ParentRaw: 0x0001000b},
 		"1:9e01": {ClassID: "1:9e01", HandleRaw: 0x00019e01, ParentRaw: 0x0001000b},
 	}
-	tdBatch := buildStaleHTBTeardownBatch(dir, 7, false, existingCls, map[uint16]bool{}, []int{1}, map[uint16]bool{}, nil, nil, 1)
+	// 旧 1:b 只有存在完整 HNC 分类器凭据才属于设备 1，单看编号会误删其他模块。
+	ev := staleHTBEvidence{filters: map[uint32][]tcIngressFilter{
+		rtnlHtbRootMaj: {{kind: "fw", handle: 0x00810000, markMask: 0x00ff0000, priority: 1, protocol: 3, classID: 0x1000b}},
+		0x1000b: {
+			{kind: "fw", handle: 0x04000000, markMask: 0xfc000000, priority: 1, protocol: 3, classID: 0x19001},
+			{kind: "u32", handle: 0x80000800, priority: 9, protocol: 3, matchAny: true, classID: 0x19e01},
+		},
+	}}
+	tdBatch, err := buildStaleHTBTeardownBatch(dir, 7, false, existingCls, nil, nil, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var delHandles []uint32
 	for _, m := range tdBatch {
 		if len(m) >= 28 && binary.LittleEndian.Uint16(m[4:6]) == rtnlDelTClass {

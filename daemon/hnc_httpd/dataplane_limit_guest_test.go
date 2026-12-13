@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -128,6 +129,73 @@ func TestLimitIsolatedKernel(t *testing.T) {
 					t.Error("foreign filter deleted")
 				}
 			})
+		}
+	}
+
+	if mode == "police" {
+		mark, mask := readDeviceMarkSpec(dir, 5)
+		if err := nlUpsertDeviceHTBWithDir(dir, idx, 5, 1250000, 1250000, 0, 0, 0, mark, mask, "192.168.43.5", false); err != nil {
+			t.Fatal(err)
+		}
+		fd, err := openRTNetlinkSocket()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeRTNetlinkSocket(fd)
+		for _, ip := range []string{"2001:db8::5", "2001:db8::6", "2001:db8::6"} {
+			if n, err := syncOwnedDeviceV6(dir, fd, idx, 5, []net.IP{net.ParseIP(ip)}, false); err != nil || n != 1 {
+				t.Fatalf("IPv6 %s=%d %v", ip, n, err)
+			}
+		}
+		show("filter add dev wlan2 parent 1: protocol ipv6 pref 205 u32 match ip6 dst 2001:db8::100/128 flowid 1:9999")
+		before := show("filter show dev wlan2 parent 1:")
+		if n, err := syncOwnedDeviceV6(dir, fd, idx, 5, []net.IP{net.ParseIP("2001:db8::8")}, false); err == nil || n != 0 {
+			t.Fatal("foreign IPv6 collision not rejected")
+		}
+		if after := show("filter show dev wlan2 parent 1:"); before != after {
+			t.Fatal("foreign IPv6 filter changed")
+		}
+		show("filter del dev wlan2 parent 1: protocol ipv6 pref 205")
+		assignment := []V6AppLimitSlotAssignment{{Slot: 1, Mid: 5, ClassMinor: 0x9001, RateBps: 250000, CeilBps: 250000}}
+		for _, aqm := range []string{"auto", "auto", "off", "auto"} {
+			batch, err := buildAppLimitSubtreeNetlinkBatchWithAQM(idx, 5, 1250000, 1250000, mark, mask, assignment, false, readPschedTickInUsec(), aqm)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n, err := restoreOwnedSubtree(dir, "wlan2", fd, idx, 5, true, batch)
+			t.Logf("app limits %s sent=%d err=%v", aqm, n, err)
+			show("class show dev wlan2")
+			show("filter show dev wlan2 parent 1:5")
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, qos := range []bool{true, true, false} {
+			want := map[uint16]uint16{0x9001: 5}
+			if qos {
+				for tier := 1; tier <= 3; tier++ {
+					child, _ := appQoSChildMinor(5, tier)
+					want[child] = 5
+				}
+			}
+			if _, err := cleanupOwnedHTB(dir, "wlan2", fd, idx, false, map[uint16]bool{5: true}, want); err != nil {
+				t.Fatal(err)
+			}
+			if qos {
+				batch, err := BuildAppQoSSubtreeNetlinkBatch(idx, 5, 1250000, 1250000, mark, mask, QoSDynamicRatios{}, readPschedTickInUsec())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n, err := restoreOwnedSubtree(dir, "wlan2", fd, idx, 5, true, batch); err != nil {
+					t.Fatalf("app qos sent=%d err=%v", n, err)
+				}
+			}
+		}
+		if n, err := cleanupOwnedHTB(dir, "wlan2", fd, idx, false, nil, nil); err != nil || n == 0 {
+			t.Fatalf("teardown %d: %v", n, err)
+		}
+		if got := show("class show dev wlan2"); strings.Contains(got, "class htb 1:5 ") || strings.Contains(got, "class htb 1:9001 ") {
+			t.Fatal("stale class remained")
 		}
 	}
 }

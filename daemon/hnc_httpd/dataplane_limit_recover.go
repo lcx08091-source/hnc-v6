@@ -1,0 +1,517 @@
+//go:build linux || android
+
+package main
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// 只有现场快照证明归属时才回收。缺失清单、接口重建与空 dump 均不构成删除依据。
+// 不按整个 pref 删除，也不猜测旧编号与新编号之间的映射。
+type staleHTBEvidence struct {
+	filters map[uint32][]tcIngressFilter
+	marker  map[uint16]bool
+	leaves  map[uint32]rtnlQdiscBrief
+}
+
+func classProofPath(dir, iface string, idx int, minor uint16) string {
+	return filepath.Join(dir, "run", fmt.Sprintf("tc_class_owned_%s.%d.%x", iface, idx, minor))
+}
+
+func readStaleHTBEvidence(dir, iface string, fd, idx int, existing map[string]HTBClassStat) (staleHTBEvidence, error) {
+	ev := staleHTBEvidence{filters: make(map[uint32][]tcIngressFilter), marker: make(map[uint16]bool), leaves: make(map[uint32]rtnlQdiscBrief)}
+	if _, ok := existing["1:1"]; !ok || !limitRootLive(dir, iface, idx) {
+		return ev, fmt.Errorf("找不到 %s 上的 HNC 根队列或父类", iface)
+	}
+	qdiscs, err := rtnlDumpQdiscsOnSocket(fd, idx)
+	if err != nil {
+		return ev, err
+	}
+	for _, q := range qdiscs {
+		if q.parent&0xffff0000 == rtnlHtbRootMaj {
+			ev.leaves[q.parent] = q
+		}
+	}
+	ev.filters[rtnlHtbRootMaj], err = nlReadTCFilters(fd, idx, rtnlHtbRootMaj)
+	if err != nil {
+		return ev, err
+	}
+	for _, st := range existing {
+		if st.HandleRaw&0xffff0000 != rtnlHtbRootMaj {
+			continue
+		}
+		minor := uint16(st.HandleRaw)
+		if st.ParentRaw == rtnlHtbRootCls && !isReservedRootHTBMinor(minor) {
+			b, e := os.ReadFile(classProofPath(dir, iface, idx, minor))
+			ev.marker[minor] = e == nil && strings.TrimSpace(string(b)) == fmt.Sprintf("%x", minor)
+			ev.filters[st.HandleRaw], err = nlReadTCFilters(fd, idx, st.HandleRaw)
+			if err != nil {
+				return ev, err
+			}
+		}
+	}
+	return ev, nil
+}
+
+func verifiedDeviceMID(dir string, minor uint16, up bool, ev staleHTBEvidence) (int, error) {
+	id := rtnlHtbRootMaj | uint32(minor)
+	var candidates []int
+	if m, ok := midFromHTBClassMinor(minor); ok {
+		candidates = append(candidates, m)
+	}
+	for _, m := range []int{int(minor) - 10, int(minor) - 16} {
+		if m >= 1 && m <= 99 {
+			candidates = append(candidates, m)
+		}
+	}
+	all := deviceRootFilters(ev.filters[rtnlHtbRootMaj])
+	for _, m := range candidates {
+		real, _ := htbClassMinorForMid(m)
+		mark, mask := readDeviceMarkSpec(dir, m)
+		signed := real == minor && ev.marker[minor]
+		valid := true
+		for _, f := range all {
+			if f.ClassID != id {
+				continue
+			}
+			// 旧版 class 号只有 fw 标记仍与实际设备吻合时才可回收。
+			f.ClassID = rtnlHtbRootMaj | uint32(real)
+			if f.Handle == 0 || !f.deviceSignature(m, mark, mask, up) {
+				valid = false
+				break
+			}
+			signed = signed || f.Kind == "fw"
+		}
+		if valid && signed {
+			return m, nil
+		}
+	}
+	return 0, fmt.Errorf("设备类 1:%x 缺少创建记录或有效分类器签名", minor)
+}
+
+func matchesAppChild(mid int, minor uint16, f tcIngressFilter) bool {
+	if f.handle == 0 || f.hash || f.hasActions || f.classID != rtnlHtbRootMaj|uint32(minor) {
+		return false
+	}
+	family := func(pref uint16) bool {
+		return f.priority == pref && (f.protocol == rtnlEthPAll || f.protocol == rtnlEthPIP) ||
+			f.protocol == rtnlEthPIPv6 && f.priority == fallbackIPv6FilterPrio(0, pref)
+	}
+	if slot := int(minor) - int(v6AppLimitMinorStart) + 1; slot >= 1 && slot <= v6AppLimitMaxSlots {
+		return f.kind == "fw" && family(v6InnerPrioAppLim) && f.markMask == DefaultAppLimitMarkMask && f.handle == uint32(slot)<<26
+	}
+	tier := int(minor) - int(v6AppQoSMinorBase) - mid*4
+	if minor == v6AppLimitDefBase+uint16(mid) || tier == 2 {
+		return (f.kind == "u32" || f.kind == "matchall") && family(v6InnerPrioDefAll) && f.matchAny
+	}
+	if tier != 1 && tier != 3 {
+		return false
+	}
+	desired := v6AppQoSTier1Mark
+	if tier == 3 {
+		desired = v6AppQoSTier3Mark
+	}
+	return f.kind == "fw" && family(v6InnerPrioAppQoS) && f.markMask == DefaultAppQoSMarkMask && f.handle == desired
+}
+
+func staleLeafOwned(ev staleHTBEvidence, parent uint32, mid int, device, up bool) bool {
+	q, ok := ev.leaves[parent]
+	if !ok || q.handle == 0 {
+		return true
+	} // 无显式叶子或内核默认队列。
+	switch q.kind {
+	case "fq_codel", "fq", "sfq", "pfifo", "pfifo_fast", "bfifo":
+	case "cake", "netem":
+		if !device {
+			return false
+		}
+	default:
+		return false
+	}
+	minor := uint16(parent)
+	if device {
+		base := uint32(0x1000)
+		if up {
+			base = 0x2000
+		}
+		for _, offset := range []uint32{0, 0x1000, 0x2000} {
+			if q.handle == (base+offset+uint32(minor))<<16 {
+				return true
+			}
+		}
+		return false
+	}
+	if q.handle == uint32(minor)<<16 || q.handle == (uint32(minor)<<16)+0x30000000 {
+		return true
+	}
+	tier := int(minor) - int(v6AppQoSMinorBase) - mid*4
+	return tier >= 1 && tier <= 3 && (q.handle == appQoSLeafMajor(mid, tier) || q.handle == appQoSLeafMajor(mid, tier)+0x30000000)
+}
+
+// 先拆掉指向确切子类的句柄，再删除子类、父类。删除 class 会同时释放其自有叶子。
+// 未识别的子类或挂载会阻止删除其父类；无权通过遗漏的 dump 推断任何待删除项。
+func buildStaleHTBTeardownBatch(dir string, idx int, up bool, existing map[string]HTBClassStat, active map[uint16]bool, wantChild map[uint16]uint16, ev staleHTBEvidence) ([][]byte, error) {
+	if len(existing) == 0 || ev.filters == nil {
+		return nil, errors.New("缺少 HTB 清理快照")
+	}
+	var parents []uint32
+	children := make(map[uint32][]uint32)
+	for _, st := range existing {
+		if st.HandleRaw&0xffff0000 != rtnlHtbRootMaj {
+			continue
+		}
+		if st.ParentRaw == rtnlHtbRootCls {
+			if !isReservedRootHTBMinor(uint16(st.HandleRaw)) {
+				parents = append(parents, st.HandleRaw)
+			}
+		} else {
+			children[st.ParentRaw] = append(children[st.ParentRaw], st.HandleRaw)
+		}
+	}
+	sort.Slice(parents, func(i, j int) bool { return parents[i] < parents[j] })
+	var batch [][]byte
+	dropFilter := func(parent uint32, f tcIngressFilter) {
+		batch = append(batch, buildDelFilterMsg(rtnlNextSeq(), idx, parent, f.handle, f.priority, f.protocol, f.kind))
+	}
+	for _, parent := range parents {
+		pm := uint16(parent)
+		mid, err := verifiedDeviceMID(dir, pm, up, ev)
+		if err != nil {
+			return nil, err
+		}
+		var known = make(map[uint32]bool)
+		for _, c := range children[parent] {
+			known[c] = true
+		}
+		for _, f := range ev.filters[parent] {
+			if f.hash {
+				continue
+			}
+			if !known[f.classID] || !matchesAppChild(mid, uint16(f.classID), f) {
+				return nil, fmt.Errorf("1:%x 有非 HNC 子过滤器", pm)
+			}
+		}
+		sort.Slice(children[parent], func(i, j int) bool { return children[parent][i] < children[parent][j] })
+		for _, c := range children[parent] {
+			hasFilter := false
+			keep := active[pm] && wantChild[uint16(c)] == pm
+			for _, f := range ev.filters[parent] {
+				if f.classID == c && !f.hash {
+					hasFilter = true
+					if !keep {
+						dropFilter(parent, f)
+					}
+				}
+			}
+			if up || !hasFilter || len(children[c]) > 0 || !staleLeafOwned(ev, c, mid, false, up) {
+				return nil, fmt.Errorf("无法确认子树 %s 的归属", formatTCHandle(c))
+			}
+			if !keep {
+				batch = append(batch, buildDelClassMsg(rtnlNextSeq(), idx, parent, c))
+			}
+		}
+		if !active[pm] {
+			if !staleLeafOwned(ev, parent, mid, true, up) {
+				return nil, fmt.Errorf("设备类 1:%x 上有外部叶子", pm)
+			}
+			for _, f := range ev.filters[rtnlHtbRootMaj] {
+				if f.classID == parent {
+					dropFilter(rtnlHtbRootMaj, f)
+				}
+			}
+			batch = append(batch, buildDelClassMsg(rtnlNextSeq(), idx, rtnlHtbRootCls, parent))
+		}
+	}
+	return batch, nil
+}
+
+func cleanupOwnedHTB(dir, iface string, fd, idx int, up bool, active map[uint16]bool, wantChild map[uint16]uint16) (int, error) {
+	existing, err := v6DumpHTBClassStatsOnSockFn(fd, idx)
+	if err != nil {
+		return 0, err
+	}
+	ev, err := readStaleHTBEvidence(dir, iface, fd, idx, existing)
+	if err != nil {
+		return 0, err
+	}
+	batch, err := buildStaleHTBTeardownBatch(dir, idx, up, existing, active, wantChild, ev)
+	if err != nil || len(batch) == 0 {
+		return 0, err
+	}
+	if !limitRootLive(dir, iface, idx) {
+		return 0, errors.New("HTB 根队列已改变")
+	}
+	sent := 0
+	for _, msg := range batch {
+		seq := binary.LittleEndian.Uint32(msg[8:])
+		if err := nlBatchSendAckFn(fd, msg, seq); !limitDelAbsent(err) {
+			return sent, err
+		}
+		sent++
+	}
+	actual, err := v6DumpHTBClassStatsOnSockFn(fd, idx)
+	if err != nil {
+		return sent, err
+	}
+	if _, ok := actual["1:1"]; !ok || !limitRootLive(dir, iface, idx) {
+		return sent, errors.New("清理后 HTB 根队列已改变")
+	}
+	readback := make(map[uint32][]tcIngressFilter)
+	for _, msg := range batch {
+		handle, parent := binary.LittleEndian.Uint32(msg[24:]), binary.LittleEndian.Uint32(msg[28:])
+		if binary.LittleEndian.Uint16(msg[4:]) == rtnlDelTClass {
+			if _, ok := actual[formatTCHandle(handle)]; ok {
+				return sent, fmt.Errorf("清理后 %s 仍存在", formatTCHandle(handle))
+			}
+			if parent == rtnlHtbRootCls {
+				if err := os.Remove(classProofPath(dir, iface, idx, uint16(handle))); err != nil && !os.IsNotExist(err) {
+					return sent, err
+				}
+			}
+			continue
+		}
+		if _, ok := actual[formatTCHandle(parent)]; !ok && parent != rtnlHtbRootMaj {
+			continue
+		}
+		if _, ok := readback[parent]; !ok {
+			readback[parent], err = nlReadTCFilters(fd, idx, parent)
+			if err != nil {
+				return sent, err
+			}
+		}
+		info := binary.LittleEndian.Uint32(msg[32:])
+		for _, f := range readback[parent] {
+			if f.handle == handle && f.priority == uint16(info>>16) && f.protocol == rtnlHtons(uint16(info)) {
+				return sent, fmt.Errorf("清理后过滤器 %x/%d 仍存在", handle, f.priority)
+			}
+		}
+	}
+	return sent, nil
+}
+
+// IPv6 邻居变化时只按精确句柄撤掉本设备已失效的 /128，保留无需改动的条目。
+// 不签发仅由下发成功推测出来的地址快照。
+func syncOwnedDeviceV6(dir string, fd, idx, mid int, ips []net.IP, up bool) (int, error) {
+	minor, err := htbClassMinorForMid(mid)
+	if err != nil {
+		return 0, err
+	}
+	mark, mask := readDeviceMarkSpec(dir, mid)
+	qdiscs, err := rtnlDumpQdiscsOnSocket(fd, idx)
+	if err != nil {
+		return 0, err
+	}
+	classes, err := v6DumpHTBClassStatsOnSockFn(fd, idx)
+	if err != nil {
+		return 0, err
+	}
+	target, err := inspectRootDevice(fd, idx, dir, minor, mark, mask, qdiscs, classes)
+	if err != nil {
+		return 0, err
+	}
+	if !target.exists || target.uplink != up {
+		return 0, errors.New("IPv6 设备类不存在或方向错误")
+	}
+	want := make(map[string]net.IP, len(ips))
+	for _, ip := range ips {
+		if ip == nil || ip.To4() != nil || !ip.IsGlobalUnicast() {
+			return 0, fmt.Errorf("无效 IPv6 邻居 %s", ip)
+		}
+		want[ip.String()] = ip
+	}
+	seen := make(map[string]bool)
+	address := func(f deviceRootFilter) string {
+		if up {
+			return f.Source
+		}
+		return f.Destination
+	}
+	for _, f := range target.current {
+		if f.Kind != "u32" || f.Protocol != rtnlEthPIPv6 {
+			continue
+		}
+		key := address(f)
+		if _, ok := want[key]; ok && !seen[key] {
+			seen[key] = true
+			continue
+		}
+		if err := deleteRootFilter(fd, idx, f); err != nil {
+			return 0, err
+		}
+	}
+	for _, ip := range ips {
+		key := ip.String()
+		if seen[key] {
+			continue
+		}
+		seq := rtnlNextSeq()
+		msg, err := BuildU32IPv6FilterMsg(seq, idx, rtnlHtbRootMaj, uint16(200+mid), ip, up, target.classID)
+		if err != nil {
+			return 0, err
+		}
+		if err := nlBatchSendAckFn(fd, msg, seq); err != nil {
+			return 0, err
+		}
+		seen[key] = true
+	}
+	filters, err := deviceRootFiltersOnSocket(fd, idx)
+	if err != nil {
+		return 0, err
+	}
+	if err := target.inspectFilters(filters); err != nil {
+		return 0, err
+	}
+	n := len(want)
+	for _, f := range target.current {
+		if f.Kind != "u32" || f.Protocol != rtnlEthPIPv6 {
+			continue
+		}
+		key := address(f)
+		if _, ok := want[key]; !ok {
+			return 0, fmt.Errorf("IPv6 过滤器 %s 重复或过期", key)
+		}
+		delete(want, key)
+	}
+	if len(want) > 0 {
+		return 0, errors.New("IPv6 过滤器缺失")
+	}
+	return n, nil
+}
+
+// 子树构造器也服务于旧调用方，会生成对整个 pref 的删除及根设备类创建。
+// 全量恢复已完成精确清理、父设备分类和速率核验，此处只允许本设备下的新建/更新。
+func restoreOwnedSubtree(dir, iface string, fd, idx, mid int, needV6 bool, batch [][]byte) (int, error) {
+	minor, err := htbClassMinorForMid(mid)
+	if err != nil {
+		return 0, err
+	}
+	parent := rtnlHtbRootMaj | uint32(minor)
+	if !limitRootLive(dir, iface, idx) {
+		return 0, errors.New("应用子树的根队列已改变")
+	}
+	classes, err := v6DumpHTBClassStatsOnSockFn(fd, idx)
+	if err != nil {
+		return 0, err
+	}
+	before, err := nlReadTCFilters(fd, idx, parent)
+	if err != nil {
+		return 0, err
+	}
+	leaves, err := rtnlDumpQdiscsOnSocket(fd, idx)
+	if err != nil {
+		return 0, err
+	}
+	want := extractBatchParentCeilRates(batch)
+	delete(want, parent)
+	if len(want) == 0 {
+		return 0, errors.New("应用子树计划没有有效子类")
+	}
+	for _, f := range before {
+		if !f.hash && !matchesAppChild(mid, uint16(f.classID), f) {
+			return 0, fmt.Errorf("设备 1:%x 存在非 HNC 过滤器", minor)
+		}
+	}
+	var filtered [][]byte
+	for _, msg := range batch {
+		if len(msg) < 36 || int(binary.LittleEndian.Uint32(msg[20:])) != idx {
+			return 0, errors.New("异常的应用子树计划")
+		}
+		h, p := binary.LittleEndian.Uint32(msg[24:]), binary.LittleEndian.Uint32(msg[28:])
+		switch binary.LittleEndian.Uint16(msg[4:]) {
+		case rtnlDelTFilter, rtnlDelTClass, rtnlDelQdisc:
+			continue
+		case rtnlNewTClass:
+			if h == parent {
+				continue
+			}
+			if p != parent || want[h] == 0 {
+				return 0, fmt.Errorf("异常的应用子类 %x", h)
+			}
+			if prev, ok := classes[formatTCHandle(h)]; ok && prev.ParentRaw != p {
+				return 0, fmt.Errorf("应用子类 %x 仍属于其他设备", h)
+			}
+		case rtnlNewTFilter:
+			if p == rtnlHtbRootMaj {
+				continue
+			}
+			var f []tcIngressFilter
+			if _, err := parseTCFilterChunk(msg, 0, idx, parent, &f); err != nil || len(f) != 1 || want[f[0].classID] == 0 {
+				return 0, fmt.Errorf("应用分类器指向其他设备")
+			}
+			if f[0].kind == "u32" {
+				// 内核给 u32 自动分配句柄。重复 add 只会堆积同样的全通规则。
+				has := false
+				for _, current := range before {
+					if current.classID == f[0].classID && (current.kind == "u32" || current.kind == "matchall") {
+						has = true
+						break
+					}
+				}
+				if has {
+					continue
+				}
+			}
+		case rtnlNewQdisc:
+			if want[p] == 0 {
+				return 0, errors.New("应用叶子指向其他设备")
+			}
+			attrs, ok := readTCFilterAttrs(msg[36:])
+			if !ok {
+				return 0, errors.New("应用叶子配置损坏")
+			}
+			kind := rtnlCString(attrs[rtnlTcaKind])
+			for _, q := range leaves {
+				if q.parent == p && q.handle == h && kind != q.kind {
+					h += 0x30000000
+					msg = append([]byte(nil), msg...)
+					binary.LittleEndian.PutUint32(msg[24:], h)
+					break
+				}
+			}
+			for _, q := range leaves {
+				if q.handle == h && q.parent != p {
+					return 0, fmt.Errorf("叶子句柄 %x 已被占用", h)
+				}
+			}
+		default:
+			return 0, errors.New("拒绝非应用子树消息")
+		}
+		filtered = append(filtered, msg)
+	}
+	sent, err := nlSendBatchWithCompatFallback(fd, filtered, false)
+	if err != nil {
+		return sent, err
+	}
+	after, err := v6DumpHTBClassStatsOnSockFn(fd, idx)
+	if err != nil {
+		return sent, err
+	}
+	attached, err := nlReadTCFilters(fd, idx, parent)
+	if err != nil {
+		return sent, err
+	}
+	for class, rate := range want {
+		stat, ok := after[formatTCHandle(class)]
+		if !ok || stat.ParentRaw != parent || !limitRateMatch(stat.CeilBps, rate) {
+			return sent, fmt.Errorf("应用子类 %s 速率或父级不一致", formatTCHandle(class))
+		}
+		v4, v6 := false, false
+		for _, f := range attached {
+			if matchesAppChild(mid, uint16(class), f) {
+				v4 = v4 || f.protocol == rtnlEthPIP || f.protocol == rtnlEthPAll
+				v6 = v6 || f.protocol == rtnlEthPIPv6 || f.protocol == rtnlEthPAll
+			}
+		}
+		if !v4 || (needV6 && !v6) {
+			return sent, fmt.Errorf("应用子类 %s 分类器缺失", formatTCHandle(class))
+		}
+	}
+	return sent, nil
+}

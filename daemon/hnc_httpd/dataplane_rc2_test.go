@@ -312,6 +312,7 @@ func TestNativeRC2NoIFBFullRestoreAndColorOSIngressBypass(t *testing.T) {
 	tcExecuted = nil
 	_ = os.WriteFile(filepath.Join(dir, "run", "hnc_state"), []byte("ACTIVE:ap0\n"), 0o644)
 	srvRestore := &server{hncDir: dir}
+	installLimitRestoreKernel(t, srvRestore)
 	repRestore, rErr := srvRestore.NativeFullRestoreV6()
 	if rErr != nil {
 		t.Fatalf("NativeFullRestoreV6 without ifb0 failed: %v", rErr)
