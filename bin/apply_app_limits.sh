@@ -23,8 +23,9 @@ if [ -f "$HNC_DIR/bin/hnc_env.sh" ]; then
 elif [ -f "${0%/*}/hnc_env.sh" ]; then
     . "${0%/*}/hnc_env.sh"
 fi
+# 私有快照内生成的文件随后会原子发布到 run，不能继承调用者的宽松权限。
+umask 077
 RUN="$HNC_DIR/run"
-LIMITS_FLAT="$HNC_DIR/data/app_limits.flat"
 IP_APP_FLAT="$HNC_DIR/run/ip_app_map.flat"
 USER_RULES_JSON="$HNC_DIR/data/dpi_user_rules.json"
 DEVICES_FLAT="$HNC_DIR/run/devices.flat"
@@ -51,7 +52,10 @@ INACTIVE_MARKER="$RUN/app_limits_inactive.marker"
 IPSTATS_FLAT="$RUN/app_limits_ipstats.flat"
 AL_DEVS_FILE="$RUN/app_limits.devs"
 AL_TREE_FILE="$RUN/app_limits.tree"
-AQ_STATE_FILE="$RUN/app_qos.state"
+AL_INPUT=""
+AL_READ_OK=0
+AL_MUTATING=0
+HAD_DIRTY=0
 
 if [ -f "$HNC_DIR/bin/hnc_constants.sh" ]; then
     . "$HNC_DIR/bin/hnc_constants.sh"
@@ -85,7 +89,9 @@ INNER_PRIO_APP_V6=3
 INNER_PRIO_DEF=9
 INNER_PRIO_DEF_V6=10
 
-mkdir -p "$HNC_DIR/logs" "$RUN" 2>/dev/null
+[ ! -L "$RUN" ] && [ ! -L "$HNC_DIR/data" ] || exit 14
+mkdir -p "$HNC_DIR/logs" "$RUN" 2>/dev/null || exit 14
+[ ! -L "$LOG" ] && { [ ! -e "$LOG" ] || [ -f "$LOG" ]; } || exit 14
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG"; }
 
 if [ -f "$LOG" ]; then
@@ -310,21 +316,18 @@ _al_cleanup() {
     tc_lock_release || rc=14
     if [ "$rc" != 0 ]; then
         log_error "app_limits: unverified state rc=$rc; defer to watchdog"
-        rm -f "$FULL_SIG_FILE" "$IPSTATS_FLAT"
-        [ -f "$DIRTY" ] || : > "$DIRTY"
+        # 未能读全输入时保留原有现场，不能让错误路径清掉旧签名和重试凭据。
+        if [ "$AL_READ_OK" = 1 ]; then rm -f "$FULL_SIG_FILE" "$IPSTATS_FLAT"; fi
+        if [ ! -e "$DIRTY" ] && [ ! -L "$DIRTY" ]; then
+            tc_save_marker "$DIRTY" "" || log_error "cannot mark app limits for retry"
+        fi
     fi
-    rm -f ${IPNAME_APP_FLAT:+"$IPNAME_APP_FLAT"} \
-          ${EFF_IP_APP_FLAT:+"$EFF_IP_APP_FLAT"} \
-          ${IPSTATS_FLAT:+"$IPSTATS_FLAT.tmp"} \
-          "$AL_DEVS_FILE.tmp.$$" "$RUN/.al_limits.$$" \
-          ${DEV_META_MAP:+"$DEV_META_MAP"} ${DEV_META_MAP:+"$DEV_META_MAP.new"} \
-          ${EFF_IP_APP_FLAT:+"$EFF_IP_APP_FLAT.raw"} \
-          ${V4_HDR:+"$V4_HDR"} ${V4_RULES:+"$V4_RULES"} ${V4_BATCH:+"$V4_BATCH"} \
-          ${V6_HDR:+"$V6_HDR"} ${V6_RULES:+"$V6_RULES"} ${V6_BATCH:+"$V6_BATCH"} \
-          ${QUIC_V4_RULES:+"$QUIC_V4_RULES"} ${QUIC_V6_RULES:+"$QUIC_V6_RULES"} \
-          ${QUIC_V4_BATCH:+"$QUIC_V4_BATCH"} ${QUIC_V6_BATCH:+"$QUIC_V6_BATCH"} \
-          ${TREE_TMP:+"$TREE_TMP"} ${DEVS_TMP:+"$DEVS_TMP"} \
-          ${DIRTY:+"${DIRTY}.processing"} 2>/dev/null
+    if [ "$HAD_DIRTY" = 1 ] && { [ "$rc" = 0 ] || [ -f "$DIRTY" ]; }; then
+        rm -f "$DIRTY.processing" || rc=14
+    fi
+    if [ -n "$AL_INPUT" ] && [ -d "$AL_INPUT" ] && [ ! -L "$AL_INPUT" ]; then
+        rm -f "$AL_INPUT"/* && rmdir "$AL_INPUT" || rc=14
+    fi
     al_unlock || rc=14
     trap - EXIT
     exit "$rc"
@@ -333,7 +336,7 @@ trap '_al_cleanup $?' EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 
-HAD_DIRTY=0
+tc_app_state_safe "$DIRTY" && tc_app_state_safe "$DIRTY.processing" || exit 14
 if [ -f "$DIRTY" ]; then
     mv -f "$DIRTY" "${DIRTY}.processing" 2>/dev/null || exit 14
     HAD_DIRTY=1
@@ -345,8 +348,9 @@ fi
 APP_SIG=""
 tc_snapshot_if_changed() {
     local prev=""
-    if [ -f "$APP_SIG_FILE" ]; then
-        prev=$(cat "$APP_SIG_FILE") || return 1
+    al_inputs_current || return 1
+    if [ -f "$AL_INPUT/applied.sig" ]; then
+        prev=$(cat "$AL_INPUT/applied.sig") || return 1
     fi
     # 只在实际子树已核验或回收后更新。历史版本会将空签名写成换行，
     # 看门狗若仅按文件存在判断，撤销最后一条限速后仍会每 30 秒启动脚本。
@@ -379,8 +383,9 @@ if [ -z "$IFACE" ] && [ -x "$HNC_DIR/bin/device_detect.sh" ]; then
     IFACE=$(sh "$HNC_DIR/bin/device_detect.sh" iface 2>/dev/null | tr -d '\r\n ')
 fi
 if [ -z "$IFACE" ]; then
-    [ "$HAD_DIRTY" = 1 ] && [ ! -f "$DIRTY" ] && mv -f "${DIRTY}.processing" "$DIRTY" 2>/dev/null
-    rm -f "${DIRTY}.processing" 2>/dev/null
+    if [ "$HAD_DIRTY" = 1 ] && [ ! -f "$DIRTY" ]; then
+        mv -f "$DIRTY.processing" "$DIRTY" || exit 14
+    fi
     exit 0
 fi
 
@@ -463,7 +468,7 @@ compute_full_sig() {
         sort "$EFF_IP_APP_FLAT"
         sort "$IPNAME_APP_FLAT"
         cat "$RULES" 2>/dev/null
-        cat "$AQ_STATE_FILE" 2>/dev/null
+        if [ -f "$AL_INPUT/app_qos.state" ]; then cat "$AL_INPUT/app_qos.state"; fi
         printf '%s\n' "$V6_NEIGH_SORTED"
     } | _al_hash_stream
 }
@@ -633,7 +638,30 @@ detach_app_hooks() {
 }
 
 al_tc_lock || { log "WARN: tc_action.lock busy, deferring app_limits refresh"; exit 12; }
-al_still_owned && tc_regular_or_missing "$APP_SIG_FILE" || exit 14
+# JSON 与伴生表由另一进程依次发布。只根据同一轮完整快照安装或撤销；
+# 有目标但缺伴生表、两份不一致及读取失败均留给看门狗重试。
+al_inputs_current() {
+    tc_app_snapshot_current "$HNC_DIR/data/app_limits.json" "$AL_INPUT/app_limits.json" &&
+        tc_app_snapshot_current "$HNC_DIR/data/app_limits.flat" "$AL_INPUT/app_limits.flat"
+}
+al_before_write() {
+    al_still_owned && al_inputs_current &&
+        tc_app_snapshot_current "$AL_DEVS_FILE" "$AL_INPUT/app_limits.devs" &&
+        tc_app_snapshot_current "$AL_TREE_FILE" "$AL_INPUT/app_limits.tree" &&
+        tc_app_snapshot_current "$RUN/app_qos.state" "$AL_INPUT/app_qos.state" &&
+        tc_app_snapshot_current "$RUN/app_qos.pending" "$AL_INPUT/app_qos.pending"
+}
+AL_INPUT=$(mktemp -d "$RUN/.al_input.XXXXXX") || exit 14
+tc_app_prepare_inputs "$AL_INPUT" &&
+    tc_app_state_copy "$APP_SIG_FILE" "$AL_INPUT/applied.sig" &&
+    tc_app_state_copy "$FULL_SIG_FILE" "$AL_INPUT/full.sig" &&
+    tc_app_state_copy "$INACTIVE_MARKER" "$AL_INPUT/inactive" &&
+    tc_app_state_safe "$IPSTATS_FLAT" && al_still_owned || {
+    log_error "application state unavailable or inconsistent; keeping previous rules"
+    exit 14
+}
+AL_READ_OK=1
+LIMITS_FLAT="$AL_INPUT/limits"
 
 class_for_mid() { if [ "$1" = "1" ]; then echo 100; else printf '%d' "$1"; fi; }
 def_minor_for_mid() { printf '%x' $((0x9e00 + $1)); }
@@ -718,7 +746,7 @@ cleanup_ipt_attempt() {
         for _k in 1 2 3 4; do $T -t mangle -D POSTROUTING -j "$CHAIN_DOWN" 2>/dev/null || break; done
         _subs=$($T -t mangle -S 2>/dev/null | awk '/^-N HNC_AL_C[1-9][0-9]?$/{print $2}')
         if [ -n "$rbin" ]; then
-            _batch="$RUN/.al_clean_${_fam}.$$"
+            _batch="$AL_INPUT/clean_${_fam}"
             {
                 echo "*mangle"
                 for sub in "$LEGACY_CHAIN" "$CHAIN_UP" "$CHAIN_DOWN" $_subs; do
@@ -890,23 +918,16 @@ AL_RESET
 
 al_load_targets || { log_error "invalid or unavailable application targets"; exit 14; }
 
-# 保存本轮规则输入；并发保存的新规则绝不能被误签名为已执行。
-if [ -e "$LIMITS_FLAT" ] || [ -L "$LIMITS_FLAT" ]; then
-    [ ! -L "$LIMITS_FLAT" ] && [ -f "$LIMITS_FLAT" ] || exit 14
-    ( set -C; head -c 1048577 "$LIMITS_FLAT" > "$RUN/.al_limits.$$" ) || exit 14
-    [ "$(stat -c %s "$RUN/.al_limits.$$")" -le 1048576 ] || exit 14
-    LIMITS_FLAT="$RUN/.al_limits.$$"
-fi
 if [ ! -s "$LIMITS_FLAT" ]; then
-    al_preflight_targets && cleanup_ipt_app_limits && al_reset_targets 1 || exit 14
-    rm -f "$INACTIVE_MARKER" "$FULL_SIG_FILE" "$IPSTATS_FLAT" "${DIRTY}.processing" 2>/dev/null
+    al_preflight_targets && al_before_write && cleanup_ipt_app_limits && al_reset_targets 1 || exit 14
+    rm -f "$INACTIVE_MARKER" "$FULL_SIG_FILE" "$IPSTATS_FLAT" || exit 14
     log "no app_limits configured (cleaned old dual-stack rules and restored device leaves)"
     tc_snapshot_if_changed && al_finish_targets || exit 14
     exit 0
 fi
 
 al_load_clients || { log_error "invalid device or rule snapshot"; exit 14; }
-EFF_IP_APP_FLAT="$RUN/.eff_ip_app.flat.$$"
+EFF_IP_APP_FLAT="$AL_INPUT/effective"
 : > "$EFF_IP_APP_FLAT.raw" || exit 14
 # 两列旧表无法证明客户端归属；任何输入文件中的 "*" 均不是合法客户端。
 if [ "$FLAT_FRESH" = 1 ]; then
@@ -1030,17 +1051,18 @@ END{
     }
 }' "$EFF_IP_APP_FLAT.raw" > "$EFF_IP_APP_FLAT" || exit 14
 if [ ! -s "$EFF_IP_APP_FLAT" ]; then
-    al_preflight_targets && cleanup_ipt_app_limits && al_reset_targets 1 || exit 14
+    al_preflight_targets && al_before_write && cleanup_ipt_app_limits && al_reset_targets 1 || exit 14
     rm -f "$IPSTATS_FLAT"
     n_cfg=$(grep -c . "$LIMITS_FLAT" 2>/dev/null)
     case "$n_cfg" in *[!0-9]*|'') n_cfg=0 ;; esac
-    since=$(sed -n '1p' "$INACTIVE_MARKER" 2>/dev/null)
+    since=$(sed -n '1p' "$AL_INPUT/inactive" 2>/dev/null)
     case "$since" in *[!0-9]*|'') since=$(date +%s 2>/dev/null || echo 0) ;; esac
-    streak=$(sed -n '2p' "$INACTIVE_MARKER" 2>/dev/null)
+    streak=$(sed -n '2p' "$AL_INPUT/inactive" 2>/dev/null)
     case "$streak" in *[!0-9]*|'') streak=0 ;; esac
     streak=$((streak + 1))
-    printf '%s\n%s\n' "$since" "$streak" > "$INACTIVE_MARKER" 2>/dev/null
-    rm -f "$FULL_SIG_FILE" "${DIRTY}.processing" 2>/dev/null
+    tc_save_marker "$INACTIVE_MARKER" "$since
+$streak" || exit 14
+    rm -f "$FULL_SIG_FILE" || exit 14
     log "HNC_APP_LIMIT_INACTIVE: ip_app_map.flat empty/missing (configured=$n_cfg, streak=$streak)"
     tc_snapshot_if_changed && al_finish_targets || exit 14
     exit 0
@@ -1099,20 +1121,20 @@ if [ -f "$HNC_DIR/bin/tc_rate_calc.sh" ]; then
 else
     . "$(dirname "$0")/tc_rate_calc.sh"
 fi
-IPNAME_APP_FLAT="$RUN/.ipname_app.flat.$$"
-DEV_META_MAP="$RUN/.al_devmeta.$$"
-V4_HDR="$RUN/.al_v4_hdr.$$"
-V4_RULES="$RUN/.al_v4_rules.$$"
-V4_BATCH="$RUN/.al_v4_batch.$$"
-V6_HDR="$RUN/.al_v6_hdr.$$"
-V6_RULES="$RUN/.al_v6_rules.$$"
-V6_BATCH="$RUN/.al_v6_batch.$$"
-QUIC_V4_RULES="$RUN/.al_qv4.$$"
-QUIC_V6_RULES="$RUN/.al_qv6.$$"
-QUIC_V4_BATCH="$RUN/.al_qv4_batch.$$"
-QUIC_V6_BATCH="$RUN/.al_qv6_batch.$$"
-TREE_TMP="$RUN/.al_tree.$$"
-DEVS_TMP="$RUN/.al_devs.$$"
+IPNAME_APP_FLAT="$AL_INPUT/ipname_app.flat"
+DEV_META_MAP="$AL_INPUT/al_devmeta"
+V4_HDR="$AL_INPUT/al_v4_hdr"
+V4_RULES="$AL_INPUT/al_v4_rules"
+V4_BATCH="$AL_INPUT/al_v4_batch"
+V6_HDR="$AL_INPUT/al_v6_hdr"
+V6_RULES="$AL_INPUT/al_v6_rules"
+V6_BATCH="$AL_INPUT/al_v6_batch"
+QUIC_V4_RULES="$AL_INPUT/al_qv4"
+QUIC_V6_RULES="$AL_INPUT/al_qv6"
+QUIC_V4_BATCH="$AL_INPUT/al_qv4_batch"
+QUIC_V6_BATCH="$AL_INPUT/al_qv6_batch"
+TREE_TMP="$AL_INPUT/al_tree"
+DEVS_TMP="$AL_INPUT/al_devs"
 
 INCLUDE_SHARED=0
 tr -d '\n' < "$RULES" 2>/dev/null | \
@@ -1300,22 +1322,25 @@ unset _sif
     fi
 } > "$IPNAME_APP_FLAT" 2>/dev/null || exit 14
 
-if [ "$HAD_DIRTY" = 0 ] && [ -s "$LIMITS_FLAT" ] && { [ -s "$IP_APP_FLAT" ] || [ -s "$USER_RULES_JSON" ]; } && [ -f "$FULL_SIG_FILE" ]; then
+if [ "$HAD_DIRTY" = 0 ] && [ -s "$LIMITS_FLAT" ] && { [ -s "$IP_APP_FLAT" ] || [ -s "$USER_RULES_JSON" ]; } && [ -f "$AL_INPUT/full.sig" ] && [ -s "$AL_INPUT/applied.sig" ]; then
     app_rules_digest || exit 14
     CUR_FULL_SIG=$(compute_full_sig)
-    OLD_FULL_SIG=$(cat "$FULL_SIG_FILE" 2>/dev/null)
+    OLD_FULL_SIG=$(cat "$AL_INPUT/full.sig") || exit 14
+    OLD_APP_SIG=$(cat "$AL_INPUT/applied.sig") || exit 14
     if [ -n "$APP_FW_SIG" ] && [ -n "$CUR_FULL_SIG" ] && [ "$CUR_FULL_SIG" = "$OLD_FULL_SIG" ] \
        && $IPT -t mangle -C FORWARD -j "$CHAIN_UP" 2>/dev/null \
        && $IPT -t mangle -C POSTROUTING -j "$CHAIN_DOWN" 2>/dev/null \
        && $IPT -t filter -C FORWARD -j "$CHAIN_QUIC" 2>/dev/null \
        && { [ "$IPV6_OK" = 0 ] || { $IP6T -t mangle -C FORWARD -j "$CHAIN_UP" 2>/dev/null && $IP6T -t mangle -C POSTROUTING -j "$CHAIN_DOWN" 2>/dev/null && $IP6T -t filter -C FORWARD -j "$CHAIN_QUIC" 2>/dev/null; }; } \
-       && al_all_classes_alive; then
+       && [ -n "$OLD_APP_SIG" ] && al_all_classes_alive "$OLD_APP_SIG"; then
+        al_before_write || exit 14
         heal_postrouting_before_save "$IPT" "$CHAIN_DOWN" || exit 14
         ensure_quic_fwd_hook "$IPT" || exit 14
         if [ "$IPV6_OK" = 1 ]; then
             heal_postrouting_before_save "$IP6T" "$CHAIN_DOWN" || exit 14
             ensure_quic_fwd_hook "$IP6T" || exit 14
         fi
+        al_inputs_current || exit 14
         exit 0
     fi
 fi
@@ -1323,11 +1348,11 @@ fi
 # 避免重用槽位时旧的地址标记在新设备/应用子类上短暂生效。
 # 校验失败可能由同名接口换代或锁失效引起，不得先摘除新一代的入口。
 al_still_owned || exit 14
-al_preflight_targets || exit 14
+al_preflight_targets && al_before_write || exit 14
 AL_MUTATING=1
 detach_app_hooks && al_reset_targets 0 || exit 14
 
-: > "$IPSTATS_FLAT.tmp" || exit 14
+: > "$AL_INPUT/ipstats" || exit 14
 : > "$DEV_META_MAP" 2>/dev/null
 : > "$V4_HDR"; : > "$V4_RULES"
 : > "$V6_HDR"; : > "$V6_RULES"
@@ -1599,11 +1624,9 @@ al_apply_target() {
             [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
             *) had_err=1; skipped=$((skipped + 1)); continue ;;
         esac
-        case "$RATE" in
-            ''|*[!0-9.]*|.*|*.*.*) had_err=1; skipped=$((skipped + 1)); continue ;;
-        esac
-
-        awk -v d="$RATE" 'BEGIN{exit !(d+0>0 && d+0<=10000)}' || { had_err=1; continue; }
+        # 兼容 Go 格式化小速率时产生的科学记数法。只接收规范数字。
+        awk -v d="$RATE" 'BEGIN{exit !(d~/^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ && d+0>0 && d+0<=10000)}' ||
+            { had_err=1; continue; }
         CLIENT_IP=$(resolve_mac_ip "$MAC")
         CLIENT_IP6S=$(resolve_mac_ip6s "$MAC")
         if ! client_online_any "$MAC" "$CLIENT_IP" "$CLIENT_IP6S"; then
@@ -1622,7 +1645,7 @@ al_apply_target() {
         n_shared=${2:-0}
         APP_IPS=$(printf '%s\n' "$SPLIT" | awk '$1 == "K" { print $2 }' | sort -u)
         if [ -z "$APP_IPS" ]; then
-            [ "$IFACE" != "$AL_PRIMARY" ] || echo "$MAC $APP $n_total $n_shared 0" >> "$IPSTATS_FLAT.tmp"
+            [ "$IFACE" != "$AL_PRIMARY" ] || echo "$MAC $APP $n_total $n_shared 0" >> "$AL_INPUT/ipstats"
             if [ "$n_total" -gt 0 ]; then
                 log "skip $MAC/$APP: all $n_total IP(s) are shared with other apps"
             else
@@ -1717,7 +1740,7 @@ al_apply_target() {
 
         n_ips=$((n_v4 + n_v6))
         [ "$n_ips" -gt 0 ] || exit 14
-        [ "$IFACE" != "$AL_PRIMARY" ] || echo "$MAC $APP $n_total $n_shared $n_ips" >> "$IPSTATS_FLAT.tmp"
+        [ "$IFACE" != "$AL_PRIMARY" ] || echo "$MAC $APP $n_total $n_shared $n_ips" >> "$AL_INPUT/ipstats"
         APP_SIG="$APP_SIG$CUR_DEV_CID/$APP_LEAF_HEX=$EFF_RATE_KBIT:$EFF_CEIL_KBIT,"
         log "prepared $MAC (v4=${CLIENT_IP:-none}, parent=1:$CUR_DEV_CID) / $APP / ${EFF_RATE_KBIT}kbit(ceil=${EFF_CEIL_KBIT}kbit) / ips=${n_ips}(v4=$n_v4,v6=$n_v6,shared_skip=$n_shared) / mark=${MARK}/${APPLIM_MASK} class=$CID"
         applied=$((applied + 1))
@@ -1776,7 +1799,8 @@ al_restore_unused_leaves || exit 14
 
 if [ "$applied" -gt 0 ] && [ "$batch_top_inited" = 1 ]; then
     al_all_classes_alive "$APP_SIG" || exit 14
-    sort -u "$DEVS_TMP" > "$AL_DEVS_FILE.tmp.$$" && mv -f "$AL_DEVS_FILE.tmp.$$" "$AL_DEVS_FILE" || exit 14
+    tc_app_snapshot_current "$AL_DEVS_FILE" "$AL_INPUT/app_limits.devs" && tc_app_state_safe "$AL_TREE_FILE" &&
+        sort -u "$DEVS_TMP" > "$AL_INPUT/devs" && mv -f "$AL_INPUT/devs" "$AL_DEVS_FILE" || exit 14
     mv -f "$TREE_TMP" "$AL_TREE_FILE" || exit 14
     used_slots=$((next_client_idx - 1))
     # 两张表可分开 COMMIT，因此命令成功后仍须逐表读回；失败时解除已挂的入口。
@@ -1826,11 +1850,10 @@ if [ "$applied" -gt 0 ] && [ "$batch_top_inited" = 1 ]; then
 else
     if [ -s "$TREE_TMP" ]; then mv -f "$TREE_TMP" "$AL_TREE_FILE" || exit 14; fi
     al_reset_targets 1 || exit 14
-    rm -f "$AL_DEVS_FILE" "$AL_TREE_FILE" 2>/dev/null
     cleanup_ipt_app_limits || exit 14
 fi
 
-al_still_owned && [ "$had_err" = 0 ] || exit 14
+al_still_owned && [ "$had_err" = 0 ] && al_inputs_current || exit 14
 if [ "$applied" -gt 0 ]; then
     _new_full_sig=$(compute_full_sig)
     if [ -n "$APP_FW_SIG" ] && [ -n "$_new_full_sig" ]; then
@@ -1843,6 +1866,5 @@ else
 fi
 
 log "summary: applied=$applied skipped=$skipped err=$had_err ipv6=$IPV6_OK"
-mv -f "$IPSTATS_FLAT.tmp" "$IPSTATS_FLAT" || exit 14
-rm -f "${DIRTY}.processing" 2>/dev/null
+mv -f "$AL_INPUT/ipstats" "$IPSTATS_FLAT" || exit 14
 tc_snapshot_if_changed && al_finish_targets || exit 14
