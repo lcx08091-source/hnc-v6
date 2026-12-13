@@ -134,71 +134,6 @@ func DefaultConfig() AlertConfig {
 
 // ──────────── known-devices ledger ────────────
 
-type knownEntry struct {
-	FirstSeen     int64 `json:"first_seen"`
-	MarkedKnownAt int64 `json:"marked_known_at,omitempty"`
-}
-
-type knownFile struct {
-	Version int                    `json:"version"`
-	MACs    map[string]*knownEntry `json:"macs"`
-}
-
-var ledgerMu sync.Mutex
-
-func withKnownDevicesLock(knownPath string, fn func() error) error {
-	ledgerMu.Lock()
-	defer ledgerMu.Unlock()
-	if knownPath == "" {
-		return fn()
-	}
-	dir := filepath.Dir(knownPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	lockPath := filepath.Join(dir, ".known_devices.lock")
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		return fn()
-	}
-	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
-		return fn()
-	}
-	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
-	return fn()
-}
-
-func loadKnownLedger(path string) *knownFile {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return &knownFile{Version: 1, MACs: map[string]*knownEntry{}}
-	}
-	var f knownFile
-	if err := json.Unmarshal(b, &f); err != nil {
-		return &knownFile{Version: 1, MACs: map[string]*knownEntry{}}
-	}
-	if f.MACs == nil {
-		f.MACs = map[string]*knownEntry{}
-	}
-	return &f
-}
-
-func saveKnownLedger(path string, f *knownFile) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	b, err := json.MarshalIndent(f, "", "  ")
-	if err != nil {
-		return err
-	}
-	// v5.12: 固定的 path+".tmp" 会被 httpd(MarkKnown)与 hnc_watchdog
-	// (detectUnknownDevices)两个进程同时写, 交错内容被 rename 上去后
-	// loadKnownLedger 解析失败 → 视为空账本 → 所有在线设备重新报"陌生设备"。
-	// 改用带 pid 的临时文件 + fsync。
-	return writeFileAtomic(path, b)
-}
-
 // MarkKnown adds the given MAC to the known-devices ledger. Idempotent.
 // Used by the WebUI ack flow ("起名" / "忽略" buttons).
 func MarkKnown(cfg Config, mac string) error {
@@ -207,11 +142,15 @@ func MarkKnown(cfg Config, mac string) error {
 		return errors.New("invalid mac")
 	}
 	return withKnownDevicesLock(cfg.KnownDevicesPath, func() error {
-		f := loadKnownLedger(cfg.KnownDevicesPath)
+		f, err := checkedKnownLedger(cfg.KnownDevicesPath)
+		if err != nil {
+			return err
+		}
 		if e, ok := f.MACs[mac]; ok {
-			if e.MarkedKnownAt == 0 {
-				e.MarkedKnownAt = time.Now().Unix()
+			if e.MarkedKnownAt != 0 {
+				return nil
 			}
+			e.MarkedKnownAt = time.Now().Unix()
 		} else {
 			now := time.Now().Unix()
 			f.MACs[mac] = &knownEntry{FirstSeen: now, MarkedKnownAt: now}
@@ -426,19 +365,44 @@ func detectUnknownDevices(cfg Config, uc AlertConfig) (int, error) {
 		return 0, nil
 	}
 
-	var ledger *knownFile
-	_ = withKnownDevicesLock(cfg.KnownDevicesPath, func() error {
-		ledger = loadKnownLedger(cfg.KnownDevicesPath)
+	now := time.Now().Unix()
+	// 锁内一次读改写，只登记这轮真正的新设备。旧快照不能重新添回
+	// 在扫描期间已被用户拆分、删除的记录，也不能在损坏时发出一批误报。
+	fresh := make(map[string]hotspotDev)
+	err := withKnownDevicesLock(cfg.KnownDevicesPath, func() error {
+		ledger, err := checkedKnownLedger(cfg.KnownDevicesPath)
+		if err != nil {
+			return err
+		}
+		dirty := false
+		for m, d := range devs {
+			mac := normalizeMAC(m)
+			if mac == "" || d.Status == "blocked" {
+				continue
+			}
+			if e := ledger.MACs[mac]; e != nil {
+				if e.FirstSeen == 0 {
+					e.FirstSeen = now
+					dirty = true
+				}
+				continue
+			}
+			ledger.MACs[mac] = &knownEntry{FirstSeen: now}
+			fresh[mac] = d
+			dirty = true
+		}
+		if dirty {
+			return saveKnownLedger(cfg.KnownDevicesPath, ledger)
+		}
 		return nil
 	})
-	if ledger == nil {
-		ledger = &knownFile{Version: 1, MACs: map[string]*knownEntry{}}
+	if err != nil {
+		return 0, err
 	}
-
-	now := time.Now().Unix()
+	if len(fresh) == 0 {
+		return 0, nil
+	}
 	emitted := 0
-	dirty := false
-
 	// First, find the cooldown window for re-alerting the same MAC.
 	cooldown := int64(uc.UnknownDevice.MinIntervalSec)
 	if cooldown <= 0 {
@@ -446,29 +410,7 @@ func detectUnknownDevices(cfg Config, uc AlertConfig) (int, error) {
 	}
 	recentAlerts := loadRecentAlerts(cfg.AlertsJSONLPath, now-cooldown)
 
-	for mac, d := range devs {
-		mac = normalizeMAC(mac)
-		if mac == "" {
-			continue
-		}
-		// Don't alert on blocked devices — user has already taken action.
-		if d.Status == "blocked" {
-			continue
-		}
-		// Already in ledger? Not unknown.
-		if e, exists := ledger.MACs[mac]; exists {
-			// Refresh first-seen if missing.
-			if e.FirstSeen == 0 {
-				e.FirstSeen = now
-				dirty = true
-			}
-			continue
-		}
-		// New to us. Add to ledger (so we only alert once for this MAC
-		// even before user explicitly marks-known).
-		ledger.MACs[mac] = &knownEntry{FirstSeen: now}
-		dirty = true
-
+	for mac, d := range fresh {
 		// Recently alerted? Skip the noise.
 		if _, alerted := recentAlerts["unknown_device:"+mac]; alerted {
 			continue
@@ -508,23 +450,6 @@ func detectUnknownDevices(cfg Config, uc AlertConfig) (int, error) {
 		}
 	}
 
-	if dirty {
-		// v5.12 + C083: 保存前在跨进程 .known_devices.lock flock 下重新读盘再合并,
-		// 不直接写回扫描开始时的快照, 防 httpd(MarkKnown/mac_merge)与看门狗并发互踩。
-		_ = withKnownDevicesLock(cfg.KnownDevicesPath, func() error {
-			cur := loadKnownLedger(cfg.KnownDevicesPath)
-			for mac, e := range ledger.MACs {
-				if ce, ok := cur.MACs[mac]; ok {
-					if ce.FirstSeen == 0 {
-						ce.FirstSeen = e.FirstSeen
-					}
-					continue
-				}
-				cur.MACs[mac] = e
-			}
-			return saveKnownLedger(cfg.KnownDevicesPath, cur)
-		})
-	}
 	return emitted, nil
 }
 
