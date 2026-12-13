@@ -145,8 +145,14 @@ func labMedianRTT(t *testing.T, loss bool) time.Duration {
 		if loss {
 			timeout = 250 * time.Millisecond
 		}
-		_ = c.SetDeadline(start.Add(timeout))
-		if _, err = c.Write([]byte{byte(i)}); err != nil {
+		// 写入与等待回显各用自己的时限。来宾被抢占时不能在真正发送前就消耗丢包观察窗口。
+		if err := c.SetWriteDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := c.Write([]byte{byte(i)}); err != nil || n != 1 {
+			t.Fatalf("UDP 写入序号 %d 长度 %d err=%v", i, n, err)
+		}
+		if err := c.SetReadDeadline(time.Now().Add(timeout)); err != nil {
 			t.Fatal(err)
 		}
 		var b [2]byte
@@ -582,7 +588,36 @@ func TestHTTPTCKernel(t *testing.T) {
 	refreshDevices(live)
 	act("delay_set", "delay_ms", "0", "jitter_ms", "0", "loss_pct", "100")
 	inspect("idle")
+	// 回显超时本身不能证明是目标队列丢弃。必须同时核对实际 netem 计数之差。
+	lossDrops := func() uint64 {
+		t.Helper()
+		raw, err := exec.CommandContext(ctx, "tc", "-s", "qdisc", "show", "dev", "wlan2").CombinedOutput()
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(line, "qdisc ") {
+				found = strings.HasPrefix(line, "qdisc netem ") && strings.Contains(line, "parent 1:5 ") && strings.Contains(line, "loss 100%")
+			} else if found {
+				if _, counters, ok := strings.Cut(line, "(dropped "); ok {
+					var n uint64
+					if _, err := fmt.Sscanf(counters, "%d", &n); err == nil {
+						return n
+					}
+				}
+			}
+		}
+		t.Fatalf("无可核验的下行丢弃计数 %s", raw)
+		return 0
+	}
+	dropsBefore := lossDrops()
 	labWAN(t, ctx, "loss")
+	dropsAfter := lossDrops()
+	t.Logf("NETEM 100%% loss drops=%d -> %d", dropsBefore, dropsAfter)
+	if dropsAfter < dropsBefore+9 {
+		t.Fatal("目标队列未证实九次丢弃")
+	}
 	if r := act("rule_sqm", "enabled", "true"); r.Status != actionStatusPendingSync {
 		t.Fatalf("SQM should wait: %+v", r)
 	}
