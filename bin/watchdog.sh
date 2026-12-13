@@ -99,7 +99,7 @@ watchdog_mark_uplink_unsupported_once() {
 
 # 记录同名网卡的代次，避免切换热点频段后继承旧降级状态。
 wd_valid_iface() {
-    case "$1" in ''|-*|.|..|*[!a-zA-Z0-9_.:-]*|????????????????*) return 1 ;; esac
+    case "$1" in ''|lo|ifb0|-*|.|..|*[!a-zA-Z0-9_.:-]*|????????????????*) return 1 ;; esac
     return 0
 }
 wd_ifindex() {
@@ -265,14 +265,19 @@ full_restore() {
         log "RESTORE skipped: cleanup_rules marker active (${_CLEANUP_MARKER_AGE}s ago, suppress 600s)"
         return 0
     fi
-    local iface=$(get_iface)
-    if [ -z "$iface" ]; then
+    local iface="$2"
+    if [ -n "$iface" ]; then
+        wd_active "$iface" "$3" || return $?
+    else
+        iface=$(get_iface)
+    fi
+    if ! wd_valid_iface "$iface"; then
         log "RESTORE skipped: no valid iface"
         return 1
     fi
 
     if ! tc_repair_allowed; then
-        return 0
+        return 75
     fi
 
     sh "$HNC_DIR/bin/iptables_manager.sh" init >> "$LOG" 2>&1 || return $?
@@ -281,7 +286,7 @@ full_restore() {
     sh "$HNC_DIR/bin/connblock_sync.sh" >> "$LOG" 2>&1 || true
     sh "$HNC_DIR/bin/encdns_sync.sh" >> "$LOG" 2>&1 || true
     sh "$HNC_DIR/bin/webui_guard.sh" apply >> "$LOG" 2>&1 || true
-    run_capability_probe_active "$iface"
+    # Go 主循环已按接口代次执行能力探测，不能在恢复时绕过退避再跑一遍。
     # 即使随后遇到动作锁，已发起的完整恢复仍需下一轮接续。
     : > "$RUN/tc_restore_pending"
     if ! watchdog_tc_core_supported; then
@@ -298,7 +303,7 @@ full_restore() {
     # tc_manager.sh restore 内部末尾已执行 v6_sync.sh sync, 外层无需再重复跑第二遍
     sh "$HNC_DIR/bin/tc_manager.sh" restore "$iface" >> "$LOG" 2>&1
     local tc_restore_rc=$?
-    if [ "$tc_restore_rc" -eq 0 ]; then
+    if [ "$tc_restore_rc" -eq 0 ] || [ "$tc_restore_rc" -eq 8 ]; then
         rm -f "$RUN/app_limits.full_state.sig" "$RUN/app_qos.sig" 2>/dev/null
         touch "$RUN/app_limit.dirty" 2>/dev/null || true
         [ -f "$HNC_DIR/bin/apply_app_limits.sh" ] && sh "$HNC_DIR/bin/apply_app_limits.sh" >> "$LOG" 2>&1 || true
@@ -309,7 +314,7 @@ full_restore() {
     fi
     if [ $tc_restore_rc -eq 12 ] || [ $tc_restore_rc -eq 11 ]; then
         log "full_restore: tc restore busy/lock lost (rc=$tc_restore_rc), not counted as repair failure"
-    elif [ $tc_init_rc -eq 0 ] && [ $tc_restore_rc -eq 0 ]; then
+    elif [ "$tc_restore_rc" -eq 8 ] || { [ "$tc_init_rc" -eq 0 ] && [ "$tc_restore_rc" -eq 0 ]; }; then
         tc_repair_record 1
     else
         tc_repair_record 0
@@ -321,205 +326,129 @@ full_restore() {
     return "$tc_init_rc"
 }
 
-# do_full_init: PENDING -> ACTIVE:<iface>
+# 状态文件只记录热点口。用户配置的 hotspot_iface=auto 不能由自动探测改写。
+wd_set_state() {
+    [ ! -e "$HNC_DIR/data/hnc.paused" ] || return 75
+    [ ! -d "$STATE_FILE" ] && echo "$1" > "$STATE_FILE.$$" &&
+        mv -f "$STATE_FILE.$$" "$STATE_FILE" || { rm -f "$STATE_FILE.$$"; return 1; }
+}
+wd_active() {
+    wd_valid_iface "$1" || return 64
+    [ ! -e "$HNC_DIR/data/hnc.paused" ] && [ "$(cat "$STATE_FILE" 2>/dev/null)" = "ACTIVE:$1" ] || return 75
+    [ -z "$2" ] || [ "$2" = "$(wd_ifindex "$1")" ] || return 75
+    cleanup_rules_marker_active && return 75
+    return 0
+}
+
+wd_restore_rules() {
+    wd_active "$1" "$2" || return $?
+    # 即便获取 tc 动作锁时失败，下一轮也会继续恢复。tc_manager 在成功或部分
+    # 降级时负责清除 pending，部分降级的详细信息另记在 tc_restore_partial。
+    : > "$RUN/tc_restore_pending" || return 1
+    sh "$HNC_DIR/bin/tc_manager.sh" restore "$1" >> "$LOG" 2>&1
+}
+
 do_full_init() {
-    local iface=$1 ip=$2
-    if cleanup_rules_marker_active; then
-        log "INIT skipped: cleanup_rules marker active (${_CLEANUP_MARKER_AGE}s ago, suppress 600s)"
-        return 0
-    fi
-    log "STATE PENDING -> ACTIVE:$iface (ip=$ip), running first-time init"
-    sh "$HNC_DIR/bin/iptables_manager.sh" init >> "$LOG" 2>&1
+    local iface=$1 ip=$2 idx tc_init_rc=0 tc_restore_rc=0 rc=0
+    wd_valid_iface "$iface" || return 64
+    cleanup_rules_marker_active && return 75
+    idx=$(wd_ifindex "$iface")
+    log "STATE PENDING -> ACTIVE:$iface (ip=$ip index=$idx), running init"
+    # 允许初始化先走已知可用的路径，暂时失败由下一轮能力检查接续。
+    run_capability_probe_active "$iface" || log "init: capability unavailable, retry deferred"
+    [ "$idx" = "$(wd_ifindex "$iface")" ] && [ ! -e "$HNC_DIR/data/hnc.paused" ] || return 75
+    sh "$HNC_DIR/bin/iptables_manager.sh" init >> "$LOG" 2>&1 || return $?
     HNC_WL_IFACE="$iface" sh "$HNC_DIR/bin/whitelist_sync.sh" >> "$LOG" 2>&1 || true
     HNC_WL_IFACE="$iface" sh "$HNC_DIR/bin/quic_block_sync.sh" >> "$LOG" 2>&1 || true
     sh "$HNC_DIR/bin/connblock_sync.sh" >> "$LOG" 2>&1 || true
     HNC_WL_IFACE="$iface" sh "$HNC_DIR/bin/encdns_sync.sh" >> "$LOG" 2>&1 || true
     sh "$HNC_DIR/bin/webui_guard.sh" apply >> "$LOG" 2>&1 || true
-    if ! watchdog_tc_core_supported; then
+    : > "$RUN/tc_restore_pending" || return 1
+    if watchdog_tc_core_supported; then
+        sh "$HNC_DIR/bin/tc_manager.sh" init "$iface" >> "$LOG" 2>&1 || tc_init_rc=$?
+    else
         watchdog_mark_tc_unsupported_once tc_htb
-        sh "$HNC_DIR/bin/tc_manager.sh" restore "$iface" >> "$LOG" 2>&1 || true
-        log "do_full_init: tc skipped because tc_htb=false; iptables + blacklist only"
-    else
-        sh "$HNC_DIR/bin/tc_manager.sh" init "$iface" >> "$LOG" 2>&1
-        local tc_init_rc=$?
-        if [ $tc_init_rc -ne 0 ]; then
-            log "do_full_init: tc init rc=$tc_init_rc, continuing to restore"
-        fi
-        # tc_manager.sh restore 内部已同步 v6_sync.sh sync
-        sh "$HNC_DIR/bin/tc_manager.sh" restore "$iface" >> "$LOG" 2>&1
     fi
-    _pref=$(sh "$HNC_DIR/bin/hnc_json" get-top "$HNC_DIR/data/rules.json" hotspot_iface 2>/dev/null) || _pref=""
-    _pref=$(printf '%s' "$_pref" | tr -d '[:space:]')
-    case "$_pref" in \"*\") _pref=${_pref#\"}; _pref=${_pref%\"} ;; esac
-    if [ -z "$_pref" ] || [ "$_pref" = "auto" ] || [ "$_pref" = "$iface" ]; then
-        sh "$HNC_DIR/bin/json_set.sh" top hotspot_iface "$iface" >> "$LOG" 2>&1
-    else
-        log "skip hotspot_iface overwrite: user pref=$_pref, detected=$iface"
-    fi
-    echo "ACTIVE:$iface" > "$STATE_FILE"
-    log "STATE entered ACTIVE:$iface"
+    # HTB 不支持时仍恢复黑名单。区分物理热点已激活与部分规则未恢复。
+    sh "$HNC_DIR/bin/tc_manager.sh" restore "$iface" >> "$LOG" 2>&1 || tc_restore_rc=$?
+    [ "$idx" = "$(wd_ifindex "$iface")" ] || return 75
+    wd_set_state "ACTIVE:$iface" || return $?
+    rc=$tc_init_rc
+    [ "$tc_restore_rc" -eq 0 ] || rc=$tc_restore_rc
+    log "STATE entered ACTIVE:$iface init_rc=$tc_init_rc restore_rc=$tc_restore_rc"
     [ -f "$HNC_DIR/bin/hnc_offload_guard.sh" ] && sh "$HNC_DIR/bin/hnc_offload_guard.sh" apply >> "$LOG" 2>&1 || true
 
-    # 补齐首次入 ACTIVE 时的单应用限速、应用感知 QoS 与 AP 客户端隔离恢复
     rm -f "$RUN/app_limits.full_state.sig" "$RUN/app_qos.sig" 2>/dev/null
     touch "$RUN/app_limit.dirty" 2>/dev/null || true
-    if watchdog_tc_core_supported; then
+    if watchdog_tc_core_supported && { [ "$rc" -eq 0 ] || [ "$rc" -eq 8 ]; }; then
         [ -f "$HNC_DIR/bin/apply_app_limits.sh" ] && sh "$HNC_DIR/bin/apply_app_limits.sh" >> "$LOG" 2>&1 || true
         [ -f "$HNC_DIR/bin/apply_app_qos.sh" ] && sh "$HNC_DIR/bin/apply_app_qos.sh" >> "$LOG" 2>&1 || true
     fi
     if tr -d '\n' < "$HNC_DIR/data/rules.json" 2>/dev/null | grep -Eq '"client_isolation_enabled"[[:space:]]*:[[:space:]]*(true|"true")'; then
-        sh "$HNC_DIR/bin/iptables_manager.sh" set_isolation "$iface" on >> "$LOG" 2>&1 || true
+        sh "$HNC_DIR/bin/iptables_manager.sh" set_isolation "$iface" on >> "$LOG" 2>&1 || rc=$?
     fi
-
-    (
-        sleep 15
-        if cleanup_rules_marker_active; then
-            echo "[$(date '+%Y-%m-%d %H:%M:%S')] [WDG] delayed re-restore skipped: cleanup_rules marker active" >> "$LOG"
-            exit 0
-        fi
-        cur_state=$(cat "$STATE_FILE" 2>/dev/null)
-        case "$cur_state" in
-            ACTIVE:*)
-                echo "[$(date '+%Y-%m-%d %H:%M:%S')] [WDG] delayed re-restore fired (+15s post-init) to refresh stale IPs" >> "$LOG"
-                if watchdog_tc_core_supported; then
-                    sh "$HNC_DIR/bin/tc_manager.sh" restore "${cur_state#ACTIVE:}" >> "$LOG" 2>&1
-                else
-                    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [WDG] delayed re-restore skipped: tc_htb=false" >> "$LOG"
-                fi
-                ;;
-        esac
-    ) </dev/null >/dev/null 2>&1 &
+    # Go 端依次核对物理状态与退出码；延迟刷新由同一状态机调度，无游离 sleep。
+    printf 'ACTIVE:%s\n' "$iface"
+    return "$rc"
 }
 
-# do_migrate: ACTIVE:<old_iface> -> ACTIVE:<new_iface>
 do_migrate() {
     local old=$1 new=$2 new_ip=$3
+    wd_active "$old" || return $?
+    wd_valid_iface "$new" && [ "$new" != "$old" ] || return 64
     log "STATE ACTIVE:$old -> ACTIVE:$new (ip=$new_ip), migrating"
-    run_capability_probe_active "$new"
-    if watchdog_tc_core_supported; then
-        sh "$HNC_DIR/bin/tc_manager.sh" cleanup "$old" >> "$LOG" 2>&1
-        sh "$HNC_DIR/bin/tc_manager.sh" init "$new" >> "$LOG" 2>&1
-        local tc_init_rc=$?
-        if [ $tc_init_rc -ne 0 ]; then
-            log_error "do_migrate: tc init failed on $new (rc=$tc_init_rc), reverting to PENDING"
-            echo "PENDING" > "$STATE_FILE"
-            return $tc_init_rc
-        fi
-        # tc_manager.sh restore 内部已同步 v6_sync.sh sync
-        sh "$HNC_DIR/bin/tc_manager.sh" restore "$new" >> "$LOG" 2>&1
-    else
-        watchdog_mark_tc_unsupported_once tc_htb
-        log "do_migrate: tc skipped because tc_htb=false"
-    fi
-    _pref=$(sh "$HNC_DIR/bin/hnc_json" get-top "$HNC_DIR/data/rules.json" hotspot_iface 2>/dev/null) || _pref=""
-    _pref=$(printf '%s' "$_pref" | tr -d '[:space:]')
-    case "$_pref" in \"*\") _pref=${_pref#\"}; _pref=${_pref%\"} ;; esac
-    if [ -z "$_pref" ] || [ "$_pref" = "auto" ] || [ "$_pref" = "$new" ]; then
-        sh "$HNC_DIR/bin/json_set.sh" top hotspot_iface "$new" >> "$LOG" 2>&1
-    else
-        log "skip hotspot_iface overwrite (migrate): user pref=$_pref, detected=$new"
-    fi
-    echo "ACTIVE:$new" > "$STATE_FILE"
-    log "STATE entered ACTIVE:$new"
-    [ -f "$HNC_DIR/bin/hnc_offload_guard.sh" ] && sh "$HNC_DIR/bin/hnc_offload_guard.sh" apply >> "$LOG" 2>&1 || true
-    rm -f "$RUN/app_limits.full_state.sig" "$RUN/app_qos.sig" 2>/dev/null
+    # 必须先解除旧口的 HNC 资源，否则旧口可能依然把流量导到共享 IFB。
+    sh "$HNC_DIR/bin/tc_manager.sh" cleanup "$old" >> "$LOG" 2>&1 || return $?
+    wd_set_state PENDING || return $?
     if [ -f "$RUN/app_qos.plan" ]; then
-        sed "s/^iface .*/iface $new/" "$RUN/app_qos.plan" > "$RUN/app_qos.plan.mig" 2>/dev/null && mv -f "$RUN/app_qos.plan.mig" "$RUN/app_qos.plan" 2>/dev/null || true
+        sed "s/^iface .*/iface $new/" "$RUN/app_qos.plan" > "$RUN/app_qos.plan.mig.$$" &&
+            mv -f "$RUN/app_qos.plan.mig.$$" "$RUN/app_qos.plan" || return 1
     fi
-    [ -f "$HNC_DIR/bin/apply_app_limits.sh" ] && sh "$HNC_DIR/bin/apply_app_limits.sh" >> "$LOG" 2>&1 || true
-    [ -f "$HNC_DIR/bin/apply_app_qos.sh" ] && sh "$HNC_DIR/bin/apply_app_qos.sh" >> "$LOG" 2>&1 || true
-    if tr -d '\n' < "$HNC_DIR/data/rules.json" 2>/dev/null | grep -Eq '"client_isolation_enabled"[[:space:]]*:[[:space:]]*(true|"true")'; then
-        sh "$HNC_DIR/bin/iptables_manager.sh" set_isolation "$new" on >> "$LOG" 2>&1 || true
-    fi
-    sh "$HNC_DIR/bin/whitelist_sync.sh" >> "$LOG" 2>&1 || true
-    sh "$HNC_DIR/bin/quic_block_sync.sh" >> "$LOG" 2>&1 || true
-    sh "$HNC_DIR/bin/connblock_sync.sh" >> "$LOG" 2>&1 || true
-    sh "$HNC_DIR/bin/encdns_sync.sh" >> "$LOG" 2>&1 || true
+    do_full_init "$new" "$new_ip"
 }
 
-# ─── 主动 uplink health check ─────────────────────────
+# 上行修复只能经过 tc_manager 的锁、所有权判断和内核读回。
 ensure_tc_uplink_healthy() {
-    local capv
-    capv=$(watchdog_cap_uplink_value 2>/dev/null || echo unknown)
-    if [ "$capv" = "false" ]; then
+    local iface="$1" idx now last dev prev rc out cnt
+    local retry="$RUN/ensure_tc_uplink.last_retry" fails="$RUN/uplink_fail_count" marker="$RUN/uplink_unsupported"
+    [ -n "$iface" ] || iface=$(get_iface)
+    wd_active "$iface" "$2" || return $?
+    if watchdog_cap_false uplink_supported; then
         watchdog_mark_uplink_unsupported_once
-        rm -f "$RUN/uplink_fail_count" 2>/dev/null || true
-        return 0
+        return 8
     fi
-
-    local iface
-    iface=$(get_iface)
-    [ -z "$iface" ] && iface="wlan2"
-    local marker="$RUN/uplink_unsupported"
-    local fail_file="$RUN/uplink_fail_count"
-    local threshold=8
-    local cooldown=1800
-    local now since
-    now=$(date +%s 2>/dev/null || echo 0)
-    if [ -f "$marker" ]; then
-        since=$(sed -n 's/.*"since"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$marker" 2>/dev/null | head -1)
-        if [ -n "$since" ] && [ $((now - since)) -lt $cooldown ]; then
-            return 0
-        fi
-        log "ensure_tc_uplink: re-probing after degraded cooldown"
-        rm -f "$marker" "$fail_file" 2>/dev/null || true
-    fi
-
-    local ok=1
-    if ! ip link show ifb0 >/dev/null 2>&1; then
-        ip link add ifb0 type ifb 2>/dev/null || true
-    fi
-    if ! ip link show ifb0 >/dev/null 2>&1; then
-        ok=0
-    else
-        local _ifb_root
-        _ifb_root=$(tc qdisc show dev ifb0 2>/dev/null | awk '$4 == "root" {print $2; exit}')
-        if [ "$_ifb_root" != "htb" ]; then
-            log "ensure_tc_uplink: ifb0 root='$_ifb_root' repairing"
-            ip link set dev ifb0 up 2>/dev/null || true
-            tc qdisc del dev ifb0 root 2>/dev/null || true
-            tc qdisc add dev ifb0 root handle 1: htb default 9999 r2q 10 2>/dev/null || ok=0
-            tc class add dev ifb0 parent 1:  classid 1:1    htb rate 1Gbit ceil 1Gbit burst 200k cburst 200k 2>/dev/null || true
-            tc class add dev ifb0 parent 1:1 classid 1:9999 htb rate 1Gbit ceil 1Gbit burst 200k cburst 200k 2>/dev/null || true
-            tc qdisc add dev ifb0 parent 1:9999 handle 9999: fq_codel 2>/dev/null || tc qdisc add dev ifb0 parent 1:9999 handle 9999: sfq perturb 10 2>/dev/null || true
+    now=$(date +%s) || return 1
+    idx=$(wd_ifindex "$iface")
+    cnt=0
+    if [ -s "$retry" ] && read -r last dev prev < "$retry" && [ "$iface" = "$dev" ] && [ "$idx" = "$prev" ]; then
+        [ ! -s "$fails" ] || read -r cnt < "$fails"
+        case "$cnt" in ''|*[!0-9]*|????*) cnt=0 ;; esac
+        case "$last" in ''|0*|*[!0-9]*|????????????*) last=0 ;; esac
+        if [ "$now" -ge "$last" ]; then
+            if [ "$cnt" -ge 3 ] && [ $((now-last)) -lt 1800 ]; then return 75; fi
+            if [ $((now-last)) -lt 60 ]; then return 75; fi
         fi
     fi
-
-    if ! tc filter show dev "$iface" ingress 2>/dev/null | grep -qiE "mirred.*ifb0" \
-       && ! tc filter show dev "$iface" parent ffff: 2>/dev/null | grep -qiE "mirred.*ifb0"; then
-        local retry_marker="$HNC_DIR/run/ensure_tc_uplink.last_retry"
-        local last_retry=$(cat "$retry_marker" 2>/dev/null || echo 0)
-        local since_last=$((now - last_retry))
-        if [ "$since_last" -lt 300 ]; then
-            :
-        else
-            log "ensure_tc_uplink: $iface ingress mirred missing, repairing via tc_manager"
-            sh "$HNC_DIR/bin/tc_manager.sh" ensure_ingress "$iface" >> "$LOG" 2>&1 || ok=0
-            echo "$now" > "$retry_marker" 2>/dev/null || true
-            sleep 1
-            if ! tc filter show dev "$iface" ingress 2>/dev/null | grep -qiE "mirred.*ifb0" \
-               && ! tc filter show dev "$iface" parent ffff: 2>/dev/null | grep -qiE "mirred.*ifb0"; then
-                log "ensure_tc_uplink: $iface ingress mirred STILL missing after repair (kernel rejects?)"
-                ok=0
-            else
-                log "ensure_tc_uplink: $iface ingress mirred repair OK"
-            fi
-        fi
+    # 旧代的运行期故障不能阻塞新代。能力门禁已在上面单独检查。
+    rm -f "$marker" "$RUN/uplink_unsupported_logged"
+    echo "$now $iface $idx" > "$retry" || return 1
+    out=$(sh "$HNC_DIR/bin/tc_manager.sh" ensure_ingress "$iface" 2>> "$LOG")
+    rc=$?
+    if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -qx 'TC_IFB_PATH=verified'; then
+        log "ensure_tc_uplink: $iface IFB path verified, restoring rules"
+        rm -f "$retry" "$fails"
+        wd_restore_rules "$iface" "$idx"
+        return $?
     fi
-
-    if [ "$ok" = "0" ]; then
-        local cnt
-        cnt=$(cat "$fail_file" 2>/dev/null || echo 0)
-        cnt=$((cnt + 1))
-        echo "$cnt" > "$fail_file" 2>/dev/null || true
-        if [ $cnt -ge $threshold ]; then
-            log "ensure_tc_uplink: marking uplink_unsupported after $cnt failures"
-            echo "{\"ifb_unsupported\":true,\"since\":$now,\"reason\":\"ifb0 or ingress mirred unrecoverable\"}" > "$marker" 2>/dev/null || true
-        fi
-    else
-        rm -f "$fail_file" "$marker" 2>/dev/null || true
+    case "$rc" in 0) rc=1 ;; 11|12) return "$rc" ;; esac
+    cnt=$((cnt + 1))
+    echo "$cnt" > "$fails" || return 1
+    if [ "$cnt" -ge 3 ]; then
+        printf '{"ifb_unsupported":true,"since":%s,"iface":"%s","ifindex":%s,"reason":"IFB path verification failed"}\n' \
+            "$now" "$iface" "$idx" > "$marker" || return 1
     fi
-    return 0
+    log_error "ensure_tc_uplink: $iface IFB verification failed rc=$rc attempts=$cnt"
+    return "$rc"
 }
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -538,14 +467,18 @@ if [ "${1:-}" = "action" ]; then
     _action="${1:-}"
     shift 2>/dev/null || true
     case "$_action" in
-        full_restore)         full_restore "${1:-go_request}"  ; exit $? ;;
-        restore_rules)        sh "$HNC_DIR/bin/tc_manager.sh" restore "$1" >> "$LOG" 2>&1; exit $? ;;
+        full_restore)         full_restore "${1:-go_request}" "$2" "$3"; exit $? ;;
+        restore_rules)        wd_restore_rules "$1" "$2"; exit $? ;;
+        retire_iface)
+            wd_valid_iface "$1" || exit 64
+            [ "$(cat "$STATE_FILE" 2>/dev/null)" = PENDING ] || exit 75
+            sh "$HNC_DIR/bin/tc_manager.sh" cleanup "$1" >> "$LOG" 2>&1; exit $? ;;
         full_init)            do_full_init "$1" "$2"           ; exit $? ;;
         migrate)              do_migrate "$1" "$2" "$3"        ; exit $? ;;
         cleanup_stale_rules)  cleanup_stale_rules_daily        ; exit $? ;;
         rotate_logs)          rotate_logs_periodic             ; exit $? ;;
         capability_probe)     run_capability_probe_active "$1" ; exit $? ;;
-        tc_uplink_healthy)    ensure_tc_uplink_healthy         ; exit $? ;;
+        tc_uplink_healthy)    ensure_tc_uplink_healthy "$1" "$2"; exit $? ;;
         prune_dup_hotspotd)   prune_duplicate_hotspotd         ; exit $? ;;
         *) echo "watchdog.sh action: unknown command '$_action'" >&2; exit 64 ;;
     esac

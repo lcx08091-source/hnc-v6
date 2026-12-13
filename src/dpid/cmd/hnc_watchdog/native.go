@@ -23,11 +23,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"hnc.io/dpid/dataplan"
@@ -83,6 +85,8 @@ var (
 	ifaceHintReadFn = readAPBinding
 	// ifaceDetectFn 跑唯一的热点网卡探测器(默认 runIfaceDetect)。
 	ifaceDetectFn = runIfaceDetect
+	// 主循环串行调用，区分暂时起不来探测器和明确的热点关闭。
+	ifaceDetectFailed bool
 	// probeHotspotFn / checkHealthFn 主循环用的两项检查(测试替换成「世界状态」)。
 	probeHotspotFn = probeHotspot
 	checkHealthFn  = checkHealth
@@ -141,6 +145,7 @@ func runIfaceDetect() {
 	} else if err != nil {
 		rc = -1
 	}
+	ifaceDetectFailed = err != nil || rc < 0 || rc == 126 || rc == 127
 	runStatsFn("iface_detect", rc, err, nowFn().Sub(start).Seconds()*1000, nowFn())
 }
 
@@ -150,11 +155,15 @@ func runIfaceDetect() {
 func probeHotspot() actionResult {
 	r := nativeProbeHotspot()
 	if r.unknown {
+		ifaceDetectFailed = false
 		ifaceDetectFn()
 		r = nativeProbeHotspot()
 	}
 	if r.ok {
 		return actionResult{exitCode: 0, stdout: r.iface + " " + r.ip}
+	}
+	if r.blocked || ifaceDetectFailed {
+		return actionResult{exitCode: 2}
 	}
 	return actionResult{exitCode: 1}
 }
@@ -187,6 +196,7 @@ type nativeProbeResult struct {
 	ok    bool   // 有效热点: "<iface> <IP>"
 	// unknown = 判断不出来(网卡探测陈旧 / 无私网 IP 等); probeHotspot 刷新探测再判一次。
 	unknown bool
+	blocked bool
 }
 
 func isHotspotPrivateIPv4(ip net.IP) bool {
@@ -216,12 +226,15 @@ func nativeProbeHotspot() nativeProbeResult {
 		return nativeProbeResult{unknown: true}
 	}
 	ni, err := netInterfaceByNameFn(iface)
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.ENOBUFS) {
+		return nativeProbeResult{unknown: true, blocked: true}
+	}
 	if err != nil || ni == nil || ni.Flags&net.FlagUp == 0 {
 		return nativeProbeResult{unknown: true}
 	}
 	addrs, err := netIfAddrsFn(ni)
 	if err != nil {
-		return nativeProbeResult{unknown: true}
+		return nativeProbeResult{unknown: true, blocked: true}
 	}
 	for _, a := range addrs {
 		ipn, ok := a.(*net.IPNet)
@@ -435,13 +448,13 @@ func checkOnlineDownlinkClasses(iface string) int {
 	return natHealthOK
 }
 
-// qdiscHasRootHTB shell 的 tc 根判断: kind=htb 且 (parent 根 或 handle 1:)。
+// HNC 根和 mq 子队列的 HTB 句柄均为 1:，其它模块的根不算。
 func qdiscHasRootHTB(qs []nlroute.Qdisc) bool {
 	for _, q := range qs {
 		if q.Kind != "htb" {
 			continue
 		}
-		if q.Parent == nlroute.TC_H_ROOT || q.Handle == nlroute.TC_HMaj(1) {
+		if q.Handle == nlroute.TC_HMaj(1) && (q.Parent == nlroute.TC_H_ROOT || q.Parent != 0 && q.Parent>>16 == 0) {
 			return true
 		}
 	}
@@ -480,8 +493,8 @@ func nativeUplinkOK(iface string) (ok, unknown bool) {
 		return false, false
 	}
 	ifb, err := netInterfaceByNameFn("ifb0")
-	if err != nil || ifb == nil {
-		return false, false
+	if err != nil || ifb == nil || ifb.Flags&net.FlagUp == 0 || !validWDInterface(iface) {
+		return false, errors.Is(err, os.ErrPermission)
 	}
 	qs, err := nlQdiscListFn(ifb.Index)
 	if err != nil {
@@ -489,7 +502,7 @@ func nativeUplinkOK(iface string) (ok, unknown bool) {
 	}
 	rootHTB := false
 	for _, q := range qs {
-		if q.Kind == "htb" && q.Parent == nlroute.TC_H_ROOT {
+		if q.Kind == "htb" && q.Parent == nlroute.TC_H_ROOT && q.Handle == nlroute.TC_HMaj(1) {
 			rootHTB = true
 			break
 		}
@@ -497,8 +510,12 @@ func nativeUplinkOK(iface string) (ok, unknown bool) {
 	if !rootHTB {
 		return false, false
 	}
-	if iface == "" {
-		iface = "wlan2" // shell: `[ -z "$iface" ] && iface="wlan2"`
+	classes, err := nlHTBClassesFn(ifb.Index)
+	if err != nil {
+		return false, true
+	}
+	if !classes[nlroute.TC_HMaj(1)|1] {
+		return false, false
 	}
 	if devIdx := ifIndex(iface); devIdx > 0 && nlIngressMirredFn != nil {
 		if hasMirred, nlErr := nlIngressMirredFn(devIdx, ifb.Index); nlErr == nil {
@@ -519,14 +536,46 @@ func nativeUplinkOK(iface string) (ok, unknown bool) {
 	return false, false
 }
 
-// hasMirredIfb0 同 shell `grep -qiE "mirred.*ifb0"`(同一行内 mirred 在 ifb0 之前)。
+// tc 文本回退也要求协议覆盖完整且目标名精确匹配，不能把 ifb01 或镜像误判为 ifb0。
 func hasMirredIfb0(out string) bool {
+	proto := ""
+	var ip, ip6 bool
 	for _, ln := range strings.Split(strings.ToLower(out), "\n") {
-		if i := strings.Index(ln, "mirred"); i >= 0 && strings.Contains(ln[i:], "ifb0") {
-			return true
+		fields := strings.Fields(strings.NewReplacer("(", " ", ")", " ").Replace(ln))
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "filter" {
+			proto = ""
+			for i, f := range fields {
+				if f == "protocol" && i+1 < len(fields) {
+					proto = fields[i+1]
+					break
+				}
+			}
+		}
+		for i, f := range fields {
+			if f != "mirred" || i+4 >= len(fields) || fields[i+1] != "egress" || fields[i+2] != "redirect" {
+				continue
+			}
+			dev := fields[i+3:]
+			if dev[0] == "to" {
+				dev = dev[1:]
+			}
+			if len(dev) < 2 || (dev[0] != "dev" && dev[0] != "device") || dev[1] != "ifb0" {
+				continue
+			}
+			switch proto {
+			case "all":
+				return true
+			case "ip":
+				ip = true
+			case "ipv6":
+				ip6 = true
+			}
 		}
 	}
-	return false
+	return ip && ip6
 }
 
 // wdActionsSnapshotExtra actionstats.flush 之外带出的计数

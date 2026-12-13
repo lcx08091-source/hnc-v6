@@ -180,6 +180,9 @@ func withNativeUnknown(t *testing.T) {
 // iptables 正常、ifb0 + mirred 在。
 func withNativeHealthy(t *testing.T) {
 	t.Helper()
+	oldClasses := nlHTBClassesFn
+	nlHTBClassesFn = func(int) (map[uint32]bool, error) { return map[uint32]bool{0x10001: true}, nil }
+	t.Cleanup(func() { nlHTBClassesFn = oldClasses })
 	oldMirred, oldTargets := nlIngressMirredFn, iptTargetsPath
 	nlIngressMirredFn = func(int, int) (bool, error) { return false, os.ErrNotExist }
 	iptTargetsPath = filepath.Join(natRunDir, "no_such_ip_tables_targets")
@@ -199,7 +202,7 @@ func withNativeHealthy(t *testing.T) {
 	}
 	execCommandFn = func(name string, args ...string) (string, int, error) {
 		if len(args) > 1 && args[0] == "filter" {
-			return "filter parent ffff: action mirred egress redirect dev ifb0", 0, nil
+			return "filter parent ffff: protocol all action mirred egress redirect dev ifb0", 0, nil
 		}
 		return "-A HNC_RESTORE -j CONNMARK --restore-mark\n", 0, nil
 	}

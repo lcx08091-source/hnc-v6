@@ -316,3 +316,83 @@ func TestClassDumpRejectsInterruptedSnapshot(t *testing.T) {
 		t.Fatalf("interrupted dump: %v, %v", classes, err)
 	}
 }
+
+func TestFiltersInterruptedDumpNeverConfirmsHealth(t *testing.T) {
+	done := buildMsg(nlMsgDone, nil)
+	binary.LittleEndian.PutUint16(done[6:8], nlmFDumpIntr)
+	if _, _, err := parseFilterMsgs(done); err == nil {
+		t.Error("interrupted dump accepted")
+	}
+	done = buildMsg(nlMsgDone, []byte{255, 255, 255, 255})
+	if _, _, err := parseFilterMsgs(done); err == nil {
+		t.Error("failed completion accepted")
+	}
+}
+
+func TestUplinkMirredNeedsBothFamiliesOnTarget(t *testing.T) {
+	redir := TFilter{Parent: TC_H_CLSACT_INGRESS, MirredIfIndex: 7, MirredEAction: 1, Proto: 0x0800}
+	redir6 := redir
+	redir6.Proto = 0x86dd
+	if ingressRedirectReady([]TFilter{redir}, 7) || !ingressRedirectReady([]TFilter{redir, redir6}, 7) {
+		t.Fatal("one protocol mistaken for complete redirect")
+	}
+	redir.Proto = 3
+	if !ingressRedirectReady([]TFilter{redir}, 7) || ingressRedirectReady([]TFilter{redir}, 8) {
+		t.Fatal("target IFB identity lost")
+	}
+	redir.MirredEAction = 2
+	if ingressRedirectReady([]TFilter{redir}, 7) {
+		t.Fatal("mirror is not redirection")
+	}
+	redir.MirredEAction = 1
+	redir.Parent = TC_H_CLSACT_EGRESS
+	if ingressRedirectReady([]TFilter{redir}, 7) {
+		t.Fatal("wrong hook")
+	}
+}
+
+func TestClsactClassifierOwnership(t *testing.T) {
+	for _, p := range []uint32{TC_H_CLSACT_INGRESS, TC_H_CLSACT_EGRESS} {
+		name := "hnc_clsact"
+		if p == TC_H_CLSACT_EGRESS {
+			name += "_eg"
+		}
+		raw := append(buildRawAttr(tcaBPFName, []byte(name+"\x00")), buildRawAttr(tcaBPFFlags, []byte{1, 0, 0, 0})...)
+		data := append(buildTcFilterMsg(7, p, 1, 1, 0x0300), append(buildAttr("bpf"), buildRawAttr(tcaOptions|0x8000, raw)...)...)
+		filters, _, err := parseFilterMsgs(append(buildMsg(rtmNewTFilter, data), buildMsg(nlMsgDone, nil)...))
+		if err != nil || len(filters) != 1 || !hncClsactFilter(filters[0], p) {
+			t.Fatalf("owned hook lost: %+v err=%v", filters, err)
+		}
+		for _, mutate := range []func(*TFilter){
+			func(f *TFilter) { f.BPFName += "_other" },
+			func(f *TFilter) { f.Handle++ },
+			func(f *TFilter) { f.Prio++ },
+			func(f *TFilter) { f.Proto = 0x0800 },
+			func(f *TFilter) { f.BPFDirect = false },
+			func(f *TFilter) { f.Parent = TC_H_ROOT },
+		} {
+			f := filters[0]
+			mutate(&f)
+			if hncClsactFilter(f, p) {
+				t.Fatalf("foreign filter accepted: %+v", f)
+			}
+		}
+	}
+}
+
+func FuzzReadOnlyTrafficControl(f *testing.F) {
+	bpfOpts := append(buildRawAttr(tcaBPFName, []byte("hnc_clsact\x00")), buildRawAttr(tcaBPFFlags, []byte{1, 0, 0, 0})...)
+	bpf := append(buildTcFilterMsg(9, TC_H_CLSACT_INGRESS, 1, 1, 0x0300), append(buildAttr("bpf"), buildRawAttr(tcaOptions|0x8000, bpfOpts)...)...)
+	f.Add(append(buildMsg(rtmNewTFilter, bpf), buildMsg(nlMsgDone, nil)...))
+	mirred := buildRawAttr(tcaMatchallAct|0x8000, buildMirredActionSlot(1, 12, 1, true))
+	f.Add(buildMsg(rtmNewTFilter, append(buildTcFilterMsg(9, TC_H_CLSACT_INGRESS, 1, 2, 0x0300), append(buildAttr("matchall"), buildRawAttr(tcaOptions, mirred)...)...)))
+	f.Add(buildMsg(rtmNewQdisc, append(buildTcMsgIf(9, 0x00010000, TC_H_ROOT), buildAttr("htb")...)))
+	f.Add(buildMsg(nlMsgDone, []byte{255, 255, 255, 255}))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		if len(b) > 1<<17 {
+			return
+		}
+		_, _, _ = parseFilterMsgs(b)
+		_, _, _ = parseQdiscMsgs(b)
+	})
+}

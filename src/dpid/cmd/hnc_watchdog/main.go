@@ -587,7 +587,7 @@ type wdState struct {
 func readState() wdState {
 	data, _ := os.ReadFile(stateFil)
 	s := strings.TrimSpace(string(data))
-	if strings.HasPrefix(s, "ACTIVE:") {
+	if strings.HasPrefix(s, "ACTIVE:") && validWDInterface(strings.TrimPrefix(s, "ACTIVE:")) {
 		return wdState{kind: stateActive, iface: strings.TrimPrefix(s, "ACTIVE:")}
 	}
 	return wdState{kind: statePending}
@@ -601,7 +601,9 @@ func writeState(s wdState) {
 	default:
 		str = "PENDING"
 	}
-	_ = os.WriteFile(stateFil, []byte(str), 0o644)
+	if err := wdWriteAtomic(stateFil, []byte(str), 0600); err != nil {
+		logf("write state %s failed: %v", str, err)
+	}
 }
 
 // ─── daemon process management ──────────────────────────────────────────
@@ -1083,9 +1085,12 @@ type restoreThrottle struct {
 	activeIface     string
 	activeIfIndex   int
 	exemptedIfIndex int
+	refreshAt       time.Time
+	cleanupAfter    time.Time
 }
 
 func (r *restoreThrottle) resetActiveIface() {
+	r.refreshAt = time.Time{}
 	r.activeIface = ""
 	r.activeIfIndex = 0
 	r.exemptedIfIndex = 0
@@ -1267,6 +1272,9 @@ func cleanupRulesMarkerActive(runPath string, now time.Time) bool {
 }
 
 func handlePending(throttle *restoreThrottle) time.Duration {
+	if !finishRetirement(throttle) {
+		return intervalRecovery
+	}
 	m4Writer.hotspotDown()
 	if throttle != nil {
 		throttle.resetActiveIface()
@@ -1290,24 +1298,25 @@ func handlePending(throttle *restoreThrottle) time.Duration {
 	logf("STATE PENDING -> ACTIVE:%s (ip=%s); running full_init", iface, ip)
 	res = runActionFn("full_init", iface, ip)
 	touchMainLoopStep()
-	if res.exitCode != 0 {
+	if !activated(res, iface) {
 		logf("full_init returned rc=%d; staying PENDING", res.exitCode)
 		return intervalProbe
-	}
-	if throttle != nil {
-		throttle.recordHealthyIface(iface, readPositiveIfIndex(iface))
 	}
 	writeStateFn(wdState{kind: stateActive, iface: iface})
 	m4Writer.tick(iface, nowFn())
 	wakeAppLimitLoop()
 	wakeOffloadSched()
-	return intervalNormal
+	return throttle.afterActivation(iface, res)
 }
 
 func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux) time.Duration {
 	touchMainLoopStep()
 	probe := probeHotspotFn()
 	touchMainLoopStep()
+	if probe.err != nil || probe.exitCode == 2 {
+		// 探测命令暂不可用，不能把读权限错误当作用户主动关闭热点。
+		return intervalRecovery
+	}
 	if probe.exitCode != 0 || probe.stdout == "" {
 		logf("STATE ACTIVE:%s -> PENDING (hotspot closed)", activeIface)
 		if throttle != nil {
@@ -1315,9 +1324,16 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		}
 		m4Writer.hotspotDown()
 		onlineAcc.hotspotDown(nowFn())
+		if err := recordRetiringIface(activeIface); err != nil {
+			logf("retire_iface: cannot persist %s: %v", activeIface, err)
+			return intervalRecovery
+		}
 		writeStateFn(wdState{kind: statePending})
 		// 关热点后立即处理上一次的 offload 压制，避免等满整轮待机间隔。
 		wakeOffloadPlan()
+		if !finishRetirement(throttle) {
+			return intervalRecovery
+		}
 		return intervalProbe
 	}
 	parts := strings.Fields(probe.stdout)
@@ -1330,14 +1346,12 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		logf("iface changed %s -> %s; migrating", activeIface, newIface)
 		res := runActionFn("migrate", activeIface, newIface, newIP)
 		touchMainLoopStep()
-		if res.exitCode == 0 {
-			if throttle != nil {
-				throttle.recordHealthyIface(newIface, readPositiveIfIndex(newIface))
-			}
+		if activated(res, newIface) {
 			writeStateFn(wdState{kind: stateActive, iface: newIface})
 			m4Writer.tick(newIface, nowFn())
 			wakeAppLimitLoop()
 			wakeOffloadSched()
+			return throttle.afterActivation(newIface, res)
 		} else {
 			if throttle != nil {
 				throttle.resetActiveIface()
@@ -1372,8 +1386,16 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 	touchMainLoopStep()
 	switch healthRC {
 	case 0:
+		idx := readPositiveIfIndex(newIface)
+		if throttle.refreshDue(newIface, idx, nowFn()) {
+			res := runActionFn("restore_rules", newIface, strconv.Itoa(idx))
+			touchMainLoopStep()
+			if res.exitCode != 0 && res.exitCode != 8 {
+				return intervalRecovery
+			}
+		}
 		if throttle != nil {
-			throttle.recordHealthyIface(newIface, readPositiveIfIndex(newIface))
+			throttle.recordHealthyIface(newIface, idx)
 		}
 		recovering := aux.recoveryRounds > 0
 		if aux.recoveryRounds > 0 {
@@ -1392,14 +1414,17 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		}
 		if recovering || now.Sub(aux.lastUplink) >= tcUplinkEvery {
 			// 已知不支持 IFB 时只保留能力重探测，不每三分钟空跑 shell。
-			if supported, known := capBool("uplink_supported"); !known || supported {
+			if supported, known := capBool("uplink_supported"); (!known || supported) && !uplinkCooling(newIface, now) {
 				if ok, unknown := nativeUplinkOK(newIface); !ok || unknown {
 					touchMainLoopStep()
-					_ = runActionFn("tc_uplink_healthy", newIface)
+					_ = runActionFn("tc_uplink_healthy", newIface, strconv.Itoa(idx))
 				}
 			}
 			touchMainLoopStep()
 			aux.lastUplink = now
+		}
+		if throttle != nil && now.Before(throttle.refreshAt) {
+			return throttle.refreshAt.Sub(now)
 		}
 		return intervalNormal
 
@@ -1411,19 +1436,21 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 			return intervalNormal
 		}
 		curIdx := readPositiveIfIndex(newIface)
-		if throttle != nil {
-			if prevIdx, exempt := throttle.tryExemptBandSwitch(newIface, curIdx); exempt {
-				logf("iface %s ifindex jumped %d -> %d (band switch), restoring without throttle penalty",
-					newIface, prevIdx, curIdx)
-				res := runActionFn("full_restore",
-					fmt.Sprintf("band_switch_ifindex (%s %d->%d)", newIface, prevIdx, curIdx))
-				touchMainLoopStep()
-				if res.exitCode != 0 {
-					logf("full_restore (band switch) rc=%d", res.exitCode)
-				}
-				aux.recoveryRounds = 3
-				return intervalRecovery
+		if throttle == nil {
+			throttle = &restoreThrottle{}
+		}
+		throttle.refreshAt = time.Time{}
+		if prevIdx, exempt := throttle.tryExemptBandSwitch(newIface, curIdx); exempt {
+			logf("iface %s ifindex jumped %d -> %d (band switch), restoring without throttle penalty",
+				newIface, prevIdx, curIdx)
+			res := runActionFn("full_restore",
+				fmt.Sprintf("band_switch_ifindex (%s %d->%d)", newIface, prevIdx, curIdx), newIface, strconv.Itoa(curIdx))
+			touchMainLoopStep()
+			if res.exitCode != 0 {
+				logf("full_restore (band switch) rc=%d", res.exitCode)
 			}
+			aux.recoveryRounds = 3
+			return intervalRecovery
 		}
 		if !throttle.onHealthFail() {
 			return intervalNormal
@@ -1433,7 +1460,11 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		if healthRC == natHealthDeviceClassLost {
 			action, arg = "restore_rules", newIface
 		}
-		res := runActionFn(action, arg)
+		args := []string{arg}
+		if action == "full_restore" {
+			args = append(args, newIface)
+		}
+		res := runActionFn(action, append(args, strconv.Itoa(curIdx))...)
 		touchMainLoopStep()
 		if res.exitCode != 0 {
 			logf("%s rc=%d", action, res.exitCode)

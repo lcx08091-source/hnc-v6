@@ -52,6 +52,7 @@ const (
 
 	tcaBPFAct      = 1 // TCA_BPF_ACT
 	tcaBPFName     = 7 // TCA_BPF_NAME
+	tcaBPFFlags    = 8 // TCA_BPF_FLAGS
 	tcaMatchallAct = 2 // TCA_MATCHALL_ACT
 	tcaBasicAct    = 3 // TCA_BASIC_ACT
 	tcaFlowerAct   = 3 // TCA_FLOWER_ACT
@@ -95,6 +96,7 @@ type TFilter struct {
 	Prio          uint16 // tcm_info >> 16
 	Proto         uint16 // ntohs(tcm_info & 0xFFFF)
 	Kind          string // TCA_KIND, 如 "matchall" / "u32" / "flower" / "bpf"
+	BPFDirect     bool   // TCA_BPF_FLAG_ACT_DIRECT
 	BPFName       string // TCA_BPF_NAME(当 Kind=="bpf" 时可选)
 	MirredIfIndex int    // 若挂有 mirred 动作则为目标网卡 ifindex(>0), 否则 0
 	MirredEAction int    // struct tc_mirred.eaction(如 TCA_EGRESS_REDIR=1)
@@ -102,9 +104,9 @@ type TFilter struct {
 
 // ClsactStatus clsact eBPF 过滤器与 pinned map 的只读探活结果。
 type ClsactStatus struct {
-	Qdisc      bool // 存在 clsact qdisc(或 0xfffffff2/0xfffffff3 挂有过滤器)
-	IngressBPF bool // 0xfffffff2 存在 kind=="bpf" 过滤器
-	EgressBPF  bool // 0xfffffff3 存在 kind=="bpf" 过滤器
+	Qdisc      bool // 存在 clsact qdisc
+	IngressBPF bool // 0xfffffff2 存在 HNC ingress direct-action
+	EgressBPF  bool // 0xfffffff3 存在 HNC egress direct-action
 	MapOK      bool // /sys/fs/bpf/hnc/ip_mark_map 可访问
 }
 
@@ -339,6 +341,33 @@ func FilterList(ifindex int, parent uint32) ([]TFilter, error) {
 	return dumpTFiltersOnFD(fd, 1, ifindex, parent, buf)
 }
 
+// 必须是 EGRESS_REDIR 到指定 IFB。镜像动作、不同目标和单协议重定向均不是完整上行。
+func ingressRedirectReady(fs []TFilter, target int) bool {
+	if target <= 0 {
+		return false
+	}
+	var ip, ip6 bool
+	for _, f := range fs {
+		if f.MirredIfIndex != target || f.MirredEAction != 1 {
+			continue
+		}
+		switch f.Parent {
+		case TC_H_CLSACT_INGRESS, TC_H_INGRESS, TC_H_INGRESS_MAJ:
+		default:
+			continue
+		}
+		switch f.Proto {
+		case 0x0003:
+			return true // ETH_P_ALL
+		case 0x0800:
+			ip = true
+		case 0x86dd:
+			ip6 = true
+		}
+	}
+	return ip && ip6
+}
+
 // HasIngressMirred 检查接口 ifindex 的 ingress/clsact 挂载点(0xfffffff2 / 0xfffffff1 / 0xffff0000)
 // 是否存在指向 targetIfbIndex(如 ifb0)的 mirred 动作过滤器。
 // 返回 (true, nil) 表示存在; (false, nil) 表示明确缺失; (false, err) 表示 netlink 无法查询(调用方回退 tc)。
@@ -354,35 +383,36 @@ func HasIngressMirred(ifindex, targetIfbIndex int) (bool, error) {
 
 	buf := make([]byte, 1<<16)
 	parents := []uint32{TC_H_CLSACT_INGRESS, TC_H_INGRESS, TC_H_INGRESS_MAJ}
-	anyProbed := false
 	var firstHardErr error
 
 	for i, parent := range parents {
 		fs, derr := dumpTFiltersOnFD(fd, uint32(i+1), ifindex, parent, buf)
 		if derr == nil {
-			anyProbed = true
-			for _, f := range fs {
-				if f.MirredIfIndex == targetIfbIndex {
-					return true, nil
-				}
+			if ingressRedirectReady(fs, targetIfbIndex) {
+				return true, nil
 			}
 			continue
 		}
 		if isAbsentNetlinkErr(derr) {
-			anyProbed = true
 			continue
 		}
 		if firstHardErr == nil {
 			firstHardErr = derr
 		}
 	}
-	if anyProbed {
-		return false, nil
-	}
 	if firstHardErr != nil {
 		return false, firstHardErr
 	}
 	return false, nil
+}
+
+// 与 hnc_clsact_ctl 的 RTM_NEWTFILTER 参数一致，不把其他模块安装的 BPF 算成 HNC。
+func hncClsactFilter(f TFilter, parent uint32) bool {
+	if f.Kind != "bpf" || !f.BPFDirect || f.Prio != 1 || f.Handle != 1 || f.Proto != 0x0003 || f.Parent != parent {
+		return false
+	}
+	return (parent == TC_H_CLSACT_INGRESS && f.BPFName == "hnc_clsact") ||
+		(parent == TC_H_CLSACT_EGRESS && f.BPFName == "hnc_clsact_eg")
 }
 
 // CheckClsactBPF 检查接口 ifindex 的 clsact(0xfffffff2 / 0xfffffff3)是否存在 bpf 过滤器,
@@ -417,9 +447,8 @@ func CheckClsactBPF(ifindex int, mapPinPath string) (ClsactStatus, error) {
 	ingFs, ierr := dumpTFiltersOnFD(fd, 2, ifindex, TC_H_CLSACT_INGRESS, buf)
 	if ierr == nil {
 		for _, f := range ingFs {
-			if f.Kind == "bpf" {
+			if hncClsactFilter(f, TC_H_CLSACT_INGRESS) {
 				st.IngressBPF = true
-				st.Qdisc = true
 				break
 			}
 		}
@@ -430,9 +459,8 @@ func CheckClsactBPF(ifindex int, mapPinPath string) (ClsactStatus, error) {
 	egFs, eerr := dumpTFiltersOnFD(fd, 3, ifindex, TC_H_CLSACT_EGRESS, buf)
 	if eerr == nil {
 		for _, f := range egFs {
-			if f.Kind == "bpf" {
+			if hncClsactFilter(f, TC_H_CLSACT_EGRESS) {
 				st.EgressBPF = true
-				st.Qdisc = true
 				break
 			}
 		}
@@ -440,9 +468,9 @@ func CheckClsactBPF(ifindex int, mapPinPath string) (ClsactStatus, error) {
 		return ClsactStatus{}, eerr
 	}
 
-	if _, serr := os.Stat(mapPinPath); serr == nil {
-		st.MapOK = true
-	} else if errors.Is(serr, os.ErrPermission) {
+	if fi, serr := os.Lstat(mapPinPath); serr == nil {
+		st.MapOK = fi.Mode().IsRegular()
+	} else if !errors.Is(serr, os.ErrNotExist) {
 		return st, serr
 	}
 	return st, nil
@@ -505,7 +533,14 @@ func parseTCObjectsSeq(b []byte, wantSeq uint32, messageType uint16) ([]Qdisc, b
 		switch msgType {
 		case syscall.NLMSG_NOOP:
 			continue
+		case syscall.NLMSG_OVERRUN:
+			return nil, false, errors.New("nlroute: traffic-control dump overrun")
 		case nlMsgDone:
+			if len(msg) > nlMsgHdrLen {
+				if err := decodeNlMsgError(msg); err != nil {
+					return nil, false, err
+				}
+			}
 			return out, true, nil
 		case nlMsgError:
 			return nil, false, decodeNlMsgError(msg)
@@ -574,10 +609,20 @@ func parseFilterMsgsSeq(b []byte, wantSeq uint32) ([]TFilter, bool, error) {
 			continue
 		}
 
+		if native.Uint16(msg[6:8])&nlmFDumpIntr != 0 {
+			return nil, false, errors.New("nlroute: filter dump interrupted")
+		}
 		switch msgType {
 		case syscall.NLMSG_NOOP:
 			continue
+		case syscall.NLMSG_OVERRUN:
+			return nil, false, errors.New("nlroute: traffic-control dump overrun")
 		case nlMsgDone:
+			if len(msg) > nlMsgHdrLen {
+				if err := decodeNlMsgError(msg); err != nil {
+					return nil, false, err
+				}
+			}
 			return out, true, nil
 		case nlMsgError:
 			return nil, false, decodeNlMsgError(msg)
@@ -660,6 +705,12 @@ func parseFilterOptions(kind string, opts []byte, tf *TFilter) error {
 		val := opts[aoff+4 : aoff+attrLen]
 		if kind == "bpf" && attrType == tcaBPFName {
 			tf.BPFName = cString(val)
+		}
+		if kind == "bpf" && attrType == tcaBPFFlags {
+			if len(val) != 4 {
+				return errors.New("nlroute: invalid TCA_BPF_FLAGS")
+			}
+			tf.BPFDirect = native.Uint32(val)&1 != 0
 		}
 		if attrType == wantActAttr && len(val) > 0 {
 			if err := parseActTab(val, tf); err != nil {
