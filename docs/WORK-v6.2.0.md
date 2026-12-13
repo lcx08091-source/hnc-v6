@@ -1,6 +1,14 @@
 # HNC v6.2.0 开发与验收记录
 
-Dev 已发布 [v6.2.0-rc.1](https://github.com/lcx08091-source/hnc-v6/releases/tag/v6.2.0-rc.1)。发布提交、附件校验值、测试结果与实机缺口见 [RC1 验收记录](VALIDATION-v6.2.0-rc.1.md)。以下按开发过程保留各阶段当时的状态。
+当前候选 `v6.2.0-rc.2`，版本码 `6019302`。正式通道仍为 v6.1.1。过往记录按各阶段的真实状态保留，见 [RC1 验收记录](VALIDATION-v6.2.0-rc.1.md)。
+
+## RC2 补充范围
+
+| 需求与原因 | 实现与复核 | 验证边界 |
+| --- | --- | --- |
+| 已配对浏览器同时载入多个资源，单核竞态构建超过原请求时限 | `8fe4e67` 合并同会话的比对，逐请求复核。`TestSessionCheckSharing620` 覆盖成功、失败、过期和隔离 | 宿主临时会话，未实测手机功耗或管理器 WebView |
+| 撤销后仍可能使用旧鉴权结果，退出反馈和存储状态不一致 | `4f26089`、`1bcbf03` 复核会话，限定重试范围。`TestSessionChangesDuringVerification620`、`TestSessionRevokeReplay620`、`TestSessionIndependentRetry620`、`TestSessionQueueRecovery620` 和 `logout-revocation-feedback` | 临时目录、受控并发与本机接口。真机重启持久化和多浏览器复测见[真机指南](ANDROID-v6.2.0.md) |
+| 升级用户可能来自正式版或 Dev | `test/fixtures/upgrade620.py` 默认读取 6.1.1，`--from-rc1` 读取 RC1。均比对当前真实清单，保留原始回滚检查 | 仅执行宿主版离线助手和隔离的脚本，Android 安装器待验 |
 
 ## 基线和范围
 

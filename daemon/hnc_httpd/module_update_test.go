@@ -101,6 +101,7 @@ func TestModuleUpdateVersionPairs(t *testing.T) {
 		{"v6.1.0-beta.2", 6009202, false, true},
 		{"v6.1.0-rc.12", 6009312, false, true},
 		{"v6.2.0-rc.1", 6019301, false, true},
+		{"v6.2.0-rc.2", 6019302, false, true},
 		{"v6.2.0", 6020000, true, true},
 		{"v6.2.0-rc.1", 6009301, false, false},
 		{"v6.2.0-rc.1", 6019101, false, false},
@@ -144,6 +145,7 @@ func TestModuleUpdateReadback(t *testing.T) {
 	defer func() { http.DefaultTransport, version, versionCode = prior, oldV, oldCode }()
 	stable := "{\"version\":\"v6.1.1\",\"versionCode\":6010001,\"zipUrl\":\"" + hncReleases + "download/v6.1.1/HNC-v6_1_1-arm64.zip\",\"changelog\":\"" + hncUpdateRaw + "v6.1.1/CHANGELOG.md\"}"
 	dev := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(stable, "v6.1.1", "v6.2.0-rc.1"), "6010001", "6019301"), "v6_1_1", "v6_2_0-rc_1")
+	rc2 := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(dev, "v6.2.0-rc.1", "v6.2.0-rc.2"), "6019301", "6019302"), "v6_2_0-rc_1", "v6_2_0-rc_2")
 	for _, tc := range []struct {
 		channel, body string
 		status        int
@@ -151,6 +153,11 @@ func TestModuleUpdateReadback(t *testing.T) {
 		code, remote  int
 	}{
 		{"dev", dev, 200, "v6.1.1", "v6.2.0-rc.1", 6010001, 6019301},
+		{"dev", rc2, 200, "v6.1.1", "v6.2.0-rc.2", 6010001, 6019302},
+		{"dev", rc2, 200, "v6.2.0-rc.1", "v6.2.0-rc.2", 6019301, 6019302},
+		{"dev", rc2, 200, "v6.2.0-rc.2", "v6.2.0-rc.2", 6019302, 6019302},
+		{"stable", stable, 200, "v6.2.0-rc.2", "v6.1.1", 6019302, 6010001},
+		{"stable", rc2, 502, "", "", 0, 0},
 		{"stable", stable, 200, "v6.2.0-rc.1", "v6.1.1", 6019301, 6010001},
 		{"dev", stable, 200, "v6.2.0-rc.1", "v6.1.1", 6019301, 6010001},
 		{"stable", dev, 502, "", "", 0, 0},
@@ -161,6 +168,8 @@ func TestModuleUpdateReadback(t *testing.T) {
 		version, versionCode = "v6.2.0-rc.1", "6019301"
 		if tc.code == 6010001 {
 			version, versionCode = "dev", "0"
+		} else if tc.code == 6019302 {
+			version, versionCode = "v6.2.0-rc.2", "6019302"
 		}
 		source := hncUpdateRaw + "main/update.json"
 		if tc.channel == "dev" {
@@ -186,7 +195,7 @@ func TestModuleUpdateReadback(t *testing.T) {
 			Code             int `json:"version_code"`
 			Preview          bool
 		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || got.Current != tc.current || got.CurrentCode != tc.code || got.Version != tc.tag || got.Code != tc.remote || got.Preview != (tc.tag == "v6.2.0-rc.1") {
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || got.Current != tc.current || got.CurrentCode != tc.code || got.Version != tc.tag || got.Code != tc.remote || got.Preview != (tc.tag == "v6.2.0-rc.1" || tc.tag == "v6.2.0-rc.2") {
 			t.Errorf("unexpected response %s (err %v)", rec.Body.String(), err)
 		}
 	}

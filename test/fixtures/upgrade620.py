@@ -2,12 +2,14 @@
 """从仓库根运行 python3 -Bu ./test/fixtures/upgrade620.py /绝对路径/hnc_httpd。
 
 可在 hnc_httpd 后追加 Linux BusyBox 可执行文件路径，以其 timeout 复测。
-宿主 Linux 和 Python 3.12，需可读的 v6.1.1 提交和当前源码构建的 Linux hnc_httpd。
+默认从 v6.1.1 升级。加 --from-rc1 改用 RC1 的发布提交。
+宿主 Linux 和 Python 3.12，需可读的原版提交和当前源码构建的 Linux hnc_httpd。
 在临时目录重放两版打包的相关文件、安装与引导脚本。老版及其他原生
 组件是不可工作的占位文件。只运行新版 httpd 离线命令。服务脚本只取
 安装恢复和 DPI 配置段。SIGKILL 仅用于临时测试子进程组，不操作网络、
 真实服务或 Android 设置。
 """
+import argparse
 import ctypes
 import fcntl
 import hashlib
@@ -25,7 +27,7 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[2]
 BASE = "ada83189ba92daf7b0e297136b14d531f15acb55"
-OLD, NEXT = "6010001", "6019301"
+OLD, OLD_TAG = "6010001", "v6.1.1"
 HTTPD = Path("daemon/hnc_httpd/hnc_httpd")
 DEV = "https://raw.githubusercontent.com/lcx08091-source/hnc-v6/dev/update-dev.json"
 MAC = "02:00:00:00:00:11"
@@ -70,15 +72,14 @@ def package(root, binary):
             path.unlink()
     prop = root / "module.prop"
     if binary:
-        # 开发树仍沿用旧版号时，仅在副本中设置候选号以触发跨版路径。
-        old = prop.read_text()
-        if f"versionCode={OLD}\n" in old:
-            write(prop, old.replace(f"versionCode={OLD}\n", f"versionCode={NEXT}\n")
-                  .replace("version=v6.1.1\n", "version=v6.2.0-rc.1\n"), 0o644)
+        # 必须由当前源码的真实版本触发升级，不在副本中改写版本号。
+        target = read(REPO / "update-dev.json")
+        assert f"version={target['version']}\n" in prop.read_text()
+        assert f"versionCode={target['versionCode']}\n" in prop.read_text()
         (root / HTTPD).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(binary, root / HTTPD)
     else:
-        assert "version=v6.1.1\n" in prop.read_text() and f"versionCode={OLD}\n" in prop.read_text()
+        assert f"version={OLD_TAG}\n" in prop.read_text() and f"versionCode={OLD}\n" in prop.read_text()
         write(root / HTTPD, "#!/bin/sh\nexit 2\n")
     version = re.search(r"^versionCode=(\d+)$", prop.read_text(), re.M)[1]
     write(root / "bin/hnc_pkg_abi", "arm64-v8a\n")
@@ -236,13 +237,13 @@ exec "$HNC_HELPER_TIMEOUT" "$@"
     put(etc / "dpi_rules.d/_auto_expanded.json", learned)
     shell(live / "bin/dpi_rules_sync.sh", live / "data/dpi_rules.d", etc / "dpi_rules.d", live / "module.prop")
     put(etc / "dpi_rules.d/97-online-update.json", custom)
-    write(etc / "dpi_rules_online.version", "rules-v6.1.1\n")
+    write(etc / "dpi_rules_online.version", f"rules-{OLD_TAG}\n")
     assert_user()
     baseline = snapshot(home)
-    print(f"PASS v6.1.1 老安装树 {len(baseline)} 项，官方 Dev、自定义设备、应用和 DPI 配置")
+    print(f"PASS {OLD_TAG} 老安装树 {len(baseline)} 项，官方 Dev、自定义设备、应用和 DPI 配置")
 
     new = package(stage, binary)
-    assert new != OLD
+    assert int(new) > int(OLD)
     install(stage, expect=1, HNC_ABI_OVERRIDE="armeabi-v7a")
     verify_tree(home, baseline)
     assert_user()
@@ -348,7 +349,7 @@ exec /bin/mv "$@"
     assert_user()
     channel("status")
     assert "skip etc/ DPI rules sync" in (logs / "service.log").read_text()
-    print("PASS 钉住后再次引导与服务重入仍运行 v6.1.1，保留 Dev 和 DPI 开关")
+    print(f"PASS 钉住后再次引导与服务重入仍运行 {OLD_TAG}，保留 Dev 和 DPI 开关")
 
     # 钉住时继续使用旧版，用户在此期间收紧设备和应用限速。
     rules["devices"][MAC]["down_mbps"] = 4.75
@@ -461,12 +462,20 @@ exec /bin/mv "$@"
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (2, 3) or not __debug__:
+    if not __debug__:
         raise SystemExit(__doc__)
-    helper = Path(sys.argv[1]).resolve(strict=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("httpd", type=Path)
+    parser.add_argument("busybox", type=Path, nargs="?")
+    parser.add_argument("--from-rc1", action="store_true", help="从 v6.2.0-rc.1 的发布提交升级")
+    args = parser.parse_args()
+    if args.from_rc1:
+        BASE = "45e4613181c15aa838dc2e71ff3b1177098ac57d"
+        OLD, OLD_TAG = "6019301", "v6.2.0-rc.1"
+    helper = args.httpd.resolve(strict=True)
     if not helper.is_file() or not os.access(helper, os.X_OK):
         raise SystemExit(__doc__)
-    busybox = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) == 3 else None
+    busybox = args.busybox.resolve(strict=True) if args.busybox else None
     # 收回 BusyBox timeout 结束后短暂存活的监控子进程，避免污染 CI。
     if busybox and ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
         raise RuntimeError("不能接管测试子进程")
