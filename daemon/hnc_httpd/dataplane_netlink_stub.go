@@ -21,7 +21,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -1169,65 +1168,6 @@ var (
 	nativeBPFDirPath   = "/sys/fs/bpf/hnc"
 	nativeIptCmdRunner = func(_ string, _ ...string) (string, error) { return "", errNetlinkUnsupportedOS }
 )
-
-var nativeDPLockMu sync.Mutex
-
-func acquireNativeDataplaneLock(hncDir, op string) (func(), error) {
-	hncDir = strings.TrimSpace(hncDir)
-	if hncDir == "" {
-		return func() {}, nil
-	}
-	if strings.TrimSpace(op) == "" {
-		op = "native_dp"
-	}
-	nativeDPLockMu.Lock()
-	runDir := filepath.Join(hncDir, "run")
-	if err := os.MkdirAll(runDir, 0o755); err != nil {
-		nativeDPLockMu.Unlock()
-		return nil, err
-	}
-	gateDir := filepath.Join(runDir, "lock", "gate")
-	tcLockDir := filepath.Join(runDir, "tc_action.lock")
-	selfPID := os.Getpid()
-	selfPIDStr := strconv.Itoa(selfPID)
-	for round := 0; round < 120; round++ {
-		if _, gErr := os.Stat(gateDir); gErr == nil {
-			time.Sleep(25 * time.Millisecond)
-			continue
-		}
-		if err := os.Mkdir(tcLockDir, 0o755); err == nil {
-			ownerLine := fmt.Sprintf("%d %s %d\n", selfPID, op, time.Now().Unix())
-			_ = os.WriteFile(filepath.Join(tcLockDir, "owner"), []byte(ownerLine), 0o644)
-			if _, gErr := os.Stat(gateDir); gErr == nil {
-				_ = os.RemoveAll(tcLockDir)
-				time.Sleep(25 * time.Millisecond)
-				continue
-			}
-			var once sync.Once
-			release := func() {
-				once.Do(func() {
-					if b, rErr := os.ReadFile(filepath.Join(tcLockDir, "owner")); rErr == nil {
-						fs := strings.Fields(string(b))
-						if len(fs) == 0 || fs[0] == selfPIDStr {
-							_ = os.RemoveAll(tcLockDir)
-						}
-					} else {
-						_ = os.RemoveAll(tcLockDir)
-					}
-					nativeDPLockMu.Unlock()
-				})
-			}
-			return release, nil
-		}
-		if st, sErr := os.Stat(tcLockDir); sErr == nil && time.Since(st.ModTime()) >= 25*time.Second {
-			_ = os.RemoveAll(tcLockDir)
-			continue
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	nativeDPLockMu.Unlock()
-	return nil, errors.New("native dataplane: lock busy timeout")
-}
 
 func runIptWithWaitFallback(iptBin string, args ...string) (string, error) {
 	withWait2 := append([]string{"-w", "2"}, args...)
