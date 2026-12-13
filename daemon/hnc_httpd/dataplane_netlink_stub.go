@@ -2109,3 +2109,16 @@ func captureClearTarget(_, _ string) clearTarget { return clearTarget{} }
 func checkClearedLimit(_, _ string, _ clearTarget, _ limitNativeResult) actionResp {
 	return actionResp{OK: true, Status: actionStatusApplied, Detail: "limit cleared"}
 }
+
+func syncOwnedDeviceV6(_ string, _, _, _ int, _ []net.IP, _ bool) (int, error) {
+	return 0, errNetlinkUnsupportedOS
+}
+func cleanupOwnedHTB(_, _ string, _, _ int, _ bool, _ map[uint16]bool, _ map[uint16]uint16) (int, error) {
+	return 0, errNetlinkUnsupportedOS
+}
+func limitRootLive(_, _ string, _ int) bool                      { return false }
+func limitIFBReady(_, _ int, _ bool) error                       { return errNetlinkUnsupportedOS }
+func checkDevicePolice(_, _, _, _ string, _ int, _ uint64) error { return errNetlinkUnsupportedOS }
+func restoreOwnedSubtree(_, _ string, _, _, _ int, _ bool, _ [][]byte) (int, error) {
+	return 0, errNetlinkUnsupportedOS
+}
