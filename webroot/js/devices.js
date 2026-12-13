@@ -1763,6 +1763,7 @@ function doCleanOffline() {
         var part = r && r.status === 'partial';
         var why = r && (part || !r.ok) && typeof r.detail === 'string' && !/^\s*[\[{]/.test(r.detail) && r.detail ||
           r && r.error || (e && e.message);
+        if (r && r.error === 'unknown action') why = '当前后端不支持安全清理，请更新并刷新页面';
         toast((part ? '部分操作未完成' : '清理结果未核实') + '，本页未隐藏' + (!after ? '，读回失败' : '') +
           (why ? ' · ' + String(why).slice(0, 120) : '，请刷新核对'), 'warn');
         return;
@@ -1799,7 +1800,8 @@ function doCleanOffline() {
       var latest = check(raw);
       if (rules && (!before.allowRules || !latest.allowRules)) throw new Error('当前不能删除规则，请开启热点并退出模拟');
       submitted = true;
-      return api.action('cleanup_offline_devices', { targets: targets, revision: before.revision, include_rules: rules ? '1' : '0' })
+      // 即便回读后服务回退，旧版也只会拒绝新动作。不能回退到会忽略名单的旧清理入口。
+      return api.action('cleanup_offline_confirmed', { targets: targets, revision: before.revision, include_rules: rules ? '1' : '0' })
         .then(function (r) { return verify(r); }, function (e) { return verify(e.body, e); });
     });
   }).then(finish, finish);

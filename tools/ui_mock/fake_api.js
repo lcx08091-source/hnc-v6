@@ -1641,7 +1641,7 @@
     bl_del: function (p) { var d = needDev(p.mac); d.status = 'allowed'; return 'removed from blacklist'; },
     refresh: function () { return 'scan ok · ' + DEVS.filter(function (d) { return d.online; }).length + ' online'; },
     cleanup_rules: function () { DEVS.forEach(function (d) { d.down_mbps = d.up_mbps = d.delay_ms = d.jitter_ms = d.loss_pct = 0; d.limit_enabled = false; d.status = 'allowed'; d.blocks = []; }); if (typeof V6_LG_STATE === 'object') { V6_LG_STATE.blocked_set = {}; V6_LG_STATE.undo_stack = []; } if (typeof V6_EXP_STATE === 'object') V6_EXP_STATE.forced_macs = []; if (typeof V6_SC_STATE === 'object') V6_SC_STATE.frozen_rules = []; return ''; },
-    cleanup_offline_devices: function (p) {
+    cleanup_offline_confirmed: function (p) {
       var inc = p.include_rules === '1', ids = String(p.targets || '').split(',');
       if (p.revision !== previewRevision() || ids.length > 128 || (!inc && p.include_rules !== '0') ||
           ids.some(function (m, i) { var d = dev(m); return !d || d.mac !== m || d.sim || ids.indexOf(m) !== i; })) throw err('请重新核对设备', 409);
@@ -2063,7 +2063,7 @@
     var name = body && body.action, p = (body && body.params) || {}, fn = name ? ACT[name] : null;
     if (!fn) throw err('unknown action', 400, { detail: String(name || '') });
     var det = fn(p);
-    if (name === 'cleanup_offline_devices') return { ok: true, status: 'verified', steps: { cleanup: 'verified' }, detail: det };
+    if (name === 'cleanup_offline_confirmed') return { ok: true, status: 'verified', steps: { cleanup: 'verified' }, detail: det };
     if (name === 'dpi_eval_clear') return { ok: true, status: 'verified', steps: { data: 'verified', run: 'verified', cache: 'verified' } };
     if (/^(whitelist_set|device_whitelist_set|quic_block_set|encdns_set|conn_block_add|conn_block_del|category_block_set|app_time_limit_set|app_time_limit_del)$/.test(name)) {
       var waitForHotspot = !MOCK_HS_ACTIVE && (name === 'whitelist_set' || name === 'quic_block_set') && bool(p.enabled);
