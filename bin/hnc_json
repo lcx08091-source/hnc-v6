@@ -407,7 +407,7 @@ get_device() {
     }
     return n+1
   }
-  function find_key(os, oe, target,   i,ni,k,colon,vs,ve,c){
+  function find_key(os, oe, target, fold,   i,ni,k,colon,vs,ve,c){
     fk=fs=fe=0
     i=skip_ws(os+1)
     while(i<oe){
@@ -420,7 +420,7 @@ get_device() {
       colon=skip_ws(ni)
       if(ch(colon) != ":") return 0
       vs=skip_ws(colon+1); ve=value_end(vs)
-      if(k==target){ fk=i; fs=vs; fe=ve; return 1 }
+      if(k==target || (fold && tolower(k)==tolower(target))){ fk=i; fs=vs; fe=ve; return 1 }
       i=ve
     }
     return 0
@@ -434,7 +434,7 @@ get_device() {
     if(!find_key(root, root_end, "devices")) exit 3
     devs_start=fs; devs_end=fe
     if(ch(skip_ws(devs_start))!="{") exit 3
-    if(!find_key(devs_start, devs_end, mac)) exit 3
+    if(!find_key(devs_start, devs_end, mac, length(mac)==17 && mac~/^[0-9a-fA-F:]+$/)) exit 3
     dev_start=fs; dev_end=fe
     if(ch(skip_ws(dev_start))!="{") exit 3
     if(!find_key(dev_start, dev_end, key)) exit 3
@@ -691,7 +691,7 @@ set_device_inner() {
     }
     return n+1
   }
-  function find_key(os, oe, target,   i,ni,k,colon,vs,ve,c){
+  function find_key(os, oe, target, fold,   i,ni,k,colon,vs,ve,c){
     fk=fs=fe=0
     i=skip_ws(os+1)
     while(i<oe){
@@ -704,10 +704,38 @@ set_device_inner() {
       colon=skip_ws(ni)
       if(ch(colon) != ":") return 0
       vs=skip_ws(colon+1); ve=value_end(vs)
-      if(k==target){ fk=i; fs=vs; fe=ve; return 1 }
+      if(k==target || (fold && tolower(k)==tolower(target))){ fk=i; fs=vs; fe=ve; return 1 }
       i=ve
     }
     return 0
+  }
+  # 调用方在锁外计算候选槽，必须在持有 JSON 写锁后按当前文档复核。
+  # 只看设备直属字段，昵称和嵌套对象中的 mark_id 不占用 TC 类。
+  function mark_value(raw){
+    if(raw~/^"[0-9]+"$/) raw=substr(raw,2,length(raw)-2)
+    return raw~/^(0|[1-9][0-9]?)$/ ? raw+0 : -1
+  }
+  function slot_available(os,oe,requested,   i,ni,id,holder,vs,ve){
+    if(requested<1) return 0
+    i=skip_ws(os+1)
+    while(i<oe && ch(i)!="}"){
+      ni=parse_string(i)
+      if(!ni || index(substr(s,i,ni-i),"\\")) return 0
+      holder=tolower(str_val)
+      if(holders[holder]++) return 0
+      i=skip_ws(ni)
+      if(ch(i)!=":") return 0
+      vs=skip_ws(i+1)
+      if(ch(vs)!="{") return 0
+      ve=value_end(vs)
+      if(find_key(vs,ve,"mark_id")){
+        id=mark_value(substr(s,fs,fe-fs))
+        if(id<0 || (id>0 && ((holder==tolower(mac))!=(id==requested)))) return 0
+      }
+      i=skip_ws(ve)
+      if(ch(i)==",") i=skip_ws(i+1)
+    }
+    return 1
   }
   function esc_key(x,   i,c,out){
     out=""
@@ -733,6 +761,7 @@ set_device_inner() {
     root=skip_ws(1)
     if(n==0 || ch(root)!="{") exit 2
     root_end=value_end(root)
+    if(key=="mark_id" && mark_value(lit)<1) exit 5
     if(!find_key(root, root_end, "devices")){
       # 没有 devices 对象就建一个(v5.32 前 legacy 写法同样会建)
       print object_insert(root, root_end, "devices", "{\"" esc_key(mac) "\": {\"" esc_key(key) "\": " lit "}}")
@@ -740,7 +769,8 @@ set_device_inner() {
     }
     devs_start=skip_ws(fs); devs_end=fe
     if(ch(devs_start)!="{") exit 3
-    if(!find_key(devs_start, devs_end, mac)){
+    if(key=="mark_id" && !slot_available(devs_start,devs_end,mark_value(lit))) exit 5
+    if(!find_key(devs_start, devs_end, mac, length(mac)==17 && mac~/^[0-9a-fA-F:]+$/)){
       newdev="{\"" esc_key(key) "\": " lit "}"
       print object_insert(devs_start, devs_end, mac, newdev)
       exit 0
@@ -774,7 +804,11 @@ set_device() {
   awk_lit="$(printf '%s' "$lit" | sed 's/\\/\\\\/g')"
   if ! set_device_inner "$target" "$mac" "$key" "$awk_lit" > "$tmp" || [ ! -s "$tmp" ]; then
     rm -f "$tmp"
-    echo "hnc_json: set-device parser failed for $target" >&2
+    if [ "$key" = mark_id ]; then
+      echo "hnc_json: refusing conflicting or invalid mark_id" >&2
+    else
+      echo "hnc_json: set-device parser failed for $target" >&2
+    fi
     return 1
   fi
   validate_file "$tmp" || { rm -f "$tmp"; echo "hnc_json: candidate JSON failed validation" >&2; return 1; }

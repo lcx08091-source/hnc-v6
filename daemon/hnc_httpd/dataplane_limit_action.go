@@ -100,7 +100,7 @@ func limitReceipt(out, key, value string) bool {
 }
 
 func scriptSetLimit(dir, mac, down, up, targetUp string, wantDown, wantUp, blocked bool, expected map[string]any) actionResp {
-	prev, _, err := rulesStore.GetDeviceMap(dir, mac)
+	prev, _, err := rulesStore.limitDeviceAndSlot(dir, mac)
 	if err != nil {
 		return actionResp{Error: "read failed", Status: actionStatusFailed, Detail: err.Error()}
 	}
@@ -158,7 +158,7 @@ func scriptSetLimit(dir, mac, down, up, targetUp string, wantDown, wantUp, block
 func scriptClearLimit(dir, mac string) actionResp {
 	// 脚本可能移除 mark_id，必须在写入前记录旧队列的身份。
 	target := captureClearTarget(dir, mac)
-	prev, _, err := rulesStore.GetDeviceMap(dir, mac)
+	prev, _, err := rulesStore.limitDeviceAndSlot(dir, mac)
 	if err != nil {
 		return actionResp{Error: "read failed", Status: actionStatusFailed, Detail: err.Error()}
 	}
@@ -196,7 +196,7 @@ func scriptClearLimit(dir, mac string) actionResp {
 }
 
 func checkScriptLimitStored(dir, mac, down, up, target string, enabled, pending bool) error {
-	dm, found, err := rulesStore.GetDeviceMap(dir, mac)
+	dm, found, err := rulesStore.limitDeviceAndSlot(dir, mac)
 	if err != nil {
 		return err
 	}
