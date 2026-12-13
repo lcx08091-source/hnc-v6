@@ -69,7 +69,19 @@ async function check(page,html) {
   });
   const card=page.locator('#v6-card-leash');
   await card.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}));
-  await page.waitForFunction(()=>document.getElementById('v6-card-leash').innerText.includes('后台大下载'));
+  // Chromium 在慢帧可以先给出标题，下一帧才把已经挂载的会话写入 innerText。
+  // 两个测试域名与各自的标签都已进入可见文本后再取同帧结果。等待条件不依赖标签的预期值。
+  const firstFrame=await page.waitForFunction(()=>{
+    const root=document.getElementById('v6-card-leash'),text=root&&root.innerText;
+    if(!text||!text.includes('update0.example')||!text.includes('update1.example'))return false;
+    const states=Array.from(root.querySelectorAll('.v6-flow-item .v6-mono-badge'),el=>el.innerText);
+    if(states.length!==2||states.some(label=>!label||!text.includes(label)))return false;
+    return {text,states};
+  });
+  const initial=await firstFrame.jsonValue();
+  await firstFrame.dispose();
+  assert.match(initial.text,/后台大下载/);
+  assert.deepEqual(initial.states,['共享上限已核验','限幅待核验']);
   const badge=()=>page.evaluate(()=>both.map(d=>v6IsDeviceLeashed(d)));
   const selectors=act=>card.locator('[data-v6-act="leash-'+act+'"]');
   const toggle=card.locator('[data-v6-tog="leash"]');
@@ -82,10 +94,10 @@ async function check(page,html) {
   };
   assert.deepEqual(await badge(),[true,false]);
   assert.equal(await page.evaluate(()=>v6ActiveLeashedCount()),1);
-  assert.match(await card.innerText(),/共享下载上限 0.129 Mbps/);
-  assert.match(await card.innerText(),/规则部分执行.*已核验 1\/2.*同一地址存在放行组/);
-  assert.match(await card.innerText(),/限幅待核验/);
-  assert.doesNotMatch(await card.innerText(),/全速|已限幅/);
+  assert.match(initial.text,/共享下载上限 0.129 Mbps/);
+  assert.match(initial.text,/规则部分执行.*已核验 1\/2.*同一地址存在放行组/);
+  assert.match(initial.text,/限幅待核验/);
+  assert.doesNotMatch(initial.text,/全速|已限幅/);
   assert.equal(await page.evaluate(()=>v6IsDeviceLeashed({...both[1],ip:both[0].ip})),false);
   for (const condition of ['old','stale','off','ifchange','dup','key','mac']) {
     await page.evaluate(mode=>{
