@@ -69,7 +69,18 @@ func acquireLock() bool {
 	instance.root = root
 	instance.pidPath = pidPath
 	instance.run = info
+	clearPassiveMarker(run)
 	return true
+}
+
+// The passive window belongs to this watchdog instance only.
+func clearPassiveMarker(run string) {
+	path := filepath.Join(run, "watchdog_passive.marker")
+	if st, err := os.Lstat(path); err == nil && st.Mode().IsRegular() {
+		if err := os.Remove(path); err != nil {
+			logf("clear passive marker: %v", err)
+		}
+	}
 }
 
 func releaseLock() {
@@ -79,6 +90,7 @@ func releaseLock() {
 		return
 	}
 	if instanceCurrentLocked() {
+		clearPassiveMarker(filepath.Dir(instance.pidPath))
 		clearOwnedPID(instance.pidPath, os.Getpid())
 	}
 	_ = instance.root.Close()

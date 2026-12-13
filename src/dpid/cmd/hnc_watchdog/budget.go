@@ -147,6 +147,9 @@ func newLoopState() *loopState {
 // 热点未开的 120 秒兜底探测也在这里, 与 mainLoop 原逻辑一致。
 func (ls *loopState) tick(state wdState) time.Duration {
 	now := nowFn()
+	if ls.throttle.passiveMode {
+		ls.throttle.refreshWindow(now)
+	}
 
 	// v5.25: 定时开关热点 / 只在充电时开热点(旧 Go 版从未调用, 该功能在 Go 版下不生效)
 	hsSched.runIfDue(now)

@@ -236,22 +236,6 @@ const (
 	natHealthDeviceClassLost = 3 // 热点根队列正常，只重放设备规则
 )
 
-// capBool 读 run/capabilities.json 的布尔能力键(与 shell
-// watchdog_cap_bool_value, watchdog.sh:90 同口径: 显式 true / false,
-// 其余 unknown)。
-func capBool(key string) (bool, bool) {
-	b, err := readWDFile(natRunDir+"/capabilities.json", 256<<10)
-	if err != nil {
-		return false, false
-	}
-	var m map[string]interface{}
-	if json.Unmarshal(b, &m) != nil {
-		return false, false
-	}
-	v, ok := m[key].(bool)
-	return v, ok
-}
-
 func isXtablesWaitUnsupported(out string) bool {
 	lo := strings.ToLower(out)
 	return strings.Contains(lo, "bad argument") ||
@@ -307,11 +291,8 @@ func iptablesDumpChain(chain string) (string, int) {
 // connmarkUnsupported 判断内核是否明确缺少 xt_CONNMARK target 支持:
 // 仅当 capabilities.json 显式标记 ipt_connmark=false 或 xt_connmark=false,
 // 或 /proc/net/ip_tables_targets 可读非空且不含 CONNMARK 时返回 true, 豁免 HNC_RESTORE 空链检查以防恢复风暴。
-func connmarkUnsupported() bool {
-	if v, known := capBool("ipt_connmark"); known && !v {
-		return true
-	}
-	if v, known := capBool("xt_connmark"); known && !v {
+func connmarkUnsupported(probe capSnapshot) bool {
+	if probe.noConnmark {
 		return true
 	}
 	if b, err := os.ReadFile(iptTargetsPath); err == nil {
@@ -335,8 +316,8 @@ func nativeCheckHealth(iface string) int {
 	if _, err := os.Stat(natRunDir + "/tc_restore_pending"); err == nil {
 		return natHealthLost
 	}
-	tcCore, known := capBool("tc_htb")
-	checkClasses := !known || tcCore
+	probe, known := currentCapabilities(iface)
+	checkClasses := !known || probe.htb
 	if checkClasses {
 		qs, err := nlQdiscListFn(ifIndex(iface))
 		if err != nil {
@@ -364,7 +345,7 @@ func nativeCheckHealth(iface string) int {
 	if st != natHealthOK {
 		return st
 	}
-	if !strings.Contains(out, "CONNMARK") && !connmarkUnsupported() {
+	if !strings.Contains(out, "CONNMARK") && !connmarkUnsupported(probe) {
 		return natHealthLost
 	}
 	if checkClasses {
@@ -479,7 +460,7 @@ func readFileTrim(p string) (string, error) {
 //   - 热点口 ingress/clsact 是否存在指向 ifb0 的 mirred 动作: 优先走纯 Go nlIngressMirredFn
 //     (RTM_GETTFILTER, 0 fork); 若 netlink 查询不可用则回退 tc filter show。
 func nativeUplinkOK(iface string) (ok, unknown bool) {
-	if cap, known := capBool("uplink_supported"); known && !cap {
+	if cap, known := currentCapabilities(iface); known && !cap.uplink {
 		return false, false
 	}
 	ifb, err := netInterfaceByNameFn("ifb0")

@@ -53,7 +53,8 @@ func TestUplinkUnsupportedSkipsRepairWhileProbePending(t *testing.T) {
 	clk := &fakeClock{now: time.Unix(1800000000, 0)}
 	rec := newActionRec()
 	withFakeEnv(t, clk, rec)
-	if err := os.WriteFile(natRunDir+"/capabilities.json", []byte("{\"uplink_supported\":false}"), 0600); err != nil {
+	rec.rc["capability_probe"] = 75
+	if err := os.WriteFile(natRunDir+"/capabilities.json", []byte(capFixture("wlan0", 5, clk.now, true, false)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	driveHour(newLoopState(), clk, func(int) wdState { return wdState{kind: stateActive, iface: "wlan0"} }, time.Minute)
