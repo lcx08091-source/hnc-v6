@@ -96,9 +96,20 @@ func TestV6MultiIfaceDiscoveryTun0GuardAndLANFastlane(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildLANFastlaneNetlinkBatch failed: %v", err)
 	}
-	// 1 class + 1 fq_codel + 1 fw + 1 del_filter + 2x2 u32 = 8 条 Netlink 消息
-	if len(msgs) != 8 {
-		t.Fatalf("len(msgs)=%d want 8", len(msgs))
+	// 1 class + 1 fq_codel + 1 fw + 2x2 u32。构建阶段没有现场证据，不得预先生成删除。
+	if len(msgs) != 7 {
+		t.Fatalf("len(msgs)=%d want 7", len(msgs))
+	}
+	for i, m := range msgs {
+		want := uint16(rtnlNewTFilter)
+		if i == 0 {
+			want = rtnlNewTClass
+		} else if i == 1 {
+			want = rtnlNewQdisc
+		}
+		if binary.LittleEndian.Uint16(m[4:]) != want {
+			t.Fatalf("unexpected LAN operation at %d", i)
+		}
 	}
 	// 用现有 parseTCClassDumpMsgs 反向解码第 0 条 RTM_NEWTCLASS 报文验证 2.5Gbps RATE64 与 1:fffe handle!
 	dumpStream := append([]byte(nil), msgs[0]...)

@@ -3572,7 +3572,7 @@ func nlApplyBatchWithFWFallbackOnSocket(fd int, msgs [][]byte) (int, error) {
 }
 
 func nlApplyOwnedBatchOnSocket(dir string, fd int, msgs [][]byte) (int, error) {
-	ops, err := verifiedBatchOps(msgs)
+	ops, err := decodeTCBatch(msgs)
 	if err != nil {
 		return 0, err
 	}

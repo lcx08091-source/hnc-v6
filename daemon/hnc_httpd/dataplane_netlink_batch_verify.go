@@ -213,22 +213,6 @@ func (v *tcBatchView) verify(got *tcBatchView, ops []tcBatchOp) error {
 	return errors.Join(failures...)
 }
 
-func verifiedBatchOps(msgs [][]byte) ([]tcBatchOp, error) {
-	ops, err := decodeTCBatch(msgs)
-	if err != nil {
-		return nil, err
-	}
-	for _, op := range ops {
-		if op.kind == rtnlDelTFilter && (op.handle == 0 || op.filter.kind != "fw" && op.filter.kind != "u32") {
-			return nil, errors.New("tc: refusing unscoped filter deletion")
-		}
-		if op.kind == rtnlDelTClass && op.handle == rtnlHtbRootMaj|rtnlDefMinor {
-			return nil, errors.New("tc: refusing default class removal")
-		}
-	}
-	return ops, nil
-}
-
 // 按计划顺序模拟删除与重建，再发送第一条写命令。这样末尾过滤器归属冲突不会留下半棵子树。
 func (v *tcBatchView) preflight(ops []tcBatchOp) error {
 	work := tcBatchView{maps.Clone(v.classes), maps.Clone(v.leaves), make(map[tcBatchKey][]tcIngressFilter, len(v.filters))}
@@ -283,7 +267,7 @@ func sendVerifiedTCOps(fd int, ops []tcBatchOp, bestEffort bool) (int, error) {
 
 // 上层已确认根树和功能归属的场景。不会补根、批量删除同优先级的第三方过滤器或猜测降级结果。
 func nlSendVerifiedBatch(fd int, msgs [][]byte, bestEffort bool) (int, error) {
-	ops, err := verifiedBatchOps(msgs)
+	ops, err := decodeTCBatch(msgs)
 	if err != nil {
 		return 0, err
 	}

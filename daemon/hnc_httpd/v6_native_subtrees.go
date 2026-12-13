@@ -375,12 +375,8 @@ func BuildAppQoSSubtreeNetlinkBatch(
 		))
 	}
 
-	// 2. 若之前存在 1:9eXX 单应用兜底子类, 先清理(三档 QoS 下未限速应用自动落入 Tier 2)
-	defMinor := v6AppLimitDefBase + uint16(mid)
-	defHandle := rtnlHtbRootMaj | uint32(defMinor)
-	msgs = append(msgs, buildDelFilterMsg(rtnlNextSeq(), ifindex, parentHandle, 0, v6InnerPrioDefAll, rtnlEthPAll, ""))
-	msgs = append(msgs, rtnlBuildTCMsg(rtnlDelTClass, rtnlFRequest|rtnlFAck, rtnlNextSeq(), ifindex, defHandle, parentHandle, 0, nil))
-
+	// 2. 旧 1:9eXX 及其过滤器由 cleanupOwnedHTB 根据现场签名回收。
+	// 这里没有现场句柄，禁止按 pref 9 整段删除或按推测的 classid 回收。
 	pcts := [3]int{ratios.Tier1Pct, ratios.Tier2Pct, ratios.Tier3Pct}
 	var tierHandles [3]uint32
 	for t := 1; t <= 3; t++ {

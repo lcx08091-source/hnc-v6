@@ -131,4 +131,5 @@ type clearTarget struct {
 // 隔离测试只替换实际 HTB 读写，恢复汇总、重试与状态判断仍走正式路径。
 var v6CleanupOwnedHTBFn = cleanupOwnedHTB
 
-var v6ReconcileRestoreFn = (*server).ReconcileMultiDownstreamV6
+// NativeFullRestoreV6 已持有 tc_action.lock。
+var v6ReconcileRestoreFn = func(s *server) (V6MultiIfaceSnapshot, error) { return s.reconcileMultiDownstreamV6(true) }
