@@ -256,9 +256,9 @@ func TestHTTPTCKernel(t *testing.T) {
 		t.Fatal("invalid lab", dir)
 	}
 	writeFileT(t, filepath.Join(dir, "run", "local_admin.secret"), testAdminHexSecret+"\n")
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
-	peer := exec.CommandContext(ctx, "ip", "netns", "exec", "peer", "/lab.test", "-test.run", "^TestHTTPTCPeer$", "-test.timeout", "4m")
+	peer := exec.CommandContext(ctx, "ip", "netns", "exec", "peer", "/lab.test", "-test.run", "^TestHTTPTCPeer$", "-test.timeout", "6m")
 	peer.Env = append(os.Environ(), "HNC_LAB_PEER=1")
 	peer.Stderr = os.Stderr
 	out, err := peer.StdoutPipe()
@@ -278,8 +278,8 @@ func TestHTTPTCKernel(t *testing.T) {
 	server := httptest.NewServer(s.handler())
 	defer server.Close()
 	client := server.Client()
-	client.Timeout = 40 * time.Second
-	request := func(path string, body []byte, dst any) {
+	client.Timeout = 130 * time.Second
+	call := func(path string, body []byte, dst any, want int) {
 		t.Helper()
 		method := "GET"
 		if body != nil {
@@ -298,9 +298,13 @@ func TestHTTPTCKernel(t *testing.T) {
 		}
 		defer resp.Body.Close()
 		b, e := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		if e != nil || resp.StatusCode != 200 || json.Unmarshal(b, dst) != nil {
+		if e != nil || resp.StatusCode != want || json.Unmarshal(b, dst) != nil {
 			t.Fatalf("request %s %s: HTTP %d %s error %v", path, body, resp.StatusCode, b, e)
 		}
+	}
+	request := func(path string, body []byte, dst any) {
+		t.Helper()
+		call(path, body, dst, http.StatusOK)
 	}
 	act := func(name string, pairs ...string) actionResp {
 		t.Helper()
@@ -411,6 +415,29 @@ func TestHTTPTCKernel(t *testing.T) {
 		}
 	}
 	express(true)
+	// 模拟 Android 重置防火墙但当前队列仍存在。恢复只确认有实据的方向。
+	for _, bin := range []string{"iptables", "ip6tables"} {
+		if b, e := exec.CommandContext(ctx, bin, "-t", "mangle", "-D", "FORWARD", "-j", "HNC_V6_EXPRESS").CombinedOutput(); e != nil {
+			t.Fatal(bin, e, string(b))
+		}
+	}
+	var partial struct {
+		OK     bool                  `json:"ok"`
+		Report V6NativeRestoreReport `json:"report"`
+	}
+	call("/api/v6/native_subtrees", []byte(`{"action":"full_restore"}`), &partial, http.StatusInternalServerError)
+	t.Logf("RESTORE EXPRESS %+v", partial)
+	if partial.OK || partial.Report.Complete || !strings.Contains(strings.Join(partial.Report.Warnings, " "), errExpressDownOnly.Error()) {
+		t.Fatalf("unexpected restore when early marking unavailable %+v", partial)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "run", "tc_restore_pending")); !os.IsNotExist(err) {
+		t.Fatalf("stable capacity limit scheduled full replay: %v", err)
+	}
+	for _, bin := range []string{"iptables", "ip6tables"} {
+		if b, e := exec.CommandContext(ctx, bin, "-t", "mangle", "-C", "FORWARD", "-j", "HNC_V6_EXPRESS").CombinedOutput(); e != nil {
+			t.Fatal("missing restored hook", bin, e, string(b))
+		}
+	}
 	beforeExp := labClassBytes(t, ctx, "8010")
 	labWAN(t, ctx, "down")
 	afterExp := labClassBytes(t, ctx, "8010")
@@ -459,6 +486,56 @@ func TestHTTPTCKernel(t *testing.T) {
 	if med := rtt() - base; med < 70*time.Millisecond || med > 180*time.Millisecond {
 		t.Fatalf("jitter median %v", med)
 	}
+	// 脚本只在来宾 tmpfs 的副本上改动。锁回收后再读两侧真实内核队列及 UDP。
+	func() {
+		manager := filepath.Join(dir, "bin", "tc_manager.sh")
+		orig, err := os.ReadFile(manager)
+		if err != nil {
+			t.Fatal(err)
+		}
+		needle := `echo "DELAY_APPLY_MODE=$DELAY_MODE"`
+		if bytes.Count(orig, []byte(needle)) != 1 {
+			t.Fatal("fault injection site changed")
+		}
+		injected := strings.Replace(string(orig), needle, `if [ "$loss" = 100 ]; then
+     : > "$HNC_DIR/run/changed_both"
+     sleep 180
+ fi
+ `+needle, 1)
+		if err := os.WriteFile(manager, []byte(injected), 0755); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := os.WriteFile(manager, orig, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		body, _ := json.Marshal(map[string]any{"action": "delay_set", "params": map[string]string{"mac": labMAC, "delay_ms": "0", "jitter_ms": "0", "loss_pct": "100"}})
+		var res actionResp
+		begin := time.Now()
+		call("/api/action", body, &res, http.StatusInternalServerError)
+		t.Logf("DELAY TIMEOUT elapsed=%s %+v", time.Since(begin), res)
+		if _, err := os.Stat(filepath.Join(dir, "run", "changed_both")); err != nil {
+			t.Fatal("fault not reached", err)
+		}
+		if res.OK || res.Status != actionStatusFailed || res.stepState("rollback") != actionStepCompensated || !strings.Contains(res.Detail, "timeout") {
+			t.Fatalf("no proof of rollback %+v", res)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "run", "tc_action.lock")); !os.IsNotExist(err) {
+			t.Fatal("abandoned lock", err)
+		}
+		for _, dev := range []string{"wlan2", "ifb0"} {
+			b, err := exec.CommandContext(ctx, "tc", "qdisc", "show", "dev", dev).CombinedOutput()
+			normalized := strings.Join(strings.Fields(string(b)), " ")
+			t.Logf("ROLLED BACK %s %s", dev, normalized)
+			if err != nil || !strings.Contains(normalized, "delay 60ms 15ms") || strings.Contains(normalized, "loss 100%") {
+				t.Fatal("not restored", dev, err, normalized)
+			}
+		}
+		if med := rtt() - base; med < 70*time.Millisecond || med > 180*time.Millisecond {
+			t.Fatalf("rollback jitter median %v", med)
+		}
+	}()
 	act("delay_set", "delay_ms", "0", "jitter_ms", "0", "loss_pct", "100")
 	inspect("idle")
 	labWAN(t, ctx, "loss")

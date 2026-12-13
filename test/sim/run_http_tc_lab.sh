@@ -88,7 +88,7 @@ for cmd in iptables ip6tables; do
     "$cmd" -A FORWARD -j HNC_CTRL_FOREIGN
 done
 export HNC_HTTP_LAB=1
-/lab.test -test.v -test.run '^TestHTTPTCKernel$' -test.timeout 5m
+/lab.test -test.v -test.run '^TestHTTPTCKernel$' -test.timeout 7m
 sh "$HNC_DIR/bin/tc_manager.sh" cleanup wlan2
 sh "$HNC_DIR/bin/tc_manager.sh" cleanup wlan2
 if tc qdisc show dev wlan2 | grep -q 'htb 1:'; then echo 'HTB root survived cleanup'; exit 1; fi
