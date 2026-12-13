@@ -141,14 +141,13 @@ type DataplaneActor struct {
 	stopOnce   sync.Once
 
 	// 以下字段仅由唯一常驻 writer 协程读写, 零并发竞争、零读侧锁等待:
-	nlFD                 int
-	probeState           dataplaneProbeSnapshot
-	reconcileMap         map[string]string
-	ifindexMap           map[string]int
-	expressLegacyCleaned map[string]bool
-	shaperSpec           v6ShaperDesiredState
-	expressSpec          v6ExpressDesiredState
-	leashSpec            v6LeashDesiredState
+	nlFD         int
+	probeState   dataplaneProbeSnapshot
+	reconcileMap map[string]string
+	ifindexMap   map[string]int
+	shaperSpec   v6ShaperDesiredState
+	expressSpec  v6ExpressDesiredState
+	leashSpec    v6LeashDesiredState
 }
 
 // dpTierHooks 汇总底层探测与执行钩子, 生产环境直连原生 AF_NETLINK / 批处理管道, 单测可局部替换确定性桩。
@@ -218,13 +217,12 @@ func init() {
 // NewDataplaneActor 创建并启动独立的单写者 DataplaneActor 实例。
 func NewDataplaneActor() *DataplaneActor {
 	a := &DataplaneActor{
-		reqCh:                make(chan dataplaneActorJob, dpActorQueueSize),
-		stopCh:               make(chan struct{}),
-		doneCh:               make(chan struct{}),
-		nlFD:                 -1,
-		reconcileMap:         make(map[string]string, 16),
-		ifindexMap:           make(map[string]int, 4),
-		expressLegacyCleaned: make(map[string]bool, 4),
+		reqCh:        make(chan dataplaneActorJob, dpActorQueueSize),
+		stopCh:       make(chan struct{}),
+		doneCh:       make(chan struct{}),
+		nlFD:         -1,
+		reconcileMap: make(map[string]string, 16),
+		ifindexMap:   make(map[string]int, 4),
 		probeState: dataplaneProbeSnapshot{
 			tier: DataplaneTierNativeNetlink,
 		},
@@ -363,9 +361,8 @@ func (a *DataplaneActor) invalidateAllReconcileLocked() int {
 		return 0
 	}
 	a.shaperSpec = v6ShaperDesiredState{}
-	if len(a.expressLegacyCleaned) > 0 {
-		clear(a.expressLegacyCleaned)
-	}
+	a.expressSpec = v6ExpressDesiredState{}
+	a.leashSpec = v6LeashDesiredState{}
 	if len(a.reconcileMap) == 0 {
 		return 0
 	}
@@ -437,15 +434,20 @@ func (a *DataplaneActor) invalidateReconcileLocked(hncDir, iface string) int {
 			delete(a.ifindexMap, iface)
 		}
 	}
-	if len(a.expressLegacyCleaned) > 0 {
-		clear(a.expressLegacyCleaned)
-	}
 	if iface == "" || iface == "*" || a.shaperSpec.iface == iface || strings.HasPrefix(iface, "ifb") {
 		a.shaperSpec = v6ShaperDesiredState{}
+		a.expressSpec = v6ExpressDesiredState{}
+		a.leashSpec = v6LeashDesiredState{}
 	}
 	removed := 0
 	for k := range a.reconcileMap {
 		if reconcileKeyMatches(k, hncDir, iface) {
+			if strings.HasPrefix(k, "express:") {
+				a.expressSpec = v6ExpressDesiredState{}
+			}
+			if strings.HasPrefix(k, "leash:") {
+				a.leashSpec = v6LeashDesiredState{}
+			}
 			delete(a.reconcileMap, k)
 			removed++
 		}
@@ -1278,112 +1280,37 @@ func applyVectorExpressOnActor(actor *DataplaneActor, hncDir string, enable bool
 		if a.reconcileMap == nil {
 			a.reconcileMap = make(map[string]string, 16)
 		}
-		if a.expressLegacyCleaned == nil {
-			a.expressLegacyCleaned = make(map[string]bool, 4)
-		}
 		a.trackIfindexLocked(hncDir, iface, downIdx)
 		a.trackIfindexLocked(hncDir, "ifb0", ifbIdx)
-
+		key := "express:" + hncDir + ":" + iface
+		delete(a.reconcileMap, key)
+		a.expressSpec = v6ExpressDesiredState{}
+		defer a.publishSnapshotLocked()
+		if !isValidHotspotIfaceName(iface) || iface == "ifb0" || downIdx == ifbIdx || gameMark&gameMask == 0 {
+			return errors.New("无效的护航接口或标记")
+		}
 		upKbps := resolveConfiguredUpShaperKbpsWithServer(nil, hncDir, a.shaperSpec.upKbps)
-		downRootKbps := effectiveRootRateKbps(a.shaperSpec.downKbps)
-		downRootBps := effectiveRootRateBps(a.shaperSpec.downKbps)
-		upRootBps := effectiveRootRateBps(upKbps)
-		bgCeilBps := kbpsToBytesPerSec(bgCeilKbps)
-		upBgCeilBps := kbpsToBytesPerSec(reqUpBgCeilKbps)
-
-		// 铁律: 仅当全局上行整形已启用(upKbps > 0)且 upBgCeilBps < upRootBps 时才收紧 ifb0 1:9999;
-		// 当 upKbps == 0 时强制 effUpBgCeilKbps = 0, 且若此前 expressSpec.upBgCeilKbps > 0 转为 0, 将 ifb0 1:9999 复位回 1000mbit(upRootBps)!
-		upBgCeil := uint64(0)
-		effUpBgCeilKbps := 0
-		if enable && upBgCeilBps > 0 && upKbps > 0 && upBgCeilBps < upRootBps {
-			upBgCeil = upBgCeilBps
-			effUpBgCeilKbps = reqUpBgCeilKbps
-		} else if enable && a.expressSpec.upBgCeilKbps > 0 {
-			upBgCeil = upRootBps
+		if upKbps <= 0 || reqUpBgCeilKbps >= upKbps {
+			reqUpBgCeilKbps = 0
 		}
-
-		digestKey := "express:" + hncDir + ":" + iface
-		digestVal := fmt.Sprintf("%d:%d:%t:0x%08x:%d:%d:%d:%d", downIdx, ifbIdx, enable, gameMark&gameMask, bgCeilKbps, effUpBgCeilKbps, downRootKbps, upKbps)
-		if prev, ok := a.reconcileMap[digestKey]; ok && prev == digestVal {
-			a.dedupHits.Add(1)
-			a.savedForks.Add(1)
-			a.publishSnapshotLocked()
-			return nil
-		}
-
 		unlock, lockErr := h.acquireLock(hncDir, "vector_express")
 		if lockErr != nil {
-			a.nlFallbacks.Add(1)
-			a.publishSnapshotLocked()
 			return lockErr
 		}
 		defer unlock()
-
-		tick := readPschedTickInUsec()
-
-		legacyKey := fmt.Sprintf("%s:%s:%d:%d", hncDir, iface, downIdx, ifbIdx)
-		needLegacyCleanup := !a.expressLegacyCleaned[legacyKey]
-
-		var allMsgs [][]byte
-		if needLegacyCleanup {
-			allMsgs = append(allMsgs, buildVectorExpressLegacyCleanupBatch(hncDir, downIdx, false, gameMark, gameMask)...)
-			if ifbIdx > 0 {
-				allMsgs = append(allMsgs, buildVectorExpressLegacyCleanupBatch(hncDir, ifbIdx, true, gameMark, gameMask)...)
-			}
-		}
-		if enable {
-			allMsgs = append(allMsgs, buildVectorExpressUpsertBatch(downIdx, false, downRootBps, bgCeilBps, gameMark, gameMask, tick)...)
-			if ifbIdx > 0 {
-				allMsgs = append(allMsgs, buildVectorExpressUpsertBatch(ifbIdx, true, upRootBps, upBgCeil, gameMark, gameMask, tick)...)
-			}
-		} else {
-			allMsgs = append(allMsgs, buildVectorExpressRemoveBatch(downIdx, false, downRootBps, gameMark, gameMask, tick)...)
-			if ifbIdx > 0 {
-				allMsgs = append(allMsgs, buildVectorExpressRemoveBatch(ifbIdx, true, upRootBps, gameMark, gameMask, tick)...)
-			}
-		}
-
-		if a.nativeProbeAllowsRTNL(iface, downIdx) {
-			nlErr := a.runWithPersistentSocket(h, func(fd int) error {
-				_, bErr := h.applyBatchOnSock(fd, allMsgs)
-				return bErr
-			})
-			if nlErr == nil {
-				a.expressLegacyCleaned[legacyKey] = true
-				a.reconcileMap[digestKey] = digestVal
-				a.expressSpec = v6ExpressDesiredState{
-					active:       enable,
-					gameMark:     gameMark & gameMask,
-					bgCeilKbps:   bgCeilKbps,
-					upBgCeilKbps: effUpBgCeilKbps,
+		wrote, applyErr := runExpressChecked(a, h, hncDir, iface, downIdx, ifbIdx, enable, gameMark, gameMask, bgCeilKbps, reqUpBgCeilKbps)
+		if applyErr != nil {
+			if !errors.Is(applyErr, errExpressDownOnly) {
+				if wrote {
+					return errors.Join(applyErr, markLimitRepair(hncDir))
 				}
-				a.savedForks.Add(2)
-				a.publishSnapshotLocked()
-				return nil
+				return applyErr
 			}
-			a.nlFallbacks.Add(1)
+			reqUpBgCeilKbps = 0
 		}
-
-		// Tier 3 批处理管道兜底 (单次 `tc -force -batch -` <= 3 次外部调用)
-		cleanLegacyCls := needLegacyCleanup && !rulesHasMarkID10(hncDir)
-		if bErr := applyVectorExpressBatchFallbackWithDir(
-			hncDir, h, iface, ifbIdx > 0, enable, needLegacyCleanup, cleanLegacyCls,
-			gameMark&gameMask, gameMask, bgCeilKbps, effUpBgCeilKbps, downRootKbps, upKbps,
-		); bErr == nil {
-			a.tier3Batches.Add(1)
-			a.expressLegacyCleaned[legacyKey] = true
-			a.reconcileMap[digestKey] = digestVal
-			a.expressSpec = v6ExpressDesiredState{
-				active:       enable,
-				gameMark:     gameMark & gameMask,
-				bgCeilKbps:   bgCeilKbps,
-				upBgCeilKbps: effUpBgCeilKbps,
-			}
-			a.publishSnapshotLocked()
-			return nil
-		}
-		a.publishSnapshotLocked()
-		return errors.New("ApplyVectorExpressNative: netlink and tier3 batch failed")
+		a.reconcileMap[key] = fmt.Sprintf("%d:%d:%t:%x:%d:%d", downIdx, ifbIdx, enable, gameMark&gameMask, bgCeilKbps, reqUpBgCeilKbps)
+		a.expressSpec = v6ExpressDesiredState{active: enable, gameMark: gameMark & gameMask, bgCeilKbps: bgCeilKbps, upBgCeilKbps: reqUpBgCeilKbps}
+		return applyErr
 	})
 }
 
@@ -2015,34 +1942,6 @@ func buildTier3GlobalShaperBatchLinesWithReset(iface string, downKbps int, reset
 		lines = append(lines, fmt.Sprintf("class replace dev ifb0 parent 1: classid 1:1 htb rate %s ceil %s burst %s cburst %s", rateStr, rateStr, bStr, bStr))
 	}
 	return lines
-}
-
-func applyVectorExpressBatchFallback(
-	h dpTierHooks,
-	iface string,
-	hasIFB, enable, cleanupLegacy, cleanLegacyClass bool,
-	markVal, markMask uint32,
-	bgCeilKbps, upBgCeilKbps, rootDownKbps, upKbps int,
-) error {
-	return applyVectorExpressBatchFallbackWithDir(
-		"", h, iface, hasIFB, enable, cleanupLegacy, cleanLegacyClass,
-		markVal, markMask, bgCeilKbps, upBgCeilKbps, rootDownKbps, upKbps,
-	)
-}
-
-func applyVectorExpressBatchFallbackWithDir(
-	hncDir string,
-	h dpTierHooks,
-	iface string,
-	hasIFB, enable, cleanupLegacy, cleanLegacyClass bool,
-	markVal, markMask uint32,
-	bgCeilKbps, upBgCeilKbps, rootDownKbps, upKbps int,
-) error {
-	tcLines := buildTier3VectorExpressBatchLinesWithCaps(
-		hncDir, iface, hasIFB, enable, cleanupLegacy, cleanLegacyClass,
-		markVal, markMask, bgCeilKbps, rootDownKbps, upKbps, upBgCeilKbps,
-	)
-	return execTier3AtomicBatch(h, tcLines, nil, nil)
 }
 
 func buildTier3VectorExpressBatchLines(

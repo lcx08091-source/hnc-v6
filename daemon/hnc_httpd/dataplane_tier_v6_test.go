@@ -234,6 +234,11 @@ func TestVectorExpressAndUpdateLeashNativeBatches(t *testing.T) {
 		}
 	})
 
+	installExpressReadbacks(t, dir,
+		expressReadback{1000000, 1000000, 1000000, 1000000, "legacy"},
+		expressReadback{1000000, 1000000, 85000, 1000000, "active"},
+		expressReadback{1000000, 1000000, 85000, 1000000, "active"},
+		expressReadback{1000000, 1000000, 1000000, 1000000, ""})
 	// 1. 激活 Vector Express (1:8010 prio 0 + fq_codel target=2000us interval=40000us quantum=300 + 背景上限 85Mbps)
 	if err := applyVectorExpressOnActor(actor, dir, true, 0x01000000, 85000); err != nil {
 		t.Fatalf("applyVectorExpressOnActor enable failed: %v", err)
@@ -358,7 +363,11 @@ func TestTier3AtomicBatchCapAndTestCompatGuardrail(t *testing.T) {
 	var cmdCount int
 	var gotBins []string
 	var lastStdin string
+	installExpressReadbacks(t, dir,
+		expressReadback{160000, 40000, 160000, 40000, "legacy"},
+		expressReadback{160000, 40000, 85000, 40000, "active"})
 	withMockDPTierHooks(t, func(h *dpTierHooks) {
+		h.openSocket = func() (int, error) { return -1, errors.New("无 netlink") }
 		h.ifaceIndex = func(name string) (int, error) {
 			if name == "wlan2" {
 				return 5, nil
@@ -514,6 +523,11 @@ func TestVectorExpressAsymmetric5GUplinkScalingAndZeroUpGuard(t *testing.T) {
 		return -1
 	}
 
+	installExpressReadbacks(t, dir,
+		expressReadback{300000, 30000, 300000, 30000, ""},
+		expressReadback{300000, 30000, 255000, 25500, "active"},
+		expressReadback{300000, 1000000, 255000, 25500, "active"},
+		expressReadback{300000, 1000000, 255000, 1000000, "active"})
 	if err := tuneGlobalShaperOnActor(actor, dir, 300000, 30000); err != nil {
 		t.Fatalf("tuneGlobalShaperOnActor(300000, 30000) failed: %v", err)
 	}

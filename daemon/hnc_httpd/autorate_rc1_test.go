@@ -317,6 +317,11 @@ func TestDataplaneVerifyResyncUsesRestoreAndReplaysExpress18010(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "run", "vector_express_state.json"),
 		[]byte(`{"active":true,"prio":0,"qdisc":"fq_codel","bg_pool_ceil_pct":85}`), 0o644)
 
+	installExpressReadbacks(t, dir,
+		expressReadback{1000000, 1000000, 1000000, 1000000, ""},
+		expressReadback{1000000, 1000000, 1000000, 1000000, "active"},
+		expressReadback{1000000, 1000000, 1000000, 1000000, "active"},
+		expressReadback{1000000, 1000000, 1000000, 1000000, ""})
 	var replayed18010 bool
 	withMockDPTierHooks(t, func(h *dpTierHooks) {
 		h.openSocket = func() (int, error) { return 77, nil }
@@ -324,6 +329,9 @@ func TestDataplaneVerifyResyncUsesRestoreAndReplaysExpress18010(t *testing.T) {
 		h.ifaceIndex = func(name string) (int, error) {
 			if name == "wlan2" {
 				return 9, nil
+			}
+			if name == "ifb0" {
+				return 10, nil
 			}
 			return 0, errors.New("none")
 		}
@@ -338,7 +346,9 @@ func TestDataplaneVerifyResyncUsesRestoreAndReplaysExpress18010(t *testing.T) {
 		}
 	})
 	t.Cleanup(func() {
-		_ = ApplyVectorExpressNative(dir, false, 0, 0)
+		if err := ApplyVectorExpressNative(dir, false, 0, 0); err != nil {
+			t.Error(err)
+		}
 	})
 
 	srv := &server{hncDir: dir}

@@ -1,0 +1,139 @@
+package main
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestExpress620PreflightBeforeMutation(t *testing.T) {
+	for _, mode := range []string{"foreign", "silent", "hotplug", "tc-foreign", "tc-silent"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := setupNativeTierTestEnv(t, "wlan2")
+			actor := NewDataplaneActor()
+			defer actor.Close()
+			old := inspectV6SpecialClass
+			t.Cleanup(func() { inspectV6SpecialClass = old })
+			writes, reads, idx := 0, 0, 11
+			inspectV6SpecialClass = func(dir, iface string, ifindex, fd int, spec v6SpecialClassSpec) (v6SpecialState, error) {
+				reads++
+				if strings.HasSuffix(mode, "foreign") {
+					return v6SpecialState{}, errors.New("foreign priority filter")
+				}
+				if mode == "hotplug" {
+					idx = 99
+				}
+				s := v6SpecialState{}
+				s.root.RateBps, s.root.CeilBps = DefaultHTBRootRateBps, DefaultHTBRootRateBps
+				s.def.RateBps, s.def.CeilBps = DefaultHTBRootRateBps, DefaultHTBRootRateBps
+				return s, nil
+			}
+			withMockDPTierHooks(t, func(h *dpTierHooks) {
+				h.openSocket = func() (int, error) {
+					if strings.HasPrefix(mode, "tc-") {
+						return -1, errors.New("no netlink")
+					}
+					return 100, nil
+				}
+				h.closeSocket = func(int) {}
+				h.ifaceIndex = func(name string) (int, error) {
+					if name == "wlan2" {
+						return idx, nil
+					}
+					if name == "ifb0" {
+						return 12, nil
+					}
+					return 0, errors.New("no interface")
+				}
+				h.applyBatchOnSock = func(int, [][]byte) (int, error) { writes++; return 1, nil }
+				h.clsactPinnedReady = func(string, string) bool { return true }
+				h.resolveBin = func(name string) string { return name }
+				h.runTier3Cmd = func(string, []string, []byte) error { writes++; return nil }
+			})
+			err := applyVectorExpressOnActor(actor, dir, true, v6ExpressDefaultMark, 85000)
+			if err == nil || actor.Status().ExpressActive {
+				t.Errorf("accepted unverified writes=%d reads=%d err=%v", writes, reads, err)
+			}
+			if (mode == "hotplug" || strings.Contains(mode, "foreign")) && writes != 0 {
+				t.Errorf("foreign or changed interface modified: %d", writes)
+			}
+			if strings.Contains(mode, "silent") && (writes != 1 || reads < 2) {
+				t.Errorf("silent command result must be verified; reads=%d writes=%d", reads, writes)
+			}
+		})
+	}
+}
+func TestExpress620GenerationInvalidatesClassStatus(t *testing.T) {
+	for _, scope := range []string{"wlan2", "*"} {
+		a := NewDataplaneActor()
+		if err := a.Do("seed", func(a *DataplaneActor) error {
+			a.shaperSpec.iface = "wlan2"
+			a.leashSpec.active = true
+			a.leashSpec.rateKbps = 720
+			a.expressSpec.active = true
+			a.reconcileMap = map[string]string{"express:/data/local/hnc:wlan2": "X", "leash:/data/local/hnc:wlan2": "X"}
+			a.invalidateReconcileLocked("", scope)
+			a.publishSnapshotLocked()
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		snap := a.Status()
+		a.Close()
+		if snap.ExpressActive || snap.UpdateLeashKbps != 0 {
+			t.Errorf("%s preserved obsolete applied status %+v", scope, snap)
+		}
+	}
+}
+
+type expressReadback struct {
+	rootDown, rootUp, defaultDown, defaultUp int
+	slot                                     string
+}
+
+// 表中每个对象代表一次按接口读取到的真实树形状。写入被单独截取和解析。
+// 这些测试不使用主机的网卡、进程或 netlink socket。
+func installExpressReadbacks(t *testing.T, dir string, states ...expressReadback) {
+	t.Helper()
+	path := filepath.Join(dir, "data", "rules.json")
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		if err := os.WriteFile(path, []byte(`{"version":1,"devices":{}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orig, oldReady := inspectV6SpecialClass, expressEarlyMarkReady
+	seen := map[string]int{}
+	t.Cleanup(func() { inspectV6SpecialClass = orig; expressEarlyMarkReady = oldReady })
+	expressEarlyMarkReady = func(dpTierHooks, string, string, int, int) bool { return true }
+	inspectV6SpecialClass = func(dir, iface string, idx, fd int, spec v6SpecialClassSpec) (v6SpecialState, error) {
+		if spec.classID != 0x18010 {
+			return orig(dir, iface, idx, fd, spec)
+		}
+		i := seen[iface]
+		seen[iface]++
+		if i >= len(states) {
+			return v6SpecialState{}, errors.New("意外的额外读回")
+		}
+		state := states[i]
+		root, def := state.rootDown, state.defaultDown
+		if iface == "ifb0" {
+			root, def = state.rootUp, state.defaultUp
+		}
+		v := v6SpecialState{}
+		v.root.RateBps, v.root.CeilBps = uint64(root)*125, uint64(root)*125
+		v.def.RateBps, v.def.CeilBps = uint64(def)*125, uint64(def)*125
+		switch state.slot {
+		case "legacy":
+			v.legacy.class.HandleRaw = 0x10010
+			v.legacy.leafHandle, v.legacy.leafKind = spec.legacyLeaf, "fq_codel"
+			v.legacy.ipv4, v.legacy.ipv6 = true, true
+		case "active":
+			v.target.class = HTBClassStat{HandleRaw: 0x18010, RateBps: uint64(min(root, max(20000, root/4))) * 125, CeilBps: uint64(root) * 125}
+			v.target.leafHandle, v.target.leafKind = spec.leafHandle, "fq_codel"
+			v.target.ipv4, v.target.ipv6 = true, true
+		}
+		return v, nil
+	}
+}
