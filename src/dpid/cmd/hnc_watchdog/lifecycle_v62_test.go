@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -144,6 +145,45 @@ func TestWatchdogReapsShortLivedDaemon(t *testing.T) {
 	}
 }
 
+// 固定本次启动的 /proc 目录。数字 PID 复用后，原目录不会指向新进程。
+// 发信号前先确认父子关系和进程组，防止脚本提前退出导致取消测试空过。
+func watchHelperExit(t *testing.T, pid, parent, group int) func() bool {
+	t.Helper()
+	proc, err := os.OpenRoot(filepath.Join(wdProcRoot, strconv.Itoa(pid)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { proc.Close() })
+	read := func() (state string, ppid, pgid int) {
+		t.Helper()
+		b, err := proc.ReadFile("stat")
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+			return "", 0, 0
+		}
+		if err != nil {
+			t.Fatalf("helper %d stat: %v", pid, err)
+		}
+		// comm 中也可能有空格和右括号。
+		s := string(b)
+		end := strings.LastIndexByte(s, ')')
+		if end < 0 {
+			t.Fatalf("helper %d malformed stat: %q", pid, s)
+		}
+		if _, err := fmt.Sscan(s[end+1:], &state, &ppid, &pgid); err != nil {
+			t.Fatalf("helper %d malformed stat: %v", pid, err)
+		}
+		return
+	}
+	exited := func(state string) bool { return state == "" || state == "Z" || state == "X" }
+	if state, ppid, pgid := read(); exited(state) || ppid != parent || pgid != group {
+		t.Fatalf("helper %d state=%q ppid=%d want %d pgid=%d want %d", pid, state, ppid, parent, pgid, group)
+	}
+	return func() bool {
+		state, _, _ := read()
+		return exited(state)
+	}
+}
+
 // 在独立的测试进程中发送真实信号。
 // 测试不访问生产路径、不写 cgroup，也不探测设备或网络。
 func TestWatchdogProcessLeaseAndSignal(t *testing.T) {
@@ -223,17 +263,28 @@ func TestWatchdogProcessLeaseAndSignal(t *testing.T) {
 	if acquireLock() {
 		t.Fatal("accepted simultaneous startup against live lease")
 	}
+	shellExited := watchHelperExit(t, shell, child.Process.Pid, shell)
+	grandchildExited := watchHelperExit(t, grandchild, shell, shell)
 	if err := child.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
 	if err := child.Wait(); err != nil {
 		t.Fatal(err)
 	}
-	if processAlive(shell) || processAlive(grandchild) {
-		t.Fatal("transient helper survived watchdog stop")
+	if !shellExited() {
+		t.Fatalf("direct helper %d survived watchdog stop", shell)
 	}
 	if !acquireLock() {
 		t.Fatal("runtime lock not released")
+	}
+	// cmd.Wait 只回收直接子进程。组内 sleep 收到 SIGKILL 后仍需内核调度
+	// 才会退出。沿用 safeexec 的 500ms 上限，远短于脚本中 sleep 的 10s。
+	deadline = time.Now().Add(500 * time.Millisecond)
+	for !grandchildExited() {
+		if !time.Now().Before(deadline) {
+			t.Fatalf("transient helper %d survived watchdog stop (group %d)", grandchild, shell)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
