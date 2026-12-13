@@ -525,7 +525,7 @@
   }
   var PU_CFG = { billing_day: 1, warn_percent: 80, plan_sim1_gb: 30, plan_sim2_gb: 100, anchor_sim1_gb: 0, anchor_sim2_gb: 0, use_netstats: 'auto' };
   var SELF_ON = { toggle: true, auto_expand: true, auto_promote: false };
-  var DNS = { enabled: false, block_mode: 'nxdomain', log_queries: false };
+  var DNS = { enabled: false, block_mode: 'nxdomain', log_queries: false, log_redact: true };
   var FG_ENGINE = 'hmm';
   var SIM = { enabled: false, devices: [] };
   var REC_STATE = { recording: false, minutes: 10, started_at: 0 };
@@ -1318,7 +1318,7 @@
     '/api/templates': function () { return TPL; },
     '/api/app_limits': function () { return { ok: true, items: APP_LIMITS, include_shared_ips: APP_LIMIT_SHARED }; },
     '/api/alerts': function () { return { ok: true, alerts: ALERTS.slice().sort(function (a, b) { return b.ts - a.ts; }), unread: ALERTS.filter(function (a) { return !a.seen; }).length, total: ALERTS.length }; },
-    '/api/alert_config': function () { return ALERT_CFG; },
+    '/api/alert_config': function () { return clone(ALERT_CFG); },
     '/api/offload_status': function () { return { active: false, detail: CFG.offload_guard.offload_state, offload_guard: CFG.offload_guard }; },
     '/api/online_hours': function (q) {
       var n = +q.days === 30 ? 30 : 7, om = {}, hrs = {};
@@ -1429,8 +1429,9 @@
     '/api/logs': function () { return { ok: true, content: logText() }; },
     '/api/tokens': function () { return { tokens: TOKENS }; },
     '/api/dns': function () {
-      var o = clone(DNS);
-      if (DNS.enabled) Object.assign(o, { ok: true, active: true, healthy: true, state: 'active', iface: IFACE, port: 15353, upstream: GW + ':53', upstream_kind: 'tether', v6: { status: 'active', reason: '' }, ip_names: 128, stats: { queries: 18420, cached: 11230, blocked: 96, servfail: 2, p50_ms: 9, p95_ms: 41, cache_entries: 312 }, failopen: { count: 0 },
+      var o = Object.assign(clone(DNS), { ok: true, active: false, healthy: false, cleanup_pending: false,
+        state: DNS.enabled ? 'waiting_hotspot' : 'off', rules_verified: !DNS.enabled });
+      if (DNS.enabled && MOCK_HS_ACTIVE) Object.assign(o, { rules_verified: true, active: true, healthy: true, state: 'active', iface: IFACE, port: 15353, upstream: GW + ':53', upstream_kind: 'tether', v6: { status: 'active', reason: '' }, ip_names: 128, stats: { queries: 18420, cached: 11230, blocked: 96, servfail: 2, p50_ms: 9, p95_ms: 41, cache_entries: 312 }, failopen: { count: 0 },
         top_domains_today: [{ name: 'v26-dy.douyinvod.com', count: 1820 }, { name: 'data.video.iqiyi.com', count: 1240 }, { name: 'szextshort.weixin.qq.com', count: 960 }] });
       return o;
     },
@@ -1639,11 +1640,16 @@
     alerts_clear: function (p) { return ACT.alert_clear(p); },
     alert_mark_known: function () { return ''; },
     alert_config_set: function (p) {
-      var s = p.section;
-      if (s === 'master') ALERT_CFG.enabled = bool(p.enabled);
-      else if (s === 'unknown_device') ALERT_CFG.unknown_device = { enabled: bool(p.enabled), quiet_hour_start: +p.quiet_start || 0, quiet_hour_end: +p.quiet_end || 0, min_interval_sec: +p.min_interval_sec || 1800 };
-      else if (s === 'monthly_quota') ALERT_CFG.monthly_quota = { enabled: bool(p.enabled), limit_bytes: round((+p.limit_gb || 10) * GB), warn_at_pct: +p.warn_pct || 80 };
-      else if (s === 'anomaly_traffic') ALERT_CFG.anomaly_traffic = { enabled: bool(p.enabled), ratio_threshold: +p.ratio || 3, min_bytes: round((+p.min_mb || 50) * MB) };
+      var s = p.section, enabled = bool(p.enabled);
+      if (s === 'master') { ALERT_CFG.enabled = enabled; return ''; }
+      if (['unknown_device', 'monthly_quota', 'anomaly_traffic'].indexOf(s) < 0) throw err('告警类型无效');
+      // 仅切换开关时保持秒数和字节数，与真实读回契约一致。
+      if (Object.keys(p).length === 2) {
+        if (s === 'monthly_quota' && enabled && !ALERT_CFG[s].limit_bytes) throw err('请先设定额度');
+        ALERT_CFG[s].enabled = enabled;
+      } else if (s === 'unknown_device') ALERT_CFG[s] = { enabled: enabled, quiet_hour_start: p.quiet_start == null ? 23 : +p.quiet_start, quiet_hour_end: p.quiet_end == null ? 7 : +p.quiet_end, min_interval_sec: p.min_interval_sec == null ? 1800 : +p.min_interval_sec };
+      else if (s === 'monthly_quota') ALERT_CFG[s] = { enabled: enabled, limit_bytes: Math.floor(+p.limit_gb * GB), warn_at_pct: p.warn_pct == null ? 80 : +p.warn_pct };
+      else ALERT_CFG[s] = { enabled: enabled, ratio_threshold: +p.ratio, min_bytes: (p.min_mb == null ? 52 : +p.min_mb) * MB };
       return '';
     },
     app_limit_set: function (p) {
@@ -2016,6 +2022,10 @@
     var name = body && body.action, p = (body && body.params) || {}, fn = name ? ACT[name] : null;
     if (!fn) throw err('unknown action', 400, { detail: String(name || '') });
     var det = fn(p);
+    if (name === 'dns_takeover_set') {
+      var pending = DNS.enabled && !MOCK_HS_ACTIVE;
+      return { ok: true, status: pending ? 'pending_sync' : 'verified', steps: { config: 'verified', runtime: pending ? 'pending' : 'verified' } };
+    }
     return det ? { ok: true, detail: det } : { ok: true };
   }
   var POST = {

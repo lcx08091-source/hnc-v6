@@ -1869,7 +1869,7 @@ document.addEventListener('click', function (e) {
       }).then(function () { if (S.page === 'apps') renderApps(false); if (S.page === 'stats' && S.aseg === 'dpi') paintDpi(); }).catch(function (e2) { toast(errText(e2), 'err'); if (S.page === 'apps') renderApps(false); if (S.page === 'stats' && S.aseg === 'dpi') paintDpi(); });
     }
     else if (k === 'fgdays') { var fgd = devBy(S.fgMac); if (fgd) loadFgTl(fgd, +v); }
-    else if (k === 'dns-bm') { busyWhile(sg, api.action('dns_takeover_set', { block_mode: v })).then(function () { toast('拦截方式：' + q.textContent); return loadDNS(); }).catch(function (e) { toast(errText(e), 'err'); loadDNS(); }); }
+    else if (k === 'dns-bm') { saveDNS(sg, { block_mode: v }, 'DNS 拦截方式'); }
     else if (k === 'eval-days') { S.evalDays = +v; loadEval(S.evalDays); }
     else if (k === 'fg-engine') { busyWhile(sg, api.action('dpi_fg_engine', { engine: v })).then(function () { toast('前台应用判断已切换为「' + (v === 'classic' ? '灵敏实时' : '智能防抖') + '」· 时间线从此刻起生效'); return loadFgEngine(); }).catch(function (e) { toast(errText(e), 'err'); loadFgEngine(); }); }
     else if (k === 'set-lv') {
@@ -2202,8 +2202,8 @@ document.addEventListener('click', function (e) {
     case 'alert-retry': retrySettingsRead(a, true); break;
     case 'ud-save':
       var udSw = $('[data-set="ud"]'), udOn = udSw ? udSw.getAttribute('aria-checked') === 'true' : !(S.alertCfg && S.alertCfg.unknown_device && S.alertCfg.unknown_device.enabled === false);
-      saveSetting(a, 'alert_config_set', udParams(udOn), '新设备提醒'); break;
-    case 'aq-save': saveSetting(a, 'alert_config_set', { section: 'monthly_quota', enabled: 'true', limit_gb: String(num($('#aq-gb').value, 10)), warn_pct: String(clamp(Math.round(num($('#aq-pct').value, 80)), 1, 99)) }, '月度配额'); break;
+      saveAlertSetting(a, 'ud', udOn); break;
+    case 'aq-save': saveAlertSetting(a, 'aq', true); break;
     case 'ar-save': applyBandwidth(a, true, true); break;
     case 'pu-sim-edit':
       var targetSlot = Math.round(num(a.getAttribute('data-slot'), 0));
@@ -2221,7 +2221,7 @@ document.addEventListener('click', function (e) {
         auto_inherit_score: String(clamp(Math.round(num($('#rmac-score').value, 85)), 65, 100)),
         ephemeral_gc_minutes: String(clamp(Math.round(num($('#rmac-gc').value, 30)), 5, 1440))
       })).then(function () { toast('随机 MAC 无感继承策略已保存'); return Promise.all([loadConfig(), loadDevices().catch(function () {})]); }).then(function () { renderSettings(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
-    case 'aa-save': saveSetting(a, 'alert_config_set', { section: 'anomaly_traffic', enabled: 'true', ratio: String(num($('#aa-ratio').value, 3)), min_mb: String(Math.round(num($('#aa-mb').value, 50))) }, '异常检测'); break;
+    case 'aa-save': saveAlertSetting(a, 'aa', true); break;
     case 'gs-apply': gsApply(a); break;
     case 'sched-save':
       var sT = $('[data-local="sched-time"]').getAttribute('aria-checked') === 'true', sC = $('[data-local="sched-charge"]').getAttribute('aria-checked') === 'true';
@@ -2312,6 +2312,7 @@ document.addEventListener('click', function (e) {
     case 'module-update': showModuleUpdate(); break;
     case 'changelog': showChangelog(); break;
     case 'pwr-refresh': loadPower(true).then(function () { toast('已刷新守护进程功耗采样'); }); break;
+    case 'dns-read': busyWhile(a, loadDNS()); break;
     case 'dns-log-open':
       api.get('/api/dns/log', { limit: 60 }).then(function (r) {
         var es = Array.isArray(r.entries) ? r.entries : [];

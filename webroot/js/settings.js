@@ -584,14 +584,14 @@ function renderSettings(anim1) {
   groups.push(['告警', sItem(['red', 'bolt'], '告警总开关', '关掉后所有提醒都不再产生（已有记录保留）', toggle(ac.enabled !== false, 'data-set="amaster" aria-label="告警总开关"')) +
     sFold('ud', ['blue', 'wifi'], '新设备接入提醒', '陌生设备连上热点时提醒；认识的设备可在告警里点「认识它」',
       '<div class="grid2"><label class="field">免打扰开始' + inp('ud-qs', ud.quiet_hour_start != null ? ud.quiet_hour_start : 23, '点', 'type="number" min="0" max="23"') + '</label><label class="field">免打扰结束' + inp('ud-qe', ud.quiet_hour_end != null ? ud.quiet_hour_end : 7, '点', 'type="number" min="0" max="23"') + '</label></div>' +
-      '<label class="field">同一台设备最短提醒间隔' + inp('ud-iv', Math.round(num(ud.min_interval_sec, 1800) / 60), '分钟', 'type="number" min="1" max="1440"') + '</label>' +
+      '<label class="field">同一台设备最短提醒间隔' + inp('ud-iv', num(ud.min_interval_sec, 1800) / 60, '分钟', 'type="number" min="0" step="any"') + '</label>' +
       '<div class="note">免打扰时段内只记录、不弹通知；开始 = 结束 表示不设免打扰。</div><button class="btn pri press" data-act="ud-save">保存</button>',
       toggle(ud.enabled !== false, 'data-set="ud" aria-label="新设备接入提醒"')) +
     sFold('aq', ['orange', 'gauge'], '月度流量配额', '按计费日起算，与设备卡「本月」同一口径；单独设置了配额的设备按自己的配额提醒',
-      '<div class="grid2"><label class="field">配额' + inp('aq-gb', mq.limit_bytes ? trim0((mq.limit_bytes / 1073741824).toFixed(1)) : 10, 'GB/台/月', 'type="number" min="0.1" step="0.1"') + '</label><label class="field">预警' + inp('aq-pct', Math.min(99, mq.warn_at_pct || 80), '%', 'type="number" min="1" max="99"') + '</label></div><button class="btn pri press" data-act="aq-save">保存</button>',
+      '<div class="grid2"><label class="field">配额' + inp('aq-gb', alertQuotaGB(mq.limit_bytes), 'GB/台/月', 'type="number" min="0.01" max="10240" step="any"') + '</label><label class="field">预警' + inp('aq-pct', mq.warn_at_pct || 80, '%', 'type="number" min="1" max="99"') + '</label></div><button class="btn pri press" data-act="aq-save">保存并启用</button>',
       toggle(mq.enabled, 'data-set="aq" aria-label="月度流量配额"')) +
     sFold('aa', ['red', 'heart'], '异常流量检测', '当前小时超过 7 日同时段均值 × 阈值时提醒',
-      '<div class="grid2"><label class="field">倍数阈值' + inp('aa-ratio', an.ratio_threshold || 3, '倍', 'type="number" min="1.1" step="0.1"') + '</label><label class="field">最低量' + inp('aa-mb', an.min_bytes ? Math.round(an.min_bytes / 1048576) : 50, 'MB') + '</label></div><button class="btn pri press" data-act="aa-save">保存</button>',
+      '<div class="grid2"><label class="field">倍数阈值' + inp('aa-ratio', an.ratio_threshold || 3, '倍', 'type="number" min="0" max="1000" step="any"') + '</label><label class="field">最低量' + inp('aa-mb', num(an.min_bytes, 52 * 1048576) / 1048576, 'MB') + '</label></div><button class="btn pri press" data-act="aa-save">保存并启用</button>',
       toggle(an.enabled, 'data-set="aa" aria-label="异常流量检测"'))]);
   groups.push(['全局带宽整形', autorateFoldHtml(c) + sFold('gs', ['purple', 'layers'], '固定总带宽整形（静态上限）', '点「应用」更新静态上限并停用 5G 自适应',
     '<div class="grid2"><label class="field">下行上限' + inp('gs-down', rateToMbps(c.global_shaper_down), 'Mbps', 'type="number" min="0" max="10485.76" step="0.001"') + '</label><label class="field">上行上限' + inp('gs-up', rateToMbps(c.global_shaper_up), 'Mbps', 'type="number" min="0" max="10485.76" step="0.001"') + '</label></div>' +
@@ -876,20 +876,71 @@ function paintPower() {
   if (p.sampled_at) note += ' 最近采样 ' + ago(p.sampled_at) + '。';
   el.innerHTML = '<div class="note">' + esc(note) + '</div>' + rows + tips + refresh;
 }
-function dnsSumTxt() {
-  var r = S.dns; if (!r) return '默认关闭 · 由本机代答热点设备的域名解析，应用识别更早、网站封锁更彻底';
-  if (!r.enabled) return '未开启 · 由本机代答热点设备的域名解析，应用识别更早、网站封锁更彻底';
-  if (r.active && r.healthy) return '运行中 · 今天已解析 ' + num((r.stats || {}).queries) + ' 次';
-  if (r.state === 'waiting_hotspot' || (r.state !== 'failopen' && !r.active && S.hotspot.active === false)) return '已开启 · 热点未开启（开启热点后自动接管）';
-  if (r.state === 'yield_tproxy' || r.yield_tproxy) return '已开启 · 检测到透明代理（TPROXY），已自动让位协同';
-  return '已开启 · 暂未生效（已自动放行直连）';
+// 设置值、转发器健康和链条读回是三条证据，关闭配置也可能仍有待撤销的规则。
+function dnsObservation(r) {
+  if (!r || r.ok === false || typeof r.enabled !== 'boolean') return { text: 'DNS 配置未确认', unknown: true };
+  var configured = r.enabled ? '已配置开启' : '已配置关闭';
+  var detail = r.last_error || (r.failopen && r.failopen.reason) || '';
+  var suffix = detail ? ' · ' + (DNS_ST[detail] || detail) : '';
+  if (r.cleanup_pending === true) return { text: configured + ' · 旧规则撤销待核验' + suffix };
+  if (r.state === 'error' || r.state === 'failopen') return { text: configured + ' · 运行异常' + suffix };
+  if (!r.enabled) {
+    if (r.state === 'off' && r.active === false && r.rules_verified === true && r.cleanup_pending === false) {
+      return { text: '已关闭 · 撤销已核验', verified: true };
+    }
+    return { text: configured + ' · 规则待核验' + suffix };
+  }
+  if (r.state === 'yield_tproxy' || r.yield_tproxy) return { text: configured + ' · 已给透明代理让位', pending: true };
+  if (r.state === 'waiting_hotspot') return { text: configured + ' · 等待热点开启', pending: true };
+  if (r.state === 'active' && r.active === true && r.healthy === true && r.rules_verified === true) {
+    return { text: '运行中 · 转发规则已核验', verified: true, active: true };
+  }
+  return { text: configured + ' · 规则待核验' + suffix };
+}
+function dnsSumTxt() { return dnsObservation(S.dns).text; }
+function dnsToggleHtml() {
+  return dnsObservation(S.dns).unknown ? val('待核验', 'warn') :
+    toggle(S.dns.enabled === true, 'data-set="dnst" aria-label="DNS 解析接管"');
 }
 function dnsTakeoverFold() {
   return sFold('dnst', ['blue', 'shield'], 'DNS 解析接管', '<span id="dns-sum">' + esc(dnsSumTxt()) + '</span>', '<div id="dns-body"><div class="note">展开后加载</div></div>',
-    toggle(!!(S.dns && S.dns.enabled), 'data-set="dnst" aria-label="DNS 解析接管"' + (S.dns ? '' : ' disabled')));
+    '<span id="dns-toggle">' + dnsToggleHtml() + '</span>');
 }
 function loadDNS() {
-  return api.get('/api/dns', null, { timeout: 8000 }).then(function (r) { S.dns = r; }).catch(function (e) { S.dns = { ok: false, err: errText(e) }; }).then(paintDNS);
+  var accept = statusReader();
+  return api.get('/api/dns', null, { timeout: 8000 }).then(function (r) {
+    if (!r || typeof r.enabled !== 'boolean') throw Error('DNS 设置回包不完整');
+    return r;
+  }).catch(function (e) { return { ok: false, err: errText(e) }; }).then(function (r) {
+    if (!accept('dnsReadSeq')) return null;
+    S.dns = r;
+    paintDNS();
+    return r;
+  });
+}
+function saveDNS(el, params, label) {
+  var result, failure;
+  var task = api.action('dns_takeover_set', params).then(function (r) { result = r; }, function (e) {
+    failure = e; result = e.body || {};
+  }).then(function () { return api._q; }).then(loadDNS);
+  return busyWhile(el, task).then(function (r) {
+    paintDNS();
+    var state = dnsObservation(r);
+    var saved = result.ok === true || (result.steps && result.steps.config === 'verified');
+    var matches = !state.unknown && Object.keys(params).every(function (key) { return String(r[key]) === String(params[key]); });
+    if (!saved) {
+      toast(label + '提交未确认 · ' + errText(failure), 'err');
+    } else if (!matches) {
+      toast(label + '配置已保存 · ' + (state.unknown ? '回读失败，请重新读取' : '回读不一致，请核对设置'), 'warn');
+    } else if (failure || result.status === 'partial') {
+      var reason = state.verified ? (failure ? errText(failure) : '操作未完整执行') : state.text;
+      toast(label + '配置已保存 · 运行未确认 · ' + reason, 'warn');
+    } else if (result.status === 'pending_sync' || state.pending) {
+      toast(label + '配置已保存 · 待同步' + (state.pending ? ' · ' + state.text : ''), 'warn');
+    } else {
+      toast(label + '配置已保存 · ' + state.text, state.verified ? 'ok' : 'warn');
+    }
+  });
 }
 var DNS_ST = {
   selftest: '自检没通过',
@@ -905,36 +956,35 @@ function paintDNS() {
   var el = $('#dns-body'), r = S.dns; if (!el || !r) return;
   el.setAttribute('data-keep', '');
   var sm = $('#dns-sum'); if (sm) sm.textContent = dnsSumTxt();
-  var tg = $('[data-set="dnst"]'); if (tg) { tg.removeAttribute('disabled'); if (!tg.closest('.pending')) tg.setAttribute('aria-checked', String(!!r.enabled)); }
-  if (r.err) { el.innerHTML = '<div class="note err">' + esc(r.err) + '（后端可能还不支持 DNS 解析接管）</div>'; return; }
-  var st = r.stats || {}, fo = r.failopen || {}, h = '';
-  if (r.enabled) {
-    var isFailopen = r.state === 'failopen';
-    var isWaiting = r.state === 'waiting_hotspot' || (!isFailopen && !r.active && S.hotspot.active === false);
-    var isYield = r.state === 'yield_tproxy' || !!r.yield_tproxy;
-    var stColor = (r.active && r.healthy) || isYield ? 'var(--badge-ok)' : (isWaiting ? 'var(--text-2)' : (isFailopen || r.last_error ? 'var(--orange)' : 'var(--text-2)'));
-    var stText = (r.active && r.healthy)
-      ? '运行中'
-      : isWaiting
-        ? DNS_ST.waiting_hotspot
-        : isYield
-          ? DNS_ST.yield_tproxy + (r.yield_reason ? '（' + esc(r.yield_reason) + '）' : '')
-          : isFailopen
-            ? '未生效 · ' + esc(DNS_ST[fo.reason] || fo.reason || r.last_error || '已自动放行直连')
-            : '未生效 · ' + esc(DNS_ST[r.state] || r.last_error || r.state || '检测中');
-    h += '<dl class="kv"><dt>状态</dt><dd style="color:' + stColor + '">' + stText + '</dd>' +
-      '<dt>上游</dt><dd class="mono">' + esc(r.upstream || '自动') + (r.upstream_kind ? ' · ' + esc(r.upstream_kind) : '') + '</dd>' +
-      '<dt>今天</dt><dd>' + num(st.queries) + ' 次 · 缓存 ' + num(st.cached) + ' · 拦截 ' + num(st.blocked) + '</dd>' +
-      '<dt>耗时</dt><dd class="num">平均约 ' + num(st.p50_ms) + 'ms · 慢查询 ' + num(st.p95_ms) + 'ms</dd>' +
-      (num(fo.count) ? '<dt>自动放行</dt><dd>' + num(fo.count) + ' 次' + (fo.last_ts ? ' · 最近 ' + ago(fo.last_ts) : '') + '</dd>' : '') + '</dl>';
-    var td = Array.isArray(r.top_domains_today) ? r.top_domains_today.slice(0, 5) : [];
-    if (td.length) h += '<div class="note">今天查询最多：' + td.map(function (x) { return esc(x.name) + ' ×' + num(x.count); }).join('、') + '</div>';
+  var slot = $('#dns-toggle'), tg = $('[data-set="dnst"]');
+  if (slot && !(tg && tg.classList.contains('pending'))) slot.innerHTML = dnsToggleHtml();
+  var state = dnsObservation(r);
+  var retry = '<button class="btn sec wide press" data-act="dns-read">重新读取 DNS 状态</button>';
+  if (state.unknown) { el.innerHTML = '<div class="note err">' + esc(r.err || state.text) + '</div>' + retry; return; }
+  var st = r.stats || {}, fo = r.failopen || {};
+  var stColor = state.verified ? 'var(--badge-ok)' : state.pending ? 'var(--text-2)' : 'var(--badge-warn)';
+  var h = '<dl class="kv"><dt>状态</dt><dd style="color:' + stColor + '">' + esc(state.text) +
+    (state.pending && r.yield_reason ? ' · ' + esc(r.yield_reason) : '') + '</dd>';
+  if (state.active) {
+    h += '<dt>上游</dt><dd class="mono">' + esc(r.upstream || '未上报') + (r.upstream_kind ? ' · ' + esc(r.upstream_kind) : '') + '</dd>';
+    if (typeof st.queries === 'number') {
+      h += '<dt>本次运行</dt><dd>' + num(st.queries) + ' 次查询' +
+        (typeof st.cached === 'number' ? ' · 缓存 ' + num(st.cached) : '') +
+        (typeof st.blocked === 'number' ? ' · 拦截 ' + num(st.blocked) : '') + '</dd>';
+      if (st.queries > 0 && typeof st.p50_ms === 'number' && typeof st.p95_ms === 'number') {
+        h += '<dt>耗时</dt><dd class="num">P50 ' + num(st.p50_ms) + ' ms · P95 ' + num(st.p95_ms) + ' ms</dd>';
+      }
+    }
   }
+  if (num(fo.count)) h += '<dt>异常回退</dt><dd>' + num(fo.count) + ' 次' + (fo.last_ts ? ' · 最近 ' + ago(fo.last_ts) : '') + '</dd>';
+  h += '</dl>' + retry;
+  var td = Array.isArray(r.top_domains_today) ? r.top_domains_today.slice(0, 5) : [];
+  if (td.length) h += '<div class="note">今天查询最多：' + td.map(function (x) { return esc(x.name) + ' ×' + num(x.count); }).join('、') + '</div>';
   h += '<div class="note" style="margin:8px 0 -2px">封锁域名的返回方式</div>' + seg('dns-bm', [['nxdomain', '提示域名不存在（推荐）'], ['zero', '返回空地址 0.0.0.0']], r.block_mode || 'nxdomain', 'small') +
     '<div class="note" style="margin-top:4px">默认选「提示域名不存在」可让应用立即停止转圈重试；个别老软件若反复报错可改选「返回空地址 0.0.0.0」。</div>' +
     '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t">记录查询日志</div><div class="s">记下每台设备查了哪些域名（只存本机，约 2000 条滚动）</div></span>' + toggle(!!r.log_queries, 'data-set="dnslog" aria-label="记录查询日志"') + '</div>' +
     (r.log_queries ? '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t">日志隐私脱敏</div><div class="s">开启后只记主域名、不记录完整子域与解析应答 IP</div></span>' + toggle(!!r.log_redact, 'data-set="dnsredact" aria-label="日志隐私脱敏"') + '</div><button class="btn sec wide press" style="margin:6px 0" data-act="dns-log-open">查看最近 DNS 查询明细</button>' : '') +
-    '<div class="note">作用：设备刚查域名时系统就能提前认出应用，按域名封锁也能在第一步直接拦住。<br>安全兜底：万一本机解析服务异常，约 10 秒内会自动放行设备直连（不会断网）；设备若自己开启了私人 DNS 或内置加密 DNS 则不会被接管。只作用于接入热点的设备，不影响本机上网。</div>';
+    '<div class="note">作用：设备刚查域名时系统就能提前认出应用，按域名封锁也能在第一步直接拦住。<br>接管仅面向热点设备的普通 DNS 请求，私人 DNS 或应用内加密 DNS 可能不可见。服务异常时系统会尝试撤销接管，若仍显示待核验，请检查运行日志。</div>';
   el.innerHTML = h; placeSegs(el);
 }
 /* ── 识别纠正记录 + 指纹学习 ── */
@@ -1287,10 +1337,60 @@ function fxDemo(k) {
   else if (k === 'list') { var w = $('#p-settings .wrap'); stagger(w, 14); }
   else if (k === 'num') { var el = $('#fx-num'); if (el) tween(el, Math.round(Math.random() * 90000) / 100, 2); }
 }
-function udParams(on) {
-  var qs = Math.round(num($('#ud-qs') && $('#ud-qs').value, 23)), qe = Math.round(num($('#ud-qe') && $('#ud-qe').value, 7)), iv = Math.round(num($('#ud-iv') && $('#ud-iv').value, 30));
-  qs = Math.min(23, Math.max(0, qs)); qe = Math.min(23, Math.max(0, qe)); iv = Math.min(1440, Math.max(1, iv));
-  return { section: 'unknown_device', enabled: String(on), quiet_start: String(qs), quiet_end: String(qe), min_interval_sec: String(iv * 60) };
+// 后端以 int64(GB * 2^30) 落盘。选取能还原同一字节数的最短小数，保留旧配置的精度。
+function alertQuotaGB(bytes) {
+  if (!bytes) return '10';
+  var unit = 1073741824, exact = bytes / unit;
+  for (var scale = 1; scale <= 1e9; scale *= 10) {
+    var candidate = Math.ceil(exact * scale) / scale;
+    if (Math.floor(candidate * unit) === bytes) return String(candidate);
+  }
+  return String(exact);
+}
+function alertParams(kind, on, toggleOnly) {
+  var p = { section: { aq: 'monthly_quota', aa: 'anomaly_traffic', ud: 'unknown_device' }[kind], enabled: String(on) };
+  var current = S.alertCfg && S.alertCfg[p.section];
+  if (S.alertCfgError || !current) throw Error('请先重新读取告警设置');
+  // 开关不提交阈值或未保存的草稿。仅初次启用且未设置配额时须一起提供限额。
+  if (toggleOnly && !(on && kind === 'aq' && !current.limit_bytes)) return p;
+  var number = function (id) {
+    var el = $('#' + id);
+    return el && el.value.trim() ? fieldNumber(el) : NaN;
+  };
+  var integer = function (n, min, max) { return n >= min && n <= max && Math.floor(n) === n; };
+  if (kind === 'aq') {
+    var limit = number('aq-gb'), warn = number('aq-pct');
+    if (!(limit >= 0.01 && limit <= 10240)) throw Error('月度配额应为 0.01 到 10240 GB');
+    if (!integer(warn, 1, 99)) throw Error('预警百分比应为 1 到 99 的整数');
+    p.limit_gb = String(limit); p.warn_pct = String(warn);
+  } else if (kind === 'aa') {
+    var ratio = number('aa-ratio'), mb = number('aa-mb');
+    if (!(ratio > 0 && ratio <= 1000)) throw Error('异常流量倍数应大于 0，且不超过 1000');
+    if (!integer(mb, 0, 8796093022207)) throw Error('最低流量应为非负整数 MB，且不超过 8796093022207');
+    p.ratio = String(ratio); p.min_mb = String(mb);
+  } else {
+    var start = number('ud-qs'), end = number('ud-qe'), sec = number('ud-iv') * 60;
+    if (!integer(start, 0, 23) || !integer(end, 0, 23)) throw Error('免打扰时间应为 0 到 23 的整点');
+    if (!integer(Math.round(sec), 1, 9007199254740991) || Math.abs(sec - Math.round(sec)) > 1e-7) throw Error('提醒间隔应为整秒，且至少 1 秒');
+    p.quiet_start = String(start); p.quiet_end = String(end); p.min_interval_sec = String(Math.round(sec));
+  }
+  return p;
+}
+function alertValuesConfirmed(c, p) {
+  var v = c[p.section];
+  if (p.limit_gb != null) return v.limit_bytes === Math.floor(Number(p.limit_gb) * 1073741824) && v.warn_at_pct === Number(p.warn_pct);
+  if (p.ratio != null) return v.ratio_threshold === Number(p.ratio) && v.min_bytes === Number(p.min_mb) * 1048576;
+  if (p.quiet_start != null) return v.quiet_hour_start === Number(p.quiet_start) && v.quiet_hour_end === Number(p.quiet_end) && v.min_interval_sec === Number(p.min_interval_sec);
+  return true;
+}
+function saveAlertSetting(el, kind, on) {
+  var p, toggleOnly = el.hasAttribute('aria-checked');
+  try { p = alertParams(kind, on, toggleOnly); } catch (e) {
+    if (toggleOnly) el.setAttribute('aria-checked', String(!on));
+    toast(errText(e), 'err');
+    return;
+  }
+  return saveSetting(el, 'alert_config_set', p, { aq: '月度配额', aa: '异常检测', ud: '新设备提醒' }[kind]);
 }
 function retrySettingsRead(el, alerts) {
   var read = alerts ? loadAlertConfig : loadConfig;
@@ -1304,7 +1404,7 @@ function retrySettingsRead(el, alerts) {
 function saveSetting(el, action, params, label) {
   var alerts = action === 'alert_config_set', load = alerts ? loadAlertConfig : loadConfig;
   var wanted = (action === 'hotspot_save' ? params.autostart : params.enabled) === 'true';
-  var error, result, observed, readError;
+  var error, result, observed, readError, sameValues = true;
   var read = function () { return Promise.resolve(api._q).then(function () { return load(); }); };
   var task = api.action(action, params).then(function (r) { result = r; }, function (e) { error = e; }).then(read)
     .then(function (c) {
@@ -1312,8 +1412,10 @@ function saveSetting(el, action, params, label) {
       return c === null ? read() : c;
     }).then(function (c) {
       if (!c) { readError = '有其他设置正在变更'; return; }
-      if (alerts) observed = params.section === 'master' ? c.enabled : c[params.section] && c[params.section].enabled;
-      else if (action === 'client_isolation_set') observed = c.rmac_policy ? c.rmac_policy.client_isolation : c.client_isolation_enabled;
+      if (alerts) {
+        observed = params.section === 'master' ? c.enabled : c[params.section].enabled;
+        sameValues = alertValuesConfirmed(c, params);
+      } else if (action === 'client_isolation_set') observed = c.rmac_policy ? c.rmac_policy.client_isolation : c.client_isolation_enabled;
       else observed = c[{
         hotspot_save: 'hotspot_autostart', remote_enabled_set: 'remote_enabled',
         discover_cert_probe_set: 'discover_cert_probe', quic_block_set: 'quic_block'
@@ -1329,7 +1431,7 @@ function saveSetting(el, action, params, label) {
       toast(label + (error ? '提交未确认' : '配置已保存') + ' · 当前状态未确认，请重新读取', 'warn');
     } else if (error) {
       toast(label + '提交异常，已重新读取配置 · ' + errText(error), 'err');
-    } else if (observed !== wanted) {
+    } else if (observed !== wanted || !sameValues) {
       toast(label + '回读与请求不一致，请核对当前设置', 'warn');
     } else {
       var pending = result.status === 'pending_sync' || result.status === 'partial' || /pending/.test(result.detail || '');
@@ -1348,9 +1450,9 @@ function setToggleCfg(kind, el) {
     case 'hs-auto': saveSetting(el, 'hotspot_save', { autostart: String(on) }, '热点自启');
       var w = el.closest('[data-foldkey]'); if (on && w && !w.classList.contains('open')) foldToggle(w, 'hs'); return;
     case 'amaster': return saveSetting(el, 'alert_config_set', { section: 'master', enabled: String(on) }, '告警');
-    case 'ud': return saveSetting(el, 'alert_config_set', udParams(on), '新设备提醒');
-    case 'aq': return saveSetting(el, 'alert_config_set', { section: 'monthly_quota', enabled: String(on), limit_gb: String(num($('#aq-gb') && $('#aq-gb').value, 10)), warn_pct: String(Math.round(num($('#aq-pct') && $('#aq-pct').value, 80))) }, '月度配额');
-    case 'aa': return saveSetting(el, 'alert_config_set', { section: 'anomaly_traffic', enabled: String(on), ratio: String(num($('#aa-ratio') && $('#aa-ratio').value, 3)), min_mb: String(Math.round(num($('#aa-mb') && $('#aa-mb').value, 50))) }, '异常检测');
+    case 'ud': return saveAlertSetting(el, kind, on);
+    case 'aq': return saveAlertSetting(el, kind, on);
+    case 'aa': return saveAlertSetting(el, kind, on);
     case 'autorate': applyBandwidth(el, true, on); return;
     case 'client-iso': return saveSetting(el, 'client_isolation_set', { enabled: String(on) }, '客户端隔离');
     case 'gs':
@@ -1368,14 +1470,15 @@ function setToggleCfg(kind, el) {
     case 'certprobe': return saveSetting(el, 'discover_cert_probe_set', { enabled: String(on) }, '证书探测');
     case 'sim': run(simSet(on)); return;
     case 'dnst':
-      if (!on) { run(api.action('dns_takeover_set', { enabled: 'false' }).then(function () { toast('DNS 解析接管已关闭 · 设备恢复直连'); return loadDNS(); })); return; }
+      if (!on) return saveDNS(el, { enabled: 'false' }, 'DNS 接管');
       el.setAttribute('aria-checked', 'false');
-      confirmSheet('开启 DNS 解析接管？', '热点设备的域名查询改由本机代答，应用识别更早、按域名封锁更彻底。<br>若本机解析服务出现异常，约 10 秒内会自动放行设备直连；设备自己开启了私人 DNS 或内置加密 DNS 时不受影响。随时可以关闭。', '开启', { safe: true }).then(function (ok) {
-        if (!ok) return; el.setAttribute('aria-checked', 'true');
-        run(api.action('dns_takeover_set', { enabled: 'true' }).then(function () { toast('DNS 解析接管已开启 · 约 10 秒内生效'); return loadDNS(); }));
+      confirmSheet('开启 DNS 解析接管？', '热点设备的普通域名查询将由本机代答，便于识别应用和封锁域名。<br>若本机解析服务异常，系统会尝试撤销接管，请留意规则核验状态。', '开启', { safe: true }).then(function (ok) {
+        if (!ok) return;
+        el.setAttribute('aria-checked', 'true');
+        return saveDNS(el, { enabled: 'true' }, 'DNS 接管');
       }); return;
-    case 'dnslog': run(api.action('dns_takeover_set', { log_queries: String(on) }).then(function () { toast(on ? '已开始记录查询日志' : '已停止记录查询日志'); return loadDNS(); })); return;
-    case 'dnsredact': run(api.action('dns_takeover_set', { log_redact: String(on) }).then(function () { toast(on ? '已开启 DNS 日志脱敏' : '已关闭 DNS 日志脱敏'); return loadDNS(); })); return;
+    case 'dnslog': return saveDNS(el, { log_queries: String(on) }, '查询日志');
+    case 'dnsredact': return saveDNS(el, { log_redact: String(on) }, '日志脱敏');
     case 'authreq': run(api.action('auth_required_set', { enabled: String(on) }).then(function () { if (S.cfg) { S.cfg.auth_required = on; S.cfg.remote_auth_required = on; } toast('已同步远程鉴权配置'); })); return;
     case 'quic': return saveSetting(el, 'quic_block_set', { enabled: String(on) }, '强制 QUIC 回落');
   }

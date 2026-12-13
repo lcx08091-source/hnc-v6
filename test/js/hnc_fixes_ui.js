@@ -1498,6 +1498,80 @@ cases['settings-read-recovery'] = async function () {
   assert(!S.cfg.remote_enabled, '旧设置页请求不得覆盖新聚合响应');
 };
 
+cases['dns-read-status'] = async function () {
+  const S = { hotspot: {active:false} }, requests = [];
+  const api = { writeGen:0, writeInFlight:0, get:path=>new Promise((resolve,reject)=>requests.push({resolve,reject})) };
+  const h = loadSafe(js('settings'), ['dnsObservation','dnsSumTxt','paintDNS','loadDNS'], {
+    S, api, ...load(js('core'),['num','errText','statusReader'],{S,api,statusReadSeq:0}),
+    $:()=>null, DNS_ST:{}, esc:String
+  });
+  const active = { enabled:true, active:true, healthy:true, state:'active', rules_verified:true };
+  for (const [input, expect] of [
+    [{...active, enabled:false, cleanup_pending:true},'撤销待核验'],
+    [{...active, state:'error', last_error:'计数不可读'},'计数不可读'],
+    [{...active, state:'failopen'},'异常'],
+    [{...active, rules_verified:undefined},'规则待核验'],
+    [{...active, rules_verified:false},'规则待核验'],
+    [{enabled:true,state:'yield_tproxy'},'让位'],
+    [{enabled:true,state:'waiting_hotspot'},'等待热点'],
+    [{ok:false,err:'读失败'},'未确认'],
+    [null,'未确认']
+  ]) {
+    S.dns = input;
+    const text = h.dnsSumTxt();
+    assert(text.includes(expect) && !/已自动放行|运行中|未开启|默认关闭/.test(text),'DNS 核验信息被错误状态覆盖 ' + JSON.stringify(input) + ' ' + text);
+  }
+  S.dns = active;
+  assert(h.dnsSumTxt().includes('运行中') && !h.dnsSumTxt().includes('今天'), '查询计数未上报不能显示为今日零次');
+  const previous=h.loadDNS(), next=h.loadDNS();
+  requests[1].resolve(active); await next; requests[0].reject(new Error('旧失败')); await previous;
+  assert(S.dns.active && S.dns.rules_verified, '迟到的读取错误不应覆盖新状态');
+  const lost=h.loadDNS(); requests[2].resolve({}); await lost;
+  assert(h.dnsSumTxt().includes('未确认'), '空正文不能当成停用');
+};
+
+cases['alert-readback-precision'] = function () {
+  const S = { alertCfg: { enabled:true, monthly_quota:{enabled:false,limit_bytes:0},
+    unknown_device:{enabled:true,min_interval_sec:1800}, anomaly_traffic:{enabled:false,min_bytes:0} } };
+  const values = { 'aq-gb':'0.01', 'aq-pct':'99', 'ud-qs':'23', 'ud-qe':'7', 'ud-iv':'30', 'aa-ratio':'0.05', 'aa-mb':'0' };
+  const h = loadSafe(js('settings'), ['alertQuotaGB','alertParams','alertValuesConfirmed'], {
+    ...load(js('core'), ['fieldNumber']), S, $:id=>({value:values[id.slice(1)]})
+  });
+  for (const [bytes,text] of [[10737418,'0.01'],[96636764,'0.09'],[1342177280,'1.25'],[10995116277760,'10240']]) {
+    assert(h.alertQuotaGB(bytes) === text,'额度显示应恢复最短原值 ' + text);
+  }
+  // 固定种子检查以前后端一致的字节数回写旧额度，也覆盖十进制并不整除的值。
+  let seed = 20261213;
+  for (let i=0;i<2048;i++) {
+    seed=(Math.imul(1664525,seed)+1013904223)>>>0;
+    const bytes=1+seed*2559;
+    assert(Math.floor(Number(h.alertQuotaGB(bytes))*1073741824) === bytes,'往返丢失字节 ' + bytes);
+  }
+  const initial = h.alertParams('aq',true,true);
+  assert(initial.limit_gb === '0.01' && initial.warn_pct === '99','首次开启月度配额需显式限额');
+  const saved = {monthly_quota:{limit_bytes:10737418,warn_at_pct:99}};
+  assert(h.alertValuesConfirmed(saved,initial),'截断字节后应与读回值一致');
+  saved.monthly_quota.limit_bytes++;
+  assert(!h.alertValuesConfirmed(saved,initial),'多出一个字节也不能声称读回相符');
+  const aa = h.alertParams('aa',true,false);
+  assert(aa.min_mb === '0' && aa.ratio === '0.05' && h.alertValuesConfirmed({anomaly_traffic:{min_bytes:0,ratio_threshold:0.05}},aa),'异常阈值 0 MB 应保留');
+  const ud = h.alertParams('ud',true,false);
+  assert(ud.quiet_start === '23' && ud.quiet_end === '7' && ud.min_interval_sec === '1800', '默认 23 至 7 点、半小时间隔');
+  for (const sec of [1,59,75,1801,86399]) {
+    values['ud-iv']=String(sec/60);
+    assert(h.alertParams('ud',true,false).min_interval_sec === String(sec),'分钟数往返不得取整 ' + sec);
+  }
+  S.alertCfg.monthly_quota.limit_bytes=5368709;
+  for (const [kind,key,input] of [['aq','aq-gb','0.009'],['aq','aq-gb','10241'],['aq','aq-pct','1.5'],['aq','aq-pct','100'],
+    ['aa','aa-ratio','0'],['aa','aa-mb',''],['aa','aa-mb','-1'],['aa','aa-mb','1.5'],['ud','ud-qe','24'],['ud','ud-iv','0.001']]) {
+    const prev=values[key]; values[key]=input;
+    let error; try { h.alertParams(kind,true,false); } catch (e) { error=e; }
+    assert(error,'非法输入未拦截 ' + key + '=' + input);
+    assert(Object.keys(h.alertParams(kind,false,true)).sort().join() === 'enabled,section', '阈值无效也应允许关闭');
+    values[key]=prev;
+  }
+};
+
 async function main() {
   const names = Object.keys(cases);
   if (which === '--list') { console.log(names.join(' ')); return; }
