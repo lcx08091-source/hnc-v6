@@ -1978,6 +1978,9 @@ func reloadRuntimeCachesAndV6Engines(hncDir string, replaceRules bool, optSrv ..
 	}
 }
 
+// 该错误只在事务提交后返回。调用方仍应展示已恢复的文件和后续同步警告。
+var errBackupWatchdog = errors.New("配置已恢复，应用限速看门狗通知失败")
+
 // restoreValidatedBackupBundle 将已校验通过的规范化配置集合通过两阶段 .tmp + fsync + os.Rename 原子落盘。
 // 严格遵守全局锁序: rulesStore.mu -> flock(run/.json_fd) -> mkdir(run/json.lock) -> jsonCache.mu。
 func restoreValidatedBackupBundle(hncDir string, canonMap map[string][]byte, optSrv ...*server) ([]string, error) {
@@ -2101,12 +2104,15 @@ func restoreBackupFiles(hncDir string, canonMap map[string][]byte, reload bool, 
 	if !reload {
 		return restored, nil
 	}
-	triggerAppLimitApply(hncDir)
+	notifyErr := triggerAppLimitApply(hncDir)
 
 	// 清空服务端 JSON 缓存并触发全部活跃 v6 引擎从磁盘热重载最新配置
 	reloadRuntimeCachesAndV6Engines(hncDir, replaceRules, optSrv...)
 	// 严守叶子锁序: 在全部外层锁释放后的末尾独立短持 macAliasMu 清空 macAliasCache(防同秒同字节恢复命中旧缓存)
 	invalidateMACAliasCache()
+	if notifyErr != nil {
+		return restored, fmt.Errorf("%w: %w", errBackupWatchdog, notifyErr)
+	}
 	return restored, nil
 }
 
@@ -2294,7 +2300,7 @@ func (s *server) apiBackupPost(w http.ResponseWriter, r *http.Request) {
 
 	s.actionMu.Lock()
 	restored, rErr := restoreValidatedBackupBundle(s.hncDir, canonMap, s)
-	if rErr != nil {
+	if rErr != nil && !errors.Is(rErr, errBackupWatchdog) {
 		s.actionMu.Unlock()
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": rErr.Error()})
 		return
@@ -2304,6 +2310,10 @@ func (s *server) apiBackupPost(w http.ResponseWriter, r *http.Request) {
 	// 若运行在真实原生数据面环境, 顺带触发一次原生全量恢复使新配置即时下发内核
 	var dpRestored bool
 	warnings := []string{}
+	if rErr != nil {
+		log.Printf("backup restore: %v", rErr)
+		warnings = append(warnings, errBackupWatchdog.Error())
+	}
 	if useNativeDataplane(s.hncDir) {
 		rep, nErr := s.NativeFullRestoreV6()
 		switch {
