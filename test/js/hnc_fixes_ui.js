@@ -2388,6 +2388,42 @@ cases['alert-readback-precision'] = function () {
   }
 };
 
+cases['stale-cleanup-setting'] = async function () {
+  const writes=[], input={value:'',isConnected:true,hasAttribute:()=>false};
+  const S={page:'settings',cfg:{stale_rule_ttl_days:30}};
+  let current=30, reads=0, note='', mode='save';
+  const api={writeGen:0,action:async(action,params)=>{
+    writes.push({action,params});
+    if(mode==='offline')throw new Error('连接中断');
+    current=mode==='compete'?18:Number(params.days);
+    return {ok:true};
+  }};
+  const page=loadSafe(js('settings'),['saveStaleTTL','saveHotspotConfig','readAfterSettingChange'],{
+    S,api,hotspotSettingsBusy:false,$:id=>id==='#ttl-days'?input:null,backgroundReadsAllowed:()=>true,
+    configSnapshotValid:()=>true,renderSettings:()=>{},toast:t=>{note=t;},clearDirtyInputs:()=>{},errText:e=>e.message,
+    loadConfig:async()=>{ reads++;return S.cfg={stale_rule_ttl_days:current}; }
+  });
+  for(input.value of ['0.3','1.8','','-1','1e2','3651']) {
+    await page.saveStaleTTL();
+    assert(/整数/.test(note)&&!writes.length&&!reads,'非法天数不能通过舍入或默认值开启或关闭自动清理');
+  }
+  for(input.value of ['1','3650','0','30']){
+    const n=writes.length;
+    assert(await page.saveStaleTTL(),'合法天数应能保存');
+    const w=writes[n];
+    assert(writes.length===n+1&&w.action==='stale_ttl_set'&&Object.keys(w.params).join()==='days'&&w.params.days===input.value,'仅提交本次期限');
+    assert(S.cfg.stale_rule_ttl_days===Number(input.value)&&/已保存/.test(note)&&!/已清理|已删除/.test(note),'回读证实保存后只确认配置');
+  }
+  input.value='19';
+  current=17;
+  assert(!await page.saveStaleTTL()&&writes.length===4&&/已有其他修改/.test(note),'提交前发现另一端更改期限应保留其修改');
+  mode='compete';
+  assert(!await page.saveStaleTTL()&&writes.length===5&&S.cfg.stale_rule_ttl_days===18&&/不一致/.test(note),'另一端写入覆盖请求时应提示核对');
+  mode='offline';
+  const before=reads;
+  assert(!await page.saveStaleTTL()&&writes.length===6&&reads===before+2&&/未确认/.test(note),'断连后只回读，不自动重提');
+};
+
 cases['hotspot-autostart-isolation'] = async function () {
   // 旧版强制回填缓存的自启值。自启在另一端被修改后，应按 API 的“未传字段保留”约定处理。
   for (const active of [false,true]) {

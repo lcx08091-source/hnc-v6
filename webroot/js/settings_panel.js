@@ -87,8 +87,8 @@ function renderSettingsPanel(anim1) {
   groups.push(['维护', setVaultRowsHtml() +
     (localControlAvailable() ? sBtn(['orange', 'bolt'], '暂停 HNC', '保留配置并停止网络管控，可从本机模块管理器恢复', 'svc-pause', '暂停', 'warn') : '') +
     sBtn(['blue', 'refresh'], '重启 HNC 服务', '重新启动所有后台管控与识别服务（已设好的规则不会丢失，耗时约几秒）', 'svc-restart', '重启', 'danger') +
-    (retryConfig || sFold('ttl', ['orange', 'refresh'], '离线规则自动清理', num(c.stale_rule_ttl_days, 30) ? '设备离线超过 ' + num(c.stale_rule_ttl_days, 30) + ' 天后，自动删掉它的限速/延迟规则' : '已关闭 · 离线设备的规则永久保留',
-      '<div style="display:flex;gap:8px"><span class="box" style="flex:1"><input id="ttl-days" type="number" min="0" max="3650" value="' + num(c.stale_rule_ttl_days, 30) + '"><span class="u">天</span></span><button class="btn pri press" data-act="ttl-save">保存</button></div><div class="note">填 0 = 永不自动清理。黑名单不受影响。</div>',
+    (retryConfig || sFold('ttl', ['orange', 'refresh'], '离线规则自动清理', num(c.stale_rule_ttl_days, 30) ? '每日检查已确认离线超过 ' + num(c.stale_rule_ttl_days, 30) + ' 天的设备' : '已关闭 · 不自动清理离线记录',
+      '<div style="display:flex;gap:8px"><span class="box" style="flex:1"><input id="ttl-days" type="number" min="0" max="3650" step="1" inputmode="numeric" value="' + num(c.stale_rule_ttl_days, 30) + '"><span class="u">天</span></span><button class="btn pri press" data-act="ttl-save">保存</button></div><div class="note">填 0 关闭自动清理。保存期限不会立即清理。仅回收核实超期的离线限速记录和闲置设备编号。保留弱网（延迟、抖动、丢包）、SQM、独立应用策略、黑白名单及待补挂的记录。时间、在线状态或归属不明时跳过。</div>',
       val(num(c.stale_rule_ttl_days, 30) ? num(c.stale_rule_ttl_days, 30) + ' 天' : '关闭'))) +
     sBtn(['orange', 'trash'], '清理缓存', 'hostname_cache · dev_class_cache', 'cache-clear', '清理', 'warn') +
     sBtn(['green', 'down'], '导出规则', '复制 rules.json（限速/延迟/黑名单/模板）', 'rules-json', '导出') +

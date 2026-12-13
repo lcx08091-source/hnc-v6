@@ -1938,6 +1938,15 @@ function saveHotspotConfig(action, params, wanted, inputs, label) {
     return finish(false);
   });
 }
+function saveStaleTTL() {
+  var input = $('#ttl-days'), raw = input && input.value.trim();
+  if (!input || (input.validity && input.validity.badInput) || !/^\d+$/.test(raw) || Number(raw) > 3650) {
+    toast('请填写 0～3650 的整数天数', 'err'); return;
+  }
+  var days = Number(raw);
+  return saveHotspotConfig('stale_ttl_set', { days: String(days) }, { stale_rule_ttl_days: days },
+    [input], days ? '离线清理期限（' + days + ' 天）' : '关闭离线自动清理的设置');
+}
 function hsSave() {
   var name = $('#hs-ssid'), pwd = $('#hs-pass'), delay = $('#hs-delay');
   var ssid = name.value, pass = pwd.value, seconds = delay.value.trim(), params = {}, wanted = {};
