@@ -101,7 +101,7 @@ func (f cleanupFixture) get() (string, map[string]map[string]any) {
 
 func (f cleanupFixture) post(rev, targets, flag string) actionResp {
 	f.t.Helper()
-	b, _ := json.Marshal(actionReq{Action: "cleanup_offline_devices", Params: map[string]string{"revision": rev, "targets": targets, "include_rules": flag}})
+	b, _ := json.Marshal(actionReq{Action: "cleanup_offline_confirmed", Params: map[string]string{"revision": rev, "targets": targets, "include_rules": flag}})
 	req := httptest.NewRequest("POST", "/api/action", bytes.NewReader(b))
 	req.RemoteAddr = "127.0.0.1:1234"
 	req.Header.Set("Content-Type", "application/json")
@@ -126,6 +126,9 @@ func (f cleanupFixture) verified(res actionResp) offlineCleanupResult {
 
 func TestManualCleanup620Mixed(t *testing.T) {
 	f := newCleanupFixture(t)
+	if legacy := dispatchAction(f.s, "cleanup_offline_devices", map[string]string{"include_rules": "1"}, true); legacy.OK || legacy.Status != actionStatusFailed || f.read("calls") != "" {
+		t.Fatal("旧页面不带确认信息时应拒绝操作", legacy)
+	}
 	rev, rows := f.get()
 	names, devices, rules := f.read("data/device_names.json"), f.read("data/devices.json"), f.read("data/rules.json")
 	if rows[cleanA]["online"] != true || rows[cleanB]["online"] != true || rows[cleanD]["cleanup_has_entry"] != false || rows[cleanC]["cleanup_has_entry"] != true {
