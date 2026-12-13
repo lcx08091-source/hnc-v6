@@ -85,6 +85,7 @@ func TestLimitIsolatedKernel(t *testing.T) {
 		if !strings.Contains(show("class show dev wlan2"), "class htb 1:9999 parent 1:1") {
 			t.Fatal("missing default class not restored")
 		}
+		runTCBatchGuest(t, dir, idx, show)
 	}
 	for _, pair := range [][2]string{{"10", "2"}, {"10", "0"}, {"0", "2"}, {"20", "5"}, {"0", "0"}} {
 		var result limitNativeResult
@@ -241,4 +242,93 @@ func TestLimitIsolatedKernel(t *testing.T) {
 			t.Fatal("stale class remained")
 		}
 	}
+}
+
+// 由 TestLimitIsolatedKernel 在专用来宾的 wlan2 上调用。取实际分配的
+// u32 handle 做撤销，验证同 pref 的第二条 LAN 规则不会被误删。
+func runTCBatchGuest(t *testing.T, dir string, idx int, show func(string) string) {
+	t.Helper()
+	fd, err := openRTNetlinkSocket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRTNetlinkSocket(fd)
+	run := func(msgs [][]byte) int {
+		t.Helper()
+		n, e := nlApplyOwnedBatchOnSocket(dir, fd, msgs)
+		if e != nil {
+			show("class show dev wlan2")
+			show("qdisc show dev wlan2")
+			show("filter show dev wlan2 parent 1:")
+			t.Fatalf("batch sent=%d: %v", n, e)
+		}
+		return n
+	}
+	const mark = 0x03000000
+	upsert := func(rate uint64) [][]byte {
+		return buildUpdateLeashUpsertBatch(idx, false, rate, mark, mark, pschedDefaultTickUsec)
+	}
+	remove := func() [][]byte { return buildUpdateLeashRemoveBatch(idx, false, mark, mark) }
+	run(upsert(250000))
+	run(append(upsert(125000), upsert(500000)...))
+	if !strings.Contains(show("class show dev wlan2"), "rate 4Mbit") {
+		t.Fatal("leash did not reflect last update")
+	}
+	run(append(remove(), upsert(250000)...))
+	if !strings.Contains(show("class show dev wlan2"), "rate 2Mbit") {
+		t.Fatal("recreated leash mismatch")
+	}
+	makePair := func(src, dst string) []byte {
+		b, e := buildU32LANPairFilterMsg(rtnlNextSeq(), idx, rtnlHtbRootMaj, 2, src, dst, 0x19990)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return b
+	}
+	const left, right = "192.168.43.0/24", "172.19.0.0/16"
+	pairs := [][]byte{makePair(left, right), makePair(right, left)}
+	if n := run(pairs); n != 2 {
+		t.Fatal(n)
+	}
+	if n := run(pairs); n != 0 {
+		t.Fatalf("duplicate u32 sent %d", n)
+	}
+	selectors := func() []tcIngressFilter {
+		fs, e := nlReadTCFilters(fd, idx, rtnlHtbRootMaj)
+		if e != nil {
+			t.Fatal(e)
+		}
+		var out []tcIngressFilter
+		for _, f := range fs {
+			if f.priority == 2 && f.kind == "u32" && !f.hash && f.classID == 0x19990 {
+				out = append(out, f)
+			}
+		}
+		return out
+	}
+	rows := selectors()
+	if len(rows) != 2 || rows[0].handle == rows[1].handle {
+		t.Fatalf("unexpected u32: %+v", rows)
+	}
+	for i, f := range rows {
+		if n := run([][]byte{buildDelFilterMsg(rtnlNextSeq(), idx, 0x10000, f.handle, 2, rtnlEthPIP, "u32")}); n != 1 {
+			t.Fatal(n)
+		}
+		got := selectors()
+		if len(got) != 1-i || i == 0 && got[0].handle != rows[1].handle {
+			t.Fatalf("removed unrelated u32: %+v", got)
+		}
+	}
+	run(remove())
+	if n := run(remove()); n != 0 {
+		t.Fatalf("duplicate cleanup sent %d", n)
+	}
+	show("filter add dev wlan2 parent 1: protocol all pref 6 handle 0x3000000/0x3000000 fw flowid 1:9999")
+	original := show("filter show dev wlan2 parent 1:")
+	if n, e := nlApplyOwnedBatchOnSocket(dir, fd, upsert(125000)); e == nil || n != 0 ||
+		show("filter show dev wlan2 parent 1:") != original || strings.Contains(show("class show dev wlan2"), "1:9990") {
+		t.Fatalf("conflicting root filter was touched, sent=%d err=%v", n, e)
+	}
+	show("filter del dev wlan2 parent 1: protocol all pref 6 handle 0x3000000 fw")
+	t.Log("tc batch readback verified with dual stack, consecutive updates, selective remove and shared filter protection")
 }

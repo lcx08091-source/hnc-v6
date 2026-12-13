@@ -951,7 +951,7 @@ func isIgnorableDelErr(err error) bool {
 	if err == nil {
 		return true
 	}
-	return errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.EINVAL)
+	return errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH)
 }
 
 type rtnlQdiscBrief struct {
@@ -3566,122 +3566,20 @@ func extractBatchParentCeilRates(msgs [][]byte) map[uint32]uint64 {
 	return rates
 }
 
-// nlSendBatchWithCompatFallback 统一执行 Netlink 批消息发送与跨内核降级:
-//   - 老内核 4.14/4.19 拒绝 ETH_P_ALL 过滤器时自动拆分为 ETH_P_IP + ETH_P_IPV6 双栈补发;
-//   - 裁剪内核拒绝自定义或默认 fq_codel 时按 fq_codel(无参) -> fq -> sfq -> 按速率缩放 pfifo 自适应降级;
-//   - 删除不存在对象的 ENOENT/ESRCH/EINVAL 幂等忽略。
-func nlSendBatchWithCompatFallback(fd int, msgs [][]byte, bestEffortAfterFirstClass bool) (int, error) {
-	if len(msgs) == 0 {
-		return 0, nil
-	}
-	parentRates := extractBatchParentCeilRates(msgs)
-	sent := 0
-	ethAllNet := rtnlHtons(rtnlEthPAll)
-	ethIPNet := rtnlHtons(rtnlEthPIP)
-	ethIPv6Net := rtnlHtons(rtnlEthPIPv6)
-
-	for idx, m := range msgs {
-		if len(m) < rtnlMsgHdrLen+rtnlTcMsgLen {
-			continue
-		}
-		seq := binary.LittleEndian.Uint32(m[8:12])
-		msgType := binary.LittleEndian.Uint16(m[4:6])
-		err := nlBatchSendAckFn(fd, m, seq)
-		if err == nil {
-			sent++
-			continue
-		}
-		if (msgType == rtnlDelTFilter || msgType == rtnlDelTClass || msgType == rtnlDelQdisc) && isIgnorableDelErr(err) {
-			continue
-		}
-		if idx == 0 && msgType == rtnlNewTClass && bestEffortAfterFirstClass {
-			return sent, err
-		}
-
-		// 若 ETH_P_ALL 过滤器被 4.14/4.19 裁剪内核拒绝, 拆分为 ETH_P_IP + ETH_P_IPV6 双栈重发
-		if msgType == rtnlNewTFilter {
-			parent := binary.LittleEndian.Uint32(m[28:32])
-			info := binary.LittleEndian.Uint32(m[32:36])
-			protoNet := uint16(info & 0xffff)
-			origPrio := uint16(info >> 16)
-			if protoNet == ethAllNet {
-				cp4 := append([]byte(nil), m...)
-				seq4 := rtnlNextSeq()
-				binary.LittleEndian.PutUint32(cp4[8:12], seq4)
-				binary.LittleEndian.PutUint32(cp4[32:36], (uint32(origPrio)<<16)|uint32(ethIPNet))
-				err4 := nlBatchSendAckFn(fd, cp4, seq4)
-				if err4 == nil {
-					sent++
-				}
-
-				v6Prio := fallbackIPv6FilterPrio(parent, origPrio)
-				cp6 := append([]byte(nil), m...)
-				seq6 := rtnlNextSeq()
-				binary.LittleEndian.PutUint32(cp6[8:12], seq6)
-				binary.LittleEndian.PutUint32(cp6[32:36], (uint32(v6Prio)<<16)|uint32(ethIPv6Net))
-				if err6 := nlBatchSendAckFn(fd, cp6, seq6); err6 == nil {
-					sent++
-				}
-				if err4 == nil {
-					continue
-				}
-			}
-			// IPv6 备用过滤器在纯 IPv4 精简内核上容忍失败
-			if protoNet == ethIPv6Net || bestEffortAfterFirstClass {
-				continue
-			}
-		}
-
-		// 若叶子队列(带参或默认 fq_codel)不被老内核支持, 按 fq_codel(无参) -> fq -> sfq -> 缩放 pfifo 逐级自适应降级
-		if msgType == rtnlNewQdisc {
-			ifidx := int(int32(binary.LittleEndian.Uint32(m[20:24])))
-			handle := binary.LittleEndian.Uint32(m[24:28])
-			parent := binary.LittleEndian.Uint32(m[28:32])
-			rateBps := parentRates[parent]
-
-			fbSeq := rtnlNextSeq()
-			if nlBatchSendAckFn(fd, buildFqCodelLeafMsg(fbSeq, ifidx, parent, handle, false), fbSeq) == nil {
-				sent++
-				continue
-			}
-			attached := false
-			for _, kind := range []string{"fq", "sfq"} {
-				seqK := rtnlNextSeq()
-				if nlBatchSendAckFn(fd, buildSimpleKindLeafMsg(seqK, ifidx, parent, handle, kind), seqK) == nil {
-					sent++
-					attached = true
-					break
-				}
-			}
-			if attached {
-				continue
-			}
-			seqP := rtnlNextSeq()
-			if nlBatchSendAckFn(fd, buildPfifoScaledLeafMsg(seqP, ifidx, parent, handle, rateBps), seqP) == nil {
-				sent++
-				continue
-			}
-			continue
-		}
-
-		if bestEffortAfterFirstClass {
-			continue
-		}
-		return sent, err
-	}
-	return sent, nil
-}
-
 // 先对所有接口建立同一批次的根树证据，再允许发送命令。失败时不盲目新建或替换根。
 func nlApplyBatchWithFWFallbackOnSocket(fd int, msgs [][]byte) (int, error) {
 	return nlApplyOwnedBatchOnSocket(*flagHNCDir, fd, msgs)
 }
 
 func nlApplyOwnedBatchOnSocket(dir string, fd int, msgs [][]byte) (int, error) {
+	ops, err := verifiedBatchOps(msgs)
+	if err != nil {
+		return 0, err
+	}
 	if err := ensureBatchHTBRoots(dir, fd, msgs); err != nil {
 		return 0, err
 	}
-	return nlSendBatchWithCompatFallback(fd, msgs, false)
+	return sendVerifiedTCOps(fd, ops, false)
 }
 
 // nlProbeKernelCapabilities 通过只读 AF_NETLINK RTM_GETQDISC 实测内核 RTNetlink、clsact 与 sch_fq 可用性。

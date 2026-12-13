@@ -49,6 +49,7 @@ type tcIngressFilter struct {
 	police, drop              bool
 	rate                      uint64 // 字节/秒
 	source, destination       string
+	selector                  string // u32 固定偏移键，含掩码、值和偏移，用于批次归属与回读。
 	hasActions                bool
 	hash, matchAny            bool
 }
@@ -139,6 +140,22 @@ func u32ExactAddress(sel []byte, proto uint16, source bool) string {
 	return addr.String()
 }
 
+// HNC 生成的固定偏移键不使用动态偏移、哈希或链接。不要把具有额外条件的
+// u32 规则（如仅某端口）误当成整段地址规则。忽略无语义的头部填充字节。
+func fixedU32Selector(sel []byte) string {
+	if len(sel) < rtnlU32SelHdrSize || sel[0] != rtnlTcU32Terminal || sel[2] == 0 ||
+		len(sel) != rtnlU32SelHdrSize+int(sel[2])*rtnlU32KeySize {
+		return ""
+	}
+	keys := sel[rtnlU32SelHdrSize:]
+	for i := 0; i < len(keys); i += rtnlU32KeySize {
+		if binary.LittleEndian.Uint32(keys[i+12:]) != 0 {
+			return ""
+		}
+	}
+	return string(keys)
+}
+
 func (f *tcIngressFilter) parseOptions(data []byte) bool {
 	var act, police uint16
 	switch f.kind {
@@ -163,11 +180,12 @@ func (f *tcIngressFilter) parseOptions(data []byte) bool {
 	case "u32":
 		f.hash = a.u32(4) > 0 && a[rtnlTcaU32Sel] == nil
 		sel := a[rtnlTcaU32Sel]
-		f.matchAny = len(sel) >= rtnlU32SelHdrSize+rtnlU32KeySize && sel[2] == 1 && sel[0]&rtnlTcU32Terminal != 0 && binary.LittleEndian.Uint32(sel[rtnlU32SelHdrSize:]) == 0
+		f.selector = fixedU32Selector(sel)
+		f.matchAny = len(f.selector) == rtnlU32KeySize && binary.LittleEndian.Uint32(sel[rtnlU32SelHdrSize:]) == 0
 		f.source = ingressSource(sel, f.protocol)
 		f.destination = u32ExactAddress(sel, f.protocol, false)
 		f.classID = a.u32(rtnlTcaU32ClassID)
-		f.hasActions = a[act] != nil || a[police] != nil || a[3] != nil // 链接至其他 hash 表也不是设备的简单地址分类。
+		f.hasActions = a[act] != nil || a[police] != nil || a[3] != nil || a[8] != nil || a[10] != nil || a.u32(11)&2 != 0 // LINK、INDEV、MARK、SKIP_SW。
 
 	case "matchall":
 		f.classID = a.u32(1)
