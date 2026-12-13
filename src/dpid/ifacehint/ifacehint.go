@@ -11,10 +11,13 @@
 package ifacehint
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -37,7 +40,7 @@ type detectJSON struct {
 //   - 否则回退 runDir/hotspot_iface(单行, 字符白名单 [-_a-zA-Z0-9], 长度 1..32)
 //   - 都没有 → ("", false)
 func Read(runDir string, now time.Time) (string, bool) {
-	if b, err := os.ReadFile(filepath.Join(runDir, "iface_detect.json")); err == nil {
+	if b, readable := readHint(filepath.Join(runDir, "iface_detect.json"), 64<<10); readable {
 		var d detectJSON
 		if json.Unmarshal(b, &d) == nil {
 			ts := time.Unix(d.Ts, 0)
@@ -47,7 +50,7 @@ func Read(runDir string, now time.Time) (string, bool) {
 			}
 		}
 	}
-	if b, err := os.ReadFile(filepath.Join(runDir, "hotspot_iface")); err == nil {
+	if b, readable := readHint(filepath.Join(runDir, "hotspot_iface"), 128); readable {
 		s := strings.TrimSpace(strings.SplitN(string(b), "\n", 2)[0])
 		if validIface(s) {
 			return s, true
@@ -67,16 +70,16 @@ func ReadAuthoritative(runDir string, now time.Time, window time.Duration) (stri
 // ReadAPBinding 返回同一次探测的热点接口和地址，旧探测器没有 ipv4 时只校验接口。
 // 单网卡机型会把 wlan0 切回 STA，此时不能仅凭接口存在或任意私网地址认定仍是热点。
 func ReadAPBinding(runDir string, now time.Time, window time.Duration) (string, string, bool) {
-	d, ok := readFreshDetect(runDir, now, window)
-	if !ok || (d.Iface == "wlan0" && !d.Authoritative && !d.Wlan0AP) {
+	d, ok := readCurrentDetect(runDir, now, window)
+	if !ok || d.Iface == "" || (d.Iface == "wlan0" && !d.Authoritative && !d.Wlan0AP) {
 		return "", "", false
 	}
 	return d.Iface, d.IPv4, true
 }
 
 func readFreshDetect(runDir string, now time.Time, window time.Duration) (detectJSON, bool) {
-	b, err := os.ReadFile(filepath.Join(runDir, "iface_detect.json"))
-	if err != nil {
+	b, readable := readHint(filepath.Join(runDir, "iface_detect.json"), 64<<10)
+	if !readable {
 		return detectJSON{}, false
 	}
 	var d detectJSON
@@ -109,4 +112,92 @@ func validIface(s string) bool {
 		}
 	}
 	return true
+}
+
+// readHint rejects special files before open and checks the open descriptor
+// again. A writer swapping the path must not block a capture or health loop.
+func readHint(path string, limit int64) ([]byte, bool) {
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Size() > limit {
+		return nil, false
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	current, err := f.Stat()
+	if err != nil || !current.Mode().IsRegular() || !os.SameFile(st, current) {
+		return nil, false
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	return b, err == nil && int64(len(b)) <= limit
+}
+
+// ReadDetectState returns ("",true) only for an explicit, fresh OFF report.
+// In particular, a missing iface field is not an instruction to retire an AP.
+// This state API never falls back to the older single-line interface hint.
+func ReadDetectState(runDir string, now time.Time, window time.Duration) (string, bool) {
+	d, ok := readCurrentDetect(runDir, now, window)
+	if !ok {
+		return "", false
+	}
+	return d.Iface, true
+}
+
+func readCurrentDetect(runDir string, now time.Time, window time.Duration) (detectJSON, bool) {
+	var d, empty detectJSON
+	b, ok := readHint(filepath.Join(runDir, "iface_detect.json"), 64<<10)
+	if !ok {
+		return empty, false
+	}
+	// Parse exact field names. Reject duplicate fields and explicit null
+	// instead of letting encoding/json silently choose the final occurrence.
+	decoder := json.NewDecoder(bytes.NewReader(b))
+	if tok, err := decoder.Token(); err != nil || tok != json.Delim('{') {
+		return empty, false
+	}
+	var method string
+	fields := map[string]any{
+		"schema": &d.Schema, "ts": &d.Ts, "iface": &d.Iface, "method": &method,
+		"ipv4": &d.IPv4, "authoritative": &d.Authoritative, "wlan0_ap": &d.Wlan0AP,
+	}
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, keyOK := token.(string)
+		if err != nil || !keyOK {
+			return empty, false
+		}
+		var raw json.RawMessage
+		if decoder.Decode(&raw) != nil {
+			return empty, false
+		}
+		if dst, known := fields[key]; known {
+			if dst == nil || bytes.Equal(raw, []byte("null")) || json.Unmarshal(raw, dst) != nil {
+				return empty, false
+			}
+			fields[key] = nil
+		}
+	}
+	if tok, err := decoder.Token(); err != nil || tok != json.Delim('}') {
+		return empty, false
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return empty, false
+	}
+	if d.Schema != 1 || d.Ts <= 0 || fields["iface"] != nil || d.Ts > now.Unix() || now.Sub(time.Unix(d.Ts, 0)) > window {
+		return empty, false
+	}
+	var info syscall.Sysinfo_t
+	if syscall.Sysinfo(&info) != nil || now.Unix()-d.Ts > int64(info.Uptime) {
+		return empty, false
+	}
+	if d.Iface == "" {
+		if d.IPv4 != "" || d.Authoritative || d.Wlan0AP || fields["method"] == nil && method != "none" {
+			return empty, false
+		}
+	} else if !validIface(d.Iface) || method == "none" {
+		return empty, false
+	}
+	return d, true
 }
