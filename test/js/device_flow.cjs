@@ -286,7 +286,7 @@ async function check(page, preview) {
       clearTimeout(pollT); stopSlowPolls(); dismissUndo(true);
       S.caps = { tc_htb: true, uplink_supported: true, ...caps };
       S.page = 'settings'; S.setLv = 'all';
-      S.open = { 'scard-qos': true, gs: true, autorate: true };
+      S.open = { 'scard-qos': true, 'scard-guard': true, gs: true, autorate: true };
       S.cfg = { ...S.cfg, global_shaper_enabled: true, global_shaper_down: '1001kbit',
         global_shaper_up: '8mbit', autorate: { enabled: false }, ...cfg };
       S.shaper = null;
@@ -339,6 +339,22 @@ async function check(page, preview) {
   await tap(arToggle); await finish();
   assert.deepEqual(posts, [{ action: 'autorate_set', params: { autorate_enabled: 'false' } }]);
   console.log('PASS 自适应开关保留静态基准，校验先于写入，关闭不会提交无关草稿');
+
+  const modeButton = page.locator('[data-seg="guard-mode"] [data-v="on"]');
+  for (const [r, expected, kind, saved] of [
+    [{ ok: false, http: 500, error: 'write failed' }, /未保存/, 'err', 'auto'],
+    [{ ok: false, status: 'pending_sync', steps: { config: 'verified', runtime: 'pending' } }, /已保存.*待同步/, 'warn', 'on'],
+    [{ ok: true, status: 'partial', detail: { mode: 'on', clsact: 'degraded', offload_state: 'IDLE' } }, /已保存.*部分/, 'warn', 'on']
+  ]) {
+    await settings({ cfg: { clsact_bpf_mode: 'auto' } });
+    answer = () => r;
+    await tap(modeButton); [msg, tone] = await finish();
+    assert.match(msg, expected); assert.equal(tone, kind);
+    assert.deepEqual(posts, [{ action: 'clsact_mode_set', params: { mode: 'on' } }]);
+    assert.equal(await page.locator('[data-seg="guard-mode"] button.on').getAttribute('data-v'), saved);
+    assert.match(await page.locator('#guard-s').innerText(), expected);
+  }
+  console.log('PASS 兜底配置未保存、已保存待同步、部分完成与分段控件和详情一致');
   await page.evaluate(() => {
     S.page = 'stats'; S.aseg = 'dpi'; S.open = {};
     document.querySelector('#p-settings').classList.remove('on');

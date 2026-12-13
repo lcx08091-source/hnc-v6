@@ -494,7 +494,7 @@ cases['diagnostics-observations'] = function () {
     'dpvHasBadToken', 'dpvStr', 'dpvEsc', 'dpvNum', 'dpvInt', 'dpvBytes', 'dpvDeltaBytes',
     'dpvRateMbps', 'dpvQueueText', 'dpvObsRate', 'dpvFormatMarkHex', 'dpvFormatCheckedTime',
     'dpvVerdictMeta', 'dpvAppLabel', 'dpvExtractGuidancePaths', 'dpvDefaultData', 'dpvNormalize', 'dpvSummaryState',
-    'dpvBlacklistHintHtml', 'dpvRenderDeviceItemHtml', 'dpvRenderBypassOrUnavailBoxHtml', 'dpvRenderCardHtml'
+    'dpvBlacklistHintHtml', 'dpvRenderDeviceItemHtml', 'dpvRenderBypassOrUnavailBoxHtml', 'dpvRenderCardHtml', 'dpvRenderSheetContentHtml', 'dpvIsLeakToggleOn'
   ], { S, ...h, DPV_APP_NAMES: {}, DPV_STATE: {}, DPV_ICONS: {}, setHasActiveControlPolicy: () => true });
   const raw = {
     ok: true, hotspot_active: true, engine: { label: '报告引擎' },
@@ -560,6 +560,8 @@ cases['diagnostics-observations'] = function () {
     }] });
     const device = d.dpvNormalize(report).devices[0];
     assert(device.down_observed_ready && !device.up_observed_ready, '保留明确可读的下行，不虚报上行 ' + reason_code);
+    const sheet = d.dpvRenderSheetContentHtml(report, false);
+    assert(sheet.includes('1.200 Mbps') && !sheet.includes('9.000 Mbps') && sheet.includes('上行状态待核验'), '弹窗也须保留单向样本 ' + reason_code);
     const body = d.dpvRenderDeviceItemHtml(device, 'ap0');
     assert(body.includes('1.200 Mbps') && !body.includes('9.000 Mbps') && d.dpvSummaryState(report).text === '上行待核验', '方向核验状态 ' + reason_code);
   }
@@ -946,6 +948,107 @@ cases['connection-visibility'] = async function () {
     await h.v6FetchHostAppFlows();
     assert(!app.flows.length && app.err && !h.v6HostAppFlowsInnerHtml().includes('没有活跃'), '错误用户空间或数据缺失不可展示前一应用记录');
   }
+};
+
+cases['guard-mode-readback'] = async function () {
+  const S = { cfg: { clsact_bpf_mode: 'auto' }, hotspot: { active: true } }, messages = [];
+  const success = { ok: true, status: 'applied', steps: { config: 'verified', runtime: 'applied' },
+    detail: JSON.stringify({ mode: 'on', offload_state: 'IDLE', clsact: 'installed', fallback_active: true }) };
+  const pending = { ok: false, error: 'mode pending sync', status: 'pending_sync', steps: { config: 'verified', runtime: 'pending' } };
+  const missing = { ok: false, error: 'write failed' };
+  const partial = { ...success, status: 'partial', steps: { ...success.steps, runtime: 'partial' },
+    detail: JSON.stringify({ mode: 'on', offload_state: 'ACTIVE', clsact: 'degraded' }) };
+  let response, checks = 0, reports = 0;
+  const replies = {
+    clsact_check: { ok: true, detail: { check_available: true, clsact: true, bpf_filter: true, map: true,
+      egress_filter: false, egress_degraded: true, watchdog: true, ok: false } },
+    clsact_repair: { ok: false, status: 'partial', detail: '入口已核验，出口仍需恢复' }
+  };
+  const api = { action: async action => {
+    const r = action === 'clsact_mode_set' ? response : replies[action];
+    if (action === 'clsact_check') checks++;
+    if (r instanceof Error) throw r;
+    if (r.ok !== true) throw Object.assign(new Error(r.error || '失败'), { body: r, detail: r.detail });
+    return r;
+  } };
+  const core = loadSafe(js('core'), ['detailJSON', 'applyOffloadStatus', 'errText'], { S });
+  const h = loadSafe(js('settings'), ['guardModeOutcome', 'changeGuardMode', 'clsactSummary', 'clsactCheck',
+    'repairClsact', 'dpvSetOffloadGuardAlways'], {
+    S, api, ...core, toast: (...args) => messages.push(args), DPV_STATE: { seq: 0 }, dpvRefreshRenderedViews: () => {},
+    dpvRunVerifyAction: async () => { reports++; return { sampled_ok: true }; },
+    dpvFetchVerifyStrict: async () => { reports++; return { sampled_ok: true }; },
+    dpvReadFailure: e => ({ error: e.message }), dpvSummaryState: () => ({ cls: 'b-acc', sub: '下行可读' }),
+    offloadPresentation: () => ({ warning: false, taken: true })
+  });
+  response = missing;
+  let result = await h.changeGuardMode('on');
+  assert(!result.saved && result.text.includes('未保存') && S.cfg.clsact_bpf_mode === 'auto', '失败不能更新已保存模式');
+  response = new Error('响应超时');
+  result = await h.changeGuardMode('on');
+  assert(!result.saved && result.text.includes('保存未确认') && S.cfg.clsact_bpf_mode === 'auto', '超时不能宣称已保存或未保存');
+  response = pending;
+  result = await h.changeGuardMode('on');
+  assert(result.saved && !result.ok && result.tone === 'warn' && S.cfg.clsact_bpf_mode === 'on' && S.offload.detail === 'PENDING', '外层失败但配置读回成功应提示待同步');
+  response = partial;
+  result = await h.changeGuardMode('on');
+  assert(result.saved && !result.ok && result.text.includes('部分') && S.offload.guard.clsact === 'degraded', '配置读回与运行状态必须分开');
+  response = success;
+  result = await h.changeGuardMode('on');
+  assert(result.ok && result.text.includes('已下发') && !result.text.includes('已核验'), '下发与核验必须区分');
+  response = { ...success, status: 'verified' };
+  result = await h.changeGuardMode('on');
+  assert(result.ok && result.text.includes('已核验'), '明确已核验应展示');
+  response = { ...success, detail: '{}' };
+  result = await h.changeGuardMode('on');
+  assert(!result.ok && result.saved && result.text.includes('待同步'), '缺少运行回执不得推定挂载成功');
+  await h.repairClsact();
+  assert(checks === 1 && h.clsactSummary(S.clsact).label.includes('出口分流降级') && h.clsactSummary(S.clsact).repair &&
+    messages.at(-1)[1] === 'warn', '修复部分失败后仍应检查当前状态');
+  replies.clsact_repair = { ok: true, status: 'verified' };
+  Object.assign(replies.clsact_check.detail, { ok: true, egress_filter: true, egress_degraded: false });
+  await h.repairClsact();
+  assert(checks === 2 && h.clsactSummary(S.clsact).label.includes('双向挂载已核验') && !h.clsactSummary(S.clsact).repair, '真实双向核验后关闭修复入口');
+  replies.clsact_check = { ok: false };
+  await h.clsactCheck(true);
+  assert(h.clsactSummary(S.clsact).label.includes('不可读'), '读取失败不沿用成功状态');
+  for (response of [missing, pending, partial, success]) {
+    const norm = await h.dpvSetOffloadGuardAlways();
+    assert(norm.sampled_ok && h.DPV_STATE.loading === false, '设置故障不阻止查看诊断详情');
+    assert((response === success) === !norm.guard_notice, '设置故障须保留单独提示');
+    if (response !== success) assert(messages.at(-1)[1] !== 'ok' && messages.at(-1)[0].includes(norm.guard_notice), '弹窗和提示使用同一份结果');
+  }
+  assert(reports === 4, '所有结果均执行一次独立诊断');
+};
+
+cases['quick-health-feedback'] = async function () {
+  const S = {}, calls = [], messages = [];
+  let response = { ok: true }, health = { cards: [{ id: 'system' }], subline: '状态明细' }, shown;
+  const api = {
+    action: async name => { calls.push(name); if (name === 'self_attrib_purge') throw new Error('清理失败'); return response; },
+    get: async () => { if (health instanceof Error) throw health; return health; }
+  };
+  const q = loadSafe(js('sheets'), ['execQuickHealthFix', 'qhParseActionSpec', 'qhPickCards'], {
+    S, api, QH_FIX_LABELS: { clsact_mode_set: '始终', cache_clear: '清理', self_attrib_purge: '清理归属',
+      dataplane_verify_run: '下发', restart_service: '重启' },
+    $: () => ({ classList: { contains: () => true }, dataset: { kind: 'quick-health' } }),
+    changeGuardMode: async mode => ({ ok: false, text: mode + ' 已保存 · 待同步', tone: 'warn' }),
+    errText: e => e.message, setTimeout: fn => fn(), toast: (...args) => messages.push(args),
+    renderQuickHealthSheet: hr => { shown = hr; }
+  });
+  assert(!await q.execQuickHealthFix('unknown') && !await q.execQuickHealthFix('cache_clear', '{broken') &&
+    !calls.length, '未知动作或损坏参数不可触发命令');
+  assert(!await q.execQuickHealthFix('cache_clear') && calls.join() === 'cache_clear,self_attrib_purge' &&
+    shown.subline.includes('仅部分完成') && shown.subline.includes('清理失败'), '两步清理必须展示第二步失败');
+  assert(!await q.execQuickHealthFix('clsact_mode_set always') && shown.subline.includes('on 已保存 · 待同步') &&
+    shown.subline.includes(messages.at(-1)[0]), '体检设置与独立入口状态一致');
+  response = { ok: true, status: 'partial', detail: '上行失败' };
+  assert(!await q.execQuickHealthFix('dataplane_verify_run') && shown.subline.includes('上行失败'), '体检重下发不能忽略部分结果');
+  response = { ok: true, status: 'verified' };
+  health = new Error('后端暂不可达');
+  assert(!await q.execQuickHealthFix('restart_service') && shown._err.includes('复测失败') &&
+    S.quickHealth._err === shown._err && messages.at(-1)[1] === 'warn', '复测失败必须覆盖旧正常快照并允许重试');
+  health = { cards: [{ id: 'system' }] };
+  assert(await q.execQuickHealthFix('dataplane_verify_run') && shown.subline.includes('已核验'), '有确认并复测时才报告完成');
 };
 
 async function main() {
