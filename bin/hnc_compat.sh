@@ -263,7 +263,7 @@ hnc_hotspot_unlock() {
 }
 hnc_hotspot_lock() {
     local now
-    case "$1" in radio|nat) ;; *) return 1 ;; esac
+    case "$1" in radio|nat|schedule) ;; *) return 1 ;; esac
     [ ! -L "$_HC_RUN" ] && [ -d "$_HC_RUN" ] || return 1
     now=$(date +%s) || return 1
     _HC_HS_LOCK="$_HC_RUN/hotspot_$1.lock"

@@ -171,6 +171,15 @@ hotspot_require_current() {
     exit 75
 }
 
+hotspot_boot_allowed() {
+    HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hotspot_schedule.sh" --check
+    case $? in
+        0) return 0 ;;
+        1) log "skip: outside hotspot window or not charging"; exit 0 ;;
+        *) log "schedule or power status unavailable"; exit 75 ;;
+    esac
+}
+
 case "$CMD" in
 
 generation) hnc_hotspot_generation; exit $? ;;
@@ -182,11 +191,7 @@ start|start-now)
     hotspot_require_current
     log "=== Hotspot autostart begin (cmd=$CMD) ==="
     # v5.12: 开机自启(start)先问定时/充电规则; 手动"立即开启"(start-now)不受限。
-    if [ "$CMD" = "start" ] && [ -f "$HNC_DIR/bin/hotspot_schedule.sh" ] \
-        && ! HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hotspot_schedule.sh" --check; then
-        log "skip: 不在热点定时时段内或未在充电(hotspot_time_* / hotspot_charging_only)"
-        exit 0
-    fi
+    if [ "$CMD" = start ]; then hotspot_boot_allowed; fi
 
     # ── 0. 读取用户配置（全部来自 rules.json）────────────────
     # v3.4.9: 删除充电限制 / 时间段限制(用户用不上,徒增配置复杂度)
@@ -208,10 +213,7 @@ start|start-now)
     if [ "$CMD" = start ] && [ -z "${2:-}" ]; then
         enabled=$(hotspot_top hotspot_auto hotspot_autostart false) || { log "hotspot config unavailable"; exit 2; }
         case "$enabled" in true|'"true"') ;; false|'"false"') log "skip: autostart disabled"; exit 0 ;; *) exit 2 ;; esac
-        if [ -f "$HNC_DIR/bin/hotspot_schedule.sh" ] && ! HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hotspot_schedule.sh" --check; then
-            log "skip: schedule changed during boot delay"
-            exit 0
-        fi
+        hotspot_boot_allowed
     fi
 
     # 不在开机延迟期间持锁。停止请求先换代，再等当前命令结束。
@@ -239,6 +241,9 @@ start|start-now)
 
     # 只按帮助列出的安全类型尝试。未知回执必须先读回，不能继续重发。
     hotspot_require_current
+    if [ "${5:-}" = scheduled ]; then
+        HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hotspot_schedule.sh" --check || { log "schedule changed before dispatch"; exit 75; }
+    fi
     hnc_softap_probe
     CHAIN="$HNC_SOFTAP_CHAIN"
     USED=""; START_METHOD=""
@@ -315,7 +320,9 @@ stop)
 
 status)
     if [ -f "$HNC_DIR/bin/hnc_iface.sh" ]; then
-        candidate=$(HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hnc_iface.sh" get 2>/dev/null)
+        probe=get
+        [ "${2:-}" != --fresh ] || probe=detect
+        candidate=$(HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hnc_iface.sh" "$probe" 2>/dev/null)
         case $? in 0) [ -n "$candidate" ] || exit 75; echo 1 ;; 1) echo 0 ;; *) exit 75 ;; esac
     elif detect_ap_iface "" >/dev/null; then
         echo 1

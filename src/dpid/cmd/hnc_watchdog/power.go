@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/activity"
+	"hnc.io/dpid/runfs"
 )
 
 const (
@@ -295,8 +296,8 @@ type scheduleCfg struct {
 }
 
 func parseHHMM(s string) int {
-	h, m, ok := strings.Cut(strings.TrimSpace(s), ":")
-	if !ok {
+	h, m, ok := strings.Cut(s, ":")
+	if !ok || len(h) < 1 || len(h) > 2 || len(m) != 2 || strings.Trim(h+m, "0123456789") != "" {
 		return -1
 	}
 	hh, e1 := strconv.Atoi(h)
@@ -309,17 +310,31 @@ func parseHHMM(s string) int {
 
 func parseScheduleCfg(b []byte) scheduleCfg {
 	var f struct {
-		TimeOn   bool            `json:"hotspot_time_enable"`
+		TimeOn   json.RawMessage `json:"hotspot_time_enable"`
 		Start    string          `json:"hotspot_time_start"`
 		End      string          `json:"hotspot_time_end"`
-		ChargeOn bool            `json:"hotspot_charging_only"`
+		ChargeOn json.RawMessage `json:"hotspot_charging_only"`
 		Override json.RawMessage `json:"hotspot_iface"`
 	}
 	c := scheduleCfg{Start: -1, End: -1}
 	if json.Unmarshal(b, &f) != nil {
 		return c
 	}
-	c.TimeOn, c.ChargeOn = f.TimeOn, f.ChargeOn
+	enabled := func(raw json.RawMessage) (bool, bool) {
+		switch string(raw) {
+		case "true", `"true"`:
+			return true, true
+		case "", "false", `"false"`:
+			return false, true
+		}
+		return false, false
+	}
+	t, tok := enabled(f.TimeOn)
+	charge, cok := enabled(f.ChargeOn)
+	if !tok || !cok {
+		return c
+	}
+	c.TimeOn, c.ChargeOn = t, charge
 	c.Start, c.End = parseHHMM(f.Start), parseHHMM(f.End)
 	var iface string
 	if len(f.Override) == 0 || json.Unmarshal(f.Override, &iface) == nil {
@@ -335,9 +350,9 @@ func (c scheduleCfg) nextBoundary(now time.Time) time.Duration {
 		return -1
 	}
 	best := time.Duration(-1)
-	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	// HH:MM 是当地钟表时间，夏令时切换日不是从午夜起加固定秒数。
 	for _, m := range []int{c.Start, c.End} {
-		at := day.Add(time.Duration(m)*time.Minute + 2*time.Second)
+		at := time.Date(now.Year(), now.Month(), now.Day(), m/60, m%60, 2, 0, now.Location())
 		if !at.After(now) {
 			at = at.AddDate(0, 0, 1)
 		}
@@ -353,37 +368,65 @@ type hotspotScheduler struct {
 	lastRun time.Time
 	cfg     scheduleCfg
 	cfgAt   time.Time
-	cfgMod  time.Time
+	cfgFile os.FileInfo
+	workers *sync.WaitGroup
+	running bool
+	retryAt time.Time
+	retried bool
+	root    string
 }
 
-var hsSched = &hotspotScheduler{}
+var hsSched = &hotspotScheduler{root: hncDir}
 
 func (h *hotspotScheduler) config(now time.Time) scheduleCfg {
-	path := dataDir + "/rules.json"
-	st, err := os.Stat(path)
-	if err != nil {
+	base := h.root
+	if base == "" {
+		base = hncDir
+	}
+	path := base + "/data/rules.json"
+	st, err := os.Lstat(path)
+	const maxRules = 8 << 20
+	if err != nil || !runfs.ValidRegular(st) || st.Size() <= 0 || st.Size() > maxRules {
+		h.cfgFile = nil
 		h.cfg = scheduleCfg{Start: -1, End: -1}
 		return h.cfg
 	}
-	if !st.ModTime().Equal(h.cfgMod) || now.Sub(h.cfgAt) > 10*time.Minute {
-		if b, err := os.ReadFile(path); err == nil && len(b) < 8<<20 {
-			h.cfg = parseScheduleCfg(b)
-		} else {
-			h.cfg.filterNonAP = false
-		}
-		h.cfgMod, h.cfgAt = st.ModTime(), now
+	if h.cfgFile != nil && os.SameFile(st, h.cfgFile) && st.Size() == h.cfgFile.Size() &&
+		st.ModTime().Equal(h.cfgFile.ModTime()) && !now.Before(h.cfgAt) && now.Sub(h.cfgAt) < 10*time.Minute {
+		return h.cfg
 	}
+	// 设备状态同秒写入、同长度替换也必须重新读取。只按定时字段变化安排首轮检查。
+	b, err := runfs.ReadRegularTail(path, st, maxRules)
+	if err != nil {
+		h.cfgFile = nil
+		h.cfg = scheduleCfg{Start: -1, End: -1}
+		return h.cfg
+	}
+	c := parseScheduleCfg(b)
+	if c.TimeOn != h.cfg.TimeOn || c.ChargeOn != h.cfg.ChargeOn || c.Start != h.cfg.Start || c.End != h.cfg.End {
+		h.lastRun, h.retryAt, h.retried = time.Time{}, time.Time{}, false
+	}
+	h.cfg, h.cfgFile, h.cfgAt = c, st, now
 	return h.cfg
 }
 
-// maxSleep 主循环最多睡多久才能赶上下一个需要执行的时刻; -1 = 不约束。
+// 定时与充电条件可以同时打开。取较早的边界或补偿时刻；没有调度工作时不附加唤醒。
 func (h *hotspotScheduler) maxSleep(now time.Time) time.Duration {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	c := h.config(now)
+	if h.running || !c.TimeOn && !c.ChargeOn {
+		return -1
+	}
 	best := c.nextBoundary(now)
-	if c.ChargeOn {
+	if h.lastRun.IsZero() || h.lastRun.After(now) {
+		return time.Second
+	}
+	if c.ChargeOn || !h.retryAt.IsZero() {
 		left := scheduleChargeEvery - now.Sub(h.lastRun)
+		if !h.retryAt.IsZero() {
+			left = h.retryAt.Sub(now)
+		}
 		if left < time.Second {
 			left = time.Second
 		}
@@ -394,33 +437,78 @@ func (h *hotspotScheduler) maxSleep(now time.Time) time.Duration {
 	return best
 }
 
-// runIfDue 两项都没开 → 不跑(脚本本身也会立刻退出, 但省一次 fork)。
-// 时段开关: 跨过边界后、或距上次超过 scheduleFallback 时跑; 充电模式: 每 scheduleChargeEvery 跑。
-// 脚本自身是边沿触发(只在状态切换时动作), 多跑一次无副作用。
+func scheduleGeneration(path string) (string, error) {
+	b, err := runfs.ReadRegular(path, 33)
+	if os.IsNotExist(err) {
+		return "none", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	token := strings.TrimSuffix(string(b), "\n")
+	if len(token) != 32 || strings.Trim(token, "0123456789abcdef") != "" {
+		return "", errors.New("invalid hotspot cancellation generation")
+	}
+	return token, nil
+}
+
+// 只由主循环调用。返回前将按需启动的任务加入同一个 WaitGroup，
+// 这样主循环退出后不会与等待回收的 Wait 并发添加新任务。
 func (h *hotspotScheduler) runIfDue(now time.Time) {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	c := h.config(now)
-	due := false
-	switch {
-	case c.ChargeOn:
-		due = now.Sub(h.lastRun) >= scheduleChargeEvery-2*time.Second
-	case c.TimeOn:
-		due = h.lastRun.IsZero() || now.Sub(h.lastRun) >= scheduleFallback || crossedBoundary(c, h.lastRun, now)
-	}
-	if due {
-		h.lastRun = now
-	}
-	h.mu.Unlock()
-	if !due {
+	if h.running || h.workers == nil || !c.TimeOn && !c.ChargeOn {
 		return
 	}
-	script := binDir + "/hotspot_schedule.sh"
-	if _, err := os.Stat(script); err != nil {
+	boundary := c.TimeOn && crossedBoundary(c, h.lastRun, now)
+	retry := !h.retryAt.IsZero() && !h.retryAt.After(now)
+	due := boundary || retry || h.lastRun.IsZero() || h.lastRun.After(now) ||
+		c.ChargeOn && now.Sub(h.lastRun) >= scheduleChargeEvery-2*time.Second ||
+		c.TimeOn && now.Sub(h.lastRun) >= scheduleFallback
+	if !due || !boundary && h.retryAt.After(now) || watchdogShouldStop() {
 		return
 	}
-	touchMainLoopStep()
-	runScriptFn(script)
-	touchMainLoopStep()
+	h.lastRun, h.running, h.retryAt = now, true, time.Time{}
+	if boundary {
+		h.retried = false
+	}
+	root := h.root
+	if root == "" {
+		root = hncDir
+	}
+	script := root + "/bin/hotspot_schedule.sh"
+	generation, err := scheduleGeneration(root + "/run/hotspot.cancel")
+	if isWatchdogStopping() {
+		h.running = false
+		return
+	}
+	h.workers.Go(func() {
+		if err == nil && !watchdogShouldStop() {
+			if st, e := os.Lstat(script); e != nil || !runfs.ValidRegular(st) {
+				err = errors.New("hotspot scheduler script missing or invalid")
+			} else {
+				// 系统热点初始化可能超过普通脚本的 15 秒上限。
+				// 整组子进程跟随看门狗取消，主循环仍然可以处理其他网络事件。
+				err = runBoundedShellScript(120*time.Second, script, "--edge", generation)
+			}
+		}
+		if err != nil && !isWatchdogStopping() {
+			logf("hotspot schedule: %v", err)
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.running = false
+		if !h.lastRun.Equal(now) {
+			return
+		}
+		if err != nil && !h.retried {
+			h.retryAt = now.Add(scheduleChargeEvery)
+			h.retried = true
+		} else {
+			h.retried = false
+		}
+	})
 }
 
 // crossedBoundary 上次执行到现在之间是否跨过了某个时段边界。
