@@ -1,12 +1,13 @@
 // stats_health.go — v5.21 GET /api/stats_health: 统计链路健康一览(缓存 30 秒)
 //
-// 汇总各统计口径是否可信, 便宜(只读 /proc、两次 iptables -L、文件 mtime; 不跑 dumpsys,
+// 汇总各统计口径是否可信, 便宜(只读 /proc、两次 iptables -L、原始采样尾部; 不跑 dumpsys,
 // 系统统计相关字段取 stats_calibration.go 后台对账的缓存):
 //   precise_mode               conntrack DESTROY 事件在线 且 nf_conntrack_acct=1
 //   ct_destroy_events_per_min  最近 ≥1 分钟窗口的事件速率(进程内计数差分)
 //   ct_poll_fallback           事件没订阅上/曾溢出丢失 → 按应用统计退回 10 秒轮询口径
 //   iptables_stats_ok          mangle FORWARD 挂着 -j HNC_STATS, 且热点有流量时计数在涨
-//   last_stats_sample_age      data/stats_raw.jsonl(stats_sample.sh)距今秒数
+//   last_stats_sample_age      最近有效原始样本距今秒数，无法核实时为 null
+//   stats_sample_status / stats_sample_reason  采样时效、可用性及原因
 //   clock_sane                 clock_guard 判定
 //   offload_guard_active       run/offload_guard.json fallback_active
 //   offload_gap_pct / netstats_available  来自最近一次对账
@@ -15,13 +16,18 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+
+	"hnc.io/dpid/output"
 )
 
 const (
@@ -48,7 +54,7 @@ type shInput struct {
 	IptStalled   bool
 	HotspotUp    bool
 	HsActive     bool  // 最近窗口热点口有流量
-	SampleAge    int64 // -1 = 无文件
+	SampleAge    int64 // -1 = 暂无可核实的年龄
 	ClockSane    bool
 	GuardKnown   bool
 	GuardActive  bool
@@ -211,8 +217,131 @@ func (s *server) shEnvDefault() shEnv {
 	}
 }
 
+// 归档会重写原始文件。只认最后一条可用记录的 ts，保留实测零值和无结尾换行的完整行。
+// 多读一个边界字节，防止把截断行里恰好形似 JSON 的后缀当成样本。
+const shTailBytes = 64 << 10
+
+func shSampleTail(b []byte, now int64) (int64, string, string) {
+	bad := false
+	cut := len(b) > shTailBytes
+	if cut {
+		i := bytes.IndexByte(b, '\n')
+		if i < 0 {
+			return -1, "invalid", "invalid_rows"
+		}
+		b = b[i+1:]
+	}
+	for len(b) > 0 {
+		i := bytes.LastIndexByte(b, '\n')
+		line := bytes.TrimSpace(b[i+1:])
+		b = b[:max(i, 0)]
+		if len(line) == 0 {
+			continue
+		}
+		var row legacyStatsRow
+		if line[0] != '{' || !row.decode(line) || row.TS == nil || *row.TS <= 0 || row.Sampled != nil && !*row.Sampled {
+			bad = true
+			continue
+		}
+		if *row.TS > now {
+			return -1, "clock_untrusted", "future_ts"
+		}
+		age := now - *row.TS
+		if bad || row.Partial {
+			return age, "partial", "invalid_tail"
+		}
+		if age > shSampleStale {
+			return age, "stale", "stale"
+		}
+		return age, "ok", "ok"
+	}
+	if bad || cut {
+		return -1, "invalid", "invalid_rows"
+	}
+	return -1, "pending", "empty"
+}
+
+// 采样与归档使用目录锁，兼顾升级时只持有旧文件锁的写入者。
+// 只探测已有锁，不创建文件或在解码期间阻塞写入。
+func shSampleLock(dir string) error {
+	p := filepath.Join(dir, "run", "stats_raw.lock")
+	// 先避让已建目录的新版写入器，避免在其准备申请旧文件锁时与之竞争。
+	if st, err := os.Lstat(p + ".d"); err == nil {
+		if !st.IsDir() {
+			return os.ErrInvalid
+		}
+		return syscall.EWOULDBLOCK
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	f, _, err := output.OpenHistorySnapshot(p)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+func shSampleError(err error) (int64, string, string) {
+	switch {
+	case errors.Is(err, syscall.EWOULDBLOCK):
+		return -1, "busy", "locked"
+	case errors.Is(err, os.ErrInvalid), errors.Is(err, syscall.ELOOP):
+		return -1, "unavailable", "unsafe_file"
+	default:
+		return -1, "unavailable", "read_error"
+	}
+}
+
+func shLastSample(dir string, now int64, sane bool) (int64, string, string) {
+	if !sane {
+		return -1, "clock_untrusted", "clock_insane"
+	}
+	if err := shSampleLock(dir); err != nil {
+		return shSampleError(err)
+	}
+	path := filepath.Join(dir, "data", "stats_raw.jsonl")
+	f, size, err := output.OpenHistorySnapshot(path)
+	if os.IsNotExist(err) {
+		return -1, "pending", "missing"
+	}
+	if err != nil {
+		return shSampleError(err)
+	}
+	defer f.Close()
+	if size < 0 || size > maxRawStatsBytes {
+		return -1, "invalid", "too_large"
+	}
+	before, err := f.Stat()
+	if err != nil {
+		return shSampleError(err)
+	}
+	n := min(size, shTailBytes+1)
+	b := make([]byte, n)
+	_, readErr := f.ReadAt(b, size-n)
+	after, err := output.HistoryFileInfo(path)
+	if err != nil && !os.IsNotExist(err) {
+		return shSampleError(err)
+	}
+	if before.Size() != size || !sameStatusFile(before, after) {
+		return -1, "busy", "changed"
+	}
+	if err := shSampleLock(dir); err != nil {
+		return shSampleError(err)
+	}
+	if readErr != nil {
+		return shSampleError(readErr)
+	}
+	return shSampleTail(b, now)
+}
+
 // statsHealth 组装一次(调用方负责缓存)
 func statsHealth(hncDir string, env shEnv, st *shState, now time.Time) map[string]interface{} {
+	// 先取样本，避免等待外部命令期间新增的记录晚于本次检查的参考时间。
+	sane := clockSane(hncDir, now)
+	age, sampleStatus, sampleReason := shLastSample(hncDir, now.Unix(), sane)
 	cur := shSample{T: now.Unix()}
 	ctEvents.mu.Lock()
 	ctActive, ctErr := ctEvents.active, ctEvents.lastErr
@@ -301,12 +430,7 @@ func statsHealth(hncDir string, env shEnv, st *shState, now time.Time) map[strin
 	st.mu.Unlock()
 
 	var sampleAge interface{}
-	age := int64(-1)
-	if fi, err := os.Stat(filepath.Join(hncDir, "data", "stats_raw.jsonl")); err == nil {
-		age = now.Unix() - fi.ModTime().Unix()
-		if age < 0 {
-			age = 0
-		}
+	if age >= 0 {
 		sampleAge = age
 	}
 
@@ -330,7 +454,7 @@ func statsHealth(hncDir string, env shEnv, st *shState, now time.Time) map[strin
 	in := shInput{CtActive: ctActive, CtSleeping: ctSleeping, CtAcct: acct, CtLostRecent: lostRecent,
 		IptChecked: iptChecked, IptJump: iptJump, IptStalled: stalled,
 		HotspotUp: hs != "", HsActive: hsActive, SampleAge: age,
-		ClockSane: clockSane(hncDir, now), GuardKnown: guard != nil, GuardActive: guardActive,
+		ClockSane: sane, GuardKnown: guard != nil, GuardActive: guardActive,
 		GuardMode: guardMode, NetstatsMode: mode}
 	var gap interface{}
 	netstatsAvail := false
@@ -363,6 +487,8 @@ func statsHealth(hncDir string, env shEnv, st *shState, now time.Time) map[strin
 		"iptables_stalled":          stalled,
 		"hotspot_iface":             hs,
 		"last_stats_sample_age":     sampleAge,
+		"stats_sample_status":       sampleStatus,
+		"stats_sample_reason":       sampleReason,
 		"clock_sane":                in.ClockSane,
 		"offload_guard_active":      guardActive,
 		"offload_guard_known":       guard != nil,

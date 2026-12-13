@@ -146,7 +146,8 @@ func TestStatsHealthGather(t *testing.T) {
 	c := calInstall(dir, calEnv{})
 	defer func() { calReg.mu.Lock(); delete(calReg.m, dir); calReg.mu.Unlock() }()
 	c.last = &calResult{Status: "ok", NetstatsOK: true, OffloadGapPct: &gap, OffloadKind: "hw"}
-	os.WriteFile(filepath.Join(dir, "data", "stats_raw.jsonl"), []byte("{}\n"), 0o644)
+	writeFileT(t, filepath.Join(dir, "data", "stats_raw.jsonl"),
+		fmt.Sprintf(`{"ts":%d,"mac":"aa:00:00:00:00:01","rx":1,"tx":0}`, now.Unix()))
 	h = statsHealth(dir, env, st, now.Add(4*time.Minute))
 	if h["ct_poll_fallback"] != true || h["iptables_stats_ok"] != false || h["offload_gap_pct"] != 45.0 ||
 		h["netstats_available"] != true || h["last_stats_sample_age"] == nil {
