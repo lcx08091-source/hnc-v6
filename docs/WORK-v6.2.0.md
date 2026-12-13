@@ -6,6 +6,8 @@
 
 | 需求与原因 | 实现与复核 | 验证边界 |
 | --- | --- | --- |
+| 部分 Root Shell 忽略 PATH，内置 `tc` 无法读回 IPv6 过滤器。离线清理在撤销队列后中止 | `d4708ca` 按已选路径调用 `tc` 和 `ip`，限速、应用整形和 IPv6 同步共用同一选择逻辑。撤销失败时保留原快照和重放凭据 | `test_v6_sync_grace.sh` 新增 3 个回归。`4e2ad9b` 核对目标叶子、父类和双向时间值，兼容 Android 的小数毫秒输出。还需在不同 Root 管理器上确认实际命令来源 |
+| Android 16 Toybox 误删 `ap-br0` 中的连字符，导致新探测与真实接口名不一致 | `8a21446` 改正能力、统计、导出中的文本处理，模板写入与删除使用相同的精确控制字符集。保留旧键，无法可靠倒推已丢失的连字符 | `test_v5201_capability_probe.sh`、`test_json_set.sh`，以及 Android 通用内核和系统工具对照。厂商热点重建与实际转发仍待验 |
 | 已配对浏览器同时载入多个资源，单核竞态构建超过原请求时限 | `8fe4e67` 合并同会话的比对，逐请求复核。`TestSessionCheckSharing620` 覆盖成功、失败、过期和隔离 | 宿主临时会话，未实测手机功耗或管理器 WebView |
 | 撤销后仍可能使用旧鉴权结果，退出反馈和存储状态不一致 | `4f26089`、`1bcbf03` 复核会话，限定重试范围。`TestSessionChangesDuringVerification620`、`TestSessionRevokeReplay620`、`TestSessionIndependentRetry620`、`TestSessionQueueRecovery620` 和 `logout-revocation-feedback` | 临时目录、受控并发与本机接口。真机重启持久化和多浏览器复测见[真机指南](ANDROID-v6.2.0.md) |
 | 关闭退出告警时历史回退取消配对页导航，迟到的 DNS 日志替换告警并提前触发跳转 | `4e3fa1e` 丢弃退出时的旧日志响应，等待已发起的历史回退。复核发现回退比兜底定时器更慢时仍会取消导航，改为确认、等待与告警共用一层，离开时直接替换弹窗的历史条目 | `settings_lazy_contract.cjs` 核对告警保留和最终落点。回环 HTTP 与 HTTPS 另接临时 Go 服务，真实配对和退出，网络统计使用夹具 |
