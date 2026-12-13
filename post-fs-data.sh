@@ -66,7 +66,7 @@ if [ "$_hnc_hot" = 0 ]; then
 # 改动, ~100ms 内跑完 iptables init + tc init + tc restore.
 rm -f "$HNC_DIR/run/hnc_state" 2>/dev/null
 if [ -n "$_hnc_boot" ]; then
-rm -rf "$HNC_DIR/run/hnc_json.lock" "$HNC_DIR/run/json.lock" 2>/dev/null
+rm -rf "$HNC_DIR/run/hnc_json.lock" "$HNC_DIR/run/json.lock" "$HNC_DIR/run/.rollback-guard" 2>/dev/null
 # v5.12: 同理清掉其它"只对本次开机有效"的运行期状态(内核 tc/iptables 已全空):
 #   - run/lock(gate / per-MAC 锁)、tc_action.lock: 上次关机时若正持锁,目录连同
 #     旧 pid 留下;开机后 PID 被别的活进程复用 → hnc_lock 的 kill -0 判"持有者活着"

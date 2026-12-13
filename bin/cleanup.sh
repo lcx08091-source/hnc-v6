@@ -282,31 +282,12 @@ if [ -f "$HNC_DIR/bin/dns_takeover.sh" ]; then
     sh "$HNC_DIR/bin/dns_takeover.sh" remove >/dev/null 2>&1 || cleanup_error "cannot remove DNS takeover"
 fi
 
-_cleanup_ipt_plan() {
-    awk -v table="$1" -v mode="$MODE" '
-        BEGIN {
-            if(table=="mangle") list="HNC_PREROUTE_GUARD HNC_V6_EXPRESS HNC_V6_LEASH HNC_TUN_GUARD HNC_RESTORE HNC_MARK HNC_STATS HNC_TCPMSS HNC_APP_LIMIT HNC_APP_LIMIT_UP HNC_APP_LIMIT_DOWN HNC_APP_QOS_MARK HNC_APP_QOS HNC_APP_QOS_IP HNC_SAVE HNC_EGRESS_FIX"
-            if(table=="filter"){
-                list="HNC_SCALPEL HNC_ISOLATE HNC_CTRL HNC_WHITELIST HNC_QUIC HNC_QUIC_APPLIM HNC_V6_EXPRESS HNC_V6_LEASH HNC_CONNBLK HNC_CONNBLK_DNS HNC_ENCDNS HNC_ENCDNS_STRICT HNC_ENCDNS_DOT HNC_DNSTK_IN"
-                if(mode!="rules")list=list " HNC_SCALPEL_HOST HNC_SELF_UID HNC_SELF_DNS HNC_WEBUI"
-            }
-            if(table=="nat")list="HNC_DNSTK"
-            n=split(list, names, " ")
-            for(i=1;i<=n;i++)allowed[names[i]]=1
-        }
-        function owned(c){return c in allowed || (table=="mangle" && c~/^HNC_AL_C[0-9]+$/)}
-        $1=="-P" && $2~/^(INPUT|OUTPUT|FORWARD|PREROUTING|POSTROUTING)$/ {pol=1}
-        $1=="-N" && NF==2 && owned($2){defined[$2]=1}
-        $1=="-A" && $2~/^(INPUT|OUTPUT|FORWARD|PREROUTING|POSTROUTING)$/ && $(NF-1)~/^-[jg]$/ && owned($NF) {
-            if(NF==4) print "unlink",$2,$3,$4
-            else print "check",$2,$NF
-        }
-        END {
-            if(!pol)exit 2
-            for(c in defined)print "flush",c
-            for(c in defined)print "drop",c
-        }'
-}
+if [ -f "$HNC_DIR/bin/hnc_iptables_lifecycle.sh" ]; then
+    . "$HNC_DIR/bin/hnc_iptables_lifecycle.sh"
+else
+    cleanup_error "missing iptables lifecycle helper"
+    exit 1
+fi
 
 _cleanup_ipt_table() {
     local cmd=$1 table=$2 waitargs=$3 output plan op parent jump chain after
@@ -321,7 +302,7 @@ _cleanup_ipt_table() {
         cleanup_error "cannot inspect $cmd $table"
         return 1
     }
-    plan=$(printf '%s\n' "$output" | _cleanup_ipt_plan "$table") || { cleanup_error "unreadable $cmd $table"; return 1; }
+    plan=$(printf '%s\n' "$output" | hnc_ipt_cleanup_plan "$table" "$MODE") || { cleanup_error "unreadable $cmd $table"; return 1; }
     if [ -n "$plan" ]; then
         while read -r op parent jump chain; do
             # 所有参数均为上面生成的封闭格式，不执行或展开 -S 原文。
@@ -339,7 +320,7 @@ $plan
 EOF
         # shellcheck disable=SC2086
         output=$("$cmd" $waitargs -t "$table" -S 2>&1) || { cleanup_error "cannot verify $cmd $table"; return 1; }
-        after=$(printf '%s\n' "$output" | _cleanup_ipt_plan "$table") || { cleanup_error "unreadable $cmd $table after cleanup"; return 1; }
+        after=$(printf '%s\n' "$output" | hnc_ipt_cleanup_plan "$table" "$MODE") || { cleanup_error "unreadable $cmd $table after cleanup"; return 1; }
         if [ -n "$after" ]; then
             cleanup_error "remaining HNC jump in $cmd $table or owned chain not removed"
             return 1
