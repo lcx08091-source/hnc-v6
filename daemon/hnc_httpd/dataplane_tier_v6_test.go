@@ -59,7 +59,7 @@ func TestProbeDataplaneTierSelectionMatrix(t *testing.T) {
 	actor := NewDataplaneActor()
 	defer actor.Close()
 
-	// 1. Tier 1: offload 受控 + clsact BPF 就绪 + sch_fq 可用 + RTNetlink 可用
+	// 1. Tier 1: offload 受控 + clsact BPF 就绪 + sch_fq 可用 + RTNetlink 可用 + 模拟 EDT 就绪
 	withMockDPTierHooks(t, func(h *dpTierHooks) {
 		h.ifaceIndex = func(name string) (int, error) {
 			if name == "wlan2" {
@@ -73,7 +73,8 @@ func TestProbeDataplaneTierSelectionMatrix(t *testing.T) {
 			}
 			return true, true, true
 		}
-		h.offloadControlled = func(_, _ string) bool { return true }
+		h.edtReady = func(string, string) bool { return true }
+		h.offloadValidUntil = func(string, string) time.Time { return time.Now().Add(offloadSampleTTL) }
 		h.clsactPinnedReady = func(string, string) bool { return true }
 	})
 	if got := probeDataplaneTierOnActor(actor, dir, "wlan2"); got != DataplaneTierEDT {
@@ -88,7 +89,7 @@ func TestProbeDataplaneTierSelectionMatrix(t *testing.T) {
 	withMockDPTierHooks(t, func(h *dpTierHooks) {
 		h.ifaceIndex = func(_ string) (int, error) { return 11, nil }
 		h.probeKernel = func(_ int) (bool, bool, bool) { return true, true, false }
-		h.offloadControlled = func(_, _ string) bool { return true }
+		h.offloadValidUntil = func(string, string) time.Time { return time.Now().Add(offloadSampleTTL) }
 		h.schFQSysReady = func(_ string) bool { return false }
 	})
 	if got := probeDataplaneTierOnActor(actor, dir, "wlan2"); got != DataplaneTierNativeNetlink {
@@ -99,7 +100,7 @@ func TestProbeDataplaneTierSelectionMatrix(t *testing.T) {
 	withMockDPTierHooks(t, func(h *dpTierHooks) {
 		h.ifaceIndex = func(_ string) (int, error) { return 11, nil }
 		h.probeKernel = func(_ int) (bool, bool, bool) { return false, false, false }
-		h.offloadControlled = func(_, _ string) bool { return false }
+		h.offloadValidUntil = func(string, string) time.Time { return time.Time{} }
 	})
 	if got := probeDataplaneTierOnActor(actor, dir, "wlan2"); got != DataplaneTierAtomicBatch {
 		t.Fatalf("expected %s, got %s", DataplaneTierAtomicBatch, got)

@@ -910,13 +910,11 @@ func TestV6DataplaneAndLimitRegressions(t *testing.T) {
 	if _, err := os.Stat("/sys/module/sch_fq"); err != nil {
 		qDir := t.TempDir()
 		_ = os.MkdirAll(filepath.Join(qDir, "run"), 0o755)
-		_ = os.WriteFile(filepath.Join(qDir, "run", "qdisc_caps.json"),
-			[]byte(`{"schema":1,"available":["fq_codel","sfq"],"chosen":"fq_codel"}`), 0o644)
+		writeFileT(t, filepath.Join(qDir, "run", "qdisc_caps.json"), tierQdiscFixture(t, "fq_codel", "sfq"))
 		if defaultCheckSchFQSysReady(qDir) {
 			t.Fatal("defaultCheckSchFQSysReady must not match fq_codel as fq")
 		}
-		_ = os.WriteFile(filepath.Join(qDir, "run", "qdisc_caps.json"),
-			[]byte(`{"schema":1,"available":["fq_codel","fq"],"chosen":"fq_codel"}`), 0o644)
+		writeFileT(t, filepath.Join(qDir, "run", "qdisc_caps.json"), tierQdiscFixture(t, "fq_codel", "fq"))
 		if !defaultCheckSchFQSysReady(qDir) {
 			t.Fatal("defaultCheckSchFQSysReady should match available=[\"fq\"]")
 		}
