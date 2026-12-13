@@ -292,11 +292,12 @@ test_start "v5.40 T2-7: apply_app_limits 维护双栈 filter/HNC_QUIC_APPLIM (ic
 mock_setup
 v540_seed_al
 tc_app_bind "$HNC_TEST_DIR"
-# 有状态 iptables 替身在首次挂载前 -C 返回 1，挂载后可完整读回。\necho '{"version":1,"devices":{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","mark_id":5}}}' > "$HNC_TEST_DIR/data/rules.json"
+# 有状态 iptables 替身在首次挂载前 -C 返回 1，挂载后可完整读回。
+echo '{"version":1,"devices":{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","mark_id":5}}}' > "$HNC_TEST_DIR/data/rules.json"
 echo "aa:bb:cc:dd:ee:05 douyin 3" > "$HNC_TEST_DIR/data/app_limits.flat"
 printf '203.0.113.10 douyin aa:bb:cc:dd:ee:05\n2408:8000::99 douyin aa:bb:cc:dd:ee:05\n' > "$HNC_TEST_DIR/run/ip_app_map.flat"
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_limits.sh" >/dev/null 2>&1
-assert_mock_called "iptables|-w 2 -t filter -A HNC_QUIC_APPLIM -i wlan2 -m mac --mac-source aa:bb:cc:dd:ee:05 -d 203.0.113.10 -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable" && \
+assert_exit_zero "$?" && assert_mock_called "iptables|-w 2 -t filter -A HNC_QUIC_APPLIM -i wlan2 -m mac --mac-source aa:bb:cc:dd:ee:05 -d 203.0.113.10 -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable" && \
 assert_mock_called "ip6tables|-w 2 -t filter -A HNC_QUIC_APPLIM -i wlan2 -m mac --mac-source aa:bb:cc:dd:ee:05 -d 2408:8000::99 -p udp --dport 443 -j REJECT --reject-with icmp6-port-unreachable" && \
 assert_mock_called "iptables|-w 2 -t filter -I FORWARD 1 -j HNC_QUIC_APPLIM" && \
 assert_mock_called "ip6tables|-w 2 -t filter -I FORWARD 1 -j HNC_QUIC_APPLIM" && \

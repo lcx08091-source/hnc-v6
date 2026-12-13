@@ -182,3 +182,80 @@ func TestLimitScriptClearWithoutHotspotDoesNotClaimKernelCheck(t *testing.T) {
 		t.Fatalf("clear was not persisted: %s/%s", dn, up)
 	}
 }
+
+func TestLimitScriptRejectsAmbiguousDeviceIdentity(t *testing.T) {
+	for _, mode := range []string{"stale", "reused", "wrong-interface", "wrong-mac", "missing-online", "bad-json", "legacy-flat"} {
+		t.Run(mode, func(t *testing.T) {
+			dir, trace := limitScriptEnv(t)
+			const staleIP = "192.168.43.15"
+			raw := "{\"" + hnc08MAC + "\":{\"ip\":\"" + staleIP + "\","
+			switch mode {
+			case "stale":
+				raw += "\"last_seen\":1}}"
+			case "reused":
+				raw += "\"online\":true},\"" + slotMAC2 + "\":{\"ip\":\"" + staleIP + "\",\"online\":true}}"
+			case "wrong-interface":
+				raw += "\"iface\":\"wlan9\"}}"
+			case "wrong-mac":
+				raw += "\"mac\":\"" + slotMAC2 + "\"}}"
+			case "missing-online":
+				raw = "{\"" + hnc08MAC + "\":{\"name\":\"" + hnc08MAC + "\"}}"
+			case "bad-json":
+				raw = "{"
+			}
+			mockScriptExit(t, dir, "devices.flat", hnc08MAC+"\t"+staleIP+"\twlan2\n")
+			if mode == "legacy-flat" {
+				if e := os.Remove(filepath.Join(dir, "data", "devices.json")); e != nil {
+					t.Fatal(e)
+				}
+			} else {
+				limitTestDevices(t, dir, raw)
+			}
+			r := actionRuleSet(dir, map[string]string{"mac": hnc08MAC, "rate_down": "20mbit"})
+			calls := hnc08ScriptCalls(trace)
+			if mode == "legacy-flat" {
+				if !r.OK || r.Status != actionStatusApplied || !strings.Contains(calls, "iptables: mark "+staleIP+" "+hnc08MAC+" 9") {
+					t.Fatalf("legacy flat not resolved: %+v %q", r, calls)
+				}
+				return
+			}
+			if calls != "" {
+				t.Fatalf("untrusted client reached kernel: %q", calls)
+			}
+			if mode == "bad-json" {
+				if r.OK || r.Status != actionStatusFailed {
+					t.Fatalf("bad table accepted: %+v", r)
+				}
+				if d, u := hnc08Cfg(t, dir); d != "10" || u != "2" {
+					t.Fatalf("lost old rule: %s/%s", d, u)
+				}
+			} else if !r.OK || r.Status != actionStatusPendingSync {
+				t.Fatalf("offline preset result: %+v", r)
+			}
+		})
+	}
+}
+
+func TestLimitScriptClearDoesNotReuseFormerAddress(t *testing.T) {
+	dir, trace := limitScriptEnv(t)
+	limitTestDevices(t, dir, "{\""+hnc08MAC+"\":{\"online\":false},\""+slotMAC2+"\":{\"ip\":\""+hnc08IP+"\"}}")
+	r := actionRuleClear(dir, map[string]string{"mac": hnc08MAC})
+	calls := hnc08ScriptCalls(trace)
+	if !r.OK || !strings.Contains(calls, "iptables: unmark  "+hnc08MAC+" 9") || strings.Contains(calls, hnc08IP) {
+		t.Fatalf("reused former IPv4: %+v %q", r, calls)
+	}
+}
+
+func TestLimitScriptMixedTCReceiptsDoNotCommit(t *testing.T) {
+	dir, trace := limitScriptEnv(t)
+	if err := os.WriteFile(filepath.Join(dir, "bin", "tc_manager.sh"), []byte("echo LIMIT_VERIFY=verified\necho LIMIT_VERIFY=unknown\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := actionRuleClear(dir, map[string]string{"mac": hnc08MAC})
+	if r.OK || r.Status != actionStatusPartial || strings.Contains(hnc08ScriptCalls(trace), "unmark") {
+		t.Fatalf("contradictory receipts accepted: %+v %q", r, hnc08ScriptCalls(trace))
+	}
+	if d, u := hnc08Cfg(t, dir); d != "10" || u != "2" {
+		t.Fatalf("lost old rule: %s/%s", d, u)
+	}
+}
