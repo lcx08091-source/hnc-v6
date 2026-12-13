@@ -1669,18 +1669,10 @@ func (s *server) liveAppsByMAC() map[string][]map[string]interface{} {
 
 // actionQUICBlockSet v5.14: 「强制 QUIC 回落 TCP」开关(执行见 bin/quic_block_sync.sh)
 func actionQUICBlockSet(hncDir string, p map[string]string) actionResp {
-	r := actionSetTopBool(hncDir, "quic_block", p, "", "")
-	if !r.OK {
-		return r
+	if p["enabled"] != "true" && p["enabled"] != "false" {
+		return filterRejected("bad params", "enabled must be true/false")
 	}
-	rc, out := runBin(hncDir, "quic_block_sync.sh")
-	if rc != 0 {
-		return actionResp{OK: false, Error: "quic block sync failed", Detail: lastLine(strings.TrimSpace(out))}
-	}
-	if d := lastLine(strings.TrimSpace(out)); d != "" {
-		r.Detail = d
-	}
-	return r
+	return applyQUIC(hncDir, p["enabled"] == "true")
 }
 
 // ─── v5.16: 通话检测 ──────────────────────────────────────────────────

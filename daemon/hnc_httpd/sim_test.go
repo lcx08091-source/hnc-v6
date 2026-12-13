@@ -35,6 +35,10 @@ func simTestEnv(t *testing.T) (*server, string) {
 	script := "#!" + testShellBin() + "\necho \"$0 $*\" >> '" + marker + "'\necho 1\nexit 0\n"
 	for n := range names {
 		probe := script
+		if n == "whitelist_sync.sh" {
+			// 真机对照组仅有一台真实白名单设备，脚本回执必须匹配本次目标。
+			probe = strings.Replace(probe, "echo 1", "echo WHITELIST=on count=1", 1)
+		}
 		if n == "apply_device_rule.sh" {
 			// 真实 MAC 的对照组仍需满足脚本回执和持久化读回两层契约。
 			probe = "#!" + testShellBin() + "\necho \"$0 $*\" >> '" + marker + "'\n" + `

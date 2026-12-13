@@ -43,33 +43,15 @@ import (
 
 // ── 白名单 ────────────────────────────────────────────────────
 
-// syncWhitelist 让 rules.json 的白名单状态落到 iptables(bin/whitelist_sync.sh)。
-func syncWhitelist(hncDir string, prev actionResp) actionResp {
-	rc, out := runBin(hncDir, "whitelist_sync.sh")
-	out = strings.TrimSpace(out)
-	if rc != 0 {
-		return actionResp{OK: false, Error: "whitelist sync failed", Detail: lastLine(out)}
-	}
-	if d := lastLine(out); d != "" {
-		prev.Detail = d
-	}
-	return prev
-}
-
 func actionDeviceWhitelistSet(hncDir string, p map[string]string) actionResp {
 	mac := strings.ToLower(strings.TrimSpace(p["mac"]))
-	if !validMAC(mac) {
-		return actionResp{OK: false, Error: "bad params", Detail: "invalid mac"}
+	if !validMAC(mac) || mac == allHotspotMAC || isSimMAC(mac) {
+		return filterRejected("bad params", "invalid mac")
 	}
-	v := p["enabled"]
-	if v != "true" && v != "false" {
-		return actionResp{OK: false, Error: "bad params", Detail: "enabled must be true/false"}
+	if p["enabled"] != "true" && p["enabled"] != "false" {
+		return filterRejected("bad params", "enabled must be true/false")
 	}
-	if err := rulesStore.SetWhitelist(hncDir, mac, v == "true"); err != nil {
-		return actionResp{OK: false, Error: "write failed", Detail: strings.TrimSpace(err.Error())}
-	}
-	rulesStore.Invalidate(hncDir)
-	return syncWhitelist(hncDir, actionResp{OK: true})
+	return applyWhitelist(hncDir, mac, p["enabled"] == "true")
 }
 
 // ── QoS 策略(仅 root HTB 兼容链路时生效, 见 tc_manager.sh qos_*) ──
