@@ -2489,6 +2489,9 @@ case "$1" in
                 rc=1
             }
         fi
+        if [ "$rc" = 0 ]; then
+            printf 'RESTORE_VERIFY=verified iface=%s ifindex=%s\n' "$RESTORE_IFACE" "$RESTORE_IDX"
+        fi
         exit "$rc" ;;
     ensure_ingress)
         tc_action_lock ensure_ingress || exit 12

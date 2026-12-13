@@ -90,16 +90,8 @@ func isProtectedMAC(hncDir, mac string) bool {
 // 活跃时读 /sys/class/net/<iface>/address
 // 任何一步失败返 "" (caller 会 fail-open)
 func readHotspotIfaceMAC(hncDir string) string {
-	stateBytes, err := os.ReadFile(filepath.Join(hncDir, "run", "hnc_state"))
-	if err != nil {
-		return ""
-	}
-	state := strings.TrimSpace(string(stateBytes))
-	if !strings.HasPrefix(state, "ACTIVE:") {
-		return ""
-	}
-	iface := strings.TrimSpace(strings.TrimPrefix(state, "ACTIVE:"))
-	if !isValidHotspotIfaceName(iface) {
+	iface := readHotspotIfaceName(hncDir)
+	if iface == "" {
 		return ""
 	}
 	macBytes, err := os.ReadFile("/sys/class/net/" + iface + "/address")
@@ -254,7 +246,8 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// v5.40.0 T2.9: 纯只读数据面自检(不带 resync/repair 参数时)在全局写锁 actionMu 外执行, 避免阻塞控制操作
-	if req.Action == "dataplane_verify_run" && !dpParamTruthy(req.Params["resync"]) && !dpParamTruthy(req.Params["repair"]) {
+	manualRepair := req.Action == "dataplane_verify_run" && wantsDPRepair(req.Params)
+	if req.Action == "dataplane_verify_run" && !manualRepair {
 		if resp, ok := dispatchDPVerifyContext(r.Context(), s, req.Action, req.Params); ok {
 			st := http.StatusOK
 			if !resp.OK {
@@ -305,7 +298,11 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 	// they rely on each JSON file's atomic tmp+rename publish (see
 	// buildDevicesPayload), so a slow action cannot freeze the whole UI.
 	waitStart := time.Now()
-	if !s.lockActionForHTTP(w, r) {
+	if manualRepair {
+		if !s.lockRepairForHTTP(w, r) {
+			return
+		}
+	} else if !s.lockActionForHTTP(w, r) {
 		return
 	}
 	waited := time.Since(waitStart)
@@ -314,6 +311,9 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := func() actionResp {
 		defer s.actionMu.Unlock()
+		if manualRepair {
+			defer s.manualRepair.Store(false)
+		}
 		return dispatchAction(s, req.Action, req.Params, tid == "loopback" || isLoopbackRequest(r))
 	}()
 	if resp.OK {
@@ -1247,7 +1247,13 @@ func runBinInnerContext(parent context.Context, hncDir, script string, args ...s
 	// rc3 修 N-7: 按 script 分级超时. cleanup / hotspot 整条链耗时 30s+,
 	// 默认 10s 会在高负载下误杀 (比如并发 apply 多台设备时)
 	timeoutSec := execTimeoutSec
+	limit := commandTextLimit
 	switch script {
+	case "tc_manager.sh":
+		if len(args) > 0 && args[0] == "restore" {
+			// 与守护进程冷重放相同的边界。保留末行回执，超出上限视为无法核验。
+			timeoutSec, limit = 80, 64<<10
+		}
 	case "cleanup.sh":
 		timeoutSec = 60
 	case "hotspot_autostart.sh":
@@ -1265,10 +1271,13 @@ func runBinInnerContext(parent context.Context, hncDir, script string, args ...s
 		timeoutSec = 60
 	case "hnc_offload_guard.sh": // v5.18: apply 含 check_offload 5s 采样 + hotspotd IPC
 		timeoutSec = 25
+		if len(args) > 0 && args[0] == "apply" {
+			limit = 4096
+		}
 	case "json_doctor.sh":
 		timeoutSec = 20
 	}
-	return execHelper(parent, hncDir, script, args, true, timeoutSec, commandTextLimit)
+	return execHelper(parent, hncDir, script, args, true, timeoutSec, limit)
 }
 
 // actionDPIRebind · v5.3.0-rc17
@@ -1295,7 +1304,7 @@ func actionDPIRebind(hncDir string, p map[string]string) actionResp {
 // readHotspotIfaceName reads the current active hotspot interface from hnc_state.
 // Returns empty string if not active or unreadable. (回移自 5.9.91 分叉)
 func readHotspotIfaceName(hncDir string) string {
-	stateBytes, err := os.ReadFile(filepath.Join(hncDir, "run", "hnc_state"))
+	stateBytes, _, err := readBackupRegular(filepath.Join(hncDir, "run", "hnc_state"), 128)
 	if err != nil {
 		return ""
 	}

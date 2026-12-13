@@ -58,7 +58,31 @@ func (s *server) rejectExpiredAction(w http.ResponseWriter, r *http.Request) boo
 		writeActionResp(w, http.StatusServiceUnavailable, actionResp{Error: "service shutting down", Detail: "服务正在停止，未执行"})
 		return true
 	}
+	if s.manualRepair.Load() {
+		writeActionResp(w, http.StatusConflict, actionResp{Error: "repair_busy", Detail: "限速修复进行中，本次操作未提交，请稍后重试"})
+		return true
+	}
 	return false
+}
+
+// 恢复可能涉及多台设备。只延长已获得独占权的这次响应，保留普通请求的写超时。
+// 不让其它点击在长事务后突然写入，也不排队启动第二次全量恢复。
+func (s *server) lockRepairForHTTP(w http.ResponseWriter, r *http.Request) bool {
+	if !s.actionMu.TryLock() {
+		writeActionResp(w, http.StatusConflict, actionResp{Error: "repair_busy", Detail: "有其他操作正在提交，请稍后再修复限速"})
+		return false
+	}
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(170 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		s.actionMu.Unlock()
+		writeActionResp(w, http.StatusServiceUnavailable, actionResp{Error: "repair unavailable", Detail: "无法设置修复超时，本次操作未执行"})
+		return false
+	}
+	if s.rejectExpiredAction(w, r) {
+		s.actionMu.Unlock()
+		return false
+	}
+	s.manualRepair.Store(true)
+	return true
 }
 
 // 热路径无等待、无额外 goroutine。只在排队阶段可取消。

@@ -50,6 +50,7 @@ cat > "$rules" <<'JSON'
 JSON
 restore_call
 if [ "$rc" = 0 ] && [ ! -f "$pending" ] && [ ! -f "$partial" ] &&
+   [ "$(tail -n 1 "$HNC_DIR/restore.log")" = 'RESTORE_VERIFY=verified iface=wlan2 ifindex=5' ] &&
    grep -q 'ipt|mark 192.168.43.5 aa:bb:cc:dd:ee:05 5' "$MOCK_LOG" &&
    [ "$(grep -c '^ipt|blacklist_add .*aa:bb:cc:dd:ee:0' "$MOCK_LOG")" = 2 ] &&
    grep -qx 3250kbit "$HNC_DIR/tc-wlan2.rate" && grep -qx 1750kbit "$HNC_DIR/tc-ifb0.rate" &&

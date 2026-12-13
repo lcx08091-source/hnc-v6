@@ -44,6 +44,7 @@ type server struct {
 	blackboxRecordedTicks    atomic.Int64
 	blackboxLoopMode         atomic.Int32
 	draining                 atomic.Bool
+	manualRepair             atomic.Bool
 
 	blackboxWakeOnce       sync.Once
 	blackboxWakeCh         chan struct{}
