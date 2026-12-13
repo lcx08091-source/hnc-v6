@@ -28,12 +28,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -931,6 +933,9 @@ func evalCompute(hncDir string, days int, now time.Time) dpiEvalResult {
 
 // 旧缓存没有来源摘要，按旧输入格式重新计算，防止跨设备恢复把旧结果当作当前记录。
 func evalGet(hncDir string, days int, refresh bool, now time.Time) dpiEvalResult {
+	evalRequests.RLock()
+	defer evalRequests.RUnlock()
+
 	if !refresh && selfFGEnabled(hncDir) {
 		if tag := evalSourceTag(hncDir, days, now); tag != "" {
 			cached, _ := dpiEvalCache.Load().(dpiEvalResult)
@@ -979,43 +984,117 @@ func (s *server) apiDPIEval(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-// actionDPIEvalClear 删除 data/self_studio/ 与旧版 run/ 下的所有 label_samples.* / self_fg.* / dpi_eval.json(§T4)。
+// 避免清理后仍有上一轮请求将内存或磁盘评估结果写回。清理只尝试一次，
+// 不在串行写队列内等待尚未结束的评估。
+var evalRequests sync.RWMutex
+
 func actionDPIEvalClear(hncDir string) actionResp {
-	n := 0
-	anyRead := false
-	var lastErr error
-	for _, dir := range selfStudioScanDirs(hncDir) {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			if os.IsNotExist(err) {
-				anyRead = true
-				continue
-			}
-			lastErr = err
+	if !evalRequests.TryLock() {
+		return actionResp{Error: "conflict", Detail: "自评正在读取样本，请稍后重试。", Status: actionStatusFailed,
+			Steps: map[string]string{"data": actionStepSkipped, "run": actionStepSkipped, "cache": actionStepSkipped}}
+	}
+	defer evalRequests.Unlock()
+	data, n := clearEvalDir(selfStudioDir(hncDir))
+	run, m := clearEvalDir(filepath.Join(hncDir, "run"))
+	dpiEvalCache.Store(dpiEvalResult{})
+	result := actionResp{Steps: map[string]string{"data": data, "run": run, "cache": actionStepVerified}}
+	if data == actionStepVerified && run == actionStepVerified {
+		result.OK = true
+		result.Status = actionStatusVerified
+		result.Detail = "removed " + strconv.Itoa(n+m) + " file(s)"
+	} else {
+		result.Error = "dpi_eval_clear_incomplete"
+		result.Status = actionStatusFailed
+		if n+m > 0 {
+			result.Status = actionStatusPartial
+		}
+		result.Detail = fmt.Sprintf("已移除 %d 个文件，仍有记录无法确认。请检查样本目录或等待写入结束后再试。", n+m)
+	}
+	return result
+}
+
+// 只识别本机自评当前及旧版的确切文件名。日期不合法的同前缀文件不属于本操作。
+func evalOwnedName(name string) bool {
+	if name == "dpi_eval.json" || name == "label_samples.stats.json" {
+		return true
+	}
+	kind, rest, ok := strings.Cut(name, ".")
+	if !ok {
+		return false
+	}
+	day, ext, ok := strings.Cut(rest, ".")
+	return ok && validSampleDate(day) && (kind == "self_fg" && ext == "jsonl" ||
+		kind == "label_samples" && (ext == "jsonl" || ext == "capped"))
+}
+
+func clearEvalDir(dir string) (string, int) {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == "/" {
+		return actionStepFailed, 0
+	}
+	for p := dir; p != "/"; p = filepath.Dir(p) {
+		if err := backupDirCheck(p, false); err != nil && !os.IsNotExist(err) {
+			return actionStepFailed, 0
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if os.IsNotExist(err) {
+		return actionStepVerified, 0
+	}
+	if err != nil {
+		return actionStepFailed, 0
+	}
+	defer root.Close()
+	opened, err := root.Stat(".")
+	if err != nil {
+		return actionStepFailed, 0
+	}
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return actionStepFailed, 0
+	}
+	count := 0
+	failed := false
+	for _, e := range entries {
+		if !evalOwnedName(e.Name()) {
 			continue
 		}
-		anyRead = true
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
-			}
-			name := e.Name()
-			del := name == "dpi_eval.json" ||
-				name == "label_samples.stats.json" ||
-				(strings.HasPrefix(name, "label_samples.") &&
-					(strings.HasSuffix(name, ".jsonl") || strings.HasSuffix(name, ".capped"))) ||
-				(strings.HasPrefix(name, "self_fg.") && strings.HasSuffix(name, ".jsonl"))
-			if !del {
-				continue
-			}
-			if os.Remove(filepath.Join(dir, name)) == nil {
-				n++
-			}
+		info, err := e.Info()
+		if err != nil || !runfs.ValidRegular(info) || !removeEvalFile(root, dir, info) {
+			failed = true
+			continue
 		}
+		count++
 	}
-	if !anyRead && lastErr != nil {
-		return actionResp{OK: false, Error: "read studio dir failed", Detail: lastErr.Error()}
+	current, err := os.Lstat(dir)
+	if failed || err != nil || !os.SameFile(opened, current) {
+		if count > 0 {
+			return actionStepPartial, count
+		}
+		return actionStepFailed, 0
 	}
-	dpiEvalCache.Store(dpiEvalResult{}) // 清缓存, 下次请求重新算
-	return actionResp{OK: true, Detail: "removed " + strconv.Itoa(n) + " file(s)"}
+	return actionStepVerified, count
+}
+
+// 使用与样本写者相同的文件锁。正在追加、已有别名、名称被替换都保留并报告。
+// 删除只针对本批次的文件。如果采集已产生同名新文件，不追着清理新一代。
+func removeEvalFile(root *os.Root, dir string, before os.FileInfo) bool {
+	name := before.Name()
+	f, _, err := output.OpenHistorySnapshot(filepath.Join(dir, name))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		return false
+	}
+	locked, err := f.Stat()
+	if err != nil || !runfs.ValidRegular(locked) || !sameStatusFile(before, locked) {
+		return false
+	}
+	current, err := root.Lstat(name)
+	if err != nil || !sameStatusFile(locked, current) || root.Remove(name) != nil {
+		return false
+	}
+	after, err := root.Lstat(name)
+	return os.IsNotExist(err) || err == nil && !os.SameFile(locked, after)
 }
