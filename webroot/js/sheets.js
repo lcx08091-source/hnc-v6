@@ -1006,49 +1006,68 @@ function openQuickHealthSheet(forceRefresh) {
 function execQuickHealthFix(fixActRaw, fixParamsObj, btnEl) {
   var parsedParams = fixParamsObj;
   if (typeof fixParamsObj === 'string' && fixParamsObj) {
-    try { parsedParams = JSON.parse(fixParamsObj); } catch (_) { parsedParams = null; }
+    try { parsedParams = JSON.parse(fixParamsObj); }
+    catch (_) { toast('体检参数不可读，请刷新后重试', 'err'); return Promise.resolve(false); }
   }
   var spec = qhParseActionSpec(fixActRaw, parsedParams);
-  if (!spec) { toast('不支持的修复动作', 'err'); return Promise.resolve(false); }
+  if (!spec || (!Object.prototype.hasOwnProperty.call(QH_FIX_LABELS, spec.name) && spec.name !== 'conn_block_del')) {
+    toast('不支持的修复动作', 'err');
+    return Promise.resolve(false);
+  }
+  var label = QH_FIX_LABELS[spec.name] || '解除连接封锁';
+  var feedback = function (r) {
+    var status = r && r.status;
+    var ok = !!r && r.ok === true && (!status || status === 'applied' || status === 'verified');
+    var state = status === 'partial' ? '仅部分完成' : status === 'pending_sync' ? '待同步' :
+      !ok ? '执行未确认' : status === 'verified' ? '已核验' : '请求已下发';
+    var text = label + ' · ' + state;
+    if (r && typeof r.detail === 'string' && r.detail && r.detail.length < 100 && r.detail.charAt(0) !== '{') text += ' · ' + r.detail;
+    return { ok: ok, text: text, tone: ok ? 'ok' : status === 'failed' ? 'err' : 'warn' };
+  };
   var runChain = function () {
+    if (spec.name === 'clsact_mode_set') return changeGuardMode(spec.params.mode);
     return api.action(spec.name, spec.params).then(function (res) {
-      if (spec.name === 'self_attrib_purge') {
-        return api.action('cache_clear', {}).catch(function () {}).then(function () { return res; });
-      }
-      if (spec.name === 'cache_clear') {
-        return api.action('self_attrib_purge', {}).catch(function () {}).then(function () { return res; });
-      }
-      return res;
+      var first = feedback(res);
+      var next = spec.name === 'self_attrib_purge' ? 'cache_clear' : spec.name === 'cache_clear' ? 'self_attrib_purge' : '';
+      if (!next || !first.ok) return first;
+      var incomplete = function (why) {
+        return { ok: false, text: label + '仅部分完成 · ' + QH_FIX_LABELS[next] + '未确认 · ' + why, tone: 'warn' };
+      };
+      return api.action(next, {}).then(function (r) {
+        return feedback(r).ok ? first : incomplete(r.detail || r.status || '回包无效');
+      }, function (e) { return incomplete(errText(e)); });
     });
   };
-  var p = btnEl && typeof busyWhile === 'function' ? busyWhile(btnEl, runChain()) : runChain();
-  return p.then(function (res) {
-    var okTxt = (QH_FIX_LABELS[spec.name] || '修复操作') + '已执行';
-    if (res && res.detail && typeof res.detail === 'string' && res.detail.length < 60 && res.detail.charAt(0) !== '{') okTxt += ' · ' + res.detail;
-    toast(okTxt);
-    var waitMs = spec.name === 'restart_service' ? 2200 : (spec.name === 'hotspot_start' ? 1500 : 250);
-    return new Promise(function (resolve) {
-      setTimeout(function () {
-        Promise.all([
-          api.get('/api/health_check', { refresh: 1 }, { timeout: 12000 }).then(function (hr) {
-            S.quickHealth = hr || {};
-            if ($('#sheet') && $('#sheet').classList.contains('show') && $('#sheet').dataset.kind === 'quick-health') {
-              renderQuickHealthSheet(S.quickHealth, true);
-            }
-          }).catch(function () {}),
-          typeof loadLive === 'function' ? loadLive().catch(function () {}) : Promise.resolve(),
-          typeof loadConfig === 'function' ? loadConfig().catch(function () {}) : Promise.resolve()
-        ]).then(function () {
-          if (S.page === 'settings' && typeof renderSettings === 'function') renderSettings(false);
-          else if (S.page === 'devices' && typeof renderDevices === 'function') renderDevices(false);
-          resolve(true);
-        });
-      }, waitMs);
+  var run = runChain().catch(function (e) {
+    if (e.body && (e.body.status === 'partial' || e.body.status === 'pending_sync')) return feedback(e.body);
+    return { ok: false, text: label + '未确认 · ' + errText(e), tone: 'err' };
+  }).then(function (result) {
+    toast(result.text, result.tone);
+    var waitMs = !result.ok ? 0 : spec.name === 'restart_service' ? 2200 : spec.name === 'hotspot_start' ? 1500 : 250;
+    return new Promise(function (resolve) { setTimeout(resolve, waitMs); }).then(function () {
+      return Promise.all([
+        api.get('/api/health_check', { refresh: 1 }, { timeout: 12000 }).then(function (hr) {
+          if (!hr || !qhPickCards(hr).length) throw new Error('未收到完整体检结果');
+          return Object.assign({}, hr, { subline: result.text + (hr.subline ? ' · ' + hr.subline : '') });
+        }).catch(function (e) { return { _err: result.text + ' · 复测失败 · ' + errText(e) }; }),
+        typeof loadLive === 'function' ? loadLive().catch(function () {}) : Promise.resolve(),
+        typeof loadConfig === 'function' ? loadConfig().catch(function () {}) : Promise.resolve()
+      ]);
+    }).then(function (values) {
+      var hr = values[0];
+      S.quickHealth = hr;
+      var sh = $('#sheet');
+      if (sh && sh.classList.contains('show') && sh.dataset.kind === 'quick-health') renderQuickHealthSheet(hr, true);
+      if (hr._err) toast(hr._err, 'warn');
+      if (S.page === 'settings' && typeof renderSettings === 'function') renderSettings(false);
+      else if (S.page === 'devices' && typeof renderDevices === 'function') renderDevices(false);
+      return result.ok && !hr._err;
     });
   }).catch(function (e) {
     toast(errText(e), 'err');
     return false;
   });
+  return btnEl && typeof busyWhile === 'function' ? busyWhile(btnEl, run) : run;
 }
 function jumpQuickHealthTarget(target, cardId) {
   var t = String(target || '').trim();

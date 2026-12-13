@@ -1833,7 +1833,12 @@ document.addEventListener('click', function (e) {
     else if (k === 'pu-period') { S.puPeriod = v; refreshPU(); }
     else if (k === 'dflt') { S.dpiFilter = v; paintClients(); }
     else if (k === 'fxp') { if (v === 'off') { S.motion = false; LS.set('hnc6.motion', '0'); } else { S.motion = true; LS.set('hnc6.motion', '1'); FX = Object.assign({}, FX_PRESETS[v]); saveFx(); } fxRefresh(); toast('动画效果：' + FXP_T[v]); }
-    else if (k === 'guard-mode') { busyWhile(q, api.action('clsact_mode_set', { mode: v }, { timeout: 30000, maxTime: 28 })).then(function (r) { var g = detailJSON(r); S.cfg.clsact_bpf_mode = v; if (g && typeof g === 'object') { S.cfg.offload_guard = g; applyOffloadStatus({ offload_guard: g }); } S.clsact = null; toast('硬件加速兜底：' + q.textContent); if (S.page === 'settings') renderSettings(false); }).catch(function (e) { toast(errText(e), 'err'); if (S.page === 'settings') renderSettings(false); }); }
+    else if (k === 'guard-mode') {
+      busyWhile(q, changeGuardMode(v)).then(function (result) {
+        toast(result.text, result.tone);
+        if (S.page === 'settings') renderSettings(false);
+      }).catch(function (e) { toast(errText(e), 'err'); if (S.page === 'settings') renderSettings(false); });
+    }
     else if (k === 'aqm-mode') { busyWhile(q, api.action('tc_leaf_aqm_set', { mode: v })).then(function () { S.aqmMode = v; LS.set('hnc6.aqm', v); toast('默认队列 AQM：' + q.textContent + ' · 之后新设 / 重设的限速生效'); if (S.page === 'settings') renderSettings(false); }).catch(function (e) { toast(errText(e), 'err'); if (S.page === 'settings') renderSettings(false); }); }
     else if (k === 'glass-mode') { if (typeof setGlassMode === 'function') setGlassMode(v); toast(v === 'frosted' ? '已切换：经典毛玻璃（均匀高斯柔雾）' : '已切换：iOS 27 液态玻璃（真光学边缘折射）'); }
     else if (k === 'fxspring') { FX.spring = v; saveFx(); fxRefresh(); }
@@ -2289,7 +2294,7 @@ document.addEventListener('click', function (e) {
     case 'rec-start': recStart(a); break;
     case 'rec-stop': recStop(a); break;
     case 'clsact-check': busyWhile(a, clsactCheck()); break;
-    case 'clsact-repair': busyWhile(a, api.action('clsact_repair', {}, { timeout: 20000, maxTime: 18 })).then(function () { toast('已尝试修复'); return clsactCheck(); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
+    case 'clsact-repair': busyWhile(a, repairClsact()); break;
     case 'module-update': showModuleUpdate(); break;
     case 'changelog': showChangelog(); break;
     case 'pwr-refresh': loadPower(true).then(function () { toast('已刷新守护进程功耗采样'); }); break;

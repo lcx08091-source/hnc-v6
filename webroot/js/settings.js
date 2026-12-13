@@ -631,9 +631,10 @@ function renderSettings(anim1) {
   var gm = c.clsact_bpf_mode || 'auto', og = S.offload.guard || c.offload_guard || null;
   if (og && og.stale) og = null;
   var ogS = guardView.label + (guardView.hint ? ' · ' + guardView.hint : '');
-  groups.push(['硬件加速兜底', sItem(['orange', 'rocket'], '防止系统热点加速绕过限速', '自动：检测到加速正在转发流量时，才让它退回常规路径，保证限速 / 封锁 / 统计都生效', '') +
+  var modeNote = S.guardModeNotice ? '<br>' + esc('上次设置 · ' + S.guardModeNotice.text) : '';
+  groups.push(['硬件加速兜底', sItem(['orange', 'rocket'], '防止系统热点加速绕过限速', '自动模式会根据策略和检测结果尝试切换转发路径。请结合队列计数和客户端测速确认实际效果。', '') +
     '<div class="row" style="padding-top:0">' + seg('guard-mode', [['auto', '自动'], ['on', '始终'], ['off', '关闭']], gm, 'small') + '</div>' +
-    '<div class="row">' + gi(guardView.warning ? 'orange' : guardView.taken ? 'green' : 'gray', 'layers') + '<span class="tx"><div class="t">当前状态</div><div class="s" id="guard-s">' + esc(ogS) + (og && og.detail && gm !== 'off' && S.hotspot.active !== false ? '<br>' + esc(og.detail) : '') + (og && og.last_check && S.hotspot.active !== false ? ' · ' + ago(og.last_check) + '检测' : '') + '</div></span></div>' +
+    '<div class="row">' + gi(guardView.warning ? 'orange' : guardView.taken ? 'green' : 'gray', 'layers') + '<span class="tx"><div class="t">当前状态</div><div class="s" id="guard-s">' + esc(ogS) + (og && og.detail && gm !== 'off' && S.hotspot.active !== false ? '<br>' + esc(og.detail) : '') + (og && og.last_check && S.hotspot.active !== false ? ' · ' + ago(og.last_check) + '检测' : '') + modeNote + '</div></span></div>' +
     (gm === 'on' ? '<div class="row">' + gi('gray', 'flask') + '<span class="tx"><div class="t">clsact 打标（附带）</div><div class="s" id="clsact-s">' + cs.label + '</div></span><button class="linkish" data-act="clsact-check">检查</button>' + (cs.repair ? '<button class="linkish danger" data-act="clsact-repair">修复</button>' : '') + '</div>' : '')]);
   if (S.open.look === undefined) S.open.look = true;
   var curStyleKey = S.style === 'liquid' ? (S.glassMode === 'frosted' ? 'frosted' : 'liquid') : (S.style === 'cyber' ? 'cyber' : 'default');
@@ -739,7 +740,7 @@ function renderSettings(anim1) {
       gMap['全局带宽整形'] || ''),
     scard('scard-guard', ['orange', 'rocket'], '硬件加速兜底',
       esc(ogS),
-      '<span class="badge ' + (guardView.warning ? 'b-warn' : gm === 'off' || S.hotspot.active === false ? 'b-gray' : 'b-acc') + '">' + ({ auto: S.hotspot.active === false ? '待机就绪' : '自动兜底', on: S.hotspot.active === false ? '待机就绪' : '始终开启', off: '已关闭' }[gm] || '自动') + '</span>',
+      '<span class="badge ' + (guardView.warning ? 'b-warn' : gm === 'off' || S.hotspot.active === false ? 'b-gray' : 'b-acc') + '">' + ({ auto: '自动模式', on: '始终模式', off: '配置为关闭' }[gm] || '模式未确认') + '</span>',
       gMap['硬件加速兜底'] || ''),
     scard('scard-devm', ['green', 'merge'], '随机 MAC 继承、隔离与合并',
       '高置信无感继承（新设备不默认限速）· 客户端隔离 · VPN 排除（' + fx.length + ' 个）',
@@ -1304,24 +1305,87 @@ function setToggleCfg(kind, el) {
     case 'quic': run(api.action('quic_block_set', { enabled: String(on) }).then(function (r) { toast(on ? (/pending/.test(r && r.detail || '') ? '已开启强制回落 TCP（热点打开后生效）' : '已开启强制回落 TCP · 设备将自动改走常规连接') : '已关闭强制回落 · 恢复默认连接方式'); return loadConfig(); }).then(function () { if (S.page === 'settings') renderSettings(false); })); return;
   }
 }
+function guardModeOutcome(mode, r, error) {
+  r = r || {};
+  var steps = r.steps || {};
+  var name = { on: '始终', auto: '自动', off: '关闭' }[mode] || mode;
+  var label = '「' + name + '」模式';
+  var saved = steps.config === 'verified' || (r.ok === true && r.status !== 'failed');
+  var guard = detailJSON(r);
+  var valid = guard && guard.mode === mode && guard.offload_state && guard.clsact && !guard.stale;
+  var partial = r.status === 'partial' || steps.runtime === 'partial';
+  var applied = r.ok === true && !partial && valid && steps.runtime !== 'pending' &&
+    (r.status === 'applied' || r.status === 'verified');
+  var verified = applied && r.status === 'verified';
+  var text;
+  if (!saved) {
+    text = label + (r.error === 'write failed' || r.error === 'bad params' ? '未保存' : '保存未确认');
+    if (error || r.error) text += ' · ' + (error ? errText(error) : r.error);
+  } else if (partial) text = label + '已保存 · 运行状态仅部分完成';
+  else if (!applied) text = label + '已保存 · 运行状态待同步';
+  else text = label + (verified ? '已保存 · 运行状态已核验' : '已保存 · 设置已下发');
+  return {
+    mode: mode, saved: saved, ok: !!applied, tone: !saved ? 'err' : applied ? 'ok' : 'warn',
+    text: text, guard: saved && valid && (partial || applied) ? guard : null
+  };
+}
+
+function changeGuardMode(mode) {
+  var apply = function (r, e) {
+    var result = guardModeOutcome(mode, r, e);
+    S.guardModeNotice = result;
+    if (result.saved) {
+      if (S.cfg) {
+        S.cfg.clsact_bpf_mode = mode;
+        S.cfg.offload_guard = result.guard;
+      }
+      S.clsact = null;
+      applyOffloadStatus(result.guard ? { offload_guard: result.guard } :
+        { detail: 'PENDING', hint: '运行状态待同步，请稍后检查' });
+    }
+    return result;
+  };
+  return api.action('clsact_mode_set', { mode: mode }, { timeout: 30000, maxTime: 28 }).then(
+    function (r) { return apply(r); }, function (e) { return apply(e && e.body, e); }
+  );
+}
+
 function clsactSummary(cs) {
   if (S.hotspot.active === false) return { label: '热点未开启 · 待机' };
   if (!cs) return { label: '点「检查」查看' };
   if (cs.check_available === false) return { label: '挂载信息不可读，请重新检查' };
-  var repair = false;
-  var label = [['clsact', '队列挂点'], ['bpf_filter', '分流程序'], ['map', '状态表'], ['watchdog', '守护巡检']].map(function (it) {
+  var repair = cs.egress_degraded === true || cs.ok === false;
+  var label = [['clsact', '队列挂点'], ['bpf_filter', '入口分流'], ['egress_filter', '出口分流'],
+    ['map', '状态表'], ['watchdog', '守护巡检']].map(function (it) {
     var value = cs[it[0]];
-    if (value === false) repair = true;
+    if (value === false && it[0] !== 'watchdog') repair = true;
+    if (it[0] === 'egress_filter' && cs.egress_degraded === true) return '出口分流降级';
     return it[1] + (value === true ? '正常' : value === false ? '异常' : '未上报');
   }).join(' · ');
-  return { label: label, repair: repair };
+  var verified = cs.check_available === true && cs.ok === true && cs.clsact === true &&
+    cs.bpf_filter === true && cs.egress_filter === true && cs.map === true && !repair;
+  return { label: (verified ? '双向挂载已核验' : '双向挂载未确认') + ' · ' + label, repair: repair };
 }
+
+function repairClsact() {
+  return api.action('clsact_repair', {}, { timeout: 20000, maxTime: 18 }).then(function (r) {
+    if (r.status === 'verified') toast('双向挂载修复已核验');
+    else toast('修复请求已下发，挂载状态待确认', 'warn');
+  }, function (e) {
+    var partial = e.body && e.body.status === 'partial';
+    toast((partial ? '仅部分修复' : '修复未确认') + ' · ' + errText(e), partial ? 'warn' : 'err');
+  }).then(function () { return clsactCheck(true); });
+}
+
 function clsactCheck(quiet) {
   var show = function (check) {
     S.clsact = check || { check_available: false };
     if (S.page === 'settings') renderSettings(false);
   };
-  return api.action('clsact_check').then(function (r) { show(detailJSON(r)); }).catch(function (e) {
+  return api.action('clsact_check').then(function (r) {
+    var info = detailJSON(r);
+    show(info && (info.check_available !== undefined || typeof info.clsact === 'boolean') ? info : null);
+  }).catch(function (e) {
     show(null); if (!quiet) toast(errText(e), 'err');
   });
 }
@@ -2382,6 +2446,7 @@ function dpvNormalize(raw, leakOn) {
     verdict: rawOverall,
     is_unavailable: isUnavailable,
     unavailable_reason: unavailReason,
+    guard_notice: typeof src.guard_notice === 'string' ? src.guard_notice : '',
     restore_issue: src.restore_issue && typeof src.restore_issue === 'object' ? src.restore_issue : null,
     reason_code: reasonCode,
     is_bypass: isBypass,
@@ -2539,9 +2604,10 @@ function dpvRenderBypassOrUnavailBoxHtml(d, isBusy) {
   if (!d || !d.sampled_ok) return '';
   if (d.restore_issue) return '<div class="note warn">规则重下发未确认 · ' + dpvEsc(d.restore_issue.detail || d.restore_issue.error || '请检查运行日志') + '</div>';
   if (d.is_unavailable) {
+    var downVisible = d.devices.some(function (dev) { return dev.up_unavailable && dev.down_observed_ready; });
     return '<div class="dbox" style="margin:8px 0;padding:12px 14px">' +
       '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">' +
-        '<b>数据面状态暂不可读</b>' +
+        '<b>' + (downVisible ? '上行状态待核验，保留下行可读样本' : '数据面状态暂不可读') + '</b>' +
         '<span class="badge b-gray">不可读</span>' +
       '</div>' +
       '<div class="note" style="margin:0;color:var(--text-2)">' + dpvEsc(d.unavailable_reason || '未能读取内核 HTB / Netlink 队列状态') + '</div>' +
@@ -2673,6 +2739,7 @@ function dpvRenderCardHtml(data, isBusy) {
     '    </div>' +
     '  </div>' +
     '  <p class="dpv-verdict-line">' + dpvEsc(sum.headline) + '</p>' +
+    (d.guard_notice ? '<div class="note warn">' + dpvEsc(d.guard_notice) + '</div>' : '') +
     dpvRenderBypassOrUnavailBoxHtml(d, isBusy) +
     '  <div class="dpv-actions">' +
     '    <button type="button" class="dpv-btn dpv-btn-primary press" data-dpv-act="run"' + (isBusy ? ' disabled' : '') + '>' +
@@ -2869,7 +2936,7 @@ function dpvRenderSheetContentHtml(data, isBusy) {
       '<div class="dpv-empty">' +
       '尚未读取数据：请点击上方「刷新实时数据」或「一键修复限速」，查看每台设备的限速通道实时流量。' +
       '</div>';
-  } else if (d.is_unavailable) {
+  } else if (d.is_unavailable && !d.devices.some(function (dev) { return dev.up_unavailable && dev.down_observed_ready; })) {
     devListHtml =
       '<div class="dpv-empty">' +
       '数据面核验暂不可读：' + dpvEsc(d.unavailable_reason || '未能读取内核 HTB / Netlink 队列状态') +
@@ -2965,6 +3032,7 @@ function dpvRenderSheetContentHtml(data, isBusy) {
     '      </div>' +
     '    </details>' +
     '  </div>' +
+    (d.guard_notice ? '<div class="note warn">' + dpvEsc(d.guard_notice) + '</div>' : '') +
     dpvRenderBypassOrUnavailBoxHtml(d, isBusy) +
     '  <div class="dpv-leak-box">' +
     '    <div class="dpv-leak-row">' +
@@ -3130,20 +3198,18 @@ function dpvSetOffloadGuardAlways() {
   DPV_STATE.guardSwitching = true;
   dpvRefreshRenderedViews();
 
-  return api.action('clsact_mode_set', { mode: 'on' }, { timeout: 30000, maxTime: 28 }).then(function (r) {
-    var g = typeof detailJSON === 'function' ? detailJSON(r) : null;
-    if (typeof S === 'object' && S && S.cfg) {
-      S.cfg.clsact_bpf_mode = 'on';
-      if (g && typeof g === 'object') S.cfg.offload_guard = g;
-      S.clsact = null;
-    }
+  var notice;
+  return changeGuardMode('on').then(function (result) {
+    notice = result;
     return Promise.all([
       typeof loadConfig === 'function' ? loadConfig().catch(function () {}) : Promise.resolve(),
       typeof loadOffload === 'function' ? loadOffload().catch(function () {}) : Promise.resolve(),
-      dpvRunVerifyAction(DPV_STATE.leakEnabled, false)
+      // 无论写入是否成功，都允许继续读取目前的有效状态。
+      (result.saved ? dpvRunVerifyAction(DPV_STATE.leakEnabled, false) : dpvFetchVerifyStrict(DPV_STATE.leakEnabled)).catch(dpvReadFailure)
     ]);
   }).then(function (arr) {
     var norm = arr && arr[2] ? arr[2] : dpvDefaultData(DPV_STATE.leakEnabled);
+    if (!notice.ok) norm.guard_notice = notice.text;
     if (mySeq === DPV_STATE.seq) {
       DPV_STATE.lastData = norm;
       DPV_STATE.loading = false;
@@ -3155,7 +3221,8 @@ function dpvSetOffloadGuardAlways() {
       if (typeof toast === 'function') {
         var result = dpvSummaryState(norm);
         var guard = offloadPresentation();
-        toast('已设置「始终」模式 · ' + result.sub, result.cls === 'b-acc' && !guard.warning && guard.taken ? 'ok' : 'warn');
+        var tone = notice.ok && (result.cls !== 'b-acc' || guard.warning || !guard.taken) ? 'warn' : notice.tone;
+        toast(notice.text + ' · ' + result.sub, tone);
       }
     }
     return norm;
