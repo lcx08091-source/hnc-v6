@@ -1068,10 +1068,13 @@ tc_write_device_class() {
     case "$rc" in 1|2) ;; *) return 1 ;; esac
     case "$err" in
         *"not permitted"*|*"Permission denied"*|*"File exists"*|*"timed out"*|*"No such"*) return 1 ;;
-        ""|*"quantum"*|*"prio"*|*"Invalid argument"*|*"not supported"*|*"What is "*|*"Usage:"*) ;;
+        # 有些旧 tc 不输出语法诊断，只以 2 退出。空的普通执行失败不可重试。
+        "") [ "$rc" = 2 ] || return 1 ;;
+        *"quantum"*|*"prio"*|*"Invalid argument"*|*"not supported"*|*"What is "*|*"Usage:"*) ;;
         *) return 1 ;;
     esac
     [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+    if [ "$dev" = "$IFB_IFACE" ]; then tc_htb_owned "$dev" || return 1; fi
     if [ "$op" = add ]; then
         dump=$(tc_dump_dev qdisc "$dev") && tc_htb_header "$dump" && tc_root_records_safe "$dev" || return 1
         line=$(tc_class_line "$dev" "$cid") && [ -z "$line" ] || return 1

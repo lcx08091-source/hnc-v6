@@ -340,7 +340,7 @@ if tcm set_limit wlan2 5 0.590 2.002 192.168.43.5 >/dev/null &&
 else test_fail "quantum 使用了舍入前速率或默认清零值不正确"; fi
 mock_teardown
 
-for tc_rejection in fallback replaced foreign denied timeout taken; do
+for tc_rejection in fallback replaced foreign denied silent timeout taken; do
     test_start "HTB 可选参数降级：$tc_rejection 只在仍持有本代队列时重试一次"
     tc_state_env
     echo "$tc_rejection" > "$HNC_DIR/tc-wlan2.reject-prio"
@@ -363,6 +363,17 @@ for tc_rejection in fallback replaced foreign denied timeout taken; do
     else test_fail "非语法错误或外来队列被重试、覆盖或错误确认"; fi
     mock_teardown
 done
+
+test_start "HTB 参数降级：失去 IFB 根归属即停止上行重试"
+tc_state_env
+echo ownerlost > "$HNC_DIR/tc-ifb0.reject-prio"
+if ! tcm set_limit wlan2 5 0 2 192.168.43.5 > "$HNC_DIR/out" 2>&1 &&
+    [ ! -e "$HNC_DIR/run/tc_ifb_root_ifb0" ] &&
+    [ "$(grep -c 'class change dev ifb0 .*classid 1:5 ' "$MOCK_LOG")" = 1 ] &&
+    [ "$(cat "$HNC_DIR/tc-ifb0.rate")" = 3Mbit ] &&
+    [ "$(cat "$HNC_DIR/tc-wlan2.rate")" = 3Mbit ]; then test_pass
+else test_fail "失去 IFB 根归属后重试或改变旧值"; fi
+mock_teardown
 
 test_start "校准比例: root-HTB 兜底 + 保存 75 → 下行 10M 实下 7.5M"
 mock_setup
