@@ -39,6 +39,30 @@ hnc_ipt_cleanup_plan() {
 }
 
 # 以下函数由 iptables_manager.sh 持有 gate 和统计锁后调用。
+# Toybox 0.8.9 默认建进程组时，命令已执行也可能返回 127。每轮只探测一次，
+# 仅对直接调用的 xtables 使用已确认支持的前台模式，写入失败不能重试。
+_hncip_toybox_timeout() {
+    "$_HC_TOYBOX_TIMEOUT" --foreground "$@"
+}
+
+_hncip_timeout_init() {
+    local help rc=0
+    _HC_TIMEOUT=$(command -v timeout 2>/dev/null) || { _HC_TIMEOUT=""; return 0; }
+    case "$_HC_TIMEOUT" in */timeout) ;; *) return 0 ;; esac
+    help=$("$_HC_TIMEOUT" --help 2>&1) || rc=$?
+    # 部分 Toybox 输出完整帮助后返回 125。
+    case "$rc:$help" in 0:Toybox\ *|125:Toybox\ *) ;; *) return 0 ;; esac
+    if printf '%s\n' "$help" | awk '
+        NR==1 && $1=="Toybox" && $2~/^[0-9]/ && $3=="multicall" && $4=="binary" {toy=1}
+        $1=="usage:" && $2=="timeout" {cmd=1}
+        $1=="--foreground" {flag=1}
+        END {exit !(toy && cmd && flag)}
+    '; then
+        _HC_TOYBOX_TIMEOUT=$_HC_TIMEOUT
+        _HC_TIMEOUT=_hncip_toybox_timeout
+    fi
+}
+
 # 单次 xtables 调用也有限时。只接受有秒数的锁参数，避免旧版 -w 永久等待。
 _hncip_run() {
     local cmd="$1" table="$2"
@@ -654,7 +678,7 @@ hnc_ipt_lifecycle() {
     trap 'exit 130' INT
     umask 077
     _HC_TMP=$(mktemp -d "$HNC_DIR/run/.iptables.XXXXXX") || return 1
-    _HC_TIMEOUT=$(command -v timeout 2>/dev/null) || _HC_TIMEOUT=""
+    _hncip_timeout_init
     _hncip_probe || { log "$action: cannot verify current tables"; return 1; }
     if [ "$action" = init ]; then
         # Android 拥有系统转发开关。记录依赖状态，不代替系统打开 IPv4 或 IPv6 转发。
@@ -878,7 +902,7 @@ hnc_ipt_device_update() {
     trap 'exit 130' INT
     umask 077
     _HC_TMP=$(mktemp -d "$HNC_DIR/run/.iptables.XXXXXX") || return 1
-    _HC_TIMEOUT=$(command -v timeout 2>/dev/null) || _HC_TIMEOUT=""
+    _hncip_timeout_init
     # 恢复计划用空参数，仅重放 MAC，不再次解析全部客户端或擦掉已通过 init 的配对。
     # 交互式 MAC-only 更新用显式 "-"，会按当期客户端表清过期配对。
     _HC_BLOCK_REPLAY=0
