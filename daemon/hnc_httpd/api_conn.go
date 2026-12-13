@@ -296,6 +296,7 @@ type ctPrev struct {
 }
 
 type ctSnapshot struct {
+	partial  bool
 	at       time.Time
 	entries  []ctEntry
 	upBps    map[string]float64
@@ -682,6 +683,7 @@ func conntrackSnapshot() *ctSnapshot {
 		n := 0
 		for sc.Scan() {
 			if n++; n > ctMaxLines {
+				sn.partial = true
 				break
 			}
 			if e, ok := parseConntrackLinePooled(sc.Text(), v6Intern); ok {
@@ -694,6 +696,15 @@ func conntrackSnapshot() *ctSnapshot {
 		_ = f.Close()
 		if cap(*bufPtr) <= 256*1024 {
 			ctScanBufPool.Put(bufPtr)
+		}
+		if err := sc.Err(); err != nil {
+			sn.err = err.Error()
+			if len(sn.entries) == 0 {
+				ctState.snap = sn
+				return sn
+			}
+			// 保留已经成功解析的行，避免将不完整结果当成全部连接。
+			sn.partial = true
 		}
 	}
 
@@ -993,6 +1004,7 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 	mac := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mac")))
 	// 模拟环境: 模拟设备的连接明细直接合成(不读 conntrack)
 	if simResp, ok := s.simConnections(mac); ok {
+		scalpelFlowObservation{source: "simulation", sampledAt: time.Now().Unix(), hotspot: true, host: hostFlows > 0}.addTo(simResp)
 		simResp["hotspot_flows"] = int(hsFlows)
 		simResp["host_flows"] = int(hostFlows)
 		simResp["active_flows"] = int(hsFlows)
@@ -1024,6 +1036,11 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 		"active_flows":  int(hsFlows),
 		"hotspot_flows": int(hsFlows),
 		"host_flows":    int(hostFlows),
+	}
+	if dualForHost {
+		dualSnap.observation.addTo(base)
+	} else {
+		scalpelObserveSources(sn, nil).addTo(base)
 	}
 	if rawScope != "" {
 		base["scope"] = rawScope
