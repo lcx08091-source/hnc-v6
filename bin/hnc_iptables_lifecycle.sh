@@ -354,27 +354,28 @@ _hncip_verify() {
 
 # 仅在恢复已有动态策略时加载权威配置。文件缺失或不合法时拒绝按空配置清表。
 _hncip_load_policy() {
-    local json="$HNC_DIR/bin/hnc_json" key rc
-    grep -qE '^-A (HNC_MARK|HNC_CTRL) ' "$_HC_TMP"/v[46].mangle "$_HC_TMP"/v[46].filter 2>/dev/null || return 0
-    cat "$HNC_DIR/data/rules.json" > "$_HC_TMP/rules" || return 1
-    for key in devices blacklist; do
-        rc=0
-        sh "$json" get-top "$_HC_TMP/rules" "$key" > "$_HC_TMP/$key" || rc=$?
-        if [ "$rc" = 3 ]; then
-            case "$key" in
-                devices) echo '{}' > "$_HC_TMP/devices" ;;
-                blacklist) echo '[]' > "$_HC_TMP/blacklist" ;;
-            esac
-        elif [ "$rc" != 0 ]; then return 1; fi
-    done
-    grep -q '^[[:space:]]*{' "$_HC_TMP/devices" && grep -q '^[[:space:]]*\[' "$_HC_TMP/blacklist" || return 1
-    if [ -f "$HNC_DIR/run/devices.flat" ]; then
-        cat "$HNC_DIR/run/devices.flat" > "$_HC_TMP/live" || return 1
+    local parser="$HNC_DIR/bin/tc_restore_plan.sh" state="$HNC_DIR/data" rc=0
+    grep -qE '^-A (HNC_MARK|HNC_CTRL) ' "$_HC_TMP"/v[46].mangle "$_HC_TMP"/v[46].filter 2>/dev/null || rc=$?
+    [ "$rc" != 1 ] || return 0
+    [ "$rc" = 0 ] && [ -s "$parser" ] && [ -s "$HNC_DIR/bin/json_guard.sh" ] ||
+        { log "firewall policy parser unavailable"; return 1; }
+    [ -f "$state/rules.json" ] && [ ! -L "$state/rules.json" ] &&
+        cat "$state/rules.json" > "$_HC_TMP/rules.json" || return 1
+    if [ -e "$state/app_limits.flat" ]; then
+        [ -f "$state/app_limits.flat" ] && [ ! -L "$state/app_limits.flat" ] &&
+            cat "$state/app_limits.flat" > "$_HC_TMP/app_limits.flat" || return 1
+    fi
+    if [ -e "$HNC_DIR/run/devices.flat" ]; then
+        [ -f "$HNC_DIR/run/devices.flat" ] && [ ! -L "$HNC_DIR/run/devices.flat" ] &&
+            cat "$HNC_DIR/run/devices.flat" > "$_HC_TMP/live" || return 1
     else
         : > "$_HC_TMP/live" || return 1
     fi
     _HC_IFACE=$(sed -n 's/^ACTIVE://p' "$HNC_DIR/run/hnc_state" 2>/dev/null | head -n1)
     case "$_HC_IFACE" in -*|*[!a-zA-Z0-9_.:-]*) _HC_IFACE="" ;; esac
+    # 只读解析，不重入 tc_manager 的动作锁。必须完整成功后才能消费输出。
+    sh "$parser" "$_HC_IFACE" --firewall "$_HC_TMP" > "$_HC_TMP/policies" ||
+        { log "invalid firewall policy snapshot"; return 1; }
     : > "$_HC_TMP/live6" || return 1
     if [ -n "$_HC_IFACE" ] && grep -qE '^-A HNC_MARK -d [0-9a-fA-F:]+:' "$_HC_TMP/v6.mangle" 2>/dev/null; then
         ip -6 neigh show dev "$_HC_IFACE" > "$_HC_TMP/v6.neigh" 2>/dev/null || return 1
@@ -390,7 +391,7 @@ _hncip_load_policy() {
 _hncip_dynamic_plan() {
     local selectors=${2:-0}
     if [ "$selectors" = 1 ]; then set -- "$1"
-    else set -- "$_HC_TMP/devices" "$_HC_TMP/blacklist" "$_HC_TMP/live" "$_HC_TMP/live6" "$1"; fi
+    else set -- "$_HC_TMP/policies" "$_HC_TMP/live" "$_HC_TMP/live6" "$1"; fi
     awk -v selectors="$selectors" -v root="$_HC_TMP" -v iface="$_HC_IFACE" "$_IPT_IP6_CANON_AWK"'
         function mac_ok(m, a,i) {
             if (split(m,a,":")!=6) return 0
@@ -402,34 +403,17 @@ _hncip_dynamic_plan() {
             for (i=1;i<=4;i++) if (a[i]!~/^[0-9]+$/ || a[i]+0>255) return 0
             return 1
         }
-        function policies( s,block,m,id,slot) {
-            s=devices
-            while (match(s,/"[0-9A-Fa-f:]+"[[:space:]]*:[[:space:]]*\{[^{}]*\}/)) {
-                block=substr(s,RSTART,RLENGTH)
-                s=substr(s,RSTART+RLENGTH)
-                m=tolower(substr(block,2,17))
-                if (!mac_ok(m) || substr(block,19,1)!="\"") continue
-                known[m]=1
-                if (block ~ /"(limit_enabled|delay_enabled|sqm_enabled|app_qos)"[[:space:]]*:[[:space:]]*false/ &&
-                    block !~ /"(limit_enabled|delay_enabled|sqm_enabled|app_qos)"[[:space:]]*:[[:space:]]*true/) continue
-                if (!match(block,/"mark_id"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*[,}]/)) continue
-                id=substr(block,RSTART,RLENGTH-1)
-                sub(/.*:[[:space:]]*/,"",id)
-                if (id+0<1 || id+0>99) continue
-                slot=sprintf("0x%x0000",128+id)
-                mark[m]=slot
-                if (slot in bymark) ambiguous[slot]=1
-                bymark[slot]=m
-            }
-            s=blocked
-            while (match(s,/"[0-9A-Fa-f:]+"/)) {
-                m=tolower(substr(s,RSTART+1,RLENGTH-2))
-                s=substr(s,RSTART+RLENGTH)
-                if (mac_ok(m)) denied[m]=1
-            }
+        FILENAME==root"/policies" {
+            m=tolower($2)
+            if (!mac_ok(m)) exit 1
+            if ($1=="blacklist" && NF==2) { denied[m]=1; next }
+            if ($1!="mark" || NF!=3 || $3!~/^[1-9][0-9]?$/) exit 1
+            slot=sprintf("0x%x0000",128+$3)
+            if ((m in mark) || (slot in bymark)) exit 1
+            mark[m]=slot
+            bymark[slot]=m
+            next
         }
-        FILENAME==root"/devices" {devices=devices $0 " "; next}
-        FILENAME==root"/blacklist" {blocked=blocked $0 " "; next}
         FILENAME==root"/live" || FILENAME==root"/live6" {
             if (!NF || $1~/^#/) next
             m=tolower($1)
@@ -441,7 +425,6 @@ _hncip_dynamic_plan() {
             next
         }
         $1=="-A" && ($2=="HNC_MARK" || $2=="HNC_CTRL") {
-            if (!loaded) {policies();loaded=1}
             mac="";ip="";side="";slot="";target="";tcp=0;kind=""
             for (i=3;i<NF;i++) {
                 if ($i=="--mac-source") mac=tolower($(i+1))
@@ -459,15 +442,11 @@ _hncip_dynamic_plan() {
             key=canon_ip6(ip)
             owner=(key in conflict)?"":holder[key]
             if ($2=="HNC_MARK" && target=="MARK" && slot~/^0x[89abcdef][0-9a-f]0000$/) {
-                if (mac!="" && !(mac in known) && index(tolower(devices),"\"" mac "\"")) {
-                    # 嵌套配置不能按未知 mark 清 MAC，但仍要移除已换绑的地址。
-                    if (!ip || owner==mac) next
-                }
                 if (mac!="" && !side) {kind="mark_mac";keep=(mark[mac]==slot)}
                 if (mac!="" && side=="-s") {kind="mark_src";keep=(mark[mac]==slot && mac==owner)}
                 if (mac=="" && side=="-d") {
                     kind="mark_dst"
-                    keep=(owner!="" && bymark[slot]==owner && !(slot in ambiguous))
+                    keep=(owner!="" && bymark[slot]==owner)
                 }
             } else if ($2=="HNC_CTRL" && (target=="DROP" || target=="REJECT")) {
                 if (mac!="" && !side) {
@@ -503,11 +482,16 @@ _hncip_delete() {
 
 _hncip_prune() {
     local cmd=$1 table=$2 file=$3 kind mac ip slot pending
-    [ -f "$_HC_TMP/rules" ] || return 0
+    [ -f "$_HC_TMP/policies" ] || return 0
     _hncip_dynamic_plan "$file.after" > "$file.prune" || return 1
     [ -s "$file.prune" ] || return 0
-    cmp -s "$_HC_TMP/rules" "$HNC_DIR/data/rules.json" || return 1
-    if [ -e "$HNC_DIR/run/devices.flat" ]; then cmp -s "$_HC_TMP/live" "$HNC_DIR/run/devices.flat" || return 1; fi
+    cmp -s "$_HC_TMP/rules.json" "$HNC_DIR/data/rules.json" || return 1
+    if [ -e "$_HC_TMP/app_limits.flat" ] || [ -e "$HNC_DIR/data/app_limits.flat" ]; then
+        cmp -s "$_HC_TMP/app_limits.flat" "$HNC_DIR/data/app_limits.flat" || return 1
+    fi
+    if [ -s "$_HC_TMP/live" ] || [ -e "$HNC_DIR/run/devices.flat" ]; then
+        cmp -s "$_HC_TMP/live" "$HNC_DIR/run/devices.flat" || return 1
+    fi
     while read -r kind mac ip slot; do
         _hncip_delete "$cmd" "$table" "$kind" "$mac" "$ip" "$slot" || return 1
     done < "$file.prune"
