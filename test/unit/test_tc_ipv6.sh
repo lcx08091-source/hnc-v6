@@ -1,6 +1,53 @@
 #!/system/bin/sh
 . "$HNC_REPO_ROOT/test/fixtures/v6_env.sh"
 mac=aa:bb:cc:dd:ee:05
+test_start "上行 police：邻居读取失败不清旧双栈规则，恢复后可修改"
+tc_state_env
+echo "2408:8000::55 dev wlan2 lladdr aa:bb:cc:dd:ee:05 REACHABLE" > "$HNC_DIR/tc-neigh6"
+touch "$HNC_DIR/tc-wlan2.no-redirect"
+if tc_state_run set_uplink_police wlan2 5 192.168.43.55 2000kbit aa:bb:cc:dd:ee:05 &&
+    grep -q 'pref 5305 ' "$HNC_DIR/tc-wlan2.ingress" &&
+    cp "$HNC_DIR/tc-wlan2.ingress" "$HNC_DIR/before"; then
+    touch "$HNC_DIR/tc-neigh-denied"
+    : > "$MOCK_LOG"
+    if tc_state_run set_uplink_police wlan2 5 192.168.43.55 3000kbit aa:bb:cc:dd:ee:05 ||
+        ! cmp -s "$HNC_DIR/before" "$HNC_DIR/tc-wlan2.ingress" ||
+        grep -Eq '^tc\|filter (del|add|change|replace) ' "$MOCK_LOG"; then
+        test_fail "双栈地址未知时替换了旧策略或误报成功"
+    else
+        rm "$HNC_DIR/tc-neigh-denied"
+        if tc_state_run set_uplink_police wlan2 5 192.168.43.55 3000kbit aa:bb:cc:dd:ee:05 &&
+            grep -q 'pref 5305 ' "$HNC_DIR/tc-wlan2.ingress" &&
+            grep -q 'rate 3000kbit' "$HNC_DIR/tc-wlan2.ingress"; then test_pass
+        else test_fail "地址恢复后策略未更新"; fi
+    fi
+else test_fail "未建立双栈 police"; fi
+mock_teardown
+
+test_start "上行 police：不支持 -4/-6 时仅采纳完整通用表中的本机地址"
+tc_state_env
+touch "$HNC_DIR/tc-wlan2.no-redirect"
+{
+    printf '#!%s\n' "$HNC_TEST_SH"
+    cat <<'LEGACY_IP'
+case "$*" in
+    -4*|-6*) echo '2408:8000::99 dev wlan2 lladdr aa:bb:cc:dd:ee:05 REACHABLE'; exit 2 ;;
+    'neigh show dev wlan2')
+        echo '192.168.43.56 dev wlan2 lladdr aa:bb:cc:dd:ee:06 REACHABLE'
+        echo '192.168.43.55 dev wlan2 lladdr aa:bb:cc:dd:ee:05 REACHABLE'
+        echo '2408:8000::56 dev wlan2 lladdr aa:bb:cc:dd:ee:06 REACHABLE'
+        echo '2408:8000::55 dev wlan2 lladdr aa:bb:cc:dd:ee:05 REACHABLE' ;;
+    *) exit 2 ;;
+esac
+LEGACY_IP
+} > "$HNC_DIR/ip-legacy"
+chmod 0755 "$HNC_DIR/ip-legacy"
+if IP_BIN="$HNC_DIR/ip-legacy" tc_state_run set_uplink_police wlan2 5 192.168.43.55 2000kbit &&
+    grep -q 'match ip6 src 2408:8000::55/128' "$MOCK_LOG" &&
+    ! grep -Eq 'match ip6 src 2408:8000::(99|56)/128' "$MOCK_LOG"; then test_pass
+else test_fail "通用邻居表降级时误采失败输出、其它设备地址或丢失本机地址"; fi
+mock_teardown
+
 v6_case_begin() {
     mock_setup
     v6_state_bind

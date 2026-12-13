@@ -1349,7 +1349,7 @@ set_uplink_police() {
     local prio_fw4=$((INGRESS_POLICE_PRIO_BASE + 6000 + class_id))
     local prio_fw6=$((INGRESS_POLICE_PRIO_BASE + 7000 + class_id))
 
-    local _ip4="" _mac="" _direct_v6="" _v6 _n6_out _v6_list="" _seen_v6=" "
+    local _ip4="" _mac="" _direct_v6="" _v6 _n4_out _n6_out _v6_list="" _seen_v6=" "
     case "$ip" in
         ""|"-") ;;
         [0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F])
@@ -1393,16 +1393,23 @@ set_uplink_police() {
             }')
     fi
     if [ -z "$_mac" ] && [ -n "$_ip4" ] && command -v ip >/dev/null 2>&1; then
-        _mac=$(ip -4 neigh show dev "$iface" to "$_ip4" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="lladdr"){print tolower($(i+1)); exit}}')
+        _n4_out=$(ip -4 neigh show dev "$iface" to "$_ip4" 2>/dev/null) ||
+            _n4_out=$(ip neigh show dev "$iface" 2>/dev/null) || return 1
+        _mac=$(printf '%s\n' "$_n4_out" | awk -v want="$_ip4" '
+            $1==want && $NF!="FAILED" && $NF!="INCOMPLETE" {
+                for(i=1;i<NF;i++) if($i=="lladdr") {
+                    m=tolower($(i+1)); if(owner && owner!=m) exit 1
+                    owner=m
+                }
+            }
+            END{if(owner)print owner}') || return 1
     fi
     if [ -z "$_mac" ] && [ -z "$_ip4" ]; then
         _mac=$(_resolve_mac_by_mid "$_mid")
     fi
 
     if { [ -n "$_mac" ] || [ -n "$_direct_v6" ]; } && command -v ip >/dev/null 2>&1; then
-        if ! _n6_out=$(ip -6 neigh show dev "$iface" 2>/dev/null) || { [ -z "$_n6_out" ] && [ -z "${HNC_TEST_MODE:-}" ]; }; then
-            _n6_out=$(ip neigh show dev "$iface" 2>/dev/null)
-        fi
+        _n6_out=$(tc_read_neighbours6 "$iface") || return 1
         if [ -z "$_mac" ] && [ -n "$_direct_v6" ] && [ -n "$_n6_out" ]; then
             _mac=$(printf '%s\n' "$_n6_out" | awk -v t="$_direct_v6" 'tolower($1) == tolower(t) {for(i=2;i<NF;i++) if($i=="lladdr"){print tolower($(i+1)); exit}}')
         fi

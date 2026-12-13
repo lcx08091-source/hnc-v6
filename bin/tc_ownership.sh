@@ -31,6 +31,25 @@ tc_valid_iface() {
     [ "${#1}" -le 32 ]
 }
 
+# 有些系统的 ip -6 只返回空表，仍需核对不带 -6 的列表。失败的 ip 也可能
+# 已输出一部分地址，因此不能直接把它接给 awk。两次均失败时保留原策略。
+tc_read_neighbours6() {
+    local first="" fallback="" read_ok=0
+    tc_valid_iface "$1" || return 1
+    if first=$(ip -6 neigh show dev "$1" 2>/dev/null); then
+        read_ok=1
+        if [ -n "$first" ] || [ -n "${HNC_TEST_MODE:-}" ]; then
+            printf '%s\n' "$first"
+            return
+        fi
+    fi
+    if fallback=$(ip neigh show dev "$1" 2>/dev/null); then
+        printf '%s\n' "$fallback"
+    else
+        [ "$read_ok" = 1 ]
+    fi
+}
+
 tc_ifindex() {
     local dev=$1 idx
     tc_valid_iface "$dev" || return 1

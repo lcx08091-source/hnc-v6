@@ -36,6 +36,41 @@ app620_untouched() {
     ! grep -Eq '^tc\|[a-z]+ (add|del|change|replace) |tables\|.* -[AIFDXN] |tables-restore\|' "$MOCK_LOG"
 }
 
+test_start "单应用限速：邻居读取失败保留 IPv6 映射，成功空表才撤地址，恢复可补挂"
+app620_seed
+app620_rules
+v6row="2408:8000::55 dev wlan2 lladdr aa:bb:cc:dd:ee:05 REACHABLE"
+mock_set_stdout ip "$v6row"
+v6chain="$HNC_DIR/app-xt.ip6tables.mangle"
+if app620_run limits && grep -q '2408:8000::55' "$v6chain" && cp "$v6chain" "$HNC_DIR/old6" &&
+    cp "$ac" "$HNC_DIR/oldtc" && cp "$ar/app_limits.full_state.sig" "$HNC_DIR/oldsig"; then
+    # 两次失败均有部分输出，不能把它解释成新表，也不能偷偷改走 PATH。
+    printf '#!%s\n' "$HNC_TEST_SH" > "$HNC_DIR/ip-denied"
+    cat >> "$HNC_DIR/ip-denied" <<'DENIED_IP'
+echo "$*" >> "$HNC_DIR/ip-denied.log"
+echo '2408:8000::56 dev wlan2 lladdr aa:bb:cc:dd:ee:05 REACHABLE'
+exit 72
+DENIED_IP
+    chmod 0755 "$HNC_DIR/ip-denied"
+    : > "$MOCK_LOG"
+    if ! IP_BIN="$HNC_DIR/ip-denied" app620_run limits && app620_untouched &&
+        grep -qx -- '-6 neigh show dev wlan2' "$HNC_DIR/ip-denied.log" &&
+        grep -qx 'neigh show dev wlan2' "$HNC_DIR/ip-denied.log" &&
+        cmp -s "$v6chain" "$HNC_DIR/old6" && cmp -s "$ac" "$HNC_DIR/oldtc" &&
+        cmp -s "$ar/app_limits.full_state.sig" "$HNC_DIR/oldsig" && [ -f "$ar/app_limit.dirty" ]; then
+        mock_set_stdout ip ""
+        if app620_run limits && ! grep -q '2408:8000::55' "$v6chain" &&
+            grep -q 'class htb 1:9001 parent 1:5 ' "$ac" && [ ! -e "$ar/app_limit.dirty" ]; then
+            mock_set_stdout ip "$v6row"
+            if app620_run limits && grep -q '2408:8000::55' "$v6chain"; then test_pass
+            else test_fail "邻居恢复后未补回 IPv6 映射"; fi
+        else test_fail "空表未移除 IPv6 映射或误伤 IPv4 子树"; fi
+    else
+        test_fail "读取失败后未完整保留状态，rc=$app620_rc"
+    fi
+else test_fail "未建立双栈应用限速"; fi
+mock_teardown
+
 # 先建立一棵真正可见的替身树，保留原叶子与规则签名。错配时不得按空配置拆树。
 for fault in missing empty rate app owner corrupt; do
     test_start "单应用限速：JSON 与伴生表异常时保留旧策略，补齐后可重试 ($fault)"

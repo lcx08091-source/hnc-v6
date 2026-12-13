@@ -424,9 +424,8 @@ al_still_owned() {
 }
 
 al_read_neighbours() {
-    if ! V6_NEIGH_RAW=$(ip -6 neigh show dev "$IFACE" 2>/dev/null) || { [ -z "$V6_NEIGH_RAW" ] && [ -z "${HNC_TEST_MODE:-}" ]; }; then
-        V6_NEIGH_RAW=$(ip neigh show dev "$IFACE" 2>/dev/null)
-    fi
+    if [ "$IPV6_OK" != 1 ]; then V6_NEIGH_SORTED=""; return 0; fi
+    V6_NEIGH_RAW=$(tc_read_neighbours6 "$IFACE") || { log_error "IPv6 neighbours unavailable on $IFACE"; return 1; }
     V6_NEIGH_SORTED=$(printf '%s\n' "$V6_NEIGH_RAW" | awk '
         $1 ~ /^[[:xdigit:]:]+$/ && $1 ~ /:/ && tolower($1) !~ /^(fe80:|ff)/ && $1 != "::1" && $1 != "::" && $NF != "FAILED" && $NF != "INCOMPLETE" {
             for (i = 2; i < NF; i++) if ($i == "lladdr") print tolower($1), tolower($(i+1))
@@ -680,7 +679,6 @@ tc_app_prepare_inputs "$AL_INPUT" &&
     log_error "application state unavailable or inconsistent; keeping previous rules"
     exit 14
 }
-AL_READ_OK=1
 LIMITS_FLAT="$AL_INPUT/limits"
 
 class_for_mid() { if [ "$1" = "1" ]; then echo 100; else printf '%d' "$1"; fi; }
@@ -939,6 +937,7 @@ AL_RESET
 al_load_targets || { log_error "invalid or unavailable application targets"; exit 14; }
 
 if [ ! -s "$LIMITS_FLAT" ]; then
+    AL_READ_OK=1
     al_preflight_targets && al_before_write && cleanup_ipt_app_limits && al_reset_targets 1 || exit 14
     rm -f "$INACTIVE_MARKER" "$FULL_SIG_FILE" "$IPSTATS_FLAT" || exit 14
     log "no app_limits configured (cleaned old dual-stack rules and restored device leaves)"
@@ -947,6 +946,7 @@ if [ ! -s "$LIMITS_FLAT" ]; then
 fi
 
 al_load_clients || { log_error "invalid device or rule snapshot"; exit 14; }
+AL_READ_OK=1
 EFF_IP_APP_FLAT="$AL_INPUT/effective"
 : > "$EFF_IP_APP_FLAT.raw" || exit 14
 # 两列旧表无法证明客户端归属；任何输入文件中的 "*" 均不是合法客户端。
