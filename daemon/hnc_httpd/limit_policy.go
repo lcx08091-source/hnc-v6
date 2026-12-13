@@ -530,11 +530,17 @@ func (c *limitCtl) policyPath() string { return filepath.Join(c.hncDir, "data", 
 func (c *limitCtl) statePath() string  { return filepath.Join(c.hncDir, "data", "limit_ctl_state.json") }
 
 // ReloadPoliciesFromDisk 在整机备份恢复后从磁盘重新加载配额与分时段策略并尽快重算。
-func (c *limitCtl) ReloadPoliciesFromDisk() {
+func (c *limitCtl) ReloadPoliciesFromDisk(replaceRules bool) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
+	if replaceRules {
+		forgetPolicyOverrides(&c.st)
+		c.viewMu.Lock()
+		c.view = map[string]limitView{}
+		c.viewMu.Unlock()
+	}
 	c.load()
 	c.mu.Unlock()
 	c.Poke()
@@ -789,6 +795,9 @@ func (c *limitCtl) readDevices(useCache bool, now time.Time) (map[string]devObs,
 
 func numOf(v interface{}) float64 {
 	switch x := v.(type) {
+	case json.Number:
+		f, _ := x.Float64()
+		return f
 	case float64:
 		return x
 	case string:
@@ -883,15 +892,24 @@ func readPolicyRules(hncDir string) (map[string]limitObservation, int, bool) {
 	if !ok || root == nil {
 		return nil, bd, false
 	}
+	out, ok := policyObservations(root)
+	return out, bd, ok
+}
+
+func policyObservations(root map[string]any) (map[string]limitObservation, bool) {
+	if root == nil {
+		return nil, false
+	}
 	out := map[string]limitObservation{}
 	devs, isMap := root["devices"].(map[string]interface{})
 	if _, has := root["devices"]; has && !isMap {
-		return nil, bd, false
+		return nil, false
 	}
 	for mac, raw := range devs {
 		d, _ := raw.(map[string]interface{})
-		if d == nil {
-			return nil, bd, false
+		_, duplicate := out[strings.ToLower(mac)]
+		if d == nil || duplicate {
+			return nil, false
 		}
 		o := limitObservation{Pending: truthy(d["limit_pending_sync"])}
 		if truthy(d["limit_enabled"]) {
@@ -903,18 +921,18 @@ func readPolicyRules(hncDir string) (map[string]limitObservation, int, bool) {
 	}
 	bl, isArray := root["blacklist"].([]interface{})
 	if _, has := root["blacklist"]; has && !isArray {
-		return nil, bd, false
+		return nil, false
 	}
 	for _, raw := range bl {
 		mac := strings.ToLower(strings.TrimSpace(asString(raw)))
 		if mac == "" {
-			return nil, bd, false
+			return nil, false
 		}
 		o := out[mac]
 		o.Rule.Blocked = true
 		out[mac] = o
 	}
-	return out, bd, true
+	return out, true
 }
 
 // sumStatsHistory 汇总 data/dpi_history/stats.YYYYMMDD.jsonl(回退 run/stats.YYYYMMDD.jsonl) 在 [from,to) 的每 MAC tx+rx。

@@ -1387,6 +1387,7 @@ var (
 
 // V6BackupBundle 整机配置导出与导入的标准 JSON 载荷。
 type V6BackupBundle struct {
+	ManualPolicyRules bool                       `json:"manual_policy_rules,omitempty"`
 	SchemaVersion     string                     `json:"schema_version"`
 	ModuleVersion     string                     `json:"module_version"`
 	ModuleVersionCode string                     `json:"module_version_code"`
@@ -1825,8 +1826,17 @@ func ExportBackupBundle(hncDir string) (V6BackupBundle, error) {
 		rawFiles["rules.json"] = json.RawMessage(canon)
 	}
 
+	projected, manual, err := projectBackupRules(hncDir, canonMap["rules.json"], canonMap["limit_policies.json"])
+	if err != nil {
+		return V6BackupBundle{}, err
+	}
+	if projected != nil {
+		canonMap["rules.json"] = projected
+		rawFiles["rules.json"] = projected
+	}
 	manifestSHA, fileSHAs := computeBackupManifestSHA256(canonMap)
 	return V6BackupBundle{
+		ManualPolicyRules: manual && canonMap["limit_policies.json"] != nil,
 		SchemaVersion:     v6BackupSchemaVersion,
 		ModuleVersion:     version,
 		ModuleVersionCode: versionCode,
@@ -1884,7 +1894,7 @@ func validateBackupBundleWithDir(hncDir string, bundle V6BackupBundle) (map[stri
 	return canonMap, nil
 }
 
-func (s *server) reloadAfterBackupRestore() {
+func (s *server) reloadAfterBackupRestore(replaceRules bool) {
 	s.invalidateServerJSONCaches()
 	if s == nil {
 		return
@@ -1893,7 +1903,7 @@ func (s *server) reloadAfterBackupRestore() {
 		rulesStore.Invalidate(s.hncDir)
 	}
 	if s.limitCtl != nil {
-		s.limitCtl.ReloadPoliciesFromDisk()
+		s.limitCtl.ReloadPoliciesFromDisk(replaceRules)
 	}
 	if s.hncDir != "" {
 		connBlockMu.Lock()
@@ -1918,7 +1928,7 @@ func (s *server) reloadAfterBackupRestore() {
 	s.shaperArbiter().ReplayAfterRestore(time.Now(), s.currentHotspotIface())
 }
 
-func reloadRuntimeCachesAndV6Engines(hncDir string, optSrv ...*server) {
+func reloadRuntimeCachesAndV6Engines(hncDir string, replaceRules bool, optSrv ...*server) {
 	cleanDir := filepath.Clean(strings.TrimSpace(hncDir))
 	if cleanDir != "" {
 		rulesStore.Invalidate(cleanDir)
@@ -1927,7 +1937,7 @@ func reloadRuntimeCachesAndV6Engines(hncDir string, optSrv ...*server) {
 	for _, s := range optSrv {
 		if s != nil && !seen[s] {
 			seen[s] = true
-			s.reloadAfterBackupRestore()
+			s.reloadAfterBackupRestore(replaceRules)
 		}
 	}
 	v6Registry.Range(func(key, _ any) bool {
@@ -1937,7 +1947,7 @@ func reloadRuntimeCachesAndV6Engines(hncDir string, optSrv ...*server) {
 		}
 		if cleanDir != "" && filepath.Clean(strings.TrimSpace(srv.hncDir)) == cleanDir {
 			seen[srv] = true
-			srv.reloadAfterBackupRestore()
+			srv.reloadAfterBackupRestore(replaceRules)
 		}
 		return true
 	})
@@ -1967,6 +1977,17 @@ func restoreValidatedBackupBundle(hncDir string, canonMap map[string][]byte, opt
 			continue
 		}
 		effectiveMap[k] = v
+	}
+
+	_, replaceRules := effectiveMap["rules.json"]
+	if replaceRules {
+		raw, err := restoredLocalPolicyState(hncDir, optSrv)
+		if err != nil {
+			return nil, err
+		}
+		if raw != nil {
+			effectiveMap[backupLocalCtlState] = raw
+		}
 	}
 
 	// 按全局锁序获取 rulesStore.mu 与跨进程排他锁, 锁失败立即报错拒绝裸 Rename!
@@ -2060,7 +2081,9 @@ func restoreValidatedBackupBundle(hncDir string, canonMap map[string][]byte, opt
 			rulesStore.cachedSize = 0
 			rulesStore.writeGoodBackupLocked(hncDir, sp.dest, sp.formatted)
 		}
-		restored = append(restored, sp.name)
+		if sp.name != backupLocalCtlState {
+			restored = append(restored, sp.name)
+		}
 	}
 
 	releaseAllLocks()
@@ -2075,7 +2098,7 @@ func restoreValidatedBackupBundle(hncDir string, canonMap map[string][]byte, opt
 	triggerAppLimitApply(hncDir)
 
 	// 清空服务端 JSON 缓存并触发全部活跃 v6 引擎从磁盘热重载最新配置
-	reloadRuntimeCachesAndV6Engines(hncDir, optSrv...)
+	reloadRuntimeCachesAndV6Engines(hncDir, replaceRules, optSrv...)
 	// 严守叶子锁序: 在全部外层锁释放后的末尾独立短持 macAliasMu 清空 macAliasCache(防同秒同字节恢复命中旧缓存)
 	invalidateMACAliasCache()
 	return restored, nil
@@ -2218,7 +2241,10 @@ func isBackupLoopbackAllowed(r *http.Request) bool {
 }
 
 func (s *server) apiBackupGet(w http.ResponseWriter, r *http.Request) {
+	// 规则和控制器状态取自同一轮动作之后，网络回写不占动作锁。
+	s.actionMu.Lock()
 	bundle, err := ExportBackupBundle(s.hncDir)
+	s.actionMu.Unlock()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -2282,6 +2308,7 @@ func (s *server) apiBackupPost(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                 true,
+		"policy_warning":     backupPolicyWarning(bundle),
 		"restored_count":     len(restored),
 		"restored_files":     restored,
 		"dataplane_reloaded": dpRestored,
