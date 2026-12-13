@@ -51,6 +51,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"hnc.io/dpid/output"
 )
 
 const (
@@ -269,23 +271,26 @@ type fpSeedEntry struct {
 }
 
 type fpStore struct {
-	mu        sync.Mutex
-	hncDir    string
-	loaded    bool
-	m         map[string]*fpEntry
-	binds     map[string]*fpBind // ct key → ClientHello
-	pairs     map[string]*fpBind // proto|cip|dip|dport → 最近一条
-	boot      int64
-	cursor    int64
-	flowsKey  string
-	seed      map[string]fpSeedEntry
-	seedKey   string
-	imp       map[string]rulepackFP // v5.27 T6: 导入的指纹(data/fp_imported.json), key = fpKeyQ
-	impKey    string
-	stats     fpStats
-	dirty     bool
-	lastSave  time.Time
-	lastPrune time.Time
+	tickMu     sync.Mutex
+	mu         sync.Mutex
+	hncDir     string
+	loaded     bool
+	m          map[string]*fpEntry
+	binds      map[string]*fpBind // ct key → ClientHello
+	pairs      map[string]*fpBind // proto|cip|dip|dport → 最近一条
+	boot       int64
+	session    int64
+	snapshotAt int64
+	cursor     int64
+	flowsKey   string
+	seed       map[string]fpSeedEntry
+	seedKey    string
+	imp        map[string]rulepackFP // v5.27 T6: 导入的指纹(data/fp_imported.json), key = fpKeyQ
+	impKey     string
+	stats      fpStats
+	dirty      bool
+	lastSave   time.Time
+	lastPrune  time.Time
 }
 
 var fpStores struct {
@@ -499,40 +504,58 @@ type fpFlowRec struct {
 }
 
 type fpFlowFile struct {
-	Boot  int64       `json:"boot"`
-	Seq   int64       `json:"seq"`
-	Flows []fpFlowRec `json:"flows"`
+	Boot        int64       `json:"boot"`
+	Session     int64       `json:"session"`
+	GeneratedAt int64       `json:"generated_at"`
+	Seq         int64       `json:"seq"`
+	Flows       []fpFlowRec `json:"flows"`
 }
 
 // tick 每轮 app_usage 调用: 刷新用户规则、摄入新的 ClientHello、定期裁剪与落盘。
 // v5.27 T3: 返回本轮新摄入的记录(seq 新于上次), 由调用方在锁外交给启动指纹识别。
 func (st *fpStore) tick(now time.Time, names map[string]ipName) []fpFlowRec {
+	// 应用用量和手工蒸馏都能触发摄入，防止旧文件迟到后回退到上一采集会话。
+	st.tickMu.Lock()
+	defer st.tickMu.Unlock()
 	dpiUserRulesRefresh(st.hncDir)
-	var recs []fpFlowRec
-	var boot int64
+	var f fpFlowFile
 	p := filepath.Join(st.hncDir, "run", "dpi_flows.json")
 	key := ""
-	if fi, err := os.Stat(p); err == nil && fi.Size() <= fpFlowsMaxBytes {
+	if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() && fi.Size() <= fpFlowsMaxBytes {
 		key = strconv.FormatInt(fi.ModTime().UnixNano(), 10) + ":" + strconv.FormatInt(fi.Size(), 10)
 	}
 	st.mu.Lock()
 	changed := key != "" && key != st.flowsKey
 	st.mu.Unlock()
+	n := now.Unix()
+	valid := false
 	if changed {
-		if b, err := os.ReadFile(p); err == nil {
-			var f fpFlowFile
-			if json.Unmarshal(b, &f) == nil {
-				recs, boot = f.Flows, f.Boot
-			}
+		b, err := readDPIRulesFile(p, fpFlowsMaxBytes)
+		valid = err == nil && json.Unmarshal(b, &f) == nil && f.Boot > 0
+		if valid && f.GeneratedAt == 0 {
+			// 旧版文件可能只有逐条时间，实际学习仍须逐条核验。
+			f.GeneratedAt = n
 		}
+		valid = valid && validFlowSample(f.GeneratedAt, n)
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.loadLocked()
 	var fresh []fpFlowRec
-	if changed {
-		st.flowsKey = key
-		fresh = st.ingestLocked(boot, recs, names, now)
+	if changed && valid {
+		if st.session != f.Session {
+			st.session = f.Session
+			st.cursor = 0
+			st.clearBindingsLocked()
+		}
+		st.flowsKey, st.snapshotAt = key, f.GeneratedAt
+		fresh = st.ingestLocked(f.Boot, f.Flows, names, now)
+	} else if st.flowsKey != "" && (changed || key == "" || !validFlowSample(st.snapshotAt, n)) {
+		st.clearBindingsLocked()
+		st.snapshotAt = 0
+		if key == "" {
+			st.flowsKey = ""
+		}
 	}
 	if now.Sub(st.lastPrune) >= fpPruneEvery {
 		st.lastPrune = now
@@ -544,24 +567,34 @@ func (st *fpStore) tick(now time.Time, names map[string]ipName) []fpFlowRec {
 	return fresh
 }
 
+func validFlowSample(ts, now int64) bool {
+	return ts > 0 && ts >= now-output.FlowLogMaxAgeSec && ts <= now+5
+}
+
+func (st *fpStore) clearBindingsLocked() {
+	clear(st.binds)
+	clear(st.pairs)
+}
+
 func (st *fpStore) ingestLocked(boot int64, recs []fpFlowRec, names map[string]ipName, now time.Time) []fpFlowRec {
 	if boot != st.boot {
+		st.clearBindingsLocked()
 		st.boot, st.cursor = boot, 0 // dpid 重启: seq 从头来
 	}
 	ts := now.Unix()
 	var fresh []fpFlowRec
 	for i := range recs {
 		r := &recs[i]
-		if r.Seq <= st.cursor {
+		if r.Seq <= st.cursor || !validFlowSample(r.Ts, ts) {
 			continue
 		}
 		st.cursor = r.Seq
-		if r.SNI != "" && r.MAC != "" {
-			fresh = append(fresh, *r)
-		}
 		mac := strings.ToLower(r.MAC)
 		if (mac != "" && isSimMAC(mac)) || r.JA4 == "" || r.CIP == "" || r.DIP == "" || (r.Proto != "tcp" && r.Proto != "udp") {
 			continue
+		}
+		if r.SNI != "" && !r.ECHOuter && mac != "" {
+			fresh = append(fresh, *r)
 		}
 		st.stats.FlowsSeen++
 		fk := fpKeyOf(r.JA4, r.ALPN, fpPortClass(r.Dport))

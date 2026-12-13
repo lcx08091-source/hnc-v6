@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -493,6 +494,10 @@ type Writer struct {
 }
 
 func NewWriter(path, version string) *Writer {
+	apps := NewIPAppMap()
+	if path != "" {
+		apps.SetPath(filepath.Join(filepath.Dir(path), "ip_app_map.json"))
+	}
 	return &Writer{
 		path:      path,
 		startTime: time.Now(),
@@ -514,7 +519,7 @@ func NewWriter(path, version string) *Writer {
 		globalCategories: make(map[string]*labelStat),
 		globalJA4:        make(map[string]*fpStat),
 		globalUnknown:    make(map[string]*nameStat),
-		IPAppMap:         NewIPAppMap(),
+		IPAppMap:         apps,
 		// 64/key × 上限 1024 条全局; Trim 由 Flush 低频驱动(maxAge 1h)
 		evidence: NewEvidenceLedger(64, 1024),
 		causal:   NewCausalBurstEngine(),
