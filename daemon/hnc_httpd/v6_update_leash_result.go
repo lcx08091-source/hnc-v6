@@ -286,7 +286,7 @@ func (e *updateLeashEngine) finishLeashStatusLocked(active bool, detail string) 
 
 func (e *updateLeashEngine) leashSnapshot(off, summary bool) map[string]any {
 	e.mu.Lock()
-	cfg, status, detail := e.cfg, e.dpStatus, e.dpError
+	cfg, status, detail, configErr := e.cfg, e.dpStatus, e.dpError, e.configError
 	sessions := e.sortedSessionsLocked()
 	cnt := e.leashedCount.Load()
 	e.mu.Unlock()
@@ -309,6 +309,11 @@ func (e *updateLeashEngine) leashSnapshot(off, summary bool) map[string]any {
 		}
 	}
 	out := map[string]any{"enabled": cfg.Enabled, "grace_mb": cfg.GraceMB, "leash_kbps": cfg.LeashKbps, "leashed_count": cnt, "sessions": sessions, "applied_count": applied, "unapplied_count": max(0, int(cnt)-applied), "dataplane_status": status}
+	out["config_available"] = configErr == ""
+	if configErr != "" {
+		out["config_error"] = configErr
+		out["dataplane_status"] = "partial"
+	}
 	if detail != "" {
 		out["dataplane_error"] = detail
 	}
