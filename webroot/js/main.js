@@ -1830,6 +1830,8 @@ document.addEventListener('click', function (e) {
     var sg = q.parentNode, k = sg.getAttribute('data-seg'), v = q.getAttribute('data-v');
     if (q.classList.contains('on') && k !== 'delay-pre') return;
     if (sg.classList.contains('pending')) return;   // 上一次切换还在提交
+    // 设备下行校准按提交后的配置回读选中，失败时不能先点亮新值。
+    if (k === 'qos-mode' || k === 'qos-scale') { setQos(k === 'qos-mode' ? 'mode' : 'scale', v, q); return; }
     var sgd = ctxDev(q).d; if (sgd && S.busy[sgd.mac] && k !== 'delay-pre' && k !== 'q-act') { toast('这台设备还有操作在进行', 'warn'); return; }
     $$('button', sg).forEach(function (b) { b.classList.toggle('on', b === q); });
     sg.classList.remove('jelly'); placeSegs(sg.parentNode);
@@ -1884,8 +1886,6 @@ document.addEventListener('click', function (e) {
       });
     }
     else if (k === 'rmode') { S.refreshMode = v; LS.set('hnc.refresh-mode', v); toast('刷新模式：' + q.textContent); schedulePoll(50); }
-    else if (k === 'qos-mode') setQos('mode', v, q);
-    else if (k === 'qos-scale') setQos('scale', v, q);
     else if (k === 'encdns') changeEncdns(q, v);
     else if (k === 'encdns-dev') { var ec = ctxDev(q); if (ec.d) changeEncdns(q, v, ec.d); }
     else if (k === 'pu-ns') { if (!S.puCfg) { toast('请先重新读取套餐配置', 'err'); return; } busyWhile(q, api.action('phone_usage_set', { use_netstats: v })).then(function () { toast('流量数据来源：' + q.textContent); if (S.puCfg) S.puCfg.use_netstats = v; S.pu = {}; return refreshPU(true); }).catch(function (e) { toast(errText(e), 'err'); }); }

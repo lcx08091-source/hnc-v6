@@ -229,7 +229,8 @@ async function test() {
       ['delay_set',125,130000], ['delay_clear',125,130000], ['rule_sqm',125,130000],
       ['device_merge',425,430000], ['device_unmerge',425,430000],
       ['/api/backup',425,430000], ['/api/restore',425,430000], ['/api/v6/native_subtrees',175,180000,{action:'full_restore'}],
-      ['/api/v6/native_subtrees',6,9000,{action:'tune_qos'}], ['debug_bundle',105,110000], ['rule_set',37,40000], ['rule_clear',37,40000], ['device_rename',10,12000]
+      ['/api/v6/native_subtrees',6,9000,{action:'tune_qos'}], ['debug_bundle',105,110000], ['rule_set',37,40000], ['rule_clear',37,40000],
+      ['qos_set',20,23000], ['device_rename',10,12000]
     ];
     const submit=(ctx,name,body)=>name.startsWith('/') ? ctx.api.post(name,body||{}) : ctx.api.action(name,body||{});
     const {ctx,calls}=bridge('next0',tests.map(()=>good));
@@ -241,6 +242,7 @@ async function test() {
       await submit(ctx,name,body);
       assert.equal(Number(calls.requests.at(-1).match(/--max-time (\d+)/)[1]),sec,'管理器预算 '+name);
       if (name==='rule_set'||name==='rule_clear') assert.equal(bridgeTimers.at(-1),42000,'管理器回调另留两秒 '+name);
+      if (name==='qos_set') assert.equal(bridgeTimers.at(-1),25000,'校准回调另留两秒');
       await submit(browser,name,body);
       assert.equal(timers.at(-1),ms,'浏览器预算 '+name);
     }

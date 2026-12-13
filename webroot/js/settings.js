@@ -518,6 +518,72 @@ function tetherNote(l) {
   var what = [u.length ? 'USB 共享' : '', b.length ? '蓝牙共享' : ''].filter(Boolean).join(' + ');
   return '<div class="row">' + gi('orange', 'warn') + '<span class="tx"><div class="t">检测到' + what + '</div><div class="s">USB/蓝牙共享的设备不受 HNC 管控：限速、封锁、统计只作用于 WiFi 热点</div></span>' + val(esc(u.concat(b).join(' · ')), 'warn') + '</div>';
 }
+// 只有当前接口确实使用根 HTB 的配置回读才允许校准。旧能力探测和浏览器偏好均不能代替它。
+function qosConfigKey(c) {
+  if (!c || c.qos_fallback !== true || (c.tc_qos_mode !== 'compat' && c.tc_qos_mode !== 'precise') ||
+      !Number.isInteger(c.tc_qos_scale) || c.tc_qos_scale < 50 || c.tc_qos_scale > 120 ||
+      typeof c.tc_qos_scale_explicit !== 'boolean') return '';
+  return [c.tc_qos_mode, c.tc_qos_scale, c.tc_qos_scale_explicit].join(':');
+}
+function qosCalibrationHtml(c) {
+  var key = qosConfigKey(c);
+  if (!key) return '';
+  var summary = (c.tc_qos_mode === 'precise' ? '精确' : '兼容') + ' · ' +
+    (c.tc_qos_scale_explicit ? '手动 ' : '模式默认 ') + c.tc_qos_scale + '%';
+  return sFold('qos-calibration', ['cyan', 'gauge'], '设备下行校准', summary,
+    '<div data-qos-current="' + key + '" style="display:grid;gap:8px">' +
+    '<div class="note" role="status">' + (qosSaving ? '正在核对下行校准…' : 'HTB 根队列模式') + '</div>' +
+    seg('qos-mode', [['compat', '兼容'], ['precise', '精确']], c.tc_qos_mode, 'small') +
+    '<div class="note">下行比例 · 未手动设置时，兼容默认 100%，精确默认 85%。</div>' +
+    seg('qos-scale', [[100, '100%'], [85, '85%'], [75, '75%']], c.tc_qos_scale, 'small') +
+    '<div class="note">只校准设备下行目标，上行比例不变。下次应用设备限速时生效。</div></div>');
+}
+var qosSaving = false;
+function setQos(kind, v, el) {
+  if (qosSaving) return;
+  var group = el.closest('[data-qos-current]'), mode = kind === 'mode';
+  if (!group || (mode ? !/^(compat|precise)$/.test(v) : kind !== 'scale' || !/^(100|85|75)$/.test(v))) return;
+  if (api.repairBusy || api.syncBusy || api.writeInFlight || api.queuedActions) {
+    toast('正在处理其他设置，本次未提交', 'warn'); return;
+  }
+  var before = group.getAttribute('data-qos-current'), gen = api.writeGen, submitted = false, result, failed;
+  var pending = function (on) { qosSaving = on; $$('.seg', group).forEach(function (s) { pend(s, on); }); };
+  pending(true);
+  $('[role="status"]', group).textContent = '正在核对下行校准…';
+  var task = loadConfig().then(function (c) {
+    if (!c || before !== qosConfigKey(c) || gen !== api.writeGen || !el.isConnected ||
+        !backgroundReadsAllowed() || S.page !== 'settings') {
+      toast('校准配置或页面状态已变化，请核对后再设置', 'warn'); return;
+    }
+    submitted = true;
+    // 只写本次选择的字段。将默认比例一并提交会把它错误地固定为手动比例。
+    return api.action('qos_set', mode ? { mode: v } : { scale: v })
+      .then(function (r) { result = r; }, function (e) { failed = e; })
+      .then(function () { return readAfterSettingChange(loadConfig); })
+      .then(function (now) {
+        if (!qosConfigKey(now)) { toast('下行校准状态未确认，请重新读取', 'warn'); return; }
+        var r = result || (failed && failed.body) || {}, steps = r.steps || {};
+        if (steps.config === 'failed') { toast('下行校准保存失败，请检查存储后重试', 'err'); return; }
+        var same = mode ? now.tc_qos_mode === v && now.tc_qos_scale_explicit === c.tc_qos_scale_explicit &&
+          (!c.tc_qos_scale_explicit || now.tc_qos_scale === c.tc_qos_scale) :
+          now.tc_qos_scale_explicit && now.tc_qos_scale === +v && now.tc_qos_mode === c.tc_qos_mode;
+        if (!same && (!failed || steps.config === 'verified')) {
+          toast('下行校准回读与请求不一致，请核对设置', 'warn'); return;
+        }
+        if (steps.config === 'verified' && steps.cache === 'failed') {
+          toast('下行校准已保存，兼容缓存更新失败，请核对配置', 'warn'); return;
+        }
+        if (failed || !result || (r.status && !/^(saved|applied|verified|pending_sync)$/.test(r.status)) ||
+            (r.status === 'pending_sync' && steps.config !== 'verified')) {
+          toast('下行校准提交未确认，已重新读取配置' + (failed ? ' · ' + errText(failed) : ''), 'warn'); return;
+        }
+        toast('下行校准已保存为 ' + now.tc_qos_scale + '% · 下次应用设备限速时生效', 'ok');
+      });
+  });
+  return task.catch(function () {
+    toast(submitted ? '下行校准回读失败，请重新读取' : '配置读取失败，本次未提交', 'warn');
+  }).then(function () { pending(false); if (S.page === 'settings') renderSettings(false); });
+}
 /* 设备限速叶子默认用 AQM(cake / fq_codel)还是 FIFO 占位; 后端不回显当前档位 → 记本地最后一次设置 */
 function aqmRowHtml(c) {
   var q = S.qcaps, ch = qdChosen(), mode = c.tc_leaf_aqm || S.aqmMode || LS.get('hnc6.aqm', 'auto');
@@ -836,7 +902,7 @@ function renderSettings(anim1) {
     '<div class="grid2"><label class="field">下行上限' + inp('gs-down', rateToMbps(c.global_shaper_down), 'Mbps', 'type="number" min="0" max="10485.76" step="0.001"') + '</label><label class="field">上行上限' + inp('gs-up', rateToMbps(c.global_shaper_up), 'Mbps', 'type="number" min="0" max="10485.76" step="0.001"') + '</label></div>' +
     '<div class="note" id="gs-observation">' + esc(shaperObservationText(S.shaper)) + '</div>' +
     '<div class="note">留空或 0 表示该方向不限。目标与规则状态不代表实测吞吐。' + (htbOk() ? '' : ' · <b>内核不支持 HTB，无法启用</b>') + '</div><button class="btn pri press" data-act="gs-apply"' + (htbOk() ? '' : ' disabled') + '>应用</button>',
-    toggle(gsOn, 'data-set="gs" aria-label="全局带宽整形"' + (gsOn || htbOk() ? '' : ' disabled'))) + aqmRowHtml(c)]);
+    toggle(gsOn, 'data-set="gs" aria-label="全局带宽整形"' + (gsOn || htbOk() ? '' : ' disabled'))) + aqmRowHtml(c) + qosCalibrationHtml(c)]);
   var fx = c.flywheel_exclude_user || [];
   groups.push(['飞轮排除名单', sFold('fw', ['cyan', 'shield'], '不参与规则学习的应用', 'VPN / 代理会代理别的应用流量，排除后不污染规则 · ' + fx.length + ' 个',
     '<div class="chips">' + (fx.length ? fx.map(function (p) { return '<span class="chip">' + esc(p) + '<button class="linkish danger" data-fw-del="' + esc(p) + '" aria-label="移除">×</button></span>'; }).join('') : '<span class="note">还没有手动排除的应用（内置名单已包含常见 VPN / 代理）</span>') + '</div>' +
