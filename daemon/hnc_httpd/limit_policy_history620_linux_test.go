@@ -251,3 +251,75 @@ func TestPolicyHistory620RealZero(t *testing.T) {
 	f.tickExpect(now.Add(time.Minute), 0, "同周期再次测得零增长")
 	checkMonth620(t, f, 200, "ok", 0, 0)
 }
+
+func TestPolicyHistory620AliasDisappears(t *testing.T) {
+	old := "aa:bb:cc:dd:ee:09"
+	now := nowBase()
+	f, path := quotaInput620(t, now)
+	if err := saveMACAliases(f.dir, map[string]string{old: tMAC}); err != nil {
+		t.Fatal(err)
+	}
+	writeFileT(t, path, usageRow620(now, old, 1700000000, 30))
+	f.tickExpect(now, 1, "超过合计配额")
+	if err := os.Remove(macAliasesPath(f.dir)); err != nil {
+		t.Fatal(err)
+	}
+	f.newCtl()
+	f.tickExpect(now.Add(time.Minute), 0, "重启后文件缺失不能清掉已确认归属")
+	if !f.rules[tMAC].Blocked {
+		t.Fatal("旧地址用量被清零")
+	}
+	checkMonth620(t, f, 200, "partial", 1700000000, 30)
+	if err := saveMACAliases(f.dir, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	f.tickExpect(now.Add(90*time.Second), 1, "合法解绑立即重算")
+}
+
+func TestPolicyHistory620CounterSnapshots(t *testing.T) {
+	f := newFixture(t)
+	path := filepath.Join(f.dir, "data", "devices.json")
+	now := nowBase()
+	for _, cached := range []bool{false, true} {
+		writeFileT(t, path, fmt.Sprintf(`{"%s":{"ip":"192.168.43.10","last_seen":%d,"rx_bytes":9007199254740993,"tx_bytes":"9223372036854775807"}}`, tMAC, now.Unix()))
+		if _, err := f.c.jsonCache.read(path); err != nil {
+			t.Fatal(err)
+		}
+		obs, ok := f.c.readDevices(cached, now)
+		got := obs[tMAC]
+		if !ok || !got.hasCnt || !got.online || got.rx != 9007199254740993 || got.tx != 9223372036854775807 {
+			t.Fatalf("缓存 %t 丢失精度 %+v", cached, got)
+		}
+		writeFileT(t, path, fmt.Sprintf(`{"%s":{"rx_bytes":1.2,"tx_bytes":0}}`, tMAC))
+		if obs, ok = f.c.readDevices(cached, now); !ok || obs[tMAC].hasCnt {
+			t.Fatalf("非整数字节进入基线 %+v", obs)
+		}
+		writeFileT(t, path, fmt.Sprintf(`{"%s":{"rx_bytes":2,"rx_bytes":5,"tx_bytes":0}}`, tMAC))
+		if _, ok = f.c.readDevices(cached, now); ok {
+			t.Fatal("冲突字段被接受")
+		}
+	}
+}
+
+func TestPolicyHistory620SimBillingPeriod(t *testing.T) {
+	s, _ := simTestEnv(t)
+	mustOK(t, dispatchAction(s, "sim_preset", map[string]string{"preset": "busy"}, false), "preset")
+	now := time.Now()
+	start := localDayStart(now).AddDate(0, 0, -3)
+	src := map[string]any{"data_status": "empty", "devices": map[string]rxTxPair{}}
+	view := s.simMergeUsageMonth(src, now, start)
+	if view["data_status"] != "ok" || src["data_status"] != "empty" {
+		t.Fatal("模拟状态没有隔离")
+	}
+	devices := view["devices"].(map[string]any)
+	want := simLimitInfos(s.hncDir, now, start)
+	if len(want) == 0 || len(devices) != len(want) {
+		t.Fatal("模拟设备数错误")
+	}
+	for mac, r := range want {
+		d := devices[mac].(map[string]any)
+		if d["rx"].(uint64)+d["tx"].(uint64) != r.Month {
+			t.Fatalf("%s 模拟用量与同日配额不符 %v %+v", mac, d, r)
+		}
+	}
+}

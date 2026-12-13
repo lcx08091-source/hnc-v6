@@ -51,6 +51,8 @@ func TestDPIHistoryEvidence620(t *testing.T) {
 		{"stopped_writer", "unavailable", "writer_failed", 0, 0},
 		{"writer_failure", "partial", "writer_failed", 1, 40},
 		{"unsafe_path", "unavailable", "read_failed", 0, 0},
+		{"bad_alias", "unavailable", "aliases_unavailable", 0, 0},
+		{"duplicate_counter", "partial", "invalid_row", 1, 40},
 		{"overlong", "partial", "truncated", 1, 40},
 	} {
 		t.Run(c.kind, func(t *testing.T) {
@@ -72,6 +74,11 @@ func TestDPIHistoryEvidence620(t *testing.T) {
 					putHistory620(t, dir, now, line)
 				}
 				writeFileT(t, filepath.Join(dir, "stats.write_err"), now.Format(time.RFC3339)+": write failed\n")
+			case "bad_alias":
+				putHistory620(t, dir, now, line)
+				writeFileT(t, macAliasesPath(s.hncDir), "{")
+			case "duplicate_counter":
+				putHistory620(t, dir, now, line+strings.Replace(line, `"tx":40`, `"tx":0,"tx":40`, 1))
 			case "unsafe_path":
 				bad := putHistory620(t, t.TempDir(), now, line)
 				if err := os.Symlink(bad, filepath.Join(dir, filepath.Base(bad))); err != nil {

@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-type soakCounters struct{ requests, events, denied, logBytes, highMs atomic.Int64 }
+type soakCounters struct{ requests, events, denied, logBytes, highMs, outages, recoveries atomic.Int64 }
 
 func (z *soakCounters) Write(p []byte) (int, error) {
 	z.logBytes.Add(int64(len(p)))
@@ -82,6 +82,8 @@ func TestSoakHTTP(t *testing.T) {
 	}
 	writePending(t, dir, "240620", "sidSoak620AB", time.Now().Unix()+120)
 	var stats soakCounters
+	onlinePath := filepath.Join(dir, "run", "online_hours.jsonl")
+	goodOnline := []byte(fmt.Sprintf("{\"day\":%q,\"mac\":%q,\"m\":5}\n", time.Now().Format("20060102"), mac))
 	// 真中间件输出经过计数器，不把测试身份、访问日志写到磁盘。
 	w := log.Writer()
 	log.SetOutput(&stats)
@@ -135,6 +137,34 @@ func TestSoakHTTP(t *testing.T) {
 			}
 			if !auth {
 				stats.denied.Add(1)
+			} else if path == "/api/online_hours" || path == "/api/usage_month" || path == "/api/stats?range=today" {
+				var payload struct {
+					OK        bool                      `json:"ok"`
+					Available bool                      `json:"available"`
+					State     string                    `json:"data_status"`
+					Minutes   map[string]map[string]int `json:"online_min"`
+				}
+				if json.Unmarshal(b, &payload) != nil || payload.OK != (status == 200) || payload.Available != payload.OK {
+					return fmt.Errorf("%s 统计可用性不符", path)
+				}
+				switch {
+				case status == 503:
+					if payload.State != "unavailable" || payload.Minutes != nil {
+						return fmt.Errorf("故障时暴露旧分钟")
+					}
+					stats.outages.Add(1)
+				case path == "/api/online_hours":
+					minutes := 0
+					for _, v := range payload.Minutes[mac] {
+						minutes += v
+					}
+					if payload.State != "ok" || minutes != 5 {
+						return fmt.Errorf("统计恢复时未读回确切分钟")
+					}
+					stats.recoveries.Add(1)
+				case payload.State != "empty":
+					return fmt.Errorf("%s 空记录误报 %s", path, payload.State)
+				}
 			} else if path == "/api/devices" && !bytes.Contains(b, []byte(mac)) {
 				return fmt.Errorf("missing device after rotation")
 			}
@@ -151,8 +181,8 @@ func TestSoakHTTP(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		t.Logf("%s utc=%s elapsed=%v requests=%d denied=%d sse=%d active=%d high_ms=%d middleware_log_bytes=%d %+v",
-			tag, time.Now().UTC().Format(time.RFC3339), time.Since(start).Round(time.Millisecond), stats.requests.Load(), stats.denied.Load(), stats.events.Load(), sseConns.Load(), stats.highMs.Load(), stats.logBytes.Load(), r)
+		t.Logf("%s utc=%s elapsed=%v requests=%d denied=%d sse=%d active=%d high_ms=%d middleware_log_bytes=%d unavailable=%d recovered=%d %+v",
+			tag, time.Now().UTC().Format(time.RFC3339), time.Since(start).Round(time.Millisecond), stats.requests.Load(), stats.denied.Load(), stats.events.Load(), sseConns.Load(), stats.highMs.Load(), stats.logBytes.Load(), stats.outages.Load(), stats.recoveries.Load(), r)
 		return r
 	}
 	var baseline soakResource
@@ -175,6 +205,32 @@ func TestSoakHTTP(t *testing.T) {
 		for _, path := range paths {
 			wg.Go(func() {
 				if e := request(path, true, 200); e != nil {
+					t.Error(e)
+				}
+			})
+		}
+		// 故障和恢复各在一个并发批次内执行。只操作临时目录，不能更改真实设备文件。
+		if phase := batch % 30; phase < 2 {
+			online, code := goodOnline, http.StatusOK
+			if phase == 0 {
+				online, code = []byte("{\n"), http.StatusServiceUnavailable
+			}
+			if err := writeFileAtomicWithPerm(onlinePath, online, 0600); err != nil {
+				wg.Wait()
+				t.Fatal(err)
+			}
+			wg.Go(func() {
+				if e := request("/api/online_hours", true, code); e != nil {
+					t.Error(e)
+				}
+			})
+			wg.Go(func() {
+				if e := request("/api/usage_month", true, 200); e != nil {
+					t.Error(e)
+				}
+			})
+			wg.Go(func() {
+				if e := request("/api/stats?range=today", true, 200); e != nil {
 					t.Error(e)
 				}
 			})
@@ -202,7 +258,7 @@ func TestSoakHTTP(t *testing.T) {
 	client.CloseIdleConnections()
 	ts.Close()
 	end := sample("closed")
-	if stats.events.Load() == 0 || stats.denied.Load() == 0 || sseConns.Load() != 0 || baseline.FDs == 0 ||
+	if stats.outages.Load() == 0 || stats.recoveries.Load() == 0 || stats.outages.Load()-stats.recoveries.Load() > 1 || stats.events.Load() == 0 || stats.denied.Load() == 0 || sseConns.Load() != 0 || baseline.FDs == 0 ||
 		end.FDs > baseline.FDs+4 || end.Goroutines > baseline.Goroutines+6 || end.Heap > baseline.Heap+(8<<20) || end.Disk > baseline.Disk+(2<<20) {
 		t.Fatalf("resource or request budget exceeded warm=%+v closed=%+v", baseline, end)
 	}

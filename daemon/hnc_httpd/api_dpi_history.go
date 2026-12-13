@@ -125,7 +125,8 @@ func (s *server) apiDPIHistoryAt(w http.ResponseWriter, r *http.Request, now tim
 	fromTs, toTs := windowStart.Unix(), now.Unix()
 
 	// 每个日期只扫描一次。默认只保留聚合桶，显式 raw=1 也逐行输出。
-	resolve := macAliasResolver(s.hncDir)
+	aliases, _, aliasErr := cachedMACAliases(s.hncDir)
+	resolve := func(mac string) string { return resolveMACAlias(aliases, mac) }
 	if macFilter != "" {
 		macFilter = resolve(macFilter)
 	}
@@ -223,27 +224,32 @@ func (s *server) apiDPIHistoryAt(w http.ResponseWriter, r *http.Request, now tim
 		update(per)
 		return true
 	}
-	for _, day := range dayFileKeys(windowStart, now) {
-		path, err := statsHistoryPath(s.hncDir, day)
-		if os.IsNotExist(err) {
-			continue
+	if aliasErr != nil {
+		// 损坏的设备归属表不能按主动解绑处理，原始明细也不能绕过该判断。
+		reason = "aliases_unavailable"
+	} else {
+		for _, day := range dayFileKeys(windowStart, now) {
+			path, err := statsHistoryPath(s.hncDir, day)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				note("read_failed")
+				continue
+			}
+			if status := walkHistJSONL(path, add); status == "cancelled" {
+				return
+			} else {
+				note(status)
+			}
 		}
-		if err != nil {
-			note("read_failed")
-			continue
+		for _, row := range s.simHistRows(fromTs, toTs, macFilter) {
+			if !add(row) {
+				return
+			}
 		}
-		if status := walkHistJSONL(path, add); status == "cancelled" {
-			return
-		} else {
-			note(status)
-		}
-	}
-	for _, row := range s.simHistRows(fromTs, toTs, macFilter) {
-		if !add(row) {
-			return
-		}
-	}
 
+	}
 	clientList := make([]clientBucket, 0, len(byClient))
 	for mac, apps := range byClient {
 		cb := clientBucket{MAC: mac}
