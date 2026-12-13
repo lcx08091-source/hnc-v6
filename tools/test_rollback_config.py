@@ -574,6 +574,83 @@ exec "$REAL_CMD" "$@"
         print("PASS", mode)
 
 
+def fallback_scenario():
+    """A mock multicall binary checks the queried basename and exposes selected applets."""
+    with tempfile.TemporaryDirectory() as root:
+        root = Path(root)
+        home, mod, outside = root / "home", root / "mod", root / "external"
+        for path in (home / "bin", mod / "bin"):
+            path.mkdir(parents=True)
+        outside.write_text("external")
+        outside.chmod(0o640)
+        binary = root / "busybox"
+        binary.write_text("""#!/bin/sh
+[ "${0##*/}" = busybox ] || exit 2
+case "$1" in
+    --list) printf '%s\\n' awk sleep base64 paste ip tc iptables arbitrary ;;
+    ash) exit 0 ;;
+    cmp) shift; exec "$TRUE_CMP" "$@" ;;
+    *) exit 2 ;;
+esac
+""")
+        binary.chmod(0o755)
+        env = dict(os.environ, HNC_TEST_MODE="1", HNC_DIR=str(home), MODDIR=str(mod),
+                   HNC_FALLBACK_BB=str(binary), TRUE_CMP=shutil.which("cmp"))
+        bindir = home / "bin"
+        mc, awk, shell = bindir / ".hnc_mc", bindir / "awk", bindir / "sh"
+        awk.write_text("custom")
+        awk.chmod(0o640)
+
+        def install(expected):
+            command = '. ./bin/hnc_env.sh && hnc_provision_fallback_tools "$HNC_DIR" "$MODDIR"'
+            result = subprocess.run(["sh", "-c", command], env=env, capture_output=True, timeout=5)
+            assert result.returncode == expected, result
+            assert outside.read_text() == "external" and outside.stat().st_mode & 0o777 == 0o640
+            assert awk.read_text() == "custom" and awk.stat().st_mode & 0o777 == 0o640
+            assert not list(bindir.glob(".hnc-provision-*"))
+
+        mc.symlink_to(outside)
+        install(1)
+        assert mc.is_symlink()
+        mc.unlink()
+        (bindir / "ip").symlink_to(".hnc_mc")
+        (bindir / "tc").symlink_to(outside)
+        install(0)
+        assert mc.read_bytes() == binary.read_bytes() and os.access(mc, os.X_OK)
+        for name in ("sleep", "base64", "paste", "sh"):
+            assert os.readlink(bindir / name) == ".hnc_mc"
+        assert not (bindir / "ip").is_symlink() and not (bindir / "iptables").exists()
+        assert not (bindir / "arbitrary").exists() and (bindir / "tc").resolve() == outside
+        identity = mc.stat().st_ino
+        install(0)
+        assert mc.stat().st_ino == identity
+        shell.unlink()
+        shell.symlink_to(outside)
+        before = mc.read_bytes()
+        binary.write_bytes(before + b"\n")
+        shim = root / "commands"
+        shim.mkdir()
+        (shim / "cp").write_text('#!/bin/sh\nfor f in "$@"; do :; done\necho corrupt > "$f"\n')
+        (shim / "cp").chmod(0o755)
+        env["PATH"] = str(shim) + ":" + env["PATH"]
+        install(1)
+        assert mc.read_bytes() == before and shell.resolve() == outside
+        (shim / "cp").unlink()
+        for name in ("sh", "cp", "mkdir", "rmdir", "mv", "readlink", "chmod", "tr", "rm", "ln"):
+            (shim / name).symlink_to(shutil.which(name))
+        env["PATH"] = str(shim)
+        install(0)
+        assert mc.read_bytes() == binary.read_bytes() and shell.resolve() == outside
+        # 旧版 sh 链接换成独立 shell 时，不允许沿链接覆写 multicall。
+        shell.unlink()
+        shell.symlink_to(".hnc_mc")
+        command = '. ./bin/hnc_env.sh && _hp_mc="$HNC_FALLBACK_BB" && _hp_bbdir="$HNC_DIR/bin" && _hnc_fallback_copy /bin/sh sh'
+        result = subprocess.run(["sh", "-c", command], env=env, capture_output=True, timeout=5)
+        assert result.returncode == 0 and not shell.is_symlink() and shell.read_bytes() == Path("/bin/sh").read_bytes()
+        assert mc.read_bytes() == binary.read_bytes()
+        print("PASS fallback-ownership")
+
+
 def main():
     if not __debug__ or len(sys.argv) != 2 or not SCRIPT.is_file():
         raise SystemExit("Run from the repository root with a Linux hnc_httpd binary and assertions enabled")
@@ -590,6 +667,7 @@ def main():
         scenario(binary, case)
     for case in SYNC_CASES:
         runtime_scenario(case)
+    fallback_scenario()
     print(f"elapsed_s {time.monotonic()-start:.3f}")
 
 

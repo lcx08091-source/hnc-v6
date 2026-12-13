@@ -205,6 +205,11 @@ func watchdogShouldStop() bool {
 		cancelWatchdog()
 		return true
 	}
+	if marker := runtimeSwitchPending(); marker != "" {
+		logf("runtime switch %s detected, retiring previous watchdog", marker)
+		cancelWatchdog()
+		return true
+	}
 	return false
 }
 
@@ -672,6 +677,9 @@ func readLauncherChoice() string {
 }
 
 func superviseDpid() {
+	if watchdogShouldStop() {
+		return
+	}
 	superviseDpidM5(readLauncherChoice(), nowFn())
 }
 
@@ -972,7 +980,7 @@ func spawnDaemon(bin string, args []string, logPath, pidFile string) error {
 		cmd.Stderr = io.Discard
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
+	if err := withRuntimeLaunchGuard(cmd.Start); err != nil {
 		if out != nil {
 			_ = out.Close()
 		}
