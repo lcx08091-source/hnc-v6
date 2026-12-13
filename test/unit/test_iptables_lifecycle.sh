@@ -278,3 +278,51 @@ _life_do mark - aa:bb:cc:dd:ee:05 5; _c=$?
     grep -q '^-A HNC_MARK -d 192.0.2.5 ' "$_v4" &&
     ! grep -q 'aa:bb:cc:dd:ee:05' "$_v4" "$_v6" && test_pass || _life_fail
 mock_teardown
+
+_life_start "iptables 设备换地址时必须核验旧限速标记已消失，失败可以重试"
+_life_do init; _a=$?
+_mac=aa:bb:cc:dd:ee:05
+printf '%s\t192.0.2.5\twlan2\n' "$_mac" > "$_life_run/devices.flat"
+_life_do mark 192.0.2.5 "$_mac" 5; _b=$?
+printf '%s\t192.0.2.9\twlan2\n' "$_mac" > "$_life_run/devices.flat"
+echo 'deny iptables mangle -D HNC_MARK -d 192.0.2.5' > "$_fault"
+_life_do mark 192.0.2.9 "$_mac" 5; _c=$?
+rm -f "$_fault"
+[ "$_a$_b" = 00 ] && [ "$_c" != 0 ] &&
+    grep -q '^-A HNC_MARK -d 192.0.2.5 ' "$_v4" &&
+    _life_do mark 192.0.2.9 "$_mac" 5 &&
+    ! grep -q '^-A HNC_MARK -[sd] 192.0.2.5 ' "$_v4" &&
+    grep -q '^-A HNC_MARK -d 192.0.2.9 ' "$_v4" &&
+    grep -q '^-A HNC_STATS -d 192.0.2.5 ' "$_v4" && test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables 不抢先清除 IPv6 轮换宽限内的旧地址，但同地址换 MAC 时立即清除"
+_life_do init; _a=$?
+_mac=aa:bb:cc:dd:ee:05
+echo '{"devices":{"aa:bb:cc:dd:ee:05":{"mark_id":5,"limit_enabled":true,"down_mbps":5}}}' > "$HNC_TEST_DIR/data/rules.json"
+printf '%s\t192.0.2.5\twlan2\n' "$_mac" > "$_life_run/devices.flat"
+mock_set_stdout ip "2001:db8::1 dev wlan2 lladdr $_mac REACHABLE"
+_life_do mark 192.0.2.5 "$_mac" 5; _b=$?
+mock_set_stdout ip "2001:db8::2 dev wlan2 lladdr $_mac REACHABLE"
+_life_do mark 192.0.2.5 "$_mac" 5; _c=$?
+_life_do init; _d=$?
+grep -q '^-A HNC_MARK -d 2001:db8::1/128 ' "$_v6"; _e=$?
+mock_set_stdout ip "2001:db8::1 dev wlan2 lladdr aa:bb:cc:dd:ee:06 REACHABLE
+2001:db8::2 dev wlan2 lladdr $_mac REACHABLE"
+_life_do mark 192.0.2.5 "$_mac" 5; _f=$?
+[ "$_a$_b$_c$_d$_e$_f" = 000000 ] &&
+    ! grep -q '^-A HNC_MARK -d 2001:db8::1/128 ' "$_v6" &&
+    grep -q '^-A HNC_MARK -d 2001:db8::2/128 ' "$_v6" && test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables 空 IP 撤销依靠原 MAC 和精确设备掩码，保留同链其他设备"
+_life_do init; _a=$?
+_mac=aa:bb:cc:dd:ee:05
+mock_set_stdout ip "2001:db8::5 dev wlan2 lladdr $_mac REACHABLE"
+_life_do mark 192.0.2.5 "$_mac" 5; _b=$?
+_life_do mark 192.0.2.6 aa:bb:cc:dd:ee:06 6; _c=$?
+_life_do unmark "" "$_mac" 5; _d=$?
+[ "$_a$_b$_c$_d" = 0000 ] && ! grep -q '^-A HNC_MARK .*0x00850000/' "$_v4" "$_v6" &&
+    grep -q '^-A HNC_MARK -d 192.0.2.6 .*0x00860000/' "$_v4" &&
+    grep -q '^-A HNC_MARK -m mac --mac-source aa:bb:cc:dd:ee:06 ' "$_v6" && test_pass || _life_fail
+mock_teardown

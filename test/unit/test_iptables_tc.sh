@@ -13,60 +13,71 @@ tcm() {
     HNC_DIR="$HNC_TEST_DIR" sh "$TC_MGR" "$@"
 }
 
+. "$HNC_REPO_ROOT/test/helpers/iptables_mock.sh"
+_ipt_mark_start() {
+    mock_setup
+    install_iptables_mock "$MOCK_BIN_DIR"
+    for _ipt_cmd in iptables ip6tables; do
+        printf '%s\n' '-P FORWARD ACCEPT' '-N HNC_MARK' '-N HNC_STATS' > "$HNC_TEST_DIR/run/$_ipt_cmd.mangle"
+    done
+}
+
 # ═══ iptables_manager.sh: mark_device ════════════════════
 test_start "mark_device with valid params calls iptables -A HNC_MARK"
-mock_setup
+_ipt_mark_start
 ipt mark 192.168.43.5 aa:bb:cc:dd:ee:ff 1 >/dev/null 2>&1
 assert_mock_called "iptables|" && \
-    assert_mock_called "HNC_MARK" && test_pass
+    assert_mock_called "mangle -A HNC_MARK" &&
+    grep -q '^-A HNC_MARK -d 192.168.43.5 ' "$HNC_TEST_DIR/run/iptables.mangle" && test_pass
 mock_teardown
 
 test_start "mark_device with empty IP returns error"
-mock_setup
+_ipt_mark_start
 ipt mark "" aa:bb:cc:dd:ee:ff 1 >/dev/null 2>&1
 rc=$?
 assert_exit_nonzero "$rc" "should fail with empty ip" && test_pass
 mock_teardown
 
 test_start "mark_device generates orthogonal mark hex (mark_id=1 → 0x00810000/0x00ff0000)"
-mock_setup
+_ipt_mark_start
 ipt mark 192.168.43.5 aa:bb:cc:dd:ee:ff 1 >/dev/null 2>&1
 assert_mock_called "MARK --set-xmark 0x00810000/0x00ff0000" "should use 0x00810000/0x00ff0000 for mark_id=1" && \
     assert_mock_not_called "MARK --set-mark" "must never overwrite low 16 netd bits" && test_pass
 mock_teardown
 
 test_start "mark_device generates orthogonal mark hex (mark_id=59 → 0x00bb0000/0x00ff0000)"
-mock_setup
+_ipt_mark_start
 ipt mark 192.168.43.5 aa:bb:cc:dd:ee:ff 59 >/dev/null 2>&1
 assert_mock_called "MARK --set-xmark 0x00bb0000/0x00ff0000" "should use 0x00bb0000/0x00ff0000 for mark_id=59" && test_pass
 mock_teardown
 
 test_start "mark_device sets src+mac filter (precise)"
-mock_setup
+_ipt_mark_start
 ipt mark 192.168.43.5 aa:bb:cc:dd:ee:ff 1 >/dev/null 2>&1
 assert_mock_called "192.168.43.5" && \
     assert_mock_called "aa:bb:cc:dd:ee:ff" && test_pass
 mock_teardown
 
 test_start "mark_device sets HNC_STATS for traffic accounting"
-mock_setup
+_ipt_mark_start
 ipt mark 192.168.43.5 aa:bb:cc:dd:ee:ff 1 >/dev/null 2>&1
 assert_mock_called "HNC_STATS" && test_pass
 mock_teardown
 
 # ═══ v3.4.11 P1-4 GC stale IP rules ═════════════════════
 test_start "mark_device gc strips old IPs for same MAC"
-mock_setup
-# 模拟 iptables -S HNC_MARK 输出含旧 IP
-mock_set_stdout iptables "-A HNC_MARK -s 192.168.43.5/32 -m mac --mac-source aa:bb:cc:dd:ee:ff -j MARK --set-xmark 0x00810000/0x00ff0000
--A HNC_MARK -d 192.168.43.5/32 -j MARK --set-xmark 0x00810000/0x00ff0000"
+_ipt_mark_start
+cat >> "$HNC_TEST_DIR/run/iptables.mangle" <<'RULES'
+-A HNC_MARK -s 192.168.43.5/32 -m mac --mac-source aa:bb:cc:dd:ee:ff -j MARK --set-xmark 0x00810000/0x00ff0000
+-A HNC_MARK -d 192.168.43.5/32 -j MARK --set-xmark 0x00810000/0x00ff0000
+RULES
 ipt mark 192.168.43.99 aa:bb:cc:dd:ee:ff 1 >/dev/null 2>&1
-# GC 应该尝试删除旧 IP 的规则
-assert_mock_called "192.168.43.5" "should reference old IP for cleanup" && test_pass
+assert_exit_zero "$?" && assert_mock_called "192.168.43.5" "should reference old IP for cleanup" &&
+    ! grep -q '^-A HNC_MARK -[sd] 192.168.43.5/' "$HNC_TEST_DIR/run/iptables.mangle" &&
+    grep -q '^-A HNC_MARK -d 192.168.43.99 ' "$HNC_TEST_DIR/run/iptables.mangle" && test_pass
 mock_teardown
 
 # ═══ unmark_device ═══════════════════════════════════════
-. "$HNC_REPO_ROOT/test/helpers/iptables_mock.sh"
 _ipt_prepare_old_mark() {
     install_iptables_mock "$MOCK_BIN_DIR"
     cat > "$HNC_TEST_DIR/run/iptables.mangle" <<'RULES'
