@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"os"
 	"path/filepath"
 )
 
@@ -15,8 +14,15 @@ import (
 //   - Unknown (文件缺/解析失败/字段缺) 保留 legacy 行为 (返回 true 默认放行)
 //   - 显式 false 是权威信号, 让写 actions 快速失败而不是卡在 shell/tc 路径
 
+// 与内核分级和入口降级共用同一大小限制。能力文件缺失时仍按未知处理，
+// 实际写入与成功判定由后续探测和回读负责。
+func readRuntimeCapabilities(hncDir string) ([]byte, error) {
+	b, _, err := readBackupRegular(filepath.Join(hncDir, "run", "capabilities.json"), 1<<20)
+	return b, err
+}
+
 func readCapabilityBool(hncDir, key string) (bool, bool) {
-	b, err := os.ReadFile(filepath.Join(hncDir, "run", "capabilities.json"))
+	b, err := readRuntimeCapabilities(hncDir)
 	if err != nil {
 		return true, false
 	}

@@ -1008,7 +1008,7 @@ func qdiscProbeSupportsFQ(b []byte) bool {
 var errGlobalShaperNeedIFBInit = errors.New("TuneGlobalShaperNative: ifb0 not initialized while uplink shaping requested")
 
 func systemSupportsIFB(hncDir string) bool {
-	b, err := os.ReadFile(filepath.Join(hncDir, "run", "capabilities.json"))
+	b, err := readRuntimeCapabilities(hncDir)
 	if err != nil {
 		return true
 	}
@@ -1762,24 +1762,16 @@ func readTCLeafAQMMode(hncDir string) string {
 			return "", false
 		}
 	}
-	if b, err := os.ReadFile(filepath.Join(hncDir, "run", "tc_leaf_aqm")); err == nil && len(b) > 0 {
+	if b, _ := readOffloadSnapshot(filepath.Join(hncDir, "run", "tc_leaf_aqm"), 1024); len(b) > 0 {
 		if m, ok := normalize(string(b)); ok {
 			return m
 		}
 	}
-	if root, err := rulesStore.ReadAll(hncDir); err == nil && len(root) > 0 {
-		if rawVal, exists := root["tc_leaf_aqm"]; exists && rawVal != nil {
-			if m, ok := normalize(fmt.Sprint(rawVal)); ok {
-				return m
-			}
-		}
-	} else if rb, rErr := os.ReadFile(filepath.Join(hncDir, "data", "rules.json")); rErr == nil && len(rb) > 0 {
-		var parsed map[string]any
-		if json.Unmarshal(rb, &parsed) == nil {
-			if rawVal, exists := parsed["tc_leaf_aqm"]; exists && rawVal != nil {
-				if m, ok := normalize(fmt.Sprint(rawVal)); ok {
-					return m
-				}
+	// TC 锁内仅读取当前规则快照。禁止在此触发配置自动恢复或再次跟随原路径。
+	if root, err := readControlRules(hncDir, nil); err == nil {
+		if val, ok := root["tc_leaf_aqm"]; ok && val != nil {
+			if mode, valid := normalize(fmt.Sprint(val)); valid {
+				return mode
 			}
 		}
 	}
@@ -1831,8 +1823,8 @@ func resolveTier3LeafQdiscSpec(hncDir string, isExpress bool, rateKbps int) stri
 	if hncDir == "" {
 		return defaultSpec
 	}
-	b, err := os.ReadFile(filepath.Join(hncDir, "run", "qdisc_caps.json"))
-	if err != nil || len(b) == 0 {
+	b, _ := readOffloadSnapshot(filepath.Join(hncDir, "run", "qdisc_caps.json"), 64<<10)
+	if len(b) == 0 {
 		return defaultSpec
 	}
 	var qc struct {
