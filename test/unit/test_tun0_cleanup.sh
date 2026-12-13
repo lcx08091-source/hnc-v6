@@ -68,6 +68,21 @@ if _tun_run rules --daemon && [ "$(cat "$_out")" = HNC_TUN0=daemon_pending ] &&
 else _tun_fail; fi
 mock_teardown
 
+_tun_fixture "长清理在移交前刷新交接窗口，后台不能抢先消耗 HTTPD 的成功回执"
+echo owned > "$_ledger"
+cat > "$HNC_DIR/bin/dns_takeover.sh" <<'MOCK'
+dir="$HNC_DIR/run"
+[ "$1" = remove ] && [ -f "$dir/tun0_cleanup.pending" ] && [ -d "$dir/tc_action.lock" ] || exit 1
+# 用过去的时间戳模拟其他组件耗时超过交接保护窗口，不使用真实延时。
+touch -t 200001010000 "$dir/tun0_cleanup.pending"
+MOCK
+_start=$(date +%s)
+if _tun_run rules --daemon && [ "$(cat "$_out")" = HNC_TUN0=daemon_pending ] &&
+    [ "$(stat -c %Y "$_pending")" -ge "$_start" ] && [ "$(stat -c %a "$_pending")" = 600 ] &&
+    [ "$(cat "$_pending")" = pending ] && [ ! -e "$HNC_DIR/run/tc_action.lock" ]; then test_pass
+else _tun_fail; fi
+mock_teardown
+
 _tun_fixture "停机清理校验状态和精确回执，工具出错或假成功后均可重试"
 echo owned > "$_ledger"
 _bad=0
