@@ -221,18 +221,11 @@ var V6 = {
     sseFailed: false
   },
   express: {
-    enabled: true,
-    auto_detect: true,
-    state: 'idle_fullspeed',
-    active: false,
-    forced_macs: [],
-    escorted_macs: [],
-    escort_reasons: {},
-    bg_ceil_pct: 100,
-    configured_bg_ceil_pct: 85,
-    cooldown_remaining_sec: 0,
-    transitions: 0,
-    qdisc: 'fq_codel',
+    configKnown: false, macsKnown: false, readAt: 0, directAt: 0, saving: false, watching: null,
+    enabled: false, auto_detect: false, state: '', active: null,
+    forced_macs: [], escorted_macs: [], escort_reasons: {},
+    bg_ceil_pct: null, configured_bg_ceil_pct: null, cooldown_remaining_sec: 0, transitions: null,
+    dataplane_status: 'unknown', dataplane_mode: '', dataplane_detail: '', qdisc: '',
     tier: ''
   },
   leash: {
@@ -427,7 +420,7 @@ var V6 = {
     last_restored: 0
   },
   _committed: {
-    express: { enabled: true, auto_detect: true, forced_macs: [] },
+    express: null,
     leash: { enabled: true, grace_mb: 200, leash_kbps: 1500 },
     thermo: { enabled: true, stage2_shaper_enabled: true, stage1_temp_c: 42, stage2_temp_c: 45, low_bat_pct: 20 }
   },
@@ -1082,48 +1075,80 @@ function v6DataplaneTierZh(tier, probe) {
 }
 
 /* ── Vector Express 数据归一化 ── */
-function v6ApplyExpressData(r, forceAccept) {
-  if (!r || typeof r !== 'object') return;
-  if (!forceAccept && Date.now() < V6.mutUntil.express) return;
-  var cfg = (r.config && typeof r.config === 'object') ? r.config : r;
-  if (typeof r.enabled === 'boolean') V6.express.enabled = r.enabled;
-  else if (typeof cfg.enabled === 'boolean') V6.express.enabled = cfg.enabled;
-  if (typeof r.auto_detect === 'boolean') V6.express.auto_detect = r.auto_detect;
-  else if (typeof cfg.auto_detect === 'boolean') V6.express.auto_detect = cfg.auto_detect;
-  if (r.state) V6.express.state = String(r.state);
-  if (typeof r.active === 'boolean') V6.express.active = r.active;
-  if (Array.isArray(r.forced_macs)) {
-    V6.express.forced_macs = r.forced_macs.map(function (m) { return String(m || '').toLowerCase(); }).filter(v6ValidMac);
-  } else if ('forced_macs' in r && !r.forced_macs) {
-    V6.express.forced_macs = [];
-  } else if (Array.isArray(cfg.forced_macs)) {
-    V6.express.forced_macs = cfg.forced_macs.map(function (m) { return String(m || '').toLowerCase(); }).filter(v6ValidMac);
-  } else if (cfg !== r && 'forced_macs' in cfg && !cfg.forced_macs) {
-    V6.express.forced_macs = [];
+function v6ExpressSnapshot(r) {
+  if (!r || typeof r !== 'object' || r.ok === false) return null;
+  var src = Object.prototype.hasOwnProperty.call(r, 'snapshot') ? r.snapshot : r;
+  return src && typeof src === 'object' && src.ok !== false ? src : null;
+}
+function v6ExpressConfig(src) {
+  if (!src) return null;
+  var cfg = src.config && typeof src.config === 'object' ? src.config : src;
+  var value = function (k) { return Object.prototype.hasOwnProperty.call(src, k) ? src[k] : cfg[k]; };
+  var enabled = value('enabled'), auto = value('auto_detect'), list = value('forced_macs');
+  if (typeof enabled !== 'boolean' || typeof auto !== 'boolean') return null;
+  var macs = null;
+  if (Array.isArray(list) && list.every(v6ValidMac)) macs = list.map(function (m) { return m.trim().toLowerCase(); }).sort();
+  return { enabled: enabled, auto_detect: auto, forced_macs: macs };
+}
+function v6ApplyExpressData(response, forceAccept, aggregate) {
+  var ex = V6.express, now = Date.now();
+  if (!forceAccept && (ex.saving || ex.watching || now < V6.mutUntil.express)) return false;
+  var r = v6ExpressSnapshot(response), cfg = v6ExpressConfig(r);
+  if (r) v6RecordTier([r.dataplane, r.dataplane_tier]);
+  // 摘要可能来自旧缓存，优先保留刚刚取得的明细或明细读取失败的提示。
+  if (aggregate && (now - ex.directAt < 10000 || !cfg)) return false;
+  if (!aggregate) ex.directAt = now;
+  ex.readAt = now;
+  ex.configKnown = !!cfg;
+  ex.macsKnown = !!(cfg && cfg.forced_macs);
+  if (cfg) {
+    ex.enabled = cfg.enabled;
+    ex.auto_detect = cfg.auto_detect;
+    if (ex.macsKnown) ex.forced_macs = cfg.forced_macs.slice();
+    V6._committed.express = cfg;
   }
-  var hasRuntimeFields = !forceAccept || ('active' in r || 'state' in r || 'escorted_macs' in r || 'bg_ceil_pct' in r || 'transitions' in r);
-  if (Array.isArray(r.escorted_macs)) {
-    V6.express.escorted_macs = r.escorted_macs.map(function (m) { return String(m || '').toLowerCase(); }).filter(Boolean);
-  } else if (r.escorted_macs === null || r.active === false || !V6.express.enabled || (hasRuntimeFields && !r.escorted_macs)) {
-    V6.express.escorted_macs = [];
+  r = r || {};
+  ex.state = typeof r.state === 'string' ? r.state : '';
+  ex.active = cfg && typeof r.active === 'boolean' ? r.active : null;
+  ex.escorted_macs = ex.active && ex.enabled && Array.isArray(r.escorted_macs) ?
+    r.escorted_macs.filter(v6ValidMac).map(function (m) { return m.trim().toLowerCase(); }) : [];
+  ex.escort_reasons = ex.escorted_macs.length && r.escort_reasons || {};
+  ex.dataplane_status = r.dataplane_status || 'unknown';
+  ex.dataplane_detail = typeof r.dataplane_detail === 'string' ? r.dataplane_detail : '';
+  ex.dataplane_mode = r.dataplane_mode || '';
+  ex.bg_ceil_pct = Number.isFinite(r.bg_ceil_pct) ? r.bg_ceil_pct : null;
+  var bg = r.configured_bg_ceil_pct != null ? r.configured_bg_ceil_pct : r.config && r.config.bg_ceil_pct;
+  ex.configured_bg_ceil_pct = Number.isFinite(bg) ? bg : null;
+  ex.cooldown_remaining_sec = Number.isFinite(r.cooldown_remaining_sec) ? Math.max(0, Math.round(r.cooldown_remaining_sec)) : 0;
+  ex.transitions = Number.isFinite(r.transitions) && r.transitions >= 0 ? Math.round(r.transitions) : null;
+  ex.qdisc = r.dataplane && typeof r.dataplane.qdisc === 'string' ? r.dataplane.qdisc : '';
+  return !!cfg;
+}
+function v6ExpressReading(ex) {
+  var status = ex.dataplane_status, mode = ex.dataplane_mode;
+  var downOnly = mode === 'down_only';
+  var view = { text: '执行未核验', tone: 'warn', verified: false, detail: ex.dataplane_detail || '' };
+  if (!ex.configKnown || !(ex.readAt > 0) || Date.now() - ex.readAt > 30000 || Date.now() < ex.readAt ||
+      (typeof S !== 'undefined' && S.connected === false) || (ex.active && !v6IsHotspotActive())) {
+    view.text = ex.readAt && !ex.configKnown ? '配置未读到' : '状态待刷新';
+    view.detail = '请刷新后核对优先策略和规则状态';
+  } else if (status === 'failed') {
+    view.text = '规则执行失败'; view.tone = 'err';
+  } else if (status === 'partial') {
+    view.text = downOnly ? '仅下行 · 部分执行' : '规则部分执行';
+  } else if (status === 'pending_sync') {
+    view.text = '规则待同步';
+  } else if (status === 'verified' && ex.active === true && ex.enabled && (mode === 'full' || downOnly)) {
+    view.text = downOnly ? '仅下行已核验' : '双向规则已核验';
+    view.verified = true;
+    view.tone = downOnly ? 'warn' : 'ok';
+    if (!view.detail) view.detail = '核验结果仅反映规则状态，实际延迟请查看网络样本';
+  } else if (status === 'verified' && ex.active === false && mode === 'off') {
+    view.text = '已核验撤销'; view.tone = 'ok';
+  } else if (status === 'idle' && ex.active === false) {
+    view.text = ex.enabled ? '策略待命' : '配置已关闭'; view.tone = 'ok';
   }
-  if (r.escort_reasons && typeof r.escort_reasons === 'object') {
-    V6.express.escort_reasons = r.escort_reasons;
-  } else if (r.escort_reasons === null || r.active === false || !V6.express.enabled || !V6.express.escorted_macs.length || (hasRuntimeFields && !r.escort_reasons)) {
-    V6.express.escort_reasons = {};
-  }
-  if (r.bg_ceil_pct != null) V6.express.bg_ceil_pct = Math.round(num(r.bg_ceil_pct, 100));
-  if (r.configured_bg_ceil_pct != null) V6.express.configured_bg_ceil_pct = Math.round(num(r.configured_bg_ceil_pct, 85));
-  else if (cfg.bg_ceil_pct != null && r.bg_ceil_pct == null) V6.express.configured_bg_ceil_pct = Math.round(num(cfg.bg_ceil_pct, 85));
-  if (r.cooldown_remaining_sec != null) V6.express.cooldown_remaining_sec = Math.max(0, Math.round(num(r.cooldown_remaining_sec)));
-  if (r.transitions != null) V6.express.transitions = Math.max(0, Math.round(num(r.transitions)));
-  if (r.dataplane && r.dataplane.qdisc) V6.express.qdisc = String(r.dataplane.qdisc);
-  v6RecordTier([r.dataplane, r.dataplane_tier]);
-  V6._committed.express = {
-    enabled: V6.express.enabled,
-    auto_detect: V6.express.auto_detect,
-    forced_macs: V6.express.forced_macs.slice()
-  };
+  return view;
 }
 
 /* ── UpdateLeash 数据归一化 ── */
@@ -1702,7 +1727,7 @@ function v6IngestVectorSync(r) {
   var sfSrc = r.self_firewall || ext.self_firewall || v.self_firewall || null;
 
   if (lgSrc) v6ApplyLeakGuardData(lgSrc, false);
-  if (exSrc) v6ApplyExpressData(exSrc, false);
+  if (exSrc) v6ApplyExpressData(exSrc, false, true);
   if (ulSrc) v6ApplyLeashData(ulSrc, false);
   if (thSrc) v6ApplyThermoData(thSrc, false);
   if (scSrc) v6ApplyScalpelData(scSrc, false);
@@ -1790,7 +1815,10 @@ function v6LoadCockpitAll() {
     return typeof api === 'object' && api && (guardGen !== api.writeGen || api.writeInFlight > 0);
   };
   slot.promise = Promise.all([
-    api.get(V6_API.express, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; V6.apiSupported.v6 = true; v6ApplyExpressData(r, false); }).catch(function (e) { if (!isStale() && e && e.status === 404) V6.apiSupported.v6 = false; }),
+    V6.express && (V6.express.saving || V6.express.watching) ? null :
+      api.get(V6_API.express, null, { timeout: 7000 }).then(function (r) {
+        if (!isStale()) { V6.apiSupported.v6 = true; v6ApplyExpressData(r, false); }
+      }, function () { if (!isStale()) v6ApplyExpressData(null, false); }),
     api.get(V6_API.updateLeash, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; V6.apiSupported.v6 = true; v6ApplyLeashData(r, false); }).catch(function () {}),
     api.get(V6_API.thermo, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; V6.apiSupported.v6 = true; v6ApplyThermoData(r, false); }).catch(function () {}),
     api.get(V6_API.scalpelFlows, { scope: 'all', limit: 120 }, { timeout: 7000 }).then(function (r) { if (isStale()) return; v6ApplyScalpelData(r, false); }).catch(function () { if (!isStale() && V6.scalpel) V6.scalpel.readable = false; }),
@@ -1889,7 +1917,7 @@ function v6PaintHeaderBadges() {
 function v6IsDeviceEscorted(mac) {
   if (!mac || !V6.express.enabled) return false;
   var m = String(mac).toLowerCase();
-  return V6.express.escorted_macs.indexOf(m) >= 0 || V6.express.forced_macs.indexOf(m) >= 0;
+  return V6.express.escorted_macs.indexOf(m) >= 0 && v6ExpressReading(V6.express).verified;
 }
 
 function v6IsDeviceLeashed(d) {
@@ -1903,11 +1931,11 @@ function v6IsDeviceLeashed(d) {
 function v6DeviceShapeSig(d) {
   if (!d) return '';
   var m = String(d.mac || '').toLowerCase();
-  var pin = V6.express.enabled && V6.express.forced_macs.indexOf(m) >= 0 ? 'P' : '';
+  var pin = V6.express.macsKnown && V6.express.forced_macs.indexOf(m) >= 0 ? 'P' : '';
   var esc = V6.express.enabled && V6.express.escorted_macs.indexOf(m) >= 0 ? 'E' : '';
   var lsh = v6IsDeviceLeashed(d) ? 'L' : '';
   var usb = (typeof isUsbTetherIface === 'function' ? isUsbTetherIface(d.iface) : /(^|_)(rndis|ncm|usb)\d*$/i.test(String(d.iface || '').trim())) ? 'U' : '';
-  return pin + esc + lsh + usb;
+  return pin + esc + lsh + usb + (V6.express.macsKnown ? 'M' : '') + (pin || esc ? v6ExpressReading(V6.express).text : '');
 }
 
 /* 设备列表卡片上的直白中文状态标签 */
@@ -1919,13 +1947,15 @@ function v6DeviceBadgesHtml(d, skipUsb) {
   if (!skipUsb && isUsb) {
     out += '<span class="v6-mono-badge b-acc" title="通过 USB 数据线共享网络（' + escapeHtml(d.iface) + '）">USB 有线共享</span>';
   }
-  if (V6.express.enabled) {
-    var isPin = V6.express.forced_macs.indexOf(m) >= 0;
-    var isAuto = V6.express.escorted_macs.indexOf(m) >= 0;
-    if (d.online !== false && (isPin || isAuto)) {
-      out += '<span class="v6-mono-badge b-ok" title="游戏与通话低延迟优先转发生效中"><span class="v6-dot ok"></span>' + (isPin ? '常驻优先' : '游戏优先') + '</span>';
-    } else if (d.online === false && isPin) {
-      out += '<span class="v6-mono-badge" title="已固定常驻优先，设备连入热点后自动生效"><span class="v6-dot idle"></span>常驻优先</span>';
+  var ex = V6.express, view = v6ExpressReading(ex);
+  if (ex.configKnown && ex.enabled) {
+    var isPin = ex.macsKnown && ex.forced_macs.indexOf(m) >= 0;
+    var selected = d.online === true && ex.escorted_macs.indexOf(m) >= 0;
+    if (selected) {
+      var tone = view.tone === 'err' ? 'bad' : view.tone;
+      out += '<span class="v6-mono-badge b-' + tone + '" title="' + escapeHtml(view.detail || view.text) + '"><span class="v6-dot ' + tone + '"></span>优先 · ' + escapeHtml(view.text) + '</span>';
+    } else if (isPin) {
+      out += '<span class="v6-mono-badge" title="已保存常驻优先配置，未确认当前执行"><span class="v6-dot idle"></span>常驻配置</span>';
     }
   }
   if (v6IsDeviceLeashed(d)) {
@@ -1980,7 +2010,9 @@ function v6DevicesStripHtml() {
     parts.push('总带宽压速：' + arbInfo.sourceLabel);
     dotCls = 'warn';
   } else if (escortCnt > 0) {
-    parts.push('正在为 ' + escortCnt + ' 台设备优先护航');
+    var view = v6ExpressReading(V6.express);
+    parts.push('优先目标 ' + escortCnt + ' 台 · ' + view.text);
+    dotCls = view.tone === 'err' ? 'bad' : view.tone;
   } else {
     parts.push('智能护航值守中');
   }
@@ -2072,17 +2104,18 @@ window.v6DeviceEscortStripHtml = function (d) {
   if (!d || !d.mac) return '';
   var ex = V6.express || {};
   var macL = String(d.mac).toLowerCase();
-  var isForced = Array.isArray(ex.forced_macs) && ex.forced_macs.some(function (m) { return String(m).toLowerCase() === macL; });
-  var isAuto = Array.isArray(ex.escorted_macs) && ex.escorted_macs.some(function (m) { return String(m).toLowerCase() === macL; });
-  var isOnline = d.online !== false;
+  var isForced = ex.macsKnown && ex.forced_macs.indexOf(macL) >= 0;
+  var selected = ex.enabled && d.online === true && ex.escorted_macs.indexOf(macL) >= 0;
+  var view = v6ExpressReading(ex);
   var ul = V6.leash || {};
   var leashHit = Array.isArray(ul.sessions) && ul.sessions.some(function (s) { return String(s.mac || '').toLowerCase() === macL; });
-  var stTxt = isForced
-    ? (isOnline ? '已设为常驻优先护航（游戏/会议插队转发）' : '已设为常驻优先（设备离线，连入后自动加速）')
-    : (isAuto && ex.enabled && isOnline ? '智能护航自动加速中' : (leashHit ? '后台大更新正在智能限幅，不影响前台浏览' : '未固定常驻优先 · 可一键加入低延迟护航'));
-  return '<div class="dev-v6-strip' + ((isForced || (isAuto && ex.enabled)) && isOnline ? ' is-on' : '') + '">' +
+  var stTxt = selected ? (isForced ? '常驻目标' : '策略选中') + ' · ' + view.text :
+    !ex.macsKnown ? '优先名单待核对' : isForced ?
+      '已保存常驻优先 · ' + (!ex.enabled ? '策略已关闭' : d.online === false ? '设备离线' : '未选为当前目标') :
+      (leashHit ? '后台更新策略有记录' : '可将此设备加入常驻优先名单');
+  return '<div class="dev-v6-strip' + (selected && view.verified && view.tone === 'ok' ? ' is-on' : '') + '">' +
     '<span class="dev-v6-l"><i class="dev-v6-dot"></i><span>' + escapeHtml(stTxt) + '</span></span>' +
-    '<button type="button" class="dev-v6-btn press' + (isForced ? ' on' : '') + '" data-v6-act="express-dev" data-mac="' + escapeHtml(d.mac) + '">' + (isForced ? '已常驻优先' : '设为常驻优先') + '</button>' +
+    '<button type="button" class="dev-v6-btn press' + (isForced ? ' on' : '') + '" data-v6-act="express-dev" data-mac="' + escapeHtml(d.mac) + '">' + (!ex.macsKnown ? '读取优先设置' : isForced ? '已设常驻' : '设为常驻优先') + '</button>' +
   '</div>';
 };
 
@@ -2175,14 +2208,14 @@ function v6HeroHeadlineInfo() {
     return {
       dot: 'ok',
       title: '热点已就绪 · 暂无接入设备',
-      sub: '智能护航静默待命，设备连入后将自动保护游戏通话并限制后台大更新'
+      sub: '设备连入后可查看游戏通话优先策略和后台更新限制'
     };
   }
-  if (escortCnt > 0 && leashCnt > 0) {
-    return { dot: 'ok', title: '正在为 ' + escortCnt + ' 台设备优先护航，并限幅 ' + leashCnt + ' 项后台更新', sub: '游戏与视频通话优先转发，后台下载不抢网速' };
-  }
   if (escortCnt > 0) {
-    return { dot: 'ok', title: '正在为 ' + escortCnt + ' 台设备优先护航', sub: '检测到活跃实时流量，已开启低延迟插队转发' };
+    var view = v6ExpressReading(V6.express);
+    return { dot: view.tone === 'err' ? 'bad' : view.tone,
+      title: '优先目标 ' + escortCnt + ' 台 · ' + view.text,
+      sub: view.detail || '查看游戏与视频优先的策略判定及规则状态' };
   }
   if (leashCnt > 0) {
     return { dot: 'acc', title: '已自动限幅 ' + leashCnt + ' 项大体积后台更新', sub: '日常浏览、视频与通话网速保持顺畅' };
@@ -2301,9 +2334,7 @@ function v6RenderHeroCardHtml() {
   var hostConns = v6HostFlowCount();
 
   var expCnt = (hsActive && onlineCnt > 0 && V6.express.enabled) ? v6UniqueEscortCount(V6.express) : 0;
-  var expSub = !V6.express.enabled
-    ? '已关闭 · 点击开启'
-    : (expCnt > 0 ? ('已开启 · ' + expCnt + ' 台加速') : (V6.express.auto_detect ? '已开启 · 自动识别' : '已开启 · 手动指定'));
+  var expSub = (expCnt ? expCnt + ' 台 · ' : '') + v6ExpressReading(V6.express).text;
 
   var leashActCnt = v6ActiveLeashedCount();
   var leashGraceStr = V6.leash.grace_mb >= 1024 ? (trim0((V6.leash.grace_mb / 1024).toFixed(1)) + 'G') : (V6.leash.grace_mb + 'M');
@@ -2349,7 +2380,7 @@ function v6RenderHeroCardHtml() {
       '</button>' +
     '</div>' +
     '<div class="cc-bento-row" data-mkey="v6-bento-row" role="group" aria-label="核心护航快捷控制">' +
-      '<button type="button" class="cc-tile sqm-tile press' + (V6.express.enabled ? ' on sqm-on' : '') + '" data-v6-tile="express">' +
+      '<button type="button" class="cc-tile sqm-tile press' + (V6.express.configKnown && V6.express.enabled ? ' on sqm-on' : '') + '" data-v6-tile="express">' +
         '<span class="cc-orb">' + bSvg('sqm') + '</span>' +
         '<span class="cc-txt"><b>游戏通话优先</b><small>' + escapeHtml(expSub) + '</small></span>' +
       '</button>' +
@@ -2421,7 +2452,7 @@ function v6BuildExpressDeviceList() {
 
   var out = [];
   var seen = {};
-  V6.express.forced_macs.forEach(function (m) {
+  (V6.express.macsKnown ? V6.express.forced_macs : []).forEach(function (m) {
     var ml = String(m || '').toLowerCase();
     if (!ml || seen[ml]) return;
     seen[ml] = 1;
@@ -2462,43 +2493,47 @@ function v6BuildExpressDeviceList() {
 
 function v6RenderExpressCardHtml() {
   var ex = V6.express;
-  var candDevs = v6BuildExpressDeviceList();
+  var view = v6ExpressReading(ex), candDevs = v6BuildExpressDeviceList();
+  var ceiling = ex.active ? ex.bg_ceil_pct : ex.configured_bg_ceil_pct;
   var devPillsHtml = candDevs.length ? candDevs.map(function (it) {
     var cls = it.forced ? ' on' : (it.autoEscort && ex.enabled ? ' is-auto' : '');
-    var dotCls = it.forced ? 'ok' : (it.autoEscort && ex.enabled ? 'acc' : '');
-    var suffix = it.forced ? (it.online ? ' · 常驻优先' : ' · 离线常驻') : (it.autoEscort && ex.enabled ? ' · 自动护航中' : '');
+    var dotCls = it.autoEscort && view.verified && view.tone === 'ok' ? 'ok' : it.forced ? 'acc' : '';
+    var suffix = it.forced ? (it.online ? ' · 已设常驻' : ' · 离线常驻') : (it.autoEscort && ex.enabled ? ' · 策略选中' : '');
     return '<button type="button" class="v6-dev-pill press' + cls + '" data-mkey="expdev-' + escapeHtml(it.mac) + '" data-v6-act="express-dev" data-mac="' + escapeHtml(it.mac) + '" title="点按切换该设备的常驻优先状态">' +
       '<span class="v6-dot ' + dotCls + '"></span><span>' + escapeHtml(it.name) + suffix + '</span>' +
     '</button>';
   }).join('') : '<div class="note" style="margin:0">当前暂无在线设备；设备连入热点后可点选固定为常驻优先</div>';
 
-  var qdiscHuman = ex.qdisc === 'fq_codel' ? '智能防卡顿队列 (fq_codel)' : escapeHtml(ex.qdisc || '标准队列');
+  var qdiscHuman = escapeHtml(ex.qdisc || '未上报');
   var tierHuman = v6DataplaneTierZh(ex.tier, ex.tierProbe);
   return '<div class="sgrp scard glass open" id="v6-card-express">' +
     '<div class="sgrp-h scard-h scard-head">' +
       gi('green', 'bolt') +
-      '<span class="tx"><b>游戏与视频优先</b><small>识别到手游对局或音视频会议时插队转发，其他设备下载不抢网</small></span>' +
-      toggle(ex.enabled, 'data-v6-tog="express" aria-label="游戏与视频优先总开关"') +
+      '<span class="tx"><b>游戏与视频优先</b><small>按策略选择优先设备，实际延迟取决于网络和内核支持</small></span>' +
+      (ex.configKnown ? toggle(ex.enabled, 'data-v6-tog="express" aria-label="游戏与视频优先总开关"') :
+        '<button class="v6-mini-btn press" data-v6-tile="express">重新读取</button>') +
     '</div>' +
     '<div class="v6-scard-body">' +
+      '<div class="note ' + (view.tone === 'ok' ? '' : view.tone) + '" data-mkey="exp-receipt">' +
+        escapeHtml(view.text + (view.detail ? ' · ' + view.detail : '')) + '</div>' +
       '<div class="lgd-sw-row' + (ex.enabled ? '' : ' v6-dimmed') + '">' +
-        '<span>自动识别手游与音视频会议<small>无需手动配置，检测到实时互动流量自动介入护航</small></span>' +
-        toggle(ex.auto_detect, 'data-v6-tog="express-auto" aria-label="自动识别手游与音视频会议"' + (ex.enabled ? '' : ' disabled')) +
+        '<span>自动识别手游与音视频会议<small>无需手动配置，检测到实时互动流量时自动选择优先目标</small></span>' +
+        (ex.configKnown ? toggle(ex.auto_detect, 'data-v6-tog="express-auto" aria-label="自动识别手游与音视频会议"' + (ex.enabled ? '' : ' disabled')) : '<small>未核验</small>') +
       '</div>' +
       '<div class="' + (ex.enabled ? '' : 'v6-dimmed') + '">' +
-        '<div class="note" style="margin:0 0 6px">' + (ex.enabled ? '点按设备可固定为「常驻优先」（再次点按解除）：' : '总开关已关闭 · 点选任意设备将自动重新开启优先护航：') + '</div>' +
+        '<div class="note" style="margin:0 0 6px">' + (!ex.macsKnown ? '名单未读到，点选设备先刷新配置' : ex.enabled ? '点按设备可固定常驻优先，再次点按解除' : '策略已关闭，新增常驻设备时将重新开启') + '</div>' +
         '<div class="v6-dev-pills">' + devPillsHtml + '</div>' +
       '</div>' +
       v6RenderLatencyCompareHtml() +
       '<details class="v6-adv-fold" data-v6-fold="exp"' + (V6.advOpen.exp ? ' open' : '') + '>' +
-        '<summary><span>底层队列与调度详情</span><span class="v6-adv-r"><span>' + (ex.active ? '护航生效中' : '闲时全速') + (tierHuman ? ' · 探测能力 ' + escapeHtml(tierHuman) : '') + '</span><span class="v6-adv-chev">' + v6Svg('chev') + '</span></span></summary>' +
+        '<summary><span>底层队列与调度详情</span><span class="v6-adv-r"><span>' + escapeHtml(view.text) + (tierHuman ? ' · 探测能力 ' + escapeHtml(tierHuman) : '') + '</span><span class="v6-adv-chev">' + v6Svg('chev') + '</span></span></summary>' +
         '<div class="v6-adv-body">' +
           '<div class="v6-kpi-row">' +
-            '<div class="v6-kpi is-ok"><span>优先设备数</span><b>' + v6UniqueEscortCount(ex) + '<small>台</small></b></div>' +
-            '<div class="v6-kpi is-acc"><span>护航时后台上限</span><b>' + (ex.active ? ex.bg_ceil_pct : ex.configured_bg_ceil_pct) + '<small>%</small></b></div>' +
-            '<div class="v6-kpi"><span>累计自动介入</span><b>' + num(ex.transitions) + '<small>次</small></b></div>' +
+            '<div class="v6-kpi"><span>策略选中</span><b>' + (ex.active == null ? '—' : v6UniqueEscortCount(ex)) + '<small>台</small></b></div>' +
+            '<div class="v6-kpi is-acc"><span>后台上限目标</span><b>' + (ceiling > 0 ? ceiling : '—') + '<small>%</small></b></div>' +
+            '<div class="v6-kpi"><span>策略切换</span><b>' + (ex.transitions == null ? '—' : ex.transitions) + '<small>次</small></b></div>' +
           '</div>' +
-          '<div class="note" style="margin:0">' + (tierHuman ? ('探测能力 · ' + escapeHtml(tierHuman) + ' · ') : '') + '队列算法：' + qdiscHuman + (ex.cooldown_remaining_sec > 0 ? (' · 对局结束平稳过渡剩余 ' + ex.cooldown_remaining_sec + ' 秒') : ' · P2P 多节点下载自动排除防误判') + '</div>' +
+          '<div class="note" style="margin:0">' + (tierHuman ? ('探测能力 · ' + escapeHtml(tierHuman) + ' · ') : '') + '队列目标 · ' + qdiscHuman + (ex.cooldown_remaining_sec > 0 ? (' · 对局结束平稳过渡剩余 ' + ex.cooldown_remaining_sec + ' 秒') : '') + '</div>' +
         '</div>' +
       '</details>' +
     '</div>' +
@@ -5698,82 +5733,132 @@ function v6UniqueFlowById(rows, id) {
   return null;
 }
 
-function v6PostExpress(payload, el, msg, opts) {
-  var isFromUndo = !!(opts === true || (opts && opts.fromUndo));
-  var macOp = (opts && typeof opts === 'object' && opts.macOp) ? opts.macOp : null;
-  var prevMacs = (V6._committed.express.forced_macs || []).slice();
-  if (!macOp && payload && Array.isArray(payload.forced_macs)) {
-    var nextSet = payload.forced_macs.map(function (m) { return String(m || '').toLowerCase(); });
-    var addedList = nextSet.filter(function (m) { return prevMacs.indexOf(m) < 0; });
-    var removedList = prevMacs.filter(function (m) { return nextSet.indexOf(m) < 0; });
-    if (addedList.length === 1 && removedList.length === 0) {
-      macOp = { mac: addedList[0], added: true, autoTurnedOn: !!(typeof payload.enabled === 'boolean' && payload.enabled && !V6._committed.express.enabled) };
-    } else if (removedList.length === 1 && addedList.length === 0) {
-      macOp = { mac: removedList[0], added: false, autoTurnedOn: false };
+function v6RefreshExpress() {
+  v6RefreshHeroDom();
+  if (V6.subtab === 'escort') v6RefreshActiveSubviewDom();
+  v6RefreshDevicesBannerDom();
+  if (S.page === 'devices') renderDevList(false);
+}
+function v6StopExpressWatch() {
+  var ex = V6.express;
+  if (ex && ex.watching) { clearTimeout(ex.watching.timer); ex.watching = null; }
+}
+function v6WatchExpress() {
+  var ex = V6.express, waits = [750, 1750, 3500];
+  v6StopExpressWatch();
+  if (ex.dataplane_status !== 'pending_sync' || !backgroundReadsAllowed()) return;
+  var slot = ex.watching = { gen: api.writeGen };
+  function valid() {
+    return slot === ex.watching && api.writeGen === slot.gen && !api.writeInFlight && backgroundReadsAllowed();
+  }
+  function read() {
+    if (!valid()) { if (slot === ex.watching) v6StopExpressWatch(); return; }
+    api.get(V6_API.express, null, { timeout: 7000 }).then(update, function () { update(null); });
+  }
+  function update(r) {
+    if (slot !== ex.watching) return;
+    if (!valid()) { v6StopExpressWatch(); return; }
+    v6ApplyExpressData(r, true);
+    if (waits.length && ex.dataplane_status === 'pending_sync' && v6IsHotspotActive()) slot.timer = setTimeout(read, waits.shift());
+    else v6StopExpressWatch();
+    v6RefreshExpress();
+  }
+  slot.timer = setTimeout(read, waits.shift());
+}
+// 只重放用户这一次点选。名单从新读回的配置构建，另一台设备的变动不应被整表撤销。
+function v6ExpressPlan(before, current, op, guarded) {
+  if (!before || !current) return null;
+  var body = {}, undo = { undo: true };
+  if (op.mac) {
+    if (!v6ValidMac(op.mac) || !before.forced_macs || !current.forced_macs) return null;
+    var list = current.forced_macs.slice(), index = list.indexOf(op.mac);
+    if ((index >= 0) === op.add || (before.forced_macs.indexOf(op.mac) >= 0) === op.add) return null;
+    if (guarded) body.expected_forced_macs = list.slice();
+    if (op.add) {
+      if (!op.undo && before.enabled !== current.enabled) return null;
+      list.push(op.mac);
+      if (!op.undo && !current.enabled) { body.enabled = true; undo.undoAuto = true; }
+    } else {
+      list.splice(index, 1);
+      if (op.undoAuto && !list.length && current.enabled && current.auto_detect === before.auto_detect) body.enabled = false;
     }
+    body.forced_macs = list.sort();
+    undo.mac = op.mac; undo.add = !op.add;
+  } else {
+    var key = typeof op.enabled === 'boolean' ? 'enabled' : 'auto_detect';
+    if (before[key] !== current[key] || op[key] === current[key] || typeof op[key] !== 'boolean') return null;
+    if (key === 'auto_detect' && !op.undo && !current.enabled) return null;
+    body[key] = op[key];
+    undo[key] = current[key];
   }
-  var undoScalar = {};
-  var hasScalar = false;
-  if (payload && Object.prototype.hasOwnProperty.call(payload, 'enabled') && payload.enabled !== undefined && !(macOp && macOp.autoTurnedOn)) {
-    undoScalar.enabled = V6._committed.express.enabled;
-    hasScalar = true;
+  return { body: body, undo: undo };
+}
+function v6ExpressMatches(cfg, body) {
+  if (!cfg) return false;
+  if (body.forced_macs && (!cfg.forced_macs || cfg.forced_macs.join() !== body.forced_macs.join())) return false;
+  return (body.enabled == null || body.enabled === cfg.enabled) && (body.auto_detect == null || body.auto_detect === cfg.auto_detect);
+}
+function v6PostExpress(op, el) {
+  var ex = V6.express;
+  if (ex.saving || api.repairBusy || api.syncBusy || api.queuedActions || api.writeInFlight) {
+    toast(ex.saving ? '正在核对优先策略，请稍后再试' : '有其他操作正在执行，本次未提交', 'warn');
+    return Promise.resolve(false);
   }
-  if (payload && Object.prototype.hasOwnProperty.call(payload, 'auto_detect') && payload.auto_detect !== undefined) {
-    undoScalar.auto_detect = V6._committed.express.auto_detect;
-    hasScalar = true;
-  }
-  var fullMacsFallback = (!macOp && payload && Array.isArray(payload.forced_macs)) ? prevMacs.slice() : null;
-  var canUndo = !!(macOp || fullMacsFallback || hasScalar);
-
-  if (api && typeof api.bumpWriteGen === 'function') api.bumpWriteGen();
-  V6.mutUntil.express = Date.now() + 1500;
-  return busyWhile(el, api.post(V6_API.express, payload, { timeout: 8000 })).then(function (r) {
-    v6ApplyExpressData(r || payload, true);
-    v6RefreshHeroDom();
-    v6RefreshActiveSubviewDom();
-    v6RefreshDevicesBannerDom();
-    if (S.page === 'devices') renderDevList(false);
-    if (!isFromUndo && msg && canUndo && typeof undoToast === 'function') {
-      undoToast(msg, function () {
-        var revPayload = {};
-        if (macOp && macOp.mac) {
-          var curMacs = (V6.express.forced_macs || []).slice();
-          var idx = curMacs.indexOf(macOp.mac);
-          if (macOp.added) {
-            if (idx >= 0) curMacs.splice(idx, 1);
-          } else if (idx < 0) {
-            curMacs.push(macOp.mac);
-          }
-          revPayload.forced_macs = curMacs;
-          V6.express.forced_macs = curMacs.slice();
-          if (macOp.autoTurnedOn && curMacs.length === 0) {
-            revPayload.enabled = false;
-            V6.express.enabled = false;
-          }
-        } else if (fullMacsFallback) {
-          revPayload.forced_macs = fullMacsFallback.slice();
-          V6.express.forced_macs = fullMacsFallback.slice();
-        }
-        if (hasScalar) {
-          if (Object.prototype.hasOwnProperty.call(undoScalar, 'enabled')) {
-            revPayload.enabled = undoScalar.enabled;
-            V6.express.enabled = undoScalar.enabled;
-          }
-          if (Object.prototype.hasOwnProperty.call(undoScalar, 'auto_detect')) {
-            revPayload.auto_detect = undoScalar.auto_detect;
-            V6.express.auto_detect = undoScalar.auto_detect;
-          }
-        }
-        v6RefreshHeroDom();
-        return v6PostExpress(revPayload, null, '已撤销优先护航变更', true);
-      });
-    } else if (msg) {
-      toast(msg);
+  v6StopExpressWatch();
+  ex.saving = true;
+  var before = op.expected || (ex.configKnown ? V6._committed.express : null);
+  var phase = 'read', gen = api.writeGen, page = S.page;
+  var get = function () { return api.get(V6_API.express, null, { timeout: 7000 }); };
+  var run = get().then(function (response) {
+    if (api.writeGen !== gen || api.writeInFlight || !backgroundReadsAllowed() || page !== S.page) {
+      toast('状态已变化，优先策略未提交', 'warn'); return false;
     }
-  }).catch(function (e) {
-    V6.mutUntil.express = 0;
+    var src = v6ExpressSnapshot(response);
+    if (!v6ApplyExpressData(response, true)) { toast('优先策略读取失败，本次未提交', 'warn'); return false; }
+    var plan = v6ExpressPlan(before, V6._committed.express, op, !!src.dataplane_status);
+    if (!plan) { toast('已重新读取优先配置，请核对后再操作', 'warn'); return false; }
+    phase = 'write';
+    return api.post(V6_API.express, plan.body, { timeout: 20000, maxTime: 18 }).then(function (r) {
+      var snapshot = v6ExpressSnapshot(r), saved = v6ExpressConfig(snapshot);
+      // api.post 在写入开始、结束各推进一次代次。期间其他写入或服务重启都需要重新核对。
+      if (api.writeGen !== gen + 2 || api.writeInFlight || !snapshot || (r.ok !== true && snapshot.ok !== true) ||
+          !v6ExpressMatches(saved, plan.body)) throw new Error('未收到相符的保存回执');
+      v6ApplyExpressData(r, true);
+      var view = v6ExpressReading(ex);
+      var msg = (op.undo ? '已撤销优先配置变更' : '优先配置已保存') + ' · ' + view.text;
+      if (op.undo) toast(msg, view.tone);
+      else {
+        plan.undo.expected = saved;
+        undoToast(msg, function () { return v6PostExpress(plan.undo, null); }, { kind: view.tone === 'ok' ? 'ok' : 'warn' });
+      }
+      return true;
+    });
+  }).catch(function (error) {
+    if (phase === 'read') {
+      if (api.writeGen === gen) v6ApplyExpressData(null, true);
+      toast('优先策略未提交 · ' + errText(error), 'warn');
+      return false;
+    }
+    var conflict = error.status === 409 && (!error.body || !/^(repair_busy|sync_busy)$/.test(error.body.error));
+    var text = conflict ? '优先名单已变化，本次未覆盖' : '优先配置未确认 · ' + errText(error);
+    toast(text, 'warn');
+    v6ApplyExpressData(null, true);
+    if (!backgroundReadsAllowed() || api.writeInFlight) return false;
+    var readGen = api.writeGen;
+    return get().then(function (r) {
+      if (api.writeGen === readGen && !api.writeInFlight) v6ApplyExpressData(r, true);
+      return false;
+    }, function () { toast(text + ' · 回读失败，请刷新核对', 'warn'); return false; });
+  });
+  return busyWhile(el, run).then(function (ok) {
+    ex.saving = false;
+    v6RefreshExpress();
+    v6WatchExpress();
+    return ok;
+  }, function (e) {
+    ex.saving = false;
     toast(errText(e), 'err');
-    v6LoadCockpitAll();
+    return false;
   });
 }
 
@@ -6131,11 +6216,7 @@ function v6BindEvents() {
       if (typeof haptic === 'function') haptic(10);
       var bKind = tileBtn.getAttribute('data-v6-tile') || tileBtn.getAttribute('data-v6-bento');
       if (bKind === 'express') {
-        var nextExp = !V6.express.enabled;
-        V6.express.enabled = nextExp;
-        v6RefreshHeroDom();
-        if (V6.subtab === 'escort') v6RefreshActiveSubviewDom();
-        v6PostExpress({ enabled: nextExp }, tileBtn, nextExp ? '已开启游戏与通话优先' : '已关闭游戏与通话优先');
+        v6PostExpress({ enabled: !V6.express.enabled }, tileBtn);
       } else if (bKind === 'leash') {
         var nextUl = !V6.leash.enabled;
         V6.leash.enabled = nextUl;
@@ -6159,20 +6240,17 @@ function v6BindEvents() {
       e.preventDefault();
       if (vTog.disabled || vTog.classList.contains('pending')) return;
       var nextOn = vTog.getAttribute('aria-checked') !== 'true';
-      vTog.setAttribute('aria-checked', String(nextOn));
       if (typeof haptic === 'function') haptic(10);
       var kind = vTog.getAttribute('data-v6-tog');
+      if (kind !== 'express' && kind !== 'express-auto') vTog.setAttribute('aria-checked', String(nextOn));
       if (kind === 'lgd-notify') {
         v6SaveLeakGuardConfig({ notify_enabled: nextOn }, vTog, nextOn ? '已开启手机状态栏提醒' : '已关闭手机状态栏提醒');
       } else if (kind === 'lgd-mask') {
         v6SaveLeakGuardConfig({ lockscreen_mask: nextOn }, vTog, nextOn ? '已开启锁屏敏感位隐藏' : '已关闭锁屏敏感位隐藏');
       } else if (kind === 'express') {
-        V6.express.enabled = nextOn;
-        v6RefreshHeroDom();
-        v6PostExpress({ enabled: nextOn }, vTog, nextOn ? '游戏与视频优先已开启' : '游戏与视频优先已关闭');
+        v6PostExpress({ enabled: nextOn }, vTog);
       } else if (kind === 'express-auto') {
-        V6.express.auto_detect = nextOn;
-        v6PostExpress({ auto_detect: nextOn }, vTog, nextOn ? '已开启自动识别游戏与通话' : '已切换为仅手动指定设备优先');
+        v6PostExpress({ auto_detect: nextOn }, vTog);
       } else if (kind === 'leash') {
         V6.leash.enabled = nextOn;
         v6RefreshHeroDom();
@@ -6451,24 +6529,7 @@ function v6BindEvents() {
       case 'express-dev':
         var emac = String(actEl.getAttribute('data-mac') || '').toLowerCase();
         if (!v6ValidMac(emac)) break;
-        var nextMacs = V6.express.forced_macs.slice();
-        var pos = nextMacs.indexOf(emac);
-        var wasExpOn = !!V6.express.enabled;
-        if (pos >= 0) nextMacs.splice(pos, 1);
-        else nextMacs.push(emac);
-        V6.express.forced_macs = nextMacs;
-        var autoTurnedOn = !wasExpOn && pos < 0 && nextMacs.length > 0;
-        var expPayload = { forced_macs: nextMacs };
-        if (autoTurnedOn) {
-          V6.express.enabled = true;
-          expPayload.enabled = true;
-        }
-        v6PostExpress(
-          expPayload,
-          actEl,
-          pos < 0 ? '已将该设备设为常驻优先' : '已取消该设备的常驻优先',
-          { macOp: { mac: emac, added: pos < 0, autoTurnedOn: autoTurnedOn } }
-        );
+        v6PostExpress({ mac: emac, add: V6.express.forced_macs.indexOf(emac) < 0 }, actEl);
         break;
       case 'leash-preset-grace':
         var pMb = clamp(Math.round(num(actEl.getAttribute('data-mb'), 200)), 10, 10240);
@@ -6578,6 +6639,7 @@ function v6OnVisibility(hidden) {
   hidden = hidden || !backgroundReadsAllowed();
   v6SyncHostPollTimer(hidden);
   if (hidden) {
+    v6StopExpressWatch();
     v6StopLeakGuardSSE();
     v6StopScalpelTimer();
     v6PauseHostAppSheetTimer();

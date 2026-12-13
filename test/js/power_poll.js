@@ -161,7 +161,7 @@ async function vectorPollTest() {
   const api = { writeGen: 0, get: () => new Promise(resolve => requests.push(resolve)) };
   const ctx = load(file('vector_v6'), [
     'v6StartScalpelTimer', 'v6StopScalpelTimer', 'v6StartHostAppSheetTimer', 'v6PauseHostAppSheetTimer',
-    'v6SyncHostPollTimer', 'v6OnVisibility', 'v6LoadCockpitAll'
+    'v6SyncHostPollTimer', 'v6StopExpressWatch', 'v6OnVisibility', 'v6LoadCockpitAll'
   ], {
     S, V6, api, V6_API: {}, document: { hidden: false }, v6CockpitRead: null, backgroundReadsAllowed: () => open,
     setInterval: fn => { timers.add(fn); return fn; }, clearInterval: fn => timers.delete(fn),
@@ -199,6 +199,35 @@ async function vectorPollTest() {
   assert.equal(timers.size, 0);
 }
 
+async function expressWatchTest() {
+  const timers=new Set(),reads=[],ex={dataplane_status:'pending_sync'};
+  const V6={express:ex},api={writeGen:0,get:()=>new Promise(resolve=>reads.push(resolve))};
+  let visible=true,updates=0,active=true;
+  const h=load(file('vector_v6'),['v6WatchExpress','v6StopExpressWatch'],{
+    api,V6,V6_API:{express:'/api/v6/express'},backgroundReadsAllowed:()=>visible,v6IsHotspotActive:()=>active,
+    v6ApplyExpressData:r=>{ex.dataplane_status=r.status;updates++;},v6RefreshExpress:()=>{},
+    setTimeout:fn=>{timers.add(fn);return fn;},clearTimeout:fn=>timers.delete(fn)
+  });
+  const tick=()=>{assert.equal(timers.size,1);const fn=[...timers][0];timers.delete(fn);fn();};
+  h.v6WatchExpress();h.v6WatchExpress();
+  for(let i=0;i<3;i++){
+    tick();assert.equal(timers.size,0,'上一请求未返回前不再计划');
+    reads.shift()({status:'pending_sync'});await settle();
+  }
+  assert.equal(timers.size,0,'连续待同步也只复查三次');
+  assert.equal(updates,3);assert(!ex.watching);
+  h.v6WatchExpress();tick();api.writeGen++;
+  reads.shift()({status:'verified'});await settle();
+  assert.equal(updates,3,'新配置生效后丢弃旧检查');
+  h.v6WatchExpress();visible=false;tick();
+  assert.equal(reads.length,0,'后台或断连不发请求');
+  visible=true;active=false;
+  h.v6WatchExpress();tick();reads.shift()({status:'pending_sync'});await settle();
+  assert.equal(timers.size,0,'待热点只读取一次');
+  h.v6WatchExpress();tick();h.v6StopExpressWatch();reads.shift()({status:'verified'});await settle();
+  assert.equal(updates,4,'取消后的慢请求不能覆盖当前状态');
+}
+
 async function hotspotWaitTest() {
   const timers = [], reads = [], messages = [];
   let requests = 0, open = true, refreshed = 0, now = 0;
@@ -228,5 +257,5 @@ async function hotspotWaitTest() {
   reads.shift()({ hotspot_active: true }); await settle();
   assert.equal(refreshed, 1);
 }
-pollTest().then(recoveryTest).then(eventStreamTest).then(recordTest).then(vectorPollTest).then(hotspotWaitTest).then(() => console.log('OK: 省电刷新、后台切换、断线与聚合回退、事件源回收、服务暂停、录制状态轮询、热点待机、慢查询与强制回收'))
+pollTest().then(recoveryTest).then(eventStreamTest).then(recordTest).then(vectorPollTest).then(expressWatchTest).then(hotspotWaitTest).then(() => console.log('OK: 省电刷新、后台切换、断线与聚合回退、事件源回收、服务暂停、录制状态轮询、热点待机、优先规则有限复查、慢查询与强制回收'))
   .catch(err => { console.error(err); process.exitCode = 1; });

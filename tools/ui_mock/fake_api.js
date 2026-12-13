@@ -3164,6 +3164,8 @@
       cooldown_remaining_sec: 0,
       transitions: V6_EXP_STATE.transitions,
       dataplane_tier: 'tier2_native_netlink',
+      dataplane_status: active ? 'verified' : 'idle', dataplane_mode: active ? 'full' : 'off',
+      dataplane_detail: '演示 · 规则状态不代表真实设备表现',
       dataplane: { qdisc: V6_EXP_STATE.qdisc, tier: 'tier2_native_netlink', active_tier: 'tier2_native_netlink' }
     };
   }
@@ -4394,6 +4396,9 @@
     };
   };
   POST['/api/v6/express'] = function (b) {
+    if (b && Array.isArray(b.expected_forced_macs) && b.expected_forced_macs.slice().sort().join() !== V6_EXP_STATE.forced_macs.slice().sort().join()) {
+      throw err('config changed', 409, { detail: '优先名单已变化' });
+    }
     if (b && typeof b.enabled === 'boolean') V6_EXP_STATE.enabled = b.enabled;
     if (b && typeof b.auto_detect === 'boolean') V6_EXP_STATE.auto_detect = b.auto_detect;
     if (b && Array.isArray(b.forced_macs)) {

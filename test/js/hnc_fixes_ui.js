@@ -507,6 +507,42 @@ cases['restore-warnings'] = async function () {
 };
 
 cases['shaper-capability-and-actual'] = function () {
+  {
+    const V6={express:{forced_macs:[]},_committed:{},mutUntil:{express:0}},S={hotspot:{active:true}};
+    const fn=loadSafe(js('vector_v6'),['v6IsHotspotActive','v6RecordTier','v6ValidMac','v6ExpressSnapshot','v6ExpressConfig',
+      'v6ApplyExpressData','v6ExpressReading','v6ExpressPlan','v6ExpressMatches'],{V6,S});
+    const target='02:00:00:00:00:01', other='02:00:00:00:00:02';
+    const base={ok:true,enabled:true,auto_detect:true,forced_macs:[],active:true,escorted_macs:[target],dataplane_mode:'full'};
+    const read=(status,fields={})=>{
+      fn.v6ApplyExpressData({ok:true,snapshot:{...base,dataplane_status:status,...fields}},true);
+      return fn.v6ExpressReading(V6.express);
+    };
+    assert(read('verified').verified && read('verified').tone==='ok','仅有完整回执时展示双向核验');
+    assert(!read('verified',{dataplane_mode:''}).verified,'方向未知');
+    assert(!read('verified',{active:false}).verified,'策略未选择目标时无双向核验');
+    assert(!read('pending_sync').verified && /待同步/.test(read('pending_sync').text),'策略 active 不代表执行成功');
+    assert(!read('partial',{dataplane_mode:'down_only'}).verified,'部分成功不自动推断下行核验');
+    assert(read('failed',{enabled:false}).tone==='err','关闭后清理失败仍要告警');
+    assert(!read(null).verified,'旧后端不能推测执行状态');
+    read('verified');
+    fn.v6ApplyExpressData({...base,dataplane_status:'failed'},false,true);
+    assert(fn.v6ExpressReading(V6.express).verified,'旧聚合缓存不能覆盖新明细');
+    S.hotspot.active=false;
+    assert(!fn.v6ExpressReading(V6.express).verified,'热点停止后不得继续宣称优先规则生效');
+    S.hotspot.active=true;
+    V6.express.readAt-=31000;
+    assert(!fn.v6ExpressReading(V6.express).verified,'过期数据');
+    fn.v6ApplyExpressData(null,true);
+    assert(!V6.express.configKnown && !V6.express.escorted_macs.length,'无配置回读失效时不保留当前目标');
+    const cfg=fn.v6ExpressConfig(base), current={...cfg,forced_macs:[other]};
+    const op={mac:target,add:true};
+    const plan=fn.v6ExpressPlan(cfg,current,op,true);
+    assert(plan.body.expected_forced_macs.join()===other && plan.body.forced_macs.join()===[target,other].join(),'并发修改其他设备后只补本设备');
+    assert(!fn.v6ExpressPlan(cfg,{...cfg,forced_macs:[target]},op,true),'目标已被其他人变更，不重复写入');
+    assert(!fn.v6ExpressPlan(cfg,{...cfg,enabled:false},op,true),'自动开启前总开关状态已变化');
+    assert(!fn.v6ExpressPlan(cfg,{...cfg,forced_macs:null},op,true),'没有完整名单时不覆盖');
+    assert(!fn.v6ExpressMatches(cfg,plan.body),'保存回执不一致');
+  }
   const ifaceState={multiIface:{}};
   let clock=100;
   const iface=loadSafe(js('vector_v6'),['v6ApplyMultiIfaceData','v6MultiIfaceReading'],{
@@ -555,7 +591,7 @@ cases['shaper-capability-and-actual'] = function () {
   S.hotspot.active = false;
   assert(inspect().includes('待核验'), '未开启热点不能展示旧接口能力');
   S.hotspot.active = true;
-  const express = load(js('vector_v6'), ['v6RecordTier', 'v6ApplyExpressData'], { V6 });
+  const express = load(js('vector_v6'), ['v6RecordTier', 'v6ValidMac', 'v6ExpressSnapshot', 'v6ExpressConfig', 'v6ApplyExpressData'], { V6 });
   express.v6ApplyExpressData({ dataplane: { qdisc: 'fq' }, dataplane_tier: probe });
   const label = () => v.v6DataplaneTierZh(V6.express.tier, V6.express.tierProbe);
   assert(label().includes('EDT'), '护航页应保留完整探测证据');
