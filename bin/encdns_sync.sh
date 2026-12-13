@@ -35,10 +35,10 @@
 #   HNC_ENCDNS_DOT    853 拒绝规则
 #   HNC_ENCDNS_STRICT 先跳 DOT, 再是解析器 IP / SNI / DNS 名字规则
 #
-# 计数: encdns_sync.sh --counters 输出一行 JSON(iptables -nvxL 的包/字节计数):
+# 计数: encdns_sync.sh --counters 输出一行 JSON(iptables -v -S 同快照；无 -c 字段时核对 -nvxL):
 #   {"chain":bool,"v6":bool,"dot":{"pkts","bytes"},"doh_ip":{..},"doh_sni":{..},
 #    "doh_dns":{..},"total_pkts":N,"total_bytes":N,"v4_pkts":N,"v6_pkts":N}
-#   包数 ≈ 被挡下的尝试次数(tcp-reset 后客户端的重试也会计入)。每次重同步清零。
+#   包数 ≈ 被挡下的尝试次数(tcp-reset 后客户端的重试也会计入)。规则没有变化时保留计数。
 #
 # 调用方: hnc_httpd(encdns_set 动作、GET /api/encdns 读计数); watchdog 在 iptables
 #        init / 热点接口迁移后(与 quic_block_sync.sh 同一位置)。
@@ -72,14 +72,14 @@ C_DOT=HNC_ENCDNS_DOT
 C_STRICT=HNC_ENCDNS_STRICT
 
 log() { { echo "$(date '+%Y-%m-%d %H:%M:%S') [encdns] $*" >> "$LOG"; } 2>/dev/null; }
-if [ -z "${HNC_IPT:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && [ "$DRY" != "1" ] && command -v iptables >/dev/null 2>&1; then
+if [ "$MODE" != counters ] && [ -z "${HNC_IPT:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && [ "$DRY" != "1" ] && command -v iptables >/dev/null 2>&1; then
     iptables -w 2 -t filter -L -n >/dev/null 2>&1
     if [ $? -eq 2 ]; then
         iptables -w -t filter -L -n >/dev/null 2>&1
         [ $? -eq 2 ] && IPT="iptables" || IPT="iptables -w"
     fi
 fi
-if [ -z "${HNC_IP6T:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && [ "$DRY" != "1" ] && command -v ip6tables >/dev/null 2>&1; then
+if [ "$MODE" != counters ] && [ -z "${HNC_IP6T:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && [ "$DRY" != "1" ] && command -v ip6tables >/dev/null 2>&1; then
     ip6tables -w 2 -t filter -L -n >/dev/null 2>&1
     if [ $? -eq 2 ]; then
         ip6tables -w -t filter -L -n >/dev/null 2>&1
@@ -111,39 +111,145 @@ command -v hnc_fwd_insert_pos >/dev/null 2>&1 || {
 }
 
 v6=0
-[ "$MODE" = counters ] && command -v ip6tables >/dev/null 2>&1 && $IP6T -t filter -L -n >/dev/null 2>&1 && v6=1
-[ "$MODE" = counters ] && [ -n "${HNC_IP6T:-}" ] && $IP6T -t filter -L -n >/dev/null 2>&1 && v6=1
 
-# ── --counters: 解析 iptables -nvxL(awk %.0f 浮点汇总, 彻底根治 >2.14GB mksh 32位溢出) ──
+# 只读计数。读取失败、残缺规则或外链不能当作 0 次。先由同步脚本共用的签名
+# 解析器验证选择器，再从同份 -v -S 中读取计数，避免将入口跳转和子规则算两次。
+ed_count_fail() {
+    echo "ENCDNS_COUNTERS=unavailable reason=$1"
+    exit 14
+}
+
+ed_count_list() {
+    local cmd=$1
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 1 $cmd -t filter -nvxL "$2" 2>/dev/null
+    else
+        $cmd -t filter -nvxL "$2" 2>/dev/null
+    fi
+}
+
 counters_family() {
-    # $1 = iptables 命令; 输出 "dot_p dot_b ip_p ip_b sni_p sni_b dns_p dns_b"
-    {
-        $1 -t filter -nvxL "$C_DOT" 2>/dev/null | sed 's/^/DOT /'
-        $1 -t filter -nvxL "$C_STRICT" 2>/dev/null | sed 's/^/STRICT /'
-    } | awk '
-        BEGIN { dp=0; db=0; ip=0; ib=0; sp=0; sb=0; np=0; nb=0 }
-        {
-            ch = $1; p = $2 + 0; b = $3 + 0
-            if ($2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/) next
-            if ($4 ~ /^HNC_ENCDNS/) next
-            if (ch == "DOT") { dp += p; db += b; next }
-            if ($0 ~ /STRING/ && $0 ~ /dpt:53([^0-9]|$)/) { np += p; nb += b; next }
-            if ($0 ~ /STRING/ && $0 ~ /dpt:443([^0-9]|$)/) { sp += p; sb += b; next }
-            if ($0 ~ /dpt:443([^0-9]|$)/) { ip += p; ib += b; next }
+    local cmd=$1 rows=$2 plain legacy=0 dot="" strict="" confirm
+    plain=$(printf '%s\n' "$rows" | sed -E 's/ -c [0-9]+ [0-9]+( |$)/ /g') || return 1
+    [ "$(hncf_dns_diff encdns /dev/null "$plain" body)" = same ] || return 1
+    if printf '%s\n' "$rows" | grep -qE '^-A HNC_ENCDNS_(DOT|STRICT) ' &&
+        ! printf '%s\n' "$rows" | grep -qE '^-A HNC_ENCDNS_(DOT|STRICT)( .*)? -c '; then
+        # 旧 xtables 可能只显示规则。两份列表须完整并与前后同一规则快照逐条对应。
+        legacy=1
+        dot=$(ed_count_list "$cmd" "$C_DOT") && [ -n "$dot" ] || return 1
+        strict=$(ed_count_list "$cmd" "$C_STRICT") && [ -n "$strict" ] || return 1
+        confirm=$(hncf_read "$cmd -v" "$3") && [ "$confirm" = "$rows" ] || return 1
+    fi
+    printf '%s\n' "$rows" "$dot" "$strict" | awk -v legacy="$legacy" -v iface="$ED_IFACE" '
+        function add(idx,p,b){
+            if(p!~/^[0-9]+$/ || b!~/^[0-9]+$/ || length(p)>20 || length(b)>20){bad=1;return}
+            if(idx){values[idx]+=p;values[idx+1]+=b}
         }
-        END { printf "%.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f\n", dp, db, ip, ib, sp, sb, np, nb }'
+        function bucket(c,port,pat,jump){
+            if(c==dot)return 1
+            if(jump==dot)return 0
+            if(port=="53")return 7
+            if(port=="443")return pat?5:3
+            bad=1
+        }
+        BEGIN{main="HNC_ENCDNS";dot=main "_DOT";strict=main "_STRICT"}
+        $1=="-N"{exists[$2]++;next}
+        $1=="-A"{
+            ch=$2; jump=sel=port=proto=""; pat=nc=0
+            for(i=3;i<NF;i++){
+                if($i=="-j" || $i=="-g")jump=$(i+1)
+                if($i=="-p")proto=$(i+1)
+                if($i=="--dport")port=$(i+1)
+                if($i=="--hex-string")pat=1
+                if($i=="--mac-source")sel=tolower($(i+1))
+                if($i=="-i"){
+                    sel=$(i+1)
+                    if(ch==main && iface!="" && sel!=iface)bad=1
+                }
+                if($i=="-c"){nc++;p=$(i+1);b=$(i+2)}
+            }
+            if(jump==main){hooks[ch]++;next}
+            if(ch==main){
+                routing=routing "|" sel "," proto "," port "," jump
+                if(jump=="RETURN"){if(ret[sel]++)bad=1;next}
+                if(used[sel,proto,port]++ || ret[sel] || (mode[sel] && mode[sel]!=jump))bad=1
+                mode[sel]=jump; expected[sel]++;active=1;next
+            }
+            if(ch!=dot && ch!=strict)next
+            n=++seen[ch]
+            if(ch==dot){if(protocol[proto]++)bad=1}
+            else if((n==1)!=(jump==dot))bad=1
+            idx=bucket(ch,port,pat,jump)
+            if(legacy) wanted[ch,n]=jump " " proto " " port " " idx
+            else {if(nc!=1)bad=1;add(idx,p,b)}
+            next
+        }
+        legacy && $1=="Chain"{
+            current=$2
+            if((current!=dot && current!=strict) || heads[current]++)bad=1
+            next
+        }
+        legacy && $1=="pkts" && $2=="bytes" && $3=="target" {
+            if(!heads[current] || columns[current]++)bad=1
+            next
+        }
+        legacy && NF {
+            if(!columns[current])bad=1
+            jump=$3;proto=$4;port="";pat=0
+            if(jump==dot && proto=="all")proto=""
+            for(i=5;i<=NF;i++){
+                if($i~/^dpt:[0-9]+$/)port=substr($i,5)
+                if($i=="STRING")pat=1
+            }
+            idx=bucket(current,port,pat,jump)
+            if(wanted[current,++listed[current]]!=jump " " proto " " port " " idx)bad=1
+            add(idx,$1,$2)
+        }
+        END{
+            if(!exists[main] && !exists[dot] && !exists[strict])state="missing"
+            else {
+                if(exists[main]!=1 || exists[dot]!=1 || exists[strict]!=1 ||
+                    hooks["FORWARD"]!=1 || hooks["INPUT"]!=1 || seen[dot]!=2 || !seen[strict])bad=1
+                for(sel in expected)if(expected[sel]!=(mode[sel]==dot?2:6) || (index(sel,":") && !ret[sel]))bad=1
+                if(legacy && (listed[dot]!=seen[dot] || listed[strict]!=seen[strict]))bad=1
+                state=(active?"active":"idle") routing
+            }
+            if(bad)exit 1
+            printf "%s",state
+            for(i=1;i<=8;i++)printf " %.0f",values[i]+0
+            printf "\n"
+        }'
 }
 
 if [ "$MODE" = counters ]; then
+    export LC_ALL=C
+    [ -f "$HNC_DIR/bin/hnc_filter_verify.sh" ] &&
+        [ ! -L "$HNC_DIR/bin/hnc_filter_verify.sh" ] || ed_count_fail dependency
+    . "$HNC_DIR/bin/hnc_filter_verify.sh" || ed_count_fail dependency
+    ED_IFACE=${HNC_ENCDNS_IFACE:-${HNC_WL_IFACE:-}}
+    if [ -z "$ED_IFACE" ] && [ -f "$HNC_DIR/run/hnc_state" ] && [ ! -L "$HNC_DIR/run/hnc_state" ]; then
+        ED_IFACE=$(sed -n '1s/^ACTIVE://p' "$HNC_DIR/run/hnc_state") || ed_count_fail dependency
+    fi
+    # 不执行能力探针、写锁或恢复动作。单次只读不额外等 xtables 写锁。
+    IPT=${IPT% -w 2}; IP6T=${IP6T% -w 2}
+    rows=$(hncf_read "$IPT -v" 4) || ed_count_fail read_v4
+    c4=$(counters_family "$IPT" "$rows" 4) || ed_count_fail invalid_v4
+    state=${c4%% *}; c4=${c4#* }
     chain=false
-    $IPT -t filter -nL "$C_MAIN" >/dev/null 2>&1 && chain=true
-    c4=$(counters_family "$IPT")
+    case "$state" in active*) chain=true ;; esac
     c6="0 0 0 0 0 0 0 0"
     v6j=false
-    if [ "$v6" = 1 ]; then
-        v6j=true
-        c6=$(counters_family "$IP6T")
-    fi
+    rc=0
+    rows=$(hncf_read "$IP6T -v" 6) || rc=$?
+    case "$rc" in
+        0)
+            v6j=true
+            c6=$(counters_family "$IP6T" "$rows" 6) || ed_count_fail invalid_v6
+            [ "$state" = "${c6%% *}" ] || ed_count_fail family_mismatch
+            c6=${c6#* } ;;
+        3|8) ;;
+        *) ed_count_fail read_v6 ;;
+    esac
     awk -v ch="$chain" -v v6j="$v6j" -v s4="$c4" -v s6="$c6" 'BEGIN {
         split(s4, a, " "); split(s6, b, " ")
         for (i = 1; i <= 8; i++) { a[i] += 0; b[i] += 0 }
@@ -153,7 +259,7 @@ if [ "$MODE" = counters ]; then
         printf "{\"chain\":%s,\"v6\":%s,\"dot\":{\"pkts\":%.0f,\"bytes\":%.0f},\"doh_ip\":{\"pkts\":%.0f,\"bytes\":%.0f},\"doh_sni\":{\"pkts\":%.0f,\"bytes\":%.0f},\"doh_dns\":{\"pkts\":%.0f,\"bytes\":%.0f},\"total_pkts\":%.0f,\"total_bytes\":%.0f,\"v4_pkts\":%.0f,\"v6_pkts\":%.0f}\n",
             ch, v6j, a[1]+b[1], a[2]+b[2], a[3]+b[3], a[4]+b[4], a[5]+b[5], a[6]+b[6], a[7]+b[7], a[8]+b[8],
             v4p+v6p, tb, v4p, v6p
-    }'
+    }' || ed_count_fail dependency
     exit 0
 fi
 

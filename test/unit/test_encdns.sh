@@ -12,12 +12,15 @@ mkdir -p "$HNC_TEST_DIR/data" "$HNC_TEST_DIR/run" "$HNC_TEST_DIR/logs"
 cat > "$HNC_TEST_DIR/ipt_stub.sh" <<'STUB'
 echo "$FAM $*" >> "$IPT_LOG"
 case " $* " in
+    *" -v "*" -S "*)
+        if [ -f "$STUB_DIR/selector.$FAM" ]; then cat "$STUB_DIR/selector.$FAM"
+        else echo "-P FORWARD ACCEPT"; fi
+        exit 0 ;;
     *" -nvxL "*)
         for a in "$@"; do ch=$a; done
         f="$STUB_DIR/list.$FAM.$ch"
         [ -f "$f" ] && cat "$f"
         exit 0 ;;
-    *" -nL HNC_ENCDNS"*) [ -f "$STUB_DIR/has_chain" ] && exit 0; exit 1 ;;
 esac
 b=iptables; [ "$FAM" != 6 ] || b=ip6tables
 HNC_DIR="$STUB_DIR/state" exec "$STUB_DIR/stub/$b" "$@"
@@ -172,22 +175,53 @@ Chain HNC_ENCDNS_STRICT (1 references)
        2      120 REJECT     udp  --  *      *       0.0.0.0/0            8.8.8.8              udp dpt:443 reject-with icmp-port-unreachable
        4      300 DROP       udp  --  *      *       0.0.0.0/0            0.0.0.0/0            udp dpt:53 STRING match  "|03646e7306676f6f676c6500|" ALGO name bm TO 65535 ICASE
        1      517 REJECT     tcp  --  *      *       0.0.0.0/0            0.0.0.0/0            tcp dpt:443 STRING match  "|00000a|dns.google" ALGO name bm TO 65535 ICASE reject-with tcp-reset
-       0        0 REJECT     tcp  --  *      *       0.0.0.0/0            0.0.0.0/0            tcp dpt:4430 reject-with tcp-reset
 X
 cat > "$HNC_TEST_DIR/list.6.HNC_ENCDNS_DOT" <<'X'
 Chain HNC_ENCDNS_DOT (2 references)
     pkts      bytes target     prot opt in     out     source               destination
        5      400 REJECT     tcp      *      *       ::/0                 ::/0                 tcp dpt:853 reject-with tcp-reset
+       0        0 REJECT     udp      *      *       ::/0                 ::/0                 udp dpt:853 reject-with icmp6-port-unreachable
 X
 cat > "$HNC_TEST_DIR/list.6.HNC_ENCDNS_STRICT" <<'X'
 Chain HNC_ENCDNS_STRICT (1 references)
     pkts      bytes target     prot opt in     out     source               destination
+      12      720 HNC_ENCDNS_DOT  all  *      *       ::/0                 ::/0
        2      160 REJECT     tcp      *      *       ::/0                 2001:4860:4860::8888  tcp dpt:443 reject-with tcp-reset
 X
-touch "$HNC_TEST_DIR/has_chain"
+# 旧内核 -v -S 只有规则，不附 -c；按完整、可达的规则验证两份计数镜像。
+cat > "$HNC_TEST_DIR/selector.4" <<'RULES'
+-P FORWARD ACCEPT
+-N HNC_ENCDNS
+-N HNC_ENCDNS_DOT
+-N HNC_ENCDNS_STRICT
+-A INPUT -j HNC_ENCDNS
+-A FORWARD -j HNC_ENCDNS
+-A HNC_ENCDNS -i wlan2 -p tcp --dport 53 -j HNC_ENCDNS_STRICT
+-A HNC_ENCDNS -i wlan2 -p tcp --dport 443 -j HNC_ENCDNS_STRICT
+-A HNC_ENCDNS -i wlan2 -p tcp --dport 853 -j HNC_ENCDNS_STRICT
+-A HNC_ENCDNS -i wlan2 -p udp --dport 53 -j HNC_ENCDNS_STRICT
+-A HNC_ENCDNS -i wlan2 -p udp --dport 443 -j HNC_ENCDNS_STRICT
+-A HNC_ENCDNS -i wlan2 -p udp --dport 853 -j HNC_ENCDNS_STRICT
+-A HNC_ENCDNS_DOT -p tcp --dport 853 -j REJECT --reject-with tcp-reset
+-A HNC_ENCDNS_DOT -p udp --dport 853 -j REJECT --reject-with icmp-port-unreachable
+-A HNC_ENCDNS_STRICT -j HNC_ENCDNS_DOT
+RULES
+cp "$HNC_TEST_DIR/selector.4" "$HNC_TEST_DIR/selector.6"
+cat >> "$HNC_TEST_DIR/selector.4" <<'RULES'
+-A HNC_ENCDNS_STRICT -d 8.8.8.8 -p tcp --dport 443 -j REJECT --reject-with tcp-reset
+-A HNC_ENCDNS_STRICT -d 8.8.8.8 -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
+-A HNC_ENCDNS_STRICT -p udp --dport 53 -m string --algo bm --icase --hex-string "|03646e7306676f6f676c6500|" -j DROP
+-A HNC_ENCDNS_STRICT -p tcp --dport 443 -m string --algo bm --icase --hex-string "|00000a|dns.google" -j REJECT --reject-with tcp-reset
+RULES
+echo '-A HNC_ENCDNS_STRICT -d 2001:4860:4860::8888 -p tcp --dport 443 -j REJECT --reject-with tcp-reset' >> "$HNC_TEST_DIR/selector.6"
 out=$(erun --counters)
 exp='{"chain":true,"v6":true,"dot":{"pkts":20,"bytes":1300},"doh_ip":{"pkts":11,"bytes":700},"doh_sni":{"pkts":1,"bytes":517},"doh_dns":{"pkts":4,"bytes":300},"total_pkts":36,"total_bytes":2817,"v4_pkts":29,"v6_pkts":7}'
-[ "$out" = "$exp" ] && ! grep -q -- " -A \| -F \| -X " "$HNC_TEST_DIR/ipt.log" && test_pass || test_fail "out=$out"
+[ "$out" = "$exp" ] && ! grep -q -- " -A \| -F \| -X " "$HNC_TEST_DIR/ipt.log" && counter_result=1 || counter_result=0
+
+# 旧测试只用 0 次命中的相邻端口探测边界。此处用非零命中的额外行，
+# 要求整份镜像被拒绝，不能把 4430 合入 443 或把已变化的规则集当作旧状态。
+echo '19 2400 REJECT tcp -- * * 0.0.0.0/0 0.0.0.0/0 tcp dpt:4430 reject-with tcp-reset' >> "$HNC_TEST_DIR/list.4.HNC_ENCDNS_STRICT"
+assert_eq 1 "$counter_result" "out=$out" && assert_contains "$(erun --counters)" 'ENCDNS_COUNTERS=unavailable reason=invalid_v4' && test_pass
 
 test_start "encdns: --counters with no chains → zeros, chain=false (valid JSON)"
 eseed
