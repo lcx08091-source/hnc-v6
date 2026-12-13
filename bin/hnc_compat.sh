@@ -255,11 +255,60 @@ EOF
 #   - `svc wifi` 在 AOSP 只有 enable/disable(无 hotspot); 个别定制 ROM 有 → 同样先看 help。
 #   - `cmd wifi start-lohs`(本地热点, 无上网共享)仅上报, 不作为开热点方法。
 # 设置 HNC_SOFTAP_CHAIN HNC_SOFTAP_SECS 以及 _HC_P_* 探测结果
+# Radio and manual sharing have independent locks. No flock descriptor or
+# recursively shared lock flag is inherited by Android services or the watchdog.
+hnc_hotspot_unlock() {
+    [ "$(tc_marker_value "$_HC_HS_LOCK/owner")" = "$_HC_HS_TICKET" ] || return 1
+    rm -f "$_HC_HS_LOCK/owner" && rmdir "$_HC_HS_LOCK"
+}
+hnc_hotspot_lock() {
+    local now
+    case "$1" in radio|nat) ;; *) return 1 ;; esac
+    [ ! -L "$_HC_RUN" ] && [ -d "$_HC_RUN" ] || return 1
+    now=$(date +%s) || return 1
+    _HC_HS_LOCK="$_HC_RUN/hotspot_$1.lock"
+    _HC_HS_TICKET="$$ $1 $now"
+    if ! mkdir "$_HC_HS_LOCK" 2>/dev/null; then
+        [ -d "$_HC_HS_LOCK" ] && [ ! -L "$_HC_HS_LOCK" ] &&
+            tc_regular_or_missing "$_HC_HS_LOCK/owner" || return 1
+        if [ -e "$_HC_HS_LOCK/owner" ]; then tc_marker_value "$_HC_HS_LOCK/owner" >/dev/null || return 1; fi
+        tc_lock_reclaim "$_HC_HS_LOCK" "$now" "" v6 && mkdir "$_HC_HS_LOCK" 2>/dev/null || return 1
+    fi
+    tc_save_marker "$_HC_HS_LOCK/owner" "$_HC_HS_TICKET" || { rmdir "$_HC_HS_LOCK"; return 1; }
+    trap 'hnc_hotspot_unlock' EXIT
+    trap 'exit 1' INT TERM HUP
+}
+hnc_hotspot_generation() {
+    local p="$_HC_RUN/hotspot.cancel" token
+    [ ! -L "$_HC_RUN" ] && [ -d "$_HC_RUN" ] && [ ! -L "$p" ] || return 1
+    [ -e "$p" ] || { echo none; return 0; }
+    token=$(tc_marker_value "$p") || return 1
+    case "$token" in *[!a-f0-9]*) return 1 ;; esac
+    [ "${#token}" = 32 ] && printf '%s\n' "$token"
+}
+hnc_hotspot_cancel() {
+    local p="$_HC_RUN/hotspot.cancel" token
+    [ ! -L "$_HC_RUN" ] && [ -d "$_HC_RUN" ] && tc_regular_or_missing "$p" || return 1
+    token=$(tr -d '-' < /proc/sys/kernel/random/uuid) && [ "${#token}" = 32 ] || return 1
+    tc_save_marker "$p" "$token" && [ "$token" = "$(hnc_hotspot_generation)" ]
+}
+hnc_hotspot_current() {
+    [ -z "${_HC_HS_EXPECTED:-}" ] || {
+        [ ! -e "$HNC_DIR/data/hnc.paused" ] && [ ! -L "$HNC_DIR/data/hnc.paused" ] &&
+        [ "$_HC_HS_EXPECTED" = "$(hnc_hotspot_generation)" ]
+    }
+}
+_hc_radio() {
+    hnc_hotspot_current || return 75
+    if command -v timeout >/dev/null 2>&1; then timeout -k 1 4 "$@"
+    else command "$@"; fi
+}
+
 hnc_softap_probe() {
     local help tl svc
-    help=$(cmd wifi help 2>&1)
+    help=$(_hc_radio cmd wifi help 2>&1)
     case "$help" in *start-softap*) ;; *) help="$help
-$(cmd wifi -h 2>&1)" ;; esac
+$(_hc_radio cmd wifi -h 2>&1)" ;; esac
     _HC_P_SOFTAP=false; _HC_P_BAND=false; _HC_P_TETHER=false; _HC_P_SVC=false; _HC_P_LOHS=false
     HNC_SOFTAP_SECS=""
     case "$help" in *start-softap*) _HC_P_SOFTAP=true ;; esac
@@ -269,14 +318,14 @@ $(cmd wifi -h 2>&1)" ;; esac
         # "start-softap <ssid> (open|wpa2|wpa3|...) <passphrase>" → 支持的加密类型
         HNC_SOFTAP_SECS=$(printf '%s\n' "$help" | grep 'start-softap <' | head -n1 | sed -n 's/.*(\([a-z0-9_|]*\)).*/\1/p' | tr '|' ' ')
     fi
-    tl=$(cmd -l 2>/dev/null)
+    tl=$(_hc_radio cmd -l 2>/dev/null)
     if printf '%s\n' "$tl" | grep -qx tethering; then
-        case "$(cmd tethering help 2>&1)" in
+        case "$(_hc_radio cmd tethering help 2>&1)" in
             *"No shell command implementation"*|*"Unknown command"*|*"Can't find service"*) ;;
             *[Tt]ether*) _HC_P_TETHER=true ;;
         esac
     fi
-    svc=$(svc wifi 2>&1)
+    svc=$(_hc_radio svc wifi 2>&1)
     case "$svc" in *hotspot*) _HC_P_SVC=true ;; esac
 
     HNC_SOFTAP_CHAIN=""
@@ -327,9 +376,9 @@ hnc_softap_try() {
                 case "$sec" in wpa2|wpa3|wpa3_transition) ;; *) continue ;; esac
                 [ -n "$pass" ] || return 1
                 if [ "$m" = softap_band ]; then
-                    r=$(cmd wifi start-softap "$ssid" "$sec" "$pass" -b any 2>&1)
+                    r=$(_hc_radio cmd wifi start-softap "$ssid" "$sec" "$pass" -b any 2>&1)
                 else
-                    r=$(cmd wifi start-softap "$ssid" "$sec" "$pass" 2>&1)
+                    r=$(_hc_radio cmd wifi start-softap "$ssid" "$sec" "$pass" 2>&1)
                 fi
                 rc=$?
                 [ "$rc" = 0 ] || continue
@@ -342,8 +391,8 @@ hnc_softap_try() {
                 return 75
             done
             return 1 ;;
-        tethering_cmd) r=$(cmd tethering tether wifi 2>&1); rc=$? ;;
-        svc_hotspot) r=$(svc wifi hotspot enable 2>&1); rc=$? ;;
+        tethering_cmd) r=$(_hc_radio cmd tethering tether wifi 2>&1); rc=$? ;;
+        svc_hotspot) r=$(_hc_radio svc wifi hotspot enable 2>&1); rc=$? ;;
         *) return 1 ;;
     esac
     [ "$rc" = 0 ] || return 1

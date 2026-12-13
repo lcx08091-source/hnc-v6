@@ -6,6 +6,7 @@ hs_fixture() {
     sed -n '/^HNC_DIR=/,/^get_setting() {/p' "$HNC_REPO_ROOT/bin/hotspot_autostart.sh" | sed '$d' > "$RUN/reader"
     sed -n '/^# ─── 热点自动启动 /,/^# ─── hnc_dpid /p' "$HNC_REPO_ROOT/service.sh" > "$RUN/schedule"
     cat > "$HNC_DIR/bin/hotspot_autostart.sh" <<'WORKER'
+[ "$1" != generation ] || { echo none; exit 0; }
 echo "$1" >> "$HNC_DIR/run/worker"
 exit 8
 WORKER

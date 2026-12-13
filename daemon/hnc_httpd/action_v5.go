@@ -354,6 +354,36 @@ func hotspotWorkerReady(hncDir string) bool {
 	return err == nil && f.Mode().IsRegular() && f.Size() > 0 && f.Mode().Perm()&0444 != 0
 }
 
+// Capture the stop generation *before* launching a detached shell. A worker
+// first scheduled after a subsequent stop must not reactivate the hotspot.
+func hotspotStopGeneration(hncDir string) (string, bool) {
+	run := filepath.Join(hncDir, "run")
+	if f, err := os.Lstat(run); os.IsNotExist(err) {
+		return "none", true
+	} else if err != nil || !f.IsDir() {
+		return "", false
+	}
+	path := filepath.Join(run, "hotspot.cancel")
+	st, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return "none", true
+	}
+	if err != nil {
+		return "", false
+	}
+	b, _, err := readRegularSnapshot(path, st, 33)
+	token := strings.TrimSuffix(string(b), "\n")
+	if err != nil || len(token) != 32 {
+		return "", false
+	}
+	for _, ch := range token {
+		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
+			return "", false
+		}
+	}
+	return token, true
+}
+
 func actionHotspotStart(hncDir string) actionResp {
 	if !hotspotWorkerReady(hncDir) {
 		return actionResp{Error: "hotspot helper unavailable"}
@@ -378,7 +408,11 @@ func actionHotspotStart(hncDir string) actionResp {
 	// synchronously under the global write lock timed out the HTTP request (~9s
 	// frontend) and froze every /api poll until the 30s server timeout. Fire-and-
 	// forget; the WebUI polls /api/live hotspot_active for the real result.
-	if err := runBinDetached(hncDir, "hotspot_autostart.sh", "start-now"); err != nil {
+	generation, ok := hotspotStopGeneration(hncDir)
+	if !ok {
+		return actionResp{Error: "hotspot request state unavailable"}
+	}
+	if err := runBinDetached(hncDir, "hotspot_autostart.sh", "start-now", "", "", generation); err != nil {
 		return actionResp{OK: false, Error: "hotspot start failed", Detail: err.Error()}
 	}
 	return actionResp{OK: true, Status: "queued", Detail: "已提交热点启动请求，等待系统确认"}
