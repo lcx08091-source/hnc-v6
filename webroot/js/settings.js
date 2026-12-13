@@ -1281,7 +1281,14 @@ function setToggleCfg(kind, el) {
       if (on) { var gw = el.closest('[data-foldkey]'); if (gw && !gw.classList.contains('open')) foldToggle(gw, 'gs'); el.setAttribute('aria-checked', 'false'); toast('填好上限后点「应用」启用'); return; }
       applyBandwidth(el, false, false); return;
     case 'remote': run(api.action('remote_enabled_set', { enabled: String(on) }).then(function (r) { toast(on ? '远程访问已开启 · 约 1 分钟内可访问' : '远程访问已关闭 · 约 1 分钟内 :8443 关闭'); return loadConfig(); })).then(function () { if (S.page === 'settings') renderSettings(false); }); return;
-    case 'appshared': run(api.action('app_limit_shared_ips_set', { enabled: String(on) }).then(function () { S.appLimitShared = on; toast(on ? '已包含共享 IP · 共用同一云服务器的其他应用也可能一并被限速' : '已恢复默认：跳过与其他应用共用的服务器 IP，避免误伤'); return loadAppLimits(); })); return;
+    case 'appshared':
+      run(api.action('app_limit_shared_ips_set', { enabled: String(on) }).then(function (r) {
+        S.appLimitShared = on;
+        var msg = (on ? '已保存包含共享 IP 的配置，可能影响共用服务器的其他应用' : '已保存跳过共享 IP 的配置');
+        var pending = r.status !== 'applied' && r.status !== 'verified';
+        toast(msg + (pending ? ' · 待同步' : ''), pending ? 'warn' : 'ok');
+        return loadAppLimits();
+      })); return;
     case 'certprobe': run(api.action('discover_cert_probe_set', { enabled: String(on) }).then(done())); return;
     case 'sim': run(simSet(on)); return;
     case 'dnst':

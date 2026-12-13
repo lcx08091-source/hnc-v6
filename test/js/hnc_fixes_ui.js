@@ -703,6 +703,95 @@ cases['app-limits-snapshot'] = async function () {
   assert(!S.appLimitsStale && S.appLimits.length === 0, '可信空快照可以清空');
 };
 
+cases['snapshot-read-order'] = async function () {
+  const S = { devices: [], devLoaded: false, hotspot: {}, spark: [], cfg: {} };
+  const requests = [];
+  const api = { writeGen: 0, writeInFlight: 0, get: path => new Promise((resolve, reject) => requests.push({ path, resolve, reject })) };
+  const h = loadSafe(js('core'), [
+    'statusReader', 'deviceSnapshotError', 'num', 'isMac', 'applyDevices', 'loadDevices', 'applyLive', 'loadLive', 'loadLiveAndDevices',
+    'patchVectorDevicesInPlace', 'computeVecDevSig', 'noteCoreSnap', 'applyVectorSyncPayload', 'loadVectorSync'
+  ], {
+    S, api, statusReadSeq: 0, deviceRead: null, V6_SYNC_PATH: '/api/vector_sync',
+    cleanVer: x => x || '', mapDevice: d => ({ ...d, name: '终端', down: d.down_mbps || 0, blocked: d.status === 'blocked' })
+  });
+  const mac = '0a:00:00:00:00:01';
+  const device = { mac, ip: '10.0.0.8', online: true, down_mbps: 2, status: 'blocked' };
+  const full = { devices: [device], rules_available: true, devices_available: true, hotspot_active: true, devices_sig: '1' };
+  const live = { hotspot_active: true, online: 1, rx_bps: 100, tx_bps: 0, devices: [{ mac, ip: device.ip, online: true }] };
+  h.applyDevices({ devices_available: false, devices: [] });
+  assert(!S.devLoaded && S.devicesStale, '首次快照缺失不能当成无设备');
+  h.applyDevices(full);
+  const known = S.devices[0], at = S.fullDevicesAt;
+  assert(S.devLoaded && !S.devicesStale && known.down === 2 && known.blocked, '完整快照应清除过期提示');
+  h.applyDevices({ devices: [{ mac }], rules_available: false });
+  assert(S.rulesStale && S.devices[0] === known && known.down === 2 && S.fullDevicesAt === at, '规则缺失保留最后一次完整结果');
+  assert(!h.patchVectorDevicesInPlace(live.devices), '简版列表不能宣布完整规则已恢复');
+  h.applyDevices(full);
+  assert(h.patchVectorDevicesInPlace(live.devices) && S.devices[0].blocked, '简版列表省略 status 不能解除缓存中的封锁');
+  h.applyVectorSyncPayload({ live: { ...live, devices_available: false, devices: [] } });
+  assert(S.devicesStale && S.devices[0].online && S.devices[0].blocked, '简版设备不可读不能把历史在线改成离线');
+  const first = h.loadDevices(), same = h.loadDevices();
+  assert(requests.length === 1, '合并同一代次的全量请求');
+  api.writeGen++;
+  const after = h.loadDevices();
+  requests[1].resolve({ ...full, devices: [{ ...device, down_mbps: 5 }] });
+  await after;
+  requests[0].resolve(full);
+  await Promise.all([first, same]);
+  assert(S.devices[0].down === 5 && !S.devicesStale, '迟到的写前读取不得覆盖最新设备');
+  const old = h.loadLiveAndDevices(), newer = h.loadDevices();
+  requests[3].resolve({ ...full, devices: [{ ...device, down_mbps: 7 }] });
+  await newer;
+  requests[2].resolve({ ...live, ...full });
+  await old;
+  assert(S.devices[0].down === 7 && S.live.rx_bps === 100, '同一代次按汇总与设备分别比较响应次序');
+  const syncOld = h.loadVectorSync(), syncNew = h.loadVectorSync();
+  requests[5].resolve({ live });
+  await syncNew;
+  requests[4].reject({ status: 404 });
+  const stale = await syncOld;
+  assert(stale.stale && S.vectorSyncState === 'supported' && !S.coreSyncErr, '旧的聚合请求失败不能污染新版后端能力');
+  const bad = h.loadVectorSync();
+  requests[6].resolve({});
+  await bad.then(() => fail('空聚合响应不可作为在线证明'), () => {});
+  assert(S.coreSyncErr && S.vectorSyncState === 'supported', '畸形响应应触发普通接口降级');
+  const failure = h.loadDevices();
+  requests[7].reject(new Error('超时'));
+  await failure.then(() => fail('设备读取错误不得吞掉'), () => {});
+  assert(S.devicesStale && S.rulesStale && S.devices[0].down === 7, '请求失败后保留完整记录');
+  const restored = h.loadDevices();
+  requests[8].resolve({ ...full, devices: [] });
+  await restored;
+  assert(!S.devicesStale && !S.rulesStale && !S.devRetryAt && S.devices.length === 0, '可读的空列表应清除缓存');
+  const recent = { live, seq: 5, healthy: true, generated_at: 91 };
+  h.applyVectorSyncPayload(recent);
+  S.coreSnap.observedAt -= 120000;
+  const seen = S.lastOk;
+  const expired = h.loadVectorSync();
+  requests[9].resolve({ ...recent, live: { ...live, rx_bps: 999 } });
+  await expired.then(() => fail('重复收到过期快照应回退到实时接口'), () => {});
+  assert(S.lastOk === seen && S.live.rx_bps === 100, '过期聚合数据不得覆盖实时读数');
+};
+
+cases['usage-period-unavailable'] = async function () {
+  const S = { devices: [{ mac: 'a' }], usage: { devices: { a: { rx: 100 } } } };
+  const el = { style: {} };
+  let result = null;
+  const api = { getSafe: async () => result, writeGen: 3 };
+  const h = loadSafe(js('core'), ['statusReader', 'num', 'loadUsage', 'usageOf', 'paintUsage'], {
+    S, api, statusReadSeq: 0, bytes: String, document: { getElementById: () => el }
+  });
+  const stats = loadSafe(js('stats'), ['hsMonthRankHtml'], { S });
+  await h.loadUsage();
+  assert(!S.usage && el.textContent.includes('不可用') && stats.hsMonthRankHtml().includes('暂不可用'), '结算日损坏不能把上次用量作为当前统计');
+  result = { devices: {} };
+  await h.loadUsage();
+  assert(!S.usageUnavailable && stats.hsMonthRankHtml().includes('暂无'), '真实空周期应与读取失败区分');
+  result = { devices: { a: { rx: 10, tx: 20 } } };
+  await h.loadUsage();
+  assert(el.textContent.includes('30'), '重读后恢复新周期数据');
+};
+
 async function main() {
   const names = Object.keys(cases);
   if (which === '--list') { console.log(names.join(' ')); return; }

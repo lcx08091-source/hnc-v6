@@ -144,6 +144,32 @@ async function test() {
     ctx.fetch = async () => ({ status: 200, ok: true, text: async () => '{"ok":true}' });
     assert.equal((await ctx.api.get('/api/live')).ok, true);
   }
-  console.log('OK: 管理器重载、多行输出、鉴权、写入单次执行、超时、预览隔离与浏览器路径');
+  for (const controller of [undefined, AbortController]) {
+    const { ctx } = bridge('browser');
+    ctx.AbortController = controller;
+    let release, requests = 0;
+    ctx.fetch = async () => {
+      requests++;
+      return { status: 200, ok: true, text: () => new Promise(resolve => { release = resolve; }) };
+    };
+    await assert.rejects(ctx.api.action('rule_set', {}, { timeout: 30 }), /超时/);
+    assert.equal(ctx.api.writeInFlight, 0);
+    release('{"ok":true}');
+    await settleCallbacks();
+    assert.equal(requests, 1);
+    ctx.fetch = async () => ({ ok: true, status: 200, text: async () => '{"ok":"false"}' });
+    await assert.rejects(ctx.api.action('rule_set', {}), /失败|无效/);
+    ctx.fetch = async () => ({ ok: true, status: 200, text: async () => '{"ok":true}' });
+    assert.equal((await ctx.api.action('rule_set', {})).ok, true, '超时或无效响应不能永久堵塞串行队列');
+  }
+  {
+    const { ctx } = bridge('browser');
+    ctx.location = { pathname: '/pair' };
+    let writes = 0;
+    ctx.fetch = async () => { writes++; return { status: 401, ok: false, text: async () => '{}' }; };
+    await assert.rejects(ctx.api.action('example'), e => e.status === 401);
+    assert.equal(writes, 1);
+  }
+  console.log('OK: 管理器重载、多行输出、鉴权、写入单次执行、正文超时、释放请求队列、预览隔离与浏览器路径');
 }
 test().catch(err => { console.error(err); process.exitCode = 1; });

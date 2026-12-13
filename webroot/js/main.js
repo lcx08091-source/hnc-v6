@@ -2432,14 +2432,20 @@ var pollT = 0, pollBusy = false, burstUntil = 0, tickN = 0;
 /* 远程浏览器用 /api/events 实时推送(设备接入/离开/规则变化), 空闲时轮询放缓到 15~30 秒 */
 var es = null, esRetryT = 0, esBackoff = 3000;
 function startSSE() {
-  if (KSU || typeof EventSource === 'undefined' || es || document.hidden) return;
+  if (KSU || typeof EventSource === 'undefined' || es || document.hidden || hncControlBlocked() || !S.booted || !S.connected) return;
   clearTimeout(esRetryT); esRetryT = 0;
   try {
     var curEs = new EventSource('/api/events');
     es = curEs;
-    curEs.onopen = function () { S.sse = true; esBackoff = 3000; };
-    curEs.addEventListener('changed', function () { burstUntil = Date.now() + 3000; schedulePoll(0); });
+    curEs.onopen = function () { if (es === curEs) { S.sse = true; esBackoff = 3000; } };
+    curEs.addEventListener('changed', function () {
+      if (es !== curEs || document.hidden || hncControlBlocked()) return;
+      S.devRefreshPending = (S.devRefreshPending || 0) + 1;
+      burstUntil = Date.now() + 3000;
+      schedulePoll(0);
+    });
     curEs.onerror = function () {
+      if (es !== curEs) return;
       S.sse = false;
       try { curEs.close(); } catch (_) {}
       if (es === curEs) es = null;
@@ -2481,41 +2487,71 @@ function pollOnce() {
   var hasAnyOn = num((S.live || {}).online) > 0 || S.devices.some(function (x) { return x.online; });
   // 设备页有在线设备时每轮都要刷新单台速率 → 直接用合并请求; 否则只拿汇总, 签名变了再补拉列表
   var wantDev = !S.devLoaded || (S.page === 'devices' && hasAnyOn && (S.refreshMode === 'realtime' || tickN % 2 === 0));
-  var syncedDevs = false;
-  var syncOrLive = (S.vectorSyncState === 'supported' && typeof loadVectorSync === 'function')
-    ? loadVectorSync(null, pollGen).then(function (sr) { syncedDevs = !!(sr && sr.got && sr.got.devices); return sr ? sr.live : (S.live || {}); }, function (err) {
-        if (stopped()) return null;
-        if (err && err.isVectorSyncUnsupported) return wantDev ? loadLiveAndDevices(pollGen).then(function (l0) { syncedDevs = true; return l0; }) : loadLive(pollGen);
-        throw err;
+  var syncedDevs = false, fullAttempted = false;
+  var needsRefresh = S.devRefreshPending;
+  var legacyLive = function () {
+    if (!wantDev && !needsRefresh) return loadLive(pollGen);
+    fullAttempted = true;
+    return loadLiveAndDevices(pollGen).then(function (l0) { syncedDevs = true; return l0; });
+  };
+  var useVector = S.vectorSyncState === 'supported' && typeof loadVectorSync === 'function' && !(S.vectorRetryAt > Date.now());
+  var syncOrLive = useVector
+    ? loadVectorSync(null, pollGen).then(function (sr) {
+        if (sr && sr.stale) return null;
+        syncedDevs = !!(sr && sr.got && sr.got.devices);
+        fullAttempted = !!(sr && sr.got && sr.got.fullDevices);
+        return sr && sr.live;
+      }, function (err) {
+        if (stopped() || pollGen !== api.writeGen || api.writeInFlight > 0) return null;
+        if (err && (err.status === 0 || err.status === 401 || err.status === 403)) throw err;
+        // 独立聚合接口出错时保留普通查询能力，稍后自动复测。
+        if (!err || !err.isVectorSyncUnsupported) S.vectorRetryAt = Date.now() + 15000;
+        return legacyLive();
       })
-    : (wantDev ? loadLiveAndDevices(pollGen).then(function (l0) { syncedDevs = true; return l0; }) : loadLive(pollGen));
+    : legacyLive();
   syncOrLive.then(function (l) {
     if (stopped() || pollGen !== api.writeGen || api.writeInFlight > 0 || !l) return;
     var sigChanged = l.devices_sig && l.devices_sig !== prevSig;
-    if (sigChanged) burstUntil = Date.now() + 5000;
-    var needDev = wantDev || sigChanged;
-    var mustFetchFullDevs = !S.devLoaded || sigChanged || (needDev && !syncedDevs);
+    if (sigChanged && !S.devicesStale && !S.rulesStale) burstUntil = Date.now() + 5000;
+    // 简版列表不含策略、弱网、DPI 和队列状态。即使设备签名未变也要定期读取完整配置。
+    var missing = S.devicesStale || S.rulesStale || !S.devLoaded;
+    var interval = S.refreshMode === 'powersave' ? 60000 : 20000;
+    var due = S.page === 'devices' && S.fullDevicesAt && Date.now() - S.fullDevicesAt >= interval;
+    var mustFetchFullDevs = !fullAttempted && !(S.devRetryAt > Date.now()) &&
+      (missing || due || needsRefresh || sigChanged || (wantDev && !syncedDevs));
+    if (needsRefresh && needsRefresh === S.devRefreshPending && (mustFetchFullDevs || fullAttempted)) S.devRefreshPending = 0;
     return (mustFetchFullDevs ? loadDevices(pollGen) : Promise.resolve()).then(function () {
       if (stopped() || pollGen !== api.writeGen || api.writeInFlight > 0) return;
-      if (l.devices_sig) S.sig = l.devices_sig;
+      if (l.devices_sig && S.devLoaded && !S.devicesStale && !S.rulesStale && (fullAttempted || mustFetchFullDevs)) S.sig = l.devices_sig;
       if (!wasOk) { S.bootErr = ''; if (S.page === 'devices') renderDevices(false); }
       if (S.page === 'devices') {
         paintHero(false); drawSpark(); paintFresh();
-        if (needDev) { if (shapeOf() !== prevShape) renderDevList(false); else patchRates(); }
+        if (shapeOf() !== prevShape) renderDevList(false);
+        else if (wantDev || mustFetchFullDevs || fullAttempted) patchRates();
       }
-      if (S.page === 'settings') { var fr = $('#fresh-row .v'); if (fr) { fr.textContent = '刚刚'; fr.className = 'v ok'; } }
+      if (S.page === 'stats' && S.aseg === 'stats') updateStatsCounters();
+      if (S.page === 'settings') {
+        var fr = $('#fresh-row .v'), bad = S.devicesStale || S.rulesStale;
+        if (fr) { fr.textContent = bad ? '设备或规则暂不可读' : '刚刚'; fr.className = bad ? 'v warn' : 'v ok'; }
+      }
     });
   }).catch(function (e) {
-    if (stopped()) return;
-    if (Date.now() - S.lastOk > 8000) { if (S.connected) { S.connected = false; S.bootErr = errText(e); if (S.page === 'devices') renderDevices(false); } }
+    if (stopped() || pollGen !== api.writeGen || api.writeInFlight > 0) return;
+    if (S.connected && ((e && (e.status === 401 || e.status === 403)) || Date.now() - S.lastOk > 8000)) {
+      S.connected = false; S.bootErr = errText(e); stopSSE(); stopSlowPolls();
+      if (S.page === 'devices') renderDevices(false);
+    } else if (S.page === 'devices' && (S.devicesStale || S.rulesStale)) {
+      paintHero(false); drawSpark(); renderDevList(false);
+    }
     paintFresh();
   }).then(function () {
     pollBusy = false;
     if (stopped()) return;
+    if (!S.connected || pollGen !== api.writeGen || api.writeInFlight > 0) { schedulePoll(); return; }
     if (!api.writeInFlight && typeof v6OnPollTick === 'function') v6OnPollTick(tickN);
     if (S.page === 'stats' && S.aseg === 'dpi' && tickN % 3 === 0) loadDpi(tickN % 12 === 0);
     // 设备页 —— 每 5 轮刷新各设备连接数; 展开着的在线设备卡每 3 轮刷新连接摘要(弹层开着时由弹层自己 2s 刷)
-    if (S.page === 'devices' && (num((S.live || {}).online) > 0 || S.devices.some(function (x) { return x.online; }))) {
+    if (S.page === 'devices' && !S.devicesStale && !S.rulesStale && (num((S.live || {}).online) > 0 || S.devices.some(function (x) { return x.online; }))) {
       if (tickN % 5 === 1) loadConnCounts();
       if (tickN % 3 === 0 && !S.connMac) S.devices.forEach(function (x) { if (x.online && (wide() ? S.sel === x.mac : S.open[x.mac])) refreshConnMini(x.mac); });
     }
@@ -2646,7 +2682,15 @@ function boot(retry) {
   if (hncControlBlocked()) return Promise.resolve();
   if (booting) return booting;
   S.booted = false;
-  if (retry) { S.bootErr = ''; S.connected = false; if (S.page === 'devices') renderDevices(false); if (KSU) loadSecret(true); }
+  S.vectorRetryAt = 0;
+  if (S.vectorSyncState === 'unsupported') S.vectorSyncState = 'unknown';
+  if (retry) { S.bootErr = ''; S.connected = false; if (S.page === 'devices') renderDevices(false); if (KSU) { secret = ''; secretAt = 0; } }
+  var bootDevices = function () {
+    return loadDevices().catch(function (e) {
+      if (e && (e.status === 401 || e.status === 403)) throw e;
+      return S.devices;
+    });
+  };
   var legacyBootChain = function () {
     return api.get('/api/health', null, { timeout: 6000 }).then(function (h) {
       if (h && typeof h === 'object') S.lastHealth = h;
@@ -2654,7 +2698,7 @@ function boot(retry) {
       try { showRollbackBanner(h && h.rollback); } catch (e) {}
       return Promise.all([loadLive(), loadConfig().catch(function () {}), loadCaps(), loadTemplates(), loadAppLimits()]);
     }).then(function () {
-      return loadDevices();
+      return bootDevices();
     });
   };
   var fastBootChain = function () {
@@ -2669,11 +2713,12 @@ function boot(retry) {
       if (!g.templates) rest.push(loadTemplates());
       if (!g.appLimits) rest.push(loadAppLimits());
       return Promise.all(rest).then(function () {
-        return g.devices ? S.devices : loadDevices();
+        return g.fullDevices ? S.devices : bootDevices();
       });
     }, function (err) {
-      if (err && err.isVectorSyncUnsupported) return legacyBootChain();
-      throw err;
+      if (err && (err.status === 0 || err.status === 401 || err.status === 403)) throw err;
+      if (!err || !err.isVectorSyncUnsupported) { S.vectorSyncState = 'supported'; S.vectorRetryAt = Date.now() + 15000; }
+      return legacyBootChain();
     });
   };
   booting = fastBootChain().then(function () {
@@ -2704,7 +2749,7 @@ function boot(retry) {
     if (retry) toast('已连接 HNC 后端');
   }).catch(function (e) {
     if (hncControlBlocked()) return;
-    S.connected = false; S.bootErr = errText(e);
+    S.connected = false; S.bootErr = errText(e); stopSSE(); stopSlowPolls();
     if (S.page === 'devices') renderDevices(false); else toast('连不上 HNC 后端：' + S.bootErr, 'err');
     schedulePoll(4000);
   }).then(function () { booting = null; });
