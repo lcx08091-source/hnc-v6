@@ -1246,9 +1246,14 @@ func runExe(hncDir, name string, args ...string) (int, string) {
 // runBin exec "sh <hncDir>/bin/<script>" with args, 返回 (rc, combined_output)
 // 绝对不做 shell 字符串拼接, args 直接作为 argv 传入
 func runBin(hncDir, script string, args ...string) (int, string) {
+	return runBinContext(context.Background(), hncDir, script, args...)
+}
+
+// runBinContext 保留统一脚本超时，允许调用方取消自己的任务。
+func runBinContext(parent context.Context, hncDir, script string, args ...string) (int, string) {
 	// HNC-06: 真实外部命令执行观测(rc != 0 记为失败, 空闲不算故障)。
 	finish := laneShellExec.begin()
-	rc, out := runBinInner(hncDir, script, args...)
+	rc, out := runBinInnerContext(parent, hncDir, script, args...)
 	if rc != 0 {
 		finish(fmt.Errorf("%s rc=%d", script, rc))
 	} else {
@@ -1258,6 +1263,10 @@ func runBin(hncDir, script string, args ...string) (int, string) {
 }
 
 func runBinInner(hncDir, script string, args ...string) (int, string) {
+	return runBinInnerContext(context.Background(), hncDir, script, args...)
+}
+
+func runBinInnerContext(parent context.Context, hncDir, script string, args ...string) (int, string) {
 	// rc3 修 N-7: 按 script 分级超时. cleanup / hotspot 整条链耗时 30s+,
 	// 默认 10s 会在高负载下误杀 (比如并发 apply 多台设备时)
 	timeoutSec := execTimeoutSec
@@ -1282,7 +1291,7 @@ func runBinInner(hncDir, script string, args ...string) (int, string) {
 	case "json_doctor.sh":
 		timeoutSec = 20
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSec)*time.Second)
+	ctx, cancel := context.WithTimeout(parent, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 	cmdArgs := append([]string{hncDir + "/bin/" + script}, args...)
 	cmd := hardenCmd(exec.CommandContext(ctx, "sh", cmdArgs...)) // v5.11: WaitDelay, 见 execWaitDelay
@@ -1298,6 +1307,8 @@ func runBinInner(hncDir, script string, args ...string) (int, string) {
 		// 超时只会得到 rc=-1, "timeout after Ns" 分支是死代码。
 		if ctx.Err() == context.DeadlineExceeded {
 			return 124, "timeout after " + strconv.Itoa(timeoutSec) + "s"
+		} else if ctx.Err() == context.Canceled {
+			return 125, "command canceled"
 		} else if ee, ok := err.(*exec.ExitError); ok {
 			rc = ee.ExitCode()
 		} else {
