@@ -1024,6 +1024,7 @@ function renderSettings(anim1) {
       var qh = S.quickHealth && !S.quickHealth._err ? S.quickHealth : null;
       var qhSt = qh && typeof qhNormStatus === 'function' ? qhNormStatus(qh.overall || qh.status || qh.overall_status || qh.level) : '';
       var qhSub = qh && (qh.headline || qh.one_liner || qh.summary_text) ? String(qh.headline || qh.one_liner || qh.summary_text) : '热点转发 · 后台负载 · 限速防绕过 · 内存空间';
+      if (qh && qhSt === 'ok' && qhPickCards(qh).some(qhAppPending)) { qhSt = 'warn'; qhSub = '应用限速待同步，请稍后复测'; }
       var qhBdg = qhSt === 'fail' ? '<span class="badge b-red">需修复</span>' : qhSt === 'warn' ? '<span class="badge b-warn">可优化</span>' : qh ? '<span class="badge b-ok">健康</span>' : '<span class="badge b-ok">秒检</span>';
       return '<div class="sgrp scard glass" data-ic-color="green"><button type="button" class="sgrp-h scard-h press" data-act="quick-health">' +
         gi('green', 'shield') + '<span class="tx"><b>一句话省电与健康体检</b><small>' + esc(qhSub) + '</small></span>' +

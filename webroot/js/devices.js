@@ -1272,7 +1272,8 @@ function devAct(mac, fn, okMsg, src, undoOpt) {
     }
   }).catch(function (e) {
     ok = false;
-    toast((e.body && e.body.status === 'partial' ? '操作未完整执行，请核验 · ' : '') + errText(e), 'err');
+    toast(e.limitNote ? '限速请求异常 · ' + e.limitNote :
+      (e.body && e.body.status === 'partial' ? '操作未完整执行，请核验 · ' : '') + errText(e), 'err');
   }).then(function () {
     return loadDevices().then(function () {
       if (ok && (S.devicesStale || S.rulesStale)) { tone = 'warn'; msg = '刷新失败，请核对设备状态 · ' + msg; }
@@ -1336,7 +1337,21 @@ function doLimit(d, down, up) {
   if (issue) return Promise.reject(new Error(issue));
   var canUp = d.sim || upOk();
   var req = down || up ? api.action('rule_set', limitParams(d, down, up)) : api.action('rule_clear', { mac: d.mac });
-  return req.then(function (r) { return controlOutcome(r, down > 0, up > 0, canUp, d.sim); });
+  return req.then(function (r) { return controlOutcome(r, down > 0, up > 0, canUp, d.sim); }).catch(function (e) {
+    // 只认服务端核验后的结构化步骤。脚本输出可能含过期或矛盾的恢复标记。
+    var steps = e.body && e.body.steps || {};
+    if (steps.repair === 'failed') e.limitNote = '限速修复未确认，请检查规则';
+    else if (steps.repair === 'pending') e.limitNote = (steps.rollback === 'failed' ? '旧限速恢复未确认，' : '限速规则') + '待修复';
+    else if (steps.rollback === 'failed') e.limitNote = '旧限速恢复未确认，请检查规则';
+    else if (steps.reconcile === 'verified') e.limitNote = '已按最新配置核验，请核对当前限速';
+    else if (steps.rollback === 'compensated') e.limitNote = '旧限速已恢复并核验';
+    else if (e.status === 0 || (e.status === 200 && !e.body)) e.limitNote = '限速结果未确认，请核对刷新后的设备状态';
+    if (steps.app_limits === 'failed' || steps.app_limits === 'pending') {
+      var prior = e.limitNote || (steps.readback === 'verified' ? '设备限速已核验' : '设备限速未核验');
+      e.limitNote = prior + ' · ' + (steps.app_limits === 'failed' ? '应用限速同步失败' : '应用限速待同步');
+    }
+    throw e;
+  });
 }
 function limitDoneText(res, name) { return controlText(res, '限速', name); }
 function doDelay(d, delay, jitter, loss) {
@@ -1464,7 +1479,8 @@ function applyTemplate(targets, t) {
   freezeList(1500);
   var completed = [], pending = 0, partial = 0, downOnly = 0, unknown = 0, failed = 0, rejected = 0;
   var rejectWhy = '', errorText = '', simulated = 0, wantDelay = !!(t.delay || t.jitter || t.loss);
-  var noteFailure = function (e) { return String(e && (e.detail || e.message) || '操作失败').slice(0, 80); };
+  var appNotes = [];
+  var noteFailure = function (e) { return String(e && (e.limitNote || e.detail || e.message) || '操作失败').slice(0, 80); };
   var chain = Promise.resolve();
   targets.forEach(function (d) {
     var acknowledge = templateDraft(d.mac);
@@ -1488,10 +1504,11 @@ function applyTemplate(targets, t) {
       var delayFirst = wantDelay && !t.down && !t.up;
       var writes = delayFirst ? Promise.resolve().then(delay).then(limit) : Promise.resolve().then(limit).then(delay);
       return writes.then(function () {
+        steps.forEach(function (r) { if (r.appNote && appNotes.indexOf(r.appNote) < 0) appNotes.push(r.appNote); });
         if (steps.some(function (r) { return r.mode === 'pending'; })) pending++;
         else if (steps.some(function (r) { return r.mode === 'partial'; })) {
           partial++;
-          if (steps.some(function (r) { return !r.clearing && r.down && !r.up && r.mode === 'partial'; })) downOnly++;
+          if (steps.some(function (r) { return !r.clearing && r.down && !r.up && r.primaryMode === 'partial'; })) downOnly++;
         } else if (steps.some(function (r) { return !r.complete; })) unknown++;
         else { completed.push({ mac: d.mac, acknowledge: acknowledge }); if (d.sim) simulated++; }
       }, function (e) {
@@ -1508,6 +1525,7 @@ function applyTemplate(targets, t) {
     if (pending) msg += ' · ' + pending + ' 台待同步';
     if (downOnly) msg += ' · ' + downOnly + ' 台仅下行';
     if (partial > downOnly) msg += ' · ' + (partial - downOnly) + ' 台部分完成';
+    if (appNotes.length) msg += ' · ' + appNotes.join(' · ');
     if (unknown) msg += ' · ' + unknown + ' 台未核验';
     if (rejected) msg += ' · ' + rejected + ' 台未改动（' + rejectWhy + '）';
     if (failed) msg += ' · ' + failed + ' 台未完成（' + errorText + '）';

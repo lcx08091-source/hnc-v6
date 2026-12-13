@@ -121,8 +121,11 @@ function controlOutcome(r, wantDown, wantUp, canUp, simulated) {
   var down = steps.down, up = steps.up;
   var accepted = function (v) { return v === 'applied' || v === 'verified'; };
   if (wantUp && canUp === false && !accepted(up) && (!up || up === 'not_applicable')) up = 'unsupported';
-  var partial = st === 'partial', pending = st === 'pending_sync', unknown = false;
-  var states = Object.keys(steps).map(function (k) { return steps[k]; });
+  // 应用规则另行同步，不能把它的失败当成某个方向下发失败。
+  var appNote = steps.app_limits === 'pending' ? '应用限速待同步' : steps.app_limits === 'failed' ? '应用限速同步失败' : '';
+  var deviceAccepted = steps.readback === 'verified' || ((wantDown || wantUp) && (!wantDown || accepted(down)) && (!wantUp || accepted(up)));
+  var partial = st === 'partial' && !(appNote && deviceAccepted), pending = st === 'pending_sync', unknown = false;
+  var states = Object.keys(steps).filter(function (k) { return !appNote || k !== 'app_limits'; }).map(function (k) { return steps[k]; });
   if (up && up !== steps.up) states.push(up);
   states.forEach(function (v) {
     if (v === 'pending' || v === 'pending_sync') pending = true;
@@ -134,29 +137,32 @@ function controlOutcome(r, wantDown, wantUp, canUp, simulated) {
   if ((wantDown && incomplete(down)) || (wantUp && incomplete(up))) unknown = true;
   if (st && !accepted(st) && st !== 'partial' && st !== 'pending_sync') unknown = true;
   if (!st && !simulated && !states.some(accepted)) unknown = true;
-  var verified = st === 'verified' && !states.some(function (v) { return v === 'applied'; });
+  var verified = steps.readback === 'verified' || (st === 'verified' && !states.some(function (v) { return v === 'applied'; }));
   var failed = states.some(function (v) { return v === 'failed' || v === 'compensated'; });
   var mode = failed ? 'partial' : pending ? 'pending' : partial ? 'partial' : unknown ? 'unknown' : verified ? 'verified' : 'applied';
+  var primaryMode = mode;
+  if (appNote && (mode === 'verified' || mode === 'applied')) mode = steps.app_limits === 'pending' ? 'pending' : 'partial';
   var complete = mode === 'verified' || mode === 'applied';
   return {
-    mode: mode, complete: complete, tone: complete ? '' : 'warn', resp: r, simulated: !!simulated,
+    mode: mode, primaryMode: primaryMode, appNote: appNote, complete: complete, tone: complete ? '' : 'warn', resp: r, simulated: !!simulated,
     clearing: !wantDown && !wantUp, upDropped: up === 'unsupported',
     down: accepted(down) || (!down && wantDown && complete),
     up: accepted(up) || (!up && wantUp && complete)
   };
 }
 function controlText(res, label, name) {
-  var suffix = name ? ' · ' + name : '';
+  var mode = res.primaryMode || res.mode;
+  var suffix = (res.appNote ? ' · ' + res.appNote : '') + (name ? ' · ' + name : '');
   var action = (res.clearing ? '清除' : '') + label;
-  if (res.mode === 'pending') return action + '已保存，待同步' + (res.upDropped ? ' · 上行暂不可用' : '') + suffix;
-  if (res.mode === 'partial') {
+  if (mode === 'pending') return action + '已保存，待同步' + (res.upDropped ? ' · 上行暂不可用' : '') + suffix;
+  if (mode === 'partial') {
     if (!res.clearing && res.down && !res.up) return label + '仅下行已下发 · 上行未生效' + suffix;
     if (!res.clearing && res.up && !res.down) return label + '仅上行已下发 · 下行未生效' + suffix;
     return action + '仅部分完成，请检查设备状态' + suffix;
   }
-  if (res.mode === 'unknown') return action + '请求已提交，结果未核验' + suffix;
+  if (mode === 'unknown') return action + '请求已提交，结果未核验' + suffix;
   if (res.simulated) return '已更新模拟设备的' + label + '设置' + suffix;
-  if (res.mode === 'verified') return action + '已核验' + suffix;
+  if (mode === 'verified') return action + '已核验' + suffix;
   return action + '指令已下发' + suffix;
 }
 function fmtRate(mbps) { return (mbps >= 1 && Math.abs(mbps - Math.round(mbps)) < 1e-9) ? Math.round(mbps) + 'mbit' : Math.max(1, Math.round(mbps * 1000)) + 'kbit'; }
@@ -884,7 +890,9 @@ var api = {
     Object.keys(params).forEach(function (k) { if (params[k] !== undefined && params[k] !== null) p[k] = String(params[k]); });
     var slow = /^(debug_bundle|cleanup_all|dpi_rules_update|capture_record|selfcheck_run|selfcheck_export|compat_report|self_studio_start|self_studio_distill|self_studio_export|dpi_distill_now|flow_cls_retrain|dpi_rulepack_export|device_merge|device_unmerge|encdns_set|clsact_mode_set|dataplane_verify_run)$/.test(name);
     var skipFence = /^(debug_bundle|selfcheck_run|selfcheck_export|compat_report|capture_record|dpi_rulepack_export|self_studio_export|clsact_check)$/.test(name);
-    var defOpt = slow ? { timeout: 35000, maxTime: 30 } : { timeout: 12000, maxTime: 10 };
+    // 设备限速的独立预算包含写队列、TC 锁、脚本执行、失败恢复和回读。
+    var defOpt = name === 'rule_set' || name === 'rule_clear' ? { timeout: 40000, maxTime: 37 } :
+      slow ? { timeout: 35000, maxTime: 30 } : { timeout: 12000, maxTime: 10 };
     // 手动恢复的服务端预算为 170 秒，给 curl 和 WebView 逐层预留响应时间。
     var sync = syncWriteBudget(name, p);
     var options = repair ? { timeout: 180000, maxTime: 175 } :

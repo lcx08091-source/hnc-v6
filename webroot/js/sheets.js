@@ -837,6 +837,9 @@ function qhPickCards(r) {
   if (Array.isArray(r.dimensions)) return r.dimensions;
   return [];
 }
+function qhAppPending(c) {
+  return !!c && c.id === 'shaping_offload' && (c.reason_code === 'app_limits_pending' || !!c.metrics && c.metrics.app_limits_pending === true);
+}
 function qhParseActionSpec(specStr, extraParams) {
   var raw = String(specStr || '').trim();
   if (!raw) return null;
@@ -908,6 +911,7 @@ function renderQuickHealthSheet(raw, keepScroll) {
             : '当前体检快照已就绪，可按提示查看各分项状态')));
     var headline = String(raw.headline || raw.one_liner || raw.summary_text || (typeof raw.summary === 'string' ? raw.summary : '') || (sumObj && (sumObj.headline || sumObj.text)) || defaultHeadline);
     var subline = String(raw.subline || raw.subtitle || raw.detail || (sumObj && sumObj.detail) || ('本机按需快照检测 · 平时后台 0 额外轮询' + (raw.checked_at ? ' · ' + ago(raw.checked_at) : '')));
+    if (worst === 'ok' && cards.some(qhAppPending)) { worst = 'warn'; headline = '应用限速待同步，请稍后复测'; }
     var heroCls = worst === 'fail' ? ' is-fail' : (worst === 'warn' ? ' is-warn' : '');
     var heroIc = worst === 'fail' ? 'warn' : (worst === 'warn' || worst === 'unavailable' || worst === 'info' ? 'info' : 'shield');
     var shownPowerBtn = false;
@@ -917,6 +921,8 @@ function renderQuickHealthSheet(raw, keepScroll) {
       var cid = String(c.id || c.key || ('item_' + idx));
       var meta = QH_DEF_META[cid] || { title: '健康检查项', icon: 'check', color: 'blue', target: '', targetLabel: '查看详情' };
       var st = qhNormStatus(c.status || c.level || c.state);
+      var appPending = qhAppPending(c), wasOK = st === 'ok';
+      if (appPending && wasOK) st = 'warn';
       var isPowerCard = cid === 'zero_wakeup_power' || /省电|唤醒|功耗/.test(String(c.title || c.label || meta.title));
       if (isPowerCard && S.refreshMode === 'realtime' && st === 'ok') st = 'warn';
       var bdgCls = st === 'fail' ? 'b-red' : (st === 'warn' ? 'b-warn' : (st === 'unavailable' ? 'b-gray' : (st === 'info' ? 'b-acc' : 'b-ok')));
@@ -924,6 +930,12 @@ function renderQuickHealthSheet(raw, keepScroll) {
       var cTitle = String(c.title || c.label || c.name || meta.title);
       var cSum = String(c.verdict || c.summary || c.headline || c.value || c.text_cn || '');
       var cDet = String(c.detail || c.desc || c.message || c.reason || '');
+      if (appPending) {
+        if (wasOK) { bdgTxt = '待同步'; cSum = '应用限速待同步'; cDet = '请稍后复测。'; }
+        else if (c.reason_code !== 'app_limits_pending' || !cSum) {
+          cDet += (cDet ? ' · ' : '') + '应用限速待同步';
+        }
+      }
       var fixRaw = String(c.fix_action || (c.fix && c.fix.action) || '').trim();
       var fixParams = (c.fix_params && typeof c.fix_params === 'object') ? c.fix_params : ((c.fix && typeof c.fix.params === 'object') ? c.fix.params : null);
       var spec = c.fix_kind === 'nav' ? null : qhParseActionSpec(fixRaw, fixParams);
@@ -1075,6 +1087,10 @@ function execQuickHealthFix(fixActRaw, fixParamsObj, btnEl) {
       if (hr._err) toast(hr._err, 'warn');
       if (S.page === 'settings' && typeof renderSettings === 'function') renderSettings(false);
       else if (S.page === 'devices' && typeof renderDevices === 'function') renderDevices(false);
+      if (repair && qhPickCards(hr).some(qhAppPending)) {
+        toast('应用限速待同步，请稍后复测', 'warn');
+        return false;
+      }
       return result.ok && !hr._err;
     });
   }).catch(function (e) {

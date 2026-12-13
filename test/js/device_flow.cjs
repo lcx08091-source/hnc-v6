@@ -202,6 +202,43 @@ async function check(page, preview) {
   assert.equal(tone, 'warn');
   console.log('PASS 弱网、撤销和离线限速按方向确认');
 
+  for (const [steps,expected,absent] of [
+    [{rollback:'compensated'},/旧限速已恢复并核验/,/最新配置|待修复/],
+    [{reconcile:'verified'},/已按最新配置核验/,/恢复|回滚/],
+    [{rollback:'failed',repair:'pending'},/恢复未确认.*待修复/,/已恢复|已核验/],
+    [{repair:'failed'},/修复未确认/,/已恢复|已核验/],
+    [{app_limits:'failed',readback:'verified'},/设备限速已核验.*应用限速同步失败/,/已恢复/],
+    [{app_limits:'failed'},/设备限速未核验.*应用限速同步失败/,/已核验/],
+    [null,/未确认.*核对/,/已恢复|已核验/]
+  ]) {
+    await setup();await open();await field('down').fill('1.25');
+    answer=()=>steps?{http:500,ok:false,status:steps.rollback==='compensated'?'failed':'partial',
+      error:'apply failed',detail:'error: tc failed limit_rollback=verified',steps}:{http:0};
+    await action('apply-limit');[msg,tone]=await finish();
+    assert.equal(tone,'err');assert.match(msg,expected);assert.doesNotMatch(msg,absent);
+    assert.equal(await field('down').inputValue(),'1.25');
+    assert.equal(await page.evaluate(()=>!!testUndo),false);
+    assert.deepEqual(posts.map(p=>p.action),['rule_set']);
+  }
+  await setup();await open();await field('down').fill('1.25');
+  answer=()=>({ok:true,status:'verified',steps:{down:'verified',app_limits:'pending'}});
+  await action('apply-limit');[msg,tone]=await finish();
+  assert.equal(tone,'warn');assert.match(msg,/限速已核验.*应用限速待同步/);
+  assert.doesNotMatch(msg,/上行/);
+  await setup({tpl:{up:0,delay:0,jitter:0,loss:0}});await open();
+  answer=()=>({ok:true,status:'applied',steps:{down:'applied',app_limits:'failed'}});
+  await template();[msg,tone]=await finish();
+  assert.equal(tone,'warn');assert.match(msg,/已应用 0\/1.*应用限速同步失败/);
+  assert.doesNotMatch(msg,/仅下行|上行/);
+  await setup({batch:true});
+  answer=(_,i)=>i===0?{ok:false,status:'partial',steps:{repair:'pending'}}:
+    {ok:true,status:'verified',steps:{down:'verified',up:'verified',app_limits:'pending'}};
+  await tap(page.locator('[data-act="b-clear"]'));await tap(page.locator('#cf-ok'));
+  [msg,tone]=await finish();
+  assert.equal(tone,'warn');assert.match(msg,/0\/2/);assert.match(msg,/待修复/);assert.match(msg,/应用限速待同步/);
+  assert.deepEqual(posts.map(p=>p.action),['rule_clear','rule_clear']);
+  console.log('PASS 限速失败按回执区分已恢复、最新配置和待修复，应用同步异常与方向分开，断线不重放');
+
   for (const [control,mode] of [['delay','set'],['delay','clear'],['sqm','set'],['sqm','clear']]) {
     const isSQM = control === 'sqm';
     await setup({ dev: mode === 'clear' ? (isSQM ? { sqm: true } : { hasDelay: true, delay: 25 }) : {} });
@@ -992,6 +1029,17 @@ async function checkSettings(page, preview) {
   assert.equal(posts.length,12);
   assert.deepEqual(errors,[]);
   console.log('PASS 设置和健康页仅手动修复使用长预算，跨入口防重、占用即拒绝、断连只读');
+  for(const pending of [true,false]) {
+    const text=await page.evaluate(value=>{
+      renderQuickHealthSheet({overall:'ok',items:[{id:'shaping_offload',status:'ok',
+        verdict:'规则检查通过',metrics:{app_limits_pending:value}}]},true);
+      return document.querySelector('#sheet').textContent;
+    },pending);
+    if(pending){assert.match(text,/应用限速待同步/);assert.doesNotMatch(text,/规则检查通过/);}
+    else {assert.doesNotMatch(text,/应用限速待同步/);assert.match(text,/规则检查通过/);}
+  }
+  console.log('PASS 健康卡收到应用限速待同步标记时不显示规则已通过，复测清除后正常展示');
+
 
   config.global_shaper_enabled = false;
   config.autorate = {enabled:false, down_min_mbps:1, up_min_mbps:1, down_max_mbps:10, up_max_mbps:9, rtt_delta_ms:5};

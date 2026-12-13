@@ -390,6 +390,20 @@ cases['control-results'] = function () {
     assert(!r.complete && r.tone === 'warn', '不应确认未下发的方向 ' + up);
   }
   assert(h.controlOutcome({ ok: true }, true, false, true).mode === 'unknown', '兼容旧版的应答');
+  for (const [status, app, expected] of [['verified','pending',/已核验.*应用限速待同步/],['applied','failed',/已下发.*应用限速同步失败/]]) {
+    const res=h.controlOutcome({ok:true,status,steps:{down:status,app_limits:app}},true,false,true);
+    const text=h.controlText(res,'限速');
+    assert(!res.complete && res.tone==='warn' && expected.test(text) && !/上行/.test(text),'应用异常不能误报上行状态 '+text);
+  }
+  for(const dir of ['down','up']){
+    const appOnly=h.controlOutcome({ok:true,status:'partial',steps:{[dir]:'applied',app_limits:'failed'}},dir==='down',dir==='up',true);
+    assert(!appOnly.complete && /已下发.*应用限速同步失败/.test(h.controlText(appOnly,'限速')) &&
+      !/未生效/.test(h.controlText(appOnly,'限速')),'仅应用未同步，未请求的方向不能显示失败 '+dir);
+  }
+  const readback=h.controlOutcome({ok:true,status:'applied',steps:{down:'applied',readback:'verified',app_limits:'pending'}},true,false,true);
+  assert(/已核验.*应用限速待同步/.test(h.controlText(readback,'限速')),'独立设备读回必须有对应提示');
+  const degraded=h.controlOutcome({ok:true,status:'partial',steps:{down:'applied',up:'unsupported',app_limits:'pending'}},true,true,false);
+  assert(/仅下行.*上行未生效.*应用限速待同步/.test(h.controlText(degraded,'限速')),'方向降级与应用待同步必须同时保留');
   for (const r of [null, {}, { ok: false, status: 'partial' }, { ok: true, status: 'failed' }]) {
     let failed = false;
     try { h.controlOutcome(r, true, true, true); } catch (e) { failed = true; }
@@ -1243,7 +1257,7 @@ cases['quick-health-feedback'] = async function () {
     action: async name => { calls.push(name); if (name === 'self_attrib_purge') throw new Error('清理失败'); return response; },
     get: async () => { if (health instanceof Error) throw health; return health; }
   };
-  const q = loadSafe(js('sheets'), ['execQuickHealthFix', 'qhParseActionSpec', 'qhPickCards'], {
+  const q = loadSafe(js('sheets'), ['execQuickHealthFix', 'qhParseActionSpec', 'qhPickCards', 'qhAppPending'], {
     S, api, ...load(js('core'), ['isDataplaneRepair']), QH_FIX_LABELS: { clsact_mode_set: '始终', cache_clear: '清理', self_attrib_purge: '清理归属',
       dataplane_verify_run: '下发', restart_service: '重启' },
     $: () => ({ classList: { contains: () => true }, dataset: { kind: 'quick-health' } }),
@@ -1263,6 +1277,9 @@ cases['quick-health-feedback'] = async function () {
   health = new Error('后端暂不可达');
   assert(!await q.execQuickHealthFix('restart_service') && shown._err.includes('复测失败') &&
     S.quickHealth._err === shown._err && messages.at(-1)[1] === 'warn', '复测失败必须覆盖旧正常快照并允许重试');
+  health = { items: [{id:'shaping_offload',status:'warn',reason_code:'app_limits_pending'}] };
+  assert(!await q.execQuickHealthFix('dataplane_verify_run') && messages.at(-1)[1]==='warn' && /应用限速待同步/.test(messages.at(-1)[0]),
+    '规则修复后仍有应用待同步不能报完成');
   health = { cards: [{ id: 'system' }] };
   assert(await q.execQuickHealthFix('dataplane_verify_run') && shown.subline.includes('已核验'), '有确认并复测时才报告完成');
 };

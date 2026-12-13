@@ -1788,6 +1788,8 @@ function runBatch(act) {
   confirmSheet('批量' + label, '将对 ' + sel.length + ' 台设备执行「' + label + '」' + (gw.length ? '<br><b style="color:var(--red)">其中 ' + gw.map(function (d) { return esc(d.name); }).join('、') + ' 看起来像网关，封锁可能让热点断网</b>' : ''), label, { safe: act === 'b-unblock' }).then(function (ok) {
     if (!ok) return;
     var counts = { complete: 0, pending: 0, partial: 0, unknown: 0, skipped: 0, failed: 0 };
+    var notes = [];
+    var remember = function (note) { if (note && notes.indexOf(note) < 0) notes.push(note); };
     var chain = Promise.resolve();
     sel.forEach(function (target) {
       chain = chain.then(function () {
@@ -1803,8 +1805,10 @@ function runBatch(act) {
             return controlOutcome(r, false, false, true, d.sim);
           });
         }).then(function (res) {
+          remember(res.appNote);
           counts[res.complete ? 'complete' : res.mode]++;
         }, function (e) {
+          remember(e.limitNote);
           counts[e.body && e.body.status === 'partial' ? 'partial' : 'failed']++;
         }).then(function () { setBusy(d.mac, false); });
       });
@@ -1813,6 +1817,7 @@ function runBatch(act) {
       var msg = label + ' ' + counts.complete + '/' + sel.length + ' 台完成';
       var text = { pending: '待同步', partial: '部分完成', unknown: '未核验', skipped: '未改动', failed: '失败' };
       Object.keys(text).forEach(function (k) { if (counts[k]) msg += ' · ' + counts[k] + ' 台' + text[k]; });
+      if (notes.length) msg += ' · ' + notes.join(' · ');
       return globalRefresh(msg, counts.complete === sel.length ? 'ok' : 'warn');
     });
   }).catch(function (e) { toast(errText(e), 'err'); });
