@@ -28,6 +28,7 @@
 package output
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -51,7 +52,7 @@ var (
 	sysClassNetDir        = "/sys/class/net"
 	dumpsysVPNTimeout     = 3 * time.Second
 	dumpsysVPNRetryPeriod = 30 * time.Second
-	runDumpsysVPNFn       = defaultRunDumpsysVPN
+	runDumpsysVPNFn       func() (string, error) // 离线测试桩，生产探测继承采样取消
 )
 
 // conduitApexThreshold: a single uid associated with >= this many distinct
@@ -289,8 +290,8 @@ func scanActiveTunSignature(netDir string) string {
 	return strings.Join(parts, ",")
 }
 
-func defaultRunDumpsysVPN() (string, error) {
-	cmd, cancel := pmCommandWithTimeout(dumpsysVPNTimeout, "dumpsys", "vpn_management")
+func defaultRunDumpsysVPN(ctx context.Context) (string, error) {
+	cmd, cancel := pmCommandContext(ctx, dumpsysVPNTimeout, "dumpsys", "vpn_management")
 	defer cancel()
 	out, err := cmd.Output()
 	if err != nil {
@@ -329,6 +330,9 @@ func parseDumpsysVPNOwnerUIDs(raw string) (map[int]struct{}, map[string]struct{}
 // as a zero-fork gate and invokes dumpsys vpn_management ONLY when TUN interfaces
 // appear or change ifindex.
 func refreshDynamicVPNConduits() (map[int]struct{}, map[string]struct{}) {
+	return refreshDynamicVPNConduitsContext(context.Background())
+}
+func refreshDynamicVPNConduitsContext(ctx context.Context) (map[int]struct{}, map[string]struct{}) {
 	sig := scanActiveTunSignature(sysClassNetDir)
 	if sig == "" {
 		dynVPNMu.Lock()
@@ -369,7 +373,16 @@ func refreshDynamicVPNConduits() (map[int]struct{}, map[string]struct{}) {
 	}
 	dynVPNMu.Unlock()
 
-	raw, err := runDumpsysVPNFn()
+	var raw string
+	var err error
+	if runDumpsysVPNFn == nil {
+		raw, err = defaultRunDumpsysVPN(ctx)
+	} else {
+		raw, err = runDumpsysVPNFn()
+	}
+	if ctx.Err() != nil {
+		return nil, nil
+	}
 	now := time.Now()
 	dynVPNMu.Lock()
 	if err != nil {

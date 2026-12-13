@@ -24,7 +24,7 @@
 // capture.Open with the default BPF (TCP/443 + UDP/53 + UDP/443 — same as
 // the AP capture; IsSelfBPFFilter() currently returns "" by design).
 //
-// On EventTLSClientHello: LookupUID(DstIP, DstPort) → RecordSNI(uid, sni, ts).
+// TLS ClientHello attribution waits for a verified local socket tuple.
 // On any error (open / run): log, exit; reconciler restarts on next tick.
 //
 // ── Why this isn't fused into runCapture ──────────────────────────────
@@ -273,6 +273,7 @@ func runSelfCaptures(
 		pushState()
 	}
 	defer cancelAll()
+	defer selfAttrib.SetLabelSink(nil)
 
 	tracking := false
 	reconcile := func() {
@@ -281,7 +282,16 @@ func runSelfCaptures(
 
 		// Flag re-read on every tick — no caching. Cheap stat call,
 		// keeps the loop honest about user toggling via WebUI.
+		wasTracking := tracking
 		tracking = output.ControlFlagEnabled(flagPath)
+		if wasTracking != tracking {
+			if tracking {
+				selfAttrib.SetLabelSink(observeLabelSample)
+			} else {
+				selfAttrib.SetLabelSink(nil)
+				clearProcTCPRows()
+			}
+		}
 		if !tracking {
 			if len(live) > 0 {
 				log.Printf("self-capture: flag file absent, cancelling %d capture(s)", len(live))
@@ -531,7 +541,7 @@ func dispatchSelfCaptureEvent(
 		if lc != nil {
 			lc.tlsEvents.Add(1)
 		}
-		if ev.TLS.SNI == "" {
+		if ev.TLS.Partial || output.IsECHOuterHost(ev.TLS.SNI) {
 			return
 		}
 		dstIP := ""
@@ -544,15 +554,8 @@ func dispatchSelfCaptureEvent(
 		if selfAttrib == nil {
 			return
 		}
-		uid, pkg, ok := selfAttrib.LookupUID(dstIP, ev.DstPort)
-		if !ok {
-			return
-		}
-		selfAttrib.ObserveSNI(uid, ev.TLS.SNI, ev.Time.Unix())
-		observeLabelSample(output.LabelSampleInput{
+		selfAttrib.QueueSelfTLS(ev.SrcIP.String(), ev.SrcPort, output.LabelSampleInput{
 			Time:    ev.Time,
-			UID:     uid,
-			Pkg:     pkg,
 			SNI:     ev.TLS.SNI,
 			JA4:     ev.TLS.JA4,
 			ALPNs:   ev.TLS.ALPN,
@@ -602,9 +605,9 @@ func dispatchSelfCaptureEvent(
 		uid := -1
 		var pkg, appName string
 		if selfAttrib != nil {
-			uAttr, pAttr, okAttr := selfAttrib.LookupUID(dstIP, ev.DstPort)
+			uAttr, pAttr, okAttr := selfAttrib.LookupFlowUID(srcIP, ev.SrcPort, dstIP, ev.DstPort, false)
 			if !okAttr || selfAttrib.IsFlywheelExcludedUID(uAttr) {
-				if uProc, found := lookupProcTCPUID(ev.SrcPort, ev.DstIP, ev.DstPort); found {
+				if uProc, found := lookupProcTCPUID(ev.SrcPort, ev.DstIP, ev.DstPort, ev.SrcIP); found {
 					if !okAttr {
 						uid = uProc
 					} else if uProc > 0 && !selfAttrib.IsFlywheelExcludedUID(uProc) {
@@ -628,7 +631,7 @@ func dispatchSelfCaptureEvent(
 					selfAttrib.ObserveSNI(uid, ev.HTTP.Host, ev.Time.Unix())
 				}
 			}
-		} else if uProc, found := lookupProcTCPUID(ev.SrcPort, ev.DstIP, ev.DstPort); found {
+		} else if uProc, found := lookupProcTCPUID(ev.SrcPort, ev.DstIP, ev.DstPort, ev.SrcIP); found {
 			uid = uProc
 		}
 
@@ -738,6 +741,7 @@ const (
 )
 
 type procTCPRow struct {
+	lIP   net.IP
 	lPort uint16
 	rPort uint16
 	rIP   net.IP
@@ -826,7 +830,7 @@ func scanProcTCPRowsLocked(paths []string) []procTCPRow {
 			if st == "0A" {
 				continue
 			}
-			_, lPort, ok1 := parseProcHexAddrPort(fields[1])
+			lIP, lPort, ok1 := parseProcHexAddrPort(fields[1])
 			rIP, rPort, ok2 := parseProcHexAddrPort(fields[2])
 			if !ok1 || !ok2 || len(rIP) == 0 || rIP.IsUnspecified() {
 				continue
@@ -844,56 +848,67 @@ func scanProcTCPRowsLocked(paths []string) []procTCPRow {
 			if isClosingOrWaitTCPStateHex(st) && (u == 0 || (hasInode && inode == 0)) {
 				continue
 			}
-			if hasInode && inode == 0 && u == 0 {
+			if hasInode && inode == 0 {
 				continue
 			}
 			rows = append(rows, procTCPRow{
+				lIP:   lIP,
 				lPort: lPort,
 				rPort: rPort,
 				rIP:   rIP,
 				uid:   u,
 			})
-			if len(rows) >= procTCPScanMaxRows {
-				break
+			if len(rows) > procTCPScanMaxRows {
+				_ = f.Close()
+				return nil
 			}
 		}
 		_ = f.Close()
-		if len(rows) >= procTCPScanMaxRows {
-			break
+		if sc.Err() != nil {
+			return nil
 		}
 	}
 	return rows
 }
 
-func matchProcTCPRows(rows []procTCPRow, srcPort uint16, dstIP net.IP, dstPort uint16) (int, bool) {
-	foundZero := false
-	for _, row := range rows {
-		if dstPort != 0 && row.rPort != dstPort {
-			continue
-		}
-		if srcPort != 0 && row.lPort != srcPort {
-			continue
-		}
-		if sameProcRemoteIP(row.rIP, dstIP) {
-			if row.uid > 0 {
-				return row.uid, true
-			}
-			foundZero = true
-		}
-	}
-	if foundZero {
-		return 0, true
-	}
-	return 0, false
+func clearProcTCPRows() {
+	procTCPScanMu.Lock()
+	defer procTCPScanMu.Unlock()
+	lastProcTCPRows = nil
+	lastProcTCPScanAt = time.Time{}
+	procTCPMissUntil = nil
 }
 
-func lookupProcTCPUID(srcPort uint16, dstIP net.IP, dstPort uint16) (int, bool) {
-	if (srcPort == 0 && dstPort == 0) || len(dstIP) == 0 {
+func matchProcTCPRows(rows []procTCPRow, srcPort uint16, dstIP net.IP, dstPort uint16, src ...net.IP) (int, bool) {
+	owner := -1
+	for _, row := range rows {
+		if row.rPort != dstPort || row.lPort != srcPort || !sameProcRemoteIP(row.rIP, dstIP) {
+			continue
+		}
+		if len(src) > 0 && len(src[0]) > 0 && !row.lIP.Equal(src[0]) {
+			continue
+		}
+		if owner >= 0 && owner != row.uid {
+			return 0, false
+		}
+		owner = row.uid
+	}
+	if owner < 0 {
+		return 0, false
+	}
+	return owner, true
+}
+
+func lookupProcTCPUID(srcPort uint16, dstIP net.IP, dstPort uint16, src ...net.IP) (int, bool) {
+	if srcPort == 0 || dstPort == 0 || len(dstIP) == 0 {
 		return 0, false
 	}
 	paths := append([]string(nil), procNetTCPPaths...)
 	pathsKey := strings.Join(paths, "\x00")
 	missKey := strconv.Itoa(int(srcPort)) + "|" + canonProcRemoteIPKey(dstIP) + "|" + strconv.Itoa(int(dstPort))
+	if len(src) > 0 {
+		missKey += "|" + src[0].String()
+	}
 	now := time.Now()
 
 	procTCPScanMu.Lock()
@@ -905,7 +920,7 @@ func lookupProcTCPUID(srcPort uint16, dstIP net.IP, dstPort uint16) (int, bool) 
 	}
 
 	if !lastProcTCPScanAt.IsZero() && !now.Before(lastProcTCPScanAt) && now.Sub(lastProcTCPScanAt) < procTCPScanMinInterval {
-		if u, ok := matchProcTCPRows(lastProcTCPRows, srcPort, dstIP, dstPort); ok {
+		if u, ok := matchProcTCPRows(lastProcTCPRows, srcPort, dstIP, dstPort, src...); ok {
 			procTCPScanMu.Unlock()
 			return u, true
 		}
@@ -928,7 +943,7 @@ func lookupProcTCPUID(srcPort uint16, dstIP net.IP, dstPort uint16) (int, bool) 
 		didRescan = true
 	}
 	rows := lastProcTCPRows
-	u, ok := matchProcTCPRows(rows, srcPort, dstIP, dstPort)
+	u, ok := matchProcTCPRows(rows, srcPort, dstIP, dstPort, src...)
 	if !ok && didRescan {
 		if procTCPMissUntil == nil {
 			procTCPMissUntil = make(map[string]time.Time, 64)
