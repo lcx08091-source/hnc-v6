@@ -65,3 +65,20 @@ TC_IP
     } > "$MOCK_BIN_DIR/ip"
 }
 tc_state_run() { sh "$HNC_DIR/bin/tc_manager.sh" "$@"; }
+
+# 模拟实际内核的三档 fw 与兜底 u32。仅有子类号不足以证明属于 HNC。
+tc_state_qos_filters() {
+    cat > "$HNC_DIR/tc-wlan2.childfilters" <<EOF
+filter protocol all pref 2 fw chain 0 handle 0x1000000/0x3000000 classid 1:$1
+filter protocol all pref 2 fw chain 0 handle 0x3000000/0x3000000 classid 1:$3
+filter protocol all pref 9 u32 chain 0 fh 800::800 order 2048 flowid 1:$2
+  match 00000000/00000000 at 0
+EOF
+}
+tc_state_app_filters() {
+    cat > "$HNC_DIR/tc-wlan2.childfilters" <<EOF
+filter protocol all pref 1 fw chain 0 handle 0x4000000/0xfc000000 classid 1:9001
+filter protocol all pref 9 u32 chain 0 fh 800::800 order 2048 flowid 1:$1
+  match 00000000/00000000 at 0
+EOF
+}

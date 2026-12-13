@@ -448,6 +448,22 @@ tc_device_fw_signature() {
         END{exit !found}'
 }
 
+# class 归属不能证明同一 parent 上的任意 qdisc 也属于 HNC。
+# 0: 是内核为 HTB 自动建立的直接叶子；显式 handle 需匹配方向和主备区间。
+TC_LEAF_AWK='
+function leaf_allowed(cid,kind,handle,up,   main){
+    if (handle=="0:") return 1
+    if (kind!~/^(netem|fq_codel|fq|sfq|cake|pfifo|pfifo_fast|bfifo)$/) return 0
+    if (cid=="9999") return handle=="9999:" || handle=="7999:"
+    if (cid=="8010") return handle==(up?"8110:":"8010:")
+    if (cid=="9990") return handle==(up?"9991:":"9990:")
+    if (cid=="fffe") return handle=="fffe:"
+    if (cid!~/^([2-9]|[1-9][0-9]|100)$/) return 0
+    main=cid+(up?2000:1000)
+    return handle==main ":" || handle==(main+2000) ":"
+}
+'
+
 tc_device_class_owned() {
     local dev=$1 cid=$2 idx before classes dump
     case "$cid" in [2-9]|[1-9][0-9]|100) ;; *) return 1 ;; esac
@@ -455,7 +471,12 @@ tc_device_class_owned() {
     classes=$(tc_class_line "$dev" "$cid") || return 1
     case "$classes " in "class htb 1:$cid parent 1:1 "*) ;; *) return 1 ;; esac
     dump=$(tc_dump_dev qdisc "$dev") || return 1
-    printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: (root|parent 0?:1)( |$)' || return 1
+    printf '%s\n' "$dump" | awk -v c="$cid" -v iface="$dev" -v ifb="${IFB_IFACE:-ifb0}" "$TC_LEAF_AWK"'
+        /^qdisc htb 1: (root|parent 0?:1)( |$)/ {root=1}
+        $1=="qdisc" && $4=="parent" && $5=="1:" c {
+            if (++n>1 || !leaf_allowed(c,$2,$3,iface==ifb))bad=1
+        }
+        END{exit (!root||bad)}' || return 1
     if [ -f "$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid" ]; then
         before=""
         IFS= read -r before < "$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid" || [ -n "$before" ] || return 1
@@ -737,7 +758,7 @@ tc_htb_cleanup_plan() {
             if(!(p in id))return 0
             mid=id[p]
             # 单设备应用 QoS 的 3 档为 0xa000 + 4*mid + (1..3)。
-            return (c~/^1:9[0-9][0-9a-f][0-9a-f]$/ && c!="1:9999" && c!="1:9990") ||
+            return (c~/^1:90[0-3][0-9a-f]$/ && c!="1:9000") ||
                 c==sprintf("1:%x",40448+mid) ||
                 c==sprintf("1:%x",40960+mid*4+1) || c==sprintf("1:%x",40960+mid*4+2) ||
                 c==sprintf("1:%x",40960+mid*4+3)
@@ -794,7 +815,7 @@ tc_htb_cleanup_plan() {
             if(length(a[1])!=8 || a[1]!~/^[0-9a-f]+$/ || a[2]!="ffffffff" || $3!="at")bad[c]=1
             parts[$4]=1
         }
-        checks && /police|mirred|action order/ {bad[c]=1}
+        (checks || (k=="fw" && h!="")) && /police|mirred|action order|indev / {bad[c]=1}
         END {
             end_u32()
             for(c in parent){
@@ -807,50 +828,50 @@ tc_htb_cleanup_plan() {
                 else if(!owned[c] && (full || (owned[p]&&selected(p))))exit 2
             }
             for(c in bad)if(full || (selected(c)&&ours(c)))exit 2
+            for(c in child)if(selected(child[c]))print "child",child[c],c
             for(i=1;i<=n;i++){
                 c=target[i]
                 if(full && !owned[c] && !ours(c))exit 2
                 if(selected(c) && ours(c))print "filter",filter[i]
             }
-            for(c in child)if(selected(child[c]))print "child",child[c],c
             for(c in owned)if(owned[c] && selected(c))print "class",c
             if(want=="all" && base && index(m," 1:1 "))print "class","1:1"
         }'
 }
 
-tc_clean_child_filters() {
-    local dev=$1 parent=$2 children=$3 dump plan proto pref handle kind
-    dump=$(tc filter show dev "$dev" parent "$parent" 2>/dev/null) || return 1
-    plan=$(printf '%s\n' "$dump" | awk -v allowed="$children" '
-        $1=="filter" {
-            pr="";p="";h="";k="";c=""
-            for(i=2;i<=NF;i++){
-                if($i=="protocol")pr=$(i+1)
-                if($i=="pref"||$i=="prio")p=$(i+1)
-                if($i=="handle"||$i=="fh")h=$(i+1)
-                if($i=="fw"||$i=="u32")k=$i
-                if($i=="classid"||$i=="flowid")c=$(i+1)
-            }
-            if(!h || / ht divisor /)next
-            if(!index(allowed," " c " ") || pr!~/^(ip|ipv6|all)$/ || p!~/^[0-9]+$/ ||
-               h!~/^[[:xdigit:]x:\/]+$/ || !k)exit 2
-            print pr,p,h,k
-        }') || return 1
-    while read -r proto pref handle kind; do
-        [ -z "$kind" ] || tc filter del dev "$dev" parent "$parent" protocol "$proto" pref "$pref" handle "$handle" "$kind" 2>/dev/null || return 1
+# 整根删除同样要检查每个已识别应用子类的真实分类器，防止树上混入
+# 其他模块对象后，按 class 号或同优先级把它一并移除。
+tc_validate_cleanup_plan() {
+    local dev=$1 plan=$2 dump=$3 scope=$4 want=$5 parents cid full=0
+    if [ "$scope" != shared ] && [ "$want" = all ]; then full=1; fi
+    parents=$(printf '%s\n%s\n' "$plan" "$dump" | awk -v iface="$dev" -v full="$full" \
+        -v ifb="${IFB_IFACE:-ifb0}" "$TC_LEAF_AWK"'
+        $1=="class"{own[$2]=1}
+        $1=="child"{parents[$2]=1;children[$3]=1}
+        $1=="qdisc" && $4=="parent" && $5~/^1:/ {
+            if($5 in children)next
+            if(!full && !($5 in own))next
+            if (++seen[$5]>1 || !leaf_allowed(substr($5,3),$2,$3,iface==ifb))bad=1
+        }
+        END{if(bad)exit 1;for(parent in parents)print substr(parent,3)}') || return 1
+    [ -n "$parents" ] || return 0
+    command -v tc_app_tree_owned >/dev/null 2>&1 || return 1
+    while read -r cid; do
+        tc_app_tree_owned "$dev" "$cid" || return 1
     done <<EOF
-$plan
+$parents
 EOF
 }
 
 tc_cleanup_htb() {
-    local dev=$1 idx=$2 want=${3:-all} dump scope plan op a b c d children="" seen="" pending=""
+    local dev=$1 idx=$2 want=${3:-all} dump scope plan op a b c d pending=""
     dump=$(tc_dump_dev qdisc "$dev") || return 1
     printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: (root|parent 0?:1)( |$)' || return 0
     scope=$(tc_root_marker "$dev") || scope=shared
     if [ "$scope" = root ]; then printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: root( |$)' || return 1; fi
     if [ "$scope" = mq ]; then printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: parent 0?:1( |$)' || return 1; fi
     plan=$(tc_htb_cleanup_plan "$dev" "$idx" "$scope" "$want") || return 1
+    tc_validate_cleanup_plan "$dev" "$plan" "$dump" "$scope" "$want" || return 1
     [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
     if [ "$want" = all ] && [ "$scope" != shared ]; then
         if [ "$scope" = root ]; then
@@ -882,14 +903,7 @@ EOF
             filter)
                 tc filter del dev "$dev" parent 1: protocol "$b" pref "$a" handle "$c" "$d" 2>/dev/null || return 1 ;;
             child)
-                case "$seen" in
-                    *" $a "*) ;;
-                    *)
-                        children=$(printf '%s\n' "$plan" | awk -v p="$a" '$1=="child" && $2==p{printf " %s ",$3}')
-                        tc_clean_child_filters "$dev" "$a" "$children" || return 1
-                        seen="$seen $a " ;;
-                esac
-                tc class del dev "$dev" classid "$b" 2>/dev/null || return 1 ;;
+                tc_remove_inner_child "$dev" "${a#1:}" "${b#1:}" || return 1 ;;
             class)
                 tc class del dev "$dev" classid "$a" 2>/dev/null || return 1
                 pending="$pending $a " ;;

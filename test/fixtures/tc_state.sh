@@ -158,7 +158,9 @@ case "$1 $2" in
         esac ;;
     'class del')
         if [ -s "$base.classes" ]; then
-            awk -v c="$6" '$3!=c' "$base.classes" > "$base.tmp" && mv "$base.tmp" "$base.classes"
+            args=$*
+            target=${args##* classid }
+            awk -v c="$target" '$3!=c' "$base.classes" > "$base.tmp" && mv "$base.tmp" "$base.classes"
         fi
         case "$*" in
             *'classid 1:9999') rm -f "$base.default" "$base.default-leaf" ;;

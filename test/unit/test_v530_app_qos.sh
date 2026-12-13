@@ -227,10 +227,11 @@ mock_teardown
 test_start "app_qos: remove 先拆子 class 再删设备 class"
 aq_env; mock_setup
 tc_state_bind "$AQ_TD"
+HNC_DIR="$AQ_TD" tc_state_qos_filters a015 a016 a017
 for _c in a015 a016 a017; do echo "class htb 1:$_c parent 1:5 rate 1Mbit ceil 3Mbit"; done > "$AQ_TD/tc-wlan2.classes"
 echo "wlan2 5" > "$AQ_TD/run/app_qos.state"
 HNC_DIR="$AQ_TD" sh "$AQ_TD/bin/tc_manager.sh" remove wlan2 5 >/dev/null 2>&1
-_l1=$(grep -n 'class del dev wlan2 classid 1:a015' "$MOCK_LOG" | head -1 | cut -d: -f1)
+_l1=$(grep -n 'class del dev wlan2 parent 1:5 classid 1:a015' "$MOCK_LOG" | head -1 | cut -d: -f1)
 _l2=$(grep -n 'class del dev wlan2 classid 1:5$' "$MOCK_LOG" | head -1 | cut -d: -f1)
 if [ -n "$_l1" ] && [ -n "$_l2" ] && [ "$_l1" -lt "$_l2" ] && [ ! -f "$AQ_TD/run/app_qos.state" ]; then
     test_pass
