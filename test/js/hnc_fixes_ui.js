@@ -1494,9 +1494,10 @@ cases['host-read-generation'] = async function () {
   const V6 = { host: { privacy: {}, power: {}, traffic: {}, appSheet: {} }, mutUntil: { hostFw: 0, selfCap: 0 } };
   const req = [];
   const names = ['v6LoadHostTraffic', 'v6LoadHostPrivacy', 'v6LoadHostPower', 'v6LoadHostFirewall'];
-  names.push('v6HostRead', 'v6HostRefreshFeedback');
+  names.push('v6HostRead', 'v6HostRefreshFeedback', 'v6HostFirewallProblem');
   const h = loadSafe(js('vector_v6'), names, {
-    V6, S: { page: 'stats' }, V6_API: {}, errText: e => e.message, v6ApplyHostFirewallData: r => { V6.host.firewall = r; },
+    V6, S: { page: 'stats' }, V6_API: {}, errText: e => e.message,
+    HttpError: (m,status,body) => Object.assign(new Error(m),{status,body}), v6ApplyHostFirewallData: r => { V6.host.firewall = r; },
     api: { get: () => new Promise((resolve, reject) => req.push({ resolve, reject })) }
   });
   assert(h.v6HostRefreshFeedback([{}, null], ['流量', '耗电']).tone === 'warn', '部分读取失败不得提示全部已刷新');
@@ -1519,6 +1520,19 @@ cases['host-read-generation'] = async function () {
       const invalid = h[name](true);
       req.pop().resolve({ ...reqOk(4), uid_rules: [{ uid: 14560, mode: 'broken' }] });
       assert(await invalid === null && state()[field][0].id === 2, '无效模式不可转换为放行');
+      for (const patch of [{config_available:false}, {snapshot_stale:true}]) {
+        const stale = h[name](true);
+        req.pop().resolve({...reqOk(4),...patch,sync_dirty:true,last_sync_error:'授权文件不可读'});
+        assert(await stale === null && state()[field][0].id === 2 && /配置不可读/.test(V6.host.fwErr),
+          '不可用或陈旧的防火墙快照不能取代有效规则');
+      }
+      for (const status of [403,503]) {
+        const denied=h[name](true);
+        req.pop().reject(Object.assign(new Error('unknown'),{status,body:status===403 ? {} :
+          {...reqOk(5),ok:false,config_available:false,snapshot_stale:true,last_sync_error:'原配置格式异常'}}));
+        assert(await denied===null && state()[field][0].id===2 &&
+          (status===403 ? /权限/.test(V6.host.fwErr) : /旧快照.*原配置格式异常/.test(V6.host.fwErr)), '防火墙访问错误原因不明');
+      }
     }
     const deny = h[name](true);
     req.pop().resolve({ ...reqOk(4), available: false, reason_code: 'unavailable' });
@@ -1527,6 +1541,26 @@ cases['host-read-generation'] = async function () {
     req.pop().resolve(reqOk(3)); await restored;
     assert(!V6.host[kind + 'Err'] && state()[field][0].id === 3, kind + ' 重读成功后解除失败提示');
   }
+  let reads=0;
+  const ledger = loadSafe(js('vector_v6'), ['v6HostFirewallProblem','v6ApplyHostFirewallSummary'], {
+    V6, num:Number, v6LoadHostFirewall:()=>{reads++;}, v6PaintHostAppSheetFwButtons:()=>{}
+  });
+  const fw=V6.host.firewall;
+  Object.assign(fw,{updated_at:12,uid_rule_count:1,blocked_domain_count:0,sync_dirty:false});
+  const summary={config_available:true,snapshot_stale:false,sync_dirty:false,uid_rule_count:1,blocked_domain_count:0,updated_at:12};
+  const ingest=patch=>ledger.v6ApplyHostFirewallSummary({...summary,...patch});
+  ingest({config_available:false,snapshot_stale:true,uid_rule_count:0});
+  assert(fw.uid_rule_count===1 && V6.host.fwErr && !reads, '坏摘要不能把有效规则清成零');
+  ingest({});ingest({});
+  assert(V6.host.fwErr && reads===1,'恢复摘要只能触发一次只读核对，不能解除保护');
+  V6.host.fwErr='';
+  ingest({sync_dirty:true,last_sync_error:'应用失败'});
+  assert(fw.sync_dirty && fw.last_sync_error==='应用失败' && reads===2, '同秒同步失败也须显示，不依赖更新时间变化');
+  ingest({});ingest({});
+  assert(fw.sync_dirty && reads===3,'同步完成须重读规则，不能直接套用聚合回包');
+  V6.host.fwSaving=true;
+  ingest({config_available:false,snapshot_stale:true,uid_rule_count:0});
+  assert(!V6.host.fwErr && fw.uid_rule_count===1 && reads===3,'写入期间旧摘要不可改写本机规则');
 };
 
 cases['privacy-read-recovery'] = async function () {
@@ -1618,6 +1652,15 @@ cases['host-firewall-rollback'] = async function () {
   assert(undo.length === 1 && V6.host.firewall.uid_map[uid].block_targets[0] === ip, '核验成功后允许撤销，保留旧地址');
   await undo[0]();
   assert(V6.host.firewall.uid_map[uid].mode === 'allow', '撤销须核验原始模式');
+  await change('block_all');
+  mode='block_cellular';
+  const before=posts.length;
+  await undo.at(-1)();
+  assert(posts.length===before && mode==='block_cellular' && V6.host.firewall.uid_map[uid].mode===mode,
+    '撤销不能覆盖其他终端的新规则');
+  mode='block_cleartext';
+  await change('allow');
+  assert(posts.length===before && mode==='block_cleartext','配置在提交前已更改，不能覆盖其他模式');
   const count = posts.length;
   await change('missing');
   assert(posts.length === count, '非法模式不应降级为放行');

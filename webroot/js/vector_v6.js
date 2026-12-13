@@ -304,6 +304,7 @@ var V6 = {
     trafficErr: '',
     powerErr: '',
     privacyErr: '',
+    fwErr: '',
     traffic: {
       available: true,
       reason: '',
@@ -1736,7 +1737,7 @@ function v6ApplyScreenshotPackSummary(pk) {
 /* 消费 /api/vector_sync 聚合快照（含零副作用 host_guardian 摘要） */
 function v6ApplyHostSyncSummary(hg) {
   if (!hg || typeof hg !== 'object') return;
-  if (Date.now() >= V6.mutUntil.hostFw) {
+  if (!V6.host.fwLoadedAt && !V6.host.fwErr && Date.now() >= V6.mutUntil.hostFw) {
     if (hg.uid_rule_count != null) V6.host.firewall.uid_rule_count = Math.max(0, Math.round(num(hg.uid_rule_count, 0)));
     if (hg.blocked_domain_count != null) V6.host.firewall.blocked_domain_count = Math.max(0, Math.round(num(hg.blocked_domain_count, 0)));
   }
@@ -1744,6 +1745,49 @@ function v6ApplyHostSyncSummary(hg) {
     if (typeof hg.self_capture_enabled === 'boolean') V6.host.privacy.self_capture_enabled = hg.self_capture_enabled;
     if (hg.self_capture_mode != null) V6.host.privacy.self_capture_mode = String(hg.self_capture_mode || '');
   }
+}
+
+function v6HostFirewallProblem(r) {
+  if (!r || (r.config_available !== false && r.snapshot_stale !== true && r.error !== 'configuration unavailable')) return '';
+  return '本机防火墙配置不可读' + (r.snapshot_stale ? '，仅保留旧快照' : '') +
+    '。请检查文件权限或恢复有效备份' + (r.last_sync_error ? ' · ' + String(r.last_sync_error).slice(0, 180) : '');
+}
+
+// 计数只能作为首次读取前的提示。配置失效或补偿完成时，不能用汇总包覆盖明细或解除写入保护。
+function v6ApplyHostFirewallSummary(r) {
+  var host = V6.host, fw = host.firewall;
+  if (!r || typeof r !== 'object' || host.fwSaving || host.fwLoading || Date.now() < V6.mutUntil.hostFw) return;
+  var problem = v6HostFirewallProblem(r);
+  if (problem) {
+    host.fwErr = problem;
+    host.fwNeedsRecovery = true;
+    host.fwRequestedSummary = '';
+    if (host.appSheet.open) v6PaintHostAppSheetFwButtons();
+    return;
+  }
+  var count = function (n) { return Array.isArray(n) ? n.length : n == null ? null : Math.max(0, Math.round(num(n, 0))); };
+  var apps = count(r.uid_rule_count != null ? r.uid_rule_count : r.enabled_apps);
+  var domains = count(r.blocked_domain_count != null ? r.blocked_domain_count : r.blocked_domains);
+  var updated = num(r.updated_at, 0);
+  if (!host.fwLoadedAt && !host.fwErr) {
+    if (apps != null) fw.uid_rule_count = apps;
+    if (domains != null) fw.blocked_domain_count = domains;
+  }
+  var refresh = !host.fwLoadedAt ? r.active === true || apps > 0 || domains > 0 || r.sync_dirty === true :
+    (updated > 0 && updated !== fw.updated_at) || (apps != null && apps !== fw.uid_rule_count) ||
+    (domains != null && domains !== fw.blocked_domain_count) || (typeof r.sync_dirty === 'boolean' && r.sync_dirty !== fw.sync_dirty);
+  if (r.sync_dirty === true) {
+    fw.sync_dirty = true;
+    fw.last_sync_error = String(r.last_sync_error || '').slice(0, 180);
+    if (host.appSheet.open) v6PaintHostAppSheetFwButtons();
+  }
+  var recovered = host.fwNeedsRecovery && r.config_available === true;
+  var key = [updated, apps, domains, r.sync_dirty].join(':');
+  if ((recovered || refresh) && key !== host.fwRequestedSummary) {
+    host.fwNeedsRecovery = false;
+    host.fwRequestedSummary = key;
+    v6LoadHostFirewall(false);
+  } else if (!refresh && !recovered) host.fwRequestedSummary = '';
 }
 
 function v6IngestVectorSync(r) {
@@ -1768,23 +1812,7 @@ function v6IngestVectorSync(r) {
   if (scSrc) v6ApplyScalpelData(scSrc, false);
   if (bbSrc) v6ApplyBlackboxData(bbSrc);
   if (hgSrc) v6ApplyHostSyncSummary(hgSrc);
-  if (sfSrc && typeof sfSrc === 'object' && Date.now() >= V6.mutUntil.hostFw) {
-    var rawSfUid = sfSrc.uid_rule_count != null ? sfSrc.uid_rule_count : sfSrc.enabled_apps;
-    if (rawSfUid != null) {
-      V6.host.firewall.uid_rule_count = Array.isArray(rawSfUid) ? rawSfUid.length : Math.max(0, Math.round(num(rawSfUid, 0)));
-    }
-    var rawSfDom = sfSrc.blocked_domain_count != null ? sfSrc.blocked_domain_count : sfSrc.blocked_domains;
-    if (rawSfDom != null) {
-      V6.host.firewall.blocked_domain_count = Array.isArray(rawSfDom) ? rawSfDom.length : Math.max(0, Math.round(num(rawSfDom, 0)));
-    }
-    var sfUpd = num(sfSrc.updated_at, 0);
-    var needFwSync = !V6.host.fwLoadedAt
-      ? (sfSrc.active === true || V6.host.firewall.uid_rule_count > 0 || V6.host.firewall.blocked_domain_count > 0)
-      : (sfUpd > 0 && sfUpd !== V6.host.firewall.updated_at);
-    if (needFwSync && !V6.host.fwLoading) {
-      v6LoadHostFirewall(false);
-    }
-  }
+  v6ApplyHostFirewallSummary(sfSrc);
 
   V6._rawSyncArbiter = arbSrc;
   v6ApplyArbiterData(arbSrc, r.live || S.live);
@@ -2429,6 +2457,7 @@ function v6RenderHeroCardHtml() {
 function v6BuildMainSegLabel(tabKey) {
   if (tabKey === 'escort') return '网速护航';
   if (tabKey === 'host') {
+    if (V6.host.fwErr) return '本机守护';
     var fwCnt = Math.max(0, num(V6.host.firewall.uid_rule_count, 0) + num(V6.host.firewall.blocked_domain_count, 0));
     return '本机守护' + (fwCnt > 0 ? ('<span class="v6-seg-cnt">' + (fwCnt > 99 ? '99+' : fwCnt) + '</span>') : '');
   }
@@ -2762,6 +2791,13 @@ function v6FwModeBadgeHtml(mode) {
   return '';
 }
 
+function v6HostModeBadgeHtml(uid) {
+  if (V6.host.fwErr || !V6.host.fwLoadedAt) return '';
+  var mode = v6HostUidMode(uid);
+  if (mode !== 'allow' && V6.host.firewall.sync_dirty) return '<span class="v6-mono-badge b-warn">规则待同步</span>';
+  return v6FwModeBadgeHtml(mode);
+}
+
 function v6FwModeZh(mode) {
   var m = v6NormFwMode(mode);
   if (m === 'block_cleartext') return '仅禁明文HTTP';
@@ -2944,6 +2980,7 @@ function v6HostRead(kind, force, params, request, apply) {
     if ((kind === 'fw' || kind === 'privacy') && (gen !== api.writeGen || api.writeInFlight)) {
       throw new Error('读取期间配置发生变化，请刷新');
     }
+    if (kind === 'fw' && v6HostFirewallProblem(r)) throw HttpError('本机防火墙配置不可读', 503, r);
     if (!r || r.ok === false || r.error) throw new Error(r && (r.detail || r.error) || '读取失败');
     if (kind === 'privacy' && !host.selfSaving && Date.now() >= V6.mutUntil.selfCap) {
       if (typeof r.self_capture_enabled === 'boolean') host.privacy.self_capture_enabled = r.self_capture_enabled;
@@ -2970,9 +3007,14 @@ function v6HostRead(kind, force, params, request, apply) {
     apply(r);
     host[kind + 'LoadedAt'] = Date.now();
     host[err] = '';
+    if (kind === 'fw') host.fwNeedsRecovery = false;
     return r;
   }).catch(function (e) {
-    if (host[key] === slot) host[err] = errText(e);
+    if (host[key] !== slot) return null;
+    var problem = kind === 'fw' && v6HostFirewallProblem(e && e.body);
+    if (problem) host.fwNeedsRecovery = true;
+    host[err] = problem || (kind === 'fw' && e && (e.status === 401 || e.status === 403)
+      ? '没有权限读取本机防火墙，请核对当前授权' : errText(e));
     return null;
   }).then(function (r) {
     if (host[key] !== slot) return null;
@@ -3040,7 +3082,8 @@ function v6LoadHostPrivacy(forceAccept) {
 function v6ApplyHostFirewallData(r) {
   if (!r || typeof r !== 'object') return;
   V6.host.firewall.sync_dirty = r.sync_dirty === true;
-  if (r.updated_at != null) V6.host.firewall.updated_at = num(r.updated_at, 0);
+  V6.host.firewall.last_sync_error = r.sync_dirty ? String(r.last_sync_error || '').slice(0, 180) : '';
+  V6.host.firewall.updated_at = num(r.updated_at, 0);
   if (Array.isArray(r.protected_packages) && r.protected_packages.length) {
     V6.host.firewall.protected_packages = r.protected_packages.map(String);
   }
@@ -3151,7 +3194,7 @@ function v6StopHostAppSheetTimer() {
   if (V6.host._deferTrafficPaint) {
     V6.host._deferTrafficPaint = false;
     var flushDeferred = function () {
-      if (typeof S !== 'undefined' && S.page === 'vector' && V6.subtab === 'host' && !v6IsSheetShowing()) {
+      if (typeof S !== 'undefined' && S.page === 'vector' && (V6.subtab === 'host' || V6.subtab === 'privacy') && !v6IsSheetShowing()) {
         v6RefreshActiveSubviewDom();
       }
     };
@@ -3241,17 +3284,23 @@ function v6FetchHostAppFlows() {
   });
 }
 
+function v6HostFirewallPendingHtml() {
+  var fw = V6.host.firewall;
+  return fw.sync_dirty ? '<div class="note warn">已保存的规则仍待防火墙同步' +
+    (fw.last_sync_error ? ' · ' + escapeHtml(fw.last_sync_error) : '') + '</div>' : '';
+}
+
 function v6HostAppSheetIpTargetsInnerHtml(uid, pkg, appName) {
   var note = v6HostReadNote('fw');
   if (note) return note;
-  var pending = V6.host.firewall.sync_dirty ? '<div class="note warn">已保存的规则仍待防火墙同步</div>' : '';
+  var pending = v6HostFirewallPendingHtml();
   var targets = v6HostUidBlockTargets(uid);
   if (!targets.length) return pending;
   var cleanPkg = v6CleanHostRealPkg(pkg);
   var disp = v6HostEventAppLabel(appName, cleanPkg, uid);
   return pending + '<div style="margin:12px 0 4px">' +
     '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">' +
-      '<b style="font-size:12.5px;color:var(--text-2)">该应用已封目标 IP（' + targets.length + ' 项）</b>' +
+      '<b style="font-size:12.5px;color:var(--text-2)">该应用的目标 IP 规则（' + targets.length + ' 项）</b>' +
       (targets.length > 1 ? '<button type="button" class="v6-mini-btn ok press" data-v6-act="host-uid-ip-clear" data-uid="' + uid + '" data-pkg="' + escapeHtml(cleanPkg) + '" data-name="' + escapeHtml(disp) + '">全部解封</button>' : '') +
     '</div>' +
     '<div class="v6-flow-list">' + targets.map(function (t) {
@@ -3270,6 +3319,7 @@ function v6PaintHostAppSheetFwButtons() {
   $$('#v6-host-fw-picker [data-fw-mode]').forEach(function (b) {
     var m = b.getAttribute('data-fw-mode');
     b.classList.toggle('on', m === curMode);
+    if (!b.classList.contains('busy')) b.disabled = !curMode || (m !== 'allow' && v6IsHostAppProtected(st.uid, st.pkg));
   });
   var ipBox = document.getElementById('v6-host-sheet-ips');
   if (ipBox) {
@@ -3286,14 +3336,14 @@ function v6OpenHostAppSheet(uid, pkg, appName, isSystem) {
 
   var curMode = V6.host.fwErr || !V6.host.fwLoadedAt ? '' : v6HostUidMode(uid);
   var isProt = v6IsHostAppProtected(uid, pkg);
-  var disAttr = isProt ? ' disabled' : '';
+  var disAttr = isProt || !curMode ? ' disabled' : '';
 
   var html = '<h3>' + escapeHtml(appName) + '</h3>' +
     '<div class="sub mono">' + escapeHtml((pkg ? pkg + ' · ' : '') + 'UID ' + uid + (isSystem ? ' · 系统组件' : '')) + '</div>' +
     '<div style="margin:10px 0 6px;font-size:12.5px;font-weight:700;color:var(--text-2)">本机应用联网规则（按 UID）</div>' +
     (isProt ? '<div class="note warn" style="margin:0 0 8px">该组件属于 Android 核心系统、隔离沙盒或 Root / WebView 保护白名单，已锁定防断网自锁，仅支持查看连接</div>' : '') +
     '<div class="v6-fw-grid' + (isProt ? ' v6-dimmed' : '') + '" id="v6-host-fw-picker">' +
-      '<button type="button" class="v6-fw-btn m-allow press' + (curMode === 'allow' ? ' on' : '') + '" data-v6-act="host-fw-set" data-fw-mode="allow" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(appName) + '"><b><span>正常放行</span></b><small>允许全部网络通信</small></button>' +
+      '<button type="button" class="v6-fw-btn m-allow press' + (curMode === 'allow' ? ' on' : '') + '" data-v6-act="host-fw-set" data-fw-mode="allow" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(appName) + '"' + (curMode ? '' : ' disabled') + '><b><span>正常放行</span></b><small>保留单独设置的 IP 规则</small></button>' +
       '<button type="button" class="v6-fw-btn m-http press' + (curMode === 'block_cleartext' ? ' on' : '') + '" data-v6-act="host-fw-set" data-fw-mode="block_cleartext" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(appName) + '"' + disAttr + '><b><span>仅禁明文HTTP</span></b><small>阻断80端口防裸奔，HTTPS正常</small></button>' +
       '<button type="button" class="v6-fw-btn m-mob press' + (curMode === 'block_cellular' ? ' on' : '') + '" data-v6-act="host-fw-set" data-fw-mode="block_cellular" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(appName) + '"' + disAttr + '><b><span>禁移动数据</span></b><small>仅允许Wi-Fi联网，省流量</small></button>' +
       '<button type="button" class="v6-fw-btn m-all press' + (curMode === 'block_all' ? ' on' : '') + '" data-v6-act="host-fw-set" data-fw-mode="block_all" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(appName) + '"' + disAttr + '><b><span>全局禁网</span></b><small>阻断前后台一切联网</small></button>' +
@@ -3331,11 +3381,12 @@ function v6CommitHostFirewall(triggerEl, prepare, onError) {
   var done = function () {
     host.fwSaving = false;
     V6.mutUntil.hostFw = 0;
+    if (host.appSheet && host.appSheet.open) v6PaintHostAppSheetFwButtons();
     if (op && op.leak) v6LoadLeakGuard(true);
     if (op && host.mode === 'firewall') v6LoadHostPrivacy();
   };
   var run = v6LoadHostFirewall(true).then(function (r) {
-    if (!r) throw new Error('无法核对当前本机规则，请刷新后重试');
+    if (!r || host.fwErr) throw new Error(host.fwErr || '无法核对当前本机规则，请刷新后重试');
     op = prepare(host.firewall);
     if (!op) return false;
     V6.mutUntil.hostFw = Date.now() + 15000;
@@ -3358,7 +3409,16 @@ function v6CommitHostFirewall(triggerEl, prepare, onError) {
     });
   }).catch(function (e) {
     // 超时或脚本失败时，落盘状态可能已改变。重新查询，绝不假设自动回滚。
-    return (op ? v6LoadHostFirewall(true) : Promise.resolve()).then(function () { throw e; });
+    return (op ? v6LoadHostFirewall(true) : Promise.resolve()).then(function (current) {
+      var body = e && e.body || {}, steps = body.steps || {};
+      if (op && body.status === 'partial' && steps.config === 'applied' && steps.firewall === 'failed') {
+        toast(current && op.matches(host.firewall) ? '规则已保存，防火墙同步失败，请刷新核对' :
+          '防火墙同步失败，当前配置未确认，请重新读取', 'warn');
+        return false;
+      }
+      if (steps.config === 'failed') throw new Error('本机规则未保存 · ' + (host.fwErr || errText(e)));
+      throw e;
+    });
   });
   return busyWhile(triggerEl, run).then(function (ok) { done(); return ok; }, function (e) {
     done();
@@ -3368,7 +3428,7 @@ function v6CommitHostFirewall(triggerEl, prepare, onError) {
   });
 }
 
-function v6SetHostUidFirewall(uid, rawMode, pkg, appName, triggerEl, fromUndo) {
+function v6SetHostUidFirewall(uid, rawMode, pkg, appName, triggerEl, fromUndo, expectedMode) {
   uid = Number(uid);
   if (!Number.isInteger(uid) || uid < 0 || !/^(allow|block_cleartext|block_cellular|block_all)$/.test(rawMode)) {
     toast('应用或联网模式无效', 'err'); return Promise.resolve(false);
@@ -3377,7 +3437,10 @@ function v6SetHostUidFirewall(uid, rawMode, pkg, appName, triggerEl, fromUndo) {
   if (rawMode !== 'allow' && v6IsHostAppProtected(uid, pkg)) {
     toast('该系统或管理组件受保护', 'warn'); return Promise.resolve(false);
   }
+  var shown = expectedMode || (V6.host.fwLoadedAt && !V6.host.fwErr ? v6HostUidMode(uid) : '');
   return v6CommitHostFirewall(triggerEl, function (fw) {
+    if (!shown || shown !== v6HostUidMode(uid)) throw new Error('应用联网规则已变化，请核对后再操作');
+    if (rawMode !== 'allow' && v6IsHostAppProtected(uid, pkg)) throw new Error('该系统或管理组件受保护');
     var previous = fw.uid_map[String(uid)];
     if (previous && previous.pkg && pkg && previous.pkg !== pkg) throw new Error('应用归属已变化，请重新选择');
     var prevMode = previous ? previous.mode : 'allow';
@@ -3394,7 +3457,7 @@ function v6SetHostUidFirewall(uid, rawMode, pkg, appName, triggerEl, fromUndo) {
       message: '已保存「' + (appName || pkg || 'UID ' + uid) + '」' + v6FwModeZh(rawMode) +
         (targets.length && rawMode === 'allow' ? ' · 保留单独的 IP 限制' : ''),
       undo: !fromUndo && prevMode !== rawMode ? function () {
-        return v6SetHostUidFirewall(uid, prevMode, pkg, appName, null, true);
+        return v6SetHostUidFirewall(uid, prevMode, pkg, appName, null, true, rawMode);
       } : null
     };
   });
@@ -3593,7 +3656,8 @@ function v6FilterHostApps(list) {
 function v6HostReadNote(kind) {
   var err = V6.host[kind + 'Err'], loaded = V6.host[kind + 'LoadedAt'];
   if (err) return '<div class="note err">' + escapeHtml(err) +
-    (loaded ? ' · 上次记录已保留，请刷新后再操作' : ' · 暂时无法读取，请重试') + '</div>';
+    (loaded ? ' · 上次记录已保留，请刷新后再操作' : ' · 暂时无法读取，请重试') +
+    (kind === 'fw' ? ' <button type="button" class="v6-mini-btn press" data-v6-act="host-fw-refresh">重读规则</button>' : '') + '</div>';
   return loaded ? '' : '<div class="note">等待读取…</div>';
 }
 
@@ -3616,7 +3680,7 @@ function v6RenderHostLiveListHtml() {
     var stateBadge = isFg
       ? '<span class="v6-mono-badge b-ok">前台</span>'
       : '<span class="v6-mono-badge b-warn">后台</span>';
-    var fwBadge = v6FwModeBadgeHtml(v6HostUidMode(uid));
+    var fwBadge = v6HostModeBadgeHtml(uid);
     var flags = Array.isArray(a.cleartext_flags) ? a.cleartext_flags : [];
     var riskHtml = '';
     if (flags.indexOf('http_cleartext') >= 0) riskHtml += '<span class="v6-mono-badge b-bad">HTTP明文</span>';
@@ -3669,7 +3733,7 @@ function v6RenderHostTrafficRankHtml() {
     var bgW = splitOk ? Math.min(100, (bgB / maxTot) * 100) : 0;
     var fgW = splitOk ? Math.min(100 - bgW, (fgB / maxTot) * 100) : Math.min(100, (totB / maxTot) * 100);
     var bgPct = splitOk ? Math.round(clamp(num(a.bg_ratio_pct, (bgB / totB) * 100), 0, 100)) : 0;
-    var fwBadge = v6FwModeBadgeHtml(v6HostUidMode(uid));
+    var fwBadge = v6HostModeBadgeHtml(uid);
 
     return '<div class="hbar is-dual press" role="button" tabindex="0" data-mkey="htrf-' + uid + '" data-v6-act="host-app-open" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(nm) + '" data-sys="' + (a.is_system ? '1' : '0') + '">' +
       '<span class="n" style="min-width:0">' +
@@ -3718,7 +3782,7 @@ function v6RenderHostPowerListHtml() {
     var uid = Math.round(num(a.uid, 0));
     var pkg = v6CleanHostRealPkg(a.package);
     var nm = v6HostEventAppLabel(a.app_name, pkg, uid);
-    var fwBadge = v6FwModeBadgeHtml(v6HostUidMode(uid));
+    var fwBadge = v6HostModeBadgeHtml(uid);
     var wlMs = Math.max(num(a.wakelock_bg_ms, 0), num(a.wakelock_partial_ms, 0));
     var radioMs = num(a.mobile_radio_active_ms, 0);
     var cpuBgMs = num(a.cpu_bg_ms, 0);
@@ -3843,7 +3907,7 @@ function v6RenderHostFirewallModeHtml() {
       : ('<span class="v6-mono-badge b-warn">单IP封禁 (' + bts.length + ')</span>');
     var subMeta = (rPkg ? rPkg + ' · ' : '') + 'UID ' + r.uid +
       (r.sdk_sandbox_uid > 0 ? (' · 同步沙箱 ' + r.sdk_sandbox_uid) : '') +
-      (bts.length ? (' · 已封 IP：' + bts.slice(0, 3).join('、') + (bts.length > 3 ? (' 等 ' + bts.length + ' 项') : '')) : '');
+      (bts.length ? (' · 目标 IP ' + bts.slice(0, 3).join('、') + (bts.length > 3 ? (' 等 ' + bts.length + ' 项') : '')) : '');
     var rightBtnHtml = rMode !== 'allow'
       ? '<button type="button" class="v6-mini-btn ok press" data-v6-act="host-fw-set" data-fw-mode="allow" data-uid="' + r.uid + '" data-pkg="' + escapeHtml(rPkg) + '" data-name="' + escapeHtml(disp) + '">恢复放行</button>'
       : '<button type="button" class="v6-mini-btn ok press" data-v6-act="host-uid-ip-clear" data-uid="' + r.uid + '" data-pkg="' + escapeHtml(rPkg) + '" data-name="' + escapeHtml(disp) + '">清空IP封禁</button>';
@@ -3910,14 +3974,16 @@ function v6RenderHostFirewallModeHtml() {
         (!fwNote && totRules > 0 ? '<button type="button" class="v6-mini-btn dan press" data-v6-act="host-fw-clear">清空全部</button>' : '') +
       '</div>' +
       '<div class="v6-scard-body">' +
-        (fwNote || ((fw.sync_dirty ? '<div class="note">规则已保存，等待防火墙同步</div>' : '') +
-        '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-          '<label class="lgd-search-mini" style="max-width:none;flex:1 1 200px">' + ico('globe') + '<input id="v6-host-dom-inp" type="text" placeholder="输入要在本机屏蔽的域名，如 ad.example.com" autocomplete="off"></label>' +
-          '<button type="button" class="btn sm pri press" data-v6-act="host-dns-add">添加本机拦截</button>' +
+        // 编辑器固定在首行，插入或移除同步提示时仍保留焦点。不可读时隐藏并禁用，恢复后保留草稿。
+        '<div id="v6-host-domain-editor" style="display:' + (fwNote ? 'none' : 'flex') + ';gap:8px;flex-wrap:wrap">' +
+          '<label class="lgd-search-mini" style="max-width:none;flex:1 1 200px">' + ico('globe') + '<input id="v6-host-dom-inp" type="text" placeholder="输入要在本机屏蔽的域名，如 ad.example.com" autocomplete="off"' + (fwNote ? ' disabled' : '') + '></label>' +
+          '<button type="button" class="btn sm pri press" data-v6-act="host-dns-add"' + (fwNote ? ' disabled' : '') + '>添加本机拦截</button>' +
         '</div>' +
+        (fwNote || v6HostFirewallPendingHtml()) +
+        (fwNote ? '' :
         '<div><div class="note" style="margin:0 0 6px;font-weight:700;color:var(--text-2)">应用联网限制（' + fw.uid_rules.length + ' 款）</div>' + uidRulesHtml + '</div>' +
-        '<div><div class="note" style="margin:0 0 6px;font-weight:700;color:var(--text-2)">本机已封目标 IP（' + ipTargetEntries.length + ' 个）</div>' + ipRulesHtml + '</div>' +
-        '<div><div class="note" style="margin:0 0 6px;font-weight:700;color:var(--text-2)">本机屏蔽域名（' + fw.blocked_domains.length + ' 个）</div>' + domRulesHtml + '</div>')) +
+        '<div><div class="note" style="margin:0 0 6px;font-weight:700;color:var(--text-2)">本机目标 IP 规则（' + ipTargetEntries.length + ' 个）</div>' + ipRulesHtml + '</div>' +
+        '<div><div class="note" style="margin:0 0 6px;font-weight:700;color:var(--text-2)">本机屏蔽域名（' + fw.blocked_domains.length + ' 个）</div>' + domRulesHtml + '</div>') +
       '</div>' +
     '</div>' +
   '</div>';
@@ -4026,7 +4092,7 @@ function v6RenderHostSubviewHtml() {
           '<div class="v6-ov-cell"><span>' + (!hasOffDrain && hasTotalDrain ? '系统总掉电' : '息屏待机掉电') +
             '</span><b>' + escapeHtml(drainMain) + '</b><small>' + escapeHtml(drainSub) + '</small></div>' +
           '<div class="v6-ov-cell"><span>已保存管控规则</span><b>' + (fwKnown ? fwTotal + ' 条' : '—') +
-            '</b><small>' + (!fwKnown ? '等待规则读取' : fw.sync_dirty ? '等待防火墙同步' :
+            '</b><small>' + (!fwKnown ? (V6.host.fwErr ? '规则不可读' : '等待规则读取') : fw.sync_dirty ? '等待防火墙同步' :
               num(fw.uid_rule_count) + ' 款应用 · ' + num(fw.blocked_domain_count) + ' 个域名') + '</small></div>' +
         '</div>' +
         '<div class="lgd-sw-row">' +
@@ -4143,14 +4209,20 @@ function v6LeakStreamHtml() {
     var appId = evUid > 0 ? (evUid % 100000) : -1;
     var isNormalHostApp = isHostEv && evUid > 0 && appId >= 10000 && appId < 90000 && !v6IsHostAppProtected(evUid, ev.pkg);
     var isFakeOrPriv = pureIp ? v6IsFakeOrPrivateIp(pureIp) : false;
+    // 仅对明确不可读或同步未确认的本机规则降级，不改变热点设备按钮。
+    var fwWarning = isHostEv && (V6.host.fwErr ? '规则不可读' : V6.host.firewall.sync_dirty ? '规则待同步' : '');
+    var blocked = ev.is_blocked && !fwWarning;
     var hostBlkState = isHostEv ? v6ClassifyHostLeakBlockState(ev) : null;
-    var appOnlyBlocked = !!(ev.is_blocked && hostBlkState && hostBlkState.appOnlyBlocked);
+    var appOnlyBlocked = !!(blocked && hostBlkState && hostBlkState.appOnlyBlocked);
     var blkDimmed = false;
     var blkBtnTxt;
     var blkBtnActAttr = ' data-v6-act="lgd-block-domain" data-id="' + escapeHtml(ev.id) + '"';
-    if (ev.is_blocked) {
-      if (appOnlyBlocked) {
-        blkBtnTxt = hostBlkState.appMode === 'block_all' ? '已全局禁网 · 管控' : '已禁明文 · 管控';
+    if (fwWarning && evUid <= 0) {
+      blkBtnTxt = '重读规则';
+      blkBtnActAttr = ' data-v6-act="host-fw-refresh"';
+    } else if (fwWarning || blocked) {
+      if (fwWarning || appOnlyBlocked) {
+        blkBtnTxt = fwWarning ? '查看规则' : hostBlkState.appMode === 'block_all' ? '已全局禁网 · 管控' : '已禁明文 · 管控';
         blkBtnActAttr = ' data-v6-act="host-app-open" data-uid="' + evUid + '" data-pkg="' + escapeHtml(realPkg) + '" data-name="' + escapeHtml(dispDev) + '" data-sys="0"';
       } else {
         blkBtnTxt = '解除封禁';
@@ -4170,10 +4242,10 @@ function v6LeakStreamHtml() {
     var blkBadgeLabel = appOnlyBlocked
       ? (hostBlkState.appMode === 'block_all' ? '应用已禁网' : '应用已禁明文')
       : '已封禁目标';
-    var blkBtnCls = 'lgd-act-btn ' + (ev.is_blocked ? 'ok' : (blkDimmed ? 'is-dim' : 'warn')) + ' press';
+    var blkBtnCls = 'lgd-act-btn ' + (blocked ? 'ok' : (blkDimmed ? 'is-dim' : 'warn')) + ' press';
     var blkBtnExtra = blkDimmed ? ' style="opacity:.52" aria-disabled="true" title="系统/代理内网流请用断开或应用防火墙"' : '';
 
-    return '<div class="lgd-item' + (isOpen ? ' is-open' : '') + (ev.is_blocked ? ' is-blocked' : '') + '" data-mkey="lgd-' + escapeHtml(ev.id) + '" data-lgd-id="' + escapeHtml(ev.id) + '">' +
+    return '<div class="lgd-item' + (isOpen ? ' is-open' : '') + (blocked ? ' is-blocked' : '') + '" data-mkey="lgd-' + escapeHtml(ev.id) + '" data-lgd-id="' + escapeHtml(ev.id) + '">' +
       '<div class="lgd-card-body">' +
         '<div class="lgd-r1">' +
           '<div class="lgd-r1-l">' +
@@ -4181,7 +4253,8 @@ function v6LeakStreamHtml() {
             '<span class="lgd-dev" title="' + escapeHtml(devTitle) + '">' + escapeHtml(dispDev) + '</span>' +
             '<span class="v6-mono-badge ' + leakTypeBadgeCls(ev.leak_type) + '">' + escapeHtml(leakTypeZh(ev.leak_type)) + '</span>' +
             v6InfraGuardBadgeHtml(ev.infra_guard) +
-            (ev.is_blocked ? '<span class="v6-mono-badge b-ok">' + blkBadgeLabel + '</span>' : '') +
+            (fwWarning ? '<span class="v6-mono-badge b-warn">' + fwWarning + '</span>' :
+              blocked ? '<span class="v6-mono-badge b-ok">' + blkBadgeLabel + '</span>' : '') +
           '</div>' +
           '<div class="lgd-r1-r">' +
             (ev.hit_count > 1 ? '<span class="lgd-cnt">' + ev.hit_count + ' 次</span>' : '') +
@@ -4643,8 +4716,8 @@ function v6RefreshHeroDom() {
 function v6RefreshActiveSubviewDom() {
   if (S.page !== 'vector') return;
   var ae = document.activeElement;
-  /* 若用户正在输入框内打字，仅刷新流列表与白名单/摘要内部节点，绝不重绘外层容器或打断输入法光标 */
-  if (ae && ae.tagName === 'INPUT' && ae.closest('#p-vector')) {
+  // 域名编辑器以固定 ID 保留输入，仍须刷新防火墙权限与同步提示。其他输入框只刷新列表。
+  if (ae && ae.tagName === 'INPUT' && ae.closest('#p-vector') && ae.id !== 'v6-host-dom-inp') {
     if (V6.subtab === 'privacy') {
       var st = document.getElementById('lgd-stream-list');
       if (st) morph(st, v6LeakStreamHtml());
@@ -6251,11 +6324,8 @@ function v6BindEvents() {
     }
     if (e.key === 'Enter' && e.target && e.target.id === 'v6-host-dom-inp') {
       e.preventDefault();
-      var inp = e.target;
-      var val = inp.value;
-      v6BlockHostDomain(val, inp).then(function (ok) {
-        if (ok !== false) inp.value = '';
-      });
+      // 只有核对提交目标的回调才可清空输入，防止清掉用户继续键入的下一项。
+      v6BlockHostDomain(e.target.value, e.target);
     }
   }, true);
 
@@ -6496,6 +6566,12 @@ function v6BindEvents() {
         var fl = v6UniqueFlowById(v6FilteredScalpelDrawerFlows(), fid);
         if (fl) v6CutFlow(fl, act === 'scalpel-cut-freeze', actEl);
         break;
+      case 'host-fw-refresh':
+        busyWhile(actEl, v6LoadHostFirewall(true)).then(function (r) {
+          var feedback = v6HostRefreshFeedback([r], ['防火墙']);
+          toast(feedback.text, feedback.tone);
+        });
+        break;
       case 'host-refresh-all':
         busyWhile(actEl, Promise.all([
           v6LoadHostTraffic(true),
@@ -6551,10 +6627,7 @@ function v6BindEvents() {
         break;
       case 'host-dns-add':
         var dinp = document.getElementById('v6-host-dom-inp');
-        var dval = dinp ? dinp.value : '';
-        v6BlockHostDomain(dval, actEl).then(function (ok) {
-          if (ok !== false && dinp) dinp.value = '';
-        });
+        v6BlockHostDomain(dinp ? dinp.value : '', actEl);
         break;
       case 'host-dns-unblock':
         v6UnblockHostDomain(actEl.getAttribute('data-domain') || '', actEl, false);
