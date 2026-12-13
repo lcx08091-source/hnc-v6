@@ -99,6 +99,7 @@ func (s *server) CtNewEventLoop(stop <-chan struct{}) {
 			}
 		}
 
+		feed := currentCTFeed()
 		conn, err := ctOpenNewSubFn()
 		if err != nil {
 			ctNewSetActive(false)
@@ -112,6 +113,7 @@ func (s *server) CtNewEventLoop(stop <-chan struct{}) {
 			continue
 		}
 
+		conn.feed = feed
 		ctNewSetActive(true)
 		lastErr = ""
 		sessDone := make(chan struct{})
@@ -150,7 +152,7 @@ func (s *server) CtNewEventLoop(stop <-chan struct{}) {
 			}
 			for _, m := range msgs {
 				if ev, ok := parseCtNew(m.Header.Type, m.Data, now); ok {
-					ctNewPush(ev.Key, now)
+					feed.pushNew(ev.Key, now)
 				}
 			}
 		}

@@ -105,7 +105,7 @@ func TestDPIFlowReuseRebuildsOwnership(t *testing.T) {
 	if len(ds) != 1 || ds[0].Up != 100 {
 		t.Fatalf("unsafe DHCP delta %+v", ds)
 	}
-	ent := ctEntry{Src: src, Dst: ip, Dport: 443, Sport: 50001, Proto: "tcp", UpB: 300}
+	ent := ctEntry{Src: src, Dst: ip, Dport: 443, Sport: 50001, Proto: "tcp", UpB: 300, Acct: true}
 	state := newFSState()
 	state.observe(now, []ctEntry{ent}, nil, start, func(string, string) string { return "video" })
 	ent.UpB = 900

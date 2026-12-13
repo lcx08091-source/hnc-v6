@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/netip"
@@ -66,7 +67,7 @@ type ctEntry struct {
 	UpB     uint64
 	DnPkts  uint64
 	DnB     uint64
-	Acct    bool // 行里带 bytes= 字段
+	Acct    bool // 双向字节均可信，包含明确标注未回复时可确定的零下行
 	Assured bool
 	Unrepl  bool
 	TTL     int // 剩余超时秒数
@@ -179,7 +180,8 @@ func parseConntrackLinePooled(line string, v6Intern map[string]string) (ctEntry,
 	e.TTL, _ = strconv.Atoi(f[4])
 
 	grp := 0 // 0 = 原方向, 1 = 应答方向
-	var seenMask uint8
+	var seen [2]uint8
+	badCount := false
 	anyKV := false
 	for _, t := range f[5:] {
 		switch t {
@@ -192,6 +194,9 @@ func parseConntrackLinePooled(line string, v6Intern map[string]string) (ctEntry,
 		}
 		eq := strings.IndexByte(t, '=')
 		if eq < 0 {
+			if t == "packets" || t == "bytes" {
+				badCount = true
+			}
 			if grp == 0 && !anyKV && e.State == "" && isAllUpperASCII(t) {
 				e.State = t
 			}
@@ -214,40 +219,53 @@ func parseConntrackLinePooled(line string, v6Intern map[string]string) (ctEntry,
 			bit = ctSeenBytes
 		}
 		if bit != 0 {
-			if seenMask&bit != 0 {
+			if bit == ctSeenSrc && seen[0]&ctSeenSrc != 0 {
 				grp = 1
-				seenMask = 0
 			}
-			seenMask |= bit
+			if seen[grp]&bit != 0 {
+				if bit != ctSeenBytes && bit != ctSeenPkts {
+					return ctEntry{}, false
+				}
+				badCount = true
+			}
+			seen[grp] |= bit
 		}
 		anyKV = true
 		switch k {
-		case "src":
-			if grp == 0 {
-				e.Src = v
+		case "src", "dst":
+			if v == "" {
+				return ctEntry{}, false
 			}
-		case "dst":
 			if grp == 0 {
-				e.Dst = v
+				if k == "src" {
+					e.Src = v
+				} else {
+					e.Dst = v
+				}
 			}
-		case "sport":
-			if grp == 0 {
-				e.Sport, _ = strconv.Atoi(v)
+		case "sport", "dport":
+			n, err := strconv.ParseUint(v, 10, 16)
+			if err != nil {
+				return ctEntry{}, false
 			}
-		case "dport":
 			if grp == 0 {
-				e.Dport, _ = strconv.Atoi(v)
+				if k == "sport" {
+					e.Sport = int(n)
+				} else {
+					e.Dport = int(n)
+				}
 			}
 		case "packets":
-			n, _ := strconv.ParseUint(v, 10, 64)
+			n, err := strconv.ParseUint(v, 10, 64)
+			badCount = badCount || err != nil
 			if grp == 0 {
 				e.UpPkts = n
 			} else {
 				e.DnPkts = n
 			}
 		case "bytes":
-			n, _ := strconv.ParseUint(v, 10, 64)
-			e.Acct = true
+			n, err := strconv.ParseUint(v, 10, 64)
+			badCount = badCount || err != nil
 			if grp == 0 {
 				e.UpB = n
 			} else {
@@ -255,8 +273,19 @@ func parseConntrackLinePooled(line string, v6Intern map[string]string) (ctEntry,
 			}
 		}
 	}
-	if e.Src == "" || e.Dst == "" {
+	required := ctSeenSrc | ctSeenDst
+	if e.Proto == "tcp" || e.Proto == "udp" {
+		required |= ctSeenSport | ctSeenDport
+	}
+	if seen[0]&seen[1]&required != required {
 		return ctEntry{}, false
+	}
+	// 只有已确认未回复且整组应答计数都不存在时才可补零。坏值不能
+	// 充当零基线，也不能只结清其中一个方向，恢复后再把它重复计算。
+	noReply := e.Unrepl && !e.Assured && seen[1]&(ctSeenBytes|ctSeenPkts) == 0
+	e.Acct = !badCount && seen[0]&ctSeenBytes != 0 && (seen[1]&ctSeenBytes != 0 || noReply)
+	if !e.Acct {
+		e.UpB, e.DnB = 0, 0
 	}
 	// IPv6 地址统一成压缩格式, 与 devices.json / dpid 的写法对齐
 	if e.Family == "ipv6" {
@@ -370,27 +399,51 @@ func buildCtNetlinkGetDumpReq(family uint8, seq uint32) []byte {
 }
 
 func readCtNetlinkCounters(v []byte) (pkts, bytes uint64, hasBytes bool) {
-	hasPkts := false
-	nlAttrs(v, func(t uint16, x []byte) {
-		switch {
-		case t == ctnlCountersPackets && len(x) >= 8:
-			pkts, hasPkts = binary.BigEndian.Uint64(x[:8]), true
-		case t == ctnlCounters32Packets && len(x) >= 4 && !hasPkts:
-			pkts, hasPkts = uint64(binary.BigEndian.Uint32(x[:4])), true
-		case t == ctaCountersBytes && len(x) >= 8:
-			bytes, hasBytes = binary.BigEndian.Uint64(x[:8]), true
-		case t == ctaCounters32Bytes && len(x) >= 4 && !hasBytes:
-			bytes, hasBytes = uint64(binary.BigEndian.Uint32(x[:4])), true
+	var bad bool
+	complete := nlAttrs(v, func(t uint16, x []byte) {
+		switch t {
+		case ctnlCountersPackets:
+			if len(x) != 8 {
+				bad = true
+				return
+			}
+			pkts = binary.BigEndian.Uint64(x)
+		case ctnlCounters32Packets:
+			if len(x) != 4 {
+				bad = true
+				return
+			}
+			pkts = uint64(binary.BigEndian.Uint32(x))
+		case ctaCountersBytes, ctaCounters32Bytes:
+			if hasBytes {
+				bad = true
+			}
+			switch {
+			case t == ctaCountersBytes && len(x) == 8:
+				bytes, hasBytes = binary.BigEndian.Uint64(x), true
+			case t == ctaCounters32Bytes && len(x) == 4:
+				bytes, hasBytes = uint64(binary.BigEndian.Uint32(x)), true
+			default:
+				bad = true
+			}
 		}
 	})
-	return pkts, bytes, hasBytes
+	return pkts, bytes, complete && hasBytes && !bad
 }
 
 // parseCtNetlinkEntry 解析单条 CTNETLINK dump 响应消息体(nfgenmsg 4B + 属性树)为 ctEntry
 func parseCtNetlinkEntry(msgType uint16, payload []byte, v6Intern map[string]string) (ctEntry, bool) {
 	sub := msgType >> 8
 	cmd := msgType & 0xff
-	if sub != nfnlSubsysCtnetlink || (cmd != ipctnlMsgCtNew && cmd != ctnlMsgCtGet) || len(payload) < 4 {
+	if sub != nfnlSubsysCtnetlink || (cmd != ipctnlMsgCtNew && cmd != ctnlMsgCtGet) {
+		return ctEntry{}, false
+	}
+	return parseCtAttributes(payload, v6Intern)
+}
+
+// dump 和事件共用一套元组与计数器校验，避免两条路径对同一记录给出不同的差分基线。
+func parseCtAttributes(payload []byte, v6Intern map[string]string) (ctEntry, bool) {
+	if len(payload) < 4 {
 		return ctEntry{}, false
 	}
 	var e ctEntry
@@ -399,49 +452,62 @@ func parseCtNetlinkEntry(msgType uint16, payload []byte, v6Intern map[string]str
 	} else if payload[0] == syscall.AF_INET {
 		e.Family = "ipv4"
 	}
-	nlAttrs(payload[4:], func(t uint16, v []byte) {
+	complete := true
+	attrs := func(b []byte, visit func(uint16, []byte)) {
+		if !nlAttrs(b, visit) {
+			complete = false
+		}
+	}
+	var haveSport, haveDport, seenStatus bool
+	var seenUp, seenDown, upOK, downOK, badCount bool
+	attrs(payload[4:], func(t uint16, v []byte) {
 		switch t {
 		case ctaTupleOrig:
-			nlAttrs(v, func(t2 uint16, v2 []byte) {
+			attrs(v, func(t2 uint16, v2 []byte) {
 				switch t2 {
 				case ctaTupleIP:
-					nlAttrs(v2, func(t3 uint16, v3 []byte) {
+					attrs(v2, func(t3 uint16, v3 []byte) {
 						switch {
-						case t3 == ctaIPv4Src && len(v3) >= 4:
+						case t3 == ctaIPv4Src && len(v3) == 4:
 							var a4 [4]byte
 							copy(a4[:], v3[:4])
 							e.Src = netip.AddrFrom4(a4).String()
 							e.Family = "ipv4"
-						case t3 == ctaIPv4Dst && len(v3) >= 4:
+						case t3 == ctaIPv4Dst && len(v3) == 4:
 							var a4 [4]byte
 							copy(a4[:], v3[:4])
 							e.Dst = netip.AddrFrom4(a4).String()
-						case t3 == ctaIPv6Src && len(v3) >= 16:
+						case t3 == ctaIPv6Src && len(v3) == 16:
 							var a16 [16]byte
 							copy(a16[:], v3[:16])
 							e.Src = canonicalizeIPv6Addr(netip.AddrFrom16(a16).String(), v6Intern)
 							e.Family = "ipv6"
-						case t3 == ctaIPv6Dst && len(v3) >= 16:
+						case t3 == ctaIPv6Dst && len(v3) == 16:
 							var a16 [16]byte
 							copy(a16[:], v3[:16])
 							e.Dst = canonicalizeIPv6Addr(netip.AddrFrom16(a16).String(), v6Intern)
 						}
 					})
 				case ctaTupleProto:
-					nlAttrs(v2, func(t3 uint16, v3 []byte) {
+					attrs(v2, func(t3 uint16, v3 []byte) {
 						switch {
-						case t3 == ctaProtoNum && len(v3) >= 1:
+						case t3 == ctaProtoNum && len(v3) == 1:
 							e.Proto = ctProtoName(v3[0])
-						case t3 == ctaProtoSrcPort && len(v3) >= 2:
+						case t3 == ctaProtoSrcPort && len(v3) == 2:
+							haveSport = true
 							e.Sport = int(binary.BigEndian.Uint16(v3[:2]))
-						case t3 == ctaProtoDstPort && len(v3) >= 2:
+						case t3 == ctaProtoDstPort && len(v3) == 2:
+							haveDport = true
 							e.Dport = int(binary.BigEndian.Uint16(v3[:2]))
 						}
 					})
 				}
 			})
 		case ctnlAttrStatus:
-			if len(v) >= 4 {
+			if seenStatus || len(v) != 4 {
+				badCount = true
+			} else {
+				seenStatus = true
 				st := binary.BigEndian.Uint32(v[:4])
 				e.Assured = st&ctnlIPSAssured != 0
 				e.Unrepl = st&ctnlIPSSeenReply == 0
@@ -451,9 +517,9 @@ func parseCtNetlinkEntry(msgType uint16, payload []byte, v6Intern map[string]str
 				e.TTL = int(binary.BigEndian.Uint32(v[:4]))
 			}
 		case ctnlAttrProtoInfo:
-			nlAttrs(v, func(t2 uint16, v2 []byte) {
+			attrs(v, func(t2 uint16, v2 []byte) {
 				if t2 == ctnlProtoInfoTCP {
-					nlAttrs(v2, func(t3 uint16, v3 []byte) {
+					attrs(v2, func(t3 uint16, v3 []byte) {
 						if t3 == ctnlProtoInfoTCPState && len(v3) >= 1 {
 							e.State = ctnlTCPStateName(v3[0])
 						}
@@ -461,67 +527,74 @@ func parseCtNetlinkEntry(msgType uint16, payload []byte, v6Intern map[string]str
 				}
 			})
 		case ctaCountersOrig:
-			p, b, ok := readCtNetlinkCounters(v)
-			e.UpPkts = p
-			if ok {
-				e.UpB, e.Acct = b, true
-			}
+			badCount = badCount || seenUp
+			seenUp = true
+			e.UpPkts, e.UpB, upOK = readCtNetlinkCounters(v)
 		case ctaCountersReply:
-			p, b, ok := readCtNetlinkCounters(v)
-			e.DnPkts = p
-			if ok {
-				e.DnB, e.Acct = b, true
-			}
+			badCount = badCount || seenDown
+			seenDown = true
+			e.DnPkts, e.DnB, downOK = readCtNetlinkCounters(v)
 		}
 	})
-	if e.Src == "" || e.Dst == "" || e.Proto == "" || (e.Family != "ipv4" && e.Family != "ipv6") {
+	if !complete || e.Src == "" || e.Dst == "" || e.Proto == "" || (e.Family != "ipv4" && e.Family != "ipv6") ||
+		(e.Proto == "tcp" || e.Proto == "udp") && !(haveSport && haveDport) {
 		return ctEntry{}, false
+	}
+	// 旧内核可能省略未回复连接的整组应答计数。已收到的损坏属性
+	// 与未发送该属性含义不同，缺少状态也不能推定为未回复。
+	e.Acct = !badCount && upOK && (downOK || seenStatus && e.Unrepl && !e.Assured && !seenDown)
+	if !e.Acct {
+		e.UpB, e.DnB = 0, 0
 	}
 	return e, true
 }
 
-// parseCtNetlinkDumpChunk 解析单个 recvfrom 返回的 Netlink 数据报, 支持按协议族过滤防老内核重复全表返回
+// 单个数据报可以含多个分片。错误时保留已经读取的前缀，调用者标记为不完整。
 func parseCtNetlinkDumpChunk(raw []byte, wantFamily string, v6Intern map[string]string, dst []ctEntry) ([]ctEntry, bool, bool, bool, error) {
-	msgs, err := syscall.ParseNetlinkMessage(raw)
-	if err != nil {
-		return dst, false, false, false, err
-	}
-	hasAcct, sawV6, done := false, false, false
-	for _, m := range msgs {
-		switch m.Header.Type {
-		case syscall.NLMSG_NOOP:
+	return parseCtNetlinkDumpSeq(raw, 0, wantFamily, v6Intern, dst)
+}
+
+func parseCtNetlinkDumpSeq(raw []byte, seq uint32, wantFamily string, v6Intern map[string]string, dst []ctEntry) ([]ctEntry, bool, bool, bool, error) {
+	hasAcct, sawV6 := false, false
+	for len(raw) > 0 {
+		if len(raw) < syscall.NLMSG_HDRLEN {
+			return dst, hasAcct, sawV6, false, syscall.EBADMSG
+		}
+		size := int(binary.NativeEndian.Uint32(raw))
+		if size < syscall.NLMSG_HDRLEN || size > len(raw) || rtnlAlign(size) > len(raw) {
+			return dst, hasAcct, sawV6, false, syscall.EBADMSG
+		}
+		frame := raw[:size]
+		raw = raw[rtnlAlign(size):]
+		if seq != 0 && binary.NativeEndian.Uint32(frame[8:]) != seq {
 			continue
-		case syscall.NLMSG_DONE:
-			return dst, hasAcct, sawV6, true, nil
-		case syscall.NLMSG_ERROR:
-			if len(m.Data) < 4 {
-				return dst, hasAcct, sawV6, false, errors.New("ctnetlink: truncated nlmsgerr")
-			}
-			code := int32(binary.NativeEndian.Uint32(m.Data[:4]))
-			if code == 0 {
-				return dst, hasAcct, sawV6, true, nil
-			}
-			if code < 0 {
-				code = -code
-			}
-			return dst, hasAcct, sawV6, false, syscall.Errno(code)
+		}
+		kind := binary.NativeEndian.Uint16(frame[4:])
+		done, err := rtnlDumpFrameStatus(frame, kind)
+		if done && len(raw) != 0 {
+			return dst, hasAcct, sawV6, false, syscall.EBADMSG
+		}
+		if done || err != nil {
+			return dst, hasAcct, sawV6, done, err
+		}
+		if kind == syscall.NLMSG_NOOP || kind == syscall.NLMSG_ERROR {
+			continue // 零错误值只是 ACK，还需等待本次 dump 的 DONE。
+		}
+		e, ok := parseCtNetlinkEntry(kind, frame[syscall.NLMSG_HDRLEN:], v6Intern)
+		if !ok {
+			return dst, hasAcct, sawV6, false, syscall.EBADMSG
+		}
+		sawV6 = sawV6 || e.Family == "ipv6"
+		if wantFamily != "" && e.Family != wantFamily {
+			continue
 		}
 		if len(dst) >= ctMaxLines {
-			continue
+			return dst, hasAcct, sawV6, false, syscall.EOVERFLOW
 		}
-		if e, ok := parseCtNetlinkEntry(m.Header.Type, m.Data, v6Intern); ok {
-			if e.Family == "ipv6" {
-				sawV6 = true
-			}
-			if wantFamily == "" || e.Family == wantFamily {
-				dst = append(dst, e)
-				if e.Acct {
-					hasAcct = true
-				}
-			}
-		}
+		dst = append(dst, e)
+		hasAcct = hasAcct || e.Acct
 	}
-	return dst, hasAcct, sawV6, done, nil
+	return dst, hasAcct, sawV6, false, nil
 }
 
 func shouldFallbackCTNetlink(err error) bool {
@@ -533,6 +606,30 @@ func shouldFallbackCTNetlink(err error) bool {
 }
 
 var ctNetlinkDumpFn = dumpConntrackNetlinkOS
+
+type ctNetlinkDump struct {
+	entries []ctEntry
+	acct    bool
+}
+
+// 老内核一次给出双栈时不再重复请求。只有明确不支持且没有输出过
+// 任何记录的地址族可以缺省，超时、截断等不能被另一族的成功遮住。
+func (d *ctNetlinkDump) collect(dumpFamily func(uint8, uint32, string) (bool, error)) error {
+	sawV6, err4 := dumpFamily(syscall.AF_INET, 1, "")
+	if sawV6 || errors.Is(err4, syscall.EOVERFLOW) {
+		return err4
+	}
+	n4 := len(d.entries)
+	_, err6 := dumpFamily(syscall.AF_INET6, 2, "ipv6")
+	unsupported := func(err error) bool {
+		return errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT) || errors.Is(err, syscall.EOPNOTSUPP)
+	}
+	if (err4 == nil && len(d.entries) == n4 && unsupported(err6)) ||
+		(err6 == nil && n4 == 0 && unsupported(err4)) {
+		return nil
+	}
+	return errors.Join(err4, err6)
+}
 
 func dumpConntrackNetlinkOS() ([]ctEntry, bool, error) {
 	bufPtr := ctScanBufPool.Get().(*[]byte)
@@ -548,8 +645,7 @@ func dumpConntrackNetlinkOS() ([]ctEntry, bool, error) {
 	}()
 
 	v6Intern := make(map[string]string, 32)
-	entries := make([]ctEntry, 0, 64)
-	hasAcct := false
+	d := ctNetlinkDump{entries: make([]ctEntry, 0, 64)}
 
 	dumpFamily := func(family uint8, seq uint32, wantFam string) (bool, error) {
 		fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, nlNetfilter)
@@ -562,8 +658,12 @@ func dumpConntrackNetlinkOS() ([]ctEntry, bool, error) {
 		}
 		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, ctnlDumpRcvBuf)
 		tv := syscall.Timeval{Sec: 2}
-		_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
-		_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_SNDTIMEO, &tv)
+		if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv); err != nil {
+			return false, fmt.Errorf("conntrack receive timeout setup: %w", err)
+		}
+		if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_SNDTIMEO, &tv); err != nil {
+			return false, fmt.Errorf("conntrack send timeout setup: %w", err)
+		}
 
 		req := buildCtNetlinkGetDumpReq(family, seq)
 		for {
@@ -578,7 +678,7 @@ func dumpConntrackNetlinkOS() ([]ctEntry, bool, error) {
 		}
 		sawV6Any := false
 		for {
-			n, _, rerr := syscall.Recvfrom(fd, buf, 0)
+			n, rerr := rtnlRecvKernel(fd, buf)
 			if rerr != nil {
 				if errors.Is(rerr, syscall.EINTR) {
 					continue
@@ -590,9 +690,9 @@ func dumpConntrackNetlinkOS() ([]ctEntry, bool, error) {
 			}
 			var chunkAcct, chunkV6, done bool
 			var perr error
-			entries, chunkAcct, chunkV6, done, perr = parseCtNetlinkDumpChunk(buf[:n], wantFam, v6Intern, entries)
+			d.entries, chunkAcct, chunkV6, done, perr = parseCtNetlinkDumpSeq(buf[:n], seq, wantFam, v6Intern, d.entries)
 			if chunkAcct {
-				hasAcct = true
+				d.acct = true
 			}
 			if chunkV6 {
 				sawV6Any = true
@@ -606,20 +706,22 @@ func dumpConntrackNetlinkOS() ([]ctEntry, bool, error) {
 		}
 	}
 
-	sawV6, err4 := dumpFamily(syscall.AF_INET, 1, "")
-	var err6 error
-	if !sawV6 && len(entries) < ctMaxLines {
-		_, err6 = dumpFamily(syscall.AF_INET6, 2, "ipv6")
-	}
-	if err4 != nil && err6 != nil {
-		return nil, false, err4
-	}
-	return entries, hasAcct, nil
+	err := d.collect(dumpFamily)
+	return d.entries, d.acct, err
 }
 
 func canReadConntrackNetlink() bool {
 	_, _, err := ctNetlinkDumpFn()
 	return err == nil
+}
+
+func (sn *ctSnapshot) readNetlinkFallback(procErr error, dump func() ([]ctEntry, bool, error)) {
+	var err error
+	sn.entries, sn.acct, err = dump()
+	if err != nil {
+		sn.partial = true
+		sn.err = procErr.Error() + " (ctnetlink: " + err.Error() + ")"
+	}
 }
 
 func conntrackSnapshot() *ctSnapshot {
@@ -666,18 +768,9 @@ func conntrackSnapshot() *ctSnapshot {
 	if err != nil {
 		// 铁律: HNC_CONNTRACK_PATH 非空(测试注入路径)时严禁回退读取宿主机真实内核 CTNETLINK!
 		if customCTPath == "" && shouldFallbackCTNetlink(err) {
-			entries, hasAcct, nlErr := ctNetlinkDumpFn()
-			if nlErr != nil {
-				sn.err = err.Error() + " (ctnetlink: " + nlErr.Error() + ")"
-				ctState.snap = sn
-				return sn
-			}
-			sn.entries = entries
-			sn.acct = hasAcct
+			sn.readNetlinkFallback(err, ctNetlinkDumpFn)
 		} else {
 			sn.err = err.Error()
-			ctState.snap = sn
-			return sn
 		}
 	} else {
 		bufPtr := ctScanBufPool.Get().(*[]byte)
@@ -688,13 +781,15 @@ func conntrackSnapshot() *ctSnapshot {
 		for sc.Scan() {
 			if n++; n > ctMaxLines {
 				sn.partial = true
+				sn.err = syscall.EOVERFLOW.Error()
 				break
 			}
 			if e, ok := parseConntrackLinePooled(sc.Text(), v6Intern); ok {
 				sn.entries = append(sn.entries, e)
-				if e.Acct {
-					sn.acct = true
-				}
+				sn.acct = sn.acct || e.Acct
+			} else if len(sc.Bytes()) != 0 {
+				sn.partial = true
+				sn.err = "conntrack: malformed row"
 			}
 		}
 		_ = f.Close()
@@ -703,16 +798,16 @@ func conntrackSnapshot() *ctSnapshot {
 		}
 		if err := sc.Err(); err != nil {
 			sn.err = err.Error()
-			if len(sn.entries) == 0 {
-				ctState.snap = sn
-				return sn
-			}
-			// 保留已经成功解析的行，避免将不完整结果当成全部连接。
 			sn.partial = true
 		}
 	}
 
-	sn.readable = true
+	// 部分成功仍可展示已读连接，不能据此断定其余连接消失或发布速率。
+	sn.readable = sn.err == "" || len(sn.entries) > 0
+	if !sn.readable || sn.partial {
+		ctState.snap, ctState.prev = sn, nil
+		return sn
+	}
 	if ctState.prev == nil {
 		ctState.prev = map[string]ctPrev{}
 	}
@@ -722,6 +817,9 @@ func conntrackSnapshot() *ctSnapshot {
 	}
 	next := make(map[string]ctPrev, len(sn.entries))
 	for _, e := range sn.entries {
+		if !e.Acct {
+			continue // 该流恢复时先重建基线，其他有效行继续正常差分。
+		}
 		k := e.key()
 		var after int64
 		if !sn.deltaStart.IsZero() {
@@ -742,7 +840,7 @@ func conntrackSnapshot() *ctSnapshot {
 				}
 			}
 		}
-		if !e.Acct || sn.partial || sn.err != "" || (prev != nil && sn.deltaStart.IsZero()) {
+		if prev != nil && sn.deltaStart.IsZero() {
 			after = now.Unix()
 		}
 		next[k] = ctPrev{up: e.UpB, dn: e.DnB, at: now, after: after}
@@ -1199,6 +1297,7 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 	}
 	names, apps := s.currentAppEvidence()
 	fpSt, now := fpForCurrentSession(s.hncDir), time.Now() // v6.x DPI v2
+	liveFlows := s.currentUsageFlows(now)
 	blocked := map[string]bool{}
 	devBlocks, blocksOK, blocksPending := s.blocksForAPI(mac, now) // v6.x: 含时长用完 / 类别封锁的派生项(带 source)
 	for _, l := range s.expandConnBlocks(connBlockFile{Items: devBlocks}) {
@@ -1276,13 +1375,14 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 		}
 		// DPI v2: 流形态(flow_shape.go): video_stream / live_stream / voice_call / video_call /
 		// gaming / download / upload / browsing / background / unknown
-		if tt, conf, ok := flowTrafficType(k); ok {
+		tt, conf, shapeOK := liveFlows.lookup(k, mac)
+		if shapeOK {
 			item["traffic_type"] = tt
 			item["traffic_conf"] = conf
 		}
 		// v5.28 B3: 流量形状猜类别(影子, flow_cls.go): 只给规则库/指纹没认出
 		// 应用的行加 cls_category / cls_conf, 不改归属与显示名。
-		if _, hasApp := item["app"]; !hasApp {
+		if _, hasApp := item["app"]; !hasApp && shapeOK {
 			if cat, conf, ok := flowClsPredict(k); ok {
 				item["cls_category"] = cat
 				item["cls_conf"] = round2(conf)

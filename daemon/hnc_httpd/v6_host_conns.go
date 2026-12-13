@@ -1884,6 +1884,7 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 	v6PfxOwners := scalpelBuildTetherV6PrefixOwners(macByIP, hsIP, ifSnap, procSnap)
 	names, apps := s.currentAppEvidence()
 	fpSt, now := fpForCurrentSession(s.hncDir), time.Now()
+	liveFlows := s.currentUsageFlows(now)
 
 	isGatewayAddr := func(ip string) bool {
 		return scalpelIsSelfLocalAddr(ip, hsIP, ifSnap, procSnap)
@@ -1985,7 +1986,7 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 			devName = clientIP
 		}
 		domain, domainSrc, appID, appName, appSrc, appConf, ja4, company, ownerJSON, isSDK := enrichTarget(k, ent.Proto, remoteIP, dport, clientMAC, clientIP)
-		tt, tconf, _ := flowTrafficType(k)
+		tt, tconf, _ := liveFlows.lookup(k, clientMAC)
 
 		out.HotspotList = append(out.HotspotList, scalpelClassifiedFlow{
 			Scope:       scalpelHostScopeHotspot,
@@ -2144,7 +2145,7 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 			if appName == "" {
 				appName = id.AppName
 			}
-			tt, tconf, _ := flowTrafficType(k)
+			tt, tconf, _ := liveFlows.lookup(k, selfDPIClient)
 
 			out.HostList = append(out.HostList, scalpelClassifiedFlow{
 				Scope:         scalpelHostScopeHost,
@@ -2263,7 +2264,7 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 		id := scalpelResolveHostUID(s.hncDir, -1)
 		risk := scalpelDetectCleartextRiskForTarget(ent.Proto, ent.Dst, ent.Dport, -1)
 		domain, domainSrc, appID, appName, appSrc, appConf, ja4, company, ownerJSON, isSDK := enrichTarget(k, ent.Proto, ent.Dst, ent.Dport, selfDPIClient, "")
-		tt, tconf, _ := flowTrafficType(k)
+		tt, tconf, _ := liveFlows.lookup(k, selfDPIClient)
 
 		out.HostList = append(out.HostList, scalpelClassifiedFlow{
 			Scope:         scalpelHostScopeHost,
