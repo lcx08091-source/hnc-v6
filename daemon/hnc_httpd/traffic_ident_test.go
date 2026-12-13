@@ -343,10 +343,15 @@ func TestIdentAPIShapes(t *testing.T) {
 		_ = os.MkdirAll(filepath.Join(dir, sub), 0o755)
 	}
 	t.Setenv("HNC_CONNTRACK_PATH", filepath.Join(dir, "no_conntrack"))
-	_ = os.WriteFile(filepath.Join(dir, "data", "devices.json"), []byte(`{"`+tiMAC+`":{"ip":"`+tiIP+`","last_seen":1},"aa:bb:cc:00:00:02":{"ip":"192.168.43.11"}}`), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "data", "devices.json"), []byte(`{"`+tiMAC+`":{"ip":"`+tiIP+`","online":true,"last_seen":`+strconv.FormatInt(time.Now().Unix(), 10)+`},"aa:bb:cc:00:00:02":{"ip":"192.168.43.11"}}`), 0o644)
 	identPub.mu.Lock()
 	identPub.v = map[string]vpnVerdict{tiMAC: {Level: "likely", Reason: "x", Share: 0.8, Bytes: 5 << 20, Dst: "8.8.9.9", WindowSec: 300}}
 	identPub.mu.Unlock()
+	// 直接注入已发布的判定时，同时给出它所属的有效采样，单独检验过期和换代。
+	at := time.Now()
+	sample := &usageObservation{dir: dir, session: dpiSession(dir), at: at}
+	oldUsage := publishedUsage.Swap(sample)
+	t.Cleanup(func() { publishedUsage.Store(oldUsage) })
 	s := newServer(dir)
 	_, payload := s.buildDevicesPayload()
 	devs := payload["devices"].([]map[string]interface{})
@@ -361,6 +366,9 @@ func TestIdentAPIShapes(t *testing.T) {
 		}
 		switch d["mac"] {
 		case tiMAC:
+			if d["online"] != true {
+				t.Fatalf("提供 VPN 观测的设备应在线: %v", d)
+			}
 			seen++
 			if v["level"] != "likely" || v["share"].(float64) != 0.8 || v["dst"] != "8.8.9.9" || v["window_sec"].(float64) != 300 {
 				t.Fatalf("vpn: %v", v)
@@ -375,6 +383,25 @@ func TestIdentAPIShapes(t *testing.T) {
 	if seen != 2 {
 		t.Fatalf("devices: %s", b)
 	}
+	for _, obs := range []*usageObservation{
+		{dir: dir, session: sample.session, at: at.Add(-time.Hour)},
+		{dir: dir, session: sample.session + "-old", at: at},
+		nil,
+	} {
+		publishedUsage.Store(obs)
+		code, p := s.buildDevicesPayload()
+		rows := p["devices"].([]map[string]interface{})
+		if code != 200 || len(rows) != 2 {
+			t.Fatalf("观测失效后仍应保留设备 %d %+v", code, rows)
+		}
+		for _, row := range rows {
+			v := row["vpn"].(vpnVerdict)
+			if v.Level != "none" || v.Bytes != 0 || v.Dst != "" {
+				t.Fatalf("失效 VPN 观测仍在展示 %v %+v", obs, v)
+			}
+		}
+	}
+	publishedUsage.Store(sample)
 
 	now := time.Now()
 	d := newDay(now.Format("20060102"))
