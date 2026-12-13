@@ -142,7 +142,21 @@ fi
 case "$1 $2" in
     'class add'|'class change')
         case "$*" in
-            *'quantum 60000') [ ! -f "$base.reject-quantum" ] || exit 2 ;;
+            *"classid 1:$cid "*' prio 3')
+                if [ -f "$base.reject-prio" ]; then
+                    case "$(cat "$base.reject-prio")" in
+                        replaced) echo 15 > "$HNC_SYS_NET/$dev/ifindex" ;;
+                        taken) echo 7Mbit > "$base.rate" ;;
+                        foreign) echo 22 > "$HNC_DIR/run/tc_class_owned_$dev.5.$cid" ;;
+                        denied) echo 'RTNETLINK answers: Operation not permitted' >&2; exit 2 ;;
+                        timeout) exit 124 ;;
+                    esac
+                    echo 'What is "prio"?' >&2
+                    exit 2
+                fi ;;
+        esac
+        case "$*" in
+            *'quantum 60000'*) [ ! -f "$base.reject-quantum" ] || exit 2 ;;
         esac
         case "$*" in
             *'classid 1:1 '*) rm -f "$base.no-main" ;;

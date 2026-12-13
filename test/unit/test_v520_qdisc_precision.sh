@@ -313,6 +313,57 @@ assert_contains "$out" "effective_mbps=10.000000 rate=10000kbit" && \
     assert_contains "$out" "scale=100 root_fallback=false" && test_pass
 mock_teardown
 
+test_start "HTB 校准：速率在 100/1000 Mbps 临界点取整后，实际 burst 与 Go 参数一致"
+tc_state_env
+echo "root_htb wlan2 5" > "$HNC_DIR/run/tc_qos_fallback"
+echo precise > "$HNC_DIR/run/tc_qos_mode"
+if tcm calc_class_args 117.647 down | grep -q 'effective_mbps=99.999950 rate=100000kbit ceil=100000kbit burst=200k cburst=200k quantum=60000' &&
+    tcm calc_class_args 1176.470 down | grep -q 'effective_mbps=999.999500 rate=1000000kbit ceil=1000000kbit burst=200k cburst=200k quantum=60000' &&
+    tcm set_limit wlan2 5 117.647 117.647 192.168.43.5 >/dev/null &&
+    grep -q 'class change dev wlan2 .*rate 100000kbit ceil 100000kbit burst 200k cburst 200k quantum 60000 prio 3$' "$MOCK_LOG" &&
+    grep -q 'class change dev ifb0 .*rate 117647kbit ceil 117647kbit burst 200k cburst 200k quantum 60000 prio 3$' "$MOCK_LOG"; then test_pass
+else test_fail "burst 或优先级与整数速率不符"; fi
+mock_teardown
+
+test_start "HTB 校准：按实际速率计算 quantum，未降级、上行、同类清零路径保留原语义"
+tc_state_env
+echo "root_htb wlan2 5" > "$HNC_DIR/run/tc_qos_fallback"
+echo precise > "$HNC_DIR/run/tc_qos_mode"
+if tcm set_limit wlan2 5 0.590 2.002 192.168.43.5 >/dev/null &&
+    grep -q 'class change dev wlan2 .*rate 502kbit ceil 502kbit burst 4k cburst 4k quantum 6275 prio 3$' "$MOCK_LOG" &&
+    grep -q 'class change dev ifb0 .*rate 2002kbit ceil 2002kbit burst 8k cburst 8k quantum 25025 prio 3$' "$MOCK_LOG" &&
+    rm "$HNC_DIR/run/tc_qos_fallback" &&
+    tcm calc_class_args 2.002 down | grep -q 'quantum=25025 scale=100 root_fallback=false' &&
+    tcm calc_class_args 0 down | grep -q 'rate=1000mbit ceil=1000mbit burst=200k cburst=200k quantum=60000' &&
+    tcm set_limit wlan2 5 0 0 192.168.43.5 >/dev/null &&
+    grep -q 'class change dev wlan2 .*rate 1000mbit ceil 1000mbit burst 200k cburst 200k quantum 60000 prio 3$' "$MOCK_LOG"; then test_pass
+else test_fail "quantum 使用了舍入前速率或默认清零值不正确"; fi
+mock_teardown
+
+for tc_rejection in fallback replaced foreign denied timeout taken; do
+    test_start "HTB 可选参数降级：$tc_rejection 只在仍持有本代队列时重试一次"
+    tc_state_env
+    echo "$tc_rejection" > "$HNC_DIR/tc-wlan2.reject-prio"
+    tc_expect=3Mbit
+    if [ "$tc_rejection" = taken ] || [ "$tc_rejection" = fallback ]; then
+        rm -f "$HNC_DIR"/tc-wlan2.rate "$HNC_DIR"/tc-wlan2.leaf "$HNC_DIR/run/tc_class_owned_wlan2.5.5"
+        tc_expect=7Mbit
+    fi
+    tc_result=0
+    tcm set_limit wlan2 5 10 0 192.168.43.5 > "$HNC_DIR/out" 2>&1 || tc_result=$?
+    tc_calls=$(grep -cE 'class (add|change) dev wlan2 .*classid 1:5 ' "$MOCK_LOG")
+    if [ "$tc_rejection" = fallback ]; then
+        if [ "$tc_result" = 0 ] && [ "$tc_calls" = 4 ] &&
+            grep -q 'class add dev wlan2 .*burst 200k cburst 200k quantum 60000 prio 3$' "$MOCK_LOG" &&
+            grep -q 'class add dev wlan2 .*burst 200k cburst 200k$' "$MOCK_LOG" &&
+            grep -q 'class change dev wlan2 .*rate 10000kbit ceil 10000kbit burst 25k cburst 25k$' "$MOCK_LOG"; then test_pass
+        else test_fail "旧 tc 首建、调速没有按最小参数回退"; fi
+    elif [ "$tc_result" != 0 ] && [ "$tc_calls" = 1 ] &&
+        [ "$(cat "$HNC_DIR/tc-wlan2.rate")" = "$tc_expect" ] && ! grep -q 'LIMIT_VERIFY=verified' "$HNC_DIR/out"; then test_pass
+    else test_fail "非语法错误或外来队列被重试、覆盖或错误确认"; fi
+    mock_teardown
+done
+
 test_start "校准比例: root-HTB 兜底 + 保存 75 → 下行 10M 实下 7.5M"
 mock_setup
 echo root_htb > "$HNC_TEST_DIR/run/tc_qos_fallback"

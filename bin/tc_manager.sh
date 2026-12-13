@@ -983,8 +983,8 @@ ensure_device_class() {
     if [ -z "$class_line" ]; then
         if [ "$dev" != "$IFB_IFACE" ]; then ensure_egress_htb_ready "$dev" ensure_device_class || return 1; fi
         [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
-        tc class add dev "$dev" parent 1:1 classid "1:$class_id" htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" \
-            burst 200k cburst 200k 2>/dev/null || return 1
+        tc_write_device_class add "$dev" "$idx" "$class_id" "$DEFAULT_RATE" 200k 60000 || return 1
+        [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
         tc_class_owner "$dev" "$class_id" add || return 1
     fi
     tc_device_class_owned "$dev" "$class_id" || {
@@ -1053,14 +1053,38 @@ ensure_device_class() {
 # v3.3.5：cburst 必须和 burst 一起改，不然 cburst 永远是初始建 class 时的值
 # v5.20: 可选第 5 参数 quantum。先带 quantum 下发; 个别魔改 tc 不认 quantum 时
 # 退回旧参数(不带 quantum), 绝不因为 quantum 让限速整体失败。ceil 恒 = rate(硬上限)。
+# 仅限设备类，低优先级默认类、根和应用子类使用各自的参数。
+tc_write_device_class() {
+    local op=$1 dev=$2 idx=$3 cid=$4 rate=$5 burst=$6 quantum=$7 err rc=0 line dump
+    set -- class "$op" dev "$dev" parent 1:1 classid "1:$cid" htb rate "$rate" ceil "$rate" burst "$burst" cburst "$burst"
+    if [ -n "$quantum" ]; then
+        err=$(tc "$@" quantum "$quantum" prio 3 2>&1) || rc=$?
+    else
+        err=$(tc "$@" prio 3 2>&1) || rc=$?
+    fi
+    [ "$rc" != 0 ] || return 0
+    # 旧版 Android tc 拒绝可选参数时，仅重试一次最小语法。
+    # 超时、权限、同名类冲突、未知执行错误均不能伪装成参数降级。
+    case "$rc" in 1|2) ;; *) return 1 ;; esac
+    case "$err" in
+        *"not permitted"*|*"Permission denied"*|*"File exists"*|*"timed out"*|*"No such"*) return 1 ;;
+        ""|*"quantum"*|*"prio"*|*"Invalid argument"*|*"not supported"*|*"What is "*|*"Usage:"*) ;;
+        *) return 1 ;;
+    esac
+    [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+    if [ "$op" = add ]; then
+        dump=$(tc_dump_dev qdisc "$dev") && tc_htb_header "$dump" && tc_root_records_safe "$dev" || return 1
+        line=$(tc_class_line "$dev" "$cid") && [ -z "$line" ] || return 1
+    else
+        tc_device_class_owned "$dev" "$cid" || return 1
+    fi
+    [ "$idx" = "$(tc_ifindex "$dev")" ] && tc "$@" 2>/dev/null
+}
+
 set_rate_only() {
     local dev=$1 class_id=$2 rate=$3 burst=$4 quantum=${5:-} idx line
     idx=$(tc_ifindex "$dev") || return 1
-    set -- class change dev "$dev" parent 1:1 classid "1:$class_id" htb rate "$rate" ceil "$rate" burst "$burst" cburst "$burst"
-    if [ -z "$quantum" ] || ! tc "$@" quantum "$quantum" 2>/dev/null; then
-        # Android 各版 tc 对 quantum 的支持不同。仅重试去掉可选参数，不重建类。
-        tc "$@" 2>/dev/null || return 1
-    fi
+    tc_write_device_class change "$dev" "$idx" "$class_id" "$rate" "$burst" "$quantum" || return 1
     line=$(tc_class_line "$dev" "$class_id") || return 1
     [ "$idx" = "$(tc_ifindex "$dev")" ] && tc_rate_matches "$line" "$rate"
 }
@@ -1091,7 +1115,7 @@ tc_reset_rate() {
     [ -n "$line" ] || return 0
     tc_device_class_owned "$dev" "$cid" || return 1
     tc_rate_matches "$line" "$DEFAULT_RATE" && return 0
-    set_rate_only "$dev" "$cid" "$DEFAULT_RATE" 200k
+    set_rate_only "$dev" "$cid" "$DEFAULT_RATE" 200k 60000
 }
 
 # v5.20: 限速参数计算(纯函数, 无 tc 调用), 供 set_limit 与 calc_class_args 自检共用。
@@ -1099,13 +1123,20 @@ tc_reset_rate() {
 # 校准比例(tc_qos_scale 100/85/75)语义: 只在 root-HTB 兜底激活时作用于下行;
 # precise 模式且用户未保存比例时默认 85; 上行(ifb0/police)永不缩放。
 class_args_for() {
-    local mbps=${1:-0} dir=${2:-down} eff scale=100 fb=false
+    local mbps=${1:-0} dir=${2:-down} eff scale=100 fb=false rate q
     [ "$TC_QOS_READY" = 1 ] || return 1
     qos_root_fallback_active "${3:-}" && fb=true
     if [ "$dir" = down ] && [ "$fb" = true ]; then scale=$TC_QOS_PERCENT; fi
     eff=$(awk -v v="$mbps" -v s="$scale" 'BEGIN{printf "%.6f", (s==100?v+0:(v+0)*s/100)}')
-    local q; q=$(quantum_for_rate "$eff")
-    echo "$eff $(mbps_to_rate "$eff") $(burst_for_rate "$eff") ${q:--} $scale $fb"
+    if [ "$eff" = 0.000000 ]; then
+        # 零目标走 tc_reset_rate，只有共享类需要恢复默认带宽。
+        echo "$eff $DEFAULT_RATE 200k 60000 100 $fb"
+        return 0
+    fi
+    # burst 和 quantum 均必须对应发给内核的速率，而非六位日志中的中间值。
+    rate=$(mbps_to_rate "$eff") || return 1
+    q=$(quantum_for_rate "$rate")
+    echo "$eff $rate $(burst_for_rate "$rate") ${q:--} $scale $fb"
 }
 
 # 仅修改 leaf netem 参数（不动 class rate）
