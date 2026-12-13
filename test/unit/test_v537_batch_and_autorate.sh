@@ -100,20 +100,11 @@ test_pass
 mock_teardown
 
 test_start "v5.37: tc_manager global_shaper_tune hot-updates 1:1 ceil without resetting 1:9999 leaf"
-v537_make_env
-{
-    printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
-    cat <<'EOF'
-echo "tc|$*" >> "$MOCK_LOG"
-case "$*" in
-    "qdisc show dev wlan2"|"qdisc show dev ifb0") echo "qdisc htb 1: root refcnt 2" ;;
-    "class show dev wlan2"|"class show dev ifb0") echo "class htb 1:1 root rate 100Mbit ceil 100Mbit" ;;
-esac
-exit 0
-EOF
-} > "$MOCK_BIN_DIR/tc"
-chmod +x "$MOCK_BIN_DIR/tc"
-sh "$HNC_DIR/bin/tc_manager.sh" global_shaper_tune wlan2 68mbit 18mbit
+. "$HNC_REPO_ROOT/test/fixtures/shaper_env.sh"
+shaper_test_env
+sh "$HNC_DIR/bin/tc_manager.sh" global_shaper_tune wlan2 68mbit 18mbit &&
+assert_eq "68mbit" "$(cat "$HNC_DIR/tc-wlan2.main")" "downlink readback" &&
+assert_eq "18mbit" "$(cat "$HNC_DIR/tc-ifb0.main")" "uplink readback" &&
 assert_contains "$(cat "$MOCK_LOG")" "class change dev wlan2 parent 1: classid 1:1 htb rate 68mbit ceil 68mbit" "downlink hot-tuned" &&
 assert_contains "$(cat "$MOCK_LOG")" "class change dev ifb0 parent 1: classid 1:1 htb rate 18mbit ceil 18mbit" "uplink hot-tuned" &&
 assert_eq "0" "$(grep -c 'parent 1:9999' "$MOCK_LOG")" "1:9999 AQM leaf untouched" &&

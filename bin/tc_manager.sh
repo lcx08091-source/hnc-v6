@@ -1635,63 +1635,140 @@ _ve_up_shaper_active() {
     return 1
 }
 
-set_global_shaper() {
-    local iface=$1 want=$2 down_rate=${3:-0} up_rate=${4:-0}
-    log "set_global_shaper: want=$want down=$down_rate up=$up_rate iface=$iface"
-    if [ "$want" = on ]; then
-        if ! tc_limit_supported_runtime; then
-            log_tc_unsupported_once "set_global_shaper" "tc_htb"
-            echo "GLOBAL_SHAPER=unsupported"
-            return 66
+# 只有已拥有且可读回的根类才能改速。0 表示撤销该方向限制，不创建新树。
+# 预检两个方向后再写，兼容脚本与原生路径使用相同的 64 kbit..10 Gbit 边界。
+gs_valid_rate() {
+    case "$1" in 0|0mbit|0kbit) return 0 ;; esac
+    awk -v r="$1" 'BEGIN {
+        if (r !~ /^[0-9]+(kbit|mbit)$/) exit 1
+        v=(r+0)*(r ~ /mbit$/ ? 1000 : 1)
+        exit !(v >= 64 && v <= 10000000)
+    }'
+}
+
+gs_rates() {
+    local line
+    line=$(tc_class_line "$1" 1) || return 1
+    printf '%s\n' "$line" | awk '
+        {for(i=4;i<NF;i++) {
+            if($i=="rate") r=$(i+1)
+            if($i=="ceil") c=$(i+1)
+        }}
+        END {
+            if(r !~ /^[0-9]+([.][0-9]+)?[kKmMgG]?[bB]it$/ || c !~ /^[0-9]+([.][0-9]+)?[kKmMgG]?[bB]it$/) exit 1
+            print r,c
+        }'
+}
+
+gs_match() {
+    local rates
+    rates=$(gs_rates "$1") || return 1
+    [ "$(rate_to_bps "${rates% *}")" = "$(rate_to_bps "$2")" ] &&
+        [ "$(rate_to_bps "${rates#* }")" = "$(rate_to_bps "$3")" ]
+}
+
+gs_write() {
+    local dev=$1 idx=$2 r=$3 c=$4 b
+    [ -n "$idx" ] && [ "$(tc_ifindex "$dev")" = "$idx" ] && tc_htb_owned "$dev" || return 1
+    if gs_match "$dev" "$r" "$c"; then return 0; fi
+    if [ "$r" = "$DEFAULT_RATE" ]; then b=200k; else b=$(burst_for_rate "$r") || return 1; fi
+    tc class change dev "$dev" parent 1: classid 1:1 htb rate "$r" ceil "$c" burst "$b" cburst "$b" || return 1
+    [ "$(tc_ifindex "$dev")" = "$idx" ] && gs_match "$dev" "$r" "$c"
+}
+
+# 无此接口或无 HNC 根时，关闭目标无需操作。已有归属凭据但内核不可读时拒绝假成功。
+gs_reset_needed() {
+    local dev=$1 dump
+    if ! tc_root_marker "$dev" >/dev/null; then
+        dump=$(tc_dump_dev qdisc "$dev") || return 2
+        if printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: (root|parent 0?:1)( |$)'; then
+            return 2
         fi
-        ensure_egress_htb_ready "$iface" "set_global_shaper" || return 1
-        # 下行(egress on AP iface): 1:1 ceil = WAN down; 单向设为 0(另一向 >0)时将已建树口 1:1 复位回 DEFAULT_RATE(1000mbit)
-        if _rate_is_nonzero "$down_rate"; then
-            local b; b=$(burst_for_rate "$down_rate")
-            tc_class_set "$iface" 1: 1:1 rate "$down_rate" ceil "$down_rate" burst "$b" cburst "$b" \
-                || { log_error "set_global_shaper: egress 1:1 set failed on $iface"; echo "GLOBAL_SHAPER=down_fail"; return 1; }
-            global_shaper_default_leaf "$iface" || log "set_global_shaper: no AQM leaf on $iface default class"
-        else
-            if tc qdisc show dev "$iface" 2>/dev/null | grep -q "htb 1:"; then
-                tc_class_set "$iface" 1: 1:1 rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k || true
-                if class_exists "$iface" 8010; then
-                    tc class change dev "$iface" parent 1:1 classid 1:9999 htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k prio 7 2>/dev/null || true
-                fi
-            fi
-        fi
-        # 上行(ifb0 egress): 1:1 ceil = WAN up; 单向设为 0(另一向 >0)时将已建树 ifb0 1:1 复位回 DEFAULT_RATE(1000mbit)
-        if _rate_is_nonzero "$up_rate"; then
-            if uplink_supported_runtime; then
-                ensure_ifb_root_v1 || true
-                [ -z "${HNC_TEST_MODE:-}" ] && ensure_ingress_mirred_v1 "$iface" || true
-                local bu; bu=$(burst_for_rate "$up_rate")
-                tc_class_set "$IFB_IFACE" 1: 1:1 rate "$up_rate" ceil "$up_rate" burst "$bu" cburst "$bu" \
-                    || log_error "set_global_shaper: ifb0 1:1 set failed (上行整形未生效)"
-                global_shaper_default_leaf "$IFB_IFACE" || true
-            else
-                log_uplink_unsupported_once "set_global_shaper"
-                log "set_global_shaper: uplink unsupported; skip ifb0 shaping"
-            fi
-        else
-            if tc qdisc show dev "$IFB_IFACE" 2>/dev/null | grep -q "htb 1:"; then
-                tc class change dev "$IFB_IFACE" parent 1: classid 1:1 htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null || true
-                if class_exists "$IFB_IFACE" 8010; then
-                    tc class change dev "$IFB_IFACE" parent 1:1 classid 1:9999 htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k prio 7 2>/dev/null || true
-                fi
-            fi
-        fi
-        echo "GLOBAL_SHAPER=on down=${down_rate} up=${up_rate}"
-        return 0
-    else
-        # off: 复位 1:1 回 DEFAULT_RATE(egress + ifb0),叶子留 AQM(本就是 fq_codel/sfq,无害)
-        tc_class_set "$iface" 1: 1:1 rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k || true
-        tc class change dev "$IFB_IFACE" parent 1: classid 1:1 htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null || true
-        if class_exists "$IFB_IFACE" 8010; then
-            tc class change dev "$IFB_IFACE" parent 1:1 classid 1:9999 htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k prio 7 2>/dev/null || true
-        fi
-        echo "GLOBAL_SHAPER=off"
-        return 0
+        return 1
     fi
+    tc_htb_owned "$dev" || return 2
+}
+
+set_global_shaper() {
+    local iface=$1 want=$2 down_rate=${3:-0} up_rate=${4:-0} kind=${5:-setup}
+    local prev_d= prev_u= di= ui= down=0 up=0 partial=0 rc=0 rollback=0
+    tc_valid_iface "$iface" && [ "$iface" != "$IFB_IFACE" ] || return 1
+    case "$want" in
+        on)
+            gs_valid_rate "$down_rate" && gs_valid_rate "$up_rate" || return 1
+            _rate_is_nonzero "$down_rate" && down=1
+            _rate_is_nonzero "$up_rate" && up=1
+            [ "$down" = 1 ] || [ "$up" = 1 ] || return 1
+            if ! tc_limit_supported_runtime; then
+                log_tc_unsupported_once "set_global_shaper" "tc_htb"
+                echo "GLOBAL_SHAPER=unsupported"
+                return 66
+            fi ;;
+        off) ;;
+        *) return 1 ;;
+    esac
+    # 仅在显式设置时允许由初始化入口补齐缺少的树。热更新与恢复绝不递归建树。
+    if [ "$up" = 1 ]; then
+        if [ "$kind" = setup ] && uplink_supported_runtime && ! tc_ifb_path_ready "$iface"; then
+            if ensure_ifb_root_v1 && tc_htb_owned "$IFB_IFACE"; then
+                ensure_ingress_mirred_v1 "$iface" || log "global shaper: ingress unavailable"
+            fi
+        fi
+        if ! tc_htb_owned "$IFB_IFACE" || ! tc_ifb_path_ready "$iface"; then
+            if [ "$down" = 0 ]; then echo "GLOBAL_SHAPER=unsupported"; return 66; fi
+            partial=1
+        fi
+    fi
+    if [ "$down" = 1 ]; then
+        if [ "$kind" = setup ]; then ensure_egress_htb_ready "$iface" "set_global_shaper" || return 1; fi
+        tc_htb_owned "$iface" || return 1
+    else
+        down_rate=$DEFAULT_RATE
+        gs_reset_needed "$iface" && down=1 || { [ "$?" = 1 ] || return 1; }
+    fi
+    if [ "$up" = 0 ]; then
+        up_rate=$DEFAULT_RATE
+        gs_reset_needed "$IFB_IFACE" && up=1 || { [ "$?" = 1 ] || return 1; }
+    elif [ "$partial" = 1 ]; then
+        up=0
+    fi
+    if [ "$down" = 1 ]; then
+        di=$(tc_ifindex "$iface") && prev_d=$(gs_rates "$iface") || return 1
+    fi
+    if [ "$up" = 1 ]; then
+        ui=$(tc_ifindex "$IFB_IFACE") && prev_u=$(gs_rates "$IFB_IFACE") || return 1
+    fi
+
+    if [ -n "$di" ]; then
+        gs_write "$iface" "$di" "$down_rate" "$down_rate" || rc=1
+    fi
+    if [ "$rc" = 0 ] && [ -n "$ui" ]; then
+        gs_write "$IFB_IFACE" "$ui" "$up_rate" "$up_rate" || rc=1
+    fi
+    if [ "$rc" = 0 ] && [ "$want" = on ] && [ "$partial" = 0 ] && _rate_is_nonzero "${4:-0}"; then
+        tc_ifb_path_ready "$iface" || rc=1
+    fi
+    if [ "$rc" != 0 ]; then
+        if [ -n "$ui" ]; then
+            gs_write "$IFB_IFACE" "$ui" "${prev_u% *}" "${prev_u#* }" || rollback=1
+        fi
+        if [ -n "$di" ]; then
+            gs_write "$iface" "$di" "${prev_d% *}" "${prev_d#* }" || rollback=1
+        fi
+        if [ "$rollback" != 0 ]; then echo "GLOBAL_SHAPER=rollback_failed"; else echo "GLOBAL_SHAPER=failed_restored"; fi
+        return 1
+    fi
+    if [ "$want" = off ]; then echo "GLOBAL_SHAPER=off"; return 0; fi
+    if [ "$kind" = setup ]; then
+        if _rate_is_nonzero "${3:-0}"; then
+            global_shaper_default_leaf "$iface" || log "global shaper: no AQM leaf on $iface default class"
+        fi
+        if [ "$partial" = 0 ] && _rate_is_nonzero "${4:-0}"; then
+            global_shaper_default_leaf "$IFB_IFACE" || log "global shaper: no AQM leaf on $IFB_IFACE default class"
+        fi
+    fi
+    if [ "$partial" = 1 ]; then echo "GLOBAL_SHAPER=down_only"; return 8; fi
+    echo "GLOBAL_SHAPER=on down=${3:-0} up=${4:-0}"
 }
 
 _ve_root_kbps() {
@@ -1855,32 +1932,7 @@ set_vector_express() {
 }
 
 set_global_shaper_tune() {
-    local iface=$1 down_rate=${2:-0} up_rate=${3:-0}
-    [ -n "$iface" ] || return 1
-    if _rate_is_nonzero "$down_rate"; then
-        if tc qdisc show dev "$iface" 2>/dev/null | grep -q "htb 1:"; then
-            local b; b=$(burst_for_rate "$down_rate")
-            tc class change dev "$iface" parent 1: classid 1:1 htb rate "$down_rate" ceil "$down_rate" burst "$b" cburst "$b" 2>/dev/null || true
-        fi
-    else
-        if tc qdisc show dev "$iface" 2>/dev/null | grep -q "htb 1:"; then
-            tc class change dev "$iface" parent 1: classid 1:1 htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null || true
-        fi
-    fi
-    if _rate_is_nonzero "$up_rate"; then
-        if tc qdisc show dev "$IFB_IFACE" 2>/dev/null | grep -q "htb 1:"; then
-            local bu; bu=$(burst_for_rate "$up_rate")
-            tc class change dev "$IFB_IFACE" parent 1: classid 1:1 htb rate "$up_rate" ceil "$up_rate" burst "$bu" cburst "$bu" 2>/dev/null || true
-        fi
-    else
-        if tc qdisc show dev "$IFB_IFACE" 2>/dev/null | grep -q "htb 1:"; then
-            tc class change dev "$IFB_IFACE" parent 1: classid 1:1 htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null || true
-            if class_exists "$IFB_IFACE" 8010; then
-                tc class change dev "$IFB_IFACE" parent 1:1 classid 1:9999 htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k prio 7 2>/dev/null || true
-            fi
-        fi
-    fi
-    return 0
+    set_global_shaper "$1" on "${2:-0}" "${3:-0}" tune
 }
 
 # rc36 (GS-1): 应用持久化的全局带宽整形(opt-in)。供 init_tc 末尾 + restore_rules 共用。
@@ -1941,10 +1993,12 @@ apply_global_shaper_if_enabled() {
     local _gs_down _gs_up
     _gs_down=$(sh "$HNC_DIR/bin/json_set.sh" top_get global_shaper_down 2>/dev/null); [ -n "$_gs_down" ] || _gs_down=0
     _gs_up=$(sh "$HNC_DIR/bin/json_set.sh" top_get global_shaper_up 2>/dev/null);     [ -n "$_gs_up" ]   || _gs_up=0
-    if set_global_shaper "$_gs_iface" on "$_gs_down" "$_gs_up" >/dev/null 2>&1; then
+    if set_global_shaper "$_gs_iface" on "$_gs_down" "$_gs_up" replay >/dev/null 2>&1; then
         log "global shaper (re)applied: down=$_gs_down up=$_gs_up iface=$_gs_iface"
     else
-        log "global shaper (re)apply failed: down=$_gs_down up=$_gs_up iface=$_gs_iface"
+        local _gs_rc=$?
+        log_error "global shaper (re)apply incomplete: down=$_gs_down up=$_gs_up iface=$_gs_iface rc=$_gs_rc"
+        return "$_gs_rc"
     fi
 }
 
@@ -2530,7 +2584,7 @@ init_tc() {
 
     # rc36 (GS-1): HTB 树刚建好,若持久化里全局整形是开的,把 1:1 ceil 重新压回 WAN 带宽。
     # 防 ROM 换根 qdisc 触发重建后整形静默失效。树已就绪,set_global_shaper 不会递归。
-    apply_global_shaper_if_enabled "$iface"
+    apply_global_shaper_if_enabled "$iface" || log "init: global shaper needs reconciliation"
 
     # 非测试模式下 L1873 已安装 clsact BPF, 跳过冗余第二次调用
     if [ -n "${HNC_TEST_MODE:-}" ]; then
@@ -3307,7 +3361,10 @@ restore_rules() {
 
     # rc32/rc36: 恢复全局带宽整形器 (opt-in, 默认关)。抽成 apply_global_shaper_if_enabled,
     # 与 init_tc 末尾共用同一逻辑(GS-1),避免两处各写一份导致行为漂移。
-    apply_global_shaper_if_enabled "$iface"
+    apply_global_shaper_if_enabled "$iface" || {
+        # 上传路径缺失时保留下行并交给 HTTPD 的能力恢复轮询，避免整树重建循环。
+        [ "$?" = 8 ] || restore_tc_fail=$((restore_tc_fail + 1))
+    }
 
     # T1 tier: ensure clsact BPF filter persists across restore
     _hnc_install_clsact_bpf "$iface"
@@ -3677,7 +3734,7 @@ case "$1" in
         tc_action_unlock
         exit $rc ;;
     global_shaper_tune)
-        tc_action_lock global_shaper_tune || exit 0
+        tc_action_lock global_shaper_tune || exit 12
         set_global_shaper_tune "$2" "$3" "$4"
         rc=$?
         tc_action_unlock
