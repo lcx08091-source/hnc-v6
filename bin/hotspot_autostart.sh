@@ -21,63 +21,88 @@ LOG=$HNC_DIR/logs/hotspot.log
 log() { echo "[$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')] [HOTSPOT] $1" >> "$LOG"; }
 
 # ─── 从 rules.json 读取用户级字段 ─────────────────────────────
-# 字符串字段（带引号的 JSON 字符串）
-# rc3.1.34 修 #48: 之前 `grep -o "...":"[^"]*"` 在字段含 `\"` (escape 引号)
-# 时被切断 → SSID 截断 / 密码截断, 用户登录失败莫名其妙. 实际 SSID 标准允许
-# `"` 字符 (32 字节内任意 UTF-8). 改用 awk 状态机, 识别 \" \\ \n \r \t \/
-# 等 JSON escape 序列, 完整还原 string value. 同步覆盖 get_rule_str 一处, 数值
-# / 布尔字段不受影响 (不会含转义字符).
+# 仅使用校验后的顶层字段，缺失与文件不可读、字段类型不对分开处理。
+hotspot_top() {
+    local value rc
+    [ ! -L "$HNC_DIR/data" ] && [ -f "$RULES" ] && [ ! -L "$RULES" ] || return 2
+    value=$(sh "$HNC_DIR/bin/hnc_json" get-top "$RULES" "$1" 2>/dev/null)
+    rc=$?
+    if [ "$rc" = 3 ] && [ -n "${2:-}" ]; then
+        value=$(sh "$HNC_DIR/bin/hnc_json" get-top "$RULES" "$2" 2>/dev/null)
+        rc=$?
+    fi
+    case "$rc" in
+        0) printf '%s\n' "$value" ;;
+        3) printf '%s\n' "${3:-}" ;;
+        *) return 2 ;;
+    esac
+}
+hotspot_delay() {
+    local v
+    v=$(hotspot_top hotspot_delay hotspot_delay_sec 60) || return 2
+    case "$v" in \"*\") v=${v#\"}; v=${v%\"} ;; esac
+    case "$v" in ''|*[!0-9]*) return 2 ;; esac
+    [ "$v" -le 3600 ] 2>/dev/null || return 2
+    printf '%s\n' "$v"
+}
 get_rule_str() {
-    awk -v key="$1" '
-    {
-        pat = "\"" key "\"[[:space:]]*:[[:space:]]*\""
-        if (match($0, pat)) {
-            i = RSTART + RLENGTH
-            out = ""
-            while (i <= length($0)) {
-                c = substr($0, i, 1)
-                if (c == "\\" && i + 1 <= length($0)) {
-                    nc = substr($0, i+1, 1)
-                    if      (nc == "\"") out = out "\""
-                    else if (nc == "\\") out = out "\\"
-                    else if (nc == "n")  out = out "\n"
-                    else if (nc == "r")  out = out "\r"
-                    else if (nc == "t")  out = out "\t"
-                    else if (nc == "/")  out = out "/"
-                    else                 out = out nc
-                    i += 2
-                } else if (c == "\"") {
-                    print out
-                    exit
-                } else {
-                    out = out c
-                    i++
-                }
-            }
+    local raw
+    raw=$(hotspot_top "$1" '' '""') || return 2
+    # Go 也会转义 < > & 及行分隔符。按字节还原 UTF-8，拒绝控制符和孤立代理项。
+    printf '%s\n' "$raw" | LC_ALL=C awk -v key="$1" '
+    function hex4(p,   i,d,num){
+        for(i=0;i<4;i++){
+            d=index("0123456789abcdef",tolower(substr($0,p+i,1)))-1
+            if(d<0) exit 2
+            num=num*16+d
         }
-    }' "$RULES" 2>/dev/null
-}
-# 数值字段
-get_rule_num() {
-    grep -oE "\"$1\"[[:space:]]*:[[:space:]]*-?[0-9][0-9.]*" "$RULES" 2>/dev/null \
-        | head -1 | sed 's/.*:[[:space:]]*//'
-}
-# 布尔字段
-get_rule_bool() {
-    grep -oE "\"$1\"[[:space:]]*:[[:space:]]*(true|false)" "$RULES" 2>/dev/null \
-        | head -1 | sed 's/.*:[[:space:]]*//'
+        return num
+    }
+    function cont(cp){ return sprintf("%c",128+cp%64) }
+    function unicode(cp){
+        if(cp<32 || (cp>=127 && cp<160) || (cp>=55296 && cp<57344)) exit 2
+        if(cp<128) return sprintf("%c",cp)
+        if(cp<2048) return sprintf("%c",192+int(cp/64)) cont(cp)
+        if(cp<65536) return sprintf("%c",224+int(cp/4096)) cont(int(cp/64)) cont(cp)
+        return sprintf("%c",240+int(cp/262144)) cont(int(cp/4096)) cont(int(cp/64)) cont(cp)
+    }
+    {
+        if(NR!=1 || $0 !~ /^".*"$/ || length>380) exit 2
+        for(i=2;i<length;i++){
+            c=substr($0,i,1)
+            if(c=="\\"){
+                c=substr($0,++i,1)
+                if(c=="u"){
+                    n=hex4(i+1); i+=4
+                    if(n>=55296 && n<56320){
+                        if(substr($0,i+1,2)!="\\u") exit 2
+                        lo=hex4(i+3); i+=6
+                        if(lo<56320 || lo>=57344) exit 2
+                        n=65536+(n-55296)*1024+lo-56320
+                    }
+                    c=unicode(n)
+                }else if(c!="\\" && c!="\"" && c!="/") exit 2
+            }
+            out=out c
+        }
+        if(out~/[[:cntrl:]]/ || out~/\302[\200-\237]/) exit 2
+        if(key=="hotspot_ssid" && length(out)>32) exit 2
+        if(key=="hotspot_pass" && length(out)>0 && (length(out)<8 || length(out)>63)) exit 2
+        print out
+    }'
 }
 
 get_setting() {
-    local val=$(settings get global "$1" 2>/dev/null)
-    [ "$val" = "null" ] || [ -z "$val" ] && echo "" || echo "$val"
+    local val
+    val=$(settings get global "$1" 2>/dev/null) || return 1
+    [ "$val" = "null" ] || printf '%s\n' "$val"
 }
 
 # rc25: ColorOS 不支持命令行开「带网络共享」的热点(cmd tethering 无 shell 实现、
 # svc wifi 无 hotspot 子命令);cmd wifi start-softap 只起「本地热点」(Android 明说
 # 不激活 internet tethering)。所以这里手动做 NAT:把本地热点接口的流量
 # MASQUERADE 到上联(默认路由)接口,让连上的设备能用手机流量上网。
-# 全程 best-effort:失败只是没网,不影响热点起来(日志会记;否则请从系统设置开)。
+# 只对本模块已确认的本地热点和可用出口尝试，不能核实共享时单独返回 8。
 detect_up_iface() {
     # rc26: Android 用策略路由(per-network 路由表),main 表常无 default route,
     # `ip route show default` 探不到。改用 `ip route get` 探实际互联网出口接口。
@@ -85,7 +110,7 @@ detect_up_iface() {
     # 会让出口探测失败 → NAT 不挂 → 客户端连上没网。依次试多个公共 IP,第一个
     # 探到 dev 即用(1.1.1.1 Cloudflare / 223.5.5.5 阿里 / 114.114.114.114)。
     for _t in 1.1.1.1 223.5.5.5 114.114.114.114; do
-        _r=$(ip route get "$_t" 2>/dev/null)
+        _r=$(ip route get "$_t" 2>/dev/null) || continue
         case "$_r" in
             *" dev "*) _r=${_r#*dev }; echo "${_r%% *}"; return ;;
         esac
@@ -107,40 +132,20 @@ detect_ap_iface() {
     return 1
 }
 setup_nat() {
-    up=$(detect_up_iface)
-    # rc27: 轮询等本地热点接口拿到 IP(最多 ~8s)。开机时系统忙,固定 sleep 2 可能
-    # 还没就绪 → 找不到接口 → NAT 没挂 → 客户端没网。真机实测 wlan2 约 5s 才有 IP。
-    ap=""; _t=0
-    while [ "$_t" -lt 8 ]; do
-        ap=$(detect_ap_iface "$up"); [ -n "$ap" ] && break
-        sleep 1; _t=$((_t + 1))
-    done
-    if [ -z "$ap" ] || [ -z "$up" ]; then
-        log "NAT: 找不到 ap=[$ap] / up=[$up](等了 ${_t}s),跳过 —— 客户端可能没网,请改从系统设置开热点"
-        return 0
-    fi
-    log "NAT: ap=$ap up=$up(${_t}s 就绪)"
-    log "NAT: ap=$ap up=$up,启用 ip_forward + MASQUERADE + FORWARD"
-    { echo 1 > /proc/sys/net/ipv4/ip_forward; } 2>/dev/null || sysctl -w net.ipv4.ip_forward=1 2>/dev/null || true
-    iptables -w 2 -t nat -C POSTROUTING -o "$up" -j MASQUERADE 2>/dev/null || iptables -w 2 -t nat -A POSTROUTING -o "$up" -j MASQUERADE 2>/dev/null || true
-    iptables -w 2 -C FORWARD -i "$ap" -o "$up" -j ACCEPT 2>/dev/null || iptables -w 2 -A FORWARD -i "$ap" -o "$up" -j ACCEPT 2>/dev/null || true
-    if ! iptables -w 2 -C FORWARD -i "$up" -o "$ap" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null \
-       && ! iptables -w 2 -C FORWARD -i "$up" -o "$ap" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; then
-        iptables -w 2 -A FORWARD -i "$up" -o "$ap" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null \
-            || iptables -w 2 -A FORWARD -i "$up" -o "$ap" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
-    fi
-    log "NAT: done (ap=$ap up=$up)"
+    local ap=$1 up
+    up=$(detect_up_iface) || return 1
+    [ -n "$up" ] && [ "$up" != "$ap" ] || { log "NAT: no distinct uplink"; return 1; }
+    HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hnc_hotspot_nat.sh" apply "$ap" "$up"
 }
 teardown_nat() {
-    up=$(detect_up_iface)
-    [ -n "$up" ] && iptables -w 2 -t nat -D POSTROUTING -o "$up" -j MASQUERADE 2>/dev/null || true
-    ap=$(detect_ap_iface "$up")
-    if [ -n "$ap" ] && [ -n "$up" ]; then
-        iptables -w 2 -D FORWARD -i "$ap" -o "$up" -j ACCEPT 2>/dev/null || true
-        iptables -w 2 -D FORWARD -i "$up" -o "$ap" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
-        iptables -w 2 -D FORWARD -i "$up" -o "$ap" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
-    fi
-    log "NAT: torn down"
+    [ -e "$HNC_DIR/run/hotspot_nat.owner" ] || [ -L "$HNC_DIR/run/hotspot_nat.owner" ] || return 0
+    HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hnc_hotspot_nat.sh" cleanup
+}
+request_stop() {
+    local result
+    result=$("$@" 2>&1) || return 1
+    printf '%s\n' "$result" | grep -qiE 'error|fail|invalid|denied|unknown|not[[:space:]]|false|usage|no shell' && return 1
+    return 0
 }
 
 CMD=${1:-start}
@@ -158,8 +163,7 @@ start|start-now)
 
     # ── 0. 读取用户配置（全部来自 rules.json）────────────────
     # v3.4.9: 删除充电限制 / 时间段限制(用户用不上,徒增配置复杂度)
-    DELAY=$(get_rule_num hotspot_delay)
-    DELAY=${DELAY:-60}
+    DELAY=$(hotspot_delay) || { log "invalid hotspot delay or unreadable settings"; exit 2; }
     # rc24: 手动「立即启动」(start-now) 跳过开机延迟 —— 开机后台路径用 start 保留延迟,
     # 但 WebUI 点立即启动若也睡 60s 会让 Go action 超时 + WebUI 卡死。
     [ "$CMD" = "start-now" ] && DELAY=0
@@ -172,171 +176,115 @@ start|start-now)
         sleep "$DELAY"
     fi
 
-    log "All checks passed, proceeding to start hotspot"
+    # 延迟期间可能暂停、撤销自启、跨过允许时段或切换配置版本。
+    [ ! -e "$HNC_DIR/data/hnc.paused" ] && [ ! -L "$HNC_DIR/data/hnc.paused" ] || { log "skip: HNC paused"; exit 1; }
+    if [ "$CMD" = start ] && [ -z "${2:-}" ]; then
+        enabled=$(hotspot_top hotspot_auto hotspot_autostart false) || { log "hotspot config unavailable"; exit 2; }
+        case "$enabled" in true|'"true"') ;; false|'"false"') log "skip: autostart disabled"; exit 0 ;; *) exit 2 ;; esac
+        if [ -f "$HNC_DIR/bin/hotspot_schedule.sh" ] && ! HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hotspot_schedule.sh" --check; then
+            log "skip: schedule changed during boot delay"
+            exit 0
+        fi
+    fi
 
-    # ── 1. 注入 SELinux 策略 ────────────────────────────────
-    log "Injecting SELinux policies..."
-    KSU_BIN=""
-    for _kb in /data/adb/ksud /data/adb/ksu/bin/ksud; do
-        [ -x "$_kb" ] && { KSU_BIN="$_kb"; break; }
-    done
-    unset _kb
-    MAGISK_POLICY=$(command -v magiskpolicy 2>/dev/null)
-
-    inject_rule() {
-        [ -n "$KSU_BIN" ] && [ -x "$KSU_BIN" ] && "$KSU_BIN" sepolicy patch "$1" 2>/dev/null && return 0
-        [ -n "$MAGISK_POLICY" ] && "$MAGISK_POLICY" --live "$1" 2>/dev/null && return 0
-        return 1
+    # 保留系统 SELinux 边界。只使用当前 ROM 提供并授权的接口。
+    [ -f "$HNC_DIR/bin/hnc_compat.sh" ] && [ ! -L "$HNC_DIR/bin/hnc_compat.sh" ] || {
+        log "hotspot method probe unavailable, use system settings"
+        exit 1
     }
+    HNC_COMPAT_LIB=1 . "$HNC_DIR/bin/hnc_compat.sh"
 
-    for RULE in \
-        "allow shell network_stack:binder { call transfer }" \
-        "allow shell tethering_service:binder { call transfer }" \
-        "allow shell wifi_service:binder { call transfer }" \
-        "allow shell network_stack:service_manager find" \
-        "allow shell tethering_service:service_manager find" \
-        "allow su network_stack:binder { call transfer }" \
-        "allow su tethering_service:binder { call transfer }" \
-        "allow su wifi_service:binder { call transfer }" \
-        "allow su network_stack:service_manager find" \
-        "allow su tethering_service:service_manager find" \
-        "allow system_app tethering_service:binder { call transfer }" \
-        "allow platform_app tethering_service:binder { call transfer }"; do
-        inject_rule "$RULE"
-    done
-    sleep 1
-
-    # ── 2. 等待 WifiService 就绪 ────────────────────────────
-    # rc25: 不再 svc wifi enable —— softap 不需要开 STA WiFi(真机实测 WiFi 关着也能起),
-    # 之前 enable 会无谓打开用户的 WiFi。仅等 WifiService 可响应即可。
-    log "Waiting for WifiService..."
+    # softap 不要求开启 STA。等待 WifiService 就绪，兼容仅有 svc 的旧设备。
     i=0
-    while [ $i -lt 15 ]; do
+    while command -v cmd >/dev/null 2>&1 && [ "$i" -lt 15 ]; do
         [ -n "$(cmd wifi status 2>/dev/null)" ] && break
         sleep 1; i=$((i+1))
     done
-    log "WifiService check done (${i} retries)"
 
-    # ── 3. 读取 SSID / 密码（v3.3.0：改从 rules.json）─────
-    AP_SSID="${2:-$(get_rule_str hotspot_ssid)}"
-    AP_PASS="${3:-$(get_rule_str hotspot_pass)}"
+    # 所有配置写者原子替换 rules.json。凭据必须来自同一代文件。
+    snapshot=$(stat -c '%d:%i:%s:%Y' "$RULES" 2>/dev/null) || exit 2
+    AP_SSID=${2:-}
+    AP_PASS=${3:-}
+    if [ -z "$AP_SSID" ]; then AP_SSID=$(get_rule_str hotspot_ssid) || { log "invalid hotspot SSID"; exit 2; }; fi
+    if [ -z "$AP_PASS" ]; then AP_PASS=$(get_rule_str hotspot_pass) || { log "invalid hotspot password"; exit 2; }; fi
+    [ "$snapshot" = "$(stat -c '%d:%i:%s:%Y' "$RULES" 2>/dev/null)" ] || { log "hotspot settings changed, retry"; exit 75; }
     [ -z "$AP_SSID" ] && AP_SSID="$(get_setting wifi_ap_ssid)"
     [ -z "$AP_PASS" ] && AP_PASS="$(get_setting wifi_ap_password)"
     [ -z "$AP_SSID" ] && AP_SSID="MyHotspot"
-    if [ -z "$AP_PASS" ]; then
-        log "WARN: hotspot_pass is empty (neither rules.json nor system settings set); refusing hardcoded weak password or open downgrade for start-softap"
-    fi
-    log "SSID=$AP_SSID"
 
-    # ── 4. 启动热点（先探测再按可用方法链尝试）────────────────
-    # v5.20: 方法链由 bin/hnc_compat.sh hnc_softap_probe 决定(cmd wifi help / cmd -l /
-    # svc wifi 帮助文本), 顺序: softap_band(start-softap -b any, Android 12+/ColorOS 主力)
-    # → softap(不带 -b, Android 11 / 不认 -b 的 ROM)→ tethering_cmd(个别 ROM 的
-    # cmd tethering, 系统 NAT)→ svc_hotspot(个别定制 ROM)。加密类型只试帮助里列出的。
-    # 结果写 run/softap_method.json(自检/WebUI 读)。库缺失时退回旧的固定顺序。
-    # 记 START_METHOD:softap_local(系统不共享,需自建 NAT)/ system(原生共享,自带 NAT)。
-    STARTED=0; START_METHOD=""; USED=""
-    if [ -f "$HNC_DIR/bin/hnc_compat.sh" ]; then
-        HNC_COMPAT_LIB=1 . "$HNC_DIR/bin/hnc_compat.sh"
-        hnc_softap_probe
-        CHAIN="$HNC_SOFTAP_CHAIN"
-        # SEC: 配置了非空密码时绝不降级到 open; 未配置密码时跳过 start-softap(只允许系统原生热点方法)
-        if [ -n "$AP_PASS" ]; then
-            _filtered_secs=""
-            for _s in $HNC_SOFTAP_SECS; do
-                [ "$_s" = "open" ] && continue
-                _filtered_secs="$_filtered_secs $_s"
-            done
-            HNC_SOFTAP_SECS="${_filtered_secs# }"
-            unset _filtered_secs _s
-        fi
-        log "softap probe: chain=[$CHAIN] sec=[$HNC_SOFTAP_SECS] lohs=$_HC_P_LOHS sdk=$(getprop ro.build.version.sdk 2>/dev/null)"
-        [ -n "$CHAIN" ] || log "softap probe: 本机没有任何可用的命令行开热点方法(Android 10 及以下无 start-softap), 请从系统设置开热点"
-        for M in $CHAIN; do
-            case "$M" in
-                softap*) [ -n "$AP_PASS" ] || { log "skip $M: hotspot_pass not configured"; continue; } ;;
-            esac
-            RESULT=$(hnc_softap_try "$M" "$AP_SSID" "$AP_PASS")
-            if [ $? -eq 0 ]; then
-                STARTED=1; USED="$M"
-                case "$M" in softap*) START_METHOD=softap_local ;; *) START_METHOD=system ;; esac
-                log "started via $M${HNC_SOFTAP_SEC_USED:+ (sec=$HNC_SOFTAP_SEC_USED)}"
-                break
-            fi
-            log "method $M failed: $(printf '%s' "$RESULT" | tr '\n' ' ' | cut -c1-160)"
-        done
-        # WifiService 刚就绪首次可能失败: 等 5s 对第一种 softap 方法再试一次
-        if [ "$STARTED" = "0" ] && [ -n "$AP_PASS" ]; then
-            case " $CHAIN " in
-                *" softap_band "*|*" softap "*)
-                    sleep 5
-                    M=${CHAIN%% *}
-                    RESULT=$(hnc_softap_try "$M" "$AP_SSID" "$AP_PASS") && {
-                        STARTED=1; USED="$M"; START_METHOD=softap_local; log "started via $M (retry)"; }
-                    ;;
-            esac
-        fi
-        if [ "$STARTED" = "1" ]; then
-            hnc_softap_record "$USED" 1 "sec=$HNC_SOFTAP_SEC_USED"
-        else
-            hnc_softap_record "${USED:-${CHAIN%% *}}" 0 "$RESULT"
-        fi
-    else
-        # 旧固定顺序(hnc_compat.sh 缺失时): 非空密码绝不降级到 open, 无密码拒绝 start-softap
-        if [ -n "$AP_PASS" ]; then
-            for SEC in wpa2 wpa3 wpa3_transition; do
-                RESULT=$(cmd wifi start-softap "$AP_SSID" "$SEC" "$AP_PASS" -b any 2>&1)
-                echo "$RESULT" | grep -qiE "started|success" && { STARTED=1; START_METHOD=softap_local; log "started via start-softap (sec=$SEC -b any)"; break; }
-            done
-            if [ "$STARTED" = "0" ]; then
-                for SEC in wpa2 wpa3; do
-                    RESULT=$(cmd wifi start-softap "$AP_SSID" "$SEC" "$AP_PASS" 2>&1)
-                    echo "$RESULT" | grep -qiE "started|success" && { STARTED=1; START_METHOD=softap_local; log "started via start-softap (sec=$SEC no-b)"; break; }
-                done
-            fi
-        fi
-        if [ "$STARTED" = "0" ]; then
-            cmd tethering tether wifi 2>/dev/null && { STARTED=1; START_METHOD=system; log "started via cmd tethering (system NAT)"; }
-        fi
-        if [ "$STARTED" = "0" ]; then
-            svc wifi hotspot enable 2>/dev/null && { STARTED=1; START_METHOD=system; log "started via svc (system NAT)"; }
-        fi
+    # 只按帮助列出的安全类型尝试。未知回执必须先读回，不能继续重发。
+    hnc_softap_probe
+    CHAIN="$HNC_SOFTAP_CHAIN"
+    USED=""; START_METHOD=""
+    try_hotspot_method() {
+        local method=$1 rc
+        case "$method" in softap*) [ -n "$AP_PASS" ] || return 1 ;; esac
+        hnc_softap_try "$method" "$AP_SSID" "$AP_PASS" >/dev/null 2>&1
+        rc=$?
+        case "$rc" in 0|75) ;; *) log "method $method failed"; return 1 ;; esac
+        USED=$method
+        case "$method" in softap*) START_METHOD=softap_local ;; *) START_METHOD=system ;; esac
+        return 0
+    }
+    for M in $CHAIN; do
+        try_hotspot_method "$M" && break
+    done
+    # WifiService 冷启动只允许一次有界的追加尝试。
+    if [ -z "$USED" ] && [ -n "$AP_PASS" ]; then
+        first=${CHAIN%% *}
+        case "$first" in softap*) sleep 5; try_hotspot_method "$first" ;; esac
     fi
-    # 热点状态变了: 让接口探测器下次重新探测
+    unset AP_PASS
+    if [ -z "$USED" ]; then
+        hnc_softap_record "${CHAIN%% *}" 0 "no accepted command"
+        log "hotspot start failed or unavailable, use system settings"
+        exit 1
+    fi
+
     [ -f "$HNC_DIR/bin/hnc_iface.sh" ] && HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hnc_iface.sh" invalidate 2>/dev/null
-
-    if [ "$STARTED" = "1" ]; then
-        rm -f "$HNC_DIR/run/uplink_unsupported" "$HNC_DIR/run/uplink_fail_count" "$HNC_DIR/run/uplink_unsupported_logged" 2>/dev/null || true
-        # 本地热点(softap_local)系统不共享流量 → 自建 NAT;系统原生共享已自带 NAT → 跳过,避免冲突。
-        if [ "$START_METHOD" = "softap_local" ]; then
-            setup_nat
-        else
-            log "NAT: 系统原生共享($START_METHOD)自带 NAT,跳过自建"
-        fi
-        log "=== Hotspot autostart SUCCESS (method=$START_METHOD) ==="
+    ap=""; i=0
+    while [ "$i" -lt 8 ]; do
+        ap=$(detect_ap_iface "") && [ -n "$ap" ] && break
+        ap=""; i=$((i+1)); sleep 1
+    done
+    if [ -z "$ap" ]; then
+        hnc_softap_record "$USED" 0 "AP interface unverified"
+        log "hotspot start requested via $USED, interface unverified"
+        exit 75
+    fi
+    hnc_softap_record "$USED" 1 "ap=$ap sec=$HNC_SOFTAP_SEC_USED"
+    log "started via $USED (ap=$ap)"
+    rm -f "$HNC_DIR/run/uplink_unsupported" "$HNC_DIR/run/uplink_fail_count" "$HNC_DIR/run/uplink_unsupported_logged" 2>/dev/null || true
+    if [ "$START_METHOD" = softap_local ]; then
+        setup_nat "$ap" || { log "local AP available, sharing unverified; use system tethering"; exit 8; }
     else
-        log "=== Hotspot autostart FAILED (所有方法都失败) ==="; exit 1
+        teardown_nat || { log "old manual sharing cleanup incomplete"; exit 8; }
+        log "system tethering requested; forwarding owned by Android"
     fi
     ;;
 
 stop)
-    log "Stopping hotspot..."
-    teardown_nat   # rc25: 先撤我们加的 NAT 规则
-    cmd wifi stop-softap 2>/dev/null \
-        || cmd tethering untether wifi 2>/dev/null \
-        || svc wifi hotspot disable 2>/dev/null
-    log "Stop command sent"
+    rc=0
+    teardown_nat || { log "NAT cleanup incomplete"; rc=1; }
+    if request_stop cmd wifi stop-softap || request_stop cmd tethering untether wifi || request_stop svc wifi hotspot disable; then
+        log "Stop command sent; waiting for system state"
+    else
+        log "Stop command failed, use system settings"
+        rc=1
+    fi
     [ -f "$HNC_DIR/bin/hnc_iface.sh" ] && HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hnc_iface.sh" invalidate 2>/dev/null
+    exit "$rc"
     ;;
 
 status)
-    ison=0
     if [ -f "$HNC_DIR/bin/hnc_iface.sh" ]; then
         candidate=$(HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hnc_iface.sh" get 2>/dev/null)
-        case $? in 0) [ -z "$candidate" ] || ison=1 ;; 1) ;; *) exit 75 ;; esac
-    elif detect_ap_iface "" >/dev/null; then ison=1; fi
-    [ "$ison" = "0" ] && cmd wifi status 2>/dev/null | grep -qiE "ap started|hotspot" && ison=1
-    echo $ison
+        case $? in 0) [ -n "$candidate" ] || exit 75; echo 1 ;; 1) echo 0 ;; *) exit 75 ;; esac
+    elif detect_ap_iface "" >/dev/null; then
+        echo 1
+    else
+        exit 75
+    fi
     ;;
 
 *)

@@ -938,15 +938,34 @@ log "All services started. WebUI: open KernelSU manager -> modules -> HNC"
 # ─── 热点自动启动 ────────────────────────────────────────────
 HOTSPOT_AUTO=
 if [ ! -L "$RULES_JSON" ] && [ -f "$RULES_JSON" ]; then
-    HOTSPOT_AUTO=$(sh "$HNC_DIR/bin/hnc_json" get-top "$RULES_JSON" hotspot_auto 2>/dev/null \
-        || grep -o '"hotspot_auto"[[:space:]]*:[[:space:]]*[a-z]*' "$RULES_JSON" 2>/dev/null | awk -F: '{print $2}' | tr -d ' ')
+    HOTSPOT_AUTO=$(sh "$HNC_DIR/bin/hnc_json" get-top "$RULES_JSON" hotspot_auto 2>/dev/null)
+    _hs_read=$?
+    if [ "$_hs_read" = 3 ]; then
+        HOTSPOT_AUTO=$(sh "$HNC_DIR/bin/hnc_json" get-top "$RULES_JSON" hotspot_autostart 2>/dev/null)
+        _hs_read=$?
+    fi
+    if [ "$_hs_read" != 0 ]; then
+        [ "$_hs_read" = 3 ] || log "hotspot settings unavailable, skipping autostart"
+        HOTSPOT_AUTO=
+    fi
+    [ "$HOTSPOT_AUTO" != '"true"' ] || HOTSPOT_AUTO=true
 fi
 
 # 用户仅要求恢复 HNC 时，保持系统热点原有开关状态。
 if [ "$HOTSPOT_AUTO" = "true" ] && [ "$_HNC_MANUAL_RESUME" != 1 ]; then
     log "hotspot_auto=true, launching hotspot_autostart.sh in background..."
-    (sleep 5 && check_pause && sh "$HNC_DIR/bin/hotspot_autostart.sh" start) \
-        >> "$HNC_DIR/logs/hotspot.log" 2>&1 &
+    (
+        sleep 5 || exit 1
+        check_pause
+        sh "$HNC_DIR/bin/hotspot_autostart.sh" start
+        _hs_rc=$?
+        case "$_hs_rc" in
+            0) ;;
+            8) log "hotspot: sharing unverified, see hotspot.log or use system tethering" ;;
+            *) log "hotspot worker failed (rc=$_hs_rc), see hotspot.log" ;;
+        esac
+        exit "$_hs_rc"
+    ) >> "$HNC_DIR/logs/hotspot.log" 2>&1 &
     echo $! > "$RUN/hotspot.pid"
     log "Hotspot autostart scheduled (PID: $(cat "$RUN/hotspot.pid" 2>/dev/null))"
 else

@@ -224,9 +224,22 @@ M
 exit 0
 M
 } > "$CX/mock/iptables"
-chmod +x "$CX/mock/ip" "$CX/mock/iptables"
-HNC_DIR="$HNC_TEST_DIR" HNC_SKIP_PATH_HARDENING=1 PATH="$CX/mock:$PATH" sh "$HNC_REPO_ROOT/bin/hotspot_autostart.sh" start-now >/dev/null 2>&1
-assert_eq '"softap_band"' "$(jf softap_method.json last_method)" && assert_eq true "$(jf softap_method.json last_ok)" \
+# Mock only device operations. A real AP marker is required before recording success.
+printf '#!%s\nexit 0\n' "${HNC_TEST_SH:-/system/bin/sh}" > "$CX/mock/sleep"
+chmod +x "$CX/mock/ip" "$CX/mock/iptables" "$CX/mock/sleep"
+cat > "$HNC_TEST_DIR/bin/hnc_iface.sh" <<'M'
+case "$1" in detect) [ -f "$CX/ap.active" ] && echo ap0 || exit 1 ;; esac
+M
+hs_launch() {
+    HNC_DIR="$HNC_TEST_DIR" HNC_SKIP_PATH_HARDENING=1 PATH="$CX/mock:$PATH" sh "$HNC_REPO_ROOT/bin/hotspot_autostart.sh" start-now >/dev/null 2>&1
+}
+hs_launch; rc1=$?
+prior=$(jf softap_method.json last_ok)
+touch "$CX/ap.active"
+hs_launch; rc2=$?
+assert_eq "75 false" "$rc1 $prior" "unobserved AP cannot be successful" &&
+  assert_eq 8 "$rc2" "AP only, no uplink" &&
+  assert_eq '"softap_band"' "$(jf softap_method.json last_method)" && assert_eq true "$(jf softap_method.json last_ok)" \
   && assert_contains "$(cat "$HNC_TEST_DIR/logs/hotspot.log")" "started via softap_band" && test_pass
 
 # ─── MTK HWNAT ────────────────────────────────────────────────────────────
@@ -268,3 +281,19 @@ grun2; v1=$(cat "$CX/root/sys/kernel/debug/hnat/hook_toggle"); st=$(jf offload_g
 echo '{"clsact_bpf_mode":"auto","devices":{}}' > "$HNC_TEST_DIR/data/rules.json"
 grun2; v2=$(cat "$CX/root/sys/kernel/debug/hnat/hook_toggle")
 assert_eq 0 "$v1" && assert_eq '"disabled"' "$st" && assert_eq 1 "$v2" "auto mode must restore HWNAT" && test_pass
+
+test_start "softap: nonzero exit, negative status and empty reply cannot be called successful"
+cx_init
+{
+    printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
+    cat <<'M'
+case "$3" in
+  err) echo "Soft AP started successfully"; exit 1 ;;
+  denied) echo "Soft AP not started" ;;
+  bad) echo "Permission denied. Success: false" ;;
+  empty) : ;;
+esac
+M
+} > "$CX/mock/cmd"
+r=$(clib 'HNC_SOFTAP_SECS=wpa2; for item in err denied bad empty; do if hnc_softap_try softap "$item" testpass >/dev/null; then echo "unexpectedly accepted $item"; fi; done')
+assert_eq "" "$r" && test_pass
