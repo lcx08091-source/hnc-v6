@@ -4,120 +4,110 @@
 // 这里不覆盖外层鉴权中间件、Android 权限或设备通知投递。
 'use strict';
 const assert = require('node:assert/strict');
-const { execFileSync, spawn } = require('node:child_process');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const readline = require('node:readline');
-const { chromium } = require('playwright');
-const root = path.resolve(__dirname, '../..');
-const serverDir = path.resolve(process.argv[2] || root, 'daemon/hnc_httpd');
+const runContract = require('./ui_contract.cjs');
+
 const source = String.raw`package main
 
 import (
-  "bufio"
-  "encoding/json"
-  "net/http"
-  "net/http/httptest"
-  "os"
-  "path/filepath"
-  "strings"
-  "testing"
+	"bufio"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
 
-  "hnc.io/dpid/alert"
+	"hnc.io/dpid/alert"
 )
 
 func TestWebUIAlertContract(t *testing.T) {
-  dir := t.TempDir()
-  for _, sub := range []string{"etc","data","logs","run"} {
-    if err := os.Mkdir(filepath.Join(dir,sub),0700); err != nil { t.Fatal(err) }
-  }
-  initServer := func() *http.ServeMux {
-    s := newServer(dir)
-    mux := http.NewServeMux()
-    mux.HandleFunc("/api/action",s.handleAction)
-    mux.HandleFunc("/api/alert_config",s.apiAlertConfig)
-    return mux
-  }
-  mux := initServer()
-  file := alertConfigPath(dir)
-  var backup []byte
-  input := bufio.NewScanner(os.Stdin)
-  output := json.NewEncoder(os.Stdout)
-  for input.Scan() {
-    var in struct{ Op, Method, Path, Body, CSRF, ContentType string }
-    if err := json.Unmarshal(input.Bytes(), &in); err != nil { t.Fatal(err) }
-    out := map[string]any{"contract":true}
-    switch in.Op {
-    case "restart":
-      mux = initServer()
-    case "legacy":
-      data := "{\"enabled\":true,\"monthly_quota\":{\"enabled\":true,\"limit_bytes\":5368709,\"warn_at_pct\":80},\"anomaly_traffic\":{\"enabled\":true,\"ratio_threshold\":3,\"min_bytes\":1234567},\"unknown_device\":{\"enabled\":true,\"quiet_hour_start\":23,\"quiet_hour_end\":7,\"min_interval_sec\":75},\"future\":{\"id\":9007199254740993}}"
-      if err := os.WriteFile(file,[]byte(data),0600); err != nil { t.Fatal(err) }
-    case "corrupt":
-      var err error
-      backup, err = os.ReadFile(file)
-      if err != nil { t.Fatal(err) }
-      if err = os.WriteFile(file, []byte("{"),0600); err != nil { t.Fatal(err) }
-    case "restore":
-      if len(backup)==0 { t.Fatal("missing backup") }
-      if err := os.WriteFile(file,backup,0600); err != nil { t.Fatal(err) }
-    case "read":
-    case "request":
-      if in.Path=="/api/action" && in.Method==http.MethodPost {
-        var a actionReq
-        if json.Unmarshal([]byte(in.Body), &a)!=nil || a.Action!="alert_config_set" { t.Fatal("unexpected action") }
-      } else if in.Path!="/api/alert_config" || in.Method!=http.MethodGet { t.Fatal("unexpected path") }
-      req := httptest.NewRequest(in.Method,in.Path,strings.NewReader(in.Body))
-      req.RemoteAddr="127.0.0.1:4100"
-      req.Header.Set("X-HNC-CSRF",in.CSRF)
-      req.Header.Set("Content-Type",in.ContentType)
-      w := httptest.NewRecorder()
-      mux.ServeHTTP(w,req)
-      out["status"], out["body"] = w.Code, w.Body.String()
-    default:
-      t.Fatal("unexpected operation")
-    }
-    if b,err:=os.ReadFile(file); err==nil {
-      out["raw"]=string(b)
-      stat,err:=os.Stat(file)
-      if err!=nil {t.Fatal(err)}
-      out["mode"]=int(stat.Mode().Perm())
-    }
-    out["detector"] = alert.LoadConfig(file)
-    if err:=output.Encode(out); err!=nil {t.Fatal(err)}
-  }
-  if err:=input.Err(); err!=nil {t.Fatal(err)}
+	dir := t.TempDir()
+	for _, sub := range []string{"etc", "data", "logs", "run"} {
+		if err := os.Mkdir(filepath.Join(dir, sub), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	initServer := func() *http.ServeMux {
+		s := newServer(dir)
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/action", s.handleAction)
+		mux.HandleFunc("/api/alert_config", s.apiAlertConfig)
+		return mux
+	}
+	mux := initServer()
+	file := alertConfigPath(dir)
+	var backup []byte
+	input := bufio.NewScanner(os.Stdin)
+	output := json.NewEncoder(os.Stdout)
+	for input.Scan() {
+		var in struct{ Op, Method, Path, Body, CSRF, ContentType string }
+		if err := json.Unmarshal(input.Bytes(), &in); err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]any{"contract": true}
+		switch in.Op {
+		case "restart":
+			mux = initServer()
+		case "legacy":
+			data := "{\"enabled\":true,\"monthly_quota\":{\"enabled\":true,\"limit_bytes\":5368709,\"warn_at_pct\":80},\"anomaly_traffic\":{\"enabled\":true,\"ratio_threshold\":3,\"min_bytes\":1234567},\"unknown_device\":{\"enabled\":true,\"quiet_hour_start\":23,\"quiet_hour_end\":7,\"min_interval_sec\":75},\"future\":{\"id\":9007199254740993}}"
+			if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+		case "corrupt":
+			var err error
+			backup, err = os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(file, []byte("{"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		case "restore":
+			if len(backup) == 0 {
+				t.Fatal("missing backup")
+			}
+			if err := os.WriteFile(file, backup, 0600); err != nil {
+				t.Fatal(err)
+			}
+		case "read":
+		case "request":
+			if in.Path == "/api/action" && in.Method == http.MethodPost {
+				var a actionReq
+				if json.Unmarshal([]byte(in.Body), &a) != nil || a.Action != "alert_config_set" {
+					t.Fatal("unexpected action")
+				}
+			} else if in.Path != "/api/alert_config" || in.Method != http.MethodGet {
+				t.Fatal("unexpected path")
+			}
+			req := httptest.NewRequest(in.Method, in.Path, strings.NewReader(in.Body))
+			req.RemoteAddr = "127.0.0.1:4100"
+			req.Header.Set("X-HNC-CSRF", in.CSRF)
+			req.Header.Set("Content-Type", in.ContentType)
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, req)
+			out["status"], out["body"] = w.Code, w.Body.String()
+		default:
+			t.Fatal("unexpected operation")
+		}
+		if b, err := os.ReadFile(file); err == nil {
+			out["raw"] = string(b)
+			stat, err := os.Stat(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out["mode"] = int(stat.Mode().Perm())
+		}
+		out["detector"] = alert.LoadConfig(file)
+		if err := output.Encode(out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := input.Err(); err != nil {
+		t.Fatal(err)
+	}
 }
 `;
-
-function bridge(dir) {
-  const overlay = path.join(dir,'overlay.json'), extra = path.join(dir,'alert_test.go');
-  const bin = path.join(dir,'hnc-httpd-alert-test');
-  fs.writeFileSync(extra,source);
-  fs.writeFileSync(overlay, JSON.stringify({Replace:{[path.join(serverDir,'webui_alert_contract_test.go')]:extra}}));
-  execFileSync('go',['test','-c','-race','-overlay='+overlay,'-o',bin,'.'],{cwd:serverDir,stdio:'inherit'});
-  const proc = spawn(bin,['-test.run=^TestWebUIAlertContract$', '-test.timeout=90s'],{cwd:dir,stdio:['pipe','pipe','inherit']});
-  const done = new Promise((resolve,reject) => {proc.once('error',reject);proc.once('exit',resolve);});
-  const lines = readline.createInterface({input:proc.stdout})[Symbol.asyncIterator]();
-  let queue = Promise.resolve();
-  const call = (op,fields={}) => {
-    const task = queue.then(async()=>{
-      proc.stdin.write(JSON.stringify({op,...fields})+'\n');
-      for (;;) {
-        const {done,value} = await lines.next();
-        if (done) throw Error('Go 联动进程提前退出');
-        if (!value.startsWith('{')) { console.error(value); continue; }
-        const data = JSON.parse(value);
-        assert(data.contract);
-        return data;
-      }
-    });
-    queue = task.catch(()=>{});
-    return task;
-  };
-  return {call, async close() { proc.stdin.end(); assert.equal(await done,0); }};
-}
 
 async function verify(page, html, call) {
   const base = 'http://localhost', errors=[], writes=[];
@@ -235,20 +225,4 @@ async function verify(page, html, call) {
   console.log('PASS 损坏时拒写、未替换原数据、恢复后只读，GET',reads,'POST',writes.length);
 }
 
-async function main() {
-  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hnc-alert-contract-'));
-  const html=path.join(dir,'preview.html');
-  let worker,browser;
-  try {
-    execFileSync(process.execPath,[path.join(root,'tools/ui_mock/build.js'),html]);
-    worker=bridge(dir);
-    browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH});
-    await verify(await browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true,
-      locale:'zh-CN',reducedMotion:'reduce'}),html,worker.call);
-  } finally {
-    if(browser) await browser.close();
-    if(worker) await worker.close();
-    fs.rmSync(dir,{recursive:true,force:true});
-  }
-}
-main().catch(e=>{console.error(e);process.exitCode=1;});
+runContract('Alert',source,verify).catch(e=>{console.error(e);process.exitCode=1;});
