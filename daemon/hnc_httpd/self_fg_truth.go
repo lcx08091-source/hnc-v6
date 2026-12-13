@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -262,70 +263,61 @@ func sweepSelfFG(hncDir string, now time.Time) {
 
 // readSelfFGRecordsForDay 优先读取 data/self_studio/self_fg.<day>.jsonl, 并兼容合并旧版 run/ 残留。
 func readSelfFGRecordsForDay(hncDir, day string) []selfFGRecord {
-	type dedupKey struct {
-		ts  int64
-		pkg string
-		src string
+	return new(evalHistory).foregroundDay(hncDir, day)
+}
+
+func (h *evalHistory) foregroundDay(hncDir, day string) []selfFGRecord {
+	if !validSampleDate(day) {
+		h.mark("invalid_record")
+		return nil
 	}
-	seen := map[dedupKey]bool{}
+	seen := map[selfFGRecord]bool{}
 	var out []selfFGRecord
-	// 先扫 data/self_studio/ 再扫旧 run/, 去重合并后按时间保序排列
+	// 现行写者每日上限 1 MiB，旧日表预留四倍空间，合并时保留时间顺序并去重。
 	for _, dir := range selfStudioScanDirs(hncDir) {
-		f, err := os.Open(filepath.Join(dir, "self_fg."+day+".jsonl"))
-		if err != nil {
+		path := filepath.Join(dir, "self_fg."+day+".jsonl")
+		var rows []selfFGRecord
+		_, ok := h.scan(path, 4*selfFGMaxDayBytes, func(line []byte) bool {
+			var rec selfFGRecord
+			if json.Unmarshal(line, &rec) != nil || rec.Pkg == "" || rec.Ts <= 0 {
+				h.mark("invalid_record")
+				return true
+			}
+			rows = append(rows, rec)
+			return true
+		})
+		if !ok {
 			continue
 		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 0, 8*1024), 64*1024)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line == "" {
-				continue
+		for _, rec := range rows {
+			if !seen[rec] {
+				seen[rec] = true
+				out = append(out, rec)
 			}
-			var rec selfFGRecord
-			if json.Unmarshal([]byte(line), &rec) != nil || rec.Pkg == "" || rec.Ts <= 0 {
-				continue
-			}
-			k := dedupKey{ts: rec.Ts, pkg: rec.Pkg, src: rec.Source}
-			if seen[k] {
-				continue
-			}
-			seen[k] = true
-			out = append(out, rec)
 		}
-		_ = f.Close()
 	}
-	// 按时间戳升序稳定插入排序(通常原本已有序, 合并双目录时恢复全局时序)
-	for i := 1; i < len(out); i++ {
-		cur := out[i]
-		j := i - 1
-		for j >= 0 && out[j].Ts > cur.Ts {
-			out[j+1] = out[j]
-			j--
-		}
-		out[j+1] = cur
-	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Ts < out[j].Ts })
 	return out
 }
 
-// selfFGSummary 给评估接口(T4)用: 24 小时内前台切换次数 + 最近一次。
-// 读不到文件返回空摘要, 不报错。
+// selfFGSummary 是识别自评页面请求窗口内的前台辅助证据。
 type selfFGSummary struct {
-	Switches24h int    `json:"switches_24h"`
-	LastPkg     string `json:"last_pkg"`
-	LastTs      int64  `json:"last_ts"`
-	Source      string `json:"source"`
+	HistoryStatus string `json:"history_status,omitempty"`
+	HistoryReason string `json:"history_reason,omitempty"`
+	Switches24h   int    `json:"switches_24h"`
+	LastPkg       string `json:"last_pkg"`
+	LastTs        int64  `json:"last_ts"`
+	Source        string `json:"source"`
 }
 
 func summarizeSelfFG(hncDir string, now time.Time) selfFGSummary {
 	var sum selfFGSummary
+	var history evalHistory
 	sum.Source = "none"
 	cutoff := now.Add(-24 * time.Hour)
 	// 连续 24 小时可能横跨三个日期文件。按墙钟日期选文件，再按时间戳筛选。
-	last := tzlocal.CivilDate(now.Local(), 0)
-	for date := tzlocal.CivilDate(cutoff.Local(), 0); !date.After(last); date = date.AddDate(0, 0, 1) {
-		day := date.Format("20060102")
-		for _, rec := range readSelfFGRecordsForDay(hncDir, day) {
+	for _, day := range evalDates(cutoff.Unix(), now) {
+		for _, rec := range history.foregroundDay(hncDir, day) {
 			if rec.Ts < cutoff.Unix() || rec.Ts > now.Unix() {
 				continue
 			}
@@ -335,5 +327,6 @@ func summarizeSelfFG(hncDir string, now time.Time) selfFGSummary {
 			}
 		}
 	}
+	sum.HistoryStatus, sum.HistoryReason = history.status(sum.Switches24h), history.reason
 	return sum
 }

@@ -22,7 +22,12 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -30,7 +35,12 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
+
+	"hnc.io/dpid/output"
+	"hnc.io/dpid/runfs"
+	"hnc.io/dpid/tzlocal"
 )
 
 const (
@@ -118,6 +128,9 @@ type dpiEvalUnknown struct {
 
 // dpiEvalResult 就是 GET /api/dpi_eval 的返回体, 也是 run/dpi_eval.json 的内容。
 type dpiEvalResult struct {
+	HistoryStatus      string                   `json:"history_status,omitempty"`
+	HistoryReason      string                   `json:"history_reason,omitempty"`
+	source             string                   // 仅内存缓存使用，不向 API 序列化来源指纹。
 	OK                 bool                     `json:"ok"`
 	GeneratedAt        int64                    `json:"generated_at"`
 	Days               int                      `json:"days"`
@@ -158,14 +171,20 @@ func emptyEvalResult(days int, enabled bool, note string, now time.Time) dpiEval
 // pkgAppMap 读 data/pkg_app_map.json(T3 生成), 返回 包名→应用id。
 // 文件缺失 / 损坏返回空 map(不 panic), 此时所有真值都退化成 "pkg:"+pkg。
 func pkgAppMap(hncDir string) map[string]string {
+	return new(evalHistory).pkgAppMap(hncDir)
+}
+
+func (h *evalHistory) pkgAppMap(hncDir string) map[string]string {
 	var b []byte
 	var err error
 	for _, cand := range dataCandidates(hncDir, "pkg_app_map.json") {
-		if b, err = os.ReadFile(cand); err == nil && len(b) > 0 {
+		b, err = readEvalFile(cand, 4<<20)
+		h.fileError(err)
+		if err == nil {
 			break
 		}
 	}
-	if err != nil || len(b) == 0 || len(b) > 4<<20 {
+	if err != nil {
 		return map[string]string{}
 	}
 	var f struct {
@@ -173,6 +192,7 @@ func pkgAppMap(hncDir string) map[string]string {
 		Map    map[string]string `json:"map"`
 	}
 	if json.Unmarshal(b, &f) != nil || f.Map == nil {
+		h.mark("invalid_record")
 		return map[string]string{}
 	}
 	return f.Map
@@ -190,6 +210,10 @@ func ruleNameMap(hncDir string) map[string]string {
 // 隐藏类规则认出的是第三方 SDK / 基础设施, 不是「这个连接属于哪个 App」——
 // 抖音里的广告 SDK 连接被认成「穿山甲」并不是认错, 评估时不算这类预测。
 func ruleMeta(hncDir string) (map[string]string, map[string]bool) {
+	return new(evalHistory).ruleMeta(hncDir)
+}
+
+func (h *evalHistory) ruleMeta(hncDir string) (map[string]string, map[string]bool) {
 	out := map[string]string{}
 	hidden := map[string]bool{}
 	add := func(b []byte) {
@@ -200,7 +224,8 @@ func ruleMeta(hncDir string) (map[string]string, map[string]bool) {
 				Category string `json:"category"`
 			} `json:"rules"`
 		}
-		if json.Unmarshal(b, &f) != nil {
+		if json.Unmarshal(b, &f) != nil || f.Rules == nil {
+			h.mark("invalid_record")
 			return
 		}
 		for _, r := range f.Rules {
@@ -217,8 +242,12 @@ func ruleMeta(hncDir string) (map[string]string, map[string]bool) {
 	// v5.25: dpid 运行时读的是 etc/dpi_rules.d, data/ 下是出厂副本(旧版只读 data/,
 	// 真机上读不到 → 名字全显示成 ID、广告/系统类没被排除, 准确率 0%)。
 	for _, f := range dpiRuleFiles(hncDir) {
-		if b, err := os.ReadFile(f); err == nil {
+		if b, err := readEvalFile(f, 4<<20); err == nil {
 			add(b)
+		} else if os.IsNotExist(err) {
+			h.mark("changed")
+		} else {
+			h.fileError(err)
 		}
 	}
 	return out, hidden
@@ -325,8 +354,9 @@ func evalDPI(hncDir string, days int, now time.Time) dpiEvalResult {
 		return res
 	}
 
-	pmap := pkgAppMap(hncDir)
-	rnames, hiddenRules := ruleMeta(hncDir)
+	var history evalHistory
+	pmap := history.pkgAppMap(hncDir)
+	rnames, hiddenRules := history.ruleMeta(hncDir)
 	names := map[string]string{} // 评估过程中动态收集的 预测id→显示名
 	lookup := func(id string) string {
 		if id == "" {
@@ -348,10 +378,10 @@ func evalDPI(hncDir string, days int, now time.Time) dpiEvalResult {
 	}
 
 	cutoff := now.Add(-time.Duration(days) * 24 * time.Hour).Unix()
-	samples, capped, skippedSystem := loadEvalSamples(hncDir, days, cutoff, now)
+	samples, capped, skippedSystem := history.loadEvalSamples(hncDir, days, cutoff, now)
 
 	res := emptyEvalResult(days, true, "", now)
-	res.SkippedSystem = skippedSystem + labelStatsSkippedSystem(hncDir)
+	res.SkippedSystem = skippedSystem + history.labelStatsSkippedSystem(hncDir)
 	res.Capped = capped
 	res.FGTruth = summarizeSelfFG(hncDir, now)
 
@@ -372,6 +402,7 @@ func evalDPI(hncDir string, days int, now time.Time) dpiEvalResult {
 	wrongN := map[wpair]int{}
 
 	res.Samples = len(samples)
+	res.HistoryStatus, res.HistoryReason = history.status(len(samples)), history.reason
 	ownerAccuracyNA := false
 	var qJA4, qQTP quicAgg
 
@@ -582,6 +613,9 @@ func evalDPI(hncDir string, days int, now time.Time) dpiEvalResult {
 		}
 		res.Note += "规则库认成广告 / 统计 SDK / CDN 的 " + strconv.Itoa(res.SDKSamples) + " 条样本不算规则预测(那是第三方服务, 不代表 App 本身)。"
 	}
+	if res.HistoryReason != "" || res.FGTruth.HistoryReason != "" {
+		res.Note = strings.TrimSpace("部分评估历史无法核实，结果只反映已读记录。 " + res.Note)
+	}
 	return res
 }
 
@@ -608,15 +642,17 @@ func (a quicAgg) method(samples int) dpiEvalQUICMethod {
 
 // labelStatsSkippedSystem 读 dpid 写的 label_samples.stats.json(优先 data/self_studio/, 回退 run/)。
 // 系统 UID 在采集端就被跳过、不会进样本文件, 只能从这里拿到数量。读不到返回 0。
-func labelStatsSkippedSystem(hncDir string) int {
+func (h *evalHistory) labelStatsSkippedSystem(hncDir string) int {
 	b, err := readLabelSamplesStatsRaw(hncDir)
-	if err != nil || len(b) > 64<<10 {
+	if err != nil {
+		h.fileError(err)
 		return 0
 	}
 	var st struct {
 		SkippedSystem int `json:"skipped_system"`
 	}
 	if json.Unmarshal(b, &st) != nil || st.SkippedSystem < 0 {
+		h.mark("invalid_record")
 		return 0
 	}
 	return st.SkippedSystem
@@ -652,91 +688,157 @@ func topSNIs(m map[string]int, n int) []string {
 	return out
 }
 
-// loadEvalSamples 读最近 days 天的 label_samples.*.jsonl(优先 data/self_studio/, 回退兼容 run/),
-// 返回窗口内样本 + 是否有 .capped 标记 + 因系统 UID 被跳过的条数。
-func loadEvalSamples(hncDir string, days int, cutoff int64, now time.Time) ([]evalSample, bool, int) {
-	// 截止时间是连续 days×24h 前，首日通常不完整，也可能经过跳时。
-	firstDate := time.Unix(cutoff, 0).Local().Format("20060102")
-	lastDate := now.Local().Format("20060102")
-	inWindow := func(day string) bool {
-		return days > 0 && day >= firstDate && day <= lastDate && validSampleDate(day)
-	}
-	capped := false
-	chosenByDay := map[string]string{}
-	for _, dir := range selfStudioScanDirs(hncDir) {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			name := e.Name()
-			if e.IsDir() || !strings.HasPrefix(name, "label_samples.") {
-				continue
-			}
-			if strings.HasSuffix(name, ".capped") {
-				day := strings.TrimSuffix(strings.TrimPrefix(name, "label_samples."), ".capped")
-				if inWindow(day) {
-					capped = true
-				}
-				continue
-			}
-			if !strings.HasSuffix(name, ".jsonl") {
-				continue
-			}
-			day := strings.TrimSuffix(strings.TrimPrefix(name, "label_samples."), ".jsonl")
-			if inWindow(day) {
-				if _, exists := chosenByDay[day]; !exists {
-					chosenByDay[day] = filepath.Join(dir, name)
-				}
-			}
-		}
-	}
-	if len(chosenByDay) == 0 {
-		return nil, capped, 0
-	}
-	sortedDays := make([]string, 0, len(chosenByDay))
-	for d := range chosenByDay {
-		sortedDays = append(sortedDays, d)
-	}
-	sort.Strings(sortedDays)
+// evalHistory 只记录该来源的首个异常。前台记录与标签分别统计，避免一个坏文件
+// 让另一个来源的有效结果被误当成零。可选文件从未创建视为正常空历史。
+type evalHistory struct{ reason string }
 
-	var out []evalSample
-	skippedSystem := 0
-	for _, d := range sortedDays {
-		f, err := os.Open(chosenByDay[d])
-		if err != nil {
-			continue
-		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 0, 8*1024), 64*1024)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line == "" {
-				continue
-			}
-			var s evalSample
-			if json.Unmarshal([]byte(line), &s) != nil {
-				continue
-			}
-			if s.Ts < cutoff || s.Ts > now.Unix() {
-				continue
-			}
-			if s.UID < dpiEvalMinUID {
-				skippedSystem++ // 兜底: 系统 / 内核流量不参与评估
-				continue
-			}
-			if s.Pkg == "" {
-				continue
-			}
-			out = append(out, s)
-			if len(out) >= dpiEvalMaxSamples {
-				f.Close()
-				return out, capped, skippedSystem
-			}
-		}
-		f.Close()
+func (h *evalHistory) mark(reason string) {
+	if h.reason == "" {
+		h.reason = reason
 	}
-	return out, capped, skippedSystem
+}
+
+func (h evalHistory) status(count int) string {
+	if h.reason != "" {
+		if count > 0 {
+			return "partial"
+		}
+		return "unavailable"
+	}
+	if count == 0 {
+		return "empty"
+	}
+	return "available"
+}
+
+var errEvalTooLarge = errors.New("评估文件超出读取上限")
+
+func (h *evalHistory) fileError(err error) {
+	if err == nil || os.IsNotExist(err) {
+		return
+	}
+	if errors.Is(err, errEvalTooLarge) {
+		h.mark("too_large")
+		return
+	}
+	h.mark("read_failed")
+}
+
+// 历史目录可能正被升级或切换。检查所有父目录和文件身份，读取同一代完整快照。
+func readEvalFile(path string, limit int64) ([]byte, error) {
+	st, err := output.HistoryFileInfo(path)
+	if err != nil {
+		return nil, err
+	}
+	if st.Size() > limit {
+		return nil, errEvalTooLarge
+	}
+	return runfs.ReadRegularTail(path, st, limit)
+}
+
+// scan 固定读取开始时的提交长度。返回文件是否存在及本次记录能否采用。
+// 只要新目录已有文件，即使损坏也不能静默退回旧 run/ 中同名的标签文件。
+func (h *evalHistory) scan(path string, limit int64, accept func([]byte) bool) (present, usable bool) {
+	f, n, err := output.OpenHistorySnapshot(path)
+	if err != nil {
+		h.fileError(err)
+		return !os.IsNotExist(err), false
+	}
+	defer f.Close()
+	if n < 0 || n > limit {
+		h.mark("too_large")
+		return true, false
+	}
+	before, err := f.Stat()
+	if err != nil || before.Size() != n {
+		h.mark("changed")
+		return true, false
+	}
+	reader := &io.LimitedReader{R: f, N: n}
+	sc := bufio.NewScanner(reader)
+	sc.Buffer(make([]byte, 8192), 64<<10)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) > 0 && !accept(line) {
+			h.mark("limit_reached")
+			break
+		}
+	}
+	if errors.Is(sc.Err(), bufio.ErrTooLong) {
+		h.mark("too_large")
+	} else if sc.Err() != nil || reader.N != 0 {
+		h.mark("read_failed")
+	}
+	if !runfs.StillSource(path, before) {
+		h.mark("changed")
+		return true, false
+	}
+	return true, true
+}
+
+// 实际截止时间是连续 days×24h 前。仅枚举窗口相交的日文件，避免扫描整个运行目录。
+func evalDates(cutoff int64, now time.Time) []string {
+	last := tzlocal.CivilDate(now.Local(), 0)
+	var out []string
+	for d := tzlocal.CivilDate(time.Unix(cutoff, 0).Local(), 0); !d.After(last); d = d.AddDate(0, 0, 1) {
+		out = append(out, d.Format("20060102"))
+	}
+	return out
+}
+
+func loadEvalSamples(hncDir string, days int, cutoff int64, now time.Time) ([]evalSample, bool, int) {
+	return new(evalHistory).loadEvalSamples(hncDir, days, cutoff, now)
+}
+
+func (h *evalHistory) loadEvalSamples(hncDir string, days int, cutoff int64, now time.Time) ([]evalSample, bool, int) {
+	var out []evalSample
+	capped, skipped := false, 0
+	if days <= 0 {
+		return nil, false, 0
+	}
+	for _, day := range evalDates(cutoff, now) {
+		found := false
+		for _, dir := range selfStudioScanDirs(hncDir) {
+			prefix := filepath.Join(dir, "label_samples."+day)
+			if _, err := output.HistoryFileInfo(prefix + ".capped"); err == nil {
+				capped = true
+			} else {
+				h.fileError(err)
+			}
+			if found {
+				continue
+			}
+			start, oldSkipped := len(out), skipped
+			var ok bool
+			found, ok = h.scan(prefix+".jsonl", maxLabelSampleBytes, func(line []byte) bool {
+				var s evalSample
+				if json.Unmarshal(line, &s) != nil || s.Ts <= 0 {
+					h.mark("invalid_record")
+					return true
+				}
+				if s.Ts < cutoff || s.Ts > now.Unix() {
+					return true
+				}
+				if s.UID < dpiEvalMinUID {
+					skipped++
+					return true
+				}
+				if s.Pkg == "" {
+					h.mark("invalid_record")
+					return true
+				}
+				if len(out) >= dpiEvalMaxSamples {
+					return false
+				}
+				out = append(out, s)
+				return true
+			})
+			if !ok {
+				out, skipped = out[:start], oldSkipped
+			}
+		}
+	}
+	return out, capped, skipped
 }
 
 // ─── 缓存 / 文件 / 循环 ──────────────────────────────────────────────
@@ -748,51 +850,101 @@ func dpiEvalPath(hncDir string) string {
 // dpiEvalCache 保存最近一次计算结果, 供不带 refresh 的请求复用。
 var dpiEvalCache atomic.Value // dpiEvalResult
 
-// evalCached 返回缓存结果(若 days 匹配且未过期); 否则返回 ok=false。
-func evalCached(days int, now time.Time) (dpiEvalResult, bool) {
-	v := dpiEvalCache.Load()
-	if v == nil {
-		return dpiEvalResult{}, false
+// 10 分钟缓存只适用于同一数据目录、采集开关和未换代的证据文件。
+// 缓存文件不记录设备标识、路径或样本内容，目录和文件元数据只参与本机摘要。
+func evalSourceTag(dir string, days int, now time.Time) string {
+	if days != 1 && days != 7 {
+		return ""
 	}
-	r, _ := v.(dpiEvalResult)
-	if r.Days != days || r.GeneratedAt == 0 {
-		return dpiEvalResult{}, false
+	paths := []string{filepath.Join(dir, "run", "self_capture.enabled")}
+	paths = append(paths, dataCandidates(dir, "pkg_app_map.json")...)
+	paths = append(paths, dpiRuleFiles(dir)...)
+	labels := evalDates(now.Add(-time.Duration(days)*24*time.Hour).Unix(), now)
+	foreground := evalDates(now.Add(-24*time.Hour).Unix(), now)
+	for _, base := range selfStudioScanDirs(dir) {
+		paths = append(paths, filepath.Join(base, "label_samples.stats.json"))
+		for _, day := range labels {
+			prefix := filepath.Join(base, "label_samples."+day)
+			paths = append(paths, prefix+".jsonl", prefix+".capped")
+		}
+		for _, day := range foreground {
+			paths = append(paths, filepath.Join(base, "self_fg."+day+".jsonl"))
+		}
 	}
-	if now.Unix()-r.GeneratedAt > int64(dpiEvalCacheTTL/time.Second) {
-		return dpiEvalResult{}, false
+	sum := sha256.New()
+	for _, p := range paths {
+		fmt.Fprintf(sum, "%q ", p)
+		st, err := output.HistoryFileInfo(p)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return ""
+		}
+		sys, ok := st.Sys().(*syscall.Stat_t)
+		if !ok {
+			return ""
+		}
+		fmt.Fprintf(sum, "%d:%d:%d:%d ", sys.Dev, sys.Ino, st.Size(), st.ModTime().UnixNano())
 	}
-	return r, true
+	return fmt.Sprintf("%x", sum.Sum(nil))
 }
 
-// evalCompute 计算并缓存 + 落盘 data/self_studio/dpi_eval.json。
+func (r dpiEvalResult) ready(days int, now time.Time) bool {
+	if !r.OK || r.Days != days || r.GeneratedAt <= 0 || r.GeneratedAt > now.Unix() || now.Unix()-r.GeneratedAt > int64(dpiEvalCacheTTL/time.Second) {
+		return false
+	}
+	if !r.Enabled {
+		return false
+	}
+	return r.HistoryReason == "" && r.FGTruth.HistoryReason == "" &&
+		r.Samples >= 0 && r.Samples <= dpiEvalMaxSamples && r.FGTruth.Switches24h >= 0 &&
+		r.HistoryStatus == (evalHistory{}).status(r.Samples) && r.FGTruth.HistoryStatus == (evalHistory{}).status(r.FGTruth.Switches24h)
+}
+
+type evalDiskCache struct {
+	dpiEvalResult
+	Tag string `json:"snapshot_tag"`
+}
+
+// 计算期间发生文件轮换时不覆盖上次可核实的快照。失败结果也不占用内存缓存。
 func evalCompute(hncDir string, days int, now time.Time) dpiEvalResult {
+	tag := evalSourceTag(hncDir, days, now)
 	r := evalDPI(hncDir, days, now)
+	if tag == "" || !r.ready(days, now) || tag != evalSourceTag(hncDir, days, now) {
+		return r
+	}
+	r.source = tag
 	dpiEvalCache.Store(r)
-	if b, err := json.Marshal(r); err == nil {
-		_ = writeFileAtomic(dpiEvalPath(hncDir), b)
+	path := dpiEvalPath(hncDir)
+	if _, err := output.HistoryFileInfo(path); err == nil || os.IsNotExist(err) {
+		if raw, err := json.Marshal(evalDiskCache{r, tag}); err == nil {
+			_ = writeFileAtomicWithPerm(path, raw, 0600)
+		}
 	}
 	return r
 }
 
-// evalGet 接口入口: 校验 days, 决定用缓存还是重算。
+// 旧缓存没有来源摘要，按旧输入格式重新计算，防止跨设备恢复把旧结果当作当前记录。
 func evalGet(hncDir string, days int, refresh bool, now time.Time) dpiEvalResult {
-	// 开关状态变了(刚开启 / 关掉本机流量归因), 缓存作废。
-	if r, ok := evalCached(days, now); ok && r.Enabled != selfFGEnabled(hncDir) {
-		refresh = true
-	}
-	if !refresh {
-		if r, ok := evalCached(days, now); ok {
-			return r
-		}
-		// 无内存缓存时尝试读磁盘缓存(优先 data/self_studio/, 回退 run/)。
-		for _, p := range []string{dpiEvalPath(hncDir), filepath.Join(hncDir, "run", "dpi_eval.json")} {
-			if b, err := os.ReadFile(p); err == nil {
-				var r dpiEvalResult
-				if json.Unmarshal(b, &r) == nil && r.Days == days &&
-					now.Unix()-r.GeneratedAt <= int64(dpiEvalCacheTTL/time.Second) {
-					dpiEvalCache.Store(r)
-					return r
+	if !refresh && selfFGEnabled(hncDir) {
+		if tag := evalSourceTag(hncDir, days, now); tag != "" {
+			cached, _ := dpiEvalCache.Load().(dpiEvalResult)
+			if cached.source == tag && cached.ready(days, now) {
+				return cached
+			}
+			for _, p := range []string{dpiEvalPath(hncDir), filepath.Join(hncDir, "run", "dpi_eval.json")} {
+				raw, err := readEvalFile(p, 4<<20)
+				if os.IsNotExist(err) {
+					continue
 				}
+				var c evalDiskCache
+				if err == nil && json.Unmarshal(raw, &c) == nil && c.Tag == tag && c.ready(days, now) {
+					c.source = tag
+					dpiEvalCache.Store(c.dpiEvalResult)
+					return c.dpiEvalResult
+				}
+				break
 			}
 		}
 	}
