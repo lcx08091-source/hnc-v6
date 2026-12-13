@@ -1420,50 +1420,6 @@ set_uplink_police() {
     [ "$_any_ok" = 1 ]
 }
 
-clear_uplink_police() {
-    local iface=$1 class_id=$2 _ing_parent=${3:-}
-    if [ -z "$_ing_parent" ]; then
-        if [ -z "${HNC_TEST_MODE:-}" ]; then
-            _ing_parent=$(_ingress_filter_parent "$iface")
-        else
-            _ing_parent="parent ffff:"
-        fi
-    fi
-    local prio=$((INGRESS_POLICE_PRIO_BASE + class_id))
-    local prio6=$((INGRESS_POLICE_PRIO_BASE + 5000 + class_id))
-    local prio_fw4=$((INGRESS_POLICE_PRIO_BASE + 6000 + class_id))
-    local prio_fw6=$((INGRESS_POLICE_PRIO_BASE + 7000 + class_id))
-    local nprio=$((20000 + class_id))
-    local nprio6=$((25000 + class_id))
-    local nprio_fw4=$((26000 + class_id))
-    local nprio_fw6=$((27000 + class_id))
-    # shellcheck disable=SC2086
-    tc filter del dev "$iface" $_ing_parent protocol ip prio "$prio" 2>/dev/null || true
-    if [ -z "${HNC_TEST_MODE:-}" ]; then
-        # shellcheck disable=SC2086
-        tc filter del dev "$iface" $_ing_parent protocol ipv6 prio "$prio6" 2>/dev/null || true
-        # shellcheck disable=SC2086
-        tc filter del dev "$iface" $_ing_parent protocol ip prio "$prio_fw4" 2>/dev/null || true
-        # shellcheck disable=SC2086
-        tc filter del dev "$iface" $_ing_parent protocol ipv6 prio "$prio_fw6" 2>/dev/null || true
-        # 兼容清理历史旧版 Go 原生下发的 20001..20100 与 25001..27100 ingress police
-        # shellcheck disable=SC2086
-        tc filter del dev "$iface" $_ing_parent protocol ip prio "$nprio" 2>/dev/null || true
-        # shellcheck disable=SC2086
-        tc filter del dev "$iface" $_ing_parent protocol ipv6 prio "$nprio6" 2>/dev/null || true
-        # shellcheck disable=SC2086
-        tc filter del dev "$iface" $_ing_parent protocol ip prio "$nprio_fw4" 2>/dev/null || true
-        # shellcheck disable=SC2086
-        tc filter del dev "$iface" $_ing_parent protocol ipv6 prio "$nprio_fw6" 2>/dev/null || true
-    fi
-}
-
-# ═══════════════════════════════════════════════════════════════
-# rc20: 每设备「低延迟」(智能队列) — 把该设备 class 的叶子换成 CAKE/fq_codel
-# (AQM),关闭时换回按速率缩放的 netem 占位。配合限速效果最好(限速=瓶颈,
-# 队列排在我们能管的地方,AQM 才压得住延迟)。与延迟/弱网注入互斥:叶子上若有
-# 真实 netem(delay/loss)则不动它(延迟优先,UI 也做互斥)。
-# ═══════════════════════════════════════════════════════════════
 device_sqm_leaf() {
     local dev=$1 class_id=$2 want=$3
     local leaf_handle
@@ -2776,115 +2732,15 @@ restore_rules() {
 # ─── 清理 ────────────────────────────────────────────────────
 cleanup_tc() {
     local iface=${1:-$(sh "$HNC_DIR/bin/device_detect.sh" iface)}
-    # hotfix13: delete root qdisc only when this boot actually created it.
-    # Avoid removing ROM/other-module qdisc roots that HNC merely reused.
-    if [ -n "$iface" ] && [ -f "$HNC_DIR/run/tc_root_owned_$iface" ]; then
-        tc qdisc del dev "$iface" root 2>/dev/null || true
-        rm -f "$HNC_DIR/run/tc_root_owned_$iface" 2>/dev/null || true
-    elif [ -n "$iface" ] && [ -f "$HNC_DIR/run/tc_mq_child_$iface" ]; then
-        tc qdisc del dev "$iface" parent :1 2>/dev/null || tc qdisc del dev "$iface" parent 0:1 2>/dev/null || true
-        rm -f "$HNC_DIR/run/tc_mq_child_$iface" 2>/dev/null || true
-    else
-        log "cleanup_tc: preserving root qdisc on $iface (not owned by HNC)"
+    tc_valid_iface "$iface" || return 1
+    tc_cleanup_one "$iface" || { log_error "incomplete TC cleanup: $iface"; return 14; }
+    if [ "$iface" != "$IFB_IFACE" ] && [ "${2:-}" != keep_ifb ]; then
+        tc_cleanup_one "$IFB_IFACE" || { log_error "incomplete IFB cleanup"; return 14; }
     fi
-    if [ -n "$iface" ]; then
-        # 绝不删整个 clsact qdisc(GKI AOSP tether offload BPF 程序挂载于其上), 仅摘除 HNC 自装的 pref 1/2/3 与 police 301..400 / 5301..7400 / 20001..20100 / 25001..27100!
-        tc filter del dev "$iface" ingress pref 3 2>/dev/null || true
-        tc filter del dev "$iface" parent ffff: pref 3 2>/dev/null || true
-        tc filter del dev "$iface" ingress pref 2 2>/dev/null || true
-        tc filter del dev "$iface" parent ffff: pref 2 2>/dev/null || true
-        tc filter del dev "$iface" ingress pref 1 2>/dev/null || true
-        tc filter del dev "$iface" parent ffff: pref 1 2>/dev/null || true
-        local _ing_parent; _ing_parent=$(_ingress_filter_parent "$iface")
-        _pp=1
-        while [ "$_pp" -le 100 ]; do
-            _p4=$((300 + _pp))
-            _p6=$((5300 + _pp))
-            _pfw4=$((6300 + _pp))
-            _pfw6=$((7300 + _pp))
-            _np4=$((20000 + _pp))
-            _np6=$((25000 + _pp))
-            _npfw4=$((26000 + _pp))
-            _npfw6=$((27000 + _pp))
-            # shellcheck disable=SC2086
-            tc filter del dev "$iface" $_ing_parent prio "$_p4" protocol all 2>/dev/null || true
-            # shellcheck disable=SC2086
-            tc filter del dev "$iface" $_ing_parent prio "$_p4" protocol ip 2>/dev/null || true
-            # shellcheck disable=SC2086
-            tc filter del dev "$iface" $_ing_parent prio "$_p4" protocol ipv6 2>/dev/null || true
-            # shellcheck disable=SC2086
-            tc filter del dev "$iface" $_ing_parent prio "$_p6" protocol ipv6 2>/dev/null || true
-            # shellcheck disable=SC2086
-            tc filter del dev "$iface" $_ing_parent prio "$_pfw4" protocol ip 2>/dev/null || true
-            # shellcheck disable=SC2086
-            tc filter del dev "$iface" $_ing_parent prio "$_pfw6" protocol ipv6 2>/dev/null || true
-            # shellcheck disable=SC2086
-            tc filter del dev "$iface" $_ing_parent prio "$_np4" protocol ip 2>/dev/null || true
-            # shellcheck disable=SC2086
-            tc filter del dev "$iface" $_ing_parent prio "$_np6" protocol ipv6 2>/dev/null || true
-            # shellcheck disable=SC2086
-            tc filter del dev "$iface" $_ing_parent prio "$_npfw4" protocol ip 2>/dev/null || true
-            # shellcheck disable=SC2086
-            tc filter del dev "$iface" $_ing_parent prio "$_npfw6" protocol ipv6 2>/dev/null || true
-            _pp=$((_pp + 1))
-        done
-        # 动态兜底扫描并清理落在 301..400 / 5301..7400 / 20001..20100 / 25001..27100 内的其余残留 police 过滤器
-        # shellcheck disable=SC2086
-        _ing_dump=$(tc filter show dev "$iface" $_ing_parent 2>/dev/null)
-        if [ -n "$_ing_dump" ]; then
-            printf '%s\n' "$_ing_dump" | awk '
-                /^filter / {
-                    pf=""; pr=""
-                    for (i=1; i<NF; i++) {
-                        if ($i == "pref" || $i == "prio") pf=$(i+1)
-                        else if ($i == "protocol") pr=$(i+1)
-                    }
-                    cur_pf = (pf ~ /^[0-9]+$/) ? (pf + 0) : 0
-                    if ((cur_pf >= 301 && cur_pf <= 400) || (cur_pf >= 5301 && cur_pf <= 7400) || (cur_pf >= 20001 && cur_pf <= 20100) || (cur_pf >= 25001 && cur_pf <= 27100)) {
-                        want[cur_pf " " pr] = 1
-                    }
-                }
-                END { for (k in want) print k }
-            ' | while read -r _ipf _ipr; do
-                [ -n "$_ipf" ] || continue
-                if [ -n "$_ipr" ]; then
-                    # shellcheck disable=SC2086
-                    tc filter del dev "$iface" $_ing_parent pref "$_ipf" protocol "$_ipr" 2>/dev/null \
-                        || tc filter del dev "$iface" $_ing_parent pref "$_ipf" 2>/dev/null || true
-                else
-                    # shellcheck disable=SC2086
-                    tc filter del dev "$iface" $_ing_parent pref "$_ipf" 2>/dev/null || true
-                fi
-            done
-        fi
-        unset _ing_dump
-        tc qdisc show dev "$iface" 2>/dev/null | grep -q "qdisc ingress ffff:" && tc qdisc del dev "$iface" ingress 2>/dev/null || true
-    fi
-    local _ifb_idx
-    _ifb_idx=$(cat "${HNC_SYS_NET:-/sys/class/net}/$IFB_IFACE/ifindex" 2>/dev/null)
-    if [ -n "$_ifb_idx" ]; then
-        if [ "$(cat "$HNC_DIR/run/tc_ifb_owned_$IFB_IFACE" 2>/dev/null)" = "$_ifb_idx" ]; then
-            ip link del "$IFB_IFACE" 2>/dev/null || true
-        elif [ "$(cat "$HNC_DIR/run/tc_ifb_root_$IFB_IFACE" 2>/dev/null)" = "$_ifb_idx" ] &&
-             tc qdisc show dev "$IFB_IFACE" 2>/dev/null | grep -q '^qdisc htb 1: root'; then
-            tc qdisc del dev "$IFB_IFACE" root 2>/dev/null || true
-        fi
-    fi
-    log "TC cleanup done"
+    log "TC cleanup verified for $iface"
+    return 0
 }
 
-# hotfix17.7: serialize TC writers and snapshot kernel state.
-# This protects set_limit/set_delay/restore/cleanup from overlapping with each other
-# when WebUI, watchdog, and delayed restore fire at the same time.
-#
-# v5.9.0 强拆三态(修"假陈旧强拆":长 restore 超 25s 被并发 set_limit 拆锁
-# → 两个 TC 写者并发改树,恰是这把锁要防的场景):
-#   1. 持有者活着(kill -0)且租约未超 LEASE_MAX → 只返回 busy,永不强拆;
-#      restore 每设备调 tc_action_lock_renew 续租,长恢复合法续命。
-#   2. 持有者活着但租约超 LEASE_MAX(不续租 = hung,或 PID 被复用)→ 回收。
-#      LEASE_MAX 必须存在:纯 kill -0 方案在 PID 复用或 tc 卡内核时会永久 busy。
-#   3. 持有者已死 → 按原 STALE_SEC(25s)回收。
-# owner 文件格式不变: "<pid> <requester> <epoch>",续租只重写第 3 字段。
 TC_ACTION_LOCK="$HNC_DIR/run/tc_action.lock"
 TC_ACTION_STALE_SEC=25
 TC_ACTION_LEASE_MAX_SEC=90
@@ -3058,7 +2914,7 @@ case "$1" in
     cleanup)
         tc_action_lock cleanup || exit 12
         gate_lock || { tc_action_unlock; exit 11; }
-        cleanup_tc "$2"
+        cleanup_tc "$2" "${3:-}"
         rc=$?
         gate_unlock
         tc_snapshot_async "$2"

@@ -113,6 +113,7 @@ tc_forget_generation() {
     tc_valid_iface "$dev" || return 1
     case "$idx" in ''|0*|*[!0-9]*) return 1 ;; esac
     if [ "$(cat "$run/tc_ifindex_$dev" 2>/dev/null)" = "$idx" ]; then
+        if [ "$(cat "$QOS_FALLBACK_MARKER" 2>/dev/null)" = root_htb ]; then rm -f "$QOS_FALLBACK_MARKER" || return 1; fi
         rm -f "$run/tc_root_owned_$dev" "$run/tc_mq_child_$dev" "$run/tc_ifindex_$dev" || return 1
     fi
     if [ "$(cat "$QOS_FALLBACK_MARKER" 2>/dev/null)" = "root_htb $dev $idx" ]; then
@@ -121,6 +122,10 @@ tc_forget_generation() {
     for f in "$run/tc_ifb_root_$dev" "$run/tc_ifb_owned_$dev" "$run/tc_ifb_up_$dev" "$run/tc_netem_$dev."*; do
         [ -f "$f" ] || continue
         if [ "$(awk 'NR==1 {print $1;exit}' "$f")" = "$idx" ]; then rm -f "$f" || return 1; fi
+    done
+    for f in "$run"/tc_delay_[0-9]*; do
+        [ -f "$f" ] || continue
+        if [ "$(awk 'NR==1 {print $1,$2;exit}' "$f")" = "$dev $idx" ]; then rm -f "$f" || return 1; fi
     done
     rm -f "$run/tc_class_before_$dev.$idx" "$run/tc_class_owned_$dev.$idx."* \
         "$run/tc_ingress_$dev.$idx" "$run/tc_mirred_$dev.$idx" \
@@ -449,4 +454,395 @@ tc_device_class_owned() {
     fi
     dump=$(tc filter show dev "$dev" parent 1: 2>/dev/null) || return 1
     tc_device_fw_signature "$cid" "$dump"
+}
+
+# 导出设备实际 police 规则。表头和哈希桶不计作规则。任一优先级混入
+# 未标记的普通 filter、不同协议、不同高位掩码或非源地址匹配即拒绝整组删除。
+tc_police_rows() {
+    local cid=$1 marker=$2 dump=$3 known=""
+    case "$cid" in [2-9]|[1-9][0-9]|100) ;; *) return 1 ;; esac
+    if [ -f "$marker" ]; then known=$(cat "$marker") || return 1; fi
+    printf '%s\n' "$dump" | awk -v cid="$cid" -v known="$known" '
+        function slots(base) {
+            group[base+cid]=base; group[base+5000+cid]=base
+            group[base+6000+cid]=base; group[base+7000+cid]=base
+            slot[base+cid]="ip u32"; slot[base+5000+cid]="ipv6 u32"
+            slot[base+6000+cid]="ip fw"; slot[base+7000+cid]="ipv6 fw"
+        }
+        function finish(  key,row){
+            if(!selected || !entry)return
+            if(!rate || !drop || unexpected){bad=1;return}
+            if(kind=="fw"){
+                gsub(/0x0+/,"0x",handle)
+                if(handle!=sig){bad=1;return}
+                fw[group[p]]=1;key=handle
+            } else if(proto=="ip" && n==1 && length(addr[12])==8)key=addr[12]
+            else if(proto=="ipv6" && n==4 && length(addr[8] addr[12] addr[16] addr[20])==32)
+                key=addr[8] addr[12] addr[16] addr[20]
+            else {bad=1;return}
+            row=p " " proto " " kind
+            rows[++count]=row " " key " " rate
+            if(kind=="u32" && !index("\n" known "\n","\n" row "\n"))require[group[p]]=1
+        }
+        BEGIN {
+            slots(300);slots(20000)
+            sig=sprintf("0x%x0000/0xff0000",128+(cid==100 ? 1 : cid))
+        }
+        $1=="filter" {
+            finish()
+            p="";proto="";kind="";handle="";rate="";entry=0;unexpected=0;drop=0;n=0
+            addr[8]=addr[12]=addr[16]=addr[20]=""
+            for(i=2;i<=NF;i++){
+                if($i=="pref"||$i=="prio")p=$(i+1)
+                if($i=="protocol")proto=$(i+1)
+                if($i=="fw"||$i=="u32")kind=$i
+                if($i=="handle"){handle=tolower($(i+1));entry=1}
+                if($i=="fh" && $(i+1)~/::/)entry=1
+                if(($i=="flowid"||$i=="classid")&&$(i+1)~/^[[:xdigit:]]+:/)unexpected=1
+                if($i=="chain"&&$(i+1)!="0")unexpected=1
+            }
+            selected=(p in slot)
+            if(selected && slot[p]!=proto " " kind)bad=1
+        }
+        selected && $1=="match" {
+            split(tolower($2),parts,"/")
+            if(parts[2]!="ffffffff" || parts[1]!~/^[0-9a-f]+$/ || length(parts[1])!=8 || $3!="at")unexpected=1
+            addr[$4]=parts[1];n++
+        }
+        selected && /police/ {
+            entry=1
+            for(i=1;i<NF;i++){
+                if($i=="rate")rate=$(i+1)
+                if($i=="action" && ($(i+1)=="drop"||$(i+1)=="shot"))drop=1
+            }
+        }
+        selected && /mirred/ {unexpected=1}
+        END {
+            finish()
+            for(g in require)if(!fw[g])bad=1
+            if(bad)exit 2
+            for(i=1;i<=count;i++)print rows[i]
+        }'
+}
+
+tc_ingress_rules() {
+    local dev=$1 dump
+    dump=$(tc_dump_dev qdisc "$dev") || return 1
+    printf '%s\n' "$dump" | grep -Eq '^qdisc (ingress|clsact) ffff:' || return 0
+    tc_ingress_dump "$dev"
+}
+
+clear_uplink_police() {
+    local iface=$1 cid=$2 idx dump marker plan pref proto kind extra seen=""
+    dump=$(tc_ingress_rules "$iface") || return 1
+    if [ -z "$dump" ]; then
+        if idx=$(tc_ifindex "$iface"); then rm -f "$HNC_DIR/run/tc_police_$iface.$idx.$cid"; fi
+        return 0
+    fi
+    idx=$(tc_ifindex "$iface") || return 1
+    marker="$HNC_DIR/run/tc_police_$iface.$idx.$cid"
+    plan=$(tc_police_rows "$cid" "$marker" "$dump") || return 1
+    while read -r pref proto kind extra; do
+        [ -n "$kind" ] || continue
+        case "$seen" in *" $pref "*) continue ;; esac
+        seen="$seen $pref "
+        [ "$idx" = "$(tc_ifindex "$iface")" ] || return 1
+        tc filter del dev "$iface" ingress protocol "$proto" prio "$pref" "$kind" 2>/dev/null ||
+            tc filter del dev "$iface" parent ffff: protocol "$proto" prio "$pref" "$kind" 2>/dev/null || return 1
+    done <<EOF
+$plan
+EOF
+    if [ -n "$plan" ]; then
+        dump=$(tc_ingress_rules "$iface") || return 1
+        plan=$(tc_police_rows "$cid" "$marker" "$dump") || return 1
+        [ -z "$plan" ] && [ "$idx" = "$(tc_ifindex "$iface")" ] || return 1
+    fi
+    rm -f "$marker"
+}
+
+tc_cleanup_ingress() {
+    local dev=$1 idx=$2 run="$HNC_DIR/run" file row cids cid dump qkind f
+    dump=$(tc_ingress_rules "$dev") || return 1
+    # 无标记的历史版本只能靠精确 fw 签名找回，不枚举删除整个优先级段。
+    cids=$(printf '%s\n' "$dump" | awk '
+        $1=="filter" && / fw /{
+            p="";h=""
+            for(i=2;i<NF;i++){
+                if($i=="pref"||$i=="prio")p=$(i+1)+0
+                if($i=="handle")h=tolower($(i+1))
+            }
+            gsub(/0x0+/,"0x",h)
+            for(i=1;i<100;i++){
+                c=(i==1 ? 100 : i)
+                if((p==6300+c || p==7300+c || p==26000+c || p==27000+c) &&
+                    h==sprintf("0x%x0000/0xff0000",128+i))print c
+            }
+        }')
+    for f in "$run/tc_police_$dev.$idx."*; do
+        [ ! -f "$f" ] || cids="$cids ${f##*.}"
+    done
+    for cid in $(printf '%s\n' "$cids" | tr ' ' '\n' | sort -u); do
+        case "$cid" in [2-9]|[1-9][0-9]|100) ;; *) return 1 ;; esac
+        clear_uplink_police "$dev" "$cid" || return 1
+    done
+
+    file="$run/tc_mirred_$dev.$idx"
+    if [ -f "$file" ]; then
+        while IFS= read -r row; do
+            [ -z "$row" ] || tc_mirred_remove "$dev" "$idx" "$row" || return 1
+        done < "$file"
+    fi
+    file="$run/tc_ingress_$dev.$idx"
+    [ -f "$file" ] || return 0
+    qkind=$(cat "$file") || return 1
+    case "$qkind" in clsact|ingress) ;; *) return 1 ;; esac
+    dump=$(tc_dump_dev qdisc "$dev") || return 1
+    if printf '%s\n' "$dump" | grep -q "^qdisc $qkind ffff:"; then
+        dump=$(tc_ingress_dump "$dev") || return 1
+        if [ "$qkind" = clsact ] && [ -z "$dump" ]; then
+            dump=$(tc filter show dev "$dev" egress 2>/dev/null) || return 1
+        fi
+        # 系统或其他模块后来也使用该挂点，保留挂点及其全部现存规则。
+        if [ -z "$dump" ]; then
+            [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+            tc qdisc del dev "$dev" "$qkind" 2>/dev/null || return 1
+            dump=$(tc_dump_dev qdisc "$dev") || return 1
+            if printf '%s\n' "$dump" | grep -q "^qdisc $qkind ffff:"; then return 1; fi
+        fi
+    fi
+    rm -f "$file"
+}
+
+# 一次快照生成精确的删除清单。共享根仅处理有创建记录或快照后
+# 可凭正交 fw 身份确认的设备类。HNC 根出现不认识的对象时不能整根删除。
+tc_htb_cleanup_plan() {
+    local dev=$1 idx=$2 scope=$3 want=$4 run="$HNC_DIR/run" f cid classes filters markers="" existing=""
+    classes=$(tc_dump_dev class "$dev") || return 1
+    filters=$(tc filter show dev "$dev" parent 1: 2>/dev/null) || return 1
+    for f in "$run/tc_class_owned_$dev.$idx."*; do
+        [ -f "$f" ] || continue
+        cid=${f##*.}
+        case "$cid" in 1|[2-9]|[1-9][0-9]|100|8010|9990|9999) markers="$markers 1:$cid " ;; esac
+    done
+    f="$run/tc_class_before_$dev.$idx"
+    if [ -f "$f" ]; then existing=$(tr '\n' ' ' < "$f") || return 1
+    elif [ "$scope" = shared ]; then existing=unknown; fi
+    printf '%s\n%s\n' "$classes" "$filters" | awk -v m="$markers" -v old="$existing" -v scope="$scope" -v want="$want" '
+        function selected(c){return want=="all" || c=="1:" want}
+        function ours(c){
+            return index(m," " c " ") || (sig[c] && old!="unknown" && !index(" " old " "," " c " "))
+        }
+        function nested(c,p,  mid){
+            mid=id[p]
+            return (c~/^1:9[0-9][0-9a-f][0-9a-f]$/ && c!="1:9999" && c!="1:9990") ||
+                c==sprintf("1:%x",40448+mid) || c==sprintf("1:%x",40960+mid*4) ||
+                c==sprintf("1:%x",40961+mid*4) || c==sprintf("1:%x",40962+mid*4)
+        }
+        BEGIN{
+            full=(want=="all" && scope!="shared")
+            for(i=1;i<=99;i++){
+                c="1:" (i==1 ? 100 : i)
+                id[c]=i;expected[c]=sprintf("0x%x0000/0xff0000",128+i)
+            }
+            expected["1:8010"]="0x1000000/0x3000000"
+            expected["1:9990"]="0x3000000/0x3000000"
+        }
+        $1=="class" && $2=="htb" {
+            c=$3
+            for(i=4;i<NF;i++)if($i=="parent")parent[c]=$(i+1)
+            if(c=="1:1"&&$4=="root")base=1
+            next
+        }
+        $1=="filter" {
+            p="";h="";k="";c="";pr="";chain=0
+            for(i=2;i<=NF;i++){
+                if($i=="pref"||$i=="prio")p=$(i+1)
+                if($i=="handle"||$i=="fh")h=tolower($(i+1))
+                if($i=="protocol")pr=$(i+1)
+                if($i=="fw"||$i=="u32")k=$i
+                if($i=="chain")chain=$(i+1)
+                if($i=="flowid"||$i=="classid")c=$(i+1)
+            }
+            if(h=="" && c=="")next
+            if(k=="u32" && / ht divisor /)next
+            if(h=="" || c=="" || chain!=0 || pr!~/^(ip|ipv6|all)$/ || p!~/^[0-9]+$/){if(full || c!="")bad[c]=1;next}
+            if(k=="fw"){
+                key=h;gsub(/0x0+/,"0x",key)
+                if(expected[c]!=key ||
+                    !(((p==1 || p==50 || ((p==3 || p==51) && pr=="ipv6")) && (c in id)) ||
+                    (c=="1:8010" && (p==4 || p==5)) || (c=="1:9990" && (p==6 || p==7)))){bad[c]=1;next}
+                sig[c]=1
+            } else if(k=="u32"){
+                if(h!~/^[[:xdigit:]]+::[[:xdigit:]]+$/ || !((c in id) && (p==100+id[c] || p==200+id[c]) ||
+                    c=="1:fffe" || c=="1:8010" || c=="1:9990")){bad[c]=1;next}
+            } else {bad[c]=1;next}
+            filter[++n]=p " " pr " " h " " k;target[n]=c
+        }
+        END {
+            for(c in parent){
+                if(parent[c]=="1:1" && (ours(c) || (full && (c=="1:9999" || c=="1:fffe"))))owned[c]=1
+                if(c=="1:fffe" && full)owned[c]=1
+            }
+            for(c in parent){
+                p=parent[c]
+                if(owned[p] && nested(c,p))child[c]=p
+                else if(!owned[c] && (full || (owned[p]&&selected(p))))exit 2
+            }
+            for(c in bad)if(full || (selected(c)&&ours(c)))exit 2
+            for(i=1;i<=n;i++){
+                c=target[i]
+                if(full && !owned[c] && !ours(c))exit 2
+                if(selected(c) && ours(c))print "filter",filter[i]
+            }
+            for(c in child)if(selected(child[c]))print "child",child[c],c
+            for(c in owned)if(owned[c] && selected(c))print "class",c
+            if(want=="all" && base && index(m," 1:1 "))print "class","1:1"
+        }'
+}
+
+tc_clean_child_filters() {
+    local dev=$1 parent=$2 children=$3 dump plan proto pref handle kind
+    dump=$(tc filter show dev "$dev" parent "$parent" 2>/dev/null) || return 1
+    plan=$(printf '%s\n' "$dump" | awk -v allowed="$children" '
+        $1=="filter" {
+            pr="";p="";h="";k="";c=""
+            for(i=2;i<=NF;i++){
+                if($i=="protocol")pr=$(i+1)
+                if($i=="pref"||$i=="prio")p=$(i+1)
+                if($i=="handle"||$i=="fh")h=$(i+1)
+                if($i=="fw"||$i=="u32")k=$i
+                if($i=="classid"||$i=="flowid")c=$(i+1)
+            }
+            if(!h || / ht divisor /)next
+            if(!index(allowed," " c " ") || pr!~/^(ip|ipv6|all)$/ || p!~/^[0-9]+$/ ||
+               h!~/^[[:xdigit:]x:\/]+$/ || !k)exit 2
+            print pr,p,h,k
+        }') || return 1
+    while read -r proto pref handle kind; do
+        [ -z "$kind" ] || tc filter del dev "$dev" parent "$parent" protocol "$proto" pref "$pref" handle "$handle" "$kind" 2>/dev/null || return 1
+    done <<EOF
+$plan
+EOF
+}
+
+tc_cleanup_htb() {
+    local dev=$1 idx=$2 want=${3:-all} dump scope plan op a b c d children="" seen="" pending=""
+    dump=$(tc_dump_dev qdisc "$dev") || return 1
+    printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: (root|parent 0?:1)( |$)' || return 0
+    scope=$(tc_root_marker "$dev") || scope=shared
+    if [ "$scope" = root ]; then printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: root( |$)' || return 1; fi
+    if [ "$scope" = mq ]; then printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: parent 0?:1( |$)' || return 1; fi
+    plan=$(tc_htb_cleanup_plan "$dev" "$idx" "$scope" "$want") || return 1
+    [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+    if [ "$want" = all ] && [ "$scope" != shared ]; then
+        if [ "$scope" = root ]; then
+            tc qdisc del dev "$dev" root 2>/dev/null || return 1
+        else
+            tc qdisc del dev "$dev" parent :1 2>/dev/null || tc qdisc del dev "$dev" parent 0:1 2>/dev/null || return 1
+        fi
+        dump=$(tc_dump_dev qdisc "$dev") || return 1
+        if printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: (root|parent 0?:1)( |$)'; then return 1; fi
+        return 0
+    fi
+    if [ "$want" != all ] && ! printf '%s\n' "$plan" | grep -Fxq "class 1:$want"; then
+        if class_exists "$dev" "$want"; then return 1; else [ "$?" = 1 ] || return 1; fi
+    fi
+    [ -n "$plan" ] || return 0
+    # 删除 filter 会抹掉旧版本唯一的 fw 证明。若随后删类失败，重试还需要
+    # 能识别同代设备类，故先为已核验归属的原生类补齐创建记录。
+    while read -r op a b c d; do
+        [ "$op" = class ] || continue
+        case "$a" in 1:[2-9]|1:[1-9][0-9]|1:100|1:8010|1:9990)
+            tc_save_marker "$HNC_DIR/run/tc_class_owned_$dev.$idx.${a#1:}" "${a#1:}" || return 1 ;;
+        esac
+    done <<EOF
+$plan
+EOF
+    while read -r op a b c d; do
+        [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+        case "$op" in
+            filter)
+                tc filter del dev "$dev" parent 1: protocol "$b" pref "$a" handle "$c" "$d" 2>/dev/null || return 1 ;;
+            child)
+                case "$seen" in
+                    *" $a "*) ;;
+                    *)
+                        children=$(printf '%s\n' "$plan" | awk -v p="$a" '$1=="child" && $2==p{printf " %s ",$3}')
+                        tc_clean_child_filters "$dev" "$a" "$children" || return 1
+                        seen="$seen $a " ;;
+                esac
+                tc class del dev "$dev" classid "$b" 2>/dev/null || return 1 ;;
+            class)
+                tc class del dev "$dev" classid "$a" 2>/dev/null || return 1
+                pending="$pending $a " ;;
+            *) return 1 ;;
+        esac
+    done <<EOF
+$plan
+EOF
+    # 不只重算计划：即便删除了唯一的 fw 签名，也要确认类不是还在。
+    dump=$(tc_dump_dev class "$dev") || return 1
+    printf '%s\n' "$dump" | awk -v ids="$pending" '$1=="class" && index(ids," " $3 " "){exit 1}' || return 1
+    plan=$(tc_htb_cleanup_plan "$dev" "$idx" "$scope" "$want") || return 1
+    [ -z "$plan" ] && [ "$idx" = "$(tc_ifindex "$dev")" ]
+}
+
+tc_missing_dev() {
+    local out
+    tc_valid_iface "$1" || return 1
+    if out=$(ip link show dev "$1" 2>&1); then return 1; fi
+    case "$out" in *'Cannot find device'*|*'No such device'*|*'does not exist'*) return 0 ;; esac
+    return 1
+}
+
+tc_ifb_in_use() {
+    local path iface idx
+    for path in "$HNC_DIR/run/tc_ifb_user_"*; do
+        [ -f "$path" ] && [ "$(cat "$path" 2>/dev/null)" = "$1" ] || continue
+        iface=${path##*/tc_ifb_user_}
+        idx=${iface##*.}
+        iface=${iface%.*}
+        if [ "$(tc_ifindex "$iface")" = "$idx" ]; then return 0; fi
+        tc_missing_dev "$iface" || return 0
+        rm -f "$path" 2>/dev/null || return 0
+    done
+    return 1
+}
+
+tc_cleanup_one() {
+    local dev=$1 old idx run="$HNC_DIR/run" dump
+    tc_valid_iface "$dev" || return 1
+    old=$(cat "$run/tc_ifindex_$dev" 2>/dev/null)
+    if [ "$dev" = "$IFB_IFACE" ]; then
+        old=$(cat "$run/tc_ifb_root_$dev" 2>/dev/null || cat "$run/tc_ifb_owned_$dev" 2>/dev/null)
+    fi
+    if ! idx=$(tc_ifindex "$dev"); then
+        tc_missing_dev "$dev" || return 1
+        [ -z "$old" ] || tc_forget_generation "$dev" "$old"
+        return $?
+    fi
+    if [ -n "$old" ] && [ "$old" != "$idx" ]; then
+        tc_forget_generation "$dev" "$old" || return 1
+        return 0
+    fi
+    if [ "$dev" = "$IFB_IFACE" ]; then
+        if tc_ifb_in_use "$idx"; then return 0; fi
+    else
+        tc_cleanup_ingress "$dev" "$idx" || return 1
+    fi
+    tc_cleanup_htb "$dev" "$idx" || return 1
+    if [ "$dev" = "$IFB_IFACE" ] && [ "$idx" = "$(tc_ifindex "$dev")" ]; then
+        if [ "$(cat "$run/tc_ifb_owned_$dev" 2>/dev/null)" = "$idx" ]; then
+            dump=$(tc_dump_dev qdisc "$dev") || return 1
+            tc_builtin_root "$dump" || return 1
+            if printf '%s\n' "$dump" | grep -Eq '^qdisc (clsact|ingress) '; then return 1; fi
+            ip link del dev "$dev" 2>/dev/null || return 1
+            tc_missing_dev "$dev" || return 1
+        elif [ "$(cat "$run/tc_ifb_up_$dev" 2>/dev/null)" = "$idx" ]; then
+            ip link set dev "$dev" down 2>/dev/null || return 1
+            dump=$(ip link show dev "$dev" 2>/dev/null) || return 1
+            if printf '%s\n' "$dump" | grep -Eq '<([^>]*,)?UP(,|>)'; then return 1; fi
+        fi
+    fi
+    tc_forget_generation "$dev" "$idx"
 }
