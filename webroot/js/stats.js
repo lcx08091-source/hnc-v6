@@ -31,8 +31,25 @@ function calSimLine(r, sm) {
 var RANGE_T = { today: '今日 24 小时', week: '近 7 天', month: '近 30 天' };
 S.stats = { today: null, week: null, month: null };
 /* 统计基于可见的 iptables 计数器。应用用量读取 /api/app_usage 的连接表字节。 */
+var statsReads = {}, statsErrors = {};
 function loadStats(range) {
-  return api.get('/api/stats', { source: 'legacy', range: range }, { timeout: 12000 }).then(function (r) { S.stats[range] = r.buckets || []; return S.stats[range]; });
+  if (statsReads[range]) return statsReads[range];
+  var request = api.get('/api/stats', { source: 'legacy', range: range }, { timeout: 12000 }).then(function (r) {
+    if (!r || r.ok === false || (r.range && r.range !== range) || !Array.isArray(r.buckets) ||
+        !r.buckets.every(function (b) { return b && Number.isFinite(b.rx) && b.rx >= 0 && Number.isFinite(b.tx) && b.tx >= 0; })) {
+      throw new Error('热点流量统计不完整');
+    }
+    statsErrors[range] = '';
+    S.stats[range] = r.buckets;
+  }).catch(function (e) {
+    statsErrors[range] = errText(e);
+    S.stats[range] = null;
+  }).then(function () {
+    delete statsReads[range];
+    return S.stats[range];
+  });
+  statsReads[range] = request;
+  return request;
 }
 function counts() {
   var known = S.connected && S.devLoaded && !S.devicesStale && !S.rulesStale;
@@ -60,19 +77,40 @@ function renderStats(anim1) {
 /* ═══ 本机 / 热点流量(按 SIM 卡、计费周期) ═══ */
 S.puPeriod = 'cycle'; S.pu = {};
 var PU_C = { cell: 'var(--blue)', wifi: 'var(--cyan)', hotspot: 'var(--orange)', local: 'var(--green)' };
+var puRead;
 function loadPhoneUsage(period, force) {
-  var c = S.pu[period], dk = new Date().toDateString();
-  if (c && !force && c.dk === dk && Date.now() - c.at < 60000) return Promise.resolve(c);
-  return api.get('/api/phone_usage', { period: period }, { timeout: 10000 }).then(function (r) {
-    S.pu[period] = { at: Date.now(), dk: dk, r: r };
-    if (r && r.config) {
-      S.puCfg = r.config;
+  var cache = S.pu, c = cache[period], dk = new Date().toDateString();
+  if (puRead && puRead.cache === cache && puRead.period === period) return puRead.promise;
+  if (c && !c.err && !force && c.dk === dk && Date.now() - c.at < 60000) {
+    puRead = null;
+    return Promise.resolve(c);
+  }
+  var slot = puRead = { cache: cache, period: period };
+  slot.promise = api.get('/api/phone_usage', { period: period }, { timeout: 10000 }).then(function (r) {
+    if (puRead !== slot || S.pu !== cache) return;
+    var cfg = r && r.config;
+    if (!cfg || r.ok === false || (r.period && r.period !== period) ||
+        !Number.isInteger(cfg.billing_day) || cfg.billing_day < 1 || cfg.billing_day > 28 ||
+        !Number.isInteger(cfg.warn_percent) || cfg.warn_percent < 1 || cfg.warn_percent > 100 ||
+        !r.totals || !['cellular', 'wifi', 'hotspot', 'local'].every(function (k) {
+          var t = r.totals[k]; return t && Number.isFinite(t.total) && t.total >= 0;
+        })) throw new Error('套餐配置或流量统计不完整，请重新读取');
+    S.puCfg = cfg;
+    cache[period] = { at: Date.now(), dk: dk, r: r };
+  }).catch(function (e) {
+    if (puRead !== slot || S.pu !== cache) return;
+    S.puCfg = null;
+    S.pu = {};
+    S.pu[period] = { err: e && e.status === 404 ? '当前后端还没有本机流量统计（需要新版 hnc_httpd）' : errText(e) };
+  }).then(function () {
+    if (puRead === slot) {
+      puRead = null;
       var st = $('#pu-set');
       if (st) st._filled = false;
     }
-  })
-    .catch(function (e) { S.pu[period] = { at: Date.now(), dk: dk, err: e && e.status === 404 ? '当前后端还没有本机流量统计（需要新版 hnc_httpd）' : errText(e) }; })
-    .then(function () { return S.pu[period]; });
+    return S.pu[period];
+  });
+  return slot.promise;
 }
 function parseYMD(s) {
   var m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(String(s == null ? '' : s).trim());
@@ -116,10 +154,11 @@ function puBodyHtml() {
     var lab = '卡' + slotN;
     if (carrierStr && customStr && customStr !== carrierStr) lab += ' · ' + carrierStr + '（' + customStr + '）';
     else if (carrierStr || customStr) lab += ' · ' + (carrierStr || customStr);
-    var plan = num(sm.plan_bytes), planGB = plan ? Number(trim0(gb(plan).toFixed(2))) : 0, used = num(sm.cycle_used), pct = sm.used_pct == null ? null : num(sm.used_pct);
-    var editing = slotN > 0 && S.puEditSlot === slotN;
+    var plan = num(sm.plan_bytes), planGB = num(slotN === 1 ? cfg.plan_sim1_gb : cfg.plan_sim2_gb, plan ? gb(plan) : 0), used = num(sm.cycle_used), pct = sm.used_pct == null ? null : num(sm.used_pct);
+    var canEdit = slotN === 1 || slotN === 2;
+    var editing = canEdit && S.puEditSlot === slotN;
     var ancVal = slotN === 1 ? cfg.anchor_sim1_gb : cfg.anchor_sim2_gb;
-    var editBtn = slotN > 0 ? '<button type="button" class="pu-sim-act press" data-act="pu-sim-edit" data-slot="' + slotN + '">' + (editing ? '收起' : (plan ? '改套餐 · 校准' : '+ 设套餐')) + '</button>' : '';
+    var editBtn = canEdit ? '<button type="button" class="pu-sim-act press" data-act="pu-sim-edit" data-slot="' + slotN + '">' + (editing ? '收起' : (plan ? '改套餐 · 校准' : '+ 设套餐')) + '</button>' : '';
     var editorHtml = editing ? (
       '<div class="pu-sim-editor" data-sim-box="' + slotN + '">' +
         '<div class="note" style="font-weight:600;color:var(--text-1)">快捷设定卡' + slotN + ' 月套餐容量（0 = 不设上限）</div>' +
@@ -127,10 +166,10 @@ function puBodyHtml() {
           return '<button type="button" class="press' + (Math.abs(planGB - g0) < 0.01 ? ' on' : '') + '" data-pu-pre="' + g0 + '" data-slot="' + slotN + '">' + (g0 ? g0 + ' GB' : '不设套餐') + '</button>';
         }).join('') + '</div>' +
         '<div class="grid2">' +
-          '<label class="field">卡' + slotN + ' 套餐上限<span class="box"><input type="number" min="0" step="1" inputmode="decimal" id="pu-in-plan-' + slotN + '" value="' + (planGB || '') + '" placeholder="填 0 为不限"><span class="u">GB</span></span></label>' +
+          '<label class="field">卡' + slotN + ' 套餐上限<span class="box"><input type="number" min="0" max="100000" step="any" inputmode="decimal" id="pu-in-plan-' + slotN + '" value="' + (planGB || '') + '" placeholder="填 0 为不限"><span class="u">GB</span></span></label>' +
           '<label class="field">每月计费日<span class="box"><input type="number" min="1" max="28" inputmode="numeric" id="pu-in-bd-' + slotN + '" value="' + num(cfg.billing_day, 1) + '"><span class="u">号</span></span></label>' +
         '</div>' +
-        '<label class="field">运营商掌厅当前已用校准（可选，解决免流包或半途装机误差）<span class="box"><input type="number" min="0" step="0.01" inputmode="decimal" id="pu-in-anc-' + slotN + '" value="' + (ancVal != null && isFinite(Number(ancVal)) && Number(ancVal) >= 0 ? trim0(num(ancVal).toFixed(2)) : '') + '" placeholder="留空则按网卡/系统自动统计"><span class="u">GB</span></span></label>' +
+        '<label class="field">运营商掌厅当前已用校准（可选，解决免流包或半途装机误差）<span class="box"><input type="number" min="0" max="100000" step="any" inputmode="decimal" id="pu-in-anc-' + slotN + '" value="' + (ancVal != null && isFinite(Number(ancVal)) && Number(ancVal) >= 0 ? String(num(ancVal)) : '') + '" placeholder="留空则按网卡/系统自动统计"><span class="u">GB</span></span></label>' +
         '<div class="btns"><button type="button" class="btn sec press" data-act="pu-sim-edit" data-slot="0">取消</button><button type="button" class="btn pri press" data-act="pu-inline-save" data-slot="' + slotN + '">保存卡' + slotN + ' 设置</button></div>' +
       '</div>'
     ) : '';
@@ -181,11 +220,13 @@ function puBodyHtml() {
   h += '<div class="note">本机 = 上游（蜂窝 + Wi-Fi）− 热点设备，是近似值；套餐百分比永远按计费周期算。' + (src.sim_detect && src.sim_detect !== 'ok' ? '当前暂未识别上网卡槽，瞬态蜂窝流量已计入总账期。' : '') + (src.error ? ' 采样出错：' + esc(src.error) : '') + '</div>';
   return h;
 }
-function puSetSummary() { var c = S.puCfg; if (!c) return ''; var a = ['每月 ' + num(c.billing_day, 1) + ' 号']; if (num(c.plan_sim1_gb)) a.push('卡1 ' + trim0(num(c.plan_sim1_gb).toFixed(1)) + ' GB'); if (num(c.plan_sim2_gb)) a.push('卡2 ' + trim0(num(c.plan_sim2_gb).toFixed(1)) + ' GB'); if (c.use_netstats === 'prefer') a.push('以系统为准'); else if (c.use_netstats === 'off') a.push('仅 HNC'); return a.join(' · '); }
+function puSetSummary() { var c = S.puCfg; if (!c) return ''; var a = ['每月 ' + num(c.billing_day, 1) + ' 号']; if (num(c.plan_sim1_gb)) a.push('卡1 ' + String(num(c.plan_sim1_gb)) + ' GB'); if (num(c.plan_sim2_gb)) a.push('卡2 ' + String(num(c.plan_sim2_gb)) + ' GB'); if (c.use_netstats === 'prefer') a.push('以系统为准'); else if (c.use_netstats === 'off') a.push('仅 HNC'); return a.join(' · '); }
 function puSetHtml() {
-  var c = S.puCfg || {};
+  var c = S.puCfg;
+  if (!c) return '<div class="note">套餐配置尚未读到，无法保存。若配置损坏，请在本机恢复原配置。</div>' +
+    '<button class="btn sec press" data-act="pu-reload">重新读取</button>';
   return '<div class="grid2"><label class="field">计费日' + inp('pu-bd', c.billing_day || 1, '号', 'type="number" min="1" max="28" inputmode="numeric"') + '</label><label class="field">用到多少提醒' + inp('pu-warn', c.warn_percent || 80, '%', 'type="number" min="1" max="100" inputmode="numeric"') + '</label></div>' +
-    '<div class="grid2"><label class="field">卡1 套餐' + inp('pu-p1', num(c.plan_sim1_gb) ? trim0(num(c.plan_sim1_gb).toFixed(2)) : '', 'GB', 'type="number" min="0" step="1" inputmode="decimal" placeholder="没有填 0"') + '</label><label class="field">卡2 套餐' + inp('pu-p2', num(c.plan_sim2_gb) ? trim0(num(c.plan_sim2_gb).toFixed(2)) : '', 'GB', 'type="number" min="0" step="1" inputmode="decimal" placeholder="没有填 0"') + '</label></div>' +
+    '<div class="grid2"><label class="field">卡1 套餐' + inp('pu-p1', num(c.plan_sim1_gb) ? String(num(c.plan_sim1_gb)) : '', 'GB', 'type="number" min="0" max="100000" step="any" inputmode="decimal" placeholder="没有填 0"') + '</label><label class="field">卡2 套餐' + inp('pu-p2', num(c.plan_sim2_gb) ? String(num(c.plan_sim2_gb)) : '', 'GB', 'type="number" min="0" max="100000" step="any" inputmode="decimal" placeholder="没有填 0"') + '</label></div>' +
     '<div class="note">计费日填运营商每月重置流量的那天（1~28）。套餐填 0 = 不设，超过提醒比例会在告警里通知。</div><button class="btn pri press" data-act="pu-save">保存</button>' +
     (c.use_netstats != null ? '<div class="note" style="margin:6px 0 -2px;font-weight:600;color:var(--text-2)">数据来源</div>' + seg('pu-ns', [['auto', '自动'], ['prefer', '以系统为准'], ['off', '仅 HNC']], ['auto', 'prefer', 'off'].indexOf(c.use_netstats) >= 0 ? c.use_netstats : 'auto', 'small') +
       '<div class="note">自动：显示 HNC 自采的数值，同时与系统「流量使用」对账；以系统为准：卡的本期用量、套餐百分比和提醒改用系统统计（和系统设置里一致）；仅 HNC：不读系统统计。</div>' : '');
@@ -195,22 +236,51 @@ function paintPU() {
   var b = $('#pu-body');
   if (b) { var waiting = !S.pu[S.puPeriod] && b.querySelector('.pu-tiles'); b.style.opacity = waiting ? '.55' : ''; if (!waiting) morph(b, puBodyHtml()); }
   var ss = $('#pu-set-s'); if (ss) ss.textContent = puSetSummary();
-  var st = $('#pu-set'); if (st && !st.contains(document.activeElement) && !st._filled && S.puCfg) { st.innerHTML = puSetHtml(); st._filled = true; placeSegs(st); }
+  var st = $('#pu-set'); if (st && !st.contains(document.activeElement) && !st._filled) { morph(st, puSetHtml()); st._filled = true; placeSegs(st); }
 }
 function refreshPU(force) { var seq = ++puRefreshSeq; paintPU(); return loadPhoneUsage(S.puPeriod, force).then(function () { if (seq === puRefreshSeq && S.page === 'stats' && S.aseg === 'stats') paintPU(); }); }
-function puSave() {
-  var bd = Math.round(num($('#pu-bd').value)), w = Math.round(num($('#pu-warn').value)), p1 = $('#pu-p1').value.trim(), p2 = $('#pu-p2').value.trim();
-  if (!(bd >= 1 && bd <= 28)) { toast('计费日填 1~28', 'err'); return; }
-  if (!(w >= 1 && w <= 100)) { toast('提醒比例填 1~100', 'err'); return; }
-  var p = { billing_day: bd, warn_percent: w };
-  if (p1 === '') p.plan_sim1_gb = '0';
-  else { if (!(num(p1, -1) >= 0)) { toast('卡1 套餐填 0 或正数', 'err'); return; } p.plan_sim1_gb = trim0(num(p1).toFixed(2)); }
-  if (p2 === '') p.plan_sim2_gb = '0';
-  else { if (!(num(p2, -1) >= 0)) { toast('卡2 套餐填 0 或正数', 'err'); return; } p.plan_sim2_gb = trim0(num(p2).toFixed(2)); }
-  api.action('phone_usage_set', p).then(function () {
-    toast('已保存 · 计费日 ' + bd + ' 号');
+// 后端只修改请求中包含的字段。尤其不能在仅改套餐时重置运营商校准基点。
+function puFormParams(slot) {
+  if (!S.puCfg) throw new Error('请先重新读取套餐配置');
+  if (slot != null && slot !== 1 && slot !== 2) throw new Error('SIM 卡槽无效');
+  var p = {};
+  var field = function (id, key, label, max, blank) {
+    var el = $('#' + id);
+    if (!el || (el.validity && el.validity.badInput)) throw new Error(label + '输入无效');
+    var raw = el.value.trim();
+    var val = raw === '' && blank != null ? blank : Number(raw);
+    if (blank == null && (!Number.isInteger(val) || val < 1 || val > max)) {
+      throw new Error(label + '请输入 1 到 ' + max + ' 之间的整数');
+    }
+    if (blank != null && raw !== '' && (!Number.isFinite(val) || val < 0 || val > max)) {
+      throw new Error(label + '请输入 0 到 ' + max + ' GB');
+    }
+    var prev = S.puCfg[key];
+    if ((prev == null ? blank : Number(prev)) !== val) p[key] = String(val);
+  };
+  if (slot == null) {
+    field('pu-bd', 'billing_day', '计费日', 28);
+    field('pu-warn', 'warn_percent', '提醒比例', 100);
+    field('pu-p1', 'plan_sim1_gb', '卡1 套餐', 100000, 0);
+    field('pu-p2', 'plan_sim2_gb', '卡2 套餐', 100000, 0);
+  } else {
+    field('pu-in-bd-' + slot, 'billing_day', '计费日', 28);
+    field('pu-in-plan-' + slot, 'plan_sim' + slot + '_gb', '套餐', 100000, 0);
+    field('pu-in-anc-' + slot, 'anchor_sim' + slot + '_gb', '校准值', 100000, -1);
+  }
+  return p;
+}
+
+function puSave(btn, slot) {
+  var p;
+  try { p = puFormParams(slot); } catch (e) { toast(errText(e), 'err'); return; }
+  if (!Object.keys(p).length) { toast('套餐设置没有变化'); return; }
+  return busyWhile(btn, api.action('phone_usage_set', p)).then(function () {
+    toast(slot ? '已保存卡' + slot + ' 设置' : '已保存套餐设置');
+    if (slot) S.puEditSlot = 0;
     S.pu = {};
-    var st = $('#pu-set'); if (st) st._filled = false;
+    var st = $('#pu-set');
+    if (st) st._filled = false;
     return Promise.all([refreshPU(true), typeof loadUsage === 'function' ? loadUsage() : Promise.resolve()]);
   }).then(function () {
     var rk = $('#pu-dev-rank');
@@ -232,13 +302,13 @@ function statsBody() {
   return '<div class="counters">' + counts().map(function (c) { return '<div class="glass counter"><div class="n num" data-cnt>' + c[0] + '</div><div class="l">' + c[1] + '</div></div>'; }).join('') + '</div>' +
     '<div class="sec"><span>本月流量 <small>本机 · 热点</small></span>' + seg('pu-period', [['cycle', '本期'], ['today', '今天'], ['7d', '7天'], ['30d', '30天']], S.puPeriod, 'small') + '</div>' +
     '<div class="glass pu"><div id="pu-body" style="display:grid;gap:12px">' + puBodyHtml() + '</div><div class="pu-set dfold' + (S.open.puset ? ' open' : '') + '" data-foldkey="puset"><button class="ctrl-t dfold-h" data-act="fold" data-key="puset"><i style="background:var(--green)"></i><span class="dft">套餐与计费日</span><span class="dfs" id="pu-set-s">' + esc(puSetSummary()) + '</span>' + ico('chev', 'chev') + '</button><div class="fold"><div><div class="fold-in dfold-in" id="pu-set">' + puSetHtml() + '</div></div></div></div></div>' +
-    '<div class="note" style="margin:2px 4px 10px">下面是全量真实统计 · 来自内核计数器，热点设备的每个字节都算在内（包括没识别出应用的流量）</div>' +
-    '<div class="grid2"><div class="glass stat"><div class="l">今日下行</div><div class="v num"><span id="day-rx">0.00</span><span class="u">GB</span></div><div class="tr" id="day-rx-tr">&nbsp;</div></div>' +
-      '<div class="glass stat"><div class="l">今日上行</div><div class="v num"><span id="day-tx">0.00</span><span class="u">GB</span></div><div class="tr" id="day-tx-tr">&nbsp;</div></div></div>' +
+    '<div class="note" style="margin:2px 4px 10px">热点用量按可见的内核计数增量汇总，包含未识别应用。硬件分流或采样中断时可能漏计。</div>' +
+    '<div class="grid2"><div class="glass stat"><div class="l">今日下行</div><div class="v num"><span id="day-rx">—</span><span class="u">GB</span></div><div class="tr" id="day-rx-tr">&nbsp;</div></div>' +
+      '<div class="glass stat"><div class="l">今日上行</div><div class="v num"><span id="day-tx">—</span><span class="u">GB</span></div><div class="tr" id="day-tx-tr">&nbsp;</div></div></div>' +
     '<div class="glass chart"><div class="chart-h"><h3 id="chart-title">' + RANGE_T[S.statsRange] + '</h3>' + seg('range', [['today', '24h'], ['week', '7d'], ['month', '30d']], S.statsRange, 'small') + '</div>' +
       '<div class="bars" id="bars"></div><div class="axis" id="axis"></div>' +
       '<div class="legend"><span><i style="background:var(--rx)"></i>下行</span><span><i style="background:var(--tx)"></i>上行</span><span style="margin-left:auto;color:var(--text-3)">点柱子看数值</span></div></div>' +
-    '<div class="sec"><span>按应用 <small id="st-apps-t">' + RANGE_T[S.statsRange] + ' · 真实流量</small></span></div><div class="glass" style="padding:12px 14px" id="st-apps"><div class="note">加载中…</div></div>' +
+    '<div class="sec"><span>按应用 <small id="st-apps-t">' + RANGE_T[S.statsRange] + ' · 可见流量</small></span></div><div class="glass" style="padding:12px 14px" id="st-apps"><div class="note">加载中…</div></div>' +
     '<div class="glass' + (S.open.detail ? ' open' : '') + '" id="detail"><button class="card-h" data-act="fold" data-key="detail"><span class="tx"><div class="t">流量明细</div><div class="s">只列有流量的时段 · 点开查看</div></span>' + ico('chev', 'chev') + '</button>' +
       '<div class="fold"><div><div class="fold-in tbl" id="tbl"></div></div></div></div>' +
     '<div class="sec"><span>热点设备本月排行 <small>计费周期口径</small></span><span class="r rk-legend"><i class="rk-dot on"></i>在线 <i class="rk-dot off"></i>离线</span></div>' +
@@ -286,12 +356,23 @@ function refreshStats() {
 }
 function paintDay() {
   var t = S.stats.today || [], w = S.stats.week || [];
+  if (!t.length) {
+    ['rx', 'tx'].forEach(function (dir) {
+      var value = $('#day-' + dir), trend = $('#day-' + dir + '-tr');
+      if (value) {
+        if (value._twRaf) { cancelAnimationFrame(value._twRaf); value._twRaf = 0; }
+        value.textContent = '—';
+      }
+      if (trend) { trend.textContent = statsErrors.today ? '今日统计不可用' : '暂无采样'; trend.className = 'tr'; }
+    });
+    return;
+  }
   var rx = sum(t, function (b) { return num(b.rx); }), tx = sum(t, function (b) { return num(b.tx); });
   tween($('#day-rx'), gb(rx), 2); tween($('#day-tx'), gb(tx), 2);
   var y = w.length >= 2 ? w[w.length - 2] : null;
   [['#day-rx-tr', rx, y && num(y.rx)], ['#day-tx-tr', tx, y && num(y.tx)]].forEach(function (x) {
     var el = $(x[0]); if (!el) return;
-    if (!x[2]) { el.textContent = '昨日无数据'; el.className = 'tr'; el.style.color = 'var(--text-3)'; return; }
+    if (!x[2]) { el.textContent = statsErrors.week ? '昨日统计不可用' : y ? '昨日未记录增量' : '昨日无数据'; el.className = 'tr'; el.style.color = 'var(--text-3)'; return; }
     var pct = Math.round((x[1] - x[2]) / x[2] * 100); el.style.color = '';
     el.className = 'tr' + (pct < 0 ? ' dn' : ''); el.textContent = (pct >= 0 ? '↑ ' : '↓ ') + Math.abs(pct) + '% 较昨日';
   });
@@ -303,8 +384,9 @@ function renderBars() {
   $('#chart-title').textContent = RANGE_T[S.statsRange];
   var tots = data.map(function (b) { return num(b.rx) + num(b.tx); }), mx = Math.max.apply(null, tots.concat([0]));
   if (!data.length || !mx) {
-    morph(bars, '<div class="empty" style="position:absolute;inset:0;display:grid;place-items:center;padding-left:30px">暂无采样数据</div>');
-    morph($('#axis'), ''); var tb0 = $('#tbl'); if (tb0) morph(tb0, '<div class="empty">暂无数据</div>'); return;
+    var note = esc(statsErrors[S.statsRange] || (data.length ? '该时段未记录到流量增量' : '暂无采样数据'));
+    morph(bars, '<div class="empty" style="position:absolute;inset:0;display:grid;place-items:center;padding-left:30px">' + note + '</div>');
+    morph($('#axis'), ''); var tb0 = $('#tbl'); if (tb0) morph(tb0, '<div class="empty">' + note + '</div>'); return;
   }
   var top = niceTop(gb(mx)), grid = '';
   [0, .5, 1].forEach(function (k) { grid += '<div class="gridl" style="bottom:' + (k * 100) + '%"></div><div class="gridt" style="bottom:calc(' + (k * 100) + '% - 6px)">' + trim0((top * k).toFixed(2)) + (k === 1 ? 'G' : '') + '</div>'; });

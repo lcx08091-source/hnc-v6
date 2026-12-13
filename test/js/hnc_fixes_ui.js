@@ -1176,6 +1176,71 @@ cases['studio-write-and-privacy-sync'] = async function () {
   assert(h.v6SelfCaptureSelected(pv) && out[2][1] === 'err' && refreshes === 3 && !V6.host.selfSaving, '失败不覆盖选项且重新查询生效状态');
 };
 
+cases['billing-usage-recovery'] = async function () {
+  const S = { pu: {}, puPeriod: 'cycle', puCfg: { billing_day: 12 } };
+  const req = [];
+  const h = loadSafe(js('stats'), ['loadPhoneUsage', 'puSetSummary'], {
+    S, api: { get: () => new Promise((resolve, reject) => req.push({ resolve, reject })) },
+    $: () => null, errText: e => e.message, puRead: null, num: x => Number(x) || 0
+  });
+  const a = h.loadPhoneUsage('cycle', true);
+  req[0].reject({ status: 503, message: '套餐配置损坏' });
+  await a;
+  assert(!S.puCfg && S.pu.cycle.err.includes('套餐配置损坏'), '不能继续使用损坏前的套餐配置');
+  const totals = {};
+  for (const k of ['cellular', 'wifi', 'hotspot', 'local']) totals[k] = { total: 0 };
+  const r = { period: 'cycle', totals, config: { billing_day: 12, warn_percent: 80 } };
+  const b = h.loadPhoneUsage('cycle');
+  req[1].resolve(r); await b;
+  assert(S.puCfg.billing_day === 12 && !S.pu.cycle.err, '失败后不缓存错误，真实可见的零流量仍可使用');
+  const c = h.loadPhoneUsage('cycle', true), d = h.loadPhoneUsage('cycle', true);
+  assert(req.length === 3, '同周期读请求合并');
+  S.pu = {};
+  const next = h.loadPhoneUsage('cycle', true);
+  req[3].resolve({ ...r, config: { ...r.config, billing_day: 17 } }); await next;
+  req[2].resolve(r); await Promise.all([c, d]);
+  assert(S.puCfg.billing_day === 17, '保存前的旧请求不能覆盖新配置');
+  const bad = h.loadPhoneUsage('cycle', true);
+  req[4].resolve({ ...r, totals: {} }); await bad;
+  assert(S.pu.cycle.err, '空账单不应冒充零流量');
+};
+
+cases['billing-save-precision'] = function () {
+  const S = { puCfg: { billing_day: 12, warn_percent: 85, plan_sim1_gb: 0.0037, plan_sim2_gb: 3.75, anchor_sim1_gb: 1.0125 } };
+  const vals = { 'pu-bd': 12, 'pu-warn': 85, 'pu-p1': 0.0037, 'pu-p2': 3.75, 'pu-in-bd-1': 12, 'pu-in-plan-1': 0.0037, 'pu-in-anc-1': 1.0125 };
+  const h = loadSafe(js('stats'), ['puFormParams', 'puSetHtml'], { S, $: k => ({ value: String(vals[k.slice(1)]) }) });
+  vals['pu-p2'] = 0.001;
+  assert(JSON.stringify(h.puFormParams()) === '{"plan_sim2_gb":"0.001"}', '改卡二套餐不覆盖其他字段及小数精度');
+  vals['pu-in-bd-1'] = 14;
+  assert(JSON.stringify(h.puFormParams(1)) === '{"billing_day":"14"}', '更改计费日不可重置运营商校准基点');
+  vals['pu-in-anc-1'] = '';
+  assert(h.puFormParams(1).anchor_sim1_gb === '-1', '仅显式清空才取消已有校准');
+  const rejects = function (slot) { try { h.puFormParams(slot); return false; } catch (_) { return true; } };
+  for (const x of [-1, 100001, 'abc']) { vals['pu-p2'] = x; assert(rejects(), '非法套餐值要拒绝'); }
+  vals['pu-in-bd-1'] = 13.5;
+  assert(rejects(1) && rejects(3), '计费日不能隐式取整，未知卡槽不能操作卡二');
+  S.puCfg = null;
+  assert(rejects(1) && !h.puSetHtml().includes('pu-save'), '读不到配置时不展示伪默认值和写入口');
+};
+
+cases['day-stats-no-sample'] = async function () {
+  const S = { stats: {} }, statsErrors = {}, elements = {};
+  let reply = { range: 'today', buckets: [] }, reads = 0, writes = 0;
+  const h = loadSafe(js('stats'), ['loadStats', 'paintDay'], {
+    S, statsReads: {}, statsErrors, api: { get: async () => { reads++; return reply; } },
+    $: k => elements[k] || (elements[k] = { style: {} }), errText: e => e.message,
+    tween: (el, v) => { writes++; el.textContent = String(v); }, sum: (a, f) => a.reduce((v, x) => v + f(x), 0), gb: n => n, num: Number
+  });
+  await Promise.all([h.loadStats('today'), h.loadStats('today')]); h.paintDay();
+  assert(reads === 1 && !writes && elements['#day-rx'].textContent === '—', '空快照不填零，并发读合并');
+  reply.buckets = [{ rx: 0, tx: 1 }];
+  await h.loadStats('today'); h.paintDay();
+  assert(writes === 2 && elements['#day-rx'].textContent === '0' && !statsErrors.today, '存在可见的真实零值');
+  reply.buckets = [{ tx: 1 }];
+  await h.loadStats('today'); h.paintDay();
+  assert(elements['#day-tx'].textContent === '—' && statsErrors.today, '不完整的流量统计不可作为当前读数');
+};
+
 async function main() {
   const names = Object.keys(cases);
   if (which === '--list') { console.log(names.join(' ')); return; }

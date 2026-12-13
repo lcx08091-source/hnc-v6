@@ -1883,7 +1883,7 @@ document.addEventListener('click', function (e) {
     else if (k === 'qos-scale') setQos('scale', v, q);
     else if (k === 'encdns') { var encOk = false; busyWhile(q, api.action('encdns_set', { policy: v }, { timeout: 30000, maxTime: 28 }).then(function (r) { encOk = true; return loadEncdns().then(function () { return r; }); }, function (e) { toast(errText(e), 'err'); return loadEncdns(); })).then(function (r) { if (S.page === 'settings') renderSettings(false); if (encOk) toast('加密 DNS 拦截：' + (ENC_T[v] || v) + encdnsDetailTxt(r)); }); }
     else if (k === 'encdns-dev') { var ec = ctxDev(q); if (ec.d) { var ed = ec.d; devAct(ed.mac, function () { return api.action('encdns_set', { scope: 'device', mac: ed.mac, policy: v }, { timeout: 30000, maxTime: 28 }).then(function (r) { return loadEncdns().then(function () { return r; }); }); }, function (r) { return ed.name + ' · 加密 DNS：' + (ENC_T[v] || v) + encdnsDetailTxt(r); }, q); } }
-    else if (k === 'pu-ns') { busyWhile(q, api.action('phone_usage_set', { use_netstats: v })).then(function () { toast('流量数据来源：' + q.textContent); if (S.puCfg) S.puCfg.use_netstats = v; S.pu = {}; return refreshPU(true); }).catch(function (e) { toast(errText(e), 'err'); }); }
+    else if (k === 'pu-ns') { if (!S.puCfg) { toast('请先重新读取套餐配置', 'err'); return; } busyWhile(q, api.action('phone_usage_set', { use_netstats: v })).then(function () { toast('流量数据来源：' + q.textContent); if (S.puCfg) S.puCfg.use_netstats = v; S.pu = {}; return refreshPU(true); }).catch(function (e) { toast(errText(e), 'err'); }); }
     else if (k === 'delay-pre') {
       var cx = ctxDev(q);
       if (cx.box) {
@@ -2167,7 +2167,8 @@ document.addEventListener('click', function (e) {
     case 'quota-clear': if (!d || !box) break; (function () { var qScopeC = a.closest('[data-foldkey]') || box; devAct(d.mac, function () { return api.action('quota_clear', { mac: d.mac }).then(function (res) { if (typeof clearDirtyInputs === 'function') clearDirtyInputs(qScopeC); return res; }); }, '已删除流量配额', a); })(); break;
     case 'sched-edit': if (!d || !box) break; schedSheet(d); break;
     case 'sched-clear': if (!d || !box) break; confirmSheet('清除分时段？', '删除 ' + esc(d.name) + ' 的全部时段，恢复手动限速。', '清除').then(function (ok) { if (ok) devAct(d.mac, function () { return api.action('schedule_clear', { mac: d.mac }); }, '已删除时段配置'); }); break;
-    case 'pu-save': puSave(); break;
+    case 'pu-reload': busyWhile(a, refreshPU(true)); break;
+    case 'pu-save': puSave(a); break;
     case 'sim-off': simSet(false).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'sim-add': simAddSheet(); break;
     case 'sim-clear': confirmSheet('清空模拟设备？', '删除全部模拟设备（不影响真实设备）。', '清空').then(function (ok) { if (ok) { if (typeof pruneSimPicked === 'function') pruneSimPicked(true); api.action('sim_clear', {}).then(simAfter('已清空模拟设备')).then(function () { if (typeof pruneSimPicked === 'function') pruneSimPicked(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); } }); break;
@@ -2206,24 +2207,7 @@ document.addEventListener('click', function (e) {
       var targetSlot = Math.round(num(a.getAttribute('data-slot'), 0));
       S.puEditSlot = (S.puEditSlot === targetSlot) ? 0 : targetSlot;
       paintPU(); break;
-    case 'pu-inline-save':
-      var sSlot = Math.round(num(a.getAttribute('data-slot'), 1));
-      var pIn = $('#pu-in-plan-' + sSlot), bdIn = $('#pu-in-bd-' + sSlot), ancIn = $('#pu-in-anc-' + sSlot);
-      var pVal = pIn && pIn.value.trim() !== '' ? num(pIn.value, 0) : 0;
-      var bdVal = clamp(Math.round(num(bdIn && bdIn.value, (S.puCfg && S.puCfg.billing_day) || 1)), 1, 28);
-      var ancStr = ancIn ? ancIn.value.trim() : '';
-      if (pVal < 0) { toast('套餐容量不能为负数', 'err'); break; }
-      if (ancStr !== '' && !(isFinite(Number(ancStr)) && Number(ancStr) >= 0)) { toast('已用校准请填 0 或正数，留空则自动统计', 'err'); break; }
-      var puParams = { billing_day: String(bdVal) };
-      puParams[sSlot === 1 ? 'plan_sim1_gb' : 'plan_sim2_gb'] = trim0(pVal.toFixed(2));
-      puParams[sSlot === 1 ? 'anchor_sim1_gb' : 'anchor_sim2_gb'] = ancStr === '' ? '-1' : trim0(Number(ancStr).toFixed(2));
-      busyWhile(a, api.action('phone_usage_set', puParams)).then(function () {
-        S.puEditSlot = 0; S.pu = {};
-        var st0 = $('#pu-set'); if (st0) st0._filled = false;
-        toast('已保存卡' + sSlot + (pVal > 0 ? ' 套餐 ' + pVal + ' GB' : '（不设套餐上限）'));
-        if (typeof loadUsage === 'function') loadUsage().then(function () { var rk = $('#pu-dev-rank'); if (rk && typeof hsMonthRankHtml === 'function') rk.innerHTML = hsMonthRankHtml(); });
-        return refreshPU(true);
-      }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
+    case 'pu-inline-save': puSave(a, Number(a.getAttribute('data-slot'))); break;
     case 'go-rules-hub':
       S.appsSub = 'rules'; closeSheet(); go('apps'); renderApps(false); break;
     case 'go-dpi-studio':
