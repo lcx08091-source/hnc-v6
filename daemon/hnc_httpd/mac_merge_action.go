@@ -48,7 +48,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"hnc.io/dpid/alert"
@@ -556,7 +555,7 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 	}
 
 	// 采集轻量合并前完整快照与旧 MAC 水位(仅在阶段一提交成功后才写入 mac_merge_archives.json)
-	pendingArchive := s.buildMergeArchiveBeforeCommit(from, to, oldWant, oldObs, newBase, newObs, names, idents, appLim, appCtl, oldPol, newPol, now, cbFile, encCfg)
+	pendingArchive := s.buildMergeArchiveBeforeCommit(from, to, oldWant, oldObs, newBase, newObs, names, idents, appLim, appCtl, oldPol, newPol, now, cbFile, encCfg, inputs.known)
 	for mac, target := range curAliases {
 		if target == from {
 			pendingArchive.RedirectedAliases = append(pendingArchive.RedirectedAliases, mac)
@@ -1205,8 +1204,12 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 			warn("%s", message)
 		}
 	}
-	if s.markKnownIfOldKnown(from, to) {
-		mig["known_devices"] = true
+	if pendingArchive.FromSnap.KnownMarkedAt > 0 {
+		if err := alert.MarkKnown(alert.NewConfig(h), to); err != nil {
+			warn("已知设备标记未迁移，待核对")
+		} else {
+			mig["known_devices"] = true
+		}
 	}
 	if err := s.macMergeAfterMerge(from, to); err != nil {
 		warn("mac_merge_suggestions: %v", err)
@@ -1359,27 +1362,6 @@ func revertCtlUsageTransfer(dst *ctlDevState, tr macUsageTransfer) {
 	if tr.InheritedMonth && dst.AlertedMonth == firstNonEmptyStr(tr.AlertedMonth, tr.MonthKey) {
 		dst.AlertedMonth = ""
 	}
-}
-
-// markKnownIfOldKnown 旧 MAC 在陌生设备账本里被标记过"认识" → 新 MAC 也标记。
-func (s *server) markKnownIfOldKnown(from, to string) bool {
-	cfg := alert.NewConfig(s.hncDir)
-	b, err := os.ReadFile(cfg.KnownDevicesPath)
-	if err != nil {
-		return false
-	}
-	var kf struct {
-		MACs map[string]struct {
-			MarkedKnownAt int64 `json:"marked_known_at"`
-		} `json:"macs"`
-	}
-	if json.Unmarshal(b, &kf) != nil {
-		return false
-	}
-	if e, ok := kf.MACs[from]; !ok || e.MarkedKnownAt == 0 {
-		return false
-	}
-	return alert.MarkKnown(cfg, to) == nil
 }
 
 // macMergeAfterMerge 画像并入新 MAC; 与这两个 MAC 相关的建议清掉。
@@ -1586,102 +1568,28 @@ func cloneIdentMap(m map[string]interface{}) map[string]interface{} {
 	return cp
 }
 
-var knownDevicesRestoreMu sync.Mutex
-
-func withKnownDevicesFlock(knownPath string, fn func()) {
-	knownDevicesRestoreMu.Lock()
-	defer knownDevicesRestoreMu.Unlock()
-	if knownPath == "" {
-		fn()
-		return
-	}
-	dir := filepath.Dir(knownPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		fn()
-		return
-	}
-	lockPath := filepath.Join(dir, ".known_devices.lock")
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		fn()
-		return
-	}
-	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
-		fn()
-		return
-	}
-	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
-	fn()
-}
-
-func readKnownDeviceSnap(hncDir, mac string) (existed bool, firstSeen, markedAt int64) {
-	cfg := alert.NewConfig(hncDir)
-	b, err := os.ReadFile(cfg.KnownDevicesPath)
+// 旧版调用只查询一个标记。迁移准备阶段必须经 KnownDevices 检查整个账本。
+func readKnownDeviceSnap(dir, mac string) (bool, int64, int64) {
+	known, err := alert.KnownDevices(alert.NewConfig(dir))
 	if err != nil {
 		return false, 0, 0
 	}
-	var kf struct {
-		MACs map[string]struct {
-			FirstSeen     int64 `json:"first_seen"`
-			MarkedKnownAt int64 `json:"marked_known_at"`
-		} `json:"macs"`
-	}
-	if json.Unmarshal(b, &kf) != nil || kf.MACs == nil {
-		return false, 0, 0
-	}
-	e, ok := kf.MACs[mac]
-	if !ok {
-		return false, 0, 0
-	}
-	return true, e.FirstSeen, e.MarkedKnownAt
+	e, ok := known[mac]
+	return ok, e.FirstSeen, e.MarkedKnownAt
 }
 
-func restoreKnownDevicesAfterUnmerge(hncDir, from string, fromSnap macDeviceSnap, to string, toBefore macDeviceSnap) {
+func restoreKnownDevicesAfterUnmerge(hncDir, from string, fromSnap macDeviceSnap, to string, toBefore macDeviceSnap) error {
 	cfg := alert.NewConfig(hncDir)
-	if _, err := os.Stat(cfg.KnownDevicesPath); os.IsNotExist(err) && !fromSnap.KnownExisted && !toBefore.KnownExisted {
-		return
+	if _, err := os.Lstat(cfg.KnownDevicesPath); os.IsNotExist(err) && !fromSnap.KnownExisted && !toBefore.KnownExisted {
+		return nil
 	}
-	withKnownDevicesFlock(cfg.KnownDevicesPath, func() {
-		raw := readJSONMap(cfg.KnownDevicesPath)
-		if raw == nil {
-			if !fromSnap.KnownExisted && !toBefore.KnownExisted {
-				return
-			}
-			raw = map[string]interface{}{"version": 1, "macs": map[string]interface{}{}}
+	record := func(snap macDeviceSnap) *alert.KnownDevice {
+		if !snap.KnownExisted {
+			return nil
 		}
-		macs, _ := raw["macs"].(map[string]interface{})
-		if macs == nil {
-			macs = map[string]interface{}{}
-			raw["macs"] = macs
-		}
-		applyOne := func(mac string, sn macDeviceSnap) {
-			if !sn.KnownExisted {
-				delete(macs, mac)
-				return
-			}
-			entry := map[string]interface{}{}
-			if prev, ok := macs[mac].(map[string]interface{}); ok && prev != nil {
-				for k, v := range prev {
-					entry[k] = v
-				}
-			}
-			if sn.KnownFirstSeen > 0 {
-				entry["first_seen"] = sn.KnownFirstSeen
-			}
-			if sn.KnownMarkedAt > 0 {
-				entry["marked_known_at"] = sn.KnownMarkedAt
-			} else {
-				delete(entry, "marked_known_at")
-			}
-			macs[mac] = entry
-		}
-		applyOne(to, toBefore)
-		applyOne(from, fromSnap)
-		if b, err := json.MarshalIndent(raw, "", "  "); err == nil {
-			_ = discoverWriteAtomic(cfg.KnownDevicesPath, b)
-		}
-	})
+		return &alert.KnownDevice{FirstSeen: snap.KnownFirstSeen, MarkedKnownAt: snap.KnownMarkedAt}
+	}
+	return alert.RestoreKnown(cfg, map[string]*alert.KnownDevice{from: record(fromSnap), to: record(toBefore)})
 }
 
 func (s *server) buildMergeArchiveBeforeCommit(
@@ -1692,7 +1600,7 @@ func (s *server) buildMergeArchiveBeforeCommit(
 	appLim AppLimitFile,
 	appCtl appControlsFile,
 	oldPol, newPol *devicePolicy,
-	now time.Time, cbFile connBlockFile, encCfg encdnsConf,
+	now time.Time, cbFile connBlockFile, encCfg encdnsConf, known map[string]alert.KnownDevice,
 ) *macMergeArchive {
 	h := s.hncDir
 
@@ -1716,7 +1624,8 @@ func (s *server) buildMergeArchiveBeforeCommit(
 		sn := mergeDeviceSettings(mac, want, obs, names, idents, appLim, appCtl, cbFile, encCfg, pol)
 		sn.CtlState = ctl
 		sn.Profile = prof
-		sn.KnownExisted, sn.KnownFirstSeen, sn.KnownMarkedAt = readKnownDeviceSnap(h, mac)
+		e, ok := known[mac]
+		sn.KnownExisted, sn.KnownFirstSeen, sn.KnownMarkedAt = ok, e.FirstSeen, e.MarkedKnownAt
 		return sn
 	}
 
@@ -2290,6 +2199,13 @@ func (s *server) deviceUnmerge(from, to string, auto bool, now time.Time) (*unme
 			}
 		}
 
+		if !incomplete {
+			if err := restoreKnownDevicesAfterUnmerge(h, from, arch.FromSnap, to, arch.ToBefore); err != nil {
+				configFail("known_devices", err)
+			} else {
+				restoredSet["known_devices"] = true
+			}
+		}
 		if incomplete {
 			return res, &mergeErr{"unmerge failed", "拆分写入未完成，已保留绑定和归档"}
 		}
@@ -2312,8 +2228,6 @@ func (s *server) deviceUnmerge(from, to string, auto bool, now time.Time) (*unme
 		if s.limitCtl != nil {
 			restoredSet["limit_policies"], restoredSet["limit_ctl_state"] = true, true
 		}
-		restoreKnownDevicesAfterUnmerge(h, from, arch.FromSnap, to, arch.ToBefore)
-		restoredSet["known_devices"] = true
 		if err := removeMacMergeArchive(h, from, to, nowU); err != nil {
 			warn("mac_merge_archives: %v", err)
 		}

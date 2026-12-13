@@ -655,8 +655,11 @@ func actionRMACTrust(s *server, p map[string]string) actionResp {
 	if !validMAC(mac) {
 		return actionResp{OK: false, Error: "bad params", Detail: "invalid mac"}
 	}
-	_ = actionAlertMarkKnown(s.hncDir, map[string]string{"mac": mac})
-	return actionResp{OK: true, Detail: "known " + mac}
+	r := actionAlertMarkKnown(s.hncDir, map[string]string{"mac": mac})
+	if !r.OK {
+		return r.withStatus(actionStatusFailed).withStep("config", actionStepFailed)
+	}
+	return r.withStatus(actionStatusVerified).withStep("config", actionStepVerified)
 }
 
 func actionClientIsolationSet(s *server, p map[string]string) actionResp {
