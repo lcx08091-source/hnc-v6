@@ -1743,6 +1743,8 @@ func parseNonNegFloat(s string, max float64) (float64, error) {
 	return f, nil
 }
 
+// 历史文件与手动规则允许到 maxRateKbit。新增配额和时段仍遵循 API 的
+// 十进制 10000 Mbps 上限，不因本次校验收紧丢弃既有配置。
 func validRateMbps(f float64) bool {
 	return f == 0 || (f*1000 >= minRateKbit && f*1000 <= maxRateKbit)
 }
@@ -1786,11 +1788,11 @@ func (c *limitCtl) actionQuotaSet(p map[string]string) actionResp {
 	if act != "throttle" && act != "block" {
 		return actionResp{OK: false, Error: "bad params", Detail: "action must be throttle|block"}
 	}
-	tdn, err := parseNonNegFloat(p["throttle_mbps"], 1e7)
+	tdn, err := parseNonNegFloat(p["throttle_mbps"], 10000)
 	if err != nil || !validRateMbps(tdn) {
 		return actionResp{OK: false, Error: "bad params", Detail: "throttle_mbps must be 0 or 0.064-10000"}
 	}
-	tup, err := parseNonNegFloat(p["throttle_up_mbps"], 1e7)
+	tup, err := parseNonNegFloat(p["throttle_up_mbps"], 10000)
 	if err != nil || !validRateMbps(tup) {
 		return actionResp{OK: false, Error: "bad params", Detail: "throttle_up_mbps must be 0 or 0.064-10000"}
 	}
@@ -1875,6 +1877,11 @@ func parseWindows(raw string) ([]schedWindow, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&ws); err != nil {
 		return nil, fmt.Errorf("windows must be a JSON array: %v", err)
+	}
+	for i, w := range ws {
+		if w.DownMbps > 10000 || w.UpMbps > 10000 {
+			return nil, fmt.Errorf("window %d: down_mbps/up_mbps must be <= 10000", i)
+		}
 	}
 	return validateWindows(ws)
 }
