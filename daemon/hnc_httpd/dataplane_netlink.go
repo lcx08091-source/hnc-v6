@@ -1239,40 +1239,18 @@ func nlUpsertDeviceHTBWithDir(
 		dpStats.nlErrors.Add(1)
 		return err
 	}
-	hasRoot := false
-	hasLeaf := false
-	var leafKind string
-	for _, q := range qdiscs {
-		if q.handle == rtnlHtbRootMaj && q.kind == "htb" {
-			hasRoot = true
-		}
-		if q.parent == classHandle {
-			hasLeaf = true
-			leafKind = q.kind
-		}
-	}
-	if !hasRoot {
-		seq := rtnlNextSeq()
-		if err := rtnlSendAndWaitAck(fd, buildHTBRootQdiscMsg(seq, ifindex, rtnlDefMinor), seq); err != nil && !errors.Is(err, syscall.EEXIST) {
-			dpStats.nlErrors.Add(1)
-			return fmt.Errorf("nlUpsertDeviceHTB: auto-init root htb failed: %w", err)
-		}
-	}
-
 	classes, err := nlDumpHTBClassStatsOnSocket(fd, ifindex)
 	if err != nil {
 		dpStats.nlErrors.Add(1)
 		return err
 	}
 	tickInUsec := readPschedTickInUsec()
-	if _, ok := classes["1:1"]; !ok {
-		rootBurst := hncBurstBytesForRate(DefaultHTBRootRateBps, false)
-		seq := rtnlNextSeq()
-		req := buildHTBClassUpsertMsg(seq, ifindex, rtnlHtbRootMaj, rtnlHtbRootCls, DefaultHTBRootRateBps, DefaultHTBRootRateBps, rootBurst, rootBurst, DefaultHTBRootQuantumB, 0, tickInUsec)
-		if err := rtnlSendAndWaitAck(fd, req, seq); err != nil {
-			dpStats.nlErrors.Add(1)
-			return fmt.Errorf("nlUpsertDeviceHTB: ensure parent 1:1 failed: %w", err)
-		}
+	target, err := inspectRootDevice(fd, ifindex, hncDir, classMinor, markVal, markMask, qdiscs, classes)
+	if err != nil {
+		return err
+	}
+	if target.uplink != isUplink {
+		return errors.New("tc: device direction mismatch")
 	}
 
 	hasChildren := false
@@ -1280,6 +1258,14 @@ func nlUpsertDeviceHTBWithDir(
 		if st.ParentRaw == classHandle {
 			hasChildren = true
 			break
+		}
+	}
+
+	aqmMode := readTCLeafAQMMode(hncDir)
+	var leafMajor uint32
+	if !hasChildren {
+		if leafMajor, err = deviceLeafTarget(qdiscs, classHandle, isUplink, aqmMode); err != nil {
+			return err
 		}
 	}
 
@@ -1291,17 +1277,21 @@ func nlUpsertDeviceHTBWithDir(
 		return fmt.Errorf("nlUpsertDeviceHTB: upsert class %s failed: %w", formatTCHandle(classHandle), err)
 	}
 
-	// 2. 当该类无子类且非 netem 延迟队列时, 按 tc_leaf_aqm 配置挂载缩放 pfifo 或自适应低延迟叶子
-	aqmMode := readTCLeafAQMMode(hncDir)
-	needLeafUpdate := !hasLeaf ||
-		(leafKind != "netem" && leafKind != "cake" && aqmMode == "off" && leafKind != "pfifo") ||
-		(leafKind != "netem" && aqmMode != "off" && (leafKind == "pfifo" || leafKind == "pfifo_fast"))
-	if !hasChildren && needLeafUpdate {
-		leafMajor := uint32(0x2000+(uint32(classMinor)&0x0fff)) << 16
-		if isUplink {
-			leafMajor = uint32(0x3000+(uint32(classMinor)&0x0fff)) << 16
+	if !target.exists {
+		if err := writeFileAtomicWithPerm(target.marker, []byte(fmt.Sprintf("%x\n", classMinor)), 0600); err != nil {
+			seq := rtnlNextSeq()
+			del := rtnlBuildTCMsg(rtnlDelTClass, rtnlFRequest|rtnlFAck, seq, ifindex, classHandle, rtnlHtbRootCls, 0, nil)
+			return errors.Join(fmt.Errorf("tc: save ownership: %w", err), rtnlSendAndWaitAck(fd, del, seq))
 		}
-		_ = nlAttachAdaptiveLeafQdiscWithMode(fd, ifindex, classHandle, leafMajor, ceilBps, aqmMode)
+	}
+
+	// 新建类若内核不支持显式叶子可使用内核默认队列。已有叶子切换失败须报告，
+	// 不能将未生效的切换视作完成。
+	if leafMajor != 0 {
+		leaf := nlAttachAdaptiveLeafQdiscWithMode(fd, ifindex, classHandle, leafMajor, ceilBps, aqmMode)
+		if target.exists && leaf == "kernel_default" {
+			return errors.New("tc: cannot switch leaf qdisc")
+		}
 	}
 
 	// 3. 下发带正交掩码 fw 过滤器 (TCA_FW_CLASSID + TCA_FW_MASK = 0x00ff0000)
@@ -1323,27 +1313,31 @@ func nlUpsertDeviceHTBWithDir(
 		}
 	}
 
-	// 4. 下发 IPv4 u32 dst(下行) / src(上行) 过滤器 (每设备独占 prio, 先删旧规则防 DHCP 换 IP 堆积)
+	// 只删除前置快照中归属于本设备的精确句柄，不按整个优先级删除。
 	u32OK := false
-	if parsedIP4 != nil {
-		u32Prio := u32FilterPrioForMinor(classMinor)
-		seqDel := rtnlNextSeq()
-		delMsg := buildDelFilterMsg(seqDel, ifindex, rtnlHtbRootMaj, 0, u32Prio, rtnlEthPIP, "")
-		_ = rtnlSendAndWaitAck(fd, delMsg, seqDel)
-
-		seqU32 := rtnlNextSeq()
-		u32Msg, err := buildU32IPv4FilterMsg(seqU32, ifindex, rtnlHtbRootMaj, u32Prio, parsedIP4, isUplink, classHandle)
-		if err != nil {
-			dpStats.nlErrors.Add(1)
+	for _, f := range target.current {
+		if f.Kind != "u32" || f.Protocol != rtnlEthPIP {
+			continue
+		}
+		if !u32OK && ipv4 != "" && (f.Source == ipv4 || f.Destination == ipv4) {
+			u32OK = true
+			continue
+		}
+		if err := deleteRootFilter(fd, ifindex, f); err != nil {
 			return err
 		}
-		if err := rtnlSendAndWaitAck(fd, u32Msg, seqU32); err != nil {
-			if !fwOK {
-				dpStats.nlErrors.Add(1)
-				return fmt.Errorf("nlUpsertDeviceHTB: both fw and u32 filters failed on ifindex=%d: %w", ifindex, err)
-			}
-		} else {
+	}
+	if parsedIP4 != nil && !u32OK {
+		seqU32 := rtnlNextSeq()
+		msg, err := buildU32IPv4FilterMsg(seqU32, ifindex, rtnlHtbRootMaj, u32FilterPrioForMinor(classMinor), parsedIP4, isUplink, classHandle)
+		if err != nil {
+			return err
+		}
+		if err := rtnlSendAndWaitAck(fd, msg, seqU32); err == nil {
 			u32OK = true
+		} else if !fwOK {
+			dpStats.nlErrors.Add(1)
+			return fmt.Errorf("nlUpsertDeviceHTB: both fw and u32 filters failed on ifindex=%d: %w", ifindex, err)
 		}
 	}
 
@@ -1351,7 +1345,7 @@ func nlUpsertDeviceHTBWithDir(
 		dpStats.nlErrors.Add(1)
 		return fmt.Errorf("nlUpsertDeviceHTB: failed to attach fw filter for mark=0x%x/0x%x", markVal, markMask)
 	}
-	return nil
+	return target.readBack(fd, ifindex, ipv4, true)
 }
 
 func u32FilterPrioForMinor(classMinor uint16) uint16 {
@@ -1398,7 +1392,7 @@ func deviceFWDeleteSpecs() [][2]uint16 {
 }
 
 // nlDeleteDeviceHTB 幂等卸载指定设备的 u32 过滤器、fw 过滤器及 HTB 类。
-func nlDeleteDeviceHTB(ifindex int, classMinor uint16, markVal, markMask uint32) error {
+func nlDeleteDeviceHTB(hncDir string, ifindex int, classMinor uint16, markVal, markMask uint32) error {
 	if ifindex <= 0 || classMinor == 0 || classMinor == 1 || classMinor == rtnlDefMinor {
 		return fmt.Errorf("nlDeleteDeviceHTB: invalid target ifindex=%d minor=0x%x", ifindex, classMinor)
 	}
@@ -1411,26 +1405,47 @@ func nlDeleteDeviceHTB(ifindex int, classMinor uint16, markVal, markMask uint32)
 	}
 	defer syscall.Close(fd)
 
-	u32Prio := u32FilterPrioForMinor(classMinor)
-	seq := rtnlNextSeq()
-	_ = rtnlSendAndWaitAck(fd, buildDelFilterMsg(seq, ifindex, rtnlHtbRootMaj, 0, u32Prio, rtnlEthPIP, ""), seq)
-	if mid, ok := midFromHTBClassMinor(classMinor); ok {
-		seqV6 := rtnlNextSeq()
-		_ = rtnlSendAndWaitAck(fd, buildDelFilterMsg(seqV6, ifindex, rtnlHtbRootMaj, 0, uint16(200+mid), rtnlEthPIPv6, ""), seqV6)
+	qdiscs, err := rtnlDumpQdiscsOnSocket(fd, ifindex)
+	if err != nil {
+		return err
 	}
-
-	if h := markVal & markMask; h != 0 {
-		for _, spec := range deviceFWDeleteSpecs() {
-			s := rtnlNextSeq()
-			_ = rtnlSendAndWaitAck(fd, buildDelFilterMsg(s, ifindex, rtnlHtbRootMaj, h, spec[0], spec[1], "fw"), s)
+	classes, err := nlDumpHTBClassStatsOnSocket(fd, ifindex)
+	if err != nil {
+		return err
+	}
+	target, err := inspectRootDevice(fd, ifindex, hncDir, classMinor, markVal, markMask, qdiscs, classes)
+	if err != nil {
+		return err
+	}
+	for _, c := range classes {
+		if c.ParentRaw == target.classID {
+			return fmt.Errorf("tc: cannot clear device 1:%x with active children", classMinor)
 		}
 	}
-
-	classHandle := rtnlHtbRootMaj | uint32(classMinor)
-	seqDelCls := rtnlNextSeq()
-	delCls := rtnlBuildTCMsg(rtnlDelTClass, rtnlFRequest|rtnlFAck, seqDelCls, ifindex, classHandle, rtnlHtbRootCls, 0, nil)
-	if err := rtnlSendAndWaitAck(fd, delCls, seqDelCls); !isIgnorableDelErr(err) {
-		return fmt.Errorf("nlDeleteDeviceHTB: delete class %s failed: %w", formatTCHandle(classHandle), err)
+	for _, f := range target.current {
+		if err := deleteRootFilter(fd, ifindex, f); err != nil {
+			return err
+		}
+	}
+	if err := target.readBack(fd, ifindex, "", false); err != nil {
+		return err
+	}
+	if target.exists {
+		seq := rtnlNextSeq()
+		del := rtnlBuildTCMsg(rtnlDelTClass, rtnlFRequest|rtnlFAck, seq, ifindex, target.classID, rtnlHtbRootCls, 0, nil)
+		if err := rtnlSendAndWaitAck(fd, del, seq); !limitDelAbsent(err) {
+			return fmt.Errorf("tc: delete class %s: %w", formatTCHandle(target.classID), err)
+		}
+	}
+	classes, err = nlDumpHTBClassStatsOnSocket(fd, ifindex)
+	if err != nil {
+		return err
+	}
+	if _, ok := classes[formatTCHandle(target.classID)]; ok {
+		return errors.New("tc: device class remains")
+	}
+	if err := os.Remove(target.marker); err != nil && !os.IsNotExist(err) {
+		return err
 	}
 	return nil
 }

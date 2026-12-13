@@ -124,7 +124,7 @@ func (k *hnc08Kernel) upsert(_ string, ifidx int, minor uint16, rateBps, _ uint6
 	return nil
 }
 
-func (k *hnc08Kernel) del(ifidx int, minor uint16, _, _ uint32) error {
+func (k *hnc08Kernel) del(_ string, ifidx int, minor uint16, _, _ uint32) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	c := hnc08Call{Ifidx: ifidx, Minor: minor}
