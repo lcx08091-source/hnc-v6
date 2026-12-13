@@ -2369,6 +2369,11 @@ func (s *server) apiBackupPost(w http.ResponseWriter, r *http.Request) {
 	if !s.lockActionForHTTP(w, r) {
 		return
 	}
+	// 连接封锁、WebUI 及加密 DNS 可能依次重放，另含原生策略和写后回读。
+	if !setActionWriteBudget(w, 240*time.Second) {
+		s.actionMu.Unlock()
+		return
+	}
 	restored, rErr := restoreValidatedBackupBundle(s.hncDir, canonMap, s)
 	if rErr != nil && !errors.Is(rErr, errBackupWatchdog) {
 		s.actionMu.Unlock()

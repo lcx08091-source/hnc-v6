@@ -288,3 +288,32 @@ func TestManualRepair620GuardReceipt(t *testing.T) {
 		})
 	}
 }
+
+func TestControlBudget620(t *testing.T) {
+	for _, action := range []string{"debug_bundle", "cleanup_rules", "encdns_set", "conn_block_add", "conn_block_del", "app_time_limit_set", "app_time_limit_del", "category_block_set", "device_merge", "device_unmerge", "native"} {
+		t.Run(action, func(t *testing.T) {
+			s := newServer(t.TempDir())
+			w := &repairResponse620{ResponseRecorder: httptest.NewRecorder(), err: errors.New("transport unavailable")}
+			if action == "native" {
+				s.apiV6NativeSubtreesPost(w, repairReq620(`{"action":"full_restore"}`))
+			} else {
+				s.handleAction(w, repairReq620(fmt.Sprintf(`{"action":%q}`, action)))
+			}
+			if w.Code != 503 || w.deadline.IsZero() || !strings.Contains(w.Body.String(), "response unavailable") {
+				t.Errorf("got status %d %s", w.Code, w.Body.String())
+			}
+			if s.manualRepair.Load() || !s.actionMu.TryLock() {
+				t.Fatal("failed deadline retained lock")
+			}
+			s.actionMu.Unlock()
+		})
+	}
+	s := newServer(t.TempDir())
+	debugBundleMu.Lock()
+	defer debugBundleMu.Unlock()
+	w := &repairResponse620{ResponseRecorder: httptest.NewRecorder()}
+	s.handleAction(w, repairReq620(`{"action":"debug_bundle"}`))
+	if rem := time.Until(w.deadline); rem < 95*time.Second || rem > 101*time.Second || w.Code != 409 {
+		t.Fatalf("duplicate debug bundle status=%d budget=%s %s", w.Code, rem, w.Body.String())
+	}
+}

@@ -65,6 +65,26 @@ func (s *server) rejectExpiredAction(w http.ResponseWriter, r *http.Request) boo
 	return false
 }
 
+// 延长个别有明确耗时上界的响应，避免已写入配置后才被普通 HTTP 写时限截断。
+// 无底层连接的内存记录器不实现 deadline。真实连接设置失败应在提交前退出。
+func setActionWriteBudget(w http.ResponseWriter, budget time.Duration) bool {
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(budget)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		writeActionResp(w, http.StatusServiceUnavailable, actionResp{Error: "response unavailable", Detail: "无法设置响应超时，本次操作未执行"})
+		return false
+	}
+	return true
+}
+
+func prepareControlResponse(w http.ResponseWriter, name string) bool {
+	switch name {
+	case "debug_bundle":
+		return setActionWriteBudget(w, 100*time.Second)
+	case "cleanup_rules", "encdns_set", "conn_block_add", "conn_block_del", "app_time_limit_set", "app_time_limit_del", "category_block_set", "device_merge", "device_unmerge":
+		return setActionWriteBudget(w, 90*time.Second)
+	}
+	return true
+}
+
 // 恢复可能涉及多台设备。只延长已获得独占权的这次响应，保留普通请求的写超时。
 // 不让其它点击在长事务后突然写入，也不排队启动第二次全量恢复。
 func (s *server) lockRepairForHTTP(w http.ResponseWriter, r *http.Request) bool {
@@ -72,9 +92,8 @@ func (s *server) lockRepairForHTTP(w http.ResponseWriter, r *http.Request) bool 
 		writeActionResp(w, http.StatusConflict, actionResp{Error: "repair_busy", Detail: "有其他操作正在提交，请稍后再修复限速"})
 		return false
 	}
-	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(170 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	if !setActionWriteBudget(w, 170*time.Second) {
 		s.actionMu.Unlock()
-		writeActionResp(w, http.StatusServiceUnavailable, actionResp{Error: "repair unavailable", Detail: "无法设置修复超时，本次操作未执行"})
 		return false
 	}
 	if s.rejectExpiredAction(w, r) {

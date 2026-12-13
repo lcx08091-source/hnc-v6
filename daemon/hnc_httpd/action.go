@@ -220,6 +220,9 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !prepareControlResponse(w, req.Action) {
+		return
+	}
 	// DPI 规则包有独立的跨进程锁和总时限；慢速下载不应阻塞限速和撤销。
 	if req.Action == "dpi_rules_update" {
 		resp, handled := simInterceptAction(s, req.Action, req.Params)
@@ -281,10 +284,7 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 	// 避免阻塞后台 autorate 与其他实时设备控制按钮长达 90 秒。
 	if req.Action == "debug_bundle" {
 		resp := runDebugBundleIsolated(s.hncDir)
-		st := http.StatusOK
-		if !resp.OK {
-			st = http.StatusInternalServerError
-		}
+		st := actionHTTPStatus(resp)
 		auditLog(s.hncDir, tid, req.Action, redactSensitive(req.Params),
 			map[bool]string{true: "ok", false: "error"}[resp.OK], resp.Error+resp.Detail)
 		writeActionResp(w, st, resp)
@@ -1197,7 +1197,9 @@ const (
 var debugBundleMu sync.Mutex
 
 func runDebugBundleIsolated(hncDir string) actionResp {
-	debugBundleMu.Lock()
+	if !debugBundleMu.TryLock() {
+		return actionResp{Error: "conflict", Detail: "诊断包仍在生成中，本次请求未执行"}
+	}
 	defer debugBundleMu.Unlock()
 	return actionDebugBundle(hncDir)
 }
@@ -1267,7 +1269,7 @@ func runBinInnerContext(parent context.Context, hncDir, script string, args ...s
 		timeoutSec = 30
 	case "webui_guard.sh": // v5.22: 白名单最多 32 条 × v4/v6 每条一次 exec
 		timeoutSec = 30
-	case "encdns_sync.sh": // v5.21: strict 档数百条 iptables 规则(每条一次 exec)
+	case "encdns_sync.sh", "connblock_sync.sh": // 按规则和协议栈同步，旧设备逐条调用
 		timeoutSec = 60
 	case "hnc_offload_guard.sh": // v5.18: apply 含 check_offload 5s 采样 + hotspotd IPC
 		timeoutSec = 25
