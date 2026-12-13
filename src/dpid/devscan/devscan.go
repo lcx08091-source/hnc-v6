@@ -692,6 +692,17 @@ func (t *Table) RenderJSON(stats map[string][2]int64, blacklist map[string]bool)
 	return b[:len(b)-1] // Encoder 会补一个换行, 去掉(C 的输出没有)
 }
 
+// SnapshotLastSeen 仅复制在线表已有的观测时间，不把计数刷新和改名当成活跃。
+func (t *Table) SnapshotLastSeen() map[string]int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make(map[string]int64, len(t.devs))
+	for mac, d := range t.devs {
+		out[mac] = d.LastSeen
+	}
+	return out
+}
+
 // SnapshotMACIP 拷贝当前在线设备的 MAC(小写) → IPv4 映射, 供纯 Go 流量统计聚合双栈字节。
 func (t *Table) SnapshotMACIP() map[string]string {
 	t.mu.Lock()

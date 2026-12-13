@@ -51,7 +51,12 @@ func (j *staleCleanupJob) tick(ctx context.Context, workers *sync.WaitGroup, roo
 		defer cancel()
 		started := time.Now()
 		// 后台任务不得更新主循环心跳，进程组和输出上限与其他动作一致。
-		result := invokeAction(run, root, filepath.Join(root, "bin", "watchdog.sh"), action)
+		var result actionResult
+		if err := prepareRuleCleanup(root); err != nil {
+			result = actionResult{exitCode: 14, err: err}
+		} else {
+			result = invokeAction(run, root, filepath.Join(root, "bin", "watchdog.sh"), action)
+		}
 		wdActions.record(action, result.exitCode, result.err, time.Since(started).Seconds()*1000, time.Now())
 		done <- result
 	})

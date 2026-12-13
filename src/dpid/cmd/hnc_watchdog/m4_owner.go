@@ -944,8 +944,19 @@ func (r *m4GoRunner) writeDevicesAtomic(b []byte) error {
 	if m4DevicesFlat != "" && r != nil && r.table != nil {
 		flat = r.table.RenderFlat()
 	}
+	track := r != nil && r.table != nil
+	if track {
+		m4Seen.paths(filepath.Dir(m4DevicesJSON), filepath.Dir(m4RefreshAckFile))
+	}
 	if err := writeDevicesPayloadLocked(b, flat); err != nil {
+		if track {
+			m4Seen.suspend(seenBootSec(), err)
+		}
 		return err
+	}
+	if track {
+		// 维护用的派生记录失败只暂停自动清理。权威在线表仍可供页面和控制操作读取。
+		m4Seen.update(time.Now().Unix(), seenBootSec(), r.table.SnapshotLastSeen(), false)
 	}
 	// 仅确认设备表已写入后通知，避免反复刷新流量或名称也唤醒巡检。
 	if r != nil && r.table != nil && (r.stopCtx == nil || r.stopCtx.Err() == nil) {
@@ -1615,7 +1626,7 @@ func parseStatsAllLines(raw string) map[string][2]int64 {
 // readBlacklist 读 rules.json 的 blacklist(JSON 解析, 失败 = 空)。
 func readBlacklist() map[string]bool {
 	out := map[string]bool{}
-	b, err := os.ReadFile(rulesJSONPath)
+	b, err := readWDFile(rulesJSONPath, 16<<20)
 	if err != nil {
 		return out
 	}
