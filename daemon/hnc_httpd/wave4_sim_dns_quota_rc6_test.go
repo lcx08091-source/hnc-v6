@@ -177,7 +177,7 @@ func TestWave4RC6SharedInfraMultiTenantAndAlipayGuard(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "run", "ip_app_map.json"), []byte(ipAppJSON), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	writeStub(t, dir, "connblock_sync.sh", "echo CONN_BLOCK=on\n")
+	filterStubConn(t, dir)
 
 	s := newServer(dir)
 	mac := "aa:bb:cc:00:00:88"
@@ -243,7 +243,7 @@ func TestWave4RC6SharedInfraMultiTenantAndAlipayGuard(t *testing.T) {
 		"203.0.113.40 github", // docs.github.io -> 多租户托管后缀, 跳过
 		"203.0.113.99 github", // 未在共享名单 -> 保留
 	}, "\n") + "\n"
-	if err := os.WriteFile(filepath.Join(dir, "run", "ip_app_map.flat"), []byte(strings.ReplaceAll(ipAppFlat,"\n"," "+mac+"\n")), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "run", "ip_app_map.flat"), []byte(strings.ReplaceAll(ipAppFlat, "\n", " "+mac+"\n")), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "data", "rules.json"), []byte(`{"devices":{}}`), 0o644); err != nil {
@@ -549,7 +549,7 @@ func TestRC7DualSimBillingDayMigrationDNSKeepaliveAndUserAppRules(t *testing.T) 
 	// 3. B036: user:xxx 自定义应用规则打通应用限速(actionAppLimitSet + apiAppLimits)与应用时长派生阻断(connBlockDerived)
 	resetAppTimeGlobals(t)
 	t.Setenv("HNC_DIR", dir)
-	writeStub(t, dir, "connblock_sync.sh", "echo CONN_BLOCK=on\n")
+	filterStubConn(t, dir)
 	writeStub(t, dir, "apply_app_limits.sh", "exit 0\n")
 
 	userRulesJSON := `{"schema":1,"rules":[

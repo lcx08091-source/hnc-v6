@@ -120,7 +120,7 @@ func TestConnBlocksDNSList(t *testing.T) {
 	for _, d := range []string{"data", "run", "bin"} {
 		_ = os.MkdirAll(filepath.Join(dir, d), 0o755)
 	}
-	writeStub(t, dir, "connblock_sync.sh", "echo CONN_BLOCK=on rules=0 dns=$(wc -l < \"$HNC_DIR/run/conn_blocks.dns\") dns_layer=1\n")
+	filterStubConn(t, dir)
 	s := newServer(dir)
 	mac := "aa:bb:cc:00:00:01"
 	if r := actionConnBlockAdd(s, map[string]string{"mac": mac, "kind": "domain", "value": "*.Douyin.com"}); !r.OK || !strings.Contains(r.Detail, "dns=1") {

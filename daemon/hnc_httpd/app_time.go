@@ -463,10 +463,11 @@ var appCtlMu sync.Mutex
 func appControlsPath(hncDir string) string { return filepath.Join(hncDir, "data", "app_controls.json") }
 
 func loadAppControls(hncDir string) appControlsFile {
-	var f appControlsFile
-	if b, err := os.ReadFile(appControlsPath(hncDir)); err == nil {
-		_ = json.Unmarshal(b, &f)
+	b, err := filterConfigBytes(hncDir, appControlsPath(hncDir), false)
+	if err != nil {
+		return appControlsFile{}
 	}
+	f, _ := decodeAppControls(b)
 	return f
 }
 
@@ -998,24 +999,60 @@ func (s *server) appKnownUserApp(appID string) (string, bool) {
 	return "", false
 }
 
-// appCtlResync 配置变了: 重新展开(结果没变不跑脚本)
-func (s *server) appCtlResync() actionResp {
+// 模拟设备只保存配置，真实设备重算派生项；上一次在落盘后失败时，同值也可重试。
+func (s *server) editAppControls(mac string, edit func(*appControlsFile) actionResp) actionResp {
 	connBlockMu.Lock()
 	defer connBlockMu.Unlock()
-	out, err := s.connBlockSyncLocked(false)
+	appCtlMu.Lock()
+	dir := s.hncDir
+	unlock, err := acquireCrossProcJSONLock(dir)
 	if err != nil {
-		return actionResp{OK: false, Error: "sync failed", Detail: out}
+		appCtlMu.Unlock()
+		return filterRejected("write failed", err.Error())
 	}
-	return actionResp{OK: true, Detail: out}
-}
-
-// appCtlResyncFor 模拟设备(sim.go 放行的配置类动作)只存配置、不重跑同步: 它的派生项
-// 在 connBlocksEffective 里本来就被滤掉, 真实设备的展开结果不会变。
-func (s *server) appCtlResyncFor(mac string) actionResp {
+	prev := lastFilterSync(dir, connSyncFile)
+	x, err := readConnSources(dir, prev)
+	if err != nil {
+		unlock()
+		appCtlMu.Unlock()
+		return filterRejected("read failed", err.Error())
+	}
+	result := edit(&x.apps)
+	if !result.OK && !(result.Error == "not found" && prev.State != "" && prev.State != actionStepVerified) {
+		unlock()
+		appCtlMu.Unlock()
+		return result
+	}
+	if result.OK && result.Detail != "no change" {
+		if x.apps.TimeLimits == nil {
+			x.apps.TimeLimits = []appTimeLimit{}
+		}
+		if x.apps.CategoryBlocks == nil {
+			x.apps.CategoryBlocks = []categoryBlock{}
+		}
+		var b []byte
+		b, err = json.MarshalIndent(x.apps, "", "  ")
+		if err == nil {
+			err = commitFilterConfig(dir, appControlsPath(dir), x.appData, b)
+		}
+		x.appData = b
+	}
+	unlock()
+	appCtlMu.Unlock()
+	if err != nil {
+		return filterRejected("write failed", err.Error())
+	}
 	if dpiCtlSkipMAC(mac) {
-		return actionResp{OK: true, Detail: "模拟设备: 已保存(只显示, 不下发)"}
+		return actionResp{OK: true, Status: actionStatusApplied, Detail: "模拟设备: 已保存(只显示, 不下发)"}.withStep("config", actionStepVerified).withStep("firewall", actionStepSkipped)
 	}
-	return s.appCtlResync()
+	r := s.syncConnFilters(x, prev, prev.State != "" && prev.State != actionStepVerified)
+	if r.stepState("config") == actionStepVerified {
+		s.refreshDNSTKBlocklist(time.Now())
+	}
+	if r.OK && r.Detail == "" {
+		r.Detail = result.Detail
+	}
+	return r
 }
 
 func actionAppTimeLimitSet(s *server, p map[string]string) actionResp {
@@ -1037,28 +1074,26 @@ func actionAppTimeLimitSet(s *server, p map[string]string) actionResp {
 	if _, ok := s.appKnownUserApp(appID); !ok && !(dpiCtlSkipMAC(mac) && s.simKnownApp(appID)) {
 		return actionResp{OK: false, Error: "bad params", Detail: "unknown app_id (或属于系统/SDK 类, 不计时长)"}
 	}
-	appCtlMu.Lock()
-	f := loadAppControls(s.hncDir)
-	found := false
-	for i := range f.TimeLimits {
-		if f.TimeLimits[i].MAC == mac && f.TimeLimits[i].AppID == appID {
-			f.TimeLimits[i].Minutes, f.TimeLimits[i].Ts = minutes, time.Now().Unix()
-			found = true
+	return s.editAppControls(mac, func(f *appControlsFile) actionResp {
+		found := false
+		for i := range f.TimeLimits {
+			if f.TimeLimits[i].MAC == mac && f.TimeLimits[i].AppID == appID {
+				if f.TimeLimits[i].Minutes == minutes {
+					return actionResp{OK: true, Detail: "no change"}
+				}
+				f.TimeLimits[i].Minutes, f.TimeLimits[i].Ts = minutes, time.Now().Unix()
+				found = true
+			}
 		}
-	}
-	if !found {
-		if len(f.TimeLimits) >= appCtlMaxLimits {
-			appCtlMu.Unlock()
-			return actionResp{OK: false, Error: "too many", Detail: "时长上限条目已达上限 200"}
+		if !found {
+			if len(f.TimeLimits) >= appCtlMaxLimits {
+
+				return actionResp{OK: false, Error: "too many", Detail: "时长上限条目已达上限 200"}
+			}
+			f.TimeLimits = append(f.TimeLimits, appTimeLimit{MAC: mac, AppID: appID, Minutes: minutes, Ts: time.Now().Unix()})
 		}
-		f.TimeLimits = append(f.TimeLimits, appTimeLimit{MAC: mac, AppID: appID, Minutes: minutes, Ts: time.Now().Unix()})
-	}
-	err = saveAppControls(s.hncDir, f)
-	appCtlMu.Unlock()
-	if err != nil {
-		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
-	}
-	return s.appCtlResyncFor(mac)
+		return actionResp{OK: true}
+	})
 }
 
 func actionAppTimeLimitDel(s *server, p map[string]string) actionResp {
@@ -1067,28 +1102,23 @@ func actionAppTimeLimitDel(s *server, p map[string]string) actionResp {
 	if mac == "" || !validMAC(mac) || !validCtlID(appID) {
 		return actionResp{OK: false, Error: "bad params", Detail: "mac/app_id required"}
 	}
-	appCtlMu.Lock()
-	f := loadAppControls(s.hncDir)
-	kept := f.TimeLimits[:0]
-	found := false
-	for _, l := range f.TimeLimits {
-		if l.MAC == mac && l.AppID == appID {
-			found = true
-			continue
+	return s.editAppControls(mac, func(f *appControlsFile) actionResp {
+		kept := f.TimeLimits[:0]
+		found := false
+		for _, l := range f.TimeLimits {
+			if l.MAC == mac && l.AppID == appID {
+				found = true
+				continue
+			}
+			kept = append(kept, l)
 		}
-		kept = append(kept, l)
-	}
-	if !found {
-		appCtlMu.Unlock()
-		return actionResp{OK: false, Error: "not found"}
-	}
-	f.TimeLimits = kept
-	err := saveAppControls(s.hncDir, f)
-	appCtlMu.Unlock()
-	if err != nil {
-		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
-	}
-	return s.appCtlResyncFor(mac)
+		if !found {
+
+			return actionResp{OK: false, Error: "not found"}
+		}
+		f.TimeLimits = kept
+		return actionResp{OK: true}
+	})
 }
 
 func parseBoolParam(v string) (bool, bool) {
@@ -1130,33 +1160,28 @@ func actionCategoryBlockSet(s *server, p map[string]string) actionResp {
 			return actionResp{OK: false, Error: "bad params", Detail: "unknown category (或属于系统/SDK 类, 不可封锁)"}
 		}
 	}
-	appCtlMu.Lock()
-	f := loadAppControls(s.hncDir)
-	idx := -1
-	for i, cb := range f.CategoryBlocks {
-		if cb.MAC == mac && cb.Category == c {
-			idx = i
+	return s.editAppControls(mac, func(f *appControlsFile) actionResp {
+		idx := -1
+		for i, cb := range f.CategoryBlocks {
+			if cb.MAC == mac && cb.Category == c {
+				idx = i
+			}
 		}
-	}
-	switch {
-	case en && idx >= 0, !en && idx < 0:
-		appCtlMu.Unlock()
-		return actionResp{OK: true, Detail: "no change"}
-	case en:
-		if len(f.CategoryBlocks) >= appCtlMaxCatBlocks {
-			appCtlMu.Unlock()
-			return actionResp{OK: false, Error: "too many", Detail: "类别封锁条目已达上限 100"}
+		switch {
+		case en && idx >= 0, !en && idx < 0:
+
+			return actionResp{OK: true, Detail: "no change"}
+		case en:
+			if len(f.CategoryBlocks) >= appCtlMaxCatBlocks {
+
+				return actionResp{OK: false, Error: "too many", Detail: "类别封锁条目已达上限 100"}
+			}
+			f.CategoryBlocks = append(f.CategoryBlocks, categoryBlock{MAC: mac, Category: c, Ts: time.Now().Unix()})
+		default:
+			f.CategoryBlocks = append(f.CategoryBlocks[:idx], f.CategoryBlocks[idx+1:]...)
 		}
-		f.CategoryBlocks = append(f.CategoryBlocks, categoryBlock{MAC: mac, Category: c, Ts: time.Now().Unix()})
-	default:
-		f.CategoryBlocks = append(f.CategoryBlocks[:idx], f.CategoryBlocks[idx+1:]...)
-	}
-	err := saveAppControls(s.hncDir, f)
-	appCtlMu.Unlock()
-	if err != nil {
-		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
-	}
-	return s.appCtlResyncFor(mac)
+		return actionResp{OK: true}
+	})
 }
 
 // ─── 设备 API 附加字段 ─────────────────────────────────────────────────

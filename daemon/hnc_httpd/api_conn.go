@@ -1164,7 +1164,7 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 	apps := s.loadIPApps()
 	fpSt, now := fpFor(s.hncDir), time.Now() // v6.x DPI v2
 	blocked := map[string]bool{}
-	devBlocks := s.connBlocksForWithDerived(mac, time.Now()) // v6.x: 含时长用完 / 类别封锁的派生项(带 source)
+	devBlocks, blocksOK, blocksPending := s.blocksForAPI(mac, now) // v6.x: 含时长用完 / 类别封锁的派生项(带 source)
 	for _, l := range s.expandConnBlocks(connBlockFile{Items: devBlocks}) {
 		if sp := strings.IndexByte(l, ' '); sp > 0 {
 			blocked[l[sp+1:]] = true
@@ -1262,7 +1262,11 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 			item["local"] = true
 		}
 		if blocked[e.Dst] {
-			item["blocked"] = true
+			if blocksPending {
+				item["block_pending"] = true
+			} else {
+				item["blocked"] = true
+			}
 		}
 		if label == "" {
 			label = "未识别"
@@ -1315,6 +1319,8 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 	base["mac"] = mac
 	base["ips"] = ips
 	base["blocks"] = devBlocks
+	base["blocks_available"] = blocksOK
+	base["blocks_sync_pending"] = blocksPending
 	base["total"] = len(rows)
 	base["conns"] = list
 	base["groups"] = groups

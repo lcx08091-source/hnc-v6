@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 const filterMAC = "aa:bb:cc:00:00:07"
@@ -62,6 +64,10 @@ func TestFilterReceipts(t *testing.T) {
 		{"encdns", "encdns_sync.sh", "echo ENCDNS=on global=strict devices=0 rules=2 string_layer=0; exit 8", "partial", "partial", false},
 		{"encdns", "encdns_sync.sh", "echo ENCDNS=on global=dot devices=0 rules=2 string_layer=1", "partial", "unknown", false},
 		{"encdns", "encdns_sync.sh", "echo ENCDNS=on global=strict devices=0 rules=2 string_layer=1", "verified", "verified", true},
+		{"connblock", "connblock_sync.sh", "echo CONN_BLOCK=on rules=1; exit 8", "partial", "partial", false},
+		{"connblock", "connblock_sync.sh", "echo CONN_BLOCK=on rules=0", "partial", "unknown", false},
+		{"connblock", "connblock_sync.sh", "echo CONN_BLOCK=off", "partial", "unknown", false},
+		{"connblock", "connblock_sync.sh", "echo CONN_BLOCK=on rules=1", "verified", "verified", true},
 	} {
 		t.Run(tt.kind+"_"+tt.fw, func(t *testing.T) {
 			dir, s := filterEnv(t)
@@ -77,6 +83,8 @@ func TestFilterReceipts(t *testing.T) {
 				r = actionQUICBlockSet(dir, p)
 			case "encdns":
 				r = actionEncdnsSet(s, map[string]string{"policy": "strict"})
+			case "connblock":
+				r = actionConnBlockAdd(s, map[string]string{"mac": filterMAC, "kind": "ip", "value": "198.51.100.55"})
 			}
 			assertFilter(t, r, tt.ok, tt.status, "verified", tt.fw)
 		})
@@ -130,4 +138,163 @@ func TestFilterEncdnsRetryAfterFailure(t *testing.T) {
 	if json.Unmarshal(rec.Body.Bytes(), &body) != nil || body["sync_pending"] != false {
 		t.Errorf("still pending: %s", rec.Body.String())
 	}
+}
+
+func TestFilterConnRetryAfterFailedAddAndEmptyClear(t *testing.T) {
+	dir, s := filterEnv(t)
+	p := map[string]string{"mac": filterMAC, "kind": "ip", "value": "198.51.100.55"}
+	count := filepath.Join(dir, "run", "count")
+	writeStub(t, dir, "connblock_sync.sh", `echo failed >> "$HNC_DIR/run/count"; exit 14`)
+	if r := actionConnBlockAdd(s, p); r.OK {
+		t.Fatal(r)
+	}
+	writeStub(t, dir, "connblock_sync.sh", `echo add >> "$HNC_DIR/run/count"; echo CONN_BLOCK=on rules=1`)
+	// 重建 server，已落盘的 flat 不能证明上次内核同步成功。
+	s2 := newServer(dir)
+	t.Cleanup(s2.dnsTK().Shutdown)
+	s2.connBlockRefresh()
+	s2.connBlockRefresh()
+	if got := filterRead(t, count); got != "failed\nadd\n" {
+		t.Errorf("failed add was not recovered exactly once: %q", got)
+	}
+	writeStub(t, dir, "connblock_sync.sh", `echo clearfailed >> "$HNC_DIR/run/count";exit 14`)
+	if r := actionConnBlockDel(s2, p); r.OK {
+		t.Fatal(r)
+	}
+	writeStub(t, dir, "connblock_sync.sh", `echo clear >> "$HNC_DIR/run/count";echo CONN_BLOCK=off`)
+	s2.connBlockRefresh()
+	s2.connBlockRefresh()
+	if got := filterRead(t, count); !strings.HasSuffix(got, "clearfailed\nclear\n") {
+		t.Errorf("empty clear was not recovered exactly once: %q", got)
+	}
+}
+
+func TestFilterDamagedSourceMustNotClear(t *testing.T) {
+	for _, name := range []string{"conn_blocks.json", "app_controls.json", "encdns.json"} {
+		t.Run(name, func(t *testing.T) {
+			dir, s := filterEnv(t)
+			source := filepath.Join(dir, "data", name)
+			filterWrite(t, source, `{"items":[`)
+			filterWrite(t, connBlocksFlat(dir), filterMAC+" 198.51.100.1\n")
+			flag := filepath.Join(dir, "run", "touched")
+			for _, script := range []string{"connblock_sync.sh", "encdns_sync.sh"} {
+				writeStub(t, dir, script, `echo bad > "$HNC_DIR/run/touched"; echo CONN_BLOCK=off`)
+			}
+			var r actionResp
+			switch name {
+			case "conn_blocks.json":
+				s.connBlockRefresh()
+				r = actionConnBlockAdd(s, map[string]string{"mac": filterMAC, "kind": "ip", "value": "198.51.100.33"})
+			case "app_controls.json":
+				s.connBlockRefresh()
+				r = actionCategoryBlockSet(s, map[string]string{"mac": filterMAC, "category": "video", "enabled": "false"})
+			case "encdns.json":
+				rec := httptest.NewRecorder()
+				s.apiEncdns(rec, httptest.NewRequest("GET", "/api/encdns", nil))
+				if rec.Code != 503 {
+					t.Errorf("damaged encdns defaulted: %d %s", rec.Code, rec.Body.String())
+				}
+				r = actionEncdnsSet(s, map[string]string{"policy": "dot"})
+			}
+			_, err := os.Stat(flag)
+			if r.OK || !os.IsNotExist(err) || filterRead(t, source) != `{"items":[` || filterRead(t, connBlocksFlat(dir)) != filterMAC+" 198.51.100.1\n" {
+				t.Errorf("invalid source triggered writes or stale success: %+v", r)
+			}
+		})
+	}
+}
+
+// 模拟同一批完成后脚本应报告实际 IP/DNS 行数，空集只能回报已清除。
+func filterStubConn(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeStub(t, dir, "connblock_sync.sh", `set -e
+cp "$HNC_DIR/run/conn_blocks.flat" "$HNC_DIR/run/synced"
+ip=$(wc -l < "$HNC_DIR/run/conn_blocks.flat")
+dns=$(wc -l < "$HNC_DIR/run/conn_blocks.dns")
+if [ "$dns" -gt 0 ];then echo CONN_BLOCK=on rules="$ip" dns="$dns" dns_layer=1
+elif [ "$ip" -gt 0 ];then echo CONN_BLOCK=on rules="$ip"
+else echo CONN_BLOCK=off; fi
+`)
+}
+
+func TestFilterDNSRetainsVerifiedPolicyOnDamage(t *testing.T) {
+	dir, s := filterEnv(t)
+	tk := s.dnsTK()
+	tk.refreshBlocklist(time.Now())
+	if tk.blocked(filterMAC, "dns.google") {
+		t.Fatal("unexpected first-install block")
+	}
+	file := encdnsPath(dir)
+	filterWrite(t, file, `{"policy":"strict","devices":{}}`)
+	tk.refreshBlocklist(time.Now())
+	if !tk.blocked(filterMAC, "dns.google") {
+		t.Fatal("strict not applied")
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	tk.refreshBlocklist(time.Now())
+	if !tk.blocked(filterMAC, "dns.google") {
+		t.Fatal("transiently missing source released DNS rule")
+	}
+	filterWrite(t, file, `{"policy":`)
+	tk.refreshBlocklist(time.Now())
+	if !tk.blocked(filterMAC, "dns.google") {
+		t.Fatal("damaged source released DNS rule")
+	}
+	filterWrite(t, file, `{"policy":"off","devices":{}}`)
+	tk.refreshBlocklist(time.Now())
+	if tk.blocked(filterMAC, "dns.google") {
+		t.Fatal("valid off did not release DNS rule")
+	}
+}
+
+func TestFilterEncdnsImplicitRetryAndCooldown(t *testing.T) {
+	dir, s := filterEnv(t)
+	p := map[string]string{"policy": "strict"}
+	writeStub(t, dir, "encdns_sync.sh", `echo fail >> "$HNC_DIR/run/calls";exit 13`)
+	if actionEncdnsSet(s, p).OK {
+		t.Fatal("failed script accepted")
+	}
+	s.connBlockRefresh()
+	s.connBlockRefresh()
+	if got := filterRead(t, filepath.Join(dir, "run", "calls")); got != "fail\nfail\n" {
+		t.Fatalf("retry/hold wrong: %q", got)
+	}
+	writeStub(t, dir, "encdns_sync.sh", "echo ENCDNS=on global=strict devices=0 rules=3 string_layer=1\n")
+	filterWrite(t, filepath.Join(dir, "run", "hnc_state"), "ACTIVE:wlan2\n")
+	s.connBlockRefresh()
+	if lastFilterSync(dir, encSyncFile).State != actionStepVerified {
+		t.Fatal("interface change did not invalidate cooldown")
+	}
+}
+func TestFilterCrossWriteDuringSync(t *testing.T) {
+	dir, s := filterEnv(t)
+	writeStub(t, dir, "quic_block_sync.sh", `echo '{"quic_block":false}' > "$HNC_DIR/data/rules.json";echo QUIC_BLOCK=on iface=wlan2`)
+	assertFilter(t, actionQUICBlockSet(dir, map[string]string{"enabled": "true"}), false, "partial", "unknown", "unknown")
+	writeStub(t, dir, "connblock_sync.sh", `echo 'bad' > "$HNC_DIR/run/conn_blocks.flat"; echo CONN_BLOCK=on rules=1`)
+	p := map[string]string{"mac": filterMAC, "kind": "ip", "value": "198.51.100.55"}
+	assertFilter(t, actionConnBlockAdd(s, p), false, "partial", "verified", "unknown")
+	filterStubConn(t, dir)
+	assertFilter(t, actionConnBlockAdd(s, p), true, "verified", "verified", "verified")
+	if len(readConnBlocks(dir).Items) != 1 {
+		t.Fatal("duplicate after retry")
+	}
+	writeStub(t, dir, "connblock_sync.sh", "echo bad;exit 4\n")
+	assertFilter(t, actionConnBlockDel(s, p), false, "partial", "verified", "failed")
+	filterStubConn(t, dir)
+	assertFilter(t, actionConnBlockDel(s, p), true, "verified", "verified", "verified")
+}
+func TestFilterConnPartialOrPending(t *testing.T) {
+	dir, s := filterEnv(t)
+	p := map[string]string{"mac": allHotspotMAC, "kind": "domain", "value": "test-filter.example"}
+	writeStub(t, dir, "connblock_sync.sh", "echo CONN_BLOCK=on rules=0 dns=0 dns_layer=1 global=pending\n")
+	assertFilter(t, actionConnBlockAdd(s, p), true, "pending_sync", "verified", "pending")
+	writeStub(t, dir, "connblock_sync.sh", "echo CONN_BLOCK=on rules=0 dns=0 dns_layer=0;exit 8\n")
+	assertFilter(t, actionConnBlockAdd(s, p), false, "partial", "verified", "partial")
+	filterStubConn(t, dir)
+	assertFilter(t, actionConnBlockAdd(s, p), true, "verified", "verified", "verified")
 }

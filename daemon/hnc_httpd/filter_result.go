@@ -89,7 +89,7 @@ func whitelistMembers(root map[string]any) map[string]bool {
 	for key, v := range devs {
 		mac := strings.ToLower(key)
 		d, _ := v.(map[string]any)
-		if validMAC(mac) && mac != allHotspotMAC && !isSimMAC(mac) && d["whitelist"] == true {
+		if validMAC(mac) && mac != allHotspotMAC && mac != "ff:ff:ff:ff:ff:ff" && !isSimMAC(mac) && d["whitelist"] == true {
 			real[mac] = true
 		}
 	}

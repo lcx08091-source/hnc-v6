@@ -45,7 +45,7 @@ import (
 
 func actionDeviceWhitelistSet(hncDir string, p map[string]string) actionResp {
 	mac := strings.ToLower(strings.TrimSpace(p["mac"]))
-	if !validMAC(mac) || mac == allHotspotMAC || isSimMAC(mac) {
+	if !validMAC(mac) || mac == allHotspotMAC || mac == "ff:ff:ff:ff:ff:ff" || isSimMAC(mac) {
 		return filterRejected("bad params", "invalid mac")
 	}
 	if p["enabled"] != "true" && p["enabled"] != "false" {
