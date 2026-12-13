@@ -47,18 +47,65 @@ tc_class_rate() {
     printf '%s\n' "$line" | awk '{for(i=4;i<NF;i++) if($i=="rate"){print $(i+1);exit}}'
 }
 
+# 这些单行凭据在 root 下读取。只接受有限长度的普通文件，
+# 符号链接、命名管道和拼接的多条记录都不可作为对象所有权证明。
+tc_marker_value() {
+    local path=$1 n line=""
+    [ -f "$path" ] && [ ! -L "$path" ] || return 1
+    n=$(stat -c %s "$path" 2>/dev/null) && [ "$n" -gt 0 ] && [ "$n" -le 128 ] || return 1
+    if IFS= read -r line < "$path"; then
+        [ "$n" -eq $((${#line}+1)) ] || return 1
+    else
+        [ "$n" -eq "${#line}" ] || return 1
+    fi
+    [ -n "$line" ] && printf '%s\n' "$line"
+}
+
+tc_regular_or_missing() {
+    [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }
+}
+
+tc_root_records_safe() {
+    local dev=$1 run="$HNC_DIR/run"
+    if [ "$dev" = "$IFB_IFACE" ]; then
+        tc_regular_or_missing "$run/tc_ifb_root_$dev" && tc_regular_or_missing "$run/tc_ifb_owned_$dev" &&
+            tc_regular_or_missing "$run/tc_ifb_up_$dev"
+    else
+        tc_regular_or_missing "$run/tc_ifindex_$dev" && tc_regular_or_missing "$run/tc_root_owned_$dev" &&
+            tc_regular_or_missing "$run/tc_mq_child_$dev"
+    fi
+}
+
+# iproute2 通常显示 default 0x9999，兼容省略该字段的旧系统 tc。
+TC_HTB_AWK='
+function htb_header(kind,    i){
+    if($1!="qdisc" || $2!="htb" || $3!="1:")return 0
+    if(kind=="root" && $4!="root")return 0
+    if(kind=="mq" && ($4!="parent" || $5!~/^0?:1$/))return 0
+    if($4!="root" && ($4!="parent" || $5!~/^0?:1$/))return 0
+    for(i=5;i<=NF;i++)if($i=="default" && $(i+1)!~/^(0x0*9999|9999|39321)$/)return 0
+    return 1
+}'
+
+tc_htb_header() {
+    printf '%s\n' "$1" | awk -v kind="${2:-}" "$TC_HTB_AWK"'
+        $1=="qdisc" && $2=="htb" && $3=="1:" {n++; valid=htb_header(kind)}
+        END{exit !(n==1 && valid)}'
+}
+
 # 根队列可以由 ROM 预先安装。只允许同一代网卡上有创建记录的 HNC 根被重调或删除。
 tc_root_marker() {
     local dev=$1 idx run="$HNC_DIR/run"
     idx=$(tc_ifindex "$dev") || return 1
+    tc_root_records_safe "$dev" || return 1
     if [ "$dev" = "$IFB_IFACE" ]; then
-        [ "$(cat "$run/tc_ifb_root_$dev" 2>/dev/null)" = "$idx" ] || return 1
+        [ "$(tc_marker_value "$run/tc_ifb_root_$dev")" = "$idx" ] || return 1
         echo root
-    elif [ "$(cat "$run/tc_ifindex_$dev" 2>/dev/null)" = "$idx" ]; then
-        if [ "$(cat "$run/tc_root_owned_$dev" 2>/dev/null)" = "$dev" ]; then
+    elif [ "$(tc_marker_value "$run/tc_ifindex_$dev")" = "$idx" ]; then
+        if [ "$(tc_marker_value "$run/tc_root_owned_$dev")" = "$dev" ]; then
             echo root
         else
-            case "$(cat "$run/tc_mq_child_$dev" 2>/dev/null)" in
+            case "$(tc_marker_value "$run/tc_mq_child_$dev")" in
                 "$dev parent=:1"|"$dev parent=0:1") echo mq ;;
                 *) return 1 ;;
             esac
@@ -72,10 +119,7 @@ tc_htb_owned() {
     local dev=$1 kind dump
     kind=$(tc_root_marker "$dev") || return 1
     dump=$(tc_dump_dev qdisc "$dev") || return 1
-    case "$kind" in
-        root) printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: root( |$)' || return 1 ;;
-        mq) printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: parent 0?:1( |$)' || return 1 ;;
-    esac
+    tc_htb_header "$dump" "$kind" || return 1
     class_exists "$dev" 1
 }
 
@@ -104,7 +148,8 @@ tc_save_marker() {
 tc_register_dev() {
     local dev=$1 idx old run="$HNC_DIR/run"
     idx=$(tc_ifindex "$dev") || return 1
-    old=$(cat "$run/tc_ifindex_$dev" 2>/dev/null)
+    tc_root_records_safe "$dev" || return 1
+    old=$(tc_marker_value "$run/tc_ifindex_$dev")
     [ "$old" != "$idx" ] || return 0
     case "$old" in
         ''|0*|*[!0-9]*) ;;
@@ -118,7 +163,7 @@ tc_forget_generation() {
     local dev=$1 idx=$2 run="$HNC_DIR/run" f
     tc_valid_iface "$dev" || return 1
     case "$idx" in ''|0*|*[!0-9]*) return 1 ;; esac
-    if [ "$(cat "$run/tc_ifindex_$dev" 2>/dev/null)" = "$idx" ]; then
+    if [ "$(tc_marker_value "$run/tc_ifindex_$dev")" = "$idx" ]; then
         if [ "$(cat "$QOS_FALLBACK_MARKER" 2>/dev/null)" = root_htb ]; then rm -f "$QOS_FALLBACK_MARKER" || return 1; fi
         rm -f "$run/tc_root_owned_$dev" "$run/tc_mq_child_$dev" "$run/tc_ifindex_$dev" || return 1
     fi
@@ -168,10 +213,10 @@ tc_root_ready() {
     local dev=$1 dump idx
     idx=$(tc_ifindex "$dev") || return 1
     dump=$(tc_dump_dev qdisc "$dev") || return 1
-    printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: (root|parent 0?:1)( |$)' || return 1
+    tc_root_records_safe "$dev" && tc_htb_header "$dump" || return 1
     if ! tc_root_marker "$dev" >/dev/null; then tc_snapshot_shared_classes "$dev" || return 1; fi
     tc_base_class "$dev" 1: 1 && tc_base_class "$dev" 1:1 9999 || return 1
-    if tc_root_marker "$dev" >/dev/null || [ -f "$HNC_DIR/run/tc_class_owned_$dev.$idx.9999" ]; then
+    if tc_root_marker "$dev" >/dev/null || [ "$(tc_marker_value "$HNC_DIR/run/tc_class_owned_$dev.$idx.9999")" = 9999 ]; then
         # 没有低时延 qdisc 的内核可保留内建 FIFO，HTB 本身仍有效。
         default_class_leaf_ensure "$dev" || log "no optional default AQM on $dev"
     fi
@@ -471,19 +516,20 @@ tc_device_class_owned() {
     classes=$(tc_class_line "$dev" "$cid") || return 1
     case "$classes " in "class htb 1:$cid parent 1:1 "*) ;; *) return 1 ;; esac
     dump=$(tc_dump_dev qdisc "$dev") || return 1
-    printf '%s\n' "$dump" | awk -v c="$cid" -v iface="$dev" -v ifb="${IFB_IFACE:-ifb0}" "$TC_LEAF_AWK"'
-        /^qdisc htb 1: (root|parent 0?:1)( |$)/ {root=1}
+    printf '%s\n' "$dump" | awk -v c="$cid" -v iface="$dev" -v ifb="${IFB_IFACE:-ifb0}" "$TC_LEAF_AWK$TC_HTB_AWK"'
+        $1=="qdisc" && $2=="htb" && $3=="1:" {if(root || !htb_header(""))bad=1;root=1}
         $1=="qdisc" && $4=="parent" && $5=="1:" c {
             if (++n>1 || !leaf_allowed(c,$2,$3,iface==ifb))bad=1
         }
         END{exit (!root||bad)}' || return 1
+    tc_regular_or_missing "$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid" || return 1
     if [ -f "$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid" ]; then
-        before=""
-        IFS= read -r before < "$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid" || [ -n "$before" ] || return 1
+        before=$(tc_marker_value "$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid") || return 1
         [ "$before" = "$cid" ]
         return $?
     fi
     before="$HNC_DIR/run/tc_class_before_$dev.$idx"
+    tc_regular_or_missing "$before" || return 1
     if [ -f "$before" ]; then
         [ -r "$before" ] && ! grep -Fxq "1:$cid" "$before" || return 1
     else
@@ -730,17 +776,18 @@ tc_htb_cleanup_plan() {
     classes=$(tc_dump_dev class "$dev") || return 1
     filters=$(tc filter show dev "$dev" parent 1: 2>/dev/null) || return 1
     for f in "$run/tc_class_owned_$dev.$idx."*; do
+        tc_regular_or_missing "$f" || return 1
         [ -f "$f" ] || continue
         cid=${f##*.}
         [ "$f" = "$run/tc_class_owned_$dev.$idx.$cid" ] || continue
         case "$cid" in 1|[2-9]|[1-9][0-9]|100|8010|9990|9999)
-            marker=""
-            IFS= read -r marker < "$f" || [ -n "$marker" ] || return 1
+            marker=$(tc_marker_value "$f") || return 1
             [ "$marker" = "$cid" ] || return 1
             markers="$markers 1:$cid " ;;
         esac
     done
     f="$run/tc_class_before_$dev.$idx"
+    tc_regular_or_missing "$f" || return 1
     if [ -f "$f" ]; then existing=$(tr '\n' ' ' < "$f") || return 1
     elif [ "$scope" = shared ]; then existing=unknown; fi
     printf '%s\n%s\n' "$classes" "$filters" | awk -v m="$markers" -v old="$existing" -v scope="$scope" -v want="$want" -v up="$([ "$dev" = "$IFB_IFACE" ] && echo 1 || echo 0)" '
@@ -868,8 +915,7 @@ tc_cleanup_htb() {
     dump=$(tc_dump_dev qdisc "$dev") || return 1
     printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: (root|parent 0?:1)( |$)' || return 0
     scope=$(tc_root_marker "$dev") || scope=shared
-    if [ "$scope" = root ]; then printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: root( |$)' || return 1; fi
-    if [ "$scope" = mq ]; then printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: parent 0?:1( |$)' || return 1; fi
+    tc_htb_header "$dump" "$scope" || return 1
     plan=$(tc_htb_cleanup_plan "$dev" "$idx" "$scope" "$want") || return 1
     tc_validate_cleanup_plan "$dev" "$plan" "$dump" "$scope" "$want" || return 1
     [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
@@ -947,9 +993,10 @@ tc_ifb_in_use() {
 tc_cleanup_one() {
     local dev=$1 old idx run="$HNC_DIR/run" dump
     tc_valid_iface "$dev" || return 1
-    old=$(cat "$run/tc_ifindex_$dev" 2>/dev/null)
+    tc_root_records_safe "$dev" || return 1
+    old=$(tc_marker_value "$run/tc_ifindex_$dev")
     if [ "$dev" = "$IFB_IFACE" ]; then
-        old=$(cat "$run/tc_ifb_root_$dev" 2>/dev/null || cat "$run/tc_ifb_owned_$dev" 2>/dev/null)
+        old=$(tc_marker_value "$run/tc_ifb_root_$dev" || tc_marker_value "$run/tc_ifb_owned_$dev")
     fi
     if ! idx=$(tc_ifindex "$dev"); then
         tc_missing_dev "$dev" || return 1
@@ -967,13 +1014,13 @@ tc_cleanup_one() {
     fi
     tc_cleanup_htb "$dev" "$idx" || return 1
     if [ "$dev" = "$IFB_IFACE" ] && [ "$idx" = "$(tc_ifindex "$dev")" ]; then
-        if [ "$(cat "$run/tc_ifb_owned_$dev" 2>/dev/null)" = "$idx" ]; then
+        if [ "$(tc_marker_value "$run/tc_ifb_owned_$dev")" = "$idx" ]; then
             dump=$(tc_dump_dev qdisc "$dev") || return 1
             tc_builtin_root "$dump" || return 1
             if printf '%s\n' "$dump" | grep -Eq '^qdisc (clsact|ingress) '; then return 1; fi
             ip link del dev "$dev" 2>/dev/null || return 1
             tc_missing_dev "$dev" || return 1
-        elif [ "$(cat "$run/tc_ifb_up_$dev" 2>/dev/null)" = "$idx" ]; then
+        elif [ "$(tc_marker_value "$run/tc_ifb_up_$dev")" = "$idx" ]; then
             ip link set dev "$dev" down 2>/dev/null || return 1
             dump=$(ip link show dev "$dev" 2>/dev/null) || return 1
             if printf '%s\n' "$dump" | grep -Eq '<([^>]*,)?UP(,|>)'; then return 1; fi

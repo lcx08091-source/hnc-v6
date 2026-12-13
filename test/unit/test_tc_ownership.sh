@@ -39,3 +39,29 @@ for mode in own wrong_value wrong_epoch wrong_parent snapshot native before wron
     else test_fail "归属判断错误或修改了队列"; fi
     mock_teardown
 done
+
+for mode in root_link index_link class_link multiline wrong_default; do
+    test_start "同代根与类：拒绝 $mode 的异常凭据，保留实际队列"
+    tc_state_env
+    query=tc_htb_owned
+    case "$mode" in
+        root_link) path="$HNC_DIR/run/tc_root_owned_wlan2" ;;
+        index_link) path="$HNC_DIR/run/tc_ifindex_wlan2" ;;
+        class_link) query=tc_device_class_owned; path="$HNC_DIR/run/tc_class_owned_wlan2.5.5" ;;
+        multiline)
+            query=tc_device_class_owned
+            echo 8 >> "$HNC_DIR/run/tc_class_owned_wlan2.5.5" ;;
+        wrong_default) echo 'qdisc htb 1: root default 0x2' > "$HNC_DIR/tc-wlan2.root" ;;
+    esac
+    case "$mode" in *_link) mv "$path" "$HNC_DIR/external" && ln -s "$HNC_DIR/external" "$path" ;; esac
+    if ! tc_query_owner "$query" wlan2 5 && ! tc_state_run cleanup wlan2 keep_ifb >/dev/null &&
+        ! grep -Eq 'tc\|(class|qdisc) (del|replace|add|change) dev wlan2' "$MOCK_LOG"; then test_pass
+    else test_fail "错误接管无效凭据或默认类不符的对象"; fi
+    mock_teardown
+done
+
+test_start "同代根：老版 tc 隐藏 default 时仍核验凭据与拓扑"
+tc_state_env
+echo 'qdisc htb 1: root' > "$HNC_DIR/tc-wlan2.root"
+if tc_query_owner tc_htb_owned wlan2; then test_pass; else test_fail "旧版合法拓扑被拒"; fi
+mock_teardown
