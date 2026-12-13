@@ -203,33 +203,50 @@ func (s *server) currentHotspotIface() string {
 	return s.hotspotIfaceFrom(readLiveHotspotState(s.hncDir))
 }
 
-func (s *server) hotspotIfaceFrom(state liveHotspotState) string {
-	hncDir := s.hncDir
-	if state.off != "" || state.iface != "" {
-		return state.iface
+// settled 为真也可能返回空口，表示明确未开启或当前证据不可信。
+// 此时不能由旧缓存、上次连接的客户端或额外的探测脚本覆盖判断。
+func hotspotRuntimeHint(hncDir string, state liveHotspotState) (name string, settled bool) {
+	if state.invalid || state.off != "" || state.iface != "" {
+		return state.iface, true
 	}
-	// 与看门狗采用相同的五分钟窗口。空结果也有意义，不回退到旧缓存或配置。
 	d := readIfaceDetect(hncDir)
-	if d.fresh() {
-		if d.Iface == "wlan0" && !d.Authoritative && !d.Wlan0AP {
-			return ""
-		}
-		if d.Iface != "" || d.Method == "none" {
-			return d.Iface
-		}
+	if !d.fresh() {
+		return "", false
 	}
-	if state.invalid {
-		return ""
+	if d.Method == "none" || d.Iface == "wlan0" && !d.Authoritative && !d.Wlan0AP {
+		return "", true
 	}
-	if b, err := readStatusFile(filepath.Join(hncDir, "run", "iface.cache"), 128); err == nil {
-		if v := strings.TrimSpace(string(b)); v != "wlan0" && isValidHotspotIfaceName(v) {
-			return v
-		}
+	return d.Iface, d.Iface != ""
+}
+
+func usableHotspotHint(name string) bool {
+	return name != "wlan0" && name != "auto" && name != "none" && name != "lo" && name != "ifb0" && isValidHotspotIfaceName(name) && !hncCellIfaceRE.MatchString(name) && !hncVPNIfaceRE.MatchString(name)
+}
+
+func hotspotFileHint(dir, file string) string {
+	b, err := readStatusFile(filepath.Join(dir, "run", file), 128)
+	if v := strings.TrimSpace(string(b)); err == nil && usableHotspotHint(v) {
+		return v
+	}
+	return ""
+}
+
+func (s *server) hotspotIfaceFrom(state liveHotspotState) string {
+	if name, settled := hotspotRuntimeHint(s.hncDir, state); settled {
+		return name
+	}
+	return s.savedHotspotIface()
+}
+
+func (s *server) savedHotspotIface() string {
+	hncDir := s.hncDir
+	if v := hotspotFileHint(hncDir, "iface.cache"); v != "" {
+		return v
 	}
 	if raw, err := s.jsonCache.read(filepath.Join(hncDir, "data", "rules.json")); err == nil {
 		if m, ok := raw.(map[string]interface{}); ok {
 			if v, ok := m["hotspot_iface"].(string); ok {
-				if v = strings.TrimSpace(v); v != "wlan0" && isValidHotspotIfaceName(v) {
+				if v = strings.TrimSpace(v); usableHotspotHint(v) {
 					return v
 				}
 			}

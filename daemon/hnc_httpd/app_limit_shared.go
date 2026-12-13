@@ -161,7 +161,7 @@ func appCtlForeignPaymentOwner(host string) string {
 // appLimitIncludeShared 读 rules.json 顶层逃生口(缺省 false = 跳过共享 IP)。
 func appLimitIncludeShared(hncDir string) bool {
 	noteAppLimitDir(hncDir)
-	b, err := os.ReadFile(filepath.Join(hncDir, "data", "rules.json"))
+	b, err := readStatusFile(filepath.Join(hncDir, "data", "rules.json"), controlRulesMaxBytes)
 	if err != nil {
 		return false
 	}

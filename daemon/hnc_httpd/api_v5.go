@@ -264,37 +264,63 @@ type ifaceInfoResp struct {
 	Network string `json:"network,omitempty"`
 }
 
-// apiIfaceInfo · 直接用 Go 查询热点接口 IP, 替代前端猜测
-// 对应 Bug A · 解决 URL 显示 192.168.1.1 的问题
-func (s *server) apiIfaceInfo(w http.ResponseWriter, r *http.Request) {
-	resp := ifaceInfoResp{}
-	// 1. 接口名: v5.12 先走 currentHotspotIface(读 run/hnc_state / iface.cache, 无 fork);
-	//    拿不到才 fork device_detect.sh(最长 10s)—— 此前每次调用都 fork, 远程页轮询时放大。
-	resp.Iface = s.currentHotspotIface()
-	// 待机期间远程页轮询无需每次派生探测脚本，也不能拿旧设备表猜测当前热点。
-	if resp.Iface == "" && hotspotExplicitlyInactive(s.hncDir) {
-		writeJSON(w, http.StatusOK, resp)
-		return
+// 检测脚本无结论时只接受本轮明确在线、指向同一可识别下游的客户端。
+// 多热点、历史地址、STA 等均不能用 map 遍历顺序推断管理地址。
+func recentClientHotspotIface(dir string, now time.Time) string {
+	data, err := limitLiveFile(filepath.Join(dir, "data", "devices.json"), now)
+	if err != nil {
+		return ""
 	}
-	if resp.Iface == "" {
-		if rc, out := runBin(s.hncDir, "device_detect.sh", "iface"); rc == 0 {
-			resp.Iface = strings.TrimSpace(out)
+	var clients map[string]map[string]any
+	if json.Unmarshal(data, &clients) != nil {
+		return ""
+	}
+	name := ""
+	for key, d := range clients {
+		mac := strings.ToLower(key)
+		if !macRE.MatchString(mac) || d == nil || !anyToRuleBool(d["online"]) || d["sim"] == true || isSimMAC(mac) {
+			continue
 		}
+		if id := asString(d["mac"]); id != "" && !strings.EqualFold(mac, id) {
+			return ""
+		}
+		if ts, ok := d["last_seen"]; ok {
+			seen, valid := toInt64(ts)
+			if !valid || seen > now.Unix()+5 || seen < now.Unix()-activityOnlineWindow {
+				continue
+			}
+		}
+		current := asString(d["iface"])
+		if !appDownstreamName(current) || !usableHotspotHint(current) || name != "" && name != current {
+			return ""
+		}
+		name = current
 	}
-	// 2. 如果没拿到 iface, 尝试从 devices.json 找有活设备的 iface
-	if resp.Iface == "" {
-		if data, err := os.ReadFile(s.hncDir + "/data/devices.json"); err == nil {
-			var m map[string]map[string]interface{}
-			if json.Unmarshal(data, &m) == nil {
-				for _, d := range m {
-					if s, ok := d["iface"].(string); ok && s != "" {
-						resp.Iface = s
-						break
-					}
+	return name
+}
+
+// apiIfaceInfo 直接读取热点接口的本机 IPv4，禁止从客户端地址推断网关。
+func (s *server) apiIfaceInfo(w http.ResponseWriter, r *http.Request) {
+	state := readLiveHotspotState(s.hncDir)
+	iface, settled := hotspotRuntimeHint(s.hncDir, state)
+	if !settled {
+		iface = s.savedHotspotIface()
+		if iface == "" {
+			if rc, out := runBin(s.hncDir, "device_detect.sh", "iface"); rc == 0 {
+				if name := strings.TrimSpace(out); usableHotspotHint(name) {
+					iface = name
 				}
+			}
+			if iface == "" {
+				iface = recentClientHotspotIface(s.hncDir, time.Now())
+			}
+			// 脚本执行期间热点可关停或切换接口，明确的新状态覆盖在途结果。
+			if next, ok := hotspotRuntimeHint(s.hncDir, readLiveHotspotState(s.hncDir)); ok {
+				iface = next
 			}
 		}
 	}
+	resp := ifaceInfoResp{Iface: iface}
 	// 3. 拿 iface IP
 	if resp.Iface != "" {
 		ifaces, _ := net.InterfaceByName(resp.Iface)
@@ -321,10 +347,7 @@ func (s *server) apiIfaceInfo(w http.ResponseWriter, r *http.Request) {
 	if resp.IP != "" {
 		resp.Gateway = resp.IP
 	}
-	// 5. fallback: resp.IP 为空但 devices.json 有客户端记录时
-	// 不能从客户端 IP 推出主机 IP (客户端 .188 不代表主机 .1),
-	// 保留 iface/ip 为空, 让前端 fetchHnIp 回退到 '192.168.1.1' 兜底告知
-	// (用户会看到明显不对的值, 比无法访问更容易定位)
+	// 无可靠地址时省略 IP 字段，交由界面提示等待热点就绪。
 	writeJSON(w, http.StatusOK, resp)
 }
 

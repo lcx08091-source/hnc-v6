@@ -560,15 +560,6 @@ func (f webuiBoundaryFiles) same(other webuiBoundaryFiles) bool {
 	return true
 }
 
-func isExplicitIdleStateLine(upper string) bool {
-	for _, kw := range []string{"IDLE", "PENDING", "INACTIVE", "OFF", "DOWN"} {
-		if upper == kw || strings.HasPrefix(upper, kw+":") {
-			return true
-		}
-	}
-	return false
-}
-
 func readWebUIIfaceDetect(hncDir string, now time.Time) (liveRouteHints, bool) {
 	return readRouteHints(hncDir, now, webuiIfaceDetectMaxAge)
 }

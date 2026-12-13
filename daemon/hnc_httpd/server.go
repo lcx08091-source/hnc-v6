@@ -1102,10 +1102,12 @@ func (s *server) apiStats(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) apiTemplates(w http.ResponseWriter, r *http.Request) {
 	path := filepath.Join(s.hncDir, "data", "templates.json")
-	data, err := readJSON(path)
-	if err != nil {
-		// 文件不存在视为空
-		data = map[string]interface{}{}
+	data, err := readExportDocument(path)
+	if os.IsNotExist(err) {
+		data = map[string]any{}
+	} else if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "templates.json unreadable or invalid"})
+		return
 	}
 	writeJSON(w, http.StatusOK, data)
 }
@@ -1113,7 +1115,7 @@ func (s *server) apiTemplates(w http.ResponseWriter, r *http.Request) {
 // ═══ 辅助 ═══════════════════════════════════════════════════════
 
 func readJSON(path string) (interface{}, error) {
-	data, err := os.ReadFile(path)
+	data, err := readStatusFile(path, statusJSONLimit(path))
 	if err != nil {
 		return nil, err
 	}
@@ -1602,7 +1604,13 @@ func (s *server) apiJSONHealth(w http.ResponseWriter, r *http.Request) {
 	files := map[string]string{}
 	overall := "ok"
 	for _, name := range []string{"rules.json", "device_names.json", "templates.json", "remote_tokens.json", "devices.json"} {
-		b, err := os.ReadFile(filepath.Join(s.hncDir, "data", name))
+		file := filepath.Join(s.hncDir, "data", name)
+		b, err := readStatusFile(file, statusJSONLimit(file))
+		if err != nil && !os.IsNotExist(err) {
+			files[name] = "bad"
+			overall = "fail"
+			continue
+		}
 		if err != nil {
 			files[name] = "missing"
 			if name == "rules.json" {

@@ -673,7 +673,7 @@ func parseDefaultGatewayIPsFromProcRoute(routePath string) map[string]bool {
 }
 
 func readPersistedDeviceIPFromRules(hncDir, mac string) string {
-	b, err := os.ReadFile(filepath.Join(hncDir, "data", "rules.json"))
+	b, err := readStatusFile(filepath.Join(hncDir, "data", "rules.json"), controlRulesMaxBytes)
 	if err != nil || len(b) == 0 {
 		return ""
 	}
@@ -1334,22 +1334,9 @@ func actionDPIRebind(hncDir string, p map[string]string) actionResp {
 
 // ── clsact BPF (T1 tier, opt-in) ────────────────────────────────
 
-// readHotspotIfaceName reads the current active hotspot interface from hnc_state.
-// Returns empty string if not active or unreadable. (回移自 5.9.91 分叉)
+// 只有看门狗当前发布的 ACTIVE 才能用于操作设备。
 func readHotspotIfaceName(hncDir string) string {
-	stateBytes, _, err := readBackupRegular(filepath.Join(hncDir, "run", "hnc_state"), 128)
-	if err != nil {
-		return ""
-	}
-	state := strings.TrimSpace(string(stateBytes))
-	if !strings.HasPrefix(state, "ACTIVE:") {
-		return ""
-	}
-	iface := strings.TrimSpace(strings.TrimPrefix(state, "ACTIVE:"))
-	if !isValidHotspotIfaceName(iface) {
-		return ""
-	}
-	return iface
+	return readLiveHotspotState(hncDir).iface
 }
 
 // isValidHotspotIfaceName 统一校验热点接口名(兼容 ap_br_wlan2 / ap_br_ap0 / bt-pan / rndis0 / usb0 等合法内核接口, 同时拦截前导 '-' 选项注入与 '..' 路径穿越)。
@@ -1439,7 +1426,7 @@ func actionClsactModeSet(hncDir string, p map[string]string) actionResp {
 	var stored struct {
 		Mode string `json:"clsact_bpf_mode"`
 	}
-	data, err := os.ReadFile(filepath.Join(hncDir, "data", "rules.json"))
+	data, err := readStatusFile(filepath.Join(hncDir, "data", "rules.json"), controlRulesMaxBytes)
 	if err != nil || json.Unmarshal(data, &stored) != nil || stored.Mode != mode {
 		return actionResp{OK: false, Error: "mode write not verified", Status: actionStatusFailed}
 	}

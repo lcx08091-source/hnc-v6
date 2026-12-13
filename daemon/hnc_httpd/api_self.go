@@ -201,13 +201,13 @@ func (s *server) apiSelfIfaces(w http.ResponseWriter, r *http.Request) {
 	}
 	var out []item
 
-	// Read the currently-bound AP iface so we can mark it explicitly.
-	apIface := ""
-	if b, err := os.ReadFile(filepath.Join(s.hncDir, "run", "hotspot_iface")); err == nil {
-		apIface = strings.TrimSpace(string(b))
-	}
-	if apIface == "" {
-		apIface = s.currentHotspotIface()
+	// 当前代次的明确停用或探测结果优先，避免把上次热点误作本机上游排除。
+	apIface, settled := hotspotRuntimeHint(s.hncDir, readLiveHotspotState(s.hncDir))
+	if !settled {
+		apIface = hotspotFileHint(s.hncDir, "hotspot_iface")
+		if apIface == "" {
+			apIface = s.savedHotspotIface()
+		}
 	}
 
 	entries, err := os.ReadDir("/sys/class/net")

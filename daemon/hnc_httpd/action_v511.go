@@ -15,6 +15,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -690,27 +691,12 @@ func triggerDPIRulesRebind(hncDir string) error {
 		}
 		return nil
 	}
-	explicitIdle := false
-	if sb, err := os.ReadFile(filepath.Join(hncDir, "run", "hnc_state")); err == nil {
-		for _, ln := range strings.Split(string(sb), "\n") {
-			upper := strings.ToUpper(strings.TrimSpace(ln))
-			if upper == "" {
-				continue
-			}
-			if strings.HasPrefix(upper, "ACTIVE:") {
-				explicitIdle = false
-			} else if isExplicitIdleStateLine(upper) {
-				explicitIdle = true
-			}
-		}
+	iface, settled := hotspotRuntimeHint(hncDir, readLiveHotspotState(hncDir))
+	if !settled {
+		iface = hotspotFileHint(hncDir, "hotspot_iface")
 	}
-	iface := "auto"
-	if !explicitIdle {
-		if b, err := os.ReadFile(filepath.Join(hncDir, "run", "hotspot_iface")); err == nil {
-			if v := strings.TrimSpace(strings.SplitN(string(b), "\n", 2)[0]); v != "" && ifaceNameOK(v) {
-				iface = v
-			}
-		}
+	if iface == "" {
+		iface = "auto"
 	}
 	if rc, out := runBin(hncDir, "dpi_rebind.sh", "--rules-reload", iface); rc != 0 {
 		return fmt.Errorf("规则已保存，热加载通知失败 (rc=%d): %s", rc, lastLine(out))
@@ -816,27 +802,62 @@ func (s *server) apiDPIRules(w http.ResponseWriter, r *http.Request) {
 
 // ── 只读: 规则导出 / 运行状态 / 进程健康 ─────────────────────
 
-// GET /api/rules_export → rules.json + templates.json(热点密码脱敏)
-func (s *server) apiRulesExport(w http.ResponseWriter, r *http.Request) {
-	b, err := os.ReadFile(filepath.Join(s.hncDir, "data", "rules.json"))
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "rules.json unreadable"})
-		return
-	}
-	var rules map[string]interface{}
-	if json.Unmarshal(b, &rules) != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "rules.json invalid"})
-		return
-	}
-	for k := range rules {
-		if sensitiveKeys[strings.ToLower(k)] || k == "hotspot_pass" {
-			rules[k] = "<redacted>"
+// 旧版规则导出与整机备份采用相同的敏感字段判定。保留旧接口的占位符，
+// 只改动新解码的本次导出对象，不能改写共享配置缓存。
+func maskExportSecrets(v any) {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, child := range x {
+			if isBackupSensitiveKey(k) {
+				x[k] = "<redacted>"
+			} else {
+				maskExportSecrets(child)
+			}
+		}
+	case []any:
+		for _, child := range x {
+			maskExportSecrets(child)
 		}
 	}
-	var tpl interface{} = map[string]interface{}{}
-	if tb, err := os.ReadFile(filepath.Join(s.hncDir, "data", "templates.json")); err == nil {
-		_ = json.Unmarshal(tb, &tpl)
+}
+
+func readExportDocument(path string) (any, error) {
+	b, err := readStatusFile(path, statusJSONLimit(path))
+	if err != nil {
+		return nil, err
 	}
+	if !jsontext.Value(b).IsValid() {
+		return nil, errors.New("配置 JSON 无效")
+	}
+	var doc any
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil {
+		return nil, err
+	}
+	switch doc.(type) {
+	case map[string]any, []any:
+		return doc, nil
+	}
+	return nil, errors.New("配置结构无效")
+}
+
+func (s *server) apiRulesExport(w http.ResponseWriter, r *http.Request) {
+	setNoStore(w)
+	rules, err := readExportDocument(filepath.Join(s.hncDir, "data", "rules.json"))
+	if _, ok := rules.(map[string]any); err != nil || !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "rules.json unreadable or invalid"})
+		return
+	}
+	tpl, err := readExportDocument(filepath.Join(s.hncDir, "data", "templates.json"))
+	if os.IsNotExist(err) {
+		tpl = map[string]any{}
+	} else if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "templates.json unreadable or invalid"})
+		return
+	}
+	maskExportSecrets(rules)
+	maskExportSecrets(tpl)
 	writeJSON(w, http.StatusOK, map[string]interface{}{"rules": rules, "templates": tpl, "exported_at": time.Now().Unix()})
 }
 
@@ -847,22 +868,10 @@ var (
 )
 
 func readRunStatusIface(hncDir string) string {
-	if b, err := os.ReadFile(filepath.Join(hncDir, "run", "hnc_state")); err == nil {
-		for _, ln := range strings.Split(string(b), "\n") {
-			ln = strings.TrimSpace(ln)
-			if strings.HasPrefix(ln, "ACTIVE:") {
-				if v := strings.TrimSpace(strings.TrimPrefix(ln, "ACTIVE:")); v != "" && ifaceNameOK(v) {
-					return v
-				}
-			}
-		}
+	if iface, settled := hotspotRuntimeHint(hncDir, readLiveHotspotState(hncDir)); settled {
+		return iface
 	}
-	if b, err := os.ReadFile(filepath.Join(hncDir, "run", "iface.cache")); err == nil {
-		if v := strings.TrimSpace(strings.SplitN(string(b), "\n", 2)[0]); v != "" && ifaceNameOK(v) {
-			return v
-		}
-	}
-	return ""
+	return hotspotFileHint(hncDir, "iface.cache")
 }
 
 // countKernelTCRules 纯 Go 经 RTNetlink 统计热点口与 ifb0 的 qdisc + class 总数(兼容测试环境无接口/无权限返回 0)。

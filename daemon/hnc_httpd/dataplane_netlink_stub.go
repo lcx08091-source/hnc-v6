@@ -833,7 +833,7 @@ func buildDeviceFirewallRestorePayloads(
 		mid       int
 	}
 	liveIPs := map[string]string{}
-	if b, err := os.ReadFile(filepath.Join(hncDir, "data", "devices.json")); err == nil {
+	if b, err := readStatusFile(filepath.Join(hncDir, "data", "devices.json"), statusDevicesMaxBytes); err == nil {
 		var raw map[string]map[string]interface{}
 		if json.Unmarshal(b, &raw) == nil {
 			for k, d := range raw {
@@ -1169,7 +1169,7 @@ func rulesHasMarkID10(hncDir string) bool {
 		}
 		return false
 	}
-	if b, err := os.ReadFile(filepath.Join(hncDir, "data", "rules.json")); err == nil && len(b) > 0 {
+	if b, err := readStatusFile(filepath.Join(hncDir, "data", "rules.json"), controlRulesMaxBytes); err == nil && len(b) > 0 {
 		var parsed map[string]interface{}
 		if json.Unmarshal(b, &parsed) == nil {
 			return checkDevs(parsed)
