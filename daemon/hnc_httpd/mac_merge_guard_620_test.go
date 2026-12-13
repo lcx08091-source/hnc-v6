@@ -72,3 +72,30 @@ func TestMAC620AutoUnmergeRespectsLaterSettings(t *testing.T) {
 		})
 	}
 }
+
+func TestMAC620TemporaryQuotaDoesNotBlockAutoUnmerge(t *testing.T) {
+	dir, s, _ := mmFixture(t)
+	if r := merge620(s); !r.OK {
+		t.Fatal(r)
+	}
+	now := time.Now().Add(time.Second)
+	mmWrite(t, dir, "data/devices.json", map[string]any{mmOld: map[string]any{"ip": "192.168.43.20", "last_seen": now.Unix(), "online": true}})
+	rules := mmRead(t, dir, "data/rules.json")
+	current := rules["devices"].(map[string]any)[mmNew].(map[string]any)
+	current["down_mbps"], current["up_mbps"] = 1.0, 0.5
+	mmWrite(t, dir, "data/rules.json", rules)
+	c := s.limitCtl
+	c.mu.Lock()
+	st := c.st.Devices[mmNew]
+	if st == nil || st.Base.DownKbit != 5000 {
+		c.mu.Unlock()
+		t.Fatal("missing inherited manual baseline")
+	}
+	st.LastObserved = limitRule{DownKbit: 1000, UpKbit: 500, Blocked: true}
+	st.LastDesired = st.LastObserved
+	c.mu.Unlock()
+	s.rmacReconcile(now)
+	if loadMACAliases(dir)[mmOld] != "" {
+		t.Fatal("temporary quota was mistaken for a manual user edit")
+	}
+}

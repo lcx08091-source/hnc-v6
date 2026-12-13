@@ -11,7 +11,8 @@
 //     {ok, policy, devices:{mac:policy}, policies:[...], string_layer: available|unavailable|unknown,
 //      counters:{chain,v6,dot:{pkts,bytes},doh_ip:{..},doh_sni:{..},doh_dns:{..},total_pkts,total_bytes,v4_pkts,v6_pkts} | null,
 //      counters_error?, dpid:{dns_seen,dot_attempts,dot_flows,doh_suspect,...} | null, tradeoff, updated_at}
-//     counters 是 iptables 规则计数(每次重同步清零), 包数 ≈ 被挡下的加密 DNS 尝试次数。
+//     counters 来自 iptables 规则计数。相同规则复核不清零，重建规则后可能重新计数。
+//     包数包含重传，不能当成独立请求数。读回失败时返回 null 和 counters_error。
 //
 // 取舍: dot/strict 下, 「私人 DNS = 指定主机名」(严格模式)的设备不会回落明文 DNS,
 // 会整体无法解析(= 断网)。这台设备单独设 off, 或让用户把私人 DNS 改回「自动」。
