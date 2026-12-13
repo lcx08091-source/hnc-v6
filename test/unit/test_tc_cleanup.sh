@@ -111,9 +111,10 @@ for tuple in '1 100 a005 a006 a007' '5 5 a015 a016 a017' '99 99 a18d a18e a18f';
     echo "$2" > "$HNC_DIR/run/tc_class_owned_wlan2.5.$2"
     echo "$2" > "$HNC_DIR/run/tc_class_owned_ifb0.6.$2"
     for child in "$3" "$4" "$5"; do echo "class htb 1:$child parent 1:$2 rate 1Mbit"; done > "$HNC_DIR/tc-wlan2.classes"
+    tc_state_qos_filters "$3" "$4" "$5"
     if tc_state_run remove wlan2 "$1" >/dev/null &&
         [ ! -s "$HNC_DIR/tc-wlan2.classes" ] && [ ! -f "$HNC_DIR/tc-wlan2.rate" ] &&
-        [ "$(grep -c 'class del dev wlan2 classid 1:a' "$MOCK_LOG")" = 3 ]; then test_pass
+        [ "$(grep -c "class del dev wlan2 parent 1:$2 classid 1:a" "$MOCK_LOG")" = 3 ]; then test_pass
     else test_fail "层级归属误判"; fi
     mock_teardown
 done

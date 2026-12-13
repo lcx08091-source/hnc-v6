@@ -193,6 +193,7 @@ fi
 test_start "v5.40 T2-2/8: tc_manager 对 app_limits 管理的 1:5 跳过下行叶子覆盖, remove 先拆子类再删 1:5"
 tc_state_env
 echo "wlan2 5" > "$HNC_TEST_DIR/run/app_limits.devs"
+tc_state_app_filters 9e05
 printf 'DEV wlan2 5 5 192.168.43.55\nAPP wlan2 1:5 1:9001\n' > "$HNC_TEST_DIR/run/app_limits.tree"
 rm -f "$HNC_TEST_DIR/tc-wlan2.leaf"
 echo 10Mbit > "$HNC_TEST_DIR/tc-wlan2.rate"
@@ -209,8 +210,8 @@ if [ -n "$MOCK_BIN_DIR" ]; then
     : > "$MOCK_LOG"
     HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/tc_manager.sh" remove wlan2 5 >/dev/null 2>&1
     _rmrc=$?
-    _l_sub=$(grep -n 'class del dev wlan2 classid 1:9001' "$MOCK_LOG" | head -1 | cut -d: -f1)
-    _l_def=$(grep -n 'class del dev wlan2 classid 1:9e05' "$MOCK_LOG" | head -1 | cut -d: -f1)
+    _l_sub=$(grep -n 'class del dev wlan2 parent 1:5 classid 1:9001' "$MOCK_LOG" | head -1 | cut -d: -f1)
+    _l_def=$(grep -n 'class del dev wlan2 parent 1:5 classid 1:9e05' "$MOCK_LOG" | head -1 | cut -d: -f1)
     _l_par=$(grep -n 'class del dev wlan2 classid 1:5$' "$MOCK_LOG" | head -1 | cut -d: -f1)
     if [ "$_rmrc" = 0 ] && [ -f "$HNC_TEST_DIR/run/app_limit.dirty" ] && [ -n "$_l_sub" ] && [ -n "$_l_def" ] && [ -n "$_l_par" ] && [ "$_l_sub" -lt "$_l_par" ] && [ "$_l_def" -lt "$_l_par" ]; then
         test_pass

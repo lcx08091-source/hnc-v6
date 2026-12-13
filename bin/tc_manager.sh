@@ -320,14 +320,16 @@ tc_leaf_handle() {
         *) return 1 ;;
     esac
     dump=$(tc_dump_dev qdisc "$dev") || return 1
-    printf '%s\n' "$dump" | awk -v p="1:$cid" -v a="$primary:" -v b="$alt:" -v k="$wanted" -v force="$force" '
+    printf '%s\n' "$dump" | awk -v p="1:$cid" -v a="$primary:" -v b="$alt:" -v k="$wanted" -v force="$force" \
+        -v iface="$dev" -v ifb="$IFB_IFACE" "$TC_LEAF_AWK"'
         $1=="qdisc" {
             parent=""
             for(i=3;i<NF;i++) if($i=="parent") parent=$(i+1)
-            if(parent==p){current=$3; kind=$2}
+            if(parent==p){current=$3; kind=$2; n++}
             else used[$3]=1
         }
         END {
+            if(n>1 || (n && !leaf_allowed(substr(p,3),kind,current,iface==ifb)))exit 1
             chosen=a
             if(current==a && (kind!=k || force=="new")) chosen=b
             if(current==b && kind==k && force!="new") chosen=b
@@ -2039,6 +2041,13 @@ elif [ -f "$HNC_DIR/bin/tc_ownership.sh" ]; then
 else
     log_error "missing tc_ownership.sh"
     exit 1
+fi
+
+# 仅当发现应用子树时清理路径才要求本库存在。
+if [ -f "${0%/*}/app_tree_ownership.sh" ]; then
+    . "${0%/*}/app_tree_ownership.sh"
+elif [ -f "$HNC_DIR/bin/app_tree_ownership.sh" ]; then
+    . "$HNC_DIR/bin/app_tree_ownership.sh"
 fi
 
 egress_htb_tree_ready() {
