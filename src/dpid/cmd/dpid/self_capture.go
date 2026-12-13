@@ -91,6 +91,13 @@ func startLabelSamples(ctx context.Context, cfg Config) {
 	studioDir := output.SelfStudioDir(filepath.Dir(filepath.Clean(cfg.RunDir)))
 	if err := os.MkdirAll(studioDir, 0o755); err != nil {
 		log.Printf("self-capture: mkdir %s: %v", studioDir, err)
+		cancel()
+		return
+	}
+	if st, err := os.Lstat(studioDir); err != nil || !st.IsDir() {
+		log.Printf("self-capture: invalid sample directory %s", studioDir)
+		cancel()
+		return
 	}
 	w := output.NewLabelSamplesWriter(studioDir)
 	w.SetRetentionDays(output.SelfStudioLabelRetentionDays)
@@ -126,10 +133,11 @@ func observeLabelSample(in output.LabelSampleInput) {
 	}
 }
 
-func flushLabelSamplesNow() {
+func flushLabelSamplesNow() bool {
 	if h := labelSamples.Load(); h != nil && h.w != nil {
-		h.w.FlushNow()
+		return h.w.FlushNow()
 	}
+	return true
 }
 
 // liveCap is one active per-iface capture goroutine's bookkeeping.
@@ -218,16 +226,17 @@ func runSelfCaptures(
 	changed := make(chan struct{}, 1)
 	var liveMu sync.Mutex
 
-	// cancelOne stops and waits for one iface's capture. Caller holds liveMu.
-	cancelOne := func(name string) {
-		lc, ok := live[name]
-		if !ok {
-			return
+	// cancelSelected stops all selected capture workers. Caller holds liveMu.
+	cancelSelected := func(names []string) {
+		// 先全部唤醒再等待，多个回退到 recvfrom 的接口共用一次 500ms 接收超时。
+		for _, name := range names {
+			live[name].cancel()
 		}
-		lc.cancel()
-		<-lc.done
-		delete(live, name)
-		log.Printf("self-capture[%s]: stopped", name)
+		for _, name := range names {
+			<-live[name].done
+			delete(live, name)
+			log.Printf("self-capture[%s]: stopped", name)
+		}
 	}
 
 	// pushState publishes the live[] snapshot into selfAttrib so the next
@@ -259,9 +268,7 @@ func runSelfCaptures(
 		for n := range live {
 			names = append(names, n)
 		}
-		for _, n := range names {
-			cancelOne(n)
-		}
+		cancelSelected(names)
 		stopLabelSamples() // v5.24 T1: 与抓包同进同退
 		pushState()
 	}
@@ -283,9 +290,7 @@ func runSelfCaptures(
 			for n := range live {
 				names = append(names, n)
 			}
-			for _, n := range names {
-				cancelOne(n)
-			}
+			cancelSelected(names)
 			stopLabelSamples() // v5.24 T1: 开关关掉 → 不再采集样本
 			pushState()
 			return
@@ -313,9 +318,7 @@ func runSelfCaptures(
 				toStop = append(toStop, name)
 			}
 		}
-		for _, n := range toStop {
-			cancelOne(n)
-		}
+		cancelSelected(toStop)
 
 		// v5.12: 回收已自行退出(Open 失败 / Run 出错)的抓包。旧代码只有
 		// cancelOne 才从 live 删除, 死掉的条目一直占着位, 下面 "exists →
@@ -374,17 +377,24 @@ func runSelfCaptures(
 				output.InvalidateRuleCache()
 			}
 		}
-		if _, err := os.Stat(pokePath); err == nil {
+		if req, err := os.Lstat(pokePath); err == nil && req.Mode().IsRegular() && ctx.Err() == nil {
 			reconcile()
 			if output.ControlFlagEnabled(flagPath) {
 				selfAttrib.SampleNow()
 			}
-			flushLabelSamplesNow()
+			synced := (!tracking || labelSamples.Load() != nil) && flushLabelSamplesNow()
 			selfAttrib.TriggerExpandNow()
 			liveMu.Lock()
 			pushState()
 			liveMu.Unlock()
-			_ = os.Remove(pokePath)
+			if onStatus != nil {
+				onStatus()
+			}
+			if synced && ctx.Err() == nil {
+				if err := output.UpdateStudioPoke(pokePath, req, func() error { return os.Remove(pokePath) }); err != nil && !os.IsNotExist(err) {
+					log.Printf("self-capture: studio sync pending: %v", err)
+				}
+			}
 		}
 	}
 
@@ -436,7 +446,7 @@ func selfFlagChanged(path string, tracking bool) bool {
 
 // runOneSelfCapture opens a single capture handle and pumps events through
 // the self-attribution path. close(lc.done) on exit is unconditional so
-// cancelOne can wait deterministically.
+// cancelSelected can wait deterministically.
 //
 // Failure modes:
 //   - capture.Open fails (iface down between Discover and Open, no

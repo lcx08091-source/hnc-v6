@@ -386,7 +386,7 @@ func (rs *rulesStoreEngine) loadLocked(hncDir string) (map[string]interface{}, e
 	}
 
 	rs.readMisses.Add(1)
-	b, _, err := readBackupRegular(path, st.Size())
+	b, err := readCurrentConfig(path, st)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return defaultRulesRoot(), nil
@@ -430,7 +430,7 @@ func (rs *rulesStoreEngine) loadFreshHoldingCrossLock(hncDir string) (map[string
 	if err != nil {
 		return nil, err
 	}
-	b, _, err := readBackupRegular(path, st.Size())
+	b, err := readCurrentConfig(path, st)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return defaultRulesRoot(), nil

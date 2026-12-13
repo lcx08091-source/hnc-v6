@@ -135,7 +135,7 @@ tc_forget_generation() {
     done
     rm -f "$run/tc_class_before_$dev.$idx" "$run/tc_class_owned_$dev.$idx."* \
         "$run/tc_ingress_$dev.$idx" "$run/tc_mirred_$dev.$idx" \
-        "$run/tc_police_$dev.$idx."* "$run/tc_ifb_user_$dev.$idx" "$run/tc_u32_$dev.$idx."*
+        "$run/tc_police_$dev.$idx."* "$run/tc_aq_new_$dev.$idx."* "$run/tc_ifb_user_$dev.$idx" "$run/tc_u32_$dev.$idx."*
 }
 
 tc_builtin_root() {

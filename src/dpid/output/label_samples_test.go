@@ -523,9 +523,9 @@ func TestLabelSamplesSkipsVPNConduits(t *testing.T) {
 	_, _ = refreshDynamicVPNConduits()
 
 	w := lsvNew(t)
-	w.Observe(lsvInput(lsvDay1, 10599, "com.follow.clash", "capcom.co.jp", "j1"))           // 内置 VPN 列表
-	w.Observe(lsvInput(lsvDay1, 10777, "com.rebrand.mysteryproxy", "bilibili.com", "j2"))   // 动态 TUN OwnerUid
-	w.Observe(lsvInput(lsvDay1, 10234, "tv.danmaku.bili", "api.bilibili.com", "j3"))        // 真实业务 App
+	w.Observe(lsvInput(lsvDay1, 10599, "com.follow.clash", "capcom.co.jp", "j1"))         // 内置 VPN 列表
+	w.Observe(lsvInput(lsvDay1, 10777, "com.rebrand.mysteryproxy", "bilibili.com", "j2")) // 动态 TUN OwnerUid
+	w.Observe(lsvInput(lsvDay1, 10234, "tv.danmaku.bili", "api.bilibili.com", "j3"))      // 真实业务 App
 
 	for {
 		select {
@@ -539,5 +539,180 @@ done:
 	st := w.Stats()
 	if st.Written != 1 || st.SkippedExcluded != 2 {
 		t.Fatalf("expected Written=1 SkippedExcluded=2, got %+v", st)
+	}
+}
+
+func TestLabelSamplesRotationAndFailedWrite(t *testing.T) {
+	w := lsvNew(t)
+	path := lsvPath(w, lsvDay1, labelSamplesJSONLEXT)
+	if !w.handle(lsvSample(lsvDay1, "com.x", "first.example", "j1")) {
+		t.Fatal("missing initial sample")
+	}
+	if err := os.Rename(path, path+".removed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0640); err != nil {
+		t.Fatal(err)
+	}
+	if !w.handle(lsvSample(lsvDay1, "com.x", "next.example", "j1")) {
+		t.Fatal("replacement not writable")
+	}
+	if got := lsvLines(t, path); len(got) != 1 || !strings.Contains(got[0], "next.example") {
+		t.Fatalf("wrote into replaced inode: %v", got)
+	}
+
+	first := lsvSample(lsvDay1, "com.x", "retry.example", "j1")
+	w.closeFile()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if w.handle(first) {
+		t.Fatal("write to directory reported success")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if !w.handle(first) {
+		t.Fatal("failed append marked as duplicate")
+	}
+}
+
+func TestLabelSamplesRefuseSymlink(t *testing.T) {
+	w := lsvNew(t)
+	path := lsvPath(w, lsvDay1, labelSamplesJSONLEXT)
+	target := filepath.Join(w.dir, "other")
+	if err := os.WriteFile(target, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	if w.handle(lsvSample(lsvDay1, "com.x", "first.example", "j1")) {
+		t.Fatal("accepted non-regular destination")
+	}
+	if st, err := os.Stat(target); err != nil || st.Size() != 0 {
+		t.Fatal("changed symlink target")
+	}
+}
+
+func TestLabelSamplesCanceledQueue(t *testing.T) {
+	w := lsvNew(t)
+	w.now = func() time.Time { return lsvDay1 }
+	for i := 0; i < 32; i++ {
+		w.ch <- lsvSample(lsvDay1, "com.a", strconv.Itoa(i)+".example", "j1")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w.Run(ctx)
+	st := w.Stats()
+	if st.Written != 32 || st.Dropped != 0 || w.f != nil {
+		t.Fatalf("停机未排空队列: %+v", st)
+	}
+}
+
+func TestLabelSamplesDirectoryReplaced(t *testing.T) {
+	w := lsvNew(t)
+	target := t.TempDir()
+	if err := os.Remove(w.dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, w.dir); err != nil {
+		t.Fatal(err)
+	}
+	if w.handle(lsvSample(lsvDay1, "com.a", "one.example", "j1")) {
+		t.Fatal("写入已替换目录")
+	}
+	if files, err := os.ReadDir(target); err != nil || len(files) != 0 {
+		t.Fatalf("目录外写入 %d 文件，错误 %v", len(files), err)
+	}
+}
+
+func TestLabelSamplesFlushFailureAndRecovery(t *testing.T) {
+	w := lsvNew(t)
+	w.now = func() time.Time { return lsvDay1 }
+	path := lsvPath(w, lsvDay1, labelSamplesJSONLEXT)
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); w.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	sample := lsvSample(lsvDay1, "com.example", "blocked.example", "j1")
+	w.ch <- sample
+	if w.FlushNow() {
+		t.Fatal("同步失败被当作成功")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	w.ch <- sample
+	if !w.FlushNow() {
+		t.Fatal("故障修复后同步未恢复")
+	}
+	if st := w.Stats(); st.Written != 1 || st.Dropped != 1 {
+		t.Fatalf("失败样本计数不一致: %+v", st)
+	}
+}
+
+func TestLabelSamplesStopWithBusyFile(t *testing.T) {
+	w := lsvNew(t)
+	w.now = func() time.Time { return lsvDay1 }
+	path := lsvPath(w, lsvDay1, labelSamplesJSONLEXT)
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	unlock, err := LockLabelSamples(f, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	for i := 0; i < 128; i++ {
+		w.ch <- lsvSample(lsvDay1, "com.x", strconv.Itoa(i)+".example", "j1")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	w.Run(ctx)
+	elapsed := time.Since(start)
+	t.Logf("锁忙退出耗时 %s，样本数 128", elapsed)
+	if elapsed > 1200*time.Millisecond || w.f != nil || w.Stats().Dropped != 128 {
+		t.Fatalf("锁忙退出异常: %s %+v", elapsed, w.Stats())
+	}
+}
+
+func TestStudioPokeRejectsStaleAcknowledgement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "self_studio.poke")
+	publish := func(value string) error {
+		return UpdateStudioPoke(path, nil, func() error { return atomicWrite(path, []byte(value), 0600) })
+	}
+	if err := publish("one"); err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := publish("two"); err != nil {
+		t.Fatal(err)
+	}
+	remove := func() error { return os.Remove(path) }
+	if err := UpdateStudioPoke(path, old, remove); err == nil {
+		t.Fatal("上一轮确认清除了新请求")
+	}
+	current, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateStudioPoke(path, current, remove); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("新请求未能应答: %v", err)
 	}
 }

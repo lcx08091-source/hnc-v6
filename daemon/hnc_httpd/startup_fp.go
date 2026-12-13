@@ -33,9 +33,10 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
-	"io"
+	"fmt"
+	"log"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -144,6 +145,7 @@ func (a *startupApp) decayTo(now int64) {
 type startupCursor struct {
 	Date   string `json:"date"`
 	Offset int64  `json:"offset"`
+	Anchor string `json:"anchor,omitempty"`
 }
 
 // startupOpen 一次还没收尾的启动(窗口内的样本可能在下一轮才读到)
@@ -197,6 +199,13 @@ func (t *startupTable) addStart(app, name string, tokens []string, ts int64, dec
 	for _, tok := range tokens {
 		a.Tokens[tok]++
 	}
+	a.trimTokens()
+	if ts > a.Last {
+		a.Last = ts
+	}
+}
+
+func (a *startupApp) trimTokens() {
 	if len(a.Tokens) > startupMaxTokens {
 		type kv struct {
 			t string
@@ -215,9 +224,6 @@ func (t *startupTable) addStart(app, name string, tokens []string, ts int64, dec
 		for _, x := range l[startupMaxTokens:] {
 			delete(a.Tokens, x.t)
 		}
-	}
-	if ts > a.Last {
-		a.Last = ts
 	}
 }
 
@@ -592,6 +598,8 @@ type startupStore struct {
 	mu        sync.Mutex
 	hncDir    string
 	loaded    bool
+	loadErr   error
+	revision  os.FileInfo
 	table     *startupTable
 	seg       *startupSegmenter
 	cursor    startupCursor
@@ -635,18 +643,26 @@ func (st *startupStore) loadLocked() {
 		return
 	}
 	st.loaded = true
-	b, err := os.ReadFile(startupPath(st.hncDir))
-	if err != nil || len(b) > startupFileMaxBytes {
+	st.loadErr = nil
+	b, rev, err := readLearningFile(startupPath(st.hncDir), startupFileMaxBytes)
+	st.revision = rev
+	if os.IsNotExist(err) {
+		return
+	}
+	if err != nil {
+		st.loadErr = err
 		return
 	}
 	var f startupFile
-	if json.Unmarshal(b, &f) != nil {
+	if json.Unmarshal(b, &f) != nil || (f.Schema != 1 && !(f.Schema == 0 && f.Apps != nil)) || !validSampleCursor(f.Cursor) {
+		st.loadErr = fmt.Errorf("startup_fp.json 版本、内容或游标异常")
 		return
 	}
 	for _, a := range f.Apps {
 		if a == nil || a.AppID == "" || a.Tokens == nil {
 			continue
 		}
+		a.trimTokens()
 		st.table.apps[a.AppID] = a
 	}
 	for len(st.table.apps) > startupMaxApps {
@@ -675,6 +691,42 @@ func (st *startupStore) fileLocked(now time.Time) startupFile {
 		f.Apps = append(f.Apps, st.table.apps[id])
 	}
 	return f
+}
+
+// 私有副本在成功写盘后提交。失败时原模型、切分窗口和游标保持一致。
+func (st *startupStore) learningCopyLocked() *startupStore {
+	next := &startupStore{hncDir: st.hncDir, table: newStartupTable(), seg: newStartupSegmenter(), cursor: st.cursor, stats: st.stats}
+	for id, a := range st.table.apps {
+		cp := *a
+		cp.Tokens = maps.Clone(a.Tokens)
+		next.table.apps[id] = &cp
+	}
+	next.seg.lastPkg = maps.Clone(st.seg.lastPkg)
+	for p, o := range st.seg.open {
+		cp := *o
+		cp.Tokens = append([]string(nil), o.Tokens...)
+		next.seg.open[p] = &cp
+	}
+	return next
+}
+
+func (st *startupStore) commitLearningLocked(next *startupStore, now time.Time) error {
+	if st.loadErr != nil {
+		return st.loadErr
+	}
+	b, err := json.Marshal(next.fileLocked(now))
+	if err != nil {
+		return err
+	}
+	if len(b) > startupFileMaxBytes {
+		return fmt.Errorf("startup_fp.json 超过大小限制")
+	}
+	if err := commitLearningFile(st.hncDir, startupPath(st.hncDir), b, &st.revision); err != nil {
+		return err
+	}
+	st.table, st.seg, st.cursor, st.stats = next.table, next.seg, next.cursor, next.stats
+	st.model = nil
+	return nil
 }
 
 // importedLocked 读导入的启动指纹(按 mtime 缓存)。
@@ -724,86 +776,58 @@ func (st *startupStore) modelLocked(now int64) *startupModel {
 
 // ─── 增量学习 ─────────────────────────────────────────────────────────
 
-func startupSampleFiles(runDir string) map[string]string {
-	ents, err := os.ReadDir(runDir)
-	if err != nil {
-		return nil
-	}
-	out := map[string]string{}
-	for _, e := range ents {
-		n := e.Name()
-		if e.IsDir() || !strings.HasPrefix(n, "label_samples.") || !strings.HasSuffix(n, ".jsonl") {
-			continue
-		}
-		d := strings.TrimSuffix(strings.TrimPrefix(n, "label_samples."), ".jsonl")
-		if len(d) == 8 {
-			out[d] = filepath.Join(runDir, n)
-		}
-	}
-	return out
-}
-
-// selfStudioLabelSampleFiles 优先扫描 data/self_studio/ 下的 label_samples.YYYYMMDD.jsonl,
-// 同日期缺失时回退兼容旧版 run/ 目录。
-func selfStudioLabelSampleFiles(hncDir string) map[string]string {
+// 优先使用 data/self_studio/，同日期缺失时回退旧 run/。
+// 目录不存在是正常空状态，目录被替换或不可读不能冒充零样本。
+func selfStudioLabelSampleFiles(hncDir string) (map[string]string, error) {
 	out := map[string]string{}
 	for _, dir := range selfStudioScanDirs(hncDir) {
-		for d, p := range startupSampleFiles(dir) {
-			if _, exists := out[d]; !exists {
-				out[d] = p
+		st, err := os.Lstat(dir)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !st.IsDir() {
+			return nil, fmt.Errorf("样本目录异常: %s", filepath.Base(dir))
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			n := e.Name()
+			if !strings.HasPrefix(n, "label_samples.") || !strings.HasSuffix(n, ".jsonl") {
+				continue
+			}
+			d := strings.TrimSuffix(strings.TrimPrefix(n, "label_samples."), ".jsonl")
+			if validSampleDate(d) && out[d] == "" {
+				out[d] = filepath.Join(dir, n)
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 // startupReadFrom 从 off 开始读完整的行(最后一行没写完不算), 最多 maxLines 行。
 // 返回解析出的样本、读到的新偏移、读了几行。
-func startupReadFrom(path string, off int64, maxLines int) ([]startupSample, int64, int) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, off, 0
-	}
-	defer f.Close()
-	if fi, err := f.Stat(); err == nil && fi.Size() < off {
-		off = 0 // 文件被换过(删了重建): 从头读
-	}
-	if _, err := f.Seek(off, io.SeekStart); err != nil {
-		return nil, off, 0
-	}
-	br := bufio.NewReaderSize(f, 32<<10)
+func readStartupSamples(path, date string, cur startupCursor, budget int) ([]startupSample, startupCursor, int, error) {
 	var out []startupSample
-	n := 0
-	for n < maxLines {
-		line, err := br.ReadSlice('\n')
-		if err == bufio.ErrBufferFull {
-			// 超长行: 跳过到行尾
-			skipped := int64(len(line))
-			for err == bufio.ErrBufferFull {
-				line, err = br.ReadSlice('\n')
-				skipped += int64(len(line))
-			}
-			if err != nil {
-				break // 没写完的超长行, 下次再看
-			}
-			off += skipped
-			n++
-			continue
+	next, n, err := scanLabelSamples(path, date, cur, false, budget, func(line []byte, _ bool) {
+		var sample startupSample
+		if json.Unmarshal(line, &sample) == nil && sample.Pkg != "" && sample.Ts > 0 {
+			out = append(out, sample)
 		}
-		if err != nil {
-			break // EOF: 最后一行没有换行 = 没写完, 不消费
-		}
-		off += int64(len(line))
-		n++
-		if len(line) > startupMaxLineBytes {
-			continue
-		}
-		var s startupSample
-		if json.Unmarshal(line, &s) == nil && s.Pkg != "" && s.Ts > 0 {
-			out = append(out, s)
-		}
+	})
+	if err != nil {
+		return nil, cur, 0, err
 	}
-	return out, off, n
+	return out, next, n, nil
+}
+
+func startupReadFrom(path string, off int64, maxLines int) ([]startupSample, int64, int) {
+	ss, next, n, _ := readStartupSamples(path, "", startupCursor{Offset: off}, maxLines)
+	return ss, next.Offset, n
 }
 
 // maybeLearn 挂在 app_usage 每轮: 最多 30 分钟一次, 只在本机抓包开着时做, I/O 不在锁内。
@@ -818,18 +842,27 @@ func (st *startupStore) maybeLearn(now time.Time) {
 	if !selfFGEnabled(st.hncDir) {
 		return
 	}
-	st.learnOnce(now)
+	if err := st.learnOnce(now); err != nil {
+		log.Printf("startup learning: %v", err)
+	}
 }
 
 // learnOnce 增量读一次样本并学习(测试直接调)。
-func (st *startupStore) learnOnce(now time.Time) {
+func (st *startupStore) learnOnce(now time.Time) error {
 	st.mu.Lock()
 	if st.learning {
 		st.mu.Unlock()
-		return
+		return nil
+	}
+	if st.loadErr != nil {
+		st.loaded = false
+	}
+	st.loadLocked()
+	if err := st.loadErr; err != nil {
+		st.mu.Unlock()
+		return err
 	}
 	st.learning = true
-	st.loadLocked()
 	cur := st.cursor
 	st.mu.Unlock()
 	defer func() {
@@ -840,10 +873,13 @@ func (st *startupStore) learnOnce(now time.Time) {
 
 	pmap := pkgAppMap(st.hncDir)
 	names := ruleNameMap(st.hncDir)
-	files := selfStudioLabelSampleFiles(st.hncDir)
+	files, err := selfStudioLabelSampleFiles(st.hncDir)
+	if err != nil {
+		return err
+	}
 	dates := make([]string, 0, len(files))
 	for d := range files {
-		if d >= cur.Date {
+		if d >= cur.Date && d <= now.Local().Format("20060102") {
 			dates = append(dates, d)
 		}
 	}
@@ -853,26 +889,22 @@ func (st *startupStore) learnOnce(now time.Time) {
 	}
 	var batches []batch
 	budget := startupMaxLines
-	for i, d := range dates {
+	for _, d := range dates {
 		if budget <= 0 {
 			break
 		}
-		off := int64(0)
-		if d == cur.Date {
-			off = cur.Offset
+		ss, next, n, err := readStartupSamples(files[d], d, cur, budget)
+		if err != nil {
+			return err
 		}
-		ss, noff, n := startupReadFrom(files[d], off, budget)
 		budget -= n
 		batches = append(batches, batch{ss})
-		cur = startupCursor{Date: d, Offset: noff}
-		if budget > 0 && i < len(dates)-1 {
-			// 这一天读完了(还有余量), 下一天从头读
-			cur = startupCursor{Date: dates[i+1], Offset: 0}
-		}
+		cur = next
 	}
 
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	next := st.learningCopyLocked()
 	var maxTs int64
 	read := uint64(0)
 	learned := uint64(0)
@@ -880,7 +912,7 @@ func (st *startupStore) learnOnce(now time.Time) {
 		if o == nil {
 			return
 		}
-		st.table.addStart(o.App, names[o.App], o.Tokens, o.Start, true)
+		next.table.addStart(o.App, names[o.App], o.Tokens, o.Start, true)
 		learned++
 	}
 	for _, b := range batches {
@@ -893,28 +925,23 @@ func (st *startupStore) learnOnce(now time.Time) {
 			if app == "" || s.UID < startupMinUID {
 				continue
 			}
-			add(st.seg.feed(s, app))
+			add(next.seg.feed(s, app))
 		}
 	}
 	if maxTs > 0 {
-		for _, o := range st.seg.flush(maxTs) {
+		for _, o := range next.seg.flush(maxTs) {
 			add(o)
 		}
 	}
 	// 太久没收尾的(样本停了): 按现在时间收尾
-	for _, o := range st.seg.flush(now.Unix() - startupGapSec) {
+	for _, o := range next.seg.flush(now.Unix() - startupGapSec) {
 		add(o)
 	}
-	st.cursor = cur
-	st.stats.SamplesRead += read
-	st.stats.StartsLearned += learned
-	st.stats.LastLearn = now.Unix()
-	if learned > 0 {
-		st.model = nil
-	}
-	if b, err := json.Marshal(st.fileLocked(now)); err == nil {
-		_ = discoverWriteAtomic(startupPath(st.hncDir), b)
-	}
+	next.cursor = cur
+	next.stats.SamplesRead += read
+	next.stats.StartsLearned += learned
+	next.stats.LastLearn = now.Unix()
+	return st.commitLearningLocked(next, now)
 }
 
 // ─── 识别入口 ─────────────────────────────────────────────────────────
@@ -1117,7 +1144,11 @@ type startupFGRec struct {
 
 // startupLoadDays 读全部(≤ 7 天)样本, 按本地日期分组、组内按时间排序。
 func startupLoadDays(hncDir string) map[string][]startupSample {
-	files := selfStudioLabelSampleFiles(hncDir)
+	files, err := selfStudioLabelSampleFiles(hncDir)
+	if err != nil {
+		log.Printf("startup eval: %v", err)
+		return nil
+	}
 	out := map[string][]startupSample{}
 	total := 0
 	dates := make([]string, 0, len(files))

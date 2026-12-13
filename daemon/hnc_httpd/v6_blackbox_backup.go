@@ -181,6 +181,7 @@ type JitterBlackbox struct {
 	lastSpikeUnixMs  atomic.Int64
 	latestJitterBits atomic.Uint64
 	latestJitterAtMs atomic.Int64
+	jitterGeneration atomic.Uint64
 
 	mu             sync.RWMutex
 	ring           []BlackboxFrame
@@ -218,22 +219,34 @@ func (jb *JitterBlackbox) LatestJitterMs() float64 {
 	return jitter
 }
 
-// 保留无锁读取和采样零分配。写入期间时间戳为 0，读取前后须属于同一次发布。
+// 清空或时钟回拨后毫秒时间戳可复用，不能单独作为发布代次。
+// 读者遇到写入或代次变化时跳过本次采样，不阻塞调度。
 func (jb *JitterBlackbox) latestJitter(now time.Time) (value float64, atMs int64) {
+	generation := jb.jitterGeneration.Load()
+	if generation%2 != 0 {
+		return 0, 0
+	}
 	atMs = jb.latestJitterAtMs.Load()
 	if atMs <= 0 || now.UnixMilli() < atMs || now.UnixMilli()-atMs > v6BlackboxAutorateMaxAgeSec*1000 {
 		return 0, 0
 	}
 	value = math.Float64frombits(jb.latestJitterBits.Load())
-	if atMs != jb.latestJitterAtMs.Load() {
+	if generation != jb.jitterGeneration.Load() {
 		return 0, 0
 	}
 	return value, atMs
 }
 
+// 写者由 mu 串行化。奇数表示正在写入，清空时也递增代次。
+func (jb *JitterBlackbox) publishJitterLocked(jitter float64, sampledAtMs int64) {
+	jb.jitterGeneration.Add(1)
+	jb.latestJitterBits.Store(math.Float64bits(jitter))
+	jb.latestJitterAtMs.Store(sampledAtMs)
+	jb.jitterGeneration.Add(1)
+}
+
 func (jb *JitterBlackbox) resetJitterLocked() {
-	jb.latestJitterAtMs.Store(0)
-	jb.latestJitterBits.Store(0)
+	jb.publishJitterLocked(0, 0)
 	jb.prevRTTAtMs = 0
 	jb.prevRTTMs = 0
 	jb.hasPrevRTT = false
@@ -261,9 +274,7 @@ func (jb *JitterBlackbox) updateJitterLocked(in BlackboxTickInput, tsMs int64) (
 	}
 	jb.prevRTTMs, jb.prevRTTAtMs = in.RTTMs, at
 	jb.hasPrevRTT, jb.ewmaJitterMs = true, jitter
-	jb.latestJitterAtMs.Store(0)
-	jb.latestJitterBits.Store(math.Float64bits(jitter))
-	jb.latestJitterAtMs.Store(sampledAtMs)
+	jb.publishJitterLocked(jitter, sampledAtMs)
 	return jitter, sampledAtMs, true
 }
 

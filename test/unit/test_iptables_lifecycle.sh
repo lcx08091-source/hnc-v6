@@ -40,7 +40,7 @@ mock_teardown
 
 _life_start "iptables 重复初始化保留计数与生效配置，只删换绑 IP，修复重复入口"
 _life_do init; _a=$?
-echo '{"devices":{"aa:bb:cc:dd:ee:05":{"mark_id":5,"limit_enabled":true}},"blacklist":["aa:bb:cc:dd:ee:05"]}' > "$HNC_TEST_DIR/data/rules.json"
+echo '{"devices":{"aa:bb:cc:dd:ee:05":{"mark_id":5,"limit_enabled":true,"down_mbps":5}},"blacklist":["aa:bb:cc:dd:ee:05"]}' > "$HNC_TEST_DIR/data/rules.json"
 printf 'aa:bb:cc:dd:ee:05\t192.0.2.5\twlan2\n' > "$_life_run/devices.flat"
 cat >> "$_v4" <<'RULES'
 -A FORWARD -j HNC_MARK
@@ -200,4 +200,81 @@ _life_do blacklist_add 192.0.2.7 aa:bb:cc:dd:ee:05; _d=$?
     grep -q '^-A HNC_CTRL -d 192.0.2.7 -j DROP' "$_life_run/iptables.filter" &&
     ! grep -q '^-A HNC_CTRL -s 192.0.2.5 -m mac --mac-source aa:bb:cc:dd:ee:05 ' "$_life_run/iptables.filter" &&
     test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables 已有动态策略时拒绝缺失、半段输出、重号或已损坏的恢复计划"
+_life_do init; _a=$?
+echo '{"devices":{"aa:bb:cc:dd:ee:05":{"mark_id":5,"limit_enabled":true,"down_mbps":5}}}' > "$HNC_TEST_DIR/data/rules.json"
+printf 'aa:bb:cc:dd:ee:05\t192.0.2.5\twlan2\n' > "$_life_run/devices.flat"
+_life_do mark 192.0.2.5 aa:bb:cc:dd:ee:05 5; _b=$?
+cp "$_v4" "$_v4.before"
+mv "$HNC_TEST_DIR/bin/tc_restore_plan.sh" "$HNC_TEST_DIR/bin/tc_restore_plan.sh.ok"
+_life_do init; _c=$?
+printf '%s\n' 'echo "mark aa:bb:cc:dd:ee:06 6"' 'exit 1' > "$HNC_TEST_DIR/bin/tc_restore_plan.sh"
+_life_do init; _d=$?
+mv "$HNC_TEST_DIR/bin/tc_restore_plan.sh.ok" "$HNC_TEST_DIR/bin/tc_restore_plan.sh"
+echo '{"devices":{"aa:bb:cc:dd:ee:05":{"mark_id":5,"down_mbps":5},"aa:bb:cc:dd:ee:06":{"mark_id":5,"down_mbps":8}}}' > "$HNC_TEST_DIR/data/rules.json"
+_life_do init; _e=$?
+echo '{"devices":{}' > "$HNC_TEST_DIR/data/rules.json"
+_life_do init; _f=$?
+[ "$_a$_b" = 00 ] && [ "$_c" != 0 ] && [ "$_d" != 0 ] && [ "$_e" != 0 ] && [ "$_f" != 0 ] &&
+    cmp -s "$_v4.before" "$_v4" && test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables 依照统一计划保留包含嵌套元数据的有效策略，禁用后移除旧设备标记，保留统计"
+_life_do init; _a=$?
+printf 'aa:bb:cc:dd:ee:05\t192.0.2.5\twlan2\n' > "$_life_run/devices.flat"
+echo '{"devices":{"aa:bb:cc:dd:ee:05":{"meta":{"mark_id":99},"mark_id":5,"down_mbps":5,"limit_enabled":true}}}' > "$HNC_TEST_DIR/data/rules.json"
+_life_do mark 192.0.2.5 aa:bb:cc:dd:ee:05 5; _b=$?
+_life_do init; _c=$?
+grep -q '^-A HNC_MARK -d 192.0.2.5 ' "$_v4"; _d=$?
+echo '{"devices":{"aa:bb:cc:dd:ee:05":{"meta":{"limit_enabled":true},"mark_id":5,"down_mbps":5,"limit_enabled":false}}}' > "$HNC_TEST_DIR/data/rules.json"
+_life_do init; _e=$?
+[ "$_a$_b$_c$_d$_e" = 00000 ] && ! grep -q '^-A HNC_MARK ' "$_v4" "$_v6" &&
+    grep -q '^-A HNC_STATS -d 192.0.2.5 ' "$_v4" && test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables 已有在线来源时禁止旧地址覆盖空表、过期设备、陈旧 flat 与不同接口"
+_life_do init; _a=$?
+_mac=aa:bb:cc:dd:ee:05
+printf '%s\t192.0.2.5\twlan2\n' "$_mac" > "$_life_run/devices.flat"
+echo '{}' > "$HNC_TEST_DIR/data/devices.json"
+_life_do mark 192.0.2.5 "$_mac" 5; _b=$?
+_life_do blacklist_add 192.0.2.5 "$_mac"; _c=$?
+echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.0.2.5","iface":"wlan2","online":true,"last_seen":1000}}' > "$HNC_TEST_DIR/data/devices.json"
+_life_do mark 192.0.2.5 "$_mac" 5; _d=$?
+echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.0.2.5","iface":"wlan9","online":true}}' > "$HNC_TEST_DIR/data/devices.json"
+_life_do mark 192.0.2.5 "$_mac" 5; _e=$?
+rm -f "$HNC_TEST_DIR/data/devices.json"
+touch -t 202001010000 "$_life_run/devices.flat"
+_life_do mark 192.0.2.5 "$_mac" 5; _f=$?
+[ "$_a" = 0 ] && [ "$_b" != 0 ] && [ "$_c" != 0 ] && [ "$_d" != 0 ] && [ "$_e" != 0 ] &&
+    [ "$_f" != 0 ] && ! grep -q '^-A HNC_MARK ' "$_v4" &&
+    ! grep -q '^-A HNC_CTRL ' "$_life_run/iptables.filter" && test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables 对首次在线设备使用权威 JSON；失效后仅清地址，保留 MAC 与活跃 TC 锁"
+_life_do init; _a=$?
+_mac=aa:bb:cc:dd:ee:05
+echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.0.2.5","iface":"wlan2","online":true}}' > "$HNC_TEST_DIR/data/devices.json"
+_life_do mark 192.0.2.5 "$_mac" 5; _b=$?
+echo '{"devices":{"aa:bb:cc:dd:ee:05":{"mark_id":5,"limit_enabled":true,"down_mbps":5}}}' > "$HNC_TEST_DIR/data/rules.json"
+mkdir -p "$_life_run/tc_action.lock"
+echo "$$ restore $(date +%s)" > "$_life_run/tc_action.lock/owner"
+_life_do init; _c=$?
+grep -q '^-A HNC_MARK -d 192.0.2.5 ' "$_v4"; _d=$?
+touch -t 202001010000 "$HNC_TEST_DIR/data/devices.json"
+_life_do init; _e=$?
+[ "$_a$_b$_c$_d$_e" = 00000 ] && ! grep -q '^-A HNC_MARK -d 192.0.2.5 ' "$_v4" &&
+    grep -q '^-A HNC_MARK -m mac --mac-source aa:bb:cc:dd:ee:05 ' "$_v4" &&
+    grep -q "^$$ restore " "$_life_run/tc_action.lock/owner" && test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables 离线 MAC-only 恢复不能占用新设备仍持有的 mark_id"
+_life_do init; _a=$?
+_life_do mark 192.0.2.5 aa:bb:cc:dd:ee:06 5; _b=$?
+_life_do mark - aa:bb:cc:dd:ee:05 5; _c=$?
+[ "$_a$_b" = 00 ] && [ "$_c" != 0 ] &&
+    grep -q '^-A HNC_MARK -d 192.0.2.5 ' "$_v4" &&
+    ! grep -q 'aa:bb:cc:dd:ee:05' "$_v4" "$_v6" && test_pass || _life_fail
 mock_teardown

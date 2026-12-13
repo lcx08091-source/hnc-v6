@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -111,27 +112,59 @@ func TestBlackboxJitterAPIReportsFreshness(t *testing.T) {
 
 func TestBlackboxJitterConcurrentReadClear(t *testing.T) {
 	jb := NewJitterBlackbox(8, 8)
-	if unsafe.Offsetof(jb.latestJitterAtMs)%8 != 0 {
-		t.Fatal("新增原子采样时钟需 8 字节对齐")
+	if unsafe.Offsetof(jb.latestJitterAtMs)%8 != 0 || unsafe.Offsetof(jb.jitterGeneration)%8 != 0 {
+		t.Fatal("原子采样时钟与发布代次需 8 字节对齐")
 	}
+	// 每次清空后首帧不发布抖动。后续相邻 RTT 均相差 60 ms，第一次
+	// 波动为 45 ms，与 60 的差随后每帧缩小到 3/4。用闭式解独立建表。
+	const cycle = 17
+	const frames = 1000
 	now := time.Now()
+	want := map[int64]float64{0: 0}
+	var samples [frames]time.Time
+	for i := range frames {
+		offset := i - frames
+		if i >= frames/2 {
+			// 重用同一批毫秒时间戳，覆盖清空后时间戳相同的 ABA 情况。
+			offset = i%cycle - cycle
+		}
+		samples[i] = now.Add(time.Duration(offset) * time.Millisecond)
+		if k := i % cycle; k > 0 {
+			want[samples[i].UnixMilli()] = 60 - 15*math.Pow(0.75, float64(k-1))
+		}
+	}
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Go(func() {
-			for range 1000 {
+			for range frames {
 				j, at := jb.latestJitter(now)
-				if (at == 0 && j != 0) || j < 0 || j > 45 || at > now.UnixMilli() {
-					t.Errorf("读到不一致的抖动状态 %f %d", j, at)
+				if expected, ok := want[at]; !ok || j != expected {
+					t.Errorf("抖动与时间戳不匹配，读到 %f %d，预期 %f，有效时间戳 %t", j, at, expected, ok)
 					return
 				}
+				runtime.Gosched()
 			}
 		})
 	}
-	for i := range 500 {
-		if i%17 == 0 {
+	for i, stamp := range samples {
+		if i%cycle == 0 {
 			jb.Clear()
 		}
-		jb.RecordSample(BlackboxTickInput{Now: now.Add(time.Duration(i-500) * time.Millisecond), RTTMs: 15 + float64(i%2)*60})
+		frame, incident := jb.RecordSample(BlackboxTickInput{Now: stamp, RTTMs: 15 + float64(i%2)*60})
+		j, at := jb.latestJitter(now)
+		if i%cycle == 0 {
+			if j != 0 || at != 0 || frame.JitterSampleOK || frame.SpikeReason != "" || incident != nil {
+				t.Errorf("清空后首帧 %d 残留抖动或事件 %+v", i, frame)
+				break
+			}
+		} else {
+			expected := want[stamp.UnixMilli()]
+			if at != stamp.UnixMilli() || j != expected || !frame.JitterSampleOK || frame.JitterMs != math.Round(expected*100)/100 ||
+				frame.SpikeReason != "rtt_spike" || (incident != nil) != (i%cycle == 1) {
+				t.Errorf("帧 %d 抖动或事件不符，读到 %f %d，预期 %f %d，帧 %+v", i, j, at, expected, stamp.UnixMilli(), frame)
+				break
+			}
+		}
 		runtime.Gosched()
 	}
 	wg.Wait()

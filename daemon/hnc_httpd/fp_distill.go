@@ -45,7 +45,6 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -232,16 +231,19 @@ func fpDistillStatePath(hncDir string) string {
 	return filepath.Join(hncDir, "data", "fp_distill_state.json")
 }
 
-func loadFPDistillState(hncDir string) fpDistillState {
-	b, err := os.ReadFile(fpDistillStatePath(hncDir))
-	if err != nil || len(b) > 64<<10 {
-		return fpDistillState{Schema: 1}
+func loadFPDistillState(hncDir string) (fpDistillState, error) {
+	b, err := readDPIRulesFile(fpDistillStatePath(hncDir), 64<<10)
+	if os.IsNotExist(err) {
+		return fpDistillState{Schema: 1}, nil
+	}
+	if err != nil {
+		return fpDistillState{}, err
 	}
 	var st fpDistillState
-	if json.Unmarshal(b, &st) != nil {
-		return fpDistillState{Schema: 1}
+	if json.Unmarshal(b, &st) != nil || st.Schema != 1 || !validSampleCursor(st.FPCursor) || !validSampleCursor(st.StartupCursor) {
+		return fpDistillState{}, fmt.Errorf("fp_distill_state.json 版本、内容或游标异常")
 	}
-	return st
+	return st, nil
 }
 
 func saveFPDistillState(hncDir string, st fpDistillState) error {
@@ -250,7 +252,7 @@ func saveFPDistillState(hncDir string, st fpDistillState) error {
 	if err != nil {
 		return err
 	}
-	return discoverWriteAtomic(fpDistillStatePath(hncDir), b)
+	return writeFileAtomicWithPerm(fpDistillStatePath(hncDir), b, 0600)
 }
 
 var distillMu sync.Mutex
@@ -290,6 +292,7 @@ type DistillStartupItem struct {
 }
 
 type DistillReport struct {
+	prototypeApps    int
 	OK               bool                 `json:"ok"`
 	DistilledAt      int64                `json:"distilled_at"`
 	SamplesScanned   int                  `json:"samples_scanned"`
@@ -354,6 +357,10 @@ func (e *fpEntry) applyPersonalVerdict(v *fpVerdict, now int64) {
 //  3. 结合 self_fg 前台切换真值 + 45s 短间隔做冷启动序列快速切分与去 SDK 蒸馏;
 //  4. 立即原子落盘 fp_learned.json / startup_fp.json / fp_distill_state.json, 并清空 dpi_eval 缓存。
 func (s *server) DistillPersonalNow(now time.Time, opt DistillOptions) (DistillReport, error) {
+	return s.distillPersonalNow(now, opt, false)
+}
+
+func (s *server) distillPersonalNow(now time.Time, opt DistillOptions, withPrototypes bool) (DistillReport, error) {
 	distillMu.Lock()
 	defer distillMu.Unlock()
 
@@ -361,17 +368,48 @@ func (s *server) DistillPersonalNow(now time.Time, opt DistillOptions) (DistillR
 		opt.LookbackDays = distillDefaultLookbackDays
 	}
 	rep := DistillReport{
-		OK:           true,
 		DistilledAt:  now.Unix(),
 		Fingerprints: []DistillFPItem{},
 		Startups:     []DistillStartupItem{},
 	}
 
 	hncDir := s.hncDir
-	// 1. 先同步吃进热点侧最新的 dpi_flows.json, 确保热点侧浏览器 _other 负样本最新
+	// 文件中的汇总游标兼容旧版本。原子写入指纹模型的游标优先，
+	// 即使刚写完模型就中断，也不会重复增加每条真值的权重。
+	dstState, err := loadFPDistillState(hncDir)
+	if err != nil {
+		return rep, err
+	}
 	fpSt := fpFor(hncDir)
-	freshFlows := fpSt.tick(now, s.loadIPNames())
+	fpSt.mu.Lock()
+	if fpSt.loadErr != nil {
+		fpSt.loaded = false
+	}
+	fpSt.loadLocked()
+	err = fpSt.loadErr
+	if fpSt.distillCursor != nil {
+		dstState.FPCursor = *fpSt.distillCursor
+	} else if fpSt.revision == nil {
+		dstState.FPCursor = startupCursor{}
+	}
+	fpSt.mu.Unlock()
+	if err != nil {
+		return rep, err
+	}
 	sfp := startupFor(hncDir)
+	sfp.mu.Lock()
+	if sfp.loadErr != nil {
+		sfp.loaded = false
+	}
+	sfp.loadLocked()
+	err = sfp.loadErr
+	sfp.mu.Unlock()
+	if err != nil {
+		return rep, err
+	}
+
+	// 1. 同步热点侧最新的 dpi_flows.json，保留浏览器负样本。
+	freshFlows := fpSt.tick(now, s.loadIPNames())
 	sfp.observe(freshFlows, now)
 
 	// 2. 加载映射表、规则元数据、导管排除表与内置浏览器 JA4 种子
@@ -380,10 +418,12 @@ func (s *server) DistillPersonalNow(now time.Time, opt DistillOptions) (DistillR
 	cat := loadAppCatalog(hncDir)
 	conduitPkgs := buildConduitPkgSet(hncDir)
 	seedBrowserJA4 := loadBrowserSeedJA4(hncDir)
-	dstState := loadFPDistillState(hncDir)
 
 	// 3. 读取窗口内全量 label_samples(用于全局协议栈纯度与对照分析) + 增量游标切分
-	allSamples, newFPSamples, nextFPCursor := readDistillLabelSamples(hncDir, opt.LookbackDays, dstState.FPCursor, now)
+	allSamples, newFPSamples, nextFPCursor, err := readDistillLabelSamples(hncDir, opt.LookbackDays, dstState.FPCursor, now)
+	if err != nil {
+		return rep, err
+	}
 	rep.SamplesScanned = len(allSamples)
 
 	// 4. 构建 pkg → (appID, appName, category) 解析器(兼容未录入 pkg_app_map 的单应用自研域名自动推断)
@@ -396,7 +436,10 @@ func (s *server) DistillPersonalNow(now time.Time, opt DistillOptions) (DistillR
 	rep.ContrastReadyTCP = len(pool.appSampleCounts) >= distillMinContrastAppsTCP
 
 	// 6. 将增量样本幂等写入 fpStore, 并对全部候选 key 打上安全分层标记 + 立即原子落盘
-	fed, items := applyFPDistillToStore(fpSt, newFPSamples, pool, pkgResolver, hiddenRules, conduitPkgs, now)
+	fed, items, err := applyFPDistillToStore(fpSt, newFPSamples, pool, pkgResolver, hiddenRules, conduitPkgs, nextFPCursor, now)
+	if err != nil {
+		return rep, fmt.Errorf("保存指纹模型: %w", err)
+	}
 	rep.NewFPSamplesFed = fed
 	rep.Fingerprints = items
 	for _, it := range items {
@@ -414,22 +457,34 @@ func (s *server) DistillPersonalNow(now time.Time, opt DistillOptions) (DistillR
 
 	// 7. 冷启动序列快速蒸馏: 融合 self_fg 前台切换真值 + 45s 短间隔 + 剔除广告/CDN SDK token
 	fgEvents := loadRecentSelfFG(hncDir, opt.LookbackDays, now)
-	stItems, stUsable, nextStCursor := distillStartupSequences(
+	stItems, stUsable, nextStCursor, err := distillStartupSequences(
 		sfp, allSamples, fgEvents, dstState.StartupCursor, nextFPCursor, pkgResolver, hiddenRules, now,
 	)
+	if err != nil {
+		return rep, fmt.Errorf("保存启动模型: %w", err)
+	}
 	rep.Startups = stItems
 	rep.StartupUsable = stUsable
+	if withPrototypes {
+		rep.prototypeApps, err = distillFewShotPrototypes(hncDir, now, allSamples, pkgResolver, conduitPkgs, hiddenRules)
+		if err != nil {
+			return rep, fmt.Errorf("保存原型模型: %w", err)
+		}
+	}
 
 	// 8. 保存幂等游标并刷新 dpi_eval 缓存, 让前端刷新自评页立即可见提升
 	dstState.SavedAt = now.Unix()
 	dstState.FPCursor = nextFPCursor
 	dstState.StartupCursor = nextStCursor
-	_ = saveFPDistillState(hncDir, dstState)
+	if err := saveFPDistillState(hncDir, dstState); err != nil {
+		return rep, fmt.Errorf("保存蒸馏游标: %w", err)
+	}
 	dpiEvalCache.Store(dpiEvalResult{})
 	_ = os.Remove(dpiEvalPath(hncDir))
 	_ = os.Remove(filepath.Join(hncDir, "run", "dpi_eval.json"))
 
 	// 9. 生成面向用户的可解释诊断建议
+	rep.OK = true
 	rep.Hints = buildDistillHints(rep)
 	return rep, nil
 }
@@ -463,12 +518,16 @@ type distillSample struct {
 	date string
 }
 
-func readDistillLabelSamples(hncDir string, days int, cur startupCursor, now time.Time) (all, incremental []distillSample, next startupCursor) {
-	files := selfStudioLabelSampleFiles(hncDir)
+func readDistillLabelSamples(hncDir string, days int, cur startupCursor, now time.Time) (all, incremental []distillSample, next startupCursor, err error) {
+	files, err := selfStudioLabelSampleFiles(hncDir)
+	if err != nil {
+		return nil, nil, cur, err
+	}
 	cutoff := now.Local().AddDate(0, 0, -(days - 1)).Format("20060102")
+	today := now.Local().Format("20060102")
 	dates := make([]string, 0, len(files))
 	for d := range files {
-		if d >= cutoff {
+		if d >= cutoff && d <= today {
 			dates = append(dates, d)
 		}
 	}
@@ -477,56 +536,29 @@ func readDistillLabelSamples(hncDir string, days int, cur startupCursor, now tim
 	rem := distillMaxReadLines
 	for _, d := range dates {
 		if rem <= 0 {
-			break
+			return nil, nil, cur, fmt.Errorf("样本超过 %d 行，请缩短蒸馏窗口", distillMaxReadLines)
 		}
-		path := files[d]
-		fi, err := os.Stat(path)
-		if err != nil {
-			continue
-		}
-		// 若样本文件被清除重建(size < 游标), 重置当天游标
-		incOff := int64(0)
-		if d == cur.Date {
-			if fi.Size() >= cur.Offset {
-				incOff = cur.Offset
+		candidate, n, err := scanLabelSamples(files[d], d, next, true, rem+1, func(line []byte, fresh bool) {
+			var sm evalSample
+			if json.Unmarshal(line, &sm) != nil || sm.Pkg == "" || sm.Ts <= 0 || sm.UID < startupMinUID {
+				return
 			}
-		} else if d < cur.Date {
-			incOff = fi.Size() // 已消费过的历史天不再增量喂入
-		}
-		f, err := os.Open(path)
-		if err != nil {
-			continue
-		}
-		br := bufio.NewReaderSize(f, 32<<10)
-		var off int64
-		for rem > 0 {
-			line, rerr := br.ReadSlice('\n')
-			if rerr != nil {
-				break
-			}
-			lineLen := int64(len(line))
-			prevOff := off
-			off += lineLen
-			rem--
-			if len(line) > startupMaxLineBytes {
-				continue
-			}
-			var s evalSample
-			if json.Unmarshal(line, &s) != nil || s.Pkg == "" || s.Ts <= 0 || s.UID < startupMinUID {
-				continue
-			}
-			ds := distillSample{evalSample: s, date: d}
+			ds := distillSample{evalSample: sm, date: d}
 			all = append(all, ds)
-			if d > cur.Date || (d == cur.Date && prevOff >= incOff) {
+			if fresh {
 				incremental = append(incremental, ds)
 			}
+		})
+		if err != nil {
+			return nil, nil, cur, fmt.Errorf("读取样本 %s: %w", d, err)
 		}
-		_ = f.Close()
-		if d >= next.Date {
-			next = startupCursor{Date: d, Offset: off}
+		rem -= n
+		if rem < 0 {
+			return nil, nil, cur, fmt.Errorf("样本超过 %d 行，请缩短蒸馏窗口", distillMaxReadLines)
 		}
+		next = candidate
 	}
-	return all, incremental, next
+	return all, incremental, next, nil
 }
 
 type resolvedPkgApp struct {
@@ -981,8 +1013,9 @@ func applyFPDistillToStore(
 	pool *personalFPPool,
 	resolver map[string]resolvedPkgApp,
 	hiddenRules, conduitPkgs map[string]bool,
+	nextCursor startupCursor,
 	now time.Time,
-) (int, []DistillFPItem) {
+) (int, []DistillFPItem, error) {
 	ts := now.Unix()
 	exp := ts + distillTTLSec
 	devHash := fpDevKey(distillLocalDevTag)
@@ -990,6 +1023,11 @@ func applyFPDistillToStore(
 	fpSt.mu.Lock()
 	defer fpSt.mu.Unlock()
 	fpSt.loadLocked()
+	if fpSt.loadErr != nil {
+		return 0, nil, fpSt.loadErr
+	}
+	next := fpSt.learningCopyLocked()
+	next.distillCursor = &nextCursor
 
 	// 1. 增量把尚未入库的本机真值样本喂进 fpStore(幂等, 真实样本权重 1.0)
 	fed := 0
@@ -1003,10 +1041,10 @@ func applyFPDistillToStore(
 			qtp = fpCleanQTP(s.QTP)
 		}
 		key := fpKeyQ(s.JA4, s.ALPN, port, qtp)
-		e := fpSt.m[key]
+		e := next.m[key]
 		if e == nil {
 			e = &fpEntry{JA4: s.JA4, ALPN: s.ALPN, Port: port, QTP: qtp, Upd: s.Ts}
-			fpSt.m[key] = e
+			next.m[key] = e
 		}
 		lt := s.Ts
 		if lt <= 0 || lt > ts {
@@ -1016,7 +1054,7 @@ func applyFPDistillToStore(
 			// 浏览器/系统 WebView 真值直接记入 _other, 从源头稀释通用指纹纯度
 			e.learn(fpOtherApp, "", "", 1.0, devHash, lt)
 			fed++
-			fpSt.dirty = true
+			next.dirty = true
 			continue
 		}
 		if hiddenRules[s.RuleID] {
@@ -1025,8 +1063,8 @@ func applyFPDistillToStore(
 		if rp, ok := resolver[s.Pkg]; ok {
 			e.learn(rp.ID, rp.Name, rp.Category, 1.0, devHash, lt)
 			fed++
-			fpSt.stats.FlowsLearned++
-			fpSt.dirty = true
+			next.stats.FlowsLearned++
+			next.dirty = true
 		}
 	}
 
@@ -1039,13 +1077,13 @@ func applyFPDistillToStore(
 	items := make([]DistillFPItem, 0, len(keys))
 	for _, k := range keys {
 		ev := pool.byKey[k]
-		e := fpSt.m[k]
+		e := next.m[k]
 		it := classifyKeyWithStore(ev, e, pool, ts)
 		items = append(items, it)
 		if e == nil && it.Tier == fpTierGeneric {
 			e = &fpEntry{JA4: ev.ja4, ALPN: ev.alpn, Port: ev.port, QTP: ev.qtp, Upd: ts, First: ts, Last: ts}
 			e.learn(fpOtherApp, "", "", 1.0, devHash, ts)
-			fpSt.m[k] = e
+			next.m[k] = e
 		}
 		if e != nil {
 			e.PersonalTier = it.Tier
@@ -1055,14 +1093,16 @@ func applyFPDistillToStore(
 			} else {
 				e.PersonalExp = 0
 			}
-			fpSt.dirty = true
+			next.dirty = true
 		}
 	}
 
-	fpSt.evictEntriesLocked()
-	if fpSt.dirty {
-		_ = fpSt.saveLocked(now) // 不等 10 分钟 fpSaveEvery, 点击即刻原子写盘!
+	next.evictEntriesLocked()
+	if err := next.saveLocked(now); err != nil {
+		return 0, nil, err
 	}
+	fpSt.m, fpSt.stats, fpSt.distillCursor = next.m, next.stats, next.distillCursor
+	fpSt.lastSave, fpSt.dirty, fpSt.lastSaveFailure, fpSt.revision = now, false, time.Time{}, next.revision
 
 	sort.SliceStable(items, func(i, j int) bool {
 		ri, rj := tierSortRank(items[i].Tier), tierSortRank(items[j].Tier)
@@ -1074,7 +1114,7 @@ func applyFPDistillToStore(
 		}
 		return items[i].JA4 < items[j].JA4
 	})
-	return fed, items
+	return fed, items, nil
 }
 
 func tierSortRank(tier string) int {
@@ -1159,7 +1199,7 @@ func distillStartupSequences(
 	resolver map[string]resolvedPkgApp,
 	hiddenRules map[string]bool,
 	now time.Time,
-) ([]DistillStartupItem, int, startupCursor) {
+) ([]DistillStartupItem, int, startupCursor, error) {
 	ts := now.Unix()
 	exp := ts + distillTTLSec
 	fgSwitches := fgSwitchTimesForPkg(fg)
@@ -1255,9 +1295,14 @@ func distillStartupSequences(
 
 	sfp.mu.Lock()
 	sfp.loadLocked()
+	if err := sfp.loadErr; err != nil {
+		sfp.mu.Unlock()
+		return nil, 0, prevCur, err
+	}
+	next := sfp.learningCopyLocked()
 	// 将快速切分出的新增有效启动合并入持久化表(取 max 保证幂等, 绝不因多次点击翻倍)
 	for id, fa := range fastTable.apps {
-		cur := sfp.table.apps[id]
+		cur := next.table.apps[id]
 		if cur == nil {
 			cpToks := make(map[string]float64, len(fa.Tokens))
 			for t, n := range fa.Tokens {
@@ -1271,7 +1316,7 @@ func distillStartupSequences(
 				Last:   fa.Last,
 				Upd:    ts,
 			}
-			sfp.table.apps[id] = cur
+			next.table.apps[id] = cur
 		} else {
 			cur.decayTo(ts)
 			if fa.Name != "" {
@@ -1289,11 +1334,18 @@ func distillStartupSequences(
 				cur.Last = fa.Last
 			}
 		}
+		cur.trimTokens()
 		cur.PersonalFast = true
 		cur.PersonalExp = exp
 	}
-	sfp.stats.LastLearn = ts
-	sfp.model = nil // 强制立即重建识别模型(不等 600s modelAt 缓存)
+	for len(next.table.apps) > startupMaxApps {
+		next.table.evictOne()
+	}
+	next.stats.LastLearn = ts
+	if err := sfp.commitLearningLocked(next, now); err != nil {
+		sfp.mu.Unlock()
+		return nil, 0, prevCur, err
+	}
 
 	// 计算跨应用 token 独占度并生成报告
 	shared := map[string]int{}
@@ -1386,9 +1438,6 @@ func distillStartupSequences(
 		})
 	}
 
-	if b, err := json.Marshal(sfp.fileLocked(now)); err == nil {
-		_ = discoverWriteAtomic(startupPath(sfp.hncDir), b)
-	}
 	sfp.mu.Unlock()
 
 	sort.SliceStable(out, func(i, j int) bool {
@@ -1397,8 +1446,7 @@ func distillStartupSequences(
 		}
 		return out[i].Starts > out[j].Starts
 	})
-	_ = prevCur
-	return out, usableCount, nextCur
+	return out, usableCount, nextCur, nil
 }
 
 func buildDistillHints(rep DistillReport) []string {

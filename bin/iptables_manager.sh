@@ -317,7 +317,8 @@ _sync_v6_dst_marks_for_mac() {
     [ -n "$mac" ] && [ -n "$mark" ] || return 0
     ipv6_mangle_ok || return 0
     local iface _n6_raw _want6 _cur6 _mark_short _old6 _a6
-    iface=$(sed -n 's/^ACTIVE://p' "$HNC_DIR/run/hnc_state" 2>/dev/null | head -n 1 | tr -d ' \t\r\n')
+    iface="${HNC_IPT_IFACE:-}"
+    [ -n "$iface" ] || iface=$(sed -n 's/^ACTIVE://p' "$HNC_DIR/run/hnc_state" 2>/dev/null | head -n 1 | tr -d ' \t\r\n')
     [ -n "$iface" ] || iface=$(cat "$HNC_DIR/run/iface.cache" 2>/dev/null | head -n 1 | tr -d ' \t\r\n')
     [ -n "$iface" ] || iface=$(cat "$HNC_DIR/run/active_iface" 2>/dev/null | head -n 1 | tr -d ' \t\r\n')
     [ -n "$iface" ] || [ -n "${HNC_TEST_MODE:-}" ] || iface=$(sh "$HNC_DIR/bin/device_detect.sh" iface 2>/dev/null | tr -d ' \t\r\n')
@@ -382,22 +383,26 @@ _ipt_ensure() {
         { log "$cmd $table $chain write not verified"; return 1; }
 }
 
-# 历史版本可没有 devices.flat。已有在线快照时拒绝地址换绑、地址碰撞和跨接口复用。
+# 旧版两种实时来源都不存在时保留显式调用方传入的地址。表已存在则必须有新鲜且唯一的绑定。
 _ipt_binding_ok() {
-    local ip=$1 mac=$2 iface file="$HNC_DIR/run/devices.flat"
+    local ip=$1 mac=$2
     [ "$ip" != "-" ] || return 0
     case "$ip" in ''|*[!0-9.]*) return 1 ;; esac
-    [ -f "$file" ] || file=/dev/null
-    iface=$(sed -n 's/^ACTIVE://p' "$HNC_DIR/run/hnc_state" 2>/dev/null | head -n1)
-    awk -v ip="$ip" -v mac="$mac" -v iface="$iface" '
+    # 在线表可能只更新了 last_seen。重新解析发生变化的快照，禁止在本轮中退回无表兼容。
+    if ! _hncip_same_clients; then
+        _hncip_clients && [ -n "$_HC_SOURCE" ] || return 1
+    fi
+    awk -v ip="$ip" -v mac="$mac" -v source="$_HC_SOURCE" '
         BEGIN {
-            if (split(ip,a,"[.]")!=4 || a[1]==0 || a[1]==127 || a[1]+0>=224) exit 1
-            for (i=1;i<=4;i++) if (a[i]!~/^[0-9]+$/ || a[i]~/^0./ || a[i]+0>255) exit 1
-            mac=tolower(mac)
+            if (split(ip,a,"[.]")!=4 || a[1]==0 || a[1]==127 || a[1]+0>=224) bad=1
+            for (i=1;i<=4;i++) if (a[i]!~/^[0-9]+$/ || a[i]~/^0./ || a[i]+0>255) bad=1
         }
-        NF && $1!~/^#/ && ($2==ip || tolower($1)==mac) {
-            if (tolower($1)!=mac || $2!=ip || (iface!="" && $3!="" && $3!=iface)) exit 1
-        }' "$file" || { log "unverified or conflicting binding $ip ($mac)"; return 1; }
+        $1==mac || $2==ip {
+            if ($1!=mac || $2!=ip) bad=1
+            else seen++
+        }
+        END {exit (bad || (source!="" && seen!=1))}
+    ' "$_HC_TMP/live" || { log "unverified or conflicting binding $ip ($mac)"; return 1; }
 }
 
 mark_device() {
@@ -405,6 +410,7 @@ mark_device() {
     mark=$(hnc_dev_mark_hex "$mark_id") || return 1
     _ipt_binding_ok "$ip" "$mac" || return 1
     ipv6_mangle_ok || [ "$IPV6_OK" = 0 ] || { log "cannot verify IPv6 mangle"; return 1; }
+    if [ "$ip" = "-" ]; then _hncip_slot_available "$mac" "$mark" || return 1; fi
     log "Marking $ip ($mac) mark=${mark}/${DEV_MARK_MASK}"
     _gc_stale_ips_for_mac "$mac" "$mark" "$ip" "$mark_id" || return 1
 
@@ -1072,8 +1078,8 @@ else
 fi
 
 case "$1" in
-    # ═══ 全局写 gate 锁 ══════════════════════════════════════
-    init|cleanup|unmark|blacklist_add|blacklist_remove|bl_del)
+    # ═══ 生命周期与设备策略，按动作选择 gate 或 per-MAC 锁 ═══
+    init|cleanup|mark|unmark|blacklist_add|blacklist_remove|bl_del)
         [ -r "$HNC_DIR/bin/hnc_lock.sh" ] && [ -r "$HNC_DIR/bin/hnc_iptables_lifecycle.sh" ] || {
             log "$1: required lifecycle or lock helper missing"
             exit 1
@@ -1098,15 +1104,8 @@ case "$1" in
         exit $rc ;;
 
     # ═══ per-MAC 锁(参数 2 或 3 是 MAC) ══════════════════════
-    # mark <ip> <mac> <mark_id>  → MAC 在 $3
     # whitelist_add <ip> <mac>    → MAC 在 $3
     # whitelist_remove <ip> <mac> → MAC 在 $3
-    mark)
-        mac_lock "$3" || exit 11
-        mark_device "$2" "$3" "$4"
-        rc=$?
-        mac_unlock "$3"
-        exit $rc ;;
     whitelist_add)
         mac_lock "$3" || exit 11
         whitelist_add "$2" "$3"

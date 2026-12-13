@@ -682,7 +682,7 @@ func (c *limitCtl) savePoliciesLocked() error {
 	if c.fileIssue != "" {
 		return fmt.Errorf("%s", c.fileIssue)
 	}
-	if err := checkConfigWriteTarget(c.hncDir); err != nil {
+	if err := c.checkPolicyWrite(c.policyPath()); err != nil {
 		return err
 	}
 	return writeJSONAtomic(c.policyPath(), policyFile{Version: 1, Devices: c.policies})
@@ -695,7 +695,7 @@ func (c *limitCtl) saveStateLocked(now time.Time, force bool) error {
 	if !force && !c.dirty && !(c.usageDirty && now.Sub(c.savedAt) >= limitStatePersist) {
 		return nil
 	}
-	if err := checkConfigWriteTarget(c.hncDir); err != nil {
+	if err := c.checkPolicyWrite(c.statePath()); err != nil {
 		return err
 	}
 	persistedDevs := make(map[string]*ctlDevState, len(c.st.Devices))

@@ -92,14 +92,26 @@ func decodeCachedJSON(path string, data []byte) (any, error) {
 
 // read 返回 path 解析后的 JSON, mtime+size 未变时直接命中缓存。
 func (c *jsonFileCache) read(path string) (interface{}, error) {
+	stat := os.Stat
+	name := filepath.Base(path)
+	protected := (name == billingRules || name == billingPhone) && filepath.Base(filepath.Dir(path)) == "data"
+	if protected {
+		stat = os.Lstat
+	}
+	read := func(st os.FileInfo) ([]byte, error) {
+		if protected {
+			return readCurrentConfig(path, st)
+		}
+		return os.ReadFile(path)
+	}
 	if c == nil {
-		data, err := os.ReadFile(path)
+		data, err := read(nil)
 		if err != nil {
 			return nil, err
 		}
 		return decodeCachedJSON(path, data)
 	}
-	st, err := os.Stat(path)
+	st, err := stat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			c.mu.Lock()
@@ -115,7 +127,7 @@ func (c *jsonFileCache) read(path string) (interface{}, error) {
 	}
 	c.mu.Unlock()
 
-	data, err := os.ReadFile(path)
+	data, err := read(st)
 	if err != nil {
 		if os.IsNotExist(err) {
 			c.mu.Lock()
@@ -130,7 +142,7 @@ func (c *jsonFileCache) read(path string) (interface{}, error) {
 	}
 	// 读后再 stat 一次 (tokens.go 的双检模式): 读取期间文件被 rename 替换时
 	// 前后 stat 会不一致, 此时放弃入缓存, 避免把旧内容记在新版本名下。
-	st2, err := os.Stat(path)
+	st2, err := stat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			c.mu.Lock()

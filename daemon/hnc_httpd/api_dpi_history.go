@@ -94,6 +94,11 @@ type clientBucket struct {
 }
 
 func (s *server) apiDPIHistory(w http.ResponseWriter, r *http.Request) {
+	s.apiDPIHistoryAt(w, r, time.Now())
+}
+
+// 日期窗口和逐小时统计采用同一时刻的同一时区，防止跨日或时区切换造成错位。
+func (s *server) apiDPIHistoryAt(w http.ResponseWriter, r *http.Request, now time.Time) {
 	// Parse `days` (default 1, capped to maxDays).
 	days := defaultDays
 	if q := strings.TrimSpace(r.URL.Query().Get("days")); q != "" {
@@ -111,7 +116,6 @@ func (s *server) apiDPIHistory(w http.ResponseWriter, r *http.Request) {
 	// 规范化为小写(写侧 MAC 大小写不敏感, 读侧统一小写比较)。
 	macFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mac")))
 
-	now := time.Now()
 	// v5.11: 窗口 = [本地零点-(days-1)天, now], 与本文件头注释"today only /
 	// hour-of-day local time"一致。旧实现按"当前 UTC 日"取文件且不按时间戳
 	// 过滤: UTC+8 下 days=1 实际是本地 08:00 起(凌晨看到的是昨天 08:00 以后),
@@ -169,7 +173,7 @@ func (s *server) apiDPIHistory(w http.ResponseWriter, r *http.Request) {
 			b.RX += row.RX
 		}
 		// by_hour: local-time hour of the row's timestamp
-		t := time.Unix(row.Ts, 0).Local()
+		t := time.Unix(row.Ts, 0).In(now.Location())
 		h := t.Hour()
 		if h >= 0 && h < 24 {
 			byHour[h].TX += row.TX

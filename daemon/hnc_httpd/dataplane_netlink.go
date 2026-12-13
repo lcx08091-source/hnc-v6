@@ -1807,86 +1807,6 @@ func readDeviceMarkSpec(hncDir string, mid int) (uint32, uint32) {
 	return val, mask
 }
 
-type fwDevSnapshot struct {
-	mac  string
-	ipv4 string
-	mid  int
-}
-
-func collectFirewallDesiredState(hncDir, targetMAC, targetIPv4 string, targetMid int, enableMark, enableBlock bool) ([]fwDevSnapshot, []fwDevSnapshot) {
-	liveIPs := readLiveDeviceIPv4Map(hncDir)
-	if targetIPv4 != "" && validStrictIPv4(targetIPv4) {
-		liveIPs[targetMAC] = targetIPv4
-	}
-
-	root, _ := rulesStore.ReadAll(hncDir)
-	markedByMAC := make(map[string]fwDevSnapshot)
-	blockedSet := make(map[string]string) // mac -> ipv4
-
-	if devs, ok := root["devices"].(map[string]interface{}); ok {
-		for rawMAC, rawObj := range devs {
-			m := strings.ToLower(strings.TrimSpace(rawMAC))
-			if !macRE.MatchString(m) {
-				continue
-			}
-			dm, ok := rawObj.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			ip := liveIPs[m]
-			if ip == "" {
-				if s := strings.TrimSpace(anyToRuleString(dm["ip"])); validStrictIPv4(s) {
-					ip = s
-				}
-			}
-			midVal := anyToRuleInt(dm["mark_id"])
-			if midVal >= 1 && midVal <= 99 && (deviceNeedsMarkRule(dm) || deviceHasSecondaryQdiscOwner(hncDir, "", m, midVal, dm)) {
-				markedByMAC[m] = fwDevSnapshot{mac: m, ipv4: ip, mid: midVal}
-			}
-		}
-	}
-
-	if bl, ok := root["blacklist"].([]interface{}); ok {
-		for _, item := range bl {
-			m := strings.ToLower(strings.TrimSpace(anyToRuleString(item)))
-			if macRE.MatchString(m) {
-				blockedSet[m] = liveIPs[m]
-			}
-		}
-	}
-
-	// 叠加当前事务的目标设备变更
-	resolvedTargetIP := targetIPv4
-	if !validStrictIPv4(resolvedTargetIP) {
-		resolvedTargetIP = liveIPs[targetMAC]
-	}
-	if enableMark && targetMid >= 1 && targetMid <= 99 {
-		markedByMAC[targetMAC] = fwDevSnapshot{mac: targetMAC, ipv4: resolvedTargetIP, mid: targetMid}
-	} else if !enableMark {
-		delete(markedByMAC, targetMAC)
-	}
-
-	if enableBlock {
-		blockedSet[targetMAC] = resolvedTargetIP
-	} else {
-		delete(blockedSet, targetMAC)
-	}
-
-	markedList := make([]fwDevSnapshot, 0, len(markedByMAC))
-	for _, v := range markedByMAC {
-		markedList = append(markedList, v)
-	}
-	sort.Slice(markedList, func(i, j int) bool { return markedList[i].mac < markedList[j].mac })
-
-	blockedList := make([]fwDevSnapshot, 0, len(blockedSet))
-	for m, ip := range blockedSet {
-		blockedList = append(blockedList, fwDevSnapshot{mac: m, ipv4: ip})
-	}
-	sort.Slice(blockedList, func(i, j int) bool { return blockedList[i].mac < blockedList[j].mac })
-
-	return markedList, blockedList
-}
-
 func deviceNeedsMarkRule(dm map[string]interface{}) bool {
 	if anyToRuleBool(dm["limit_enabled"]) || anyToRuleBool(dm["delay_enabled"]) ||
 		anyToRuleBool(dm["sqm_enabled"]) || anyToRuleBool(dm["app_qos"]) {
@@ -1939,75 +1859,33 @@ func buildDeviceFirewallRestorePayloads(
 		return nil, nil, fmt.Errorf("invalid mark_id %d for enableMark", mid)
 	}
 
-	markedList, blockedList := collectFirewallDesiredState(hncDir, mac, ipv4, mid, enableMark, enableBlock)
-
-	var neighMap map[string][]net.IP
-	neighLoaded := false
-	if (len(markedList) > 0 || len(blockedList) > 0) && nativeCollectDevIPv6Fn == nil && nativeDumpIPv6NeighFn != nil {
-		var allow map[int]bool
-		if iface != "" {
-			if idx, nErr := nlIfaceIndexByName(iface); nErr == nil && idx > 0 {
-				allow = map[int]bool{idx: true}
+	root, err := rulesStore.ReadAll(hncDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	live, err := currentFirewallAddresses(hncDir, iface, mac, ipv4)
+	if err != nil {
+		return nil, nil, err
+	}
+	marked, blocked := desiredFirewallDevices(hncDir, root, live, mac, mid, enableMark, enableBlock)
+	var ipv6 map[string][]string
+	if nativeCollectDevIPv6Fn != nil {
+		ipv6 = make(map[string][]string)
+		for _, list := range [][]fwDevSnapshot{marked, blocked} {
+			for _, d := range list {
+				ipv6[d.mac] = nativeCollectDevIPv6Fn(hncDir, iface, d.mac)
 			}
 		}
-		if nm, dErr := nativeDumpIPv6NeighFn(allow); dErr == nil {
-			neighMap = nm
-		}
-		neighLoaded = true
-	}
-
-	var v4 bytes.Buffer
-	var v6 bytes.Buffer
-
-	// 1. *mangle 表: 原子刷新 HNC_MARK (双栈含下行目的地址打标, 严防下行包无设备标被 1:8010 prio 4/5 误抢)
-	v4.WriteString("*mangle\n:HNC_MARK - [0:0]\n")
-	v6.WriteString("*mangle\n:HNC_MARK - [0:0]\n")
-	for _, d := range markedList {
-		markVal, markMask := readDeviceMarkSpec(hncDir, d.mid)
-		xmark := fmt.Sprintf("0x%08x/0x%08x", markVal, markMask)
-		zeroMatch := fmt.Sprintf("0x0/0x%08x", markMask)
-		if d.ipv4 != "" {
-			fmt.Fprintf(&v4, "-A HNC_MARK -s %s/32 -m mac --mac-source %s -j MARK --set-xmark %s\n", d.ipv4, d.mac, xmark)
-		}
-		fmt.Fprintf(&v4, "-A HNC_MARK -m mac --mac-source %s -m mark --mark %s -j MARK --set-xmark %s\n", d.mac, zeroMatch, xmark)
-		if d.ipv4 != "" {
-			fmt.Fprintf(&v4, "-A HNC_MARK -d %s/32 -j MARK --set-xmark %s\n", d.ipv4, xmark)
-		}
-		fmt.Fprintf(&v6, "-A HNC_MARK -m mac --mac-source %s -m mark --mark %s -j MARK --set-xmark %s\n", d.mac, zeroMatch, xmark)
-		for _, ip6 := range collectDeviceIPv6AddrsWithNeigh(hncDir, iface, d.mac, neighMap, neighLoaded) {
-			fmt.Fprintf(&v6, "-A HNC_MARK -d %s/128 -j MARK --set-xmark %s\n", ip6, xmark)
+		ipv6 = exclusiveFirewallIPv6(ipv6)
+	} else if len(marked)+len(blocked) > 0 && nativeDumpIPv6NeighFn != nil && iface != "" {
+		if idx, e := v6ResolveIfaceIndexFn(iface); e == nil && idx > 0 {
+			if neigh, e := nativeDumpIPv6NeighFn(map[int]bool{idx: true}); e == nil {
+				ipv6 = firewallIPv6FromNeighbors(neigh)
+			}
 		}
 	}
-	v4.WriteString("COMMIT\n")
-	v6.WriteString("COMMIT\n")
-
-	// 2. *filter 表: 原子刷新 HNC_CTRL (含 TCP 连接瞬断与双栈 UDP 443 QUIC 阻断)
-	v4.WriteString("*filter\n:HNC_CTRL - [0:0]\n")
-	v6.WriteString("*filter\n:HNC_CTRL - [0:0]\n")
-	for _, b := range blockedList {
-		if v6RejectDropFallback {
-			fmt.Fprintf(&v4, "-A HNC_CTRL -m mac --mac-source %s -p tcp -j DROP\n", b.mac)
-			fmt.Fprintf(&v6, "-A HNC_CTRL -m mac --mac-source %s -p tcp -j DROP\n", b.mac)
-		} else {
-			fmt.Fprintf(&v4, "-A HNC_CTRL -m mac --mac-source %s -p tcp -j REJECT --reject-with tcp-reset\n", b.mac)
-			fmt.Fprintf(&v6, "-A HNC_CTRL -m mac --mac-source %s -p tcp -j REJECT --reject-with tcp-reset\n", b.mac)
-		}
-		fmt.Fprintf(&v4, "-A HNC_CTRL -m mac --mac-source %s -p udp --dport 443 -j DROP\n", b.mac)
-		fmt.Fprintf(&v4, "-A HNC_CTRL -m mac --mac-source %s -j DROP\n", b.mac)
-		if b.ipv4 != "" {
-			fmt.Fprintf(&v4, "-A HNC_CTRL -s %s/32 -m mac --mac-source %s -j DROP\n", b.ipv4, b.mac)
-			fmt.Fprintf(&v4, "-A HNC_CTRL -d %s/32 -j DROP\n", b.ipv4)
-		}
-		fmt.Fprintf(&v6, "-A HNC_CTRL -m mac --mac-source %s -p udp --dport 443 -j DROP\n", b.mac)
-		fmt.Fprintf(&v6, "-A HNC_CTRL -m mac --mac-source %s -j DROP\n", b.mac)
-		for _, ip6 := range collectDeviceIPv6AddrsWithNeigh(hncDir, iface, b.mac, neighMap, neighLoaded) {
-			fmt.Fprintf(&v6, "-A HNC_CTRL -d %s/128 -j DROP\n", ip6)
-		}
-	}
-	v4.WriteString("COMMIT\n")
-	v6.WriteString("COMMIT\n")
-
-	return v4.Bytes(), v6.Bytes(), nil
+	v4, v6 := renderDeviceFirewall(hncDir, marked, blocked, ipv6, v6RejectDropFallback)
+	return v4, v6, nil
 }
 
 func resolveIptablesRestoreBin(name string) string {
@@ -2799,7 +2677,7 @@ func deviceActiveMarkInStore(hncDir, mac string) (int, bool) {
 	if mid < 1 || mid > 99 {
 		return 0, false
 	}
-	return mid, deviceNeedsMarkRule(dm) || deviceHasSecondaryQdiscOwner(hncDir, "", mac, mid, dm)
+	return mid, subtreeDeviceNeedsMark(hncDir, mac, mid, dm)
 }
 
 func readDeviceMapReadOnly(hncDir, mac string) map[string]interface{} {
@@ -4275,101 +4153,69 @@ func defaultShowNativeTCQdisc(tcBin, iface string) string {
 	return string(out)
 }
 
-func isGlobalUnicastOrULAIPv6(ip net.IP) bool {
-	if ip == nil || ip.To4() != nil {
-		return false
-	}
-	if ip.IsUnspecified() || ip.IsLoopback() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-		return false
-	}
-	return true
-}
+func isGlobalUnicastOrULAIPv6(ip net.IP) bool { return isSubtreeGlobalOrULAIPv6(ip) }
 
 func collectDeviceIPv6Addrs(hncDir, iface, mac string) []string {
-	return collectDeviceIPv6AddrsWithNeigh(hncDir, iface, mac, nil, false)
-}
-
-func collectDeviceIPv6AddrsWithNeigh(hncDir, iface, mac string, neighMap map[string][]net.IP, neighLoaded bool) []string {
 	if nativeCollectDevIPv6Fn != nil {
 		return nativeCollectDevIPv6Fn(hncDir, iface, mac)
 	}
 	cm := canonMAC(mac)
-	if cm == "" {
+	if cm == "" || nativeDumpIPv6NeighFn == nil {
 		return nil
 	}
+	var allow map[int]bool
+	if iface != "" {
+		idx, err := v6ResolveIfaceIndexFn(iface)
+		if err != nil || idx <= 0 {
+			return nil
+		}
+		allow = map[int]bool{idx: true}
+	}
+	nm, err := nativeDumpIPv6NeighFn(allow)
+	if err != nil {
+		return nil
+	}
+	live := firewallIPv6FromNeighbors(nm)
+	out := live[cm]
+	// 接口上的限速和在线判定只采信当前邻居。无接口查询用于离线诊断，
+	// 可查看历史快照，但不能归入其它设备已持有的地址。
+	if iface != "" || hncDir == "" || len(out) >= v6IPv6MaxAddrs {
+		return out
+	}
+	b, _, err := readBackupRegular(filepath.Join(hncDir, "run", "v6", cm), 16<<10)
+	if err != nil {
+		return out
+	}
 	seen := make(map[string]bool)
-	var out []string
-	addAddr := func(raw string) bool {
+	for _, ips := range nm {
+		for _, ip := range ips {
+			seen[ip.String()] = true
+		}
+	}
+	type sample struct {
+		ip string
+		ts int64
+	}
+	var saved []sample
+	for _, ln := range strings.Split(string(b), "\n") {
+		fields := strings.Fields(ln)
+		if len(fields) != 2 {
+			continue
+		}
+		ip := net.ParseIP(fields[0])
+		ts, err := strconv.ParseInt(fields[1], 10, 64)
+		if err == nil && ts >= 0 && isGlobalUnicastOrULAIPv6(ip) {
+			saved = append(saved, sample{ip.String(), ts})
+		}
+	}
+	sort.SliceStable(saved, func(i, j int) bool { return saved[i].ts > saved[j].ts })
+	for _, v := range saved {
+		if !seen[v.ip] {
+			seen[v.ip] = true
+			out = append(out, v.ip)
+		}
 		if len(out) >= v6IPv6MaxAddrs {
-			return false
-		}
-		parsed := net.ParseIP(strings.TrimSpace(raw))
-		if !isGlobalUnicastOrULAIPv6(parsed) {
-			return true
-		}
-		s := parsed.String()
-		if !seen[s] {
-			seen[s] = true
-			out = append(out, s)
-		}
-		return len(out) < v6IPv6MaxAddrs
-	}
-
-	// 1. 优先采用经状态优先级(REACHABLE > DELAY/PROBE/PERMANENT > STALE)与确认时间排好序的实时活跃邻居
-	if !neighLoaded && nativeDumpIPv6NeighFn != nil {
-		var allow map[int]bool
-		if iface != "" {
-			if idx, err := nlIfaceIndexByName(iface); err == nil && idx > 0 {
-				allow = map[int]bool{idx: true}
-			}
-		}
-		if nm, err := nativeDumpIPv6NeighFn(allow); err == nil {
-			neighMap = nm
-		}
-	}
-	for _, ip6 := range neighMap[cm] {
-		if isGlobalUnicastOrULAIPv6(ip6) {
-			if !addAddr(ip6.String()) {
-				return out
-			}
-		}
-	}
-
-	// 2. 若不足 16 条, 从 run/v6/<mac> 快照按最近看到的时间戳降序优胜劣汰补齐
-	if hncDir != "" && len(out) < v6IPv6MaxAddrs {
-		if b, err := os.ReadFile(filepath.Join(hncDir, "run", "v6", cm)); err == nil && len(b) > 0 {
-			type snapEntry struct {
-				addr   string
-				seenTS int64
-				idx    int
-			}
-			var snaps []snapEntry
-			for i, ln := range strings.Split(string(b), "\n") {
-				trimmed := strings.TrimSpace(ln)
-				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-					continue
-				}
-				fs := strings.Fields(trimmed)
-				if len(fs) == 0 {
-					continue
-				}
-				var ts int64
-				if len(fs) >= 2 {
-					ts, _ = strconv.ParseInt(fs[1], 10, 64)
-				}
-				snaps = append(snaps, snapEntry{addr: fs[0], seenTS: ts, idx: i})
-			}
-			sort.Slice(snaps, func(i, j int) bool {
-				if snaps[i].seenTS != snaps[j].seenTS {
-					return snaps[i].seenTS > snaps[j].seenTS
-				}
-				return snaps[i].idx < snaps[j].idx
-			})
-			for _, se := range snaps {
-				if !addAddr(se.addr) {
-					break
-				}
-			}
+			break
 		}
 	}
 	return out

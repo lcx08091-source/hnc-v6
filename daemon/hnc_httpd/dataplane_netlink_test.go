@@ -1390,11 +1390,22 @@ func TestRC10IPv6DownlinkMarkAppLimitAutoMidAndTierRefresh(t *testing.T) {
 
 	origDumpNeigh := nativeDumpIPv6NeighFn
 	origV6Dump := v6DumpIPv6NeighborsFn
+	origV6Index := v6ResolveIfaceIndexFn
+	v6ResolveIfaceIndexFn = func(name string) (int, error) {
+		if name == "wlan2" {
+			return 7, nil
+		}
+		return 0, errors.New("absent")
+	}
 	defer func() {
+		v6ResolveIfaceIndexFn = origV6Index
 		nativeDumpIPv6NeighFn = origDumpNeigh
 		v6DumpIPv6NeighborsFn = origV6Dump
 	}()
-	mockNeigh := func(_ map[int]bool) (map[string][]net.IP, error) {
+	mockNeigh := func(allowed map[int]bool) (map[string][]net.IP, error) {
+		if len(allowed) != 1 || !allowed[7] {
+			t.Fatalf("expected only current wlan2, got %v", allowed)
+		}
 		return map[string][]net.IP{
 			macLim: {net.ParseIP("2409:8a00:1234::55")},
 			macBlk: {net.ParseIP("2409:8a00:1234::66")},
