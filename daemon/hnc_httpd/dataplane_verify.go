@@ -233,21 +233,50 @@ type dpDevByteSnap struct {
 type dpVerifySnapshotStore struct {
 	runsCount atomic.Int64 // offset 0: 32-bit GOARCH=arm 64-bit atomic alignment safe
 	mu        sync.Mutex
-	snaps     map[string]dpCounterSnap
-	devSnaps  map[string]dpDevByteSnap
+	at        time.Time
+	dpSamples
+	previous *dpSamples
+}
+
+type dpSamples struct {
+	snaps    map[string]dpCounterSnap
+	devSnaps map[string]dpDevByteSnap
 }
 
 func newDPVerifySnapshotStore() *dpVerifySnapshotStore {
-	return &dpVerifySnapshotStore{
-		snaps:    make(map[string]dpCounterSnap),
-		devSnaps: make(map[string]dpDevByteSnap),
-	}
+	return &dpVerifySnapshotStore{dpSamples: newDPSamples()}
+}
+
+func newDPSamples() dpSamples {
+	return dpSamples{snaps: make(map[string]dpCounterSnap), devSnaps: make(map[string]dpDevByteSnap)}
 }
 
 func (st *dpVerifySnapshotStore) reset() {
 	st.mu.Lock()
-	st.snaps = make(map[string]dpCounterSnap)
-	st.devSnaps = make(map[string]dpDevByteSnap)
+	st.dpSamples = newDPSamples()
+	st.at = time.Time{}
+	st.mu.Unlock()
+}
+
+// 每次核验只与上一份完整采样比较。读不到的队列和消失的客户端不会跨帧复活。
+// 发布后两张表只读。迟到的响应（包括重置请求）不能覆盖较新的基线。
+func (st *dpVerifySnapshotStore) startFrame(now time.Time, reset bool) *dpVerifySnapshotStore {
+	f := newDPVerifySnapshotStore()
+	f.at = now
+	st.mu.Lock()
+	if !reset && now.After(st.at) {
+		prev := st.dpSamples
+		f.previous = &prev
+	}
+	st.mu.Unlock()
+	return f
+}
+
+func (st *dpVerifySnapshotStore) commitFrame(f *dpVerifySnapshotStore) {
+	st.mu.Lock()
+	if f.at.After(st.at) {
+		st.at, st.dpSamples = f.at, f.dpSamples
+	}
 	st.mu.Unlock()
 }
 
@@ -257,18 +286,22 @@ func (st *dpVerifySnapshotStore) observeAndDiff(key string, now time.Time, sentB
 	defer st.mu.Unlock()
 
 	prev, exists := st.snaps[key]
+	if !exists && st.previous != nil {
+		prev, exists = st.previous.snaps[key]
+	}
+	if len(st.snaps) >= dpSampleMax {
+		clear(st.snaps)
+	}
 	elapsed := now.Sub(prev.observedAt)
 	if exists && elapsed <= 0 {
 		return 0, 0, 0, false
 	}
 	if !exists || sentBytes < prev.sentBytes || elapsed > dpSampleLifetime {
-		if !exists && len(st.snaps) >= dpSampleMax {
-			clear(st.snaps)
-		}
 		st.snaps[key] = dpCounterSnap{observedAt: now, sentBytes: sentBytes, drops: drops}
 		return 0, 0, 0, false
 	}
 	if elapsed < 50*time.Millisecond {
+		st.snaps[key] = prev
 		return 0, 0, 0, false
 	}
 	st.snaps[key] = dpCounterSnap{observedAt: now, sentBytes: sentBytes, drops: drops}
@@ -288,12 +321,16 @@ func (st *dpVerifySnapshotStore) observeDeviceBytes(iface, mac string, now time.
 	defer st.mu.Unlock()
 
 	prev, exists := st.devSnaps[key]
+	if !exists && st.previous != nil {
+		prev, exists = st.previous.devSnaps[key]
+	}
+	if len(st.devSnaps) >= dpSampleMax {
+		clear(st.devSnaps)
+	}
 	elapsed := time.Duration(nowNs - prev.tsNano)
 	if exists && elapsed < 50*time.Millisecond {
+		st.devSnaps[key] = prev
 		return 0, false
-	}
-	if !exists && len(st.devSnaps) >= dpSampleMax {
-		clear(st.devSnaps)
 	}
 	st.devSnaps[key] = dpDevByteSnap{tsNano: nowNs, totalBytes: totalBytes}
 	if !exists || elapsed > dpSampleLifetime || totalBytes < prev.totalBytes {
@@ -880,9 +917,6 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 	if snaps == nil {
 		snaps = globalDPVerifySnaps
 	}
-	if opts.ResetBaseline {
-		snaps.reset()
-	}
 	snaps.runsCount.Add(1)
 
 	iface, hotspotActive := dpResolveHotspotIface(env, opts.IfaceOverride)
@@ -977,6 +1011,7 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 		readHealth.interfaceChanged = true
 	}
 	// 4. 逐台受控设备计算增量并输出根因判定
+	frame := snaps.startFrame(now, opts.ResetBaseline)
 	devicesOut := make([]DataplaneDeviceEntry, 0, len(specs))
 	var hitCnt, idleCnt, unavailCnt, errCnt int
 
@@ -997,7 +1032,7 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 		police := sp.limitEnabled && sp.upMbps > 0 && h.policeMatches != nil && h.policeMatches(sp)
 		entry := dpEvaluateDevice(
 			env,
-			snaps,
+			frame,
 			now,
 			iface,
 			uplinkIface,
@@ -1023,6 +1058,11 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 		devicesOut = append(devicesOut, entry)
 	}
 
+	if ctx.Err() != nil || readHealth.interfaceChanged || readHealth.devicesUnavailable || readHealth.rulesUnavailable {
+		// 不完整的采集也会打断窗口，但结果不能成为下一帧的依据。
+		frame.dpSamples = newDPSamples()
+	}
+	snaps.commitFrame(frame)
 	summary := dpBuildSummary(hotspotActive, readHealth, devicesOut, hitCnt, idleCnt, unavailCnt, errCnt)
 	if ctx.Err() != nil {
 		summary = DataplaneSummary{OverallStatus: "unavailable", ReasonCode: "diagnostic_incomplete", Headline: "本次检验已取消或超时，请稍后再次检验。", ControlledDevices: len(devicesOut)}
@@ -1393,6 +1433,7 @@ func dpEvaluateDevice(
 
 	// 同名热点复用和 mark 重新分配都是新样本，避免把上一位客户端的流量记给下一位。
 	sensor := fmt.Sprintf("%s/%d/%d/%s/%d/%s/%s/%s/%g/%g/%v/%t/%t/%t/%t", iface, readHealth.downIndex, readHealth.downScale, uplinkIface, readHealth.upIndex, sp.mac, sp.ip, classID, sp.downMbps, sp.upMbps, sp.delay, sp.sqmEnabled, sp.appQoS, sp.online, sp.pendingSync)
+	sensor += fmt.Sprintf("/%s/%d/%t/%s/%d/%t", downSt.ParentID, downSt.CeilKbps, downClassPresent && !downSt.BytesUnavailable, upSt.ParentID, upSt.CeilKbps, upClassPresent && !upSt.BytesUnavailable)
 	var downDeltaBytes, downDeltaDrops uint64
 	var downObsKbps float64
 	var downObsReady bool
@@ -1426,7 +1467,7 @@ func dpEvaluateDevice(
 		var aReady bool
 		if present && !ast.BytesUnavailable && iface != "" {
 			aDeltaB, aDeltaD, aKbps, aReady = snaps.observeAndDiff(
-				sensor+"|app|"+appCID+"|"+al.item.AppID+"|"+strconv.FormatFloat(al.item.DownMbps, 'g', -1, 64), now, ast.SentBytes, ast.Drops,
+				fmt.Sprintf("%s|app|%s|%s|%g|%s|%d", sensor, appCID, al.item.AppID, al.item.DownMbps, ast.ParentID, ast.CeilKbps), now, ast.SentBytes, ast.Drops,
 			)
 		}
 		appsReady = appsReady && aReady
@@ -1498,13 +1539,17 @@ func dpEvaluateDevice(
 	if wantDown {
 		measuredDown = downDeltaBytes
 		d, ok := snaps.observeDeviceBytes(sensor, "rx", now, sp.downBytes)
-		devDeltaBytes += d
+		if downObsReady {
+			devDeltaBytes += d
+		}
 		comparable = comparable && ok && downObsReady
 	}
 	if wantUp {
 		measuredUp = upDeltaBytes
 		u, ok := snaps.observeDeviceBytes(sensor, "tx", now, sp.upBytes)
-		devDeltaBytes += u
+		if upObsReady {
+			devDeltaBytes += u
+		}
 		comparable = comparable && ok && upObsReady
 	}
 	if !wantDown && !wantUp {
