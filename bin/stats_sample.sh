@@ -44,11 +44,34 @@ _run_stats_all() {
 }
 
 log() {
-    [ -d "$(dirname "$LOG")" ] || mkdir -p "$(dirname "$LOG")" 2>/dev/null
+    [ -d "$HNC_DIR/logs" ] && [ ! -L "$HNC_DIR/logs" ] && _stats_file "$LOG" || return 0
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STATS] $*" >> "$LOG" 2>/dev/null || true
 }
 
-mkdir -p "$(dirname "$RAW_FILE")" "$HNC_DIR/run" 2>/dev/null
+_stats_companion="${0%/*}/stats_rollup.sh"
+[ -f "$_stats_companion" ] || _stats_companion="$HNC_DIR/bin/stats_rollup.sh"
+[ -f "$_stats_companion" ] && [ ! -L "$_stats_companion" ] || exit 1
+_stats_load_only=$$
+. "$_stats_companion" || exit 1
+unset _stats_load_only
+_sr_dir=
+_sr_fd=0
+MARKER="$HNC_DIR/run/stats_last_date"
+MAP_TMP=
+MARKER_TMP=
+_sample_cleanup() {
+    [ -z "$MAP_TMP" ] || rm -f "$MAP_TMP"
+    [ -z "$MARKER_TMP" ] || rm -f "$MARKER_TMP"
+    _stats_unlock
+}
+trap _sample_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' HUP TERM
+_stats_prepare && _stats_file "$MARKER" 32 && _stats_file "$DEVICES_FLAT" 4194304 &&
+    _stats_file "$HNC_DIR/run/clock.stats_sample" 64 &&
+    _stats_file "$HNC_DIR/data/clock_hwm.tmp.$$" 32 || exit 1
+_stats_lock || exit 11
+
 
 # ═══════════════════════════════════════════════════════════════
 # 0a. 时钟可信闸门前置(不可信时严禁写采样或写 stats_last_date, 保 test_hnc_clock.sh:67)
@@ -73,61 +96,71 @@ else
     [ -z "$ts" ] && { log "WARN: date +%s failed"; exit 1; }
 fi
 
-MARKER="$HNC_DIR/run/stats_last_date"
-
-# _check_daily_rollup <write_if_missing>:
-# 空载退出前($1=0)若存在昨日 stats_last_date 且已跨零点, 照常触发 stats_rollup.sh 防止昨日柱图归零;
-# 有实际采样落盘后($1=1)同时在首次运行时初始化 stats_last_date。
+# 仅在可信的首次落盘或上一日归档成功后原子推进标记。
 _check_daily_rollup() {
-    local _init_marker="${1:-0}" today last_date _update_marker=0 _rrc
-    today=$(date -d "@$ts" +%Y-%m-%d 2>/dev/null)
-    [ -z "$today" ] && today=$(date +%Y-%m-%d 2>/dev/null)
-    last_date=$(cat "$MARKER" 2>/dev/null)
-    if [ -n "$today" ] && [ -n "$last_date" ] && [ "$today" != "$last_date" ]; then
-        [ -n "$CLOCK_JUMPED" ] && log "note: date change coincides with a clock jump (${CLOCK_JUMPED}s)"
+    local today last_date="" current=""
+    today=$(date -d "@$ts" +%Y-%m-%d 2>/dev/null) || today=$(date +%Y-%m-%d) || return 1
+    [ -n "$today" ] && _stats_owned && _stats_file "$MARKER" 32 || return 1
+    if [ -f "$MARKER" ]; then last_date=$(cat "$MARKER") || return 1; fi
+    if [ -n "$last_date" ]; then
+        [ "$today" != "$last_date" ] || return 0
+        [ -z "$CLOCK_JUMPED" ] || log "date change coincides with a clock jump (${CLOCK_JUMPED}s)"
         log "date changed: $last_date -> $today, triggering rollup"
-        if sh "$HNC_DIR/bin/stats_rollup.sh" "$last_date" >> "$LOG" 2>&1; then
-            _update_marker=1
-        else
-            _rrc=$?
-            _update_marker=0
-            log "WARN: rollup failed (rc=$_rrc), keeping stats_last_date=$last_date for retry"
+        # 归档器独立取锁。返回后复查上次日期，避免覆盖另一个成功发布的新标记。
+        _stats_unlock || return 1
+        if ! sh "$HNC_DIR/bin/stats_rollup.sh" "$last_date" >> "$LOG" 2>&1; then
+            log "ERROR: rollup failed, keeping stats_last_date=$last_date for retry"
+            return 1
         fi
-    elif [ "$_init_marker" = "1" ]; then
-        _update_marker=1
+        _stats_lock && _stats_file "$MARKER" 32 || return 1
+        if [ -f "$MARKER" ]; then current=$(cat "$MARKER") || return 1; fi
+        [ "$current" != "$today" ] || return 0
+        [ "$current" = "$last_date" ] || return 1
+    elif [ "$1" != 1 ]; then
+        return 0
     fi
-    if [ "$_update_marker" = "1" ] && [ -n "$today" ]; then
-        echo "$today" > "$MARKER" 2>/dev/null
-    fi
+    MARKER_TMP=$(mktemp "$MARKER.tmp.XXXXXX") &&
+        printf '%s\n' "$today" > "$MARKER_TMP" && _stats_owned && _stats_file "$MARKER" 32 &&
+        mv -f "$MARKER_TMP" "$MARKER" || return 1
+    MARKER_TMP=
 }
 
 # ═══════════════════════════════════════════════════════════════
 # 0b. 对齐 HNC_STATS 的 per-IP 计数规则(rc46)
 # ═══════════════════════════════════════════════════════════════
 if [ -z "$HNC_TEST_MODE" ] && [ -x "$IPT_MGR" ]; then
-    sh "$IPT_MGR" ensure_stats_online >/dev/null 2>&1 || true
+    # 外部工具可能启动独立的超时监视器，原始采样锁只由写入器持有。
+    sh "$IPT_MGR" ensure_stats_online 8>&- >/dev/null 2>&1 || { log "ERROR: stats rules unavailable"; exit 1; }
 fi
 
 # ═══════════════════════════════════════════════════════════════
 # 1. 从 iptables 拿当前累计 stats(IP -> rx,tx)
 # ═══════════════════════════════════════════════════════════════
-stats_out=$(_run_stats_all 2>/dev/null)
+_stats_map_version() {
+    local f
+    for f in "$DEVICES_FILE" "$DEVICES_FLAT"; do
+        _stats_file "$f" 4194304 || return 1
+        if [ -f "$f" ]; then stat -c '%d:%i:%s:%Y' "$f" || return 1; else echo -; fi
+    done
+}
+map_version=$(_stats_map_version) || exit 1
+stats_out=$(exec 8>&-; _run_stats_all 2>/dev/null) || { log "ERROR: stats_all failed"; exit 1; }
 if [ -z "$stats_out" ]; then
-    _check_daily_rollup 0
+    _check_daily_rollup 0 || exit 1
     exit 0
 fi
 
 # ═══════════════════════════════════════════════════════════════
-# 2. 构建 IP -> MAC 映射(优先读 run/devices.flat, 回退单趟 awk 解析 devices.json, 消除逐设备 sed 风暴)
-# ═══════════════════════════════════════════════════════════════
-if [ ! -s "$DEVICES_FLAT" ] && [ ! -f "$DEVICES_FILE" ]; then
-    log "WARN: devices.flat and devices.json missing, sample skipped"
-    _check_daily_rollup 0
-    exit 0
+# 2. 按同一批设备快照核对归属。JSON 已有时，旧 flat 不得重新启用离线设备
+#    或把 IP 让给不同 MAC/接口。只有 flat 的旧版仍允许同一 MAC 使用多个地址。
+MAP_TMP=$(mktemp "$HNC_DIR/run/.stats-map.XXXXXX") || exit 1
+has_json=0
+if [ -f "$DEVICES_FILE" ]; then
+    _stats_devices map "$DEVICES_FILE" "" "$ts" > "$MAP_TMP" || exit 1
+    has_json=1
 fi
-
 if [ -s "$DEVICES_FLAT" ]; then
-    ip_to_mac=$(awk '
+    awk -F'[ \t|]+' '
         !/^[[:space:]]*(#|$)/ {
             mac = ""; ip = ""
             for (i = 1; i <= NF; i++) {
@@ -135,50 +168,34 @@ if [ -s "$DEVICES_FLAT" ]; then
                 if (mac == "" && tok ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) mac = tok
                 else if (ip == "" && tok ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/) ip = tok
             }
-            if (ip != "" && mac != "") print ip, mac
+            if (ip == "" || mac == "") exit 1
+            print "flat",ip,mac,(NF==3 && $3!="" ? $3 : "-")
         }
-    ' "$DEVICES_FLAT" 2>/dev/null)
-else
-    ip_to_mac=$(awk '
-        { s = s $0 " " }
-        END {
-            rest = s
-            while (match(rest, /"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}"[[:space:]]*:[[:space:]]*\{[^{}]*\}/)) {
-                blk = substr(rest, RSTART, RLENGTH)
-                rest = substr(rest, RSTART + RLENGTH)
-                mac = tolower(substr(blk, 2, 17))
-                if (match(blk, /"ip"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
-                    ip = substr(blk, RSTART, RLENGTH)
-                    sub(/.*"ip"[[:space:]]*:[[:space:]]*"/, "", ip)
-                    sub(/"$/, "", ip)
-                    if (ip != "") print ip, mac
-                }
-            }
-        }
-    ' "$DEVICES_FILE" 2>/dev/null)
+    ' "$DEVICES_FLAT" >> "$MAP_TMP" || exit 1
 fi
 
-if [ -z "$ip_to_mac" ]; then
-    _check_daily_rollup 0
-    exit 0
-fi
-
-# ═══════════════════════════════════════════════════════════════
-# 3. 按 MAC 聚合(同一 MAC 多个 IP 的字节相加)
-# ═══════════════════════════════════════════════════════════════
-MAP_TMP="$HNC_DIR/run/stats_map.$$"
-printf '%s\n' "$ip_to_mac" > "$MAP_TMP"
-trap 'rm -f "$MAP_TMP" 2>/dev/null' EXIT INT TERM
-
-aggregated=$(echo "$stats_out" | awk -v mapfile="$MAP_TMP" -v ts="$ts" '
+# 3. 按 MAC 聚合(同一 MAC 多个 IP 的字节相加)。任一行残缺时拒绝整批，
+#    真实的 0 计数仍按原格式记录。
+aggregated=$(printf '%s\n' "$stats_out" | awk -v mapfile="$MAP_TMP" -v ts="$ts" -v has_json="$has_json" '
 BEGIN {
-    while ((getline line < mapfile) > 0) {
-        split(line, a, " ")
-        if (a[1] != "" && a[2] != "") ip2mac[a[1]] = a[2]
+    while ((r = getline line < mapfile) > 0) {
+        if (split(line, a, " ") != 4) exit 1
+        ip=a[2]
+        if (has_json && a[1]=="flat" && !(ip in ip2mac)) exit 1
+        if (ip in ip2mac && ip2mac[ip]!=a[3]) exit 1
+        if (a[4]!="-") {
+            if (ip in on_iface && on_iface[ip]!=a[4]) exit 1
+            on_iface[ip]=a[4]
+        }
+        ip2mac[ip]=a[3]
     }
     close(mapfile)
+    if (r < 0) exit 1
 }
-$1 != "" && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {
+!NF {next}
+{
+    if (NF != 3 || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || split($1, part, /[.]/)!=4) exit 1
+    for (j=1;j<=4;j++) if (part[j] !~ /^[0-9]+$/ || part[j]+0>255) exit 1
     mac = ip2mac[$1]
     if (mac == "") next
     rx[mac] += ($2 + 0)
@@ -189,29 +206,21 @@ END {
         printf "{\"ts\":%.0f,\"mac\":\"%s\",\"rx\":%.0f,\"tx\":%.0f}\n", ts + 0, mac, rx[mac], tx[mac]
     }
 }
-')
+') || { log "ERROR: incomplete counters or ambiguous client mapping"; exit 1; }
 
-rm -f "$MAP_TMP" 2>/dev/null
-
+map_after=$(_stats_map_version) && [ "$map_version" = "$map_after" ] || {
+    log "WARN: client snapshot changed during collection"
+    exit 1
+}
 if [ -z "$aggregated" ]; then
-    # 所有 IP 都没在 devices.json 找到 MAC,或者所有字节都是 0
-    # 不写空采样,但检查跨零点归档后退出
-    _check_daily_rollup 0
+    _check_daily_rollup 0 || exit 1
     exit 0
 fi
 
-# ═══════════════════════════════════════════════════════════════
-# 4. Append 到 raw 文件 (与 stats_rollup.sh prune mv 共享 flock 互斥防丢行)
-# ═══════════════════════════════════════════════════════════════
-STATS_RAW_LOCK="$HNC_DIR/run/stats_raw.lock"
-if command -v flock >/dev/null 2>&1 && ( exec 8>"$STATS_RAW_LOCK" ) 2>/dev/null; then
-    (
-        exec 8>"$STATS_RAW_LOCK"
-        flock -x 8 8>&8 2>/dev/null || true
-        printf '%s\n' "$aggregated" >> "$RAW_FILE"
-    )
-else
-    printf '%s\n' "$aggregated" >> "$RAW_FILE"
+# 4. 不接受路径被替换或写入错误；失败时保留旧日期，不能误报已采样。
+if ! _stats_owned || ! _stats_file "$RAW_FILE" || ! printf '%s\n' "$aggregated" >> "$RAW_FILE"; then
+    log "ERROR: cannot append stats_raw.jsonl"
+    exit 1
 fi
 
 # 设备数量(调试用,不常写日志避免 log 涨)
@@ -225,6 +234,6 @@ fi
 # ═══════════════════════════════════════════════════════════════
 # 5. 检测日期变化 → 触发 rollup(昨日 raw → daily)
 # ═══════════════════════════════════════════════════════════════
-_check_daily_rollup 1
+_check_daily_rollup 1 || exit 1
 
 exit 0

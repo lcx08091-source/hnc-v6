@@ -12,12 +12,192 @@
 # 1. 从 raw 里筛出 target_date 的所有行,按 MAC 分组,时间排序
 # 2. 对每个 MAC: 当天 delta = max(0, cur - prev) 的累加
 #    其中 prev:
-#      - 第一个采样点: prev = 0(当天没历史 → 从 0 算起,保守估计低于真值)
+#      - 第一个采样点: 有跨日基线就计算差值，无基线时仅记为起点
 #      - 之后的采样点: prev = 上一条的 cur
 #      - 跳变(cur < prev): delta = 0,prev 更新为 cur(从新累计起点继续)
 # 3. 每 MAC 输出一行 {"date":"YYYY-MM-DD","mac":"..","rx":N,"tx":N,"name":".."} 到 daily
 # 4. 清理 raw: 保留 < 48 小时内的采样点,删掉更早的(给下次 rollup 留安全边界)
 # 5. 清理 daily: 保留最近 90 天
+
+# 两个写入器共用同一锁。函数段被采样器加载时不执行归档或设置任何全局变量。
+_stats_file() {
+    local path=$1 info
+    [ ! -L "$path" ] || return 1
+    [ -e "$path" ] || return 0
+    [ -f "$path" ] && [ -r "$path" ] || return 1
+    info=$(stat -c '%h:%s' "$path") || return 1
+    [ "${info%%:*}" = 1 ] || return 1
+    [ -z "${2:-}" ] || [ "${info#*:}" -le "$2" ]
+}
+
+_stats_prepare() {
+    local path
+    umask 077
+    for path in "$HNC_DIR" "$HNC_DIR/data" "$HNC_DIR/run" "$HNC_DIR/logs"; do
+        [ ! -L "$path" ] && { [ -d "$path" ] || mkdir -p "$path"; } || return 1
+    done
+    _stats_file "$LOG" && _stats_file "$RAW_FILE" && _stats_file "$DEVICES_FILE" 4194304 &&
+        _stats_file "$HNC_DIR/data/clock_hwm" 32 && _stats_file "$HNC_DIR/run/stats_raw.lock"
+}
+
+# 新版始终用原子 mkdir 互斥，即使两个写入器看到的 PATH 不同也能串行。
+# 子目录名是持有者 PID；只回收死亡持有者的空目录，严禁解锁未知对象。
+_stats_owned() {
+    [ -n "${_sr_dir:-}" ] && [ ! -L "$_sr_dir" ] || return 1
+    set -- "$_sr_dir"/*
+    [ "$#" = 1 ] && [ "$1" = "$_sr_dir/$$" ] && [ ! -L "$1" ] && [ -d "$1" ]
+}
+
+_stats_unlock() {
+    if [ "${_sr_fd:-0}" = 1 ]; then exec 8>&-; _sr_fd=0; fi
+    [ -n "${_sr_dir:-}" ] || return 0
+    [ ! -L "$_sr_dir" ] && rmdir "$_sr_dir/$$" && rmdir "$_sr_dir" || return 1
+    _sr_dir=
+}
+
+_stats_lock() {
+    local lock="$HNC_DIR/run/stats_raw.lock" dir="$HNC_DIR/run/stats_raw.lock.d" pid mtime now
+    _stats_file "$lock" && [ ! -L "$dir" ] || return 1
+    if ! mkdir "$dir" 2>/dev/null; then
+        [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+        set -- "$dir"/*
+        [ "$#" = 1 ] && [ ! -L "$1" ] || return 1
+        if [ -d "$1" ]; then
+            pid=${1##*/}
+            case "$pid" in ''|0*|*[!0-9]*|??????????*) return 1 ;; esac
+            if [ -d "/proc/$pid" ] || kill -0 "$pid" 2>/dev/null; then return 1; fi
+            rmdir "$1" 2>/dev/null || return 1
+        else
+            # 进程可能刚创建目录就被杀死，给写入持有者标记留出保护期。
+            mtime=$(stat -c %Y "$dir") && now=$(date +%s) &&
+                [ "$((now-mtime))" -gt 25 ] || return 1
+        fi
+        rmdir "$dir" 2>/dev/null && mkdir "$dir" 2>/dev/null || return 1
+    fi
+    mkdir "$dir/$$" 2>/dev/null || return 1
+    _sr_dir=$dir
+    _stats_owned || return 1
+    # 兼容仍在运行的旧版。工具存在但失败或被占用时拒绝无锁写入。
+    if command -v flock >/dev/null 2>&1; then
+        exec 8>>"$lock"
+        _sr_fd=1
+        flock -n -x 8 8>&8 2>/dev/null || return 1
+    fi
+}
+
+# 采样归属与归档名称共用已有的对象扫描器，只提取顶层 MAC 对象的直接字段。
+_stats_devices() {
+    LC_ALL=C awk -v lookup="$1" -v existing="${3:-}" -v now="${4:-0}" '
+    function ch(i){ return substr(s, i, 1) }
+    function skip_ws(i){ while (i <= n && ch(i) ~ /[ \t\r\n]/) i++; return i }
+    function parse_string(i,   j, c, out, esc) {
+        out = ""; esc = 0
+        if (ch(i) != "\"") return 0
+        for (j = i + 1; j <= n; j++) {
+            c = ch(j)
+            if (esc) {
+                if (c == "n" || c == "r" || c == "t" || c == "b" || c == "f") out = out " "
+                else out = out c
+                esc = 0
+                continue
+            }
+            if (c == "\\") { esc = 1; continue }
+            if (c == "\"") { str_val = out; return j + 1 }
+            if (c == "\t" || c == "\r" || c == "\n") out = out " "
+            else if (c >= " " && c != sprintf("%c", 127)) out = out c
+        }
+        return 0
+    }
+    function skip_val(i,   j, c, dep, ins, esc, ni) {
+        i = skip_ws(i); c = ch(i)
+        if (c == "\"") { ni = parse_string(i); return ni ? ni : n + 1 }
+        if (c == "{" || c == "[") {
+            dep = 0; ins = 0; esc = 0
+            for (j = i; j <= n; j++) {
+                c = ch(j)
+                if (ins) { if (esc) esc = 0; else if (c == "\\") esc = 1; else if (c == "\"") ins = 0; continue }
+                if (c == "\"") { ins = 1; continue }
+                if (c == "{" || c == "[") dep++
+                else if (c == "}" || c == "]") { dep--; if (dep <= 0) return j + 1 }
+            }
+            return n + 1
+        }
+        for (j = i; j <= n; j++) { c = ch(j); if (c == "," || c == "}" || c == "]" || c ~ /[ \t\r\n]/) return j }
+        return n + 1
+    }
+    function device(os, oe, mac,    p, c, ni, key, v, ip, iface, name, active) {
+        active = 1
+        p = skip_ws(os + 1)
+        while (p < oe-1) {
+            ni = parse_string(p); if (!ni) exit 1
+            key = str_val; p = skip_ws(ni)
+            if (ch(p) != ":") exit 1
+            p = skip_ws(p + 1)
+            ni = skip_val(p)
+            if (ni <= p || ni >= oe) exit 1
+            if (lookup == "map" && key ~ /^(ip|mac|iface|online|last_seen)$/) {
+                if (seen[mac, key]++) exit 1
+                v = (ch(p)=="\"" ? str_val : substr(s, p, ni-p))
+                if (key=="mac" && v != "" && tolower(v) != mac) exit 1
+                if (key=="ip") ip = v
+                if (key=="iface") iface = v
+                if (key=="online" && v !~ /^(1|true)$/) active = 0
+                if (key=="last_seen" && (v !~ /^[0-9]+$/ || v+0<now-90 || v+0>now+5)) active = 0
+            }
+            if (key=="hostname" && ch(p)=="\"") name = str_val
+            p = skip_ws(ni)
+            if (ch(p)==",") p = skip_ws(p+1)
+            else if (p!=oe-1) exit 1
+        }
+        if (lookup != "map") {
+            if (name != "" && !(mac in have)) print mac "\t" name
+        } else if (active && ip != "" && ip != "-" && ip !~ /:/) {
+            if (ip !~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/ || iface ~ /[^a-zA-Z0-9_.:-]/) exit 1
+            print "json",ip,mac,(iface=="" ? "-" : iface)
+        }
+    }
+    BEGIN {
+        if (existing != "") {
+            while ((r = getline line < existing) > 0) {
+                t = index(line, "\t")
+                if (t > 1) have[substr(line, 1, t - 1)] = 1
+            }
+            close(existing)
+            if (r < 0) exit 1
+        }
+        s = ""
+    }
+    { s = s $0 "\n" }
+    END {
+        n = length(s); i = skip_ws(1)
+        if (i > n && lookup != "map") exit 0
+        if (ch(i) != "{") exit 1
+        i=skip_ws(i+1)
+        while (i <= n && ch(i)!="}") {
+            ni = parse_string(i); if (!ni) exit 1
+            k = tolower(str_val); i = skip_ws(ni)
+            if (ch(i) != ":") exit 1
+            i = skip_ws(i + 1)
+            ve = skip_val(i)
+            if (k ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) {
+                if (lookup=="manual") {
+                    if (ch(i)=="\"" && str_val!="") print k "\t" str_val
+                } else {
+                    if (ch(i)!="{" || ch(ve-1)!="}" || used[k]++) exit 1
+                    device(i,ve,k)
+                }
+            } else if (lookup=="map") exit 1
+            i = skip_ws(ve)
+            if (ch(i)==",") i=skip_ws(i+1)
+            else if (ch(i)!="}") exit 1
+        }
+        if (ch(i)!="}" || skip_ws(i+1)<=n) exit 1
+    }' "$2"
+}
+
+if [ "${_stats_load_only:-}" = "$$" ]; then return 0; fi
+_sr_dir=
+_sr_fd=0
 
 HNC_DIR=${HNC_DIR:-/data/local/hnc}
 
@@ -41,7 +221,7 @@ RAW_RETAIN_HOURS=${RAW_RETAIN_HOURS:-48}    # raw 保留窗口
 DAILY_RETAIN_DAYS=${DAILY_RETAIN_DAYS:-90}  # daily 保留窗口
 
 log() {
-    [ -d "$(dirname "$LOG")" ] || mkdir -p "$(dirname "$LOG")" 2>/dev/null
+    [ -d "$HNC_DIR/logs" ] && [ ! -L "$HNC_DIR/logs" ] && _stats_file "$LOG" || return 0
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [ROLLUP] $*" >> "$LOG" 2>/dev/null || true
 }
 
@@ -103,6 +283,11 @@ uint_gt() {
     awk 'BEGIN { exit !(ARGV[1] > ARGV[2]) }' "$_ug_a" "$_ug_b"
 }
 
+_stats_prepare && _stats_file "$DAILY_FILE" && _stats_file "$NAMES_FILE" 4194304 || exit 1
+for window in "$RAW_RETAIN_HOURS" "$DAILY_RETAIN_DAYS" "${BACKUP_RETAIN_DAYS:-7}"; do
+    case "$window" in ''|*[!0-9]*) log "ERROR: invalid retention"; exit 1 ;; esac
+done
+
 # v5.20: 时钟不可信时整轮跳过 —— raw/daily 保留期清理用当前时间算截止点(跑到
 # 未来的时钟会把历史全删), .backup-YYYYMMDD 也会用错的日期。见 hnc_clock.sh。
 if [ -f "$HNC_DIR/bin/hnc_clock.sh" ]; then
@@ -124,40 +309,30 @@ if [ -z "$TARGET_DATE" ]; then
     log "ERROR: cannot compute yesterday date"
     exit 1
 fi
-if ! printf '%s' "$TARGET_DATE" | grep -Eq '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$'; then
+if [ "${#TARGET_DATE}" -ne 10 ] || ! printf '%s' "$TARGET_DATE" | grep -Eq '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$'; then
     log "ERROR: invalid TARGET_DATE '$TARGET_DATE' (expected YYYY-MM-DD)"
     exit 1
 fi
 
-# v4.0 Patch 1.6: raw 缺失时只跳过 stats 聚合,logs 备份仍要跑
+WORK=""
+_rollup_cleanup() {
+    if [ -n "$WORK" ] && [ -d "$WORK" ] && [ ! -L "$WORK" ]; then
+        rm -f "$WORK/names" "$WORK/agg" "$WORK/raw" "$WORK/daily"
+        rmdir "$WORK"
+    fi
+    _stats_unlock
+}
+trap _rollup_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+# 从第一次读取 raw 起覆盖两个发布动作，防止并发日归档互相覆盖。
+_stats_lock || exit 11
+_stats_file "$RAW_FILE" && _stats_file "$DAILY_FILE" || exit 1
 if [ ! -f "$RAW_FILE" ]; then
     log "raw file missing, skipping stats rollup (logs backup will still run)"
-    SKIP_STATS=1
-fi
-
-MAC_NAMES_TMP=""
-AGG_TMP=""
-FILTER_TMP=""
-RAW_PRUNE_TMP=""
-DAILY_PRUNE_TMP=""
-_raw_locked=0
-_rollup_cleanup() {
-    if [ "${_raw_locked:-0}" = "1" ]; then
-        flock -u 8 8>&8 2>/dev/null || true
-        exec 8>&- 2>/dev/null || true
-        _raw_locked=0
-    fi
-    rm -f ${MAC_NAMES_TMP:+"$MAC_NAMES_TMP"} \
-          ${AGG_TMP:+"$AGG_TMP"} \
-          ${FILTER_TMP:+"$FILTER_TMP"} \
-          ${RAW_PRUNE_TMP:+"$RAW_PRUNE_TMP"} \
-          ${DAILY_PRUNE_TMP:+"$DAILY_PRUNE_TMP"} 2>/dev/null || true
-}
-trap '_rollup_cleanup' EXIT
-trap '_rollup_cleanup; trap - EXIT; exit 130' INT
-trap '_rollup_cleanup; trap - EXIT; exit 143' TERM
-
-if [ -z "$SKIP_STATS" ]; then
+else
+WORK=$(mktemp -d "$HNC_DIR/data/.stats.XXXXXX") || exit 1
 log "rollup for $TARGET_DATE"
 _raw_bytes=$(wc -c < "$RAW_FILE" 2>/dev/null | tr -dc '0-9')
 if uint_gt "${_raw_bytes:-0}" "2147483647"; then
@@ -167,168 +342,14 @@ fi
 # ═══════════════════════════════════════════════════════════════
 # 1. 先构建 MAC → name 映射(给输出的 daily 行加可读名, 识别 \" 与 \\ 转义)
 # ═══════════════════════════════════════════════════════════════
-MAC_NAMES_TMP="$HNC_DIR/run/rollup_names.$$"
-mkdir -p "$HNC_DIR/run" 2>/dev/null
-: > "$MAC_NAMES_TMP"
+MAC_NAMES_TMP="$WORK/names"
+: > "$MAC_NAMES_TMP" || exit 1
 
-# device_names.json (扁平 {"mac":"name",...}) — 识别 \" 等转义序列
 if [ -f "$NAMES_FILE" ]; then
-    awk '
-    function ch(i){ return substr(s, i, 1) }
-    function skip_ws(i){ while (i <= n && ch(i) ~ /[ \t\r\n]/) i++; return i }
-    function parse_string(i,   j, c, out, esc) {
-        out = ""; esc = 0
-        if (ch(i) != "\"") return 0
-        for (j = i + 1; j <= n; j++) {
-            c = ch(j)
-            if (esc) {
-                if (c == "n" || c == "r" || c == "t" || c == "b" || c == "f") out = out " "
-                else out = out c
-                esc = 0
-                continue
-            }
-            if (c == "\\") { esc = 1; continue }
-            if (c == "\"") { str_val = out; return j + 1 }
-            if (c == "\t" || c == "\r" || c == "\n") out = out " "
-            else if (c >= " " && c != sprintf("%c", 127)) out = out c
-        }
-        return 0
-    }
-    function skip_val(i,   j, c, dep, ins, esc, ni) {
-        i = skip_ws(i); c = ch(i)
-        if (c == "\"") { ni = parse_string(i); return ni ? ni : n + 1 }
-        if (c == "{" || c == "[") {
-            dep = 0; ins = 0; esc = 0
-            for (j = i; j <= n; j++) {
-                c = ch(j)
-                if (ins) { if (esc) esc = 0; else if (c == "\\") esc = 1; else if (c == "\"") ins = 0; continue }
-                if (c == "\"") { ins = 1; continue }
-                if (c == "{" || c == "[") dep++
-                else if (c == "}" || c == "]") { dep--; if (dep <= 0) return j + 1 }
-            }
-            return n + 1
-        }
-        for (j = i; j <= n; j++) { c = ch(j); if (c == "," || c == "}" || c == "]" || c ~ /[ \t\r\n]/) return j }
-        return n + 1
-    }
-    BEGIN { s = "" }
-    { s = s $0 "\n" }
-    END {
-        n = length(s); i = skip_ws(1)
-        if (ch(i) != "{") exit 0
-        i++
-        while (i <= n) {
-            i = skip_ws(i); c = ch(i)
-            if (c == "}" || c == "") break
-            if (c == ",") { i++; continue }
-            if (c != "\"") break
-            ni = parse_string(i); if (!ni) break
-            k = tolower(str_val); i = skip_ws(ni)
-            if (ch(i) != ":") break
-            i = skip_ws(i + 1)
-            if (ch(i) == "\"") {
-                ni = parse_string(i); if (!ni) break
-                v = str_val; i = ni
-                if (k ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/ && v != "") print k "\t" v
-            } else {
-                i = skip_val(i)
-            }
-        }
-    }' "$NAMES_FILE" >> "$MAC_NAMES_TMP" 2>/dev/null
+    _stats_devices manual "$NAMES_FILE" >> "$MAC_NAMES_TMP" || exit 1
 fi
-
-# devices.json hostname 兜底(不覆盖已有的 manual, 识别字符串转义与花括号嵌套)
 if [ -f "$DEVICES_FILE" ]; then
-    awk -v existing="$MAC_NAMES_TMP" '
-    function ch(i){ return substr(s, i, 1) }
-    function skip_ws(i){ while (i <= n && ch(i) ~ /[ \t\r\n]/) i++; return i }
-    function parse_string(i,   j, c, out, esc) {
-        out = ""; esc = 0
-        if (ch(i) != "\"") return 0
-        for (j = i + 1; j <= n; j++) {
-            c = ch(j)
-            if (esc) {
-                if (c == "n" || c == "r" || c == "t" || c == "b" || c == "f") out = out " "
-                else out = out c
-                esc = 0
-                continue
-            }
-            if (c == "\\") { esc = 1; continue }
-            if (c == "\"") { str_val = out; return j + 1 }
-            if (c == "\t" || c == "\r" || c == "\n") out = out " "
-            else if (c >= " " && c != sprintf("%c", 127)) out = out c
-        }
-        return 0
-    }
-    function skip_val(i,   j, c, dep, ins, esc, ni) {
-        i = skip_ws(i); c = ch(i)
-        if (c == "\"") { ni = parse_string(i); return ni ? ni : n + 1 }
-        if (c == "{" || c == "[") {
-            dep = 0; ins = 0; esc = 0
-            for (j = i; j <= n; j++) {
-                c = ch(j)
-                if (ins) { if (esc) esc = 0; else if (c == "\\") esc = 1; else if (c == "\"") ins = 0; continue }
-                if (c == "\"") { ins = 1; continue }
-                if (c == "{" || c == "[") dep++
-                else if (c == "}" || c == "]") { dep--; if (dep <= 0) return j + 1 }
-            }
-            return n + 1
-        }
-        for (j = i; j <= n; j++) { c = ch(j); if (c == "," || c == "}" || c == "]" || c ~ /[ \t\r\n]/) return j }
-        return n + 1
-    }
-    function extract_hostname(os, oe,   p, c, ni, fk) {
-        p = skip_ws(os + 1)
-        while (p < oe) {
-            p = skip_ws(p); c = ch(p)
-            if (c == "}" || c == "") return ""
-            if (c == ",") { p++; continue }
-            if (c != "\"") return ""
-            ni = parse_string(p); if (!ni) return ""
-            fk = str_val; p = skip_ws(ni)
-            if (ch(p) != ":") return ""
-            p = skip_ws(p + 1)
-            if (fk == "hostname" && ch(p) == "\"") {
-                ni = parse_string(p)
-                return ni ? str_val : ""
-            }
-            p = skip_val(p)
-        }
-        return ""
-    }
-    BEGIN {
-        while ((getline line < existing) > 0) {
-            t = index(line, "\t")
-            if (t > 1) have[substr(line, 1, t - 1)] = 1
-        }
-        close(existing)
-        s = ""
-    }
-    { s = s $0 "\n" }
-    END {
-        n = length(s); i = skip_ws(1)
-        if (ch(i) != "{") exit 0
-        i++
-        while (i <= n) {
-            i = skip_ws(i); c = ch(i)
-            if (c == "}" || c == "") break
-            if (c == ",") { i++; continue }
-            if (c != "\"") break
-            ni = parse_string(i); if (!ni) break
-            k = tolower(str_val); i = skip_ws(ni)
-            if (ch(i) != ":") break
-            i = skip_ws(i + 1)
-            ve = skip_val(i)
-            if (k ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/ && ch(i) == "{" && !(k in have)) {
-                hn = extract_hostname(i, ve)
-                if (hn != "") {
-                    have[k] = 1
-                    print k "\t" hn
-                }
-            }
-            i = ve
-        }
-    }' "$DEVICES_FILE" >> "$MAC_NAMES_TMP" 2>/dev/null
+    _stats_devices hostname "$DEVICES_FILE" "$MAC_NAMES_TMP" >> "$MAC_NAMES_TMP" || exit 1
 fi
 
 # ═══════════════════════════════════════════════════════════════
@@ -347,17 +368,28 @@ if [ -z "$DATE_START" ] || [ "$DATE_START" = "0" ]; then
     exit 1
 fi
 
-AGG_TMP="$HNC_DIR/run/rollup_agg.$$"
+AGG_TMP="$WORK/agg"
 awk -v ds="$DATE_START" -v de="$DATE_END" -v target="$TARGET_DATE" \
     -v namesfile="$MAC_NAMES_TMP" '
 BEGIN {
     ds = ds + 0
     de = de + 0
-    while ((getline line < namesfile) > 0) {
+    while ((r = getline line < namesfile) > 0) {
         t = index(line, "\t")
         if (t > 1) names[substr(line, 1, t - 1)] = substr(line, t + 1)
     }
     close(namesfile)
+    if (r < 0) exit 1
+}
+# BusyBox awk 和其他 awk 对 gsub 的反斜杠替换规则不同。
+function json_name(value,    i,c,out) {
+    out = ""
+    for (i = 1; i <= length(value); i++) {
+        c = substr(value, i, 1)
+        if (c == "\\" || c == "\"") out = out "\\"
+        out = out c
+    }
+    return out
 }
 {
     if (!match($0, /"ts"[[:space:]]*:[[:space:]]*[0-9]+/)) next
@@ -407,148 +439,147 @@ END {
     for (mac in seen) {
         rx = sum_rx[mac] + 0
         tx = sum_tx[mac] + 0
-        name = (mac in names) ? names[mac] : ""
-        gsub(/\\/, "\\\\", name)
-        gsub(/"/, "\\\"", name)
+        name = (mac in names) ? json_name(names[mac]) : ""
         printf "{\"date\":\"%s\",\"mac\":\"%s\",\"rx\":%.0f,\"tx\":%.0f,\"name\":\"%s\"}\n", \
             target, mac, rx, tx, name
     }
-}' "$RAW_FILE" > "$AGG_TMP"
+}' "$RAW_FILE" > "$AGG_TMP" || { log "ERROR: rollup read or aggregation failed"; exit 1; }
 
 agg_count=$(wc -l < "$AGG_TMP" 2>/dev/null | tr -d ' ')
 log "aggregated $agg_count device-days for $TARGET_DATE"
 
 # ═══════════════════════════════════════════════════════════════
-# 3. Append 到 daily,但先去重(可能之前已经跑过同一天的 rollup)
-# ═══════════════════════════════════════════════════════════════
-if [ -s "$AGG_TMP" ]; then
-    if [ -f "$DAILY_FILE" ]; then
-        FILTER_TMP="${DAILY_FILE}.filter.$$"
-        grep -Fv "\"date\":\"$TARGET_DATE\"" "$DAILY_FILE" > "$FILTER_TMP" 2>/dev/null
-        _grc=$?
-        if [ "$_grc" -le 1 ] && cat "$AGG_TMP" >> "$FILTER_TMP" 2>/dev/null && mv -f "$FILTER_TMP" "$DAILY_FILE"; then
-            FILTER_TMP=""
-        else
-            log "ERROR: failed to update $DAILY_FILE (grep_rc=$_grc), keeping existing file"
-            rm -f "$FILTER_TMP" 2>/dev/null || true
-            FILTER_TMP=""
-            exit 1
-        fi
-    else
-        FILTER_TMP="${DAILY_FILE}.new.$$"
-        if cp "$AGG_TMP" "$FILTER_TMP" 2>/dev/null && mv -f "$FILTER_TMP" "$DAILY_FILE"; then
-            FILTER_TMP=""
-        else
-            log "ERROR: failed to create $DAILY_FILE"
-            rm -f "$FILTER_TMP" 2>/dev/null || true
-            FILTER_TMP=""
-            exit 1
-        fi
-    fi
-fi
-rm -f "$AGG_TMP" "$MAC_NAMES_TMP"
-AGG_TMP=""; MAC_NAMES_TMP=""
-
-# ═══════════════════════════════════════════════════════════════
-# 4. 清理 raw: 只保留最近 RAW_RETAIN_HOURS 小时 (与 stats_sample 追加共享 flock 互斥)
-# ═══════════════════════════════════════════════════════════════
-NOW_TS=$(date +%s 2>/dev/null || echo 0)
-CUTOFF=$(awk -v now="$NOW_TS" -v h="$RAW_RETAIN_HOURS" 'BEGIN { printf "%.0f\n", (now + 0) - (h + 0) * 3600 }')
-RAW_PRUNE_TMP="${RAW_FILE}.prune.$$"
-STATS_RAW_LOCK="$HNC_DIR/run/stats_raw.lock"
-_raw_locked=0
-if command -v flock >/dev/null 2>&1 && ( exec 8>"$STATS_RAW_LOCK" ) 2>/dev/null; then
-    exec 8>"$STATS_RAW_LOCK"
-    if flock -x 8 8>&8 2>/dev/null; then
-        _raw_locked=1
-    else
-        exec 8>&- 2>/dev/null || true
-    fi
-fi
-if awk -v cutoff="$CUTOFF" '
-BEGIN { cutoff = cutoff + 0 }
-{
-    if (match($0, /"ts"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+# 3. 先把两张表全部暂存到同一文件系统。任一读取或写入失败均不裁剪原始计数。
+NOW_TS=$(date +%s) || exit 1
+case "$NOW_TS" in ''|*[!0-9]*) exit 1 ;; esac
+CUTOFF=$(awk -v now="$NOW_TS" -v h="$RAW_RETAIN_HOURS" 'BEGIN { printf "%.0f\n", now - h * 3600 }') || exit 1
+awk -v cutoff="$CUTOFF" '
+    match($0, /"ts"[[:space:]]*:[[:space:]]*[0-9]+/) {
         s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", s)
-        if ((s + 0) >= cutoff) print
-    }
-}' "$RAW_FILE" > "$RAW_PRUNE_TMP" && mv -f "$RAW_PRUNE_TMP" "$RAW_FILE"; then
-    RAW_PRUNE_TMP=""
-fi
-if [ "$_raw_locked" = "1" ]; then
-    flock -u 8 8>&8 2>/dev/null || true
-    exec 8>&- 2>/dev/null || true
-    _raw_locked=0
-fi
+        if ((s + 0) >= cutoff + 0) print
+    }' "$RAW_FILE" > "$WORK/raw" || exit 1
 
+if [ -f "$DAILY_FILE" ] || [ -s "$AGG_TMP" ]; then
+    DAILY_CUTOFF_TS=$(awk -v now="$NOW_TS" -v d="$DAILY_RETAIN_DAYS" 'BEGIN { printf "%.0f\n", now - d * 86400 }') || exit 1
+    CUTOFF_DATE=$(date -d "@$DAILY_CUTOFF_TS" +%Y-%m-%d 2>/dev/null)
+    [ -n "$CUTOFF_DATE" ] || CUTOFF_DATE=$(epoch_to_ymd_posix "$DAILY_CUTOFF_TS") || exit 1
+    [ -n "$CUTOFF_DATE" ] || exit 1
+    set -- "$AGG_TMP"
+    [ ! -f "$DAILY_FILE" ] || set -- "$DAILY_FILE" "$AGG_TMP"
+    replace=""
+    [ ! -s "$AGG_TMP" ] || replace=$TARGET_DATE
+    awk -v cutoff="$CUTOFF_DATE" -v target="$replace" -v fresh="$AGG_TMP" '
+        match($0, /"date"[[:space:]]*:[[:space:]]*"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]"/) {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/.*:[[:space:]]*"/, "", s); sub(/"$/, "", s)
+            if (s >= cutoff && (s != target || FILENAME == fresh)) print
+        }' "$@" > "$WORK/daily" || exit 1
+    # 先发布 daily。若替换 raw 失败，原始计数仍在，下一轮可以按日期幂等重算。
+    _stats_owned && _stats_file "$DAILY_FILE" && mv -f "$WORK/daily" "$DAILY_FILE" || exit 1
+fi
+_stats_owned && _stats_file "$RAW_FILE" && mv -f "$WORK/raw" "$RAW_FILE" || exit 1
 raw_after=$(wc -l < "$RAW_FILE" 2>/dev/null | tr -d ' ')
 log "raw pruned: $raw_after lines remain (> $RAW_RETAIN_HOURS h)"
-
-# ═══════════════════════════════════════════════════════════════
-# 5. 清理 daily: 保留最近 DAILY_RETAIN_DAYS 天
-# ═══════════════════════════════════════════════════════════════
-if [ -f "$DAILY_FILE" ]; then
-    DAILY_CUTOFF_TS=$(awk -v now="$NOW_TS" -v d="$DAILY_RETAIN_DAYS" 'BEGIN { printf "%.0f\n", (now + 0) - (d + 0) * 86400 }')
-    CUTOFF_DATE=$(date -d "@$DAILY_CUTOFF_TS" +%Y-%m-%d 2>/dev/null)
-    [ -n "$CUTOFF_DATE" ] || CUTOFF_DATE=$(epoch_to_ymd_posix "$DAILY_CUTOFF_TS" 2>/dev/null)
-    if [ -n "$CUTOFF_DATE" ]; then
-        DAILY_PRUNE_TMP="${DAILY_FILE}.prune.$$"
-        if awk -v cutoff="$CUTOFF_DATE" '
-        {
-            if (match($0, /"date"[[:space:]]*:[[:space:]]*"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]"/)) {
-                s = substr($0, RSTART, RLENGTH)
-                sub(/.*:[[:space:]]*"/, "", s); sub(/"$/, "", s)
-                if (s >= cutoff) print
-            }
-        }' "$DAILY_FILE" > "$DAILY_PRUNE_TMP" && mv "$DAILY_PRUNE_TMP" "$DAILY_FILE"; then
-            DAILY_PRUNE_TMP=""
-        fi
-    fi
 fi
 
-fi  # end: if [ -z "$SKIP_STATS" ]
+_rollup_cleanup || exit 1
+trap - EXIT INT TERM HUP
 
 # ═══════════════════════════════════════════════════════════════
-# v4.0 Patch 1.6 + P1-31: 日志备份(后台异步 + 独立超时, 关闭继承 stdio/fd,
-# 避免 stats_sample.sh:89 同步等待大体积 logs 打包撞看门狗 15s 超时!)
-# ═══════════════════════════════════════════════════════════════
+# 与开机配置备份分开。旧 .backup-* 没有日志归属证据，不增删其中任何文件。
+# 在后台优先保证统计已提交；日志不可归档时只记录失败，不冒充备份成功。
+_stats_archive_owned() {
+    local day=$1 item archive="$1/logs.tar.gz" owner="$1/.hnc-owner" ident
+    [ ! -L "$day" ] && [ -d "$day" ] && [ "$(stat -c '%a:%u' "$day")" = "700:$uid" ] &&
+        _stats_file "$archive" 16777216 && [ -s "$archive" ] &&
+        _stats_file "$owner" 128 && [ -s "$owner" ] || return 1
+    for item in "$day"/* "$day"/.[!.]* "$day"/..?*; do
+        [ ! -L "$item" ] || return 1
+        [ ! -e "$item" ] || [ "$item" = "$archive" ] || [ "$item" = "$owner" ] || return 1
+    done
+    ident=$(stat -c '%d:%i:%s:%a:%u' "$archive") || return 1
+    case "$ident" in *:600:"$uid") ;; *) return 1 ;; esac
+    [ "$(cat "$owner")" = "hnc-stats-v1 ${day##*/} $ident" ]
+}
+
+_stats_archive() {
+    local base="$HNC_DIR/data/.hnc-stats-logs" today uid item size total=0 day ident
+    today=$(date +%Y%m%d) && uid=$(id -u) || return 1
+    case "$today" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;; *) return 1 ;; esac
+    [ ! -L "$HNC_DIR/logs" ] && [ ! -L "$HNC_DIR/data" ] && [ ! -L "$base" ] &&
+        { [ -d "$base" ] || mkdir "$base"; } &&
+        [ "$(stat -c '%a:%u' "$base")" = "700:$uid" ] || return 1
+    day="$base/$today"
+    [ ! -L "$day" ] || return 1
+    if [ -e "$day" ]; then
+        _stats_archive_owned "$day" || return 1
+    else
+        set --
+        for item in "$HNC_DIR/logs"/*; do
+            [ ! -L "$item" ] || return 1
+            [ -e "$item" ] && [ ! -d "$item" ] || continue
+            _stats_file "$item" 33554432 && size=$(stat -c %s "$item") || return 1
+            total=$((total+size))
+            [ "$total" -le 33554432 ] && [ "$#" -lt 256 ] || return 1
+            set -- "$@" "logs/${item##*/}"
+        done
+        [ "$#" -gt 0 ] || return 1
+        _archive_stage=$(mktemp -d "$base/.stage.XXXXXX") || return 1
+        _archive_dir="$_archive_stage/$today"
+        mkdir "$_archive_dir" || return 1
+        set -- tar czf "$_archive_dir/logs.tar.gz" -C "$HNC_DIR" "$@"
+        if timeout 1 sh -c ':' >/dev/null 2>&1; then
+            set -- timeout 25 "$@"
+        elif timeout -t 1 sh -c ':' >/dev/null 2>&1; then
+            set -- timeout -t 25 "$@"
+        else
+            return 1
+        fi
+        # 文件数和源文件总量已限定；即使压缩过程中日志继续增长，也要限制子进程输出。
+        (ulimit -f 32768 && "$@") || return 1
+        ident=$(stat -c '%d:%i:%s:%a:%u' "$_archive_dir/logs.tar.gz") &&
+            printf 'hnc-stats-v1 %s %s\n' "$today" "$ident" > "$_archive_dir/.hnc-owner" &&
+            _stats_archive_owned "$_archive_dir" && [ ! -e "$day" ] && [ ! -L "$day" ] &&
+            mv "$_archive_dir" "$base/" && _stats_archive_owned "$day" || return 1
+    fi
+    set --
+    for item in "$base"/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]; do
+        if _stats_archive_owned "$item"; then set -- "$@" "$item"; fi
+    done
+    while [ "$#" -gt "$BACKUP_RETAIN_DAYS" ]; do
+        if [ "$1" != "$day" ] && _stats_archive_owned "$1"; then
+            rm -f "$1/logs.tar.gz" "$1/.hnc-owner" && rmdir "$1" || return 1
+        fi
+        shift
+    done
+    log "logs backup created: $day/logs.tar.gz"
+}
+
+_stats_archive_cleanup() {
+    if [ -n "$_archive_stage" ] && [ ! -L "$_archive_stage" ] && [ -d "$_archive_stage" ]; then
+        if [ ! -L "$_archive_dir" ] && [ -d "$_archive_dir" ]; then
+            rm -f "$_archive_dir/logs.tar.gz" "$_archive_dir/.hnc-owner"
+            rmdir "$_archive_dir"
+        fi
+        rmdir "$_archive_stage"
+    fi
+}
+
 BACKUP_RETAIN_DAYS=${BACKUP_RETAIN_DAYS:-7}
-LOGS_DIR="$HNC_DIR/logs"
-BACKUP_ROOT="$HNC_DIR/data"
-TODAY=$(date +%Y%m%d)
-BACKUP_DIR="$BACKUP_ROOT/.backup-$TODAY"
-
-if [ -d "$LOGS_DIR" ]; then
+if [ "$BACKUP_RETAIN_DAYS" -gt 0 ]; then
+    # 固定工作目录，避免卸载后后台进程重新创建 logs 或操作同名的新安装。
+    original=$(stat -c '%d:%i' "$HNC_DIR") || exit 0
     (
         exec </dev/null >/dev/null 2>&1
-        exec 8>&- 9>&- 2>/dev/null || true
-        mkdir -p "$BACKUP_DIR" 2>/dev/null || exit 0
-        chmod 700 "$BACKUP_DIR" 2>/dev/null || true
-        TARBALL="$BACKUP_DIR/logs.tar.gz"
-        _bg_tar_tmp="$TARBALL.tmp.$$.$(date +%s 2>/dev/null || echo 0)"
-        trap 'rm -f "$_bg_tar_tmp" 2>/dev/null || true' EXIT INT TERM
-        _tar_ok=0
-        if command -v timeout >/dev/null 2>&1 && timeout 1 true >/dev/null 2>&1; then
-            timeout 25 tar czf "$_bg_tar_tmp" -C "$HNC_DIR" logs 2>/dev/null && _tar_ok=1
-        elif command -v timeout >/dev/null 2>&1 && timeout -t 1 true >/dev/null 2>&1; then
-            timeout -t 25 tar czf "$_bg_tar_tmp" -C "$HNC_DIR" logs 2>/dev/null && _tar_ok=1
-        else
-            tar czf "$_bg_tar_tmp" -C "$HNC_DIR" logs 2>/dev/null && _tar_ok=1
-        fi
-        if [ "$_tar_ok" = "1" ] && mv -f "$_bg_tar_tmp" "$TARBALL" 2>/dev/null; then
-            _bg_tar_tmp=""
-            log "logs backup created: $TARBALL ($(stat -c %s "$TARBALL" 2>/dev/null) bytes)"
-        else
-            rm -f "$_bg_tar_tmp" 2>/dev/null || true
-        fi
-        BACKUP_LIST=$(ls -d "$BACKUP_ROOT"/.backup-* 2>/dev/null | sort -r)
-        n=0
-        for dir in $BACKUP_LIST; do
-            n=$((n + 1))
-            if [ "$n" -gt "$BACKUP_RETAIN_DAYS" ]; then
-                rm -rf "$dir" 2>/dev/null && log "logs backup pruned: $dir"
-            fi
-        done
+        exec 8>&- 9>&-
+        cd "$HNC_DIR" && [ "$(stat -c '%d:%i' .)" = "$original" ] || exit 1
+        HNC_DIR=.
+        LOG=./logs/stats.log
+        _archive_stage=
+        _archive_dir=
+        trap _stats_archive_cleanup EXIT
+        trap 'exit 143' HUP TERM INT
+        _stats_archive || log "WARN: logs backup skipped (unsafe path, size, timeout or archive failure)"
     ) &
 fi
 
