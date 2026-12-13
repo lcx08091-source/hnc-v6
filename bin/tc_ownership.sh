@@ -135,11 +135,33 @@ tc_app_state_safe() {
 
 tc_app_states_safe() {
     local base=$1 path
+    [ ! -L "$base" ] && [ ! -L "$base/run" ] && [ ! -L "$base/data" ] || return 1
     for path in "$base/run/app_qos.state" "$base/run/app_qos.pending" \
         "$base/run/app_limits.devs" "$base/run/app_limits.tree" \
         "$base/data/app_limits.flat" "$base/data/app_limits.json"; do
         tc_app_state_safe "$path" || return 1
     done
+}
+
+# 返回 0 为存在，1 为确定没有，2 为未知。待补挂与现有子树共同保留父类。
+# DEV 行可能仅是已退役的父级记录，只有 APP / DEF 表示子类仍在。
+tc_app_recorded_parent() {
+    local run=$1 dev=$2 cid=$3 path
+    set --
+    for path in "$run/app_qos.state" "$run/app_qos.pending" "$run/app_limits.devs" "$run/app_limits.tree"; do
+        tc_app_state_safe "$path" || return 2
+        [ ! -s "$path" ] || set -- "$@" "$path"
+    done
+    [ "$#" != 0 ] || return 1
+    local status
+    status=$(awk -v d="$dev" -v c="$cid" '
+        FILENAME~/\/app_limits[.]tree$/ {
+            if (($1=="APP" || $1=="DEF") && $2==d && $3=="1:" c) found=1
+            next
+        }
+        $1==d && $2==c {found=1}
+        END {print found+0}' "$@") || return 2
+    [ "$status" = 1 ]
 }
 
 # 目标位于调用方独占的临时目录，禁止覆盖已有文件。原文件在读取过程
@@ -177,6 +199,11 @@ tc_app_prepare_inputs() {
     for file in app_limits.devs app_limits.tree app_qos.state app_qos.pending; do
         tc_app_state_copy "$HNC_DIR/run/$file" "$dir/$file" || return 1
     done
+    if [ ! -e "$dir/app_limits.flat" ] && [ ! -e "$dir/app_limits.json" ]; then
+        [ ! -L "$dir/limits" ] && [ ! -e "$dir/limits" ] &&
+            (umask 077; set -C; : > "$dir/limits")
+        return $?
+    fi
     [ ! -L "$dir/limits" ] && [ ! -e "$dir/limits" ] &&
         (umask 077; set -C; HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/tc_restore_plan.sh" - --app-limits "$dir" > "$dir/limits") || return 1
     [ ! -s "$dir/limits" ] || [ -f "$dir/app_limits.flat" ]

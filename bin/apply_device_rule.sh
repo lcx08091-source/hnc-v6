@@ -233,16 +233,23 @@ is_mac_blacklisted() {
 
 # 整机限速与延迟、SQM 和应用子类共用设备标记与父类。
 has_other_tc_policy() {
-    local cid
+    local cid row status=0
     [ "$LIMIT_SHARED" = 1 ] && return 0
-    if [ -s "$HNC_DIR/data/app_limits.flat" ] &&
-        awk -v mac="$MAC" 'tolower($1)==tolower(mac) && $3+0>0 { found=1; exit } END{exit !found}' "$HNC_DIR/data/app_limits.flat"; then
-        return 0
+    # 黑名单撤销没有进入 limit_lock。无法确定共享归属时保留 offload 标记。
+    if [ "$CMD" = bl_del ]; then
+        [ -f "$HNC_DIR/bin/tc_ownership.sh" ] && [ ! -L "$HNC_DIR/bin/tc_ownership.sh" ] || return 0
+        . "$HNC_DIR/bin/tc_ownership.sh" || return 0
+        tc_app_states_safe "$HNC_DIR" || return 0
+        if [ -n "$MID" ]; then
+            row=$(limit_row) || return 0
+            set -- $row
+            [ "$7" != 1 ] || return 0
+        fi
     fi
     cid="$MID"; [ "$MID" = "1" ] && cid=100
     [ -n "$IFACE" ] || return 1
-    grep -Fxq "$IFACE $cid" "$HNC_DIR/run/app_qos.state" 2>/dev/null ||
-        grep -Fxq "$IFACE $cid" "$HNC_DIR/run/app_limits.devs" 2>/dev/null
+    tc_app_recorded_parent "$HNC_DIR/run" "$IFACE" "$cid" || status=$?
+    [ "$status" != 1 ]
 }
 
 valid_limit_rate() {
@@ -271,15 +278,16 @@ limit_lock() {
     trap 'tc_lock_release || log "limit lock owner changed"' EXIT
     trap 'exit 143' TERM HUP INT
     [ ! -e "$HNC_DIR/data/hnc.paused" ] || emit_err "paused"
+    tc_app_states_safe "$HNC_DIR" || emit_err "unsafe application ownership state"
 }
 log_error() { log "$1"; }
 
 # 实时地址、共享归属及双向目标都来自同一份已校验的快照。不得只信脚本退出码。
 limit_row() {
     local plan
-    plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$IFACE" --repairs) || return 1
+    plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$IFACE" --repairs-app) || return 1
     printf '%s\n' "$plan" | awk -v m="$MAC" -v n="$MID" '
-        NF==10 && $1=="repair" && $2==m && $3==n {print; found++}
+        NF==11 && $1=="repair" && $2==m && $3==n {print; found++}
         END {exit found!=1}'
 }
 
@@ -330,13 +338,12 @@ limit_arm() {
 
 limit_finish() {
     local row
-    limit_current && row=$(limit_row) || return 1
+    limit_current && tc_app_states_safe "$HNC_DIR" && row=$(limit_row) || return 1
     printf '%s\n' "$row" | awk -v dn="$1" -v up="$2" -v enabled="$3" -v target="$4" '
-        NF==10 && $5+0==dn+0 && $6+0==up+0 && $8==enabled && $9==0 && $10+0==target+0 {ok=1}
+        NF==11 && $5+0==dn+0 && $6+0==up+0 && $8==enabled && $9==0 && $10+0==target+0 {ok=1}
         END {exit !ok}' || return 1
-    if printf '%s\n' "$TC_OUT" | grep -Fxq 'LIMIT_PARENT=shared' ||
-        { [ -s "$HNC_DIR/data/app_limits.flat" ] &&
-        awk -v m="$MAC" 'tolower($1)==m && $3+0>0{ok=1} END{exit !ok}' "$HNC_DIR/data/app_limits.flat"; }; then
+    set -- $row
+    if [ "${11}" = 1 ] || printf '%s\n' "$TC_OUT" | grep -Fxq 'LIMIT_PARENT=shared'; then
         # 仅父级已经核实。子树按其独立锁重算，在通知落地前不能清除修复记录。
         if ! limit_marker app_limit.dirty; then
             limit_marker tc_restore_pending || log "cannot set tc_restore_pending"

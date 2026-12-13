@@ -44,6 +44,8 @@ test_start "应用只读快照：非法文档、重复键和错误条目不产�
 app_input_setup
 err=0
 for doc in 'null' '{"version":2}' '{"version":"1"}' '{"items":{}}' '{"items":[null]}' \
+    '{"items":[1,]}' '{"items":[],}' '{}{}' '{"version":1 "items":[]}' '{"items":[],"items":[]}' \
+    '{"items":[{"mac":"aa:bb:cc:dd:ee:05","app_id":"x","down_mbps":0,"down_mbps":2}]}' \
     '{"items":[{"mac":"aa:bb:cc:dd:ee:05","app_id":"test","down_mbps":10001}]}' \
     '{"items":[{"mac":"aa:bb:cc:dd:ee:05","app_id":"user:","down_mbps":1}]}' \
     '{"items":[{"mac":"aa:bb:cc:dd:ee:05","app_id":"x","down_mbps":-1}]}' \
@@ -52,7 +54,8 @@ for doc in 'null' '{"version":2}' '{"version":"1"}' '{"items":{}}' '{"items":[nu
     echo "$doc" > "$aj"
     if sh "$ap" - --app-limits > "$ar/list" 2>/dev/null || [ -s "$ar/list" ]; then err=1; break; fi
 done
-if [ "$err" = 0 ] && echo '{"version":0,"items":[]}' > "$aj" && app_private && [ ! -s "$ad/limits" ]; then test_pass
+if [ "$err" = 0 ] && echo '{"version":0,"items":[]}' > "$aj" && app_private && [ ! -s "$ad/limits" ] &&
+    echo '{"items":null}' > "$aj" && app_private && [ ! -s "$ad/limits" ]; then test_pass
 else test_fail "解析器允许了非法文档或拒绝历史空配置 $doc"; fi
 
 test_start "应用只读快照：空文件可复制，拒绝链接、超界、FIFO，不覆盖已有目标"

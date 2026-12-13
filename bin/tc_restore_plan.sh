@@ -10,6 +10,7 @@
 # 更新前的私有快照若同时含 JSON 和 flat，两者的活动集合必须一致。
 # tc_restore_plan.sh IFACE --repairs 输出每个已分配槽（含无激活策略的空槽）的
 # 最新事实。repair mac mid ipv4|- down up shared enabled pending target。
+# --repairs-app 在原有十列之后附加 app_active，供父类变更后通知子树重算。
 # client mac ipv4|- online mid down enabled delay_or_sqm app_qos present
 # present=1 且 online=0 是明确拒绝，present=0 时仍可查实时 IPv6 邻居。
 # --clients 缺失或过期返回 3，非法表返回 1。不在失败时产生部分计划。
@@ -21,6 +22,8 @@ export LC_ALL=C
 data="$base/data"
 flat="$base/run/devices.flat"
 lookup=${2:-}
+report_apps=0
+if [ "$lookup" = --repairs-app ]; then lookup=--repairs; report_apps=1; fi
 compare_apps=0
 [ "$#" -gt 0 ] && [ "$#" -le 3 ] && [ -n "$1" ] || exit 1
 [ ! -L "$base" ] && [ -d "$base/run" ] && [ ! -L "$base/run" ] || exit 1
@@ -96,7 +99,7 @@ fi
 sh "$base/bin/json_guard.sh" "$tmp/rules" >/dev/null
 sh "$base/bin/json_guard.sh" "$tmp/live" >/dev/null
 awk -v now="$now" -v iface="$1" -v lookup="$lookup" \
-    -v has_json="$app_json" -v has_flat="$app_flat" -v compare_apps="$compare_apps" '
+    -v has_json="$app_json" -v has_flat="$app_flat" -v compare_apps="$compare_apps" -v report_apps="$report_apps" '
 function skip() { while (substr(doc,pos,1) ~ /[ \t\r\n]/) pos++ }
 function ch() { return substr(doc,pos,1) }
 function bad() { exit 1 }
@@ -150,7 +153,7 @@ function blacklist(    m) {
     }
     pos++
 }
-# 与 readAppLimits 保持同一归属键。空白名单不授权，零值不占用父类。
+# 与 readAppLimits 保持同一归属键，零值不占用父类。
 function app_record(src,m,id,rate,    key) {
     gsub(/^[ \t]+|[ \t]+$/, "", m); gsub(/-/,":",m); m=tolower(m)
     if (!macok(m) || length(id)>64 || id!~/^(user:)?[a-zA-Z0-9_.-]+$/ ||
@@ -317,7 +320,8 @@ function device(m,    mid,d,u,rtt,jitter,loss,ip,pending,target,sqm,app) {
         # pending 是尚未上线的用户意图，不能把上一次未提交的内核值当作它的实现。
         enabled=flag(m,"limit_enabled",(d+u>0))
         if (pending) d=u=0
-        print "repair",m,mid,ip,d,u,(rtt+jitter+loss+sqm+app>0),enabled,pending,target
+        if (report_apps) print "repair",m,mid,ip,d,u,(rtt+jitter+loss+sqm+app>0),enabled,pending,target,app+0
+        else print "repair",m,mid,ip,d,u,(rtt+jitter+loss+sqm+app>0),enabled,pending,target
         return
     }
     if (lookup=="--firewall") {
