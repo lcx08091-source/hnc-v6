@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -66,6 +68,11 @@ func loadTun0Claims(dir string) (*tun0Claims, error) {
 	var old tun0Claims
 	if mode.Perm() != 0600 || json.Unmarshal(raw, &old) != nil || old.Version != 1 || old.Rules == nil || old.Chains == nil || len(old.Boot) != 36 {
 		return nil, errors.New("tun0: invalid ownership record; preserving system rules")
+	}
+	// 台账仅由本程序以固定结构原子写入，重复键、未知字段或其他非规范表示一律拒绝。
+	canonical, err := json.Marshal(old)
+	if err != nil || !bytes.Equal(canonical, raw) {
+		return nil, errors.New("tun0: ambiguous ownership record; preserving system rules")
 	}
 	if old.Boot != boot {
 		log.Print("tun0: obsolete ownership record from a previous boot; no system object adopted")
@@ -166,6 +173,19 @@ func parseTun0Routes(lines []string) (tun0Routes, error) {
 		}
 	}
 	return r, nil
+}
+
+func (s *tun0Claims) routesCurrent(lines, targets []string) bool {
+	r, err := parseTun0Routes(lines)
+	if err != nil {
+		return false
+	}
+	for sub, p := range s.Rules {
+		if r.count[p] != 1 || r.main[p] != sub || !slices.Contains(targets, sub) {
+			return false
+		}
+	}
+	return true
 }
 
 func readTun0Routes() (tun0Routes, error) {

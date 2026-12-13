@@ -126,7 +126,7 @@ func TestLimitRestoreCountsOnlyVerifiedDevices(t *testing.T) {
 					return 0, errors.New("foreign")
 				}
 			case "no-downstream":
-				v6CollectProbeInputsFn = func(string) []V6IfaceProbeInput { return nil }
+				v6CollectProbeInputsFn = func(string) []V6IfaceProbeInput { return []V6IfaceProbeInput{} }
 			case "preflight-noop":
 				nativeTCQdiscShowFn = func(string, string) string { return "" }
 			case "police-failure", "post-write-never-fallback":
