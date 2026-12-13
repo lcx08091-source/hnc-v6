@@ -2202,8 +2202,8 @@ document.addEventListener('click', function (e) {
     case 'alert-retry': retrySettingsRead(a, true); break;
     case 'ud-save':
       var udSw = $('[data-set="ud"]'), udOn = udSw ? udSw.getAttribute('aria-checked') === 'true' : !(S.alertCfg && S.alertCfg.unknown_device && S.alertCfg.unknown_device.enabled === false);
-      saveSetting(a, 'alert_config_set', udParams(udOn), '新设备提醒'); break;
-    case 'aq-save': saveSetting(a, 'alert_config_set', { section: 'monthly_quota', enabled: 'true', limit_gb: String(num($('#aq-gb').value, 10)), warn_pct: String(clamp(Math.round(num($('#aq-pct').value, 80)), 1, 99)) }, '月度配额'); break;
+      saveAlertSetting(a, 'ud', udOn); break;
+    case 'aq-save': saveAlertSetting(a, 'aq', true); break;
     case 'ar-save': applyBandwidth(a, true, true); break;
     case 'pu-sim-edit':
       var targetSlot = Math.round(num(a.getAttribute('data-slot'), 0));
@@ -2221,7 +2221,7 @@ document.addEventListener('click', function (e) {
         auto_inherit_score: String(clamp(Math.round(num($('#rmac-score').value, 85)), 65, 100)),
         ephemeral_gc_minutes: String(clamp(Math.round(num($('#rmac-gc').value, 30)), 5, 1440))
       })).then(function () { toast('随机 MAC 无感继承策略已保存'); return Promise.all([loadConfig(), loadDevices().catch(function () {})]); }).then(function () { renderSettings(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
-    case 'aa-save': saveSetting(a, 'alert_config_set', { section: 'anomaly_traffic', enabled: 'true', ratio: String(num($('#aa-ratio').value, 3)), min_mb: String(Math.round(num($('#aa-mb').value, 50))) }, '异常检测'); break;
+    case 'aa-save': saveAlertSetting(a, 'aa', true); break;
     case 'gs-apply': gsApply(a); break;
     case 'sched-save':
       var sT = $('[data-local="sched-time"]').getAttribute('aria-checked') === 'true', sC = $('[data-local="sched-charge"]').getAttribute('aria-checked') === 'true';

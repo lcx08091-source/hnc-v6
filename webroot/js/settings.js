@@ -584,14 +584,14 @@ function renderSettings(anim1) {
   groups.push(['告警', sItem(['red', 'bolt'], '告警总开关', '关掉后所有提醒都不再产生（已有记录保留）', toggle(ac.enabled !== false, 'data-set="amaster" aria-label="告警总开关"')) +
     sFold('ud', ['blue', 'wifi'], '新设备接入提醒', '陌生设备连上热点时提醒；认识的设备可在告警里点「认识它」',
       '<div class="grid2"><label class="field">免打扰开始' + inp('ud-qs', ud.quiet_hour_start != null ? ud.quiet_hour_start : 23, '点', 'type="number" min="0" max="23"') + '</label><label class="field">免打扰结束' + inp('ud-qe', ud.quiet_hour_end != null ? ud.quiet_hour_end : 7, '点', 'type="number" min="0" max="23"') + '</label></div>' +
-      '<label class="field">同一台设备最短提醒间隔' + inp('ud-iv', Math.round(num(ud.min_interval_sec, 1800) / 60), '分钟', 'type="number" min="1" max="1440"') + '</label>' +
+      '<label class="field">同一台设备最短提醒间隔' + inp('ud-iv', num(ud.min_interval_sec, 1800) / 60, '分钟', 'type="number" min="0" step="any"') + '</label>' +
       '<div class="note">免打扰时段内只记录、不弹通知；开始 = 结束 表示不设免打扰。</div><button class="btn pri press" data-act="ud-save">保存</button>',
       toggle(ud.enabled !== false, 'data-set="ud" aria-label="新设备接入提醒"')) +
     sFold('aq', ['orange', 'gauge'], '月度流量配额', '按计费日起算，与设备卡「本月」同一口径；单独设置了配额的设备按自己的配额提醒',
-      '<div class="grid2"><label class="field">配额' + inp('aq-gb', mq.limit_bytes ? trim0((mq.limit_bytes / 1073741824).toFixed(1)) : 10, 'GB/台/月', 'type="number" min="0.1" step="0.1"') + '</label><label class="field">预警' + inp('aq-pct', Math.min(99, mq.warn_at_pct || 80), '%', 'type="number" min="1" max="99"') + '</label></div><button class="btn pri press" data-act="aq-save">保存</button>',
+      '<div class="grid2"><label class="field">配额' + inp('aq-gb', alertQuotaGB(mq.limit_bytes), 'GB/台/月', 'type="number" min="0.01" max="10240" step="any"') + '</label><label class="field">预警' + inp('aq-pct', mq.warn_at_pct || 80, '%', 'type="number" min="1" max="99"') + '</label></div><button class="btn pri press" data-act="aq-save">保存并启用</button>',
       toggle(mq.enabled, 'data-set="aq" aria-label="月度流量配额"')) +
     sFold('aa', ['red', 'heart'], '异常流量检测', '当前小时超过 7 日同时段均值 × 阈值时提醒',
-      '<div class="grid2"><label class="field">倍数阈值' + inp('aa-ratio', an.ratio_threshold || 3, '倍', 'type="number" min="1.1" step="0.1"') + '</label><label class="field">最低量' + inp('aa-mb', an.min_bytes ? Math.round(an.min_bytes / 1048576) : 50, 'MB') + '</label></div><button class="btn pri press" data-act="aa-save">保存</button>',
+      '<div class="grid2"><label class="field">倍数阈值' + inp('aa-ratio', an.ratio_threshold || 3, '倍', 'type="number" min="0" max="1000" step="any"') + '</label><label class="field">最低量' + inp('aa-mb', num(an.min_bytes, 52 * 1048576) / 1048576, 'MB') + '</label></div><button class="btn pri press" data-act="aa-save">保存并启用</button>',
       toggle(an.enabled, 'data-set="aa" aria-label="异常流量检测"'))]);
   groups.push(['全局带宽整形', autorateFoldHtml(c) + sFold('gs', ['purple', 'layers'], '固定总带宽整形（静态上限）', '点「应用」更新静态上限并停用 5G 自适应',
     '<div class="grid2"><label class="field">下行上限' + inp('gs-down', rateToMbps(c.global_shaper_down), 'Mbps', 'type="number" min="0" max="10485.76" step="0.001"') + '</label><label class="field">上行上限' + inp('gs-up', rateToMbps(c.global_shaper_up), 'Mbps', 'type="number" min="0" max="10485.76" step="0.001"') + '</label></div>' +
@@ -1337,10 +1337,60 @@ function fxDemo(k) {
   else if (k === 'list') { var w = $('#p-settings .wrap'); stagger(w, 14); }
   else if (k === 'num') { var el = $('#fx-num'); if (el) tween(el, Math.round(Math.random() * 90000) / 100, 2); }
 }
-function udParams(on) {
-  var qs = Math.round(num($('#ud-qs') && $('#ud-qs').value, 23)), qe = Math.round(num($('#ud-qe') && $('#ud-qe').value, 7)), iv = Math.round(num($('#ud-iv') && $('#ud-iv').value, 30));
-  qs = Math.min(23, Math.max(0, qs)); qe = Math.min(23, Math.max(0, qe)); iv = Math.min(1440, Math.max(1, iv));
-  return { section: 'unknown_device', enabled: String(on), quiet_start: String(qs), quiet_end: String(qe), min_interval_sec: String(iv * 60) };
+// 后端以 int64(GB * 2^30) 落盘。选取能还原同一字节数的最短小数，保留旧配置的精度。
+function alertQuotaGB(bytes) {
+  if (!bytes) return '10';
+  var unit = 1073741824, exact = bytes / unit;
+  for (var scale = 1; scale <= 1e9; scale *= 10) {
+    var candidate = Math.ceil(exact * scale) / scale;
+    if (Math.floor(candidate * unit) === bytes) return String(candidate);
+  }
+  return String(exact);
+}
+function alertParams(kind, on, toggleOnly) {
+  var p = { section: { aq: 'monthly_quota', aa: 'anomaly_traffic', ud: 'unknown_device' }[kind], enabled: String(on) };
+  var current = S.alertCfg && S.alertCfg[p.section];
+  if (S.alertCfgError || !current) throw Error('请先重新读取告警设置');
+  // 开关不提交阈值或未保存的草稿。仅初次启用且未设置配额时须一起提供限额。
+  if (toggleOnly && !(on && kind === 'aq' && !current.limit_bytes)) return p;
+  var number = function (id) {
+    var el = $('#' + id);
+    return el && el.value.trim() ? fieldNumber(el) : NaN;
+  };
+  var integer = function (n, min, max) { return n >= min && n <= max && Math.floor(n) === n; };
+  if (kind === 'aq') {
+    var limit = number('aq-gb'), warn = number('aq-pct');
+    if (!(limit >= 0.01 && limit <= 10240)) throw Error('月度配额应为 0.01 到 10240 GB');
+    if (!integer(warn, 1, 99)) throw Error('预警百分比应为 1 到 99 的整数');
+    p.limit_gb = String(limit); p.warn_pct = String(warn);
+  } else if (kind === 'aa') {
+    var ratio = number('aa-ratio'), mb = number('aa-mb');
+    if (!(ratio > 0 && ratio <= 1000)) throw Error('异常流量倍数应大于 0，且不超过 1000');
+    if (!integer(mb, 0, 8796093022207)) throw Error('最低流量应为非负整数 MB，且不超过 8796093022207');
+    p.ratio = String(ratio); p.min_mb = String(mb);
+  } else {
+    var start = number('ud-qs'), end = number('ud-qe'), sec = number('ud-iv') * 60;
+    if (!integer(start, 0, 23) || !integer(end, 0, 23)) throw Error('免打扰时间应为 0 到 23 的整点');
+    if (!integer(Math.round(sec), 1, 9007199254740991) || Math.abs(sec - Math.round(sec)) > 1e-7) throw Error('提醒间隔应为整秒，且至少 1 秒');
+    p.quiet_start = String(start); p.quiet_end = String(end); p.min_interval_sec = String(Math.round(sec));
+  }
+  return p;
+}
+function alertValuesConfirmed(c, p) {
+  var v = c[p.section];
+  if (p.limit_gb != null) return v.limit_bytes === Math.floor(Number(p.limit_gb) * 1073741824) && v.warn_at_pct === Number(p.warn_pct);
+  if (p.ratio != null) return v.ratio_threshold === Number(p.ratio) && v.min_bytes === Number(p.min_mb) * 1048576;
+  if (p.quiet_start != null) return v.quiet_hour_start === Number(p.quiet_start) && v.quiet_hour_end === Number(p.quiet_end) && v.min_interval_sec === Number(p.min_interval_sec);
+  return true;
+}
+function saveAlertSetting(el, kind, on) {
+  var p, toggleOnly = el.hasAttribute('aria-checked');
+  try { p = alertParams(kind, on, toggleOnly); } catch (e) {
+    if (toggleOnly) el.setAttribute('aria-checked', String(!on));
+    toast(errText(e), 'err');
+    return;
+  }
+  return saveSetting(el, 'alert_config_set', p, { aq: '月度配额', aa: '异常检测', ud: '新设备提醒' }[kind]);
 }
 function retrySettingsRead(el, alerts) {
   var read = alerts ? loadAlertConfig : loadConfig;
@@ -1354,7 +1404,7 @@ function retrySettingsRead(el, alerts) {
 function saveSetting(el, action, params, label) {
   var alerts = action === 'alert_config_set', load = alerts ? loadAlertConfig : loadConfig;
   var wanted = (action === 'hotspot_save' ? params.autostart : params.enabled) === 'true';
-  var error, result, observed, readError;
+  var error, result, observed, readError, sameValues = true;
   var read = function () { return Promise.resolve(api._q).then(function () { return load(); }); };
   var task = api.action(action, params).then(function (r) { result = r; }, function (e) { error = e; }).then(read)
     .then(function (c) {
@@ -1362,8 +1412,10 @@ function saveSetting(el, action, params, label) {
       return c === null ? read() : c;
     }).then(function (c) {
       if (!c) { readError = '有其他设置正在变更'; return; }
-      if (alerts) observed = params.section === 'master' ? c.enabled : c[params.section] && c[params.section].enabled;
-      else if (action === 'client_isolation_set') observed = c.rmac_policy ? c.rmac_policy.client_isolation : c.client_isolation_enabled;
+      if (alerts) {
+        observed = params.section === 'master' ? c.enabled : c[params.section].enabled;
+        sameValues = alertValuesConfirmed(c, params);
+      } else if (action === 'client_isolation_set') observed = c.rmac_policy ? c.rmac_policy.client_isolation : c.client_isolation_enabled;
       else observed = c[{
         hotspot_save: 'hotspot_autostart', remote_enabled_set: 'remote_enabled',
         discover_cert_probe_set: 'discover_cert_probe', quic_block_set: 'quic_block'
@@ -1379,7 +1431,7 @@ function saveSetting(el, action, params, label) {
       toast(label + (error ? '提交未确认' : '配置已保存') + ' · 当前状态未确认，请重新读取', 'warn');
     } else if (error) {
       toast(label + '提交异常，已重新读取配置 · ' + errText(error), 'err');
-    } else if (observed !== wanted) {
+    } else if (observed !== wanted || !sameValues) {
       toast(label + '回读与请求不一致，请核对当前设置', 'warn');
     } else {
       var pending = result.status === 'pending_sync' || result.status === 'partial' || /pending/.test(result.detail || '');
@@ -1398,9 +1450,9 @@ function setToggleCfg(kind, el) {
     case 'hs-auto': saveSetting(el, 'hotspot_save', { autostart: String(on) }, '热点自启');
       var w = el.closest('[data-foldkey]'); if (on && w && !w.classList.contains('open')) foldToggle(w, 'hs'); return;
     case 'amaster': return saveSetting(el, 'alert_config_set', { section: 'master', enabled: String(on) }, '告警');
-    case 'ud': return saveSetting(el, 'alert_config_set', udParams(on), '新设备提醒');
-    case 'aq': return saveSetting(el, 'alert_config_set', { section: 'monthly_quota', enabled: String(on), limit_gb: String(num($('#aq-gb') && $('#aq-gb').value, 10)), warn_pct: String(Math.round(num($('#aq-pct') && $('#aq-pct').value, 80))) }, '月度配额');
-    case 'aa': return saveSetting(el, 'alert_config_set', { section: 'anomaly_traffic', enabled: String(on), ratio: String(num($('#aa-ratio') && $('#aa-ratio').value, 3)), min_mb: String(Math.round(num($('#aa-mb') && $('#aa-mb').value, 50))) }, '异常检测');
+    case 'ud': return saveAlertSetting(el, kind, on);
+    case 'aq': return saveAlertSetting(el, kind, on);
+    case 'aa': return saveAlertSetting(el, kind, on);
     case 'autorate': applyBandwidth(el, true, on); return;
     case 'client-iso': return saveSetting(el, 'client_isolation_set', { enabled: String(on) }, '客户端隔离');
     case 'gs':

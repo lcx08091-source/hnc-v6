@@ -564,7 +564,17 @@ async function checkSettings(page, preview) {
       posts.push(body);
       const on = body.params.enabled === 'true';
       if (body.action === 'remote_enabled_set') config.remote_enabled = on;
-      else if (body.action === 'alert_config_set' && body.params.section === 'master') alerts.enabled = on;
+      else if (body.action === 'alert_config_set') {
+        const p = body.params;
+        if (p.section === 'master') alerts.enabled = on;
+        else {
+          const part = alerts[p.section];
+          part.enabled = on;
+          if (p.limit_gb != null) Object.assign(part,{limit_bytes:Math.floor(Number(p.limit_gb)*1073741824),warn_at_pct:Number(p.warn_pct)});
+          if (p.ratio != null) Object.assign(part,{ratio_threshold:Number(p.ratio),min_bytes:Number(p.min_mb)*1048576});
+          if (p.quiet_start != null) Object.assign(part,{quiet_hour_start:Number(p.quiet_start),quiet_hour_end:Number(p.quiet_end),min_interval_sec:Number(p.min_interval_sec)});
+        }
+      }
       else if (body.action === 'dns_takeover_set') {
         if (body.params.log_queries != null) {
           dns.log_queries = body.params.log_queries === 'true';
@@ -595,6 +605,7 @@ async function checkSettings(page, preview) {
     if (!window.__HNC_MOCK_PREVIEW__) throw Error('需要隔离的预览页面');
     clearTimeout(pollT); stopSlowPolls(); await api._q;
     const local = req, show = toast;
+    window.previewReq = local;
     window.fetch = window.testFetch;
     window.notices = [];
     window.toast = function (msg, tone) { notices.push([msg, tone]); return show(...arguments); };
@@ -710,6 +721,62 @@ async function checkSettings(page, preview) {
   assert.equal(posts.length,6);
   assert.deepEqual(errors,[]);
   console.log('PASS DNS 撤销未核验、待热点、读取失败、恢复与查询日志实际保存状态');
+
+  // 服务端按二进制 GB 转整数字节，例值来自持久化文件。显示和再次保存都必须保持精度。
+  const refreshAlerts = () => page.evaluate(async () => { await loadAlertConfig(); renderSettings(false); });
+  alerts.anomaly_traffic = {enabled:false,ratio_threshold:1.1,min_bytes:0};
+  alerts.unknown_device = {enabled:true,quiet_hour_start:23,quiet_hour_end:7,min_interval_sec:75};
+  for (const [gb, bytes] of [['0.01',10737418], ['0.09',96636764], ['1.25',1342177280]]) {
+    alerts.monthly_quota = {enabled:false,limit_bytes:bytes,warn_at_pct:90};
+    await refreshAlerts();
+    const card = await open('aq');
+    assert.equal(await card.locator('#aq-gb').inputValue(),gb);
+    await card.locator('[data-act="aq-save"]').tap();
+    await page.waitForFunction(() => S.alertCfg.monthly_quota.enabled && !document.querySelector('[data-act="aq-save"].busy'));
+    assert.deepEqual(posts.at(-1).params,{section:'monthly_quota',enabled:'true',limit_gb:gb,warn_pct:'90'});
+    assert.equal(alerts.monthly_quota.limit_bytes,bytes);
+  }
+  const an = await open('aa');
+  assert.equal(await an.locator('#aa-mb').inputValue(),'0');
+  await an.locator('[data-act="aa-save"]').tap();
+  await page.waitForFunction(() => S.alertCfg.anomaly_traffic.enabled);
+  assert.deepEqual(posts.at(-1).params,{section:'anomaly_traffic',enabled:'true',ratio:'1.1',min_mb:'0'});
+  const ud = await open('ud');
+  assert.equal(await ud.locator('#ud-iv').inputValue(),'1.25');
+  await ud.locator('[data-set="ud"]').tap();
+  await page.waitForFunction(() => !S.alertCfg.unknown_device.enabled);
+  assert.deepEqual(posts.at(-1).params,{section:'unknown_device',enabled:'false'});
+  assert.equal(alerts.unknown_device.min_interval_sec,75);
+  alerts.monthly_quota = {enabled:true,limit_bytes:5368709,warn_at_pct:90};
+  await refreshAlerts();
+  const aq = await open('aq');
+  await aq.locator('[data-set="aq"]').tap();
+  await page.waitForFunction(() => !S.alertCfg.monthly_quota.enabled);
+  assert.deepEqual(posts.at(-1).params,{section:'monthly_quota',enabled:'false'});
+  assert.equal(alerts.monthly_quota.limit_bytes,5368709);
+  assert.deepEqual(errors,[]);
+  console.log('PASS 月额度 0.01、0.09、1.25 GB 逐字节保真，异常 0 MB、75 秒、旧额度开关保留阈值');
+
+  const demo = await page.evaluate(async () => {
+    if (!window.__HNC_MOCK_PREVIEW__) throw Error('仅允许开发预览');
+    const post = (action,params) => previewReq('POST','/api/action',{action,params});
+    await post('alert_config_set',{section:'monthly_quota',enabled:'true',limit_gb:'0.09',warn_pct:'92'});
+    await post('alert_config_set',{section:'monthly_quota',enabled:'false'});
+    await post('alert_config_set',{section:'anomaly_traffic',enabled:'true',min_mb:'0',ratio:'3'});
+    const settings = await previewReq('GET','/api/alert_config');
+    await post('hotspot_stop',{});
+    const waiting = await post('dns_takeover_set',{enabled:'true'});
+    const held = await previewReq('GET','/api/dns');
+    await post('hotspot_start',{});
+    const running = await previewReq('GET','/api/dns');
+    await post('dns_takeover_set',{enabled:'false'});
+    const off = await previewReq('GET','/api/dns');
+    return [settings.monthly_quota,settings.anomaly_traffic.min_bytes,waiting.status,held.state,
+      running.rules_verified,running.active,off.state,off.rules_verified,off.cleanup_pending];
+  });
+  assert.deepEqual(demo,[{enabled:false,limit_bytes:96636764,warn_at_pct:92},0,'pending_sync','waiting_hotspot',true,true,'off',true,false]);
+  assert.deepEqual(errors,[]);
+  console.log('PASS 仅开发预览的告警阈值、DNS 待热点、接管和撤销契约');
 }
 
 async function main() {
