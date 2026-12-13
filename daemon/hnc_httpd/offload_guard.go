@@ -337,3 +337,23 @@ func verifyCurrentOffload(hncDir, iface string) bool {
 	after := readOffloadGuard(hncDir)
 	return after["last_check"] == g["last_check"] && after["ifindex"] == g["ifindex"] && offloadControlCandidate(after, iface)
 }
+
+// Consumers that display intervention require a bound, current sample.
+// Keep this separate from raw, potentially historical config diagnostics.
+func currentOffloadGuard(dir string, now time.Time) map[string]any {
+	iface, down := offloadBinding(dir)
+	if iface == "" || down {
+		return nil
+	}
+	g := readOffloadGuard(dir)
+	if g["generation_current"] != true || !offloadFreshAt(g, iface, false, offloadSampleTTL, now) {
+		return nil
+	}
+	return g
+}
+
+// This describes the guard refresh cadence, not measured forwarding.
+func offloadIntervening(g map[string]any) bool {
+	return (g["mode"] == "on" || g["mode"] == "auto") && g["fallback_active"] == true &&
+		(g["slowpath"] == "ok" || g["hwnat"] == "disabled")
+}

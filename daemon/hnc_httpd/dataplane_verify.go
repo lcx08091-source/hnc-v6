@@ -902,7 +902,7 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 
 	// 1. 读取配置与在线设备元数据
 	var readHealth dpReadHealth
-	specs, quicBlockCfg := dpLoadSpecsWithHealth(env, &readHealth)
+	specs, _ := dpLoadSpecsWithHealth(env, &readHealth)
 	if hotspotActive && env.Ifindex != nil {
 		readHealth.downIndex = env.Ifindex(iface)
 		readHealth.upIndex = env.Ifindex(uplinkIface)
@@ -973,7 +973,8 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 	markLayout, low16Protected := checkNetdLow16Protection(iptMangleV4, iptMangleV6, tcEgressFilters)
 	offGuard, offloadRawState := dpGuardForWindow(env, iface, hotspotActive)
 	bpfMaps := dpInspectBPFMaps(env, iface, hotspotActive, tcIngressFilters, offGuard)
-	ipv6QUICControlled := dpCheckIPv6QUICControlled(quicBlockCfg, iptFilterV6)
+	ipv6QUICControlled := hotspotActive && readHealth.downIndex > 0 && env.Ifindex != nil &&
+		env.Ifindex(iface) == readHealth.downIndex && dpCheckIPv6QUICControlled(readHealth.iptFilterV6OK, iptFilterV6, iface)
 
 	downEvidence := dpParseRootEvidence(tcEgressFilters, false)
 	upEvidence := dpParseRootEvidence(tcIFBFilters, true)
@@ -2363,49 +2364,66 @@ func dpParseOffloadGuard(env *dpVerifyEnv, m map[string]any) (DataplaneOffloadGu
 	}, rawState
 }
 
-func isIptChainIdentByte(c byte) bool {
-	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
-}
-
-func hasExactIptChainToken(s, chain string) bool {
-	if s == "" || chain == "" {
+// Match the global chain as installed by quic_block_sync.sh, not a
+// configured switch or another chain mentioning port 443. This confirms
+// the hook and rule, not traffic or hardware forwarding behaviour.
+func dpCheckIPv6QUICControlled(readable bool, table, iface string) bool {
+	if !readable || !isValidHotspotIfaceName(iface) {
 		return false
 	}
-	for off := 0; off < len(s); {
-		idx := strings.Index(s[off:], chain)
-		if idx < 0 {
-			return false
-		}
-		pos := off + idx
-		end := pos + len(chain)
-		leftOK := pos == 0 || !isIptChainIdentByte(s[pos-1])
-		rightOK := end == len(s) || !isIptChainIdentByte(s[end])
-		if leftOK && rightOK {
-			return true
-		}
-		off = pos + 1
-	}
-	return false
-}
-
-func dpCheckIPv6QUICControlled(quicBlockCfg bool, iptFilterV6 string) bool {
-	if iptFilterV6 == "" {
-		return quicBlockCfg
-	}
-	hasGlobalChain := false
-	hasPort443OutsideAppLim := false
-	for _, line := range strings.Split(iptFilterV6, "\n") {
-		if strings.Contains(line, "HNC_QUIC_APPLIM") {
+	defined, linked, rule := false, false, false
+	for _, ln := range strings.Split(table, "\n") {
+		fields := strings.Fields(ln)
+		if len(fields) < 2 {
 			continue
 		}
-		if hasExactIptChainToken(line, "HNC_QUIC") {
-			hasGlobalChain = true
+		if fields[0] == "-N" && fields[1] == "HNC_QUIC" && len(fields) == 2 {
+			defined = true
+			continue
 		}
-		if strings.Contains(line, "443") {
-			hasPort443OutsideAppLim = true
+		if fields[0] != "-A" {
+			continue
+		}
+		switch fields[1] {
+		case "FORWARD":
+			if linked {
+				continue
+			}
+			f := fields[2:]
+			if len(f) == 4 && f[0] == "-i" && f[1] == iface {
+				f = f[2:]
+			}
+			if len(f) == 2 && f[0] == "-j" {
+				switch f[1] {
+				case "HNC_QUIC":
+					linked = true
+				case "ACCEPT", "RETURN", "DROP", "REJECT":
+					return false
+				}
+			}
+		case "HNC_QUIC":
+			if rule {
+				continue
+			}
+			if len(fields) < 10 || fields[2] != "-i" || fields[3] != iface || fields[4] != "-p" || fields[5] != "udp" {
+				return false
+			}
+			f := fields[6:]
+			if f[0] == "-m" && f[1] == "udp" {
+				f = f[2:]
+			}
+			if len(f) < 4 || f[0] != "--dport" || f[1] != "443" || f[2] != "-j" {
+				return false
+			}
+			switch strings.Join(f[3:], " ") {
+			case "DROP", "REJECT", "REJECT --reject-with icmp6-port-unreachable":
+				rule = true
+			default:
+				return false
+			}
 		}
 	}
-	return hasGlobalChain && hasPort443OutsideAppLim
+	return defined && linked && rule
 }
 
 // ── 辅助映射与格式化纯函数 ────────────────────────────────────────────

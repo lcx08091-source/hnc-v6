@@ -699,15 +699,21 @@ func TestRC7W06DeadlockOffloadAndSubtreeFixes(t *testing.T) {
 	if !strings.Contains(rOff.Body.String(), `"offload_hint":false`) {
 		t.Fatalf("expected offload_hint:false when hotspot off, got %s", rOff.Body.String())
 	}
-	// (b) 热点开启 + fallback_active:true -> offload_hint 必须为 false
-	_ = os.WriteFile(filepath.Join(probeDir, "run", "hnc_state"), []byte("ACTIVE:wlan2\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(probeDir, "run", "offload_guard.json"), []byte(`{"mode":"auto","offload_state":"CAPABLE","fallback_active":true,"slowpath":"ok"}`), 0o644)
+	// (b) 当前可读样本未检测到活动流量，静态目录提示不能冒充正在分流。
+	guard := testGuardSnapshot(t, probeDir, time.Now())
+	guard["offload_state"] = "CAPABLE"
+	guard["sample_reason"] = "ok"
+	writeFileT(t, offloadGuardPath(probeDir), clsactReportText(guard))
 	rGuarded := doV6JSONReq(t, mux, http.MethodGet, "/api/dpi_probe", "")
 	if !strings.Contains(rGuarded.Body.String(), `"offload_hint":false`) {
-		t.Fatalf("expected offload_hint:false when fallback_active=true, got %s", rGuarded.Body.String())
+		t.Fatalf("expected offload_hint:false for a current quiet sample, got %s", rGuarded.Body.String())
 	}
 	// (c) 热点开启 + ACTIVE 且未压制 -> offload_hint 为 true
-	_ = os.WriteFile(filepath.Join(probeDir, "run", "offload_guard.json"), []byte(`{"mode":"off","offload_state":"ACTIVE","fallback_active":false,"slowpath":"n/a"}`), 0o644)
+	guard["offload_state"] = "ACTIVE"
+	guard["sample_reason"] = "tether_bpf_active"
+	guard["fallback_active"] = false
+	guard["slowpath"] = "n/a"
+	writeFileT(t, offloadGuardPath(probeDir), clsactReportText(guard))
 	rActive := doV6JSONReq(t, mux, http.MethodGet, "/api/dpi_probe", "")
 	if !strings.Contains(rActive.Body.String(), `"offload_hint":true`) {
 		t.Fatalf("expected offload_hint:true when ACTIVE and unguarded, got %s", rActive.Body.String())
