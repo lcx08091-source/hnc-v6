@@ -19,6 +19,17 @@
     <symbol id="cl-dataplane" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3L4.5 6.2v5.4c0 5.05 3.2 9.55 7.5 10.9 4.3-1.35 7.5-5.85 7.5-10.9V6.2L12 3z" fill="currentColor" fill-opacity=".16"/><path d="M12 3L4.5 6.2v5.4c0 5.05 3.2 9.55 7.5 10.9 4.3-1.35 7.5-5.85 7.5-10.9V6.2L12 3z"/><path d="M7.5 12.2h2.4l1.6-3.2 2.2 6 1.6-2.8h1.9"/></symbol>
   </defs>
 </svg>
+<div class="cl-section" id="release-v6-2-0-rc-1" data-version="v6.2.0-rc.1" data-version-code="6019301">
+  <div class="cl-title">v6.2.0-rc.1 候选版 · 热点控制、统计与故障恢复</div>
+  <ul>
+    <li>分别核对上下行限速、延迟、抖动、丢包和低延迟队列。仅一个方向生效、等待同步或恢复失败时单独提示。</li>
+    <li>热点重开、设备换址或撤销应用策略时，重新核对接口和队列归属。减少空闲巡检，实际耗电仍待真机测量。</li>
+    <li>区分零流量、暂无采样、记录不完整和不可用。修复月用量显示、跨期误计费和统计归档误删配置备份。</li>
+    <li>保护未保存的编辑。修复重连、退出、升级回退和异常恢复。安装前请备份配置与旧包，关闭热点，安装后重启并验证。</li>
+    <li>本地候选，尚待 Android Root 真机验收。稳定和 Dev 订阅保持不变。</li>
+  </ul>
+</div>
+
 <div class="cl-section" id="release-v6-1-1" data-version="v6.1.1" data-version-code="6010001">
   <div class="cl-title">v6.1.1 正式版 · 暂停与恢复、手动检查更新和后台负载修复</div>
   <ul>

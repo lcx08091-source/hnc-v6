@@ -1,13 +1,13 @@
 # HNC 内部架构手册
 
-> 面向维护者与协作者的 HNC `v6.1` 全栈真实架构契约、进程边界与内核数据面手册
+> HNC 6.2 系列的模块边界、状态流转和数据面约束。实测范围见 [开发记录](docs/WORK-v6.2.0.md) 与 [兼容性矩阵](COMPATIBILITY.md)。
 
 **版本**: {{VERSION}} <!-- ./bin/inject_version_to_docs.sh 打包阶段自动注入, 仓库内切勿手改实值 -->
 **最后更新**: {{DATE}}
 
 ## 一、全栈架构总览（6 大核心原生组件 + 辅助工具）
 
-HNC `v6.1`（Vector 架构）采用 **Go 1.27 控制与分析面 + C11 / eBPF 原生数据与守护面** 的高内聚混合架构。全栈彻底清退了早期 `v5.30` 之前的重复守护脚本与多写者状态竞争，同一职责在全仓严格保留唯一生产实现，所有原生组件均同时支持 `arm64-v8a`（Android 15/16 `16KB` 页大小对齐 `-Wl,-z,max-page-size=16384`）与 32 位 `armeabi-v7a` 双架构编译。
+HNC 使用 Go 1.27 实现控制与分析，C 和 eBPF 负责部分内核交互及进程管理。源码面向 `arm64-v8a` 和 `armeabi-v7a`。能力由当前内核、ROM、管理器、接口和实际回读决定，设备型号只用于安排复测。
 
 ### 1.1 系统组件与数据流拓扑图
 
@@ -58,7 +58,7 @@ HNC `v6.1`（Vector 架构）采用 **Go 1.27 控制与分析面 + C11 / eBPF �
 +-----------------------------------------------------------------------------------+
 | Linux 5.10 ~ 6.6+ 内核双域数据面 (热点口 wlan2/ap0/ap_br_*/swlan0 + ifb0 + 本机)  |
 | - skb->mark 正交高位位段 (低 16 位 0x0000ffff 完整保留给 Android netd)            |
-| - Tier-A clsact eBPF + HTB | Tier-B Native Netlink HTB | Tier-C 原子批处理兜底    |
+| - Tier-A 预留 EDT 调度     | Tier-B 原生 Netlink     | Tier-C 脚本或批处理回退     |
 | - 热点转发子链 (FORWARD/mangle: HNC_SCALPEL / HNC_CONNBLK / HNC_V6_EXPRESS / LEASH)|
 | - 本机守护子链 (OUTPUT: HNC_SELF_UID / HNC_SELF_DNS / HNC_SCALPEL_HOST + SOCK_DESTROY)|
 +-----------------------------------------------------------------------------------+
@@ -91,7 +91,7 @@ HNC `v6.1`（Vector 架构）采用 **Go 1.27 控制与分析面 + C11 / eBPF �
    - 通过 Linux `pidfd` 与 `run/*.pid` 心跳时间戳巡检各守护进程存活状态；监听热点启停与上下行接口切换，驱动数据面规则重放与自愈。
    - 内嵌 `m4_owner.go`（调用 `src/dpid/devscan` 与 `src/dpid/devname`）订阅 `RTNLGRP_NEIGH` 内核邻居事件（配 `500ms` 读取超时、`512KiB` 缓冲、`ENOBUFS` `1 Hz` 限流全量重同步与 `1s..30s` 指数退避重连），作为全系统唯一合法写盘者原子更新 `/data/local/hnc/data/devices.json`。
 4. **`hnc_launcher` + `fork_probe`（C 原生启动器）**：
-   - ColorOS 16 / SukiSU 等内核钩子会拦截 Go runtime 的 `clone(CLONE_VM | CLONE_VFORK)` 并返回 `EPERM`。`./service.sh` 启动期调用 `fork_probe` 实测 C `fork()+execv()` 可用性，默认选定 `hnc_launcher` 守护 `hnc_dpid`（写入 `run/dpid_launcher.choice`）；仅当极端环境 C 启动器异常时，由 `hnc_watchdog` 切换至 `direct` 模式直接接管。
+   - 现有基准环境观察到 Go 的进程创建调用可能返回 `EPERM`。`./service.sh` 用 `hnc_launcher` 守护 `hnc_dpid`。C 启动器在 `run/dpid_guard.pid` 持有单实例锁，并登记 `run/dpid.child.pid`。只有取得 `run/dpid.lock` 的 dpid 实例发布 `run/dpid.pid`。停止时核验进程身份，等待子进程退出并回收。单独看到 PID 文件不足以证明服务存活。
 5. **`hotspotd` + `hnc_ipc` + `mdns_resolve`（硬件卸载控制与辅助解析）**：
    - 监听热点链路状态变化，维护 `0600` 权限的 `run/hotspotd.sock` 本地控制套接字（供 `./bin/device_detect.sh` 或 `hnc_ipc` 查询状态、触发刷新与卸载切换），并在受控设备生效瞬间协同压制高通 BPF `tether_limit_map` 与 `tether_downstream4/6_map` 硬件快路径。
    - `mdns_resolve` 提供轻量级局域网多播主机名辅助解析。
@@ -120,12 +120,12 @@ HNC `v6.1`（Vector 架构）采用 **Go 1.27 控制与分析面 + C11 / eBPF �
 
 ### 2.3 `run/shm_vector.bin` 16KB 双槽无锁共享内存契约（`SchemaVersion = 3`）
 
-`src/dpid/shm` 与 `daemon/hnc_httpd` 通过 `/data/local/hnc/run/shm_vector.bin` 实现微秒级跨进程状态同步：
+`src/dpid/shm` 与 `daemon/hnc_httpd` 通过 `/data/local/hnc/run/shm_vector.bin` 交换快照。写端检查路径与映射身份，读端核对帧格式、序列与新鲜度。失效后重新打开，缺少有效来源时报告不可用。
 
 1. **固定 16384B 页对齐双槽布局**：总大小严格锁定 `16384` 字节（匹配 Android 15/16 `16KB` 内存页），划分为 `[0..64)` 顶层控制头、`[64..8224)` Latch Slot 0 与 `[8224..16384)` Latch Slot 1，采用 `seqcount_latch` 奇偶序列号双缓冲机制。
 2. **头部强校验与双域流正交拆分（`SchemaVersion = 3`）**：顶层控制头包含固定魔数 `Magic=HNCVSHM1`、结构版本号 `SchemaVersion=3`、精确载荷尺寸 `PayloadSize`、`CLOCK_BOOTTIME` 跨休眠单调时钟戳以及序列号前后屏障（含 RMW 读屏障校验），彻底拦截半写帧与脏读。每个双槽 `64B` 槽头末尾偏移 `slot[60:64]` 新增 `uint32` `HostFlows` 字段，将热点下游终端转发流（`hotspot_flows`）与宿主手机本机流（`host_flows`）在物理采集与共享内存层彻底正交拆分，消除手机自身后台连接混入热点活跃连接数导致的虚高。
-3. **32 位 ARMv7 8 字节对齐铁律**：共享内存帧及全仓 Go 结构体中所有 64 位字段（`uint64`、`int64`、`atomic.Uint64`、`atomic.Int64`）一律严格排布在 **8 字节整数倍偏移处**（结构体级 64 位原子字段统一置于 `offset 0`），防止 32 位 `armeabi-v7a` 平台触发 `SIGBUS` 或 `unaligned 64-bit atomic operation` 崩溃。
-4. **热升级无感 JSON 回退**：模块热升级切换期若新旧进程间的 `Magic`、`SchemaVersion` 或 `PayloadSize` 不一致，或文件尚未生成、超出新鲜度窗口，读端立即无感回退至 `run/dpi_state.json`，绝不强解错位字节导致乱码或假离线。
+3. **32 位 ARMv7** 共享帧内的 64 位字段按 8 字节对齐。发布与读取使用原子操作和固定偏移，跨编译的测试包检查类型和布局。实际原子访问与 16 KiB 页兼容性仍须在对应设备上验证。
+4. **兼容读取** 新旧进程间头部、载荷尺寸或时间窗不一致时，不解释旧帧。支持 JSON 回退的接口核对 `run/dpi_state.json` 的可用性与时间戳。不能用过期速率充当实时数据。
 
 ### 2.4 HTTP 后台恢复与静态资源
 
@@ -148,32 +148,32 @@ HNC `v6.1`（Vector 架构）采用 **Go 1.27 控制与分析面 + C11 / eBPF �
 
 ### 3.1 正交高位 `skb->mark` 位段契约
 
-Android 系统 `netd` 依赖 `skb->mark` 的低 16 位执行策略路由（`ip rule`）与网络权限校验。HNC 全栈（Go、C、eBPF、Shell）严格锁定在高 16 位 `[31:16]`（`CONNMARK` 掩码 `0xffff0000`）进行正交位域编解码：
+标记分配以 `./bin/hnc_constants.sh` 和对应 Go、C 常量为准。旧文档将设备与应用字段写反，并把最高位单列为豁免位，按旧表写入会覆盖应用槽位。
 
-| 位段掩码 | 位域区间 | 语义职责与正交约束 |
-|---|---|---|
-| `0x0000ffff` | `[15:0]` | **Android `netd` 专属保留区**（`netId` 与系统权限位），HNC 读写一律带高位掩码保护，100% 绝不触碰 |
-| `0x00ff0000` | `[23:16]` | 应用类 / 正交分类标识段（与客户端正交高位基准编码协同，配合掩码精确匹配，不污染低 16 位） |
-| `0x7f000000` | `[30:24]` | 设备与精细流控槽位段（承载受控槽位、三档动态 QoS 档位与单应用限速子类分流索引） |
-| `0x80000000` | `[31]` | **免限盾最高位豁免标志**（置位流量直入免限快车道，跳过常规限速整形） |
+| 掩码 | 位段 | 用途 |
+| --- | --- | --- |
+| `0x0000ffff` | [15:0] | Android `netd` 的路由与权限。HNC 写标记时保留。 |
+| `0x00ff0000` | [23:16] | 设备标志 `0x00800000` 和槽位 1 至 99。 |
+| `0x03000000` | [25:24] | 设备内应用优先级。高、普通、低分别使用 1、0、3。 |
+| `0xfc000000` | [31:26] | 应用限速槽位 1 至 63。 |
+| `0xffff0000` | [31:16] | `CONNMARK` 保存与恢复的掩码。 |
 
-**路由与标记持久化顺序护栏**：
-- 在进入策略路由前由 `HNC_PREROUTE_GUARD` 保护策略路由位，`HNC_RESTORE` 挂载于 `mangle/FORWARD` 首部，避免下行包误触宿主 `unreachable` 路由规则；
-- 在 `mangle/POSTROUTING` 中，`HNC_APP_LIMIT_DOWN`、`HNC_APP_QOS` 及战术舱标记链严格排在 `HNC_SAVE`（写入 `CONNMARK`）之前，尾部辅以 `HNC_EGRESS_FIX`（排除蜂窝上游 `rmnet+`）防止宿主 ROM 的 `bw_mangle_POSTROUTING` 清零高位标记。
+`HNC_PREROUTE_GUARD` 处理路由前的旧标记。`HNC_RESTORE` 在 `mangle/FORWARD` 恢复高位。应用下行标记在 `POSTROUTING` 的 `HNC_SAVE` 之前，`HNC_EGRESS_FIX` 排除已知上游及隧道。Express 和 UpdateLeash 的双向选择只放在 `FORWARD`。旧 `POSTROUTING` 跳转仅在完全匹配时删除，防止在不支持 `xt_mac` 的入口挂接。
 
-### 3.2 三级自适应数据面（Tier-A -> Tier-B -> Tier-C）与四态加速展示契约
+### 3.2 探测、选择、降级和复核
 
-`ProbeDataplaneTier` 在热点就绪时按内核真实能力自动探测并热切换最优执行层级，同时在控制面与 WebUI 将 **内核 L3 `clsact eBPF` 软件流控快径** 与 **宿主系统热点硬件加速（IPA / MDDP / DIT）** 严格正交拆分为四态语义（硬件加速已关闭 / 模块已自动压制 / 热点待机未激活 / 固件硬旁路需手动关闭）：
+`ProbeDataplaneTier` 提供能力快照。执行器单独记录操作结果，页面分别显示支持程度、已写入的目标和观测结果。芯片的热点硬件卸载与 `clsact` 软件分类是两个独立条件。
 
-1. **Tier-A（`tier1_ebpf_edt`：`clsact eBPF + Native Netlink HTB`）**：
-   - 条件：硬件卸载已受控 + `hnc_clsact.o` 成功挂载至热点口 `clsact` + 内核调度器支持就绪。
-   - 路径：数据包在 `clsact` `prio 1` 由 eBPF 完成 L2/L3 双栈着色、实时小包预提权与 `dev_stats_map` 纳秒级统计，返回 `TC_ACT_UNSPEC` 串联 `prio 2`（`ifb0` 镜像重定向或无 `ifb` 内核的双栈 `ingress police`），队列树由 `DataplaneActor` 常驻长连接 `AF_NETLINK` 零子进程维护。
-2. **Tier-B（`tier2_native_netlink`：`Native Netlink HTB + iptables mangle`）**：
-   - 条件：内核无 `clsact` BPF 环境，但原生 RTNetlink `HTB` 可用。
-   - 路径：`DataplaneActor` 复用单一长连接 `AF_NETLINK` 套接字直接下发 `RTM_NEWQDISC` / `RTM_NEWTCLASS` / `RTM_NEWTFILTER`（内置精确 `tick_in_usec` 与 256 项 `RTAB/CTAB` 计算及 O(1) 增量摘要去重），叶子队列按五级自适应回退链（`fq_codel(5ms)` -> `fq_codel` -> `fq` -> `sfq` -> 按速率动态缩放 `pfifo(16..256)`）挂载，配合双栈 `mangle` 着色生效耗时 `<80ms`。
-3. **Tier-C（`tier3_atomic_batch`：Shell / 批量管道应急兜底）**：
-   - 条件：特殊定制内核对原生 Netlink 属性有非标限制时的兜底路径。
-   - 路径：在内存中拼装完整批处理指令，经管道一次性喂给 `tc -force -batch -` 与 `./bin/tc_manager.sh` / `./bin/iptables_manager.sh`（统一持 `tc_action.lock` 互斥锁，单事务严格限制子进程次数）。
+| 层级 | 必要证据 | 边界 |
+| --- | --- | --- |
+| `tier1_ebpf_edt` | 卸载已受控、分类器读回、可用 `fq` 和已绑定的 EDT 时间戳调度器 | 预留。内置分类器负责标记和统计，仅凭挂载或检测到 `fq` 不会晋级。 |
+| `tier2_native_netlink` | 当前接口可以使用路由 Netlink | 根与设备 HTB、叶子、过滤器和上行路径仍须分别检查。 |
+| `tier3_atomic_batch` | 原生路径不可用且相应工具可执行 | 保留旧接口名。`tc` 批处理可能部分执行。Express 恢复使用 `tc -batch -` 以便首错停止，其他路径按各自的读回与补偿逻辑处理。 |
+
+- 探测带接口名、索引、请求序号和过期时间。换口、取消或结果过期时丢弃旧结果。活动中没有原生能力时可在 15 秒后再探，卸载样本有效窗最多 90 秒。空闲时减少探测，真实可用性需在执行时重新核实。
+- 下行对应热点口发往客户端的流量，上行对应从客户端进入热点的流量。有 IFB 时可重定向整形。只有 ingress policing 时按能力返回限速结果，不能据此判定支持排队、延迟或抖动。缺少上行路径要保留下行结果和待补挂目标，清除时还要检查已有上行资源。
+- 参数以 kbit/s 下发，存储和界面的 Mbit/s 按 1000 换算。设备下行校准仅作用于启用根 HTB 的正速率。兼容模式 100%，精准模式未自定义时 85%，自定义范围 50% 至 120%。上行和清零不乘校准系数。
+- `netem` 与应用队列争用同一设备叶子时返回冲突，不能删除仍在使用的子树。锁繁忙、能力缺失和部分应用分别回报。失败时保留所属资源的重放记录，再次执行前核对状态与代次。
 
 ### 3.3 `RootShaperArbiter` 统一根带宽仲裁与 HTB 队列树
 
@@ -188,23 +188,23 @@ Android 系统 `netd` 依赖 `skb->mark` 的低 16 位执行策略路由（`ip r
    - `1:fffe`：`2.5Gbps` 局域网互传免限速直通类；
    - `1:9999`（含 `1:9990` 收束子通道）：**默认未分类流量与突发收束队列**（承载普通未限速流量及 `UpdateLeash` 超过 `200MB` 免死缓冲后的后台大包更新平滑收束流）。
 
-### 3.4 双域双栈 `iptables-restore --noflush` / `ip6tables-restore --noflush` 原子下发
+### 3.4 双栈规则的更新、核验与撤销
 
-所有防火墙与流控着色变更一律同时覆盖 **IPv4 与 IPv6 双栈**，通过内存构造目标链完整快照并经 `iptables-restore -w 2 --noflush` 与 `ip6tables-restore -w 2 --noflush` 单次原子替换独立子链，严禁周期性清空未变更规则（防止打断活跃连接或重置计数）：
+每个地址族分别检查工具与实际链状态。能批量下发时使用 `--noflush`，兼容路径按命令能力处理。只有两族和预期规则均核实后才能报告完整成功。缺少某一族、读取出错或外部规则冲突时保留原因与恢复状态。跨地址族、队列和文件之间没有统一的内核事务。
 
 | 核心子链名称 | 挂载表与父链 | 功能契约与防误伤守卫 |
 |---|---|---|
 | `HNC_SCALPEL` | `filter / FORWARD` | 热点转发域 `FlowScalpel` 连接手术台链：下发精确五元组瞬时 `REJECT`（配合原生 `IPCTNL_MSG_CT_DELETE` 秒斩死流）或带 TTL 的精确冻结规则，内置本机网关、DNS 端口（53/853）与管理端口硬豁免防自锁 |
 | `HNC_CONNBLK` / `HNC_CONNBLK_DNS` | `filter / FORWARD, INPUT` | 应用连接阻断与 `LeakGuard` 隐私封禁链：严守公共 CDN / 共享云底座防连坐边界，优先精确阻断目标域名/SNI，绝不因单一埋点共享 IP 误封主流正常应用 |
-| `HNC_V6_EXPRESS` | `mangle / FORWARD, POSTROUTING` | `VectorExpress` 双栈低时延护航着色链（校验外网并发目的 IP 阈值 `<=48` 排除 BT/P2P 伪装后导流至 `1:8010`） |
-| `HNC_V6_LEASH` | `mangle / FORWARD, POSTROUTING` | `UpdateLeash` 后台系统/商店巨量更新着色链（单向大流超出 `200MB` 缓冲池后平滑导流至收束队列） |
+| `HNC_V6_EXPRESS` | `mangle / FORWARD` | Express 的双向分类，和设备标记、应用优先级分别核验。 |
+| `HNC_V6_LEASH` | `mangle / FORWARD` | 按已保存的更新策略标记受限流量，清理时核对旧入口。 |
 | `HNC_QUIC` / `HNC_QUIC_APPLIM` | `filter / FORWARD` | 排障兜底「强制 QUIC 回落 TCP」与受控单应用双栈 `UDP 443` 防逃逸阻断链，热点停用时幂等摘除不留残余 |
 | `HNC_TUN_GUARD` / `HNC_ISOLATE` | `filter, mangle / FORWARD` | 自动感知本机 `tun+` / `wg+` 代理隧道智能礼让防环路、双栈 `TCPMSS --clamp-mss-to-pmtu` 钳制及客户端二层/三层互访隔离 |
 | `HNC_SELF_UID` | `filter / OUTPUT` | 本机守护域 UID 四档安全防火墙链（放行 / 仅禁明文 HTTP / 禁移动数据 / 全局禁网），协同封禁 Android 13+ SDK Sandbox `uid+10000` 并经 `./bin/self_firewall_sync.sh` 六道防自锁门禁守卫 |
 | `HNC_SELF_DNS` | `filter / OUTPUT` | 本机直连明文 DNS 封堵链：拦截受控本机应用绕过系统加密 DNS 直连外网 `:53` 端口的 UDP/TCP 明文解析请求并执行 `DROP` |
 | `HNC_SCALPEL_HOST` | `filter / OUTPUT` | 本机连接手术刀专用链：配合内核 `SOCK_DESTROY` 即刻销毁本机目标 Socket，并对目标五元组下发精确秒断或带 TTL 的临时冻结规则 |
 
-清理或关闭热点时，`./bin/cleanup.sh` 严格校验热点转发链与 `run/tc_root_owned_*` 归属标记，100% 不触碰宿主 ROM 原生系统规则，且绝不在未确认权威 AP 模式前向本机上游 `wlan0` 挂载限速；本机防火墙策略独立持久化，仅在用户调整或模块卸载（`./uninstall.sh`）时由 `./bin/self_firewall_sync.sh` 幂等收敛或完整摘除。
+清理或关闭热点时，`./bin/cleanup.sh` 及其辅助脚本校验父链、匹配条件、接口代次、`run/tc_root_owned_*` 等证据。遇到无法证明归属的资源停止对应操作并保留恢复信息。复核需覆盖其他模块的规则和已更换设备的同名接口。
 
 看门狗先核验根队列和防火墙，再通过 Netlink 检查在线设备的下行 HTB 类。单个设备类丢失时，与 WebUI 的手动修复共用 `tc_manager.sh restore <iface>`，保留根队列。根队列或防火墙丢失仍走完整恢复。数据面诊断区分用户设置、内核 HTB 上限与实际采样速率，读取失败时报告不可用。HTTP 服务的 `internal/tcstats` 负责解析 Shell 回退的统计输出。
 
@@ -242,6 +242,14 @@ Android 系统 `netd` 依赖 `skb->mark` 的低 16 位执行策略路由（`ip r
    - `hnc_watchdog` 依据活动档位安排巡检，保留链路事件和低频兜底。普通设备限速在同一热点有新鲜的零客户端证据时可以等待首台设备，安全规则与全局策略单独判断。零客户端和关闭热点是两个状态。
    - `/api/power` 中兼容字段 `wakeups_per_min` 表示线程调度次数。采样窗口不足、进程重启或数据过期时依据可用性字段展示。仅凭该接口不能确定设备从深睡唤醒的次数、耗电量或电池损耗。
    - WebUI 自定义壁纸采用 12 态高对比光学底色矩阵与离屏降采样小画布双缓冲 `60fps` 零闪烁实时模糊，半屏抽屉统一单一顶栏与底部导航安全区避让；生产运行态严禁任何硬编码模拟曲线或假成功状态，底层不支持时明确返回 `supported: false` / `available: false` 与具体 `reason_code`；前端离线预览仿真脚本 `tools/ui_mock/fake_api.js` 仅用于开发预览在线交互（排除在刷机包之外并由打包门禁双重拦截）。
+
+### 统计、计费和控制器的恢复边界
+
+1. `hnc_watchdog` 的设备快照与 `hnc_httpd` 的只读视图共享在线时间窗。显式离线、地址冲突、超期、尚未启用的模拟设备不能据此重新认领流量。近期活动窗口为 90 秒，未来偏差最多 5 秒。`run/online_hours.jsonl` 用整批替换保存在线分钟。写入失败保留内存中的待写批次，突然断电时这部分仍可能丢失。
+2. 热点总量来自 `HNC_STATS` 的累计计数。`./bin/iptables_manager.sh` 在同一把锁内读两族及 IPv6 的地址归属和结转记录。采样与归档使用 `run/stats_raw.lock.d`。统计 HTTP 接口在读取前后核对文件代次，按原始 MAC 作差，之后按已确认的别名合并。缺样、回卷和有效零值分别标记。历史保留窗为原始 48 小时、每日汇总 90 天。`data/.hnc-stats-logs` 的轮换只清理由本模块标识并复核的归档。
+3. DPI 的按日增量优先读 `data/dpi_history`，仅当该日文件不存在时再查 `run`。`output.OpenHistorySnapshot` 在短读锁下固定已提交的长度，读取期间可追加下一批。当前日和计费月按本地日界切分，枚举 UTC 与本地日期并去重。配额与用量接口按设备比较防火墙累计和 DPI 下限，选择总量较大的一份，收发方向随同该份数据，不能相加或分别取大。
+4. 数据故障不会抬高已确认的下限。正常扫描每 15 分钟刷新，故障时按分钟复核。旧版本缺下限字段、同周期已有超额回执且执行记录仍匹配时，可暂保留原约束。人工变更、明确解绑、清除与新周期独立判定。别名文件突然丢失且仍存在已合并的计费下限时，保留已确认来源，待合法表恢复后重算。
+5. 卸载通知要与已发布配置、热点接口和代次一致。`limited_device_count` 表示已确认的策略数量，`last_quota_operation` 和 `last_quota_status` 描述最近一次执行。归还仍依赖保存的配额日志与当前值，不能凭计数归零认定已恢复。真实快路径可见性和省电效果需要设备上的流量与耗电对照。
 
 ### 本机暂停与恢复
 
@@ -298,7 +306,7 @@ Android 系统 `netd` 依赖 `skb->mark` 的低 16 位执行策略路由（`ip r
 ├── run/                                # 32MB tmpfs 瞬态内存盘 (重启清空, 禁放历史累积大文件)
 │   ├── shm_vector.bin                  # 16384B seqcount_latch 双槽共享内存 (v3, 含 HostFlows 双域流拆分)
 │   ├── dpi_state.json                  # DPI 实时快照与共享内存回退源
-│   ├── httpd.pid / dpid.pid / watchdog.pid / launcher.pid / hotspotd.pid / dpid_guard.pid
+│   ├── httpd.pid / dpid.pid / dpid.child.pid / watchdog.pid / hotspotd.pid / dpid_guard.pid
 │   ├── hotspotd.sock                   # hotspotd 本地 UNIX 控制套接字 (0600)
 │   ├── local_admin.secret              # 本机免密管理凭据 (0600)
 │   └── capabilities.json / iface_detect.json / root_env.json / offload_guard.json
@@ -313,6 +321,6 @@ Android 系统 `netd` 依赖 `skb->mark` 的低 16 位执行策略路由（`ip r
 2. **双架构编译与结构体/数组步长对齐测试**：`daemon/hnc_httpd` 与 `src/dpid` 的 `go vet ./...`、`go test ./...`、32 位 `GOOS=android GOARCH=arm GOARM=7` 编译与 64 位原子字段（含结构体切片/数组步长 `sizeof % 8 == 0`）对齐测试，以及 `sh ./test/run_all.sh` 全套单元测试。
 3. **双架构全组件现编与成品包纯净度核验**：每次 CI 从源码全新编译 `arm64-v8a` 与 `armeabi-v7a` 全套 6 大核心组件及全部辅助二进制/DEX，打包前执行 `sh ./bin/inject_version_to_docs.sh` 注入版本占位符并用 `HNC_RELEASE_CHECK=1 sh ./bin/version_consistency_check.sh` 复核，在打包前以默认 HTTP 首屏 700 KB 为门槛压缩经典脚本，最后对双架构刷机包分别运行 `sh ./bin/artifact_sanity_check.sh` 强制校验全套编译产物齐全、字节级路由标记、架构纯净度并拦截 `fake_api.js` / `tools/` 混入刷机包。
 
-## 模块更新通道（v6.1.1）
+## 模块更新通道
 
 更新入口位于 WebUI 设置页。手动检查通过已鉴权的 `/api/module_update` 读取两个固定 GitHub 源，限制响应体大小、请求超时和版本格式，拒绝重定向。HTTP 只读检查与管理器订阅分开，用户主动切换订阅时由本机桥接调用 `./bin/hnc_update_channel.sh`。升级安装按模块 ID、架构和旧的官方地址判断是否保留 Dev 订阅。通道指针与发布顺序见 [API 文档](docs/API.md)。
