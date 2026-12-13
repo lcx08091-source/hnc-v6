@@ -457,8 +457,6 @@ tc_device_class_owned() {
     tc_device_fw_signature "$cid" "$dump"
 }
 
-# 导出设备实际 police 规则。表头和哈希桶不计作规则。任一优先级混入
-# 未标记的普通 filter、不同协议、不同高位掩码或非源地址匹配即拒绝整组删除。
 # u32 使用四个网络字节序 /32 关键字。压缩或大小写不同的同一地址必须
 # 匹配同一条规则。空字段仅允许连续一处 "::"，混合 IPv4 地址交由上层处理。
 tc_ipv6_key() {
@@ -486,6 +484,8 @@ tc_ipv6_key() {
         }'
 }
 
+# 导出设备实际 police 规则。表头和哈希桶不计作规则。任一优先级混入
+# 未标记的普通 filter、不同协议、不同高位掩码或非源地址匹配即拒绝整组删除。
 tc_police_rows() {
     local cid=$1 marker=$2 dump=$3 known=""
     case "$cid" in [2-9]|[1-9][0-9]|100) ;; *) return 1 ;; esac
@@ -898,4 +898,119 @@ tc_adopt_legacy_mirred() {
         *) return 1 ;;
     esac
     tc_save_marker "$marker" "$row"
+}
+
+# 与原生路径共享 run/tc_action.lock，owner 仍为 PID、动作名和 Unix 秒。
+# 长恢复可超过 90 秒。进程尚存时不回收，不靠超时推断活进程已经退出。
+tc_pid_live() {
+    case "$1" in ''|0*|*[!0-9]*) return 1 ;; esac
+    kill -0 "$1" 2>/dev/null || [ -d "/proc/$1" ]
+}
+
+tc_lock_reclaim() {
+    local dir=$1 now=$2 stamp owner pid op ts extra inode claim="$1/reclaim" holder legacy=0 grave
+    inode=$(stat -c %i "$dir" 2>/dev/null) || return 1
+    owner=""
+    if [ -f "$dir/owner" ]; then owner=$(cat "$dir/owner" 2>/dev/null) || return 1; fi
+    read -r pid op ts extra <<EOF
+$owner
+EOF
+    if [ "${3:-}" = legacy ] && [ -z "$owner" ] && [ -f "$dir/pid" ]; then
+        pid=$(cat "$dir/pid" 2>/dev/null) || return 1
+        ts=$(cat "$dir/ts" 2>/dev/null)
+        legacy=1
+    fi
+    tc_pid_live "$pid" && return 1
+    case "$ts" in ''|0*|*[!0-9]*) ts=$(stat -c %Y "$dir" 2>/dev/null) || return 1 ;; esac
+    case "$ts" in ''|0*|*[!0-9]*) return 1 ;; esac
+    [ "${#ts}" -le 11 ] && [ $((now-ts)) -ge 25 ] || return 1
+
+    # 先在旧目录内排他登记，再次读取目录代次与 owner。一旦另一个候选
+    # 已经接管，绝不把它刚建的同名锁重命名或递归删除。
+    if ! mkdir "$claim" 2>/dev/null; then
+        stamp=$(stat -c %Y "$claim" 2>/dev/null) || return 1
+        case "$stamp" in ''|0*|*[!0-9]*) return 1 ;; esac
+        [ $((now-stamp)) -ge 25 ] || return 1
+        holder=$(cat "$claim/owner" 2>/dev/null)
+        tc_pid_live "$holder" && return 1
+        [ "$inode" = "$(stat -c %i "$dir" 2>/dev/null)" ] &&
+            [ "$holder" = "$(cat "$claim/owner" 2>/dev/null)" ] &&
+            [ "$stamp" = "$(stat -c %Y "$claim" 2>/dev/null)" ] || return 1
+        rm -f "$claim/owner" && rmdir "$claim" 2>/dev/null && mkdir "$claim" 2>/dev/null || return 1
+    fi
+    if ! printf '%s\n' "$$" > "$claim/owner"; then rmdir "$claim" 2>/dev/null; return 1; fi
+    # 先移走包含 reclaim 的旧目录。若先释放 reclaim，再执行 rmdir，
+    # 第二个已读到旧 owner 的进程可能在两次 rmdir 间抢进，留下空锁。
+    grave="$dir.stale.$$.$now.$inode"
+    if [ "$inode" = "$(stat -c %i "$dir" 2>/dev/null)" ] && ! tc_pid_live "$pid" &&
+        [ "$owner" = "$(cat "$dir/owner" 2>/dev/null)" ] &&
+        { [ "$legacy" = 0 ] || [ "$pid" = "$(cat "$dir/pid" 2>/dev/null)" ]; } &&
+        [ "$$" = "$(cat "$claim/owner" 2>/dev/null)" ] && [ ! -e "$grave" ] &&
+        mv "$dir" "$grave" 2>/dev/null; then
+        if [ "$legacy" = 1 ]; then rm -f "$grave/pid" "$grave/ts"; else rm -f "$grave/owner"; fi
+        rm -f "$grave/reclaim/owner" && rmdir "$grave/reclaim" "$grave" 2>/dev/null
+        return 0
+    fi
+    if [ "$$" = "$(cat "$claim/owner" 2>/dev/null)" ]; then
+        rm -f "$claim/owner" && rmdir "$claim" 2>/dev/null
+    fi
+    return 1
+}
+
+tc_lock_verify() {
+    local dir="$HNC_DIR/run/tc_action.lock" owner
+    [ -n "${_HNC_TC_OWNER:-}" ] || return 1
+    owner=$(cat "$dir/owner" 2>/dev/null) || return 1
+    [ "$owner" = "$_HNC_TC_OWNER" ] && tc_pid_live "${owner%% *}"
+}
+
+tc_lock_enter() {
+    local op=$1 dir="$HNC_DIR/run/tc_action.lock" now owner
+    case "$op" in ''|*[!a-zA-Z0-9_-]*) return 1 ;; esac
+    if [ -n "${_HNC_TC_OWNER:-}" ]; then
+        tc_lock_verify || return 1
+        _HNC_TC_DEPTH=$((_HNC_TC_DEPTH+1))
+        return 0
+    fi
+    if [ -n "${HNC_TC_LOCK_HELD:-}" ] && tc_pid_live "$HNC_TC_LOCK_HELD"; then
+        owner=$(cat "$dir/owner" 2>/dev/null) || return 1
+        [ "${owner%% *}" = "$HNC_TC_LOCK_HELD" ] || return 1
+        _HNC_TC_OWNER=$owner
+        _HNC_TC_DEPTH=1
+        _HNC_TC_PARENT=1
+        return 0
+    fi
+    now=$(date +%s 2>/dev/null) || return 1
+    case "$now" in ''|0*|*[!0-9]*) return 1 ;; esac
+    mkdir -p "$HNC_DIR/run" 2>/dev/null || return 1
+    if ! mkdir "$dir" 2>/dev/null; then
+        tc_lock_reclaim "$dir" "$now" && mkdir "$dir" 2>/dev/null || return 1
+    fi
+    owner="$$ $op $now"
+    if ! printf '%s\n' "$owner" > "$dir/owner"; then
+        rm -f "$dir/owner" 2>/dev/null
+        rmdir "$dir" 2>/dev/null
+        return 1
+    fi
+    _HNC_TC_OWNER=$owner
+    _HNC_TC_DEPTH=1
+    _HNC_TC_PARENT=0
+    export HNC_TC_LOCK_HELD=$$
+    return 0
+}
+
+tc_lock_release() {
+    local dir="$HNC_DIR/run/tc_action.lock" rc=0
+    [ -n "${_HNC_TC_OWNER:-}" ] || return 0
+    if [ "$_HNC_TC_DEPTH" -gt 1 ]; then
+        _HNC_TC_DEPTH=$((_HNC_TC_DEPTH-1))
+        return 0
+    fi
+    if [ "$_HNC_TC_PARENT" = 0 ]; then
+        tc_lock_verify && [ "${_HNC_TC_OWNER%% *}" = "$$" ] &&
+            rm -f "$dir/owner" && rmdir "$dir" 2>/dev/null || rc=1
+        unset HNC_TC_LOCK_HELD
+    fi
+    unset _HNC_TC_OWNER _HNC_TC_PARENT _HNC_TC_DEPTH
+    return "$rc"
 }

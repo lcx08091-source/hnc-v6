@@ -240,7 +240,13 @@ EOF
     cat <<'EOF'
 echo "ctl|$*" >> "$MOCK_LOG"
 case "$1" in
-    check) echo '{"ok":false,"bpf_filter":false,"map":true}' ;;
+    install) : > "$HNC_DIR/ctl.installed" ;;
+    check)
+        if [ -f "$HNC_DIR/ctl.installed" ]; then
+            echo '{"iface":"wlan2","check_available":true,"ok":true,"qdisc":true,"bpf_filter":true,"map":true,"mac_map":true,"stats_map":true,"egress_expected":true,"egress_filter":true,"egress_degraded":false}'
+        else
+            echo '{"iface":"wlan2","check_available":true,"ok":false,"qdisc":true,"bpf_filter":false,"map":false,"egress_filter":false}'
+        fi ;;
     sync)  cat >> "$MOCK_LOG.clsact_sync" ;;
 esac
 exit 0
@@ -258,6 +264,8 @@ assert_contains "$out" "TC_IFB_PATH=verified" "已读回双栈导流和 IFB 就�
 assert_mock_called "tc|filter del dev wlan2 ingress pref 1 protocol all matchall" "应删旧 pref 1 mirred" && \
 assert_mock_called "tc|filter add dev wlan2 ingress prio 2 protocol all matchall action mirred egress redirect dev ifb0" "迁至 prio 2" && \
 assert_mock_called "ctl|install wlan2" "安装 pref 1 clsact" && \
+assert_eq 1 "$(grep -c '^ctl|install wlan2' "$MOCK_LOG")" "不重复安装" && \
+assert_eq 1 "$(grep -c '^ctl|sync' "$MOCK_LOG")" "仅由 guard 同步一次" && \
 assert_contains "$sync_entries" "aa:bb:cc:dd:ee:05 0x00850000" "MAC 正交编码" && \
 assert_contains "$sync_entries" "192.168.43.55 0x00850000" "IPv4 正交编码" && \
 assert_contains "$sync_entries" "2408:8000::55 0x00850000" "IPv6 邻居正交编码" && \
