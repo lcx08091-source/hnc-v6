@@ -448,7 +448,12 @@ wd_restore_aux() {
 
 wd_tc_pending() {
     local path="$RUN/tc_restore_pending"
-    tc_regular_or_missing "$path" && tc_save_marker "$path" "" || return 14
+    # 领取/完成由持有 tc_action.lock 的 tc_manager 独占。看门狗只追加请求，
+    # 既不覆盖已到达的请求，也不删除中断后留在 .working 的上一代。
+    tc_regular_or_missing "$path" && tc_regular_or_missing "$path.working" || return 14
+    [ -f "$path" ] && return 0
+    (umask 077; set -C; : > "$path") 2>/dev/null ||
+        { [ -f "$path" ] && [ ! -L "$path" ]; } || return 14
 }
 
 wd_restore_tc() {

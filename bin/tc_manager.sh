@@ -2447,6 +2447,42 @@ restore_device() {
     return 0
 }
 
+# tc_restore_pending 是边沿通知，不能在长时间重放结束时直接删除原路径。
+# 只有持有 TC 锁的重放者能领取 .working。两者并存表示上次中断后又有
+# 新请求；本轮重新读取全部规则即可覆盖两份，重放期间的新通知留给下一轮。
+tc_restore_claim() {
+    tc_regular_or_missing "$restore_pending" && tc_regular_or_missing "$restore_work" || return 1
+    if [ -f "$restore_pending" ]; then
+        mv -f "$restore_pending" "$restore_work" || return 1
+    elif [ ! -f "$restore_work" ]; then
+        tc_save_marker "$restore_work" "" || return 1
+    fi
+    [ -f "$restore_work" ] && [ ! -L "$restore_work" ] &&
+        restore_owner=$(stat -c '%d:%i' "$restore_work")
+}
+
+tc_restore_resignal() {
+    tc_regular_or_missing "$restore_pending" || return 1
+    [ -f "$restore_pending" ] && return 0
+    # 纯存在性信号。创建失败时只接受另一位写入者已成功放下的普通文件。
+    (umask 077; set -C; : > "$restore_pending") 2>/dev/null ||
+        { [ -f "$restore_pending" ] && [ ! -L "$restore_pending" ]; }
+}
+
+tc_restore_finish() {
+    local result=$1
+    tc_regular_or_missing "$restore_pending" && [ -f "$restore_work" ] && [ ! -L "$restore_work" ] &&
+        [ "$restore_owner" = "$(stat -c '%d:%i' "$restore_work")" ] || return 1
+    if [ "$result" != 0 ] && { [ "$result" != 8 ] || [ "$RESTORE_RETRY" != 0 ]; }; then
+        tc_restore_resignal || return 1
+    fi
+    rm -f "$restore_work" || return 1
+    tc_regular_or_missing "$restore_pending" || return 1
+    if [ -f "$restore_pending" ] && { [ "$result" = 0 ] || { [ "$result" = 8 ] && [ "$RESTORE_RETRY" = 0 ]; }; }; then
+        RESTORE_NEW=1
+    fi
+}
+
 restore_rules() {
     local iface=${1:-} plan idx type mac mid ip down up delay jitter loss sqm pending target rc
     local failures=0 partial="$HNC_DIR/run/tc_restore_partial"
@@ -2639,7 +2675,15 @@ case "$1" in
     restore)
         tc_action_lock restore || exit 12
         restore_pending="$HNC_DIR/run/tc_restore_pending"
-        gate_lock || { tc_save_marker "$restore_pending" ""; tc_action_unlock; exit 11; }
+        restore_work="$restore_pending.working"
+        RESTORE_NEW=0
+        gate_lock || { tc_restore_resignal; tc_action_unlock; exit 11; }
+        if ! tc_restore_claim; then
+            tc_restore_resignal
+            gate_unlock
+            tc_action_unlock
+            exit 14
+        fi
         # v5.9.0 gate 传递: restore 循环内 fork 的 iptables_manager(mark/
         # blacklist_add)要抢 mac_lock,而 mac_lock 见 gate 目录会等满 5s 退 11
         # (自阻塞,且失败此前被静默丢弃)。export 持有者 pid,hnc_lock.sh 校验
@@ -2649,11 +2693,8 @@ case "$1" in
         rc=$?
         unset HNC_GATE_HELD
         if tc_action_lock_renew; then
-            if [ "$rc" -eq 0 ] || { [ "$rc" -eq 8 ] && [ "$RESTORE_RETRY" = 0 ]; }; then
-                rm -f "$restore_pending" || rc=1
-            else
-                tc_save_marker "$restore_pending" "" || rc=1
-            fi
+            tc_restore_finish "$rc" || { tc_restore_resignal; rc=1; }
+            [ "$RESTORE_NEW" != 1 ] || rc=8
         else
             rc=12
         fi
@@ -2663,12 +2704,14 @@ case "$1" in
         # HNC-07：释放锁后再通知重放根带宽，且新一代接口不能接收旧的完成凭证。
         if [ "$RESTORE_NOTIFY" = 1 ] && { [ "$rc" -eq 0 ] || [ "$rc" -eq 8 ]; }; then
             _hnc_mark_restore_done "$RESTORE_IFACE" "$RESTORE_IDX" || {
-                tc_save_marker "$restore_pending" ""
+                tc_restore_resignal
                 rc=1
             }
         fi
         if [ "$rc" = 0 ]; then
             printf 'RESTORE_VERIFY=verified iface=%s ifindex=%s\n' "$RESTORE_IFACE" "$RESTORE_IDX"
+        elif [ "$rc" = 8 ] && [ "$RESTORE_NEW" = 1 ]; then
+            echo RESTORE_PENDING=new_request
         fi
         exit "$rc" ;;
     ensure_ingress)
