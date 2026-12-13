@@ -5,9 +5,12 @@ stats620_seed() {
     mkdir "$st/bin" "$st/run" "$st/data" "$st/logs" "$st/tools" || return 1
     cp "$HNC_TEST_DIR/bin"/stats_sample.sh "$HNC_TEST_DIR/bin"/stats_rollup.sh \
         "$HNC_TEST_DIR/bin"/hnc_clock.sh "$st/bin/" || return 1
-    for cmd in awk cat chmod cmp cp cut date dirname grep head id ls mkdir mktemp mv printf rm rmdir sed sh sleep sort stat tail timeout tr wc; do
+    for cmd in awk cat chmod cmp cp cut date dirname grep gzip head id ls mkdir mktemp mv printf rm rmdir sed sh sleep sort stat tail tar timeout tr wc; do
         path=$(command -v "$cmd") || return 1
-        case "$path" in /*) ln -s "$path" "$st/tools/$cmd" || return 1 ;; esac
+        case "$path" in
+            /*) ln -s "$path" "$st/tools/$cmd" || return 1 ;;
+            gzip) ln -s "$HNC_TEST_SH" "$st/tools/gzip" || return 1 ;;
+        esac
     done
     # standalone BusyBox ash 的同名内置 applet 优先于 PATH。以命令函数装入同一组
     # 测试替身；未注入的命令仍调用原 applet。本地脚本内容保持与生产源码一致。
@@ -40,13 +43,6 @@ HOOKS
     echo '{}' > "$st/data/device_names.json"
     STATS620_CMD="cat $st/in"
     STATS620_RETAIN=48
-    # 快速、确定性的日志存档替身，避免测试退出时尚有压缩任务读取目录。
-    { echo "#!$HNC_TEST_SH"; cat <<'TAR'
-printf 'logs\n' > "$2" || exit 1
-echo done > "$HNC_DIR/tar.called"
-TAR
-    } > "$st/tools/tar"
-    chmod +x "$st/tools/tar"
 }
 
 stats620_raw() {
@@ -61,7 +57,7 @@ stats620_call() {
     local which=$1
     shift
     PATH="$st/tools" TZ=UTC0 HNC_TEST_MODE=1 HNC_DIR="$st" STATS_ALL_CMD="$STATS620_CMD" \
-        RAW_RETAIN_HOURS="$STATS620_RETAIN" BACKUP_RETAIN_DAYS=1 \
+        RAW_RETAIN_HOURS="$STATS620_RETAIN" BACKUP_RETAIN_DAYS="${STATS620_BACKUPS:-0}" \
         timeout -s KILL 3 "$HNC_TEST_SH" -c '. "$HNC_DIR/hooks"; . "$0"' "$st/bin/stats_$which.sh" "$@" > "$st/$which.out" 2>&1
 }
 
@@ -245,6 +241,21 @@ if stats620_call sample && [ "$(wc -l < "$raw")" = 2 ] &&
     grep -q '"mac":"aa:bb:cc:dd:ee:05","rx":60,"tx":25' "$raw"; then test_pass
 else test_fail "多口或历史格式被误拒"; fi
 
+test_start "旧版空接口列仍可按已明确归属的地址读取"
+stats620_seed
+printf 'aa:bb:cc:dd:ee:05\t192.0.2.5\t\n' > "$st/run/devices.flat"
+if stats620_call sample && grep -q '"rx":41,"tx":14' "$raw"; then test_pass
+else test_fail "旧版空白接口列不能被误报为地址冲突"; fi
+
+test_start "手工设备名中的反斜杠和引号写入可解析的单行 JSON"
+stats620_seed
+stats620_raw
+printf '%s\n' '{"aa:bb:cc:dd:ee:05":"L\\q \"phone\" 流量"}' > "$st/data/device_names.json"
+if stats620_call rollup "$mid" && grep -Fq '"name":"L\\q \"phone\" 流量"}' "$daily" &&
+    grep -q '"rx":500,"tx":40' "$daily"; then test_pass
+else test_fail "设备名破坏日表 JSON"; fi
+
+STATS620_BACKUPS=1
 stats620_log_done() {
     local n=0
     while [ "$n" -lt 100 ]; do
@@ -268,7 +279,8 @@ new="$archive/$(TZ=UTC0 date +%Y%m%d)/logs.tar.gz"
 if stats620_call rollup "$mid" && stats620_log_done &&
     grep -qx original "$old/rules.json" && grep -qx config "$cfg/.hnc-daily-v1" &&
     [ ! -e "$cfg/logs.tar.gz" ] && grep -qx foreign "$archive/20210101/logs.tar.gz" &&
-    [ -s "$new" ] && [ "$(stat -c '%a' "$new")" = 600 ]; then test_pass
+    [ -s "$new" ] && [ "$(stat -c '%a' "$new")" = 600 ] &&
+    tar tzf "$new" | grep -qx 'logs/stats.log'; then test_pass
 else test_fail "日志轮转破坏配置备份或发布目标不私有"; fi
 
 test_start "日志备份专属目录为软链接时不得越界写入"
@@ -279,3 +291,40 @@ if stats620_call rollup "$mid" && stats620_log_done &&
     grep -q 'logs backup skipped' "$st/logs/stats.log" &&
     [ -L "$st/data/.hnc-stats-logs" ] && [ -z "$(ls -A "$st/foreign")" ]; then test_pass
 else test_fail "归档未拦截链接或未记录原因"; fi
+
+test_start "日志归档轮转核对归属，保留同名但内容已替换的文件"
+stats620_seed
+archive="$st/data/.hnc-stats-logs"
+mkdir -m 700 "$archive"
+for name in 20210101 20210102; do
+    dir="$archive/$name"
+    mkdir -m 700 "$dir"
+    echo saved > "$dir/logs.tar.gz"
+    chmod 600 "$dir/logs.tar.gz"
+    printf 'hnc-stats-v1 %s %s\n' "$name" "$(stat -c '%d:%i:%s:%a:%u' "$dir/logs.tar.gz")" > "$dir/.hnc-owner"
+done
+echo replaced > "$archive/20210102/other"
+mv -f "$archive/20210102/other" "$archive/20210102/logs.tar.gz"
+if stats620_call rollup "$mid" && stats620_log_done &&
+    [ ! -e "$archive/20210101" ] && grep -qx replaced "$archive/20210102/logs.tar.gz" &&
+    [ -s "$archive/$(TZ=UTC0 date +%Y%m%d)/logs.tar.gz" ]; then test_pass
+else test_fail "归属不明文件被删或旧归档未轮转"; fi
+
+test_start "日志源为外部链接时跳过异步归档，统计归档不受影响"
+stats620_seed
+stats620_raw
+echo private > "$st/foreign"
+ln -s "$st/foreign" "$st/logs/linked"
+if stats620_call rollup "$mid" && stats620_log_done &&
+    grep -q 'logs backup skipped' "$st/logs/stats.log" && grep -qx private "$st/foreign" &&
+    [ ! -e "$st/data/.hnc-stats-logs/$(TZ=UTC0 date +%Y%m%d)" ] && grep -q '"rx":500,"tx":40' "$daily"; then test_pass
+else test_fail "归档越过了日志源路径边界"; fi
+
+test_start "日志源超过可读取上限时保留原件、不给出成功归档"
+stats620_seed
+dd if=/dev/zero of="$st/logs/oversize" bs=1 count=1 seek=33554432 2>/dev/null
+if stats620_call rollup "$mid" && stats620_log_done &&
+    grep -q 'logs backup skipped' "$st/logs/stats.log" &&
+    [ "$(stat -c %s "$st/logs/oversize")" = 33554433 ] &&
+    [ ! -e "$st/data/.hnc-stats-logs/$(TZ=UTC0 date +%Y%m%d)" ]; then test_pass
+else test_fail "超大日志未得到保护"; fi

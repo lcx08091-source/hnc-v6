@@ -44,7 +44,7 @@ _run_stats_all() {
 }
 
 log() {
-    [ -d "$(dirname "$LOG")" ] || mkdir -p "$(dirname "$LOG")" 2>/dev/null
+    [ -d "$HNC_DIR/logs" ] && [ ! -L "$HNC_DIR/logs" ] && _stats_file "$LOG" || return 0
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STATS] $*" >> "$LOG" 2>/dev/null || true
 }
 
@@ -168,7 +168,7 @@ if [ -s "$DEVICES_FLAT" ]; then
                 else if (ip == "" && tok ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/) ip = tok
             }
             if (ip == "" || mac == "") exit 1
-            print "flat",ip,mac,(NF==3 ? $3 : "-")
+            print "flat",ip,mac,(NF==3 && $3!="" ? $3 : "-")
         }
     ' "$DEVICES_FLAT" >> "$MAP_TMP" || exit 1
 fi

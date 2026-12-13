@@ -221,7 +221,7 @@ RAW_RETAIN_HOURS=${RAW_RETAIN_HOURS:-48}    # raw 保留窗口
 DAILY_RETAIN_DAYS=${DAILY_RETAIN_DAYS:-90}  # daily 保留窗口
 
 log() {
-    [ -d "$(dirname "$LOG")" ] || mkdir -p "$(dirname "$LOG")" 2>/dev/null
+    [ -d "$HNC_DIR/logs" ] && [ ! -L "$HNC_DIR/logs" ] && _stats_file "$LOG" || return 0
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [ROLLUP] $*" >> "$LOG" 2>/dev/null || true
 }
 
@@ -309,7 +309,7 @@ if [ -z "$TARGET_DATE" ]; then
     log "ERROR: cannot compute yesterday date"
     exit 1
 fi
-if ! printf '%s' "$TARGET_DATE" | grep -Eq '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$'; then
+if [ "${#TARGET_DATE}" -ne 10 ] || ! printf '%s' "$TARGET_DATE" | grep -Eq '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$'; then
     log "ERROR: invalid TARGET_DATE '$TARGET_DATE' (expected YYYY-MM-DD)"
     exit 1
 fi
@@ -374,11 +374,22 @@ awk -v ds="$DATE_START" -v de="$DATE_END" -v target="$TARGET_DATE" \
 BEGIN {
     ds = ds + 0
     de = de + 0
-    while ((getline line < namesfile) > 0) {
+    while ((r = getline line < namesfile) > 0) {
         t = index(line, "\t")
         if (t > 1) names[substr(line, 1, t - 1)] = substr(line, t + 1)
     }
     close(namesfile)
+    if (r < 0) exit 1
+}
+# BusyBox awk 和其他 awk 对 gsub 的反斜杠替换规则不同。
+function json_name(value,    i,c,out) {
+    out = ""
+    for (i = 1; i <= length(value); i++) {
+        c = substr(value, i, 1)
+        if (c == "\\" || c == "\"") out = out "\\"
+        out = out c
+    }
+    return out
 }
 {
     if (!match($0, /"ts"[[:space:]]*:[[:space:]]*[0-9]+/)) next
@@ -428,9 +439,7 @@ END {
     for (mac in seen) {
         rx = sum_rx[mac] + 0
         tx = sum_tx[mac] + 0
-        name = (mac in names) ? names[mac] : ""
-        gsub(/\\/, "\\\\", name)
-        gsub(/"/, "\\\"", name)
+        name = (mac in names) ? json_name(names[mac]) : ""
         printf "{\"date\":\"%s\",\"mac\":\"%s\",\"rx\":%.0f,\"tx\":%.0f,\"name\":\"%s\"}\n", \
             target, mac, rx, tx, name
     }
@@ -477,46 +486,100 @@ _rollup_cleanup || exit 1
 trap - EXIT INT TERM HUP
 
 # ═══════════════════════════════════════════════════════════════
-# v4.0 Patch 1.6 + P1-31: 日志备份(后台异步 + 独立超时, 关闭继承 stdio/fd,
-# 避免 stats_sample.sh:89 同步等待大体积 logs 打包撞看门狗 15s 超时!)
-# ═══════════════════════════════════════════════════════════════
-BACKUP_RETAIN_DAYS=${BACKUP_RETAIN_DAYS:-7}
-LOGS_DIR="$HNC_DIR/logs"
-BACKUP_ROOT="$HNC_DIR/data"
-TODAY=$(date +%Y%m%d)
-BACKUP_DIR="$BACKUP_ROOT/.backup-$TODAY"
+# 与开机配置备份分开。旧 .backup-* 没有日志归属证据，不增删其中任何文件。
+# 在后台优先保证统计已提交；日志不可归档时只记录失败，不冒充备份成功。
+_stats_archive_owned() {
+    local day=$1 item archive="$1/logs.tar.gz" owner="$1/.hnc-owner" ident
+    [ ! -L "$day" ] && [ -d "$day" ] && [ "$(stat -c '%a:%u' "$day")" = "700:$uid" ] &&
+        _stats_file "$archive" 16777216 && [ -s "$archive" ] &&
+        _stats_file "$owner" 128 && [ -s "$owner" ] || return 1
+    for item in "$day"/* "$day"/.[!.]* "$day"/..?*; do
+        [ ! -L "$item" ] || return 1
+        [ ! -e "$item" ] || [ "$item" = "$archive" ] || [ "$item" = "$owner" ] || return 1
+    done
+    ident=$(stat -c '%d:%i:%s:%a:%u' "$archive") || return 1
+    case "$ident" in *:600:"$uid") ;; *) return 1 ;; esac
+    [ "$(cat "$owner")" = "hnc-stats-v1 ${day##*/} $ident" ]
+}
 
-if [ -d "$LOGS_DIR" ]; then
+_stats_archive() {
+    local base="$HNC_DIR/data/.hnc-stats-logs" today uid item size total=0 day ident
+    today=$(date +%Y%m%d) && uid=$(id -u) || return 1
+    case "$today" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;; *) return 1 ;; esac
+    [ ! -L "$HNC_DIR/logs" ] && [ ! -L "$HNC_DIR/data" ] && [ ! -L "$base" ] &&
+        { [ -d "$base" ] || mkdir "$base"; } &&
+        [ "$(stat -c '%a:%u' "$base")" = "700:$uid" ] || return 1
+    day="$base/$today"
+    [ ! -L "$day" ] || return 1
+    if [ -e "$day" ]; then
+        _stats_archive_owned "$day" || return 1
+    else
+        set --
+        for item in "$HNC_DIR/logs"/*; do
+            [ ! -L "$item" ] || return 1
+            [ -e "$item" ] && [ ! -d "$item" ] || continue
+            _stats_file "$item" 33554432 && size=$(stat -c %s "$item") || return 1
+            total=$((total+size))
+            [ "$total" -le 33554432 ] && [ "$#" -lt 256 ] || return 1
+            set -- "$@" "logs/${item##*/}"
+        done
+        [ "$#" -gt 0 ] || return 1
+        _archive_stage=$(mktemp -d "$base/.stage.XXXXXX") || return 1
+        _archive_dir="$_archive_stage/$today"
+        mkdir "$_archive_dir" || return 1
+        set -- tar czf "$_archive_dir/logs.tar.gz" -C "$HNC_DIR" "$@"
+        if timeout 1 sh -c ':' >/dev/null 2>&1; then
+            set -- timeout 25 "$@"
+        elif timeout -t 1 sh -c ':' >/dev/null 2>&1; then
+            set -- timeout -t 25 "$@"
+        else
+            return 1
+        fi
+        # 文件数和源文件总量已限定；即使压缩过程中日志继续增长，也要限制子进程输出。
+        (ulimit -f 32768 && "$@") || return 1
+        ident=$(stat -c '%d:%i:%s:%a:%u' "$_archive_dir/logs.tar.gz") &&
+            printf 'hnc-stats-v1 %s %s\n' "$today" "$ident" > "$_archive_dir/.hnc-owner" &&
+            _stats_archive_owned "$_archive_dir" && [ ! -e "$day" ] && [ ! -L "$day" ] &&
+            mv "$_archive_dir" "$base/" && _stats_archive_owned "$day" || return 1
+    fi
+    set --
+    for item in "$base"/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]; do
+        if _stats_archive_owned "$item"; then set -- "$@" "$item"; fi
+    done
+    while [ "$#" -gt "$BACKUP_RETAIN_DAYS" ]; do
+        if [ "$1" != "$day" ] && _stats_archive_owned "$1"; then
+            rm -f "$1/logs.tar.gz" "$1/.hnc-owner" && rmdir "$1" || return 1
+        fi
+        shift
+    done
+    log "logs backup created: $day/logs.tar.gz"
+}
+
+_stats_archive_cleanup() {
+    if [ -n "$_archive_stage" ] && [ ! -L "$_archive_stage" ] && [ -d "$_archive_stage" ]; then
+        if [ ! -L "$_archive_dir" ] && [ -d "$_archive_dir" ]; then
+            rm -f "$_archive_dir/logs.tar.gz" "$_archive_dir/.hnc-owner"
+            rmdir "$_archive_dir"
+        fi
+        rmdir "$_archive_stage"
+    fi
+}
+
+BACKUP_RETAIN_DAYS=${BACKUP_RETAIN_DAYS:-7}
+if [ "$BACKUP_RETAIN_DAYS" -gt 0 ]; then
+    # 固定工作目录，避免卸载后后台进程重新创建 logs 或操作同名的新安装。
+    original=$(stat -c '%d:%i' "$HNC_DIR") || exit 0
     (
         exec </dev/null >/dev/null 2>&1
-        exec 8>&- 9>&- 2>/dev/null || true
-        mkdir -p "$BACKUP_DIR" 2>/dev/null || exit 0
-        chmod 700 "$BACKUP_DIR" 2>/dev/null || true
-        TARBALL="$BACKUP_DIR/logs.tar.gz"
-        _bg_tar_tmp="$TARBALL.tmp.$$.$(date +%s 2>/dev/null || echo 0)"
-        trap 'rm -f "$_bg_tar_tmp" 2>/dev/null || true' EXIT INT TERM
-        _tar_ok=0
-        if command -v timeout >/dev/null 2>&1 && timeout 1 true >/dev/null 2>&1; then
-            timeout 25 tar czf "$_bg_tar_tmp" -C "$HNC_DIR" logs 2>/dev/null && _tar_ok=1
-        elif command -v timeout >/dev/null 2>&1 && timeout -t 1 true >/dev/null 2>&1; then
-            timeout -t 25 tar czf "$_bg_tar_tmp" -C "$HNC_DIR" logs 2>/dev/null && _tar_ok=1
-        else
-            tar czf "$_bg_tar_tmp" -C "$HNC_DIR" logs 2>/dev/null && _tar_ok=1
-        fi
-        if [ "$_tar_ok" = "1" ] && mv -f "$_bg_tar_tmp" "$TARBALL" 2>/dev/null; then
-            _bg_tar_tmp=""
-            log "logs backup created: $TARBALL ($(stat -c %s "$TARBALL" 2>/dev/null) bytes)"
-        else
-            rm -f "$_bg_tar_tmp" 2>/dev/null || true
-        fi
-        BACKUP_LIST=$(ls -d "$BACKUP_ROOT"/.backup-* 2>/dev/null | sort -r)
-        n=0
-        for dir in $BACKUP_LIST; do
-            n=$((n + 1))
-            if [ "$n" -gt "$BACKUP_RETAIN_DAYS" ]; then
-                rm -rf "$dir" 2>/dev/null && log "logs backup pruned: $dir"
-            fi
-        done
+        exec 8>&- 9>&-
+        cd "$HNC_DIR" && [ "$(stat -c '%d:%i' .)" = "$original" ] || exit 1
+        HNC_DIR=.
+        LOG=./logs/stats.log
+        _archive_stage=
+        _archive_dir=
+        trap _stats_archive_cleanup EXIT
+        trap 'exit 143' HUP TERM INT
+        _stats_archive || log "WARN: logs backup skipped (unsafe path, size, timeout or archive failure)"
     ) &
 fi
 
