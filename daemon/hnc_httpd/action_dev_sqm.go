@@ -23,7 +23,7 @@ func actionDeviceSQMSet(hncDir string, p map[string]string) actionResp {
 	if !ok || strings.TrimSpace(p["enabled"]) == "" {
 		return actionResp{Error: "bad params", Detail: "enabled must be true/false"}
 	}
-	d, r := startDelayChange(hncDir, p["mac"])
+	d, r := startInteractiveDelayChange(hncDir, p["mac"])
 	if d == nil {
 		return r
 	}
@@ -97,6 +97,9 @@ func (d *delayChange) applySQM(enabled bool) actionResp {
 	switch rc {
 	case 0:
 	case 11, 12:
+		if out == delayBudgetExhausted {
+			return actionResp{Error: "tc_busy", Status: actionStatusFailed, Detail: out}
+		}
 		return actionResp{Error: "tc_busy", Status: actionStatusFailed, Detail: "流量控制队列正在更新，请稍后重试。"}
 	case 13:
 		return actionResp{Error: "conflict", Status: actionStatusFailed, Detail: "弱网或应用策略正在占用设备队列。"}

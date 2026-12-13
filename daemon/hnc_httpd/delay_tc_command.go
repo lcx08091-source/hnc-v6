@@ -7,21 +7,34 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
+)
+
+const (
+	delayCommandSeconds  = 20
+	delayBudgetExhausted = "本次操作剩余时间不足，未启动下一步队列变更。请刷新核对。"
 )
 
 // 交互式双向 netem 涉及多次队列、过滤器和归属回读。让 HTTPD 持有同一把
 // 跨进程锁并只借给本次受控子进程。命令超时或被取消时，先终止进程组并
 // 等待回收，再按原目录与 owner 释放。不会缩短其他 TC 写入者的回收宽限。
 func (d *delayChange) runTC(action string, values ...string) (int, string) {
+	return d.runTCWithin(delayCommandSeconds, action, values...)
+}
+
+func (d *delayChange) runTCWithin(budget int, action string, values ...string) (int, string) {
 	dir := d.dir
-	if d.mid < 1 || d.mid > 99 || !isValidHotspotIfaceName(d.iface) {
+	if !macRE.MatchString(d.mac) || d.mid < 1 || d.mid > 99 || !isValidHotspotIfaceName(d.iface) {
 		return 14, "设备标记或接口无效"
 	}
 	parent, done := httpCommands.acquire()
 	defer done()
 	if parent.Err() != nil {
 		return 125, "command canceled"
+	}
+	if !d.canStartCommand(budget) {
+		return 12, delayBudgetExhausted
 	}
 	release, err := acquireNativeDataplaneLock(dir, action)
 	if err != nil {
@@ -33,27 +46,52 @@ func (d *delayChange) runTC(action string, values ...string) (int, string) {
 	}
 	args := []string{action, d.iface, d.midString()}
 	// 排队期间 DHCP 租约可能易主。只把此刻仍可核实的地址交给 TC。
-	d.refreshIP()
+	live, liveErr := readLimitLiveDevices(dir, d.iface, time.Now())
+	mac := strings.ToLower(d.mac)
+	d.ip = live[mac].IP
 	if d.plannedIP != "" && d.ip != "" && d.ip != d.plannedIP {
 		return 14, "设备在线地址已变化，请按当前设备清单重试"
 	}
+	ip := d.ip
+	// 兼容脚本以空值保留未知的分类器，以 "-" 明确撤销旧 IPv4 匹配。
+	// 新鲜名单不再确认地址时，不能把下一位 DHCP 租户的包送入旧队列。
+	if ip == "" && liveErr == nil {
+		if !d.commandDeadline.IsZero() {
+			ip = "-"
+		} else {
+			// 多口重放可能在另一个下游获得同设备地址，共用 IFB。
+			// 仅在当前口明确发现旧地址已易主时撤回旧匹配。
+			old := asString(d.before["ip"])
+			for other, client := range live {
+				if other != mac && client.Online && client.IP != "" && (client.IP == d.plannedIP || client.IP == old) {
+					ip = "-"
+					break
+				}
+			}
+		}
+	}
 	switch {
 	case action == "set_delay" && len(values) == 4:
-		args = append(args, values[0], values[1], values[2], d.ip, values[3])
+		args = append(args, values[0], values[1], values[2], ip, values[3])
 	case action == "set_sqm" && len(values) == 1:
-		args = append(args, values[0], d.ip)
+		args = append(args, values[0], ip)
 	case action == "set_limit" && len(values) == 0:
-		args = append(args, "0", "0", d.ip)
+		args = append(args, "0", "0", ip)
 	case action == "remove" && len(values) == 0:
 	default:
 		return -1, "invalid queue command"
 	}
 	// 命令执行仍通过统一的进程组、环境白名单和输出大小限制。
-	const budget = 20
-	ctx, cancel := context.WithTimeout(parent, budget*time.Second)
+	if !d.canStartCommand(budget) {
+		return 12, delayBudgetExhausted
+	}
+	ctx, cancel := context.WithTimeout(parent, time.Duration(budget)*time.Second)
 	defer cancel()
 	cmd := hardenCmd(exec.CommandContext(ctx, "sh", append([]string{filepath.Join(dir, "bin", "tc_manager.sh")}, args...)...))
 	cmd.Env = hubAppendAndroidEnv("HNC_DIR="+dir, "HNC="+dir, "PATH="+hncExecPATH, "HNC_TC_LOCK_HELD="+strconv.Itoa(os.Getpid()))
+	if action == "set_delay" || action == "set_sqm" {
+		cmd.Env = append(cmd.Env, "HNC_CLIENT_MAC="+mac)
+	}
 	finish := laneShellExec.begin()
 	rc, out := captureHelper(ctx, cmd, budget, 4096)
 	if !d.ownerCurrent() {

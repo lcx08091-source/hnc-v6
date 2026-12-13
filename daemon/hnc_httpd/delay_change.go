@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // HTTP 写操作已在 actionMu 内串行化。执行命令时另持 tc_action.lock。
@@ -24,6 +25,23 @@ type delayChange struct {
 	stateFile             os.FileInfo
 	stateIface, plannedIP string
 	ifindex               int
+	commandDeadline       time.Time
+}
+
+// 交互请求从取得 actionMu 开始预算。120 秒响应中，锁等待至多 12 秒，
+// 给最后的持久化、通知和回执另留 12 秒。后台逐口重放沿用独立时限。
+func startInteractiveDelayChange(dir, mac string) (*delayChange, actionResp) {
+	deadline := time.Now().Add(96 * time.Second)
+	d, resp := startDelayChange(dir, mac)
+	if d != nil {
+		d.commandDeadline = deadline
+	}
+	return d, resp
+}
+
+func (d *delayChange) canStartCommand(seconds int) bool {
+	// 保留进程组和输出管道的回收时间。
+	return d.commandDeadline.IsZero() || time.Until(d.commandDeadline) >= time.Duration(seconds+2)*time.Second
 }
 
 func startDelayChange(dir, mac string) (*delayChange, actionResp) {
@@ -105,6 +123,9 @@ func (d *delayChange) midString() string { return strconv.Itoa(d.mid) }
 func (d *delayChange) iptables(action string) error {
 	if action != "mark" && action != "unmark" {
 		return errors.New("设备打标操作无效")
+	}
+	if !d.canStartCommand(execTimeoutSec) {
+		return errors.New("剩余时间不足，未执行打标变更")
 	}
 	if !d.ownsMark(action == "unmark") {
 		return errors.New("设备编号、黑名单或接口已变化")
@@ -288,11 +309,11 @@ func (d *delayChange) releaseNew(r actionResp, removeClass bool) actionResp {
 	return r.withStep("rollback", actionStepCompensated)
 }
 
-func (d *delayChange) apply(t delayTarget) (int, string) {
+func (d *delayChange) apply(t delayTarget, budget int) (int, string) {
 	if !d.sameGeneration() {
 		return 14, "热点接口已重建"
 	}
-	return d.runTC("set_delay", strconv.Itoa(t.delay), strconv.Itoa(t.jitter), t.lossString(), "strict")
+	return d.runTCWithin(budget, "set_delay", strconv.Itoa(t.delay), strconv.Itoa(t.jitter), t.lossString(), "strict")
 }
 
 // 旧目标仍归本 MAC 时才回放。部分恢复和收据丢失保留待同步标志，
@@ -310,7 +331,7 @@ func (d *delayChange) compensate(r actionResp) actionResp {
 	if d.unmarked && d.iptables("mark") != nil {
 		return d.pending(r)
 	}
-	rc, out := d.apply(d.old)
+	rc, out := d.apply(d.old, delayCommandSeconds)
 	mode, verified := delayReceipt(out)
 	if rc != 0 || !verified || !d.sameGeneration() || (d.old.active() && mode != "full" && !(mode == "egress_only" && d.oldMode == "egress_only")) ||
 		(!d.old.active() && (mode != "none" || !verified)) {

@@ -135,6 +135,9 @@ func delayTCFailure(kind string, rc int, out string) actionResp {
 	case 66:
 		return actionResp{Error: "unsupported", Status: actionStatusUnsupported, Detail: "当前内核或 tc 缺少弱网模拟所需的 HTB 或 netem。"}
 	case 11, 12:
+		if out == delayBudgetExhausted {
+			return actionResp{Error: "tc_busy", Status: actionStatusFailed, Detail: out}
+		}
 		return actionResp{Error: "tc_busy", Status: actionStatusFailed, Detail: "流量控制队列正在更新，弱网设置未保存。请稍后重试。"}
 	case 13:
 		return actionResp{Error: "conflict", Status: actionStatusFailed, Detail: "应用限速或优先级正在占用该设备的下行队列。请先关闭对应功能，再尝试弱网模拟。"}
@@ -159,7 +162,7 @@ func actionDelaySet(hncDir string, p map[string]string) actionResp {
 	if !t.active() {
 		return actionDelayClear(hncDir, p)
 	}
-	d, r := startDelayChange(hncDir, p["mac"])
+	d, r := startInteractiveDelayChange(hncDir, p["mac"])
 	if d == nil {
 		return r
 	}
@@ -178,7 +181,16 @@ func actionDelaySet(hncDir string, p map[string]string) actionResp {
 	if r = d.allocate(); r.Error != "" {
 		return r
 	}
-	rc, out := d.apply(t)
+	// 已建类上启用双向 netem 包含两侧读回，纯 IPv6 时还要同步过滤器。
+	// 新建标记、撤销和补偿链路不扩大单步上限。
+	budget := delayCommandSeconds
+	if !d.newMID {
+		budget = 35
+		if !d.old.active() && anyToRuleBool(d.before["sqm_enabled"]) {
+			budget = 30 // 失败时可能还要额外重挂一次 SQM
+		}
+	}
+	rc, out := d.apply(t, budget)
 	if rc != 0 {
 		return d.failTC("netem apply failed", rc, out)
 	}
@@ -204,7 +216,7 @@ func actionDelaySet(hncDir string, p map[string]string) actionResp {
 // actionDelayClear 有其他持有者时只清 netem，否则清类、过滤器和标记。
 // 清除导致的配置变更一次性落盘；任一步失败均不得提前通知 offload 已解除。
 func actionDelayClear(hncDir string, p map[string]string) actionResp {
-	d, r := startDelayChange(hncDir, p["mac"])
+	d, r := startInteractiveDelayChange(hncDir, p["mac"])
 	if d == nil {
 		return r
 	}
@@ -227,7 +239,7 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 	hasSecondary := anyToRuleBool(d.before["sqm_enabled"]) || owners.holds(d.iface, d.mac, d.mid, d.before)
 	var sqm actionResp
 	if hasLimit || hasSecondary {
-		rc, out := d.apply(delayTarget{})
+		rc, out := d.apply(delayTarget{}, delayCommandSeconds)
 		if rc != 0 {
 			return d.failTC("netem clear failed", rc, out)
 		}
