@@ -183,6 +183,7 @@ func TestWatchdogFresh620Health(t *testing.T) {
 }
 
 func TestWatchdogFresh620Retry(t *testing.T) {
+	newNatTestEnv(t).inject(t, "wlan2", htbRoot(), nil)
 	w := withQosWorld(t)
 	old := nowFn
 	now := time.Now().Truncate(time.Second)
@@ -445,6 +446,103 @@ func TestWatchdogFresh620SlotPlan(t *testing.T) {
 		raw, err := os.ReadFile(filepath.Join(w.run, "app_qos.plan"))
 		if err != nil || string(raw) != "iface wlan2\ndev 5 aa:bb:cc:00:00:05\ndev 7 aa:bb:cc:00:00:07\n" {
 			t.Errorf("无可下发 IPv4 时仍附带地址 %s plan=%q err=%v", ip, raw, err)
+		}
+	}
+}
+
+// 空计划会令脚本回收整套队列。这里通过真实生产入口核对文件与脚本调用，
+// 区别空模板、主动关闭、其它队列策略接管和无法确认开关的损坏配置。
+func TestWatchdogFresh620Retirement(t *testing.T) {
+	w := withQosWorld(t)
+	now := time.Now().Truncate(time.Second)
+	rules := filepath.Join(w.data, "rules.json")
+	path := filepath.Join(w.run, "app_qos.plan")
+	const previous = "iface wlan2\ndev 5 aa:bb:cc:00:00:05 192.168.43.5\n"
+	const retained = "iface wlan2\ndev 7 aa:bb:cc:00:00:07\n"
+	const primary = `"aa:bb:cc:00:00:05":`
+	const conflict = primary + `{"mark_id":5,"app_qos":true},"aa:bb:cc:00:00:06":{"mark_id":5,"app_qos":true}`
+	const valid = `"aa:bb:cc:00:00:07":{"mark_id":7,"app_qos":true}`
+	putWDTable620(t, filepath.Join(w.run, "app_qos.state"), now, "wlan2 5\n")
+	putWDTable620(t, filepath.Join(w.run, "ip_app_map.json"), now, `{}`)
+	for _, tc := range []struct{ name, rows, want string }{
+		{"仅余相互冲突的槽位", conflict, previous},
+		{"未分配槽位", primary + `{"mark_id":0,"app_qos":true}`, previous},
+		{"缺少槽位", primary + `{"app_qos":true}`, previous},
+		{"损坏开关", primary + `{"mark_id":5,"app_qos":"unknown"}`, previous},
+		{"开关为空", primary + `{"mark_id":5,"app_qos":null}`, previous},
+		{"损坏接管状态", primary + `{"mark_id":5,"app_qos":true,"sqm_enabled":2}`, previous},
+		{"弱网开关无效", primary + `{"mark_id":5,"app_qos":true,"delay_ms":10,"delay_enabled":"unknown"}`, previous},
+		{"丢包率越界", primary + `{"mark_id":5,"app_qos":true,"loss_pct":101}`, previous},
+		{"延迟精度损坏", primary + `{"mark_id":5,"app_qos":true,"delay_ms":1.5}`, previous},
+		{"抖动越界", primary + `{"mark_id":5,"app_qos":true,"jitter_ms":"5001"}`, previous},
+		{"关闭弱网不能当接管", primary + `{"mark_id":0,"app_qos":true,"delay_enabled":false,"jitter_ms":40}`, previous},
+		{"开关明确关闭", primary + `{"app_qos":false}`, ""},
+		{"旧开关明确关闭", primary + `{"app_qos":"off"}`, ""},
+		{"零明确关闭", primary + `{"app_qos":0}`, ""},
+		{"无开关兼容", primary + `{"mark_id":5}`, ""},
+		{"忽略模拟地址", `"02:5E:00:00:00:01":{"mark_id":5,"app_qos":true}`, ""},
+		{"弱网合法上限", primary + `{"mark_id":5,"app_qos":true,"delay_ms":"10000","jitter_ms":"5000","loss_pct":"100"}`, ""},
+		{"SQM接管", primary + `{"mark_id":5,"app_qos":true,"sqm_enabled":"true"}`, ""},
+		{"旧弱网接管", primary + `{"mark_id":5,"app_qos":true,"jitter_ms":20}`, ""},
+		{"丢包接管", primary + `{"mark_id":5,"app_qos":true,"delay_enabled":true,"loss_pct":"0.5"}`, ""},
+		{"冲突外有效用户", conflict + "," + valid, retained},
+		{"转交外有效用户", primary + `{"mark_id":5,"app_qos":true,"sqm_enabled":true},` + valid, retained},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			putWDTable620(t, rules, now, `{"devices":{`+tc.rows+`}}`)
+			putWDTable620(t, path, now, previous)
+			w.scripts = nil
+			err := appQosTick("wlan2")
+			b, readErr := os.ReadFile(path)
+			if (err != nil) != (tc.want == previous) || readErr != nil || string(b) != tc.want ||
+				(tc.want == previous && len(w.scripts) != 0) || (tc.want != previous && strings.Join(w.scripts, ",") != "apply_app_qos.sh") {
+				t.Errorf("调度撤销边界 err=%v read=%v plan=%q calls=%v", err, readErr, b, w.scripts)
+			}
+		})
+	}
+}
+
+// 从实际通知领取入口验证损坏不会消费事件，修复后只撤回一次。
+func TestWatchdogFresh620RetirementRetry(t *testing.T) {
+	newNatTestEnv(t).inject(t, "wlan2", htbRoot(), nil)
+	w := withQosWorld(t)
+	now := time.Now().Truncate(time.Second)
+	old := nowFn
+	nowFn = func() time.Time { return now }
+	t.Cleanup(func() { nowFn = old })
+	rules := filepath.Join(w.data, "rules.json")
+	plan := filepath.Join(w.run, "app_qos.plan")
+	dirty := filepath.Join(w.run, "app_limit.dirty")
+	state := filepath.Join(w.run, "app_qos.state")
+	const previous = "iface wlan2\ndev 5 aa:bb:cc:00:00:05\n"
+	putWDTable620(t, state, now, "wlan2 5\n")
+	putWDTable620(t, plan, now, previous)
+	putWDTable620(t, dirty, now, "")
+	putWDTable620(t, rules, now, `{"devices":{"aa:bb:cc:00:00:05":{"mark_id":5,"app_qos":null}}}`)
+	var retry appLimitRetry
+	var last time.Time
+	step := func() { retry.step(filepath.Join(w.bin, "apply_app_limits.sh"), dirty, w.data, w.run, &last) }
+	step()
+	if b, err := os.ReadFile(plan); err != nil || string(b) != previous || !last.IsZero() || retry.delay <= 0 || len(w.scripts) != 1 {
+		t.Fatalf("无法确认关闭时旧计划或重试状态丢失 plan=%q err=%v retry=%v calls=%v", b, err, retry, w.scripts)
+	}
+	if _, err := os.Stat(dirty); err != nil {
+		t.Fatalf("未保留通知 %v", err)
+	}
+	putWDTable620(t, rules, now, `{"devices":{"aa:bb:cc:00:00:05":{"mark_id":5,"app_qos":false}}}`)
+	step()
+	if len(w.scripts) != 1 {
+		t.Fatal("通知绕过退避")
+	}
+	now = now.Add(retry.delay)
+	step()
+	step()
+	if b, err := os.ReadFile(plan); err != nil || len(b) > 0 || !last.Equal(now) || retry.delay != 0 || strings.Join(w.scripts, ",") != "apply_app_limits.sh,apply_app_limits.sh,apply_app_qos.sh" {
+		t.Fatalf("确认关闭后未执行一次撤销 plan=%q err=%v retry=%v calls=%v", b, err, retry, w.scripts)
+	}
+	for _, p := range []string{dirty, dirty + ".applying"} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("已确认的通知未消费 %s %v", p, err)
 		}
 	}
 }

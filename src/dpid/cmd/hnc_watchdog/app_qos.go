@@ -220,6 +220,77 @@ func appQosNeedsCleanup(runPath string) (bool, error) {
 	return pending, nil
 }
 
+// 下发空计划会撤回所有已建队列。兼容旧版开关，同时区分未配置和损坏值。
+func appQosFlagIs(raw any, on bool) bool {
+	switch v := raw.(type) {
+	case bool:
+		return v == on
+	case float64:
+		return on && v == 1 || !on && v == 0
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true", "on", "yes", "1":
+			return on
+		case "false", "off", "no", "0":
+			return !on
+		}
+	}
+	return false
+}
+
+// DelayActive 识别弱网占用。仅在准备清空整表时，另核实目标能按
+// ./bin/tc_restore_plan.sh 和 HTTP 端的范围接管，越界值不能授权删除。
+func appQosDelayTakesOver(d map[string]any) bool {
+	if flag, ok := d["delay_enabled"]; ok && !appQosFlagIs(flag, true) {
+		return false
+	}
+	if !dataplan.DelayActive(d) {
+		return false
+	}
+	for _, field := range [...]struct {
+		key string
+		max float64
+	}{{"delay_ms", 10000}, {"jitter_ms", 5000}, {"loss_pct", 100}} {
+		raw, ok := d[field.key]
+		if !ok {
+			continue
+		}
+		n, numeric := raw.(float64)
+		if !numeric {
+			s, _ := raw.(string)
+			s = strings.TrimSpace(s)
+			if len(s) == 0 || len(s) > 32 || s[0] == '.' || s[len(s)-1] == '.' || strings.Trim(s, "0123456789.") != "" ||
+				field.key != "loss_pct" && strings.Contains(s, ".") {
+				return false
+			}
+			var err error
+			if n, err = strconv.ParseFloat(s, 64); err != nil {
+				return false
+			}
+		}
+		if n < 0 || n > field.max || field.key != "loss_pct" && float64(int(n)) != n {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *appQosRules) canRetire() bool {
+	for mac, row := range r.Devices {
+		flag, set := row["app_qos"]
+		if !set || appQosFlagIs(flag, false) {
+			continue
+		}
+		if addr, err := net.ParseMAC(mac); err == nil && len(addr) == 6 && !wdRealClient(addr.String()) {
+			continue // 模拟、全零和广播地址不拥有设备队列。
+		}
+		if !appQosFlagIs(row["sqm_enabled"], true) && !appQosDelayTakesOver(row) {
+			return false
+		}
+	}
+	return true
+}
+
 // appQosTick appLimitApplyLoop 每轮调: 关闭 → 什么都不做; 有设备开(或有残留
 // 状态要拆)→ 写计划、起 apply_app_qos.sh。
 func appQosTick(iface string) error {
@@ -265,6 +336,9 @@ func appQosTick(iface string) error {
 		if st := appQosStateFn(); !validAppQosIface(iface) || st.kind != stateActive || st.iface != iface {
 			return fmt.Errorf("QoS hotspot unavailable or changed during planning")
 		}
+	} else if !r.canRetire() {
+		// 过滤冲突槽位也可能得到空集合。无法确认关闭时保留原计划和重试通知。
+		return fmt.Errorf("cannot confirm all QoS queues are disabled or superseded")
 	}
 	if !wdTableCurrent(rulePath, ruleSource) || n > 0 && !wdTableCurrent(devPath, source) {
 		return fmt.Errorf("QoS inputs changed during planning")
