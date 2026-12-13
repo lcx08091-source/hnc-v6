@@ -973,6 +973,7 @@ device_generation() (
   if [ ! -e "$_state" ] && [ ! -L "$_state" ]; then _state="$_base/run/iface.cache"; fi
   set -- "$1" "$_base/data/devices.json" "$_net" "$_state"
   for _file in "$_base/run/devices.flat" "$_base/data/app_limits.json" "$_base/data/app_limits.flat" \
+      "$_base/data/limit_policies.json" "$_base/data/app_controls.json" "$_base/data/conn_blocks.json" \
       "$_base/run/app_limits.devs" "$_base/run/app_limits.tree" "$_base/run/app_qos.state" \
       "$_base/run/app_qos.pending" "$_base/data/clock_hwm" "$_base/data/rule_seen.v1"; do
     [ ! -L "$_file" ] || return 1
@@ -987,7 +988,8 @@ device_generation() (
     END {exit (bad || NR!=n)}
   ' || return 1
   _sums=$(sha256sum "$@") && [ "$_meta" = "$(stat -c '%d:%i:%s:%Y' "$@")" ] || return 1
-  for _file in "$_base/data/hnc.paused" "$_base/run/rule_seen.pending" "$_base/run/tc_limit_repair_$_mid"; do
+  for _file in "$_base/data/hnc.paused" "$_base/run/rule_seen.pending" "$_base/run/tc_limit_repair_$_mid" \
+      "$_base/run/tc_delay_$_mid"; do
     [ ! -e "$_file" ] && [ ! -L "$_file" ] || return 1
   done
   _digest=$(printf '%s\n%s\n' "$_meta" "$_sums" | sha256sum) || return 1

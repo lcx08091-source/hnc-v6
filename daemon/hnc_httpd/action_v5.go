@@ -625,29 +625,6 @@ func actionCleanupRules(hncDir string) actionResp {
 	return actionResp{OK: false, Status: actionStatusPartial, Error: "cleanup failed", Detail: detail}.withStep("cleanup", actionStepFailed)
 }
 
-// actionCleanupOfflineDevices · rc29
-// WebUI "清理离线设备" 按钮。
-// params:
-//
-//	include_rules · "1" 时连带规则一起清(否则保留有规则的设备)
-//
-// 返回 Detail 透传脚本的 JSON {removed, kept_with_rules, skipped_online}
-// 给前端 toast 用。
-func actionCleanupOfflineDevices(hncDir string, p map[string]string) actionResp {
-	args := []string{}
-	if p["include_rules"] == "1" || p["include_rules"] == "true" {
-		args = append(args, "--include-with-rules")
-	}
-	rc, out := runBin(hncDir, "cleanup_offline_devices.sh", args...)
-	if rc != 0 {
-		return actionResp{OK: false, Error: "cleanup_offline failed", Detail: out}
-	}
-	rulesStore.Invalidate(hncDir)
-	invalidateJSONCaches(hncDir + "/data/devices.json")
-	// stdout is JSON {"ok":true,"removed":N,...}. Pass it through as Detail.
-	return actionResp{OK: true, Detail: strings.TrimSpace(out)}
-}
-
 func actionCleanupAll(hncDir string) actionResp {
 	// v5.3.0-rc13: WebUI 的“释放所有资源”不能再执行纯 all。
 	// 纯 all 会杀掉 hnc_httpd/watchdog/hotspotd，退出重进后前端仍在但后端死亡。

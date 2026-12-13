@@ -579,7 +579,8 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 		devicesMap = map[string]interface{}{}
 	}
 
-	rulesRaw, rulesErr := s.jsonCache.read(rulesPath)
+	var cleanupRevision string
+	rulesRaw, _, rulesErr := s.jsonCache.readSnapshotVersion(rulesPath, false, &cleanupRevision)
 	rulesMap, _ := rulesRaw.(map[string]interface{})
 	rulesReady := rulesErr == nil && ruleSnapshotAvailable(rulesMap)
 	if rulesMap == nil {
@@ -866,8 +867,13 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 		}
 	}
 	s.annotateMacMerge(out, namesMap) // v5.21: randomized_mac / merge_suggestion / merged_into
+	entries := make(map[string]bool, len(deviceRules))
+	for mac := range deviceRules {
+		entries[strings.ToLower(mac)] = true
+	}
 	onlineCount := 0
 	for _, d := range out {
+		d["cleanup_has_entry"] = entries[strings.ToLower(asString(d["mac"]))]
 		if b, _ := d["online"].(bool); b {
 			onlineCount++
 		}
@@ -879,6 +885,7 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 	}
 	return http.StatusOK, map[string]interface{}{
 		"devices":                   out,
+		"cleanup_revision":          cleanupRevision,
 		"rules_available":           rulesReady,
 		"app_controls_available":    controlsAvailable,
 		"app_controls_sync_pending": controlsPending,

@@ -1,5 +1,6 @@
 #!/system/bin/sh
-# cleanup_stale_rules.sh — hotfix10
+# HNC-OFFLINE-V1
+# 无参数时按期限回收。手动模式每次只允许一个确认过的目标。
 # 清理长期未见的 devices 规则记录,防止 rules.json 无限膨胀。
 # 只删除 rules.json.devices[mac] 里的规则状态; 不删除 blacklist / whitelist / device_names。
 
@@ -11,6 +12,16 @@ if [ -f "$HNC_DIR/bin/hnc_env.sh" ]; then
     . "$HNC_DIR/bin/hnc_env.sh"
 elif [ -f "${0%/*}/hnc_env.sh" ]; then
     . "${0%/*}/hnc_env.sh"
+fi
+confirmed_mac=""
+confirmed_digest=""
+if [ "$#" != 0 ]; then
+    [ "$#" = 3 ] && [ "$1" = --confirmed-offline-v1 ] || exit 2
+    case "$2" in ''|*[!a-f0-9]*) exit 2 ;; esac
+    [ "${#2}" = 64 ] && [ "${#3}" = 17 ] &&
+        printf '%s\n' "$3" | grep -Eq '^([a-f0-9]{2}:){5}[a-f0-9]{2}$' || exit 2
+    confirmed_digest=$2
+    confirmed_mac=$3
 fi
 RULES="$HNC_DIR/data/rules.json"
 DEVICES="$HNC_DIR/data/devices.json"
@@ -74,7 +85,9 @@ csr_digest() {
 csr_policy_id() {
     local file id sig=""
     [ ! -e "$HNC_DIR/run/rule_seen.pending" ] && [ ! -L "$HNC_DIR/run/rule_seen.pending" ] || return 1
-    for file in "$HNC_DIR/data/app_limits.flat" "$HNC_DIR/data/app_limits.json" "$HNC_DIR/data/rule_seen.v1"; do
+    for file in "$HNC_DIR/data/app_limits.flat" "$HNC_DIR/data/app_limits.json" \
+        "$HNC_DIR/data/limit_policies.json" "$HNC_DIR/data/app_controls.json" "$HNC_DIR/data/conn_blocks.json" \
+        "$HNC_DIR/data/rule_seen.v1"; do
         id=-
         if [ -e "$file" ] || [ -L "$file" ]; then
             id=$(csr_digest "$file") || return 1
@@ -155,6 +168,7 @@ csr_unshared() {
     tc_app_recorded_parent "$HNC_DIR/run" "$iface" "$cid" || rc=$?
     case "$rc" in 0) return 1 ;; 1) ;; *) return 2 ;; esac
     [ ! -e "$HNC_DIR/run/tc_limit_repair_$mid" ] && [ ! -L "$HNC_DIR/run/tc_limit_repair_$mid" ] || return 2
+    [ ! -e "$HNC_DIR/run/tc_delay_$mid" ] && [ ! -L "$HNC_DIR/run/tc_delay_$mid" ] || return 1
 }
 csr_defer() { stop_cleanup 14 "$mac $1"; }
 
@@ -338,6 +352,7 @@ csr_delete_orphans() {
     [ -s "$_HC_TMP/plan" ] || return 0
     while read -r family kind owner src dst id slot assigned; do
         [ ! -e "$HNC_DIR/run/tc_limit_repair_$id" ] && [ ! -L "$HNC_DIR/run/tc_limit_repair_$id" ] || return 1
+        [ ! -e "$HNC_DIR/run/tc_delay_$id" ] && [ ! -L "$HNC_DIR/run/tc_delay_$id" ] || return 1
         # 规则快照未列出父类，但应用子树或待补挂状态仍有归属时，不动该槽。
         # 已明确换主的槽只清旧 MAC，不能因新主也用了应用策略而阻止回收。
         if [ "$assigned" = 0 ]; then
@@ -381,7 +396,11 @@ csr_prescan() {
     esac
     # 旧配置很多但近期刚使用过的热点，只需读一遍最近在线表。这里仅能保留，
     # 真正回收还要在核验代次后逐个读取，不能凭初筛结论删除。
-    if [ -e "$HNC_DIR/data/rule_seen.v1" ] || [ -L "$HNC_DIR/data/rule_seen.v1" ]; then
+    if [ -n "$confirmed_mac" ]; then
+        # 必须在规则中，且不在设备表内。allowed 和 blocked 都可能在线。
+        awk -v m="$confirmed_mac" '$1=="client" && $2==m && !$10 {print; n++} END {exit n!=1}' \
+            "$_HC_TMP/clients" > "$_HC_TMP/scan" || stop_cleanup 14 no_offline_rule
+    elif [ -e "$HNC_DIR/data/rule_seen.v1" ] || [ -L "$HNC_DIR/data/rule_seen.v1" ]; then
         hnc_rule_seen_table "$now" > "$_HC_TMP/seen" || stop_cleanup 14 last_seen_unknown
         awk -v t="$threshold" '
             FILENAME==ARGV[1] {
@@ -410,7 +429,11 @@ csr_prescan() {
 
 rules_id=$(csr_digest "$RULES") || stop_cleanup 8 unsafe_rules
 ttl_days=$(csr_ttl) || stop_cleanup 8 invalid_ttl
-[ "$ttl_days" != 0 ] || stop_cleanup 0 disabled
+if [ -n "$confirmed_mac" ]; then
+    [ "$confirmed_digest" = "${rules_id%%:*}" ] || stop_cleanup 14 unconfirmed_rules
+else
+    [ "$ttl_days" != 0 ] || stop_cleanup 0 disabled
+fi
 now=$(hnc_clock_now) && csr_time_ok "$now" || stop_cleanup 14 "clock not trustworthy"
 threshold=$((now - ttl_days * 86400))
 state="$HNC_DIR/run/hnc_state"
@@ -425,6 +448,7 @@ hotspot=$(csr_hotspot) || stop_cleanup 14 hotspot_unavailable
 read -r active iface idx <<HOTSPOT
 $hotspot
 HOTSPOT
+[ -z "$confirmed_mac" ] || [ "$active" = "ACTIVE:$iface" ] || stop_cleanup 14 inactive
 _HC_TMP=$(umask 077; mktemp -d "$HNC_DIR/run/.stale.XXXXXX") || stop_cleanup 14 snapshot_directory
 policy_id=$(csr_policy_id) || stop_cleanup 14 snapshot_changed
 # 短暂的上线刷新遇到慢速解析器时，先让出两把锁，再读取一次最新设备。
@@ -455,10 +479,12 @@ while read -r kind mac ip online mid down enabled shared qos present saved prote
     fi
     work_owner=""
     last_seen=$saved
-    if ! _hnc_clock_wall "$last_seen" || [ "$last_seen" -gt "$now" ]; then
-        skipped_no_seen=$((skipped_no_seen + 1)); continue
+    if [ -z "$confirmed_mac" ]; then
+        if ! _hnc_clock_wall "$last_seen" || [ "$last_seen" -gt "$now" ]; then
+            skipped_no_seen=$((skipped_no_seen + 1)); continue
+        fi
+        [ "$last_seen" -lt "$threshold" ] || continue
     fi
-    [ "$last_seen" -lt "$threshold" ] || continue
     # 已提交的记录不会再被下轮枚举。仅在两台设备之间释放锁，让出门禁；
     # 不提前写入看门狗的当日完成标记，不中断单台撤销和回执核实。
     if [ "$removed" -gt 0 ]; then
@@ -470,9 +496,11 @@ while read -r kind mac ip online mid down enabled shared qos present saved prote
         [ "$ttl_days" = "$(csr_ttl)" ] || csr_defer ttl_changed
     fi
     generation=$(csr_generation) || csr_defer rules_changed
-    last_seen=$(hnc_rule_seen "$mac" "$now" "$last_seen") && _hnc_clock_wall "$last_seen" ||
-        csr_defer last_seen_unknown
-    [ "$last_seen" -lt "$threshold" ] || continue
+    if [ -z "$confirmed_mac" ]; then
+        last_seen=$(hnc_rule_seen "$mac" "$now" "$last_seen") && _hnc_clock_wall "$last_seen" ||
+            csr_defer last_seen_unknown
+        [ "$last_seen" -lt "$threshold" ] || continue
+    fi
     check=0
     csr_offline || check=$?
     case "$check" in 1) skipped_online=$((skipped_online + 1)); continue ;; 0) ;; *) csr_defer offline_unknown ;; esac
@@ -485,7 +513,8 @@ while read -r kind mac ip online mid down enabled shared qos present saved prote
     # 所有读回通过后才一次性删记录，期间重新上线或配置变化都能按原意重放。
     if [ "$mid" != 0 ]; then csr_remove || csr_defer clear_failed; fi
     csr_current && csr_unshared && csr_offline && current=$(hnc_clock_now) && csr_time_ok "$current" &&
-        [ "$last_seen" -lt "$((current - ttl_days * 86400))" ] || csr_defer changed_after_clear
+        { [ "$mac" = "$confirmed_mac" ] || [ "$last_seen" -lt "$((current - ttl_days * 86400))" ]; } ||
+        csr_defer changed_after_clear
     sh "$JSON" del-device "$RULES" "$mac" "$generation" >> "$LOG" 2>&1 || csr_defer delete_failed
     rules_id=$(csr_digest "$RULES") || csr_defer lost_rules
     # 复用下一台设备及末尾孤儿检查需要的新清单做读回，不能把解析失败
@@ -494,8 +523,16 @@ while read -r kind mac ip online mid down enabled shared qos present saved prote
         csr_defer still_present
     csr_disarm || csr_defer pending_changed
     removed=$((removed + 1))
+    if [ -n "$confirmed_mac" ]; then
+        [ "$mac" = "$confirmed_mac" ] && csr_unlock || csr_defer unlock_failed
+        log "removed confirmed offline device=$mac"
+        printf 'HNC_OFFLINE_REMOVED=%s\n' "$mac"
+        exit 0
+    fi
     log "removed stale device=$mac age=$(((now - last_seen) / 86400))d ttl=${ttl_days}d"
 done < "$_HC_TMP/scan"
+# 手动清理绝不进入跨设备的孤儿标记回收。
+[ -z "$confirmed_mac" ] || stop_cleanup 14 offline_protected
 
 if [ "$removed" -gt 0 ]; then
     csr_read_marks || stop_cleanup 14 refresh_failed
