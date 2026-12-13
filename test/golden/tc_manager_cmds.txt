@@ -12,7 +12,9 @@ tc|filter add dev wlan2 ingress prio 2 protocol all matchall action mirred egres
 tc|class add dev wlan2 parent 1: classid 1:1 htb rate 1000mbit ceil 1000mbit burst 200k cburst 200k
 tc|class add dev wlan2 parent 1:1 classid 1:9999 htb rate 1000mbit ceil 1000mbit burst 200k cburst 200k
 tc|qdisc show dev wlan2
+tc|qdisc show dev wlan2
 tc|qdisc add dev wlan2 parent 1:9999 handle 9999: fq_codel target 5ms interval 100ms quantum 1514 limit 1024
+tc|qdisc show dev wlan2
 ip|link show wlan2
 ip|link show wlan2
 tc|qdisc show dev wlan2
@@ -24,7 +26,9 @@ tc|class show dev ifb0
 tc|class add dev ifb0 parent 1: classid 1:1 htb rate 1000mbit ceil 1000mbit burst 200k cburst 200k
 tc|class add dev ifb0 parent 1:1 classid 1:9999 htb rate 1000mbit ceil 1000mbit burst 200k cburst 200k
 tc|qdisc show dev ifb0
+tc|qdisc show dev ifb0
 tc|qdisc add dev ifb0 parent 1:9999 handle 9999: fq_codel target 5ms interval 100ms quantum 1514 limit 1024
+tc|qdisc show dev ifb0
 ip|link show wlan2
 ip|link show wlan2
 tc|qdisc show dev wlan2
@@ -38,12 +42,16 @@ tc|class add dev wlan2 parent 1:1 classid 1:5 htb rate 1000mbit ceil 1000mbit bu
 tc|qdisc show dev wlan2
 tc|qdisc show dev wlan2
 tc|qdisc show dev wlan2
+tc|qdisc show dev wlan2
 tc|qdisc replace dev wlan2 parent 1:5 handle 1005: netem delay 0ms limit 4167
+tc|qdisc show dev wlan2
+tc|qdisc show dev wlan2
 tc|filter del dev wlan2 parent 1: prio 105
 tc|filter add dev wlan2 parent 1: protocol ip prio 105 u32 match ip dst 192.168.43.5/32 flowid 1:5
 tc|filter del dev wlan2 parent 1: protocol all pref 1 handle 0x00850000/0x00ff0000 fw
 tc|filter add dev wlan2 parent 1: protocol all pref 1 handle 0x00850000/0x00ff0000 fw flowid 1:5
 tc|class change dev wlan2 parent 1:1 classid 1:5 htb rate 10000kbit ceil 10000kbit burst 25k cburst 25k quantum 60000
+tc|qdisc show dev wlan2
 tc|qdisc show dev wlan2
 tc|qdisc show dev wlan2
 tc|qdisc change dev wlan2 parent 1:5 handle 1005: netem delay 0ms limit 100
@@ -55,7 +63,10 @@ tc|class add dev ifb0 parent 1:1 classid 1:5 htb rate 1000mbit ceil 1000mbit bur
 tc|qdisc show dev ifb0
 tc|qdisc show dev ifb0
 tc|qdisc show dev ifb0
+tc|qdisc show dev ifb0
 tc|qdisc replace dev ifb0 parent 1:5 handle 2005: netem delay 0ms limit 4167
+tc|qdisc show dev ifb0
+tc|qdisc show dev ifb0
 tc|filter del dev ifb0 parent 1: prio 105
 tc|filter add dev ifb0 parent 1: protocol ip prio 105 u32 match ip src 192.168.43.5/32 flowid 1:5
 tc|filter del dev ifb0 parent 1: protocol all pref 1 handle 0x00850000/0x00ff0000 fw
@@ -84,10 +95,14 @@ tc|filter add dev ifb0 parent 1: protocol ip prio 105 u32 match ip src 192.168.4
 tc|filter del dev ifb0 parent 1: protocol all pref 1 handle 0x00850000/0x00ff0000 fw
 tc|filter add dev ifb0 parent 1: protocol all pref 1 handle 0x00850000/0x00ff0000 fw flowid 1:5
 tc|class show dev ifb0
+tc|qdisc show dev ifb0
 tc|qdisc replace dev ifb0 parent 1:5 handle 2005: netem delay 25ms 10ms 25% distribution normal loss 1% limit 100
 tc|qdisc show dev ifb0
+tc|qdisc show dev ifb0
 tc|class show dev wlan2
+tc|qdisc show dev wlan2
 tc|qdisc replace dev wlan2 parent 1:5 handle 1005: netem delay 25ms 10ms 25% distribution normal loss 1% limit 100
+tc|qdisc show dev wlan2
 tc|qdisc show dev wlan2
 ip|link show dev ifb0
 tc|qdisc show dev ifb0
@@ -98,29 +113,43 @@ tc|qdisc show dev wlan2
 tc|class show dev ifb0
 tc|qdisc show dev ifb0
 tc|class show dev wlan2
+tc|qdisc show dev wlan2
 tc|qdisc replace dev wlan2 parent 1:5 handle 1005: netem delay 0ms limit 100
 tc|qdisc show dev wlan2
+tc|qdisc show dev wlan2
 tc|class show dev ifb0
+tc|qdisc show dev ifb0
 tc|qdisc replace dev ifb0 parent 1:5 handle 2005: netem delay 0ms limit 100
+tc|qdisc show dev ifb0
+tc|qdisc show dev ifb0
+tc|class show dev wlan2
+tc|qdisc show dev wlan2
+tc|class show dev ifb0
 tc|qdisc show dev ifb0
 ip|link show wlan2
 ip|link show wlan2
 tc|qdisc show dev wlan2
 tc|class show dev wlan2
 tc|class show dev wlan2
-tc|class change dev wlan2 parent 1:1 classid 1:5 htb rate 10000kbit ceil 10000kbit burst 25k cburst 25k
-tc|qdisc show dev wlan2
-tc|qdisc show dev wlan2
-tc|qdisc show dev wlan2
 tc|filter del dev wlan2 parent 1: prio 105
 tc|filter add dev wlan2 parent 1: protocol ip prio 105 u32 match ip dst 192.168.43.5/32 flowid 1:5
 tc|filter del dev wlan2 parent 1: protocol all pref 1 handle 0x00850000/0x00ff0000 fw
 tc|filter add dev wlan2 parent 1: protocol all pref 1 handle 0x00850000/0x00ff0000 fw flowid 1:5
 tc|qdisc show dev wlan2
-tc|qdisc replace dev wlan2 parent 1:5 handle 1005: cake besteffort
-tc|class show dev ifb0
+tc|qdisc replace dev wlan2 parent 1:5 handle 3005: cake besteffort
+tc|qdisc show dev wlan2
+ip|link show dev ifb0
 tc|qdisc show dev ifb0
-tc|qdisc replace dev ifb0 parent 1:5 handle 2005: cake besteffort
+tc|class show dev ifb0
+tc|filter show dev wlan2 ingress
+tc|class show dev ifb0
+tc|filter del dev ifb0 parent 1: prio 105
+tc|filter add dev ifb0 parent 1: protocol ip prio 105 u32 match ip src 192.168.43.5/32 flowid 1:5
+tc|filter del dev ifb0 parent 1: protocol all pref 1 handle 0x00850000/0x00ff0000 fw
+tc|filter add dev ifb0 parent 1: protocol all pref 1 handle 0x00850000/0x00ff0000 fw flowid 1:5
+tc|qdisc show dev ifb0
+tc|qdisc replace dev ifb0 parent 1:5 handle 4005: cake besteffort
+tc|qdisc show dev ifb0
 ip|link show wlan2
 ip|link show wlan2
 tc|qdisc show dev wlan2
@@ -134,7 +163,9 @@ tc|class add dev wlan2 parent 1:1 classid 1:100 htb rate 1000mbit ceil 1000mbit 
 tc|qdisc show dev wlan2
 tc|qdisc show dev wlan2
 tc|qdisc show dev wlan2
+tc|qdisc show dev wlan2
 tc|qdisc replace dev wlan2 parent 1:100 handle 1100: netem delay 0ms limit 4167
+tc|qdisc show dev wlan2
 tc|filter del dev wlan2 parent 1: prio 101
 tc|filter add dev wlan2 parent 1: protocol ip prio 101 u32 match ip dst 192.168.43.6/32 flowid 1:100
 tc|filter del dev wlan2 parent 1: protocol all pref 1 handle 0x00810000/0x00ff0000 fw
