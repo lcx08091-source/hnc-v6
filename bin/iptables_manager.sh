@@ -144,16 +144,26 @@ IPV6_OK=0
 _IPV6_FILTER_PROBED=0
 IPV6_FILTER_OK=0
 
+# 只有内核明确不支持时可按缺能力降级。锁竞争和权限错误属于暂时无法核验。
+_ipt_probe_v6() {
+    local table=$1 err
+    if ! command -v "${IP6T%% *}" >/dev/null 2>&1; then
+        if [ -d /proc/sys/net/ipv6 ]; then echo unknown; else echo 0; fi
+    elif err=$($IP6T -t "$table" -L -n 2>&1 >/dev/null); then
+        echo 1
+    else
+        case "$err" in
+            *"Table does not exist"*|*"table does not exist"*|*"Address family not supported"*) echo 0 ;;
+            *) echo unknown ;;
+        esac
+    fi
+}
+
 ipv6_mangle_ok() {
     _ipt_resolve
     if [ "$_IPV6_PROBED" = "0" ]; then
         _IPV6_PROBED=1
-        if command -v "${IP6T%% *}" >/dev/null 2>&1 \
-            && $IP6T -t mangle -L -n >/dev/null 2>&1; then
-            IPV6_OK=1
-        else
-            IPV6_OK=0
-        fi
+        IPV6_OK=$(_ipt_probe_v6 mangle)
     fi
     [ "$IPV6_OK" = "1" ]
 }
@@ -162,12 +172,7 @@ ipv6_filter_ok() {
     _ipt_resolve
     if [ "$_IPV6_FILTER_PROBED" = "0" ]; then
         _IPV6_FILTER_PROBED=1
-        if command -v "${IP6T%% *}" >/dev/null 2>&1 \
-            && $IP6T -t filter -L -n >/dev/null 2>&1; then
-            IPV6_FILTER_OK=1
-        else
-            IPV6_FILTER_OK=0
-        fi
+        IPV6_FILTER_OK=$(_ipt_probe_v6 filter)
     fi
     [ "$IPV6_FILTER_OK" = "1" ]
 }
@@ -330,7 +335,7 @@ _sync_v6_dst_marks_for_mac() {
         }' | sort -u)
     [ -n "$_want6" ] || return 0
     _mark_short=$(printf '0x%x' $(( 0x00800000 | (mark_id << 16) )))
-    _cur6=$($IP6T -t mangle -S HNC_MARK 2>/dev/null)
+    _cur6=$($IP6T -t mangle -S HNC_MARK 2>/dev/null) || return 1
     if [ -n "$_cur6" ]; then
         for _old6 in $(printf '%s\n' "$_cur6" | awk -v mk="$mark" -v mks="$_mark_short" -v want="$_want6" "$_IPT_IP6_CANON_AWK"'
             BEGIN {
@@ -356,85 +361,84 @@ _sync_v6_dst_marks_for_mac() {
         done
     fi
     for _a6 in $_want6; do
-        if [ -n "$_cur6" ] && printf '%s\n' "$_cur6" | awk -v mk="$mark" -v mks="$_mark_short" -v a="$_a6" "$_IPT_IP6_CANON_AWK"'
-            BEGIN { target = canon_ip6(a); hit = 0 }
-            $1 == "-A" && $2 == "HNC_MARK" {
-                hm = 0; hk = 0; d = ""
-                for (i = 3; i <= NF; i++) {
-                    if ($i == "--mac-source") hm = 1
-                    if ($i == "--set-xmark" || $i == "--set-mark") {
-                        t = tolower($(i+1))
-                        if (index(t, tolower(mk)) == 1 || index(t, tolower(mks)) == 1) hk = 1
-                    }
-                    if ($i == "-d") d = $(i+1)
-                }
-                if (!hm && hk && d != "" && canon_ip6(d) == target) { hit = 1; exit }
-            }
-            END { exit !hit }'; then
-            continue
-        fi
-        $IP6T -t mangle -A HNC_MARK -d "$_a6/128" -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}" 2>/dev/null || true
+        _ipt_ensure "$IP6T" mangle HNC_MARK -A -d "$_a6/128" \
+            -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}" || return 1
     done
 }
 
+# 保留仍然生效的规则。仅当 -C 明确未找到条目时新增，并在写入后复核。
+_ipt_ensure() {
+    local cmd=$1 table=$2 chain=$3 op=$4 rc=0
+    shift 4
+    $cmd -t "$table" -C "$chain" "$@" >/dev/null 2>&1 || rc=$?
+    [ "$rc" != 0 ] || return 0
+    [ "$rc" = 1 ] || return 1
+    if [ "$op" = -I ]; then
+        $cmd -t "$table" -I "$chain" 1 "$@" || return 1
+    else
+        $cmd -t "$table" -A "$chain" "$@" || return 1
+    fi
+    $cmd -t "$table" -C "$chain" "$@" >/dev/null 2>&1 ||
+        { log "$cmd $table $chain write not verified"; return 1; }
+}
+
+# 历史版本可没有 devices.flat。已有在线快照时拒绝地址换绑、地址碰撞和跨接口复用。
+_ipt_binding_ok() {
+    local ip=$1 mac=$2 iface file="$HNC_DIR/run/devices.flat"
+    [ "$ip" != "-" ] || return 0
+    case "$ip" in ''|*[!0-9.]*) return 1 ;; esac
+    [ -f "$file" ] || file=/dev/null
+    iface=$(sed -n 's/^ACTIVE://p' "$HNC_DIR/run/hnc_state" 2>/dev/null | head -n1)
+    awk -v ip="$ip" -v mac="$mac" -v iface="$iface" '
+        BEGIN {
+            if (split(ip,a,"[.]")!=4 || a[1]==0 || a[1]==127 || a[1]+0>=224) exit 1
+            for (i=1;i<=4;i++) if (a[i]!~/^[0-9]+$/ || a[i]~/^0./ || a[i]+0>255) exit 1
+            mac=tolower(mac)
+        }
+        NF && $1!~/^#/ && ($2==ip || tolower($1)==mac) {
+            if (tolower($1)!=mac || $2!=ip || (iface!="" && $3!="" && $3!=iface)) exit 1
+        }' "$file" || { log "unverified or conflicting binding $ip ($mac)"; return 1; }
+}
+
 mark_device() {
-    local ip=$1 mac=$2 mark_id=$3
-    local mark; mark=$(hnc_dev_mark_hex "$mark_id") || return 1
-    [ -z "$ip" ] && { log "WARN: mark called with empty ip, skip"; return 1; }
-
+    local ip=$1 mac=$2 mark_id=$3 mark
+    mark=$(hnc_dev_mark_hex "$mark_id") || return 1
+    _ipt_binding_ok "$ip" "$mac" || return 1
+    ipv6_mangle_ok || [ "$IPV6_OK" = 0 ] || { log "cannot verify IPv6 mangle"; return 1; }
     log "Marking $ip ($mac) mark=${mark}/${DEV_MARK_MASK}"
+    _gc_stale_ips_for_mac "$mac" "$mark" "$ip" "$mark_id" || return 1
 
-    _gc_stale_ips_for_mac "$mac" "$mark" "$ip" "$mark_id"
-
-    # ── 清除可能的旧规则（幂等，仅限正交 xmark）──
     if [ "$ip" != "-" ]; then
-        ipt_del_all "$IPT" -t mangle -D HNC_MARK -s "$ip" -m mac --mac-source "$mac" \
-            -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}"
-        ipt_del_all "$IPT" -t mangle -D HNC_MARK -d "$ip" \
-            -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}"
+        _ipt_ensure "$IPT" mangle HNC_MARK -A -s "$ip" -m mac --mac-source "$mac" \
+            -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}" || return 1
     fi
-    ipt_dual_del_all -t mangle -D HNC_MARK \
-        -m mac --mac-source "$mac" -m mark --mark "0x0/${DEV_MARK_MASK}" \
+    # 兜底仅修改设备位。保留低 16 位 netd netId 与应用分流位。
+    set -- -m mac --mac-source "$mac" -m mark --mark "0x0/${DEV_MARK_MASK}" \
         -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}"
-
+    _ipt_ensure "$IPT" mangle HNC_MARK -A "$@" || return 1
+    if [ "$IPV6_OK" = 1 ]; then _ipt_ensure "$IP6T" mangle HNC_MARK -A "$@" || return 1; fi
     if [ "$ip" != "-" ]; then
-        # ── v4 上行：src IP + MAC（精确正交打标 [23:16]，绝不触碰低 16 位 netd netId）──
-        $IPT -t mangle -A HNC_MARK \
-            -s "$ip" -m mac --mac-source "$mac" \
-            -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}"
+        _ipt_binding_ok "$ip" "$mac" || return 1
+        _ipt_ensure "$IPT" mangle HNC_MARK -A -d "$ip" \
+            -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}" || return 1
+        _ensure_v4_stats_ip "$ip" || log "stats rule unavailable for $ip"
     fi
-
-    # ── v4+v6 上行兜底：仅 MAC（-m mark --mark 0x0/0x00ff0000 判设备位为空）──
-    ipt_dual -t mangle -A HNC_MARK \
-        -m mac --mac-source "$mac" -m mark --mark "0x0/${DEV_MARK_MASK}" \
-        -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}"
-
-    if [ "$ip" != "-" ]; then
-        # ── v4 下行：dst IP ──
-        $IPT -t mangle -A HNC_MARK \
-            -d "$ip" -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}"
-
-        # ── v4 流量统计(幂等保计数)──
-        _ensure_v4_stats_ip "$ip"
-    fi
-
-    # ── v6 下行：活跃全局/ULA 邻居 -d <ip6>/128 正交设备打标（防止缺 [23:16] 被 1:8010 抢走）──
-    _sync_v6_dst_marks_for_mac "$mac" "$mark" "$mark_id"
-
+    _sync_v6_dst_marks_for_mac "$mac" "$mark" "$mark_id" || return 1
     echo "$mark"
 }
 
 # ═══════════════════════════════════════════════════════════════
 # v3.4.11 P1-4: GC 陈旧 IP 规则
 # 参数: mac (xx:xx:xx:xx:xx:xx) / mark (0x800001 格式) / current_ip (跳过的当前 IP)
-# 行为: 扫描 HNC_MARK / HNC_STATS,删除所有不等于 current_ip 的 src/dst 规则
+# 行为: 扫描 HNC_MARK，统计规则由 ensure_stats_online 单独回收。
 # ═══════════════════════════════════════════════════════════════
 _gc_stale_ips_for_mac() {
     local mac=$1 mark=$2 cur_ip=$3 mark_id=${4:-0}
     local stale_ips ip_line mark_short
     mark_short=$(printf '0x%x' $(( 0x00800000 | (mark_id << 16) )))
 
-    stale_ips=$($IPT -t mangle -S HNC_MARK 2>/dev/null | awk -v m="$mac" -v mk="$mark" -v mks="$mark_short" '
+    ip_line=$($IPT -t mangle -S HNC_MARK 2>/dev/null) || return 1
+    stale_ips=$(printf '%s\n' "$ip_line" | awk -v m="$mac" -v mk="$mark" -v mks="$mark_short" '
         function strip_cidr(ip) { sub(/\/32$/, "", ip); return ip }
         {
             has_mac = 0; has_mark = 0; src_ip = ""; dst_ip = ""
@@ -454,7 +458,7 @@ _gc_stale_ips_for_mac() {
         }
     ' | sort -u)
 
-    # 步骤 2: 对每个非 cur_ip 的旧 IP,删除 src/dst/stats 规则
+    # 步骤 2: 对每个非 cur_ip 的旧 IP 删除设备打标，保留已重新分配地址的流量账户。
     # 注意:这里用 pipe-while 是 OK 的($IPT -D 是直接 syscall,不依赖循环内变量),
     # 但为了跟 device_detect.sh 风格一致 + 防御 ash subshell 的潜在问题,改用临时文件法
     [ -z "$stale_ips" ] && return 0
@@ -468,8 +472,6 @@ _gc_stale_ips_for_mac() {
             -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}"
         ipt_del_all "$IPT" -t mangle -D HNC_MARK -d "$old_ip" \
             -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}"
-        ipt_del_all "$IPT" -t mangle -D HNC_STATS -s "$old_ip" -j RETURN
-        ipt_del_all "$IPT" -t mangle -D HNC_STATS -d "$old_ip" -j RETURN
     done < "$_gc_tmp"
     rm -f "$_gc_tmp"
     return 0
@@ -571,49 +573,35 @@ _collect_ctrl_ips_for_mac() {
     ' | sort -u
 }
 
-blacklist_add() {
-    local ip=$1 mac=$2 _old_ips _oip
-    log "Blacklist add: $ip ($mac)"
+_ipt_blacklist_mac() {
+    local cmd=$1 mac=$2
+    _ipt_ensure "$cmd" filter HNC_CTRL -A -m mac --mac-source "$mac" -j DROP || return 1
+    # REJECT 并非所有内核可用。降级到 TCP DROP 也要确认已写入。
+    _ipt_ensure "$cmd" filter HNC_CTRL -I -m mac --mac-source "$mac" \
+        -p tcp -j REJECT --reject-with tcp-reset 2>/dev/null ||
+        _ipt_ensure "$cmd" filter HNC_CTRL -I -m mac --mac-source "$mac" -p tcp -j DROP
+}
 
+blacklist_add() {
+    local ip=${1:--} mac=$2 _old_ips _oip
+    _ipt_binding_ok "$ip" "$mac" || return 1
+    ipv6_filter_ok || [ "$IPV6_FILTER_OK" = 0 ] || { log "cannot verify IPv6 filter"; return 1; }
+    log "Blacklist add: $ip ($mac)"
+    _ipt_blacklist_mac "$IPT" "$mac" || return 1
+    if [ "$IPV6_FILTER_OK" = 1 ]; then _ipt_blacklist_mac "$IP6T" "$mac" || return 1; fi
+
+    # 恢复上游可能只持有 MAC，此时不能清空已经过 init 地址核验的有效规则。
+    [ "$ip" != "-" ] || return 0
     _old_ips=$(_collect_ctrl_ips_for_mac "$mac")
     for _oip in $_old_ips; do
-        case "$_oip" in ''|*[!0-9.]*) continue ;; esac
+        case "$_oip" in ''|*[!0-9.]*|"$ip") continue ;; esac
         ipt_del_all "$IPT" -t filter -D HNC_CTRL -s "$_oip" -m mac --mac-source "$mac" -j DROP
         ipt_del_all "$IPT" -t filter -D HNC_CTRL -s "$_oip" -j DROP
         ipt_del_all "$IPT" -t filter -D HNC_CTRL -d "$_oip" -j DROP
     done
-
-    # 清旧（幂等）
-    ipt_dual_del_all -t filter -D HNC_CTRL -m mac --mac-source "$mac" -j DROP
-    ipt_dual_del_all -t filter -D HNC_CTRL -m mac --mac-source "$mac" \
-        -p tcp -j REJECT --reject-with tcp-reset
-    ipt_dual_del_all -t filter -D HNC_CTRL -m mac --mac-source "$mac" -p tcp -j DROP
-
-    # v4+v6：MAC DROP
-    ipt_dual -t filter -A HNC_CTRL -m mac --mac-source "$mac" -j DROP
-
-    # 仅 v4：上行强制带 -m mac --mac-source 防孤儿 IP 误杀新设备，下行按 -d IP 拦截
-    case "$ip" in
-        ''|*[!0-9.]*) ;;
-        *.*.*.*)
-            ipt_del_all "$IPT" -t filter -D HNC_CTRL -s "$ip" -m mac --mac-source "$mac" -j DROP
-            ipt_del_all "$IPT" -t filter -D HNC_CTRL -s "$ip" -j DROP
-            ipt_del_all "$IPT" -t filter -D HNC_CTRL -d "$ip" -j DROP
-            $IPT -t filter -A HNC_CTRL -s "$ip" -m mac --mac-source "$mac" -j DROP
-            $IPT -t filter -A HNC_CTRL -d "$ip" -j DROP
-            ;;
-    esac
-
-    # TCP RESET 立即断现有连接（v4 + v6 独立处理，有 DROP 降级）
-    $IPT -t filter -I HNC_CTRL 1 -m mac --mac-source "$mac" \
-        -p tcp -j REJECT --reject-with tcp-reset 2>/dev/null \
-        || $IPT -t filter -I HNC_CTRL 1 -m mac --mac-source "$mac" -p tcp -j DROP
-
-    if ipv6_filter_ok; then
-        $IP6T -t filter -I HNC_CTRL 1 -m mac --mac-source "$mac" \
-            -p tcp -j REJECT --reject-with tcp-reset 2>/dev/null \
-            || $IP6T -t filter -I HNC_CTRL 1 -m mac --mac-source "$mac" -p tcp -j DROP 2>/dev/null
-    fi
+    _ipt_binding_ok "$ip" "$mac" || return 1
+    _ipt_ensure "$IPT" filter HNC_CTRL -A -s "$ip" -m mac --mac-source "$mac" -j DROP || return 1
+    _ipt_ensure "$IPT" filter HNC_CTRL -A -d "$ip" -j DROP
 }
 
 blacklist_remove() {

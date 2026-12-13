@@ -106,3 +106,35 @@ echo 99999999 > "$_life_run/stats_v6.lock/pid"
 [ "$_a" = 11 ] && [ "$_lp" = "$$" ] && _life_do init &&
     [ ! -d "$_life_run/stats_v6.lock" ] && test_pass || _life_fail
 mock_teardown
+
+_life_start "iptables mark/blacklist_add 不能把写入失败、假回执和 IPv6 读权限不足上报为已恢复"
+_life_do init; _a=$?
+printf 'aa:bb:cc:dd:ee:05\t192.0.2.5\twlan2\n' > "$_life_run/devices.flat"
+echo 'deny iptables mangle -A HNC_MARK -s 192.0.2.5' > "$_fault"
+_life_do mark 192.0.2.5 aa:bb:cc:dd:ee:05 5; _b=$?
+echo 'drop ip6tables mangle -A HNC_MARK -m mac' > "$_fault"
+_life_do mark 192.0.2.5 aa:bb:cc:dd:ee:05 5; _c=$?
+echo 'deny ip6tables mangle -L' > "$_fault"
+_life_do mark 192.0.2.5 aa:bb:cc:dd:ee:05 5; _d=$?
+echo 'drop iptables filter -A HNC_CTRL -d 192.0.2.5' > "$_fault"
+_life_do blacklist_add 192.0.2.5 aa:bb:cc:dd:ee:05; _e=$?
+rm -f "$_fault"
+[ "$_a" = 0 ] && [ "$_b" != 0 ] && [ "$_c" != 0 ] && [ "$_d" != 0 ] && [ "$_e" != 0 ] &&
+    _life_do mark 192.0.2.5 aa:bb:cc:dd:ee:05 5 &&
+    grep -q '^-A HNC_MARK -d 192.0.2.5 ' "$_v4" && grep -q '^-A HNC_MARK -m mac ' "$_v6" &&
+    _life_do blacklist_add 192.0.2.5 aa:bb:cc:dd:ee:05 &&
+    grep -q '^-A HNC_CTRL -d 192.0.2.5 ' "$_life_run/iptables.filter" && test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables 过期恢复任务不应给已换绑的 IPv4 安装旧 MAC 的限速和黑名单"
+_life_do init; _a=$?
+printf 'aa:bb:cc:dd:ee:06\t192.0.2.5\twlan2\n' > "$_life_run/devices.flat"
+_life_do mark 192.0.2.5 aa:bb:cc:dd:ee:05 5; _b=$?
+_life_do blacklist_add 192.0.2.5 aa:bb:cc:dd:ee:05; _c=$?
+[ "$_a" = 0 ] && [ "$_b" != 0 ] && [ "$_c" != 0 ] &&
+    ! grep -q '^-A HNC_MARK -d 192.0.2.5 ' "$_v4" &&
+    ! grep -q '^-A HNC_CTRL -d 192.0.2.5 ' "$_life_run/iptables.filter" &&
+    _life_do mark - aa:bb:cc:dd:ee:05 5 &&
+    _life_do blacklist_add "" aa:bb:cc:dd:ee:05 &&
+    grep -q '^-A HNC_MARK -m mac ' "$_v6" && test_pass || _life_fail
+mock_teardown
