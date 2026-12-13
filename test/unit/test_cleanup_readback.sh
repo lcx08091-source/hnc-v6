@@ -126,3 +126,42 @@ if [ "$rc" = 12 ] && [ "$(cat "$HNC_DIR/run/tc_action.lock/owner")" = "$$ v6_syn
    [ ! -e "$HNC_DIR/run/cleanup_rules.marker" ] && [ ! -s "$MOCK_LOG" ]; then test_pass
 else test_fail "清理破坏活跃写者状态"; fi
 mock_teardown
+
+# 仅在临时根停机，/proc、网络命令和 hotspotd 的 IPC 均已替换。
+clean_stop_fixture() {
+    clean_fixture
+    . "$HNC_REPO_ROOT/test/helpers/iptables_mock.sh"
+    install_iptables_mock "$MOCK_BIN_DIR"
+    for f in hnc_offload_guard hotspot_autostart tc_manager; do
+        echo "exit 0" > "$HNC_DIR/bin/$f.sh"
+    done
+    for f in app_limit.dirty app_limit.dirty.processing app_limits.tree app_limits.targets app_limits.devs; do
+        echo "wlan2 41 active" > "$HNC_DIR/run/$f"
+    done
+    echo 93842 > "$HNC_DIR/run/dpid_guard.pid"
+    echo 93843 > "$HNC_DIR/run/unmanaged.pid"
+}
+stop_run() {
+    HNC_ALLOW_FULL_STOP=1 sh "$HNC_DIR/bin/cleanup.sh" all >"$HNC_DIR/stop-answer" 2>&1
+}
+test_start "全停保留启动器锁和非托管 PID，只有全部核验成功才清多口元数据"
+clean_stop_fixture
+if run_cleanup && [ -f "$HNC_DIR/run/app_limits.targets" ] &&
+   echo 41 > "$HNC_DIR/run/tc_ifindex_wlan2" && ! stop_run &&
+   [ -e "$HNC_DIR/run/app_limits.tree" ] && [ -e "$HNC_DIR/run/app_limit.dirty.processing" ] &&
+   rm "$HNC_DIR/run/tc_ifindex_wlan2" && stop_run &&
+   [ ! -e "$HNC_DIR/run/app_limits.tree" ] && [ ! -e "$HNC_DIR/run/app_limits.targets" ] &&
+   [ ! -e "$HNC_DIR/run/app_limits.devs" ] && [ ! -e "$HNC_DIR/run/app_limit.dirty" ] &&
+   [ ! -e "$HNC_DIR/run/app_limit.dirty.processing" ] &&
+   [ "$(cat "$HNC_DIR/run/dpid_guard.pid")" = 93842 ] &&
+   [ "$(cat "$HNC_DIR/run/unmanaged.pid")" = 93843 ]; then test_pass
+else test_fail "归属核验和回收不完整 $(cat "$HNC_DIR/stop-answer" 2>/dev/null)"; fi
+mock_teardown
+
+test_start "全停元数据路径异常时保留恢复信息且不报告成功"
+clean_stop_fixture
+rm "$HNC_DIR/run/app_limits.targets"; mkdir "$HNC_DIR/run/app_limits.targets"
+if ! stop_run && [ -d "$HNC_DIR/run/app_limits.targets" ] &&
+    [ -f "$HNC_DIR/run/app_limit.dirty" ] && [ -f "$HNC_DIR/run/app_limits.tree" ]; then test_pass
+else test_fail "清理异常未保留重试标志 $(cat "$HNC_DIR/stop-answer" 2>/dev/null)"; fi
+mock_teardown
