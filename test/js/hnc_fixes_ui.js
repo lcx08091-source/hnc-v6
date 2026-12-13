@@ -657,6 +657,30 @@ cases['diagnostics-observations'] = function () {
     assert(!/已压制防绕过|硬件加速已受控|高通|100% 生效/.test(card) && /不可读|未确认/.test(card), 'BPF 不可读时错误承诺接管');
   }
   assert(JSON.stringify(a) === JSON.stringify(b), '重复处理同一份诊断应得到同一份语义');
+  // 同时显示用户目标、服务端校准值、内核读回，三者均独立于流量采样。
+  const target={...raw.devices[0],down_limit_mbps:10.001,up_limit_mbps:2.003,
+    down_calibrated_kbps:7501,down_scale_percent:75,down_kernel_ceil_kbps:7498,up_kernel_ceil_kbps:2005,
+    app_classes:[{...raw.devices[0].app_classes[0],down_limit_mbps:1.025,down_calibrated_kbps:512,down_scale_percent:50}]};
+  const renderLimit=patch=>{
+    const report=d.dpvNormalize({...raw,devices:[{...target,...patch}]});
+    return d.dpvRenderDeviceItemHtml(d.dpvNormalize(report).devices[0],'ap0');
+  };
+  const calibrated=renderLimit({});
+  assert(/限速 ↓10\.001 Mbps \/ ↑2\.003 Mbps.*校准后下行 7\.501 Mbps（75%）.*内核上限 ↓7\.498 Mbps \/ ↑2\.005 Mbps/.test(calibrated),
+    '目标、校准下行与内核读回应按顺序分别显示');
+  assert(calibrated.includes('限速 1.025 Mbps') && calibrated.split('校准后').length===2 && !calibrated.includes('校准后上行'),
+    '只能校准设备下行，不能套用到应用队列或上行');
+  const missing=renderLimit({down_kernel_ceil_kbps:0});
+  assert(missing.includes('校准后下行 7.501 Mbps（75%）') && missing.includes('内核上限 ↓— / ↑2.005 Mbps'),
+    '缺少内核读回不能拿校准值代替');
+  assert(renderLimit({down_limit_mbps:0.128,down_calibrated_kbps:64,down_scale_percent:50}).includes('校准后下行 64 Kbps（50%）') &&
+    renderLimit({down_calibrated_kbps:12001,down_scale_percent:120}).includes('校准后下行 12.001 Mbps（120%）'),'校准比例边界或小速率丢失');
+  for (const patch of [{down_limit_mbps:0},{down_calibrated_kbps:undefined,down_scale_percent:undefined},
+    ...[undefined,null,-1,0,1.5,Infinity,Number.MAX_SAFE_INTEGER+1,'7501'].map(down_calibrated_kbps=>({down_calibrated_kbps})),
+    ...[undefined,null,49,100,121,75.5,NaN,'75'].map(down_scale_percent=>({down_scale_percent}))]){
+    const body=renderLimit(patch);
+    assert(!body.includes('校准后')&&body.includes('内核上限 ↓7.498 Mbps'),'缺省或无效校准值应隐藏，内核读回应保留');
+  }
   const dev = raw.devices[0];
   dev.down_observed_kbps_ready = true;
   dev.app_classes[0].observed_kbps_ready = true;
