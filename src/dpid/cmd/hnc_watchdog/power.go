@@ -30,6 +30,7 @@ import (
 
 	"hnc.io/dpid/activity"
 	"hnc.io/dpid/runfs"
+	"hnc.io/dpid/tzlocal"
 )
 
 const (
@@ -349,18 +350,44 @@ func (c scheduleCfg) nextBoundary(now time.Time) time.Duration {
 	if !c.TimeOn || c.Start < 0 || c.End < 0 {
 		return -1
 	}
-	best := time.Duration(-1)
-	// HH:MM 是当地钟表时间，夏令时切换日不是从午夜起加固定秒数。
-	for _, m := range []int{c.Start, c.End} {
-		at := time.Date(now.Year(), now.Month(), now.Day(), m/60, m%60, 2, 0, now.Location())
-		if !at.After(now) {
-			at = at.AddDate(0, 0, 1)
+	// 与 ./bin/hotspot_schedule.sh 的本地钟表区间一致。将查询时刻
+	// 先回移两秒，避免跳时后、脚本尚未唤醒的两秒内错过边界。
+	const lag = 2 * time.Second
+	after := now.Add(-lag)
+	cursor := after
+	for {
+		_, offset := cursor.Zone()
+		_, end := cursor.ZoneBounds()
+		// 每一段时区偏移固定。仅在段内使用 24 小时换算，跨段重新计算。
+		base := tzlocal.CivilDate(cursor, 0).Add(-time.Duration(offset) * time.Second)
+		var best time.Time
+		for _, m := range []int{c.Start, c.End} {
+			at := base.Add(time.Duration(m) * time.Minute)
+			if !at.After(after) || at.Before(cursor) {
+				at = at.Add(24 * time.Hour)
+			}
+			if best.IsZero() || at.Before(best) {
+				best = at
+			}
 		}
-		if d := at.Sub(now); best < 0 || d < best {
-			best = d
+		if end.IsZero() || !end.After(cursor) || best.Before(end) {
+			return best.Sub(after)
 		}
+		// 跳过不存在的时刻，重复时段可有两条边沿。只有钟表跳变
+		// 实际改变开关状态，才需要在切换瞬间唤醒脚本。
+		if c.inWindow(end.Add(-time.Nanosecond)) != c.inWindow(end) {
+			return end.Sub(after)
+		}
+		cursor = end
 	}
-	return best
+}
+
+func (c scheduleCfg) inWindow(t time.Time) bool {
+	m := t.Hour()*60 + t.Minute()
+	if c.Start < c.End {
+		return m >= c.Start && m < c.End
+	}
+	return m >= c.Start || m < c.End
 }
 
 type hotspotScheduler struct {

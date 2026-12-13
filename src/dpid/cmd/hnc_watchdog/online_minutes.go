@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/runfs"
+	"hnc.io/dpid/tzlocal"
 )
 
 const (
@@ -102,7 +103,7 @@ func creditSplit(now time.Time, credit time.Duration) map[string]int {
 		return out
 	}
 	from := now.Add(-credit)
-	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	midnight := tzlocal.DayStart(now, 0)
 	if from.Before(midnight) {
 		before := roundMin(midnight.Sub(from))
 		if before > total {
