@@ -61,7 +61,9 @@ if [ -f "$MODDIR/bin/hnc_rollback.sh" ]; then
         echo "[HNC] rollback: upgrade busy, defer startup before migration" >> "$LOG"
         exit 75
     fi
-    if [ "$_RB" = 74 ] || [ -e "$HNC_DIR/.rollback-runtime" ] || [ -L "$HNC_DIR/.rollback-runtime" ]; then
+    if [ "$_RB" = 74 ] || [ "$_RB" -ge 128 ] ||
+        [ -e "$HNC_DIR/data/.hnc-restore-v1" ] || [ -L "$HNC_DIR/data/.hnc-restore-v1" ] ||
+        [ -e "$HNC_DIR/.rollback-runtime" ] || [ -L "$HNC_DIR/.rollback-runtime" ]; then
         echo "[HNC] rollback: recovery unresolved, defer startup before migration" >> "$LOG"
         exit 74
     fi

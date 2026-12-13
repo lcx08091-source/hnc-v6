@@ -6,6 +6,7 @@ No server is started. SIGKILL targets only the temporary shell child launched he
 The host network, real daemon PIDs and Android configuration are not touched.
 """
 
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -32,6 +33,10 @@ def read(path):
 
 def interrupt_move(home, env, destination, *args):
     """Stop this script's private session at a rename or a real helper invocation."""
+    # 隔离容器的 PID 1 可能不主动回收孤儿。只回收本次测试新建进程组中的子孙。
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:  # Linux PR_SET_CHILD_SUBREAPER
+        raise OSError(ctypes.get_errno(), "cannot adopt test children")
     shim = home / "shim"
     shim.mkdir(exist_ok=True)
     # 初次替换和恢复中的换名可能在不同的子 shell 中。新会话使每次中断只影响本次调用。
@@ -80,6 +85,11 @@ exec "$REAL_MV" "$@"
                 child.kill()
                 child.wait(timeout=2)
             child.communicate(timeout=3)
+            while True:
+                try:
+                    os.waitpid(-child.pid, 0)
+                except ChildProcessError:
+                    break
 
 
 def scenario(binary, mode):
@@ -148,6 +158,15 @@ def scenario(binary, mode):
                 result = subprocess.run(["sh", "-c", prefix], env=boot_env, timeout=5, capture_output=True)
                 assert result.returncode == expected and not result.stderr, (name, result)
 
+        def sentinel_prefix(expected):
+            body = (ROOT / "service.sh").read_text()
+            end = body.index('prune_duplicate_watchdogs "sentinel-loop"')
+            start = body.index('if [ -e "$HNC_DIR/.rollback-runtime" ]', body.rindex('check_pause', 0, end))
+            prefix = "log(){ :; }; sleep(){ exit 74; }; while :; do\n" + body[start:end] + "exit 99\ndone"
+            boot_env = dict(env, MODDIR=str(mod), HNC_DIR=str(home), LOG=str(log))
+            result = subprocess.run(["sh", "-c", prefix], env=boot_env, timeout=5, capture_output=True)
+            assert result.returncode == expected and not result.stderr, result
+
         if mode == "foreign-dirs":
             for name in (".prev", ".prev.tmp", ".prev.old", ".rollback-runtime"):
                 foreign = home / name
@@ -158,10 +177,40 @@ def scenario(binary, mode):
                 boot_prefix(74)
                 assert sentinel.read_text() == "external"
                 assert (data / "runtime_version").read_text().strip() == "6010001"
+                foreign.chmod(0)
+                try:
+                    assert command("snapshot", mod, home) == 74, name
+                finally:
+                    foreign.chmod(0o700)
+                assert sentinel.read_text() == "external"
                 sentinel.unlink()
                 foreign.rmdir()
             print("PASS", mode)
             return
+        if mode == "snapshot-publication":
+            # 模拟启动前缀收到子进程意外中断的退出码，不实际启动任何系统服务。
+            helper = mod / "bin/hnc_rollback.sh"
+            helper.write_text("#!/bin/sh\nexit 137\n")
+            boot_prefix(74)
+            shutil.copy2(SCRIPT, helper)
+            shim = home / "fault"
+            shim.mkdir()
+            mv = shim / "mv"
+            mv.write_text("""#!/bin/sh
+for target in "$@"; do :; done
+[ "$target" != "$FAULT_AT" ] || exit 1
+exec "$REAL_MV" "$@"
+""")
+            mv.chmod(0o755)
+            old_path = env["PATH"]
+            env.update(REAL_MV=shutil.which("mv"), PATH=str(shim) + ":" + old_path)
+            for name in ("rollback.observing", "runtime_version"):
+                env["FAULT_AT"] = str(data / name)
+                assert command("snapshot", mod, home) == 74
+                boot_prefix(74)
+                assert (data / "runtime_version").read_text().strip() == "6010001"
+                assert not (data / "rollback.pinned").exists()
+            env["PATH"] = old_path
 
         if mode == "first-install":
             rules.unlink()
@@ -191,6 +240,18 @@ def scenario(binary, mode):
         assert "old-secret" not in (cfg / "rules.json").read_text()
         assert read(cfg / "rules.json")["devices"][MAC]["down_mbps"] == 10
         assert read(rules)["devices"][MAC]["down_mbps"] == 2
+        if mode == "legacy-unmarked":
+            (home / ".prev/.hnc-snapshot").unlink()
+            assert command("snapshot", mod, home) == 0
+        if mode == "legacy-cut":
+            # 无摘要的历史快照只含两个可恢复文件，不包含规则、口令或计费信息。
+            (home / ".prev/.hnc-snapshot").unlink()
+            (home / ".prev/config.version").unlink()
+            shutil.rmtree(cfg)
+            cfg.mkdir(mode=0o700)
+            for filename in ("self_policy.json", "templates.json"):
+                put(cfg / filename, {"old": True})
+                put(data / filename, {"old": False})
 
         watchdog.write_text("new-watchdog\n")
         if mode in ("fallback-httpd", "both-unavailable"):
@@ -216,23 +277,73 @@ def scenario(binary, mode):
                 interrupt_move(home, env, stage / "committed", "snapshot", mod, home)
                 interrupt_move(home, env, data / "rollback.pinned", "snapshot", mod, home)
             if mode == "resume-guard":
+                helper = mod / "bin/hnc_rollback.sh"
+                saved = helper.rename(helper.with_suffix(".saved"))
+                boot_prefix(74)
+                saved.rename(helper)
                 with (run / "httpd.lock").open("a") as fd:
                     fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
                     boot_prefix(75)
+                    sentinel_prefix(74)
                 for damaged in (stage / "owner", cfg / "rules.json"):
                     alive = damaged.read_bytes()
                     damaged.write_bytes(b"corrupt")
                     boot_prefix(74)
+                    sentinel_prefix(74)
                     assert stage.is_dir() and not (data / "rollback.pinned").exists()
                     assert watchdog.read_text().strip() == "old-watchdog"
                     damaged.write_bytes(alive)
+                sentinel_prefix(99)
             assert command("snapshot", mod, home) == 3, log.read_text()
             finished = True
-        if mode == "interrupted-swap":
-            interrupt_move(home, env, home / "daemon")
-            assert not (home / "daemon").exists()
+        if mode == "legacy-cut":
+            interrupt_move(home, env, data / "templates.json")
+            assert read(data / "self_policy.json") == {"old": True}
+            assert read(data / "templates.json") == {"old": False}
+            pid = (stage / "legacy").read_text().split()[0]
+            legacy_stage = data / (".rollback-" + pid)
+            lock = run / "json.lock"
+            # 路径和 PID 字符串相同的另一代目录，也不属于此前被中断的操作。
+            for target, code in ((legacy_stage, 74), (lock, 75)):
+                saved = target.rename(target.with_suffix(".save"))
+                target.mkdir()
+                if target == lock:
+                    (lock / "pid").write_text(pid)
+                assert command("snapshot", mod, home) == code
+                assert target.is_dir()
+                if target == lock:
+                    assert (lock / "pid").read_text() == pid
+                    (lock / "pid").unlink()
+                target.rmdir()
+                saved.rename(target)
+            with (run / ".json_fd").open("a") as fd:
+                fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
+                assert command("snapshot", mod, home) == 75
+                assert (lock / "pid").read_text().strip() == pid and legacy_stage.is_dir()
+            for marker, code in ((legacy_stage / "old/.foreign", 74), (lock / ".foreign", 75)):
+                marker.write_text("private")
+                assert command("snapshot", mod, home) == code
+                assert marker.read_text() == "private" and (lock / "pid").read_text().strip() == pid
+                marker.unlink()
+            interrupt_move(home, env, data / "templates.json", "snapshot", mod, home)
+            assert command("snapshot", mod, home) == 3, log.read_text()
+            assert read(data / "templates.json") == {"old": True}
+            assert not list(data.glob(".rollback-*"))
+            finished = True
+        if mode in ("interrupted-swap", "interrupted-missing-bin", "before-config"):
+            if mode == "interrupted-missing-bin":
+                shutil.rmtree(home / "bin")
+            target = stage / "restoring" if mode == "before-config" else home / "daemon"
+            interrupt_move(home, env, target)
+            if mode != "before-config":
+                assert not (home / "daemon").exists()
+                interrupt_move(home, env, home / "daemon", "snapshot", mod, home)
             assert command("snapshot", mod, home) == 0, log.read_text()
-            assert (home / httpd).read_bytes() == binary.read_bytes() and watchdog.read_text().strip() == "new-watchdog"
+            assert (home / httpd).read_bytes() == binary.read_bytes()
+            if mode == "interrupted-missing-bin":
+                assert not (home / "bin").exists()
+            else:
+                assert watchdog.read_text().strip() == "new-watchdog"
             assert before == (rules.read_bytes(), state.read_bytes())
             assert not (home / ".rollback-runtime").exists()
         if mode == "interrupted-publish":
@@ -264,7 +375,9 @@ def scenario(binary, mode):
         assert read(rules)["hotspot_pass"] == "live-secret"
         assert read(state)["devices"][MAC]["usage"]["month_bytes"] == 99112233
         assert read(data / "remote_tokens.json") == {"token": "local-session"}
-        if mode == "both-unavailable":
+        if mode == "legacy-cut":
+            assert before == (rules.read_bytes(), state.read_bytes())
+        elif mode == "both-unavailable":
             assert before == (rules.read_bytes(), state.read_bytes())
             assert "config_restore=skipped" in read(data / "rollback.json")["reason"]
         else:
@@ -288,6 +401,7 @@ def main():
         "first-install", "busy-snapshot", "busy-json", "normal", "busy", "tampered",
         "fallback-httpd", "both-unavailable", "interrupted-swap", "interrupted-publish",
         "config-cut", "commit-cut", "resume-twice", "resume-guard", "foreign-dirs",
+        "legacy-unmarked", "before-config", "interrupted-missing-bin", "legacy-cut", "snapshot-publication",
     ):
         scenario(binary, case)
     print(f"elapsed_s {time.monotonic()-start:.3f}")
