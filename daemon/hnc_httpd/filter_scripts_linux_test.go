@@ -97,7 +97,7 @@ func filterScriptEnv(t *testing.T) (string, *server) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.HasSuffix(name, "_sync.sh") {
+		if strings.HasSuffix(name, "_sync.sh") || name == "iptables_manager.sh" {
 			b = append([]byte(`export PATH="$HNC_DIR/mock" HNC_SKIP_PATH_HARDENING=1 HNC_TEST_MODE=1
 export HNC_IPT="$HNC_DIR/mock/iptables" HNC_IP6T="$HNC_DIR/mock/ip6tables" HNC_IPT_WAIT_OVERRIDE=""
 export HNC_ENCDNS_LIST="$HNC_DIR/data/list.txt" MOCK_LOG="$HNC_DIR/mock.log"
@@ -127,6 +127,18 @@ func TestFilterShellReadback(t *testing.T) {
 			t.Fatalf("%s wanted %s %+v\n%s", label, status, r, log)
 		}
 	}
+	filterWrite(t, fault, "absent ip6tables filter -S\n")
+	run("isolation single stack", actionClientIsolationSet(s, on), "partial")
+	if err := os.Remove(fault); err != nil {
+		t.Fatal(err)
+	}
+	run("isolation recovered", actionClientIsolationSet(s, on), "verified")
+	filterWrite(t, fault, "drop iptables filter -X HNC_ISOLATE\n")
+	run("isolation cleanup lost", actionClientIsolationSet(s, off), "partial")
+	if err := os.Remove(fault); err != nil {
+		t.Fatal(err)
+	}
+	run("isolation off", actionClientIsolationSet(s, off), "verified")
 	run("whitelist on", actionWhitelistSet(dir, on), "verified")
 	run("whitelist off", actionWhitelistSet(dir, off), "verified")
 	filterWrite(t, fault, "absent ip6tables filter -S\n")

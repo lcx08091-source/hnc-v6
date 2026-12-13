@@ -39,6 +39,10 @@ type configResp struct {
 	GlobalShaperUp      string          `json:"global_shaper_up,omitempty"`
 	Autorate            *autorateStatus `json:"autorate,omitempty"`
 	RMACPolicy          *rmacPolicy     `json:"rmac_policy,omitempty"`
+	RMACAvailable       bool            `json:"rmac_policy_available"`
+	ClientIsolation     bool            `json:"client_isolation_enabled"`
+	IsolationAvailable  bool            `json:"client_isolation_available"`
+	IsolationStatus     string          `json:"client_isolation_status"`
 	// rc35: 用户维护的飞轮排除名单(VPN/代理),不含内置清单。供设置页展示/增删。
 	FlywheelExcludeUser []string `json:"flywheel_exclude_user,omitempty"`
 	// v5.18: offload 旁路兜底模式 auto(默认)| on | off, 见 bin/hnc_offload_guard.sh。
@@ -79,7 +83,7 @@ func (s *server) apiConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return
 	}
-	m, err := readControlRules(s.hncDir, nil)
+	m, rp, policyErr, err := s.readRMACConfig()
 	if os.IsNotExist(err) {
 		m = defaultRulesRoot()
 	} else if err != nil {
@@ -170,8 +174,13 @@ func (s *server) apiConfig(w http.ResponseWriter, r *http.Request) {
 		ar := s.autorate.Snapshot()
 		resp.Autorate = &ar
 	}
-	rp := loadRMACPolicy(s.hncDir)
-	resp.RMACPolicy = &rp
+	resp.ClientIsolation, resp.IsolationAvailable = isolationFlag(m)
+	resp.RMACAvailable = policyErr == nil && resp.IsolationAvailable
+	if resp.RMACAvailable {
+		rp.ClientIsolation = resp.ClientIsolation
+		resp.RMACPolicy = &rp
+	}
+	resp.IsolationStatus = clientIsolationStatus(s.hncDir, resp.ClientIsolation, resp.IsolationAvailable)
 	// rc3.1.13: 删除 config.json 覆盖分支. config.json 已弃用, 由 post-fs-data.sh
 	// 启动时单向迁移 auth_required 到 rules.json 后删除. 字段单源化让 toggle / 后端
 	// 视角永远一致, 杜绝 rc3.1.9~12 那种"前端 ON 但 middleware 不认"的 skew.

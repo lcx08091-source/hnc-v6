@@ -122,22 +122,9 @@ func rmacStatePath(hncDir string) string {
 	return filepath.Join(hncDir, "data", "rmac_guard_state.json")
 }
 
-// 只有首装缺省才启用自动继承，损坏文件不能回退为启用。
 func checkedRMACPolicy(hncDir string) (rmacPolicy, error) {
-	b, _, err := readBackupRegular(rmacPolicyPath(hncDir), mergeSnapshotMax)
-	def := defaultRMACPolicy()
-	if os.IsNotExist(err) {
-		return def, nil
-	}
-	var p *rmacPolicy
-	if err == nil {
-		err = json.Unmarshal(b, &p)
-	}
-	if err != nil || p == nil || p.AutoInherit && p.AutoInheritScore != 0 && (p.AutoInheritScore < 65 || p.AutoInheritScore > 100) {
-		def.AutoInherit = false
-		return def, errors.New("随机 MAC 策略读取失败，已暂停自动继承")
-	}
-	return normalizeRMACPolicy(*p), nil
+	p, _, err := readRMACFile(hncDir, false)
+	return p, err
 }
 
 func loadRMACPolicy(hncDir string) rmacPolicy {
@@ -311,7 +298,7 @@ func (s *server) rmacReconcile(now time.Time) {
 	rmacReconcileMu.Lock()
 	defer rmacReconcileMu.Unlock()
 
-	pol := loadRMACPolicy(s.hncDir)
+	pol, _, _ := s.readRMACPolicy()
 	nowU := now.Unix()
 
 	if s.draining.Load() {
@@ -481,7 +468,7 @@ func (s *server) rmacReconcile(now time.Time) {
 			oldName := macDisplayName(names, mf, best.OldMAC)
 
 			s.actionMu.Lock()
-			polLatest := loadRMACPolicy(s.hncDir)
+			polLatest, _, _ := s.readRMACPolicy()
 			latestRules, rulesErr := readControlRules(s.hncDir, nil)
 			blLatest := rmacBlacklistedMACSet(latestRules)
 			devLatest := readJSONMap(filepath.Join(s.hncDir, "data", "devices.json"))
@@ -616,9 +603,9 @@ var rmacExecNeighDel = func(ipStr, iface string) {
 }
 
 func actionRMACPolicySet(s *server, p map[string]string) actionResp {
-	cur, err := checkedRMACPolicy(s.hncDir)
+	cur, before, err := s.readRMACPolicy()
 	if err != nil {
-		return actionResp{Error: "read failed", Detail: err.Error()}
+		return filterRejected("read failed", err.Error())
 	}
 	if v, ok := p["auto_inherit"]; ok && strings.TrimSpace(v) != "" {
 		b, valid := parseBoolStr(v)
@@ -641,30 +628,25 @@ func actionRMACPolicySet(s *server, p map[string]string) actionResp {
 		}
 		cur.EphemeralGCMinutes = n
 	}
-	if v, ok := p["client_isolation"]; ok && strings.TrimSpace(v) != "" {
-		b, valid := parseBoolStr(v)
+	isolation := strings.TrimSpace(p["client_isolation"]) != ""
+	if isolation {
+		b, valid := parseBoolStr(p["client_isolation"])
 		if !valid {
-			return actionResp{OK: false, Error: "bad params", Detail: "invalid client_isolation"}
+			return filterRejected("bad params", "invalid client_isolation")
 		}
 		cur.ClientIsolation = b
-		if err := rulesStore.SetTop(s.hncDir, "client_isolation_enabled", b); err != nil {
-			return actionResp{OK: false, Error: "write failed", Detail: strings.TrimSpace(err.Error())}
-		}
-		rulesStore.Invalidate(s.hncDir)
-		if ap := s.currentHotspotIface(); ap != "" {
-			if st, err := os.Stat(filepath.Join(s.hncDir, "bin", "iptables_manager.sh")); err == nil && !st.IsDir() {
-				if rc, out := runBin(s.hncDir, "iptables_manager.sh", "set_isolation", ap, map[bool]string{true: "on", false: "off"}[b]); rc != 0 {
-					return actionResp{OK: false, Error: "apply failed", Detail: lastLine(strings.TrimSpace(out))}
-				}
-			}
-		}
 	}
-	cur = normalizeRMACPolicy(cur)
-	if err := saveRMACPolicy(s.hncDir, cur); err != nil {
-		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
+	cur, r := s.commitRMACPolicy(before, normalizeRMACPolicy(cur), isolation)
+	if !r.OK {
+		return r
 	}
-	s.triggerRMACReconcileAsync()
-	return actionResp{OK: true, Detail: "rmac policy saved"}
+	if !isolation || p["auto_inherit"] != "" || p["auto_inherit_score"] != "" || p["ephemeral_gc_minutes"] != "" {
+		s.triggerRMACReconcileAsync()
+	}
+	if isolation {
+		return s.applyClientIsolation(cur.ClientIsolation)
+	}
+	return r
 }
 
 // actionRMACTrust 保留兼容入口(幂等标记为已知设备)

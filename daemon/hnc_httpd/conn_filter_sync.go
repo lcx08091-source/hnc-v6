@@ -206,12 +206,15 @@ func (s *server) connBlockRefresh() {
 	if s.draining.Load() || !s.actionMu.TryLock() {
 		return
 	}
-	defer s.actionMu.Unlock()
-	s.retryEncdns(time.Now())
-	connBlockMu.Lock()
-	r := s.connBlockApplyLocked(false)
-	connBlockMu.Unlock()
-	if r.stepState("config") == actionStepVerified && r.stepState("firewall") != actionStepSkipped {
-		s.refreshDNSTKBlocklist(time.Now())
-	}
+	func() {
+		defer s.actionMu.Unlock()
+		s.retryEncdns(time.Now())
+		connBlockMu.Lock()
+		r := s.connBlockApplyLocked(false)
+		connBlockMu.Unlock()
+		if r.stepState("config") == actionStepVerified && r.stepState("firewall") != actionStepSkipped {
+			s.refreshDNSTKBlocklist(time.Now())
+		}
+	}()
+	s.retryClientIsolation(time.Now())
 }

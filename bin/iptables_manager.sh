@@ -1052,10 +1052,15 @@ case "$1" in
         . "$HNC_DIR/bin/hnc_filter_verify.sh" || exit 14
         hncf_simple HNC_ISOLATE "$2" "$3"
         rc=$?
-        if [ "$rc" != 0 ]; then
-            log "client isolation unavailable or unverified rc=$rc"
-            echo "ISOLATION=unverified rc=$rc"
-        fi
+        case "$rc" in
+            0) case "$3" in
+                   1|on|true) echo "ISOLATION=on iface=$2" ;;
+                   *) echo "ISOLATION=off" ;;
+               esac ;;
+            8) echo "ISOLATION=partial ipv6_filter=unsupported" ;;
+            *) log "client isolation unavailable or unverified rc=$rc"
+               echo "ISOLATION=unverified rc=$rc" ;;
+        esac
         exit "$rc" ;;
     ensure_stats_online) ensure_stats_online ;;
     stats_all)         stats_all ;;
