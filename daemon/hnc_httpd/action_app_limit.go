@@ -26,7 +26,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -87,7 +89,10 @@ func actionAppLimitSet(hncDir string, p map[string]string) actionResp {
 	appLimitMu.Lock()
 	defer appLimitMu.Unlock()
 
-	file := loadAppLimits(hncDir)
+	file, err := readAppLimits(hncDir)
+	if err != nil {
+		return actionResp{OK: false, Status: actionStatusFailed, Error: "read failed", Detail: err.Error()}
+	}
 	// Replace if exists, else append.
 	found := false
 	for i := range file.Items {
@@ -115,15 +120,12 @@ func actionAppLimitSet(hncDir string, p map[string]string) actionResp {
 		file.Items = filtered
 	}
 	if err := saveAppLimits(hncDir, file); err != nil {
-		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
+		return appLimitSaveFailure(err)
 	}
-	// Kick the shell limiter to apply now instead of waiting for the next
-	// watchdog tick. Non-fatal if missing.
-	go triggerAppLimitApply(hncDir)
 	if rate == 0 {
-		return actionResp{OK: true, Detail: fmt.Sprintf("cleared %s/%s", mac, appID)}
+		return appLimitPending(hncDir, fmt.Sprintf("cleared %s/%s", mac, appID))
 	}
-	return actionResp{OK: true, Detail: fmt.Sprintf("set %s/%s = %.2f Mbps", mac, appID, rate)}
+	return appLimitPending(hncDir, fmt.Sprintf("set %s/%s = %.2f Mbps", mac, appID, rate))
 }
 
 // actionAppLimitClear removes one or all app limits for a MAC.
@@ -136,11 +138,17 @@ func actionAppLimitClear(hncDir string, p map[string]string) actionResp {
 		return actionResp{OK: false, Error: "bad params", Detail: "invalid mac"}
 	}
 	appID := strings.TrimSpace(p["app_id"])
+	if appID != "" && !validAppID(appID) {
+		return actionResp{OK: false, Error: "bad params", Detail: "invalid app_id"}
+	}
 
 	appLimitMu.Lock()
 	defer appLimitMu.Unlock()
 
-	file := loadAppLimits(hncDir)
+	file, err := readAppLimits(hncDir)
+	if err != nil {
+		return actionResp{OK: false, Status: actionStatusFailed, Error: "read failed", Detail: err.Error()}
+	}
 	before := len(file.Items)
 	filtered := file.Items[:0]
 	for _, it := range file.Items {
@@ -154,39 +162,110 @@ func actionAppLimitClear(hncDir string, p map[string]string) actionResp {
 	}
 	file.Items = filtered
 	if err := saveAppLimits(hncDir, file); err != nil {
-		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
+		return appLimitSaveFailure(err)
 	}
 	removed := before - len(file.Items)
-	go triggerAppLimitApply(hncDir)
-	return actionResp{OK: true, Detail: fmt.Sprintf("cleared %d entry(s)", removed)}
+	return appLimitPending(hncDir, fmt.Sprintf("cleared %d entry(s)", removed))
 }
 
-// loadAppLimits reads the JSON file. Returns an empty file struct when
-// the file is missing or malformed.
+// 旧版只读调用方在损坏时不执行任何应用限速。修改入口须使用 readAppLimits，
+// 防止将读取失败或损坏的配置以空列表写回。
 func loadAppLimits(hncDir string) AppLimitFile {
-	path := filepath.Join(hncDir, appLimitsJSONRelPath)
-	out := AppLimitFile{Version: 1, Items: []AppLimitItem{}}
-	b, err := os.ReadFile(path)
+	file, err := readAppLimits(hncDir)
 	if err != nil {
-		return out
+		return AppLimitFile{Version: 1, Items: []AppLimitItem{}}
 	}
-	var f AppLimitFile
+	return file
+}
+
+const appLimitConfigMaxBytes = 1 << 20
+
+func readAppLimits(hncDir string) (AppLimitFile, error) {
+	b, err := readDPIRulesFile(filepath.Join(hncDir, appLimitsJSONRelPath), appLimitConfigMaxBytes)
+	if os.IsNotExist(err) {
+		return AppLimitFile{Version: 1, Items: []AppLimitItem{}}, nil
+	}
+	if err != nil {
+		return AppLimitFile{}, err
+	}
+	var f *AppLimitFile
 	if err := json.Unmarshal(b, &f); err != nil {
-		return out
+		return AppLimitFile{}, err
+	}
+	if f == nil || f.Version < 0 || f.Version > 1 {
+		return AppLimitFile{}, errors.New("app_limits.json 格式或版本无效")
+	}
+	seen := make(map[string]bool, len(f.Items))
+	for i := range f.Items {
+		it := &f.Items[i]
+		it.MAC = canonMAC(it.MAC)
+		key := appLimitOwnerKey(it.MAC, it.AppID)
+		if it.MAC == "" || !validAppID(it.AppID) || it.DownMbps < 0 || it.DownMbps > 10000 || seen[key] {
+			return AppLimitFile{}, fmt.Errorf("app_limits.json 第 %d 项无效或重复", i+1)
+		}
+		seen[key] = true
 	}
 	if f.Items == nil {
 		f.Items = []AppLimitItem{}
 	}
-	return f
+	return *f, nil
 }
 
-// saveAppLimits writes BOTH the canonical JSON and the flat shell-readable
-// companion file. Atomic via tmp+rename.
-// saveAppLimits 原子提交两份文件 (JSON + flat).
-//
-// rc30.12.14: 改成事务式提交 - 两个 .tmp 都写成功后, 才依次 rename.
-// 老逻辑 JSON 先 rename, flat 写失败 return nil (best-effort), 导致两份文件不一致 -
-// 配置 "显示成功" 但 shell 限速读 flat 仍是旧值, UI 与实际行为脱节.
+var errAppLimitRollback = errors.New("应用限速配置恢复失败")
+
+func appLimitSaveFailure(err error) actionResp {
+	r := actionResp{OK: false, Error: "write failed", Status: actionStatusFailed, Detail: err.Error()}
+	if errors.Is(err, errAppLimitRollback) {
+		r.Status = actionStatusPartial
+		r.Steps = map[string]string{"config": actionStepPartial, "rollback": actionStepFailed, "watchdog": actionStepSkipped}
+	}
+	return r
+}
+
+// appLimitFlatBytes 供手动设置与整机恢复共用，保证 shell 伴生文件一致。
+func appLimitFlatBytes(file AppLimitFile) []byte {
+	var flat []byte
+	for _, it := range file.Items {
+		if it.DownMbps <= 0 {
+			continue
+		}
+		flat = append(flat, []byte(fmt.Sprintf("%s %s %g\n", it.MAC, it.AppID, it.DownMbps))...)
+	}
+
+	return flat
+}
+
+// 只在启动时从有效的配置源恢复伴生文件。不会把损坏的 JSON 或旧版
+// 仅存的 flat 当作空配置，也不在每次读取时反复触发同步。
+func repairAppLimitFlat(hncDir string) error {
+	appLimitMu.Lock()
+	defer appLimitMu.Unlock()
+	if _, err := os.Lstat(filepath.Join(hncDir, appLimitsJSONRelPath)); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	file, err := readAppLimits(hncDir)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(hncDir, appLimitsFlatRelPath)
+	old, err := readDPIRulesFile(path, appLimitConfigMaxBytes)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	want := appLimitFlatBytes(file)
+	if err == nil && bytes.Equal(old, want) {
+		return nil
+	}
+	if err := writeFileAtomicWithPerm(path, want, 0644); err != nil {
+		return err
+	}
+	return triggerAppLimitApply(hncDir)
+}
+
+// 先同步两个临时文件，再依次发布。第二次发布失败时恢复先前的 JSON。
 func saveAppLimits(hncDir string, file AppLimitFile) error {
 	if err := os.MkdirAll(filepath.Join(hncDir, "data"), 0o755); err != nil {
 		return err
@@ -198,15 +277,12 @@ func saveAppLimits(hncDir string, file AppLimitFile) error {
 	if err != nil {
 		return fmt.Errorf("marshal json: %w", err)
 	}
+	if len(jb) > appLimitConfigMaxBytes {
+		return errors.New("app_limits.json 超过大小限制")
+	}
 
 	// 2) 准备 flat 数据
-	var flat []byte
-	for _, it := range file.Items {
-		if it.DownMbps <= 0 {
-			continue
-		}
-		flat = append(flat, []byte(fmt.Sprintf("%s %s %g\n", it.MAC, it.AppID, it.DownMbps))...)
-	}
+	flat := appLimitFlatBytes(file)
 
 	// 3) 两份唯一临时文件都写盘并落盘同步
 	jpath := filepath.Join(hncDir, appLimitsJSONRelPath)
@@ -222,31 +298,59 @@ func saveAppLimits(hncDir string, file AppLimitFile) error {
 		return fmt.Errorf("write flat tmp: %w", err)
 	}
 
-	// 4) 两个 tmp 都成功 -> 依次 rename. JSON 先 rename 因为读者用 JSON, flat 是 shell 用的次要副本.
-	//    rename 是 POSIX 原子操作, 两步之间窗口极短.
+	// 两份临时文件都已同步。再准备旧 JSON 的恢复副本，避免第二次 rename
+	// 失败后才遇到磁盘空间不足。进程断电窗口由启动时的 flat 重建路径处理。
+	defer os.Remove(jtmp)
+	defer os.Remove(ftmp)
+	old, oldErr := readDPIRulesFile(jpath, appLimitConfigMaxBytes)
+	if oldErr != nil && !os.IsNotExist(oldErr) {
+		return fmt.Errorf("read old app limits: %w", oldErr)
+	}
+	var rollback string
+	if oldErr == nil {
+		rollback, err = createSyncedTempFile(jpath, old, 0644)
+		if err != nil {
+			return fmt.Errorf("prepare app limits rollback: %w", err)
+		}
+		defer os.Remove(rollback)
+	}
 	if err := os.Rename(jtmp, jpath); err != nil {
-		_ = os.Remove(jtmp)
-		_ = os.Remove(ftmp)
 		return fmt.Errorf("rename json: %w", err)
 	}
 	if err := os.Rename(ftmp, fpath); err != nil {
-		// JSON 已经 commit, flat rename 失败. 不删 JSON (它是 source of truth).
-		// 报错让上层知道 flat 落后, 下次 saveAppLimits 会重新写.
-		_ = os.Remove(ftmp)
-		return fmt.Errorf("rename flat (json committed, flat lagged): %w", err)
+		var restoreErr error
+		if rollback == "" {
+			restoreErr = os.Remove(jpath)
+		} else {
+			restoreErr = os.Rename(rollback, jpath)
+		}
+		if restoreErr != nil {
+			return fmt.Errorf("%w: rename flat: %v, rollback: %v", errAppLimitRollback, err, restoreErr)
+		}
+		return fmt.Errorf("rename flat (json restored): %w", err)
 	}
 	return nil
 }
 
-// triggerAppLimitApply touches a marker file the watchdog can poll, so
-// the next tick applies fresh rules without waiting up to 30s.
-//
-// rc30.12.14: 从 os.Create 改成 WriteFile, 不留 FD 悬挂.
-// (老代码 _, _ = os.Create(marker) 返回 *os.File 但没 Close, 长期运行积累 FD 泄漏)
-func triggerAppLimitApply(hncDir string) {
+// 只通知看门狗，不等待或假定内核规则已生效。原子替换不跟随旧标记的符号链接。
+func triggerAppLimitApply(hncDir string) error {
 	marker := filepath.Join(hncDir, "run", "app_limit.dirty")
-	_ = os.MkdirAll(filepath.Dir(marker), 0o755)
-	_ = os.WriteFile(marker, []byte{}, 0o644)
+	if err := os.MkdirAll(filepath.Dir(marker), 0755); err != nil {
+		return err
+	}
+	return writeFileAtomicWithPerm(marker, nil, 0644)
+}
+
+func appLimitPending(hncDir, detail string) actionResp {
+	r := actionResp{OK: true, Status: actionStatusPendingSync, Detail: detail, Steps: map[string]string{"config": actionStepApplied, "watchdog": actionStepPending}}
+	if err := triggerAppLimitApply(hncDir); err != nil {
+		r.OK = false
+		r.Status = actionStatusPartial
+		r.Error = "watchdog notification failed"
+		r.Detail = "配置已保存，未能通知看门狗：" + err.Error()
+		r.Steps["watchdog"] = actionStepFailed
+	}
+	return r
 }
 
 // loadAppLimitMapsWithUserRules 将 data/dpi_user_rules.json 用户纠正规则(含 user:xxx 自定义应用)
@@ -362,7 +466,11 @@ func loadAppLimitMapsWithUserRules(hncDir string, names map[string]ipName, now t
 // v5.20: 每条附 ips_total / ips_shared_skipped / ips_limited / ip_stats_source
 // (见 app_limit_shared.go); 顶层 include_shared_ips 反映逃生口开关。
 func (s *server) apiAppLimits(w http.ResponseWriter, r *http.Request) {
-	file := loadAppLimits(s.hncDir)
+	file, err := readAppLimits(s.hncDir)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"ok": false, "error": "应用限速配置读取失败", "items": []appLimitView{}})
+		return
+	}
 	realN := len(file.Items)
 	include := appLimitIncludeShared(s.hncDir)
 	items := s.simMergeAppLimits(file.Items) // 模拟环境; 关闭时原样

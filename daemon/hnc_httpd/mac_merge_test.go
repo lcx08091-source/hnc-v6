@@ -309,7 +309,7 @@ func (f *fakeMergeOps) persistOfflineRule(mac string, r ruleState) error {
 }
 
 func (f *fakeMergeOps) syncConnBlocks() error { f.connSyncs++; return nil }
-func (f *fakeMergeOps) syncAppLimits()        { f.appSyncs++ }
+func (f *fakeMergeOps) syncAppLimits() error  { f.appSyncs++; return nil }
 
 // mmFixture 一台"旧 MAC 上配了一切"的设备 + 刚连上的新随机 MAC + 一台无关设备。
 func mmFixture(t *testing.T) (string, *server, *fakeMergeOps) {
