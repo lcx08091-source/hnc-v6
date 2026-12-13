@@ -273,6 +273,12 @@ func main() {
 		return
 	}
 
+	// 先注册，再启动任何会 fork 子进程的服务。直到退出前持续接收重复
+	// SIGTERM，避免第二次信号绕过 DNS 撤销、持久化与等待子进程的过程。
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
+
 	// 启动急救: 在写入 run/httpd.pid 之前执行 EXDEV 安全的 run/ 抢救迁移与孤儿 .tmp 清理
 	rescueRunTmpfs(*flagHNCDir)
 
@@ -373,18 +379,14 @@ func main() {
 		startLoop("loopback_http", func(stop <-chan struct{}) { serveLoopback(stop, loopbackSrv, net.Listen) }, true)
 	}
 
-	// 信号处理
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-
 	// 远程端口的监听失败由 remoteListener 自己重试(v5.33 前 8443 起不来会 log.Fatalf
 	// 让整个进程退出, 本机 8444 也跟着没了), 这里只等信号。
 	sig := <-sigCh
-	signal.Stop(sigCh)
 	log.Printf("received signal %v, shutting down", sig)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	srv.draining.Store(true)
+	httpCommands.stop()
 	stopLocal()
 	close(stopCh) // 通知所有 goroutine 停止(SaveLoop/PhoneUsageLoop/AppUsageLoop 做最后一次 Flush; remoteListener 关远程端口)
 	// DPI v2: 同步撤掉 DNS 接管的 DNAT(不等 goroutine —— 进程马上退出, 规则留着会让热点设备解析失败)
@@ -404,13 +406,14 @@ func main() {
 	srv.closeCoreHub(hub)
 	waitDone := make(chan struct{})
 	go func() {
+		httpCommands.wait()
 		shutdownWG.Wait()
 		close(waitDone)
 	}()
 	select {
 	case <-waitDone:
 	case <-ctx.Done():
-		log.Printf("WARN: timed out waiting for persistence loops on shutdown")
+		log.Printf("WARN: timed out waiting for helpers or persistence loops on shutdown")
 	}
 	srv.flushCriticalStateOnShutdown(time.Now())
 	log.Printf("shutdown complete")
@@ -481,6 +484,10 @@ func setupLog(hncDir string) {
 // accessLogMiddleware 记录每个请求的基本信息
 // 不记录请求 body(量大),不记录 cookie 明文(只记前 8 字符做识别)
 func accessLogMiddleware(next http.Handler) http.Handler {
+	return accessLogWithLogger(next, log.Default())
+}
+
+func accessLogWithLogger(next http.Handler, logger *log.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rw := &loggingResponseWriter{ResponseWriter: w, status: 200}
@@ -489,11 +496,11 @@ func accessLogMiddleware(next http.Handler) http.Handler {
 		defer func() {
 			if p := recover(); p != nil {
 				rw.status = 500
-				log.Printf("PANIC %s %s %s: %v", r.RemoteAddr, r.Method, r.URL.Path, p)
+				logger.Printf("PANIC %s %s %s: %T", sanitizeField(r.RemoteAddr), sanitizeField(r.Method), sanitizeField(r.URL.Path), p)
 				http.Error(rw, "internal error", http.StatusInternalServerError)
 			}
-			log.Printf("%s %s %s %d %s",
-				ipOnly(r.RemoteAddr), r.Method, r.URL.Path, rw.status, time.Since(start))
+			logger.Printf("%s %s %s %d %s",
+				sanitizeField(ipOnly(r.RemoteAddr)), sanitizeField(r.Method), sanitizeField(r.URL.Path), rw.status, time.Since(start))
 		}()
 		next.ServeHTTP(rw, r)
 	})

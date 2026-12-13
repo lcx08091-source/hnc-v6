@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"syscall"
 	"time"
 )
@@ -78,6 +79,14 @@ func publishHTTPPID(path string) (func(), error) {
 
 // 避免 root 跟随既有日志软链接，遇到 FIFO 不阻塞启动。
 func openHTTPLog(path string) (*os.File, error) {
+	if err := backupDirCheck(filepath.Dir(path), false); err != nil {
+		return nil, err
+	}
+	if st, err := os.Lstat(path); err == nil && !st.Mode().IsRegular() {
+		return nil, errors.New("unsafe log target")
+	} else if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, err
@@ -86,9 +95,19 @@ func openHTTPLog(path string) (*os.File, error) {
 	if err != nil || !st.Mode().IsRegular() {
 		_ = f.Close()
 		if err == nil {
-			err = errors.New("httpd.log is not regular")
+			err = errors.New("log is not regular")
 		}
 		return nil, err
+	}
+	if file, ok := st.Sys().(*syscall.Stat_t); ok && file.Nlink != 1 {
+		_ = f.Close()
+		return nil, errors.New("unexpected log link count")
+	}
+	if st.Mode().Perm()&0077 != 0 {
+		if err := f.Chmod(0600); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 	}
 	return f, nil
 }

@@ -36,7 +36,7 @@ func auditLog(hncDir, tid, action string, params map[string]string, result, deta
 	defer auditMu.Unlock()
 
 	logDir := filepath.Join(hncDir, "logs")
-	_ = os.MkdirAll(logDir, 0755)
+	_ = os.MkdirAll(logDir, 0700)
 	path := filepath.Join(logDir, "audit.log")
 
 	ts := time.Now().Format("2006-01-02 15:04:05")
@@ -59,7 +59,11 @@ func auditLog(hncDir, tid, action string, params map[string]string, result, deta
 		var sb strings.Builder
 		for _, k := range keys {
 			sb.WriteString(" ")
-			sb.WriteString(k)
+			if sb.Len() >= 2048 {
+				sb.WriteString("...")
+				break
+			}
+			sb.WriteString(sanitizeField(k))
 			sb.WriteString("=")
 			sb.WriteString(sanitizeField(params[k]))
 		}
@@ -72,9 +76,9 @@ func auditLog(hncDir, tid, action string, params map[string]string, result, deta
 	}
 
 	line := fmt.Sprintf("[%s] tid=%s action=%s%s result=%s%s\n",
-		ts, tidShort, action, paramStr, result, detailStr)
+		ts, sanitizeField(tidShort), sanitizeField(action), paramStr, sanitizeField(result), detailStr)
 
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	f, err := openHTTPLog(path)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "audit: open %s: %v\n", path, err)
 		return
@@ -96,11 +100,22 @@ func auditLog(hncDir, tid, action string, params map[string]string, result, deta
 // 字符切一半 → 日志查看器 (less / tail) 显示乱码 �. 中文 3 字节, emoji 4 字节,
 // 概率 ~50%. 改成: 256 字节内找最后一个完整 UTF-8 字符边界.
 func sanitizeField(s string) string {
+	if len(s) > 256 {
+		cut := 256
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut] + "..."
+	}
 	s = strings.ReplaceAll(s, "\n", "\\n")
 	s = strings.ReplaceAll(s, "\r", "\\r")
-	s = strings.ReplaceAll(s, "\t", " ")
-	if len(s) > 256 {
-		// 往左找合法 RuneStart, 至少能保证截断后是合法 UTF-8 序列
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		return r
+	}, s)
+	if len(s) > 259 {
 		cut := 256
 		for cut > 0 && !utf8.RuneStart(s[cut]) {
 			cut--

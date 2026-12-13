@@ -37,7 +37,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"hnc.io/dpid/procfind"
 
@@ -1188,14 +1187,7 @@ func validateRate(r string) error {
 	return nil
 }
 
-// execWaitDelay v5.11: 子进程被 ctx 超时杀掉后, 最多再等多久让 I/O 管道收尾。
-//
-// 原因: exec.CommandContext 超时只 kill 直接子进程(sh / 脚本解释器), 脚本
-// fork 出的孙进程(tc / iptables / sleep / cmd wifi …)继承了 stdout 管道,
-// CombinedOutput 的 Wait 会一直等到管道 EOF —— 超时形同虚设。handleAction
-// 持 s.actionMu 调用 runBin, 一个卡住的孙进程就能让之后所有 /api/action 永久
-// 排队。设置 Cmd.WaitDelay(Go ≥1.20)后, 超时再过 execWaitDelay 强制关闭管道
-// 返回, 孙进程自生自灭, 锁得以释放。
+// 直接子进程结束后，持有其输出管道的后代也必须在此期限内退出。
 const (
 	execWaitDelay = 2 * time.Second
 	hncExecPATH   = "/system/bin:/system/xbin:/vendor/bin:/usr/bin:/bin:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:/data/local/hnc/bin"
@@ -1219,34 +1211,17 @@ func hardenCmd(cmd *exec.Cmd) *exec.Cmd {
 // Do not route ELF helpers through "sh"; Android will report syntax/ELF errors
 // and callers may silently lose important side effects such as offload notify.
 func runExe(hncDir, name string, args ...string) (int, string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	path := filepath.Join(hncDir, "bin", name)
-	cmd := hardenCmd(exec.CommandContext(ctx, path, args...))
-	cmd.Env = hubAppendAndroidEnv(
-		"HNC_DIR="+hncDir,
-		"HNC="+hncDir,
-		"PATH="+hncExecPATH,
-	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		// v5.11: 先判超时 —— 被 ctx kill 的进程同样返回 *ExitError(ExitCode -1),
-		// 旧顺序让 "timeout after 5s" 分支永远到不了, 调用方只看到 rc=-1。
-		if ctx.Err() == context.DeadlineExceeded {
-			return 124, "timeout after 5s"
-		}
-		if ee, ok := err.(*exec.ExitError); ok {
-			return ee.ExitCode(), string(out)
-		}
-		return -1, err.Error() + "\n" + string(out)
-	}
-	return 0, string(out)
+	parent, done := httpCommands.acquire()
+	defer done()
+	return execHelper(parent, hncDir, name, args, false, 5, commandTextLimit)
 }
 
 // runBin exec "sh <hncDir>/bin/<script>" with args, 返回 (rc, combined_output)
 // 绝对不做 shell 字符串拼接, args 直接作为 argv 传入
 func runBin(hncDir, script string, args ...string) (int, string) {
-	return runBinContext(context.Background(), hncDir, script, args...)
+	parent, done := httpCommands.acquire()
+	defer done()
+	return runBinContext(parent, hncDir, script, args...)
 }
 
 // runBinContext 保留统一脚本超时，允许调用方取消自己的任务。
@@ -1263,7 +1238,9 @@ func runBinContext(parent context.Context, hncDir, script string, args ...string
 }
 
 func runBinInner(hncDir, script string, args ...string) (int, string) {
-	return runBinInnerContext(context.Background(), hncDir, script, args...)
+	parent, done := httpCommands.acquire()
+	defer done()
+	return runBinInnerContext(parent, hncDir, script, args...)
 }
 
 func runBinInnerContext(parent context.Context, hncDir, script string, args ...string) (int, string) {
@@ -1291,50 +1268,7 @@ func runBinInnerContext(parent context.Context, hncDir, script string, args ...s
 	case "json_doctor.sh":
 		timeoutSec = 20
 	}
-	ctx, cancel := context.WithTimeout(parent, time.Duration(timeoutSec)*time.Second)
-	defer cancel()
-	cmdArgs := append([]string{hncDir + "/bin/" + script}, args...)
-	cmd := hardenCmd(exec.CommandContext(ctx, "sh", cmdArgs...)) // v5.11: WaitDelay, 见 execWaitDelay
-	cmd.Env = hubAppendAndroidEnv(
-		"HNC_DIR="+hncDir,
-		"HNC="+hncDir, // rc3: json_set.sh / 其他脚本用 $HNC 不是 $HNC_DIR
-		"PATH="+hncExecPATH,
-	)
-	out, err := cmd.CombinedOutput()
-	rc := 0
-	if err != nil {
-		// v5.11: 先判超时(同 runExe): 被 kill 的 sh 也是 *ExitError, 旧顺序下
-		// 超时只会得到 rc=-1, "timeout after Ns" 分支是死代码。
-		if ctx.Err() == context.DeadlineExceeded {
-			return 124, "timeout after " + strconv.Itoa(timeoutSec) + "s"
-		} else if ctx.Err() == context.Canceled {
-			return 125, "command canceled"
-		} else if ee, ok := err.(*exec.ExitError); ok {
-			rc = ee.ExitCode()
-		} else {
-			rc = -1
-		}
-	}
-	s := string(out)
-	// rc3.1.14 修 P3 (review): 1024 字节硬切可能切坏多字节 UTF-8 (中文 3B/字),
-	// 前端 JSON.parse 撞到无效 UTF-8 序列直接报 "JSON parse error", 用户看不到本应的
-	// 中文错误信息. 改成往左退到合法 RuneStart.
-	if len(s) > 1024 {
-		cut := 1024
-		for cut > 0 && !utf8.RuneStart(s[cut]) {
-			cut--
-		}
-		// rc2 修 G6: cut==0 极端 fallback (病态输入前 1024 全是 continuation bytes,
-		// 实际上几乎不可能发生, 但 let's be defensive). 原代码 s[:0]+"..." = "...",
-		// 用户看到纯 "...", 诊断价值为零. 改用 ToValidUTF8 把无效序列替换成 U+FFFD
-		// 后硬切 1024, 至少保留可读前缀.
-		if cut == 0 {
-			s = strings.ToValidUTF8(s[:1024], "\uFFFD") + "..."
-		} else {
-			s = s[:cut] + "..."
-		}
-	}
-	return rc, s
+	return execHelper(parent, hncDir, script, args, true, timeoutSec, commandTextLimit)
 }
 
 // actionDPIRebind · v5.3.0-rc17
@@ -1537,9 +1471,17 @@ var detachedMaxLifetime = 5 * time.Minute
 // 用于会 kill httpd 自己的场景 (cleanup all/restart). nohup + setsid 让子进程
 // 脱离父进程 session, httpd 被 kill 时子进程还活着继续跑完.
 func runBinDetached(hncDir, script string, args ...string) error {
+	if script == "" || script == "." || script == ".." || filepath.Base(script) != script {
+		return fmt.Errorf("invalid helper name")
+	}
 	cmdArgs := append([]string{hncDir + "/bin/" + script}, args...)
-	cmd := exec.Command("sh", cmdArgs...)
-	cmd.WaitDelay = execWaitDelay
+	parent, done := context.Background(), func() {}
+	// 只有负责停止或重启本进程的清理脚本需要在 httpd 之后继续工作。
+	if script != "cleanup.sh" {
+		parent, done = httpCommands.acquire()
+	}
+	ctx, cancel := context.WithTimeout(parent, detachedMaxLifetime)
+	cmd := exec.CommandContext(ctx, "sh", cmdArgs...)
 	cmd.Env = hubAppendAndroidEnv(
 		"HNC_DIR="+hncDir,
 		"HNC="+hncDir, // rc3: json_set.sh 等脚本读 $HNC
@@ -1548,7 +1490,7 @@ func runBinDetached(hncDir, script string, args ...string) error {
 	// 重定向 stdout/stderr 到 cleanup.log · 脱离 httpd
 	// M-3 (回移自 5.9.91 分叉): 0600 防 world-readable 日志泄敏感审计信息
 	logPath := hncDir + "/logs/cleanup_async.log"
-	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	f, err := openHTTPLog(logPath)
 	if err == nil {
 		cmd.Stdout = f
 		cmd.Stderr = f
@@ -1556,23 +1498,18 @@ func runBinDetached(hncDir, script string, args ...string) error {
 	}
 	// SysProcAttr.Setsid 让子进程成新 session leader(兼具独立进程组 pgid==pid), httpd kill 不影响它
 	cmd.SysProcAttr = detachedSysProcAttr()
+	hardenCmd(cmd)
 	if err := cmd.Start(); err != nil {
+		cancel()
+		done()
 		return err
 	}
-	// 不等, 让子进程继续; 若 httpd 未被重启且脚本卡死超过 5 分钟, 连根强杀进程组防泄漏。
-	maxLife := detachedMaxLifetime
 	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Printf("runBinDetached: cmd.Wait panicked: %v", r)
-			}
-		}()
-		timer := time.AfterFunc(maxLife, func() {
-			log.Printf("runBinDetached: script=%s exceeded max lifetime %s, killing process group", script, maxLife)
-			_ = safeexec.KillGroup(cmd)
-		})
-		defer timer.Stop()
-		_ = cmd.Wait()
+		defer done()
+		defer cancel()
+		if err := cmd.Wait(); err != nil && ctx.Err() != context.Canceled {
+			log.Printf("runBinDetached: script=%s exited: %v", script, err)
+		}
 	}()
 	return nil
 }
