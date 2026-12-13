@@ -18,6 +18,7 @@ import (
 	"hnc_httpd/internal/loops"
 	"hnc_httpd/internal/webasset"
 
+	"hnc.io/dpid/clockhwm"
 	"hnc.io/dpid/ruleseen"
 	"hnc.io/dpid/runfs"
 	"hnc.io/dpid/tzlocal"
@@ -533,6 +534,25 @@ func mergeDeviceRule(hncDir, mac string, row, rule map[string]any, inactive bool
 	row["delay_apply_mode"], row["delay_pending_sync"] = mode, pending
 }
 
+// 旧规则可带十进制字符串。这里只提供带来源的展示值，不作为清理依据。
+func displayedRuleTime(v any, now int64) int64 {
+	ts, ok := toInt64(v)
+	if !ok || ts > now || !clockhwm.Sane(ts, 0) {
+		return 0
+	}
+	switch x := v.(type) {
+	case float64:
+		if x != float64(ts) {
+			return 0
+		}
+	case string:
+		if x != strconv.FormatInt(ts, 10) {
+			return 0
+		}
+	}
+	return ts
+}
+
 func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 	// v5.9.0: lock-free read path (was hotfix5's stateMu.RLock). Each JSON
 	// below is atomically published by its writer (tmp+rename), so this
@@ -744,7 +764,7 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 			if last := observations[mac]; last != 0 {
 				merged["last_seen"] = last
 				merged["last_seen_source"] = "observed"
-			} else if v, exists := rule["last_seen_persist"]; exists {
+			} else if v := displayedRuleTime(rule["last_seen_persist"], now.Unix()); v != 0 {
 				merged["last_seen"] = v
 				merged["last_seen_source"] = "rule"
 			}
