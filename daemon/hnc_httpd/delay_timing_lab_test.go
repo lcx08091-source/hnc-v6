@@ -30,3 +30,42 @@ fi
 		t.Fatal("双向慢回执未得到核实")
 	}
 }
+
+// 双端已经写入但清除或补偿分别需要完整读回。两项均需独立时间，
+// 第一条的回执失败后不能用剩余的一两秒尝试恢复。
+func TestDelayTiming620ClearAndRestore(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		dir := delayHTTPEnv(t)
+		inner := delayRead(t, dir, "bin/tc_inner.sh")
+		needle := `echo "DELAY_APPLY_MODE=$DELAY_MODE"`
+		if strings.Count(inner, needle) != 1 {
+			t.Fatal("故障注入点已变化")
+		}
+		inject := `if [ "$delay_ms" = 0 ]; then sleep 21; fi
+`
+		if fail {
+			inject = `if [ "$delay_ms" = 0 ]; then exit 124; fi
+if [ "$delay_ms" = 20 ]; then sleep 21; fi
+`
+		}
+		writeStub(t, dir, "tc_inner.sh", strings.Replace(inner, needle, inject+needle, 1))
+		start := time.Now()
+		resp := delayRequest(t, newServer(dir), "delay_clear")
+		elapsed := time.Since(start)
+		t.Logf("清除故障=%v 耗时 %s 回执 %+v", fail, elapsed, resp)
+		want := "delay 0ms"
+		if fail {
+			want = "delay 10ms"
+		}
+		if elapsed < 21*time.Second || elapsed >= 45*time.Second ||
+			(!fail && (!resp.OK || resp.Status != actionStatusApplied)) ||
+			(fail && (resp.OK || resp.stepState("rollback") != actionStepCompensated)) {
+			t.Errorf("清除或恢复未核验 %+v", resp)
+		}
+		for _, dev := range []string{"wlan2", "ifb0"} {
+			if line := delayRead(t, dir, "tc-"+dev+".leaf"); !strings.Contains(line, want) {
+				t.Errorf("%s 错误叶子 %q", dev, line)
+			}
+		}
+	}
+}

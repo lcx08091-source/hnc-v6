@@ -105,3 +105,21 @@ func TestDelayOwnership620TimeLeft(t *testing.T) {
 		t.Fatal("仍在持锁", err)
 	}
 }
+func TestDelayOwnership620RestoreTime(t *testing.T) {
+	d := new(delayChange)
+	if got := d.restoreBudget(false); got != 20 {
+		t.Fatalf("后台重放时限被扩大 %ds", got)
+	}
+	d.commandDeadline = time.Now().Add(95 * time.Second)
+	if got := d.restoreBudget(false); got != 40 {
+		t.Fatalf("双向恢复时限 %ds", got)
+	}
+	d.commandDeadline = time.Now().Add(51 * time.Second)
+	if got := d.restoreBudget(true); got < 23 || got > 26 {
+		t.Fatalf("未预留 SQM 时限 %ds", got)
+	}
+	d.commandDeadline = time.Now().Add(40 * time.Second)
+	if d.restoreBudget(true) != 0 || d.restoreBudget(false) < 32 {
+		t.Fatal("不能把两个完整步骤塞进一个可用窗口")
+	}
+}

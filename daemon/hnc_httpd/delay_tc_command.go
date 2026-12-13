@@ -12,7 +12,10 @@ import (
 )
 
 const (
-	delayCommandSeconds  = 20
+	delayCommandSeconds  = 20 // 单步命令、后台重放和恢复最低可用时间
+	delaySetSeconds      = 45
+	delayClearSeconds    = 35
+	delayRestoreSeconds  = 40
 	delayBudgetExhausted = "本次操作剩余时间不足，未启动下一步队列变更。请刷新核对。"
 )
 

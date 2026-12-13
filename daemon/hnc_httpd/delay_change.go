@@ -316,6 +316,22 @@ func (d *delayChange) apply(t delayTarget, budget int) (int, string) {
 	return d.runTCWithin(budget, "set_delay", strconv.Itoa(t.delay), strconv.Itoa(t.jitter), t.lossString(), "strict")
 }
 
+// 恢复也是完整的双向安装。只在本次剩余时间内扩展，不提高响应时限。
+// 若还要重挂 SQM，先留出一条命令及回收时间。低于最短窗口交给 pending。
+func (d *delayChange) restoreBudget(needSQM bool) int {
+	if d.commandDeadline.IsZero() {
+		return delayCommandSeconds
+	}
+	available := int(time.Until(d.commandDeadline)/time.Second) - 3
+	if needSQM {
+		available -= delayCommandSeconds + 2
+	}
+	if available < delayCommandSeconds {
+		return 0
+	}
+	return min(available, delayRestoreSeconds)
+}
+
 // 旧目标仍归本 MAC 时才回放。部分恢复和收据丢失保留待同步标志，
 // 无法证明写入前状态已复原时不向客户端宣称回滚成功。
 func (d *delayChange) compensate(r actionResp) actionResp {
@@ -331,13 +347,18 @@ func (d *delayChange) compensate(r actionResp) actionResp {
 	if d.unmarked && d.iptables("mark") != nil {
 		return d.pending(r)
 	}
-	rc, out := d.apply(d.old, delayCommandSeconds)
+	needSQM := !d.old.active() && anyToRuleBool(dm["sqm_enabled"])
+	budget := d.restoreBudget(needSQM)
+	if budget == 0 {
+		return d.pending(r)
+	}
+	rc, out := d.apply(d.old, budget)
 	mode, verified := delayReceipt(out)
 	if rc != 0 || !verified || !d.sameGeneration() || (d.old.active() && mode != "full" && !(mode == "egress_only" && d.oldMode == "egress_only")) ||
 		(!d.old.active() && (mode != "none" || !verified)) {
 		return d.pending(r)
 	}
-	if !d.old.active() && anyToRuleBool(dm["sqm_enabled"]) {
+	if needSQM {
 		if sqm := d.applySQM(true); !sqm.OK || sqm.Status == actionStatusPartial {
 			return d.pending(r)
 		}

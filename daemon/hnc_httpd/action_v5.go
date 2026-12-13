@@ -181,14 +181,11 @@ func actionDelaySet(hncDir string, p map[string]string) actionResp {
 	if r = d.allocate(); r.Error != "" {
 		return r
 	}
-	// 已建类上启用双向 netem 包含两侧读回，纯 IPv6 时还要同步过滤器。
-	// 新建标记、撤销和补偿链路不扩大单步上限。
-	budget := delayCommandSeconds
-	if !d.newMID {
-		budget = 35
-		if !d.old.active() && anyToRuleBool(d.before["sqm_enabled"]) {
-			budget = 30 // 失败时可能还要额外重挂一次 SQM
-		}
+	// 双向 netem 要读回两侧队列，纯 IPv6 还需同步过滤器。
+	// 新标记和预设 SQM 涉及额外的恢复步骤，缩短首次命令，预留后续时间。
+	budget := delaySetSeconds
+	if d.newMID || (!d.old.active() && anyToRuleBool(d.before["sqm_enabled"])) {
+		budget = delayClearSeconds
 	}
 	rc, out := d.apply(t, budget)
 	if rc != 0 {
@@ -239,7 +236,7 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 	hasSecondary := anyToRuleBool(d.before["sqm_enabled"]) || owners.holds(d.iface, d.mac, d.mid, d.before)
 	var sqm actionResp
 	if hasLimit || hasSecondary {
-		rc, out := d.apply(delayTarget{}, delayCommandSeconds)
+		rc, out := d.apply(delayTarget{}, delayClearSeconds)
 		if rc != 0 {
 			return d.failTC("netem clear failed", rc, out)
 		}
