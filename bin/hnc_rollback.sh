@@ -97,6 +97,18 @@ rb_readable_dir() {
     [ ! -L "$1" ] && [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ]
 }
 
+rb_known_config_files() {
+    [ ! -L "$1" ] || return 1
+    [ -e "$1" ] || return 0
+    rb_readable_dir "$1" || return 1
+    for _ks_file in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        [ ! -L "$_ks_file" ] || return 1
+        [ -e "$_ks_file" ] || continue
+        [ -f "$_ks_file" ] && [ -r "$_ks_file" ] || return 1
+        [ "${_ks_file##*/}" = manifest.sha256 ] || rb_is_cfg_whitelisted "${_ks_file##*/}" || return 1
+    done
+}
+
 # v6.2 以前的快照没有归属标记，只有完整版本号、核心文件及已知结构可供核对。
 # 新临时快照在复制前先写归属标记，否则中途退出和用户自建的同名目录无法区分。
 rb_known_snapshot() {
@@ -111,12 +123,7 @@ rb_known_snapshot() {
             *) return 1 ;;
         esac
     done
-    for _ks_file in "$1/data_cfg"/* "$1/data_cfg"/.[!.]* "$1/data_cfg"/..?*; do
-        [ ! -L "$_ks_file" ] || return 1
-        [ -e "$_ks_file" ] || continue
-        [ -f "$_ks_file" ] && [ -r "$_ks_file" ] || return 1
-        [ "${_ks_file##*/}" = manifest.sha256 ] || rb_is_cfg_whitelisted "${_ks_file##*/}" || return 1
-    done
+    rb_known_config_files "$1/data_cfg" || return 1
     if [ -f "$1/.hnc-snapshot" ]; then
         [ "$(cat "$1/.hnc-snapshot")" = hnc-snapshot-v1 ] || return 1
         [ "${1##*/}" != .prev.tmp ] || return 0
@@ -155,7 +162,7 @@ rb_take_runtime_lock() {
     if command -v flock >/dev/null 2>&1; then
         rb_regular_or_absent "$_guard.fd" || return 1
         exec 8>>"$_guard.fd"
-        flock -n -x 8
+        flock -n -x 8 8>&8
         return $?
     fi
     if ! mkdir "$_guard" 2>/dev/null; then
@@ -237,9 +244,11 @@ rb_resume_config() {
         [ -e "$_rr_home/.prev/$_rr_part" ] || continue
         cmp -s "$_rr_home/.prev/$_rr_part" "$_rr_home/$_rr_part" || return 1
     done
-    if [ -z "$_rr_config" ]; then
+    if [ ! -f "$_rr_stage/committed" ]; then
         [ "$(cat "$_rr_stage/pinned")" = "$_rr_bad" ] &&
             [ "$(cat "$_rr_stage/version")" = "$_rr_good" ] || return 1
+    fi
+    if [ -z "$_rr_config" ]; then
         rb_config_format "$_rr_home"
         [ "$_rr_format" = "$_rb_format" ] || return 1
         # 原生 helper 要重新取得同一实例锁，且会先恢复自己的配置日志。
@@ -269,7 +278,7 @@ rb_resume_runtime() (
         [ -e "$_rr_p" ] || continue
         case "${_rr_p##*/}" in
             old|new) rb_readable_dir "$_rr_p" || return 1 ;;
-            owner|version|pinned|committed|commit.tmp|restoring|restoring.tmp|\
+            owner|version|pinned|committed|commit.tmp|restoring|restoring.tmp|legacy|legacy.tmp|\
             missing.bin|missing.daemon|missing.webroot|missing.module.prop)
                 [ -f "$_rr_p" ] && [ -r "$_rr_p" ] || return 1 ;;
             *) return 1 ;;
@@ -338,6 +347,14 @@ $_rt_special
 EOF
 }
 
+rb_run_helper() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 15 "$@" >> "$HNC_RB_LOG" 2>&1
+    else
+        "$@" >> "$HNC_RB_LOG" 2>&1
+    fi
+}
+
 # 优先用本版 httpd，损坏/不支持时再试备用版本。校验失败或锁忙不能改走裸拷贝。
 # 127 仅表示两个版本均不能执行命令。
 rb_native_config() {
@@ -346,11 +363,7 @@ rb_native_config() {
         _rn_bin="$_rn_root/daemon/hnc_httpd/hnc_httpd"
         [ ! -L "$_rn_root" ] && [ ! -L "$_rn_root/daemon" ] && [ ! -L "$_rn_root/daemon/hnc_httpd" ] && [ ! -L "$_rn_bin" ] || return 1
         [ -f "$_rn_bin" ] && [ -x "$_rn_bin" ] || continue
-        if command -v timeout >/dev/null 2>&1; then
-            timeout 15 "$_rn_bin" -hnc-dir "$_rn_home" -rollback-config="$_rn_mode" >> "$HNC_RB_LOG" 2>&1
-        else
-            "$_rn_bin" -hnc-dir "$_rn_home" -rollback-config="$_rn_mode" >> "$HNC_RB_LOG" 2>&1
-        fi
+        rb_run_helper "$_rn_bin" -hnc-dir "$_rn_home" -rollback-config="$_rn_mode"
         _rn_rc=$?
         case "$_rn_rc" in
             0) return 0 ;;
@@ -366,7 +379,7 @@ rb_native_config() {
 rb_check_instance() {
     if command -v flock >/dev/null 2>&1; then
         exec 7>>"$1/run/httpd.lock"
-        flock -n -x 7 || return 75
+        flock -n -x 7 7>&7 || return 75
     elif [ -s "$1/run/httpd.pid" ]; then
         _instance_pid=$(tr -d ' \r\n' < "$1/run/httpd.pid")
         case "$_instance_pid" in ''|0*|*[!0-9]*) return 75 ;; esac
@@ -374,14 +387,59 @@ rb_check_instance() {
     fi
 }
 
-# 旧版本没有离线命令。仅在实例锁空闲且能独占与 hnc_json 共用的目录锁时回退。
+# 旧版恢复可能在多个文件间中断。只回收本次事务记录过的锁和同名私有
+# 暂存目录，其他写者的锁即使暂时没有 PID 也不能据此判定为自己的锁。
+rb_recover_legacy() (
+    read -r _lg_pid _lg_id _lg_stage_id < "$1/.rollback-runtime/legacy" || return 1
+    case "$_lg_pid" in ''|0*|*[!0-9]*) return 1 ;; esac
+    [ ! -d "/proc/$_lg_pid" ] || return 75
+    _lg_stage="$1/data/.rollback-$_lg_pid"
+    [ ! -L "$_lg_stage" ] || return 1
+    if [ -e "$_lg_stage" ]; then
+        rb_readable_dir "$_lg_stage" && [ -n "$_lg_stage_id" ] &&
+            [ "$(stat -c '%d:%i' "$_lg_stage")" = "$_lg_stage_id" ] || return 1
+        for _lg_sub in "$_lg_stage"/* "$_lg_stage"/.[!.]* "$_lg_stage"/..?*; do
+            [ ! -L "$_lg_sub" ] || return 1
+            [ -e "$_lg_sub" ] || continue
+            case "${_lg_sub##*/}" in old|new) rb_known_config_files "$_lg_sub" || return 1 ;; *) return 1 ;; esac
+        done
+    fi
+    if [ -e "$_rl_dir" ] || [ -L "$_rl_dir" ]; then
+        rb_readable_dir "$_rl_dir" && mkdir "$_rl_dir.reclaim" 2>/dev/null || return 75
+        trap 'rmdir "$_rl_dir.reclaim" 2>/dev/null || true' EXIT
+        [ -n "$_lg_id" ] && [ "$(stat -c '%d:%i' "$_rl_dir")" = "$_lg_id" ] &&
+            [ ! -L "$_rl_dir/pid" ] && [ -f "$_rl_dir/pid" ] &&
+            [ "$(cat "$_rl_dir/pid")" = "$_lg_pid" ] && [ ! -d "/proc/$_lg_pid" ] || return 75
+        for _lg_p in "$_rl_dir"/* "$_rl_dir"/.[!.]* "$_rl_dir"/..?*; do
+            [ ! -L "$_lg_p" ] && { [ ! -e "$_lg_p" ] || [ "$_lg_p" = "$_rl_dir/pid" ]; } || return 75
+        done
+        [ "$(stat -c '%d:%i' "$_rl_dir")" = "$_lg_id" ] && rm -f "$_rl_dir/pid" && rmdir "$_rl_dir" || return 75
+    fi
+    if [ -d "$_lg_stage" ]; then
+        [ "$(stat -c '%d:%i' "$_lg_stage")" = "$_lg_stage_id" ] && rm -rf "$_lg_stage" || return 1
+    fi
+    rm -f "$1/.rollback-runtime/legacy"
+)
+
+# 旧版本没有离线命令。沿用 httpd 和 hnc_json 的实例锁、文件锁、目录锁顺序。
 rb_legacy_lock() {
     [ ! -e "$1/data/.hnc-restore-v1" ] && [ ! -L "$1/data/.hnc-restore-v1" ] || return 1
     rb_check_instance "$1" || return 75
     _rl_dir="$1/run/json.lock"
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>>"$1/run/.json_fd"
+        flock -n -x 9 9>&9 || return 75
+    fi
+    if [ "${2:-}" = restore ] && [ -f "$1/.rollback-runtime/legacy" ]; then
+        rb_recover_legacy "$1" || return $?
+    fi
     mkdir "$_rl_dir" || return 75
+    _rl_id=$(stat -c '%d:%i' "$_rl_dir") || { rmdir "$_rl_dir"; return 1; }
     printf '%s\n' "$$" > "$_rl_dir/pid" || { rmdir "$_rl_dir"; return 1; }
-    trap 'if [ "$(cat "$_rl_dir/pid" 2>/dev/null)" = "$$" ]; then rm -f "$_rl_dir/pid"; rmdir "$_rl_dir"; fi' EXIT
+    trap 'if [ ! -L "$_rl_dir" ] && [ "$(stat -c "%d:%i" "$_rl_dir" 2>/dev/null)" = "$_rl_id" ] &&
+             [ ! -L "$_rl_dir/pid" ] && [ -f "$_rl_dir/pid" ] && [ "$(cat "$_rl_dir/pid" 2>/dev/null)" = "$$" ]; then
+              rm -f "$_rl_dir/pid"; rmdir "$_rl_dir"
+          fi' EXIT
 }
 
 rb_copy_config() {
@@ -415,9 +473,17 @@ rb_restore_legacy() (
     umask 077
     _lc_src="$1/.prev/data_cfg"; _lc_data="$1/data"
     [ -d "$_lc_src" ] || return 0
-    rb_legacy_lock "$1" || return 1
+    rb_legacy_lock "$1" restore || return $?
     _lc_stage="$_lc_data/.rollback-$$"
-    mkdir "$_lc_stage" && mkdir "$_lc_stage/new" "$_lc_stage/old" || return 1
+    [ ! -e "$_lc_stage" ] && [ ! -L "$_lc_stage" ] || return 1
+    mkdir "$_lc_stage" || return 1
+    if ! _lc_id=$(stat -c '%d:%i' "$_lc_stage") ||
+       ! printf '%s %s %s\n' "$$" "$_rl_id" "$_lc_id" > "$1/.rollback-runtime/legacy.tmp" ||
+       ! mv "$1/.rollback-runtime/legacy.tmp" "$1/.rollback-runtime/legacy"; then
+        rmdir "$_lc_stage"
+        return 1
+    fi
+    mkdir "$_lc_stage/new" "$_lc_stage/old" || { rm -rf "$_lc_stage"; return 1; }
     _lc_files=""
     for _lc_path in "$_lc_src/"*.json; do
         _lc_name=${_lc_path##*/}
@@ -448,7 +514,7 @@ rb_restore_legacy() (
         fi
         _lc_done="$_lc_name $_lc_done"
     done
-    rm -rf "$_lc_stage"
+    rm -rf "$_lc_stage" || return 74
     return 0
 )
 
@@ -524,17 +590,16 @@ rb_write_observing() {
     _wo_up=$(rb_uptime_sec 2>/dev/null || true)
     _wo_bid=$(rb_boot_id 2>/dev/null || true)
     if [ -n "$_wo_up" ] && [ -n "$_wo_bid" ]; then
-        printf '%s %s %s\n' "$_wo_ep" "$_wo_up" "$_wo_bid" > "$_wo_d/rollback.observing.tmp" 2>/dev/null \
-            && mv -f "$_wo_d/rollback.observing.tmp" "$_wo_d/rollback.observing" 2>/dev/null \
-            || printf '%s %s %s\n' "$_wo_ep" "$_wo_up" "$_wo_bid" > "$_wo_d/rollback.observing" 2>/dev/null || true
+        printf '%s %s %s\n' "$_wo_ep" "$_wo_up" "$_wo_bid" > "$_wo_d/rollback.observing.tmp" || return 1
     else
-        printf '%s\n' "$_wo_ep" > "$_wo_d/rollback.observing" 2>/dev/null || true
+        printf '%s\n' "$_wo_ep" > "$_wo_d/rollback.observing.tmp" || return 1
     fi
+    mv -f "$_wo_d/rollback.observing.tmp" "$_wo_d/rollback.observing"
 }
 
 # ── 快照 ─────────────────────────────────────────────────────────────
 # 返回: 0 = 正常(继续 sync); 3 = pinned 且模块版本没变(跳过 sync);
-#       1 = 内部错误(照常继续 sync, 失败不影响开机)。
+#       74 = 恢复或版本发布未完成；75 = 正在使用，保留现场并延后迁移。
 # 启动前必须先处理被中断的配置事务。只有存在事务目录才运行一次短命命令。
 # 它会检查单实例锁，不能与正在运行的 httpd 同时修改配置。
 rb_recover_pending() {
@@ -545,7 +610,7 @@ rb_recover_pending() {
         _br_bin="$_br_root/daemon/hnc_httpd/hnc_httpd"
         [ ! -L "$_br_root" ] && [ ! -L "$_br_root/daemon" ] && [ ! -L "$_br_root/daemon/hnc_httpd" ] || continue
         [ -f "$_br_bin" ] && [ -x "$_br_bin" ] && [ ! -L "$_br_bin" ] || continue
-        "$_br_bin" -hnc-dir "$_br_home" -recover-backup >> "$HNC_RB_LOG" 2>&1
+        rb_run_helper "$_br_bin" -hnc-dir "$_br_home" -recover-backup
         _br_rc=$?
         if [ "$_br_rc" = 0 ] && [ ! -e "$_br_dir" ] && [ ! -L "$_br_dir" ]; then
             rb_log "recovery: previous configuration transaction resolved"
@@ -558,9 +623,9 @@ rb_recover_pending() {
 }
 
 rb_snapshot() {
-    rb_safe_home "$2" && rb_readable_dir "$1" && [ ! -L "$1/module.prop" ] || { rb_log "snapshot: unsafe paths"; return 74; }
+    rb_safe_home "$2" && rb_readable_dir "$1" && rb_regular_or_absent "$1/module.prop" || { rb_log "snapshot: unsafe paths"; return 74; }
     rb_take_runtime_lock "$2" || { rb_log "snapshot: upgrade lock busy, defer startup"; return 75; }
-    rb_recover_pending "$1" "$2" || return $?
+    rb_recover_pending "$1" "$2" || { [ "$?" = 75 ] && return 75; return 74; }
     rb_resume_runtime "$2"
     case $? in
         0|9) ;;
@@ -621,7 +686,7 @@ rb_snapshot() {
             : > "$_d/rollback.lastpid_httpd" 2>/dev/null || true
             : > "$_d/rollback.lastpid_watchdog" 2>/dev/null || true
             if [ "$_new_norm" != "$_prev_norm" ]; then
-                rb_write_observing "$_d"
+                rb_write_observing "$_d" || return 74
             else
                 rm -f "$_d/rollback.observing" 2>/dev/null || true
             fi
@@ -631,7 +696,7 @@ rb_snapshot() {
                 rb_log "snapshot: v$_old -> v$_new packed to .prev"
                 rm -f "$_d/rollback.pinned" "$_d/rollback.json" "$_d/rollback.ack" 2>/dev/null || true
                 # 观察期标记(10 分钟, 哨兵按 30 秒一轮调 observe)
-                rb_write_observing "$_d"
+                rb_write_observing "$_d" || return 74
                 echo 0 > "$_d/rollback.failstreak" 2>/dev/null || true
                 echo 0 > "$_d/rollback.restarts" 2>/dev/null || true
                 : > "$_d/rollback.lastpid_httpd" 2>/dev/null || true
@@ -645,7 +710,7 @@ rb_snapshot() {
                     return 75
                 fi
                 rb_log "snapshot WARN: pack failed, previous snapshot preserved, boot continues"
-                rb_observe_cleanup "$_d"
+                rb_observe_cleanup "$_d" || return 74
             fi
         fi
     fi
@@ -653,9 +718,10 @@ rb_snapshot() {
         rb_log "snapshot: new version $_new != pinned $_pin, unpin"
         rm -f "$_d/rollback.pinned" "$_d/rollback.json" "$_d/rollback.ack" 2>/dev/null || true
     fi
-    echo "$_new" > "$_d/runtime_version.tmp" 2>/dev/null \
-        && mv -f "$_d/runtime_version.tmp" "$_d/runtime_version" 2>/dev/null \
-        || echo "$_new" > "$_d/runtime_version" 2>/dev/null || true
+    if [ "$_new" != "$_old" ]; then
+        printf '%s\n' "$_new" > "$_d/runtime_version.tmp" &&
+            mv -f "$_d/runtime_version.tmp" "$_d/runtime_version" || return 74
+    fi
     return 0
 }
 
