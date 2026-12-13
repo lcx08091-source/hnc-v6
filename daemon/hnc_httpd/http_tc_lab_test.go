@@ -223,6 +223,11 @@ func labWAN(t *testing.T, ctx context.Context, kind string) float64 {
 
 func labLANClass(t *testing.T, ctx context.Context) uint64 {
 	t.Helper()
+	return labClassBytes(t, ctx, "fffe")
+}
+
+func labClassBytes(t *testing.T, ctx context.Context, minor string) uint64 {
+	t.Helper()
 	raw, err := exec.CommandContext(ctx, "tc", "-s", "class", "show", "dev", "wlan2").CombinedOutput()
 	if err != nil {
 		t.Fatal("LAN class dump", err)
@@ -230,7 +235,7 @@ func labLANClass(t *testing.T, ctx context.Context) uint64 {
 	found := false
 	for _, line := range strings.Split(string(raw), "\n") {
 		if strings.HasPrefix(line, "class ") {
-			found = strings.HasPrefix(line, "class htb 1:fffe parent 1:1 ")
+			found = strings.HasPrefix(line, "class htb 1:"+minor+" parent 1:1 ")
 		}
 		if !found {
 			continue
@@ -240,7 +245,7 @@ func labLANClass(t *testing.T, ctx context.Context) uint64 {
 			return n
 		}
 	}
-	t.Fatal("LAN class counters not found")
+	t.Fatal("class counters not found", minor, string(raw))
 	return 0
 }
 
@@ -384,6 +389,36 @@ func TestHTTPTCKernel(t *testing.T) {
 	if freeDown < 4 || freeUp < 2 {
 		t.Fatalf("baseline insufficient %.3f/%.3f", freeDown, freeUp)
 	}
+	// 操作实际 HTTP、xtables 和 HTB。来宾无已验证 clsact 早打标，
+	// 因此必须同时看到下行实包和上行未确认，不能因为存在 IFB 通过。
+	express := func(enabled bool) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"forced_macs": []string{labMAC}, "auto_detect": false, "enabled": enabled})
+		var pending, got map[string]any
+		request("/api/v6/express", body, &pending)
+		s.v6State().express.WaitDataplaneIdle()
+		request("/api/v6/express", nil, &got)
+		t.Logf("EXPRESS %t -> %v/%v/%v", enabled, got["dataplane_status"], got["dataplane_mode"], got["dataplane_detail"])
+		if got["active"] != enabled || enabled && (got["dataplane_status"] != "partial" || got["dataplane_mode"] != "down_only") ||
+			!enabled && (got["dataplane_status"] != "verified" || got["dataplane_mode"] != "off") {
+			t.Fatalf("unexpected express result %+v, POST=%+v", got, pending)
+		}
+		for _, bin := range []string{"iptables", "ip6tables"} {
+			rules, err := exec.CommandContext(ctx, bin, "-t", "mangle", "-S").CombinedOutput()
+			if err != nil || strings.Contains(string(rules), "-A POSTROUTING -j HNC_V6_EXPRESS") || strings.Contains(string(rules), "-A FORWARD -j HNC_V6_EXPRESS") != enabled {
+				t.Fatal(bin, err, string(rules))
+			}
+		}
+	}
+	express(true)
+	beforeExp := labClassBytes(t, ctx, "8010")
+	labWAN(t, ctx, "down")
+	afterExp := labClassBytes(t, ctx, "8010")
+	if afterExp <= beforeExp {
+		t.Fatalf("Express no classified traffic, bytes=%d", afterExp)
+	}
+	t.Logf("EXPRESS forwarded bytes=%d", afterExp-beforeExp)
+	express(false)
 	act("rule_set", "rate_down", "2mbit", "rate_up", "1mbit")
 	// 直接重放两次，覆盖 HTTP 互斥、持久化重建及跨栈重复提交。
 	restore(1)
