@@ -4,11 +4,17 @@
 # 输出 C <child> 和 F <child> <pref> <protocol> <kind> <handle>。
 # 分类器全称含掩码、父类、目标类、协议和优先级，仅保留 HNC 应用子树的确证。
 tc_app_tree_snapshot() {
-    local dev=$1 cid=$2 allow_empty=${3:-} idx classes leaves filters
+    local dev=$1 cid=$2 allow_empty=${3:-} idx classes leaves
     idx=$(tc_ifindex "$dev") || return 1
-    tc_device_class_owned "$dev" "$cid" || return 1
     classes=$(tc class show dev "$dev" 2>/dev/null) || return 1
     leaves=$(tc qdisc show dev "$dev" 2>/dev/null) || return 1
+    tc_app_tree_snapshot_from_dump "$dev" "$cid" "$allow_empty" "$idx" "$classes" "$leaves"
+}
+
+# 设备归属和子树须依据同一轮 class/qdisc；过滤器按对应父类单独回读。
+tc_app_tree_snapshot_from_dump() {
+    local dev=$1 cid=$2 allow_empty=$3 idx=$4 classes=$5 leaves=$6 filters
+    tc_device_class_owned_from_dump "$dev" "$cid" "$idx" "$classes" "$leaves" || return 1
     filters=$(tc filter show dev "$dev" parent "1:$cid" 2>/dev/null) || return 1
     [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
     printf '%s\n' "$classes" "$leaves" "$filters" | awk -v cid="$cid" -v allow="$allow_empty" '

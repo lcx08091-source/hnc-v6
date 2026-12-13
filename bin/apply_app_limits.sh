@@ -442,13 +442,13 @@ compute_full_sig() {
 app_classes_alive() {
     local sig="${1:-}" classes leaves parents cid snap
     [ -n "$sig" ] || sig=$(cat "$APP_SIG_FILE" 2>/dev/null) || return 1
-    [ -n "$sig" ] || return 1
+    [ -n "$sig" ] && al_still_owned || return 1
     classes=$(tc class show dev "$IFACE" 2>/dev/null) || return 1
     leaves=$(tc qdisc show dev "$IFACE" 2>/dev/null) || return 1
     parents=$(printf '%s' "$sig" | tr ',' '\n' | cut -d/ -f1 | sort -u)
     [ -n "$parents" ] || return 1
     for cid in $parents; do
-        snap=$(tc_app_tree_snapshot "$IFACE" "$cid") || return 1
+        snap=$(tc_app_tree_snapshot_from_dump "$IFACE" "$cid" "" "$IFACE_IDX" "$classes" "$leaves") || return 1
         printf '%s\n' "$classes" "$leaves" "$snap" | awk -v sig="$sig" -v cid="$cid" -v v6="$IPV6_OK" '
             function kbit(v, n){
                 n=v+0;v=tolower(v);sub(/^[0-9.]+/,"",v)
@@ -1267,7 +1267,6 @@ if [ "$HAD_DIRTY" = 0 ] && [ -s "$LIMITS_FLAT" ] && { [ -s "$IP_APP_FLAT" ] || [
        && $IPT -t mangle -C POSTROUTING -j "$CHAIN_DOWN" 2>/dev/null \
        && $IPT -t filter -C FORWARD -j "$CHAIN_QUIC" 2>/dev/null \
        && { [ "$IPV6_OK" = 0 ] || { $IP6T -t mangle -C FORWARD -j "$CHAIN_UP" 2>/dev/null && $IP6T -t mangle -C POSTROUTING -j "$CHAIN_DOWN" 2>/dev/null && $IP6T -t filter -C FORWARD -j "$CHAIN_QUIC" 2>/dev/null; }; } \
-       && tc qdisc show dev "$IFACE" 2>/dev/null | grep -q "htb 1:" \
        && app_classes_alive; then
         heal_postrouting_before_save "$IPT" "$CHAIN_DOWN" || exit 14
         ensure_quic_fwd_hook "$IPT" || exit 14
@@ -1280,6 +1279,8 @@ if [ "$HAD_DIRTY" = 0 ] && [ -s "$LIMITS_FLAT" ] && { [ -s "$IP_APP_FLAT" ] || [
 fi
 
 # 避免重用槽位时旧的地址标记在新设备/应用子类上短暂生效。
+# 校验失败可能由同名接口换代或锁失效引起，不得先摘除新一代的入口。
+al_still_owned || exit 14
 AL_MUTATING=1
 detach_app_hooks || exit 14
 reset_tc_app_limits 0 || exit 14

@@ -510,22 +510,32 @@ function leaf_allowed(cid,kind,handle,up,   main){
 '
 
 tc_device_class_owned() {
-    local dev=$1 cid=$2 idx before classes dump
-    case "$cid" in [2-9]|[1-9][0-9]|100) ;; *) return 1 ;; esac
+    local dev=$1 cid=$2 idx classes leaves
     idx=$(tc_ifindex "$dev") || return 1
-    classes=$(tc_class_line "$dev" "$cid") || return 1
-    case "$classes " in "class htb 1:$cid parent 1:1 "*) ;; *) return 1 ;; esac
-    dump=$(tc_dump_dev qdisc "$dev") || return 1
-    printf '%s\n' "$dump" | awk -v c="$cid" -v iface="$dev" -v ifb="${IFB_IFACE:-ifb0}" "$TC_LEAF_AWK$TC_HTB_AWK"'
+    classes=$(tc_dump_dev class "$dev") || return 1
+    leaves=$(tc_dump_dev qdisc "$dev") || return 1
+    tc_device_class_owned_from_dump "$dev" "$cid" "$idx" "$classes" "$leaves"
+}
+
+# 仅限持有同一把锁、同一 ifindex 且无中间写入的只读区间使用。
+# 以参数传递当轮 dump，不把结果缓存给下一次增删、补偿或重试。
+tc_device_class_owned_from_dump() {
+    local dev=$1 cid=$2 idx=$3 classes=$4 leaves=$5 before dump
+    case "$cid" in [2-9]|[1-9][0-9]|100) ;; *) return 1 ;; esac
+    [ -n "$idx" ] && [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+    printf '%s\n' "$classes" "$leaves" | awk -v c="$cid" -v iface="$dev" -v ifb="${IFB_IFACE:-ifb0}" "$TC_LEAF_AWK$TC_HTB_AWK"'
+        $1=="class" && $3=="1:" c {
+            if(++parents!=1 || $2!="htb" || $4!="parent" || $5!="1:1")bad=1
+        }
         $1=="qdisc" && $2=="htb" && $3=="1:" {if(root || !htb_header(""))bad=1;root=1}
         $1=="qdisc" && $4=="parent" && $5=="1:" c {
             if (++n>1 || !leaf_allowed(c,$2,$3,iface==ifb))bad=1
         }
-        END{exit (!root||bad)}' || return 1
+        END{exit (parents!=1||!root||bad)}' || return 1
     tc_regular_or_missing "$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid" || return 1
     if [ -f "$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid" ]; then
         before=$(tc_marker_value "$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid") || return 1
-        [ "$before" = "$cid" ]
+        [ "$before" = "$cid" ] && [ "$idx" = "$(tc_ifindex "$dev")" ]
         return $?
     fi
     before="$HNC_DIR/run/tc_class_before_$dev.$idx"
@@ -536,7 +546,7 @@ tc_device_class_owned() {
         tc_root_marker "$dev" >/dev/null || return 1
     fi
     dump=$(tc filter show dev "$dev" parent 1: 2>/dev/null) || return 1
-    tc_device_fw_signature "$cid" "$dump"
+    tc_device_fw_signature "$cid" "$dump" && [ "$idx" = "$(tc_ifindex "$dev")" ]
 }
 
 # u32 使用四个网络字节序 /32 关键字。压缩或大小写不同的同一地址必须
