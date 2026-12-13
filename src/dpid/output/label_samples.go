@@ -29,12 +29,14 @@ package output
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"hnc.io/dpid/tzlocal"
@@ -46,11 +48,11 @@ const (
 	labelSamplesJSONLEXT = ".jsonl"
 	labelSamplesCapEXT   = ".capped"
 
-	labelSamplesChanCap      = 1024               // 队列上限, 满了直接丢
-	labelSamplesDedupWindow  = 600 * time.Second  // 同一 (pkg,sni,ja4) 10 分钟内只记一次
-	labelSamplesDedupMax     = 50000              // 去重表上限, 超过整体清空(内存有界)
-	labelSamplesDailyCapByte = int64(4 << 20)     // 单日硬上限 4 MiB
-	labelSamplesRetentionDay = 2                  // 非 self_studio 临时目录默认保留期
+	labelSamplesChanCap      = 1024              // 队列上限, 满了直接丢
+	labelSamplesDedupWindow  = 600 * time.Second // 同一 (pkg,sni,ja4) 10 分钟内只记一次
+	labelSamplesDedupMax     = 50000             // 去重表上限, 超过整体清空(内存有界)
+	labelSamplesDailyCapByte = int64(4 << 20)    // 单日硬上限 4 MiB
+	labelSamplesRetentionDay = 2                 // 非 self_studio 临时目录默认保留期
 	// SelfStudioLabelRetentionDays 持久化目录 data/self_studio 下的保留天数(7 天)。
 	SelfStudioLabelRetentionDays = 7
 	labelSamplesMinUID           = 10000              // 低于此 UID 视为系统, 跳过
@@ -264,7 +266,9 @@ func (w *LabelSamplesWriter) reopenIfRemoved() {
 	if w.f == nil || w.curDay == "" {
 		return
 	}
-	if _, err := os.Stat(w.path(w.curDay, labelSamplesJSONLEXT)); os.IsNotExist(err) {
+	current, err := os.Lstat(w.path(w.curDay, labelSamplesJSONLEXT))
+	opened, openedErr := w.f.Stat()
+	if err != nil || openedErr != nil || !current.Mode().IsRegular() || !os.SameFile(current, opened) || current.Size() < w.curSize {
 		w.closeFile()
 		w.curSize = 0
 		w.capped = false
@@ -356,12 +360,11 @@ func (w *LabelSamplesWriter) handle(s LabelSample) bool {
 		// 换来的是内存有界。
 		w.dedup = make(map[string]int64)
 	}
-	w.dedup[key] = s.Ts
 
 	// 写入时算规则命中(纯内存查表), 这样 httpd 端不必再加载 dpid 的规则库。
 	// 放在去重之后, 被合并掉的重复样本不白算。
 	if s.RuleID == "" {
-		if r, ok := w.classify(s.SNI); ok && r.ID != "" {
+		if r, ok := w.classify(s.SNI); ok && r.ID != "" && !r.noApp {
 			s.RuleID = r.ID
 			s.RuleName = r.Name
 		}
@@ -377,49 +380,82 @@ func (w *LabelSamplesWriter) handle(s LabelSample) bool {
 	}
 	b = append(b, '\n')
 
-	f, size, err := w.openCurrent(day)
-	if err != nil {
-		log.Printf("label-samples: open %s: %v", w.path(day, labelSamplesJSONLEXT), err)
+	if ok, err := w.appendLine(day, b); !ok {
+		if err != nil {
+			w.bump(func(st *LabelSamplesStats) { st.Dropped++ })
+			log.Printf("label-samples: append failed: %v", err)
+		}
 		return false
 	}
-	if size+int64(len(b)) > w.capBytes() {
-		w.markCapped(day)
-		return false
-	}
-	n, err := f.Write(b)
-	if err != nil {
-		log.Printf("label-samples: write: %v", err)
-		w.closeFile() // 下个样本重开(句柄失效 / 文件被外部删除时自愈)
-		return false
-	}
-	w.curSize += int64(n)
+	// 只有真正落盘才可压制后续重传。
+	w.dedup[key] = s.Ts
 	w.bump(func(st *LabelSamplesStats) { st.Written++ })
 	return true
 }
 
-// openCurrent 打开(或复用)当天文件, 返回句柄与当前已有字节数。
-// 首次打开时用 O_APPEND 并 stat 取真实长度, 保证进程重启后配额判定连续。
-func (w *LabelSamplesWriter) openCurrent(day string) (*os.File, int64, error) {
-	if w.f != nil {
-		return w.f, w.curSize, nil
+// LockLabelSamples 与 httpd 的样本清洗共享短期文件锁。锁只覆盖追加/替换，
+// 等待有上限，不在抓包回调上阻塞。内核无锁支持时仅允许单写者追加，禁用原子替换。
+func LockLabelSamples(f *os.File, replacement bool) (func(), error) {
+	fd := int(f.Fd())
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for {
+		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { _ = syscall.Flock(fd, syscall.LOCK_UN) }, nil
+		}
+		if !replacement && (errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOTSUP)) {
+			return func() {}, nil
+		}
+		if (!errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR)) || time.Now().After(deadline) {
+			return nil, err
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+func (w *LabelSamplesWriter) appendLine(day string, b []byte) (bool, error) {
 	path := w.path(day, labelSamplesJSONLEXT)
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, labelSamplesFileMode)
-	if err != nil {
-		return nil, 0, err
+	for attempt := 0; attempt < 2; attempt++ {
+		if w.f == nil {
+			f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, labelSamplesFileMode)
+			if err != nil {
+				return false, err
+			}
+			w.f = f
+		}
+		f := w.f
+		unlock, err := LockLabelSamples(f, false)
+		if err != nil {
+			w.closeFile()
+			return false, err
+		}
+		st, err := f.Stat()
+		cur, pathErr := os.Lstat(path)
+		if err != nil || pathErr != nil || !st.Mode().IsRegular() || !os.SameFile(st, cur) {
+			unlock()
+			w.closeFile()
+			continue
+		}
+		w.curSize = st.Size()
+		if w.curSize+int64(len(b)) > w.capBytes() {
+			unlock()
+			w.markCapped(day)
+			return false, nil
+		}
+		n, err := f.Write(b)
+		if err != nil && n > 0 {
+			// 若 ENOSPC 只写入行前缀，避免污染下一条完整 JSON。
+			err = errors.Join(err, f.Truncate(w.curSize))
+		}
+		unlock()
+		if err != nil {
+			w.closeFile()
+			return false, err
+		}
+		w.curSize += int64(n)
+		return true, nil
 	}
-	size := int64(0)
-	if st, err := f.Stat(); err == nil {
-		size = st.Size()
-	}
-	w.f = f
-	w.curSize = size
-	if size >= w.capBytes() {
-		// 重启前就已经写满(或磁盘上留着一个超限的旧文件) → 直接进 capped 状态。
-		w.markCapped(day)
-		return w.f, w.curSize, nil
-	}
-	return f, size, nil
+	return false, errors.New("样本路径已替换或不是普通文件")
 }
 
 // markCapped 停止当天写入并留下 .capped 标记文件(httpd 评估据此标 capped:true)。

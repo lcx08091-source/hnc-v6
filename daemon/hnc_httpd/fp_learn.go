@@ -42,6 +42,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"log"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -271,26 +274,30 @@ type fpSeedEntry struct {
 }
 
 type fpStore struct {
-	tickMu     sync.Mutex
-	mu         sync.Mutex
-	hncDir     string
-	loaded     bool
-	m          map[string]*fpEntry
-	binds      map[string]*fpBind // ct key → ClientHello
-	pairs      map[string]*fpBind // proto|cip|dip|dport → 最近一条
-	boot       int64
-	session    int64
-	snapshotAt int64
-	cursor     int64
-	flowsKey   string
-	seed       map[string]fpSeedEntry
-	seedKey    string
-	imp        map[string]rulepackFP // v5.27 T6: 导入的指纹(data/fp_imported.json), key = fpKeyQ
-	impKey     string
-	stats      fpStats
-	dirty      bool
-	lastSave   time.Time
-	lastPrune  time.Time
+	tickMu          sync.Mutex
+	mu              sync.Mutex
+	hncDir          string
+	loaded          bool
+	loadErr         error
+	revision        os.FileInfo
+	distillCursor   *startupCursor
+	lastSaveFailure time.Time
+	m               map[string]*fpEntry
+	binds           map[string]*fpBind // ct key → ClientHello
+	pairs           map[string]*fpBind // proto|cip|dip|dport → 最近一条
+	boot            int64
+	session         int64
+	snapshotAt      int64
+	cursor          int64
+	flowsKey        string
+	seed            map[string]fpSeedEntry
+	seedKey         string
+	imp             map[string]rulepackFP // v5.27 T6: 导入的指纹(data/fp_imported.json), key = fpKeyQ
+	impKey          string
+	stats           fpStats
+	dirty           bool
+	lastSave        time.Time
+	lastPrune       time.Time
 }
 
 var fpStores struct {
@@ -317,10 +324,11 @@ func fpLearnedPath(hncDir string) string { return filepath.Join(hncDir, "data", 
 func fpSeedPath(hncDir string) string    { return filepath.Join(hncDir, "data", "fp_seed.json") }
 
 type fpLearnedFile struct {
-	Schema  int        `json:"schema"`
-	SavedAt int64      `json:"saved_at"`
-	Stats   fpStats    `json:"stats"`
-	Entries []*fpEntry `json:"entries"`
+	DistillCursor *startupCursor `json:"distill_cursor,omitempty"`
+	Schema        int            `json:"schema"`
+	SavedAt       int64          `json:"saved_at"`
+	Stats         fpStats        `json:"stats"`
+	Entries       []*fpEntry     `json:"entries"`
 }
 
 func (st *fpStore) loadLocked() {
@@ -328,14 +336,33 @@ func (st *fpStore) loadLocked() {
 		return
 	}
 	st.loaded = true
-	b, err := os.ReadFile(fpLearnedPath(st.hncDir))
-	if err != nil || len(b) > 16<<20 {
+	st.loadErr = nil
+	b, rev, err := readLearningFile(fpLearnedPath(st.hncDir), 16<<20)
+	st.revision = rev
+	if os.IsNotExist(err) {
+		return
+	}
+	if err != nil {
+		st.loadErr = err
 		return
 	}
 	var f fpLearnedFile
-	if json.Unmarshal(b, &f) != nil {
+	if json.Unmarshal(b, &f) != nil || (f.Schema != 1 && !(f.Schema == 0 && f.Entries != nil)) || f.DistillCursor != nil && !validSampleCursor(*f.DistillCursor) {
+		st.loadErr = fmt.Errorf("fp_learned.json 版本、内容或游标异常")
 		return
 	}
+	for _, e := range f.Entries {
+		if e == nil {
+			continue
+		}
+		for _, app := range e.Apps {
+			if app == nil || app.N < 0 {
+				st.loadErr = fmt.Errorf("fp_learned.json 应用计数异常")
+				return
+			}
+		}
+	}
+	st.distillCursor = f.DistillCursor
 	for _, e := range f.Entries {
 		if e == nil || e.JA4 == "" || e.Apps == nil {
 			continue
@@ -347,8 +374,27 @@ func (st *fpStore) loadLocked() {
 	st.evictEntriesLocked()
 }
 
+// 手工蒸馏先写副本，热点侧的学习、去重和关联信息不参与替换。
+func (st *fpStore) learningCopyLocked() *fpStore {
+	next := &fpStore{hncDir: st.hncDir, m: make(map[string]*fpEntry, len(st.m)), stats: st.stats, revision: st.revision}
+	for k, e := range st.m {
+		cp := *e
+		cp.Devs = maps.Clone(e.Devs)
+		cp.Apps = make(map[string]*fpAppCount, len(e.Apps))
+		for id, a := range e.Apps {
+			app := *a
+			cp.Apps[id] = &app
+		}
+		next.m[k] = &cp
+	}
+	return next
+}
+
 func (st *fpStore) saveLocked(now time.Time) error {
-	f := fpLearnedFile{Schema: 1, SavedAt: now.Unix(), Stats: st.stats, Entries: make([]*fpEntry, 0, len(st.m))}
+	if st.loadErr != nil {
+		return st.loadErr
+	}
+	f := fpLearnedFile{DistillCursor: st.distillCursor, Schema: 1, SavedAt: now.Unix(), Stats: st.stats, Entries: make([]*fpEntry, 0, len(st.m))}
 	keys := make([]string, 0, len(st.m))
 	for k := range st.m {
 		keys = append(keys, k)
@@ -361,10 +407,14 @@ func (st *fpStore) saveLocked(now time.Time) error {
 	if err != nil {
 		return err
 	}
-	if err := discoverWriteAtomic(fpLearnedPath(st.hncDir), b); err != nil {
+	if len(b) > 16<<20 {
+		return fmt.Errorf("fp_learned.json 超过大小限制")
+	}
+	if err := commitLearningFile(st.hncDir, fpLearnedPath(st.hncDir), b, &st.revision); err != nil {
 		return err
 	}
 	st.dirty = false
+	st.lastSaveFailure = time.Time{}
 	st.lastSave = now
 	return nil
 }
@@ -541,6 +591,9 @@ func (st *fpStore) tick(now time.Time, names map[string]ipName) []fpFlowRec {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.loadLocked()
+	if st.loadErr != nil {
+		return nil
+	}
 	var fresh []fpFlowRec
 	if changed && valid {
 		if st.session != f.Session {
@@ -561,8 +614,11 @@ func (st *fpStore) tick(now time.Time, names map[string]ipName) []fpFlowRec {
 		st.lastPrune = now
 		st.pruneBindsLocked(now.Unix(), false)
 	}
-	if st.dirty && now.Sub(st.lastSave) >= fpSaveEvery {
-		_ = st.saveLocked(now)
+	if st.dirty && now.Sub(st.lastSave) >= fpSaveEvery && (st.lastSaveFailure.IsZero() || now.Sub(st.lastSaveFailure) >= time.Minute || now.Before(st.lastSaveFailure)) {
+		if err := st.saveLocked(now); err != nil {
+			st.lastSaveFailure = now
+			log.Printf("fp save: %v", err)
+		}
 	}
 	return fresh
 }

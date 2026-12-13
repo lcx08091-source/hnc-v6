@@ -724,7 +724,9 @@ func dispatchStudioAction(s *server, action string, p map[string]string) (action
 	case "self_studio_export":
 		return actionSelfStudioExport(s, p), true
 	case "dpi_distill_now":
-		purgeDynamicVPNConduitSamples(s.hncDir)
+		if _, err := purgeDynamicVPNConduitSamplesChecked(s.hncDir); err != nil {
+			return actionResp{OK: false, Error: "sample cleanup failed", Detail: err.Error()}, true
+		}
 		return actionDPIDistillNow(s, p), true
 	case "flow_cls_retrain":
 		n, cls, ok := TriggerFlowClsRetrain(s.hncDir, time.Now())
@@ -1005,50 +1007,30 @@ func detectDynamicVPNConduitUIDsAndPkgs(hncDir string) (map[int]bool, map[string
 // purgeDynamicVPNConduitSamples 在执行本机指纹/冷启动/原型蒸馏前清洗 label_samples.*.jsonl 中由动态 VPN 导管 UID 产生的代发污染样本。
 // 若文件中无命中行则零写盘返回。
 func purgeDynamicVPNConduitSamples(hncDir string) int {
-	if strings.TrimSpace(hncDir) == "" {
-		return 0
-	}
-	conduitUIDs, conduitPkgs := detectDynamicVPNConduitUIDsAndPkgs(hncDir)
-	if len(conduitUIDs) == 0 && len(conduitPkgs) == 0 {
-		return 0
-	}
-	files := selfStudioLabelSampleFiles(hncDir)
-	removed := 0
-	for _, path := range files {
-		raw, err := os.ReadFile(path)
-		if err != nil || len(raw) == 0 || len(raw) > 32<<20 {
-			continue
-		}
-		lines := strings.Split(string(raw), "\n")
-		var kept []string
-		changed := false
-		for _, ln := range lines {
-			trimmed := strings.TrimSpace(ln)
-			if trimmed == "" {
-				continue
-			}
-			var sm struct {
-				UID int    `json:"uid"`
-				Pkg string `json:"pkg"`
-			}
-			if json.Unmarshal([]byte(trimmed), &sm) == nil {
-				if (sm.UID >= 10000 && conduitUIDs[sm.UID]) || (sm.Pkg != "" && conduitPkgs[sm.Pkg]) {
-					changed = true
-					removed++
-					continue
-				}
-			}
-			kept = append(kept, trimmed)
-		}
-		if changed {
-			var out []byte
-			if len(kept) > 0 {
-				out = []byte(strings.Join(kept, "\n") + "\n")
-			}
-			_ = discoverWriteAtomic(path, out)
-		}
+	removed, err := purgeDynamicVPNConduitSamplesChecked(hncDir)
+	if err != nil {
+		log.Printf("self studio: %v", err)
 	}
 	return removed
+}
+
+func purgeDynamicVPNConduitSamplesChecked(hncDir string) (int, error) {
+	if strings.TrimSpace(hncDir) == "" {
+		return 0, nil
+	}
+	uids, pkgs := detectDynamicVPNConduitUIDsAndPkgs(hncDir)
+	if len(uids) == 0 && len(pkgs) == 0 {
+		return 0, nil
+	}
+	removed := 0
+	for _, path := range selfStudioLabelSampleFiles(hncDir) {
+		n, err := purgeLabelFile(path, uids, pkgs)
+		if err != nil {
+			return removed, fmt.Errorf("清洗样本 %s: %w", filepath.Base(path), err)
+		}
+		removed += n
+	}
+	return removed, nil
 }
 
 func runStudioDistillPipeline(s *server) (studioDistillSummary, error) {
@@ -1057,14 +1039,16 @@ func runStudioDistillPipeline(s *server) (studioDistillSummary, error) {
 
 	t0 := time.Now()
 	synced := pokeDPIDStudio(s.hncDir, 1200*time.Millisecond)
-	purgeDynamicVPNConduitSamples(s.hncDir)
+	if _, err := purgeDynamicVPNConduitSamplesChecked(s.hncDir); err != nil {
+		return studioDistillSummary{}, err
+	}
 	now := time.Now()
-	rep, err := s.DistillPersonalNow(now, DistillOptions{LookbackDays: 7, AllowUnmappedPkg: true})
+	rep, err := s.distillPersonalNow(now, DistillOptions{LookbackDays: 7, AllowUnmappedPkg: true}, true)
 	if err != nil {
 		return studioDistillSummary{}, err
 	}
 	nbN, nbCls, _ := TriggerFlowClsRetrain(s.hncDir, now)
-	protoApps := distillFewShotPrototypes(s.hncDir, now)
+	protoApps := rep.prototypeApps
 	if err := exportCompiledFPForDPID(s.hncDir, now); err != nil {
 		return studioDistillSummary{}, err
 	}
