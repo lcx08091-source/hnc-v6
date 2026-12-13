@@ -3,6 +3,8 @@ package main
 // 临时规则树 + shell 回执替身，不操作宿主的隔离链和网卡。
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -231,5 +233,41 @@ func TestRMAC620DualWriteRecovery(t *testing.T) {
 	}
 	if filterRead(t, rulesFilePath(dir)) != oldRules || filterRead(t, p) != oldPolicy {
 		t.Fatal("interrupted pair not restored")
+	}
+}
+
+func TestRMAC620ResponseBudgetAndPreflight(t *testing.T) {
+	for _, name := range []string{"client_isolation_set", "rmac_policy_set"} {
+		t.Run(name, func(t *testing.T) {
+			dir, s := filterEnv(t)
+			prior := filterRead(t, rulesFilePath(dir))
+			w := &repairResponse620{ResponseRecorder: httptest.NewRecorder(), err: errors.New("response deadline unsupported by transport")}
+			s.handleAction(w, repairReq620(fmt.Sprintf(`{"action":%q,"params":{"enabled":"true","client_isolation":"true"}}`, name)))
+			if rem := time.Until(w.deadline); rem < 45*time.Second || rem > 51*time.Second || w.Code != 503 || !strings.Contains(w.Body.String(), "response unavailable") {
+				t.Fatalf("action deadline=%s code=%d response=%s", rem, w.Code, w.Body.String())
+			}
+			if filterRead(t, rulesFilePath(dir)) != prior {
+				t.Fatal("configuration mutated despite response failure")
+			}
+			if _, err := os.Stat(rmacPolicyPath(dir)); !os.IsNotExist(err) {
+				t.Fatal("mirror created before deadline accepted")
+			}
+		})
+	}
+}
+
+func TestRMAC620DelegatedWriteFailureRestoresPriorMirror(t *testing.T) {
+	dir, s := filterEnv(t)
+	if err := os.Remove(filepath.Join(dir, "bin", "hnc_constants.sh")); err != nil {
+		t.Fatal(err)
+	}
+	prior := `{"auto_inherit":false,"client_isolation":false,"extra":"legacy"}`
+	filterWrite(t, rmacPolicyPath(dir), prior)
+	cfg := filterRead(t, rulesFilePath(dir))
+	writeStub(t, dir, "json_set.sh", "echo private;exit 1\n")
+	r := actionRMACPolicySet(s, map[string]string{"auto_inherit": "true", "client_isolation": "true"})
+	assertFilter(t, r, false, "failed", "failed", "skipped")
+	if filterRead(t, rmacPolicyPath(dir)) != prior || filterRead(t, rulesFilePath(dir)) != cfg || strings.Contains(r.Detail, "private") {
+		t.Fatal("delegated rollback invalid", r)
 	}
 }

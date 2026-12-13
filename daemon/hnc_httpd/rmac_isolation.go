@@ -31,6 +31,8 @@ func isolationFlag(root map[string]any) (bool, bool) {
 		return v == "true", v == "true" || v == "false"
 	case json.Number:
 		return v == "1", v == "0" || v == "1"
+	case float64: // 只读 JSON 缓存使用 float64
+		return v == 1, v == 0 || v == 1
 	}
 	return false, false
 }
@@ -276,7 +278,27 @@ func (s *server) applyClientIsolation(on bool) actionResp {
 // 不启动同步；已核实同接口不再反复下发，能力降级或失败按现有冷却策略重试。
 func (s *server) retryClientIsolation(now time.Time) {
 	dir := s.hncDir
-	if s.draining.Load() || !s.actionMu.TryLock() {
+	if s.draining.Load() {
+		return
+	}
+	iface := readHotspotIfaceName(dir)
+	if iface == "" {
+		return
+	}
+	// 应用采样的热路径只用缓存做排除。绝不依据缓存下发，拿到动作锁后再读当前磁盘和接口。
+	if raw, err := s.jsonCache.read(rulesFilePath(dir)); err == nil {
+		root, _ := raw.(map[string]any)
+		if root[isolationKey] == nil {
+			return
+		}
+		on, valid := isolationFlag(root)
+		prev := lastFilterSync(dir, isolationSyncFile)
+		if valid && prev.Iface == iface && prev.Source == strconv.FormatBool(on) &&
+			prev.Target == filterDigest([]byte(iface), []byte(prev.Source)) && (prev.State == actionStepVerified || prev.cooling(now)) {
+			return
+		}
+	}
+	if !s.actionMu.TryLock() {
 		return
 	}
 	defer s.actionMu.Unlock()
