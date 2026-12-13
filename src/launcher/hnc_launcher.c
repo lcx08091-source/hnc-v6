@@ -18,16 +18,12 @@
  *   - service.sh 中 LAUNCHER_CHOICE 逻辑
  *
  * Crash Loop 保护:
- *   如果 RESTART_WINDOW_SEC (默认 60s) 内崩溃次数 >= CRASH_LIMIT (默认 5),
- *   写 crashflag 并进入 observe 模式 (不再重启). 需手动删 crashflag 恢复.
- *   这样防止 dpid 持续闪退把日志和系统资源刷爆.
+ *   滑动窗口 60 秒内达到 5 条记录时冷却 120 秒，之后复核并恢复监督。
+ *   保护文件包含 DPID 的启动预记。一条预记不足以证明真实崩溃。
  *
  * Build:
- *   $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang \
- *       -static -O2 -Wall -o hnc_launcher hnc_launcher.c
- *
- *   静态链接是因为 dpid_launcher 可能在 post-fs-data 早期阶段启动,
- *   /system/lib64 还未必 mount, 动态链接可能加载失败.
+ *   ./src/launcher/build.sh 使用 Android API 28 的 PIE 动态链接，
+ *   同时支持 ARM64 与 ARMv7。
  *
  * Version: 0.1.0-rc30.12
  * Author: Claude (Anthropic AI) + Ling
@@ -50,6 +46,7 @@
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/syscall.h>
 #include <sys/file.h>		/* rc30.12.29: flock() for singleton lock */
 
 /* ─── 编译期常量 ───────────────────────────────────────────────────── */
@@ -63,6 +60,7 @@
 
 #define BIN_DPID                "/data/local/hnc/bin/hnc_dpid"
 #define DPID_CONFIG             "/data/local/hnc/etc/dpi_config.json"
+#define DPID_LOCK               "/data/local/hnc/run/dpid.lock"
 #define PID_DPID                "/data/local/hnc/run/dpid.pid"
 #define PID_GUARD               "/data/local/hnc/run/dpid_guard.pid"
 #define CRASH_FLAG              "/data/local/hnc/run/dpid.crashflag"
@@ -83,6 +81,81 @@
 static volatile sig_atomic_t g_shutdown = 0;
 static volatile sig_atomic_t g_child_pid = 0;
 
+/* 运行目录下的锁、标记和日志只使用单链接普通文件。避免等待管道读者，
+ * 打开后再次核验 inode，所有写操作都在核验后进行，禁止 O_TRUNC。 */
+static int private_path(const char *path, const struct stat *expected)
+{
+	struct stat st;
+	return S_ISREG(expected->st_mode) && expected->st_nlink == 1 &&
+	       lstat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
+	       st.st_dev == expected->st_dev && st.st_ino == expected->st_ino;
+}
+
+static int regular_open(const char *path, int flags)
+{
+	struct stat st;
+	if (lstat(path, &st) == 0) {
+		if (!S_ISREG(st.st_mode) || st.st_nlink != 1) {
+			errno = EINVAL;
+			return -1;
+		}
+	} else if (errno != ENOENT) {
+		return -1;
+	}
+	int fd = open(path, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) != 0 || !private_path(path, &st)) {
+		close(fd);
+		errno = EINVAL;
+		return -1;
+	}
+	return fd;
+}
+
+static int write_all(int fd, const char *body, size_t size)
+{
+	while (size) {
+		ssize_t n = write(fd, body, size);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return -1;
+		body += n;
+		size -= (size_t)n;
+	}
+	return 0;
+}
+
+/* 写失败时保留原件。新建时用 link 防止覆盖其他进程已发布的文件。 */
+static int publish_marker(const char *path, const struct stat *prior,
+			  const char *body, size_t size, mode_t mode)
+{
+	char tmp[256];
+	int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%d.XXXXXX", path, (int)getpid());
+	if (n < 0 || (size_t)n >= sizeof(tmp))
+		return -1;
+	int fd = mkstemp(tmp);
+	if (fd < 0)
+		return -1;
+	if (prior)
+		mode &= prior->st_mode;
+	int ok = fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && fchmod(fd, mode) == 0 &&
+		 write_all(fd, body, size) == 0 && fsync(fd) == 0;
+	if (close(fd) != 0)
+		ok = 0;
+	int result = -1;
+	if (ok) {
+		if (!prior)
+			result = link(tmp, path);
+		else if (private_path(path, prior))
+			result = rename(tmp, path);
+	}
+	if (!prior || result != 0)
+		(void)unlink(tmp);
+	return result;
+}
+
 /* ─── 日志 ─────────────────────────────────────────────────────────── */
 
 static FILE *g_log = NULL;
@@ -91,7 +164,10 @@ static void log_open(void)
 {
 	/* v5.12: "e" = O_CLOEXEC。旧 "a" 打开的日志 fd 会被每个 fork+execv 出来的
 	 * hnc_dpid 继承, dpid 全程无意义地持有 launcher 日志 fd。 */
-	g_log = fopen(LOG_LAUNCHER, "ae");
+	int fd = regular_open(LOG_LAUNCHER, O_WRONLY | O_CREAT | O_APPEND);
+	g_log = fd >= 0 ? fdopen(fd, "a") : NULL;
+	if (fd >= 0 && !g_log)
+		close(fd);
 	if (g_log == NULL)
 		g_log = stderr;
 	setvbuf(g_log, NULL, _IOLBF, 0);
@@ -130,24 +206,34 @@ static void set_oom_score_adj(const char *val)
 
 static int write_pid_file(const char *path, pid_t pid)
 {
-	FILE *f = fopen(path, "we");
-	if (f == NULL)
+	struct stat st;
+	int exists = lstat(path, &st) == 0;
+	if ((!exists && errno != ENOENT) || (exists && !private_path(path, &st)) || pid <= 0)
 		return -1;
-	fprintf(f, "%d\n", (int)pid);
-	fclose(f);
-	return 0;
+	char body[32];
+	int n = snprintf(body, sizeof(body), "%d\n", (int)pid);
+	if (n <= 0 || (size_t)n >= sizeof(body))
+		return -1;
+	return publish_marker(path, exists ? &st : NULL, body, (size_t)n, 0644);
 }
 
 static pid_t read_pid_file(const char *path)
 {
-	FILE *f = fopen(path, "re");
-	int raw_pid = 0;
-	if (f == NULL)
+	int fd = regular_open(path, O_RDONLY);
+	if (fd < 0)
 		return 0;
-	if (fscanf(f, "%d", &raw_pid) != 1 || raw_pid <= 0)
-		raw_pid = 0;
-	fclose(f);
-	return (pid_t)raw_pid;
+	char buf[64];
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0 || (size_t)n == sizeof(buf) - 1 || memchr(buf, '\0', (size_t)n))
+		return 0;
+	buf[n] = '\0';
+	char *end;
+	errno = 0;
+	long pid = strtol(buf, &end, 10);
+	if (errno || end == buf || pid <= 0 || pid > 4194304L)
+		return 0;
+	return end[strspn(end, " \t\r\n")] == '\0' ? (pid_t)pid : 0;
 }
 
 /* ─── 单实例保护 (flock + fstat/stat inode 校验防 unlink 孤岛双实例) ── */
@@ -159,7 +245,7 @@ static int check_singleton(void)
 	int attempt;
 
 	for (attempt = 0; attempt < 4; attempt++) {
-		int fd = open(PID_GUARD, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+		int fd = regular_open(PID_GUARD, O_CREAT | O_RDWR);
 		if (fd < 0) {
 			log_msg("cannot open %s: errno=%d %s",
 				PID_GUARD, errno, strerror(errno));
@@ -173,9 +259,8 @@ static int check_singleton(void)
 			return -1;
 		}
 
-		struct stat st_fd, st_path;
-		if (fstat(fd, &st_fd) != 0 || stat(PID_GUARD, &st_path) != 0 ||
-		    st_fd.st_dev != st_path.st_dev || st_fd.st_ino != st_path.st_ino) {
+		struct stat st_fd;
+		if (fstat(fd, &st_fd) != 0 || !private_path(PID_GUARD, &st_fd)) {
 			close(fd);
 			continue; /* 旧实例退出瞬间刚 unlink 了该孤岛 inode, 重试当前路径 */
 		}
@@ -183,11 +268,12 @@ static int check_singleton(void)
 		if (ftruncate(fd, 0) < 0) {
 			log_msg("ftruncate %s failed: errno=%d %s",
 				PID_GUARD, errno, strerror(errno));
+			close(fd);
+			return -1;
 		}
-		(void)lseek(fd, 0, SEEK_SET);
 		char buf[32];
 		int n = snprintf(buf, sizeof(buf), "%d\n", (int)getpid());
-		if (n <= 0 || write(fd, buf, (size_t)n) != n) {
+		if (n <= 0 || write_all(fd, buf, (size_t)n) != 0 || !private_path(PID_GUARD, &st_fd)) {
 			log_msg("write pid to %s failed: errno=%d %s",
 				PID_GUARD, errno, strerror(errno));
 			close(fd);
@@ -205,11 +291,8 @@ static int check_singleton(void)
 static void cleanup_singleton_and_log(void)
 {
 	if (g_lock_fd >= 0) {
-		struct stat st_fd, st_path;
-		if (fstat(g_lock_fd, &st_fd) == 0 &&
-		    stat(PID_GUARD, &st_path) == 0 &&
-		    st_fd.st_dev == st_path.st_dev &&
-		    st_fd.st_ino == st_path.st_ino) {
+		struct stat st_fd;
+		if (fstat(g_lock_fd, &st_fd) == 0 && private_path(PID_GUARD, &st_fd)) {
 			unlink(PID_GUARD);
 		}
 		close(g_lock_fd);
@@ -268,96 +351,150 @@ static int crash_tracker_record(struct crash_tracker *t)
 	return t->count >= CRASH_LIMIT;
 }
 
-/* 对 dpid.crashflag 实施 4KB 裁剪, 保留尾部完整行防止长期零星重启撑爆文件 */
-static void trim_crash_flag_if_needed(void)
+/* 与 DPID 共用已有的实例锁，持锁的存活服务独占写入。 */
+static int try_dpid_lock(int create)
 {
-	struct stat st;
-	if (stat(CRASH_FLAG, &st) != 0 || st.st_size <= (off_t)CRASH_FLAG_MAX_BYTES)
-		return;
-
-	int fd = open(CRASH_FLAG, O_RDWR | O_CLOEXEC);
+	int fd = regular_open(DPID_LOCK, O_RDWR | (create ? O_CREAT : 0));
 	if (fd < 0)
-		return;
-
-	char tail[CRASH_FLAG_MAX_BYTES / 2];
-	off_t keep_off = st.st_size - (off_t)sizeof(tail);
-	if (keep_off < 0)
-		keep_off = 0;
-
-	ssize_t n = 0;
-	if (lseek(fd, keep_off, SEEK_SET) >= 0)
-		n = read(fd, tail, sizeof(tail));
-
-	if (n <= 0) {
-		(void)ftruncate(fd, 0);
+		return -1;
+	if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+		int saved = errno;
 		close(fd);
-		return;
+		errno = saved;
+		return -1;
 	}
-
-	size_t start = 0;
-	if (keep_off > 0) {
-		while (start < (size_t)n && tail[start] != '\n')
-			start++;
-		if (start < (size_t)n)
-			start++;
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !private_path(DPID_LOCK, &st)) {
+		close(fd);
+		errno = EINVAL;
+		return -1;
 	}
+	return fd;
+}
 
-	size_t kept_len = (size_t)n - start;
-	if (lseek(fd, 0, SEEK_SET) == 0) {
-		if (kept_len > 0)
-			(void)write(fd, tail + start, kept_len);
-		(void)ftruncate(fd, (off_t)kept_len);
+/* 1=可用，0=锁忙，-1=无法核验。未知状态不触发进程接管。 */
+static int probe_dpid_lock_free(void)
+{
+	int fd = try_dpid_lock(0);
+	if (fd < 0) {
+		if (errno == ENOENT)
+			return 1;
+		return errno == EWOULDBLOCK || errno == EAGAIN ? 0 : -1;
 	}
 	close(fd);
+	return 1;
+}
+
+struct crash_snapshot {
+	struct stat original;
+	int exists;
+	int recent;
+	int invalid;
+	size_t len;
+	char body[CRASH_FLAG_MAX_BYTES + 1];
+};
+
+/* 保留完整的尾部记录，解析与 Go 一致。读取绝不裁切源文件，
+ * 混有损坏行时仍计入可核验的保护记录，但禁止用不完整的结果覆盖原件。 */
+static int read_crash_snapshot(struct crash_snapshot *s, long long now)
+{
+	memset(s, 0, sizeof(*s));
+	int fd = regular_open(CRASH_FLAG, O_RDONLY);
+	if (fd < 0)
+		return errno == ENOENT ? 0 : -1;
+	s->exists = 1;
+	if (fstat(fd, &s->original) != 0 || s->original.st_size < 0) {
+		close(fd);
+		return -1;
+	}
+	char tail[CRASH_FLAG_MAX_BYTES + 2];
+	off_t offset = s->original.st_size - (off_t)(sizeof(tail) - 1);
+	if (offset < 0)
+		offset = 0;
+	ssize_t n = pread(fd, tail, sizeof(tail) - 1, offset);
+	close(fd);
+	if (n < 0 || n != s->original.st_size - offset || !private_path(CRASH_FLAG, &s->original))
+		return -1;
+	tail[n] = '\0';
+	char *p = tail, *end = tail + n;
+	if (n > CRASH_FLAG_MAX_BYTES) {
+		p = memchr(tail, '\n', (size_t)n);
+		if (!p || ++p == end)
+			return -1;
+	}
+	while (p < end) {
+		char *stop = memchr(p, '\n', (size_t)(end - p));
+		if (!stop)
+			stop = end;
+		char *line = p;
+		p = stop == end ? end : stop + 1;
+		if (memchr(line, '\0', (size_t)(stop - line))) {
+			s->invalid = 1;
+			continue;
+		}
+		*stop = '\0';
+		line += strspn(line, " \t\r");
+		if (!*line)
+			continue;
+		char *endp;
+		errno = 0;
+		long long ts = strtoll(line, &endp, 10);
+		if (errno != 0 || endp == line || endp[strspn(endp, " \t\r")] ||
+		    ts <= 0 || ts > now + 5) {
+			s->invalid = 1;
+			continue;
+		}
+		if (now - ts > CRASH_WINDOW_SEC)
+			continue;
+		s->recent++;
+		size_t left = sizeof(s->body) - s->len;
+		int written = snprintf(s->body + s->len, left, "%lld\n", ts);
+		if (written < 0 || (size_t)written >= left)
+			s->invalid = 1;
+		else
+			s->len += (size_t)written;
+	}
+	return 0;
+}
+
+static void update_crash_flag(int arm)
+{
+	int lock = try_dpid_lock(1);
+	if (lock < 0) {
+		log_msg("protection marker unchanged: dpid.lock busy or unverified");
+		return;
+	}
+	struct crash_snapshot s;
+	long long now = (long long)time(NULL);
+	if (now <= 0 || read_crash_snapshot(&s, now) != 0 || s.invalid) {
+		log_msg("protection marker unchanged: invalid data or unsafe path");
+	} else if (arm) {
+		size_t left = sizeof(s.body) - s.len;
+		int n = snprintf(s.body + s.len, left, "%lld\n", now);
+		if (n <= 0 || (size_t)n >= left ||
+		    publish_marker(CRASH_FLAG, s.exists ? &s.original : NULL,
+				   s.body, s.len + (size_t)n, 0600) != 0)
+			log_msg("could not publish protection marker");
+	} else if (s.exists && !s.recent && private_path(CRASH_FLAG, &s.original)) {
+		if (unlink(CRASH_FLAG) < 0 && errno != ENOENT)
+			log_msg("could not clear expired protection marker");
+	}
+	close(lock);
 }
 
 static void write_crash_flag(void)
 {
-	trim_crash_flag_if_needed();
-	FILE *f = fopen(CRASH_FLAG, "ae");
-	if (f) {
-		fprintf(f, "%lld\n", (long long)time(NULL));
-		fclose(f);
-	}
+	update_crash_flag(1);
 }
 
-/* 读取 CRASH_FLAG, 统计窗口 CRASH_WINDOW_SEC 内的有效 Unix 秒时间戳行数.
- * 注意: Go dpid 正常启动前 5 分钟内文件恒有 1 行 armed 时间戳, 严禁凭文件存在即睡 120s! */
 static int count_recent_crash_flags(void)
 {
-	trim_crash_flag_if_needed();
-
-	FILE *f = fopen(CRASH_FLAG, "re");
-	char line[64];
-	long long now_ll;
-	int recent = 0;
-
-	if (f == NULL)
+	struct crash_snapshot s;
+	if (read_crash_snapshot(&s, (long long)time(NULL)) != 0) {
+		log_msg("protection records unavailable");
 		return 0;
-
-	now_ll = (long long)time(NULL);
-	while (fgets(line, sizeof(line), f) != NULL) {
-		char *p = line;
-		char *endp = NULL;
-		long long ts;
-
-		while (*p == ' ' || *p == '\t')
-			p++;
-		if (*p == '\0' || *p == '\r' || *p == '\n')
-			continue;
-		errno = 0;
-		ts = strtoll(p, &endp, 10);
-		if (errno != 0 || endp == p || ts <= 0)
-			continue;
-		while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n')
-			endp++;
-		if (*endp != '\0')
-			continue;
-		if (ts <= now_ll + 5 && now_ll - ts <= CRASH_WINDOW_SEC)
-			recent++;
 	}
-	fclose(f);
-	return recent;
+	return s.recent;
 }
 
 static void cooldown_sleep(int sec)
@@ -466,114 +603,184 @@ static void unlink_pid_if_match(const char *path, pid_t expected_pid)
 {
 	if (expected_pid <= 0)
 		return;
-	if (read_pid_file(path) == expected_pid)
+	struct stat prior;
+	if (lstat(path, &prior) == 0 && read_pid_file(path) == expected_pid && private_path(path, &prior))
 		unlink(path);
 }
 
-static int is_live_dpid_process(pid_t pid)
+/* 只有同一个 HNC 映像、同一代进程且实际持有当前 dpid.lock 写锁时，
+ * 才能对遗留实例发信号。无法读取内核证据时等待，不按 comm 或 argv 猜测。 */
+struct dpid_owner {
+	pid_t pid;
+	unsigned long long start;
+	dev_t device;
+	ino_t inode;
+};
+
+static int read_proc_text(const char *path, char *buf, size_t size)
 {
-	char path[64];
-	char buf[512];
-	int fd;
-	ssize_t n;
-	int comm_match = 0;
-
-	if (pid <= 1 || pid == getpid())
-		return 0;
-
-	snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
-	fd = open(path, O_RDONLY | O_CLOEXEC);
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
 	if (fd < 0)
 		return 0;
-	n = read(fd, buf, sizeof(buf) - 1U);
+	ssize_t n = read(fd, buf, size - 1);
 	close(fd);
-	if (n <= 0)
+	if (n <= 0 || (size_t)n == size - 1 || memchr(buf, '\0', (size_t)n))
 		return 0;
 	buf[n] = '\0';
+	return 1;
+}
 
-	{
-		char *lp = strchr(buf, '(');
-		char *rp = strrchr(buf, ')');
-		if (!lp || !rp || rp <= lp)
+/* /proc/<pid>/stat 第 22 字段为启动 tick。comm 可含空格及右括号。 */
+static unsigned long long process_start(pid_t pid)
+{
+	char path[64], buf[4096];
+	snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+	if (!read_proc_text(path, buf, sizeof(buf)))
+		return 0;
+	char *p = strrchr(buf, ')');
+	if (!p || p[1] != ' ' || !p[2] || strchr("ZXx", p[2]))
+		return 0;
+	p += 2;
+	for (int field = 3; field < 22; field++) {
+		p = strchr(p, ' ');
+		if (!p)
 			return 0;
-		char state = rp[1] == ' ' ? rp[2] : '\0';
-		if (state == 'Z' || state == 'X' || state == 'x')
-			return 0;
-		if ((size_t)(rp - lp - 1) == 8U && strncmp(lp + 1, "hnc_dpid", 8) == 0)
-			comm_match = 1;
+		p += strspn(p, " ");
 	}
+	if (*p < '0' || *p > '9')
+		return 0;
+	char *end;
+	errno = 0;
+	unsigned long long start = strtoull(p, &end, 10);
+	return !errno && (*end == ' ' || *end == '\n' || *end == '\0') ? start : 0;
+}
 
-	snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
-	fd = open(path, O_RDONLY | O_CLOEXEC);
-	if (fd >= 0) {
-		n = read(fd, buf, sizeof(buf) - 1U);
-		close(fd);
-		if (n > 0) {
-			buf[n] = '\0';
-			const char *slash = strrchr(buf, '/');
-			const char *base = slash ? (slash + 1) : buf;
-			return strcmp(base, "hnc_dpid") == 0;
+static int fd_holds_lock(pid_t pid, const char *fd_name, const struct stat *lock)
+{
+	char path[96], buf[2048];
+	struct stat st;
+	size_t len = strspn(fd_name, "0123456789");
+	if (!len || len > 10 || fd_name[len])
+		return 0;
+	snprintf(path, sizeof(path), "/proc/%d/fd/%.10s", (int)pid, fd_name);
+	if (stat(path, &st) != 0 || st.st_dev != lock->st_dev || st.st_ino != lock->st_ino)
+		return 0;
+	snprintf(path, sizeof(path), "/proc/%d/fdinfo/%.10s", (int)pid, fd_name);
+	if (!read_proc_text(path, buf, sizeof(buf)))
+		return 0;
+	char *save = NULL;
+	for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+		long owner;
+		unsigned long long inode;
+		if (sscanf(line, "lock: %*u: FLOCK ADVISORY WRITE %ld %*x:%*x:%llu",
+			   &owner, &inode) == 2 && owner == (long)pid && inode == (unsigned long long)lock->st_ino)
+			return 1;
+	}
+	return 0;
+}
+
+static int identify_dpid_owner(pid_t pid, struct dpid_owner *owner)
+{
+	if (pid <= 1 || pid == getpid())
+		return 0;
+	char path[64], exe[256];
+	snprintf(path, sizeof(path), "/proc/%d/exe", (int)pid);
+	ssize_t n = readlink(path, exe, sizeof(exe) - 1);
+	if (n <= 0 || (size_t)n == sizeof(exe) - 1)
+		return 0;
+	exe[n] = '\0';
+	if (strcmp(exe, BIN_DPID) && strcmp(exe, BIN_DPID " (deleted)"))
+		return 0;
+	struct stat lock;
+	unsigned long long start = process_start(pid);
+	if (!start || lstat(DPID_LOCK, &lock) != 0 || !private_path(DPID_LOCK, &lock))
+		return 0;
+	snprintf(path, sizeof(path), "/proc/%d/fd", (int)pid);
+	DIR *dir = opendir(path);
+	if (!dir)
+		return 0;
+	struct dirent *de;
+	int found = 0;
+	while ((de = readdir(dir)) != NULL) {
+		if (fd_holds_lock(pid, de->d_name, &lock)) {
+			found = 1;
+			break;
 		}
 	}
-	return comm_match;
+	closedir(dir);
+	if (!found || !private_path(DPID_LOCK, &lock) || probe_dpid_lock_free() != 0 || process_start(pid) != start)
+		return 0;
+	*owner = (struct dpid_owner){pid, start, lock.st_dev, lock.st_ino};
+	return 1;
+}
+
+static int same_owner(const struct dpid_owner *a, const struct dpid_owner *b)
+{
+	return a->pid == b->pid && a->start == b->start && a->device == b->device && a->inode == b->inode;
+}
+
+static int signal_verified_owner(const struct dpid_owner *expected, int sig)
+{
+	int fd = -1, result = -1;
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
+	fd = (int)syscall(SYS_pidfd_open, expected->pid, 0);
+	if (fd < 0 && errno != ENOSYS)
+		return 0;
+#endif
+	struct dpid_owner current;
+	if (identify_dpid_owner(expected->pid, &current) && same_owner(&current, expected)) {
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
+		if (fd >= 0)
+			result = (int)syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0);
+		else
+#endif
+			/* 旧内核没有 pidfd，只在再次核实实例和写锁后使用原有接口。 */
+			result = kill(expected->pid, sig);
+	}
+	if (fd >= 0)
+		close(fd);
+	if (result == 0)
+		log_msg("sent signal %d to verified dpid lock owner pid=%d", sig, (int)expected->pid);
+	return result == 0;
 }
 
 static int signal_orphan_dpid(int sig)
 {
-	int signaled = 0;
+	static struct dpid_owner requested;
+	/* 升级处理只针对曾经收到本轮 TERM 的实例。旧 PID 已复用时不得换目标。 */
+	if (sig == SIGKILL)
+		return requested.pid > 1 && signal_verified_owner(&requested, sig);
+	if (sig != SIGTERM)
+		return 0;
+	memset(&requested, 0, sizeof(requested));
+	struct dpid_owner owner;
 	pid_t p = read_pid_file(PID_DPID);
-	if (p > 1 && is_live_dpid_process(p)) {
-		if (kill(p, sig) == 0) {
-			log_msg("sent signal %d to lock-holding dpid (pid=%d from %s)",
-				sig, (int)p, PID_DPID);
-			signaled++;
-		}
-	}
-
-	DIR *dir = opendir("/proc");
-	if (dir != NULL) {
+	int found = identify_dpid_owner(p, &owner);
+	if (!found) {
+		DIR *dir = opendir("/proc");
+		if (!dir)
+			return 0;
 		struct dirent *de;
 		while ((de = readdir(dir)) != NULL) {
-			char *endp = NULL;
-			long v;
+			char *endp;
 			if (de->d_name[0] < '1' || de->d_name[0] > '9')
 				continue;
 			errno = 0;
-			v = strtol(de->d_name, &endp, 10);
-			if (errno != 0 || endp == de->d_name || *endp != '\0' || v <= 1 || v > 4194304L)
+			long v = strtol(de->d_name, &endp, 10);
+			if (errno || *endp || v <= 1 || v > 4194304L || (pid_t)v == p)
 				continue;
-			if ((pid_t)v == p)
-				continue;
-			if (is_live_dpid_process((pid_t)v)) {
-				if (kill((pid_t)v, sig) == 0) {
-					log_msg("sent signal %d to orphan dpid (pid=%ld via /proc)",
-						sig, v);
-					signaled++;
-				}
+			if (identify_dpid_owner((pid_t)v, &owner)) {
+				found = 1;
+				break;
 			}
 		}
 		closedir(dir);
 	}
-	return signaled;
-}
-
-static int probe_dpid_lock_free(void)
-{
-	int fd = open("/data/local/hnc/run/dpid.lock", O_RDWR | O_CLOEXEC);
-	if (fd < 0)
-		return 1;
-	if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
-		(void)flock(fd, LOCK_UN);
-		close(fd);
+	if (found && signal_verified_owner(&owner, sig)) {
+		requested = owner;
 		return 1;
 	}
-	{
-		int err = errno;
-		close(fd);
-		if (err == EWOULDBLOCK || err == EAGAIN)
-			return 0;
-	}
-	return 1;
+	return 0;
 }
 
 /* fork 新 dpid 之前非阻塞探测 dpid.lock:
@@ -583,8 +790,9 @@ static int ensure_dpid_lock_free_before_spawn(void)
 {
 	int waited;
 
-	if (probe_dpid_lock_free())
-		return 0;
+	int status = probe_dpid_lock_free();
+	if (status != 0)
+		return status > 0 ? 0 : -1;
 
 	log_msg("dpid.lock is held by an existing dpid instance; requesting graceful release");
 	(void)signal_orphan_dpid(SIGTERM);
@@ -592,7 +800,10 @@ static int ensure_dpid_lock_free_before_spawn(void)
 	for (waited = 0; waited < 100; waited++) {	/* 100 × 100ms = 10s */
 		if (g_shutdown)
 			return 1;
-		if (probe_dpid_lock_free()) {
+		status = probe_dpid_lock_free();
+		if (status < 0)
+			return -1;
+		if (status > 0) {
 			log_msg("existing dpid released dpid.lock after %dms", waited * 100);
 			return 0;
 		}
@@ -607,14 +818,17 @@ static int ensure_dpid_lock_free_before_spawn(void)
 	for (waited = 0; waited < 20; waited++) {	/* 20 × 100ms = 2s */
 		if (g_shutdown)
 			return 1;
-		if (probe_dpid_lock_free()) {
+		status = probe_dpid_lock_free();
+		if (status < 0)
+			return -1;
+		if (status > 0) {
 			log_msg("dpid.lock freed after SIGKILL");
 			return 0;
 		}
 		usleep(100 * 1000);
 	}
 
-	return probe_dpid_lock_free() ? 0 : -1;
+	return probe_dpid_lock_free() == 1 ? 0 : -1;
 }
 
 /*
@@ -654,7 +868,7 @@ static pid_t spawn_dpid(void)
 				close(null_fd);
 		}
 
-		int fd = open(LOG_DPID, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+		int fd = regular_open(LOG_DPID, O_WRONLY | O_CREAT | O_APPEND);
 		if (fd >= 0) {
 			(void)dup2_nocloexec(fd, STDOUT_FILENO);
 			(void)dup2_nocloexec(fd, STDERR_FILENO);
@@ -677,7 +891,8 @@ static pid_t spawn_dpid(void)
 	}
 
 	/* 父进程 */
-	write_pid_file(PID_DPID, pid);
+	if (write_pid_file(PID_DPID, pid) != 0 && read_pid_file(PID_DPID) != pid)
+		log_msg("could not publish verified %s", PID_DPID);
 	g_child_pid = pid;
 	log_msg("dpid spawned, pid=%d", (int)pid);
 	return pid;
@@ -781,7 +996,7 @@ static int run_supervise_loop(void)
 				cooldown_sleep(CRASH_COOLDOWN_SEC);
 				if (g_shutdown)
 					break;
-				unlink(CRASH_FLAG);
+				update_crash_flag(0);
 				crash_tracker_init(&fork_fails);
 				backoff = RESTART_BACKOFF_MIN;
 				continue;
@@ -833,7 +1048,7 @@ static int run_supervise_loop(void)
 			cooldown_sleep(CRASH_COOLDOWN_SEC);
 			if (g_shutdown)
 				break;
-			unlink(CRASH_FLAG);
+			update_crash_flag(0);
 			crash_tracker_init(&crashes);
 			backoff = RESTART_BACKOFF_MIN;
 			continue;
@@ -889,16 +1104,14 @@ static void print_usage(const char *argv0)
 		"Usage: %s [--version] [--help]\n"
 		"\n"
 		"Runs in foreground (under nohup). Supervises %s, restarting it\n"
-		"on abnormal exit with exponential backoff. Exits cleanly when:\n"
-		"  - dpid exits with rc=0 (manual stop)\n"
-		"  - SIGTERM/SIGINT received\n"
-		"  - crash loop threshold (%d crashes in %ds) reached\n"
+		"after unexpected exits with exponential backoff. Exits on TERM/INT/HUP.\n"
+		"After %d crashes in %ds, it cools down and resumes supervision.\n"
 		"\n"
 		"Files:\n"
 		"  pid file:    %s (self)\n"
 		"               %s (dpid)\n"
 		"  log file:    %s\n"
-		"  crash flag:  %s (clear to resume after crash loop)\n",
+		"  protection:  %s (includes worker startup markers)\n",
 		VERSION, argv0, BIN_DPID,
 		CRASH_LIMIT, CRASH_WINDOW_SEC,
 		PID_GUARD, PID_DPID, LOG_LAUNCHER, CRASH_FLAG);
@@ -954,7 +1167,7 @@ int main(int argc, char **argv)
 			cleanup_singleton_and_log();
 			return 0;
 		}
-		unlink(CRASH_FLAG);
+		update_crash_flag(0);
 	}
 
 	int rc = run_supervise_loop();
