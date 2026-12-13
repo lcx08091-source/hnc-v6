@@ -789,13 +789,6 @@ tc_class_owner() {
         rm -f "$marker" 2>/dev/null
     fi
 }
-tc_class_set() {
-    local dev=$1 parent=$2 classid=$3; shift 3
-    tc class change dev "$dev" parent "$parent" classid "$classid" htb "$@" 2>/dev/null && return 0
-    tc class add   dev "$dev" parent "$parent" classid "$classid" htb "$@" 2>/dev/null && { tc_class_owner "$dev" "$classid" add; return 0; }
-    return 1
-}
-
 # 设备分类器更新以实际地址、方向、优先级、掩码和目标类为依据。
 # 重放无需删除现有规则；设备换地址时先安装新地址，再按 handle 撤旧。
 tc_ipv4_key() {
@@ -1804,166 +1797,6 @@ set_global_shaper() {
     echo "GLOBAL_SHAPER=on down=${3:-0} up=${4:-0}"
 }
 
-_ve_root_kbps() {
-    local _d=$1 _ln _rt _kbps
-    _ln=$(tc class show dev "$_d" 2>/dev/null | awk '$1=="class" && $2=="htb" && $3=="1:1" {print; exit}')
-    _rt=$(printf '%s\n' "$_ln" | awk '{for(i=1;i<NF;i++) if($i=="ceil"){print $(i+1); exit}}')
-    [ -n "$_rt" ] || _rt=$(printf '%s\n' "$_ln" | awk '{for(i=1;i<NF;i++) if($i=="rate"){print $(i+1); exit}}')
-    [ -n "$_rt" ] || _rt="$DEFAULT_RATE"
-    _kbps=$(rate_to_bps "$_rt" | awk '{v = ($1 + 0) / 1000.0; if (v > 0) printf "%.0f\n", (v - (v % 1)); else print 1000000}')
-    echo "${_kbps:-1000000}"
-}
-
-_ve_clean_legacy() {
-    local _d=$1 _allow_c10=$2 _fshow _qshow _has_legacy_p2=0 _has_legacy_p4v6=0 _has_legacy_10=0
-    _fshow=$(tc filter show dev "$_d" parent 1: 2>/dev/null)
-    if [ -n "$_fshow" ]; then
-        printf '%s\n' "$_fshow" | awk '
-            /(pref|prio) 2 / && (/0x0*1000000/ || /(flowid|classid) 1:10([^0-9]|$)/) { found=1; exit 0 }
-            END { exit(found ? 0 : 1) }
-        ' && _has_legacy_p2=1
-        printf '%s\n' "$_fshow" | awk '
-            /protocol ipv6/ && /(pref|prio) 4 / && (/0x0*1000000/ || /(flowid|classid) 1:10([^0-9]|$)/) { found=1; exit 0 }
-            END { exit(found ? 0 : 1) }
-        ' && _has_legacy_p4v6=1
-        printf '%s\n' "$_fshow" | awk '
-            /0x0*1000000/ && /(flowid|classid) 1:10([^0-9]|$)/ { found=1; exit 0 }
-            END { exit(found ? 0 : 1) }
-        ' && _has_legacy_10=1
-    fi
-    # 仅当内核确有旧版 prio 2/4 Express 过滤器时按精确 handle 清理(绝不裸删或盲删 prio 2!)
-    if [ "$_has_legacy_p2" = "1" ]; then
-        tc filter del dev "$_d" parent 1: protocol all prio 2 handle 0x01000000/0x03000000 fw 2>/dev/null || true
-        tc filter del dev "$_d" parent 1: protocol ip prio 2 handle 0x01000000/0x03000000 fw 2>/dev/null || true
-    fi
-    if [ "$_has_legacy_p4v6" = "1" ]; then
-        tc filter del dev "$_d" parent 1: protocol ipv6 prio 4 handle 0x01000000/0x03000000 fw 2>/dev/null || true
-    fi
-    # 清理当前 prio 4/5 同 handle 过滤器以保证幂等更新/拆除
-    tc filter del dev "$_d" parent 1: protocol all prio 4 handle 0x01000000/0x03000000 fw 2>/dev/null || true
-    tc filter del dev "$_d" parent 1: protocol ip prio 4 handle 0x01000000/0x03000000 fw 2>/dev/null || true
-    tc filter del dev "$_d" parent 1: protocol ipv6 prio 5 handle 0x01000000/0x03000000 fw 2>/dev/null || true
-    # 仅在 rules.json 无 "mark_id": 10 且内核确有旧版 Express 孤儿 1:10(handle 1010:/1110: 或指向 1:10 的 Express filter)时回收
-    if [ "$_allow_c10" = "1" ]; then
-        if [ "$_has_legacy_10" != "1" ]; then
-            _qshow=$(tc qdisc show dev "$_d" 2>/dev/null)
-            printf '%s\n' "$_qshow" | grep -qE 'qdisc fq_codel (1010|1110): parent 1:10([^0-9]|$)' && _has_legacy_10=1
-        fi
-        if [ "$_has_legacy_10" = "1" ]; then
-            tc qdisc del dev "$_d" parent 1:10 2>/dev/null || true
-            tc class del dev "$_d" parent 1:1 classid 1:10 2>/dev/null || true
-        fi
-    fi
-}
-
-_ve_install_filters() {
-    local _d=$1
-    if ! tc filter add dev "$_d" parent 1: protocol all prio 4 handle 0x01000000/0x03000000 fw flowid 1:8010 2>/dev/null; then
-        tc filter add dev "$_d" parent 1: protocol ip prio 4 handle 0x01000000/0x03000000 fw flowid 1:8010 2>/dev/null || true
-    fi
-    tc filter add dev "$_d" parent 1: protocol ipv6 prio 5 handle 0x01000000/0x03000000 fw flowid 1:8010 2>/dev/null || true
-}
-
-# Vector Express 1:8010 (prio 0) 浅驻留 fq_codel 特快护航子命令兜底
-set_vector_express() {
-    local iface=$1 mode=${2:-off} bg_pct=${3:-}
-    [ -n "$iface" ] || return 1
-    if [ -z "$bg_pct" ]; then
-        local _vef _ve_val
-        for _vef in "$HNC_DIR/data/vector_express.json" "$HNC_DIR/run/vector_express_state.json"; do
-            [ -f "$_vef" ] || continue
-            _ve_val=$(tr -d '\r\n\t ' < "$_vef" 2>/dev/null | awk '
-                {
-                    for (i = 1; i <= 3; i++) {
-                        k = (i == 1 ? "\"bg_ceil_pct\":" : (i == 2 ? "\"bg_pct\":" : "\"bg_pool_ceil_pct\":"))
-                        if (i == 3 && index($0, "\"active\":false") > 0) continue
-                        p = index($0, k)
-                        if (p > 0) {
-                            s = substr($0, p + length(k))
-                            if (match(s, /^[0-9]+/)) {
-                                v = substr(s, 1, RLENGTH) + 0
-                                if (v > 0 && !(i == 3 && v == 100)) { print v; exit }
-                            }
-                        }
-                    }
-                }')
-            if [ -n "$_ve_val" ]; then
-                bg_pct="$_ve_val"
-                break
-            fi
-        done
-    fi
-    case "$bg_pct" in ''|*[!0-9]*) bg_pct=85 ;; esac
-    [ "$bg_pct" -lt 50 ] && bg_pct=50
-    [ "$bg_pct" -gt 98 ] && bg_pct=98
-
-    local _clean_1_10=1
-    if [ -f "$RULES_FILE" ] && grep -qE '"mark_id"[[:space:]]*:[[:space:]]*10([^0-9]|$)' "$RULES_FILE" 2>/dev/null; then
-        _clean_1_10=0
-    fi
-
-    if [ "$mode" = "on" ]; then
-        ensure_egress_htb_ready "$iface" || return 1
-        _ve_clean_legacy "$iface" "$_clean_1_10"
-        local _dkbps _drate _dbgk _dburst
-        _dkbps=$(_ve_root_kbps "$iface")
-        _drate=$(( _dkbps / 4 ))
-        [ "$_drate" -lt 20000 ] && _drate=20000
-        [ "$_drate" -gt 250000 ] && _drate=250000
-        [ "$_drate" -gt "$_dkbps" ] && _drate="$_dkbps"
-        tc class replace dev "$iface" parent 1:1 classid 1:8010 htb rate "${_drate}kbit" ceil "${_dkbps}kbit" burst 64k cburst 200k prio 0 quantum 1514 2>/dev/null || true
-        tc qdisc replace dev "$iface" parent 1:8010 handle 8010: fq_codel target 2ms interval 40ms quantum 300 limit 512 2>/dev/null || true
-        _ve_install_filters "$iface"
-        _dbgk=$(( (_dkbps / 100) * bg_pct + ((_dkbps % 100) * bg_pct) / 100 ))
-        [ "$_dbgk" -lt 1000 ] && _dbgk=1000
-        _dburst=$(burst_for_rate "${_dbgk}kbit")
-        tc_class_set "$iface" 1:1 1:9999 rate "${_dbgk}kbit" ceil "${_dbgk}kbit" burst "$_dburst" cburst "$_dburst" prio 7 || true
-
-        if tc qdisc show dev "$IFB_IFACE" 2>/dev/null | grep -q "htb 1:"; then
-            _ve_clean_legacy "$IFB_IFACE" "$_clean_1_10"
-            local _ukbps _urate _ubgk _uburst
-            _ukbps=$(_ve_root_kbps "$IFB_IFACE")
-            _urate=$(( _ukbps / 4 ))
-            [ "$_urate" -lt 20000 ] && _urate=20000
-            [ "$_urate" -gt 100000 ] && _urate=100000
-            [ "$_urate" -gt "$_ukbps" ] && _urate="$_ukbps"
-            tc class replace dev "$IFB_IFACE" parent 1:1 classid 1:8010 htb rate "${_urate}kbit" ceil "${_ukbps}kbit" burst 32k cburst 200k prio 0 quantum 1514 2>/dev/null || true
-            tc qdisc replace dev "$IFB_IFACE" parent 1:8010 handle 8110: fq_codel target 2ms interval 40ms quantum 300 limit 512 2>/dev/null || true
-            _ve_install_filters "$IFB_IFACE"
-            # C026: 未设上行限速时绝不把 ifb0 1:9999 误压到 bg_pct(85%), 保持根速率全放行!
-            if _ve_up_shaper_active "$_ukbps"; then
-                _ubgk=$(( (_ukbps / 100) * bg_pct + ((_ukbps % 100) * bg_pct) / 100 ))
-                [ "$_ubgk" -lt 1000 ] && _ubgk=1000
-                _uburst=$(burst_for_rate "${_ubgk}kbit")
-                tc_class_set "$IFB_IFACE" 1:1 1:9999 rate "${_ubgk}kbit" ceil "${_ubgk}kbit" burst "$_uburst" cburst "$_uburst" prio 7 || true
-            else
-                _uburst=$(burst_for_rate "${_ukbps}kbit")
-                tc_class_set "$IFB_IFACE" 1:1 1:9999 rate "${_ukbps}kbit" ceil "${_ukbps}kbit" burst "$_uburst" cburst "$_uburst" prio 7 || true
-            fi
-        fi
-    else
-        _ve_clean_legacy "$iface" "$_clean_1_10"
-        tc qdisc del dev "$iface" parent 1:8010 2>/dev/null || true
-        tc class del dev "$iface" parent 1:1 classid 1:8010 2>/dev/null || true
-        if tc qdisc show dev "$iface" 2>/dev/null | grep -q "htb 1:"; then
-            local _rdk _rdb
-            _rdk=$(_ve_root_kbps "$iface")
-            _rdb=$(burst_for_rate "${_rdk}kbit")
-            tc_class_set "$iface" 1:1 1:9999 rate "${_rdk}kbit" ceil "${_rdk}kbit" burst "$_rdb" cburst "$_rdb" || true
-        fi
-        if tc qdisc show dev "$IFB_IFACE" 2>/dev/null | grep -q "htb 1:"; then
-            _ve_clean_legacy "$IFB_IFACE" "$_clean_1_10"
-            tc qdisc del dev "$IFB_IFACE" parent 1:8010 2>/dev/null || true
-            tc class del dev "$IFB_IFACE" parent 1:1 classid 1:8010 2>/dev/null || true
-            local _ruk _rub
-            _ruk=$(_ve_root_kbps "$IFB_IFACE")
-            _rub=$(burst_for_rate "${_ruk}kbit")
-            tc_class_set "$IFB_IFACE" 1:1 1:9999 rate "${_ruk}kbit" ceil "${_ruk}kbit" burst "$_rub" cburst "$_rub" || true
-        fi
-    fi
-    return 0
-}
-
 set_global_shaper_tune() {
     set_global_shaper "$1" on "${2:-0}" "${3:-0}" tune
 }
@@ -2702,13 +2535,16 @@ case "$1" in
         tc_action_unlock
         exit $rc ;;
     vector_express)
-        _ve_try=0
-        until tc_action_lock vector_express; do
-            _ve_try=$((_ve_try + 1))
-            [ "$_ve_try" -ge 12 ] && exit 0
-            sleep 0.25 2>/dev/null || sleep 1
-        done
-        set_vector_express "$2" "$3" "$4"
+        if [ -f "${0%/*}/tc_vector.sh" ]; then
+            . "${0%/*}/tc_vector.sh"
+        elif [ -f "$HNC_DIR/bin/tc_vector.sh" ]; then
+            . "$HNC_DIR/bin/tc_vector.sh"
+        else
+            exit 14
+        fi
+        tc_interactive_lock vector_express || exit 12
+        shift
+        set_vector_express "$@"
         rc=$?
         tc_action_unlock
         exit $rc ;;

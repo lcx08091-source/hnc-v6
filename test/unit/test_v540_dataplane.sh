@@ -533,10 +533,10 @@ mock_teardown
 
 # ═══ 15. v6.1.0-rc.1 Vector Express 迁至 1:8010 / handle 8010: / prio 4 & 5 且不误伤 prio 2 ═══
 test_start "v6.1.0-rc.1 Vector Express: tc_manager vector_express 使用 classid 1:8010、handle 8010:、prio 4 / prio 5 且不误伤 prio 2"
-mock_setup
-mock_set_stdout tc "qdisc htb 1: root refcnt 2 default 0x9999
-class htb 1:1 root rate 1000Mbit ceil 1000Mbit"
-HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/tc_manager.sh" vector_express wlan2 on >/dev/null 2>&1
+. "$HNC_REPO_ROOT/test/fixtures/tc_vector_env.sh"
+tc_vector_env
+tc_state_run vector_express wlan2 on > "$HNC_DIR/result"
+assert_eq "0" "$?" "开启应读回双向挂载" && \
 assert_mock_called "classid 1:8010" "开启应建 classid 1:8010" && \
 assert_mock_called "handle 8010:" "开启应挂 handle 8010: 叶子队列" && \
 assert_mock_called "prio 4" "IPv4 Express 过滤器应使用 prio 4" && \
@@ -546,7 +546,8 @@ assert_mock_not_called "prio 2" "开启时不得触碰 prio 2" || { mock_teardow
 
 if [ -n "$MOCK_BIN_DIR" ]; then
     : > "$MOCK_LOG"
-    HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/tc_manager.sh" vector_express wlan2 off >/dev/null 2>&1
+    tc_state_run vector_express wlan2 off > "$HNC_DIR/result"
+    assert_eq "0" "$?" "关闭应读回双向清除" && \
     assert_mock_called "classid 1:8010" "关闭应拆 classid 1:8010" && \
     assert_mock_called "prio 4" "关闭应精确拆 prio 4" && \
     assert_mock_called "prio 5" "关闭应精确拆 prio 5" && \
@@ -558,7 +559,7 @@ fi
 
 # ═══ 16. RC2: GKI 无 sch_netem 退回 FIFO 不中断 set_limit + >=2.5Gbit Vector Express 无 32位溢出 + 禁写 bridge-nf ═══
 test_start "RC2 GKI/32bit: 无 sch_netem 内核 set_limit 平滑退回默认 FIFO; >=2.5Gbit _ve_root_kbps 零溢出; 禁强开 bridge-nf-call-iptables"
-tc_state_env
+tc_vector_env
 echo 2500Mbit > "$HNC_DIR/tc-wlan2.main-rate"
 touch "$HNC_DIR/fail_netem"
 rm -f "$HNC_DIR/tc-wlan2.leaf" "$HNC_DIR/tc-wlan2.rate"
