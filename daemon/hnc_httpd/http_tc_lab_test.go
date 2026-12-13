@@ -459,7 +459,59 @@ func TestHTTPTCKernel(t *testing.T) {
 			}
 		}
 	}
+	peerIP := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "ip", append([]string{"-n", "peer"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("来宾对端 %v %v %s", args, err, out)
+		}
+	}
+	disconnect := func() {
+		t.Helper()
+		peerIP("link", "set", "dev", "eth0", "down")
+		for _, family := range []string{"-4", "-6"} {
+			if out, err := exec.CommandContext(ctx, "ip", family, "neigh", "flush", "dev", "wlan2").CombinedOutput(); err != nil {
+				t.Fatalf("清理隔离邻居 %s %v", out, err)
+			}
+		}
+		refreshDevices("{}")
+		time.Sleep(2100 * time.Millisecond)
+		if out, err := exec.CommandContext(ctx, "ip", "neigh", "show").CombinedOutput(); err != nil || bytes.Contains(bytes.ToLower(out), []byte(labMAC)) {
+			t.Fatalf("来宾对端仍有邻居证据 %s %v", out, err)
+		}
+	}
+	reconnect := func() {
+		t.Helper()
+		peerIP("link", "set", "dev", "eth0", "up")
+		peerIP("addr", "replace", "192.168.43.5/24", "dev", "eth0")
+		peerIP("route", "replace", "198.51.100.0/24", "via", "192.168.43.1")
+		peerIP("-6", "addr", "replace", "2001:db8:1::5/64", "dev", "eth0", "nodad")
+		peerIP("-6", "route", "replace", "2001:db8:2::/64", "via", "2001:db8:1::1")
+		refreshDevices(live)
+		forward(false)
+	}
+	finishCleanup := func() {
+		t.Helper()
+		for i := 0; i < 2; i++ {
+			if a := act("cleanup_rules"); a.Status != "verified" {
+				t.Fatal("cleanup not verified", a)
+			}
+		}
+		forward(false)
+	}
 	forward(false)
+	// 超时恢复使用独立来宾，留足两次真实硬中断和重放的时间。
+	if os.Getenv("HNC_OFFLINE_LAB") == "1" {
+		refreshDevices(live)
+		a := act("rule_set", "rate_down", "3mbit", "rate_up", "2mbit")
+		if a.Status != actionStatusApplied || a.stepState("down") != actionStepApplied || a.stepState("up") != actionStepApplied {
+			t.Fatalf("测试前双向限速未下发 %+v", a)
+		}
+		labOfflineRecovery(t, ctx, dir, call, disconnect, reconnect)
+		finishCleanup()
+		t.Log("OFFLINE_RECOVERY_KERNEL_OK")
+		return
+	}
 	rtt := func() time.Duration { return time.Duration(labWAN(t, ctx, "rtt")) }
 	base := rtt()
 	freeDown := labWAN(t, ctx, "down")
@@ -873,24 +925,7 @@ func TestHTTPTCKernel(t *testing.T) {
 	}
 	refreshDevices(live)
 	checkOffline(true)
-	peerIP := func(args ...string) {
-		t.Helper()
-		cmd := exec.CommandContext(ctx, "ip", append([]string{"-n", "peer"}, args...)...)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("来宾对端 %v %v %s", args, err, out)
-		}
-	}
-	peerIP("link", "set", "dev", "eth0", "down")
-	for _, family := range []string{"-4", "-6"} {
-		if out, err := exec.CommandContext(ctx, "ip", family, "neigh", "flush", "dev", "wlan2").CombinedOutput(); err != nil {
-			t.Fatalf("清理隔离邻居 %s %v", out, err)
-		}
-	}
-	refreshDevices("{}")
-	time.Sleep(2100 * time.Millisecond)
-	if out, err := exec.CommandContext(ctx, "ip", "neigh", "show").CombinedOutput(); err != nil || bytes.Contains(bytes.ToLower(out), []byte(labMAC)) {
-		t.Fatalf("来宾对端仍有邻居证据 %s %v", out, err)
-	}
+	disconnect()
 	checkOffline(false)
 	if _, err := os.Lstat(filepath.Join(dir, "run", "tc_delay_5")); !os.IsNotExist(err) {
 		t.Fatal("撤销后仍有弱网回执", err)
@@ -903,18 +938,7 @@ func TestHTTPTCKernel(t *testing.T) {
 	}
 	t.Log("OFFLINE_CLEANUP_KERNEL_OK")
 	// 重新连接、重建规则，再走原有的两次清理和外部归属检查。
-	peerIP("link", "set", "dev", "eth0", "up")
-	peerIP("addr", "replace", "192.168.43.5/24", "dev", "eth0")
-	peerIP("route", "replace", "198.51.100.0/24", "via", "192.168.43.1")
-	peerIP("-6", "addr", "replace", "2001:db8:1::5/64", "dev", "eth0", "nodad")
-	peerIP("-6", "route", "replace", "2001:db8:2::/64", "via", "2001:db8:1::1")
-	refreshDevices(live)
-	forward(false)
+	reconnect()
 	act("rule_set", "rate_down", "3mbit", "rate_up", "2mbit")
-	for i := 0; i < 2; i++ {
-		if a := act("cleanup_rules"); a.Status != "verified" {
-			t.Fatal("cleanup not verified", a)
-		}
-	}
-	forward(false)
+	finishCleanup()
 }
