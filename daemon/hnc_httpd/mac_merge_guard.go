@@ -84,6 +84,15 @@ func checkArchivedDevice(mac string, snap macDeviceSnap) error {
 			return bad
 		}
 	}
+	if snap.CtlState != nil {
+		b, err := json.Marshal(ctlStateFile{Version: 1, Devices: map[string]*ctlDevState{mac: snap.CtlState}})
+		if err != nil {
+			return err
+		}
+		if _, err := decodePolicyState(b); err != nil {
+			return err
+		}
+	}
 	if snap.LimitPolicy != nil {
 		b, err := json.Marshal(policyFile{Version: 1, Devices: map[string]*devicePolicy{mac: snap.LimitPolicy}})
 		if err != nil {
@@ -147,11 +156,12 @@ func checkedArchives(dir string, now int64) (*macMergeArchiveFile, error) {
 }
 
 type mergeConfigInputs struct {
-	src    connSources
-	enc    encdnsConf
-	encRaw []byte
-	names  map[string]string
-	idents map[string]map[string]any
+	src                 connSources
+	enc                 encdnsConf
+	encRaw              []byte
+	nameData, identData []byte
+	names               map[string]string
+	idents              map[string]map[string]any
 }
 
 func (s *server) mergeConfigSnapshot() (mergeConfigInputs, error) {
@@ -168,11 +178,13 @@ func (s *server) mergeConfigSnapshot() (mergeConfigInputs, error) {
 	}
 	x.names = map[string]string{}
 	x.idents = map[string]map[string]any{}
-	if err = optionalMergeObject(filepath.Join(dir, deviceNamesRelPath), &x.names); err != nil {
-		return x, err
+	x.nameData, err = filterConfigBytes(dir, filepath.Join(dir, deviceNamesRelPath), false)
+	if err != nil || x.nameData != nil && (json.Unmarshal(x.nameData, &x.names) != nil || x.names == nil) {
+		return x, errors.New("设备名称配置读取失败")
 	}
-	if err = optionalMergeObject(identOverridePath(dir), &x.idents); err != nil {
-		return x, err
+	x.identData, err = filterConfigBytes(dir, identOverridePath(dir), false)
+	if err != nil || x.identData != nil && (json.Unmarshal(x.identData, &x.idents) != nil || x.idents == nil) {
+		return x, errors.New("设备识别纠正配置读取失败")
 	}
 	if c := s.limitCtl; c != nil {
 		c.mu.Lock()

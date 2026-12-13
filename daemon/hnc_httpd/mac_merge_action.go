@@ -111,7 +111,7 @@ func (o realMergeOps) rule(action string, p map[string]string) actionResp {
 	default:
 		r = actionResp{OK: false, Error: "unknown action"}
 	}
-	auditLog(h, macMergeAuditTID, action, p, map[bool]string{true: "ok", false: "error"}[r.OK], r.Error+" "+r.Detail)
+	auditLog(h, macMergeAuditTID, action, p, map[bool]string{true: "ok", false: "error"}[r.OK], r.Error+" "+r.Status)
 	return r
 }
 
@@ -178,9 +178,9 @@ func (o realMergeOps) persistOfflineRule(mac string, r ruleState) error {
 }
 
 func (o realMergeOps) syncConnBlocks() error {
-	out, err := o.s.connBlockSyncLocked(true)
+	_, err := o.s.connBlockSyncLocked(true)
 	if err != nil {
-		return fmt.Errorf("connblock_sync: %s", out)
+		return errors.New("connblock_sync: 连接或派生封锁未核实")
 	}
 	return nil
 }
@@ -567,6 +567,7 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 	// ── 阶段一: 写新 MAC 状态 ──
 	var steps []mergeStep
 	var deferredWarnings []string
+	var rollbackConnSync bool
 	mig := map[string]bool{}
 
 	// 1) rules.json + tc/iptables(正常动作路径)
@@ -581,7 +582,7 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 			}
 			r := ops.rule(action, p)
 			if !r.OK {
-				err := fmt.Errorf("%s: %s %s", action, r.Error, strings.TrimSpace(r.Detail))
+				err := fmt.Errorf("%s 执行失败 (%s)", action, r.Status)
 				if r.stepState("config") == actionStepVerified || r.stepState("config") == actionStepApplied {
 					// 失败的是数据面，配置已经提交。先登记对应逆操作，下一步前中止。
 					partialFailure = err
@@ -718,29 +719,20 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 
 	// 2) 设备名称
 	if nm := names[from]; nm != "" && (names[to] == "" || force) && names[to] != nm {
-		var snap fileSnap
+		var change mergeWrite
 		steps = append(steps, mergeStep{name: "device_names", do: func() error {
 			deviceNamesWriteMu.Lock()
 			defer deviceNamesWriteMu.Unlock()
-			var snapErr error
-			snap, snapErr = mergeSnapshot(namesPath)
-			if snapErr != nil {
-				return snapErr
-			}
-			cur, err := loadDeviceNames(namesPath)
-			if err != nil {
-				return err
-			}
-			cur[to] = nm
-			mig["device_names"] = true
-			return saveDeviceNames(namesPath, cur)
+			names[to] = nm
+			var err error
+			change, err = writeMergeConfig(h, namesPath, &inputs.nameData, names)
+			mig["device_names"] = err == nil
+			return err
 		}, undo: func() {
 			deviceNamesWriteMu.Lock()
 			defer deviceNamesWriteMu.Unlock()
-			if snap.path != "" {
-				if err := snap.restore(); err != nil {
-					res.Warnings = append(res.Warnings, err.Error())
-				}
+			if err := change.undo(h); err != nil {
+				res.Warnings = append(res.Warnings, err.Error())
 			}
 		}})
 	} else if names[from] != "" {
@@ -749,28 +741,18 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 
 	// 3) 设备识别纠正
 	if ov := idents[from]; ov != nil && (idents[to] == nil || force) {
-		var snap fileSnap
+		var change mergeWrite
 		steps = append(steps, mergeStep{name: "ident_override", do: func() error {
-			var snapErr error
-			snap, snapErr = mergeSnapshot(identOverridePath(h))
-			if snapErr != nil {
-				return snapErr
-			}
-			all := readIdentOverrides(h)
-			cp := map[string]interface{}{}
-			for k, v := range ov {
-				cp[k] = v
-			}
+			cp := cloneIdentMap(ov)
 			cp["ts"] = now.Unix()
-			all[to] = cp
-			b, _ := json.MarshalIndent(all, "", "  ")
-			mig["ident_override"] = true
-			return discoverWriteAtomic(identOverridePath(h), b)
+			idents[to] = cp
+			var err error
+			change, err = writeMergeConfig(h, identOverridePath(h), &inputs.identData, idents)
+			mig["ident_override"] = err == nil
+			return err
 		}, undo: func() {
-			if snap.path != "" {
-				if err := snap.restore(); err != nil {
-					res.Warnings = append(res.Warnings, err.Error())
-				}
+			if err := change.undo(h); err != nil {
+				res.Warnings = append(res.Warnings, err.Error())
 			}
 		}})
 	}
@@ -839,16 +821,14 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 
 	// 5) 应用时长上限 / 类别封锁(conn_blocks 同步时展开派生项, 所以排在 conn_blocks 之前)
 	if hasAppCtlFor(appCtl, from) {
-		var snap fileSnap
+		var change mergeWrite
 		steps = append(steps, mergeStep{name: "app_controls", do: func() error {
 			appCtlMu.Lock()
 			defer appCtlMu.Unlock()
-			var snapErr error
-			snap, snapErr = mergeSnapshot(appControlsPath(h))
-			if snapErr != nil {
-				return snapErr
+			f, err := decodeAppControls(inputs.src.appData)
+			if err != nil {
+				return err
 			}
-			f := loadAppControls(h)
 			var addL []appTimeLimit
 			for _, o := range f.TimeLimits {
 				if o.MAC != from {
@@ -885,31 +865,28 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 			}
 			f.CategoryBlocks = append(f.CategoryBlocks, addC...)
 			mig["app_controls"] = true
-			return saveAppControls(h, f)
+			change, err = writeMergeConfig(h, appControlsPath(h), &inputs.src.appData, f)
+			inputs.src.apps = f
+			return err
 		}, undo: func() {
 			appCtlMu.Lock()
 			defer appCtlMu.Unlock()
-			if snap.path != "" {
-				if err := snap.restore(); err != nil {
-					res.Warnings = append(res.Warnings, err.Error())
-				}
+			if err := change.undo(h); err != nil {
+				res.Warnings = append(res.Warnings, err.Error())
 			}
 		}})
 	}
 
-	// 6) 连接/域名封锁 + 同步(派生项也在这次同步里跟到新 MAC)
+	// 6) 连接/域名封锁和应用控制派生项
 	if hasConnBlockFor(cbFile, from) || hasAppCtlFor(appCtl, from) {
-		var snap fileSnap
-		synced := false
+		var change mergeWrite
 		steps = append(steps, mergeStep{name: "conn_blocks", do: func() error {
 			connBlockMu.Lock()
 			defer connBlockMu.Unlock()
-			var snapErr error
-			snap, snapErr = mergeSnapshot(connBlocksPath(h))
-			if snapErr != nil {
-				return snapErr
+			f, err := decodeConnBlocks(inputs.src.blockData)
+			if err != nil {
+				return err
 			}
-			f := readConnBlocks(h)
 			var add []connBlock
 			for _, o := range f.Items {
 				if o.MAC != from {
@@ -932,26 +909,23 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 			}
 			if len(add) > 0 {
 				f.Items = append(f.Items, add...)
-				b, _ := json.MarshalIndent(f, "", "  ")
-				if err := discoverWriteAtomic(connBlocksPath(h), b); err != nil {
+				change, err = writeMergeConfig(h, connBlocksPath(h), &inputs.src.blockData, f)
+				if err != nil {
 					return err
 				}
+				inputs.src.blocks = f
 				mig["conn_blocks"] = true
 			}
-			synced = true
+			if !inputs.src.unchanged(h) {
+				return errors.New("连接或应用封锁配置有变化")
+			}
+			rollbackConnSync = true
 			return ops.syncConnBlocks()
 		}, undo: func() {
 			connBlockMu.Lock()
 			defer connBlockMu.Unlock()
-			if snap.path != "" {
-				if err := snap.restore(); err != nil {
-					res.Warnings = append(res.Warnings, err.Error())
-				}
-			}
-			if synced {
-				if err := ops.syncConnBlocks(); err != nil {
-					res.Warnings = append(res.Warnings, err.Error())
-				}
+			if err := change.undo(h); err != nil {
+				res.Warnings = append(res.Warnings, err.Error())
 			}
 		}})
 	}
@@ -1022,7 +996,7 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 				if snapEnc.path != "" {
 					encdnsMu.Lock()
 					defer encdnsMu.Unlock()
-					if err := snapEnc.restore(); err != nil {
+					if err := (mergeWrite{before: snapEnc, written: encRaw}).undo(h); err != nil {
 						res.Warnings = append(res.Warnings, "encdns: "+err.Error())
 					}
 					encdnsCountersInvalidate()
@@ -1097,6 +1071,14 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 			for j := i; j >= 0; j-- {
 				steps[j].undo()
 			}
+			// 先回退 app_controls 和 conn_blocks，再从同一版输入重建派生封锁。
+			if rollbackConnSync {
+				connBlockMu.Lock()
+				if err := ops.syncConnBlocks(); err != nil {
+					res.Warnings = append(res.Warnings, "派生封锁恢复未确认")
+				}
+				connBlockMu.Unlock()
+			}
 			auditLog(h, macMergeAuditTID, "device_merge_rollback",
 				map[string]string{"from_mac": from, "to_mac": to, "failed_step": st.name}, "error", err.Error())
 			detail := "步骤 " + st.name + " 失败: " + err.Error()
@@ -1114,7 +1096,7 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 	clearOld := func(action string, p map[string]string) {
 		if r := ops.rule(action, p); !r.OK || r.Status == actionStatusPendingSync || r.Status == actionStatusPartial {
 			oldClean = false
-			warn("%s: %s %s", action, r.Error, strings.TrimSpace(r.Detail))
+			warn("%s 清理未核实", action)
 		}
 	}
 	if oldObs.bl {
@@ -1141,24 +1123,19 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 	}
 	if names[from] != "" {
 		deviceNamesWriteMu.Lock()
-		if cur, err := loadDeviceNames(namesPath); err == nil {
-			delete(cur, from)
-			if err := saveDeviceNames(namesPath, cur); err != nil {
-				warn("device_names: %v", err)
-			}
-		} else {
+		delete(names, from)
+		if _, err := writeMergeConfig(h, namesPath, &inputs.nameData, names); err != nil {
 			warn("device_names: %v", err)
 		}
 		deviceNamesWriteMu.Unlock()
 	}
 	if idents[from] != nil {
-		all := readIdentOverrides(h)
-		delete(all, from)
-		b, _ := json.MarshalIndent(all, "", "  ")
-		if err := discoverWriteAtomic(identOverridePath(h), b); err != nil {
+		delete(idents, from)
+		if _, err := writeMergeConfig(h, identOverridePath(h), &inputs.identData, idents); err != nil {
 			warn("ident_override: %v", err)
+		} else {
+			mig["ident_override"] = true
 		}
-		mig["ident_override"] = true
 	}
 	if hasAppLimitFor(appLim, from) {
 		appLimitMu.Lock()
@@ -1183,7 +1160,7 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 	}
 	if hasAppCtlFor(appCtl, from) {
 		appCtlMu.Lock()
-		f := loadAppControls(h)
+		f := inputs.src.apps
 		kl := f.TimeLimits[:0]
 		for _, l := range f.TimeLimits {
 			if l.MAC != from {
@@ -1198,14 +1175,14 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 			}
 		}
 		f.CategoryBlocks = kc
-		if err := saveAppControls(h, f); err != nil {
+		if _, err := writeMergeConfig(h, appControlsPath(h), &inputs.src.appData, f); err != nil {
 			warn("app_controls: %v", err)
 		}
 		appCtlMu.Unlock()
 	}
 	if hasConnBlockFor(cbFile, from) || hasAppCtlFor(appCtl, from) {
 		connBlockMu.Lock()
-		f := readConnBlocks(h)
+		f := inputs.src.blocks
 		kept := f.Items[:0]
 		for _, it := range f.Items {
 			if it.MAC != from {
@@ -1213,8 +1190,7 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 			}
 		}
 		f.Items = kept
-		b, _ := json.MarshalIndent(f, "", "  ")
-		if err := discoverWriteAtomic(connBlocksPath(h), b); err != nil {
+		if _, err := writeMergeConfig(h, connBlocksPath(h), &inputs.src.blockData, f); err != nil {
 			warn("conn_blocks: %v", err)
 		} else if err := ops.syncConnBlocks(); err != nil {
 			warn("conn_blocks sync: %v", err)
@@ -1320,14 +1296,19 @@ func mergeCtlUsageWithTransfer(dst, src *ctlDevState) macUsageTransfer {
 		return tr
 	}
 	u, o := &dst.Usage, src.Usage
+	// 老账本可能接近 uint64 上限。只撤销实际转入的部分，不允许绕回零。
+	add := func(v *uint64, n uint64) uint64 {
+		n = min(n, ^uint64(0)-*v)
+		*v += n
+		return n
+	}
 	if o.DayKey != "" {
 		if u.DayKey == "" {
 			u.DayKey = o.DayKey
 		}
 		if u.DayKey == o.DayKey && o.DayBytes > 0 {
-			u.DayBytes += o.DayBytes
+			tr.DayBytes = add(&u.DayBytes, o.DayBytes)
 			tr.DayKey = o.DayKey
-			tr.DayBytes = o.DayBytes
 		}
 	}
 	if o.MonthKey != "" {
@@ -1335,22 +1316,21 @@ func mergeCtlUsageWithTransfer(dst, src *ctlDevState) macUsageTransfer {
 			u.MonthKey = o.MonthKey
 		}
 		if u.MonthKey == o.MonthKey && (o.MonthBytes > 0 || o.MonthRx > 0 || o.MonthTx > 0) {
-			u.MonthBytes += o.MonthBytes
-			u.MonthRx += o.MonthRx
-			u.MonthTx += o.MonthTx
+			tr.MonthBytes = add(&u.MonthBytes, o.MonthBytes)
+			tr.MonthRx = add(&u.MonthRx, o.MonthRx)
+			tr.MonthTx = add(&u.MonthTx, o.MonthTx)
 			tr.MonthKey = o.MonthKey
-			tr.MonthBytes = o.MonthBytes
-			tr.MonthRx = o.MonthRx
-			tr.MonthTx = o.MonthTx
 		}
 	}
 	if dst.AlertedDay == "" && src.AlertedDay != "" {
 		dst.AlertedDay = src.AlertedDay
 		tr.InheritedDay = true
+		tr.AlertedDay = src.AlertedDay
 	}
 	if dst.AlertedMonth == "" && src.AlertedMonth != "" {
 		dst.AlertedMonth = src.AlertedMonth
 		tr.InheritedMonth = true
+		tr.AlertedMonth = src.AlertedMonth
 	}
 	return tr
 }
@@ -1373,10 +1353,10 @@ func revertCtlUsageTransfer(dst *ctlDevState, tr macUsageTransfer) {
 		dst.Usage.MonthRx = subU64(dst.Usage.MonthRx, tr.MonthRx)
 		dst.Usage.MonthTx = subU64(dst.Usage.MonthTx, tr.MonthTx)
 	}
-	if tr.InheritedDay {
+	if tr.InheritedDay && dst.AlertedDay == firstNonEmptyStr(tr.AlertedDay, tr.DayKey) {
 		dst.AlertedDay = ""
 	}
-	if tr.InheritedMonth {
+	if tr.InheritedMonth && dst.AlertedMonth == firstNonEmptyStr(tr.AlertedMonth, tr.MonthKey) {
 		dst.AlertedMonth = ""
 	}
 }
@@ -1491,6 +1471,8 @@ type macDeviceSnap struct {
 }
 
 type macUsageTransfer struct {
+	AlertedDay     string `json:"alerted_day,omitempty"`
+	AlertedMonth   string `json:"alerted_month,omitempty"`
 	DayKey         string `json:"day_key,omitempty"`
 	DayBytes       uint64 `json:"day_bytes,omitempty"`
 	MonthKey       string `json:"month_key,omitempty"`
@@ -1914,7 +1896,7 @@ func applyRuleStateOnline(ops mergeOps, cur, want ruleState, mac string, warning
 	run := func(action string, p map[string]string) bool {
 		r := ops.rule(action, p)
 		if !r.OK {
-			*warnings = append(*warnings, fmt.Sprintf("%s %s: %s %s", action, mac, r.Error, strings.TrimSpace(r.Detail)))
+			*warnings = append(*warnings, fmt.Sprintf("%s 恢复未核实", action))
 			return false
 		}
 		if r.Status == actionStatusPartial || r.Status == actionStatusPendingSync {
@@ -2153,33 +2135,25 @@ func (s *server) deviceUnmerge(from, to string, auto bool, now time.Time) (*unme
 		{
 			namesPath := filepath.Join(h, deviceNamesRelPath)
 			deviceNamesWriteMu.Lock()
-			curNames, err := loadDeviceNames(namesPath)
-			if err == nil {
-				if arch.ToBefore.DeviceName != "" {
-					curNames[to] = arch.ToBefore.DeviceName
+			curNames := inputs.names
+			for mac, name := range map[string]string{to: arch.ToBefore.DeviceName, from: arch.FromSnap.DeviceName} {
+				if name == "" {
+					delete(curNames, mac)
 				} else {
-					delete(curNames, to)
+					curNames[mac] = name
 				}
-				if arch.FromSnap.DeviceName != "" {
-					curNames[from] = arch.FromSnap.DeviceName
-				} else {
-					delete(curNames, from)
-				}
-				if err := saveDeviceNames(namesPath, curNames); err != nil {
-					configFail("device_names", err)
-				} else {
-					restoredSet["device_names"] = true
-				}
+			}
+			if _, err := writeMergeConfig(h, namesPath, &inputs.nameData, curNames); err != nil {
+				configFail("device_names", err)
 			} else {
-				configFail("device_names load", err)
+				restoredSet["device_names"] = true
 			}
 			deviceNamesWriteMu.Unlock()
 		}
 
 		// 3) 还原设备识别手动纠正
 		{
-			all := readIdentOverrides(h)
-			_, hadFile := os.Stat(identOverridePath(h))
+			all := inputs.idents
 			if arch.ToBefore.IdentOverride != nil {
 				all[to] = cloneIdentMap(arch.ToBefore.IdentOverride)
 			} else {
@@ -2190,9 +2164,8 @@ func (s *server) deviceUnmerge(from, to string, auto bool, now time.Time) (*unme
 			} else {
 				delete(all, from)
 			}
-			if len(all) > 0 || hadFile == nil {
-				b, _ := json.MarshalIndent(all, "", "  ")
-				if err := discoverWriteAtomic(identOverridePath(h), b); err != nil {
+			if len(all) > 0 || inputs.identData != nil {
+				if _, err := writeMergeConfig(h, identOverridePath(h), &inputs.identData, all); err != nil {
 					configFail("ident_override", err)
 				} else {
 					restoredSet["ident_override"] = true
@@ -2234,7 +2207,7 @@ func (s *server) deviceUnmerge(from, to string, auto bool, now time.Time) (*unme
 		hadAppCtl := false
 		{
 			appCtlMu.Lock()
-			f := loadAppControls(h)
+			f := inputs.src.apps
 			hadAppCtl = hasAppCtlFor(f, from) || hasAppCtlFor(f, to) ||
 				len(arch.ToBefore.TimeLimits) > 0 || len(arch.ToBefore.CategoryBlocks) > 0 ||
 				len(arch.FromSnap.TimeLimits) > 0 || len(arch.FromSnap.CategoryBlocks) > 0
@@ -2259,7 +2232,7 @@ func (s *server) deviceUnmerge(from, to string, auto bool, now time.Time) (*unme
 				kc = append(kc, arch.FromSnap.CategoryBlocks...)
 				f.CategoryBlocks = kc
 
-				if err := saveAppControls(h, f); err != nil {
+				if _, err := writeMergeConfig(h, appControlsPath(h), &inputs.src.appData, f); err != nil {
 					configFail("app_controls", err)
 				} else {
 					restoredSet["app_controls"] = true
@@ -2271,7 +2244,7 @@ func (s *server) deviceUnmerge(from, to string, auto bool, now time.Time) (*unme
 		// 6) 还原连接/域名封锁并同步
 		{
 			connBlockMu.Lock()
-			f := readConnBlocks(h)
+			f := inputs.src.blocks
 			hadCB := hasConnBlockFor(f, from) || hasConnBlockFor(f, to) ||
 				len(arch.ToBefore.ConnBlocks) > 0 || len(arch.FromSnap.ConnBlocks) > 0 || hadAppCtl
 			if hadCB {
@@ -2284,8 +2257,7 @@ func (s *server) deviceUnmerge(from, to string, auto bool, now time.Time) (*unme
 				kept = append(kept, arch.ToBefore.ConnBlocks...)
 				kept = append(kept, arch.FromSnap.ConnBlocks...)
 				f.Items = kept
-				b, _ := json.MarshalIndent(f, "", "  ")
-				if err := discoverWriteAtomic(connBlocksPath(h), b); err != nil {
+				if _, err := writeMergeConfig(h, connBlocksPath(h), &inputs.src.blockData, f); err != nil {
 					configFail("conn_blocks", err)
 				} else if err := ops.syncConnBlocks(); err != nil {
 					warn("conn_blocks sync: %v", err)
