@@ -11,6 +11,7 @@ package main
 
 import (
 	"log"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -101,8 +102,40 @@ func atoiClamp(s string, min, max int) (int, bool) {
 	return n, true
 }
 
+// 普通整机限速调整的是 HTB 父类速率，可以与 netem 共存。单应用限速和
+// 应用优先级需要把同一父类变为内部节点，此时不能再给设备本身挂 netem。
+func delayLeafConflict(hncDir, iface, mac string, mid int) actionResp {
+	if deviceHasAppLimitsForMAC(hncDir, iface, mac, mid) {
+		return actionResp{Error: "conflict", Detail: "该设备已启用单应用限速。请先清除单应用限速，再开启弱网模拟。整机限速可以保留。"}
+	}
+	if deviceAppQosOn(hncDir, mac) || stateFileHasDevClass(filepath.Join(hncDir, "run", "app_qos.state"), iface, classIDStringForMid(mid)) {
+		return actionResp{Error: "conflict", Detail: "该设备已启用按应用分优先级。请先关闭它，再开启弱网模拟。"}
+	}
+	return actionResp{}
+}
+
+func delayTCFailure(kind string, rc int, out string) actionResp {
+	switch rc {
+	case 66:
+		return actionResp{Error: "unsupported", Status: actionStatusUnsupported, Detail: "当前内核或 tc 缺少弱网模拟所需的 HTB 或 netem。"}
+	case 12:
+		return actionResp{Error: "tc_busy", Status: actionStatusFailed, Detail: "流量控制队列正在更新，弱网设置未保存。请稍后重试。"}
+	case 13:
+		return actionResp{Error: "conflict", Status: actionStatusFailed, Detail: "应用限速或优先级正在占用该设备的下行队列。请先关闭对应功能，再尝试弱网模拟。"}
+	}
+	detail := strings.TrimSpace(out)
+	if detail == "" {
+		detail = "弱网队列更新失败，原配置已保留。请检查热点状态和内核 netem 支持。"
+	}
+	return actionResp{Error: kind, Status: actionStatusFailed, Detail: detail}
+}
+
+func appLimitDelayConflict() actionResp {
+	return actionResp{Error: "conflict", Detail: "该设备已启用弱网模拟。请先关闭延迟、抖动和丢包，再设置单应用限速。整机限速可以与弱网模拟同时使用。"}
+}
+
 // actionDelaySet · 延迟注入
-// params: mac, delay_ms(0-5000), jitter_ms(0-5000), loss_pct(0-100)
+// params: mac, delay_ms(0-10000), jitter_ms(0-5000), loss_pct(0-100)
 func actionDelaySet(hncDir string, p map[string]string) actionResp {
 	mac := p["mac"]
 	if !macRE.MatchString(mac) {
@@ -122,19 +155,18 @@ func actionDelaySet(hncDir string, p map[string]string) actionResp {
 		return actionResp{OK: false, Error: "bad params", Detail: "loss_pct out of range (0-100)"}
 	}
 
-	// hotfix16.9: fail fast when netem/HTB path is known unsupported.
-	// The current tc_manager netem implementation needs HTB leaf classes.
-	if delay > 0 || jitter > 0 || loss > 0 {
-		// v5.30 T4: 与「按应用分优先级」互斥(两者都要占用下行叶子队列)
-		if deviceAppQosOn(hncDir, mac) {
-			return actionResp{OK: false, Error: "conflict", Detail: "这台设备开着按应用分优先级; 两者都要占用下行队列, 先关掉它再设延迟"}
-		}
-		if supported, known := tcHTBSupported(hncDir); known && !supported {
-			return actionResp{OK: false, Error: "unsupported", Detail: "tc_htb=false; delay path requires HTB leaf classes"}
-		}
-		if supported, known := tcNetemSupported(hncDir); known && !supported {
-			return actionResp{OK: false, Error: "unsupported", Detail: "tc_netem=false; current kernel/TC does not support netem"}
-		}
+	if delay == 0 && jitter == 0 && loss == 0 {
+		return actionDelayClear(hncDir, p)
+	}
+	// 先查已保存的策略，避免为冲突请求分配 mark_id。脚本拿到锁后再检查实际子类。
+	if conflict := delayLeafConflict(hncDir, "", mac, 0); conflict.Error != "" {
+		return conflict
+	}
+	if supported, known := tcHTBSupported(hncDir); known && !supported {
+		return actionResp{Error: "unsupported", Detail: "tc_htb=false，当前内核缺少弱网模拟所需的 HTB。"}
+	}
+	if supported, known := tcNetemSupported(hncDir); known && !supported {
+		return actionResp{Error: "unsupported", Detail: "tc_netem=false，当前内核或 tc 不支持弱网模拟。"}
 	}
 
 	// 需要 iface + mark_id — 从 device_detect.sh iface + rules.json 查
@@ -151,7 +183,10 @@ func actionDelaySet(hncDir string, p map[string]string) actionResp {
 	mid := ""
 	newMid := false
 	if useNativeDataplane(hncDir) {
-		existMid, _ := rulesStore.GetDeviceField(hncDir, mac, "mark_id")
+		existMid, readErr := rulesStore.GetDeviceField(hncDir, mac, "mark_id")
+		if readErr != nil {
+			return actionResp{Error: "mid read failed", Detail: readErr.Error()}
+		}
 		existMid = strings.TrimSpace(existMid)
 		if _, ok := atoiClamp(existMid, 1, 99); ok {
 			mid = existMid
@@ -192,17 +227,25 @@ func actionDelaySet(hncDir string, p map[string]string) actionResp {
 	// v5.1.0-rc1 hotfix: delay-only 场景也传当前 IP,确保 ifb0 u32 src filter 能创建。
 	ip := lookupCurrentDeviceIP(hncDir, mac)
 	rc3, out3 := runBin(hncDir, "tc_manager.sh", "set_delay", iface, mid,
-		strconv.Itoa(delay), strconv.Itoa(jitter), lossStr, ip)
+		strconv.Itoa(delay), strconv.Itoa(jitter), lossStr, ip, "strict")
 	if rc3 != 0 {
-		if newMid {
+		// 并发下分配的标记可能已经被其他限速或子类接管。归属不明时禁止清除。
+		dm, exists, readErr := rulesStore.GetDeviceMap(hncDir, mac)
+		midInt, _ := strconv.Atoi(mid)
+		if newMid && readErr == nil && exists && anyToRuleInt(dm["mark_id"]) == midInt &&
+			!anyToRuleBool(dm["limit_enabled"]) && !deviceHasSecondaryQdiscOwner(hncDir, iface, mac, midInt, dm) &&
+			!rulesStore.IsBlacklisted(hncDir, mac) && rc3 != 13 {
 			rollbackIP := ip
 			if rollbackIP == "" {
 				rollbackIP = lookupRuleDeviceField(hncDir, mac, "ip")
 			}
-			runBin(hncDir, "iptables_manager.sh", "unmark", rollbackIP, mac, mid)
-			runBin(hncDir, "json_set.sh", "device", mac, "mark_id", "0")
+			if rc, _ := runBin(hncDir, "iptables_manager.sh", "unmark", rollbackIP, mac, mid); rc == 0 {
+				if err := rulesStore.SetDeviceField(hncDir, mac, "mark_id", 0); err != nil {
+					log.Printf("WARN: delay_set rollback mark_id failed: %v", err)
+				}
+			}
 		}
-		return actionResp{OK: false, Error: "netem apply failed", Detail: out3}
+		return delayTCFailure("netem apply failed", rc3, out3)
 	}
 	notifyOffloadLimit(hncDir, mac, true)
 	// rc3.1.13.2 修 P1 (review §一致性-1): 之前 4 次 json_set 用 _, _= 吞错,
@@ -236,6 +279,10 @@ func actionDelaySet(hncDir string, p map[string]string) actionResp {
 			return actionResp{OK: false, Error: "json write failed", Detail: strings.TrimSpace(out)}
 		}
 	}
+	if strings.Contains(out3, "DELAY_APPLY_MODE=egress_only") {
+		return actionResp{OK: true, Status: actionStatusPartial, Detail: "弱网模拟仅应用于下行，当前上行队列不可用。",
+			Steps: map[string]string{"down": actionStepApplied, "up": actionStepUnsupported}}
+	}
 	return actionResp{OK: true, Detail: "delay injected"}
 }
 
@@ -253,12 +300,15 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 	// rc3 修 N-1: 读 per-device mark_id
 	mid := ""
 	if useNativeDataplane(hncDir) {
-		v, _ := rulesStore.GetDeviceField(hncDir, mac, "mark_id")
+		v, err := rulesStore.GetDeviceField(hncDir, mac, "mark_id")
+		if err != nil {
+			return actionResp{Error: "mid read failed", Detail: err.Error()}
+		}
 		mid = strings.TrimSpace(v)
 	} else {
 		rcM, outM := runBin(hncDir, "json_set.sh", "device_get", mac, "mark_id")
 		if rcM != 0 {
-			log.Printf("WARN: delay_clear device_get mark_id rc=%d out=%q", rcM, outM)
+			return actionResp{Error: "mid read failed", Detail: strings.TrimSpace(outM)}
 		}
 		mid = strings.TrimSpace(outM)
 	}
@@ -271,7 +321,12 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 		return actionResp{OK: false, Error: "mid invalid",
 			Detail: "device_get returned invalid mid (must be 1..99): " + mid}
 	}
-	hasLimit := deviceHasPositiveLimit(hncDir, mac)
+	// 读取配置失败时不能把仍在使用的 HTB 父类当作纯延迟队列删除。
+	dm, _, readErr := rulesStore.GetDeviceMap(hncDir, mac)
+	if readErr != nil {
+		return actionResp{Error: "rules read failed", Detail: "读取设备限速配置失败，保留现有队列。"}
+	}
+	hasLimit := anyToRuleBool(dm["limit_enabled"]) || deviceHasPositiveLimit(hncDir, mac)
 	hasSecondary := deviceHasNonDelaySecondaryOwner(hncDir, iface, mac, midInt)
 	ip := lookupCurrentDeviceIP(hncDir, mac)
 	if ip == "" {
@@ -281,27 +336,26 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 	// 有限速时只清 netem，保留 class/rate；
 	// 无整机限速但存在二级子树持有者(sqm / app_qos / app_limits)时，清 netem 并将 1:<cid> 恢复默认 1000mbit，保留 HNC_MARK 与根过滤器；
 	// 纯 delay-only 时清理整套 tc/iptables，避免残留 mark/class。
-	if hasLimit {
+	if hasLimit || hasSecondary {
 		rc2, out2 := runBin(hncDir, "tc_manager.sh", "set_delay", iface, mid, "0", "0", "0", ip)
 		if rc2 != 0 {
-			return actionResp{OK: false, Error: "netem clear failed", Detail: out2}
+			return delayTCFailure("netem clear failed", rc2, out2)
 		}
-	} else if hasSecondary {
-		rc2, out2 := runBin(hncDir, "tc_manager.sh", "set_delay", iface, mid, "0", "0", "0", ip)
-		if rc2 != 0 {
-			return actionResp{OK: false, Error: "netem clear failed", Detail: out2}
-		}
-		if !tryNativeResetDeviceRateToDefault(hncDir, iface, mac, ip, midInt) {
+		if !hasLimit && !tryNativeResetDeviceRateToDefault(hncDir, iface, mac, ip, midInt) {
 			if rcL, outL := runBin(hncDir, "tc_manager.sh", "set_limit", iface, mid, "0", "0", ip); rcL != 0 {
-				log.Printf("WARN: delay_clear reset default rate failed rc=%d out=%q", rcL, outL)
+				return delayTCFailure("rate reset failed", rcL, outL).withStatus(actionStatusPartial)
 			}
 		}
-		markAppLimitsDirtyIfNeeded(hncDir)
+		if hasSecondary {
+			markAppLimitsDirtyIfNeeded(hncDir)
+		}
 	} else {
 		if rc2, out2 := runBin(hncDir, "tc_manager.sh", "remove", iface, mid); rc2 != 0 {
-			log.Printf("WARN: delay_clear remove tc failed rc=%d out=%q", rc2, out2)
+			return delayTCFailure("netem clear failed", rc2, out2)
 		}
-		runBin(hncDir, "iptables_manager.sh", "unmark", ip, mac, mid)
+		if rc, out := runBin(hncDir, "iptables_manager.sh", "unmark", ip, mac, mid); rc != 0 {
+			return actionResp{Error: "unmark failed", Status: actionStatusPartial, Detail: "弱网队列已移除，但设备标记未清理完成，请重试。" + strings.TrimSpace(out)}
+		}
 		if !rulesStore.IsBlacklisted(hncDir, mac) {
 			notifyOffloadLimit(hncDir, mac, false)
 		}

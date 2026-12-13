@@ -17,7 +17,7 @@
   }
 
   var META = window.__HNC_MOCK_META || {};
-  var VER = (META.version && !/^(dev|unknown)$/i.test(String(META.version).trim())) ? META.version : 'v6.1.0', VCODE = String(META.versionCode || '6010000');
+  var VER = (META.version && !/^(dev|unknown)$/i.test(String(META.version).trim())) ? META.version : 'v6.1.1', VCODE = String(META.versionCode || '6010001');
   var GB = 1073741824, MB = 1048576, KB = 1024;
   var IFACE = 'wlan2', GW = '192.168.43.1', MOCK_HS_ACTIVE = true;
 
@@ -815,26 +815,26 @@
     });
     var idb = 0.89;
     var MOCK_L3_SUBS = [
-      'hnc-curated-v6.1.0-dedup#00-core-meta',
-      'hnc-curated-v6.1.0#01-short-video', 'hnc-curated-v6.1.0#02-video-live', 'hnc-curated-v6.1.0#03-social-im',
-      'hnc-curated-v6.1.0#04-games-cn', 'hnc-curated-v6.1.0#05-games-global', 'hnc-curated-v6.1.0#06-shopping-life',
-      'hnc-curated-v6.1.0#07-music-audio', 'hnc-curated-v6.1.0#08-reading-news', 'hnc-curated-v6.1.0#09-office-edu',
-      'hnc-curated-v6.1.0#10-cloud-drive', 'hnc-curated-v6.1.0#11-finance-bank', 'hnc-curated-v6.1.0#12-travel-map',
-      'hnc-curated-v6.1.0#13-ai-tools', 'hnc-curated-v6.1.0#14-dev-tech', 'hnc-curated-v6.1.0#15-app-stores',
-      'hnc-curated-v6.1.0#16-oem-vendors', 'hnc-curated-v6.1.0#17-iot-smart', 'hnc-curated-v6.1.0#18-tv-ott',
-      'hnc-curated-v6.1.0#19-carrier-isp', 'hnc-curated-v6.1.0#20-gov-public', 'hnc-curated-v6.1.0#21-auto-ev',
-      'hnc-curated-v6.1.0#22-health-sport', 'hnc-curated-v6.1.0#23-food-retail', 'hnc-curated-v6.1.0#24-social-global',
-      'hnc-curated-v6.1.0#25-stream-global', 'hnc-curated-v6.1.0#26-browser-search', 'hnc-curated-v6.1.0#27-mail-collab',
-      'hnc-curated-v6.1.0#28-security-dns', 'hnc-curated-v6.1.0#29-ad-telemetry', 'hnc-curated-v6.1.0#30-cdn-infra',
-      'v2fly-2c892a618f4e#46-v2fly-a', 'hnc-curated-v6.1.0#47-v2fly-b',
-      'hnc-curated-v6.1.0#95-system-updates', 'hnc-curated-v6.1.0#96-system-updates-v6'
+      'hnc-curated-v6.1.1-dedup#00-core-meta',
+      'hnc-curated-v6.1.1#01-short-video', 'hnc-curated-v6.1.1#02-video-live', 'hnc-curated-v6.1.1#03-social-im',
+      'hnc-curated-v6.1.1#04-games-cn', 'hnc-curated-v6.1.1#05-games-global', 'hnc-curated-v6.1.1#06-shopping-life',
+      'hnc-curated-v6.1.1#07-music-audio', 'hnc-curated-v6.1.1#08-reading-news', 'hnc-curated-v6.1.1#09-office-edu',
+      'hnc-curated-v6.1.1#10-cloud-drive', 'hnc-curated-v6.1.1#11-finance-bank', 'hnc-curated-v6.1.1#12-travel-map',
+      'hnc-curated-v6.1.1#13-ai-tools', 'hnc-curated-v6.1.1#14-dev-tech', 'hnc-curated-v6.1.1#15-app-stores',
+      'hnc-curated-v6.1.1#16-oem-vendors', 'hnc-curated-v6.1.1#17-iot-smart', 'hnc-curated-v6.1.1#18-tv-ott',
+      'hnc-curated-v6.1.1#19-carrier-isp', 'hnc-curated-v6.1.1#20-gov-public', 'hnc-curated-v6.1.1#21-auto-ev',
+      'hnc-curated-v6.1.1#22-health-sport', 'hnc-curated-v6.1.1#23-food-retail', 'hnc-curated-v6.1.1#24-social-global',
+      'hnc-curated-v6.1.1#25-stream-global', 'hnc-curated-v6.1.1#26-browser-search', 'hnc-curated-v6.1.1#27-mail-collab',
+      'hnc-curated-v6.1.1#28-security-dns', 'hnc-curated-v6.1.1#29-ad-telemetry', 'hnc-curated-v6.1.1#30-cdn-infra',
+      'v2fly-2c892a618f4e#46-v2fly-a', 'hnc-curated-v6.1.1#47-v2fly-b',
+      'hnc-curated-v6.1.1#95-system-updates', 'hnc-curated-v6.1.1#96-system-updates-v6'
     ];
     return {
       available: true,
       state: {
         schema_version: '2.0', generated_at: t - 2, version: VER, mode: 'af_packet', interface: MOCK_HS_ACTIVE ? IFACE : ((SIM && SIM.enabled) ? 'sim' : ''), tls_reassembly: true, ipv6_capture: true, offload_hint: false,
         uptime_s: round(up), stats: stats, clients: clients, client_count: Object.keys(clients).length, health: 'ok', rebind_count: 1,
-        unique_hostnames: 2610 + round(up / 300), unique_sni: 1843 + round(up / 400), unique_ja4: 96, l3_enabled: true, l3_rule_version: 'external-d:' + MOCK_L3_SUBS.join(','), dfp_enabled: true, dfp_rule_version: 'hnc-dfp-v6.1.0',
+        unique_hostnames: 2610 + round(up / 300), unique_sni: 1843 + round(up / 400), unique_ja4: 96, l3_enabled: true, l3_rule_version: 'external-d:' + MOCK_L3_SUBS.join(','), dfp_enabled: true, dfp_rule_version: 'hnc-dfp-v6.1.1',
         conntrack_available: true, conntrack_readable: true, conntrack_path: '/proc/net/nf_conntrack', conntrack_flows: 412,
         unidentified_ratio: { total_bytes: round(sumDays(1)), identified_bytes: round(sumDays(1) * idb), ratio: 1 - idb },
         evidence_summary: { total: 48211 + round(up / 10), by_source: { sni: 31022, dns: 12840, ja4: 2210, ip_owner: 2139 } },
@@ -1187,7 +1187,7 @@
       dpid_version: VER,
       watchdog_version: VER,
       overall: 'ok',
-      headline: '热点省电与限速状态一切健康，空闲自动零唤醒休眠',
+      headline: '热点转发、后台负载和限速规则检查通过',
       subline: '本机按需快照检测 · 耗时 3 ms · 平时后台 0 额外轮询',
       items: [
         {
@@ -1206,11 +1206,11 @@
         },
         {
           id: 'zero_wakeup_power',
-          title: '待机零唤醒省电状态',
+          title: '守护进程后台负载',
           status: 'ok',
-          badge: '极低功耗',
-          verdict: '后台总 CPU 占用 0.62%（约 22.3 秒/小时），无设备时自动进入零唤醒深睡',
-          detail: '看门狗自适应退避巡检正常，无异常高频唤醒循环',
+          badge: 'CPU 负载正常',
+          verdict: '采样进程的 CPU 用量折合约 22.3 秒/小时',
+          detail: '此项只统计 HNC 守护进程，无法判断整机唤醒或电池消耗。',
           fix_kind: 'none',
           fix_label: '',
           fix_action: '',
@@ -1462,15 +1462,19 @@
       sources: { auto_expanded: { rules: 21 }, auto_promoted: { rules: 6 }, user_custom: { rules: 3 }, user_corrections: { domain: 8 } } }; },
     '/api/dpi_startup': function () { return { ok: true, stats: { events_total: 342 }, learned: [['抖音', 'douyin', 14, 5], ['微信', 'wechat', 22, 4], ['B站', 'bilibili', 9, 4], ['王者荣耀', 'honor_of_kings', 6, 3], ['高德地图', 'amap', 5, 3], ['小红书', 'xiaohongshu', 4, 3], ['淘宝', 'taobao', 3, 2]].map(function (x) { return { name: x[0], app_id: x[1], starts: x[2], feat: x[3], usable: true }; }) }; },
     '/api/whoami': function () { return { ok: true, authenticated: true, token_id: '7f3a9c21', session_label: '演示浏览器 · Safari', label: '演示浏览器 · Safari', ip_hint: '192.168.43.31', created: T - 86400, last_seen: now() }; },
+    '/api/module_update': function (q) {
+      var meta = window.__HNC_MOCK_META || {};
+      return {channel: q.channel === 'dev' ? 'dev' : 'stable', version: meta.version, version_code: Number(meta.versionCode) || 1, current_code: Number(meta.versionCode) || 1, preview: false};
+    },
     '/api/power': function () {
-      return { ts: now(), sample_every_s: 300, samples: 12, level: 'active', level_label: '活跃',
-        total: { cpu_pct_5m: 0.84, cpu_pct_1h: 0.62, cpu_sec_per_hour: 22.3, wakeups_per_min: 38 },
+      return { ts: now(), sampled_at: now(), available: true, reason_code: '', sample_every_s: 300, samples: 12, level: 'active', level_label: '活跃',
+        total: { cpu_available: true, schedule_available: true, cpu_pct_5m: 0.84, cpu_pct_1h: 0.62, cpu_sec_per_hour: 22.3, wakeups_per_min: 38 },
         processes: [
-          { name: 'hnc_dpid', label: 'hnc_dpid', pid: 4120, alive: true, cpu_pct_5m: 0.41, rss_kb: 18432, wakeups_per_min: 19 },
-          { name: 'hnc_httpd', label: 'hnc_httpd(含它拉起的脚本)', pid: 4118, alive: true, cpu_pct_5m: 0.23, rss_kb: 22528, wakeups_per_min: 9 },
-          { name: 'watchdog', label: 'watchdog', pid: 4125, alive: true, cpu_pct_5m: 0.14, rss_kb: 11264, wakeups_per_min: 6 },
-          { name: 'hotspotd', label: 'hotspotd', pid: 4112, alive: true, cpu_pct_5m: 0.06, rss_kb: 2480, wakeups_per_min: 4 }
-        ], tips: ['当前总 CPU 占用 < 1%，处于极低功耗水平。'] };
+          { name: 'hnc_dpid', label: 'hnc_dpid', pid: 4120, alive: true, schedule_available: true, window_5m_s: 300, cpu_pct_5m: 0.41, rss_kb: 18432, wakeups_per_min: 19 },
+          { name: 'hnc_httpd', label: 'hnc_httpd(含它拉起的脚本)', pid: 4118, alive: true, schedule_available: true, window_5m_s: 300, cpu_pct_5m: 0.23, rss_kb: 22528, wakeups_per_min: 9 },
+          { name: 'watchdog', label: 'watchdog', pid: 4125, alive: true, schedule_available: true, window_5m_s: 300, cpu_pct_5m: 0.14, rss_kb: 11264, wakeups_per_min: 6 },
+          { name: 'hotspotd', label: 'hotspotd', pid: 4112, alive: true, schedule_available: true, window_5m_s: 300, cpu_pct_5m: 0.06, rss_kb: 2480, wakeups_per_min: 4 }
+        ], tips: ['演示样本中守护进程总 CPU 占用低于 1%。'] };
     },
     '/api/dns/log': function () {
       var ms = Date.now();
@@ -2032,7 +2036,7 @@
   };
 
 
-  /* ═════════════ HNC v6.1.0 · 本机+热点双栈守护、防火墙与 LeakGuard 仿真层 ═════════════ */
+  /* ═════════════ HNC v6.1.1 · 本机+热点双栈守护、防火墙与 LeakGuard 仿真层 ═════════════ */
   function v6MockInfraGuard(host) {
     var h = String(host || '').trim().toLowerCase();
     if (!h) return null;

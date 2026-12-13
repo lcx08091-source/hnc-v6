@@ -966,8 +966,9 @@ func main() {
 	curated, overridden := appResolver.LabelCount()
 	log.Printf("appmeta: resolver ready (curated=%d, override=%d, dex=%s, from %s)",
 		curated, overridden, dexPath, appLabelsOverride)
+	var selfCaptureOn atomic.Bool
+	byteSwitch := make(chan struct{}, 1)
 	go func() {
-		var selfCaptureOn atomic.Bool
 		checkFlags := func() (captureEnabled bool, explicitEnabled bool) {
 			_, err := os.Stat(selfAttribFlag)
 			captureEnabled = err == nil
@@ -977,12 +978,18 @@ func main() {
 					explicitEnabled = true
 				}
 			}
-			selfCaptureOn.Store(captureEnabled)
+			changed := selfCaptureOn.Swap(captureEnabled) != captureEnabled
 			explicitSelfCapture.Store(explicitEnabled)
 			if captureEnabled {
 				selfAttrib.SetEnabled(true, "")
 			} else {
 				selfAttrib.SetEnabled(false, "self-capture flag file not present")
+			}
+			if changed {
+				select {
+				case byteSwitch <- struct{}{}:
+				default:
+				}
 			}
 			return captureEnabled, explicitEnabled
 		}
@@ -1019,17 +1026,17 @@ func main() {
 			}
 		}()
 
-		_, explicitInit := checkFlags()
+		captureInit, explicitInit := checkFlags()
 		actInit := actReader.Get()
 		wasOff := actInit.OK && !actInit.Hotspot
 		wasExplicit := explicitInit
 		cur := selfAttribTickEvery(actInit, explicitInit)
-		reconcileSampler(!explicitInit && wasOff)
+		reconcileSampler(!captureInit)
 		tk := time.NewTicker(cur)
 		defer tk.Stop()
 
 		step := func(doSnapshot bool) {
-			_, explicit := checkFlags()
+			captureOn, explicit := checkFlags()
 			s := actReader.Get()
 			off := s.OK && !s.Hotspot
 			if wasOff && !off {
@@ -1043,7 +1050,7 @@ func main() {
 			}
 			wasOff = off
 			wasExplicit = explicit
-			reconcileSampler(!explicit && off)
+			reconcileSampler(!captureOn)
 			if want := selfAttribTickEvery(s, explicit); want != cur {
 				cur = want
 				tk.Reset(cur)
@@ -1080,10 +1087,7 @@ func main() {
 	go selfAttrib.RunAutoExpander(ctx, cfg.RunDir)
 
 	// v5.7.0-m1: per-uid byte sampler.
-	go runByteSampler(ctx, selfAttrib, func() bool {
-		_, err := os.Stat(selfAttribFlag)
-		return err == nil
-	})
+	go runByteSampler(ctx, selfAttrib, selfCaptureOn.Load, byteSwitch, bytestats.Detect)
 
 	// v5.13: 被动设备识别器。
 	devID := output.NewDeviceIdentifier()
@@ -2451,50 +2455,56 @@ func checkCrashLoop(runDir string) string {
 	return ""
 }
 
-func runByteSampler(ctx context.Context, agg *output.SelfAttribAggregator, enabled func() bool) {
-	sampler := bytestats.Detect()
-	defer sampler.Close()
-
-	src := sampler.Source()
-	if src == "none" {
-		log.Printf("byteSampler: no backend available, byte stats permanently disabled")
-		return
-	}
-
-	if enabled() {
-		doByteSample(sampler, agg, src)
-	}
-
-	for {
-		d := activity.ByteSampleEvery(actReader.Get(), enabled())
-		if d == 0 {
-			d = time.Minute
+// 复用本机归因的开关通知。未开启时不探测后端（部分设备会执行 dumpsys），也不启动定时器。
+func runByteSampler(ctx context.Context, agg *output.SelfAttribAggregator, enabled func() bool, changed <-chan struct{}, detect func() bytestats.ByteSampler) {
+	var sampler bytestats.ByteSampler
+	closeSampler := func() {
+		if sampler != nil {
+			_ = sampler.Close()
+			sampler = nil
 		}
-		t := time.NewTimer(d)
+	}
+	defer closeSampler()
+	var tick <-chan time.Time
+	var timer *time.Timer
+	for {
 		select {
 		case <-ctx.Done():
-			t.Stop()
-			log.Printf("byteSampler: shutdown (source=%s)", src)
-			return
-		case <-t.C:
-			if enabled() {
-				doByteSample(sampler, agg, src)
+			if timer != nil {
+				timer.Stop()
 			}
+			return
+		case <-changed:
+			if timer != nil {
+				timer.Stop()
+			}
+			tick = nil
+			closeSampler()
+			if !enabled() {
+				continue
+			}
+			sampler = detect()
+			if sampler.Source() == "none" {
+				continue
+			}
+		case <-tick:
 		}
+		if ctx.Err() != nil || !enabled() {
+			continue
+		}
+		raw, err := sampler.Sample()
+		if err != nil {
+			log.Printf("byteSampler: sample failed (source=%s): %v", sampler.Source(), err)
+		} else if ctx.Err() == nil && enabled() {
+			out := make(map[int]output.ByteSample, len(raw))
+			for uid, bc := range raw {
+				out[uid] = output.ByteSample{RxBytes: bc.RxBytes, TxBytes: bc.TxBytes}
+			}
+			agg.RecordBytes(out, sampler.Source(), time.Now().Unix())
+		}
+		timer = time.NewTimer(activity.ByteSampleEvery(actReader.Get(), true))
+		tick = timer.C
 	}
-}
-
-func doByteSample(sampler bytestats.ByteSampler, agg *output.SelfAttribAggregator, src string) {
-	raw, err := sampler.Sample()
-	if err != nil {
-		log.Printf("byteSampler: sample failed (source=%s): %v", src, err)
-		return
-	}
-	out := make(map[int]output.ByteSample, len(raw))
-	for uid, bc := range raw {
-		out[uid] = output.ByteSample{RxBytes: bc.RxBytes, TxBytes: bc.TxBytes}
-	}
-	agg.RecordBytes(out, src, time.Now().Unix())
 }
 
 func isIfaceAliveUp(name string) bool {

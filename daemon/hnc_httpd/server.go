@@ -205,6 +205,7 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("/api/sim", s.apiSim)                  // 模拟环境状态(sim.go)
 	mux.HandleFunc("/api/mac_merge", s.apiMacMerge)       // v5.21: 随机 MAC 疑似同一设备建议 + 别名表(mac_merge.go)
 	mux.HandleFunc("/api/power", s.apiPower)              // v5.22: 功耗自测 + 活动状态 + 各循环当前间隔(power_stats.go)
+	mux.HandleFunc("/api/module_update", s.apiModuleUpdate)
 	mux.HandleFunc("/changelog.html", s.serveWebrootPage("changelog.html"))
 	mux.HandleFunc("/index.html", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusFound)

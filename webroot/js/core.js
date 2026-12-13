@@ -466,7 +466,7 @@ function morphOuter(el, html) {
 }
 
 /* ═════════════════════ 传输层 ═════════════════════
- * KSU 模式: window.ksu.exec(cmd, cbName) 回调 (exitCode, stdout, stderr)。
+ * KSU 模式: 探测支持多行输出的 exec 接口，优先使用回调 (exitCode, stdout, stderr)。
  *   - curl 追加 -w 取 HTTP 状态码: 旧版没取, 401/500 的错误体被当成功数据静默吞掉。
  *   - 本地密钥读失败不永久缓存(旧版第一次失败就一直不带密钥 → 全部 401)。
  * 浏览器模式: 同源 fetch + cookie; 401 → /pair 配对页。 */
@@ -475,46 +475,67 @@ var HNC_DIR = '/data/local/hnc';
 var MOD_DIR = '/data/adb/modules/hotspot_net_ctl';
 var KSU = typeof window.ksu !== 'undefined' && window.ksu && typeof window.ksu.exec === 'function';
 var IS_LOCAL = KSU || /^(127\.0\.0\.1|localhost|\[?::1\]?)$/i.test((typeof location !== 'undefined' && location && location.hostname) || '');
-var rawCb = 0;
-function execRaw(cmd, timeoutMs) {
+// Android 注入的 Java 重载没有可靠的 Function.length。KernelSU Next 的单参
+// exec 用 fastCmd，只回最后一行，恰好会丢掉 HTTP 状态标记之前的整个 JSON。
+var rawCb = 0, ksuModeP = null;
+var KSU_PROBE = "printf 'HNC_A\\nHNC_B\\n'";
+function ksuProbeOK(out) { return typeof out === 'string' && out.replace(/\r\n/g, '\n').trim() === 'HNC_A\nHNC_B'; }
+function ksuRun(mode, cmd, timeoutMs) {
   return new Promise(function (resolve) {
-    if (!KSU) { resolve({ code: -1, out: '', err: 'no ksu bridge' }); return; }
-    var done = false;
-    if (window.ksu.exec.length <= 1) {
-      var tm1 = setTimeout(function () { if (done) return; done = true; resolve({ code: -1, out: '', err: 'timeout' }); }, timeoutMs || 30000);
-      try {
-        Promise.resolve(window.ksu.exec(cmd)).then(function (r) {
-          if (done) return; done = true; clearTimeout(tm1);
-          if (typeof r === 'string') { resolve({ code: 0, out: r, err: '' }); return; }
-          if (r && typeof r === 'object') {
-            var cRaw = r.errno !== undefined ? r.errno : (r.code !== undefined ? r.code : (r.exitCode !== undefined ? r.exitCode : 0));
-            var cNum = parseInt(String(cRaw), 10);
-            resolve({
-              code: isNaN(cNum) ? 0 : cNum,
-              out: typeof r.stdout === 'string' ? r.stdout : (typeof r.out === 'string' ? r.out : String(r.stdout != null ? r.stdout : '')),
-              err: typeof r.stderr === 'string' ? r.stderr : (typeof r.err === 'string' ? r.err : String(r.stderr != null ? r.stderr : ''))
-            });
-            return;
-          }
-          resolve({ code: 0, out: r == null ? '' : String(r), err: '' });
-        }, function (e) {
-          if (done) return; done = true; clearTimeout(tm1);
-          resolve({ code: -1, out: '', err: String((e && e.message) || e) });
-        });
-      } catch (e1) {
-        if (!done) { done = true; clearTimeout(tm1); resolve({ code: -1, out: '', err: String(e1) }); }
-      }
-      return;
+    var done = false, tm, name = mode === 1 ? '' : '__hnc6_cb_' + (++rawCb);
+    function finish(code, out, err) {
+      if (done) return;
+      done = true;
+      clearTimeout(tm);
+      if (name) { try { delete window[name]; } catch (_) {} }
+      var n = parseInt(String(code), 10);
+      resolve({ code: isNaN(n) ? -1 : n, out: String(out == null ? '' : out), err: String(err == null ? '' : err) });
     }
-    var name = '__hnc6_cb_' + (++rawCb);
-    var tm = setTimeout(function () { if (done) return; done = true; try { delete window[name]; } catch (_) {} resolve({ code: -1, out: '', err: 'timeout' }); }, timeoutMs || 30000);
-    window[name] = function (code, out, err) {
-      if (done) return; done = true; clearTimeout(tm);
-      try { delete window[name]; } catch (_) {}
-      resolve({ code: parseInt(String(code), 10), out: typeof out === 'string' ? out : String(out || ''), err: typeof err === 'string' ? err : String(err || '') });
+    function failed() {
+      // 异常消息可能含完整命令（含本地鉴权头），不回显到页面。
+      finish(-1, '', '管理器未能执行桥接命令');
+    }
+    try {
+      if (name) {
+        window[name] = finish;
+        var ret = mode === 2 ? window.ksu.exec(cmd, name) : window.ksu.exec(cmd, '{}', name);
+        // 部分管理器会先返回任务编号，再异步回调。只有探测命令直接返回两行
+        // 结果时才提前试单参签名（单参 JS 封装可能忽略多余参数）。
+        if (ret != null) Promise.resolve(ret).then(function (v) {
+          if (cmd === KSU_PROBE && ksuProbeOK(typeof v === 'string' ? v : v && (v.stdout || v.out))) failed();
+        }, failed);
+      } else {
+        Promise.resolve(window.ksu.exec(cmd)).then(function (r) {
+          if (typeof r === 'string') return finish(0, r, '');
+          if (!r || typeof r !== 'object') return failed();
+          var code = r.errno != null ? r.errno : (r.code != null ? r.code : (r.exitCode != null ? r.exitCode : 0));
+          finish(code, r.stdout != null ? r.stdout : r.out, r.stderr != null ? r.stderr : r.err);
+        }, failed);
+      }
+      // Next 同步等待 shell 结束后才让 WebView 投递回调。此时开始计时，
+      // 避免慢启动期间到期的 JS 定时器抢先注销回调。HTTP 仍受 curl 自身超时约束。
+      if (!done) tm = setTimeout(function () { finish(-1, '', 'timeout'); }, timeoutMs);
+    } catch (_) { failed(); }
+  });
+}
+function execRaw(cmd, timeoutMs) {
+  if (!KSU || window.__HNC_MOCK_PREVIEW__ === true) return Promise.resolve({ code: -1, out: '', err: 'no ksu bridge' });
+  // 只用无副作用的两行输出识别桥接。并发请求共用探测，真实命令只执行一次。
+  if (!ksuModeP) {
+    var probe = function (mode) {
+      return ksuRun(mode, KSU_PROBE, 1500).then(function (r) {
+        if (r.code === 0 && ksuProbeOK(r.out)) return mode;
+        if (mode === 2) return probe(1);
+        if (mode === 1) return probe(3);
+        ksuModeP = null;
+        return 0;
+      });
     };
-    try { window.ksu.exec(cmd, name); }
-    catch (e) { if (!done) { done = true; clearTimeout(tm); try { delete window[name]; } catch (_) {} resolve({ code: -1, out: '', err: String(e) }); } }
+    ksuModeP = probe(2);
+  }
+  return ksuModeP.then(function (mode) {
+    if (!mode) return { code: -1, out: '', err: '管理器桥接无法返回完整输出，请用本机浏览器打开面板' };
+    return ksuRun(mode, cmd, timeoutMs || 30000);
   });
 }
 function sq(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
@@ -600,6 +621,8 @@ function ksuBridge(method, path, body, sec, opt) {
 function bridgeReq(method, path, body, opt, retried) {
   opt = opt || {};
   return loadSecret().then(function (sec) {
+    // 等待读取本机密钥时也可能刚刚进入暂停，不在此时追加 HTTP 请求。
+    if (typeof hncControlBlocked === 'function' && hncControlBlocked()) throw HttpError('HNC 服务正在切换或已暂停', 0);
     return ksuBridge(method, path, body, sec, opt);
   }).then(function (r) {
     if (r.code !== 0) {
@@ -608,12 +631,16 @@ function bridgeReq(method, path, body, opt, retried) {
       if (r.code === 28 || /timed out|timeout/i.test(raw)) throw HttpError('后端无响应 · 超时', 0);
       throw HttpError('桥接失败 exit=' + r.code + (raw ? ' ' + raw.slice(0, 80) : ''), 0);
     }
-    var out = r.out, k = out.lastIndexOf('\n__HNC_HTTP__'), status = 200;
-    if (k >= 0) {
-      status = parseInt(out.slice(k + 13), 10) || 0; out = out.slice(0, k);
-      if (status === 0) throw HttpError('后端未就绪 · hnc_httpd 没有在运行', 0);
+    var marker = /\r?\n__HNC_HTTP__(\d{3})\s*$/.exec(r.out);
+    if (!marker) throw HttpError('管理器桥接返回不完整，请用本机浏览器打开面板', 0);
+    var status = Number(marker[1]), out = r.out.slice(0, marker.index);
+    if (status === 0) throw HttpError('后端未就绪 · hnc_httpd 没有在运行', 0);
+    if (status === 401 && !retried) {
+      secret = ''; secretAt = 0;
+      // 只自动重试读取，写入由用户核实后再操作。
+      if (method === 'GET') return loadSecret(true).then(function () { return bridgeReq(method, path, body, opt, true); });
     }
-    if (status === 401 && !retried) { secret = ''; return loadSecret(true).then(function () { return bridgeReq(method, path, body, opt, true); }); }
+    if (status < 400 && !out.trim()) throw HttpError('管理器桥接未返回响应正文，请用本机浏览器打开面板', status);
     var obj = parseJSON(out, status);
     if (status >= 400) throw HttpError(status === 401 ? '本地密钥校验失败 (401) · 可在设置里重启服务' : (obj.error || ('HTTP ' + status)) + (obj.detail ? ' · ' + obj.detail : ''), status, obj);
     return obj;
@@ -653,7 +680,11 @@ function fetchReq(method, path, body, opt) {
     throw HttpError(e && e.name === 'AbortError' ? '请求超时' : '网络错误 · ' + (e && e.message || e), 0);
   });
 }
-function req(method, path, body, opt) { return KSU ? bridgeReq(method, path, body, opt) : fetchReq(method, path, body, opt); }
+function req(method, path, body, opt) {
+  if (!KSU) return fetchReq(method, path, body, opt);
+  if (typeof hncControlBlocked === 'function' && hncControlBlocked()) return Promise.reject(HttpError('HNC 服务正在切换或已暂停', 0));
+  return bridgeReq(method, path, body, opt);
+}
 function qs(params) {
   if (!params) return '';
   var q = Object.keys(params).filter(function (k) { return params[k] !== undefined && params[k] !== null && params[k] !== ''; })

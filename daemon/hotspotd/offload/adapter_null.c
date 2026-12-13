@@ -5,8 +5,7 @@
  *   2) 真实 adapter 探测失败 (BPF map 不存在, MTK 模块没装)
  *   3) 用户在 rules.json 强制 mode=tc_only
  *
- * 所有操作返回 OFFLOAD_OK 但什么都不做, scheduler 看到 OK 就继续
- * 走 tc 路径。这样核心调度器不需要知道"没有 offload"是个特殊情况。
+ * 不支持 BPF 的设备仍可走 tc。全局压制必须报告不支持，撤销时没有待恢复项。
  *
  * SPDX-License-Identifier: GPL-2.0
  */
@@ -49,12 +48,12 @@ static offload_err_t null_refresh_active(void)
 
 static offload_err_t null_disable_global(void)
 {
-    return OFFLOAD_OK;
+    return OFFLOAD_ENOTSUP;
 }
 
 static offload_err_t null_restore_global(void)
 {
-    return OFFLOAD_OK;
+    return OFFLOAD_EEMPTY;
 }
 
 offload_adapter_t adapter_null = {

@@ -28,10 +28,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"hnc.io/dpid/activity"
 	"hnc.io/dpid/nlroute"
-
 	"hnc.io/dpid/safeexec"
 )
 
@@ -72,16 +73,30 @@ var (
 )
 
 var (
-	offloadWakeCh = make(chan struct{}, 1)
-	clsactWakeCh  = make(chan struct{}, 1)
+	offloadWakeCh      = make(chan struct{}, 1)
+	clsactWakeCh       = make(chan struct{}, 1)
+	offloadFirstClient atomic.Bool
 )
 
-// wakeOffloadSched 热点开启或迁移网卡时即时唤醒待机挂起的 offloadLoop 与 clsactLoop。
-func wakeOffloadSched() {
+// 首台设备落盘可能早于下一轮 activity.json。唤醒可以合并，证据只供下一轮 plan 使用。
+func offloadPlanEnv() []string {
+	first := "0"
+	if offloadFirstClient.Swap(false) {
+		first = "1"
+	}
+	return append(os.Environ(), "HNC_FIRST_CLIENT="+first)
+}
+
+func wakeOffloadPlan() {
 	select {
 	case offloadWakeCh <- struct{}{}:
 	default:
 	}
+}
+
+// wakeOffloadSched 热点开启或迁移网卡时即时唤醒待机挂起的 offloadLoop 与 clsactLoop。
+func wakeOffloadSched() {
+	wakeOffloadPlan()
 	select {
 	case clsactWakeCh <- struct{}{}:
 	default:
@@ -93,10 +108,17 @@ func wakeOffloadSched() {
 func offloadNeedsCleanup(runPath string) bool {
 	for _, name := range []string{
 		"offload_guard.clsact",
+		"offload_guard.ipc",
 		"orig_tether_offload_disabled",
 		"mtk_hwnat.state",
 	} {
 		if _, err := os.Stat(filepath.Join(runPath, name)); err == nil {
+			return true
+		}
+	}
+	// run 可在重启时丢失，持久化的原值仍需交给脚本恢复。
+	for _, name := range []string{"orig_tether_offload_disabled", "offload_suppressed_by_hnc"} {
+		if _, err := os.Stat(filepath.Join(filepath.Dir(runPath), "data", name)); err == nil {
 			return true
 		}
 	}
@@ -133,11 +155,14 @@ func offloadIdleShouldPause() bool {
 // runOffloadPlan 执行 `sh bin/hnc_offload_guard.sh plan`, 30 秒超时, 经
 // 动作记账(动作名 offload_guard_plan), 返回输出末行(空 = 失败)。
 func runOffloadPlan() string {
+	if watchdogShouldStop() {
+		return ""
+	}
 	start := nowFn()
-	ctx, cancel := context.WithTimeout(context.Background(), offloadPlanTimeout)
+	ctx, cancel := context.WithTimeout(watchdogCtx, offloadPlanTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, shellPath(), binDir+"/hnc_offload_guard.sh", "plan")
-	cmd.Env = os.Environ()
+	cmd.Env = offloadPlanEnv()
 	safeexec.Harden(cmd, 2*time.Second)
 	out, err := cmd.Output()
 	rc := 0
@@ -209,6 +234,19 @@ func (p *offloadPlanner) observeWithClients(dur time.Duration, wake string, clie
 	p.prevClients = clients
 }
 
+// 兼容仍会给空热点下发「等待热点开启」的旧脚本。已开启且无客户端时，
+// 等待首台设备上线即可，否则每次读到 no_clients 都会重跑一轮探测。
+func (p *offloadPlanner) observeActivity(dur time.Duration, wake string, s activity.Snapshot, now time.Time) {
+	clients := 0
+	if s.OK {
+		clients = s.Clients
+		if wake == "hotspot" && s.Level == activity.LevelNoClients && clients == 0 {
+			wake = "clients"
+		}
+	}
+	p.observeWithClients(dur, wake, clients, now)
+}
+
 // offloadEarlyWake 早醒条件是否满足:
 //   - hotspot: 热点从关闭变为开启(level 非空且非 hotspot_off);
 //   - clients: 仅当睡眠起点无客户端(prevClients <= 0)且当前出现新客户端上线(curClients > 0)时才提前唤醒!
@@ -246,11 +284,11 @@ func sleepOffloadFirstDelay(d time.Duration) bool {
 
 func offloadLoop() {
 	p := &offloadPlanner{}
-	if offloadFirstDelayDur > 0 && !sleepOffloadFirstDelay(offloadFirstDelayDur) {
+	if watchdogShouldStop() || (offloadFirstDelayDur > 0 && !sleepOffloadFirstDelay(offloadFirstDelayDur)) {
 		return
 	}
 	last := nowFn()
-	for {
+	for !watchdogShouldStop() {
 		if offloadIdleShouldPause() {
 			select {
 			case <-stopCh:
@@ -271,6 +309,9 @@ func offloadLoop() {
 			case <-tmr.C:
 			}
 		}
+		if watchdogShouldStop() {
+			return
+		}
 		last = nowFn().Add(offloadWakeEvery)
 		if offloadIdleShouldPause() {
 			continue
@@ -280,13 +321,10 @@ func offloadLoop() {
 		early := s.OK && offloadEarlyWake(p.wakeMode, s.Level, p.prevClients, s.Clients)
 		if p.advance(now, early) {
 			dur, wake := parseOffloadPlan(runOffloadPlanFn())
-			curClients := 0
 			if sAfter := actSnapshotFn(); sAfter.OK {
-				curClients = sAfter.Clients
-			} else if s.OK {
-				curClients = s.Clients
+				s = sAfter
 			}
-			p.observeWithClients(dur, wake, curClients, now)
+			p.observeActivity(dur, wake, s, now)
 			last = nowFn().Add(offloadWakeEvery)
 		}
 	}
@@ -340,7 +378,7 @@ func checkClsact(iface string) string {
 // execClsactCheck 直接 exec hnc_clsact_ctl check <口>(不经 sh, 带 5s 硬超时防挂死)。
 // 返回输出(空 = 失败)。
 func execClsactCheck(iface string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), clsactCheckTimeout)
+	ctx, cancel := context.WithTimeout(watchdogCtx, clsactCheckTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binDir+"/hnc_clsact_ctl", "check", iface)
 	safeexec.Harden(cmd, time.Second)
@@ -376,7 +414,7 @@ func clsactTarget() string {
 // clsactLoop 活跃期每 10 秒一轮 clsactTick; 关热点 StateIdle 且无需清理时暂停定时器实现待机零唤醒。
 func clsactLoop() {
 	c := &clsactSched{}
-	for {
+	for !watchdogShouldStop() {
 		if clsactTargetFn() == "" && offloadIdleShouldPause() {
 			select {
 			case <-stopCh:
@@ -402,13 +440,16 @@ func clsactLoop() {
 // clsactTick 一轮: offload guard 说 on 模式装着 clsact 才检查, 不 ok 才
 // `sh hnc_offload_guard.sh clsact_repair <口>`(它会再过一遍 shell 的闸门)。
 func clsactTick(c *clsactSched, now time.Time) {
+	if watchdogShouldStop() {
+		return
+	}
 	iface := clsactTargetFn()
 	if iface == "" {
 		return
 	}
 	c.checks++
 	out := clsactCheckFn(iface)
-	if !strings.Contains(out, `"ok":true`) {
+	if !strings.Contains(out, `"ok":true`) && !watchdogShouldStop() {
 		logf("clsact check not ok on %s, repair", iface)
 		runScriptFn(binDir+"/hnc_offload_guard.sh", "clsact_repair", iface)
 		c.repairs++

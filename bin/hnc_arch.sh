@@ -89,6 +89,7 @@ hnc_arch_pkg_abi() {
 # 把 <root>/bin/<abi>/ 覆盖层拷到原路径(hnc_httpd → daemon/hnc_httpd/hnc_httpd)。
 hnc_arch_apply_overlay() {
     local root="$1" abi="$2" f n
+    [ -n "$root" ] && [ "$root" != / ] || return 1
     [ -d "$root/bin/$abi" ] || return 1
     for f in "$root/bin/$abi"/*; do
         [ -f "$f" ] || continue
@@ -109,9 +110,10 @@ hnc_arch_apply_overlay() {
 }
 
 hnc_arch_remove_overlays() {
+    [ -n "${1:-}" ] && [ "$1" != / ] || return 1
     local a
     for a in $HNC_ARCH_ABIS; do
-        [ -d "$1/bin/$a" ] && rm -rf "$1/bin/$a" 2>/dev/null
+        [ -d "$1/bin/$a" ] && rm -rf "${1:?}/bin/$a" 2>/dev/null
     done
     return 0
 }
@@ -119,6 +121,7 @@ hnc_arch_remove_overlays() {
 # 主入口: 为 <root> 选定与设备匹配的二进制。0 = 可用, 1 = 不支持/包不匹配(调用方 abort)。
 hnc_arch_select() {
     local root="$1" dev pkg list
+    [ -n "$root" ] && [ "$root" != / ] || return 1
     dev=$(hnc_arch_device_abi)
     list=$(hnc_arch_abilist)
     _hnc_arch_say "- 设备 ABI: $dev${list:+ (abilist: $list)}"

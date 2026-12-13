@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // rc30.12.30 (P2.11): merged from hotfix16_8_live_api.go.
@@ -184,28 +185,39 @@ func hotspotExplicitlyInactive(hncDir string) bool {
 // 都会调到这里, 与 buildDevicesPayload 共享同一份缓存, 消除重复读盘。
 func (s *server) currentHotspotIface() string {
 	hncDir := s.hncDir
-	// Prefer explicit runtime state written by service/watchdog.
+	// 明确停用时不把上一次的热点口当成当前设备。旧 ROM 可能已把它切回 STA。
 	if b, err := os.ReadFile(filepath.Join(hncDir, "run", "hnc_state")); err == nil {
 		line := strings.TrimSpace(string(b))
+		if isExplicitlyInactiveStateLine(line) {
+			return ""
+		}
 		if strings.HasPrefix(line, "ACTIVE:") {
-			if v := strings.TrimSpace(strings.TrimPrefix(line, "ACTIVE:")); v != "" {
+			if v := strings.TrimSpace(strings.TrimPrefix(line, "ACTIVE:")); v != "" && ifaceNameOK(v) {
 				return v
 			}
 		}
 	}
+	// 与看门狗采用相同的五分钟窗口。空结果也有意义，不回退到旧缓存或配置。
+	d := readIfaceDetect(hncDir)
+	if d.fresh() {
+		if d.Iface == "wlan0" && !d.Authoritative && !d.Wlan0AP {
+			return ""
+		}
+		if d.Iface != "" || d.Method == "none" {
+			return d.Iface
+		}
+	}
 	if b, err := os.ReadFile(filepath.Join(hncDir, "run", "iface.cache")); err == nil {
-		if v := strings.TrimSpace(string(b)); v != "" {
+		if v := strings.TrimSpace(string(b)); v != "" && v != "wlan0" && ifaceNameOK(v) {
 			return v
 		}
 	}
-	// v5.20: bin/hnc_iface.sh(唯一权威探测器)的缓存结果
-	if v := readIfaceDetect(hncDir).Iface; v != "" {
-		return v
-	}
 	if raw, err := s.jsonCache.read(filepath.Join(hncDir, "data", "rules.json")); err == nil {
 		if m, ok := raw.(map[string]interface{}); ok {
-			if v, ok := m["hotspot_iface"].(string); ok && strings.TrimSpace(v) != "" {
-				return strings.TrimSpace(v)
+			if v, ok := m["hotspot_iface"].(string); ok {
+				if v = strings.TrimSpace(v); v != "wlan0" && ifaceNameOK(v) {
+					return v
+				}
 			}
 		}
 	}
@@ -217,6 +229,8 @@ type ifaceDetect struct {
 	Iface         string   `json:"iface"`
 	Method        string   `json:"method"`
 	Authoritative bool     `json:"authoritative"`
+	Wlan0AP       bool     `json:"wlan0_ap"`
+	IPv4          string   `json:"ipv4"`
 	USBTether     []string `json:"usb_tether"`
 	BTTether      []string `json:"bt_tether"`
 	Upstream      string   `json:"upstream"`
@@ -228,6 +242,11 @@ type ifaceDetect struct {
 	LocalUpstream      string `json:"local_upstream"`
 	LocalUpstreamClass string `json:"local_upstream_class"`
 	VPNActive          bool   `json:"vpn_active"`
+}
+
+func (d ifaceDetect) fresh() bool {
+	age := time.Since(time.Unix(d.Ts, 0))
+	return age >= -5*time.Minute && age <= 5*time.Minute
 }
 
 func readIfaceDetect(hncDir string) ifaceDetect {
@@ -260,7 +279,7 @@ func ifaceIPv4(iface string) string {
 		return ""
 	}
 	ifc, err := net.InterfaceByName(iface)
-	if err != nil || ifc == nil {
+	if err != nil || ifc == nil || ifc.Flags&net.FlagUp == 0 {
 		return ""
 	}
 	addrs, err := ifc.Addrs()
@@ -270,7 +289,7 @@ func ifaceIPv4(iface string) string {
 	for _, a := range addrs {
 		if ipn, ok := a.(*net.IPNet); ok {
 			ip4 := ipn.IP.To4()
-			if ip4 != nil && ip4.IsPrivate() {
+			if isHotspotPrivateIPv4(ip4) {
 				return ip4.String()
 			}
 		}

@@ -57,7 +57,7 @@ var (
 	// execCommandFn 直接执行外部命令(不经 sh; iptables / tc 文本探测用),
 	// 强制 10s 超时 + 独立进程组 SIGKILL + WaitDelay, 防锁阻塞挂死主循环。
 	execCommandFn = func(name string, args ...string) (string, int, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), nativeExecTimeout)
+		ctx, cancel := context.WithTimeout(watchdogCtx, nativeExecTimeout)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, resolveSysBinPath(name), args...)
 		safeexec.Harden(cmd, time.Second)
@@ -80,7 +80,7 @@ var (
 	// ifaceHintReadFn 读权威热点网卡: 只认 5 分钟内的 run/iface_detect.json
 	// (不回退 hotspot_iface —— 它没有时间戳, 陈旧了也看不出来)。陈旧 →
 	// probeHotspot 跑一次 hnc_iface.sh get 刷新它。
-	ifaceHintReadFn = func() (string, bool) { return ifacehint.ReadDetect(natRunDir, nowFn(), natHintFresh) }
+	ifaceHintReadFn = readAPBinding
 	// ifaceDetectFn 跑唯一的热点网卡探测器(默认 runIfaceDetect)。
 	ifaceDetectFn = runIfaceDetect
 	// probeHotspotFn / checkHealthFn 主循环用的两项检查(测试替换成「世界状态」)。
@@ -126,7 +126,7 @@ const ifaceDetectTimeout = 15 * time.Second
 // 输出不用 —— 它把结论写进 run/iface_detect.json, 调用方重读。
 func runIfaceDetect() {
 	start := nowFn()
-	ctx, cancel := context.WithTimeout(context.Background(), ifaceDetectTimeout)
+	ctx, cancel := context.WithTimeout(watchdogCtx, ifaceDetectTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, shellPath(), binDir+"/hnc_iface.sh", "get")
 	cmd.Env = os.Environ()
@@ -201,26 +201,22 @@ func isHotspotPrivateIPv4(ip net.IP) bool {
 	return ip4[0] == 100 && (ip4[1]&0xc0) == 64
 }
 
-func isWlan0AuthoritativeHotspot() bool {
-	authIface, auth, ok := ifacehint.ReadAuthoritative(natRunDir, nowFn(), natHintFresh)
-	return ok && auth && authIface == "wlan0"
+func readAPBinding() (string, string, bool) {
+	return ifacehint.ReadAPBinding(natRunDir, nowFn(), natHintFresh)
 }
 
 // nativeProbeHotspot 照 v5.32 及以前的 shell probe_valid_hotspot 写的:
-//   - device_detect.sh iface → ifacehint.ReadDetect(陈旧即 unknown, probeHotspot 刷新);
+//   - device_detect.sh iface → ifacehint.ReadAPBinding(陈旧或地址改变即 unknown, probeHotspot 刷新);
 //   - ip -4 addr show <口> → net.InterfaceByName + Addrs;
 //   - 「必须是私网 IPv4」→ RFC1918 或 100.64.0.0/10;
 //   - wlan0 默认视为 STA 口拒绝, 仅当 iface_detect.json 明确含 authoritative=true 或 wlan0_ap=true 时放行。
 func nativeProbeHotspot() nativeProbeResult {
-	iface, ok := ifaceHintReadFn()
+	iface, detectedIP, ok := ifaceHintReadFn()
 	if !ok || iface == "" {
 		return nativeProbeResult{unknown: true}
 	}
-	if iface == "wlan0" && !isWlan0AuthoritativeHotspot() {
-		return nativeProbeResult{unknown: true}
-	}
 	ni, err := netInterfaceByNameFn(iface)
-	if err != nil {
+	if err != nil || ni == nil || ni.Flags&net.FlagUp == 0 {
 		return nativeProbeResult{unknown: true}
 	}
 	addrs, err := netIfAddrsFn(ni)
@@ -232,7 +228,7 @@ func nativeProbeHotspot() nativeProbeResult {
 		if !ok {
 			continue
 		}
-		if isHotspotPrivateIPv4(ipn.IP) {
+		if isHotspotPrivateIPv4(ipn.IP) && (detectedIP == "" || ipn.IP.To4().String() == detectedIP) {
 			return nativeProbeResult{iface: iface, ip: ipn.IP.To4().String(), ok: true}
 		}
 	}

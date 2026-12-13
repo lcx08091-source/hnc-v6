@@ -158,6 +158,8 @@ int main(void) {
     nl_feed(RTM_DELNEIGH);
     check("邻居事件不管", g_refresh_calls, 2);
 
+    g_devices_path = NULL;
+    g_refresh_path = NULL;
     printf(g_fail ? "FAIL: %d\n" : "OK test_hotspotd_ipc\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -180,3 +180,34 @@ func TestScSectionProcessContainsWatchdogActions(t *testing.T) {
 		t.Fatal("scSectionProcess 应含 watchdog_actions 行")
 	}
 }
+
+func TestReadWatchdogActionsInvalid(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "run"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1791000000, 0)
+	for _, tc := range []struct {
+		name, doc  string
+		unreadable bool
+	}{
+		{"空对象", "null", true},
+		{"超长", strings.Repeat(" ", 1<<20) + "{}", true},
+		{"旧失败记录", waJSON(now.Add(-wdActionsStale-time.Second).Unix(), map[string]any{"a": map[string]any{"calls_1h": 600, "fails_1h": 5}}, nil), false},
+		{"未来时间", waJSON(now.Unix()+1, map[string]any{}, nil), false},
+		{"缺动作表", waJSON(now.Unix(), nil, nil), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(dir, "run", "watchdog_actions.json"), []byte(tc.doc), 0600); err != nil {
+				t.Fatal(err)
+			}
+			raw := readWatchdogActionsRaw(dir, now)
+			if (raw == nil) != tc.unreadable || (raw != nil && raw["stale"] != true) {
+				t.Fatalf("误判记录时效 %+v", raw)
+			}
+			if it := scWatchdogActionsItem(fixtureWA(t, tc.doc, now)); it.Status != scInfo {
+				t.Fatalf("无效记录不应触发告警或通过 %+v", it)
+			}
+		})
+	}
+}

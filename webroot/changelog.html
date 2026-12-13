@@ -19,6 +19,19 @@
     <symbol id="cl-dataplane" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3L4.5 6.2v5.4c0 5.05 3.2 9.55 7.5 10.9 4.3-1.35 7.5-5.85 7.5-10.9V6.2L12 3z" fill="currentColor" fill-opacity=".16"/><path d="M12 3L4.5 6.2v5.4c0 5.05 3.2 9.55 7.5 10.9 4.3-1.35 7.5-5.85 7.5-10.9V6.2L12 3z"/><path d="M7.5 12.2h2.4l1.6-3.2 2.2 6 1.6-2.8h1.9"/></symbol>
   </defs>
 </svg>
+<div class="cl-section" id="release-v6-1-1" data-version="v6.1.1" data-version-code="6010001">
+  <div class="cl-title">v6.1.1 正式版 · 暂停与恢复、手动检查更新和后台负载修复</div>
+  <ul>
+    <li>支持手动检查更新。稳定版通道只显示正式版，Dev 也包含预发布版。没有更新的预发布版时，Dev 跟随稳定版。支持本机桥接的 ARM64 管理器可单独切换订阅。</li>
+    <li>先关闭热点，再用本机模块管理器或 root 终端暂停 HNC。暂停会撤销 HNC 的网络管控并保留配置。重启后仍保持暂停，需在本机恢复。</li>
+    <li>修复部分 KernelSU Next 环境只返回 HTTP 状态标记、护航页连接抽屉超出屏幕，以及页面隐藏后仍追加请求的问题。</li>
+    <li>减少空热点巡检，修复旧接口误判和硬件加速恢复失败后丢失记录的问题。真我 Neo7 Turbo 的实际耗电变化仍待真机验证。</li>
+    <li>修复快训重启后未按期结束、本机流量重复计量和功耗自测缺少样本时误报零负载的问题。</li>
+    <li>修复过期黑名单重试、限速和配额执行状态误报，恢复规则后重新核验动态带宽。</li>
+    <li>同一设备的丢包或抖动模拟与按应用限速冲突时会提示原因。修复单独设置抖动时参数丢失，缺少正态分布表时改用均匀分布，锁繁忙时提示重试。</li>
+  </ul>
+</div>
+
 <div class="cl-section" id="release-v6-1-0" data-version="v6.1.0" data-version-code="6010000">
   <div class="cl-title">v6.1.0 正式版 · 智能护航、限速自愈与 WebUI 首屏优化</div>
   <ul>

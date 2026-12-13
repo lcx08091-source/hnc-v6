@@ -518,7 +518,7 @@ func TestCPUPctMath(t *testing.T) {
 	t0 := time.Unix(1_700_000_000, 0)
 	mk := func(off time.Duration, pid int, ticks, slices uint64, lvl string) powerSample {
 		return powerSample{At: t0.Add(off), Wall: t0.Add(off).Unix(), UptimeS: 10000 + off.Seconds(), Level: lvl,
-			Procs: map[string]powerProcSample{"hnc_httpd": {PID: pid, Start: 100000, Ticks: ticks, Slices: slices, RSSKB: 20000}}}
+			Procs: map[string]powerProcSample{"hnc_httpd": {PID: pid, Start: 100000, Ticks: ticks, Slices: slices, Threads: map[string]uint64{"7": slices}, RSSKB: 20000}}}
 	}
 	var ring []powerSample
 	for i := 0; i <= 12; i++ { // 一小时, 每 5 分钟 +300 ticks(1%)
@@ -663,8 +663,8 @@ func TestSelfcheckPowerItem(t *testing.T) {
 		t.Errorf("no data: %+v", it)
 	}
 	rep := map[string]interface{}{
-		"samples": 13, "level_label": "后台(熄屏且无界面)",
-		"total":     map[string]interface{}{"cpu_sec_per_hour": 42.6, "wakeups_per_min": 90},
+		"samples": 13, "sampled_at": f.now.Unix(), "level_label": "后台(熄屏且无界面)",
+		"total":     map[string]interface{}{"cpu_available": true, "schedule_available": true, "cpu_sec_per_hour": 42.6, "wakeups_per_min": 90},
 		"processes": []interface{}{map[string]interface{}{"name": "hnc_httpd", "alive": true, "cpu_sec_per_hour": 30.0}, map[string]interface{}{"name": "hotspotd", "alive": false}},
 	}
 	b, _ := json.Marshal(rep)
@@ -674,7 +674,7 @@ func TestSelfcheckPowerItem(t *testing.T) {
 	mustContain(t, "power value", it.Value, "约 43 CPU 秒/小时")
 	mustContain(t, "power value", it.Value, "后台")
 	mustContain(t, "power detail", it.Detail, "hnc_httpd 30s")
-	rep["total"] = map[string]interface{}{"cpu_sec_per_hour": 400.0}
+	rep["total"] = map[string]interface{}{"cpu_available": true, "cpu_sec_per_hour": 400.0}
 	b, _ = json.Marshal(rep)
 	f.files[f.h("run", "power_stats.json")] = string(b)
 	r = runSelfcheck(f.scEnv(), scOptions{})
@@ -779,5 +779,35 @@ func TestTakePowerSampleNoDoubleCountDaemonTree(t *testing.T) {
 	}
 	if got := smp.Procs["hnc_dpid"].Ticks; got != 1500 {
 		t.Fatalf("hnc_dpid ticks got %d want 1500", got)
+	}
+}
+
+func TestPowerScheduleAvailability(t *testing.T) {
+	t0 := time.Unix(1780000100, 0)
+	makeSample := func(seconds float64, slices uint64, threads map[string]uint64) powerSample {
+		// 模拟深度休眠，单调时钟仅经过 30 秒，实际已经过 5 分钟。
+		return powerSample{At: t0.Add(time.Duration(seconds/10) * time.Second), UptimeS: 600 + seconds, Procs: map[string]powerProcSample{
+			"hnc_httpd": {PID: 123, Start: 1, Ticks: uint64(seconds), Slices: slices, Threads: threads},
+		}}
+	}
+	base := makeSample(0, 2100, map[string]uint64{"1": 2000, "2": 100})
+	for _, cur := range []powerSample{
+		makeSample(300, 2000, map[string]uint64{"1": 1800, "2": 200}),
+		makeSample(300, 2500, map[string]uint64{"1": 2500}),
+		makeSample(300, 2500, nil),
+	} {
+		procs, tot := powerProcViews([]powerSample{base, cur})
+		if !tot.CPUAvailable || tot.CPU5m != 1 || procs[0].Window5mS != 300 || tot.ScheduleAvailable || procs[0].ScheduleAvailable {
+			t.Fatalf("调度缺测不能伪造零值或影响 CPU 统计 %+v %+v", procs, tot)
+		}
+	}
+	_, tot := powerProcViews([]powerSample{base})
+	if tot.CPUAvailable || tot.ScheduleAvailable {
+		t.Fatalf("单样本不可计算窗口 %+v", tot)
+	}
+	cur := makeSample(300, 2500, map[string]uint64{"1": 2400, "2": 100})
+	_, tot = powerProcViews([]powerSample{base, cur})
+	if !tot.ScheduleAvailable || tot.WakeupsPerMin != 80 {
+		t.Fatalf("有效调度差分 %+v", tot)
 	}
 }

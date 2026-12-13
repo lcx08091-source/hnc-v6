@@ -228,12 +228,15 @@ sqm_preferred_leaf() {
 }
 
 leaf_has_active_netem() {
-    local dev=$1 class_id=$2 line delay loss
+    local dev=$1 class_id=$2 line delay loss jitter
     line=$(tc qdisc show dev "$dev" parent "1:$class_id" 2>/dev/null | grep netem | head -1)
     [ -n "$line" ] || return 1
     delay=$(echo "$line" | awk '{for(i=1;i<=NF;i++) if($i=="delay") {print $(i+1); exit}}')
     loss=$(echo "$line" | awk '{for(i=1;i<=NF;i++) if($i=="loss") {print $(i+1); exit}}' | tr -d '%')
     case "$delay" in ""|0ms|0us|0s) delay=0 ;; *) return 0 ;; esac
+    # 零固定延迟的抖动也需要保留，不能被后续限速操作当成空占位叶子。
+    jitter=$(echo "$line" | awk '{for(i=1;i<NF;i++) if($i=="delay") {print $(i+2); exit}}')
+    case "$jitter" in *ms|*us|*s) awk -v v="$jitter" 'BEGIN{exit !(v+0 > 0)}' && return 0 ;; esac
     awk -v v="${loss:-0}" 'BEGIN{exit !(v+0 > 0)}' && return 0
     return 1
 }
@@ -660,11 +663,40 @@ quantum_for_rate() {
     hnc_quantum "$mbps"
 }
 
+# 复用 OEM 根时记录写入前的 class。Go 原生 netlink 绕开本脚本，
+# 后续只能在排除这些既有类且校验 HNC 专用 fw 标记后认领新增项。
+tc_snapshot_shared_classes() {
+    local dev=$1 idx snapshot dump
+    IFS= read -r idx 2>/dev/null < "${HNC_SYS_NET:-/sys/class/net}/$dev/ifindex" || return 0
+    case "$idx" in ''|0|*[!0-9]*) return 0 ;; esac
+    snapshot="$HNC_DIR/run/tc_class_before_$dev.$idx"
+    [ ! -f "$snapshot" ] || return 0
+    dump=$(tc class show dev "$dev" 2>/dev/null) || return 0
+    printf '%s\n' "$dump" | awk '$1=="class" {print $3}' > "$snapshot.tmp.$$" &&
+        mv -f "$snapshot.tmp.$$" "$snapshot" || rm -f "$snapshot.tmp.$$"
+}
+
+# 在 OEM 预装的 HTB 根下仅跟踪成功 add 的 class，change 不接管存量。
+# ifindex 与标记一起保存，重建接口或删除设备后旧记录立即失效。
+tc_class_owner() {
+    local dev=$1 cid=${2#1:} idx marker
+    case "$cid" in ''|*[!0-9]*) return 0 ;; esac
+    IFS= read -r idx 2>/dev/null < "${HNC_SYS_NET:-/sys/class/net}/$dev/ifindex" || return 0
+    case "$idx" in ''|0|*[!0-9]*) return 0 ;; esac
+    marker="$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid"
+    if [ "$3" = add ]; then
+        printf '%s\n' "$cid" > "$marker" 2>/dev/null || log "WARN: cannot record HTB class 1:$cid on $dev"
+    else
+        rm -f "$marker" 2>/dev/null
+    fi
+    return 0
+}
+
 # HTB class add-or-change（幂等）
 tc_class_set() {
     local dev=$1 parent=$2 classid=$3; shift 3
     tc class change dev "$dev" parent "$parent" classid "$classid" htb "$@" 2>/dev/null && return 0
-    tc class add   dev "$dev" parent "$parent" classid "$classid" htb "$@" 2>/dev/null && return 0
+    tc class add   dev "$dev" parent "$parent" classid "$classid" htb "$@" 2>/dev/null && { tc_class_owner "$dev" "$classid" add; return 0; }
     return 1
 }
 
@@ -758,7 +790,7 @@ leaf_has_netem() {
 }
 
 # 幂等创建设备 class + leaf netem + filters
-# 参数：dev class_id ip
+# 参数：dev class_id ip [keep_rate]
 # 方向由 dev 推断：$IFB_IFACE → src IP（上传），其他 → dst IP（下载）
 #
 # hotfix7: ColorOS 16 / kernel 6.6 上, 已存在 class 时 del+add 不是原子操作。
@@ -815,7 +847,11 @@ ensure_device_class() {
     # 2. class 生命周期: 已存在就 change, 不存在才 add。绝不在 ensure 路径 del class。
     local use_rate="${saved_rate:-$DEFAULT_RATE}"
     local use_burst; use_burst=$(qos_class_burst_for_rate "$use_rate")
-    if [ "$class_present" = "1" ]; then
+    if [ "$class_present" = 1 ] && [ "${4:-}" = keep_rate ]; then
+        # 调整弱网只改叶子。部分 ROM 的 tc 不支持 classid 查询，读不到
+        # rate 时强刷 DEFAULT_RATE 会把既有限速意外重置为 1000 Mbit。
+        :
+    elif [ "$class_present" = "1" ]; then
         if tc class change dev "$dev" parent 1:1 classid "1:$class_id" \
             htb rate "$use_rate" ceil "$use_rate" burst "$use_burst" cburst "$use_burst" 2>/dev/null; then
             log "  Updated class 1:$class_id on $dev (rate=$use_rate, no rebuild)"
@@ -837,11 +873,13 @@ ensure_device_class() {
         fi
         if tc class add dev "$dev" parent 1:1 classid "1:$class_id" \
             htb rate "$use_rate" ceil "$use_rate" burst "$use_burst" cburst "$use_burst" 2>/dev/null; then
+            tc_class_owner "$dev" "$class_id" add
             log "  Created class 1:$class_id on $dev (rate=$use_rate)"
         else
             if [ "$dev" != "$IFB_IFACE" ] && ensure_egress_htb_ready "$dev" "ensure_device_class_retry" && \
                 tc class add dev "$dev" parent 1:1 classid "1:$class_id" \
                     htb rate "$use_rate" ceil "$use_rate" burst "$use_burst" cburst "$use_burst" 2>/dev/null; then
+                tc_class_owner "$dev" "$class_id" add
                 log "  Created class 1:$class_id on $dev after HTB self-heal"
             else
                 log_error "ensure_device_class: class add failed dev=$dev class=1:$class_id"
@@ -958,23 +996,14 @@ set_netem_only() {
         leaf_handle=$((class_id + 1000))
     fi
 
-    # 拼接 netem 参数。v3.3.2：无论 delay 是否为 0 都显式带上 `delay Xms`，
-    # 避免部分 kernel 在 `tc qdisc change` 省略 delay 时保留旧值。
-    # v3.4.11 P0-3 修复:之前 if gt0 delay 的 else 分支只输出 "delay 0ms",
-    # 把 jitter 和 loss 都丢了,导致"只设丢包不设延迟"完全无效
-    # (但前端 delay_enabled = (dl>0 || jt>0 || ls>0) 让 UI 显示已启用 → 严重视觉欺骗)。
-    local args
-    if gt0 "$delay_ms" || gt0 "$jitter_ms" || gt0 "$loss"; then
-        if gt0 "$delay_ms"; then
-            args="delay ${delay_ms}ms"
-            gt0 "$jitter_ms" && args="$args ${jitter_ms}ms 25% distribution normal"
-        else
-            args="delay 0ms"
-        fi
-        gt0 "$loss" && args="$args loss ${loss}%"
-    else
-        args="delay 0ms"
+    # 抖动与丢包均可独立开启。没有固定延迟时用内置分布，
+    # 避免 tc 拒绝为零延迟指定外部分布表。
+    local args="delay ${delay_ms}ms"
+    if gt0 "$jitter_ms"; then
+        args="$args ${jitter_ms}ms 25%"
+        gt0 "$delay_ms" && args="$args distribution normal"
     fi
+    gt0 "$loss" && args="$args loss ${loss}%"
     # rc18: scale netem queue to the class rate + delay window so high-rate limits
     # aren't tail-dropped (old fixed "limit 100" capped throughput above ~50Mbit),
     # while low rates keep a small queue (floor 100) to avoid bufferbloat.
@@ -999,6 +1028,21 @@ set_netem_only() {
     # 幂等：优先 replace，兼容当前 leaf 不是 netem 的 v5.3 SQM 情况。
     # shellcheck disable=SC2086
     tc qdisc replace dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem $args 2>/dev/null && return 0
+    # Android 上 tc 可能没有配套 normal.dist。先保留全部数字参数，
+    # 改用内置均匀分布重试，避免删除原有叶子后才发现分布表不可用。
+    case "$args" in
+        *" distribution normal"*)
+            args=$(printf '%s\n' "$args" | sed 's/ distribution normal//')
+            # shellcheck disable=SC2086
+            if tc qdisc replace dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem $args 2>/dev/null; then
+                log "set_netem_only: using built-in jitter distribution on $dev 1:$class_id"
+                return 0
+            fi ;;
+    esac
+    # 新参数不被内核接受时保留正在生效的弱网叶子，避免失败操作清空原规则。
+    if [ "$_zero_netem" != 1 ] && leaf_has_active_netem "$dev" "$class_id"; then
+        return 1
+    fi
     tc qdisc del    dev "$dev" parent "1:$class_id" 2>/dev/null || true
     # shellcheck disable=SC2086
     tc qdisc add    dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem $args 2>/dev/null && return 0
@@ -1662,36 +1706,18 @@ disable_offload() {
     local iface=$1
     log "Disabling offload on $iface..."
 
-    # 关闭 ethtool offload（GRO/GSO/TSO/LRO）
-    # GRO 把多个小包合并为大包再交给网络栈，tc 按包整形时等效带宽倍增
-    ethtool -K "$iface" gro off gso off tso off lro off 2>/dev/null || true
-    ethtool -K "$iface" sg off rx-vlan-offload off tx-vlan-offload off 2>/dev/null || true
-
-    # Android 特有 fastpath / 硬件转发加速（高通/联发科 SoC）
-    for p in \
-        /proc/sys/net/netfilter/nf_fastroute \
-        /proc/sys/net/rmnet/nf_hook_enable   \
-        /sys/kernel/hnk/nf_conntrack_skip    ; do
-        [ -w "$p" ] && echo 0 > "$p" 2>/dev/null || true
-    done
-
-    # 不强制开启 bridge-nf-call-ip*tables: 否则双频桥 ap_br_wlan0 下 2.4G<->5G 局域网互传帧
-    # 会被送入 FORWARD/HNC_STATS 误扣设备与全局外网月度配额。
-
-    # 关闭 RPS（部分配置下绕过 tc ingress）
-    for q in /sys/class/net/"$iface"/queues/rx-*/rps_cpus; do
-        [ -w "$q" ] && echo 0 > "$q" 2>/dev/null || true
-    done
-
-    # 确保 conntrack 记账开启
+    # 不强制打开 bridge-nf-call-iptables，桥内互传不应计入外网配额。
     modprobe nf_conntrack 2>/dev/null || true
-    echo 1 > /proc/sys/net/netfilter/nf_conntrack_acct 2>/dev/null || true
+    HNC_DIR="$HNC_DIR" IP_BIN="$IP_BIN" sh "${0%/*}/hnc_tc_tuning.sh" apply "$iface" ||
+        log "WARN: skipped unverifiable TC tuning on $iface"
+}
 
-    # MTU 限制为 1500（防超大帧绕过整形）
-    local mtu; mtu=$(cat /sys/class/net/"$iface"/mtu 2>/dev/null || echo 1500)
-    [ "${mtu:-1500}" -gt 1500 ] && ip link set dev "$iface" mtu 1500 2>/dev/null || true
-
-    log "Offload disabled OK"
+# 仅对成功创建的设备或 HTB 根记账，记录 ifindex 防止接口同名重建后误删。
+record_ifb_owner() {
+    local idx
+    idx=$(cat "${HNC_SYS_NET:-/sys/class/net}/$IFB_IFACE/ifindex" 2>/dev/null)
+    case "$idx" in ''|0|*[!0-9]*) return 0 ;; esac
+    echo "$idx" > "$HNC_DIR/run/tc_ifb_${1}_$IFB_IFACE" 2>/dev/null || true
 }
 
 # ─── 加载 IFB 模块 ───────────────────────────────────────────
@@ -1704,7 +1730,7 @@ load_ifb() {
         || insmod /system/lib/modules/ifb.ko numifbs=2 2>/dev/null || true
     local i=0
     while [ $i -lt 3 ] && ! ip link show "$IFB_IFACE" >/dev/null 2>&1; do
-        ip link add "$IFB_IFACE" type ifb 2>/dev/null || true
+        ip link add "$IFB_IFACE" type ifb 2>/dev/null && record_ifb_owner owned
         i=$((i+1))
         usleep 200000 2>/dev/null || sleep 1
     done
@@ -1741,6 +1767,7 @@ load_ifb() {
 #   - 幂等: 重复调用会先 del 旧 filter 再 add
 # ═══════════════════════════════════════════════════════════════
 install_ingress_mirred_once() {
+    [ ! -f "$HNC_DIR/data/hnc.paused" ] || return 1
     local iface=$1
     [ -z "$iface" ] && { log_error "install_ingress_mirred: empty iface"; return 1; }
 
@@ -1834,6 +1861,7 @@ install_ingress_mirred_once() {
 #   2. 失败才回落 hotfix2 异步长轮询 (30-45s 后成功)
 # 双保险, 支持所有 ROM (netlink 失败会优雅降级到 shell tc 路径)
 install_ingress_mirred_via_netlink() {
+    [ ! -f "$HNC_DIR/data/hnc.paused" ] || return 1
     local iface=$1
     local netlink_bin="$HNC_DIR/bin/hnc_tc_ingress"
 
@@ -1845,7 +1873,7 @@ install_ingress_mirred_via_netlink() {
     # 确保 ifb0 存在 + UP (netlink 工具要求 ifb 已就绪)
     if ! ip link show "$IFB_IFACE" >/dev/null 2>&1; then
         modprobe ifb 2>/dev/null || true
-        ip link add "$IFB_IFACE" type ifb 2>/dev/null || true
+        ip link add "$IFB_IFACE" type ifb 2>/dev/null && record_ifb_owner owned
     fi
     ip link set "$IFB_IFACE" up 2>/dev/null || true
 
@@ -1920,6 +1948,7 @@ install_ingress_mirred() {
 
         while [ $attempt -le $max ]; do
             sleep $sleep_s
+            [ -f "$HNC_DIR/data/hnc.paused" ] && exit 0
 
             # 热点关了就退出
             if ! ip link show "$iface" >/dev/null 2>&1; then
@@ -2067,6 +2096,16 @@ init_tc() {
         return 0
     fi
 
+    # 立即记录本次 ifindex，以便建树中途退出时也能清理已完成的部分。
+    local _ifidx _oldidx
+    _ifidx=$(cat "${HNC_SYS_NET:-/sys/class/net}/$iface/ifindex" 2>/dev/null)
+    if [ -n "$_ifidx" ]; then
+        _oldidx=$(cat "$HNC_DIR/run/tc_ifindex_$iface" 2>/dev/null)
+        if [ "$_ifidx" != "$_oldidx" ]; then
+            rm -f "$HNC_DIR/run/tc_root_owned_$iface" "$HNC_DIR/run/tc_mq_child_$iface"
+        fi
+        echo "$_ifidx" > "$HNC_DIR/run/tc_ifindex_$iface" 2>/dev/null
+    fi
     disable_offload "$iface"
     if uplink_supported_runtime; then
         load_ifb || log "init_tc: IFB unavailable; continuing downlink-only"
@@ -2204,9 +2243,11 @@ init_tc() {
 
     if [ "$_htb_added_by_hnc" = "1" ]; then
         echo "$iface" > "$HNC_DIR/run/tc_root_owned_$iface" 2>/dev/null || true
+    elif [ ! -f "$HNC_DIR/run/tc_root_owned_$iface" ] && [ ! -f "$HNC_DIR/run/tc_mq_child_$iface" ]; then
+        tc_snapshot_shared_classes "$iface"
     fi
     tc class add dev "$iface" parent 1:  classid 1:1    htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null
-    tc class add dev "$iface" parent 1:1 classid 1:9999 htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null
+    tc class add dev "$iface" parent 1:1 classid 1:9999 htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null && tc_class_owner "$iface" 9999 add || true
     # v5.20: 默认类叶子走 qdisc_caps 默认链(fq_codel 优先 → cake → fq → sfq), 已有叶子不动
     default_class_leaf_ensure "$iface" || true
 
@@ -2220,16 +2261,17 @@ init_tc() {
         _ifb_root=$(tc qdisc show dev "$IFB_IFACE" 2>/dev/null | awk '$4 == "root" {print $2; exit}')
         case "$_ifb_root" in
             htb)
+                tc_snapshot_shared_classes "$IFB_IFACE"
                 log "init_tc: preserving existing ifb0 htb root"
                 ;;
             *)
                 tc qdisc del dev "$IFB_IFACE" root 2>/dev/null || true
-                tc qdisc add dev "$IFB_IFACE" root handle 1: htb default 9999 2>/dev/null
+                tc qdisc add dev "$IFB_IFACE" root handle 1: htb default 9999 2>/dev/null && record_ifb_owner root
                 ;;
         esac
         # class 1:1 / 1:9999 add 是幂等的 (已存在会 silent fail, 无害)
         tc class add dev "$IFB_IFACE" parent 1:  classid 1:1    htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null
-        tc class add dev "$IFB_IFACE" parent 1:1 classid 1:9999 htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null
+        tc class add dev "$IFB_IFACE" parent 1:1 classid 1:9999 htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null && tc_class_owner "$IFB_IFACE" 9999 add || true
         default_class_leaf_ensure "$IFB_IFACE" || true  # v5.20
     else
         log_uplink_unsupported_once "init_tc"
@@ -2244,12 +2286,6 @@ init_tc() {
     if [ -n "${HNC_TEST_MODE:-}" ]; then
         _hnc_install_clsact_bpf "$iface"
     fi
-
-    # v5.12: 记下建树时的 ifindex。ColorOS 热点关→开会销毁并重建同名 wlan2,
-    # oplus-netd 随即预装 htb root —— watchdog 只看"有 htb root"会误判健康,
-    # HNC 的 class/filter 已随旧接口消失却永不恢复。check_health 比对此值。
-    _ifidx=$(cat "/sys/class/net/$iface/ifindex" 2>/dev/null)
-    [ -n "$_ifidx" ] && echo "$_ifidx" > "$HNC_DIR/run/tc_ifindex_$iface" 2>/dev/null
 
     log "=== TC init OK ==="
 }
@@ -2279,8 +2315,9 @@ ensure_ifb_root_v1() {
     ip link set dev "$IFB_IFACE" up 2>/dev/null || true
     tc qdisc del dev "$IFB_IFACE" root 2>/dev/null || true
     tc qdisc add dev "$IFB_IFACE" root handle 1: htb default 9999 2>/dev/null || return 1
+    record_ifb_owner root
     tc class add dev "$IFB_IFACE" parent 1:  classid 1:1    htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null || true
-    tc class add dev "$IFB_IFACE" parent 1:1 classid 1:9999 htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null || true
+    tc class add dev "$IFB_IFACE" parent 1:1 classid 1:9999 htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null && tc_class_owner "$IFB_IFACE" 9999 add || true
     default_class_leaf_ensure "$IFB_IFACE" || true  # v5.20
     log "ensure_ifb_root_v1: rebuilt OK"
     return 0
@@ -2530,9 +2567,15 @@ set_delay() {
     # 分支被当成"关闭延迟",把 netem 重置为 0 → loss 完全丢失。
     # 修复:入口判断改为 delay/jitter/loss 任一 > 0 都进入"启用"分支
     if gt0 "$delay_ms" || gt0 "$jitter_ms" || gt0 "$loss"; then
+        # WebUI 要求双向操作前重新核对应用子树归属，防止排队等锁时
+        # 叶子被其他策略占用。历史调用和内部恢复保留原有的单向兼容行为。
+        if [ "${7:-}" = strict ] && subclasses_own_class "$iface" "$class_id"; then
+            echo "DELAY_APPLY_MODE=conflict"
+            return 13
+        fi
         # 先确保下行/egress HTB 树和 class；这是 MIUI14 ifb 不可用时必须保留的最小可用路径。
         ensure_egress_htb_ready "$iface" "set_delay" || return 1
-        ensure_device_class "$iface" "$class_id" "$ip" || return 1
+        ensure_device_class "$iface" "$class_id" "$ip" keep_rate || return 1
 
         # IFB/uplink 是 best-effort。失败不再短路整个 delay，否则 wlan1 会停留在 0ms placeholder。
         local ifb_ok=1
@@ -2541,7 +2584,7 @@ set_delay() {
             log_uplink_unsupported_once "set_delay"
             log "  set_delay: uplink unsupported, skip ifb0 path"
         else
-            ensure_device_class "$IFB_IFACE" "$class_id" "$ip" || ifb_ok=0
+            ensure_device_class "$IFB_IFACE" "$class_id" "$ip" keep_rate || ifb_ok=0
         fi
 
         # IFB 可用: 用户输入 delay_ms 是 RTT, 平分到两个方向。
@@ -2557,7 +2600,7 @@ set_delay() {
 
         if ! set_netem_only "$iface" "$class_id" "$eg_apply" "$jitter_ms" "$loss"; then
             log_error "set_delay: egress netem set failed dev=$iface class=1:$class_id; retrying after HTB self-heal"
-            ensure_egress_htb_ready "$iface" "set_delay_netem_retry" && ensure_device_class "$iface" "$class_id" "$ip" && \
+            ensure_egress_htb_ready "$iface" "set_delay_netem_retry" && ensure_device_class "$iface" "$class_id" "$ip" keep_rate && \
                 set_netem_only "$iface" "$class_id" "$eg_apply" "$jitter_ms" "$loss" \
                 || { log_error "set_delay: egress netem set failed after retry dev=$iface class=1:$class_id"; return 1; }
         fi
@@ -2669,7 +2712,7 @@ remove_device() {
             tc filter del dev "$dev" parent 1: protocol ipv6 pref 51 handle "$handle_spec" fw 2>/dev/null || true
         fi
         tc qdisc del dev "$dev" parent "1:$class_id" 2>/dev/null || true
-        tc class del dev "$dev" classid "1:$class_id" 2>/dev/null || true
+        tc class del dev "$dev" classid "1:$class_id" 2>/dev/null && tc_class_owner "$dev" "$class_id" del || true
     done
     clear_uplink_police "$iface" "$class_id"
     log "Removed TC rules: mark_id=$mark_id"
@@ -3129,9 +3172,16 @@ cleanup_tc() {
         unset _ing_dump
         tc qdisc show dev "$iface" 2>/dev/null | grep -q "qdisc ingress ffff:" && tc qdisc del dev "$iface" ingress 2>/dev/null || true
     fi
-    tc qdisc del dev "$IFB_IFACE" root 2>/dev/null || true
-    ip link set dev "$IFB_IFACE" down 2>/dev/null || true
-    ip link del "$IFB_IFACE" 2>/dev/null || true
+    local _ifb_idx
+    _ifb_idx=$(cat "${HNC_SYS_NET:-/sys/class/net}/$IFB_IFACE/ifindex" 2>/dev/null)
+    if [ -n "$_ifb_idx" ]; then
+        if [ "$(cat "$HNC_DIR/run/tc_ifb_owned_$IFB_IFACE" 2>/dev/null)" = "$_ifb_idx" ]; then
+            ip link del "$IFB_IFACE" 2>/dev/null || true
+        elif [ "$(cat "$HNC_DIR/run/tc_ifb_root_$IFB_IFACE" 2>/dev/null)" = "$_ifb_idx" ] &&
+             tc qdisc show dev "$IFB_IFACE" 2>/dev/null | grep -q '^qdisc htb 1: root'; then
+            tc qdisc del dev "$IFB_IFACE" root 2>/dev/null || true
+        fi
+    fi
     log "TC cleanup done"
 }
 
@@ -3175,20 +3225,25 @@ tc_action_lock() {
     owner=$(cat "$TC_ACTION_LOCK/owner" 2>/dev/null)
     owner_pid=$(echo "$owner" | awk '{print $1}')
     old=$(echo "$owner" | awk '{print $3}')
-    [ -n "$old" ] || old=0
+    # mkdir 与写 owner 之间有窗口，Go 原生路径也使用该目录。
+    # 无时间戳时按目录 mtime 判断，不能把刚建的新锁立即抢走。
+    case "$old" in
+        ''|0|*[!0-9]*) old=$(stat -c %Y "$TC_ACTION_LOCK" 2>/dev/null) || old=$now ;;
+    esac
+    case "$old" in ''|*[!0-9]*) old=$now ;; esac
     age=$((now - old))
     if [ -n "$owner_pid" ] && kill -0 "$owner_pid" 2>/dev/null; then
         # 持有者活着: 租约内 → busy;租约过期(不续租,视为 hung)→ 回收
         if [ "$age" -lt "$TC_ACTION_LEASE_MAX_SEC" ] 2>/dev/null; then
-            log "tc_action_lock: busy owner=${owner} requester=$1"
+            [ "${2:-}" = quiet ] || log "tc_action_lock: busy owner=${owner} requester=$1"
             echo "TC_ACTION_BUSY=1"
             return 1
         fi
         log_error "tc_action_lock: owner pid=$owner_pid alive but lease expired age=${age}s (no renewal); reclaim"
     else
-        # 持有者已死(或 owner 文件缺失 → old=0, age 天然超限): 按 25s 回收
+        # 持有者已死或 owner 文件缺失: 按 25s 回收
         if [ "$age" -lt "$TC_ACTION_STALE_SEC" ] 2>/dev/null; then
-            log "tc_action_lock: busy (dead-owner grace) owner=${owner} requester=$1"
+            [ "${2:-}" = quiet ] || log "tc_action_lock: busy (dead-owner grace) owner=${owner} requester=$1"
             echo "TC_ACTION_BUSY=1"
             return 1
         fi
@@ -3255,6 +3310,27 @@ tc_action_unlock() {
     return 0
 }
 
+# 交互操作短暂退避，允许并发的原生限速或恢复完成。只有最终失败才
+# 输出一次 TC_ACTION_BUSY，保持 rc=12 及既有锁租约，不在等待时持锁。
+tc_interactive_lock() {
+    local attempt=1
+    while [ "$attempt" -lt 12 ]; do
+        [ ! -f "$HNC_DIR/data/hnc.paused" ] || return 1
+        if tc_action_lock "$1" quiet >/dev/null; then
+            [ ! -f "$HNC_DIR/data/hnc.paused" ] && return 0
+            tc_action_unlock
+            return 1
+        fi
+        sleep 0.25 2>/dev/null || usleep 250000 2>/dev/null || sleep 1
+        attempt=$((attempt + 1))
+    done
+    [ ! -f "$HNC_DIR/data/hnc.paused" ] || return 1
+    tc_action_lock "$1" || return 1
+    [ ! -f "$HNC_DIR/data/hnc.paused" ] && return 0
+    tc_action_unlock
+    return 1
+}
+
 tc_snapshot_async() {
     local iface="$1"
     [ "${HNC_SKIP_TC_SNAPSHOT:-0}" = "1" ] && return 0
@@ -3268,8 +3344,7 @@ tc_snapshot_async() {
 # ─── 命令分发 ────────────────────────────────────────────────
 # v3.9.2 Patch 0 锁策略:
 #   - 全局写(init / cleanup / restore): gate 锁
-#   - 单设备写(set_limit / set_delay / set_all / remove): 【不加锁】
-#     假设调用方(WebUI / httpd)已经持有同 MAC 的 iptables per-MAC 锁。
+#   - 单设备写(set_limit / set_delay / remove): 共享 tc_action.lock，短暂退避
 #   - 只读(status): 不加锁
 if [ -r "$HNC_DIR/bin/hnc_lock.sh" ]; then
     . "$HNC_DIR/bin/hnc_lock.sh"
@@ -3278,6 +3353,10 @@ else
     gate_unlock() { return 0; }
 fi
 
+# 拒绝已脱离看门狗的延迟恢复任务在暂停后重装规则。
+if [ -f "$HNC_DIR/data/hnc.paused" ]; then
+    case "$1" in cleanup|status) ;; *) exit 1 ;; esac
+fi
 case "$1" in
     init)
         tc_action_lock init || exit 12
@@ -3334,15 +3413,15 @@ case "$1" in
         exit $rc ;;
 
     set_limit)
-        tc_action_lock set_limit || exit 12
+        tc_interactive_lock set_limit || exit 12
         set_limit "$2" "$3" "$4" "$5" "$6"
         rc=$?
         tc_snapshot_async "$2"
         tc_action_unlock
         exit $rc ;;
     set_delay)
-        tc_action_lock set_delay || exit 12
-        set_delay "$2" "$3" "$4" "$5" "$6" "$7"
+        tc_interactive_lock set_delay || exit 12
+        set_delay "$2" "$3" "$4" "$5" "$6" "$7" "${8:-}"
         rc=$?
         tc_snapshot_async "$2"
         tc_action_unlock
@@ -3414,7 +3493,7 @@ case "$1" in
         tc_action_unlock
         exit $rc ;;
     remove)
-        tc_action_lock remove || exit 12
+        tc_interactive_lock remove || exit 12
         remove_device "$2" "$3"
         rc=$?
         tc_snapshot_async "$2"

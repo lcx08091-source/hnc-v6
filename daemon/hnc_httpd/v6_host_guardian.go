@@ -3784,56 +3784,51 @@ type LocalAppPrivacyFinding struct {
 	Detail     string `json:"detail"`
 }
 
+// 护航页开关反映用户选择。亮屏模式熄屏时会暂时撤下运行标记，不能据此显示已关闭。
+// 只读快照不能通过 reconcile 修改开关、写入文件或重新安排定时器。
 func (s *server) guardianReadSelfCaptureStatus() (enabled bool, mode string) {
 	if s == nil || s.hncDir == "" {
 		return false, "off"
 	}
-	flagExists := false
-	if _, err := os.Stat(s.selfFlagPath()); err == nil {
-		flagExists = true
+	raw, err := s.readCachedJSON(selfPolicyPath(s.hncDir))
+	if os.IsNotExist(err) {
+		// 兼容尚无持久策略的旧版本。仅展示运行开关，不将其升级为常驻授权。
+		if st, err := os.Lstat(s.selfFlagPath()); err == nil && st.Mode().IsRegular() {
+			return true, "smart_screen"
+		}
+		if loadStudioPolicy(s.hncDir).Mode == "smart_screen" {
+			return true, "smart_screen"
+		}
+		return false, "off"
 	}
-	optInExists := false
-	for _, rel := range []string{
-		filepath.Join("data", "self_capture.enabled"),
-		filepath.Join("data", "self_capture.optin"),
-	} {
-		if _, err := os.Stat(filepath.Join(s.hncDir, rel)); err == nil {
-			optInExists = true
-			break
+	m, ok := raw.(map[string]any)
+	if err != nil || !ok {
+		return false, "off"
+	}
+	mode = asString(m["mode"])
+	switch mode {
+	case "smart_screen":
+		return true, mode
+	case "lease_15m":
+		now := time.Now().Unix()
+		end, ok := m["lease_end_unix"].(float64)
+		if ok && end == float64(int64(end)) && int64(end) > now && int64(end) <= now+180*60 {
+			return true, mode
+		}
+		if m["prev_mode"] == "smart_screen" {
+			return true, "smart_screen"
+		}
+	case "", "always":
+		// 沿用自训迁移的显式授权校验，兼容旧接口返回的 always 名称。
+		if loadStudioPolicy(s.hncDir).Mode == "smart_screen" {
+			if mode == "always" {
+				return true, mode
+			}
+			return true, "smart_screen"
 		}
 	}
-
-	mode = "off"
-	studioOn := false
-	var (
-		raw  any
-		rerr error
-	)
-	if s.jsonCache != nil {
-		raw, rerr = s.jsonCache.read(selfPolicyPath(s.hncDir))
-	} else {
-		raw, rerr = readJSON(selfPolicyPath(s.hncDir))
-	}
-	if rerr == nil {
-		if m, ok := raw.(map[string]any); ok {
-			if md := strings.ToLower(strings.TrimSpace(asString(m["mode"]))); md != "" {
-				mode = md
-				if md != "off" && md != "stop" {
-					studioOn = true
-				}
-			}
-			for _, k := range []string{"self_capture_opt_in", "self_capture_enabled", "opt_in", "enabled"} {
-				if bv, okb := m[k].(bool); okb && bv {
-					optInExists = true
-				}
-			}
-		}
-	}
-	if (mode == "" || (rerr != nil && mode == "off")) && (flagExists || optInExists) {
-		mode = "smart_screen"
-	}
-	enabled = flagExists || optInExists || studioOn
-	return enabled, mode
+	// 配置已关闭、无法识别或快训已到期，不能再由陈旧的临时开关或旧授权覆盖。
+	return false, "off"
 }
 
 func (e *guardianHostEngine) snapshotForegroundUIDsReadonly() (fgUIDs map[int]bool, liveRates map[int]guardianUIDRate, known bool) {

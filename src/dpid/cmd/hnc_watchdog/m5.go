@@ -279,6 +279,9 @@ func m5Pid(name string) string { return filepath.Join(m5RunDir, name) }
 
 // superviseDpidM5 每轮的 dpid 守护(mainLoop 调)。
 func superviseDpidM5(choice string, now time.Time) {
+	if watchdogShouldStop() {
+		return
+	}
 	if choice == "direct" {
 		m5EnsureDpid(now)
 		return

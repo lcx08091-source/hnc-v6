@@ -15,7 +15,7 @@
  *      /sys/class/net 下处于 IFF_UP 的上游候选接口 (rmnet*, ccmni*, sipa_eth*,
  *      seth_*, gti*, wwan*, wlan*, eth*, v4-*, 排除 lo / r_rmnet* / usb* 及当前
  *      热点 AP 口, 最多预写 12 个以严守 max_entries=16),
- *      通过 if_nametoindex 以 BPF_ANY 预写入 uint64_t quota = 0 (绝不触碰 stats_map,
+ *      通过 if_nametoindex 以 BPF_NOEXIST 预写入 uint64_t quota = 0 (绝不触碰 stats_map,
  *      防止破坏 BpfCoordinator 的 BPF_NOEXIST 初始化), 并同步清空存量流表!
  *
  * SPDX-License-Identifier: GPL-2.0
@@ -236,7 +236,6 @@ static int validate_stats_map_fd(int fd)
     return 0;
 }
 
-#define BPF_LIMIT_NONE  ((uint64_t)0xFFFFFFFFFFFFFFFFULL)
 #define BPF_LIMIT_ZERO  ((uint64_t)0ULL)
 
 #define ACTIVE_THRESHOLD_BYTES  (1ULL * 1024 * 1024)
@@ -258,7 +257,13 @@ static struct {
     uint64_t cached_delta_bytes;
     uint64_t cached_last_total;
 
-    int disabled_upstream_ifindex[MAX_DISABLED_UPSTREAMS];
+    /* 仅记录在当前 map 上实际改过的条目。原值 0 本来就不需修改，
+     * 因此 original == 0 专指原本不存在、由本进程新建的条目。 */
+    struct {
+        int ifindex;
+        uint64_t original;
+    } owned[MAX_DISABLED_UPSTREAMS];
+    uint32_t limit_map_id;
     int disabled_upstream_count;
 
     int globally_disabled;
@@ -317,7 +322,24 @@ static int reopen_fd_rdonly(int *fd, const char *path)
 static int ensure_limit_fd(void)
 {
     if (s.fd_limit >= 0) return 0;
-    return reopen_fd(&s.fd_limit, BPF_LIMIT_MAP);
+    if (reopen_fd(&s.fd_limit, BPF_LIMIT_MAP) != 0) return -1;
+    /* 重开时也要核实 schema，不能把上一张表的备份写入新表。 */
+    struct bpf_map_info info;
+    uint32_t len = sizeof(info);
+    if (hnc_bpf_obj_get_info_by_fd(s.fd_limit, &info, &len) != 0 ||
+        info.key_size != sizeof(uint32_t) || info.value_size != sizeof(uint64_t) ||
+        is_percpu_map_type(info.type)) {
+        close(s.fd_limit);
+        s.fd_limit = -1;
+        errno = EINVAL;
+        return -1;
+    }
+    if (info.id != s.limit_map_id || info.id == 0) {
+        s.disabled_upstream_count = 0;
+        s.globally_disabled = 0;
+        s.limit_map_id = info.id;
+    }
+    return 0;
 }
 
 static int ensure_stats_fd(void)
@@ -326,33 +348,65 @@ static int ensure_stats_fd(void)
     return reopen_fd_rdonly(&s.fd_stats, BPF_STATS_MAP);
 }
 
-static int disabled_set_contains(int ifindex)
+/* 所有 quota 操作都在 s_lock 内。已是 0 时不重复写，也不认领外部条目。
+ * 返回 1 = 实际改写，0 = 已满足，-1 = 操作失败。 */
+static int suppress_limit_locked(uint32_t key, bool allow_create)
 {
-    for (int i = 0; i < s.disabled_upstream_count; i++)
-        if (s.disabled_upstream_ifindex[i] == ifindex) return 1;
-    return 0;
-}
-
-static void disabled_set_add(int ifindex)
-{
-    if (disabled_set_contains(ifindex)) return;
-    if (s.disabled_upstream_count >= MAX_DISABLED_UPSTREAMS) {
-        fprintf(stderr, "[bpf] disabled set full (max %d), dropping ifindex=%d\n",
-                MAX_DISABLED_UPSTREAMS, ifindex);
-        return;
+    uint64_t original = 0;
+    const uint64_t zero = BPF_LIMIT_ZERO;
+    int i = 0;
+    while (i < s.disabled_upstream_count && s.owned[i].ifindex != (int)key)
+        i++;
+    int exists = hnc_bpf_map_lookup_elem(s.fd_limit, &key, &original) == 0;
+    if (!exists && (errno != ENOENT || !allow_create)) return -1;
+    if (exists && original == zero) return 0;
+    if (i >= MAX_DISABLED_UPSTREAMS) {
+        errno = ENOSPC;
+        return -1;
     }
-    s.disabled_upstream_ifindex[s.disabled_upstream_count++] = ifindex;
-}
-
-static void disabled_set_remove(int ifindex)
-{
-    for (int i = 0; i < s.disabled_upstream_count; i++) {
-        if (s.disabled_upstream_ifindex[i] == ifindex) {
-            s.disabled_upstream_ifindex[i] =
-                s.disabled_upstream_ifindex[--s.disabled_upstream_count];
-            return;
+    if (hnc_bpf_map_update_elem(s.fd_limit, &key, &zero,
+                                exists ? BPF_EXIST : BPF_NOEXIST) != 0)
+        return -1;
+    /* 单设备通知可能早于 shell 首轮 plan。让看门狗在关热点时也能发现待撤销项目。 */
+    if (!s.disabled_upstream_count) {
+        const char *root = getenv("HNC_DIR");
+        if (!root || !*root) root = "/data/local/hnc";
+        char path[PATH_MAX];
+        int n = snprintf(path, sizeof(path), "%s/run/offload_guard.ipc", root);
+        if (n > 0 && (size_t)n < sizeof(path)) {
+            int fd = open(path, O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (fd >= 0) close(fd);
         }
     }
+    if (i == s.disabled_upstream_count) s.disabled_upstream_count++;
+    s.owned[i].ifindex = (int)key;
+    s.owned[i].original = exists ? original : 0;
+    return 1;
+}
+
+/* 仅对仍保持 HNC 写入值的自有项撤销。系统删除或改写过的项不再干预；
+ * 进程异常退出后也不凭零配额猜测归属。失败项继续留在集合中供下次重试。 */
+static offload_err_t restore_limit_locked(int i)
+{
+    uint32_t key = (uint32_t)s.owned[i].ifindex;
+    uint64_t current = 0;
+    if (hnc_bpf_map_lookup_elem(s.fd_limit, &key, &current) != 0) {
+        int err = errno;
+        if (err == EBADF) s.fd_limit = -1;
+        if (err != ENOENT) return errno_to_offload(err);
+    } else if (current == BPF_LIMIT_ZERO) {
+        uint64_t original = s.owned[i].original;
+        int rc = original ? hnc_bpf_map_update_elem(s.fd_limit, &key, &original, BPF_EXIST)
+                          : hnc_bpf_map_delete_elem(s.fd_limit, &key);
+        if (rc != 0 && errno != ENOENT) {
+            int err = errno;
+            if (err == EBADF) s.fd_limit = -1;
+            return errno_to_offload(err);
+        }
+    }
+    s.disabled_upstream_count--;
+    if (i != s.disabled_upstream_count) s.owned[i] = s.owned[s.disabled_upstream_count];
+    return OFFLOAD_OK;
 }
 
 /* ══════════════════════════════════════════════════════════
@@ -615,7 +669,7 @@ typedef struct {
     char     ifname[IFNAMSIZ];
 } t0_cand_t;
 
-static uint32_t preseed_t0_limit_map_locked(void)
+static uint32_t preseed_t0_limit_map_locked(const char *ap_ifname, int *errs)
 {
     struct bpf_map_info info;
     uint32_t info_len = sizeof(info);
@@ -629,9 +683,6 @@ static uint32_t preseed_t0_limit_map_locked(void)
         if (info.max_entries > 0U && info.max_entries < cap)
             cap = info.max_entries;
     }
-
-    char ap_ifname[IFNAMSIZ];
-    read_active_ap_ifname(ap_ifname);
 
     DIR *dir = opendir(SYSFS_NET_DIR);
     if (!dir)
@@ -667,7 +718,6 @@ static uint32_t preseed_t0_limit_map_locked(void)
     }
     closedir(dir);
 
-    const uint64_t zero_quota = BPF_LIMIT_ZERO;
     uint32_t preseeded = 0U;
 
     for (int target_prio = 1; target_prio <= 2 && preseeded < cap; target_prio++) {
@@ -675,8 +725,10 @@ static uint32_t preseed_t0_limit_map_locked(void)
             if (cands[i].prio != target_prio)
                 continue;
             uint32_t key = cands[i].ifindex;
-            if (hnc_bpf_map_update_elem(s.fd_limit, &key, &zero_quota, BPF_ANY) == 0) {
-                disabled_set_add((int)key);
+            int changed = suppress_limit_locked(key, true);
+            if (changed < 0) {
+                (*errs)++;
+            } else if (changed > 0) {
                 preseeded++;
                 fprintf(stderr, "[bpf] T+0 pre-seeded quota=0 on %s (ifindex=%u)\n",
                         cands[i].ifname, key);
@@ -863,14 +915,13 @@ static void bpf_status(offload_status_t *out)
     int n = s.disabled_upstream_count;
     int cap = (int)(sizeof(out->disabled_upstream_ifindex) /
                     sizeof(out->disabled_upstream_ifindex[0]));
-    int src_cap = (int)(sizeof(s.disabled_upstream_ifindex) /
-                        sizeof(s.disabled_upstream_ifindex[0]));
+    int src_cap = (int)(sizeof(s.owned) / sizeof(s.owned[0]));
     if (n < 0) n = 0;
     if (n > cap) n = cap;
     if (n > src_cap) n = src_cap;
     out->disabled_upstream_count = n;
     for (int i = 0; i < n; i++)
-        out->disabled_upstream_ifindex[i] = s.disabled_upstream_ifindex[i];
+        out->disabled_upstream_ifindex[i] = s.owned[i].ifindex;
     BPF_UNLOCK();
 }
 
@@ -902,159 +953,77 @@ static offload_err_t bpf_refresh_active(void)
 
 static offload_err_t bpf_disable_upstream(int ifindex)
 {
-    offload_err_t ret = OFFLOAD_OK;
     if (ifindex <= 0) return OFFLOAD_EINVAL;
     BPF_LOCK();
-    if (ensure_limit_fd() != 0) { ret = errno_to_offload(errno); goto out; }
-
-    uint32_t key = (uint32_t)ifindex;
-    uint64_t val = BPF_LIMIT_ZERO;
-
-    if (hnc_bpf_map_update_elem(s.fd_limit, &key, &val, BPF_EXIST) == 0) {
-        disabled_set_add(ifindex);
-        (void)evict_all_tether_flow_maps();
-        ret = OFFLOAD_OK;
-        goto out;
+    int rc = ensure_limit_fd();
+    if (rc == 0) rc = suppress_limit_locked((uint32_t)ifindex, true);
+    if (rc < 0 && errno == EBADF) {
+        s.fd_limit = -1;
+        if (ensure_limit_fd() == 0) rc = suppress_limit_locked((uint32_t)ifindex, true);
     }
-
-    int e1 = errno;
-    if (e1 == EBADF) {
-        if (reopen_fd(&s.fd_limit, BPF_LIMIT_MAP) != 0) {
-            ret = errno_to_offload(errno);
-            goto out;
-        }
-        if (hnc_bpf_map_update_elem(s.fd_limit, &key, &val, BPF_EXIST) == 0) {
-            disabled_set_add(ifindex);
-            (void)evict_all_tether_flow_maps();
-            ret = OFFLOAD_OK;
-            goto out;
-        }
-        e1 = errno;
-    }
-
-    if (e1 == ENOENT) {
-        if (hnc_bpf_map_update_elem(s.fd_limit, &key, &val, BPF_ANY) == 0) {
-            disabled_set_add(ifindex);
-            (void)evict_all_tether_flow_maps();
-            ret = OFFLOAD_OK;
-            goto out;
-        }
-        fprintf(stderr, "[bpf] disable_upstream: BPF_ANY also failed errno=%d\n", errno);
-        ret = errno_to_offload(errno);
-        goto out;
-    }
-
-    fprintf(stderr, "[bpf] disable_upstream(%d) errno=%d %s\n",
-            ifindex, e1, strerror(e1));
-    ret = errno_to_offload(e1);
-out:
+    offload_err_t ret = rc < 0 ? errno_to_offload(errno) : OFFLOAD_OK;
+    if (rc > 0) (void)evict_all_tether_flow_maps();
     BPF_UNLOCK();
     return ret;
 }
 
 static offload_err_t bpf_restore_upstream(int ifindex)
 {
-    offload_err_t ret = OFFLOAD_OK;
     if (ifindex <= 0) return OFFLOAD_EINVAL;
     BPF_LOCK();
-    if (ensure_limit_fd() != 0) { ret = errno_to_offload(errno); goto out; }
-
-    uint32_t key = (uint32_t)ifindex;
-    uint64_t val = BPF_LIMIT_NONE;
-
-    if (hnc_bpf_map_update_elem(s.fd_limit, &key, &val, BPF_EXIST) == 0) {
-        disabled_set_remove(ifindex);
-        ret = OFFLOAD_OK;
-        goto out;
-    }
-
-    int e = errno;
-    if (e == EBADF) {
-        if (reopen_fd(&s.fd_limit, BPF_LIMIT_MAP) != 0) {
-            ret = errno_to_offload(errno);
-            goto out;
+    offload_err_t ret = OFFLOAD_OK;
+    if (s.disabled_upstream_count && ensure_limit_fd() != 0) {
+        ret = errno_to_offload(errno);
+    } else {
+        for (int i = 0; i < s.disabled_upstream_count; i++) {
+            if (s.owned[i].ifindex == ifindex) {
+                ret = restore_limit_locked(i);
+                break;
+            }
         }
-        if (hnc_bpf_map_update_elem(s.fd_limit, &key, &val, BPF_EXIST) == 0) {
-            disabled_set_remove(ifindex);
-            ret = OFFLOAD_OK;
-            goto out;
-        }
-        e = errno;
     }
-
-    if (e == ENOENT) {
-        disabled_set_remove(ifindex);
-        ret = OFFLOAD_OK;
-        goto out;
-    }
-
-    fprintf(stderr, "[bpf] restore_upstream(%d) errno=%d %s\n",
-            ifindex, e, strerror(e));
-    ret = errno_to_offload(e);
-out:
     BPF_UNLOCK();
     return ret;
 }
 
 static offload_err_t bpf_disable_global(void)
 {
-    offload_err_t ret = OFFLOAD_OK;
+    char ap_ifname[IFNAMSIZ];
+    read_active_ap_ifname(ap_ifname);
     BPF_LOCK();
+    offload_err_t ret = OFFLOAD_OK;
     if (ensure_limit_fd() != 0) { ret = errno_to_offload(errno); goto out; }
 
-    uint32_t cur_key = 0, next_key = 0;
-    uint64_t val = BPF_LIMIT_ZERO;
-    int touched = 0;
-    int errs = 0;
-    int iter_errno = 0;
-
-    if (hnc_bpf_map_get_next_key(s.fd_limit, NULL, &cur_key) != 0) {
-        if (errno == EBADF && reopen_fd(&s.fd_limit, BPF_LIMIT_MAP) == 0) {
-            if (hnc_bpf_map_get_next_key(s.fd_limit, NULL, &cur_key) == 0)
-                goto scan_existing;
-        }
-        if (errno != ENOENT) {
-            iter_errno = errno;
-            errs++;
-            fprintf(stderr, "[bpf] disable_global get_next_key errno=%d\n", iter_errno);
-        }
-    } else {
-scan_existing:
-        for (int guard = 0; guard < 128; guard++) {
-            int has_next = (hnc_bpf_map_get_next_key(s.fd_limit, &cur_key, &next_key) == 0);
-            if (hnc_bpf_map_update_elem(s.fd_limit, &cur_key, &val, BPF_ANY) == 0) {
-                disabled_set_add((int)cur_key);
-                touched++;
-            } else {
-                errs++;
-                fprintf(stderr, "[bpf] disable_global update ifindex=%u errno=%d\n",
-                        cur_key, errno);
-            }
-            if (!has_next)
-                break;
-            cur_key = next_key;
-        }
+    uint32_t key = 0;
+    int rc = hnc_bpf_map_get_next_key(s.fd_limit, NULL, &key);
+    if (rc != 0 && errno == EBADF) {
+        s.fd_limit = -1;
+        if (ensure_limit_fd() != 0) { ret = errno_to_offload(errno); goto out; }
+        rc = hnc_bpf_map_get_next_key(s.fd_limit, NULL, &key);
     }
-
-    /* v5.40.0 T+0 空表主动预锁: 当 limit_map 为空时主动扫描 /sys/class/net 活跃上游预写 quota=0 */
-    uint32_t preseeded = 0U;
-    if (touched == 0 && errs == 0) {
-        preseeded = preseed_t0_limit_map_locked();
-        touched += (int)preseeded;
+    int changed = 0, errs = 0, seen = 0;
+    while (rc == 0 && seen < 128) {
+        seen++;
+        int result = suppress_limit_locked(key, false);
+        if (result < 0) errs++;
+        else changed += result;
+        uint32_t next_key = 0;
+        rc = hnc_bpf_map_get_next_key(s.fd_limit, &key, &next_key);
+        key = next_key;
     }
-
-    /* 同步清空五张存量流表 (downstream4/upstream4/downstream6/upstream6/downstream64) */
-    uint32_t evicted = evict_all_tether_flow_maps();
-
-    s.globally_disabled = (touched > 0 && errs == 0) ? 1 : s.globally_disabled;
-    fprintf(stderr, "[bpf] disable_global: touched=%d (t0_preseeded=%u) evicted=%u errs=%d\n",
-            touched, preseeded, evicted, errs);
-
-    if (errs == 0 && touched == 0)            ret = OFFLOAD_EEMPTY;
-    else if (errs == 0)                       ret = OFFLOAD_OK;
-    else if (iter_errno != 0 && touched == 0) ret = errno_to_offload(iter_errno);
-    else if (touched > 0)                     ret = OFFLOAD_OK;
-    else                                      ret = OFFLOAD_EINTERNAL;
+    /* 只有 ENOENT 表示正常结束，遍历中断或超出上限不能伪报成功。 */
+    if (rc == 0 || errno != ENOENT) errs++;
+    if (!seen && !errs) {
+        changed = (int)preseed_t0_limit_map_locked(ap_ifname, &errs);
+        seen = changed;
+    }
+    /* 配额未变且没有旁路流量时不反复清空流表，仍检测到转发时继续兜底。 */
+    if (changed > 0 || (seen && !errs && s.cached_active))
+        (void)evict_all_tether_flow_maps();
+    s.globally_disabled = seen > 0 && !errs;
+    if (errs) ret = OFFLOAD_EINTERNAL;
+    else if (!seen) ret = OFFLOAD_EEMPTY;
+    fprintf(stderr, "[bpf] disable_global: seen=%d changed=%d errs=%d\n", seen, changed, errs);
 out:
     BPF_UNLOCK();
     return ret;
@@ -1062,51 +1031,19 @@ out:
 
 static offload_err_t bpf_restore_global(void)
 {
-    offload_err_t ret = OFFLOAD_OK;
     BPF_LOCK();
-    if (ensure_limit_fd() != 0) { ret = errno_to_offload(errno); goto out; }
-
-    uint32_t cur_key = 0, next_key = 0;
-    uint64_t val = BPF_LIMIT_NONE;
-    int touched = 0;
-    int errs = 0;
-    int iter_errno = 0;
-
-    if (hnc_bpf_map_get_next_key(s.fd_limit, NULL, &cur_key) != 0) {
-        if (errno != ENOENT) {
-            iter_errno = errno;
-            errs++;
-            fprintf(stderr, "[bpf] restore_global get_next_key errno=%d\n", iter_errno);
-        }
+    offload_err_t ret = OFFLOAD_EEMPTY;
+    if (s.disabled_upstream_count && ensure_limit_fd() != 0) {
+        ret = errno_to_offload(errno);
     } else {
-        for (int guard = 0; guard < 128; guard++) {
-            int has_next = (hnc_bpf_map_get_next_key(s.fd_limit, &cur_key, &next_key) == 0);
-            if (hnc_bpf_map_update_elem(s.fd_limit, &cur_key, &val, BPF_EXIST) == 0) {
-                disabled_set_remove((int)cur_key);
-                touched++;
-            } else if (errno != ENOENT) {
-                errs++;
-                fprintf(stderr, "[bpf] restore_global update ifindex=%u errno=%d\n",
-                        cur_key, errno);
-            }
-            if (!has_next)
-                break;
-            cur_key = next_key;
+        /* 倒序处理，成功移除时从末尾补入的失败项留给下一轮。 */
+        for (int i = s.disabled_upstream_count - 1; i >= 0; i--) {
+            offload_err_t e = restore_limit_locked(i);
+            if (ret == OFFLOAD_EEMPTY || e != OFFLOAD_OK) ret = e;
         }
-    }
-
-    if (errs == 0) {
+        /* 部分恢复后不再是全局压制，未处理项仍可从自有集合查询。 */
         s.globally_disabled = 0;
-        s.disabled_upstream_count = 0;
     }
-    fprintf(stderr, "[bpf] restore_global: touched=%d errs=%d\n", touched, errs);
-
-    if (errs == 0 && touched == 0)            ret = OFFLOAD_EEMPTY;
-    else if (errs == 0)                       ret = OFFLOAD_OK;
-    else if (iter_errno != 0 && touched == 0) ret = errno_to_offload(iter_errno);
-    else if (touched > 0)                     ret = OFFLOAD_OK;
-    else                                      ret = OFFLOAD_EINTERNAL;
-out:
     BPF_UNLOCK();
     return ret;
 }

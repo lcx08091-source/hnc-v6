@@ -688,7 +688,18 @@ func TestRC7HostConnsBpsBytesPerSecFakeIPFreezeSimFlowsAndCacheClear(t *testing.
 
 	srv := newServer(dir)
 	sc := srv.v6State().scalpel
-	defer sc.stopStandaloneTimer()
+	defer func() {
+		sc.stopStandaloneTimer()
+		// actionSimSet 刷新 CoreHub 时会异步写 run/dataplane_tier.json。
+		// 退出前等探针落盘，避免与 t.TempDir 清理并发。提前失败时不要新建 Hub。
+		if hub, ok := serverHubMap.Load(srv); ok {
+			hub.(*CoreHub).Close()
+		} else {
+			v6Registry.Delete(srv)
+		}
+		WaitDataplaneTierRefreshIdle()
+		clearDataplaneTierCache(dir)
+	}()
 
 	dual := scalpelCollectDualDomainFlows(srv, nil, nil)
 	var found51001, found51000 bool

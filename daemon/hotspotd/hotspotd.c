@@ -193,13 +193,17 @@ static void touch_refresh_file(void) {
 static int count_devices_in_file_at(const char *path) {
     FILE *f = fopen(path, "re");
     if (!f) return 0;
-    long sz = 0;
-    if (fseek(f, 0, SEEK_END) == 0) { sz = ftell(f); if (sz < 0) sz = 0; rewind(f); }
-    if (sz <= 0 || sz > 1024 * 1024) { fclose(f); return 0; }
-    char *buf = malloc((size_t)sz + 1);
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || st.st_size <= 0 || st.st_size > 1024 * 1024) {
+        fclose(f);
+        return 0;
+    }
+    size_t sz = (size_t)st.st_size;
+    char *buf = malloc(sz + 1);
     if (!buf) { fclose(f); return 0; }
-    size_t rd = fread(buf, 1, (size_t)sz, f);
+    size_t rd = fread(buf, 1, sz, f);
     fclose(f);
+    if (rd != sz) { free(buf); return 0; }
     buf[rd] = '\0';
     const char pat[] = "\"mac\":\"";
     const size_t patlen = sizeof(pat) - 1;
@@ -315,11 +319,14 @@ static void handle_client(int cfd) {
             char fbuf[65536];
             size_t rd;
             size_t sent_tot = 0;
-            while (g_running && sent_tot < (size_t)HNC_LOG_MAX_BYTES &&
-                   (rd = fread(fbuf, 1, sizeof(fbuf), f)) > 0) {
-                if (mono_ms_now() >= tot_deadline_ms) break;
+            while (g_running && sent_tot < (size_t)HNC_LOG_MAX_BYTES) {
+                size_t left = (size_t)HNC_LOG_MAX_BYTES - sent_tot;
+                size_t chunk = left < sizeof(fbuf) ? left : sizeof(fbuf);
+                rd = fread(fbuf, 1, chunk, f);
+                if (rd == 0 || mono_ms_now() >= tot_deadline_ms) break;
                 if (send_all_deadline(cfd, fbuf, rd, tot_deadline_ms) != 0) break;
                 sent_tot += rd;
+                if (rd < chunk) break;
             }
             fclose(f);
         }

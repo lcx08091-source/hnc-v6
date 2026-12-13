@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -143,19 +144,83 @@ func wakeMain() {
 	}
 }
 
-// netlinkHasLinkOrAddr 消息里是否有网卡 / 地址的新增或删除(其余类型忽略)。
-func netlinkHasLinkOrAddr(b []byte) bool {
-	msgs, err := syscall.ParseNetlinkMessage(b)
-	if err != nil {
-		return true // 解析不了就保守地当作有变化
+// 只排除 ./bin/hnc_iface.sh 已知的蜂窝、隧道和内部设备。wlan0 可被
+// 单网卡机型复用，桥接和厂商自定义口也可能承载热点，都必须保留。
+var idleNonAP = regexp.MustCompile(`^(lo|ifb[0-9]+|dummy[0-9]+|rmnet(_data)?[0-9]+|ccmni[0-9]+|seth_[a-z]+[0-9]+|sipa_eth[0-9]+|gti[0-9]+|wwan[0-9]+|tun[0-9]+|wg[0-9]+|ipsec[0-9]+)$`)
+
+// 仅在活动快照和状态机均确认待机时过滤。状态缺失、写入中和
+// ACTIVE 必须保留上游变化通知，避免耽误规则恢复和热点迁移。
+func linkWatchIdle(s activity.Snapshot, statePath string) bool {
+	if !s.HotspotOff() || s.Level != activity.LevelHotspotOff {
+		return false
 	}
-	for _, m := range msgs {
-		switch m.Header.Type {
-		case syscall.RTM_NEWLINK, syscall.RTM_DELLINK, syscall.RTM_NEWADDR, syscall.RTM_DELADDR:
-			return true
+	b, err := os.ReadFile(statePath)
+	return err == nil && strings.TrimSpace(string(b)) == "PENDING"
+}
+
+func canSkipIdleLinkEvents() bool {
+	if !linkWatchIdle(actSnapshotFn(), stateFil) {
+		return false
+	}
+	// 复用定时开关的配置缓存，显式指定特殊热点口时仍按原路径探测。
+	hsSched.mu.Lock()
+	defer hsSched.mu.Unlock()
+	return hsSched.config(nowFn()).filterNonAP
+}
+
+// 旧内核可能没有 IFA_LABEL。口名缺失、含别名或报文截断都保守唤醒。
+func linkEventIface(m *syscall.NetlinkMessage) string {
+	headerLen, attrType := syscall.SizeofIfInfomsg, uint16(syscall.IFLA_IFNAME)
+	if m.Header.Type == syscall.RTM_NEWADDR || m.Header.Type == syscall.RTM_DELADDR {
+		headerLen, attrType = syscall.SizeofIfAddrmsg, syscall.IFA_LABEL
+	}
+	// ParseNetlinkRouteAttr 直接按固定长度切片，先校验最短长度和属性对齐。
+	if len(m.Data) < headerLen || len(m.Data)%4 != 0 {
+		return ""
+	}
+	attrs, err := syscall.ParseNetlinkRouteAttr(m)
+	if err != nil {
+		return ""
+	}
+	name := ""
+	for _, a := range attrs {
+		if a.Attr.Type == attrType {
+			v := a.Value
+			if name != "" || len(v) < 2 || len(v) > syscall.IFNAMSIZ || v[len(v)-1] != 0 {
+				return ""
+			}
+			name = string(v[:len(v)-1])
 		}
 	}
-	return false
+	return name
+}
+
+func netlinkHasLinkOrAddr(b []byte) bool {
+	return linkBatchNeedsWake(b, canSkipIdleLinkEvents)
+}
+
+// 同一批里有任何可能的热点事件就唤醒，只有全是无关口时才读一次待机状态。
+func linkBatchNeedsWake(b []byte, canSkip func() bool) bool {
+	msgs, err := syscall.ParseNetlinkMessage(b)
+	if err != nil || len(msgs) == 0 {
+		return true // 解析不了就保守地当作有变化
+	}
+	hasNonAP := false
+	remaining := len(b)
+	for _, m := range msgs {
+		remaining -= (int(m.Header.Len) + 3) &^ 3
+		switch m.Header.Type {
+		case syscall.NLMSG_ERROR, syscall.NLMSG_OVERRUN:
+			return true
+		case syscall.RTM_NEWLINK, syscall.RTM_DELLINK, syscall.RTM_NEWADDR, syscall.RTM_DELADDR:
+			if !idleNonAP.MatchString(linkEventIface(&m)) {
+				return true
+			}
+			hasNonAP = true
+		}
+	}
+	// ParseNetlinkMessage 会忽略不足一条消息头的尾部，截断帧可能包含热点变化。
+	return remaining != 0 || (hasNonAP && !canSkip())
 }
 
 // sleepOrWake 睡 d, 或被网卡事件提前叫醒。返回 (继续运行, 是否被事件叫醒)。
@@ -220,12 +285,13 @@ func sleepOrWake(d time.Duration) (bool, bool) {
 
 // ─── 定时开关热点 ─────────────────────────────────────────────────────
 
-// scheduleCfg data/rules.json 里的四个字段(与 bin/hotspot_schedule.sh 读取的相同)。
+// scheduleCfg 定时开关和待机网卡过滤共用 rules.json 的缓存。
 type scheduleCfg struct {
-	TimeOn   bool
-	Start    int // 当天分钟数, -1 = 非法
-	End      int
-	ChargeOn bool
+	TimeOn      bool
+	Start       int // 当天分钟数, -1 = 非法
+	End         int
+	ChargeOn    bool
+	filterNonAP bool // 成功读取配置且没有把待过滤的接口显式指定为热点口
 }
 
 func parseHHMM(s string) int {
@@ -243,10 +309,11 @@ func parseHHMM(s string) int {
 
 func parseScheduleCfg(b []byte) scheduleCfg {
 	var f struct {
-		TimeOn   bool   `json:"hotspot_time_enable"`
-		Start    string `json:"hotspot_time_start"`
-		End      string `json:"hotspot_time_end"`
-		ChargeOn bool   `json:"hotspot_charging_only"`
+		TimeOn   bool            `json:"hotspot_time_enable"`
+		Start    string          `json:"hotspot_time_start"`
+		End      string          `json:"hotspot_time_end"`
+		ChargeOn bool            `json:"hotspot_charging_only"`
+		Override json.RawMessage `json:"hotspot_iface"`
 	}
 	c := scheduleCfg{Start: -1, End: -1}
 	if json.Unmarshal(b, &f) != nil {
@@ -254,6 +321,10 @@ func parseScheduleCfg(b []byte) scheduleCfg {
 	}
 	c.TimeOn, c.ChargeOn = f.TimeOn, f.ChargeOn
 	c.Start, c.End = parseHHMM(f.Start), parseHHMM(f.End)
+	var iface string
+	if len(f.Override) == 0 || json.Unmarshal(f.Override, &iface) == nil {
+		c.filterNonAP = !idleNonAP.MatchString(strings.TrimSpace(iface))
+	}
 	return c
 }
 
@@ -297,6 +368,8 @@ func (h *hotspotScheduler) config(now time.Time) scheduleCfg {
 	if !st.ModTime().Equal(h.cfgMod) || now.Sub(h.cfgAt) > 10*time.Minute {
 		if b, err := os.ReadFile(path); err == nil && len(b) < 8<<20 {
 			h.cfg = parseScheduleCfg(b)
+		} else {
+			h.cfg.filterNonAP = false
 		}
 		h.cfgMod, h.cfgAt = st.ModTime(), now
 	}

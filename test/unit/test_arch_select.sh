@@ -183,9 +183,11 @@ FAKE_ABI=armeabi-v7a FAKE_ABILIST=armeabi-v7a,armeabi; export FAKE_ABI FAKE_ABIL
 run_customize "$M"
 sync_like_service "$M" "$H"
 bad=""
-for b in hnc_dpid hnc_watchdog hnc_launcher hnc_ipc; do  # v5.33: hnc_clsact_ctl 只由看门狗 / offload guard 调, service.sh 不再直接用
+for b in hnc_dpid hnc_watchdog hnc_launcher; do
     grep -q "\$HNC_DIR/bin/$b\"" "$ROOT/service.sh" || bad="$bad service.sh-no-longer-uses:$b"
 done
+# 启动时不再对离线设备重放限速。IPC 由 offload guard 负责，仍必须随包安装。
+grep -q '\$HNC_DIR/bin/hnc_ipc"' "$ROOT/bin/hnc_offload_guard.sh" || bad="$bad missing-offload-ipc"
 for b in $NATIVE; do
     [ -x "$H/bin/$b" ] || bad="$bad $b:not-exec"
     [ "$(elf_abi "$H/bin/$b")" = armeabi-v7a ] || bad="$bad $b:abi"
@@ -230,3 +232,22 @@ assert_contains "$(cat "$HNC_TEST_DIR/svc.log" 2>/dev/null)" "ABI ERROR: device=
     test_pass
 
 unset FAKE_ABI FAKE_ABILIST
+
+
+test_start "arch: 拒绝空安装路径与文件系统根目录"
+# 用替身拦截任何误操作，绝不让异常参数进入真实删除命令。
+if (
+    . "$ROOT/bin/hnc_arch.sh"
+    rm() { exit 1; }
+    cp() { exit 1; }
+    for invalid in "" "/"; do
+        hnc_arch_select "$invalid" && exit 1
+        hnc_arch_apply_overlay "$invalid" arm64-v8a && exit 1
+        hnc_arch_remove_overlays "$invalid" && exit 1
+    done
+    exit 0
+); then
+    test_pass
+else
+    test_fail "安装目录校验未生效"
+fi

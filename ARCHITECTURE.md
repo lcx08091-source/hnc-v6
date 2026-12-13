@@ -237,9 +237,23 @@ Android 系统 `netd` 依赖 `skb->mark` 的低 16 位执行策略路由（`ip r
    - **防低温伪装模块致盲**：当设备装有快充伪装模块（如将电池温度人为拉低 `-10°C`）导致电芯温度显著低于机身壳温时，双源交叉校准自动识别偏置并以真实机身壳温估算值接管温控判据；在热点待机或零客户端状态下，传感器看板支持无写盘、无流控副作用的实时只读刷新。
 3. **DNS 接管单锁串行与 Captive Portal 门户逃生**：
    - `dns_takeover.go` 与 `dns_forwarder.go` 采用单一互斥锁串行控制转发规则，弱网偶发超时期间通过 `serve-stale` 保持已有解析不断网，上行切网瞬间清空陈旧缓存并重置上游健康探测窗口；对酒店/校园网 Captive Portal 联网探测域名（如 `connectivitycheck.gstatic.com`、`captive.apple.com`、`connect.rom.miui.com` 等）强制直通上游真实响应，严禁返回过期缓存阻断认证页弹出。
-4. **待机零唤醒、看门狗身份核验、WebUI 光学渲染与零假数据铁律**：
-   - 后台探活路由（`/api/health`）与未鉴权公开路由严格排除在 `activityTouchMiddleware` 之外，杜绝看门狗周期探活误刷新 `webuiLastHit` 锁死活跃档位；热点关闭或在线客户端数为 `0` 时，`200ms` 卡顿黑匣子、战术舱巡检定时器、流控对账、Netlink 高频轮询与 `shm_vector.bin` 刷写全部停表休眠（断流空闲期不写空白帧，完整保留断流前 `60s` 真实卡顿现场）；`hnc_watchdog` 对守护进程执行判活或超时强杀前强制核验 `/proc/<pid>/cmdline`（回退 `comm`），后台 Shell 哨兵严格遵循 POSIX `awk` 正则转义无告警规范。
+4. **活动信号、看门狗与负载测量**
+   - `hnc_httpd` 汇总热点接口、近期客户端、屏幕与 WebUI 活动，输出 `run/activity.json`。接口缓存需要当前链路与地址佐证。屏幕未知单独表示，不能据此启动亮屏采集。健康探活不刷新 WebUI 活跃窗口。
+   - `hnc_watchdog` 依据活动档位安排巡检，保留链路事件和低频兜底。普通设备限速在同一热点有新鲜的零客户端证据时可以等待首台设备，安全规则与全局策略单独判断。零客户端和关闭热点是两个状态。
+   - `/api/power` 中兼容字段 `wakeups_per_min` 表示线程调度次数。采样窗口不足、进程重启或数据过期时依据可用性字段展示。仅凭该接口不能确定设备从深睡唤醒的次数、耗电量或电池损耗。
    - WebUI 自定义壁纸采用 12 态高对比光学底色矩阵与离屏降采样小画布双缓冲 `60fps` 零闪烁实时模糊，半屏抽屉统一单一顶栏与底部导航安全区避让；生产运行态严禁任何硬编码模拟曲线或假成功状态，底层不支持时明确返回 `supported: false` / `available: false` 与具体 `reason_code`；前端离线预览仿真脚本 `tools/ui_mock/fake_api.js` 仅用于开发预览在线交互（排除在刷机包之外并由打包门禁双重拦截）。
+
+### 本机暂停与恢复
+
+管理器通过 `window.ksu.exec` 调用 `./bin/hnc_control.sh`。无副作用的双行探测用于选择桥接签名，实际变更命令只执行一次。浏览器与远程 HTTP 接口不能执行这一控制命令。
+
+- `pause` 先持有独立目录锁并原子写入 `data/hnc.paused`，使开机、哨兵和看门狗路径停止补拉。清理 HNC 网络规则并核验剩余进程后，标记由 `pausing` 变为 `paused`。失败保留标记，允许人工重试。
+- `resume` 从已安装模块启动 `./service.sh`，检查进程身份和本机健康响应。原先处于暂停状态时，启动失败会尝试恢复暂停。暂停标记与控制锁独立于临时目录 `run/`。
+- `./bin/hnc_tc_tuning.sh` 按本次启动和接口实例记录可恢复的调优值。清理仅回写仍处于 HNC 目标值的设置。MTK 平台开关、Android 全局设置和 C 端 BPF 配额分别核验，不能相互代替成功证据。
+
+### 本机自训的生命周期
+
+`self_policy.json` 保存用户意图及快训截止时间。由 HTTP 服务统一计算运行开关，启动脚本不根据历史授权直接开启采集。亮屏模式要求明确的亮屏证据。限时快训允许息屏继续，启动和恢复配置时按剩余时间安排到期。已有活动采样顺便检查墙钟期限，避免深睡期间单调时钟暂停导致额外采集。状态变化才更新运行快照，避免轮询面板反复触发 inotify。停采时 dpid 释放采样器并清除计数基线。
 
 ## 六、目录结构契约
 
@@ -298,3 +312,7 @@ Android 系统 `netd` 依赖 `skb->mark` 的低 16 位执行策略路由（`ip r
 1. **标签强一致、静态语法与老坑门禁**：Tag 推送或手动发版强制校验标签与 `module.prop` 的 `version` 完全一致；全仓 Shell 脚本 `sh -n`、前端独立脚本与 HTML 内联 `<script>` `node --check`、`sh ./bin/version_consistency_check.sh`、`sh ./bin/pitfall_lint.sh`、`sh ./bin/ci_preflight.sh`（含全仓零 Emoji Unicode 扫描与 `arm64` ELF `16KB` 页对齐校验）。
 2. **双架构编译与结构体/数组步长对齐测试**：`daemon/hnc_httpd` 与 `src/dpid` 的 `go vet ./...`、`go test ./...`、32 位 `GOOS=android GOARCH=arm GOARM=7` 编译与 64 位原子字段（含结构体切片/数组步长 `sizeof % 8 == 0`）对齐测试，以及 `sh ./test/run_all.sh` 全套单元测试。
 3. **双架构全组件现编与成品包纯净度核验**：每次 CI 从源码全新编译 `arm64-v8a` 与 `armeabi-v7a` 全套 6 大核心组件及全部辅助二进制/DEX，打包前执行 `sh ./bin/inject_version_to_docs.sh` 注入版本占位符并用 `HNC_RELEASE_CHECK=1 sh ./bin/version_consistency_check.sh` 复核，在打包前以默认 HTTP 首屏 700 KB 为门槛压缩经典脚本，最后对双架构刷机包分别运行 `sh ./bin/artifact_sanity_check.sh` 强制校验全套编译产物齐全、字节级路由标记、架构纯净度并拦截 `fake_api.js` / `tools/` 混入刷机包。
+
+## 模块更新通道（v6.1.1）
+
+更新入口位于 WebUI 设置页。手动检查通过已鉴权的 `/api/module_update` 读取两个固定 GitHub 源，限制响应体大小、请求超时和版本格式，拒绝重定向。HTTP 只读检查与管理器订阅分开，用户主动切换订阅时由本机桥接调用 `./bin/hnc_update_channel.sh`。升级安装按模块 ID、架构和旧的官方地址判断是否保留 Dev 订阅。通道指针与发布顺序见 [API 文档](docs/API.md)。

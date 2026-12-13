@@ -3,9 +3,9 @@
 // 彻底收口旧版 /api/self/* 三散装开关与 Studio 手动会话的锁竞态:
 //  1. 支持三态统一策略 (持久化于 data/self_policy.json, 进程重启不丢失、不泄漏后台抓包):
 //     - smart_screen (默认推荐): 亮屏智能常驻 — 手机亮屏时自动挂载双路真值采集与个人飞轮,
-//     熄屏立即拆除抓包句柄(0 轮询耗电), 并在熄屏静默满 25 秒且有新增样本时自动执行增量蒸馏 + 编译下发 dpid;
+//     熄屏或屏幕未知时拆除常驻抓包句柄, 并在熄屏静默满 25 秒且有新增样本时自动执行增量蒸馏 + 编译下发 dpid;
 //     - lease_15m (兼容旧参 full / observe): 15 分钟集中快训 — 到期自动增量蒸馏并无损退回原模式(smart_screen 或 off);
-//     - off (兼容旧参 stop): 完全关闭, 0 唤醒。
+//     - off (兼容旧参 stop): 停止本机采集。
 //  2. 修复 countLocalUsableArtifacts 未调用 fpFor(hncDir) + fpSt.loadLocked() 的统计与编译隐患。
 package main
 
@@ -84,34 +84,71 @@ func ensureStudioPolicyLocked(s *server) {
 		return
 	}
 	studioLoadedDir = s.hncDir
-	if b, err := os.ReadFile(selfPolicyPath(s.hncDir)); err == nil {
+	studioPolicy = loadStudioPolicy(s.hncDir)
+}
+
+// run/ 下的开关仅表示上次是否在采集。旧版甚至会默认创建，不能用作持久授权。
+// 以配置文件为准，损坏、未知模式或显式关闭时不能回退到可能已过期的标记。
+func loadStudioPolicy(hncDir string) selfStudioPolicy {
+	fallback := selfStudioPolicy{Mode: "off", PrevMode: "off", UpdatedUnix: time.Now().Unix()}
+	b, err := os.ReadFile(selfPolicyPath(hncDir))
+	if err == nil {
 		var p selfStudioPolicy
-		if json.Unmarshal(b, &p) == nil && p.Mode != "" {
-			studioPolicy = p
-			return
+		if json.Unmarshal(b, &p) != nil {
+			return fallback
 		}
-	}
-	_, selfErr := os.Stat(s.selfFlagPath())
-	_, optErr := os.Stat(selfOptInPath(s.hncDir))
-	_, expErr := os.Stat(s.autoExpandFlagPath())
-	_, proErr := os.Stat(s.autoPromoteFlagPath())
-	mode := "off"
-	autoExp := true
-	autoPro := true
-	if selfErr == nil || optErr == nil {
-		mode = "smart_screen"
-		if selfErr == nil {
-			autoExp = expErr == nil
-			autoPro = proErr == nil
+		switch p.Mode {
+		case "smart_screen", "off", "lease_15m":
+			return p
+		case "", "always":
+			// 兼容旧版带显式意向的备份。若多个字段冲突，关闭优先。
+			var legacy map[string]any
+			if json.Unmarshal(b, &legacy) != nil {
+				return fallback
+			}
+			consent := false
+			for _, key := range []string{"self_capture_opt_in", "self_capture_enabled", "opt_in", "enabled"} {
+				if val, ok := legacy[key]; ok {
+					if val != true {
+						return fallback
+					}
+					consent = true
+				}
+			}
+			if consent {
+				p.Mode, p.PrevMode, p.LeaseEndUnix = "smart_screen", "smart_screen", 0
+				return p
+			}
 		}
+		return fallback
 	}
-	studioPolicy = selfStudioPolicy{
-		Mode:        mode,
-		PrevMode:    mode,
-		AutoExpand:  autoExp,
-		AutoPromote: autoPro,
-		UpdatedUnix: time.Now().Unix(),
+	if !os.IsNotExist(err) {
+		return fallback
 	}
+
+	// 旧版仅有持久授权时恢复亮屏采集，不额外开启自动写规则。
+	for _, name := range []string{"self_capture.optin", "self_capture.enabled"} {
+		path := filepath.Join(hncDir, "data", name)
+		st, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || !st.Mode().IsRegular() || st.Size() > 64 {
+			return fallback
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return fallback
+		}
+		switch strings.ToLower(strings.TrimSpace(string(raw))) {
+		case "", "1", "true", "on", "enabled":
+			fallback.Mode, fallback.PrevMode = "smart_screen", "smart_screen"
+		}
+		return fallback
+	}
+	// 保持全新安装原有的默认偏好，未主动开启采集时不会写运行标志。
+	fallback.AutoExpand, fallback.AutoPromote = true, true
+	return fallback
 }
 
 func saveStudioPolicyLocked(hncDir string) {
@@ -122,26 +159,29 @@ func saveStudioPolicyLocked(hncDir string) {
 
 func screenCurrentlyOn() bool {
 	a := activityNow()
-	if a.Known && a.ScreenKnown {
-		return a.ScreenOn
-	}
-	return true
+	// 屏幕状态不明时不启动可选的本机采集。用户主动发起的限时快训单独处理。
+	return a.Known && a.ScreenKnown && a.ScreenOn
 }
+
+// self_runtime.json 会触发 dpid 的 inotify。只有策略或采集状态改变时才写入，
+// 剩余秒数以 updated_unix 为起点，面板请求始终单独计算实时值。
+type studioRuntimeKey struct {
+	dir, mode                        string
+	leaseEnd                         int64
+	capture, screen, expand, promote bool
+}
+
+var lastStudioRuntime studioRuntimeKey // 由 studioMu 保护
 
 func reconcileStudioFlagsLocked(s *server, now time.Time) (captureActive bool, screenOn bool, remSec int64) {
 	ensureStudioPolicyLocked(s)
 	nowU := now.Unix()
 	screenOn = screenCurrentlyOn()
 
-	if studioPolicy.Mode == "lease_15m" && studioPolicy.LeaseEndUnix > 0 {
-		if nowU >= studioPolicy.LeaseEndUnix {
-			fb := studioPolicy.PrevMode
-			if fb == "" || fb == "lease_15m" {
-				fb = "smart_screen"
-			}
-			studioPolicy.Mode = fb
-			studioPolicy.LeaseEndUnix = 0
-			saveStudioPolicyLocked(s.hncDir)
+	if studioPolicy.Mode == "lease_15m" {
+		if studioPolicy.LeaseEndUnix <= nowU || studioPolicy.LeaseEndUnix > nowU+180*60 {
+			// 到期或时钟大幅回拨都不能无限延长采集。
+			finishStudioLeaseLocked(s)
 		} else {
 			remSec = studioPolicy.LeaseEndUnix - nowU
 		}
@@ -159,21 +199,28 @@ func reconcileStudioFlagsLocked(s *server, now time.Time) (captureActive bool, s
 	_, prevSelfErr := os.Stat(s.selfFlagPath())
 	prevCap := prevSelfErr == nil
 
-	_ = setStudioFlagFile(selfOptInPath(s.hncDir), studioPolicy.Mode != "off")
+	// 从关闭状态临时快训仅保存带期限的策略，不能留下无期限的常驻授权。
+	resident := studioPolicy.Mode == "smart_screen" || (studioPolicy.Mode == "lease_15m" && studioPolicy.PrevMode == "smart_screen")
+	_ = setStudioFlagFile(selfOptInPath(s.hncDir), resident)
 	_ = setStudioFlagFile(s.selfFlagPath(), captureActive)
 	_ = setStudioFlagFile(s.autoExpandFlagPath(), captureActive && studioPolicy.AutoExpand)
 	_ = setStudioFlagFile(s.autoPromoteFlagPath(), captureActive && studioPolicy.AutoPromote)
 
-	rt, _ := json.Marshal(map[string]interface{}{
-		"mode":          studioPolicy.Mode,
-		"capture_on":    captureActive,
-		"screen_on":     screenOn,
-		"auto_expand":   studioPolicy.AutoExpand,
-		"auto_promote":  studioPolicy.AutoPromote,
-		"lease_rem_sec": remSec,
-		"updated_unix":  nowU,
-	})
-	_ = discoverWriteAtomic(selfRuntimePath(s.hncDir), rt)
+	key := studioRuntimeKey{s.hncDir, studioPolicy.Mode, studioPolicy.LeaseEndUnix, captureActive, screenOn, studioPolicy.AutoExpand, studioPolicy.AutoPromote}
+	if _, err := os.Stat(selfRuntimePath(s.hncDir)); key != lastStudioRuntime || err != nil {
+		rt, _ := json.Marshal(map[string]interface{}{
+			"mode":          studioPolicy.Mode,
+			"capture_on":    captureActive,
+			"screen_on":     screenOn,
+			"auto_expand":   studioPolicy.AutoExpand,
+			"auto_promote":  studioPolicy.AutoPromote,
+			"lease_rem_sec": remSec,
+			"updated_unix":  nowU,
+		})
+		if err := discoverWriteAtomic(selfRuntimePath(s.hncDir), rt); err == nil {
+			lastStudioRuntime = key
+		}
+	}
 
 	if prevCap != captureActive {
 		notifySelfCaptureWake(s)
@@ -181,21 +228,76 @@ func reconcileStudioFlagsLocked(s *server, now time.Time) (captureActive bool, s
 	return captureActive, screenOn, remSec
 }
 
+func finishStudioLeaseLocked(s *server) {
+	studioPolicy.Mode = studioPolicy.PrevMode
+	if studioPolicy.Mode != "smart_screen" {
+		studioPolicy.Mode = "off"
+	}
+	studioPolicy.LeaseEndUnix = 0
+	saveStudioPolicyLocked(s.hncDir)
+}
+
+func cancelStudioLeaseLocked() {
+	studioLeaseGen++
+	if studioStopTimer != nil {
+		studioStopTimer.Stop()
+		studioStopTimer = nil
+	}
+}
+
+// 服务重启与用户发起快训共用同一条到期路径。只等待剩余时间，旧回调不能结束新会话。
+func armStudioLeaseLocked(s *server) {
+	cancelStudioLeaseLocked()
+	if studioPolicy.Mode != "lease_15m" {
+		return
+	}
+	gen := studioLeaseGen
+	d := time.Until(time.Unix(studioPolicy.LeaseEndUnix, 0))
+	studioStopTimer = time.AfterFunc(d, func() {
+		studioMu.Lock()
+		if gen != studioLeaseGen || studioLoadedDir != s.hncDir {
+			studioMu.Unlock()
+			return
+		}
+		studioStopTimer = nil
+		// 先撤销快训，再做可能耗时的本地模型更新。查询接口可能已经处理过到期。
+		if studioPolicy.Mode == "lease_15m" {
+			finishStudioLeaseLocked(s)
+			reconcileStudioFlagsLocked(s, time.Now())
+		}
+		studioMu.Unlock()
+		_, _ = runStudioDistillPipeline(s)
+	})
+}
+
+// Android 深睡可能暂停单调时钟。复用已有活动采样，比对持久化的墙钟截止时间，
+// 无需添加轮询。只提前触发尚未执行的回调，不在采样线程上执行蒸馏。
+func (s *server) checkStudioLeaseDeadline(now time.Time) {
+	if !studioMu.TryLock() {
+		return
+	}
+	defer studioMu.Unlock()
+	if studioLoadedDir != s.hncDir || studioStopTimer == nil || studioPolicy.Mode != "lease_15m" {
+		return
+	}
+	if (studioPolicy.LeaseEndUnix <= now.Unix() || studioPolicy.LeaseEndUnix > now.Unix()+180*60) && studioStopTimer.Stop() {
+		studioStopTimer.Reset(0)
+	}
+}
+
 // SelfResidentLoop 监听全局亮屏/熄屏状态变化: 亮屏自动恢复常驻真值采集, 熄屏立即挂起抓包并按需静默增量蒸馏。
 func (s *server) SelfResidentLoop(stopCh <-chan struct{}) {
+	actCh := activityChanged()
 	studioMu.Lock()
-	_, _, _ = reconcileStudioFlagsLocked(s, time.Now())
+	reconcileStudioFlagsLocked(s, time.Now())
+	armStudioLeaseLocked(s)
 	studioMu.Unlock()
 
 	for {
-		actCh := activityChanged()
 		select {
 		case <-stopCh:
 			studioMu.Lock()
-			if studioStopTimer != nil {
-				studioStopTimer.Stop()
-				studioStopTimer = nil
-			}
+			cancelStudioLeaseLocked()
 			if studioQuietTimer != nil {
 				studioQuietTimer.Stop()
 				studioQuietTimer = nil
@@ -203,18 +305,19 @@ func (s *server) SelfResidentLoop(stopCh <-chan struct{}) {
 			studioMu.Unlock()
 			return
 		case <-actCh:
+			actCh = activityChanged()
 			now := time.Now()
 			studioMu.Lock()
 			ensureStudioPolicyLocked(s)
 			wasCapErr := func() bool { _, e := os.Stat(s.selfFlagPath()); return e == nil }()
 			capNow, screenOn, _ := reconcileStudioFlagsLocked(s, now)
-			needQuietDistill := !capNow && !screenOn && studioPolicy.Mode != "off" && !studioDistilling &&
+			needQuietDistill := !capNow && !screenOn && activityNow().screenOff() && studioPolicy.Mode == "smart_screen" && !studioDistilling &&
 				now.Unix()-studioPolicy.LastDistillUnix >= 900 && hasNewLabelSamplesLocked(s.hncDir)
 			if needQuietDistill && studioQuietTimer == nil {
 				studioQuietTimer = time.AfterFunc(25*time.Second, func() {
 					studioMu.Lock()
 					ensureStudioPolicyLocked(s)
-					if studioDistilling || studioPolicy.Mode == "off" || studioPolicy.Mode == "lease_15m" || screenCurrentlyOn() {
+					if studioDistilling || studioPolicy.Mode == "off" || studioPolicy.Mode == "lease_15m" || !activityNow().screenOff() {
 						studioQuietTimer = nil
 						studioMu.Unlock()
 						return
@@ -287,6 +390,10 @@ func pokeDPIDStudio(hncDir string, waitMax time.Duration) bool {
 
 func setStudioFlagFile(path string, on bool) error {
 	if on {
+		// 不反复替换已有标志，避免每次刷新页面都触发 dpid 的文件监控。
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		}
 		return discoverWriteAtomic(path, []byte("enabled\n"))
 	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
@@ -437,6 +544,7 @@ func (s *server) apiSelfStudio(w http.ResponseWriter, r *http.Request) {
 			"enabled":              curMode != "off",
 			"capturing_now":        captureActive,
 			"screen_on":            screenOn,
+			"screen_known":         activityNow().ScreenKnown,
 			"lease_active":         curMode == "lease_15m" && leaseRem > 0,
 			"auto_expand_enabled":  expOn,
 			"auto_promote_enabled": proOn,
@@ -511,12 +619,7 @@ func actionSelfStudioStart(s *server, p map[string]string) actionResp {
 	now := time.Now()
 	studioMu.Lock()
 	ensureStudioPolicyLocked(s)
-	studioLeaseGen++
-	gen := studioLeaseGen
-	if studioStopTimer != nil {
-		studioStopTimer.Stop()
-		studioStopTimer = nil
-	}
+	cancelStudioLeaseLocked()
 	if v := strings.TrimSpace(p["auto_expand"]); v != "" {
 		if b, ok := parseBoolStr(v); ok {
 			studioPolicy.AutoExpand = b
@@ -593,30 +696,7 @@ func actionSelfStudioStart(s *server, p map[string]string) actionResp {
 	saveStudioPolicyLocked(s.hncDir)
 	_, _, rem := reconcileStudioFlagsLocked(s, now)
 
-	studioStopTimer = time.AfterFunc(dur, func() {
-		studioMu.Lock()
-		if studioLeaseGen != gen {
-			studioMu.Unlock()
-			return
-		}
-		studioMu.Unlock()
-
-		_, _ = runStudioDistillPipeline(s)
-
-		studioMu.Lock()
-		if studioLeaseGen == gen {
-			fb := studioPolicy.PrevMode
-			if fb == "" || fb == "lease_15m" {
-				fb = "smart_screen"
-			}
-			studioPolicy.Mode = fb
-			studioPolicy.LeaseEndUnix = 0
-			saveStudioPolicyLocked(s.hncDir)
-			_, _, _ = reconcileStudioFlagsLocked(s, time.Now())
-		}
-		studioMu.Unlock()
-		_ = pokeDPIDStudio(s.hncDir, 600*time.Millisecond)
-	})
+	armStudioLeaseLocked(s)
 	studioMu.Unlock()
 
 	woke := pokeDPIDStudio(s.hncDir, 900*time.Millisecond)

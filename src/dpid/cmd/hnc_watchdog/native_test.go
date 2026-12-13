@@ -48,7 +48,10 @@ func (e *natTestEnv) inject(t *testing.T, iface string, qdiscs []nlroute.Qdisc,
 	t.Helper()
 	oldHint, oldByN, oldAddrs, oldQ, oldExec := ifaceHintReadFn, netInterfaceByNameFn, netIfAddrsFn, nlQdiscListFn, execCommandFn
 	oldMirred, oldTargets := nlIngressMirredFn, iptTargetsPath
-	ifaceHintReadFn = func() (string, bool) { return iface, iface != "" }
+	ifaceHintReadFn = func() (string, string, bool) { return iface, "", iface != "" }
+	if iface == "wlan0" {
+		ifaceHintReadFn = readAPBinding
+	}
 	nlIngressMirredFn = func(int, int) (bool, error) { return false, os.ErrNotExist }
 	iptTargetsPath = filepath.Join(e.runDir, "no_such_ip_tables_targets")
 	netInterfaceByNameFn = func(name string) (*net.Interface, error) {
@@ -58,7 +61,7 @@ func (e *natTestEnv) inject(t *testing.T, iface string, qdiscs []nlroute.Qdisc,
 		if name != "ifb0" && name != iface {
 			return nil, os.ErrNotExist
 		}
-		return &net.Interface{Name: name, Index: 5}, nil
+		return &net.Interface{Name: name, Index: 5, Flags: net.FlagUp}, nil
 	}
 	netIfAddrsFn = func(*net.Interface) ([]net.Addr, error) {
 		return []net.Addr{&net.IPNet{IP: net.ParseIP("192.168.43.1").To4(), Mask: net.CIDRMask(24, 32)}}, nil
@@ -482,9 +485,11 @@ func TestProbeHotspotStaleRunsDetectOnce(t *testing.T) {
 	e := newNatTestEnv(t)
 	e.inject(t, "", nil, nil)
 	noShellAction(t)
-	n := withDetect(t, func() { ifaceHintReadFn = func() (string, bool) { return "wlan2", true } })
+	n := withDetect(t, func() { ifaceHintReadFn = func() (string, string, bool) { return "wlan2", "", true } })
 	old := netInterfaceByNameFn
-	netInterfaceByNameFn = func(name string) (*net.Interface, error) { return &net.Interface{Name: name, Index: 5}, nil }
+	netInterfaceByNameFn = func(name string) (*net.Interface, error) {
+		return &net.Interface{Name: name, Index: 5, Flags: net.FlagUp}, nil
+	}
 	t.Cleanup(func() { netInterfaceByNameFn = old })
 	r := probeHotspot()
 	if r.exitCode != 0 || r.stdout != "wlan2 192.168.43.1" || *n != 1 {

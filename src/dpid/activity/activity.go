@@ -178,7 +178,7 @@ func ShmFlushEvery(s Snapshot) time.Duration {
 	return time.Second
 }
 
-// ByteSampleEvery 本机按 uid 字节采样: 自身归因没开 → 0(不采, 调用方 60s 后再看开关);
+// ByteSampleEvery 本机按 uid 字节采样: 自身归因没开 → 0(不采, 调用方等待下次开关通知);
 // 熄屏且无界面 30s; 否则 5s。
 func ByteSampleEvery(s Snapshot, enabled bool) time.Duration {
 	if !enabled {

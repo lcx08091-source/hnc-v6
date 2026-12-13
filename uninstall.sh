@@ -17,6 +17,8 @@ if [ "$_he_loaded" = "0" ] && [ -z "${HNC_SKIP_PATH_HARDENING:-}" ] && [ -z "${H
 fi
 unset _he _he_loaded
 
+# 卸载完成后不让重新安装的模块继承暂停状态。
+rm -f "$HNC/data/hnc.paused" "$HNC"/data/hnc.paused.tmp.* 2>/dev/null
 # 提前读取持久化的 tether_offload_disabled 原值(在 cleanup.sh 与删目录之前捕获!)
 ORIG_VAL=""
 if [ -f "$HNC/data/orig_tether_offload_disabled" ]; then

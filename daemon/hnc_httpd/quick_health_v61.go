@@ -4,7 +4,7 @@
 //  1. 零常驻开销: 0 后台 goroutine、0 Ticker、0 外部子进程 fork; 仅在前端显式请求时毫秒级只读聚合。
 //  2. 四维大白话卡片:
 //     - hotspot_forward    热点与转发通畅度 (网卡/网关 IPv4/ip_forward/看门狗被动保护态)
-//     - zero_wakeup_power  待机零唤醒省电状态 (活动档位/后台 CPU 秒数/看门狗动作频率)
+//     - zero_wakeup_power  守护进程后台负载 (活动档位/后台 CPU 秒数/看门狗动作频率)
 //     - shaping_offload    限速与加速规则一致性 (受控策略数/HTB 能力/硬件加速旁路/修复失败计数)
 //     - tmpfs_config       内存盘与配置文件健康度 (run/ 32M tmpfs syscall.Statfs + 核心 JSON 完整性)
 //  3. 闭环自愈动作: 每张卡片均输出标准化 fix_kind ("none"|"action"|"nav") 及一键修复参数。
@@ -137,7 +137,7 @@ func (s *server) buildQuickHealthReport(env quickHealthEnv) QuickHealthCheckRepo
 	}
 
 	itemHotspot, hotspotActive := s.evalHotspotForwardCard(hncDir, now, env)
-	itemPower := s.evalZeroWakeupPowerCard(hncDir, hotspotActive)
+	itemPower := s.evalZeroWakeupPowerCard(hncDir, hotspotActive, now)
 	itemShaping := s.evalShapingOffloadCard(hncDir, hotspotActive)
 	itemTmpfs := s.evalTmpfsConfigCard(hncDir, env)
 
@@ -200,11 +200,11 @@ func (s *server) buildQuickHealthReport(env quickHealthEnv) QuickHealthCheckRepo
 		subline = fmt.Sprintf("共体检 4 项核心指标：正常 %d · 留意 %d，基础热点上网不受影响", okCnt, warnCnt)
 	default:
 		if hotspotActive {
-			headline = "热点转发通畅，零唤醒省电与限速规则全部健康"
+			headline = "热点转发、后台负载和限速规则检查通过"
 		} else {
-			headline = "全栈健康就绪，当前待机零唤醒几乎不耗电"
+			headline = "热点待机，当前未发现后台进程负载异常"
 		}
-		subline = "4 项核心指标全部通过：转发通畅 · 省电休眠 · 规则一致 · 闪存零擦写"
+		subline = "4 项检查通过 · 热点转发 · 后台负载 · 限速规则 · 配置存储"
 	}
 
 	durMs := time.Since(start).Milliseconds()
@@ -375,12 +375,12 @@ func (s *server) evalHotspotForwardCard(hncDir string, now time.Time, env quickH
 	return item, hotspotActive
 }
 
-// ─── 卡片 2: 待机零唤醒省电状态 ───────────────────────────────────────
+// ─── 卡片 2: 守护进程后台负载 ───────────────────────────────────────
 
-func (s *server) evalZeroWakeupPowerCard(hncDir string, hotspotActive bool) QuickHealthCheckItem {
+func (s *server) evalZeroWakeupPowerCard(hncDir string, hotspotActive bool, now time.Time) QuickHealthCheckItem {
 	item := QuickHealthCheckItem{
 		ID:        "zero_wakeup_power",
-		Title:     "待机零唤醒省电状态",
+		Title:     "守护进程后台负载",
 		Status:    qhStatusOK,
 		FixKind:   qhFixNone,
 		FixParams: map[string]string{},
@@ -413,103 +413,99 @@ func (s *server) evalZeroWakeupPowerCard(hncDir string, hotspotActive bool) Quic
 		}
 	}
 
-	var cpuSec1H, wakeupsPerMin float64
-	powerSampled := false
+	var snapshot map[string]any
 	if hncDir != "" {
 		if raw, err := s.readCachedJSON(filepath.Join(hncDir, "run", "power_stats.json")); err == nil {
-			if m, ok := raw.(map[string]any); ok {
-				if tot, ok2 := m["total"].(map[string]any); ok2 {
-					cpuSec1H, _ = tot["cpu_sec_per_hour"].(float64)
-					wakeupsPerMin, _ = tot["wakeups_per_min"].(float64)
-					powerSampled = true
-				}
-			}
+			snapshot, _ = raw.(map[string]any)
 		}
 	}
+	tot, issue := readPowerTotals(snapshot, now)
+	powerSampled := issue == ""
+	cpuSec1H := tot.CPUSecPerHour
 
 	var wdCalls1H, wdFails1H int64
+	var acts map[string]any
 	if hncDir != "" {
 		if raw, err := s.readCachedJSON(filepath.Join(hncDir, "run", "watchdog_actions.json")); err == nil {
-			if m, ok := raw.(map[string]any); ok {
-				if acts, ok2 := m["actions"].(map[string]any); ok2 {
-					for _, ar := range acts {
-						if am, ok3 := ar.(map[string]any); ok3 {
-							if c, ok4 := toInt64(am["calls_1h"]); ok4 {
-								wdCalls1H += c
-							}
-							if f, ok4 := toInt64(am["fails_1h"]); ok4 {
-								wdFails1H += f
-							}
-						}
-					}
-				}
-			}
+			m, _ := raw.(map[string]any)
+			acts = freshWatchdogActions(m, now)
 		}
 	}
-
 	item.Metrics = map[string]any{
-		"activity_level":    lvl,
-		"screen_on":         act.ScreenOn,
-		"clients_online":    act.ClientsOnline,
-		"power_sampled":     powerSampled,
-		"watchdog_calls_1h": wdCalls1H,
-		"watchdog_fails_1h": wdFails1H,
+		"activity_level":     lvl,
+		"screen_on":          act.ScreenOn,
+		"clients_online":     act.ClientsOnline,
+		"power_sampled":      powerSampled,
+		"watchdog_available": acts != nil,
+	}
+	if acts != nil {
+		for _, ar := range acts {
+			am, _ := ar.(map[string]any)
+			c, _ := toInt64(am["calls_1h"])
+			f, _ := toInt64(am["fails_1h"])
+			wdCalls1H += c
+			wdFails1H += f
+		}
+		item.Metrics["watchdog_calls_1h"] = wdCalls1H
+		item.Metrics["watchdog_fails_1h"] = wdFails1H
 	}
 	if powerSampled {
 		item.Metrics["cpu_sec_per_hour"] = math.Round(cpuSec1H*10) / 10
-		item.Metrics["wakeups_per_min"] = math.Round(wakeupsPerMin*10) / 10
+		item.Metrics["schedule_available"] = tot.ScheduleAvailable
+		if tot.ScheduleAvailable {
+			item.Metrics["wakeups_per_min"] = math.Round(tot.WakeupsPerMin*10) / 10
+		}
 	}
 
 	switch {
 	case powerSampled && cpuSec1H >= qhCPUFailSec1H:
 		item.Status = qhStatusFail
 		item.ReasonCode = "cpu_usage_high"
-		item.Badge = "耗电偏高"
-		item.Verdict = fmt.Sprintf("后台组件每小时消耗约 %.0f 秒 CPU，高于省电安全线", cpuSec1H)
-		item.Detail = "可能存在频繁重试或持续高负载抓包，建议打开分析页查看各进程功耗占比"
+		item.Badge = "CPU 负载偏高"
+		item.Verdict = fmt.Sprintf("近期后台进程 CPU 用量折合约 %.0f 秒/小时，超过告警阈值", cpuSec1H)
+		item.Detail = "可能存在频繁重试或持续高负载抓包，建议查看各进程 CPU 占比"
 		item.FixKind = qhFixNav
 		item.FixLabel = "查看功耗详情"
 		item.NavTarget = "stats"
 	case (powerSampled && cpuSec1H >= powerWarnSecPerHour) || wdCalls1H > scWatchdogActionsMaxCalls1H || wdFails1H > 0:
 		item.Status = qhStatusWarn
 		item.ReasonCode = "wakeups_elevated"
-		item.Badge = "唤醒偏多"
+		item.Badge = "后台负载提醒"
 		if wdFails1H > 0 {
-			item.Verdict = fmt.Sprintf("近 1 小时后台有 %d 次巡检动作重试，唤醒略微增多", wdFails1H)
+			item.Verdict = fmt.Sprintf("近 1 小时有 %d 次后台巡检动作失败", wdFails1H)
 		} else {
-			item.Verdict = "后台调度频率略高于日常静默基线，建议留意"
+			item.Verdict = "后台 CPU 用量或巡检次数高于提示阈值"
 		}
 		if powerSampled {
-			item.Detail = fmt.Sprintf("当前每小时约 %.1f 秒 CPU · 看门狗外部调用 %d 次/小时", cpuSec1H, wdCalls1H)
+			item.Detail = fmt.Sprintf("当前每小时约 %.1f 秒 CPU", cpuSec1H)
+			if acts != nil {
+				item.Detail += fmt.Sprintf(" · 看门狗外部调用 %d 次/小时", wdCalls1H)
+			}
 		} else {
-			item.Detail = fmt.Sprintf("看门狗近 1 小时外部调用 %d 次（失败重试 %d 次），功耗快照待生成", wdCalls1H, wdFails1H)
+			item.Detail = fmt.Sprintf("看门狗近 1 小时外部调用 %d 次（失败 %d 次），%s", wdCalls1H, wdFails1H, powerIssueText[issue])
 		}
 		item.FixKind = qhFixNav
 		item.FixLabel = "打开功耗面板"
 		item.NavTarget = "stats"
 	case !powerSampled:
-		item.Status = qhStatusWarn
-		item.ReasonCode = "power_stats_missing"
-		item.Badge = "功耗待采样"
-		item.Verdict = "尚未生成后台功耗统计快照，暂无法确认待机零唤醒指标"
-		item.Detail = "未读取到 run/power_stats.json（常见于服务刚启动尚未完成首轮功耗采样），请稍后刷新或打开功耗面板查看"
+		item.Status = qhStatusUnavailable
+		item.ReasonCode = issue
+		item.Badge = "等待采样"
+		item.Verdict = powerIssueText[issue]
+		item.Detail = "每 5 分钟自动采样，可在守护进程功耗自测中手动刷新。至少需要两份间隔 60 秒的有效样本。"
 		item.FixKind = qhFixNav
 		item.FixLabel = "打开功耗面板"
 		item.NavTarget = "stats"
 	default:
 		item.Status = qhStatusOK
-		switch lvl {
-		case lvlHotspotOff, lvlNoClients:
-			item.Badge = "零唤醒休眠"
-			item.Verdict = "无活跃设备自动进入零唤醒休眠，待机几乎不掉电"
-		case lvlBackground:
-			item.Badge = "熄屏省电"
-			item.Verdict = "熄屏后台自动降频节拍生效中，兼顾限速稳定与省电"
-		default:
-			item.Badge = "按需省电"
-			item.Verdict = "动态省电调度正常，熄屏或关热点后将自动转入静默休眠"
+		item.Badge = "CPU 负载正常"
+		item.Verdict = fmt.Sprintf("采样进程的 CPU 用量折合约 %.1f 秒/小时", cpuSec1H)
+		item.Detail = "此项只统计 HNC 守护进程，无法判断整机唤醒或电池消耗。"
+		if tot.ScheduleAvailable {
+			item.Detail += fmt.Sprintf("线程调度约 %.1f 次/分钟。", tot.WakeupsPerMin)
+		} else {
+			item.Detail += "线程调度数据不可用。"
 		}
-		item.Detail = fmt.Sprintf("实测后台每小时仅用 %.1f 秒 CPU（约 %.1f 次调度/分钟），不拖累手机续航", cpuSec1H, wakeupsPerMin)
 	}
 
 	return item
@@ -1002,9 +998,17 @@ func (s *server) invalidateServerJSONCaches() {
 	fgEngineCache.key = ""
 	fgEngineCache.mu.Unlock()
 
+	// 本机采集策略同时管理运行标志和到期定时器，不能只清空内存。
+	// 恢复备份或修复 JSON 后立即应用对应目录的新策略，旧回调不再控制采集。
 	studioMu.Lock()
-	studioLoadedDir = ""
-	studioPolicy = selfStudioPolicy{}
+	if s != nil && s.hncDir != "" && studioLoadedDir == s.hncDir {
+		studioLoadedDir = ""
+		reconcileStudioFlagsLocked(s, time.Now())
+		armStudioLeaseLocked(s)
+	} else if s == nil && studioStopTimer == nil && studioQuietTimer == nil {
+		studioLoadedDir = ""
+		studioPolicy = selfStudioPolicy{}
+	}
 	studioMu.Unlock()
 
 	fpStores.mu.Lock()

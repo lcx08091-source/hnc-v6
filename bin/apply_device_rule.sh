@@ -503,14 +503,14 @@ case "$CMD" in
         if has_other_tc_policy; then
             if [ -n "$IFACE" ] && { [ "$IFACE" != "wlan0" ] || is_authoritative_wlan0_ap; }; then
                 HNC_CLIENT_MAC="$MAC" sh "$TC" set_limit "$IFACE" "$MID" 0 0 "$IP" >> "$LOG" 2>&1 \
-                    || emit_err "tc clear rate failed (mid=$MID)"
+                    || emit_err "tc clear rate failed (mid=$MID rc=$?)"
             else
                 log "clear warn: no active iface, preserved iptables mark for other rules"
             fi
             log "clear limit only: other rules preserved (mac=$MAC mid=$MID)"
         else
             if [ -n "$IFACE" ] && { [ "$IFACE" != "wlan0" ] || is_authoritative_wlan0_ap; }; then
-                sh "$TC" remove "$IFACE" "$MID" >> "$LOG" 2>&1 || emit_err "tc remove failed (mid=$MID)"
+                sh "$TC" remove "$IFACE" "$MID" >> "$LOG" 2>&1 || emit_err "tc remove failed (mid=$MID rc=$?)"
             fi
             is_mac_blacklisted "$MAC" || notify_offload "$MAC" 0
             UNMARK_IP=$IP

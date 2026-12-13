@@ -45,7 +45,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 (async () => {
   const { chromium } = loadPlaywright();
   let browser;
-  try { browser = await chromium.launch(); }
+  try { browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined }); }
   catch (e) {
     const exe = chromiumPath();
     if (!exe) throw e;
@@ -53,7 +53,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   }
   const problems = [];
   const shotList = [];
-  const fileUrl = 'file://' + pageFile;
+  // 独立上下文拦截本地页面，避免 Chromium 禁用 file:// 时无法回归。
+  // 预览必须自包含，除入口外的网络请求一律拒绝并由下方断言记录。
+  const fileUrl = 'http://localhost/preview.html';
 
   for (const scheme of ['light', 'dark']) {
     // reducedMotion: 无头 Chromium 没有 GPU, 大块毛玻璃每帧要渲染近 1 秒, 弹簧动画会慢到卡住流程;
@@ -62,6 +64,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     // 截图稳定: 关掉自动降级探测(无头浏览器帧率不准, 否则会把液态玻璃自动简化掉)
     await ctx.addInitScript(() => { try { if (localStorage.getItem('hnc6.lowfx') == null) localStorage.setItem('hnc6.lowfx', '0'); } catch (_) {} });
     const page = await ctx.newPage();
+    await page.route('**/*', route => route.request().url() === fileUrl
+      ? route.fulfill({ path: pageFile, contentType: 'text/html; charset=utf-8' })
+      : route.abort());
     const tag = (m) => '[' + scheme + '] ' + m;
     page.on('pageerror', (e) => problems.push(tag('pageerror: ' + (e && e.stack || e))));
     page.on('console', (m) => { if (m.type() === 'error') problems.push(tag('console.error: ' + m.text())); });
@@ -164,10 +169,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       await tab('vector');
       await settle(900);
       await scrollShots('vector-escort', 4);
-      if (await page.locator('[data-v6-subtab="privacy"]').count()) {
-        await click('[data-v6-subtab="privacy"]', 500);
-        await scrollShots('vector-privacy', 4);
-      }
+      await click('[data-seg="v6-tab"] button[data-v="privacy"]', 500);
+      await scrollShots('vector-privacy', 4);
       if (await page.locator('[data-v6-act="lgd-toggle-btn"]').count()) {
         await click('[data-v6-act="lgd-toggle-btn"]', 500);
         await shot('vector-leakguard-forensic'); await checkText('vector-leakguard-forensic');
@@ -180,15 +183,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         await click('[data-v6-fold="lgGuard"] > summary', 500);
         await shot('vector-leakguard-guard'); await checkText('vector-leakguard-guard');
       }
-      if (await page.locator('[data-v6-subtab="troubleshoot"]').count()) {
-        await click('[data-v6-subtab="troubleshoot"]', 500);
-        await scrollShots('vector-troubleshoot', 3);
-      }
-      if (await page.locator('#p-vector [data-v6-act="open-scalpel"]').count()) {
-        await click('#p-vector [data-v6-act="open-scalpel"]', 900);
-        await shot('vector-scalpel-drawer'); await checkText('vector-scalpel-drawer');
-        await click('[data-v6-act="scalpel-close"]', 400);
-      }
+      await click('[data-seg="v6-tab"] button[data-v="troubleshoot"]', 500);
+      await scrollShots('vector-troubleshoot', 3);
+      await click('#p-vector [data-v6-act="open-scalpel"][data-scope="all"]', 900);
+      await shot('vector-scalpel-drawer'); await checkText('vector-scalpel-drawer');
+      // 不能只检查 .show，样式优先级错误时可能只有遮罩，抽屉还在屏幕外。
+      await page.locator('#v6-scalpel-drawer.show [data-v6-act="scalpel-close"]').click({ timeout: 5000 });
+      await page.waitForFunction(() => document.getElementById('v6-scalpel-drawer').hidden &&
+        +getComputedStyle(document.getElementById('v6-scalpel-scrim')).opacity < 0.05, null, { timeout: 5000 });
 
       // ── 应用 (活跃应用 + 应用规则中心) ──
       await tab('apps');

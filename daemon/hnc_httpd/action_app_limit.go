@@ -79,6 +79,11 @@ func actionAppLimitSet(hncDir string, p map[string]string) actionResp {
 		return actionResp{OK: false, Error: "bad params", Detail: "down_mbps must be 0..10000"}
 	}
 
+	// 同设备的弱网 netem 和单应用限速子类不能共占下行队列，清除操作始终放行。
+	if rate > 0 && deviceDelayOn(hncDir, mac) {
+		return appLimitDelayConflict()
+	}
+
 	appLimitMu.Lock()
 	defer appLimitMu.Unlock()
 

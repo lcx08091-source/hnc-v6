@@ -29,6 +29,7 @@ type detectJSON struct {
 	Iface         string `json:"iface"`
 	Authoritative bool   `json:"authoritative"`
 	Wlan0AP       bool   `json:"wlan0_ap"`
+	IPv4          string `json:"ipv4"`
 }
 
 // Read 返回当前权威热点网卡名。
@@ -59,19 +60,34 @@ func Read(runDir string, now time.Time) (string, bool) {
 // now 前后 window 以内且 iface 非空; authoritative 表示 json 明确含
 // "authoritative":true 或 "wlan0_ap":true。
 func ReadAuthoritative(runDir string, now time.Time, window time.Duration) (string, bool, bool) {
+	d, ok := readFreshDetect(runDir, now, window)
+	return d.Iface, d.Authoritative || d.Wlan0AP, ok
+}
+
+// ReadAPBinding 返回同一次探测的热点接口和地址，旧探测器没有 ipv4 时只校验接口。
+// 单网卡机型会把 wlan0 切回 STA，此时不能仅凭接口存在或任意私网地址认定仍是热点。
+func ReadAPBinding(runDir string, now time.Time, window time.Duration) (string, string, bool) {
+	d, ok := readFreshDetect(runDir, now, window)
+	if !ok || (d.Iface == "wlan0" && !d.Authoritative && !d.Wlan0AP) {
+		return "", "", false
+	}
+	return d.Iface, d.IPv4, true
+}
+
+func readFreshDetect(runDir string, now time.Time, window time.Duration) (detectJSON, bool) {
 	b, err := os.ReadFile(filepath.Join(runDir, "iface_detect.json"))
 	if err != nil {
-		return "", false, false
+		return detectJSON{}, false
 	}
 	var d detectJSON
 	if json.Unmarshal(b, &d) != nil || d.Iface == "" || !validIface(d.Iface) {
-		return "", false, false
+		return detectJSON{}, false
 	}
 	ts := time.Unix(d.Ts, 0)
 	if now.Add(-window).After(ts) || ts.After(now.Add(window)) {
-		return "", false, false
+		return detectJSON{}, false
 	}
-	return d.Iface, d.Authoritative || d.Wlan0AP, true
+	return d, true
 }
 
 // ReadDetect 只读 iface_detect.json(不回退 hotspot_iface), 且要求 ts 在

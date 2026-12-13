@@ -11,10 +11,10 @@ if [ -f "$HNC_DIR/bin/hnc_env.sh" ]; then
 elif [ -f "${0%/*}/hnc_env.sh" ]; then
     . "${0%/*}/hnc_env.sh"
 fi
-if [ -f "$HNC_DIR/bin/hnc_proc.sh" ]; then
-    . "$HNC_DIR/bin/hnc_proc.sh"
-elif [ -f "${0%/*}/hnc_proc.sh" ]; then
+if [ -f "${0%/*}/hnc_proc.sh" ]; then
     . "${0%/*}/hnc_proc.sh"
+else
+    . "$HNC_DIR/bin/hnc_proc.sh"
 fi
 RUN=$HNC_DIR/run
 LOG=$HNC_DIR/logs/service.log
@@ -62,12 +62,12 @@ if [ "$MODE" = "safe_release" ]; then
     log "safe_release alias: cleanup resources then respawn service.sh"
 fi
 
-# v5.18: offload 兜底撤销(limit_map 恢复 + 重新通知 hotspotd 受限设备), 否则
-# 模块停掉后 tether offload 会一直被压在慢路径上。必须在杀 hotspotd 之前做
-# (撤销走 hotspotd IPC); hotspotd 没在跑时 hnc_ipc 连不上即静默跳过。
-if { [ "$MODE" = "all" ] || [ "$MODE" = "restart" ]; } && [ -f "$HNC_DIR/bin/hnc_offload_guard.sh" ]; then
-    sh "$HNC_DIR/bin/hnc_offload_guard.sh" restore >/dev/null 2>&1 && log "offload guard restored"
-fi
+# 完整停机与热重启都要先冻结写者，再通过仍存活的 hotspotd 撤销加速兜底。
+cleanup_rc=0
+cleanup_error() {
+    cleanup_rc=1
+    log "ERROR: $1"
+}
 
 if [ "$MODE" = "all" ] || [ "$MODE" = "restart" ]; then
 # ── 1. 停止所有 HNC 进程 (rules 模式跳过) ────────────────────
@@ -86,96 +86,17 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "restart" ]; then
 # 修法: 收集所有要杀的 PID, SIGTERM 后 polling kill -0 等死, 最多 3s,
 # 仍活的升级 SIGKILL. SIGKILL 内核直接回收, hotspotd 没机会跑 mdns_worker stop,
 # 但反正我们要 cleanup 全清, 子进程清理路径跑完跑半都无关紧要.
-_cleanup_is_service_sh_pid() {
-    local _sp="$1" _proot="${HNC_PROC_ROOT:-/proc}" _comm="" _a0="" _a1=""
-    case "$_sp" in ''|*[!0-9]*|0|1) return 1 ;; esac
-    [ "$_sp" = "$$" ] && return 1
-    [ -n "${PPID:-}" ] && [ "$_sp" = "$PPID" ] && return 1
-    [ -r "$_proot/$_sp/cmdline" ] || return 1
-    if [ -r "$_proot/$_sp/comm" ]; then
-        _comm=$(tr -d '\r\n' < "$_proot/$_sp/comm" 2>/dev/null)
-        case "$_comm" in
-            ""|sh|mksh|ash|dash|busybox|toybox|service.sh) ;;
-            *) return 1 ;;
-        esac
-    fi
-    _a0=$(tr '\000' '\n' < "$_proot/$_sp/cmdline" 2>/dev/null | sed -n '1p')
-    _a1=$(tr '\000' '\n' < "$_proot/$_sp/cmdline" 2>/dev/null | sed -n '2p')
-    case "$_a0" in
-        */hotspot_net_ctl/service.sh|*/hotspot_network_control/service.sh|/data/adb/hnc/service.sh|"$HNC_DIR/service.sh")
-            return 0
-            ;;
-    esac
-    case "${_a0##*/}" in
-        sh|mksh|ash|dash|busybox|toybox)
-            [ "$_a1" = "-c" ] && return 1
-            case "$_a1" in
-                */hotspot_net_ctl/service.sh|*/hotspot_network_control/service.sh|/data/adb/hnc/service.sh|"$HNC_DIR/service.sh")
-                    return 0
-                    ;;
-            esac
-            ;;
-    esac
-    return 1
-}
-
-_cleanup_is_hnc_script_pid() {
-    local _sp="$1" _rel="$2" _proot="${HNC_PROC_ROOT:-/proc}" _bn _comm="" _a0="" _a1=""
-    case "$_sp" in ''|*[!0-9]*|0|1) return 1 ;; esac
-    [ "$_sp" = "$$" ] && return 1
-    [ -n "${PPID:-}" ] && [ "$_sp" = "$PPID" ] && return 1
-    [ -n "$_rel" ] && [ -r "$_proot/$_sp/cmdline" ] || return 1
-    _bn="${_rel##*/}"
-    if [ -r "$_proot/$_sp/comm" ]; then
-        _comm=$(tr -d '\r\n' < "$_proot/$_sp/comm" 2>/dev/null)
-        case "$_comm" in
-            ""|sh|mksh|ash|dash|busybox|toybox|"$_bn") ;;
-            *) return 1 ;;
-        esac
-    fi
-    _a0=$(tr '\000' '\n' < "$_proot/$_sp/cmdline" 2>/dev/null | sed -n '1p')
-    _a1=$(tr '\000' '\n' < "$_proot/$_sp/cmdline" 2>/dev/null | sed -n '2p')
-    case "$_a0" in
-        "$HNC_DIR/$_rel"|"/data/local/hnc/$_rel"|*/hotspot_net_ctl/"$_rel"|*/hotspot_network_control/"$_rel"|/data/adb/hnc/"$_rel")
-            return 0
-            ;;
-    esac
-    case "${_a0##*/}" in
-        sh|mksh|ash|dash|busybox|toybox)
-            [ "$_a1" = "-c" ] && return 1
-            case "$_a1" in
-                "$HNC_DIR/$_rel"|"/data/local/hnc/$_rel"|*/hotspot_net_ctl/"$_rel"|*/hotspot_network_control/"$_rel"|/data/adb/hnc/"$_rel")
-                    return 0
-                    ;;
-            esac
-            ;;
-    esac
-    return 1
-}
-
-_cleanup_pidfile_verified() {
-    local _p="$1" _role="$2"
-    case "$_role" in
-        sentinel) _cleanup_is_service_sh_pid "$_p" ;;
-        watchdog) pid_matches "$_p" hnc_watchdog || _cleanup_is_hnc_script_pid "$_p" "bin/watchdog.sh" ;;
-        dpid_guard|launcher) pid_matches "$_p" hnc_launcher ;;
-        dpid) pid_matches "$_p" hnc_dpid ;;
-        hotspotd) pid_matches "$_p" hotspotd ;;
-        hotspot) _cleanup_is_hnc_script_pid "$_p" "bin/hotspot_autostart.sh" || _cleanup_is_service_sh_pid "$_p" ;;
-        httpd) pid_matches "$_p" hnc_httpd ;;
-        *) return 1 ;;
-    esac
-}
-
+_cleanup_stop_group() {
 PIDS_TO_WAIT=""
 # v5.33 / RC2: 只列现在还有人写的 pidfile, 强制纯数字正整数校验 + 排除 $$/$PPID + pid_matches 精确身份核验!
-for pidfile in sentinel watchdog dpid_guard launcher dpid hotspotd hotspot httpd; do
+for pidfile in "$@"; do
+    [ -f "$RUN/$pidfile.pid" ] || continue
     PID=$(tr -d ' \t\r\n' < "$RUN/${pidfile}.pid" 2>/dev/null)
     rm -f "$RUN/${pidfile}.pid"
     case "$PID" in ''|*[!0-9]*|0|1) continue ;; esac
     [ "$PID" = "$$" ] && continue
     [ -n "${PPID:-}" ] && [ "$PID" = "$PPID" ] && continue
-    if _cleanup_pidfile_verified "$PID" "$pidfile" && kill -0 "$PID" 2>/dev/null; then
+    if hnc_pid_for_role "$PID" "$pidfile" && kill -0 "$PID" 2>/dev/null; then
         kill "$PID" 2>/dev/null
         log "TERM $pidfile (PID=$PID)"
         PIDS_TO_WAIT="$PIDS_TO_WAIT $PID:$pidfile"
@@ -207,11 +128,33 @@ for entry in $PIDS_TO_WAIT; do
     case "$pid_only" in ''|*[!0-9]*|0|1) continue ;; esac
     [ "$pid_only" = "$$" ] && continue
     [ -n "${PPID:-}" ] && [ "$pid_only" = "$PPID" ] && continue
-    if _cleanup_pidfile_verified "$pid_only" "$name_only" && kill -0 "$pid_only" 2>/dev/null; then
+    if hnc_pid_for_role "$pid_only" "$name_only" && kill -0 "$pid_only" 2>/dev/null; then
         kill -9 "$pid_only" 2>/dev/null
         log "KILL -9 $name_only (PID=$pid_only) - did not exit cleanly within 3s"
     fi
 done
+
+}
+
+# 热点转发恢复需要 IPC，hotspotd 放在第二批。先终止启动脚本及所有重拉入口。
+_cleanup_stop_group service sentinel watchdog dpid_guard launcher dpid hotspot httpd
+_guard="${0%/*}/hnc_offload_guard.sh"
+[ -f "$_guard" ] || _guard="$HNC_DIR/bin/hnc_offload_guard.sh"
+if [ -f "$_guard" ]; then
+    if ! sh "$_guard" restore_stop >/dev/null 2>&1; then
+        sleep 1
+        sh "$_guard" restore_stop >/dev/null 2>&1 || cleanup_error "offload guard restore_stop failed"
+    fi
+else
+    cleanup_error "missing offload guard"
+fi
+# 控制暂停时 IPC 恢复失败，必须保留当前 socket 和进程以便重试。
+# 禁自启标记保持 pausing，并向管理器明确报告尚未完成。
+if [ "$cleanup_rc" != 0 ] && [ -f "$RUN/offload_guard.ipc" ] && [ -f "$HNC_DIR/data/hnc.paused" ] && [ "${HNC_UNINSTALL:-}" != 1 ]; then
+    log "pause incomplete: keep hotspotd for IPC retry"
+    exit 1
+fi
+_cleanup_stop_group hotspotd
 
 # RC2 P1-2: 移除宽泛的 pkill -f, 改用 /proc/<pid>/comm + argv[0] 精确身份匹配清理未登记孤儿进程
 # (非 /data/local/hnc 单测沙箱且未显式指定 HNC_PROC_ROOT 时绝不扫描宿主机 /proc!)
@@ -224,24 +167,8 @@ if [ "$_proot" != "/proc" ] || { [ "${HNC_DIR:-/data/local/hnc}" = "/data/local/
         case "$_p" in ''|*[!0-9]*|0|1) continue ;; esac
         [ "$_p" = "$$" ] && continue
         [ -n "${PPID:-}" ] && [ "$_p" = "$PPID" ] && continue
-        _matched=""
-        for _bname in hnc_launcher hnc_watchdog hnc_dpid hotspotd hnc_httpd; do
-            if pid_matches "$_p" "$_bname"; then
-                _matched="$_bname"
-                break
-            fi
-        done
-        if [ -z "$_matched" ]; then
-            for _sname in bin/hnc_offload_guard.sh bin/device_detect.sh bin/watchdog.sh bin/hotspot_autostart.sh; do
-                if _cleanup_is_hnc_script_pid "$_p" "$_sname"; then
-                    _matched="$_sname"
-                    break
-                fi
-            done
-        fi
-        if [ -z "$_matched" ] && _cleanup_is_service_sh_pid "$_p"; then
-            _matched="service.sh"
-        fi
+        hnc_identify_service "$_p" || continue
+        _matched=$HNC_SERVICE_NAME
         if [ -n "$_matched" ]; then
             kill "$_p" 2>/dev/null && log "TERM orphan $_matched (PID=$_p)"
             _SWEEP_PIDS="$_SWEEP_PIDS $_p:$_matched"
@@ -255,13 +182,125 @@ if [ "$_proot" != "/proc" ] || { [ "${HNC_DIR:-/data/local/hnc}" = "/data/local/
             case "$_sp" in ''|*[!0-9]*|0|1) continue ;; esac
             [ "$_sp" = "$$" ] && continue
             [ -n "${PPID:-}" ] && [ "$_sp" = "$PPID" ] && continue
-            if kill -0 "$_sp" 2>/dev/null; then
+            _still_ours() {
+                case "$_sn" in
+                    service.sh) hnc_is_service_sh_pid "$_sp" ;;
+                    bin/*.sh) hnc_is_script_pid "$_sp" "$_sn" ;;
+                    *) pid_matches "$_sp" "$_sn" ;;
+                esac
+            }
+            if kill -0 "$_sp" 2>/dev/null && _still_ours; then
                 kill -9 "$_sp" 2>/dev/null && log "KILL -9 orphan $_sn (PID=$_sp)"
+                sleep 0.1 2>/dev/null || sleep 1
+                _still_ours && cleanup_error "still running: $_sn (PID=$_sp)"
             fi
         done
     fi
 fi
 fi  # end MODE=all|restart 的进程清理分支
+
+# 阻止与仍在执行的 TC 任务交错恢复。暂停标记已阻止新任务进入。
+if [ "$MODE" = all ] && [ -f "$HNC_DIR/data/hnc.paused" ]; then
+    _n=0
+    while [ -d "$RUN/tc_action.lock" ]; do
+        _owner=$(awk '{print $1}' "$RUN/tc_action.lock/owner" 2>/dev/null)
+        case "$_owner" in ''|*[!0-9]*|0|1) ;; *) kill -0 "$_owner" 2>/dev/null || break ;; esac
+        if [ "$_n" -ge 5 ]; then
+            cleanup_error "TC operation still running, retry pause"
+            exit 1
+        fi
+        sleep 1
+        _n=$((_n+1))
+    done
+fi
+if [ "$MODE" != rules ] && [ -d "$RUN/tc_tuning" ]; then
+    HNC_DIR="$HNC_DIR" sh "${0%/*}/hnc_tc_tuning.sh" restore || cleanup_error "cannot restore TC tuning"
+fi
+
+# 共享 HTB 根只能回收 HNC 在该 ifindex 成功创建的子类。系统/第三方的
+# class 可以复用相同优先级，根上的过滤器必须按 handle 精确删除。
+_cleanup_shared_htb() {
+    local dev=$1 idx=$2 owned="" f cid classes filters plan children targets pref proto handle kind
+    for f in "$RUN/tc_class_owned_$dev.$idx."*; do
+        [ -f "$f" ] || continue
+        cid=${f##*.}
+        case "$cid" in ''|*[!0-9]*) continue ;; esac
+        owned="$owned 1:$cid"
+    done
+    local before="$RUN/tc_class_before_$dev.$idx" native
+    [ -n "$owned" ] || [ -f "$before" ] || return 0
+    classes=$(tc class show dev "$dev" 2>/dev/null) || { cleanup_error "cannot check shared HTB classes: $dev"; return; }
+    filters=$(tc filter show dev "$dev" parent 1: 2>/dev/null) || { cleanup_error "cannot check shared HTB filters: $dev"; return; }
+    if [ -f "$before" ]; then
+        # Go 直接通过 netlink 建类时没有 shell add 标记。仅接管与设备编号、
+        # 预期 mark/mask、优先级同时匹配且首次复用前不存在的类。
+        native=$(printf '%s\n' "$filters" | awk '
+            BEGIN {
+                for (i=1;i<100;i++) {
+                    cid=(i==1 ? 100 : i)
+                    expected["1:" cid]=sprintf("0x%x0000/0xff0000",128+i)
+                }
+            }
+            FILENAME!="-" {existing[$1]=1; next}
+            /^filter / && / fw / {
+                p=""; h=""; c=""
+                for (i=1;i<NF;i++) {
+                    if ($i=="pref" || $i=="prio") p=$(i+1)
+                    if ($i=="handle") h=tolower($(i+1))
+                    if ($i=="classid" || $i=="flowid") c=$(i+1)
+                }
+                if (c in existing || h=="") next
+                gsub(/0x0+/,"0x",h)
+                if (((p==1 || p==3 || p==50 || p==51) && h==expected[c]) ||
+                    ((p==4 || p==5) && c=="1:8010" && h=="0x1000000/0x3000000") ||
+                    ((p==6 || p==7) && c=="1:9990" && h=="0x3000000/0x3000000")) print c
+            }' "$before" - | tr '\n' ' ')
+        [ -z "$native" ] || owned="$owned $native"
+    fi
+    [ -n "$owned" ] || return 0
+    plan=$(printf '%s\n' "$filters" | awk -v owned=" $owned " '
+        /^filter / {
+            pref=""; proto=""; handle=""; kind=""; target=""
+            for (i=1; i<=NF; i++) {
+                if ($i=="pref" || $i=="prio") pref=$(i+1)
+                if ($i=="protocol") proto=$(i+1)
+                if ($i=="handle" || $i=="fh") handle=$(i+1)
+                if ($i=="fw" || $i=="u32") kind=$i
+                if ($i=="flowid" || $i=="classid") target=$(i+1)
+            }
+            if (target=="" || !index(owned," " target " ")) next
+            if (proto !~ /^(ip|ipv6|all)$/ || pref !~ /^[0-9]+$/ || handle !~ /^[0-9a-fA-F:x/]+$/) next
+            if ((kind=="u32" && pref>=101 && pref<=299) ||
+                (kind=="fw" && (pref==1 || pref==3 || pref==4 || pref==5 || pref==6 || pref==7 || pref==50 || pref==51)))
+                print pref,proto,handle,kind
+        }
+    ')
+    while read -r pref proto handle kind; do
+        [ -n "$kind" ] || continue
+        tc filter del dev "$dev" parent 1: protocol "$proto" pref "$pref" handle "$handle" "$kind" 2>/dev/null ||
+            cleanup_error "cannot remove owned HTB filter: $dev $handle"
+    done <<EOF
+$plan
+EOF
+    # 仅在自建的设备子树内拆应用限速和 QoS 子类，其他父类下的 1:9xxx 等保留。
+    targets=$(printf '%s\n' "$classes" | awk -v owned=" $owned " '
+        $1=="class" && $2=="htb" && index(owned," " $3 " ") {
+            for (i=4;i<NF;i++) if ($i=="parent" && $(i+1)=="1:1") print $3
+        }')
+    for cid in $targets; do
+        children=$(printf '%s\n' "$classes" | awk -v p="$cid" '
+            $1=="class" && $2=="htb" && $3 ~ /^1:[9a][0-9a-f][0-9a-f][0-9a-f]$/ {
+                for (i=4;i<NF;i++) if ($i=="parent" && $(i+1)==p) print $3
+            }')
+        if [ -n "$children" ]; then
+            tc filter del dev "$dev" parent "$cid" 2>/dev/null || true
+            for f in $children; do
+                tc class del dev "$dev" classid "$f" 2>/dev/null || cleanup_error "cannot remove HTB child: $dev $f"
+            done
+        fi
+        tc class del dev "$dev" classid "$cid" 2>/dev/null || cleanup_error "cannot remove HTB class: $dev $cid"
+    done
+}
 
 # ── 2. 清除 TC 规则(覆盖当前活跃接口 + 历史迁移/缓存接口 + mq 子树/复用树残留)──
 IFACE=$(sh "$HNC_DIR/bin/device_detect.sh" iface 2>/dev/null | tr -d '\r\n ')
@@ -269,83 +308,44 @@ _cand_ifaces="$IFACE"
 for _if_f in "$RUN/active_iface" "$RUN/hotspot_iface" "$RUN/iface.cache"; do
     [ -f "$_if_f" ] && _cand_ifaces="$_cand_ifaces $(head -n 1 "$_if_f" 2>/dev/null | tr -d '\r\n ')"
 done
-for _mk_f in "$RUN"/tc_root_owned_*; do
+for _mk_f in "$RUN"/tc_ifindex_*; do
     [ -e "$_mk_f" ] || continue
-    _cand_ifaces="$_cand_ifaces ${_mk_f#"$RUN/tc_root_owned_"}"
-done
-for _mk_f in "$RUN"/tc_mq_child_*; do
-    [ -e "$_mk_f" ] || continue
-    _cand_ifaces="$_cand_ifaces ${_mk_f#"$RUN/tc_mq_child_"}"
+    _cand_ifaces="$_cand_ifaces ${_mk_f#"$RUN/tc_ifindex_"}"
 done
 [ -n "$IFACE" ] || IFACE=$(printf '%s\n' $_cand_ifaces wlan2 | awk 'NF{print; exit}')
 _seen_if=" "
-for _ifc in $_cand_ifaces wlan2; do
+_sysnet=${HNC_SYS_NET:-/sys/class/net}
+for _ifc in $_cand_ifaces; do
     case "$_ifc" in ''|*[!a-zA-Z0-9_.-]*) continue ;; esac
     case "$_seen_if" in *" $_ifc "*) continue ;; esac
     _seen_if="$_seen_if$_ifc "
+    # 不凭缓存接口名、优先级或 HTB 句柄删除系统队列。重建后的同名接口也不继承归属。
+    _idx=$(cat "$_sysnet/$_ifc/ifindex" 2>/dev/null)
+    _prev=$(cat "$RUN/tc_ifindex_$_ifc" 2>/dev/null)
+    if [ -z "$_idx" ] || [ "$_idx" != "$_prev" ]; then
+        log "skip unverified TC interface: $_ifc"
+        continue
+    fi
+    _qdisc=$(tc qdisc show dev "$_ifc" 2>/dev/null) || { cleanup_error "cannot check TC: $_ifc"; continue; }
     log "Cleaning TC on $_ifc..."
     if [ -f "$RUN/tc_root_owned_$_ifc" ]; then
-        tc qdisc del dev "$_ifc" root 2>/dev/null
-        rm -f "$RUN/tc_root_owned_$_ifc" 2>/dev/null
+        if printf '%s\n' "$_qdisc" | grep -q '^qdisc htb 1: root'; then
+            tc qdisc del dev "$_ifc" root 2>/dev/null || cleanup_error "cannot remove HNC HTB: $_ifc"
+        fi
+        [ "$cleanup_rc" != 0 ] || rm -f "$RUN/tc_root_owned_$_ifc" 2>/dev/null
     elif [ -f "$RUN/tc_mq_child_$_ifc" ]; then
         # Xiaomi/ColorOS mq 根下挂载的子 HTB(parent :1 / 0:1): 不删系统 mq 根, 精确拆除 HNC 子树
-        tc qdisc del dev "$_ifc" parent :1 2>/dev/null || tc qdisc del dev "$_ifc" parent 0:1 2>/dev/null || true
-        rm -f "$RUN/tc_mq_child_$_ifc" 2>/dev/null
+        if printf '%s\n' "$_qdisc" | grep -Eq '^qdisc htb 1: parent 0?:1( |$)'; then
+            tc qdisc del dev "$_ifc" parent :1 2>/dev/null || tc qdisc del dev "$_ifc" parent 0:1 2>/dev/null || cleanup_error "cannot remove HNC MQ child: $_ifc"
+        fi
+        [ "$cleanup_rc" != 0 ] || rm -f "$RUN/tc_mq_child_$_ifc" 2>/dev/null
     else
-        # 复用 OEM htb 1: 根的场景: 不删根, 用单次 tc filter show + awk 精准摘除实际存在的 HNC 过滤器
-        tc filter show dev "$_ifc" parent 1: 2>/dev/null | awk '
-            /^filter / {
-                pf=""; pr=""
-                for (i=1; i<NF; i++) {
-                    if ($i == "pref" || $i == "prio") pf=$(i+1)
-                    else if ($i == "protocol") pr=$(i+1)
-                }
-                if (pf ~ /^[0-9]+$/) {
-                    p = pf + 0
-                    if ((p >= 1 && p <= 7) || p == 50 || p == 51 || (p >= 101 && p <= 299)) {
-                        k = p " " pr
-                        if (!seen[k]++) print p, pr
-                    }
-                }
-            }
-        ' | while read -r _pf _pr; do
-            [ -n "$_pf" ] || continue
-            if [ -n "$_pr" ]; then
-                tc filter del dev "$_ifc" parent 1: pref "$_pf" protocol "$_pr" 2>/dev/null \
-                    || tc filter del dev "$_ifc" parent 1: pref "$_pf" 2>/dev/null || true
-            else
-                tc filter del dev "$_ifc" parent 1: pref "$_pf" 2>/dev/null || true
-            fi
-        done
-        # 先拆设备子树孙子类(parent != 1:1), 再拆 1:1 下的 HNC 子类(保留 1:1 与 1:9999)
-        _cls_dump=$(tc class show dev "$_ifc" 2>/dev/null)
-        printf '%s\n' "$_cls_dump" | awk '
-            $1=="class" && $2=="htb" {
-                cid=$3; par=""
-                for (i=4; i<NF; i++) if ($i == "parent") { par=$(i+1); break }
-                if (cid ~ /^1:/ && cid != "1:1" && cid != "1:9999" && par != "" && par != "1:1") print cid
-            }
-        ' | while IFS= read -r _sc; do
-            [ -n "$_sc" ] || continue
-            tc qdisc del dev "$_ifc" parent "$_sc" 2>/dev/null || true
-            tc class del dev "$_ifc" classid "$_sc" 2>/dev/null || true
-        done
-        printf '%s\n' "$_cls_dump" | awk '/class htb 1:/{print $3}' | while IFS= read -r _cid; do
-            case "$_cid" in
-                1:1|1:9999) continue ;;
-                1:*) tc filter del dev "$_ifc" parent "$_cid" 2>/dev/null || true
-                     tc qdisc del dev "$_ifc" parent "$_cid" 2>/dev/null || true
-                     tc class del dev "$_ifc" classid "$_cid" 2>/dev/null || true ;;
-            esac
-        done
-        unset _cls_dump
+        _cleanup_shared_htb "$_ifc" "$_idx"
     fi
     if [ -x "$HNC_DIR/bin/hnc_clsact_ctl" ]; then
         "$HNC_DIR/bin/hnc_clsact_ctl" uninstall "$_ifc" >/dev/null 2>&1 && log "clsact BPF filter/map removed on $_ifc"
     fi
     # 精确移除 HNC 自装的入向过滤器(保留 AOSP clsact qdisc 与系统 tether BPF! pref 2/3 仅匹配 mirred.*ifb0 时才删)
-    tc filter del dev "$_ifc" ingress pref 1 2>/dev/null || true
-    tc filter del dev "$_ifc" parent ffff: pref 1 2>/dev/null || true
     for _ing_mode in ingress "parent ffff:"; do
         # shellcheck disable=SC2086
         _ing_dump=$(tc filter show dev "$_ifc" $_ing_mode 2>/dev/null)
@@ -362,12 +362,12 @@ for _ifc in $_cand_ifaces wlan2; do
                 if ((cur_pf >= 301 && cur_pf <= 400) || (cur_pf >= 5301 && cur_pf <= 7400) || (cur_pf >= 20001 && cur_pf <= 20100) || (cur_pf >= 25001 && cur_pf <= 27100)) {
                     want[cur_pf " " cur_pr] = 1
                 }
-                if ((cur_pf == 2 || cur_pf == 3) && tolower($0) ~ /mirred.*ifb0/) {
+                if ((cur_pf == 1 || cur_pf == 2 || cur_pf == 3) && tolower($0) ~ /mirred.*ifb0/) {
                     want[cur_pf " " cur_pr] = 1
                 }
                 next
             }
-            cur_pf == 2 || cur_pf == 3 {
+            cur_pf == 1 || cur_pf == 2 || cur_pf == 3 {
                 if (tolower($0) ~ /mirred.*ifb0/) {
                     want[cur_pf " " cur_pr] = 1
                 }
@@ -388,15 +388,28 @@ for _ifc in $_cand_ifaces wlan2; do
         done
     done
     unset _ing_dump _ing_mode
-    tc qdisc show dev "$_ifc" 2>/dev/null | grep -q "qdisc ingress ffff:" && tc qdisc del dev "$_ifc" ingress 2>/dev/null || true
+    # 保留共享的 ingress 和 clsact 队列，避免同时拆掉其他模块的过滤器。
+    [ "$cleanup_rc" != 0 ] || rm -f "$RUN/tc_ifindex_$_ifc" "$RUN/tc_class_before_$_ifc.$_idx" "$RUN/tc_class_owned_$_ifc.$_idx."* 2>/dev/null
 done
 # 若卸载/全停时热点网卡早已销毁, 兜底解绑 /sys/fs/bpf/hnc 避免内核 eBPF map 泄漏
-if [ "$MODE" = "all" ] || [ "${HNC_UNINSTALL:-0}" = "1" ]; then
+if [ "${HNC_TEST_MODE:-}" != 1 ] && { [ "$MODE" = "all" ] || [ "${HNC_UNINSTALL:-0}" = "1" ]; }; then
     rm -rf /sys/fs/bpf/hnc 2>/dev/null || true
 fi
-tc qdisc del dev ifb0 root 2>/dev/null
-ip link set ifb0 down 2>/dev/null
-ip link del ifb0 2>/dev/null
+# HNC 创建的接口才可删除。复用系统 IFB 时最多撤销 HNC 自建的 HTB 根。
+_ifb_idx=$(cat "$_sysnet/ifb0/ifindex" 2>/dev/null)
+if [ -n "$_ifb_idx" ]; then
+    if [ "$(cat "$RUN/tc_ifb_owned_ifb0" 2>/dev/null)" = "$_ifb_idx" ]; then
+        ip link del ifb0 2>/dev/null || cleanup_error "cannot remove HNC ifb0"
+    elif [ "$(cat "$RUN/tc_ifb_root_ifb0" 2>/dev/null)" = "$_ifb_idx" ]; then
+        _qdisc=$(tc qdisc show dev ifb0 2>/dev/null) || cleanup_error "cannot check ifb0"
+        if printf '%s\n' "$_qdisc" | grep -q '^qdisc htb 1: root'; then
+            tc qdisc del dev ifb0 root 2>/dev/null || cleanup_error "cannot remove HNC ifb0 HTB"
+        fi
+    else
+        _cleanup_shared_htb ifb0 "$_ifb_idx"
+    fi
+fi
+[ "$cleanup_rc" != 0 ] || rm -f "$RUN/tc_ifb_owned_ifb0" "$RUN/tc_ifb_root_ifb0" "$RUN"/tc_class_before_ifb0.* "$RUN"/tc_class_owned_ifb0.*
 # v5.9.3 BUG-012 步骤1:上面刚把 root/ingress/ifb0 qdisc 全删了,但 cleanup.sh
 # 历来不刷 run/tc_state.json —— 快照的写者只有 tc_state_snapshot.sh,而它的触发
 # 全挂在 tc_manager.sh 的命令分发器上,cleanup.sh 走的是自己的 tc 删除路径。
@@ -531,6 +544,24 @@ fi
     && log "dns_takeover rules removed"
 log "iptables cleanup done"
 
+if [ "$MODE" = all ] && [ -f "$HNC_DIR/data/hnc.paused" ]; then
+    # 没有挂在系统内置链上的跳转，才算完成停止；空的孤立 HNC 链不影响流量。
+    for _cmd in iptables ip6tables; do
+        command -v "$_cmd" >/dev/null 2>&1 || { cleanup_error "missing $_cmd"; continue; }
+        _w=$(hnc_ipt_wait_args "$_cmd")
+        for _table in filter mangle nat; do
+            _rules=$("$_cmd" $_w -t "$_table" -S 2>/dev/null) || {
+                # 部分机型未编译 IPv6 NAT 表。
+                [ "$_table" = nat ] && [ "$_cmd" = ip6tables ] || cleanup_error "cannot verify $_cmd $_table"
+                continue
+            }
+            if printf '%s\n' "$_rules" | grep -Eq '^-A (INPUT|OUTPUT|FORWARD|PREROUTING|POSTROUTING) .*-[jg] HNC_'; then
+                cleanup_error "remaining HNC jump in $_cmd $_table"
+            fi
+        done
+    done
+fi
+
 # ── 4. 清理临时文件（保留 data/ 目录，用户配置不删）────────
 # C078: MODE=rules 下守护进程仍在运行, 严禁删除 *.pid、run/hotspotd.sock、run/hnc_state 等进程/IPC 运行态!
 rm -f "$RUN"/netevt_* "$RUN"/arp_hash 2>/dev/null
@@ -547,7 +578,7 @@ rm -rf "$RUN/tc_action.lock" "$RUN"/tc_action.lock.stale.* \
        "$RUN/v6_sync.lock" "$RUN/stats_v6.lock" "$RUN/app_limits.lock" "$RUN/app_qos.lock" "$RUN/connblock.lock" 2>/dev/null
 # v3.9.1: stats 临时文件 + 日期标记(stats_raw / stats_daily 是用户数据,不删)
 rm -f "$RUN"/stats_map.* "$RUN"/rollup_names.* "$RUN"/rollup_agg.* "$RUN"/.s4.* "$RUN"/.s6.* "$RUN"/.sm.* \
-      "$RUN"/.stats_* "$RUN"/tc_ifindex_* "$RUN/tc_restore_pending" 2>/dev/null
+      "$RUN"/.stats_* "$RUN/tc_restore_pending" 2>/dev/null
 if [ "$MODE" = "all" ] || [ "$MODE" = "restart" ]; then
     rm -f "$RUN"/*.pid "$RUN/hotspotd.sock" "$RUN/dpid.netlink.event" \
           "$RUN/stats_last_date" "$RUN/watchdog_passive.marker" \
@@ -562,7 +593,7 @@ fi
 # 但 watchdog 在上面 kill 循环里已经死了, 没人读 marker.
 # 改为直接 fork service.sh · nohup + & 脱离 cleanup.sh 生命周期
 # (cleanup.sh exit 后 service.sh 仍活 + setsid 保留 session 独立).
-if [ "$MODE" = "restart" ]; then
+if [ "$MODE" = "restart" ] && [ ! -f "$HNC_DIR/data/hnc.paused" ]; then
     rm -f "$HNC_DIR/data/rollback.lastpid_httpd" "$HNC_DIR/data/rollback.lastpid_watchdog" 2>/dev/null || true
     SERVICE_SH=""
     # 路径 1 (首选): service.sh 启动时写的 $RUN/service.path
@@ -591,6 +622,10 @@ if [ "$MODE" = "restart" ]; then
     fi
 fi
 
+if [ "$cleanup_rc" != 0 ]; then
+    log "=== Cleanup incomplete ==="
+    exit 1
+fi
 log "=== Cleanup complete ==="
 if [ "$MODE" = "restart" ]; then
     echo "HNC: resources released and service restart scheduled"

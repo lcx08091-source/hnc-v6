@@ -72,19 +72,19 @@ function selfStudioCardHtml() {
   } else if (S.selfIfaces && Array.isArray(S.selfIfaces.ifaces)) {
     ifList = S.selfIfaces.ifaces.filter(function (x) { return x.eligible; }).map(function (x) { return x.name; });
   }
-  var ifTxt = ifList.length ? ifList.slice(0, 3).join(' + ') : 'wlan0 + rmnet_data*';
+  var ifTxt = ifList.length ? ifList.slice(0, 3).join(' + ') : '等待接口信息';
   var badge = leaseOn
     ? '<span class="badge b-ok studio-live-pill"><span class="breathe" style="width:6px;height:6px;margin-right:4px"></span>15m 集中快训 · 剩 ' + remMin + ' 分钟</span>'
     : mode === 'smart_screen'
       ? (capNow
           ? '<span class="badge b-ok studio-live-pill"><span class="breathe" style="width:6px;height:6px;margin-right:4px"></span>亮屏常驻采集中 · 熄屏自动蒸馏</span>'
-          : '<span class="badge b-acc">熄屏静默休眠 · 0 轮询耗电</span>')
-      : '<span class="badge b-gray">自训练已关闭 · 0 唤醒</span>';
+          : '<span class="badge b-acc">' + (cap.screen_known === false ? '无法确认亮屏 · 暂停采集' : '熄屏暂停采集') + '</span>')
+      : '<span class="badge b-gray">自训练已关闭</span>';
   var recipe = S.studioRecipeOpen ? (
     '<div class="studio-recipe">' +
       '<div class="studio-step"><b>1</b><span><b>零样本即刻生效</b>：无任何本机样本时，8 跳 DNS CNAME 专属链回溯与 120ms 门控时间因果突发传播（<span class="mono">CausalBurstEngine</span>）自动覆盖并发无 SNI / ECH 流。</span></div>' +
       '<div class="studio-step"><b>2</b><span><b>1~3 条极少样本原型激活</b>：告别旧版 ≥50 条高门槛，IDF-Jaccard 离散栈特征 + 8 包归一化 SPLT 余弦质心（<span class="mono">PrototypeStore</span>）冷启动 1~2 次即可建立专属应用原型。</span></div>' +
-      '<div class="studio-step"><b>3</b><span><b>亮屏常驻零耗电</b>：亮屏无感采集双路 <span class="mono">/proc/net</span> UID 真值，熄屏 25 秒自动增量蒸馏去瞬态 <span class="mono">TLSFP + QUICGeom</span> 指纹并热同步热点。</span></div>' +
+      '<div class="studio-step"><b>3</b><span><b>亮屏采集</b>：亮屏无感采集双路 <span class="mono">/proc/net</span> UID 真值，熄屏 25 秒自动增量蒸馏去瞬态 <span class="mono">TLSFP + QUICGeom</span> 指纹并热同步热点。</span></div>' +
     '</div>'
   ) : '';
   var c = S.selfCfg || {};
@@ -107,7 +107,7 @@ function selfStudioCardHtml() {
       '<div class="studio-m"><span class="l">累计真值样本</span><b class="num">' + smp + '</b><small>' + (appCnt ? appCnt + ' 个本机应用' : 'UID 精确对齐') + '</small></div>' +
       '<div class="studio-m"><span class="l">少样本应用原型</span><b class="num">' + (protoApps || fpUse) + '</b><small>专属栈 ' + fpUse + ' · K≥1 即生效</small></div>' +
       '<div class="studio-m"><span class="l">冷启动与扩展规则</span><b class="num">' + (suCnt + domCnt) + '</b><small>启动 ' + suCnt + ' · 域名 ' + domCnt + '</small></div>' +
-      '<div class="studio-m"><span class="l">双路真值网卡</span><b class="mono" style="font-size:12.5px">' + esc(ifTxt) + '</b><small>inotify 零轮询唤醒</small></div>' +
+      '<div class="studio-m"><span class="l">自训网卡</span><b class="mono" style="font-size:12.5px">' + esc(ifTxt) + '</b><small>按实际探测结果显示</small></div>' +
     '</div>' +
     (distObj && distObj.ts ? '<div class="note" style="margin-top:4px">最近蒸馏：' + esc(ago(distObj.ts)) + ' · 扫描 ' + num(distObj.samples_read) + ' 条样本 · 专属指纹 ' + num(distObj.exclusive_fps) + ' 个 · 少样本原型 ' + num(distObj.prototype_apps, protoApps) + ' 个</div>' : '') +
     '<div class="studio-actions studio-actions-2col">' +
@@ -275,7 +275,7 @@ function appsSub() {
     var emptyMsg = qStr && allRows.length
       ? '未找到匹配「' + esc(qStr) + '」的本机应用'
       : !dpiAlive2
-        ? (S.hotspot && S.hotspot.active === false ? '热点未开启 · DPI 引擎待机零耗电，可前往 <button class="linkish" data-act="go-dpi-studio">DPI 与自训</button> 开启本机采样' : 'DPI 引擎暂未运行 · 可前往 <button class="linkish" data-act="go-dpi-studio">DPI 与自训</button> 查看状态')
+        ? (S.hotspot && S.hotspot.active === false ? '热点未开启 · DPI 引擎待机，可前往 <button class="linkish" data-act="go-dpi-studio">DPI 与自训</button> 开启本机采样' : 'DPI 引擎暂未运行 · 可前往 <button class="linkish" data-act="go-dpi-studio">DPI 与自训</button> 查看状态')
         : stMode2 === 'off'
           ? '本机自训采样已关闭 · 可前往 <button class="linkish" data-act="go-dpi-studio">DPI 与自训</button> 开启'
           : !self

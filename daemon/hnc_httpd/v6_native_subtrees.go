@@ -1607,6 +1607,56 @@ func collectActiveAppLimitMACsForRestore(hncDir string) []string {
 	return out
 }
 
+// 原生 HTB 更新只会保留现有 netem，不会在新接口上创建它。必须释放
+// tc_action.lock 后再交给与手动设置相同的脚本，并检查当前规则是否仍属于本设备。
+func replayNativeDelay(hncDir string, ifaces []string, mac, ip string, mid int) error {
+	dm, ok, err := rulesStore.GetDeviceMap(hncDir, mac)
+	if err != nil || !ok || anyToRuleInt(dm["mark_id"]) != mid {
+		return errors.New("设备标记已变化，请重试")
+	}
+	if enabled, present := dm["delay_enabled"]; present && !anyToRuleBool(enabled) {
+		return nil
+	}
+	value := func(field string) string {
+		v := strings.TrimSpace(anyToRuleString(dm[field]))
+		if v == "" {
+			return "0"
+		}
+		return v
+	}
+	delay, validDelay := atoiClamp(value("delay_ms"), 0, 10000)
+	jitter, validJitter := atoiClamp(value("jitter_ms"), 0, 5000)
+	lossStr := value("loss_pct")
+	loss, err := strconv.ParseFloat(lossStr, 64)
+	if !validDelay || !validJitter || !floatRE.MatchString(lossStr) || err != nil || loss > 100 {
+		return errors.New("弱网参数无效")
+	}
+	if delay == 0 && jitter == 0 && loss == 0 {
+		return nil
+	}
+	if len(ifaces) == 0 {
+		return errors.New("热点未开启，弱网模拟待恢复")
+	}
+	if !validStrictIPv4(ip) {
+		ip = ""
+	}
+	for _, iface := range ifaces {
+		if !isValidHotspotIfaceName(iface) {
+			return errors.New("热点接口无效")
+		}
+		if conflict := delayLeafConflict(hncDir, iface, mac, mid); conflict.Error != "" {
+			return errors.New(conflict.Detail)
+		}
+		rc, out := runBin(hncDir, "tc_manager.sh", "set_delay", iface, strconv.Itoa(mid),
+			strconv.Itoa(delay), strconv.Itoa(jitter), lossStr, ip, "strict")
+		if rc != 0 {
+			return fmt.Errorf("%s: %s", iface, delayTCFailure("netem apply failed", rc, out).Detail)
+		}
+	}
+	notifyOffloadLimit(hncDir, mac, true)
+	return nil
+}
+
 // NativeFullRestoreV6 执行全量 Go 原生数据面冷启/热恢复:
 //   - 多下游接口自动发现 + HTB 根队列 + 1:fffe 2.5Gbps 局域网互传直通类;
 //   - 全量设备下行/上行 HTB 限速类 + 双栈 HNC_MARK / HNC_CTRL 原子提交;
@@ -2085,6 +2135,22 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 	locked = false
 	unlock()
 
+	var delayErr error
+	if useNativeDataplane(s.hncDir) {
+		for _, ds := range devSpecs {
+			if !ds.hasDelay {
+				continue
+			}
+			if err := replayNativeDelay(s.hncDir, rep.DownstreamIfaces, ds.mac, ds.ipv4, ds.mid); err != nil {
+				rep.DevicesRestored--
+				msg := fmt.Sprintf("弱网模拟未完整恢复 (%s): %v", ds.mac, err)
+				rep.Warnings = append(rep.Warnings, msg)
+				if delayErr == nil {
+					delayErr = errors.New(msg)
+				}
+			}
+		}
+	}
 	for _, pf := range pendingPoliceFallbacks {
 		rc, _ := runBin(s.hncDir, "tc_manager.sh", "set_uplink_police", pf.iface, strconv.Itoa(pf.mid), pf.ipv4, strconv.FormatUint(pf.upKbit, 10)+"kbit")
 		if rc != 0 {
@@ -2122,7 +2188,7 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 		_ = os.MkdirAll(filepath.Join(s.hncDir, "run"), 0o755)
 		_ = discoverWriteAtomic(filepath.Join(s.hncDir, "run", "v6_native_restore.json"), append(b, '\n'))
 	}
-	return rep, nil
+	return rep, delayErr
 }
 
 func isReservedRootHTBMinor(minor uint16) bool {

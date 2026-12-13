@@ -393,22 +393,13 @@ func (s *NetdDetailSampler) lookupCachedIfaceName(ifindex uint32) (string, bool)
 	return "", false
 }
 
-func (s *NetdDetailSampler) readIfaceNameMap() map[uint32]string {
+func (s *NetdDetailSampler) readIfaceNameMap() (map[uint32]string, error) {
 	out := make(map[uint32]string, 16)
 	if s.ifaceNameFD < 0 {
-		return out
+		return out, nil
 	}
-	s.uidKey, s.uidNext = 0, 0
-	first := true
-	for {
-		var keyPtr unsafe.Pointer
-		if !first {
-			keyPtr = unsafe.Pointer(&s.uidKey)
-		}
-		err := bpfMapGetNextKeyCall(s.ifaceNameFD, keyPtr, unsafe.Pointer(&s.uidNext))
-		if err == syscall.ENOENT || err != nil {
-			break
-		}
+	walk := newMapWalk(s.ifaceNameFD, &s.uidKey, &s.uidNext)
+	for walk.advance() {
 		s.ifaceNameBuf = [32]byte{}
 		if err := bpfMapLookupElemCall(s.ifaceNameFD, unsafe.Pointer(&s.uidNext), unsafe.Pointer(&s.ifaceNameBuf[0])); err == nil {
 			raw := s.ifaceNameBuf[:]
@@ -419,41 +410,32 @@ func (s *NetdDetailSampler) readIfaceNameMap() map[uint32]string {
 				out[s.uidNext] = name
 				s.rememberIfaceName(s.uidNext, name)
 			}
+		} else if err != syscall.ENOENT {
+			return nil, err
 		}
-		s.uidKey = s.uidNext
-		first = false
 	}
-	return out
+	return out, walk.err
 }
 
-func (s *NetdDetailSampler) readCounterSetMap() map[int]bool {
+func (s *NetdDetailSampler) readCounterSetMap() (map[int]bool, error) {
 	out := make(map[int]bool, 32)
 	if s.counterSetFD < 0 {
-		return out
+		return out, nil
 	}
-	s.uidKey, s.uidNext = 0, 0
-	first := true
-	for {
-		var keyPtr unsafe.Pointer
-		if !first {
-			keyPtr = unsafe.Pointer(&s.uidKey)
-		}
-		err := bpfMapGetNextKeyCall(s.counterSetFD, keyPtr, unsafe.Pointer(&s.uidNext))
-		if err == syscall.ENOENT || err != nil {
-			break
-		}
+	walk := newMapWalk(s.counterSetFD, &s.uidKey, &s.uidNext)
+	for walk.advance() {
 		if isRealAppOrSystemUID(s.uidNext) {
 			s.csVal = [8]byte{}
 			if err := bpfMapLookupElemCall(s.counterSetFD, unsafe.Pointer(&s.uidNext), unsafe.Pointer(&s.csVal[0])); err == nil {
 				if s.csVal[0] == 1 {
 					out[int(s.uidNext)] = true
 				}
+			} else if err != syscall.ENOENT {
+				return nil, err
 			}
 		}
-		s.uidKey = s.uidNext
-		first = false
 	}
-	return out
+	return out, walk.err
 }
 
 func resolveIfaceNameThreeTier(
@@ -500,29 +482,18 @@ func (s *NetdDetailSampler) accumulateStatsMap(
 	ifaceNames map[uint32]string,
 	missedThisPass map[uint32]bool,
 	byUID map[int]NetdUIDDetail,
-) (uint64, bool) {
+) (uint64, bool, error) {
 	if fd < 0 {
-		return 0, false
+		return 0, false, nil
 	}
 	var totalBytes uint64
 	hasUnresolved := false
-	s.statsKey, s.statsNext = netdDetailStatsKey{}, netdDetailStatsKey{}
-	first := true
-	for {
-		var keyPtr unsafe.Pointer
-		if !first {
-			keyPtr = unsafe.Pointer(&s.statsKey)
-		}
-		err := bpfMapGetNextKeyCall(fd, keyPtr, unsafe.Pointer(&s.statsNext))
-		if err == syscall.ENOENT || err != nil {
-			break
-		}
+	walk := newMapWalk(fd, &s.statsKey, &s.statsNext)
+	for walk.advance() {
 		k := s.statsNext
 		// Only count Tag==0 (root UID bucket; non-zero tags duplicate Tag==0)
 		// and CounterSet in {0 (DEFAULT/background), 1 (FOREGROUND)}.
 		if k.Tag != 0 || k.CounterSet > 1 || !isRealAppOrSystemUID(k.UID) {
-			s.statsKey = s.statsNext
-			first = false
 			continue
 		}
 
@@ -530,20 +501,17 @@ func (s *NetdDetailSampler) accumulateStatsMap(
 		if k.IfaceIndex > 0 && ifName == "" && hasIfaceNameMap {
 			// HasIfaceNameMap is true and all 3 tiers returned empty: unregistered/destroyed
 			// virtual tunnel (e.g. vanished tun0/v4-*), skip to prevent double-counting.
-			s.statsKey = s.statsNext
-			first = false
 			continue
 		}
 		if ShouldExcludeNetdIface(ifName) {
-			s.statsKey = s.statsNext
-			first = false
 			continue
 		}
 
 		s.val = netdDetailValueBuf{}
 		if err := bpfMapLookupElemCall(fd, unsafe.Pointer(&s.statsNext), unsafe.Pointer(&s.val)); err != nil {
-			s.statsKey = s.statsNext
-			first = false
+			if err != syscall.ENOENT {
+				return 0, false, err
+			}
 			continue
 		}
 		val := s.val
@@ -583,11 +551,8 @@ func (s *NetdDetailSampler) accumulateStatsMap(
 			}
 		}
 		byUID[uid] = det
-
-		s.statsKey = s.statsNext
-		first = false
 	}
-	return totalBytes, hasUnresolved
+	return totalBytes, hasUnresolved, walk.err
 }
 
 // SampleDetail performs a single sub-millisecond read across all open netd BPF maps.
@@ -599,20 +564,8 @@ func (s *NetdDetailSampler) SampleDetail() (*NetdDetailSnapshot, error) {
 	byUID := make(map[int]NetdUIDDetail, 256)
 
 	// 1. Read monotonic per-UID totals from map_netd_app_uid_stats_map (KeySize=4).
-	s.uidKey, s.uidNext = 0, 0
-	first := true
-	for {
-		var keyPtr unsafe.Pointer
-		if !first {
-			keyPtr = unsafe.Pointer(&s.uidKey)
-		}
-		err := bpfMapGetNextKeyCall(s.appUIDFD, keyPtr, unsafe.Pointer(&s.uidNext))
-		if err == syscall.ENOENT {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("bpf(BPF_MAP_GET_NEXT_KEY, app_uid_stats): %w", err)
-		}
+	walk := newMapWalk(s.appUIDFD, &s.uidKey, &s.uidNext)
+	for walk.advance() {
 		if isRealAppOrSystemUID(s.uidNext) {
 			s.val = netdDetailValueBuf{}
 			if err := bpfMapLookupElemCall(s.appUIDFD, unsafe.Pointer(&s.uidNext), unsafe.Pointer(&s.val)); err == nil {
@@ -620,18 +573,27 @@ func (s *NetdDetailSampler) SampleDetail() (*NetdDetailSnapshot, error) {
 				det := byUID[uid]
 				addByteCounts(&det.Total, s.val)
 				byUID[uid] = det
+			} else if err != syscall.ENOENT {
+				return nil, err
 			}
 		}
-		s.uidKey = s.uidNext
-		first = false
 	}
 
+	if walk.err != nil {
+		return nil, walk.err
+	}
 	// 2. Read interface index -> name map.
 	hasIfaceMap := s.ifaceNameFD >= 0
-	ifaceNames := s.readIfaceNameMap()
+	ifaceNames, err := s.readIfaceNameMap()
+	if err != nil {
+		return nil, err
+	}
 
 	// 3. Read current foreground/background counterSet map.
-	fgUIDs := s.readCounterSetMap()
+	fgUIDs, err := s.readCounterSetMap()
+	if err != nil {
+		return nil, err
+	}
 
 	// 4. Read live unarchived foreground/background per-iface counters from stats_map_A/B.
 	var abTotal uint64
@@ -639,12 +601,18 @@ func (s *NetdDetailSampler) SampleDetail() (*NetdDetailSnapshot, error) {
 	hasUnresolved := false
 	missedThisPass := make(map[uint32]bool, 4)
 	if s.statsAFD >= 0 {
-		totA, unresA := s.accumulateStatsMap(s.statsAFD, hasIfaceMap, ifaceNames, missedThisPass, byUID)
+		totA, unresA, err := s.accumulateStatsMap(s.statsAFD, hasIfaceMap, ifaceNames, missedThisPass, byUID)
+		if err != nil {
+			return nil, err
+		}
 		abTotal += totA
 		hasUnresolved = hasUnresolved || unresA
 	}
 	if s.statsBFD >= 0 {
-		totB, unresB := s.accumulateStatsMap(s.statsBFD, hasIfaceMap, ifaceNames, missedThisPass, byUID)
+		totB, unresB, err := s.accumulateStatsMap(s.statsBFD, hasIfaceMap, ifaceNames, missedThisPass, byUID)
+		if err != nil {
+			return nil, err
+		}
 		abTotal += totB
 		hasUnresolved = hasUnresolved || unresB
 	}
@@ -684,7 +652,11 @@ func ReadNetdForegroundUIDs() (map[int]bool, bool) {
 		ifaceNameFD:  -1,
 	}
 	defer tmp.Close()
-	return tmp.readCounterSetMap(), true
+	uids, err := tmp.readCounterSetMap()
+	if err != nil {
+		return nil, false
+	}
+	return uids, true
 }
 
 func lookupSysfsIfaceNameByIndex(target uint32) string {

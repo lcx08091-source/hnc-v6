@@ -202,6 +202,7 @@ type m4GoRunner struct {
 	stopMu      sync.Mutex
 	writeGen    uint64
 	resyncCh    chan struct{}
+	hadClients  bool // 上一次成功落盘的在线状态，由 m4WriteMu 保护
 }
 
 func m4NextTickMS(dirty, hasPending, resolving bool) time.Duration {
@@ -398,6 +399,7 @@ func (m *m4WriterMgr) stopGoRunnerWithModeLocked(reason string, clearOnline bool
 	m4WriteMu.Lock()
 	if m4CurrentWriteGen <= r.writeGen {
 		m4CurrentWriteGen = r.writeGen + 1
+		offloadFirstClient.Store(false)
 	}
 	m4WriteMu.Unlock()
 	m.runner = nil
@@ -941,7 +943,21 @@ func (r *m4GoRunner) writeDevicesAtomic(b []byte) error {
 	if m4DevicesFlat != "" && r != nil && r.table != nil {
 		flat = r.table.RenderFlat()
 	}
-	return writeDevicesPayloadLocked(b, flat)
+	if err := writeDevicesPayloadLocked(b, flat); err != nil {
+		return err
+	}
+	// 仅确认设备表已写入后通知，避免反复刷新流量或名称也唤醒巡检。
+	if r != nil && r.table != nil && (r.stopCtx == nil || r.stopCtx.Err() == nil) {
+		online := r.table.Count() > 0
+		if online != r.hadClients {
+			r.hadClients = online
+			offloadFirstClient.Store(online)
+			if online {
+				wakeOffloadPlan()
+			}
+		}
+	}
+	return nil
 }
 
 func writeDevicesPayloadLocked(b, flat []byte) error {

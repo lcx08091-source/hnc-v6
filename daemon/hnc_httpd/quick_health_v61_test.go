@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,10 @@ import (
 )
 
 const testAdminHexSecret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+func quickPowerFixture(now time.Time, cpu, rate float64) string {
+	return fmt.Sprintf(`{"samples":3,"sampled_at":%d,"total":{"cpu_available":true,"schedule_available":true,"cpu_sec_per_hour":%g,"wakeups_per_min":%g}}`, now.Unix(), cpu, rate)
+}
 
 func setupQuickHealthTestDir(t *testing.T) string {
 	t.Helper()
@@ -32,7 +37,7 @@ func setupQuickHealthTestDir(t *testing.T) string {
 	}
 	mustWriteQH("module.prop", "id=hotspot_net_ctl\nversion=v6.1.0-beta.2\nversionCode=6009202\n")
 	mustWriteQH("run/local_admin.secret", testAdminHexSecret+"\n")
-	mustWriteQH("run/power_stats.json", `{"total":{"cpu_sec_per_hour":3.2,"wakeups_per_min":0.5}}`)
+	mustWriteQH("run/power_stats.json", quickPowerFixture(time.Now(), 3.2, 0.5))
 	mustWriteQH("run/fake_ip_forward_default", "1\n")
 	mustWriteQH("data/rules.json", `{"version":1,"auth_required":true,"whitelist_mode":false,"clsact_bpf_mode":"auto","devices":{},"blacklist":[],"whitelist":[]}`)
 	mustWriteQH("data/devices.json", `{}`)
@@ -152,9 +157,7 @@ func TestQuickHealthDegradedAndFailureBranches(t *testing.T) {
 	_ = os.WriteFile(ipFwdFile, []byte("0\n"), 0o600)
 
 	// 高耗电 power_stats + 硬件加速抢跑 offload_guard + 32M tmpfs 空间告急
-	_ = os.WriteFile(filepath.Join(dir, "run", "power_stats.json"), []byte(`{
-		"total":{"cpu_sec_per_hour":410.5,"wakeups_per_min":95.2}
-	}`), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "run", "power_stats.json"), []byte(quickPowerFixture(now, 410.5, 95.2)), 0o600)
 	_ = os.WriteFile(filepath.Join(dir, "run", "offload_guard.json"), []byte(`{
 		"offload_state":"ACTIVE","fallback":0
 	}`), 0o600)
@@ -204,8 +207,8 @@ func TestQuickHealthDegradedAndFailureBranches(t *testing.T) {
 	_ = os.WriteFile(ipFwdFile, []byte("1\n"), 0o600)
 	_ = os.WriteFile(filepath.Join(dir, "run", "watchdog_passive.marker"), []byte("1\n"), 0o600)
 	_ = os.WriteFile(filepath.Join(dir, "run", "tc_repair_fail_count"), []byte("4\n"), 0o600)
-	_ = os.WriteFile(filepath.Join(dir, "run", "power_stats.json"), []byte(`{"total":{"cpu_sec_per_hour":12.0,"wakeups_per_min":2.0}}`), 0o600)
-	_ = os.WriteFile(filepath.Join(dir, "run", "watchdog_actions.json"), []byte(`{"actions":{"tc_sync":{"calls_1h":10,"fails_1h":2}}}`), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "run", "power_stats.json"), []byte(quickPowerFixture(now, 12, 2)), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "run", "watchdog_actions.json"), []byte(`{"generated_at":1780000100,"actions":{"tc_sync":{"calls_1h":10,"fails_1h":2}}}`), 0o600)
 	s.invalidateServerJSONCaches()
 
 	env.EnforceTmpfs = true
@@ -562,4 +565,37 @@ func TestQuickHealthZeroFakeGreenOnMissingMetrics(t *testing.T) {
 	}
 }
 
-
+func TestQuickHealthPowerSampleValidity(t *testing.T) {
+	now := time.Unix(1780000100, 0)
+	for _, tc := range []struct{ name, data, issue string }{
+		{"空数据", `{"total":{}}`, "power_stats_invalid"},
+		{"单样本", `{"samples":1,"sampled_at":1780000100,"total":{"cpu_available":true,"cpu_sec_per_hour":0}}`, "power_stats_pending"},
+		{"无窗口", `{"samples":3,"sampled_at":1780000100,"total":{"cpu_available":false,"cpu_sec_per_hour":0}}`, "power_stats_pending"},
+		{"过期", quickPowerFixture(now.Add(-powerSampleMaxAge-time.Second), 800, 250), "power_stats_stale"},
+		{"时间回退", quickPowerFixture(now.Add(time.Second), 1, 250), "power_stats_invalid"},
+		{"缺CPU字段", `{"samples":2,"sampled_at":1780000100,"total":{"cpu_available":true}}`, "power_stats_invalid"},
+		{"新鲜调度", quickPowerFixture(now, 1, 250), ""},
+		{"无调度数据", `{"samples":2,"sampled_at":1780000100,"total":{"cpu_available":true,"cpu_sec_per_hour":1}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := setupQuickHealthTestDir(t)
+			if err := os.WriteFile(filepath.Join(dir, "run", "power_stats.json"), []byte(tc.data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "run", "watchdog_actions.json"), []byte(`{"generated_at":1,"actions":{"old":{"fails_1h":5}}}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			s := newServer(dir)
+			it := s.evalZeroWakeupPowerCard(dir, false, now)
+			if it.ReasonCode != tc.issue || (it.Status == qhStatusOK) != (tc.issue == "") || strings.Contains(it.Verdict+it.Detail+it.Badge, "零唤醒") {
+				t.Fatalf("健康卡误判 %+v", it)
+			}
+			if it.Metrics["watchdog_available"] != false || it.Metrics["watchdog_calls_1h"] != nil || it.Metrics["watchdog_fails_1h"] != nil {
+				t.Fatalf("不能把过期的巡检数据展示为零 %+v", it)
+			}
+			if tc.name == "无调度数据" && (it.Metrics["wakeups_per_min"] != nil || !strings.Contains(it.Detail, "调度数据不可用")) {
+				t.Fatalf("不能把缺失的调度值展示为零 %+v", it)
+			}
+		})
+	}
+}

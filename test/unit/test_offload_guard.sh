@@ -80,7 +80,7 @@ n=$(grep -c OFFLOAD_DISABLE_GLOBAL "$HNC_TEST_DIR/ipc.log")
   && [ "$(gstatus fallback_active)" = true ] && [ "$(gstatus since)" = "$since" ] \
   && ! grep -q RESTORE "$HNC_TEST_DIR/ipc.log" && test_pass || test_fail "fb1=$fb1 sp=$sp since=$since n=$n"
 
-test_start "offload guard: hysteresis — restore only after 3 calm ticks (hotspot gone), re-notify limited devices"
+test_start "offload guard: hysteresis — restore after 3 missing-interface ticks without reapplying offline limits"
 gseed
 echo ACTIVE > "$HNC_TEST_DIR/check_state"
 grun apply >/dev/null
@@ -89,7 +89,7 @@ grun apply >/dev/null; r1=$(grep -c RESTORE "$HNC_TEST_DIR/ipc.log")
 grun apply >/dev/null; r2=$(grep -c RESTORE "$HNC_TEST_DIR/ipc.log")
 grun apply >/dev/null; r3=$(grep -c RESTORE "$HNC_TEST_DIR/ipc.log")
 [ "$r1" = 0 ] && [ "$r2" = 0 ] && [ "$r3" = 1 ] && [ "$(gstatus fallback_active)" = false ] \
-  && grep -q "OFFLOAD_NOTIFY_LIMIT aa:bb:cc:00:00:01 1" "$HNC_TEST_DIR/ipc.log" && test_pass || test_fail "r=$r1/$r2/$r3"
+  && ! grep -q "OFFLOAD_NOTIFY_LIMIT aa:bb:cc:00:00:01 1" "$HNC_TEST_DIR/ipc.log" && test_pass || test_fail "r=$r1/$r2/$r3"
 
 test_start "offload guard: calm counter resets when hotspot comes back (no flapping)"
 gseed

@@ -21,8 +21,8 @@
     已归给同一个应用 → 跳过(已覆盖); 是 auto_expand_blocklist.json 里的共享基础设施
     apex 本身、或只是一个公共后缀(com、com.cn、github.io 这类)→ 跳过。
   - 输出 46-v2fly-a.json、46-v2fly-b.json…(每个 ≤ 900 KB), 格式同现有 bucket,
-    顶层加 "source": "v2fly/domain-list-community@<commit>"。重跑前先删旧的 46-v2fly-*.json,
-    且计算冲突时不把它们算作「现有规则」(幂等)。
+    顶层加 "source": "v2fly/domain-list-community@<commit>"。计算冲突时忽略旧的
+    46-v2fly-*.json(幂等)。缺失清单或没有产出时不替换，--dry-run 可查看诊断。
 
 用法:
     python3 tools/import_v2fly.py --src <domain-list-community/data> \\
@@ -35,8 +35,10 @@ import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_RULES_DIR = os.path.join(REPO, "data", "dpi_rules.d")
@@ -369,6 +371,47 @@ def dump(doc):
     return json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
 
 
+def write_buckets(out, buckets):
+    """在输出目录内暂存全部文件。逐文件原子替换，出错时恢复已经改动的文件。"""
+    if not buckets:
+        raise ListError("未生成任何规则，保留已有文件")
+    stage = tempfile.mkdtemp(prefix=".v2fly-", dir=out)
+    keep_backup = False
+    try:
+        new = {name for name, _ in buckets}
+        old = {name for name in os.listdir(out) if name.startswith(OUT_PREFIX) and name.endswith(".json")}
+        for name, doc in buckets:
+            with open(os.path.join(stage, name), "w", encoding="utf-8") as f:
+                f.write(dump(doc))
+        # 先备齐旧版，再动正式文件。临时目录与目标在同一文件系统。
+        for name in old:
+            shutil.copy2(os.path.join(out, name), os.path.join(stage, name + ".bak"), follow_symlinks=False)
+        changed = []
+        try:
+            for name, _ in buckets:
+                os.replace(os.path.join(stage, name), os.path.join(out, name))
+                changed.append(name)
+            for name in sorted(old - new):
+                os.remove(os.path.join(out, name))
+                changed.append(name)
+        except BaseException as exc:
+            # 一个文件恢复失败也要继续还原其他文件，留下备份供手动恢复。
+            for name in reversed(changed):
+                try:
+                    if name in old:
+                        os.replace(os.path.join(stage, name + ".bak"), os.path.join(out, name))
+                    else:
+                        os.remove(os.path.join(out, name))
+                except OSError:
+                    keep_backup = True
+            if keep_backup:
+                raise ListError("未能完整还原，备份保留在 " + stage) from exc
+            raise
+    finally:
+        if not keep_backup:
+            shutil.rmtree(stage, ignore_errors=True)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--src", required=True, help="domain-list-community 的 data/ 目录")
@@ -407,15 +450,11 @@ def main(argv=None):
     if a.dry_run:
         print("[dry-run] 未写文件")
         return 0
-    for old in glob.glob(os.path.join(a.out, OUT_PREFIX + "*.json")):
-        os.remove(old)
-    for name, doc in buckets:
-        path = os.path.join(a.out, name)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(dump(doc))
-        os.replace(tmp, path)
-        print("[write] " + path)
+    if report["missing_lists"]:
+        raise ListError("源清单不完整，保留已有文件")
+    write_buckets(a.out, buckets)
+    for name, _ in buckets:
+        print("[write] " + os.path.join(a.out, name))
     return 0
 
 

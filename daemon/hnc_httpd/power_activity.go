@@ -5,7 +5,7 @@
 //	screen_on      亮屏? 优先读 /sys/class/backlight/*/brightness(读文件, 零进程);
 //	               没有背光节点或与系统判定不一致时退 `dumpsys power` 的 mWakefulness
 //	               (Awake/Dreaming=亮, Asleep/Dozing=灭), 再退 `dumpsys display` 的
-//	               mScreenState; dumpsys 最多 60 秒跑一次, 背光模式每 30 分钟用 dumpsys 复核一次。
+//	               mScreenState。常规查询间隔 60 秒，稳定背光每 30 分钟复核，骤降或冲突提前复核。
 //	hotspot_active 热点口存在且有私网 IPv4(hnc_state 的 ACTIVE: 在热点关掉后仍会保留, 不能单信它)
 //	clients_online devices.json 里 last_seen 在 90 秒内的设备数(与 WebUI 在线判定一致)
 //	webui_active   有 SSE(/api/events)连接, 或 60 秒内有鉴权通过的 API/页面请求
@@ -98,7 +98,7 @@ func (a Activity) screenOff() bool { return a.Known && a.ScreenKnown && !a.Scree
 // sig 影响间隔的字段; 变了才广播
 func (a Activity) sig() string {
 	return a.Level + "|" + strconv.FormatBool(a.WebUIActive) + "|" + strconv.FormatBool(a.screenOff()) +
-		"|" + strconv.FormatBool(a.CtPrecise)
+		"|" + strconv.FormatBool(a.ScreenKnown) + "|" + strconv.FormatBool(a.CtPrecise)
 }
 
 // ─── 包级快照 + 变化广播 ───────────────────────────────────────────
@@ -308,8 +308,8 @@ type screenProber struct {
 	verifiedAt     time.Time
 	lastCmdAt      time.Time
 	lastOn         bool
-	lastOK         bool
-	mismatch       int
+	systemSeen     bool // 曾有可用的系统判定，避免查询失败后重新信任可疑背光
+	recheckPending bool // 提前触发的探测不能吞掉短时间内的背光骤降
 	lastBrightness int64
 }
 
@@ -328,7 +328,7 @@ func newScreenProber() *screenProber {
 }
 
 func (p *screenProber) backlightLevel() (bool, int64, bool) {
-	any, maxLv, okAny := false, int64(0), false
+	zero, maxLv := false, int64(0)
 	for _, g := range screenBacklightGlobs {
 		paths, _ := p.glob(g)
 		for _, path := range paths {
@@ -337,9 +337,8 @@ func (p *screenProber) backlightLevel() (bool, int64, bool) {
 				continue
 			}
 			if lv, ok := parseBacklightLevel(string(b)); ok {
-				okAny = true
-				if lv > 0 {
-					any = true
+				if lv == 0 {
+					zero = true
 				}
 				if lv > maxLv {
 					maxLv = lv
@@ -347,7 +346,8 @@ func (p *screenProber) backlightLevel() (bool, int64, bool) {
 			}
 		}
 	}
-	return any, maxLv, okAny
+	// 多面板设备可能有一个常亮节点。零值与正值并存时，不能用最大值代表整机。
+	return maxLv > 0, maxLv, zero != (maxLv > 0)
 }
 
 func (p *screenProber) backlight() (bool, bool) {
@@ -373,70 +373,64 @@ func (p *screenProber) fromDumpsys() (on bool, ok bool, src string) {
 // probe 返回 (亮屏, 是否已知, 来源)
 func (p *screenProber) probe() (bool, bool, string) {
 	now := p.now()
-	bl, blLv, blOK := p.backlightLevel()
-	noneReady := p.mode == "none" && (blOK || now.Sub(p.lastCmdAt) >= screenDumpsysEvery)
-	if p.mode == "" || noneReady || now.Sub(p.verifiedAt) >= screenVerifyEvery {
-		on, ok, src := p.fromDumpsys()
-		p.verifiedAt, p.lastCmdAt = now, now
-		switch {
-		case ok && blOK && on == bl:
-			p.mode, p.mismatch = "backlight", 0
-		case ok:
-			if blOK {
-				p.mismatch++ // 背光与系统判定不一致(如 AOD 时背光不为 0): 信系统
-			}
-			p.mode = src
-		case blOK:
-			p.mode = "backlight"
-		default:
-			p.mode = "none"
-		}
-		p.lastOn, p.lastOK = on, ok
-		if blOK {
-			p.lastBrightness = blLv
-		}
-		if p.mode == "backlight" {
-			return bl, true, "backlight"
-		}
-		return on, ok, p.mode
+	bl, level, usable := p.backlightLevel()
+	prev := p.lastBrightness
+	p.lastBrightness = level
+	if !usable {
+		p.lastBrightness = -1
 	}
+	age := now.Sub(p.lastCmdAt)
 	switch p.mode {
 	case "backlight":
-		if blOK {
-			// 非零低值骤降疑似切入息屏 AOD(DOZE/DOZE_SUSPEND 但背光维持低值 >0): 允许低频复核 dumpsys 显示状态
-			sharpDropToLow := bl && blLv > 0 && blLv <= screenAODSuspectMax &&
-				p.lastBrightness > blLv &&
-				(p.lastBrightness > screenAODSuspectMax || blLv*2 <= p.lastBrightness) &&
-				now.Sub(p.lastCmdAt) >= activityProbeEvery
-			lowSteadyRecheck := bl && blLv > 0 && blLv <= screenAODSuspectMax &&
-				now.Sub(p.lastCmdAt) >= screenDumpsysEvery
-			p.lastBrightness = blLv
-			if sharpDropToLow || lowSteadyRecheck {
-				p.lastCmdAt = now
-				if on, ok, src := p.fromDumpsys(); ok {
-					p.lastOn, p.lastOK = on, true
-					if on != bl {
-						p.mismatch++
-						p.mode = src
-						return on, true, src
-					}
-					p.verifiedAt = now
-				}
-			}
+		// 高刻度面板进入 AOD 后仍可能超过 64，兼看相对降幅。WebUI 提前探测时，
+		// 记住这次变化，到下一个允许的时间再复核，避免错过已稳定的新亮度。
+		low := bl && level <= screenAODSuspectMax
+		if !usable || (bl && level <= prev/2) || (low && prev > screenAODSuspectMax) {
+			p.recheckPending = true
+		}
+		if !usable && age < activityProbeEvery {
+			return false, false, "none"
+		}
+		if usable && now.Sub(p.verifiedAt) < screenVerifyEvery &&
+			!(p.recheckPending && age >= activityProbeEvery) && !(low && age >= screenDumpsysEvery) {
 			return bl, true, "backlight"
 		}
-		p.mode = "" // 节点没了: 下轮重新选
-		return p.lastOn, p.lastOK, "backlight"
 	case "power", "display":
-		if now.Sub(p.lastCmdAt) >= screenDumpsysEvery {
-			p.lastCmdAt = now
-			if on, ok, src := p.fromDumpsys(); ok {
-				p.lastOn, p.lastOK, p.mode = on, true, src
-			}
+		if age < screenDumpsysEvery {
+			return p.lastOn, true, p.mode
 		}
-		return p.lastOn, p.lastOK, p.mode
+	case "none":
+		// 仅在有效背光刚恢复时提前重试，避免相互矛盾的节点反复拉起 dumpsys。
+		if age < screenDumpsysEvery && !(usable && prev < 0) {
+			return false, false, "none"
+		}
 	}
-	return false, false, "none"
+
+	on, ok, src := p.fromDumpsys()
+	p.lastCmdAt, p.recheckPending = now, false
+	if ok {
+		p.systemSeen = true
+		p.lastOn = on
+		// 已发现的 AOD 或多节点冲突不能仅因一次亮屏吻合就解除。
+		if (p.mode == "power" || p.mode == "display") && now.Sub(p.verifiedAt) < screenVerifyEvery {
+			p.mode = src
+			return on, true, src
+		}
+	}
+	p.verifiedAt = now
+	switch {
+	case usable && ((ok && on == bl) || !p.systemSeen):
+		// 从未提供可读 dumpsys 的旧 ROM 仍可仅使用一致的背光。
+		p.mode = "backlight"
+		return bl, true, p.mode
+	case ok:
+		p.mode = src
+		return on, true, src
+	default:
+		// 系统状态过期且无法刷新，不能继续上报上一次的亮屏。
+		p.mode = "none"
+		return false, false, p.mode
+	}
 }
 
 // dumpsysScan 跑 dumpsys <service>, 流式读到第一条含 key 的行就结束(杀掉进程), 不缓冲大输出。
@@ -509,13 +503,28 @@ const errNoScreenKey = powerErr("screen state key not found")
 
 // ─── 热点 / 客户端 ─────────────────────────────────────────────────
 
-// activityHotspot 热点口: 先认 HNC 记录的口(hnc_state/iface.cache/iface_detect/rules)且有私网 IPv4,
+// 手机断开共享后可能立即用同一网卡接入 Wi-Fi，ACTIVE 状态尚未来得及更新。
+// 已刷新为空、地址已变或 wlan0 缺少权威证据时，不沿用上一轮的活动状态。
+func (d ifaceDetect) matchesActivity(iface, ip string) bool {
+	if ip == "" {
+		return false
+	}
+	if !d.fresh() {
+		return iface != "wlan0"
+	}
+	if d.Method == "none" || (d.Iface != "" && d.Iface != iface) || (d.IPv4 != "" && d.IPv4 != ip) {
+		return false
+	}
+	return iface != "wlan0" || (d.Iface == iface && (d.Authoritative || d.Wlan0AP))
+}
+
+// activityHotspot 热点口: 先认 HNC 记录的口(hnc_state/iface_detect/iface.cache/rules)且已启用、有私网 IPv4,
 // 再扫系统接口里名字明确是 AP 的口(ap0/swlan0/softap0…)。wlanN 这种可能是 STA 的口不扫, 防误判。
 func (s *server) activityHotspot() (bool, string) {
 	if s.simHasOnline() {
 		return true, "sim"
 	}
-	if ifc := s.currentHotspotIface(); ifc != "" && ifaceIPv4(ifc) != "" {
+	if ifc := s.currentHotspotIface(); ifc != "" && readIfaceDetect(s.hncDir).matchesActivity(ifc, ifaceIPv4(ifc)) {
 		return true, ifc
 	}
 	ifs, err := net.Interfaces()
@@ -606,6 +615,7 @@ func (s *server) ActivityLoop(stop <-chan struct{}) {
 	var lastWriteAt time.Time
 	tick := func() {
 		now := time.Now()
+		s.checkStudioLeaseDeadline(now)
 		a := s.probeActivity(sp, now)
 		activityPublish(a)
 		cmp := a

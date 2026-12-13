@@ -492,10 +492,11 @@ function dpiL4ProbeState() {
   var mode = typeof studioCurMode === 'function' ? studioCurMode() : ((stCap && stCap.mode) || '');
   if (stCap) {
     if (mode === 'off' || stCap.mode === 'off') {
-      return { v: '已手动关闭', cls: '', s: '本机真值自训练已手动关闭（零唤醒）· 可在上方自训工作台开启' };
+      return { v: '已手动关闭', cls: '', s: '本机真值自训练已手动关闭· 可在上方自训工作台开启' };
     }
     if (stCap.capturing_now === false || (stCap.capturing_now == null && stCap.screen_on === false)) {
-      return { v: '熄屏省电暂停', cls: '', s: '熄屏静默挂起零耗电，亮屏自动恢复采样并按需增量蒸馏' };
+      if (stCap.screen_known === false) return { v: '暂停采集', cls: '', s: '未能确认亮屏，已暂停自动采样' };
+      return { v: '熄屏省电暂停', cls: '', s: '熄屏暂停采集，确认亮屏后自动恢复' };
     }
     return { v: mode === 'lease_15m' ? '15m 集中快训中' : '亮屏常驻', cls: 'ok', s: '本机双网卡 Socket inode → Android 应用 UID 零误差蒸馏至热点' };
   }
@@ -503,7 +504,7 @@ function dpiL4ProbeState() {
   var rawOn = S.self ? S.self.enabled === true : (hasExplicitCfg ? S.selfCfg.enabled : false);
   if (rawOn) return { v: '亮屏常驻', cls: 'ok', s: '本机双网卡 Socket inode → Android 应用 UID 零误差蒸馏至热点' };
   if ((S.self && (S.self.paused_screen_off === true || S.self.mode === 'smart_screen')) || (S.selfCfg && (S.selfCfg.opt_in === true || S.selfCfg.paused_screen_off === true || S.selfCfg.mode === 'smart_screen'))) {
-    return { v: '熄屏省电暂停', cls: '', s: '熄屏静默挂起零耗电，亮屏自动恢复采样并按需增量蒸馏' };
+    return { v: '熄屏省电暂停', cls: '', s: '熄屏暂停采集，确认亮屏后自动恢复' };
   }
   return { v: '已手动关闭', cls: '', s: '本机双网卡 Socket inode → Android 应用 UID 零误差蒸馏至热点' };
 }

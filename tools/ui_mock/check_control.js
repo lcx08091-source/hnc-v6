@@ -1,0 +1,119 @@
+#!/usr/bin/env node
+// node tools/ui_mock/check_control.js [webroot]  需 Playwright Chromium。
+// 只从本地读取 WebUI，无需 root、设备或真实 HTTP 服务。管理器命令永不交给 shell。
+'use strict';
+const assert = require('node:assert/strict');
+const { chromium } = require('playwright');
+const path = require('node:path');
+const fs = require('node:fs');
+const root = path.resolve(process.argv[2] || path.join(__dirname, '../../webroot'));
+const origin = 'http://localhost';
+async function main() {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
+  try {
+    const page = await browser.newPage({ viewport: {width: 390, height: 844}, reducedMotion: 'reduce' });
+    const errors = [];
+    page.setDefaultTimeout(10000);
+    page.on('pageerror', err => errors.push(err.message));
+    await page.route('**/*', route => {
+      const url = new URL(route.request().url());
+      const file = path.resolve(root, '.' + url.pathname);
+      if (url.origin === origin && file.startsWith(root + path.sep) && fs.existsSync(file)) return route.fulfill({path: file});
+      if (url.origin === origin && url.pathname === '/api/module_update') {
+        return route.fulfill({json: {channel: url.searchParams.get('channel'), version:'v6.1.1', version_code:6010001, current_code:6010001}});
+      }
+      if (url.origin === origin && url.pathname.startsWith('/api/')) return route.fulfill({json: {}});
+      return route.abort();
+    });
+    await page.addInitScript(() => {
+      window.commands = [];
+      if (location.search === '?browser') return;
+      window.ksu = { exec(cmd, callback) {
+        window.commands.push(cmd);
+        let out, code = 0;
+        if (cmd.startsWith('printf ')) out = 'HNC_A\nHNC_B';
+        else if (cmd.includes('/bin/hnc_control.sh')) {
+          const action = cmd.split(' ').pop();
+          if (action === 'pause') localStorage.state = localStorage.state === 'error' ? 'paused' : 'error';
+          if (action === 'resume') localStorage.state = 'running';
+          const state = localStorage.state || 'running';
+          if (state === 'error') code = 1;
+          out = JSON.stringify({state, ok: !code, paused: state !== 'running', error: code ? '暂停未完成' : ''});
+        } else if (cmd.includes('/bin/hnc_update_channel.sh')) {
+          const action = cmd.split(' ').pop();
+          if (action !== 'status') localStorage.managerChannel = action;
+          out = JSON.stringify({ok:true, available:true, channel:localStorage.managerChannel || 'stable'});
+        } else if (cmd.includes('/api/module_update')) {
+          const dev = cmd.includes('channel=dev');
+          out = JSON.stringify({channel: dev?'dev':'stable', version: dev?'v6.2.0-rc.1':'v6.1.1',
+            version_code: dev?6019301:6010001, current_code:6010001, preview:dev,
+            download_url:'https://github.com/lcx08091-source/hnc-v6/releases/download/v6.1.1/HNC-v6_1_1-arm64.zip'}) + '\n__HNC_HTTP__200';
+        } else if (cmd.startsWith('cat ')) out = 'a'.repeat(64);
+        else out = '{}\n__HNC_HTTP__200';
+        setTimeout(() => window[callback](code, out, ''), 1);
+      } };
+    });
+    async function openSettings() {
+      await page.waitForFunction(() => window.__hnc6 && window.__hnc6.S.booted);
+      await page.evaluate(() => {
+        window.__hnc6.S.setLv = 'all';
+        window.__hnc6.S.open['scard-maint'] = true;
+        window.__hnc6.S.open['scard-about'] = true;
+        window.__hnc6.go('settings');
+      });
+    }
+    async function checkStopped(title) {
+      await page.getByRole('heading', {name: title, exact: true}).waitFor();
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      await page.waitForTimeout(450);
+      const commands = await page.evaluate(() => window.commands);
+      assert.equal(commands.length, 2);
+      assert.match(commands[0], /^printf /);
+      assert.match(commands[1], /hnc_control\.sh' status$/);
+    }
+    await page.goto(origin + '/index.html');
+    await openSettings();
+    const pause = page.locator('[data-act=svc-pause]').first();
+    await pause.click();
+    await page.locator('#cf-ok').click();
+    await page.locator('[data-control=pause]').waitFor();
+    assert.equal(await page.evaluate(() => window.commands.filter(c => c.endsWith(' pause')).length), 1);
+    await page.reload();
+    await checkStopped('暂停未完成');
+    await page.locator('[data-control=pause]').click();
+    await checkStopped('HNC 已暂停');
+    await page.locator('[data-control=resume]').click();
+    await openSettings();
+    await pause.waitFor();
+    const updates = page.locator('[data-act=module-update]').first();
+    await updates.click();
+    await page.locator('#upd-manager').filter({hasText:'稳定版'}).waitFor();
+    assert.equal(await page.locator('#upd-stable').getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.evaluate(() => window.commands.some(c => c.includes('/api/module_update'))),false);
+    await page.click('#upd-dev');
+    await page.click('#upd-check');
+    await page.locator('#upd-result').filter({hasText:'预发布'}).waitFor();
+    assert.equal(await page.evaluate(() => localStorage.managerChannel),undefined);
+    await page.click('#upd-apply');
+    await page.locator('#upd-manager').filter({hasText:'Dev'}).waitFor();
+    assert.equal(await page.evaluate(() => localStorage.managerChannel),'dev');
+    await page.click('#upd-stable');
+    await page.click('#upd-apply');
+    await page.locator('#upd-manager').filter({hasText:'稳定版'}).waitFor();
+    assert.equal(await page.evaluate(() => localStorage.managerChannel),'stable');
+    await page.goto(origin + '/index.html?browser');
+    await openSettings();
+    assert.equal(await pause.count(), 0);
+    await updates.click();
+    await page.click('#upd-dev');
+    await page.click('#upd-check');
+    await page.locator('#upd-result').filter({hasText:'已是最新版本'}).waitFor();
+    assert.equal(await page.locator('#upd-apply').isVisible(),false);
+    assert.equal(await page.evaluate(() => localStorage.managerChannel),'stable');
+    assert.deepEqual(errors, []);
+    console.log('OK 管理器暂停、清理失败重试、暂停冷启动、恢复、普通浏览器入口、Dev 检查与管理器订阅隔离');
+  } finally {
+    await browser.close();
+  }
+}
+main().catch(err => { console.error(err); process.exitCode = 1; });

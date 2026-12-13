@@ -175,8 +175,9 @@ var (
 	logFile *os.File
 	logMu   sync.Mutex
 
-	stopCh   = make(chan struct{})
-	stopOnce sync.Once
+	watchdogCtx, cancelWatchdog = context.WithCancel(context.Background())
+	stopCh                      = watchdogCtx.Done()
+	pausePath                   = dataDir + "/hnc.paused"
 
 	// v6.0: 单调时钟锚点与 mainLoop 活性绑定(不受 NTP 墙钟跳变影响)
 	wdBootEpoch            = time.Now()
@@ -192,6 +193,19 @@ var (
 
 func init() {
 	lastMainLoopStepMonoNs.Store(wdMonoNowFn())
+}
+
+// 暂停标记由本机控制脚本先写后停。任何协程一旦看到标记即广播退出，
+// 同时取消在途巡检命令，防止清理过程中又拉起服务。恢复必须启动新进程。
+func watchdogShouldStop() bool {
+	if isWatchdogStopping() {
+		return true
+	}
+	if _, err := os.Stat(pausePath); err == nil {
+		cancelWatchdog()
+		return true
+	}
+	return false
 }
 
 func wdMonoSinceBootNs() int64 {
@@ -308,6 +322,9 @@ func heartbeatLoop() {
 // heartbeatTickOnce 仅在 mainLoop 单调时钟进度停滞 < 90s 时刷新 watchdog.heartbeat;
 // 若 mainLoop 卡死 >= 120s, 记录告警并主动退出交由外层哨兵干净重拉。
 func heartbeatTickOnce() bool {
+	if watchdogShouldStop() {
+		return false
+	}
 	stall := currentMainLoopStallAge(wdMonoNowFn())
 	if stall < mainLoopHbMaxStale {
 		writeHeartbeat()
@@ -491,8 +508,11 @@ func shellPath() string {
 // runAction forks watchdog.sh with the action subcommand. Returns the
 // subcommand's exit code, captured stdout, and any spawn-level error.
 func runAction(name string, args ...string) actionResult {
+	if watchdogShouldStop() {
+		return actionResult{exitCode: -1, err: context.Canceled}
+	}
 	start := nowFn() // v5.28 A2: 耗时统计
-	ctx, cancel := context.WithTimeout(context.Background(), actionTimeout)
+	ctx, cancel := context.WithTimeout(watchdogCtx, actionTimeout)
 	defer cancel()
 
 	cmdArgs := append([]string{wdShell, "action", name}, args...)
@@ -528,10 +548,13 @@ func runAction(name string, args ...string) actionResult {
 
 // runBoundedShellScript 以独立进程组 + 硬超时(15s)执行辅助脚本, 超时瞬间连根 SIGKILL 整个进程组。
 func runBoundedShellScript(timeout time.Duration, scriptPath string, args ...string) {
+	if watchdogShouldStop() {
+		return
+	}
 	if timeout <= 0 {
 		timeout = auxScriptTimeout
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(watchdogCtx, timeout)
 	defer cancel()
 
 	cmdArgs := append([]string{scriptPath}, args...)
@@ -823,7 +846,7 @@ func terminateFrozenDaemon(pid int) {
 }
 
 func runDNSTakeoverRemove() {
-	ctx, cancel := context.WithTimeout(context.Background(), auxScriptTimeout)
+	ctx, cancel := context.WithTimeout(watchdogCtx, auxScriptTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, shellPath(), hncDir+"/bin/dns_takeover.sh", "remove")
 	cmd.Env = os.Environ()
@@ -836,6 +859,9 @@ func runDNSTakeoverRemove() {
 // process matches, detects frozen/unresponsive hnc_httpd to prevent DNS blackholes,
 // otherwise (re)launches under cooldown.
 func ensureDaemonRunning(d daemonSpec) {
+	if watchdogShouldStop() {
+		return
+	}
 	launcher := d.binPath
 	launcherArgs := d.args
 	watchPidFile := d.pidFile
@@ -877,7 +903,7 @@ func ensureDaemonRunning(d daemonSpec) {
 			return
 		}
 		frozen, reason := checkHttpdFrozen(alivePid)
-		if !frozen {
+		if !frozen || watchdogShouldStop() {
 			return
 		}
 		logf("WARN: hnc_httpd pid=%d frozen/unresponsive (%s); removing dns_takeover before restart", alivePid, reason)
@@ -909,6 +935,9 @@ func ensureDaemonRunning(d daemonSpec) {
 		dnsTakeoverRemoveFn()
 	}
 
+	if watchdogShouldStop() {
+		return
+	}
 	logf("%s: process gone, launching %s", d.name, launcher)
 	if err := spawnDaemonFn(launcher, launcherArgs, d.logFile, watchPidFile); err != nil {
 		logf("%s: launch failed: %v", d.name, err)
@@ -916,6 +945,9 @@ func ensureDaemonRunning(d daemonSpec) {
 }
 
 func spawnDaemon(bin string, args []string, logPath, pidFile string) error {
+	if watchdogShouldStop() {
+		return context.Canceled
+	}
 	out, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
 		out = nil
@@ -1157,7 +1189,7 @@ func handleSignals() {
 	go func() {
 		sig := <-ch
 		logf("received signal %v, shutting down", sig)
-		stopOnce.Do(func() { close(stopCh) })
+		cancelWatchdog()
 		go func() {
 			<-ch
 			logf("second signal, forced exit")
@@ -1173,7 +1205,7 @@ func mainLoop() {
 	ls := newLoopState()
 	touchMainLoopStep()
 
-	for {
+	for !watchdogShouldStop() {
 		if !ls.firstRound {
 			touchMainLoopStep()
 			interval := ls.currentInterval
@@ -1186,7 +1218,7 @@ func mainLoop() {
 			beginMainLoopSleep(interval)
 			ok, _ := sleepOrWake(interval)
 			endMainLoopSleep()
-			if !ok {
+			if !ok || watchdogShouldStop() {
 				return
 			}
 		}
@@ -1194,6 +1226,9 @@ func mainLoop() {
 		touchMainLoopStep()
 
 		ls.tick(readState())
+		if watchdogShouldStop() {
+			return
+		}
 		touchMainLoopStep()
 
 		// Daemon supervision (regardless of state)
@@ -1280,6 +1315,8 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		m4Writer.hotspotDown()
 		onlineAcc.hotspotDown(nowFn())
 		writeStateFn(wdState{kind: statePending})
+		// 关热点后立即处理上一次的 offload 压制，避免等满整轮待机间隔。
+		wakeOffloadPlan()
 		return intervalProbe
 	}
 	parts := strings.Fields(probe.stdout)
@@ -1449,6 +1486,9 @@ func main() {
 		fmt.Println("hnc_watchdog", version)
 		return
 	}
+	if watchdogShouldStop() {
+		return
+	}
 
 	// P1 时区门禁: Android 上 Go 默认 time.Local 恒为 UTC, 必须通过 tzlocal.Location() 对齐系统时区。
 	time.Local = tzlocal.Location()
@@ -1461,6 +1501,9 @@ func main() {
 		os.Exit(0)
 	}
 	defer releaseLock()
+	if watchdogShouldStop() {
+		return
+	}
 
 	if _, err := os.Stat(wdShell); err != nil {
 		logf("FATAL: shell action driver missing at %s, cannot supervise", wdShell)

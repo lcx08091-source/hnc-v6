@@ -240,6 +240,11 @@ func (s *server) apiIfaceInfo(w http.ResponseWriter, r *http.Request) {
 	// 1. 接口名: v5.12 先走 currentHotspotIface(读 run/hnc_state / iface.cache, 无 fork);
 	//    拿不到才 fork device_detect.sh(最长 10s)—— 此前每次调用都 fork, 远程页轮询时放大。
 	resp.Iface = s.currentHotspotIface()
+	// 待机期间远程页轮询无需每次派生探测脚本，也不能拿旧设备表猜测当前热点。
+	if resp.Iface == "" && hotspotExplicitlyInactive(s.hncDir) {
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
 	if resp.Iface == "" {
 		if rc, out := runBin(s.hncDir, "device_detect.sh", "iface"); rc == 0 {
 			resp.Iface = strings.TrimSpace(out)

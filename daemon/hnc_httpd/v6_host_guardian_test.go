@@ -754,6 +754,22 @@ func TestLocalAppsPrivacyAuditL1ZeroCaptureRules(t *testing.T) {
 	}
 }
 
+// 仅提供基线与一次增量。断言读取 HTTP 响应和原子快照期间，禁止下一帧
+// 重复同一计数值把速率清零，避免依赖 CI 恰好在一个 tick 内完成请求。
+type guardianRatePair struct {
+	frames []*bytestats.NetdDetailSnapshot
+}
+
+func (p *guardianRatePair) SampleDetail() (*bytestats.NetdDetailSnapshot, error) {
+	if len(p.frames) == 0 {
+		return nil, io.EOF
+	}
+	snap := p.frames[0]
+	p.frames = p.frames[1:]
+	return snap, nil
+}
+func (*guardianRatePair) Close() error { return nil }
+
 func TestRC7GuardianLiveLabelsOrphanTCPFakeIPAndVPNConduitRateDedup(t *testing.T) {
 	s, h, dir := newGuardianTestEnv(t)
 	e := s.guardianEngine()
@@ -835,27 +851,19 @@ func TestRC7GuardianLiveLabelsOrphanTCPFakeIPAndVPNConduitRateDedup(t *testing.T
 
 	// 4) B026: VPN 活跃时整机总速率剔除 VPN 导管 UID (com.follow.clash=10350), 防双倍计速
 	e.vpnActiveFn = func() bool { return true }
-	e.leaseTTL = 200 * time.Millisecond
+	e.leaseTTL = 5 * time.Second
 	e.tickInterval = 20 * time.Millisecond
-	fakeBPF := &fakeGuardianBPFSampler{}
-	fakeBPF.setSnap(&bytestats.NetdDetailSnapshot{
-		ByUID: map[int]bytestats.NetdUIDDetail{
-			10311: {Total: bytestats.ByteCounts{RxBytes: 100_000, TxBytes: 50_000}},
-			10350: {Total: bytestats.ByteCounts{RxBytes: 100_000, TxBytes: 50_000}},
-		},
-	})
+	frame := func(rx, tx uint64) *bytestats.NetdDetailSnapshot {
+		counts := bytestats.NetdUIDDetail{Total: bytestats.ByteCounts{RxBytes: rx, TxBytes: tx}}
+		return &bytestats.NetdDetailSnapshot{ByUID: map[int]bytestats.NetdUIDDetail{10311: counts, 10350: counts}}
+	}
+	fakeBPF := &guardianRatePair{frames: []*bytestats.NetdDetailSnapshot{frame(100_000, 50_000), frame(140_000, 70_000)}}
 	e.bpfSamplerFactory = func() (guardianBPFSampler, error) { return fakeBPF, nil }
 	e.netstatsStreamFn = func(_ context.Context, _ bool) (io.ReadCloser, error) {
 		return nil, errors.New("netstats disabled in unit test")
 	}
 
 	_, _ = doGuardianGET(t, h, dir, "/api/local_apps/traffic")
-	fakeBPF.setSnap(&bytestats.NetdDetailSnapshot{
-		ByUID: map[int]bytestats.NetdUIDDetail{
-			10311: {Total: bytestats.ByteCounts{RxBytes: 140_000, TxBytes: 70_000}},
-			10350: {Total: bytestats.ByteCounts{RxBytes: 140_000, TxBytes: 70_000}},
-		},
-	})
 	waitEngineCond(t, time.Second, "BPF rate tick with active VPN conduit", func() bool {
 		return !e.rateWarmingUp.Load()
 	})
@@ -880,5 +888,67 @@ func TestRC7GuardianLiveLabelsOrphanTCPFakeIPAndVPNConduitRateDedup(t *testing.T
 	if appRx <= 0 || totRx != appRx || e.totalRxBpsSnap.Load() != appRx {
 		t.Fatalf("expected summary total_rx_bps (%d) and snap (%d) to exclude FlClash double count and match appRx (%d)",
 			totRx, e.totalRxBpsSnap.Load(), appRx)
+	}
+}
+
+func TestHostGuardianCapturePolicyPrecedence(t *testing.T) {
+	now := time.Now().Unix()
+	lease := func(end int64, prev string) string {
+		return fmt.Sprintf(`{"mode":"lease_15m","lease_end_unix":%d,"prev_mode":%q}`, end, prev)
+	}
+	for _, tc := range []struct {
+		name, config, marker string
+		running              bool
+		want                 string
+	}{
+		{"明确关闭覆盖旧开关", `{"mode":"off"}`, "enabled", true, "off"},
+		{"明确停止覆盖旧授权", `{"mode":"stop","enabled":true}`, "1", false, "off"},
+		{"持久配置损坏", "{", "enabled", true, "off"},
+		{"未知模式", `{"mode":"bogus"}`, "enabled", true, "off"},
+		{"熄屏暂停仍保留常驻意向", `{"mode":"smart_screen"}`, "", false, "smart_screen"},
+		{"快训进行中", lease(now+900, "off"), "", true, "lease_15m"},
+		{"快训到期回到关闭", lease(now-1, "off"), "1", true, "off"},
+		{"快训到期回到常驻", lease(now-1, "smart_screen"), "", false, "smart_screen"},
+		{"时钟回拨", lease(now+240*60, "off"), "", true, "off"},
+		{"旧版运行开关", "", "", true, "smart_screen"},
+		{"旧版持久授权", "", "enabled", false, "smart_screen"},
+		{"旧版持久关闭", "", "0", false, "off"},
+		{"旧版模式兼容", `{"mode":"always","self_capture_opt_in":true}`, "", false, "always"},
+		{"旧版意向冲突", `{"enabled":true,"opt_in":false}`, "", true, "off"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, sub := range []string{"data", "run"} {
+				if err := os.Mkdir(filepath.Join(dir, sub), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s := &server{hncDir: dir, jsonCache: newJSONFileCache()}
+			put := func(path, text string) {
+				if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.config != "" {
+				put(selfPolicyPath(dir), tc.config)
+			}
+			if tc.marker != "" {
+				put(filepath.Join(dir, "data", "self_capture.enabled"), tc.marker)
+			}
+			if tc.running {
+				put(s.selfFlagPath(), "enabled")
+			}
+			enabled, mode := s.guardianReadSelfCaptureStatus()
+			if enabled != (tc.want != "off") || mode != tc.want {
+				t.Fatalf("护航页与采集策略不符 enabled=%v mode=%s", enabled, mode)
+			}
+			summary := guardianVectorSyncSummary(s).(map[string]any)
+			if summary["self_capture_enabled"] != enabled || guardianPeekEngine(s) != nil {
+				t.Fatalf("快照不一致或意外启动护航 %+v", summary)
+			}
+			if _, err := os.Stat(s.selfFlagPath()); (err == nil) != tc.running {
+				t.Fatal("读取状态不应改写标记")
+			}
+		})
 	}
 }

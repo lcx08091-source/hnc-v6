@@ -77,7 +77,8 @@ watchdog_tc_core_supported() {
 }
 
 watchdog_mark_tc_unsupported_once() {
-    local kind=${1:-tc} once="$RUN/${kind}_unsupported_logged"
+    local kind=${1:-tc}
+    local once="$RUN/${kind}_unsupported_logged"
     if [ ! -f "$once" ]; then
         log "$kind unsupported by capabilities; skip tc init/restore health repair"
         echo 1 > "$once" 2>/dev/null || true
@@ -117,10 +118,10 @@ run_capability_probe_active() {
         return 0
     fi
 
-    echo "$iface" > "$RUN/iface.cache" 2>/dev/null || true
+    # 能力探测不写接口缓存，避免 wlan0 退回 STA 后仍被误认为热点。
     echo "$now $iface" > "$RUN/capability_probe_last" 2>/dev/null || true
     log "capability_probe: running for active iface=$iface"
-    HNC="$HNC_DIR" sh "$HNC_DIR/bin/capability_probe.sh" >> "$HNC_DIR/logs/capabilities.log" 2>&1 || \
+    HNC="$HNC_DIR" HNC_PROBE_IFACE="$iface" sh "$HNC_DIR/bin/capability_probe.sh" >> "$HNC_DIR/logs/capabilities.log" 2>&1 || \
         log "capability_probe: failed for iface=$iface"
 }
 
@@ -506,6 +507,8 @@ ensure_tc_uplink_healthy() {
 # ═══════════════════════════════════════════════════════════════════════════
 if [ "${1:-}" = "action" ]; then
     WDG_CLEAN_EXIT=1
+    # Go 检查后到脚本启动之间若已进入暂停，禁止重放规则。
+    [ -e "$HNC_DIR/data/hnc.paused" ] && exit 1
     shift
     _action="${1:-}"
     shift 2>/dev/null || true

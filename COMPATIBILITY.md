@@ -1,13 +1,20 @@
 # HNC 兼容性矩阵与实测边界说明
 
-**当前版本**: v6.1.0
-**最后更新**: 2026-12-02
+**当前版本**: v6.1.1
+**最后更新**: 2026-12-13
 
-本文的真机基准来自此前版本。rc.11 的 HTTP 缓存、后台恢复和队列统计仍需在对应机型复测。
+下列真机基准来自此前版本。HNC `v6.1.1` 的本轮改动已做代码审查和模拟测试，实际效果仍需在对应设备、ROM 和模块管理器上复测。
 
-本文件遵循「实测一分说一分，未实测绝不夸大承诺」的工程原则，将 HNC `v6.1.0` 的平台兼容性严格划分为**基准真机实测验证**、**源码级防御护栏（待对应真机回报）**与**明确不支持或受宿主内核硬限制**三层证据边界。当任何底层能力在当前设备上不可用时，后端与 WebUI 均如实返回 `supported: false` / `available: false` 与具体原因码，绝不伪造成功状态。
+## 本轮待真机验证的改动
 
-## 一、已在基准真机完整实测验证（Tier 1 实证基线）
+- **真我 Neo7 Turbo（天玑 9400e）** 的 [掉电反馈 #11](https://github.com/lcx08091-source/hnc-v6/issues/11) 缺少同机对照。联发科机型的 HNAT、PPE 或 MDDP 节点、ROM 策略、信号与热点负载都可能影响结果。已模拟节点不可读、原值不明、写入无效、恢复失败与零客户端场景。尚无该机型的耗电实测结果。
+- **KernelSU Next** 的 [桥接反馈 #12](https://github.com/lcx08091-source/hnc-v6/issues/12) 可用仅返回末行的模拟桥接复现。已覆盖单参和多参调用、回调超时与写请求不重放。仍需结合具体管理器和 Android WebView 版本验证。
+  对应的 [KernelSU Next 478394a6 接口](https://github.com/KernelSU-Next/KernelSU-Next/blob/478394a6/manager/app/src/main/java/com/rifsxd/ksunext/ui/webui/WebViewInterface.kt#L43-L95) 将单参数执行交给 `fastCmd`，回调形式则拼接各行输出。HNC 先用两行只读输出探测，避免将单行 HTTP 状态标记当作完整响应。
+- **限速与弱网** 设备级 HTB 限速可以搭配叶子 netem 队列。若该设备的应用限速或应用 QoS 已占用同一队列位置，系统会提示冲突。短时锁竞争可重试，持续占用时明确报告繁忙。缺少正态分布表时会使用内建均匀分布，抖动分布会有差异。实际效果取决于内核的 `sch_netem` 及设备驱动，尚无证据把问题归因于某个 ROM 的权限。
+- **暂停与恢复** 仅限本机管理器桥接或 root 终端。在 Android 上还需验证系统命令权限、开机保持暂停、共享队列清理及恢复后重新接入。更新前没有保存的调优原值无法追溯。
+- **手动检查更新** 支持稳定版和 Dev 通道。Dev 包含预发布版，没有更新的预发布版时跟随稳定版。检查结果取决于设备能否访问更新源，请根据设备架构选择安装包。
+
+## 一、此前版本的基准真机实测（Tier 1）
 
 ### 1.1 基准测试环境
 
@@ -53,7 +60,7 @@
 | **`batterystats` 跨版本功耗拆分与回退** | Android 14 ~ 16 多状态模型 vs Android 9 ~ 13 传统模型 | 流式解析器在 Android 14+ 提取前台、后台与息屏分项 `mAh`；在仅输出合并总 `Estimated power use` 的 Android 9 ~ 13 上严格执行诚实回退，仅展示真实总 `mAh` 及精确 Wakelock / Alarm / 射频唤醒计数，绝不按流量比例伪造后台 `mAh` | 各厂商定制 ROM 对 `dumpsys batterystats --charged` 功耗字段的裁剪或格式扩展 |
 | **电池低温伪装与异构壳温交叉校准** | 刷入 `fopbatt` 等 `-10°C` 电池温度偏置模块机型、双电芯串联机型 | `ThermoCruise` 自动归一化毫摄氏度、十分之一度与摄氏度三量纲并熔断越出 `[-20°C, 100°C]` 的离群读数；同步扫描 `shell_front`/`shell_frame`/`shell_back`/`skin*` 等机身壳温节点交叉比对，电芯被模块人为拉低时自动由壳温接管防致盲，无壳温节点机型安全回退电芯温度 | 不同品牌机型（小米 / vivo / 三星 / Pixel）机身表皮 `thermal_zone` `type` 命名覆盖度 |
 | **Android 13+ SDK Sandbox UID 协同管控** | Android 13 ~ 16（含多用户 / 应用分身 `userId * 100000`）及 Android 9 ~ 12 回退 | 对常规应用 UID（`appId` 位于 `10000..19999`）自动推导同用户伴生沙盒 UID（`uid + 10000`，即 `appId` `20000..29999`）同步施加 `HNC_SELF_UID` 四档规则，封堵广告 SDK 借独立沙盒进程逃逸禁网；Android 12 及以下无该沙盒进程，规则保持幂等无副作用 | 多开分身环境下宿主 ROM 自定义双开用户区间（如 `999` 用户）与沙盒 UID 的映射一致性 |
-| **联发科天玑硬件加速** | 天玑 8000 / 9000 系列 (`ccmniN` 上游、`ap0` 热点口) | `./bin/hnc_mtk_hwnat.sh` 与 `./bin/hnc_offload_guard.sh` 按需探测 `/proc/hnat`、`/sys/kernel/debug/hnat`、`mtk_ppe` 与 `mddp` 节点；仅在节点可写时压制并在恢复时写回原值，高通机型绝不触碰 | 不同厂商天玑内核下 `mddp` / `hnat` 开关节点的实际权限与命名差异 |
+| **联发科天玑硬件加速** | 天玑 8000 / 9000 系列 (`ccmniN` 上游、`ap0` 热点口) | `./bin/hnc_mtk_hwnat.sh` 与 `./bin/hnc_offload_guard.sh` 按需探测 `/proc/hnat`、`/sys/kernel/debug/hnat`、`mtk_ppe` 与 `mddp` 节点；仅对已识别且原值可读取的开关进行写入和回读，恢复失败时保留待恢复记录，高通机型跳过该路径 | 不同厂商天玑内核下 `mddp` / `hnat` 开关节点的实际权限与命名差异 |
 | **三星 / 谷歌 / 展锐平台** | Samsung Exynos (`DIT`, `swlan0`)、Google Pixel Tensor (`wlan1`/`ap0`/`gti*`)、紫光展锐 (`seth_lteN`/`sipa_ethN`) | `./bin/hnc_iface.sh` 与 `iface_patterns.go` 同步维护多芯片蜂窝口与 AP 接口匹配表；Exynos `DIT` 状态仅在对应节点存在时执行探测与压制 | Exynos `DIT` 旁路压制深度、Pixel 新一代 `gti*` 热点桥接计数及展锐网卡命名完整性 |
 | **小米 MIUI / 澎湃 OS 规则共存** | 小米 / 红米 MIUI 14+、HyperOS 1/2 | 防火墙与 `tc` 操作严格限定在 `HNC_*` 独立子链与归属标记内，绝不清空系统 `miui_net_*` 规则；`hnc_watchdog` 巡检发现外部守护清理挂载钩子时自动幂等补挂 | `miui_netd` 在省电模式切换或网络重连时是否周期冲刷 `mangle` 高位 `CONNMARK` |
 | **单芯片同名 `wlan0` 热点门控** | 部分老旧或入门单路 Wi-Fi 芯片机型（开热点自动断开 Wi-Fi，复用 `wlan0` 做 AP） | `./bin/hnc_iface.sh` 仅在 `dumpsys tethering` 或 `softap` 权威源明确报告且无默认路由时标记 `wlan0_ap: true`，守护层保留严格安全门控防止向正在充当本机上游 STA 的 `wlan0` 误挂限速 | 单接口 `wlan0` AP 机型在开关热点瞬间的状态切换时序与防自锁边界 |

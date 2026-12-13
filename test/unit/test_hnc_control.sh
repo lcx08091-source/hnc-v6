@@ -1,0 +1,286 @@
+#!/system/bin/sh
+# 完整走本机免重启控制和清理路径。PID、网络命令、开关和健康接口全部隔离。
+control_env() {
+    mock_setup
+    export HNC_DIR="$HNC_TEST_DIR"
+    export HNC_PROC_ROOT="$HNC_DIR/proc" HNC_SYS_NET="$HNC_DIR/net"
+    mkdir -p "$HNC_PROC_ROOT" "$HNC_SYS_NET/ifb0" "$HNC_SYS_NET/wlan2"
+    echo 42 > "$HNC_SYS_NET/ifb0/ifindex"
+    echo 43 > "$HNC_SYS_NET/wlan2/ifindex"
+    echo '{"hotspot_auto":true}' > "$HNC_DIR/data/rules.json"
+    # 停机核验必须真实区分查表失败、存在残留和空链。
+    for c in iptables ip6tables; do
+        { echo "#!$HNC_TEST_SH"; cat <<'EOF'
+echo "${0##*/}|$*" >> "$MOCK_LOG"
+case "$*" in
+    *"-S")
+        [ -f "$HNC_DIR/leak" ] && echo "-A FORWARD -j HNC_CTRL"
+        exit 0 ;;
+    *) exit 1 ;;
+esac
+EOF
+        } > "$MOCK_BIN_DIR/$c"
+    done
+    for s in device_detect dns_takeover webui_guard tc_state_snapshot; do
+        echo 'exit 0' > "$HNC_DIR/bin/$s.sh"
+    done
+    cat > "$HNC_DIR/bin/hnc_offload_guard.sh" <<'EOF'
+echo "$1" >> "$HNC_DIR/offload"
+[ "$1" = restore_stop ] && [ ! -f "$HNC_DIR/fail" ]
+EOF
+    cat > "$HNC_DIR/service.sh" <<'EOF'
+[ ! -f "$HNC_DIR/data/hnc.paused" ] && [ "$HNC_RESUME" = 1 ] || exit 1
+echo start >> "$HNC_DIR/starts"
+for entry in '9000001 httpd hnc_httpd' '9000002 watchdog hnc_watchdog'; do
+    set -- $entry
+    mkdir -p "$HNC_PROC_ROOT/$1"
+    printf '%s\000' "$3" > "$HNC_PROC_ROOT/$1/cmdline"
+    echo "$1" > "$HNC_DIR/run/$2.pid"
+done
+EOF
+    { echo "#!$HNC_TEST_SH"; echo 'echo "{\"status\":\"ok\"}"'; } > "$MOCK_BIN_DIR/curl"
+    chmod +x "$MOCK_BIN_DIR/curl"
+}
+control() { sh "$HNC_DIR/bin/hnc_control.sh" "$@"; }
+
+test_start "免重启控制：暂停幂等，不重启或重放限速，配置、共享 IFB、同名重建接口保留"
+control_env
+echo 41 > "$HNC_DIR/run/tc_ifb_owned_ifb0"
+echo 40 > "$HNC_DIR/run/tc_ifindex_wlan2"
+echo wlan2 > "$HNC_DIR/run/tc_root_owned_wlan2"
+if control pause | grep -q '"state":"paused"' && control pause | grep -q '"paused":true' &&
+    [ "$(cat "$HNC_DIR/offload")" = restore_stop ] &&
+    [ "$(cat "$HNC_DIR/data/rules.json")" = '{"hotspot_auto":true}' ] &&
+    ! grep -qE 'link del ifb0|qdisc del dev wlan2' "$MOCK_LOG" &&
+    sh "$HNC_REPO_ROOT/action.sh" | grep -q '暂停' && [ ! -e "$HNC_DIR/starts" ] &&
+    ! sh "$HNC_DIR/bin/tc_manager.sh" restore wlan2; then
+    test_pass
+else
+    test_fail "暂停未生效，或误修改系统状态"
+fi
+mock_teardown
+
+test_start "免重启控制：失败保留禁自启标记，核验双栈残留，支持重试并仅恢复一次"
+control_env
+touch "$HNC_DIR/fail"
+if control pause > "$HNC_DIR/result" || ! grep -q '"ok":false' "$HNC_DIR/result" ||
+    ! grep -q 'restore_stop failed' "$HNC_DIR/logs/service.log" ||
+    ! grep -q '^pausing' "$HNC_DIR/data/hnc.paused"; then
+    test_fail "未识别硬件恢复失败"
+else
+    rm -f "$HNC_DIR/fail"
+    touch "$HNC_DIR/leak"
+    if control pause > "$HNC_DIR/result" || ! grep -q 'remaining HNC jump in ip6tables' "$HNC_DIR/logs/service.log"; then
+        test_fail "未识别内核规则残留"
+    else
+        rm -f "$HNC_DIR/leak"
+        echo 42 > "$HNC_DIR/run/tc_ifb_owned_ifb0"
+        if control pause | grep -q '"state":"paused"' && grep -q 'link del ifb0' "$MOCK_LOG" &&
+            control resume | grep -q '"state":"running"' && control resume | grep -q '"paused":false' &&
+            control status | grep -q '"state":"running"' && [ "$(cat "$HNC_DIR/starts")" = start ]; then
+            test_pass
+        else
+            test_fail "重试、恢复或健康检查失败"
+        fi
+    fi
+fi
+mock_teardown
+
+test_start "免重启控制：并发恢复被拒绝，禁用模块保持暂停"
+control_env
+echo paused > "$HNC_DIR/data/hnc.paused"
+mkdir "$HNC_DIR/data/hnc_control.lock"
+echo "$$" > "$HNC_DIR/data/hnc_control.lock/pid"
+echo pause > "$HNC_DIR/data/hnc_control.lock.action"
+busy=$(control resume)
+state=$(control status)
+rm -rf "$HNC_DIR/data/hnc_control.lock"
+touch "$HNC_DIR/disable"
+if echo "$busy" | grep -q '"ok":false' && echo "$state" | grep -q '"state":"pausing"' &&
+    ! control resume > "$HNC_DIR/result" && [ -f "$HNC_DIR/data/hnc.paused" ] && [ ! -f "$HNC_DIR/starts" ]; then
+    test_pass
+else
+    test_fail "并发或禁用状态下启动了服务"
+fi
+mock_teardown
+
+test_start "免重启控制：未登记的单个进程也阻止误报全停，识别历史 shell 看门狗"
+control_env
+mkdir -p "$HNC_PROC_ROOT/9000001" "$HNC_PROC_ROOT/9000002"
+printf 'hnc_httpd\000' > "$HNC_PROC_ROOT/9000001/cmdline"
+echo paused > "$HNC_DIR/data/hnc.paused"
+orphan=$(control status)
+retry=$(control pause)
+rm -f "$HNC_DIR/data/hnc.paused"
+printf 'sh\000%s/bin/watchdog.sh\000' "$HNC_DIR" > "$HNC_PROC_ROOT/9000002/cmdline"
+echo 9000001 > "$HNC_DIR/run/httpd.pid"
+echo 9000002 > "$HNC_DIR/run/watchdog.pid"
+if echo "$orphan" | grep -q '"ok":false' && echo "$retry" | grep -q '"ok":false' &&
+    control status | grep -q '"state":"running"' && control resume | grep -q '"state":"running"' &&
+    [ ! -f "$HNC_DIR/starts" ]; then
+    test_pass
+else
+    test_fail "误报暂停或误拉起服务"
+fi
+mock_teardown
+
+test_start "免重启控制：IPC 恢复失败时保留服务端供重试"
+control_env
+touch "$HNC_DIR/fail" "$HNC_DIR/run/offload_guard.ipc" "$HNC_DIR/run/hotspotd.sock"
+if ! control pause > "$HNC_DIR/result" && [ -f "$HNC_DIR/run/hotspotd.sock" ] &&
+    grep -q 'keep hotspotd for IPC retry' "$HNC_DIR/logs/service.log"; then
+    test_pass
+else
+    test_fail "IPC 重试入口丢失"
+fi
+mock_teardown
+
+tuning_env() {
+    control_env
+    export HNC_TUNING_ROOT="$HNC_DIR/kernel"
+    AP="$HNC_TUNING_ROOT/sys/class/net/wlan2"
+    CT="$HNC_TUNING_ROOT/proc/sys/net/netfilter"
+    BOOT="$HNC_TUNING_ROOT/proc/sys/kernel/random"
+    mkdir -p "$AP/queues/rx-0" "$CT" "$BOOT"
+    echo 7 > "$AP/ifindex"
+    echo 9000 > "$AP/mtu"
+    echo 000000ff > "$AP/queues/rx-0/rps_cpus"
+    echo on > "$AP/gro"
+    echo 1 > "$CT/nf_fastroute"
+    echo 0 > "$CT/nf_conntrack_acct"
+    echo abcd > "$BOOT/boot_id"
+    { echo "#!$HNC_TEST_SH"; cat <<'EOF'
+ap="$HNC_TUNING_ROOT/sys/class/net/$2"
+case "$1" in
+    -k)
+        echo "generic-receive-offload: $(cat "$ap/gro")"
+        echo "generic-segmentation-offload: off"
+        echo "large-receive-offload: on [fixed]" ;;
+    -K)
+        [ "$#" = 4 ] && [ "$3" = gro ] && echo "$4" > "$ap/gro" ;;
+esac
+EOF
+    } > "$MOCK_BIN_DIR/ethtool"
+    { echo "#!$HNC_TEST_SH"; cat <<'EOF'
+if [ "$1 $2 $3 $4 $5" = "link set dev wlan2 mtu" ]; then
+    [ ! -f "$HNC_DIR/mtu_fail" ] && echo "$6" > "$HNC_TUNING_ROOT/sys/class/net/wlan2/mtu"
+fi
+EOF
+    } > "$MOCK_BIN_DIR/ip"
+    chmod +x "$MOCK_BIN_DIR/ethtool" "$MOCK_BIN_DIR/ip"
+}
+tuning() { sh "$HNC_DIR/bin/hnc_tc_tuning.sh" "$@" ; }
+
+test_start "TC 调优：首次快照、拒绝覆盖用户变更、暂停恢复原值和失败可重试"
+tuning_env
+tuning apply wlan2
+echo 0000000a > "$AP/queues/rx-0/rps_cpus"
+touch "$HNC_DIR/mtu_fail"
+if tuning apply wlan2 && [ "$(cat "$AP/gro")" = off ] && [ "$(cat "$AP/mtu")" = 1500 ] &&
+    [ "$(cat "$CT/nf_fastroute")" = 0 ] && [ "$(cat "$CT/nf_conntrack_acct")" = 1 ] &&
+    ! control pause > "$HNC_DIR/result" && grep -q 'cannot restore TC tuning' "$HNC_DIR/logs/service.log" &&
+    rm -f "$HNC_DIR/mtu_fail" && control pause | grep -q '"state":"paused"' &&
+    [ "$(cat "$AP/mtu")" = 9000 ] && [ "$(cat "$AP/gro")" = on ] &&
+    [ "$(cat "$AP/queues/rx-0/rps_cpus")" = 0000000a ] &&
+    [ "$(cat "$CT/nf_fastroute")" = 1 ] && [ "$(cat "$CT/nf_conntrack_acct")" = 0 ]; then
+    test_pass
+else
+    test_fail "MTU、GRO、RPS 或全局节点恢复有误"
+fi
+mock_teardown
+
+test_start "TC 调优：同名接口重建或内核重启时禁止恢复旧值"
+tuning_env
+tuning apply wlan2
+echo 8 > "$AP/ifindex"
+echo dcba > "$BOOT/boot_id"
+if tuning restore && [ "$(cat "$CT/nf_fastroute")" = 0 ] &&
+    echo abcd > "$BOOT/boot_id" && tuning restore && [ "$(cat "$CT/nf_fastroute")" = 1 ] &&
+    [ "$(cat "$AP/gro")" = off ] && [ "$(cat "$AP/mtu")" = 1500 ]; then
+    test_pass
+else
+    test_fail "旧快照跨网卡或跨重启写入"
+fi
+mock_teardown
+unset HNC_TUNING_ROOT
+
+test_start "免重启控制：恢复探活失败自动回退暂停，清除锁后允许再次恢复"
+control_env
+echo paused > "$HNC_DIR/data/hnc.paused"
+cp "$MOCK_BIN_DIR/curl" "$HNC_DIR/curl.ok"
+{ echo "#!$HNC_TEST_SH"; cat <<'EOF'
+# 模拟服务启动后退出，曾成功绑定端口但没有健康响应。
+rm -f "$HNC_PROC_ROOT/9000001/cmdline" "$HNC_PROC_ROOT/9000002/cmdline"
+echo '{"status":"failed"}'
+EOF
+} > "$MOCK_BIN_DIR/curl"
+if ! control resume > "$HNC_DIR/result" && grep -q '"ok":false' "$HNC_DIR/result" &&
+    [ "$(cat "$HNC_DIR/data/hnc.paused")" = paused ] && [ ! -e "$HNC_DIR/data/hnc_control.lock" ] &&
+    cp "$HNC_DIR/curl.ok" "$MOCK_BIN_DIR/curl" && control resume | grep -q '"state":"running"' &&
+    [ ! -f "$HNC_DIR/data/hnc.paused" ] && [ ! -e "$HNC_DIR/data/hnc_control.lock" ]; then
+    test_pass
+else
+    test_fail "恢复失败未回退或有残留锁"
+fi
+mock_teardown
+
+test_start "TC 调优：无法读取启动 ID 时不改内核节点，仍可建立限速规则"
+control_env
+export HNC_TUNING_ROOT="$HNC_DIR/kernel"
+mkdir -p "$HNC_TUNING_ROOT/proc/sys/net/netfilter"
+echo 0 > "$HNC_TUNING_ROOT/proc/sys/net/netfilter/nf_conntrack_acct"
+echo 'exit 1' > "$MOCK_BIN_DIR/modprobe"
+echo 'exit 1' > "$MOCK_BIN_DIR/insmod"
+chmod +x "$MOCK_BIN_DIR/modprobe" "$MOCK_BIN_DIR/insmod"
+mock_set_stdout tc "qdisc clsact ffff: parent ffff:fff1"
+mock_set_stdout ip "5: wlan2: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc clsact"
+if sh "$HNC_DIR/bin/tc_manager.sh" init wlan2 >/dev/null 2>&1 &&
+    grep -q 'qdisc add dev wlan2 root handle 1: htb' "$MOCK_LOG" &&
+    grep -q 'skipped unverifiable TC tuning' "$HNC_DIR/logs/tc.log" &&
+    [ "$(cat "$HNC_TUNING_ROOT/proc/sys/net/netfilter/nf_conntrack_acct")" = 0 ]; then
+    test_pass
+else
+    test_fail "调优异常中断了正常的 HTB 建树"
+fi
+mock_teardown
+unset HNC_TUNING_ROOT
+
+test_start "免重启控制：共享 HTB 保留 OEM 根、同优先级外部规则和其他父类下的子类"
+control_env
+echo 43 > "$HNC_DIR/run/tc_ifindex_wlan2"
+echo 1:7 > "$HNC_DIR/run/tc_class_before_wlan2.43"
+touch "$HNC_DIR/run/tc_class_owned_wlan2.43.5" "$HNC_DIR/run/tc_class_owned_wlan2.41.7"
+{ echo "#!$HNC_TEST_SH"; cat <<'EOF'
+echo "tc|$*" >> "$MOCK_LOG"
+case "$*" in
+    'qdisc show dev wlan2') echo 'qdisc htb 1: root' ;;
+    'class show dev wlan2')
+        echo 'class htb 1:1 root'
+        echo 'class htb 1:5 parent 1:1'
+        echo 'class htb 1:6 parent 1:1'
+        echo 'class htb 1:7 parent 1:1'
+        echo 'class htb 1:9 parent 1:1'
+        echo 'class htb 1:9005 parent 1:5'
+        echo 'class htb 1:9007 parent 1:7' ;;
+    'filter show dev wlan2 parent 1:')
+        echo 'filter parent 1: protocol all pref 1 fw handle 0x850000/0xff0000 classid 1:5'
+        echo 'filter parent 1: protocol all pref 1 fw handle 0x860000/0xff0000 classid 1:6'
+        echo 'filter parent 1: protocol all pref 1 fw handle 0x870000/0xff0000 classid 1:7'
+        echo 'filter parent 1: protocol all pref 1 fw handle 0x890000/0x0f0000 classid 1:9'
+        echo 'filter parent 1: protocol ip pref 105 u32 fh 800::800 order 2048 key ht 800 bkt 0 flowid 1:5 not_in_hw' ;;
+esac
+EOF
+} > "$MOCK_BIN_DIR/tc"
+if control pause | grep -q '"state":"paused"' &&
+    grep -q 'pref 1 handle 0x850000/0xff0000 fw' "$MOCK_LOG" &&
+    grep -q 'pref 105 handle 800::800 u32' "$MOCK_LOG" &&
+    grep -q 'class del dev wlan2 classid 1:9005' "$MOCK_LOG" &&
+    grep -q 'class del dev wlan2 classid 1:5' "$MOCK_LOG" &&
+    grep -q 'class del dev wlan2 classid 1:6' "$MOCK_LOG" &&
+    grep -q 'pref 1 handle 0x860000/0xff0000 fw' "$MOCK_LOG" &&
+    ! grep -Eq 'qdisc del dev wlan2 root|0x870000|0x890000|classid 1:9$|classid 1:7|classid 1:9007|parent 1: pref 1$' "$MOCK_LOG"; then
+    test_pass
+else
+    test_fail "共享队列误删或漏删"
+fi
+mock_teardown

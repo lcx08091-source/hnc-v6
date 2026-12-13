@@ -6,8 +6,7 @@
 # 高通平台没有这套东西(它的 offload 走 IPA, 由 hnc_offload_guard 的 limit_map 路径
 # 处理), 本脚本在高通上绝不动作。
 #
-# 只在 hnc_offload_guard.sh 的 on 模式(用户显式开启「强制慢路径」)下被调用;
-# auto/off 模式从不调用。没探测到任何 HWNAT 痕迹 → 什么都不做。
+# 自动模式有生效策略、或者用户明确要求始终兜底时调用。只写能先读到原值的已知开关。
 #
 # 探测路径(存在即算检测到; 以 $HNC_HWNAT_ROOT 为前缀, 测试用):
 #   /sys/kernel/debug/hnat           mtk_hnat(OpenWrt/MTK SDK, debugfs; 有 hook_toggle)
@@ -15,11 +14,11 @@
 #   /sys/module/*hnat*               hnat 内核模块(mtkhnat / hw_nat / mtk_hnat …)
 #   /sys/kernel/debug/mtk_ppe        主线 mtk_eth_soc PPE(debugfs)
 #   /sys/module/mtk_ppe*             同上(模块)
-#   /proc/mddp /sys/kernel/mddp      MTK MDDP(调制解调器直通 tether offload; 仅上报)
+#   /proc/mddp /sys/kernel/mddp      MTK MDDP(调制解调器直通 tether offload)
 # 关闭动作(只对存在且可写的开关):
 #   <hnat>/hook_toggle   写 0(恢复时写回原值, 原值记在 run/mtk_hwnat.state)
 #   /sys/module/*hnat*/parameters/hook_toggle|hnat_enable|ppe_enable  同上
-# MDDP / 主线 PPE 没有安全的运行期开关, 只上报 "detected_no_knob"。
+# MDDP 只处理已知 enable 节点，无可写开关时上报 "detected_no_knob"。
 #
 # 状态文件 run/mtk_hwnat.json:
 #   {"experimental":true,"ts","soc","detected":bool,"paths":[..],"knobs":[..],
@@ -124,14 +123,19 @@ write_json() {  # $1 soc $2 paths $3 knobs $4 action $5 reason_code $6 detail
     echo "$4"
 }
 
-# 读开关当前值: 取首个 token 里的数字(debugfs 可能输出 "hook_toggle=1" 之类)
+# 仅接受明确的 0/1 及内核 bool 参数，不能把读失败猜成“原来开启”。
 knob_val() {
-    [ -e "$R$1" ] && [ -r "$R$1" ] || return 1
-    head -c 64 "$R$1" 2>/dev/null | tr -c '0-9\n' ' ' | awk '{ print $1; exit }'
+    local val
+    val=$(head -c 64 "$R$1" 2>/dev/null) || return 1
+    case "$val" in
+        0|N|n|*=0) echo 0 ;;
+        1|Y|y|*=1) echo 1 ;;
+        *) return 1 ;;
+    esac
 }
 
 do_disable() {
-    local s paths knobs exist_knobs k v changed=0 failed=0 missing_err=0 perm_err=0 _stmp
+    local s paths knobs exist_knobs k v failed=0 missing_err=0 _stmp
     s=$(soc)
     paths=$(detect_paths | tr '\n' ' ')
     exist_knobs=$(detect_existing_knobs | tr '\n' ' ')
@@ -166,36 +170,41 @@ do_disable() {
             log "knob missing before write: $k"
             continue
         fi
-        v=$(knob_val "$k") || v=""
-        [ "$v" = 0 ] && continue
-        # 首次关闭才记原值(重复调用不能把 0 记成原值)
-        if ! grep -q "^$k=" "$STATE" 2>/dev/null; then
-            _stmp="$STATE.tmp.$$"
-            { [ -f "$STATE" ] && cat "$STATE" 2>/dev/null; printf '%s=%s\n' "$k" "${v:-1}"; } > "$_stmp" 2>/dev/null \
-                && [ -s "$_stmp" ] && mv -f "$_stmp" "$STATE" 2>/dev/null \
-                || { rm -f "$_stmp" 2>/dev/null; printf '%s=%s\n' "$k" "${v:-1}" >> "$STATE" 2>/dev/null || true; }
+        if ! v=$(knob_val "$k"); then
+            failed=1
+            log "无法确认原值，跳过 $k"
+            continue
         fi
-        if ( printf '0\n' > "$R$k" ) 2>/dev/null; then
-            changed=1; log "disabled $k (was ${v:-?})"
+        [ "$v" = 0 ] && continue
+        # 首次关闭才记原值。原值持久化失败时禁止继续写节点。
+        if ! grep -Fq "$k=" "$STATE" 2>/dev/null; then
+            _stmp="$STATE.tmp.$$"
+            if ! { { [ ! -e "$STATE" ] || cat "$STATE"; } && printf '%s=%s\n' "$k" "$v"; } > "$_stmp" 2>/dev/null ||
+               ! mv -f "$_stmp" "$STATE" 2>/dev/null; then
+                rm -f "$_stmp"
+                failed=1
+                continue
+            fi
+        fi
+        if ( printf '0\n' > "$R$k" ) 2>/dev/null && [ "$(knob_val "$k")" = 0 ]; then
+            log "disabled $k (was $v)"
         else
-            perm_err=1
-            failed=1; log "failed to write 0 to $k (EACCES/EPERM/EROFS)"
+            failed=1; log "关闭或读回失败 $k"
         fi
     done
-    if [ "$failed" = 1 ] && [ "$changed" = 0 ]; then
-        if [ "$perm_err" = 0 ] && [ "$missing_err" = 1 ]; then
-            write_json "$s" "$paths" "$knobs" failed node_missing "开关节点在写入前消失(ENOENT)"
+    if [ "$failed" = 1 ]; then
+        if [ "$missing_err" = 1 ]; then
+            write_json "$s" "$paths" "$knobs" failed node_missing "开关节点在写入前消失"
         else
-            write_json "$s" "$paths" "$knobs" failed permission_denied "写开关失败(SELinux/只读/权限不足)"
+            write_json "$s" "$paths" "$knobs" failed permission_denied "部分开关读写、备份或校验失败"
         fi
-    else
-        write_json "$s" "$paths" "$knobs" disabled ok "已关闭 HWNAT hook(实验性; 撤销兜底时恢复原值)"
+        return 1
     fi
-    return 0
+    write_json "$s" "$paths" "$knobs" disabled ok "已确认 HWNAT 开关关闭，撤销兜底时恢复原值"
 }
 
 do_restore() {
-    local s paths knobs line k v n=0 missing_err=0 perm_err=0 _rtmp
+    local s paths knobs line k v current n=0 missing_err=0 perm_err=0 _rtmp
     if [ ! -f "$STATE" ]; then
         if [ -f "$OUT" ]; then
             _rtmp="$OUT.tmp.$$"
@@ -209,34 +218,48 @@ do_restore() {
         echo none
         return 0
     fi
-    while IFS= read -r line; do
+    # 仅移除确认已恢复的记录。中断或写盘失败时原始清单仍可在下次使用。
+    _rtmp="$STATE.pending.$$"
+    : > "$_rtmp" || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
         k=${line%%=*}; v=${line#*=}
-        [ -n "$k" ] || continue
-        case "$v" in ''|*[!0-9]*) v=1 ;; esac
+        case "$k" in
+            /sys/kernel/debug/hnat/hook_toggle|/proc/hnat/hook_toggle|/sys/kernel/mddp/enable|/proc/mddp/enable|/proc/sys/net/nf_conntrack_hnat_offload|/sys/module/*hnat*/parameters/hook_toggle|/sys/module/*hnat*/parameters/hnat_enable|/sys/module/*hnat*/parameters/ppe_enable) ;;
+            *) log "备份节点不合法，保留原记录"; rm -f "$_rtmp"; return 1 ;;
+        esac
+        case "$k=$v" in
+            *..*|*[!a-zA-Z0-9_/=.:-]*) rm -f "$_rtmp"; return 1 ;;
+        esac
+        case "$v" in 0|1) ;; *) rm -f "$_rtmp"; return 1 ;; esac
         if [ ! -e "$R$k" ]; then
             missing_err=1
-            log "skip restore missing knob $k"
-            continue
-        fi
-        if ( printf '%s\n' "$v" > "$R$k" ) 2>/dev/null; then
+        elif ! current=$(knob_val "$k"); then
+            # 节点可能在驱动重载后改变语义，无法识别当前值时不盲写。
+            perm_err=1
+        elif [ "$current" = "$v" ] ||
+             { [ "$current" = 0 ] && ( printf '%s\n' "$v" > "$R$k" ) 2>/dev/null && [ "$(knob_val "$k")" = "$v" ]; }; then
             n=$((n + 1)); log "restored $k=$v"
+            continue
         else
             perm_err=1
-            log "failed to restore $k=$v (permission denied)"
         fi
-    done < "$STATE"
-    rm -f "$STATE" 2>/dev/null || true
+        log "保留待恢复开关 $k"
+        printf '%s\n' "$line" >> "$_rtmp" || return 1
+    done < "$STATE" || return 1
     s=$(soc)
     paths=$(detect_paths | tr '\n' ' ')
     knobs=$(detect_knobs | tr '\n' ' ')
-    if [ "$n" -eq 0 ] && [ "$perm_err" = 1 ]; then
-        write_json "$s" "$paths" "$knobs" restored permission_denied "尝试恢复但无写权限"
-    elif [ "$n" -eq 0 ] && [ "$missing_err" = 1 ]; then
-        write_json "$s" "$paths" "$knobs" restored node_missing "原开关节点已不存在, 已清理状态"
-    else
-        write_json "$s" "$paths" "$knobs" restored ok "已恢复 $n 个开关"
+    if [ -s "$_rtmp" ]; then
+        mv -f "$_rtmp" "$STATE" || return 1
+        if [ "$perm_err" = 1 ]; then
+            write_json "$s" "$paths" "$knobs" failed permission_denied "部分开关恢复失败，已保留原值待重试"
+        else
+            write_json "$s" "$paths" "$knobs" failed node_missing "部分开关暂时缺失，已保留原值待重试"
+        fi
+        return 1
     fi
-    return 0
+    rm -f "$STATE" "$_rtmp" || return 1
+    write_json "$s" "$paths" "$knobs" restored ok "已恢复 $n 个开关"
 }
 
 case "${1:-status}" in
@@ -263,8 +286,8 @@ case "${1:-status}" in
         fi
         write_json "$s" "$paths" "$knobs" none "$_rc_det" "仅探测" >/dev/null
         cat "$OUT" 2>/dev/null ;;
-    disable) do_disable ;;
-    restore) do_restore ;;
+    disable) do_disable || exit 1 ;;
+    restore) do_restore || exit 1 ;;
     status)
         if [ -r "$OUT" ] && [ -s "$OUT" ]; then
             cat "$OUT" 2>/dev/null

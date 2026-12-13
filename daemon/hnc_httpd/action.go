@@ -861,7 +861,7 @@ func actionRuleSet(hncDir string, p map[string]string) actionResp {
 	rc, out := runBin(hncDir, "apply_device_rule.sh", "limit", mac, dnMbps, upMbps)
 	detail := strings.TrimSpace(out)
 	if rc != 0 {
-		return actionResp{OK: false, Error: "apply failed", Detail: detail, Status: actionStatusFailed}
+		return limitScriptFailure(rc, detail, nil)
 	}
 	rulesStore.Invalidate(hncDir)
 	// HNC-08: 脚本回退成功后读回核验最终值 —— 配置回写成功不能证明内核已恢复。
@@ -884,6 +884,16 @@ func actionRuleSet(hncDir string, p map[string]string) actionResp {
 	return actionResp{OK: true, Detail: "limit applied",
 		Status: actionStatusApplied,
 		Steps:  map[string]string{"down": stepStateOf(wantDown), "up": stepStateOf(wantUp)}}
+}
+
+// apply_device_rule.sh 可能将 tc 的退出码包装进错误文本后以 1 退出。
+func limitScriptFailure(rc int, out string, steps map[string]string) actionResp {
+	result := actionResp{Error: "apply failed", Detail: strings.TrimSpace(out), Status: actionStatusFailed, Steps: steps}
+	if rc == 12 || strings.Contains(out, "TC_ACTION_BUSY=1") || (strings.Contains(out, "tc ") && strings.Contains(out, "rc=12)")) {
+		result.Error = "tc_busy"
+		result.Detail = "流量控制队列正在更新，限速操作未完成。请稍后重试。"
+	}
+	return result
 }
 
 // stepStateOf 把「本次是否请求了该方向」映射成结构化步骤状态。
@@ -944,7 +954,7 @@ func actionRuleClear(hncDir string, p map[string]string) actionResp {
 		rc, out := runBin(hncDir, "apply_device_rule.sh", "clear", mac)
 		rulesStore.Invalidate(hncDir)
 		if rc != 0 {
-			return actionResp{Error: "apply failed", Detail: strings.TrimSpace(out), Status: actionStatusFailed, Steps: res.Steps}
+			return limitScriptFailure(rc, out, res.Steps)
 		}
 	}
 	return checkClearedLimit(hncDir, mac, before, res)

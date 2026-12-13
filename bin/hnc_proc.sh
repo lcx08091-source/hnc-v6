@@ -148,3 +148,120 @@ prune_duplicate_hotspotd() {
         kill -9 "$p" 2>/dev/null || true
     done
 }
+
+# 暂停清理与控制器共用同一套进程身份校验，防止只停掉一个就误报全停。
+hnc_is_service_sh_pid() {
+    local _sp="$1" _proot="${HNC_PROC_ROOT:-/proc}" _comm="" _a0="" _a1=""
+    case "$_sp" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    [ "$_sp" = "$$" ] && return 1
+    [ -n "${PPID:-}" ] && [ "$_sp" = "$PPID" ] && return 1
+    [ -r "$_proot/$_sp/cmdline" ] || return 1
+    if [ -r "$_proot/$_sp/comm" ]; then
+        _comm=$(tr -d '\r\n' < "$_proot/$_sp/comm" 2>/dev/null)
+        case "$_comm" in
+            ""|sh|mksh|ash|dash|busybox|toybox|service.sh) ;;
+            *) return 1 ;;
+        esac
+    fi
+    _a0=$(tr '\000' '\n' < "$_proot/$_sp/cmdline" 2>/dev/null | sed -n '1p')
+    _a1=$(tr '\000' '\n' < "$_proot/$_sp/cmdline" 2>/dev/null | sed -n '2p')
+    case "$_a0" in
+        */hotspot_net_ctl/service.sh|*/hotspot_network_control/service.sh|/data/adb/hnc/service.sh|"$HNC_DIR/service.sh")
+            return 0
+            ;;
+    esac
+    case "${_a0##*/}" in
+        sh|mksh|ash|dash|busybox|toybox)
+            [ "$_a1" = "-c" ] && return 1
+            case "$_a1" in
+                */hotspot_net_ctl/service.sh|*/hotspot_network_control/service.sh|/data/adb/hnc/service.sh|"$HNC_DIR/service.sh")
+                    return 0
+                    ;;
+            esac
+            ;;
+    esac
+    return 1
+}
+
+hnc_is_script_pid() {
+    local _sp="$1" _rel="$2" _proot="${HNC_PROC_ROOT:-/proc}" _bn _comm="" _a0="" _a1=""
+    case "$_sp" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    [ "$_sp" = "$$" ] && return 1
+    [ -n "${PPID:-}" ] && [ "$_sp" = "$PPID" ] && return 1
+    [ -n "$_rel" ] && [ -r "$_proot/$_sp/cmdline" ] || return 1
+    _bn="${_rel##*/}"
+    if [ -r "$_proot/$_sp/comm" ]; then
+        _comm=$(tr -d '\r\n' < "$_proot/$_sp/comm" 2>/dev/null)
+        case "$_comm" in
+            ""|sh|mksh|ash|dash|busybox|toybox|"$_bn") ;;
+            *) return 1 ;;
+        esac
+    fi
+    _a0=$(tr '\000' '\n' < "$_proot/$_sp/cmdline" 2>/dev/null | sed -n '1p')
+    _a1=$(tr '\000' '\n' < "$_proot/$_sp/cmdline" 2>/dev/null | sed -n '2p')
+    case "$_a0" in
+        "$HNC_DIR/$_rel"|"/data/local/hnc/$_rel"|*/hotspot_net_ctl/"$_rel"|*/hotspot_network_control/"$_rel"|/data/adb/hnc/"$_rel")
+            return 0
+            ;;
+    esac
+    case "${_a0##*/}" in
+        sh|mksh|ash|dash|busybox|toybox)
+            [ "$_a1" = "-c" ] && return 1
+            case "$_a1" in
+                "$HNC_DIR/$_rel"|"/data/local/hnc/$_rel"|*/hotspot_net_ctl/"$_rel"|*/hotspot_network_control/"$_rel"|/data/adb/hnc/"$_rel")
+                    return 0
+                    ;;
+            esac
+            ;;
+    esac
+    return 1
+}
+
+hnc_pid_for_role() {
+    local _p="$1" _role="$2"
+    case "$_role" in
+        service|sentinel) hnc_is_service_sh_pid "$_p" ;;
+        watchdog) pid_matches "$_p" hnc_watchdog || hnc_is_script_pid "$_p" "bin/watchdog.sh" ;;
+        dpid_guard|launcher) pid_matches "$_p" hnc_launcher ;;
+        dpid) pid_matches "$_p" hnc_dpid ;;
+        hotspotd) pid_matches "$_p" hotspotd ;;
+        hotspot) hnc_is_script_pid "$_p" "bin/hotspot_autostart.sh" || hnc_is_service_sh_pid "$_p" ;;
+        httpd) pid_matches "$_p" hnc_httpd ;;
+        *) return 1 ;;
+    esac
+}
+
+# 成功时将进程名写入 HNC_SERVICE_NAME。先读 comm 排除绝大多数无关进程。
+hnc_identify_service() {
+    local _p=$1 _d="$HNC_PROC_ROOT/$1" _matched _comm _sname _bname
+    HNC_SERVICE_NAME=
+    case "$_p" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    [ -r "$_d/cmdline" ] || return 1
+    if [ -r "$_d/comm" ]; then
+        IFS= read -r _comm < "$_d/comm" 2>/dev/null || _comm=
+        case "$_comm" in
+            ""|hnc_launcher|hnc_watchdog|hnc_dpid|hotspotd|hnc_httpd|sh|mksh|ash|dash|busybox|toybox|*.sh) ;;
+            *) return 1 ;;
+        esac
+    fi
+    _matched=""
+    for _bname in hnc_launcher hnc_watchdog hnc_dpid hotspotd hnc_httpd; do
+        if pid_matches "$_p" "$_bname"; then
+            _matched="$_bname"
+            break
+        fi
+    done
+    if [ -z "$_matched" ]; then
+        for _sname in bin/hnc_offload_guard.sh bin/device_detect.sh bin/watchdog.sh bin/hotspot_autostart.sh; do
+            if hnc_is_script_pid "$_p" "$_sname"; then
+                _matched="$_sname"
+                break
+            fi
+        done
+    fi
+    if [ -z "$_matched" ] && hnc_is_service_sh_pid "$_p"; then
+        _matched="service.sh"
+    fi
+    HNC_SERVICE_NAME=$_matched
+    [ -n "$_matched" ]
+}

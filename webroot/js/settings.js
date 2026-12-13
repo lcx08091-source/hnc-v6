@@ -1,8 +1,8 @@
 /* HNC WebUI · settings.js —— 设置页: VPN 检测 / 随机 MAC 合并、加密 DNS、统计健康、全部设置条目、模拟环境、外观与动效、自检报告、更新日志 */
 'use strict';
 
-var HNC_UI_VER = 'v6.1.0';
-var HNC_UI_VC = '6010000';
+var HNC_UI_VER = 'v6.1.1';
+var HNC_UI_VC = '6010001';
 var HNC_UI_CODE = HNC_UI_VC;
 var LG_VARIANT_FALLBACK_LABELS = { pure: '纯透无框', prism: '棱镜色散', dew: '凝脂水滴' };
 var LG_VARIANT_FALLBACK_DESCS = {
@@ -603,6 +603,7 @@ function renderSettings(anim1) {
     sItem(['gray', 'tool'], 'tc 修复失败 / 上行失败', '自修复熔断 · 上行 IFB/police 失败', val(nz(sla.tc_repair_fail_count) + ' / ' + nz(sla.uplink_fail_count), sla.tc_repair_fail_count == null && sla.uplink_fail_count == null ? '' : num(sla.tc_repair_fail_count) + num(sla.uplink_fail_count) ? 'warn' : 'ok')) +
     sItem(['gray', 'flask'], '能力降级标记', 'qos_fallback / uplink_unsupported', val([sla.qos_fallback_active ? 'QoS 兼容链路' : '', sla.uplink_unsupported ? '上行不支持' : ''].filter(Boolean).join(' · ') || '无', sla.qos_fallback_active || sla.uplink_unsupported ? 'warn' : 'ok')))]);
   groups.push(['维护', setVaultRowsHtml() +
+    (localControlAvailable() ? sBtn(['orange', 'bolt'], '暂停 HNC', '保留配置并停止网络管控，可从本机模块管理器恢复', 'svc-pause', '暂停', 'warn') : '') +
     sBtn(['blue', 'refresh'], '重启 HNC 服务', '重新启动所有后台管控与识别服务（已设好的规则不会丢失，耗时约几秒）', 'svc-restart', '重启', 'danger') +
     sFold('ttl', ['orange', 'refresh'], '离线规则自动清理', num(c.stale_rule_ttl_days, 30) ? '设备离线超过 ' + num(c.stale_rule_ttl_days, 30) + ' 天后，自动删掉它的限速/延迟规则' : '已关闭 · 离线设备的规则永久保留',
       '<div style="display:flex;gap:8px"><span class="box" style="flex:1"><input id="ttl-days" type="number" min="0" max="3650" value="' + num(c.stale_rule_ttl_days, 30) + '"><span class="u">天</span></span><button class="btn pri press" data-act="ttl-save">保存</button></div><div class="note">填 0 = 永不自动清理。黑名单不受影响。</div>',
@@ -688,6 +689,7 @@ function renderSettings(anim1) {
   var bVc = cleanVer(l.backend_version_code, HNC_UI_VC);
   var bChan = /-alpha/i.test(bVer) ? 'ALPHA 内测通道' : /-beta/i.test(bVer) ? 'BETA 公测通道' : /-rc/i.test(bVer) ? 'RC 准正式通道' : 'STABLE 稳定通道';
   groups.push(['关于', sItem(['blue', 'info'], '版本', 'HNC 后端 · ' + bChan + ' · versionCode ' + esc(bVc), val(esc(bVer))) +
+    sBtn(['blue', 'refresh'], '模块更新', '稳定版 / Dev 开发版', 'module-update', '检查') +
     sBtn(['green', 'doc'], '更新日志', '查看完整变更记录', 'changelog', '查看') +
     (KSU || (S.whoami && S.whoami.authenticated === false) ? '' : '<button class="row" data-act="logout">' + gi('red', 'lock') + '<span class="tx"><div class="t">退出登录' + (wLabel ? '（' + esc(wLabel) + '）' : '') + '</div><div class="s">清除这台设备的远程访问凭据</div></span><span class="hint-a danger">退出</span></button>')]);
   // 按级别分类 + 全部收拢为可折叠卡片(默认仅展开「热点」或全折叠，一屏清爽浏览)
@@ -779,7 +781,7 @@ function renderSettings(anim1) {
     (function () {
       var qh = S.quickHealth && !S.quickHealth._err ? S.quickHealth : null;
       var qhSt = qh && typeof qhNormStatus === 'function' ? qhNormStatus(qh.overall || qh.status || qh.overall_status || qh.level) : '';
-      var qhSub = qh && (qh.headline || qh.one_liner || qh.summary_text) ? String(qh.headline || qh.one_liner || qh.summary_text) : '热点转发 · 零唤醒省电 · 限速防绕过 · 内存空间四维秒检';
+      var qhSub = qh && (qh.headline || qh.one_liner || qh.summary_text) ? String(qh.headline || qh.one_liner || qh.summary_text) : '热点转发 · 后台负载 · 限速防绕过 · 内存空间';
       var qhBdg = qhSt === 'fail' ? '<span class="badge b-red">需修复</span>' : qhSt === 'warn' ? '<span class="badge b-warn">可优化</span>' : qh ? '<span class="badge b-ok">健康</span>' : '<span class="badge b-ok">秒检</span>';
       return '<div class="sgrp scard glass" data-ic-color="green"><button type="button" class="sgrp-h scard-h press" data-act="quick-health">' +
         gi('green', 'shield') + '<span class="tx"><b>一句话省电与健康体检</b><small>' + esc(qhSub) + '</small></span>' +
@@ -802,7 +804,7 @@ function renderSettings(anim1) {
       '<span class="badge b-acc">' + ({ realtime: '实时', balanced: '均衡', powersave: '省电' }[S.refreshMode]) + '</span>',
       (gMap['刷新与功耗'] || '') + (gMap['维护'] || '')),
     scard('scard-about', ['gray', 'info'], '模拟环境与关于本模块',
-      '调试模拟设备 · 后端版本 ' + esc(bVer) + ' · 完整更新日志',
+      '调试模拟设备 · 后端版本 ' + esc(bVer) + ' · 模块更新与日志',
       '<span class="badge b-gray">' + esc(bVer) + '</span>',
       (gMap['模拟环境（调试）'] || '') + (gMap['关于'] || ''))
   ];
@@ -836,20 +838,35 @@ function renderSettings(anim1) {
 S.dns = null; S.fpl = null; S.power = null; S.whoami = null;
 function loadWhoami() { return KSU ? Promise.resolve() : api.getSafe('/api/whoami', null, null).then(function (r) { S.whoami = r; }); }
 function loadPower(ref) { return api.getSafe('/api/power', ref ? { refresh: '1' } : null, null).then(function (r) { S.power = r; paintPower(); }); }
+function powerSchedule(x) {
+  if (x.schedule_available !== true || !Number.isFinite(x.wakeups_per_min)) return '调度数据不可用';
+  return '线程调度约 ' + Math.round(x.wakeups_per_min) + ' 次/分';
+}
+function powerSummary(p) {
+  if (!p) return '查看进程 CPU、线程调度和内存';
+  if (p.reason_code === 'power_stats_stale') return '样本已过期，请刷新';
+  if (p.available !== true || !p.total || p.total.cpu_available !== true || !Number.isFinite(p.total.cpu_pct_5m)) return '等待有效样本';
+  return '合计 CPU ' + p.total.cpu_pct_5m.toFixed(2) + '% · ' + powerSchedule(p.total);
+}
 function powerFold() {
-  var p = S.power, tot = p && p.total ? p.total : null;
-  var sub = tot ? ('合计 CPU ' + num(tot.cpu_pct_5m).toFixed(2) + '% · 唤醒 ' + Math.round(num(tot.wakeups_per_min)) + ' 次/分') : '5 大守护进程 CPU% / 唤醒频率 / 内存自测';
-  return sFold('pwr', ['orange', 'cpu'], '守护进程功耗自测', '<span id="pwr-sum">' + esc(sub) + '</span>', '<div id="pwr-body"><div class="note">展开后加载 /api/power 实时采样</div></div>');
+  return sFold('pwr', ['orange', 'cpu'], '守护进程功耗自测', '<span id="pwr-sum">' + esc(powerSummary(S.power)) + '</span>', '<div id="pwr-body"><div class="note">展开后加载进程采样</div></div>');
 }
 function paintPower() {
-  var el = $('#pwr-body'), p = S.power; if (!el || !p) return;
-  var sm = $('#pwr-sum'); if (sm && p.total) sm.textContent = '合计 CPU ' + num(p.total.cpu_pct_5m).toFixed(2) + '% · 唤醒 ' + Math.round(num(p.total.wakeups_per_min)) + ' 次/分';
+  var el = $('#pwr-body'), p = S.power; if (!el) return;
+  var sm = $('#pwr-sum'); if (sm) sm.textContent = p ? powerSummary(p) : '采样读取失败';
+  var refresh = '<button class="btn sec wide press" style="margin-top:8px" data-act="pwr-refresh">立即刷新采样</button>';
+  if (!p) { el.innerHTML = '<div class="note">暂时无法读取进程采样，请重试</div>' + refresh; return; }
   var ps = Array.isArray(p.processes) ? p.processes : [];
   var rows = ps.map(function (x) {
-    return '<div class="row" style="padding:6px 0;min-height:0"><span class="tx"><div class="t">' + esc(x.label || x.name) + '</div><div class="s mono">pid ' + (x.pid || '—') + ' · RSS ' + Math.round(num(x.rss_kb) / 1024) + ' MB · 唤醒 ' + Math.round(num(x.wakeups_per_min)) + '/min</div></span>' + val(num(x.cpu_pct_5m).toFixed(2) + '%', num(x.cpu_pct_5m) > 3 ? 'warn' : 'ok') + '</div>';
+    var ready = (p.available === true || p.reason_code === 'power_stats_pending') && x.alive && x.window_5m_s >= 60 && Number.isFinite(x.cpu_pct_5m);
+    var detail = x.alive ? 'RSS ' + (x.rss_kb > 0 ? Math.round(x.rss_kb / 1024) + ' MB' : '—') : '未采集到进程';
+    if (ready) detail += ' · ' + x.window_5m_s + ' 秒 · ' + powerSchedule(x);
+    return '<div class="row" style="padding:6px 0;min-height:0"><span class="tx"><div class="t">' + esc(x.label || x.name) + '</div><div class="s mono">' + esc(detail) + '</div></span>' + val(ready ? x.cpu_pct_5m.toFixed(2) + '%' : '—', ready ? (x.cpu_pct_5m > 3 ? 'warn' : 'ok') : '') + '</div>';
   }).join('');
   var tips = Array.isArray(p.tips) && p.tips.length ? '<div class="note">' + p.tips.map(esc).join('<br>') + '</div>' : '';
-  el.innerHTML = (rows || '<div class="note">暂无采样样本（每 5 分钟自动采样一次）</div>') + tips + '<button class="btn sec wide press" style="margin-top:8px" data-act="pwr-refresh">立即刷新采样</button>';
+  var note = '单核 CPU 占用和线程调度只能反映进程负载，无法推断整机唤醒或掉电量。';
+  if (p.sampled_at) note += ' 最近采样 ' + ago(p.sampled_at) + '。';
+  el.innerHTML = '<div class="note">' + esc(note) + '</div>' + rows + tips + refresh;
 }
 function dnsSumTxt() {
   var r = S.dns; if (!r) return '默认关闭 · 由本机代答热点设备的域名解析，应用识别更早、网站封锁更彻底';
@@ -1429,7 +1446,7 @@ function paintSc() {
   b.innerHTML = scBody(); placeSegs(b);
 }
 function scSheet() {
-  sheet('<h3>自检报告</h3><div class="sub">检查这台手机能不能完整支持 HNC 的各项功能</div><div id="sc-body">' + scBody() + '</div>', { tall: true, kind: 'selfcheck', onClose: function () { if (REC.timer) { clearInterval(REC.timer); REC.timer = 0; } if (S.page === 'settings') renderSettings(false); } });
+  sheet('<h3>自检报告</h3><div class="sub">检查这台手机能不能完整支持 HNC 的各项功能</div><div id="sc-body">' + scBody() + '</div>', { tall: true, kind: 'selfcheck', onClose: function () { stopRecPolling(); if (S.page === 'settings') renderSettings(false); } });
   if (!SC.running) loadSelfcheck().then(paintSc);
 }
 function scTick() {
@@ -1500,6 +1517,76 @@ function scStatusRows() {
   return sItem(['cyan', 'layers'], 'IPv6 新地址跟踪', '设备换了新的 IPv6 临时地址后是否及时纳入限速 · ' + (nb && cov ? esc(nb.value) + ' · ' : '') + when, val(esc(v6v), v6c)) +
     sItem(['gray', 'refresh'], '系统时间', '按天统计、配额、定时规则都依赖系统时间 · ' + when, val(tv, tc));
 }
+// 手动检查与管理器订阅分开。浏览器仅保存本地偏好，不通过 HTTP 修改模块。
+function showModuleUpdate() {
+  var key = 'hnc6.updateChannel', chosen = LS.get(key, '') === 'dev' ? 'dev' : 'stable';
+  var subscribed = '', generation = 0, closed = false, touched = false;
+  sheet('<h3>模块更新</h3><div class="sub">当前版本 ' + esc(cleanVer(S.live && S.live.backend_version, HNC_UI_VER)) + ' · 仅在点击检查时访问 GitHub</div>' +
+    '<div class="btns" role="group" aria-label="检查通道"><button class="btn press" id="upd-stable">稳定版</button><button class="btn press" id="upd-dev">Dev 开发版</button></div>' +
+    '<p class="note" id="upd-desc"></p><div class="note" role="status" id="upd-result"></div>' +
+    '<div class="btns"><button class="btn sec press" data-close>关闭</button><button class="btn pri press" id="upd-check">检查更新</button></div>' +
+    '<div class="note" id="upd-manager"></div><button hidden class="btn sec wide press" id="upd-apply"></button>',
+    { onClose: function () { closed = true; } });
+  var check = $('#upd-check'), result = $('#upd-result'), info = $('#upd-manager'), save = $('#upd-apply');
+  function display() {
+    var dev = chosen === 'dev';
+    ['stable','dev'].forEach(function (c) {
+      var b = $('#upd-' + c);
+      b.className = 'btn press ' + (c === chosen ? 'pri' : 'sec');
+      b.setAttribute('aria-pressed', String(c === chosen));
+      b.onclick = function () {
+        chosen = c; touched = true; generation++;
+        LS.set(key, c); result.textContent = ''; check.disabled = false; display();
+      };
+    });
+    $('#upd-desc').textContent = dev ? '包含 Alpha、Beta 和 RC，可能不稳定。没有更新的预发布版时提供稳定版。' : '只检查正式发布的版本，适合日常使用。';
+    if (subscribed) info.textContent = '管理器订阅 · ' + (subscribed === 'dev' ? 'Dev 开发版' : '稳定版');
+    save.hidden = !subscribed || subscribed === chosen;
+    save.textContent = dev ? '将管理器订阅切到 Dev' : '将管理器订阅切回稳定版';
+  }
+  function manager(action) {
+    return execRaw('sh ' + sq(MOD_DIR + '/bin/hnc_update_channel.sh') + ' ' + action, 5000).then(function (r) {
+      var m = JSON.parse(r.out);
+      if (!m.available) { info.textContent = m.error || '此安装包仅支持手动检查'; return; }
+      if (r.code || !m.ok || (m.channel !== 'dev' && m.channel !== 'stable') || (action !== 'status' && action !== m.channel)) throw Error();
+      subscribed = m.channel;
+      if (!touched && !LS.get(key, '')) chosen = subscribed;
+      if (!closed) display();
+      if (action !== 'status') toast('订阅已更新，请刷新模块管理器');
+    }).catch(function () {
+      if (!closed) info.textContent = '未能确认管理器订阅，请重试。';
+      else toast('未能确认管理器订阅', 'warn');
+    });
+  }
+  save.onclick = function () {
+    if (!subscribed || chosen === subscribed || save.disabled) return;
+    save.disabled = true;
+    manager(chosen).then(function () { save.disabled = false; });
+  };
+  check.onclick = function () {
+    var id = ++generation;
+    touched = true; check.disabled = true;
+    result.textContent = '正在检查…';
+    api.get('/api/module_update', {channel: chosen}, {timeout: 12000, maxTime: 10}).then(function (r) {
+      if (closed || id !== generation) return;
+      if (r.channel !== chosen || !r.version || !r.version_code) throw Error('更新信息不完整');
+      var delta = r.version_code - r.current_code;
+      var msg = !r.current_code ? '通道版本' : delta > 0 ? '发现新版本' : delta < 0 ? '当前版本较新，通道版本' : '已是最新版本';
+      result.textContent = msg + ' ' + r.version + (r.preview ? '（预发布）' : '（正式版）');
+      var link = r.download_url || r.release_url;
+      if (!link || !/^https:\/\/github\.com\/lcx08091-source\/hnc-v6\/releases\//.test(link) || delta < 0) return;
+      var copy = document.createElement('button');
+      copy.className = 'btn sec wide press'; copy.textContent = r.download_url ? '复制适配本机的安装包链接' : '复制 GitHub 发布页链接';
+      copy.onclick = function () { copyText(link).then(function (ok) { toast(ok ? '已复制' : '复制失败'); }); };
+      result.appendChild(copy);
+    }).catch(function (e) { if (!closed && id === generation) result.textContent = errText(e); })
+      .then(function () { if (id === generation) check.disabled = false; });
+  };
+  display();
+  if (localControlAvailable()) manager('status');
+  else info.textContent = '此处只保存本面板的检查偏好，管理器订阅保持不变。';
+}
+
 var clCache = null;
 function loadRemoteChangelog() {
   if (clCache) return Promise.resolve(clCache);
@@ -1508,13 +1595,7 @@ function loadRemoteChangelog() {
   return new Promise(function (resolve) {
     var m = window.__HNC_MOCK_META || {};
     var fbVer = cleanVer(m.version, '') || cleanVer(S.live && S.live.backend_version, '') || HNC_UI_VER;
-    var fallback = '<div class="cl-section" id="cl-history">' +
-      '<div class="cl-title">' + uiSvg('check') + ' ' + esc(fbVer) + ' · Vector 四舱壁零开销网关与三级自适应数据面</div>' +
-      '<ul class="cl-list">' +
-        '<li><b>按需远程加载</b>：已移除主文件内嵌的 378 KB 历史更新日志，改为由服务端按需注入 <code>changelog.html</code>，单文件体积直降 35%+。</li>' +
-        '<li><b>iOS 27 光学液态玻璃</b>：新增状态驱动边缘导光、晶莹水滴开关拇指、分段滑块水银拉伸形变、顶栏滚动动态折射与深色黑曜石菲涅尔反射。</li>' +
-        '<li><b>设置页四级卡片折叠</b>：支持「全部 / 常用 / 进阶 / 诊断」四级筛选与 14 张独立液态卡片折叠。</li>' +
-      '</ul></div>';
+    var fallback = '<p class="note">HNC ' + esc(fbVer) + ' · 当前无法载入更新日志，请查看 GitHub 发布页。</p>';
     if (location.protocol === 'file:' || window.__HNC_MOCK_META) { resolve(fallback); return; }
     try {
       var xhr = new XMLHttpRequest();
@@ -1566,21 +1647,39 @@ function compatExport(btn) {
 /* v5.29 T4: 流量录制(DPI 回归): capture_record / capture_record_stop + 状态轮询 */
 // dpid 空闲时 10 秒才看一次请求文件: 点了开始后的 25 秒内「还没在录」算
 // 正在启动, 继续轮询(rc1 点完立刻查一次, 查到没在录就停轮询并显示「未在录制」)
-var REC = { timer: 0, pendingUntil: 0 };
+var REC = { timer: 0, pendingUntil: 0, busy: false };
+// 仅在自检弹层可见时刷新录制状态。退到后台只停前端轮询，不影响手机上的录制任务。
+function stopRecPolling() {
+  clearInterval(REC.timer); REC.timer = 0;
+  document.removeEventListener('visibilitychange', syncRecPolling);
+}
+function syncRecPolling() {
+  clearInterval(REC.timer); REC.timer = 0;
+  if (document.hidden) return;
+  if (!document.getElementById('rec-hint')) { stopRecPolling(); return; }
+  REC.timer = setInterval(recPoll, 5000);
+  recPoll();
+}
 function recStart(btn) {
   api.action('capture_record', { minutes: '10' }, { timeout: 12000 }).then(function () {
-    toast('已请求录制(最长 10 分钟)'); REC.pendingUntil = Date.now() + 25000; recPoll();
-    if (REC.timer) clearInterval(REC.timer);
-    REC.timer = setInterval(recPoll, 5000);
+    toast('已请求录制(最长 10 分钟)'); REC.pendingUntil = Date.now() + 25000;
+    document.addEventListener('visibilitychange', syncRecPolling);
+    syncRecPolling();
   }).catch(function (e) { toast(errText(e), 'err'); });
 }
 function recPoll() {
+  if (document.hidden || REC.busy) return;
+  if (!document.getElementById('rec-hint') || (typeof hncControlBlocked === 'function' && hncControlBlocked())) {
+    stopRecPolling(); return;
+  }
+  REC.busy = true;
   api.getSafe('/api/health', null, {}).then(function (h) {
+    REC.busy = false;
     var r = h && h.capture_rec;
     var hint = document.getElementById('rec-hint');
     if (!r || !r.recording) {
       if (Date.now() < REC.pendingUntil) { if (hint) hint.textContent = '等待抓包进程开始录制…'; return; }
-      if (REC.timer) { clearInterval(REC.timer); REC.timer = 0; }
+      stopRecPolling();
       if (hint) hint.textContent = '未在录制。录制内容包含连接设备访问的域名,只存本机、请勿随意分享。';
       return;
     }
@@ -1588,7 +1687,7 @@ function recPoll() {
     var left = Math.max(0, Math.round((r.minutes * 60 - (Date.now() / 1000 - (r.started_at || 0))) / 60));
     var mb = (r.bytes || 0) / 1048576;
     if (hint) hint.textContent = '录制中 · 剩余约 ' + left + ' 分钟 · 已 ' + mb.toFixed(1) + ' MB(上限 20 MB)';
-    if (typeof S !== 'undefined' && S && S.page !== 'settings' && REC.timer) { clearInterval(REC.timer); REC.timer = 0; }
+    if (S.page !== 'settings') stopRecPolling();
   });
 }
 function recStop() {
@@ -2358,7 +2457,7 @@ function dpvRenderCardHtml(data, isBusy) {
   var hwnatLabel = !kpiReady
     ? '系统加速接管状态：' + (d.is_unavailable ? '不可读' : '待检验')
     : hsStandby
-      ? '热点未开启 · 待机零唤醒'
+      ? '热点未开启 · 后台待机'
       : (d.is_bypass
           ? '系统硬件加速正在绕过限速'
           : autoNoPolicyIdle

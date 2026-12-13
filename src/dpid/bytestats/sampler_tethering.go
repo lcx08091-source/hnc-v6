@@ -246,21 +246,13 @@ func (s *TetheringStatsSampler) Close() error {
 	return firstErr
 }
 
-func (s *TetheringStatsSampler) readIfaceNames() map[uint32]string {
+func (s *TetheringStatsSampler) readIfaceNames() (map[uint32]string, error) {
 	out := make(map[uint32]string, 16)
 	if s.ifaceNameFD <= 0 {
-		return out
+		return out, nil
 	}
-	s.ifaceKey, s.ifaceNext = 0, 0
-	first := true
-	for {
-		var keyPtr unsafe.Pointer
-		if !first {
-			keyPtr = unsafe.Pointer(&s.ifaceKey)
-		}
-		if err := bpfMapGetNextKeyCall(s.ifaceNameFD, keyPtr, unsafe.Pointer(&s.ifaceNext)); err != nil {
-			break
-		}
+	walk := newMapWalk(s.ifaceNameFD, &s.ifaceKey, &s.ifaceNext)
+	for walk.advance() {
 		s.ifaceNameBuf = [32]byte{}
 		if err := bpfMapLookupElemCall(s.ifaceNameFD, unsafe.Pointer(&s.ifaceNext), unsafe.Pointer(&s.ifaceNameBuf[0])); err == nil {
 			raw := s.ifaceNameBuf[:]
@@ -274,11 +266,11 @@ func (s *TetheringStatsSampler) readIfaceNames() map[uint32]string {
 				}
 				putCachedNetdIfaceName(s.ifaceNext, name)
 			}
+		} else if err != syscall.ENOENT {
+			return nil, err
 		}
-		s.ifaceKey = s.ifaceNext
-		first = false
 	}
-	return out
+	return out, walk.err
 }
 
 func (s *TetheringStatsSampler) resolveIfaceName(ifindex uint32, ifaceNames map[uint32]string, missed map[uint32]bool) string {
@@ -330,64 +322,41 @@ func (s *TetheringStatsSampler) accumulateFD(fd int, hasIfaceMap bool, ifaceName
 	if fd <= 0 {
 		return nil
 	}
-	key, next := &s.key, &s.next
-	*key, *next = tetheringStatsKey{}, tetheringStatsKey{}
-	first := true
-
-	for {
-		var keyPtr unsafe.Pointer
-		if !first {
-			keyPtr = unsafe.Pointer(key)
-		}
-		err := bpfMapGetNextKeyCall(fd, keyPtr, unsafe.Pointer(next))
-		if err == syscall.ENOENT {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("bpf(BPF_MAP_GET_NEXT_KEY): %w", err)
-		}
-
+	walk := newMapWalk(fd, &s.key, &s.next)
+	for walk.advance() {
 		// Filter sentinel UIDs (-1 / -5), non-zero socket tags (which duplicate Tag==0),
 		// and invalid CounterSet (>1; only 0=DEFAULT and 1=FOREGROUND are valid).
-		if next.UID > 100_000_000 || next.Tag != 0 || next.CounterSet > 1 {
-			*key = *next
-			first = false
+		if s.next.UID > 100_000_000 || s.next.Tag != 0 || s.next.CounterSet > 1 {
 			continue
 		}
 
-		ifName := s.resolveIfaceName(next.IfaceIndex, ifaceNames, missed)
-		if next.IfaceIndex > 0 && ifName == "" && hasIfaceMap {
-			*key = *next
-			first = false
+		ifName := s.resolveIfaceName(s.next.IfaceIndex, ifaceNames, missed)
+		if s.next.IfaceIndex > 0 && ifName == "" && hasIfaceMap {
 			continue
 		}
 		if ShouldExcludeNetdIface(ifName) {
-			*key = *next
-			first = false
 			continue
 		}
 
 		s.val = tetheringStatsValue{}
-		err = bpfMapLookupElemCall(fd, unsafe.Pointer(next), unsafe.Pointer(&s.val))
+		err := bpfMapLookupElemCall(fd, unsafe.Pointer(&s.next), unsafe.Pointer(&s.val))
 		val := s.val
-		if err != nil {
-			*key = *next
-			first = false
+		if err == syscall.ENOENT {
 			continue
 		}
+		if err != nil {
+			return err
+		}
 
-		uid := int(next.UID)
+		uid := int(s.next.UID)
 		bc := out[uid]
 		bc.RxBytes += val.RxBytes
 		bc.RxPackets += val.RxPackets
 		bc.TxBytes += val.TxBytes
 		bc.TxPackets += val.TxPackets
 		out[uid] = bc
-
-		*key = *next
-		first = false
 	}
-	return nil
+	return walk.err
 }
 
 // Sample iterates stats_map_A + stats_map_B (when both present) and aggregates per uid.
@@ -397,15 +366,18 @@ func (s *TetheringStatsSampler) Sample() (map[int]ByteCounts, error) {
 	}
 	out := make(map[int]ByteCounts, 64)
 	hasIfaceMap := s.ifaceNameFD > 0
-	ifaceNames := s.readIfaceNames()
+	ifaceNames, err := s.readIfaceNames()
+	if err != nil {
+		return nil, err
+	}
 	missed := make(map[uint32]bool, 4)
 
 	if err := s.accumulateFD(s.fd, hasIfaceMap, ifaceNames, missed, out); err != nil {
-		return out, err
+		return nil, err
 	}
 	if s.fdB > 0 {
 		if err := s.accumulateFD(s.fdB, hasIfaceMap, ifaceNames, missed, out); err != nil {
-			return out, err
+			return nil, err
 		}
 	}
 	return out, nil

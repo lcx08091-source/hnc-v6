@@ -1140,7 +1140,8 @@ button[disabled],.btn[disabled]{opacity:.45;pointer-events:none}
   transform:translate3d(-50%,calc(100% + 40px),0);opacity:0;pointer-events:none;
   transition:transform .26s var(--q-soft),opacity .18s ease;
 }
-.v6-drawer.show{transform:translate3d(-50%,0,0);opacity:1;pointer-events:auto}
+/* 展开态也要覆盖上面 ID 选择器的离屏位置、透明度与点击限制。 */
+.v6-drawer.show,#v6-scalpel-drawer.show{transform:translate3d(-50%,0,0);opacity:1;pointer-events:auto}
 #v6-scalpel-body{display:flex;flex-direction:column;gap:9px;min-height:0;flex:1;overflow:hidden}
 .v6-drawer-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .v6-drawer-subbar{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
@@ -1981,3 +1982,9 @@ button[disabled],.btn[disabled]{opacity:.45;pointer-events:none}
   }
 }
 
+
+/* 后台退出后由模块管理器直接显示的本机恢复入口。 */
+#hnc-control{position:fixed;inset:0;z-index:9999;height:fit-content;width:min(90vw,380px);padding:24px;margin:auto;border:1px solid var(--stroke);border-radius:24px;background:var(--bg);color:var(--text-1);font:inherit}
+#hnc-control::backdrop{background:rgba(10,16,25,.55);backdrop-filter:blur(8px)}
+#hnc-control p{color:var(--text-2);margin:12px 0;line-height:1.6;font-size:14px}
+#hnc-control .btns{flex-wrap:wrap;margin-top:18px}

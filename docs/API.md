@@ -2328,3 +2328,20 @@ GET `/api/encdns`:
 - `/api/run_status` 的 `watchdog_kind` 只有 `go` / 空(不再有 `shell`)。
 - `/api/stats?source=` 只有 `legacy`(`dpi` / `shadow` 按 legacy 处理);httpd 不再内嵌旧版远程界面,`/static/` 路由删除,磁盘页面读不到时 `/` 回 503。
 - `run/activity.json` 的 shell 新鲜度上限 180 → 120 秒(与 Go 一致)。
+
+## 模块更新（v6.1.1）
+
+`GET /api/module_update?channel=stable` 需要正常面板鉴权。仅支持 `stable` 和 `dev`，默认稳定版。显式点击检查才由后端读取 GitHub 上的固定清单，返回当前版本与可用版本、版本号、发布页和适配当前架构的安装包链接。未知通道返回 400，网络或清单校验失败返回 502。此接口不传递管理密钥，不下载或安装模块。
+
+| 通道 | GitHub 清单 | 内容 |
+| --- | --- | --- |
+| 稳定版 | [main/update.json](https://raw.githubusercontent.com/lcx08091-source/hnc-v6/main/update.json) | 正式版 |
+| Dev | [dev/update-dev.json](https://raw.githubusercontent.com/lcx08091-source/hnc-v6/dev/update-dev.json) | 已发布的 Alpha、Beta、RC 或最新正式版 |
+
+浏览器只保存当前面板的检查偏好。支持本机桥接的 ARM64 管理器可在用户额外点击订阅按钮后调用 `./bin/hnc_update_channel.sh`，仅替换官方模块的 `updateJson` 字段。32 位 ARM 保持手动更新。没有用于更改订阅的 HTTP 写接口。
+
+### 维护更新通道
+
+1. 发布提交中让 `update-dev.json` 对应 `module.prop` 的版本、版本号和 ARM64 资产名。预发布沿用现有 `-alpha.N`、`-beta.N`、`-rc.N` 标签，保持稳定版 `update.json` 不变。正式版同时更新两份清单。
+2. 先推送 `release/<完整版本标签>` 触发构建。确认 GitHub Release 对应正确提交、两个 ABI 安装包与校验文件齐全后，再将 `dev` 快进到已发布提交。不要向订阅分支提前发布未构建的下载地址。
+3. 正式版同时更新 `main`。若 Dev 有更新的预发布版，保留更高的版本号。切换通道不会自动降级已安装的模块。

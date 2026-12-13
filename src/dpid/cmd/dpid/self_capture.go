@@ -254,13 +254,16 @@ func runSelfCaptures(
 	}
 	defer cancelAll()
 
+	tracking := false
 	reconcile := func() {
 		liveMu.Lock()
 		defer liveMu.Unlock()
 
 		// Flag re-read on every tick — no caching. Cheap stat call,
 		// keeps the loop honest about user toggling via WebUI.
-		if _, err := os.Stat(flagPath); err != nil {
+		_, flagErr := os.Stat(flagPath)
+		tracking = flagErr == nil
+		if !tracking {
 			if len(live) > 0 {
 				log.Printf("self-capture: flag file absent, cancelling %d capture(s)", len(live))
 			}
@@ -393,14 +396,22 @@ func runSelfCaptures(
 			reconcile()
 			handleSignals()
 		case <-fbTk.C:
+			// inotify 不可用或队列溢出时也要处理关停，不能因熄屏跳过撤销。
+			if selfFlagChanged(flagPath, tracking) {
+				reconcile()
+			}
 			handleSignals()
 		case <-tk.C:
-			if actReader != nil && actReader.Get().Quiet {
-				continue
+			if tracking && !actReader.Get().Quiet {
+				reconcile()
 			}
-			reconcile()
 		}
 	}
+}
+
+func selfFlagChanged(path string, tracking bool) bool {
+	_, err := os.Stat(path)
+	return (err == nil) != tracking
 }
 
 // runOneSelfCapture opens a single capture handle and pumps events through

@@ -36,6 +36,14 @@ if ! hnc_arch_select "$MODPATH"; then
     abort "! HNC 安装中止(CPU 架构不匹配)"
 fi
 
+# 管理器在 modules_update 暂存新包时，沿用已安装模块显式选择的官方更新通道。
+if [ -f "$MODPATH/bin/hnc_update_channel.sh" ]; then
+    (
+        . "$MODPATH/bin/hnc_update_channel.sh"
+        hnc_channel_inherit "$MODPATH"
+    ) || abort "! HNC 无法保留更新通道，请检查模块目录权限"
+fi
+
 # 二进制与脚本可执行位(默认权限把文件设成了 0644)
 if command -v set_perm_recursive >/dev/null 2>&1; then
     set_perm_recursive "$MODPATH/bin" 0 0 0755 0755
@@ -61,6 +69,9 @@ unset _f
 # v5.40.1: 自动退役历史改名前遗留的 /data/adb/modules/hotspot_network_control 模块目录
 # (RMX5010 真机实证: 新旧两个模块 ID 并存会导致开机双份 service.sh / 双份 hnc_httpd 抢占 :8443)
 _LEGACY_MOD="/data/adb/modules/hotspot_network_control"
+if [ "${HNC_TEST_MODE:-}" = 1 ]; then
+    _LEGACY_MOD="${HNC_MODULES_DIR:-$MODPATH}/hotspot_network_control"
+fi
 if [ -d "$_LEGACY_MOD" ] && [ "$MODPATH" != "$_LEGACY_MOD" ]; then
     ui_print "- HNC: 检测到历史旧模块目录 hotspot_network_control，已自动标记停用并安排重启清理"
     : > "$_LEGACY_MOD/disable" 2>/dev/null || true

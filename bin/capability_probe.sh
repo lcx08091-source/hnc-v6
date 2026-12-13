@@ -276,8 +276,11 @@ compute_sqm() {
 }
 compute_sqm
 
-IFACE=""
-[ -f "$RUN/iface.cache" ] && IFACE=$(cat "$RUN/iface.cache" 2>/dev/null | head -1 | tr -d '\r\n')
+IFACE="${HNC_PROBE_IFACE:-}"
+if [ -z "$IFACE" ] && [ -f "$RUN/iface.cache" ]; then
+    IFACE=$(head -1 "$RUN/iface.cache" 2>/dev/null | tr -d '\r\n')
+    [ "$IFACE" != wlan0 ] || IFACE=""
+fi
 REAL_QDISC=""
 if [ -n "$IFACE" ]; then
     REAL_QDISC=$("$TC_BIN" qdisc show dev "$IFACE" 2>&1 | head -3 | tr '\r\n' ' ' | cut -c1-240)

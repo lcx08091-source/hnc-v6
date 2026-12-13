@@ -296,9 +296,15 @@ func (a *SelfAttribAggregator) SetIfaceState(s []SelfIfaceState) {
 func (a *SelfAttribAggregator) SetEnabled(enabled bool, reason string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	wasEnabled := a.enabled
 	a.enabled = enabled
 	a.reason = reason
-	if !enabled {
+	if !enabled && wasEnabled {
+		// 重新启用后首个样本只建立基线，不能把停用期间的流量计入当次增量。
+		a.prevByteCounters = nil
+		a.currByteCounters = nil
+		a.byteSamplerUpdatedAt = 0
+		a.byteSamplerSource = ""
 		// Don't drop appsByUID — we want last-known state visible after
 		// disable. But clear the live remote→uid map so capture events
 		// stop attributing.
@@ -384,6 +390,9 @@ type ByteSample struct {
 func (a *SelfAttribAggregator) RecordBytes(samples map[int]ByteSample, source string, now int64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if !a.enabled {
+		return
+	}
 	// Rotate: current cumulative → previous, install new as current.
 	a.prevByteCounters = a.currByteCounters
 	a.currByteCounters = make(map[int]uint64BytePair, len(samples))

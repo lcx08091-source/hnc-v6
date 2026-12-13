@@ -10,6 +10,15 @@ LOG=$HNC_DIR/logs/service.log
 RUN=$HNC_DIR/run
 RUN_DIR=$RUN
 DATA_DIR=$HNC_DIR/data
+_HNC_MANUAL_RESUME=${HNC_RESUME:-0}
+unset HNC_RESUME
+
+# 启动入口、等待后的各启动阶段、延迟任务和哨兵都尊重持久暂停意图。
+# 在挂载 run/ 和恢复本机防火墙之前退出，避免开机、热重启或旧任务绕过暂停。
+check_pause() {
+    [ ! -f "$DATA_DIR/hnc.paused" ] || exit 0
+}
+check_pause
 
 _he_loaded=0
 for _he in "${MODDIR:-}/bin/hnc_env.sh" "$HNC_DIR/bin/hnc_env.sh" "${0%/*}/hnc_env.sh"; do
@@ -130,7 +139,8 @@ if { [ -z "$HNC_TEST_MODE" ] && [ "$RUN" = "/data/local/hnc/run" ]; } || [ "${HN
                 rm -f "$RUN/tmpfs_unavailable" 2>/dev/null || true
             else
                 # tmpfs 挂载失败退回普通目录: 清空跨重启残留的运行态与锁目录并记标记
-                rm -rf "$RUN/app_limits.devs" "$RUN"/offload_guard.* "$RUN/mtk_hwnat.state" \
+                # 冷启动残留已在 post-fs-data 清除，热恢复不得丢失尚未还原的硬件状态。
+                rm -rf "$RUN/app_limits.devs" \
                        "$RUN/clsact.state" "$RUN"/*.lock "$RUN/daemon.spawn" 2>/dev/null || true
                 printf 'tmpfs mount failed at %s\n' "$(date +%s 2>/dev/null || echo 0)" > "$RUN/tmpfs_unavailable" 2>/dev/null \
                     || : > "$RUN/tmpfs_unavailable" 2>/dev/null || true
@@ -517,6 +527,7 @@ wait_for_network() {
     local max=60
     local cnt=0
     while [ $cnt -lt $max ]; do
+        check_pause
         if ip link show 2>/dev/null | grep -qE 'wlan|ap0|swlan|rmnet|ccmni|eth|usb'; then
             log "Network interface ready"
             return 0
@@ -531,6 +542,7 @@ wait_for_network() {
 wait_boot_complete() {
     local cnt=0
     while [ "$(getprop sys.boot_completed)" != "1" ] && [ $cnt -lt 120 ]; do
+        check_pause
         sleep 2
         cnt=$((cnt+2))
     done
@@ -538,6 +550,7 @@ wait_boot_complete() {
 }
 
 wait_boot_complete
+check_pause
 
 # ─── 本机应用防火墙与本机 DNS 拦截开机早恢复(在 wait_for_network 之前落表防漏包) ──
 if [ -s "$DATA_DIR/self_firewall.json" ] && [ -f "$HNC_DIR/bin/self_firewall_sync.sh" ]; then
@@ -546,7 +559,9 @@ if [ -s "$DATA_DIR/self_firewall.json" ] && [ -f "$HNC_DIR/bin/self_firewall_syn
         || log "WARN: self_firewall apply failed on boot (hnc_httpd will retry)"
 fi
 
-wait_for_network
+# 手动恢复时系统热点和移动数据都可能关闭，由看门狗等待接口出现。
+[ "$_HNC_MANUAL_RESUME" = 1 ] || wait_for_network
+check_pause
 
 log "defer-init: iface detection + tc/iptables init delegated to watchdog"
 
@@ -601,6 +616,7 @@ if [ ! -s "$LOCAL_ADMIN_SECRET" ]; then
 fi
 
 # ─── 拉起 hotspotd(硬件加速兜底 + 控制接口)───────────────────
+check_pause
 log "Starting hotspotd (offload + control socket; device discovery is the Go watchdog's)..."
 rm -f "$RUN/detect.pid" 2>/dev/null
 sh "$HNC_DIR/bin/device_detect.sh" daemon >> "$HNC_DIR/logs/detect.log" 2>&1 &
@@ -639,6 +655,7 @@ fi
 
 # ─── shell pre-launch hnc_httpd ─────────────────────
 launch_httpd_safe() {
+    check_pause
     nohup "$HNC_DIR/daemon/hnc_httpd/hnc_httpd" -hnc-dir "$HNC_DIR" \
         >> "$HNC_DIR/logs/httpd.log" 2>&1 &
     echo $! > "$RUN/httpd.pid" 2>/dev/null || true
@@ -707,23 +724,26 @@ find_live_httpd_by_proc() {
     return 1
 }
 
-if [ -x "$HNC_DIR/daemon/hnc_httpd/hnc_httpd" ]; then
-    prune_duplicate_httpds
-    HP=$(pidfile_live_pid "$RUN/httpd.pid" hnc_httpd 2>/dev/null)
-    if [ -z "$HP" ]; then
-        HP=$(find_live_httpd_by_proc)
-    fi
-    if [ -n "$HP" ] && kill -0 "$HP" 2>/dev/null; then
-        echo "$HP" > "$RUN/httpd.pid" 2>/dev/null || true
-        log "pre-launch: hnc_httpd already running (PID=$HP)"
-    else
+# 本机采集由 httpd 按持久策略、屏幕和快训期限统一控制。热启动不能动正在使用的开关。
+[ ! -x "$HNC_DIR/daemon/hnc_httpd/hnc_httpd" ] || prune_duplicate_httpds
+HP=$(pidfile_live_pid "$RUN/httpd.pid" hnc_httpd 2>/dev/null)
+[ -n "$HP" ] || HP=$(find_live_httpd_by_proc)
+if [ -n "$HP" ] && kill -0 "$HP" 2>/dev/null; then
+    echo "$HP" > "$RUN/httpd.pid" 2>/dev/null || true
+    log "pre-launch: hnc_httpd already running (PID=$HP)"
+else
+    # 非 tmpfs 或上次异常退出可能留下运行标志。即使 httpd 不可用，也不能让 dpid 误开采集。
+    rm -f "$RUN/self_capture.enabled" "$RUN/self_attrib.enabled" "$RUN/auto_expand.enabled" \
+          "$RUN/auto_promote.enabled" "$RUN/self_runtime.json" "$RUN/self_studio.poke" 2>/dev/null || true
+    HP=""
+    if [ -x "$HNC_DIR/daemon/hnc_httpd/hnc_httpd" ]; then
         launch_httpd_safe
         sleep 1
         prune_duplicate_httpds
         HP=$(pidfile_live_pid "$RUN/httpd.pid" hnc_httpd 2>/dev/null)
     fi
-    [ -n "$HP" ] && command -v hnc_protect_daemon >/dev/null 2>&1 && hnc_protect_daemon "$HP" -800 2>/dev/null || true
 fi
+[ -n "$HP" ] && command -v hnc_protect_daemon >/dev/null 2>&1 && hnc_protect_daemon "$HP" -800 2>/dev/null || true
 
 # ─── dpid_launcher.choice 预探测(必须在启动 hnc_watchdog 之前落盘, 防止看门狗缺省误拉 launcher) ──
 DPID_BIN="$HNC_DIR/bin/hnc_dpid"
@@ -826,6 +846,7 @@ fi
 unset _dpid_choice
 
 # ─── 启动 Watchdog ──────────────────────────────────────────
+check_pause
 log "Starting watchdog..."
 prune_duplicate_watchdogs "service-prestart"
 WPID=$(pidfile_live_pid "$RUN/watchdog.pid" hnc_watchdog)
@@ -840,6 +861,7 @@ else
     else
         rm -f "$RUN/watchdog.pid" 2>/dev/null || true
         if [ -x "$HNC_DIR/bin/hnc_watchdog" ]; then
+            check_pause
             nohup "$HNC_DIR/bin/hnc_watchdog" >> "$HNC_DIR/logs/watchdog.log" 2>&1 &
             WPID="$!"
             echo "$WPID" > "$RUN/watchdog.pid"
@@ -853,64 +875,39 @@ fi
 
 # 启动后延迟清理一次长期未见的离线规则, 防止 rules.json 膨胀。
 if [ -x "$HNC_DIR/bin/cleanup_stale_rules.sh" ]; then
-    (sleep 60 && sh "$HNC_DIR/bin/cleanup_stale_rules.sh") >> "$HNC_DIR/logs/cleanup_stale.log" 2>&1 &
+    (sleep 60 && check_pause && sh "$HNC_DIR/bin/cleanup_stale_rules.sh") >> "$HNC_DIR/logs/cleanup_stale.log" 2>&1 &
 fi
 
 log "=== All services started ==="
 log "All services started. WebUI: open KernelSU manager -> modules -> HNC"
 
-# ─── Offload Recovery ────────────────────────
-(
-    sleep 3
-    RULES="$HNC_DIR/data/rules.json"
-    HNC_IPC="$HNC_DIR/bin/hnc_ipc"
-    [ -f "$RULES" ] && [ -x "$HNC_IPC" ] || exit 0
-
-    RECOVERED=0
-    for MAC in $(grep -oE '"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}"[^}]*"limit_enabled"[[:space:]]*:[[:space:]]*true' "$RULES" \
-                 | grep -oE '^"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}"' \
-                 | tr -d '"'); do
-        "$HNC_IPC" OFFLOAD_NOTIFY_LIMIT "$MAC" 1 >/dev/null 2>&1 && RECOVERED=$((RECOVERED+1))
-    done
-    if [ "$RECOVERED" -gt 0 ]; then
-        log "offload recovery: notified $RECOVERED limited device(s) to scheduler"
-    fi
-) &
+# 活跃设备由看门狗和调度器恢复。不要延迟重发全部持久限速 MAC，
+# 否则离线规则会重新压制硬件转发，且可能在暂停清理之后写入。
 
 # ─── 热点自动启动 ────────────────────────────────────────────
 HOTSPOT_AUTO=$(sh "$HNC_DIR/bin/hnc_json" get-top "$HNC_DIR/data/rules.json" hotspot_auto 2>/dev/null \
     || grep -o '"hotspot_auto"[[:space:]]*:[[:space:]]*[a-z]*' "$HNC_DIR/data/rules.json" 2>/dev/null | awk -F: '{print $2}' | tr -d ' ')
 
-if [ "$HOTSPOT_AUTO" = "true" ]; then
+# 用户仅要求恢复 HNC 时，保持系统热点原有开关状态。
+if [ "$HOTSPOT_AUTO" = "true" ] && [ "$_HNC_MANUAL_RESUME" != 1 ]; then
     log "hotspot_auto=true, launching hotspot_autostart.sh in background..."
-    (sleep 5 && sh "$HNC_DIR/bin/hotspot_autostart.sh" start) \
+    (sleep 5 && check_pause && sh "$HNC_DIR/bin/hotspot_autostart.sh" start) \
         >> "$HNC_DIR/logs/hotspot.log" 2>&1 &
     echo $! > "$RUN/hotspot.pid"
     log "Hotspot autostart scheduled (PID: $(cat "$RUN/hotspot.pid" 2>/dev/null))"
 else
-    log "hotspot_auto=false, skipping autostart"
+    log "skipping hotspot autostart"
 fi
 
 # ─── hnc_dpid (DPI 被动观察 daemon) ────────────
 
 
+check_pause
 if [ ! -x "$DPID_BIN" ]; then
     log "WARN: hnc_dpid binary missing at $DPID_BIN, DPI 功能不可用"
 else
     mkdir -p "$HNC_DIR/etc" 2>/dev/null || true
     chmod 755 "$HNC_DIR/etc" 2>/dev/null || true
-
-    # v6.0: 仅当用户持久显式同意文件 $DATA_DIR/self_capture.optin 存在时才在开机启用本机抓包,
-    # 彻底根治默认开机无条件每 10 秒跑 dumpsys activity 唤醒 ActivityTaskManager 的耗电黑洞!
-    if [ -f "$DATA_DIR/self_capture.optin" ]; then
-        if [ ! -f "$RUN/self_capture.enabled" ]; then
-            : > "$RUN/self_capture.enabled" 2>/dev/null && chmod 644 "$RUN/self_capture.enabled" 2>/dev/null
-        fi
-        log "dpid: self-capture opt-in present ($DATA_DIR/self_capture.optin) — created $RUN/self_capture.enabled"
-    else
-        rm -f "$RUN/self_capture.enabled" 2>/dev/null || true
-        log "dpid: self-capture default-off (no $DATA_DIR/self_capture.optin)"
-    fi
 
     if [ ! -f "$DPID_CONFIG" ] && [ -f "$MODDIR/data/dpi_config.json" ]; then
         cp -f "$MODDIR/data/dpi_config.json" "$DPID_CONFIG" 2>/dev/null
@@ -1042,6 +1039,7 @@ else
             else
                 rm -f "$DPID_GUARD_PID" 2>/dev/null || true
                 log "starting hnc_dpid launcher: $DPID_LAUNCHER (choice=$LAUNCHER_CHOICE)"
+                check_pause
                 nohup "$DPID_LAUNCHER" >> "$HNC_DIR/logs/dpid_guard.log" 2>&1 &
                 gp="$!"
                 echo "$gp" > "$DPID_GUARD_PID"
@@ -1057,6 +1055,7 @@ else
             log "hnc_dpid already running (PID=$dp, direct mode), skip duplicate launch"
         else
             log "starting hnc_dpid direct: $DPID_BIN (no launcher available)"
+            check_pause
             nohup "$DPID_BIN" -config "$DPID_CONFIG" >> "$HNC_DIR/logs/dpid.log" 2>&1 &
             dp="$!"
             echo "$dp" > "$DPID_PID"
@@ -1067,6 +1066,7 @@ else
 fi
 
 # ─── rc30.12.16: 进程哨兵循环 ──────────────────────────────────
+check_pause
 (
     command -v hnc_protect_daemon >/dev/null 2>&1 && hnc_protect_daemon "$$" -850 2>/dev/null || true
     sleep 15
@@ -1074,8 +1074,10 @@ fi
     log "sentinel: starting (launcher_choice=$LAUNCHER_CHOICE, dpid_launcher=$DPID_LAUNCHER, scope=watchdog(+rollback); dpid->launcher+go-watchdog)"
 
     while true; do
+        check_pause
         prune_duplicate_watchdogs "sentinel-loop"
         if ! find_live_watchdog_pid >/dev/null 2>&1; then
+            check_pause
             log "sentinel: hnc_watchdog not running, relaunching"
             nohup "$HNC_DIR/bin/hnc_watchdog" \
                 >> "$HNC_DIR/logs/watchdog.log" 2>&1 &

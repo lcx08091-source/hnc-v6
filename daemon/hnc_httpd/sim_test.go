@@ -189,6 +189,7 @@ func TestSimDeviceActionsNeverExec(t *testing.T) {
 		{"conn_block_add", map[string]string{"mac": mac, "kind": "domain", "value": "douyin.com"}},
 		{"conn_block_add", map[string]string{"mac": mac, "kind": "ip", "value": "8.8.8.8"}},
 		{"conn_block_del", map[string]string{"mac": mac, "kind": "ip", "value": "8.8.8.8"}},
+		{"delay_clear", map[string]string{"mac": mac}},
 		{"app_limit_set", map[string]string{"mac": upper, "app_id": "douyin", "down_mbps": "3"}},
 		{"app_limit_set", map[string]string{"mac": mac, "app_id": "weixin", "down_mbps": "1"}},
 		{"app_limit_clear", map[string]string{"mac": mac, "app_id": "weixin"}},
@@ -247,7 +248,7 @@ func TestSimDeviceActionsNeverExec(t *testing.T) {
 	st.mu.Lock()
 	d := *st.findLocked(mac)
 	st.mu.Unlock()
-	if d.LimitDownMbps != 4 || d.LimitUpMbps != 0 || !d.Blocked || d.DelayMs != 120 || d.JitterMs != 10 || d.LossPct != 1.5 ||
+	if d.LimitDownMbps != 4 || d.LimitUpMbps != 0 || !d.Blocked || d.DelayMs != 0 || d.JitterMs != 0 || d.LossPct != 0 ||
 		!d.SQM || !d.Whitelist || d.Name != "模拟-改名" || d.Ident["type"] != "tablet" || len(d.ConnBlocks) != 1 ||
 		d.AppLimits["douyin"] != 3 || len(d.AppLimits) != 1 {
 		t.Errorf("sim device state not updated: %+v", d)
@@ -599,4 +600,3 @@ func TestSimRC7VectorSyncWhitelistAppQoSAndScalpelIsolation(t *testing.T) {
 		t.Fatalf("expected 198.18.0.0/15 Fake-IP freeze blocked, got %+v", fakeIPGuard)
 	}
 }
-

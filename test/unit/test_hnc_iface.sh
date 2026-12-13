@@ -172,8 +172,11 @@ test_start "hnc_iface: hotspot off → empty, cheap (no dumpsys), never wlan0"
 fx_init
 link wlan0 up 192.168.1.20; link wlan2 down
 upstream wlan0
+echo wlan2 > "$HNC_TEST_DIR/run/iface.cache"
+echo wlan2 > "$HNC_TEST_DIR/run/hotspot_iface"
 irun detect >/dev/null; rc=$?
-assert_eq 1 "$rc" && assert_eq '"none"' "$(jf method)" && assert_not_contains "$(cat "$FX/calls")" "dumpsys" && test_pass
+assert_eq 1 "$rc" && assert_eq '"none"' "$(jf method)" && assert_not_contains "$(cat "$FX/calls")" "dumpsys" \
+  && assert_eq "" "$(cat "$HNC_TEST_DIR/run/iface.cache" "$HNC_TEST_DIR/run/hotspot_iface" 2>/dev/null)" "热点关闭后清空接口缓存" && test_pass
 
 # ─── wlan0 做 AP(单接口老机型): 只有权威来源才返回 ───────────────────────────
 test_start "hnc_iface: wlan0 as AP only from authoritative source"
@@ -182,9 +185,11 @@ link wlan0 up 192.168.43.1; link rmnet_data0 up 10.1.1.2
 upstream rmnet_data0
 neigh 192.168.43.50 wlan0 aa:bb:cc:dd:ee:03
 irun detect >/dev/null; rc1=$?
+echo wlan1 > "$HNC_TEST_DIR/run/iface.cache"
 tether_state wlan0 TetheredState
 out=$(irun detect)
-assert_eq 1 "$rc1" "scan must not pick wlan0" && assert_eq "wlan0" "$out" && assert_eq "true" "$(jf wlan0_ap)" && test_pass
+assert_eq 1 "$rc1" "scan must not pick wlan0" && assert_eq "wlan0" "$out" && assert_eq "true" "$(jf wlan0_ap)" \
+  && assert_eq "" "$(cat "$HNC_TEST_DIR/run/iface.cache" 2>/dev/null)" "旧缓存不应覆盖权威 wlan0" && test_pass
 
 # ─── 用户偏好 ─────────────────────────────────────────────────────────────
 test_start "hnc_iface: user override wins; invalid override falls through"

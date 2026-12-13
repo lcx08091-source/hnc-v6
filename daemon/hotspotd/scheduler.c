@@ -25,6 +25,7 @@
 
 #include <net/if.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 
 /* v5.0 alpha.3: rules.json 路径 (跟 hotspotd.c 对齐, 不用 include 避免循环) */
 #ifndef RULES_JSON_PATH
@@ -102,7 +103,7 @@ static struct {
     .force_global_disabled    = 0,
 };
 
-static int is_offload_guard_fallback_active(void)
+static int is_offload_guard_fallback_active(int defer_qos)
 {
     const char *hnc_dir = getenv("HNC_DIR");
     if (!hnc_dir || hnc_dir[0] == '\0')
@@ -117,17 +118,16 @@ static int is_offload_guard_fallback_active(void)
     if (!f)
         return 0;
 
-    int active = 0;
+    int active = 0, qos_only = 0;
     char line[64];
     while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "fallback=1", 10) == 0 &&
-            (line[10] == '\0' || line[10] == '\r' || line[10] == '\n')) {
-            active = 1;
-            break;
-        }
+        line[strcspn(line, "\r\n")] = '\0';
+        if (strcmp(line, "fallback=1") == 0) active = 1;
+        if (strcmp(line, "qos_only=1") == 0) qos_only = 1;
     }
     fclose(f);
-    return active;
+    /* 旧版记录缺少策略分类时保守保留，避免误放黑名单和全局策略。 */
+    return active && !(defer_qos && qos_only);
 }
 
 /* ══════════════════════════════════════════════════════════
@@ -255,93 +255,70 @@ static int json_bool_true_in_block(const char *block, const char *key)
 
 #define HNC_RULES_MAX_BYTES (4U * 1024U * 1024U)
 
-static int rebuild_from_rules(void)
+static char *read_rules(void)
 {
     FILE *f = fopen(RULES_JSON_PATH, "re");
-    if (!f) {
-        fprintf(stderr, "[sched] rebuild: rules.json not found (%s), skip\n",
-                RULES_JSON_PATH);
-        return 0;    /* 没配置文件 = 无限速设备, 正常场景 */
-    }
+    if (!f) return NULL;
 
-    long fsz = 0;
-    if (fseek(f, 0, SEEK_END) == 0) {
-        fsz = ftell(f);
-        if (fseek(f, 0, SEEK_SET) != 0) {
-            fclose(f);
-            return 0;
-        }
-    }
-    if (fsz > (long)HNC_RULES_MAX_BYTES) {
+    /* rules.json 为普通文件，拒绝异常大小、短读及读期间增长，避免重建半份策略。 */
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || st.st_size <= 0 || st.st_size > HNC_RULES_MAX_BYTES) {
         fclose(f);
-        fprintf(stderr, "[sched] rebuild: rules.json exceeds 4MB (%ld bytes), skip\n", fsz);
-        return 0;
+        return NULL;
     }
-
-    size_t cap = (fsz > 0) ? ((size_t)fsz + 1U) : 65536U;
-    if (cap > HNC_RULES_MAX_BYTES + 1U)
-        cap = HNC_RULES_MAX_BYTES + 1U;
-
-    char *buf = malloc(cap);
-    if (!buf) {
+    size_t n = (size_t)st.st_size;
+    char *buf = malloc(n + 1);
+    if (!buf || fread(buf, 1, n, f) != n || fgetc(f) != EOF || ferror(f)) {
         fclose(f);
-        fprintf(stderr, "[sched] rebuild: OOM allocating %zu bytes, skip\n", cap);
-        return 0;
+        free(buf);
+        return NULL;
     }
-
-    size_t n = 0;
-    for (;;) {
-        if (n + 1U >= cap) {
-            if (n >= HNC_RULES_MAX_BYTES) {
-                int extra = fgetc(f);
-                if (extra != EOF) {
-                    free(buf);
-                    fclose(f);
-                    fprintf(stderr, "[sched] rebuild: rules.json exceeds 4MB cap, skip\n");
-                    return 0;
-                }
-                break;
-            }
-            if (cap > (SIZE_MAX / 2U)) {
-                free(buf);
-                fclose(f);
-                return 0;
-            }
-            size_t ncap = cap * 2U;
-            if (ncap > HNC_RULES_MAX_BYTES + 1U)
-                ncap = HNC_RULES_MAX_BYTES + 1U;
-            if (ncap <= cap) {
-                free(buf);
-                fclose(f);
-                return 0;
-            }
-            char *nb = realloc(buf, ncap);
-            if (!nb) {
-                free(buf);
-                fclose(f);
-                fprintf(stderr, "[sched] rebuild: OOM growing to %zu bytes, skip\n", ncap);
-                return 0;
-            }
-            buf = nb;
-            cap = ncap;
-        }
-        size_t got = fread(buf + n, 1, cap - 1U - n, f);
-        n += got;
-        if (got == 0) break; /* EOF or read error */
-    }
-    int had_err = ferror(f);
     fclose(f);
-    if (had_err || n == 0) {
-        if (had_err)
-            fprintf(stderr, "[sched] rebuild: read error on rules.json, skip\n");
+    buf[n] = '\0';
+
+    return buf;
+}
+
+enum guard_mode { GUARD_AUTO, GUARD_OFF, GUARD_ON };
+
+static enum guard_mode rules_mode(const char *buf)
+{
+    if (!buf) return GUARD_AUTO;
+    const char *mode = strstr(buf, "\"clsact_bpf_mode\"");
+    if (!mode) return GUARD_AUTO;
+    mode += sizeof("\"clsact_bpf_mode\"") - 1;
+    while (isspace((unsigned char)*mode)) mode++;
+    if (*mode != ':') return GUARD_AUTO;
+    mode++;
+    while (isspace((unsigned char)*mode)) mode++;
+    if (strncmp(mode, "\"off\"", 5) == 0) return GUARD_OFF;
+    if (strncmp(mode, "\"on\"", 4) == 0) return GUARD_ON;
+    return GUARD_AUTO;
+}
+
+static int guard_explicitly_off(void)
+{
+    char *buf = read_rules();
+    enum guard_mode mode = rules_mode(buf);
+    free(buf);
+    return mode == GUARD_OFF;
+}
+
+static int rebuild_from_rules(int defer_qos, int *guard_fb)
+{
+    char *buf = read_rules();
+    if (!buf) return 0;
+    enum guard_mode mode = rules_mode(buf);
+    if (mode == GUARD_OFF) {
+        *guard_fb = 0;
         free(buf);
         return 0;
     }
-    buf[n] = '\0';
-
+    if (mode == GUARD_ON) defer_qos = 0;
+    int added = 0;
     /* 定位 devices section: "devices":{...} */
     char *dev_start = strstr(buf, "\"devices\"");
-    if (!dev_start) { free(buf); return 0; }
+    if (!dev_start || defer_qos) goto scan_blacklist;
     char *obj_start = strchr(dev_start, '{');
     if (!obj_start) { free(buf); return 0; }
 
@@ -366,7 +343,6 @@ static int rebuild_from_rules(void)
     *dev_end = '\0';   /* 临时截断, devices 对象仅存在这范围 */
 
     /* 扫每个 MAC-key + 它的 block (brace-match) */
-    int added = 0;
     char *p = obj_start + 1;
     while (p < dev_end) {
         /* 找下一个 JSON 字符串 (正确跳过 \\ 与 \" 转义) */
@@ -451,6 +427,8 @@ static int rebuild_from_rules(void)
 
     *dev_end = '}';   /* 复位 */
 
+scan_blacklist:
+    (void)0;
     /* 同步扫描顶层 "blacklist":[...] 数组, 与 apply_device_rule.sh bl_add notify_offload 对称 */
     char *arr_open = NULL;
     for (char *bl_cur = buf; (bl_cur = strstr(bl_cur, "\"blacklist\"")) != NULL; bl_cur += 11) {
@@ -646,9 +624,7 @@ static void trigger_adapter_restore_locked(void)
     case OFFLOAD_GRAN_PER_UPSTREAM: {
         /* alpha.2: 对称 fallback. 如果 disable 走的是 global 降级,
          * restore 也走 global 才能解, 否则 restore_upstream(0) 毫无意义。
-         * 更稳的做法: 无条件走 restore_global — 因为我们拿不准当初 disable
-         * 时到底写了哪个 ifindex (或全部), 一把 restore_global 把所有 entry
-         * 都设回 U64_MAX 一定是正确的。 */
+         * restore_global 仅还原 adapter 记录的本进程实际改写项。 */
         if (a->restore_global) {
             offload_err_t e = a->restore_global();
             fprintf(stderr, "[sched] restore (via global): %s\n", offload_err_str(e));
@@ -722,76 +698,51 @@ static int scheduler_sleep_interruptible(int sec)
     return stopped ? -1 : 0;
 }
 
-static int is_hotspot_known_off(void)
+enum hotspot_state { AP_OFF, AP_ACTIVE, AP_NO_CLIENTS };
+
+/* 启动时 service 可能尚未写 hnc_state，此时交给看门狗在 ACTIVE 后唤醒。
+ * 只信当前接口的新鲜零客户端快照；设备表先更新时不能错过首台设备。 */
+static enum hotspot_state hotspot_state(void)
 {
-    const char *hnc_dir = getenv("HNC_DIR");
-    if (!hnc_dir || hnc_dir[0] == '\0')
-        hnc_dir = "/data/local/hnc";
+    const char *root = getenv("HNC_DIR");
+    if (!root || !*root) root = "/data/local/hnc";
+    char path[512], state[64], buf[1024];
+    if (strlen(root) + 32 >= sizeof(path)) return AP_OFF;
+    snprintf(path, sizeof(path), "%s/data/hnc.paused", root);
+    if (access(path, F_OK) == 0) return AP_OFF;
+    snprintf(path, sizeof(path), "%s/run/hnc_state", root);
+    FILE *f = fopen(path, "re");
+    if (!f) return AP_OFF;
+    int ok = fgets(state, sizeof(state), f) != NULL;
+    fclose(f);
+    if (!ok || strncmp(state, "ACTIVE:", 7) != 0) return AP_OFF;
+    state[strcspn(state, "\r\n")] = '\0';
+    const char *ifc = state + 7;
+    if (!*ifc || strlen(ifc) >= IFNAMSIZ || strchr(ifc, '/')) return AP_OFF;
+    snprintf(path, sizeof(path), "/sys/class/net/%s", ifc);
+    if (access(path, F_OK) != 0 && errno == ENOENT) return AP_OFF;
 
-    char path[512];
-    /* 1. 优先读 hnc_httpd 维护的 run/activity.json (新鲜窗口 <= 120s) */
-    int n = snprintf(path, sizeof(path), "%s/run/activity.json", hnc_dir);
-    if (n > 0 && (size_t)n < sizeof(path)) {
-        FILE *af = fopen(path, "re");
-        if (af) {
-            char abuf[1024];
-            size_t rd = fread(abuf, 1, sizeof(abuf) - 1U, af);
-            fclose(af);
-            abuf[rd] = '\0';
-            if (rd > 0U && json_bool_true_in_block(abuf, "known")) {
-                const char *ts_p = strstr(abuf, "\"ts\"");
-                long long ts_val = 0;
-                if (ts_p) {
-                    const char *colon = strchr(ts_p + 4, ':');
-                    if (colon)
-                        ts_val = strtoll(colon + 1, NULL, 10);
-                }
-                long long now_s = (long long)time(NULL);
-                long long age = now_s - ts_val;
-                if (ts_val > 0 && age >= -60LL && age <= 120LL) {
-                    if (json_bool_true_in_block(abuf, "hotspot_active"))
-                        return 0;
-                    return 1;
-                }
-            }
-        }
-    }
-
-    /* 2. 兜底读 run/hnc_state: PENDING/PASSIVE 或 ACTIVE:<已销毁网卡> 均为关闭态 */
-    n = snprintf(path, sizeof(path), "%s/run/hnc_state", hnc_dir);
-    if (n > 0 && (size_t)n < sizeof(path)) {
-        FILE *sf = fopen(path, "re");
-        if (sf) {
-            char line[128] = {0};
-            int has_line = (fgets(line, sizeof(line), sf) != NULL);
-            fclose(sf);
-            if (has_line) {
-                char *nl = strpbrk(line, "\r\n \t");
-                if (nl) *nl = '\0';
-                if (strncmp(line, "ACTIVE:", 7) != 0)
-                    return 1;
-                const char *ifc = line + 7;
-                if (ifc[0] == '\0')
-                    return 1;
-                int valid_ifc = 1;
-                for (const char *c = ifc; *c; c++) {
-                    unsigned char uc = (unsigned char)*c;
-                    if (!(isalnum(uc) || uc == '_' || uc == '-' || uc == '.')) {
-                        valid_ifc = 0;
-                        break;
-                    }
-                }
-                if (valid_ifc) {
-                    char sys_p[256];
-                    int sn = snprintf(sys_p, sizeof(sys_p), "/sys/class/net/%s", ifc);
-                    if (sn > 0 && (size_t)sn < sizeof(sys_p) && access(sys_p, F_OK) != 0)
-                        return 1;
-                }
-            }
-        }
-    }
-
-    return 0;
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/run/devices.flat", root);
+    if (stat(path, &st) == 0 && st.st_size > 0) return AP_ACTIVE;
+    snprintf(path, sizeof(path), "%s/run/activity.json", root);
+    f = fopen(path, "re");
+    if (!f) return AP_ACTIVE;
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    int valid = feof(f) && !ferror(f);
+    fclose(f);
+    buf[n] = '\0';
+    char match[96];
+    snprintf(match, sizeof(match), "\"hotspot_iface\":\"%s\"", ifc);
+    long long ts = 0;
+    long long now = (long long)time(NULL);
+    if (valid && sscanf(buf, "{\"ts\":%lld", &ts) == 1 && ts > 0 &&
+        ts >= now - 120 && ts <= now + 60 &&
+        strstr(buf, match) && strstr(buf, "\"level\":\"no_clients\"") &&
+        (strstr(buf, "\"clients_online\":0,") || strstr(buf, "\"clients_online\":0}")) &&
+        json_bool_true_in_block(buf, "hotspot_active"))
+        return AP_NO_CLIENTS;
+    return AP_ACTIVE;
 }
 
 static void *worker_main(void *arg)
@@ -820,29 +771,16 @@ static void *worker_main(void *arg)
         sched.worker_refresh_requested = 0;
         pthread_mutex_unlock(&sched.worker_lock);
 
-        /* C-23: 热点处于关闭态且无活跃压制时, 跳过每 60s 派生 ip route get 与 5s 双采空转 */
+        /* 关闭热点或暂停时，旧集合、上游切换和重试均不能重新触发压制。
+         * 还原由 guard 串行处理。无硬件适配器时也无需派生 ip 命令。 */
+        enum hotspot_state ap = hotspot_state();
         pthread_mutex_lock(&sched.lock);
-        int idle_suppression = (sched.limited_count > 0 || sched.force_global_disabled);
+        int suppressing = sched.limited_count > 0 || sched.force_global_disabled;
         pthread_mutex_unlock(&sched.lock);
-        if (!idle_suppression && is_offload_guard_fallback_active())
-            idle_suppression = 1;
-        if (!idle_suppression && sched.adapter && sched.adapter->status) {
-            offload_status_t st;
-            memset(&st, 0, sizeof(st));
-            sched.adapter->status(&st);
-            if (st.globally_disabled || st.disabled_upstream_count > 0)
-                idle_suppression = 1;
-        }
-        if (!idle_suppression && is_hotspot_known_off()) {
-            pthread_mutex_lock(&sched.lock);
-            if (sched.limited_count == 0 && !sched.force_global_disabled) {
-                sched.eempty_retry_pending = 0;
-                sched.eempty_fast_credits  = 0;
-                next_wait_sec = HNC_SCHED_REFRESH_INTERVAL_SEC;
-                pthread_mutex_unlock(&sched.lock);
-                continue;
-            }
-            pthread_mutex_unlock(&sched.lock);
+        if (sched.adapter->granularity == OFFLOAD_GRAN_NONE || ap == AP_OFF ||
+            (ap == AP_NO_CLIENTS && !suppressing)) {
+            next_wait_sec = HNC_SCHED_REFRESH_INTERVAL_SEC;
+            continue;
         }
 
         time_t cyc_ts = time(NULL);
@@ -981,19 +919,11 @@ int hnc_scheduler_init(void)
     offload_set_sleep_fn(scheduler_sleep_interruptible);
     sched.force_global_disabled = 0;
 
-    /* 初次探测上游 (probe 锁外 / apply 锁内, 同步拷贝栈缓冲防与 worker 竞态) */
-    int init_ifindex = 0;
-    char init_ifname[HNC_SCHED_IFNAME_LEN] = {0};
-    {
-        int p_idx = 0;
-        char p_name[HNC_SCHED_IFNAME_LEN] = {0};
-        int p_rc = probe_primary_upstream(&p_idx, p_name, sizeof(p_name));
-        pthread_mutex_lock(&sched.lock);
-        apply_primary_upstream_locked(p_rc, p_idx, p_name);
-        init_ifindex = sched.primary_upstream_ifindex;
-        snprintf(init_ifname, sizeof(init_ifname), "%s", sched.primary_upstream_ifname);
-        pthread_mutex_unlock(&sched.lock);
-    }
+    sched.limited_count = 0;
+    sched.eempty_retry_pending = 0;
+    sched.eempty_fast_credits = 0;
+    sched.primary_upstream_ifindex = 0;
+    sched.primary_upstream_ifname[0] = '\0';
 
     /* 启动 worker 线程 */
     sched.worker_should_stop = 0;
@@ -1008,20 +938,15 @@ int hnc_scheduler_init(void)
     pthread_mutex_lock(&sched.lock);
     sched.worker_started = 1;
     sched.initialized = 1;
-    init_ifindex = sched.primary_upstream_ifindex;
-    snprintf(init_ifname, sizeof(init_ifname), "%s", sched.primary_upstream_ifname);
     pthread_mutex_unlock(&sched.lock);
 
-    fprintf(stderr, "[sched] init OK (adapter=%s gran=%s upstream=%s/%d)\n",
-            sched.adapter->name,
-            offload_gran_str(sched.adapter->granularity),
-            init_ifname,
-            init_ifindex);
-
-    /* v5.0 alpha.3 P0-B: 从 rules.json 重建 limited_macs (并兼顾 offload_guard.state 全局压制)
-     * 如果有限速设备或全局压制生效, 触发一次 adapter disable, 重建 BPF offload 屏蔽 */
-    int rebuilt = rebuild_from_rules();
-    int guard_fb = is_offload_guard_fallback_active();
+    fprintf(stderr, "[sched] init OK (adapter=%s gran=%s)\n", sched.adapter->name,
+            offload_gran_str(sched.adapter->granularity));
+    if (sched.adapter->granularity == OFFLOAD_GRAN_NONE) return 0;
+    enum hotspot_state ap = hotspot_state();
+    if (ap == AP_OFF) return 0;
+    int guard_fb = is_offload_guard_fallback_active(ap == AP_NO_CLIENTS);
+    int rebuilt = rebuild_from_rules(ap == AP_NO_CLIENTS, &guard_fb);
     if (rebuilt > 0 || guard_fb) {
         int p_idx = 0;
         char p_name[HNC_SCHED_IFNAME_LEN] = {0};
@@ -1032,23 +957,18 @@ int hnc_scheduler_init(void)
         pthread_mutex_lock(&sched.lock);
         apply_primary_upstream_locked(p_rc, p_idx, p_name);
         sched.eempty_fast_credits = HNC_SCHED_EEMPTY_FAST_RETRIES;
-        if (guard_fb) {
-            sched.force_global_disabled = 1;
-            if (sched.adapter && sched.adapter->disable_global) {
-                offload_err_t ge = sched.adapter->disable_global();
-                if (ge == OFFLOAD_EEMPTY)
-                    sched.eempty_retry_pending = 1;
-                else if (ge == OFFLOAD_OK)
-                    sched.eempty_retry_pending = 0;
-            } else {
-                trigger_adapter_disable_locked();
-            }
+        if (guard_fb && sched.adapter->disable_global) {
+            offload_err_t ge = sched.adapter->disable_global();
+            sched.force_global_disabled = ge == OFFLOAD_OK || ge == OFFLOAD_EEMPTY;
+            sched.eempty_retry_pending = ge == OFFLOAD_EEMPTY;
         } else {
             trigger_adapter_disable_locked();
         }
         reb_ifindex = sched.primary_upstream_ifindex;
         snprintf(reb_ifname, sizeof(reb_ifname), "%s", sched.primary_upstream_ifname);
+        int retry = sched.eempty_retry_pending;
         pthread_mutex_unlock(&sched.lock);
+        if (retry) hnc_scheduler_request_refresh();
 
         fprintf(stderr, "[sched] rebuild: triggered adapter disable (count=%d global_fb=%d upstream=%s/%d)\n",
                 rebuilt,
@@ -1095,7 +1015,8 @@ void hnc_scheduler_shutdown(void)
 
 void hnc_scheduler_notify_device_limit_changed(const char *mac, int is_limited)
 {
-    if (!sched.initialized) return;
+    if (!sched.initialized || sched.adapter->granularity == OFFLOAD_GRAN_NONE) return;
+    if (is_limited && hotspot_state() == AP_OFF) return;
 
     char norm[18];
     if (normalize_mac(mac, norm) != 0) {
@@ -1115,7 +1036,7 @@ void hnc_scheduler_notify_device_limit_changed(const char *mac, int is_limited)
         may_need_probe = (sched.limited_count == 0);
         pthread_mutex_unlock(&sched.lock);
     } else {
-        ext_guard_fb = is_offload_guard_fallback_active();
+        ext_guard_fb = is_offload_guard_fallback_active(0);
     }
 
     int p_idx = 0;
@@ -1123,6 +1044,8 @@ void hnc_scheduler_notify_device_limit_changed(const char *mac, int is_limited)
     int p_rc = -1;
     int did_probe = 0;
     if (may_need_probe) {
+        /* 实时通知可能是尚未写入 rules.json 的黑名单，只有明确关闭才跳过。 */
+        if (guard_explicitly_off()) return;
         p_rc = probe_primary_upstream(&p_idx, p_name, sizeof(p_name));
         did_probe = 1;
     }
@@ -1183,21 +1106,23 @@ void hnc_scheduler_request_refresh(void)
 offload_err_t hnc_scheduler_force_disable_global(void)
 {
     if (!sched.initialized || sched.adapter == NULL) return OFFLOAD_EINTERNAL;
+    if (hotspot_state() == AP_OFF) return OFFLOAD_EAGAIN;
+    if (guard_explicitly_off()) return OFFLOAD_ENOTSUP;
 
     pthread_mutex_lock(&sched.lock);
     if (sched.adapter == NULL || sched.adapter->disable_global == NULL) {
         pthread_mutex_unlock(&sched.lock);
         return OFFLOAD_ENOTSUP;
     }
-    sched.force_global_disabled = 1;
     offload_err_t e = sched.adapter->disable_global();
-    if (e == OFFLOAD_EEMPTY) {
-        sched.eempty_retry_pending = 1;
-        sched.eempty_fast_credits  = HNC_SCHED_EEMPTY_FAST_RETRIES;
-    } else if (e == OFFLOAD_OK) {
-        sched.eempty_retry_pending = 0;
+    int first_empty = e == OFFLOAD_EEMPTY && !sched.eempty_retry_pending;
+    if (e == OFFLOAD_EEMPTY || e == OFFLOAD_OK) {
+        sched.force_global_disabled = 1;
+        sched.eempty_retry_pending = e == OFFLOAD_EEMPTY;
+        if (first_empty) sched.eempty_fast_credits = HNC_SCHED_EEMPTY_FAST_RETRIES;
     }
     pthread_mutex_unlock(&sched.lock);
+    if (first_empty) hnc_scheduler_request_refresh();
     return e;
 }
 

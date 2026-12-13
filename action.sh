@@ -110,6 +110,13 @@ _service_starting() {
     return 1
 }
 
+# 点击管理器「操作」只负责打开面板，不能偷偷解除用户主动暂停。
+if [ -f "$HNC_DIR/data/hnc.paused" ]; then
+    echo "- HNC 已设置暂停。如需恢复，请在管理器 WebUI 点击恢复，或以 root 执行："
+    echo "  sh $MODDIR/bin/hnc_control.sh resume"
+    exit 0
+fi
+
 if ! _httpd_ready; then
     if _service_starting; then
         echo "- HNC: 检测到服务正在启动中，等待 WebUI 就绪..."

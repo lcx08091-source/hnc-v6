@@ -56,12 +56,15 @@ rm -rf "$HNC_DIR/run/hnc_json.lock" "$HNC_DIR/run/json.lock" 2>/dev/null
 #   - tc_mq_child_* / tc_qos_fallback / tc_ifindex_*: 上次建树方式与接口 ifindex,
 #     跨重启残留会误导 QoS 缩放与 watchdog 的接口重建判断。
 #   - v6/(v6_sync 快照)、iface.cache: 上次会话的地址/接口,开机后必须重新探测。
-rm -rf "$HNC_DIR/run/lock" "$HNC_DIR/run/tc_action.lock" "$HNC_DIR/run/v6" \
+# 冷启动清理上次启停的互斥锁及临时文件，保留 data/hnc.paused。
+rm -rf "$HNC_DIR/data/hnc_control.lock" "$HNC_DIR/data/hnc_control.lock.reclaim" 2>/dev/null
+rm -f "$HNC_DIR/data/hnc_control.lock.action" "$HNC_DIR"/data/hnc.paused.tmp.* "$HNC_DIR"/run/tc_ifb_owned_* "$HNC_DIR"/run/tc_ifb_root_* 2>/dev/null
+rm -rf "$HNC_DIR/run/tc_tuning" "$HNC_DIR/run/lock" "$HNC_DIR/run/tc_action.lock" "$HNC_DIR/run/v6" \
        "$HNC_DIR/run/stats_v6.lock" "$HNC_DIR/run/app_limits.lock" \
        "$HNC_DIR/run/app_qos.lock" "$HNC_DIR/run/connblock.lock" \
        "$HNC_DIR/run/daemon.spawn" "$HNC_DIR"/run/*.lock 2>/dev/null
 rm -rf "$HNC_DIR"/run/tc_action.lock.stale.* "$HNC_DIR"/run/offload_guard.* 2>/dev/null
-rm -f "$HNC_DIR"/run/tc_root_owned_* "$HNC_DIR"/run/tc_mq_child_* "$HNC_DIR"/run/tc_ifindex_* \
+rm -f "$HNC_DIR"/run/tc_class_before_* "$HNC_DIR"/run/tc_class_owned_* "$HNC_DIR"/run/tc_root_owned_* "$HNC_DIR"/run/tc_mq_child_* "$HNC_DIR"/run/tc_ifindex_* \
       "$HNC_DIR/run/tc_qos_fallback" "$HNC_DIR/run/iface.cache" \
       "$HNC_DIR/run/tc_restore_pending" "$HNC_DIR/run/stats_v6_map" \
       "$HNC_DIR/run/stats_v6_retired" "$HNC_DIR/run/app_limits.full.sig" \

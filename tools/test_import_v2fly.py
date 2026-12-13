@@ -10,6 +10,8 @@ import shutil
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -200,6 +202,92 @@ class TestBuckets(unittest.TestCase):
             self.assertEqual(doc["rules"][0]["id"], "appb")
         finally:
             shutil.rmtree(out)
+
+
+class TestSafeUpdate(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.out = Path(temp.name)
+        self.old = {"46-v2fly-a.json": b"old a", "46-v2fly-z.json": b"old z", "10-other.json": b"other"}
+        for name, content in self.old.items():
+            (self.out / name).write_bytes(content)
+        self.buckets = [("46-v2fly-" + letter + ".json", {"rules": [{"id": letter}]}) for letter in "abc"]
+
+    def check_unchanged(self):
+        self.assertEqual({p.name: p.read_bytes() for p in self.out.iterdir()}, self.old)
+
+    def run_import(self, src, lists, *extra):
+        mapping = {name: {"id": name, "app": name, "category": "social"} for name in lists}
+        with tempfile.TemporaryDirectory() as temp:
+            mp = Path(temp) / "map.json"
+            mp.write_text(json.dumps(mapping), encoding="utf-8")
+            return iv.main(["--src", src, "--map", str(mp), "--rules-dir", RULES, "--out", str(self.out),
+                            "--blocklist", BLOCK, "--commit", "abc", *extra])
+
+    def test_missing_or_partial_source(self):
+        for src, lists in [(str(self.out / "missing"), ["appb"]), (SRC, ["appb", "missing"])]:
+            with self.subTest(src=src):
+                with self.assertRaisesRegex(iv.ListError, "清单不完整"):
+                    self.run_import(src, lists)
+                self.check_unchanged()
+        self.assertEqual(self.run_import(SRC, ["appb", "missing"], "--dry-run"), 0)
+        self.check_unchanged()
+
+    def test_empty_after_filter(self):
+        with tempfile.TemporaryDirectory() as src:
+            (Path(src) / "empty").write_text("keyword:example\n", encoding="utf-8")
+            with self.assertRaisesRegex(iv.ListError, "未生成任何规则"):
+                self.run_import(src, ["empty"])
+        self.check_unchanged()
+
+    def test_staging_failure(self):
+        with patch.object(iv, "dump", side_effect=["{}", OSError("disk full")]):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                iv.write_buckets(self.out, self.buckets)
+        self.check_unchanged()
+
+    def test_replace_failure_restores_previous_and_removes_new(self):
+        replace = os.replace
+
+        def fail_last(src, dst):
+            if Path(dst).name == "46-v2fly-c.json":
+                raise OSError("replace failed")
+            return replace(src, dst)
+
+        with patch.object(iv.os, "replace", side_effect=fail_last):
+            with self.assertRaisesRegex(OSError, "replace failed"):
+                iv.write_buckets(self.out, self.buckets)
+        self.check_unchanged()
+
+    def test_failure_removing_obsolete_bucket(self):
+        self.old["46-v2fly-y.json"] = b"old y"
+        (self.out / "46-v2fly-y.json").write_bytes(b"old y")
+        remove = os.remove
+
+        def fail_last(path):
+            if Path(path).name == "46-v2fly-z.json":
+                raise OSError("remove failed")
+            return remove(path)
+
+        with patch.object(iv.os, "remove", side_effect=fail_last):
+            with self.assertRaisesRegex(OSError, "remove failed"):
+                iv.write_buckets(self.out, self.buckets)
+        self.check_unchanged()
+
+    def test_failed_rollback_keeps_backup(self):
+        replace = os.replace
+
+        def fail_after_first(src, dst):
+            if Path(src).name != "46-v2fly-a.json":
+                raise OSError("read only")
+            return replace(src, dst)
+
+        with patch.object(iv.os, "replace", side_effect=fail_after_first):
+            with self.assertRaisesRegex(iv.ListError, "备份保留在"):
+                iv.write_buckets(self.out, self.buckets)
+        backup, = self.out.glob(".v2fly-*/46-v2fly-a.json.bak")
+        self.assertEqual(backup.read_bytes(), b"old a")
 
 
 class TestRepoMap(unittest.TestCase):

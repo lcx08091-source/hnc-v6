@@ -443,6 +443,7 @@ func isSensitiveReadPath(p string) bool {
 		"/api/sim",
 		"/api/mac_merge",
 		"/api/power",
+		"/api/module_update",
 		"/api/self",
 		"/api/self/studio",
 		"/api/self/ifaces",

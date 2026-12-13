@@ -70,6 +70,27 @@ function assert(cond, msg) { if (!cond) fail(msg); }
 
 const cases = {};
 
+cases['power-sample-validity'] = function () {
+  const el = {}, sm = {}, S = { power: null };
+  const h = loadSafe(js('settings'), ['powerSchedule', 'powerSummary', 'paintPower'], {
+    S, $: id => id === '#pwr-sum' ? sm : el, esc: String, val: String, ago: () => '刚刚'
+  });
+  h.paintPower();
+  assert(sm.textContent.includes('读取失败') && el.innerHTML.includes('pwr-refresh'), '读取失败应提示重试');
+  S.power = { available: false, reason_code: 'power_stats_stale', total: { cpu_pct_5m: 0 },
+    processes: [{ name: 'hnc_httpd', alive: true, window_5m_s: 300, cpu_pct_5m: 0, wakeups_per_min: 0 }] };
+  h.paintPower();
+  assert(sm.textContent.includes('过期') && !el.innerHTML.includes('0.00%'), '旧数据不能当作有效 CPU 占用');
+  S.power.available = true;
+  S.power.reason_code = '';
+  S.power.total.cpu_available = true;
+  h.paintPower();
+  assert(sm.textContent.includes('0.00%') && sm.textContent.includes('调度数据不可用'), '有效零占用与无调度数据必须区分');
+  S.power.processes[0].schedule_available = true;
+  h.paintPower();
+  assert(el.innerHTML.includes('线程调度约 0 次/分'), '可用的零值应显示');
+};
+
 // ── HNC-02 前端: 黑名单联查提示 ────────────────────────────────────────
 cases['hnc02-blacklist-hint'] = function () {
   const h = loadSafe(js('settings'), ['dpvBlacklistHintHtml', 'dpvStr', 'dpvEsc', 'dpvHasBadToken'], {});

@@ -1,0 +1,114 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// 只在用户手动检查时读取两个固定源之一。这里不下载、安装或更改管理器订阅。
+const hncUpdateRepo = "lcx08091-source/hnc-v6"
+const hncUpdateRaw = "https://raw.githubusercontent.com/" + hncUpdateRepo + "/"
+const hncReleases = "https://github.com/" + hncUpdateRepo + "/releases/"
+const hncManifestMax = 8192
+
+var hncReleaseVersion = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.?[0-9]+(\.[0-9]+){0,3})?(-(hotfix|hf)[0-9]+(\.[0-9]+)?)?$`)
+
+type moduleManifest struct {
+	Version   string `json:"version"`
+	Code      int    `json:"versionCode"`
+	Zip       string `json:"zipUrl"`
+	Changelog string `json:"changelog"`
+}
+
+func moduleManifestURL(channel string) string {
+	switch channel {
+	case "stable":
+		return hncUpdateRaw + "main/update.json"
+	case "dev":
+		return hncUpdateRaw + "dev/update-dev.json"
+	default:
+		return ""
+	}
+}
+
+func (m moduleManifest) packageURL(arch string) string {
+	suffix := "arm64"
+	if arch == "arm" {
+		suffix = "armv7"
+	} else if arch != "arm64" {
+		return ""
+	}
+	return hncReleases + "download/" + m.Version + "/HNC-" + strings.ReplaceAll(m.Version, ".", "_") + "-" + suffix + ".zip"
+}
+
+func (m moduleManifest) valid(channel string) bool {
+	match := hncReleaseVersion.FindStringSubmatch(m.Version)
+	if match == nil || len(m.Version) > 64 || m.Code < 1000000 || m.Code > 999999999 || moduleManifestURL(channel) == "" {
+		return false
+	}
+	pre := match[1] != ""
+	if pre && channel == "stable" || pre != (m.Code%10000 >= 9101) || m.Code%10000 == 9100 {
+		return false
+	}
+	return m.Zip == m.packageURL("arm64") && m.Changelog == hncUpdateRaw+m.Version+"/CHANGELOG.md"
+}
+
+func fetchModuleManifest(ctx context.Context, channel string, transport http.RoundTripper) (moduleManifest, error) {
+	var m moduleManifest
+	source := moduleManifestURL(channel)
+	if source == "" {
+		return m, errors.New("未知更新通道")
+	}
+	client := http.Client{Transport: transport, Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
+	if err != nil {
+		return m, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return m, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return m, errors.New("无法获取更新清单")
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, hncManifestMax+1))
+	if err != nil || len(b) > hncManifestMax || json.Unmarshal(b, &m) != nil || !m.valid(channel) {
+		return moduleManifest{}, errors.New("更新清单校验失败")
+	}
+	return m, nil
+}
+
+func (s *server) apiModuleUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET only"})
+		return
+	}
+	channel := r.URL.Query().Get("channel")
+	if channel == "" {
+		channel = "stable"
+	}
+	if moduleManifestURL(channel) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "未知更新通道"})
+		return
+	}
+	m, err := fetchModuleManifest(r.Context(), channel, nil)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "无法读取或验证 GitHub 更新清单，请稍后再试"})
+		return
+	}
+	cur, _ := strconv.Atoi(s.serverVersionCode())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"channel": channel, "current": s.serverVersion(), "current_code": cur,
+		"version": m.Version, "version_code": m.Code, "release_url": hncReleases + "tag/" + m.Version,
+		"download_url": m.packageURL(runtime.GOARCH), "preview": m.Code%10000 >= 9101,
+	})
+}

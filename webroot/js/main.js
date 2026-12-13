@@ -989,7 +989,7 @@ function signalSheetHtml() {
       ? String(sig.reason_cn || sig.reason || sig.error || sig.diagnosis_cn).trim()
       : (SIG_REASON_ZH[rCode] || '当前暂无可用实时信号采样数据');
     return '<h3>热点手机实时信号与频段诊断</h3>' +
-      '<div class="sub">开窗期间每 2.5 秒实时采样（关窗与熄屏即刻静默零唤醒）</div>' +
+      '<div class="sub">开窗期间每 2.5 秒实时采样（关闭弹窗或页面隐藏后暂停）</div>' +
       '<div class="dbox" style="margin:12px 0;padding:16px 14px">' +
         '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">' +
           '<b style="font-size:14px">实时信号暂不可用</b>' +
@@ -1133,7 +1133,7 @@ function signalSheetHtml() {
   var foldAttr = _sigTechFoldOpen ? ' open' : '';
 
   return '<h3>热点手机实时信号与频段诊断</h3>' +
-    '<div class="sub">开窗期间每 2.5 秒实时采样（关窗与熄屏即刻静默零唤醒） · 支持 5G-A 多载波与 Wi-Fi 7 MLO 诊断</div>' +
+    '<div class="sub">开窗期间每 2.5 秒实时采样（关闭弹窗或页面隐藏后暂停） · 支持 5G-A 多载波与 Wi-Fi 7 MLO 诊断</div>' +
     '<div class="sig-hero-bar">' +
       '<div class="sig-hero-l">' +
         '<div class="sig-hero-carrier">' +
@@ -1821,7 +1821,7 @@ document.addEventListener('click', function (e) {
     else if (k === 'studio-mode') {
       var prevStudioMode = typeof studioCurMode === 'function' ? studioCurMode() : 'off';
       busyWhile(sg, api.action('self_studio_start', { mode: v, auto_stop_min: '15' }, { timeout: 22000, maxTime: 20 })).then(function () {
-        var mTxt = { smart_screen: '已切换为「亮屏智能常驻」：亮屏无感采集，熄屏零耗电并自动蒸馏', lease_15m: '已开启「15 分钟集中快训」：到期自动蒸馏并退回常驻', off: '已关闭本机自训采集（0 后台唤醒）' }[v] || '已切换自训模式';
+        var mTxt = { smart_screen: '已切换为「亮屏智能常驻」：亮屏无感采集，熄屏暂停采集并按需蒸馏', lease_15m: '已开启「15 分钟集中快训」：到期恢复原模式并按需蒸馏', off: '已关闭本机自训采集' }[v] || '已切换自训模式';
         if (prevStudioMode && prevStudioMode !== v) {
           undoToast(mTxt, function () {
             return api.action('self_studio_start', { mode: prevStudioMode, auto_stop_min: '15' }, { timeout: 22000, maxTime: 20 }).then(function () {
@@ -2201,8 +2201,9 @@ document.addEventListener('click', function (e) {
     case 'sim-add': simAddSheet(); break;
     case 'sim-clear': confirmSheet('清空模拟设备？', '删除全部模拟设备（不影响真实设备）。', '清空').then(function (ok) { if (ok) { if (typeof pruneSimPicked === 'function') pruneSimPicked(true); api.action('sim_clear', {}).then(simAfter('已清空模拟设备')).then(function () { if (typeof pruneSimPicked === 'function') pruneSimPicked(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); } }); break;
     case 'offload-dismiss': SS.set('hnc.hw-dismiss', S.offload.detail); renderOffloadBanner(); break;
+    case 'svc-pause': confirmPause(); break;
     case 'bridge-retry': boot(true); break;
-    case 'bridge-start': toast('正在拉起 HNC 服务…'); execRaw('nohup sh ' + MOD_DIR + '/service.sh >/dev/null 2>&1 &', 5000).then(function () { setTimeout(function () { boot(true); }, 6000); }); break;
+    case 'bridge-start': runLocalControl('resume'); break;
     // 应用页
     case 'export-build': buildExport(a); break;
     case 'export-list': busyWhile(a, loadExports()); break;
@@ -2324,6 +2325,7 @@ document.addEventListener('click', function (e) {
     case 'rec-stop': recStop(a); break;
     case 'clsact-check': busyWhile(a, clsactCheck()); break;
     case 'clsact-repair': busyWhile(a, api.action('clsact_repair', {}, { timeout: 20000, maxTime: 18 })).then(function () { toast('已尝试修复'); return clsactCheck(); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
+    case 'module-update': showModuleUpdate(); break;
     case 'changelog': showChangelog(); break;
     case 'pwr-refresh': loadPower(true).then(function () { toast('已刷新守护进程功耗采样'); }); break;
     case 'dns-log-open':
@@ -2460,7 +2462,7 @@ document.addEventListener('scroll', function () { if (holdP) holdCancel(); }, tr
 
 /* ═════════════════════ 轮询 ═════════════════════
  * 主循环 setTimeout 链; 页面不可见时停, 回前台立刻补一次。
- * 间隔与旧版一致: 有在线设备 1s / 空闲 1.5~5s / 热点关 3~15s; 设备签名变化后 5 秒内 250ms 快轮询。 */
+ * 非省电模式下设备签名变化后 5 秒内 250ms 快轮询。省电模式仍响应事件，但不追加连续快轮询。 */
 var pollT = 0, pollBusy = false, burstUntil = 0, tickN = 0;
 /* 远程浏览器用 /api/events 实时推送(设备接入/离开/规则变化), 空闲时轮询放缓到 15~30 秒 */
 var es = null, esRetryT = 0, esBackoff = 3000;
@@ -2489,10 +2491,10 @@ function stopSSE() {
   if (es) { try { es.close(); } catch (_) {} es = null; S.sse = false; }
 }
 function pollDelay() {
-  if (Date.now() < burstUntil) return 250;
+  if (!S.connected) return 4000;
+  if (S.refreshMode !== 'powersave' && Date.now() < burstUntil) return 250;
   var l = S.live || {}, m = S.refreshMode, simAct = Boolean(l.sim || l.sim_active || (typeof simOn === 'function' && simOn()));
   var on = num(l.online) || (simAct ? S.devices.filter(function (x) { return x.online; }).length : 0);
-  if (!S.connected) return 4000;
   if (S.sse && (S.page !== 'devices' || (l.hotspot_active === false && !simAct) || !on)) return m === 'powersave' ? 30000 : 15000;
   if (S.page !== 'devices') return m === 'powersave' ? 15000 : 5000;
   if (l.hotspot_active === false && !simAct) return m === 'powersave' ? 15000 : 3000;
@@ -2501,7 +2503,10 @@ function pollDelay() {
 }
 function schedulePoll(ms) { clearTimeout(pollT); if (document.hidden) return; pollT = setTimeout(pollOnce, ms == null ? pollDelay() : ms); }
 function pollOnce() {
-  if (pollBusy || document.hidden) { schedulePoll(); return; }
+  // 切到后台时可能已发出请求，异步返回后不可再补拉设备、连接或护航数据。
+  function stopped() { return document.hidden || (typeof hncControlBlocked === 'function' && hncControlBlocked()); }
+  if (stopped()) return;
+  if (pollBusy) { schedulePoll(); return; }
   if (api.writeInFlight > 0) { schedulePoll(300); return; }
   // 初次启动失败或断线后必须重走完整初始化, 不能只恢复 live/devices。
   if (!S.booted || !S.connected) { boot(false); return; }
@@ -2514,18 +2519,19 @@ function pollOnce() {
   var syncedDevs = false;
   var syncOrLive = (S.vectorSyncState === 'supported' && typeof loadVectorSync === 'function')
     ? loadVectorSync(null, pollGen).then(function (sr) { syncedDevs = !!(sr && sr.got && sr.got.devices); return sr ? sr.live : (S.live || {}); }, function (err) {
+        if (stopped()) return null;
         if (err && err.isVectorSyncUnsupported) return wantDev ? loadLiveAndDevices(pollGen).then(function (l0) { syncedDevs = true; return l0; }) : loadLive(pollGen);
         throw err;
       })
     : (wantDev ? loadLiveAndDevices(pollGen).then(function (l0) { syncedDevs = true; return l0; }) : loadLive(pollGen));
   syncOrLive.then(function (l) {
-    if (pollGen !== api.writeGen || api.writeInFlight > 0 || !l) return;
+    if (stopped() || pollGen !== api.writeGen || api.writeInFlight > 0 || !l) return;
     var sigChanged = l.devices_sig && l.devices_sig !== prevSig;
     if (sigChanged) burstUntil = Date.now() + 5000;
     var needDev = wantDev || sigChanged;
     var mustFetchFullDevs = !S.devLoaded || sigChanged || (needDev && !syncedDevs);
     return (mustFetchFullDevs ? loadDevices(pollGen) : Promise.resolve()).then(function () {
-      if (pollGen !== api.writeGen || api.writeInFlight > 0) return;
+      if (stopped() || pollGen !== api.writeGen || api.writeInFlight > 0) return;
       if (l.devices_sig) S.sig = l.devices_sig;
       if (!wasOk) { S.bootErr = ''; if (S.page === 'devices') renderDevices(false); }
       if (S.page === 'devices') {
@@ -2535,10 +2541,12 @@ function pollOnce() {
       if (S.page === 'settings') { var fr = $('#fresh-row .v'); if (fr) { fr.textContent = '刚刚'; fr.className = 'v ok'; } }
     });
   }).catch(function (e) {
+    if (stopped()) return;
     if (Date.now() - S.lastOk > 8000) { if (S.connected) { S.connected = false; S.bootErr = errText(e); if (S.page === 'devices') renderDevices(false); } }
     paintFresh();
   }).then(function () {
     pollBusy = false;
+    if (stopped()) return;
     if (!api.writeInFlight && typeof v6OnPollTick === 'function') v6OnPollTick(tickN);
     if (S.page === 'stats' && S.aseg === 'dpi' && tickN % 3 === 0) loadDpi(tickN % 12 === 0);
     // 设备页 —— 每 5 轮刷新各设备连接数; 展开着的在线设备卡每 3 轮刷新连接摘要(弹层开着时由弹层自己 2s 刷)
@@ -2582,6 +2590,7 @@ function startSlowPolls() {
     setInterval(function () { if (!document.hidden && S.page === 'stats' && S.aseg === 'stats') { refreshStats(); refreshPU(true); } }, 300000)];
 }
 document.addEventListener('visibilitychange', function () {
+  if (hncControlBlocked()) return;
   if (typeof v6OnVisibility === 'function') v6OnVisibility(document.hidden);
   if (document.hidden) {
     stopSignalSheetPoll();
@@ -2597,7 +2606,79 @@ document.addEventListener('visibilitychange', function () {
  * 旧版 bug: health 失败后重试成功只恢复了设备轮询, 配置/能力/告警/offload 全停在默认值。
  * 这里 boot() 每次都走完整初始化。 */
 var booting = null;
+// 直接使用管理器本机桥接。后端已停止时仍能读取状态和恢复服务。
+var controlBusy = false, controlPaused = false;
+function hncControlBlocked() { return controlBusy || controlPaused; }
+function localControlAvailable() { return KSU && !window.__HNC_MOCK_PREVIEW__; }
+function localControlRequest(action) {
+  if (!localControlAvailable() || ['pause', 'resume', 'status'].indexOf(action) < 0) return Promise.reject(new Error('需要本机管理器'));
+  return execRaw('sh ' + sq(MOD_DIR + '/bin/hnc_control.sh') + ' ' + action, action === 'status' ? 5000 : 90000).then(function (r) {
+    var result;
+    try { result = JSON.parse(r.out); } catch (_) {}
+    if (!result || typeof result.paused !== 'boolean' || typeof result.state !== 'string') throw new Error('未收到完整的服务状态，请重新检查');
+    // 暂停清理未完成时脚本会以非零状态返回，并保留暂停标记。
+    if (action === 'status' && result.paused && result.state === 'error') return result;
+    if (r.code !== 0 || result.ok !== true) throw new Error(result.error || '未能完成操作，请检查服务状态');
+    return result;
+  });
+}
+function showLocalControl(title, message, canResume, retryPause) {
+  var card = $('#hnc-control');
+  if (!card) {
+    card = document.createElement('dialog');
+    card.id = 'hnc-control';
+    card.setAttribute('aria-labelledby', 'hnc-control-title');
+    card.addEventListener('cancel', function (e) { e.preventDefault(); });
+    document.body.appendChild(card);
+  }
+  card.innerHTML = '<h3 id="hnc-control-title">' + esc(title) + '</h3><p role="status">' + esc(message) + '</p>' +
+    (controlBusy ? '' : '<div class="btns">' +
+      (canResume ? '<button class="btn pri press" data-control="resume">恢复 HNC</button>' : '') +
+      (retryPause ? '<button class="btn sec press" data-control="pause">重试暂停</button>' : '') +
+      '<button class="btn sec press" data-control="status">重新检查</button></div>');
+  card.onclick = function (e) {
+    var action = e.target.getAttribute('data-control');
+    // 重试仅在已有暂停请求且清理未确认时提供，无需在模态框下再打开确认层。
+    if ((action === 'pause' && retryPause) || action === 'resume' || action === 'status') runLocalControl(action);
+  };
+  if (!card.open) {
+    if (typeof card.showModal === 'function') card.showModal();
+    else card.setAttribute('open', '');
+  }
+}
+function confirmPause() {
+  if (hncControlBlocked() || !localControlAvailable()) return;
+  if (api.writeInFlight > 0) { toast('正在保存规则，请稍后重试', 'warn'); return; }
+  confirmSheet('暂停 HNC？', '暂停会停止后台服务，撤销 HNC 的限速、封锁、DNS 和本机防火墙规则。配置保留，重启手机后也保持暂停。请先关闭热点，之后可在模块管理器的 WebUI 中恢复。', '暂停').then(function (ok) {
+    if (!ok || hncControlBlocked()) return;
+    if (api.writeInFlight > 0) return toast('正在保存规则，请稍后重试', 'warn');
+    runLocalControl('pause');
+  });
+}
+function runLocalControl(action) {
+  if (controlBusy || !localControlAvailable()) return;
+  controlBusy = true;
+  S.booted = false;
+  clearTimeout(pollT); stopSSE(); stopSlowPolls(); stopSignalSheetPoll();
+  if (typeof v6OnVisibility === 'function') v6OnVisibility(true);
+  showLocalControl('HNC', action === 'pause' ? '正在停止服务并检查网络规则…' : action === 'resume' ? '正在恢复服务并检查连接…' : '正在检查服务状态…');
+  localControlRequest(action).then(function (r) {
+    if (action === 'pause' && (r.state !== 'paused' || !r.paused)) throw new Error('未确认暂停成功');
+    if (action === 'resume' && (r.state !== 'running' || r.paused)) throw new Error('未确认恢复成功');
+    if (r.state === 'pausing' || r.state === 'resuming') {
+      controlBusy = false; controlPaused = true;
+      showLocalControl('正在切换服务', '请稍后重新检查。');
+    } else {
+      // 清空页面内的定时器、旧密钥和设备状态，重新从本机读取。
+      location.reload();
+    }
+  }).catch(function (err) {
+    controlBusy = false; controlPaused = true;
+    showLocalControl('暂时无法确认服务状态', errText(err), true, action === 'pause');
+  });
+}
 function boot(retry) {
+  if (hncControlBlocked()) return Promise.resolve();
   if (booting) return booting;
   S.booted = false;
   if (retry) { S.bootErr = ''; S.connected = false; if (S.page === 'devices') renderDevices(false); if (KSU) loadSecret(true); }
@@ -2631,6 +2712,7 @@ function boot(retry) {
     });
   };
   booting = fastBootChain().then(function () {
+    if (hncControlBlocked()) return;
     S.booted = true; S.bootErr = '';
     $('#mode-pill').hidden = false; $('#mode-pill').textContent = IS_LOCAL ? '本机' : '远程';
     RENDER[S.page](!retry); onEnter(S.page);
@@ -2656,6 +2738,7 @@ function boot(retry) {
     api.getSafe('/api/alert_config', null, null).then(function (r) { if (r) { S.alertCfg = r; paintUsage(); } });
     if (retry) toast('已连接 HNC 后端');
   }).catch(function (e) {
+    if (hncControlBlocked()) return;
     S.connected = false; S.bootErr = errText(e);
     if (S.page === 'devices') renderDevices(false); else toast('连不上 HNC 后端：' + S.bootErr, 'err');
     schedulePoll(4000);
@@ -2676,8 +2759,12 @@ function onMQChange(mq, fn) {
 var saved = LS.get('hnc6.page', 'devices');
 if (ORDER.indexOf(saved) >= 0) S.page = saved;
 $$('.page').forEach(function (p) { p.classList.toggle('on', p.getAttribute('data-page') === S.page); });
-RENDER[S.page](true);
-if (S.page === 'vector' && vectorPlaceholder) onEnter('vector');
+function startPanel() {
+  controlBusy = false;
+  RENDER[S.page](true);
+  if (S.page === 'vector' && vectorPlaceholder) onEnter('vector');
+  boot(false);
+}
 if (typeof navSync === 'function') navSync();
 layoutLens(); syncTab(S.page, true);
 // v6.1.0-rc.10: .tabbar-bg 已解耦底栏 Backdrop-Root，layoutLens 就位后统一由 rebindHyaliteTargets 挂载 #lens 真折射放大与 RGB 色散
@@ -2697,7 +2784,19 @@ onMQChange(typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme:
     scheduleWpSceneSync();
   }
 });
-boot(false);
+if (localControlAvailable()) {
+  controlBusy = true;
+  localControlRequest('status').then(function (r) {
+    if (!r.paused && r.state !== 'resuming' && r.state !== 'pausing') return startPanel();
+    controlBusy = false; controlPaused = true;
+    if (r.state === 'paused') showLocalControl('HNC 已暂停', '网络管控和后台服务已停止。规则已保留，恢复无需重启手机。', true);
+    else if (r.state === 'error') showLocalControl('暂停未完成', r.error || '请重试暂停或恢复服务。', true, true);
+    else showLocalControl('正在切换服务', '请稍后重新检查。');
+  }, function (e) {
+    // 旧安装包可能没有控制脚本。只尝试连接，不自动拉起后台。
+    startPanel();
+  });
+} else startPanel();
 window.__hnc6 = { S: S, go: go, api: api, boot: boot, L: L, setLgVariant: setLgVariant, syncWpSceneZonesNow: syncWpSceneZonesNow, scheduleWpSceneSync: scheduleWpSceneSync };   // 调试/截图用
 
 

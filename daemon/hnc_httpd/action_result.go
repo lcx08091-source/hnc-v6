@@ -77,7 +77,8 @@ func actionHTTPStatus(resp actionResp) int {
 		return http.StatusBadRequest
 	case resp.Error == "forbidden":
 		return http.StatusForbidden
-	case resp.Error == "conflict", // v5.21 device_merge: 目标已有不同设置, 需 force
+	case resp.Error == "tc_busy", // 其他调度操作尚未释放队列锁，可重试
+		resp.Error == "conflict",     // v5.21 device_merge: 目标已有不同设置, 需 force
 		resp.Error == "self_lockout": // v5.22 webui_access_set: 会把请求者自己锁在外面
 		return http.StatusConflict
 	default:

@@ -1,9 +1,9 @@
-// power_stats.go — v5.22 功耗自测: HNC 自己的进程花了多少 CPU / 唤醒了多少次。
+// power_stats.go — v5.22 功耗自测: HNC 自己的进程花了多少 CPU / 线程被调度了多少次。
 //
 // 每 5 分钟(以及活动档位变化时, 间隔 ≥60s; 以及 /api/power?refresh=1, 间隔 ≥10s)采一次
 // /proc/<pid>/stat 的 utime+stime+cutime+cstime(含已回收子进程 —— shell 守护进程的开销几乎
 // 全在它 fork 出的 sed/grep/ip 里)+ 仍存活后代进程的同样四项, 以及 /proc/<pid>/task/*/schedstat
-// 第三列(被调度上 CPU 的次数, 近似唤醒次数)。环形保留最近 32 个样本(≥1.5 小时)。
+// 第三列(被调度上 CPU 的次数, 不反映整机唤醒)。环形保留最近 32 个样本。
 //
 // 输出 run/power_stats.json 与 GET /api/power:
 //
@@ -39,6 +39,7 @@ import (
 const (
 	powerSampleEvery    = 5 * time.Minute
 	powerRingMax        = 32
+	powerSampleMaxAge   = 2 * powerSampleEvery
 	powerMinOnDemand    = 10 * time.Second
 	powerMinOnChange    = 60 * time.Second
 	powerWarnSecPerHour = 180.0 // 合计 ≥180 CPU 秒/小时(≈单核 5%)算偏高
@@ -59,11 +60,12 @@ var powerProcDefs = []powerProcDef{
 }
 
 type powerProcSample struct {
-	PID    int
-	Start  uint64 // starttime(ticks), 与 PID 一起识别同一进程
-	Ticks  uint64 // 自身 + 已回收子进程 + 存活后代
-	Slices uint64 // 各线程被调度次数之和
-	RSSKB  int64
+	PID     int
+	Start   uint64            // starttime(ticks), 与 PID 一起识别同一进程
+	Ticks   uint64            // 自身 + 已回收子进程 + 存活后代
+	Slices  uint64            // 各线程被调度次数之和
+	Threads map[string]uint64 // 任一线程不可读时为 nil，避免把部分计数当成完整数据
+	RSSKB   int64
 }
 
 type powerSample struct {
@@ -156,19 +158,37 @@ func descTicks(root int, tab map[int]procfind.Row, skip map[int]bool) uint64 {
 	return sum
 }
 
-func (fs powerFS) threadSlices(pid int) uint64 {
+func (fs powerFS) threadSlices(pid int) (uint64, map[string]uint64) {
 	tids, err := fs.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
-	if err != nil {
+	if err != nil || len(tids) == 0 {
+		// 主线程计数不能替代整个进程，仅保留原始读数供内部诊断。
 		n, _ := parseSchedstatSlices(fs.readTrim(fmt.Sprintf("/proc/%d/schedstat", pid)))
-		return n
+		return n, nil
 	}
+	counts := make(map[string]uint64, len(tids))
 	var sum uint64
 	for _, t := range tids {
-		if n, ok := parseSchedstatSlices(fs.readTrim(fmt.Sprintf("/proc/%d/task/%s/schedstat", pid, t))); ok {
-			sum += n
+		n, ok := parseSchedstatSlices(fs.readTrim(fmt.Sprintf("/proc/%d/task/%s/schedstat", pid, t)))
+		if !ok {
+			return 0, nil
+		}
+		counts[t] = n
+		sum += n
+	}
+	return sum, counts
+}
+
+// 新线程从 0 起算。旧线程退出或计数被重置时无法补回缺失的调度次数。
+func validScheduleDelta(prev, cur powerProcSample) bool {
+	if len(prev.Threads) == 0 || len(cur.Threads) == 0 || cur.Slices < prev.Slices {
+		return false
+	}
+	for tid, before := range prev.Threads {
+		if after, ok := cur.Threads[tid]; !ok || after < before {
+			return false
 		}
 	}
-	return sum
+	return true
 }
 
 // takePowerSample 采一次(纯 I/O, 无全局状态)
@@ -204,7 +224,7 @@ func takePowerSample(fs powerFS, hncDir string, now time.Time, level string) pow
 			ticks = fp.row.Own + fp.row.Child + descTicks(fp.pid, tab, daemonPIDs)
 		}
 		ps := powerProcSample{PID: fp.pid, Start: fp.row.Start, Ticks: ticks}
-		ps.Slices = fs.threadSlices(fp.pid)
+		ps.Slices, ps.Threads = fs.threadSlices(fp.pid)
 		ps.RSSKB = scParseVmRSS(fs.readTrim(fmt.Sprintf("/proc/%d/status", fp.pid)))
 		smp.Procs[fp.def.Name] = ps
 	}
@@ -213,9 +233,17 @@ func takePowerSample(fs powerFS, hncDir string, now time.Time, level string) pow
 
 // ─── 计算 ─────────────────────────────────────────────────────────
 
+// Android 的单调时钟可能跳过深度休眠。按 /proc/uptime 计算整段耗时，避免夸大息屏负载。
+func sampleElapsed(prev, cur powerSample) time.Duration {
+	if prev.UptimeS > 0 && cur.UptimeS > 0 {
+		return time.Duration((cur.UptimeS - prev.UptimeS) * float64(time.Second))
+	}
+	return cur.At.Sub(prev.At)
+}
+
 // powerWindow 在 ring(旧→新)里找与 latest 同一进程、相隔约 span 的样本。
 // 优先「最新的一个 ≤ latest-span」; 没有时退最老的同进程样本(要求 ≥60s)。
-func powerWindow(ring []powerSample, name string, latest powerSample, span time.Duration) (dTicks, dSlices uint64, dt float64, ok bool) {
+func powerWindow(ring []powerSample, name string, latest powerSample, span time.Duration) (dTicks, dSlices uint64, dt float64, schedOK, ok bool) {
 	cur, have := latest.Procs[name]
 	if !have {
 		return
@@ -227,7 +255,7 @@ func powerWindow(ring []powerSample, name string, latest powerSample, span time.
 		if !h || p.PID != cur.PID || p.Start != cur.Start || !s.At.Before(latest.At) {
 			continue
 		}
-		if latest.At.Sub(s.At) >= span {
+		if sampleElapsed(*s, latest) >= span {
 			base = s
 			break
 		}
@@ -236,7 +264,7 @@ func powerWindow(ring []powerSample, name string, latest powerSample, span time.
 		for i := 0; i < len(ring); i++ {
 			s := &ring[i]
 			p, h := s.Procs[name]
-			if h && p.PID == cur.PID && p.Start == cur.Start && latest.At.Sub(s.At) >= time.Minute {
+			if h && p.PID == cur.PID && p.Start == cur.Start && sampleElapsed(*s, latest) >= time.Minute {
 				base = s
 				break
 			}
@@ -250,11 +278,11 @@ func powerWindow(ring []powerSample, name string, latest powerSample, span time.
 		return
 	}
 	dTicks = cur.Ticks - p.Ticks
-	if cur.Slices >= p.Slices {
+	if schedOK = validScheduleDelta(p, cur); schedOK {
 		dSlices = cur.Slices - p.Slices
 	}
-	dt = latest.At.Sub(base.At).Seconds()
-	return dTicks, dSlices, dt, dt > 0
+	dt = sampleElapsed(*base, latest).Seconds()
+	return dTicks, dSlices, dt, schedOK, dt > 0
 }
 
 func round3(f float64) float64 { return float64(int64(f*1000+0.5)) / 1000 }
@@ -267,27 +295,30 @@ func cpuPct(dTicks uint64, dt float64) float64 {
 }
 
 type powerProcView struct {
-	Name          string  `json:"name"`
-	Label         string  `json:"label"`
-	PID           int     `json:"pid"`
-	Alive         bool    `json:"alive"`
-	CPU5m         float64 `json:"cpu_pct_5m"`
-	CPU1h         float64 `json:"cpu_pct_1h"`
-	CPUSinceStart float64 `json:"cpu_pct_since_start"`
-	CPUSecPerHour float64 `json:"cpu_sec_per_hour"`
-	Basis         string  `json:"basis"` // 1h | 5m | since_start | none
-	WakeupsPerMin float64 `json:"wakeups_per_min"`
-	RSSKB         int64   `json:"rss_kb"`
-	Window5mS     int64   `json:"window_5m_s"`
-	Window1hS     int64   `json:"window_1h_s"`
+	Name              string  `json:"name"`
+	Label             string  `json:"label"`
+	PID               int     `json:"pid"`
+	Alive             bool    `json:"alive"`
+	CPU5m             float64 `json:"cpu_pct_5m"`
+	CPU1h             float64 `json:"cpu_pct_1h"`
+	CPUSinceStart     float64 `json:"cpu_pct_since_start"`
+	CPUSecPerHour     float64 `json:"cpu_sec_per_hour"`
+	Basis             string  `json:"basis"`           // 1h | 5m | since_start | none
+	WakeupsPerMin     float64 `json:"wakeups_per_min"` // 保留旧字段名，单位是线程调度次数/分钟
+	ScheduleAvailable bool    `json:"schedule_available"`
+	RSSKB             int64   `json:"rss_kb"`
+	Window5mS         int64   `json:"window_5m_s"`
+	Window1hS         int64   `json:"window_1h_s"`
 }
 
 type powerTotal struct {
-	CPU5m         float64 `json:"cpu_pct_5m"`
-	CPU1h         float64 `json:"cpu_pct_1h"`
-	CPUSecPerHour float64 `json:"cpu_sec_per_hour"`
-	WakeupsPerMin float64 `json:"wakeups_per_min"`
-	RSSKB         int64   `json:"rss_kb"`
+	CPUAvailable      bool    `json:"cpu_available"`
+	CPU5m             float64 `json:"cpu_pct_5m"`
+	CPU1h             float64 `json:"cpu_pct_1h"`
+	CPUSecPerHour     float64 `json:"cpu_sec_per_hour"`
+	WakeupsPerMin     float64 `json:"wakeups_per_min"` // 保留旧字段名，单位是线程调度次数/分钟
+	ScheduleAvailable bool    `json:"schedule_available"`
+	RSSKB             int64   `json:"rss_kb"`
 }
 
 type powerLevelView struct {
@@ -310,6 +341,9 @@ func powerProcViews(ring []powerSample) ([]powerProcView, powerTotal) {
 	}
 	latest := ring[len(ring)-1]
 	hist := ring[:len(ring)-1]
+	// httpd 是采样者，必须可见。短暂重启或刚上线的进程不能用启动以来的均值冒充近期窗口。
+	_, tot.CPUAvailable = latest.Procs["hnc_httpd"]
+	tot.ScheduleAvailable = tot.CPUAvailable
 	for _, d := range powerProcDefs {
 		v := powerProcView{Name: d.Name, Label: d.Label, Basis: "none"}
 		cur, ok := latest.Procs[d.Name]
@@ -320,13 +354,16 @@ func powerProcViews(ring []powerSample) ([]powerProcView, powerTotal) {
 		v.PID, v.Alive, v.RSSKB = cur.PID, true, cur.RSSKB
 		tot.RSSKB += cur.RSSKB
 		var p5, p1, ps float64
-		if dT, dS, dt, ok := powerWindow(hist, d.Name, latest, powerSampleEvery); ok {
+		if dT, dS, dt, schedOK, ok := powerWindow(hist, d.Name, latest, powerSampleEvery); ok {
+			v.ScheduleAvailable = schedOK
 			p5, v.Window5mS = cpuPct(dT, dt), int64(dt)
 			v.WakeupsPerMin = round2(float64(dS) / dt * 60)
 			tot.CPU5m += p5
 			tot.WakeupsPerMin += float64(dS) / dt * 60
 		}
-		if dT, _, dt, ok := powerWindow(hist, d.Name, latest, time.Hour); ok {
+		tot.CPUAvailable = tot.CPUAvailable && v.Window5mS >= 60
+		tot.ScheduleAvailable = tot.ScheduleAvailable && v.ScheduleAvailable
+		if dT, _, dt, _, ok := powerWindow(hist, d.Name, latest, time.Hour); ok {
 			p1, v.Window1hS = cpuPct(dT, dt), int64(dt)
 			tot.CPU1h += p1
 		}
@@ -362,15 +399,18 @@ type powerLevelAcc struct {
 }
 
 func powerAccumulate(acc map[string]*powerLevelAcc, prev, cur powerSample) {
-	dt := cur.At.Sub(prev.At).Seconds()
+	dt := sampleElapsed(prev, cur).Seconds()
 	if dt <= 0 || prev.Level == "" {
+		return
+	}
+	if len(cur.Procs) == 0 || len(cur.Procs) != len(prev.Procs) {
 		return
 	}
 	var dT uint64
 	for name, c := range cur.Procs {
 		p, ok := prev.Procs[name]
 		if !ok || p.PID != c.PID || p.Start != c.Start || c.Ticks < p.Ticks {
-			continue
+			return
 		}
 		dT += c.Ticks - p.Ticks
 	}
@@ -426,13 +466,57 @@ func powerTips(a Activity, procs []powerProcView, tot powerTotal, f loopFlags) [
 	}
 	for _, p := range procs {
 		if p.Name == "hnc_dpid" && a.Known && !a.HotspotActive && p.CPU5m >= 1 {
-			tips = append(tips, fmt.Sprintf("热点未开时 dpid 仍占 %.1f%% CPU, 可在 DPI 设置里关闭「本机流量归因」", p.CPU5m))
+			tips = append(tips, fmt.Sprintf("热点未开时 dpid 仍占 %.1f%% CPU, 可检查「分析 → DPI 与自训」的本机采集设置", p.CPU5m))
 		}
 	}
 	if len(tips) == 0 {
-		tips = append(tips, "功耗正常: 后台循环已按热点/设备/屏幕状态自动降频")
+		tips = append(tips, "当前采样进程的 CPU 负载在正常范围内")
 	}
 	return tips
+}
+
+// 自检、健康卡和实时接口共用有效性标准。状态来自采样时间，不能用请求时间替代。
+func powerSampleIssue(now time.Time, at, count int64, valid bool) string {
+	switch {
+	case at <= 0 || at > now.Unix() || count < 0:
+		return "power_stats_invalid"
+	case now.Unix()-at > int64(powerSampleMaxAge/time.Second):
+		return "power_stats_stale"
+	case count < 2 || !valid:
+		return "power_stats_pending"
+	default:
+		return ""
+	}
+}
+
+func readPowerTotals(m map[string]any, now time.Time) (powerTotal, string) {
+	var t powerTotal
+	if m == nil {
+		return t, "power_stats_missing"
+	}
+	total, _ := m["total"].(map[string]any)
+	at, okAt := toInt64(m["sampled_at"])
+	n, okCount := toInt64(m["samples"])
+	cpu, okCPU := total["cpu_sec_per_hour"].(float64)
+	valid, okValid := total["cpu_available"].(bool)
+	if !okAt || !okCount || !okCPU || cpu < 0 || !okValid {
+		return t, "power_stats_invalid"
+	}
+	if issue := powerSampleIssue(now, at, n, valid); issue != "" {
+		return t, issue
+	}
+	t.CPUAvailable, t.CPUSecPerHour = true, cpu
+	if rate, ok := total["wakeups_per_min"].(float64); ok && rate >= 0 && total["schedule_available"] == true {
+		t.ScheduleAvailable, t.WakeupsPerMin = true, rate
+	}
+	return t, ""
+}
+
+var powerIssueText = map[string]string{
+	"power_stats_missing": "暂无后台负载样本",
+	"power_stats_invalid": "后台负载样本字段异常或时间无效",
+	"power_stats_stale":   "后台负载样本已过期",
+	"power_stats_pending": "有效样本不足，等待下一次后台负载采样",
 }
 
 // ─── 采样器 + API ─────────────────────────────────────────────────
@@ -479,6 +563,11 @@ func (s *server) powerReport(now time.Time) map[string]interface{} {
 	if len(ring) > 0 {
 		sampledAt = ring[len(ring)-1].Wall
 	}
+	issue := powerSampleIssue(now, sampledAt, int64(len(ring)), tot.CPUAvailable)
+	tips := []string{powerIssueText[issue]}
+	if issue == "" {
+		tips = powerTips(a, procs, tot, f)
+	}
 	loops := powerLoopsView(a, f, now)
 	// 镜像条目里只有 shell 知道的状态: offload guard 兜底中时永远 60s 重申
 	if g := readOffloadGuard(s.hncDir); g != nil && g["fallback_active"] == true {
@@ -501,7 +590,9 @@ func (s *server) powerReport(now time.Time) map[string]interface{} {
 		"total":            tot,
 		"by_level":         levels,
 		"loops":            loops,
-		"tips":             powerTips(a, procs, tot, f),
+		"tips":             tips,
+		"available":        issue == "",
+		"reason_code":      issue,
 		"watchdog_actions": readWatchdogActionsRaw(s.hncDir, now), // v5.28 A2: 看门狗动作记账转出(nil = 无数据)
 	}
 }
@@ -563,17 +654,21 @@ func (s *server) apiPower(w http.ResponseWriter, r *http.Request) {
 func scPowerItem(c *scCtx) scItem {
 	it := scItem{ID: "power", Label: "功耗"}
 	m := c.readJSON(c.hnc("run", "power_stats.json"))
-	if m == nil {
-		it.Status, it.Value = scInfo, "暂无数据"
-		it.Detail = "httpd 启动后立即采第一份样本, 5 分钟后才有 CPU 占比"
+	tot, issue := readPowerTotals(m, c.env.Now())
+	if issue != "" {
+		it.Status, it.Value = scInfo, powerIssueText[issue]
+		it.Detail = "每 5 分钟自动采样，可在守护进程功耗自测中手动刷新"
 		return it
 	}
-	tot, _ := m["total"].(map[string]interface{})
-	sph, _ := tot["cpu_sec_per_hour"].(float64)
-	wk, _ := tot["wakeups_per_min"].(float64)
+	sph := tot.CPUSecPerHour
 	label := asString(m["level_label"])
 	it.Status = scOK
-	it.Value = fmt.Sprintf("约 %.0f CPU 秒/小时 · 唤醒 %.0f 次/分钟", sph, wk)
+	it.Value = fmt.Sprintf("约 %.0f CPU 秒/小时", sph)
+	if tot.ScheduleAvailable {
+		it.Value += fmt.Sprintf(" · 线程调度 %.0f 次/分钟", tot.WakeupsPerMin)
+	} else {
+		it.Value += " · 线程调度数据不可用"
+	}
 	if label != "" {
 		it.Value += " · " + label
 	}
@@ -594,10 +689,6 @@ func scPowerItem(c *scCtx) scItem {
 	if sph >= powerWarnSecPerHour {
 		it.Status = scWarn
 		it.Fix = "打开「功耗」详情(/api/power)查看占用最多的进程与各循环当前间隔"
-	}
-	if samples, _ := m["samples"].(float64); samples < 2 {
-		it.Status = scInfo
-		it.Detail = strings.TrimSpace(it.Detail + "(样本不足, 数值仅供参考)")
 	}
 	return it
 }

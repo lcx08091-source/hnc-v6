@@ -17,7 +17,7 @@
 //   2. Parse line-by-line: each `ident=...uid=N` marks a new section,
 //      followed by 1+ NetworkStatsHistory bucket lines (st= rb= rp= tb= tp=).
 //   3. Per uid, sum rb (rx_bytes) and tb (tx_bytes) across ALL buckets
-//      and ALL ident/set/tag groups.
+//      and only untagged ident/set groups.
 //   4. Return cumulative-since-boot counters.
 
 package bytestats
@@ -26,11 +26,11 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -138,15 +138,39 @@ func (s *DumpsysSampler) runOnce() (map[int]ByteCounts, error) {
 	// 完整保留宿主环境变量(BOOTCLASSPATH / SYSTEMSERVERCLASSPATH / ANDROID_*), 严禁清空。
 	cmd.Env = os.Environ()
 	safeexec.Harden(cmd, 2*time.Second)
-	out, err := cmd.Output()
+	out, err := cmd.StdoutPipe()
 	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("dumpsys exec: %w", err)
 	}
+	stop := context.AfterFunc(ctx, func() { _ = out.Close() })
+	defer stop()
+	totals, readErr := parseNetstats(out)
+	if readErr != nil {
+		cancel()
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if waitErr != nil {
+		return nil, fmt.Errorf("dumpsys exec: %w", waitErr)
+	}
+	return totals, nil
+}
 
+// 流式读取并设置总量及单行上限，不能将截断的流量数据当作成功样本。
+const netstatsMaxBytes = 32 << 20
+
+var tagRE = regexp.MustCompile(`(?:^|\s)tag=(\S+)`)
+
+func parseNetstats(r io.Reader) (map[int]ByteCounts, error) {
+	input := &io.LimitedReader{R: r, N: netstatsMaxBytes + 1}
 	totals := make(map[int]ByteCounts, 256)
-	scanner := bufio.NewScanner(strings.NewReader(string(out)))
-	// Bump scanner buffer — dumpsys output has long ident= lines.
-	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
+	scanner := bufio.NewScanner(input)
+	scanner.Buffer(make([]byte, 64<<10), 1<<20)
 
 	currentUID := -1
 	uidActive := false
@@ -165,6 +189,14 @@ func (s *DumpsysSampler) runOnce() (map[int]ByteCounts, error) {
 			if uid < 0 {
 				uidActive = false
 				continue
+			}
+			// 非零 tag 是 UID 总量中的子集，叠加会重复计量。
+			if tag := tagRE.FindStringSubmatch(line); tag != nil {
+				n, err := strconv.ParseUint(tag[1], 0, 64)
+				if err != nil || n != 0 {
+					uidActive = false
+					continue
+				}
 			}
 			currentUID = uid
 			uidActive = true
@@ -188,7 +220,10 @@ func (s *DumpsysSampler) runOnce() (map[int]ByteCounts, error) {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return totals, fmt.Errorf("dumpsys output scan: %w", err)
+		return nil, fmt.Errorf("dumpsys output scan: %w", err)
+	}
+	if input.N == 0 {
+		return nil, fmt.Errorf("dumpsys netstats 超出读取上限")
 	}
 	return totals, nil
 }

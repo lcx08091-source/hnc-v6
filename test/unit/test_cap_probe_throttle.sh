@@ -10,6 +10,22 @@ cap_stub() {
 cap_calls() { [ -f "$HNC_TEST_DIR/run/cap_calls" ] && wc -l < "$HNC_TEST_DIR/run/cap_calls" | tr -d ' ' || echo 0; }
 cap_run() { HNC_DIR="$HNC_TEST_DIR" sh "$HNC_TEST_DIR/bin/watchdog.sh" action capability_probe "$1" >/dev/null 2>&1; }
 
+test_start "cap_probe: 暂停期间已派发的看门狗动作不能继续执行"
+mock_setup; cap_stub
+echo pausing > "$HNC_TEST_DIR/data/hnc.paused"
+cap_run wlan2; rc=$?
+assert_eq "1" "$rc" "暂停应打断动作" && assert_eq "0" "$(cap_calls)" "不能继续能力探测" && test_pass
+mock_teardown
+
+test_start "cap_probe: 明确指定 wlan0 供本次能力探测，不回填接口缓存"
+mock_setup; cap_stub
+echo 'echo "$HNC_PROBE_IFACE" > "$HNC/run/probe_iface"' >> "$HNC_TEST_DIR/bin/capability_probe.sh"
+rm -f "$HNC_TEST_DIR/run/iface.cache"
+cap_run wlan0
+assert_eq "wlan0" "$(cat "$HNC_TEST_DIR/run/probe_iface" 2>/dev/null)" "本次仍探测 wlan0" \
+    && assert_eq "" "$(cat "$HNC_TEST_DIR/run/iface.cache" 2>/dev/null)" "不持久化 wlan0" && test_pass
+mock_teardown
+
 test_start "cap_probe: 同一网卡 2 分钟前测过 → 不重测(旧版 30 秒节流会每分钟重测)"
 mock_setup; cap_stub
 echo "$(( $(date +%s) - 120 ))" > "$HNC_TEST_DIR/run/capability_probe_last"  # 旧格式, 新旧代码都能解析

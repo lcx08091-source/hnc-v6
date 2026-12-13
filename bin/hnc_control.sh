@@ -1,0 +1,150 @@
+#!/system/bin/sh
+# 本机 root 暂停/恢复入口，由管理器直接执行。后端退出后仍可用，绝不挂到 HTTP API。
+# 标记放 data/ 而非 tmpfs。写入 pausing 即禁自启，确认清理完成后才改为 paused。
+umask 077
+BIN_DIR=$(cd "${0%/*}" && pwd) || exit 1
+MODDIR=${BIN_DIR%/bin}
+HNC_DIR=${HNC_DIR:-/data/local/hnc}
+RUN="$HNC_DIR/run"
+DATA_DIR="$HNC_DIR/data"
+PAUSE_FILE="$DATA_DIR/hnc.paused"
+LOCK="$DATA_DIR/hnc_control.lock"
+[ -r "$BIN_DIR/hnc_env.sh" ] && . "$BIN_DIR/hnc_env.sh"
+
+# 只返回预定义文案，不把服务错误、日志或调用者参数带入 JSON。
+reply() {
+    local paused=false ok=true rc=0
+    [ -f "$PAUSE_FILE" ] && paused=true
+    if [ -n "${2:-}" ]; then ok=false; rc=1; fi
+    printf '{"ok":%s,"state":"%s","paused":%s,"error":"%s"}\n' "$ok" "$1" "$paused" "${2:-}"
+    exit "$rc"
+}
+if [ "${HNC_TEST_MODE:-}" != 1 ]; then
+    [ "$(id -u)" = 0 ] || reply error '需要本机 root 权限'
+    [ "$HNC_DIR" = /data/local/hnc ] || reply error '运行目录异常'
+fi
+[ -r "$BIN_DIR/hnc_proc.sh" ] || reply error '缺少进程检查工具'
+. "$BIN_DIR/hnc_proc.sh"
+
+running() {
+    local watchdog_pid
+    pidfile_pid_matches "$RUN/httpd.pid" hnc_httpd || return 1
+    watchdog_pid=$(cat "$RUN/watchdog.pid" 2>/dev/null) || return 1
+    hnc_pid_for_role "$watchdog_pid" watchdog
+}
+fully_stopped() {
+    local d
+    # 仅暂停核验时枚举进程，覆盖 PID 文件丢失、启动器及后台哨兵。
+    [ -d "$HNC_PROC_ROOT" ] || return 1
+    for d in "$HNC_PROC_ROOT"/[0-9]*; do
+        hnc_identify_service "${d##*/}" && return 1
+    done
+    return 0
+}
+ready() {
+    running || return 1
+    local response
+    if command -v curl >/dev/null 2>&1; then
+        response=$(curl -q -fsS --noproxy '*' --max-time 2 http://127.0.0.1:8444/api/health 2>/dev/null) || return 1
+    else
+        # 部分 Android 系统只提供 toybox nc，不发送任何管理密钥。
+        response=$(printf 'GET /api/health HTTP/1.0\r\nHost: 127.0.0.1:8444\r\nConnection: close\r\n\r\n' |
+            timeout 3 nc -w 2 127.0.0.1 8444 2>/dev/null) || return 1
+        case "$response" in 'HTTP/1.'?' 200 '*) ;; *) return 1 ;; esac
+    fi
+    printf '%s\n' "$response" | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'
+}
+write_pause() {
+    printf '%s\n' "$1" > "$PAUSE_FILE.tmp.$$" && mv -f "$PAUSE_FILE.tmp.$$" "$PAUSE_FILE" ||
+        reply error '无法保存暂停状态，请检查存储空间'
+}
+
+case "${1:-}" in
+    status)
+        if [ -d "$LOCK" ]; then
+            owner=$(cat "$LOCK/pid" 2>/dev/null)
+            case "$owner" in ''|*[!0-9]*|0|1) ;; *)
+                if kill -0 "$owner" 2>/dev/null; then
+                    case "$(cat "$LOCK.action" 2>/dev/null)" in
+                        pause) reply pausing ;;
+                        resume) reply resuming ;;
+                    esac
+                fi ;;
+            esac
+        fi
+        if [ -f "$PAUSE_FILE" ]; then
+            [ "$(cat "$PAUSE_FILE")" = paused ] && fully_stopped && reply paused
+            reply error '暂停未完成，请重试暂停或恢复服务'
+        fi
+        running && reply running
+        reply stopped ;;
+    pause|resume) ;;
+    *) reply error '用法：hnc_control.sh pause|resume|status' ;;
+esac
+
+[ -d "$DATA_DIR" ] || reply error '未找到 HNC 数据目录'
+[ -r "$BIN_DIR/hnc_lock.sh" ] || reply error '缺少锁管理工具'
+. "$BIN_DIR/hnc_lock.sh"
+# 复用已有的僵尸锁判定。独立锁不放 run/，防止被清理脚本删除。
+if ! mkdir "$LOCK" 2>/dev/null; then
+    _try_reclaim_stale "$LOCK" && mkdir "$LOCK" 2>/dev/null || reply error '有其他启停操作正在进行，请稍后重试'
+fi
+trap 'rm -f "$LOCK/pid" "$LOCK.action" "$PAUSE_FILE.tmp.$$"; rmdir "$LOCK" 2>/dev/null' EXIT
+trap 'exit 1' HUP INT TERM
+echo "$$" > "$LOCK/pid" && echo "$1" > "$LOCK.action" || reply error '无法记录启停操作'
+
+perform_pause() {
+    [ -r "$BIN_DIR/cleanup.sh" ] || reply error '缺少暂停清理工具'
+    write_pause pausing
+    # 升级观察期内，显式停机不能算作守护进程异常退出。
+    rm -f "$DATA_DIR/rollback.lastpid_httpd" "$DATA_DIR/rollback.lastpid_watchdog"
+    HNC_DIR="$HNC_DIR" HNC_ALLOW_FULL_STOP=1 sh "$BIN_DIR/cleanup.sh" all >/dev/null 2>&1 ||
+        reply error '暂停清理未通过核验，请重试或查看 service.log'
+    fully_stopped || reply error '仍有 HNC 进程，请重试暂停'
+    write_pause paused
+}
+
+if [ "$1" = pause ]; then
+    if [ "$(cat "$PAUSE_FILE" 2>/dev/null)" = paused ] && fully_stopped; then reply paused; fi
+    perform_pause
+    reply paused
+fi
+
+# 从运行目录手动执行时只回到已安装模块，不从缓存或 modules_update 执行。
+[ "$MODDIR" = "$HNC_DIR" ] && [ "${HNC_TEST_MODE:-}" != 1 ] && MODDIR=/data/adb/modules/hotspot_net_ctl
+[ -f "$MODDIR/service.sh" ] && [ ! -e "$MODDIR/disable" ] && [ ! -e "$MODDIR/remove" ] ||
+    reply error '请先安装并启用 HNC 模块'
+was_paused=0
+if [ -f "$PAUSE_FILE" ]; then
+    was_paused=1
+else
+    ready && reply running
+    # 正常开机或此前控制器异常退出时，不能与后台启动脚本并发。
+    starter=$(cat "$RUN/service.pid" 2>/dev/null)
+    hnc_pid_for_role "$starter" service && reply error '服务仍在启动，请稍后检查'
+fi
+resume_failed() {
+    # 仅在原本暂停时回滚，避免意外停止用户此前已运行的服务。
+    [ "$was_paused" != 1 ] || perform_pause
+    reply error "$1"
+}
+mkdir -p "$HNC_DIR/logs" || reply error '无法创建日志目录'
+rm -f "$PAUSE_FILE" || reply error '无法解除暂停'
+HNC_RESUME=1 nohup sh "$MODDIR/service.sh" </dev/null >>"$HNC_DIR/logs/service.log" 2>&1 &
+starter=$!
+# 仅在初始化脚本完成且健康检查成功后报告运行。释放控制锁前处理失败。
+i=0
+while kill -0 "$starter" 2>/dev/null; do
+    [ "$i" -lt 30 ] || resume_failed '启动超时，请查看 service.log'
+    sleep 1
+    i=$((i + 1))
+done
+wait "$starter" || resume_failed '服务启动失败，请查看 service.log'
+# 慢机上 httpd 可能刚开始监听，留出短暂的就绪窗口。
+i=0
+while [ "$i" -lt 3 ]; do
+    ready && reply running
+    i=$((i + 1))
+    [ "$i" -ge 3 ] || sleep 1
+done
+resume_failed '服务未通过健康检查，请查看 service.log'

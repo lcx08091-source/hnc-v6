@@ -159,43 +159,24 @@ func (s *EBPFSampler) Sample() (map[int]ByteCounts, error) {
 	}
 	out := make(map[int]ByteCounts, 256)
 
-	key, next := &s.key, &s.next // v5.12: 堆上缓冲区, 见结构体注释
-	*key, *next = netdStatsKey{}, netdStatsKey{}
-	first := true
-
-	for {
-		var keyPtr unsafe.Pointer
-		if first {
-			keyPtr = nil // BPF_MAP_GET_NEXT_KEY with NULL = start at first
-		} else {
-			keyPtr = unsafe.Pointer(key)
-		}
-		err := bpfMapGetNextKeyCall(s.fd, keyPtr, unsafe.Pointer(next))
-		if err == syscall.ENOENT {
-			// End of map.
-			break
-		}
-		if err != nil {
-			return out, fmt.Errorf("bpf(BPF_MAP_GET_NEXT_KEY): %w", err)
-		}
-
+	walk := newMapWalk(s.fd, &s.key, &s.next)
+	for walk.advance() {
 		s.val = netdStatsValue{}
-		err = bpfMapLookupElemCall(s.fd, unsafe.Pointer(next), unsafe.Pointer(&s.val))
+		err := bpfMapLookupElemCall(s.fd, unsafe.Pointer(&s.next), unsafe.Pointer(&s.val))
 		val := s.val
-		if err != nil {
-			*key = *next
-			first = false
+		if err == syscall.ENOENT {
 			continue
+		}
+		if err != nil {
+			return nil, err
 		}
 
 		// Filter out special negative sentinel UIDs (-1 / -5 cast to uint32 > 100_000_000)
 		// before casting to int so 32-bit ARM and 64-bit ARM64 behave identically.
-		if next.UID > 100_000_000 {
-			*key = *next
-			first = false
+		if s.next.UID > 100_000_000 {
 			continue
 		}
-		uid := int(next.UID)
+		uid := int(s.next.UID)
 
 		bc := out[uid]
 		bc.RxBytes += val.RxBytes
@@ -203,11 +184,11 @@ func (s *EBPFSampler) Sample() (map[int]ByteCounts, error) {
 		bc.TxBytes += val.TxBytes
 		bc.TxPackets += val.TxPackets
 		out[uid] = bc
-
-		*key = *next
-		first = false
 	}
 
+	if walk.err != nil {
+		return nil, walk.err
+	}
 	return out, nil
 }
 

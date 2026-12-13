@@ -1514,6 +1514,9 @@ func simDeviceAction(d *simDevice, action string, p map[string]string) actionRes
 		if !ok {
 			return simBad("loss_pct out of range (0-100)")
 		}
+		if (delay > 0 || jit > 0 || loss > 0) && len(d.AppLimits) > 0 {
+			return actionResp{Error: "conflict", Detail: "请先清除该设备的单应用限速，再开启弱网模拟。"}
+		}
 		if (delay > 0 || jit > 0 || loss > 0) && d.AppQoS {
 			return actionResp{OK: false, Error: "conflict", Detail: "这台设备开着按应用分优先级; 两者都要占用下行队列, 先关掉它再设延迟"}
 		}
@@ -1635,6 +1638,9 @@ func simDeviceAction(d *simDevice, action string, p map[string]string) actionRes
 		rate, err := strconv.ParseFloat(strings.TrimSpace(p["down_mbps"]), 64)
 		if err != nil || math.IsNaN(rate) || rate < 0 || rate > 10000 {
 			return simBad("down_mbps must be 0..10000")
+		}
+		if rate > 0 && (d.DelayMs > 0 || d.JitterMs > 0 || d.LossPct > 0) {
+			return appLimitDelayConflict()
 		}
 		if rate == 0 {
 			delete(d.AppLimits, appID)

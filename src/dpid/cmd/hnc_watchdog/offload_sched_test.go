@@ -381,8 +381,9 @@ func TestOffloadIdleCleanupAndZeroWakePause(t *testing.T) {
 
 	offloadRunDir = tmp
 	offloadGuardStatusPath = filepath.Join(tmp, "offload_guard.json")
-	curState := wdState{kind: StateIdle}
-	offloadStateFn = func() wdState { return curState }
+	var curState atomic.Pointer[wdState]
+	curState.Store(&wdState{kind: StateIdle})
+	offloadStateFn = func() wdState { return *curState.Load() }
 	offloadFirstDelayDur = 0
 	clsactEveryDur = 20 * time.Millisecond
 	clsactTargetFn = func() string { return "" }
@@ -435,6 +436,11 @@ func TestOffloadIdleCleanupAndZeroWakePause(t *testing.T) {
 		defer close(doneClsact)
 		clsactLoop()
 	}()
+	defer func() {
+		close(localStop)
+		<-doneOffload
+		<-doneClsact
+	}()
 
 	time.Sleep(60 * time.Millisecond)
 	if got := planCount.Load(); got != 0 {
@@ -442,7 +448,7 @@ func TestOffloadIdleCleanupAndZeroWakePause(t *testing.T) {
 	}
 
 	// 3. 模拟热点开启切换至 ACTIVE 并调用 wakeOffloadSched() → 立即唤醒跑首轮 plan!
-	curState = wdState{kind: stateActive, iface: "wlan2"}
+	curState.Store(&wdState{kind: stateActive, iface: "wlan2"})
 	wakeOffloadSched()
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) && planCount.Load() == 0 {
@@ -451,10 +457,6 @@ func TestOffloadIdleCleanupAndZeroWakePause(t *testing.T) {
 	if got := planCount.Load(); got == 0 {
 		t.Fatal("wakeOffloadSched 后应立即唤醒 offloadLoop 执行 plan")
 	}
-
-	close(localStop)
-	<-doneOffload
-	<-doneClsact
 }
 
 func TestOffloadFirstDelayImmediateWakeOnHotspotStart(t *testing.T) {
@@ -497,6 +499,10 @@ func TestOffloadFirstDelayImmediateWakeOnHotspotStart(t *testing.T) {
 		defer close(done)
 		offloadLoop()
 	}()
+	defer func() {
+		close(localStop)
+		<-done
+	}()
 
 	time.Sleep(40 * time.Millisecond)
 	if got := planCount.Load(); got != 0 {
@@ -518,7 +524,4 @@ func TestOffloadFirstDelayImmediateWakeOnHotspotStart(t *testing.T) {
 	if took := time.Since(wakeStart); took > 500*time.Millisecond {
 		t.Fatalf("expected sub-second wake from 20s first delay, took %v", took)
 	}
-
-	close(localStop)
-	<-done
 }

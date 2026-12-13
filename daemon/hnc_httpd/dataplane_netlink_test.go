@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -772,13 +773,34 @@ func TestOrthogonalMarkAndHTBHexMinorAllMidsLocked(t *testing.T) {
 
 // ── 5. Wave 4 红队闭环单测: HNC_STATS 幂等补齐、二级子树保护、pref 50/51 清理与跨进程锁 ──
 
+// 每个用例使用独立的真实异步队列。同步提交一个空任务，等到此前入队的副作用
+// 都已返回再读取文件或恢复测试桩，避免依赖其他用例是否碰巧初始化过全局中枢。
+func nativeSideEffectBarrier(t *testing.T, dir string) func() {
+	t.Helper()
+	prev := defaultGlobalHub.Load()
+	hub := NewCoreHub(&server{hncDir: dir})
+	defaultGlobalHub.Store(hub)
+	wait := func() {
+		t.Helper()
+		if err := hub.DataplaneBulkhead.Execute(context.Background(), 10*time.Second, func(context.Context) error { return nil }); err != nil {
+			t.Fatalf("等待数据面副作用完成失败: %v", err)
+		}
+	}
+	t.Cleanup(func() {
+		defer defaultGlobalHub.Store(prev)
+		defer hub.Close()
+		wait()
+	})
+	return wait
+}
+
 func TestWave4EnsureNativeIPv4StatsRuleAndHooks(t *testing.T) {
 	origRunner := nativeIptCmdRunner
 	origBPF := nativeBPFDirPath
-	defer func() {
+	t.Cleanup(func() {
 		nativeIptCmdRunner = origRunner
 		nativeBPFDirPath = origBPF
-	}()
+	})
 
 	existing := map[string]bool{}
 	var calls []string
@@ -852,7 +874,9 @@ func TestWave4EnsureNativeIPv4StatsRuleAndHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HNC_TEST_MODE", "1")
+	wait := nativeSideEffectBarrier(t, dir)
 	syncNativeDataplaneSideEffects(dir, "AA:BB:CC:DD:EE:05")
+	wait()
 	if _, err := os.Stat(clsactMarker); err != nil {
 		t.Fatalf("expected hnc_clsact_sync.sh to be triggered when bpf dir exists: %v", err)
 	}
@@ -1212,6 +1236,7 @@ func TestRC10RulesStoreZeroByteRecoveryAndAllocMidDefault(t *testing.T) {
 
 func TestRC10NativeRuleSetPresetRollback19eXXAndBlacklistSync(t *testing.T) {
 	dir := setupNativeTierTestEnv(t, "")
+	wait := nativeSideEffectBarrier(t, dir)
 	mac := "aa:bb:cc:dd:ee:05"
 
 	origResolve := nlResolveIfaceIndexFn
@@ -1271,6 +1296,7 @@ func TestRC10NativeRuleSetPresetRollback19eXXAndBlacklistSync(t *testing.T) {
 	if n := syncPendingOnlineDeviceLimits(dir); n != 1 {
 		t.Fatalf("expected 1 pending online device limit synced, got %d", n)
 	}
+	wait()
 	dmSynced, _, _ := rulesStore.GetDeviceMap(dir, mac)
 	if anyToRuleBool(dmSynced["limit_pending_sync"]) || len(upsertedRates) < 2 {
 		t.Fatalf("expected limit_pending_sync cleared and down+up HTB applied, dm=%+v rates=%v", dmSynced, upsertedRates)
@@ -1310,6 +1336,7 @@ func TestRC10NativeRuleSetPresetRollback19eXXAndBlacklistSync(t *testing.T) {
 	if !tryNativeRuleClear(dir, mac) {
 		t.Fatal("tryNativeRuleClear with secondary app_limits owner failed")
 	}
+	wait()
 	if len(sent9eMsgs) != 1 {
 		t.Fatalf("expected 1 in-place 1:9eXX HTB upsert message, got %d", len(sent9eMsgs))
 	}
@@ -1532,4 +1559,3 @@ func TestRC10UntetheredFakeIPRejectStudioProtoAndSPLTPortIsolation(t *testing.T)
 		t.Fatalf("apiSelfStudio missing top-level prototype_apps: %+v", studioResp)
 	}
 }
-

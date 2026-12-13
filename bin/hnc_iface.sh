@@ -474,12 +474,16 @@ EOF
             echo "$HI_IFACE" > "$_HI_RUN/hotspot_iface.tmp.$$" 2>/dev/null && mv -f "$_HI_RUN/hotspot_iface.tmp.$$" "$_HI_RUN/hotspot_iface" 2>/dev/null
             _hi_log "hotspot iface -> $HI_IFACE (method=$HI_METHOD usb=[${usb_t# }] bt=[${bt_t# }] upstream=$up)"
         fi
-        [ "$HI_IFACE" != wlan0 ] && echo "$HI_IFACE" > "$_HI_RUN/iface.cache" 2>/dev/null
+        if [ "$HI_IFACE" != wlan0 ]; then
+            echo "$HI_IFACE" > "$_HI_RUN/iface.cache" 2>/dev/null
+        elif [ -f "$_HI_RUN/iface.cache" ]; then
+            rm -f "$_HI_RUN/iface.cache" 2>/dev/null || true
+        fi
         return 0
     fi
-    if [ -f "$_HI_RUN/hotspot_iface" ]; then
-        rm -f "$_HI_RUN/hotspot_iface" 2>/dev/null || true
-        _hi_log "hotspot off -> removed stale hotspot_iface"
+    if [ -f "$_HI_RUN/hotspot_iface" ] || [ -f "$_HI_RUN/iface.cache" ]; then
+        rm -f "$_HI_RUN/hotspot_iface" "$_HI_RUN/iface.cache" 2>/dev/null || true
+        _hi_log "hotspot off -> removed stale iface hints"
     fi
     return 1
 }

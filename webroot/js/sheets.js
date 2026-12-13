@@ -805,7 +805,7 @@ function alertAction(kind, id, mac) {
 /* ═════════════════════ v6.1.0-rc.1 一句话热点省电与健康体检单（按需拉取 · 平时 0 轮询） ═════════════════════ */
 var QH_DEF_META = {
   hotspot_forward: { title: '热点连通与转发通路', icon: 'wifi', color: 'blue', target: 'scard-hs', targetLabel: '热点设置' },
-  zero_wakeup_power: { title: '零唤醒待机与省电巡航', icon: 'bolt', color: 'green', target: 'pwr', targetLabel: '功耗自测' },
+  zero_wakeup_power: { title: '守护进程后台负载', icon: 'bolt', color: 'green', target: 'pwr', targetLabel: '功耗自测' },
   shaping_offload: { title: '限速生效与防加速绕过', icon: 'shield', color: 'orange', target: 'scard-dpv', targetLabel: '限速检验' },
   tmpfs_config: { title: '内存空间与配置完整性', icon: 'cpu', color: 'purple', target: 'json-health', targetLabel: '配置健康' }
 };
@@ -898,7 +898,7 @@ function renderQuickHealthSheet(raw, keepScroll) {
     }
     var sumObj = raw.summary && typeof raw.summary === 'object' ? raw.summary : null;
     var defaultHeadline = worst === 'ok'
-      ? '热点省电与限速状态一切健康，空闲自动零唤醒休眠'
+      ? '热点转发、后台负载和限速规则检查通过'
       : (worst === 'fail'
         ? '发现影响上网或限速的异常项，可点击下方按钮一键修复'
         : (worst === 'warn'

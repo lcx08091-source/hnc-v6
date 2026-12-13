@@ -158,7 +158,7 @@ func withNativeUnknown(t *testing.T) {
 	oldMirred, oldTargets := nlIngressMirredFn, iptTargetsPath
 	oldUnknown := nativeUnknownTotal
 	natRunDir, natDataDir = t.TempDir(), t.TempDir()
-	ifaceHintReadFn = func() (string, bool) { return "", false }
+	ifaceHintReadFn = func() (string, string, bool) { return "", "", false }
 	netInterfaceByNameFn = func(string) (*net.Interface, error) { return nil, os.ErrNotExist }
 	netIfAddrsFn = func(*net.Interface) ([]net.Addr, error) { return nil, os.ErrNotExist }
 	nlQdiscListFn = func(int) ([]nlroute.Qdisc, error) { return nil, os.ErrNotExist }
@@ -186,9 +186,9 @@ func withNativeHealthy(t *testing.T) {
 	t.Cleanup(func() {
 		nlIngressMirredFn, iptTargetsPath = oldMirred, oldTargets
 	})
-	ifaceHintReadFn = func() (string, bool) { return "wlan2", true }
+	ifaceHintReadFn = func() (string, string, bool) { return "wlan2", "", true }
 	netInterfaceByNameFn = func(name string) (*net.Interface, error) {
-		return &net.Interface{Name: name, Index: 5}, nil
+		return &net.Interface{Name: name, Index: 5, Flags: net.FlagUp}, nil
 	}
 	netIfAddrsFn = func(*net.Interface) ([]net.Addr, error) {
 		return []net.Addr{&net.IPNet{IP: net.ParseIP("192.168.43.1").To4(), Mask: net.CIDRMask(24, 32)}}, nil
@@ -414,11 +414,11 @@ const budgetNativeShTotal = 25 // capability_probe 1 + prune_dup 6 + iface_detec
 // natHintFresh 内读得到 iface, 之后过期。
 func withDetectFreshness(rec *actionRec, iface string) {
 	var last time.Time
-	ifaceHintReadFn = func() (string, bool) {
+	ifaceHintReadFn = func() (string, string, bool) {
 		if !last.IsZero() && nowFn().Sub(last) < natHintFresh {
-			return iface, true
+			return iface, "", true
 		}
-		return "", false
+		return "", "", false
 	}
 	ifaceDetectFn = func() {
 		rec.counts["iface_detect"]++
