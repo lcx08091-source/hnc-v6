@@ -3314,7 +3314,7 @@ function v6UnblockHostUidIp(uid, targetRaw, pkg, appName, triggerEl, fromUndo) {
     return api.post(V6_API.lgBlockDomain, {
       action: block ? 'block' : 'unblock', target_scope: 'host', uid: uid, dst_host: target, mac: '',
       pkg: cleanPkg, app_name: appName || '', force: false
-    }, { timeout: 9000 });
+    });
   };
   return v6CommitHostFirewall(triggerEl, function (fw) {
     var rule = fw.uid_map[String(uid)];
@@ -3407,7 +3407,7 @@ function v6BlockHostDomain(domainRaw, triggerEl, opts) {
       toast('该域名属于系统联网检测核心域，禁止拦截以免断网', 'warn');
       return true;
     }
-    if (opts.force || !(/guard_warn_confirm|共享|公共/i.test(msg) || e.status === 409)) return false;
+    if (opts.force || !/guard_warn_confirm|共享|公共/i.test(msg)) return false;
     confirmSheet('确认拦截共享域名？', '<b class="mono">' + escapeHtml(dom) +
       '</b> 可能被多款应用共用，拦截后可能影响其他应用联网。', '确认拦截').then(function (ok) {
         if (ok) v6BlockHostDomain(dom, triggerEl, { force: true, fromUndo: opts.fromUndo });
@@ -5239,7 +5239,7 @@ function v6UndoLeakBlock(undoId, fallbackHost, targetScope, triggerEl, fallbackA
   if (api && typeof api.bumpWriteGen === 'function') api.bumpWriteGen();
   V6.mutUntil.lg = Date.now() + 1500;
 
-  return busyWhile(triggerEl, api.post(V6_API.lgUndoBlock, reqBody, { timeout: 9000 })).then(function (r) {
+  return busyWhile(triggerEl, api.post(V6_API.lgUndoBlock, reqBody)).then(function (r) {
     var undoneObj = (r && r.undone && typeof r.undone === 'object') ? r.undone : r;
     var undoneId = String((undoneObj && undoneObj.id) || undoId || '').trim();
     var restoredHost = String((undoneObj && (undoneObj.dst_host || undoneObj.host || undoneObj.domain)) || fallbackHost || '').trim();
@@ -5358,7 +5358,7 @@ function v6BlockLeakDomain(evId, btn, opts) {
       V6.mutUntil.lg = Date.now() + 1500;
       var evIpSnap = Object.assign({}, ev);
 
-      return busyWhile(btn, api.post(V6_API.lgBlockDomain, hostIpPayload, { timeout: 9000 })).then(function (r) {
+      return busyWhile(btn, api.post(V6_API.lgBlockDomain, hostIpPayload)).then(function (r) {
         var dkIp = primaryHost.toLowerCase();
         var pIpLow = pureIp.toLowerCase();
         if (wantBlock) {
@@ -5483,7 +5483,7 @@ function v6BlockLeakDomain(evId, btn, opts) {
   V6.mutUntil.lg = Date.now() + 1500;
   var evSnap = Object.assign({}, ev);
 
-  return busyWhile(btn, api.post(V6_API.lgBlockDomain, reqPayload, { timeout: 9000 })).then(function (r) {
+  return busyWhile(btn, api.post(V6_API.lgBlockDomain, reqPayload)).then(function (r) {
     var skippedSharedIp = !!(wantBlock && r && r.skipped_shared_ip === true);
     var effAlsoIp = skippedSharedIp ? '' : alsoIp;
     var dk = primaryHost.toLowerCase();
@@ -5780,7 +5780,7 @@ function v6PostLeash(payload, el, msg, fromUndo) {
   }
   if (api && typeof api.bumpWriteGen === 'function') api.bumpWriteGen();
   V6.mutUntil.leash = Date.now() + 1500;
-  return busyWhile(el, api.post(V6_API.updateLeash, payload, { timeout: 8000 })).then(function (r) {
+  return busyWhile(el, api.post(V6_API.updateLeash, payload)).then(function (r) {
     v6ApplyLeashData(r || payload, true);
     v6RefreshHeroDom();
     v6RefreshActiveSubviewDom();
@@ -6492,7 +6492,7 @@ function v6BindEvents() {
         break;
       case 'subtrees-sync':
         if (api && typeof api.bumpWriteGen === 'function') api.bumpWriteGen();
-        busyWhile(actEl, api.post(V6_API.nativeSubtrees, { action: 'full_restore' }, { timeout: 8000 })).then(function (r) {
+        busyWhile(actEl, api.post(V6_API.nativeSubtrees, { action: 'full_restore' })).then(function (r) {
           var dqos = r && (r.dynamic_qos || (r.report && r.report.qos_ratios));
           if (dqos && typeof dqos === 'object') {
             var nsObj = Object.assign({}, r, { dynamic_qos: dqos });

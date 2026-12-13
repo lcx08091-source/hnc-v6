@@ -1490,6 +1490,12 @@ cases['host-firewall-owned-changes'] = async function () {
 };
 
 cases['settings-read-recovery'] = async function () {
+  const guard = load(js('settings'), ['isConflict','scBusy']);
+  for (const error of ['sync_busy','repair_busy','conflict','busy']) {
+    const e = {status:409,body:{error},message:error};
+    assert(guard.isConflict(e)===(error==='conflict'),'只有真正的设备合并冲突才允许覆盖确认');
+    assert(guard.scBusy(e)===(error==='busy'),'长操作占用不得触发额外自检轮询');
+  }
   const S = { devices: [], hotspot: {}, spark: [], cfg: {} }, requests = [];
   const api = { writeGen: 0, writeInFlight: 0, get: path => new Promise((resolve, reject) => requests.push({ path, resolve, reject })) };
   const h = loadSafe(js('core'), [
