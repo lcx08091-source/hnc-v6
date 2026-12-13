@@ -5,6 +5,7 @@ package main
 import (
 	"net"
 	"os"
+	"os/exec"
 	"strings"
 	"syscall"
 	"testing"
@@ -204,4 +205,152 @@ func runLeashPriorityGuest(t *testing.T, idx int, tc func(string) string, legacy
 	tc("filter del dev wlan2 parent 1:5 protocol all pref 2 handle 0x3000000 fw")
 	tc("class del dev wlan2 parent 1:5 classid 1:a017")
 	tc("class del dev wlan2 parent 1:1 classid 1:5")
+}
+
+// 只有流量样本是夹具，TC、双栈 mangle、地址读回和真正的 UDP 出队使用隔离内核。
+func runLeashFlowGuest(t *testing.T, dir string, idx int) {
+	t.Helper()
+	ipcmd := func(args string) {
+		argv := strings.Fields(args)
+		if out, err := exec.Command(argv[0], argv[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("guest %s: %v %s", args, err, out)
+		}
+	}
+	ipcmd("ip netns add wan")
+	defer ipcmd("ip netns del wan")
+	ipcmd("ip link add wan_up type veth peer name wan0 netns wan")
+	defer ipcmd("ip link del wan_up")
+	ipcmd("ip addr add 198.18.0.254/24 dev wan_up")
+	ipcmd("ip link set wan_up up")
+	ipcmd("ip -n wan addr add 198.18.0.1/24 dev wan0")
+	ipcmd("ip -n wan link set wan0 up")
+	ipcmd("ip -n wan route add 192.168.43.0/24 via 198.18.0.254")
+	ipcmd("ip -n peer route add 198.18.0.0/24 via 192.168.43.1")
+	defer ipcmd("ip -n peer route del 198.18.0.0/24 via 192.168.43.1")
+	// 来宾专用接收端不回送端口不可达，前后两次发送复用同一个连接跟踪条目。
+	ipcmd("ip netns exec peer iptables -I OUTPUT 1 -p icmp -j DROP")
+	defer ipcmd("ip netns exec peer iptables -D OUTPUT -p icmp -j DROP")
+	const fwd = "/proc/sys/net/ipv4/ip_forward"
+	old, err := os.ReadFile(fwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fwd, []byte("1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.WriteFile(fwd, old, 0600); err != nil {
+			t.Error(err)
+		}
+	}()
+	// 与 HNC_RESTORE 一致，从 PREROUTING 恢复连接的高 16 位。
+	ipcmd("iptables -t mangle -N HNC_RESTORE")
+	defer ipcmd("iptables -t mangle -X HNC_RESTORE")
+	const restore = " HNC_RESTORE -m connmark ! --mark 0x0/0xffff0000 -j CONNMARK --restore-mark --nfmask 0xffff0000 --ctmask 0xffff0000"
+	ipcmd("iptables -t mangle -A" + restore)
+	defer ipcmd("iptables -t mangle -D" + restore)
+	ipcmd("iptables -t mangle -I PREROUTING 1 -j HNC_RESTORE")
+	defer ipcmd("iptables -t mangle -D PREROUTING -j HNC_RESTORE")
+	srv := newServer(dir)
+	e := newUpdateLeashEngine(srv)
+	first := leashSample620()
+	first.MAC = "02:5a:00:00:00:05"
+	first.SrcIP = "192.168.43.5"
+	first.DstIP = "198.18.0.1"
+	next := first
+	next.FlowKey = "other"
+	next.DstIP = "198.18.0.2"
+	next.DstHost = "swcdn.apple.com"
+	now := time.Now()
+	sessions := e.ObserveFlows(now, []UpdateFlowInput{first, next})
+	if len(sessions) != 2 || e.summary()["applied_count"] != 2 {
+		image, _ := exec.Command("iptables", "-t", "mangle", "-S").CombinedOutput()
+		t.Fatalf("leash real receipts: %+v table=%s", e.summary(), image)
+	}
+	send := func() uint64 {
+		before, err := nlDumpHTBClassStats(idx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("ip", "netns", "exec", "wan", os.Args[0], "-test.run", "^TestLeashGuestUDP$")
+		cmd.Env = append(os.Environ(), "HNC_LEASH_GUEST_TX=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("guest tx: %s %v", out, err)
+		}
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		start := time.Now()
+		for range ticker.C {
+			after, err := nlDumpHTBClassStats(idx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			delta := after["1:9990"].SentBytes - before["1:9990"].SentBytes
+			rest := after["1:9999"].SentBytes - before["1:9999"].SentBytes
+			if delta+rest >= 1280 {
+				return delta
+			}
+			if time.Since(start) > time.Second {
+				t.Fatalf("missing traffic delta %d/%d", delta, rest)
+			}
+		}
+		return 0
+	}
+	firstSent := send()
+	if n := firstSent; n < 1280 {
+		t.Fatalf("FORWARD marks missing: %d", n)
+	}
+	e.mu.Lock()
+	for _, s := range sessions {
+		if s.DstIP == first.DstIP {
+			e.bypassedSet[s.SessionKey] = true
+		}
+	}
+	e.mu.Unlock()
+	e.ObserveFlows(now.Add(time.Second), []UpdateFlowInput{first, next})
+	if e.summary()["applied_count"] != 1 {
+		t.Fatalf("other app target lost: %+v", e.summary())
+	}
+	bypassSent := send()
+	if n := bypassSent; n != 0 {
+		t.Errorf("bypassed connection still limited while second target active: %d", n)
+	}
+	readback, err := exec.Command("iptables", "-t", "mangle", "-vnxL", "HNC_RESTORE").CombinedOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := false
+	for _, line := range strings.Split(string(readback), "\n") {
+		f := strings.Fields(line)
+		if len(f) > 2 && f[2] == "CONNMARK" && f[0] != "0" {
+			restored = true
+		}
+	}
+	if !restored {
+		t.Fatalf("no prior connmark restored: %s", readback)
+	}
+	t.Logf("same forwarded UDP tuple, leashed=%d bypass delta=%d, HNC_RESTORE=%s", firstSent, bypassSent, readback)
+	e.ObserveFlows(now.Add(time.Hour), nil)
+	if e.summary()["dataplane_status"] != "idle" {
+		t.Fatalf("flow cleanup: %+v", e.summary())
+	}
+	t.Log("real mangle-bound UDP tested with second active target, device-aware rule and cleanup")
+}
+
+// 只允许在专用来宾的另一独立网络命名空间发送，不向宿主或互联网发包。
+func TestLeashGuestUDP(t *testing.T) {
+	cmdline, err := os.ReadFile("/proc/cmdline")
+	if err != nil || !strings.Contains(string(cmdline), "rdinit=/init") || os.Getenv("HNC_LEASH_GUEST_TX") != "1" {
+		t.Skip("requires the dedicated HNC kernel VM")
+	}
+	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("198.18.0.1"), Port: 31111})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sock.Close()
+	for range 4 {
+		if _, err := sock.WriteToUDP(make([]byte, 320), &net.UDPAddr{IP: net.ParseIP("192.168.43.5"), Port: 21111}); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

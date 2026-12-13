@@ -215,3 +215,25 @@ func TestLeashConcurrentSnapshotsSeeOnlyReceipts(t *testing.T) {
 		t.Fatal("wrong active/offline state")
 	}
 }
+
+func TestLeashReclassifiesRestoredPacketsPerCurrentEndpoint(t *testing.T) {
+	const mac = "02:5a:00:00:00:05"
+	active := []UpdateLeashSession{
+		{MAC: mac, SrcIP: "192.168.43.5", DstIP: "198.18.0.2"},
+		{MAC: mac, SrcIP: "fd00::5", DstIP: "2001:db8::2"},
+	}
+	v4, v6 := BuildUpdateLeashManglePayloads(active, map[string][]string{mac: {"192.168.43.5", "fd00::5"}})
+	const reset = "-A HNC_V6_LEASH -m mark --mark 0x03000000/0x03800000 -j MARK --set-xmark 0x0/0x03000000"
+	for _, test := range []struct{ payload, client, server string }{
+		{v4, "192.168.43.5/32", "198.18.0.2/32"}, {v6, "fd00::5/128", "2001:db8::2/128"},
+	} {
+		lines := strings.Split(test.payload, "\n")
+		if len(lines) < 7 || lines[2] != reset || strings.Contains(test.payload, "--restore-mark") {
+			t.Errorf("stale connmark can reselect a bypassed connection:\n%s", test.payload)
+		}
+		if !strings.Contains(test.payload, "-m mac --mac-source "+mac+" -d "+test.server+" -j MARK --set-xmark 0x03000000/0x03000000") ||
+			!strings.Contains(test.payload, "-s "+test.server+" -d "+test.client+" -j MARK --set-xmark 0x03000000/0x03000000") {
+			t.Errorf("missing current forward endpoints:\n%s", test.payload)
+		}
+	}
+}
