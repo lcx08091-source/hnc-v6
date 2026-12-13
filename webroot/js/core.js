@@ -638,17 +638,22 @@ function parseJSON(txt, status) {
   try { return JSON.parse(txt); }
   catch (_) { throw HttpError(status >= 400 ? 'HTTP ' + status + ' · ' + String(txt).slice(0, 60) : '返回的不是 JSON: ' + String(txt).slice(0, 60), status); }
 }
-function splitUtf16Safe(str, chunkSize) {
-  var chunks = [], i = 0, len = str.length;
-  while (i < len) {
-    var end = Math.min(i + chunkSize, len);
-    if (end < len) {
-      var code = str.charCodeAt(end - 1);
-      if (code >= 0xD800 && code <= 0xDBFF) end++;
+// Linux 的单参数限制按字节计算。sq 会把每个单引号转为 4 个 ASCII 字节。
+// 每段最多 96 KiB，给 curl、请求头与管理器包装预留 32 KiB，完整保留 UTF-16 代理对。
+function splitShellBody(str) {
+  var chunks = [], start = 0, bytes = 0;
+  for (var i = 0; i < str.length; i++) {
+    var c = str.charCodeAt(i);
+    var pair = c >= 0xd800 && c <= 0xdbff && str.charCodeAt(i + 1) >= 0xdc00 && str.charCodeAt(i + 1) <= 0xdfff;
+    var n = pair || c === 39 ? 4 : c < 128 ? 1 : c < 2048 ? 2 : 3;
+    if (bytes + n > 96 * 1024) {
+      chunks.push(str.slice(start, i));
+      start = i; bytes = 0;
     }
-    chunks.push(str.slice(i, end));
-    i = end;
+    bytes += n;
+    if (pair) i++;
   }
+  chunks.push(str.slice(start));
   return chunks;
 }
 function curlCmd(method, path, bodyStr, sec, maxTime, bodyFile) {
@@ -664,15 +669,18 @@ function curlCmd(method, path, bodyStr, sec, maxTime, bodyFile) {
 function ksuBridge(method, path, body, sec, opt) {
   var bodyStr = method === 'POST' ? JSON.stringify(body || {}) : '';
   var tmo = (opt.timeout || 9000) + 2000;
-  if (method !== 'POST' || bodyStr.length <= 65536) {
+  var parts = splitShellBody(bodyStr);
+  if (method !== 'POST' || parts.length === 1) {
     return execRaw(curlCmd(method, path, bodyStr, sec, opt.maxTime, ''), tmo);
   }
-  // 超过 64KB 请求体按 48KB 分片写入 /data/local/hnc/run/.webui_req.$$.tmp，绕过 Linux MAX_ARG_STRLEN (128KB) E2BIG 限制
-  var parts = splitUtf16Safe(bodyStr, 49152);
   var tmpPath = '';
-  var p = execRaw('umask 077 && mkdir -p /data/local/hnc/run && _f="/data/local/hnc/run/.webui_req.$$.tmp" && printf \'%s\' ' + sq(parts[0]) + ' > "$_f" && printf \'%s\' "$_f"', 8000).then(function (r0) {
+  // 不截断碰巧重名的暂存文件。第一个写入失败时路径尚未回传，须在同一条命令中回收。
+  var stage = 'umask 077 && mkdir -p /data/local/hnc/run && _f="/data/local/hnc/run/.webui_req.$$.tmp"' +
+    ' && (set -C; : > "$_f") && { printf \'%s\' ' + sq(parts[0]) +
+    ' >> "$_f" && printf \'%s\' "$_f" || { rm -f "$_f"; exit 1; }; }';
+  var p = execRaw(stage, 8000).then(function (r0) {
     var fp = String(r0.out || '').trim();
-    if (r0.code !== 0 || fp.indexOf('/data/local/hnc/run/.webui_req.') !== 0) {
+    if (r0.code !== 0 || !/^\/data\/local\/hnc\/run\/\.webui_req\.[0-9]+\.tmp$/.test(fp)) {
       return { code: r0.code || -1, out: '', err: r0.err || 'failed to stage request chunk 0' };
     }
     tmpPath = fp;
@@ -686,17 +694,18 @@ function ksuBridge(method, path, body, sec, opt) {
       })(parts[idx]);
     }
     return chain.then(function (lastW) {
-      if (lastW.code !== 0) {
-        return execRaw('rm -f ' + sq(tmpPath), 3000).then(function () { return lastW; });
-      }
+      if (lastW.code !== 0) return lastW;
       var sendCmd = curlCmd(method, path, '', sec, Math.max(opt.maxTime || 6, 15), tmpPath) + '; _rc=$?; rm -f ' + sq(tmpPath) + '; exit $_rc';
       return execRaw(sendCmd, Math.max(tmo, 18000));
     });
   });
+  var clean = function () {
+    return tmpPath ? execRaw('rm -f ' + sq(tmpPath), 3000) : Promise.resolve();
+  };
   return p.then(function (res) {
-    if (res.code !== 0 && tmpPath) execRaw('rm -f ' + sq(tmpPath), 3000);
+    if (res.code !== 0) return clean().then(function () { return res; });
     return res;
-  });
+  }, function (e) { return clean().then(function () { throw e; }); });
 }
 function bridgeReq(method, path, body, opt, retried) {
   opt = opt || {};
