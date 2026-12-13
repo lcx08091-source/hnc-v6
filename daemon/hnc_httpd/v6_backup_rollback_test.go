@@ -135,3 +135,46 @@ func TestBackupRollbackFaultsDoNotWrite(t *testing.T) {
 		})
 	}
 }
+
+func TestBackupRollbackLegacyWithoutRules(t *testing.T) {
+	for _, other := range []bool{false, true} {
+		f := newFixture(t)
+		root := filepath.Join(f.dir, ".prev.tmp")
+		if err := os.Mkdir(root, 0700); err != nil {
+			t.Fatal(err)
+		}
+		rules := filepath.Join(f.dir, "data", "rules.json")
+		if err := os.Remove(rules); err != nil {
+			t.Fatal(err)
+		}
+		names := filepath.Join(f.dir, "data", "device_names.json")
+		if other {
+			writeFileT(t, names, `{"aa:bb:cc:dd:ee:01":"old name"}`)
+		}
+		if err := rollbackConfig(f.dir, "snapshot"); err != nil {
+			t.Fatalf("旧安装没有 rules 文件，其他配置=%t: %v", other, err)
+		}
+		if _, err := os.Lstat(filepath.Join(root, "data_cfg", "rules.json")); !os.IsNotExist(err) {
+			t.Fatal("不得为旧安装生成虚假默认规则")
+		}
+		if err := os.Rename(root, filepath.Join(f.dir, ".prev")); err != nil {
+			t.Fatal(err)
+		}
+		const live = `{"devices":{},"after_install":true}`
+		writeFileT(t, rules, live)
+		if other {
+			writeFileT(t, names, `{}`)
+		}
+		if err := rollbackConfig(f.dir, "restore"); err != nil {
+			t.Fatal(err)
+		}
+		if raw, err := os.ReadFile(rules); err != nil || string(raw) != live {
+			t.Fatalf("覆盖升级后才存在的规则 %s %v", raw, err)
+		}
+		if other {
+			if raw, err := os.ReadFile(names); err != nil || !bytes.Contains(raw, []byte("old name")) {
+				t.Fatalf("未恢复旧版其他配置 %s %v", raw, err)
+			}
+		}
+	}
+}

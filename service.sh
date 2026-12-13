@@ -43,6 +43,22 @@ chmod 700 "$HNC_DIR" "$HNC_DIR/logs" "$RUN" 2>/dev/null || true
 [ -d "$HNC_DIR/data" ] && chmod 700 "$HNC_DIR/data" 2>/dev/null || true
 [ -d "$HNC_DIR/data/self_studio" ] && chmod 0755 "$HNC_DIR/data/self_studio" 2>/dev/null || true
 
+# 事务目录只由本模块整机恢复创建。先回滚中断的事务，再读规则、迁移或制作升级快照。
+if [ -e "$HNC_DIR/data/.hnc-restore-v1" ] || [ -L "$HNC_DIR/data/.hnc-restore-v1" ]; then
+    HNC_RB_LOG="$HNC_DIR/logs/rollback.log" sh "$MODDIR/bin/hnc_rollback.sh" recover-pending "$MODDIR" "$HNC_DIR" || exit $?
+fi
+
+# v5.29 T3: 升级快照 + 钉住检查
+_RB=0
+if [ -f "$MODDIR/bin/hnc_rollback.sh" ]; then
+    HNC_RB_LOG="$HNC_DIR/logs/rollback.log" sh "$MODDIR/bin/hnc_rollback.sh" snapshot "$MODDIR" "$HNC_DIR"
+    _RB=$?
+    if [ "$_RB" = 75 ]; then
+        echo "[HNC] rollback: upgrade busy, defer startup before migration" >> "$LOG"
+        exit 75
+    fi
+fi
+
 # v6.1.0-rc.4: 开机与热重启 32M tmpfs 急救清扫。
 # 将历史遗留在 run/ 下的自训练样本与字典缓存安全迁往持久化 data/(或 data/self_studio/),
 # 大文件(>=4MB)仅保留尾部 2MB, 随后立即删除 run/ 下原文件及全部 *.tmp* 孤儿文件。
@@ -219,11 +235,6 @@ for _mp in "$MODDIR/module.prop" "$HNC_DIR/module.prop" "/data/adb/modules/hotsp
     [ -n "$_HNC_SVC_VER" ] && break
 done
 unset _mp
-
-# 事务目录只由本模块整机恢复创建。先回滚中断的事务，再读规则、迁移或制作升级快照。
-if [ -e "$HNC_DIR/data/.hnc-restore-v1" ] || [ -L "$HNC_DIR/data/.hnc-restore-v1" ]; then
-    HNC_RB_LOG="$HNC_DIR/logs/rollback.log" sh "$MODDIR/bin/hnc_rollback.sh" recover-pending "$MODDIR" "$HNC_DIR" || exit 1
-fi
 
 # 兼容性环境快照
 _HNC_COMPAT="$MODDIR/bin/hnc_compat.sh"
@@ -429,12 +440,6 @@ trap 'rm -f "$RUN/service.pid" 2>/dev/null || true' EXIT
 log "=== HNC ${_HNC_SVC_VER:+$_HNC_SVC_VER }Service Starting ==="
 log "Android $(getprop ro.build.version.release) / $(getprop ro.product.brand) $(getprop ro.product.model)"
 
-# v5.29 T3: 升级快照 + 钉住检查
-_RB=0
-if [ -f "$MODDIR/bin/hnc_rollback.sh" ]; then
-    HNC_RB_LOG="$HNC_DIR/logs/rollback.log" sh "$MODDIR/bin/hnc_rollback.sh" snapshot "$MODDIR" "$HNC_DIR"
-    _RB=$?
-fi
 if [ "$_RB" = 3 ]; then
     log "rollback: version pinned, skip runtime sync (staying on .prev)"
     sh "$MODDIR/bin/hnc_runtime_sync.sh" perms "$MODDIR" "$HNC_DIR" >> "$LOG" 2>&1

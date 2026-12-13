@@ -41,13 +41,18 @@ func rollbackConfig(hncDir, mode string) error {
 			return err
 		}
 		defer unlock()
-		// 升级前不能用导出接口的全新安装示例规则代替丢失的本地配置。
-		if _, _, err := readBackupRegular(filepath.Join(hncDir, "data", "rules.json"), v6BackupMaxSingleFile); err != nil {
-			return err
+		// 旧安装可能尚未生成 rules.json。不要把导出接口的默认示例当成
+		// 来自旧版的配置，回滚时也不能因此清空升级后才保存的手动规则。
+		_, _, rulesErr := readBackupRegular(filepath.Join(hncDir, "data", "rules.json"), v6BackupMaxSingleFile)
+		if rulesErr != nil && !os.IsNotExist(rulesErr) {
+			return rulesErr
 		}
 		bundle, err := ExportBackupBundle(hncDir)
 		if err != nil {
 			return err
+		}
+		if os.IsNotExist(rulesErr) {
+			delete(bundle.Files, "rules.json")
 		}
 		// 兼容旧版私有快照中两个使用旧文件名的数据项。
 		for old, current := range v6BackupLegacyKeyMap {
@@ -78,8 +83,10 @@ func rollbackConfig(hncDir, mode string) error {
 		}
 		bundle.SHA256, bundle.FileSHA256 = computeBackupManifestSHA256(files)
 		bundle.FileCount = len(files)
-		if _, err = validateBackupBundleWithDir(hncDir, bundle); err != nil {
-			return err
+		if len(files) > 0 {
+			if _, err = validateBackupBundleWithDir(hncDir, bundle); err != nil {
+				return err
+			}
 		}
 		if err = validateRestoredQueues(filepath.Join(hncDir, "data"), files); err != nil {
 			return err
@@ -138,8 +145,13 @@ func rollbackConfig(hncDir, mode string) error {
 		}
 		bundle.Files[name] = raw
 	}
-	if bundle.Files["rules.json"] == nil {
-		return errors.New("rollback rules missing")
+	if len(bundle.Files) == 0 {
+		// 只有制作时即没有配置的 SHA256 空清单才可跳过文件恢复。
+		empty, _ := computeBackupManifestSHA256(nil)
+		if bundle.SHA256 != empty {
+			return errors.New("rollback configuration missing")
+		}
+		return nil
 	}
 	canon, err := validateBackupBundleWithDir(hncDir, bundle)
 	if err != nil {

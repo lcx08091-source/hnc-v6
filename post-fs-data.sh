@@ -93,8 +93,43 @@ rmdir "$HNC_DIR/api" "$HNC_DIR/test" 2>/dev/null
 
 # 事务目录只由本模块整机恢复创建。先回滚中断的事务，再读规则、迁移或制作升级快照。
 if [ -e "$HNC_DIR/data/.hnc-restore-v1" ] || [ -L "$HNC_DIR/data/.hnc-restore-v1" ]; then
-    HNC_RB_LOG="$HNC_DIR/logs/rollback.log" sh "$MODDIR/bin/hnc_rollback.sh" recover-pending "$MODDIR" "$HNC_DIR" || exit 1
+    HNC_RB_LOG="$HNC_DIR/logs/rollback.log" sh "$MODDIR/bin/hnc_rollback.sh" recover-pending "$MODDIR" "$HNC_DIR" || exit $?
 fi
+
+# v5.29 T3 + C005: 升级快照 + 钉住检查, 必须在下面的 runtime sync 之前 —— 本脚本每次开机都
+# 比 service.sh 先把模块文件拷进运行目录, 快照放在 service.sh 里打包到的已经是新版;
+# post-fs-data 早于 NITZ/NTP 对时, snapshot 将 <epoch> <uptime_sec> <boot_id> 一并写入
+# rollback.observing, 防止随后 NTP 跳变提前击穿 10 分钟观察窗。
+# rc=3 = 坏版本已钉住且模块没换新包 → 跳过同步, 用 .prev 恢复过的旧文件开机。
+_HNC_RB=0
+if [ -f "$MODDIR/bin/hnc_rollback.sh" ]; then
+    HNC_RB_LOG="$HNC_DIR/logs/rollback.log" sh "$MODDIR/bin/hnc_rollback.sh" snapshot "$MODDIR" "$HNC_DIR"
+    _HNC_RB=$?
+    if [ "$_HNC_RB" = 75 ]; then
+        echo "[HNC] rollback: upgrade busy, defer startup before migration" >> "$HNC_DIR/logs/boot.log"
+        exit 75
+    fi
+    # 兜底确保升级开启的观察窗携带单调秒与 boot_id
+    if [ -f "$HNC_DIR/data/rollback.observing" ] && [ -r /proc/uptime ] && [ -r /proc/sys/kernel/random/boot_id ]; then
+        _pfd_obs=$(sed -n '1p' "$HNC_DIR/data/rollback.observing" 2>/dev/null | tr -d '\r')
+        case "$_pfd_obs" in
+            *[!0-9]*) ;;
+            ?*)
+                read -r _pfd_up _pfd_rest < /proc/uptime 2>/dev/null || _pfd_up=""
+                _pfd_up=${_pfd_up%%.*}
+                _pfd_bid=$(tr -d ' \t\r\n' < /proc/sys/kernel/random/boot_id 2>/dev/null)
+                if [ -n "$_pfd_up" ] && [ -n "$_pfd_bid" ]; then
+                    printf '%s %s %s\n' "$_pfd_obs" "$_pfd_up" "$_pfd_bid" > "$HNC_DIR/data/rollback.observing.tmp" 2>/dev/null \
+                        && mv -f "$HNC_DIR/data/rollback.observing.tmp" "$HNC_DIR/data/rollback.observing" 2>/dev/null \
+                        || rm -f "$HNC_DIR/data/rollback.observing.tmp" 2>/dev/null || true
+                fi
+                unset _pfd_up _pfd_rest _pfd_bid
+                ;;
+        esac
+        unset _pfd_obs
+    fi
+fi
+[ "$_HNC_RB" = 3 ] && echo "[HNC] rollback: version pinned, skip runtime sync (staying on .prev)" >> "$HNC_DIR/logs/boot.log"
 
 # 初始化规则文件 · rc3.1.13 起 auth_required 也在这
 [ ! -f "$HNC_DIR/data/rules.json" ] && cat > "$HNC_DIR/data/rules.json" << 'EOF'
@@ -123,37 +158,6 @@ fi
 # config.json 弃用 · 不再创建默认, 仅做单向迁移
 _HNC_PFD_VER=$(sed -n '/^version=/{s/^version=//p;q;}' "$MODDIR/module.prop" 2>/dev/null | tr -d ' \t\r\n"')
 echo "[HNC] === post-fs-data (${_HNC_PFD_VER:-unknown}) starting ===" >> "$HNC_DIR/logs/boot.log"
-
-# v5.29 T3 + C005: 升级快照 + 钉住检查, 必须在下面的 runtime sync 之前 —— 本脚本每次开机都
-# 比 service.sh 先把模块文件拷进运行目录, 快照放在 service.sh 里打包到的已经是新版;
-# post-fs-data 早于 NITZ/NTP 对时, snapshot 将 <epoch> <uptime_sec> <boot_id> 一并写入
-# rollback.observing, 防止随后 NTP 跳变提前击穿 10 分钟观察窗。
-# rc=3 = 坏版本已钉住且模块没换新包 → 跳过同步, 用 .prev 恢复过的旧文件开机。
-_HNC_RB=0
-if [ -f "$MODDIR/bin/hnc_rollback.sh" ]; then
-    HNC_RB_LOG="$HNC_DIR/logs/rollback.log" sh "$MODDIR/bin/hnc_rollback.sh" snapshot "$MODDIR" "$HNC_DIR"
-    _HNC_RB=$?
-    # 兜底确保升级开启的观察窗携带单调秒与 boot_id
-    if [ -f "$HNC_DIR/data/rollback.observing" ] && [ -r /proc/uptime ] && [ -r /proc/sys/kernel/random/boot_id ]; then
-        _pfd_obs=$(sed -n '1p' "$HNC_DIR/data/rollback.observing" 2>/dev/null | tr -d '\r')
-        case "$_pfd_obs" in
-            *[!0-9]*) ;;
-            ?*)
-                read -r _pfd_up _pfd_rest < /proc/uptime 2>/dev/null || _pfd_up=""
-                _pfd_up=${_pfd_up%%.*}
-                _pfd_bid=$(tr -d ' \t\r\n' < /proc/sys/kernel/random/boot_id 2>/dev/null)
-                if [ -n "$_pfd_up" ] && [ -n "$_pfd_bid" ]; then
-                    printf '%s %s %s\n' "$_pfd_obs" "$_pfd_up" "$_pfd_bid" > "$HNC_DIR/data/rollback.observing.tmp" 2>/dev/null \
-                        && mv -f "$HNC_DIR/data/rollback.observing.tmp" "$HNC_DIR/data/rollback.observing" 2>/dev/null \
-                        || rm -f "$HNC_DIR/data/rollback.observing.tmp" 2>/dev/null || true
-                fi
-                unset _pfd_up _pfd_rest _pfd_bid
-                ;;
-        esac
-        unset _pfd_obs
-    fi
-fi
-[ "$_HNC_RB" = 3 ] && echo "[HNC] rollback: version pinned, skip runtime sync (staying on .prev)" >> "$HNC_DIR/logs/boot.log"
 
 # v5.33: 模块 → 运行目录的同步(bin/ webroot/ hnc_httpd + 原生二进制 chmod / chcon)只有
 # bin/hnc_runtime_sync.sh 一份, service.sh 也调它。之前这里还拷从来不存在的 api/ 和不进
