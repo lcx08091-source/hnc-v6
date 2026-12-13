@@ -36,12 +36,22 @@ func hnc03Env(t *testing.T, caps string) (dir, scriptLog string) {
 		}
 	}
 	scriptLog = filepath.Join(dir, "run", "apply_calls.log")
-	script := "#!/bin/sh\necho \"$*\" >> '" + scriptLog + "'\nexit 0\n"
-	if err := os.WriteFile(filepath.Join(dir, "bin", "apply_device_rule.sh"), []byte(script), 0o755); err != nil {
+	installLimitScriptFixture(t, dir)
+	if err := os.WriteFile(filepath.Join(dir, "data", "devices.json"), []byte("{\""+hnc03MAC+"\":{\"ip\":\"192.168.43.55\",\"online\":true}}"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	// 设备已有下行 10 Mbps(旧规则必须原样保留)
 	if _, err := rulesStore.UpdateDeviceLimit(dir, hnc03MAC, "192.168.43.55", "10", "0", true); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(dir, "bin", "apply_device_rule.sh")
+	if err := os.Rename(script, script+".real"); err != nil {
+		t.Fatal(err)
+	}
+	body := `echo "$*" >> "$HNC_DIR/run/apply_calls.log"
+exec sh "$HNC_DIR/bin/apply_device_rule.sh.real" "$@"
+`
+	if err := os.WriteFile(script, []byte(body), 0700); err != nil {
 		t.Fatal(err)
 	}
 	return dir, scriptLog

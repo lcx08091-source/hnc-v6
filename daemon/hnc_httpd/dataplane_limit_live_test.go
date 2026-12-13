@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -109,5 +110,34 @@ func TestLimitLiveSourceUnknownVersusEmpty(t *testing.T) {
 	limitTestDevices(t, dir, "{")
 	if m, e := read(); e == nil || m != nil {
 		t.Fatalf("broken source treated as current: %v %v", m, e)
+	}
+}
+
+func TestLimitReceiptRequiresRealReadback(t *testing.T) {
+	for _, op := range []string{"limit", "clear"} {
+		for _, receipt := range []string{"ok", "ok limit_verified=10", "ok old_limit_verified=1", "ok limit_verified=0 limit_verified=1"} {
+			t.Run(op+"_"+strings.ReplaceAll(receipt, " ", "_"), func(t *testing.T) {
+				dir, _ := limitScriptEnv(t)
+				if err := os.WriteFile(filepath.Join(dir, "bin", "apply_device_rule.sh"), []byte("echo '"+receipt+"'\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				p := map[string]string{"mac": hnc08MAC, "rate_down": "10mbit", "rate_up": "2mbit"}
+				var r actionResp
+				if op == "clear" {
+					r = actionRuleClear(dir, p)
+				} else {
+					r = actionRuleSet(dir, p)
+				}
+				if r.OK || r.Status != actionStatusPartial {
+					t.Fatalf("unverified %s acknowledged: %+v", op, r)
+				}
+				if _, err := os.Stat(filepath.Join(dir, "run", "tc_restore_pending")); err != nil {
+					t.Fatalf("missing repair marker: %v", err)
+				}
+				if dn, up := hnc08Cfg(t, dir); dn != "10" || up != "2" {
+					t.Fatalf("lost state %s/%s", dn, up)
+				}
+			})
+		}
 	}
 }

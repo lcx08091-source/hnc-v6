@@ -16,35 +16,7 @@ func limitScriptEnv(t *testing.T) (string, string) {
 	dir := setupNativeTierTestEnv(t, hnc08Iface)
 	hnc08Online(t, dir)
 	hnc08Seed(t, dir, "10", "2")
-	t.Setenv("HNC_TEST_MODE", "1")
-	t.Setenv("HNC_JSON", filepath.Join(dir, "bin", "hnc_json"))
-	t.Setenv("MODDIR", dir)
-	script := func(name, body string) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(dir, "bin", name), []byte(body), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, name := range []string{"apply_device_rule.sh", "json_set.sh", "json_set_batch.sh", "hnc_json", "json_guard.sh", "hnc_lock.sh", "hnc_constants.sh", "hnc_env.sh"} {
-		b, err := os.ReadFile(filepath.Join("..", "..", "bin", name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		script(name, string(b))
-	}
-	script("device_detect.sh", "echo wlan2\n")
-	script("iptables_manager.sh", `echo "iptables: $*" >> "$HNC_DIR/run/script.trace"
-if [ "$1" = unmark ];then exit "$(cat "$HNC_DIR/run/HNC_MOCK_UNMARK_RC" 2>/dev/null || echo 0)";fi
-exit 0
-`)
-	script("tc_manager.sh", `echo "tc: $*" >> "$HNC_DIR/run/script.trace"
-echo LIMIT_VERIFY=verified
-if [ "$1" = set_limit ] && [ "$4/$5" = "10/2" ];then exit "$(cat "$HNC_DIR/run/HNC_MOCK_RESTORE_RC" 2>/dev/null || echo 0)";fi
-exit "$(cat "$HNC_DIR/run/HNC_MOCK_TC_RC" 2>/dev/null || echo 0)"
-`)
-	if err := os.WriteFile(filepath.Join(dir, "run", "native_dp.disabled"), []byte("1\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	installLimitScriptFixture(t, dir)
 	return dir, filepath.Join(dir, "run", "script.trace")
 }
 
@@ -186,5 +158,27 @@ func TestLimitScriptUnverifiedAckRemainsPending(t *testing.T) {
 			}
 			checkSchedule(t, dir, true, "")
 		})
+	}
+}
+
+func TestLimitScriptClearWithoutHotspotDoesNotClaimKernelCheck(t *testing.T) {
+	dir, trace := limitScriptEnv(t)
+	if err := os.WriteFile(filepath.Join(dir, "bin", "device_detect.sh"), []byte("exit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"active_iface", "hnc_state"} {
+		if err := os.Remove(filepath.Join(dir, "run", name)); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	r := actionRuleClear(dir, map[string]string{"mac": hnc08MAC})
+	if !r.OK || r.stepState(limitStepDown) != actionStepNotApplicable || r.stepState(limitStepUp) != actionStepNotApplicable {
+		t.Fatalf("offline clear result: %+v", r)
+	}
+	if calls := hnc08ScriptCalls(trace); calls != "" {
+		t.Fatalf("offline clear touched kernel: %s", calls)
+	}
+	if dn, up := hnc08Cfg(t, dir); dn != "0" || up != "0" {
+		t.Fatalf("clear was not persisted: %s/%s", dn, up)
 	}
 }
