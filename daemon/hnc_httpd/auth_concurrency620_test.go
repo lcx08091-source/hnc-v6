@@ -292,6 +292,79 @@ func TestLogoutDoesNotRevokeReplacement620(t *testing.T) {
 	}
 }
 
+func TestSessionIndependentRetry620(t *testing.T) {
+	s, path := sessionFixture(t)
+	snapshot := s.tokens.Snapshot()
+	old := snapshot["sessionB"]
+	unblock := blockSessionWrites(t, path)
+	if _, e := s.tokens.revoke([]string{"sessionA"}, false); e == nil {
+		t.Fatal("A 撤销写入应失败")
+	}
+	newer := old
+	newer.Created++
+	snapshot["sessionB"] = newer
+	b, err := json.Marshal(tokensFile{Version: 1, Tokens: snapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = writeFileAtomicWithPerm(path, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.tokens.revokeMatching([]string{"sessionB"}, false, &old); err != nil || n != 0 {
+		t.Errorf("B 已换代，不应报告 A 的保存失败，n=%d err=%v", n, err)
+	}
+	if n, err := s.tokens.revoke([]string{"unknown1"}, false); err != nil || n != 0 {
+		t.Errorf("无关 ID 不应报告 A 的保存失败，n=%d err=%v", n, err)
+	}
+	checkRevocations(t, s.tokens, true, false)
+	unblock()
+	if err := s.tokens.FlushIfDirty(); err != nil {
+		t.Fatal(err)
+	}
+	checkRevocations(t, NewTokensStore(path), true, false)
+	if err := writeFileAtomicWithPerm(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.tokens.revokeMatching([]string{"sessionB"}, false, &newer); n != 0 || err != errSessionUnavailable {
+		t.Errorf("提交时无法核实 B，n=%d err=%v", n, err)
+	}
+	checkRevocations(t, s.tokens, true, false)
+}
+
+func TestSessionQueueRecovery620(t *testing.T) {
+	s, p := sessionFixture(t)
+	value, id, err := IssueToken(s.tokens, "临时会话", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sessionRequest620(s, value, false).Code != 204 {
+		t.Fatal("预热失败")
+	}
+	unblock := blockSessionWrites(t, p)
+	q := filepath.Join(s.hncDir, "run", "token_revoke.request")
+	writeFileT(t, q, "sessionA\n")
+	for i := 0; i < 2; i++ {
+		if w := sessionRequest620(s, value, false); w.Code != 503 || len(w.Result().Cookies()) != 0 || !strings.Contains(w.Body.String(), "session_unavailable") {
+			t.Fatalf("撤销队列无法确认时应返回可重试状态，实际 %d", w.Code)
+		}
+	}
+	unblock()
+	if err := s.tokens.FlushIfDirty(); err != nil {
+		t.Fatal(err)
+	}
+	if code := sessionRequest620(s, value, false).Code; code != 204 {
+		t.Fatalf("队列恢复后无关会话无法继续使用 %d", code)
+	}
+	reopened := NewTokensStore(p)
+	checkRevocations(t, reopened, true, false)
+	if tok, ok := reopened.Get(id); !ok || tok.Revoked {
+		t.Fatal("正常会话被撤销")
+	}
+	if _, err := os.Lstat(q + ".working"); !os.IsNotExist(err) {
+		t.Fatal("恢复后工作队列未清除")
+	}
+}
+
 func sessionRequest620(s *server, value string, logout bool) *httptest.ResponseRecorder {
 	method, path := http.MethodGet, "/api/whoami"
 	if logout {

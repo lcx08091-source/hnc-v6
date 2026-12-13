@@ -309,15 +309,24 @@ func (s *TokensStore) revokeMatching(ids []string, all bool, expected *Token) (i
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	err := s.reloadLocked()
+	// 浏览器只能撤销已核验的原会话。读取失败时无法确认这一代仍存在，
+	// 不使用旧快照报告“已停用”。管理员的明确撤销仍须立即在内存生效。
+	if expected != nil && (err != nil || s.diskIssue != nil) {
+		return 0, errSessionUnavailable
+	}
 	n := 0
+	retry := false
 	disable := func(id string) {
 		t, ok := s.tokens[id]
 		if !ok || expected != nil && !sameSession(t, *expected) {
 			return
 		}
 		if t.Revoked {
-			if _, pending := s.revokePending[id]; pending && expected == nil {
-				s.revokePending[id] = revokeTarget{}
+			if _, pending := s.revokePending[id]; pending {
+				retry = true
+				if expected == nil {
+					s.revokePending[id] = revokeTarget{}
+				}
 			}
 			return
 		}
@@ -349,7 +358,8 @@ func (s *TokensStore) revokeMatching(ids []string, all bool, expected *Token) (i
 	if s.diskIssue != nil {
 		return n, s.diskIssue
 	}
-	if len(s.revokePending) == 0 {
+	// 不把其他会话的落盘错误归给不存在、已换代或已持久化的目标。
+	if n == 0 && !retry {
 		return n, nil
 	}
 	return n, s.saveAtomicLocked()

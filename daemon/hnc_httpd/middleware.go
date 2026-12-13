@@ -191,8 +191,7 @@ func (s *server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// v5.0 loopback bypass: 本地 KSU WebUI 走 loopback 不需要鉴权
-		// 热点段的远程访问仍然需要 PIN + cookie
+		// KSU WebUI 的回环请求需要本机密钥，远程浏览器走配对和 Cookie。
 		// rc3 修 N-6: 防 DNS rebinding · 浏览器 fetch 必带 Origin/Referer,
 		// ksu.exec curl 不带. 有 Origin/Referer 的 loopback 请求视为浏览器来源,
 		// 强制走 cookie 鉴权路径 (而不是无条件放行).
@@ -202,9 +201,6 @@ func (s *server) authMiddleware(next http.Handler) http.Handler {
 		//   - service.sh 启动时生成 /data/local/hnc/run/local_admin.secret (mode 0600, owner root)
 		//   - WebUI 通过 ksu.exec 读 secret 注入到 X-HNC-Local-Admin header
 		//   - 普通 App (uid != root, 无 root 框架) 读不到该文件
-		//
-		// 向后兼容: secret 不存在 (老版本 / 没装好) 仍 fallback 到老行为, 不破坏现有部署.
-		// 后续版本可以 enforce.
 		if isLoopbackRequest(r) {
 			if r.Header.Get("Origin") == "" && r.Header.Get("Referer") == "" {
 				if s.checkLocalAdminSecret(r) {

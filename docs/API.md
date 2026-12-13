@@ -104,7 +104,7 @@ securityHeaders → accessLogMiddleware(含 panic recover)→ authMiddleware →
 
 ### 1.2 authMiddleware 决策顺序(`middleware.go`)
 
-1. 路径在公开白名单 → 直接放行。白名单:`/`、`/pair`、`/changelog.html`、`/json-health.html`、`/api/pair/verify`、`/api/pairing/status`(**未注册路由,实际 404**)、`/api/health`、`/api/logout`、以及前缀 `/static/`。
+1. 公开路径为 `/`、`/index.html`、`/pair`、`/changelog.html`、`/json-health.html`、`/hyalite.js`、`/api/pair/verify`、`/api/health`、`/api/logout` 和前缀 `/css/`、`/js/`。静态文件须已注册。配对与登出由各自处理函数继续核验。
 2. 连接来自 loopback:
    - 无 `Origin` 且无 `Referer`:
      - secret 校验通过 → 放行(context 里**没有** token);
@@ -127,8 +127,8 @@ Set-Cookie: hnc_token=<TokenID>.<Secret>; Path=/; Max-Age=2592000; HttpOnly; Sec
 ```
 
 - 浏览器侧 30 天过期;服务端以 `last_seen` 滑动 14 天为准(14 天内有任意一次成功请求就续期)。
-- 服务端存 `bcrypt(Secret, cost=10)`,每个带 cookie 的请求做一次 bcrypt(arm64 约 100–300ms CPU)。**新前端请避免高频并发请求**,轮询间隔建议 ≥2s。
-- `Secure` 属性 → 只能在 HTTPS(8443)上被浏览器保存/回送。
+- 服务端存 `bcrypt(Secret, cost=10)`。缓存、并发合并和会话复核规则见第 1.2 节。
+- 上例为远程 HTTPS。仅明文回环请求（本机浏览器访问 8444）在签发和清除时省略 `Secure`。管理器本机桥接仍使用本机密钥。
 
 ### 1.4 未鉴权响应
 
@@ -670,7 +670,7 @@ Query:
 | shell CLI | `json_set.sh token_revoke <id>` / `token_revoke_all` 追加 `run/token_revoke.request`(每行一个 TokenID 或 `ALL`),httpd 在下一个请求鉴权前/60s 轮询/启动时消费 |
 | 过期 | `last_seen` 超 14 天拒绝鉴权;超 30 天(或撤销后 16 天)被 prune 物理删除(每日 + `run/httpd_prune_request` 标记触发) |
 
-登出有两种 503 回执，均返回 `ok:false`。`session_unavailable` 表示暂时无法核验，浏览器保留 Cookie 并允许重试。`revoke_persist_failed` 表示内存中已停用但未确认持久化，浏览器清 Cookie，暂停轮询并提示重启风险。请在本机检查存储、重试撤销并确认重启后仍生效。重试落盘时浏览器登出只匹配原 ID、签发时间及散列，管理员按 ID 撤销保持原有范围。
+CLI 撤销队列未能确认时，其他远程会话也可能暂收 503。不会因为这次拒绝而清除 Cookie。恢复存储后由保存循环重试，后续请求或定时巡检再消费待处理队列。\n\n登出有两种 503 回执，均返回 `ok:false`。`session_unavailable` 表示暂时无法核验，浏览器保留 Cookie 并允许重试。`revoke_persist_failed` 表示内存中已停用但未确认持久化，浏览器清 Cookie，暂停轮询并提示重启风险。请在本机检查存储、重试撤销并确认重启后仍生效。重试落盘时浏览器登出只匹配原 ID、签发时间及散列，管理员按 ID 撤销保持原有范围。
 
 ### 10.7 远程访问开关与 PIN 生成(action)
 

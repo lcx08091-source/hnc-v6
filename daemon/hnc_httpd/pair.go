@@ -476,7 +476,12 @@ func (s *server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		}
 		pending := verr == errRevokePending
 		if verr == nil && tokenID != "" {
-			if n, err := s.tokens.revokeMatching([]string{tokenID}, false, &verified); err != nil {
+			n, err := s.tokens.revokeMatching([]string{tokenID}, false, &verified)
+			if err == errSessionUnavailable {
+				respondSessionUnavailable(w)
+				return
+			}
+			if err != nil {
 				log.Printf("logout: save failed: %v", err)
 				pending = true
 			} else if n != 0 {
