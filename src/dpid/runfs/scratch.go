@@ -51,6 +51,10 @@ func scratchNames(root *os.Root, limit int) ([]string, error) {
 }
 
 func pruneScratch(dir string, now time.Time, probe func(int) error) (int, error) {
+	return prunePrivate(dir, now, probe, nil)
+}
+
+func prunePrivate(dir string, now time.Time, probe func(int) error, sweep *ruleSweep) (int, error) {
 	root, parent, err := rescueRoot(dir)
 	if err != nil {
 		return 0, err
@@ -62,7 +66,11 @@ func pruneScratch(dir string, now time.Time, probe func(int) error) (int, error)
 	}
 
 	// 旧目录不带创建者 PID，不能仅凭时间判定是否仍有人使用。
-	scratchName := regexp.MustCompile(`^\.(stale|tc-plan)\.([1-9][0-9]{0,9})\.[A-Za-z0-9]{6}$`)
+	kind := "stale|tc-plan"
+	if sweep != nil {
+		kind = "hnc-json-del"
+	}
+	scratchName := regexp.MustCompile(`^\.(` + kind + `)\.([1-9][0-9]{0,9})\.[A-Za-z0-9]{6}$`)
 
 	// 一轮最多核验 64 个候选目录并回收 16 个，不持有跨轮目录句柄。
 	checked, removed := 0, 0
@@ -77,7 +85,11 @@ func pruneScratch(dir string, now time.Time, probe func(int) error) (int, error)
 		}
 		gone := func() bool { return errors.Is(probe(int(pid)), syscall.ESRCH) }
 		if gone() {
-			ok, err := removeScratch(root, parent, name, scratchLimits[m[1]], now.Add(-scratchAge), gone)
+			limits := scratchLimits[m[1]]
+			if sweep != nil {
+				limits = map[string]int64{"owner": 256, ".rules.json.hnc_json_del." + m[2]: 4 << 20}
+			}
+			ok, err := removeScratch(root, parent, name, limits, now.Add(-scratchAge), gone, sweep)
 			if err != nil {
 				return removed, err
 			}
@@ -93,7 +105,7 @@ func pruneScratch(dir string, now time.Time, probe func(int) error) (int, error)
 	return removed, nil
 }
 
-func removeScratch(root *os.Root, parent os.FileInfo, name string, limits map[string]int64, cutoff time.Time, gone func() bool) (bool, error) {
+func removeScratch(root *os.Root, parent os.FileInfo, name string, limits map[string]int64, cutoff time.Time, gone func() bool, sweep *ruleSweep) (bool, error) {
 	uid := os.Geteuid()
 	owned := func(info os.FileInfo) bool {
 		st := info.Sys().(*syscall.Stat_t)
@@ -131,10 +143,14 @@ func removeScratch(root *os.Root, parent os.FileInfo, name string, limits map[st
 		files[i] = st
 	}
 
+	if sweep != nil && (!gone() || !sweep.owns(root, child, dir, files)) {
+		return false, nil
+	}
+
 	// 先核验整批，防止 PID 复用、同名目录换代或文件更新后仍按旧清单删除。
 	current := func(checkTime bool) bool {
 		base, err := os.Lstat(root.Name())
-		if err != nil || !os.SameFile(parent, base) {
+		if err != nil || !os.SameFile(parent, base) || (sweep != nil && !sweep.stillCurrent(root)) {
 			return false
 		}
 		st, err := root.Lstat(name)
@@ -142,7 +158,8 @@ func removeScratch(root *os.Root, parent os.FileInfo, name string, limits map[st
 	}
 	unchanged := func(file os.FileInfo) bool {
 		st, err := child.Lstat(file.Name())
-		return err == nil && sameFile(file, st) && file.Mode() == st.Mode() && owned(st)
+		return err == nil && sameFile(file, st) && file.Mode() == st.Mode() && owned(st) &&
+			(sweep == nil || sameChangeTime(file, st))
 	}
 	if !gone() || !current(true) {
 		return false, nil

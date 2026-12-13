@@ -1013,6 +1013,45 @@ device_generation_matches() {
   [ "$_actual" = "$2" ]
 }
 
+# 仅为已确认代次的设备删除创建私有候选。目录和候选都在目标分区。
+# 归属凭据必须从首次独占创建时的描述符取得，不能给后来换入的路径背书。
+_del_write_stage() {
+  _del_proof=1
+  _del_id=$(stat -Lc '%d:%i' "$_del_stage" /proc/self/fd/7 7>&7 2>/dev/null) || {
+    # 部分系统不能通过 procfs 访问继承描述符。保持原写入能力，但不允许事后回收。
+    _del_proof=0
+    _del_id=$(stat -c '%d:%i' "$_del_stage" "$tmp") || return 1
+  }
+  del_object_key_inner "$@" >&7 || return 1
+  if [ "$_del_proof" = 1 ] && _del_sum=$(sha256sum /proc/self/fd/7 7>&7 2>/dev/null) &&
+      printf 'hnc-json-del-v1 %s\n%s\n%s\n' "${_del_stage##*/}" "$_del_id" "${_del_sum%% *}" > "$_del_stage/owner"; then
+    tmp2="$_del_stage/owner"
+  else
+    echo "hnc_json: automatic recovery of interrupted candidate unavailable" >&2
+  fi
+}
+
+_del_stage_matches() {
+  [ -n "$_del_id" ] && [ ! -L "$_del_stage" ] && [ ! -L "$tmp" ] && [ -f "$tmp" ] &&
+    [ "$_del_id" = "$(stat -c '%d:%i' "$_del_stage" "$tmp" 2>/dev/null)" ]
+}
+
+_del_stage_intact() {
+  _del_stage_matches || return 1
+  [ -n "$tmp2" ] || return 0
+  _del_now=$(sha256sum "$tmp") && [ "${_del_now%% *}" = "${_del_sum%% *}" ]
+}
+
+_del_stage_exit() {
+  if { [ ! -e "$tmp" ] && [ ! -L "$tmp" ] && [ ! -L "$_del_stage" ] &&
+      [ -n "$_del_id" ] && [ "${_del_id%%[[:space:]]*}" = "$(stat -c '%d:%i' "$_del_stage" 2>/dev/null)" ]; } ||
+      _del_stage_intact; then
+    rm -f "$tmp" "${tmp2:-}" 2>/dev/null || true
+    rmdir "$_del_stage" 2>/dev/null || true
+  fi
+  _release_locks
+}
+
 del_object_key() {
   target="$1"; key="$2"; parent="${3:-}"
   [ -n "$key" ] || { echo "hnc_json: empty object key" >&2; return 2; }
@@ -1028,23 +1067,38 @@ del_object_key() {
   validate_file "$target" || { echo "hnc_json: refusing to write invalid input file: $target" >&2; return 1; }
   ts="$(date +%Y%m%d-%H%M%S 2>/dev/null || echo now)"
   bak="$BACKUP_DIR/$target_base.$ts.$$.bak"
-  tmp="$target_dir/.$target_base.hnc_json_del.$$"
   cp -p "$target" "$bak" 2>/dev/null || cp "$target" "$bak" 2>/dev/null || true
   # 只有已核验代次的过期回收允许大小写折叠，先前已拒绝同 MAC 的重复键。
-  fold_mac=0; [ "$#" != 4 ] || fold_mac=1
-  if ! del_object_key_inner "$target" "$key" "$parent" "$fold_mac" > "$tmp" || [ ! -s "$tmp" ]; then
-    rm -f "$tmp"
+  _del_rc=0
+  if [ "$#" = 4 ]; then
+    _del_stage=$(mktemp -d "$target_dir/.hnc-json-del.$$.XXXXXX") || return 1
+    _del_id=""
+    trap '_del_stage_exit' EXIT
+    tmp="$_del_stage/.$target_base.hnc_json_del.$$"
+    set -C
+    _del_write_stage "$target" "$key" "$parent" 1 7>"$tmp" || _del_rc=1
+    set +C
+    _del_stage_matches || return 1
+  else
+    tmp="$target_dir/.$target_base.hnc_json_del.$$"
+    del_object_key_inner "$target" "$key" "$parent" 0 > "$tmp" || _del_rc=1
+  fi
+  if [ "$_del_rc" != 0 ] || [ ! -s "$tmp" ]; then
     echo "hnc_json: del-object-key parser failed for $target" >&2
     return 1
   fi
-  validate_file "$tmp" || { rm -f "$tmp"; echo "hnc_json: candidate JSON failed validation" >&2; return 1; }
+  validate_file "$tmp" || { echo "hnc_json: candidate JSON failed validation" >&2; return 1; }
   fsync_file "$tmp" || { echo "hnc_json: cannot sync $target" >&2; return 1; }
+  if [ "$#" = 4 ] && ! _del_stage_intact; then
+    echo "hnc_json: private candidate changed before commit" >&2
+    return 1
+  fi
   # fsync 期间也可能已上线或有另一应用策略接管同一设备。
   if [ "$#" = 4 ] && ! device_generation_matches "$target" "$4"; then
     echo "hnc_json: device snapshot changed before commit" >&2
     return 1
   fi
-  mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$target" || return 1
   prune_backups "$target_base"
 }
 

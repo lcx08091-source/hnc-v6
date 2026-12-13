@@ -163,6 +163,9 @@ func (ls *loopState) tick(state wdState) time.Duration {
 		if _, err := runfs.PruneScratch(natRunDir, now); err != nil {
 			logf("清理过期快照: %v", err)
 		}
+		if _, err := runfs.PruneRuleCandidates(natDataDir, now); err != nil {
+			logf("清理中断的设备删除候选: %v", err)
+		}
 		rotateLogIfBig()
 		_ = runActionFn("rotate_logs")
 		ls.lastLogRotate = now
