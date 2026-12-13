@@ -78,8 +78,37 @@ function wide() { return wideMQ.matches; }
 var calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 /* 单位: 后端限速一律 Mbps, 界面一律 MB/s(= Mbps / 8); 速率 rx_bps/tx_bps 是字节/秒 */
-function mbpsToMBs(m) { m = num(m); return m > 0 ? trim0((m / 8).toFixed(2)) : ''; }
-function mbsToMbps(v) { v = num(v); return v > 0 ? v * 8 : 0; }
+// 后端最小步长为 1 kbit/s，即 0.000125 MB/s。回填保留全部六位小数。
+function mbpsToMBs(m) { m = num(m); return m > 0 ? trim0((m / 8).toFixed(6)) : ''; }
+function mbsToMbps(v) { return Number(v) * 8; }
+// 原生 number 输入框在只输入负号等中间状态下 value 也会为空，不能当作清除。
+function fieldNumber(el) {
+  if (!el || (el.validity && el.validity.badInput)) return NaN;
+  var v = Number(el.value);
+  return isFinite(v) && v >= 0 ? v : NaN;
+}
+// 单设备、时段和全局沿用后端 validateRate 的 64..10485760 kbit/s 边界。
+function rateIssue(down, up, kind) {
+  var max = kind === 'template' ? 10240 : kind === 'app' ? 10000 : 10485.76;
+  if (![down, up].every(function (v) { return typeof v === 'number' && isFinite(v) && v >= 0 && v <= max; })) {
+    return '速率应为 0 到 ' + (kind === 'global' ? max + ' Mbps' : trim0((max / 8).toFixed(6)) + ' MB/s');
+  }
+  if (kind !== 'app' && ((down > 0 && down < 0.064) || (up > 0 && up < 0.064))) {
+    return '最小限速为 ' + (kind === 'global' ? '0.064 Mbps' : '0.008 MB/s') + '（64 kbit/s）';
+  }
+  if ([down, up].some(function (v) { return (v > 0 && v < 0.001) || Math.abs(v * 1000 - Math.round(v * 1000)) > 1e-6; })) {
+    return '限速须精确到整数 kbit/s（每档 ' + (kind === 'global' ? '0.001 Mbps' : '0.000125 MB/s') + '）';
+  }
+  return '';
+}
+function delayIssue(delay, jitter, loss, sim) {
+  var max = sim ? 5000 : 10000;
+  if (!Number.isInteger(delay) || delay < 0 || delay > max) return '延迟应为 0 到 ' + max + ' 的整数毫秒';
+  if (!Number.isInteger(jitter) || jitter < 0 || jitter > 5000) return '抖动应为 0 到 5000 的整数毫秒';
+  if (typeof loss !== 'number' || !isFinite(loss) || loss < 0 || loss > 100 ||
+      (loss > 0 && loss < 0.01) || Math.abs(loss * 100 - Math.round(loss * 100)) > 1e-8) return '丢包率应为 0 到 100%，最多两位小数';
+  return '';
+}
 function fmtRate(mbps) { return (mbps >= 1 && Math.abs(mbps - Math.round(mbps)) < 1e-9) ? Math.round(mbps) + 'mbit' : Math.max(1, Math.round(mbps * 1000)) + 'kbit'; }
 function bps(b) { b = num(b); if (b >= 1048576) return { v: (b / 1048576).toFixed(2), u: 'MB/s' }; if (b >= 1024) return { v: String(Math.round(b / 1024)), u: 'KB/s' }; return { v: String(Math.round(b)), u: 'B/s' }; }
 function bytes(b) { b = num(b); if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB'; if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB'; if (b >= 1024) return Math.round(b / 1024) + ' KB'; return Math.round(b) + ' B'; }
@@ -1047,7 +1076,8 @@ function mapDevice(d) {
   var o = {
     mac: mac, ip: d.ip || '', name: name, manual: d.hostname_src === 'manual', vendor: d.vendor || '', lastSeen: num(d.last_seen),
     blocked: d.status === 'blocked', online: (active || d.sim === true) && d.online === true,
-    down: num(d.down_mbps), up: num(d.up_mbps), limitOn: d.limit_enabled !== false && (num(d.down_mbps) > 0 || num(d.up_mbps) > 0),
+    down: num(d.down_mbps), up: num(d.up_mbps), targetUp: num(d.limit_target_up_mbps),
+    limitOn: d.limit_enabled !== false && (num(d.down_mbps) > 0 || num(d.up_mbps) > 0 || num(d.limit_target_up_mbps) > 0),
     delay: num(d.delay_ms), jitter: num(d.jitter_ms), loss: num(d.loss_pct),
     sqm: d.sqm_enabled === true || d.sqm_enabled === 'true', wl: d.whitelist === true || d.whitelist === 'true', appQos: appQosOf(d),
     rx: 0, tx: 0, apps: Array.isArray(d.dpi_apps) ? d.dpi_apps : [], live: Array.isArray(d.live_apps) ? d.live_apps : [], call: d.live_call && d.live_call.label ? d.live_call : null,

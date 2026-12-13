@@ -1864,6 +1864,7 @@ document.addEventListener('click', function (e) {
           if (ji) { if (typeof markDirtyInput === 'function') markDirtyInput(ji); ji.value = ''; }
           if (li) { if (typeof markDirtyInput === 'function') markDirtyInput(li); li.value = ''; }
         }
+        syncDirtyBwControls(cx.box); placeSegs(sg.parentNode);
       }
     }
     return;
@@ -2040,7 +2041,7 @@ document.addEventListener('click', function (e) {
       if (!d || !box) break;
       (function () {
         var lv = [readNum(box, 'down'), readNum(box, 'up')];
-        var macL = d.mac, nmL = d.name, simL = d.sim, prevLimOn = d.limitOn, prevDn = d.down, prevUp = d.up;
+        var macL = d.mac, nmL = d.name, simL = d.sim, prevLimOn = d.limitOn, prevDn = d.down, prevUp = upTarget(d);
         var newDn = mbsToMbps(lv[0]), newUp = mbsToMbps(lv[1]);
         var bwScope = a.closest('.bw-ctrl') || box;
         devAct(macL, function () {
@@ -2067,7 +2068,7 @@ document.addEventListener('click', function (e) {
     case 'clear-limit':
       if (!d || !box) break;
       (function () {
-        var macCL = d.mac, nmCL = d.name, simCL = d.sim, hadLim = d.limitOn && (d.down > 0 || d.up > 0), prevDnCL = d.down, prevUpCL = d.up;
+        var macCL = d.mac, nmCL = d.name, simCL = d.sim, hadLim = d.limitOn && (d.down > 0 || upTarget(d) > 0), prevDnCL = d.down, prevUpCL = upTarget(d);
         var bwScopeCL = a.closest('.bw-ctrl') || box;
         devAct(macCL, function () {
           return api.action('rule_clear', { mac: macCL }).then(function (res) {
@@ -2148,7 +2149,9 @@ document.addEventListener('click', function (e) {
       if (!d || !box) break;
       var row2 = a.closest('[data-app]'); if (!row2) break;
       (function () {
-        var app = row2.getAttribute('data-app'), lim = act === 'applim-clear' ? 0 : mbsToMbps($('input', row2).value);
+        var app = row2.getAttribute('data-app'), lim = act === 'applim-clear' ? 0 : mbsToMbps(fieldNumber($('input', row2)));
+        var issue = rateIssue(lim, 0, 'app');
+        if (issue) { toast(issue, 'err'); return; }
         var aMac = d.mac;
         var prevIt = (S.appLimits || []).filter(function (x) { return String(x.mac || '').toLowerCase() === aMac && x.app_id === app; })[0];
         var prevAppLim = prevIt ? num(prevIt.down_mbps) : 0;
@@ -2184,13 +2187,22 @@ document.addEventListener('click', function (e) {
     case 'b-none': S.picked = {}; renderDevices(false); break;
     case 'b-tpl': case 'b-clear': case 'b-cdelay': case 'b-block': case 'b-unblock': runBatch(act); break;
     case 'tpl':
-      var tg = S.batch ? selectedDevs() : wide() && S.sel ? [devBy(S.sel)].filter(Boolean) : S.devices.filter(function (x) { return S.open[x.mac]; });
+      // 卡片入口只操作该卡。多台设备必须从批量选择进入。
+      var tg = box ? [d].filter(Boolean) : S.batch ? selectedDevs() : wide() && S.sel ? [devBy(S.sel)].filter(Boolean) : [];
+      if (!box && !S.batch && !wide()) {
+        var expanded = S.devices.filter(function (x) { return S.open[x.mac]; });
+        if (expanded.length === 1) tg = expanded;
+      }
       tplSheet(tg, true); break;
     case 'quota-save':
       if (!d || !box) break;
       var qd = readNum(box, 'q-daily'), qm = readNum(box, 'q-month'), qt = mbsToMbps(readNum(box, 'q-thr')), qab = $('[data-seg="q-act"] button.on', box), qa = qab ? qab.getAttribute('data-v') : 'throttle';
       if (!(qd > 0) && !(qm > 0)) { toast('每日或每月至少填一个上限', 'warn'); break; }
-      if (qd < 0 || qm < 0) { toast('上限不能是负数', 'err'); break; }
+      if (!isFinite(qd) || !isFinite(qm) || (qd > 0 && qd < 0.001) || (qm > 0 && qm < 0.001)) {
+        toast('配额应为 0 或至少 0.001 GB', 'err'); break;
+      }
+      var qi = rateIssue(qt, 0);
+      if (qi) { toast(qi, 'err'); break; }
       var qScopeS = a.closest('[data-foldkey]') || box;
       devAct(d.mac, function () { var qp = { mac: d.mac, daily_gb: trim0(qd.toFixed(3)), monthly_gb: trim0(qm.toFixed(3)), action: qa }; if (qt > 0) qp.throttle_mbps = trim0(qt.toFixed(3)); return api.action('quota_set', qp).then(function (res) { if (typeof clearDirtyInputs === 'function') clearDirtyInputs(qScopeS); return res; }); }, '已保存 ' + d.name + ' 的流量配额', a); break;
     case 'quota-clear': if (!d || !box) break; (function () { var qScopeC = a.closest('[data-foldkey]') || box; devAct(d.mac, function () { return api.action('quota_clear', { mac: d.mac }).then(function (res) { if (typeof clearDirtyInputs === 'function') clearDirtyInputs(qScopeC); return res; }); }, '已删除流量配额', a); })(); break;
@@ -2849,16 +2861,6 @@ function showRollbackBanner(rb) {
  var host=document.getElementById('tabs');host.setAttribute('role','tablist');
 
   /* ═══ Preset Pills & Control Center Bento Tiles (Zero-Slider Discrete Architecture) ═══ */
-  function syncLccFromInput(box, field) {
-    if (!box || field !== 'down') return;
-    var inp = box.querySelector('[data-f="down"]');
-    if (!inp) return;
-    var v = parseFloat(inp.value) || 0;
-    $$('[data-lcc-preset]', box).forEach(function (b) {
-      b.classList.toggle('on', parseFloat(b.getAttribute('data-lcc-preset')) === v);
-    });
-  }
-
   // 1. 零重排 rAF 驱动光学流转高光 (--spot-x / --spot-y) 与 Liquid 微倾张力 / Cyber 战术定位脉冲
   var spotCtx = null;
   function writeSpotFrame() {
@@ -2948,16 +2950,6 @@ function showRollbackBanner(rb) {
   document.addEventListener('pointercancel', endSpotDrag);
   document.addEventListener('scroll', function () { cancelPendingSpot(); clearSpotCtx(); }, { capture: true, passive: true });
 
-  // Sync manual input typing back to preset pills
-  document.addEventListener('input', function (e) {
-    var it = evEl(e);
-    var f = it && it.getAttribute && it.getAttribute('data-f');
-    if (f === 'down' && it.closest) {
-      var box = it.closest('[data-dev]') || it.closest('[data-side]');
-      syncLccFromInput(box, f);
-    }
-  });
-
   // Wire preset pills & Control Center 3-tile Bento toggles
   document.addEventListener('click', function (e) {
     var ct = evEl(e);
@@ -2990,12 +2982,9 @@ function showRollbackBanner(rb) {
         dnInp.dispatchEvent(new Event('input', { bubbles: true }));
       }
       if (upInp && !upInp.disabled) {
-        upInp.value = v > 0 ? String(Math.max(0.2, +(v * 0.5).toFixed(1))) : '';
+        upInp.value = v > 0 ? String(presetUp(v)) : '';
         upInp.dispatchEvent(new Event('input', { bubbles: true }));
       }
-      box.querySelectorAll('[data-lcc-preset]').forEach(function (b) { b.classList.toggle('on', b === pre); });
-      var apBtn = box.querySelector('[data-act="apply-limit"]');
-      if (apBtn) apBtn.textContent = v > 0 ? ('应用限速 (' + v + ' MB/s)') : '应用（恢复不限速）';
       if (typeof haptic === 'function') haptic(8);
       return;
     }
@@ -4002,68 +3991,13 @@ function showRollbackBanner(rb) {
   }
 
   /* ── 2. 纯数字带宽输入实时换算与一键清空（零闪烁 + 轮询脏值联动） ── */
-  function syncBwInput(box, field) {
+  document.addEventListener('input', function (e) {
+    var input = evEl(e), f = input && input.getAttribute && input.getAttribute('data-f');
+    if (['down', 'up', 'delay', 'jitter', 'loss'].indexOf(f) < 0) return;
+    var box = input.closest('[data-dev]') || input.closest('[data-side]');
     if (!box) return;
-    var inp = box.querySelector('[data-f="' + field + '"]');
-    var eq = box.querySelector('[data-bw-eq="' + field + '"]');
-    var clr = box.querySelector('[data-bw-clr="' + field + '"]');
-    var card = inp && inp.closest('.bw-card');
-    if (!inp) return;
-    var raw = String(inp.value || '').trim();
-    var v = parseFloat(raw) || 0;
-    if (card) card.classList.toggle('has-val', v > 0);
-    if (clr) clr.hidden = !raw.length;
-    if (eq) eq.textContent = v > 0 ? '≈ ' + trim0((v * 8).toFixed(1)) + ' Mbps' : '当前不限速';
-    if (field === 'down') {
-      $$('[data-lcc-preset]', box).forEach(function (b) {
-        var pv = parseFloat(b.getAttribute('data-lcc-preset')) || 0;
-        b.classList.toggle('on', (pv === 0 && !v) || (v > 0 && Math.abs(v - pv) < 0.05));
-      });
-    }
-  }
-
-  function restoreDirtyBwUi(root) {
-    var scope = root || document;
-    if (!scope || !scope.querySelectorAll) return;
-    var dirtyInps = scope.querySelectorAll('[data-f="down"][data-dirty="1"], [data-f="up"][data-dirty="1"]');
-    for (var i = 0; i < dirtyInps.length; i++) {
-      var di = dirtyInps[i];
-      var f = di.getAttribute('data-f');
-      var bx = di.closest && (di.closest('[data-dev]') || di.closest('[data-side]'));
-      if (bx && f) syncBwInput(bx, f);
-    }
-  }
-
-  var _l3RenderDevList = window.renderDevList;
-  if (typeof _l3RenderDevList === 'function') {
-    window.renderDevList = function (animate) {
-      _l3RenderDevList(animate);
-      restoreDirtyBwUi($('#dev-list'));
-      if (wide()) restoreDirtyBwUi($('#dev-side'));
-    };
-  }
-  var _l3RenderDevices = window.renderDevices;
-  if (typeof _l3RenderDevices === 'function') {
-    window.renderDevices = function (anim1) {
-      _l3RenderDevices(anim1);
-      restoreDirtyBwUi($('#p-devices'));
-    };
-  }
-  var _l3RefreshCard = window.refreshCard;
-  if (typeof _l3RefreshCard === 'function') {
-    window.refreshCard = function (mac) {
-      _l3RefreshCard(mac);
-      restoreDirtyBwUi($('#p-devices'));
-    };
-  }
-
-  document.addEventListener('input', function(e) {
-    var t = e.target;
-    if (!t) return;
-    var f = t.getAttribute && t.getAttribute('data-f');
-    if (f === 'down' || f === 'up') {
-      syncBwInput(t.closest('[data-dev]') || t.closest('[data-side]'), f);
-    }
+    syncDirtyBwControls(box);
+    if (f !== 'down' && f !== 'up') placeSegs(input.closest('[data-foldkey]') || box);
   });
 
   function encodeWpAtTier(img, maxSide, quality) {

@@ -241,7 +241,7 @@ cases['hnc05-source-guards'] = function () {
 // ── HNC-03 / HNC-04 前端: 严格复算(不依赖交接检查器是否存在) ──────────
 cases['hnc03-04-strict'] = async function () {
   const S = { caps: { tc_htb: true, uplink_supported: false, uplink_police_supported: false } };
-  const core = load(js('core'), ['cap', 'htbOk', 'upOk', 'fmtRate', 'num', 'trim0', 'mbpsToMBs'], { S });
+  const core = load(js('core'), ['cap', 'htbOk', 'upOk', 'fmtRate', 'num', 'trim0', 'mbpsToMBs','rateIssue','delayIssue'], { S });
   const calls = [], messages = [];
   const noop = () => {};
   const d = load(js('devices'), ['limitParams', 'doLimit', 'applyTemplate', 'effLine', 'effWhat', 'quotaFold', 'policyBadges'], {
@@ -282,7 +282,7 @@ for (const [name, file, args] of [
 // ── HNC-03-3: 模板附加延迟 / 批量入口 / 撤销 必须消费结构化结果 ──────────
 cases['hnc03-template-delay-batch-undo'] = async function () {
   const S = { caps: { tc_htb: true, uplink_supported: false, uplink_police_supported: false }, busy: {}, page: 'devices', devices: [] };
-  const core = load(js('core'), ['cap', 'htbOk', 'upOk', 'fmtRate', 'num', 'trim0', 'mbpsToMBs'], { S });
+  const core = load(js('core'), ['cap', 'htbOk', 'upOk', 'fmtRate', 'num', 'trim0', 'mbpsToMBs','rateIssue','delayIssue'], { S });
   const calls = [], messages = [], undos = [];
   const noop = () => {};
   const d = loadSafe(js('devices'), ['limitParams', 'doLimit', 'doDelay', 'applyTemplate', 'limitDoneText', 'devAct'], {
@@ -351,6 +351,22 @@ cases['hnc03-template-delay-batch-undo'] = async function () {
   assert(calls.length === 0, '不得发出任何写请求: ' + JSON.stringify(calls));
   assert(messages.some(([m, k]) => k === 'err'), '必须给出错误提示: ' + JSON.stringify(messages));
   console.log('ok: hnc03-template-delay-batch-undo');
+};
+
+cases['control-fields'] = function () {
+  const h = load(js('core'), ['num', 'trim0', 'mbpsToMBs', 'mbsToMbps', 'fmtRate', 'fieldNumber', 'rateIssue', 'delayIssue']);
+  // 固定整数序列，覆盖小速率、最大允许值和各类非整数 Mbps 的往返。
+  for (const kbit of [64, 65, 100, 999, 1000, 1001, 10240000, 10485760, ...Array.from({ length: 2048 }, (_, i) => 64 + (i * 8011) % 10485697)]) {
+    const input = h.mbpsToMBs(kbit / 1000);
+    const mbps = h.mbsToMbps(input);
+    assert(!h.rateIssue(mbps, 0), '有效速率不应拒绝 ' + kbit + ' kbit/s');
+    assert(h.fmtRate(mbps) === (kbit % 1000 ? kbit + 'kbit' : kbit / 1000 + 'mbit'), '回填丢失精度 ' + kbit + ' kbit/s');
+  }
+  for (const n of [NaN, -1, Infinity, 0.0001, 0.063, 10485.761]) assert(h.rateIssue(0, n), '不应接受 ' + n + ' Mbps');
+  assert(Number.isNaN(h.fieldNumber({ value: '', validity: { badInput: true } })), '非法数字不能变成清除');
+  assert(h.fieldNumber({ value: '' }) === 0, '明确留空表示不限速');
+  assert(!h.delayIssue(10000, 5000, 100) && !h.delayIssue(0, 0, 0.01), '弱网边界');
+  assert(h.delayIssue(5001, 0, 0, true) && h.delayIssue(0, 0, 0.001) && h.delayIssue(0, 0.01, 0), '禁止越界与隐式舍入');
 };
 
 async function main() {

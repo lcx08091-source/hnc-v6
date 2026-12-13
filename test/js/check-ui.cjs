@@ -8,7 +8,7 @@ const js = name => path.join(root,'webroot/js',name+'.js');
 const mode = process.argv[3] || 'observe';
 if(!['baseline','observe','fixed'].includes(mode)) throw Error('Expected baseline, observe or fixed');
 const S = {caps:{tc_htb:true,uplink_supported:false,uplink_police_supported:false}};
-const core=load(js('core'),['cap','htbOk','upOk','fmtRate','num','trim0','mbpsToMBs'],{S});
+const core=load(js('core'),['cap','htbOk','upOk','fmtRate','num','trim0','mbpsToMBs','rateIssue','delayIssue'],{S});
 const noop=()=>{};
 let calls=[],messages=[], failures=0;
 const action=async (op,args)=>{calls.push([op,args]);return {ok:true}};
