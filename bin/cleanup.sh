@@ -190,6 +190,25 @@ if [ "$_proot" != "/proc" ] || { [ "${HNC_DIR:-/data/local/hnc}" = "/data/local/
 fi
 fi  # end MODE=all|restart 的进程清理分支
 
+# 停机后由独立维护入口依次获取 HTTPD 和 TC 锁。正在运行的 HTTPD 则通过
+# --daemon 交接，避免 shell 递归获取进程锁或在 TC 锁内再次调用维护入口。
+_tun0_pending=0
+_tun0_daemon=0
+if [ "$MODE" = rules ] && [ "${2:-}" = --daemon ]; then _tun0_daemon=1; fi
+_tun0_evidence() {
+    [ -e "$RUN/tun0_owned.json" ] || [ -L "$RUN/tun0_owned.json" ] ||
+        [ -e "$RUN/tun0_cleanup.pending" ] || [ -L "$RUN/tun0_cleanup.pending" ]
+}
+if [ "$_tun0_daemon" = 0 ] && _tun0_evidence; then
+    _httpd="$HNC_DIR/daemon/hnc_httpd/hnc_httpd"
+    if [ -L "$HNC_DIR" ] || [ -L "$HNC_DIR/daemon" ] || [ -L "$HNC_DIR/daemon/hnc_httpd" ] ||
+       [ ! -f "$_httpd" ] || [ ! -x "$_httpd" ] || [ -L "$_httpd" ] ||
+       ! _receipt=$("$_httpd" -hnc-dir "$HNC_DIR" -cleanup-tun0 2>>"$LOG") ||
+       [ "$_receipt" != HNC_TUN0=verified ] || _tun0_evidence; then
+        cleanup_error "cannot verify VPN rule cleanup"
+    fi
+fi
+
 # 刚提交的限速可能仍有 IPv6 同步在途。进入整个清理事务前等待同一把锁，
 # 未取得锁时不能仅清防火墙或压制恢复。子脚本校验父 PID 后复用它。
 if [ ! -f "$HNC_DIR/bin/tc_ownership.sh" ]; then
@@ -223,6 +242,20 @@ if [ "$MODE" = "rules" ]; then
         exit 1
     fi
     log "rules mode: set restore-suppress marker (600s)"
+fi
+
+if _tun0_evidence; then
+    # 新写者抢先创建台账、维护入口失败、活跃 HTTPD 等情况都不能返回全部成功。
+    _tun0_tmp="$RUN/.tun0_cleanup.$$"
+    if [ -d "$RUN/tun0_cleanup.pending" ] ||
+       ! (set -C; echo pending > "$_tun0_tmp") 2>/dev/null ||
+       ! mv -f "$_tun0_tmp" "$RUN/tun0_cleanup.pending"; then
+        cleanup_error "cannot record pending VPN cleanup"
+    elif [ "$_tun0_daemon" = 1 ]; then
+        _tun0_pending=1
+    else
+        cleanup_error "VPN cleanup pending; ownership retained"
+    fi
 fi
 
 if [ "$MODE" != rules ] && [ -d "$RUN/tc_tuning" ]; then
@@ -307,6 +340,10 @@ _cleanup_ipt_table() {
         cleanup_error "cannot inspect $cmd $table"
         return 1
     }
+    if [ "$cmd/$table/$_tun0_pending" = iptables/mangle/0 ] &&
+       printf '%s\n' "$output" | grep -Eq '^-N[[:space:]]+HNC_TUN_(GUARD|LOCAL)[[:space:]]*$'; then
+        cleanup_error "VPN chain ownership unavailable or cleanup incomplete; chain retained"
+    fi
     plan=$(printf '%s\n' "$output" | hnc_ipt_cleanup_plan "$table" "$MODE") || { cleanup_error "unreadable $cmd $table"; return 1; }
     if [ -n "$plan" ]; then
         while read -r op parent jump chain; do
@@ -415,6 +452,11 @@ fi
 if [ "$cleanup_rc" != 0 ]; then
     log "=== Cleanup incomplete ==="
     exit 1
+fi
+if [ "$_tun0_pending" = 1 ]; then
+    log "=== Shell cleanup complete, VPN cleanup handed to HTTPD ==="
+    echo "HNC_TUN0=daemon_pending"
+    exit 0
 fi
 log "=== Cleanup complete ==="
 if [ "$MODE" = rules ]; then

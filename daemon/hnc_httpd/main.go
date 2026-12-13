@@ -54,6 +54,7 @@ var (
 )
 
 // 升级快照和开机早恢复前使用同一套单实例锁与事务恢复逻辑，不启动服务。
+var flagCleanupTun0 = flag.Bool("cleanup-tun0", false, "release verified VPN coexistence rules and exit")
 var flagRecoverBackup = flag.Bool("recover-backup", false, "recover interrupted backup and exit")
 var flagRollbackConfig = flag.String("rollback-config", "", "snapshot or restore upgrade configuration and exit")
 
@@ -160,6 +161,10 @@ func (s *server) watchdogVersion() string {
 
 func main() {
 	flag.Parse()
+	if *flagCleanupTun0 && (*flagRecoverBackup || *flagRollbackConfig != "" || *flagDPIRules != "" || *flagVersion || flag.NArg() != 0) {
+		log.Print("invalid cleanup mode")
+		os.Exit(65)
+	}
 	// v5.12: GOOS=android 时 Go 标准库不读系统时区, time.Local 恒为 UTC ——
 	// "今日"统计、本月流量、在线时长、导出时间窗的"本地零点"在东八区全都偏 8 小时。
 	// 进程启动即换成真实本地时区(tzlocal 读 persist.sys.timezone / APEX tzdata)。
@@ -201,7 +206,7 @@ func main() {
 		}
 	}
 
-	maintenance := *flagRecoverBackup || *flagRollbackConfig != ""
+	maintenance := *flagRecoverBackup || *flagRollbackConfig != "" || *flagCleanupTun0
 	if maintenance {
 		if *flagRollbackConfig != "" && (*flagRecoverBackup || *flagRollbackConfig != "snapshot" && *flagRollbackConfig != "restore") {
 			log.Print("invalid rollback mode")
@@ -251,6 +256,14 @@ func main() {
 		log.Fatalf("take httpd instance lock %s: %v", lockFile, err)
 	}
 	defer syscall.Close(lockFd)
+	// 卸载和停机仅依赖本次启动的归属台账，不读取或改写损坏的业务配置。
+	if *flagCleanupTun0 {
+		if err := cleanupTun0(*flagHNCDir); err != nil {
+			log.Fatalf("VPN 规则未能核验清理: %v", err)
+		}
+		fmt.Println("HNC_TUN0=verified")
+		return
+	}
 	// 持有单实例锁时优先恢复被中断的配置事务。在确认旧文件一致前不读取配置或启动后台写者。
 	if err := recoverInterruptedBackup(*flagHNCDir); err != nil {
 		if maintenance && errors.Is(err, errRulesLockTimeout) {

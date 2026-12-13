@@ -94,10 +94,15 @@ func cleanupTun0Locked(dir string) error {
 func markTun0Cleanup(dir string) error {
 	return writeFileAtomicWithPerm(filepath.Join(dir, "run", tun0CleanupName), []byte("pending\n"), 0600)
 }
-func tun0Pending(dir string) bool {
-	_, e := os.Lstat(filepath.Join(dir, "run", tun0CleanupName))
+func tun0Record(dir, name string) bool {
+	_, e := os.Lstat(filepath.Join(dir, "run", name))
 	return !os.IsNotExist(e)
 }
+func tun0Pending(dir string) bool { return tun0Record(dir, tun0CleanupName) }
+func tun0CleanupNeeded(dir string) bool {
+	return tun0Pending(dir) || tun0Record(dir, tun0OwnershipName)
+}
+
 func finishTun0CleanupLocked(dir string) error {
 	if e := cleanupTun0Locked(dir); e != nil {
 		return errors.Join(e, markTun0Cleanup(dir))
@@ -114,4 +119,25 @@ func cleanupTun0(dir string) error {
 	}
 	defer release()
 	return finishTun0CleanupLocked(dir)
+}
+
+// 运行中的 HTTPD 已持有单实例锁。shell 在共用 TC 锁内记录交接，
+// Go 只在 shell 退出并释放锁后继续；其他清理失败不会被这一步覆盖。
+func finishTun0ShellCleanup(dir string, rc int, receipt string) error {
+	pending := tun0Pending(dir)
+	if pending {
+		if err := cleanupTun0(dir); err != nil {
+			return err
+		}
+	}
+	if rc != 0 {
+		return fmt.Errorf("cleanup.sh rc=%d", rc)
+	}
+	if tun0CleanupNeeded(dir) {
+		return errors.Join(errors.New("tun0: ownership remains after cleanup"), markTun0Cleanup(dir))
+	}
+	if (pending && receipt == "HNC_TUN0=daemon_pending") || (!pending && receipt == "HNC_CLEANUP=verified") {
+		return nil
+	}
+	return errors.New("cleanup.sh: missing or inconsistent receipt")
 }

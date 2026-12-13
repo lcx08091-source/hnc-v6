@@ -505,7 +505,10 @@ func runTun0Guest(t *testing.T, dir string, idx int) {
 	if !strings.Contains(rules, "8961:") || !strings.Contains(rules, "192.168.43.0/24") {
 		t.Fatal("reserved slot not avoided")
 	}
-	if e := cleanupTun0Locked(dir); e != nil {
+	if cli := os.Getenv("HNC_TUN0_CLI"); cli != "" {
+		release()
+		runTun0MaintenanceGuest(t, dir, cli)
+	} else if e := cleanupTun0Locked(dir); e != nil {
 		t.Fatal(e)
 	}
 	rules = execLine("ip -4 rule show")
@@ -516,4 +519,65 @@ func runTun0Guest(t *testing.T, dir string, idx int) {
 	execLine("iptables -t mangle -X HNC_TUN_GUARD_BACKUP")
 	execLine("ip link del tun0")
 	t.Log("partial 6.1.x migration, hook recovery, duplicate suppression and selective policy routing cleanup passed")
+}
+
+// 在来宾配置 HNC_TUN0_CLI 为同源码的 Linux 二进制后，确认停机工具既不与
+// 存活 HTTPD 抢占，也不因升级事务损坏而在清理之前执行配置恢复。
+func runTun0MaintenanceGuest(t *testing.T, dir, cli string) {
+	t.Helper()
+	rules := filepath.Join(dir, "data", "rules.json")
+	prior, e := os.ReadFile(rules)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(rules, []byte("{"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	defer func() {
+		if e := os.WriteFile(rules, prior, 0600); e != nil {
+			t.Error(e)
+		}
+	}()
+	ledger := filepath.Join(dir, "run", tun0OwnershipName)
+	saved, e := os.ReadFile(ledger)
+	if e != nil {
+		t.Fatal(e)
+	}
+	launch := func(want int, more ...string) {
+		t.Helper()
+		args := append([]string{"-hnc-dir", dir, "-cleanup-tun0"}, more...)
+		cmd := exec.Command(cli, args...)
+		out, err := cmd.Output()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != want {
+			if x, ok := err.(*exec.ExitError); ok {
+				t.Logf("stderr=%s", x.Stderr)
+			}
+			t.Fatalf("%v: want rc=%d got %s, %v", args, want, out, err)
+		}
+		if want != 0 {
+			if b, e := os.ReadFile(ledger); e != nil || string(b) != string(saved) {
+				t.Fatalf("failed call mutated ownership %s: %v", b, e)
+			}
+		} else if strings.TrimSpace(string(out)) != "HNC_TUN0=verified" || tun0CleanupNeeded(dir) {
+			t.Fatalf("false or incomplete CLI confirmation: %s", out)
+		}
+		if b, e := os.ReadFile(rules); e != nil || string(b) != "{" {
+			t.Fatalf("maintenance repaired config: %s %v", b, e)
+		}
+	}
+	launch(65, "-recover-backup")
+	fd, e := os.OpenFile(filepath.Join(dir, "run", "httpd.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e := syscall.Flock(int(fd.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
+		fd.Close()
+		t.Fatal(e)
+	}
+	launch(75)
+	if e := fd.Close(); e != nil {
+		t.Fatal(e)
+	}
+	launch(0)
+	t.Log("real cleanup-tun0 command passed incompatible flags, singleton exclusion, verified release and corrupt config isolation")
 }

@@ -488,3 +488,52 @@ func TestTun0MissingSnapshots(t *testing.T) {
 		})
 	}
 }
+
+func TestTun0CleanupAPIRequiresBothReceipts(t *testing.T) {
+	for _, tt := range []struct {
+		name, receipt             string
+		rc                        int
+		marker, drop, ok, pending bool
+	}{
+		{"daemon verified", "HNC_TUN0=daemon_pending", 0, true, false, true, false},
+		{"shell error", "HNC_TUN0=daemon_pending", 1, true, false, false, false},
+		{"false ack", "HNC_TUN0=daemon_pending", 0, true, true, false, true},
+		{"missing marker", "HNC_TUN0=daemon_pending", 0, false, false, false, true},
+		{"legacy receipt", "HNC_CLEANUP=verified", 0, false, false, false, true},
+		{"conflicting receipt", "HNC_CLEANUP=verified", 0, true, false, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			k := newTun0Fixture(t)
+			if _, e := k.run(true); e != nil {
+				t.Fatal(e)
+			}
+			if e := os.Mkdir(filepath.Join(k.dir, "bin"), 0700); e != nil {
+				t.Fatal(e)
+			}
+			script := "[ \"$1\" = rules ] && [ \"$2\" = --daemon ] || exit 5\numask 077\n"
+			if tt.marker {
+				script += "echo pending > \"$HNC_DIR/run/tun0_cleanup.pending\"\n"
+			}
+			script += "echo " + tt.receipt + "\nexit " + strconv.Itoa(tt.rc) + "\n"
+			if e := os.WriteFile(filepath.Join(k.dir, "bin", "cleanup.sh"), []byte(script), 0700); e != nil {
+				t.Fatal(e)
+			}
+			if tt.drop {
+				k.fault = func(line string) (bool, error) { return strings.Contains(line, "rule del"), nil }
+			}
+			r := actionCleanupRules(k.dir)
+			if r.OK != tt.ok || tun0Pending(k.dir) != tt.pending || tt.ok && (r.Status != actionStatusVerified || r.Steps["cleanup"] != actionStepVerified) || !tt.ok && (r.Status != actionStatusPartial || r.Steps["cleanup"] != actionStepFailed) {
+				t.Fatalf("inconsistent response %+v, pending=%v writes=%v", r, tun0Pending(k.dir), k.writes)
+			}
+			if tt.pending {
+				k.fault = nil
+				if _, e := k.run(false); e != nil || tun0Pending(k.dir) {
+					t.Fatalf("retry pending cleanup: %v", e)
+				}
+			}
+			if len(k.routes) != 2 || len(k.chains) > 0 || len(k.hooks) > 0 {
+				t.Fatalf("leftovers: %s %v", k.snapshot(), k.routes)
+			}
+		})
+	}
+}
