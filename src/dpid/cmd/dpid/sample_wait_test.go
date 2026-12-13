@@ -87,3 +87,46 @@ func TestCaptureSampleCancelAndReplay(t *testing.T) {
 		}
 	})
 }
+
+func TestCaptureSampleWakeDuringFirstRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		idle := activity.Snapshot{OK: true, Hotspot: true, Level: activity.LevelNoClients}
+		active := activity.Snapshot{OK: true, Hotspot: true, Clients: 1, Level: activity.LevelActive}
+		wake := make(chan struct{}, 1)
+		burst := func() {
+			for range 3 {
+				select {
+				case wake <- struct{}{}:
+				default:
+				}
+			}
+		}
+
+		// 首次读取尚未返回旧档位时设备上线，通知已在计时器创建前合并。
+		start := time.Now()
+		go func() {
+			time.Sleep(time.Second)
+			burst()
+		}()
+		first := true
+		read := func() activity.Snapshot {
+			if first {
+				first = false
+				time.Sleep(2 * time.Second)
+				return idle
+			}
+			return active
+		}
+		if !waitCaptureSample(t.Context(), wake, read) || time.Since(start) != 5*time.Second {
+			t.Fatalf("首次读取期间的上线通知应将采样提前至第 5 秒，实际 %s", time.Since(start))
+		}
+
+		// 发布期间又收到重复提示。下一轮已空闲，仍应从发布完成时起等待整段空闲周期。
+		burst()
+		time.Sleep(time.Second)
+		published := time.Now()
+		if !waitCaptureSample(t.Context(), wake, func() activity.Snapshot { return idle }) || time.Since(published) != 30*time.Second {
+			t.Fatalf("重复通知改变了空闲周期，实际 %s", time.Since(published))
+		}
+	})
+}
