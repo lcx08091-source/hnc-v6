@@ -2060,6 +2060,10 @@ GET `/api/encdns`:
 
 ### 21.3 流量形态 + 前台应用
 
+从 v6.2.0-rc.3 起，客户端应区分已确认离线、观测中断和历史零用量。设备离线或采样失效时，`traffic_type.type` 可以是 `unknown`，`fg`、`live_apps`、`live_call` 可能缺席，不能沿用上次的实时标签。前台时间线保留已记入的时段，无法确认当前观测时撤下 `current` 和进行中标记。应用计量与通话识别的采样周期不同，各自按最新有效观测判定。
+
+自动护航也会读取共享的连接差分。连续双向 UDP 流量满足候选条件并累计至少 8 秒后才可判为通话。该判断属于流量特征推测，不代表识别了通话内容。采集失效、地址换主或停用热点后，旧观测不能续期。仍在冷却中的规则以实际下发结果为准。
+
 - `/api/devices[].traffic_type {type, label, confidence(0–1), since}`,`type` ∈ `video_stream | live_stream | video_call | voice_call | gaming | download | upload | browsing | background | unknown`。
 - `/api/devices[].fg {state(active|paused|idle|stale|unknown), app_id, name, category, confidence(0–100), since, reasons[], background:[{app_id,name,category,label}], label("正在用：X"), bg_label("后台：A、B"), score, tick_sec, coarse?, stale?, updated}`。
 - GET `/api/fg_timeline?mac=&days=1..8` → `{ok, mac, days, sessions:[{mac, app_id, name, category, start, end, sec, confidence, open}], by_app:[{app_id, name, category, fg_sec, fg_min, sessions, active_sec}], current}`。时间线按天存 `run/fg_timeline.YYYYMMDD.json`。`active_sec` 为按字节阈值算的时长(应用限时用的口径),仅作对照。
