@@ -826,7 +826,7 @@ func (c *limitCtl) readDevices(useCache bool, now time.Time) (map[string]devObs,
 	out := make(map[string]devObs, len(root))
 	for mac, raw := range root {
 		d, _ := raw.(map[string]interface{})
-		if d == nil {
+		if d == nil || simulatedListingRow(mac, d) {
 			continue
 		}
 		ip := strings.TrimSpace(asString(d["ip"]))

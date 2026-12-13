@@ -16,6 +16,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"os"
@@ -216,6 +217,11 @@ func decodeRulesBytes(b []byte) (map[string]interface{}, error) {
 	}
 	if int(dec.InputOffset()) < len(trimmed) && len(bytes.TrimSpace(trimmed[dec.InputOffset():])) > 0 {
 		return nil, errors.New("trailing garbage after JSON root")
+	}
+	// UseNumber 保留未知字段的整数精度，但 v1 解码允许最后一次出现的
+	// 字段覆盖旧值。鉴权开关和设备编号都不能据此进行读改写。
+	if !jsontext.Value(trimmed).IsValid() {
+		return nil, errors.New("rules.json 含重复字段或无效编码")
 	}
 	if !validRuleContainers(root) {
 		return nil, errors.New("rules.json 的根对象或设备与名单字段类型异常")

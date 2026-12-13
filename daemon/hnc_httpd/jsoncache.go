@@ -103,11 +103,16 @@ func evidenceInteger(v any) (int64, bool) {
 
 func decodeCachedJSON(path string, data []byte) (any, error) {
 	name := filepath.Base(path)
-	if (name == "dpi_state.json" || name == "dpid.probe.json") && filepath.Base(filepath.Dir(path)) == "run" {
-		// 采集和探测的关键字段即使在嵌套统计中也不能重复。保留未知扩展字段供旧前端读取。
+	dir := filepath.Base(filepath.Dir(path))
+	if ((name == "dpi_state.json" || name == "dpid.probe.json") && dir == "run") ||
+		((name == "devices.json" || name == billingRules) && dir == "data") {
+		// 设备、规则、采集和探测的嵌套字段也不能重复。展示与写入对同一文件应有相同结论。
 		var state map[string]any
 		if err := jsonv2.Unmarshal(data, &state); err != nil || state == nil {
 			return nil, os.ErrInvalid
+		}
+		if name == billingRules {
+			normalizeLegacyDeviceLimits(state)
 		}
 		return state, nil
 	}
@@ -119,10 +124,6 @@ func decodeCachedJSON(path string, data []byte) (any, error) {
 		if _, ok := v.(map[string]any); !ok {
 			return nil, fmt.Errorf("invalid capability object: %s", name)
 		}
-	}
-	if name == billingRules && filepath.Base(filepath.Dir(path)) == "data" {
-		root, _ := v.(map[string]any)
-		normalizeLegacyDeviceLimits(root)
 	}
 	return v, nil
 }
