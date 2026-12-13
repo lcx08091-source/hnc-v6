@@ -184,6 +184,7 @@ type JitterBlackbox struct {
 	latestJitterBits atomic.Uint64
 	latestJitterAtMs atomic.Int64
 	jitterGeneration atomic.Uint64
+	appSnapshot      atomic.Pointer[blackboxAppSnapshot]
 
 	mu             sync.RWMutex
 	ring           []BlackboxFrame
@@ -719,6 +720,7 @@ func (jb *JitterBlackbox) Clear() {
 	jb.incCount = 0
 	jb.resetJitterLocked()
 	jb.lastIncidentMs = 0
+	jb.appSnapshot.Store(nil)
 	jb.mu.Unlock()
 }
 
@@ -1059,7 +1061,7 @@ func (s *server) isBlackboxRTTProbeActive() bool {
 	return ok && ar.RTTMs > 0
 }
 
-// SampleBlackboxOnce 从 server 的内存速率表、DPI 活跃应用缓存与 Autorate 实时指标采集一帧写入黑匣子。
+// SampleBlackboxOnce 从 server 的内存速率表、连接表和同代握手快照与 Autorate 实时指标采集一帧写入黑匣子。
 // v6.1.0-beta.1: 零流量且无 RTT 突刺时提前短路(即使处于抓包录制窗口也不写空帧冲刷 300 帧卡顿现场),
 // 空载突刺路径零 jsonCache Stat、零 ratesCopy 堆分配。
 func (s *server) SampleBlackboxOnce(now time.Time) (BlackboxFrame, *BlackboxIncident) {
@@ -1187,15 +1189,14 @@ func (s *server) sampleBlackbox(now time.Time, force bool) (BlackboxFrame, *Blac
 				}
 			}
 		}
-		devsMap := map[string]any{}
+		var devsMap map[string]any
+		var appsByMAC map[string]blackboxApp
 		if s.jsonCache != nil {
-			if raw, err := s.jsonCache.read(filepath.Join(s.hncDir, "data", "devices.json")); err == nil {
-				if m, ok := raw.(map[string]any); ok {
-					devsMap = m
-				}
+			if raw, file, err := s.jsonCache.readSnapshot(filepath.Join(s.hncDir, "data", "devices.json"), false); err == nil {
+				devsMap, _ = raw.(map[string]any)
+				appsByMAC = s.blackboxCurrentApps(checkNow, file)
 			}
 		}
-		appsByMAC := s.dpiAppsByMAC()
 
 		samples := make([]BlackboxDeviceSample, 0, len(ratesCopy))
 		for mac, ro := range ratesCopy {
@@ -1210,9 +1211,8 @@ func (s *server) sampleBlackbox(now time.Time, force bool) (BlackboxFrame, *Blac
 			if custom := strings.TrimSpace(asString(namesMap[mac])); custom != "" {
 				devName = custom
 			}
-			if topApps := appsByMAC[mac]; len(topApps) > 0 {
-				appID = asString(topApps[0]["id"])
-				appName = asString(topApps[0]["name"])
+			if app := appsByMAC[mac]; app.covers(ro, checkNow) {
+				appID, appName = app.id, app.name
 			}
 			samples = append(samples, BlackboxDeviceSample{
 				MAC:           mac,
