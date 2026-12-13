@@ -90,13 +90,33 @@ func (s *ctlDevState) observeRule(o limitObservation, action string) bool {
 	return true
 }
 
+// 整机限速落盘后，应用子树通知或脚本回执仍可能失败。核实当前持久目标
+// 与本次请求相同才采纳这一手动基线。上行降级时比较保留的目标。
+func confirmedManualRate(action string, p map[string]string, o limitObservation) bool {
+	if o.Pending {
+		return false
+	}
+	if action == "rule_clear" {
+		return o.manualRule().sameLimit(limitRule{})
+	}
+	if action != "rule_set" || p["rate_down"] == "" && p["rate_up"] == "" {
+		return false
+	}
+	down, ed := rateToMbpsStr(p["rate_down"])
+	up, eu := rateToMbpsStr(p["rate_up"])
+	want := limitRule{DownKbit: mbpsToKbit(numOf(down)), UpKbit: mbpsToKbit(numOf(up))}
+	return ed == nil && eu == nil && o.manualRule().sameLimit(want)
+}
+
 // manualResult 只接收 dispatchAction 的手动动作。策略内部直接调执行器，
 // 不会进入这里。调用者仍持 actionMu，先记录手动意图再允许下一轮调度。
-func (c *limitCtl) manualResult(action, mac string, r actionResp) actionResp {
-	if c == nil || !r.OK {
+func (c *limitCtl) manualResult(action string, p map[string]string, r actionResp) actionResp {
+	partialRate := (action == "rule_set" || action == "rule_clear") && r.Status == actionStatusPartial &&
+		(r.Steps["reconcile"] == actionStepVerified || r.Steps["readback"] == actionStepVerified && r.Steps["app_limits"] == actionStepFailed)
+	if c == nil || !r.OK && !partialRate {
 		return r
 	}
-	mac = strings.ToLower(mac)
+	mac := strings.ToLower(p["mac"])
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := c.st.Devices[mac]
@@ -111,6 +131,9 @@ func (c *limitCtl) manualResult(action, mac string, r actionResp) actionResp {
 	obs, _, ok := readPolicyRules(c.hncDir)
 	if !ok {
 		return failed("手动动作已执行，未能读回规则确认手动基线")
+	}
+	if !r.OK && !confirmedManualRate(action, p, obs[mac]) {
+		return r
 	}
 	if s.observeRule(obs[mac], action) {
 		c.dirty = true

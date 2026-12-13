@@ -46,6 +46,11 @@ func limitScriptFailure(rc int, out string, steps map[string]string) actionResp 
 	rolledBack := valid && strings.HasSuffix(r.Detail, " limit_rollback=verified")
 	reconciled := valid && strings.HasSuffix(r.Detail, " limit_reconciled=verified")
 	switch {
+	case rc == 1 && r.Detail == "error: app_limits_notify=failed limit_repair_pending=1":
+		// 只有 limit_finish 在核过 TC 回执和最终配置后，才会发出这一整行。
+		r.Error, r.Status = "partial", actionStatusPartial
+		r.Detail = "设备限速已核验，应用队列未收到更新通知，等待恢复。"
+		return r.withStep("readback", actionStepVerified).withStep("app_limits", actionStepFailed)
 	case reconciled:
 		r.Error, r.Status = "partial", actionStatusPartial
 		return r.withStep("reconcile", actionStepVerified)
@@ -71,7 +76,9 @@ func scriptLimitError(dir string, rc int, out string) actionResp {
 	if r.Status == actionStatusPartial && r.Steps["reconcile"] != actionStepVerified {
 		if err := markLimitRepair(dir); err != nil {
 			r.Detail += "; 恢复标记失败: " + err.Error()
+			return r.withStep("repair", actionStepFailed)
 		}
+		return r.withStep("repair", actionStepPending)
 	}
 	return r
 }

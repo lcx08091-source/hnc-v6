@@ -84,6 +84,9 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		if res.PendingRepair {
 			if err := markLimitRepair(dir); err != nil {
 				res.CompensateErr += fmt.Sprintf(" 写入恢复标记失败: %v", err)
+				res.mark("repair", actionStepFailed)
+			} else if res.Steps["repair"] == "" {
+				res.mark("repair", actionStepPending)
 			}
 		}
 		locked = false

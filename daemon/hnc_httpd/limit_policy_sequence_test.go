@@ -37,7 +37,7 @@ func TestPolicyUserSequence(t *testing.T) {
 			if op == 4 {
 				action = "rule_clear"
 			}
-			res = f.c.manualResult(action, tMAC, actionResp{OK: true})
+			res = f.c.manualResult(action, map[string]string{"mac": tMAC}, actionResp{OK: true})
 		case 5, 6:
 			manual.Blocked = op == 5
 			active.Blocked = manual.Blocked
@@ -47,7 +47,7 @@ func TestPolicyUserSequence(t *testing.T) {
 			if op == 6 {
 				action = "bl_del"
 			}
-			res = f.c.manualResult(action, tMAC, actionResp{OK: true})
+			res = f.c.manualResult(action, map[string]string{"mac": tMAC}, actionResp{OK: true})
 		case 7:
 			f.newCtl()
 			res.OK = true
