@@ -319,6 +319,7 @@ type Writer struct {
 	seq      uint64
 	path     string
 	file     *os.File
+	owner    os.FileInfo
 	mmap     []byte
 	mmapped  bool
 	closed   bool
@@ -338,14 +339,9 @@ func OpenWriterPath(path string, forceFallback bool) (*Writer, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("shm mkdir: %w", err)
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	f, info, err := openSnapshotFile(path, true)
 	if err != nil {
 		return nil, fmt.Errorf("shm open writer %s: %w", path, err)
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("shm stat %s: %w", path, err)
 	}
 	reinit := info.Size() != FileSize
 	if reinit {
@@ -366,8 +362,9 @@ func OpenWriterPath(path string, forceFallback bool) (*Writer, error) {
 	}
 
 	w := &Writer{
-		path: path,
-		file: f,
+		path:  path,
+		file:  f,
+		owner: info,
 	}
 
 	// Preserve monotonic continuity only if existing file already had exact size
@@ -402,6 +399,10 @@ func OpenWriterPath(path string, forceFallback bool) (*Writer, error) {
 			_ = w.Close()
 			return nil, err
 		}
+	}
+	if !snapshotCurrent(path, info, FileSize) {
+		_ = w.Close()
+		return nil, ErrSnapshotChanged
 	}
 	return w, nil
 }
@@ -482,6 +483,9 @@ func (w *Writer) WriteWithHostFlows(updatedMonoNs int64, hotspotFlows uint32, ho
 	if w.closed || w.file == nil {
 		return ErrClosed
 	}
+	if !snapshotCurrent(w.path, w.owner, FileSize) {
+		return ErrSnapshotChanged
+	}
 	if updatedMonoNs <= 0 {
 		updatedMonoNs = MonotonicNs()
 	}
@@ -553,6 +557,9 @@ func (w *Writer) WriteWithHostFlows(updatedMonoNs int64, hotspotFlows uint32, ho
 		}
 	}
 
+	if !snapshotCurrent(w.path, w.owner, FileSize) {
+		return ErrSnapshotChanged
+	}
 	w.seq = nextSeq
 	return nil
 }
@@ -661,14 +668,9 @@ func OpenReader(runDir string) (*Reader, error) {
 
 // OpenReaderPath opens a specific shm_vector.bin path for reading.
 func OpenReaderPath(path string, forceFallback bool) (*Reader, error) {
-	f, err := os.Open(path)
+	f, info, err := openSnapshotFile(path, false)
 	if err != nil {
 		return nil, fmt.Errorf("shm open reader %s: %w", path, err)
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("shm reader stat %s: %w", path, err)
 	}
 	if info.Size() < FileSize {
 		_ = f.Close()
@@ -708,6 +710,10 @@ func OpenReaderPath(path string, forceFallback bool) (*Reader, error) {
 	if err := validateFileHeader(probeHdr[:], false); err != nil {
 		_ = r.Close()
 		return nil, err
+	}
+	if !snapshotCurrent(path, info, FileSize) {
+		_ = r.Close()
+		return nil, ErrSnapshotChanged
 	}
 	return r, nil
 }

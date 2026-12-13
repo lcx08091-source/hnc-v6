@@ -29,6 +29,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"hnc.io/dpid/runfs"
 	"hnc.io/dpid/shm"
 
 	"hnc_httpd/internal/loops"
@@ -1687,7 +1688,7 @@ func (h *CoreHub) openVerifiedShmReaderLocked(runDir, shmPath string, preInfo os
 	curPre := preInfo
 	for attempt := 0; attempt < 2; attempt++ {
 		if curPre == nil {
-			fi, sErr := os.Stat(shmPath)
+			fi, sErr := os.Lstat(shmPath)
 			if sErr != nil {
 				if errors.Is(sErr, os.ErrNotExist) {
 					return nil, nil, dpiShmReadResult{
@@ -1718,8 +1719,10 @@ func (h *CoreHub) openVerifiedShmReaderLocked(runDir, shmPath string, preInfo os
 				FallbackReason: "open_corrupt",
 			}, true, openErr
 		}
-		postInfo, postErr := os.Stat(shmPath)
-		if postErr != nil || !os.SameFile(curPre, postInfo) || postInfo.Size() != shm.FileSize {
+		postInfo, postErr := os.Lstat(shmPath)
+		handleInfo, handleErr := r.FileInfo()
+		if postErr != nil || handleErr != nil || !runfs.ValidRegular(postInfo) || !runfs.ValidRegular(handleInfo) ||
+			!os.SameFile(curPre, postInfo) || !os.SameFile(handleInfo, postInfo) || postInfo.Size() != shm.FileSize {
 			_ = r.Close()
 			curPre = nil
 			if postErr == nil && postInfo.Size() == shm.FileSize {
@@ -1772,7 +1775,7 @@ func (h *CoreHub) readAndDecodeShmCtx(ctx context.Context, runDir, shmPath strin
 
 	freshlyOpened := false
 	if !skipStat {
-		curInfo, statErr := os.Stat(shmPath)
+		curInfo, statErr := os.Lstat(shmPath)
 		if statErr != nil {
 			h.closeShmReaderLocked()
 			if errors.Is(statErr, os.ErrNotExist) {
@@ -1787,6 +1790,10 @@ func (h *CoreHub) readAndDecodeShmCtx(ctx context.Context, runDir, shmPath strin
 			}, false, statErr
 		}
 
+		if !runfs.ValidRegular(curInfo) {
+			h.closeShmReaderLocked()
+			return dpiShmReadResult{Source: "json_fallback", FallbackReason: "unsafe_snapshot"}, false, shm.ErrSnapshotChanged
+		}
 		if h.shmReader != nil && (h.shmRunDir != runDir || h.shmInfo == nil || !os.SameFile(h.shmInfo, curInfo) || curInfo.Size() != shm.FileSize) {
 			h.closeShmReaderLocked()
 		}
@@ -2094,8 +2101,12 @@ func (s *server) readDpiShmSnapshotReadonly(now time.Time) dpiShmReadResult {
 	}
 	runDir := filepath.Join(s.hncDir, "run")
 	shmPath := shm.FilePath(runDir)
-	fi, err := os.Stat(shmPath)
-	if err != nil || fi.IsDir() || fi.Size() != shm.FileSize {
+	fi, err := os.Lstat(shmPath)
+	if err == nil && !runfs.ValidRegular(fi) {
+		fallback.FallbackReason = "unsafe_snapshot"
+		return fallback
+	}
+	if err != nil || fi.Size() != shm.FileSize {
 		fallback.FallbackReason = "standby_absent"
 		return fallback
 	}

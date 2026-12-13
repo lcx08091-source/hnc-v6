@@ -812,100 +812,104 @@ func main() {
 	leakEngine.Start(ctx)
 	defer func() { _ = leakEngine.Close() }()
 
-	shmWriter, shmErr := shm.OpenWriter(cfg.RunDir)
-	if shmErr != nil {
-		log.Printf("WARN: shm writer unavailable (%s): %v", shm.FilePath(cfg.RunDir), shmErr)
-	} else {
-		defer func() { _ = shmWriter.Close() }()
-		scanConntrackOrthogonal(cfg, sw, ipNames, shmTracker)
-		publishSHM := func() {
-			nowUnix := time.Now().Unix()
-			act := actReader.Get()
-			if !act.ShmShouldSleep() && nowUnix-shmTracker.conntrackUpdatedUnix.Load() >= 10 {
-				scanConntrackOrthogonal(cfg, sw, ipNames, shmTracker)
-			}
-			devSlots, hotspotFlows, hostFlows := shmTracker.snapshot(nowUnix, act)
-			totalLeaks := leakEngine.TotalLeaks()
-			var hdrFlags uint32
-			if werr := shmWriter.WriteWithHostFlows(shm.MonotonicNs(), hotspotFlows, hostFlows, totalLeaks, hdrFlags, devSlots); werr != nil {
-				log.Printf("WARN: shm write: %v", werr)
-			}
-		}
-		publishSHM()
-		go func() {
-			initSnap := actReader.Get()
-			wasHotspotOff := initSnap.HotspotOff()
-			cur := activity.ShmFlushEvery(initSnap)
-			tk := time.NewTicker(cur)
-			defer tk.Stop()
-			sleeping := false
-			enterSleep := func(s activity.Snapshot) {
-				if sleeping {
-					return
-				}
-				// Final zeroed/clean flush before entering 0-wakeup standby.
-				shmTracker.resetIdle(!s.Hotspot)
-				publishSHM()
-				tk.Stop()
-				sleeping = true
-				shmTracker.sleeping.Store(true)
-			}
-			if initSnap.ShmShouldSleep() {
-				enterSleep(initSnap)
-			}
-			syncPace := func(fromPoke bool) {
-				s := actReader.Get()
-				hotspotOff := s.HotspotOff()
-				if wasHotspotOff && !hotspotOff {
-					wakeStandbyLoops()
-				}
-				wasHotspotOff = hotspotOff
-				if s.ShmShouldSleep() {
-					if fromPoke && s.Hotspot {
-						// Packet/leak arrived while hotspot is active before activity.json updated Clients:
-						// keep one active tick before re-evaluating standby.
-						shmTracker.sleeping.Store(false)
-						cur = activity.ShmFlushEvery(s)
-						sleeping = false
-						tk.Reset(cur)
-						return
-					}
-					enterSleep(s)
-					return
-				}
-				shmTracker.sleeping.Store(false)
-				want := activity.ShmFlushEvery(s)
-				if sleeping || want != cur {
-					cur = want
-					sleeping = false
-					tk.Reset(cur)
-				}
-			}
-			for {
-				select {
-				case <-ctx.Done():
-					publishSHM()
-					return
-				case <-shmTracker.poke:
-					s := actReader.Get()
-					if !sleeping || !s.ShmShouldSleep() || s.Hotspot {
-						publishSHM()
-					}
-					syncPace(true)
-				case <-tk.C:
-					if actReader.Get().ShmShouldSleep() {
-						syncPace(false)
-						continue
-					}
-					publishSHM()
-					syncPace(false)
-				}
+	var captureWorkers sync.WaitGroup
+	captureWorkers.Add(1)
+	go func() {
+		defer captureWorkers.Done()
+		publisher := shmPublisher{runDir: cfg.RunDir}
+		defer func() {
+			if err := publisher.close(); err != nil {
+				log.Printf("WARN: shm close: %v", err)
 			}
 		}()
-	}
+		publishSHM := func() {
+			now := time.Now()
+			_, err := publisher.flush(now, func(w *shm.Writer) error {
+				nowUnix := now.Unix()
+				act := actReader.Get()
+				if ctx.Err() == nil && !act.ShmShouldSleep() && nowUnix-shmTracker.conntrackUpdatedUnix.Load() >= 10 {
+					scanConntrackOrthogonal(cfg, sw, ipNames, shmTracker)
+				}
+				slots, hotspotFlows, hostFlows := shmTracker.snapshot(nowUnix, act)
+				return w.WriteWithHostFlows(shm.MonotonicNs(), hotspotFlows, hostFlows, leakEngine.TotalLeaks(), 0, slots)
+			})
+			if err != nil {
+				log.Printf("WARN: shm publication deferred for %s: %v", publisher.cooldown, err)
+			}
+		}
+		initSnap := actReader.Get()
+		wasHotspotOff := initSnap.HotspotOff()
+		cur := activity.ShmFlushEvery(initSnap)
+		tk := time.NewTicker(cur)
+		defer tk.Stop()
+		sleeping := false
+		enterSleep := func(s activity.Snapshot) {
+			if sleeping {
+				return
+			}
+			// Final zeroed/clean flush before entering 0-wakeup standby.
+			shmTracker.resetIdle(!s.Hotspot)
+			publishSHM()
+			tk.Stop()
+			sleeping = true
+			shmTracker.sleeping.Store(true)
+		}
+		if initSnap.ShmShouldSleep() {
+			enterSleep(initSnap)
+		} else {
+			publishSHM()
+		}
+		syncPace := func(fromPoke bool) {
+			s := actReader.Get()
+			hotspotOff := s.HotspotOff()
+			if wasHotspotOff && !hotspotOff {
+				wakeStandbyLoops()
+			}
+			wasHotspotOff = hotspotOff
+			if s.ShmShouldSleep() {
+				if fromPoke && s.Hotspot {
+					// Packet/leak arrived while hotspot is active before activity.json updated Clients:
+					// keep one active tick before re-evaluating standby.
+					shmTracker.sleeping.Store(false)
+					cur = activity.ShmFlushEvery(s)
+					sleeping = false
+					tk.Reset(cur)
+					return
+				}
+				enterSleep(s)
+				return
+			}
+			shmTracker.sleeping.Store(false)
+			want := activity.ShmFlushEvery(s)
+			if sleeping || want != cur {
+				cur = want
+				sleeping = false
+				tk.Reset(cur)
+			}
+		}
+		for {
+			select {
+			case <-ctx.Done():
+				publishSHM()
+				return
+			case <-shmTracker.poke:
+				s := actReader.Get()
+				if !sleeping || !s.ShmShouldSleep() || s.Hotspot {
+					publishSHM()
+				}
+				syncPace(true)
+			case <-tk.C:
+				if actReader.Get().ShmShouldSleep() {
+					syncPace(false)
+					continue
+				}
+				publishSHM()
+				syncPace(false)
+			}
+		}
+	}()
 
 	initHistoryStorage(cfg.RunDir)
-	var captureWorkers sync.WaitGroup
 	finishHistory := startHistorySampler(sw, wakeHistCh, &captureWorkers)
 
 	// rc30.6: IP→app reverse map flusher. Writes /run/ip_app_map.json
@@ -1140,7 +1144,7 @@ func main() {
 	select {
 	case <-captureStopped:
 	case <-time.After(1200 * time.Millisecond):
-		log.Print("WARN: capture or history shutdown timed out")
+		log.Print("WARN: capture, shared memory or history shutdown timed out")
 	}
 	sw.SetSelf(nil)
 	if !cfg.DisableCapture {
