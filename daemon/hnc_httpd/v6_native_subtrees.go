@@ -1669,6 +1669,41 @@ func replayNativeDelay(hncDir string, ifaces []string, mac, ip string, mid int) 
 	return nil
 }
 
+// 复用手动设备 SQM 的实际下发与收据校验。旧版同时配置了弱网时由
+// replayNativeDelay 接管叶子，直到 delay_clear 才恢复低延迟配置。
+func replayNativeSQM(dir string, ifaces []string, mac, ip string, mid int) error {
+	d, r := startDelayChange(dir, mac)
+	if d == nil {
+		return errors.New(r.Detail)
+	}
+	if d.mid != mid || mid < 1 || !anyToRuleBool(d.before["sqm_enabled"]) || d.old.active() {
+		return errors.New("设备队列策略已变化，请重试")
+	}
+	if len(ifaces) == 0 {
+		return errors.New("热点未开启，设备低延迟待恢复")
+	}
+	if validStrictIPv4(ip) {
+		d.ip = ip
+	}
+	partial := false
+	for _, iface := range ifaces {
+		if !isValidHotspotIfaceName(iface) || delayLeafConflict(dir, iface, mac, mid).Error != "" {
+			return errors.New("热点接口无效或单应用策略占用队列")
+		}
+		d.iface = iface
+		resp := d.applySQM(true)
+		if !resp.OK {
+			return fmt.Errorf("%s: %s", iface, resp.Detail)
+		}
+		partial = partial || resp.Status == actionStatusPartial
+	}
+	notifyOffloadLimit(dir, mac, true)
+	if partial {
+		return errors.New("设备低延迟仅恢复下行")
+	}
+	return nil
+}
+
 // NativeFullRestoreV6 执行全量 Go 原生数据面冷启/热恢复:
 //   - 多下游接口自动发现 + HTB 根队列 + 1:fffe 2.5Gbps 局域网互传直通类;
 //   - 全量设备下行/上行 HTB 限速类 + 双栈 HNC_MARK / HNC_CTRL 原子提交;
@@ -1758,6 +1793,7 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 		dnBps       uint64
 		upBps       uint64
 		hasDelay    bool
+		hasSQM      bool
 		appQoSOn    bool
 		pendingSync bool
 	}
@@ -1795,13 +1831,14 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 				upBps, _ = mbpsStrToBytesPerSec(anyToRuleString(dm["up_mbps"]))
 			}
 			hasDelay := deviceHasDelayOwner(dm)
+			hasSQM := anyToRuleBool(dm["sqm_enabled"]) && !hasDelay
 			appQoS := anyToRuleBool(dm["app_qos"]) && !hasDelay
 			hasAppLim := deviceHasAppLimitsForMAC(s.hncDir, "", mac, mid)
 			if upBps == 0 && !hasDelay && !seenUpInactiveMid[mid] {
 				seenUpInactiveMid[mid] = true
 				upInactiveMids = append(upInactiveMids, mid)
 			}
-			if dnBps == 0 && upBps == 0 && !appQoS && !hasAppLim && !hasDelay && !anyToRuleBool(dm["sqm_enabled"]) {
+			if dnBps == 0 && upBps == 0 && !appQoS && !hasAppLim && !hasDelay && !hasSQM {
 				if !seenInactiveMid[mid] {
 					seenInactiveMid[mid] = true
 					inactiveMids = append(inactiveMids, mid)
@@ -1809,7 +1846,7 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 				continue
 			}
 			midByMAC[mac] = mid
-			if upBps > 0 || hasDelay {
+			if upBps > 0 || hasDelay || hasSQM {
 				upLimitedMAC[mac] = true
 			}
 			devSpecs = append(devSpecs, devRestoreSpec{
@@ -1819,6 +1856,7 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 				dnBps:       dnBps,
 				upBps:       upBps,
 				hasDelay:    hasDelay,
+				hasSQM:      hasSQM,
 				appQoSOn:    appQoS,
 				pendingSync: anyToRuleBool(dm["limit_pending_sync"]),
 			})
@@ -1935,7 +1973,7 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 		for _, ds := range devSpecs {
 			if mn, mErr := htbClassMinorForMid(ds.mid); mErr == nil {
 				activeDownMinors[mn] = true
-				if ds.upBps > 0 || ds.hasDelay {
+				if ds.upBps > 0 || ds.hasDelay || ds.hasSQM {
 					activeUpMinors[mn] = true
 				}
 			}
@@ -2150,12 +2188,16 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 	var delayErr error
 	if useNativeDataplane(s.hncDir) {
 		for _, ds := range devSpecs {
-			if !ds.hasDelay {
-				continue
+			var err error
+			switch {
+			case ds.hasDelay:
+				err = replayNativeDelay(s.hncDir, rep.DownstreamIfaces, ds.mac, ds.ipv4, ds.mid)
+			case ds.hasSQM:
+				err = replayNativeSQM(s.hncDir, rep.DownstreamIfaces, ds.mac, ds.ipv4, ds.mid)
 			}
-			if err := replayNativeDelay(s.hncDir, rep.DownstreamIfaces, ds.mac, ds.ipv4, ds.mid); err != nil {
+			if err != nil {
 				rep.DevicesRestored--
-				msg := fmt.Sprintf("弱网模拟未完整恢复 (%s): %v", ds.mac, err)
+				msg := fmt.Sprintf("设备队列未完整恢复 (%s): %v", ds.mac, err)
 				rep.Warnings = append(rep.Warnings, msg)
 				if delayErr == nil {
 					delayErr = errors.New(msg)

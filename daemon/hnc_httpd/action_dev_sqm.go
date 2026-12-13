@@ -16,85 +16,140 @@ func parseEnabledParam(p map[string]string) (value, ok bool) {
 	}
 }
 
-// actionDeviceSQMSet · rc20 每设备「低延迟」(智能队列) 开关
-//
-// params:
-//
-//	mac      required
-//	enabled  required: true|1|on | false|0|off
-//
-// 把该设备 class 的叶子 qdisc 换成 CAKE/fq_codel (AQM) 或换回 netem 占位。
-// 与每设备限速/延迟共存 (限速决定瓶颈, 延迟优先占叶子)。镜像 actionDelaySet 的
-// iface/mark_id/ip 解析链, 持久化到 rules.json 的 per-device sqm_enabled,
-// restore_rules 会据此恢复。
+// actionDeviceSQMSet 和弱网共用同一设备叶。弱网打开时允许预设或取消 SQM，
+// 不抢占 netem；单应用需要把该类变成内部节点，因此拒绝同时启用。
 func actionDeviceSQMSet(hncDir string, p map[string]string) actionResp {
-	mac := p["mac"]
-	if !macRE.MatchString(mac) {
-		return actionResp{OK: false, Error: "bad params", Detail: "invalid mac"}
-	}
 	enabled, ok := parseEnabledParam(p)
-	if !ok {
-		return actionResp{OK: false, Error: "bad params", Detail: "enabled must be true/false"}
+	if !ok || strings.TrimSpace(p["enabled"]) == "" {
+		return actionResp{Error: "bad params", Detail: "enabled must be true/false"}
 	}
-
-	// 低延迟需要 HTB 叶子类; tc_htb 已知不支持时直接拒绝 (开启时)。
+	d, r := startDelayChange(hncDir, p["mac"])
+	if d == nil {
+		return r
+	}
+	conflict := delayLeafConflict(hncDir, "", d.mac, d.mid).Error != ""
+	if enabled && conflict {
+		return actionResp{Error: "conflict", Status: actionStatusFailed, Detail: "该设备正在使用单应用限速或应用优先级，请先关闭这些功能。"}
+	}
 	if enabled {
 		if supported, known := tcHTBSupported(hncDir); known && !supported {
-			return actionResp{OK: false, Error: "unsupported", Detail: "tc_htb=false; 低延迟需要 HTB 叶子类"}
+			return actionResp{Error: "unsupported", Status: actionStatusUnsupported, Detail: "tc_htb=false，低延迟需要 HTB 叶子类。"}
 		}
+	}
+	fields := map[string]interface{}{"sqm_enabled": enabled}
+	if d.old.active() || !enabled && (d.mid == 0 || conflict) {
+		if err := d.writeFields(fields); err != nil {
+			return actionResp{Error: "rules.json write failed", Detail: err.Error()}
+		}
+		if enabled {
+			return actionResp{OK: true, Status: actionStatusPendingSync, Detail: "已保存低延迟设置，将在关闭弱网模拟后启用。", Steps: map[string]string{"sqm": actionStepPending}}
+		}
+		return actionResp{OK: true, Status: actionStatusApplied, Detail: "已取消低延迟设置。"}
 	}
 
-	rc, out := runBin(hncDir, "device_detect.sh", "iface")
-	if rc != 0 {
-		return actionResp{OK: false, Error: "iface detect failed", Detail: out}
+	if r = d.detectIface(); r.Error != "" {
+		return r
 	}
-	iface := strings.TrimSpace(out)
-	if iface == "" {
-		return actionResp{OK: false, Error: "no hotspot iface"}
+	if enabled {
+		if r = d.allocate(); r.Error != "" {
+			return r
+		}
 	}
-
-	// mark_id: per-device。没有且要开启 → 分配; 关闭且没有 → 只写 flag。
-	rcM, outM := runBin(hncDir, "json_set.sh", "device_get", mac, "mark_id")
-	mid := strings.TrimSpace(outM)
-	if rcM != 0 || mid == "" || mid == "0" {
-		if !enabled {
-			// 没分配过 mid 且要关 → 无 tc 可改, 仅落 flag=false
-			runBin(hncDir, "json_set.sh", "device", mac, "sqm_enabled", "false")
-			return actionResp{OK: true, Detail: "sqm off (no class)"}
+	r = d.applySQM(enabled)
+	if !r.OK {
+		if r.Status == actionStatusPartial {
+			return d.pending(r)
 		}
-		rc0, out0 := runBin(hncDir, "apply_device_rule.sh", "alloc_mid", mac)
-		if rc0 != 0 {
-			return actionResp{OK: false, Error: "mid assign failed", Detail: out0}
+		if d.newMID && r.Error != "conflict" {
+			return d.releaseNew(r, r.Error != "tc_busy")
 		}
-		mid = strings.TrimSpace(out0)
-		if !intRE.MatchString(mid) {
-			return actionResp{OK: false, Error: "mid assign failed", Detail: "alloc_mid returned non-integer mid: " + mid}
-		}
+		return r
 	}
 
+	// 最后一个设备策略撤销时同时撤销 HTB 和 MARK。已设限速或黑名单时必须保留。
+	if !enabled && anyToRuleBool(d.before["sqm_enabled"]) && !anyToRuleBool(d.before["limit_enabled"]) &&
+		!rulesStore.IsBlacklisted(hncDir, d.mac) {
+		if rc, out := runBin(hncDir, "tc_manager.sh", "remove", d.iface, d.midString()); rc != 0 {
+			return d.compensateSQM(delayTCFailure("sqm clear failed", rc, out))
+		}
+		d.unmarked = true
+		if err := d.iptables("unmark"); err != nil {
+			return d.compensateSQM(actionResp{Error: "unmark failed", Detail: err.Error()})
+		}
+		fields["mark_id"] = 0
+	}
+	if err := d.writeFields(fields); err != nil {
+		return d.compensateSQM(actionResp{Error: "rules.json write failed", Detail: err.Error()})
+	}
+	if enabled || d.unmarked {
+		notifyOffloadLimit(hncDir, d.mac, enabled)
+	}
+	return r
+}
+
+func (d *delayChange) applySQM(enabled bool) actionResp {
 	want := "off"
 	if enabled {
 		want = "on"
 	}
-	ip := lookupCurrentDeviceIP(hncDir, mac)
-	rc2, out2 := runBin(hncDir, "tc_manager.sh", "set_sqm", iface, mid, want, ip)
-	if rc2 != 0 {
-		return actionResp{OK: false, Error: "sqm apply failed", Detail: strings.TrimSpace(out2)}
+	rc, out := runBin(d.dir, "tc_manager.sh", "set_sqm", d.iface, d.midString(), want, d.ip)
+	switch rc {
+	case 0:
+	case 11, 12:
+		return actionResp{Error: "tc_busy", Status: actionStatusFailed, Detail: "流量控制队列正在更新，请稍后重试。"}
+	case 13:
+		return actionResp{Error: "conflict", Status: actionStatusFailed, Detail: "弱网或应用策略正在占用设备队列。"}
+	case 66, 67:
+		return actionResp{Error: "unsupported", Status: actionStatusUnsupported, Detail: "当前内核缺少 HTB 或可用的低延迟队列。"}
+	default:
+		status := actionStatusFailed
+		if rc == 14 || rc == 124 || rc < 0 {
+			status = actionStatusPartial
+		}
+		return actionResp{Error: "sqm apply failed", Status: status, Detail: "设备低延迟队列更新失败。" + strings.TrimSpace(out)}
 	}
+	mode := ""
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "SQM_APPLY_MODE=") {
+			if mode != "" {
+				mode = "invalid"
+				break
+			}
+			mode = strings.TrimPrefix(strings.TrimSpace(line), "SQM_APPLY_MODE=")
+		}
+	}
+	if !enabled && mode == "off" {
+		return actionResp{OK: true, Status: actionStatusVerified, Detail: "sqm=false", Steps: map[string]string{"sqm": actionStepVerified}}
+	}
+	q := sqmQdiscFromOutput(out)
+	switch q {
+	case "cake", "fq_codel", "fq", "sfq":
+		if enabled && mode == "on" {
+			return actionResp{OK: true, Status: actionStatusVerified, Detail: "sqm=true qdisc=" + q, Steps: map[string]string{"down": actionStepVerified, "up": actionStepVerified}}
+		}
+		if enabled && mode == "egress_only" {
+			return actionResp{OK: true, Status: actionStatusPartial, Detail: "低延迟仅应用于下行，qdisc=" + q, Steps: map[string]string{"down": actionStepApplied, "up": actionStepUnsupported}}
+		}
+	}
+	return actionResp{Error: "sqm apply failed", Status: actionStatusPartial, Detail: "低延迟脚本未返回有效的队列结果。"}
+}
 
-	val := "false"
-	if enabled {
-		val = "true"
+func (d *delayChange) compensateSQM(r actionResp) actionResp {
+	if d.newMID {
+		return d.releaseNew(r, true)
 	}
-	if rcW, outW := runBin(hncDir, "json_set.sh", "device", mac, "sqm_enabled", val); rcW != 0 {
-		return actionResp{OK: false, Error: "rules.json write failed", Detail: strings.TrimSpace(outW)}
+	dm, _, err := rulesStore.GetDeviceMap(d.dir, d.mac)
+	if err != nil || !d.stillOwns(dm) || anyToRuleBool(dm["sqm_enabled"]) != anyToRuleBool(d.before["sqm_enabled"]) {
+		return d.pending(r)
 	}
-	detail := "sqm=" + val + " mac=" + mac
-	// v5.20: tc_manager set_sqm 输出 SQM_QDISC=<cake|fq_codel|fq|sfq|netem_kept>(兜底链实际选中的叶子)
-	if q := sqmQdiscFromOutput(out2); q != "" {
-		detail += " qdisc=" + q
+	if d.unmarked && d.iptables("mark") != nil {
+		return d.pending(r)
 	}
-	return actionResp{OK: true, Detail: detail}
+	old := d.applySQM(anyToRuleBool(d.before["sqm_enabled"]))
+	if !old.OK || old.Status == actionStatusPartial {
+		return d.pending(r)
+	}
+	return r.withStatus(actionStatusFailed).withStep("rollback", actionStepCompensated)
 }
 
 func sqmQdiscFromOutput(out string) string {

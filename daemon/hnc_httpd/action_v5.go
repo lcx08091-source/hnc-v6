@@ -210,6 +210,7 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 	}
 	hasLimit := anyToRuleBool(d.before["limit_enabled"]) || deviceHasPositiveLimit(hncDir, d.mac)
 	hasSecondary := deviceHasNonDelaySecondaryOwner(hncDir, d.iface, d.mac, d.mid)
+	var sqm actionResp
 	if hasLimit || hasSecondary {
 		rc, out := d.apply(delayTarget{})
 		if rc != 0 {
@@ -221,8 +222,9 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 			}
 		}
 		if anyToRuleBool(d.before["sqm_enabled"]) && delayLeafConflict(hncDir, d.iface, d.mac, d.mid).Error == "" {
-			if rc, out := runBin(hncDir, "tc_manager.sh", "set_sqm", d.iface, d.midString(), "on", d.ip); rc != 0 {
-				return d.compensate(delayTCFailure("sqm restore failed", rc, out))
+			sqm = d.applySQM(true)
+			if !sqm.OK {
+				return d.compensate(sqm)
 			}
 		}
 	} else {
@@ -248,6 +250,10 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 	}
 	if hasSecondary {
 		markAppLimitsDirtyIfNeeded(hncDir)
+	}
+	if sqm.Status == actionStatusPartial {
+		sqm.Detail = "弱网模拟已清除。" + sqm.Detail
+		return sqm
 	}
 	return actionResp{OK: true, Status: actionStatusApplied, Detail: "delay cleared"}
 }
