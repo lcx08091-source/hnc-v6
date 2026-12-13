@@ -254,157 +254,315 @@ cleanup_rules_marker_active() {
     return 1
 }
 
-# ── 完整恢复 ─────────────────────────────────────────────────
-full_restore() {
-    local reason=$1
-    log "RESTORE triggered: $reason"
-    local _frc="$HNC_DIR/run/watchdog_full_restore.count" _frn
-    _frn=$(cat "$_frc" 2>/dev/null); case "$_frn" in *[!0-9]*|'') _frn=0 ;; esac
-    echo $((_frn + 1)) > "$_frc" 2>/dev/null || true
-    if cleanup_rules_marker_active; then
-        log "RESTORE skipped: cleanup_rules marker active (${_CLEANUP_MARKER_AGE}s ago, suppress 600s)"
-        return 0
+# Go 只读 watchdog_restore_pending。TC 内部的 tc_restore_pending 仍由 tc_manager
+# 管理，辅助规则失败不能触发重建整棵 HTB。恢复锁只串行本脚本，不持有 TC/gate 锁。
+WD_LOCK="$RUN/watchdog_restore.lock"
+WD_PENDING="$RUN/watchdog_restore_pending"
+wd_lock() {
+    local now
+    [ -r "$HNC_DIR/bin/tc_ownership.sh" ] || return 1
+    . "$HNC_DIR/bin/tc_ownership.sh" || return 1
+    now=$(date +%s) || return 1
+    if ! mkdir "$WD_LOCK" 2>/dev/null; then
+        [ -d "$WD_LOCK" ] && [ ! -L "$WD_LOCK" ] && tc_regular_or_missing "$WD_LOCK/owner" &&
+            tc_lock_reclaim "$WD_LOCK" "$now" && mkdir "$WD_LOCK" 2>/dev/null || return 12
     fi
-    local iface="$2"
-    if [ -n "$iface" ]; then
-        wd_active "$iface" "$3" || return $?
-    else
-        iface=$(get_iface)
-    fi
-    if ! wd_valid_iface "$iface"; then
-        log "RESTORE skipped: no valid iface"
+    WD_OWNER="$$ restore $now"
+    if ! printf '%s\n' "$WD_OWNER" > "$WD_LOCK/owner"; then
+        rmdir "$WD_LOCK" 2>/dev/null
         return 1
     fi
-
-    if ! tc_repair_allowed; then
-        return 75
+    trap 'wd_unlock' EXIT
+}
+wd_owned() {
+    local owner
+    [ -d "$WD_LOCK" ] && [ ! -L "$WD_LOCK" ] &&
+        [ -f "$WD_LOCK/owner" ] && [ ! -L "$WD_LOCK/owner" ] &&
+        IFS= read -r owner < "$WD_LOCK/owner" && [ "$owner" = "$WD_OWNER" ]
+}
+wd_unlock() {
+    wd_owned && rm -f "$WD_LOCK/owner" && rmdir "$WD_LOCK" 2>/dev/null
+}
+wd_state() {
+    local state=""
+    if [ -e "$STATE_FILE" ] || [ -L "$STATE_FILE" ]; then
+        [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ] || return 1
+        IFS= read -r state < "$STATE_FILE" || [ -n "$state" ] || return 1
     fi
-
-    # 在第一次写入前记录未完成恢复，防火墙探测或挂链失败也必须由下一轮接续。
-    : > "$RUN/tc_restore_pending" || return 1
-    HNC_IPT_IFACE="$iface" sh "$HNC_DIR/bin/iptables_manager.sh" init >> "$LOG" 2>&1 || return $?
-    sh "$HNC_DIR/bin/whitelist_sync.sh" >> "$LOG" 2>&1 || true
-    sh "$HNC_DIR/bin/quic_block_sync.sh" >> "$LOG" 2>&1 || true
-    sh "$HNC_DIR/bin/connblock_sync.sh" >> "$LOG" 2>&1 || true
-    sh "$HNC_DIR/bin/encdns_sync.sh" >> "$LOG" 2>&1 || true
-    sh "$HNC_DIR/bin/webui_guard.sh" apply >> "$LOG" 2>&1 || true
-    # Go 主循环已按接口代次执行能力探测，不能在恢复时绕过退避再跑一遍。
-    if ! watchdog_tc_core_supported; then
-        watchdog_mark_tc_unsupported_once tc_htb
-        HNC_IPT_IFACE="$iface" sh "$HNC_DIR/bin/tc_manager.sh" restore "$iface" >> "$LOG" 2>&1 || return $?
-        log "RESTORE tc skipped: tc_htb=false; iptables + blacklist restored only"
-        return 0
+    printf '%s\n' "$state"
+}
+wd_current() {
+    local state
+    wd_owned && [ ! -e "$HNC_DIR/data/hnc.paused" ] &&
+        [ "$WD_IDX" = "$(wd_ifindex "$WD_IF")" ] &&
+        state=$(wd_state) && [ "$state" = "$WD_STATE" ] || return 75
+    cleanup_rules_marker_active && return 75
+    if [ -n "$WD_STAMP" ]; then
+        [ "$(tc_marker_value "$WD_PENDING")" = "$WD_STAMP" ] || return 75
     fi
-    sh "$HNC_DIR/bin/tc_manager.sh" init "$iface" >> "$LOG" 2>&1
-    local tc_init_rc=$?
-    if [ $tc_init_rc -ne 0 ]; then
-        log "full_restore: tc init rc=$tc_init_rc, continuing to restore anyway"
-    fi
-    # tc_manager.sh restore 内部末尾已执行 v6_sync.sh sync, 外层无需再重复跑第二遍
-    HNC_IPT_IFACE="$iface" sh "$HNC_DIR/bin/tc_manager.sh" restore "$iface" >> "$LOG" 2>&1
-    local tc_restore_rc=$?
-    if [ "$tc_restore_rc" -eq 0 ] || [ "$tc_restore_rc" -eq 8 ]; then
-        rm -f "$RUN/app_limits.full_state.sig" "$RUN/app_qos.sig" 2>/dev/null
-        touch "$RUN/app_limit.dirty" 2>/dev/null || true
-        [ -f "$HNC_DIR/bin/apply_app_limits.sh" ] && sh "$HNC_DIR/bin/apply_app_limits.sh" >> "$LOG" 2>&1 || true
-        [ -f "$HNC_DIR/bin/apply_app_qos.sh" ] && sh "$HNC_DIR/bin/apply_app_qos.sh" >> "$LOG" 2>&1 || true
-        if tr -d '\n' < "$HNC_DIR/data/rules.json" 2>/dev/null | grep -Eq '"client_isolation_enabled"[[:space:]]*:[[:space:]]*(true|"true")'; then
-            sh "$HNC_DIR/bin/iptables_manager.sh" set_isolation "$iface" on >> "$LOG" 2>&1 || true
-        fi
-    fi
-    if [ $tc_restore_rc -eq 12 ] || [ $tc_restore_rc -eq 11 ]; then
-        log "full_restore: tc restore busy/lock lost (rc=$tc_restore_rc), not counted as repair failure"
-    elif [ "$tc_restore_rc" -eq 8 ] || { [ "$tc_init_rc" -eq 0 ] && [ "$tc_restore_rc" -eq 0 ]; }; then
-        tc_repair_record 1
+    return 0
+}
+wd_bind() {
+    wd_valid_iface "$1" && tc_valid_iface "$1" || return 64
+    WD_IF=$1
+    WD_IDX=$(wd_ifindex "$1")
+    [ "$WD_IDX" != 0 ] && { [ -z "$2" ] || [ "$2" = "$WD_IDX" ]; } || return 75
+    WD_STATE=$(wd_state) || return 75
+    WD_STAMP="" WD_RC=0 WD_RETRY=""
+    wd_current
+}
+wd_mark() {
+    local stamp="$WD_IF $WD_IDX $1"
+    wd_current || return $?
+    tc_regular_or_missing "$WD_PENDING" && tc_save_marker "$WD_PENDING" "$stamp" &&
+        [ "$(tc_marker_value "$WD_PENDING")" = "$stamp" ] || return 14
+    WD_STAMP=$stamp
+}
+wd_finish() {
+    wd_current || return $?
+    if [ -n "$WD_RETRY" ]; then
+        wd_mark "$WD_RETRY" || return $?
     else
-        tc_repair_record 0
+        rm -f "$WD_PENDING" && [ ! -e "$WD_PENDING" ] || return 14
     fi
-    log "RESTORE complete init_rc=$tc_init_rc restore_rc=$tc_restore_rc"
-    if [ "$tc_restore_rc" -ne 0 ]; then
-        return "$tc_restore_rc"
-    fi
-    return "$tc_init_rc"
+    log "restore result iface=$WD_IF index=$WD_IDX rc=$WD_RC retry=${WD_RETRY:-none}"
+    return "$WD_RC"
 }
 
-# 状态文件只记录热点口。用户配置的 hotspot_iface=auto 不能由自动探测改写。
+# 运行状态是物理热点口，不用自动探测值改写用户偏好。
 wd_set_state() {
     [ ! -e "$HNC_DIR/data/hnc.paused" ] || return 75
-    [ ! -d "$STATE_FILE" ] && echo "$1" > "$STATE_FILE.$$" &&
-        mv -f "$STATE_FILE.$$" "$STATE_FILE" || { rm -f "$STATE_FILE.$$"; return 1; }
+    tc_regular_or_missing "$STATE_FILE" && tc_save_marker "$STATE_FILE" "$1" &&
+        [ "$(wd_state)" = "$1" ] || return 1
+    WD_STATE=$1
 }
 wd_active() {
     wd_valid_iface "$1" || return 64
-    [ ! -e "$HNC_DIR/data/hnc.paused" ] && [ "$(cat "$STATE_FILE" 2>/dev/null)" = "ACTIVE:$1" ] || return 75
+    [ ! -e "$HNC_DIR/data/hnc.paused" ] && [ "$(wd_state)" = "ACTIVE:$1" ] || return 75
     [ -z "$2" ] || [ "$2" = "$(wd_ifindex "$1")" ] || return 75
     cleanup_rules_marker_active && return 75
     return 0
 }
 
-wd_restore_rules() {
-    wd_active "$1" "$2" || return $?
-    # 即便获取 tc 动作锁时失败，下一轮也会继续恢复。tc_manager 在成功或部分
-    # 降级时负责清除 pending，部分降级的详细信息另记在 tc_restore_partial。
-    : > "$RUN/tc_restore_pending" || return 1
-    HNC_IPT_IFACE="$1" sh "$HNC_DIR/bin/tc_manager.sh" restore "$1" >> "$LOG" 2>&1
+# 8 表示功能降级且本阶段无需重试。瞬态错误保留首次错误码和需要补偿的阶段。
+wd_note() {
+    local stage=$1 rc=$2
+    [ "$rc" != 0 ] || return 0
+    log "restore step=$stage iface=$WD_IF index=$WD_IDX rc=$rc"
+    case "$WD_RC" in 0|8) WD_RC=$rc ;; esac
+    [ "$rc" != 8 ] || return 0
+    case "$WD_RETRY" in
+        "") WD_RETRY=$stage ;;
+        "$stage"|core|tc_init) ;;
+        *) WD_RETRY=aux ;;
+    esac
+    return 0
+}
+wd_run() {
+    local phase=$1 script=$2 rc=0
+    shift 2
+    wd_current || return $?
+    # 首次激活和迁移时 hnc_state 仍可能为 PENDING。全部子脚本显式指向本轮接口。
+    HNC_WL_IFACE="$WD_IF" HNC_IPT_IFACE="$WD_IF" HNC_CONNBLK_IFACE="$WD_IF" \
+        HNC_ENCDNS_IFACE="$WD_IF" HNC_WEBUI_AP_IFACE="$WD_IF" \
+        sh "$HNC_DIR/bin/$script" "$@" >> "$LOG" 2>&1 || rc=$?
+    [ "$rc" = 0 ] || log "restore script=$script rc=$rc"
+    wd_note "$phase" "$rc"
+}
+wd_security() {
+    local script
+    for script in whitelist_sync.sh quic_block_sync.sh connblock_sync.sh encdns_sync.sh; do
+        wd_run security "$script" || return $?
+    done
+    wd_run security webui_guard.sh apply
+}
+wd_isolation() {
+    local rules="$HNC_DIR/data/rules.json" value rc=0
+    if [ ! -f "$rules" ] || [ -L "$rules" ]; then wd_note isolation 14; return; fi
+    value=$(sh "$HNC_DIR/bin/hnc_json" get-top "$rules" client_isolation_enabled 2>> "$LOG") || rc=$?
+    case "$rc:$value" in
+        0:true|0:'"true"'|0:1) wd_run isolation iptables_manager.sh set_isolation "$WD_IF" on ;;
+        3:|0:false|0:'"false"'|0:0) wd_run isolation iptables_manager.sh set_isolation "$WD_IF" off ;;
+        *) wd_note isolation 14 ;;
+    esac
 }
 
-do_full_init() {
-    local iface=$1 ip=$2 idx tc_init_rc=0 tc_restore_rc=0 rc=0
-    wd_valid_iface "$iface" || return 64
-    cleanup_rules_marker_active && return 75
-    idx=$(wd_ifindex "$iface")
-    log "STATE PENDING -> ACTIVE:$iface (ip=$ip index=$idx), running init"
-    # 允许初始化先走已知可用的路径，暂时失败由下一轮能力检查接续。
-    run_capability_probe_active "$iface" || log "init: capability unavailable, retry deferred"
-    [ "$idx" = "$(wd_ifindex "$iface")" ] && [ ! -e "$HNC_DIR/data/hnc.paused" ] || return 75
-    HNC_IPT_IFACE="$iface" sh "$HNC_DIR/bin/iptables_manager.sh" init >> "$LOG" 2>&1 || return $?
-    HNC_WL_IFACE="$iface" sh "$HNC_DIR/bin/whitelist_sync.sh" >> "$LOG" 2>&1 || true
-    HNC_WL_IFACE="$iface" sh "$HNC_DIR/bin/quic_block_sync.sh" >> "$LOG" 2>&1 || true
-    sh "$HNC_DIR/bin/connblock_sync.sh" >> "$LOG" 2>&1 || true
-    HNC_WL_IFACE="$iface" sh "$HNC_DIR/bin/encdns_sync.sh" >> "$LOG" 2>&1 || true
-    sh "$HNC_DIR/bin/webui_guard.sh" apply >> "$LOG" 2>&1 || true
-    : > "$RUN/tc_restore_pending" || return 1
-    if watchdog_tc_core_supported; then
-        sh "$HNC_DIR/bin/tc_manager.sh" init "$iface" >> "$LOG" 2>&1 || tc_init_rc=$?
-    else
-        watchdog_mark_tc_unsupported_once tc_htb
+wd_has_apps() {
+    local item
+    [ -s "$HNC_DIR/data/app_limits.flat" ] && return 0
+    for item in app_limit.dirty app_limit.dirty.applying app_limits.devs app_limits.tree \
+            app_limits.applied.sig app_limits.full_state.sig app_limits_inactive.marker \
+            app_qos.state app_qos.pending app_qos.sig; do
+        [ ! -e "$RUN/$item" ] || return 0
+    done
+    [ -f "$HNC_DIR/data/rules.json" ] && [ ! -L "$HNC_DIR/data/rules.json" ] &&
+        tr -d '\r\n' < "$HNC_DIR/data/rules.json" |
+        grep -Eq '"app_qos"[[:space:]]*:[[:space:]]*(true|1|"true"|"1")'
+}
+wd_apps() {
+    local dirty="$RUN/app_limit.dirty" rc=0 first=0 script
+    wd_current || return $?
+    wd_has_apps || return 0
+    watchdog_tc_core_supported || { wd_note app 8; return; }
+    if [ "${HNC_WATCHDOG_GO:-}" = 1 ]; then
+        # Go 同一轮领取通知、生成基于当前地址的 QoS 计划，两个组件分别核验。
+        # 不删除已有签名，哈希相同时脚本仍会检查实际子树和防火墙。
+        tc_regular_or_missing "$dirty" && tc_save_marker "$dirty" "" || wd_note app 14
+        return
     fi
-    # HTB 不支持时仍恢复黑名单。区分物理热点已激活与部分规则未恢复。
-    HNC_IPT_IFACE="$iface" sh "$HNC_DIR/bin/tc_manager.sh" restore "$iface" >> "$LOG" 2>&1 || tc_restore_rc=$?
-    [ "$idx" = "$(wd_ifindex "$iface")" ] || return 75
-    wd_set_state "ACTIVE:$iface" || return $?
-    rc=$tc_init_rc
-    [ "$tc_restore_rc" -eq 0 ] || rc=$tc_restore_rc
-    log "STATE entered ACTIVE:$iface init_rc=$tc_init_rc restore_rc=$tc_restore_rc"
-    [ -f "$HNC_DIR/bin/hnc_offload_guard.sh" ] && sh "$HNC_DIR/bin/hnc_offload_guard.sh" apply >> "$LOG" 2>&1 || true
+    for script in apply_app_limits.sh apply_app_qos.sh; do
+        wd_current || return $?
+        rc=0
+        sh "$HNC_DIR/bin/$script" >> "$LOG" 2>&1 || rc=$?
+        wd_note app "$rc"
+        case "$rc" in 0|8) ;; *) first=$rc ;; esac
+    done
+    if [ "$first" != 0 ]; then
+        tc_regular_or_missing "$dirty" && tc_save_marker "$dirty" "" || wd_note app 14
+    fi
+    return 0
+}
+wd_offload() {
+    # Go 激活后主动唤醒独立的 offload 调度。手工入口保留即时处理。
+    [ "${HNC_WATCHDOG_GO:-}" = 1 ] || wd_run offload hnc_offload_guard.sh apply "$WD_IF"
+}
 
-    rm -f "$RUN/app_limits.full_state.sig" "$RUN/app_qos.sig" 2>/dev/null
-    touch "$RUN/app_limit.dirty" 2>/dev/null || true
-    if watchdog_tc_core_supported && { [ "$rc" -eq 0 ] || [ "$rc" -eq 8 ]; }; then
-        [ -f "$HNC_DIR/bin/apply_app_limits.sh" ] && sh "$HNC_DIR/bin/apply_app_limits.sh" >> "$LOG" 2>&1 || true
-        [ -f "$HNC_DIR/bin/apply_app_qos.sh" ] && sh "$HNC_DIR/bin/apply_app_qos.sh" >> "$LOG" 2>&1 || true
+wd_restore_aux() {
+    local stage
+    wd_bind "$1" "$2" || return $?
+    [ "$WD_STATE" = "ACTIVE:$1" ] || return 75
+    WD_STAMP=$(tc_marker_value "$WD_PENDING") || return 75
+    stage=${WD_STAMP##* }
+    [ "$WD_STAMP" = "$WD_IF $WD_IDX $stage" ] || return 75
+    case "$stage" in security|isolation|offload|app|aux) ;; *) return 75 ;; esac
+    case "$stage" in security|aux) wd_security || return $? ;; esac
+    case "$stage" in isolation|aux) wd_isolation || return $? ;; esac
+    case "$stage" in offload|aux) wd_offload || return $? ;; esac
+    case "$stage" in app|aux) wd_apps || return $? ;; esac
+    wd_finish
+}
+
+wd_tc_pending() {
+    local path="$RUN/tc_restore_pending"
+    tc_regular_or_missing "$path" && tc_save_marker "$path" "" || return 14
+}
+
+wd_restore_tc() {
+    local init=$1 init_rc=0 restore_rc=0
+    wd_current || return $?
+    if [ "$init" = 1 ]; then
+        if watchdog_tc_core_supported; then
+            sh "$HNC_DIR/bin/tc_manager.sh" init "$WD_IF" >> "$LOG" 2>&1 || init_rc=$?
+        else
+            watchdog_mark_tc_unsupported_once tc_htb
+        fi
     fi
-    if tr -d '\n' < "$HNC_DIR/data/rules.json" 2>/dev/null | grep -Eq '"client_isolation_enabled"[[:space:]]*:[[:space:]]*(true|"true")'; then
-        sh "$HNC_DIR/bin/iptables_manager.sh" set_isolation "$iface" on >> "$LOG" 2>&1 || rc=$?
+    # 即使 HTB 不支持也要恢复黑名单。TC 自行保留暂时失败的 tc_restore_pending。
+    wd_current || return $?
+    HNC_IPT_IFACE="$WD_IF" sh "$HNC_DIR/bin/tc_manager.sh" restore "$WD_IF" >> "$LOG" 2>&1 || restore_rc=$?
+    wd_current || return $?
+    log "TC restore iface=$WD_IF index=$WD_IDX init_rc=$init_rc restore_rc=$restore_rc"
+    case "$restore_rc" in
+        0|8) case "$init_rc" in
+            0|8) wd_note core "$init_rc"; wd_note core "$restore_rc" ;;
+            *) WD_RETRY=tc_init WD_RC=$init_rc ;;
+        esac ;;
+        *) WD_RETRY=core WD_RC=$restore_rc ;;
+    esac
+    if [ "$init" = 1 ]; then
+        case "$WD_RETRY:$WD_RC" in
+            *:11|*:12|*:75) ;;
+            core:*|tc_init:*) tc_repair_record 0 ;;
+            *) tc_repair_record 1 ;;
+        esac
     fi
-    # Go 端依次核对物理状态与退出码；延迟刷新由同一状态机调度，无游离 sleep。
-    printf 'ACTIVE:%s\n' "$iface"
+    return 0
+}
+
+wd_restore_rules() {
+    local prior
+    wd_bind "$1" "$2" || return $?
+    [ "$WD_STATE" = "ACTIVE:$1" ] || return 75
+    # DHCP 刷新或上行修复不得提前消费此前未完成的全量或辅助恢复。
+    prior=$(tc_marker_value "$WD_PENDING" 2>/dev/null)
+    case "$prior" in
+        "$WD_IF $WD_IDX "*)
+            WD_RETRY=${prior##* }
+            case "$WD_RETRY" in security|isolation|app|offload|aux) ;; *) return 75 ;; esac
+            [ "$prior" = "$WD_IF $WD_IDX $WD_RETRY" ] || return 75
+            ;;
+    esac
+    wd_mark core && wd_tc_pending && wd_restore_tc 0 || return $?
+    case "$WD_RETRY" in core|tc_init) ;; *) wd_apps || return $? ;; esac
+    wd_finish
+}
+
+wd_full() {
+    local activate=$1 rc=0
+    wd_mark core && wd_tc_pending || return $?
+    if [ "$activate" = 1 ]; then
+        run_capability_probe_active "$WD_IF" || log "init: capability unavailable, retry deferred"
+    fi
+    wd_current || return $?
+    HNC_IPT_IFACE="$WD_IF" sh "$HNC_DIR/bin/iptables_manager.sh" init >> "$LOG" 2>&1 || rc=$?
+    if [ "$rc" != 0 ]; then
+        log_error "restore core firewall failed rc=$rc"
+        [ "$rc" != 8 ] || rc=14
+        return "$rc"
+    fi
+    wd_security && wd_isolation && wd_restore_tc 1 || return $?
+    if [ "$activate" = 1 ]; then
+        wd_current && wd_set_state "ACTIVE:$WD_IF" && wd_offload || return $?
+    fi
+    case "$WD_RETRY" in core|tc_init) ;; *) wd_apps || return $? ;; esac
+    wd_finish
+    rc=$?
+    if [ "$activate" = 1 ] && [ "$WD_IDX" = "$(wd_ifindex "$WD_IF")" ] &&
+        [ "$(wd_state)" = "ACTIVE:$WD_IF" ] && [ ! -e "$HNC_DIR/data/hnc.paused" ]; then
+        printf 'ACTIVE:%s\n' "$WD_IF"
+    fi
     return "$rc"
 }
 
+full_restore() {
+    local reason=$1 iface=$2 count=0 file="$RUN/watchdog_full_restore.count"
+    if [ -n "$iface" ]; then wd_active "$iface" "$3" || return $?
+    else iface=$(get_iface); fi
+    wd_bind "$iface" "$3" || return $?
+    case "$WD_STATE" in ACTIVE:*) [ "$WD_STATE" = "ACTIVE:$iface" ] || return 75 ;; esac
+    tc_repair_allowed || return 75
+    if [ -f "$file" ] && [ ! -L "$file" ]; then read -r count < "$file"; fi
+    case "$count" in ''|*[!0-9]*|??????????*) count=0 ;; esac
+    tc_regular_or_missing "$file" && tc_save_marker "$file" "$((count+1))" || log_error "cannot update restore counter"
+    log "RESTORE triggered: $reason iface=$WD_IF index=$WD_IDX"
+    wd_full 0
+}
+
+do_full_init() {
+    wd_bind "$1" "$3" || return $?
+    case "$WD_STATE" in ACTIVE:*) [ "$WD_STATE" = "ACTIVE:$1" ] || return 75 ;; esac
+    log "STATE PENDING -> ACTIVE:$1 (ip=$2 index=$WD_IDX), running init"
+    wd_full 1
+}
+
 do_migrate() {
-    local old=$1 new=$2 new_ip=$3
+    local old=$1 new=$2 new_ip=$3 plan="$RUN/app_qos.plan" tmp
     wd_active "$old" || return $?
     wd_valid_iface "$new" && [ "$new" != "$old" ] || return 64
-    log "STATE ACTIVE:$old -> ACTIVE:$new (ip=$new_ip), migrating"
-    # 必须先解除旧口的 HNC 资源，否则旧口可能依然把流量导到共享 IFB。
+    wd_bind "$new" "" || return $?
+    [ "$WD_STATE" = "ACTIVE:$old" ] || return 75
+    log "STATE ACTIVE:$old -> ACTIVE:$new (ip=$new_ip index=$WD_IDX), migrating"
+    wd_mark core || return $?
     sh "$HNC_DIR/bin/tc_manager.sh" cleanup "$old" >> "$LOG" 2>&1 || return $?
-    wd_set_state PENDING || return $?
-    if [ -f "$RUN/app_qos.plan" ]; then
-        sed "s/^iface .*/iface $new/" "$RUN/app_qos.plan" > "$RUN/app_qos.plan.mig.$$" &&
-            mv -f "$RUN/app_qos.plan.mig.$$" "$RUN/app_qos.plan" || return 1
+    wd_current && wd_set_state PENDING || return $?
+    # Go 会重新生成当前接口的计划。仅手工兼容入口迁移旧的、明确属于旧口的计划。
+    if [ "${HNC_WATCHDOG_GO:-}" != 1 ] && [ -s "$plan" ]; then
+        tc_regular_or_missing "$plan" && tmp=$(tc_marker_temp "$plan") || return 1
+        awk -v old="$old" -v new="$new" '$1=="iface" && $2==old{$2=new} {print}' "$plan" > "$tmp" &&
+            mv -f "$tmp" "$plan" || { rm -f "$tmp"; return 1; }
     fi
-    do_full_init "$new" "$new_ip"
+    wd_current || return $?
+    wd_full 1
 }
 
 # 上行修复只能经过 tc_manager 的锁、所有权判断和内核读回。
@@ -467,6 +625,10 @@ if [ "${1:-}" = "action" ]; then
     _action="${1:-}"
     shift 2>/dev/null || true
     case "$_action" in
+        full_restore|restore_rules|restore_aux|full_init|migrate|tc_uplink_healthy) wd_lock || exit $? ;;
+    esac
+    case "$_action" in
+        restore_aux)          wd_restore_aux "$1" "$2"; exit $? ;;
         full_restore)         full_restore "${1:-go_request}" "$2" "$3"; exit $? ;;
         restore_rules)        wd_restore_rules "$1" "$2"; exit $? ;;
         retire_iface)
