@@ -559,7 +559,13 @@ func (s *server) apiSelfStudio(w http.ResponseWriter, r *http.Request) {
 	var userApps, activeApps, tlsEvents, dnsEvents, candHigh, expRules, proRules int
 	activeIfaces := make([]map[string]interface{}, 0)
 	interfaceStatus := make([]map[string]interface{}, 0)
-	var capturing, known bool
+	var capturing, known, packageMapAvailable bool
+	var sourcesRead, sourcesExpected int
+	var lastAttribTick int64
+	attributionStatus := "unknown"
+	if !captureActive {
+		attributionStatus = "disabled"
+	}
 	syncError := ""
 	if syncErr != nil {
 		syncError = syncErr.Error()
@@ -568,13 +574,18 @@ func (s *server) apiSelfStudio(w http.ResponseWriter, r *http.Request) {
 		var st struct {
 			GeneratedAt int64 `json:"generated_at"`
 			Self        *struct {
-				ObservedAt        int64 `json:"observed_at"`
-				Enabled           bool  `json:"enabled"`
-				CandidateHigh     int   `json:"candidate_high"`
-				CandidatePromoted int   `json:"candidate_promoted"`
-				AutoExpandedCount int   `json:"auto_expanded_count"`
-				AutoPromotedCount int   `json:"auto_promoted_count"`
-				Interfaces        []struct {
+				PackageMapAvailable bool   `json:"package_map_available"`
+				AttributionExpected int    `json:"attribution_expected"`
+				AttributionSources  int    `json:"attribution_sources"`
+				AttributionStatus   string `json:"attribution_status"`
+				LastAttribTick      int64  `json:"last_attrib_tick"`
+				ObservedAt          int64  `json:"observed_at"`
+				Enabled             bool   `json:"enabled"`
+				CandidateHigh       int    `json:"candidate_high"`
+				CandidatePromoted   int    `json:"candidate_promoted"`
+				AutoExpandedCount   int    `json:"auto_expanded_count"`
+				AutoPromotedCount   int    `json:"auto_promoted_count"`
+				Interfaces          []struct {
 					CaptureOpen *bool  `json:"capture_open"`
 					LastError   string `json:"last_error"`
 					Name        string `json:"name"`
@@ -589,6 +600,25 @@ func (s *server) apiSelfStudio(w http.ResponseWriter, r *http.Request) {
 			} `json:"self"`
 		}
 		if json.Unmarshal(b, &st) == nil && st.Self != nil && currentSelfSample(st.GeneratedAt, now.Unix()) && st.GeneratedAt >= policyAt && (st.Self.ObservedAt == 0 || (currentSelfSample(st.Self.ObservedAt, now.Unix()) && st.Self.ObservedAt >= policyAt)) {
+			if captureActive && st.Self.Enabled {
+				sourcesRead, sourcesExpected = st.Self.AttributionSources, st.Self.AttributionExpected
+				packageMapAvailable, lastAttribTick = st.Self.PackageMapAvailable, st.Self.LastAttribTick
+				switch st.Self.AttributionStatus {
+				case "waiting", "unavailable", "stale":
+					attributionStatus = st.Self.AttributionStatus
+				case "active", "partial":
+					switch {
+					case lastAttribTick <= 0 || lastAttribTick > now.Unix()+1 || now.Unix()-lastAttribTick > int64(3*output.SelfAttribInterval/time.Second):
+						attributionStatus = "stale"
+					case sourcesRead <= 0 || sourcesExpected < sourcesRead:
+						attributionStatus = "unavailable"
+					case !packageMapAvailable || sourcesRead < sourcesExpected || st.Self.AttributionStatus == "partial":
+						attributionStatus = "partial"
+					default:
+						attributionStatus = "active"
+					}
+				}
+			}
 			candHigh = st.Self.CandidateHigh
 			expRules = st.Self.AutoExpandedCount
 			proRules = st.Self.CandidatePromoted
@@ -628,7 +658,7 @@ func (s *server) apiSelfStudio(w http.ResponseWriter, r *http.Request) {
 				if !ap.IsSystem {
 					userApps++
 				}
-				if ap.ActiveConns > 0 {
+				if ap.ActiveConns > 0 && (attributionStatus == "active" || attributionStatus == "partial" || attributionStatus == "unknown") {
 					activeApps++
 				}
 			}
@@ -670,25 +700,30 @@ func (s *server) apiSelfStudio(w http.ResponseWriter, r *http.Request) {
 		"generated_at":   now.Unix(),
 		"prototype_apps": protoCnt,
 		"capture": map[string]interface{}{
-			"mode":                 curMode,
-			"enabled":              curMode != "off",
-			"capturing_now":        capturing,
-			"capture_requested":    requested,
-			"self_capture_enabled": captureActive,
-			"capture_state_known":  known,
-			"sync_error":           syncError,
-			"screen_on":            screenOn,
-			"screen_known":         activityNow().ScreenKnown,
-			"lease_active":         curMode == "lease_15m" && leaseRem > 0,
-			"auto_expand_enabled":  expOn,
-			"auto_promote_enabled": proOn,
-			"lease_rem_sec":        leaseRem,
-			"active_ifaces":        activeIfaces,
-			"interface_status":     interfaceStatus,
-			"auto_expand_active":   output.ControlFlagEnabled(s.autoExpandFlagPath()),
-			"auto_promote_active":  output.ControlFlagEnabled(s.autoPromoteFlagPath()),
-			"tls_events":           tlsEvents,
-			"dns_events":           dnsEvents,
+			"mode":                  curMode,
+			"enabled":               curMode != "off",
+			"capturing_now":         capturing,
+			"capture_requested":     requested,
+			"self_capture_enabled":  captureActive,
+			"capture_state_known":   known,
+			"sync_error":            syncError,
+			"screen_on":             screenOn,
+			"screen_known":          activityNow().ScreenKnown,
+			"lease_active":          curMode == "lease_15m" && leaseRem > 0,
+			"auto_expand_enabled":   expOn,
+			"auto_promote_enabled":  proOn,
+			"lease_rem_sec":         leaseRem,
+			"active_ifaces":         activeIfaces,
+			"interface_status":      interfaceStatus,
+			"attribution_status":    attributionStatus,
+			"attribution_sources":   sourcesRead,
+			"attribution_expected":  sourcesExpected,
+			"package_map_available": packageMapAvailable,
+			"last_attrib_tick":      lastAttribTick,
+			"auto_expand_active":    output.ControlFlagEnabled(s.autoExpandFlagPath()),
+			"auto_promote_active":   output.ControlFlagEnabled(s.autoPromoteFlagPath()),
+			"tls_events":            tlsEvents,
+			"dns_events":            dnsEvents,
 		},
 		"counters": map[string]interface{}{
 			"user_apps":        userApps,

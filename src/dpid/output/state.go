@@ -214,14 +214,18 @@ type SelfApp struct {
 
 // SelfState is the top-level container written into State.Self.
 type SelfState struct {
-	ObservedAt     int64               `json:"observed_at,omitempty"`
-	Enabled        bool                `json:"enabled"`
-	Reason         string              `json:"reason,omitempty"` // why disabled (e.g. "no eligible ifaces")
-	Interfaces     []SelfIfaceState    `json:"interfaces,omitempty"`
-	AppsByUID      map[string]*SelfApp `json:"apps_by_uid,omitempty"`
-	UnknownConns   int                 `json:"unknown_conns,omitempty"` // conns w/ uid that pm couldn't resolve
-	LastAttribTick int64               `json:"last_attrib_tick,omitempty"`
-	PkgCacheSize   int                 `json:"pkg_cache_size,omitempty"`
+	AttributionStatus   string              `json:"attribution_status"`
+	AttributionSources  int                 `json:"attribution_sources"`
+	AttributionExpected int                 `json:"attribution_expected"`
+	PackageMapAvailable bool                `json:"package_map_available"`
+	ObservedAt          int64               `json:"observed_at,omitempty"`
+	Enabled             bool                `json:"enabled"`
+	Reason              string              `json:"reason,omitempty"` // why disabled (e.g. "no eligible ifaces")
+	Interfaces          []SelfIfaceState    `json:"interfaces,omitempty"`
+	AppsByUID           map[string]*SelfApp `json:"apps_by_uid,omitempty"`
+	UnknownConns        int                 `json:"unknown_conns,omitempty"` // conns w/ uid that pm couldn't resolve
+	LastAttribTick      int64               `json:"last_attrib_tick,omitempty"`
+	PkgCacheSize        int                 `json:"pkg_cache_size,omitempty"`
 
 	// v5.6.0-rc5: auto-expander queue visibility. Pending = current
 	// unmatched-SNI queue size (not yet drained by expander tick).

@@ -44,6 +44,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"hnc.io/dpid/safeexec"
@@ -136,7 +137,11 @@ type SelfAttribAggregator struct {
 	// remoteToUID maps "ip:port" -> uid for the most recent sample.
 	// The capture-side (TLS/DNS events) consults this on every event
 	// to attribute SNIs to apps.
-	remoteToUID map[string]int
+	remoteToUID                  map[string]int
+	ownersByFlow                 map[selfFlowKey]int
+	pendingTLS                   map[selfFlowKey]LabelSampleInput
+	labelSink                    func(LabelSampleInput)
+	sourcesRead, sourcesExpected int
 
 	// snisByUID tracks distinct SNIs per uid, capped to MaxSNIsPerApp.
 	// v5.8.8 (audit): value is last-seen unix ts so the cap is LRU (evict
@@ -159,7 +164,11 @@ type SelfAttribAggregator struct {
 	// pkgCache is the resolved uid->pkg map (TTL'd, refreshed lazily).
 	pkgCache         map[int]string
 	pkgCacheLoadedAt time.Time
+	pkgFile          os.FileInfo
+	pkgRetryAt       time.Time
+	pkgFailures      int
 	pkgCacheErr      string
+	pkgMapReady      bool
 	// v5.7.0-rc9: set of system package names (pm list packages -s),
 	// refreshed alongside pkgCache. Used to keep system apps out of the
 	// flywheel and to collapse them in the WebUI.
@@ -210,6 +219,8 @@ type SelfAttribAggregator struct {
 	autoExpandedCount int
 	expandKick        chan struct{}
 	sampleMu          sync.Mutex
+	sampleKick        chan struct{}
+	sampleGeneration  uint64
 
 	// counters
 	lastTick     int64
@@ -239,6 +250,7 @@ func NewSelfAttribAggregator(jsonlDir string) *SelfAttribAggregator {
 		remoteToUID:      make(map[string]int),
 		remoteIPToUID:    make(map[string]int),
 		expandKick:       make(chan struct{}, 1),
+		sampleKick:       make(chan struct{}, 1),
 		snisByUID:        make(map[int]map[string]int64),
 		rulesByUID:       make(map[int]map[string]int),
 		unmatchedSNIs:    make(map[string]map[int]struct{}),
@@ -297,6 +309,9 @@ func (a *SelfAttribAggregator) SetEnabled(enabled bool, reason string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	wasEnabled := a.enabled
+	if wasEnabled != enabled {
+		a.sampleGeneration++
+	}
 	a.enabled = enabled
 	a.reason = reason
 	if !enabled && wasEnabled {
@@ -308,8 +323,8 @@ func (a *SelfAttribAggregator) SetEnabled(enabled bool, reason string) {
 		// Don't drop appsByUID — we want last-known state visible after
 		// disable. But clear the live remote→uid map so capture events
 		// stop attributing.
-		a.remoteToUID = make(map[string]int)
-		a.remoteIPToUID = make(map[string]int)
+		a.clearOwnersLocked()
+		a.sourcesRead, a.sourcesExpected, a.lastTick = 0, 0, 0
 	}
 }
 
@@ -331,27 +346,28 @@ func (a *SelfAttribAggregator) TriggerExpandNow() {
 	}
 }
 
-// SampleNow runs an immediate /proc/net attribution pass when Studio starts or distills.
+// SampleNow 只唤醒现有采样器，较慢的包表和 VPN 探测不能阻塞采集开关。
 func (a *SelfAttribAggregator) SampleNow() {
 	if a == nil {
 		return
 	}
-	_ = a.sampleOnce()
+	select {
+	case a.sampleKick <- struct{}{}:
+	default:
+	}
 }
 
-// LookupUID is called from the TLS/DNS capture path. Returns (uid, pkg,
-// ok). Lock-free read of the snapshot map (a stale read is fine — at
-// worst we miss one event; the next 5s tick will catch up).
-//
-// NOTE: This intentionally takes a quick lock; we could make
-// remoteToUID a sync.Map but the cost-benefit at 5s replacement cadence
-// is not worth the complexity.
+// LookupUID 保留旧版仅有远端信息的查询。冲突、过期或已停采的映射不可用。
+// 有本地地址和端口的采集事件必须使用完整五元组。
 func (a *SelfAttribAggregator) LookupUID(remoteIP string, remotePort uint16) (uid int, pkg string, ok bool) {
 	// v5.12: 用与 sampleOnce 建表相同的规范化键(见 canonRemoteKey)。
 	key := canonIPPort(remoteIP, strconv.Itoa(int(remotePort)))
 	ipKey := canonIPOnly(remoteIP)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.lastTick != 0 && !selfOwnerFresh(a.lastTick, time.Now()) {
+		return 0, "", false
+	}
 	uid, ok = a.remoteToUID[key]
 	if !ok && ipKey != "" {
 		if u2, ok2 := a.remoteIPToUID[ipKey]; ok2 && u2 > 0 {
@@ -628,13 +644,17 @@ func (a *SelfAttribAggregator) Snapshot() *SelfState {
 	a.mu.Lock()
 	resolver := a.appMeta
 	s := &SelfState{
-		ObservedAt:     time.Now().Unix(),
-		Enabled:        a.enabled,
-		Reason:         a.reason,
-		Interfaces:     append([]SelfIfaceState(nil), a.ifaceState...),
-		LastAttribTick: a.lastTick,
-		UnknownConns:   a.unknownConns,
-		PkgCacheSize:   len(a.pkgCache),
+		AttributionStatus:   a.attributionStatusLocked(time.Now()),
+		AttributionSources:  a.sourcesRead,
+		AttributionExpected: a.sourcesExpected,
+		PackageMapAvailable: a.pkgMapReady,
+		ObservedAt:          time.Now().Unix(),
+		Enabled:             a.enabled,
+		Reason:              a.reason,
+		Interfaces:          append([]SelfIfaceState(nil), a.ifaceState...),
+		LastAttribTick:      a.lastTick,
+		UnknownConns:        a.unknownConns,
+		PkgCacheSize:        len(a.pkgCache),
 	}
 	if len(a.appsByUID) > 0 {
 		s.AppsByUID = make(map[string]*SelfApp, len(a.appsByUID))
@@ -750,26 +770,29 @@ func (a *SelfAttribAggregator) Snapshot() *SelfState {
 func (a *SelfAttribAggregator) RunSampler(ctx context.Context, isEnabled func() bool) {
 	t := time.NewTicker(SelfAttribInterval)
 	defer t.Stop()
-
 	lastTrimDay := ""
-
-	for {
+	var lastError time.Time
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
+		case <-a.sampleKick:
 		case <-t.C:
-			if a.jsonlDir != "" {
-				if day := time.Now().Format("20060102"); day != lastTrimDay {
+		}
+		if !isEnabled() || ctx.Err() != nil {
+			continue
+		}
+		if a.jsonlDir != "" {
+			if day := time.Now().Format("20060102"); day != lastTrimDay {
+				if info, err := os.Lstat(a.jsonlDir); err == nil && info.IsDir() {
 					trimDailyFiles(a.jsonlDir, "self_attrib.", SelfAttribRetainDays, time.Now())
-					lastTrimDay = day
 				}
+				lastTrimDay = day
 			}
-			if !isEnabled() {
-				continue
-			}
-			if err := a.sampleOnce(); err != nil {
-				log.Printf("self-attrib: sample tick failed: %v", err)
-			}
+		}
+		if err := a.sampleOnceContext(ctx); err != nil && ctx.Err() == nil && time.Since(lastError) >= time.Minute {
+			log.Printf("self-attrib: sample tick failed: %v", err)
+			lastError = time.Now()
 		}
 	}
 }
@@ -802,11 +825,22 @@ func connsSignature(rows []SelfAttribConnRow) string {
 }
 
 // sampleOnce is one /proc/net pass + JSONL write.
+func mergeUIDPackage(m map[int]string, uid int, pkg string) {
+	if uid <= 0 || pkg == "" {
+		return
+	}
+	if prev, ok := m[uid]; !ok {
+		m[uid] = pkg
+	} else if prev != pkg {
+		m[uid] = ""
+	} // 共享 UID 无法证明具体应用
+}
+
 func resolvePkgInMap(pkgMap map[int]string, uid int) string {
 	if uid <= 0 || pkgMap == nil {
 		return ""
 	}
-	if p := pkgMap[uid]; p != "" {
+	if p, ok := pkgMap[uid]; ok {
 		return p
 	}
 	appID := uid % 100000
@@ -832,13 +866,23 @@ var selfAttribProcNetSources = []procNetSource{
 	{"udp", "/proc/net/udp6", true},
 }
 
-func (a *SelfAttribAggregator) sampleOnce() error {
-	// 死定律四: getPkgCache() 与 refreshDynamicVPNConduits() 可能执行子进程,
-	// 严格置于 sampleMu 与 a.mu 锁外执行。
-	pkgMap := a.getPkgCache()
-	dynUIDs, dynPkgs := refreshDynamicVPNConduits()
+func (a *SelfAttribAggregator) sampleOnce() error { return a.sampleOnceContext(context.Background()) }
 
+func (a *SelfAttribAggregator) sampleOnceContext(ctx context.Context) error {
 	a.mu.Lock()
+	generation := a.sampleGeneration
+	a.mu.Unlock()
+	// 可能执行子进程的探测均在锁外进行，停采取消时丢弃过期结果。
+	pkgMap := a.getPkgCacheContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dynUIDs, dynPkgs := refreshDynamicVPNConduitsContext(ctx)
+	a.mu.Lock()
+	if generation != a.sampleGeneration || ctx.Err() != nil {
+		a.mu.Unlock()
+		return context.Canceled
+	}
 	a.dynamicVPNUIDs = dynUIDs
 	a.dynamicVPNPkgs = dynPkgs
 	exclPkgs := copyStringSet(a.flywheelExcludePkgs)
@@ -882,6 +926,9 @@ func (a *SelfAttribAggregator) sampleOnce() error {
 	seen := make(map[string]bool)
 	newRemoteToUID := make(map[string]int, 128)
 	newRemoteIPToUID := make(map[string]int, 128)
+	owners := make(map[selfFlowKey]int, 128)
+	read := 0
+	excluded := func(uid int) bool { return isConduitUIDOrPkg(uid, resolvePkgInMap(pkgMap, uid)) }
 	unknownConns := 0
 
 	for _, src := range selfAttribProcNetSources {
@@ -890,11 +937,12 @@ func (a *SelfAttribAggregator) sampleOnce() error {
 			// some kernels don't have all 4 — fine
 			continue
 		}
+		read++
 		for _, e := range entries {
 			if e.UID <= 0 {
 				continue
 			}
-			key := e.Proto + "|" + e.Local + "|" + e.Remote
+			key := e.Proto + "|" + e.Local + "|" + e.Remote + "|" + strconv.Itoa(e.UID)
 			if seen[key] {
 				continue
 			}
@@ -905,33 +953,18 @@ func (a *SelfAttribAggregator) sampleOnce() error {
 				unknownConns++
 			}
 			curConduit := isConduitUIDOrPkg(e.UID, e.Pkg)
-			// B004 + B028: 严禁 uid<=0 写入 remoteToUID/remoteIPToUID, 且严禁 VPN/代理导管 UID
-			// 覆盖同一远端 IP(:Port) 上已有的真实业务 App UID。
-			if k := canonRemoteKey(e.Remote); k != "" {
-				if prev, exists := newRemoteToUID[k]; !exists || prev <= 0 {
-					newRemoteToUID[k] = e.UID
-				} else if prev != e.UID && !curConduit {
-					if isConduitUIDOrPkg(prev, resolvePkgInMap(pkgMap, prev)) {
-						newRemoteToUID[k] = e.UID
-					}
+			if flow, ok := selfSocketKey(e); ok {
+				if prev := owners[flow]; prev != 0 && prev != e.UID {
+					owners[flow] = -1
+				} else {
+					owners[flow] = e.UID
 				}
+			}
+			if k := canonRemoteKey(e.Remote); k != "" {
+				mergeSelfRemote(newRemoteToUID, k, e.UID, curConduit, excluded)
 				if e.UID >= 10000 {
 					if host, _, err := net.SplitHostPort(e.Remote); err == nil {
-						if ipk := canonIPOnly(host); ipk != "" {
-							if prevU, has := newRemoteIPToUID[ipk]; !has {
-								newRemoteIPToUID[ipk] = e.UID
-							} else if prevU != e.UID && prevU != -1 {
-								prevConduit := isConduitUIDOrPkg(prevU, resolvePkgInMap(pkgMap, prevU))
-								switch {
-								case curConduit && !prevConduit:
-									// 保持真实业务 App prevU 不变, 禁导管覆盖或冲成 -1
-								case !curConduit && prevConduit:
-									newRemoteIPToUID[ipk] = e.UID
-								default:
-									newRemoteIPToUID[ipk] = -1 // 多真实业务应用共享同一远端 IP 时禁用纯 IP 兜底, 绝不串应用
-								}
-							}
-						}
+						mergeSelfRemote(newRemoteIPToUID, canonIPOnly(host), e.UID, curConduit, excluded)
 					}
 				}
 			}
@@ -939,35 +972,35 @@ func (a *SelfAttribAggregator) sampleOnce() error {
 		}
 	}
 
+	a.mu.Lock()
+	if generation != a.sampleGeneration || ctx.Err() != nil {
+		a.mu.Unlock()
+		return context.Canceled
+	}
+	if read == 0 {
+		a.sourcesRead, a.sourcesExpected = 0, len(selfAttribProcNetSources)
+		a.clearOwnersLocked()
+		a.mu.Unlock()
+		return fmt.Errorf("本机套接字表不可读")
+	}
+	a.mu.Unlock()
 	// Append to persistent data/self_studio/self_attrib.YYYYMMDD.jsonl with
 	// ephemeral-port-insensitive signature dedupe and strict 4 MiB daily cap.
-	sig := connsSignature(rows)
-	if a.jsonlDir != "" && sig != a.lastJSONLSig {
-		if err := os.MkdirAll(a.jsonlDir, 0o755); err == nil {
-			dayPath := filepath.Join(a.jsonlDir,
-				fmt.Sprintf("self_attrib.%s.jsonl", now.Format("20060102")))
-			obs := SelfAttribObservation{T: now.Unix(), Conns: rows}
-			if line, merr := json.Marshal(obs); merr == nil {
-				line = append(line, '\n')
-				var curSize int64
-				if info, serr := os.Stat(dayPath); serr == nil {
-					curSize = info.Size()
-				}
-				if curSize < SelfAttribMaxDailyBytes && curSize+int64(len(line)) <= SelfAttribMaxDailyBytes {
-					if f, oerr := os.OpenFile(dayPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); oerr == nil {
-						_, werr := f.Write(line)
-						cerr := f.Close()
-						if werr == nil && cerr == nil {
-							a.lastJSONLSig = sig
-						}
-					}
-				}
-			}
+	if a.jsonlDir != "" {
+		sig := connsSignature(rows)
+		if sig != a.lastJSONLSig && a.appendSelfObservation(now, rows) {
+			a.lastJSONLSig = sig
 		}
 	}
 
 	// Update aggregator
 	a.mu.Lock()
+	if generation != a.sampleGeneration || ctx.Err() != nil {
+		a.mu.Unlock()
+		return context.Canceled
+	}
+	a.sourcesRead, a.sourcesExpected = read, len(selfAttribProcNetSources)
+	a.ownersByFlow = owners
 	a.remoteToUID = newRemoteToUID
 	a.remoteIPToUID = newRemoteIPToUID
 	a.lastTick = now.Unix()
@@ -979,7 +1012,7 @@ func (a *SelfAttribAggregator) sampleOnce() error {
 			a.resetUIDStateLocked(uid)
 			continue
 		}
-		if pkg := resolvePkgInMap(pkgMap, uid); pkg != "" && app.Pkg != "" && app.Pkg != pkg {
+		if pkg := resolvePkgInMap(pkgMap, uid); app.Pkg != "" && app.Pkg != pkg {
 			a.resetUIDStateLocked(uid)
 		}
 	}
@@ -1027,9 +1060,57 @@ func (a *SelfAttribAggregator) sampleOnce() error {
 		}
 	}
 	a.purgeSeenTuplesIfFullLocked()
+	pending := a.verifyPendingLocked(now)
 	a.mu.Unlock()
-
+	sort.Slice(pending, func(i, j int) bool { return pending[i].Time.Before(pending[j].Time) })
+	for _, in := range pending {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		a.mu.Lock()
+		emit := a.labelSink
+		active := a.enabled && a.sampleGeneration == generation
+		a.mu.Unlock()
+		if !active || emit == nil {
+			break
+		}
+		if a.IsFlywheelExcludedUID(in.UID) || a.IsConduitUID(in.UID) {
+			continue
+		}
+		a.ObserveSNI(in.UID, in.SNI, in.Time.Unix())
+		emit(in)
+	}
 	return nil
+}
+
+// 同一天只由采样协程追加。拒绝目录替换、符号链接与非普通文件，
+// 磁盘满时撤回残缺行，不能让旧文件错误阻止下一次有效采样。
+func (a *SelfAttribAggregator) appendSelfObservation(now time.Time, rows []SelfAttribConnRow) bool {
+	if err := os.MkdirAll(a.jsonlDir, 0755); err != nil {
+		return false
+	}
+	if info, err := os.Lstat(a.jsonlDir); err != nil || !info.IsDir() {
+		return false
+	}
+	line, err := json.Marshal(SelfAttribObservation{T: now.Unix(), Conns: rows})
+	if err != nil || len(line) >= SelfAttribMaxDailyBytes {
+		return false
+	}
+	path := filepath.Join(a.jsonlDir, "self_attrib."+now.Format("20060102")+".jsonl")
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0640)
+	if err != nil {
+		return false
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size()+int64(len(line)+1) > SelfAttribMaxDailyBytes {
+		_ = f.Close()
+		return false
+	}
+	n, err := f.Write(append(line, '\n'))
+	if err != nil && n > 0 {
+		_ = f.Truncate(info.Size())
+	}
+	return f.Close() == nil && err == nil
 }
 
 // purgeSeenTuplesIfFullLocked keeps the dedupe set bounded.
@@ -1047,7 +1128,7 @@ func (a *SelfAttribAggregator) purgeSeenTuplesIfFullLocked() {
 		all = append(all, tk{k, v})
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].ts < all[j].ts })
-	cutoff := len(all) / 2
+	cutoff := len(all) - a.maxSeenTuples/2
 	for _, t := range all[:cutoff] {
 		delete(a.seenTuples, t.key)
 	}
@@ -1058,26 +1139,27 @@ func (a *SelfAttribAggregator) purgeSeenTuplesIfFullLocked() {
 var packagesListPath = "/data/system/packages.list"
 
 func (a *SelfAttribAggregator) getPkgCache() map[int]string {
-	a.mu.Lock()
-	if a.pkgCache != nil && !a.pkgCacheLoadedAt.IsZero() && time.Since(a.pkgCacheLoadedAt) < SelfPkgCacheTTL {
-		out := a.pkgCache
-		a.mu.Unlock()
-		return out
-	}
-	a.mu.Unlock()
+	return a.getPkgCacheContext(context.Background())
+}
 
-	// Serialize slow refresh outside a.mu so concurrent callers never spawn duplicate pm subprocesses.
+func (a *SelfAttribAggregator) getPkgCacheContext(ctx context.Context) map[int]string {
+	// 同一进程仅允许一个包表探测。单次 stat 可让应用安装、卸载或 UID 复用立即失效，
+	// 失败时退避，恢复后的真实 packages.list 不受退避影响。
 	a.pkgRefreshMu.Lock()
 	defer a.pkgRefreshMu.Unlock()
-
+	if ctx.Err() != nil {
+		return nil
+	}
+	file, _ := os.Lstat(packagesListPath)
 	a.mu.Lock()
-	if a.pkgCache != nil && !a.pkgCacheLoadedAt.IsZero() && time.Since(a.pkgCacheLoadedAt) < SelfPkgCacheTTL {
-		out := a.pkgCache
+	same := file == nil && a.pkgFile == nil || file != nil && a.pkgFile != nil && os.SameFile(file, a.pkgFile) && file.Size() == a.pkgFile.Size() && file.ModTime().Equal(a.pkgFile.ModTime())
+	age := time.Since(a.pkgCacheLoadedAt)
+	if same && ((age >= 0 && age < SelfPkgCacheTTL) || time.Now().Before(a.pkgRetryAt)) {
+		m := a.pkgCache
 		a.mu.Unlock()
-		return out
+		return m
 	}
 	a.mu.Unlock()
-
 	var (
 		m       map[int]string
 		sysPkgs map[string]struct{}
@@ -1091,31 +1173,50 @@ func (a *SelfAttribAggregator) getPkgCache() map[int]string {
 		m, sysPkgs = lm, lsys
 		excl = loadFlywheelExcludePkgs()
 	} else {
-		m, err = loadPkgUIDsViaPM()
+		m, err = loadPkgUIDsViaPMContext(ctx)
+		if err == nil && len(m) == 0 {
+			err = fmt.Errorf("pm 未返回可用的包名映射")
+		}
 		if err == nil {
-			sysPkgs, sysErr = loadSystemPkgsViaPM()
+			sysPkgs, sysErr = loadSystemPkgsViaPMContext(ctx)
 			excl = loadFlywheelExcludePkgs()
 		}
 	}
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if ctx.Err() != nil {
+		return nil
+	}
+	a.pkgFile = file
 	if err != nil {
 		a.pkgCacheErr = err.Error()
-		if a.pkgCache == nil {
-			a.pkgCache = make(map[int]string)
-		}
+		a.pkgCacheLoadedAt = time.Time{}
+		a.pkgFailures = min(a.pkgFailures+1, 6)
+		a.pkgRetryAt = time.Now().Add(min(10*time.Second<<(a.pkgFailures-1), SelfPkgCacheTTL))
+		a.pkgCache = make(map[int]string)
+		a.pkgMapReady = false
+		a.systemPkgs = nil
 		return a.pkgCache
 	}
+	a.pkgFailures = 0
+	a.pkgRetryAt = time.Time{}
 	for uid, app := range a.appsByUID {
 		if app == nil {
 			continue
 		}
-		if newPkg := resolvePkgInMap(m, uid); newPkg != "" && app.Pkg != "" && app.Pkg != newPkg {
+		if newPkg := resolvePkgInMap(m, uid); app.Pkg != "" && app.Pkg != newPkg {
 			a.resetUIDStateLocked(uid)
 		}
 	}
 	a.pkgCache = m
+	a.pkgMapReady = false
+	for _, pkg := range m {
+		if pkg != "" {
+			a.pkgMapReady = true
+			break
+		}
+	}
 	a.pkgCacheLoadedAt = time.Now()
 	a.pkgCacheErr = ""
 	if sysErr == nil {
@@ -1130,12 +1231,12 @@ func (a *SelfAttribAggregator) getPkgCache() map[int]string {
 // WaitDelay 防止 pm/app_process 子孙进程持管道挂死采样 goroutine。
 const pmTimeout = 20 * time.Second
 
-func pmCommand(args ...string) (*exec.Cmd, context.CancelFunc) {
-	return pmCommandWithTimeout(pmTimeout, "pm", args...)
+func pmCommandWithTimeout(timeout time.Duration, bin string, args ...string) (*exec.Cmd, context.CancelFunc) {
+	return pmCommandContext(context.Background(), timeout, bin, args...)
 }
 
-func pmCommandWithTimeout(timeout time.Duration, bin string, args ...string) (*exec.Cmd, context.CancelFunc) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+func pmCommandContext(parent context.Context, timeout time.Duration, bin string, args ...string) (*exec.Cmd, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	cmd := exec.CommandContext(ctx, bin, args...)
 	safeexec.Harden(cmd, 2*time.Second)
 	return cmd, cancel
@@ -1152,8 +1253,10 @@ func loadSystemPkgs() (map[string]struct{}, error) {
 }
 
 func loadSystemPkgsViaPM() (map[string]struct{}, error) {
-	// v5.12: 加超时与进程组强杀(见 pmCommand)。
-	cmd, cancel := pmCommand("list", "packages", "-s")
+	return loadSystemPkgsViaPMContext(context.Background())
+}
+func loadSystemPkgsViaPMContext(ctx context.Context) (map[string]struct{}, error) {
+	cmd, cancel := pmCommandContext(ctx, pmTimeout, "pm", "list", "packages", "-s")
 	defer cancel()
 	// rc39 (P2-23): nohup-launched dpid may inherit an incomplete Env; without
 	// LD_LIBRARY_PATH the `pm` app_process wrapper can hit a linker error and
@@ -1284,10 +1387,7 @@ func parsePackagesListBytes(data []byte) (map[int]string, map[string]struct{}) {
 		if pkg == "" {
 			continue
 		}
-		// First wins (shared uids); matches loadPkgUIDs behaviour.
-		if _, ok := m[uid]; !ok {
-			m[uid] = pkg
-		}
+		mergeUIDPackage(m, uid, pkg)
 		if isSystemPkgListRow(uid, fields) {
 			sys[pkg] = struct{}{}
 		}
@@ -1341,7 +1441,7 @@ func isSystemPkgPath(p string) bool {
 }
 
 func loadPackagesList(path string) (map[int]string, map[string]struct{}, error) {
-	data, err := os.ReadFile(path)
+	data, err := readBoundedRule(path, 16<<20)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1365,8 +1465,9 @@ func loadPkgUIDs() (map[int]string, error) {
 	return loadPkgUIDsViaPM()
 }
 
-func loadPkgUIDsViaPM() (map[int]string, error) {
-	cmd, cancel := pmCommand("list", "packages", "-U")
+func loadPkgUIDsViaPM() (map[int]string, error) { return loadPkgUIDsViaPMContext(context.Background()) }
+func loadPkgUIDsViaPMContext(ctx context.Context) (map[int]string, error) {
+	cmd, cancel := pmCommandContext(ctx, pmTimeout, "pm", "list", "packages", "-U")
 	defer cancel()
 	// rc39 (P2-23): pin LD_LIBRARY_PATH so the pm fallback works under an
 	// incomplete (nohup) Env.
@@ -1391,23 +1492,12 @@ func loadPkgUIDsViaPM() (map[int]string, error) {
 		if err != nil {
 			continue
 		}
-		if _, ok := m[uid]; !ok {
-			m[uid] = pkg
-		}
+		mergeUIDPackage(m, uid, pkg)
 	}
 	return m, nil
 }
 
 // ─── /proc/net parser ────────────────────────────────────────────────
-
-func isOrphanTCPState(stateHex string) bool {
-	switch stateHex {
-	case "04", "05", "06", "07", "0B", "0C":
-		return true
-	default:
-		return false
-	}
-}
 
 func parseProcNet(path, proto string, isIPv6 bool) ([]SelfAttribConnRow, error) {
 	f, err := os.Open(path)
@@ -1433,8 +1523,7 @@ func parseProcNet(path, proto string, isIPv6 bool) ([]SelfAttribConnRow, error) 
 		stateHex := strings.ToUpper(fields[3])
 		state := tcpStateName(stateHex)
 
-		// v5.35.0 + B004: Skip TCP LISTEN (0A), TIME_WAIT (06), and half-closed/orphan
-		// TCP states (04/05/06/07/0B/0C) where the kernel released the sock (uid<=0 or inode==0).
+		// 忽略监听、TIME_WAIT 和已失去在用 inode 的旧套接字。
 		if proto == "tcp" && (stateHex == "0A" || stateHex == "06") {
 			continue
 		}
@@ -1444,12 +1533,16 @@ func parseProcNet(path, proto string, isIPv6 bool) ([]SelfAttribConnRow, error) 
 		}
 
 		uid, _ := strconv.Atoi(fields[7])
-		inodeZero := len(fields) >= 10 && fields[9] == "0"
-		if proto == "tcp" && isOrphanTCPState(stateHex) && (uid <= 0 || inodeZero) {
+		if uid <= 0 {
 			continue
 		}
-		if uid <= 0 && inodeZero {
-			continue
+		if len(fields) >= 10 {
+			if ino, err := strconv.ParseUint(fields[9], 10, 64); err != nil || ino == 0 {
+				continue
+			}
+		}
+		if len(out) >= 8192 {
+			return nil, fmt.Errorf("套接字表超过读取上限")
 		}
 
 		out = append(out, SelfAttribConnRow{
@@ -1459,6 +1552,9 @@ func parseProcNet(path, proto string, isIPv6 bool) ([]SelfAttribConnRow, error) 
 			UID:    uid,
 			State:  state,
 		})
+	}
+	if first {
+		return nil, fmt.Errorf("套接字表不完整")
 	}
 	return out, sc.Err()
 }
@@ -1574,18 +1670,5 @@ func tcpStateName(hex string) string {
 // resolvePkgByUIDLocked v5.35.0: Supports Android multi-user / dual-app clone (user 999)
 // and Android 13+ SDK Sandbox (20000..29999 -> appId - 10000) via UserHandle.PER_USER_RANGE = 100000.
 func (a *SelfAttribAggregator) resolvePkgByUIDLocked(uid int) string {
-	if uid <= 0 {
-		return ""
-	}
-	if p := a.pkgCache[uid]; p != "" {
-		return p
-	}
-	appID := uid % 100000
-	if appID >= 20000 && appID <= 29999 {
-		appID -= 10000
-	}
-	if appID >= 10000 && appID <= 19999 {
-		return a.pkgCache[appID]
-	}
-	return ""
+	return resolvePkgInMap(a.pkgCache, uid)
 }
