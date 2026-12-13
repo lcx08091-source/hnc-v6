@@ -7,29 +7,8 @@ qseed() {
     mkdir -p "$HNC_TEST_DIR/data" "$HNC_TEST_DIR/run" "$HNC_TEST_DIR/logs" "$HNC_TEST_DIR/stub"
     : > "$HNC_TEST_DIR/ipt.log"
     : > "$HNC_TEST_DIR/ip6t.log"
-    {
-        printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
-        cat <<'EOF'
-echo "$*" >> "$HNC_DIR/ipt.log"
-case "$*" in *"-D FORWARD -j HNC_QUIC")
-    n=$(grep -cE -- '-D FORWARD -j HNC_QUIC$' "$HNC_DIR/ipt.log")
-    [ "$n" -le 1 ] && exit 0 || exit 1 ;;
-esac
-exit 0
-EOF
-    } > "$HNC_TEST_DIR/stub/iptables"
-    {
-        printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
-        cat <<'EOF'
-echo "$*" >> "$HNC_DIR/ip6t.log"
-case "$*" in *"-D FORWARD -j HNC_QUIC")
-    n=$(grep -cE -- '-D FORWARD -j HNC_QUIC$' "$HNC_DIR/ip6t.log")
-    [ "$n" -le 1 ] && exit 0 || exit 1 ;;
-esac
-exit 0
-EOF
-    } > "$HNC_TEST_DIR/stub/ip6tables"
-    chmod +x "$HNC_TEST_DIR/stub/iptables" "$HNC_TEST_DIR/stub/ip6tables"
+    . "$HNC_REPO_ROOT/test/helpers/iptables_mock.sh"
+    install_iptables_mock "$HNC_TEST_DIR/stub"
     [ -n "$1" ] && printf '%s\n' "$1" > "$HNC_TEST_DIR/data/rules.json"
     [ -n "$2" ] && printf '%s\n' "$2" > "$HNC_TEST_DIR/run/hnc_state"
 }
@@ -40,6 +19,10 @@ qrun() {
 
 test_start "quic_block: off → dual-stack chains removed, no REJECT"
 qseed '{"quic_block":false}' "ACTIVE:wlan2"
+for _bin in iptables ip6tables; do
+    printf '%s\n' '-P FORWARD ACCEPT' '-N HNC_QUIC' '-A FORWARD -j HNC_QUIC' \
+        '-A HNC_QUIC -i wlan2 -p udp --dport 443 -j DROP' > "$HNC_TEST_DIR/run/$_bin.filter"
+done
 out=$(qrun)
 [ "$out" = "QUIC_BLOCK=off" ] \
     && grep -q -- '-X HNC_QUIC' "$HNC_TEST_DIR/ipt.log" \
