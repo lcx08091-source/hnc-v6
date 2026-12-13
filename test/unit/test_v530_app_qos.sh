@@ -4,7 +4,8 @@
 #  1. 关闭(默认)时核对 ./bin/tc_manager.sh 完整命令序列。Android 16 的 tc 不接受
 #     qdisc show ... parent，因此 v6.2 改为完整读取后按设备匹配。保留原有写操作断言。
 #     (init / set_limit / set_delay / set_sqm / remove …)的 tc / ip 调用记录, 与
-#     test/golden/tc_manager_cmds.txt 比对。
+#     test/golden/tc_manager_cmds.txt 比对。197593a 合并同一代的重复只读查询，
+#     清空单向弱网时额外核实 IFB 叶子。仍逐行比对所有命令，并要求每步成功。
 #     golden 只在 UPDATE_TESTDATA=1 时从工作树重新生成, 平时只读;
 #     并有底线断言(必须含建 class / netem / filter 等关键命令), 防止把空输出锁进去。
 #  2. apply_app_qos.sh: 关闭时零命令; 开启时 3 个子 class(rate 50/35/15、ceil =
@@ -37,7 +38,10 @@ aq_tc_scenario() {
               "set_delay wlan2 5 0 0 0 192.168.43.5" "set_sqm wlan2 5 on 192.168.43.5" "set_limit wlan2 1 3 0 192.168.43.6" \
               "set_delay wlan2 1 0 0 0 192.168.43.6" "remove wlan2 5"; do
         # shellcheck disable=SC2086
-        HNC_DIR="$AQ_TD" sh "$AQ_TD/bin/tc_manager.sh" $_c >/dev/null 2>&1
+        HNC_DIR="$AQ_TD" sh "$AQ_TD/bin/tc_manager.sh" $_c >/dev/null 2>&1 || {
+            printf 'tc_manager: rc=%s step=%s\n' "$?" "$_c" >&2
+            return 1
+        }
     done
     cat "$MOCK_LOG"
 }
@@ -75,15 +79,16 @@ fi
 
 test_start "app_qos: 关闭时 tc_manager 命令序列与已审核样本逐条一致"
 mock_setup
-aq_tc_scenario "$HNC_REPO_ROOT/bin/tc_manager.sh" > "$AQ_TD.now"
-if diff "$AQ_GOLDEN" "$AQ_TD.now" > "$AQ_TD.diff" 2>&1; then
+if ! aq_tc_scenario "$HNC_REPO_ROOT/bin/tc_manager.sh" > "$AQ_TD.now" 2> "$AQ_TD.err"; then
+    test_fail "tc_manager 未完成场景 $(tail -1 "$AQ_TD.err")"
+elif diff "$AQ_GOLDEN" "$AQ_TD.now" > "$AQ_TD.diff" 2>&1; then
     test_pass
 else
     test_fail "与已审核样本不一致:
 $(head -60 "$AQ_TD.diff")"
 fi
 mock_teardown
-rm -f "$AQ_TD.now" "$AQ_TD.diff"
+rm -f "$AQ_TD.now" "$AQ_TD.diff" "$AQ_TD.err"
 
 # ── apply_app_qos.sh ───────────────────────────────────────────────────
 aq_env() {

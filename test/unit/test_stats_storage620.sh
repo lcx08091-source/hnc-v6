@@ -868,11 +868,12 @@ for which in raw daily line dailyline; do
         dailyline) head -c 65536 /dev/zero | tr '\000' x >> "$daily"; echo >> "$daily" ;;
     esac
     before=$(stat -c '%d:%i:%s' "$raw" "$daily")
+    budget_step=rollup
     if stats620_rejected rollup "$mid" && [ "$before" = "$(stat -c '%d:%i:%s' "$raw" "$daily")" ] &&
-        stats620_rejected sample && [ "$before" = "$(stat -c '%d:%i:%s' "$raw" "$daily")" ] &&
+        budget_step=sample && stats620_rejected sample && [ "$before" = "$(stat -c '%d:%i:%s' "$raw" "$daily")" ] &&
         grep -qx "$mid" "$marker" && cp "$st/original-daily" "$daily" && cp "$st/original-raw" "$raw" &&
-        stats620_call sample && grep -qx "$today" "$marker" && grep -Fq '"rx":500,"tx":40,' "$daily"; then test_pass
-    else test_fail "超过处理预算仍被使用，或原件修复后无法继续"; fi
+        budget_step=retry && stats620_call sample && grep -qx "$today" "$marker" && grep -Fq '"rx":500,"tx":40,' "$daily"; then test_pass
+    else test_fail "超过处理预算仍被使用，或原件修复后无法继续，step=$budget_step rc=$? rejected_rc=$sr"; fi
 done
 
 test_start "本次追加预计超过 32 MiB 时不得部分写入或推进日期"

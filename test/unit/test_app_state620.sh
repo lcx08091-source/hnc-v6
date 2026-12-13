@@ -64,7 +64,7 @@ DENIED_IP
             mock_set_stdout ip "$v6row"
             if app620_run limits && grep -q '2408:8000::55' "$v6chain"; then test_pass
             else test_fail "邻居恢复后未补回 IPv6 映射"; fi
-        else test_fail "空表未移除 IPv6 映射或误伤 IPv4 子树"; fi
+        else test_fail "空表未移除 IPv6 映射或误伤 IPv4 子树，rc=$app620_rc"; fi
     else
         test_fail "读取失败后未完整保留状态，rc=$app620_rc"
     fi
