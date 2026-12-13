@@ -97,6 +97,10 @@ func finalizeDataplaneRestore(s *server, hncDir, iface string, restoreIfindex in
 	}
 	res.ExpressActive = expActive
 	if eErr != nil {
+		if errors.Is(eErr, errExpressDownOnly) {
+			res.ExpressDownOnly = true
+			res.ExpressApplied = true
+		}
 		res.ExpressErr = eErr.Error()
 		res.addErr("vector express replay: %v", eErr)
 	} else {

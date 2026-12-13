@@ -54,11 +54,16 @@ type restoreFinalizeResult struct {
 	ExpressActive   bool
 	ExpressApplied  bool
 	ExpressVerified bool
+	ExpressDownOnly bool
 	// ExpressVerifyUnavailable: 同上, 已重放但当前读不回内核。
 	ExpressVerifyUnavailable bool
 	ExpressErr               string
 
 	Errors []string
+}
+
+func (r restoreFinalizeResult) onlyExpressDownstream() bool {
+	return r.ExpressDownOnly && r.RootVerified && !r.IfindexChanged && len(r.Errors) == 1
 }
 
 func (r *restoreFinalizeResult) addErr(format string, args ...interface{}) {
@@ -173,7 +178,7 @@ func finishRestoreNow(s *server, iface string, idx int, script bool) restoreFina
 	}
 	res := finalizeDataplaneRestore(s, s.hncDir, iface, idx)
 	recordRestoreFinalize(res)
-	if claimed && res.OK {
+	if claimed && (res.OK || res.onlyExpressDownstream()) {
 		discardRestoreWorking(s.hncDir)
 	}
 	return res
@@ -249,7 +254,7 @@ func (s *server) consumeRestoreDoneOnce() {
 		res = finalizeDataplaneRestore(s, s.hncDir, iface, ifidx)
 	}
 	recordRestoreFinalize(res)
-	if res.OK {
+	if res.OK || res.onlyExpressDownstream() {
 		discardRestoreWorking(s.hncDir)
 		log.Printf("restore finalize %s (iface=%s ifindex=%d changed=%v)", res.Status, res.Iface, res.Ifindex, res.IfindexChanged)
 		return

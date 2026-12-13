@@ -1496,9 +1496,7 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 
 	}()
 
-	// 铁律锁序: 严禁持 nativeDPLockMu 调用 Actor.Do / shaperArbiter, 在拿锁前无锁读取 Express 参数快照
-	expActive, expMark, expBgCeilKbps, expUpBgCeilKbps := resolveActiveVectorExpressParamsFull(s, s.hncDir)
-
+	// 持 TC 锁时不调用 actor。动态策略在所有设备的根恢复后统一核验和重放。
 	unlock, lockErr := acquireNativeDataplaneLock(s.hncDir, "v6_full_restore")
 	if lockErr != nil {
 		return rep, lockErr
@@ -1901,31 +1899,6 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 				}
 			}
 
-			// 若 Vector Express 活跃, 对全部并管下游口与 ifb0 重放 1:8010 特快通道
-			if expActive && !failed[""] {
-				expMask := resolveOrthogonalFilterMask(expMark, DefaultAppQoSMarkMask)
-				bgBps := kbpsToBytesPerSec(expBgCeilKbps)
-				upBgBps := kbpsToBytesPerSec(expUpBgCeilKbps)
-				if upBgBps == 0 {
-					upBgBps = DefaultHTBRootRateBps
-				}
-				for _, downIdx := range downIfindexes {
-					var eb [][]byte
-					eb = append(eb, buildVectorExpressLegacyCleanupBatch(s.hncDir, downIdx, false, expMark, expMask)...)
-					eb = append(eb, buildVectorExpressUpsertBatch(downIdx, false, DefaultHTBRootRateBps, bgBps, expMark, expMask, tick)...)
-					nSent, applyErr := sendNetlinkBatchBestEffort(fd, eb)
-					deviceFailure("", applyErr)
-					rep.NetlinkMessages += nSent
-				}
-				if ifbIdx > 0 {
-					var ub [][]byte
-					ub = append(ub, buildVectorExpressLegacyCleanupBatch(s.hncDir, ifbIdx, true, expMark, expMask)...)
-					ub = append(ub, buildVectorExpressUpsertBatch(ifbIdx, true, DefaultHTBRootRateBps, upBgBps, expMark, expMask, tick)...)
-					nSent, applyErr := sendNetlinkBatchBestEffort(fd, ub)
-					deviceFailure("", applyErr)
-					rep.NetlinkMessages += nSent
-				}
-			}
 		}
 
 		if len(assignments) == 0 && deviceErr == nil {
@@ -2002,7 +1975,10 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 		primaryIdx = downIfindexes[0]
 	}
 	fin := finishRestoreNow(s, primaryIface, primaryIdx, false)
-	if !fin.OK {
+	if fin.onlyExpressDownstream() {
+		// 单独的上行能力限制不改变已核实的限速结果，也不安排整树反复重建。
+		defer func() { retErr = errors.Join(retErr, errExpressDownOnly) }()
+	} else if !fin.OK {
 		deviceFailure("", errors.New("restore finalize: "+fin.Detail))
 	}
 	if deviceErr != nil || delayErr != nil {

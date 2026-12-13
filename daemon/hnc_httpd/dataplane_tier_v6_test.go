@@ -37,6 +37,7 @@ func withMockDPTierHooks(t *testing.T, custom func(h *dpTierHooks)) {
 	dpTierHooksMu.Lock()
 	orig := activeDPHooks
 	mock := defaultDPTierHooks()
+	mock.expressTargets = nil
 	// 单写者测试只构造内存中的网卡，真实归属与重定向由独立分支覆盖。
 	mock.ownedRoot = func(_, _ string, idx int) bool { return idx > 0 }
 	mock.ifbPathReady = func(d, u int) bool { return d > 0 && u > 0 }

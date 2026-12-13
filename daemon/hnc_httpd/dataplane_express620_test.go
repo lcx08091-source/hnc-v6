@@ -162,3 +162,35 @@ func TestExpress620MigrateFWOnlyWhenMatched(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestExpress620MultipleTargetsAndStableDegradation(t *testing.T) {
+	h := dpTierHooks{
+		expressTargets: func(dir, primary string) ([]V6ManagedDownstream, error) {
+			return []V6ManagedDownstream{
+				{Name: primary, Ifindex: 7, ShapeEnabled: true}, {Name: "wlan3", Ifindex: 8, ShapeEnabled: true},
+				{Name: "wlan4", Ifindex: 9, ShapeEnabled: false}, {Name: "rndis0", Ifindex: 10, ShapeEnabled: true},
+			}, nil
+		},
+		ownedRoot: func(dir, iface string, idx int) bool { return idx == 7 || idx == 8 },
+	}
+	ds, err := expressDownstreams(h, t.TempDir(), "wlan2", 7)
+	if err != nil || len(ds) != 2 || ds[1].Name != "wlan3" {
+		t.Fatal(ds, err)
+	}
+	if _, err := expressDownstreams(h, t.TempDir(), "wlan2", 8); err == nil {
+		t.Fatal("accepted replaced hotspot")
+	}
+	r := restoreFinalizeResult{RootVerified: true, ExpressDownOnly: true, Errors: []string{"upstream"}}
+	if !r.onlyExpressDownstream() {
+		t.Fatal("unexpected repeated repair")
+	}
+	r.IfindexChanged = true
+	if r.onlyExpressDownstream() {
+		t.Fatal("interface changed, recovery required")
+	}
+	r.IfindexChanged = false
+	r.addErr("secondary error")
+	if r.onlyExpressDownstream() {
+		t.Fatal("unrelated errors cannot be suppressed")
+	}
+}
