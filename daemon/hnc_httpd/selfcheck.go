@@ -1818,9 +1818,13 @@ func scSectionOffload(c *scCtx) []scItem {
 		script := c.hnc("bin", "check_offload.sh")
 		if c.env.Exists(script) {
 			cctx, cancel := context.WithTimeout(c.ctx, 9*time.Second)
-			out, _ := c.env.Run(cctx, "sh", script)
+			out, err := c.env.Run(cctx, "sh", script)
 			cancel()
-			state = strings.TrimSpace(lastLine(out))
+			if err != nil {
+				state = "UNKNOWN"
+			} else {
+				state = strings.TrimSpace(lastLine(out))
+			}
 		}
 		git.Status, git.Value = scInfo, "守护未运行"
 		if state != "" {
@@ -1836,14 +1840,22 @@ func scSectionOffload(c *scCtx) []scItem {
 			git.Detail += fmt.Sprintf("; %s前采样", scDur(c.env.Now().Unix()-lc))
 		}
 		switch {
+		case state == "SKIPPED" || mode == "off" || state == "NOHOTSPOT":
+			git.Status = scInfo
+		case state == "UNKNOWN" || g["reason_code"] == "restore_failed" || g["reason_code"] == "tether_setting_failed":
+			git.Status = scWarn
+			git.Fix = "检查热点接口、权限和守护日志，重新检测实际状态"
+		case g["sample_available"] == false && scHasActiveControlPolicy(c):
+			git.Status = scWarn
+			git.Fix = "当前流量计数不可用，请结合设备传输和限速命中情况验证"
 		case state == "ACTIVE" && !fb && mode == "auto" && !scHasActiveControlPolicy(c) && !scGuardFallbackFailed(g):
 			git.Status = scOK
 		case state == "ACTIVE" && !fb:
 			git.Status = scWarn
-			git.Fix = "offload 正在旁路限速, 把设置里的 offload 兜底改为 auto 或 on"
+			git.Fix = "检测到 tether BPF 流量，请核对限速命中与兜底设置"
 		case state == "ACTIVE" && fb:
 			git.Status = scOK
-		case state == "SKIPPED" || mode == "off":
+		case g["sample_available"] == false:
 			git.Status = scInfo
 		default:
 			git.Status = scOK
@@ -1862,8 +1874,8 @@ func scSectionOffload(c *scCtx) []scItem {
 		tb.Status, tb.Value = scInfo, fmt.Sprintf("存在(%d 个 map/prog)", n)
 		tb.Detail = "系统具备 BPF 热点转发加速; 是否旁路限速以上面 offload 兜底的实测状态为准"
 	} else {
-		tb.Status, tb.Value = scOK, "不存在"
-		tb.Detail = "非 GKI 或未启用 tether offload, 不会旁路 tc"
+		tb.Status, tb.Value = scInfo, "未确认"
+		tb.Detail = "无法枚举 tether BPF 节点，可能缺少访问权限或系统未启用"
 	}
 	items = append(items, tb)
 
@@ -1926,7 +1938,7 @@ func scSectionOffload(c *scCtx) []scItem {
 		}
 		act := guardHwnat
 		if hw != nil {
-			if a := asString(hw["action"]); a != "" {
+			if a := asString(hw["action"]); a != "" && act == "" {
 				act = a
 			}
 			it.Detail = strings.TrimPrefix(it.Detail+"; hnc_mtk_hwnat: "+act, "; ")
@@ -1940,8 +1952,8 @@ func scSectionOffload(c *scCtx) []scItem {
 			it.Value = "检测到, 已由 HNC 关闭"
 		case "detected_no_knob":
 			it.Status = scWarn
-			it.Value = "检测到(无运行期开关, 需重开热点生效)"
-			it.Fix = "HNC 已写入 Settings.Global.tether_offload_disabled=1, 但系统仅在热点启动时读取该项; 请手动关闭并重新开启一次手机热点使其生效"
+			it.Value = "检测到节点，未找到可用开关"
+			it.Fix = mtkNoKnobHint(g["tether_offload_disabled"] == true)
 		case "failed":
 			it.Status = scWarn
 		}

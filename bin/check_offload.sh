@@ -20,9 +20,9 @@ else
 fi
 
 # HNC v3.4.3+ — 智能 BPF tether offload 检测 (v6.1.0-rc.4 异构节点容错增强)
-# 默认输出 (stdout): NOMAP | IDLE | CAPABLE | ACTIVE
+# 默认输出 (stdout): NOMAP | UNKNOWN | CAPABLE | ACTIVE
 # --json / status 输出 JSON, 并原子落盘 $HNC_DIR/run/check_offload.json (含 reason_code)
-# 状态优先级: NOMAP > ACTIVE > CAPABLE > IDLE
+# CAPABLE 说明有卸载能力，是否得到可比较的流量样本由 available 单独表示。
 
 MODE_ARG="${1:-}"
 BPF_DIR="${HNC_BPF_TETHER_DIR:-/sys/fs/bpf/tethering}"
@@ -44,17 +44,20 @@ emit_result() {
     _st="$1"
     _rc_code="$2"
     _det=$(printf '%s' "$3" | tr -d '"\\\r\n')
-    _avail=true
-    case "$_rc_code" in
-        node_missing|permission_denied|unsupported_soc) _avail=false ;;
-    esac
+    _avail=false
+    case "$_rc_code" in ok|tether_bpf_active) _avail=true ;; esac
     _ts=$(date +%s 2>/dev/null || echo 0)
     _j=$(printf '{"state":"%s","available":%s,"reason_code":"%s","detail":"%s","ts":%s}' \
         "$_st" "$_avail" "$_rc_code" "$_det" "$_ts")
+    _saved=1
     if [ -d "$HNC_DIR/run" ] || mkdir -p "$HNC_DIR/run" 2>/dev/null; then
         _tmp="${OUT_JSON}.tmp.$$"
         if printf '%s\n' "$_j" > "$_tmp" 2>/dev/null && [ -s "$_tmp" ]; then
-            mv -f "$_tmp" "$OUT_JSON" 2>/dev/null || rm -f "$_tmp" 2>/dev/null || true
+            if [ ! -d "$OUT_JSON" ] && chmod 600 "$_tmp" && mv -f "$_tmp" "$OUT_JSON"; then
+                _saved=0
+            else
+                rm -f "$_tmp"
+            fi
         else
             rm -f "$_tmp" 2>/dev/null || true
         fi
@@ -64,7 +67,7 @@ emit_result() {
     else
         echo "$_st"
     fi
-    exit 0
+    exit "$_saved"
 }
 
 # tc filter 链里有没有 AOSP tether offload 程序(优先走 /system/bin/tc)
@@ -86,87 +89,94 @@ tc_has_tether_prog() {
     return 1
 }
 
-# map 里有没有以 ifindex 开头的数据行
-map_has_entry() {
-    [ -f "$1" ] && [ -r "$1" ] || return 1
-    grep -q '^[0-9]' "$1" 2>/dev/null
-}
-
+# 缺少可读统计并不代表配额控制或 tether 程序不存在。
 offload_capable() {
-    tc_has_tether_prog && return 0
-    map_has_entry "$LIMIT_MAP" && return 0
-    map_has_entry "$P" && return 0
-    return 1
+    [ -f "$LIMIT_MAP" ] && return 0
+    for prog in "$BPF_DIR"/prog_offload_schedcls_tether_*; do
+        [ -f "$prog" ] && return 0
+    done
+    tc_has_tether_prog
 }
 
-# 节点缺失(ENOENT)与无权限(EACCES/EPERM/SELinux)分级判定
-_bpf_parent="${BPF_DIR%/*}"
-if [ -n "$_bpf_parent" ] && [ -e "$_bpf_parent" ] && [ ! -x "$_bpf_parent" ]; then
-    if tc_has_tether_prog; then
-        emit_result CAPABLE permission_denied "bpf parent directory not searchable"
+unavailable() {
+    local state=UNKNOWN
+    if [ -n "$FIRST" ] || offload_capable; then
+        state=CAPABLE
+    elif [ "$1" = node_missing ]; then
+        state=NOMAP
     fi
-    emit_result NOMAP permission_denied "bpf parent directory not searchable"
-fi
-if [ ! -e "$BPF_DIR" ]; then
-    emit_result NOMAP node_missing "tether bpf directory missing"
-fi
-if [ ! -r "$BPF_DIR" ] || [ ! -x "$BPF_DIR" ]; then
-    if tc_has_tether_prog; then
-        emit_result CAPABLE permission_denied "tether bpf directory permission denied"
-    fi
-    emit_result NOMAP permission_denied "tether bpf directory permission denied"
-fi
-if [ ! -e "$P" ]; then
-    emit_result NOMAP node_missing "tether stats map node missing"
-fi
-if [ ! -f "$P" ]; then
-    emit_result NOMAP node_missing "tether stats map is not a regular node"
-fi
-if [ ! -r "$P" ]; then
-    if tc_has_tether_prog; then
-        emit_result CAPABLE permission_denied "tether stats map unreadable"
-    fi
-    emit_result NOMAP permission_denied "tether stats map unreadable"
-fi
-
-# 读出所有 entry 的 rxBytes + txBytes 总和。
-# 显式校验 cat 退出码以捕获 SELinux open/read EACCES, 并用 printf "%.0f\n" 杜绝科学计数法。
-_RAW1=$(cat "$P" 2>/dev/null)
-_CAT_RC=$?
-if [ "$_CAT_RC" -ne 0 ]; then
-    if tc_has_tether_prog; then
-        emit_result CAPABLE permission_denied "tether stats map read denied by kernel or SELinux"
-    fi
-    emit_result NOMAP permission_denied "tether stats map read denied by kernel or SELinux"
-fi
-
-sum_map_bytes() {
-    printf '%s\n' "$1" \
-      | grep '^[0-9]' \
-      | tr ':{},' '    ' \
-      | awk '{s+=$3+$6} END{printf "%.0f\n", s+0}'
+    emit_result "$state" "$1" "$2"
 }
 
-# 在 awk 64 位浮点内完成差值比较, 彻底避开 mksh 2147483647 32 位有符号整数溢出
-is_active_delta() {
-    awk -v s1="${1:-0}" -v s2="${2:-0}" -v th="$THRESHOLD" 'BEGIN {
-        d = (s2 + 0) - (s1 + 0)
-        exit !(d >= (th + 0))
-    }'
+# 每次读取都单独校验。bpffs 调试文本未开放、格式不明、空表分别报告。
+# 已知格式：ifindex: {rxPackets, rxBytes, rxErrors, txPackets, txBytes, txErrors}
+read_sample() {
+    local raw rc
+    [ -e "$P" ] && [ -f "$P" ] || return 11
+    [ -r "$P" ] || return 12
+    raw=$(cat "$P" 2>/dev/null); rc=$?
+    if [ "$rc" != 0 ]; then
+        [ -e "$P" ] || return 11
+        return 12
+    fi
+    printf '%s\n' "$raw" | tr ':{},' '    ' | awk '
+        /^[[:space:]]*#/ || !NF { next }
+        NF!=7 || $1!~/^[1-9][0-9]*$/ || $1+0>2147483647 || seen[$1]++ {bad=1; next}
+        {
+            for(i=2;i<=7;i++) {
+                if ($i!~/^[0-9]+$/ || length($i)>20 ||
+                    (length($i)==20 && ("x" $i)>"x18446744073709551615")) bad=1
+            }
+            printf "%s %s %s\n",$1,$3,$6
+            n++
+        }
+        END {if(bad)exit 13; if(!n)exit 14}'
 }
 
-S1=$(sum_map_bytes "$_RAW1")
-sleep "${HNC_OFFLOAD_SLEEP:-5}"
-_RAW2=$(cat "$P" 2>/dev/null) || _RAW2=""
-S2=$(sum_map_bytes "$_RAW2")
+sample_failed() {
+    case "$1" in
+        11) unavailable node_missing "tether stats map unavailable" ;;
+        12) unavailable permission_denied "tether stats map read denied" ;;
+        13) unavailable parse_error "unknown tether stats format" ;;
+        14) unavailable empty_map "no tether counters yet" ;;
+        *) unavailable read_failed "unable to read tether stats" ;;
+    esac
+}
 
-[ -z "$S1" ] && S1=0
-[ -z "$S2" ] && S2=0
-
-if is_active_delta "$S1" "$S2"; then
-    emit_result ACTIVE qcom_tether_bpf_active "bpf tether offload actively forwarding"
-elif offload_capable; then
-    emit_result CAPABLE ok "bpf tether offload capable"
-else
-    emit_result IDLE ok "bpf tether offload idle"
+FIRST=""
+if { [ -d "${BPF_DIR%/*}" ] && [ ! -x "${BPF_DIR%/*}" ]; } ||
+   { [ -d "$BPF_DIR" ] && { [ ! -r "$BPF_DIR" ] || [ ! -x "$BPF_DIR" ]; }; }; then
+    unavailable permission_denied "tether bpf directory not searchable"
 fi
+FIRST=$(read_sample) || { rc=$?; FIRST=""; sample_failed "$rc"; }
+sleep "${HNC_OFFLOAD_SLEEP:-5}" || unavailable probe_failed "sampling interrupted"
+SECOND=$(read_sample) || sample_failed "$?"
+
+# 保留每个接口、每个方向的单调性。先按十进制高低位求差，避免 64 位累计值在
+# mksh 或 awk 浮点数中溢出或舍入后被判成流量增长。
+delta=$(printf '%s\n-\n%s\n' "$FIRST" "$SECOND" | awk -v threshold="$THRESHOLD" '
+    function diff(a,b, ah,al,bh,bl) {
+        if(length(a)>6){ah=substr(a,1,length(a)-6);al=substr(a,length(a)-5)}else{ah=0;al=a}
+        if(length(b)>6){bh=substr(b,1,length(b)-6);bl=substr(b,length(b)-5)}else{bh=0;bl=b}
+        return (ah-bh)*1000000 + (al-bl)
+    }
+    $1=="-" {second=1;next}
+    !second {rx[$1]=$2;tx[$1]=$3;n++;next}
+    {
+        if(!($1 in rx))changed=1
+        else {
+            n--
+            a=diff($2,rx[$1]);b=diff($3,tx[$1])
+            if(a<0 || b<0)reset=1
+            total+=a+b
+        }
+    }
+    END {if(changed||n)print "keys_changed";else if(reset)print "counter_reset";
+         else if(total>=threshold)print "active";else print "ok"}') ||
+    unavailable read_failed "tether stats comparison failed"
+case "$delta" in
+    active) emit_result ACTIVE tether_bpf_active "tether BPF traffic increased above threshold" ;;
+    ok) emit_result CAPABLE ok "tether counters readable, below activity threshold" ;;
+    keys_changed|counter_reset) unavailable "$delta" "tether counter baseline changed" ;;
+    *) unavailable read_failed "invalid tether stats comparison" ;;
+esac

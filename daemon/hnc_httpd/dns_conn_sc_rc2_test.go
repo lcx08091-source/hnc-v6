@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http/httptest"
 	"os"
@@ -479,7 +480,9 @@ func TestV513RC2TailFileAndCGNATOffload(t *testing.T) {
 		}
 	}
 
-	// 6. /api/offload_status 联动天玑 detected_no_knob 硬件直通提示
+	// 仅节点存在不证明真实流量；提示中提及共享开关需要本轮明确读回。
+	_ = os.WriteFile(filepath.Join(dir, "run", "hnc_state"), []byte("ACTIVE:ap0"), 0600)
+	_ = os.WriteFile(filepath.Join(dir, "run", "offload_guard.json"), []byte(fmt.Sprintf(`{"hwnat":"detected_no_knob","offload_state":"NOMAP","iface":"ap0","last_check":%d,"tether_offload_disabled":true}`, time.Now().Unix())), 0600)
 	_ = os.WriteFile(filepath.Join(dir, "run", "mtk_hwnat.json"),
 		[]byte(`{"experimental":true,"detected":true,"action":"detected_no_knob","detail":"no knob"}`), 0o644)
 	s := newServer(dir)
@@ -489,7 +492,7 @@ func TestV513RC2TailFileAndCGNATOffload(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &off); err != nil {
 		t.Fatal(err)
 	}
-	if off["active"] != true || off["hwnat"] != "detected_no_knob" || !strings.Contains(asString(off["hint"]), "tether_offload_disabled=1") {
+	if off["active"] != false || off["detail"] != "NOMAP" || off["hwnat"] != "detected_no_knob" || !strings.Contains(asString(off["hint"]), "tether_offload_disabled=1") {
 		t.Fatalf("expected MediaTek detected_no_knob offload hint, got %v", off)
 	}
 }
@@ -524,7 +527,7 @@ func TestSelfcheckRC2NativeAndCompat(t *testing.T) {
 		t.Fatalf("expected 2 high-16-bit fwmark conflicts, got %+v", d2.MarkConflicts)
 	}
 
-	// 2. 天玑 detected_no_knob 自检 scWarn + 重开热点使 tether_offload_disabled=1 生效指引 + app_usage data/ 优先读取 + 短 loadavg 不越界
+	// 2. 天玑 detected_no_knob 自检 scWarn + 无已验证的设置时不误称写入成功 + app_usage data/ 优先读取 + 短 loadavg 不越界
 	f := fixtureMediaTek("/data/local/hnc")
 	f.files[f.h("run", "mtk_hwnat.json")] = `{"experimental":true,"detected":true,"paths":["/dev/mddp"],"action":"detected_no_knob","detail":"MDDP active"}`
 	f.files["/proc/loadavg"] = "1.25\n" // 仅 1 个字段, 验证不触发 [:3] 越界 panic
@@ -535,8 +538,11 @@ func TestSelfcheckRC2NativeAndCompat(t *testing.T) {
 
 	r := runSelfcheck(f.scEnv(), scOptions{})
 	mt := expectStatus(t, r, "offload", "mtk_hwnat", scWarn)
-	mustContain(t, "mtk value", mt.Value, "需重开热点生效")
-	mustContain(t, "mtk fix", mt.Fix, "tether_offload_disabled=1")
+	mustContain(t, "mtk value", mt.Value, "未找到可用开关")
+	mustContain(t, "mtk fix", mt.Fix, "设置尚未核实")
+	if strings.Contains(mt.Fix, "=1") {
+		t.Fatalf("unconfirmed setting: %q", mt.Fix)
+	}
 	tp := expectStatus(t, r, "firewall", "tproxy_coexist", scOK)
 	mustContain(t, "tproxy coexist", tp.Value, "DNS 已自动礼让")
 	mustContain(t, "loadavg 1-field", findItem(t, r, "process", "loadavg").Value, "1.25")
