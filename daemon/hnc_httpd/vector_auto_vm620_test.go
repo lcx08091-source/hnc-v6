@@ -170,21 +170,32 @@ func TestExpressAutoKernel620(t *testing.T) {
 	waitState := func(want string, limit time.Duration) time.Duration {
 		t.Helper()
 		until := time.Now().Add(limit)
+		// Step 在解锁后才读接口并投递任务。此时队列可能仍为空，
+		// 因此只查队列空闲会早于本次回执。仍以首次转移时刻核对冷却。
+		var elapsed time.Duration
+		var seq uint64
 		for {
 			e.mu.Lock()
-			state := e.state
+			state, current, status := e.state, e.dpApplySeq, e.dpStatus
 			e.mu.Unlock()
-			if state == want {
-				break
+			if elapsed != 0 && (state != want || current != seq) {
+				t.Fatalf("核验期间状态改变 %s/%d -> %s/%d", want, seq, state, current)
 			}
 			if time.Now().After(until) || ctx.Err() != nil {
 				sn := conntrackSnapshot()
 				t.Fatalf("未到 %s，状态=%v readable=%t acct=%t partial=%t err=%q rows=%d", want, call(""), sn.readable, sn.acct, sn.partial, sn.err, len(sn.entries))
 			}
+			if state == want {
+				if elapsed == 0 {
+					elapsed, seq = time.Since(start), current
+					t.Logf("VOICE_DECISION %s seq=%d after=%v status=%s", state, seq, elapsed, status)
+				}
+				if status != "pending_sync" {
+					break
+				}
+			}
 			time.Sleep(250 * time.Millisecond)
 		}
-		elapsed := time.Since(start)
-		e.WaitDataplaneIdle()
 		got := call("")
 		classes, err := nlDumpHTBClassStats(idx)
 		if err != nil {
