@@ -90,6 +90,12 @@ func TestLimitIsolatedKernel(t *testing.T) {
 		}
 		runTCBatchGuest(t, dir, idx, show)
 		runLANFastlaneGuest(t, dir, idx, show)
+		func() {
+			prev := nativeIptCmdRunner
+			nativeIptCmdRunner = ipt
+			defer func() { nativeIptCmdRunner = prev }()
+			runTun0Guest(t, dir, idx)
+		}()
 	}
 	for _, pair := range [][2]string{{"10", "2"}, {"10", "0"}, {"0", "2"}, {"20", "5"}, {"0", "0"}} {
 		var result limitNativeResult
@@ -421,4 +427,93 @@ func runLANFastlaneGuest(t *testing.T, dir string, idx int, show func(string) st
 		t.Fatal(e)
 	}
 	t.Log("LAN private pairs 4 -> 4 (0 writes) -> 1 -> 0, same pref preserved; injected FW denial rolled back new class")
+}
+
+// 这里使用真实 ip、iptables、iptables-restore。设备拓扑由专用来宾中的
+// wlan2 和 tun0 提供，网关与 VPN 名和用户手机无关。
+func runTun0Guest(t *testing.T, dir string, idx int) {
+	t.Helper()
+	execLine := func(line string) string {
+		t.Helper()
+		f := strings.Fields(line)
+		raw, e := exec.Command(f[0], f[1:]...).CombinedOutput()
+		if e != nil {
+			t.Fatalf("%s: %v %s", line, e, raw)
+		}
+		return string(raw)
+	}
+	release, err := acquireNativeDataplaneLock(dir, "guest_tun0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	execLine("ip link add tun0 type dummy")
+	execLine("ip link set tun0 up")
+	execLine("ip -4 rule add pref 8960 to 192.168.43.0/24 lookup main")
+	execLine("iptables -t mangle -N HNC_TUN_GUARD_BACKUP")
+	ap := V6IfaceProbeInput{Name: "wlan2", Ifindex: idx, OperUp: true, Carrier: true, MTU: 1500, IPv4CIDRs: []string{"192.168.43.1/24"}}
+	tun := V6IfaceProbeInput{Name: "tun0", OperUp: true, Carrier: true, MTU: 1400}
+	snapshot := func() (V6MultiIfaceSnapshot, []string) {
+		return analyzeMultiInterfacesWithLiveRulesDetail([]V6IfaceProbeInput{ap, tun}, "wlan2")
+	}
+	// 旧版 TCPMSS 与网关规则共用一条链，第二个跳转被内核拒绝。
+	old, _ := snapshot()
+	for i, line := range old.Tun0Guard.MangleGuardRules {
+		old.Tun0Guard.MangleGuardRules[i] = strings.Replace(line, v6Tun0LocalChainName, v6Tun0GuardChainName, 1)
+	}
+	if e := execTun0IptRestoreOS(BuildTun0GuardRestoreSnippet(old.Tun0Guard)); e != nil {
+		t.Fatal(e)
+	}
+	execLine("iptables -t mangle -I FORWARD 1 -j HNC_TUN_GUARD")
+	if out, e := execTun0IptCmdOS("-t", "mangle", "-I", "PREROUTING", "1", "-j", "HNC_TUN_GUARD"); e != nil {
+		t.Logf("legacy TCPMSS PREROUTING rejected: %s", out)
+	}
+	apply := func() {
+		t.Helper()
+		snap, live := snapshot()
+		if e := syncTun0GuardDataplane(dir, &snap, live, false); e != nil || snap.Tun0Guard.LoopRiskDetected {
+			t.Fatalf("guard %v: %s\n%s\n%v", e, execLine("ip -4 rule show"), execLine("iptables -t mangle -S"), snap.Tun0Guard)
+		}
+	}
+	apply()
+	before := execLine("iptables -t mangle -S")
+	t.Logf("migrated VPN rules:\n%s", before)
+	if !strings.Contains(before, "-A FORWARD -j HNC_TUN_GUARD\n") || !strings.Contains(before, "-A PREROUTING -j HNC_TUN_LOCAL\n") || strings.Contains(before, "-A PREROUTING -j HNC_TUN_GUARD\n") {
+		t.Fatal("wrong hooks")
+	}
+	apply()
+	if execLine("iptables -t mangle -S") != before {
+		t.Fatal("non-idempotent hooks")
+	}
+	execLine("iptables -t mangle -D PREROUTING -j HNC_TUN_LOCAL")
+	apply()
+	if execLine("iptables -t mangle -S") != before {
+		t.Fatal("hook not recovered")
+	}
+	if err := cleanupTun0Locked(dir); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(execLine("ip -4 rule show"), "192.168.43.0/24") ||
+		!strings.Contains(execLine("iptables -t mangle -S"), "-N HNC_TUN_GUARD_BACKUP\n") {
+		t.Fatal("unowned rule or similarly named chain removed")
+	}
+	execLine("ip -4 rule del pref 8960 to 192.168.43.0/24 lookup main")
+	execLine("ip -4 rule add pref 8960 to 10.123.0.0/16 lookup main")
+	apply()
+	rules := execLine("ip -4 rule show")
+	t.Logf("owned and external ip rules:\n%s", rules)
+	if !strings.Contains(rules, "8961:") || !strings.Contains(rules, "192.168.43.0/24") {
+		t.Fatal("reserved slot not avoided")
+	}
+	if e := cleanupTun0Locked(dir); e != nil {
+		t.Fatal(e)
+	}
+	rules = execLine("ip -4 rule show")
+	if strings.Contains(rules, "192.168.43.0/24") || !strings.Contains(rules, "10.123.0.0/16") {
+		t.Fatalf("incorrect cleanup: %s", rules)
+	}
+	execLine("ip -4 rule del pref 8960 to 10.123.0.0/16 lookup main")
+	execLine("iptables -t mangle -X HNC_TUN_GUARD_BACKUP")
+	execLine("ip link del tun0")
+	t.Log("partial 6.1.x migration, hook recovery, duplicate suppression and selective policy routing cleanup passed")
 }
