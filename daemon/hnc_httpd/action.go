@@ -1020,7 +1020,8 @@ func applyBlacklistAction(dir, mac string, blocked bool) actionResp {
 	if useNativeDataplane(dir) {
 		res = tryNativeBlacklistSetEx(dir, mac, blocked)
 		if res.OK {
-			return blacklistResp(dir, mac, blocked, detail, res.Commit, true)
+			r := blacklistResp(dir, mac, blocked, detail, res.Commit, true)
+			return confirmBlacklistAction(dir, mac, blocked, r)
 		}
 		// 已有补偿任务时不再并行用脚本覆盖同一份规则。
 		if res.Partial {
@@ -1038,18 +1039,40 @@ func applyBlacklistAction(dir, mac string, blocked bool) actionResp {
 		return r
 	}
 	r := blacklistResp(dir, mac, blocked, detail, fwCommitResult{}, false)
-	if res.RolledBack {
-		// 已知原生提交失败时，脚本退出码无法证明回退成功。
-		stored, err := storedBlacklistIntent(dir, mac)
-		if r.Status != actionStatusVerified || err != nil || stored != blocked {
-			r.OK = false
-			r.Status, r.Error, r.Detail = actionStatusPartial, "partial", "firewall fallback not confirmed in rules and kernel"
-			for k, v := range res.Commit.steps() {
-				r = r.withStep("native_"+k, v)
-			}
+	need6, _ := fwV6Needed(dir)
+	want := "BLOCKLIST=applied action=" + op + " v6="
+	ack := lastLine(out)
+	if ack != want+"1" && (need6 || ack != want+"0") {
+		r.OK = false
+		r.Status, r.Error, r.Detail = actionStatusPartial, "partial", "设备过滤脚本未确认本次操作及所需协议栈"
+		r = r.withStep("script", actionStepUnknown)
+	} else {
+		r = r.withStep("script", actionStepVerified)
+	}
+	// 首次建链与原生回退都必须有回执、配置和内核三层证据。
+	if r.Status == actionStatusApplied {
+		r.OK = false
+		r.Status, r.Error, r.Detail = actionStatusPartial, "partial", "设备过滤脚本已返回，内核读回未确认"
+	}
+	if res.RolledBack && !r.OK {
+		for k, v := range res.Commit.steps() {
+			r = r.withStep("native_"+k, v)
 		}
 	}
-	return r
+	return confirmBlacklistAction(dir, mac, blocked, r)
+}
+
+func confirmBlacklistAction(dir, mac string, blocked bool, r actionResp) actionResp {
+	stored, err := storedBlacklistIntent(dir, mac)
+	if err == nil && stored == blocked {
+		return r.withStep("rules", actionStepVerified)
+	}
+	r.OK = false
+	r.Status, r.Error, r.Detail = actionStatusPartial, "partial", "黑名单持久化未确认，请刷新设备状态"
+	if err != nil {
+		return r.withStep("rules", actionStepUnknown)
+	}
+	return r.withStep("rules", actionStepFailed)
 }
 
 // blacklistStackState 单个协议栈的读回结论: 拉黑要「链已挂接 + 全量阻断」, 解封要「不再被全量阻断」。

@@ -677,7 +677,23 @@ func TestWave4ControlplaneRC6_ZeroRateClearAndGatewayBlacklistGuard(t *testing.T
 	if resp := actionBLAdd(dir, map[string]string{"mac": "aa:bb:cc:dd:ee:02"}); resp.OK || resp.Error != "protected mac" || !strings.Contains(resp.Detail, "default gateway") {
 		t.Fatalf("expected persisted gateway IP MAC blocked, got %+v", resp)
 	}
-	// 普通下游热点设备正常放行拉黑
+	// 普通下游热点设备正常放行拉黑。脚本必须实际保存名单并返回对应回执。
+	const client = "aa:bb:cc:dd:ee:99"
+	rulesJSON["blacklist"] = []string{client}
+	applied, err := json.Marshal(rulesJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFileT(t, filepath.Join(dir, "run", "applied.json"), string(applied))
+	writeFileT(t, stubScript, `#!/bin/sh
+[ "$1" = bl_add ] && [ "$2" = aa:bb:cc:dd:ee:99 ] || exit 1
+cp "$HNC_DIR/run/applied.json" "$HNC_DIR/data/rules.json" || exit 2
+echo 'BLOCKLIST=applied action=bl_add v6=1'
+`)
+	resolve, run := nlResolveRestoreBinFn, nativeIptCmdRunner
+	t.Cleanup(func() { nlResolveRestoreBinFn, nativeIptCmdRunner = resolve, run })
+	nlResolveRestoreBinFn = func(name string) string { return name }
+	nativeIptCmdRunner = hnc01ReadbackRunner(client, true)
 	if resp := actionBLAdd(dir, map[string]string{"mac": "aa:bb:cc:dd:ee:99"}); !resp.OK {
 		t.Fatalf("expected normal client MAC allowed for blacklist, got %+v", resp)
 	}
