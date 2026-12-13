@@ -483,13 +483,25 @@ func TestEngineSetIdleCheckThrottleAndPacketLazySync(t *testing.T) {
 
 	// 2. First incoming packet on async queue (processJob) must lazily sync control
 	// via lastLazySyncUnix CAS before scanning, tagging the very first alert Blocked=true.
+	// ScannedCount 在扫描开始时递增，不能作为 ring.Record 发布完成的屏障。
+	first := make(chan LeakEvent, 1)
+	eng.SetAlertHook(func(ev LeakEvent) {
+		select {
+		case first <- ev:
+		default:
+		}
+	})
 	req := []byte("GET /hit?phone=13800138000 HTTP/1.1\r\nHost: api.standby-lazy.example\r\n\r\n")
 	if !eng.SubmitPacket("3c:22:fb:11:22:33", "192.168.43.20", "203.0.113.55", 80, "GET", "/hit", "api.standby-lazy.example", "TestUA", req, time.Now()) {
 		t.Fatal("SubmitPacket failed unexpectedly")
 	}
-	deadline := time.Now().Add(time.Second)
-	for eng.ScannedCount() < 1 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case event := <-first:
+		if eng.ScannedCount() != 1 || !event.Blocked || !event.IsBlocked {
+			t.Fatalf("first alert did not carry the block result: scanned=%d %+v", eng.ScannedCount(), event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first packet alert was not published in time")
 	}
 	if !eng.IsDomainBlocked("api.standby-lazy.example") {
 		t.Fatal("expected first packet in processJob to lazily SyncControl")
@@ -579,11 +591,11 @@ func TestCredentialAndIDCardZeroFalsePositiveDetection(t *testing.T) {
 		t.Fatalf("expected 5 CREDENTIAL hits (api_key, Authorization Bearer, sid, password, JWT), got n=%d evs=%+v", n1, evs1)
 	}
 	wantCreds := map[string]bool{
-		"ak_live_9988776655":                false,
-		"Bearer bearer_secret_token_2026":   false,
-		"sess_abcdef123456":                 false,
-		"PlainPassword!99":                  false,
-		jwt:                                 false,
+		"ak_live_9988776655":              false,
+		"Bearer bearer_secret_token_2026": false,
+		"sess_abcdef123456":               false,
+		"PlainPassword!99":                false,
+		jwt:                               false,
 	}
 	for _, ev := range evs1 {
 		if ev.LeakType != TypeCredential || ev.LeakLabel != "账号凭据/Token" {

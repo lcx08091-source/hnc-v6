@@ -748,6 +748,8 @@ func (w *dnsLogWriter) write(f **os.File, bw **bufio.Writer, day *string, size *
 // ─── 控制器 ─────────────────────────────────────────────────────────────
 
 type dnsTakeover struct {
+	neighEpoch atomic.Uint64 // ARM32 同时满足实际布局和原始字段顺序门禁
+
 	s      *server
 	hncDir string
 
@@ -805,10 +807,9 @@ type dnsTakeover struct {
 	top   *dnsTopDomains
 	logw  *dnsLogWriter
 
-	arp, ndp   dnsNeighborCache
-	neighEpoch atomic.Uint64
-	v6RetryAt  time.Time // 仅 tickMu 内访问
-	v6Backoff  time.Duration
+	arp, ndp  dnsNeighborCache
+	v6RetryAt time.Time // 仅 tickMu 内访问
+	v6Backoff time.Duration
 
 	wakeCh       chan struct{}
 	tickerActive atomic.Bool
