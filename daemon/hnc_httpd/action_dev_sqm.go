@@ -58,7 +58,7 @@ func actionDeviceSQMSet(hncDir string, p map[string]string) actionResp {
 	r = d.applySQM(enabled)
 	if !r.OK {
 		if r.Status == actionStatusPartial {
-			return d.pending(r)
+			return d.compensateSQM(r)
 		}
 		if d.newMID && r.Error != "conflict" {
 			return d.releaseNew(r, r.Error != "tc_busy")
@@ -69,8 +69,10 @@ func actionDeviceSQMSet(hncDir string, p map[string]string) actionResp {
 	// 最后一个设备策略撤销时同时撤销 HTB 和 MARK。已设限速或黑名单时必须保留。
 	if !enabled && anyToRuleBool(d.before["sqm_enabled"]) && !anyToRuleBool(d.before["limit_enabled"]) &&
 		!rulesStore.IsBlacklisted(hncDir, d.mac) {
-		if rc, out := runBin(hncDir, "tc_manager.sh", "remove", d.iface, d.midString()); rc != 0 {
+		if rc, out := d.runTC("remove"); rc != 0 {
 			return d.compensateSQM(delayTCFailure("sqm clear failed", rc, out))
+		} else if !delayRateCleared(out, false) {
+			return d.compensateSQM(actionResp{Error: "sqm clear failed", Detail: "设备队列移除结果未经核实，保留设备标记。"})
 		}
 		d.unmarked = true
 		if err := d.iptables("unmark"); err != nil {
@@ -92,7 +94,7 @@ func (d *delayChange) applySQM(enabled bool) actionResp {
 	if enabled {
 		want = "on"
 	}
-	rc, out := runBin(d.dir, "tc_manager.sh", "set_sqm", d.iface, d.midString(), want, d.ip)
+	rc, out := d.runTC("set_sqm", want)
 	switch rc {
 	case 0:
 	case 11, 12:
@@ -103,20 +105,14 @@ func (d *delayChange) applySQM(enabled bool) actionResp {
 		return actionResp{Error: "unsupported", Status: actionStatusUnsupported, Detail: "当前内核缺少 HTB 或可用的低延迟队列。"}
 	default:
 		status := actionStatusFailed
-		if rc == 14 || rc == 124 || rc < 0 {
+		if rc == 14 || rc == 124 || rc == 125 || rc == 75 || rc < 0 {
 			status = actionStatusPartial
 		}
 		return actionResp{Error: "sqm apply failed", Status: status, Detail: "设备低延迟队列更新失败。" + strings.TrimSpace(out)}
 	}
-	mode := ""
-	for _, line := range strings.Split(out, "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "SQM_APPLY_MODE=") {
-			if mode != "" {
-				mode = "invalid"
-				break
-			}
-			mode = strings.TrimPrefix(strings.TrimSpace(line), "SQM_APPLY_MODE=")
-		}
+	mode, _ := singleQueueValue(out, "SQM_APPLY_MODE=")
+	if strings.Contains(out, "SQM_QDISC=") && !enabled {
+		mode = ""
 	}
 	if !enabled && mode == "off" {
 		return actionResp{OK: true, Status: actionStatusVerified, Detail: "sqm=false", Steps: map[string]string{"sqm": actionStepVerified}}
@@ -138,26 +134,37 @@ func (d *delayChange) compensateSQM(r actionResp) actionResp {
 	if d.newMID {
 		return d.releaseNew(r, true)
 	}
-	dm, _, err := rulesStore.GetDeviceMap(d.dir, d.mac)
+	dm, _, err := rulesStore.limitDeviceAndSlot(d.dir, d.mac)
 	if err != nil || !d.stillOwns(dm) || anyToRuleBool(dm["sqm_enabled"]) != anyToRuleBool(d.before["sqm_enabled"]) {
 		return d.pending(r)
 	}
+	d.refreshIP()
 	if d.unmarked && d.iptables("mark") != nil {
 		return d.pending(r)
 	}
 	old := d.applySQM(anyToRuleBool(d.before["sqm_enabled"]))
-	if !old.OK || old.Status == actionStatusPartial {
+	if !old.OK || old.Status != actionStatusVerified || !d.ownerCurrent() {
 		return d.pending(r)
 	}
 	return r.withStatus(actionStatusFailed).withStep("rollback", actionStepCompensated)
 }
 
-func sqmQdiscFromOutput(out string) string {
-	for _, ln := range strings.Split(out, "\n") {
-		ln = strings.TrimSpace(ln)
-		if strings.HasPrefix(ln, "SQM_QDISC=") {
-			return strings.TrimPrefix(ln, "SQM_QDISC=")
+func singleQueueValue(out, key string) (string, bool) {
+	var found bool
+	var value string
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, key) {
+			if found {
+				return "", false
+			}
+			value = strings.TrimPrefix(line, key)
+			found = true
 		}
 	}
-	return ""
+	return value, found
+}
+func sqmQdiscFromOutput(out string) string {
+	q, _ := singleQueueValue(out, "SQM_QDISC=")
+	return q
 }

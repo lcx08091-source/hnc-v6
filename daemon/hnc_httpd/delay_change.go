@@ -11,17 +11,18 @@ import (
 	"strings"
 )
 
-// HTTP 写操作已在 actionMu 内串行化。脚本还会拿 tc_action.lock；
+// HTTP 写操作已在 actionMu 内串行化。执行命令时另持 tc_action.lock。
 // 应用成功到持久化之间不长持文件锁，所以提交和补偿前均复核设备归属。
 type delayChange struct {
-	dir, iface, mac, ip string
-	mid                 int
-	newMID, unmarked    bool
-	before              map[string]interface{}
-	old                 delayTarget
-	oldMode             string
-	stateFile           os.FileInfo
-	ifindex             int
+	dir, iface, mac, ip   string
+	mid                   int
+	newMID, unmarked      bool
+	before                map[string]interface{}
+	old                   delayTarget
+	oldMode               string
+	stateFile             os.FileInfo
+	stateIface, plannedIP string
+	ifindex               int
 }
 
 func startDelayChange(dir, mac string) (*delayChange, actionResp) {
@@ -29,7 +30,7 @@ func startDelayChange(dir, mac string) (*delayChange, actionResp) {
 	if !macRE.MatchString(mac) || isProtectedMAC(dir, mac) {
 		return nil, actionResp{Error: "bad params", Detail: "invalid or protected mac"}
 	}
-	dm, _, err := rulesStore.GetDeviceMap(dir, mac)
+	dm, _, err := rulesStore.limitDeviceAndSlot(dir, mac)
 	if err != nil {
 		return nil, actionResp{Error: "rules read failed", Detail: err.Error()}
 	}
@@ -61,21 +62,33 @@ func (d *delayChange) detectIface() actionResp {
 	if !isValidHotspotIfaceName(d.iface) {
 		return actionResp{Error: "no hotspot iface", Detail: "热点接口不可用"}
 	}
+	return d.pinState(d.iface)
+}
+
+// 多个下游共用主热点的生命周期。操作每个端口时单独记录端口代次。
+func (d *delayChange) pinState(primary string) actionResp {
+	d.stateIface = primary
 	state := filepath.Join(d.dir, "run", "hnc_state")
 	st, err := os.Lstat(state)
 	if err == nil {
-		if !st.Mode().IsRegular() || readHotspotIfaceName(d.dir) != d.iface {
+		if !st.Mode().IsRegular() || readHotspotIfaceName(d.dir) != d.stateIface {
 			return actionResp{Error: "no hotspot iface", Detail: "热点接口已改变"}
 		}
 		d.stateFile = st
 	} else if !os.IsNotExist(err) {
 		return actionResp{Error: "iface detect failed", Detail: "热点状态不可读"}
 	}
+	d.bindPort(d.iface)
+	return actionResp{}
+}
+
+func (d *delayChange) bindPort(iface string) {
+	d.iface = iface
+	d.ifindex = 0
 	if n, err := nlIfaceIndexByName(d.iface); err == nil && n > 0 {
 		d.ifindex = n
 	}
 	d.refreshIP()
-	return actionResp{}
 }
 
 func (d *delayChange) refreshIP() {
@@ -125,9 +138,14 @@ func (d *delayChange) sameGeneration() bool {
 	if d.iface == "" {
 		return true
 	}
+	if d.stateFile == nil && d.stateIface != "" {
+		if _, e := os.Lstat(filepath.Join(d.dir, "run", "hnc_state")); !os.IsNotExist(e) {
+			return false
+		}
+	}
 	if d.stateFile != nil {
 		st, err := os.Lstat(filepath.Join(d.dir, "run", "hnc_state"))
-		if err != nil || !st.Mode().IsRegular() || !os.SameFile(st, d.stateFile) || !st.ModTime().Equal(d.stateFile.ModTime()) || readHotspotIfaceName(d.dir) != d.iface {
+		if err != nil || !st.Mode().IsRegular() || !os.SameFile(st, d.stateFile) || !st.ModTime().Equal(d.stateFile.ModTime()) || readHotspotIfaceName(d.dir) != d.stateIface {
 			return false
 		}
 	}
@@ -142,8 +160,24 @@ func (d *delayChange) stillOwns(dm map[string]interface{}) bool {
 	if !d.sameGeneration() {
 		return false
 	}
+	for _, key := range []string{"limit_enabled", "app_qos", "sqm_enabled"} {
+		if anyToRuleBool(dm[key]) != anyToRuleBool(d.before[key]) {
+			return false
+		}
+	}
 	t, err := savedDelayTarget(dm)
 	return err == nil && t == d.old && anyToRuleInt(dm["mark_id"]) == d.mid
+}
+
+// 不能先持有 TC 锁再进入配置自动修复。只读最新普通文件，拒绝重复
+// MAC、共享编号、清单损坏及在途策略变更，避免对接管设备执行清除。
+func (d *delayChange) ownerCurrent() bool {
+	root, err := readControlRules(d.dir, nil)
+	if err != nil || !ruleSnapshotAvailable(root) {
+		return false
+	}
+	dm, _, err := inspectDeviceSlots(root, d.mac)
+	return err == nil && dm != nil && d.mid > 0 && d.stillOwns(dm)
 }
 
 func (d *delayChange) writeFields(fields map[string]interface{}) error {
@@ -152,7 +186,7 @@ func (d *delayChange) writeFields(fields map[string]interface{}) error {
 		if _, err := os.Stat(filepath.Join(d.dir, "bin", "json_set_batch.sh")); err != nil {
 			return err
 		}
-		dm, _, err := rulesStore.GetDeviceMap(d.dir, d.mac)
+		dm, _, err := rulesStore.limitDeviceAndSlot(d.dir, d.mac)
 		if err != nil {
 			return err
 		}
@@ -162,8 +196,12 @@ func (d *delayChange) writeFields(fields map[string]interface{}) error {
 		return rulesStore.SetDeviceBatch(d.dir, d.mac, fields)
 	}
 	return rulesStore.Mutate(d.dir, func(root map[string]interface{}) error {
-		dm, _ := getOrEnsureDeviceEntryLocked(root, d.mac, true)
-		if !d.stillOwns(dm) {
+		dm, _, err := inspectDeviceSlots(root, d.mac)
+		if err != nil || !d.stillOwns(dm) || d.unmarked && rmacBlacklistedMACSet(root)[d.mac] {
+			return errors.New("设备配置已变化")
+		}
+		dm, _ = getOrEnsureDeviceEntryLocked(root, d.mac, true)
+		if dm == nil {
 			return errors.New("设备配置已变化")
 		}
 		for key, v := range fields {
@@ -186,7 +224,7 @@ func (d *delayChange) save(t delayTarget, mode string) error {
 
 func (d *delayChange) pending(r actionResp) actionResp {
 	if d.mid > 0 {
-		dm, ok, err := rulesStore.GetDeviceMap(d.dir, d.mac)
+		dm, ok, err := rulesStore.limitDeviceAndSlot(d.dir, d.mac)
 		if err != nil || !ok || !d.stillOwns(dm) {
 			// 不把旧代次的状态写回已转交其他设备的编号。
 			if err := markLimitRepair(d.dir); err != nil {
@@ -213,14 +251,14 @@ func (d *delayChange) releaseNew(r actionResp, removeClass bool) actionResp {
 	if !d.newMID {
 		return r
 	}
-	dm, ok, err := rulesStore.GetDeviceMap(d.dir, d.mac)
+	dm, ok, err := rulesStore.limitDeviceAndSlot(d.dir, d.mac)
 	if err != nil || !ok || !d.stillOwns(dm) ||
 		anyToRuleBool(dm["limit_enabled"]) || deviceHasSecondaryQdiscOwner(d.dir, d.iface, d.mac, d.mid, dm) ||
 		rulesStore.IsBlacklisted(d.dir, d.mac) {
 		return d.pending(r)
 	}
 	if removeClass {
-		if rc, out := runDelayTC(d.dir, "remove", d.iface, d.midString()); rc != 0 || !delayRateCleared(out, false) {
+		if rc, out := d.runTC("remove"); rc != 0 || !delayRateCleared(out, false) {
 			return d.pending(r)
 		}
 	}
@@ -234,8 +272,7 @@ func (d *delayChange) apply(t delayTarget) (int, string) {
 	if !d.sameGeneration() {
 		return 14, "热点接口已重建"
 	}
-	return runDelayTC(d.dir, "set_delay", d.iface, d.midString(),
-		strconv.Itoa(t.delay), strconv.Itoa(t.jitter), t.lossString(), d.ip, "strict")
+	return d.runTC("set_delay", strconv.Itoa(t.delay), strconv.Itoa(t.jitter), t.lossString(), "strict")
 }
 
 // 旧目标仍归本 MAC 时才回放。部分恢复和收据丢失保留待同步标志，
@@ -245,7 +282,7 @@ func (d *delayChange) compensate(r actionResp) actionResp {
 	if d.newMID && !d.old.active() {
 		return d.releaseNew(r, true)
 	}
-	dm, _, err := rulesStore.GetDeviceMap(d.dir, d.mac)
+	dm, _, err := rulesStore.limitDeviceAndSlot(d.dir, d.mac)
 	if err != nil || !d.stillOwns(dm) {
 		return d.pending(r)
 	}

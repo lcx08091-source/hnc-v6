@@ -1386,8 +1386,12 @@ func replayNativeDelay(hncDir string, ifaces []string, mac, ip string, mid int) 
 	if len(ifaces) == 0 {
 		return errors.New("热点未开启，弱网模拟待恢复")
 	}
-	if !validStrictIPv4(ip) {
-		ip = ""
+	change := &delayChange{dir: hncDir, mac: mac, mid: mid, before: dm, old: target, iface: ifaces[0]}
+	if res := change.pinState(ifaces[0]); res.Error != "" {
+		return errors.New(res.Detail)
+	}
+	if validStrictIPv4(ip) {
+		change.plannedIP = ip
 	}
 	for _, iface := range ifaces {
 		if !isValidHotspotIfaceName(iface) {
@@ -1403,8 +1407,8 @@ func replayNativeDelay(hncDir string, ifaces []string, mac, ip string, mid int) 
 	unverified := false
 	for i := 0; i < len(ifaces); i++ {
 		iface := ifaces[i]
-		rc, out := runDelayTC(hncDir, "set_delay", iface, strconv.Itoa(mid),
-			strconv.Itoa(target.delay), strconv.Itoa(target.jitter), target.lossString(), ip, policy)
+		change.bindPort(iface)
+		rc, out := change.runTC("set_delay", strconv.Itoa(target.delay), strconv.Itoa(target.jitter), target.lossString(), policy)
 		if rc != 0 {
 			return fmt.Errorf("%s: %s", iface, delayTCFailure("netem apply failed", rc, out).Detail)
 		}
@@ -1449,15 +1453,19 @@ func replayNativeSQM(dir string, ifaces []string, mac, ip string, mid int) error
 	if len(ifaces) == 0 {
 		return errors.New("热点未开启，设备低延迟待恢复")
 	}
+	d.iface = ifaces[0]
+	if res := d.pinState(ifaces[0]); res.Error != "" {
+		return errors.New(res.Detail)
+	}
 	if validStrictIPv4(ip) {
-		d.ip = ip
+		d.plannedIP = ip
 	}
 	partial := false
 	for _, iface := range ifaces {
 		if !isValidHotspotIfaceName(iface) || delayLeafConflict(dir, iface, mac, mid).Error != "" {
 			return errors.New("热点接口无效或单应用策略占用队列")
 		}
-		d.iface = iface
+		d.bindPort(iface)
 		resp := d.applySQM(true)
 		if !resp.OK {
 			return fmt.Errorf("%s: %s", iface, resp.Detail)

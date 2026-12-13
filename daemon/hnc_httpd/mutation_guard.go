@@ -83,7 +83,7 @@ func prepareControlResponse(w http.ResponseWriter, name string) bool {
 		return setActionWriteBudget(w, 100*time.Second)
 	case "cleanup_rules", "encdns_set", "conn_block_add", "conn_block_del", "app_time_limit_set", "app_time_limit_del", "category_block_set":
 		return setActionWriteBudget(w, 90*time.Second)
-	case "delay_set", "delay_clear":
+	case "delay_set", "delay_clear", "rule_sqm":
 		// 设置、方向回读、失败恢复、SQM 及标记核实。
 		return setActionWriteBudget(w, 120*time.Second)
 	case "device_merge", "device_unmerge":
