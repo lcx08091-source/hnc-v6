@@ -1311,11 +1311,91 @@ function loadAlerts() {
     if ($('#sheet').dataset.kind === 'alerts') renderAlertsSheet(true);
   });
 }
+// 应用、分析与慢轮询共用快照。可读、采集可见、统计有样本分别判断。
+// 使用服务端采样和生成时刻的差，再加本地缓存时长，兼容远程浏览器与手机时钟不同步。
+var dpiRead = null;
+function dpiObservation() {
+  var r = S.dpi || {}, st = r.state || {}, stats = st.stats || {};
+  var state = r.capture_status || st.capture_status || 'unknown';
+  var reason = S.dpiErr || r.capture_reason || st.capture_reason || r.error || '';
+  var reported = typeof r.capture_available === 'boolean' ? r.capture_available : st.capture_available;
+  var available = !S.dpiErr && r.available === true && !!r.state;
+  var elapsed = S.dpiReadAt ? (Date.now() - S.dpiReadAt) / 1000 : 0;
+  var stamp = st.stats_sampled_at, generated = st.generated_at || st.timestamp || stamp;
+  var timed = Number.isFinite(stamp) && stamp > 0 && Number.isFinite(generated);
+  var age = timed ? generated - stamp + elapsed : null;
+  var labels = { active: '采集中', waiting: '等待样本', idle: '热点待机', disabled: '已关闭', blind: '采集受限', stale: '快照已过期', unknown: '状态未知' };
+  if (!Object.prototype.hasOwnProperty.call(labels, state) || S.dpiErr || !available && state === 'active') state = 'unknown';
+  if (available && (r.stale || st.stale || elapsed < -5 || elapsed > 90 ||
+      ((state === 'active' || state === 'waiting') && timed && (age > 45 || age < -5)))) {
+    if (state !== 'stale') reason = 'DPI 采样已过期，等待新数据';
+    state = 'stale';
+  } else if (state === 'active' && (reported !== true || r.alive === false || st.alive === false ||
+      /crash|dead|stopped|error|degraded/i.test(String(st.health)))) {
+    state = 'unknown'; reason = '采集状态不一致，请刷新核验';
+  } else if (state === 'active' && (!timed || !Number.isFinite(stats.packets) || stats.packets <= 0)) {
+    state = 'waiting'; reason = '等待当前采集接口的有效样本';
+  }
+  var hasStats = available && timed && (state === 'active' || state === 'waiting') &&
+    Number.isFinite(stats.packets) && stats.packets >= 0;
+  var usable = available && state !== 'stale' && st.alive !== false && r.alive !== false;
+  var label = !S.dpi && !S.dpiErr ? '加载中' : labels[state];
+  return {
+    status: state, active: state === 'active', usable: usable, label: label,
+    reason: String(reason || (state === 'unknown' ? '尚无采集状态，请刷新核验' : label)),
+    hasStats: hasStats, stats: hasStats ? stats : {}, stamp: hasStats ? stamp : 0
+  };
+}
+function ingestDpiState(r, error) {
+  if (r && r.dpi_state && !r.state) r = { available: true, state: r.dpi_state };
+  S.dpi = r || null;
+  S.dpiErr = error || '';
+  S.dpiReadAt = Date.now();
+  var obs = dpiObservation(), st = r && r.state || {};
+  S.self = obs.usable ? st.self || null : null;
+  // 重绑、休眠或计数器归零时开始新的趋势，重复读取同一快照不能制造零流量段。
+  var reset = !obs.hasStats || S.dpiIface !== st.interface || obs.stamp < S.dpiSampleAt || obs.stats.packets < S.dpiPackets;
+  if (reset || S.dpiSampleAt !== obs.stamp) {
+    Object.keys(S.dpiSpark).forEach(function (key) {
+      var arr = S.dpiSpark[key], value = obs.stats[key];
+      if (reset || !Number.isFinite(value) || value < 0) arr.length = 0;
+      if (Number.isFinite(value) && value >= 0) {
+        arr.push(value);
+        if (arr.length > 30) arr.shift();
+      }
+    });
+    S.dpiSampleAt = obs.stamp;
+    S.dpiPackets = obs.stats.packets;
+    S.dpiIface = st.interface;
+  }
+  return obs;
+}
+function loadDpiState() {
+  var gen = api.writeGen;
+  if (dpiRead && dpiRead.gen === gen) return dpiRead.promise;
+  var current = dpiRead = { gen: gen };
+  var valid = function () { return current === dpiRead && gen === api.writeGen && !api.writeInFlight; };
+  var finish = function () { if (current === dpiRead) dpiRead = null; };
+  current.promise = api.get('/api/dpi_state', null, { timeout: 9000 }).then(function (r) {
+    if (!valid()) return false;
+    if (!r || typeof r.available !== 'boolean' || (r.available && (!r.state || typeof r.state !== 'object'))) {
+      ingestDpiState(null, 'DPI 状态格式无效'); return false;
+    }
+    ingestDpiState(r);
+    return r.available === true;
+  }, function (e) {
+    if (valid()) ingestDpiState(null, errText(e));
+    return false;
+  }).then(function (ok) { finish(); return ok; }, function (e) { finish(); throw e; });
+  return current.promise;
+}
 function loadAppLimits(guardGen) {
   var reqGen = typeof guardGen === 'number' ? guardGen : api.writeGen;
-  return api.getSafe('/api/app_limits', null, { items: [] }).then(function (r) {
+  return api.getSafe('/api/app_limits', null, null).then(function (r) {
     if (reqGen != null && (reqGen !== api.writeGen || api.writeInFlight > 0)) return S.appLimits;
-    S.appLimits = (r && r.items) || [];
+    S.appLimitsStale = !r || !Array.isArray(r.items) || r.ok === false;
+    if (S.appLimitsStale) return S.appLimits;
+    S.appLimits = r.items;
     // 逃生口「包含共享 CDN IP」; 旧后端没有这个字段 → 设置里不显示开关
     S.appLimitSharedKnown = !!(r && typeof r.include_shared_ips === 'boolean');
     S.appLimitShared = !!(r && r.include_shared_ips === true);
@@ -1558,8 +1638,9 @@ function applyVectorSyncPayload(r) {
     if (typeof renderOffloadBanner === 'function') renderOffloadBanner();
     got.offload = true;
   }
-  if (r.app_limits && typeof r.app_limits === 'object') {
-    S.appLimits = Array.isArray(r.app_limits.items) ? r.app_limits.items : (Array.isArray(r.app_limits) ? r.app_limits : []);
+  if (r.app_limits && r.app_limits.ok !== false && (Array.isArray(r.app_limits.items) || Array.isArray(r.app_limits))) {
+    S.appLimitsStale = false;
+    S.appLimits = Array.isArray(r.app_limits.items) ? r.app_limits.items : r.app_limits;
     if (typeof r.app_limits.include_shared_ips === 'boolean') {
       S.appLimitSharedKnown = true;
       S.appLimitShared = r.app_limits.include_shared_ips === true;

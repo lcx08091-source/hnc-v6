@@ -364,7 +364,7 @@ function queueConflict(d, kind) {
   if (kind !== 'sqm' && (d.hasDelay || d.delayPending)) return '请先清除该设备的弱网设置';
   if (kind !== 'sqm') return d.sqm ? '请先关闭该设备的低延迟模式' : '';
   if (d.appQos) return '请先关闭该设备的应用分流';
-  if ((S.appLimits || []).some(function (x) {
+  if (!S.appLimitsStale && (S.appLimits || []).some(function (x) {
     return String(x.mac || '').toLowerCase() === d.mac && x.down_mbps > 0;
   })) return '请先清除该设备的单应用限速';
   return '';
@@ -747,8 +747,9 @@ function appLimitRows(d) {
     if (map[id]) { rows.forEach(function (r) { if (r.id === id) r.name = a.name || id; }); return; }
     map[id] = 1; rows.push({ id: id, name: a.name || id, lim: 0 });
   });
-  if (!rows.length) return '<div class="note">还没识别到这台设备在用的应用（需要 DPI 在运行）</div>';
-  return rows.map(function (r) {
+  var warning = S.appLimitsStale ? '<div class="note warn">应用限速读取失败，已有记录可能过期，请刷新核对。</div>' : '';
+  if (!rows.length) return warning || '<div class="note">尚未识别到这台设备在用的应用，请检查 DPI 采集状态。</div>';
+  return warning + rows.map(function (r) {
     return '<div class="appq" data-app="' + esc(r.id) + '"><span class="n">' + esc(r.name) + '</span><span class="box"><input type="number" min="0" step="0.000125" placeholder="不限" value="' + mbpsToMBs(r.lim) + '"><span class="u">MB/s</span></span>' +
       '<span style="display:flex;gap:10px"><button class="linkish" data-act="applim-save">保存</button>' + (r.lim ? '<button class="linkish danger" data-act="applim-clear">清除</button>' : '') + '</span>' + appLimNote(r.it) + '</div>';
   }).join('');
@@ -757,6 +758,7 @@ function appLimitRows(d) {
 function appLimNote(x) {
   if (!x || !(num(x.down_mbps) > 0) || x.ip_stats_source === 'sim' || typeof x.ips_total !== 'number') return '';
   var t = num(x.ips_total), sk = num(x.ips_shared_skipped), l = num(x.ips_candidates, num(x.ips_limited));
+  if (!l && x.ips_unscoped > 0) return '<div class="note warn appq-n">旧缓存缺少设备归属，等待新流量</div>';
   if (!t) return '<div class="note appq-n">暂未观测到可用地址</div>';
   if (!l) return '<div class="note warn appq-n">暂无可用于限速的候选地址' + (sk ? '（跳过 ' + sk + ' 个共享 CDN 地址）' : '') + '</div>';
   return '<div class="note appq-n">' + l + ' 个候选地址 · 下发结果待核验' + (sk ? ' · 跳过 ' + sk + ' 个共享 CDN 地址' : '') + (S.appLimitShared ? ' · 含共享地址' : '') + '</div>';
@@ -1195,7 +1197,7 @@ function delayControlIssue(d, delay, jitter, loss) {
   if (issue || (!delay && !jitter && !loss)) return issue;
   if (!d.sim && !netemOk()) return '当前内核或 tc 不支持弱网模拟';
   if (d.appQos) return '请先关闭该设备的应用分流';
-  if ((S.appLimits || []).some(function (x) {
+  if (!S.appLimitsStale && (S.appLimits || []).some(function (x) {
     return String(x.mac || '').toLowerCase() === d.mac && x.down_mbps > 0;
   })) return '请先清除该设备的单应用限速';
   return '';

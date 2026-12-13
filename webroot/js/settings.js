@@ -432,12 +432,12 @@ function paintShaperObservation() {
 function autorateFoldHtml(c) {
   var ar = c.autorate || S.autorate || {};
   var on = ar.enabled === true;
-  var stMap = { active: '动态巡航中', backoff: '拥塞退避压制中', sleeping: '空闲待机', disabled: '未启用' };
+  var stMap = { apply_failed: '最近下发失败', active: '动态巡航中', backoff: '拥塞退避压制中', sleeping: '空闲待机', disabled: '未启用' };
   var stTxt = stMap[ar.state] || (on ? '已配置，等待状态' : '未启用');
   var rttTxt = on && num(ar.rtt_ms) > 0
     ? '自适应目标 ↓' + (num(ar.cur_down_mbps) || '—') + ' / ↑' + (num(ar.cur_up_mbps) || '—') + ' Mbps · 蜂窝 RTT ' + num(ar.rtt_ms) + 'ms (基线 ' + num(ar.base_rtt_ms) + 'ms, Δ' + num(ar.delta_rtt_ms) + 'ms)'
     : (on ? '等待热点流量触发探测' : '通过蜂窝网络 RTT 变化调整热点整形目标');
-  var body = '<div class="ar-pill"><span class="breathe' + (on && ar.state !== 'sleeping' ? '' : ' off') + '"></span><span><b>' + esc(stTxt) + '</b> · ' + esc(rttTxt) + '</span></div>' +
+  var body = (ar.apply_error ? '<div class="note err">' + esc(ar.apply_error) + '</div>' : '') + '<div class="ar-pill"><span class="breathe' + (on && ar.state !== 'sleeping' ? '' : ' off') + '"></span><span><b>' + esc(stTxt) + '</b> · ' + esc(rttTxt) + '</span></div>' +
     '<div class="grid2"><label class="field">下行保底' + inp('ar-dmin', num(ar.down_min_mbps, 24), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label>' +
     '<label class="field">下行峰值' + inp('ar-dmax', num(ar.down_max_mbps, 320), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label></div>' +
     '<div class="grid2"><label class="field">上行保底' + inp('ar-umin', num(ar.up_min_mbps, 8), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label>' +

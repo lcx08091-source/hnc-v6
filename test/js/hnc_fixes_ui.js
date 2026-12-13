@@ -404,6 +404,7 @@ cases['templates-and-addresses'] = function () {
   const note = d.appLimNote({ down_mbps: 1, ips_total: 7, ips_shared_skipped: 2, ips_limited: 5 });
   assert(note.includes('5 个候选') && note.includes('跳过 2') && !note.includes('已限速'), '候选地址不能被认为已生效');
   assert(d.appLimNote({ down_mbps: 1, ips_total: 7, ips_candidates: 3, ips_limited: 5 }).includes('3 个候选'), '优先采用新候选字段');
+  assert(d.appLimNote({ down_mbps: 1, ips_total: 0, ips_unscoped: 2 }).includes('缺少设备归属'), '旧版无 MAC 的缓存不能用于限速');
   assert(!d.appLimNote({ down_mbps: 1, ips_total: 0 }).includes('自动生效'), '尚未识别服务器时不保证效果');
 };
 
@@ -576,6 +577,93 @@ cases['diagnostics-stale'] = async function () {
   await c.dpvLoadSilent();
   assert(responses.length === 2, '手工检查进行中不应再发起后台核验');
   assert(c.dpvSummaryState({ sampled_ok: true, restore_issue: { detail: '部分失败' } }).cls === 'b-warn', '仅获取新报告不证明重下发已完成');
+};
+
+cases['dpi-sample-health'] = function () {
+  const S = { dpiSpark: { packets: [], dns_events: [], tls_events: [], kernel_drops: [] } };
+  const h = load(js('core'), ['dpiObservation', 'ingestDpiState'], { S });
+  const status = (capture_status, extra = {}) => ({
+    available: true, capture_status, capture_available: capture_status === 'active',
+    state: { mode: 'ok', generated_at: 101, stats_sampled_at: 100, stats: { packets: 9, dns_events: 1 },
+      capture_status: 'active', capture_available: true, ...extra }
+  });
+  const active = status('active');
+  h.ingestDpiState(active);
+  h.ingestDpiState(active);
+  assert(h.dpiObservation().active && S.dpiSpark.packets.length === 1, '同一采样时间不可重复加入趋势');
+  for (const code of ['blind', 'stale', 'unknown', 'disabled', 'idle']) {
+    h.ingestDpiState(status(code));
+    const obs = h.dpiObservation();
+    assert(obs.status === code && !obs.active && !obs.hasStats, 'HTTP 顶层状态优先于旧快照 ' + code);
+  }
+  h.ingestDpiState(status('waiting', { stats: { packets: 0 } }));
+  assert(!h.dpiObservation().active && h.dpiObservation().hasStats && S.dpiSpark.packets[0] === 0, '等待阶段真实采样的零包数应保留');
+  h.ingestDpiState(status('waiting', { stats_sampled_at: 0, stats: { packets: 0 } }));
+  assert(!h.dpiObservation().hasStats, '未采样的零包数不能当作真实计数');
+  h.ingestDpiState(status('active', { stats_sampled_at: 1 }));
+  assert(!h.dpiObservation().active && !h.dpiObservation().hasStats, '过期采样不能展示为实时');
+  h.ingestDpiState({ available: true, state: { mode: 'ok', stats: { packets: 38 } } });
+  assert(!h.dpiObservation().active && !h.dpiObservation().hasStats, '旧版只有历史计数不能证明当前采集可用');
+  h.ingestDpiState(status('active'));
+  S.dpiReadAt -= 46000;
+  assert(h.dpiObservation().status === 'stale', '离开页面期间缓存也要过期');
+  h.ingestDpiState(status('active'), '超时');
+  assert(!h.dpiObservation().active && !h.dpiObservation().hasStats && !S.self, '读失败不能沿用旧实时状态');
+  for (let i = 1; i < 90; i++) {
+    h.ingestDpiState(status('active', { generated_at: i + 100, stats_sampled_at: i + 100, stats: { packets: i } }));
+  }
+  assert(S.dpiSpark.packets.length === 30 && !S.dpiSpark.tls_events.length, '趋势窗口和缺失计数器');
+  h.ingestDpiState(status('active', { generated_at: 190, stats_sampled_at: 190, stats: { packets: 1 } }));
+  assert(S.dpiSpark.packets.length === 1, '同接口重绑计数器回退时重置趋势');
+};
+
+cases['dpi-read-coalescing'] = async function () {
+  const S = { dpiSpark: {} }, reqs = [];
+  const api = { writeGen: 0, get: () => new Promise((resolve, reject) => reqs.push({resolve, reject})) };
+  const h = load(js('core'), ['dpiObservation', 'ingestDpiState', 'loadDpiState'], { S, api, errText: e => e.message, dpiRead: null });
+  const a = h.loadDpiState(), b = h.loadDpiState();
+  assert(reqs.length === 1, '应用页和分析页同时读取应合并请求');
+  api.writeGen++;
+  const newer = h.loadDpiState();
+  reqs[1].resolve({ available: true, state: { capture_status: 'disabled' } });
+  await newer;
+  reqs[0].resolve({ available: true, state: { capture_status: 'idle' } });
+  await Promise.all([a, b]);
+  assert(h.dpiObservation().status === 'disabled', '旧请求不可覆盖新状态');
+  const fail = h.loadDpiState(); reqs[2].reject(new Error('状态读取超时')); await fail;
+  assert(h.dpiObservation().reason.includes('超时') && !h.dpiObservation().active, '错误状态可见');
+  const restored = h.loadDpiState(); reqs[3].resolve({ available: true, state: { capture_status: 'idle' } }); await restored;
+  assert(h.dpiObservation().status === 'idle' && !S.dpiErr, '失败后可重新采集');
+};
+
+cases['studio-sampler-status'] = function () {
+  const S = { studio: null, self: null };
+  let usable = false;
+  const h = load(js('apps'), ['studioCurMode', 'studioStatus', 'appRows'], { S, num: x => Number(x) || 0, dpiObservation: () => ({ usable }) });
+  assert(h.studioStatus().cls === 'warn' && h.studioCurMode() === '', '尚未读取配置不可展示为开启或已关闭');
+  S.studio = { capture: { mode: 'smart_screen', enabled: true, capturing_now: true } };
+  assert(h.studioStatus().cls !== 'ok', '允许采集不代表实际正在采集');
+  S.self = { enabled: true, apps_by_uid: { app: { active_conns: 1 } } };
+  assert(!h.appRows().length && h.studioStatus().cls !== 'ok', '历史快照不能作为实时归因');
+  usable = true;
+  assert(h.studioStatus().cls === 'ok', '策略与采集端一致后显示已开启');
+  S.studio.capture.capturing_now = false;
+  S.studio.capture.screen_known = false;
+  assert(h.studioStatus().v === '暂停采集', '无法确认屏幕状态不能当成已熄屏');
+  S.studio.capture = { mode: 'off', enabled: false };
+  assert(h.studioStatus().v === '已关闭', '已明确关闭');
+};
+
+cases['app-limits-snapshot'] = async function () {
+  const S = { appLimits: [{ mac: 'a' }] };
+  let reply = null;
+  const api = { writeGen: 0, getSafe: () => Promise.resolve(reply) };
+  const h = load(js('core'), ['loadAppLimits'], { S, api });
+  await h.loadAppLimits();
+  assert(S.appLimitsStale && S.appLimits.length === 1, '读取失败不可抹掉原有限速');
+  reply = { items: [] };
+  await h.loadAppLimits();
+  assert(!S.appLimitsStale && S.appLimits.length === 0, '可信空快照可以清空');
 };
 
 async function main() {

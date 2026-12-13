@@ -2172,7 +2172,12 @@ document.addEventListener('click', function (e) {
     case 'export-list': busyWhile(a, loadExports()); break;
     case 'self-purge': confirmSheet('清理自学习明细？', '删除 run/self_attrib.*.jsonl 明细（已学到的规则保留）。', '清理').then(function (ok) { if (ok) api.action('self_attrib_purge').then(function (r3) { toast('已清理 · ' + (r3.detail || '')); }).catch(function (e2) { toast(errText(e2), 'err'); }); }); break;
     // 分析页
-    case 'dpi-refresh': loadDpi(true); toast('已刷新'); break;
+    case 'dpi-refresh':
+      busyWhile(a, loadDpi(true, true)).then(function (read) {
+        var obs = dpiObservation();
+        toast(read && obs.active ? '已更新 DPI 状态' : obs.reason, read && obs.active ? 'ok' : 'warn');
+      }).catch(function (e2) { toast(errText(e2), 'err'); });
+      break;
     case 'disc-open': case 'disc-back': case 'disc-manage': case 'disc-scan': case 'disc-probe': case 'disc-ignore': case 'disc-confirm': discAct(act); break;
     case 'dpi-rebind': busyWhile(a, api.action('dpi_rebind')).then(function () { toast('已请求 dpid 重新绑定'); setTimeout(function () { loadDpi(true); }, 2500); setTimeout(function () { loadDpi(true); }, 6000); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'rules-export': case 'rules-import': case 'rules-reset': case 'rules-update': rulesAct(act); break;
@@ -2545,7 +2550,7 @@ function startSlowPolls() {
   startFreshTick();
   slowT = [setInterval(function () { if (!document.hidden) loadAlerts(); }, 60000),
     setInterval(function () { if (!document.hidden) loadOffload(); }, 60000),
-    setInterval(function () { if (!document.hidden && S.page !== 'apps' && S.page !== 'stats') api.getSafe('/api/dpi_state', null, null).then(function (r) { if (r && r.available && r.state) { S.self = r.state.self || null; paintAppsDot(); } }); }, 25000),
+    setInterval(function () { if (!document.hidden && S.page !== 'apps' && S.page !== 'stats') loadDpiState().then(paintAppsDot); }, 25000),
     setInterval(function () { if (!document.hidden && S.page === 'devices') { loadOnlineHours(); loadUsage(); } }, 600000),
     setInterval(function () { if (!document.hidden && S.page === 'stats' && S.aseg === 'stats') { refreshStats(); refreshPU(true); } }, 300000)];
 }
@@ -3127,32 +3132,6 @@ function showRollbackBanner(rb) {
         }
       }
       return html;
-    };
-  }
-
-  /* ── 5. 增强分析页 DPI 座舱：注入 SVG 环形识别覆盖率仪表盘 (.dpi-ring-svg) ── */
-  var _origPaintDpi = window.paintDpi;
-  if (typeof _origPaintDpi === 'function') {
-    window.paintDpi = function() {
-      _origPaintDpi();
-      if (typeof isDpiEngineAlive === 'function' && !isDpiEngineAlive()) return;
-      var slot = $('#dpi-ring-slot');
-      var top = $('#dpi-hero .dpihero .top');
-      var st = S.dpi && S.dpi.available && S.dpi.state;
-      var ur = st && st.unidentified_ratio;
-      if ((slot || top) && ur && ur.total_bytes && !$('#dpi-cov-ring')) {
-        var cov = clamp(1 - num(ur.ratio), 0, 1), r = 18, c = 2 * Math.PI * r;
-        var strokeCol = cov < 0.5 ? 'var(--orange)' : 'var(--green)';
-        var ringHtml = '<div class="dpi-ring-wrap" id="dpi-cov-ring" data-animated="1">' +
-          '<svg class="dpi-ring-svg" viewBox="0 0 44 44">' +
-            '<circle cx="22" cy="22" r="' + r + '" fill="none" stroke="var(--stroke-2)" stroke-width="4.2"/>' +
-            '<circle cx="22" cy="22" r="' + r + '" fill="none" stroke="' + strokeCol + '" stroke-width="4.2" stroke-dasharray="' + c.toFixed(1) + '" stroke-dashoffset="' + ((1 - cov) * c).toFixed(1) + '" stroke-linecap="round"/>' +
-          '</svg>' +
-          '<div class="dpi-ring-txt"><div class="num dpi-ring-pct">' + Math.round(cov * 100) + '%</div><div class="dpi-ring-lbl">识别覆盖率</div></div>' +
-        '</div>';
-        if (slot) slot.innerHTML = ringHtml;
-        else top.lastElementChild.insertAdjacentHTML('beforebegin', ringHtml);
-      }
     };
   }
 
@@ -4044,8 +4023,9 @@ function showRollbackBanner(rb) {
   window.paintClients = function() {
     var el = $('#dpi-clients');
     if (!el) return;
-    if (typeof isDpiEngineAlive === 'function' && !isDpiEngineAlive()) {
-      el.innerHTML = '<div class="empty">DPI 引擎未运行 · 暂不展示陈旧实时画像</div>';
+    var obs = dpiObservation();
+    if (!obs.active) {
+      el.innerHTML = '<div class="empty">' + esc(obs.reason) + '</div>';
       return;
     }
     var st = S.dpi && S.dpi.available && S.dpi.state;

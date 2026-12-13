@@ -319,6 +319,45 @@ async function check(page, preview) {
   await tap(arToggle); await finish();
   assert.deepEqual(posts, [{ action: 'autorate_set', params: { autorate_enabled: 'false' } }]);
   console.log('PASS 自适应开关保留静态基准，校验先于写入，关闭不会提交无关草稿');
+  await page.evaluate(() => {
+    S.page = 'stats'; S.aseg = 'dpi'; S.open = {};
+    document.querySelector('#p-settings').classList.remove('on');
+    const pane = document.querySelector('#p-stats');
+    pane.classList.add('on'); pane.innerHTML = dpiBody();
+    S.hotspot.active = true; S.probe = { af_packet_available: true, conntrack_readable: true };
+    S.dpiUnk[S.dpiDays] = { r: { items: [], total_unknown_bytes: 0 } };
+  });
+  const capture = (status, stats, reason, sampled = 50) => page.evaluate(({ status, stats, reason, sampled }) => {
+    ingestDpiState({
+      available: true, capture_status: status, capture_reason: reason, capture_available: status === 'active',
+      state: { mode: 'ok', health: 'ok', stats, generated_at: 50, stats_sampled_at: sampled,
+        capture_status: 'active', capture_available: true, clients: { c: { mac: 'c', name: '历史终端' } },
+        unidentified_ratio: { total_bytes: 1000, ratio: 0.2 } }
+    });
+    paintDpi();
+  }, { status, stats, reason, sampled });
+  const hero = page.locator('#dpi-hero'), packets = hero.locator('[data-mkey="dpim:packets"] .num');
+  await capture('blind', { packets: 413 }, '采集受限');
+  await hero.scrollIntoViewIfNeeded();
+  await page.waitForFunction(() => document.querySelector('#dpi-hero').innerText.includes('采集受限'));
+  assert.match(await hero.innerText(), /采集受限/);
+  assert.equal(await packets.innerText(), '—');
+  assert.equal(await page.locator('#dpi-cov-ring').count(), 0);
+  assert.doesNotMatch(await page.locator('#dpi-clients').innerText(), /历史终端/);
+  assert.doesNotMatch(await page.locator('#dpi-unk2').innerText(), /全部精准识别/);
+  await capture('waiting', { packets: 0 }, '暂无采样', 0);
+  assert.equal(await packets.innerText(), '—');
+  await capture('waiting', { packets: 0 }, '本次绑定没有可解析事件');
+  assert.equal(await packets.innerText(), '0');
+  await capture('active', { packets: 42 }, '近期有样本');
+  assert.equal(await packets.innerText(), '42');
+  assert.equal(await page.locator('#dpi-cov-ring').count(), 1);
+  assert.equal(await hero.locator('[data-mkey="dpim:kernel_drops"] .num').innerText(), '—');
+  await capture('stale', { packets: 42 }, '快照已过期');
+  assert.equal(await packets.innerText(), '—');
+  assert.equal(await page.locator('#dpi-cov-ring').count(), 0);
+  assert.deepEqual(issues, []);
+  console.log('PASS DPI 采集受限、待采样、真实零值、恢复与过期展示');
 
 }
 
