@@ -159,7 +159,9 @@ func deepCloneRulesMap(m map[string]interface{}) map[string]interface{} {
 }
 
 // acquireCrossProcJSONLock 严格遵守全局锁序:
-//   rulesStore.mu -> flock(run/.json_fd) -> mkdir(run/json.lock) -> jsonCache.mu
+//
+//	rulesStore.mu -> flock(run/.json_fd) -> mkdir(run/json.lock) -> jsonCache.mu
+//
 // 严禁先 mkdir 后 flock(防与 bin/hnc_json 跨进程反向死锁); 锁超时必须返回错误, 严禁脱锁裸 Rename!
 func acquireCrossProcJSONLock(hncDir string) (func(), error) {
 	runDir := filepath.Join(hncDir, "run")
@@ -1174,6 +1176,48 @@ func (rs *rulesStoreEngine) AllocMarkID(hncDir, mac string) (int, error) {
 // UpdateDeviceLimit 一次加锁原子完成 mark_id 复用/分配 + 限速字段(down_mbps, up_mbps, limit_enabled, ip, last_seen_persist)更新,
 // 并保留该设备的 app_qos / delay_ms / sqm_enabled / whitelist 等全部既有未知字段。
 func (rs *rulesStoreEngine) UpdateDeviceLimit(hncDir, mac, ipv4, downMbps, upMbps string, limitEnabled bool) (int, error) {
+	return rs.writeDeviceLimit(hncDir, mac, ipv4, downMbps, upMbps, limitWrite{enabled: limitEnabled})
+}
+
+// 限速字段、待同步状态、待补挂上行目标在同一次规则事务中修改。
+// 已执行内核操作时 expected 记录操作前的意图，避免旧操作覆盖并发写入。
+type limitWrite struct {
+	enabled, pending bool
+	targetUp         string
+	expected         map[string]any
+}
+
+func (w limitWrite) matches(dm map[string]any) bool {
+	if w.expected == nil {
+		return true
+	}
+	for _, field := range []string{"mark_id", "limit_enabled", "down_mbps", "up_mbps", "limit_target_up_mbps", "limit_pending_sync", "delay_enabled", "sqm_enabled", "app_qos"} {
+		if anyToRuleString(dm[field]) != anyToRuleString(w.expected[field]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (w limitWrite) setSchedule(dm map[string]any, stub bool) {
+	if w.enabled && w.pending {
+		dm["limit_pending_sync"] = true
+	} else if stub {
+		dm["limit_pending_sync"] = false
+	} else {
+		delete(dm, "limit_pending_sync")
+	}
+	if w.enabled && numberStringPositive(w.targetUp) {
+		dm["limit_target_up_mbps"] = coerceAutoString(w.targetUp)
+	} else if stub {
+		dm["limit_target_up_mbps"] = 0
+	} else {
+		delete(dm, "limit_target_up_mbps")
+	}
+}
+
+func (rs *rulesStoreEngine) writeDeviceLimit(hncDir, mac, ipv4, downMbps, upMbps string, w limitWrite) (int, error) {
+	limitEnabled := w.enabled
 	mac = strings.ToLower(strings.TrimSpace(mac))
 	if !macRE.MatchString(mac) {
 		return 0, fmt.Errorf("rulesStore.UpdateDeviceLimit: invalid mac %q", mac)
@@ -1206,6 +1250,7 @@ func (rs *rulesStoreEngine) UpdateDeviceLimit(hncDir, mac, ipv4, downMbps, upMbp
 		if strings.TrimSpace(ipv4) != "" {
 			batch["ip"] = strings.TrimSpace(ipv4)
 		}
+		w.setSchedule(batch, true)
 		if err := rs.SetDeviceBatch(hncDir, mac, batch); err != nil {
 			return 0, err
 		}
@@ -1215,6 +1260,10 @@ func (rs *rulesStoreEngine) UpdateDeviceLimit(hncDir, mac, ipv4, downMbps, upMbp
 	var outMid int
 	err := rs.Mutate(hncDir, func(root map[string]interface{}) error {
 		dm, _ := getOrEnsureDeviceEntryLocked(root, mac, true)
+		if !w.matches(dm) {
+			return errLimitChanged
+		}
+		w.setSchedule(dm, false)
 		if limitEnabled {
 			mid, err := allocMarkIDFromRootLocked(root, mac)
 			if err != nil {

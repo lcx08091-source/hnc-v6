@@ -22,51 +22,27 @@ func nlReadDeviceClassRate(ifidx int, minor uint16) (uint64, bool, error) {
 	if err != nil {
 		return 0, false, err
 	}
-	want := []string{
-		strings.ToLower(formatTCHandle(rtnlHtbRootMaj | uint32(minor))),
-		strings.ToLower(fmt.Sprintf("1:%x", minor)),
+	if _, ok := classes["1:1"]; !ok {
+		return 0, false, errors.New("HTB 根类不存在或读取不完整")
 	}
-	for id, st := range classes {
-		for _, w := range want {
-			if strings.EqualFold(strings.TrimSpace(id), w) || strings.EqualFold(strings.TrimSpace(st.ClassID), w) {
-				rate := st.CeilBps
-				if rate == 0 {
-					rate = st.RateBps
-				}
-				return rate, true, nil
-			}
-		}
+	id := formatTCHandle(rtnlHtbRootMaj | uint32(minor))
+	st, ok := classes[id]
+	if !ok {
+		return 0, false, nil
 	}
-	return 0, false, nil
+	rate := st.CeilBps
+	if rate == 0 {
+		rate = st.RateBps
+	}
+	if rate == 0 {
+		return 0, false, fmt.Errorf("class %s: rate unavailable", id)
+	}
+	return rate, true, nil
 }
 
-// nlReadDeviceClassState 读回某个类的速率与存在性。
-// dump 失败或空表一律视为「读不回来」(无法核验), 与「读到了但类不存在」(不一致) 严格区分 ——
-// 前者不能据此判定恢复失败, 后者必须报错。
 func nlReadDeviceClassState(ifidx int, minor uint16) (rate uint64, existed bool, unavailable bool) {
-	if ifidx <= 0 {
-		return 0, false, true
-	}
-	classes, err := nlDumpClassesForRuleFn(ifidx)
-	if err != nil || len(classes) == 0 {
-		return 0, false, true
-	}
-	want := []string{
-		strings.ToLower(formatTCHandle(rtnlHtbRootMaj | uint32(minor))),
-		strings.ToLower(fmt.Sprintf("1:%x", minor)),
-	}
-	for id, st := range classes {
-		for _, w := range want {
-			if strings.EqualFold(strings.TrimSpace(id), w) || strings.EqualFold(strings.TrimSpace(st.ClassID), w) {
-				r := st.CeilBps
-				if r == 0 {
-					r = st.RateBps
-				}
-				return r, true, false
-			}
-		}
-	}
-	return 0, false, false
+	rate, existed, err := nlReadDeviceClassRate(ifidx, minor)
+	return rate, existed, err != nil
 }
 
 // nlVerifyDeviceClass 读回核验某个方向是否处于期望状态。
@@ -114,7 +90,11 @@ func nlRestoreDeviceClasses(hncDir string, prev limitPrevKernel, down, up, keepS
 		if isUplink {
 			dir = "up"
 		}
-		wantExist, wantBps := limitRestoreTarget(prevExisted, prevBps, keepSecondary)
+		shared := keepSecondary
+		if isUplink {
+			shared = prev.SharedUp
+		}
+		wantExist, wantBps := limitRestoreTarget(prevExisted, prevBps, shared)
 		// 幂等: 已处于上一次有效状态则不再重复补偿。
 		if curRate, curExist, rErr := nlReadDeviceClassRate(ifidx, prev.Minor); rErr == nil {
 			if curExist == wantExist && (!wantExist || limitRateMatch(curRate, wantBps)) {
@@ -158,7 +138,7 @@ func nlVerifyRestoredClasses(prev limitPrevKernel, down, up, keepSecondary bool)
 		}
 	}
 	if up && prev.UpKnown && prev.UpMode == limitUpModeIFB {
-		wantExist, wantBps := limitRestoreTarget(prev.UpExisted, prev.UpBps, keepSecondary)
+		wantExist, wantBps := limitRestoreTarget(prev.UpExisted, prev.UpBps, prev.SharedUp)
 		if err := nlVerifyDeviceClass(prev.IfbIdx, prev.Minor, wantExist, wantBps); err != nil {
 			errs = append(errs, "up: "+err.Error())
 		}
@@ -185,7 +165,17 @@ func limitCompensate(hncDir string, prev limitPrevKernel, res *limitNativeResult
 		res.CompensateErr = fmt.Sprintf("接口 %s 的 ifindex 已变化(%d → %d), 放弃补偿以免误改新接口", prev.Iface, prev.Ifidx, curIdx)
 		return
 	}
+	if !limitRootLive(hncDir, prev.Iface, prev.Ifidx) {
+		res.PendingRepair = true
+		res.CompensateErr = "热点根队列归属变化，停止补偿"
+		return
+	}
 	if restoreUp {
+		if !limitRootLive(hncDir, "ifb0", prev.IfbIdx) {
+			res.PendingRepair = true
+			res.CompensateErr = "ifb0 根队列归属变化，停止补偿"
+			return
+		}
 		if idx, err := nlResolveIfaceIndexFn("ifb0"); err != nil || idx != prev.IfbIdx {
 			res.PendingRepair = true
 			res.CompensateErr = "ifb0 身份已变化，停止补偿"
@@ -196,6 +186,14 @@ func limitCompensate(hncDir string, prev limitPrevKernel, res *limitNativeResult
 		res.CompensateErr = cErr.Error()
 		res.PendingRepair = true
 		return
+	}
+	if restoreDown && prev.ChildBps > 0 {
+		mid, _ := midFromHTBClassMinor(prev.Minor)
+		if err := syncLimitDefaultChild(prev.Ifidx, prev.Minor, mid, prev.ChildBps); err != nil {
+			res.PendingRepair = true
+			res.CompensateErr = "恢复应用兜底子类失败: " + err.Error()
+			return
+		}
 	}
 	res.Compensated = true
 	if vErr := nlVerifyRestoredClasses(prev, restoreDown, restoreUp, keepSecondary); vErr != nil {
@@ -209,7 +207,7 @@ func limitCompensate(hncDir string, prev limitPrevKernel, res *limitNativeResult
 	case res.DownTouched && !prev.DownKnown:
 		res.PendingRepair = true
 		res.CompensateErr = "下行: 失败前未能读回上一次内核状态, 无法确认已还原, 需重试核验"
-	case res.UpTouched && prev.UpMode != limitUpModeIFB:
+	case res.PoliceTouched || (res.UpTouched && prev.UpMode != limitUpModeIFB):
 		res.PendingRepair = true
 		res.CompensateErr = "上行: police 路径无法读回上一次状态, 需重试核验"
 	case res.UpTouched && !prev.UpKnown:
@@ -218,48 +216,36 @@ func limitCompensate(hncDir string, prev limitPrevKernel, res *limitNativeResult
 	}
 }
 
-// verifyDeviceLimitApplied 供 action.go 在 Shell 回退成功后读回核验最终值。
-// 返回 (是否一致, 说明)。非原生环境无法读回时返回 (true, "") —— 保持旧行为, 不凭空报错。
-func verifyDeviceLimitApplied(hncDir, mac, dnMbps, upMbps string) (bool, string) {
-	if !useNativeDataplane(hncDir) {
-		return true, ""
+// 脚本成功后同时核验已提交配置、两方向设备类、上行挂点和旧 police 残留。
+func verifyDeviceLimitApplied(dir, mac, down, up string) (bool, string) {
+	iface := readHotspotIfaceName(dir)
+	if !useNativeDataplane(dir) {
+		return true, "native readback unavailable"
 	}
-	iface := readHotspotIfaceName(hncDir)
 	if iface == "" {
-		return true, ""
+		return false, "热点不可用"
 	}
-	ifidx, err := nlResolveIfaceIndexFn(iface)
-	if err != nil || ifidx <= 0 {
-		return true, ""
+	dm, ok, err := rulesStore.GetDeviceMap(dir, mac)
+	if err != nil || !ok {
+		return false, "限速配置不可读"
 	}
-	dm, existed, _ := rulesStore.GetDeviceMap(hncDir, mac)
-	if !existed {
-		return true, ""
+	if !checkLimitConfig(dm, down, up, true) {
+		return false, "限速配置与请求不一致"
 	}
 	mid := anyToRuleInt(dm["mark_id"])
-	if mid < 1 || mid > 99 {
-		return true, ""
-	}
-	minor, err := htbClassMinorForMid(mid)
-	if err != nil {
-		return true, ""
-	}
-	dnBps, e1 := mbpsStrToBytesPerSec(dnMbps)
-	upBps, e2 := mbpsStrToBytesPerSec(upMbps)
+	idx, _ := nlResolveIfaceIndexFn(iface)
+	ifb, _ := nlResolveIfaceIndexFn("ifb0")
+	dnBps, e1 := mbpsStrToBytesPerSec(down)
+	upBps, e2 := mbpsStrToBytesPerSec(up)
 	if e1 != nil || e2 != nil {
-		return true, ""
+		return false, "非法限速值"
 	}
-	if dnBps > 0 {
-		if err := nlVerifyDeviceClass(ifidx, minor, true, dnBps); err != nil {
-			return false, "下行读回不一致: " + err.Error()
-		}
+	ip, _ := isDeviceCurrentlyOnlineForLimit(dir, iface, mac)
+	if ip == "" {
+		ip = anyToRuleString(dm["ip"])
 	}
-	if upBps > 0 {
-		if idx, uErr := nlResolveIfaceIndexFn("ifb0"); uErr == nil && idx > 0 {
-			if err := nlVerifyDeviceClass(idx, minor, true, upBps); err != nil {
-				return false, "上行读回不一致: " + err.Error()
-			}
-		}
+	if err := checkLimitQueues(dir, iface, mac, ip, mid, idx, ifb, dnBps, upBps, deviceHasSecondaryQdiscOwner(dir, iface, mac, mid, dm), deviceHasDelayOwner(dm)); err != nil {
+		return false, err.Error()
 	}
 	return true, ""
 }

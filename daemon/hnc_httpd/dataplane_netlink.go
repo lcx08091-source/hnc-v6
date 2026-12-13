@@ -3068,60 +3068,62 @@ func deleteDeviceRuleField(hncDir, mac, field string) {
 	})
 }
 
-// nlRefreshAppLimitDefaultClassIfPresent 当设备持有 app_limits 二级子树(且未开 app_qos)且内核已建 1:9eXX 默认兜底子类时,
-// 原地同步更新 1:9eXX 的 rate/ceil 至最新父设备速率上限, 消除清整机限速或改速后 1:9eXX 悬空旧低速 ceil 的窗口。
-func nlRefreshAppLimitDefaultClassIfPresent(
-	hncDir, iface, mac string,
-	ifidx int,
-	parentMinor uint16,
-	mid int,
-	parentCeilBps uint64,
-	dm map[string]interface{},
-) {
-	if ifidx <= 0 || mid < 1 || mid > 99 || parentCeilBps == 0 {
-		return
+// limitDefaultChildRate 只跟踪已经存在的应用兜底子类。还没有建立子树的首次安装
+// 由应用限速重放负责。检查父设备，防止误改同号但不属于此设备的类。
+func limitDefaultChildRate(dir, iface, mac string, idx int, minor uint16, mid int, dm map[string]any) (uint64, error) {
+	if !deviceHasAppLimitsForMAC(dir, iface, mac, mid) || anyToRuleBool(dm["app_qos"]) ||
+		stateFileHasDevClass(filepath.Join(dir, "run", "app_qos.state"), iface, classIDStringForMid(mid)) {
+		return 0, nil
 	}
-	if !deviceHasAppLimitsForMAC(hncDir, iface, mac, mid) {
-		return
+	classes, err := nlDumpClassesForRuleFn(idx)
+	if err != nil {
+		return 0, err
 	}
-	if anyToRuleBool(dm["app_qos"]) {
-		return
+	if len(classes) == 0 {
+		return 0, errors.New("default child: missing HTB tree")
 	}
-	if cidStr := classIDStringForMid(mid); cidStr != "" {
-		if stateFileHasDevClass(filepath.Join(hncDir, "run", "app_qos.state"), iface, cidStr) {
-			return
-		}
+	id := fmt.Sprintf("1:%x", v6AppLimitDefBase+uint16(mid))
+	child, ok := classes[id]
+	if !ok {
+		return 0, nil
+	}
+	if child.ParentRaw != 0 && child.ParentRaw != rtnlHtbRootMaj|uint32(minor) {
+		return 0, fmt.Errorf("%s: incorrect parent", id)
+	}
+	if child.CeilBps == 0 {
+		return 0, fmt.Errorf("%s: missing ceil", id)
+	}
+	return child.CeilBps, nil
+}
+
+// 父类改速时原位同步 1:9eXX，失败后也按同一入口恢复旧 ceil 并核验。
+func syncLimitDefaultChild(idx int, minor uint16, mid int, ceil uint64) error {
+	if idx <= 0 || mid < 1 || mid > 99 || ceil == 0 {
+		return errors.New("default child: invalid parameters")
 	}
 	defMinor := v6AppLimitDefBase + uint16(mid)
-	defClassID := fmt.Sprintf("1:%x", defMinor)
-	classes, err := nlDumpClassesForRuleFn(ifidx)
-	if err != nil || len(classes) == 0 {
-		return
+	rate, exists, err := nlReadDeviceClassRate(idx, defMinor)
+	if err != nil {
+		return err
 	}
-	if _, exists := classes[defClassID]; !exists {
-		return
+	if !exists {
+		return fmt.Errorf("class 1:%x missing", defMinor)
 	}
-	defRate := parentCeilBps / 2
-	if defRate < 125_000 {
-		defRate = 125_000
+	if rate == ceil {
+		return nil
 	}
-	if defRate > parentCeilBps {
-		defRate = parentCeilBps
-	}
-	fd, sErr := nlOpenRuleSocketFn()
-	if sErr != nil {
-		return
+	fd, err := nlOpenRuleSocketFn()
+	if err != nil {
+		return err
 	}
 	defer nlCloseSocket(fd)
 	seq := rtnlNextSeq()
-	msg := buildHTBClassUpsertMsg(
-		seq, ifidx,
-		rtnlHtbRootMaj|uint32(parentMinor),
-		rtnlHtbRootMaj|uint32(defMinor),
-		defRate, parentCeilBps,
-		0, 0, 0, 2, readPschedTickInUsec(),
-	)
-	_ = nlSendSingleRtnlAckFn(fd, msg, seq)
+	defRate := min(ceil, max(ceil/2, 125000))
+	msg := buildHTBClassUpsertMsg(seq, idx, rtnlHtbRootMaj|uint32(minor), rtnlHtbRootMaj|uint32(defMinor), defRate, ceil, 0, 0, 0, 2, readPschedTickInUsec())
+	if err := nlSendSingleRtnlAckFn(fd, msg, seq); err != nil {
+		return fmt.Errorf("class 1:%x: %w", defMinor, err)
+	}
+	return nlVerifyDeviceClass(idx, defMinor, true, ceil)
 }
 
 func isDeviceCurrentlyOnlineForLimit(hncDir, iface, mac string) (string, bool) {
@@ -3138,7 +3140,7 @@ func isDeviceCurrentlyOnlineForLimit(hncDir, iface, mac string) (string, bool) {
 				}
 				onlVal, hasOnl := dev["online"]
 				if hasOnl && !anyToRuleBool(onlVal) {
-					break
+					return "", false
 				}
 				ip := strings.TrimSpace(anyToRuleString(dev["ip"]))
 				if !validStrictIPv4(ip) {
@@ -3318,6 +3320,17 @@ func tryNativeResetDeviceRateToDefault(hncDir, iface, mac, ip string, mid int) b
 		}
 	}()
 
+	if !limitRootLive(hncDir, iface, ifidx) {
+		return false
+	}
+	dm, _, readErr := rulesStore.GetDeviceMap(hncDir, mac)
+	if readErr != nil {
+		return false
+	}
+	child, childErr := limitDefaultChildRate(hncDir, iface, mac, ifidx, minor, mid, dm)
+	if childErr != nil {
+		return false
+	}
 	markVal, markMask := readDeviceMarkSpec(hncDir, mid)
 	if err := nlUpsertDevHTBFn(
 		hncDir, ifidx, minor,
@@ -3327,8 +3340,10 @@ func tryNativeResetDeviceRateToDefault(hncDir, iface, mac, ip string, mid int) b
 	); err != nil {
 		return false
 	}
-	dm, _, _ := rulesStore.GetDeviceMap(hncDir, mac)
-	nlRefreshAppLimitDefaultClassIfPresent(hncDir, iface, mac, ifidx, minor, mid, DefaultHTBRootRateBps, dm)
+	if nlVerifyDeviceClass(ifidx, minor, true, DefaultHTBRootRateBps) != nil || (child > 0 && syncLimitDefaultChild(ifidx, minor, mid, DefaultHTBRootRateBps) != nil) {
+		markAppLimitsDirtyIfNeeded(hncDir)
+		return false
+	}
 	if validStrictIPv4(ip) {
 		ensureNativeIPv4StatsRule(resolveIptablesRestoreBin("iptables"), ip)
 	}

@@ -176,8 +176,30 @@ func (k *hnc08Kernel) lastUpsert() hnc08Call {
 }
 
 // hnc08Install 安装假内核替身, 并在用例结束后恢复全部全局函数变量。
+func mockLimitLink(t *testing.T, idx, ifb int) {
+	t.Helper()
+	owner, link, ingress, v6, ipt := nlLimitRootOwnedFn, nlLimitLinkUpFn, nlReadIngressFiltersFn, nativeCollectDevIPv6Fn, nativeIptCmdRunner
+	t.Cleanup(func() {
+		nlLimitRootOwnedFn, nlLimitLinkUpFn, nlReadIngressFiltersFn, nativeCollectDevIPv6Fn, nativeIptCmdRunner = owner, link, ingress, v6, ipt
+	})
+	nlLimitRootOwnedFn = func(_, name string, i int) bool { return (name == "ifb0" && i == ifb) || (name != "ifb0" && i == idx) }
+	nlLimitLinkUpFn = func(i int) bool { return i == ifb }
+	nlReadIngressFiltersFn = func(i int) ([]tcIngressFilter, error) {
+		if i != idx {
+			return nil, errors.New("unknown mock link")
+		}
+		if ifb <= 0 {
+			return nil, nil
+		}
+		return []tcIngressFilter{{priority: 2, protocol: rtnlEthPAll, redirect: ifb, kind: "matchall"}}, nil
+	}
+	nativeCollectDevIPv6Fn = func(string, string, string) []string { return nil }
+	nativeIptCmdRunner = func(string, ...string) (string, error) { return "", nil }
+}
+
 func hnc08Install(t *testing.T, k *hnc08Kernel) {
 	t.Helper()
+	mockLimitLink(t, hnc08Down, k.idx["ifb0"])
 	t.Setenv("HNC_TEST_MODE", "1")
 	origResolve := nlResolveIfaceIndexFn
 	origDump := nlDumpClassesForRuleFn
