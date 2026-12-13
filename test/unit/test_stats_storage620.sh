@@ -268,6 +268,108 @@ if stats620_call rollup "$mid" && grep -Fq '"name":"L\\q \"phone\" 流量"}' "$d
     grep -q '"rx":500,"tx":40' "$daily"; then test_pass
 else test_fail "设备名破坏日表 JSON"; fi
 
+test_start "累计字节超过双精度安全范围仍保持十进制整数"
+stats620_seed
+echo '192.0.2.5 9007199254740993 9223372036854775807' > "$st/in"
+if stats620_call sample && grep -Fq '"rx":9007199254740993,"tx":9223372036854775807}' "$raw"; then test_pass
+else test_fail "2^53+1 或 int64 最大值在采样后被舍入"; fi
+
+test_start "多地址累计精确求和并按 int64 上限饱和"
+stats620_seed
+rm "$st/data/devices.json"
+printf 'aa:bb:cc:dd:ee:05 192.0.2.6 wlan2\n' >> "$st/run/devices.flat"
+printf '192.0.2.5 9007199254740992 9223372036854775806\n192.0.2.6 1 10\n' > "$st/in"
+if stats620_call sample && grep -Fq '"rx":9007199254740993,"tx":9223372036854775807}' "$raw"; then test_pass
+else test_fail "同 MAC 多地址求和越界或丢掉单字节"; fi
+
+test_start "接受计数器 20 位输入，超长异常不推进标志并保留旧文件"
+stats620_seed
+stats620_raw
+echo '192.0.2.5 123456789012345678901 1' > "$st/in"
+if stats620_rejected sample && [ ! -e "$marker" ] && cmp -s "$raw" "$st/original-raw" &&
+    echo '192.0.2.5 18446744073709551615 00000000000000000012' > "$st/in" &&
+    stats620_call sample && tail -n 1 "$raw" | grep -Fq '"rx":9223372036854775807,"tx":12}'; then test_pass
+else test_fail "超长计数器被写入，或旧格式计数器未正确处理"; fi
+
+for ending in complete partial; do
+    test_start "原始文件末行无换行时保留原文并独立追加新行 ($ending)"
+    stats620_seed
+    tail_row='{"ts":12345,"mac":"aa:bb:cc:dd:ee:05","rx":20,"tx":34'
+    [ "$ending" != complete ] || tail_row="$tail_row}"
+    printf '%s' "$tail_row" > "$raw"
+    if stats620_call sample && [ "$(wc -l < "$raw")" = 2 ] &&
+        [ "$(head -n 1 "$raw")" = "$tail_row" ] &&
+        tail -n 1 "$raw" | grep -Eq '^\{"ts":[0-9]+,"mac":"aa:bb:cc:dd:ee:05","rx":41,"tx":14\}$'; then test_pass
+    else test_fail "旧记录或新样本被拼接污染"; fi
+done
+
+stats620_add_row() {
+    printf '{"ts":%s,"mac":"aa:bb:cc:dd:ee:05","rx":%s,"tx":%s}\n' "$1" "$2" "$3" >> "$raw"
+}
+
+test_start "跨午夜先取高位基线，精确计算仅相差单字节的日增量"
+stats620_seed
+base=$((now - now % 86400 - 86400))
+stats620_add_row "$((base-1))" 9007199254740992 9223372036854775806
+stats620_add_row "$base" 9007199254740993 9223372036854775807
+if stats620_call rollup "$mid" && grep -Fq '"rx":1,"tx":1,' "$daily"; then test_pass
+else test_fail "大基线的单字节增量丢失"; fi
+
+test_start "日汇总越过 2^53、逆向回卷和重复累加饱和均按原口径计算"
+stats620_seed
+base=$((now - now % 86400 - 86400))
+stats620_add_row "$base" 0 0
+stats620_add_row "$((base+1))" 9007199254740992 9223372036854775806
+stats620_add_row "$((base+2))" 5 2
+stats620_add_row "$((base+3))" 6 9
+if stats620_call rollup "$mid" && grep -Fq '"rx":9007199254740993,"tx":9223372036854775807,' "$daily"; then test_pass
+else test_fail "回卷后日增量被舍入或超出 int64"; fi
+
+test_start "原始计数器超长时拒绝日表发布和原始裁剪，修复后正常重试"
+stats620_seed
+stats620_raw
+cp "$raw" "$st/valid"
+stats620_add_row "$((now-86400+10))" 123456789012345678901 4
+cp "$raw" "$st/oversized"
+STATS620_RETAIN=1
+if stats620_rejected rollup "$mid" && cmp -s "$raw" "$st/oversized" && cmp -s "$daily" "$st/original-daily" &&
+    cp "$st/valid" "$raw" && stats620_call rollup "$mid" && grep -Fq '"rx":500,"tx":40,' "$daily"; then test_pass
+else test_fail "无效计数导致日表被覆盖或原始样本丢失"; fi
+
+test_start "不完整尾行不能单独补成一次增量，之后有效计数仍能正确聚合"
+stats620_seed
+stats620_raw
+printf '{"ts":%s,"mac":"aa:bb:cc:dd:ee:05","rx":700,"tx":140' "$((now-86400+10))" >> "$raw"
+if stats620_call sample && stats620_call rollup "$mid" && grep -Fq '"rx":500,"tx":40,' "$daily" &&
+    tail -n 1 "$raw" | grep -Fq '"rx":41,"tx":14}'; then test_pass
+else test_fail "损坏的尾行产生假增量或污染了下一轮"; fi
+
+for scenario in single zero reset resetzero increase carry; do
+    test_start "日汇总区分没有有效差分、实测零与回卷 ($scenario)"
+    stats620_seed
+    base=$((now - now % 86400 - 86400))
+    expected='"rx":0,"tx":0,'
+    extra=''
+    case "$scenario" in
+        carry) stats620_add_row "$((base-1))" 10 10 ;;
+    esac
+    stats620_add_row "$base" 10 10
+    case "$scenario" in
+        single) extra=',"sampled":false' ;;
+        zero) stats620_add_row "$((base+1))" 10 10 ;;
+        reset) stats620_add_row "$((base+1))" 0 0; extra=',"sampled":false,"partial":true' ;;
+        resetzero) stats620_add_row "$((base+1))" 0 10; extra=',"sampled":false,"partial":true' ;;
+        increase)
+            stats620_add_row "$((base+1))" 0 11
+            extra=',"partial":true'
+            expected='"rx":0,"tx":1,'
+            ;;
+    esac
+    if stats620_call rollup "$mid" && grep -Fq "$expected" "$daily" &&
+        grep -Fq "\"name\":\"phone\"$extra}" "$daily"; then test_pass
+    else test_fail "日表丢失有效区间、零值或回卷状态"; fi
+done
+
 STATS620_BACKUPS=1
 stats620_log_done() {
     local n=0
