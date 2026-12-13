@@ -1822,7 +1822,10 @@ func buildDeviceFirewallPlan(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	marked, blocked := desiredFirewallDevices(hncDir, root, live, mac, mid, enableMark, enableBlock)
+	marked, blocked, err := desiredFirewallDevices(hncDir, root, live, mac, mid, enableMark, enableBlock)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	var ipv6 map[string][]string
 	var v6Err error
 	if need6 {
@@ -2409,110 +2412,6 @@ func ensureNativeIPv4StatsRule(iptBin, ip string) {
 
 // ── 二级子树持有者判定 (delay / sqm / app_qos / app_limits) 与跨层同步钩子 ─────
 
-func classIDStringForMid(mid int) string {
-	if mid == 1 {
-		return "100"
-	}
-	if mid >= 2 && mid <= 99 {
-		return strconv.Itoa(mid)
-	}
-	return ""
-}
-
-func stateFileHasDevClass(path, iface, cidStr string) bool {
-	if cidStr == "" {
-		return false
-	}
-	b, err := os.ReadFile(path)
-	if err != nil || len(b) == 0 {
-		return false
-	}
-	iface = strings.TrimSpace(iface)
-	for _, ln := range strings.Split(string(b), "\n") {
-		fs := strings.Fields(ln)
-		if len(fs) >= 2 && fs[1] == cidStr && (iface == "" || fs[0] == iface) {
-			return true
-		}
-	}
-	return false
-}
-
-func deviceHasAppLimitsForMAC(hncDir, iface, mac string, mid int) bool {
-	hncDir = strings.TrimSpace(hncDir)
-	if hncDir == "" {
-		return false
-	}
-	cidStr := classIDStringForMid(mid)
-	if cidStr != "" && stateFileHasDevClass(filepath.Join(hncDir, "run", "app_limits.devs"), iface, cidStr) {
-		return true
-	}
-	mac = strings.ToLower(strings.TrimSpace(mac))
-	if mac == "" {
-		return false
-	}
-	if b, err := os.ReadFile(filepath.Join(hncDir, "data", "app_limits.flat")); err == nil && len(b) > 0 {
-		for _, ln := range strings.Split(string(b), "\n") {
-			ln = strings.TrimSpace(ln)
-			if ln == "" || strings.HasPrefix(ln, "#") {
-				continue
-			}
-			fs := strings.Fields(ln)
-			if len(fs) >= 3 && strings.EqualFold(fs[0], mac) {
-				if v, pErr := strconv.ParseFloat(fs[2], 64); pErr == nil && v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
-					return true
-				}
-			}
-		}
-	}
-	if b, err := os.ReadFile(filepath.Join(hncDir, "data", "app_limits.json")); err == nil && len(b) > 0 {
-		var af AppLimitFile
-		if json.Unmarshal(b, &af) == nil {
-			for _, it := range af.Items {
-				if strings.EqualFold(strings.TrimSpace(it.MAC), mac) && it.DownMbps > 0 && !math.IsNaN(it.DownMbps) && !math.IsInf(it.DownMbps, 0) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func hasActiveAppLimitsState(hncDir string) bool {
-	hncDir = strings.TrimSpace(hncDir)
-	if hncDir == "" {
-		return false
-	}
-	if b, err := os.ReadFile(filepath.Join(hncDir, "run", "app_limits.devs")); err == nil && strings.TrimSpace(string(b)) != "" {
-		return true
-	}
-	if b, err := os.ReadFile(filepath.Join(hncDir, "data", "app_limits.flat")); err == nil && len(b) > 0 {
-		for _, ln := range strings.Split(string(b), "\n") {
-			ln = strings.TrimSpace(ln)
-			if ln != "" && !strings.HasPrefix(ln, "#") {
-				return true
-			}
-		}
-	}
-	if b, err := os.ReadFile(filepath.Join(hncDir, "data", "app_limits.json")); err == nil && len(b) > 0 {
-		var af AppLimitFile
-		if json.Unmarshal(b, &af) == nil {
-			for _, it := range af.Items {
-				if it.DownMbps > 0 && !math.IsNaN(it.DownMbps) && !math.IsInf(it.DownMbps, 0) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func markAppLimitsDirtyIfNeeded(hncDir string) error {
-	if !hasActiveAppLimitsState(hncDir) {
-		return nil
-	}
-	return triggerAppLimitApply(hncDir)
-}
-
 func syncNativeDataplaneSideEffects(hncDir, mac string) {
 	queueNativeSideEffects(hncDir, mac, true)
 }
@@ -2588,52 +2487,6 @@ func deviceActiveMarkInStore(hncDir, mac string) (int, bool) {
 	return mid, subtreeDeviceNeedsMark(hncDir, mac, mid, dm)
 }
 
-func readDeviceMapReadOnly(hncDir, mac string) map[string]interface{} {
-	if strings.TrimSpace(hncDir) == "" || strings.TrimSpace(mac) == "" {
-		return nil
-	}
-	if useNativeDataplane(hncDir) {
-		dm, _, _ := rulesStore.GetDeviceMap(hncDir, mac)
-		return dm
-	}
-	b, err := os.ReadFile(filepath.Join(hncDir, "data", "rules.json"))
-	if err != nil || len(b) == 0 {
-		return nil
-	}
-	var root map[string]interface{}
-	if json.Unmarshal(b, &root) != nil {
-		return nil
-	}
-	devs, _ := root["devices"].(map[string]interface{})
-	for k, v := range devs {
-		if strings.EqualFold(strings.TrimSpace(k), strings.TrimSpace(mac)) {
-			if dm, ok := v.(map[string]interface{}); ok {
-				return dm
-			}
-		}
-	}
-	return nil
-}
-
-// deviceHasNonDelaySecondaryOwner 供 actionDelayClear 在清除延迟时判定该设备是否仍持有
-// sqm / app_qos / app_limits 二级队列, 决定是否保留 HNC_MARK 与 1:<cid>(恢复默认 1000mbit)。
-func deviceHasNonDelaySecondaryOwner(hncDir, iface, mac string, mid int) bool {
-	rawDM := readDeviceMapReadOnly(hncDir, mac)
-	var cleanDM map[string]interface{}
-	if len(rawDM) > 0 {
-		cleanDM = make(map[string]interface{}, len(rawDM))
-		for k, v := range rawDM {
-			switch k {
-			case "delay_enabled", "delay_ms", "jitter_ms", "loss_pct":
-				continue
-			default:
-				cleanDM[k] = v
-			}
-		}
-	}
-	return deviceHasSecondaryQdiscOwner(hncDir, iface, mac, mid, cleanDM)
-}
-
 var (
 	nlResolveIfaceIndexFn  = nlIfaceIndexByName
 	nlDumpClassesForRuleFn = nlDumpHTBClassStats
@@ -2696,8 +2549,11 @@ func deleteDeviceRuleField(hncDir, mac, field string) {
 // limitDefaultChildRate 只跟踪已经存在的应用兜底子类。还没有建立子树的首次安装
 // 由应用限速重放负责。检查父设备，防止误改同号但不属于此设备的类。
 func limitDefaultChildRate(dir, iface, mac string, idx int, minor uint16, mid int, dm map[string]any) (uint64, error) {
-	if !deviceHasAppLimitsForMAC(dir, iface, mac, mid) || anyToRuleBool(dm["app_qos"]) ||
-		stateFileHasDevClass(filepath.Join(dir, "run", "app_qos.state"), iface, classIDStringForMid(mid)) {
+	a, err := readAppOwners(dir)
+	if err != nil {
+		return 0, err
+	}
+	if !a.limited(iface, mac, mid) || a.priority(iface, mid, dm) {
 		return 0, nil
 	}
 	return readLimitDefaultChild(idx, minor, mid)

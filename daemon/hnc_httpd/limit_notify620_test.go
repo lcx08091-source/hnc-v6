@@ -61,7 +61,7 @@ func TestLimitNotify620ReceiptScope(t *testing.T) {
 }
 
 func TestLimitNotify620ManualBaseline(t *testing.T) {
-	for _, mode := range []string{"notification", "reconcile", "stale", "rollback", "other-error", "unknown", "not-reconciled"} {
+	for _, mode := range []string{"notification", "config", "reconcile", "stale", "rollback", "other-error", "unknown", "not-reconciled"} {
 		t.Run(mode, func(t *testing.T) {
 			f := policyNight(t, true)
 			f.tickExpect(at(28, 22, 0), 1, "临时规则")
@@ -73,8 +73,11 @@ func TestLimitNotify620ManualBaseline(t *testing.T) {
 			r := actionResp{Error: "partial", Status: actionStatusPartial, Steps: map[string]string{"readback": actionStepVerified, "app_limits": actionStepFailed}}
 			want := limitRule{DownKbit: 10000, UpKbit: 5000}
 			switch mode {
-			case "notification", "reconcile":
+			case "notification", "config", "reconcile":
 				want = f.rules[tMAC]
+				if mode == "config" {
+					r.Steps = map[string]string{"config": actionStepVerified, "app_limits": actionStepFailed}
+				}
 				if mode == "reconcile" {
 					r.Steps = map[string]string{"reconcile": actionStepVerified}
 				}

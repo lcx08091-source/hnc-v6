@@ -111,8 +111,9 @@ func confirmedManualRate(action string, p map[string]string, o limitObservation)
 // manualResult 只接收 dispatchAction 的手动动作。策略内部直接调执行器，
 // 不会进入这里。调用者仍持 actionMu，先记录手动意图再允许下一轮调度。
 func (c *limitCtl) manualResult(action string, p map[string]string, r actionResp) actionResp {
+	committed := r.Steps["readback"] == actionStepVerified || r.Steps["config"] == actionStepVerified
 	partialRate := (action == "rule_set" || action == "rule_clear") && r.Status == actionStatusPartial &&
-		(r.Steps["reconcile"] == actionStepVerified || r.Steps["readback"] == actionStepVerified && r.Steps["app_limits"] == actionStepFailed)
+		(r.Steps["reconcile"] == actionStepVerified || committed && r.Steps["app_limits"] == actionStepFailed)
 	if c == nil || !r.OK && !partialRate {
 		return r
 	}

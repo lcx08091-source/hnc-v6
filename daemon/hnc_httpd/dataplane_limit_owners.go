@@ -1,9 +1,6 @@
 package main
 
 import (
-	"path/filepath"
-	"strings"
-
 	"hnc.io/dpid/dataplan"
 )
 
@@ -24,17 +21,9 @@ func deviceHasSecondaryQdiscOwner(hncDir, iface, mac string, mid int, dm map[str
 }
 
 func deviceHasApplicationOwner(hncDir, iface, mac string, mid int, dm map[string]any) bool {
-	if anyToRuleBool(dm["app_qos"]) {
-		return true
-	}
-	if strings.TrimSpace(hncDir) == "" {
-		return false
-	}
-	if deviceHasAppLimitsForMAC(hncDir, iface, mac, mid) {
-		return true
-	}
-	cid := classIDStringForMid(mid)
-	return cid != "" && stateFileHasDevClass(filepath.Join(hncDir, "run", "app_qos.state"), iface, cid)
+	a, err := readAppOwners(hncDir)
+	// 只读判断发生错误时保护父类。实际写入入口显式返回冲突。
+	return err != nil || a.holds(iface, mac, mid, dm)
 }
 
 // tc_leaf_aqm=off 只关闭默认叶子。调速时不能把用户明确选用的

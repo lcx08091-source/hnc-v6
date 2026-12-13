@@ -28,6 +28,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"math"
@@ -191,15 +192,34 @@ func loadAppLimits(hncDir string) AppLimitFile {
 const appLimitConfigMaxBytes = 1 << 20
 
 func readAppLimits(hncDir string) (AppLimitFile, error) {
-	b, err := readDPIRulesFile(filepath.Join(hncDir, appLimitsJSONRelPath), appLimitConfigMaxBytes)
+	b, err := readStatusFile(filepath.Join(hncDir, appLimitsJSONRelPath), appLimitConfigMaxBytes)
 	if os.IsNotExist(err) {
 		return AppLimitFile{Version: 1, Items: []AppLimitItem{}}, nil
 	}
 	if err != nil {
 		return AppLimitFile{}, err
 	}
+	return decodeAppLimits(b)
+}
+
+// 缺省的旧字段允许沿用零值，显式 null 不能被当成关闭限速或版本 0。
+// 与脚本一致，旧版大小写可兼容，重复字段（含大小写别名）应拒绝。
+var appLimitNumbers = jsonv2.WithUnmarshalers(jsonv2.JoinUnmarshalers(
+	jsonv2.UnmarshalFunc(func(b []byte, v *float64) error {
+		n, err := strconv.ParseFloat(string(b), 64)
+		*v = n
+		return err
+	}),
+	jsonv2.UnmarshalFunc(func(b []byte, v *int) error {
+		n, err := strconv.Atoi(string(b))
+		*v = n
+		return err
+	}),
+))
+
+func decodeAppLimits(b []byte) (AppLimitFile, error) {
 	var f *AppLimitFile
-	if err := json.Unmarshal(b, &f); err != nil {
+	if err := jsonv2.Unmarshal(b, &f, appLimitNumbers, jsonv2.MatchCaseInsensitiveNames(true), json.MatchCaseSensitiveDelimiter(true)); err != nil {
 		return AppLimitFile{}, err
 	}
 	if f == nil || f.Version < 0 || f.Version > 1 {

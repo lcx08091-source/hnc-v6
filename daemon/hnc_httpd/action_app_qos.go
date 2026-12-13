@@ -14,8 +14,6 @@ package main
 import (
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -55,31 +53,6 @@ func rollbackAppQoS(dir, mac string, mid int, prior map[string]any) error {
 		}
 		return nil
 	})
-}
-
-// deviceAppQosOn rules.json 里该设备是否开着 app_qos。
-func deviceAppQosOn(hncDir, mac string) bool {
-	b, err := os.ReadFile(filepath.Join(hncDir, "data", "rules.json"))
-	if err != nil {
-		return false
-	}
-	var r struct {
-		Devices map[string]map[string]interface{} `json:"devices"`
-	}
-	if json.Unmarshal(b, &r) != nil {
-		return false
-	}
-	for k, d := range r.Devices {
-		if strings.EqualFold(k, mac) {
-			switch v := d["app_qos"].(type) {
-			case bool:
-				return v
-			case string:
-				return strings.EqualFold(strings.TrimSpace(v), "true")
-			}
-		}
-	}
-	return false
 }
 
 func numFieldGT0(v interface{}) bool {

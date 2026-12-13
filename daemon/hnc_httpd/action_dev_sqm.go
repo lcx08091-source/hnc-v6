@@ -27,7 +27,7 @@ func actionDeviceSQMSet(hncDir string, p map[string]string) actionResp {
 	if d == nil {
 		return r
 	}
-	conflict := delayLeafConflict(hncDir, "", d.mac, d.mid).Error != ""
+	conflict := d.owners.holds("", d.mac, d.mid, d.before)
 	if enabled && conflict {
 		return actionResp{Error: "conflict", Status: actionStatusFailed, Detail: "该设备正在使用单应用限速或应用优先级，请先关闭这些功能。"}
 	}

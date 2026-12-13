@@ -201,6 +201,9 @@ func scriptSetLimit(dir, mac, down, up, targetUp string, wantDown, wantUp, block
 	if !(limitWrite{expected: expected}).matches(prev) {
 		return actionResp{Error: "conflict", Status: actionStatusFailed, Detail: errLimitChanged.Error()}
 	}
+	if _, err := readAppOwners(dir); err != nil {
+		return appOwnerConflict()
+	}
 	rc, out := runBin(dir, "apply_device_rule.sh", "limit", mac, down, up, targetUp)
 	rulesStore.Invalidate(dir)
 	if rc != 0 {
@@ -248,6 +251,9 @@ func scriptSetLimit(dir, mac, down, up, targetUp string, wantDown, wantUp, block
 }
 
 func scriptClearLimit(dir, mac string) actionResp {
+	if _, err := readAppOwners(dir); err != nil {
+		return appOwnerConflict()
+	}
 	// 脚本可能移除 mark_id，必须在写入前记录旧队列的身份。
 	target := captureClearTarget(dir, mac)
 	if target.iface != "" && target.mid > 0 {

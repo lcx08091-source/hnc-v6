@@ -109,10 +109,22 @@ func atoiClamp(s string, min, max int) (int, bool) {
 // 普通整机限速调整的是 HTB 父类速率，可以与 netem 共存。单应用限速和
 // 应用优先级需要把同一父类变为内部节点，此时不能再给设备本身挂 netem。
 func delayLeafConflict(hncDir, iface, mac string, mid int) actionResp {
-	if deviceHasAppLimitsForMAC(hncDir, iface, mac, mid) {
+	a, err := readAppOwners(hncDir)
+	if err != nil {
+		return appOwnerConflict()
+	}
+	dm, _, err := rulesStore.limitDeviceAndSlot(hncDir, mac)
+	if err != nil {
+		return actionResp{Error: "rules read failed", Detail: err.Error()}
+	}
+	return a.delayConflict(iface, mac, mid, dm)
+}
+
+func (a appOwners) delayConflict(iface, mac string, mid int, dm map[string]any) actionResp {
+	if a.limited(iface, mac, mid) {
 		return actionResp{Error: "conflict", Detail: "该设备已启用单应用限速。请先清除单应用限速，再开启弱网模拟。整机限速可以保留。"}
 	}
-	if deviceAppQosOn(hncDir, mac) || stateFileHasDevClass(filepath.Join(hncDir, "run", "app_qos.state"), iface, classIDStringForMid(mid)) {
+	if a.priority(iface, mid, dm) {
 		return actionResp{Error: "conflict", Detail: "该设备已启用按应用分优先级。请先关闭它，再开启弱网模拟。"}
 	}
 	return actionResp{}
@@ -151,7 +163,7 @@ func actionDelaySet(hncDir string, p map[string]string) actionResp {
 	if d == nil {
 		return r
 	}
-	if conflict := delayLeafConflict(hncDir, "", d.mac, d.mid); conflict.Error != "" {
+	if conflict := d.owners.delayConflict("", d.mac, d.mid, d.before); conflict.Error != "" {
 		return conflict
 	}
 	if supported, known := tcHTBSupported(hncDir); known && !supported {
@@ -208,7 +220,11 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 		return r
 	}
 	hasLimit := anyToRuleBool(d.before["limit_enabled"]) || deviceHasPositiveLimit(hncDir, d.mac)
-	hasSecondary := deviceHasNonDelaySecondaryOwner(hncDir, d.iface, d.mac, d.mid)
+	owners, err := readAppOwners(hncDir)
+	if err != nil {
+		return appOwnerConflict()
+	}
+	hasSecondary := anyToRuleBool(d.before["sqm_enabled"]) || owners.holds(d.iface, d.mac, d.mid, d.before)
 	var sqm actionResp
 	if hasLimit || hasSecondary {
 		rc, out := d.apply(delayTarget{})
@@ -258,7 +274,13 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 		notifyOffloadLimit(hncDir, d.mac, false)
 	}
 	if hasSecondary {
-		markAppLimitsDirtyIfNeeded(hncDir)
+		if err := markAppLimitsDirtyIfNeeded(hncDir); err != nil {
+			r := actionResp{Status: actionStatusPartial, Error: "partial", Detail: "弱网已清除，应用队列未能收到更新通知。"}.withStep("readback", actionStepVerified).withStep("app_limits", actionStepFailed)
+			if markLimitRepair(hncDir) != nil {
+				return r.withStep("repair", actionStepFailed)
+			}
+			return r.withStep("repair", actionStepPending)
+		}
 	}
 	if sqm.Status == actionStatusPartial {
 		sqm.Detail = "弱网模拟已清除。" + sqm.Detail

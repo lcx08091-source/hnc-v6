@@ -18,6 +18,7 @@ type delayChange struct {
 	mid                   int
 	newMID, unmarked      bool
 	before                map[string]interface{}
+	owners                appOwners
 	old                   delayTarget
 	oldMode               string
 	stateFile             os.FileInfo
@@ -34,7 +35,11 @@ func startDelayChange(dir, mac string) (*delayChange, actionResp) {
 	if err != nil {
 		return nil, actionResp{Error: "rules read failed", Detail: err.Error()}
 	}
-	d := &delayChange{dir: dir, mac: mac, before: dm}
+	owners, err := readAppOwners(dir)
+	if err != nil {
+		return nil, appOwnerConflict()
+	}
+	d := &delayChange{dir: dir, mac: mac, before: dm, owners: owners}
 	d.old, err = savedDelayTarget(dm)
 	if err != nil {
 		return nil, actionResp{Error: "rules read failed", Detail: err.Error()}

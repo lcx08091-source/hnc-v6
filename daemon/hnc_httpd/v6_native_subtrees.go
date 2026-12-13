@@ -1236,7 +1236,10 @@ func buildFirewallPayloadsWithIPv6(hncDir string, root map[string]any, liveIPv4 
 			return nil, nil
 		}
 	}
-	marked, blocked := desiredFirewallDevices(hncDir, root, liveIPv4, "", 0, false, false)
+	marked, blocked, err := desiredFirewallDevices(hncDir, root, liveIPv4, "", 0, false, false)
+	if err != nil {
+		return nil, nil
+	}
 	if liveIPv6 == nil && (len(marked) > 0 || len(blocked) > 0) && v6DumpIPv6NeighborsFn != nil {
 		if iface := readHotspotIfaceName(hncDir); iface != "" {
 			if idx, err := v6ResolveIfaceIndexFn(iface); err == nil && idx > 0 {

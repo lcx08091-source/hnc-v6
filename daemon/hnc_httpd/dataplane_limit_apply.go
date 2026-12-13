@@ -105,6 +105,12 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		return nil
 	}
 	write.current = current
+	owners, err := readAppOwners(dir)
+	if err != nil {
+		res.Precondition = appOwnerConflict().Detail
+		res.Cause = err.Error()
+		return res
+	}
 	ip, online, liveErr := currentLimitClient(dir, iface, mac)
 	if liveErr != nil && !write.enabled {
 		// 尚未下发任何操作，不能误报回滚失败，也不应走脚本二次变更。
@@ -129,7 +135,13 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 			res.mark(limitStepUp, actionStepPending)
 		} else {
 			res.Detail = "limit cleared (offline)"
-			markAppLimitsDirtyIfNeeded(dir)
+			if err := markAppLimitsDirtyIfNeeded(dir); err != nil {
+				res.OK = false
+				res.PendingRepair = true
+				res.Cause = "限速配置已清除，通知应用队列失败: " + err.Error()
+				res.mark("config", actionStepVerified)
+				res.mark("app_limits", actionStepFailed)
+			}
 		}
 		return res
 	}
@@ -222,7 +234,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		return res
 	}
 	mark, mask := readDeviceMarkSpec(dir, mid)
-	apps, sharedUp := deviceHasApplicationOwner(dir, iface, mac, mid, dm), deviceHasUplinkQdiscOwner(dm)
+	apps, sharedUp := owners.holds(iface, mac, mid, dm), deviceHasUplinkQdiscOwner(dm)
 	sharedDn := apps || sharedUp
 	blocked := rulesStore.IsBlacklisted(dir, mac)
 

@@ -123,6 +123,15 @@ type fwDevSnapshot struct {
 }
 
 func subtreeDeviceNeedsMark(dir, mac string, mid int, dm map[string]any) bool {
+	a, err := readAppOwners(dir)
+	// 无法核对应用持有者时不主动释放有效的已有编号。
+	if err != nil {
+		return mid >= 1 && mid <= 99
+	}
+	return a.needsMark(mac, mid, dm)
+}
+
+func (a appOwners) needsMark(mac string, mid int, dm map[string]any) bool {
 	if mid < 1 || mid > 99 {
 		return false
 	}
@@ -130,12 +139,16 @@ func subtreeDeviceNeedsMark(dir, mac string, mid int, dm map[string]any) bool {
 		(numFieldGT0(dm["down_mbps"]) || numFieldGT0(dm["up_mbps"])) {
 		return true
 	}
-	return deviceHasSecondaryQdiscOwner(dir, "", mac, mid, dm)
+	return deviceHasUplinkQdiscOwner(dm) || a.holds("", mac, mid, dm)
 }
 
 // 全量恢复和单设备写入必须使用同一套归属和启用语义。
 // 单设备请求仅覆盖目标设备的策略，不改变其已核实的地址。
-func desiredFirewallDevices(dir string, root map[string]any, addresses map[string]string, target string, mid int, mark, block bool) ([]fwDevSnapshot, []fwDevSnapshot) {
+func desiredFirewallDevices(dir string, root map[string]any, addresses map[string]string, target string, mid int, mark, block bool) ([]fwDevSnapshot, []fwDevSnapshot, error) {
+	a, err := readAppOwners(dir)
+	if err != nil {
+		return nil, nil, err
+	}
 	live := exclusiveFirewallIPv4(addresses)
 	marks := make(map[string]int)
 	denied := make(map[string]bool)
@@ -147,7 +160,7 @@ func desiredFirewallDevices(dir string, root map[string]any, addresses map[strin
 			continue
 		}
 		id := anyToRuleInt(d["mark_id"])
-		if subtreeDeviceNeedsMark(dir, mac, id, d) {
+		if a.needsMark(mac, id, d) {
 			marks[mac] = id
 		}
 	}
@@ -189,7 +202,7 @@ func desiredFirewallDevices(dir string, root map[string]any, addresses map[strin
 	}
 	sort.Slice(marked, func(i, j int) bool { return marked[i].mac < marked[j].mac })
 	sort.Slice(blocked, func(i, j int) bool { return blocked[i].mac < blocked[j].mac })
-	return marked, blocked
+	return marked, blocked, nil
 }
 
 func renderDeviceFirewall(hncDir string, markedList, blockedList []fwDevSnapshot, liveIPv6 map[string][]string, rejectDropFallback bool) ([]byte, []byte) {

@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,16 +26,48 @@ func readRestoreAppLimits(dir string) (AppLimitFile, error) {
 	if sourceErr != nil && !os.IsNotExist(sourceErr) {
 		return f, sourceErr
 	}
-	flat, e := readDPIRulesFile(filepath.Join(dir, appLimitsFlatRelPath), appLimitConfigMaxBytes)
+	flat, e := readStatusFile(filepath.Join(dir, appLimitsFlatRelPath), appLimitConfigMaxBytes)
 	if e != nil && !os.IsNotExist(e) {
 		return f, e
 	}
 	if sourceErr == nil {
-		if e == nil && strings.TrimSpace(string(flat)) != strings.TrimSpace(string(appLimitFlatBytes(f))) {
-			return f, errors.New("应用限速配置与脚本清单未同步")
+		if e == nil {
+			old, err := parseAppLimitFlat(flat)
+			if err != nil {
+				return f, err
+			}
+			if !sameActiveAppLimits(f, old) {
+				return f, errors.New("应用限速配置与脚本清单未同步")
+			}
 		}
 		return f, nil
 	}
+	return parseAppLimitFlat(flat)
+}
+
+// 两边都已校验唯一性。只比较生效的应用与速率，重建顺序始终以 JSON 为准。
+func sameActiveAppLimits(f, flat AppLimitFile) bool {
+	active := make(map[string]float64, len(flat.Items))
+	for _, it := range flat.Items {
+		active[appLimitOwnerKey(it.MAC, it.AppID)] = it.DownMbps
+	}
+	for _, it := range f.Items {
+		if it.DownMbps <= 0 {
+			continue
+		}
+		key := appLimitOwnerKey(it.MAC, it.AppID)
+		if active[key] != it.DownMbps {
+			return false
+		}
+		delete(active, key)
+	}
+	return len(active) == 0
+}
+
+var appFlatNumber = regexp.MustCompile(`^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$`)
+
+func parseAppLimitFlat(flat []byte) (AppLimitFile, error) {
+	f := AppLimitFile{Version: 1, Items: []AppLimitItem{}}
 	seen := map[string]bool{}
 	for _, line := range strings.Split(string(flat), "\n") {
 		line = strings.TrimSpace(line)
@@ -48,7 +81,7 @@ func readRestoreAppLimits(dir string) (AppLimitFile, error) {
 		mac := canonMAC(fields[0])
 		key := appLimitOwnerKey(mac, fields[1])
 		rate, e := strconv.ParseFloat(fields[2], 64)
-		if mac == "" || !validAppID(fields[1]) || seen[key] || e != nil || math.IsNaN(rate) || rate <= 0 || rate > 10000 {
+		if mac == "" || !validAppID(fields[1]) || seen[key] || e != nil || !appFlatNumber.MatchString(fields[2]) || math.IsNaN(rate) || rate <= 0 || rate > 10000 {
 			return f, errors.New("旧版应用限速配置非法或重复")
 		}
 		seen[key] = true
