@@ -406,6 +406,7 @@ ensure_ifb_root_v1() {
 
 ensure_ingress_mirred_v1() {
     local iface=$1 idx
+    [ "${2:-}" = initialized ] || tc_adopt_legacy_mirred "$iface" || return 1
     tc_register_dev "$iface" || return 1
     idx=$(tc_ifindex "$iface") || return 1
     ensure_ifb_root_v1 || return 1
@@ -635,7 +636,7 @@ tc_htb_cleanup_plan() {
         function nested(c,p,  mid){
             mid=id[p]
             return (c~/^1:9[0-9][0-9a-f][0-9a-f]$/ && c!="1:9999" && c!="1:9990") ||
-                c==sprintf("1:%x",40448+mid) || c==sprintf("1:%x",40960+mid*4) ||
+                c==sprintf("1:%x",40448+mid) || c==sprintf("1:%x",40963+mid*4) ||
                 c==sprintf("1:%x",40961+mid*4) || c==sprintf("1:%x",40962+mid*4)
         }
         BEGIN{
@@ -828,7 +829,7 @@ tc_cleanup_one() {
     if [ "$dev" = "$IFB_IFACE" ]; then
         if tc_ifb_in_use "$idx"; then return 0; fi
     else
-        tc_cleanup_ingress "$dev" "$idx" || return 1
+        tc_adopt_legacy_mirred "$dev" && tc_cleanup_ingress "$dev" "$idx" || return 1
     fi
     tc_cleanup_htb "$dev" "$idx" || return 1
     if [ "$dev" = "$IFB_IFACE" ] && [ "$idx" = "$(tc_ifindex "$dev")" ]; then
@@ -845,4 +846,29 @@ tc_cleanup_one() {
         fi
     fi
     tc_forget_generation "$dev" "$idx"
+}
+
+# 升级前没有单独记录 mirred。仅认领同代自建 AP 根 + 自建 IFB 根、
+# 没有新格式使用记录且整组旧优先级签名唯一的路径。复用系统根时一律不推断。
+tc_adopt_legacy_mirred() {
+    local dev=$1 idx marker dump n row
+    idx=$(tc_ifindex "$dev") || return 0
+    marker="$HNC_DIR/run/tc_mirred_$dev.$idx"
+    [ ! -e "$marker" ] && [ ! -e "$HNC_DIR/run/tc_ifb_user_$dev.$idx" ] || return 0
+    tc_htb_owned "$dev" && tc_htb_owned "$IFB_IFACE" || return 0
+    dump=$(tc_ingress_rules "$dev") || return 1
+    n=$(printf '%s\n' "$dump" | awk 'tolower($0)~/mirred.*redirect/{n++}END{print n+0}')
+    case "$n" in
+        0) return 0 ;;
+        1)
+            if [ "$(tc_read_mirred "$dump" 2)" = "all matchall" ]; then row='2 all matchall'
+            elif [ "$(tc_read_mirred "$dump" 1)" = "all matchall" ]; then row='1 all matchall'
+            else return 1; fi ;;
+        2)
+            [ "$(tc_read_mirred "$dump" 2)" = "ip u32" ] &&
+                [ "$(tc_read_mirred "$dump" 3)" = "ipv6 u32" ] || return 1
+            row=$(printf '2 ip u32\n3 ipv6 u32') ;;
+        *) return 1 ;;
+    esac
+    tc_save_marker "$marker" "$row"
 }

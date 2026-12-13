@@ -2002,13 +2002,13 @@ init_tc() {
         echo "TC_INIT_MODE=unsupported"
         return 0
     fi
-    tc_register_dev "$iface" && tc_ensure_root "$iface" || {
+    tc_adopt_legacy_mirred "$iface" && tc_register_dev "$iface" && tc_ensure_root "$iface" || {
         log_error "init_tc: HTB root or base classes unavailable on $iface"
         return 1
     }
     disable_offload "$iface"
     # 接口变化后的重试归 watchdog 调度，不在锁外留可能改写下一代接口的后台进程。
-    if uplink_supported_runtime && ensure_ingress_mirred_v1 "$iface"; then
+    if uplink_supported_runtime && ensure_ingress_mirred_v1 "$iface" initialized; then
         echo "TC_INIT_MODE=full"
     else
         log "init_tc: no verified IFB route on $iface; using downlink and police fallback"
