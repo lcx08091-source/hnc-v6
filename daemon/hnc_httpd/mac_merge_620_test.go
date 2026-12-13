@@ -157,3 +157,78 @@ func TestMAC620DamagedArchiveKeepsAliasAndOriginal(t *testing.T) {
 		t.Fatalf("tampered archive consumed %+v", r)
 	}
 }
+
+func TestMAC620OfflineWriteFailureRetainsRetry(t *testing.T) {
+	dir, s, ops := mmFixture(t)
+	if r := merge620(s); !r.OK {
+		t.Fatal(r)
+	}
+	before := filterRead(t, macMergeArchivesPath(dir))
+	oldState := filterRead(t, s.limitCtl.statePath())
+	ops.failOn["persist_offline_rule "+mmOld] = true
+	if r := unmerge620(s, mmNew); r.OK || r.Status != "partial" || r.stepState("config") != "unknown" || loadMACAliases(dir)[mmOld] != mmNew || filterRead(t, macMergeArchivesPath(dir)) != before || filterRead(t, s.limitCtl.statePath()) != oldState {
+		t.Fatalf("failed unmerge consumed recovery records %+v", r)
+	}
+	delete(ops.failOn, "persist_offline_rule "+mmOld)
+	if r := unmerge620(s, mmNew); !r.OK || loadMACAliases(dir)[mmOld] != "" {
+		t.Fatalf("retry failed %+v", r)
+	}
+}
+func TestMAC620RollbackFailureIsVisible(t *testing.T) {
+	_, s, ops := mmFixture(t)
+	macMergeFailStep = "device_names"
+	ops.failOn["rule_clear "+mmNew] = true
+	r := merge620(s)
+	if r.OK || r.Status != "partial" || r.stepState("rollback") != "failed" || strings.Contains(r.Detail, "已回滚") {
+		t.Fatalf("failed rollback presented as complete %+v", r)
+	}
+}
+func TestMAC620FailedAliasReleaseCannotChargeTwice(t *testing.T) {
+	dir, s, _ := mmFixture(t)
+	if r := merge620(s); !r.OK {
+		t.Fatal(r)
+	}
+	c := s.limitCtl
+	c.mu.Lock()
+	c.st.Devices[mmNew].Usage.DayBytes += 700
+	before := c.st.Devices[mmNew].Usage.DayBytes
+	if err := c.saveStateLocked(time.Now(), true); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Unlock()
+	oldState, oldPol := filterRead(t, c.statePath()), filterRead(t, c.policyPath())
+	macMergeFailStep = "unmerge_alias"
+	r := unmerge620(s, mmNew)
+	if r.OK || r.Status != "partial" || loadMACAliases(dir)[mmOld] != mmNew || filterRead(t, c.statePath()) != oldState || filterRead(t, c.policyPath()) != oldPol {
+		t.Fatalf("alias failure did not preserve accounting %+v", r)
+	}
+	c.mu.Lock()
+	actual := c.st.Devices[mmNew].Usage.DayBytes
+	c.mu.Unlock()
+	if actual != before {
+		t.Fatal("usage was deducted before alias commit", actual, before)
+	}
+	macMergeFailStep = ""
+	if r := unmerge620(s, mmNew); !r.OK {
+		t.Fatal(r)
+	}
+	c.mu.Lock()
+	actual = c.st.Devices[mmNew].Usage.DayBytes
+	c.mu.Unlock()
+	if actual != 1<<20+700 {
+		t.Fatal("usage not transferred exactly once", actual)
+	}
+}
+func TestMAC620ChainedAliasesRestorePriorOwner(t *testing.T) {
+	dir, s, _ := mmFixture(t)
+	const old = "aa:aa:aa:aa:aa:02"
+	if err := saveMACAliases(dir, map[string]string{old: mmOld}); err != nil {
+		t.Fatal(err)
+	}
+	if r := merge620(s); !r.OK || loadMACAliases(dir)[old] != mmNew {
+		t.Fatal(r, loadMACAliases(dir))
+	}
+	if r := unmerge620(s, mmNew); !r.OK || loadMACAliases(dir)[old] != mmOld {
+		t.Fatal("chain was not restored", r, loadMACAliases(dir))
+	}
+}
