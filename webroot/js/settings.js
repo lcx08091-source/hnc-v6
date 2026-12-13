@@ -319,7 +319,7 @@ S.alertCfg = null; S.sla = null; S.metrics = null; S.tokens = null; S.runStatus 
 function loadSettingsData() {
   return Promise.all([
     loadConfig().catch(function () {}),
-    api.getSafe('/api/alert_config', null, null).then(function (r) { S.alertCfg = r; }),
+    loadAlertConfig().catch(function () {}),
     api.getSafe('/api/sla', null, null).then(function (r) { S.sla = r; }),
     api.getSafe('/api/metrics', null, null).then(function (r) { S.metrics = r; }),
     api.getSafe('/api/iface_info', null, null).then(function (r) { S.ifaceInfo = r; }),
@@ -552,6 +552,10 @@ function setVaultRowsHtml() {
 function renderSettings(anim1) {
   var c = S.cfg || {}, ac = S.alertCfg || {}, mq = ac.monthly_quota || {}, an = ac.anomaly_traffic || {}, ud = ac.unknown_device || {}, sla = S.sla || {}, rs = S.runStatus || {};
   var guardView = offloadPresentation();
+  var cfgIssue = S.cfgError || (!configSnapshotValid(c) ? '配置尚未读取' : '');
+  var alertIssue = S.alertCfgError || (!S.alertCfg ? '告警配置尚未读取' : '');
+  var retryConfig = cfgIssue ? sBtn(['orange', 'refresh'], '配置状态未确认', esc(cfgIssue), 'cfg-retry', '重新读取') : '';
+  var retryAlerts = alertIssue ? sBtn(['orange', 'refresh'], '告警设置未确认', esc(alertIssue), 'alert-retry', '重新读取') : '';
   var gsOn = c.global_shaper_enabled === true, hsAuto = c.hotspot_autostart === true, lv = S.live || {};
   var flowSt = setDualFlowStats(lv, rs), tempSt = setDualTempStats(lv, rs);
   var groups = [];
@@ -605,6 +609,7 @@ function renderSettings(anim1) {
     powerFold() +
     sFold('caps', ['gray', 'flask'], '兼容性能力', 'tc / IFB / netem / 队列 / 启动器', '<dl class="kv">' + Object.keys(S.caps || {}).filter(function (k) { var v = S.caps[k]; return v === null || typeof v !== 'object'; }).sort().map(function (k) { var v = S.caps[k]; return '<dt>' + esc(k) + '</dt><dd style="color:' + (v === true ? 'var(--badge-ok)' : v === false ? 'var(--badge-red)' : 'inherit') + '">' + esc(v == null || v === 'unknown' ? '未知 · 待重测' : String(v)) + '</dd>'; }).join('') + '</dl>', val(capsSummary()))]);
   var rUrl = remoteUrl(), remOn = c.remote_enabled === true;
+  var tokenRows = sFold('tokens', ['gray', 'dev'], '已授权设备', '管理能远程访问的设备' + (IS_LOCAL ? '' : ' · 撤销只能在本机操作'), '<div id="tokens-list" class="note">展开后加载</div>');
   groups.push(['远程访问', (IS_LOCAL ? sItem(['blue', 'globe'], '启用远程访问服务', '开启后 :8443 监听，热点内其他设备可用浏览器访问（约 1 分钟生效）', toggle(remOn, 'data-set="remote" aria-label="远程访问服务"')) : sItem(['blue', 'globe'], '远程访问服务', '你正在通过远程访问使用 HNC；开关只能在本机 WebUI 里改', val('已开启', 'ok'))) +
     (remOn || !IS_LOCAL ? '<div class="row">' + gi('gray', 'link') + '<span class="tx"><div class="t">访问地址</div><div class="s mono">' + esc(rUrl || '无法获取本机 IP · 请确认热点已开启') + '</div></span>' + (rUrl ? '<button class="linkish" data-act="url-copy">复制</button><button class="linkish" data-act="url-share">分享</button>' : '') + '</div>' : '') +
     (IS_LOCAL ? sItem(['purple', 'lock'], '远程 PIN 配对鉴权', '安全基线常驻保护 · 局域网浏览器首次访问必须验证 6 位配对码', val('强制开启', 'ok')) : '') +
@@ -614,7 +619,7 @@ function renderSettings(anim1) {
       '<label class="field" style="margin-top:10px">白名单（MAC 或 IP，逗号分隔，最多 32 个）' + inp('webacc-macs', (c.webui_access.macs || []).join(', '), '', 'placeholder="aa:bb:cc:dd:ee:ff, 192.168.43.25"') + '</label>' +
       '<div class="note">在防火墙层直接断开不允许的设备；蜂窝网络上任何模式都连不上。本机和 KSU 里的 WebUI 永远可用。设置会把你自己锁在外面时会被拒绝。' + (c.webui_access.firewall ? '<br>防火墙状态：' + esc(c.webui_access.firewall) : '') + '</div>' +
       '<button class="btn pri wide press" data-act="webacc-save">保存</button>', val({ all: '全部', allowlist: '白名单', local_only: '仅本机' }[c.webui_access.mode || 'all'] || '—')) : '') +
-    sFold('tokens', ['gray', 'dev'], '已授权设备', '管理能远程访问的设备' + (IS_LOCAL ? '' : ' · 撤销只能在本机操作'), '<div id="tokens-list" class="note">展开后加载</div>')]);
+    tokenRows]);
   groups.push(['运行状态',
     sItem(['cyan', 'link'], '活跃连接分流', '热点转发流与本机应用套接字正交分离（关热点不影响本机计数）', val(esc(flowSt.text), flowSt.hs > 0 || flowSt.host > 0 ? 'ok' : '')) +
     sItem(['orange', 'thermo'], '真实机身与电池温度', esc(tempSt.sub), val(esc(tempSt.label), tempSt.cls)) +
@@ -633,18 +638,18 @@ function renderSettings(anim1) {
   groups.push(['维护', setVaultRowsHtml() +
     (localControlAvailable() ? sBtn(['orange', 'bolt'], '暂停 HNC', '保留配置并停止网络管控，可从本机模块管理器恢复', 'svc-pause', '暂停', 'warn') : '') +
     sBtn(['blue', 'refresh'], '重启 HNC 服务', '重新启动所有后台管控与识别服务（已设好的规则不会丢失，耗时约几秒）', 'svc-restart', '重启', 'danger') +
-    sFold('ttl', ['orange', 'refresh'], '离线规则自动清理', num(c.stale_rule_ttl_days, 30) ? '设备离线超过 ' + num(c.stale_rule_ttl_days, 30) + ' 天后，自动删掉它的限速/延迟规则' : '已关闭 · 离线设备的规则永久保留',
+    (retryConfig || sFold('ttl', ['orange', 'refresh'], '离线规则自动清理', num(c.stale_rule_ttl_days, 30) ? '设备离线超过 ' + num(c.stale_rule_ttl_days, 30) + ' 天后，自动删掉它的限速/延迟规则' : '已关闭 · 离线设备的规则永久保留',
       '<div style="display:flex;gap:8px"><span class="box" style="flex:1"><input id="ttl-days" type="number" min="0" max="3650" value="' + num(c.stale_rule_ttl_days, 30) + '"><span class="u">天</span></span><button class="btn pri press" data-act="ttl-save">保存</button></div><div class="note">填 0 = 永不自动清理。黑名单不受影响。</div>',
-      val(num(c.stale_rule_ttl_days, 30) ? num(c.stale_rule_ttl_days, 30) + ' 天' : '关闭')) +
+      val(num(c.stale_rule_ttl_days, 30) ? num(c.stale_rule_ttl_days, 30) + ' 天' : '关闭'))) +
     sBtn(['orange', 'trash'], '清理缓存', 'hostname_cache · dev_class_cache', 'cache-clear', '清理', 'warn') +
     sBtn(['green', 'down'], '导出规则', '复制 rules.json（限速/延迟/黑名单/模板）', 'rules-json', '导出') +
     sBtn(['cyan', 'doc'], 'JSON 健康面板', 'rules / devices / tokens 的完整性与备份', 'json-health', '打开') +
     sBtn(['purple', 'down'], '导出诊断包', '快照、配置、日志尾部和 tc/iptables/ip 状态', 'debug-bundle', '导出')]);
   // 应用识别与 DNS 策略 —— 按协议主次排列，强制 QUIC 回落 TCP 置于开关区末尾兜底
   groups.push(['应用识别', encdnsSettingsHtml(c) + dnsTakeoverFold() + fgEngineFold() +
-    sItem(['blue', 'shield'], '自动获取服务器证书', '遇到陌生域名时，读取网站公开安全证书里的所属公司名，辅助认出是哪款新应用', toggle(c.discover_cert_probe !== false, 'data-set="certprobe" aria-label="自动获取服务器证书"')) +
+    (cfgIssue ? retryConfig : sItem(['blue', 'shield'], '自动获取服务器证书', '遇到陌生域名时，读取网站公开安全证书里的所属公司名，辅助认出是哪款新应用', toggle(c.discover_cert_probe !== false, 'data-set="certprobe" aria-label="自动获取服务器证书"'))) +
     (S.appLimitSharedKnown ? sItem(['orange', 'warn'], '按应用限速包含共享 IP', '默认跳过多款应用共用的云服务器 IP，防止限速甲应用时误伤乙应用；打开后一并限速', toggle(S.appLimitShared, 'data-set="appshared" aria-label="按应用限速包含共享 IP"')) : '') +
-    sItem(['purple', 'flask'], '强制 QUIC 回落 TCP（兜底排障）', '平时无需开启（系统默认已能直接识别主流 HTTP/3 流量，单应用限速也会自动单独回退）。仅在开启「加密 DNS 严格拦截 / 域名封锁」仍有浏览器绕过、个别应用漏识别、本机挂代理开热点刷视频转圈，或多人刷短视频抢网压不住游戏延迟时再打开（注意：开启后会停用手机系统硬件转发加速，且 Hysteria2 / TUIC 等纯 QUIC 节点将无法连接）', toggle(c.quic_block === true, 'data-set="quic" aria-label="强制 QUIC 回落 TCP（兜底排障）"')) +
+    (cfgIssue ? '' : sItem(['purple', 'flask'], '强制 QUIC 回落 TCP（兜底排障）', '平时无需开启（系统默认已能直接识别主流 HTTP/3 流量，单应用限速也会自动单独回退）。仅在开启「加密 DNS 严格拦截 / 域名封锁」仍有浏览器绕过、个别应用漏识别、本机挂代理开热点刷视频转圈，或多人刷短视频抢网压不住游戏延迟时再打开（注意：开启后会停用手机系统硬件转发加速，且 Hysteria2 / TUIC 等纯 QUIC 节点将无法连接）', toggle(c.quic_block === true, 'data-set="quic" aria-label="强制 QUIC 回落 TCP（兜底排障）"'))) +
     sBtn(['purple', 'rule_hub'], '应用规则中心', '新发现应用、候选晋级、识别纠正与规则包已统一整合至此', 'go-rules-hub', '前往') +
     sBtn(['cyan', 'flask'], '应用识别学习与准确率自测', '利用本机日常联网自动学习新应用特征、查看识别准确率，已整合至「分析」页', 'go-dpi-studio', '前往')]);
   var cs = clsactSummary(S.clsact);
@@ -717,6 +722,13 @@ function renderSettings(anim1) {
   var gMap = {}; groups.forEach(function (g) { gMap[g[0]] = g[1]; });
   var mmCnt = S.mm && Array.isArray(S.mm.suggestions) ? S.mm.suggestions.length : 0;
   var scard = function (key, ic, title, sub, badgeHtml, rowsHtml) {
+    // 未读到配置时不把旧值或控件默认值当作当前状态。诊断、撤销授权等独立入口仍可使用。
+    var alerts = key === 'scard-alert';
+    if ((alerts && alertIssue) || (cfgIssue && /^scard-(hs|rem|qos|guard|devm)$/.test(key))) {
+      sub = alerts ? '告警设置未确认' : '配置状态未确认';
+      badgeHtml = '<span class="badge b-warn">待核验</span>';
+      rowsHtml = alerts ? retryAlerts : retryConfig + (key === 'scard-rem' ? tokenRows : key === 'scard-devm' ? mergeSettingsHtml() : '');
+    }
     var isOpen = !!S.open[key];
     return '<div class="sgrp scard glass' + (isOpen ? ' open' : '') + '" data-foldkey="' + key + '" data-ic-color="' + ic[0] + '">' +
       '<button class="sgrp-h scard-h press" data-act="fold" data-key="' + key + '">' +
@@ -751,7 +763,7 @@ function renderSettings(anim1) {
       (function(){ var _rv = cleanVer(l.backend_version, HNC_UI_VER); var _short = _rv.replace(/^(v\d+\.\d+)\.\d+-(alpha|beta|rc)\.?(\d+).*$/i, function(_, m, c, n){ return m + ' ' + (c.toLowerCase() === 'rc' ? 'RC' + n : c.charAt(0).toUpperCase() + n); }); return '<span class="badge b-acc" title="' + esc(_rv) + '">' + esc(_short) + '</span>'; })(),
       typeof v6SettingsBodyHtml === 'function' ? v6SettingsBodyHtml() : ''),
     scard('scard-dpi', ['purple', 'search'], '应用识别与 DNS 策略',
-      (c.quic_block === true ? 'QUIC 回落已开 · ' : '') + '加密 DNS（' + (ENC_T[(S.encdns && S.encdns.policy) || 'off'] || '关闭') + '）· ' + (S.fgcmp && S.fgcmp.engine === 'classic' ? '前台灵敏实时' : '前台智能防抖') + ' · 应用识别学习',
+      (cfgIssue ? 'QUIC 状态待核验 · ' : c.quic_block === true ? 'QUIC 回落已开 · ' : '') + '加密 DNS（' + (ENC_T[(S.encdns && S.encdns.policy) || 'off'] || '关闭') + '）· ' + (S.fgcmp && S.fgcmp.engine === 'classic' ? '前台灵敏实时' : '前台智能防抖') + ' · 应用识别学习',
       '<span class="badge b-pur">智能识别</span>',
       gMap['应用识别'] || ''),
     scard('scard-qos', ['cyan', 'layers'], '5G 自适应整形与全局队列',
@@ -1280,28 +1292,71 @@ function udParams(on) {
   qs = Math.min(23, Math.max(0, qs)); qe = Math.min(23, Math.max(0, qe)); iv = Math.min(1440, Math.max(1, iv));
   return { section: 'unknown_device', enabled: String(on), quiet_start: String(qs), quiet_end: String(qe), min_interval_sec: String(iv * 60) };
 }
-function reloadAlertCfg() { return api.getSafe('/api/alert_config', null, S.alertCfg).then(function (r) { S.alertCfg = r; if (S.page === 'settings') renderSettings(false); }); }
+function retrySettingsRead(el, alerts) {
+  var read = alerts ? loadAlertConfig : loadConfig;
+  return busyWhile(el, read().catch(function (e) { toast(errText(e), 'err'); })).then(function () {
+    if (alerts) paintUsage();
+    if (S.page === 'settings') renderSettings(false);
+    else if (S.page === 'devices') renderDevices(false);
+  });
+}
+// 开关写入回执与配置回读是独立结果。网络故障可能发生在落盘之后，禁止重放写入或直接回拨开关。
+function saveSetting(el, action, params, label) {
+  var alerts = action === 'alert_config_set', load = alerts ? loadAlertConfig : loadConfig;
+  var wanted = (action === 'hotspot_save' ? params.autostart : params.enabled) === 'true';
+  var error, result, observed, readError;
+  var read = function () { return Promise.resolve(api._q).then(function () { return load(); }); };
+  var task = api.action(action, params).then(function (r) { result = r; }, function (e) { error = e; }).then(read)
+    .then(function (c) {
+      // 仅当并发写入或更晚的读取淘汰了首次回读时，再向最新代次读取一次。
+      return c === null ? read() : c;
+    }).then(function (c) {
+      if (!c) { readError = '有其他设置正在变更'; return; }
+      if (alerts) observed = params.section === 'master' ? c.enabled : c[params.section] && c[params.section].enabled;
+      else if (action === 'client_isolation_set') observed = c.rmac_policy ? c.rmac_policy.client_isolation : c.client_isolation_enabled;
+      else observed = c[{
+        hotspot_save: 'hotspot_autostart', remote_enabled_set: 'remote_enabled',
+        discover_cert_probe_set: 'discover_cert_probe', quic_block_set: 'quic_block'
+      }[action]];
+      if (typeof observed !== 'boolean') readError = '缺少对应开关状态';
+    }, function (e) { readError = errText(e); });
+  return busyWhile(el, task).then(function () {
+    if (readError) S[alerts ? 'alertCfgError' : 'cfgError'] = readError;
+    if (el.hasAttribute('aria-checked')) el.setAttribute('aria-checked', readError ? 'mixed' : String(observed));
+    if (alerts) paintUsage();
+    if (S.page === 'settings') renderSettings(false);
+    if (readError) {
+      toast(label + (error ? '提交未确认' : '配置已保存') + ' · 当前状态未确认，请重新读取', 'warn');
+    } else if (error) {
+      toast(label + '提交异常，已重新读取配置 · ' + errText(error), 'err');
+    } else if (observed !== wanted) {
+      toast(label + '回读与请求不一致，请核对当前设置', 'warn');
+    } else {
+      var pending = result.status === 'pending_sync' || result.status === 'partial' || /pending/.test(result.detail || '');
+      var note = pending ? ' · 运行状态待同步' : action === 'remote_enabled_set' ? ' · 监听状态以服务实际运行为准' : '';
+      toast(label + '配置已保存 · ' + (observed ? '已启用' : '已停用') + note, pending ? 'warn' : 'ok');
+    }
+  });
+}
 function setToggleCfg(kind, el) {
   var on = el.getAttribute('aria-checked') === 'true', rollback = function (e) { el.setAttribute('aria-checked', String(!on)); toast(errText(e), 'err'); };
-  var done = function (msg) { return function (r) { toast(msg || ((el.getAttribute('aria-label') || '') + (on ? ' 已开启' : ' 已关闭'))); return loadConfig(); }; };
   // 提交期间开关保持 .pending: 不接受再次点击(防重复提交), 后台重绘也不会把它改回旧状态; 失败只回滚一次
   var run = function (p) { return busyWhile(el, p.catch(rollback)); };
   if (kind.indexOf('fx-') === 0) { FX[kind.slice(3)] = on; saveFx(); fxRefresh(); return; }
   switch (kind) {
     case 'motion': S.motion = on; LS.set('hnc6.motion', on ? '1' : '0'); fxRefresh(); return;
-    case 'hs-auto': run(api.action('hotspot_save', { autostart: on ? 'true' : 'false' }).then(done()).then(function () { if (S.page === 'settings') renderSettings(false); }));
+    case 'hs-auto': saveSetting(el, 'hotspot_save', { autostart: String(on) }, '热点自启');
       var w = el.closest('[data-foldkey]'); if (on && w && !w.classList.contains('open')) foldToggle(w, 'hs'); return;
-    case 'amaster': run(api.action('alert_config_set', { section: 'master', enabled: String(on) }).then(done()).then(reloadAlertCfg)); return;
-    case 'ud': run(api.action('alert_config_set', udParams(on)).then(done()).then(reloadAlertCfg)); return;
-    case 'aq': run(api.action('alert_config_set', { section: 'monthly_quota', enabled: String(on), limit_gb: String(num($('#aq-gb') && $('#aq-gb').value, 10)), warn_pct: String(Math.round(num($('#aq-pct') && $('#aq-pct').value, 80))) }).then(done()).then(reloadAlertCfg)); return;
-    case 'aa': run(api.action('alert_config_set', { section: 'anomaly_traffic', enabled: String(on), ratio: String(num($('#aa-ratio') && $('#aa-ratio').value, 3)), min_mb: String(Math.round(num($('#aa-mb') && $('#aa-mb').value, 50))) }).then(done()).then(reloadAlertCfg)); return;
+    case 'amaster': return saveSetting(el, 'alert_config_set', { section: 'master', enabled: String(on) }, '告警');
+    case 'ud': return saveSetting(el, 'alert_config_set', udParams(on), '新设备提醒');
+    case 'aq': return saveSetting(el, 'alert_config_set', { section: 'monthly_quota', enabled: String(on), limit_gb: String(num($('#aq-gb') && $('#aq-gb').value, 10)), warn_pct: String(Math.round(num($('#aq-pct') && $('#aq-pct').value, 80))) }, '月度配额');
+    case 'aa': return saveSetting(el, 'alert_config_set', { section: 'anomaly_traffic', enabled: String(on), ratio: String(num($('#aa-ratio') && $('#aa-ratio').value, 3)), min_mb: String(Math.round(num($('#aa-mb') && $('#aa-mb').value, 50))) }, '异常检测');
     case 'autorate': applyBandwidth(el, true, on); return;
-    case 'client-iso':
-      run(api.action('client_isolation_set', { enabled: String(on) }).then(done(on ? '热点客户端互访隔离已开启' : '热点客户端互访隔离已关闭')).then(function () { if (S.page === 'settings') renderSettings(false); })); return;
+    case 'client-iso': return saveSetting(el, 'client_isolation_set', { enabled: String(on) }, '客户端隔离');
     case 'gs':
       if (on) { var gw = el.closest('[data-foldkey]'); if (gw && !gw.classList.contains('open')) foldToggle(gw, 'gs'); el.setAttribute('aria-checked', 'false'); toast('填好上限后点「应用」启用'); return; }
       applyBandwidth(el, false, false); return;
-    case 'remote': run(api.action('remote_enabled_set', { enabled: String(on) }).then(function (r) { toast(on ? '远程访问已开启 · 约 1 分钟内可访问' : '远程访问已关闭 · 约 1 分钟内 :8443 关闭'); return loadConfig(); })).then(function () { if (S.page === 'settings') renderSettings(false); }); return;
+    case 'remote': return saveSetting(el, 'remote_enabled_set', { enabled: String(on) }, '远程访问');
     case 'appshared':
       run(api.action('app_limit_shared_ips_set', { enabled: String(on) }).then(function (r) {
         S.appLimitShared = on;
@@ -1310,7 +1365,7 @@ function setToggleCfg(kind, el) {
         toast(msg + (pending ? ' · 待同步' : ''), pending ? 'warn' : 'ok');
         return loadAppLimits();
       })); return;
-    case 'certprobe': run(api.action('discover_cert_probe_set', { enabled: String(on) }).then(done())); return;
+    case 'certprobe': return saveSetting(el, 'discover_cert_probe_set', { enabled: String(on) }, '证书探测');
     case 'sim': run(simSet(on)); return;
     case 'dnst':
       if (!on) { run(api.action('dns_takeover_set', { enabled: 'false' }).then(function () { toast('DNS 解析接管已关闭 · 设备恢复直连'); return loadDNS(); })); return; }
@@ -1322,7 +1377,7 @@ function setToggleCfg(kind, el) {
     case 'dnslog': run(api.action('dns_takeover_set', { log_queries: String(on) }).then(function () { toast(on ? '已开始记录查询日志' : '已停止记录查询日志'); return loadDNS(); })); return;
     case 'dnsredact': run(api.action('dns_takeover_set', { log_redact: String(on) }).then(function () { toast(on ? '已开启 DNS 日志脱敏' : '已关闭 DNS 日志脱敏'); return loadDNS(); })); return;
     case 'authreq': run(api.action('auth_required_set', { enabled: String(on) }).then(function () { if (S.cfg) { S.cfg.auth_required = on; S.cfg.remote_auth_required = on; } toast('已同步远程鉴权配置'); })); return;
-    case 'quic': run(api.action('quic_block_set', { enabled: String(on) }).then(function (r) { toast(on ? (/pending/.test(r && r.detail || '') ? '已开启强制回落 TCP（热点打开后生效）' : '已开启强制回落 TCP · 设备将自动改走常规连接') : '已关闭强制回落 · 恢复默认连接方式'); return loadConfig(); }).then(function () { if (S.page === 'settings') renderSettings(false); })); return;
+    case 'quic': return saveSetting(el, 'quic_block_set', { enabled: String(on) }, '强制 QUIC 回落');
   }
 }
 function guardModeOutcome(mode, r, error) {

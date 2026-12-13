@@ -1355,17 +1355,38 @@ function loadLiveAndDevices(guardGen) {
     return l;
   });
 }
-function loadConfig(guardGen) {
-  var reqGen = typeof guardGen === 'number' ? guardGen : api.writeGen;
-  return api.get('/api/config').then(function (c) {
-    if (reqGen != null && (reqGen !== api.writeGen || api.writeInFlight > 0)) return S.cfg;
-    S.cfg = c || {};
-    if (S.cfg.autorate && S.cfg.autorate.enabled === true) S.autorate = S.cfg.autorate;
-    else S.autorate = null;
-    if (typeof renderOffloadBanner === 'function') renderOffloadBanner();
-    return S.cfg;
+// 首屏、设置页、保存后的回读可能同时在途。旧代次、旧请求及空正文均不能重置开关。
+function configSnapshotValid(c) {
+  return !!c && typeof c.remote_enabled === 'boolean' && typeof c.hotspot_autostart === 'boolean' &&
+    typeof c.whitelist_mode === 'boolean' && typeof c.global_shaper_enabled === 'boolean';
+}
+function readSettingsSnapshot(alerts, guardGen) {
+  var key = alerts ? 'alertCfg' : 'cfg', seq = key + 'ReadSeq', error = key + 'Error';
+  var accept = statusReader(typeof guardGen === 'number' ? guardGen : undefined);
+  return api.get(alerts ? '/api/alert_config' : '/api/config').then(function (c) {
+    var valid = alerts ? c && typeof c.enabled === 'boolean' && ['monthly_quota', 'unknown_device', 'anomaly_traffic'].every(function (name) {
+      return c[name] && typeof c[name].enabled === 'boolean';
+    }) : configSnapshotValid(c);
+    if (!valid) throw new Error((alerts ? '告警' : '') + '配置回包不完整');
+    if (!accept(seq)) return null;
+    S[error] = '';
+    S[key] = c;
+    if (!alerts) {
+      S.autorate = c.autorate && c.autorate.enabled === true ? c.autorate : null;
+      if (typeof renderOffloadBanner === 'function') renderOffloadBanner();
+    }
+    return c;
+  }).catch(function (e) {
+    if (!accept(seq)) return null;
+    var changed = !S[error];
+    S[error] = errText(e);
+    // 某些表单仅在读取成功时主动重绘。首次失败也要撤下旧的可编辑控件。
+    if (changed && S.page === 'settings' && typeof renderSettings === 'function') renderSettings(false);
+    throw e;
   });
 }
+function loadConfig(guardGen) { return readSettingsSnapshot(false, guardGen); }
+function loadAlertConfig(guardGen) { return readSettingsSnapshot(true, guardGen); }
 function loadCaps() {
   return api.get('/api/capabilities').then(function (r) {
     S.caps = r.capabilities || (r.available === false ? {} : r) || {}; S.capsLoaded = true;
@@ -1529,7 +1550,7 @@ function loadUsage() {
 }
 function usageOf(mac) { var u = S.usage && S.usage.devices && S.usage.devices[mac]; return u ? num(u.rx) + num(u.tx) : 0; }
 function paintUsage() {
-  var q = S.alertCfg && S.alertCfg.enabled !== false && S.alertCfg.monthly_quota, lim = q && q.enabled ? num(q.limit_bytes) : 0;
+  var q = !S.alertCfgError && S.alertCfg && S.alertCfg.enabled !== false && S.alertCfg.monthly_quota, lim = q && q.enabled ? num(q.limit_bytes) : 0;
   S.devices.forEach(function (d) {
     var el = document.getElementById('mu-' + d.mac.replace(/:/g, '')); if (!el) return;
     var v = usageOf(d.mac);
@@ -1711,7 +1732,8 @@ function applyVectorSyncPayload(r, accept) {
     }
   }
   var cfgObj = r.config || r.cfg;
-  if (cfgObj && typeof cfgObj === 'object') {
+  if (cfgObj && configSnapshotValid(cfgObj) && (!accept || accept('cfgReadSeq'))) {
+    S.cfgError = '';
     S.cfg = cfgObj;
     if (S.cfg.autorate && S.cfg.autorate.enabled === true) S.autorate = S.cfg.autorate;
     else if (!got.live) S.autorate = null;

@@ -533,6 +533,141 @@ async function check(page, preview) {
 
 }
 
+// 针对真实设置页的写入和回读竞态。整个 localhost 路由受控，所有其他地址一律拒绝。
+async function checkSettings(page, preview) {
+  const base = 'http://localhost', errors = [], posts = [];
+  let config, alerts, unavailable = true, dropPost = false, hold;
+  function pauseRead(path) {
+    let start, release;
+    const entered = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(Error('未收到请求 ' + path)), 9000);
+      start = () => { clearTimeout(timer); resolve(); };
+    });
+    const wait = new Promise(resolve => { release = resolve; });
+    hold = { path, start, wait };
+    return { entered, release };
+  }
+  page.setDefaultTimeout(9000);
+  page.on('pageerror', e => errors.push(String(e)));
+  await page.route('**/*', async route => {
+    const req = route.request(), url = req.url();
+    if (url === base + '/') return route.fulfill({path:preview,contentType:'text/html;charset=utf-8'});
+    if (!url.startsWith(base + '/api/')) return route.abort();
+    const path = url.slice(base.length);
+    if (path === '/api/action') {
+      assert.equal(req.method(), 'POST');
+      assert.equal(req.headers()['x-hnc-csrf'], '1');
+      const body = req.postDataJSON();
+      posts.push(body);
+      const on = body.params.enabled === 'true';
+      if (body.action === 'remote_enabled_set') config.remote_enabled = on;
+      else if (body.action === 'alert_config_set' && body.params.section === 'master') alerts.enabled = on;
+      else throw Error('未预期的测试写入 ' + body.action);
+      if (dropPost) { dropPost = false; return route.abort('failed'); }
+      return route.fulfill({ json: {ok:true} });
+    }
+    if (!['/api/config','/api/alert_config'].includes(path)) return route.abort();
+    assert.equal(req.method(),'GET');
+    if (unavailable) return route.fulfill({ status:503, json:{ok:false,error:'config_unavailable',detail:'本机配置暂不可读'} });
+    const json = { ...(path === '/api/config' ? config : alerts) };
+    if (hold && hold.path === path) {
+      const paused = hold; hold = null;
+      paused.start(); await paused.wait;
+    }
+    return route.fulfill({ json });
+  });
+  await page.addInitScript(() => { window.testFetch = window.fetch.bind(window); });
+  await page.goto(base + '/');
+  await page.waitForFunction(() => S.booted && !booting && tickN > 0 && !pollBusy && S.alertCfg);
+  [config,alerts] = await page.evaluate(async () => {
+    if (!window.__HNC_MOCK_PREVIEW__) throw Error('需要隔离的预览页面');
+    clearTimeout(pollT); stopSlowPolls(); await api._q;
+    const local = req, show = toast;
+    window.fetch = window.testFetch;
+    window.notices = [];
+    window.toast = function (msg, tone) { notices.push([msg, tone]); return show(...arguments); };
+    window.req = function (method, path, data, opt) {
+      if (path === '/api/action' && ['alert_config_set','remote_enabled_set'].includes(data.action)) return fetchReq(method,path,data,opt);
+      // 在聚合快照不提供配置的后端，设置页只会收到直接读取的那份配置。
+      if (path.startsWith('/api/vector_sync')) return local(...arguments).then(r => {
+        const live = {...r}; delete live.config; delete live.cfg; return live;
+      });
+      if (path === '/api/config' || path === '/api/alert_config') {
+        return fetchReq(method,path,data,window.shortRead ? {timeout:120} : opt);
+      }
+      return local(...arguments);
+    };
+    return [{...S.cfg,remote_enabled:false}, {...S.alertCfg,enabled:false}];
+  });
+  const open = async key => {
+    const card = page.locator('[data-foldkey="' + key + '"]');
+    const button = card.locator('[data-key="' + key + '"]');
+    await button.scrollIntoViewIfNeeded();
+    if (!await card.evaluate(el => el.classList.contains('open'))) await button.tap();
+    return card;
+  };
+  await page.evaluate(() => go('settings'));
+  await page.waitForFunction(() => S.cfgError && S.alertCfgError);
+  const remote = await open('scard-rem');
+  const retry = remote.locator('[data-act="cfg-retry"]'), toggle = remote.locator('[data-set="remote"]');
+  await retry.waitFor();
+  assert.equal(await toggle.count(),0);
+  assert.doesNotMatch(await remote.innerText(),/已关闭/);
+  assert.equal(await remote.locator('[data-key="tokens"]').count() > 0,true);
+  const alarm = await open('scard-alert');
+  const master = alarm.locator('[data-set="amaster"]');
+  assert.equal(await master.count(),0);
+  assert.doesNotMatch(await alarm.innerText(),/已开启/);
+  unavailable = false;
+  await alarm.locator('[data-act="alert-retry"]').tap();
+  await master.waitFor();
+  await retry.tap();
+  await toggle.waitFor();
+  assert.equal(await toggle.getAttribute('aria-checked'),'false');
+  assert.equal(await master.getAttribute('aria-checked'),'false');
+  assert.equal(posts.length,0);
+  console.log('PASS 配置或告警 503 保留重读和撤销入口，未核验时不展示默认开关');
+  const old = pauseRead('/api/alert_config');
+  await page.evaluate(() => { window.early = loadAlertConfig(); });
+  await old.entered;
+  await master.tap();
+  await page.waitForFunction(() => S.alertCfg.enabled === true && !document.querySelector('[data-set="amaster"].pending'));
+  old.release(); await page.evaluate(async () => { await early; renderSettings(false); });
+  assert.equal(await master.getAttribute('aria-checked'),'true');
+  assert.equal(posts.length,1);
+  console.log('PASS 告警跨代次旧响应不覆盖较新的写入读回');
+  const timed = pauseRead('/api/config');
+  await page.evaluate(() => { window.shortRead = true; });
+  await toggle.tap();
+  await timed.entered;
+  await retry.waitFor();
+  timed.release();
+  assert.equal(config.remote_enabled,true);
+  assert.equal(await toggle.count(),0);
+  assert.doesNotMatch(await remote.innerText(),/已关闭/);
+  assert.match(await page.evaluate(() => notices.at(-1)[0]),/已保存.*未确认/);
+  await page.evaluate(() => { window.shortRead = false; });
+  await retry.tap(); await toggle.waitFor();
+  assert.equal(await toggle.getAttribute('aria-checked'),'true');
+  assert.equal(posts.length,2);
+  dropPost = true;
+  await toggle.tap();
+  await page.waitForFunction(() => S.cfg.remote_enabled === false && notices.at(-1)[0].includes('提交异常'));
+  assert.equal(await toggle.getAttribute('aria-checked'),'false');
+  assert.equal(posts.length,3);
+  console.log('PASS 远程访问写入后回读超时与写入回执丢失，恢复只读不重复提交');
+  const early = pauseRead('/api/config');
+  await page.evaluate(() => { window.early = loadConfig(); });
+  await early.entered;
+  config.remote_enabled = true;
+  await page.evaluate(() => loadConfig());
+  early.release(); await page.evaluate(async () => { await window.early; renderSettings(false); });
+  assert.equal(await toggle.getAttribute('aria-checked'),'true');
+  assert.equal(posts.length,3);
+  assert.deepEqual(errors,[]);
+  console.log('PASS 同一写入代次后台重启或外部变更，旧配置回包不覆盖新结果');
+}
+
 async function main() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hnc-ui-flow-'));
   const html = process.argv[2] || path.join(dir, 'preview.html');
@@ -540,7 +675,7 @@ async function main() {
   try {
     if (!process.argv[2]) execFileSync(process.execPath, [path.resolve(__dirname, '../../tools/ui_mock/build.js'), html]);
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
-    await check(await browser.newPage({
+    for (const run of [check, checkSettings]) await run(await browser.newPage({
       viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
       colorScheme: 'light', reducedMotion: 'reduce', locale: 'zh-CN'
     }), html);
