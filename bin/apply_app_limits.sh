@@ -449,9 +449,15 @@ _al_hash_stream() {
 }
 
 NOW=$(date +%s) || exit 14
-file_fresh() {
-    local stamp
-    stamp=$(stat -c %Y "$1" 2>/dev/null) || return 1
+# 独占性与时效分开判断。域名有自身过期时间，也不能借此复用链接到别处的表。
+al_evidence_stamp() {
+    local meta
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] && [ -s "$1" ] &&
+        meta=$(stat -c '%h:%Y' "$1" 2>/dev/null) || return 1
+    case "$meta" in 1:*) printf '%s\n' "${meta#*:}" ;; *) return 1 ;; esac
+}
+al_stamp_fresh() {
+    local stamp=$1
     case "$stamp" in ''|0*|*[!0-9]*) return 1 ;; esac
     [ "$stamp" -le $((NOW+5)) ] && [ "$stamp" -ge $((NOW-$2)) ]
 }
@@ -479,6 +485,7 @@ load_limit_clients() {
 # 热点正在切换或 dpid 已退出时，两个动态源都不可用。
 # 用户直接指定的 IP 不依赖这两个文件，仍按原来的优先级参加匹配。
 al_select_evidence() {
+    local stamp
     FLAT_FRESH=0
     NAMES_FRESH=0
     IPNAME_JSON="$RUN/dpi_ipname.json"
@@ -488,10 +495,9 @@ al_select_evidence() {
         IPNAME_JSON=""
         return 0
     fi
-    [ -f "$IP_APP_FLAT" ] && [ ! -L "$IP_APP_FLAT" ] &&
-        [ -s "$IP_APP_FLAT" ] && file_fresh "$IP_APP_FLAT" 300 && FLAT_FRESH=1
-    if [ -f "$IPNAME_JSON" ] && [ ! -L "$IPNAME_JSON" ] && [ -s "$IPNAME_JSON" ]; then
-        file_fresh "$IPNAME_JSON" 300 && NAMES_FRESH=1
+    stamp=$(al_evidence_stamp "$IP_APP_FLAT") && al_stamp_fresh "$stamp" 300 && FLAT_FRESH=1
+    if stamp=$(al_evidence_stamp "$IPNAME_JSON"); then
+        al_stamp_fresh "$stamp" 300 && NAMES_FRESH=1
     else
         IPNAME_JSON=""
     fi

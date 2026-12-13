@@ -3,13 +3,10 @@ package dataplan
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/netip"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 
 	"hnc.io/dpid/runfs"
 )
@@ -17,19 +14,10 @@ import (
 const maxAppMapSize = 2 << 20
 const maxQoSIPs = 1000 // 每个地址族的计划上限，dpid 反查表总上限 2000
 
-// ReadAppMap 供两条计划生成路径共用。异常、超大或非普通文件均不产生 IP 规则。
+// ReadAppMap 只接受预算内的独占普通文件，读完后由 runfs 再次核对原路径。
 func ReadAppMap(path string) []byte {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	b, err := runfs.ReadRegular(path, maxAppMapSize)
 	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() > maxAppMapSize {
-		return nil
-	}
-	b, err := io.ReadAll(io.LimitReader(f, maxAppMapSize+1))
-	if err != nil || len(b) > maxAppMapSize {
 		return nil
 	}
 	return b
