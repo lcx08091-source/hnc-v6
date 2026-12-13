@@ -217,7 +217,7 @@ async function test() {
   }
   {
     const tests = [
-      ...['webui_access_set','whitelist_set','device_whitelist_set'].map(s=>[s,50,52000]),
+      ...['webui_access_set','whitelist_set','device_whitelist_set','dpi_rebind'].map(s=>[s,50,52000]),
       ...['encdns_set','conn_block_add','conn_block_del','app_time_limit_set','app_time_limit_del','category_block_set',
         'device_merge','device_unmerge','cleanup_rules','/api/leakguard/block-domain',
         '/api/v6/update_leash'].map(s=>[s,95,98000]),
@@ -247,7 +247,7 @@ async function test() {
       return {ok:true,status:200,text:()=>new Promise(resolve=>{end=resolve;})};
     };
     const error=p=>p.then(()=>{throw Error('不应排队后执行');},e=>e);
-    for (const [key,match] of [['whitelist_set',/白名单/],['webui_access_set',/WebUI/],['encdns_set',/加密 DNS/],['/api/backup',/配置恢复/]]) {
+    for (const [key,match] of [['whitelist_set',/白名单/],['webui_access_set',/WebUI/],['encdns_set',/加密 DNS/],['dpi_rebind',/DPI 接口重绑/],['/api/backup',/配置恢复/]]) {
       const prior=callsN;
       const write=submit(browser,key);
       const rejected=[submit(browser,key),submit(browser,'rule_set'),submit(browser,'/api/backup'),

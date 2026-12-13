@@ -398,6 +398,78 @@ async function check(page, preview) {
   assert.equal(await page.locator('#dpi-cov-ring').count(), 0);
   assert.deepEqual(issues, []);
   console.log('PASS DPI 采集受限、待采样、真实零值、恢复与过期展示');
+  await capture('disabled', { packets: 0 }, '已关闭');
+  assert.equal(await page.locator('[data-act="dpi-rebind"]').count(),0);
+  await capture('blind', { packets: 0 }, '采集受限');
+  await page.evaluate(()=>{
+    S.connected=true;
+    window.dpiReads=0;
+    window.beforeDpiReq=req;
+    window.req=function(method,url) {
+      if (url==='/api/dpi_state') {
+        dpiReads++;
+        return Promise.resolve({available:true,capture_status:'waiting',capture_available:false,capture_reason:'等待重绑后的新包',state:{stats_sampled_at:0}});
+      }
+      return beforeDpiReq(...arguments);
+    };
+  });
+  posts.length=0;
+  for (const [reply,tone,pattern] of [
+    [{ok:true,status:'verified',steps:{binding:'verified'},detail:'已核验 DPI 绑定到 ap1，流量可见性请以新采样为准'},'ok',/绑定到 ap1/],
+    [{ok:false,status:'pending_sync',steps:{binding:'pending'},detail:'等待热点开启'},'warn',/待同步.*热点/],
+    [{ok:false,status:'partial',steps:{config:'verified',binding:'failed'},detail:'采集器异常'},'warn',/已保存.*采集器异常/],
+    [{ok:false,status:'failed',steps:{binding:'failed'},detail:'新采集句柄打开失败'},'err',/打开失败/],
+    [{ok:true,detail:'rebind requested'},'warn',/旧版未报告/]
+  ]) {
+    answer=()=>reply;
+    const count=posts.length+1;
+    await page.evaluate(()=>{testToasts=[];});
+    await page.locator('[data-act="dpi-rebind"]').tap();
+    await page.waitForFunction(n=>testToasts.length && dpiReads===n && !api.syncBusy,count);
+    const [msg,kind]=await page.evaluate(()=>testToasts.at(-1));
+    assert.equal(kind,tone); assert.match(msg,pattern);
+    assert.match(await hero.innerText(),/等待重绑后的新包/);
+    assert.equal(await packets.innerText(),'—');
+    assert.equal(posts.length,count);
+    assert.deepEqual(posts.at(-1),{action:'dpi_rebind',params:{}});
+  }
+  console.log('PASS 采集受限时可以重绑，关闭时隐藏，五种回执只各读一次，不把等待样本判为可见流量');
+  const cases=await page.evaluate(async()=>{
+    const samples={total_rx:0,total_tx:0,by_hour:Array(24).fill({rx:0,tx:0}),by_app:[],sample_count:1};
+    const box=document.createElement('div');
+    box.innerHTML='<div data-trend></div>';
+    const result=[];
+    for(const item of [
+      {history_status:'empty',sample_count:0},
+      {history_status:'available'},
+      {history_status:'unavailable',history_reason:'writer_failed',sample_count:0},
+      {history_status:'partial',history_reason:'invalid_row',total_rx:100},
+      {history_status:'available',total_rx:100,by_app:[{app_id:'test',rx:0,tx:0}]}
+    ]){
+      const d={...samples,...item};
+      S.appUsage[S.dpiDays]={d:{readable:false,total_down:4096}};
+      S.dpiHist[S.dpiDays]={d};
+      paintDpiHist();
+      window.req=async()=>d;
+      await loadTrend(testDevices[0],box);
+      result.push([document.querySelector('#dpi-hist').textContent,box.textContent]);
+    }
+    S.appUsage[S.dpiDays]={d:{readable:true,total_down:4096,total_up:20,by_hour:[],by_app:[]}};
+    S.dpiHist[S.dpiDays]={d:{history_status:'unavailable',history_reason:'read_failed'}};
+    paintDpiHist();
+    result.push([document.querySelector('#dpi-hist').textContent]);
+    window.req=beforeDpiReq;
+    return result;
+  });
+  for (const [i,re] of [/暂无可用/,/样本合计 0 B/,/写入异常/,/仅汇总已读取.*记录异常/,/样本合计/,/内核连接表可见流量.*历史读取失败/].entries()) {
+    for(const text of cases[i]) {
+      assert.match(text,re);
+      assert.doesNotMatch(text,/NaN|Infinity/);
+      if (i===0 || i===2) assert.doesNotMatch(text,/合计|0 B/);
+    }
+  }
+  assert.deepEqual(issues,[]);
+  console.log('PASS DPI 总表与设备七日趋势区分空、零值、不可用和部分样本，独立连接表计数不受影响');
 
   await page.evaluate(() => {
     document.querySelector('#p-stats').classList.remove('on');

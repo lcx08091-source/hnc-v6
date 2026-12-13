@@ -316,11 +316,33 @@ function statsBody() {
 }
 var RANGE_DAYS = { today: 1, week: 7, month: 30 };
 S.appUsage = {};
+var usageWindowReads = {};
+function loadUsageWindow(path, cache, days, force) {
+  var key = path + '/' + days, stamp = new Date().toDateString(), c = cache[days], gen = api.writeGen;
+  var old = usageWindowReads[key], dpi = path === '/api/dpi_history';
+  if (!force && old && old.gen === gen && old.stamp === stamp) return old.promise;
+  var ttl = dpi ? 300000 : 60000;
+  if (dpi && c && c.d && (c.d.history_status !== 'available' || !(c.d.sample_count > 0))) ttl = 15000;
+  if (c && !force && c.dk === stamp && Date.now() >= c.at && Date.now() - c.at < ttl) return Promise.resolve(c.d);
+  var slot = usageWindowReads[key] = { gen: gen, stamp: stamp };
+  var save = function (r, err) {
+    // 同一时间窗只接受最近的刷新。较早的成功不应覆盖断线或服务重启后的错误。
+    if (usageWindowReads[key] !== slot) return null;
+    delete usageWindowReads[key];
+    if (gen !== api.writeGen || api.writeInFlight || stamp !== new Date().toDateString()) err = '状态已变化，请刷新历史数据';
+    if (err || !r || r.ok === false || typeof r !== 'object') {
+      cache[days] = { at: 0, dk: '', d: null, err: err || '历史数据不可读' };
+      return null;
+    }
+    cache[days] = { at: Date.now(), dk: stamp, d: r };
+    return r;
+  };
+  slot.promise = api.get(path, { days: days }, { timeout: 12000 }).then(function (r) { return save(r); },
+    function (e) { return save(null, errText(e)); });
+  return slot.promise;
+}
 function loadAppUsage(days, force) {
-  var c = S.appUsage[days], dk = new Date().toDateString();
-  if (c && !force && c.dk === dk && Date.now() - c.at < 60000) return Promise.resolve(c.d);
-  return api.get('/api/app_usage', { days: days }, { timeout: 12000 }).then(function (r) { S.appUsage[days] = { at: Date.now(), dk: dk, d: r }; return r; })
-    .catch(function (e) { S.appUsage[days] = { at: 0, dk: '', d: null, err: errText(e) }; return null; });
+  return loadUsageWindow('/api/app_usage', S.appUsage, days, force);
 }
 /* 按应用的真实流量(横条): 未识别 / 局域网 / SDK·CDN 用灰色, 真应用彩色 */
 function appUsageBars(r, max) {
@@ -334,7 +356,7 @@ function appUsageBars(r, max) {
 }
 function paintStatsApps() {
   var el = $('#st-apps'); if (!el) return;
-  var t = $('#st-apps-t'); if (t) t.textContent = RANGE_T[S.statsRange] + ' · 真实流量';
+  var t = $('#st-apps-t'); if (t) t.textContent = RANGE_T[S.statsRange] + ' · 可见流量';
   var c = S.appUsage[RANGE_DAYS[S.statsRange]];
   if (!c) { morph(el, '<div class="note">加载中…</div>'); return; }
   var r = c.d;
@@ -428,9 +450,55 @@ function loadDpi(full, force) {
   return Promise.all(ps).then(function (results) { if (S.page === 'stats' && S.aseg === 'dpi') paintDpi(); paintAppsDot(); return results[0]; });
 }
 function loadDpiHist(days, force) {
-  var c = S.dpiHist[days], dk = new Date().toDateString();
-  if (c && !force && c.dk === dk && Date.now() - c.at < 300000) return Promise.resolve(c.d);
-  return api.get('/api/dpi_history', { days: days }, { timeout: 12000 }).then(function (r) { S.dpiHist[days] = { at: Date.now(), dk: dk, d: r }; return r; }).catch(function (e) { S.dpiHist[days] = { at: 0, dk: '', d: null, err: errText(e) }; });
+  return loadUsageWindow('/api/dpi_history', S.dpiHist, days, force);
+}
+// DPI 历史只含可见的握手样本。完整性、样本数与实际业务流量分别判断。
+function dpiHistoryReading(r) {
+  var status = r && r.history_status;
+  var reasons = { writer_failed: '采集器写入异常', read_failed: '历史读取失败', invalid_row: '部分记录异常', truncated: '数据被截断' };
+  var reason = r && Object.prototype.hasOwnProperty.call(reasons, r.history_reason) ? ' · ' + reasons[r.history_reason] : '';
+  var missing = { warn: true, note: 'DPI 历史暂不可用' + reason };
+  if (!r || r.ok === false || (status && !/^(available|partial|empty)$/.test(status))) return missing;
+  if (status === 'empty') return { note: '暂无可用的 DPI 历史样本' };
+  var valid = function (n) { return Number.isFinite(n) && n >= 0; };
+  if (!valid(r.total_rx) || !valid(r.total_tx)) return missing;
+  var total = r.total_rx + r.total_tx, count = r.sample_count;
+  if (!status && !total) return { note: '旧版未报告 DPI 历史样本是否可用' };
+  if (!Number.isFinite(total) || (status && !(Number.isInteger(count) && count > 0))) return missing;
+  var rowsOK = function (rows) {
+    return Array.isArray(rows) && rows.every(function (row) { return row && valid(row.rx) && valid(row.tx); });
+  };
+  var apps = rowsOK(r.by_app) ? r.by_app : null;
+  var hours = rowsOK(r.by_hour) && r.by_hour.length <= 24 ? r.by_hour : null;
+  var partial = status === 'partial' || !!reason || !hours || !apps;
+  var note = partial ? '仅汇总已读取的 DPI 历史样本' + reason : 'DPI 历史样本';
+  if (!status) note += ' · 旧版未报告完整性';
+  if (!total) note += ' · 样本合计 0 B';
+  return { total: total, apps: apps || [], hours: hours || [], warn: partial || !status, note: note };
+}
+function dpiRebindFeedback(r, e) {
+  r = r || {};
+  var detail = typeof r.detail === 'string' ? r.detail : '', steps = r.steps || {};
+  if (e && (e.status === 409 || e.status === 401 || e.status === 403)) return { text: detail || errText(e), tone: 'warn', skip: true };
+  if (e && !e.status) return { text: '重绑结果未确认，请刷新核对 · ' + errText(e), tone: 'warn' };
+  if (r.ok === true && r.status === 'verified' && steps.binding === 'verified') {
+    return { text: detail || 'DPI 接口已核验，流量可见性请以新采样为准', tone: 'ok' };
+  }
+  if (r.ok === true && !r.status) return { text: '已提交 DPI 重绑，旧版未报告绑定结果', tone: 'warn' };
+  var saved = steps.config === 'verified' && detail.indexOf('已保存') < 0 ? '接口偏好已保存 · ' : '';
+  var pending = r.status === 'pending_sync', unsupported = r.status === 'unsupported' || steps.binding === 'unsupported';
+  var title = pending ? 'DPI 重绑待同步' : unsupported ? '暂不支持重绑' : 'DPI 重绑未确认';
+  return { text: saved + title + (detail ? ' · ' + detail : e ? ' · ' + errText(e) : ''),
+    tone: pending || unsupported || saved || r.status === 'partial' || r.ok === true ? 'warn' : 'err' };
+}
+function rebindDpi(btn) {
+  var action = api.action('dpi_rebind').then(function (r) { return dpiRebindFeedback(r); },
+    function (e) { return dpiRebindFeedback(e.body, e); });
+  return busyWhile(btn, action.then(function (result) {
+    toast(result.text, result.tone);
+    // 只读本次状态。重绑确认的是句柄，不代表已有新包，断连后也不重发写操作。
+    if (!result.skip && backgroundReadsAllowed()) return loadDpi(false);
+  })).catch(function (e) { toast('DPI 状态读取失败 · ' + errText(e), 'warn'); });
 }
 function loadProcHealth() {
   return api.get('/api/proc_health', null, { timeout: 9000 }).then(function (r) { S.proc = r; S.procHealthOk = true; }).catch(function () { S.proc = null; S.procHealthOk = false; });
@@ -591,13 +659,16 @@ function paintDpi() {
   if (stSlot && !stSlot.contains(document.activeElement) && typeof selfStudioCardHtml === 'function') { morph(stSlot, selfStudioCardHtml()); placeSegs(stSlot); }
   // 状态
   var p = S.proc;
-  morph($('#dpi-status'), !dpiAlive ? stRow('热点 DPI 采集', esc(obs.label), badge[1] === 'b-warn' ? 'warn' : '', esc(obs.reason)) +
+  var rebindRow = !hsStandby && obs.status !== 'disabled' && (dpiAlive || S.hotspot.active === true) ?
+    stRow('重新绑定', st && Number.isFinite(st.rebind_count) ? st.rebind_count + ' 次' : '未上报', '',
+      '<button class="linkish" data-act="dpi-rebind">立即重新绑定</button>') : '';
+  morph($('#dpi-status'), !dpiAlive ? stRow('热点 DPI 采集', esc(obs.label), badge[1] === 'b-warn' ? 'warn' : '', esc(obs.reason)) + rebindRow +
     (p ? stRow('进程健康', esc(p.status || '—'), /^(ok|healthy)$/i.test(p.status) ? 'ok' : 'warn', p.counts ? 'dpid ' + num(p.counts.hnc_dpid) + ' · httpd ' + num(p.counts.hnc_httpd) + ' · hotspotd ' + num(p.counts.hotspotd) + ' · watchdog ' + num(p.counts.watchdog_main) + ' · launcher ' + num(p.counts.dpid_guard_main) : esc(p.detail || '')) : '') :
     stRow('健康度', esc(health), ok ? 'ok' : 'warn') + stRow('规则库', fmtDpiRuleVersionHtml(st.l3_rule_version, st.dfp_enabled), '') +
     stRow('识别覆盖', ur && ur.total_bytes ? Math.round((1 - num(ur.ratio)) * 100) + '%' : '—', '', ur && ur.total_bytes ? '已识别 ' + bytes(ur.identified_bytes) + ' / ' + bytes(ur.total_bytes) : '按字节') +
     stRow('去重域名', num(st.unique_sni) + ' SNI · ' + num(st.unique_hostnames) + ' 主机名 · ' + num(st.unique_ja4) + ' 种指纹', '') +
     (st.evidence_summary && st.evidence_summary.total ? stRow('识别依据统计', num(st.evidence_summary.total) + ' 条', '', Object.keys(st.evidence_summary.by_source || {}).map(function (k) { var zh = { sni: 'TLS域名', dns: 'DNS解析', cname: 'CNAME链', quic: 'QUIC握手', ja4: '协议指纹', fp: '学习指纹', burst: '并发关联', proto: '流量形态', ip: '已知IP' }[k] || k; return esc(zh) + ' ' + esc(st.evidence_summary.by_source[k]); }).join(' · ')) : '') +
-    stRow('重新绑定', num(st.rebind_count) + ' 次', '', '<button class="linkish" data-act="dpi-rebind">立即重新绑定</button>') +
+    rebindRow +
     (p ? stRow('进程健康', esc(p.status || '—'), /^(ok|healthy)$/i.test(p.status) ? 'ok' : 'warn', p.counts ? 'dpid ' + num(p.counts.hnc_dpid) + ' · httpd ' + num(p.counts.hnc_httpd) + ' · hotspotd ' + num(p.counts.hotspotd) + ' · watchdog ' + num(p.counts.watchdog_main) + ' · launcher ' + num(p.counts.dpid_guard_main) : esc(p.detail || '')) : ''));
   // 五层抓包与流量感知矩阵探测
   var l4St = studioStatus();
@@ -651,22 +722,24 @@ function paintDpiHist() {
   var el = $('#dpi-hist'); if (!el) return;
   // 优先用连接表的真实按应用流量; 还没有累计数据时才退回 DPI 历史(只含握手包, 偏小)
   var au = S.appUsage[S.dpiDays], ar = au && au.d;
-  if (ar && num(ar.total_up) + num(ar.total_down) > 0) {
+  var c = S.dpiHist[S.dpiDays], r = c && c.d, view = dpiHistoryReading(r);
+  if (ar && ar.ok !== false && ar.readable !== false && num(ar.total_up) + num(ar.total_down) > 0) {
     var hrs0 = ar.by_hour || [], hm0 = Math.max.apply(null, hrs0.map(function (h) { return num(h.up) + num(h.down); }).concat([1]));
     morph(el, appUsageBars(ar, 7) + (S.dpiDays === 1 && hrs0.length ? '<div class="note" style="margin-top:10px" data-mkey="dh-hr-lbl">按小时分布</div><div class="mini-bars" data-mkey="dh-hr-bars">' + hrs0.map(function (h, i) { var v = num(h.up) + num(h.down); return '<i data-mkey="mb:' + i + '" title="' + i + ':00 · ' + bytes(v) + '" style="height:' + Math.max(1.5, v / hm0 * 100).toFixed(1) + '%;animation-delay:' + i * 15 + 'ms"></i>'; }).join('') + '</div><div class="mini-axis" data-mkey="dh-hr-ax"><span>0</span><span>6</span><span>12</span><span>18</span><span>23</span></div>' : '') +
-      '<div class="note" style="margin-top:8px" data-mkey="dh-src-note">内核连接表可见流量</div>');
+      '<div class="note" style="margin-top:8px" data-mkey="dh-src-note">内核连接表可见流量</div>' +
+      (c && (view.warn || c.err) ? '<div class="note warn">' + esc(c.err ? 'DPI 历史读取失败 · ' + c.err : view.note) + '</div>' : ''));
     return;
   }
-  var c = S.dpiHist[S.dpiDays];
   if (!c) { morph(el, '<div class="note">加载中…</div>'); return; }
-  var r = c.d; if (!r) { morph(el, '<div class="note err">' + esc(c.err || '加载失败') + '</div>'); return; }
-  var apps = (r.by_app || []).map(function (a) { return { id: a.app_id || a.id, n: a.name || a.app_id || '未知', v: num(a.rx) + num(a.tx) }; }).sort(function (a, b) { return b.v - a.v; });
-  var tot = num(r.total_rx) + num(r.total_tx);
-  if (!tot) { morph(el, '<div class="note">这段时间没有 DPI 流量记录</div>'); return; }
+  if (!r) { morph(el, '<div class="note err">' + esc(c.err || '加载失败') + '</div>'); return; }
+  var note = '<div class="note' + (view.warn ? ' warn' : '') + '">' + esc(view.note) + '</div>';
+  if (!view.total) { morph(el, note); return; }
+  var apps = view.apps.map(function (a) { return { id: a.app_id || a.id, n: a.name || a.app_id || '未知', v: a.rx + a.tx }; }).sort(function (a, b) { return b.v - a.v; });
+  var tot = view.total;
   var top = apps.slice(0, 7), rest = sum(apps.slice(7), function (a) { return a.v; }); if (rest > 0) top.push({ id: '_rest', n: '其他', v: rest, gray: true });
-  var mx = top.length ? top[0].v : 1, pal = activeHistColors();
-  var hrs = r.by_hour || [], hm = Math.max.apply(null, hrs.map(function (h) { return num(h.rx) + num(h.tx); }).concat([1]));
-  morph(el, '<div class="note" style="margin-bottom:6px;color:var(--text-2)" data-mkey="dh-sum">合计 ↓ ' + bytes(r.total_rx) + ' · ↑ ' + bytes(r.total_tx) + ' · ' + num(r.sample_count) + ' 个采样</div>' +
+  var mx = Math.max.apply(null, top.map(function (a) { return a.v; }).concat([1])), pal = activeHistColors();
+  var hrs = view.hours, hm = Math.max.apply(null, hrs.map(function (h) { return h.rx + h.tx; }).concat([1]));
+  morph(el, note + '<div class="note" style="margin-bottom:6px;color:var(--text-2)" data-mkey="dh-sum">样本合计 ↓ ' + bytes(r.total_rx) + ' · ↑ ' + bytes(r.total_tx) + (r.sample_count > 0 ? ' · ' + num(r.sample_count) + ' 个采样' : '') + '</div>' +
     top.map(function (a, i) { return '<div class="hbar" data-mkey="dhb:' + esc(a.id || a.n || i) + '"><span class="n" style="color:var(--text-1);font-weight:600">' + appNmH(a.id, a.n) + '</span><span><i class="b" style="display:block;width:' + Math.max(2, a.v / mx * 100).toFixed(1) + '%;background:' + (a.gray ? 'var(--text-3)' : pal[i % 8]) + ';animation-delay:' + i * 40 + 'ms"></i></span><span class="v" style="color:var(--text-2)">' + bytes(a.v) + ' · ' + (a.v / tot * 100).toFixed(0) + '%</span></div>'; }).join('') +
     (hrs.length ? '<div class="note" style="margin-top:10px" data-mkey="dh-hr-lbl">按小时分布</div><div class="mini-bars" data-mkey="dh-hr-bars">' + hrs.map(function (h, i) { var v = num(h.rx) + num(h.tx); return '<i data-mkey="mb:' + i + '" title="' + i + ':00 · ' + bytes(v) + '" style="height:' + Math.max(1.5, v / hm * 100).toFixed(1) + '%;animation-delay:' + i * 15 + 'ms"></i>'; }).join('') + '</div><div class="mini-axis" data-mkey="dh-hr-ax"><span>0</span><span>6</span><span>12</span><span>18</span><span>23</span></div>' : ''));
 }

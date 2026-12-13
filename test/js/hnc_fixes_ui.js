@@ -766,6 +766,30 @@ cases['dpi-sample-health'] = function () {
   assert(S.dpiSpark.packets.length === 30 && !S.dpiSpark.tls_events.length, '趋势窗口和缺失计数器');
   h.ingestDpiState(status('active', { generated_at: 190, stats_sampled_at: 190, stats: { packets: 1 } }));
   assert(S.dpiSpark.packets.length === 1, '同接口重绑计数器回退时重置趋势');
+
+  const data={history_status:'available',sample_count:1,total_rx:0,total_tx:0,by_hour:[],by_app:[]};
+  const b=loadSafe(js('stats'),['dpiHistoryReading','dpiRebindFeedback'],{errText:e=>e.message});
+  const history=(code,extra)=>b.dpiHistoryReading({...data,history_status:code,...extra});
+  assert(/合计 0 B/.test(history('available').note),'有效零字节样本要如实显示');
+  assert(/暂无可用/.test(history('empty').note),'无样本');
+  assert(/仅汇总已读取.*记录异常/.test(history('partial',{history_reason:'invalid_row'}).note),'损坏行部分统计');
+  assert(/仅汇总已读取.*截断/.test(history('partial',{history_reason:'truncated'}).note),'截断部分统计');
+  for(const reason of ['writer_failed','read_failed']) {
+    const reported=history('unavailable',{history_reason:reason,total_rx:128});
+    assert(reported.warn && /不可用/.test(reported.note) && !reported.total,'历史采集不可用时不展示流量合计');
+  }
+  assert(!history('available',{sample_count:0}).total && !/0 B/.test(history(undefined).note),'无样本和旧接口的零值不能冒充有效样本');
+  assert(history('available',{by_hour:[null],total_rx:1}).warn,'缺失明细不得显示完整统计');
+  assert(history('available',{total_tx:-1}).warn && !history('available',{total_rx:null}).total,'无效字节数不可展示');
+  const ack=(status,steps,ok=true)=>b.dpiRebindFeedback({ok,status,steps});
+  assert(ack('verified',{binding:'verified'}).tone==='ok' && /新采样/.test(ack('verified',{binding:'verified'}).text),'核验的是绑定，不是新流量');
+  assert(ack('verified',{}).tone==='warn' && ack(undefined,{}).tone==='warn','旧版缺少绑定回执不能宣称已恢复');
+  assert(/待同步/.test(ack('pending_sync',{binding:'pending'},false).text),'待热点');
+  assert(/已保存/.test(ack('partial',{config:'verified',binding:'failed'},false).text),'仅配置已保存');
+  assert(ack('failed',{binding:'failed'},false).tone==='err','绑定失败告警');
+  assert(/不支持/.test(ack('unsupported',{binding:'unsupported'},false).text),'旧采集器不能重绑');
+  assert(b.dpiRebindFeedback(null,{status:409,message:'忙'}).skip,'占用时不发请求');
+  assert(b.dpiRebindFeedback(null,{status:0,message:'断连'}).tone==='warn','断线不等于重绑失败');
 };
 
 cases['dpi-read-coalescing'] = async function () {
@@ -785,6 +809,34 @@ cases['dpi-read-coalescing'] = async function () {
   assert(h.dpiObservation().reason.includes('超时') && !h.dpiObservation().active, '错误状态可见');
   const restored = h.loadDpiState(); reqs[3].resolve({ available: true, state: { capture_status: 'idle' } }); await restored;
   assert(h.dpiObservation().status === 'idle' && !S.dpiErr, '失败后可重新采集');
+
+  S.dpiHist={}; S.appUsage={};
+  const bHist=loadSafe(js('stats'),['loadUsageWindow','loadDpiHist','loadAppUsage'],{S,api,usageWindowReads:{},errText:e=>e.message});
+  for (const [method,layer] of [['loadDpiHist','dpiHist'],['loadAppUsage','appUsage']]) {
+    reqs.length=0;
+    const old=bHist[method](1,true), joined=bHist[method](1), next=bHist[method](1,true);
+    assert(reqs.length===2,'普通读取可合并，显式刷新必须重新读取 '+method);
+    reqs[1].reject(Error('新请求失败'));await next;
+    reqs[0].resolve({old:true});await Promise.all([old,joined]);
+    assert(S[layer][1].err==='新请求失败' && !S[layer][1].d,'历史流量旧请求不能覆盖新失败 '+method);
+    const before=bHist[method](1), other=bHist[method](7);
+    reqs[2].resolve({ok:true,one:true}); reqs[3].resolve({ok:true,seven:true}); await Promise.all([before,other]);
+    assert(S[layer][1].d.one && S[layer][7].d.seven,'历史窗口隔离 '+method);
+    const inflight=bHist[method](1,true);
+    api.writeGen++;
+    reqs[4].resolve({old:true}); await inflight;
+    assert(!S[layer][1].d && /状态已变化/.test(S[layer][1].err),'写入前的响应不能覆盖新代次 '+method);
+  }
+  reqs.length=0;
+  const failedRead=bHist.loadDpiHist(1,true);
+  reqs[0].resolve({history_status:'unavailable',history_reason:'writer_failed'}); await failedRead;
+  S.dpiHist[1].at-=16000;
+  const retried=bHist.loadDpiHist(1);
+  assert(reqs.length===2,'短暂失效不可缓存五分钟');
+  reqs[1].resolve({history_status:'available',sample_count:1});await retried;
+  S.dpiHist[1].at-=16000;
+  const cached=await bHist.loadDpiHist(1);
+  assert(reqs.length===2 && cached.sample_count===1,'有效历史缓存不应增加轮询开销');
 };
 
 cases['studio-sampler-status'] = function () {
