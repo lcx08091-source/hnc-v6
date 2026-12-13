@@ -13,7 +13,6 @@ package main
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -768,11 +767,16 @@ func main() {
 			}
 		}
 	}
-	manual := newManualRebind(cfg.RunDir, *cfgPath)
-	if startHotspotHintInotifyFull(ctx, cfg.RunDir, wakeStandbyLoops, shmTracker.notifyPoke, wakeSelfAndAppMeta, manual.notify) && !cfg.DisableCapture && manual.announce() {
-		cfg.manual = manual
-		defer manual.retire()
+	var captureWorkers sync.WaitGroup
+	selfEvents := make(chan string, 16)
+	if !cfg.DisableCapture {
+		cfg.manual = newManualRebind(cfg.RunDir, *cfgPath)
 	}
+	watcher := runDirWatch{
+		dir: cfg.RunDir, reader: actReader, onWake: wakeStandbyLoops, onShm: shmTracker.notifyPoke,
+		onSelf: wakeSelfAndAppMeta, selfEvents: selfEvents, manual: cfg.manual,
+	}
+	watcher.start(ctx, &captureWorkers)
 
 	sigCh := make(chan os.Signal, 4)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
@@ -812,7 +816,6 @@ func main() {
 	leakEngine.Start(ctx)
 	defer func() { _ = leakEngine.Close() }()
 
-	var captureWorkers sync.WaitGroup
 	captureWorkers.Add(1)
 	go func() {
 		defer captureWorkers.Done()
@@ -1081,7 +1084,7 @@ func main() {
 	// v5.6.0-rc1 + v6.1.0: self-iface AF_PACKET capture supervisor (TLS SNI + HTTP LeakGuard + DNS ipNames).
 	go func() {
 		defer captureWorkers.Done()
-		runSelfCaptures(ctx, cfg, selfAttrib, ipNames, leakEngine, func() string {
+		runSelfCaptures(ctx, cfg, selfAttrib, ipNames, leakEngine, selfEvents, func() string {
 			if cur := resolveCurrentIface(cfg); cur != "" {
 				return cur
 			}
@@ -1964,101 +1967,6 @@ func isHotspotActiveOrUnknown(runDir string) bool {
 	}
 	fresh := activity.Read(runDir, time.Now())
 	return !fresh.OK || fresh.Hotspot
-}
-
-func startHotspotHintInotify(ctx context.Context, runDir string, onWake func()) {
-	startHotspotHintInotifyFull(ctx, runDir, onWake, nil, nil)
-}
-
-func startHotspotHintInotifyWithShm(ctx context.Context, runDir string, onWake func(), onShmWake func()) {
-	startHotspotHintInotifyFull(ctx, runDir, onWake, onShmWake, nil)
-}
-
-func startHotspotHintInotifyFull(ctx context.Context, runDir string, onWake func(), onShmWake func(), onSelfWake func(), manual ...func()) bool {
-	if runDir == "" || onWake == nil {
-		return false
-	}
-	fd, err := syscall.InotifyInit1(syscall.IN_CLOEXEC | syscall.IN_NONBLOCK)
-	if err != nil {
-		return false
-	}
-	const mask = syscall.IN_MOVED_TO | syscall.IN_CLOSE_WRITE | syscall.IN_CREATE
-	if _, err := syscall.InotifyAddWatch(fd, runDir, mask); err != nil {
-		_ = syscall.Close(fd)
-		return false
-	}
-	f := os.NewFile(uintptr(fd), "dpid-hotspot-inotify")
-	go func() {
-		done := make(chan struct{})
-		defer close(done)
-		defer f.Close()
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = f.Close()
-			case <-done:
-			}
-		}()
-		var buf [4096]byte
-		for {
-			n, rerr := f.Read(buf[:])
-			if rerr != nil {
-				return
-			}
-			off := 0
-			woke := false
-			wokeShm := false
-			wokeSelf := false
-			for off+syscall.SizeofInotifyEvent <= n {
-				evMask := binary.LittleEndian.Uint32(buf[off+4 : off+8])
-				evLen := binary.LittleEndian.Uint32(buf[off+12 : off+16])
-				hdrEnd := off + syscall.SizeofInotifyEvent
-				if evLen > uint32(n-hdrEnd) {
-					break
-				}
-				endOff := hdrEnd + int(evLen)
-				raw := buf[hdrEnd:endOff]
-				end := 0
-				for end < len(raw) && raw[end] != 0 {
-					end++
-				}
-				switch string(raw[:end]) {
-				case rebind.RequestFile:
-					if evMask&syscall.IN_MOVED_TO != 0 && len(manual) > 0 && manual[0] != nil {
-						manual[0]()
-						woke = true
-					}
-				case "iface_detect.json", "hotspot_iface":
-					woke = true
-				case "self_capture.enabled", "self_attrib.enabled":
-					wokeSelf = true
-				case "activity.json":
-					if evMask&(syscall.IN_MOVED_TO|syscall.IN_CLOSE_WRITE) != 0 {
-						if actReader != nil {
-							actReader.Invalidate()
-						}
-						if isHotspotActiveOrUnknown(runDir) {
-							woke = true
-						} else if onShmWake != nil && actReader != nil && !actReader.Get().ShmShouldSleep() {
-							wokeShm = true
-						}
-					}
-				}
-				off = endOff
-			}
-			if woke {
-				onWake()
-			} else {
-				if wokeShm && onShmWake != nil {
-					onShmWake()
-				}
-				if wokeSelf && onSelfWake != nil {
-					onSelfWake()
-				}
-			}
-		}
-	}()
-	return true
 }
 
 func loadConfig(path string) Config {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"path/filepath"
+	"sync/atomic"
 
 	"hnc.io/dpid/capture"
 	"hnc.io/dpid/output"
@@ -37,7 +38,7 @@ func requestManualRebind(path, target, id string) string {
 // inotify 只投递合并事件。每次采集时由 rebindCheckLoop 独占状态，外层循环等待它结束后再接管。
 type manualRebind struct {
 	rt      rebind.Runtime
-	session rebind.Session
+	session atomic.Pointer[rebind.Session]
 	config  string
 	wake    chan struct{}
 	last    string
@@ -56,11 +57,24 @@ func (m *manualRebind) announce() bool {
 		log.Printf("manual rebind unavailable: %v", err)
 		return false
 	}
-	m.session = session
+	m.session.Store(&session)
 	return true
 }
 
-func (m *manualRebind) retire() { m.rt.Retire(m.session) }
+func (m *manualRebind) retire() {
+	if session := m.session.Swap(nil); session != nil {
+		m.rt.Retire(*session)
+	}
+}
+func (m *manualRebind) currentRequest() (rebind.Ticket, bool) {
+	session := m.session.Load()
+	if session == nil {
+		return rebind.Ticket{}, false
+	}
+	req, ok := m.rt.Pending(*session)
+	return req, ok && m.session.Load() == session
+}
+
 func (m *manualRebind) notify() {
 	select {
 	case m.wake <- struct{}{}:
@@ -112,7 +126,7 @@ func (m *manualRebind) policy(cfg Config) string {
 
 // 继续由现有热点解析器检查活动状态、上游和 wlan0。请求只限定目标，不能指定采集来源。候选句柄打开失败时保留旧句柄。
 func (m *manualRebind) begin(cfg Config) bool {
-	req, ok := m.rt.Pending(m.session)
+	req, ok := m.currentRequest()
 	if !ok || req.ID == m.last {
 		return false
 	}
@@ -146,7 +160,7 @@ func (m *manualRebind) begin(cfg Config) bool {
 		return false
 	}
 	m.next = h
-	if curr, ok := m.rt.Pending(m.session); !ok || curr != req || h.Iface() != iface || h.CurrentIfindex() != index || m.rt.Index(iface) != index {
+	if curr, ok := m.currentRequest(); !ok || curr != req || h.Iface() != iface || h.CurrentIfindex() != index || m.rt.Index(iface) != index {
 		m.finish(rebind.WrongIface, nil)
 		return false
 	}
@@ -198,7 +212,7 @@ func (m *manualRebind) candidate(iface string) captureRunner {
 		return nil
 	}
 	h := m.next
-	if req, ok := m.rt.Pending(m.session); !ok || req != m.pending || h.Iface() != iface || h.CurrentIfindex() != m.rt.Index(iface) {
+	if req, ok := m.currentRequest(); !ok || req != m.pending || h.Iface() != iface || h.CurrentIfindex() != m.rt.Index(iface) {
 		m.finish(rebind.WrongIface, nil)
 		return nil
 	}
