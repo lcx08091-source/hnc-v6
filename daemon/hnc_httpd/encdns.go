@@ -20,6 +20,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -43,6 +44,19 @@ type encdnsConf struct {
 	Policy  string            `json:"policy"`
 	Devices map[string]string `json:"devices"`
 	Ts      int64             `json:"ts,omitempty"`
+}
+
+// chain 只报告实际拦截跳转，设备例外全部为 RETURN 时仍属无拦截。
+func (c encdnsConf) intercepts() bool {
+	if c.Policy != "off" {
+		return true
+	}
+	for _, mode := range c.Devices {
+		if mode != "off" {
+			return true
+		}
+	}
+	return false
 }
 
 var encdnsMu sync.Mutex
@@ -169,7 +183,7 @@ func actionEncdnsSet(s *server, p map[string]string) actionResp {
 	if err != nil {
 		return filterRejected("write failed", err.Error())
 	}
-	if !changed && prev.State == actionStepVerified && prev.Target == encdnsTarget(dir, c, data) {
+	if !changed && prev.State == actionStepVerified && prev.Target == encdnsTarget(dir, c, data) && s.filterSeen.Load()&encdnsOutOfSync == 0 {
 		// 只有本代同一目标已读回才允许幂等快返，避免清掉已累计的计数器。
 		return actionResp{OK: true, Status: actionStatusApplied, Detail: "no change"}.withStep("config", actionStepVerified).withStep("firewall", actionStepSkipped)
 	}
@@ -199,8 +213,10 @@ func (s *server) applyEncdnsLocked(c encdnsConf, data []byte, prev filterSync) a
 	pending := f["global"] == "pending" && c.Policy != "off"
 	valid := len(f) == 1 && rc == 0 && f["ENCDNS"] == "off" && c.Policy == "off" && len(c.Devices) == 0
 	if c.Policy != "off" || len(c.Devices) > 0 {
+		// 非空链至少具备 TCP、UDP 两条 853 拦截规则。旧脚本在等待热点时可能尚未建链。
+		n := f.number("rules")
 		valid = len(f) == 5 && f["ENCDNS"] == "on" && (f["global"] == c.Policy || pending) &&
-			f.number("devices") == len(c.Devices) && f.number("rules") >= 0 &&
+			f.number("devices") == len(c.Devices) && (n >= 2 || pending && n == 0 && len(c.Devices) == 0) &&
 			(f["string_layer"] == "0" || f["string_layer"] == "1")
 	}
 	if target != encdnsTarget(dir, c, current) {
@@ -208,23 +224,25 @@ func (s *server) applyEncdnsLocked(c encdnsConf, data []byte, prev filterSync) a
 	}
 	result := filterResult("encdns sync failed", rc, out, valid, pending)
 	if valid && (rc == 0 || rc == 8) {
+		s.filterSeen.And(^encdnsOutOfSync)
 		triggerOffloadGuardApplyAsync(dir)
 	}
 	return rec.finish(dir, encSyncFile, result)
 }
 
-// 只重试有未完成回执的显式动作；既有开机重放仍归守护进程管理。
+// 既有开机重放仍归守护进程管理，已确认的动作在网卡更替或主链丢失后需要重新执行。
 func (s *server) retryEncdns(now time.Time) {
 	if !encdnsMu.TryLock() {
 		return
 	}
 	defer encdnsMu.Unlock()
 	prev := lastFilterSync(s.hncDir, encSyncFile)
-	if !prev.HadConfig || prev.State == actionStepVerified {
+	if !prev.HadConfig {
 		return
 	}
 	c, data, err := s.readEncdns(prev)
-	if err != nil || (prev.Target == encdnsTarget(s.hncDir, c, data) && prev.cooling(now)) {
+	if err != nil || (prev.Target == encdnsTarget(s.hncDir, c, data) &&
+		(prev.cooling(now) || prev.State == actionStepVerified && s.filterSeen.Load()&encdnsOutOfSync == 0)) {
 		return
 	}
 	s.applyEncdnsLocked(c, data, prev)
@@ -234,6 +252,7 @@ func (s *server) retryEncdns(now time.Time) {
 
 var encdnsCnt struct {
 	mu         sync.Mutex
+	dir        string
 	at         time.Time
 	v          map[string]interface{}
 	err        string
@@ -249,10 +268,19 @@ func encdnsCountersInvalidate() {
 	encdnsCnt.mu.Unlock()
 }
 
-func (s *server) encdnsCounters() (map[string]interface{}, string) {
+func (s *server) encdnsCounters(req context.Context) (map[string]interface{}, string) {
+	parent, done := httpCommands.acquire()
+	defer done()
+	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(req, cancel)
+	defer stop()
 	for {
+		if req.Err() != nil || ctx.Err() != nil {
+			return nil, "加密 DNS 计数请求已取消或超时"
+		}
 		encdnsCnt.mu.Lock()
-		if !encdnsCnt.at.IsZero() && time.Since(encdnsCnt.at) < 2*time.Second {
+		if encdnsCnt.dir == s.hncDir && !encdnsCnt.at.IsZero() && time.Since(encdnsCnt.at) < 2*time.Second {
 			v, errStr := encdnsCnt.v, encdnsCnt.err
 			encdnsCnt.mu.Unlock()
 			return v, errStr
@@ -260,7 +288,10 @@ func (s *server) encdnsCounters() (map[string]interface{}, string) {
 		if encdnsCnt.refreshing {
 			wait := encdnsCnt.waitCh
 			encdnsCnt.mu.Unlock()
-			<-wait
+			select {
+			case <-wait:
+			case <-ctx.Done():
+			}
 			continue
 		}
 		encdnsCnt.refreshing = true
@@ -276,22 +307,32 @@ func (s *server) encdnsCounters() (map[string]interface{}, string) {
 		func() {
 			defer func() {
 				encdnsCnt.mu.Lock()
-				if encdnsCnt.gen == startGen {
+				if encdnsCnt.gen == startGen && req.Err() == nil {
+					encdnsCnt.dir = s.hncDir
 					encdnsCnt.at = time.Now()
 					encdnsCnt.v = m
 					encdnsCnt.err = errStr
+				} else if encdnsCnt.gen != startGen {
+					m, errStr = nil, "加密 DNS 策略正在变更，请稍后刷新"
 				}
 				encdnsCnt.refreshing = false
 				close(wait)
 				encdnsCnt.mu.Unlock()
 			}()
-			rc, out := runBin(s.hncDir, "encdns_sync.sh", "--counters")
+			rc, out := runBinContext(ctx, s.hncDir, "encdns_sync.sh", "--counters")
 			line := lastLine(strings.TrimSpace(out))
 			if rc != 0 {
+				if ctx.Err() != nil {
+					errStr = "加密 DNS 计数请求已取消或超时"
+					return
+				}
 				errStr = line
+				if errStr == "" {
+					errStr = "读取加密 DNS 计数失败"
+				}
 				return
 			}
-			if err := json.Unmarshal([]byte(line), &m); err != nil {
+			if err := json.Unmarshal([]byte(line), &m); err != nil || !validEncdnsCounters(m) {
 				m = nil
 				errStr = "bad counters output"
 			}
@@ -300,11 +341,28 @@ func (s *server) encdnsCounters() (map[string]interface{}, string) {
 	}
 }
 
+// 仅有空对象、空值或负数不能作为零流量证据。
+func validEncdnsCounters(m map[string]any) bool {
+	if _, ok := m["chain"].(bool); !ok {
+		return false
+	}
+	for _, k := range []string{"total_pkts", "total_bytes"} {
+		v, ok := m[k].(float64)
+		if !ok || v < 0 || v >= 1<<64 || v != float64(uint64(v)) {
+			return false
+		}
+	}
+	return true
+}
+
 // encdnsStringLayer xt_string 能力(strict 的 SNI/DNS 名字层): available | unavailable | unknown
 func encdnsStringLayer(hncDir string) string {
-	b, err := os.ReadFile(filepath.Join(hncDir, "run", "encdns_caps.json"))
-	if err != nil {
+	b, _, err := readBackupRegular(filepath.Join(hncDir, "run", "encdns_caps.json"), 16<<10)
+	if os.IsNotExist(err) {
 		return connBlockDNSLayer(hncDir) // 同一个内核能力, conn_blocks 探测过也算数
+	}
+	if err != nil {
+		return "unknown"
 	}
 	var c struct {
 		L *bool `json:"string_layer"`
@@ -343,7 +401,7 @@ func (s *server) apiEncdns(w http.ResponseWriter, r *http.Request) {
 		configReadUnavailable(w, "加密 DNS 策略")
 		return
 	}
-	pending := data != nil && (prev.State != actionStepVerified || prev.Target != encdnsTarget(s.hncDir, c, data))
+	pending := data != nil && (prev.State != actionStepVerified || prev.Target != encdnsTarget(s.hncDir, c, data) || s.filterSeen.Load()&encdnsOutOfSync != 0)
 	macs := make([]string, 0, len(c.Devices))
 	for m := range c.Devices {
 		macs = append(macs, m)
@@ -358,7 +416,14 @@ func (s *server) apiEncdns(w http.ResponseWriter, r *http.Request) {
 		"policies": encdnsPolicies, "string_layer": encdnsStringLayer(s.hncDir),
 		"tradeoff": encdnsTradeoff, "updated_at": c.Ts, "dpid": s.encdnsDpid(),
 	}
-	cnt, errStr := s.encdnsCounters()
+	cnt, errStr := s.encdnsCounters(r.Context())
+	// 只在本次回执和同代主链读回明确矛盾时记录失配。读路径无写盘/下发副作用。
+	if chain, known := cnt["chain"].(bool); known && !pending && data != nil && chain != c.intercepts() {
+		if current := lastFilterSync(s.hncDir, encSyncFile); current.State == actionStepVerified && current.Target == prev.Target {
+			s.filterSeen.Or(encdnsOutOfSync)
+			resp["sync_pending"] = true
+		}
+	}
 	resp["counters"] = cnt
 	if errStr != "" {
 		resp["counters_error"] = errStr
