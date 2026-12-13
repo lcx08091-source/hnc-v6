@@ -154,6 +154,7 @@ type DataplaneActor struct {
 
 // dpTierHooks 汇总底层探测与执行钩子, 生产环境直连原生 AF_NETLINK / 批处理管道, 单测可局部替换确定性桩。
 type dpTierHooks struct {
+	expressTargets    func(dir, primary string) ([]V6ManagedDownstream, error)
 	ownedRoot         func(hncDir, iface string, index int) bool
 	ifbPathReady      func(downIdx, ifbIdx int) bool
 	openSocket        func() (int, error)
@@ -182,6 +183,7 @@ var (
 
 func defaultDPTierHooks() dpTierHooks {
 	return dpTierHooks{
+		expressTargets:   liveExpressTargets,
 		ownedRoot:        ownedHTBRoot,
 		ifbPathReady:     nativeIFBPathReady,
 		openSocket:       openRTNetlinkSocket,
@@ -1462,7 +1464,17 @@ func replayVectorExpressIfActive(s *server, hncDir string) (bool, error) {
 		return false, nil
 	}
 	InvalidateDataplaneReconcileNative(hncDir, "")
-	// HNC-07: 重放错误必须传播给恢复收尾, 不得吞掉后报完整成功。
+	// 运行中的引擎需要重放标记链和队列，并等待同代的回执。首次初始化
+	// 保留旧版磁盘快照的兼容重放，由引擎的首轮信号确认目标和清理。
+	if s != nil {
+		if v, ok := v6Registry.Load(s); ok {
+			if vs, ok := v.(*v6ServerState); ok && vs != nil && vs.express != nil {
+				if ran, err := vs.express.replayCurrent(); ran {
+					return true, err
+				}
+			}
+		}
+	}
 	if err := ApplyVectorExpressNative(hncDir, true, gameMark, bgCeilKbps, upBgCeilKbps); err != nil {
 		return true, err
 	}

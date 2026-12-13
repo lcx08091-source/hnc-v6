@@ -96,7 +96,9 @@ func repairCurrentDataplane(s *server, override string) actionResp {
 		problems = append(problems, fmt.Sprintf("tc restore rc=8: %.240s", strings.TrimSpace(detail)))
 	}
 	fin := finishRestoreNow(s, iface, idx, true)
-	if !fin.OK || fin.IfindexChanged || !current() {
+	if fin.onlyExpressDownstream() && current() && rc == 0 {
+		problems = append(problems, fin.Detail)
+	} else if !fin.OK || fin.IfindexChanged || !current() {
 		if !fin.OK {
 			problems = append(problems, fin.Detail)
 		} else {

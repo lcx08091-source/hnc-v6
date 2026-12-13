@@ -191,7 +191,53 @@ func (side expressSide) plan(dir string, fd int, tick float64) ([][]byte, []stri
 	return msgs, lines
 }
 
-func verifyExpressGeneration(h dpTierHooks, dir string, sides []expressSide) error {
+func liveExpressTargets(dir, primary string) ([]V6ManagedDownstream, error) {
+	inputs := CollectLiveIfaceProbeInputs(dir)
+	if inputs == nil {
+		return nil, errors.New("下游接口枚举失败")
+	}
+	return analyzeMultiInputs(0, inputs, primary, nil, false, "").ManagedDownstreams, nil
+}
+
+func expressDownstreams(h dpTierHooks, dir, primary string, idx int) ([]V6ManagedDownstream, error) {
+	targets := []V6ManagedDownstream{{Name: primary, Ifindex: idx, ShapeEnabled: true}}
+	if h.expressTargets == nil {
+		return targets, nil
+	}
+	ifaces, err := h.expressTargets(dir, primary)
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range ifaces {
+		if d.Name == primary {
+			if !d.ShapeEnabled || d.Ifindex != idx {
+				return nil, errors.New("主热点已改变或变成桥接口成员")
+			}
+			continue
+		}
+		if !d.ShapeEnabled {
+			continue
+		}
+		if !isValidHotspotIfaceName(d.Name) || d.Name == "ifb0" || d.Ifindex <= 0 {
+			return nil, errors.New("下游接口标识无效")
+		}
+		for _, old := range targets {
+			if d.Name == old.Name || d.Ifindex == old.Ifindex {
+				return nil, errors.New("下游接口重复")
+			}
+		}
+		// 仅处理实际有 HNC 根的附加下游；未托管的 USB 网络不能被自动接管。
+		if h.ownedRoot(dir, d.Name, d.Ifindex) {
+			targets = append(targets, d)
+		}
+	}
+	return targets, nil
+}
+
+func verifyExpressGeneration(h dpTierHooks, dir string, sides []expressSide, sig dpTierSignature) error {
+	if cur, ok := tierSignature(h, dir, sig.iface); !ok || !sig.same(cur) {
+		return errors.New("护航期间热点代次改变")
+	}
 	if len(sides) == 0 || readHotspotIfaceName(dir) != sides[0].iface {
 		return errors.New("热点接口已切换")
 	}
@@ -209,6 +255,14 @@ func verifyExpressGeneration(h dpTierHooks, dir string, sides []expressSide) err
 // 失败发生在写入之后时，不跨驱动重放或假定操作已回滚。下一轮必须重新
 // 从这组接口的实际根、类、双栈分类器和叶子队列开始规划。
 func runExpressChecked(a *DataplaneActor, h dpTierHooks, dir, iface string, downIdx, ifbIdx int, enable bool, mark, mask uint32, downBG, upBG int) (bool, error) {
+	sig, valid := tierSignature(h, dir, iface)
+	if !valid || sig.index != downIdx {
+		return false, errors.New("热点代次或接口已改变")
+	}
+	targets, err := expressDownstreams(h, dir, iface, downIdx)
+	if err != nil {
+		return false, err
+	}
 	fd := -1
 	if a.nativeProbeAllowsRTNL(iface, downIdx) {
 		if socket, e := a.ensureSocket(h); e == nil {
@@ -218,13 +272,34 @@ func runExpressChecked(a *DataplaneActor, h dpTierHooks, dir, iface string, down
 		}
 	}
 	start := time.Now()
-	upReady := enable && ifbIdx > 0 && expressEarlyMarkReady(h, dir, iface, downIdx, ifbIdx)
-	read := func() ([]expressSide, error) {
-		d, e := newExpressSide(dir, iface, downIdx, fd, false, enable, mark, mask, downBG)
-		if e != nil {
-			return nil, e
+	// ifb0 可以由其他模块占用。未托管时不对其改写，也不计为已核实上行。
+	if ifbIdx > 0 && !h.ownedRoot(dir, "ifb0", ifbIdx) {
+		ifbIdx = 0
+	}
+	allEarly := func() bool {
+		if ifbIdx <= 0 {
+			return false
 		}
-		sides := []expressSide{d}
+		for _, t := range targets {
+			if !expressEarlyMarkReady(h, dir, t.Name, t.Ifindex, ifbIdx) {
+				return false
+			}
+		}
+		return true
+	}
+	upReady := enable && allEarly()
+	read := func() ([]expressSide, error) {
+		sides := make([]expressSide, 0, len(targets)+1)
+		for _, target := range targets {
+			if target.Ifindex == ifbIdx {
+				return nil, errors.New("下游入口与 IFB 重合")
+			}
+			d, e := newExpressSide(dir, target.Name, target.Ifindex, fd, false, enable, mark, mask, downBG)
+			if e != nil {
+				return nil, e
+			}
+			sides = append(sides, d)
+		}
 		if ifbIdx > 0 {
 			u, e := newExpressSide(dir, "ifb0", ifbIdx, fd, true, upReady, mark, mask, upBG)
 			if e != nil {
@@ -253,7 +328,7 @@ func runExpressChecked(a *DataplaneActor, h dpTierHooks, dir, iface string, down
 		batch = append(batch, ms...)
 		lines = append(lines, ls...)
 	}
-	if err := verifyExpressGeneration(h, dir, sides); err != nil {
+	if err := verifyExpressGeneration(h, dir, sides, sig); err != nil {
 		return false, err
 	}
 	wrote := false
@@ -283,11 +358,11 @@ func runExpressChecked(a *DataplaneActor, h dpTierHooks, dir, iface string, down
 				return wrote, fmt.Errorf("护航队列、分类器或速率未确认: %s", s.iface)
 			}
 		}
-		if err := verifyExpressGeneration(h, dir, sides); err != nil {
+		if err := verifyExpressGeneration(h, dir, sides, sig); err != nil {
 			return wrote, err
 		}
 	}
-	if enable && (!upReady || !expressEarlyMarkReady(h, dir, iface, downIdx, ifbIdx)) {
+	if enable && (!upReady || !allEarly()) {
 		return wrote, errExpressDownOnly
 	}
 	return wrote, nil

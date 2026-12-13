@@ -220,3 +220,29 @@ func (e *vectorExpressEngine) executeDataplaneJob(j expressDataplaneJob) {
 		e.dpCheckAfter = time.Now().Add(min(time.Minute, 5*time.Second<<(e.dpFailures-1)))
 	}
 }
+
+// 调用时已退出跨进程 TC 锁。队列仍由单消费者执行，根变更后的旧请求不能越过撤销。
+func (e *vectorExpressEngine) replayCurrent() (bool, error) {
+	e.mu.Lock()
+	if !e.cfg.Enabled || !e.isActive() {
+		hasDecision := e.dpApplySeq != 0 || !e.cfg.Enabled
+		e.mu.Unlock()
+		return hasDecision, nil
+	}
+	seq, spec, hook := e.prepareDataplaneLocked(time.Now(), true, e.escortedMACs)
+	e.mu.Unlock()
+	e.commitDataplaneUnlocked(seq, spec, hook)
+	e.WaitDataplaneIdle()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.dpApplySeq != seq {
+		return true, errors.New("护航目标已经改变")
+	}
+	if e.dpStatus == "verified" && e.dpMode == "full" {
+		return true, nil
+	}
+	if e.dpStatus == "partial" && e.dpMode == "down_only" && e.dpDetail == errExpressDownOnly.Error() {
+		return true, errExpressDownOnly
+	}
+	return true, fmt.Errorf("护航状态未确认 (%s): %s", e.dpStatus, e.dpDetail)
+}
