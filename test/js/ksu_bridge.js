@@ -219,9 +219,13 @@ async function test() {
     const tests = [
       ...['webui_access_set','whitelist_set','device_whitelist_set'].map(s=>[s,50,52000]),
       ...['encdns_set','conn_block_add','conn_block_del','app_time_limit_set','app_time_limit_del','category_block_set',
-        'device_merge','device_unmerge','cleanup_rules','/api/leakguard/block-domain','/api/leakguard/undo-block',
+        'device_merge','device_unmerge','cleanup_rules','/api/leakguard/block-domain',
         '/api/v6/update_leash'].map(s=>[s,95,98000]),
-      ['/api/backup',245,250000], ['/api/v6/native_subtrees',175,180000,{action:'full_restore'}],
+      ['/api/leakguard/block-domain',185,190000,{target_scope:'both'}],
+      ['/api/leakguard/undo-block',95,98000,{target_scope:'host'}],
+      ['/api/leakguard/undo-block',185,190000,{target_scope:'both'}],
+      ['/api/leakguard/undo-block',185,190000],
+      ['/api/backup',425,430000], ['/api/restore',425,430000], ['/api/v6/native_subtrees',175,180000,{action:'full_restore'}],
       ['/api/v6/native_subtrees',6,9000,{action:'tune_qos'}], ['debug_bundle',105,110000], ['rule_set',10,12000]
     ];
     const submit=(ctx,name,body)=>name.startsWith('/') ? ctx.api.post(name,body||{}) : ctx.api.action(name,body||{});

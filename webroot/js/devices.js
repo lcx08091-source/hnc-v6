@@ -112,7 +112,9 @@ function policyBadges(d) {
   if (e && e.blocked_pending_release) b += '<span class="badge b-warn">仍保持断网</span>';
   var ex = d.atl.filter(function (x) { return x.exhausted; }).length;
   if (ex) b += '<span class="badge b-warn">' + ex + ' 个应用时长用完</span>';
-  if (d.cblocks.length) b += '<span class="badge b-red">封锁 ' + d.cblocks.length + ' 类应用</span>';
+  if (d.appControlsUnknown) b += '<span class="badge b-warn">应用配置不可读</span>';
+  else if (d.appControlsPending) b += '<span class="badge b-warn">应用规则待同步</span>';
+  else if (d.cblocks.length) b += '<span class="badge b-red">已设 ' + d.cblocks.length + ' 类封锁</span>';
   return b;
 }
 /* 设备卡内的折叠小节(复用全局 fold 机制: data-foldkey + data-act="fold") */
@@ -221,12 +223,28 @@ function catLabel(c) { return CATB_T[c] || CAT_T[c] || c || '其他'; }
 S.appTime = {};
 var atBusy = {};
 function loadAppTime(mac, force) {
-  var c = S.appTime[mac];
-  if (atBusy[mac] || (c && !force && Date.now() - c.at < 60000)) return atBusy[mac] || Promise.resolve();
-  atBusy[mac] = api.get('/api/app_time', { mac: mac, days: 1 }, { timeout: 10000 }).then(function (r) { S.appTime[mac] = { at: Date.now(), r: r }; })
-    .catch(function (e) { S.appTime[mac] = { at: Date.now(), err: e && e.status === 404 ? '需要新版后端（/api/app_time）' : errText(e) }; })
-    .then(function () { delete atBusy[mac]; paintAppTime(mac); });
-  return atBusy[mac];
+  var c = S.appTime[mac], gen = api.writeGen, prev = atBusy[mac];
+  if (prev && prev.gen === gen) return prev.promise;
+  if (c && !force && Date.now() - c.at < 60000) return Promise.resolve();
+  var slot = atBusy[mac] = { gen: gen };
+  var valid = function () { return slot === atBusy[mac] && gen === api.writeGen && !api.writeInFlight; };
+  slot.promise = api.get('/api/app_time', { mac: mac, days: 1 }, { timeout: 10000 }).then(function (r) {
+    if (!valid()) return;
+    if (!r || (r.mac && String(r.mac).toLowerCase() !== mac)) throw new Error('未返回当前设备的应用时长');
+    S.appTime[mac] = { at: Date.now(), r: r };
+  }).catch(function (e) {
+    if (valid()) S.appTime[mac] = { at: Date.now(), err: e && e.status === 404 ? '需要新版后端（/api/app_time）' : errText(e) };
+  }).then(function () {
+    if (slot !== atBusy[mac]) return;
+    delete atBusy[mac]; paintAppTime(mac);
+  });
+  return slot.promise;
+}
+function appControlsMissing(d, c) {
+  return d.appControlsUnknown || !!(c && c.r && c.r.app_controls_available === false);
+}
+function appControlsWaiting(d, c) {
+  return d.appControlsPending || !!(c && c.r && c.r.app_controls_sync_pending === true);
 }
 function paintAppTime(mac) {
   var d = devBy(mac); if (!d) return;
@@ -234,9 +252,10 @@ function paintAppTime(mac) {
   $$('[data-dev="' + sel + '"] [data-at], [data-side="' + sel + '"] [data-at]').forEach(function (el) { morph(el, appTimeInner(d)); });
   $$('[data-dev="' + sel + '"] [data-cb], [data-side="' + sel + '"] [data-cb]').forEach(function (el) { morph(el, catBlockInner(d)); });
 }
-function atNeed(d) { if (!S.appTime[d.mac] && (S.open['at-' + d.mac] || S.open['cb-' + d.mac])) setTimeout(function () { loadAppTime(d.mac); }, 0); }
+function atNeed(d) { if ((!S.appTime[d.mac] || Date.now() - S.appTime[d.mac].at >= 60000) && (S.open['at-' + d.mac] || S.open['cb-' + d.mac])) setTimeout(function () { loadAppTime(d.mac); }, 0); }
 function appTimeInner(d) {
-  var c = S.appTime[d.mac], lim = {}, h = '';
+  if (appControlsMissing(d, S.appTime[d.mac])) return '<div class="note warn">应用限时配置不可读，请稍后刷新</div>';
+  var c = S.appTime[d.mac], lim = {}, h = appControlsWaiting(d, c) ? '<div class="note warn">配置已保存，防火墙待同步</div>' : '';
   d.atl.forEach(function (x) { lim[x.app_id] = x; });
   d.atl.forEach(function (x) {
     var p = num(x.minutes) ? num(x.used_sec) / (num(x.minutes) * 60) * 100 : 0;
@@ -258,7 +277,7 @@ function appTimeInner(d) {
 }
 function appTimeFold(d) {
   var ex = d.atl.filter(function (x) { return x.exhausted; }).length, c = S.appTime[d.mac];
-  var sum2 = d.atl.length ? d.atl.length + ' 个限时' + (ex ? ' · ' + ex + ' 个已用完' : '') : c && c.r ? '今天 ' + fmtDur(c.r.total_active_sec) : '今日时长 · 限时';
+  var sum2 = appControlsMissing(d, c) ? '配置未确认' : appControlsWaiting(d, c) ? '防火墙待同步' : d.atl.length ? d.atl.length + ' 个限时' + (ex ? ' · ' + ex + ' 个已用完' : '') : c && c.r ? '今天 ' + fmtDur(c.r.total_active_sec) : '今日时长 · 限时';
   atNeed(d);
   return dFold('at-' + d.mac, 'var(--pink,#FF2D55)', '应用使用时长', esc(sum2), fgNowHtml(d) + '<div data-at>' + appTimeInner(d) + '</div>');
 }
@@ -317,20 +336,21 @@ function loadFgTl(d, days) {
   }).catch(function (e) { var el = $('#fgtl-body'); if (el) el.innerHTML = '<div class="note err">' + esc(errText(e)) + '</div>'; });
 }
 function catBlockInner(d) {
+  if (appControlsMissing(d, S.appTime[d.mac])) return '<div class="note warn">类别封锁配置不可读，请稍后刷新</div>';
   var c = S.appTime[d.mac], on = {}, cats = [];
   d.cblocks.forEach(function (b) { on[b.category] = b; });
   if (c && c.r && Array.isArray(c.r.categories)) cats = c.r.categories.map(function (x) { return { id: x.id, n: (x.apps || []).length, names: (x.apps || []).map(function (a) { return a.name || a.id; }) }; });
   d.cblocks.forEach(function (b) { if (!cats.some(function (x) { return x.id === b.category; })) cats.push({ id: b.category, n: num(b.app_count), names: [] }); });
   if (!cats.length) return c && c.err ? '<div class="note err">' + esc(c.err) + '</div>' : '<div class="note">' + (c ? '规则库里还没有可封锁的类别' : '加载中…') + '</div>';
   var blocked = cats.filter(function (x) { return on[x.id]; });
-  return '<div class="dchips">' + cats.map(function (x) { return '<button class="dchip cat cblk' + (on[x.id] ? ' on' : '') + '" data-cblk="' + esc(x.id) + '" title="' + esc(x.names.slice(0, 12).join('、')) + '">' + esc(catLabel(x.id)) + (x.n ? '<small>' + x.n + '</small>' : '') + '</button>'; }).join('') + '</div>' +
-    (blocked.length ? '<div class="note">已封锁：' + blocked.map(function (x) { return esc(catLabel(x.id)) + (x.names.length ? '（' + esc(x.names.slice(0, 6).join('、')) + (x.names.length > 6 ? ' 等' : '') + '）' : ''); }).join('；') +
-      (d.cblocks.some(function (b) { return b.enforced === false; }) ? ' · ' + (d.sim ? '模拟设备' : '当前') + '未实际拦截' : '') + '</div>' : '') +
+  return (appControlsWaiting(d, c) ? '<div class="note warn">配置已保存，防火墙待同步</div>' : '') + '<div class="dchips">' + cats.map(function (x) { return '<button class="dchip cat cblk' + (on[x.id] ? ' on' : '') + '" data-cblk="' + esc(x.id) + '" title="' + esc(x.names.slice(0, 12).join('、')) + '">' + esc(catLabel(x.id)) + (x.n ? '<small>' + x.n + '</small>' : '') + '</button>'; }).join('') + '</div>' +
+    (blocked.length ? '<div class="note">已设封锁 · ' + blocked.map(function (x) { return esc(catLabel(x.id)) + (x.names.length ? '（' + esc(x.names.slice(0, 6).join('、')) + (x.names.length > 6 ? ' 等' : '') + '）' : ''); }).join('；') +
+      (d.cblocks.some(function (b) { return b.enforced === false; }) ? ' · ' + (d.sim ? '模拟设备' : '当前') + '尚未核验拦截规则' : '') + '</div>' : '') +
     '<div class="note">点一下封锁 / 解除这一类的全部应用（按域名拦截，只对这台设备生效）。注意「社交」包含字节系服务，封锁后同公司的其他应用也可能受影响。</div>';
 }
 function catBlockFold(d) {
   atNeed(d);
-  return dFold('cb-' + d.mac, 'var(--red)', '按类别封锁', d.cblocks.length ? esc(d.cblocks.map(function (b) { return catLabel(b.category); }).join('、')) : '未封锁', '<div data-cb>' + catBlockInner(d) + '</div>');
+  return dFold('cb-' + d.mac, 'var(--red)', '按类别封锁', appControlsMissing(d, S.appTime[d.mac]) ? '配置未确认' : appControlsWaiting(d, S.appTime[d.mac]) ? '防火墙待同步' : d.cblocks.length ? esc(d.cblocks.map(function (b) { return catLabel(b.category); }).join('、')) : '未封锁', '<div data-cb>' + catBlockInner(d) + '</div>');
 }
 function appTimeSheet(d, id, name) {
   var cur = d.atl.filter(function (x) { return x.app_id === id; })[0];
@@ -340,12 +360,11 @@ function appTimeSheet(d, id, name) {
     (cur ? '<div class="note" style="margin-top:8px">今天已用 ' + fmtDur(cur.used_sec) + (cur.exhausted ? ' · 已用完' : '') + '</div>' : '') +
     '<div class="btns" style="margin-top:12px">' + (cur ? '<button class="btn dan press" id="atm-del">取消限时</button>' : '<button class="btn sec press" data-close>取消</button>') + '<button class="btn pri press" id="atm-ok">保存</button></div>');
   $('#atm-pre').onclick = function (e) { var t0 = evEl(e); var b = t0 && t0.closest ? t0.closest('[data-atm]') : null; if (!b) return; $('#atm').value = b.getAttribute('data-atm'); $$('#atm-pre [data-atm]').forEach(function (x) { x.classList.toggle('on', x === b); }); };
-  var after = function () { return loadAppTime(d.mac, true); };
   $('#atm-ok').onclick = function () {
-    var m = Math.round(num($('#atm').value)); if (!(m >= 1 && m <= 1440)) { toast('填 1~1440 分钟', 'err'); return; }
-    closeSheet(); devAct(d.mac, function () { return api.action('app_time_limit_set', { mac: d.mac, app_id: id, minutes: m }); }, '「' + name + '」每天限 ' + fmtDur(m * 60)).then(after);
+    var m = Number($('#atm').value); if (!Number.isInteger(m) || m < 1 || m > 1440) { toast('填 1~1440 分钟', 'err'); return; }
+    closeSheet(); deviceFilterChange(d, 'app_time_limit_set', { app_id: id, minutes: m }, '「' + name + '」每天限 ' + fmtDur(m * 60));
   };
-  var del = $('#atm-del'); if (del) del.onclick = function () { closeSheet(); devAct(d.mac, function () { return api.action('app_time_limit_del', { mac: d.mac, app_id: id }); }, '「' + name + '」不再限时').then(after); };
+  var del = $('#atm-del'); if (del) del.onclick = function () { closeSheet(); deviceFilterChange(d, 'app_time_limit_del', { app_id: id }, '取消「' + name + '」限时'); };
 }
 function upTarget(d) { return d.targetUp > 0 ? d.targetUp : d.up; }
 function presetUp(down) { return down > 0 ? Math.max(0.2, +(down * 0.5).toFixed(1)) : 0; }
@@ -607,18 +626,52 @@ function connRow(c, accounting) {
   var act = num(c.down_bps) + num(c.up_bps) > 0, pc = c.local ? 'l' : c.proto === 'udp' ? 'u' : '';
   var sub = (c.v6 ? '[' + c.dst + ']' : c.dst) + ':' + c.dport + (c.svc && c.name ? ' · ' + c.svc : '') + (c.state && c.state !== 'ESTABLISHED' ? ' · ' + c.state : '') + (c.unreplied ? ' · 无应答' : '');
   return '<div class="cn press' + (act ? '' : ' idle') + '" data-cnk="' + esc(connKey(c)) + '" style="cursor:pointer"><span class="p ' + pc + '">' + esc(String(c.proto || '').toUpperCase().slice(0, 4)) + '</span>' +
-    '<span class="m"><span class="n">' + esc(connLabel(c)) + '</span><span class="s">' + (c.app ? '<span class="ap">' + esc(c.app) + '</span>' : '') + srcTag(c) + (!c.app && c.owner && c.owner.name ? '<span class="ap own">' + esc(c.owner.name) + '</span>' : '') + (c.local ? '<span class="ap lan">局域网</span>' : '') + (c.blocked ? '<span class="ap" style="background:rgba(255,59,48,.14);color:var(--red)">已封锁</span>' : '') + esc(sub) + '</span></span>' +
+    '<span class="m"><span class="n">' + esc(connLabel(c)) + '</span><span class="s">' + (c.app ? '<span class="ap">' + esc(c.app) + '</span>' : '') + srcTag(c) + (!c.app && c.owner && c.owner.name ? '<span class="ap own">' + esc(c.owner.name) + '</span>' : '') + (c.local ? '<span class="ap lan">局域网</span>' : '') + (c.block_pending ? '<span class="ap">封锁待同步</span>' : c.blocked ? '<span class="ap" style="background:rgba(255,59,48,.14);color:var(--red)">匹配封锁规则</span>' : '') + esc(sub) + '</span></span>' +
     '<span class="r">' + (accounting === false ? '<small>速率未知</small>' : act ? '↓ ' + bpsTxt(c.down_bps) + '<br>↑ ' + bpsTxt(c.up_bps) : '<small>空闲</small>') + (num(c.down_bytes) + num(c.up_bytes) ? '<small>' + bytes(num(c.down_bytes) + num(c.up_bytes)) + '</small>' : '') + '</span></div>';
 }
 /* 点一条连接 → 封锁域名 / 封锁 IP / 给应用限速 / 复制 */
+// 手动条目与应用时长、分类派生的封锁分开。缺少名单时不能把它当作一个空名单。
+function connectionRules(r) {
+  if (!r || r.blocks_available === false) return null;
+  if (Array.isArray(r.blocks)) return r.blocks;
+  return r.blocks === null ? [] : null;
+}
+function changeConnectionRule(mac, kind, value, label, add, btn, reverting) {
+  var d = devBy(mac), c = S.conn[mac], before = connectionRules(c && c.r);
+  if (!d || S.devicesStale || S.rulesStale || !before || c.ip !== d.ip || !!c.sim !== !!d.sim) {
+    toast('设备或封锁规则状态未确认，请刷新', 'warn'); return Promise.resolve(false);
+  }
+  var same = function (entry) { return entry && entry.kind === kind && entry.value === value; };
+  var custom = function (entry) { return same(entry) && (!entry.source || entry.source === 'manual'); };
+  if (add ? before.some(same) : !before.some(custom)) {
+    toast('规则已变化或由应用策略管理，请刷新核对', 'warn'); return Promise.resolve(false);
+  }
+  var params = { mac: mac, kind: kind, value: value };
+  if (add) params.label = label || '';
+  var task = runFilterChange(add ? 'conn_block_add' : 'conn_block_del', params, (add ? '封锁 ' : '解除封锁 ') + value,
+    function () { return loadConns(mac); }, function (r) {
+      var entries = connectionRules(r);
+      return { matches: entries && entries.some(custom) === add, pending: r.blocks_sync_pending, sim: d.sim };
+    });
+  return busyWhile(btn, task).then(function (f) {
+    if (S.connMac === mac) paintConnSheet();
+    paintConnMini(mac);
+    return presentFilterChange(f, reverting ? null : function () {
+      return changeConnectionRule(mac, kind, value, label, !add, null, true);
+    });
+  });
+}
 function connActSheet(mac, key) {
   var c0 = S.conn[mac], d = devBy(mac); if (!c0 || !c0.r || !d) return;
   var c = (c0.r.conns || []).filter(function (x) { return connKey(x) === key; })[0]; if (!c) return;
   var dom = c.name ? guessSuffix(c.name) : '', h = '';
   if (c.local) h += '<div class="note" style="text-align:center">这是局域网连接，不能封锁</div>';
   else {
-    if (dom) h += '<button class="btn dan wide press" id="ca-dom" style="margin-bottom:8px">封锁 ' + esc(dom) + '（含子域名）</button>';
-    h += '<button class="btn sec wide press" id="ca-ip" style="margin-bottom:8px">只封锁这个 IP · <span class="mono">' + esc(c.dst) + '</span></button>';
+    if (connectionRules(c0.r) === null) h += '<div class="note warn">封锁配置不可读，暂不能变更</div>';
+    else {
+      if (dom) h += '<button class="btn dan wide press" id="ca-dom" style="margin-bottom:8px">封锁 ' + esc(dom) + '（含子域名）</button>';
+      h += '<button class="btn sec wide press" id="ca-ip" style="margin-bottom:8px">只封锁这个 IP · <span class="mono">' + esc(c.dst) + '</span></button>';
+    }
     if (c.app_id && !c.sdk) h += '<div class="dbox" style="margin-bottom:8px"><div class="row2"><span class="k">给「' + esc(c.app) + '」限速</span><span class="v"><span class="box" style="display:inline-flex;width:130px"><input id="ca-lim" type="number" min="0" step="0.1" placeholder="例如 1"><span class="u">MB/s</span></span></span></div><button class="btn pri wide press" id="ca-limit">保存限速</button></div>';
   }
   if (!c.local && !d.sim) h += '<button class="btn sec wide press" id="ca-fix" style="margin-bottom:8px">' + (c.app ? '识别不对？纠正为其他应用' : '这是哪个应用？告诉 HNC') + '</button>';
@@ -627,22 +680,13 @@ function connActSheet(mac, key) {
     '<div class="note" style="margin-top:10px">封锁只对这台设备生效，其他设备不受影响。域名按 DPI 看到的 DNS / TLS 自动跟踪 IP 变化。</div>' +
     '<button class="btn sec wide press" id="ca-back" style="margin-top:10px">返回</button>', { onClose: function () {} });
   var back = function () { connSheet(d); };
-  var blk = function (kind, value, label) {
-    api.action('conn_block_add', { mac: mac, kind: kind, value: value, label: label || '' }).then(function () {
-      undoToast('已封锁 ' + value, function () {
-        return api.action('conn_block_del', { mac: mac, kind: kind, value: value }).then(function () {
-          toast('已撤销封锁 ' + value);
-          return loadConns(mac);
-        }).then(function () {
-          if (S.connMac === mac) paintConnSheet();
-          paintConnMini(mac);
-        });
-      });
-      back();
-    }).catch(function (e) { toast(errText(e), 'err'); });
+  var blk = function (kind, value, label, btn) {
+    changeConnectionRule(mac, kind, value, label, true, btn).then(function (saved) {
+      if (saved && document.body.contains(btn)) back();
+    });
   };
-  var bd = $('#ca-dom'); if (bd) bd.onclick = function () { blk('domain', dom, c.app || ''); };
-  var bi = $('#ca-ip'); if (bi) bi.onclick = function () { blk('ip', c.dst, c.name || ''); };
+  var bd = $('#ca-dom'); if (bd) bd.onclick = function () { blk('domain', dom, c.app || '', bd); };
+  var bi = $('#ca-ip'); if (bi) bi.onclick = function () { blk('ip', c.dst, c.name || '', bi); };
   var bl = $('#ca-limit'); if (bl) bl.onclick = function () {
     var v = mbsToMbps(fieldNumber($('#ca-lim'))), issue = rateIssue(v, 0, 'app') || queueConflict(devBy(mac) || d, 'app');
     if (issue) { toast(issue, 'err'); return; }
@@ -701,10 +745,12 @@ function dpiFixSheet(d, c, back) {
 function bpsTxt(v) { var b = bps(num(v)); return b.v + ' ' + b.u; }
 function connNotes(r) {
   if (!r) return '';
-  if (r.readable === false) return '<div class="note err">读不到内核连接表（' + esc(r.error || 'nf_conntrack') + '）</div>';
-  if (r.count_partial) return '<div class="note warn">读取中断，仅显示可见的部分连接</div>';
-  if (r.acct === false && r.total) return '<div class="note warn">内核没开连接字节计数，已尝试打开（只对新连接生效），暂时看不到速率</div>';
-  return '';
+  var blockNote = r.blocks_available === false ? '<div class="note warn">封锁配置不可读</div>' :
+    r.blocks_sync_pending ? '<div class="note warn">封锁配置已保存，防火墙待同步</div>' : '';
+  if (r.readable === false) return blockNote + '<div class="note err">读不到内核连接表（' + esc(r.error || 'nf_conntrack') + '）</div>';
+  if (r.count_partial) return blockNote + '<div class="note warn">读取中断，仅显示可见的部分连接</div>';
+  if (r.acct === false && r.total) return blockNote + '<div class="note warn">内核没开连接字节计数，已尝试打开（只对新连接生效），暂时看不到速率</div>';
+  return blockNote;
 }
 function connMiniHtml(mac) {
   if (S.devicesStale || S.rulesStale) return '<div class="note warn">设备暂不可核验，等待刷新</div>';
@@ -766,7 +812,7 @@ function paintConnSheet() {
   var c = S.conn[S.connMac]; if (!c) { morph(el, '<div class="note">正在重新读取连接…</div>'); return; }
   if (c.err) { morph(el, '<div class="note err">' + esc(c.err) + '</div>'); return; }
   var r = c.r || {}, list = r.conns || [];
-  var bl = r.blocks || [];
+  var bl = connectionRules(r) || [];
   // 应用时长用完 / 类别封锁 自动生成的封锁(source=app_time|category)不能在这里单独解除
   var blocks = bl.length ? '<div class="dbox" style="margin-bottom:8px" data-mkey="cn-blocks">' + bl.map(function (b) {
     var auto = { app_time: '时长用完', category: '类别封锁' }[b.source];
@@ -1569,23 +1615,114 @@ function setQos(kind, v, el) {
     toast(kind === 'mode' ? '限速策略：' + (v === 'precise' ? '精确' : '兼容') + ' · 下次应用规则时生效' : '校准：' + ({ 100: '标准', 85: '稳准', 75: '严格' }[v] || v + '%'));
   }).catch(function (e) { toast(errText(e), 'err'); });
 }
-function setWhitelistMode(on, el) {
-  var commit = function () {
-    if (el) el.setAttribute('aria-checked', String(on));
-    busyWhile(el, api.action('whitelist_set', { enabled: on ? 'true' : 'false' })).then(function () {
-      S.cfg.whitelist_mode = on;
-      var cnt = S.devices.filter(function (d) { return d.wl && !d.sim; }).length;
-      undoToast(on ? '白名单模式已开启 · 放行 ' + cnt + ' 台真实设备' : '白名单模式已关闭', function () {
-        var rev = !on;
-        return api.action('whitelist_set', { enabled: rev ? 'true' : 'false' }).then(function () {
-          S.cfg.whitelist_mode = rev;
-          var sw = $('[data-act="wl-mode"]');
-          if (sw) sw.setAttribute('aria-checked', String(rev));
-          toast(rev ? '已恢复开启白名单模式' : '已撤销开启白名单模式');
-        });
-      });
-    }).catch(function (e) { if (el) el.setAttribute('aria-checked', String(!on)); toast(errText(e), 'err'); });
+// 安全设置分开核对配置文件和防火墙。旧版可能仅返回脚本末行，不能据此推断实际转发效果。
+function filterFeedback(label, result, error, matches, pending, sim) {
+  var r = result || error && error.body || {}, steps = r.steps || {};
+  var detail = String(r.detail || ''), status = r.status || '', fw = steps.firewall;
+  var answer = function (text, tone, saved) { return { text: label + ' · ' + text, tone: tone, saved: !!saved }; };
+  var fault = error ? errText(error) : detail;
+  if (error && (r.error === 'sync_busy' || r.error === 'repair_busy')) return answer(fault, 'warn');
+  if (steps.config === 'failed' || status === 'failed') return answer('配置未保存 · ' + fault, 'err');
+  if (matches === false) return answer('配置回读与请求不一致，请核对当前设置' + (fault ? ' · ' + fault : ''), 'warn');
+  if (matches !== true) return answer((steps.config === 'verified' ? '配置已保存，' : '') + '当前状态未确认，请重新读取' + (fault ? ' · ' + fault : ''), 'warn');
+  if (sim && !error) return answer('已更新模拟配置', 'ok', true);
+  if (steps.config === 'unknown') return answer('配置已变化，执行结果未确认', 'warn');
+  if (status === 'partial' || fw === 'failed' || fw === 'partial' || fw === 'unknown' || /=partial\b/.test(detail)) {
+    var why = fw === 'partial' || /=partial\b/.test(detail) ? '防火墙仅部分生效' :
+      fw === 'failed' ? '防火墙同步失败' : '防火墙同步未核验';
+    if (steps.global === 'pending') why += '，全局规则待同步';
+    return answer((steps.config === 'verified' ? '配置已保存，' : '已读回配置，') + why, 'warn', steps.config === 'verified');
+  }
+  if (error) return answer('已读回配置，提交结果未确认 · ' + fault, 'warn');
+  if (status === 'pending_sync' || fw === 'pending' || pending || /=pending\b/.test(detail)) {
+    return answer('配置已保存，防火墙待同步', 'warn', true);
+  }
+  if (status === 'verified' && steps.config === 'verified' && fw === 'verified') return answer('配置与防火墙规则已核验', 'ok', true);
+  if (fw === 'skipped' || /no change/.test(detail)) return answer('配置未变化，本次未重放规则', 'warn', true);
+  return answer('已读回配置，防火墙未核验', 'warn', true);
+}
+function runFilterChange(action, params, label, read, inspect) {
+  var result, error;
+  var load = function () {
+    var gen = api.writeGen;
+    return read().then(function (r) { return gen === api.writeGen && !api.writeInFlight ? r : null; });
   };
+  return api.action(action, params).then(function (r) { result = r; }, function (e) { error = e; })
+    .then(function () {
+      if (error && error.body && /^(sync|repair)_busy$/.test(error.body.error)) return null;
+      return readAfterSettingChange(load);
+    }).then(function (r) {
+      var state = r && inspect(r) || {};
+      return filterFeedback(label, result, error, state.matches, state.pending, state.sim);
+    }, function (e) { return filterFeedback(label, result, error || e, null); });
+}
+function presentFilterChange(f, undo) {
+  if (f.saved && undo) undoToast(f.text, undo, { kind: f.tone });
+  else toast(f.text, f.tone);
+  return f.saved;
+}
+function deviceFilterChange(d, action, params, label, el, undo) {
+  var mac = d.mac;
+  if (S.busy[mac] || S.devicesStale || S.rulesStale || !devBy(mac) || !!devBy(mac).sim !== !!d.sim ||
+      (action !== 'device_whitelist_set' && appControlsMissing(devBy(mac), S.appTime[mac]))) {
+    toast('请先刷新设备和规则状态', 'warn'); refreshCard(mac); return Promise.resolve(false);
+  }
+  var wl = action === 'device_whitelist_set', on = params.enabled === 'true';
+  var check = function () {
+    var now = devBy(mac);
+    if (S.devicesStale || S.rulesStale || !now || !!now.sim !== !!d.sim || (!wl && now.appControlsUnknown)) return {};
+    var matches;
+    if (wl) matches = now.wl === on;
+    else if (action === 'category_block_set') matches = now.cblocks.some(function (b) { return b.category === params.category; }) === on;
+    else {
+      var limit = now.atl.filter(function (l) { return l.app_id === params.app_id; })[0];
+      matches = action === 'app_time_limit_del' ? !limit : !!limit && num(limit.minutes) === num(params.minutes);
+    }
+    return { matches: matches, pending: !wl && now.appControlsPending, sim: now.sim };
+  };
+  setBusy(mac, true); freezeList(5600);
+  var task = runFilterChange(action, Object.assign({ mac: mac }, params), label, loadDevices, check);
+  var release = function () {
+    setBusy(mac, false); refreshCard(mac); updateStatsCounters(); freezeList(5600);
+  };
+  return busyWhile(el, task).then(function (f) {
+    release();
+    if (!wl) loadAppTime(mac, true);
+    return presentFilterChange(f, undo && function () {
+      if (!check().matches) { toast('规则已变化，请重新核对', 'warn'); return false; }
+      return undo();
+    });
+  }, function (e) { release(); toast(errText(e), 'err'); return false; });
+}
+function deviceWhitelist(d, on, el, reverting) {
+  return deviceFilterChange(d, 'device_whitelist_set', { enabled: String(on) },
+    d.name + (on ? ' · 加入白名单' : ' · 移出白名单'), el,
+    reverting ? null : function () { return deviceWhitelist(d, !on, null, true); });
+}
+function categoryBlock(d, category, on, el, reverting) {
+  return deviceFilterChange(d, 'category_block_set', { category: category, enabled: String(on) },
+    (on ? '设置' : '清除') + '「' + catLabel(category) + '」类别封锁', el,
+    reverting ? null : function () { return categoryBlock(d, category, !on, null, true); });
+}
+function applyWhitelistMode(on, el, reverting) {
+  if (S.cfgError || !S.cfg || typeof S.cfg.whitelist_mode !== 'boolean' || S.cfg.whitelist_mode === on) {
+    toast('白名单模式已变化，请重新核对', 'warn');
+    if (S.page === 'devices') renderDevices(false);
+    return Promise.resolve(false);
+  }
+  var task = runFilterChange('whitelist_set', { enabled: String(on) }, '全局白名单' + (on ? '开启' : '关闭'),
+    loadConfig, function (c) { return { matches: c.whitelist_mode === on }; });
+  return busyWhile(el, task).then(function (f) {
+    var sw = $('[data-act="wl-mode"]');
+    if (sw) sw.setAttribute('aria-checked', S.cfgError ? 'mixed' : String(S.cfg.whitelist_mode));
+    if (S.page === 'devices' && S.cfgError) renderDevices(false);
+    return presentFilterChange(f, reverting ? null : function () {
+      return applyWhitelistMode(!on, $('[data-act="wl-mode"]'), true);
+    });
+  });
+}
+function setWhitelistMode(on, el) {
+  var commit = function () { return applyWhitelistMode(on, el, false); };
   if (!on) { commit(); return; }
   var wlCnt = S.devices.filter(function (d) { return d.wl && !d.sim; }).length;
   var simWlCnt = S.devices.filter(function (d) { return d.wl && d.sim; }).length;

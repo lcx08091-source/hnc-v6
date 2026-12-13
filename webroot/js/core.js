@@ -794,14 +794,20 @@ var syncWriteLabels = {
   app_time_limit_set: '应用时长设置', app_time_limit_del: '清除应用时长', category_block_set: '应用分类设置',
   device_merge: '设备合并', device_unmerge: '设备拆分', cleanup_rules: '规则撤销',
   '/api/leakguard/block-domain': '访问规则设置', '/api/leakguard/undo-block': '撤销访问规则',
-  '/api/v6/update_leash': '后台更新限幅', '/api/backup': '配置恢复', '/api/v6/native_subtrees': '分流规则重放'
+  '/api/v6/update_leash': '后台更新限幅', '/api/backup': '配置恢复', '/api/restore': '配置恢复', '/api/v6/native_subtrees': '分流规则重放'
 };
 function syncWriteBudget(key, body) {
   if (!Object.prototype.hasOwnProperty.call(syncWriteLabels, key)) return null;
   if (key === '/api/v6/native_subtrees' && String(body && body.action || '').trim() !== 'full_restore') return null;
-  var seconds = key === '/api/backup' ? 245 : key === '/api/v6/native_subtrees' ? 175 :
-    /^(webui_access_set|whitelist_set|device_whitelist_set)$/.test(key) ? 50 : 95;
-  return { label: syncWriteLabels[key], maxTime: seconds, timeout: (seconds + (seconds > 95 ? 5 : seconds === 95 ? 3 : 2)) * 1000 };
+  var scope = String(body && body.target_scope || '').toLowerCase().trim();
+  var seconds = 95;
+  if (key === '/api/backup' || key === '/api/restore') seconds = 425;
+  else if (key === '/api/v6/native_subtrees') seconds = 175;
+  else if ((key === '/api/leakguard/block-domain' && scope === 'both') ||
+           (key === '/api/leakguard/undo-block' && (!scope || scope === 'both'))) seconds = 185;
+  else if (/^(webui_access_set|whitelist_set|device_whitelist_set)$/.test(key)) seconds = 50;
+  var margin = seconds === 50 ? 2 : seconds === 95 ? 3 : 5;
+  return { label: syncWriteLabels[key], maxTime: seconds, timeout: (seconds + margin) * 1000 };
 }
 function syncBusyError(label) {
   var text = api.syncBusy ? api.syncBusy + '正在执行，本次操作未提交' : '有其他操作正在提交，请稍后再试' + label;
@@ -1245,6 +1251,7 @@ function mapDevice(d) {
     loss: delayEnabled ? num(d.loss_pct) : 0,
     limitPending: d.limit_pending_sync === true || d.limit_pending_sync === 'true',
     delayPending: d.delay_pending_sync === true || d.delay_pending_sync === 'true',
+    appControlsUnknown: d.app_controls_available === false, appControlsPending: d.app_controls_sync_pending === true,
     sqm: d.sqm_enabled === true || d.sqm_enabled === 'true', wl: d.whitelist === true || d.whitelist === 'true', appQos: appQosOf(d),
     rx: 0, tx: 0, apps: Array.isArray(d.dpi_apps) ? d.dpi_apps : [], live: Array.isArray(d.live_apps) ? d.live_apps : [], call: d.live_call && d.live_call.label ? d.live_call : null,
     limitMode: d.limit_apply_mode || '', delayMode: d.delay_apply_mode || '', applyError: d.apply_error || '',
@@ -1393,6 +1400,13 @@ function applyDevices(r) {
     // 稳定排序: 在线在前、封锁在后、再按名字 —— 不按实时速率, 否则每次轮询卡片都会跳来跳去
     return (b.online - a.online) || (a.blocked - b.blocked) || (a.online ? 0 : b.lastSeen - a.lastSeen) || a.name.localeCompare(b.name, 'zh-CN') || a.mac.localeCompare(b.mac);
   });
+  if (r.app_controls_available != null || r.app_controls_sync_pending != null) {
+    S.devices.forEach(function (d) {
+      if (d.sim) return;
+      if (r.app_controls_available != null) d.appControlsUnknown = r.app_controls_available === false;
+      if (r.app_controls_sync_pending != null) d.appControlsPending = r.app_controls_sync_pending === true;
+    });
+  }
   S.devLoaded = true;
   S.devicesStale = S.rulesStale = false;
   // MAC 轮换、地址变化或模拟状态切换后，不可重用上一个地址的连接明细。
