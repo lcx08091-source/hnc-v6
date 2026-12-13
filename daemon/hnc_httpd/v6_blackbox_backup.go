@@ -153,6 +153,8 @@ type BlackboxIncident struct {
 
 // BlackboxTickInput 封装一次 200ms 采样的原始输入。
 type BlackboxTickInput struct {
+	appEvidence     *blackboxAppSnapshot
+	rateSamples     map[string]rateSample
 	rttSampledAtMs  int64
 	Now             time.Time
 	RTTProbeActive  bool
@@ -324,7 +326,7 @@ func attributeBlackboxSpike(
 	rttSpike, downBwSpike, bwSpike bool,
 	effDownBps, effUpBps int64,
 	downUtilPct, upUtilPct float64,
-	culprit BlackboxDeviceSample,
+	culprit *BlackboxDeviceSample,
 	culpritTotal int64,
 	sharePct float64,
 ) blackboxAttribution {
@@ -416,6 +418,10 @@ func attributeBlackboxSpike(
 		culpritIsHog = false
 	}
 
+	if causeDim == BlackboxDimUplinkSaturated {
+		culpritIsHog = uploaderIsHog
+	}
+	in.selectBlackboxApp(culprit, causeDim)
 	devLabel := strings.TrimSpace(culprit.Name)
 	if devLabel == "" {
 		devLabel = strings.TrimSpace(culprit.IP)
@@ -604,7 +610,9 @@ func (jb *JitterBlackbox) RecordSample(in BlackboxTickInput) (BlackboxFrame, *Bl
 
 	var attr blackboxAttribution
 	if reason != "" {
-		attr = attributeBlackboxSpike(in, rttSpike, downBwSpike, bwSpike, effDownBps, effUpBps, downUtilPct, upUtilPct, culprit, culpritTotal, sharePct)
+		attr = attributeBlackboxSpike(in, rttSpike, downBwSpike, bwSpike, effDownBps, effUpBps, downUtilPct, upUtilPct, &culprit, culpritTotal, sharePct)
+	} else {
+		in.selectBlackboxApp(&culprit, "")
 	}
 
 	frame := BlackboxFrame{
@@ -1119,6 +1127,8 @@ func (s *server) sampleBlackbox(now time.Time, force bool) (BlackboxFrame, *Blac
 		}
 	}
 	if hasTraffic {
+		// RateLoop 每轮整体替换基线，保存和本次速率同代的只读引用。
+		in.rateSamples = s.lastSamples
 		ratesCopy = make(map[string]rateOut, len(s.rates))
 		for k, v := range s.rates {
 			ratesCopy[k] = v
@@ -1190,11 +1200,11 @@ func (s *server) sampleBlackbox(now time.Time, force bool) (BlackboxFrame, *Blac
 			}
 		}
 		var devsMap map[string]any
-		var appsByMAC map[string]blackboxApp
+		in.Now = checkNow
 		if s.jsonCache != nil {
 			if raw, file, err := s.jsonCache.readSnapshot(filepath.Join(s.hncDir, "data", "devices.json"), false); err == nil {
 				devsMap, _ = raw.(map[string]any)
-				appsByMAC = s.blackboxCurrentApps(checkNow, file)
+				in.appEvidence = s.blackboxCurrentApps(checkNow, file, devsMap)
 			}
 		}
 
@@ -1203,7 +1213,7 @@ func (s *server) sampleBlackbox(now time.Time, force bool) (BlackboxFrame, *Blac
 			if ro.rxBps <= 0 && ro.txBps <= 0 {
 				continue
 			}
-			var ipStr, devName, appID, appName string
+			var ipStr, devName string
 			if dm, ok := devsMap[mac].(map[string]any); ok {
 				ipStr = asString(dm["ip"])
 				devName = asString(dm["hostname"])
@@ -1211,17 +1221,12 @@ func (s *server) sampleBlackbox(now time.Time, force bool) (BlackboxFrame, *Blac
 			if custom := strings.TrimSpace(asString(namesMap[mac])); custom != "" {
 				devName = custom
 			}
-			if app := appsByMAC[mac]; app.covers(ro, checkNow) {
-				appID, appName = app.id, app.name
-			}
 			samples = append(samples, BlackboxDeviceSample{
-				MAC:           mac,
-				IP:            ipStr,
-				Name:          devName,
-				RxBps:         ro.rxBps,
-				TxBps:         ro.txBps,
-				ActiveAppID:   appID,
-				ActiveAppName: appName,
+				MAC:   mac,
+				IP:    ipStr,
+				Name:  devName,
+				RxBps: ro.rxBps,
+				TxBps: ro.txBps,
 			})
 		}
 		in.Devices = samples

@@ -293,17 +293,21 @@ func conntrackEffectiveTTL(nowMono int64) time.Duration {
 type ctPrev struct {
 	up, dn uint64
 	at     time.Time
+	after  int64 // 已确认连接缺席或计数重置的下界，秒级握手必须晚于该时刻
 }
 
 type ctSnapshot struct {
-	partial  bool
-	at       time.Time
-	entries  []ctEntry
-	upBps    map[string]float64
-	dnBps    map[string]float64
-	readable bool
-	acct     bool
-	err      string
+	// 只复用本轮已生成的差分基线，不再复制一份连接表。发布后不可修改。
+	deltaStart time.Time
+	counters   map[string]ctPrev
+	partial    bool
+	at         time.Time
+	entries    []ctEntry
+	upBps      map[string]float64
+	dnBps      map[string]float64
+	readable   bool
+	acct       bool
+	err        string
 }
 
 var ctState struct {
@@ -712,10 +716,23 @@ func conntrackSnapshot() *ctSnapshot {
 	if ctState.prev == nil {
 		ctState.prev = map[string]ctPrev{}
 	}
+	prev := ctState.snap
+	if prev != nil && prev.readable && !prev.partial && prev.err == "" && prev.at.Before(now) {
+		sn.deltaStart = prev.at
+	}
 	next := make(map[string]ctPrev, len(sn.entries))
 	for _, e := range sn.entries {
 		k := e.key()
+		var after int64
+		if !sn.deltaStart.IsZero() {
+			after = sn.deltaStart.Unix()
+		}
 		if p, ok := ctState.prev[k]; ok {
+			// 新出现的连接可以先握手后入表。连续两轮都在且字节未回退，
+			// 才能继续使用首次可见之前那次已知缺席的时间。
+			if !sn.deltaStart.IsZero() && e.UpB >= p.up && e.DnB >= p.dn {
+				after = p.after
+			}
 			if dt := now.Sub(p.at).Seconds(); dt > 0.2 && dt < 120 {
 				if e.UpB >= p.up {
 					sn.upBps[k] = float64(e.UpB-p.up) * 8 / dt
@@ -725,8 +742,12 @@ func conntrackSnapshot() *ctSnapshot {
 				}
 			}
 		}
-		next[k] = ctPrev{up: e.UpB, dn: e.DnB, at: now}
+		if !e.Acct || sn.partial || sn.err != "" || (prev != nil && sn.deltaStart.IsZero()) {
+			after = now.Unix()
+		}
+		next[k] = ctPrev{up: e.UpB, dn: e.DnB, at: now, after: after}
 	}
+	sn.counters = next
 	ctState.prev = next // 消失的连接自然被丢弃, map 不会无限增长
 	ctState.snap = sn
 	return sn

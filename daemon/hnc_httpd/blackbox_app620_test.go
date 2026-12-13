@@ -19,7 +19,8 @@ func TestBlackboxCurrentApp620(t *testing.T) {
 	dir := t.TempDir()
 	s := &server{
 		hncDir: dir, jsonCache: newJSONFileCache(),
-		rates: map[string]rateOut{mac: {rxBps: 12_000_000}},
+		lastSamples: map[string]rateSample{mac: {ts: now}},
+		rates:       map[string]rateOut{mac: {rxBps: 12_000_000}},
 		blackboxActivityHook: func() (<-chan struct{}, Activity) {
 			return nil, Activity{Known: true, Level: lvlActive, HotspotActive: true, ClientsOnline: 1}
 		},
@@ -29,10 +30,10 @@ func TestBlackboxCurrentApp620(t *testing.T) {
 	}
 	writeFile(t, filepath.Join(dir, "run/hnc_state"), "ACTIVE:ap-br0")
 	writeFile(t, filepath.Join(dir, "data/devices.json"), fmt.Sprintf(`{"%s":{"ip":"%s","online":true,"last_seen":%d}}`, mac, ip, n))
-	dpi := fmt.Sprintf(`{"mode":"ok","health":"ok","interface":"ap-br0","rebind_count":1,"uptime_s":100,
+	dpi := fmt.Sprintf(`{"mode":"ok","health":"ok","interface":"ap-br0","rebind_count":1,"uptime_s":100,"hotspot_session_ns":"%d",
 		"generated_at":%d,"stats_sampled_at":%d,"last_capture_event_at":%d,"stats":{"packets":5},
 		"clients":{"%s":{"client_mac":"%s","client_ip":"%s","last_seen":%d,
-		"top_apps":[{"id":"old","name":"旧应用","category":"video","count":1000,"last_seen":%d}]}}}`, n, n, n, mac, mac, ip, n, n-10)
+		"top_apps":[{"id":"old","name":"旧应用","category":"video","count":1000,"last_seen":%d}]}}}`, now.Add(-5*time.Second).UnixNano(), n, n, n, mac, mac, ip, n, n-10)
 	e := ctEntry{Proto: "tcp", Src: ip, Dst: "203.0.113.44", Sport: 40122, Dport: 443, Acct: true}
 	rec := fpFlowRec{Seq: 1, Ts: n - 2, MAC: mac, CIP: ip, Sport: e.Sport, DIP: e.Dst, Dport: e.Dport, Proto: e.Proto,
 		JA4: "t13d_abc_def", SNI: "new.example", App: "new", AppName: "当前应用", Category: "video"}
@@ -58,7 +59,7 @@ func TestBlackboxCurrentApp620(t *testing.T) {
 		{"其他端口", func(f *fixture) { f.log.Flows[0].Sport++ }},
 		{"其他MAC", func(f *fixture) { f.log.Flows[0].MAC = "02:5a:00:00:00:06" }},
 		{"新代无地址", func(f *fixture) { f.state = strings.ReplaceAll(f.state, ip, "") }},
-		{"旧进程", func(f *fixture) { f.log.Boot -= 100 }},
+		{"旧进程", func(f *fixture) { f.log.Boot -= 100; f.log.Session -= 1 }},
 		{"旧会话握手", func(f *fixture) { f.log.Flows[0].Ts = n - 8 }},
 		{"明文缺失", func(f *fixture) { f.log.Flows[0].SNI = "" }},
 		{"ECH外层", func(f *fixture) { f.log.Flows[0].ECHOuter = true }},
@@ -84,7 +85,7 @@ func TestBlackboxCurrentApp620(t *testing.T) {
 			globalJitterBlackbox.Clear()
 			f := fixture{
 				state: dpi,
-				snap:  ctSnapshot{at: now.Add(-time.Second), readable: true, acct: true, entries: []ctEntry{e}, dnBps: map[string]float64{e.key(): 96_000_000}},
+				snap:  ctSnapshot{deltaStart: now.Add(-3 * time.Second), at: now.Add(-time.Second), readable: true, acct: true, entries: []ctEntry{e}, dnBps: map[string]float64{e.key(): 96_000_000}},
 				log:   fpFlowFile{Boot: n - 100, Session: now.Add(-5 * time.Second).UnixNano(), GeneratedAt: n, Seq: 1, Flows: []fpFlowRec{rec}},
 			}
 			id, name := rec.App, rec.AppName
@@ -142,13 +143,13 @@ func TestBlackboxAppShare620(t *testing.T) {
 		sn.upBps[e.key()] = 8_000_000
 		log.Flows = append(log.Flows, fpFlowRec{Seq: int64(i + 1), Ts: n - 3, MAC: mac, CIP: ip, Sport: e.Sport, DIP: e.Dst, Dport: e.Dport, Proto: e.Proto, JA4: "q13d_abc_def", SNI: "video.example", App: id, AppName: id, Category: "video"})
 	}
-	got := blackboxFlowApps(sn, log, owners, now)[mac]
+	got := blackboxFlowApps(sn, log, owners, now)[mac].up
 	if got.id != "video" || !got.covers(rateOut{txBps: 3_000_000}, now) || got.covers(rateOut{rxBps: 3_000_000}, now) {
 		t.Fatalf("同一应用的 IPv6 上行应合并，不能冒充下行：%+v", got)
 	}
 	log.Flows = log.Flows[:2]
 	sn.upBps[sn.entries[2].key()] = 16_000_000
-	if a := blackboxFlowApps(sn, log, owners, now)[mac]; a.id != "" {
+	if a := blackboxFlowApps(sn, log, owners, now)[mac].up; a.id != "" {
 		t.Fatalf("未知流量占一半仍归属：%+v", a)
 	}
 }
