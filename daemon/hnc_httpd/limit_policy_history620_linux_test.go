@@ -323,3 +323,72 @@ func TestPolicyHistory620SimBillingPeriod(t *testing.T) {
 		}
 	}
 }
+
+// 旧版状态可能只有合计。卡片仍可显示总量，接口不能让其他消费者
+// 将过渡字段中的完整合计当成已测得的单向流量。
+func TestPolicyHistory620UnknownSplitAcrossRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		historyRX, historyTX uint64
+		wantRX, wantTX       uint64
+		unavailable          bool
+	}{
+		{"legacy", 0, 0, 120, 0, true},
+		{"smaller", 20, 10, 120, 0, true},
+		{"equal", 40, 80, 40, 80, false},
+		{"higher", 60, 70, 60, 70, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			f, path := quotaInput620(t, now)
+			f.tickExpect(now, 0, "建立旧版账本")
+			raw, err := os.ReadFile(f.c.statePath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var old ctlStateFile
+			if err := json.Unmarshal(raw, &old); err != nil {
+				t.Fatal(err)
+			}
+			if old.Devices[tMAC] == nil {
+				t.Fatal("设备缺失")
+			}
+			u := &old.Devices[tMAC].Usage
+			u.MonthBytes, u.MonthRx, u.MonthTx = 120, 0, 0
+			b, err := json.Marshal(old)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFileT(t, f.c.statePath(), string(b))
+			if tc.historyRX+tc.historyTX > 0 {
+				writeFileT(t, path, usageRow620(now, tMAC, tc.historyRX, tc.historyTX))
+			}
+			f.newCtl()
+			defer simStores.Delete(f.dir)
+			s := &server{hncDir: f.dir, limitCtl: f.c}
+			for _, phase := range []string{"冷读", "定时刷新", "缓存"} {
+				if phase == "定时刷新" {
+					f.tickExpect(now.Add(2*time.Second), 0, "旧账仍保留原始总量")
+				}
+				w := httptest.NewRecorder()
+				s.apiUsageMonth(w, httptest.NewRequest("GET", "/api/usage_month", nil))
+				var report struct {
+					Missing []string            `json:"split_unavailable"`
+					Status  string              `json:"data_status"`
+					Devices map[string]rxTxPair `json:"devices"`
+				}
+				if e := json.Unmarshal(w.Body.Bytes(), &report); e != nil || w.Code != 200 || report.Status != "ok" {
+					t.Fatalf("%s 月用量未能正常读取 %s %v", phase, w.Body.String(), e)
+				}
+				p := report.Devices[tMAC]
+				if p.RX != tc.wantRX || p.TX != tc.wantTX ||
+					tc.unavailable && (len(report.Missing) != 1 || report.Missing[0] != tMAC) || !tc.unavailable && len(report.Missing) != 0 {
+					t.Errorf("%s 旧账方向状态与合计不一致 %s", phase, w.Body.String())
+				}
+				if phase != "冷读" && f.c.MonthUsage()[tMAC] != tc.wantRX+tc.wantTX {
+					t.Errorf("配额用量与接口不一致 %v", f.c.MonthUsage())
+				}
+			}
+		})
+	}
+}

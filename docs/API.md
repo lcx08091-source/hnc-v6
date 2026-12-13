@@ -1,14 +1,10 @@
 # HNC hnc_httpd HTTP API 参考
 
-> 来源:逐行阅读 `daemon/hnc_httpd/*.go`(基线 HEAD `695a027`,另标注本轮 v5.11 审计修复带来的行为差异)。
-> 目标读者:要给 HNC 写一个全新前端数据层的人。本文档力求"照着写就能跑",凡是代码里没有的行为一律不写。
+> v6.2.0 候选版已重新核对第 4 节、第 5.1 至 5.3 节和文末模块更新通道。完整工程证据见 [验收记录](WORK-v6.2.0.md)。
+> 其他章节保留 `695a027`、v5.x 和 v6.1.1 的历史记录。旧页面源码、动作总数和示例响应可能已变动，请结合 `daemon/hnc_httpd/server.go`、`action.go` 及当前测试核对。
 >
-> 约定:
-> - 「`$HNC`」= httpd 的 `-hnc-dir`,默认 `/data/local/hnc`;「模块目录」= `/data/adb/modules/hotspot_network_control`。
-> - 所有 `bin/*.sh` 都以 `sh $HNC/bin/<script> <argv...>` 形式调用(argv 数组,**不经过 shell 字符串拼接**),
->   环境变量只有 `HNC_DIR=$HNC`、`HNC=$HNC`、`PATH=/system/bin:/system/xbin:/vendor/bin:/usr/bin:/bin`。
-> - 「字节/秒」字段虽然名字叫 `*_bps`,单位是 **Byte/s**,不是 bit/s(见 §3)。
-> - 「Mbps」= 兆**比特**每秒(十进制,1 mbit = 1000 kbit);旧 UI 显示的 "MB/s" 是前端自己 ÷8 换算的,后端不认 MB/s。
+> 本文的 `$HNC` 指服务运行目录，默认 `/data/local/hnc`。模块目录为 `/data/adb/modules/hotspot_net_ctl`。命令入口、运行环境与超时按当前生产实现核对。
+> 详情页速率字段的单位见具体接口。Mbps 是十进制兆比特每秒，MB/s 是十进制兆字节每秒，1 MB/s 等于 8 Mbps。
 
 ---
 
@@ -315,140 +311,82 @@ Set-Cookie: hnc_token=<TokenID>.<Secret>; Path=/; Max-Age=2592000; HttpOnly; Sec
 
 ## 4. 统计
 
-后端有**两条互不相同的流量统计链**,口径不同,前端必须明确选择:
+以下为 v6.2.0 候选契约。设备视角的 `rx` 是下载，`tx` 是上传，均为字节。`today`、账期及自然日窗口使用手机本地日期，首个可表示时刻可能是 01:00。跨夏令时按实际日界切分。接口的 Unix 时间戳按秒表示，明确带 `_ms` 的字段除外。
 
-| 链 | 写入方 | 文件 | 行语义 | 口径 |
-|---|---|---|---|---|
-| legacy | `bin/stats_sample.sh`(watchdog 每轮)+ `stats_rollup.sh` | `$HNC/data/stats_raw.jsonl` `{"ts":秒,"mac","rx","tx"}`(**累计计数器**);`$HNC/data/stats_daily.jsonl` `{"date":"YYYY-MM-DD","mac","rx","tx","name"}`(日汇总) | 计数器,需相邻差分 | iptables 全量 |
-| dpi | dpid HistorySampler 每 15 分钟 | `$HNC/run/stats.YYYYMMDD.jsonl`(**文件名是 UTC 日期**)`{"t":秒,"mac","app","app_id","cat","tx","rx"}` | 每行即 15 分钟增量 | 只含被 DPI 归因的流量(略小于 iptables);默认只保留 7 天 |
+`/api/stats`、`/api/online_hours` 与 `/api/usage_month` 的完整性字段如下。
 
-所有 `rx` = 设备下载字节,`tx` = 设备上传字节,单位 **Byte**。
+| HTTP | `ok` / `available` | `data_status` | 展示方式 |
+| --- | --- | --- | --- |
+| 200 | 均为 true | `ok` | 可用样本，计数允许为零 |
+| 200 | 均为 true | `empty` | 查询范围内尚无可用样本 |
+| 200 | 均为 true | `partial` | 只显示已读部分，避免当作完整账单或计算完整占比 |
+| 503 | 均为 false | `unavailable` | 读入、锁、文件代次或配置异常。保留原件，稍后重读 |
 
 ### 4.1 GET `/api/stats`
 
-Query:
+- `range` 缺省 `today`。另可选 `week`、`month`、`all`。其中 `week`、`month` 分别含今天在内的 7、30 个自然日。`all` 自留存的最早日表起至今天，最多 90 天。
+- `mac` 可选。合法 MAC 统一为小写，按别名合并。省略取所有设备合计。
+- `source` 实际只有 `legacy`。为兼容旧客户端，空值、`shadow` 和 `dpi` 也返回 `source="legacy"`。非法范围、地址或来源返回 HTTP 400。
+- 顶层还有 `range`、`mac`、`source`、`buckets`。每个时间桶包含 `label`、`rx`、`tx` 和 `sampled`。今天固定 24 个小时标签 `00:00` 至 `23:00`，其余用 `MM-DD`。重复小时合并，缺失的小时不造样本。`sampled=false` 表示没有可计算的区间，数值占位不能解读成实测零流量。
 
-| 参数 | 类型 | 取值 | 默认 |
-|---|---|---|---|
-| `range` | string | `today` \| `week` \| `month` \| `all` | `today` |
-| `mac` | string | 可选,`xx:xx:xx:xx:xx:xx`(大小写均可,内部转小写) | 空 = 全部设备合计 |
-| `source` | string | `legacy` \| `dpi`(大小写不敏感;历史值 `shadow` 已移除,按 `legacy` 处理) | `legacy`(注意:旧 UI 默认传 `dpi`) |
+`./bin/stats_sample.sh` 从设备计数器采样，常规 300 秒一次，热点无客户端时降频至 900 秒。`data/stats_raw.jsonl` 保留约 48 小时，`data/stats_daily.jsonl` 保留约 90 天。先按采集时的 MAC 和时间戳排序差分，跨日使用最近基线，增量归入后一个样本所在时段，再合并别名。只有起点时无法断言零。重复同秒同值仅算一次，冲突会截断差分，回卷与可疑区间标明不完整。今天有实测区间时优先使用原始差分。原始文件与日表的读取上限分别为 32 和 16 MiB。
 
-错误:`400 {"error":"invalid range"}` / `{"error":"invalid mac"}` / `{"error":"invalid stats source"}`。
+### 4.2 GET `/api/online_hours`
 
-**legacy / shadow 响应**:
+`days=30` 取最近 30 个自然日，其他值为 7 天，均包含今天。`online_min[mac][YYYYMMDD]` 是按设备累计的分钟，按别名合并后每天至多 1,440 分钟。兼容字段 `hours` 按天向下取整，不到 1 小时的项目省略。
 
-```json
-{
-  "range": "week",
-  "mac": "",                 // 回显(小写),未传为 ""
-  "source": "legacy",
-  "buckets": [ {"label": "09-17", "rx": 123456, "tx": 7890}, … ]
-}
-```
+数据来自 `run/online_hours.jsonl`。看门狗通常每 5 分钟检查，约 55 分钟、跨日或正常退出时提交。旧记录缺 `m` 时沿用一行 60 分钟的历史口径，兼容已知的空时间戳前缀。读入上限 1 MiB。新连接尚未刷入文件时不要推断为从未在线。
 
-- `today`:24 个桶,`label` = `"00:00"`…`"23:00"`(服务器本地时区);每个 MAC 按 ts 排序后相邻样本做差(负值按 0),归到后一个样本的小时。
-- `week`/`month`:7/30 个桶,`label` = `"MM-DD"`,从旧到新,来自 daily;**今天**的桶用 raw 实时差分覆盖(若 >0)。
-- `all`:从 daily 最早日期到今天,最多最近 90 个桶。
-- 文件不存在 → 全 0 桶(不报错)。
+### 4.3 GET `/api/dpi_history`
 
-**dpi 响应**(`source=dpi`):
+`days` 缺省 1，最多 7 个本地自然日。可按 `mac` 过滤。`raw=1` 时另有流式写出的 `raw` 数组，调用方须等完整 JSON 到达后读取汇总字段。
 
-```json
-{
-  "range": "week", "mac": "", "source": "dpi",
-  "buckets": [ {"label": "09-17", "rx": 1, "tx": 2}, … ],         // today: 24 个 "HH:00" 桶;其余: days 个 "MM-DD" 桶(旧→新)
-  "daily_buckets": [ {"label": "2026-09-17", "rx": 1, "tx": 2} ], // 仅有数据的日期,升序;range=today 时为 null
-  "total_rx": 123, "total_tx": 45                                  // 仅 daily_buckets 非空时出现
-}
-```
+`data/dpi_history/stats.YYYYMMDD.jsonl` 是主数据源，主文件缺失时才查同名 `run` 文件。读取本地日期与 UTC 文件名的并集，按实际时间戳筛选窗口。结果含 `generated_at`、`days_requested`、`window_start`、`window_end`、`sample_count`、`total_tx`、`total_rx`、`by_app`、`by_hour`、`by_client`。
 
-- days:today=1、week=7、month=30、all=90(但 dpid 只保留 7 天文件)。
-- **基线 695a027 缺陷**:时间窗下界写成了"now 往前 days-1 天的此刻"而不是那天零点 → `range=today` 恒全 0,week/month 的首日只剩部分;
-  且按本地日期找 UTC 命名的文件,UTC+8 下凌晨 0–8 点的数据读不到。v5.11 已修为"本地零点起算 + 按覆盖窗口的 UTC 日期找文件 + 按行时间戳过滤"(§17)。
+HTTP 200 与 `ok=true` 表示响应已生成。数据质量另看 `history_status`。`available` 为可用，`empty` 表示当前窗口无样本，`partial` 表示部分可用，`unavailable` 表示无法给出可信统计。对应 `history_reason` 包括 `no_samples`、`aliases_unavailable`、`invalid_row`、`truncated`、`read_failed`、`writer_failed`。
 
-### 4.2 GET `/api/online_hours` — 设备在线小时数
+### 4.4 GET `/api/usage_month`
 
-- Query:`days` = `30` 时统计 30 天,其它任何值(含缺省)= 7 天。
-- 数据:`$HNC/run/online_hours.jsonl`。v5.30 起 watchdog 在热点 ACTIVE 时每 5 分钟采样、按分钟累计,每 ~55 分钟 / 跨日 / 正常退出时每台设备一行 `{"t":秒,"day":"YYYYMMDD","mac":"…","m":分钟}`;v5.30 之前的行没有 `m`,按 60 分钟算(§28)。
-- 响应(v5.30 起 `online_min[mac][day]` = 在线分钟数(每天封顶 1440);`hours` = 分钟 / 60 向下取整,不足 1 小时的天不出现):
+`month` 表示当前自然月，`period_start` 与兼容字段 `since` 才是当前结算周期的实际开始秒数。`oldest_data` 表示可见历史起点。`devices[mac]` 中的 `rx` 与 `tx` 使用小写，旧客户端数据层读取历史响应时可兼容 `RX` 和 `TX`，禁止重复相加。
 
-```json
-{ "days": 7, "online_min": { "aa:bb:cc:dd:ee:01": { "20260922": 305, "20260923": 25 } },
-  "hours": { "aa:bb:cc:dd:ee:01": { "20260922": 5 } } }
-```
+每设备按防火墙累计与 DPI 历史下限中合计较高的来源整份选用，避免把同一传输算两次。`history_reason` 说明历史缺损。结算日配置不可读时返回 HTTP 503 和 `error="billing_unavailable"`。正常热读结果仅在相同目录、控制器、账期、别名及统计代次下缓存，最多 60 秒。
 
-- 截止规则:`day >= (今天-days).Format("20060102")`(字符串比较)。
-- **基线缺陷**:watchdog 写行时 `"t":` 值为空(shell 把变量当命令执行),整行不是合法 JSON,读侧全部丢弃 → `hours` 恒为 `{}`。
-  v5.11 读侧已加正则兜底解析(§17);shell 侧仍需修 `bin/watchdog.sh`。
-
-### 4.3 GET `/api/dpi_history` — 应用维度流量历史
-
-- Query:
-
-| 参数 | 类型 | 取值 | 默认 |
-|---|---|---|---|
-| `days` | int | 1–7(>7 截为 7,≤0 或非法 = 1) | 1 |
-| `mac` | string | 可选,大小写不敏感,只统计该设备 | 全部 |
-| `raw` | string | `1` 时附带原始行 | 不带 |
-
-- 数据:`$HNC/run/stats.YYYYMMDD.jsonl`,每文件最多读前 10 MiB。
-- 响应:
-
-```json
-{
-  "ok": true,
-  "generated_at": 1790000000,
-  "days_requested": 1,
-  "window_start": "2026-09-23",      // 基线实现为 UTC 日期;v5.11 起为本地日期
-  "window_end": "2026-09-23",
-  "sample_count": 96,                // 参与聚合的行数
-  "total_tx": 123456, "total_rx": 9876543,
-  "by_app": [ {"app_id": "douyin", "name": "抖音", "cat": "video", "tx": 1, "rx": 2} ],   // 按 tx+rx 降序;无 app_id 的行不进此表
-  "by_hour": [ {"hour": 0, "tx": 0, "rx": 0}, … 共 24 项 ],                                // 本地时区小时,含所有行
-  "by_client": [ {"mac": "aa:…", "total": 3, "apps": [ {"app_id": "…", "name": "…", "cat": "…", "tx": 1, "rx": 2} ]} ],  // 每设备最多 10 个 app,按 total 降序
-  "raw": [ {"t": 1790000000, "mac": "aa:…", "app": "抖音", "app_id": "douyin", "cat": "video", "tx": 1, "rx": 2} ]       // 仅 raw=1;省略空字段
-}
-```
-
-- **基线语义**:`days=1` 读的是"当前 UTC 日"的文件且不按时间戳过滤(UTC+8 下 = 本地 08:00 起)。v5.11 改为"本地今天/近 N 天"(按行 `t` 过滤),形状不变。
+旧账可能只有总量。若 DPI 历史合计不低于旧账且有方向，使用该份拆分。旧账总量更高时，接口在 `split_unavailable` 数组中列出无法核验方向的 MAC。对这些设备只允许使用 `rx + tx`，`rx` 内的兼容合计不能显示为实际下载量。总量可用时不降低整份账单的完整性级别。
 
 ## 5. 应用 / DPI
 
-### 5.1 GET `/api/dpi_state` — dpid 实时状态全量
+### 5.1 GET `/api/dpi_state`
 
-- 读 `$HNC/run/dpi_state.json`(dpid 每 5s 刷新,开 self-capture 后可达数百 KB)。**不走缓存**,每次读盘。
-- 成功:`{"available": true, "state": <dpi_state.json 原样>}`
-- 失败(200):`{"available": false, "error": "<Go 错误串>", "hint": "hnc_dpid not running or no state yet; check $HNC_DIR/logs/dpid.log"}`
-- `state` 的结构 = `src/dpid/output/state.go` 的 `State`,顶层字段:
-  `schema_version, generated_at, version, mode, blind_reason?, interface?, tls_reassembly, ipv6_capture, offload_hint, uptime_s, stats{…},
-  devices{key→Device}, clients{key→ClientProfile}?, client_count, top_hostnames?, top_sni?, top_apps?, top_categories?, top_ja4?, top_fingerprints?,
-  unique_hostnames, unique_sni, unique_ja4, l3_enabled, l3_rule_version?, dfp_enabled, dfp_rule_version?, ndpi_available(已废弃: nDPI 实验已移除, 恒 false), ndpi_entries?,
-  conntrack_available, conntrack_readable, conntrack_path?, conntrack_flows, total_tx_bytes?, total_rx_bytes?, self{SelfState}?, rebind_count,
-  health?, stall_seconds?, unidentified_ratio{total_bytes, identified_bytes, …}?, evidence_summary{total, by_source, top_apps?}?,
-  unmatched_snis_pending, unmatched_sni_samples?, byte_sampler_source?, app_label_source?, live_label_count?,
-  candidate_pending?, candidate_high?, candidate_shared?, candidate_promoted?, entity_db_size?, auto_promote_on?, candidate_samples[{apex,tier,uid?,app?,hits,windows,promoted?}]?`
-  (`?` = omitempty)。`clients[*]` 至少含 `client_mac` 与 `top_apps[{name, category, confidence, count}]`。
-  该结构随 dpid 版本演进,新前端应做防御式读取。
+HTTP 200。`available` 指状态文件是否可读取和识别。可读时另有 `state`，无法读取时给出 `error` 和 `hint`。顶层与有效的 `state` 内都有 `capture_available`、`capture_status`、`capture_reason`。
 
-### 5.2 GET `/api/dpi_probe` — dpid 启动时能力探测
+| `capture_status` | 含义 |
+| --- | --- |
+| `active` | 近期有采样、有效包计数和可解析事件。仅此状态的 `capture_available` 为 true |
+| `waiting` | 正在连接、等待首样本、尚无包或缺少近期事件 |
+| `idle` / `disabled` | 等待热点接口或用户已关闭采集 |
+| `blind` | 采集受阻、异常或证据不足以确认用量 |
+| `stale` / `unknown` | 数据过期、时钟异常、快照缺失或模式不明 |
 
-- 读 `$HNC/run/dpid.probe.json`。成功 `{"available":true,"probe":<原样>}`;失败 `{"available":false,"error":"…","hint":"hnc_dpid not running or capability probe failed; …"}`(200)。
+读时重新检查。状态超过 90 秒或快于当前时间超过 5 秒即失效，近期事件和采样的有效窗口为 45 秒。启动能力、累计包数和文件可读性都不能单独证明正在采集。也不能仅凭采集盲区认定硬件转发是原因。
 
-### 5.3 GET `/api/app_limits` — 按应用限速配置
+### 5.2 GET `/api/dpi_probe`
 
-- 读 `$HNC/data/app_limits.json`(缺失/损坏 → 空)。
+HTTP 200。`available=false` 表示启动探测尚未就绪或格式错误。可用时返回 `probe`。`af_packet_available`、`conntrack_readable` 等表示启动时的能力，旧版未上报的字段应显示未知。
 
-```json
-{ "ok": true, "items": [ {"mac": "aa:bb:cc:dd:ee:01", "app_id": "douyin", "down_mbps": 1.5} ] }
-```
+`probe.offload_static_hint` 和 `offload_static_evidence` 保留启动线索。只有本次启动、同一接口代次的有效守护样本才提供 `offload_sample_available=true`、`offload_sample_iface` 与剩余寿命 `offload_sample_ttl_ms`，上限 90,000 毫秒。`offload_hint=true` 表示曾采到转发活动。界面需扣除请求耗时，在接口切换或样本到期后撤下提示。守护介入与设备限速效果分别核验。
 
-写操作(`/api/action`):
+### 5.3 GET `/api/app_limits` 与应用统计
 
-| action | params | 校验 | 执行 |
-|---|---|---|---|
-| `app_limit_set` | `mac`、`app_id`、`down_mbps` | `mac`:`aa:bb…`/`aa-bb-…` 大小写均可(存小写冒号);`app_id`:1–32 位 `[a-z0-9_-]`;`down_mbps`:浮点 0–10000(**Mbps**),`0` = 删除该条 | 进程内互斥读改写 `data/app_limits.json` + 伴生平面文件 `data/app_limits.flat`(每行 `<mac> <app_id> <down_mbps>`,只含 >0 项),两份 tmp 都写好再依次 rename;然后异步 touch `run/app_limit.dirty`,由 watchdog 调 `apply_app_limits.sh` 真正下发 tc/iptables。detail:`"set <mac>/<app> = 1.50 Mbps"` / `"cleared <mac>/<app>"` / `"no-op (rate=0 and no existing entry)"` |
-| `app_limit_clear` | `mac`,`app_id` 可选 | 同上;`app_id` 为空 = 清该 MAC 全部 | 同上;detail `"cleared N entry(s)"` |
+GET 响应包含 `ok`、`items`、`include_shared_ips`。缺失配置可返回空清单，非法文件返回 HTTP 500 和 `ok=false`。条目包含 `mac`、`app_id`、`down_mbps`、`ips_total`、`ips_shared_skipped`、`ips_unscoped`、`ips_candidates`、`ip_effect_verified`、`ip_stats_source`。旧字段 `ips_limited` 仅为候选数量别名，不能作内核规则命中证明。
+
+| `/api/action` 动作 | 参数与结果 |
+| --- | --- |
+| `app_limit_set` | `mac`、`app_id`、`down_mbps`。下行单位 Mbps，0 为清除，最大 10000。新增规则上限 63，保留旧配置的编辑和清理能力。与同设备下行弱网队列互斥 |
+| `app_limit_clear` | `mac` 必填，省略 `app_id` 清除该设备的应用限速 |
+
+`app_id` 为 1 至 64 位字母、数字、下划线、点或连字符，也可为 `user:` 加 1 至 59 位相同字符。保存后 `status=pending_sync` 表示仍需守护进程同步。通知失败返回 `ok=false`、`status=partial`，可从 `steps.config` 与 `steps.watchdog` 判明保存和通知分别到哪一步。无变化的清除请求可立即完成。
+
+`/api/app_usage`、`/api/app_time`、`/api/dpi_unknown` 的 `days` 为 1 至 31。历史按本地自然日读取，使用与 `/api/dpi_history` 一致的 `history_status` 和 `history_reason` 分类，损坏或同小时重复计量的日表报告 `invalid_day`。时长用量另查 `usage_available`，控制状态另查 `app_controls_available` 与 `app_controls_sync_pending`，不要把采样缺失解读为限制已解除。
 
 ### 5.4 本机流量归因(self-capture)
 
@@ -2329,7 +2267,7 @@ GET `/api/encdns`:
 - `/api/stats?source=` 只有 `legacy`(`dpi` / `shadow` 按 legacy 处理);httpd 不再内嵌旧版远程界面,`/static/` 路由删除,磁盘页面读不到时 `/` 回 503。
 - `run/activity.json` 的 shell 新鲜度上限 180 → 120 秒(与 Go 一致)。
 
-## 模块更新（v6.1.1）
+## 模块更新（v6.1.1 至 v6.2.0 候选）
 
 `GET /api/module_update?channel=stable` 需要正常面板鉴权。仅支持 `stable` 和 `dev`，默认稳定版。显式点击检查才由后端读取 GitHub 上的固定清单，返回当前版本与可用版本、版本号、发布页和适配当前架构的安装包链接。未知通道返回 400，网络或清单校验失败返回 502。此接口不传递管理密钥，不下载或安装模块。
 

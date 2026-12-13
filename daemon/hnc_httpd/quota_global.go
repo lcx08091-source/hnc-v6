@@ -10,6 +10,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -127,21 +128,25 @@ func (c *limitCtl) MonthUsageSplit() (devices map[string]rxTxPair, periodStart t
 	if c.histMonKey != monKey {
 		return nil, ms, 0, false
 	}
-	return c.monthUsageSplitLocked(monKey, c.histMonSplit), ms, c.histOldest, true
+	devices, _ = c.monthUsageSplitLocked(monKey, c.histMonSplit)
+	return devices, ms, c.histOldest, true
 }
 
 // 调用方持有 c.mu。冷启动和定时刷新采用相同的整份来源比较。
-func (c *limitCtl) monthUsageSplitLocked(monKey string, history map[string]rxTxPair) map[string]rxTxPair {
+func (c *limitCtl) monthUsageSplitLocked(monKey string, history map[string]rxTxPair) (map[string]rxTxPair, []string) {
 	out := map[string]rxTxPair{}
+	var unknown []string
 	for mac, s := range c.st.Devices {
 		var own rxTxPair
 		var ownSum uint64
+		complete := true
 		if s.Usage.MonthKey == monKey {
 			ownSum = s.Usage.MonthBytes
-			if s.Usage.MonthRx+s.Usage.MonthTx == ownSum {
+			if s.Usage.MonthRx <= ownSum && ownSum-s.Usage.MonthRx == s.Usage.MonthTx {
 				own = rxTxPair{s.Usage.MonthRx, s.Usage.MonthTx}
 			} else {
-				// 升级过渡: 旧状态文件没有拆分, 合计优先(rx 记满, tx=0)
+				// 升级过渡只兼容旧客户端按两字段相加的读法，必须另报方向缺失。
+				complete = false
 				own = rxTxPair{ownSum, 0}
 			}
 		}
@@ -149,7 +154,10 @@ func (c *limitCtl) monthUsageSplitLocked(monKey string, history map[string]rxTxP
 		if !hasHistory && ownSum == 0 && (s.Usage.MonthKey != monKey || !s.Usage.MonthMeasured) {
 			continue
 		}
-		if ownSum >= hs.RX+hs.TX {
+		if total := hs.RX + hs.TX; ownSum > total || ownSum == total && complete {
+			if !complete {
+				unknown = append(unknown, mac)
+			}
 			out[mac] = own
 		} else {
 			out[mac] = hs
@@ -160,7 +168,8 @@ func (c *limitCtl) monthUsageSplitLocked(monKey string, history map[string]rxTxP
 			out[mac] = hs
 		}
 	}
-	return out
+	slices.Sort(unknown)
+	return out, unknown
 }
 
 // checkGlobalQuotaLocked 全局告警月度配额(从 dpid alert 包的

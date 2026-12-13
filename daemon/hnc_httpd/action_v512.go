@@ -1,7 +1,7 @@
 // action_v512.go — v5.12 补齐的功能接口:
 //   - hotspot_schedule_set: 定时开关热点 / 只在充电时开热点(执行见 bin/hotspot_schedule.sh)
 //   - stale_ttl_set:        离线设备规则的自动清理天数(执行见 bin/cleanup_stale_rules.sh)
-//   - GET /api/usage_month: 每台设备本自然月的流量(与月度配额告警同一数据源)
+//   - GET /api/usage_month: 每台设备本计费周期的流量(与月度配额告警同一数据源)
 
 package main
 
@@ -126,7 +126,7 @@ func invalidateUsageCache() {
 // v5.26 T4: 数据源改为 limitCtl.MonthUsage(与设备配额进度条、全局月度
 // 配额告警同一口径 —— max(防火墙计数器累加, DPI 历史下限)), 周期随
 // 计费日; 顶层新增 period_start。limitCtl 尚无数据(刚安装, DPI 下限
-// 还没算过)的设备回退到直接扫 run/stats.YYYYMMDD.jsonl 的旧路径。
+// 还没算过)的设备回退到按当前周期读取已提交的 DPI 历史。
 // 结果缓存 60 秒; 一旦计费日(billing_day)或周期起点变化立即清空缓存重算。
 func (s *server) apiUsageMonth(w http.ResponseWriter, r *http.Request) {
 	s.limitCtl.NoteUsageMonthRequest() // 5 分钟内 tick 会算 DPI 下限
@@ -167,6 +167,7 @@ func (s *server) usageMonthSnapshot(ctx context.Context, now, start time.Time, b
 	aliases, present, err := cachedMACAliases(s.hncDir)
 	aliasFailed := err != nil
 	var devices map[string]rxTxPair
+	var missingSplit []string
 	var oldest int64
 	var issue string
 	var revision uint64
@@ -180,7 +181,7 @@ func (s *server) usageMonthSnapshot(ctx context.Context, now, start time.Time, b
 				c.mu.Unlock()
 				return usageCache.out
 			}
-			devices = c.monthUsageSplitLocked(monKey, c.histMonSplit)
+			devices, missingSplit = c.monthUsageSplitLocked(monKey, c.histMonSplit)
 			oldest, issue = c.histOldest, c.histIssue
 		}
 		c.mu.Unlock()
@@ -208,7 +209,7 @@ func (s *server) usageMonthSnapshot(ctx context.Context, now, start time.Time, b
 					devices[mac] = rxTxPair{u.HistMonthRx, u.HistMonthTx}
 				}
 			}
-			devices = c.monthUsageSplitLocked(monKey, devices)
+			devices, missingSplit = c.monthUsageSplitLocked(monKey, devices)
 			c.mu.Unlock()
 		}
 	}
@@ -229,6 +230,9 @@ func (s *server) usageMonthSnapshot(ctx context.Context, now, start time.Time, b
 	out := map[string]any{
 		"ok": true, "available": true, "data_status": statsDataStatus(issue != "", sampled), "history_reason": issue,
 		"month": now.Format("2006-01"), "since": start.Unix(), "period_start": start.Unix(), "oldest_data": oldest, "devices": devices,
+	}
+	if len(missingSplit) > 0 {
+		out["split_unavailable"] = missingSplit
 	}
 	if warm && issue == "" {
 		usageCache.out, usageCache.at = out, now
