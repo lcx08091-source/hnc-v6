@@ -1958,11 +1958,7 @@ func isHotspotActiveOrUnknown(runDir string) bool {
 	if runDir == "" {
 		return false
 	}
-	b, err := os.ReadFile(filepath.Join(runDir, activity.FileName))
-	if err != nil {
-		return true
-	}
-	fresh := activity.Parse(b, time.Now())
+	fresh := activity.Read(runDir, time.Now())
 	return !fresh.OK || fresh.Hotspot
 }
 
@@ -2293,22 +2289,8 @@ func isFreshEmptyIfaceDetect(runDir string, now time.Time) bool {
 	if runDir == "" {
 		return false
 	}
-	b, err := os.ReadFile(filepath.Join(runDir, "iface_detect.json"))
-	if err != nil {
-		return false
-	}
-	var d struct {
-		Ts    int64  `json:"ts"`
-		Iface string `json:"iface"`
-	}
-	if json.Unmarshal(b, &d) != nil || d.Ts <= 0 {
-		return false
-	}
-	if strings.TrimSpace(d.Iface) != "" {
-		return false
-	}
-	ts := time.Unix(d.Ts, 0)
-	return !now.Add(-ifacehint.FreshWindow).After(ts) && !ts.After(now.Add(ifacehint.FreshWindow))
+	iface, ok := ifacehint.ReadDetectState(runDir, now, ifacehint.FreshWindow)
+	return ok && iface == ""
 }
 
 // isWlan0AllowedAsAP protects single-chip devices from capturing STA wlan0:
@@ -2325,10 +2307,8 @@ func isWlan0AllowedAsAP(runDir string) bool {
 			return false
 		}
 	} else if runDir != "" {
-		if b, err := os.ReadFile(filepath.Join(runDir, activity.FileName)); err == nil {
-			if fresh := activity.Parse(b, now); fresh.OK && !fresh.Hotspot {
-				return false
-			}
+		if activity.Read(runDir, now).HotspotOff() {
+			return false
 		}
 	}
 	if isFreshEmptyIfaceDetect(runDir, now) {
@@ -2353,10 +2333,10 @@ func resolveCurrentIface(cfg Config) string {
 			return s
 		}
 	}
-	// 2. Fallback hotspot_iface via ifacehint.Read unless cfg.Iface explicitly
+	// 2. Fallback hotspot_iface via ifacehint.ReadLegacy unless cfg.Iface explicitly
 	// names a live UP interface while the fallback hint does not.
 	cfgIface := sanitizeResolvedIface(cfg.RunDir, cfg.Iface)
-	if s, ok := ifacehint.Read(cfg.RunDir, now); ok {
+	if s, ok := ifacehint.ReadLegacy(cfg.RunDir); ok {
 		s = sanitizeResolvedIface(cfg.RunDir, s)
 		if s != "" && (cfgIface == "" || isIfaceAliveUp(s) || !isIfaceAliveUp(cfgIface)) {
 			return s

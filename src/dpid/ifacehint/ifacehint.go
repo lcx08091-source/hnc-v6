@@ -14,11 +14,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
+
+	"hnc.io/dpid/runfs"
 )
 
 // FreshWindow iface_detect.json 的可信窗口: hnc_iface.sh 由
@@ -40,16 +41,14 @@ type detectJSON struct {
 //   - 否则回退 runDir/hotspot_iface(单行, 字符白名单 [-_a-zA-Z0-9], 长度 1..32)
 //   - 都没有 → ("", false)
 func Read(runDir string, now time.Time) (string, bool) {
-	if b, readable := readHint(filepath.Join(runDir, "iface_detect.json"), 64<<10); readable {
-		var d detectJSON
-		if json.Unmarshal(b, &d) == nil {
-			ts := time.Unix(d.Ts, 0)
-			if d.Iface != "" && validIface(d.Iface) &&
-				!now.Add(-FreshWindow).After(ts) && !ts.After(now.Add(FreshWindow)) {
-				return d.Iface, true
-			}
-		}
+	if iface, ok := ReadDetect(runDir, now, FreshWindow); ok {
+		return iface, true
 	}
+	return ReadLegacy(runDir)
+}
+
+// ReadLegacy 仅返回旧的单行提示。本函数不代表探测器健康。
+func ReadLegacy(runDir string) (string, bool) {
 	if b, readable := readHint(filepath.Join(runDir, "hotspot_iface"), 128); readable {
 		s := strings.TrimSpace(strings.SplitN(string(b), "\n", 2)[0])
 		if validIface(s) {
@@ -60,10 +59,13 @@ func Read(runDir string, now time.Time) (string, bool) {
 }
 
 // ReadAuthoritative 只读 iface_detect.json(不回退 hotspot_iface), 要求 ts 在
-// now 前后 window 以内且 iface 非空; authoritative 表示 json 明确含
+// 本次开机且不晚于 now 的 window 内，iface 非空; authoritative 表示 json 明确含
 // "authoritative":true 或 "wlan0_ap":true。
 func ReadAuthoritative(runDir string, now time.Time, window time.Duration) (string, bool, bool) {
-	d, ok := readFreshDetect(runDir, now, window)
+	d, ok := readCurrentDetect(runDir, now, window)
+	if !ok || d.Iface == "" {
+		return "", false, false
+	}
 	return d.Iface, d.Authoritative || d.Wlan0AP, ok
 }
 
@@ -77,24 +79,8 @@ func ReadAPBinding(runDir string, now time.Time, window time.Duration) (string, 
 	return d.Iface, d.IPv4, true
 }
 
-func readFreshDetect(runDir string, now time.Time, window time.Duration) (detectJSON, bool) {
-	b, readable := readHint(filepath.Join(runDir, "iface_detect.json"), 64<<10)
-	if !readable {
-		return detectJSON{}, false
-	}
-	var d detectJSON
-	if json.Unmarshal(b, &d) != nil || d.Iface == "" || !validIface(d.Iface) {
-		return detectJSON{}, false
-	}
-	ts := time.Unix(d.Ts, 0)
-	if now.Add(-window).After(ts) || ts.After(now.Add(window)) {
-		return detectJSON{}, false
-	}
-	return d, true
-}
-
 // ReadDetect 只读 iface_detect.json(不回退 hotspot_iface), 且要求 ts 在
-// now 前后 window 以内、iface 非空。v5.29 看门狗原生 probe 用: 回退的
+// 本次开机且不晚于 now 的 window 内，iface 非空。v5.29 看门狗原生 probe 用: 回退的
 // hotspot_iface 没有时间戳, 拿它当结论会让「探测器很久没跑」无从察觉。
 func ReadDetect(runDir string, now time.Time, window time.Duration) (string, bool) {
 	iface, _, ok := ReadAuthoritative(runDir, now, window)
@@ -117,21 +103,8 @@ func validIface(s string) bool {
 // readHint rejects special files before open and checks the open descriptor
 // again. A writer swapping the path must not block a capture or health loop.
 func readHint(path string, limit int64) ([]byte, bool) {
-	st, err := os.Lstat(path)
-	if err != nil || !st.Mode().IsRegular() || st.Size() > limit {
-		return nil, false
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, false
-	}
-	defer f.Close()
-	current, err := f.Stat()
-	if err != nil || !current.Mode().IsRegular() || !os.SameFile(st, current) {
-		return nil, false
-	}
-	b, err := io.ReadAll(io.LimitReader(f, limit+1))
-	return b, err == nil && int64(len(b)) <= limit
+	b, err := runfs.ReadRegular(path, limit)
+	return b, err == nil
 }
 
 // ReadDetectState returns ("",true) only for an explicit, fresh OFF report.

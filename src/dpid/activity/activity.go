@@ -7,10 +7,11 @@ package activity
 
 import (
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"sync"
 	"time"
+
+	"hnc.io/dpid/runfs"
 )
 
 const (
@@ -29,13 +30,14 @@ const (
 )
 
 type file struct {
-	Ts            int64  `json:"ts"`
-	Level         string `json:"level"`
-	ScreenOn      bool   `json:"screen_on"`
-	ScreenKnown   bool   `json:"screen_known"`
-	HotspotActive bool   `json:"hotspot_active"`
-	ClientsOnline int    `json:"clients_online"`
-	WebUIActive   bool   `json:"webui_active"`
+	Ts            int64           `json:"ts"`
+	Level         string          `json:"level"`
+	Known         json.RawMessage `json:"known"`
+	ScreenOn      *bool           `json:"screen_on"`
+	ScreenKnown   bool            `json:"screen_known"`
+	HotspotActive *bool           `json:"hotspot_active"`
+	ClientsOnline *int            `json:"clients_online"`
+	WebUIActive   bool            `json:"webui_active"`
 }
 
 // Snapshot 一次读取的结果
@@ -49,32 +51,55 @@ type Snapshot struct {
 }
 
 // Parse 纯函数: 文件内容 + 当前时间 → Snapshot
+func unknown() Snapshot {
+	return Snapshot{Level: LevelUnknown, Hotspot: true, Clients: 1}
+}
+
 func Parse(b []byte, now time.Time) Snapshot {
 	var f file
-	if err := json.Unmarshal(b, &f); err != nil || f.Ts <= 0 {
-		return Snapshot{Level: LevelUnknown, Hotspot: true, Clients: 1}
+	// 旧格式未写 known，但会明确写热点与客户端数。缺字段不能解释为已关闭。
+	if json.Unmarshal(b, &f) != nil || f.Ts <= 0 || f.HotspotActive == nil || f.ClientsOnline == nil ||
+		f.Known != nil && string(f.Known) != "true" || *f.ClientsOnline < 0 {
+		return unknown()
 	}
 	age := now.Sub(time.Unix(f.Ts, 0))
-	s := Snapshot{
-		Level:   f.Level,
-		Quiet:   f.ScreenKnown && !f.ScreenOn && !f.WebUIActive,
-		WebUI:   f.WebUIActive,
-		Hotspot: f.HotspotActive,
-		Clients: f.ClientsOnline,
+	if age < 0 || age > MaxAge {
+		return unknown()
 	}
+	s := Snapshot{
+		Level: f.Level, Quiet: f.ScreenKnown && f.ScreenOn != nil && !*f.ScreenOn && !f.WebUIActive,
+		WebUI: f.WebUIActive, Hotspot: *f.HotspotActive, Clients: *f.ClientsOnline,
+	}
+	// 与 HTTPD Activity.computeLevel 保持一致。冲突时按未知状态和基准间隔处理。
 	switch f.Level {
-	case LevelHotspotOff, LevelNoClients, LevelBackground, LevelActive:
-		s.OK = age <= MaxAge && age >= -time.Minute
-	default:
-		s.Level = LevelUnknown
+	case LevelHotspotOff:
+		s.OK = !s.Hotspot && s.Clients == 0
+	case LevelNoClients:
+		s.OK = s.Hotspot && s.Clients == 0
+	case LevelBackground:
+		s.OK = s.Hotspot && s.Clients > 0 && s.Quiet
+	case LevelActive:
+		s.OK = s.Hotspot && s.Clients > 0 && !s.Quiet
 	}
 	if !s.OK {
-		return Snapshot{Level: LevelUnknown, Hotspot: true, Clients: 1}
+		return unknown()
 	}
 	return s
 }
 
-// Reader 带 5 秒缓存的读取器(多个 goroutine 共用)
+func readFile(path string) ([]byte, error) {
+	return runfs.ReadRegular(path, 16<<10)
+}
+
+// Read 跳过缓存，供退出采集前再次确认当前状态。
+func Read(runDir string, now time.Time) Snapshot {
+	b, err := readFile(filepath.Join(runDir, FileName))
+	if err != nil {
+		return unknown()
+	}
+	return Parse(b, now)
+}
+
 type Reader struct {
 	path string
 	now  func() time.Time
@@ -86,12 +111,12 @@ type Reader struct {
 }
 
 func NewReader(runDir string) *Reader {
-	return &Reader{path: filepath.Join(runDir, FileName), now: time.Now, read: os.ReadFile}
+	return &Reader{path: filepath.Join(runDir, FileName), now: time.Now, read: readFile}
 }
 
 func (r *Reader) Get() Snapshot {
 	if r == nil {
-		return Snapshot{Level: LevelUnknown, Hotspot: true, Clients: 1}
+		return unknown()
 	}
 	now := r.now()
 	r.mu.Lock()
@@ -101,7 +126,7 @@ func (r *Reader) Get() Snapshot {
 	}
 	b, err := r.read(r.path)
 	if err != nil {
-		r.last = Snapshot{Level: LevelUnknown, Hotspot: true, Clients: 1}
+		r.last = unknown()
 	} else {
 		r.last = Parse(b, now)
 	}
