@@ -1027,7 +1027,7 @@ async function checkSettings(page, preview) {
   await choose(bundle); await confirmRestore(2);
   const saved = await page.evaluate(()=>restores);
   assert.equal(saved.length,2);
-  assert.deepEqual(saved[0],{body:JSON.parse(bundle),seconds:245,ms:250000});
+  assert.deepEqual(saved[0],{body:JSON.parse(bundle),seconds:425,ms:430000});
   assert.deepEqual(saved[0],saved[1]);
   assert.deepEqual(errors,[]);
   console.log('PASS 设置与护航导入共用摘要校验、手动确认、恢复回读及部分警告');

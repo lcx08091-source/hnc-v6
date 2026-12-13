@@ -747,7 +747,7 @@
     return {
       ok: true, mac: d.mac, ts: t, readable: true, acct: true, total: list.length, conns: list, bps: bps, down_bytes: dn, up_bytes: up,
       groups: Object.keys(groups).map(function (k) { return groups[k]; }).sort(function (a, b) { return b.bps - a.bps || b.bytes - a.bytes; }),
-      blocks: d.blocks
+      blocks: d.blocks, blocks_available: true, blocks_sync_pending: false
     };
   }
   function connCounts() {
@@ -1338,7 +1338,7 @@
     },
     '/api/encdns': function () {
       var dl = Object.keys(ENC.devices).map(function (m) { return { mac: m, policy: ENC.devices[m] }; });
-      return { ok: true, policy: ENC.policy, devices: ENC.devices, device_list: dl, policies: ['off', 'dot', 'strict'], string_layer: 'available',
+      return { ok: true, sync_pending: false, policy: ENC.policy, devices: ENC.devices, device_list: dl, policies: ['off', 'dot', 'strict'], string_layer: 'available',
         counters: ENC.policy === 'off' ? null : { chain: true, v6: true, dot: { pkts: 214, bytes: 13096 }, doh_ip: { pkts: ENC.policy === 'strict' ? 61 : 0, bytes: 3904 }, doh_sni: { pkts: ENC.policy === 'strict' ? 7 : 0, bytes: 3619 },
           doh_dns: { pkts: ENC.policy === 'strict' ? 18 : 0, bytes: 1350 }, total_pkts: ENC.policy === 'strict' ? 300 : 214, total_bytes: 21969, v4_pkts: 190, v6_pkts: 24 },
         dpid: dpiState().state.encdns, tradeoff: '把「私人 DNS」设成指定主机名的设备在拦截后会整体无法解析（断网），遇到这种设备请在它的设备卡里单独选「关闭」。', updated_at: T - 86400 };
@@ -2027,6 +2027,11 @@
     var name = body && body.action, p = (body && body.params) || {}, fn = name ? ACT[name] : null;
     if (!fn) throw err('unknown action', 400, { detail: String(name || '') });
     var det = fn(p);
+    if (/^(whitelist_set|device_whitelist_set|quic_block_set|encdns_set|conn_block_add|conn_block_del|category_block_set|app_time_limit_set|app_time_limit_del)$/.test(name)) {
+      var waitForHotspot = !MOCK_HS_ACTIVE && (name === 'whitelist_set' || name === 'quic_block_set') && bool(p.enabled);
+      return { ok: true, status: waitForHotspot ? 'pending_sync' : 'verified', detail: det || '',
+        steps: { config: 'verified', firewall: waitForHotspot ? 'pending' : 'verified' } };
+    }
     if (name === 'webui_access_set') return { ok: true, status: 'verified', steps: { http: 'verified', firewall: 'verified' } };
     if (name === 'dns_takeover_set') {
       var pending = DNS.enabled && !MOCK_HS_ACTIVE;

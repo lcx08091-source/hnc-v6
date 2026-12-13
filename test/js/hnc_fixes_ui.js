@@ -1524,6 +1524,32 @@ cases['host-firewall-owned-changes'] = async function () {
 };
 
 cases['settings-read-recovery'] = async function () {
+  const f = loadSafe(js('devices'), ['filterFeedback','connectionRules'], {errText:e=>e.message});
+  const feedback=(result,error,match=true)=>f.filterFeedback('测试',result,error,match,false,false);
+  const verified={ok:true,status:'verified',steps:{config:'verified',firewall:'verified'}};
+  assert(feedback(verified).tone==='ok','已回读且两个步骤均核验');
+  assert(feedback(verified,undefined,null).tone==='warn' && feedback(verified,undefined,false).tone==='warn','缺失或冲突不能提示核验成功');
+  for (const detail of ['WHITELIST=pending','QUIC_BLOCK=pending','ENCDNS=on global=pending']) {
+    const pending = feedback({ok:true,detail});
+    assert(pending.saved && pending.tone==='warn' && /待同步/.test(pending.text),'旧脚本等待热点 '+detail);
+  }
+  assert(feedback({ok:true,detail:'WHITELIST=on count=1'}).tone==='warn','旧版本成功回执不证明规则已核验');
+  assert(feedback(undefined,{message:'sync failed',body:{error:'whitelist sync failed'}}).tone==='warn','旧同步失败只确认读回配置');
+  assert(!feedback(undefined,{message:'无法写入',body:{status:'failed',steps:{config:'failed'}}}).saved,'拒绝写入不能提供撤销');
+  assert(f.connectionRules({blocks_available:false,blocks:[]})===null && f.connectionRules({blocks:null}).length===0,'不可用与明确的空集合分离');
+  const timeReads=[], timeState={appTime:{}}, timeAPI={writeGen:0,get:()=>new Promise(resolve=>timeReads.push(resolve))};
+  const time=loadSafe(js('devices'),['loadAppTime','appControlsMissing','appControlsWaiting'],{
+    api:timeAPI,S:timeState,atBusy:{},paintAppTime:()=>{},errText:e=>e.message
+  });
+  const priorUsage=time.loadAppTime('m');
+  timeAPI.writeGen+=2;
+  const currentUsage=time.loadAppTime('m',true);
+  assert(timeReads.length===2,'写入前的在途设备时长读取不能被新回读复用');
+  timeReads[1]({mac:'m',app_controls_available:false,app_controls_sync_pending:true});
+  await currentUsage;
+  timeReads[0]({mac:'m',app_controls_available:true});
+  await priorUsage;
+  assert(time.appControlsMissing({},timeState.appTime.m) && time.appControlsWaiting({},timeState.appTime.m),'旧读回不能覆盖应用管控不可读与待同步');
   const guard = load(js('settings'), ['isConflict','scBusy']);
   for (const error of ['sync_busy','repair_busy','conflict','busy']) {
     const e = {status:409,body:{error},message:error};

@@ -244,17 +244,56 @@ function mergeSettingsHtml() {
 /* ═══ 加密 DNS 策略(GET /api/encdns + encdns_set) ═══ */
 S.encdns = null;
 var ENC_T = { off: '关闭', dot: '标准', strict: '严格', inherit: '跟随全局' };
-function loadEncdns() { return api.getSafe('/api/encdns', null, null).then(function (r) { S.encdns = r && typeof r.policy === 'string' ? r : null; return S.encdns; }); }
+function loadEncdns() {
+  var accept = statusReader();
+  return api.get('/api/encdns').then(function (r) {
+    if (['off', 'dot', 'strict'].indexOf(r.policy) < 0 || (r.devices != null && (typeof r.devices !== 'object' || Array.isArray(r.devices)))) {
+      throw new Error('加密 DNS 策略回包不完整');
+    }
+    if (!accept('encdnsReadSeq')) return null;
+    S.encdnsError = ''; S.encdns = r;
+    return r;
+  }).catch(function (e) {
+    if (!accept('encdnsReadSeq')) return null;
+    S.encdnsError = errText(e); S.encdns = null;
+  });
+}
+function changeEncdns(el, policy, d) {
+  var mac = d && d.mac, scope = el.closest('[data-seg]') || el;
+  var redraw = function () {
+    if (S.page === 'settings') renderSettings(false);
+    S.devices.forEach(function (x) { if (x.mac === mac || S.open[x.mac] || S.sel === x.mac) refreshCard(x.mac); });
+  };
+  if (!S.encdns || S.encdnsError || (d && (S.devicesStale || S.rulesStale || d.sim || !devBy(mac)))) {
+    redraw(); toast('请刷新设备和加密 DNS 策略', 'warn'); return;
+  }
+  if (api.syncBusy || api.repairBusy) { redraw(); toast(errText(repairConflict()), 'warn'); return; }
+  var params = d ? { scope: 'device', mac: mac, policy: policy } : { policy: policy };
+  var label = (d ? d.name + ' · ' : '') + '加密 DNS 策略 · ' + ENC_T[policy];
+  var task = runFilterChange('encdns_set', params, label, loadEncdns, function (r) {
+    var v = d ? (r.devices && r.devices[mac] || 'inherit') : r.policy;
+    return { matches: v === policy, pending: r.sync_pending };
+  });
+  return busyWhile(scope, task).then(function (f) {
+    redraw();
+    if (policy === 'strict' && S.encdns && S.encdns.string_layer === 'unavailable') {
+      f.text += ' · 当前内核不支持域名匹配'; f.tone = 'warn';
+    }
+    return presentFilterChange(f);
+  });
+}
 function encdnsDevPol(mac) { var e = S.encdns; return e && e.devices && e.devices[mac] ? e.devices[mac] : 'inherit'; }
 function encdnsDevBlock(d) {
-  var e = S.encdns; if (!e || d.sim) return '';
+  var e = S.encdns; if (d.sim) return '';
+  if (!e) return S.encdnsError ? '<div class="note warn">加密 DNS 配置不可读，请到设置页重新读取</div>' : '';
   var cur = encdnsDevPol(d.mac), g = ENC_T[e.policy] || e.policy || '关闭';
   return '<div class="ctrl"><div class="ctrl-t"><i style="background:var(--red)"></i>加密 DNS 拦截</div>' + seg('encdns-dev', [['inherit', '跟随全局'], ['off', '关闭'], ['dot', '标准'], ['strict', '严格']], cur, 'small') +
+    (e.sync_pending ? '<div class="note warn">防火墙待同步</div>' : '') +
     '<div class="note">' + (cur === 'inherit' ? '跟随全局（' + esc(g) + '）' : cur === 'off' ? '这台设备不拦截（豁免全局设置）' : '单独设为「' + esc(ENC_T[cur] || cur) + '」') + '。如果它手动指定了「私人 DNS」主机名导致无法上网，选「关闭」即可恢复</div></div>';
 }
 function encdnsSettingsHtml(c0) {
   var e = S.encdns;
-  if (!e) return sItem(['gray', 'shield'], '加密 DNS 拦截', '当前后端不支持（需要新版 hnc_httpd）', val('—'));
+  if (!e) return sBtn(['gray', 'shield'], '加密 DNS 拦截', esc(S.encdnsError || '配置未读取'), 'encdns-retry', '重新读取');
   var pol = ENC_T[e.policy] ? e.policy : 'off', c = e.counters, dp = e.dpid, nDev = Array.isArray(e.device_list) ? e.device_list.length : Object.keys(e.devices || {}).length;
   var slT = { available: '支持', unavailable: '当前内核不支持（严格档仅按常见公共服务器 IP 拦截）', unknown: '未检测（首次开启严格档时自动检测）' }[e.string_layer] || '—';
   var pk = function (k) { return c && c[k] ? num(c[k].pkts) : 0; };
@@ -270,11 +309,11 @@ function encdnsSettingsHtml(c0) {
   return '<div class="row" style="align-items:flex-start" id="encdns-row">' + gi('red', 'shield') + '<span class="tx"><div class="t">加密 DNS 拦截</div><div class="s">拦下加密域名解析请求，让接入设备自动回退普通 DNS，使应用识别与网站封锁更准确</div>' +
     '<div style="margin-top:8px">' + seg('encdns', [['off', '关闭'], ['dot', '标准'], ['strict', '严格']], pol, 'small') + '</div>' +
     '<div class="note" style="margin-top:6px"><b>标准</b>：只拦手机系统默认自动私人 DNS，最稳妥不易断网；<b>严格</b>：额外封堵浏览器和 App 内置公共加密 DNS，封锁更彻底。手动指定私人 DNS 的设备如无法上网，可在设备卡里单独选「关闭」。</div>' +
+    (e.sync_pending ? '<div class="note warn">配置已保存，防火墙待同步</div>' : '') +
     (e.tradeoff ? '<div class="note warn" style="margin-top:6px">' + esc(e.tradeoff) + '</div>' : '') +
     '<div class="note" style="margin-top:6px">按域名精准识别能力：' + slT + (nDev ? ' · 已有 ' + nDev + ' 台设备单独设置（可在设备卡里修改）' : ' · 可在设备卡里按设备单独设置') + '</div>' + cnt +
     (dpT ? '<div class="note" style="margin-top:4px">' + dpT + '</div>' : '') + '</span></div>';
 }
-function encdnsDetailTxt(r) { var d = String((r && r.detail) || ''); return /no change/.test(d) ? '（未变化）' : /global=pending/.test(d) ? ' · 热点开启后生效' : /string_layer=0/.test(d) ? ' · 当前内核仅支持按 IP 拦截' : ''; }
 /* ═══ 统计健康(GET /api/stats_health) ═══ */
 S.sh = null;
 function loadStatsHealth() { return api.getSafe('/api/stats_health', null, null).then(function (r) { S.sh = r && Array.isArray(r.issues) ? r : null; return S.sh; }); }
@@ -1527,6 +1566,9 @@ function saveSetting(el, action, params, label) {
     if (el.hasAttribute('aria-checked')) el.setAttribute('aria-checked', readError ? 'mixed' : String(observed));
     if (alerts) paintUsage();
     if (S.page === 'settings') renderSettings(false);
+    if (action === 'quic_block_set') {
+      return presentFilterChange(filterFeedback(label + (wanted ? '开启' : '关闭'), result, error, readError ? null : observed === wanted));
+    }
     if (readError) {
       toast(label + (error ? '提交未确认' : '配置已保存') + ' · 当前状态未确认，请重新读取', 'warn');
     } else if (error) {
@@ -1579,7 +1621,7 @@ function setToggleCfg(kind, el) {
       }); return;
     case 'dnslog': return saveDNS(el, { log_queries: String(on) }, '查询日志');
     case 'dnsredact': return saveDNS(el, { log_redact: String(on) }, '日志脱敏');
-    case 'authreq': run(api.action('auth_required_set', { enabled: String(on) }).then(function () { if (S.cfg) { S.cfg.auth_required = on; S.cfg.remote_auth_required = on; } toast('已同步远程鉴权配置'); })); return;
+    case 'authreq': toast('远程访问必须配对登录', 'warn'); return;
     case 'quic': return saveSetting(el, 'quic_block_set', { enabled: String(on) }, '强制 QUIC 回落');
   }
 }

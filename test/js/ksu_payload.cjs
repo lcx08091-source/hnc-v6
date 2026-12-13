@@ -52,7 +52,7 @@ async function check(dir) {
     fs.rmSync(result,{force:true});
     scenario=fault;calls=chunks=0;
     const body={files:{'fixture.json':text},sha256:'0'.repeat(64)};
-    const r=await ctx.ksuBridge('POST','/api/backup',body,'f'.repeat(64),{timeout:250000,maxTime:245});
+    const r=await ctx.ksuBridge('POST','/api/backup',body,'f'.repeat(64),{timeout:430000,maxTime:425});
     if (fault) {
       assert.notEqual(r.code,0);
       assert.equal(calls,fault==='send'?1:0);
