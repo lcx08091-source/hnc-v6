@@ -773,6 +773,82 @@ stats620_log_done() {
     return 1
 }
 
+for dialect in standard legacy; do
+    test_start "归档限时不依赖瞬间退出的探测进程 ($dialect)"
+    stats620_seed
+    echo "$dialect" > "$st/dialect"
+    cat >> "$st/hooks" <<'TIMEOUT_HOOK'
+timeout() {
+    case "$1" in
+        --help)
+            if grep -qx legacy ./dialect; then echo 'Usage: timeout [-t SECS] [-s SIG] PROG ARGS'; return 1; fi
+            echo 'usage: timeout [-s SIGNAL] DURATION COMMAND...'
+            return 0 ;;
+        -t) grep -qx legacy ./dialect && [ "$2" = 25 ] || return 127; shift 2 ;;
+        25) grep -qx standard ./dialect || return 127; shift ;;
+        *) return 127 ;;
+    esac
+    echo bounded > ./bounded
+    command timeout 25 "$@"
+}
+TIMEOUT_HOOK
+    new="$st/data/.hnc-stats-logs/$(TZ=UTC0 date +%Y%m%d)/logs.tar.gz"
+    if stats620_call rollup "$mid" && stats620_log_done && grep -qx bounded "$st/bounded" &&
+        grep -q 'logs backup created:' "$st/logs/stats.log" && [ -s "$new" ] &&
+        tar tzf "$new" | grep -qx 'logs/stats.log'; then test_pass
+    else test_fail "限时工具被误判为缺失、未使用或未成功完成归档"; fi
+done
+
+for failure in late tar gzip corrupt; do
+    test_start "归档必须等到压缩结束并验证结果，失败后可恢复 ($failure)"
+    stats620_seed
+    # 只替换压缩阶段的命令，兼容 standalone BusyBox 优先于 PATH 的内建命令。
+    # 外层 stats620_call 的超时仍生效。故障标记放在隔离的工作目录内。
+    : > "$st/$failure"
+    cat >> "$st/hooks" <<'ARCHIVE_HOOK'
+timeout() {
+    case "$1" in
+        25) shift ;;
+        -t) if [ "$2" = 25 ]; then shift 2; else command timeout "$@"; return; fi ;;
+        *) command timeout "$@"; return ;;
+    esac
+    case "$1" in
+        tar) shift; tar "$@" ;;
+        sh)
+            [ "$2" = -c ] && printf '%s\n' "$3" > ./archive-command || return 1
+            shift 3
+            command sh -c '. ./hooks; . ./archive-command' "$@"
+            ;;
+        *) return 1 ;;
+    esac
+}
+tar() {
+    # 旧命令返回时压缩进程尚未写入，磁盘上只能读到空文件。
+    if [ "$1" = czf ] && [ "$2" != - ] && [ -f ./late ]; then : > "$2"; return; fi
+    command tar "$@" || return 1
+    [ ! -f ./tar ] || return 5
+}
+gzip() {
+    [ ! -f ./late ] || sleep 0.08
+    if [ -f ./corrupt ]; then cat >/dev/null; echo corrupt; return 0; fi
+    command gzip "$@" || return 1
+    [ ! -f ./gzip ] || return 6
+}
+ARCHIVE_HOOK
+    new="$st/data/.hnc-stats-logs/$(TZ=UTC0 date +%Y%m%d)/logs.tar.gz"
+    ok=1
+    if [ "$failure" != late ]; then
+        if stats620_call rollup "$mid" && stats620_log_done && [ ! -e "$new" ] &&
+            grep -q 'logs backup skipped' "$st/logs/stats.log" && rm "$st/$failure"; then
+            : > "$st/logs/stats.log"
+        else ok=0; fi
+    fi
+    if [ "$ok" = 1 ] && stats620_call rollup "$mid" && stats620_log_done &&
+        grep -q 'logs backup created:' "$st/logs/stats.log" && [ -s "$new" ] &&
+        tar tzf "$new" | grep -qx 'logs/stats.log'; then test_pass
+    else test_fail "未完成的归档被发布，或完整归档未恢复"; fi
+done
+
 test_start "日志备份不得覆盖配置目录、删除历史备份或清掉未知同名文件"
 stats620_seed
 archive="$st/data/.hnc-stats-logs"
