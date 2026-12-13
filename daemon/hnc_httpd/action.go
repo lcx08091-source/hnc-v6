@@ -1269,6 +1269,11 @@ func runBinInner(hncDir, script string, args ...string) (int, string) {
 }
 
 func runBinInnerContext(parent context.Context, hncDir, script string, args ...string) (int, string) {
+	timeoutSec, limit := scriptExecutionLimits(script, args...)
+	return execHelper(parent, hncDir, script, args, true, timeoutSec, limit)
+}
+
+func scriptExecutionLimits(script string, args ...string) (int, int) {
 	// rc3 修 N-7: 按 script 分级超时. cleanup / hotspot 整条链耗时 30s+,
 	// 默认 10s 会在高负载下误杀 (比如并发 apply 多台设备时)
 	timeoutSec := execTimeoutSec
@@ -1278,6 +1283,11 @@ func runBinInnerContext(parent context.Context, hncDir, script string, args ...s
 		if len(args) > 0 && args[0] == "restore" {
 			// 与守护进程冷重放相同的边界。保留末行回执，超出上限视为无法核验。
 			timeoutSec, limit = 80, 64<<10
+		}
+	case "iptables_manager.sh":
+		if len(args) > 0 && args[0] == "set_isolation" {
+			// 可能需要核验全部客户端、多个接口和两族转发入口。
+			timeoutSec = 30
 		}
 	case "cleanup.sh":
 		timeoutSec = 60
@@ -1302,7 +1312,7 @@ func runBinInnerContext(parent context.Context, hncDir, script string, args ...s
 	case "json_doctor.sh":
 		timeoutSec = 20
 	}
-	return execHelper(parent, hncDir, script, args, true, timeoutSec, limit)
+	return timeoutSec, limit
 }
 
 // 等待运行中的采集器确认本轮接口与进程身份。此回执不证明有可见流量。
