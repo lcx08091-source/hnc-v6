@@ -73,7 +73,9 @@ INNER_PREF_FW_V6=4
 INNER_PREF_ALL=9
 INNER_PREF_ALL_V6=10
 
-mkdir -p "$HNC_DIR/logs" "$RUN" 2>/dev/null
+[ ! -L "$RUN" ] && [ ! -L "$HNC_DIR/data" ] || exit 14
+mkdir -p "$HNC_DIR/logs" "$RUN" 2>/dev/null || exit 14
+[ ! -L "$LOG" ] && { [ ! -e "$LOG" ] || [ -f "$LOG" ]; } || exit 14
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)] $*" >> "$LOG" 2>/dev/null; }
 
 log_error() { log "ERROR: $*"; }
@@ -923,19 +925,52 @@ aq_check_clients() {
 }
 
 aq_cleanup() {
-    if [ -n "${AQ_TMP:-}" ]; then
-        rm -f "$AQ_TMP/plan" "$AQ_TMP/v4" "$AQ_TMP/v6" "$AQ_TMP/clients"
-        rmdir "$AQ_TMP" 2>/dev/null
+    if [ -n "${AQ_TMP:-}" ] && [ -d "$AQ_TMP" ] && [ ! -L "$AQ_TMP" ]; then
+        rm -f "$AQ_TMP"/* && rmdir "$AQ_TMP" || log_error "cannot release temporary snapshot"
     fi
     if [ -n "${_HNC_TC_OWNER:-}" ]; then aq_tc_unlock; fi
     aq_unlock
 }
 
-aq_state_drop() {
-    local dev=$1 cid=$2 rest
-    [ -f "$STATE" ] || return 0
-    rest=$(awk -v d="$dev" -v c="$cid" '$1!=d||$2!=c' "$STATE") || return 1
-    if [ -n "$rest" ]; then tc_save_marker "$STATE" "$rest"; else rm -f "$STATE"; fi
+# 只处理本轮已完整读到的设备。状态文件丢失不证明内核已清理，
+# 未知格式也不能通过扫描其中几行推导要删除的设备。
+aq_saved_rows() {
+    [ -f "$1" ] || return 0
+    LC_ALL=C awk '
+        !NF {next}
+        NF!=2 || $1!~/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/ || length($1)>15 || $1=="ifb0" ||
+            $2!~/^([2-9]|[1-9][0-9]|100)$/ {exit 1}
+        {print $1,$2}' "$1"
+}
+
+aq_inputs_current() {
+    tc_lock_verify &&
+        { [ -z "$SOURCE" ] || tc_app_snapshot_current "$SOURCE" "$PLAN"; } &&
+        tc_app_snapshot_current "$HNC_DIR/data/app_limits.json" "$AQ_TMP/app_limits.json" &&
+        tc_app_snapshot_current "$HNC_DIR/data/app_limits.flat" "$AQ_TMP/app_limits.flat" &&
+        tc_app_snapshot_current "$STATE" "$AQ_TMP/app_qos.state" &&
+        tc_app_snapshot_current "$PENDING" "$AQ_TMP/app_qos.pending"
+}
+
+aq_save_rows() {
+    if [ -n "$2" ]; then
+        [ "${#2}" -lt 1048576 ] && tc_save_marker "$1" "$2"
+    else
+        rm -f "$1"
+    fi
+}
+
+# 退役及直接叶子恢复都成功后再清理凭据。其它设备仅留 pending 时仍需保留入口。
+aq_teardown() {
+    local dev=$1 mid=$2 cid rest pending
+    case "$mid" in [1-9]|[1-9][0-9]) ;; *) return 1 ;; esac
+    cid=$(class_for_mid "$mid") || return 1
+    rest=$(printf '%s\n' "$AQ_SAVED" | awk -v d="$dev" -v c="$cid" 'NF&&($1!=d||$2!=c)') || return 1
+    pending=$(printf '%s\n' "$AQ_PENDING" | awk -v d="$dev" -v c="$cid" 'NF&&($1!=d||$2!=c)') || return 1
+    aq_inputs_current && aq_retire "$dev" "$mid" && aq_inputs_current || return 1
+    if [ -z "$rest$pending" ]; then ipt_remove || return 1; fi
+    aq_inputs_current && aq_save_rows "$STATE" "$rest" && aq_save_rows "$PENDING" "$pending" &&
+        rm -f "$SIG"
 }
 
 aq_retire() {
@@ -943,7 +978,7 @@ aq_retire() {
     tc_valid_iface "$dev" && [ "$dev" != ifb0 ] || return 1
     case "$mid" in [1-9]|[1-9][0-9]) ;; *) return 1 ;; esac
     cid=$(class_for_mid "$mid")
-    teardown_dev "$dev" "$mid" && aq_state_drop "$dev" "$cid" || return 1
+    teardown_dev "$dev" "$mid" || return 1
     [ "${HNC_SKIP_ENSURE_CLASS:-0}" != 1 ] || return 0
     line=$(tc_class_line "$dev" "$cid") || return 1
     [ -n "$line" ] || return 0
@@ -956,19 +991,20 @@ aq_retire() {
 
 aq_sync() {
     local old desired combined oldsig sig rows dev cid mid ip mac rc=0 key
-    old=$(for file in "$STATE" "$PENDING"; do
-        if [ -f "$file" ]; then cat "$file" || exit 1; fi
-    done) || return 1
+    old="$AQ_SAVED
+$AQ_PENDING"
     desired=$(awk '$1=="iface"{d=$2}$1=="dev"{print d,($2==1?100:$2)}' "$PLAN") || return 1
     combined=$(printf '%s\n%s\n' "$old" "$desired" | awk 'NF && !seen[$0]++') || return 1
     rows=$(awk '$1=="dev"{print $2,tolower($3),$4}' "$PLAN") || return 1
     sig=$(_aq_hash_stream < "$PLAN") || return 1
     key=$(printf '%s\n' "$desired" | _aq_hash_stream) || return 1
     [ -n "$key" ] && [ -n "$sig" ] || return 1
-    oldsig=$(cat "$SIG" 2>/dev/null)
+    if [ -f "$AQ_TMP/sig" ]; then oldsig=$(cat "$AQ_TMP/sig") || return 1; fi
     if [ -n "$desired" ]; then aq_check_clients || return 1; fi
-    if [ -n "$combined" ] && { [ "$old" != "$desired" ] || [ ! -f "$STATE" ]; }; then
-        tc_save_marker "$PENDING" "$combined" || return 1
+    aq_inputs_current || return 1
+    if [ -n "$combined" ] && { [ "$AQ_SAVED" != "$desired" ] || [ -n "$AQ_PENDING" ]; }; then
+        aq_save_rows "$PENDING" "$combined" &&
+            printf '%s\n' "$combined" > "$AQ_TMP/app_qos.pending" && aq_inputs_current || return 1
     fi
     while read -r dev cid; do
         [ -n "$dev" ] || continue
@@ -979,7 +1015,7 @@ aq_sync() {
 $combined
 EOF
     if [ -z "$desired" ]; then
-        ipt_remove && rm -f "$STATE" "$SIG" "$PENDING"
+        aq_inputs_current && ipt_remove && aq_inputs_current && rm -f "$STATE" "$SIG" "$PENDING"
         return $?
     fi
     while read -r mid mac ip; do
@@ -998,9 +1034,9 @@ EOF
     done <<EOF
 $rows
 EOF
-    [ "$rc" = 0 ] && tc_lock_verify && aq_check_clients && ipt_build && tc_lock_verify &&
-        [ "$AQ_IDX" = "$(tc_ifindex "$IFACE")" ] && cmp -s "$SOURCE" "$PLAN" || return 1
-    if [ "$old" != "$desired" ] || [ ! -f "$STATE" ]; then
+    [ "$rc" = 0 ] && aq_check_clients && aq_inputs_current && ipt_build && aq_inputs_current &&
+        [ "$AQ_IDX" = "$(tc_ifindex "$IFACE")" ] || return 1
+    if [ "$AQ_SAVED" != "$desired" ] || [ ! -f "$STATE" ]; then
         tc_save_marker "$STATE" "$desired" || return 1
     fi
     sig="$key
@@ -1011,7 +1047,10 @@ $sig"
 
 case "${1:-}" in
     teardown) ;;
-    "") [ -s "$PLAN" ] || [ -f "$STATE" ] || [ -f "$PENDING" ] || [ -f "$SIG" ] || exit 0 ;;
+    "")
+        tc_regular_or_missing "$PLAN" || exit 14
+        [ -s "$PLAN" ] || [ -e "$STATE" ] || [ -L "$STATE" ] || [ -e "$PENDING" ] ||
+            [ -L "$PENDING" ] || [ -e "$SIG" ] || [ -L "$SIG" ] || exit 0 ;;
     *) exit 1 ;;
 esac
 
@@ -1022,17 +1061,27 @@ trap 'exit 143' TERM HUP
 trap 'exit 130' INT
 aq_tc_lock || { log "busy: preserve previous application QoS state"; exit 12; }
 
+AQ_TMP=$(mktemp -d "$RUN/.al_input.XXXXXX") || exit 14
+SOURCE=""
+if ! tc_app_prepare_inputs "$AQ_TMP"; then
+    log_error "application state unavailable or inconsistent; preserving previous queues"
+    if [ ! -e "$RUN/app_limit.dirty" ] && [ ! -L "$RUN/app_limit.dirty" ]; then
+        tc_save_marker "$RUN/app_limit.dirty" "" || log_error "cannot mark app limits for retry"
+    fi
+    exit 14
+fi
+tc_app_state_copy "$SIG" "$AQ_TMP/sig" &&
+    AQ_SAVED=$(aq_saved_rows "$AQ_TMP/app_qos.state") &&
+    AQ_PENDING=$(aq_saved_rows "$AQ_TMP/app_qos.pending") || exit 14
 if [ "$1" = teardown ]; then
-    aq_retire "$2" "$3" || exit 14
-    if [ ! -s "$STATE" ]; then ipt_remove || exit 14; fi
-    rm -f "$SIG" || exit 14
+    aq_teardown "$2" "$3" || exit 14
     exit 0
 fi
 
-AQ_TMP=$(mktemp -d "$RUN/.aq.XXXXXX") || exit 14
 SOURCE=$PLAN
 PLAN="$AQ_TMP/plan"
-[ -f "$SOURCE" ] && [ ! -L "$SOURCE" ] && cat "$SOURCE" > "$PLAN" && aq_validate_plan || {
+tc_app_state_copy "$SOURCE" "$PLAN" || exit 14
+[ -f "$PLAN" ] && aq_validate_plan || {
     log_error "invalid or missing plan"
     exit 1
 }
@@ -1042,7 +1091,7 @@ if [ -n "$IFACE" ]; then
 fi
 if ! aq_sync; then
     log_error "incomplete application QoS sync; retry required"
-    rm -f "$SIG"
+    tc_app_snapshot_current "$SIG" "$AQ_TMP/sig" && rm -f "$SIG"
     exit 14
 fi
 exit 0

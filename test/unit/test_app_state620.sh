@@ -32,7 +32,8 @@ app620_run() {
 app620_untouched() {
     [ "$app620_rc" = 14 ] &&
     [ ! -e "$ar/app_limits.lock" ] && [ ! -e "$ar/app_qos.lock" ] && [ ! -e "$ar/tc_action.lock" ] &&
-    ! grep -Eq '^tc\|[a-z]+ (add|del|change|replace) |tables\|.* -[AIFDXN] |tes-restore\|' "$MOCK_LOG"
+    ! test -d "$ar"/.al_input.?????? &&
+    ! grep -Eq '^tc\|[a-z]+ (add|del|change|replace) |tables\|.* -[AIFDXN] |tables-restore\|' "$MOCK_LOG"
 }
 
 # 先建立一棵真正可见的替身树，保留原叶子与规则签名。错配时不得按空配置拆树。
@@ -70,7 +71,12 @@ app620_fault() {
         oversized) head -c 1048577 /dev/zero > "$f" ;;
         unreadable)
             # 以可见的普通文件模拟 open 后读失败，适用于以 root 执行测试的环境。
-            echo 'wlan2 5' > "$f"
+            case "$f" in
+                *.json) echo '{"items":[]}' > "$f" ;;
+                *.flat) : > "$f" ;;
+                *.tree) echo 'DEV wlan2 5 5 aa:bb:cc:dd:ee:05' > "$f" ;;
+                *) echo 'wlan2 5' > "$f" ;;
+            esac
             export APP620_READ_FAULT="$f"
             for reader in head cat; do
                 real=$(command -v "$reader")
@@ -84,8 +90,8 @@ READER
     esac
 }
 
-for mode in fifo link oversized; do
-    for name in data/app_limits.json data/app_limits.flat run/app_limits.devs run/app_limits.tree run/app_qos.state; do
+for mode in fifo link oversized unreadable; do
+    for name in data/app_limits.json data/app_limits.flat run/app_limits.devs run/app_limits.tree run/app_qos.state run/app_qos.pending; do
         test_start "应用限速与三档调度共用异常保护 ($name $mode)"
         app620_seed
         echo 'wlan2 5' > "$ar/app_limits.devs"
@@ -93,12 +99,14 @@ for mode in fifo link oversized; do
         echo 'wlan2 5' > "$ar/app_qos.state"
         : > "$ar/app_qos.plan"
         damaged="$HNC_DIR/$name"
+        app620_rc=setup
         if app620_fault "$damaged" "$mode" && before=$(stat -c '%d:%i:%s:%F' "$damaged") &&
             ! app620_run qos && app620_untouched && [ "$before" = "$(stat -c '%d:%i:%s:%F' "$damaged")" ] &&
             ! app620_run limits && app620_untouched && [ -f "$ar/app_limit.dirty" ] &&
             [ "$before" = "$(stat -c '%d:%i:%s:%F' "$damaged")" ] &&
             { [ "$mode" != link ] || grep -qx 'wlan2 5' "$HNC_DIR/foreign"; }; then test_pass
         else test_fail "异常文件被视为空、向内核写入或阻塞，rc=$app620_rc"; fi
+        unset APP620_READ_FAULT
         mock_teardown
     done
 done
@@ -141,4 +149,80 @@ if app620_run limits && grep -q 'class htb 1:9001 parent 1:5 ' "$ac" &&
     ! grep -q 'class htb 1:9001 ' "$ac" && rm "$aj" &&
     app620_run limits && app620_run qos; then test_pass
 else test_fail "合法旧数据被拒绝或空配置未撤销，rc=$app620_rc"; fi
+mock_teardown
+
+test_start "三档调度：pending 已有目标且正式状态为空时，重建后仍须发布已核验状态"
+app620_seed
+echo '{"devices":{"aa:bb:cc:dd:ee:05":{"mark_id":5,"app_qos":true}}}' > "$ad/rules.json"
+printf 'iface wlan2\ndev 5 aa:bb:cc:dd:ee:05 192.168.43.55\n' > "$ar/app_qos.plan"
+: > "$ar/app_qos.state"
+echo 'wlan2 5' > "$ar/app_qos.pending"
+if app620_run qos && [ ! -e "$ar/app_qos.pending" ] &&
+    grep -qx 'wlan2 5' "$ar/app_qos.state" && grep -q 'class htb 1:a015 parent 1:5 ' "$ac"; then test_pass
+else test_fail "清空 pending 后缺少正式状态，rc=$app620_rc"; fi
+mock_teardown
+
+test_start "三档调度：未确认的应用限速伴生表不得触发三档批量撤销"
+app620_seed
+app620_rules
+rm "$af"
+echo 'wlan2 5' > "$ar/app_qos.state"
+: > "$ar/app_qos.plan"
+if ! app620_run qos && app620_untouched && grep -qx 'wlan2 5' "$ar/app_qos.state" &&
+    [ -f "$ar/app_limit.dirty" ]; then test_pass
+else test_fail "输入失配时动了旧树或未通知恢复，rc=$app620_rc"; fi
+mock_teardown
+
+test_start "三档调度：撤销一台设备时保留其他设备的待恢复状态"
+app620_seed
+echo 'wlan2 5' > "$ar/app_qos.state"
+printf 'wlan2 5\nwlan2 6\n' > "$ar/app_qos.pending"
+if app620_run qos teardown wlan2 5 && [ ! -e "$ar/app_qos.state" ] &&
+    [ "$(cat "$ar/app_qos.pending")" = 'wlan2 6' ] &&
+    ! grep -Eq 'tables\|.* -[DFX] .*HNC_APP_QOS' "$MOCK_LOG"; then test_pass
+else test_fail "误回收其他待恢复对象或未释放本设备，rc=$app620_rc"; fi
+mock_teardown
+
+for name in app_limits.applied.sig app_limits.full_state.sig app_limits_inactive.marker app_limit.dirty app_limit.dirty.processing app_qos.plan app_qos.sig; do
+    test_start "异常签名、计划和通知文件不得按正常空数据处理 ($name)"
+    app620_seed
+    case "$name" in app_qos.*) script=qos ;; *) script=limits ;; esac
+    if mkfifo "$ar/$name" && ! app620_run "$script" && app620_untouched && [ -p "$ar/$name" ]; then test_pass
+    else test_fail "异常路径未拦截或阻塞，rc=$app620_rc"; fi
+    mock_teardown
+done
+
+test_start "应用限速：解析后、首次内核写入前发生并发保存，应保留新目标等待重放"
+app620_seed
+app620_rules
+mv "$HNC_DIR/bin/tc_restore_plan.sh" "$HNC_DIR/bin/original.sh"
+cat > "$HNC_DIR/bin/tc_restore_plan.sh" <<'REPLACE'
+sh "$HNC_DIR/bin/original.sh" "$@" || exit 1
+if [ "$2" = --app-limits ]; then
+    echo 'aa:bb:cc:dd:ee:05 douyin 3' > "$HNC_DIR/data/f.new"
+    mv -f "$HNC_DIR/data/f.new" "$HNC_DIR/data/app_limits.flat"
+fi
+REPLACE
+if ! app620_run limits && app620_untouched && [ -f "$ar/app_limit.dirty" ] &&
+    grep -qx 'aa:bb:cc:dd:ee:05 douyin 3' "$af"; then test_pass
+else test_fail "旧输入覆盖了新目标或改动了内核，rc=$app620_rc"; fi
+mock_teardown
+
+test_start "三档调度：合法空计划读取时被新计划替换，不得按旧空计划清理"
+app620_seed
+echo 'wlan2 5' > "$ar/app_qos.state"
+: > "$ar/app_qos.plan"
+real_head=$(command -v head)
+cat > "$MOCK_BIN_DIR/head" <<REPLACE
+#!$HNC_TEST_SH
+"$real_head" "\$@" || exit 1
+if [ "\$3" = "\$HNC_DIR/run/app_qos.plan" ]; then
+    echo 'iface wlan2' > "\$HNC_DIR/run/q.new"
+    mv -f "\$HNC_DIR/run/q.new" "\$HNC_DIR/run/app_qos.plan"
+fi
+REPLACE
+chmod +x "$MOCK_BIN_DIR/head"
+if ! app620_run qos && app620_untouched && grep -qx 'iface wlan2' "$ar/app_qos.plan" &&
+    grep -qx 'wlan2 5' "$ar/app_qos.state"; then test_pass
+else test_fail "并发保存的计划未被识别，rc=$app620_rc"; fi
 mock_teardown
