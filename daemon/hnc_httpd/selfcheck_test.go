@@ -197,7 +197,9 @@ func fixtureColorOSQualcomm(hnc string) *fakeSys {
 	f.files["/proc/net/nf_conntrack"] = ""
 	f.ctOn = true
 
-	f.files[f.h("run", "offload_guard.json")] = fmt.Sprintf(`{"mode":"auto","offload_state":"CAPABLE","fallback_active":false,"since":0,"detail":"tether offload 程序已就位, 当前窗口无流量","last_check":%d,"slowpath":"n/a","clsact":"skip","iface":"wlan2"}`, now.Add(-30*time.Second).Unix())
+	f.files["/proc/sys/kernel/random/boot_id"] = "01234567-89ab-cdef-0123-456789abcdef"
+	f.files["/sys/class/net/wlan2/ifindex"] = "12"
+	f.files[f.h("run", "offload_guard.json")] = fmt.Sprintf(`{"mode":"auto","offload_state":"CAPABLE","fallback_active":false,"since":0,"detail":"当前窗口流量低于阈值","last_check":%d,"slowpath":"n/a","clsact":"off","iface":"wlan2","ifindex":12,"boot_id":"01234567-89ab-cdef-0123-456789abcdef","reason_code":"ok","sample_available":true,"sample_reason":"ok"}`, now.Add(-30*time.Second).Unix())
 	f.dirs["/sys/fs/bpf/tethering"] = []string{"map_offload_tether_stats_map", "map_offload_tether_limit_map", "prog_offload_schedcls_tether_upstream4_rawip"}
 	f.exists["/dev/ipa"] = true
 	f.cmds["pidof ipacm"] = "1234\n"
@@ -327,7 +329,9 @@ func fixtureMediaTek(hnc string) *fakeSys {
 	f.files["/proc/net/nf_conntrack"] = ""
 	f.ctErr = "bind: permission denied"
 
-	f.files[f.h("run", "offload_guard.json")] = fmt.Sprintf(`{"mode":"auto","offload_state":"ACTIVE","fallback_active":false,"detail":"hotspotd 不可达, 未能施加兜底","last_check":%d}`, now.Add(-20*time.Second).Unix())
+	f.files["/proc/sys/kernel/random/boot_id"] = "01234567-89ab-cdef-0123-456789abcdef"
+	f.files["/sys/class/net/ap0/ifindex"] = "30"
+	f.files[f.h("run", "offload_guard.json")] = fmt.Sprintf(`{"mode":"auto","offload_state":"ACTIVE","fallback_active":false,"detail":"hotspotd 不可达, 未能施加兜底","last_check":%d,"iface":"ap0","ifindex":30,"boot_id":"01234567-89ab-cdef-0123-456789abcdef","reason_code":"slowpath_unavailable","slowpath":"unavailable","sample_available":true,"sample_reason":"tether_bpf_active"}`, now.Add(-20*time.Second).Unix())
 	f.dirs["/sys/fs/bpf/tethering"] = []string{"map_offload_tether_stats_map"}
 	f.exists["/dev/mddp"] = true
 
@@ -1003,7 +1007,8 @@ func TestSelfcheckExportPrune(t *testing.T) {
 
 func TestSelfcheckMtkHwnatStateReuse(t *testing.T) {
 	f := fixtureMediaTek("/data/local/hnc")
-	f.files[f.h("run", "mtk_hwnat.json")] = `{"experimental":true,"detected":true,"paths":["/proc/hnat"],"action":"disabled","detail":"hook_toggle=0"}`
+	f.files[f.h("run", "offload_guard.json")] = fmt.Sprintf(`{"mode":"auto","offload_state":"CAPABLE","fallback_active":true,"last_check":%d,"iface":"ap0","ifindex":30,"boot_id":"01234567-89ab-cdef-0123-456789abcdef","reason_code":"ok","slowpath":"ok","sample_available":true,"sample_reason":"ok","hwnat":"disabled","tether_setting_known":true,"tether_offload_disabled":true}`, f.now.Unix())
+	f.files[f.h("run", "mtk_hwnat.json")] = fmt.Sprintf(`{"experimental":true,"detected":true,"paths":["/proc/hnat"],"action":"disabled","reason_code":"ok","detail":"hook_toggle=0","ts":%d}`, f.now.Unix())
 	r := runSelfcheck(f.scEnv(), scOptions{})
 	it := expectStatus(t, r, "offload", "mtk_hwnat", scOK)
 	mustContain(t, "hwnat", it.Value, "已由 HNC 关闭")
