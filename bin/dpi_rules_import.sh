@@ -56,19 +56,23 @@ validate_rules(){
   f="$1"
   [ -s "$f" ] || fail "rules file is empty"
   sz=$(wc -c < "$f" 2>/dev/null | tr -dc '0-9')
-  [ "${sz:-0}" -le 524288 ] || fail "rules file too large: $sz bytes"
+  [ "${sz:-0}" -le 1048576 ] || fail "rules file too large: $sz bytes"
+  # 使用常驻进程同一份规则编译器。仅缺少二进制时走旧版 JSON 保护。
+  if [ -x "$HNC_DIR/bin/hnc_dpid" ]; then
+    "$HNC_DIR/bin/hnc_dpid" -check-rules "$f" || fail "rules have no valid matchers"
+    return 0
+  fi
   grep -q '"rules"[[:space:]]*:' "$f" 2>/dev/null || fail "missing top-level rules array"
   grep -q '"rules_version"[[:space:]]*:' "$f" 2>/dev/null || log "WARN: missing rules_version; dpid will use external"
-  # Lightweight brace/string sanity via json_guard.sh when present, fallback to awk state machine.
   first=$(tr -d ' \t\r\n' < "$f" | cut -c1 2>/dev/null)
   [ "$first" = "{" ] || fail "not a JSON object"
   for _jg in "$HNC_DIR/bin/json_guard.sh" "${MODDIR:-}/bin/json_guard.sh" "${0%/*}/json_guard.sh"; do
     if [ -f "$_jg" ]; then
       sh "$_jg" "$f" >/dev/null 2>&1 || fail "invalid JSON syntax"
-      break
+      return 0
     fi
   done
-  return 0
+  fail "DPI rule validation unavailable"
 }
 
 merge_rules_json(){
@@ -232,12 +236,8 @@ merge_rules_json(){
 
 rebind_dpi(){
   if [ "${HNC_DPI_RULES_NO_REBIND:-0}" = "1" ]; then return 0; fi
-  if [ -x "$HNC_DIR/bin/dpi_rebind.sh" ] || [ -f "$HNC_DIR/bin/dpi_rebind.sh" ]; then
-    iface=$(cat "$RUN/hotspot_iface" 2>/dev/null | head -1 | tr -d ' \r\n')
-    [ -z "$iface" ] && iface=$(sed -n 's/.*"iface"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ETC/dpi_config.json" 2>/dev/null | head -1 | tr -d ' \r\n')
-    [ -z "$iface" ] && iface=auto
-    HNC_DPI_REBIND_KEEP_CONFIG=1 sh "$HNC_DIR/bin/dpi_rebind.sh" "$iface" >/dev/null 2>&1 || true
-  fi
+  sh "$HNC_DIR/bin/dpi_rebind.sh" --rules-reload >/dev/null ||
+    fail "rules saved but reload notification failed"
 }
 
 MERGE_MODE=0
@@ -250,7 +250,7 @@ case "${1:-}" in
     exit 0
     ;;
   --reset)
-    rm -f "$DST" 2>/dev/null || true
+    rm -f "$DST" 2>/dev/null || fail "cannot remove custom rules"
     write_state_note "user-imported rules removed; curated rules active"
     log "reset custom rules"
     rebind_dpi
@@ -301,7 +301,8 @@ esac
 if [ "$MERGE_MODE" = "1" ]; then
   validate_rules "$IN_TMP"
   TMP="$DST.tmp.$$"
-  if [ -s "$DST" ] && grep -q '"rules"[[:space:]]*:' "$DST" 2>/dev/null; then
+  if [ -f "$DST" ]; then
+    validate_rules "$DST"
     merge_rules_json "$DST" "$IN_TMP" > "$TMP" || fail "merge rules failed"
   else
     cp -f "$IN_TMP" "$TMP" || fail "stage rules failed"
@@ -311,7 +312,7 @@ if [ "$MERGE_MODE" = "1" ]; then
 fi
 
 validate_rules "$TMP"
-if [ -s "$TMP" ] && mv -f "$TMP" "$DST"; then
+if [ -s "$TMP" ] && [ ! -d "$DST" ] && mv -f "$TMP" "$DST"; then
   TMP=""
 else
   fail "install rules failed"

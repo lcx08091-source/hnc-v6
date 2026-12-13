@@ -189,8 +189,22 @@ launcher_alive(){
     return 1
 }
 
+# 规则热加载由 dpid 现有的 inotify 通道处理，不动采集配置、进程、网卡提示与快照。
+if [ "${1:-}" = "--rules-reload" ]; then
+    _reload_tmp="$RUN/.dpi_rules.reload.$$"
+    if [ ! -d "$RUN/dpi_rules.reload" ] &&
+       printf '%s\n' "$$" > "$_reload_tmp" &&
+       mv -f "$_reload_tmp" "$RUN/dpi_rules.reload"; then
+        echo "ok: DPI rules reload requested"
+        exit 0
+    fi
+    rm -f "$_reload_tmp" 2>/dev/null
+    echo "failed: cannot notify DPI rule reload" >&2
+    exit 1
+fi
+
 KEEP_CONFIG="${HNC_DPI_REBIND_KEEP_CONFIG:-0}"
-if [ "${1:-}" = "--keep-config" ] || [ "${1:-}" = "--rules-reload" ]; then
+if [ "${1:-}" = "--keep-config" ]; then
     KEEP_CONFIG=1
     shift
 fi
@@ -215,6 +229,22 @@ if [ -n "$LIVE_IFACE" ]; then
 fi
 STATE_IFACE="${LIVE_IFACE:-auto}"
 
+# 只更新顶层 iface。手动重绑也必须保留 disable_capture、snaplen 和未来新增字段。
+# 配置无法安全修改时，不改运行态提示、不终止现有进程。
+if [ "$KEEP_CONFIG" != "1" ]; then
+    PINNED_IFACE="$EXPLICIT_ARG"
+    if [ -z "$PINNED_IFACE" ] || [ "$PINNED_IFACE" = "auto" ]; then
+        PINNED_IFACE=$(read_pinned_override)
+    fi
+    if [ -n "$PINNED_IFACE" ]; then
+        if [ "${#PINNED_IFACE}" -gt 32 ] || [ -L "$CONFIG" ] ||
+           ! sh "$HNC_DIR/bin/hnc_json" set-top "$CONFIG" iface "$PINNED_IFACE" str; then
+            echo "failed: cannot save DPI interface" >&2
+            exit 1
+        fi
+    fi
+fi
+
 log "manual rebind requested arg='${EXPLICIT_ARG:-auto}' keep_cfg=$KEEP_CONFIG resolved='$STATE_IFACE'"
 write_state "${LIVE_IFACE:-}" "manual DPI rebind requested; restarting capture (${STATE_IFACE})"
 
@@ -226,51 +256,6 @@ if [ -n "$LIVE_IFACE" ] && { [ -d "/sys/class/net/$LIVE_IFACE" ] || [ -n "${HNC_
         rm -f "$_if_tmp" 2>/dev/null || true
     fi
 fi
-
-# 规则刷新重绑(KEEP_CONFIG=1)或 auto 重绑时不覆盖 etc/dpi_config.json 已有的固定口配置
-PINNED_IFACE=""
-if [ "$KEEP_CONFIG" = "1" ]; then
-    if [ ! -s "$CONFIG" ]; then
-        _cfg_tmp="$CONFIG.tmp.$$"
-        if printf '{"log_level":"info"}\n' > "$_cfg_tmp" 2>/dev/null && [ -s "$_cfg_tmp" ]; then
-            mv -f "$_cfg_tmp" "$CONFIG" 2>/dev/null || rm -f "$_cfg_tmp" 2>/dev/null || true
-        else
-            rm -f "$_cfg_tmp" 2>/dev/null || true
-        fi
-    fi
-else
-    if [ -n "$EXPLICIT_ARG" ] && [ "$EXPLICIT_ARG" != "auto" ]; then
-        PINNED_IFACE="$EXPLICIT_ARG"
-    else
-        PINNED_IFACE=$(read_pinned_override)
-    fi
-
-    if [ -n "$PINNED_IFACE" ]; then
-        if [ -s "$CONFIG" ] && grep -q '"iface"[[:space:]]*:' "$CONFIG" 2>/dev/null; then
-            _cfg_tmp="$CONFIG.tmp.$$"
-            if sed 's/"iface"[[:space:]]*:[[:space:]]*"[^"]*"/"iface":"'"$PINNED_IFACE"'"/' "$CONFIG" > "$_cfg_tmp" 2>/dev/null && [ -s "$_cfg_tmp" ]; then
-                mv -f "$_cfg_tmp" "$CONFIG" 2>/dev/null || rm -f "$_cfg_tmp" 2>/dev/null || true
-            else
-                rm -f "$_cfg_tmp" 2>/dev/null || true
-            fi
-        else
-            _cfg_tmp="$CONFIG.tmp.$$"
-            if printf '{"iface":"%s","log_level":"info"}\n' "$PINNED_IFACE" > "$_cfg_tmp" 2>/dev/null && [ -s "$_cfg_tmp" ]; then
-                mv -f "$_cfg_tmp" "$CONFIG" 2>/dev/null || rm -f "$_cfg_tmp" 2>/dev/null || true
-            else
-                rm -f "$_cfg_tmp" 2>/dev/null || true
-            fi
-        fi
-    elif [ ! -s "$CONFIG" ]; then
-        _cfg_tmp="$CONFIG.tmp.$$"
-        if printf '{"log_level":"info"}\n' > "$_cfg_tmp" 2>/dev/null && [ -s "$_cfg_tmp" ]; then
-            mv -f "$_cfg_tmp" "$CONFIG" 2>/dev/null || rm -f "$_cfg_tmp" 2>/dev/null || true
-        else
-            rm -f "$_cfg_tmp" 2>/dev/null || true
-        fi
-    fi
-fi
-chmod 644 "$CONFIG" 2>/dev/null || true
 
 # Clear crash flags so the launcher/dpid actually (re)start.
 rm -f "$RUN/dpid_crashflag" "$RUN/dpid.crashflag" 2>/dev/null || true

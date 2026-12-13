@@ -554,7 +554,7 @@ func TestAuthActionRC2_PureGoRunStatusAndDPIRulesUpdate(t *testing.T) {
 	}
 	_ = os.WriteFile(filepath.Join(updDir, "run", "hotspot_iface"), []byte("ap0\n"), 0o644)
 	rebindMarker := filepath.Join(updDir, "run", "rebind.arg")
-	rebindScript := "#!" + testShellBin() + "\nprintf '%s' \"$1\" > \"" + rebindMarker + "\"\n"
+	rebindScript := "#!" + testShellBin() + "\nprintf '%s %s' \"$1\" \"$2\" > \"" + rebindMarker + "\"\n"
 	if err := os.WriteFile(filepath.Join(updDir, "bin", "dpi_rebind.sh"), []byte(rebindScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -584,7 +584,7 @@ func TestAuthActionRC2_PureGoRunStatusAndDPIRulesUpdate(t *testing.T) {
 		t.Fatalf("SHA256 mismatch must be rejected, got %+v", res)
 	}
 
-	// 合法 ZIP 安装 → 原子落盘 97-online-update.json + 版本记录 + 触发 dpi_rebind.sh ap0
+	// 合法 ZIP 安装 → 原子落盘 97-online-update.json + 版本记录 + 触发 ./bin/dpi_rebind.sh --rules-reload ap0
 	curZip, curSHA = buildZip(map[string]string{"sub/dpi_rules.json": validRules})
 	ins := actionDPIRulesUpdate(updDir, map[string]string{"mode": "install"})
 	if !ins.OK || !strings.Contains(ins.Detail, "2026.11.22-rc2") {
@@ -599,7 +599,7 @@ func TestAuthActionRC2_PureGoRunStatusAndDPIRulesUpdate(t *testing.T) {
 		t.Fatalf("dpi_rules_online.version = %q, err=%v", string(verBytes), err)
 	}
 	rebindArg, err := os.ReadFile(rebindMarker)
-	if err != nil || string(rebindArg) != "ap0" {
-		t.Fatalf("dpi_rebind.sh not triggered with ap0: arg=%q err=%v", string(rebindArg), err)
+	if err != nil || string(rebindArg) != "--rules-reload ap0" {
+		t.Fatalf("dpi_rebind.sh not triggered with --rules-reload ap0: arg=%q err=%v", string(rebindArg), err)
 	}
 }

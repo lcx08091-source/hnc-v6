@@ -183,14 +183,7 @@ func (h *HistorySampler) collect(now time.Time) []historySample {
 		// Evict expired randomized-MAC entries (idle > 24h) so neither Writer.clients
 		// nor HistorySampler.lastTx/lastRx grow unboundedly across daily MAC rotations.
 		if isLocallyAdministeredHistMAC(mac) && c.LastSeen > 0 && ts-c.LastSeen > histStaleRandMACAgeSec {
-			delete(h.w.macIndex, strings.ToLower(c.ClientMAC))
-			if c.Flows != nil {
-				h.w.totalActiveFlows -= len(c.Flows.flows)
-				if h.w.totalActiveFlows < 0 {
-					h.w.totalActiveFlows = 0
-				}
-			}
-			delete(h.w.clients, clientKey)
+			h.w.removeClientLocked(clientKey)
 			continue
 		}
 		if c.Apps == nil {

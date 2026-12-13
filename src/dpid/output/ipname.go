@@ -114,12 +114,14 @@ type ipNameItem struct {
 
 // IPNameTable 是并发安全的 IP → 域名 LRU 表。
 type IPNameTable struct {
-	mu    sync.Mutex
-	path  string
-	max   int
-	ll    *list.List // Front = 最近写入/刷新
-	m     map[string]*list.Element
-	dirty bool
+	flushMu  sync.Mutex
+	rulesSeq uint64
+	mu       sync.Mutex
+	path     string
+	max      int
+	ll       *list.List // Front = 最近写入/刷新
+	m        map[string]*list.Element
+	dirty    bool
 }
 
 func NewIPNameTable() *IPNameTable {
@@ -418,6 +420,12 @@ func (t *IPNameTable) Len() int {
 
 // Flush 清理过期条目, 有变化时原子写 JSON。无变化直接返回 nil。
 func (t *IPNameTable) Flush(now time.Time) error {
+	t.flushMu.Lock()
+	defer t.flushMu.Unlock()
+	return t.flushWithRules(now, loadL3Rules())
+}
+
+func (t *IPNameTable) flushWithRules(now time.Time, rules loadedRules) error {
 	n := now.Unix()
 	t.mu.Lock()
 	for el := t.ll.Back(); el != nil; {
@@ -430,7 +438,7 @@ func (t *IPNameTable) Flush(now time.Time) error {
 		}
 		el = prev
 	}
-	if !t.dirty {
+	if !t.dirty && (t.rulesSeq == rules.seq || t.ll.Len() == 0) {
 		t.mu.Unlock()
 		return nil
 	}
@@ -439,9 +447,9 @@ func (t *IPNameTable) Flush(now time.Time) error {
 	for ip, el := range t.m {
 		it := el.Value.(*ipNameItem)
 		e := it.e
-		r, ok := classifyHost(e.Name)
+		r, ok := rules.classifyHost(e.Name)
 		if (!ok || r.ID == "") && e.CNAME != "" {
-			r, ok = classifyHost(e.CNAME)
+			r, ok = rules.classifyHost(e.CNAME)
 		}
 		if ok && r.ID != "" {
 			e.App, e.AppName, e.Category = r.ID, r.Name, r.Category
@@ -453,6 +461,7 @@ func (t *IPNameTable) Flush(now time.Time) error {
 	}
 	path := t.path
 	t.dirty = false
+	t.rulesSeq = rules.seq
 	t.mu.Unlock()
 
 	b, err := json.Marshal(out)

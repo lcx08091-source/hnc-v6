@@ -943,7 +943,11 @@ func NewConntrackClassifier(opts ConntrackFlowOptions) *ConntrackClassifier {
 				continue
 			}
 			if opts.HotspotActive {
-				c.onlineByIP[key] = tag
+				if prev, ok := c.onlineByIP[key]; ok && prev != tag {
+					c.onlineByIP[key] = anonClientMarker
+				} else {
+					c.onlineByIP[key] = tag
+				}
 				delete(c.inactiveByIP, key)
 				addedAnyIP = true
 			} else {

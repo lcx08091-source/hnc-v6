@@ -264,19 +264,24 @@ type CandidateSample struct {
 }
 
 type State struct {
-	SchemaVersion string `json:"schema_version"`
-	GeneratedAt   int64  `json:"generated_at"`
-	Version       string `json:"version"`
-	ModuleVersion string `json:"module_version,omitempty"`
-	VersionCode   string `json:"version_code,omitempty"`
-	Mode          string `json:"mode"`
-	BlindReason   string `json:"blind_reason,omitempty"`
-	Interface     string `json:"interface,omitempty"`
-	TLSReassembly bool   `json:"tls_reassembly"`
-	IPv6Capture   bool   `json:"ipv6_capture"`
-	OffloadHint   bool   `json:"offload_hint"`
-	UptimeS       int64  `json:"uptime_s"`
-	Stats         Stats  `json:"stats"`
+	SchemaVersion      string `json:"schema_version"`
+	GeneratedAt        int64  `json:"generated_at"`
+	Version            string `json:"version"`
+	ModuleVersion      string `json:"module_version,omitempty"`
+	VersionCode        string `json:"version_code,omitempty"`
+	Mode               string `json:"mode"`
+	BlindReason        string `json:"blind_reason,omitempty"`
+	Interface          string `json:"interface,omitempty"`
+	TLSReassembly      bool   `json:"tls_reassembly"`
+	IPv6Capture        bool   `json:"ipv6_capture"`
+	OffloadHint        bool   `json:"offload_hint"`
+	UptimeS            int64  `json:"uptime_s"`
+	Stats              Stats  `json:"stats"`
+	StatsSampledAt     int64  `json:"stats_sampled_at,omitempty"`
+	LastCaptureEventAt int64  `json:"last_capture_event_at,omitempty"`
+	CaptureAvailable   bool   `json:"capture_available"`
+	CaptureStatus      string `json:"capture_status"`
+	CaptureReason      string `json:"capture_reason"`
 
 	// Devices is legacy / from arp+probe.
 	Devices     map[string]Device        `json:"devices"`
@@ -329,7 +334,7 @@ type State struct {
 	RebindCount int `json:"rebind_count"`
 
 	// v5.9.6 BUG-003: 抓包健康自报。"ok" / "degraded"; StallSeconds 是距上次
-	// 收到包的秒数, 有新包即清零。由 main.go 的 5s 看门狗 goroutine 维护,
+	// 采集有效事件的秒数。随样本一起更新，不再独立唤醒空闲设备。
 	// WebUI/上层可据此判断 DPI 是否真的在抓包 (mode=ok 只代表 socket 开成功)。
 	Health       string `json:"health,omitempty"`
 	StallSeconds int64  `json:"stall_seconds,omitempty"`
@@ -435,17 +440,17 @@ type clientAgg struct {
 // ─── Writer ────────────────────────────────────────────────────────────
 
 type Writer struct {
-	mu        sync.Mutex
-	state     State
-	startTime time.Time
-	path      string
+	flushMu         sync.Mutex
+	captureEpoch    uint64
+	captureProgress time.Time
+	mu              sync.Mutex
+	state           State
+	startTime       time.Time
+	path            string
 
 	clients map[string]*clientAgg
-	// rc29.2 mac→client-key index. Lets us look up a client by MAC even when
-	// the same device has multiple IPs (IPv4 + IPv6 SLAAC/Privacy Extensions).
-	// Without this, IPv4 and IPv6 of the same phone produced 2 separate client
-	// entries in the map, polluting the active-client list with phantom dups.
-	macIndex         map[string]string
+	// clients 使用规范化 MAC，地址索引只保存近期、排他的 IP 归属。
+	ipIndex          map[string]*clientAgg
 	globalDNS        map[string]*nameStat
 	globalSNI        map[string]*nameStat
 	globalApps       map[string]*labelStat
@@ -502,7 +507,7 @@ func NewWriter(path, version string) *Writer {
 			DFPRuleVersion: currentDFPRuleVersion(),
 		},
 		clients:          make(map[string]*clientAgg),
-		macIndex:         make(map[string]string),
+		ipIndex:          make(map[string]*clientAgg),
 		globalDNS:        make(map[string]*nameStat),
 		globalSNI:        make(map[string]*nameStat),
 		globalApps:       make(map[string]*labelStat),
@@ -523,21 +528,30 @@ func (w *Writer) SetModuleVersion(moduleVersion, versionCode string) {
 	w.state.VersionCode = versionCode
 }
 
-func (w *Writer) SetMode(mode, reason, iface string, tlsReassembly, offloadHint, ipv6Capture bool) {
+func (w *Writer) SetMode(mode, reason, iface string, tlsReassembly, offloadHint, ipv6Capture bool) uint64 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.captureEpoch++
+	w.captureProgress = time.Now()
+	w.state.Health = ""
+	w.state.StallSeconds = 0
+	w.state.StatsSampledAt = 0
+	w.state.LastCaptureEventAt = 0
+	w.state.Stats = Stats{}
 	w.state.Mode = mode
 	w.state.BlindReason = reason
 	w.state.Interface = iface
 	w.state.TLSReassembly = tlsReassembly
 	w.state.OffloadHint = offloadHint
 	w.state.IPv6Capture = ipv6Capture // BUG-013: 从探测结果透传,不再硬编码
+	return w.captureEpoch
 }
 
 func (w *Writer) UpdateStats(s Stats) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.state.Stats = s
+	epoch := w.captureEpoch
+	w.mu.Unlock()
+	w.ObserveCaptureStats(epoch, s, true, time.Now())
 }
 
 // UpdateConntrack sets the conntrack telemetry block. Called from main.go
@@ -559,7 +573,7 @@ func (w *Writer) SetRebindCount(n int) {
 }
 
 // SetHealth 更新抓包健康自报字段 (BUG-003)。
-// 由 main.go 的 5s 看门狗 goroutine 调用。
+// 兼容旧接口。新采集使用 ObserveCaptureStats 和同一份采样。
 func (w *Writer) SetHealth(health string, stallSeconds int64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -651,7 +665,7 @@ func (w *Writer) RecordDNS(clientMAC, clientIP, remoteIP, qname string, ts time.
 	c := w.clientLocked(clientMAC, clientIP, now)
 	c.DNSEvents++
 	w.encdns.dnsSeen++ // v5.21
-	c.LastSeen = now
+	c.LastSeen = maxI64(c.LastSeen, now)
 	touchIP(c.RemoteIPs, remoteIP, now, maxIPsPerClient)
 	if host != "" {
 		c.LastHostname = host
@@ -724,7 +738,7 @@ func (w *Writer) RecordTLS(clientMAC, clientIP, remoteIP, sni, ja4 string, ts ti
 	c := w.clientLocked(clientMAC, clientIP, now)
 	c.TLSEvents++
 	w.encdns.observeTLS(host, remoteIP, c.ClientMAC, now) // v5.21: DoH 疑似
-	c.LastSeen = now
+	c.LastSeen = maxI64(c.LastSeen, now)
 	touchIP(c.RemoteIPs, remoteIP, now, maxIPsPerClient)
 	if host != "" || ja4 != "" || qtp != "" {
 		var r l3Rule
@@ -891,13 +905,19 @@ func (w *Writer) RecordFlow(clientMAC, clientIP, remoteIPRaw string, isUDP bool,
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	c, ok := w.clientLookupLocked(clientMAC, clientIP)
+	c, ok := w.clientLookupLocked(clientMAC, clientIP, ts.Unix())
 	if !ok {
 		// rc29-C: refuse to create from EventFlow. Drop silently.
 		return
 	}
+	if clientMAC != "" || c.ClientMAC == "" {
+		if w.ipIndex[clientIP] != c {
+			clientIP = clientAddress(clientIP)
+		}
+		w.touchClientIPLocked(c, clientIP, now)
+	}
 	c.FlowEvents++
-	c.LastSeen = now
+	c.LastSeen = maxI64(c.LastSeen, now)
 	touchIP(c.RemoteIPs, remoteIPRaw, now, maxIPsPerClient)
 
 	// Byte attribution.
@@ -1180,136 +1200,6 @@ func (w *Writer) bumpJA4Locked(c *clientAgg, ja4 string, now int64) string {
 
 // ─── per-client helpers ───────────────────────────────────────────────
 
-// rc29.2: clientLocked treats MAC as the primary identity. A single MAC may
-// show up under multiple IPs simultaneously (IPv4 + IPv6 SLAAC + Privacy
-// Extensions), and we want them all to map to the same clientAgg so the
-// active-device UI shows one device with multiple IPs, not 2-3 phantom
-// duplicates of the same phone.
-//
-// Lookup order: macIndex[mac] → clients[ip] → clients[mac as key]. Creation
-// uses MAC as the new client's map key when available, IP otherwise.
-func (w *Writer) clientLocked(mac, ip string, now int64) *clientAgg {
-	macKey := strings.ToLower(strings.TrimSpace(mac))
-	ipKey := strings.TrimSpace(ip)
-
-	// 1) prefer MAC index — same MAC, different IP → reuse existing client.
-	if macKey != "" {
-		if k, ok := w.macIndex[macKey]; ok {
-			if c, ok2 := w.clients[k]; ok2 {
-				return w.touchClientIPLocked(c, ip, now)
-			}
-			delete(w.macIndex, macKey) // stale index entry, fall through
-		}
-	}
-
-	// 2) fall back to direct IP key (legacy behavior).
-	if ipKey != "" {
-		if c, ok := w.clients[ipKey]; ok {
-			// Bind macIndex now if we have a MAC for the first time.
-			if macKey != "" && c.ClientMAC == "" {
-				c.ClientMAC = mac
-				w.macIndex[macKey] = ipKey
-			}
-			return w.touchClientIPLocked(c, ip, now)
-		}
-	}
-
-	// 3) create new. Map key preference: MAC > IP > "unknown".
-	key := macKey
-	if key == "" {
-		key = ipKey
-	}
-	if key == "" {
-		key = "unknown"
-	}
-	if len(w.clients) >= maxClients {
-		if _, ok := w.clients[key]; !ok {
-			w.evictOldestClientLocked()
-		}
-	}
-	c := w.clients[key]
-	if c == nil {
-		c = &clientAgg{
-			ClientIP:   ip,
-			ClientMAC:  mac,
-			ClientIPs:  make(map[string]int64),
-			FirstSeen:  now,
-			LastSeen:   now,
-			Hostnames:  make(map[string]*nameStat),
-			SNI:        make(map[string]*nameStat),
-			Apps:       make(map[string]*labelStat),
-			Categories: make(map[string]*labelStat),
-			JA4:        make(map[string]*fpStat),
-			RemoteIPs:  make(map[string]int64),
-		}
-		w.clients[key] = c
-	}
-	if c.ClientIPs == nil {
-		c.ClientIPs = make(map[string]int64)
-	}
-	touchIP(c.ClientIPs, ipKey, now, maxIPsPerClient)
-	if c.ClientIP == "" && ip != "" {
-		c.ClientIP = ip
-	}
-	if c.ClientMAC == "" && mac != "" {
-		c.ClientMAC = mac
-	}
-	if macKey != "" {
-		w.macIndex[macKey] = key
-	}
-	return c
-}
-
-// touchClientIPLocked records that this client was just seen under ip and
-// updates ClientIP to the most recent IP (so display shows a stable, current
-// address rather than a stale Privacy-Extensions IP from yesterday).
-func (w *Writer) touchClientIPLocked(c *clientAgg, ip string, now int64) *clientAgg {
-	if c.ClientIPs == nil {
-		c.ClientIPs = make(map[string]int64)
-	}
-	ipKey := strings.TrimSpace(ip)
-	touchIP(c.ClientIPs, ipKey, now, maxIPsPerClient)
-	if ipKey != "" {
-		// Prefer IPv4 as the "primary" ClientIP for display when available;
-		// otherwise the most recent IPv6.
-		if c.ClientIP == "" {
-			c.ClientIP = ip
-		} else if !strings.Contains(c.ClientIP, ".") && strings.Contains(ip, ".") {
-			// current primary is IPv6, new packet is IPv4 → prefer IPv4
-			c.ClientIP = ip
-		}
-	}
-	return c
-}
-
-// clientLookupLocked returns an existing client without creating one.
-// rc29-C uses this from RecordFlow to refuse implicit creation by EventFlow.
-// rc29.2 priority: MAC index → IP key → MAC scan. Returns (nil, false) if no match.
-func (w *Writer) clientLookupLocked(mac, ip string) (*clientAgg, bool) {
-	macKey := strings.ToLower(strings.TrimSpace(mac))
-	if macKey != "" {
-		if k, ok := w.macIndex[macKey]; ok {
-			if c, ok2 := w.clients[k]; ok2 {
-				return c, true
-			}
-		}
-	}
-	if ip != "" {
-		if c, ok := w.clients[strings.TrimSpace(ip)]; ok {
-			return c, true
-		}
-	}
-	if mac != "" {
-		// last-resort scan for a client whose MAC matches but isn't indexed.
-		for _, c := range w.clients {
-			if c.ClientMAC != "" && strings.EqualFold(c.ClientMAC, mac) {
-				return c, true
-			}
-		}
-	}
-	return nil, false
-}
-
 func (w *Writer) evictOldestClientLocked() {
 	var oldestKey string
 	var oldest int64
@@ -1320,21 +1210,7 @@ func (w *Writer) evictOldestClientLocked() {
 		}
 	}
 	if oldestKey != "" {
-		// rc29.2: also drop any macIndex entries pointing at this key, otherwise
-		// future lookups would hit a stale index and miss.
-		if evicted, ok := w.clients[oldestKey]; ok {
-			if evicted.ClientMAC != "" {
-				delete(w.macIndex, strings.ToLower(evicted.ClientMAC))
-			}
-			// v5.9.91: 整个 client 被驱逐时, 它的流也全没了 —— 必须回扣全局
-			// 流计数, 否则 totalActiveFlows 单向正漂移; 漂移到恒超
-			// maxGlobalFlows 后每包都进超限驱逐(O(客户端×流)), 退化回分叉版
-			// 的热路径问题。
-			if evicted.Flows != nil {
-				w.totalActiveFlows -= len(evicted.Flows.flows)
-			}
-		}
-		delete(w.clients, oldestKey)
+		w.removeClientLocked(oldestKey)
 	}
 }
 
@@ -1374,7 +1250,7 @@ func touchIP(m map[string]int64, ip string, now int64, limit int) {
 	m[ip] = now
 }
 
-func evictOldestIP(m map[string]int64) {
+func evictOldestIP(m map[string]int64) string {
 	var oldestKey string
 	var oldest int64
 	first := true
@@ -1386,6 +1262,7 @@ func evictOldestIP(m map[string]int64) {
 	if oldestKey != "" {
 		delete(m, oldestKey)
 	}
+	return oldestKey
 }
 
 func bumpName(m map[string]*nameStat, name string, now int64, limit int) {
@@ -1670,6 +1547,9 @@ func portStr(p uint16) string {
 // ─── Flush: build State snapshot and atomically write JSON ─────────────
 
 func (w *Writer) Flush() error {
+	// 绑定切换和周期性采样可能并发写同一路径，较旧的快照不可覆盖新状态。
+	w.flushMu.Lock()
+	defer w.flushMu.Unlock()
 	// 死定律四: 可能触发磁盘目录扫描与文件读取的规则版本查询移出 w.mu 互斥锁。
 	l3Ver := currentL3RuleVersion()
 	dfpVer := currentDFPRuleVersion()
@@ -1677,7 +1557,10 @@ func (w *Writer) Flush() error {
 	w.mu.Lock()
 	snap := w.state
 	snap.SchemaVersion = SchemaVersion
-	snap.GeneratedAt = time.Now().Unix()
+	now := time.Now()
+	snap.GeneratedAt = now.Unix()
+	snap.CaptureStatus, snap.CaptureReason = snap.CaptureObservation(now)
+	snap.CaptureAvailable = snap.CaptureStatus == "active"
 	snap.UptimeS = int64(time.Since(w.startTime).Seconds())
 	if len(w.state.Devices) > 0 {
 		snap.Devices = make(map[string]Device, len(w.state.Devices))
@@ -1689,6 +1572,10 @@ func (w *Writer) Flush() error {
 	}
 	snap.Clients = make(map[string]ClientProfile, len(w.clients))
 	for key, c := range w.clients {
+		w.expireClientIPsLocked(c, snap.GeneratedAt)
+		if w.clients[key] != c {
+			continue
+		}
 		bgPct := 0.0
 		if c.Flows != nil {
 			bgPct = c.Flows.backgroundShare(snap.GeneratedAt)
@@ -1880,7 +1767,7 @@ func (w *Writer) ObserveHandshakeSideChannel(clientMAC, clientIP, remoteIP, sni 
 		recovered = dnsQName
 	}
 
-	c, ok := w.clientLookupLocked(clientMAC, clientIP)
+	c, ok := w.clientLookupLocked(clientMAC, clientIP, ts.Unix())
 	if !ok {
 		return recovered
 	}
@@ -1922,7 +1809,7 @@ func (w *Writer) ObserveFlowSideChannel(clientMAC, clientIP, remoteIP string, is
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	c, ok := w.clientLookupLocked(clientMAC, clientIP)
+	c, ok := w.clientLookupLocked(clientMAC, clientIP, ts.Unix())
 	if !ok {
 		return
 	}
