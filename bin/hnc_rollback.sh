@@ -64,7 +64,6 @@ rb_data() { echo "$1/data"; }
 rb_run() { echo "$1/run"; }
 
 # v6.1.0-rc.10: 配置快照白名单(覆盖核心策略、本机防火墙、五大战术舱、隐私安检、随机 MAC / 访问守卫 / 自训策略及 v6_*.json; 严禁包含凭据与运行态文件)
-RB_CFG_STATIC_LIST="rules.json self_firewall.json device_names.json templates.json conn_blocks.json app_limits.json limit_policies.json autorate.json alerts_config.json app_controls.json dns_takeover.json encdns.json mac_aliases.json dpi_user_rules.json phone_usage_config.json dpi_experiment.json device_ident_override.json startup_fp.json fp_prototypes.json dpi_self_config.json leakguard_config.json vector_express.json update_leash.json thermo_cruise.json rmac_policy.json webui_access.json dpi_fp_prototypes.json self_policy.json"
 
 rb_is_cfg_whitelisted() {
     case "$1" in
@@ -87,42 +86,251 @@ rb_is_cfg_whitelisted() {
     return 1
 }
 
-rb_pack_cfg_snapshot() {
-    _src_d="$1"; _dst_c="$2"
-    [ -d "$_src_d" ] || return 0
-    mkdir -p "$_dst_c" 2>/dev/null || return 0
-    for _cfn in $RB_CFG_STATIC_LIST; do
-        [ -f "$_src_d/$_cfn" ] || continue
-        rb_is_cfg_whitelisted "$_cfn" || continue
-        cp -af "$_src_d/$_cfn" "$_dst_c/$_cfn" 2>/dev/null || true
-        [ "$_cfn" = "self_firewall.json" ] && chmod 600 "$_dst_c/$_cfn" 2>/dev/null || true
-    done
-    for _v6f in "$_src_d"/v6_*.json; do
-        [ -f "$_v6f" ] || continue
-        _v6bn="${_v6f##*/}"
-        rb_is_cfg_whitelisted "$_v6bn" || continue
-        cp -af "$_v6f" "$_dst_c/$_v6bn" 2>/dev/null || true
-    done
-    return 0
+# 允许实际安装创建的相对 multicall 软链。其余链接、管道及设备节点不得进入快照。
+rb_regular_or_absent() {
+    [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }
 }
 
-rb_restore_cfg_snapshot() {
-    _src_c="$1"; _dst_d="$2"
-    [ -d "$_src_c" ] && [ -d "$_dst_d" ] || return 0
-    for _cfp in "$_src_c"/*.json; do
-        [ -f "$_cfp" ] || continue
-        _cfbn="${_cfp##*/}"
-        rb_is_cfg_whitelisted "$_cfbn" || continue
-        if cp -af "$_cfp" "$_dst_d/${_cfbn}.rb" 2>/dev/null; then
-            [ "$_cfbn" = "self_firewall.json" ] && chmod 600 "$_dst_d/${_cfbn}.rb" 2>/dev/null || true
-            mv -f "$_dst_d/${_cfbn}.rb" "$_dst_d/$_cfbn" 2>/dev/null || cp -af "$_cfp" "$_dst_d/$_cfbn" 2>/dev/null || true
-            rm -f "$_dst_d/${_cfbn}.rb" 2>/dev/null || true
+rb_safe_home() {
+    case "$1" in /*) ;; *) return 1 ;; esac
+    [ "$1" != "/" ] || return 1
+    for _rh_path in "$1" "$1/data" "$1/run"; do
+        [ -d "$_rh_path" ] && [ ! -L "$_rh_path" ] || return 1
+    done
+    for _rh_name in runtime_version rollback.observing rollback.restarts rollback.failstreak \
+         rollback.lastpid_httpd rollback.lastpid_watchdog rollback.pinned rollback.ack rollback.json rollback.disabled; do
+        rb_regular_or_absent "$1/data/$_rh_name" && rb_regular_or_absent "$1/data/$_rh_name.tmp" || return 1
+    done
+    for _rh_file in "$1/run/httpd.lock" "$1/run/.json_fd" "$1/run/"*.pid; do
+        rb_regular_or_absent "$_rh_file" || return 1
+    done
+    for _rh_dir in "$1/.prev" "$1/.prev.tmp" "$1/.prev.old"; do
+        [ ! -L "$_rh_dir" ] && { [ ! -e "$_rh_dir" ] || [ -d "$_rh_dir" ]; } || return 1
+        rb_regular_or_absent "$_rh_dir/version" || return 1
+    done
+}
+
+# 快照和哨兵使用同一把锁。没有 flock 的旧系统以带进程号的独占目录降级。
+rb_take_runtime_lock() {
+    _guard="$1/run/.rollback-guard"
+    if command -v flock >/dev/null 2>&1; then
+        rb_regular_or_absent "$_guard.fd" || return 1
+        exec 8>>"$_guard.fd"
+        flock -n -x 8
+        return $?
+    fi
+    if ! mkdir "$_guard" 2>/dev/null; then
+        [ -d "$_guard" ] && [ ! -L "$_guard" ] || return 1
+        set -- "$_guard"/pid.*
+        [ "$#" = 1 ] && [ -f "$1" ] && [ ! -L "$1" ] || return 1
+        _guard_pid=${1##*.}
+        case "$_guard_pid" in ''|0*|*[!0-9]*) return 1 ;; esac
+        [ ! -d "/proc/$_guard_pid" ] || return 1
+        rm -f "$1" && rmdir "$_guard" && mkdir "$_guard" || return 1
+    fi
+    : > "$_guard/pid.$$" || return 1
+    trap 'rm -f "$_guard/pid.$$"; rmdir "$_guard" 2>/dev/null || true' EXIT
+}
+
+# 中断于运行树替换时，仅将已搬走的原目录移回；配置提交完成后中断则补发
+# 版本及钉住标记。对不明目录、未知文件、链接和第三方改动一律保留现场。
+rb_resume_runtime() {
+    _rr_home="$1"; _rr_stage="$1/.rollback-runtime"
+    [ ! -L "$_rr_stage" ] || return 1
+    [ -e "$_rr_stage" ] || return 0
+    [ -d "$_rr_stage" ] && [ ! -L "$_rr_stage/owner" ] && [ -f "$_rr_stage/owner" ] &&
+        [ "$(cat "$_rr_stage/owner")" = hnc-v1 ] || return 1
+    for _rr_p in "$_rr_stage/"* "$_rr_stage"/.[!.]*; do
+        [ ! -L "$_rr_p" ] || return 1
+        [ -e "$_rr_p" ] || continue
+        case "${_rr_p##*/}" in
+            old|new) [ -d "$_rr_p" ] || return 1 ;;
+            owner|version|pinned|committed|commit.tmp) [ -f "$_rr_p" ] || return 1 ;;
+            *) return 1 ;;
+        esac
+    done
+    if [ -f "$_rr_stage/committed" ]; then
+        read -r _rr_bad _rr_good _rr_config < "$_rr_stage/committed" || return 1
+        rb_norm_vc "$_rr_bad" && rb_norm_vc "$_rr_good" && rb_runtime_ok "$_rr_home" || return 1
+        [ "$(cat "$1/.prev/version")" = "$_rr_good" ] || return 1
+        case "$_rr_config" in restored|skipped|absent) ;; *) return 1 ;; esac
+        for _rr_part in bin/hnc_watchdog daemon/hnc_httpd/hnc_httpd webroot/index.html; do
+            cmp -s "$1/.prev/$_rr_part" "$1/$_rr_part" || return 1
+        done
+        printf '%s\n' "$_rr_bad" > "$_rr_stage/pinned" &&
+            printf '%s\n' "$_rr_good" > "$_rr_stage/version" &&
+            mv -f "$_rr_stage/pinned" "$1/data/rollback.pinned" &&
+            mv -f "$_rr_stage/version" "$1/data/runtime_version" || return 1
+        rb_write_record "$1/data" "$_rr_bad" "$_rr_good" "interrupted config_restore=$_rr_config" "$(date +%s)" rolled_back
+        rb_observe_cleanup "$1/data"
+    else
+        for _rr_sub in module.prop webroot daemon bin; do
+            _rr_saved="$_rr_stage/old/$_rr_sub"
+            _rr_live="$_rr_home/$_rr_sub"
+            _rr_new="$_rr_stage/new/$_rr_sub"
+            [ ! -L "$_rr_saved" ] && [ ! -L "$_rr_live" ] && [ ! -L "$_rr_new" ] || return 1
+            [ -e "$_rr_saved" ] || continue
+            if [ -e "$_rr_live" ]; then
+                [ ! -e "$_rr_new" ] && mv "$_rr_live" "$_rr_new" || return 1
+            fi
+            mv "$_rr_saved" "$_rr_live" || return 1
+        done
+    fi
+    rb_log "rollback: recovered interrupted runtime switch"
+    rm -rf "$_rr_stage"
+}
+
+rb_runtime_ok() {
+    for _rt_dir in "$1/bin" "$1/daemon" "$1/daemon/hnc_httpd" "$1/webroot"; do
+        [ -d "$_rt_dir" ] && [ ! -L "$_rt_dir" ] || return 1
+    done
+    for _rt_f in "$1/bin/hnc_watchdog" "$1/daemon/hnc_httpd/hnc_httpd" "$1/webroot/index.html"; do
+        [ -f "$_rt_f" ] && [ -s "$_rt_f" ] && [ ! -L "$_rt_f" ] || return 1
+    done
+    rb_regular_or_absent "$1/module.prop" || return 1
+    _rt_special=$(find "$1/bin" "$1/daemon" "$1/webroot" ! -type d ! -type f -print 2>/dev/null) || return 1
+    [ -n "$_rt_special" ] || return 0
+    [ -s "$1/bin/.hnc_mc" ] && [ -f "$1/bin/.hnc_mc" ] && [ ! -L "$1/bin/.hnc_mc" ] || return 1
+    while IFS= read -r _rt_link; do
+        [ "${_rt_link%/*}" = "$1/bin" ] && [ -L "$_rt_link" ] && [ "$(readlink "$_rt_link")" = .hnc_mc ] || return 1
+        case "${_rt_link##*/}" in
+            sh|sleep|head|tail|cat|printf|date|grep|sed|cut|tr|wc|awk|rm|mkdir|mv|touch|dirname|basename|stat|readlink|sort|uniq|find|ln|chmod|chown|id|seq|pidof|ps|xargs|nohup|cp|cmp|ls|rmdir|pkill|usleep|od|timeout|base64|strings|paste) ;;
+            *) return 1 ;;
+        esac
+    done <<EOF
+$_rt_special
+EOF
+}
+
+# 优先用本版 httpd，损坏/不支持时再试备用版本。校验失败或锁忙不能改走裸拷贝。
+# 127 仅表示两个版本均不能执行命令。
+rb_native_config() {
+    _rn_mode="$1"; _rn_home="$2"; shift 2
+    for _rn_root in "$@"; do
+        _rn_bin="$_rn_root/daemon/hnc_httpd/hnc_httpd"
+        [ ! -L "$_rn_root" ] && [ ! -L "$_rn_root/daemon" ] && [ ! -L "$_rn_root/daemon/hnc_httpd" ] && [ ! -L "$_rn_bin" ] || return 1
+        [ -f "$_rn_bin" ] && [ -x "$_rn_bin" ] || continue
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 15 "$_rn_bin" -hnc-dir "$_rn_home" -rollback-config="$_rn_mode" >> "$HNC_RB_LOG" 2>&1
         else
-            cp -af "$_cfp" "$_dst_d/$_cfbn" 2>/dev/null || true
+            "$_rn_bin" -hnc-dir "$_rn_home" -rollback-config="$_rn_mode" >> "$HNC_RB_LOG" 2>&1
         fi
-        [ "$_cfbn" = "self_firewall.json" ] && chmod 600 "$_dst_d/$_cfbn" 2>/dev/null || true
+        _rn_rc=$?
+        case "$_rn_rc" in
+            0) return 0 ;;
+            2|126|127|132|134|139) ;; # 旧版 flag、无法执行、异常退出
+            *) rb_log "rollback: $_rn_mode helper failed rc=$_rn_rc"; return "$_rn_rc" ;;
+        esac
+    done
+    return 127
+}
+
+# 旧版本没有离线命令。仅在实例锁空闲且能独占与 hnc_json 共用的目录锁时回退。
+rb_legacy_lock() {
+    [ ! -e "$1/data/.hnc-restore-v1" ] && [ ! -L "$1/data/.hnc-restore-v1" ] || return 1
+    if command -v flock >/dev/null 2>&1; then
+        exec 7>>"$1/run/httpd.lock"
+        flock -n -x 7 || return 1
+    elif [ -s "$1/run/httpd.pid" ]; then
+        return 1
+    fi
+    _rl_dir="$1/run/json.lock"
+    mkdir "$_rl_dir" || return 1
+    printf '%s\n' "$$" > "$_rl_dir/pid" || { rmdir "$_rl_dir"; return 1; }
+    trap 'if [ "$(cat "$_rl_dir/pid" 2>/dev/null)" = "$$" ]; then rm -f "$_rl_dir/pid"; rmdir "$_rl_dir"; fi' EXIT
+}
+
+rb_copy_config() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ ! -e "$2" ] && [ ! -L "$2" ] &&
+        cp "$1" "$2" && chmod 600 "$2" && cmp -s "$1" "$2"
+}
+
+rb_pack_cfg_snapshot() (
+    umask 077
+    _pc_home="$1"; _pc_dir="$1/.prev.tmp/data_cfg"
+    rb_native_config snapshot "$1" "$2" "$1"
+    _pc_rc=$?
+    case "$_pc_rc" in
+        0) [ -s "$_pc_dir/manifest.sha256" ] && [ -s "$_pc_dir/rules.json" ] &&
+                printf '1\n' > "$1/.prev.tmp/config.version"; return $? ;;
+        127) ;;
+        *) return "$_pc_rc" ;;
+    esac
+    rb_log "snapshot: helper unavailable, using legacy configuration snapshot"
+    rb_legacy_lock "$_pc_home" || return 1
+    mkdir "$_pc_dir" || return 1
+    for _pc_src in "$1/data/"*.json; do
+        _pc_name=${_pc_src##*/}
+        rb_is_cfg_whitelisted "$_pc_name" || continue
+        rb_copy_config "$_pc_src" "$_pc_dir/$_pc_name" || return 1
     done
     return 0
+)
+
+rb_restore_legacy() (
+    umask 077
+    _lc_src="$1/.prev/data_cfg"; _lc_data="$1/data"
+    [ -d "$_lc_src" ] || return 0
+    rb_legacy_lock "$1" || return 1
+    _lc_stage="$_lc_data/.rollback-$$"
+    mkdir "$_lc_stage" && mkdir "$_lc_stage/new" "$_lc_stage/old" || return 1
+    _lc_files=""
+    for _lc_path in "$_lc_src/"*.json; do
+        _lc_name=${_lc_path##*/}
+        rb_is_cfg_whitelisted "$_lc_name" || continue
+        _lc_target="$_lc_data/$_lc_name"
+        rb_regular_or_absent "$_lc_target" && rb_copy_config "$_lc_path" "$_lc_stage/new/$_lc_name" || {
+            rm -rf "$_lc_stage"; return 1
+        }
+        if [ -f "$_lc_target" ]; then
+            cp -p "$_lc_target" "$_lc_stage/old/$_lc_name" && cmp -s "$_lc_target" "$_lc_stage/old/$_lc_name" || {
+                rm -rf "$_lc_stage"; return 1
+            }
+        fi
+        _lc_files="$_lc_files $_lc_name"
+    done
+    _lc_done=""
+    for _lc_name in $_lc_files; do
+        if ! mv -f "$_lc_stage/new/$_lc_name" "$_lc_data/$_lc_name"; then
+            for _lc_done_name in $_lc_done; do
+                if [ -f "$_lc_stage/old/$_lc_done_name" ]; then
+                    mv -f "$_lc_stage/old/$_lc_done_name" "$_lc_data/$_lc_done_name" || return 1
+                else
+                    rm -f "$_lc_data/$_lc_done_name" || return 1
+                fi
+            done
+            rm -rf "$_lc_stage"
+            return 1
+        fi
+        _lc_done="$_lc_name $_lc_done"
+    done
+    rm -rf "$_lc_stage"
+    return 0
+)
+
+rb_restore_cfg_snapshot() {
+    _rc_home="$1"; _rc_dir="$1/.prev/data_cfg"
+    _rb_config_state=restored
+    [ ! -L "$_rc_dir" ] && { [ ! -e "$_rc_dir" ] || [ -d "$_rc_dir" ]; } || return 1
+    rb_regular_or_absent "$1/.prev/config.version" && rb_regular_or_absent "$_rc_dir/manifest.sha256" || return 1
+    if [ -f "$1/.prev/config.version" ] || [ -f "$_rc_dir/manifest.sha256" ]; then
+        [ "$(cat "$1/.prev/config.version")" = 1 ] && [ -s "$_rc_dir/manifest.sha256" ] || return 1
+        rb_native_config restore "$1" "$2" "$1"
+        _rc_status=$?
+        case "$_rc_status" in
+            0) return 0 ;;
+            127)
+                # 新快照已脱敏，不能裸拷覆盖口令或丢掉本机用量。仍可切回可运行的旧版。
+                [ ! -e "$1/data/.hnc-restore-v1" ] && [ ! -L "$1/data/.hnc-restore-v1" ] || return 1
+                ( rb_legacy_lock "$1" ) || return 1
+                _rb_config_state=skipped
+                rb_log "rollback: both helpers unavailable, keeping live configuration"
+                return 0 ;;
+            *) return "$_rc_status" ;;
+        esac
+    fi
+    [ -d "$_rc_dir" ] || _rb_config_state=absent
+    rb_restore_legacy "$_rc_home"
 }
 
 RB_SELF_DIR=${0%/*}
@@ -130,7 +338,7 @@ RB_SELF_DIR=${0%/*}
 rb_load_proc() {
     _rlp_hnc="$1"
     for _rlp_f in "$_rlp_hnc/bin/hnc_proc.sh" "$RB_SELF_DIR/hnc_proc.sh"; do
-        if [ -f "$_rlp_f" ]; then
+        if [ -f "$_rlp_f" ] && [ ! -L "$_rlp_f" ] && [ ! -L "${_rlp_f%/*}" ]; then
             . "$_rlp_f"
             return 0
         fi
@@ -189,22 +397,25 @@ rb_recover_pending() {
     _br_mod="$1"; _br_home="$2"; _br_dir="$2/data/.hnc-restore-v1"
     [ -e "$_br_dir" ] || [ -L "$_br_dir" ] || return 0
     [ -d "$_br_dir" ] && [ ! -L "$_br_dir" ] || { rb_log "recovery: unsafe transaction path"; return 1; }
-    _br_bin="$_br_mod/daemon/hnc_httpd/hnc_httpd"
-    if [ ! -f "$_br_bin" ] || [ ! -x "$_br_bin" ]; then
-        _br_bin="$_br_home/daemon/hnc_httpd/hnc_httpd"
-    fi
-    if [ -f "$_br_bin" ] && [ -x "$_br_bin" ] && [ ! -L "$_br_bin" ] && \
-       "$_br_bin" -hnc-dir "$_br_home" -recover-backup >> "$HNC_RB_LOG" 2>&1 && \
-       [ ! -e "$_br_dir" ] && [ ! -L "$_br_dir" ]; then
-        rb_log "recovery: previous configuration transaction resolved"
-        return 0
-    fi
+    for _br_root in "$_br_mod" "$_br_home"; do
+        _br_bin="$_br_root/daemon/hnc_httpd/hnc_httpd"
+        [ ! -L "$_br_root" ] && [ ! -L "$_br_root/daemon" ] && [ ! -L "$_br_root/daemon/hnc_httpd" ] || continue
+        [ -f "$_br_bin" ] && [ -x "$_br_bin" ] && [ ! -L "$_br_bin" ] || continue
+        "$_br_bin" -hnc-dir "$_br_home" -recover-backup >> "$HNC_RB_LOG" 2>&1
+        _br_rc=$?
+        if [ "$_br_rc" = 0 ] && [ ! -e "$_br_dir" ] && [ ! -L "$_br_dir" ]; then
+            rb_log "recovery: previous configuration transaction resolved"
+            return 0
+        fi
+        [ "$_br_rc" = 75 ] && break
+    done
     rb_log "recovery: transaction unresolved, preserving files and stopping initialization"
     return 1
 }
 
 rb_snapshot() {
-    rb_recover_pending "$1" "$2" || return 1
+    rb_safe_home "$2" && [ ! -L "$1" ] && [ ! -L "$1/module.prop" ] || { rb_log "snapshot: unsafe paths"; return 1; }
+    rb_take_runtime_lock "$2" && rb_recover_pending "$1" "$2" && rb_resume_runtime "$2" || return 1
     _moddir="$1"; _hnc="$2"; _d=$(rb_data "$_hnc")
     _mod_bn=$(basename "$_moddir" 2>/dev/null)
     if [ -e "$_moddir/update" ] && [ -n "$_mod_bn" ] && [ -d "${HNC_MODULES_UPDATE_ROOT:-/data/adb/modules_update}/$_mod_bn" ]; then
@@ -234,9 +445,8 @@ rb_snapshot() {
     else
         _prev="$_hnc/.prev"; _tmp="$_hnc/.prev.tmp"; _bak="$_hnc/.prev.old"
         mkdir -p "$_d" 2>/dev/null || true
-        if [ ! -d "$_prev/bin" ] && [ -d "$_bak/bin" ] && [ -f "$_bak/version" ]; then
-            rm -rf "$_prev" 2>/dev/null || true
-            mv -f "$_bak" "$_prev" 2>/dev/null || true
+        if [ ! -d "$_prev" ] && [ -f "$_bak/version" ] && rb_runtime_ok "$_bak"; then
+            mv "$_bak" "$_prev" || return 1
         fi
         rm -rf "$_tmp" 2>/dev/null || true
         _prev_ver=""
@@ -244,7 +454,7 @@ rb_snapshot() {
         rb_norm_vc "$_old" && _old_norm=$_rb_vc || _old_norm=""
         rb_norm_vc "$_new" && _new_norm=$_rb_vc || _new_norm=""
         rb_norm_vc "$_prev_ver" && _prev_norm=$_rb_vc || _prev_norm=""
-        if [ -d "$_prev/bin" ] && [ -n "$(ls -A "$_prev/bin" 2>/dev/null)" ] \
+        if rb_runtime_ok "$_prev" \
            && rb_is_stable_vc "$_prev_ver" \
            && { [ -f "$_d/rollback.observing" ] || rb_is_prerelease_vc "$_old" || { [ -n "$_prev_norm" ] && [ "$_old_norm" = "$_prev_norm" ]; }; }; then
             rb_log "snapshot: preserve golden stable .prev (vc=$_prev_norm) across v$_old -> v$_new"
@@ -260,22 +470,8 @@ rb_snapshot() {
             fi
         else
             # 升级: 打包旧运行目录到 .prev(整体换, 失败不影响开机)
-            rm -rf "$_tmp" "$_bak" 2>/dev/null || true
-            if mkdir -p "$_tmp/bin" "$_tmp/daemon" "$_tmp/webroot" 2>/dev/null \
-               && cp -a "$_hnc/bin/." "$_tmp/bin/" 2>/dev/null \
-               && cp -a "$_hnc/daemon/." "$_tmp/daemon/" 2>/dev/null \
-               && cp -a "$_hnc/webroot/." "$_tmp/webroot/" 2>/dev/null; then
-                [ -f "$_hnc/module.prop" ] && cp -af "$_hnc/module.prop" "$_tmp/module.prop" 2>/dev/null || true
-                rb_pack_cfg_snapshot "$_d" "$_tmp/data_cfg"
-                echo "$_old" > "$_tmp/version" 2>/dev/null || true
-                [ -d "$_prev" ] && mv -f "$_prev" "$_bak" 2>/dev/null || true
-                if mv -f "$_tmp" "$_prev" 2>/dev/null; then
-                    rm -rf "$_bak" 2>/dev/null || true
-                    rb_log "snapshot: v$_old -> v$_new packed to .prev"
-                else
-                    [ -d "$_bak" ] && mv -f "$_bak" "$_prev" 2>/dev/null || true
-                    rb_log "snapshot WARN: swap failed, keep old .prev"
-                fi
+            if rb_pack_snapshot; then
+                rb_log "snapshot: v$_old -> v$_new packed to .prev"
                 rm -f "$_d/rollback.pinned" "$_d/rollback.json" "$_d/rollback.ack" 2>/dev/null || true
                 # 观察期标记(10 分钟, 哨兵按 30 秒一轮调 observe)
                 rb_write_observing "$_d"
@@ -284,9 +480,9 @@ rb_snapshot() {
                 : > "$_d/rollback.lastpid_httpd" 2>/dev/null || true
                 : > "$_d/rollback.lastpid_watchdog" 2>/dev/null || true
             else
-                rb_log "snapshot WARN: pack failed, boot continues without .prev"
+                rb_log "snapshot WARN: pack failed, previous snapshot preserved, boot continues"
                 rm -rf "$_tmp" 2>/dev/null || true
-                rm -f "$_d/rollback.json" "$_d/rollback.ack" 2>/dev/null || true
+                rb_observe_cleanup "$_d"
             fi
         fi
     fi
@@ -299,6 +495,8 @@ rb_snapshot() {
 # ── 观察期一轮 ───────────────────────────────────────────────────────
 # 返回: 0 = 继续观察 / 无事; 9 = 已回滚(哨兵本轮后重启核心)。
 rb_observe() {
+    rb_safe_home "$1" || { rb_log "observe: unsafe paths"; return 1; }
+    rb_take_runtime_lock "$1" && rb_resume_runtime "$1" || return 1
     _hnc="$1"; _d=$(rb_data "$_hnc"); _r=$(rb_run "$_hnc")
     _obs="$_d/rollback.observing"
     [ -f "$_obs" ] || return 0
@@ -376,7 +574,7 @@ EOF
 
     if [ "$_streak" -ge 6 ] || [ "$_rst" -ge 5 ]; then
         _reason="failstreak=$_streak restarts=$_rst"
-        rb_do_rollback "$_hnc" "$_reason"
+        rb_do_rollback "$_hnc" "$_reason" || return 1
         return 9
     fi
     return 0
@@ -401,7 +599,7 @@ rb_verify_daemon_pid() {
     _vdp_pid="$1"
     _vdp_kw="$2"
     _vdp_proot="${HNC_PROC_ROOT:-/proc}"
-    case "$_vdp_pid" in ''|*[!0-9]*) return 1 ;; esac
+    case "$_vdp_pid" in ''|0*|*[!0-9]*) return 1 ;; esac
     [ "$_vdp_pid" = "$$" ] && return 1
     [ -n "${PPID:-}" ] && [ "$_vdp_pid" = "$PPID" ] && return 1
     if command -v pid_matches >/dev/null 2>&1 && pid_matches "$_vdp_pid" "$_vdp_kw"; then
@@ -418,6 +616,152 @@ rb_verify_daemon_pid() {
 }
 
 # ── 回滚动作 ─────────────────────────────────────────────────────────
+rb_stop_core() {
+    # C007: 重启全部核心守护进程 —— 重新加载真实 hnc_proc.sh(覆盖沙箱 stub),
+    # 严格核验 /proc/<pid>/cmdline(或 comm)匹配后才发信号停进程, 严禁裸 kill -9 误杀复用进程。
+    rb_load_proc "$_hnc"
+    _rb_stop_list=""
+    for _pair in "watchdog.pid:hnc_watchdog" \
+                 "dpid_guard.pid:hnc_launcher" "launcher.pid:hnc_launcher" \
+                 "dpid.child.pid:hnc_dpid" "dpid.pid:hnc_dpid" \
+                 "httpd.pid:hnc_httpd" "hotspotd.pid:hotspotd"; do
+        _pf=${_pair%%:*}
+        _kw=${_pair#*:}
+        _pid=$(cat "$_r/$_pf" 2>/dev/null | tr -d ' \r\n')
+        if [ -n "$_pid" ]; then
+            if rb_verify_daemon_pid "$_pid" "$_kw"; then
+                kill "$_pid" 2>/dev/null || true
+                _rb_stop_list="$_rb_stop_list $_pid:$_kw"
+            elif [ -d "${HNC_PROC_ROOT:-/proc}/$_pid" ]; then
+                rb_log "rollback: skip reused pid=$_pid in $_pf (expected $_kw)"
+            fi
+        fi
+        rm -f "$_r/$_pf" 2>/dev/null || true
+    done
+    _rb_still_alive=0
+    for _item in $_rb_stop_list; do
+        _spid=${_item%%:*}
+        kill -0 "$_spid" 2>/dev/null && { _rb_still_alive=1; break; }
+    done
+    if [ "$_rb_still_alive" -eq 1 ]; then
+        usleep 200000 2>/dev/null || sleep 1
+        for _item in $_rb_stop_list; do
+            _spid=${_item%%:*}
+            _skw=${_item#*:}
+            if rb_verify_daemon_pid "$_spid" "$_skw" && kill -0 "$_spid" 2>/dev/null; then
+                kill -9 "$_spid" 2>/dev/null || true
+            fi
+        done
+    fi
+}
+
+rb_stage_runtime() {
+    _rs_src="$1"; _rs_dst="$2"
+    rb_runtime_ok "$_rs_src" && mkdir "$_rs_dst" || return 1
+    for _rs_sub in bin daemon webroot; do
+        cp -a "$_rs_src/$_rs_sub" "$_rs_dst/$_rs_sub" || return 1
+    done
+    if [ -f "$_rs_src/module.prop" ]; then
+        cp -p "$_rs_src/module.prop" "$_rs_dst/module.prop" || return 1
+    fi
+    rb_runtime_ok "$_rs_dst" || return 1
+    for _rs_name in bin/hnc_watchdog daemon/hnc_httpd/hnc_httpd webroot/index.html; do
+        cmp -s "$_rs_src/$_rs_name" "$_rs_dst/$_rs_name" || return 1
+    done
+}
+
+rb_pack_snapshot() (
+    umask 077
+    rm -rf "$_tmp" "$_bak" || return 1
+    rb_stage_runtime "$_hnc" "$_tmp" && rb_pack_cfg_snapshot "$_hnc" "$_moddir" &&
+        printf '%s\n' "$_old" > "$_tmp/version" || return 1
+    if [ -d "$_prev" ]; then
+        mv "$_prev" "$_bak" || return 1
+    fi
+    if ! mv "$_tmp" "$_prev"; then
+        if [ -d "$_bak" ] && [ ! -e "$_prev" ]; then mv "$_bak" "$_prev"; fi
+        return 1
+    fi
+    rm -rf "$_bak" || rb_log "snapshot: old snapshot cleanup failed"
+    return 0
+)
+
+# 运行目录全部暂存、核对后再停服务。旧目录要保留到配置事务提交完成，
+# 配置校验、单实例锁或任一换名失败均撤销已换目录，不写入钉住和成功记录。
+rb_unwind_runtime() {
+    for _ru_sub in $_rb_changed; do
+        mv "$_hnc/$_ru_sub" "$_rb_stage/new/$_ru_sub" || return 1
+        if [ -e "$_rb_stage/old/$_ru_sub" ]; then
+            mv "$_rb_stage/old/$_ru_sub" "$_hnc/$_ru_sub" || return 1
+        fi
+    done
+    return 0
+}
+
+rb_install_runtime() {
+    _rb_parts="bin daemon webroot"
+    if [ -f "$_rb_stage/new/module.prop" ]; then
+        rb_regular_or_absent "$_hnc/module.prop" || return 1
+        _rb_parts="$_rb_parts module.prop"
+    fi
+    for _ri_sub in bin daemon webroot; do
+        [ ! -L "$_hnc/$_ri_sub" ] && { [ ! -e "$_hnc/$_ri_sub" ] || [ -d "$_hnc/$_ri_sub" ]; } || return 1
+    done
+    rb_stop_core
+    for _ri_sub in $_rb_parts; do
+        if [ -e "$_hnc/$_ri_sub" ]; then
+            mv "$_hnc/$_ri_sub" "$_rb_stage/old/$_ri_sub" || return 1
+        fi
+        if ! mv "$_rb_stage/new/$_ri_sub" "$_hnc/$_ri_sub"; then
+            if [ -e "$_rb_stage/old/$_ri_sub" ]; then
+                mv "$_rb_stage/old/$_ri_sub" "$_hnc/$_ri_sub" || _rb_keep_stage=1
+            fi
+            return 1
+        fi
+        _rb_changed="$_ri_sub $_rb_changed"
+    done
+    rb_runtime_ok "$_hnc" || return 1
+    chmod 755 "$_hnc/daemon/hnc_httpd/hnc_httpd" || return 1
+    chcon u:object_r:system_file:s0 "$_hnc/daemon/hnc_httpd/hnc_httpd" 2>/dev/null || true
+    for _ri_b in "$_hnc/bin/"*; do
+        [ -f "$_ri_b" ] && [ ! -L "$_ri_b" ] || continue
+        chmod 755 "$_ri_b" || return 1
+        chcon u:object_r:system_file:s0 "$_ri_b" 2>/dev/null || true
+    done
+    rb_restore_cfg_snapshot "$_hnc" "$_rb_stage/old"
+}
+
+rb_restore_runtime() {
+    _rb_stage="$_hnc/.rollback-runtime"
+    _rb_keep_stage=0
+    _rb_changed=""
+    _rb_config_state=""
+    if ! mkdir -m 700 "$_rb_stage"; then
+        rb_log "rollback: incomplete runtime staging directory, preserving it for inspection"
+        return 1
+    fi
+    if ! printf 'hnc-v1\n' > "$_rb_stage/owner" ||
+       ! mkdir "$_rb_stage/old" ||
+       ! rb_stage_runtime "$_prev" "$_rb_stage/new" ||
+       ! printf '%s\n' "$_bad" > "$_rb_stage/pinned" ||
+       ! printf '%s\n' "$_good" > "$_rb_stage/version" ||
+       ! rb_install_runtime; then
+        rb_unwind_runtime || _rb_keep_stage=1
+        if [ "$_rb_keep_stage" = 0 ]; then rm -rf "$_rb_stage"; fi
+        rb_log "rollback: staging / configuration failed; no successful rollback recorded"
+        return 1
+    fi
+    if ! printf '%s %s %s\n' "$_bad" "$_good" "$_rb_config_state" > "$_rb_stage/commit.tmp" ||
+       ! mv "$_rb_stage/commit.tmp" "$_rb_stage/committed" ||
+       ! mv -f "$_rb_stage/pinned" "$_d/rollback.pinned" ||
+       ! mv -f "$_rb_stage/version" "$_d/runtime_version"; then
+        rb_log "rollback: restored files but pin/version publication failed; preserving previous runtime"
+        return 1
+    fi
+    rm -rf "$_rb_stage" || rb_log "rollback: old runtime cleanup failed"
+    return 0
+}
+
 rb_do_rollback() {
     _hnc="$1"; _reason="$2"; _d=$(rb_data "$_hnc"); _r=$(rb_run "$_hnc"); _prev="$_hnc/.prev"
     _bad=$(cat "$_d/runtime_version" 2>/dev/null | tr -d ' \r\n')   # 坏的新版(升级时已写入 runtime_version)
@@ -433,77 +777,11 @@ rb_do_rollback() {
         return 0
     fi
 
-    if [ -d "$_prev/bin" ]; then
-        for _sub in bin daemon webroot; do
-            [ -d "$_prev/$_sub" ] || continue
-            rm -rf "$_hnc/${_sub}.rb" "$_hnc/${_sub}.bad" 2>/dev/null || true
-            if cp -a "$_prev/$_sub" "$_hnc/${_sub}.rb" 2>/dev/null; then
-                [ -d "$_hnc/$_sub" ] && mv -f "$_hnc/$_sub" "$_hnc/${_sub}.bad" 2>/dev/null || true
-                if mv -f "$_hnc/${_sub}.rb" "$_hnc/$_sub" 2>/dev/null; then
-                    rm -rf "$_hnc/${_sub}.bad" 2>/dev/null || true
-                else
-                    [ -d "$_hnc/${_sub}.bad" ] && mv -f "$_hnc/${_sub}.bad" "$_hnc/$_sub" 2>/dev/null || true
-                    cp -a "$_prev/$_sub/." "$_hnc/$_sub/" 2>/dev/null || true
-                fi
-            else
-                cp -a "$_prev/$_sub/." "$_hnc/$_sub/" 2>/dev/null || true
-            fi
-        done
-        [ -f "$_prev/module.prop" ] && cp -af "$_prev/module.prop" "$_hnc/module.prop" 2>/dev/null || true
-        rb_restore_cfg_snapshot "$_prev/data_cfg" "$_d"
-        chmod 755 "$_hnc/daemon/hnc_httpd/hnc_httpd" 2>/dev/null || true
-        chcon u:object_r:system_file:s0 "$_hnc/daemon/hnc_httpd/hnc_httpd" 2>/dev/null || true
-        # 拷来拷去 SELinux 上下文会变成 system_data_file, ColorOS 上 Go 进程
-        # fork+exec 这种文件报 EPERM(见 bin/hnc_runtime_sync.sh)
-        for _b in "$_hnc/bin/"*; do
-            [ -f "$_b" ] || continue
-            chmod 755 "$_b" 2>/dev/null
-            chcon u:object_r:system_file:s0 "$_b" 2>/dev/null || true
-        done
-        rb_log "rollback: restored .prev (v$_good) over v$_bad (reason=$_reason)"
+    if rb_runtime_ok "$_prev" && rb_norm_vc "$_good" && rb_norm_vc "$_bad"; then
+        rb_restore_runtime || return 1
+        if [ "$_rb_config_state" = skipped ]; then _reason="$_reason config_restore=skipped"; fi
+        rb_log "rollback: restored .prev (v$_good) over v$_bad (reason=$_reason, config=$_rb_config_state)"
         rb_write_record "$_d" "$_bad" "$_good" "$_reason" "$_at" "rolled_back"
-        printf '%s\n' "$_bad" > "$_d/rollback.pinned.tmp" 2>/dev/null \
-            && mv -f "$_d/rollback.pinned.tmp" "$_d/rollback.pinned" 2>/dev/null \
-            || printf '%s\n' "$_bad" > "$_d/rollback.pinned" 2>/dev/null || true
-        echo "$_good" > "$_d/runtime_version.tmp" 2>/dev/null \
-            && mv -f "$_d/runtime_version.tmp" "$_d/runtime_version" 2>/dev/null \
-            || echo "$_good" > "$_d/runtime_version" 2>/dev/null || true
-        # C007: 重启全部核心守护进程 —— 重新加载真实 hnc_proc.sh(覆盖沙箱 stub),
-        # 严格核验 /proc/<pid>/cmdline(或 comm)匹配后才发信号停进程, 严禁裸 kill -9 误杀复用进程。
-        rb_load_proc "$_hnc"
-        _rb_stop_list=""
-        for _pair in "watchdog.pid:hnc_watchdog" \
-                     "dpid_guard.pid:hnc_launcher" "launcher.pid:hnc_launcher" \
-                     "dpid.child.pid:hnc_dpid" "dpid.pid:hnc_dpid" \
-                     "httpd.pid:hnc_httpd" "hotspotd.pid:hotspotd"; do
-            _pf=${_pair%%:*}
-            _kw=${_pair#*:}
-            _pid=$(cat "$_r/$_pf" 2>/dev/null | tr -d ' \r\n')
-            if [ -n "$_pid" ]; then
-                if rb_verify_daemon_pid "$_pid" "$_kw"; then
-                    kill "$_pid" 2>/dev/null || true
-                    _rb_stop_list="$_rb_stop_list $_pid:$_kw"
-                elif [ -d "${HNC_PROC_ROOT:-/proc}/$_pid" ]; then
-                    rb_log "rollback: skip reused pid=$_pid in $_pf (expected $_kw)"
-                fi
-            fi
-            rm -f "$_r/$_pf" 2>/dev/null || true
-        done
-        _rb_still_alive=0
-        for _item in $_rb_stop_list; do
-            _spid=${_item%%:*}
-            kill -0 "$_spid" 2>/dev/null && { _rb_still_alive=1; break; }
-        done
-        if [ "$_rb_still_alive" -eq 1 ]; then
-            usleep 200000 2>/dev/null || sleep 1
-            for _item in $_rb_stop_list; do
-                _spid=${_item%%:*}
-                _skw=${_item#*:}
-                if rb_verify_daemon_pid "$_spid" "$_skw" && kill -0 "$_spid" 2>/dev/null; then
-                    kill -9 "$_spid" 2>/dev/null || true
-                fi
-            done
-        fi
         rb_observe_cleanup "$_d"
         return 0
     fi
@@ -536,8 +814,8 @@ rb_observe_cleanup() {
 
 case "${1:-}" in
     recover-pending) [ "$#" -eq 3 ] || exit 4; rb_recover_pending "$2" "$3"; exit $? ;;
-    snapshot) rb_snapshot "$2" "$3"; exit $? ;;
-    observe)  rb_observe "$2"; exit $? ;;
+    snapshot) [ "$#" -eq 3 ] && [ -n "$2" ] && [ -n "$3" ] || exit 4; rb_snapshot "$2" "$3"; exit $? ;;
+    observe)  [ "$#" -eq 2 ] && [ -n "$2" ] || exit 4; rb_observe "$2"; exit $? ;;
     *)
         echo "usage: $0 recover-pending <moddir> <hncdir> | snapshot <moddir> <hncdir> | observe <hncdir>" >&2
         exit 4 ;;
