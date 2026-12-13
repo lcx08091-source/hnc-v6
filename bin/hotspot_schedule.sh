@@ -28,20 +28,54 @@ LAST="$RUN/hotspot_schedule.last"
 LOG="$HNC_DIR/logs/hotspot.log"
 PS_DIR=${HNC_POWER_SUPPLY_DIR:-/sys/class/power_supply}
 MODE=run
-case "$1" in --check) MODE=check ;; --dry-run) MODE=dry ;; esac
-
+expected=""
+case "${1:-}" in
+    --check) MODE=check ;;
+    --dry-run) MODE=dry ;;
+    --edge) expected=${2:-}; [ -n "$expected" ] || exit 2 ;;
+    '') ;;
+    *) exit 2 ;;
+esac
 log() { { echo "$(date '+%Y-%m-%d %H:%M:%S') [schedule] $*" >> "$LOG"; } 2>/dev/null; }
+log_error() { log "$*"; }
 say() { [ "$MODE" = "dry" ] && echo "$*"; }
+umask 077
+export HNC_DIR
+[ ! -L "$HNC_DIR/data" ] && [ -f "$RULES" ] && [ ! -L "$RULES" ] || exit 2
+[ ! -L "$RUN" ] && [ -d "$RUN" ] || exit 2
+[ -f "$HNC_DIR/bin/tc_ownership.sh" ] && [ ! -L "$HNC_DIR/bin/tc_ownership.sh" ] || exit 2
+. "$HNC_DIR/bin/tc_ownership.sh"
+if [ "$MODE" = run ]; then
+    [ -f "$HNC_DIR/bin/hnc_compat.sh" ] && [ ! -L "$HNC_DIR/bin/hnc_compat.sh" ] || exit 2
+    HNC_COMPAT_LIB=1 . "$HNC_DIR/bin/hnc_compat.sh"
+    hnc_hotspot_lock schedule || exit 75
+fi
 
-[ -f "$RULES" ] || exit 0
-FLAT=$(tr -d '\r\n' < "$RULES" 2>/dev/null)
-get_bool() { printf '%s' "$FLAT" | grep -oE "\"$1\"[[:space:]]*:[[:space:]]*(true|false)" | head -1 | grep -oE 'true|false'; }
-get_str()  { printf '%s' "$FLAT" | grep -oE "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -1 | sed 's/.*:[[:space:]]*"//; s/"$//'; }
-
-T_ON=$(get_bool hotspot_time_enable)
-C_ON=$(get_bool hotspot_charging_only)
-if [ "$T_ON" != "true" ] && [ "$C_ON" != "true" ]; then
-    rm -f "$LAST" 2>/dev/null
+# Use only validated top-level keys from a single atomic replacement.
+get_top() {
+    local value
+    value=$(sh "$HNC_DIR/bin/hnc_json" get-top "$RULES" "$1" 2>/dev/null)
+    case $? in 0) printf '%s\n' "$value" ;; 3) printf '%s\n' "$2" ;; *) return 2 ;; esac
+}
+get_bool() {
+    local value
+    value=$(get_top "$1" false) || return 2
+    case "$value" in true|'"true"') echo true ;; false|'"false"') echo false ;; *) return 2 ;; esac
+}
+get_time() {
+    local value
+    value=$(get_top "$1" '""') || return 2
+    case "$value" in \"*\") value=${value#\"}; printf '%s\n' "${value%\"}" ;; *) return 2 ;; esac
+}
+rules_generation() { stat -c '%d:%i:%s:%Y' "$RULES" 2>/dev/null; }
+source_id=$(rules_generation) || exit 2
+T_ON=$(get_bool hotspot_time_enable) && C_ON=$(get_bool hotspot_charging_only) || exit 2
+if [ "$T_ON" = true ]; then
+    start=$(get_time hotspot_time_start) && end=$(get_time hotspot_time_end) || exit 2
+fi
+[ "$source_id" = "$(rules_generation)" ] || exit 75
+if [ "$T_ON" != true ] && [ "$C_ON" != true ]; then
+    if [ "$MODE" = run ]; then tc_regular_or_missing "$LAST" && rm -f "$LAST" || exit 1; fi
     say "schedule disabled"
     exit 0
 fi
@@ -59,11 +93,12 @@ to_min() {
 
 in_window=1
 if [ "$T_ON" = "true" ]; then
-    s=$(to_min "$(get_str hotspot_time_start)") || s=""
-    e=$(to_min "$(get_str hotspot_time_end)") || e=""
+    s=$(to_min "$start") || s=""
+    e=$(to_min "$end") || e=""
     now=$(to_min "${HNC_SCHED_NOW:-$(date +%H:%M)}") || now=""
     if [ -z "$s" ] || [ -z "$e" ] || [ -z "$now" ]; then
-        log "invalid time window start=$(get_str hotspot_time_start) end=$(get_str hotspot_time_end), ignore"
+        # 老版 --check 对非法时段按不限时处理，自动调度不得把坏配置当成整天开启。
+        [ "$MODE" != run ] || { log "invalid time window, no action"; exit 2; }
         in_window=1
     elif [ "$s" -eq "$e" ]; then
         in_window=1                                   # 开始=结束: 视为全天
@@ -75,57 +110,121 @@ if [ "$T_ON" = "true" ]; then
 fi
 
 # 充电判断: 电池状态 Charging/Full, 或任一 usb/ac/wireless 供电 online=1
+# 无法读取电源状态不能作为断电证据。
 is_charging() {
-    [ -n "$HNC_SCHED_CHARGING" ] && { [ "$HNC_SCHED_CHARGING" = "1" ]; return; }
+    local b p known=0
+    case "$HNC_SCHED_CHARGING" in 1) return 0 ;; 0) return 1 ;; '') ;; *) return 75 ;; esac
     for b in "$PS_DIR"/battery "$PS_DIR"/bms; do
         [ -r "$b/status" ] || continue
-        case "$(cat "$b/status" 2>/dev/null)" in Charging|Full) return 0 ;; esac
+        case "$(cat "$b/status" 2>/dev/null)" in
+            Charging|Full) return 0 ;;
+            Discharging|"Not charging") known=1 ;;
+        esac
     done
     for p in "$PS_DIR"/*; do
         [ -r "$p/online" ] || continue
         case "$(cat "$p/type" 2>/dev/null)" in Battery|BMS) continue ;; esac
-        [ "$(cat "$p/online" 2>/dev/null)" = "1" ] && return 0
+        case "$(cat "$p/online" 2>/dev/null)" in 1) return 0 ;; 0) known=1 ;; esac
     done
+    [ "$known" = 1 ] || return 75
     return 1
 }
 charging_ok=1
-if [ "$C_ON" = "true" ]; then is_charging && charging_ok=1 || charging_ok=0; fi
+if [ "$C_ON" = true ] && [ "$in_window" = 1 ]; then
+    is_charging
+    case $? in 0) ;; 1) charging_ok=0 ;; *) exit 75 ;; esac
+fi
 
 want=off
-[ "$in_window" = "1" ] && [ "$charging_ok" = "1" ] && want=on
+[ "$in_window" = 1 ] && [ "$charging_ok" = 1 ] && want=on
 say "time_enable=$T_ON in_window=$in_window charging_only=$C_ON charging_ok=$charging_ok want=$want"
+[ "$MODE" = check ] && { [ "$want" = on ]; exit $?; }
 
-[ "$MODE" = "check" ] && { [ "$want" = "on" ]; exit $?; }
-
-last=$(cat "$LAST" 2>/dev/null)
-if [ "$last" = "$want" ]; then
+# 一条边沿最多尝试两次。last 的 pending/failed/cancelled 只表示处理状态。
+# 手动停止会让先前的重试过期。API 重设策略会删除 last，旧任务不得把它写回来。
+read_edge() {
+    tc_regular_or_missing "$LAST" || return 1
+    [ -e "$LAST" ] || return 0
+    tc_marker_value "$LAST"
+}
+save_edge() {
+    local current
+    current=$(read_edge) && [ "$current" = "$edge" ] || return 1
+    tc_save_marker "$LAST" "$1" && [ "$(tc_marker_value "$LAST")" = "$1" ] || return 1
+    edge=$1
+}
+edge=$(read_edge) || exit 2
+read -r last state attempt previous extra <<EOF
+$edge
+EOF
+case "$last" in
+    '') say "first run: record only"
+        if [ "$MODE" = run ]; then save_edge "$want" || exit 1; fi
+        exit 0 ;;
+    on|off) ;;
+    *) exit 2 ;;
+esac
+case "$state" in
+    ''|failed|cancelled) [ "$edge" = "$last${state:+ $state}" ] || exit 2 ;;
+    pending) case "$attempt" in 1|2) ;; *) exit 2 ;; esac
+        [ -n "$previous" ] && [ -z "$extra" ] || exit 2 ;;
+    *) exit 2 ;;
+esac
+if [ "$last" = "$want" ] && [ "$state" != pending ]; then
     say "no transition (last=$last)"
     exit 0
 fi
-
-active=0
-case "$(cat "$RUN/hnc_state" 2>/dev/null)" in ACTIVE:*) active=1 ;; esac
-
+if [ "$MODE" = dry ]; then
+    active=0
+    case "$(tc_marker_value "$RUN/hnc_state")" in ACTIVE:*) active=1 ;; esac
+    case "$want:$active" in on:0) say "ACTION: start hotspot" ;; off:1) say "ACTION: stop hotspot" ;; esac
+    exit 0
+fi
 AUTO="$HNC_DIR/bin/hotspot_autostart.sh"
-if [ "$want" = "on" ] && [ "$active" = "0" ]; then
-    # 首次运行(last 为空)且不在自启模式: 不主动开, 只记录, 避免装模块/开定时的
-    # 瞬间突然把热点打开。开机自启由 hotspot_autostart.sh(--check)负责。
-    if [ -z "$last" ]; then
-        say "first run: record only"
-    elif [ "$MODE" = "dry" ]; then
-        say "ACTION: start hotspot"
-    else
-        log "transition $last -> on (window=$in_window charging=$charging_ok): start hotspot"
-        nohup sh "$AUTO" start-now >/dev/null 2>&1 &
-    fi
-elif [ "$want" = "off" ] && [ "$active" = "1" ] && [ -n "$last" ]; then
-    if [ "$MODE" = "dry" ]; then
-        say "ACTION: stop hotspot"
-    else
-        log "transition $last -> off (window=$in_window charging=$charging_ok): stop hotspot"
-        sh "$AUTO" stop >/dev/null 2>&1
+[ -f "$AUTO" ] && [ ! -L "$AUTO" ] || exit 2
+generation=$(sh "$AUTO" generation) && [ -n "$generation" ] || exit 75
+if [ -n "$expected" ] && [ "$expected" != "$generation" ] ||
+    { [ "$last" = "$want" ] && [ "$state" = pending ] && [ "$previous" != "$generation" ]; }; then
+    save_edge "$want cancelled" || exit 75
+    log "cancelled stale transition to $want"
+    exit 0
+fi
+if [ "$last" != "$want" ]; then attempt=0; fi
+[ "$attempt" -lt 2 ] || { save_edge "$want failed" || exit 1; exit 1; }
+attempt=$((attempt+1))
+[ "$source_id" = "$(rules_generation)" ] || exit 75
+save_edge "$want pending $attempt $generation" || exit 75
+
+observe() {
+    local value
+    value=$(sh "$AUTO" status --fresh 2>/dev/null) || return 75
+    case "$value" in 0) echo off ;; 1) echo on ;; *) return 75 ;; esac
+}
+retry_or_fail() {
+    # 停止命令会主动换代且已经尝试可用的方法链。不能误关之后手工重开的热点。
+    if [ "$attempt" = 2 ] || [ "${stop_sent:-0}" = 1 ]; then save_edge "$want failed" || exit 75; fi
+    log "unverified $want attempt $attempt"
+    exit 75
+}
+stop_sent=0
+observed=$(observe) || retry_or_fail
+if [ "$observed" = "$want" ]; then save_edge "$want" || exit 75; exit 0; fi
+[ "$source_id" = "$(rules_generation)" ] && [ "$edge" = "$(read_edge)" ] &&
+    [ ! -e "$HNC_DIR/data/hnc.paused" ] && [ ! -L "$HNC_DIR/data/hnc.paused" ] || exit 75
+log "transition $last -> $want (attempt=$attempt)"
+if [ "$want" = on ]; then
+    sh "$AUTO" start-now "" "" "$generation" scheduled >/dev/null 2>&1
+else
+    stop_sent=1
+    sh "$AUTO" stop >/dev/null 2>&1
+fi
+rc=$?
+if [ "$rc" = 0 ] || { [ "$rc" = 8 ] && [ "$want" = on ]; }; then
+    observed=$(observe) || retry_or_fail
+    if [ "$observed" = "$want" ]; then
+        save_edge "$want" || exit 75
+        [ "$rc" != 8 ] || log "AP enabled, sharing unverified"
+        exit 0
     fi
 fi
-
-[ "$MODE" = "dry" ] || { mkdir -p "$RUN" 2>/dev/null; echo "$want" > "$LAST.tmp" 2>/dev/null && mv -f "$LAST.tmp" "$LAST" 2>/dev/null; }
-exit 0
+retry_or_fail

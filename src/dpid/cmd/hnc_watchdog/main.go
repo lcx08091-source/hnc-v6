@@ -1604,6 +1604,7 @@ func main() {
 
 	var workers sync.WaitGroup
 	touchMainLoopStep()
+	hsSched.workers = &workers
 	workers.Go(heartbeatLoop)
 	if err := wdActionsFlushFn(actionsFile, nowFn()); err != nil {
 		logf("action stats initial flush: %v", err)
