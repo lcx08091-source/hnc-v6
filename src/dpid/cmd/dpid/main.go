@@ -72,7 +72,7 @@ func readModuleProp(hncDir string) (modVer, verCode string) {
 			continue
 		}
 		seen[p] = struct{}{}
-		b, err := os.ReadFile(p)
+		b, err := runfs.ReadRegular(p, 64<<10)
 		if err != nil {
 			continue
 		}
@@ -144,7 +144,7 @@ const (
 	apkScanRequest    = "apk_scan.request"
 	crashFlagFile     = "dpid.crashflag"
 
-	maxCrashesWindow  = 60 * time.Second
+	maxCrashesWindow  = runfs.CrashWindow
 	maxCrashesAllowed = 3
 	crashLoopCooldown = 2 * time.Minute
 
@@ -1420,7 +1420,7 @@ func runCapture(
 	if iface == "wlan0" && !isWlan0AllowedAsAP(cfg.RunDir) {
 		iface = ""
 	}
-	// main() already armed crashflag once when pr.APIface != ""; skip duplicate
+	// superviseCapture already armed crashflag once when pr.APIface != ""; skip duplicate
 	// immediate arm on first open and on normal ErrRebound hot-swaps.
 	skipNextArmCrash := iface != ""
 	if cfg.manual != nil {
@@ -1542,7 +1542,7 @@ func runCapture(
 			case <-ctxLocal.Done():
 			case <-t.C:
 				clearCrashFlag(cfg.RunDir)
-				log.Printf("capture healthy for 5m; cleared crash flag")
+				log.Printf("capture healthy for 5m; crash protection reviewed")
 			}
 		}(attemptCtx)
 
@@ -1905,7 +1905,7 @@ func idleUntilSignal(runDir string, sw *output.Writer) {
 			return
 		case <-deadline.C:
 			clearCrashFlag(runDir)
-			log.Printf("crash-loop cooldown (%s) elapsed; cleared crash flag and exiting for launcher re-evaluation", crashLoopCooldown)
+			log.Printf("crash-loop cooldown (%s) elapsed; exiting for launcher re-evaluation", crashLoopCooldown)
 			return
 		case <-tk.C:
 			_ = sw.Flush()
@@ -2171,58 +2171,6 @@ func atomicWriteBytes(path string, data []byte) error {
 
 func atomicWriteString(path, data string) error {
 	return atomicWriteBytes(path, []byte(data))
-}
-
-func armCrashFlag(runDir string) {
-	path := filepath.Join(runDir, crashFlagFile)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		log.Printf("WARN: arm crash flag: %v", err)
-		return
-	}
-	defer f.Close()
-	_, _ = fmt.Fprintf(f, "%d\n", time.Now().Unix())
-	_ = f.Sync()
-}
-
-func clearCrashFlag(runDir string) {
-	_ = os.Remove(filepath.Join(runDir, crashFlagFile))
-}
-
-func bumpStartCount(runDir string) {
-	path := filepath.Join(runDir, "dpid.start_count")
-	n := int64(0)
-	if b, err := os.ReadFile(path); err == nil {
-		if v, perr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); perr == nil {
-			n = v
-		}
-	}
-	_ = atomicWriteString(path, strconv.FormatInt(n+1, 10))
-}
-
-func checkCrashLoop(runDir string) string {
-	path := filepath.Join(runDir, crashFlagFile)
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	cutoff := time.Now().Add(-maxCrashesWindow).Unix()
-	recent := 0
-	start := 0
-	for i := 0; i <= len(b); i++ {
-		if i == len(b) || b[i] == '\n' {
-			if i > start {
-				if ts, err := strconv.ParseInt(string(b[start:i]), 10, 64); err == nil && ts >= cutoff {
-					recent++
-				}
-			}
-			start = i + 1
-		}
-	}
-	if recent >= maxCrashesAllowed {
-		return fmt.Sprintf("crash loop: %d starts in last %s", recent, maxCrashesWindow)
-	}
-	return ""
 }
 
 // 复用本机归因的开关通知。未开启时不探测后端（部分设备会执行 dumpsys），也不启动定时器。
