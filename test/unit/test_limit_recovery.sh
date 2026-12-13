@@ -515,3 +515,50 @@ if ! tc_state_run calc_class_args 10 down >/dev/null &&
     ! grep -q 'LIMIT_VERIFY=verified' "$HNC_DIR/reply" && lr_done && lr_removed; then test_pass
 else test_fail "无法读取有效校准时错误下发或留下单向变更"; fi
 mock_teardown
+
+test_start "应用归属：六份元数据为管道时，撤销、调速和直接删除均须在改内核前拒绝"
+lr_env
+unsafe_test() {
+    lr_act limit 10 2 && lr_done && lr_rates 10000kbit 2000kbit || return 1
+    : > "$MOCK_LOG"
+    for f in run/app_limits.devs run/app_qos.state run/app_qos.pending run/app_limits.tree data/app_limits.json data/app_limits.flat; do
+        path="$HNC_DIR/$f"
+        rm -f "$path" && mkfifo "$path" || return 1
+        for cmd in "clear $lr_mac" "limit $lr_mac 7 1"; do
+            rc=0
+            timeout 8 sh "$HNC_DIR/bin/apply_device_rule.sh" $cmd > "$HNC_DIR/out" 2>&1 || rc=$?
+            [ "$rc" = 1 ] && grep -q 'unsafe application ownership state' "$HNC_DIR/out" && lr_done || return 1
+        done
+        rc=0
+        timeout 8 sh "$HNC_DIR/bin/tc_manager.sh" remove wlan2 5 > "$HNC_DIR/out" 2>&1 || rc=$?
+        [ "$rc" = 14 ] && [ -p "$path" ] && lr_done && lr_rates 10000kbit 2000kbit || return 1
+        rm -f "$path" || return 1
+    done
+    ! grep -Eq 'tc\|class (del|change)|ipt\|unmark' "$MOCK_LOG"
+}
+if unsafe_test; then test_pass
+else test_fail "异常状态文件导致阻塞或误改队列 $f"; fi
+mock_teardown
+
+for lr_source in json_only pending tree_app tree_def retired; do
+    test_start "应用归属：$lr_source 条件下撤销整机限速不丢在用应用，空 DEV 可回收"
+    lr_env
+    case "$lr_source" in
+        json_only) echo '{"items":[{"mac":"AA:BB:CC:DD:EE:05","app_id":"game","down_mbps":2}]}' > "$HNC_DIR/data/app_limits.json" ;;
+        pending) echo 'wlan2 5' > "$HNC_DIR/run/app_qos.pending" ;;
+        tree_app) echo 'APP wlan2 1:5 1:9001' > "$HNC_DIR/run/app_limits.tree" ;;
+        tree_def) echo 'DEF wlan2 1:5 1:9e05' > "$HNC_DIR/run/app_limits.tree" ;;
+        retired) echo 'DEV wlan2 5 5 192.168.43.5' > "$HNC_DIR/run/app_limits.tree" ;;
+    esac
+    if lr_act limit 10 2 && lr_done && lr_rates 10000kbit 2000kbit &&
+        rm -f "$HNC_DIR/run/app_limit.dirty" && lr_act clear && lr_done; then
+        if [ "$lr_source" = retired ]; then
+            if lr_removed && ! echo "$lr_out" | grep -q 'app_limits_pending'; then test_pass
+            else test_fail "空 DEV 行不应保留活动"; fi
+        elif lr_rates 1000mbit 1000mbit && [ -f "$HNC_DIR/marked" ] &&
+            [ -f "$HNC_DIR/run/app_limit.dirty" ] && echo "$lr_out" | grep -q 'app_limits_pending=1' &&
+            ! grep -Eq 'tc\|class del .*classid 1:5|ipt\|unmark' "$MOCK_LOG"; then test_pass
+        else test_fail "丢失共享父类、MARK 或下游通知 $lr_out"; fi
+    else test_fail "调速或撤销失败 $lr_out"; fi
+    mock_teardown
+done

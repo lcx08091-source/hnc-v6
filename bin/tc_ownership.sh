@@ -135,11 +135,43 @@ tc_app_state_safe() {
 
 tc_app_states_safe() {
     local base=$1 path
-    for path in "$base/run/app_qos.state" "$base/run/app_qos.pending" \
-        "$base/run/app_limits.devs" "$base/run/app_limits.tree" \
-        "$base/data/app_limits.flat" "$base/data/app_limits.json"; do
+    [ ! -L "$base" ] && [ ! -L "$base/run" ] && [ ! -L "$base/data" ] || return 1
+    for path in "$base/data/app_limits.flat" "$base/data/app_limits.json"; do
         tc_app_state_safe "$path" || return 1
     done
+    tc_app_recorded_parent "$base/run"
+}
+
+# 返回 0 为存在，1 为确定没有，2 为未知。待补挂与现有子树共同保留父类。
+# DEV 行可能仅是已退役的父级记录，只有 APP / DEF 表示子类仍在。
+# 省略设备和 cid 时仅核验全部行格式，对齐 HTTPD readAppOwners。可读旧接口名
+# 不代表能写入它，修改前仍需 tc_valid_iface、代次和内核对象归属。
+tc_app_recorded_parent() {
+    local run=$1 dev=${2:-} cid=${3:-} path
+    [ ! -L "$run" ] || return 2
+    set --
+    for path in "$run/app_qos.state" "$run/app_qos.pending" "$run/app_limits.devs" "$run/app_limits.tree"; do
+        tc_app_state_safe "$path" || return 2
+        [ ! -s "$path" ] || set -- "$@" "$path"
+    done
+    if [ "$#" = 0 ]; then [ -z "$dev$cid" ]; return $?; fi
+    local status
+    status=$(awk -v d="$dev" -v c="$cid" '
+        function valid(f,i) {
+            return length(f)<=32 && f~/^[a-zA-Z0-9_]([a-zA-Z0-9_:-]|[.][a-zA-Z0-9_:-])*$/ && i~/^([2-9]|[1-9][0-9]|100)$/
+        }
+        {gsub(/[\r\v\f]/," ")}
+        !NF {next}
+        FILENAME~/\/app_limits[.]tree$/ {
+            if ($1=="DEV" && NF==5 && valid($2,$3) && $4~/^[+]?[0-9]+$/ && $4+0==($3==100 ? 1 : $3+0)) next
+            if (NF!=4 || ($1!="APP" && $1!="DEF") || $3!~/^1:/ || !valid($2,substr($3,3))) exit 2
+            if ($2==d && $3=="1:" c) found=1
+            next
+        }
+        NF!=2 || !valid($1,$2) {exit 2}
+        $1==d && $2==c {found=1}
+        END {print found+0}' "$@") || return 2
+    [ -z "$dev$cid" ] || [ "$status" = 1 ]
 }
 
 # 目标位于调用方独占的临时目录，禁止覆盖已有文件。原文件在读取过程
@@ -177,6 +209,12 @@ tc_app_prepare_inputs() {
     for file in app_limits.devs app_limits.tree app_qos.state app_qos.pending; do
         tc_app_state_copy "$HNC_DIR/run/$file" "$dir/$file" || return 1
     done
+    tc_app_recorded_parent "$dir" || return 1
+    if [ ! -e "$dir/app_limits.flat" ] && [ ! -e "$dir/app_limits.json" ]; then
+        [ ! -L "$dir/limits" ] && [ ! -e "$dir/limits" ] &&
+            (umask 077; set -C; : > "$dir/limits")
+        return $?
+    fi
     [ ! -L "$dir/limits" ] && [ ! -e "$dir/limits" ] &&
         (umask 077; set -C; HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/tc_restore_plan.sh" - --app-limits "$dir" > "$dir/limits") || return 1
     [ ! -s "$dir/limits" ] || [ -f "$dir/app_limits.flat" ]

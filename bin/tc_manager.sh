@@ -611,19 +611,17 @@ _mark_for_class_id() {
 # 修改设备叶子前还需检查真实的直接子类，读不到时保护现状。
 APP_QOS_STATE="$HNC_DIR/run/app_qos.state"
 APP_LIMITS_DEVS="$HNC_DIR/run/app_limits.devs"
-app_qos_owns_class() {
-    [ -f "$APP_QOS_STATE" ] || return 1
-    grep -qx "$1 $2" "$APP_QOS_STATE" 2>/dev/null
-}
-app_limits_owns_class() {
-    [ -f "$APP_LIMITS_DEVS" ] || return 1
-    grep -qx "$1 $2" "$APP_LIMITS_DEVS" 2>/dev/null
-}
+TC_VERIFY_CHILDREN=0
+TC_CHILDREN_UNKNOWN=0
 subclasses_own_class() {
-    app_qos_owns_class "$1" "$2" && return 0
-    app_limits_owns_class "$1" "$2" && return 0
-    local classes
-    classes=$(tc_dump_dev class "$1") || return 0
+    local classes status=0
+    # 同一持锁的应用事务在拆除最后一层后先补叶再清状态。
+    # 仅此路径按实际子类决定；其它时刻 pending 和子树记录也保护父类。
+    if [ "$TC_VERIFY_CHILDREN" != 1 ]; then
+        tc_app_recorded_parent "$HNC_DIR/run" "$1" "$2" || status=$?
+        [ "$status" = 1 ] || return 0
+    fi
+    classes=$(tc_dump_dev class "$1") || { TC_CHILDREN_UNKNOWN=1; return 0; }
     printf '%s\n' "$classes" | awk -v p="1:$2" '
         $1=="class" && $2=="htb" && $4=="parent" && $5==p{found=1}
         END{exit !found}'
@@ -2154,7 +2152,8 @@ set_delay() {
 # 只有回读确认本设备类和过滤器已消失，才释放设备归属和二级队列记录。
 tc_forget_device_state() {
     local iface=$1 cid=$2 file temp
-    for file in "$APP_QOS_STATE" "$APP_LIMITS_DEVS" "$HNC_DIR/run/app_limits.tree"; do
+    tc_app_states_safe "$HNC_DIR" || return 1
+    for file in "$APP_QOS_STATE" "$HNC_DIR/run/app_qos.pending" "$APP_LIMITS_DEVS" "$HNC_DIR/run/app_limits.tree"; do
         [ -f "$file" ] || continue
         temp=$(tc_marker_temp "$file") || return 1
         awk -v dev="$iface" -v c="$cid" '
@@ -2229,7 +2228,7 @@ tc_repair_extra() {
                 # 不能凭主口的 MAC / 地址或上传降级回执推断另一条 police 已生效。
                 if gt0 "$up"; then
                     mid=$(_mark_for_class_id "$cid")
-                    plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$dev" --repairs) || return 1
+                    plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$dev" --repairs-app) || return 1
                     row=$(tc_repair_row_for "$plan" "$mid") || return 1
                     set -- $row
                     [ "$2" = "${HNC_CLIENT_MAC:-}" ] && [ "$4" != - ] &&
@@ -2268,7 +2267,7 @@ EOF
 }
 
 tc_repair_limit_row() {
-    local iface=$1 mid=$2 mac=$3 ip=$4 down=$5 up=$6 shared=$7 replay=$8 cid apps=0
+    local iface=$1 mid=$2 mac=$3 ip=$4 down=$5 up=$6 shared=$7 replay=$8 cid apps=$9
     local HNC_CLIENT_MAC="$mac" HNC_SKIP_INNER_V6_SYNC=0
     cid=$(_class_id_for_mark "$mid")
     # 应用子树可能正在撤销，除配置外仍检查现存子类。不能据修复记录删共享队列。
@@ -2292,15 +2291,14 @@ tc_repair_limit_row() {
         sh "$HNC_DIR/bin/iptables_manager.sh" mark "$ip" "$mac" "$mid" >> "$LOG" 2>&1 &&
             set_limit "$iface" "$mid" "$down" "$up" "$ip" >> "$LOG" 2>&1 || return 1
     fi
-    if [ "$apps" = 1 ] || { [ -s "$HNC_DIR/data/app_limits.flat" ] &&
-        awk -v m="$mac" 'tolower($1)==m && $3+0>0{ok=1} END{exit !ok}' "$HNC_DIR/data/app_limits.flat"; }; then
+    if [ "$apps" = 1 ]; then
         tc_save_marker "$HNC_DIR/run/app_limit.dirty" "" || return 1
     fi
 }
 
 tc_repair_row_for() {
     printf '%s\n' "$1" | awk -v mid="$2" '
-        $1=="repair" && $3==mid && NF==10 {n++; print}
+        $1=="repair" && $3==mid && NF==11 {n++; print}
         END {exit n!=1}'
 }
 
@@ -2321,7 +2319,7 @@ tc_repair_one() {
     mac=${ticket% *}
     [ "$ticket" = "$mac $mid" ] && printf '%s\n' "$mac" | grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || return 1
     [ -z "$expected" ] || [ "$expected" = "$mac" ] || return 1
-    plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --repairs) || return 1
+    plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --repairs-app) || return 1
     row=$(tc_repair_row_for "$plan" "$mid") || return 1
     tc_lock_verify && [ "$idx" = "$(tc_ifindex "$iface")" ] && [ "$state" = "$(tc_repair_state "$iface")" ] &&
         [ "$ticket" = "$(tc_marker_value "$path")" ] && [ "$inode" = "$(stat -c '%d:%i' "$path")" ] || return 1
@@ -2333,8 +2331,9 @@ tc_repair_one() {
             $1=="device" && $2==m && $3==i && !$11 && $5+$6+$7+$8+$9+$10>0 {ok=1}
             END{exit !ok}' || return 1
     fi
-    tc_repair_limit_row "$iface" "$mid" "$2" "$4" "$5" "$6" "$7" "$replay" || return 1
-    current=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --repairs) || return 1
+    tc_repair_limit_row "$iface" "$mid" "$2" "$4" "$5" "$6" "$7" "$replay" "${11}" || return 1
+    tc_app_states_safe "$HNC_DIR" || return 1
+    current=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --repairs-app) || return 1
     [ "$row" = "$(tc_repair_row_for "$current" "$mid")" ] &&
         tc_lock_verify && [ "$idx" = "$(tc_ifindex "$iface")" ] && [ "$state" = "$(tc_repair_state "$iface")" ] &&
         [ "$inode" = "$(stat -c '%d:%i' "$path")" ] &&
@@ -2547,6 +2546,14 @@ cleanup_tc() {
 
 tc_action_lock() {
     if tc_lock_enter "$1"; then
+        case "$1" in
+            set_limit|remove|repair_limit|restore|ensure_class|set_sqm|set_delay)
+                if ! tc_app_states_safe "$HNC_DIR"; then
+                    log_error "unsafe application ownership state: $1"
+                    tc_action_unlock
+                    exit 14
+                fi ;;
+        esac
         case "$1" in cleanup|ensure_ingress|set_uplink_police) ;; *) tc_load_qos "$HNC_DIR" || log_error "QoS settings unavailable" ;; esac
         return 0
     fi
@@ -2682,7 +2689,7 @@ case "$1" in
             rc=12
         fi
         gate_unlock
-        tc_snapshot_async "${2:-$(head -n 1 "$HNC_DIR/run/iface.cache" 2>/dev/null)}"
+        tc_snapshot_async "${2:-$(tc_marker_value "$HNC_DIR/run/iface.cache")}"
         tc_action_unlock
         # HNC-07：释放锁后再通知重放根带宽，且新一代接口不能接收旧的完成凭证。
         if [ "$RESTORE_NOTIFY" = 1 ] && { [ "$rc" -eq 0 ] || [ "$rc" -eq 8 ]; }; then
@@ -2778,9 +2785,13 @@ case "$1" in
             [ "$_ec_try" -ge 12 ] && exit 12
             usleep 250000 2>/dev/null || sleep 0.25 2>/dev/null || sleep 1
         done
+        if [ "${_HNC_TC_PARENT:-}" = 1 ] && tc_lock_verify; then
+            case "$_HNC_TC_OWNER" in *" app_qos "*|*" app_limits "*) TC_VERIFY_CHILDREN=1 ;; esac
+        fi
         _validate_mark_id "$3" && tc_valid_iface "$2" && [ "$2" != "$IFB_IFACE" ] &&
             tc_valid_client_ip "$4" && ensure_device_class "$2" "$(_class_id_for_mark "$3")" "$4"
         rc=$?
+        [ "$TC_CHILDREN_UNKNOWN" = 0 ] || rc=14
         tc_action_unlock
         exit $rc ;;
     set_uplink_police)
