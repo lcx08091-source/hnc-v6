@@ -93,6 +93,9 @@ function effLine(d) {
   var srcHtml = src && !(e.reason === 'manual' && w === '不限速') ? '<span class="src">· 来自' + esc(src) + '</span>' : '';
   var status = policyState(d);
   var note = '';
+  if (e.reason === 'quota' && d.quota && d.quota.preserved === true && d.quota.state === 'unknown') {
+    note += '<div class="note warn">上次执行的配额规则暂保留，当前用量待核实。</div>';
+  }
   if (e.blocked_pending_release === true) note += '<div class="note warn">后续规则尚未完整下发，仍保持断网</div>';
   if (e.apply_error) note += '<div class="note err">' + esc(e.apply_error) + '</div>';
   if (e.observation_available !== false && !d.sim && e.observed) {
@@ -107,7 +110,10 @@ function quotaPct(q) {
 }
 function policyBadges(d) {
   var b = '', q = d.quota, e = d.eff;
-  if (q && q.state === 'exceeded') b += '<span class="badge b-red">超配额 · ' + policyState(d, true) + '</span>';
+  if (q && q.state === 'exceeded') b += '<span class="badge b-red">已达配额 · ' + policyState(d, true) + '</span>';
+  else if (q && q.state === 'unknown' && q.preserved === true) b += '<span class="badge b-warn">配额规则暂保留 · 待核实</span>';
+  else if (q && q.history_status === 'partial') b += '<span class="badge b-warn">配额 · 部分记录</span>';
+  else if (q && q.history_status === 'unavailable') b += '<span class="badge b-warn">配额 · 历史不可用</span>';
   else if (q && q.state === 'warn') b += '<span class="badge b-warn">配额 ' + Math.round(quotaPct(q)) + '%</span>';
   if (e && e.reason === 'schedule') b += '<span class="badge b-acc">时段 · ' + policyState(d) + '</span>';
   if (e && e.blocked_pending_release) b += '<span class="badge b-warn">仍保持断网</span>';
@@ -123,27 +129,50 @@ function dFold(key, color, title, summary, body) {
   return '<div class="ctrl dfold' + (S.open[key] ? ' open' : '') + '" data-foldkey="' + esc(key) + '"><button class="ctrl-t dfold-h" data-act="fold" data-key="' + esc(key) + '"><i style="background:' + color + '"></i><span class="dft">' + title + '</span><span class="dfs">' + summary + '</span>' + ico('chev', 'chev') + '</button>' +
     '<div class="fold"><div><div class="fold-in dfold-in">' + body + '</div></div></div></div>';
 }
-function qBar(label, used, limGB) {
+function qBar(label, used, limGB, incomplete) {
+  if (incomplete) {
+    var known = incomplete === 'partial' && num(used) > 0 ? '已记录 ' + bytes(used) : '待核实';
+    return '<div class="qrow"><div class="h"><span class="k">' + label + '</span><span class="v">' + known + ' / ' + String(num(limGB)) + ' GB</span></div></div>';
+  }
   var lim = num(limGB) * GB, p = lim ? num(used) / lim * 100 : 0;
   return '<div class="qrow"><div class="h"><span class="k">' + label + '</span><span class="v">' + bytes(used) + ' / ' + String(num(limGB)) + ' GB · ' + Math.round(p) + '%</span></div><div class="pbar' + (p >= 100 ? ' over' : p >= 80 ? ' warn' : '') + '"><i style="width:' + clamp(p, 0, 100).toFixed(1) + '%"></i></div></div>';
 }
 function quotaFold(d) {
   var q = d.quota, key = 'q-' + d.mac, act = q && q.action === 'block' ? 'block' : 'throttle';
-  var sum2 = !q ? '未设置' : [num(q.daily_gb) ? '每日 ' + String(num(q.daily_gb)) + ' GB' : '', num(q.monthly_gb) ? '每月 ' + String(num(q.monthly_gb)) + ' GB' : ''].filter(Boolean).join(' · ') + (q.state === 'exceeded' ? ' · 已超' : q.state === 'warn' ? ' · 快用完' : '');
-  var body = '';
+  var sum2 = '未设置', body = '';
   if (q) {
-    if (num(q.daily_gb)) body += qBar('今日', q.used_today, q.daily_gb);
-    if (num(q.monthly_gb)) body += qBar('本月' + (num(q.billing_day) > 1 ? '（' + num(q.billing_day) + ' 号起）' : ''), q.used_month, q.monthly_gb);
+    var preserved = q.state === 'unknown' && q.preserved === true;
+    var history = q.history_status === 'partial' ? '部分记录' : q.history_status === 'unavailable' ? '历史不可用' : '';
+    var incomplete = history ? q.history_status : q.state === 'unknown' ? 'unknown' : '';
+    var status = q.state === 'exceeded' ? '已达配额' : preserved ? '规则暂保留' : history || (q.state === 'warn' ? '快用完' : '');
+    sum2 = [num(q.daily_gb) ? '每日 ' + String(num(q.daily_gb)) + ' GB' : '',
+      num(q.monthly_gb) ? '每月 ' + String(num(q.monthly_gb)) + ' GB' : '', status].filter(Boolean).join(' · ');
+    if (history || preserved) {
+      var detail = preserved ? '上次执行的配额规则暂保留，当前用量待核实。' :
+        history === '部分记录' ? '仅列出已记录的用量，暂不计算占比。' : '当前用量待核实。';
+      body += '<div class="note warn">' + (history ? history + ' · ' : '') + detail + '</div>';
+    }
+    if (num(q.daily_gb)) body += qBar('今日', q.used_today, q.daily_gb, incomplete);
+    if (num(q.monthly_gb)) body += qBar('本月' + (num(q.billing_day) > 1 ? '（' + num(q.billing_day) + ' 号起）' : ''), q.used_month, q.monthly_gb, incomplete);
     if (q.state === 'exceeded') {
       var state = policyState(d, true);
       var what = act === 'block' ? '断网' : '限速 ↓' + (mbpsToMBs(q.throttle_mbps) || '默认') + ' / ↑' + (mbpsToMBs(q.throttle_up_mbps) || '默认') + ' MB/s';
-      var per = q.exceeded_period === 'monthly' ? '本月' : '今日';
-      body += '<div class="note ' + (state === '执行失败' ? 'err' : 'warn') + '">' + per + '用量超额 · 目标' + what + ' · ' + state + '</div>';
+      var per = q.exceeded_period === 'monthly' ? '本月' : q.exceeded_period === 'daily' ? '今日' : '';
+      body += '<div class="note ' + (state === '执行失败' ? 'err' : 'warn') + '">' + per + '已达配额 · 目标' + what + ' · ' + state + '</div>';
     }
   }
+  // 把会增减的状态行放在同一节点内。依次复用同级 div 会把编辑中的表单误认成提示行。
+  var id = 'quota-progress-' + d.mac, saved = q ? act : 'unset', selected = act;
+  // 仅刷新用量时保留这个设备的超额动作草稿。已保存的动作改变或配额被删除时按读回值重置。
+  var previous = typeof document !== 'undefined' && document.getElementById(id);
+  if (previous && previous.getAttribute('data-q-saved') === saved) {
+    var choice = previous.parentElement.querySelector('[data-seg="q-act"] button.on');
+    if (choice) selected = choice.getAttribute('data-v') === 'block' ? 'block' : 'throttle';
+  }
+  body = '<div id="' + esc(id) + '" data-q-saved="' + saved + '" style="display:contents">' + body + '</div>';
   body += '<div class="grid2"><label class="field">每日上限<span class="box"><input type="number" inputmode="decimal" min="0" max="1000000" step="any" placeholder="不限" data-f="q-daily" value="' + (q && num(q.daily_gb) ? String(num(q.daily_gb)) : '') + '"><span class="u">GB</span></span></label>' +
     '<label class="field">每月上限<span class="box"><input type="number" inputmode="decimal" min="0" max="10000000" step="any" placeholder="不限" data-f="q-month" value="' + (q && num(q.monthly_gb) ? String(num(q.monthly_gb)) : '') + '"><span class="u">GB</span></span></label></div>' +
-    seg('q-act', [['throttle', '超额后限速'], ['block', '超额后断网']], act, 'small') +
+    seg('q-act', [['throttle', '超额后限速'], ['block', '超额后断网']], selected, 'small') +
     '<div class="grid2"><label class="field">超额后下行<span class="box"><input type="number" inputmode="decimal" min="0" step="0.000125" placeholder="默认" data-f="q-thr" value="' + (q ? mbpsToMBs(q.throttle_mbps) : '') + '"><span class="u">MB/s</span></span></label>' +
     '<label class="field">超额后上行<span class="box"><input type="number" inputmode="decimal" min="0" step="0.000125" placeholder="默认" data-f="q-thr-up" value="' + (q ? mbpsToMBs(q.throttle_up_mbps) : '') + '"><span class="u">MB/s</span></span></label></div>' +
     '<div class="note">每日 0 点与每月计费日重算配额。上行留空默认取下行的一半，最低 0.008 MB/s。' + (d.sim ? '模拟设备只改模拟状态。' : '') + '</div>' +
@@ -1226,7 +1255,9 @@ function rollNum(el, str, unit) {
 }
 function shapeOf() { return [S.devLoaded, S.devicesStale, S.rulesStale, S.appLimitsStale].join(':') + '|' + S.devices.map(function (d) { return [d.mac, d.ip, d.merge ? d.merge.old_mac + '/' + d.merge.score : '', d.vpn ? d.vpn.level : '', d.rmac ? 1 : 0, d.mergedInto, d.mergedFrom || '', d.mergedFromName || '', d.autoInhFrom || '', d.iface || '', d.online ? 1 : 0, d.blocked ? 1 : 0, d.down, d.up, d.targetUp, d.delay, d.jitter, d.loss, d.sqm ? 1 : 0, d.wl ? 1 : 0, d.appQos ? 1 : 0, d.name, d.limitMode, d.delayMode, d.limitPending, d.delayPending, d.applyError, d.sim ? 1 : 0,
   /* HNC-04: 新增的下发/核验状态也要进签名, 否则设备卡不会随状态变化重绘 */
-  d.eff ? [d.eff.reason, d.eff.blocked ? 1 : 0, d.eff.down_mbps, d.eff.up_mbps, d.eff.apply_error || '', d.eff.apply_state || '', d.eff.applied ? 1 : 0, d.eff.verified ? 1 : 0, d.eff.pending_sync ? 1 : 0, d.eff.blocked_pending_release, d.eff.observation_available, JSON.stringify(d.eff.observed), JSON.stringify(d.eff.steps)].join(',') : '', d.quota ? [d.quota.state, d.quota.applied ? 1 : 0, d.quota.daily_gb, d.quota.monthly_gb, d.quota.action, d.quota.throttle_mbps, d.quota.throttle_up_mbps, d.quota.triggered ? 1 : 0, d.quota.apply_state || '', d.quota.verified ? 1 : 0, d.quota.pending_sync ? 1 : 0].join(',') : '',
+  d.eff ? [d.eff.reason, d.eff.blocked ? 1 : 0, d.eff.down_mbps, d.eff.up_mbps, d.eff.apply_error || '', d.eff.apply_state || '', d.eff.applied ? 1 : 0, d.eff.verified ? 1 : 0, d.eff.pending_sync ? 1 : 0, d.eff.blocked_pending_release, d.eff.observation_available, JSON.stringify(d.eff.observed), JSON.stringify(d.eff.steps)].join(',') : '', d.quota ? [d.quota.state, d.quota.applied ? 1 : 0, d.quota.daily_gb, d.quota.monthly_gb, d.quota.action, d.quota.throttle_mbps, d.quota.throttle_up_mbps, d.quota.triggered, d.quota.apply_state || '', d.quota.verified ? 1 : 0, d.quota.pending_sync ? 1 : 0,
+    d.quota.used_today, d.quota.used_month, d.quota.billing_day, d.quota.exceeded_period, d.quota.apply_error,
+    d.quota.history_status, d.quota.history_reason, d.quota.preserved].join(',') : '',
   d.sched ? JSON.stringify(d.sched.windows) + ',' + d.sched.active_window_index : '', d.atl.map(function (x) { return x.app_id + (x.exhausted ? '!' : '') + x.minutes; }).join(','), d.cblocks.map(function (x) { return x.category; }).join(','), typeof v6DeviceShapeSig === 'function' ? v6DeviceShapeSig(d) : ''].join(':'); }).join('|'); }
 function refreshCard(mac) {
   var d = devBy(mac); if (!d) return;
