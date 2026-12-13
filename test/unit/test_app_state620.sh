@@ -300,3 +300,46 @@ if ! app620_run qos && app620_untouched && cmp -s "$ar/app_qos.state" "$HNC_DIR/
     [ ! -e "$ar/app_qos.pending" ] && ! app620_run qos teardown lo 6 && app620_untouched; then test_pass
 else test_fail "回收对象越界或未处理完就清场，rc=$app620_rc"; fi
 mock_teardown
+
+# 旧版可能只有设备表，没有树明细。每次重试仍以当轮的内核类和精确过滤器证明归属。
+for fault in unreadable foreign leaf; do
+    test_start "单口应用撤销中断时保留旧设备表，恢复后补叶并清理 ($fault)"
+    app620_seed
+    app620_rules
+    if ! app620_run limits || ! grep -q 'class htb 1:9001 parent 1:5 ' "$ac"; then
+        test_fail "未建立初始应用子树"
+        mock_teardown
+        continue
+    fi
+    rm -f "$aj" "$af" "$ar/app_limits.tree"
+    cp "$ar/app_limits.devs" "$HNC_DIR/old"
+    : > "$MOCK_LOG"
+    case "$fault" in
+        unreadable) echo '^class show dev wlan2$' > "$HNC_DIR/app-tc.reject" ;;
+        foreign) echo 'class htb 1:9012 parent 1:5 prio 1 rate 1Mbit ceil 1Mbit' >> "$ac" ;;
+        leaf) echo '^qdisc .* dev wlan2 parent 1:5 ' > "$HNC_DIR/app-tc.reject" ;;
+    esac
+    if app620_run limits || [ "$app620_rc" != 14 ] || ! cmp -s "$ar/app_limits.devs" "$HNC_DIR/old" ||
+        [ ! -f "$ar/app_limit.dirty" ] || [ -e "$ar/tc_action.lock" ]; then
+        test_fail "异常被吞掉或丢失唯一设备凭据，rc=$app620_rc"
+        mock_teardown
+        continue
+    fi
+    case "$fault" in
+        unreadable)
+            grep -qx 'tc|class show dev wlan2' "$MOCK_LOG" &&
+            grep -q 'class htb 1:9001 parent 1:5 ' "$ac" ;;
+        foreign)
+            grep -q 'class htb 1:9012 parent 1:5 ' "$ac" &&
+            ! grep -Eq '^tc\|(class|filter|qdisc) (del|add|replace|change) ' "$MOCK_LOG" &&
+            sed -i '/1:9012 /d' "$ac" ;;
+        leaf)
+            ! grep -q 'class htb 1:9001 ' "$ac" && grep -qx 'DEV wlan2 5 5 -' "$ar/app_limits.tree" ;;
+    esac && rm -f "$HNC_DIR/app-tc.reject" &&
+    app620_run limits &&
+    ! grep -Eq 'class htb 1:(9001|9e05) ' "$ac" && grep -q ' parent 1:5$' "$HNC_DIR/app-tc.leaves" &&
+    [ ! -e "$ar/app_limits.devs" ] && [ ! -e "$ar/app_limits.tree" ] &&
+    [ ! -e "$ar/app_limit.dirty" ] && [ ! -e "$ar/app_limits.applied.sig" ] &&
+    test_pass || test_fail "未命中预设故障或恢复后未完整撤销，rc=$app620_rc"
+    mock_teardown
+done
