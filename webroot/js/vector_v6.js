@@ -1686,9 +1686,13 @@ function v6IngestVectorSync(r) {
 }
 
 /* ── 独立 REST 拉取与 SSE 实时通道管理 ── */
+var v6LeakRead, v6CockpitRead;
 function v6LoadLeakGuard(forceAccept) {
   var guardGen = (typeof api === 'object' && api) ? (api.writeGen || 0) : 0;
-  return api.get(V6_API.lgEvents, null, { timeout: 8000 }).then(function (r) {
+  if (v6LeakRead && v6LeakRead.gen === guardGen && (!forceAccept || v6LeakRead.force)) return v6LeakRead.promise;
+  var slot = v6LeakRead = { gen: guardGen, force: !!forceAccept };
+  slot.promise = api.get(V6_API.lgEvents, null, { timeout: 8000 }).then(function (r) {
+    if (v6LeakRead !== slot || !backgroundReadsAllowed()) return r;
     if (typeof api === 'object' && api && (guardGen !== api.writeGen || api.writeInFlight > 0)) return r;
     V6.apiSupported.lg = true;
     v6ApplyLeakGuardData(r, !!forceAccept);
@@ -1701,19 +1705,24 @@ function v6LoadLeakGuard(forceAccept) {
     v6RefreshDevicesBannerDom();
     return r;
   }).catch(function (e) {
-    if (e && e.status === 404) V6.apiSupported.lg = false;
+    if (v6LeakRead === slot && guardGen === api.writeGen && e && e.status === 404) V6.apiSupported.lg = false;
     return null;
-  });
+  }).then(function (r) { if (v6LeakRead === slot) v6LeakRead = null; return r; });
+  return slot.promise;
 }
 
 /* 全局轮询绝不携带单机抽屉的 scopeMac/scopeIp，彻底杜绝全局连接数被单机覆盖 */
 function v6LoadCockpitAll() {
   var guardGen = (typeof api === 'object' && api) ? (api.writeGen || 0) : 0;
+  if (v6CockpitRead && v6CockpitRead.gen === guardGen) return v6CockpitRead.promise;
+  var slot = v6CockpitRead = { gen: guardGen };
+  var finish = function () { if (slot === v6CockpitRead) v6CockpitRead = null; };
   var isStale = function () {
+    if (slot !== v6CockpitRead || !backgroundReadsAllowed()) return true;
     return typeof api === 'object' && api && (guardGen !== api.writeGen || api.writeInFlight > 0);
   };
-  return Promise.all([
-    api.get(V6_API.express, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; V6.apiSupported.v6 = true; v6ApplyExpressData(r, false); }).catch(function (e) { if (e && e.status === 404) V6.apiSupported.v6 = false; }),
+  slot.promise = Promise.all([
+    api.get(V6_API.express, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; V6.apiSupported.v6 = true; v6ApplyExpressData(r, false); }).catch(function (e) { if (!isStale() && e && e.status === 404) V6.apiSupported.v6 = false; }),
     api.get(V6_API.updateLeash, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; V6.apiSupported.v6 = true; v6ApplyLeashData(r, false); }).catch(function () {}),
     api.get(V6_API.thermo, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; V6.apiSupported.v6 = true; v6ApplyThermoData(r, false); }).catch(function () {}),
     api.get(V6_API.scalpelFlows, { scope: 'all', limit: 120 }, { timeout: 7000 }).then(function (r) { if (isStale()) return; v6ApplyScalpelData(r, false); }).catch(function () {}),
@@ -1730,24 +1739,27 @@ function v6LoadCockpitAll() {
       v6RefreshNavBadges();
       v6RefreshActiveSubviewDom();
     }
-  });
+  }).then(finish, function (e) { finish(); throw e; });
+  return slot.promise;
 }
 
 function v6StartLeakGuardSSE() {
-  if (KSU || typeof EventSource === 'undefined' || V6.sse || V6.lg.sseFailed || document.hidden || !V6.apiSupported.lg) return;
+  if (KSU || typeof EventSource === 'undefined' || V6.sse || V6.lg.sseFailed || !backgroundReadsAllowed() || !V6.apiSupported.lg) return;
   try {
     var stream = new EventSource(V6_API.lgStream);
     V6.sse = stream;
     stream.onopen = function () {
+      if (V6.sse !== stream) return;
       V6.lg.sseActive = true;
       v6UpdateStreamBadgeDom();
     };
     stream.addEventListener('ready', function () {
+      if (V6.sse !== stream) return;
       V6.lg.sseActive = true;
       v6UpdateStreamBadgeDom();
     });
     var onPayload = function (ev) {
-      if (!ev || !ev.data) return;
+      if (V6.sse !== stream || !backgroundReadsAllowed() || !ev || !ev.data) return;
       try {
         var data = JSON.parse(ev.data);
         v6PushStreamEvent(data);
@@ -1757,6 +1769,7 @@ function v6StartLeakGuardSSE() {
     stream.addEventListener('leak', onPayload);
     stream.addEventListener('snapshot', onPayload);
     stream.onerror = function () {
+      if (V6.sse !== stream) return;
       V6.lg.sseActive = false;
       try { stream.close(); } catch (_) {}
       V6.sse = null;
@@ -1783,8 +1796,9 @@ function v6StopLeakGuardSSE() {
   clearTimeout(V6.sseRetryT);
   V6.sseRetryT = 0;
   if (V6.sse) {
-    try { V6.sse.close(); } catch (_) {}
+    var closing = V6.sse;
     V6.sse = null;
+    try { closing.close(); } catch (_) {}
   }
   V6.lg.sseActive = false;
   V6.lg.sseFailed = false;
@@ -2735,8 +2749,8 @@ function v6FmtDurMs(ms) {
 }
 
 /* 零唤醒租约定时器：仅当停留在「护航 -> 本机守护」且页面可见时续租 2.5s 采样，离开即刻归零 */
-function v6SyncHostPollTimer() {
-  var shouldPoll = (typeof S !== 'undefined' && S.page === 'vector' && V6.subtab === 'host' && !document.hidden);
+function v6SyncHostPollTimer(forceStop) {
+  var shouldPoll = !forceStop && backgroundReadsAllowed() && (typeof S !== 'undefined' && S.page === 'vector' && V6.subtab === 'host' && !document.hidden);
   if (!shouldPoll) {
     if (V6.host.pollTimer) {
       clearInterval(V6.host.pollTimer);
@@ -2746,7 +2760,7 @@ function v6SyncHostPollTimer() {
   }
   if (!V6.host.pollTimer) {
     V6.host.pollTimer = setInterval(function () {
-      if (typeof S === 'undefined' || S.page !== 'vector' || V6.subtab !== 'host' || document.hidden) {
+      if (!backgroundReadsAllowed() || S.page !== 'vector' || V6.subtab !== 'host') {
         clearInterval(V6.host.pollTimer);
         V6.host.pollTimer = 0;
         return;
@@ -2760,6 +2774,7 @@ function v6SyncHostPollTimer() {
 
 function v6LoadHostTraffic(manual) {
   if (V6.host.trafficLoading && !manual) return Promise.resolve();
+  var seq = V6.host.trafficSeq = (V6.host.trafficSeq || 0) + 1;
   V6.host.trafficLoading = true;
   if (manual) V6.host.trafficErr = '';
   var sortKey = V6.host.mode === 'traffic' ? 'bg_bytes' : 'rate';
@@ -2771,6 +2786,7 @@ function v6LoadHostTraffic(manual) {
     limit: 100
   };
   return api.get(V6_API.localTraffic, qParams, { timeout: 8000 }).then(function (r) {
+    if (seq !== V6.host.trafficSeq) return null;
     V6.host.trafficLoading = false;
     V6.host.trafficLoadedAt = Date.now();
     V6.host.trafficErr = '';
@@ -2796,6 +2812,7 @@ function v6LoadHostTraffic(manual) {
     }
     return r;
   }).catch(function (e) {
+    if (seq !== V6.host.trafficSeq) return null;
     V6.host.trafficLoading = false;
     V6.host.trafficErr = errText(e);
     if (S.page === 'vector' && V6.subtab === 'host') {
@@ -2996,13 +3013,13 @@ function v6PauseHostAppSheetTimer() {
 
 function v6StartHostAppSheetTimer() {
   v6PauseHostAppSheetTimer();
-  if (!V6.host.appSheet.open || document.hidden) return;
+  if (!V6.host.appSheet.open || !backgroundReadsAllowed()) return;
   V6.host.appSheet.timer = setInterval(function () {
-    if (!V6.host.appSheet.open || document.hidden) {
+    if (!V6.host.appSheet.open || !backgroundReadsAllowed()) {
       v6PauseHostAppSheetTimer();
       return;
     }
-    v6FetchHostAppFlows();
+    if (!V6.host.appSheet.loading) v6FetchHostAppFlows();
   }, 2500);
 }
 
@@ -5031,10 +5048,10 @@ function v6StopScalpelTimer() {
 
 function v6StartScalpelTimer() {
   v6StopScalpelTimer();
-  if (!V6.scalpel.open || document.hidden) return;
+  if (!V6.scalpel.open || !backgroundReadsAllowed()) return;
   V6.scalpel.timer = setInterval(function () {
-    if (!V6.scalpel.open || V6.scalpel.paused || document.hidden) return;
-    v6FetchScalpelFlows();
+    if (!V6.scalpel.open || !backgroundReadsAllowed()) { v6StopScalpelTimer(); return; }
+    if (!V6.scalpel.paused && !V6.scalpel.loading) v6FetchScalpelFlows();
   }, 2000);
 }
 
@@ -6655,6 +6672,8 @@ function v6BootInit() {
     v6RefreshSummarySilent();
   }
   v6EnsureLeakStream();
+  if (V6.scalpel.open) v6StartScalpelTimer();
+  if (V6.host.appSheet.open) v6StartHostAppSheetTimer();
 }
 
 function v6OnPollTick(tickN) {
@@ -6668,7 +6687,8 @@ function v6OnPollTick(tickN) {
 }
 
 function v6OnVisibility(hidden) {
-  v6SyncHostPollTimer();
+  hidden = hidden || !backgroundReadsAllowed();
+  v6SyncHostPollTimer(hidden);
   if (hidden) {
     v6StopLeakGuardSSE();
     v6StopScalpelTimer();

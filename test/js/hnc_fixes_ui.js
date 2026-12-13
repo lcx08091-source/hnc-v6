@@ -554,6 +554,15 @@ cases['diagnostics-observations'] = function () {
     const body = d.dpvRenderCardHtml(report, false);
     assert(report.summary.hitting_count === 1 && report.summary.rule_ready_count === 1 && body.includes('队列命中 1 台 · 规则就绪 1 台'), '新旧 API 均应区分规则就绪与队列实际命中');
   }
+  for (const reason_code of ['uplink_pending', 'sqm_down_only', 'netem_down_only', 'tc_up_read_failed', 'police_counter_unavailable']) {
+    const report = d.dpvNormalize({ ...raw, reason_code, devices: [{
+      ...dev, reason_code, verdict: 'unavailable', down_observed_kbps: 1200, up_observed_kbps_ready: true, up_observed_kbps: 9000
+    }] });
+    const device = d.dpvNormalize(report).devices[0];
+    assert(device.down_observed_ready && !device.up_observed_ready, '保留明确可读的下行，不虚报上行 ' + reason_code);
+    const body = d.dpvRenderDeviceItemHtml(device, 'ap0');
+    assert(body.includes('1.200 Mbps') && !body.includes('9.000 Mbps') && d.dpvSummaryState(report).text === '上行待核验', '方向核验状态 ' + reason_code);
+  }
   for (const reason_code of ['baseline', 'pending_sync', 'tc_read_failed']) {
     const verdict = reason_code === 'tc_read_failed' ? 'unavailable' : 'idle';
     const report = d.dpvNormalize({ ...raw, devices: [{ ...dev, reason_code, verdict, down_observed_kbps: 55000 }] });
@@ -792,6 +801,34 @@ cases['usage-period-unavailable'] = async function () {
   assert(el.textContent.includes('30'), '重读后恢复新周期数据');
 };
 
+cases['connection-reading'] = async function () {
+  const S = { conn: {}, devices: [{ mac: 'm', ip: '1.2.3.4', online: true }], connCounts: {} };
+  const requests = [];
+  const api = { writeGen: 0, get: () => new Promise((resolve, reject) => requests.push({ resolve, reject })) };
+  const h = loadSafe(js('devices'), ['loadConns', 'connNotes', 'connMiniHtml'], {
+    S, api, connReads: Object.create(null), devBy: mac => S.devices.find(d => d.mac === mac), errText: e => e.message, esc: String
+  });
+  const a = h.loadConns('m'), b = h.loadConns('m');
+  assert(requests.length === 1, '慢响应期间设备卡和详情页不得重复取连接');
+  S.devices[0].ip = '5.6.7.8';
+  const newAddress = h.loadConns('m');
+  requests[1].resolve({ mac: 'm', readable: false, conns: [] });
+  await newAddress;
+  requests[0].resolve({ mac: 'm', readable: true, total: 1, conns: [{ dst: 'old' }] });
+  await Promise.all([a, b]);
+  assert(h.connMiniHtml('m').includes('读不到') && !h.connMiniHtml('m').includes('当前没有连接'), '读取不到连接表不可称为零连接，也不得采纳旧地址结果');
+  const c = h.loadConns('m');
+  requests[2].resolve({ mac: 'other', readable: true, conns: [] }); await c;
+  assert(h.connMiniHtml('m').includes('未收到该设备'), '不同设备回包应拒收');
+  const d = h.loadConns('m');
+  requests[3].resolve({ mac: 'm', readable: true, total: 0, conns: [] }); await d;
+  assert(h.connMiniHtml('m').includes('当前没有连接'), '可读且实际为空时才显示无连接');
+  const e = h.loadConns('m');
+  api.writeGen++;
+  requests[4].reject(new Error('迟到请求')); await e;
+  assert(!S.conn.m.err && Object.keys(h.connReads).length === 0, '旧请求不能覆盖写后状态，完成后应回收并发记录');
+};
+
 async function main() {
   const names = Object.keys(cases);
   if (which === '--list') { console.log(names.join(' ')); return; }
@@ -801,4 +838,6 @@ async function main() {
     await cases[n]();
   }
 }
-main().catch((e) => { console.log('FAIL: ' + (e && e.stack || e)); process.exit(1); });
+let complete = false;
+process.once('beforeExit', () => { if (!complete) fail('测试异步操作未完成'); });
+main().then(() => { complete = true; }).catch((e) => { console.log('FAIL: ' + (e && e.stack || e)); process.exit(1); });

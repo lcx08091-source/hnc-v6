@@ -1210,6 +1210,9 @@ function mapDevice(d) {
   return o;
 }
 function devBy(mac) { mac = String(mac || '').toLowerCase(); for (var i = 0; i < S.devices.length; i++) if (S.devices[i].mac === mac) return S.devices[i]; return null; }
+function backgroundReadsAllowed() {
+  return S.booted && S.connected && !document.hidden && !(typeof hncControlBlocked === 'function' && hncControlBlocked());
+}
 // 同一写入代次内，手动刷新和轮询也会交错。分开记录汇总与设备的接收次序。
 var statusReadSeq = 0, deviceRead;
 function statusReader(guardGen) {
@@ -1303,6 +1306,15 @@ function applyDevices(r) {
   });
   S.devLoaded = true;
   S.devicesStale = S.rulesStale = false;
+  // MAC 轮换、地址变化或模拟状态切换后，不可重用上一个地址的连接明细。
+  if (S.conn) {
+    var known = Object.create(null);
+    S.devices.forEach(function (d) { known[d.mac] = d; });
+    Object.keys(S.conn).forEach(function (mac) {
+      var d = known[mac], c = S.conn[mac];
+      if (!d || !d.online || !c || d.ip !== c.ip || !!d.sim !== c.sim) delete S.conn[mac];
+    });
+  }
   S.fullDevicesAt = Date.now();
   S.devRetryAt = 0;
   // 后端有没有限速策略引擎(配额 / 分时段) —— 旧后端的设备行里没有 effective 字段, 此时不显示这两块

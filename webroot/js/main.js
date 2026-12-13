@@ -2539,6 +2539,7 @@ function pollOnce() {
     if (stopped() || pollGen !== api.writeGen || api.writeInFlight > 0) return;
     if (S.connected && ((e && (e.status === 401 || e.status === 403)) || Date.now() - S.lastOk > 8000)) {
       S.connected = false; S.bootErr = errText(e); stopSSE(); stopSlowPolls();
+      if (typeof v6OnVisibility === 'function') v6OnVisibility(true);
       if (S.page === 'devices') renderDevices(false);
     } else if (S.page === 'devices' && (S.devicesStale || S.rulesStale)) {
       paintHero(false); drawSpark(); renderDevList(false);
@@ -2750,6 +2751,7 @@ function boot(retry) {
   }).catch(function (e) {
     if (hncControlBlocked()) return;
     S.connected = false; S.bootErr = errText(e); stopSSE(); stopSlowPolls();
+    if (typeof v6OnVisibility === 'function') v6OnVisibility(true);
     if (S.page === 'devices') renderDevices(false); else toast('连不上 HNC 后端：' + S.bootErr, 'err');
     schedulePoll(4000);
   }).then(function () { booting = null; });

@@ -153,5 +153,80 @@ async function recordTest() {
   assert.equal(timer, null);
   assert.equal(listener, null);
 }
-pollTest().then(recoveryTest).then(eventStreamTest).then(recordTest).then(() => console.log('OK: 省电刷新、后台切换、断线与聚合回退、事件源回收、服务暂停、录制状态轮询'))
+async function vectorPollTest() {
+  const S = { page: 'vector' }, V6 = { apiSupported: {}, subtab: 'host',
+    host: { mode: 'live', appSheet: { open: true } }, scalpel: { open: true } };
+  const timers = new Set(), requests = [], paints = [], ignore = () => {};
+  let open = true, stopped = 0, flows = 0;
+  const api = { writeGen: 0, get: () => new Promise(resolve => requests.push(resolve)) };
+  const ctx = load(file('vector_v6'), [
+    'v6StartScalpelTimer', 'v6StopScalpelTimer', 'v6StartHostAppSheetTimer', 'v6PauseHostAppSheetTimer',
+    'v6SyncHostPollTimer', 'v6OnVisibility', 'v6LoadCockpitAll'
+  ], {
+    S, V6, api, V6_API: {}, document: { hidden: false }, v6CockpitRead: null, backgroundReadsAllowed: () => open,
+    setInterval: fn => { timers.add(fn); return fn; }, clearInterval: fn => timers.delete(fn),
+    v6StopLeakGuardSSE: () => stopped++, v6EnsureLeakStream: ignore, v6EnsureHostModeLoaded: ignore, v6LoadLeakGuard: ignore,
+    v6FetchScalpelFlows: () => { flows++; V6.scalpel.loading = true; },
+    v6FetchHostAppFlows: () => { flows++; V6.host.appSheet.loading = true; },
+    v6LoadHostTraffic: () => { flows++; V6.host.trafficLoading = true; },
+    v6ApplyExpressData: x => paints.push(x), v6ApplyLeashData: ignore, v6ApplyThermoData: ignore, v6ApplyScalpelData: ignore,
+    v6ApplyBlackboxData: ignore, v6ApplyMultiIfaceData: ignore, v6PaintHeaderBadges: ignore, v6RefreshDevicesBannerDom: ignore,
+    v6RefreshHeroDom: ignore, v6RefreshNavBadges: ignore, v6RefreshActiveSubviewDom: ignore
+  });
+  ctx.v6OnVisibility(false);
+  const slow = ctx.v6LoadCockpitAll();
+  assert.equal(requests.length, 6, '同一写入周期内六个慢读取各执行一次');
+  assert.equal(timers.size, 3);
+  for (let i = 0; i < 8; i++) timers.forEach(fn => fn());
+  assert.equal(flows, 3, '慢请求完成前轮询不得重复发起');
+  V6.host.appSheet.loading = V6.host.trafficLoading = V6.scalpel.loading = false;
+  timers.forEach(fn => fn());
+  assert.equal(flows, 6);
+  api.writeGen++;
+  const fresh = ctx.v6LoadCockpitAll();
+  assert.equal(requests.length, 12);
+  requests.slice(6).forEach(resolve => resolve('fresh')); await fresh;
+  requests.slice(0, 6).forEach(resolve => resolve('old')); await slow;
+  assert.deepEqual(paints, ['fresh']);
+  const hidden = ctx.v6LoadCockpitAll();
+  ctx.v6OnVisibility(true);
+  assert.equal(stopped, 1);
+  assert.equal(timers.size, 0, '文档仍可见但断连时也要强制回收');
+  open = false;
+  requests.slice(12).forEach(resolve => resolve('hidden')); await hidden;
+  assert.deepEqual(paints, ['fresh']);
+  ctx.v6OnVisibility(false);
+  assert.equal(timers.size, 0);
+}
+
+async function hotspotWaitTest() {
+  const timers = [], reads = [], messages = [];
+  let requests = 0, open = true, refreshed = 0, now = 0;
+  const ctx = load(file('settings'), ['hsStart'], {
+    hotspotStarting: false, backgroundReadsAllowed: () => open, Date: { now: () => now },
+    setTimeout: fn => timers.push(fn), loadLive: () => new Promise(resolve => reads.push(resolve)),
+    api: { action: async () => requests++ }, globalRefresh: () => refreshed++, toast: msg => messages.push(msg)
+  });
+  await ctx.hsStart();
+  await ctx.hsStart();
+  assert.equal(requests, 1);
+  timers.shift()();
+  assert.equal(timers.length, 0, '上次请求结束前不应继续轮询');
+  open = false;
+  reads.shift()({ hotspot_active: true }); await settle();
+  assert.equal(refreshed, 0);
+  assert.equal(ctx.hotspotStarting, false);
+  open = true;
+  await ctx.hsStart();
+  timers.shift()();
+  now = 25000;
+  reads.shift()({ hotspot_active: false }); await settle();
+  assert.equal(timers.length, 0);
+  assert.match(messages.at(-1), /尚未确认/);
+  await ctx.hsStart();
+  timers.shift()();
+  reads.shift()({ hotspot_active: true }); await settle();
+  assert.equal(refreshed, 1);
+}
+pollTest().then(recoveryTest).then(eventStreamTest).then(recordTest).then(vectorPollTest).then(hotspotWaitTest).then(() => console.log('OK: 省电刷新、后台切换、断线与聚合回退、事件源回收、服务暂停、录制状态轮询、热点待机、慢查询与强制回收'))
   .catch(err => { console.error(err); process.exitCode = 1; });
