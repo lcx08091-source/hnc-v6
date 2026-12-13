@@ -22,7 +22,7 @@ func newLeashSide(dev string, idx, kbps int) leashSide {
 	if dev == "ifb0" {
 		leaf = v6LeashLeafUp
 	}
-	return leashSide{dev: dev, idx: idx, kbps: kbps, spec: v6SpecialClassSpec{classID: rtnlHtbRootMaj | uint32(v6LeashClassMinor), leafHandle: leaf, mark: v6LeashDefaultMark, mask: DefaultAppQoSMarkMask, prio4: v6LeashFilterPrioV4, prio6: v6LeashFilterPrioV6}}
+	return leashSide{dev: dev, idx: idx, kbps: kbps, spec: v6SpecialClassSpec{classID: rtnlHtbRootMaj | uint32(v6LeashClassMinor), leafHandle: leaf, mark: v6LeashDefaultMark, mask: v6SpecialFilterMask, prio4: v6LeashFilterPrioV4, prio6: v6LeashFilterPrioV6}}
 }
 
 func (t leashSide) matches(s v6SpecialSlot, mode string) bool {
@@ -30,7 +30,7 @@ func (t leashSide) matches(s v6SpecialSlot, mode string) bool {
 		return s.absent()
 	}
 	rate := kbpsToBytesPerSec(t.kbps)
-	if s.class.HandleRaw != t.spec.classID || s.class.ParentRaw != rtnlHtbRootCls || s.class.Prio != 7 || !limitRateMatch(s.class.RateBps, rate) || !limitRateMatch(s.class.CeilBps, rate) ||
+	if s.oldMask() || s.class.HandleRaw != t.spec.classID || s.class.ParentRaw != rtnlHtbRootCls || s.class.Prio != 7 || !limitRateMatch(s.class.RateBps, rate) || !limitRateMatch(s.class.CeilBps, rate) ||
 		s.leafHandle != t.spec.leafHandle || (!s.all && !s.ipv4) || !s.ipv6 {
 		return false
 	}
@@ -208,27 +208,31 @@ func (t leashSide) plan(dir, mode string, script bool, c *leashChange) {
 	removeLeaf := func() {
 		add(buildDelQdiscMsg(rtnlNextSeq(), t.idx, spec.classID, spec.leafHandle), fmt.Sprintf("qdisc del dev %s parent 1:9990 handle %x:", t.dev, spec.leafHandle>>16))
 	}
-	if t.kbps < 0 {
+	if t.kbps < 0 || p.oldMask() {
 		if p.absent() {
 			return
 		}
+		removing := t.kbps < 0
 		for _, f := range []struct {
 			present     bool
 			proto, prio uint16
 			name        string
 		}{
-			{p.all, rtnlEthPAll, spec.prio4, "all"}, {p.ipv4, rtnlEthPIP, spec.prio4, "ip"}, {p.ipv6, rtnlEthPIPv6, spec.prio6, "ipv6"},
+			{removing && p.all || p.oldAll, rtnlEthPAll, spec.prio4, "all"}, {removing && p.ipv4 || p.oldIPv4, rtnlEthPIP, spec.prio4, "ip"}, {removing && p.ipv6 || p.oldIPv6, rtnlEthPIPv6, spec.prio6, "ipv6"},
 		} {
 			if f.present {
 				add(buildDelFilterMsg(rtnlNextSeq(), t.idx, rtnlHtbRootMaj, spec.mark, f.prio, f.proto, "fw"),
 					fmt.Sprintf("filter del dev %s parent 1: protocol %s prio %d handle 0x%x fw", t.dev, f.name, f.prio, spec.mark))
 			}
 		}
-		if p.leafHandle != 0 {
-			removeLeaf()
+		if removing {
+			if p.leafHandle != 0 {
+				removeLeaf()
+			}
+			add(buildDelClassMsg(rtnlNextSeq(), t.idx, rtnlHtbRootCls, spec.classID), "class del dev "+t.dev+" parent 1:1 classid 1:9990")
+			return
 		}
-		add(buildDelClassMsg(rtnlNextSeq(), t.idx, rtnlHtbRootCls, spec.classID), "class del dev "+t.dev+" parent 1:1 classid 1:9990")
-		return
+		p.all, p.ipv4, p.ipv6 = p.all && !p.oldAll, p.ipv4 && !p.oldIPv4, p.ipv6 && !p.oldIPv6
 	}
 	rate := kbpsToBytesPerSec(t.kbps)
 	b := buildUpdateLeashUpsertBatch(t.idx, t.dev == "ifb0", rate, spec.mark, spec.mask, readPschedTickInUsec())
