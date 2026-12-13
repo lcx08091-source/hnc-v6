@@ -1282,23 +1282,9 @@ func runBinInnerContext(parent context.Context, hncDir, script string, args ...s
 	return execHelper(parent, hncDir, script, args, true, timeoutSec, limit)
 }
 
-// actionDPIRebind · v5.3.0-rc17
-// Manually restart the passive DPI guard/capture path.  This is intentionally
-// low-risk: hnc_dpid is observe-only and does not touch tc/iptables.
+// 等待运行中的采集器确认本轮接口与进程身份。此回执不证明有可见流量。
 func actionDPIRebind(hncDir string, p map[string]string) actionResp {
-	iface := strings.TrimSpace(p["iface"])
-	args := []string{}
-	if iface != "" {
-		if !isValidHotspotIfaceName(iface) {
-			return actionResp{OK: false, Error: "bad params", Detail: "invalid iface"}
-		}
-		args = append(args, iface)
-	}
-	rc, out := runBin(hncDir, "dpi_rebind.sh", args...)
-	if rc != 0 {
-		return actionResp{OK: false, Error: "dpi rebind failed", Detail: strings.TrimSpace(out)}
-	}
-	return actionResp{OK: true, Detail: strings.TrimSpace(out)}
+	return actionDPIRebind620(hncDir, p)
 }
 
 // ── clsact BPF (T1 tier, opt-in) ────────────────────────────────
