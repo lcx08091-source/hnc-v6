@@ -93,6 +93,10 @@ func (r *actionRec) call(name string, args ...string) actionResult {
 		r.hook(name)
 	}
 	res := actionResult{exitCode: r.rc[name]}
+	if name == "capability_probe" && res.exitCode == 0 && len(args) == 1 {
+		b := capFixture(args[0], readPositiveIfIndex(args[0]), nowFn(), true, true)
+		res.err = wdWriteAtomic(filepath.Join(natRunDir, "capabilities.json"), []byte(b), 0600)
+	}
 	// d84d597 and 751c1d9 make the driver responsible for publishing ACTIVE
 	// under its lock. The fixture must perform both sides of the protocol.
 	if (name == "full_init" || name == "migrate") && (res.exitCode == 0 || res.exitCode == 8) {
@@ -141,6 +145,9 @@ func withFakeEnv(t *testing.T, clk *fakeClock, rec *actionRec) {
 		return activity.Snapshot{OK: true, Level: activity.LevelNoClients, Hotspot: true, Clients: 0}
 	}
 	nowFn = clk.Now
+	oldUp := capUptime
+	capUptime = func() int64 { return 86400 }
+	t.Cleanup(func() { capUptime = oldUp })
 	t.Cleanup(func() {
 		runActionFn, runV6SyncFn, runStatsSampleFn, runScriptFn = oldAct, oldV6, oldStats, oldScript
 		isDozeFn, hotspotIdleFn, actSnapshotFn, nowFn = oldIsDoze, oldIdle, oldActSnap, oldNow

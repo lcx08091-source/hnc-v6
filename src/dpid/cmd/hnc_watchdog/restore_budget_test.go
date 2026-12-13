@@ -141,7 +141,7 @@ func TestRestoreUnsupportedHTB620(t *testing.T) {
 	t.Cleanup(func() { sysIfIndexFn = old })
 	idx := "17"
 	sysIfIndexFn = func(string) (string, error) { return idx, nil }
-	b := fmt.Sprintf(`{"probe_complete":true,"probe_iface":"wlan2","probe_ifindex":17,"tc_htb":false,"generated_at":%d}`, nowFn().Unix())
+	b := fmt.Sprintf(`{"schema":2,"probe_complete":true,"probe_iface":"wlan2","probe_ifindex":17,"tc_htb":false,"uplink_supported":false,"generated_at":%d}`, nowFn().Unix())
 	if err := os.WriteFile(filepath.Join(w.run, "capabilities.json"), []byte(b), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +189,7 @@ func TestRestoreRejectUnreadable620(t *testing.T) {
 	if !cleanupRulesMarkerActive(natRunDir, clk.now) {
 		t.Fatal("unknown suppression state must not trigger writes")
 	}
-	if _, ok := capBool("tc_htb"); ok {
+	if _, ok := currentCapabilities("wlan2"); ok {
 		t.Fatal("capabilities on unreadable snapshot")
 	}
 	if checkOnlineDownlinkClasses("wlan0") != natHealthUnknown {

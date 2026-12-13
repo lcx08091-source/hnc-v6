@@ -58,8 +58,7 @@ const (
 	wdLog    = logDir + "/watchdog.log"
 	stateFil = runDir + "/hnc_state"
 
-	hbFile      = runDir + "/watchdog.heartbeat"
-	passiveMark = runDir + "/watchdog_passive.marker"
+	hbFile = runDir + "/watchdog.heartbeat"
 
 	intervalNormal     = 60 * time.Second
 	intervalRecovery   = 30 * time.Second
@@ -1166,8 +1165,7 @@ func (r *restoreThrottle) currentWindowDur() time.Duration {
 	return dur
 }
 
-func (r *restoreThrottle) onHealthFail() bool {
-	now := nowFn()
+func (r *restoreThrottle) refreshWindow(now time.Time) {
 	if r.windowStart.IsZero() || now.Sub(r.windowStart) >= r.currentWindowDur() {
 		r.windowStart = now
 		r.windowCount = 0
@@ -1182,9 +1180,13 @@ func (r *restoreThrottle) onHealthFail() bool {
 			r.passiveMode = false
 			r.passiveLogged = false
 			r.passiveExitTS = now
-			_ = os.Remove(passiveMark)
+			clearPassiveMarker(natRunDir)
 		}
 	}
+}
+
+func (r *restoreThrottle) onHealthFail() bool {
+	r.refreshWindow(nowFn())
 	if r.passiveMode {
 		if !r.passiveLogged {
 			logf("health_fail in passive mode, skipping restore")
@@ -1201,7 +1203,9 @@ func (r *restoreThrottle) onRestoreDone() {
 	if r.windowCount >= restoreWindowMax {
 		logf("RESTORE window limit hit, entering passive mode")
 		r.passiveMode = true
-		_ = os.WriteFile(passiveMark, []byte{}, 0o644)
+		if err := wdWriteAtomic(filepath.Join(natRunDir, "watchdog_passive.marker"), nil, 0644); err != nil {
+			logf("passive marker: %v", err)
+		}
 	}
 }
 
@@ -1387,19 +1391,23 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 	if idx <= 0 {
 		return intervalRecovery
 	}
-	if aux.cap.due(newIface, now) {
+	// Refresh an evicted snapshot without defeating failure backoff.
+	proof, valid := activeCapabilities(natRunDir, newIface, idx, now)
+	if aux.cap.due(newIface, now) || !valid && aux.cap.retry == 0 {
 		res := runActionFn("capability_probe", newIface)
 		touchMainLoopStep()
 		if readPositiveIfIndex(newIface) != idx {
 			return intervalRecovery
 		}
-		if res.exitCode != 0 || res.err != nil {
+		now = nowFn()
+		proof, valid = activeCapabilities(natRunDir, newIface, idx, now)
+		if res.exitCode != 0 || res.err != nil || !valid {
 			aux.cap.failed(newIface, now)
 		} else {
-			if aux.cap.retry > 0 || aux.cap.iface != newIface || aux.cap.ifindex != readPositiveIfIndex(newIface) {
-				aux.lastUplink = time.Time{}
-			}
-			aux.cap.mark(newIface, now)
+			// A previously unsupported uplink may now be usable, even on
+			// the same generation. Check it in this round.
+			aux.lastUplink = time.Time{}
+			aux.cap.mark(newIface, proof.when)
 		}
 	}
 
@@ -1450,7 +1458,7 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		}
 		if recovering || now.Sub(aux.lastUplink) >= tcUplinkEvery {
 			// 已知不支持 IFB 时只保留能力重探测，不每三分钟空跑 shell。
-			if supported, known := capBool("uplink_supported"); (!known || supported) && !uplinkCooling(newIface, now) {
+			if (!valid || proof.uplink) && !uplinkCooling(newIface, now) {
 				if ok, unknown := nativeUplinkOK(newIface); !ok || unknown {
 					touchMainLoopStep()
 					_ = runActionFn("tc_uplink_healthy", newIface, strconv.Itoa(idx))

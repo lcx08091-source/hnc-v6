@@ -228,7 +228,7 @@ func TestHealthNativeCapTCHTFalseSkipsTC(t *testing.T) {
 	// shell 行 291: tc_htb=false → 跳过 tc 检查(不要死循环 restore)
 	e := newNatTestEnv(t)
 	e.inject(t, "wlan2", nil, nil)
-	e.write(t, "capabilities.json", `{"tc_htb":false}`)
+	e.write(t, "capabilities.json", capFixture("wlan2", 5, nowFn(), false, false))
 	e.write(t, "tc_ifindex_wlan2", "5")
 	if rc := nativeCheckHealth("wlan2"); rc != natHealthOK {
 		t.Fatalf("rc=%d want ok(0)", rc)
@@ -322,7 +322,7 @@ func TestUplinkCapFalseNoShell(t *testing.T) {
 	// (shell 版会打降级标记, 这里 native=false, unknown=false)
 	e := newNatTestEnv(t)
 	e.inject(t, "wlan2", htbRoot(), nil)
-	e.write(t, "capabilities.json", `{"uplink_supported":false}`)
+	e.write(t, "capabilities.json", capFixture("wlan2", 5, nowFn(), true, false))
 	if ok, unknown := nativeUplinkOK("wlan2"); ok || unknown {
 		t.Fatalf("ok=%v unknown=%v, want false/false", ok, unknown)
 	}
@@ -657,7 +657,7 @@ func TestHealthNativeConnmarkUnsupportedExemption(t *testing.T) {
 	}
 
 	// capabilities.json 明确 xt_connmark=false → 豁免
-	e.write(t, "capabilities.json", `{"xt_connmark":false}`)
+	e.write(t, "capabilities.json", strings.TrimSuffix(capFixture("wlan2", 5, nowFn(), true, true), "}")+`,"xt_connmark":false}`)
 	if rc := nativeCheckHealth("wlan2"); rc != natHealthOK {
 		t.Fatalf("xt_connmark=false 应豁免空 HNC_RESTORE, got %d", rc)
 	}

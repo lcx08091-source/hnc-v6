@@ -212,13 +212,14 @@ func uplinkCooling(iface string, now time.Time) bool {
 		return false
 	}
 	var m struct {
-		Iface   string
-		Ifindex int
-		Since   int64
+		Iface       string
+		Ifindex     int
+		Since       int64
+		Unsupported bool `json:"ifb_unsupported"`
 	}
-	if json.Unmarshal(b, &m) != nil || m.Iface != iface || m.Ifindex != readPositiveIfIndex(iface) {
+	if json.Unmarshal(b, &m) != nil || !m.Unsupported || m.Iface != iface || m.Ifindex <= 0 || m.Ifindex != readPositiveIfIndex(iface) {
 		return false
 	}
 	age := now.Sub(time.Unix(m.Since, 0))
-	return age >= 0 && age < 30*time.Minute
+	return age >= 0 && age < 30*time.Minute && now.Unix()-m.Since <= capUptime()
 }
