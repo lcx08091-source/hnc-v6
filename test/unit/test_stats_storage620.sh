@@ -52,6 +52,9 @@ HOOKS
     echo '{}' > "$st/data/device_names.json"
     STATS620_CMD="cat $st/in"
     STATS620_RETAIN=48
+    STATS620_DAYS=90
+    STATS620_TZ=UTC0
+    STATS620_AT=
 }
 
 stats620_raw() {
@@ -65,7 +68,8 @@ stats620_raw() {
 stats620_call() {
     local which=$1
     shift
-    PATH="$st/tools" TZ=UTC0 HNC_TEST_MODE=1 HNC_DIR="$st" STATS_ALL_CMD="$STATS620_CMD" \
+    PATH="$st/tools" TZ="$STATS620_TZ" HNC_CLOCK_NOW="$STATS620_AT" DAILY_RETAIN_DAYS="$STATS620_DAYS" \
+        HNC_TEST_MODE=1 HNC_DIR="$st" STATS_ALL_CMD="$STATS620_CMD" \
         RAW_RETAIN_HOURS="$STATS620_RETAIN" BACKUP_RETAIN_DAYS="${STATS620_BACKUPS:-0}" \
         timeout -s KILL 3 "$HNC_TEST_SH" -c '. "$HNC_DIR/hooks"; . "$0"' "$st/bin/stats_$which.sh" "$@" > "$st/$which.out" 2>&1
 }
@@ -551,6 +555,104 @@ for scenario in mirror conflict latest stale mixed scrambled large all-bad; do
         grep -Fq "\"mac\":\"aa:bb:cc:dd:ee:05\",\"rx\":$numbers,\"name\":\"phone\"$flags}" "$daily"; then test_pass
     else test_fail "同秒、乱序或跨日基线未按实际差分计算"; fi
 done
+
+# 固定 tzdata 中 2026 年的实际日界，各命令显式指定测试时区。
+# 故意不让 date 接受本地日期字符串，只保留按秒数查询当地日历的能力。
+stats620_epoch_only() {
+    cat >> "$st/hooks" <<'DATE_SHIM'
+date() {
+    case "$1" in
+        -d) case "$2" in @*) ;; *) return 1 ;; esac ;;
+        -D) return 1 ;;
+    esac
+    command date "$@"
+}
+DATE_SHIM
+}
+
+for edge in \
+    America/Santiago:2026-09-06:1788667200:1788750000 \
+    America/Havana:2026-03-08:1772946000:1773028800 \
+    Africa/Cairo:2026-04-24:1776981600:1777064400 \
+    America/Havana:2026-11-01:1793505600:1793595600 \
+    America/New_York:2026-11-01:1793505600:1793595600 \
+    Asia/Shanghai:2026-04-24:1776960000:1777046400; do
+    test_start "归档只统计本地自然日的两侧边界 ($edge)"
+    stats620_seed
+    stats620_epoch_only
+    STATS620_TZ=${edge%%:*}
+    span=${edge#*:}
+    day=${span%%:*}
+    span=${span#*:}
+    start=${span%:*}
+    end=${span#*:}
+    STATS620_AT=$((end+3600))
+    STATS620_RETAIN=300000
+    STATS620_DAYS=10950
+    stats620_add_row "$((start-3601))" 100 1
+    stats620_add_row "$((start-60))" 200 2
+    stats620_add_row "$start" 250 3
+    stats620_add_row "$((start+1800))" 350 4
+    stats620_add_row "$((end-1))" 400 7
+    stats620_add_row "$end" 600 8
+    stats620_add_row "$((end+1800))" 850 9
+    if stats620_call rollup "$day" && [ "$(wc -l < "$daily")" = 1 ] &&
+        grep -Fq "\"date\":\"$day\"" "$daily" &&
+        grep -Fq '"rx":200,"tx":5,"name":"phone"}' "$daily"; then test_pass
+    else test_fail "相邻日期重复计费或跳过了本日首尾"; fi
+done
+
+test_start "当地 00 点被跳过，重启后仍能找回上一日的最后半小时"
+stats620_seed
+stats620_epoch_only
+STATS620_TZ=America/Santiago
+STATS620_AT=1788669200
+STATS620_RETAIN=300000
+STATS620_DAYS=10950
+stats620_add_row 1788665200 100 1
+stats620_add_row 1788665400 500 5
+: > "$st/in"
+if stats620_call sample && grep -qx '2026-09-06' "$marker" &&
+    grep -Fq '"date":"2026-09-05"' "$daily" && grep -Fq '"rx":400,"tx":4' "$daily"; then test_pass
+else test_fail "午夜跳变后丢掉了上一日的统计"; fi
+
+for failure in skipped invalid no-date wrong-epoch; do
+    test_start "不存在或无法证明的当地日期不得归档和裁剪 ($failure)"
+    stats620_seed
+    stats620_raw
+    STATS620_RETAIN=1
+    STATS620_TZ=America/Santiago
+    target=$mid
+    case "$failure" in
+        skipped) STATS620_TZ=Pacific/Apia; target=2011-12-30 ;;
+        invalid) target=2026-02-29 ;;
+        no-date|wrong-epoch)
+            echo "$failure" > "$st/date-error"
+            cat >> "$st/hooks" <<'DATE_SHIM'
+date() {
+    case "$1" in
+        -d|-D)
+            [ "$(cat "$HNC_DIR/date-error")" = wrong-epoch ] || return 1
+            echo '20260906:1788660000'
+            ;;
+        *) command date "$@" ;;
+    esac
+}
+DATE_SHIM
+            ;;
+    esac
+    if stats620_rejected rollup "$target" && cmp -s "$raw" "$st/original-raw" &&
+        cmp -s "$daily" "$st/original-daily" && [ ! -e "$marker" ]; then test_pass
+    else test_fail "未证实的日期被当作已归档，或裁剪了原始数据"; fi
+done
+
+test_start "明确指定 UTC 且无法按秒数查询时仍可按公历归档"
+stats620_seed
+stats620_raw
+echo 'date() { case "$1" in -d|-D) return 1 ;; esac; command date "$@"; }' >> "$st/hooks"
+if stats620_call rollup "$mid" && grep -Fq "\"date\":\"$mid\"" "$daily" &&
+    grep -Fq '"rx":500,"tx":40' "$daily"; then test_pass
+else test_fail "纯 UTC 日历回退不可用"; fi
 
 for failure in exit short reversed; do
     test_start "归档排序出错或结果不完整时拒绝发布，解除故障后可恢复 ($failure)"
