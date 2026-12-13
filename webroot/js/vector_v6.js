@@ -229,12 +229,9 @@ var V6 = {
     tier: ''
   },
   leash: {
-    enabled: true,
-    grace_mb: 200,
-    leash_kbps: 1500,
-    sessions: [],
-    active_sessions: 0,
-    leashed_count: 0
+    configKnown: false, hasConfig: false, sessionsKnown: false, readAt: 0, directAt: 0, saving: false,
+    enabled: false, grace_mb: 0, leash_kbps: 0, sessions: [], leashed_count: 0, applied_count: null,
+    evidence: false, dataplane_status: 'unknown', dataplane_error: ''
   },
   thermo: {
     enabled: true,
@@ -421,7 +418,7 @@ var V6 = {
   },
   _committed: {
     express: null,
-    leash: { enabled: true, grace_mb: 200, leash_kbps: 1500 },
+    leash: null,
     thermo: { enabled: true, stage2_shaper_enabled: true, stage1_temp_c: 42, stage2_temp_c: 45, low_bat_pct: 20 }
   },
   sse: null,
@@ -1152,60 +1149,95 @@ function v6ExpressReading(ex) {
 }
 
 /* ── UpdateLeash 数据归一化 ── */
-function v6ApplyLeashData(r, forceAccept) {
-  if (!r || typeof r !== 'object') return;
-  if (!forceAccept && Date.now() < V6.mutUntil.leash) return;
-  var cfg = (r.config && typeof r.config === 'object') ? r.config : r;
-  if (typeof r.enabled === 'boolean') V6.leash.enabled = r.enabled;
-  else if (typeof cfg.enabled === 'boolean') V6.leash.enabled = cfg.enabled;
-  if (r.grace_mb != null || cfg.grace_mb != null) {
-    V6.leash.grace_mb = clamp(Math.round(num(r.grace_mb != null ? r.grace_mb : cfg.grace_mb, 200)), 10, 10240);
+function v6LeashConfig(r) {
+  if (!r || r.ok === false || r.config_available === false) return null;
+  var cfg = r.config && typeof r.config === 'object' ? r.config : r;
+  if (typeof cfg.enabled !== 'boolean' || !Number.isInteger(cfg.grace_mb) || cfg.grace_mb < 10 || cfg.grace_mb > 10240 ||
+      !Number.isInteger(cfg.leash_kbps) || cfg.leash_kbps < 128 || cfg.leash_kbps > 1000000) return null;
+  if (['enabled', 'grace_mb', 'leash_kbps'].some(function (k) { return k in r && r[k] !== cfg[k]; })) return null;
+  return { enabled: cfg.enabled, grace_mb: cfg.grace_mb, leash_kbps: cfg.leash_kbps };
+}
+function v6ApplyLeashData(r, forceAccept, aggregate) {
+  var ul = V6.leash, now = Date.now(), cfg = v6LeashConfig(r);
+  if (!forceAccept && (ul.saving || now < V6.mutUntil.leash)) return false;
+  if (aggregate && (now - ul.directAt < 10000 || !cfg)) return false;
+  if (!aggregate) ul.directAt = now;
+  ul.readAt = now;
+  ul.configKnown = !!cfg;
+  ul.configError = String(r && r.config_error || (r && r.config_available === false ? '本地配置不可读，自动限速已停用' : ''));
+  if (cfg) {
+    ul.hasConfig = true;
+    Object.assign(ul, cfg);
+    V6._committed.leash = cfg;
   }
-  if (r.leash_kbps != null || cfg.leash_kbps != null) {
-    V6.leash.leash_kbps = clamp(Math.round(num(r.leash_kbps != null ? r.leash_kbps : cfg.leash_kbps, 1500)), 128, 1000000);
+  r = cfg ? r : {};
+  ul.dataplane_status = r.dataplane_status || 'unknown';
+  ul.dataplane_error = typeof r.dataplane_error === 'string' ? r.dataplane_error : '';
+  ul.iface = S.hotspot && S.hotspot.iface || '';
+  ul.hotspotAtRead = S.hotspot && S.hotspot.active === true;
+  var rows = Array.isArray(r.sessions) ? r.sessions : (Array.isArray(r.leashed_flows) ? r.leashed_flows : null);
+  ul.sessionsKnown = !!rows;
+  var counts = Object.create(null);
+  ul.sessions = (rows || []).filter(function (s) { return s && typeof s === 'object'; }).map(function (s) {
+    var mac = v6ValidMac(s.mac) ? String(s.mac).trim().toLowerCase() : '';
+    var d = mac && !S.devicesStale ? devBy(mac) : null;
+    var key = String(s.session_key || s.id || ''), host = String(s.dst_host || s.dst_ip || '');
+    var download = v6FlowNumber(s.down_bytes, Number.MAX_SAFE_INTEGER, null);
+    var remaining = v6FlowNumber(s.grace_remaining_bytes, Number.MAX_SAFE_INTEGER, null);
+    var bps = v6FlowNumber(s.down_bps, Number.MAX_SAFE_INTEGER, null);
+    var state = String(s.state || '');
+    var paused = s.paused === true || state === 'paused', bypass = s.bypass_once === true || state === 'bypassed';
+    var target = state === 'leashed' && !paused && !bypass;
+    counts[key] = (counts[key] || 0) + 1;
+    return {
+      session_key: key, mac: mac, src_ip: String(s.src_ip || ''), dst_host: host,
+      devName: s.device_name || (d && d.name) || mac || s.src_ip || '归属未知',
+      vendor_label: String(s.vendor_label || ''), state: state, paused: paused, bypass_once: bypass, target: target,
+      down_mb: download == null ? null : download / 1048576,
+      rem_mb: remaining == null ? null : remaining / 1048576,
+      cur_kbps: bps == null ? null : bps * 8 / 1000,
+      applied_kbps: target ? v6FlowNumber(s.applied_kbps, 1000000, 0) : 0,
+      // 服务端一次放行支持省略选择器。页面只允许操作当前这一台设备和这一组域名。
+      selectable: !!(mac && host && key === mac + '|' + host && !/^(00:00:00:00:00:00|ff:ff:ff:ff:ff:ff|02:5e:00:)/.test(mac) &&
+        !(paused && bypass) && !(d && d.ip && s.src_ip && d.ip !== s.src_ip))
+    };
+  });
+  var targets = 0, verified = 0;
+  ul.sessions.forEach(function (s) {
+    if (counts[s.session_key] !== 1) s.selectable = false;
+    if (s.target) targets++;
+    if (s.target && s.applied_kbps > 0 && s.applied_kbps === ul.leash_kbps && s.selectable) verified++;
+  });
+  ul.leashed_count = v6FlowNumber(r.leashed_count, Number.MAX_SAFE_INTEGER, targets);
+  ul.applied_count = v6FlowNumber(r.applied_count, Number.MAX_SAFE_INTEGER, null);
+  ul.evidence = !!(cfg && ul.enabled && rows && rows.length === ul.sessions.length && ul.leashed_count === targets &&
+    ul.applied_count === verified && (r.unapplied_count == null || r.unapplied_count === targets - verified) &&
+    (ul.dataplane_status === 'partial' || ul.dataplane_status === 'applied' && targets === verified));
+  return !!cfg;
+}
+function v6LeashReading(ul) {
+  var age = Date.now() - ul.readAt, active = S.hotspot && S.hotspot.active === true;
+  var status = ul.dataplane_status;
+  var view = { text: '规则未核验', detail: ul.dataplane_error || '', tone: 'warn', applied: 0, fresh: false };
+  if (!ul.configKnown || !ul.readAt || age > 30000 || age < 0 || S.connected === false ||
+      active && (!ul.hotspotAtRead || ul.iface && S.hotspot.iface !== ul.iface)) {
+    view.text = !ul.configKnown ? '配置未读到' : '状态待刷新';
+    view.detail = ul.configError || '请重新读取共享下载上限和规则状态';
+    return view;
   }
-  if (r.leashed_count != null) V6.leash.leashed_count = Math.max(0, Math.round(num(r.leashed_count)));
-  if (r.active_sessions != null) V6.leash.active_sessions = Math.max(0, Math.round(num(r.active_sessions)));
-
-  var sess = Array.isArray(r.sessions) ? r.sessions : (Array.isArray(r.leashed_flows) ? r.leashed_flows : null);
-  if (sess) {
-    V6.leash.sessions = sess.map(function (s, idx) {
-      var mac = String(s.mac || '').toLowerCase();
-      var d = mac ? devBy(mac) : null;
-      var downBytes = num(s.down_bytes, 0);
-      var remBytes = num(s.grace_remaining_bytes, 0);
-      var downBps = num(s.down_bps, 0);
-      var st = String(s.state || (s.paused ? 'paused' : (s.bypass_once ? 'bypassed' : 'leashed')));
-      return {
-        session_key: String(s.session_key || s.id || (mac + '|' + (s.dst_host || s.dst_ip || idx))),
-        mac: mac,
-        devName: s.device_name || (d ? d.name : '') || s.src_ip || mac || '连网设备',
-        src_ip: String(s.src_ip || (d && d.ip) || ''),
-        dst_host: String(s.dst_host || s.dst_ip || '后台更新服务'),
-        dst_ip: String(s.dst_ip || ''),
-        vendor_label: String(s.vendor_label || ''),
-        down_mb: downBytes / 1048576,
-        rem_mb: remBytes / 1048576,
-        cur_kbps: downBps > 0 ? Math.round(downBps * 8 / 1000) : 0,
-        applied_kbps: Math.round(num(s.applied_kbps, V6.leash.leash_kbps)),
-        state: st,
-        bypass_once: s.bypass_once === true || st === 'bypassed',
-        paused: s.paused === true || st === 'paused'
-      };
-    });
-    V6.leash.active_sessions = V6.leash.sessions.length;
-    if (r.leashed_count == null) {
-      V6.leash.leashed_count = V6.leash.sessions.filter(function (x) { return x.state === 'leashed'; }).length;
-    }
-  } else if ((r.active_sessions != null && V6.leash.active_sessions === 0) || ('sessions' in r && !r.sessions) || !V6.leash.enabled) {
-    V6.leash.sessions = [];
-    if (!V6.leash.enabled || V6.leash.active_sessions === 0) V6.leash.leashed_count = 0;
+  view.fresh = true;
+  if (active && ul.evidence) view.applied = ul.applied_count;
+  if (status === 'partial' || status === 'failed') {
+    view.text = status === 'failed' ? '规则执行失败' : '规则部分执行';
+    if (view.applied > 0) view.text += ' · 已核验 ' + view.applied + '/' + ul.leashed_count;
+  } else if (status === 'pending_sync') view.text = '规则待同步';
+  else if (!active) view.text = ul.enabled ? '待热点开启' : '配置已关闭';
+  else if (view.applied > 0) {
+    view.text = '共享上限已核验 ' + view.applied + ' 项'; view.tone = 'ok';
+  } else if (status === 'idle' && !ul.leashed_count) {
+    view.text = ul.enabled ? '策略待命' : '配置已关闭'; view.tone = 'ok';
   }
-  V6._committed.leash = {
-    enabled: V6.leash.enabled,
-    grace_mb: V6.leash.grace_mb,
-    leash_kbps: V6.leash.leash_kbps
-  };
+  return view;
 }
 
 /* ── ThermoCruise 数据归一化（支持机身壳温 shell_temp_c + 电池温度双轨及温度锁定提示） ── */
@@ -1728,7 +1760,7 @@ function v6IngestVectorSync(r) {
 
   if (lgSrc) v6ApplyLeakGuardData(lgSrc, false);
   if (exSrc) v6ApplyExpressData(exSrc, false, true);
-  if (ulSrc) v6ApplyLeashData(ulSrc, false);
+  if (ulSrc) v6ApplyLeashData(ulSrc, false, true);
   if (thSrc) v6ApplyThermoData(thSrc, false);
   if (scSrc) v6ApplyScalpelData(scSrc, false);
   if (bbSrc) v6ApplyBlackboxData(bbSrc);
@@ -1819,7 +1851,10 @@ function v6LoadCockpitAll() {
       api.get(V6_API.express, null, { timeout: 7000 }).then(function (r) {
         if (!isStale()) { V6.apiSupported.v6 = true; v6ApplyExpressData(r, false); }
       }, function () { if (!isStale()) v6ApplyExpressData(null, false); }),
-    api.get(V6_API.updateLeash, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; V6.apiSupported.v6 = true; v6ApplyLeashData(r, false); }).catch(function () {}),
+    V6.leash && V6.leash.saving ? null :
+      api.get(V6_API.updateLeash, null, { timeout: 7000 }).then(function (r) {
+        if (!isStale()) { V6.apiSupported.v6 = true; v6ApplyLeashData(r, false); }
+      }, function () { if (!isStale()) v6ApplyLeashData(null, false); }),
     api.get(V6_API.thermo, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; V6.apiSupported.v6 = true; v6ApplyThermoData(r, false); }).catch(function () {}),
     api.get(V6_API.scalpelFlows, { scope: 'all', limit: 120 }, { timeout: 7000 }).then(function (r) { if (isStale()) return; v6ApplyScalpelData(r, false); }).catch(function () { if (!isStale() && V6.scalpel) V6.scalpel.readable = false; }),
     api.get(V6_API.blackbox, { limit: 12, incidents_only: '1' }, { timeout: 7000 }).then(function (r) { if (isStale()) return; v6ApplyBlackboxData(r); }).catch(function () {}),
@@ -1921,9 +1956,10 @@ function v6IsDeviceEscorted(mac) {
 }
 
 function v6IsDeviceLeashed(d) {
-  if (!d || !V6.leash.enabled) return false;
+  if (!d || !d.online || S.devicesStale || !v6LeashReading(V6.leash).applied) return false;
   return V6.leash.sessions.some(function (s) {
-    return ((s.mac && s.mac === d.mac) || (d.ip && s.src_ip === d.ip)) && s.state === 'leashed';
+    return s.selectable && s.target && s.mac === d.mac && s.applied_kbps === V6.leash.leash_kbps &&
+      !(d.ip && s.src_ip && d.ip !== s.src_ip);
   });
 }
 
@@ -1959,19 +1995,12 @@ function v6DeviceBadgesHtml(d, skipUsb) {
     }
   }
   if (v6IsDeviceLeashed(d)) {
-    out += '<span class="v6-mono-badge b-warn" title="后台大体积更新正在温和限速"><span class="v6-dot warn"></span>更新限速</span>';
+    out += '<span class="v6-mono-badge b-warn" title="已核验更新共享下载上限的规则"><span class="v6-dot warn"></span>更新上限</span>';
   }
   return out;
 }
 
-function v6ActiveLeashedCount() {
-  if (!v6IsHotspotActive() || v6OnlineClientCount() <= 0 || !V6.leash.enabled) return 0;
-  if (V6.leash.active_sessions <= 0 && !V6.leash.sessions.length) return 0;
-  if (V6.leash.sessions.length) {
-    return V6.leash.sessions.filter(function (s) { return s.state === 'leashed'; }).length;
-  }
-  return Math.max(0, Math.round(num(V6.leash.leashed_count, 0)));
-}
+function v6ActiveLeashedCount() { return v6LeashReading(V6.leash).applied; }
 
 /* 设备页顶部紧凑单行人话状态条（诚实反映热点开关与本机守护状态） */
 function v6DevicesStripHtml() {
@@ -2018,7 +2047,7 @@ function v6DevicesStripHtml() {
   }
 
   if (leashCnt > 0) {
-    parts.push('已限幅 ' + leashCnt + ' 项大更新');
+    parts.push('已核验 ' + leashCnt + ' 项更新限幅规则');
     if (dotCls === 'ok') dotCls = 'acc';
   } else if (tempTxt && V6.thermo.stage < 2) {
     parts.push('机身 ' + tempTxt);
@@ -2218,7 +2247,9 @@ function v6HeroHeadlineInfo() {
       sub: view.detail || '查看游戏与视频优先的策略判定及规则状态' };
   }
   if (leashCnt > 0) {
-    return { dot: 'acc', title: '已自动限幅 ' + leashCnt + ' 项大体积后台更新', sub: '日常浏览、视频与通话网速保持顺畅' };
+    return { dot: V6.leash.dataplane_status === 'partial' ? 'warn' : 'acc',
+      title: '已核验 ' + leashCnt + ' 项更新限幅规则',
+      sub: V6.leash.dataplane_error || '符合条件的更新会话共享下载上限，实际速度以流量采样为准' };
   }
   if (unreadLg > 0) {
     return { dot: 'warn', title: '热点守护 ' + onlineCnt + ' 台设备 · 新发现 ' + unreadLg + ' 次明文外发', sub: '可在下方「隐私安检」查看具体应用域名并一键拦截' };
@@ -2336,11 +2367,7 @@ function v6RenderHeroCardHtml() {
   var expCnt = (hsActive && onlineCnt > 0 && V6.express.enabled) ? v6UniqueEscortCount(V6.express) : 0;
   var expSub = (expCnt ? expCnt + ' 台 · ' : '') + v6ExpressReading(V6.express).text;
 
-  var leashActCnt = v6ActiveLeashedCount();
-  var leashGraceStr = V6.leash.grace_mb >= 1024 ? (trim0((V6.leash.grace_mb / 1024).toFixed(1)) + 'G') : (V6.leash.grace_mb + 'M');
-  var leashSub = !V6.leash.enabled
-    ? '已关闭 · 点击开启'
-    : (leashActCnt > 0 ? ('限幅中 ' + leashActCnt + ' 项') : ('已开启 · 超' + leashGraceStr + '限幅'));
+  var leashView = v6LeashReading(V6.leash), leashSub = leashView.text;
 
   var sensorUnreadable = v6IsThermoSensorUnreadable(V6.thermo);
   var effTemp = v6EffectiveTempC(V6.thermo);
@@ -2384,7 +2411,7 @@ function v6RenderHeroCardHtml() {
         '<span class="cc-orb">' + bSvg('sqm') + '</span>' +
         '<span class="cc-txt"><b>游戏通话优先</b><small>' + escapeHtml(expSub) + '</small></span>' +
       '</button>' +
-      '<button type="button" class="cc-tile qos-tile press' + (V6.leash.enabled ? ' on qos-on' : '') + '" data-v6-tile="leash">' +
+      '<button type="button" class="cc-tile qos-tile press' + (leashView.fresh && V6.leash.enabled ? ' on qos-on' : '') + '" data-v6-tile="leash">' +
         '<span class="cc-orb">' + bSvg('leash') + '</span>' +
         '<span class="cc-txt"><b>后台更新限幅</b><small>' + escapeHtml(leashSub) + '</small></span>' +
       '</button>' +
@@ -2540,61 +2567,70 @@ function v6RenderExpressCardHtml() {
   '</div>';
 }
 
+function v6LeashRows(ul, view) {
+  var list = ul.sessions.filter(function (s) {
+    return s.paused || (ul.enabled && ul.hotspotAtRead && v6IsHotspotActive());
+  });
+  if (!ul.sessionsKnown) return '<div class="note warn">更新会话暂不可读</div>';
+  if (!list.length) return '<div class="lgd-summary-line"><span>' + (!ul.enabled ? '共享下载上限已关闭，其他策略仍单独执行' :
+    !v6IsHotspotActive() ? '热点未开启，等待新会话' : '本次未观测到符合条件的更新会话') + '</span></div>';
+  return '<div class="v6-flow-list">' + list.map(function (s, i) {
+    var current = view.fresh && v6IsHotspotActive();
+    var verified = view.applied > 0 && s.selectable && s.target && s.applied_kbps === ul.leash_kbps;
+    var state = !view.fresh ? '待刷新' : s.paused ? '已设暂停' : !current ? '待刷新' : s.bypass_once ? '本次放行标记' :
+      verified ? '共享上限已核验' : s.target ? '限幅待核验' : s.state === 'grace_fullspeed' ?
+        '额度内' + (s.rem_mb == null ? '' : ' · 余 ' + trim0(s.rem_mb.toFixed(1)) + ' MiB') : '状态未知';
+    var amount = s.down_mb == null ? '累计未知' : '累计 ' + trim0(s.down_mb.toFixed(1)) + ' MiB';
+    var rate = current && s.cur_kbps != null ? '采样 ' + trim0((s.cur_kbps / 1000).toFixed(3)) + ' Mbps' : '速率待采样';
+    var attrs = ' data-skey="' + escapeHtml(s.session_key) + '" data-mac="' + escapeHtml(s.mac) + '" data-host="' + escapeHtml(s.dst_host) + '"';
+    var controls = '';
+    if (!s.selectable) controls = '<span class="note">设备或会话未核实</span>';
+    else if (view.fresh) {
+      if (current && !s.bypass_once && !s.paused && ul.enabled) {
+        controls += '<button type="button" class="v6-mini-btn ok press" data-v6-act="leash-release"' + attrs + '>本次放行</button>';
+      }
+      controls += '<button type="button" class="v6-mini-btn ' + (s.paused ? 'pri' : 'warn') +
+        ' press" data-v6-act="leash-pause-toggle" data-paused="' + (s.paused ? '1' : '0') + '"' + attrs + '>' +
+        (s.paused ? '解除暂停' : '暂停更新') + '</button>';
+    }
+    var key = s.selectable ? s.session_key : 'unknown-' + i;
+    return '<div class="v6-flow-item" data-mkey="ul-' + escapeHtml(key) + '">' +
+      '<div class="v6-flow-main"><div class="v6-flow-t"><span class="v6-mono-badge b-' +
+        (verified ? 'ok' : s.paused ? 'bad' : s.target ? 'warn' : 'acc') + '">' + state + '</span><span>' +
+        escapeHtml(s.devName) + ' · ' + escapeHtml(s.vendor_label || s.dst_host || '未知服务') + '</span></div>' +
+        '<div class="v6-flow-s">' + amount + ' · ' + escapeHtml(s.dst_host || '未知地址') + ' · ' + rate + '</div></div>' +
+      '<div style="display:inline-flex;gap:6px;flex-wrap:wrap">' + controls + '</div></div>';
+  }).join('') + '</div>';
+}
 function v6RenderLeashCardHtml() {
-  var ul = V6.leash;
-  var sessHtml = '';
-  if (!ul.enabled) {
-    sessHtml = '<div class="lgd-summary-line"><span>后台大下载限幅已关闭，所有系统与商店下载均不限制速度</span></div>';
-  } else if (!v6IsHotspotActive() || !ul.sessions.length) {
-    sessHtml = '<div class="lgd-summary-line"><span style="display:inline-flex;align-items:center;gap:7px"><span class="v6-dot ok"></span><span>当前没有大体积后台更新在跑，日常小补丁将在 ' + ul.grace_mb + ' MB 高速额度内秒下完成</span></span></div>';
-  } else {
-    var seenUlKeys = {};
-    sessHtml = '<div class="v6-flow-list">' + ul.sessions.map(function (s, idx) {
-      var stBadge = s.paused
-        ? '<span class="v6-mono-badge b-bad">已暂停下载</span>'
-        : (s.bypass_once
-          ? '<span class="v6-mono-badge b-ok">本次不限速</span>'
-          : (s.state === 'leashed'
-            ? '<span class="v6-mono-badge b-warn">已限幅 ' + trim0((s.applied_kbps / 1000).toFixed(1)) + ' Mbps</span>'
-            : '<span class="v6-mono-badge b-acc">高速额度内（剩 ' + Math.max(0, Math.round(s.rem_mb)) + ' MB）</span>'));
-      var srcTitle = s.vendor_label || s.dst_host;
-      var ulKey = String(s.session_key || ((s.mac || s.src_ip || '') + '|' + (s.dst_host || s.dst_ip || idx)));
-      if (!ulKey || seenUlKeys[ulKey]) ulKey += '#' + idx;
-      seenUlKeys[ulKey] = 1;
-      return '<div class="v6-flow-item" data-mkey="ul-' + escapeHtml(ulKey) + '">' +
-        '<div class="v6-flow-main">' +
-          '<div class="v6-flow-t">' + stBadge + '<span>' + escapeHtml(s.devName) + ' · ' + escapeHtml(srcTitle) + '</span></div>' +
-          '<div class="v6-flow-s">已下载 ' + s.down_mb.toFixed(0) + ' MB · ' + escapeHtml(s.dst_host) + ' · 当前 ' + (s.cur_kbps > 0 ? (trim0((s.cur_kbps / 1000).toFixed(2)) + ' Mbps') : '0 Mbps') + '</div>' +
-        '</div>' +
-        '<div style="display:inline-flex;gap:6px;flex-wrap:wrap">' +
-          (!s.bypass_once ? '<button type="button" class="v6-mini-btn ok press" data-v6-act="leash-release" data-skey="' + escapeHtml(s.session_key) + '" data-mac="' + escapeHtml(s.mac) + '" data-host="' + escapeHtml(s.dst_host) + '">本次全速</button>' : '') +
-          '<button type="button" class="v6-mini-btn ' + (s.paused ? 'pri' : 'warn') + ' press" data-v6-act="leash-pause-toggle" data-paused="' + (s.paused ? '1' : '0') + '" data-skey="' + escapeHtml(s.session_key) + '" data-mac="' + escapeHtml(s.mac) + '" data-host="' + escapeHtml(s.dst_host) + '">' + (s.paused ? '继续下载' : '暂停下载') + '</button>' +
-        '</div>' +
-      '</div>';
-    }).join('') + '</div>';
-  }
-
+  var ul = V6.leash, view = v6LeashReading(ul);
+  var desc = '共享下载上限 ' + trim0((ul.leash_kbps / 1000).toFixed(3)) + ' Mbps · 每组前 ' + ul.grace_mb + ' MiB 免限';
+  var retry = '<button type="button" class="v6-mini-btn press" data-v6-tile="leash">重新读取</button>';
+  var header = '<div class="sgrp scard glass open" id="v6-card-leash">' +
+    '<div class="sgrp-h scard-h scard-head">' + gi('blue', 'leash') +
+      '<span class="tx"><b>后台大下载自动限幅</b><small style="white-space:normal">' + (ul.configKnown ? desc : escapeHtml(view.text)) + '</small></span>' +
+      (view.fresh ? toggle(ul.enabled, 'data-v6-tog="leash" aria-label="后台大下载自动限幅总开关"') : retry) + '</div>';
+  var message = '<div class="note' + (view.tone === 'ok' ? '' : ' warn') + '">' +
+    escapeHtml(view.text + (view.detail ? ' · ' + view.detail : '')) + '</div>';
+  if (!ul.configKnown && !ul.hasConfig) return header + message + '</div>';
+  var sessHtml = message + v6LeashRows(ul, view);
+  if (!view.fresh) sessHtml += '<div class="note">下方为上次读取的设置，需重新核对才能提交。</div>';
   var presets = [100, 200, 500, 1024];
   var presetChips = presets.map(function (mb) {
     var on = ul.grace_mb === mb;
-    return '<button type="button" class="lgd-tchip' + (on ? ' on' : '') + '" data-v6-act="leash-preset-grace" data-mb="' + mb + '">' + (mb >= 1024 ? '1 GB' : (mb + ' MB')) + '</button>';
+    return '<button type="button" class="lgd-tchip' + (on ? ' on' : '') + '" data-v6-act="leash-preset-grace" data-mb="' + mb + '">' + (mb >= 1024 ? '1 GiB' : (mb + ' MiB')) + '</button>';
   }).join('');
 
-  return '<div class="sgrp scard glass open" id="v6-card-leash">' +
-    '<div class="sgrp-h scard-h scard-head">' +
-      gi('blue', 'leash') +
-      '<span class="tx"><b>后台大下载自动限幅</b><small>前 ' + ul.grace_mb + ' MB 高速放行小补丁，超出后平滑限幅至 ' + trim0((ul.leash_kbps / 1000).toFixed(1)) + ' Mbps</small></span>' +
-      toggle(ul.enabled, 'data-v6-tog="leash" aria-label="后台大下载自动限幅总开关"') +
-    '</div>' +
+  return header +
     '<div class="v6-scard-body">' +
       sessHtml +
-      '<details class="v6-adv-fold" data-v6-fold="leash"' + (V6.advOpen.leash ? ' open' : '') + '>' +
-        '<summary><span>修改免限速额度与限幅速度</span><span class="v6-adv-r"><span>' + ul.grace_mb + ' MB / ' + ul.leash_kbps + ' Kbps</span><span class="v6-adv-chev">' + v6Svg('chev') + '</span></span></summary>' +
+      '<details class="v6-adv-fold" data-mkey="leash-form" data-v6-fold="leash"' + (V6.advOpen.leash ? ' open' : '') + '>' +
+        '<summary><span>额度与共享下载上限</span><span class="v6-adv-r"><span>' + ul.grace_mb + ' MiB / ' + ul.leash_kbps + ' kbps</span><span class="v6-adv-chev">' + v6Svg('chev') + '</span></span></summary>' +
         '<div class="v6-adv-body">' +
           '<div class="v6-quick-chips"><span class="note" style="margin:0">常用额度：</span>' + presetChips + '</div>' +
           '<div class="v6-num-grid">' +
-            '<label class="v6-num-field"><span>免限速高速额度</span><span class="v6-num-box"><input id="v6-ul-grace" type="number" min="10" max="10240" step="10" inputmode="numeric" value="' + ul.grace_mb + '"><span class="u">MB</span></span></label>' +
-            '<label class="v6-num-field"><span>超额后限幅值（1500 ≈ 1.5Mbps）</span><span class="v6-num-box"><input id="v6-ul-kbps" type="number" min="128" max="1000000" step="100" inputmode="numeric" value="' + ul.leash_kbps + '"><span class="u">Kbps</span></span></label>' +
+            '<label class="v6-num-field"><span>每组免限额</span><span class="v6-num-box"><input id="v6-ul-grace" type="number" min="10" max="10240" step="1" inputmode="numeric" value="' + ul.grace_mb + '"><span class="u">MiB</span></span></label>' +
+            '<label class="v6-num-field"><span>共享下载上限</span><span class="v6-num-box"><input id="v6-ul-kbps" type="number" min="128" max="1000000" step="1" inputmode="numeric" value="' + ul.leash_kbps + '"><span class="u">kbps</span></span></label>' +
           '</div>' +
           '<div style="display:flex;justify-content:flex-end">' +
             '<button type="button" class="btn sm pri press" data-v6-act="leash-save">保存限幅设置</button>' +
@@ -5862,55 +5898,122 @@ function v6PostExpress(op, el) {
   });
 }
 
-function v6PostLeash(payload, el, msg, fromUndo) {
-  var act = (payload && payload.action) || 'config';
-  var undoPayload = null;
-  if (act === 'config') {
-    var cfgUndo = { action: 'config' };
-    var hasCfgKey = false;
-    ['enabled', 'grace_mb', 'leash_kbps'].forEach(function (k) {
-      if (payload && Object.prototype.hasOwnProperty.call(payload, k) && payload[k] !== undefined) {
-        cfgUndo[k] = V6._committed.leash[k];
-        hasCfgKey = true;
-      }
-    });
-    if (hasCfgKey) undoPayload = cfgUndo;
-  } else if (act === 'pause_update' || act === 'resume_update') {
-    undoPayload = {
-      action: act === 'pause_update' ? 'resume_update' : 'pause_update',
-      session_key: payload.session_key || '',
-      mac: payload.mac || '',
-      dst_host: payload.dst_host || ''
-    };
-  }
-  if (api && typeof api.bumpWriteGen === 'function') api.bumpWriteGen();
-  V6.mutUntil.leash = Date.now() + 1500;
-  return busyWhile(el, api.post(V6_API.updateLeash, payload)).then(function (r) {
-    v6ApplyLeashData(r || payload, true);
-    v6RefreshHeroDom();
-    v6RefreshActiveSubviewDom();
-    v6RefreshDevicesBannerDom();
-    if (S.page === 'devices') renderDevList(false);
-    if (!fromUndo && msg && undoPayload && typeof undoToast === 'function') {
-      undoToast(msg, function () {
-        if (undoPayload.action === 'config') {
-          ['enabled', 'grace_mb', 'leash_kbps'].forEach(function (k) {
-            if (Object.prototype.hasOwnProperty.call(undoPayload, k)) {
-              V6.leash[k] = undoPayload[k];
-            }
-          });
-          v6RefreshHeroDom();
-        }
-        return v6PostLeash(undoPayload, null, '已撤销后台更新限幅变更', true);
-      });
-    } else if (msg) {
-      toast(msg);
-    }
-  }).catch(function (e) {
-    V6.mutUntil.leash = 0;
-    toast(errText(e), 'err');
-    v6LoadCockpitAll();
+function v6LeashSession(ul, body) {
+  var rows = ul.sessions.filter(function (s) {
+    return s.selectable && s.session_key === body.session_key && s.mac === body.mac && s.dst_host === body.dst_host;
   });
+  return rows.length === 1 ? rows[0] : null;
+}
+function v6SaveLeashValues(el) {
+  var grace = $('#v6-ul-grace'), speed = $('#v6-ul-kbps');
+  var mb = fieldNumber(grace), kbps = fieldNumber(speed);
+  if (!Number.isInteger(mb) || mb < 10 || mb > 10240 || !Number.isInteger(kbps) || kbps < 128 || kbps > 1000000) {
+    toast('额度应为 10–10240 MiB，下载上限应为 128–1000000 kbps，均填整数', 'warn');
+    return;
+  }
+  var body = { action: 'config' };
+  // 非本次编辑项可能已在其他终端更改，不从旧表单回填。
+  if (mb !== Number(grace.defaultValue)) body.grace_mb = mb;
+  if (kbps !== Number(speed.defaultValue)) body.leash_kbps = kbps;
+  if (body.grace_mb == null && body.leash_kbps == null) { toast('额度与上限未更改', 'warn'); return; }
+  return v6PostLeash(body, el, null, { grace_mb: Number(grace.defaultValue), leash_kbps: Number(speed.defaultValue) });
+}
+function v6PostLeash(body, el, undoExpected, displayed) {
+  var ul = V6.leash, act = body.action, config = act === 'config';
+  if (ul.saving || api.repairBusy || api.syncBusy || api.queuedActions || api.writeInFlight) {
+    toast(ul.saving ? '正在核对更新限幅，请稍后再试' : '有其他操作正在执行，本次未提交', 'warn');
+    return Promise.resolve(false);
+  }
+  var before = undoExpected || displayed || V6._committed.leash;
+  var fresh = v6LeashReading(ul).fresh, gen = api.writeGen, page = S.page, wrote = false;
+  var keys = ['enabled', 'grace_mb', 'leash_kbps'].filter(function (k) { return k in body; });
+  var fields = { grace_mb: $('#v6-ul-grace'), leash_kbps: $('#v6-ul-kbps') }, draft = {};
+  keys.forEach(function (k) { if (fields[k]) draft[k] = fields[k].value; });
+  var sync = function (accepted) {
+    keys.forEach(function (k) {
+      if (fields[k]) syncNumberDraft(fields[k], draft[k], ul[k], accepted && !undoExpected);
+    });
+  };
+  var undo = null, get = function () { return api.get(V6_API.updateLeash, null, { timeout: 7000 }); };
+  var label = { pause_update: '暂停更新', resume_update: '解除暂停', bypass_once: '本次放行' }[act] || '更新限幅';
+  ul.saving = true;
+  var save = get().then(function (response) {
+    if (api.writeGen !== gen || api.writeInFlight || page !== S.page || !backgroundReadsAllowed()) {
+      toast('状态已变化，更新限幅未提交', 'warn'); return false;
+    }
+    if (!v6ApplyLeashData(response, true)) { toast(ul.configError || '更新限幅配置不可读，本次未提交', 'warn'); return false; }
+    if (!fresh || !before || act === 'read') { toast('已重新读取更新限幅，请核对配置', 'warn'); return false; }
+    if (config) {
+      if (!keys.length || keys.some(function (k) { return before[k] !== ul[k]; })) {
+        sync(false);
+        toast('更新限幅配置已变化，已重读，本次未覆盖', 'warn'); return false;
+      }
+      if (keys.every(function (k) { return body[k] === ul[k]; })) { toast('更新限幅配置未变化', 'warn'); return false; }
+      undo = { action: 'config' };
+      keys.forEach(function (k) { undo[k] = ul[k]; });
+    } else {
+      var selected = v6LeashSession(ul, body);
+      if (!selected || (act === 'resume_update' ? !selected.paused :
+          selected.paused || !ul.enabled || !v6IsHotspotActive() || (act === 'bypass_once' && selected.bypass_once))) {
+        toast('更新会话已变化或无法唯一确定，未提交', 'warn'); return false;
+      }
+      if (act !== 'bypass_once' && !selected.bypass_once) {
+        undo = Object.assign({}, body, { action: act === 'pause_update' ? 'resume_update' : 'pause_update' });
+      }
+    }
+    wrote = true;
+    return api.post(V6_API.updateLeash, body).then(function (r) {
+      if (!r || r.ok !== true) throw HttpError('更新限幅回执异常', 200, r);
+      if (api.writeGen !== gen + 2 || api.writeInFlight || !v6ApplyLeashData(r, true)) throw new Error('保存回执与当前状态不符');
+      var view = v6LeashReading(ul), feedback;
+      if (config) {
+        if (keys.some(function (k) { return body[k] !== ul[k]; })) throw new Error('配置回执与请求不一致');
+        sync(true);
+        feedback = { text: (undoExpected ? '已撤销限幅配置变更' : '更新限幅配置已保存') + ' · ' + view.text, tone: view.tone };
+      } else {
+        var row = v6LeashSession(ul, body);
+        var matched = row && (act === 'bypass_once' ? row.bypass_once && r.bypassed_sessions > 0 :
+          row.paused === (act === 'pause_update'));
+        feedback = filterFeedback(label, r, null, matched);
+        if (feedback.tone !== 'ok') undo = null;
+        if (ul.dataplane_status === 'partial' || ul.dataplane_status === 'pending_sync') {
+          feedback.text += ' · ' + view.text;
+          feedback.tone = 'warn';
+        }
+      }
+      if (!undoExpected && undo) {
+        var expected = V6._committed.leash;
+        undoToast(feedback.text, function () { return v6PostLeash(undo, null, expected); }, { kind: feedback.tone });
+      } else toast(feedback.text, feedback.tone);
+      return true;
+    });
+  }).catch(function (e) {
+    if (api.writeGen === gen || wrote && api.writeGen === gen + 2) v6ApplyLeashData(null, true);
+    if (!wrote) { toast('更新限幅未提交 · ' + errText(e), 'warn'); return false; }
+    var base = label + '回执未确认 · ' + errText(e);
+    if (!backgroundReadsAllowed() || api.writeInFlight) { toast(base + '，请刷新核对', 'warn'); return false; }
+    var readGen = api.writeGen;
+    return get().catch(function () { return null; }).then(function (r) {
+      var known = readGen === api.writeGen && !api.writeInFlight && v6ApplyLeashData(r, true);
+      if (config && known) sync(false);
+      if (!config && e.body && e.body.steps) {
+        var row = known && v6LeashSession(ul, body);
+        var observed = row && (act === 'bypass_once' ? row.bypass_once : row.paused === (act === 'pause_update'));
+        var f = filterFeedback(label, null, e, row ? observed : null);
+        toast(f.text, f.tone);
+      } else {
+        toast(base + (known ? ' · 已重新读取，请核对当前设置' : ' · 回读失败，请刷新核对'), 'warn');
+      }
+      return false;
+    });
+  });
+  var finish = function (ok) {
+    ul.saving = false;
+    V6.mutUntil.leash = Date.now() + 1500;
+    v6RefreshExpress(); // 与优先策略共享概览磁贴、护航子页和设备状态条。
+    return ok;
+  };
+  return busyWhile(el, save).then(finish, function (e) { toast(errText(e), 'err'); return finish(false); });
 }
 
 function v6PostThermo(payload, el, msg, fromUndo) {
@@ -6218,11 +6321,7 @@ function v6BindEvents() {
       if (bKind === 'express') {
         v6PostExpress({ enabled: !V6.express.enabled }, tileBtn);
       } else if (bKind === 'leash') {
-        var nextUl = !V6.leash.enabled;
-        V6.leash.enabled = nextUl;
-        v6RefreshHeroDom();
-        if (V6.subtab === 'escort') v6RefreshActiveSubviewDom();
-        v6PostLeash({ action: 'config', enabled: nextUl }, tileBtn, nextUl ? '已开启后台大更新限幅' : '已关闭后台大更新限幅');
+        v6PostLeash(v6LeashReading(V6.leash).fresh ? { action: 'config', enabled: !V6.leash.enabled } : { action: 'read' }, tileBtn);
       } else if (bKind === 'thermo') {
         var nextTh = !V6.thermo.enabled;
         V6.thermo.enabled = nextTh;
@@ -6242,7 +6341,7 @@ function v6BindEvents() {
       var nextOn = vTog.getAttribute('aria-checked') !== 'true';
       if (typeof haptic === 'function') haptic(10);
       var kind = vTog.getAttribute('data-v6-tog');
-      if (kind !== 'express' && kind !== 'express-auto') vTog.setAttribute('aria-checked', String(nextOn));
+      if (kind !== 'express' && kind !== 'express-auto' && kind !== 'leash') vTog.setAttribute('aria-checked', String(nextOn));
       if (kind === 'lgd-notify') {
         v6SaveLeakGuardConfig({ notify_enabled: nextOn }, vTog, nextOn ? '已开启手机状态栏提醒' : '已关闭手机状态栏提醒');
       } else if (kind === 'lgd-mask') {
@@ -6252,9 +6351,7 @@ function v6BindEvents() {
       } else if (kind === 'express-auto') {
         v6PostExpress({ auto_detect: nextOn }, vTog);
       } else if (kind === 'leash') {
-        V6.leash.enabled = nextOn;
-        v6RefreshHeroDom();
-        v6PostLeash({ action: 'config', enabled: nextOn }, vTog, nextOn ? '后台大下载限幅已开启' : '后台大下载限幅已关闭');
+        v6PostLeash({ action: 'config', enabled: nextOn }, vTog);
       } else if (kind === 'thermo') {
         V6.thermo.enabled = nextOn;
         v6RefreshHeroDom();
@@ -6532,25 +6629,11 @@ function v6BindEvents() {
         v6PostExpress({ mac: emac, add: V6.express.forced_macs.indexOf(emac) < 0 }, actEl);
         break;
       case 'leash-preset-grace':
-        var pMb = clamp(Math.round(num(actEl.getAttribute('data-mb'), 200)), 10, 10240);
-        var gInp = document.getElementById('v6-ul-grace');
-        if (gInp) gInp.value = String(pMb);
-        V6.leash.grace_mb = pMb;
-        v6PostLeash({
-          action: 'config',
-          grace_mb: pMb
-        }, actEl, '免限速高速额度已设为 ' + (pMb >= 1024 ? '1 GB' : (pMb + ' MB')));
+        var pMb = Number(actEl.getAttribute('data-mb'));
+        if ([100, 200, 500, 1024].indexOf(pMb) >= 0) v6PostLeash({ action: 'config', grace_mb: pMb }, actEl);
         break;
       case 'leash-save':
-        var gm = clamp(Math.round(num(($('#v6-ul-grace') || {}).value, 200)), 10, 10240);
-        var kb = clamp(Math.round(num(($('#v6-ul-kbps') || {}).value, 1500)), 128, 1000000);
-        V6.leash.grace_mb = gm;
-        V6.leash.leash_kbps = kb;
-        v6PostLeash({
-          action: 'config',
-          grace_mb: gm,
-          leash_kbps: kb
-        }, actEl, '已保存：前 ' + gm + ' MB 全速，超额限速 ' + trim0((kb / 1000).toFixed(1)) + ' Mbps');
+        v6SaveLeashValues(actEl);
         break;
       case 'leash-release':
         var rMac = actEl.getAttribute('data-mac') || '';
@@ -6559,7 +6642,7 @@ function v6BindEvents() {
           session_key: actEl.getAttribute('data-skey') || '',
           mac: v6ValidMac(rMac) ? rMac : '',
           dst_host: actEl.getAttribute('data-host') || ''
-        }, actEl, '已对该下载执行本次全速放行');
+        }, actEl);
         break;
       case 'leash-pause-toggle':
         var isPaused = actEl.getAttribute('data-paused') === '1';
@@ -6569,7 +6652,7 @@ function v6BindEvents() {
           session_key: actEl.getAttribute('data-skey') || '',
           mac: v6ValidMac(pMac) ? pMac : '',
           dst_host: actEl.getAttribute('data-host') || ''
-        }, actEl, isPaused ? '已继续下载该更新' : '已暂停该后台更新');
+        }, actEl);
         break;
       case 'thermo-save':
         var t1 = clamp(Math.round(num(($('#v6-th-t1') || {}).value, 42)), 30, 70);
