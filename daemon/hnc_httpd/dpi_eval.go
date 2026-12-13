@@ -811,8 +811,9 @@ func (h *evalHistory) loadEvalSamples(hncDir string, days int, cutoff int64, now
 			start, oldSkipped := len(out), skipped
 			var ok bool
 			found, ok = h.scan(prefix+".jsonl", maxLabelSampleBytes, func(line []byte) bool {
-				var s evalSample
-				if json.Unmarshal(line, &s) != nil || s.Ts <= 0 {
+				// 缺失或 null 的 UID 不能当成明确记录的系统 UID 0。
+				s := evalSample{UID: -1}
+				if json.Unmarshal(line, &s) != nil || s.Ts <= 0 || s.UID < 0 {
 					h.mark("invalid_record")
 					return true
 				}
@@ -823,7 +824,7 @@ func (h *evalHistory) loadEvalSamples(hncDir string, days int, cutoff int64, now
 					skipped++
 					return true
 				}
-				if s.Pkg == "" {
+				if strings.TrimSpace(s.Pkg) == "" {
 					h.mark("invalid_record")
 					return true
 				}

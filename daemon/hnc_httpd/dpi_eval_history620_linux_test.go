@@ -288,3 +288,41 @@ func TestEvalHistory620Clock(t *testing.T) {
 		t.Error("开关关闭后仍复用已开启的快照")
 	}
 }
+
+func TestEvalHistory620IncompleteFields(t *testing.T) {
+	now := time.Now().Add(-time.Minute)
+	for _, test := range []struct {
+		name, row string
+		want      string
+		skipped   int
+	}{
+		{"missing", "\"pkg\":\"com.example\"", "unavailable", 0},
+		{"null", "\"pkg\":\"com.example\",\"uid\":null", "unavailable", 0},
+		{"negative", "\"pkg\":\"com.example\",\"uid\":-1", "unavailable", 0},
+		{"blank", "\"pkg\":\"  \",\"uid\":12000", "unavailable", 0},
+		{"root", "\"pkg\":\"com.example\",\"uid\":0", "empty", 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := evalDir(t)
+			path, _ := eval620Paths(dir, now)
+			line := fmt.Sprintf("{\"ts\":%d,%s}\n", now.Unix(), test.row)
+			if err := os.WriteFile(path, []byte(line), 0600); err != nil {
+				t.Fatal(err)
+			}
+			r := eval620Request(dir, true)
+			eval620Check(t, r, test.want, 0, "empty", 0)
+			if r["skipped_system"] != float64(test.skipped) {
+				t.Errorf("跳过系统 UID 数量 %v，预期 %d", r["skipped_system"], test.skipped)
+			}
+		})
+	}
+	t.Run("foreground", func(t *testing.T) {
+		dir := evalDir(t)
+		_, path := eval620Paths(dir, now)
+		line := fmt.Sprintf("{\"ts\":%d,\"pkg\":\"  \",\"source\":\"window\"}\n", now.Unix())
+		if err := os.WriteFile(path, []byte(line), 0600); err != nil {
+			t.Fatal(err)
+		}
+		eval620Check(t, eval620Request(dir, true), "empty", 0, "unavailable", 0)
+	})
+}

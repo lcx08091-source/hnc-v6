@@ -354,7 +354,7 @@ func (h *evalHistory) foregroundDay(hncDir, day string) []selfFGRecord {
 		var rows []selfFGRecord
 		_, ok := h.scan(path, 4*selfFGMaxDayBytes, func(line []byte) bool {
 			var rec selfFGRecord
-			if json.Unmarshal(line, &rec) != nil || rec.Pkg == "" || rec.Ts <= 0 {
+			if json.Unmarshal(line, &rec) != nil || strings.TrimSpace(rec.Pkg) == "" || rec.Ts <= 0 {
 				h.mark("invalid_record")
 				return true
 			}
