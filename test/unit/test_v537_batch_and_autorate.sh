@@ -107,7 +107,10 @@ mock_teardown
 
 test_start "v5.37: iptables_manager set_isolation installs dual-stack HNC_ISOLATE drop chain"
 v537_make_env
-sh "$HNC_DIR/bin/iptables_manager.sh" set_isolation wlan2 on
+. "$HNC_REPO_ROOT/test/helpers/iptables_mock.sh"
+install_iptables_mock "$MOCK_BIN_DIR"
+sh "$HNC_DIR/bin/iptables_manager.sh" set_isolation wlan2 on &&
+assert_eq 1 "$(grep -cxF -- '-A FORWARD -j HNC_ISOLATE' "$HNC_DIR/run/ip6tables.filter")" &&
 assert_contains "$(cat "$MOCK_LOG")" "-A HNC_ISOLATE -i wlan2 -o wlan2 -j DROP" "L3 client isolation DROP installed" &&
 test_pass
 mock_teardown

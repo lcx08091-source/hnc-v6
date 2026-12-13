@@ -1045,23 +1045,18 @@ case "$1" in
     set_isolation)
         gate_lock || exit 11
         _ipt_resolve
-        _iso_if=$2; _iso_on=$3
-        for _T in "$IPT" "$(ipv6_filter_ok && echo "$IP6T")"; do
-            [ -z "$_T" ] && continue
-            for _k in 1 2 3 4; do $_T -t filter -D FORWARD -j HNC_ISOLATE 2>/dev/null || break; done
-            $_T -t filter -F HNC_ISOLATE 2>/dev/null || true
-            if [ "$_iso_on" = "on" ] || [ "$_iso_on" = "1" ] || [ "$_iso_on" = "true" ]; then
-                [ -n "$_iso_if" ] || { gate_unlock; exit 1; }
-                $_T -t filter -N HNC_ISOLATE 2>/dev/null || $_T -t filter -F HNC_ISOLATE 2>/dev/null
-                $_T -t filter -A HNC_ISOLATE -i "$_iso_if" -o "$_iso_if" -j DROP 2>/dev/null
-                _iso_pos=$(hnc_fwd_insert_pos "$_T" HNC_ISOLATE)
-                $_T -t filter -I FORWARD "$_iso_pos" -j HNC_ISOLATE 2>/dev/null
-            else
-                $_T -t filter -X HNC_ISOLATE 2>/dev/null || true
-            fi
-        done
-        gate_unlock
-        exit 0 ;;
+        trap 'gate_unlock' EXIT
+        trap 'exit 143' TERM
+        trap 'exit 130' INT
+        [ -r "$HNC_DIR/bin/hnc_filter_verify.sh" ] || exit 14
+        . "$HNC_DIR/bin/hnc_filter_verify.sh" || exit 14
+        hncf_simple HNC_ISOLATE "$2" "$3"
+        rc=$?
+        if [ "$rc" != 0 ]; then
+            log "client isolation unavailable or unverified rc=$rc"
+            echo "ISOLATION=unverified rc=$rc"
+        fi
+        exit "$rc" ;;
     ensure_stats_online) ensure_stats_online ;;
     stats_all)         stats_all ;;
     *)

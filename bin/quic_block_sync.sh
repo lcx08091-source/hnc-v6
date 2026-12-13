@@ -35,8 +35,6 @@ command -v hnc_fwd_insert_pos >/dev/null 2>&1 || {
         printf '%s\n' "$_p"
     }
 }
-RULES="$HNC_DIR/data/rules.json"
-LOG="$HNC_DIR/logs/service.log"
 IPT=${HNC_IPT:-"iptables -w 2"}
 IP6T=${HNC_IP6T:-"ip6tables -w 2"}
 if [ -z "${HNC_IPT:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && command -v iptables >/dev/null 2>&1; then
@@ -54,16 +52,8 @@ if [ -z "${HNC_IP6T:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && command -v ip6tables
     fi
 fi
 
-log() { { echo "$(date '+%Y-%m-%d %H:%M:%S') [quic_block] $*" >> "$LOG"; } 2>/dev/null; }
-run() { "$@" 2>/dev/null; }
-
-mode=false
-if [ -f "$RULES" ]; then
-    mode=$(tr -d '\r\n' < "$RULES" 2>/dev/null | grep -oE '"quic_block"[[:space:]]*:[[:space:]]*(true|false)' \
-           | head -1 | grep -oE 'true|false')
-    [ -n "$mode" ] || mode=false
-fi
-
+. "$HNC_DIR/bin/hnc_filter_verify.sh" || exit 14
+mode=$(hncf_enabled quic_block) || { echo "QUIC_BLOCK=invalid_config"; exit 14; }
 iface=${HNC_WL_IFACE:-}
 if [ -z "$iface" ]; then
     case "$(cat "$HNC_DIR/run/hnc_state" 2>/dev/null)" in
@@ -76,49 +66,19 @@ if [ -z "$iface" ]; then
 fi
 case "$iface" in *[!A-Za-z0-9_.-]*) iface="" ;; esac
 
-v6=0
-_ip6_bin="${IP6T%% *}"
-if command -v "$_ip6_bin" >/dev/null 2>&1 && $IP6T -t filter -L -n >/dev/null 2>&1; then
-    v6=1
-fi
-
-teardown() {
-    local T i
-    for T in "$IPT" "$([ "$v6" = 1 ] && echo "$IP6T")"; do
-        [ -n "$T" ] || continue
-        i=0
-        while run $T -t filter -D FORWARD -j HNC_QUIC; do
-            i=$((i + 1))
-            [ "$i" -ge 20 ] && break
-        done
-        run $T -t filter -F HNC_QUIC
-        run $T -t filter -X HNC_QUIC
-    done
-}
-
-teardown
-if [ "$mode" != "true" ]; then
-    log "mode=off, chain removed"
+on=0
+if [ "$mode" = true ] && [ -n "$iface" ]; then on=1; fi
+hncf_simple HNC_QUIC "$iface" "$on"
+rc=$?
+case "$rc" in
+    0) ;;
+    8) echo 'QUIC_BLOCK=partial ipv6_filter=unsupported'; exit 8 ;;
+    *) echo "QUIC_BLOCK=unverified rc=$rc"; exit "$rc" ;;
+esac
+if [ "$mode" != true ]; then
     echo "QUIC_BLOCK=off"
-    exit 0
-fi
-if [ -z "$iface" ]; then
-    log "mode=on but hotspot iface unknown, deferred"
+elif [ -z "$iface" ]; then
     echo "QUIC_BLOCK=pending"
-    exit 0
+else
+    echo "QUIC_BLOCK=on iface=$iface"
 fi
-
-run $IPT -t filter -N HNC_QUIC
-run $IPT -t filter -A HNC_QUIC -i "$iface" -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable \
-    || run $IPT -t filter -A HNC_QUIC -i "$iface" -p udp --dport 443 -j DROP
-_qpos4=$(hnc_fwd_insert_pos "$IPT" HNC_QUIC)
-run $IPT -t filter -I FORWARD "$_qpos4" -j HNC_QUIC || log "WARN: v4 link failed"
-if [ "$v6" = 1 ]; then
-    run $IP6T -t filter -N HNC_QUIC
-    run $IP6T -t filter -A HNC_QUIC -i "$iface" -p udp --dport 443 -j REJECT --reject-with icmp6-port-unreachable \
-        || run $IP6T -t filter -A HNC_QUIC -i "$iface" -p udp --dport 443 -j DROP
-    _qpos6=$(hnc_fwd_insert_pos "$IP6T" HNC_QUIC)
-    run $IP6T -t filter -I FORWARD "$_qpos6" -j HNC_QUIC || log "WARN: v6 link failed"
-fi
-log "mode=on iface=$iface v6=$v6"
-echo "QUIC_BLOCK=on iface=$iface"
