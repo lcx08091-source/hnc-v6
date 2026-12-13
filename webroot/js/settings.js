@@ -462,9 +462,9 @@ function autorateFoldHtml(c) {
   var stTxt = autorateStateLabel(ar);
   var body = '<div id="ar-observation">' + autorateObservationHtml(ar) + '</div>' +
     '<div class="grid2"><label class="field">下行保底' + inp('ar-dmin', num(ar.down_min_mbps, 24), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label>' +
-    '<label class="field">下行峰值' + inp('ar-dmax', num(ar.down_max_mbps, 320), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label></div>' +
+    '<label class="field">下行峰值' + inp('ar-dmax', num(ar.down_max_mbps, 320), 'Mbps', 'type="number" min="5" max="10000" step="0.001"') + '</label></div>' +
     '<div class="grid2"><label class="field">上行保底' + inp('ar-umin', num(ar.up_min_mbps, 8), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label>' +
-    '<label class="field">上行峰值' + inp('ar-umax', num(ar.up_max_mbps, 80), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label></div>' +
+    '<label class="field">上行峰值' + inp('ar-umax', num(ar.up_max_mbps, 80), 'Mbps', 'type="number" min="2" max="10000" step="0.001"') + '</label></div>' +
     '<label class="field">拥塞退避 RTT 膨胀阈值 (ΔRTT)' + inp('ar-delta', num(ar.rtt_delta_ms, 25), 'ms', 'type="number" min="5" max="250" step="any"') + '</label>' +
     '<div class="note">开启后保留静态基准，按更严格的上限执行。自适应控制最低目标为下行 5、上行 2 Mbps。</div>' +
     '<button class="btn pri press" data-act="ar-save"' + (htbOk() ? '' : ' disabled') + '>保存自适应带宽策略</button>';
@@ -1403,6 +1403,11 @@ function retrySettingsRead(el, alerts) {
     else if (S.page === 'devices') renderDevices(false);
   });
 }
+// 仅当并发写入或更晚的读取淘汰了首次回读时，再向最新代次读取一次。
+function readAfterSettingChange(load) {
+  var read = function () { return Promise.resolve(api._q).then(function () { return load(); }); };
+  return read().then(function (c) { return c === null ? read() : c; });
+}
 // 开关写入回执与配置回读是独立结果。网络故障可能发生在落盘之后，禁止重放写入或直接回拨开关。
 function saveSetting(el, action, params, label) {
   if (api.repairBusy) {
@@ -1413,12 +1418,8 @@ function saveSetting(el, action, params, label) {
   var alerts = action === 'alert_config_set', load = alerts ? loadAlertConfig : loadConfig;
   var wanted = (action === 'hotspot_save' ? params.autostart : params.enabled) === 'true';
   var error, result, observed, readError, sameValues = true;
-  var read = function () { return Promise.resolve(api._q).then(function () { return load(); }); };
-  var task = api.action(action, params).then(function (r) { result = r; }, function (e) { error = e; }).then(read)
-    .then(function (c) {
-      // 仅当并发写入或更晚的读取淘汰了首次回读时，再向最新代次读取一次。
-      return c === null ? read() : c;
-    }).then(function (c) {
+  var task = api.action(action, params).then(function (r) { result = r; }, function (e) { error = e; })
+    .then(function () { return readAfterSettingChange(load); }).then(function (c) {
       if (!c) { readError = '有其他设置正在变更'; return; }
       if (alerts) {
         observed = params.section === 'master' ? c.enabled : c[params.section].enabled;
@@ -1633,26 +1634,41 @@ function bandwidthParams(auto, enabled) {
   if (![down, up, dMax, uMax].every(function (v) { return v >= 1 && v <= 10000; })) throw new Error('自适应带宽应为 1 到 10000 Mbps');
   issue = rateIssue(down, up, 'global') || rateIssue(dMax, uMax, 'global');
   if (issue) throw new Error(issue);
+  if (dMax < 5 || uMax < 2) throw new Error('自适应下行峰值不能低于 5 Mbps，上行峰值不能低于 2 Mbps');
   if (dMax < down || uMax < up) throw new Error('峰值带宽不能低于保底带宽');
   if (!(delta >= 5 && delta <= 250)) throw new Error('RTT 阈值应为 5 到 250 ms');
   // 自适应是仲裁器输入。保存与开关共用一条写请求，避免先关掉用户静态基准。
   return { autorate_enabled: 'true', down_min_mbps: down, down_max_mbps: dMax, up_min_mbps: up, up_max_mbps: uMax, rtt_delta_ms: delta };
 }
+function bandwidthConfirmed(c, auto, enabled, p) {
+  var ar = c.autorate || {};
+  if (auto) {
+    if (ar.enabled !== enabled) return false;
+    return !enabled || ['down_min_mbps', 'down_max_mbps', 'up_min_mbps', 'up_max_mbps', 'rtt_delta_ms'].every(function (k) {
+      return ar[k] === p[k];
+    });
+  }
+  if (c.global_shaper_enabled !== enabled) return false;
+  return !enabled || (ar.enabled !== true && rateToMbps(c.global_shaper_down) === rateToMbps(p.rate_down) &&
+    rateToMbps(c.global_shaper_up) === rateToMbps(p.rate_up));
+}
 var bandwidthBusy = false;
 function applyBandwidth(btn, auto, enabled) {
   var syncSwitch = function () {
-    if (btn.hasAttribute('aria-checked')) btn.setAttribute('aria-checked', String(auto ? !!(S.cfg.autorate && S.cfg.autorate.enabled) : !!S.cfg.global_shaper_enabled));
+    if (!btn.hasAttribute('aria-checked')) return;
+    var c = S.cfg || {}, active = auto ? c.autorate && c.autorate.enabled : c.global_shaper_enabled;
+    btn.setAttribute('aria-checked', !S.cfgError && typeof active === 'boolean' ? String(active) : 'mixed');
   };
+  if (api.repairBusy) { syncSwitch(); toast(errText(repairConflict()), 'warn'); return; }
   if (bandwidthBusy) { syncSwitch(); toast('带宽设置正在提交', 'warn'); return; }
   var p;
   try { p = bandwidthParams(auto, enabled); } catch (e) { syncSwitch(); toast(errText(e), 'err'); return; }
   var label = auto ? '自适应整形' : '静态整形';
   var acknowledge = enabled ? acknowledgeInputs(btn.closest('[data-foldkey]')) : null;
-  var msg, tone;
+  var msg, tone, outcome;
   bandwidthBusy = true;
   var pending = api.action(auto ? 'autorate_set' : 'global_shaper_set', p).then(function (r) {
-    var outcome = controlOutcome(r, !!(enabled && (auto || p.rate_down)), !!(enabled && (auto || p.rate_up)), cap('uplink_supported') !== false);
-    if (acknowledge) acknowledge(outcome);
+    outcome = controlOutcome(r, !!(enabled && (auto || p.rate_down)), !!(enabled && (auto || p.rate_up)), cap('uplink_supported') !== false);
     msg = controlText(outcome, label);
     tone = outcome.tone;
     S.shaper = { tier: S.shaper && S.shaper.tier, probe: S.shaper && S.shaper.probe, status: r.status || '' };
@@ -1663,10 +1679,21 @@ function applyBandwidth(btn, auto, enabled) {
     S.shaper = { tier: S.shaper && S.shaper.tier, probe: S.shaper && S.shaper.probe, status: partial ? 'partial' : '' };
   }).then(function () {
     // 部分成功甚至返回错误时也可能已写入配置。读取真实值，不靠切回开关推测状态。
-    return loadConfig().catch(function () {
+    var unconfirmed = function () {
       if (!tone) tone = 'warn';
-      msg += ' · 配置刷新失败，请核对开关状态';
-    });
+      msg = (outcome && outcome.complete ? label + '已提交' : msg) + ' · 配置状态未确认，请重新读取';
+    };
+    return readAfterSettingChange(loadConfig).then(function (c) {
+      if (!c || (auto && (!c.autorate || typeof c.autorate.enabled !== 'boolean'))) {
+        S.cfgError = c ? '未返回自适应配置' : '其他设置正在变更';
+        return unconfirmed();
+      }
+      if (!outcome) return;
+      if (!bandwidthConfirmed(c, auto, enabled, p)) {
+        tone = 'warn';
+        msg = (outcome.complete ? label : msg) + ' · 配置回读与请求不一致，请核对当前设置';
+      } else if (acknowledge) acknowledge(outcome);
+    }, unconfirmed);
   });
   return busyWhile(btn, pending).then(function () {
     bandwidthBusy = false;
