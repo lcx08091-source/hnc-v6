@@ -107,7 +107,14 @@ func TestSimWeaknetEffectsAndDeferredSQM(t *testing.T) {
 			t.Errorf("missed SQM conflict %s: %+v", a, got)
 		}
 	}
-	if r := simDeviceAction(&d, "rule_set", map[string]string{"rate_down": "0", "rate_up": "0"}); r.OK {
-		t.Error("zeroes require explicit clear")
+	// HNC-03 显式双零等同清除，空请求仍须拒绝。
+	if r := simDeviceAction(&d, "rule_set", nil); r.OK {
+		t.Error("missing parameters accepted")
+	}
+	for _, zero := range []string{"0", "0kbit", "0mbit"} {
+		d.LimitDownMbps, d.LimitUpMbps = 5, 2
+		if r := simDeviceAction(&d, "rule_set", map[string]string{"rate_down": zero, "rate_up": zero}); !r.OK || d.LimitDownMbps != 0 || d.LimitUpMbps != 0 {
+			t.Errorf("double zero did not clear %s: %+v", zero, r)
+		}
 	}
 }

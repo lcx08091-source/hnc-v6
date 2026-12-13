@@ -1508,7 +1508,7 @@ func simDeviceAction(d *simDevice, action string, p map[string]string) actionRes
 			return simBad("rate_up: " + err.Error())
 		}
 		if dv == 0 && uv == 0 {
-			return simBad("use rule_clear to remove limits")
+			return simDeviceAction(d, "rule_clear", p)
 		}
 		d.LimitDownMbps, d.LimitUpMbps = dv, uv
 		return actionResp{OK: true, Detail: "limit applied (sim)"}
