@@ -870,6 +870,14 @@ func (t *dnsTakeover) runDNSScript(args ...string) (int, string) {
 	if t.shutdownCtx != nil {
 		ctx = t.shutdownCtx
 	}
+	if len(args) == 1 && args[0] == "counters" {
+		// 单独调用脚本仍可只读全局状态，HTTPD 对账必须核对期望地址与端口。
+		t.mu.Lock()
+		if len(t.dst4) > 0 {
+			args = append(args, t.iface, strconv.Itoa(t.port), t.dst4[0], strings.Join(t.dst4, ","), strings.Join(t.dst6, ","))
+		}
+		t.mu.Unlock()
+	}
 	return runBinContext(ctx, t.hncDir, "dns_takeover.sh", args...)
 }
 
@@ -1924,14 +1932,22 @@ type dnsTKCounters struct {
 	Present   *bool  `json:"present"`
 	Pkts      *int64 `json:"pkts"`
 	V6Present *bool  `json:"v6_present"`
-	PktsV6    int64  `json:"pkts_v6"`
+	PktsV6    *int64 `json:"pkts_v6"`
+	total     int64
 }
 
 func readDNSTKCounters(out string) (dnsTKCounters, bool) {
 	var c dnsTKCounters
 	if json.Unmarshal([]byte(lastLine(strings.TrimSpace(out))), &c) != nil ||
-		c.Present == nil || c.Pkts == nil || *c.Pkts < 0 || c.PktsV6 < 0 || *c.Pkts+c.PktsV6 < 0 {
+		c.Present == nil || c.Pkts == nil || *c.Pkts < 0 || (c.V6Present == nil) != (c.PktsV6 == nil) {
 		return c, false
+	}
+	c.total = *c.Pkts
+	if c.PktsV6 != nil {
+		if *c.PktsV6 < 0 || c.total+*c.PktsV6 < 0 {
+			return c, false
+		}
+		c.total += *c.PktsV6
 	}
 	return c, true
 }
@@ -1941,7 +1957,7 @@ func parseDNSTKCounters(out string) (present bool, pkts int64, ok bool) {
 	if !ok {
 		return false, -1, false
 	}
-	return *c.Present, *c.Pkts + c.PktsV6, true
+	return *c.Present, c.total, true
 }
 
 func (t *dnsTakeover) stopped() bool {
@@ -2155,9 +2171,9 @@ func (t *dnsTakeover) tickLocked() {
 	cok = rc == 0 && cok && (!expect6 || c.V6Present != nil)
 	pkts := int64(-1)
 	if cok {
-		pkts = *c.Pkts + c.PktsV6
+		pkts = c.total
 	}
-	if cok && (!*c.Present || (expect6 && !*c.V6Present)) {
+	if cok && (!*c.Present || (c.V6Present != nil && *c.V6Present != expect6)) {
 		if perr != nil {
 			t.failOpenLocked("selftest", true)
 			return
@@ -2516,6 +2532,8 @@ func (s *server) DNSTakeoverLoop(stop <-chan struct{}) {
 			select {
 			case <-stop:
 				return
+			case <-t.ctx.Done():
+				return
 			case <-actCh:
 				t.tick()
 			case <-t.wakeCh:
@@ -2527,6 +2545,8 @@ func (s *server) DNSTakeoverLoop(stop <-chan struct{}) {
 		ensureTicker(t.effectiveTickInterval())
 		select {
 		case <-stop:
+			return
+		case <-t.ctx.Done():
 			return
 		case <-actCh:
 			t.tick()
