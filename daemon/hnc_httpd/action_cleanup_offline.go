@@ -1,0 +1,316 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/json/jsontext"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"time"
+)
+
+// 确认值对应整份已显示的规则。重启即失效，不向网页返回可能含口令的配置的裸摘要。
+var offlineRevisionKey = []byte(rand.Text())
+
+func offlineRevision(data []byte) string {
+	h := hmac.New(sha256.New, offlineRevisionKey)
+	h.Write(data)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+type offlineCleanupResult struct {
+	OK           bool     `json:"ok"`
+	Removed      int      `json:"removed"`
+	Hidden       []string `json:"hidden"`
+	RulesRemoved int      `json:"rules_removed"`
+	Kept         int      `json:"kept_with_rules"`
+	Online       int      `json:"skipped_online"`
+	Protected    int      `json:"protected"`
+}
+
+func offlineFailure(detail string) actionResp {
+	return actionResp{Status: actionStatusFailed, Error: "cleanup refused", Detail: detail}.withStep("cleanup", actionStepFailed)
+}
+
+func (r offlineCleanupResult) incomplete(reason string) actionResp {
+	msg := fmt.Sprintf("已核实撤销 %d 条规则，%s。请刷新后核对剩余设备", r.RulesRemoved, reason)
+	return actionResp{Status: actionStatusPartial, Error: "cleanup incomplete", Detail: msg}.withStep("cleanup", actionStepPartial)
+}
+
+// 只接受当前页面明确列出的真实设备。未带确认信息的旧版操作一律拒绝。
+func offlineTargets(p map[string]string) ([]string, bool) {
+	if len(p["revision"]) != 64 {
+		return nil, false
+	}
+	switch p["include_rules"] {
+	case "", "0", "false", "1", "true":
+	default:
+		return nil, false
+	}
+	list := strings.Split(p["targets"], ",")
+	if len(list) > 128 {
+		return nil, false
+	}
+	seen := map[string]bool{}
+	for i, v := range list {
+		mac := strings.ToLower(v)
+		if mac == "" || normalizeMAC(mac) != mac || seen[mac] || protectedSpecialMACs[mac] || strings.HasPrefix(mac, simMACPrefix) {
+			return nil, false
+		}
+		list[i] = mac
+		seen[mac] = true
+	}
+	return list, true
+}
+
+// 保存原始数字和字段，不补默认值。修改前后比较整份文件，只允许目标行消失。
+type offlineRules struct {
+	root, devices    map[string]any
+	keys             map[string]string
+	digest, revision string
+}
+
+func readOfflineRules(dir string) (offlineRules, bool) {
+	var rules offlineRules
+	b, err := readStatusFile(filepath.Join(dir, "data", billingRules), controlRulesMaxBytes)
+	if err != nil || !jsontext.Value(b).IsValid() {
+		return rules, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	if dec.Decode(&rules.root) != nil || !ruleSnapshotAvailable(rules.root) {
+		return rules, false
+	}
+	rules.devices, _ = rules.root["devices"].(map[string]any)
+	if rules.devices == nil {
+		return rules, false
+	}
+	rules.keys = make(map[string]string, len(rules.devices))
+	for key := range rules.devices {
+		mac := strings.ToLower(key)
+		if mac == "" || normalizeMAC(mac) != mac || rules.keys[mac] != "" {
+			return rules, false
+		}
+		rules.keys[mac] = key
+	}
+	rules.revision = offlineRevision(b)
+	rules.digest = fmt.Sprintf("%x", sha256.Sum256(b))
+	return rules, true
+}
+
+// 任何有效列表项、关联策略或不可解释的控制字段均不能随设备行消失。
+// 看门狗的真实设备表是一张在线观测表，status 只表示放行或封禁。
+func (s *server) offlineProtected(r offlineRules) (map[string]bool, bool) {
+	set := map[string]bool{}
+	for _, k := range []string{"blacklist", "whitelist"} {
+		v, found := r.root[k]
+		if !found {
+			continue
+		}
+		a, ok := v.([]any)
+		if !ok {
+			return nil, false
+		}
+		for _, x := range a {
+			mac := normalizeMAC(asString(x))
+			if mac == "" {
+				return nil, false
+			}
+			set[mac] = true
+		}
+	}
+	raw, err := readStatusFile(filepath.Join(s.hncDir, "data", "limit_policies.json"), 1<<20)
+	if err == nil {
+		if !jsontext.Value(raw).IsValid() {
+			return nil, false
+		}
+		policies, e := decodePolicyFile(raw)
+		if e != nil {
+			return nil, false
+		}
+		for mac := range policies {
+			set[mac] = true
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, false
+	}
+	apps, err := readAppLimits(s.hncDir)
+	if err != nil {
+		return nil, false
+	}
+	for _, a := range apps.Items {
+		set[a.MAC] = true
+	}
+	src, err := s.readConnSources(lastFilterSync(s.hncDir, connSyncFile))
+	if err != nil {
+		return nil, false
+	}
+	for _, a := range src.apps.TimeLimits {
+		set[normalizeMAC(a.MAC)] = true
+	}
+	for _, a := range src.apps.CategoryBlocks {
+		set[normalizeMAC(a.MAC)] = true
+	}
+	for _, a := range src.blocks.Items {
+		set[normalizeMAC(a.MAC)] = true
+	}
+	if c := s.limitCtl; c != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.fileIssue != "" {
+			return nil, false
+		}
+		for mac := range c.policies {
+			set[mac] = true
+		}
+		for mac, state := range c.st.Devices {
+			if state.pendingOverride() {
+				set[mac] = true
+			}
+		}
+	}
+	return set, true
+}
+
+func offlineSimpleRule(row map[string]any) bool {
+	for key, v := range row {
+		switch key {
+		case "ip":
+			if _, ok := v.(string); !ok {
+				return false
+			}
+		case "last_seen_persist":
+			t, ok := v.(json.Number)
+			if !ok || len(t) != 10 || displayedRuleTime(t, time.Now().Unix()) == 0 {
+				return false
+			}
+		case "mark_id", "down_mbps", "up_mbps":
+			switch v.(type) {
+			case string, json.Number:
+			default:
+				return false
+			}
+		case "limit_enabled":
+			if _, ok := v.(bool); !ok {
+				return false
+			}
+		case "delay_enabled", "app_qos", "whitelist", "sqm_enabled", "limit_pending_sync", "delay_pending_sync", "sqm_pending_sync":
+			if v != false {
+				return false
+			}
+		case "delay_ms", "jitter_ms", "loss_pct", "limit_target_up_mbps":
+			n, ok := v.(json.Number)
+			if !ok {
+				return false
+			}
+			if f, err := n.Float64(); err != nil || f != 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// 旧版、混装和未完成升级时不能把确认参数传给旧的全量清理入口。
+func offlineHelperReady(dir string) bool {
+	b, err := readStatusFile(filepath.Join(dir, "bin", "cleanup_offline_devices.sh"), 64<<10)
+	return err == nil && bytes.HasPrefix(b, []byte("#!/system/bin/sh\n# HNC-OFFLINE-V1\n"))
+}
+
+func (s *server) actionCleanupOfflineDevices(p map[string]string) actionResp {
+	targets, ok := offlineTargets(p)
+	if !ok {
+		return offlineFailure("清理范围或确认信息无效，请重新打开设备页")
+	}
+	include := p["include_rules"] == "1" || p["include_rules"] == "true"
+	if include && s.simOn() {
+		return offlineFailure("模拟状态下不能撤销真实规则")
+	}
+	r, ok := readOfflineRules(s.hncDir)
+	if !ok || r.revision != p["revision"] {
+		return offlineFailure("规则不可读或已更新，请重新确认")
+	}
+	protected, ok := s.offlineProtected(r)
+	if !ok {
+		return offlineFailure("设备策略暂不可读，请修复或刷新后重试")
+	}
+	_, view := s.buildDevicesPayload()
+	if view["rules_available"] != true || view["devices_available"] != true || view["cleanup_revision"] != r.revision {
+		return offlineFailure("设备或规则快照已变化，请重新确认")
+	}
+	rows := map[string]map[string]any{}
+	for _, d := range view["devices"].([]map[string]any) {
+		mac := normalizeMAC(asString(d["mac"]))
+		if mac == "" || rows[mac] != nil {
+			return offlineFailure("设备记录不唯一，请刷新后核实")
+		}
+		rows[mac] = d
+	}
+	res := offlineCleanupResult{Hidden: []string{}}
+	var clear []string
+	for _, mac := range targets {
+		row := rows[mac]
+		if row == nil || row["sim"] == true {
+			return offlineFailure("所选设备已变化，请刷新后重新确认")
+		}
+		key := r.keys[mac]
+		switch {
+		case row["online"] != false:
+			res.Online++
+		case protected[mac] || row["quota"] != nil || row["schedule"] != nil || row["status"] != "allowed":
+			res.Protected++
+		case key == "":
+			res.Hidden = append(res.Hidden, mac)
+		case !include:
+			res.Kept++
+		case key != mac || !offlineSimpleRule(r.devices[key].(map[string]any)) || isProtectedMAC(s.hncDir, mac):
+			res.Protected++
+		default:
+			clear = append(clear, mac)
+		}
+	}
+	if len(clear) > 0 {
+		if !offlineHelperReady(s.hncDir) || hotspotExplicitlyInactive(s.hncDir) {
+			return offlineFailure("请确认已开启热点且模块脚本完整")
+		}
+		parent, done := httpCommands.acquire()
+		defer done()
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+		defer cancel()
+		for _, mac := range clear {
+			if res.RulesRemoved >= 4 || ctx.Err() != nil {
+				return res.incomplete("达到本批处理上限")
+			}
+			rc, out := runBinContext(ctx, s.hncDir, "cleanup_offline_devices.sh", "--confirmed-offline-v1", r.digest, mac)
+			rulesStore.Invalidate(s.hncDir)
+			invalidateJSONCaches(filepath.Join(s.hncDir, "data", billingRules))
+			after, valid := readOfflineRules(s.hncDir)
+			delete(r.devices, mac)
+			if rc != 0 || strings.TrimSpace(out) != "HNC_OFFLINE_REMOVED="+mac || !valid || !reflect.DeepEqual(r.root, after.root) {
+				log.Printf("offline cleanup not verified, rc=%d", rc)
+				return res.incomplete("设备、网络或配置已变化，未能确认本次撤销")
+			}
+			r = after
+			res.Hidden = append(res.Hidden, mac)
+			res.RulesRemoved++
+		}
+	}
+	res.OK = true
+	res.Removed = len(res.Hidden)
+	result, err := json.Marshal(res)
+	if err != nil {
+		return res.incomplete("回执生成失败")
+	}
+	return actionResp{OK: true, Status: actionStatusVerified, Detail: string(result)}.withStep("cleanup", actionStepVerified)
+}

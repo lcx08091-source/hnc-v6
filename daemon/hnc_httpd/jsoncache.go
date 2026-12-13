@@ -25,11 +25,12 @@ import (
 )
 
 type jsonCacheEntry struct {
-	exact   bool
-	file    os.FileInfo
-	modTime time.Time
-	size    int64
-	val     interface{}
+	cleanupRevision string
+	exact           bool
+	file            os.FileInfo
+	modTime         time.Time
+	size            int64
+	val             interface{}
 }
 
 type jsonFileCache struct {
@@ -133,6 +134,14 @@ func (c *jsonFileCache) read(path string) (interface{}, error) {
 // 计费读者需要原始整数精度，以及与这些字节对应的同一份文件时间。
 // 其余调用方继续使用原有 float64 类型，不能互相复用解码结果。
 func (c *jsonFileCache) readSnapshot(path string, exact bool) (any, os.FileInfo, error) {
+	return c.readSnapshotVersion(path, exact, nil)
+}
+
+// 离线清理确认必须与用户看到的规则来自同一次读取。在缓存未命中时只计算一次。
+func (c *jsonFileCache) readSnapshotVersion(path string, exact bool, revision *string) (any, os.FileInfo, error) {
+	if revision != nil {
+		*revision = ""
+	}
 	limit := statusJSONLimit(path)
 	st, err := statusFileInfo(path, limit)
 	if err != nil {
@@ -144,6 +153,9 @@ func (c *jsonFileCache) readSnapshot(path string, exact bool) (any, os.FileInfo,
 		e, ok := c.entries[path]
 		c.mu.Unlock()
 		if ok && e.exact == exact && sameStatusFile(e.file, st) {
+			if revision != nil {
+				*revision = e.cleanupRevision
+			}
 			return e.val, st, nil
 		}
 	}
@@ -168,6 +180,13 @@ func (c *jsonFileCache) readSnapshot(path string, exact bool) (any, os.FileInfo,
 		c.Invalidate(path)
 		return nil, nil, err
 	}
+	var version string
+	if !exact && filepath.Base(path) == billingRules {
+		version = offlineRevision(data)
+		if revision != nil {
+			*revision = version
+		}
+	}
 	if c == nil {
 		return v, st, nil
 	}
@@ -179,7 +198,7 @@ func (c *jsonFileCache) readSnapshot(path string, exact bool) (any, os.FileInfo,
 	}
 	if sameStatusFile(st, st2) {
 		c.mu.Lock()
-		c.entries[path] = jsonCacheEntry{file: st, modTime: st.ModTime(), size: st.Size(), val: v, exact: exact}
+		c.entries[path] = jsonCacheEntry{file: st, modTime: st.ModTime(), size: st.Size(), val: v, exact: exact, cleanupRevision: version}
 		c.mu.Unlock()
 	}
 	return v, st, nil

@@ -510,7 +510,7 @@ func dispatchAction(s *server, action string, p map[string]string, isLoopback bo
 	case "cleanup_all":
 		return actionCleanupAll(hncDir)
 	case "cleanup_offline_devices":
-		return actionCleanupOfflineDevices(hncDir, p)
+		return s.actionCleanupOfflineDevices(p)
 	case "restart_service":
 		return actionRestartService(hncDir)
 	case "dpi_rebind":
@@ -1303,6 +1303,8 @@ func scriptExecutionLimits(script string, args ...string) (int, int) {
 		}
 	case "cleanup.sh":
 		timeoutSec = 60
+	case "cleanup_offline_devices.sh":
+		timeoutSec = 20
 	case "hotspot_autostart.sh":
 		timeoutSec = 30
 	case "dpi_rebind.sh":

@@ -930,12 +930,17 @@ func (c *limitCtl) readBillingDay() int {
 	return readBillingSnapshot(c.hncDir, c.jsonCache, c.billingSource()).day
 }
 
+// 即使策略已经删除，控制器仍可能正在将暂时代替的配置还原为原始手动值。
+func (s *ctlDevState) pendingOverride() bool {
+	return s != nil && s.Adopted && (s.LastDesired != s.Base || s.LastObserved != s.Base || s.Applying != nil)
+}
+
 func (c *limitCtl) hasActivePolicyOrOverrideLocked() bool {
 	if len(c.policies) > 0 {
 		return true
 	}
 	for _, s := range c.st.Devices {
-		if s != nil && s.Adopted && (s.LastDesired != s.Base || s.LastObserved != s.Base || s.Applying != nil) {
+		if s.pendingOverride() {
 			return true
 		}
 	}
@@ -1153,7 +1158,7 @@ func (c *limitCtl) tick(now time.Time) {
 		macs[m] = true
 	}
 	for m, s := range c.st.Devices {
-		if s.Adopted && (s.LastDesired != s.Base || s.LastObserved != s.Base || s.Applying != nil) {
+		if s.pendingOverride() {
 			macs[m] = true
 		}
 	}

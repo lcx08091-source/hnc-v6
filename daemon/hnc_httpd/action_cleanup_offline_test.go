@@ -1,0 +1,258 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	cleanA = "02:5a:00:00:00:01"
+	cleanB = "02:5a:00:00:00:02"
+	cleanC = "02:5a:00:00:00:03"
+	cleanD = "02:5a:00:00:00:04"
+	cleanE = "02:5a:00:00:00:05"
+)
+
+type cleanupFixture struct {
+	t   *testing.T
+	s   *server
+	dir string
+}
+
+func (f cleanupFixture) write(path, data string) {
+	f.t.Helper()
+	writeFileT(f.t, filepath.Join(f.dir, path), data)
+}
+func (f cleanupFixture) read(path string) string {
+	f.t.Helper()
+	b, err := os.ReadFile(filepath.Join(f.dir, path))
+	if err != nil && !os.IsNotExist(err) {
+		f.t.Fatal(err)
+	}
+	return string(b)
+}
+
+// 真实 HTTP 处理器、清理、锁、快照解析和单写者。接口、邻居与两族网络命令只用私有替身。
+func newCleanupFixture(t *testing.T) cleanupFixture {
+	t.Helper()
+	f := cleanupFixture{dir: t.TempDir(), t: t}
+	for _, file := range []string{"cleanup_offline_devices.sh", "cleanup_stale_rules.sh", "hnc_json", "json_guard.sh", "hnc_clock.sh", "hnc_rule_seen.sh", "hnc_lock.sh", "tc_ownership.sh", "hnc_iptables_lifecycle.sh", "tc_restore_plan.sh"} {
+		b, err := os.ReadFile(filepath.Join("..", "..", "bin", file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.write("bin/"+file, string(b))
+	}
+	f.write("bin/hnc_env.sh", `export HNC_SYS_NET="$HNC_DIR/net" HNC_TEST_MODE=1
+export IP_BIN="$HNC_DIR/bin/no-neighbors" HNC_IPT="$HNC_DIR/bin/no-marks" HNC_IP6T="$HNC_DIR/bin/no-marks"
+`)
+	for name, cmd := range map[string]string{"no-neighbors": "exit 0", "no-marks": "echo '-P FORWARD ACCEPT'"} {
+		if err := os.WriteFile(filepath.Join(f.dir, "bin", name), []byte("#!/bin/sh\n"+cmd+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.write("bin/tc_manager.sh", `echo "tc $HNC_CLIENT_MAC $*" >> "$HNC_DIR/calls"
+[ "$1" = remove ] && [ "$2" = lab620 ] || exit 2
+echo LIMIT_VERIFY=verified
+`)
+	f.write("bin/iptables_manager.sh", `echo "marks $*" >> "$HNC_DIR/calls"
+[ "$1" = unmark ] && [ "$3" != "$(cat "$HNC_DIR/fail")" ]
+`)
+	f.write("fail", "-")
+	f.write("logs/cleanup_stale.log", "")
+	f.write("net/lab620/ifindex", "12\n")
+	f.write("run/hnc_state", "ACTIVE:lab620")
+	f.write("run/neigh_fallback.disabled", "1")
+	t.Setenv("HNC_SYS_NET", f.dir+"/net")
+	t.Setenv("HNC_CONNTRACK_PATH", f.dir+"/run/ct")
+	t.Setenv("HNC_CONNTRACK_ACCT_PATH", f.dir+"/run/acct")
+	f.write("data/rules.json", fmt.Sprintf(`{"devices":{"%s":{"mark_id":5,"limit_enabled":true,"down_mbps" :8},"%s":{"mark_id":6,"down_mbps":7},"%s":{"mark_id":7,"limit_enabled":true,"down_mbps":6,"last_seen_persist":%d},"%s":{"mark_id":8,"up_mbps":4}},"stale_rule_ttl_days":0,"blacklist":["%s"],"whitelist":[]}`, cleanA, cleanB, cleanC, time.Now().Unix()-86400, cleanE, cleanB))
+	f.write("data/devices.json", fmt.Sprintf(`{"%s":{"status":"allowed","ip":"192.0.2.1","last_seen":%d},"%s":{"status":"blocked","ip":"192.0.2.2","last_seen":%d}}`, cleanA, time.Now().Unix(), cleanB, time.Now().Unix()))
+	f.write("data/device_names.json", fmt.Sprintf(`{"%s":"保留","%s":"只隐藏"}`, cleanC, cleanD))
+	f.s = newServer(f.dir)
+	t.Cleanup(func() { simStores.Delete(f.dir) })
+	return f
+}
+
+func (f cleanupFixture) get() (string, map[string]map[string]any) {
+	f.t.Helper()
+	w := httptest.NewRecorder()
+	f.s.apiDevices(w, httptest.NewRequest("GET", "/api/devices", nil))
+	var d struct {
+		Revision string           `json:"cleanup_revision"`
+		Devices  []map[string]any `json:"devices"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &d) != nil || len(d.Revision) != 64 {
+		f.t.Fatal(w.Body.String())
+	}
+	rows := map[string]map[string]any{}
+	for _, v := range d.Devices {
+		rows[asString(v["mac"])] = v
+	}
+	return d.Revision, rows
+}
+
+func (f cleanupFixture) post(rev, targets, flag string) actionResp {
+	f.t.Helper()
+	b, _ := json.Marshal(actionReq{Action: "cleanup_offline_devices", Params: map[string]string{"revision": rev, "targets": targets, "include_rules": flag}})
+	req := httptest.NewRequest("POST", "/api/action", bytes.NewReader(b))
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-HNC-CSRF", "1")
+	w := httptest.NewRecorder()
+	f.s.handleAction(w, req)
+	var res actionResp
+	if json.Unmarshal(w.Body.Bytes(), &res) != nil || res.OK != (w.Code == 200) {
+		f.t.Fatalf("HTTP %d %s", w.Code, w.Body.String())
+	}
+	return res
+}
+
+func (f cleanupFixture) verified(res actionResp) offlineCleanupResult {
+	f.t.Helper()
+	var d offlineCleanupResult
+	if !res.OK || res.Status != "verified" || res.Steps["cleanup"] != "verified" || json.Unmarshal([]byte(res.Detail), &d) != nil || !d.OK || len(d.Hidden) != d.Removed {
+		f.t.Fatalf("未确认 %+v，日志 %s 命令 %s", res, f.read("logs/cleanup_stale.log"), f.read("calls"))
+	}
+	return d
+}
+
+func TestManualCleanup620Mixed(t *testing.T) {
+	f := newCleanupFixture(t)
+	rev, rows := f.get()
+	names, devices, rules := f.read("data/device_names.json"), f.read("data/devices.json"), f.read("data/rules.json")
+	if rows[cleanA]["online"] != true || rows[cleanB]["online"] != true || rows[cleanD]["cleanup_has_entry"] != false || rows[cleanC]["cleanup_has_entry"] != true {
+		t.Fatal(rows)
+	}
+	targets := strings.Join([]string{cleanA, cleanB, cleanC, cleanD}, ",")
+	first := f.verified(f.post(rev, targets, "0"))
+	if first.Online != 2 || first.Removed != 1 || first.Hidden[0] != cleanD || first.Kept != 1 || first.RulesRemoved != 0 || f.read("calls") != "" || f.read("data/rules.json") != rules {
+		t.Fatal(first)
+	}
+	second := f.verified(f.post(rev, targets, "1"))
+	if second.Online != 2 || second.Removed != 2 || second.RulesRemoved != 1 || !strings.Contains(strings.Join(second.Hidden, ","), cleanC) {
+		t.Fatal(second)
+	}
+	next, after := f.get()
+	if rev == next || after[cleanA]["down_mbps"] != float64(8) || after[cleanB]["down_mbps"] != float64(7) || after[cleanB]["status"] != "blocked" ||
+		after[cleanC]["hostname"] != "保留" || after[cleanC]["cleanup_has_entry"] != false || after[cleanE]["up_mbps"] != float64(4) ||
+		f.read("calls") != "tc "+cleanC+" remove lab620 7\nmarks unmark  "+cleanC+" 7\n" || names != f.read("data/device_names.json") || devices != f.read("data/devices.json") {
+		t.Fatalf("%v %q", after, f.read("calls"))
+	}
+	if stale := f.post(rev, cleanE, "1"); stale.OK {
+		t.Fatal("接受了过期确认")
+	}
+}
+
+func TestManualCleanup620Preserve(t *testing.T) {
+	for _, mode := range []string{"old", "none", "unknown", "duplicate", "sim", "badflag", "changed", "broken", "duplicatekey", "missing", "oldhelper", "raced-policy", "blocked", "pending", "nested", "override", "quota", "layer7", "ambiguous", "delay-marker", "live"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newCleanupFixture(t)
+			rev, _ := f.get()
+			target, flag := cleanC, "1"
+			protected := false
+			switch mode {
+			case "old":
+				rev, target = "", ""
+			case "none":
+				target = ""
+			case "unknown":
+				target = "02:5a:00:00:00:09"
+			case "duplicate":
+				target = cleanC + "," + strings.ToUpper(cleanC)
+			case "sim":
+				target = "02:5e:00:01:02:03"
+			case "badflag":
+				flag = "maybe"
+			case "changed":
+				f.write("data/rules.json", strings.Replace(f.read("data/rules.json"), `"down_mbps":6`, `"down_mbps":3`, 1))
+			case "broken":
+				f.write("data/rules.json", "{")
+			case "duplicatekey":
+				f.write("data/rules.json", `{"devices":{"`+cleanC+`":{},"`+cleanC+`":{}}}`)
+				rev, _ = f.get()
+			case "missing":
+				os.Remove(filepath.Join(f.dir, "data/devices.json"))
+			case "oldhelper":
+				f.write("bin/cleanup_offline_devices.sh", `echo unsafe >> "$HNC_DIR/calls"`)
+			case "raced-policy":
+				f.write("data/limit_policies.json", "{")
+			case "blocked":
+				f.write("data/devices.json", "{}")
+				target = cleanB
+				protected = true
+			case "pending", "nested", "ambiguous":
+				extra := map[string]string{"pending": `"limit_pending_sync":true,`, "nested": `"future":{"x":true},`, "ambiguous": `"delay_ms":{} ,`}[mode]
+				f.write("data/rules.json", strings.Replace(f.read("data/rules.json"), `"mark_id":7,`, extra+`"mark_id":7,`, 1))
+				rev, _ = f.get()
+				protected = true
+			case "override":
+				f.s.limitCtl.st.Devices[cleanC] = &ctlDevState{Adopted: true, Applying: &limitRule{}}
+				protected = true
+			case "quota":
+				f.write("data/limit_policies.json", `{"version":1,"devices":{"`+cleanC+`":{"quota":{"daily_gb":2,"action":"block"}}}}`)
+				protected = true
+			case "layer7":
+				f.write("data/conn_blocks.json", `{"items":[{"mac":"`+cleanC+`","kind":"ip","value":"192.0.2.99","ts":1700000000}]}`)
+				protected = true
+			case "delay-marker":
+				f.write("run/tc_delay_7", "lab620 - 100 0 0 pending\n")
+			case "live":
+				f.write("data/devices.json", fmt.Sprintf(`{"%s":{"status":"allowed","ip":"192.0.2.3","last_seen":%d}}`, cleanC, time.Now().Unix()))
+			}
+			saved := f.read("data/rules.json")
+			res := f.post(rev, target, flag)
+			if protected || mode == "live" {
+				d := f.verified(res)
+				if d.Removed != 0 || protected && d.Protected != 1 || !protected && d.Online != 1 {
+					t.Fatal(d)
+				}
+			} else if res.OK {
+				t.Fatal("误报成功", res)
+			}
+			if f.read("calls") != "" || saved != f.read("data/rules.json") {
+				t.Fatalf("配置或系统被修改 %s", f.read("calls"))
+			}
+		})
+	}
+}
+
+func TestManualCleanup620Unverified(t *testing.T) {
+	for _, mode := range []string{"missing", "wrong", "duplicated", "unchanged", "nonzero", "second-error"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newCleanupFixture(t)
+			rev, _ := f.get()
+			target := cleanC
+			if mode == "second-error" {
+				target += "," + cleanE
+				f.write("fail", cleanE)
+			} else {
+				receipt := "HNC_OFFLINE_REMOVED=" + cleanC
+				cmd := map[string]string{"missing": "true", "wrong": "echo HNC_OFFLINE_REMOVED=" + cleanA, "duplicated": "echo " + receipt + "\necho " + receipt, "unchanged": "echo " + receipt, "nonzero": "echo " + receipt + "\nexit 13"}[mode]
+				f.write("bin/cleanup_offline_devices.sh", "#!/system/bin/sh\n# HNC-OFFLINE-V1\n"+cmd+"\n")
+			}
+			res := f.post(rev, target, "true")
+			if res.OK || res.Status != "partial" || res.Steps["cleanup"] != "partial" {
+				t.Fatal(res)
+			}
+			_, after := f.get()
+			if after[cleanE]["up_mbps"] != float64(4) {
+				t.Fatal("第二台配置丢失")
+			}
+			if mode == "second-error" {
+				if !strings.Contains(res.Detail, "撤销 1 条") || after[cleanC]["cleanup_has_entry"] != false || f.read("run/tc_restore_pending.working") == "" {
+					t.Fatal(res, f.read("logs/cleanup_stale.log"))
+				}
+			} else if after[cleanC]["cleanup_has_entry"] != true {
+				t.Fatal("保存结果不一致")
+			}
+		})
+	}
+}
