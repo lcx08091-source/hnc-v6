@@ -1849,20 +1849,21 @@ document.addEventListener('click', function (e) {
     else if (k === 'dev-tab') { var d0 = ctxDev(q).d, b0 = ctxDev(q).box; if (d0 && b0) { S.devTab[d0.mac] = v; if (v === 'quota') atNeed(d0); $$('[data-dev-pane]', b0).forEach(function (pn) { pn.hidden = pn.getAttribute('data-dev-pane') !== v; }); placeSegs(b0); } }
     else if (k === 'studio-mode') {
       var prevStudioMode = typeof studioCurMode === 'function' ? studioCurMode() : 'off';
-      busyWhile(sg, api.action('self_studio_start', { mode: v, auto_stop_min: '15' }, { timeout: 22000, maxTime: 20 })).then(function () {
-        var mTxt = { smart_screen: '已切换为「亮屏智能常驻」：亮屏无感采集，熄屏暂停采集并按需蒸馏', lease_15m: '已开启「15 分钟集中快训」：到期恢复原模式并按需蒸馏', off: '已关闭本机自训采集' }[v] || '已切换自训模式';
+      busyWhile(sg, api.action('self_studio_start', { mode: v, auto_stop_min: '15' }, { timeout: 22000, maxTime: 20 })).then(function (r) {
+        var feedback = studioWriteFeedback(r, v);
         if (prevStudioMode && prevStudioMode !== v) {
-          undoToast(mTxt, function () {
-            return api.action('self_studio_start', { mode: prevStudioMode, auto_stop_min: '15' }, { timeout: 22000, maxTime: 20 }).then(function () {
-              toast('已撤销 · 恢复为' + ({ smart_screen: '「亮屏智能常驻」', lease_15m: '「15m 集中快训」', off: '「关闭」' }[prevStudioMode] || prevStudioMode));
+          undoToast(feedback.text, function () {
+            return api.action('self_studio_start', { mode: prevStudioMode, auto_stop_min: '15' }, { timeout: 22000, maxTime: 20 }).then(function (r2) {
+              var undo = studioWriteFeedback(r2, prevStudioMode);
+              toast('已撤销 · ' + undo.text, undo.tone);
               return loadApps();
             }).then(function () {
               if (S.page === 'apps') renderApps(false);
               if (S.page === 'stats' && S.aseg === 'dpi') paintDpi();
             });
-          });
+          }, { kind: feedback.tone });
         } else {
-          toast(mTxt);
+          toast(feedback.text, feedback.tone);
         }
         return loadApps();
       }).then(function () { if (S.page === 'apps') renderApps(false); if (S.page === 'stats' && S.aseg === 'dpi') paintDpi(); }).catch(function (e2) { toast(errText(e2), 'err'); if (S.page === 'apps') renderApps(false); if (S.page === 'stats' && S.aseg === 'dpi') paintDpi(); });
@@ -2272,14 +2273,39 @@ document.addEventListener('click', function (e) {
     case 'pair-new': busyWhile(a, pairNew()); break;
     case 'svc-restart': confirmSheet('重启 HNC 服务？', '重新启动所有后台管控与识别服务，已设好的规则不会丢失，期间网络管控会短暂重载约几秒。', '重启').then(function (ok) { if (ok) api.action('restart_service', {}, { timeout: 20000, maxTime: 18 }).then(function () { toast('正在重启…'); setTimeout(function () { location.reload(); }, 2500); }).catch(function (e2) { toast(errText(e2), 'err'); }); }); break;
     case 'cache-clear': busyWhile(a, api.action('cache_clear')).then(function (r3) { toast('缓存已清理' + (r3.detail ? ' · ' + r3.detail : '')); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
-    case 'eval-enable': busyWhile(a, api.post('/api/self/toggle', { enabled: true }).then(function (r3) { if (r3 && r3.error) throw new Error(r3.error); return r3; })).then(function () { toast('本机流量归因已开启 · 5 秒后开始采集样本'); return loadEval(S.evalDays, true); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
+    case 'eval-enable':
+      busyWhile(a, api.post('/api/self/toggle', { enabled: true })).then(function (r) {
+        var feedback = studioWriteFeedback(r, true);
+        toast(feedback.text, feedback.tone);
+        return loadEval(S.evalDays, true);
+      }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'eval-refresh': busyWhile(a, loadEval(S.evalDays, true)); break;
     case 'go-self-studio': S.aseg = 'dpi'; go('stats'); renderStats(false); break;
     case 'studio-recipe': S.studioRecipeOpen = !S.studioRecipeOpen; if (S.page === 'stats' && S.aseg === 'dpi') paintDpi(); else if (S.page === 'apps') renderApps(false); break;
-    case 'studio-start': busyWhile(a, api.action('self_studio_start', { mode: 'full', auto_stop_min: '15' }, { timeout: 20000, maxTime: 18 })).then(function () { toast('已开启双路本机真值采集 · 15 分钟后自动停表并蒸馏'); return loadApps(); }).then(function () { if (S.page === 'apps') renderApps(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
-    case 'studio-stop': busyWhile(a, api.action('self_studio_start', { mode: 'stop' }, { timeout: 25000, maxTime: 22 }).then(function () { return api.action('self_studio_distill', {}, { timeout: 25000, maxTime: 22 }); })).then(function (r3) { var d0 = detailJSON(r3) || {}; var fpN = num(d0.exclusive_fps, d0.usable_fp); toast('已停止采集并完成模型更新' + (fpN ? ' · 专属特征 ' + fpN + ' 个' : '')); return loadApps(); }).then(function () { if (S.page === 'apps') renderApps(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
+    case 'studio-start':
+      busyWhile(a, api.action('self_studio_start', { mode: 'full', auto_stop_min: '15' }, { timeout: 20000, maxTime: 18 })).then(function (r) {
+        var feedback = studioWriteFeedback(r, 'full');
+        toast(feedback.text, feedback.tone);
+        return loadApps();
+      }).then(function () { if (S.page === 'apps') renderApps(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
+    case 'studio-stop':
+      busyWhile(a, api.action('self_studio_start', { mode: 'stop' }, { timeout: 25000, maxTime: 22 }).then(function (r) {
+        var feedback = studioWriteFeedback(r, 'stop');
+        return api.action('self_studio_distill', {}, { timeout: 25000, maxTime: 22 }).then(function (r2) {
+          var distill = studioDistillFeedback(r2);
+          toast(feedback.text + ' · ' + distill.text, feedback.ok ? distill.tone : 'warn');
+        }, function (e) { toast(feedback.text + ' · 蒸馏失败 · ' + errText(e), 'warn'); });
+      })).then(loadApps).then(function () { if (S.page === 'apps') renderApps(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'studio-distill':
-    case 'dpi-distill-now': busyWhile(a, api.action('self_studio_distill', {}, { timeout: 25000, maxTime: 22 })).then(function (r3) { var dj = detailJSON(r3); var d0 = (dj && dj.distill) || dj || {}; toast('学习模型已更新 · 专属特征 ' + num(d0.exclusive_fps, d0.usable_fp) + ' 个 · 启动特征 ' + num(d0.startup_usable, d0.usable_startup) + ' 个'); return Promise.all([loadApps(), S.page === 'settings' ? Promise.all([loadFP(), loadEval(S.evalDays, true), loadRulepack()]) : null]); }).then(function () { if (S.page === 'apps') renderApps(false); if (S.page === 'stats' && S.aseg === 'dpi') paintDpi(); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
+    case 'dpi-distill-now':
+      busyWhile(a, api.action('self_studio_distill', {}, { timeout: 25000, maxTime: 22 })).then(function (r3) {
+        var distill = studioDistillFeedback(r3);
+        toast(distill.text, distill.tone);
+        return Promise.all([loadApps(), S.page === 'settings' ? Promise.all([loadFP(), loadEval(S.evalDays, true), loadRulepack()]) : null]);
+      }).then(function () {
+        if (S.page === 'apps') renderApps(false);
+        if (S.page === 'stats' && S.aseg === 'dpi') paintDpi();
+      }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'studio-export': busyWhile(a, api.action('self_studio_export', { note: '本机真值自训练规则包' }, { timeout: 25000, maxTime: 22 })).then(function (r3) { var dj = detailJSON(r3), nm = String(dj.name || ''); if (nm && /^[A-Za-z0-9._-]+$/.test(nm)) { if (KSU) return shell('mkdir -p /sdcard/Download && cp ' + sq(HNC_DIR + '/exports/' + nm) + ' /sdcard/Download/ && echo ok').then(function () { toast('已蒸馏并存到 /sdcard/Download/' + nm); }); downloadExport(nm, '/api/exports/' + encodeURIComponent(nm)); toast('已蒸馏并导出 ' + nm); } else toast('规则包已生成'); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'startup-list': busyWhile(a, toggleStartupList()); break;
     case 'rpack-export': rulepackExport(a); break;
