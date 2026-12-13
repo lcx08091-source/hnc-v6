@@ -184,6 +184,11 @@ func main() {
 	//   -bind none: 从不开远程端口
 	haveRemote := *flagBind != "none"
 	haveLocal := *flagLoopbackPort > 0
+	if *flagLoopbackPort < 0 || *flagLoopbackPort > 65535 ||
+		haveRemote && (*flagPort < 1 || *flagPort > 65535 || *flagHTTPPort < 0 || *flagHTTPPort > 65535) {
+		fmt.Fprintln(os.Stderr, "error: invalid HTTP port")
+		os.Exit(2)
+	}
 	if !haveRemote && !haveLocal {
 		fmt.Fprintln(os.Stderr, "error: -bind none needs -loopback-port > 0")
 		os.Exit(2)
@@ -279,12 +284,11 @@ func main() {
 		}
 	}
 
-	// 写 pid
-	pidFile := *flagHNCDir + "/run/httpd.pid"
-	if err := os.WriteFile(pidFile, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0644); err != nil {
+	if release, err := publishHTTPPID(*flagHNCDir + "/run/httpd.pid"); err == nil {
+		defer release()
+	} else {
 		log.Printf("WARN: cannot write pid file: %v", err)
 	}
-	defer os.Remove(pidFile)
 
 	srv := newServer(*flagHNCDir)
 
@@ -298,13 +302,16 @@ func main() {
 		srv.remote = newRemoteListener(*flagHNCDir, *flagBind, *flagPort, *flagHTTPPort, *flagNoTLS, srv.handler())
 	}
 
-	// v5.0 loopback HTTP server · 让本机 KSU WebUI 免鉴权访问
+	// 本机 KSU WebUI 由认证中间件校验管理员凭据，停机时同步终止长连接。
+	loopbackCtx, stopLocal := context.WithCancel(context.Background())
+	defer stopLocal()
 	// 不走 TLS(loopback 不需要加密), 共享同一 handler
 	// rc30.12.14: 补 Read/Write 超时. loopback 也是同一个 goroutine 模型.
 	var loopbackSrv *http.Server
 	if *flagLoopbackPort > 0 {
 		loopbackSrv = &http.Server{
 			Addr:              fmt.Sprintf("127.0.0.1:%d", *flagLoopbackPort),
+			BaseContext:       func(net.Listener) context.Context { return loopbackCtx },
 			Handler:           srv.handler(),
 			ReadHeaderTimeout: 10 * time.Second,
 			ReadTimeout:       30 * time.Second,
@@ -350,7 +357,8 @@ func main() {
 	startLoop("foreground_truth", srv.fgTruthLoop, false)
 	startLoop("self_resident", srv.SelfResidentLoop, false)
 	startLoop("autorate", srv.AutorateLoop, false)
-	startLoop("corehub", srv.CoreHubLoop, false)
+	hub := srv.CoreHub()
+	hub.Start(nil)
 	srv.backgroundLoops.Guard("v6_start", func() { srv.StartV6FeatureLoops(stopCh) })
 	startLoop("blackbox", srv.StartBlackboxFlightLoop, false)
 
@@ -361,15 +369,8 @@ func main() {
 		startLoop("remote_listener", srv.remote.Loop, true)
 	}
 
-	// v5.0 loopback server(非 TLS) — 只监听 127.0.0.1:8444, 给本机 WebUI 用
-	// 崩只记 log 不影响主 server(和 8080 同处理)
 	if loopbackSrv != nil {
-		log.Printf("starting loopback HTTP server on 127.0.0.1:%d (no TLS, no auth for local WebUI)", *flagLoopbackPort)
-		go func() {
-			if err := loopbackSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				log.Printf("loopback server exited: %v (main server continues)", err)
-			}
-		}()
+		startLoop("loopback_http", func(stop <-chan struct{}) { serveLoopback(stop, loopbackSrv, net.Listen) }, true)
 	}
 
 	// 信号处理
@@ -379,9 +380,12 @@ func main() {
 	// 远程端口的监听失败由 remoteListener 自己重试(v5.33 前 8443 起不来会 log.Fatalf
 	// 让整个进程退出, 本机 8444 也跟着没了), 这里只等信号。
 	sig := <-sigCh
+	signal.Stop(sigCh)
 	log.Printf("received signal %v, shutting down", sig)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	srv.draining.Store(true)
+	stopLocal()
 	close(stopCh) // 通知所有 goroutine 停止(SaveLoop/PhoneUsageLoop/AppUsageLoop 做最后一次 Flush; remoteListener 关远程端口)
 	// DPI v2: 同步撤掉 DNS 接管的 DNAT(不等 goroutine —— 进程马上退出, 规则留着会让热点设备解析失败)
 	srv.dnsTakeoverShutdown()
@@ -389,8 +393,15 @@ func main() {
 		srv.remote.stop("httpd 退出")
 	}
 	if loopbackSrv != nil {
-		_ = loopbackSrv.Shutdown(ctx)
+		if err := loopbackSrv.Shutdown(ctx); err != nil {
+			log.Printf("local HTTP shutdown: %v", err)
+			_ = loopbackSrv.Close()
+		}
 	}
+	if err := srv.signalCtl.Close(ctx); err != nil {
+		log.Printf("signal monitor shutdown: %v", err)
+	}
+	srv.closeCoreHub(hub)
 	waitDone := make(chan struct{})
 	go func() {
 		shutdownWG.Wait()
@@ -452,8 +463,12 @@ func validateBindAddress(addr string) error {
 }
 
 func setupLog(hncDir string) {
-	_ = os.MkdirAll(hncDir+"/logs", 0755)
-	f, err := os.OpenFile(hncDir+"/logs/httpd.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	_ = os.MkdirAll(hncDir+"/logs", 0700)
+	if err := backupDirCheck(hncDir+"/logs", false); err != nil {
+		log.Printf("log directory unavailable: %v", err)
+		return
+	}
+	f, err := openHTTPLog(hncDir + "/logs/httpd.log")
 	if err != nil {
 		// fallback 到 stderr
 		log.Printf("WARN: cannot open log file: %v (logging to stderr)", err)
