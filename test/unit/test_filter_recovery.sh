@@ -100,3 +100,62 @@ assert_ne 0 "$first" && assert_ne 0 "$policy_rc" &&
 assert_mock_not_called ' -F HNC_QUIC' &&
 assert_mock_not_called ' -F HNC_WHITELIST' && test_pass
 mock_teardown
+
+test_start "白名单：只读取当前设备对象自身的布尔值，不放行模拟设备、广播、全零和嵌套字段"
+policy_seed
+cat > "$HNC_DIR/data/rules.json" <<'RULES'
+{"whitelist_mode":true,"devices":{
+ "aa:bb:cc:dd:ee:05":{"other":{"whitelist":false},"whitelist":true},
+ "aa:bb:cc:dd:ee:06":{"other":{"whitelist":true}},
+ "aa:bb:cc:dd:ee:07":{"whitelist":"true"},
+ "02:5e:00:01:02:03":{"whitelist":true},
+ "00:00:00:00:00:00":{"whitelist":true},
+ "ff:ff:ff:ff:ff:ff":{"whitelist":true}
+}}
+RULES
+policy_run whitelist_sync
+assert_eq 0 "$policy_rc" &&
+assert_eq 'WHITELIST=on count=1' "$policy_out" &&
+assert_eq 2 "$(grep -h -- '-m mac --mac-source aa:bb:cc:dd:ee:05' "$HNC_DIR"/run/*tables.filter | wc -l | tr -d ' ')" &&
+assert_eq 2 "$(grep -h -- '-m mac --mac-source' "$HNC_DIR"/run/*tables.filter | wc -l | tr -d ' ')" && test_pass
+mock_teardown
+
+test_start "白名单：启用后名单为空或同一字段重复时拒绝覆盖现有放行表"
+policy_seed
+policy_run whitelist_sync
+: > "$MOCK_LOG"
+echo '{"whitelist_mode":true,"devices":{"aa:bb:cc:dd:ee:06":{"whitelist":"true"}}}' > "$HNC_DIR/data/rules.json"
+policy_run whitelist_sync
+empty=$policy_rc
+echo '{"whitelist_mode":false,"whitelist_mode":true,"devices":{}}' > "$HNC_DIR/data/rules.json"
+policy_run whitelist_sync
+assert_ne 0 "$empty" && assert_ne 0 "$policy_rc" &&
+assert_eq 0 "$(grep -Ec ' -[NIFADX] ' "$MOCK_LOG")" &&
+assert_contains "$(cat "$HNC_DIR/run/ip6tables.filter")" '-m mac --mac-source aa:bb:cc:dd:ee:05 -j RETURN' && test_pass
+mock_teardown
+
+test_start "白名单：同名附条件跳转不归本策略，禁用也不得清理外部引用的链"
+policy_seed
+policy_run whitelist_sync
+echo '-A FORWARD -i guest0 -j HNC_WHITELIST' >> "$HNC_DIR/run/ip6tables.filter"
+echo '{"whitelist_mode":false,"devices":{}}' > "$HNC_DIR/data/rules.json"
+: > "$MOCK_LOG"
+policy_run whitelist_sync
+assert_eq 13 "$policy_rc" &&
+assert_eq 0 "$(grep -Ec ' -[NIFADX] ' "$MOCK_LOG")" &&
+assert_contains "$(cat "$HNC_DIR/run/iptables.filter")" '-m mac --mac-source aa:bb:cc:dd:ee:05 -j RETURN' && test_pass
+mock_teardown
+
+test_start "白名单：非活动热点只保存意图；新接口恢复时只用 MAC，不读取离线 IP"
+policy_seed
+echo PASSIVE > "$HNC_DIR/run/hnc_state"
+echo 'aa:bb:cc:dd:ee:05 192.0.2.250' > "$HNC_DIR/run/devices.flat"
+policy_run whitelist_sync
+first=$policy_out
+writes=$(grep -Ec ' -[NIFADX] ' "$MOCK_LOG")
+echo ACTIVE:ap2 > "$HNC_DIR/run/hnc_state"
+policy_run whitelist_sync
+assert_eq 'WHITELIST=pending' "$first" && assert_eq 0 "$writes" && assert_eq 0 "$policy_rc" &&
+assert_contains "$(cat "$HNC_DIR/run/ip6tables.filter")" '-A HNC_WHITELIST -i ap2 -j DROP' &&
+assert_not_contains "$(cat "$HNC_DIR/run/iptables.filter")" '192.0.2.250' && test_pass
+mock_teardown

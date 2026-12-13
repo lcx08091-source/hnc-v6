@@ -17,7 +17,7 @@
 #               明文 DNS 查询(udp/tcp 53, qname 线格式后缀)→ DROP, 让 App 根本
 #               拿不到 DoH 服务器地址; TLS ClientHello 里 SNI 等于该名字的 443
 #               连接 → tcp-reset(覆盖共享 CDN IP 上的 DoH)。后两者需要 xt_string,
-#               内核没有时静默只做 IP 层(caps 写 run/encdns_caps.json)。
+#               内核明确不支持时降级到 IP 层并返回 8(caps 写 run/encdns_caps.json)。
 #   名单: data/encdns_resolvers.txt(模块自带; /data/local/hnc/etc/ 下同名文件优先)。
 #   范围: policy 作用于热点口(-i <iface>)上的全部设备; devices 按 MAC 覆盖
 #         (包括 "off" = 这台设备不受全局策略影响)。热点没开(接口未知)时全局部分
@@ -72,11 +72,6 @@ C_DOT=HNC_ENCDNS_DOT
 C_STRICT=HNC_ENCDNS_STRICT
 
 log() { { echo "$(date '+%Y-%m-%d %H:%M:%S') [encdns] $*" >> "$LOG"; } 2>/dev/null; }
-run() {
-    if [ "$DRY" = "1" ]; then echo "DRY: $*"; return 0; fi
-    "$@" 2>/dev/null
-}
-
 if [ -z "${HNC_IPT:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && [ "$DRY" != "1" ] && command -v iptables >/dev/null 2>&1; then
     iptables -w 2 -t filter -L -n >/dev/null 2>&1
     if [ $? -eq 2 ]; then
@@ -116,8 +111,8 @@ command -v hnc_fwd_insert_pos >/dev/null 2>&1 || {
 }
 
 v6=0
-command -v ip6tables >/dev/null 2>&1 && $IP6T -t filter -L -n >/dev/null 2>&1 && v6=1
-[ -n "${HNC_IP6T:-}" ] && $IP6T -t filter -L -n >/dev/null 2>&1 && v6=1
+[ "$MODE" = counters ] && command -v ip6tables >/dev/null 2>&1 && $IP6T -t filter -L -n >/dev/null 2>&1 && v6=1
+[ "$MODE" = counters ] && [ -n "${HNC_IP6T:-}" ] && $IP6T -t filter -L -n >/dev/null 2>&1 && v6=1
 
 # ── --counters: 解析 iptables -nvxL(awk %.0f 浮点汇总, 彻底根治 >2.14GB mksh 32位溢出) ──
 counters_family() {
@@ -162,95 +157,78 @@ if [ "$MODE" = counters ]; then
     exit 0
 fi
 
-# ── 跨进程目录互斥锁(防止 watchdog 与 httpd 并发拆链/建链踩踏) ──────
-ENCDNS_LOCK="$HNC_DIR/run/encdns_sync.lock"
-encdns_lock() {
-    [ "$DRY" = 1 ] && return 0
-    mkdir -p "$HNC_DIR/run" 2>/dev/null
-    local _n=0 _lp _ts _now
-    while ! mkdir "$ENCDNS_LOCK" 2>/dev/null; do
-        _lp=$(cat "$ENCDNS_LOCK/pid" 2>/dev/null)
-        _ts=$(cat "$ENCDNS_LOCK/ts" 2>/dev/null)
-        _now=$(date +%s 2>/dev/null || echo 0)
-        if [ -n "$_lp" ] && ! kill -0 "$_lp" 2>/dev/null; then
-            rm -rf "$ENCDNS_LOCK" 2>/dev/null
-            continue
-        fi
-        case "$_ts:$_now" in
-            *[!0-9:]*|:*) ;;
-            *) [ "$_ts" -gt 0 ] && [ $((_now - _ts)) -ge 25 ] && rm -rf "$ENCDNS_LOCK" 2>/dev/null && continue ;;
-        esac
-        _n=$((_n + 1))
-        [ "$_n" -ge 50 ] && return 1
-        usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1
-    done
-    echo "$$" > "$ENCDNS_LOCK/pid" 2>/dev/null
-    date +%s > "$ENCDNS_LOCK/ts" 2>/dev/null
-    return 0
+umask 077
+. "$HNC_DIR/bin/hnc_filter_verify.sh" || exit 14
+ed_fail() { echo "ENCDNS=unverified rc=$1"; exit "$1"; }
+hncf_dns_start encdns_sync || {
+    rc=$?
+    if [ "$rc" = 12 ]; then echo "ENCDNS=busy"; exit 12; fi
+    ed_fail "$rc"
 }
-encdns_unlock() {
-    [ "$DRY" = 1 ] && return 0
-    [ "$(cat "$ENCDNS_LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$ENCDNS_LOCK" 2>/dev/null
-}
-if [ "$DRY" != 1 ]; then
-    if ! encdns_lock; then
-        log "WARN: encdns_sync.lock busy, aborting concurrent sync"
-        echo "ENCDNS=busy"
-        exit 1
-    fi
-    trap 'encdns_unlock' EXIT
-    trap 'encdns_unlock; trap - EXIT; exit 143' TERM
-    trap 'encdns_unlock; trap - EXIT; exit 130' INT
+# 先完成配置/命名空间/能力预检，任何一项不确定时保留当前生效的策略。
+if [ ! -e "$CONF" ] && [ ! -L "$CONF" ]; then
+    echo '{"policy":"off"}' > "$HNCF_TMP/config" || ed_fail 14
+else
+    hncf_dns_snapshot "$CONF" "$HNCF_TMP/config" || ed_fail 14
 fi
-
-# ── 拆链(幂等)────────────────────────────────────────────────────────
-for T in "$IPT" "$([ "$v6" = 1 ] && echo "$IP6T")"; do
-    [ -n "$T" ] || continue
-    for C in INPUT FORWARD; do
-        i=0
-        while run $T -t filter -D "$C" -j "$C_MAIN"; do i=$((i + 1)); [ "$i" -ge 20 ] && break; [ "$DRY" = 1 ] && break; done
-    done
-    for CH in "$C_MAIN" "$C_STRICT" "$C_DOT"; do
-        run $T -t filter -F "$CH"
-    done
-    for CH in "$C_MAIN" "$C_STRICT" "$C_DOT"; do
-        run $T -t filter -X "$CH"
-    done
-done
-
-# ── 读配置 ───────────────────────────────────────────────────────────
-valid_policy() { case "$1" in off|dot|strict) return 0 ;; esac; return 1; }
-flat=$(tr -d '\r\n\t ' < "$CONF" 2>/dev/null)
-policy=$(printf '%s' "$flat" | grep -o '"policy":"[a-z]*"' | head -n1 | cut -d'"' -f4)
-valid_policy "$policy" || policy=off
-devlist=$(printf '%s' "$flat" | grep -o '"devices":{[^}]*}' | head -n1 \
-    | grep -oE '"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}":"[a-z]+"' | tr -d '"' | tr ':' ' ' \
-    | awk '{ printf "%s:%s:%s:%s:%s:%s %s\n", $1,$2,$3,$4,$5,$6,$7 }' | tr 'A-F' 'a-f')
-
-ndev=0
-need=0
-[ "$policy" != off ] && need=1
-if [ -n "$devlist" ]; then
-    while read -r m p; do
-        valid_policy "$p" || continue
-        ndev=$((ndev + 1))
-    done <<EOF
-$devlist
-EOF
-fi
-[ "$ndev" -gt 0 ] && need=1
-
-if [ "$need" = 0 ]; then
-    log "policy=off, no device overrides, chains removed"
+sh "$HNC_DIR/bin/hnc_json" validate "$HNCF_TMP/config" >/dev/null 2>&1 || ed_fail 14
+awk -v cap="$MAX_DEVICES" '
+    function valid_mac(m, a,i) {
+        if(split(m,a,":")!=6) return 0
+        for(i=1;i<=6;i++)if(a[i]!~/^[a-f0-9][a-f0-9]$/)return 0
+        return m!="00:00:00:00:00:00" && m!="ff:ff:ff:ff:ff:ff" && m!~/^02:5e:00:/
+    }
+    {s=s $0 "\n"}
+    END{
+        total=split(s,quoted,/"/)
+        for(i=2;i<=total;i+=2)if(quoted[i]~/[[:space:]]/)exit 1
+        gsub(/[[:space:]]/,"",s)
+        if(!sub(/^\{/,"",s) || !sub(/\}$/,"",s))exit 1
+        while(length(s)){
+            if(!match(s,/^"(devices|policy|ts)":/))exit 1
+            key=substr(s,2,RLENGTH-3)
+            if(seen[key]++)exit 1
+            s=substr(s,RLENGTH+1)
+            if(key=="policy"){
+                if(!match(s,/^"(dot|strict|off)"/))exit 1
+                policy=substr(s,2,RLENGTH-2)
+                s=substr(s,RLENGTH+1)
+            } else if(key=="ts"){
+                if(!sub(/^[0-9]+/,"",s))exit 1
+            } else{
+                if(!match(s,/^\{[^{}]*\}/))exit 1
+                d=substr(s,2,RLENGTH-2);s=substr(s,RLENGTH+1)
+                while(length(d)){
+                    if(!match(d,/^"[0-9a-fA-F:]+":"[a-z]+"/))exit 1
+                    pair=substr(d,1,RLENGTH);d=substr(d,RLENGTH+1)
+                    split(pair,x,"\"")
+                    m=tolower(x[2]);p=x[4]
+                    if(!valid_mac(m) || listed[m]++)exit 1
+                    if(p~/^(dot|strict|off)$/){
+                        if(++ndev>cap)exit 1
+                        list=list m " " p "\n"
+                        if(p=="strict")strict=1
+                    }
+                    if(length(d) && !sub(/^,/,"",d))exit 1
+                }
+            }
+            if(length(s) && !sub(/^,/,"",s))exit 1
+        }
+        if(!policy)exit 1
+        print policy,ndev+0,(policy=="strict" || strict)?1:0
+        printf "%s",list
+    }' "$HNCF_TMP/config" > "$HNCF_TMP/meta" || ed_fail 14
+read -r policy ndev need_strict < "$HNCF_TMP/meta" || ed_fail 14
+if [ "$policy" = off ] && [ "$ndev" = 0 ]; then
+    hncf_dns_sync encdns || ed_fail $?
     echo "ENCDNS=off"
     exit 0
 fi
-
 iface=${HNC_ENCDNS_IFACE:-${HNC_WL_IFACE:-}}
 if [ -z "$iface" ]; then
     case "$(cat "$HNC_DIR/run/hnc_state" 2>/dev/null)" in ACTIVE:*) iface=$(cat "$HNC_DIR/run/hnc_state" 2>/dev/null); iface=${iface#ACTIVE:} ;; esac
 fi
-case "$iface" in *[!a-zA-Z0-9_.-]*) iface="" ;; esac
+case "$iface" in [-.]*|lo|ifb0|*[!a-zA-Z0-9_.-]*|????????????????*) iface="" ;; esac
 
 # ── 解析器名单 ───────────────────────────────────────────────────────
 LIST=${HNC_ENCDNS_LIST:-}
@@ -261,6 +239,7 @@ if [ -z "$LIST" ]; then
     done
 fi
 if [ -n "$LIST" ] && [ -s "$LIST" ]; then
+    [ -f "$LIST" ] && [ ! -L "$LIST" ] && [ "$(wc -c < "$LIST")" -le 262144 ] || ed_fail 14
     entries=$(sed 's/#.*//' "$LIST" 2>/dev/null | tr -d '\r' | awk 'NF { print tolower($1) }')
 else
     # 名单文件丢了: 内置最小集合, 保证 strict 仍有意义
@@ -281,164 +260,88 @@ dns.quad9.net
 2606:4700:4700::1111"
     log "WARN: resolver list not found, using built-in minimal set"
 fi
-hosts=""; ip4=""; ip6=""
-for e in $entries; do
-    case "$e" in
-        *:*)
-            case "$e" in *[!0-9a-f:/]*) continue ;; esac
-            ip6="$ip6 $e" ;;
-        *[!0-9./]*)
-            case "$e" in ""|*[!a-z0-9.-]*|.*|*.|*..*) continue ;; esac
-            hosts="$hosts $e" ;;
-        *)
-            case "$e" in *.*.*.*) ;; *) continue ;; esac
-            ip4="$ip4 $e" ;;
-    esac
-done
 
-# ── xt_string 探测(缓存到 CAPS, 早于本次开机则重测)─────────────────
-probe_string() {
-    [ "$DRY" = 1 ] && return 0
-    $1 -t filter -N HNC_EDPROBE 2>/dev/null
-    $1 -t filter -A HNC_EDPROBE -m string --algo bm --icase --hex-string '|03|com|00|' -j RETURN 2>/dev/null
-    _prc=$?
-    $1 -t filter -F HNC_EDPROBE 2>/dev/null
-    $1 -t filter -X HNC_EDPROBE 2>/dev/null
-    return $_prc
-}
-caps_get() { grep -o "\"$1\":[a-z0-9]*" "$CAPS" 2>/dev/null | head -n1 | sed 's/.*://'; }
-caps_stale() {
-    [ -n "$(caps_get string_layer)" ] || return 0
-    _chk=$(caps_get checked); _up=$(cut -d. -f1 /proc/uptime 2>/dev/null); _now=$(date +%s 2>/dev/null)
-    [ -n "$_chk" ] && [ -n "$_up" ] && [ -n "$_now" ] || return 1
-    case "$_chk$_up$_now" in *[!0-9]*) return 1 ;; esac
-    [ "$_chk" -lt $((_now - _up)) ]
-}
+# 批量和兼容模式共享一个计划，端口、设备例外顺序和统计均从该计划核实。
 S4=0; S6=0
-need_strict=0
-[ "$policy" = strict ] && need_strict=1
-printf '%s\n' "$devlist" | grep -q ' strict$' && need_strict=1
-if [ "$need_strict" = 1 ] && [ -n "$hosts" ]; then
-    if [ "${HNC_ENCDNS_REPROBE:-0}" = 1 ] || caps_stale; then
-        probe_string "$IPT" && S4=1
-        [ "$v6" = 1 ] && probe_string "$IP6T" && S6=1
-        _b4=false; [ "$S4" = 1 ] && _b4=true
-        _b6=false; [ "$S6" = 1 ] && _b6=true
-        [ "$DRY" = 1 ] || printf '{"string_layer":%s,"string_layer_v6":%s,"checked":%s}\n' "$_b4" "$_b6" "$(date +%s 2>/dev/null || echo 0)" > "$CAPS" 2>/dev/null
-        log "xt_string probe: v4=$S4 v6=$S6"
-    else
-        [ "$(caps_get string_layer)" = true ] && S4=1
-        [ "$(caps_get string_layer_v6)" = true ] && [ "$v6" = 1 ] && S6=1
-    fi
+if [ "$need_strict" = 1 ] && printf '%s\n' "$entries" | grep -Eq '^[a-z0-9.-]*[a-z][a-z0-9.-]*$'; then
+    hncf_dns_caps string_layer HNC_EDPROBE "${HNC_ENCDNS_REPROBE:-0}" || ed_fail 14
+    S4=$HNCF_S4; S6=$HNCF_S6
 fi
-
-# 域名 → DNS 线格式 hex-string(|len|label...|00|); 非法返回 1
-dns_hex() {
-    case "$1" in
-        ""|*[!a-z0-9.-]*|.*|*.|*..*) return 1 ;;
-    esac
-    [ "${#1}" -le 253 ] || return 1
-    _out=""
-    for _lab in $(echo "$1" | tr '.' ' '); do
-        _len=${#_lab}
-        [ "$_len" -ge 1 ] && [ "$_len" -le 63 ] || return 1
-        _out="$_out|$(printf '%02x' "$_len")|$_lab"
-    done
-    echo "$_out|00|"
-}
-# SNI 扩展里的 HostName: name_type(00) + 2 字节长度 + 名字
-sni_hex() { printf '|00%04x|%s' "${#1}" "$1"; }
-
-nr=0
-addr() { run "$@" && nr=$((nr + 1)); }
-addr_reject() {
-    # $1 = iptables 命令, $2 = reject-with 类型, 其余参数 = 规则匹配项; 缺 REJECT 模块时降级 DROP
-    _rcmd=$1; _rw=$2
-    shift 2
-    if run $_rcmd "$@" -j REJECT --reject-with "$_rw"; then
-        nr=$((nr + 1))
-        return 0
-    fi
-    if run $_rcmd "$@" -j DROP; then
-        nr=$((nr + 1))
-        return 0
-    fi
-    return 1
-}
-
-# ── 子链 ─────────────────────────────────────────────────────────────
-build_family() {
-    # $1 = iptables 命令, $2 = 4|6, $3 = 是否有 xt_string(1/0)
-    _T=$1; _f=$2; _s=$3
-    if [ "$_f" = 6 ]; then _icmp=icmp6-port-unreachable; _ips=$ip6; else _icmp=icmp-port-unreachable; _ips=$ip4; fi
-    run $_T -t filter -N "$C_DOT"
-    run $_T -t filter -N "$C_STRICT"
-    run $_T -t filter -N "$C_MAIN"
-    addr_reject "$_T" tcp-reset -t filter -A "$C_DOT" -p tcp --dport 853
-    addr_reject "$_T" "$_icmp"  -t filter -A "$C_DOT" -p udp --dport 853
-    run $_T -t filter -A "$C_STRICT" -j "$C_DOT"
-    [ "$need_strict" = 1 ] || return 0
-    for _ip in $_ips; do
-        addr_reject "$_T" tcp-reset -t filter -A "$C_STRICT" -d "$_ip" -p tcp --dport 443
-        addr_reject "$_T" "$_icmp"  -t filter -A "$C_STRICT" -d "$_ip" -p udp --dport 443
-    done
-    if [ "$_s" = 1 ]; then
-        for _h in $hosts; do
-            _hx=$(dns_hex "$_h") || continue
-            for _p in udp tcp; do
-                addr $_T -t filter -A "$C_STRICT" -p "$_p" --dport 53 -m string --algo bm --icase --hex-string "$_hx" -j DROP
-            done
-            addr_reject "$_T" tcp-reset -t filter -A "$C_STRICT" -p tcp --dport 443 -m string --algo bm --icase --hex-string "$(sni_hex "$_h")"
-        done
-    fi
-}
-
-# 一个选择器(MAC 或热点口)→ 子链: 只把相关端口的包跳进去, 其余包一条规则就走完
-jump_sel() {
-    # $1 = iptables 命令, $2 = 子链, 其余 = 选择器参数
-    _T=$1; _ch=$2; shift 2
-    if [ "$_ch" = "$C_DOT" ]; then
-        run $_T -t filter -A "$C_MAIN" "$@" -p tcp --dport 853 -j "$_ch"
-        run $_T -t filter -A "$C_MAIN" "$@" -p udp --dport 853 -j "$_ch"
-        return
-    fi
-    for _p in tcp udp; do
-        for _d in 53 443 853; do
-            run $_T -t filter -A "$C_MAIN" "$@" -p "$_p" --dport "$_d" -j "$_ch"
-        done
-    done
-}
-chain_for() { case "$1" in dot) echo "$C_DOT" ;; strict) echo "$C_STRICT" ;; *) echo "" ;; esac; }
-
 gstate=$policy
 [ "$policy" != off ] && [ -z "$iface" ] && gstate=pending
-for T in "$IPT" "$([ "$v6" = 1 ] && echo "$IP6T")"; do
-    [ -n "$T" ] || continue
-    if [ "$T" = "$IPT" ]; then fam=4; s=$S4; else fam=6; s=$S6; fi
-    build_family "$T" "$fam" "$s"
-    k=0
-    if [ -n "$devlist" ]; then
-        while read -r m p; do
-            valid_policy "$p" || continue
-            k=$((k + 1)); [ "$k" -gt "$MAX_DEVICES" ] && { log "WARN: device override cap $MAX_DEVICES reached"; break; }
-            ch=$(chain_for "$p")
-            [ -n "$ch" ] && jump_sel "$T" "$ch" -m mac --mac-source "$m"
-            run $T -t filter -A "$C_MAIN" -m mac --mac-source "$m" -j RETURN
-        done <<EOF
-$devlist
-EOF
-    fi
-    if [ "$gstate" = dot ] || [ "$gstate" = strict ]; then
-        jump_sel "$T" "$(chain_for "$gstate")" -i "$iface"
-    fi
-    run $T -t filter -I INPUT 1 -j "$C_MAIN" || log "WARN: v$fam link INPUT failed"
-    if [ "$DRY" = "1" ]; then
-        _fpos=1
-    else
-        _fpos=$(hnc_fwd_insert_pos "$T" "$C_MAIN")
-    fi
-    run $T -t filter -I FORWARD "$_fpos" -j "$C_MAIN" || log "WARN: v$fam link FORWARD failed"
-done
-[ "$ndev" -gt "$MAX_DEVICES" ] && ndev=$MAX_DEVICES
-log "global=$gstate iface=${iface:-?} devices=$ndev rules=$nr string_layer=$S4/$S6 v6=$v6"
+nr=$(printf '%s\n' "$entries" | awk -v base="$HNCF_TMP" -v v6="$v6" -v s4="$S4" -v s6="$S6" \
+    -v iface="$iface" -v mode="$gstate" -v strict="$need_strict" '
+    function dns_hex(h, i,n,label,len,res){
+        if(h~/[^a-z0-9.-]/ || length(h)>253)return ""
+        n=split(h,label,/[.]/)
+        for(i=1;i<=n;i++){
+            len=length(label[i]);if(len<1 || len>63)return ""
+            res=res sprintf("|%02x|%s",len,label[i])
+        }
+        return res "|00|"
+    }
+    function reject(ch,sel,port,pattern,proto, reason) {
+        reason=proto=="tcp"?"tcp-reset":icmp
+        print "-A " ch sel " -p " proto " --dport " port pattern " -j REJECT --reject-with " reason > target
+        nr++
+    }
+    function ports(ch,sel,port){
+        reject(ch,sel,port,"","tcp");reject(ch,sel,port,"","udp")
+    }
+    function jump(sel,policy, i,j,child,proto){
+        child=policy=="dot"?dot:secure
+        if(policy=="off")return
+        for(i=0;i<=1;i++){
+            proto=i?"udp":"tcp"
+            for(j=policy=="dot"?3:1;j<=3;j++)print "-A " main sel " -p " proto " --dport " port[j] " -j " child > target
+        }
+    }
+    function build(fam,layer, i,s,ip,h,hx,pat){
+        target=base "/" fam;icmp=fam==6?"icmp6-port-unreachable":"icmp-port-unreachable"
+        print "*filter" > target
+        print ":" dot " - [0:0]" > target
+        print ":" secure " - [0:0]" > target
+        print ":" main " - [0:0]" > target
+        ports(dot,"",853)
+        print "-A " secure " -j " dot > target
+        if(strict){
+            for(i=1;i<=naddr[fam];i++) ports(secure," -d " addr[fam,i],443)
+            if(layer)for(i=1;i<=nhost;i++){
+                h=host[i];hx=dns_hex(h)
+                if(hx=="")continue
+                pat=" -m string --algo bm --icase --hex-string "
+                print "-A " secure " -p udp --dport 53" pat hx " -j DROP" > target
+                print "-A " secure " -p tcp --dport 53" pat hx " -j DROP" > target
+                nr+=2
+                reject(secure,"",443,pat sprintf("|00%04x|%s",length(h),h),"tcp")
+            }
+        }
+        for(i=1;i<=ndev;i++){
+            s=" -m mac --mac-source " dev[i]
+            jump(s,policy[i])
+            print "-A " main s " -j RETURN" > target
+        }
+        if(mode=="dot" || mode=="strict")jump(" -i " iface,mode)
+        print "COMMIT" > target
+        if(close(target)!=0)bad=1
+    }
+    BEGIN{
+        main="HNC_ENCDNS";dot=main "_DOT";secure=main "_STRICT"
+        port[1]=53;port[2]=443;port[3]=853
+    }
+    FILENAME==ARGV[1]{ if(FNR>1){dev[++ndev]=$1;policy[ndev]=$2}; next }
+    !strict || !NF {next}
+    $1~/^[0-9a-f:]+(\/[1-9][0-9]*)?$/ && $1~/:/ {addr[6,++naddr[6]]=$1;next}
+    $1~/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[1-9][0-9]*)?$/ {addr[4,++naddr[4]]=$1;next}
+    $1~/^[a-z0-9.-]+$/ && $1~/[a-z]/ {host[++nhost]=$1}
+    END{
+        if(strict && !nhost && !naddr[4] && !naddr[6])exit 1
+        build(4,s4)
+        if(v6)build(6,s6)
+        if(bad)exit 1
+        print nr
+    }' "$HNCF_TMP/meta" -) || ed_fail 14
+hncf_dns_sync encdns || ed_fail $?
+log "global=$gstate iface=${iface:-?} devices=$ndev rules=$nr string_layer=$S4/$S6 v6=$v6 fast=$HNCF_FAST"
 echo "ENCDNS=on global=$gstate devices=$ndev rules=$nr string_layer=$S4"
+exit "$HNCF_PARTIAL"
