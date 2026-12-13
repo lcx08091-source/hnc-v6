@@ -817,7 +817,7 @@ function v6NormLeakEvent(raw, idx, batchCounts) {
 }
 
 function v6ApplyLeakGuardData(d, forceAccept) {
-  if (!d || typeof d !== 'object') return;
+  if (!d || typeof d !== 'object' || d.ok === false) return;
   var cfgLocked = !forceAccept && Date.now() < V6.mutUntil.lg;
   if (cfgLocked) return;
 
@@ -899,6 +899,8 @@ function v6ApplyLeakGuardData(d, forceAccept) {
     });
     list.sort(function (a, b) { return b.ts - a.ts; });
     V6.lg.events = list.slice(0, V6.lg.capacity || 300);
+    V6.lg.loadedAt = Date.now();
+    V6.lg.readErr = '';
   }
 
   var rawTotalHits = d.total_hits != null ? d.total_hits : stats.total_hits;
@@ -1704,9 +1706,12 @@ function v6LoadLeakGuard(forceAccept) {
   var guardGen = (typeof api === 'object' && api) ? (api.writeGen || 0) : 0;
   if (v6LeakRead && v6LeakRead.gen === guardGen && (!forceAccept || v6LeakRead.force)) return v6LeakRead.promise;
   var slot = v6LeakRead = { gen: guardGen, force: !!forceAccept };
+  var accept = function () {
+    return v6LeakRead === slot && backgroundReadsAllowed() && guardGen === (api.writeGen || 0) && !api.writeInFlight;
+  };
   slot.promise = api.get(V6_API.lgEvents, null, { timeout: 8000 }).then(function (r) {
-    if (v6LeakRead !== slot || !backgroundReadsAllowed()) return r;
-    if (typeof api === 'object' && api && (guardGen !== api.writeGen || api.writeInFlight > 0)) return r;
+    if (!accept() || (!forceAccept && Date.now() < V6.mutUntil.lg)) return null;
+    if (!r || r.ok === false || (!Array.isArray(r.events) && !Array.isArray(r.items))) throw new Error('安检记录读取不完整');
     V6.apiSupported.lg = true;
     v6ApplyLeakGuardData(r, !!forceAccept);
     V6.loaded = true;
@@ -1718,7 +1723,11 @@ function v6LoadLeakGuard(forceAccept) {
     v6RefreshDevicesBannerDom();
     return r;
   }).catch(function (e) {
-    if (v6LeakRead === slot && guardGen === api.writeGen && e && e.status === 404) V6.apiSupported.lg = false;
+    if (accept()) {
+      if (e && e.status === 404) V6.apiSupported.lg = false;
+      V6.lg.readErr = errText(e);
+      if (S.page === 'vector' && V6.subtab === 'privacy') v6RefreshActiveSubviewDom();
+    }
     return null;
   }).then(function (r) { if (v6LeakRead === slot) v6LeakRead = null; return r; });
   return slot.promise;
@@ -1916,6 +1925,9 @@ function v6DevicesStripHtml() {
   } else if (!hsActive) {
     parts.push('热点待机中');
     dotCls = 'acc';
+  } else if (S.devicesStale || !S.devLoaded) {
+    parts.push('等待设备列表更新');
+    dotCls = 'warn';
   } else if (onlineCnt <= 0) {
     parts.push('热点已就绪 · 暂无接入设备');
   } else if (arbInfo && arbInfo.active) {
@@ -1934,7 +1946,10 @@ function v6DevicesStripHtml() {
     parts.push('机身 ' + tempTxt);
   }
 
-  if (unreadLg > 0) {
+  if (V6.lg.readErr) {
+    parts.push('安检记录待刷新');
+    dotCls = 'warn';
+  } else if (unreadLg > 0) {
     parts.push('新发现 ' + unreadLg + ' 次明文外发');
     dotCls = 'warn';
   } else if (curLgCnt > 0) {
@@ -1964,7 +1979,7 @@ function v6RefreshDevicesBannerDom() {
 
 /* 设置页折叠行内部简洁面板（嵌入标准 scard('scard-v6')） */
 function v6SettingsBodyHtml() {
-  var lgHits = Array.isArray(V6.lg.events) && V6.lg.events.length ? V6.lg.events.length : 0;
+  var lgHits = V6.lg.readErr || (!V6.lg.loadedAt && !V6.lg.events.length) ? '—' : V6.lg.events.length;
   var hsConn = v6HotspotFlowCount();
   var hostConn = v6HostFlowCount();
   return '<div class="row">' +
@@ -2793,143 +2808,101 @@ function v6SyncHostPollTimer(forceStop) {
   }
 }
 
-function v6LoadHostTraffic(manual) {
-  if (V6.host.trafficLoading && !manual) return Promise.resolve();
-  var seq = V6.host.trafficSeq = (V6.host.trafficSeq || 0) + 1;
-  V6.host.trafficLoading = true;
-  if (manual) V6.host.trafficErr = '';
-  var sortKey = V6.host.mode === 'traffic' ? 'bg_bytes' : 'rate';
-  var qParams = {
-    period: V6.host.period || 'today',
-    net: V6.host.net || 'all',
-    sort: sortKey,
-    include_system: V6.host.includeSystem ? '1' : '0',
-    limit: 100
-  };
-  return api.get(V6_API.localTraffic, qParams, { timeout: 8000 }).then(function (r) {
-    if (seq !== V6.host.trafficSeq) return null;
-    V6.host.trafficLoading = false;
-    V6.host.trafficLoadedAt = Date.now();
-    V6.host.trafficErr = '';
-    if (r && typeof r === 'object') {
-      V6.host.traffic.available = r.available !== false;
-      V6.host.traffic.reason = String(r.reason || '');
-      V6.host.traffic.rate_warming_up = r.rate_warming_up === true;
-      V6.host.traffic.bg_split_available = r.bg_split_available !== false;
-      if (r.summary && typeof r.summary === 'object') {
-        V6.host.traffic.summary = Object.assign({}, V6.host.traffic.summary, r.summary);
-      }
-      if (Array.isArray(r.apps)) {
-        V6.host.traffic.apps = r.apps;
-      }
+// 子页面读取相互独立。刷新、换筛选或写配置后，先发后到的响应不能覆盖新结果。
+function v6HostRead(kind, force, params, request, apply) {
+  var host = V6.host, key = kind + 'Read', loading = kind + 'Loading', err = kind + 'Err';
+  var query = JSON.stringify(params), gen = api.writeGen;
+  var current = host[key];
+  if (!force && current && current.query === query && current.gen === gen) return current.promise;
+  var slot = host[key] = { query: query, gen: gen };
+  host[loading] = true;
+  slot.promise = request().then(function (r) {
+    if (host[key] !== slot) return null;
+    if ((kind === 'fw' || kind === 'privacy') && (gen !== api.writeGen || api.writeInFlight)) {
+      throw new Error('读取期间配置发生变化，请刷新');
     }
-    if (S.page === 'vector' && V6.subtab === 'host') {
-      if (v6IsSheetShowing()) {
-        V6.host._deferTrafficPaint = true;
-      } else {
-        V6.host._deferTrafficPaint = false;
-        v6RefreshActiveSubviewDom();
-      }
+    if (!r || r.ok === false || r.error) throw new Error(r && (r.detail || r.error) || '读取失败');
+    if (kind === 'privacy' && !host.selfSaving && Date.now() >= V6.mutUntil.selfCap) {
+      if (typeof r.self_capture_enabled === 'boolean') host.privacy.self_capture_enabled = r.self_capture_enabled;
+      if (r.self_capture_mode != null) host.privacy.self_capture_mode = String(r.self_capture_mode || '');
     }
+    if (r.available === false) throw new Error(r.reason || r.reason_code || '当前系统未开放该统计');
+    var rows = kind === 'privacy' ? r.findings : kind === 'fw' ? r.uid_rules : r.apps;
+    if (!Array.isArray(rows) || rows.some(function (x) { return !x || typeof x !== 'object'; }) ||
+        (kind === 'fw' && !Array.isArray(r.blocked_domains))) throw new Error('返回的数据不完整');
+    apply(r);
+    host[kind + 'LoadedAt'] = Date.now();
+    host[err] = '';
     return r;
   }).catch(function (e) {
-    if (seq !== V6.host.trafficSeq) return null;
-    V6.host.trafficLoading = false;
-    V6.host.trafficErr = errText(e);
-    if (S.page === 'vector' && V6.subtab === 'host') {
-      if (v6IsSheetShowing()) {
-        V6.host._deferTrafficPaint = true;
-      } else {
-        V6.host._deferTrafficPaint = false;
-        v6RefreshActiveSubviewDom();
+    if (host[key] === slot) host[err] = errText(e);
+    return null;
+  }).then(function (r) {
+    if (host[key] !== slot) return null;
+    host[key] = null;
+    host[loading] = false;
+    if (S.page === 'vector') {
+      if (kind === 'fw') v6RefreshNavBadges();
+      if (V6.subtab === 'host' || (kind === 'fw' && V6.subtab === 'privacy')) {
+        if (v6IsSheetShowing()) host._deferTrafficPaint = true;
+        else { host._deferTrafficPaint = false; v6RefreshActiveSubviewDom(); }
       }
     }
-    return null;
+    if (kind === 'fw' && host.appSheet.open) v6PaintHostAppSheetFwButtons();
+    return r;
+  });
+  return slot.promise;
+}
+
+function v6LoadHostTraffic(manual) {
+  var q = {
+    period: V6.host.period || 'today', net: V6.host.net || 'all', sort: V6.host.mode === 'traffic' ? 'bg_bytes' : 'rate',
+    include_system: V6.host.includeSystem ? '1' : '0', limit: 100
+  };
+  return v6HostRead('traffic', manual, q, function () {
+    return api.get(V6_API.localTraffic, q, { timeout: 8000 });
+  }, function (r) {
+    var t = V6.host.traffic;
+    t.available = true;
+    t.rate_warming_up = r.rate_warming_up === true;
+    t.bg_split_available = r.bg_split_available !== false;
+    t.summary = r.summary || {};
+    t.apps = r.apps;
   });
 }
 
 function v6LoadHostPower(forceRefresh) {
-  if (V6.host.powerLoading && !forceRefresh) return Promise.resolve();
-  V6.host.powerLoading = true;
-  V6.host.powerErr = '';
-  var qParams = {
-    sort: V6.host.powerSort || 'bg_mah',
-    include_system: V6.host.includeSystem ? '1' : '0'
-  };
-  if (forceRefresh) qParams.refresh = '1';
-  return api.get(V6_API.localPower, qParams, { timeout: 12000 }).then(function (r) {
-    V6.host.powerLoading = false;
-    V6.host.powerLoadedAt = Date.now();
-    if (r && typeof r === 'object') {
-      V6.host.power.available = r.available !== false;
-      V6.host.power.reason = String(r.reason || '');
-      V6.host.power.cached = r.cached === true;
-      V6.host.power.refresh_throttled = r.refresh_throttled === true;
-      V6.host.power.bg_mah_available = r.bg_mah_available === true;
-      V6.host.power.bg_mah_reason = String(r.bg_mah_reason || '');
-      V6.host.power.screen_off_mah_available = r.screen_off_mah_available === true;
-      if (r.device_summary && typeof r.device_summary === 'object') {
-        V6.host.power.device_summary = Object.assign({}, V6.host.power.device_summary, r.device_summary);
-      }
-      if (Array.isArray(r.apps)) {
-        V6.host.power.apps = r.apps;
-      }
-    }
-    if (S.page === 'vector' && V6.subtab === 'host') {
-      if (v6IsSheetShowing()) V6.host._deferTrafficPaint = true;
-      else v6RefreshActiveSubviewDom();
-    }
-    return r;
-  }).catch(function (e) {
-    V6.host.powerLoading = false;
-    V6.host.powerErr = errText(e);
-    if (S.page === 'vector' && V6.subtab === 'host') {
-      if (v6IsSheetShowing()) V6.host._deferTrafficPaint = true;
-      else v6RefreshActiveSubviewDom();
-    }
-    return null;
+  var q = { sort: V6.host.powerSort || 'bg_mah', include_system: V6.host.includeSystem ? '1' : '0' };
+  if (forceRefresh) q.refresh = '1';
+  return v6HostRead('power', forceRefresh, q, function () {
+    return api.get(V6_API.localPower, q, { timeout: 12000 });
+  }, function (r) {
+    var p = V6.host.power;
+    p.available = true;
+    p.cached = r.cached === true;
+    p.refresh_throttled = r.refresh_throttled === true;
+    p.bg_mah_available = r.bg_mah_available === true;
+    p.bg_mah_reason = String(r.bg_mah_reason || '');
+    p.screen_off_mah_available = r.screen_off_mah_available === true;
+    p.device_summary = r.device_summary || {};
+    p.apps = r.apps;
   });
 }
 
 function v6LoadHostPrivacy(forceAccept) {
-  if (V6.host.privacyLoading && !forceAccept) return Promise.resolve();
-  V6.host.privacyLoading = true;
-  V6.host.privacyErr = '';
-  return api.get(V6_API.localPrivacy, { include_system: V6.host.includeSystem ? '1' : '0' }, { timeout: 8000 }).then(function (r) {
-    V6.host.privacyLoading = false;
-    V6.host.privacyLoadedAt = Date.now();
-    if (r && typeof r === 'object') {
-      V6.host.privacy.available = r.available !== false;
-      V6.host.privacy.reason = String(r.reason || '');
-      if (!V6.host.selfSaving && Date.now() >= V6.mutUntil.selfCap) {
-        if (typeof r.self_capture_enabled === 'boolean') V6.host.privacy.self_capture_enabled = r.self_capture_enabled;
-        if (r.self_capture_mode != null) V6.host.privacy.self_capture_mode = String(r.self_capture_mode || '');
-      }
-      if (r.summary && typeof r.summary === 'object') {
-        V6.host.privacy.summary = Object.assign({}, V6.host.privacy.summary, r.summary);
-      }
-      if (Array.isArray(r.findings)) {
-        V6.host.privacy.findings = r.findings;
-      }
-    }
-    if (S.page === 'vector' && V6.subtab === 'host') {
-      if (v6IsSheetShowing()) V6.host._deferTrafficPaint = true;
-      else v6RefreshActiveSubviewDom();
-    }
-    return r;
-  }).catch(function (e) {
-    V6.host.privacyLoading = false;
-    V6.host.privacyErr = errText(e);
-    if (S.page === 'vector' && V6.subtab === 'host') {
-      if (v6IsSheetShowing()) V6.host._deferTrafficPaint = true;
-      else v6RefreshActiveSubviewDom();
-    }
-    return null;
+  var q = { include_system: V6.host.includeSystem ? '1' : '0' };
+  return v6HostRead('privacy', forceAccept, q, function () {
+    return api.get(V6_API.localPrivacy, q, { timeout: 8000 });
+  }, function (r) {
+    V6.host.privacy.available = true;
+    V6.host.privacy.summary = r.summary || {};
+    V6.host.privacy.findings = r.findings;
   });
 }
 
 function v6ApplyHostFirewallData(r) {
   if (!r || typeof r !== 'object') return;
+  V6.host.firewall.sync_dirty = r.sync_dirty === true;
   if (r.updated_at != null) V6.host.firewall.updated_at = num(r.updated_at, 0);
   if (Array.isArray(r.protected_packages) && r.protected_packages.length) {
     V6.host.firewall.protected_packages = r.protected_packages.map(String);
@@ -2987,29 +2960,19 @@ function v6ApplyHostFirewallData(r) {
 }
 
 function v6LoadHostFirewall(forceAccept) {
-  if (V6.host.fwLoading && !forceAccept) return Promise.resolve();
-  V6.host.fwLoading = true;
-  return api.get(V6_API.localFirewall, null, { timeout: 7000 }).then(function (r) {
-    V6.host.fwLoading = false;
-    V6.host.fwLoadedAt = Date.now();
-    if (forceAccept || Date.now() >= V6.mutUntil.hostFw) {
-      v6ApplyHostFirewallData(r);
-    }
-    if (S.page === 'vector') {
-      v6RefreshNavBadges();
-      if (V6.subtab === 'host') {
-        if (v6IsSheetShowing()) V6.host._deferTrafficPaint = true;
-        else v6RefreshActiveSubviewDom();
-      } else if (V6.subtab === 'privacy') {
-        v6RefreshActiveSubviewDom();
-      }
-    }
-    if (V6.host.appSheet.open) v6PaintHostAppSheetFwButtons();
-    return r;
-  }).catch(function () {
-    V6.host.fwLoading = false;
-    return null;
-  });
+  if (!forceAccept && Date.now() < V6.mutUntil.hostFw) return Promise.resolve(null);
+  return v6HostRead('fw', forceAccept, null, function () {
+    return api.get(V6_API.localFirewall, null, { timeout: 7000 });
+  }, v6ApplyHostFirewallData);
+}
+
+function v6HostRefreshFeedback(results, names) {
+  var failed = names.filter(function (_, i) { return !results[i]; });
+  if (failed.length) return { text: failed.join('、') + '未刷新，请检查读取状态', tone: 'warn' };
+  var cached = results.some(function (r) { return r.cached || r.refresh_throttled; });
+  var pending = results.some(function (r) { return r.sync_dirty; });
+  return { text: names.join('、') + '已读取' + (cached ? ' · 含缓存数据' : '') +
+    (pending ? ' · 防火墙待同步' : ''), tone: pending ? 'warn' : 'ok' };
 }
 
 function v6EnsureHostModeLoaded(forceAll) {
@@ -3020,7 +2983,7 @@ function v6EnsureHostModeLoaded(forceAll) {
     v6LoadHostPower(!!forceAll);
   }
   if (forceAll || V6.host.mode === 'firewall' || !V6.host.privacyLoadedAt) {
-    v6LoadHostPrivacy();
+    v6LoadHostPrivacy(!!forceAll);
   }
 }
 
@@ -3584,17 +3547,17 @@ function v6FilterHostApps(list) {
   });
 }
 
+function v6HostReadNote(kind) {
+  var err = V6.host[kind + 'Err'], loaded = V6.host[kind + 'LoadedAt'];
+  if (err) return '<div class="note err">' + escapeHtml(err) +
+    (loaded ? ' · 上次记录已保留，请刷新后再操作' : ' · 暂时无法读取，请重试') + '</div>';
+  return loaded ? '' : '<div class="note">等待读取…</div>';
+}
+
 function v6RenderHostLiveListHtml() {
   var tf = V6.host.traffic;
-  if (V6.host.trafficLoading && !V6.host.trafficLoadedAt) {
-    return '<div class="empty">正在采样本机应用实时联网速率…</div>';
-  }
-  if (V6.host.trafficErr && !tf.apps.length) {
-    return '<div class="v6-scard-body"><div class="note err">' + escapeHtml(V6.host.trafficErr) + '</div></div>';
-  }
-  if (!tf.available) {
-    return '<div class="v6-scard-body"><div class="note">' + escapeHtml(tf.reason || '当前内核未暴露按 UID 流量统计接口') + '</div></div>';
-  }
+  var readNote = v6HostReadNote('traffic');
+  if (readNote) return readNote;
   var apps = v6FilterHostApps((tf.apps || []).slice());
   apps.sort(function (a, b) {
     return (num(b.total_bps, 0) - num(a.total_bps, 0)) || (num(b.active_conns, 0) - num(a.active_conns, 0)) || (num(b.bg_total_bytes, 0) - num(a.bg_total_bytes, 0));
@@ -3639,9 +3602,8 @@ function v6RenderHostLiveListHtml() {
 
 function v6RenderHostTrafficRankHtml() {
   var tf = V6.host.traffic;
-  if (V6.host.trafficLoading && !V6.host.trafficLoadedAt) {
-    return '<div class="empty">正在统计前后台累计流量排行…</div>';
-  }
+  var readNote = v6HostReadNote('traffic');
+  if (readNote) return readNote;
   var apps = v6FilterHostApps((tf.apps || []).slice());
   var splitOk = tf.bg_split_available !== false;
   apps.sort(function (a, b) {
@@ -3703,15 +3665,8 @@ function v6BgMahReasonZh(reasonRaw) {
 
 function v6RenderHostPowerListHtml() {
   var pw = V6.host.power;
-  if (V6.host.powerLoading && !V6.host.powerLoadedAt) {
-    return '<div class="empty">正在解析系统电池耗电与内核持锁归因…</div>';
-  }
-  if (V6.host.powerErr && !pw.apps.length) {
-    return '<div class="v6-scard-body"><div class="note err">' + escapeHtml(V6.host.powerErr) + '</div></div>';
-  }
-  if (!pw.available) {
-    return '<div class="v6-scard-body"><div class="note">' + escapeHtml(pw.reason || '当前系统未开放 batterystats 耗电统计') + '</div></div>';
-  }
+  var readNote = v6HostReadNote('power');
+  if (readNote) return readNote;
   var apps = v6FilterHostApps((pw.apps || []).slice());
   if (!apps.length) {
     return '<div class="empty">暂无可归因的后台耗电或持锁唤醒记录（拔掉充电器使用一段时间后数据更完整）</div>';
@@ -3727,7 +3682,6 @@ function v6RenderHostPowerListHtml() {
     var alarms = Math.round(num(a.wakeup_alarms_count, 0));
     var bgMah = Math.max(0, num(a.bg_mah, 0));
     var fgsMah = Math.max(0, num(a.fgs_mah, 0));
-    var bgCombinedMah = bgMah + fgsMah;
     var topWl = (Array.isArray(a.top_wakelocks) && a.top_wakelocks[0] && a.top_wakelocks[0].name) ? a.top_wakelocks[0].name : '';
     var topAl = (!topWl && Array.isArray(a.top_wakeup_alarms) && a.top_wakeup_alarms[0] && a.top_wakeup_alarms[0].name) ? a.top_wakeup_alarms[0].name : '';
 
@@ -3741,13 +3695,13 @@ function v6RenderHostPowerListHtml() {
 
     var rightMain = '';
     var rightSub = '';
-    if (a.bg_mah_available && bgCombinedMah > 0) {
+    if (a.bg_mah_available && (bgMah > 0 || fgsMah > 0)) {
       rightMain = bgMah > 0
-        ? ('<span style="color:var(--badge-warn)">后台 ' + bgCombinedMah.toFixed(1) + ' mAh</span>')
+        ? ('<span style="color:var(--badge-warn)">后台 ' + bgMah.toFixed(1) + ' mAh</span>')
         : ('<span style="color:var(--badge-warn)">前台服务 ' + fgsMah.toFixed(1) + ' mAh</span>');
       rightSub = num(a.screen_off_mah, 0) > 0
         ? ('息屏 ' + num(a.screen_off_mah, 0).toFixed(1) + ' mAh')
-        : ('总计 ' + num(a.total_mah, 0).toFixed(1) + ' mAh');
+        : (num(a.total_mah) > 0 ? ('总计 ' + num(a.total_mah).toFixed(1) + ' mAh') : '总耗电未知');
     } else if (num(a.total_mah, 0) > 0) {
       rightMain = '<span>总计 ' + num(a.total_mah, 0).toFixed(1) + ' mAh</span>';
       rightSub = wlMs > 0 ? ('持锁 ' + v6FmtDurMs(wlMs)) : (alarms > 0 ? ('唤醒 ' + alarms + ' 次') : '点击管控联网');
@@ -3774,12 +3728,11 @@ function v6RenderHostFirewallModeHtml() {
   var pvSum = pv.summary || {};
   var findings = Array.isArray(pv.findings) ? pv.findings : [];
 
-  var findingsHtml = '';
-  if (V6.host.privacyLoading && !V6.host.privacyLoadedAt) {
-    findingsHtml = '<div class="note">正在扫描本机明文连接与直连 DNS 风险…</div>';
-  } else if (!findings.length) {
-    findingsHtml = '<div class="lgd-summary-line"><span style="display:inline-flex;align-items:center;gap:7px"><span class="v6-dot ok"></span><span>当前未发现本机应用使用 80 明文端口、绕过代理直连 DNS 或已知追踪连接</span></span></div>';
-  } else {
+  var privacyNote = v6HostReadNote('privacy'), fwNote = v6HostReadNote('fw');
+  var findingsHtml = privacyNote;
+  if (!privacyNote && !findings.length) {
+    findingsHtml = '<div class="lgd-summary-line"><span>当前可见连接中暂无匹配记录</span></div>';
+  } else if (!privacyNote) {
     var seenPvfKeys = {};
     findingsHtml = '<div class="v6-flow-list">' + findings.slice(0, 30).map(function (f, idx) {
       var uid = Math.round(num(f.uid, 0));
@@ -3888,16 +3841,16 @@ function v6RenderHostFirewallModeHtml() {
     '<div class="sgrp scard glass open" id="v6-host-privacy-card">' +
       '<div class="sgrp-h scard-h scard-head">' +
         gi('orange', 'eye') +
-        '<span class="tx"><b>本机明文与追踪风险巡检</b><small>零抓包开销扫描本机 80 明文 HTTP、直连 DNS 与追踪连接</small></span>' +
+        '<span class="tx"><b>本机明文与追踪风险巡检</b><small>依照可见端口和域名提示风险，需结合应用行为判断</small></span>' +
         '<button type="button" class="v6-mini-btn press" data-v6-act="host-privacy-refresh">立即扫描</button>' +
       '</div>' +
       '<div class="v6-scard-body">' +
-        '<div class="v6-ov-grid">' +
-          '<div class="v6-ov-cell' + (num(pvSum.cleartext_http_conns) > 0 ? ' is-bad' : '') + '"><span>80端口明文连接</span><b>' + num(pvSum.cleartext_http_conns, 0) + '</b><small>未加密裸奔请求</small></div>' +
-          '<div class="v6-ov-cell' + (num(pvSum.direct_dns_conns) > 0 ? ' is-warn' : '') + '"><span>直连 DNS (:53)</span><b>' + num(pvSum.direct_dns_conns, 0) + '</b><small>绕过本机DNS守卫</small></div>' +
-          '<div class="v6-ov-cell' + (num(pvSum.tracker_sdk_conns) > 0 ? ' is-warn' : '') + '"><span>追踪/广告连接</span><b>' + num(pvSum.tracker_sdk_conns, 0) + '</b><small>已知统计与广告域</small></div>' +
-          '<div class="v6-ov-cell"><span>涉及风险应用</span><b>' + num(pvSum.risky_apps_count, 0) + '</b><small>支持一键禁明文</small></div>' +
-        '</div>' +
+        (privacyNote ? '' : '<div class="v6-ov-grid">' +
+          '<div class="v6-ov-cell"><span>80 端口连接</span><b>' + num(pvSum.cleartext_http_conns) + '</b><small>可能使用明文 HTTP</small></div>' +
+          '<div class="v6-ov-cell"><span>53 端口连接</span><b>' + num(pvSum.direct_dns_conns) + '</b><small>可能直连 DNS</small></div>' +
+          '<div class="v6-ov-cell"><span>追踪/广告连接</span><b>' + num(pvSum.tracker_sdk_conns) + '</b><small>已知统计与广告域</small></div>' +
+          '<div class="v6-ov-cell"><span>涉及应用</span><b>' + num(pvSum.risky_apps_count) + '</b><small>仅统计可归属连接</small></div>' +
+        '</div>') +
         '<div class="lgd-sw-row">' +
           '<span>本机采集与明文审计<small>与自训工作台共用采集策略。' +
             (pv.self_capture_mode === 'lease_15m' ? '集中快训期间可关闭采集。' : '亮屏时尝试采集可见的 HTTP 明文，熄屏暂停。') +
@@ -3910,17 +3863,18 @@ function v6RenderHostFirewallModeHtml() {
     '<div class="sgrp scard glass open" id="v6-host-fw-card">' +
       '<div class="sgrp-h scard-h scard-head">' +
         gi('red', 'lock') +
-        '<span class="tx"><b>已生效本机防火墙与域名黑名单</b><small>内核 OUTPUT 链 UID 精确阻断与 DNS 拦截，重启自动恢复</small></span>' +
-        (totRules > 0 ? '<button type="button" class="v6-mini-btn dan press" data-v6-act="host-fw-clear">清空全部</button>' : '') +
+        '<span class="tx"><b>本机防火墙与域名黑名单</b><small>显示已保存的应用与域名规则</small></span>' +
+        (!fwNote && totRules > 0 ? '<button type="button" class="v6-mini-btn dan press" data-v6-act="host-fw-clear">清空全部</button>' : '') +
       '</div>' +
       '<div class="v6-scard-body">' +
+        (fwNote || ((fw.sync_dirty ? '<div class="note">规则已保存，等待防火墙同步</div>' : '') +
         '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
           '<label class="lgd-search-mini" style="max-width:none;flex:1 1 200px">' + ico('globe') + '<input id="v6-host-dom-inp" type="text" placeholder="输入要在本机屏蔽的域名，如 ad.example.com" autocomplete="off"></label>' +
           '<button type="button" class="btn sm pri press" data-v6-act="host-dns-add">添加本机拦截</button>' +
         '</div>' +
         '<div><div class="note" style="margin:0 0 6px;font-weight:700;color:var(--text-2)">应用联网限制（' + fw.uid_rules.length + ' 款）</div>' + uidRulesHtml + '</div>' +
         '<div><div class="note" style="margin:0 0 6px;font-weight:700;color:var(--text-2)">本机已封目标 IP（' + ipTargetEntries.length + ' 个）</div>' + ipRulesHtml + '</div>' +
-        '<div><div class="note" style="margin:0 0 6px;font-weight:700;color:var(--text-2)">本机屏蔽域名（' + fw.blocked_domains.length + ' 个）</div>' + domRulesHtml + '</div>' +
+        '<div><div class="note" style="margin:0 0 6px;font-weight:700;color:var(--text-2)">本机屏蔽域名（' + fw.blocked_domains.length + ' 个）</div>' + domRulesHtml + '</div>')) +
       '</div>' +
     '</div>' +
   '</div>';
@@ -3932,18 +3886,25 @@ function v6RenderHostSubviewHtml() {
   var pw = V6.host.power;
   var ds = pw.device_summary || {};
   var fw = V6.host.firewall;
+  var trafficKnown = V6.host.trafficLoadedAt && !V6.host.trafficErr;
+  var powerKnown = V6.host.powerLoadedAt && !V6.host.powerErr;
+  var fwKnown = V6.host.fwLoadedAt && !V6.host.fwErr;
+  var rateKnown = trafficKnown && !tf.rate_warming_up && Number.isFinite(ts.total_rx_bps) && Number.isFinite(ts.total_tx_bps);
   var rxB = bps(ts.total_rx_bps), txB = bps(ts.total_tx_bps);
   var bgSneakCnt = (tf.apps || []).filter(function (a) {
     return a.current_state !== 'fg' && a.current_state !== 'foreground' && (num(a.total_bps, 0) > 0 || num(a.active_conns, 0) > 0);
   }).length;
   var fwTotal = num(fw.uid_rule_count, 0) + num(fw.blocked_domain_count, 0);
 
-  var drainMain = (pw.screen_off_mah_available && num(ds.screen_off_discharge_mah, 0) > 0)
-    ? (Math.round(num(ds.screen_off_discharge_mah, 0)) + ' mAh')
-    : (num(ds.actual_discharge_mah, 0) > 0 ? ('总放 ' + Math.round(num(ds.actual_discharge_mah, 0)) + ' mAh') : (V6.host.powerLoadedAt ? '0 mAh' : '按需读取'));
-  var drainSub = num(ds.screen_off_on_battery_ms, 0) > 0
-    ? ('息屏时长 ' + v6FmtDurMs(ds.screen_off_on_battery_ms))
-    : '点后台耗电查看归因';
+  var hasOffDrain = powerKnown && num(ds.screen_off_discharge_mah) > 0;
+  var hasTotalDrain = powerKnown && num(ds.actual_discharge_mah) > 0;
+  var drainMain = hasOffDrain ? num(ds.screen_off_discharge_mah).toFixed(1) + ' mAh' :
+    hasTotalDrain ? num(ds.actual_discharge_mah).toFixed(1) + ' mAh' : '—';
+  var drainSub = powerKnown && num(ds.screen_off_on_battery_ms) > 0
+    ? ('息屏时长 ' + v6FmtDurMs(ds.screen_off_on_battery_ms)) : '等待系统统计';
+  var stale = [['traffic', '流量'], ['power', '耗电'], ['fw', '防火墙'], ['privacy', '风险巡检']].filter(function (pair) {
+    return V6.host[pair[0] + 'Err'];
+  }).map(function (pair) { return pair[1]; });
 
   var modeBodyHtml = '';
   if (V6.host.mode === 'firewall') {
@@ -4008,15 +3969,22 @@ function v6RenderHostSubviewHtml() {
     '<div class="sgrp scard glass open" id="v6-host-ov-card">' +
       '<div class="sgrp-h scard-h scard-head">' +
         gi('blue', 'screen') +
-        '<span class="tx"><b>本机守护总览</b><small>仅在停留本页时按需采样，切走或息屏立即零唤醒静默</small></span>' +
+        '<span class="tx"><b>本机守护总览</b><small>停留本页时按需刷新，离开或页面隐藏后暂停前台轮询</small></span>' +
         '<button type="button" class="v6-mini-btn press" data-v6-act="host-refresh-all">刷新</button>' +
       '</div>' +
       '<div class="v6-scard-body">' +
+        (stale.length ? '<div class="note err">' + stale.join('、') + '暂不可用，请刷新重试</div>' : '') +
         '<div class="v6-ov-grid">' +
-          '<div class="v6-ov-cell is-ok"><span>本机实时网速</span><b>↓' + rxB.v + rxB.u + '</b><small>' + (tf.rate_warming_up ? '采样预热中 · ↑' : ('↑' + txB.v + txB.u + ' · 活跃 ' + num(ts.active_conn_apps, 0) + ' 款')) + '</small></div>' +
-          '<div class="v6-ov-cell' + (bgSneakCnt > 0 ? ' is-warn' : '') + '"><span>后台活跃联网</span><b>' + bgSneakCnt + ' 款</b><small>后台流量占比 ' + Math.round(clamp(num(ts.bg_ratio_pct, 0), 0, 100)) + '%</small></div>' +
-          '<div class="v6-ov-cell"><span>息屏待机掉电</span><b>' + escapeHtml(drainMain) + '</b><small>' + escapeHtml(drainSub) + '</small></div>' +
-          '<div class="v6-ov-cell' + (fwTotal > 0 ? ' is-warn' : '') + '"><span>生效管控规则</span><b>' + fwTotal + ' 条</b><small>' + num(fw.uid_rule_count, 0) + ' 款应用 · ' + num(fw.blocked_domain_count, 0) + ' 个域名</small></div>' +
+          '<div class="v6-ov-cell"><span>本机实时网速</span><b>' + (rateKnown ? '↓' + rxB.v + rxB.u : '—') +
+            '</b><small>' + (rateKnown ? '↑' + txB.v + txB.u : '等待速率采样') + '</small></div>' +
+          '<div class="v6-ov-cell"><span>后台活跃联网</span><b>' + (trafficKnown ? bgSneakCnt + ' 款' : '—') +
+            '</b><small>' + (trafficKnown && tf.bg_split_available && num(ts.total_bytes) > 0 && Number.isFinite(ts.bg_ratio_pct)
+              ? '后台流量占比 ' + Math.round(clamp(ts.bg_ratio_pct, 0, 100)) + '%' : '暂无前后台占比') + '</small></div>' +
+          '<div class="v6-ov-cell"><span>' + (!hasOffDrain && hasTotalDrain ? '系统总掉电' : '息屏待机掉电') +
+            '</span><b>' + escapeHtml(drainMain) + '</b><small>' + escapeHtml(drainSub) + '</small></div>' +
+          '<div class="v6-ov-cell"><span>已保存管控规则</span><b>' + (fwKnown ? fwTotal + ' 条' : '—') +
+            '</b><small>' + (!fwKnown ? '等待规则读取' : fw.sync_dirty ? '等待防火墙同步' :
+              num(fw.uid_rule_count) + ' 款应用 · ' + num(fw.blocked_domain_count) + ' 个域名') + '</small></div>' +
         '</div>' +
         '<div class="lgd-sw-row">' +
           '<span>包含系统底层组件<small>默认仅展示日常安装应用，开启后包含 Android 核心系统服务</small></span>' +
@@ -4099,12 +4067,14 @@ function v6InfraGuardBadgeHtml(ig) {
 }
 
 function v6LeakStreamHtml() {
+  if (V6.lg.readErr) return '<div class="note err">' + escapeHtml(V6.lg.readErr) + ' · 请刷新后查看</div>';
+  if (!V6.lg.loadedAt && !V6.lg.events.length) return '<div class="note">等待安检记录…</div>';
   var list = v6FilteredLeakEvents();
   if (!list.length) {
     if (V6.lg.events.length > 0) {
       return '<div class="lgd-summary-line"><span>没有匹配当前筛选条件的记录，可切回「全部」查看</span></div>';
     }
-    return '<div class="lgd-summary-line"><span style="display:inline-flex;align-items:center;gap:7px"><span class="v6-dot ok"></span><span>暂未发现未加密的 HTTP 隐私明文外发，网络隐私安全</span></span></div>';
+    return '<div class="lgd-summary-line"><span>当前可见记录中暂无明文外发事件，采集范围取决于系统和网络环境</span></div>';
   }
   var capLim = Math.max(20, num(V6.lg.visibleLimit, 30));
   var shown = list.slice(0, capLim);
@@ -4268,6 +4238,8 @@ function v6RenderLeakGuardManagerBodyHtml() {
 
 function v6LeakSummaryInnerHtml() {
   var lg = V6.lg;
+  if (lg.readErr) return '<span>安检读取失败' + (lg.loadedAt ? ' · 已保留上次记录' : '') + '</span>';
+  if (!lg.loadedAt && !lg.events.length) return '<span>等待安检记录…</span>';
   var curCnt = Array.isArray(lg.events) ? lg.events.length : 0;
   var wlCnt = Math.max(lg.whitelist ? lg.whitelist.length : 0, Math.round(num(lg.whitelist_count, 0)));
   var blkCnt = Math.max(0, Math.round(num(lg.blocked_domains, 0)));
@@ -6316,11 +6288,15 @@ function v6BindEvents() {
           v6LoadHostFirewall(true),
           v6LoadHostPower(true),
           v6LoadHostPrivacy(true)
-        ])).then(function () { toast('本机守护数据已刷新'); });
+        ])).then(function (results) {
+          var feedback = v6HostRefreshFeedback(results, ['流量', '防火墙', '耗电', '风险巡检']);
+          toast(feedback.text, feedback.tone);
+        });
         break;
       case 'host-power-refresh':
-        busyWhile(actEl, v6LoadHostPower(true)).then(function () {
-          toast(V6.host.power.refresh_throttled ? '距上次刷新不足15秒，已展示最新缓存' : '后台耗电统计已刷新');
+        busyWhile(actEl, v6LoadHostPower(true)).then(function (r) {
+          var feedback = v6HostRefreshFeedback([r], ['耗电统计']);
+          toast(feedback.text, feedback.tone);
         });
         break;
       case 'host-psort':
@@ -6330,7 +6306,10 @@ function v6BindEvents() {
         v6LoadHostPower(false);
         break;
       case 'host-privacy-refresh':
-        busyWhile(actEl, v6LoadHostPrivacy(true)).then(function () { toast('本机明文与追踪风险已重新扫描'); });
+        busyWhile(actEl, v6LoadHostPrivacy(true)).then(function (r) {
+          var feedback = v6HostRefreshFeedback([r], ['风险巡检']);
+          toast(feedback.text, feedback.tone);
+        });
         break;
       case 'host-app-open':
         v6OpenHostAppSheet(
@@ -6390,7 +6369,10 @@ function v6BindEvents() {
         if (hfl) v6CutFlow(hfl, actEl.getAttribute('data-freeze') === '1', actEl);
         break;
       case 'lgd-refresh':
-        busyWhile(actEl, v6LoadLeakGuard(true)).then(function () { toast('隐私安检列表已刷新'); });
+        busyWhile(actEl, v6LoadLeakGuard(true)).then(function (r) {
+          if (r) toast('隐私安检列表已刷新');
+          else toast(V6.lg.readErr || '安检列表尚未刷新，请稍后重试', 'warn');
+        });
         break;
       case 'lgd-clear':
         v6ClearLeakGuard(actEl);

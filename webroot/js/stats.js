@@ -576,10 +576,10 @@ function paintDpi() {
       var sampled = obs.hasStats && Number.isFinite(s[x[0]]) && s[x[0]] >= 0;
       return '<div data-mkey="dpim:' + x[0] + '"><div class="n num">' + (sampled ? fmtN(s[x[0]]) : '—') + '</div><div class="l">' + x[1] + '</div>' + (sampled ? sparkSvg(S.dpiSpark[x[0]], x[2]) : '<svg class="spark-mini" width="100" height="26"></svg>') + '</div>'; }).join('') + '</div>' +
     '<div class="dpi-algo-bar">' +
-      '<span class="dpi-algo-pill"><b>零样本</b> 8跳 CNAME 穿透</span>' +
-      '<span class="dpi-algo-pill"><b>零样本</b> 120ms 时间因果突发传播</span>' +
-      '<span class="dpi-algo-pill"><b>抗会话裂变</b> TLSFP + QUIC 几何特征</span>' +
-      '<span class="dpi-algo-pill"><b>K≥1 少样本</b> IDF-Jaccard + SPLT 原型</span>' +
+      '<span class="dpi-algo-pill"><b>域名线索</b> CNAME 回溯</span>' +
+      '<span class="dpi-algo-pill"><b>时间线索</b> 突发关联</span>' +
+      '<span class="dpi-algo-pill"><b>握手线索</b> TLSFP + QUIC 几何特征</span>' +
+      '<span class="dpi-algo-pill"><b>实验训练</b> 原型未用于在线识别</span>' +
     '</div></div>');
   var curHeroCard = $('#dpihero-card', hero);
   if (curHeroCard && curHeroCard.style) {
