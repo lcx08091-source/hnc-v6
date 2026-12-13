@@ -1472,11 +1472,129 @@ cases['billing-save-precision'] = function () {
   assert(rejects(1) && !h.puSetHtml().includes('pu-save'), '读不到配置时不展示伪默认值和写入口');
 };
 
+cases['online-hours-recovery'] = async function () {
+  const mac = 'aa:bb:cc:dd:ee:ff', label = {}, S = { onlineMin: {}, devices: [{ mac }] }, pending = [];
+  let day = '2026-10-07';
+  const api = {
+    writeGen: 0,
+    get: (path, params) => new Promise((resolve, reject) => {
+      assert(path === '/api/online_hours' && params.days === 7, '复用在线记录读取入口');
+      pending.push({ resolve, reject });
+    }),
+    getSafe: (path, params, fallback) => api.get(path, params).catch(() => fallback)
+  };
+  const h = loadSafe(js('core'), ['num', 'trim0', 'onlineMinMap', 'onlineMinOf', 'onlineText', 'paintOnlineHours', 'loadOnlineHours'], {
+    S, api, today: () => day, paintUsage() {}, document: { getElementById: k => k === 'oh-aabbccddeeff' && label }
+  });
+  const text = () => label.textContent || '';
+  const good = { online_min: { [mac]: { '20261007': 37 } }, hours: { [mac]: { '20261007': 1 } } };
+  let p = h.loadOnlineHours(); pending.shift().resolve(good); await p;
+  assert(text().includes('37 分钟'), '首次成功显示当前分钟');
+  p = h.loadOnlineHours(); pending.shift().reject(Object.assign(new Error('不可读'), { status: 503 })); await p;
+  h.paintOnlineHours();
+  assert(/不可用/.test(text()) && !/\d/.test(text()) && !S.onlineMin[mac], '503 后重绘不能沿用上次分钟或显示零');
+  for (const bad of [{ ...good, ok: false }, { ...good, available: false }, { ...good, data_status: 'unavailable' },
+    { online_min: [] }, { online_min: { [mac]: { '20261007': null } } }, {}]) {
+    p = h.loadOnlineHours(); pending.shift().resolve(bad); await p;
+    assert(/不可用/.test(text()) && !S.onlineMin[mac], '不可用和损坏响应应清空当前时长');
+  }
+  p = h.loadOnlineHours(); pending.shift().resolve({ ...good, available: true, data_status: 'empty' }); await p;
+  assert(text().includes('暂无') && !/\d/.test(text()), '明确无记录不复用数值');
+  p = h.loadOnlineHours(); pending.shift().resolve({ ...good, available: true, data_status: 'partial' }); await p;
+  assert(/部分.*37 分钟/.test(text()), '收起卡片可能截断尾部，部分记录提示需先于数值');
+  p = h.loadOnlineHours(); pending.shift().resolve({ online_min: {}, data_status: 'partial' }); await p;
+  assert(/部分|不完整/.test(text()) && !/\d/.test(text()), '缺少当日设备对应部分记录不得推断零');
+  p = h.loadOnlineHours();
+  const duplicate = h.loadOnlineHours();
+  assert(pending.length === 1 && /读取中|加载中/.test(text()), '并发刷新合并，等待时明确状态');
+  const old = pending.shift();
+  api.writeGen++;
+  const fresh = h.loadOnlineHours();
+  pending.shift().resolve({ hours: { [mac.toUpperCase()]: { '2026-10-07': 2 } } }); await fresh;
+  old.reject(new Error('迟到的断连')); await Promise.all([p, duplicate]);
+  assert(text() === ' · 今日在线 2 小时', '旧失败不得覆盖恢复后旧版小时响应');
+  p = h.loadOnlineHours();
+  assert(!text().includes('2 小时'), '刷新中不可沿用旧数值');
+  day = '2026-10-08';
+  const tomorrow = h.loadOnlineHours();
+  pending.pop().resolve({ ok: false, available: false }); await tomorrow;
+  pending.shift().resolve(good); await p;
+  assert(/不可用/.test(text()) && !S.onlineMin[mac], '跨日迟到的旧成功不能覆盖当前失败');
+  p = h.loadOnlineHours(); pending.shift().resolve({ data_status: 'ok', online_min: { [mac]: { '20261008': 5 } } }); await p;
+  assert(text() === ' · 今日在线 5 分钟', '恢复时重新显示新记录');
+};
+
+cases['stats-availability'] = async function () {
+  const S = { stats: {}, statsRange: 'today' }, elements = {}, req = [];
+  const api = { writeGen: 0, get: (path, q) => new Promise((resolve, reject) => req.push({ resolve, reject, range: q.range })) };
+  const rect = () => ({ left: 0, width: 250 }), col = { getAttribute: () => '0', getBoundingClientRect: rect, classList: { add() {} } };
+  const h = loadSafe(js('stats'), ['loadStats', 'paintDay', 'renderBars', 'niceTop', 'refreshStats', 'barTip'], {
+    document: { createElement: () => ({ style: {} }) },
+    S, statsReads: {}, statsErrors: {}, statsRefreshSeq: 0, api, today: () => '2026-10-07', errText: e => e.message,
+    $: k => elements[k] || (elements[k] = { style: {} }), tween: (el, v) => { el.textContent = String(v); },
+    sum: (a, f) => a.reduce((v, x) => v + (f ? f(x) : x), 0), gb: n => n, num: Number, trim0: String, parseYMD: () => null,
+    bytes: String, esc: String, morph: (el, html) => { el.textContent = plain(html); }, RANGE_T: { today: '今日', week: '近 7 天' },
+    RANGE_DAYS: { today: 1, week: 7 }, loadAppUsage: async () => {}, paintStatsApps() {}
+  });
+  const text = name => elements['#' + name].textContent || '';
+  const good = { available: true, data_status: 'ok', buckets: [{ label: '08', rx: 5, tx: 2 }] };
+  const zero = { ...good, buckets: [{ label: '09', sampled: true, rx: 0, tx: 0 }] };
+  const missing = { label: '07', sampled: false, rx: 300, tx: 120 };
+  const read = async r => {
+    const p = h.loadStats('today');
+    const q = req.shift(); if (r instanceof Error) q.reject(r); else q.resolve(r);
+    await p; h.paintDay(); h.renderBars();
+  };
+  await read(good);
+  assert(text('day-rx') === '5' && text('tbl').includes('08'), '当前采样可见');
+  for (const invalid of [{ ...zero, available: false }, { ...zero, data_status: 'unavailable' }, new Error('断线')]) {
+    await read(invalid);
+    assert(text('day-rx') === '—' && text('day-rx-tr').includes('不可用') && !text('tbl').includes('08') &&
+      !text('bars').includes('未记录到流量增量'), '不可用或断连时隐藏旧读数，不能把占位桶显示为零');
+  }
+  await read({ ...zero, data_status: 'empty' });
+  assert(text('day-tx') === '—' && text('day-tx-tr').includes('暂无') && text('bars').includes('暂无'), '明确无样本不能显示为可观测零流量');
+  await read(zero);
+  assert(text('day-tx') === '0' && text('bars').includes('未记录到流量增量'), '真实可读零流量仍可显示');
+  await read({ ...good, buckets: [missing] });
+  assert(text('day-rx') === '—' && text('bars').includes('暂无采样'), '所有桶均未采样时不能显示数值');
+  const week = h.loadStats('week'); req.shift().resolve({ ...good, buckets: [missing, ...good.buckets] }); await week;
+  await read({ ...good, buckets: [missing, ...good.buckets] });
+  assert(text('day-rx') === '5' && text('day-rx-tr').includes('昨日无数据') && !text('tbl').includes('300'), '未采样的占位桶不能参与汇总与对比');
+  const zeroWeek = h.loadStats('week'); req.shift().resolve({ ...good, buckets: [zero.buckets[0], ...good.buckets] }); await zeroWeek;
+  h.paintDay();
+  assert(text('day-rx-tr').includes('昨日未记录增量'), '昨日可见零与缺失记录必须区分');
+  let tip;
+  Object.assign(elements['#bars'], { classList: col.classList, getBoundingClientRect: rect, appendChild: el => { tip = plain(el.innerHTML); } });
+  h.barTip(col);
+  assert(tip.includes('07') && tip.includes('暂无采样') && !tip.includes('下行'), '未采样时段保留横轴和提示，不显示流量');
+  S.stats.week = [{ rx: 2, tx: 1 }, { rx: 5, tx: 2 }];
+  await read({ ...good, data_status: 'partial' });
+  assert(text('day-rx') === '5' && text('day-rx-tr').includes('部分') && text('chart-title').includes('部分') &&
+    !text('day-rx-tr').includes('%'), '当日记录有缺失只展示已知部分且暂停昨日对比');
+  const first = h.refreshStats(), again = h.refreshStats();
+  assert(req.length === 2 && text('day-rx') === '—' && /读取中|加载中/.test(text('bars')), '刷新中隐藏上次数据，重复请求共用');
+  const old = req.splice(0);
+  api.writeGen++; S.statsRange = 'week';
+  const second = h.refreshStats();
+  assert(req.length === 2, '写入后的读取须使用新请求');
+  req.shift().resolve(good); req.shift().resolve({ ...good, data_status: 'partial', buckets: [{ rx: 2, tx: 1 }, ...good.buckets] });
+  await second;
+  old[1].resolve(zero); old[0].reject(new Error('过期')); await Promise.all([first, again]);
+  h.paintDay(); h.renderBars();
+  assert(text('day-rx') === '5' && text('day-rx-tr').includes('部分') && !text('day-rx-tr').includes('%') &&
+    text('chart-title').includes('近 7 天') && text('chart-title').includes('部分'), '旧接口乱序不能污染新结果，昨日不完整也不比较');
+  const final = h.refreshStats();
+  req.shift().resolve(good); req.shift().resolve({ ...good, buckets: [{ rx: 2, tx: 1 }, ...good.buckets] });
+  await final;
+  assert(text('day-rx-tr').includes('150%') && !text('chart-title').includes('部分'), '完整样本恢复后正常比较');
+};
+
 cases['day-stats-no-sample'] = async function () {
   const S = { stats: {} }, statsErrors = {}, elements = {};
   let reply = { range: 'today', buckets: [] }, reads = 0, writes = 0;
   const h = loadSafe(js('stats'), ['loadStats', 'paintDay'], {
-    S, statsReads: {}, statsErrors, api: { get: async () => { reads++; return reply; } },
+    S, statsReads: {}, statsErrors, today: () => '2026-10-07', api: { get: async () => { reads++; return reply; } },
     $: k => elements[k] || (elements[k] = { style: {} }), errText: e => e.message,
     tween: (el, v) => { writes++; el.textContent = String(v); }, sum: (a, f) => a.reduce((v, x) => v + f(x), 0), gb: n => n, num: Number
   });

@@ -1614,14 +1614,44 @@ function loadAppLimits(guardGen) {
 }
 /* v5.30 T1a: 在线时长按分钟(online_min); 旧后端只有 hours(一行算 1 小时)→ 换算成分钟兜底 */
 function onlineMinMap(r) {
-  if (!r) return null;
-  if (r.online_min && typeof r.online_min === 'object') return r.online_min;
-  if (!r.hours || typeof r.hours !== 'object') return null;
-  var out = {};
-  Object.keys(r.hours).forEach(function (mac) { var d = r.hours[mac] || {}; out[mac] = {}; Object.keys(d).forEach(function (k) { out[mac][k] = num(d[k]) * 60; }); });
-  return out;
+  if (!r || r.ok === false || r.available === false ||
+      (r.data_status != null && ['ok', 'empty', 'partial'].indexOf(r.data_status) < 0)) return null;
+  if (r.data_status === 'empty') return {};
+  var legacy = r.online_min == null, src = legacy ? r.hours : r.online_min;
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return null;
+  var out = Object.create(null);
+  var valid = Object.keys(src).every(function (mac) {
+    var days = src[mac];
+    if (!days || typeof days !== 'object' || Array.isArray(days)) return false;
+    out[mac] = Object.create(null);
+    return Object.keys(days).every(function (k) {
+      var v = days[k];
+      if (typeof v === 'string' && /^\d+(\.\d+)?$/.test(v)) v = Number(v);
+      if (!Number.isFinite(v) || v < 0 || v > (legacy ? 24 : 1440)) return false;
+      out[mac][k] = legacy ? v * 60 : v;
+      return true;
+    });
+  });
+  return valid ? out : null;
 }
-function loadOnlineHours() { return api.getSafe('/api/online_hours', { days: 7 }, null).then(function (r) { var m = onlineMinMap(r); if (m) S.onlineMin = m; paintOnlineHours(); }); }
+function loadOnlineHours() {
+  // 同日、同一写入代次共享读取；较早的成功或失败都不能覆盖后一次结果。
+  var current = S.onlineRead, day = today();
+  if (current && current.day === day && current.gen === api.writeGen) return current.promise;
+  current = S.onlineRead = { day: day, gen: api.writeGen };
+  S.onlineMin = {};
+  S.onlineStatus = 'loading';
+  paintOnlineHours();
+  current.promise = api.getSafe('/api/online_hours', { days: 7 }, null).then(function (r) {
+    if (S.onlineRead !== current) return;
+    S.onlineRead = null;
+    var m = onlineMinMap(r);
+    S.onlineMin = m || {};
+    S.onlineStatus = m ? r.data_status || 'ok' : 'unavailable';
+    paintOnlineHours();
+  });
+  return current.promise;
+}
 // 统一处理启动聚合与独立读取。旧模板允许省略某个方向，损坏值不能被解释成解除限制。
 function parseTemplates(remote, local) {
   var list = [], seen = Object.create(null);
@@ -1675,15 +1705,21 @@ function paintUsage() {
 }
 function onlineMinOf(mac) { var h = S.onlineMin[mac] || S.onlineMin[mac.toUpperCase()]; if (!h) return 0; var t = today(); return num(h[t.replace(/-/g, '')] != null ? h[t.replace(/-/g, '')] : h[t]); }
 /* < 60 分钟显示「N 分钟」, ≥ 60 显示「N.N 小时」, 0 不显示 */
-function onlineText(min) {
+function onlineText(min, partial) {
   min = Math.round(num(min)); if (min <= 0) return '';
-  return ' · 今日在线 ' + (min < 60 ? min + ' 分钟' : trim0((min / 60).toFixed(1)) + ' 小时');
+  return (partial ? ' · 今日在线（部分） ' : ' · 今日在线 ') + (min < 60 ? min + ' 分钟' : trim0((min / 60).toFixed(1)) + ' 小时');
 }
 function paintOnlineHours() {
   paintUsage();
   S.devices.forEach(function (d) {
     var el = document.getElementById('oh-' + d.mac.replace(/:/g, '')); if (!el) return;
-    el.textContent = onlineText(onlineMinOf(d.mac));
+    // 小屏收起卡片限制两行，部分采样提示须置于数值前以免被截掉。
+    var text = onlineText(onlineMinOf(d.mac), S.onlineStatus === 'partial');
+    if (S.onlineStatus === 'loading') text = ' · 在线时长读取中';
+    else if (S.onlineStatus === 'unavailable') text = ' · 在线时长不可用';
+    else if (S.onlineStatus === 'empty') text = ' · 暂无在线记录';
+    else if (S.onlineStatus === 'partial' && !text) text = ' · 在线记录不完整';
+    el.textContent = text;
   });
 }
 
