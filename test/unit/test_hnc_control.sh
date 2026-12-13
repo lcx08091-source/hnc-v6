@@ -266,7 +266,8 @@ test_start "免重启控制：共享 HTB 保留 OEM 根、同优先级外部规�
 control_env
 echo 43 > "$HNC_DIR/run/tc_ifindex_wlan2"
 echo 1:7 > "$HNC_DIR/run/tc_class_before_wlan2.43"
-touch "$HNC_DIR/run/tc_class_owned_wlan2.43.5" "$HNC_DIR/run/tc_class_owned_wlan2.41.7"
+echo 5 > "$HNC_DIR/run/tc_class_owned_wlan2.43.5"
+echo 7 > "$HNC_DIR/run/tc_class_owned_wlan2.41.7"
 cat > "$HNC_DIR/classes" <<'EOF'
 class htb 1:1 root
 class htb 1:5 parent 1:1
@@ -282,6 +283,7 @@ filter parent 1: protocol all pref 1 fw handle 0x860000/0xff0000 classid 1:6
 filter parent 1: protocol all pref 1 fw handle 0x870000/0xff0000 classid 1:7
 filter parent 1: protocol all pref 1 fw handle 0x890000/0x0f0000 classid 1:9
 filter parent 1: protocol ip pref 105 u32 fh 800::800 order 2048 key ht 800 bkt 0 flowid 1:5 not_in_hw
+  match c0a82b05/ffffffff at 16
 EOF
 { echo "#!$HNC_TEST_SH"; cat <<'EOF'
 echo "tc|$*" >> "$MOCK_LOG"
@@ -292,7 +294,7 @@ case "$*" in
     'class del dev wlan2 classid '*)
         awk -v id="$6" '$3!=id' "$HNC_DIR/classes" > "$HNC_DIR/classes.next" && mv "$HNC_DIR/classes.next" "$HNC_DIR/classes" ;;
     'filter del dev wlan2 parent 1: protocol '*)
-        awk -v key="${12}" 'index($0,key)==0' "$HNC_DIR/filters" > "$HNC_DIR/filters.next" && mv "$HNC_DIR/filters.next" "$HNC_DIR/filters" ;;
+        awk -v key="${12}" '/^filter /{drop=index($0,key)>0} !drop' "$HNC_DIR/filters" > "$HNC_DIR/filters.next" && mv "$HNC_DIR/filters.next" "$HNC_DIR/filters" ;;
 esac
 EOF
 } > "$MOCK_BIN_DIR/tc"

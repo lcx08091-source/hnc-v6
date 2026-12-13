@@ -52,14 +52,13 @@ test_start "清除规则不删除存活写者锁，不跟随抑制标记的旧�
 clean_fixture
 echo persistent > "$HNC_DIR/data/unchanged"
 ln -s "$HNC_DIR/data/unchanged" "$HNC_DIR/run/cleanup_rules.marker"
-for nm in tc_action app_limits app_qos v6_sync stats_v6 connblock self_firewall; do
+for nm in app_limits app_qos v6_sync stats_v6 connblock self_firewall; do
     mkdir "$HNC_DIR/run/$nm.lock"
     echo "$$ 100" > "$HNC_DIR/run/$nm.lock/owner"
 done
-run_cleanup
-if [ "$(cat "$HNC_DIR/data/unchanged")" = persistent ] &&
+if run_cleanup && [ "$(cat "$HNC_DIR/data/unchanged")" = persistent ] &&
     [ ! -L "$HNC_DIR/run/cleanup_rules.marker" ] && grep -Eq '^[0-9]+$' "$HNC_DIR/run/cleanup_rules.marker" &&
-    [ "$(find "$HNC_DIR/run" -name owner | wc -l)" -eq 7 ]; then
+    [ "$(find "$HNC_DIR/run" -name owner | wc -l)" -eq 6 ]; then
     test_pass
 else
     test_fail "误删锁或覆盖非预期目标"
@@ -86,4 +85,44 @@ if ! run_cleanup && [ -e "$HNC_DIR/run/tc_ifindex_wlan2" ] &&
 else
     test_fail "未保留重试凭据或误删旧规则"
 fi
+mock_teardown
+
+test_start "清理等待在途同步完成后再统一清除并恢复锁，不能提前拆防火墙"
+clean_fixture
+mkdir "$HNC_DIR/run/tc_action.lock"
+echo "$$ v6_sync 100" > "$HNC_DIR/run/tc_action.lock/owner"
+echo 41 > "$HNC_DIR/run/tc_ifindex_wlan2"
+cat > "$HNC_DIR/bin/tc_manager.sh" <<'EOF'
+[ "$1" = cleanup ] && [ "$2" = wlan2 ] && [ "$3" = keep_ifb ] || exit 1
+[ -f "$HNC_DIR/unlocked" ] && [ -n "$HNC_TC_LOCK_HELD" ] || exit 12
+grep -q "^$HNC_TC_LOCK_HELD cleanup_all " "$HNC_DIR/run/tc_action.lock/owner" || exit 12
+rm "$HNC_DIR/run/tc_ifindex_wlan2"
+EOF
+(
+    sleep 0.5
+    [ ! -s "$MOCK_LOG" ] && [ ! -e "$HNC_DIR/run/cleanup_rules.marker" ] &&
+      grep -q "^$$ v6_sync 100" "$HNC_DIR/run/tc_action.lock/owner" && touch "$HNC_DIR/unlocked"
+    rm "$HNC_DIR/run/tc_action.lock/owner"
+    rmdir "$HNC_DIR/run/tc_action.lock"
+) &
+holder=$!
+rc=0
+run_cleanup || rc=$?
+wait "$holder"
+if [ "$rc" = 0 ] && [ -f "$HNC_DIR/unlocked" ] && [ ! -d "$HNC_DIR/run/tc_action.lock" ] &&
+   [ ! -e "$HNC_DIR/run/tc_ifindex_wlan2" ] && grep -Fxq HNC_CLEANUP=verified "$HNC_DIR/answer"; then test_pass
+else test_fail "未等到写者完成，发生交错清除"; fi
+mock_teardown
+
+test_start "清理等待超过上限后保留原锁和恢复状态，不先拆另一半"
+clean_fixture
+mkdir "$HNC_DIR/run/tc_action.lock"
+echo "$$ v6_sync 100" > "$HNC_DIR/run/tc_action.lock/owner"
+printf '#!%s\nexit 0\n' "$HNC_TEST_SH" > "$MOCK_BIN_DIR/sleep"
+chmod +x "$MOCK_BIN_DIR/sleep"
+rc=0
+run_cleanup || rc=$?
+if [ "$rc" = 12 ] && [ "$(cat "$HNC_DIR/run/tc_action.lock/owner")" = "$$ v6_sync 100" ] &&
+   [ ! -e "$HNC_DIR/run/cleanup_rules.marker" ] && [ ! -s "$MOCK_LOG" ]; then test_pass
+else test_fail "清理破坏活跃写者状态"; fi
 mock_teardown

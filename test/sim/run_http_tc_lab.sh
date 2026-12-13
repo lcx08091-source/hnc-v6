@@ -35,6 +35,24 @@ ip netns exec peer ip link set eth0 up
 ip addr add 192.168.43.1/24 dev wlan2
 ip link set wlan2 up
 ping -q -c 1 192.168.43.5
+# 第二个网络空间代替上游。由测试拓扑开启路由，允许检查 init/cleanup 不越权改全局开关。
+ip netns add upstream
+ip link add cell0 type veth peer name remote0 netns upstream
+ip addr add 198.51.100.1/24 dev cell0
+ip link set cell0 up
+ip netns exec upstream ip link set lo up
+ip netns exec upstream ip link set remote0 up
+ip netns exec upstream ip addr add 198.51.100.2/24 dev remote0
+ip netns exec upstream ip route add 192.168.43.0/24 via 198.51.100.1
+ip netns exec peer ip route add 198.51.100.0/24 via 192.168.43.1
+ip -6 addr add 2001:db8:1::1/64 dev wlan2 nodad
+ip -6 addr add 2001:db8:2::1/64 dev cell0 nodad
+ip netns exec peer ip -6 addr add 2001:db8:1::5/64 dev eth0 nodad
+ip netns exec upstream ip -6 addr add 2001:db8:2::2/64 dev remote0 nodad
+ip netns exec upstream ip -6 route add 2001:db8:1::/64 via 2001:db8:2::1
+ip netns exec peer ip -6 route add 2001:db8:2::/64 via 2001:db8:1::1
+echo 1 > /proc/sys/net/ipv4/ip_forward
+echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
 dump_on_exit() {
     rc=$?
     set +e
@@ -45,20 +63,38 @@ dump_on_exit() {
             tc -s qdisc show dev "$dev"
         done
         tc filter show dev wlan2 ingress
+        ip -6 neigh
+        for cmd in iptables ip6tables; do "$cmd" -t mangle -S; "$cmd" -S; done
         ls -l "$HNC_DIR/run"
         cat "$HNC_DIR/data/rules.json"
         for log in "$HNC_DIR"/logs/*.log; do echo "$log"; tail -18 "$log"; done
     fi
     ip netns del peer
+    ip netns del upstream
     exit "$rc"
 }
 trap dump_on_exit EXIT
 sh "$HNC_DIR/bin/tc_manager.sh" init wlan2
-sh "$HNC_DIR/bin/iptables_manager.sh" init wlan2
+for _ in 1 2; do
+    sh "$HNC_DIR/bin/iptables_manager.sh" init wlan2
+done
+# 重复初始化不会产生重复入口，外部同前缀链绝不能被一起清掉。
+for cmd in iptables ip6tables; do
+    [[ $("$cmd" -t mangle -S | grep -Fxc -- '-A FORWARD -j HNC_MARK') == 1 ]]
+    [[ $("$cmd" -S | grep -Fxc -- '-A FORWARD -j HNC_CTRL') == 1 ]]
+    "$cmd" -N HNC_CTRL_FOREIGN
+    "$cmd" -A FORWARD -j HNC_CTRL_FOREIGN
+done
 export HNC_HTTP_LAB=1
 /lab.test -test.v -test.run '^TestHTTPTCKernel$' -test.timeout 5m
 sh "$HNC_DIR/bin/tc_manager.sh" cleanup wlan2
 sh "$HNC_DIR/bin/tc_manager.sh" cleanup wlan2
 if tc qdisc show dev wlan2 | grep -q 'htb 1:'; then echo 'HTB root survived cleanup'; exit 1; fi
 if ip link show dev ifb0 >/dev/null 2>&1; then echo 'owned IFB survived cleanup'; exit 1; fi
+for cmd in iptables ip6tables; do
+    "$cmd" -S | grep -Fx -- '-A FORWARD -j HNC_CTRL_FOREIGN'
+    if "$cmd" -S | grep -Fx -- '-A FORWARD -j HNC_CTRL'; then exit 1; fi
+    if "$cmd" -t mangle -S | grep -Fx -- '-A FORWARD -j HNC_MARK'; then exit 1; fi
+done
+[[ $(cat /proc/sys/net/ipv4/ip_forward) == 1 && $(cat /proc/sys/net/ipv6/conf/all/forwarding) == 1 ]]
 echo 'HTTP_TC_LAB_OK=1'

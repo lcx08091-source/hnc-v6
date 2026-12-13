@@ -47,22 +47,6 @@ if [ "$MODE" = "all" ] && [ "${HNC_ALLOW_FULL_STOP:-0}" != "1" ] && [ "${HNC_UNI
     log "all mode without HNC_ALLOW_FULL_STOP/HNC_UNINSTALL: using safe restart"
 fi
 
-# rc3.1.13.2 修 P1 (review §2): rules mode 下不杀 watchdog,
-# 60s 后 watchdog full_restore 把规则全恢复 = 用户清规则白清.
-# 设 marker 让 watchdog skip restore 一段时间, marker 过期后恢复.
-# 由于 mode=rules 的语义本来就是 "保留进程 + 清规则给用户重配", marker 600s
-# 给用户充裕时间重新设. 用户重启 service 或再次 cleanup all 时 marker 自动清.
-if [ "$MODE" = "rules" ]; then
-    mkdir -p "$RUN" 2>/dev/null
-    _tmp="$RUN/.cleanup_rules.$$"
-    if [ -d "$RUN/cleanup_rules.marker" ] || ! (set -C; date +%s > "$_tmp") 2>/dev/null ||
-       ! mv -f "$_tmp" "$RUN/cleanup_rules.marker"; then
-        log "ERROR: cannot set restore-suppress marker"
-        exit 1
-    fi
-    log "rules mode: set restore-suppress marker (600s)"
-fi
-
 if [ "$MODE" = "safe_release" ]; then
     MODE=restart
     log "safe_release alias: cleanup resources then respawn service.sh"
@@ -206,20 +190,41 @@ if [ "$_proot" != "/proc" ] || { [ "${HNC_DIR:-/data/local/hnc}" = "/data/local/
 fi
 fi  # end MODE=all|restart 的进程清理分支
 
-# 阻止与仍在执行的 TC 任务交错恢复。暂停标记已阻止新任务进入。
-if [ "$MODE" = all ] && [ -f "$HNC_DIR/data/hnc.paused" ]; then
-    _n=0
-    while [ -d "$RUN/tc_action.lock" ]; do
-        _owner=$(awk '{print $1}' "$RUN/tc_action.lock/owner" 2>/dev/null)
-        case "$_owner" in ''|*[!0-9]*|0|1) ;; *) kill -0 "$_owner" 2>/dev/null || break ;; esac
-        if [ "$_n" -ge 5 ]; then
-            cleanup_error "TC operation still running, retry pause"
-            exit 1
-        fi
-        sleep 1
-        _n=$((_n+1))
-    done
+# 刚提交的限速可能仍有 IPv6 同步在途。进入整个清理事务前等待同一把锁，
+# 未取得锁时不能仅清防火墙或压制恢复。子脚本校验父 PID 后复用它。
+if [ ! -f "$HNC_DIR/bin/tc_ownership.sh" ]; then
+    cleanup_error "missing TC ownership helper"
+    exit 1
 fi
+. "$HNC_DIR/bin/tc_ownership.sh"
+_n=0
+while ! tc_lock_enter cleanup_all; do
+    if [ "$_n" -ge 24 ]; then
+        cleanup_error "TC operation still running, retry cleanup"
+        exit 12
+    fi
+    sleep 0.25 2>/dev/null || usleep 250000 2>/dev/null || sleep 1
+    _n=$((_n+1))
+done
+trap 'tc_lock_release || log "ERROR: cleanup lock release failed"' EXIT
+trap 'exit 130' INT TERM HUP
+
+# rc3.1.13.2 修 P1 (review §2): rules mode 下不杀 watchdog,
+# 60s 后 watchdog full_restore 把规则全恢复 = 用户清规则白清.
+# 设 marker 让 watchdog skip restore 一段时间, marker 过期后恢复.
+# 由于 mode=rules 的语义本来就是 "保留进程 + 清规则给用户重配", marker 600s
+# 给用户充裕时间重新设. 用户重启 service 或再次 cleanup all 时 marker 自动清.
+if [ "$MODE" = "rules" ]; then
+    mkdir -p "$RUN" 2>/dev/null
+    _tmp="$RUN/.cleanup_rules.$$"
+    if [ -d "$RUN/cleanup_rules.marker" ] || ! (set -C; date +%s > "$_tmp") 2>/dev/null ||
+       ! mv -f "$_tmp" "$RUN/cleanup_rules.marker"; then
+        log "ERROR: cannot set restore-suppress marker"
+        exit 1
+    fi
+    log "rules mode: set restore-suppress marker (600s)"
+fi
+
 if [ "$MODE" != rules ] && [ -d "$RUN/tc_tuning" ]; then
     HNC_DIR="$HNC_DIR" sh "${0%/*}/hnc_tc_tuning.sh" restore || cleanup_error "cannot restore TC tuning"
 fi
@@ -375,6 +380,9 @@ fi
 if [ "$MODE" = "all" ]; then
     rm -f "$RUN"/conn_blocks.* "$RUN/connblock_caps.json" "$RUN/encdns_caps.json" 2>/dev/null
 fi
+
+tc_lock_release || cleanup_error "cannot release cleanup lock"
+trap - EXIT INT TERM HUP
 
 # rc3.1 修 N-15R: 原 rc3 留 service.wanted marker 依赖 watchdog poll,
 # 但 watchdog 在上面 kill 循环里已经死了, 没人读 marker.

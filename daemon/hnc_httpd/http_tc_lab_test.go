@@ -255,6 +255,36 @@ func TestHTTPTCKernel(t *testing.T) {
 		t.Logf("REPORT %s/%s d=%d u=%d kernel=%d/%d", d.Verdict, d.ReasonCode, d.DownDeltaBytes, d.UpDeltaBytes, d.DownKernelCeilKbps, d.UpKernelCeilKbps)
 		return d
 	}
+	forward := func(blocked bool) {
+		t.Helper()
+		for _, tc := range [][3]string{{"ping", "198.51.100.2", "iptables"}, {"ping6", "2001:db8:2::2", "ip6tables"}} {
+			cmd := exec.CommandContext(ctx, "ip", "netns", "exec", "peer", tc[0], "-c", "2", "-W", "1", "-q", tc[1])
+			b, err := cmd.CombinedOutput()
+			t.Logf("forward %s blocked=%t %s err=%v", tc[1], blocked, b, err)
+			if !blocked {
+				if err != nil || !strings.Contains(string(b), ", 0% packet loss") {
+					t.Fatalf("forwarding unavailable %s", tc[1])
+				}
+				continue
+			}
+			if err == nil || !strings.Contains(string(b), "100% packet loss") {
+				t.Fatal("forwarding should be blocked", tc[1])
+			}
+			stats, err := exec.CommandContext(ctx, tc[2], "-vnxL", "HNC_CTRL").CombinedOutput()
+			t.Logf("blocked counters %s: %s", tc[2], stats)
+			hit := false
+			for _, line := range strings.Split(string(stats), "\n") {
+				cols := strings.Fields(line)
+				if len(cols) > 2 && cols[0] != "0" && cols[2] == "DROP" && strings.Contains(strings.ToLower(line), labMAC) {
+					hit = true
+				}
+			}
+			if err != nil || !hit {
+				t.Fatal("unverified packet loss", err)
+			}
+		}
+	}
+	forward(false)
 	base := labMedianRTT(t, false)
 	freeDown := labTransfer(t, 'D', 512<<10)
 	freeUp := labTransfer(t, 'U', 512<<10)
@@ -293,6 +323,19 @@ func TestHTTPTCKernel(t *testing.T) {
 		t.Fatalf("SQM should wait: %+v", r)
 	}
 	act("delay_clear")
+	for _, dev := range []string{"wlan2", "ifb0"} {
+		out, err := exec.CommandContext(ctx, "tc", "qdisc", "show", "dev", dev).CombinedOutput()
+		t.Logf("SQM on %s: %s", dev, out)
+		found := false
+		for _, line := range strings.Split(string(out), "\n") {
+			if strings.Contains(line, "parent 1:5 ") && (strings.HasPrefix(line, "qdisc fq_codel ") || strings.HasPrefix(line, "qdisc cake ")) {
+				found = true
+			}
+		}
+		if err != nil || !found {
+			t.Fatal("SQM not restored", dev)
+		}
+	}
 	inspect("idle")
 	if med := labMedianRTT(t, false) - base; med > 40*time.Millisecond {
 		t.Fatalf("RTT did not recover: %v", med)
@@ -310,4 +353,17 @@ func TestHTTPTCKernel(t *testing.T) {
 	if !r.OK || len(r.Devices) != 0 || r.Summary.OverallStatus != "ok" {
 		t.Fatalf("still controlled: %+v", r)
 	}
+	if a := act("bl_add"); a.Steps["v4_block"] != "verified" || a.Steps["v6_block"] != "verified" {
+		t.Fatal("firewall did not verify both stacks", a)
+	}
+	forward(true)
+	act("bl_del")
+	forward(false)
+	act("rule_set", "rate_down", "3mbit", "rate_up", "2mbit")
+	for i := 0; i < 2; i++ {
+		if a := act("cleanup_rules"); a.Status != "verified" {
+			t.Fatal("cleanup not verified", a)
+		}
+	}
+	forward(false)
 }
