@@ -483,10 +483,43 @@ function barTip(col) {
 
 /* ═════════════════════ 分析页 · DPI ═════════════════════ */
 var MODE_T = { ok: 'AF_PACKET 旁路抓包', af_packet: 'AF_PACKET 旁路抓包', conntrack: 'conntrack 连接表旁路', waiting: '等待热点拉起', rebinding: '重新绑定网卡中', unavailable: '抓包不可用', blind: '盲区（硬件旁路或受限）' };
+var dpiProbeRead = null;
+function dpiProbeKey() {
+  var hs = S.hotspot || {};
+  return [api.writeGen, hs.active, hs.iface, hs.ip].join('|');
+}
+function currentDpiProbe() {
+  var key = dpiProbeKey();
+  if (dpiProbeRead && (api.writeInFlight || dpiProbeRead.key !== key)) dpiProbeRead = null;
+  if (api.writeInFlight || S.probeKey !== key) S.probe = null;
+  return S.probe;
+}
+function loadDpiProbe(force) {
+  var key = dpiProbeKey();
+  if (!force && dpiProbeRead && dpiProbeRead.key === key) return dpiProbeRead.promise;
+  var slot = dpiProbeRead = { key: key, start: Date.now() };
+  function finish(r) {
+    if (slot !== dpiProbeRead) return;
+    dpiProbeRead = null;
+    S.probe = null;
+    if (key !== dpiProbeKey() || api.writeInFlight || !r || r.ok === false || r.available !== true) return;
+    var p = r.probe;
+    if (!p || typeof p !== 'object' || Array.isArray(p)) return;
+    var fields = ['af_packet_available', 'conntrack_readable', 'netd_log_readable', 'tls_reassembly', 'ipv6_capture', 'offload_supported', 'offload_hint'];
+    var known = fields.filter(function (k) { return Object.prototype.hasOwnProperty.call(p, k); });
+    if (!known.length || known.some(function (k) { return typeof p[k] !== 'boolean'; })) return;
+    if ('timestamp' in p && (!Number.isInteger(p.timestamp) || p.timestamp <= 0)) return;
+    S.probe = p;
+    S.probeKey = key;
+    S.probeStart = slot.start;
+  }
+  slot.promise = api.getSafe('/api/dpi_probe', null, null).then(finish, function () { finish(null); });
+  return slot.promise;
+}
 function loadDpi(full, force) {
   var ps = [loadDpiState()];
   if (full) {
-    ps.push(api.getSafe('/api/dpi_probe', null, null).then(function (r) { S.probe = r && r.probe; }));
+    ps.push(loadDpiProbe(force));
     ps.push(loadDpiHist(S.dpiDays, force)); ps.push(loadAppUsage(S.dpiDays, force)); ps.push(loadDpiUnk(S.dpiDays, force));
     if (KSU || S.procHealthOk !== false) ps.push(loadProcHealth());
     ps.push(loadDisc());
@@ -645,14 +678,36 @@ function isNonApProbeIface(s) {
   var v = String(s || '').trim();
   return !v || /^(vgate\d*|veth\w*|tun\d*|Meta|lo|dummy\d*|sit\d*|ip6tnl\d*|rmnet\w*|ccmni\w*)$/i.test(v);
 }
+function dpiL2ProbeRow(pr) {
+  var read = pr && pr.conntrack_readable;
+  return stRow('L2 · 内核连接表', typeof read !== 'boolean' ? '未上报' : read ? '启动时可读' : '启动时不可读',
+    read === false ? 'warn' : '', '采集服务启动时的探测结果，当前可见性可能变化');
+}
 function dpiL3ProbeRow(pr, hsStandby) {
   var status = offloadPresentation(), title = 'L3 · 热点转发路径观测';
   if (hsStandby || status.idle) return stRow(title, '热点待机', '', '热点开启后检查转发路径');
   var diagnostic = typeof DPV_STATE === 'object' && DPV_STATE && DPV_STATE.lastData;
-  if (diagnostic && diagnostic.sampled_ok && diagnostic.is_bypass) {
-    return stRow(title, '存在旁路风险', 'warn', '最近核验发现异常，请在设置中复测');
+  var now = Date.now(), hs = S.hotspot || {};
+  var checked = diagnostic && diagnostic.checked_at * 1000;
+  var recent = diagnostic && diagnostic.sampled_ok === true && !diagnostic.is_unavailable && hs.active === true &&
+    hs.iface && hs.iface === diagnostic.iface && checked > 0 && checked <= now && now - checked < 90000;
+  if (recent && diagnostic.is_bypass === true) {
+    return stRow(title, '上次核验提示旁路风险', 'warn', '请在设置中复测');
   }
-  var hint = status.hint || (pr && pr.offload_hint ? '采集端报告转发路径可能受限，请核验' : '');
+  // 有效期从发起请求算起，扣除网络和 WebView 等待时间。旧端的启动提示不等同于动态采样。
+  var ttl = pr && pr.offload_sample_ttl_ms, elapsed = now - S.probeStart;
+  var sampled = pr && pr.offload_sample_available === true && pr.offload_hint === true &&
+    hs.active === true && hs.iface && pr.offload_sample_iface === hs.iface &&
+    Number.isInteger(ttl) && ttl > 0 && ttl <= 90000 && elapsed >= 0 && elapsed < ttl;
+  // guard 的原始采样窗口为 90 秒。按剩余有效期估计最早采样时刻，同秒或更新的核验优先。
+  var guard = S.offload && S.offload.guard;
+  var quiet = guard && guard.iface === hs.iface && guard.sample_available === true && !guard.stale &&
+    /^(IDLE|CAPABLE)$/.test(guard.offload_state) && Number.isInteger(guard.last_check) && guard.last_check * 1000 <= now;
+  var verifiedAt = Math.max(recent && diagnostic.verdict === 'ok' ? checked : 0, quiet ? guard.last_check * 1000 : 0);
+  if (sampled && !status.warning && verifiedAt + 999 < S.probeStart - (90000 - ttl)) {
+    return stRow(title, '采样曾发现硬件转发', 'warn', '请核验当前转发路径');
+  }
+  var hint = status.hint || '';
   return stRow(title, esc(status.label), status.warning || hint ? 'warn' : '', esc(hint));
 }
 function paintDpi() {
@@ -661,9 +716,9 @@ function paintDpi() {
   var health = st && st.health || '未上报', ok = dpiAlive && health === 'ok';
   var badge = [obs.label, dpiAlive ? 'b-ok' : /blind|stale|unknown/.test(obs.status) ? 'b-warn' : 'b-gray'];
   var hsStandby = S.hotspot.active === false || obs.status === 'idle';
-  var pr = S.probe, ur = st && st.unidentified_ratio;
+  var pr = currentDpiProbe(), ur = st && st.unidentified_ratio;
   if (ur && (!Number.isFinite(ur.ratio) || ur.ratio < 0 || ur.ratio > 1 || !(ur.total_bytes > 0))) ur = null;
-  var apIf = !hsStandby ? ([st && st.interface, S.hotspot && S.hotspot.iface, pr && pr.ap_iface].filter(function (x) { return !isNonApProbeIface(x); })[0] || '待绑定') : '';
+  var apIf = !hsStandby ? ([st && st.interface, S.hotspot && S.hotspot.iface].filter(function (x) { return !isNonApProbeIface(x); })[0] || '待绑定') : '';
   var ringHtml = '';
   if (dpiAlive && ur && ur.total_bytes) {
     var cov = clamp(1 - num(ur.ratio), 0, 1), rr = 18, cc = 2 * Math.PI * rr;
@@ -724,8 +779,7 @@ function paintDpi() {
   var l4St = studioStatus();
   morph($('#dpi-probe'),
     stRow('L1 · AF_PACKET 采集', esc(obs.label), dpiAlive ? 'ok' : badge[1] === 'b-warn' ? 'warn' : '', esc(obs.reason)) +
-    stRow('L2 · 内核连接表', !pr || typeof pr.conntrack_readable !== 'boolean' ? '未上报' : pr.conntrack_readable ? '可读' : '不可读',
-      pr && pr.conntrack_readable === false ? 'warn' : '', '连接表可见范围受内核和硬件转发路径影响') +
+    dpiL2ProbeRow(pr) +
     dpiL3ProbeRow(pr, hsStandby) +
     stRow('L4 · 本机 UID 归因', l4St.v, l4St.cls, l4St.s) +
     stRow('L5 · 被动终端画像', !dpiAlive ? esc(obs.label) : st.dfp_enabled === true ? '已配置' : '基础模式', '',

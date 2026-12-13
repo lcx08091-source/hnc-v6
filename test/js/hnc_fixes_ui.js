@@ -927,6 +927,87 @@ cases['dpi-sample-health'] = function () {
   assert(b.dpiRebindFeedback(null,{status:0,message:'断连'}).tone==='warn','断线不等于重绑失败');
 };
 
+cases['dpi-probe-recovery'] = async function () {
+  const S={page:'devices',dpiDays:1,procHealthOk:false,hotspot:{active:true,iface:'ap1'}};
+  const reads=[], diag={lastData:null}, status={label:'状态未知'}, noop=()=>{};
+  let now=1700000000100;
+  const api={writeGen:0,writeInFlight:0,getSafe:path=>new Promise((resolve,reject)=>{
+    assert(path==='/api/dpi_probe','不应额外请求其他探测'); reads.push({resolve,reject});
+  })};
+  const h=loadSafe(js('stats'),['loadDpi','loadDpiProbe','currentDpiProbe','dpiProbeKey','dpiL2ProbeRow','dpiL3ProbeRow','stRow'],{
+    S,api,KSU:false,Date:{now:()=>now},dpiProbeRead:null,loadDpiState:()=>true,
+    loadAppUsage:noop,loadDpiUnk:noop,loadDpiHist:noop,loadDisc:noop,loadSelfStudio:noop,paintAppsDot:noop,
+    esc:s=>String(s||''),DPV_STATE:diag,offloadPresentation:()=>status
+  });
+  const probe={af_packet_available:true,conntrack_readable:true,offload_hint:true,
+    offload_sample_available:true,offload_sample_ttl_ms:1000,offload_sample_iface:'ap1'};
+  const good={available:true,probe}, start=()=>h.loadDpi(true,true);
+  const read=async data=>{const job=start();reads.at(-1).resolve(data);assert(await job,'辅助探测不应改写 DPI 状态读取结果');};
+  const l2=()=>h.dpiL2ProbeRow(h.currentDpiProbe()), l3=()=>h.dpiL3ProbeRow(h.currentDpiProbe(),false);
+  const hinted=()=>/采样曾发现/.test(l3());
+  await h.loadDpi(false);
+  assert(!reads.length,'轻量轮询不得新增能力探测');
+  const old=h.loadDpi(true), joined=h.loadDpi(true), fresh=start();
+  assert(reads.length===2,'同一周期复用探测，手动刷新允许替换旧请求');
+  reads[1].resolve(null);await fresh;
+  reads[0].resolve(good);await Promise.all([old,joined]);
+  assert(!S.probe && /未上报/.test(l2()),'后发失败不能被旧成功覆盖');
+  for(const data of [null,{...good,available:false},{...good,ok:false},{...good,available:'true'},
+      {probe},{available:true,probe:[]},{available:true,probe:{}},{available:true,probe:{conntrack_readable:'false'}},
+      {available:true,probe:{...probe,af_packet_available:0}},{available:true,probe:{...probe,timestamp:-1}}]){
+    await read(data);
+    assert(!S.probe && /未上报/.test(l2()) && !hinted(),'不可用或格式异常的探测不得生效');
+  }
+  const prior=start();api.writeGen+=2;
+  const active=h.loadDpi(true);reads.at(-1).resolve(good);await active;
+  reads.at(-2).reject(Error('之前的请求超时'));await prior;
+  assert(/启动时可读/.test(l2()) && hinted(),'前一代的失败不能覆盖当前启动快照和新样本');
+  const before=start();api.writeGen+=2;reads.at(-1).resolve(good);await before;
+  assert(!S.probe,'没有后续读取时也不能接受写入前的旧成功');
+  const busy=start();api.writeInFlight=1;reads.at(-1).resolve(good);await busy;api.writeInFlight=0;
+  assert(!S.probe,'写入过程中不能发布');
+  await read({available:true,probe:{conntrack_readable:false}});
+  assert(/启动时不可读/.test(l2()) && !hinted(),'启动时不可读与未报告分开');
+  await read({available:true,probe:{af_packet_available:true}});
+  assert(/未上报/.test(l2()),'旧端没有上报连接表状态');
+  for(const patch of [{offload_sample_available:false},{offload_sample_available:undefined},{offload_sample_available:1},
+      {offload_hint:'true'},{offload_sample_iface:'ap2'},{offload_sample_iface:undefined},
+      ...[undefined,0,-1,1.5,'1000',90001].map(offload_sample_ttl_ms=>({offload_sample_ttl_ms}))]){
+    await read({...good,probe:{...probe,...patch}});
+    assert(!hinted(),'缺少有效的当前接口与采样凭据 '+JSON.stringify(patch));
+  }
+  const delayed=start(); now+=1000;reads.at(-1).resolve(good);await delayed;
+  assert(!hinted(),'回包前有效期已耗尽');
+  await read(good);now+=999;
+  assert(hinted() && /启动时可读/.test(l2()),'仍有效的旁路提醒');
+  now+=1;assert(!hinted() && /启动时可读/.test(l2()),'采样过期不影响已标明来源的启动快照');
+  await read(good);now-=1;assert(!hinted(),'时钟回拨不能恢复过期判断');now+=1;
+  diag.lastData={sampled_ok:true,iface:'ap1',checked_at:Math.floor(now/1000),verdict:'ok',is_bypass:false};
+  assert(!hinted(),'同一时刻或更新的明确核验优先');
+  diag.lastData.checked_at-=10;
+  assert(!hinted(),'手动核验晚于旧样本时优先，不可用请求时间代替采样时间');
+  diag.lastData.is_bypass=true;
+  assert(/上次核验提示/.test(l3()),'保留同设备近期独立核验的异常结果');
+  diag.lastData.checked_at-=91;
+  assert(hinted()&&!/上次核验提示/.test(l3()),'过期核验不得冒充当前结果');
+  diag.lastData.iface='ap2';diag.lastData.checked_at+=91;
+  assert(hinted(),'其他热点核验不能覆盖当前提示');
+  S.offload={guard:{iface:'ap1',offload_state:'IDLE',sample_available:true,last_check:Math.floor(now/1000)-5}};
+  assert(!hinted(),'同接口更新的静默采样优先');
+  S.offload.guard.stale=true;assert(hinted(),'过期静默采样不能抹去有效提示');
+  S.hotspot.active=false;
+  assert(!hinted()&&!S.probe,'热点关闭后撤下上一轮探测');
+  S.hotspot.active=true;assert(!hinted(),'同名热点重新开启不得恢复旧样本');
+  const flap=start();S.hotspot.active=false;h.currentDpiProbe();S.hotspot.active=true;
+  reads.at(-1).resolve(good);await flap;
+  assert(!S.probe,'期间已经观察到停用，同名热点重新启用不能复用停用前的在途读取');
+  const crossing=start();S.hotspot.iface='ap2';reads.at(-1).resolve(good);await crossing;
+  assert(!S.probe,'切换接口后不接纳旧结果');
+  await read(good);assert(!hinted(),'接口不匹配时不启用动态提示');
+  const failed=start();reads.at(-1).reject(Error('探测失败'));await failed;
+  assert(!S.probe,'失败时清除旧数据');
+};
+
 cases['dpi-read-coalescing'] = async function () {
   const S = { dpiSpark: {} }, reqs = [];
   const api = { writeGen: 0, get: () => new Promise((resolve, reject) => reqs.push({resolve, reject})) };
