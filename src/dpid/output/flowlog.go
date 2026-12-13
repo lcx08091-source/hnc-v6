@@ -225,6 +225,11 @@ func (l *FlowLog) ResetSession(now time.Time) error {
 		l.session, l.boot = now.UnixNano(), now.Unix()
 	} else {
 		l.session = max(l.session+1, now.UnixNano())
+		// 极早启动时墙钟可能仍在 Unix 原点。校时后补齐无效启动秒，
+		// 否则同一进程后续的流记录仍会被读侧认作无效。
+		if l.boot <= 0 && now.Unix() > 0 {
+			l.boot = now.Unix()
+		}
 	}
 	l.ring = nil
 	l.next = 0

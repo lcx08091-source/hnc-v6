@@ -103,3 +103,23 @@ func TestDPIResetFlowSessionSerializesConcurrentFlush(t *testing.T) {
 		t.Fatalf("old snapshot won the reset: %v %+v", err, got)
 	}
 }
+
+func TestFlowClockRecovery620(t *testing.T) {
+	now := time.Unix(1797194112, 7890)
+	for _, boot := range []int64{-1, 0, now.Unix() - 60} {
+		l := testFlowLog(t)
+		l.boot, l.session = boot, time.Unix(boot, 1).UnixNano()
+		if err := l.ResetSession(now); err != nil {
+			t.Fatal(err)
+		}
+		want := boot
+		if want <= 0 {
+			want = now.Unix()
+		}
+		b, err := os.ReadFile(l.path)
+		var got flowLogFile
+		if err != nil || json.Unmarshal(b, &got) != nil || got.Boot != want || got.Session != now.UnixNano() {
+			t.Errorf("校时后启动秒应可用，原值 %d，期望 %d，记录 %+v，错误 %v", boot, want, got, err)
+		}
+	}
+}
