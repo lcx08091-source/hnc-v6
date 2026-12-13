@@ -296,6 +296,7 @@ func hostConnExtractProcLocalAddr(line string, isV6File bool) (string, bool) {
 }
 
 type hostConnProcSnapshot struct {
+	partial    bool
 	at         time.Time
 	procRoot   string
 	list       []hostConnSockEntry
@@ -361,7 +362,7 @@ func hostConnReadProcSnapshot() *hostConnProcSnapshot {
 	byKey := make(map[string]hostConnSockEntry, 64)
 	byRev := make(map[string]hostConnSockEntry, 64)
 	localAddrs := make(map[string]bool, 16)
-	anyReadable := false
+	anyReadable, partial := false, false
 
 	bufPtr := ctScanBufPool.Get().(*[]byte)
 	defer func() {
@@ -375,13 +376,13 @@ func hostConnReadProcSnapshot() *hostConnProcSnapshot {
 		if err != nil {
 			continue
 		}
-		anyReadable = true
 		sc := bufio.NewScanner(f)
 		sc.Buffer(*bufPtr, 512*1024)
 		lineCnt := 0
 		for sc.Scan() {
 			lineCnt++
 			if lineCnt > hostConnMaxProcLines {
+				partial = true
 				break
 			}
 			ln := sc.Text()
@@ -397,6 +398,12 @@ func hostConnReadProcSnapshot() *hostConnProcSnapshot {
 				byKey[k] = ent
 				byRev[ent.reverseKey()] = ent
 			}
+		}
+		if sc.Err() == nil {
+			anyReadable = true
+		} else {
+			partial = true
+			anyReadable = anyReadable || len(byKey) > 0
 		}
 		_ = f.Close()
 	}
@@ -417,6 +424,7 @@ func hostConnReadProcSnapshot() *hostConnProcSnapshot {
 		byRevKey:   byRev,
 		localAddrs: localAddrs,
 		readable:   anyReadable,
+		partial:    partial,
 	}
 
 	hostConnProcCache.mu.Lock()
@@ -1868,7 +1876,46 @@ type scalpelClassifiedFlow struct {
 	FrozenUntil   int64
 }
 
+// 保留旧 readable 的任一来源语义，单独报告可观测的域及其最早采样时间。
+// 系统连接表能看到本机连接，按应用 UID 区分则还需要可读的本机套接字表。
+type scalpelFlowObservation struct {
+	source             string
+	sampledAt          int64
+	hotspot, host, uid bool
+	partial            bool
+}
+
+func scalpelObserveSources(ct *ctSnapshot, proc *hostConnProcSnapshot) scalpelFlowObservation {
+	obs := scalpelFlowObservation{source: "unavailable"}
+	if ct != nil && ct.readable {
+		obs.hotspot, obs.host = true, true
+		obs.source, obs.sampledAt, obs.partial = "conntrack", ct.at.Unix(), ct.partial
+	}
+	if proc != nil && proc.readable {
+		obs.host, obs.uid = true, true
+		obs.partial = obs.partial || proc.partial
+		obs.source = "proc_net"
+		if obs.hotspot {
+			obs.source = "conntrack_proc"
+		}
+		if obs.sampledAt == 0 || proc.at.Unix() < obs.sampledAt {
+			obs.sampledAt = proc.at.Unix()
+		}
+	}
+	return obs
+}
+
+func (obs scalpelFlowObservation) addTo(out map[string]any) {
+	if obs.source == "" {
+		obs.source = "unavailable"
+	}
+	out["count_source"], out["sampled_at"] = obs.source, obs.sampledAt
+	out["readable"], out["count_partial"] = obs.hotspot || obs.host, obs.partial
+	out["hotspot_readable"], out["host_readable"], out["host_uid_readable"] = obs.hotspot, obs.host, obs.uid
+}
+
 type scalpelDualFlowSnapshot struct {
+	observation  scalpelFlowObservation
 	Readable     bool
 	HotspotFlows int
 	HostFlows    int
@@ -1886,7 +1933,8 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 
 	ctSnap := conntrackSnapshot()
 	procSnap := hostConnReadProcSnapshot()
-	out.Readable = (ctSnap != nil && ctSnap.readable) || (procSnap != nil && procSnap.readable)
+	out.observation = scalpelObserveSources(ctSnap, procSnap)
+	out.Readable = out.observation.hotspot || out.observation.host
 
 	hotspotActive, onlineCount, hsIface, hsIP := scalpelHotspotOnlineState(s)
 	ifSnap := hostConnLocalIfaceSnapshot(hsIface)
@@ -2326,6 +2374,10 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 				continue
 			}
 			out.Readable = true
+			out.observation.source, out.observation.hotspot = "simulation", true
+			if out.observation.sampledAt == 0 {
+				out.observation.sampledAt = now.Unix()
+			}
 			srcIP := strings.TrimSpace(d.IP)
 			if srcIP == "" {
 				srcIP = "192.168.43.200"
@@ -2428,6 +2480,7 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 // ── 6. 轻量级双域计数缓存（供 CoreHub 降级、/api/live、/api/connections、scalpel.summary 共享） ──
 
 type hostConnSplitCountEntry struct {
+	observation  scalpelFlowObservation
 	at           time.Time
 	procRoot     string
 	ctPath       string
@@ -2443,8 +2496,13 @@ var hostConnSplitCountCache struct {
 }
 
 func scalpelCountSplitFlowsCached(s *server, hotspotActive bool, onlineCount int) (hotspotFlows, hostFlows uint32) {
+	hs, hf, _ := scalpelCountSplitWithObservation(s, hotspotActive, onlineCount)
+	return hs, hf
+}
+
+func scalpelCountSplitWithObservation(s *server, hotspotActive bool, onlineCount int) (uint32, uint32, scalpelFlowObservation) {
 	if s == nil || s.hncDir == "" {
-		return 0, 0
+		return 0, 0, scalpelFlowObservation{}
 	}
 	now := time.Now()
 	procRoot := hostConnProcNetDirFn()
@@ -2464,7 +2522,7 @@ func scalpelCountSplitFlowsCached(s *server, hotspotActive bool, onlineCount int
 					hs = 0
 				}
 				hostConnSplitCountCache.mu.Unlock()
-				return hs, c.hostFlows
+				return hs, c.hostFlows, c.observation
 			}
 		}
 		hostConnSplitCountCache.mu.Unlock()
@@ -2480,6 +2538,7 @@ func scalpelCountSplitFlowsCached(s *server, hotspotActive bool, onlineCount int
 			hostConnSplitCountCache.byDir = make(map[string]hostConnSplitCountEntry)
 		}
 		hostConnSplitCountCache.byDir[s.hncDir] = hostConnSplitCountEntry{
+			observation:  snap.observation,
 			at:           now,
 			procRoot:     procRoot,
 			ctPath:       ctPath,
@@ -2492,21 +2551,26 @@ func scalpelCountSplitFlowsCached(s *server, hotspotActive bool, onlineCount int
 	}
 
 	if !hotspotActive || onlineCount <= 0 {
-		return 0, rawHost
+		return 0, rawHost, snap.observation
 	}
-	return rawHotspot, rawHost
+	return rawHotspot, rawHost, snap.observation
 }
 
 // scalpelLiveFlowCounts 结合 CoreHub 最新 SHM 快照（若有效且新鲜）或轻量正交分类计数，
 // 确保热点关闭或 0 在线设备时 hotspot_flows 恒为 0，且模拟环境激活时准确计入模拟连接流。
 func scalpelLiveFlowCounts(s *server, hotspotActive bool, onlineCount int) (hotspotFlows, hostFlows uint32) {
+	hs, hf, _ := scalpelLiveFlowObservation(s, hotspotActive, onlineCount)
+	return hs, hf
+}
+
+func scalpelLiveFlowObservation(s *server, hotspotActive bool, onlineCount int) (uint32, uint32, scalpelFlowObservation) {
 	if s == nil || s.hncDir == "" {
-		return 0, 0
+		return 0, 0, scalpelFlowObservation{}
 	}
 	if !s.simActive() {
 		if v, ok := serverHubMap.Load(s); ok {
 			if hub, _ := v.(*CoreHub); hub != nil {
-				if ws := hub.Snapshot(); ws != nil && ws.Live.Sim == s.simOn() && monoNowNs()-ws.GeneratedMonoNs < int64(5*time.Second) {
+				if ws := hub.Snapshot(); ws != nil && ws.Live.Sim == s.simOn() && ws.GeneratedMonoNs > 0 && ws.GeneratedMonoNs <= monoNowNs() && monoNowNs()-ws.GeneratedMonoNs < int64(5*time.Second) {
 					hs := uint32(0)
 					if hotspotActive && onlineCount > 0 && ws.Live.HotspotFlows > 0 {
 						hs = uint32(ws.Live.HotspotFlows)
@@ -2516,11 +2580,15 @@ func scalpelLiveFlowCounts(s *server, hotspotActive bool, onlineCount int) (hots
 						hf = uint32(ws.Live.HostFlows)
 					}
 					if hf > 0 || hs > 0 {
-						return hs, hf
+						// CoreHub 的旧摘要未按域报告采集权限。仅非零项有可见证据，
+						// 时间为汇总生成时刻，不能把另一域的 0 误当作可见零值。
+						return hs, hf, scalpelFlowObservation{
+							source: "hub_summary", sampledAt: ws.GeneratedAt, hotspot: hs > 0, host: hf > 0,
+						}
 					}
 				}
 			}
 		}
 	}
-	return scalpelCountSplitFlowsCached(s, hotspotActive, onlineCount)
+	return scalpelCountSplitWithObservation(s, hotspotActive, onlineCount)
 }

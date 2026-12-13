@@ -1384,11 +1384,12 @@ func (e *flowScalpelEngine) summary() map[string]any {
 	e.mu.Unlock()
 
 	var hsFlows, hostFlows uint32
+	var obs scalpelFlowObservation
 	if e.srv != nil && e.srv.hncDir != "" {
 		hsActive, online, _, _ := scalpelHotspotOnlineState(e.srv)
-		hsFlows, hostFlows = scalpelLiveFlowCounts(e.srv, hsActive, online)
+		hsFlows, hostFlows, obs = scalpelLiveFlowObservation(e.srv, hsActive, online)
 	}
-	return map[string]any{
+	out := map[string]any{
 		"active_flows":      int(hsFlows),
 		"hotspot_flows":     int(hsFlows),
 		"host_flows":        int(hostFlows),
@@ -1399,6 +1400,8 @@ func (e *flowScalpelEngine) summary() map[string]any {
 		"host_cut_total":    e.hostCutTotal.Load(),
 		"guard_blocked":     e.guardBlocked.Load(),
 	}
+	obs.addTo(out)
+	return out
 }
 
 const v6FlowScalpelSweepInterval = 5 * time.Second
@@ -1978,7 +1981,7 @@ func (s *server) apiScalpelFlows(w http.ResponseWriter, r *http.Request) {
 		flowsOut = append(flowsOut, it.m)
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"ok":            true,
 		"readable":      dual.Readable,
 		"scope":         qScope,
@@ -1987,7 +1990,9 @@ func (s *server) apiScalpelFlows(w http.ResponseWriter, r *http.Request) {
 		"total":         len(items),
 		"flows":         flowsOut,
 		"active_rules":  allActiveRules,
-	})
+	}
+	dual.observation.addTo(out)
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) apiScalpelCut(w http.ResponseWriter, r *http.Request) {
