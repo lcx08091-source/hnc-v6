@@ -90,7 +90,7 @@ func (c *limitCtl) setFileIssueLocked(issue string) {
 
 func (c *limitCtl) load() {
 	policies := map[string]*devicePolicy{}
-	b, err := os.ReadFile(c.policyPath())
+	b, err := readCurrentConfig(c.policyPath(), nil)
 	if err == nil {
 		policies, err = decodePolicyFile(b)
 	}
@@ -100,7 +100,7 @@ func (c *limitCtl) load() {
 	}
 	// 热重载只更新策略定义，本机计数器和通知去重必须保留。
 	if !c.stateLoaded {
-		raw, err := os.ReadFile(c.statePath())
+		raw, err := readCurrentConfig(c.statePath(), nil)
 		if err == nil {
 			var st ctlStateFile
 			st, err = decodePolicyState(raw)
@@ -128,4 +128,22 @@ func (c *limitCtl) load() {
 	c.policies = policies
 	c.histAt = time.Time{}
 	c.setFileIssueLocked("")
+}
+
+// 初次加载后路径也可能发生变化。拒绝覆盖未由控制器创建的特殊文件。
+func (c *limitCtl) checkPolicyWrite(path string) error {
+	if err := checkConfigWriteTarget(c.hncDir); err != nil {
+		return err
+	}
+	st, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return errors.New("策略文件不是普通文件，已保留原件")
+	}
+	return nil
 }

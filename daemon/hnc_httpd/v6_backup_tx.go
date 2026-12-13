@@ -73,6 +73,24 @@ func readBackupRegular(path string, maxBytes int64) ([]byte, os.FileMode, error)
 	if err != nil {
 		return nil, 0, err
 	}
+	return readRegularSnapshot(path, before, maxBytes)
+}
+
+// 对运行中的配置，复用缓存已取得的文件身份及实际长度，不扩大可接受的
+// 读取范围，也不把符号链接、管道或已换代的路径当成正常配置。
+func readCurrentConfig(path string, before os.FileInfo) ([]byte, error) {
+	if before == nil {
+		var err error
+		before, err = os.Lstat(path)
+		if err != nil {
+			return nil, err
+		}
+	}
+	b, _, err := readRegularSnapshot(path, before, before.Size())
+	return b, err
+}
+
+func readRegularSnapshot(path string, before os.FileInfo, maxBytes int64) ([]byte, os.FileMode, error) {
 	if !before.Mode().IsRegular() || before.Size() > maxBytes {
 		return nil, 0, fmt.Errorf("invalid file or too large: %s", filepath.Base(path))
 	}
