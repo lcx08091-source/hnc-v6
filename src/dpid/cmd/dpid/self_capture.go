@@ -211,6 +211,7 @@ func runSelfCaptures(
 	selfAttrib *output.SelfAttribAggregator,
 	ipNames *output.IPNameTable,
 	leakEngine *leakguard.Engine,
+	notifyCh <-chan string,
 	getAPIface func() string,
 	onStatus func(),
 ) {
@@ -408,16 +409,8 @@ func runSelfCaptures(
 		}
 	}
 
-	notifyCh := make(chan string, 16)
-	hasInotify := startRunDirInotify(ctx, cfg.RunDir, notifyCh)
-	fallbackPoll := 30 * time.Second
-	if !hasInotify {
-		fallbackPoll = 500 * time.Millisecond
-	}
 	tk := time.NewTicker(selfRescanInterval)
-	fbTk := time.NewTicker(fallbackPoll)
 	defer tk.Stop()
-	defer fbTk.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -434,18 +427,16 @@ func runSelfCaptures(
 			if evName == "dpi_rules.reload" || evName == "dpi_fp_compiled.json" {
 				output.InvalidateRuleCache()
 			}
-			reconcile()
-			handleSignals()
-		case <-fbTk.C:
-			// inotify 不可用或队列溢出时也要处理关停，不能因熄屏跳过撤销。
-			if selfFlagChanged(flagPath, tracking) {
+			if evName != "" || selfFlagChanged(flagPath, tracking) {
 				reconcile()
 			}
 			handleSignals()
 		case <-tk.C:
-			if tracking && !actReader.Get().Quiet {
+			// Bound the effect of a full notification queue, including during screen-off.
+			if selfFlagChanged(flagPath, tracking) || tracking && !actReader.Get().Quiet {
 				reconcile()
 			}
+			handleSignals()
 		}
 	}
 }
