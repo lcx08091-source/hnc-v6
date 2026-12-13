@@ -19,6 +19,7 @@ const (
 	neighSampleCooldown        = 2 * time.Second
 	neighStaleMaxConfirmedAgo  = 90 * time.Second
 	neighFallbackRegPruneAt    = 16
+	neighObservationLimit      = 128 * 8 // 与 devscan 的设备和地址留量一致
 )
 
 var (
@@ -48,15 +49,28 @@ type neighFallbackDirState struct {
 	cachedIface   string
 	cachedIfIndex int
 	cachedAt      time.Time
-	cachedEntries []neigh.Entry
+	cachedOK      bool
+	observed      neighSnapshot
 }
 
+type neighAddress struct {
+	mac, ip string
+}
+
+type neighEvidence struct {
+	at        time.Time
+	state     uint16
+	rank      int // IPv4、全局/ULA IPv6、链路本地 IPv6 依次降级
+	confirmed bool
+}
+
+// 成功快照整体替换。释放目录锁后仍可并发读，不能原地修改或保留外部 IP 切片。
+type neighSnapshot map[neighAddress]neighEvidence
+
 type neighBestCandidate struct {
-	bestIP        string
-	ipRank        int // 3: IPv4, 2: Global/ULA IPv6, 1: Link-Local IPv6
-	bestIPSeenSec int64
-	linkLocalOnly bool
-	seenSec       int64
+	bestIP  string
+	best    neighEvidence
+	seenSec int64
 }
 
 func isHostWiredOrVirtualIface(ifaceName string) bool {
@@ -172,34 +186,35 @@ func mergeNeighReadonlyFallback(hncDir, devicesPath string, devicesMap map[strin
 		return devicesMap
 	}
 	ifaceName, active := readActiveHotspotIfaceFromState(hncDir)
-	if !active || neighIfaceReadyFn == nil || !neighIfaceReadyFn(ifaceName) {
+	if !active || neighIfaceReadyFn == nil {
 		return devicesMap
 	}
 	if strings.TrimSpace(devicesPath) == "" {
 		devicesPath = filepath.Join(hncDir, "data", "devices.json")
 	}
 
-	now := neighNowFn()
+	st := getNeighFallbackDirState(hncDir)
+	entries, now := st.sampleIfTriggered(ifaceName, devicesPath)
 	if nowSec <= 0 {
 		nowSec = now.Unix()
 	}
-
-	st := getNeighFallbackDirState(hncDir)
-	entries := st.sampleIfTriggered(ifaceName, devicesPath, now)
 	if len(entries) == 0 {
 		return devicesMap
 	}
 
-	byMAC, macOrder := selectUsableNeighByMAC(entries, nowSec)
+	byMAC := selectUsableNeighByMAC(entries, devicesMap, now, nowSec)
 	if len(byMAC) == 0 {
 		return devicesMap
 	}
 
 	cloned := cloneDevicesMapForFallback(devicesMap, len(byMAC))
-	for _, mac := range macOrder {
-		cand := byMAC[mac]
+	for mac, cand := range byMAC {
 		if existingKey, existingMap, found := findExistingDeviceByMAC(cloned, mac); found {
-			if cand.bestIP != "" && (!cand.linkLocalOnly || stringFieldValue(existingMap["ip"]) == "") {
+			currentIP := stringFieldValue(existingMap["ip"])
+			last, hasLast := neighLastSeenSec(existingMap["last_seen"])
+			// 地址只比较自己的确认时刻，不能借用同一 MAC 下更新的 IPv6 旁证。
+			if currentIP == "" || (cand.best.rank > 1 && (!hasLast || cand.best.at.Unix() > last) &&
+				(cand.best.confirmed || !isDeviceEntryOnline(existingMap, currentIP, nowSec, false))) {
 				existingMap["ip"] = cand.bestIP
 			}
 			if stringFieldValue(existingMap["mac"]) == "" {
@@ -208,7 +223,7 @@ func mergeNeighReadonlyFallback(hncDir, devicesPath string, devicesMap map[strin
 			if _, hasFirst := existingMap["first_seen"]; !hasFirst {
 				existingMap["first_seen"] = float64(cand.seenSec)
 			}
-			if existingLastSeen, hasLast := neighLastSeenSec(existingMap["last_seen"]); !hasLast || cand.seenSec > existingLastSeen {
+			if !hasLast || cand.seenSec > last {
 				existingMap["last_seen"] = float64(cand.seenSec)
 			}
 			cloned[existingKey] = existingMap
@@ -224,10 +239,15 @@ func mergeNeighReadonlyFallback(hncDir, devicesPath string, devicesMap map[strin
 	return cloned
 }
 
-func (st *neighFallbackDirState) sampleIfTriggered(ifaceName, devicesPath string, now time.Time) []neigh.Entry {
+func (st *neighFallbackDirState) sampleIfTriggered(ifaceName, devicesPath string) (neighSnapshot, time.Time) {
 	st.mtx.Lock()
 	defer st.mtx.Unlock()
+	// 等锁的请求可能乱序到达，进入临界区后再计时，避免误判时钟回拨并重扫。
+	now := neighNowFn()
+	return st.sampleLocked(ifaceName, devicesPath, now), now
+}
 
+func (st *neighFallbackDirState) sampleLocked(ifaceName, devicesPath string, now time.Time) neighSnapshot {
 	windowActive := !st.armedUntil.IsZero() && now.Before(st.armedUntil)
 	if !windowActive {
 		info, statErr := statusFileInfo(devicesPath, statusDevicesMaxBytes)
@@ -236,111 +256,159 @@ func (st *neighFallbackDirState) sampleIfTriggered(ifaceName, devicesPath string
 		}
 	}
 
-	if st.cachedIface == ifaceName && !st.cachedAt.IsZero() && now.Sub(st.cachedAt) < neighSampleCooldown {
-		return st.cachedEntries
-	}
-
-	ifindex, idxErr := neighIfaceIndexFn(ifaceName)
-	if idxErr != nil || ifindex <= 0 {
-		st.cachedIface = ifaceName
-		st.cachedIfIndex = 0
-		st.cachedAt = now
-		st.cachedEntries = nil
+	// 设备表新鲜且不在手动兜底期时，连网卡地址和索引也不查。
+	if !neighIfaceReadyFn(ifaceName) {
+		st.cachedOK = false
 		return nil
 	}
-
-	dumped, dumpErr := neighDumpIfFn(ifindex)
-	if dumpErr != nil {
-		st.cachedIface = ifaceName
-		st.cachedIfIndex = ifindex
-		st.cachedAt = now
-		st.cachedEntries = nil
+	// 同名热点口重建时不能借用上一代的记录，包括冷却期内的空快照。
+	ifindex, err := neighIfaceIndexFn(ifaceName)
+	if err != nil || ifindex <= 0 {
+		st.cachedOK = false
 		return nil
 	}
-
-	filtered := make([]neigh.Entry, 0, len(dumped))
-	for _, entry := range dumped {
-		if entry.Deleted || !entry.Usable() {
-			continue
+	if st.cachedIface != ifaceName || st.cachedIfIndex != ifindex {
+		st.cachedIface, st.cachedIfIndex = ifaceName, ifindex
+		st.observed = nil
+	} else if age := now.Sub(st.cachedAt); age >= 0 && age < neighSampleCooldown {
+		if st.cachedOK {
+			return st.observed
 		}
-		if entry.IfIndex != 0 && entry.IfIndex != ifindex {
-			continue
-		}
-		if entry.State == neigh.NUDStale && entry.HasCacheInfo && entry.ConfirmedAgo >= neighStaleMaxConfirmedAgo {
-			continue
-		}
-		filtered = append(filtered, entry)
+		return nil
 	}
-
-	st.cachedIface = ifaceName
-	st.cachedIfIndex = ifindex
 	st.cachedAt = now
-	st.cachedEntries = filtered
-	return filtered
+	st.cachedOK = false
+	dumped, err := neighDumpIfFn(ifindex)
+	if err != nil {
+		// 读失败不代表旧表项消失。保留其首次观测时间，但不向外返回旧结果。
+		return nil
+	}
+	if after, err := neighIfaceIndexFn(ifaceName); err != nil || after != ifindex {
+		return nil
+	}
+
+	next := make(neighSnapshot, min(len(dumped), neighObservationLimit))
+	for _, e := range dumped {
+		if !e.Usable() || (e.IfIndex != 0 && e.IfIndex != ifindex) {
+			continue
+		}
+		mac := strings.ToLower(strings.TrimSpace(e.MAC))
+		ip := e.IP
+		if !validMAC(mac) || mac == "00:00:00:00:00:00" || mac == "ff:ff:ff:ff:ff:ff" ||
+			ip.To16() == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLoopback() {
+			continue
+		}
+		key := neighAddress{mac, ip.String()}
+		if e.ConfirmedAgo < 0 || e.UpdatedAgo < 0 {
+			continue
+		}
+		sample := observeNeighFallback(st.observed[key], e, now)
+		if first, ok := next[key]; ok && !sample.stronger(first) {
+			continue
+		}
+		next[key] = sample
+		if len(next) > neighObservationLimit {
+			// 残缺快照不能作为地址消失的证据，避免过期项因容量淘汰反复上线。
+			return nil
+		}
+	}
+	st.observed = next
+	st.cachedOK = true
+	return next
 }
 
-func selectUsableNeighByMAC(entries []neigh.Entry, nowSec int64) (map[string]neighBestCandidate, []string) {
-	byMAC := make(map[string]neighBestCandidate, len(entries))
-	order := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if entry.Deleted || !entry.Usable() {
-			continue
-		}
-		seenSec := nowSec
-		if entry.State == neigh.NUDStale && entry.HasCacheInfo {
-			if entry.ConfirmedAgo >= neighStaleMaxConfirmedAgo {
-				continue
-			}
-			if entry.ConfirmedAgo > 0 {
-				seenSec = nowSec - int64(entry.ConfirmedAgo/time.Second)
-				if seenSec < 0 {
-					seenSec = 0
-				}
-			}
-		}
+func observeNeighFallback(prev neighEvidence, e neigh.Entry, now time.Time) neighEvidence {
+	sample := neighEvidence{at: now, state: e.State, rank: 1, confirmed: e.HasCacheInfo}
+	if e.IP.To4() != nil {
+		sample.rank = 3
+	} else if !e.IP.IsLinkLocalUnicast() {
+		sample.rank = 2
+	}
+	if e.HasCacheInfo {
+		sample.at = now.Add(-e.ConfirmedAgo)
+	}
+	if prev.at.IsZero() || prev.at.After(now) {
+		return sample
+	}
 
-		mac := strings.ToLower(strings.TrimSpace(entry.MAC))
-		if mac == "" || mac == "00:00:00:00:00:00" || mac == "ff:ff:ff:ff:ff:ff" {
-			continue
+	// 无确认时间的旧系统只计首次发现或转入 REACHABLE 的事件。
+	// 单向探测、状态老化或再次读到同一 ARP 表项都不能延长在线时间。
+	reachable := e.State&neigh.NUDReachable != 0
+	if !e.HasCacheInfo {
+		if !reachable || e.State == prev.state {
+			sample.at, sample.confirmed = prev.at, prev.confirmed
 		}
-		ipAddr := entry.IP
-		if len(ipAddr) == 0 || ipAddr.IsUnspecified() || ipAddr.IsMulticast() {
-			continue
+	} else if prev.confirmed && sample.at.After(prev.at) {
+		if !reachable || (prev.state == e.State && sample.at.Sub(prev.at) < 250*time.Millisecond) {
+			sample.at = prev.at
 		}
+	}
+	return sample
+}
 
-		rank := 1
-		ipText := ipAddr.String()
-		if ip4 := ipAddr.To4(); ip4 != nil {
-			rank = 3
-			ipText = ip4.String()
-		} else if !ipAddr.IsLinkLocalUnicast() {
-			rank = 2
-		}
+func (n neighEvidence) stronger(other neighEvidence) bool {
+	if n.confirmed != other.confirmed {
+		return n.confirmed
+	}
+	if !n.at.Equal(other.at) {
+		return n.at.After(other.at)
+	}
+	// NUD 状态从 REACHABLE 到 PROBE 的数值由小到大，确认时刻相同优先可达。
+	return n.state < other.state
+}
 
-		prev, seen := byMAC[mac]
-		if !seen {
-			order = append(order, mac)
-			byMAC[mac] = neighBestCandidate{
-				bestIP:        ipText,
-				ipRank:        rank,
-				bestIPSeenSec: seenSec,
-				linkLocalOnly: rank == 1,
-				seenSec:       seenSec,
-			}
+func selectUsableNeighByMAC(snapshot neighSnapshot, devices map[string]any, now time.Time, nowSec int64) map[string]neighBestCandidate {
+	// 同一地址不能重复分给不同设备。新鲜设备表优先，内核候选打平则不推断。
+	owners := make(map[string]string, len(snapshot))
+	for key, sample := range snapshot {
+		age := now.Sub(sample.at)
+		if age < 0 || age > neighStaleMaxConfirmedAgo || (sample.state&neigh.NUDStale != 0 && age == neighStaleMaxConfirmedAgo) {
 			continue
 		}
-		if seenSec > prev.seenSec {
-			prev.seenSec = seenSec
+		if old, ok := owners[key.ip]; ok && old != key.mac {
+			owners[key.ip] = ""
+		} else {
+			owners[key.ip] = key.mac
 		}
-		if rank > prev.ipRank || (rank == prev.ipRank && seenSec > prev.bestIPSeenSec) {
-			prev.bestIP = ipText
-			prev.ipRank = rank
-			prev.bestIPSeenSec = seenSec
-			prev.linkLocalOnly = rank == 1
+	}
+	for rawMAC, raw := range devices {
+		dm, ok := raw.(map[string]any)
+		if !ok {
+			continue
 		}
+		ip := net.ParseIP(stringFieldValue(dm["ip"]))
+		if ip == nil {
+			continue
+		}
+		addr := ip.String()
+		owner := owners[addr]
+		if owner == "" || !isDeviceEntryOnline(dm, addr, nowSec, false) {
+			continue
+		}
+		mac := stringFieldValue(dm["mac"])
+		if mac == "" {
+			mac = strings.TrimSpace(rawMAC)
+		}
+		if !strings.EqualFold(mac, owner) {
+			delete(owners, addr)
+		}
+	}
+	byMAC := make(map[string]neighBestCandidate, len(owners))
+	for ip, mac := range owners {
+		if mac == "" {
+			continue
+		}
+		sample := snapshot[neighAddress{mac, ip}]
+		prev := byMAC[mac]
+		// 同种地址按最近确认、状态、地址顺序选，消除内核返回顺序的影响。
+		if sample.rank > prev.best.rank || (sample.rank == prev.best.rank &&
+			(sample.stronger(prev.best) || (!prev.best.stronger(sample) && ip < prev.bestIP))) {
+			prev.bestIP, prev.best = ip, sample
+		}
+		prev.seenSec = max(prev.seenSec, sample.at.Unix())
 		byMAC[mac] = prev
 	}
-	return byMAC, order
+	return byMAC
 }
 
 func neighLastSeenSec(v any) (int64, bool) {
