@@ -37,6 +37,11 @@ if [ -z "$TC_BIN" ]; then
     [ -z "$TC_BIN" ] && TC_BIN=$(command -v tc 2>/dev/null || echo tc)
 fi
 tc() { "$TC_BIN" "$@"; }
+if [ -f "${0%/*}/tc_ownership.sh" ]; then
+    . "${0%/*}/tc_ownership.sh"
+else
+    . "$HNC_DIR/bin/tc_ownership.sh"
+fi
 
 if [ -f "$HNC_DIR/bin/hnc_constants.sh" ]; then
     . "$HNC_DIR/bin/hnc_constants.sh"
@@ -65,6 +70,7 @@ INNER_PREF_ALL_V6=10
 mkdir -p "$HNC_DIR/logs" "$RUN" 2>/dev/null
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)] $*" >> "$LOG" 2>/dev/null; }
 
+log_error() { log "ERROR: $*"; }
 class_for_mid() { if [ "$1" = "1" ]; then echo 100; else printf '%d' "$1"; fi; }
 child_minor() { printf '%x' $((0xa000 + $1 * 4 + $2)); }
 leaf_major() { printf '%x' $((0xb000 + $1 * 4 + $2)); }
@@ -121,131 +127,54 @@ restore_applim_default_child() {
 }
 
 AQ_LOCK="$RUN/app_qos.lock"
+GATE_LOCK_DIR="$RUN/lock/gate"
 aq_lock() {
-    [ "${HNC_APP_QOS_LOCK_HELD:-}" = "$$" ] && return 0
-    local _n=0 _lp _ts _now
-    while ! mkdir "$AQ_LOCK" 2>/dev/null; do
-        _lp=$(cat "$AQ_LOCK/pid" 2>/dev/null)
-        _ts=$(cat "$AQ_LOCK/ts" 2>/dev/null)
-        _now=$(date +%s 2>/dev/null || echo 0)
-        if [ -n "$_lp" ] && ! kill -0 "$_lp" 2>/dev/null; then
-            rm -rf "$AQ_LOCK" 2>/dev/null
-            continue
+    local attempt=0 now
+    while [ "$attempt" -lt 50 ]; do
+        now=$(date +%s 2>/dev/null) || return 1
+        if mkdir "$AQ_LOCK" 2>/dev/null || { tc_lock_reclaim "$AQ_LOCK" "$now" legacy && mkdir "$AQ_LOCK" 2>/dev/null; }; then
+            _AQ_LOCK_OWNER="$$ app_qos $now"
+            if ! printf '%s\n' "$_AQ_LOCK_OWNER" > "$AQ_LOCK/owner"; then
+                rm -f "$AQ_LOCK/owner"
+                rmdir "$AQ_LOCK" 2>/dev/null
+                return 1
+            fi
+            return 0
         fi
-        case "$_ts:$_now" in
-            *[!0-9:]*|:*) ;;
-            *) [ "$_ts" -gt 0 ] && [ $((_now - _ts)) -ge 30 ] && rm -rf "$AQ_LOCK" 2>/dev/null && continue ;;
-        esac
-        _n=$((_n + 1))
-        [ "$_n" -ge 50 ] && return 1
-        usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1
+        attempt=$((attempt+1))
+        usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || { [ "$attempt" -ge 5 ] && break; sleep 1; }
     done
-    echo "$$" > "$AQ_LOCK/pid" 2>/dev/null
-    date +%s > "$AQ_LOCK/ts" 2>/dev/null
-    export HNC_APP_QOS_LOCK_HELD=$$
-    return 0
+    return 1
 }
+
 aq_unlock() {
-    if [ "$(cat "$AQ_LOCK/pid" 2>/dev/null)" = "$$" ]; then
-        rm -rf "$AQ_LOCK" 2>/dev/null
-        unset HNC_APP_QOS_LOCK_HELD
+    if [ -n "${_AQ_LOCK_OWNER:-}" ] && [ "$(cat "$AQ_LOCK/owner" 2>/dev/null)" = "$_AQ_LOCK_OWNER" ]; then
+        rm -f "$AQ_LOCK/owner" && rmdir "$AQ_LOCK" 2>/dev/null
+        unset _AQ_LOCK_OWNER
     fi
 }
 
-# ── 五锁统一协议: 变更内核 tc 队列树前协调获取 run/tc_action.lock ──
-TC_ACTION_LOCK="$RUN/tc_action.lock"
-GATE_LOCK_DIR="$RUN/lock/gate"
-_AQ_TC_LOCK_OWNED=0
-_AQ_TC_LOCK_REENTRANT=0
-
-_aq_gate_held_by_self() {
-    [ -n "${HNC_GATE_HELD:-}" ] || return 1
-    [ -d "$GATE_LOCK_DIR" ] || return 1
-    [ "$(cat "$GATE_LOCK_DIR/pid" 2>/dev/null)" = "$HNC_GATE_HELD" ]
+aq_gate_ready() {
+    [ ! -d "$GATE_LOCK_DIR" ] && return 0
+    [ -n "${HNC_GATE_HELD:-}" ] && tc_pid_live "$HNC_GATE_HELD" &&
+        [ "$(cat "$GATE_LOCK_DIR/pid" 2>/dev/null)" = "$HNC_GATE_HELD" ]
 }
 
 aq_tc_lock() {
-    [ "$_AQ_TC_LOCK_OWNED" = 1 ] && return 0
-    [ "$_AQ_TC_LOCK_REENTRANT" = 1 ] && return 0
-    if [ -n "${HNC_TC_LOCK_HELD:-}" ] && [ -d "$TC_ACTION_LOCK" ]; then
-        local _cur_pid
-        _cur_pid=$(awk '{print $1}' "$TC_ACTION_LOCK/owner" 2>/dev/null)
-        if [ "$_cur_pid" = "$HNC_TC_LOCK_HELD" ]; then
-            _AQ_TC_LOCK_REENTRANT=1
-            return 0
+    local attempt=0
+    while [ "$attempt" -lt 40 ]; do
+        if aq_gate_ready && tc_lock_enter app_qos; then
+            aq_gate_ready && return 0
+            tc_lock_release || return 1
         fi
-    fi
-    rm -rf "$TC_ACTION_LOCK".stale.* 2>/dev/null || true
-    local _round=0 _now _owner _opid _ots _age _reclaim _grave _gp
-    while [ "$_round" -lt 40 ]; do
-        if [ -d "$GATE_LOCK_DIR" ] && ! _aq_gate_held_by_self; then
-            if [ "$_round" -ge 20 ]; then
-                _gp=$(cat "$GATE_LOCK_DIR/pid" 2>/dev/null)
-                if [ -n "$_gp" ] && ! kill -0 "$_gp" 2>/dev/null; then
-                    rm -f "$GATE_LOCK_DIR/depth" "$GATE_LOCK_DIR/pid" 2>/dev/null
-                    rmdir "$GATE_LOCK_DIR" 2>/dev/null || true
-                fi
-            fi
-            _round=$((_round + 1))
-            usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || { [ "$_round" -ge 4 ] && break; sleep 1; }
-            continue
-        fi
-        _now=$(date +%s 2>/dev/null || echo 0)
-        if mkdir "$TC_ACTION_LOCK" 2>/dev/null; then
-            echo "$$ app_qos $_now" > "$TC_ACTION_LOCK/owner" 2>/dev/null || true
-            if [ -d "$GATE_LOCK_DIR" ] && ! _aq_gate_held_by_self; then
-                rm -rf "$TC_ACTION_LOCK" 2>/dev/null || true
-                _round=$((_round + 1))
-                usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || { [ "$_round" -ge 4 ] && break; sleep 1; }
-                continue
-            fi
-            export HNC_TC_LOCK_HELD="$$"
-            _AQ_TC_LOCK_OWNED=1
-            return 0
-        fi
-        _owner=$(cat "$TC_ACTION_LOCK/owner" 2>/dev/null)
-        _opid=$(printf '%s' "$_owner" | awk '{print $1}')
-        _ots=$(printf '%s' "$_owner" | awk '{print $3}')
-        case "$_ots" in ''|*[!0-9]*) _ots=0 ;; esac
-        if [ "$_ots" -le 0 ]; then
-            _ots=$(stat -c %Y "$TC_ACTION_LOCK" 2>/dev/null || echo 0)
-        fi
-        _age=$((_now - _ots))
-        _reclaim=0
-        if [ -n "$_opid" ] && kill -0 "$_opid" 2>/dev/null; then
-            [ "$_age" -ge 90 ] 2>/dev/null && _reclaim=1
-        else
-            [ "$_age" -ge 25 ] 2>/dev/null && _reclaim=1
-        fi
-        if [ "$_reclaim" = 1 ]; then
-            _grave="${TC_ACTION_LOCK}.stale.$$.$_now"
-            if mv "$TC_ACTION_LOCK" "$_grave" 2>/dev/null; then
-                rm -rf "$_grave" 2>/dev/null || true
-                continue
-            fi
-        fi
-        _round=$((_round + 1))
-        usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || { [ "$_round" -ge 4 ] && break; sleep 1; }
+        attempt=$((attempt+1))
+        usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || { [ "$attempt" -ge 4 ] && break; sleep 1; }
     done
     return 1
 }
 
 aq_tc_unlock() {
-    if [ "$_AQ_TC_LOCK_REENTRANT" = 1 ]; then
-        _AQ_TC_LOCK_REENTRANT=0
-        return 0
-    fi
-    [ "$_AQ_TC_LOCK_OWNED" = 1 ] || return 0
-    _AQ_TC_LOCK_OWNED=0
-    if [ -d "$TC_ACTION_LOCK" ]; then
-        local _opid
-        _opid=$(awk '{print $1}' "$TC_ACTION_LOCK/owner" 2>/dev/null)
-        if [ -z "$_opid" ] || [ "$_opid" = "$$" ]; then
-            rm -rf "$TC_ACTION_LOCK" 2>/dev/null || true
-        fi
-    fi
-    unset HNC_TC_LOCK_HELD
-    return 0
+    tc_lock_release || log_error "owner changed or unavailable; preserved tc_action.lock"
 }
 
 teardown_dev() {
@@ -714,7 +643,7 @@ if [ "${NDEV:-0}" -eq 0 ] && [ ! -f "$STATE" ]; then
     exit 0
 fi
 
-aq_lock || exit 0
+aq_lock || exit 12
 trap 'aq_tc_unlock; aq_unlock' EXIT
 trap 'aq_tc_unlock; aq_unlock; trap - EXIT; exit 143' TERM
 trap 'aq_tc_unlock; aq_unlock; trap - EXIT; exit 130' INT
@@ -735,7 +664,7 @@ fi
 if [ "$TC_OK" != 1 ]; then
     if ! aq_tc_lock; then
         log "WARN: tc_action.lock busy, deferring app_qos tc rebuild"
-        exit 0
+        exit 12
     fi
     OLD_STATE=$(cat "$STATE" 2>/dev/null)
     : > "$STATE.tmp"

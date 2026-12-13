@@ -1973,19 +1973,19 @@ _hnc_clsact_enabled() {
 }
 
 _hnc_install_clsact_bpf() {
-    local iface="$1"
+    local iface="$1" rc=0
     _hnc_clsact_enabled "$iface" || return 0
-    if "${HNC_DIR:-/data/local/hnc}/bin/hnc_clsact_ctl" install "$iface" >> "$LOG" 2>&1; then
-        log "clsact BPF installed at pref 1 on $iface"
-        # filter 建好(或已在)后把 ip→mark 灌进 map
-        sh "${HNC_DIR:-/data/local/hnc}/bin/hnc_clsact_sync.sh" >> "$LOG" 2>&1 || true
-    else
-        log "WARN: clsact BPF install failed on $iface (see $LOG)"
-    fi
+    # guard 在自身锁内检查代次、安装、同步和读回。避免单独调用 ctl
+    # 绕过 guard 的资源登记。本优化失败不改变已经核验的 IFB 结果。
+    sh "$HNC_DIR/bin/hnc_offload_guard.sh" clsact_repair "$iface" >> "$LOG" 2>&1 || rc=$?
+    case "$rc" in
+        0) log "clsact BPF verified on $iface" ;;
+        8) log "WARN: clsact BPF ingress only on $iface" ;;
+        *) log "WARN: clsact BPF repair on $iface failed (rc=$rc)" ;;
+    esac
+    return 0
 }
 
-# HNC-07: 恢复完成通知 —— 只写标记, 由 HTTPD 低频轮询消费并执行统一恢复收尾
-# (重放动态带宽仲裁结果 + 读回核验)。绝不回调 tc_manager.sh restore, 避免重复重建或递归。
 _hnc_mark_restore_done() {
     local _rd_iface=$1 _rd_idx _rd_epoch
     [ -n "$_rd_iface" ] || return 0
@@ -2764,117 +2764,22 @@ cleanup_tc() {
     return 0
 }
 
-TC_ACTION_LOCK="$HNC_DIR/run/tc_action.lock"
-TC_ACTION_STALE_SEC=25
-TC_ACTION_LEASE_MAX_SEC=90
-
-_TC_LOCK_REENTRANT=0
 tc_action_lock() {
-    if [ -n "${HNC_TC_LOCK_HELD:-}" ] && [ -d "$TC_ACTION_LOCK" ]; then
-        local _cur_pid
-        _cur_pid=$(awk '{print $1}' "$TC_ACTION_LOCK/owner" 2>/dev/null)
-        if [ "$_cur_pid" = "$HNC_TC_LOCK_HELD" ]; then
-            _TC_LOCK_REENTRANT=1
-            return 0
-        fi
-    fi
-    mkdir -p "$HNC_DIR/run" 2>/dev/null || true
-    # v5.9.1: 清理 mv 抢占后可能残留的 stale 坟场目录(mv 与 rm 之间被
-    # SIGKILL 的极端情况),防 run/ 下堆积。
-    rm -rf "$TC_ACTION_LOCK".stale.* 2>/dev/null || true
-    local now old age owner owner_pid
-    now=$(date +%s 2>/dev/null || echo 0)
-    if mkdir "$TC_ACTION_LOCK" 2>/dev/null; then
-        echo "$$ $1 $now" > "$TC_ACTION_LOCK/owner" 2>/dev/null || true
-        export HNC_TC_LOCK_HELD="$$"
-        return 0
-    fi
-    owner=$(cat "$TC_ACTION_LOCK/owner" 2>/dev/null)
-    owner_pid=$(echo "$owner" | awk '{print $1}')
-    old=$(echo "$owner" | awk '{print $3}')
-    # mkdir 与写 owner 之间有窗口，Go 原生路径也使用该目录。
-    # 无时间戳时按目录 mtime 判断，不能把刚建的新锁立即抢走。
-    case "$old" in
-        ''|0|*[!0-9]*) old=$(stat -c %Y "$TC_ACTION_LOCK" 2>/dev/null) || old=$now ;;
-    esac
-    case "$old" in ''|*[!0-9]*) old=$now ;; esac
-    age=$((now - old))
-    if [ -n "$owner_pid" ] && kill -0 "$owner_pid" 2>/dev/null; then
-        # 持有者活着: 租约内 → busy;租约过期(不续租,视为 hung)→ 回收
-        if [ "$age" -lt "$TC_ACTION_LEASE_MAX_SEC" ] 2>/dev/null; then
-            [ "${2:-}" = quiet ] || log "tc_action_lock: busy owner=${owner} requester=$1"
-            echo "TC_ACTION_BUSY=1"
-            return 1
-        fi
-        log_error "tc_action_lock: owner pid=$owner_pid alive but lease expired age=${age}s (no renewal); reclaim"
-    else
-        # 持有者已死或 owner 文件缺失: 按 25s 回收
-        if [ "$age" -lt "$TC_ACTION_STALE_SEC" ] 2>/dev/null; then
-            [ "${2:-}" = quiet ] || log "tc_action_lock: busy (dead-owner grace) owner=${owner} requester=$1"
-            echo "TC_ACTION_BUSY=1"
-            return 1
-        fi
-        log_error "tc_action_lock: stale lock age=${age}s owner=${owner}; reclaim"
-    fi
-    # v5.9.1 P1: 陈旧回收用 mv 原子抢占。原 `rm -rf`+`mkdir` 非互斥 —— 两个
-    # racer 都过陈旧判定时,后到的 rm -rf 会删掉先到者刚建的新锁,双方 mkdir
-    # 均成功 → 双持有并发改 tc 树。rename(2) 同目录原子,只有一个 racer 能把
-    # 陈旧目录搬到自己的私有名字下,失败者源已不存在,落回 busy。
-    _stale_grave="${TC_ACTION_LOCK}.stale.$$.$now"
-    if ! mv "$TC_ACTION_LOCK" "$_stale_grave" 2>/dev/null; then
-        log "tc_action_lock: reclaim lost race owner=${owner} requester=$1"
+    tc_lock_enter "$1" && return 0
+    if [ "${2:-}" != quiet ]; then
+        log "tc_action_lock: busy requester=$1"
         echo "TC_ACTION_BUSY=1"
-        return 1
     fi
-    rm -rf "$_stale_grave" 2>/dev/null || true
-    if mkdir "$TC_ACTION_LOCK" 2>/dev/null; then
-        echo "$$ $1 $now" > "$TC_ACTION_LOCK/owner" 2>/dev/null || true
-        export HNC_TC_LOCK_HELD="$$"
-        return 0
-    fi
-    log "tc_action_lock: busy owner=${owner} requester=$1"
-    echo "TC_ACTION_BUSY=1"
     return 1
 }
 
-# v5.9.0: 长操作(restore)在循环内周期续租,配合上面的三态判定。
-# v5.9.1 P1: 续租必须校验属主 —— 锁被陈旧回收(活着但 90s 未续租的 hung
-# 场景)交给别人后,老 restore 醒来不得覆写新持有者的 owner 静默偷回锁;
-# 第 2 字段 requester 原样保留(不再硬编码 restore 污染 busy 日志)。
-# 返回: 0=续租成功(仍是自己的锁) / 1=锁已易主或已消失(调用方必须中止)。
+# 存活不超时，因此恢复循环只需确认仍持有同一把锁，无需覆盖 owner。
 tc_action_lock_renew() {
-    local owner owner_pid owner_req now
-    [ -d "$TC_ACTION_LOCK" ] || return 1
-    owner=$(cat "$TC_ACTION_LOCK/owner" 2>/dev/null)
-    [ -n "$owner" ] || return 1
-    owner_pid=$(echo "$owner" | awk '{print $1}')
-    owner_req=$(echo "$owner" | awk '{print $2}')
-    [ "$owner_pid" = "$$" ] || return 1
-    [ -n "$owner_req" ] || owner_req=restore
-    now=$(date +%s 2>/dev/null || echo 0)
-    echo "$$ $owner_req $now" > "$TC_ACTION_LOCK/owner" 2>/dev/null || return 1
-    return 0
+    tc_lock_verify
 }
 
-# v5.9.1 P1: 只有属主能释放。锁已易主时仅告警不删 —— 删了会把新属主的
-# 临界区一起打开,比"漏删一次由 25s/90s 陈旧回收兜底"危险得多。
-# rc 刻意保持 0: dispatcher 各分支依赖 unlock 不干扰 exit $rc 传播。
 tc_action_unlock() {
-    local owner owner_pid
-    if [ "${_TC_LOCK_REENTRANT:-0}" = "1" ]; then
-        _TC_LOCK_REENTRANT=0
-        return 0
-    fi
-    [ -d "$TC_ACTION_LOCK" ] || return 0
-    owner=$(cat "$TC_ACTION_LOCK/owner" 2>/dev/null)
-    owner_pid=$(echo "$owner" | awk '{print $1}')
-    if [ -n "$owner_pid" ] && [ "$owner_pid" != "$$" ]; then
-        log_error "tc_action_unlock: lock now owned by pid=$owner_pid (self=$$); refuse to release"
-        return 0
-    fi
-    rm -rf "$TC_ACTION_LOCK" 2>/dev/null || true
-    unset HNC_TC_LOCK_HELD
-    return 0
+    tc_lock_release || log_error "tc_action_unlock: owner changed or unavailable; preserved lock"
 }
 
 # 交互操作短暂退避，允许并发的原生限速或恢复完成。只有最终失败才
