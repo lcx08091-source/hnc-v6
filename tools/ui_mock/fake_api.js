@@ -241,7 +241,8 @@
     var e = effective(d), t = now(), isOn = isDevActive(d);
     var r = {
       mac: d.mac, ip: d.ip, hostname: d.hostname, hostname_src: d.hostname_src, vendor: d.vendor, iface: d.sim ? 'sim' : IFACE,
-      sim: !!d.sim, status: d.status, online: isOn, last_seen: isOn ? t - 1 - (hashStr(d.mac) % 3) : (d.last_seen || t - 60),
+      sim: !!d.sim, status: d.status, online: isOn, last_seen: isOn ? t - 1 - (hashStr(d.mac) % 3) : (d.last_seen || T - 60),
+      cleanup_has_entry: hasCleanupEntry(d),
       rx_bps: isOn ? d.cur[0] : 0, tx_bps: isOn ? d.cur[1] : 0, rx_bytes: round(d.rx_bytes), tx_bytes: round(d.tx_bytes),
       randomized_mac: !!d.randomized_mac, mark_id: d.mark_id,
       limit_enabled: d.limit_enabled !== false && (d.down_mbps > 0 || d.up_mbps > 0), down_mbps: d.down_mbps, up_mbps: d.up_mbps,
@@ -284,11 +285,16 @@
         JSON.stringify(d.quota || ''), JSON.stringify(d.schedule || ''), JSON.stringify(d.app_time_limits), JSON.stringify(d.category_blocks), d.merge_suggestion ? 1 : 0, schedIdx(d)].join('|');
     }).join('#') + '@' + JSON.stringify(ALIASES)).toString(16) + 'c0ffee';
   }
+  // 演示快照仅用于本地预览，不依赖实时速率或时间。
+  function hasCleanupEntry(d) {
+    return !!(d.down_mbps || d.up_mbps || d.delay_ms || d.jitter_ms || d.loss_pct || d.sqm_enabled || d.whitelist || d.app_qos);
+  }
+  function previewRevision() { return ('0'.repeat(64) + devSig()).slice(-64); }
   function devicesPayload() {
     stepRates();
     var simOn = !!(SIM && SIM.enabled);
     var rows = visibleDevs().sort(function (a, b) { return ipNum(a.ip) - ipNum(b.ip); }).map(devRow);
-    return { devices: rows, whitelist_mode: CFG.whitelist_mode, remote_enabled: CFG.remote_enabled, sim: simOn, sim_active: simOn, hotspot_active: MOCK_HS_ACTIVE, hotspot_iface: MOCK_HS_ACTIVE ? IFACE : (simOn ? 'sim' : ''), hotspot_ip: MOCK_HS_ACTIVE ? GW : '', devices_sig: devSig() };
+    return { devices: rows, cleanup_revision: previewRevision(), whitelist_mode: CFG.whitelist_mode, remote_enabled: CFG.remote_enabled, sim: simOn, sim_active: simOn, hotspot_active: MOCK_HS_ACTIVE, hotspot_iface: MOCK_HS_ACTIVE ? IFACE : (simOn ? 'sim' : ''), hotspot_ip: MOCK_HS_ACTIVE ? GW : '', devices_sig: devSig() };
   }
   function liveSummary() {
     stepRates();
@@ -1636,14 +1642,25 @@
     refresh: function () { return 'scan ok · ' + DEVS.filter(function (d) { return d.online; }).length + ' online'; },
     cleanup_rules: function () { DEVS.forEach(function (d) { d.down_mbps = d.up_mbps = d.delay_ms = d.jitter_ms = d.loss_pct = 0; d.limit_enabled = false; d.status = 'allowed'; d.blocks = []; }); if (typeof V6_LG_STATE === 'object') { V6_LG_STATE.blocked_set = {}; V6_LG_STATE.undo_stack = []; } if (typeof V6_EXP_STATE === 'object') V6_EXP_STATE.forced_macs = []; if (typeof V6_SC_STATE === 'object') V6_SC_STATE.frozen_rules = []; return ''; },
     cleanup_offline_devices: function (p) {
-      var inc = bool(p.include_rules), rm = 0, kept = 0;
-      DEVS = DEVS.filter(function (d) {
-        if (d.online) return true;
-        var rule = d.status === 'blocked' || d.down_mbps || d.up_mbps || d.delay_ms;
-        if (rule && !inc) { kept++; return true; }
-        rm++; return false;
+      var inc = p.include_rules === '1', ids = String(p.targets || '').split(',');
+      if (p.revision !== previewRevision() || ids.length > 128 || (!inc && p.include_rules !== '0') ||
+          ids.some(function (m, i) { var d = dev(m); return !d || d.mac !== m || d.sim || ids.indexOf(m) !== i; })) throw err('请重新核对设备', 409);
+      if (inc && (!MOCK_HS_ACTIVE || SIM.enabled)) throw err('请开启热点并退出模拟', 409);
+      var dt = { ok: true, removed: 0, hidden: [], rules_removed: 0, kept_with_rules: 0, skipped_online: 0, protected: 0 };
+      ids.forEach(function (m) {
+        var d = dev(m);
+        if (isDevActive(d)) { dt.skipped_online++; return; }
+        if (hasCleanupEntry(d) && !inc) { dt.kept_with_rules++; return; }
+        if (d.status === 'blocked' || d.whitelist || d.app_qos || d.sqm_enabled || d.delay_ms || d.jitter_ms || d.loss_pct ||
+            d.quota || d.schedule || d.app_time_limits.length || d.category_blocks.length || d.blocks.length ||
+            APP_LIMITS.some(function (x) { return x.mac === m; })) { dt.protected++; return; }
+        if (hasCleanupEntry(d)) {
+          if (dt.rules_removed >= 4) throw err('演示已处理 4 台，请刷新核对', 409, { status: 'partial' });
+          ACT.rule_clear({ mac: m }); dt.rules_removed++;
+        }
+        dt.hidden.push(m); dt.removed++;
       });
-      return J({ ok: true, removed: rm, kept_with_rules: kept, skipped_online: DEVS.filter(function (d) { return d.online; }).length });
+      return J(dt);
     },
     alert_mark_seen: function (p) { var ids = String(p.ids || '').split(','); ALERTS.forEach(function (a) { if (ids.indexOf(String(a.id)) >= 0) a.seen = true; }); return ''; },
     alert_dismiss_all: function () { ALERTS.forEach(function (a) { a.seen = true; }); return ''; },
@@ -2046,6 +2063,7 @@
     var name = body && body.action, p = (body && body.params) || {}, fn = name ? ACT[name] : null;
     if (!fn) throw err('unknown action', 400, { detail: String(name || '') });
     var det = fn(p);
+    if (name === 'cleanup_offline_devices') return { ok: true, status: 'verified', steps: { cleanup: 'verified' }, detail: det };
     if (name === 'dpi_eval_clear') return { ok: true, status: 'verified', steps: { data: 'verified', run: 'verified', cache: 'verified' } };
     if (/^(whitelist_set|device_whitelist_set|quic_block_set|encdns_set|conn_block_add|conn_block_del|category_block_set|app_time_limit_set|app_time_limit_del)$/.test(name)) {
       var waitForHotspot = !MOCK_HS_ACTIVE && (name === 'whitelist_set' || name === 'quic_block_set') && bool(p.enabled);

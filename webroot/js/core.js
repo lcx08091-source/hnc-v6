@@ -817,7 +817,7 @@ var syncWriteLabels = {
   delay_set: '弱网设置', delay_clear: '清除弱网', rule_sqm: '低延迟模式',
   encdns_set: '加密 DNS', conn_block_add: '连接封锁', conn_block_del: '解除连接封锁',
   app_time_limit_set: '应用时长设置', app_time_limit_del: '清除应用时长', category_block_set: '应用分类设置',
-  device_merge: '设备合并', device_unmerge: '设备拆分', hotspot_stop: '关闭热点', cleanup_rules: '规则撤销', dpi_rebind: 'DPI 接口重绑',
+  device_merge: '设备合并', device_unmerge: '设备拆分', hotspot_stop: '关闭热点', cleanup_offline_devices: '清理离线设备', cleanup_rules: '规则撤销', dpi_rebind: 'DPI 接口重绑',
   '/api/leakguard/block-domain': '访问规则设置', '/api/leakguard/undo-block': '撤销访问规则',
   '/api/v6/update_leash': '后台更新限幅', '/api/backup': '配置恢复', '/api/restore': '配置恢复', '/api/v6/native_subtrees': '分流规则重放'
 };
@@ -827,13 +827,14 @@ function syncWriteBudget(key, body) {
   var scope = String(body && body.target_scope || '').toLowerCase().trim();
   var seconds = 95;
   if (key === '/api/backup' || key === '/api/restore' || key === 'device_merge' || key === 'device_unmerge') seconds = 425;
+  else if (key === 'cleanup_offline_devices') seconds = 37;
   else if (key === 'client_isolation_set' || key === 'rmac_policy_set') seconds = 52;
   else if (key === 'delay_set' || key === 'delay_clear' || key === 'rule_sqm') seconds = 125;
   else if (key === '/api/v6/native_subtrees') seconds = 175;
   else if ((key === '/api/leakguard/block-domain' && scope === 'both') ||
            (key === '/api/leakguard/undo-block' && (!scope || scope === 'both'))) seconds = 185;
   else if (/^(webui_access_set|whitelist_set|device_whitelist_set|dpi_rebind|hotspot_stop)$/.test(key)) seconds = 50;
-  var margin = seconds === 50 ? 2 : (seconds === 52 || seconds === 95) ? 3 : 5;
+  var margin = seconds === 50 ? 2 : (seconds === 37 || seconds === 52 || seconds === 95) ? 3 : 5;
   return { label: syncWriteLabels[key], maxTime: seconds, timeout: (seconds + margin) * 1000 };
 }
 function syncBusyError(label) {
@@ -1276,6 +1277,7 @@ function mapDevice(d) {
     lastSeen: (typeof d.last_seen === 'number' || typeof d.last_seen === 'string') &&
       /^[1-9]\d{9}$/.test(String(d.last_seen)) ? Number(d.last_seen) : 0,
     lastSeenSource: d.last_seen_source === 'rule' ? 'rule' : 'observed',
+    cleanupHasEntry: d.cleanup_has_entry === true,
     blocked: d.status === 'blocked', online: (active || d.sim === true) && d.online === true,
     down: limitEnabled ? num(d.down_mbps) : 0, up: limitEnabled ? num(d.up_mbps) : 0,
     targetUp: limitEnabled ? num(d.limit_target_up_mbps) : 0,
@@ -1403,20 +1405,41 @@ function loadLive(guardGen, requireFresh) {
     return l;
   });
 }
-function loadDevices(guardGen) {
+// 隐藏标记只在当前文档内有效。重连、新规则或离开完整快照后不再沿用。
+function activeOfflineMarks(marks) {
+  var keep = Object.create(null);
+  S.devices.forEach(function (d) {
+    var mark = marks[d.mac];
+    if (!mark || d.online || d.sim || d.cleanupHasEntry || d.hasRule || d.appQos || d.atl.length || d.cblocks.length) return;
+    if (d.eff && (d.eff.blocked || d.eff.down_mbps > 0 || d.eff.up_mbps > 0)) return;
+    if (d.lastSeenSource === 'observed' && d.lastSeen > mark.seen) return;
+    keep[d.mac] = mark;
+  });
+  (S.appLimits || []).forEach(function (rule) { if (rule) delete keep[String(rule.mac || '').toLowerCase()]; });
+  return Object.keys(keep).length ? keep : null;
+}
+function loadDevices(guardGen, requireSnapshot) {
   var gen = guardGen == null ? api.writeGen : guardGen;
-  if (deviceRead && deviceRead.gen === gen) return deviceRead.promise;
+  // 清理只接受本次完整接口实际采纳的原始回包，不以缓存或聚合简表代替。
+  function result(slot) {
+    if (!requireSnapshot) return slot.promise;
+    return slot.promise.then(function (list) {
+      return list === S.devices && slot.seq === S.devicesReadSeq && !S.devicesStale && !S.rulesStale ? slot.payload || null : null;
+    });
+  }
+  if (deviceRead && deviceRead.gen === gen) return result(deviceRead);
   var accept = statusReader(gen), request = deviceRead = { gen: gen };
   var finish = function () { if (deviceRead === request) deviceRead = null; };
   request.promise = api.get('/api/devices', null, { timeout: 8000 }).then(function (r) {
     if (!accept('devicesReadSeq')) return S.devices;
+    request.payload = r; request.seq = S.devicesReadSeq;
     return applyDevices(r);
   }, function (e) {
     if (!accept('devicesReadSeq')) return S.devices;
     deviceSnapshotError(null);
     throw e;
   }).then(function (v) { finish(); return v; }, function (e) { finish(); throw e; });
-  return request.promise;
+  return result(request);
 }
 function applyDevices(r) {
   if (!r || !Array.isArray(r.devices) || r.devices_available === false || r.rules_available === false ||
@@ -1441,6 +1464,7 @@ function applyDevices(r) {
     });
   }
   S.devLoaded = true;
+  if (S.hiddenOffline) S.hiddenOffline = activeOfflineMarks(S.hiddenOffline);
   S.devicesStale = S.rulesStale = false;
   // MAC 轮换、地址变化或模拟状态切换后，不可重用上一个地址的连接明细。
   if (S.conn) {
@@ -1608,6 +1632,7 @@ function loadAppLimits(guardGen) {
     S.appLimitsStale = !r || !Array.isArray(r.items) || r.ok === false;
     if (S.appLimitsStale) return S.appLimits;
     S.appLimits = r.items;
+    if (S.hiddenOffline) S.hiddenOffline = activeOfflineMarks(S.hiddenOffline);
     // 逃生口「包含共享 CDN IP」; 旧后端没有这个字段 → 设置里不显示开关
     S.appLimitSharedKnown = !!(r && typeof r.include_shared_ips === 'boolean');
     S.appLimitShared = !!(r && r.include_shared_ips === true);
@@ -1788,6 +1813,7 @@ function patchVectorDevicesInPlace(arr) {
     d.ip = vd.ip || '';
     var isSim = d.sim === true || vd.sim === true;
     d.online = (active || isSim) && vd.online === true;
+    if (S.hiddenOffline && (vd.online || vd.cleanup_has_entry === true || vd.limit_enabled === true || vd.status === 'blocked')) delete S.hiddenOffline[mk];
     // 简版快照不能覆盖完整规则，变化由签名触发完整拉取。
     d.rx = d.online ? num(vd.rx_bps) : 0;
     d.tx = d.online ? num(vd.tx_bps) : 0;
@@ -1946,6 +1972,7 @@ function applyVectorSyncPayload(r, accept) {
   if (r.app_limits && r.app_limits.ok !== false && (Array.isArray(r.app_limits.items) || Array.isArray(r.app_limits))) {
     S.appLimitsStale = false;
     S.appLimits = Array.isArray(r.app_limits.items) ? r.app_limits.items : r.app_limits;
+    if (S.hiddenOffline) S.hiddenOffline = activeOfflineMarks(S.hiddenOffline);
     if (typeof r.app_limits.include_shared_ips === 'boolean') {
       S.appLimitSharedKnown = true;
       S.appLimitShared = r.app_limits.include_shared_ips === true;
