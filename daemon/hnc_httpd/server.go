@@ -474,6 +474,30 @@ func (s *server) apiDevices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, payload)
 }
 
+// 在线与离线设备共享目标字段。方向由匹配当前代次和目标的执行收据决定，
+// 不再复制上次启动留下的成功标志，也不在高频读取路径执行任何外部命令。
+func mergeDeviceRule(hncDir, mac string, row, rule map[string]any, inactive bool) {
+	for _, k := range []string{"mark_id", "down_mbps", "up_mbps", "delay_ms", "jitter_ms", "loss_pct", "limit_enabled", "sqm_enabled", "whitelist", "app_qos", "apply_error"} {
+		if v, ok := rule[k]; ok {
+			row[k] = v
+		}
+	}
+	row["limit_pending_sync"] = anyToRuleBool(rule["limit_pending_sync"])
+	delete(row, "limit_target_up_mbps")
+	delete(row, "limit_apply_mode")
+	if anyToRuleBool(rule["limit_enabled"]) && numFieldGT0(rule["limit_target_up_mbps"]) {
+		row["limit_target_up_mbps"] = rule["limit_target_up_mbps"]
+		row["limit_apply_mode"] = "down_only"
+	}
+	target, err := savedDelayTarget(rule)
+	row["delay_enabled"] = target.active()
+	mode, pending := "none", err != nil || target.active() || anyToRuleBool(rule["delay_pending_sync"])
+	if !inactive && (pending || rule["delay_enabled"] != nil) {
+		mode, pending = delayDeviceStatus(hncDir, mac, rule)
+	}
+	row["delay_apply_mode"], row["delay_pending_sync"] = mode, pending
+}
+
 func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 	// v5.9.0: lock-free read path (was hotfix5's stateMu.RLock). Each JSON
 	// below is atomically published by its writer (tmp+rename), so this
@@ -494,13 +518,15 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 		devicesRaw = map[string]interface{}{}
 	}
 	devicesMap, _ := devicesRaw.(map[string]interface{})
+	devicesReady := err == nil && devicesMap != nil
 	if devicesMap == nil {
 		log.Printf("apiDevices: devices.json root is not an object, using empty device snapshot")
 		devicesMap = map[string]interface{}{}
 	}
 
-	rulesRaw, _ := s.jsonCache.read(rulesPath)
+	rulesRaw, rulesErr := s.jsonCache.read(rulesPath)
 	rulesMap, _ := rulesRaw.(map[string]interface{})
+	rulesReady := rulesErr == nil && rulesMap != nil
 	if rulesMap == nil {
 		rulesMap = map[string]interface{}{}
 	}
@@ -588,14 +614,7 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 				ruleRaw = deviceRules[macKey]
 			}
 			if rule, ok := ruleRaw.(map[string]interface{}); ok {
-				// v5.11: +whitelist(设备卡的白名单开关回读; 此前从不返回)
-				// v5.30 T4: +app_qos(按应用分优先级)
-				for _, k := range []string{"mark_id", "down_mbps", "up_mbps", "delay_ms",
-					"jitter_ms", "loss_pct", "limit_enabled", "delay_enabled", "sqm_enabled", "whitelist", "app_qos"} {
-					if v, exists := rule[k]; exists {
-						merged[k] = v
-					}
-				}
+				mergeDeviceRule(s.hncDir, macKey, merged, rule, explicitInactive)
 			}
 		}
 		// v5.13: 设备识别结果; hotspotd 没拿到主机名时用 dpid 抓到的(DHCP/mDNS)
@@ -678,13 +697,10 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 			"tx_bps": int64(0),
 		}
 		if rule != nil {
-			// v5.11: 虚行也带 sqm_enabled / whitelist, 离线设备的开关状态不再丢
-			for _, k := range []string{"ip", "mark_id", "down_mbps", "up_mbps", "delay_ms",
-				"jitter_ms", "loss_pct", "limit_enabled", "delay_enabled", "sqm_enabled", "whitelist", "app_qos"} {
-				if v, exists := rule[k]; exists {
-					merged[k] = v
-				}
+			if ip, ok := rule["ip"]; ok {
+				merged["ip"] = ip
 			}
+			mergeDeviceRule(s.hncDir, mac, merged, rule, explicitInactive)
 			// v5.9.1: 虚行补 last_seen —— 前端的"近 N 天活跃"过滤按该字段
 			// 判定,缺失时虚行恒被过滤掉(等价于只看在线)。rules.json 的
 			// last_seen_persist 由 cleanup_stale_rules.sh 维护,是这里唯一
@@ -771,7 +787,14 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 		return false
 	})
 
-	s.limitCtl.annotateDevices(out)   // quota / schedule / effective
+	s.limitCtl.annotateDevices(out, rulesReady)
+	for _, row := range out {
+		if eff, ok := row["effective"].(map[string]any); ok {
+			if err := asString(eff["apply_error"]); err != "" {
+				row["apply_error"] = err
+			}
+		}
+	}
 	s.annotateMacMerge(out, namesMap) // v5.21: randomized_mac / merge_suggestion / merged_into
 	onlineCount := 0
 	for _, d := range out {
@@ -785,10 +808,12 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 		hsActive = true
 	}
 	return http.StatusOK, map[string]interface{}{
-		"devices":        out,
-		"hotspot_active": hsActive,
-		"whitelist_mode": rulesMap["whitelist_mode"],
-		"remote_enabled": rulesMap["remote_enabled"],
+		"devices":           out,
+		"rules_available":   rulesReady,
+		"devices_available": devicesReady,
+		"hotspot_active":    hsActive,
+		"whitelist_mode":    rulesMap["whitelist_mode"],
+		"remote_enabled":    rulesMap["remote_enabled"],
 	}
 }
 

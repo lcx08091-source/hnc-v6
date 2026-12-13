@@ -20,6 +20,7 @@ import (
 )
 
 type jsonCacheEntry struct {
+	file    os.FileInfo
 	modTime time.Time
 	size    int64
 	val     interface{}
@@ -99,7 +100,7 @@ func (c *jsonFileCache) read(path string) (interface{}, error) {
 		return nil, err
 	}
 	c.mu.Lock()
-	if e, ok := c.entries[path]; ok && e.size == st.Size() && e.modTime.Equal(st.ModTime()) {
+	if e, ok := c.entries[path]; ok && e.size == st.Size() && e.modTime.Equal(st.ModTime()) && os.SameFile(e.file, st) {
 		c.mu.Unlock()
 		return e.val, nil
 	}
@@ -129,11 +130,11 @@ func (c *jsonFileCache) read(path string) (interface{}, error) {
 		}
 		return v, nil
 	}
-	if !st2.ModTime().Equal(st.ModTime()) || st2.Size() != st.Size() {
+	if !st2.ModTime().Equal(st.ModTime()) || st2.Size() != st.Size() || !os.SameFile(st, st2) {
 		return v, nil
 	}
 	c.mu.Lock()
-	c.entries[path] = jsonCacheEntry{modTime: st.ModTime(), size: st.Size(), val: v}
+	c.entries[path] = jsonCacheEntry{file: st, modTime: st.ModTime(), size: st.Size(), val: v}
 	c.mu.Unlock()
 	return v, nil
 }

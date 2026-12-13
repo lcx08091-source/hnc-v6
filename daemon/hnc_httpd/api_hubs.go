@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
+	"time"
 )
 
 func captureGETHandlerJSON(fn http.HandlerFunc, target string) map[string]interface{} {
@@ -31,12 +32,18 @@ func snapshotSelfPolicy(s *server) selfStudioPolicy {
 	return studioPolicy
 }
 
+// 缓存只保存原始快照。每次响应按当前时间计算可观测性，避免采集停止后永久显示活跃。
+func (s *server) dpiObservation() map[string]any {
+	raw, _ := s.jsonCache.read(filepath.Join(s.hncDir, "run", "dpi_state.json"))
+	return normalizeDPIState(s.simMergeDPIState(raw), time.Now())
+}
+
 func (s *server) apiAppsOverview(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	dpiRaw, _ := s.jsonCache.read(filepath.Join(s.hncDir, "run", "dpi_state.json"))
+	dpiRaw := s.dpiObservation()
 	fwExcl := loadFlywheelExcludeUser(s.hncDir)
 	usageToday := captureGETHandlerJSON(s.apiAppUsage, "/api/app_usage?days=1")
 	disc := captureGETHandlerJSON(s.apiDiscover, "/api/discover")
@@ -64,7 +71,7 @@ func (s *server) apiRulesHub(w http.ResponseWriter, r *http.Request) {
 	disc := captureGETHandlerJSON(s.apiDiscover, "/api/discover")
 	unk := captureGETHandlerJSON(s.apiDPIUnknown, "/api/dpi_unknown?days=7")
 	rp := captureGETHandlerJSON(s.apiDPIRulepack, "/api/dpi_rulepack")
-	dpiRaw, _ := s.jsonCache.read(filepath.Join(s.hncDir, "run", "dpi_state.json"))
+	dpiRaw := s.dpiObservation()
 	protoCnt := loadPrototypeStore(s.hncDir).AppCount()
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -87,7 +94,7 @@ func (s *server) apiDPICockpit(w http.ResponseWriter, r *http.Request) {
 	if v, err := strconv.Atoi(r.URL.Query().Get("days")); err == nil && (v == 1 || v == 3 || v == 7) {
 		days = v
 	}
-	dpiRaw, _ := s.jsonCache.read(filepath.Join(s.hncDir, "run", "dpi_state.json"))
+	dpiRaw := s.dpiObservation()
 	studio := captureGETHandlerJSON(s.apiSelfStudio, "/api/self/studio")
 	evalDays := days
 	if evalDays == 3 {

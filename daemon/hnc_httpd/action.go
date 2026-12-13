@@ -25,6 +25,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -200,6 +201,12 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// 读到 EOF 才能确认完整请求未超限，也防止执行两个拼接 JSON 的第一条。
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
+		auditLog(s.hncDir, tid, "?", nil, "error", "bad json: trailing data or request too large")
+		writeActionResp(w, http.StatusBadRequest, actionResp{Error: "bad json"})
+		return
+	}
 	if req.Params == nil {
 		req.Params = map[string]string{}
 	}
@@ -217,6 +224,22 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 		writeActionResp(w, http.StatusTooManyRequests, actionResp{
 			OK: false, Error: "write rate limited (60/min)",
 		})
+		return
+	}
+
+	// DPI 规则包有独立的跨进程锁和总时限；慢速下载不应阻塞限速和撤销。
+	if req.Action == "dpi_rules_update" {
+		resp, handled := simInterceptAction(s, req.Action, req.Params)
+		if !handled {
+			resp = actionDPIRulesUpdateContext(r.Context(), s.hncDir, req.Params)
+		}
+		outcome := "ok"
+		if !resp.OK {
+			outcome = "error"
+		}
+		// CDN 错误可能包含临时签名 URL，审计中只记录操作模式和错误类别。
+		auditLog(s.hncDir, tid, req.Action, map[string]string{"mode": req.Params["mode"]}, outcome, resp.Error)
+		writeActionResp(w, actionHTTPStatus(resp), resp)
 		return
 	}
 

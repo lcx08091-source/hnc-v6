@@ -218,6 +218,10 @@ func main() {
 		log.Fatalf("take httpd instance lock %s: %v", lockFile, err)
 	}
 	defer syscall.Close(lockFd)
+	// 持有单实例锁时优先恢复被中断的配置事务。在确认旧文件一致前不读取配置或启动后台写者。
+	if err := recoverInterruptedBackup(*flagHNCDir); err != nil {
+		log.Fatalf("启动暂停，配置恢复失败，已保留事务现场: %v", err)
+	}
 
 	// 启动急救: 在写入 run/httpd.pid 之前执行 EXDEV 安全的 run/ 抢救迁移与孤儿 .tmp 清理
 	rescueRunTmpfs(*flagHNCDir)
