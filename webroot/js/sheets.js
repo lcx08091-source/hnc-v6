@@ -1027,6 +1027,7 @@ function execQuickHealthFix(fixActRaw, fixParamsObj, btnEl) {
   var runChain = function () {
     if (spec.name === 'clsact_mode_set') return changeGuardMode(spec.params.mode);
     return api.action(spec.name, spec.params).then(function (res) {
+      if (spec.name === 'self_studio_start') return studioWriteFeedback(res, spec.params.mode);
       var first = feedback(res);
       var next = spec.name === 'self_attrib_purge' ? 'cache_clear' : spec.name === 'cache_clear' ? 'self_attrib_purge' : '';
       if (!next || !first.ok) return first;

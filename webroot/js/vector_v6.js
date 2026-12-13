@@ -2901,10 +2901,10 @@ function v6LoadHostPrivacy(forceAccept) {
     if (r && typeof r === 'object') {
       V6.host.privacy.available = r.available !== false;
       V6.host.privacy.reason = String(r.reason || '');
-      if (typeof r.self_capture_enabled === 'boolean' && (forceAccept || Date.now() >= V6.mutUntil.selfCap)) {
-        V6.host.privacy.self_capture_enabled = r.self_capture_enabled;
+      if (!V6.host.selfSaving && Date.now() >= V6.mutUntil.selfCap) {
+        if (typeof r.self_capture_enabled === 'boolean') V6.host.privacy.self_capture_enabled = r.self_capture_enabled;
+        if (r.self_capture_mode != null) V6.host.privacy.self_capture_mode = String(r.self_capture_mode || '');
       }
-      if (r.self_capture_mode != null) V6.host.privacy.self_capture_mode = String(r.self_capture_mode || '');
       if (r.summary && typeof r.summary === 'object') {
         V6.host.privacy.summary = Object.assign({}, V6.host.privacy.summary, r.summary);
       }
@@ -3542,55 +3542,32 @@ function v6ClearHostFirewall(btn) {
   });
 }
 
+function v6SelfCaptureSelected(pv) {
+  return pv.self_capture_mode === 'smart_screen' || pv.self_capture_mode === 'lease_15m' ||
+    (!pv.self_capture_mode && pv.self_capture_enabled === true);
+}
+
 function v6ToggleSelfCapture(nextOn, togEl) {
-  var isLease15mNow = function (modeStr) {
-    var m = String(modeStr || V6.host.privacy.self_capture_mode || (typeof S !== 'undefined' && S.selfStudio && S.selfStudio.mode) || '').toLowerCase();
-    return m === 'lease_15m';
-  };
-  if (nextOn && isLease15mNow()) {
-    V6.host.privacy.self_capture_enabled = true;
-    if (togEl) togEl.setAttribute('aria-checked', 'true');
-    v6LoadHostPrivacy(false);
-    toast('15分钟集中快训租约生效中，已保持深度明文审计开启');
+  var pv = V6.host.privacy;
+  if (V6.host.selfSaving) {
+    if (togEl) togEl.setAttribute('aria-checked', String(v6SelfCaptureSelected(pv)));
     return Promise.resolve();
   }
-  if (api && typeof api.bumpWriteGen === 'function') api.bumpWriteGen();
-  V6.mutUntil.selfCap = Date.now() + 6000;
-  V6.host.privacy.self_capture_enabled = nextOn;
-
-  var runToggleReq = function () {
-    return api.post(V6_API.selfToggle, { enabled: !!nextOn }, { timeout: 7000 }).then(function (r) {
-      V6.mutUntil.selfCap = Date.now() + 5500;
-      if (r && typeof r.enabled === 'boolean') V6.host.privacy.self_capture_enabled = r.enabled;
-      if (r && r.mode != null) V6.host.privacy.self_capture_mode = String(r.mode || '');
-      else if (!nextOn) V6.host.privacy.self_capture_mode = 'off';
-      v6LoadHostPrivacy(false);
-      toast(nextOn ? '已开启本机深度明文抓包审计（5秒内生效）' : '已关闭本机深度抓包，恢复零开销巡检');
-    });
-  };
-
-  var p = (nextOn && !V6.host.privacy.self_capture_mode)
-    ? api.get(V6_API.localPrivacy, { include_system: '0' }, { timeout: 5000 }).catch(function () { return null; }).then(function (pr) {
-        if (pr && pr.self_capture_mode != null) {
-          V6.host.privacy.self_capture_mode = String(pr.self_capture_mode || '');
-        }
-        if (isLease15mNow(pr && pr.self_capture_mode)) {
-          V6.mutUntil.selfCap = 0;
-          V6.host.privacy.self_capture_enabled = true;
-          v6LoadHostPrivacy(false);
-          toast('15分钟集中快训租约生效中，已保持深度明文审计开启');
-          return;
-        }
-        return runToggleReq();
-      })
-    : runToggleReq();
-
-  return busyWhile(togEl, p).catch(function (e) {
+  V6.host.selfSaving = true;
+  V6.mutUntil.selfCap = Date.now() + 9000;
+  // 服务端保留既有的快训租约，亮屏策略在熄屏时仍保持选中。
+  var p = api.post(V6_API.selfToggle, { enabled: !!nextOn }, { timeout: 7000 }).then(function (r) {
+    var feedback = studioWriteFeedback(r, !!nextOn);
+    pv.self_capture_mode = feedback.mode || (nextOn ? 'smart_screen' : 'off');
+    if (typeof r.self_capture_enabled === 'boolean') pv.self_capture_enabled = r.self_capture_enabled;
+    toast(feedback.text, feedback.tone);
+  }).catch(function (e) { toast(errText(e), 'err'); }).then(function () {
+    V6.host.selfSaving = false;
     V6.mutUntil.selfCap = 0;
-    V6.host.privacy.self_capture_enabled = !nextOn;
-    if (togEl) togEl.setAttribute('aria-checked', String(!nextOn));
-    toast(errText(e), 'err');
+    if (togEl) togEl.setAttribute('aria-checked', String(v6SelfCaptureSelected(pv)));
+    return v6LoadHostPrivacy(true);
   });
+  return busyWhile(togEl, p);
 }
 
 /* ── 本机守护 4 子模式渲染器 ── */
@@ -3922,8 +3899,10 @@ function v6RenderHostFirewallModeHtml() {
           '<div class="v6-ov-cell"><span>涉及风险应用</span><b>' + num(pvSum.risky_apps_count, 0) + '</b><small>支持一键禁明文</small></div>' +
         '</div>' +
         '<div class="lgd-sw-row">' +
-          '<span>开启本机深度明文载荷审计<small>平时关闭零额外耗电；开启后实时提取本机 HTTP 明文原文并汇入「隐私安检」</small></span>' +
-          toggle(pv.self_capture_enabled, 'data-v6-tog="host-self-capture" aria-label="开启本机深度明文载荷审计"') +
+          '<span>本机采集与明文审计<small>与自训工作台共用采集策略。' +
+            (pv.self_capture_mode === 'lease_15m' ? '集中快训期间可关闭采集。' : '亮屏时尝试采集可见的 HTTP 明文，熄屏暂停。') +
+            '实际采集状态见自训工作台。</small></span>' +
+          toggle(v6SelfCaptureSelected(pv), 'data-v6-tog="host-self-capture" aria-label="本机采集与明文审计"') +
         '</div>' +
         findingsHtml +
       '</div>' +

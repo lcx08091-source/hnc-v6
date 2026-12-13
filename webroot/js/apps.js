@@ -19,8 +19,21 @@ function studioCurMode() {
 // 自训的亮屏策略只表示允许采集，需等采集端也报告开启才能显示运行状态。
 function studioStatus() {
   var cap = S.studio && S.studio.capture || {}, mode = studioCurMode();
+  if (cap.sync_error) return { v: '同步异常', cls: 'warn', s: '采集策略和运行标记未同步' };
+  if (mode === 'off' && cap.capturing_now) return { v: '等待停止', cls: 'warn', s: '已选择关闭，采集端尚未停止' };
+  if (mode === 'off' && cap.capture_state_known === false) return { v: '已设为关闭', cls: '', s: '尚未收到采集端确认' };
   if (mode === 'off') return { v: '已关闭', cls: '', s: '可在上方自训工作台开启本机采样' };
+  if (cap.capture_requested === false && cap.capturing_now) {
+    return { v: '等待暂停', cls: 'warn', s: '采集端与当前策略不一致' };
+  }
+  if (cap.capture_state_known === false && cap.capture_requested !== false) {
+    return { v: '待确认', cls: 'warn', s: '等待本机采集接口回报' };
+  }
+  if (cap.capturing_now === true && cap.capture_state_known === true && mode) {
+    return { v: '接口已打开', cls: 'ok', s: '样本量以实际可解析事件为准' };
+  }
   if (cap.capturing_now === false) {
+    if (cap.capture_requested === true) return { v: '暂未采集', cls: 'warn', s: '策略已允许，未发现已打开的采集接口' };
     if (cap.screen_known === false) return { v: '暂停采集', cls: '', s: '未能确认亮屏，已暂停自动采样' };
     if (cap.screen_on === false) return { v: '熄屏暂停', cls: '', s: '确认亮屏后自动恢复' };
     return { v: '暂停采集', cls: '', s: '当前采集策略已暂停' };
@@ -92,13 +105,15 @@ function selfStudioCardHtml() {
   if (!Number.isFinite(protoApps)) protoApps = '—';
   var domCnt = num(cnt.expanded_rules, st.auto_expanded_rules) + num(cnt.promoted_rules, st.auto_promoted_rules) + num(cnt.candidate_high, self.candidate_high);
   var suCnt = num(cnt.usable_startups, st.usable_startup);
-  var ifList = [];
-  if (Array.isArray(cap.active_ifaces) && cap.active_ifaces.length) {
-    ifList = cap.active_ifaces.map(function (x) { return x.name; });
-  } else if (S.selfIfaces && Array.isArray(S.selfIfaces.ifaces)) {
+  var ifList = Array.isArray(cap.active_ifaces) ? cap.active_ifaces.map(function (x) { return x.name; }) : [];
+  var known = cap.capture_state_known === true;
+  if (!known && !ifList.length && S.selfIfaces && Array.isArray(S.selfIfaces.ifaces)) {
     ifList = S.selfIfaces.ifaces.filter(function (x) { return x.eligible; }).map(function (x) { return x.name; });
   }
-  var ifTxt = ifList.length ? ifList.slice(0, 3).join(' + ') : '等待接口信息';
+  var ifTxt = ifList.length ? ifList.slice(0, 3).join(' + ') : known ? '暂无打开的接口' : '等待接口信息';
+  var ifNote = known ? '已打开的接口，样本量以实际事件为准' : '候选接口，等待采集端确认';
+  var ifErr = Array.isArray(cap.interface_status) && cap.interface_status.find(function (x) { return x.last_error; });
+  if (ifErr) ifNote = (ifErr.name || '接口') + ' · ' + String(ifErr.last_error).slice(0, 100);
   var badge = capNow
     ? '<span class="badge b-ok studio-live-pill"><span class="breathe" style="width:6px;height:6px;margin-right:4px"></span>' + report.v + (leaseOn ? ' · 剩 ' + remMin + ' 分钟' : '') + '</span>'
     : '<span class="badge ' + (report.cls === 'warn' ? 'b-warn' : 'b-gray') + '">' + report.v + (report.cls === 'warn' ? ' · ' + report.s : '') + '</span>';
@@ -129,7 +144,7 @@ function selfStudioCardHtml() {
       '<div class="studio-m"><span class="l">累计真值样本</span><b class="num">' + smp + '</b><small>' + (appCnt ? appCnt + ' 个本机应用' : '按可见 UID 归属') + '</small></div>' +
       '<div class="studio-m"><span class="l">少样本应用原型</span><b class="num">' + protoApps + '</b><small>专属栈 ' + fpUse + ' · 按实测数据更新</small></div>' +
       '<div class="studio-m"><span class="l">冷启动与扩展规则</span><b class="num">' + (suCnt + domCnt) + '</b><small>启动 ' + suCnt + ' · 域名 ' + domCnt + '</small></div>' +
-      '<div class="studio-m"><span class="l">自训网卡</span><b class="mono" style="font-size:12.5px">' + esc(ifTxt) + '</b><small>按实际探测结果显示</small></div>' +
+      '<div class="studio-m"><span class="l">自训网卡</span><b class="mono" style="font-size:12.5px">' + esc(ifTxt) + '</b><small>' + esc(ifNote) + '</small></div>' +
     '</div>' : '<div class="note">自训统计暂不可用</div>') +
     (distObj && distObj.ts ? '<div class="note" style="margin-top:4px">最近蒸馏：' + esc(ago(distObj.ts)) + ' · 扫描 ' + num(distObj.samples_read) + ' 条样本 · 专属指纹 ' + num(distObj.exclusive_fps) + ' 个 · 少样本原型 ' + num(distObj.prototype_apps, protoApps) + ' 个</div>' : '') +
     '<div class="studio-actions studio-actions-2col">' +
@@ -413,26 +428,54 @@ function downloadExport(name, url) {
   }
   shell('mkdir -p /sdcard/Download && cp ' + sq(HNC_DIR + '/exports/' + name) + ' /sdcard/Download/ && echo ok').then(function () { toast('已存到 /sdcard/Download/' + name); }, function (e) { toast(errText(e), 'err'); });
 }
+// 已保存的策略、通知确认和接口是否已打开是三个独立状态。
+function studioWriteFeedback(r, target, label) {
+  var toggle = typeof target === 'boolean';
+  var d = toggle ? r : r && detailJSON(r);
+  var status = d && d.status || r && r.status;
+  var valid = r && !r.error && (r.ok === true || (toggle && r.ok == null && status === 'ok'));
+  var normalize = function (v) { return v === 'stop' ? 'off' : v === 'full' || v === 'observe' ? 'lease_15m' : v; };
+  var mode = d && normalize(d.mode);
+  if (!valid || !d || (toggle ? d.enabled !== target : mode !== normalize(target)) ||
+      (toggle && !label && mode && (mode !== 'off') !== target) ||
+      (status && status !== 'ok' && status !== 'pending_sync' && status !== 'applied')) {
+    throw new Error(r && r.error || '采集策略写入未确认，请刷新后核对');
+  }
+  var name = label ? label + (target ? '开启' : '关闭') :
+    ({ smart_screen: '亮屏采集', lease_15m: '集中快训', off: '关闭采集' }[mode] || (target ? '启用采集' : '关闭采集'));
+  var synced = status !== 'pending_sync' && r.status !== 'pending_sync' && d.dpid_synced === true;
+  return { ok: synced, tone: synced ? 'ok' : 'warn', mode: mode,
+    text: name + '已保存 · ' + (synced ? '已通知采集端' : '等待采集端同步') };
+}
+function studioDistillFeedback(r) {
+  var raw = r && detailJSON(r), d = raw && (raw.distill || raw);
+  if (!r || r.ok !== true || !d || !Number.isFinite(d.exclusive_fps) || !Number.isFinite(d.startup_usable)) {
+    return { text: '蒸馏结果未确认', tone: 'warn' };
+  }
+  var synced = d.dpi_synced === true && r.status !== 'partial' && r.status !== 'pending_sync';
+  return { text: '蒸馏完成 · 专属特征 ' + d.exclusive_fps + ' 个 · 启动特征 ' + d.startup_usable + ' 个' +
+    (synced ? ' · 已同步' : ' · 等待同步'), tone: synced ? 'ok' : 'warn' };
+}
 function selfToggle(el, path) {
   var on = el.getAttribute('aria-checked') === 'true';
   var lbl = el.getAttribute('aria-label') || '自训设置';
   pend(el, true);
   api.post('/api/self/' + path, { enabled: on }).then(function (r) {
-    if (r && r.error) throw new Error(r.error);
-    if (path !== 'toggle') S.selfCfg[path.split('/')[0] + '_enabled'] = on;
-    undoToast(lbl + (on ? ' 已开启' : ' 已关闭'), function () {
+    var feedback = studioWriteFeedback(r, on, lbl);
+    if (S.selfCfg && path !== 'toggle') S.selfCfg[path.split('/')[0] + '_enabled'] = on;
+    undoToast(feedback.text, function () {
       var rev = !on;
       return api.post('/api/self/' + path, { enabled: rev }).then(function (r2) {
-        if (r2 && r2.error) throw new Error(r2.error);
-        if (path !== 'toggle') S.selfCfg[path.split('/')[0] + '_enabled'] = rev;
+        var undo = studioWriteFeedback(r2, rev, lbl);
+        if (S.selfCfg && path !== 'toggle') S.selfCfg[path.split('/')[0] + '_enabled'] = rev;
         if (el && el.isConnected) el.setAttribute('aria-checked', String(rev));
-        toast('已撤销 · ' + lbl + (rev ? ' 已开启' : ' 已关闭'));
+        toast('已撤销 · ' + undo.text, undo.tone);
         return loadApps();
       }).then(function () {
         if (S.page === 'apps') renderApps(false);
         if (S.page === 'stats' && S.aseg === 'dpi') paintDpi();
       });
-    });
+    }, { kind: feedback.tone });
     setTimeout(function () { loadApps().then(function () { if (S.page === 'apps') renderApps(false); if (S.page === 'stats' && S.aseg === 'dpi') paintDpi(); }); }, 800);
   }).catch(function (e) { el.setAttribute('aria-checked', String(!on)); toast(errText(e), 'err'); }).then(function () { pend(el, false); });
 }

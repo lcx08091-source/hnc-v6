@@ -698,6 +698,14 @@ cases['studio-sampler-status'] = function () {
   S.studio.capture.capturing_now = false;
   S.studio.capture.screen_known = false;
   assert(h.studioStatus().v === '暂停采集', '无法确认屏幕状态不能当成已熄屏');
+  S.studio.capture = { mode: 'smart_screen', capture_requested: true, capture_state_known: false, capturing_now: false };
+  assert(h.studioStatus().cls === 'warn', '未收到采集端确认不可显示已暂停');
+  S.studio.capture.capture_state_known = true;
+  assert(h.studioStatus().cls === 'warn', '已请求但接口未打开时需警告');
+  S.studio.capture.capturing_now = true; usable = false;
+  assert(h.studioStatus().v.includes('接口已打开') && h.studioStatus().cls === 'ok', '采集端已打开句柄不代表有可解析事件');
+  S.studio.capture.sync_error = 'write';
+  assert(h.studioStatus().cls === 'warn', '运行标记调和失败不可显示正常');
   S.studio.capture = { mode: 'off', enabled: false };
   assert(h.studioStatus().v === '已关闭', '已明确关闭');
 };
@@ -1128,6 +1136,44 @@ cases['logout-revocation-feedback'] = async function () {
   location.href = '/';
   response = { ok: true };
   assert(await h.logoutCurrentSession() && location.href === '/pair', '正常退出沿用原流程');
+};
+
+cases['studio-write-and-privacy-sync'] = async function () {
+  const { detailJSON } = load(js('core'), ['detailJSON']);
+  const { studioWriteFeedback: feedback, studioDistillFeedback: distill } = loadSafe(js('apps'), ['studioWriteFeedback', 'studioDistillFeedback'], { detailJSON });
+  const valid = { ok: true, status: 'ok', enabled: true, mode: 'smart_screen', dpid_synced: true, self_capture_enabled: false };
+  const wait = Object.assign({}, valid, { dpid_synced: false, status: 'pending_sync' });
+  for (const r of [null, {}, { ok: false }, { ok: true, enabled: false }, { ...valid, mode: 'off' }, { ...valid, status: 'partial' }]) {
+    let rejected = false;
+    try { feedback(r, true); } catch (_) { rejected = true; }
+    assert(rejected, '无效或模式冲突的写回不能提示成功');
+  }
+  assert(!feedback(wait, true).ok && feedback(wait, true).text.includes('等待'), '仅保存配置需提示待同步');
+  assert(feedback({ ok: true, detail: JSON.stringify(valid) }, 'smart_screen').ok, '亮屏策略通知确认，运行标志独立');
+  assert(!feedback({ ok: true, status: 'pending_sync', detail: JSON.stringify(valid) }, 'smart_screen').ok, '外层待同步优先');
+  assert(!feedback({ enabled: true, status: 'ok' }, true).ok, '旧版未确认通知不可显示同步');
+  assert(feedback({ ...valid, enabled: false }, false, '自动晋级').ok, '学习开关与采集模式独立');
+  const dist = { ok: true, detail: { exclusive_fps: 0, startup_usable: 0, dpi_synced: false } };
+  assert(distill(dist).tone === 'warn' && distill(dist).text.includes('等待'), '蒸馏与模型同步分开显示');
+  dist.detail.dpi_synced = true;
+  assert(distill(dist).tone === 'ok' && distill({ ok: true }).tone === 'warn', '确实零特征与结果不可读分开');
+  const pv = { self_capture_mode: 'off', self_capture_enabled: false };
+  const V6 = { host: { privacy: pv }, mutUntil: {} };
+  const out = [];
+  let reply = wait, refreshes = 0, posts = 0;
+  const h = loadSafe(js('vector_v6'), ['v6SelfCaptureSelected', 'v6ToggleSelfCapture'], {
+    V6, V6_API: { selfToggle: '/api/self/toggle' }, studioWriteFeedback: feedback,
+    api: { post: async () => { posts++; return reply; } }, busyWhile: (el, p) => p,
+    toast: (s, t) => out.push([s, t]), errText: e => e.message, v6LoadHostPrivacy: () => { refreshes++; }
+  });
+  await Promise.all([h.v6ToggleSelfCapture(true), h.v6ToggleSelfCapture(false)]);
+  assert(posts === 1 && out[0][1] === 'warn' && !pv.self_capture_enabled && h.v6SelfCaptureSelected(pv), '等待同步仍保留用户选择，运行标志不能冒充开关');
+  reply = { ...valid, mode: 'lease_15m' };
+  await h.v6ToggleSelfCapture(true);
+  assert(pv.self_capture_mode === 'lease_15m' && out[1][1] === 'ok', '保留现有集中快训');
+  reply = { ok: false, error: '未写入' };
+  await h.v6ToggleSelfCapture(false);
+  assert(h.v6SelfCaptureSelected(pv) && out[2][1] === 'err' && refreshes === 3 && !V6.host.selfSaving, '失败不覆盖选项且重新查询生效状态');
 };
 
 async function main() {
