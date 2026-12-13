@@ -2,6 +2,90 @@
 # ./bin/tc_manager.sh 持有 tc_action.lock 时调用。这里不启动后台任务、不取第二把锁。
 # IFB 为多个热点接口共享，设备名只用于定位；所有权还需核对 ifindex 和实际对象。
 
+tc_valid_iface() {
+    case "$1" in ''|[-.]*|*..*|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
+    [ "${#1}" -le 32 ]
+}
+
+tc_ifindex() {
+    local dev=$1 idx
+    tc_valid_iface "$dev" || return 1
+    IFS= read -r idx 2>/dev/null < "${HNC_SYS_NET:-/sys/class/net}/$dev/ifindex" || return 1
+    case "$idx" in ''|0*|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$idx"
+}
+
+tc_dump_dev() {
+    local kind=$1 dev=$2 dump
+    tc_valid_iface "$dev" || return 2
+    if ! dump=$(tc "$kind" show dev "$dev" 2>&1); then
+        case "$dump" in
+            *"Cannot find device"*|*"No such device"*|*"does not exist"*) return 0 ;;
+        esac
+        log_error "tc $kind show dev $dev failed"
+        return 2
+    fi
+    printf '%s\n' "$dump"
+}
+
+tc_leaf() {
+    local dump
+    dump=$(tc_dump_dev qdisc "$1") || return 2
+    printf '%s\n' "$dump" | awk -v p="1:$2" '
+        $1=="qdisc" {for(i=3;i<NF;i++) if($i=="parent" && $(i+1)==p){print;exit}}'
+}
+
+tc_class_line() {
+    local dump
+    dump=$(tc_dump_dev class "$1") || return 2
+    printf '%s\n' "$dump" | awk -v cid="1:$2" '$1=="class" && $2=="htb" && $3==cid {print;exit}'
+}
+
+tc_class_rate() {
+    local line
+    line=$(tc_class_line "$1" "$2") || return 2
+    printf '%s\n' "$line" | awk '{for(i=4;i<NF;i++) if($i=="rate"){print $(i+1);exit}}'
+}
+
+# 根队列可以由 ROM 预先安装。只允许同一代网卡上有创建记录的 HNC 根被重调或删除。
+tc_root_marker() {
+    local dev=$1 idx run="$HNC_DIR/run"
+    idx=$(tc_ifindex "$dev") || return 1
+    if [ "$dev" = "$IFB_IFACE" ]; then
+        [ "$(cat "$run/tc_ifb_root_$dev" 2>/dev/null)" = "$idx" ] || return 1
+        echo root
+    elif [ "$(cat "$run/tc_ifindex_$dev" 2>/dev/null)" = "$idx" ]; then
+        if [ "$(cat "$run/tc_root_owned_$dev" 2>/dev/null)" = "$dev" ]; then
+            echo root
+        else
+            case "$(cat "$run/tc_mq_child_$dev" 2>/dev/null)" in
+                "$dev parent=:1"|"$dev parent=0:1") echo mq ;;
+                *) return 1 ;;
+            esac
+        fi
+    else
+        return 1
+    fi
+}
+
+tc_htb_owned() {
+    local dev=$1 kind dump
+    kind=$(tc_root_marker "$dev") || return 1
+    dump=$(tc_dump_dev qdisc "$dev") || return 1
+    case "$kind" in
+        root) printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: root( |$)' || return 1 ;;
+        mq) printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: parent 0?:1( |$)' || return 1 ;;
+    esac
+    class_exists "$dev" 1
+}
+
+class_exists() {
+    local line
+    line=$(tc_class_line "$1" "$2") || return 2
+    [ -n "$line" ]
+}
+
+
 tc_save_marker() {
     local path=$1 value=$2
     (umask 077; printf '%s\n' "$value" > "$path.tmp.$$") &&
@@ -324,4 +408,45 @@ ensure_ingress_mirred_v1() {
     tc_ifb_path_ready "$iface" && [ "$idx" = "$(tc_ifindex "$iface")" ] || return 1
     tc_save_marker "$HNC_DIR/run/tc_ifb_user_$iface.$idx" "$(tc_ifindex "$IFB_IFACE")" || return 1
     echo 'TC_IFB_PATH=verified'
+}
+
+# 兼容 Go 原生 HTB 分支：只有创建快照中不存在的类，且精确命中
+# HNC 设备标记、掩码、优先级和目标类时，才可据此接管已有的子类。
+tc_device_fw_signature() {
+    local cid=$1 dump=$2 mid=$1
+    [ "$mid" != 100 ] || mid=1
+    printf '%s\n' "$dump" | awk -v cid="1:$cid" -v mid="$mid" '
+        BEGIN{sig=sprintf("0x%x0000/0xff0000",128+mid)}
+        $1=="filter" && / fw /{
+            p="";h="";c="";proto=""
+            for(i=2;i<NF;i++){
+                if($i=="pref"||$i=="prio")p=$(i+1)
+                if($i=="protocol")proto=$(i+1)
+                if($i=="handle")h=tolower($(i+1))
+                if($i=="classid"||$i=="flowid")c=$(i+1)
+            }
+            gsub(/0x0+/,"0x",h)
+            if(c==cid && h==sig && ((p==1 || p==50) && proto~/^(all|ip|ipv6)$/ ||
+                (p==3 || p==51) && proto=="ipv6"))found=1
+        }
+        END{exit !found}'
+}
+
+tc_device_class_owned() {
+    local dev=$1 cid=$2 idx before classes dump
+    case "$cid" in [2-9]|[1-9][0-9]|100) ;; *) return 1 ;; esac
+    idx=$(tc_ifindex "$dev") || return 1
+    classes=$(tc_class_line "$dev" "$cid") || return 1
+    case "$classes " in "class htb 1:$cid parent 1:1 "*) ;; *) return 1 ;; esac
+    dump=$(tc_dump_dev qdisc "$dev") || return 1
+    printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: (root|parent 0?:1)( |$)' || return 1
+    if [ -f "$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid" ]; then return 0; fi
+    before="$HNC_DIR/run/tc_class_before_$dev.$idx"
+    if [ -f "$before" ]; then
+        [ -r "$before" ] && ! grep -Fxq "1:$cid" "$before" || return 1
+    else
+        tc_root_marker "$dev" >/dev/null || return 1
+    fi
+    dump=$(tc filter show dev "$dev" parent 1: 2>/dev/null) || return 1
+    tc_device_fw_signature "$cid" "$dump"
 }
