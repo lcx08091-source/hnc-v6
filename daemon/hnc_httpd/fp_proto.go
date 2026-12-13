@@ -12,6 +12,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -20,10 +21,11 @@ import (
 )
 
 const (
-	protoSPLTDim   = 8
-	protoMinScore  = 0.50
-	protoMinMargin = 0.08
-	protoMaxTokens = 32
+	protoSPLTDim       = 8
+	protoMinScore      = 0.50
+	protoMinMargin     = 0.08
+	protoMaxTokens     = 32
+	protoStoreMaxBytes = 4 << 20
 )
 
 type AppPrototype struct {
@@ -61,24 +63,44 @@ func protoStorePath(hncDir string) string {
 }
 
 func loadPrototypeStore(hncDir string) *PrototypeStore {
-	ps := newPrototypeStore()
-	b, err := os.ReadFile(protoStorePath(hncDir))
+	ps, _, err := readPrototypeStore(hncDir)
 	if err != nil {
-		return ps
-	}
-	var f protoStoreFile
-	if json.Unmarshal(b, &f) == nil {
-		if f.Apps != nil {
-			ps.apps = f.Apps
-		}
-		if f.TokenDF != nil {
-			ps.tokenDF = f.TokenDF
-		}
+		return newPrototypeStore()
 	}
 	return ps
 }
 
-func (s *PrototypeStore) Save(hncDir string) error {
+func readPrototypeStore(hncDir string) (*PrototypeStore, os.FileInfo, error) {
+	ps := newPrototypeStore()
+	b, rev, err := readLearningFile(protoStorePath(hncDir), protoStoreMaxBytes)
+	if os.IsNotExist(err) {
+		return ps, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	var f protoStoreFile
+	if json.Unmarshal(b, &f) != nil || (f.Version != 1 && !(f.Version == 0 && f.Apps != nil)) {
+		return nil, nil, fmt.Errorf("dpi_fp_prototypes.json 版本或内容异常")
+	}
+	if f.Apps != nil {
+		for _, p := range f.Apps {
+			if p == nil {
+				return nil, nil, fmt.Errorf("dpi_fp_prototypes.json 存在空条目")
+			}
+			if p.Tokens == nil {
+				p.Tokens = make(map[string]float32)
+			}
+		}
+		ps.apps = f.Apps
+	}
+	if f.TokenDF != nil {
+		ps.tokenDF = f.TokenDF
+	}
+	return ps, rev, nil
+}
+
+func (s *PrototypeStore) save(hncDir string, revision os.FileInfo) error {
 	s.mu.RLock()
 	f := protoStoreFile{
 		Version:   1,
@@ -91,7 +113,10 @@ func (s *PrototypeStore) Save(hncDir string) error {
 	if err != nil {
 		return err
 	}
-	return discoverWriteAtomic(protoStorePath(hncDir), b)
+	if len(b) > protoStoreMaxBytes {
+		return fmt.Errorf("dpi_fp_prototypes.json 超过大小限制")
+	}
+	return commitLearningFile(hncDir, protoStorePath(hncDir), b, &revision)
 }
 
 func (s *PrototypeStore) AppCount() int {
@@ -140,9 +165,6 @@ func (s *PrototypeStore) ObserveSample(appID, appName, cat string, tokens []stri
 			continue
 		}
 		seen[tk] = struct{}{}
-		if _, ex := p.Tokens[tk]; !ex && len(p.Tokens) < protoMaxTokens {
-			s.tokenDF[tk]++
-		}
 	}
 	for tk := range p.Tokens {
 		obs := float32(0)
@@ -151,9 +173,14 @@ func (s *PrototypeStore) ObserveSample(appID, appName, cat string, tokens []stri
 		}
 		p.Tokens[tk] = (1-alpha)*p.Tokens[tk] + alpha*obs
 	}
-	for tk := range seen {
+	// 只统计真正纳入原型的特征，去重且按输入顺序截断。
+	for _, tk := range tokens {
+		if tk == "" {
+			continue
+		}
 		if _, ex := p.Tokens[tk]; !ex && len(p.Tokens) < protoMaxTokens {
 			p.Tokens[tk] = alpha
+			s.tokenDF[tk]++
 		}
 	}
 
@@ -276,22 +303,20 @@ func logNormSPLT8(raw [protoSPLTDim]int16) ([protoSPLTDim]float32, bool) {
 	return out, true
 }
 
-// distillFewShotPrototypes 扫描最近 7 天本机真值 label_samples, 1~3 条样本即可生成 IDF-Jaccard + SPLT 原型库
-func distillFewShotPrototypes(hncDir string, now time.Time) int {
-	allSamples, _, _ := readDistillLabelSamples(hncDir, 7, startupCursor{}, now)
-	if len(allSamples) == 0 {
-		return loadPrototypeStore(hncDir).AppCount()
+// 复用本次自训练扫描的完整七天窗口，不按增量截取。当前样本仅含
+// JA4、QTP 与 ALPN，原型用于离线实验，不参与在线设备归属。
+func distillFewShotPrototypes(hncDir string, now time.Time, allSamples []distillSample, resolver map[string]resolvedPkgApp, conduitPkgs, hiddenRules map[string]bool) (int, error) {
+	old, revision, err := readPrototypeStore(hncDir)
+	if err != nil {
+		return 0, err
 	}
-	pmap := pkgAppMap(hncDir)
-	rnames, hiddenRules := ruleMeta(hncDir)
-	cat := loadAppCatalog(hncDir)
-	conduitPkgs := buildConduitPkgSet(hncDir)
-	resolver, _ := buildPkgAppResolver(allSamples, pmap, rnames, hiddenRules, conduitPkgs, cat, true)
-
+	if len(allSamples) == 0 {
+		return old.AppCount(), nil
+	}
 	ps := newPrototypeStore()
 	nowU := now.Unix()
 	for _, sm := range allSamples {
-		if distillBrowserWebViewPkgs[sm.Pkg] || conduitPkgs[sm.Pkg] {
+		if distillBrowserWebViewPkgs[sm.Pkg] || conduitPkgs[sm.Pkg] || hiddenRules[sm.RuleID] {
 			continue
 		}
 		rp, ok := resolver[sm.Pkg]
@@ -312,8 +337,11 @@ func distillFewShotPrototypes(hncDir string, now time.Time) int {
 			ps.ObserveSample(rp.ID, rp.Name, rp.Category, toks, [protoSPLTDim]int16{}, nowU)
 		}
 	}
-	if ps.AppCount() > 0 {
-		_ = ps.Save(hncDir)
+	if ps.AppCount() == 0 {
+		return old.AppCount(), nil
 	}
-	return ps.AppCount()
+	if err := ps.save(hncDir, revision); err != nil {
+		return 0, err
+	}
+	return ps.AppCount(), nil
 }
