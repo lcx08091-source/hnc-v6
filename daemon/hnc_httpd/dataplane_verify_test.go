@@ -214,7 +214,7 @@ func TestDataplaneVerifyFourVerdictsAndDelta(t *testing.T) {
 			joined := name + " " + strings.Join(args, " ")
 			switch {
 			case strings.Contains(joined, "hnc_clsact_ctl check wlan2"):
-				return `{"iface":"wlan2","ok":true,"qdisc":true,"bpf_filter":true,"map":true,"mac_map":true,"egress_filter":true}`, nil
+				return clsactReportText(clsactTestReport("wlan2", 11)), nil
 			case strings.Contains(joined, "tc filter show dev wlan2 ingress"):
 				return "filter parent ffff: protocol all pref 1 bpf chain 0 handle 0x1 hnc_clsact direct-action\nfilter parent ffff: protocol all pref 2 u32 chain 0 action mirred (Egress Redirect to device ifb0)\n", nil
 			case strings.Contains(joined, "tc filter show dev wlan2"):

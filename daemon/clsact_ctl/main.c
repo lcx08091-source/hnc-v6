@@ -1200,72 +1200,70 @@ static int count_first_readable_map(const char *const *paths, size_t npaths,
     return -1;
 }
 
+/* The adapter mutates only the canonical pin. A legacy map may be
+ * displayed by full diagnostics when the canonical path is absent, but
+ * never proves suppression of the current adapter's traffic. */
+#define HNC_TETHER_LIMIT_PIN "/sys/fs/bpf/tethering/map_offload_tether_limit_map"
 static void probe_tether_limit_state(int *present_out, int *readable_out,
-                                     int *entries_out, int *nonzero_out)
+                                     int *entries_out, int *nonzero_out,
+                                     int canonical_only)
 {
-    static const char *const kLimitPaths[] = {
-        "/sys/fs/bpf/tether_limit_map",
-        "/sys/fs/bpf/tethering/map_offload_tether_limit_map",
-    };
-
-    *readable_out = 0;
-    *entries_out  = 0;
-    *nonzero_out  = 0;
-
-    for (size_t i = 0U; i < sizeof(kLimitPaths) / sizeof(kLimitPaths[0]); i++) {
-        struct stat st;
-        if (stat(kLimitPaths[i], &st) == 0)
-            *present_out = 1;
-        int fd = open_pinned_path(kLimitPaths[i], 1);
-        if (fd < 0)
-            continue;
-        *present_out = 1;
-
-        struct bpf_map_info info;
-        if (bpf_map_get_info_by_fd(fd, &info) != 0 ||
-            (info.type != BPF_MAP_TYPE_HASH && info.type != BPF_MAP_TYPE_LRU_HASH) ||
-            info.key_size != sizeof(uint32_t) || info.value_size != sizeof(uint64_t)) {
-            close(fd);
-            continue;
-        }
-
-        uint32_t cur_k = 0U, next_k = 0U;
-        int rc = bpf_map_get_next_any(fd, NULL, &cur_k);
-        if (rc == -ENOENT) {
-            *readable_out = 1;
-            close(fd);
-            return;
-        }
-        if (rc < 0) {
-            close(fd);
-            continue;
-        }
-
-        int entries = 0, nonzero = 0;
-        for (int guard = 0; guard < 256; guard++) {
-            int nrc = bpf_map_get_next_any(fd, &cur_k, &next_k);
-            uint64_t quota = 0ULL;
-            entries++;
-            if (bpf_map_lookup_any(fd, &cur_k, &quota) != 0) {
-                close(fd);
-                return;
-            }
-            if (quota != 0ULL)
-                nonzero++;
-            if (nrc == -ENOENT)
-                break;
-            if (nrc < 0 || guard == 255) {
-                close(fd);
-                return;
-            }
-            cur_k = next_k;
-        }
-        *readable_out = 1;
-        *entries_out  = entries;
-        *nonzero_out  = nonzero;
+    *readable_out = *entries_out = *nonzero_out = 0;
+    const char *path = HNC_TETHER_LIMIT_PIN;
+    int fd = open_pinned_path(path, 1);
+    if (fd < 0 && errno == ENOENT && !canonical_only) {
+        path = "/sys/fs/bpf/tether_limit_map";
+        fd = open_pinned_path(path, 1);
+    }
+    if (fd < 0)
+        return;
+    *present_out = 1;
+    struct bpf_map_info info;
+    if (bpf_map_get_info_by_fd(fd, &info) || !info.id ||
+        (info.type != BPF_MAP_TYPE_HASH && info.type != BPF_MAP_TYPE_LRU_HASH) ||
+        info.key_size != sizeof(uint32_t) || info.value_size != sizeof(uint64_t)) {
         close(fd);
         return;
     }
+
+    uint32_t keys[256];
+    int count = 0, nonzero = 0, complete = 0;
+    for (;;) {
+        uint32_t next;
+        int rc = bpf_map_get_next_any(fd, count ? &keys[count - 1] : NULL, &next);
+        if (rc == -ENOENT) {
+            complete = 1;
+            break;
+        }
+        if (rc || count >= (int)(sizeof(keys) / sizeof(keys[0])))
+            break;
+        /* A deleted cursor restarts HASH iteration. Partial or repeated
+         * samples must not count as evidence of suppression. */
+        for (int i = 0; i < count; ++i) {
+            if (keys[i] == next) {
+                close(fd);
+                return;
+            }
+        }
+        uint64_t quota;
+        if (bpf_map_lookup_any(fd, &next, &quota))
+            break;
+        keys[count++] = next;
+        nonzero += quota != 0;
+    }
+    close(fd);
+    if (!complete)
+        return;
+    fd = open_pinned_path(path, 1);
+    if (fd < 0)
+        return;
+    struct bpf_map_info current;
+    if (!bpf_map_get_info_by_fd(fd, &current) && current.id == info.id) {
+        *readable_out = 1;
+        *entries_out = count;
+        *nonzero_out = nonzero;
+    }
+    close(fd);
 }
 
 static void json_escape_str(const char *src, char *dst, size_t cap)
@@ -1574,6 +1572,26 @@ static int verify_program_maps(uint32_t prog_id, uint32_t ip, uint32_t mac, uint
     return has_ip && has_mac && has_stats;
 }
 
+/* Read-only bounded check for tier selection. Do not scan all flow tables. */
+static int cmd_check_quota(const char *iface)
+{
+    unsigned idx = if_nametoindex(iface);
+    int present = 0, readable = 0, entries = 0, nonzero = 0;
+    if (idx)
+        probe_tether_limit_state(&present, &readable, &entries, &nonzero, 1);
+    if (!idx || if_nametoindex(iface) != idx)
+        return RC_IFACE;
+    if (!readable)
+        return RC_MAP;
+    char safe[IFNAMSIZ * 2];
+    json_escape_str(iface, safe, sizeof(safe));
+    printf("{\"probe\":\"tether_quota\",\"iface\":\"%s\",\"ifindex\":%u,"
+           "\"check_available\":true,\"tether_limit_entries\":%d,"
+           "\"tether_limit_nonzero\":%d,\"tether_limit_zeroed\":%s}\n",
+           safe, idx, entries, nonzero, entries && !nonzero ? "true" : "false");
+    return RC_OK;
+}
+
 static int cmd_check(const char *iface, int hooks_only)
 {
     static const char *const kAppPolicyPaths[] = {
@@ -1636,7 +1654,7 @@ static int cmd_check(const char *iface, int hooks_only)
     int down6_cnt = -1, down4_cnt = -1, up6_cnt = -1, up4_cnt = -1;
     if (!hooks_only) {
         probe_tether_limit_state(&tether_present, &tether_lim_readable,
-                                 &tether_lim_entries, &tether_lim_nonzero);
+                                 &tether_lim_entries, &tether_lim_nonzero, 0);
 
         down6_cnt = count_first_readable_map(kDown6Paths, sizeof(kDown6Paths) / sizeof(kDown6Paths[0]),
                                                  &tether_present);
@@ -2000,7 +2018,7 @@ static void usage(const char *prog)
         "usage:\n"
         "  %s install   <iface> [obj_path] [--ifindex N]\n"
         "  %s repair    <iface> [obj_path] [--ifindex N]\n"
-        "  %s check     <iface> [--hooks]\n"
+        "  %s check     <iface> [--hooks|--quota]\n"
         "  %s update    <ip|mac> <mark>\n"
         "  %s sync                     (reads '<ip|mac> <mark>' lines from stdin)\n"
         "  %s uninstall <iface|--all> [--all|--ifindex N]\n"
@@ -2045,8 +2063,11 @@ static int run_command(int argc, char **argv)
         return cmd_install(argv[2], obj, expected_index);
     }
     if (strcmp(cmd, "check") == 0) {
-        if (argc < 3) { usage(argv[0]); return RC_USAGE; }
-        return cmd_check(argv[2], argc == 4 && !strcmp(argv[3], "--hooks"));
+        if (argc == 4 && !strcmp(argv[3], "--quota"))
+            return cmd_check_quota(argv[2]);
+        if (argc < 3 || argc > 4 || (argc == 4 && strcmp(argv[3], "--hooks")))
+            return RC_USAGE;
+        return cmd_check(argv[2], argc == 4);
     }
     if (strcmp(cmd, "update") == 0) {
         if (argc < 4) { usage(argv[0]); return RC_USAGE; }

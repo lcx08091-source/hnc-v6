@@ -256,11 +256,18 @@ read_tether_value() {
 
 write_status() {
     local fb=false tod=false known=false _rc_code="${9:-ok}" _stmp="$STATUS.tmp.$$"
+    local boot_id
+    { read -r boot_id < /proc/sys/kernel/random/boot_id; } 2>/dev/null || boot_id=""
+    case "$boot_id" in
+        *[!0-9a-fA-F-]*) boot_id="" ;;
+        ????????-????-????-????-????????????) ;;
+        *) boot_id="" ;;
+    esac
     [ "$3" = 1 ] && fb=true
     [ "$TETHER_VALUE" = 1 ] && tod=true
     [ -n "$TETHER_VALUE" ] && known=true
-    if printf '{"mode":"%s","offload_state":"%s","fallback_active":%s,"tether_offload_disabled":%s,"since":%s,"reason_code":"%s","detail":"%s","last_check":%s,"slowpath":"%s","clsact":"%s","iface":"%s","hwnat":"%s","tether_setting_known":%s,"sample_available":%s,"sample_reason":"%s","ifindex":%s}\n' \
-        "$1" "$2" "$fb" "$tod" "${4:-0}" "$(json_str "$_rc_code")" "$(json_str "$5")" "$(now_s)" "$6" "$7" "$8" "${HWNAT_ST:-n/a}" "$known" "$SAMPLE_AVAILABLE" "$SAMPLE_REASON" "$HOTSPOT_IFINDEX" > "$_stmp" 2>/dev/null && [ -s "$_stmp" ]; then
+    if printf '{"mode":"%s","offload_state":"%s","fallback_active":%s,"tether_offload_disabled":%s,"since":%s,"reason_code":"%s","detail":"%s","last_check":%s,"slowpath":"%s","clsact":"%s","iface":"%s","hwnat":"%s","tether_setting_known":%s,"sample_available":%s,"sample_reason":"%s","ifindex":%s,"boot_id":"%s"}\n' \
+        "$1" "$2" "$fb" "$tod" "${4:-0}" "$(json_str "$_rc_code")" "$(json_str "$5")" "$(now_s)" "$6" "$7" "$8" "${HWNAT_ST:-n/a}" "$known" "$SAMPLE_AVAILABLE" "$SAMPLE_REASON" "$HOTSPOT_IFINDEX" "$boot_id" > "$_stmp" 2>/dev/null && [ -s "$_stmp" ]; then
         [ ! -d "$STATUS" ] && mv -f "$_stmp" "$STATUS" 2>/dev/null && return 0
     fi
     rm -f "$_stmp"
@@ -851,6 +858,11 @@ tick() {
         rcode="ok"
     fi
 
+    # 探测后又可能发生接口切换，不能把旧结果标成新接口的状态。
+    if [ -n "$ifc" ]; then
+        hotspot_iface >/dev/null || return 75
+        [ "$HOTSPOT_IFACE" = "$ifc" ] && [ "$HOTSPOT_IFINDEX" = "$idx" ] || return 75
+    fi
     write_status "$mode" "$state" "$fb" "$since" "$detail" "$sp" "$cl" "$ifc" "$rcode" || return 1
     GUARD_LAST_MODE=$mode; GUARD_LAST_FB=$fb; GUARD_LAST_STATE=$state
     [ "$restore_failed" = 1 ] && GUARD_LAST_FB=1

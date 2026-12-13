@@ -97,10 +97,19 @@ func TestClsactActionReadback(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(dir, "run", "hnc_state"), []byte("ACTIVE:wlan2"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "run", "hnc_state"), []byte("ACTIVE:lo"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	writeStub(t, dir, "hnc_offload_guard.sh", "echo installed\n")
+	// Read only the loopback index. Every command is a local fixture.
+	index := sysIfindex("lo")
+	full := clsactTestReport("lo", index)
+	missing := clsactTestReport("lo", index)
+	missing["egress_filter"] = false
+	degraded := clsactTestReport("lo", index)
+	degraded["ok"] = false
+	degraded["egress_degraded"] = true
+	degraded["reason_code"] = "egress_degraded"
 	for _, tc := range []struct {
 		name, json      string
 		exit            int
@@ -109,9 +118,10 @@ func TestClsactActionReadback(t *testing.T) {
 		{"denied", `{"check_available":false,"iface":"wlan2","qdisc":true,"map":true,"bpf_filter":true}`, 5, false, false},
 		{"malformed", `garbage "ok":true,"qdisc":true,"map":true,"bpf_filter":true`, 0, false, false},
 		{"stale", `{"check_available":true,"iface":"ap0","ok":true,"qdisc":true,"map":true,"bpf_filter":true}`, 0, false, false},
-		{"missing_egress", `{"check_available":true,"iface":"wlan2","ok":true,"qdisc":true,"map":true,"bpf_filter":true,"egress_expected":true,"egress_filter":false}`, 0, true, false},
-		{"degraded", `{"check_available":true,"iface":"wlan2","ok":false,"qdisc":true,"map":true,"bpf_filter":true,"egress_filter":true,"egress_degraded":true}`, 0, true, false},
-		{"full", `{"check_available":true,"iface":"wlan2","ok":true,"qdisc":true,"map":true,"bpf_filter":true,"egress_expected":true,"egress_filter":true,"egress_degraded":false,"mac_map":true,"stats_map":true}`, 0, true, true},
+		{"missing_egress", clsactReportText(missing), 0, true, false},
+		{"degraded", clsactReportText(degraded), 0, true, false},
+		{"full", clsactReportText(full), 0, true, true},
+		{"exit_failure", clsactReportText(full), 3, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writeStub(t, dir, "hnc_clsact_ctl", fmt.Sprintf("#!/bin/sh\necho '%s'\nexit %d\n", tc.json, tc.exit))

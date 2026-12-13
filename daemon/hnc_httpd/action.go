@@ -1399,25 +1399,14 @@ type clsactCheckResult struct {
 }
 
 func clsactReadback(hncDir, iface string) (clsactCheckResult, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	cmd := hardenCmd(exec.CommandContext(ctx, filepath.Join(hncDir, "bin", "hnc_clsact_ctl"), "check", iface, "--hooks"))
-	cmd.Env = hubAppendAndroidEnv("PATH="+hncExecPATH, "HNC_DIR="+hncDir)
-	out, err := cmd.Output()
-	var probe struct {
-		clsactCheckResult
-		Qdisc   bool `json:"qdisc"`
-		MAC     bool `json:"mac_map"`
-		Stats   bool `json:"stats_map"`
-		Ifindex int  `json:"ifindex"`
-	}
-	if err != nil || json.Unmarshal(out, &probe) != nil || !probe.Available || probe.Iface != iface ||
-		(probe.Ifindex > 0 && sysIfindex(iface) != probe.Ifindex) || readHotspotIfaceName(hncDir) != iface {
+	if hncDir == "" {
 		return clsactCheckResult{}, fmt.Errorf("clsact check unavailable")
 	}
-	result := probe.clsactCheckResult
-	result.Clsact = probe.Qdisc
-	result.OK = result.OK && result.Clsact && result.BPFFilter && result.Map && result.Egress && !result.Degraded && probe.MAC && probe.Stats
+	env := realDPVerifyEnv(&server{hncDir: hncDir})
+	result, _ := clsactProbe(env, iface, true)
+	if !result.Available {
+		return result, fmt.Errorf("clsact check unavailable (%s)", result.Reason)
+	}
 	return result, nil
 }
 

@@ -82,16 +82,18 @@ type TCClassStats = tcstats.Class
 
 // DataplaneBPFMaps BPF Map 与 clsact / ifb0 挂载核验状态。
 type DataplaneBPFMaps struct {
-	BpfMapReadable      bool `json:"bpf_map_readable"`
-	MACMarkEntries      int  `json:"mac_mark_entries"`
-	IPMarkEntries       int  `json:"ip_mark_entries"`
-	AppPolicyEntries    int  `json:"app_policy_entries"`
-	TetherLimitReadable bool `json:"tether_limit_readable"`
-	TetherLimitZeroed   bool `json:"tether_limit_zeroed"`
-	TetherBPFDetected   bool `json:"tether_bpf_detected,omitempty"`
-	TetherFlowEntries   int  `json:"tether_flow_entries,omitempty"`
-	ClsactAttached      bool `json:"clsact_attached"`
-	IFBRedirectPrio2    bool `json:"ifb_redirect_prio2"`
+	BpfMapReadable       bool   `json:"bpf_map_readable"`
+	MACMarkEntries       int    `json:"mac_mark_entries"`
+	IPMarkEntries        int    `json:"ip_mark_entries"`
+	AppPolicyEntries     int    `json:"app_policy_entries"`
+	TetherLimitReadable  bool   `json:"tether_limit_readable"`
+	TetherLimitZeroed    bool   `json:"tether_limit_zeroed"`
+	TetherBPFDetected    bool   `json:"tether_bpf_detected,omitempty"`
+	TetherFlowEntries    int    `json:"tether_flow_entries,omitempty"`
+	ClsactAttached       bool   `json:"clsact_attached"`
+	ClsactCheckAvailable bool   `json:"clsact_check_available"`
+	ClsactReason         string `json:"clsact_reason"`
+	IFBRedirectPrio2     bool   `json:"ifb_redirect_prio2"`
 }
 
 // DataplaneOffloadGuard 硬件卸载慢路径压制核验状态。
@@ -1987,109 +1989,60 @@ func dpInspectBPFMaps(
 	iface string,
 	hotspotActive bool,
 	tcIngressFilters string,
-	offGuard DataplaneOffloadGuard,
+	_ DataplaneOffloadGuard,
 ) DataplaneBPFMaps {
-	out := DataplaneBPFMaps{
-		BpfMapReadable:    false,
-		TetherLimitZeroed: false,
-		TetherBPFDetected: dpDetectSystemTetherBPF(env),
-	}
-
-	// 1. 检查 tether_limit_map 是否全部置 0
+	out := DataplaneBPFMaps{TetherBPFDetected: dpDetectSystemTetherBPF(env), ClsactReason: "not_applicable"}
 	if env.BPFTetherLimitPin != "" && env.Exists != nil && env.Exists(env.BPFTetherLimitPin) {
 		out.TetherBPFDetected = true
 		if b, err := env.ReadFile(env.BPFTetherLimitPin); err == nil {
-			_, allZero, ok := parseTetherLimitMapZeroed(string(b))
-			if ok {
-				out.TetherLimitReadable = true
-				out.TetherLimitZeroed = allZero
-			}
+			_, out.TetherLimitZeroed, out.TetherLimitReadable = parseTetherLimitMapZeroed(string(b))
 		}
 	}
-
-	if !hotspotActive || iface == "" {
+	if !hotspotActive {
 		return out
 	}
-
-	// 2. 调用 hnc_clsact_ctl check <iface> 解析 clsact / bpf_filter / 真实 BPF map 遍历计数
-	var ctlHasQdisc, ctlHasBPF bool
-	var ctlReadableExplicit bool
-	var ctlReadableVal bool
-	ctlMACCount := -1
-	ctlIPCount := -1
-	ctlAppPolicyCount := -1
-	if env.RunCmd != nil {
-		ctlBin := filepath.Join(env.HNCDir, "bin", "hnc_clsact_ctl")
-		raw := dpRunQuick(env, ctlBin, "check", iface)
-		if strings.TrimSpace(raw) != "" {
-			var cm map[string]interface{}
-			if json.Unmarshal([]byte(strings.TrimSpace(raw)), &cm) == nil {
-				ctlHasQdisc = dpJSONBool(cm["qdisc"])
-				ctlHasBPF = dpJSONBool(cm["bpf_filter"])
-				if v, ok := cm["bpf_map_readable"].(bool); ok {
-					ctlReadableExplicit = true
-					ctlReadableVal = v
-				}
-				if _, ok := cm["mac_entries"]; ok {
-					ctlMACCount = int(dpJSONFloat(cm["mac_entries"]))
-				}
-				if _, ok := cm["ip_entries"]; ok {
-					ctlIPCount = int(dpJSONFloat(cm["ip_entries"]))
-				}
-				if _, ok := cm["app_policy_entries"]; ok {
-					ctlAppPolicyCount = int(dpJSONFloat(cm["app_policy_entries"]))
-				}
-				if v, ok := cm["tether_bpf_present"].(bool); ok && v {
-					out.TetherBPFDetected = true
-				}
-				if _, ok := cm["tether_flow_entries"]; ok {
-					if tf := int(dpJSONFloat(cm["tether_flow_entries"])); tf > 0 {
-						out.TetherFlowEntries = tf
-					}
-				}
-				if v, ok := cm["tether_limit_zeroed"].(bool); ok {
-					out.TetherLimitReadable = true
-					out.TetherLimitZeroed = v
-				}
-			}
-		}
+	// A prio-1 ingress filter alone cannot prove the egress hook or map bindings.
+	_, out.IFBRedirectPrio2 = parseIngressPrioLayout(tcIngressFilters)
+	ctl, m := clsactProbe(env, iface, false)
+	out.ClsactCheckAvailable = ctl.Available
+	out.ClsactAttached = ctl.OK
+	out.ClsactReason = ctl.Reason
+	if m["tether_bpf_present"] == true {
+		out.TetherBPFDetected = true
 	}
-
-	// 3. 解析 tc filter show dev <iface> ingress 校验 prio 1 BPF 与 prio 2 ifb0 mirred 分离
-	ingHasBPFPrio1, ingHasIFBPrio2 := parseIngressPrioLayout(tcIngressFilters)
-	out.ClsactAttached = (ctlHasQdisc && ctlHasBPF) || ingHasBPFPrio1
-	out.IFBRedirectPrio2 = ingHasIFBPrio2
-
-	// 4. 仅采信真实内核 BPF map 遍历计数或可读转储; 不可读时诚实置 BpfMapReadable = false, 绝不拿配置条数假回退!
-	anyReadable := false
-	if ctlMACCount >= 0 {
-		out.MACMarkEntries = ctlMACCount
-		anyReadable = true
-	} else if n, ok := dpCountPinnedMapEntries(env, env.BPFMACMapPin); ok {
-		out.MACMarkEntries = n
-		anyReadable = true
+	if n, ok := clsactCount(m["tether_flow_entries"], 1<<31-1); ok && m["tether_flow_visible"] == true {
+		out.TetherFlowEntries = n
 	}
-
-	if ctlIPCount >= 0 {
-		out.IPMarkEntries = ctlIPCount
-		anyReadable = true
-	} else if n, ok := dpCountPinnedMapEntries(env, env.BPFIPMapPin); ok {
-		out.IPMarkEntries = n
-		anyReadable = true
+	if zero, exists := m["tether_limit_zeroed"]; exists {
+		entries, ok := clsactCount(m["tether_limit_entries"], 256)
+		nonzero, nok := clsactCount(m["tether_limit_nonzero"], 256)
+		valid := ok && nok && nonzero <= entries && zero == (entries > 0 && nonzero == 0)
+		// Empty, conflicting and incomplete reports are not evidence of suppression.
+		out.TetherLimitZeroed = valid && zero == true && (!out.TetherLimitReadable || out.TetherLimitZeroed)
+		out.TetherLimitReadable = valid
 	}
-
-	if ctlAppPolicyCount >= 0 {
-		out.AppPolicyEntries = ctlAppPolicyCount
+	macCount, macOK := clsactCount(m["mac_entries"], 256)
+	ipCount, ipOK := clsactCount(m["ip_entries"], 256)
+	if m != nil {
+		macOK = macOK && m["mac_map"] == true
+		ipOK = ipOK && m["map"] == true
+	} else {
+		// A complete textual dump is independent evidence of readability, never attachment.
+		macCount, macOK = dpCountPinnedMapEntries(env, env.BPFMACMapPin)
+		ipCount, ipOK = dpCountPinnedMapEntries(env, env.BPFIPMapPin)
+	}
+	if macOK {
+		out.MACMarkEntries = macCount
+	}
+	if ipOK {
+		out.IPMarkEntries = ipCount
+	}
+	out.BpfMapReadable = macOK && ipOK && (m == nil || m["bpf_map_readable"] == true)
+	if n, ok := clsactCount(m["app_policy_entries"], 1<<31-1); ok && m["app_policy_map"] == true {
+		out.AppPolicyEntries = n
 	} else if n, ok := dpCountPinnedMapEntries(env, dpBPFAppPolicyPath); ok {
 		out.AppPolicyEntries = n
 	}
-
-	if ctlReadableExplicit {
-		out.BpfMapReadable = ctlReadableVal
-	} else {
-		out.BpfMapReadable = anyReadable
-	}
-
 	return out
 }
 
@@ -2099,34 +2052,42 @@ func dpCountPinnedMapEntries(env *dpVerifyEnv, pinPath string) (int, bool) {
 	}
 	if env.ReadFile != nil {
 		if b, err := env.ReadFile(pinPath); err == nil {
-			return countBPFMapTextEntries(string(b)), true
+			return countBPFMapTextEntries(string(b))
 		}
 	}
 	return 0, false
 }
 
-func countBPFMapTextEntries(raw string) int {
+func countBPFMapTextEntries(raw string) (int, bool) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return 0
-	}
 	if strings.HasPrefix(trimmed, "[") {
-		var arr []interface{}
-		if json.Unmarshal([]byte(trimmed), &arr) == nil {
-			return len(arr)
+		var arr []map[string]any
+		if json.Unmarshal([]byte(trimmed), &arr) != nil {
+			return 0, false
 		}
+		for _, entry := range arr {
+			if entry["key"] == nil || entry["value"] == nil {
+				return 0, false
+			}
+		}
+		return len(arr), true
 	}
-	cnt := 0
+	count := 0
 	for _, ln := range strings.Split(trimmed, "\n") {
 		ln = strings.TrimSpace(ln)
-		if ln == "" || strings.HasPrefix(ln, "#") || ln == "{" || ln == "}" || ln == "[]" {
+		if ln == "" || strings.HasPrefix(ln, "#") {
 			continue
 		}
-		if strings.Contains(ln, ":") {
-			cnt++
+		pos := strings.LastIndexByte(ln, ':')
+		if pos < 1 {
+			return 0, false
 		}
+		if _, err := strconv.ParseUint(strings.TrimSpace(ln[pos+1:]), 0, 32); err != nil {
+			return 0, false
+		}
+		count++
 	}
-	return cnt
+	return count, count > 0
 }
 
 // parseTetherLimitMapZeroed 解析 /sys/fs/bpf/tethering/map_offload_tether_limit_map 文本转储。
@@ -2150,7 +2111,7 @@ func parseTetherLimitMapZeroed(raw string) (entries int, allZero, parsed bool) {
 				zero = false
 			}
 		}
-		return len(arr), zero, true
+		return len(arr), len(arr) > 0 && zero, true
 	}
 	allZero = true
 	for _, line := range strings.Split(text, "\n") {

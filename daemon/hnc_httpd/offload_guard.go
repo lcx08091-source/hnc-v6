@@ -32,15 +32,51 @@ func offloadGuardPath(hncDir string) string {
 	return filepath.Join(hncDir, "run", "offload_guard.json")
 }
 
-// readOffloadGuard 解析状态文件; 不存在/损坏返回 nil(JSON 输出 null)
-func readOffloadGuard(hncDir string) map[string]interface{} {
-	b, err := os.ReadFile(offloadGuardPath(hncDir))
-	if err != nil || len(b) == 0 {
+// Runtime files are small atomic snapshots, not stream endpoints. Never
+// block on a FIFO or follow a replacement link while handling a status call.
+func readOffloadSnapshot(path string, limit int64) ([]byte, os.FileInfo) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil
+	}
+	raw, _, err := readRegularSnapshot(path, st, limit)
+	if err != nil {
+		return nil, nil
+	}
+	return raw, st
+}
+
+func guardBootMatches(id any) bool {
+	boot, ok := id.(string)
+	if !ok || len(boot) != 36 {
+		return false
+	}
+	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	return err == nil && strings.TrimSpace(string(b)) == boot
+}
+
+// Older status files can still describe a sample. Only new status files
+// with a confirmed boot and a current hotspot generation can prove control.
+func readOffloadGuard(hncDir string) map[string]any {
+	b, st := readOffloadSnapshot(offloadGuardPath(hncDir), 4096)
+	m := flatProbeFields(string(b))
+	if m == nil {
 		return nil
 	}
-	var m map[string]interface{}
-	if json.Unmarshal(b, &m) != nil {
-		return nil
+	for k, v := range m {
+		if n, ok := v.(json.Number); ok {
+			i, err := n.Int64()
+			if err != nil {
+				return nil
+			}
+			m[k] = i
+		}
+	}
+	delete(m, "generation_current")
+	if id, ok := m["boot_id"]; ok {
+		delete(m, "boot_id")
+		state, err := os.Lstat(filepath.Join(hncDir, "run", "hnc_state"))
+		m["generation_current"] = err == nil && state.Mode().IsRegular() && !state.ModTime().After(st.ModTime()) && guardBootMatches(id)
 	}
 	return m
 }
@@ -49,13 +85,13 @@ const offloadSampleTTL = 90 * time.Second
 
 // hnc_state 是状态机发布的物理接口。不能用缓存中过期的 ACTIVE 冒充新一代的流量。
 func offloadBinding(hncDir string) (iface string, down bool) {
-	b, err := os.ReadFile(filepath.Join(hncDir, "run", "hnc_state"))
-	if err != nil {
+	b, st := readOffloadSnapshot(filepath.Join(hncDir, "run", "hnc_state"), 128)
+	if st == nil {
 		return "", false
 	}
 	line := strings.TrimSpace(string(b))
-	if strings.HasPrefix(line, "ACTIVE:") {
-		return strings.TrimPrefix(line, "ACTIVE:"), false
+	if name, ok := strings.CutPrefix(line, "ACTIVE:"); ok && isValidHotspotIfaceName(name) {
+		return name, false
 	}
 	return "", line == "PENDING"
 }
@@ -63,13 +99,34 @@ func offloadBinding(hncDir string) (iface string, down bool) {
 func offloadFresh(g map[string]any, iface string, down bool, maxAge time.Duration) bool {
 	return offloadFreshAt(g, iface, down, maxAge, time.Now())
 }
+func guardInteger(v any) (int64, bool) {
+	i, ok := toInt64(v)
+	switch n := v.(type) {
+	case int64, int:
+		return i, ok
+	case float64:
+		return i, ok && float64(i) == n
+	default:
+		return 0, false
+	}
+}
+
 func offloadFreshAt(g map[string]any, iface string, down bool, maxAge time.Duration, now time.Time) bool {
 	if g == nil {
 		return false
 	}
-	lc, _ := toInt64(g["last_check"])
+	// Raw files read by the dataplane and the API's normalized copy must
+	// agree on the kernel generation. Do not disclose a boot UUID in API data.
+	fresh, bound := g["generation_current"]
+	if id, raw := g["boot_id"]; raw {
+		fresh, bound = guardBootMatches(id), true
+	}
+	if bound && fresh != true {
+		return false
+	}
+	lc, valid := guardInteger(g["last_check"])
 	age := now.Sub(time.Unix(lc, 0))
-	if lc <= 0 || age > maxAge || age < -5*time.Second {
+	if !valid || lc <= 0 || age > maxAge || age < -5*time.Second {
 		return false
 	}
 	state := asString(g["offload_state"])
@@ -79,7 +136,11 @@ func offloadFreshAt(g map[string]any, iface string, down bool, maxAge time.Durat
 	if iface != "" && iface != asString(g["iface"]) {
 		return false
 	}
-	if idx, _ := toInt64(g["ifindex"]); idx > 0 && (!isValidHotspotIfaceName(iface) || int64(sysIfindex(iface)) != idx) {
+	idx, valid := guardInteger(g["ifindex"])
+	if bound && iface != "" && (!valid || idx <= 0) {
+		return false
+	}
+	if idx > 0 && (!isValidHotspotIfaceName(iface) || int64(sysIfindex(iface)) != idx) {
 		return false
 	}
 	switch state {
@@ -98,4 +159,181 @@ func offloadGuardFreshState(hncDir string, maxAge time.Duration) (string, bool) 
 		return "", false
 	}
 	return asString(g["offload_state"]), true
+}
+
+// The controller emits one flat object. Reject duplicate keys (especially
+// identity), truncated output, imprecise integers and nested data.
+func flatProbeFields(raw string) map[string]any {
+	if len(raw) == 0 || len(raw) > 4096 {
+		return nil
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil
+	}
+	m := make(map[string]any)
+	for dec.More() {
+		k, err := dec.Token()
+		key, ok := k.(string)
+		if err != nil || !ok {
+			return nil
+		}
+		if _, duplicate := m[key]; duplicate {
+			return nil
+		}
+		v, err := dec.Token()
+		if _, nested := v.(json.Delim); err != nil || nested {
+			return nil
+		}
+		m[key] = v
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') || strings.TrimSpace(raw[dec.InputOffset():]) != "" {
+		return nil
+	}
+	return m
+}
+
+func clsactCount(v any, limit int) (int, bool) {
+	n, ok := v.(json.Number)
+	if !ok {
+		return 0, false
+	}
+	i, err := n.Int64()
+	if err != nil || i < 0 || i > int64(limit) {
+		return 0, false
+	}
+	return int(i), true
+}
+
+func readControllerProbe(env *dpVerifyEnv, iface, option string) (clsactCheckResult, map[string]any) {
+	r := clsactCheckResult{Iface: iface, Reason: "iface_unavailable"}
+	if env == nil || env.HNCDir == "" || env.Ifindex == nil || env.ReadFile == nil || !isValidHotspotIfaceName(iface) {
+		return r, nil
+	}
+	current := func() bool {
+		raw, err := env.ReadFile(filepath.Join(env.HNCDir, "run", "hnc_state"))
+		return err == nil && strings.TrimSpace(string(raw)) == "ACTIVE:"+iface
+	}
+	idx := env.Ifindex(iface)
+	if idx <= 0 || !current() {
+		return r, nil
+	}
+	r.Reason = "check_unavailable"
+	ctl := filepath.Join(env.HNCDir, "bin", "hnc_clsact_ctl")
+	if st, err := os.Lstat(ctl); err == nil && (!st.Mode().IsRegular() || st.Mode()&0111 == 0) {
+		return r, nil
+	}
+	args := []string{"check", iface}
+	if option != "" {
+		args = append(args, option)
+	}
+	raw, err := dpRunQuickErr(env, ctl, args...)
+	if env.Ifindex(iface) != idx || !current() {
+		r.Reason = "iface_changed"
+		return r, nil
+	}
+	m := flatProbeFields(raw)
+	readIdx, hasIndex := clsactCount(m["ifindex"], 1<<31-1)
+	if !hasIndex || readIdx != idx || m["iface"] != iface {
+		return r, nil
+	}
+	reason, _ := m["reason_code"].(string)
+	if err != nil || m["check_available"] != true {
+		switch reason {
+		case "iface_unavailable", "netlink_unavailable", "map_unreadable", "binding_unavailable":
+			r.Reason = reason
+		}
+		return r, nil
+	}
+	return r, m
+}
+
+func clsactProbe(env *dpVerifyEnv, iface string, hooksOnly bool) (clsactCheckResult, map[string]any) {
+	opt := ""
+	if hooksOnly {
+		opt = "--hooks"
+	}
+	r, m := readControllerProbe(env, iface, opt)
+	if m == nil {
+		return r, nil
+	}
+	reason, _ := m["reason_code"].(string)
+	for _, k := range []string{"ok", "qdisc", "bpf_filter", "egress_filter", "egress_expected", "egress_degraded", "map", "mac_map", "stats_map", "bpf_map_readable", "map_binding_verified", "downlink_stats_ok"} {
+		if _, ok := m[k].(bool); !ok {
+			return r, nil
+		}
+	}
+	r.Clsact = m["qdisc"] == true
+	r.BPFFilter = m["bpf_filter"] == true
+	r.Map = m["map"] == true
+	r.Egress = m["egress_filter"] == true
+	r.Degraded = m["egress_degraded"] == true
+	_, ipOK := clsactCount(m["ip_entries"], 256)
+	_, macOK := clsactCount(m["mac_entries"], 256)
+	switch {
+	case !r.Clsact || !r.BPFFilter:
+		r.Reason = "not_attached"
+	case !r.Map:
+		r.Reason = "map_missing"
+	case reason == "binding_mismatch":
+		r.Reason = reason
+	case !r.Egress || r.Degraded || m["mac_map"] != true || m["stats_map"] != true:
+		r.Reason = "egress_degraded"
+	case m["ok"] == true && reason == "ok" && m["egress_expected"] == true &&
+		m["downlink_stats_ok"] == true && m["map_binding_verified"] == true &&
+		m["bpf_map_readable"] == true && ipOK && macOK:
+		r.OK = true
+		r.Reason = "ok"
+	default:
+		return r, nil
+	}
+	r.Available = true
+	return r, m
+}
+
+// Controls prove a recent verified intervention. Throughput and actual
+// enforcement still require live class counters, not just a quiet sample.
+func offloadControlCandidate(g map[string]any, iface string) bool {
+	if g["generation_current"] != true || !offloadFresh(g, iface, false, offloadSampleTTL) ||
+		(g["mode"] != "auto" && g["mode"] != "on") ||
+		(g["offload_state"] != "IDLE" && g["offload_state"] != "CAPABLE") ||
+		g["sample_available"] != true || g["sample_reason"] != "ok" || g["reason_code"] != "ok" ||
+		g["fallback_active"] != true || g["slowpath"] != "ok" ||
+		g["tether_setting_known"] != true || g["tether_offload_disabled"] != true {
+		return false
+	}
+	switch g["hwnat"] {
+	case "disabled", "already_disabled", "skipped_not_mtk", "skipped_qcom":
+		return true
+	}
+	return false
+}
+
+// Probe the active adapter's canonical pin only for plausible candidates.
+// A fresh settings value or a nonempty marker alone cannot establish that
+// quota suppression survived a map replacement or a hotspot restart.
+func verifyCurrentOffload(hncDir, iface string) bool {
+	if hncDir == "" || !isValidHotspotIfaceName(iface) {
+		return false
+	}
+	if _, err := os.Lstat(filepath.Join(hncDir, "data", "hnc.paused")); !os.IsNotExist(err) {
+		return false
+	}
+	g := readOffloadGuard(hncDir)
+	if !offloadControlCandidate(g, iface) {
+		return false
+	}
+	if current, _ := offloadBinding(hncDir); current != iface {
+		return false
+	}
+	env := realDPVerifyEnv(&server{hncDir: hncDir})
+	_, quota := readControllerProbe(env, iface, "--quota")
+	entries, ok := clsactCount(quota["tether_limit_entries"], 256)
+	nonzero, nok := clsactCount(quota["tether_limit_nonzero"], 256)
+	if quota["probe"] != "tether_quota" || !ok || !nok || entries == 0 || nonzero != 0 || quota["tether_limit_zeroed"] != true {
+		return false
+	}
+	after := readOffloadGuard(hncDir)
+	return after["last_check"] == g["last_check"] && after["ifindex"] == g["ifindex"] && offloadControlCandidate(after, iface)
 }

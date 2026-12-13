@@ -20,7 +20,7 @@ static int mock_close(int);
 #undef unlink
 #undef syscall
 
-enum { IP = 10, MAC, STATS, NEWFD, PROG };
+enum { IP = 10, MAC, STATS, NEWFD, PROG, QUOTA };
 static struct fake_map {
     struct bpf_map_info info;
     int present, count;
@@ -30,6 +30,7 @@ static struct fake_map {
 static struct {
     int deny_open, deny_info, deny_lookup, deny_next, fail_write, drop_write;
     int writes, reads, unlinks, bad_ids;
+    int quota_count, quota_nonzero, repeat, remount, opens, wrong_size;
 } ctl;
 
 static void reset(void)
@@ -62,7 +63,7 @@ static int err(int e)
 
 static int mock_close(int fd)
 {
-    assert(fd >= IP && fd <= PROG);
+    assert(fd >= IP && fd <= QUOTA);
     return 0;
 }
 
@@ -88,6 +89,10 @@ static long mock_syscall(long num, ...)
     }
     if (cmd == BPF_OBJ_GET) {
         const char *path = (const char *)(uintptr_t)a->pathname;
+        if (!strcmp(path, HNC_TETHER_LIMIT_PIN)) {
+            ctl.opens++;
+            return ctl.deny_open == QUOTA ? err(EACCES) : QUOTA;
+        }
         int fd = !strcmp(path, MAP_PIN) ? IP : !strcmp(path, MAC_MAP_PIN) ? MAC :
                  !strcmp(path, STATS_MAP_PIN) ? STATS : -1;
         if (fd < 0 || !maps[fd-IP].present) return err(ENOENT);
@@ -96,8 +101,16 @@ static long mock_syscall(long num, ...)
     }
     if (cmd == HNC_BPF_OBJ_GET_INFO_BY_FD) {
         int fd = (int)a->info.bpf_fd;
-        assert(fd >= IP && fd <= PROG);
+        assert(fd >= IP && fd <= QUOTA);
         if (ctl.deny_info == fd) return err(EPERM);
+        if (fd == QUOTA) {
+            struct bpf_map_info *p = (struct bpf_map_info *)(uintptr_t)a->info.info;
+            p->type = BPF_MAP_TYPE_HASH;
+            p->id = (ctl.remount && ctl.opens > 1) ? 10 : 9;
+            p->key_size = 4;
+            p->value_size = ctl.wrong_size ? 20 : 8;
+            return 0;
+        }
         if (fd == PROG) {
             struct bpf_prog_info *p = (struct bpf_prog_info *)(uintptr_t)a->info.info;
             assert(a->info.info_len == sizeof(*p) && p->nr_map_ids >= 3);
@@ -115,6 +128,20 @@ static long mock_syscall(long num, ...)
     }
     if (cmd == BPF_OBJ_PIN) return err(EEXIST);
     int fd = (int)a->map_fd;
+    if (fd == QUOTA) {
+        ctl.reads++;
+        uint32_t key = a->key ? *(uint32_t *)(uintptr_t)a->key : 0;
+        if (cmd == BPF_MAP_GET_NEXT_KEY) {
+            if (ctl.deny_next) return err(EIO);
+            if ((int)key >= ctl.quota_count) return err(ENOENT);
+            *(uint32_t *)(uintptr_t)a->next_key = ctl.repeat ? 1 : key + 1;
+            return 0;
+        }
+        assert(cmd == BPF_MAP_LOOKUP_ELEM);
+        if ((int)key == ctl.deny_lookup) return err(EACCES);
+        *(uint64_t *)(uintptr_t)a->value = ((int)key == ctl.quota_nonzero) ? UINT64_MAX : 0;
+        return 0;
+    }
     assert(fd == IP || fd == MAC);
     const void *key = (const void *)(uintptr_t)a->key;
     struct fake_map *m = &maps[fd-IP];
@@ -162,8 +189,31 @@ static int run_sync(const char *input)
     return cmd_sync();
 }
 
+static void test_quota(void)
+{
+    for (int i = 0; i <= 9; ++i) {
+        int present = 0, readable, entries, nonzero;
+        reset();
+        ctl.quota_count = i == 0 ? 0 : i == 9 ? 257 : 2;
+        if (i == 2) ctl.quota_nonzero = 2;
+        if (i == 3) ctl.deny_open = QUOTA;
+        if (i == 4) ctl.deny_next = 1;
+        if (i == 5) ctl.deny_lookup = 2;
+        if (i == 6) ctl.repeat = 1;
+        if (i == 7) ctl.remount = 1;
+        if (i == 8) ctl.wrong_size = 1;
+        probe_tether_limit_state(&present, &readable, &entries, &nonzero, 1);
+        CHECK(present == (i != 3));
+        CHECK(readable == (i < 3));
+        CHECK(entries == (i == 1 || i == 2 ? 2 : 0));
+        CHECK(nonzero == (i == 2));
+        CHECK(!ctl.writes && !ctl.unlinks);
+    }
+}
+
 static void test_schema(void)
 {
+    test_quota();
     reset();
     CHECK(verify_program_maps(101, 1, 2, 3) == 1);
     CHECK(verify_program_maps(101, 0, 2, 3) == 1);
