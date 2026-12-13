@@ -75,7 +75,7 @@ type mergeOps interface {
 	// syncConnBlocks 重新展开 conn_blocks(含 app_controls 派生项)并跑同步脚本; 调用方持 connBlockMu
 	syncConnBlocks() error
 	// syncAppLimits 让 apply_app_limits.sh 按新 app_limits 重新下发
-	syncAppLimits()
+	syncAppLimits() error
 }
 
 type realMergeOps struct{ s *server }
@@ -181,7 +181,7 @@ func (o realMergeOps) syncConnBlocks() error {
 	return nil
 }
 
-func (o realMergeOps) syncAppLimits() { go triggerAppLimitApply(o.s.hncDir) }
+func (o realMergeOps) syncAppLimits() error { return triggerAppLimitApply(o.s.hncDir) }
 
 // macMergeOpsFor / macMergeFailStep: 测试钩子(注入假副作用 / 在某一步注入失败)
 var macMergeOpsFor = func(s *server) mergeOps { return realMergeOps{s} }
@@ -435,7 +435,10 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 		}
 		c.mu.Unlock()
 	}
-	appLim := loadAppLimits(h)
+	appLim, err := readAppLimits(h)
+	if err != nil {
+		return nil, &mergeErr{"read failed", err.Error()}
+	}
 	appCtl := loadAppControls(h)
 
 	// ── 冲突检查 ──
@@ -687,9 +690,27 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 		steps = append(steps, mergeStep{name: "app_limits", do: func() error {
 			appLimitMu.Lock()
 			defer appLimitMu.Unlock()
-			sj = snapFile(filepath.Join(h, appLimitsJSONRelPath))
-			sf = snapFile(filepath.Join(h, appLimitsFlatRelPath))
-			f := loadAppLimits(h)
+			f, err := readAppLimits(h)
+			if err != nil {
+				return err
+			}
+			snap := func(rel string) (fileSnap, error) {
+				path := filepath.Join(h, rel)
+				b, err := readDPIRulesFile(path, appLimitConfigMaxBytes)
+				if err != nil && !os.IsNotExist(err) {
+					return fileSnap{}, err
+				}
+				return fileSnap{path: path, data: b, existed: err == nil}, nil
+			}
+			beforeJSON, err := snap(appLimitsJSONRelPath)
+			if err != nil {
+				return err
+			}
+			beforeFlat, err := snap(appLimitsFlatRelPath)
+			if err != nil {
+				return err
+			}
+			sj, sf = beforeJSON, beforeFlat
 			var add []AppLimitItem
 			for _, o := range f.Items {
 				if o.MAC != from {
@@ -713,15 +734,14 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 			if err := saveAppLimits(h, f); err != nil {
 				return err
 			}
-			ops.syncAppLimits()
-			return nil
+			return ops.syncAppLimits()
 		}, undo: func() {
 			appLimitMu.Lock()
 			defer appLimitMu.Unlock()
 			if sj.path != "" {
-				_ = sj.restore()
-				_ = sf.restore()
-				ops.syncAppLimits()
+				if err := errors.Join(sj.restore(), sf.restore(), ops.syncAppLimits()); err != nil {
+					res.Warnings = append(res.Warnings, "app_limits rollback: "+err.Error())
+				}
 			}
 		}})
 	}
@@ -991,19 +1011,24 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 	}
 	if hasAppLimitFor(appLim, from) {
 		appLimitMu.Lock()
-		f := loadAppLimits(h)
-		kept := f.Items[:0]
-		for _, it := range f.Items {
-			if it.MAC != from {
-				kept = append(kept, it)
+		f, err := readAppLimits(h)
+		if err == nil {
+			kept := f.Items[:0]
+			for _, it := range f.Items {
+				if it.MAC != from {
+					kept = append(kept, it)
+				}
 			}
-		}
-		f.Items = kept
-		if err := saveAppLimits(h, f); err != nil {
-			warn("app_limits: %v", err)
+			f.Items = kept
+			err = saveAppLimits(h, f)
 		}
 		appLimitMu.Unlock()
-		ops.syncAppLimits()
+		if err == nil {
+			err = ops.syncAppLimits()
+		}
+		if err != nil {
+			warn("app_limits: %v", err)
+		}
 	}
 	if hasAppCtlFor(appCtl, from) {
 		appCtlMu.Lock()
@@ -1999,9 +2024,9 @@ func (s *server) deviceUnmerge(from, to string, auto bool, now time.Time) (*unme
 		// 4) 还原按应用限速(JSON + flat)
 		{
 			appLimitMu.Lock()
-			f := loadAppLimits(h)
+			f, err := readAppLimits(h)
 			hadAny := hasAppLimitFor(f, from) || hasAppLimitFor(f, to) || len(arch.ToBefore.AppLimits) > 0 || len(arch.FromSnap.AppLimits) > 0
-			if hadAny {
+			if hadAny && err == nil {
 				kept := make([]AppLimitItem, 0, len(f.Items))
 				for _, it := range f.Items {
 					if it.MAC != from && it.MAC != to {
@@ -2011,15 +2036,17 @@ func (s *server) deviceUnmerge(from, to string, auto bool, now time.Time) (*unme
 				kept = append(kept, arch.ToBefore.AppLimits...)
 				kept = append(kept, arch.FromSnap.AppLimits...)
 				f.Items = kept
-				if err := saveAppLimits(h, f); err != nil {
-					warn("app_limits: %v", err)
-				} else {
+				err = saveAppLimits(h, f)
+				if err == nil {
 					restoredSet["app_limits"] = true
 				}
 			}
 			appLimitMu.Unlock()
-			if hadAny {
-				ops.syncAppLimits()
+			if hadAny && err == nil {
+				err = ops.syncAppLimits()
+			}
+			if err != nil {
+				warn("app_limits: %v", err)
 			}
 		}
 

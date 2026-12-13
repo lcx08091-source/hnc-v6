@@ -351,6 +351,5 @@ func actionAppLimitSharedIPsSet(hncDir string, p map[string]string) actionResp {
 	if rc, out := runBin(hncDir, "json_set.sh", "top", appLimitIncludeSharedKey, val); rc != 0 {
 		return actionResp{OK: false, Error: "rules.json write failed", Detail: strings.TrimSpace(out)}
 	}
-	triggerAppLimitApply(hncDir)
-	return actionResp{OK: true, Detail: appLimitIncludeSharedKey + "=" + val}
+	return appLimitPending(hncDir, appLimitIncludeSharedKey+"="+val)
 }
