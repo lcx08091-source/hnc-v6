@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -40,6 +39,7 @@ func (g leashGeneration) same(b leashGeneration) bool {
 type leashRuntime struct {
 	loaded, dirty, validTargets bool
 	generation                  leashGeneration
+	receipt                     os.FileInfo
 	verifiedAt, retryAt         time.Time
 	kbps, requested             int
 	retryDelay                  time.Duration
@@ -154,7 +154,7 @@ func (e *updateLeashEngine) leashCandidates(want []UpdateLeashSession) ([]Update
 	return endpoints, ready, reason
 }
 
-// 真实通道通过 syncTacticalMangle 复核链、两个入口和两端实际规则。
+// 真实通道通过 syncTacticalMangle 复核 FORWARD 入口与两端实际规则。
 // 注入的测试通道保留分协议独立回执，不让一侧错误丢失。
 func (e *updateLeashEngine) applyLeashMarks(v4, v6 string, active bool) error {
 	e.mu.Lock()
@@ -190,18 +190,8 @@ func (e *updateLeashEngine) syncLeashTargets(now time.Time, want []UpdateLeashSe
 	if e.srv == nil || e.srv.hncDir == "" {
 		return nil, "缺少 HNC 工作目录"
 	}
-	if !r.loaded {
-		r.loaded = true
-		// 进程重启后只在旧快照显示仍有本组件待清理项时主动检查。
-		if b, _, err := readBackupRegular(e.activeRunPath(), 2<<20); err == nil {
-			var old struct {
-				Leashed []json.RawMessage
-				Pending bool `json:"pending_cleanup"`
-			}
-			if json.Unmarshal(b, &old) == nil {
-				r.dirty = len(old.Leashed) > 0 || old.Pending
-			}
-		}
+	if err := e.loadLeashReceipt(); err != nil {
+		return nil, "更新限速恢复记录不可读，等待重新核验"
 	}
 	if len(want) == 0 && !wasActive && !r.dirty && r.kbps == 0 {
 		return nil, ""
@@ -234,6 +224,12 @@ func (e *updateLeashEngine) syncLeashTargets(now time.Time, want []UpdateLeashSe
 	}
 	detail := ""
 	if active {
+		// 在第一次触碰内核前先留下仅供本模块恢复的凭据，覆盖提交过程中崩溃的窗口。
+		if !r.dirty || !e.leashReceiptCurrent() {
+			if err := e.saveLeashReceipt(nil, true); err != nil {
+				return nil, "更新限速恢复记录不可写，暂未下发"
+			}
+		}
 		if err := e.applyLeashDataplane(kbps); err != nil {
 			detail = "更新限速队列未核实"
 			// 旧会话的 IP 可能已被另一台设备使用。TC 失败时也应尝试撤销上一次打标。
