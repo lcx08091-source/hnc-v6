@@ -1,13 +1,13 @@
 // self_fg_truth.go — v5.24 T2 本机前台真值采集。
 //
 // 干什么: 本机开着「本机流量归因」时, 每 10 秒读一次当前前台 App 的包名,
-// 只在前台变化时往 run/self_fg.YYYYMMDD.jsonl 追加一行「这个时刻, 前台是某个包」。
+// 只在前台变化时往 data/self_studio/self_fg.YYYYMMDD.jsonl 追加一行「这个时刻, 前台是某个包」。
 // 这是 v5.25 前台评估(HMM 那套)要用的真值 —— v5.24 只采集, 不拿它评估。
 //
 // 边界(工作文档 §2):
 //   - 只采本机自己, 不碰热点客户端设备。
 //   - 只存 时间 + 包名 + 取数方式; 不存窗口标题、界面内容、截图。
-//   - 只写本机 run/ 下, 7 天过期, 不上传。
+//   - 只写本机 data/self_studio/ 下, 7 天过期, 不上传。
 //   - 不改变任何识别 / 限速 / 封锁行为; 本文件是纯采集旁路。
 //
 // 资源(§2.3 + §7):
@@ -21,13 +21,19 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
+	"hnc.io/dpid/output"
+	"hnc.io/dpid/runfs"
 	"hnc.io/dpid/tzlocal"
 )
 
@@ -108,19 +114,21 @@ func (s *server) fgTruthLoop(stop <-chan struct{}) {
 			}
 			continue
 		}
-		iv = selfFGInterval
-		lastPkg = pkg
 		rec := selfFGRecord{Ts: now.Unix(), Pkg: pkg, Source: src}
 		if err := appendSelfFG(s.hncDir, now, rec); err != nil {
+			// 仅在下一次实际取到前台包名时重试，不缓存失败时的探测结果。
+			iv = selfFGMaxInterval
 			continue
 		}
+		lastPkg = pkg
+		iv = selfFGInterval
 		sweepSelfFG(s.hncDir, now)
 	}
 }
 
 // selfFGEnabled 本机抓包开关是否打开(和 dpid self_capture 同一个标志文件)。
 func selfFGEnabled(hncDir string) bool {
-	_, err := os.Stat(filepath.Join(hncDir, "run", "self_capture.enabled"))
+	_, err := output.HistoryFileInfo(filepath.Join(hncDir, "run", "self_capture.enabled"))
 	return err == nil
 }
 
@@ -214,6 +222,9 @@ func selfFGPath(hncDir string, t time.Time) string {
 // appendSelfFG 追加一行(文件不存在则创建, 单日上限 1 MiB 超限停止当日追加)。
 // 失败只返回 err, 不影响循环。
 func appendSelfFG(hncDir string, t time.Time, rec selfFGRecord) error {
+	if rec.Ts <= 0 || strings.TrimSpace(rec.Pkg) == "" {
+		return os.ErrInvalid
+	}
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -222,19 +233,63 @@ func appendSelfFG(hncDir string, t time.Time, rec selfFGRecord) error {
 	if len(b) > selfFGMaxDayBytes {
 		return nil
 	}
-	if _, err := ensureSelfStudioDir(hncDir); err != nil {
+	path := selfFGPath(hncDir, t)
+	before, err := output.HistoryFileInfo(path)
+	flags := os.O_APPEND | os.O_RDWR | syscall.O_NONBLOCK | syscall.O_NOFOLLOW
+	if os.IsNotExist(err) {
+		if _, err = ensureSelfStudioDir(hncDir); err != nil {
+			return err
+		}
+		flags |= os.O_CREATE | os.O_EXCL
+	} else if err != nil {
 		return err
 	}
-	path := selfFGPath(hncDir, t)
-	if fi, err := os.Stat(path); err == nil && fi.Size()+int64(len(b)) > selfFGMaxDayBytes {
-		return nil
-	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, selfFGFileMode)
+	f, err := os.OpenFile(path, flags, selfFGFileMode)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	_, err = f.Write(b)
+	unlock, err := output.LockLabelSamples(f, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	current, err := output.HistoryFileInfo(path)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(st, current) || before != nil && !os.SameFile(before, st) {
+		return os.ErrInvalid
+	}
+	// 最多读取原文件尾部一个字节，兼容末条 JSON 尚无换行的旧文件。
+	size := st.Size()
+	if size >= selfFGMaxDayBytes {
+		return nil
+	}
+	if size > 0 {
+		var last [1]byte
+		if _, err = f.ReadAt(last[:], size-1); err != nil {
+			return err
+		}
+		if last[0] != '\n' {
+			b = append([]byte{'\n'}, b...)
+		}
+	}
+	if size+int64(len(b)) > selfFGMaxDayBytes {
+		return nil
+	}
+	n, err := f.Write(b)
+	if err == nil && n < len(b) {
+		err = io.ErrShortWrite
+	}
+	// 与标签写者共用短期锁。磁盘满时只清理本次尚未完成的尾部。
+	if err != nil && n > 0 {
+		return errors.Join(err, f.Truncate(size))
+	}
 	return err
 }
 
@@ -243,20 +298,40 @@ func appendSelfFG(hncDir string, t time.Time, rec selfFGRecord) error {
 func sweepSelfFG(hncDir string, now time.Time) {
 	cutoff := tzlocal.CivilDate(now.Local(), -selfFGRetainDays).Format("20060102")
 	for _, dir := range selfStudioScanDirs(hncDir) {
-		entries, err := os.ReadDir(dir)
+		sweepSelfFGDir(dir, cutoff)
+	}
+}
+
+func sweepSelfFGDir(dir, cutoff string) {
+	if err := backupDirCheck(dir, false); err != nil {
+		return
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !e.Type().IsRegular() || !strings.HasPrefix(name, "self_fg.") || !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		day := strings.TrimSuffix(strings.TrimPrefix(name, "self_fg."), ".jsonl")
+		if day >= cutoff || !validSampleDate(day) {
+			continue
+		}
+		before, err := output.HistoryFileInfo(filepath.Join(dir, name))
 		if err != nil {
 			continue
 		}
-		for _, e := range entries {
-			name := e.Name()
-			if e.IsDir() || !strings.HasPrefix(name, "self_fg.") || !strings.HasSuffix(name, ".jsonl") {
-				continue
-			}
-			day := strings.TrimSuffix(strings.TrimPrefix(name, "self_fg."), ".jsonl")
-			if len(day) != 8 || day >= cutoff {
-				continue
-			}
-			_ = os.Remove(filepath.Join(dir, name))
+		// 相对已打开的目录清理。目录改名、目标换代或出现链接都保留文件。
+		current, err := root.Lstat(name)
+		if err == nil && runfs.ValidRegular(current) && sameStatusFile(before, current) {
+			_ = root.Remove(name)
 		}
 	}
 }
