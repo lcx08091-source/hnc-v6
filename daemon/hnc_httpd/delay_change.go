@@ -20,6 +20,8 @@ type delayChange struct {
 	before              map[string]interface{}
 	old                 delayTarget
 	oldMode             string
+	stateFile           os.FileInfo
+	ifindex             int
 }
 
 func startDelayChange(dir, mac string) (*delayChange, actionResp) {
@@ -58,6 +60,19 @@ func (d *delayChange) detectIface() actionResp {
 	d.iface = strings.TrimSpace(out)
 	if !isValidHotspotIfaceName(d.iface) {
 		return actionResp{Error: "no hotspot iface", Detail: "热点接口不可用"}
+	}
+	state := filepath.Join(d.dir, "run", "hnc_state")
+	st, err := os.Lstat(state)
+	if err == nil {
+		if !st.Mode().IsRegular() || readHotspotIfaceName(d.dir) != d.iface {
+			return actionResp{Error: "no hotspot iface", Detail: "热点接口已改变"}
+		}
+		d.stateFile = st
+	} else if !os.IsNotExist(err) {
+		return actionResp{Error: "iface detect failed", Detail: "热点状态不可读"}
+	}
+	if n, err := nlIfaceIndexByName(d.iface); err == nil && n > 0 {
+		d.ifindex = n
 	}
 	d.refreshIP()
 	return actionResp{}
@@ -106,7 +121,27 @@ func (d *delayChange) allocate() actionResp {
 	return actionResp{}
 }
 
+func (d *delayChange) sameGeneration() bool {
+	if d.iface == "" {
+		return true
+	}
+	if d.stateFile != nil {
+		st, err := os.Lstat(filepath.Join(d.dir, "run", "hnc_state"))
+		if err != nil || !st.Mode().IsRegular() || !os.SameFile(st, d.stateFile) || !st.ModTime().Equal(d.stateFile.ModTime()) || readHotspotIfaceName(d.dir) != d.iface {
+			return false
+		}
+	}
+	if d.ifindex > 0 {
+		idx, err := nlIfaceIndexByName(d.iface)
+		return err == nil && idx == d.ifindex
+	}
+	return true
+}
+
 func (d *delayChange) stillOwns(dm map[string]interface{}) bool {
+	if !d.sameGeneration() {
+		return false
+	}
 	t, err := savedDelayTarget(dm)
 	return err == nil && t == d.old && anyToRuleInt(dm["mark_id"]) == d.mid
 }
@@ -151,6 +186,16 @@ func (d *delayChange) save(t delayTarget, mode string) error {
 
 func (d *delayChange) pending(r actionResp) actionResp {
 	if d.mid > 0 {
+		dm, ok, err := rulesStore.GetDeviceMap(d.dir, d.mac)
+		if err != nil || !ok || !d.stillOwns(dm) {
+			// 不把旧代次的状态写回已转交其他设备的编号。
+			if err := markLimitRepair(d.dir); err != nil {
+				log.Printf("弱网同步标志写入失败: %v", err)
+			}
+			r.OK = false
+			r.Detail += " 设备或接口已变化，保留新状态并等待同步。"
+			return r.withStatus(actionStatusPartial).withStep("rollback", actionStepFailed)
+		}
 		record := fmt.Sprintf("%s - %d %d %s pending\n", d.iface, d.old.delay, d.old.jitter, d.old.lossString())
 		for path, value := range map[string]string{"tc_delay_" + d.midString(): record, "tc_restore_pending": ""} {
 			if err := writeFileAtomicWithPerm(filepath.Join(d.dir, "run", path), []byte(value), 0600); err != nil {
@@ -175,7 +220,7 @@ func (d *delayChange) releaseNew(r actionResp, removeClass bool) actionResp {
 		return d.pending(r)
 	}
 	if removeClass {
-		if rc, out := runBin(d.dir, "tc_manager.sh", "remove", d.iface, d.midString()); rc != 0 || !delayRateCleared(out, false) {
+		if rc, out := runDelayTC(d.dir, "remove", d.iface, d.midString()); rc != 0 || !delayRateCleared(out, false) {
 			return d.pending(r)
 		}
 	}
@@ -186,7 +231,10 @@ func (d *delayChange) releaseNew(r actionResp, removeClass bool) actionResp {
 }
 
 func (d *delayChange) apply(t delayTarget) (int, string) {
-	return runBin(d.dir, "tc_manager.sh", "set_delay", d.iface, d.midString(),
+	if !d.sameGeneration() {
+		return 14, "热点接口已重建"
+	}
+	return runDelayTC(d.dir, "set_delay", d.iface, d.midString(),
 		strconv.Itoa(t.delay), strconv.Itoa(t.jitter), t.lossString(), d.ip, "strict")
 }
 
@@ -207,7 +255,7 @@ func (d *delayChange) compensate(r actionResp) actionResp {
 	}
 	rc, out := d.apply(d.old)
 	mode, verified := delayReceipt(out)
-	if rc != 0 || (d.old.active() && mode != "full" && !(mode == "egress_only" && d.oldMode == "egress_only")) ||
+	if rc != 0 || !verified || !d.sameGeneration() || (d.old.active() && mode != "full" && !(mode == "egress_only" && d.oldMode == "egress_only")) ||
 		(!d.old.active() && (mode != "none" || !verified)) {
 		return d.pending(r)
 	}
@@ -221,7 +269,12 @@ func (d *delayChange) compensate(r actionResp) actionResp {
 
 func (d *delayChange) failTC(kind string, rc int, out string) actionResp {
 	r := delayTCFailure(kind, rc, out)
-	if rc == 14 || rc == 124 || rc < 0 {
+	// 超时不等于未执行。即使模式已写入运行目录，也必须恢复并核验
+	// 持久化的上一份策略；新策略不能在丢失回执后被视为成功。
+	if rc == 124 || rc == 75 {
+		return d.compensate(r)
+	}
+	if rc == 14 || rc == 125 || rc < 0 {
 		return d.pending(r)
 	}
 	if strings.Contains(out, "DELAY_ROLLBACK=ok") {

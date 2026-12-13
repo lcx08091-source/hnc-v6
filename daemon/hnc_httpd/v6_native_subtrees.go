@@ -1390,7 +1390,7 @@ func replayNativeDelay(hncDir string, ifaces []string, mac, ip string, mid int) 
 	policy := "strict"
 	for i := 0; i < len(ifaces); i++ {
 		iface := ifaces[i]
-		rc, out := runBin(hncDir, "tc_manager.sh", "set_delay", iface, strconv.Itoa(mid),
+		rc, out := runDelayTC(hncDir, "set_delay", iface, strconv.Itoa(mid),
 			strconv.Itoa(target.delay), strconv.Itoa(target.jitter), target.lossString(), ip, policy)
 		if rc != 0 {
 			return fmt.Errorf("%s: %s", iface, delayTCFailure("netem apply failed", rc, out).Detail)

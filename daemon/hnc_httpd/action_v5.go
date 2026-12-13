@@ -221,7 +221,7 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 		// 清除和重挂是两次独立的 TC 操作，旧地址可能已分配给另一台设备。
 		d.refreshIP()
 		if !hasLimit && !tryNativeResetDeviceRateToDefault(hncDir, d.iface, d.mac, d.ip, d.mid) {
-			if rc, out := runBin(hncDir, "tc_manager.sh", "set_limit", d.iface, d.midString(), "0", "0", d.ip); rc != 0 {
+			if rc, out := runDelayTC(hncDir, "set_limit", d.iface, d.midString(), "0", "0", d.ip); rc != 0 {
 				return d.compensate(delayTCFailure("rate reset failed", rc, out))
 			} else if !delayRateCleared(out, true) {
 				return d.compensate(actionResp{Error: "rate reset failed", Detail: "设备速率重置未经核验。"})
@@ -234,7 +234,7 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 			}
 		}
 	} else {
-		rc, out := runBin(hncDir, "tc_manager.sh", "remove", d.iface, d.midString())
+		rc, out := runDelayTC(hncDir, "remove", d.iface, d.midString())
 		if rc != 0 {
 			if rc == 11 || rc == 12 || rc == 13 {
 				return d.failTC("netem clear failed", rc, out)
