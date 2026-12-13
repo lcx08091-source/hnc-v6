@@ -1981,6 +1981,11 @@ func reloadRuntimeCachesAndV6Engines(hncDir string, replaceRules bool, optSrv ..
 // restoreValidatedBackupBundle 将已校验通过的规范化配置集合通过两阶段 .tmp + fsync + os.Rename 原子落盘。
 // 严格遵守全局锁序: rulesStore.mu -> flock(run/.json_fd) -> mkdir(run/json.lock) -> jsonCache.mu。
 func restoreValidatedBackupBundle(hncDir string, canonMap map[string][]byte, optSrv ...*server) ([]string, error) {
+	return restoreBackupFiles(hncDir, canonMap, true, optSrv...)
+}
+
+// 开机回滚与 WebUI 导入共用事务。离线恢复只改文件，不触发网络操作或后台任务。
+func restoreBackupFiles(hncDir string, canonMap map[string][]byte, reload bool, optSrv ...*server) ([]string, error) {
 	if strings.TrimSpace(hncDir) == "" {
 		return nil, errors.New("empty hncDir")
 	}
@@ -2093,6 +2098,9 @@ func restoreValidatedBackupBundle(hncDir string, canonMap map[string][]byte, opt
 		}
 	}
 	releaseAllLocks()
+	if !reload {
+		return restored, nil
+	}
 	triggerAppLimitApply(hncDir)
 
 	// 清空服务端 JSON 缓存并触发全部活跃 v6 引擎从磁盘热重载最新配置

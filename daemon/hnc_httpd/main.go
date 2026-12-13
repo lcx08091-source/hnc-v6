@@ -55,6 +55,7 @@ var (
 
 // 升级快照和开机早恢复前使用同一套单实例锁与事务恢复逻辑，不启动服务。
 var flagRecoverBackup = flag.Bool("recover-backup", false, "recover interrupted backup and exit")
+var flagRollbackConfig = flag.String("rollback-config", "", "snapshot or restore upgrade configuration and exit")
 
 // rc5.1.1 修 X-G2: 之前硬编码 "v4.1.0-rc3.1.14", 每次发版都要手动改.
 // 改成 build 时 ldflags 注入(-X main.version=xxx). fallback 为 "dev".
@@ -195,8 +196,13 @@ func main() {
 		}
 	}
 
-	if *flagRecoverBackup {
-		if !filepath.IsAbs(*flagHNCDir) {
+	maintenance := *flagRecoverBackup || *flagRollbackConfig != ""
+	if maintenance {
+		if *flagRollbackConfig != "" && (*flagRecoverBackup || *flagRollbackConfig != "snapshot" && *flagRollbackConfig != "restore") {
+			log.Print("invalid rollback mode")
+			os.Exit(65)
+		}
+		if !filepath.IsAbs(*flagHNCDir) || filepath.Clean(*flagHNCDir) != *flagHNCDir {
 			log.Fatal("recovery requires an absolute hnc-dir")
 		}
 		for _, dir := range []string{*flagHNCDir, filepath.Join(*flagHNCDir, "data")} {
@@ -219,7 +225,7 @@ func main() {
 	}
 	lockFile := *flagHNCDir + "/run/httpd.lock"
 	lockFd, lockErr := syscall.Open(lockFile, syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0644)
-	if !*flagRecoverBackup && lockErr != nil && errors.Is(lockErr, syscall.ENOSPC) {
+	if !maintenance && lockErr != nil && errors.Is(lockErr, syscall.ENOSPC) {
 		// 升级前 32M tmpfs 已 100% 写满连锁文件都建不出时, 先抢救清理 run/ 再重试加锁
 		rescueRunTmpfs(*flagHNCDir)
 		lockFd, lockErr = syscall.Open(lockFile, syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0644)
@@ -230,8 +236,9 @@ func main() {
 	if err := syscall.Flock(lockFd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = syscall.Close(lockFd)
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			if *flagRecoverBackup {
-				log.Fatalf("cannot recover while another instance holds %s", lockFile)
+			if maintenance {
+				log.Printf("cannot recover while another instance holds %s", lockFile)
+				os.Exit(75)
 			}
 			log.Printf("another hnc_httpd instance already holds %s", lockFile)
 			return
@@ -242,6 +249,13 @@ func main() {
 	// 持有单实例锁时优先恢复被中断的配置事务。在确认旧文件一致前不读取配置或启动后台写者。
 	if err := recoverInterruptedBackup(*flagHNCDir); err != nil {
 		log.Fatalf("启动暂停，配置恢复失败，已保留事务现场: %v", err)
+	}
+	if *flagRollbackConfig != "" {
+		if err := rollbackConfig(*flagHNCDir, *flagRollbackConfig); err != nil {
+			log.Printf("rollback configuration failed: %v", err)
+			os.Exit(65)
+		}
+		return
 	}
 	if *flagRecoverBackup {
 		return
