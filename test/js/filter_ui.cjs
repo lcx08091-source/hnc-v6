@@ -1,6 +1,7 @@
 // node test/js/filter_ui.cjs [预览 HTML]
 // 设备卡、连接与应用设置的前端联动。所有请求截断在测试页面内，只改显式演示数据。
 'use strict';
+const pausePreview = require('./preview_idle.cjs');
 const assert=require('node:assert/strict'),{execFileSync}=require('node:child_process');
 const {chromium}=require('playwright');
 const path=require('node:path'),fs=require('node:fs'),os=require('node:os');
@@ -11,10 +12,10 @@ async function check(page,html) {
   page.on('pageerror',e=>errors.push(String(e)));
   await page.route('**/*',r=>r.request().url()===base ? r.fulfill({path:html,contentType:'text/html;charset=utf-8'}) : r.abort());
   await page.goto(base);
-  await page.waitForFunction(()=>S.booted && !booting && !pollBusy && tickN>0);
+  await pausePreview(page);
   const mac=await page.evaluate(async()=>{
     if(!window.__HNC_MOCK_PREVIEW__) throw Error('需要隔离的预览页面');
-    clearTimeout(pollT);stopSlowPolls();await api._q;
+    await api._q;
     const fake=req, show=toast, undo=undoToast;
     window.notices=[];window.writes=[];window.scenario='verified';
     window.toast=function(text,tone){notices.push([text,tone]);return show(...arguments);};

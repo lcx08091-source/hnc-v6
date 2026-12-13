@@ -1,6 +1,7 @@
 // node test/js/header_layout.cjs [预览 HTML]
 // 只使用拦截后的本地预览，分别验证原始页面样式和演示专属样式。
 'use strict';
+const pausePreview = require('./preview_idle.cjs');
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
 const {chromium} = require('playwright');
@@ -12,11 +13,11 @@ async function check(page,html) {
     r.fulfill({path:html,contentType:'text/html;charset=utf-8'}) : r.abort());
   page.on('pageerror',e=>errors.push(String(e)));
   await page.goto(url);
-  await page.waitForFunction(()=>S.booted && !booting && !pollBusy && tickN>0 && S.signal);
+  await pausePreview(page, 'signal');
   await page.addStyleTag({content:'.header, .header * { transition:none !important; animation:none !important; }'});
   await page.evaluate(async()=>{
     if (!window.__HNC_MOCK_PREVIEW__) throw Error('仅允许隔离预览');
-    clearTimeout(pollT); stopSlowPolls(); await api._q;
+    await api._q;
     // 信号有多个频段时保留完整文本，由 CSS 省略过长的部分。
     S.signal={...S.signal, available:true, is_5ga:true, display_rat:'5G-A', band_combo:'n41+n78+n79+n28'};
     paintSignalPill();

@@ -3,6 +3,7 @@
 // Go overlay 仅在临时目录中编译。使用真实的 API 处理函数、落盘、检测器读取与手动故障注入。
 // 这里不覆盖外层鉴权中间件、Android 权限或设备通知投递。
 'use strict';
+const pausePreview = require('./preview_idle.cjs');
 const assert = require('node:assert/strict');
 const runContract = require('./ui_contract.cjs');
 
@@ -135,10 +136,10 @@ async function verify(page, html, call) {
   });
   await page.addInitScript(()=>{window.testFetch=window.fetch.bind(window);});
   await page.goto(base+'/');
-  await page.waitForFunction(()=>S.booted && !booting && !pollBusy && tickN>0);
+  await pausePreview(page);
   await page.evaluate(async()=>{
     if(!window.__HNC_MOCK_PREVIEW__)throw Error('仅允许隔离预览');
-    clearTimeout(pollT); stopSlowPolls(); await api._q;
+    await api._q;
     const local=req;
     window.fetch=window.testFetch;
     window.req=function(method,url,body,opt) {

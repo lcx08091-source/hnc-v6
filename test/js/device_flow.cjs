@@ -1,6 +1,7 @@
 // 用法：NODE_PATH=... CHROMIUM_PATH=... node ./test/js/device_flow.cjs [预览 HTML]
 // 只连接拦截的预览页面。真实页面事件、表单、请求序列化和回显，设备与 HTTP 回包由测试提供。
 'use strict';
+const pausePreview = require('./preview_idle.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -53,10 +54,14 @@ async function check(page, preview) {
   await page.addInitScript(() => { window.testFetch = window.fetch.bind(window); });
   await page.goto(base + '/');
   await page.locator('#dev-list .dev').first().waitFor();
-  await page.waitForFunction(() => S.booted && !booting && tickN > 0 && !pollBusy);
+  // 预览已经画出首屏时再启动一次聚合读，验证在途响应完全结束后才能安装夹具。
+  await page.waitForFunction(() => {
+    if (!S.booted || booting || tickN < 1 || pollBusy) return false;
+    pollOnce();
+    return pollBusy;
+  });
+  await pausePreview(page);
   const devs = await page.evaluate(async () => {
-    clearTimeout(pollT);
-    stopSlowPolls();
     await api._q;
     if (!window.__HNC_MOCK_PREVIEW__) throw Error('需要隔离的预览页面');
     const local = req;
@@ -109,10 +114,19 @@ async function check(page, preview) {
   const open = (i = 0) => tap(card(i).locator('.dev-h'));
   const action = op => tap(card(0).locator('[data-act="' + op + '"]'));
   const delayInputs = () => tap(card(0).locator('[data-key^="dly-"]'));
-  const template = async (batch = false) => {
+  const template = async (batch = false, refresh = false) => {
     if (batch) await tap(page.locator('[data-act="b-tpl"]'));
     else await action('tpl');
-    await tap(page.locator('#sheet [data-tpl-i="0"]'));
+    const first = page.locator('#sheet [data-tpl-i="0"]');
+    assert.equal(await first.locator('.t').textContent(), '联测', '演示模板不可覆盖测试输入');
+    if (refresh) {
+      // 模板列表已经打开时执行一次真实聚合轮询，确认弹层的快照不随全局数组换位。
+      await page.evaluate(() => pollOnce());
+      await pausePreview(page);
+      assert.notEqual(await page.evaluate(() => S.templates[0].name), '联测', '聚合轮询应实际刷新模板列表');
+      assert.equal(await first.locator('.t').textContent(), '联测', '弹层应保留用户看到的模板');
+    }
+    await tap(first);
   };
   const finish = async () => {
     await page.waitForFunction(() => !api.writeInFlight && !Object.keys(S.busy).length && !_tplApplying && testToasts.length > 0);
@@ -122,11 +136,13 @@ async function check(page, preview) {
   };
   const noUp = { uplink_supported: false, uplink_police_supported: false };
   await setup(); await open(); await open(1);
-  await template(); await finish();
+  await template(false, true); await finish();
   assert.deepEqual(posts.map(p => [p.action, p.params.mac]), [
     ['rule_set', devs[0].mac], ['delay_set', devs[0].mac]
   ], '卡片模板不可覆盖其他展开设备');
-  console.log('PASS 手机卡片模板只操作当前设备');
+  assert.deepEqual(posts[0].params, { mac: devs[0].mac, rate_down: '10mbit', rate_up: '4mbit' });
+  assert.deepEqual(posts[1].params, { mac: devs[0].mac, delay_ms: '101', jitter_ms: '10', loss_pct: '1.25' });
+  console.log('PASS 手机卡片模板只操作当前设备，限速和弱网请求与选中模板一致');
 
   for (const [down, expected] of [[0.064, '64kbit'], [0.1, '100kbit'], [1, '1mbit'], [1.001, '1001kbit']]) {
     await setup({ dev: { limitOn: true, down } }); await open();
@@ -616,7 +632,11 @@ async function check(page, preview) {
   const allow = picker.locator('[data-fw-mode="allow"]');
   const activeMode = () => picker.locator('.on').getAttribute('data-fw-mode');
   await picker.locator('[data-fw-mode="block_all"].on').waitFor();
-  assert.match(await page.locator('#v6-host-sheet-flows').innerText(), /UID 归属/);
+  // 防火墙配置和 UID 归属由两次异步读取提供，分别等待可见结果。
+  const flows = page.locator('#v6-host-sheet-flows');
+  await flows.locator('.note.err').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#v6-host-sheet-cnt').innerText(), '读取失败');
+  assert.match(await flows.innerText(), /UID 归属/);
   answer = () => { firewallReply = {}; return { ok: false, error: '无法应用' }; };
   await allow.click();
   await page.waitForFunction(() => !V6.host.fwSaving && testToasts.some(t => t[0].includes('无法应用')));
@@ -732,10 +752,10 @@ async function checkSettings(page, preview) {
   });
   await page.addInitScript(() => { window.testFetch = window.fetch.bind(window); });
   await page.goto(base + '/');
-  await page.waitForFunction(() => S.booted && !booting && tickN > 0 && !pollBusy && S.alertCfg);
+  await pausePreview(page, 'alertCfg');
   [config,alerts] = await page.evaluate(async () => {
     if (!window.__HNC_MOCK_PREVIEW__) throw Error('需要隔离的预览页面');
-    clearTimeout(pollT); stopSlowPolls(); await api._q;
+    await api._q;
     const local = req, show = toast;
     window.previewReq = local;
     window.fetch = window.testFetch;
