@@ -955,10 +955,11 @@ func isIgnorableDelErr(err error) bool {
 }
 
 type rtnlQdiscBrief struct {
-	ifIndex int
-	handle  uint32
-	parent  uint32
-	kind    string
+	ifIndex      int
+	handle       uint32
+	parent       uint32
+	kind         string
+	defaultMinor uint32 // TCA_HTB_INIT.defcls，未知时为 0。
 }
 
 func rtnlDumpQdiscsOnSocket(fd int, wantIfIndex int) ([]rtnlQdiscBrief, error) {
@@ -1032,6 +1033,7 @@ func parseQdiscBriefChunkWithSeq(b []byte, wantSeq uint32, wantIfIndex int, dst 
 		handle := binary.LittleEndian.Uint32(msg[24:28])
 		parent := binary.LittleEndian.Uint32(msg[28:32])
 		var kind string
+		var options []byte
 		for aoff := rtnlMsgHdrLen + rtnlTcMsgLen; aoff < len(msg); {
 			arem := len(msg) - aoff
 			if arem < rtnlAttrHdr {
@@ -1044,6 +1046,8 @@ func parseQdiscBriefChunkWithSeq(b []byte, wantSeq uint32, wantIfIndex int, dst 
 			}
 			if atype == rtnlTcaKind {
 				kind = rtnlCString(msg[aoff+4 : aoff+alen])
+			} else if atype == rtnlTcaOptions {
+				options = msg[aoff+4 : aoff+alen]
 			}
 			nadv := rtnlAlign(alen)
 			if nadv > arem {
@@ -1055,11 +1059,21 @@ func parseQdiscBriefChunkWithSeq(b []byte, wantSeq uint32, wantIfIndex int, dst 
 		if wantIfIndex > 0 && ifidx != wantIfIndex {
 			continue
 		}
+		var def uint32
+		if kind == "htb" && len(options) > 0 {
+			opts, ok := readTCFilterAttrs(options)
+			if !ok {
+				return false, errors.New("rtnl: invalid HTB options")
+			}
+			if init := opts[rtnlTcaHtbInit]; len(init) >= 12 {
+				def = binary.LittleEndian.Uint32(init[8:12])
+			}
+		}
 		*dst = append(*dst, rtnlQdiscBrief{
-			ifIndex: ifidx,
-			handle:  handle,
-			parent:  parent,
-			kind:    kind,
+			ifIndex: ifidx, defaultMinor: def,
+			handle: handle,
+			parent: parent,
+			kind:   kind,
 		})
 	}
 	return false, nil
@@ -1067,95 +1081,27 @@ func parseQdiscBriefChunkWithSeq(b []byte, wantSeq uint32, wantIfIndex int, dst 
 
 // ── 核心 API 1: nlEnsureHTBRoot ────────────────────────────────────────────
 
-// nlEnsureHTBRoot 幂等确保指定网卡上的根 HTB 队列 (1:, default <defaultMinor>)、
-// 根父类 1:1、默认类 1:<defaultMinor> 及其 fq_codel 叶子队列就绪。
-//
-// 参数:
-//   - ifindex: 目标网卡索引 (>0)
-//   - defaultMinor: 未匹配流量的默认 minor (传 0 时默认 0x9999, 即 1:9999)
-//   - rootRateBps: 根类与默认类带宽 (Bytes/sec; 传 0 时默认 1000Mbit = 125,000,000 B/s)
+// 兼容旧签名。应用 LAN 等策略时只补缺失的类，不重置已配置的整形速率。
 func nlEnsureHTBRoot(ifindex int, defaultMinor uint16, rootRateBps uint64) error {
+	return nlEnsureHTBRootWithDir(*flagHNCDir, ifindex, defaultMinor, rootRateBps)
+}
+func nlEnsureHTBRootWithDir(dir string, ifindex int, defaultMinor uint16, rootRateBps uint64) error {
 	dpStats.nlEnsureCalls.Add(1)
 	if ifindex <= 0 {
 		dpStats.nlErrors.Add(1)
 		return fmt.Errorf("nlEnsureHTBRoot: invalid ifindex %d", ifindex)
 	}
-	if defaultMinor == 0 {
-		defaultMinor = rtnlDefMinor
-	}
-	if rootRateBps == 0 {
-		rootRateBps = DefaultHTBRootRateBps
-	}
-
 	fd, err := openRTNetlinkSocket()
 	if err != nil {
 		dpStats.nlErrors.Add(1)
 		return err
 	}
 	defer syscall.Close(fd)
-
-	qdiscs, err := rtnlDumpQdiscsOnSocket(fd, ifindex)
+	err = ensureMissingHTBClasses(dir, fd, ifindex, defaultMinor, rootRateBps)
 	if err != nil {
 		dpStats.nlErrors.Add(1)
-		return err
 	}
-
-	defClassHandle := rtnlHtbRootMaj | uint32(defaultMinor)
-	hasHTBRoot := false
-	hasDefLeaf := false
-	for _, q := range qdiscs {
-		if q.handle == rtnlHtbRootMaj && q.kind == "htb" {
-			hasHTBRoot = true
-		}
-		if q.parent == defClassHandle {
-			hasDefLeaf = true
-		}
-	}
-
-	// 1. 幂等挂载根 qdisc htb 1: default 0x9999 (已存在则复用, 绝不重置现有子类与统计计数器)
-	if !hasHTBRoot {
-		seq := rtnlNextSeq()
-		req := buildHTBRootQdiscMsg(seq, ifindex, defaultMinor)
-		if err := rtnlSendAndWaitAck(fd, req, seq); err != nil && !errors.Is(err, syscall.EEXIST) {
-			dpStats.nlErrors.Add(1)
-			return fmt.Errorf("nlEnsureHTBRoot: install root htb 1: failed: %w", err)
-		}
-	}
-
-	// 2. 检查现有 HTB 类, 幂等确保根父类 1:1 与默认类 1:<defaultMinor> 存在
-	classes, err := nlDumpHTBClassStatsOnSocket(fd, ifindex)
-	if err != nil {
-		dpStats.nlErrors.Add(1)
-		return err
-	}
-	tickInUsec := readPschedTickInUsec()
-	burst := hncBurstBytesForRate(rootRateBps, false)
-
-	if st, ok := classes["1:1"]; !ok || st.RateBps != rootRateBps || st.CeilBps != rootRateBps {
-		seq := rtnlNextSeq()
-		req := buildHTBClassUpsertMsg(seq, ifindex, rtnlHtbRootMaj, rtnlHtbRootCls, rootRateBps, rootRateBps, burst, burst, DefaultHTBRootQuantumB, 0, tickInUsec)
-		if err := rtnlSendAndWaitAck(fd, req, seq); err != nil {
-			dpStats.nlErrors.Add(1)
-			return fmt.Errorf("nlEnsureHTBRoot: upsert root class 1:1 failed: %w", err)
-		}
-	}
-
-	defClassKey := formatTCHandle(defClassHandle)
-	if _, ok := classes[defClassKey]; !ok {
-		seq := rtnlNextSeq()
-		req := buildHTBClassUpsertMsg(seq, ifindex, rtnlHtbRootCls, defClassHandle, rootRateBps, rootRateBps, burst, burst, DefaultHTBRootQuantumB, 7, tickInUsec)
-		if err := rtnlSendAndWaitAck(fd, req, seq); err != nil {
-			dpStats.nlErrors.Add(1)
-			return fmt.Errorf("nlEnsureHTBRoot: upsert default class %s failed: %w", defClassKey, err)
-		}
-	}
-
-	// 3. 确保默认类 1:<defaultMinor> 挂载自适应低延迟叶子 (fq_codel -> fq -> sfq -> 缩放 pfifo)
-	if !hasDefLeaf {
-		leafHandle := uint32(defaultMinor) << 16
-		_ = nlAttachAdaptiveLeafQdisc(fd, ifindex, defClassHandle, leafHandle, rootRateBps)
-	}
-	return nil
+	return err
 }
 
 // ── 核心 API 2: nlUpsertDeviceHTB ──────────────────────────────────────────
@@ -3501,51 +3447,9 @@ func nlCloseSocket(fd int) {
 	}
 }
 
-// nlEnsureHTBRootOnSocket 在已有长连接 fd 上幂等确保 HTB 根队列 1:、父类 1:1 与默认类 1:<defaultMinor> 就绪。
+// 全局速率调节发生失败时，仅在已确认归属的根上修复父类和默认类。
 func nlEnsureHTBRootOnSocket(fd int, ifindex int, defaultMinor uint16, rootRateBps uint64) error {
-	if defaultMinor == 0 {
-		defaultMinor = rtnlDefMinor
-	}
-	if rootRateBps == 0 {
-		rootRateBps = DefaultHTBRootRateBps
-	}
-	qdiscs, err := rtnlDumpQdiscsOnSocket(fd, ifindex)
-	if err != nil {
-		return err
-	}
-	defClassHandle := rtnlHtbRootMaj | uint32(defaultMinor)
-	hasHTBRoot := false
-	hasDefLeaf := false
-	for _, q := range qdiscs {
-		if q.handle == rtnlHtbRootMaj && q.kind == "htb" {
-			hasHTBRoot = true
-		}
-		if q.parent == defClassHandle {
-			hasDefLeaf = true
-		}
-	}
-	if !hasHTBRoot {
-		seq := rtnlNextSeq()
-		if err := rtnlSendAndWaitAck(fd, buildHTBRootQdiscMsg(seq, ifindex, defaultMinor), seq); err != nil && !errors.Is(err, syscall.EEXIST) {
-			return err
-		}
-	}
-	tickInUsec := readPschedTickInUsec()
-	burst := hncBurstBytesForRate(rootRateBps, false)
-	quantum := hncQuantumForRate(rootRateBps)
-	seqRoot := rtnlNextSeq()
-	if err := rtnlSendAndWaitAck(fd, buildHTBClassUpsertMsg(seqRoot, ifindex, rtnlHtbRootMaj, rtnlHtbRootCls, rootRateBps, rootRateBps, burst, burst, quantum, 0, tickInUsec), seqRoot); err != nil {
-		return err
-	}
-	seqDef := rtnlNextSeq()
-	if err := rtnlSendAndWaitAck(fd, buildHTBClassUpsertMsg(seqDef, ifindex, rtnlHtbRootCls, defClassHandle, rootRateBps, rootRateBps, burst, burst, quantum, 7, tickInUsec), seqDef); err != nil {
-		return err
-	}
-	if !hasDefLeaf {
-		leafHandle := uint32(defaultMinor) << 16
-		_ = nlAttachAdaptiveLeafQdisc(fd, ifindex, defClassHandle, leafHandle, rootRateBps)
-	}
-	return nil
+	return reconcileOwnedHTBRoot(*flagHNCDir, fd, ifindex, defaultMinor, rootRateBps, true)
 }
 
 var (
@@ -3614,7 +3518,7 @@ func nlTuneGlobalShaperOnSocket(fd int, downIfindex int, downBps uint64, ifbIfin
 var (
 	nlBatchDumpQdiscsFn    = rtnlDumpQdiscsOnSocket
 	nlBatchDumpClassesFn   = nlDumpHTBClassStatsOnSocket
-	nlBatchEnsureHTBRootFn = nlEnsureHTBRootOnSocket
+	nlBatchEnsureHTBRootFn = ensureMissingHTBClasses
 	nlBatchSendAckFn       = rtnlSendAndWaitAck
 )
 
@@ -3768,48 +3672,14 @@ func nlSendBatchWithCompatFallback(fd int, msgs [][]byte, bestEffortAfterFirstCl
 	return sent, nil
 }
 
-// nlApplyBatchWithFWFallbackOnSocket 在长连接 fd 上顺序下发批消息:
-//   - 对批次中所有含 RTM_NEWTCLASS 的不重复 ifindex 幂等确保根 htb 1: 与父类 1:1 就绪;
-//   - 对老内核不支持 ETH_P_ALL 的场景自动拆分为 ETH_P_IP + ETH_P_IPV6 双栈重试;
-//   - 对叶子队列按 fq_codel -> fq -> sfq -> pfifo 自适应降级;
-//   - 对删除不存在过滤器/队列/类的 ENOENT/ESRCH/EINVAL 幂等放行。
+// 先对所有接口建立同一批次的根树证据，再允许发送命令。失败时不盲目新建或替换根。
 func nlApplyBatchWithFWFallbackOnSocket(fd int, msgs [][]byte) (int, error) {
-	if len(msgs) == 0 {
-		return 0, nil
-	}
-	seenClassIfidx := make(map[int]bool, 2)
-	for _, m := range msgs {
-		if len(m) < rtnlMsgHdrLen+rtnlTcMsgLen {
-			continue
-		}
-		if binary.LittleEndian.Uint16(m[4:6]) != rtnlNewTClass {
-			continue
-		}
-		ifidx := int(int32(binary.LittleEndian.Uint32(m[20:24])))
-		if ifidx <= 0 || seenClassIfidx[ifidx] {
-			continue
-		}
-		seenClassIfidx[ifidx] = true
-		qdiscs, qErr := nlBatchDumpQdiscsFn(fd, ifidx)
-		if qErr != nil {
-			continue
-		}
-		hasHTB := false
-		for _, q := range qdiscs {
-			if q.handle == rtnlHtbRootMaj && q.kind == "htb" {
-				hasHTB = true
-				break
-			}
-		}
-		hasRootCls := false
-		if hasHTB {
-			if classes, cErr := nlBatchDumpClassesFn(fd, ifidx); cErr == nil {
-				_, hasRootCls = classes["1:1"]
-			}
-		}
-		if !hasHTB || !hasRootCls {
-			_ = nlBatchEnsureHTBRootFn(fd, ifidx, rtnlDefMinor, DefaultHTBRootRateBps)
-		}
+	return nlApplyOwnedBatchOnSocket(*flagHNCDir, fd, msgs)
+}
+
+func nlApplyOwnedBatchOnSocket(dir string, fd int, msgs [][]byte) (int, error) {
+	if err := ensureBatchHTBRoots(dir, fd, msgs); err != nil {
+		return 0, err
 	}
 	return nlSendBatchWithCompatFallback(fd, msgs, false)
 }

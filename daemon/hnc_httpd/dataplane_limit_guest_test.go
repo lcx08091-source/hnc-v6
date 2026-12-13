@@ -61,6 +61,31 @@ func TestLimitIsolatedKernel(t *testing.T) {
 		t.Logf("tc %s\n%s", args, b)
 		return string(b)
 	}
+	if mode == "ifb" {
+		// 只补缺失的类，保留业务限速。外部附着的默认叶必须阻止补写和 AQM 迁移。
+		show("class change dev wlan2 parent 1:1 classid 1:9999 htb rate 450Mbit ceil 450Mbit")
+		show("qdisc replace dev wlan2 parent 1:9999 handle 77aa: fq_codel")
+		oldQueue := show("qdisc show dev wlan2")
+		oldRates := show("class show dev wlan2")
+		if err := nlEnsureHTBRootWithDir(dir, idx, rtnlDefMinor, 1250000); err == nil ||
+			show("qdisc show dev wlan2") != oldQueue || show("class show dev wlan2") != oldRates {
+			t.Fatal("default class with external leaf was changed")
+		}
+		show("qdisc del dev wlan2 parent 1:9999 handle 77aa:")
+		if err := nlEnsureHTBRootWithDir(dir, idx, rtnlDefMinor, 1250000); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(show("class show dev wlan2"), "rate 450Mbit") {
+			t.Fatal("recovery reset existing default limit")
+		}
+		show("class del dev wlan2 parent 1:1 classid 1:9999")
+		if err := nlEnsureHTBRootWithDir(dir, idx, rtnlDefMinor, 1250000); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(show("class show dev wlan2"), "class htb 1:9999 parent 1:1") {
+			t.Fatal("missing default class not restored")
+		}
+	}
 	for _, pair := range [][2]string{{"10", "2"}, {"10", "0"}, {"0", "2"}, {"20", "5"}, {"0", "0"}} {
 		var result limitNativeResult
 		if pair[0] == "0" && pair[1] == "0" {
@@ -142,6 +167,24 @@ func TestLimitIsolatedKernel(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer closeRTNetlinkSocket(fd)
+		// 一个已归属的设备类上，第三方也可能更换队列。即使类型相同也不能迁移或删掉它。
+		show("qdisc replace dev wlan2 parent 1:5 handle 77ab: fq_codel")
+		beforeLeaf := show("qdisc show dev wlan2")
+		beforeRate := show("class show dev wlan2")
+		beforeFilter := show("filter show dev wlan2 parent 1:")
+		if err := nlUpsertDeviceHTBWithDir(dir, idx, 5, 2500000, 2500000, 0, 0, 0, mark, mask, "192.168.43.5", false); err == nil {
+			t.Fatal("upsert accepted an OEM leaf")
+		}
+		if err := nlDeleteDeviceHTB(dir, idx, 5, mark, mask); err == nil {
+			t.Fatal("deleted a class holding an OEM leaf")
+		}
+		if n, err := cleanupOwnedHTB(dir, "wlan2", fd, idx, false, nil, nil); err == nil || n != 0 {
+			t.Fatalf("stale cleanup modified OEM leaf n=%d err=%v", n, err)
+		}
+		if show("qdisc show dev wlan2") != beforeLeaf || show("class show dev wlan2") != beforeRate || show("filter show dev wlan2 parent 1:") != beforeFilter {
+			t.Fatal("foreign leaf or related rules changed")
+		}
+		show("qdisc del dev wlan2 parent 1:5 handle 77ab:")
 		for _, ip := range []string{"2001:db8::5", "2001:db8::6", "2001:db8::6"} {
 			if n, err := syncOwnedDeviceV6(dir, fd, idx, 5, []net.IP{net.ParseIP(ip)}, false); err != nil || n != 1 {
 				t.Fatalf("IPv6 %s=%d %v", ip, n, err)

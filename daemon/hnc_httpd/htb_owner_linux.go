@@ -18,7 +18,7 @@ func currentHTBParent(iface string, ifindex int) (uint32, bool) {
 		return 0, false
 	}
 	for _, q := range qs {
-		if q.ifIndex == ifindex && q.handle == rtnlHtbRootMaj && q.kind == "htb" {
+		if q.ifIndex == ifindex && q.handle == rtnlHtbRootMaj && q.kind == "htb" && q.defaultMinor == rtnlDefMinor {
 			return q.parent, true
 		}
 	}
