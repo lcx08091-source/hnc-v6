@@ -1590,8 +1590,12 @@ func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error
 				if !macRE.MatchString(normMAC) {
 					return fmt.Errorf("rules.json: invalid device mac %q", mac)
 				}
-				if _, ok := entry.(map[string]any); !ok {
+				d, ok := entry.(map[string]any)
+				if !ok {
 					return fmt.Errorf("rules.json: device %q value must be an object", mac)
+				}
+				if err := validateBackupDevice(hncDir, normMAC, d); err != nil {
+					return fmt.Errorf("rules.json: %s: %w", normMAC, err)
 				}
 			}
 		}
@@ -1642,7 +1646,7 @@ func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error
 			return fmt.Errorf("app_limits.json: %w", err)
 		}
 		for _, it := range af.Items {
-			if canonMAC(it.MAC) == "" || !validAppID(it.AppID) || math.IsNaN(it.DownMbps) || it.DownMbps < 0 || it.DownMbps > 10000 {
+			if it.MAC != strings.TrimSpace(it.MAC) || canonMAC(it.MAC) == "" || it.DownMbps > 0 && isBackupProtectedHostMAC(hncDir, canonMAC(it.MAC)) || !validAppID(it.AppID) || math.IsNaN(it.DownMbps) || it.DownMbps < 0 || it.DownMbps > 10000 {
 				return fmt.Errorf("app_limits.json: invalid item (%s, %s, %v)", it.MAC, it.AppID, it.DownMbps)
 			}
 		}
@@ -2037,6 +2041,9 @@ func restoreValidatedBackupBundle(hncDir string, canonMap map[string][]byte, opt
 	if err := backupDirCheck(filepath.Join(dataDir, ".json_backups"), false); err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
+	if err := validateRestoredQueues(dataDir, effectiveMap); err != nil {
+		return nil, err
+	}
 	formatted := make(map[string][]byte, len(effectiveMap)+1)
 	restored := make([]string, 0, len(effectiveMap))
 	for name, raw := range effectiveMap {
@@ -2173,14 +2180,20 @@ func mergePreservedSensitiveRulesJSON(incomingCanon []byte, existingRulesPath st
 	return merged
 }
 
-func runBackupRestoreSyncScript(hncDir, script string, timeout time.Duration, args ...string) {
-	if strings.TrimSpace(hncDir) == "" {
-		return
+func runBackupRestoreSyncScript(hncDir, script string, timeout time.Duration, args ...string) error {
+	if strings.TrimSpace(hncDir) == "" || script != "webui_guard.sh" && script != "encdns_sync.sh" {
+		return errors.New("invalid backup sync target")
 	}
 	scriptPath := filepath.Join(hncDir, "bin", script)
-	st, err := os.Stat(scriptPath)
-	if err != nil || st.IsDir() {
-		return
+	st, err := os.Lstat(scriptPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return errors.New("invalid backup sync script")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -2191,9 +2204,7 @@ func runBackupRestoreSyncScript(hncDir, script string, timeout time.Duration, ar
 		"HNC="+hncDir,
 		"PATH="+hncExecPATH,
 	)
-	if out, cErr := cmd.CombinedOutput(); cErr != nil {
-		log.Printf("backup restore: %s failed (%v): %s", script, cErr, strings.TrimSpace(string(out)))
-	}
+	return cmd.Run()
 }
 
 // RestoreBackupBundle 严格校验整机备份载荷(白名单文件名 + 单文件/总表 SHA256 + 业务语义校验),
@@ -2228,7 +2239,7 @@ func isBackupLoopbackAllowed(r *http.Request) bool {
 	if r.Header.Get("Origin") != "" || r.Header.Get("Referer") != "" {
 		return false
 	}
-	return r.RemoteAddr == "192.0.2.1:1234" && r.Host == "example.com"
+	return r.Context().Value(http.LocalAddrContextKey) == nil && r.RemoteAddr == "192.0.2.1:1234" && r.Host == "example.com"
 }
 
 func (s *server) apiBackupGet(w http.ResponseWriter, r *http.Request) {
@@ -2284,20 +2295,38 @@ func (s *server) apiBackupPost(w http.ResponseWriter, r *http.Request) {
 
 	// 若运行在真实原生数据面环境, 顺带触发一次原生全量恢复使新配置即时下发内核
 	var dpRestored bool
+	warnings := []string{}
 	if useNativeDataplane(s.hncDir) {
-		if _, nErr := s.NativeFullRestoreV6(); nErr == nil {
-			dpRestored = true
-		} else {
+		rep, nErr := s.NativeFullRestoreV6()
+		switch {
+		case nErr != nil:
 			log.Printf("backup restore: NativeFullRestoreV6 failed: %v", nErr)
+			warnings = append(warnings, "配置已保存，网络规则重载失败，请核对设备控制状态")
+		case len(rep.Warnings) > 0:
+			warnings = append(warnings, fmt.Sprintf("网络规则重载报告 %d 项警告，请核对实际执行状态", len(rep.Warnings)))
+		default:
+			dpRestored = true
 		}
 	}
-	// 若外围防火墙/加密 DNS 同步脚本存在, 受控触发重同步(先 os.Stat 判存在以兼容 TempDir 单测)
-	runBackupRestoreSyncScript(s.hncDir, "webui_guard.sh", 20*time.Second, "apply")
-	runBackupRestoreSyncScript(s.hncDir, "encdns_sync.sh", 25*time.Second)
+	syncScript := func(name string, timeout time.Duration, args ...string) {
+		if err := runBackupRestoreSyncScript(s.hncDir, name, timeout, args...); err != nil {
+			log.Printf("backup restore: %s failed: %v", name, err)
+			warnings = append(warnings, name+" 同步失败，请检查运行日志")
+		}
+	}
+	syncScript("webui_guard.sh", 20*time.Second, "apply")
+	syncScript("encdns_sync.sh", 25*time.Second)
 	s.actionMu.Unlock()
 
+	status, detail := actionStatusApplied, "配置已恢复"
+	if len(warnings) > 0 {
+		status, detail = actionStatusPartial, "配置已恢复，部分网络或安全设置未同步，请检查运行日志"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                 true,
+		"status":             status,
+		"detail":             detail,
+		"warnings":           warnings,
 		"policy_warning":     backupPolicyWarning(bundle),
 		"restored_count":     len(restored),
 		"restored_files":     restored,
