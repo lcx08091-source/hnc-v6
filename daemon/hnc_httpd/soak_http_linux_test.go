@@ -73,6 +73,8 @@ func TestSoakHTTP(t *testing.T) {
 	writeFileT(t, filepath.Join(dir, "run", "hnc_state"), "INACTIVE\n")
 	devPath := filepath.Join(dir, "data", "devices.json")
 	const mac = "02:00:00:00:00:62"
+	const named = "02:00:00:00:00:63"
+	writeFileT(t, filepath.Join(dir, "data", "device_names.json"), `{"`+named+`":"只隐藏"}`)
 	rotate := func(i int) error {
 		data := fmt.Sprintf(`{"%s":{"ip":"192.168.43.%d","online":true,"last_seen":%d}}`, mac, 10+i%10, time.Now().Unix())
 		return writeFileAtomicWithPerm(devPath, []byte(data), 0600)
@@ -106,6 +108,75 @@ func TestSoakHTTP(t *testing.T) {
 		t.Fatalf("pair=%d cookies=%d", res.StatusCode, len(res.Cookies()))
 	}
 	cookie := res.Cookies()[0]
+	// 每两分钟在读请求之间替换一次临时规则。核对旧确认被拒绝、
+	// 新确认只影响当前页面。走实际鉴权与审计，不安装或下发网络规则。
+	confirmations := 0
+	confirm := func() {
+		t.Helper()
+		exchange := func(method, path string, body []byte, expected int, result any) {
+			t.Helper()
+			r, e := http.NewRequest(method, ts.URL+path, bytes.NewReader(body))
+			if e != nil {
+				t.Fatal(e)
+			}
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("Origin", ts.URL)
+			r.Header.Set("X-HNC-CSRF", "1")
+			r.AddCookie(cookie)
+			res, e := client.Do(r)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer res.Body.Close()
+			raw, e := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+			if e != nil || res.StatusCode != expected || json.Unmarshal(raw, result) != nil {
+				t.Fatalf("清理复核 %s HTTP %d 要求 %d，读取错误 %v", path, res.StatusCode, expected, e)
+			}
+			stats.requests.Add(1)
+		}
+		snapshot := func() string {
+			t.Helper()
+			var page struct {
+				Revision string           `json:"cleanup_revision"`
+				Devices  []map[string]any `json:"devices"`
+			}
+			exchange("GET", "/api/devices", nil, 200, &page)
+			for _, row := range page.Devices {
+				if row["mac"] == named && row["hostname"] == "只隐藏" && row["online"] == false && row["cleanup_has_entry"] == false && len(page.Revision) == 64 {
+					return page.Revision
+				}
+			}
+			t.Fatal("离线备注或确认值丢失")
+			return ""
+		}
+		action := func(rev string, code int) actionResp {
+			body, e := json.Marshal(actionReq{Action: "cleanup_offline_confirmed", Params: map[string]string{
+				"targets": named, "revision": rev, "include_rules": "0",
+			}})
+			if e != nil {
+				t.Fatal(e)
+			}
+			var result actionResp
+			exchange("POST", "/api/action", body, code, &result)
+			return result
+		}
+		old := snapshot()
+		rules := fmt.Sprintf(`{"auth_required":true,"devices":{},"blacklist":[],"stale_rule_ttl_days":%d}`, 30+confirmations%2)
+		if err := writeFileAtomicWithPerm(filepath.Join(dir, "data", "rules.json"), []byte(rules), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if stale := action(old, 409); stale.OK || stale.Error != "conflict" {
+			t.Fatal("接受了过期确认", stale)
+		}
+		rev := snapshot()
+		response := action(rev, 200)
+		var result offlineCleanupResult
+		if rev == old || !response.OK || response.Status != "verified" || json.Unmarshal([]byte(response.Detail), &result) != nil ||
+			!result.OK || result.RulesRemoved != 0 || result.Removed != 1 || len(result.Hidden) != 1 || result.Hidden[0] != named || snapshot() != rev {
+			t.Fatal("清理确认或回读不一致", response)
+		}
+		confirmations++
+	}
 	request := func(path string, auth bool, status int) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -246,6 +317,9 @@ func TestSoakHTTP(t *testing.T) {
 		if t.Failed() {
 			return
 		}
+		if batch%343 == 2 {
+			confirm()
+		}
 		if batch == 5 {
 			baseline = sample("warm")
 		}
@@ -258,6 +332,10 @@ func TestSoakHTTP(t *testing.T) {
 	client.CloseIdleConnections()
 	ts.Close()
 	end := sample("closed")
+	t.Logf("旧确认拒绝、当前确认通过、再次回读成功的完整组数 %d", confirmations)
+	if confirmations == 0 {
+		t.Fatal("未完成清理确认回读")
+	}
 	if stats.outages.Load() == 0 || stats.recoveries.Load() == 0 || stats.outages.Load()-stats.recoveries.Load() > 1 || stats.events.Load() == 0 || stats.denied.Load() == 0 || sseConns.Load() != 0 || baseline.FDs == 0 ||
 		end.FDs > baseline.FDs+4 || end.Goroutines > baseline.Goroutines+6 || end.Heap > baseline.Heap+(8<<20) || end.Disk > baseline.Disk+(2<<20) {
 		t.Fatalf("resource or request budget exceeded warm=%+v closed=%+v", baseline, end)

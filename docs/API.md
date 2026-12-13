@@ -251,7 +251,7 @@ Set-Cookie: hnc_token=<TokenID>.<Secret>; Path=/; Max-Age=2592000; HttpOnly; Sec
 
 **手动清理离线设备**
 
-新版页面只调用 `cleanup_offline_confirmed`。即使确认后服务降级到旧版，旧端也会拒绝未定义动作。兼容入口 `cleanup_offline_devices` 在当前版执行相同的完整校验。`targets` 是用户确认的 1 至 128 个真实 MAC，以逗号分隔，同一地址不得重复。`revision` 原样使用 `/api/devices` 的 `cleanup_revision`。服务重启、确认值过时、缺少范围或旧页面请求时，须刷新并重新确认。旧的无参脚本与 `--include-with-rules` 用法已停用。
+新版页面只调用 `cleanup_offline_confirmed`。即使确认后服务降级到旧版，旧端也会拒绝未定义动作。兼容入口 `cleanup_offline_devices` 在当前版执行相同的完整校验。`targets` 是用户确认的 1 至 128 个真实 MAC，以逗号分隔，同一地址不得重复。`revision` 原样使用 `/api/devices` 的 `cleanup_revision`。服务重启、确认值过时、缺少范围或旧页面请求时，须刷新并重新确认。格式错误返回 HTTP 400，旧确认值与新配置冲突返回 HTTP 409，无法确认的撤销返回 HTTP 500。旧的无参脚本与 `--include-with-rules` 用法已停用。
 
 默认或 `include_rules="0"`、`"false"` 时，后端只确认本次页面能隐藏的无规则离线设备，保留所有持久化记录。重开 WebUI、设备重连或再有控制记录时恢复显示。`"1"` 或 `"true"` 请求撤销已确认的离线简单限速或空规则行。需要活动热点和可核验的接口。黑白名单、独立策略、应用控制、待同步、共享队列与无法安全判断的记录保留。两个模式都不删除设备名，不写观测表。
 

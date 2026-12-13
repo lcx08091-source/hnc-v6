@@ -37,8 +37,8 @@ type offlineCleanupResult struct {
 	Protected    int      `json:"protected"`
 }
 
-func offlineFailure(detail string) actionResp {
-	return actionResp{Status: actionStatusFailed, Error: "cleanup refused", Detail: detail}.withStep("cleanup", actionStepFailed)
+func offlineFailure(reason, detail string) actionResp {
+	return actionResp{Status: actionStatusFailed, Error: reason, Detail: detail}.withStep("cleanup", actionStepFailed)
 }
 
 func (r offlineCleanupResult) incomplete(reason string) actionResp {
@@ -48,7 +48,7 @@ func (r offlineCleanupResult) incomplete(reason string) actionResp {
 
 // 只接受当前页面明确列出的真实设备。未带确认信息的旧版操作一律拒绝。
 func offlineTargets(p map[string]string) ([]string, bool) {
-	if len(p["revision"]) != 64 {
+	if _, err := hex.DecodeString(p["revision"]); len(p["revision"]) != 64 || err != nil {
 		return nil, false
 	}
 	switch p["include_rules"] {
@@ -259,29 +259,32 @@ func offlineHelperReady(dir string) bool {
 func (s *server) actionCleanupOfflineDevices(p map[string]string) actionResp {
 	targets, ok := offlineTargets(p)
 	if !ok {
-		return offlineFailure("清理范围或确认信息无效，请重新打开设备页")
+		return offlineFailure("bad params", "清理范围或确认信息无效，请重新打开设备页")
 	}
 	include := p["include_rules"] == "1" || p["include_rules"] == "true"
 	if include && s.simOn() {
-		return offlineFailure("模拟状态下不能撤销真实规则")
+		return offlineFailure("conflict", "模拟状态下不能撤销真实规则")
 	}
 	r, ok := readOfflineRules(s.hncDir)
-	if !ok || r.revision != p["revision"] {
-		return offlineFailure("规则不可读或已更新，请重新确认")
+	if !ok {
+		return offlineFailure("read failed", "规则不可读，请检查配置并刷新")
+	}
+	if r.revision != p["revision"] {
+		return offlineFailure("conflict", "规则已更新，请重新确认")
 	}
 	protected, ok := s.offlineProtected(r)
 	if !ok {
-		return offlineFailure("设备策略暂不可读，请修复或刷新后重试")
+		return offlineFailure("read failed", "设备策略暂不可读，请修复或刷新后重试")
 	}
 	_, view := s.buildDevicesPayload()
 	if view["rules_available"] != true || view["devices_available"] != true || view["cleanup_revision"] != r.revision {
-		return offlineFailure("设备或规则快照已变化，请重新确认")
+		return offlineFailure("conflict", "设备或规则快照已变化，请重新确认")
 	}
 	rows := map[string]map[string]any{}
 	for _, d := range view["devices"].([]map[string]any) {
 		mac := normalizeMAC(asString(d["mac"]))
 		if mac == "" || rows[mac] != nil {
-			return offlineFailure("设备记录不唯一，请刷新后核实")
+			return offlineFailure("read failed", "设备记录不唯一，请刷新后核实")
 		}
 		rows[mac] = d
 	}
@@ -290,7 +293,7 @@ func (s *server) actionCleanupOfflineDevices(p map[string]string) actionResp {
 	for _, mac := range targets {
 		row := rows[mac]
 		if row == nil || row["sim"] == true {
-			return offlineFailure("所选设备已变化，请刷新后重新确认")
+			return offlineFailure("conflict", "所选设备已变化，请刷新后重新确认")
 		}
 		key := r.keys[mac]
 		switch {
@@ -310,7 +313,7 @@ func (s *server) actionCleanupOfflineDevices(p map[string]string) actionResp {
 	}
 	if len(clear) > 0 {
 		if !offlineHelperReady(s.hncDir) || hotspotExplicitlyInactive(s.hncDir) {
-			return offlineFailure("请确认已开启热点且模块脚本完整")
+			return offlineFailure("conflict", "请确认已开启热点且模块脚本完整")
 		}
 		parent, done := httpCommands.acquire()
 		defer done()

@@ -126,7 +126,7 @@ func (f cleanupFixture) verified(res actionResp) offlineCleanupResult {
 
 func TestManualCleanup620Mixed(t *testing.T) {
 	f := newCleanupFixture(t)
-	if legacy := dispatchAction(f.s, "cleanup_offline_devices", map[string]string{"include_rules": "1"}, true); legacy.OK || legacy.Status != actionStatusFailed || f.read("calls") != "" {
+	if legacy := dispatchAction(f.s, "cleanup_offline_devices", map[string]string{"include_rules": "1"}, true); legacy.OK || actionHTTPStatus(legacy) != 400 || legacy.Status != actionStatusFailed || f.read("calls") != "" {
 		t.Fatal("旧页面不带确认信息时应拒绝操作", legacy)
 	}
 	rev, rows := f.get()
@@ -149,7 +149,7 @@ func TestManualCleanup620Mixed(t *testing.T) {
 		f.read("calls") != "tc "+cleanC+" remove lab620 7\nmarks unmark  "+cleanC+" 7\n" || names != f.read("data/device_names.json") || devices != f.read("data/devices.json") {
 		t.Fatalf("%v %q", after, f.read("calls"))
 	}
-	if stale := f.post(rev, cleanE, "1"); stale.OK {
+	if stale := f.post(rev, cleanE, "1"); stale.OK || actionHTTPStatus(stale) != 409 {
 		t.Fatal("接受了过期确认")
 	}
 }
@@ -280,7 +280,7 @@ func TestManualCleanup620OnlySimple(t *testing.T) {
 		`"mark_id":7,"limit_enabled":false,"up_mbps":8`,
 		`"mark_id":7,"limit_enabled":true,"down_mbps":0`,
 		`"mark_id":"7","limit_enabled":true,"down_mbps":1`,
-		`"down_mbps":2`, `"mark_id":8.1`, `"mark_id":101`,
+		`"down_mbps":2`, `"limit_enabled":false,"down_mbps":8`, `"mark_id":8.1`, `"mark_id":101`,
 		`"mark_id":4,"up_mbps":0.012`, `"ip":"-"`,
 		`"mark_id":7,"limit_enabled":true,"down_mbps":3,"delay_apply_mode":"full"`,
 	} {
