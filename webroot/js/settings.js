@@ -1683,9 +1683,11 @@ function scStatusRows() {
     sItem(['gray', 'refresh'], '系统时间', '按天统计、配额、定时规则都依赖系统时间 · ' + when, val(tv, tc));
 }
 // 手动检查与管理器订阅分开。浏览器仅保存本地偏好，不通过 HTTP 修改模块。
+// 订阅写入由管理器独立执行，关闭弹层不能取消。重开后先等这次写入结束，再读实际订阅。
+var managerChannelWrite = null;
 function showModuleUpdate() {
   var key = 'hnc6.updateChannel', chosen = LS.get(key, '') === 'dev' ? 'dev' : 'stable';
-  var subscribed = '', generation = 0, closed = false, touched = false;
+  var subscribed = '', generation = 0, closed = false, touched = false, reload = false;
   sheet('<h3>模块更新</h3><div class="sub">当前版本 ' + esc(cleanVer(S.live && S.live.backend_version, HNC_UI_VER)) + ' · 仅在点击检查时访问 GitHub</div>' +
     '<div class="btns" role="group" aria-label="检查通道"><button class="btn press" id="upd-stable">稳定版</button><button class="btn press" id="upd-dev">Dev 开发版</button></div>' +
     '<p class="note" id="upd-desc"></p><div class="note" role="status" id="upd-result"></div>' +
@@ -1706,27 +1708,45 @@ function showModuleUpdate() {
     });
     $('#upd-desc').textContent = dev ? '包含 Alpha、Beta 和 RC，可能不稳定。没有更新的预发布版时提供稳定版。' : '只检查正式发布的版本，适合日常使用。';
     if (subscribed) info.textContent = '管理器订阅 · ' + (subscribed === 'dev' ? 'Dev 开发版' : '稳定版');
-    save.hidden = !subscribed || subscribed === chosen;
+    save.hidden = !reload && (!subscribed || subscribed === chosen);
+    if (reload) { save.textContent = '重新读取管理器订阅'; return; }
     save.textContent = dev ? '将管理器订阅切到 Dev' : '将管理器订阅切回稳定版';
   }
   function manager(action) {
     return execRaw('sh ' + sq(MOD_DIR + '/bin/hnc_update_channel.sh') + ' ' + action, 5000).then(function (r) {
       var m = JSON.parse(r.out);
-      if (!m.available) { info.textContent = m.error || '此安装包仅支持手动检查'; return; }
-      if (r.code || !m.ok || (m.channel !== 'dev' && m.channel !== 'stable') || (action !== 'status' && action !== m.channel)) throw Error();
+      if (m.available === false) {
+        subscribed = '';
+        if (!closed) { info.textContent = m.error || '此安装包仅支持手动检查'; display(); }
+        else if (action !== 'status') toast(m.error || '管理器订阅不可用', 'warn');
+        return;
+      }
+      if (r.code || m.ok !== true || m.available !== true || (m.channel !== 'dev' && m.channel !== 'stable') || (action !== 'status' && action !== m.channel)) throw Error();
       subscribed = m.channel;
       if (!touched && !LS.get(key, '')) chosen = subscribed;
       if (!closed) display();
       if (action !== 'status') toast('订阅已更新，请刷新模块管理器');
     }).catch(function () {
-      if (!closed) info.textContent = '未能确认管理器订阅，请重试。';
-      else toast('未能确认管理器订阅', 'warn');
+      if (!closed) {
+        subscribed = ''; reload = true;
+        info.textContent = '管理器订阅未确认，请重新读取。';
+        display();
+      } else if (action !== 'status') toast('未能确认管理器订阅', 'warn');
     });
   }
   save.onclick = function () {
-    if (!subscribed || chosen === subscribed || save.disabled) return;
-    save.disabled = true;
-    manager(chosen).then(function () { save.disabled = false; });
+    if (closed || save.disabled || managerChannelWrite) return;
+    if (reload) {
+      reload = false; save.disabled = true;
+      manager('status').then(function () { save.disabled = false; });
+      return;
+    }
+    if (!subscribed || chosen === subscribed) return;
+    save.disabled = true; subscribed = '';
+    info.textContent = '正在更新管理器订阅…';
+    managerChannelWrite = manager(chosen).then(function () {
+      managerChannelWrite = null; save.disabled = false;
+    });
   };
   check.onclick = function () {
     var id = ++generation;
@@ -1748,8 +1768,11 @@ function showModuleUpdate() {
       .then(function () { if (id === generation) check.disabled = false; });
   };
   display();
-  if (localControlAvailable()) manager('status');
-  else info.textContent = '此处只保存本面板的检查偏好，管理器订阅保持不变。';
+  if (!localControlAvailable()) info.textContent = '此处只保存本面板的检查偏好，管理器订阅保持不变。';
+  else if (managerChannelWrite) {
+    info.textContent = '正在更新管理器订阅…';
+    managerChannelWrite.then(function () { if (!closed) manager('status'); });
+  } else manager('status');
 }
 
 var clCache = null;
