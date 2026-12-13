@@ -2234,31 +2234,16 @@ func RestoreBackupBundle(hncDir string, bundle V6BackupBundle) ([]string, error)
 	return restoreValidatedBackupBundle(hncDir, canonMap)
 }
 
-// isBackupLoopbackAllowed 严格限制高危整机配置恢复端点仅限本机 loopback 调用;
-// 拒绝一切携带远程会话 Token/TLS/Cookie/Origin/Referer 的非 loopback 请求,
-// 仅保留 Go httptest.NewRequest 直调裸 ServeMux 的合成默认地址兼容。
+// 恢复仅允许本机。测试也必须显式构造回环请求，生产代码不接受特殊测试地址。
 func isBackupLoopbackAllowed(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	if isLoopbackRequest(r) {
-		return true
-	}
-	if tid, ok := r.Context().Value(ctxKeyTokenID).(string); ok && tid != "" {
-		return false
-	}
-	if r.TLS != nil || len(r.Cookies()) > 0 {
-		return false
-	}
-	if r.Header.Get("Origin") != "" || r.Header.Get("Referer") != "" {
-		return false
-	}
-	return r.Context().Value(http.LocalAddrContextKey) == nil && r.RemoteAddr == "192.0.2.1:1234" && r.Host == "example.com"
+	return r != nil && isLoopbackRequest(r)
 }
 
 func (s *server) apiBackupGet(w http.ResponseWriter, r *http.Request) {
 	// 规则和控制器状态取自同一轮动作之后，网络回写不占动作锁。
-	s.actionMu.Lock()
+	if !s.lockActionForHTTP(w, r) {
+		return
+	}
 	bundle, err := ExportBackupBundle(s.hncDir)
 	s.actionMu.Unlock()
 	if err != nil {
@@ -2298,7 +2283,9 @@ func (s *server) apiBackupPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.actionMu.Lock()
+	if !s.lockActionForHTTP(w, r) {
+		return
+	}
 	restored, rErr := restoreValidatedBackupBundle(s.hncDir, canonMap, s)
 	if rErr != nil && !errors.Is(rErr, errBackupWatchdog) {
 		s.actionMu.Unlock()

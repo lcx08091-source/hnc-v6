@@ -144,8 +144,7 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 
 	// rc3 修 N-6 配套: 强制 application/json
 	// 防 text/plain 绕过 CORS preflight (不需要 preflight 的 simple request)
-	ct := r.Header.Get("Content-Type")
-	if !strings.HasPrefix(ct, "application/json") {
+	if !jsonContentType(r) {
 		writeActionResp(w, http.StatusUnsupportedMediaType, actionResp{
 			OK: false, Error: "content-type must be application/json",
 		})
@@ -216,6 +215,9 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 		req.Params[webuiClientIPParam] = ipOnly(r.RemoteAddr)
 	}
 
+	if s.rejectExpiredAction(w, r) {
+		return
+	}
 	// write rate limit: 用 TokenID 作 key
 	// tid 此处必定非空(见上面强制校验)
 	rlKey := "wr-" + tid
@@ -304,7 +306,9 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 	// they rely on each JSON file's atomic tmp+rename publish (see
 	// buildDevicesPayload), so a slow action cannot freeze the whole UI.
 	waitStart := time.Now()
-	s.actionMu.Lock()
+	if !s.lockActionForHTTP(w, r) {
+		return
+	}
 	waited := time.Since(waitStart)
 	if waited > 200*time.Millisecond {
 		log.Printf("handleAction: queued action=%s waited=%s", req.Action, waited)

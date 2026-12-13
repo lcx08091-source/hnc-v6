@@ -362,6 +362,7 @@ func TestV6BackupExportRestoreRoundtripAndTamperGuard(t *testing.T) {
 	tamperedBytes, _ := json.Marshal(tampered)
 
 	reqTamper := httptest.NewRequest(http.MethodPost, "/api/backup", bytes.NewReader(tamperedBytes))
+	reqTamper.RemoteAddr = "127.0.0.1:41900"
 	reqTamper.Header.Set("Content-Type", "application/json")
 	reqTamper.Header.Set("X-HNC-CSRF", "1")
 	recTamper := httptest.NewRecorder()
@@ -375,6 +376,7 @@ func TestV6BackupExportRestoreRoundtripAndTamperGuard(t *testing.T) {
 
 	// 3. 提交合法未篡改备份包到 POST /api/backup, 验证原子恢复与往返哈希 100% 一致
 	reqPost := httptest.NewRequest(http.MethodPost, "/api/backup", bytes.NewReader(recGet.Body.Bytes()))
+	reqPost.RemoteAddr = "127.0.0.1:41900"
 	reqPost.Header.Set("Content-Type", "application/json")
 	reqPost.Header.Set("X-HNC-CSRF", "1")
 	recPost := httptest.NewRecorder()

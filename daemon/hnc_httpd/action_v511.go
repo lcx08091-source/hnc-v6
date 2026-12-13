@@ -802,7 +802,9 @@ func (s *server) apiDPIRules(w http.ResponseWriter, r *http.Request) {
 		if bool(req.Merge) {
 			impArgs = []string{"--merge", tmp}
 		}
-		s.actionMu.Lock()
+		if !s.lockActionForHTTP(w, r) {
+			return
+		}
 		rc, out := runBin(s.hncDir, "dpi_rules_import.sh", impArgs...)
 		s.actionMu.Unlock()
 		auditLog(s.hncDir, writeRateKey(r), "dpi_rules_import", map[string]string{

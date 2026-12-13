@@ -350,7 +350,7 @@ func (s *server) requireMutationN(next http.HandlerFunc, maxBytes int64) http.Ha
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST only"})
 			return
 		}
-		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		if !jsonContentType(r) {
 			writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "content-type must be application/json"})
 			return
 		}
@@ -365,7 +365,9 @@ func (s *server) requireMutationN(next http.HandlerFunc, maxBytes int64) http.Ha
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "write rate limited (60/min)"})
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+		if s.rejectExpiredAction(w, r) || !readMutationObject(w, r, maxBytes) || s.rejectExpiredAction(w, r) {
+			return
+		}
 		next(w, r)
 	}
 }

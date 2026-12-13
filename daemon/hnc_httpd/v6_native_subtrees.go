@@ -2552,7 +2552,9 @@ func (s *server) apiV6NativeSubtreesPost(w http.ResponseWriter, r *http.Request)
 	}
 	switch strings.TrimSpace(req.Action) {
 	case "full_restore", "":
-		s.actionMu.Lock()
+		if !s.lockActionForHTTP(w, r) {
+			return
+		}
 		rep, err := s.NativeFullRestoreV6()
 		s.actionMu.Unlock()
 		if err != nil {
