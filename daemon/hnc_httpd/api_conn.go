@@ -1569,40 +1569,62 @@ var liveAppState struct {
 	dir, session string
 	mu           sync.Mutex
 	calls        map[string]*liveCall // v5.16: mac → 正在进行的通话
+	callsAt      time.Time            // 通话由护航或页面先采样，不推进应用速率的平滑时钟
 	snapAt       time.Time
 	lastAt       time.Time
 	m            map[string]map[string]*liveAppAcc // mac → app id → acc
 }
 
+func completeLiveSnapshot(session string, sn *ctSnapshot) bool {
+	return session != "" && sn != nil && sn.readable && sn.acct && !sn.partial && sn.err == "" &&
+		sessionCovers(session, sn.deltaStart.UnixNano())
+}
+
+// 设备页和自动护航共用同一份通话观测。失去采集能力或换代时立即作废，
+// 不允许把之前的持续时间累计到重新可用的第一帧。
+func bindLiveSnapshotLocked(dir, session string, sn *ctSnapshot) bool {
+	if sn != nil && liveAppState.dir == dir && liveAppState.session == session &&
+		(sn.at.Before(liveAppState.callsAt) || sn.at.Before(liveAppState.snapAt)) {
+		return false // 较慢的读取者不能覆盖已发布的新观测。
+	}
+	valid := completeLiveSnapshot(session, sn)
+	if !valid || liveAppState.dir != dir || liveAppState.session != session {
+		liveAppState.dir, liveAppState.session = dir, session
+		liveAppState.m, liveAppState.calls = nil, nil
+		liveAppState.snapAt, liveAppState.lastAt, liveAppState.callsAt = time.Time{}, time.Time{}, time.Time{}
+	}
+	return valid
+}
+
 func (s *server) liveAppsByMAC() map[string][]map[string]interface{} {
+	apps, _ := s.liveAppsAndCallsByMAC()
+	return apps
+}
+
+// 应用和通话在同一轮连接差分、同一份设备表下取值，避免两次取数间换代。
+func (s *server) liveAppsAndCallsByMAC() (map[string][]map[string]interface{}, map[string]map[string]interface{}) {
 	sn := conntrackSnapshot()
 	out := map[string][]map[string]interface{}{}
 	session := dpiSession(s.hncDir)
 	liveAppState.mu.Lock()
 	defer liveAppState.mu.Unlock()
-	// 同一 MAC 和五元组也会在不同热点代次复用。指数平滑和通话均只能属于当前会话。
-	if liveAppState.dir != s.hncDir || liveAppState.session != session || session == "" || !sn.readable || !sn.acct || sn.partial || sn.err != "" {
-		liveAppState.dir, liveAppState.session = s.hncDir, session
-		liveAppState.m, liveAppState.calls = nil, nil
-		liveAppState.snapAt, liveAppState.lastAt = time.Time{}, time.Time{}
-	}
-	if !sn.readable || !sn.acct || sn.partial || sn.err != "" || !sessionCovers(session, sn.deltaStart.UnixNano()) {
-		return out
+	if !bindLiveSnapshotLocked(s.hncDir, session, sn) {
+		return out, nil
 	}
 	if liveAppState.m == nil {
 		liveAppState.m = map[string]map[string]*liveAppAcc{}
 	}
-	if !sn.at.Equal(liveAppState.snapAt) {
-		owner := map[string]string{}
-		for mac, ips := range s.deviceIPsByMAC() {
-			for _, ip := range ips {
-				owner[ip] = mac
-			}
-		}
+	fresh := !sn.at.Equal(liveAppState.snapAt)
+	var owner map[string]string
+	if fresh || len(liveAppState.calls) != 0 {
+		owner = liveAddressOwners(s.deviceIPsByMAC())
+	}
+	var callNow map[string]liveCall
+	if fresh {
 		names, apps := s.currentAppEvidence()
 		fpSt := fpForCurrentSession(s.hncDir)
 		inst := map[string]map[string]*liveAppAcc{}
-		callNow := map[string]liveCall{}
+		callNow = map[string]liveCall{}
 		for _, e := range sn.entries {
 			mac, ok := owner[e.Src]
 			if !ok {
@@ -1614,9 +1636,7 @@ func (s *server) liveAppsByMAC() map[string][]map[string]interface{} {
 				continue
 			}
 			flowApps, flowNames := dpiFlowEvidence(mac, e.Src, e.Dst, apps, names)
-			if c, ok := callCandidate(e, sn.upBps[k], sn.dnBps[k], flowApps, flowNames); ok && c.bps > callNow[mac].bps {
-				callNow[mac] = c
-			}
+			addLiveCall(callNow, mac, e, sn.upBps[k], sn.dnBps[k], flowApps, flowNames)
 			a, ok := appForIP(e.Dst, flowApps, flowNames)
 			if !ok && !isPrivateIP(e.Dst) { // v6.x DPI v2: 无域名连接按指纹/用户纠正归属
 				var fa flowAttr
@@ -1674,15 +1694,14 @@ func (s *server) liveAppsByMAC() map[string][]map[string]interface{} {
 				liveAppState.m[mac][id] = &liveAppAcc{id: id, name: in.name, cat: in.cat, tier: in.tier, ewma: in.ewma * (1 - f), last: sn.at}
 			}
 		}
-		updateCallsLocked(callNow, sn.at)
 		liveAppState.snapAt = sn.at
 		liveAppState.lastAt = sn.at
 	}
 	if session != dpiSession(s.hncDir) {
-		liveAppState.m, liveAppState.calls = nil, nil
-		liveAppState.snapAt, liveAppState.lastAt = time.Time{}, time.Time{}
-		return out
+		bindLiveSnapshotLocked(s.hncDir, "", nil)
+		return out, nil
 	}
+	calls := observeLiveCallsLocked(sn, time.Now(), owner, callNow, fresh)
 	for mac, accs := range liveAppState.m {
 		var list []*liveAppAcc
 		var total float64
@@ -1719,7 +1738,7 @@ func (s *server) liveAppsByMAC() map[string][]map[string]interface{} {
 			out[mac] = items
 		}
 	}
-	return out
+	return out, calls
 }
 
 // actionQUICBlockSet v5.14: 「强制 QUIC 回落 TCP」开关(执行见 bin/quic_block_sync.sh)
@@ -1737,10 +1756,15 @@ func actionQUICBlockSet(hncDir string, p map[string]string) actionResp {
 // 一条 UDP 连接(非 443/53/123 等)双向都在持续收发、上下行量级接近, 持续 ≥8 秒
 // 即认为在通话; 总速率 > 600 kbps 记为视频通话。能对上应用的显示「微信 · 语音通话」。
 
+const (
+	liveCallConfirm = 8 * time.Second
+	liveCallGrace   = 6 * time.Second
+)
+
 type liveCall struct {
-	label, kind string
-	bps         float64
-	since, last time.Time
+	src, label, kind string
+	bps              float64
+	since, last      time.Time
 }
 
 var callExcludedPorts = map[int]bool{443: true, 80: true, 53: true, 123: true, 853: true, 5353: true, 1900: true, 137: true, 67: true, 68: true}
@@ -1779,15 +1803,84 @@ func callCandidate(e ctEntry, up, dn float64, apps map[string]ipApp, names map[s
 	if name != "" {
 		label = name + " · " + kind
 	}
-	return liveCall{label: label, kind: kind, bps: up + dn}, true
+	return liveCall{src: e.Src, label: label, kind: kind, bps: up + dn}, true
+}
+
+func liveAddressOwners(byMAC map[string][]string) map[string]string {
+	owner := make(map[string]string)
+	for mac, ips := range byMAC {
+		for _, ip := range ips {
+			owner[ip] = mac
+		}
+	}
+	return owner
+}
+
+func addLiveCall(calls map[string]liveCall, mac string, e ctEntry, up, dn float64, apps map[string]ipApp, names map[string]ipName) {
+	if !e.Acct {
+		return
+	}
+	if c, ok := callCandidate(e, up, dn, apps, names); ok && c.bps > calls[mac].bps {
+		calls[mac] = c
+	}
+}
+
+// 超过正常后台采样周期和容忍空档的累计流量无法证明通话连续。
+func validLiveCallDelta(sn *ctSnapshot) bool {
+	return !sn.deltaStart.IsZero() && sn.deltaStart.Before(sn.at) && sn.at.Sub(sn.deltaStart) <= ctBackgroundTTL+liveCallGrace
+}
+
+// 同一份连接表会被护航连续读取多次。已有观测时不再为每条 UDP 流构造差分键。
+func needLiveCallScan(dir, session string, sn *ctSnapshot) bool {
+	if !completeLiveSnapshot(session, sn) || !validLiveCallDelta(sn) {
+		return false
+	}
+	liveAppState.mu.Lock()
+	defer liveAppState.mu.Unlock()
+	return liveAppState.dir != dir || liveAppState.session != session || sn.at.After(liveAppState.callsAt)
+}
+
+// 调用方持有 liveAppState.mu 且已核对完整差分、目录与热点会话。
+// 缓存命中不重新累计时长；同一轮设备页可补充应用标签。
+func observeLiveCallsLocked(sn *ctSnapshot, now time.Time, owner map[string]string, calls map[string]liveCall, withNames bool) map[string]map[string]interface{} {
+	if !validLiveCallDelta(sn) || now.Before(sn.at) || now.Sub(sn.at) >= conntrackEffectiveTTL(monoNowNs()) {
+		liveAppState.calls, liveAppState.callsAt = nil, time.Time{}
+		return nil
+	}
+	prev := liveAppState.callsAt
+	if !sn.at.Equal(prev) && calls == nil {
+		return nil // 期间状态被重置，本次缓存命中没有重算候选。
+	}
+	if !sn.at.Equal(prev) && !sn.deltaStart.Equal(prev) {
+		// 中间的采集轮未被消费，不能假定通话始终存在。
+		liveAppState.calls = nil
+	}
+	// 必须仍能确认原地址的归属。同设备双栈切换时继续按 MAC 计时。
+	for mac, c := range liveAppState.calls {
+		if owner[c.src] != mac || c.last.Before(prev) && sn.at.Sub(c.last) > liveCallGrace {
+			delete(liveAppState.calls, mac)
+		}
+	}
+	if !sn.at.Equal(prev) {
+		updateCallsLocked(calls, sn.at)
+		liveAppState.callsAt = sn.at
+	} else if withNames {
+		for mac, c := range calls {
+			if current := liveAppState.calls[mac]; current != nil && current.src == c.src && current.last.Equal(sn.at) {
+				current.label = c.label
+			}
+		}
+	}
+	return liveCallsLocked(now)
 }
 
 func updateCallsLocked(now map[string]liveCall, at time.Time) {
 	if liveAppState.calls == nil {
 		liveAppState.calls = map[string]*liveCall{}
+		liveAppState.callsAt = time.Time{}
 	}
 	for mac, c := range liveAppState.calls {
-		if _, ok := now[mac]; !ok && at.Sub(c.last) > 6*time.Second { // 允许一两次采样的空档
+		if _, ok := now[mac]; !ok && at.Sub(c.last) > liveCallGrace { // 允许一两次采样的空档
 			delete(liveAppState.calls, mac)
 		}
 	}
@@ -1804,13 +1897,29 @@ func updateCallsLocked(now map[string]liveCall, at time.Time) {
 	}
 }
 
-// liveCallsByMAC 返回持续 ≥8 秒的通话(在 liveAppsByMAC 之后调用)
+// 兼容先取应用再取通话的调用者，过期或已失去独占锁的页面缓存不可复用。
 func liveCallsByMAC() map[string]map[string]interface{} {
-	out := map[string]map[string]interface{}{}
 	liveAppState.mu.Lock()
 	defer liveAppState.mu.Unlock()
+	if at := liveAppState.callsAt; !at.IsZero() {
+		if age := time.Since(at); age < 0 || age >= conntrackEffectiveTTL(monoNowNs()) ||
+			liveAppState.session != dpiSession(liveAppState.dir) {
+			liveAppState.calls, liveAppState.callsAt = nil, time.Time{}
+			return nil
+		}
+	}
+	return liveCallsLocked(time.Now())
+}
+
+func liveCallsLocked(now time.Time) map[string]map[string]interface{} {
+	out := map[string]map[string]interface{}{}
 	for mac, c := range liveAppState.calls {
-		if c.last.Sub(c.since) < 8*time.Second {
+		// 后台正常间隔可达 8 秒。6 秒空档仅在新观测已缺席时适用。
+		if c.last.Before(liveAppState.callsAt) && now.Sub(c.last) > liveCallGrace {
+			delete(liveAppState.calls, mac)
+			continue
+		}
+		if c.last.Sub(c.since) < liveCallConfirm {
 			continue
 		}
 		out[mac] = map[string]interface{}{"label": c.label, "kind": c.kind, "bps": int64(c.bps / 8), "since": c.since.Unix()}
