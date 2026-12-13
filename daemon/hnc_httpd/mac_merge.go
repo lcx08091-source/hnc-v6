@@ -1233,14 +1233,22 @@ func (s *server) macMergeAlert(f *macMergeFile, macs []string, now time.Time) {
 
 func (s *server) apiMacMerge(w http.ResponseWriter, r *http.Request) {
 	nowU := time.Now().Unix()
-	archFile := loadMacMergeArchives(s.hncDir)
+	archFile, readErr := checkedArchives(s.hncDir, nowU)
+	if readErr != nil {
+		configReadUnavailable(w, "设备合并归档")
+		return
+	}
 	rmacMu.Lock()
 	rmacSt := loadRMACState(s.hncDir)
 	rmacMu.Unlock()
 	macMergeMu.Lock()
 	f := loadMacMergeFile(s.hncDir)
 	macMergeMu.Unlock()
-	aliases, aliasTs := loadMACAliasesWithTsSnapshot(s.hncDir)
+	aliases, aliasTs, readErr := checkedAliases(s.hncDir, nowU)
+	if readErr != nil {
+		configReadUnavailable(w, "设备别名")
+		return
+	}
 
 	names, _ := loadDeviceNames(filepath.Join(s.hncDir, deviceNamesRelPath))
 	online := map[string]bool{}
