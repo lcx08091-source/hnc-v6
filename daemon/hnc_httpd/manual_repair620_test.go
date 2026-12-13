@@ -299,6 +299,11 @@ func TestControlBudget620(t *testing.T) {
 			} else {
 				s.handleAction(w, repairReq620(fmt.Sprintf(`{"action":%q}`, action)))
 			}
+			if action == "device_merge" || action == "device_unmerge" {
+				if rem := time.Until(w.deadline); rem < 415*time.Second || rem > 421*time.Second {
+					t.Errorf("MAC 迁移或拆分预算 %v", rem)
+				}
+			}
 			if w.Code != 503 || w.deadline.IsZero() || !strings.Contains(w.Body.String(), "response unavailable") {
 				t.Errorf("got status %d %s", w.Code, w.Body.String())
 			}
