@@ -1340,6 +1340,12 @@ function doDelay(d, delay, jitter, loss) {
   }) : api.action('delay_clear', { mac: d.mac });
   return req.then(function (r) {
     return controlOutcome(r, on, on, d.sim || cap('uplink_supported') !== false, d.sim);
+  }, function (e) {
+    // 超时可能发生在队列已变更以后。保留回执的状态与步骤，交给原操作的刷新路径核对。
+    if (e.status === 0 || (e.status === 200 && !e.body)) {
+      e.message = '弱网操作回执未确认，请核对刷新后的设备状态 · ' + errText(e);
+    }
+    throw e;
   });
 }
 // 提交期间允许继续输入。只清掉后端接受的、提交后没有再次编辑的字段。

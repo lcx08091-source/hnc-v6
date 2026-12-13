@@ -217,14 +217,16 @@ async function test() {
   }
   {
     const tests = [
-      ...['webui_access_set','whitelist_set','device_whitelist_set','dpi_rebind'].map(s=>[s,50,52000]),
+      ...['webui_access_set','whitelist_set','device_whitelist_set','dpi_rebind','hotspot_stop'].map(s=>[s,50,52000]),
       ...['encdns_set','conn_block_add','conn_block_del','app_time_limit_set','app_time_limit_del','category_block_set',
-        'device_merge','device_unmerge','cleanup_rules','/api/leakguard/block-domain',
+        'cleanup_rules','/api/leakguard/block-domain',
         '/api/v6/update_leash'].map(s=>[s,95,98000]),
       ['/api/leakguard/block-domain',185,190000,{target_scope:'both'}],
       ['/api/leakguard/undo-block',95,98000,{target_scope:'host'}],
       ['/api/leakguard/undo-block',185,190000,{target_scope:'both'}],
       ['/api/leakguard/undo-block',185,190000],
+      ['delay_set',125,130000], ['delay_clear',125,130000],
+      ['device_merge',425,430000], ['device_unmerge',425,430000],
       ['/api/backup',425,430000], ['/api/restore',425,430000], ['/api/v6/native_subtrees',175,180000,{action:'full_restore'}],
       ['/api/v6/native_subtrees',6,9000,{action:'tune_qos'}], ['debug_bundle',105,110000], ['rule_set',10,12000]
     ];
@@ -247,7 +249,8 @@ async function test() {
       return {ok:true,status:200,text:()=>new Promise(resolve=>{end=resolve;})};
     };
     const error=p=>p.then(()=>{throw Error('不应排队后执行');},e=>e);
-    for (const [key,match] of [['whitelist_set',/白名单/],['webui_access_set',/WebUI/],['encdns_set',/加密 DNS/],['dpi_rebind',/DPI 接口重绑/],['/api/backup',/配置恢复/]]) {
+    for (const [key,match] of [['whitelist_set',/白名单/],['webui_access_set',/WebUI/],['encdns_set',/加密 DNS/],['dpi_rebind',/DPI 接口重绑/],
+      ['delay_set',/弱网设置/],['delay_clear',/清除弱网/],['device_merge',/设备合并/],['device_unmerge',/设备拆分/],['hotspot_stop',/关闭热点/],['/api/backup',/配置恢复/]]) {
       const prior=callsN;
       const write=submit(browser,key);
       const rejected=[submit(browser,key),submit(browser,'rule_set'),submit(browser,'/api/backup'),
@@ -264,7 +267,7 @@ async function test() {
       assert.equal(browser.api.writeInFlight,0);assert(!browser.api.syncBusy);
     }
     browser.fetch=async()=>{throw Error('断开');};
-    for (const name of ['/api/backup','encdns_set']) {
+    for (const name of ['/api/backup','encdns_set','delay_set','delay_clear']) {
       await assert.rejects(submit(browser,name),/断开/);
       assert(!browser.api.syncBusy);
       assert.equal(browser.api.writeInFlight,0);

@@ -47,6 +47,7 @@ async function check(page, preview) {
     assert.equal(req.method(), 'POST');
     assert.equal(req.headers()['x-hnc-csrf'], '1');
     const { http = 200, ...json } = await answer(body, posts.length - 1);
+    if (http === 0) return route.abort('failed');
     return route.fulfill({ status: http, json });
   });
   await page.addInitScript(() => { window.testFetch = window.fetch.bind(window); });
@@ -184,6 +185,39 @@ async function check(page, preview) {
   assert.match(msg, /待同步/); assert.match(msg, /上行/); assert.doesNotMatch(msg, /已应用下行/);
   assert.equal(tone, 'warn');
   console.log('PASS 弱网、撤销和离线限速按方向确认');
+
+  for (const mode of ['set', 'clear']) {
+    await setup({ dev: mode === 'clear' ? { hasDelay: true, delay: 25 } : {} });
+    await open(); await delayInputs();
+    if (mode === 'set') await field('delay').fill('150');
+    else await tap(card(0).locator('[data-seg="delay-pre"] button[data-v="0"]'));
+    await page.evaluate(() => {
+      window.savedLoadDevices = loadDevices;
+      window.delayReads = 0;
+      window.loadDevices = async () => { delayReads++; return S.devices; };
+    });
+    let unblock,seen;
+    const arrived = new Promise(res => { seen = res; });
+    answer = () => new Promise(res => { unblock = res; seen(); });
+    await action('apply-delay');
+    await page.waitForFunction(() => api.syncBusy && api.writeInFlight === 1);
+    assert.equal(await card(0).locator('[data-act="apply-delay"]').isDisabled(), true);
+    assert.match(await page.evaluate(async () => {
+      try { await api.action('delay_set', { mac: testDevices[0].mac, delay_ms: 75 }); }
+      catch (e) { return e.message; }
+    }), /正在执行.*未提交/);
+    await arrived;
+    unblock(mode === 'set' ? { http: 0 } : { http: 500, ok: false, status: 'partial', steps: { rollback: 'failed' }, detail: '上一组规则恢复未核实' });
+    [msg, tone] = await finish();
+    assert.equal(tone, 'err');
+    assert.match(msg, mode === 'set' ? /回执.*未确认/ : /未完整执行.*恢复未核实/);
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].action, 'delay_' + mode);
+    assert.equal(await page.evaluate(() => { window.loadDevices = savedLoadDevices; return delayReads; }), 1);
+    assert.equal(await page.evaluate(() => api.syncBusy), '');
+    assert.equal(await page.evaluate(() => !!testUndo), false);
+  }
+  console.log('PASS 弱网下发和清理占用时拒绝重复提交，断开与回滚未核实只重读且不提供撤销');
 
   await setup({ batch: true });
   answer = q => q.action === 'delay_set' ? partial : ok;
