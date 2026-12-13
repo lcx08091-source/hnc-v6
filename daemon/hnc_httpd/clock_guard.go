@@ -33,6 +33,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"hnc.io/dpid/clockhwm" // v5.26 T6: 时钟可信规则唯一权威
@@ -77,7 +78,7 @@ var monoStart = time.Now()
 func monoNow() time.Duration { return time.Since(monoStart) }
 
 // bootUptime v5.25: 开机以来的时长(/proc/uptime, CLOCK_BOOTTIME, 含深睡眠, 不受改时间影响)。
-// 读不到时退回进程单调时钟。用它做高水位自愈计时, httpd 重启不会让 6 小时重新计。
+// 读不到时退回进程单调时钟。落后时间从本进程观察到同一份异常水位时算起。
 func bootUptime() time.Duration {
 	b, err := os.ReadFile("/proc/uptime")
 	if err == nil {
@@ -98,23 +99,27 @@ var clockAutoTimeState struct {
 	at                 time.Time
 }
 
-// clockAutoTime 返回缓存的 settings global auto_time; 过期时后台刷新, 本次仍返回旧值。
+// 过期或查询失败时不能沿用旧的自动对时授权重置水位，后台刷新不阻塞记账。
 // 测试可替换。
 var clockAutoTime = func() (on, known bool) {
 	st := &clockAutoTimeState
 	st.Lock()
 	defer st.Unlock()
-	if (st.at.IsZero() || time.Since(st.at) > clockAutoTimeTTL) && !st.running {
+	if st.at.IsZero() || time.Since(st.at) > clockAutoTimeTTL {
+		if st.running {
+			return false, false
+		}
 		st.running = true
 		go func() {
 			out, ok := puRunCmd("settings", "get", "global", "auto_time")
 			st.Lock()
 			st.running, st.at = false, time.Now()
-			if ok {
-				st.on, st.known = strings.TrimSpace(out) == "1", true
-			}
+			v := strings.TrimSpace(out)
+			st.known = ok && (v == "1" || v == "0")
+			st.on = st.known && v == "1"
 			st.Unlock()
 		}()
+		return false, false
 	}
 	return st.on, st.known
 }
@@ -132,15 +137,19 @@ func clockSaneAt(now time.Time, hwm int64) bool {
 
 // 高水位状态(同一 hncDir 下所有写入器共享; 按目录分开只为测试隔离, 生产只有一个)
 type clockDirState struct {
-	path        string // data/clock_hwm
-	statePath   string // run/clock_state.json
-	hwm         int64
-	savedHWM    int64
-	behindSince time.Duration // 年份合法但落后高水位的起点(单调); -1 = 未落后
-	lastSane    int           // -1 未知 / 0 不可信 / 1 可信, 仅用于状态变化时写 run/clock_state.json
-	jumps       int
-	lastJumpAt  int64
-	lastJumpDlt int64
+	path           string // data/clock_hwm
+	statePath      string // run/clock_state.json
+	hwm            int64
+	savedHWM       int64
+	source         clockhwm.Snapshot
+	sourceErr      error
+	loaded         bool
+	persistPending bool
+	behindSince    time.Duration // 年份合法但落后高水位的起点(单调); -1 = 未落后
+	lastSane       int           // -1 未知 / 0 不可信 / 1 可信, 仅用于状态变化时写 run/clock_state.json
+	jumps          int
+	lastJumpAt     int64
+	lastJumpDlt    int64
 	// v5.25: 最近一次高水位重置(给自检显示「为什么恢复了」)
 	resetReason string
 	resetAt     int64
@@ -160,21 +169,27 @@ var clockStates = struct {
 // clockMono 写入器取单调时钟的入口(测试可替换)
 var clockMono = monoNow
 
-// clockDirLocked 取/建某目录的状态; 首次读 data/clock_hwm(单行 unix 秒, 与 shell 侧
-// bin/hnc_clock.sh 同格式)。调用方持 clockStates.mu。
+// 每个目录保留未落盘的五分钟水位，同时跟进脚本原子改名提交的新水位。
+// 读失败只暂停写入，不重置内存水位。存储修复后原地恢复。
 func clockDirLocked(hncDir string) *clockDirState {
-	if st := clockStates.dirs[hncDir]; st != nil {
-		return st
+	st := clockStates.dirs[hncDir]
+	if st == nil {
+		st = &clockDirState{
+			path:        filepath.Join(hncDir, "data", "clock_hwm"),
+			statePath:   filepath.Join(hncDir, "run", "clock_state.json"),
+			behindSince: -1, lastSane: -1,
+		}
+		clockStates.dirs[hncDir] = st
 	}
-	st := &clockDirState{behindSince: -1, lastSane: -1}
-	st.path = filepath.Join(hncDir, "data", "clock_hwm")
-	st.statePath = filepath.Join(hncDir, "run", "clock_state.json")
-	if b, err := os.ReadFile(st.path); err == nil {
-		if v, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); err == nil && v > 0 {
-			st.hwm, st.savedHWM = v, v
+	if !st.loaded || !st.source.Current(st.path) {
+		st.source, st.sourceErr = clockhwm.Load(st.path)
+		st.loaded = st.sourceErr == nil || st.sourceErr == clockhwm.ErrInvalid
+		st.behindSince = -1
+		if st.sourceErr == nil {
+			st.savedHWM = st.source.Unix
+			st.hwm = max(st.hwm, st.savedHWM)
 		}
 	}
-	clockStates.dirs[hncDir] = st
 	return st
 }
 
@@ -190,30 +205,28 @@ func clockSaneMono(hncDir string, now time.Time, mono time.Duration) bool {
 	clockStates.mu.Lock()
 	defer clockStates.mu.Unlock()
 	st := clockDirLocked(hncDir)
-	ok := clockSaneAt(now, st.hwm)
-	if !ok && now.Year() >= clockMinYear && st.hwm > 0 {
-		// v5.25: 系统开着自动时间且开机满 10 分钟 → 当前时间可信, 是高水位错了(曾跑到未来)
-		if on, known := clockAutoTime(); on && known && clockBootUp() >= clockTrustAfterBoot {
-			log.Printf("clock: now %s behind high-water %s, but system auto-time is on and uptime %s; trusting system time, resetting high-water",
-				now.Format(time.RFC3339), time.Unix(st.hwm, 0).Format(time.RFC3339), clockBootUp().Round(time.Second))
-			st.noteReset("auto_time", now)
-			st.hwm = now.Unix()
-			st.persist(true)
-			st.behindSince = -1
-			st.publish(true, now)
-			return true
-		}
-		// 年份合法但落后高水位: 可能是高水位本身错了(曾跑到未来)。
-		// v5.25: 计时用开机时长(clockBootUp), httpd 重启不会让 6 小时重新计。
+	// 即使系统开启自动对时，越过上下界的墙钟也不能用于修复。
+	if !clockSaneAt(now, 0) || !st.loaded {
+		st.behindSince = -1
+		st.publish(false, now)
+		return false
+	}
+	ok := st.sourceErr == nil && clockSaneAt(now, st.hwm)
+	if !ok {
 		boot := clockBootUp()
-		if st.behindSince < 0 {
+		if st.behindSince < 0 || boot < st.behindSince {
 			st.behindSince = boot
+		}
+		reason := ""
+		if on, known := clockAutoTime(); on && known && boot >= clockTrustAfterBoot {
+			reason = "auto_time"
 		} else if boot-st.behindSince >= clockHWMHealAfter {
-			log.Printf("clock: now %s stays behind persisted high-water %s for %s, resetting high-water",
-				now.Format(time.RFC3339), time.Unix(st.hwm, 0).Format(time.RFC3339), clockHWMHealAfter)
-			st.noteReset("behind_6h", now)
+			reason = "behind_6h"
+		}
+		if reason != "" && st.commit(now.Unix()) {
+			log.Printf("时钟高水位已重置，原因 %s，原值 %d，新值 %d", reason, st.hwm, now.Unix())
+			st.noteReset(reason, now)
 			st.hwm = now.Unix()
-			st.persist(true)
 			ok = true
 		}
 	}
@@ -234,10 +247,19 @@ func clockNote(hncDir string, now time.Time) {
 	clockStates.mu.Lock()
 	defer clockStates.mu.Unlock()
 	st := clockDirLocked(hncDir)
-	if u := now.Unix(); u > st.hwm {
-		st.hwm = u
+	if st.sourceErr != nil || !clockSaneAt(now, st.hwm) {
+		return
 	}
-	st.persist(false)
+	st.hwm = max(st.hwm, now.Unix())
+	if st.savedHWM > 0 && st.hwm-st.savedHWM < int64(clockHWMPersistEvery/time.Second) {
+		return
+	}
+	prev := st.persistPending
+	st.persistPending = !st.commit(st.hwm)
+	if prev != st.persistPending {
+		st.lastSane = -1
+		st.publish(true, now)
+	}
 }
 
 // clockHighWater 当前高水位(unix 秒, 0 = 无)
@@ -247,16 +269,37 @@ func clockHighWater(hncDir string) int64 {
 	return clockDirLocked(hncDir).hwm
 }
 
-func (st *clockDirState) persist(force bool) {
-	if st.hwm <= 0 {
-		return
+// 与 ./bin/hnc_clock.sh 使用同一个 data 目录锁，锁忙留给下一次采样。
+// 持锁重验源文件并读回新值，失败时不报告恢复，不改动内存中的已提交水位。
+func (st *clockDirState) commit(target int64) bool {
+	if !st.loaded || !clockhwm.Sane(target, 0) {
+		return false
 	}
-	if !force && st.savedHWM > 0 && st.hwm-st.savedHWM < int64(clockHWMPersistEvery/time.Second) {
-		return
+	dir := filepath.Dir(st.path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return false
 	}
-	if err := discoverWriteAtomic(st.path, []byte(strconv.FormatInt(st.hwm, 10)+"\n")); err == nil {
-		st.savedHWM = st.hwm
+	fd, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return false
 	}
+	defer fd.Close()
+	if syscall.Flock(int(fd.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		return false
+	}
+	if !st.source.Current(st.path) {
+		return false
+	}
+	if err := writeFileAtomicWithPerm(st.path, []byte(strconv.FormatInt(target, 10)+"\n"), 0600); err != nil {
+		return false
+	}
+	current, err := clockhwm.Load(st.path)
+	if err != nil || current.Unix != target {
+		return false
+	}
+	st.source, st.sourceErr, st.savedHWM = current, nil, target
+	st.persistPending = false
+	return true
 }
 
 // publish 可信性变化时写 run/clock_state.json(给自检/界面), 平时不写
@@ -281,16 +324,18 @@ func (st *clockDirState) publish(sane bool, now time.Time) {
 
 func (st *clockDirState) writeState(sane bool, now time.Time) {
 	b, _ := json.Marshal(map[string]interface{}{
-		"sane":           sane,
-		"now":            now.Unix(),
-		"high_water":     st.hwm,
-		"min_year":       clockMinYear,
-		"jumps":          st.jumps,
-		"last_jump_at":   st.lastJumpAt,
-		"last_jump_secs": st.lastJumpDlt,
-		"hwm_reset":      st.resetReason,
-		"hwm_reset_at":   st.resetAt,
-		"hwm_reset_from": st.resetFrom,
+		"sane":                sane,
+		"now":                 now.Unix(),
+		"high_water":          st.hwm,
+		"hwm_persist_pending": st.persistPending,
+		"hwm_readable":        st.sourceErr == nil,
+		"min_year":            clockMinYear,
+		"jumps":               st.jumps,
+		"last_jump_at":        st.lastJumpAt,
+		"last_jump_secs":      st.lastJumpDlt,
+		"hwm_reset":           st.resetReason,
+		"hwm_reset_at":        st.resetAt,
+		"hwm_reset_from":      st.resetFrom,
 	})
 	_ = discoverWriteAtomic(st.statePath, b)
 }

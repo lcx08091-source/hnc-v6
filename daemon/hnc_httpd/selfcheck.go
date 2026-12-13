@@ -23,6 +23,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io"
 	"net"
@@ -178,7 +179,7 @@ func (c *scCtx) readJSON(path string) map[string]interface{} {
 		return nil
 	}
 	var m map[string]interface{}
-	if json.Unmarshal(b, &m) != nil {
+	if jsonv2.Unmarshal(b, &m) != nil {
 		return nil
 	}
 	return m
@@ -2817,13 +2818,29 @@ func scSectionTime(c *scCtx) []scItem {
 // clockGuardItem v5.20.1: run/clock_state.json(clock_guard.go, 可信性变化/跳变时写)
 func (c *scCtx) clockGuardItem() scItem {
 	it := scItem{ID: "clock_guard", Label: "时钟守护"}
-	m := c.readJSON(c.hnc("run", "clock_state.json"))
-	if m == nil {
+	raw, err := c.env.ReadFile(c.hnc("run", "clock_state.json"))
+	if os.IsNotExist(err) {
 		it.Status, it.Value = scInfo, "未记录"
-		it.Detail = "run/clock_state.json 不存在(守护尚未运行; 只在时钟可信性变化或跳变时写)"
+		it.Detail = "守护尚未写入本次运行的时钟状态"
 		return it
 	}
-	sane, _ := m["sane"].(bool)
+	var m map[string]any
+	if err != nil || len(raw) > 16<<10 || jsonv2.Unmarshal(raw, &m) != nil {
+		it.Status, it.Value = scWarn, "时钟状态不可读"
+		return it
+	}
+	sane, valid := m["sane"].(bool)
+	for _, key := range []string{"hwm_readable", "hwm_persist_pending"} {
+		if v, present := m[key]; present {
+			if _, ok := v.(bool); !ok {
+				valid = false
+			}
+		}
+	}
+	if !valid {
+		it.Status, it.Value = scWarn, "时钟状态格式无效"
+		return it
+	}
 	jumps, _ := toInt64(m["jumps"])
 	var det []string
 	if hw, _ := toInt64(m["high_water"]); hw > 0 {
@@ -2841,10 +2858,19 @@ func (c *scCtx) clockGuardItem() scItem {
 		if why == "" {
 			why = r
 		}
-		det = append(det, fmt.Sprintf("%s前高水位从 %s 重置(%s; 说明之前时钟曾跑到未来)", scDur(c.env.Now().Unix()-at),
-			time.Unix(from, 0).In(c.env.Now().Location()).Format("01-02 15:04"), why))
+		text := fmt.Sprintf("%s前重置高水位（%s）", scDur(c.env.Now().Unix()-at), why)
+		if from > 0 {
+			text += "，原值 " + time.Unix(from, 0).In(c.env.Now().Location()).Format("01-02 15:04")
+		}
+		det = append(det, text)
 	}
-	if sane {
+	if m["hwm_readable"] == false {
+		it.Status, it.Value = scWarn, "时钟高水位不可读，按天统计已暂停"
+		it.Fix = "请核对设备时间、数据目录和高水位文件，保留原件并查看守护日志"
+	} else if sane && m["hwm_persist_pending"] == true {
+		it.Status, it.Value = scWarn, "时钟可信，高水位待写入"
+		it.Fix = "下次采样会重试。若持续出现，请检查存储空间和数据目录写权限"
+	} else if sane {
 		it.Status, it.Value = scOK, "时钟可信"
 		if jumps > 0 {
 			it.Status = scInfo
@@ -2852,7 +2878,7 @@ func (c *scCtx) clockGuardItem() scItem {
 		}
 	} else {
 		it.Status, it.Value = scWarn, "时钟不可信, 按天统计已暂停"
-		it.Fix = "打开「自动确定日期和时间」并联网: 开机满 10 分钟后会直接信任系统时间并自动继续; 未开自动时间时, 持续落后 6 小时后自愈"
+		it.Fix = "请检查系统时间和自动对时。时间在支持范围内且高水位写入成功后会恢复"
 	}
 	it.Detail = strings.Join(det, "; ")
 	return it
@@ -3328,6 +3354,15 @@ func realSelfcheckEnv(hncDir string) *scEnv {
 		RealSystem:   true,
 		Run:          scRealRunner(hncDir),
 		ReadFile: func(p string) ([]byte, error) {
+			// 运行状态和配置必须来自有界的普通文件，不能阻塞在管道上。
+			// 系统伪文件的长度常为零，仍使用下方的流式读法。
+			switch filepath.Dir(p) {
+			case filepath.Join(hncDir, "run"), filepath.Join(hncDir, "data"):
+				if filepath.Base(p) == "clock_state.json" {
+					return readStatusFile(p, 16<<10)
+				}
+				return readStatusFile(p, 16<<20)
+			}
 			f, err := os.Open(p)
 			if err != nil {
 				return nil, err

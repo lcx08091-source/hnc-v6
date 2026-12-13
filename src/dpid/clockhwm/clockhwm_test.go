@@ -72,3 +72,47 @@ func TestShellMirrorConstants(t *testing.T) {
 		t.Errorf("hnc_clock.sh HNC_CLOCK_TOLERANCE=%v, want %d", m, BackTolerance)
 	}
 }
+
+func TestFileSane620(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "clock_hwm")
+	if !FileSane(path, 1800000000) {
+		t.Fatal("初次启动被误作损坏")
+	}
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{
+		{"0", true}, {"0000\n", true}, {" 0001800000600\r\n", true}, {" 1800000601\n", false},
+		{"\t1800000000 \r\n", true}, {"\v1800000000 \f", true},
+		{"", false}, {"\n", false}, {"-1", false}, {"+0", false}, {"1\n2\n", false}, {"9999999999", false},
+		{"1800000000\n\n", false}, {"1800000000\x00", false}, {"1800000 000", false},
+		{fmt.Sprintf("%064d", 1800000000), true}, {fmt.Sprintf("%065d", 1800000000), false},
+	} {
+		if e := os.WriteFile(path, []byte(tc.body), 0600); e != nil {
+			t.Fatal(e)
+		}
+		if FileSane(path, 1800000000) != tc.want {
+			t.Errorf("水位 %q 应为 %t", tc.body, tc.want)
+		}
+	}
+	if Sane(1800000000, MaxUnix+1) {
+		t.Fatal("拒绝超界的持久化水位")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "absent"), path); err != nil {
+		t.Fatal(err)
+	}
+	if FileSane(path, 1800000000) {
+		t.Fatal("失效链接不等于文件缺失")
+	}
+	root := filepath.Join(t.TempDir(), "borrowed")
+	if err := os.Symlink(dir, root); err != nil {
+		t.Fatal(err)
+	}
+	if FileSane(filepath.Join(root, "other"), 1800000000) {
+		t.Fatal("不应跟随目录链接")
+	}
+}

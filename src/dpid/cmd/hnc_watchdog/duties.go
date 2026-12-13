@@ -39,7 +39,7 @@ func statsSampleDue(last, now time.Time) bool {
 // 时钟不可信时不写在线时长(否则 day 字段会是 1970 之类的错日)。
 func clockSaneNow(now time.Time) bool {
 	// v5.26 T6: 委托 clockhwm(唯一权威, 与 httpd clockSaneAt 同一份)。
-	return clockhwm.Sane(now.Unix(), clockhwm.ReadHWM(dataDir+"/clock_hwm"))
+	return clockhwm.FileSane(dataDir+"/clock_hwm", now.Unix())
 }
 
 // onlineMACs devices.json 里此刻在线且未被拉黑的设备(纯函数, 便于测试)。

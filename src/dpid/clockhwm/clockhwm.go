@@ -7,14 +7,17 @@
 // 差异(本地年份 vs UTC 时间戳), 本包以 MinUnix(UTC)为准统一。
 // shell 版保留(给 shell 脚本用), 由镜像测试锁定一致。
 //
-// 唯一允许重置高水位的地方仍是 clock_guard.go(它的自愈与跳变检测
-// 逻辑不动), 本包只读。
+// 唯一允许重置高水位的地方仍是 clock_guard.go，本包只读。
 package clockhwm
 
 import (
+	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+
+	"hnc.io/dpid/runfs"
 )
 
 const (
@@ -26,9 +29,89 @@ const (
 	BackTolerance int64 = 600
 )
 
-// ReadHWM 读高水位文件(单行 unix 秒)。文件缺失/损坏/非法/超上界 → 0。
+// MaxBytes 与 ./bin/hnc_clock.sh 一致。高水位是单行十进制秒。
+const MaxBytes = 64
+
+// ErrInvalid 只表示已读到小文件但内容不合法。不能把权限错误、链接或
+// 非普通文件当作可修复的时间戳，更不能覆盖它们。
+var ErrInvalid = errors.New("时钟高水位格式或范围无效")
+
+type Snapshot struct {
+	Unix int64
+	info os.FileInfo
+}
+
+// Current 只对 Load 成功或返回 ErrInvalid 的快照有效。提交重置前、
+// 读缓存时均检查现有文件，防止忽略其他进程已推进的水位。
+func (s Snapshot) Current(path string) bool {
+	dir, err := os.Lstat(filepath.Dir(path))
+	if err != nil {
+		return os.IsNotExist(err) && s.info == nil
+	}
+	if !dir.IsDir() {
+		return false
+	}
+	if s.info == nil {
+		_, err := os.Lstat(path)
+		return os.IsNotExist(err)
+	}
+	return runfs.StillSource(path, s.info)
+}
+
+// Load 与旧的 ReadHWM 区分开。缺失或单个 0 表示首次使用，损坏不可等同于首次使用。
+func Load(path string) (Snapshot, error) {
+	var st Snapshot
+	dir, err := os.Lstat(filepath.Dir(path))
+	if os.IsNotExist(err) {
+		return st, nil
+	}
+	if err != nil {
+		return st, err
+	}
+	if !dir.IsDir() {
+		return st, errors.New("时钟高水位目录无效")
+	}
+	fi, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return st, nil
+	}
+	if err != nil {
+		return st, err
+	}
+	if fi.Size() > MaxBytes {
+		return st, errors.New("时钟高水位文件过长")
+	}
+	b, err := runfs.ReadRegularTail(path, fi, MaxBytes)
+	if err != nil {
+		return st, err
+	}
+	st.info = fi
+	s := strings.Trim(strings.TrimSuffix(string(b), "\n"), " \t\r\f\v")
+	if s == "" {
+		return st, ErrInvalid
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return st, ErrInvalid
+		}
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v > MaxUnix {
+		return st, ErrInvalid
+	}
+	st.Unix = v
+	return st, nil
+}
+
+// FileSane 给只读消费者使用。坏文件先等待权威写入器修复。
+func FileSane(path string, now int64) bool {
+	s, err := Load(path)
+	return err == nil && Sane(now, s.Unix)
+}
+
+// ReadHWM 保留旧接口的首行兼容语义。需要判定能否记账时使用 FileSane。
 func ReadHWM(path string) int64 {
-	b, err := os.ReadFile(path)
+	b, err := runfs.ReadRegular(path, MaxBytes)
 	if err != nil {
 		return 0
 	}
@@ -41,10 +124,10 @@ func ReadHWM(path string) int64 {
 
 // Sane 纯函数: MinUnix ≤ now ≤ MaxUnix 且(无有效高水位 或 now ≥ hwm − BackTolerance)。
 func Sane(nowUnix, hwm int64) bool {
-	if nowUnix < MinUnix || nowUnix > MaxUnix {
+	if nowUnix < MinUnix || nowUnix > MaxUnix || hwm > MaxUnix {
 		return false
 	}
-	if hwm > 0 && hwm <= MaxUnix && nowUnix < hwm-BackTolerance {
+	if hwm > 0 && nowUnix < hwm-BackTolerance {
 		return false
 	}
 	return true
