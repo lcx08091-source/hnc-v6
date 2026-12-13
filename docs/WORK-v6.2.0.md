@@ -198,6 +198,10 @@
 
 `node test/js/stats_entry.cjs` 使用 Chromium 和隔离预览，覆盖 19 个场景，包括第十二轮刷新恰逢进入、后台响应、返回补读、缩放、导出故障和列表乱序。通过 `HNC_STATS_LOOPBACK=1 node test/js/stats_contract.cjs` 另测真实 HTTP。定向修复后，标准输入输出和回环各有 14 组、30 次 GET，均无额外统计请求。预览中模拟可见性事件。实际息屏与耗电仍需 Android 测试。
 
+### 回退测试中原地改写程序的竞态
+
+在 `4e02b6d` 复测启动片段时，`tools/test_rollback_config.py` 因 `ETXTBSY` 中断。系统调用记录确认恢复助手以 75 退出，外层已等待回收，测试紧接着用 `O_TRUNC` 改写刚执行过的程序仍可能失败。产品同步脚本本来就通过同分区换名发布。测试也改为写完再换名。新增的固定反例保持旧程序运行，验证新路径、旧进程和再次恢复的内容，未跳过原有启动或回退断言。复核命令为 `python3 -Bu tools/test_rollback_config.py <Linux 版 hnc_httpd 的绝对路径>`。
+
 ### 复核入口及交付边界
 
 在私有源码快照中运行两个模块的 `go test -count=1 ./...`、`go vet ./...`、`go test -race -count=1 -shuffle=620410 ./...`，再从根目录运行 `sh ./bin/ci_preflight.sh`、`sh ./test/run_all.sh`。页面和服务使用 `python3 test/js/run_contracts.py --ref HEAD --out <新目录>`。`test/sim/run_http_tc_lab.sh` 只用于专用内核来宾。HTTP 稳定性检查在 `daemon/hnc_httpd` 下按实际时长设定 `HNC_SOAK`，用 `go test -tags hnc_soak -run '^TestSoakHTTP$' -count=1 -timeout=12h -v .` 执行短于 12 小时的测试。长测结果与对应提交单独记录，不能跨提交累计。

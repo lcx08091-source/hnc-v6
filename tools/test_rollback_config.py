@@ -32,6 +32,42 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
+def replace_fixture_program(path, content):
+    # 即使刚才的子进程已被 wait 回收，原可执行文件仍可能短暂拒绝写入。
+    # 与运行树同步一致，先写同分区的新文件，再原子替换，保留旧实例的 inode。
+    with tempfile.TemporaryDirectory(dir=path.parent) as stage:
+        new = Path(stage) / path.name
+        if isinstance(content, Path):
+            shutil.copy2(content, new)
+        else:
+            new.write_text(content, encoding="utf-8")
+            new.chmod(0o755)
+        new.replace(path)
+
+
+def fixture_program_scenario():
+    # 用仍在等待输入的本地进程固定旧程序未释放的窗口，不能靠延迟重试。
+    with tempfile.TemporaryDirectory(prefix="hnc program ") as tmp:
+        current = Path(tmp) / "cat"
+        cat = Path(shutil.which("cat")).resolve(strict=True)
+        shutil.copy2(cat, current)
+        with subprocess.Popen([current], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            try:
+                assert child.poll() is None
+                replace_fixture_program(current, "#!/bin/sh\nprintf 'new'\n")
+                assert subprocess.check_output([current], timeout=5) == b"new"
+                previous, _ = child.communicate(b"old", timeout=5)
+                assert child.returncode == 0 and previous == b"old"
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
+        replace_fixture_program(current, cat)
+        assert subprocess.check_output([current], input=b"restored", timeout=5) == b"restored"
+        assert list(Path(tmp).iterdir()) == [current]
+        print("PASS fixture-program-live-replacement")
+
+
 def interrupt_move(home, env, destination, *args, script=SCRIPT, after=False):
     """Stop this script's private session at a rename or a real helper invocation."""
     # 隔离容器的 PID 1 可能不主动回收孤儿。只回收本次测试新建进程组中的子孙。
@@ -270,10 +306,9 @@ exec "$REAL_MV" "$@"
 
         watchdog.write_text("new-watchdog\n")
         if mode in ("fallback-httpd", "both-unavailable"):
-            (home / httpd).write_text("#!/bin/sh\nexit 127\n")
-            (home / httpd).chmod(0o755)
+            replace_fixture_program(home / httpd, "#!/bin/sh\nexit 127\n")
         else:
-            shutil.copy2(binary, home / httpd)
+            replace_fixture_program(home / httpd, binary)
         put(rules, {"devices": {}, "blacklist": [], "hotspot_pass": "live-secret"})
         now = read(state)
         now["devices"][MAC]["usage"]["month_bytes"] = 99112233
@@ -775,10 +810,10 @@ def startup_source_scenario(binary):
             fragment(snapshot, 75)
             assert not rules.exists()
         # 旧助手即使声称已完成恢复，也要核实规则实际落盘。
-        (mod / native).write_text("#!/bin/sh\nexit 0\n")
+        replace_fixture_program(mod / native, "#!/bin/sh\nexit 0\n")
         fragment(snapshot, 74)
         assert not rules.exists()
-        shutil.copy2(binary, mod / native)
+        replace_fixture_program(mod / native, binary)
         fragment(snapshot)
         fragment(init)
         assert read(rules)["devices"] == read(entry)["devices"] and read(rules)["blacklist"] == [MAC]
@@ -817,11 +852,11 @@ def startup_source_scenario(binary):
         marker.unlink()
         # 缺少新命令、伪造已核实结果但残留源，均不得遮住源数据。
         for script in ("exit 2", "exit 0", "echo 'HNC_RESCUE=verified files=1'"):
-            (mod / native).write_text("#!/bin/sh\n" + script + "\n")
+            replace_fixture_program(mod / native, "#!/bin/sh\n" + script + "\n")
             fragment(rescue, 1)
             assert marker.exists() and source.exists()
             marker.unlink()
-        shutil.copy2(binary, mod / native)
+        replace_fixture_program(mod / native, binary)
         fragment(rescue)
         assert not source.exists() and read(data / source.name) == {"app": "sample"}
         put(source, {"app": "other"})
@@ -883,6 +918,7 @@ def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
     start = time.monotonic()
     print("linux binary SHA256", hashlib.sha256(binary.read_bytes()).hexdigest())
+    fixture_program_scenario()
     for case in (
         "first-install", "busy-snapshot", "busy-json", "normal", "busy", "tampered",
         "fallback-httpd", "both-unavailable", "interrupted-swap", "interrupted-publish",
