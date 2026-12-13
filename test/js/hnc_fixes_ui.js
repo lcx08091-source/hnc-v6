@@ -71,6 +71,11 @@ function assert(cond, msg) { if (!cond) fail(msg); }
 const cases = {};
 
 cases['power-sample-validity'] = function () {
+  const sla=loadSafe(js('settings'),['slaCaptureRows'],{sItem:(_,t,h,v)=>t+' '+h+' '+v,val:String});
+  const unknown=sla.slaCaptureRows({dpid_restart_count:0,dpid_crash_recent:null,qos_fallback_active:null,uplink_unsupported:false});
+  assert(/0 \/ 未统计/.test(unknown) && /未知 \/ 无/.test(unknown),'无记录、记录为零和标记不可用必须区分');
+  const shown=sla.slaCaptureRows({dpid_restart_count:3,dpid_crash_recent:1,qos_fallback_active:false,uplink_unsupported:true});
+  assert(/含启动预记/.test(shown) && /3 \/ 1/.test(shown) && /无 \/ 有/.test(shown) && !/崩溃|重启/.test(shown),'保护记录并非崩溃次数');
   const el = {}, sm = {}, S = { power: null };
   const h = loadSafe(js('settings'), ['powerSchedule', 'powerSummary', 'paintPower'], {
     S, $: id => id === '#pwr-sum' ? sm : el, esc: String, val: String, ago: () => '刚刚'
