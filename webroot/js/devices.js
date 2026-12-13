@@ -908,9 +908,15 @@ function appLimNote(x) {
   if (!l) return '<div class="note warn appq-n">暂无可用于限速的候选地址' + (sk ? '（跳过 ' + sk + ' 个共享 CDN 地址）' : '') + '</div>';
   return '<div class="note appq-n">' + l + ' 个候选地址 · 下发结果待核验' + (sk ? ' · 跳过 ' + sk + ' 个共享 CDN 地址' : '') + (S.appLimitShared ? ' · 含共享地址' : '') + '</div>';
 }
+function offlineDeviceText(d) {
+  if (d.blocked) return '列入黑名单';
+  if (!d.lastSeen || d.lastSeen > Date.now() / 1000) return '上次在线时间未知';
+  return (d.lastSeenSource === 'rule' ? '规则记录 ' : '最后出现 ') + ago(d.lastSeen);
+}
 function devCard(d) {
   var r = bps(d.rx), t = bps(d.tx), open = !wide() && S.open[d.mac], closing = !open && !wide() && S.closingAt && Date.now() - (S.closingAt[d.mac] || 0) < 800;
-  var meta = d.online ? (d.ip || '—') : d.blocked ? '列入黑名单' : '最后出现 ' + ago(d.lastSeen);
+  var meta = d.online ? esc(d.idShort || d.vendor || '在线') :
+    (d.idShort ? esc(d.idShort) + ' · ' : '') + '<span data-offline-seen>' + esc(offlineDeviceText(d)) + '</span>';
   var tintState = d.blocked ? 'blocked' : d.online ? ((d.limitOn || d.hasDelay) ? 'shaped' : (num(d.rx) + num(d.tx) > 524288 ? 'active' : 'online')) : 'offline';
   var macEsc = esc(d.mac), macId = esc(String(d.mac || '').replace(/:/g, ''));
   return '<article class="glass dev' + (open ? ' open' : '') + (wide() && S.sel === d.mac ? ' sel' : '') + (S.picked[d.mac] ? ' picked' : '') + '" data-dev="' + macEsc + '" data-tint="' + tintState + '">' +
@@ -918,7 +924,7 @@ function devCard(d) {
       '<span class="av">' + d.icon + '<span class="dot ' + (d.blocked ? 'blocked' : d.online ? 'online' : 'offline') + '"></span></span>' +
       '<span class="dev-info"><span class="dev-name"><span class="nm">' + esc(d.name) + '</span>' + badges(d) + '</span>' +
         '<span class="dev-meta mono" style="display:block">' + esc(d.ip || '—') + ' · ' + macEsc + '</span>' +
-        '<span class="dev-meta" style="display:block">' + esc(d.online ? (d.idShort || d.vendor || '在线') : (d.idShort ? d.idShort + ' · ' : '') + meta) + '<span id="ct-' + macId + '">' + connCountText(d) + '</span><span id="oh-' + macId + '"></span><span id="mu-' + macId + '"></span></span>' +
+        '<span class="dev-meta" style="display:block">' + meta + '<span id="ct-' + macId + '">' + connCountText(d) + '</span><span id="oh-' + macId + '"></span><span id="mu-' + macId + '"></span></span>' +
         '<span class="dev-apps" data-apps' + (appsLine(d) ? '' : ' hidden') + '>' + appsLine(d) + '</span>' +
       '</span>' +
       (S.devicesStale || S.rulesStale ? '<span class="dev-rate"><span class="off">待刷新</span></span>' : d.online ? '<span class="dev-rate num"><span class="d">↓ <b data-rx>' + r.v + '</b> ' + r.u + '</span><span class="u">↑ <b data-tx>' + t.v + '</b> ' + t.u + '</span>' + ico(wide() ? 'right' : 'chev', 'chev') + '</span>'
@@ -1265,6 +1271,10 @@ function patchRates() {
   if (S.devicesStale || S.rulesStale) return;
   S.devices.forEach(function (d) {
     var c = document.querySelector('.dev[data-dev="' + cssEscMac(d.mac) + '"]'); if (!c) return;
+    if (!d.online) {
+      var seen = $('[data-offline-seen]', c), label = offlineDeviceText(d);
+      if (seen && seen.textContent !== label) seen.textContent = label;
+    }
     var rx = $('[data-rx]', c), tx = $('[data-tx]', c);
     if (rx) { var a = bps(d.rx), b = bps(d.tx); rollNum(rx, a.v, a.u); rollNum(tx, b.v, b.u); rx.parentNode.lastChild.textContent = ' ' + a.u; tx.parentNode.lastChild.textContent = ' ' + b.u; }
     var al = $('[data-apps]', c); if (al) { var h = appsLine(d); if (al._h !== h) { al._h = h; al.innerHTML = h; al.hidden = !h; } }

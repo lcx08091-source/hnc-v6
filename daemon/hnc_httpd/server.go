@@ -639,6 +639,28 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 	}
 	devicesMap = s.mergeReadonlyNeighFallback(devicesPath, devicesMap, nowUnix)
 
+	// 残留的离线行与补行共用一次读取。在线热路径不读派生表。
+	var observations map[string]int64
+	loadedObservations := false
+	setOfflineTime := func(mac string, row, rule map[string]any) {
+		last := displayedRuleTime(row["last_seen"], nowUnix)
+		if rule != nil {
+			if !loadedObservations {
+				loadedObservations = true
+				if sample, err := ruleseen.Load(filepath.Join(s.hncDir, "data")); err == nil && sample.Written <= nowUnix {
+					observations = sample.Last
+				}
+			}
+			last = max(last, observations[mac])
+		}
+		if last != 0 {
+			row["last_seen_source"] = "observed"
+		} else if last = displayedRuleTime(rule["last_seen_persist"], nowUnix); last != 0 {
+			row["last_seen_source"] = "rule"
+		}
+		row["last_seen"] = last
+	}
+
 	// 合并
 	out := make([]map[string]interface{}, 0, len(devicesMap))
 	seen := make(map[string]bool, len(devicesMap))
@@ -693,7 +715,12 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 		}
 		// online 判断(与 CoreHub /api/vector_sync 完全同源: isDeviceEntryOnline)
 		devIP := strings.TrimSpace(asString(merged["ip"]))
-		merged["online"] = !explicitInactive && isDeviceEntryOnline(merged, devIP, nowUnix, shmOnline[macKey])
+		online := !explicitInactive && isDeviceEntryOnline(merged, devIP, nowUnix, shmOnline[macKey])
+		merged["online"] = online
+		delete(merged, "last_seen_source")
+		if !online {
+			setOfflineTime(macKey, merged, rule)
+		}
 
 		// v5.7.0-rc5: attach per-device identified apps (by MAC) from dpid.
 		if apps := dpiApps[macKey]; len(apps) > 0 {
@@ -733,9 +760,6 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 	// disconnect, making the remote UI look out of sync with rules.json. Append
 	// rule-only / blacklist-only entries as offline rows so the UI still shows the
 	// configured state and can clear it.
-	// 只有确实要补离线行时才读一次。热路径不读表、不调用脚本。
-	var observations map[string]int64
-	loadedObservations := false
 	appendRuleOnly := func(mac string, rule map[string]interface{}) {
 		mac = strings.ToLower(strings.TrimSpace(mac))
 		if mac == "" || seen[mac] {
@@ -754,24 +778,8 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 				merged["ip"] = ip
 			}
 			mergeDeviceRule(s.hncDir, mac, merged, rule, explicitInactive)
-			// 旧配置时间只有兼容意义，不得把清理保护起点或节流余量当作真实观测。
-			if !loadedObservations {
-				loadedObservations = true
-				if sample, err := ruleseen.Load(filepath.Join(s.hncDir, "data")); err == nil && sample.Written <= now.Unix() {
-					observations = sample.Last
-				}
-			}
-			if last := observations[mac]; last != 0 {
-				merged["last_seen"] = last
-				merged["last_seen_source"] = "observed"
-			} else if v := displayedRuleTime(rule["last_seen_persist"], now.Unix()); v != 0 {
-				merged["last_seen"] = v
-				merged["last_seen_source"] = "rule"
-			}
 		}
-		if _, exists := merged["last_seen"]; !exists {
-			merged["last_seen"] = int64(0)
-		}
+		setOfflineTime(mac, merged, rule)
 		nmRaw, ok := namesMap[mac]
 		if !ok {
 			nmRaw = namesMap[strings.ToUpper(mac)]

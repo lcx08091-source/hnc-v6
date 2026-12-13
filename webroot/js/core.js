@@ -1272,7 +1272,10 @@ function mapDevice(d) {
   var limitEnabled = d.limit_enabled !== false && d.limit_enabled !== 'false';
   var delayEnabled = d.delay_enabled !== false && d.delay_enabled !== 'false';
   var o = {
-    mac: mac, ip: d.ip || '', name: name, manual: d.hostname_src === 'manual', vendor: d.vendor || '', lastSeen: num(d.last_seen),
+    mac: mac, ip: d.ip || '', name: name, manual: d.hostname_src === 'manual', vendor: d.vendor || '',
+    lastSeen: (typeof d.last_seen === 'number' || typeof d.last_seen === 'string') &&
+      /^[1-9]\d{9}$/.test(String(d.last_seen)) ? Number(d.last_seen) : 0,
+    lastSeenSource: d.last_seen_source === 'rule' ? 'rule' : 'observed',
     blocked: d.status === 'blocked', online: (active || d.sim === true) && d.online === true,
     down: limitEnabled ? num(d.down_mbps) : 0, up: limitEnabled ? num(d.up_mbps) : 0,
     targetUp: limitEnabled ? num(d.limit_target_up_mbps) : 0,
@@ -2002,4 +2005,3 @@ if (typeof window !== 'undefined' && typeof window.openV6Subtab !== 'function') 
     if (typeof go === 'function') go('vector');
   };
 }
-

@@ -427,6 +427,32 @@ cases['templates-and-addresses'] = function () {
   assert(!d.appLimNote({ down_mbps: 1, ips_total: 0 }).includes('自动生效'), '尚未识别服务器时不保证效果');
 };
 
+cases['offline-evidence'] = function () {
+  const S = { hotspot: { active: false }, appLimits: [] };
+  const h = load(js('core'), ['num', 'ago', 'trim0', 'mbpsToMBs', 'mapDevice'], {
+    S, devName: (d, m) => m, isMac: () => false, isRandomMac: () => false,
+    identText: () => '', devIcon: () => '', appQosOf: () => false
+  });
+  const tag = { textContent: '' };
+  const view = loadSafe(js('devices'), ['offlineDeviceText', 'patchRates'], {
+    ...h, S, cssEscMac: String, document: {querySelector: () => ({})}, $: name => name === '[data-offline-seen]' ? tag : null
+  });
+  const ts = Math.floor(Date.now() / 1000);
+  function render(last, source, status) {
+    const d = h.mapDevice({mac:'a', last_seen:last, last_seen_source:source, status:status, online:false});
+    S.devices = [d];
+    view.patchRates();
+    assert(tag.textContent === view.offlineDeviceText(d), '局部刷新也必须更新先前显示的时间');
+    return tag.textContent;
+  }
+  assert(/最后出现 .*秒前/.test(render(ts-20, 'observed')), '应显示真实在线观测');
+  assert(/规则记录 .*分钟前/.test(render(ts-120, 'rule')), '旧规则时间不能声称是在线时间');
+  for (const t of [0, -1, true, ts + 10000, ts + 'x', ts - 0.25, [ts - 20], {ts}]) {
+    assert(render(t, 'observed') === '上次在线时间未知', '无效时间不能显示刚刚在线 ' + t);
+  }
+  assert(render(ts-20, 'observed', 'blocked') === '列入黑名单', '保留黑名单提示');
+};
+
 cases['policy-observation'] = function () {
   const S = { hotspot: { active: true }, appLimits: [] };
   const h = load(js('core'), ['num', 'trim0', 'mbpsToMBs', 'mapDevice'], {

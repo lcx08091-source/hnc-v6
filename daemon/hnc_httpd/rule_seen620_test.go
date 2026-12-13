@@ -78,3 +78,39 @@ func TestRuleSeen620RejectInvalidRuleTimes(t *testing.T) {
 		})
 	}
 }
+
+// 关热点与清空设备表可能不在同一秒完成。残留行和规则补行共用同一份已核实观测。
+func TestRuleSeen620ResidualRow(t *testing.T) {
+	const mac = "02:5a:00:00:00:01"
+	now := time.Now().Unix()
+	for _, tc := range []struct {
+		label, stamp string
+		want         int64
+	}{
+		{"真实时间更新", fmt.Sprint(now - 17), now - 17},
+		{"残留行更早", fmt.Sprint(now - 25), now - 23},
+		{"错误后缀", `"1799999999x"`, now - 23},
+		{"错误类型", "true", now - 23},
+		{"未来时间", fmt.Sprint(now + 86400), now - 23},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileT(t, filepath.Join(dir, "run", "hnc_state"), "OFF\n")
+			writeFileT(t, filepath.Join(dir, "data", "devices.json"), fmt.Sprintf(`{"%s":{"mac":"%s","ip":"192.168.43.101","last_seen":%s,"last_seen_source":"rule"}}`, mac, mac, tc.stamp))
+			writeFileT(t, filepath.Join(dir, "data", "rules.json"), fmt.Sprintf(`{"devices":{"%s":{"mark_id":1,"last_seen_persist":%d}}}`, mac, now-10))
+			writeFileT(t, filepath.Join(dir, "data", "rule_seen.v1"), fmt.Sprintf("v1\t%d\t%d\t1\n%s\t%d\n", now-60, now-20, mac, now-23))
+			rec := httptest.NewRecorder()
+			newServer(dir).apiDevices(rec, httptest.NewRequest(http.MethodGet, "/api/devices", nil))
+			var result struct {
+				Devices []struct {
+					Last   int64  `json:"last_seen"`
+					Source string `json:"last_seen_source"`
+					Online bool   `json:"online"`
+				} `json:"devices"`
+			}
+			if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &result) != nil || len(result.Devices) != 1 || result.Devices[0].Last != tc.want || result.Devices[0].Source != "observed" || result.Devices[0].Online {
+				t.Errorf("残留行应离线且最近观测为 %d，实际 %+v", tc.want, result)
+			}
+		})
+	}
+}
