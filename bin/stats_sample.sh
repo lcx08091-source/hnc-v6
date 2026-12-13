@@ -176,7 +176,7 @@ fi
 
 # 3. 按 MAC 聚合(同一 MAC 多个 IP 的字节相加)。任一行残缺时拒绝整批，
 #    真实的 0 计数仍按原格式记录。
-aggregated=$(printf '%s\n' "$stats_out" | awk -v mapfile="$MAP_TMP" -v ts="$ts" -v has_json="$has_json" '
+aggregated=$(printf '%s\n' "$stats_out" | awk -v mapfile="$MAP_TMP" -v ts="$ts" -v has_json="$has_json" "$_stats_counts"'
 BEGIN {
     while ((r = getline line < mapfile) > 0) {
         if (split(line, a, " ") != 4) exit 1
@@ -196,14 +196,16 @@ BEGIN {
 {
     if (NF != 3 || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || split($1, part, /[.]/)!=4) exit 1
     for (j=1;j<=4;j++) if (part[j] !~ /^[0-9]+$/ || part[j]+0>255) exit 1
+    a_rx = count_text($2)
+    a_tx = count_text($3)
     mac = ip2mac[$1]
     if (mac == "") next
-    rx[mac] += ($2 + 0)
-    tx[mac] += ($3 + 0)
+    rx[mac] = count_calc(rx[mac], a_rx, 1)
+    tx[mac] = count_calc(tx[mac], a_tx, 1)
 }
 END {
     for (mac in rx) {
-        printf "{\"ts\":%.0f,\"mac\":\"%s\",\"rx\":%.0f,\"tx\":%.0f}\n", ts + 0, mac, rx[mac], tx[mac]
+        printf "{\"ts\":%.0f,\"mac\":\"%s\",\"rx\":%s,\"tx\":%s}\n", ts + 0, mac, rx[mac], tx[mac]
     }
 }
 ') || { log "ERROR: incomplete counters or ambiguous client mapping"; exit 1; }
@@ -217,8 +219,18 @@ if [ -z "$aggregated" ]; then
     exit 0
 fi
 
-# 4. 不接受路径被替换或写入错误；失败时保留旧日期，不能误报已采样。
-if ! _stats_owned || ! _stats_file "$RAW_FILE" || ! printf '%s\n' "$aggregated" >> "$RAW_FILE"; then
+# 4. 之前写入可能中断。保留最后一行原文，并让下一条记录从独立行开始。
+# 复用私有映射暂存文件，只取一个字节；read 的退出码可区分换行和 EOF。
+_stats_owned && _stats_file "$RAW_FILE" || exit 1
+separator=
+if [ -s "$RAW_FILE" ]; then
+    tail -c 1 "$RAW_FILE" > "$MAP_TMP" && [ -s "$MAP_TMP" ] || exit 1
+    if ! IFS= read -r _last < "$MAP_TMP"; then
+        separator='
+'
+    fi
+fi
+if ! _stats_owned || ! _stats_file "$RAW_FILE" || ! printf '%s%s\n' "$separator" "$aggregated" >> "$RAW_FILE"; then
     log "ERROR: cannot append stats_raw.jsonl"
     exit 1
 fi

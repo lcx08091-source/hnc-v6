@@ -16,6 +16,7 @@
 #      - 之后的采样点: prev = 上一条的 cur
 #      - 跳变(cur < prev): delta = 0,prev 更新为 cur(从新累计起点继续)
 # 3. 每 MAC 输出一行 {"date":"YYYY-MM-DD","mac":"..","rx":N,"tx":N,"name":".."} 到 daily
+#    缺少可用差分时另标 sampled:false，回卷或日累计达到饱和时标 partial:true。
 # 4. 清理 raw: 保留 < 48 小时内的采样点,删掉更早的(给下次 rollup 留安全边界)
 # 5. 清理 daily: 保留最近 90 天
 
@@ -32,6 +33,37 @@ _stats_file() {
 
 _stats_prepare() {
     local path
+    # 与 stats_all 一致，最多接收 20 位十进制字节数并按 int64 饱和。
+    # 两数各不超过 15 位时加减仍可用 double 精确表示。减法回卷返回 -1。
+    _stats_counts='
+    function count_text(s) {
+        if (length(s)>20 || s!~/^[0-9]+$/) exit 1
+        sub(/^0+/, "", s)
+        if (length(s)>19 || (length(s)==19 && ("x" s)>"x9223372036854775807")) {
+            clipped=1
+            return "9223372036854775807"
+        }
+        return s=="" ? "0" : s
+    }
+    function count_calc(a,b,sign,    i,j,n,q,k) {
+        i=length(a); j=length(b)
+        if (i<16 && j<16) {
+            n=(a+0)+sign*(b+0)
+            return n<0 ? "-1" : sprintf("%.0f", n)
+        }
+        q=0; k=""
+        while (i || j) {
+            n=q
+            if (i) n+=substr(a,i--,1)+0
+            if (j) n+=sign*(substr(b,j--,1)+0)
+            q=n<0 ? -1 : int(n/10)
+            k=(n-10*q) k
+        }
+        if (q<0) return "-1"
+        if (q>0) k=q k
+        return count_text(k)
+    }
+    '
     umask 077
     for path in "$HNC_DIR" "$HNC_DIR/data" "$HNC_DIR/run" "$HNC_DIR/logs"; do
         [ ! -L "$path" ] && { [ -d "$path" ] || mkdir -p "$path"; } || return 1
@@ -370,7 +402,7 @@ fi
 
 AGG_TMP="$WORK/agg"
 awk -v ds="$DATE_START" -v de="$DATE_END" -v target="$TARGET_DATE" \
-    -v namesfile="$MAC_NAMES_TMP" '
+    -v namesfile="$MAC_NAMES_TMP" "$_stats_counts"'
 BEGIN {
     ds = ds + 0
     de = de + 0
@@ -392,6 +424,7 @@ function json_name(value,    i,c,out) {
     return out
 }
 {
+    if ($0 !~ /^[[:space:]]*[{].*[}][[:space:]]*$/) next
     if (!match($0, /"ts"[[:space:]]*:[[:space:]]*[0-9]+/)) next
     s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", s)
     ts = s + 0
@@ -400,20 +433,24 @@ function json_name(value,    i,c,out) {
     if (!match($0, /"mac"[[:space:]]*:[[:space:]]*"[^"]*"/)) next
     s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*"/, "", s); sub(/"$/, "", s)
     mac = s
+    clipped = 0
 
-    if (!match($0, /"rx"[[:space:]]*:[[:space:]]*[0-9]+/)) next
+    if (!match($0, /"rx"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*[,}]/)) next
     s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", s)
-    rx_cur = s + 0
+    sub(/[[:space:]]*[,}]$/, "", s)
+    rx_cur = count_text(s)
 
-    if (!match($0, /"tx"[[:space:]]*:[[:space:]]*[0-9]+/)) next
+    if (!match($0, /"tx"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*[,}]/)) next
     s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", s)
-    tx_cur = s + 0
+    sub(/[[:space:]]*[,}]$/, "", s)
+    tx_cur = count_text(s)
 
     if (ts < ds) {
         if (!(mac in pre_ts) || ts >= pre_ts[mac]) {
             pre_ts[mac] = ts
             pre_rx[mac] = rx_cur
             pre_tx[mac] = tx_cur
+            pre_clipped[mac] = clipped
         }
         next
     }
@@ -421,27 +458,33 @@ function json_name(value,    i,c,out) {
     if (!(mac in last_rx) && (mac in pre_rx)) {
         last_rx[mac] = pre_rx[mac]
         last_tx[mac] = pre_tx[mac]
+        if (pre_clipped[mac]) partial[mac] = 1
     }
 
     if (mac in last_rx) {
-        d_rx = rx_cur - last_rx[mac]
-        d_tx = tx_cur - last_tx[mac]
-        if (d_rx < 0) d_rx = 0
-        if (d_tx < 0) d_tx = 0
-        sum_rx[mac] += d_rx
-        sum_tx[mac] += d_tx
+        d_rx = count_calc(rx_cur, last_rx[mac], -1)
+        d_tx = count_calc(tx_cur, last_tx[mac], -1)
+        if (d_rx=="-1" || d_tx=="-1") {
+            partial[mac] = 1
+            if (d_rx=="-1") d_rx="0"
+            if (d_tx=="-1") d_tx="0"
+        } else sampled[mac]=1
+        if (d_rx!="0" || d_tx!="0") sampled[mac]=1
+        sum_rx[mac] = count_calc(sum_rx[mac], d_rx, 1)
+        sum_tx[mac] = count_calc(sum_tx[mac], d_tx, 1)
     }
+    if (clipped) partial[mac]=1
     last_rx[mac] = rx_cur
     last_tx[mac] = tx_cur
     seen[mac] = 1
 }
 END {
     for (mac in seen) {
-        rx = sum_rx[mac] + 0
-        tx = sum_tx[mac] + 0
         name = (mac in names) ? json_name(names[mac]) : ""
-        printf "{\"date\":\"%s\",\"mac\":\"%s\",\"rx\":%.0f,\"tx\":%.0f,\"name\":\"%s\"}\n", \
-            target, mac, rx, tx, name
+        flags = sampled[mac] ? "" : ",\"sampled\":false"
+        if (partial[mac]) flags = flags ",\"partial\":true"
+        printf "{\"date\":\"%s\",\"mac\":\"%s\",\"rx\":%s,\"tx\":%s,\"name\":\"%s\"%s}\n", \
+            target, mac, (mac in sum_rx ? sum_rx[mac] : "0"), (mac in sum_tx ? sum_tx[mac] : "0"), name, flags
     }
 }' "$RAW_FILE" > "$AGG_TMP" || { log "ERROR: rollup read or aggregation failed"; exit 1; }
 
