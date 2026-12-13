@@ -72,3 +72,42 @@ func TestQUICRequiresForwardAndScopedRule(t *testing.T) {
 		}
 	}
 }
+
+func TestGuardWindowSameNameRestart(t *testing.T) {
+	now := time.Now()
+	dir := t.TempDir()
+	testGuardSnapshot(t, dir, now)
+	env := realDPVerifyEnv(&server{hncDir: dir})
+	if g, state := dpGuardForWindow(env, "lo", true); g.Stale || !g.SlowpathActive || g.TetherOffloadDisabled || state != "ACTIVE" {
+		t.Fatalf("unexpected live window %s %+v", state, g)
+	}
+	// The interface can retain its ifindex across a stop/start event.
+	path := offloadGuardPath(dir)
+	if err := os.Chtimes(path, now.Add(-time.Second), now.Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if g, state := dpGuardForWindow(env, "lo", true); !g.Stale || g.SlowpathActive || g.TetherOffloadDisabled || state != "UNKNOWN" {
+		t.Errorf("earlier generation accepted %s %+v", state, g)
+	}
+	testGuardSnapshot(t, dir, time.Now())
+	writeFileT(t, filepath.Join(dir, "data", "hnc.paused"), "1")
+	if g, _ := dpGuardForWindow(env, "lo", true); !g.Stale || g.SlowpathActive {
+		t.Errorf("paused guard accepted %+v", g)
+	}
+}
+
+func TestTetherQuotaDumpParse(t *testing.T) {
+	for _, v := range []string{"20: {0}\n21: 0", "[{\"key\":1,\"value\":0}]", "[{\"key\":[1,0,0,0],\"value\":[0,0,0,0,0,0,0,0]}]"} {
+		if n, zero, ok := parseTetherLimitMapZeroed(v); !ok || !zero || n == 0 {
+			t.Errorf("rejected valid zero map %s", v)
+		}
+	}
+	for _, v := range []string{"20: 0\n20: 0", "[{\"value\":0}]", "[{\"key\":1,\"value\":[0]}]", "[{\"key\":1,\"value\":false}]", "[{\"key\":1,\"value\":-1}]"} {
+		if _, zero, ok := parseTetherLimitMapZeroed(v); ok || zero {
+			t.Errorf("accepted invalid map %s", v)
+		}
+	}
+	if n, zero, ok := parseTetherLimitMapZeroed("[{\"key\":1,\"value\":18446744073709551615}]"); !ok || zero || n != 1 {
+		t.Error("lost U64_MAX")
+	}
+}

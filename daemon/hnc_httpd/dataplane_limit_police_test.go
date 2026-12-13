@@ -221,6 +221,14 @@ func TestLimitPoliceDualStackInterrupted(t *testing.T) {
 		t.Fatalf("expected safe fallback, err=%v calls=%v", err, k.calls)
 	}
 	k.filters = []tcIngressFilter{{priority: 1, protocol: rtnlEthPAll, kind: "bpf", hncBPF: true}}
+	// Ingress alone does not validate the egress program, pins or generation.
+	for _, id := range []int{0, 100} {
+		writeProbeController(t, dir, "wlan2", id)
+		if err := k.apply(dir); !errors.Is(err, errLimitPolicePreflight) || len(k.calls) != 0 {
+			t.Fatalf("accepted unverified clsact generation %d: %v calls=%v", id, err, k.calls)
+		}
+	}
+	writeProbeController(t, dir, "wlan2", 99)
 	k.result = func(cmd string) (bool, error) {
 		if strings.Contains(cmd, "2001:db8::2/128") {
 			return true, errors.New("permission denied")

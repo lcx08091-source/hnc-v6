@@ -1391,7 +1391,7 @@ func clsactReadback(hncDir, iface string) (clsactCheckResult, error) {
 	if hncDir == "" {
 		return clsactCheckResult{}, fmt.Errorf("clsact check unavailable")
 	}
-	env := realDPVerifyEnv(&server{hncDir: hncDir})
+	env := controllerProbeEnv(hncDir)
 	result, _ := clsactProbe(env, iface, true)
 	if !result.Available {
 		return result, fmt.Errorf("clsact check unavailable (%s)", result.Reason)

@@ -973,6 +973,9 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 	markLayout, low16Protected := checkNetdLow16Protection(iptMangleV4, iptMangleV6, tcEgressFilters)
 	offGuard, offloadRawState := dpGuardForWindow(env, iface, hotspotActive)
 	bpfMaps := dpInspectBPFMaps(env, iface, hotspotActive, tcIngressFilters, offGuard)
+	// Do not run the controller twice. Use this window’s quota readback to
+	// invalidate an old IPC success when the system has restored its limit.
+	offGuard.SlowpathActive = offGuard.SlowpathActive && bpfMaps.TetherLimitReadable && bpfMaps.TetherLimitZeroed
 	ipv6QUICControlled := hotspotActive && readHealth.downIndex > 0 && env.Ifindex != nil &&
 		env.Ifindex(iface) == readHealth.downIndex && dpCheckIPv6QUICControlled(readHealth.iptFilterV6OK, iptFilterV6, iface)
 
@@ -2098,63 +2101,73 @@ func parseTetherLimitMapZeroed(raw string) (entries int, allZero, parsed bool) {
 	if text == "" {
 		return 0, false, false
 	}
+	seen := make(map[uint64]bool)
+	allZero = true
 	if strings.HasPrefix(text, "[") {
 		var arr []map[string]any
-		if json.Unmarshal([]byte(text), &arr) != nil {
+		dec := json.NewDecoder(strings.NewReader(text))
+		dec.UseNumber()
+		if dec.Decode(&arr) != nil || len(arr) > 256 || strings.TrimSpace(text[dec.InputOffset():]) != "" {
 			return 0, false, false
 		}
-		zero := true
 		for _, elem := range arr {
-			if elem["value"] == nil {
+			key, ok := dpUnsignedMapValue(elem["key"], 32)
+			value, vok := dpUnsignedMapValue(elem["value"], 64)
+			if !ok || !vok || seen[key] {
 				return 0, false, false
 			}
-			if !dpLimitValueIsZero(elem["value"]) {
-				zero = false
-			}
+			seen[key] = true
+			allZero = allZero && value == 0
 		}
-		return len(arr), len(arr) > 0 && zero, true
+		return len(arr), len(arr) > 0 && allZero, true
 	}
-	allZero = true
 	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		key, value, ok := strings.Cut(line, ":")
-		if _, e := strconv.ParseUint(strings.TrimSpace(key), 10, 32); !ok || e != nil {
+		k, v, found := strings.Cut(line, ":")
+		key, err := strconv.ParseUint(strings.TrimSpace(k), 10, 32)
+		v = strings.TrimSpace(v)
+		if strings.HasPrefix(v, "{") && strings.HasSuffix(v, "}") {
+			v = strings.TrimSpace(v[1 : len(v)-1])
+		}
+		val, verr := strconv.ParseUint(v, 0, 64)
+		if !found || err != nil || verr != nil || seen[key] || entries >= 256 {
 			return 0, false, false
 		}
-		v, e := strconv.ParseUint(strings.TrimSpace(value), 0, 64)
-		if e != nil {
-			return 0, false, false
-		}
+		seen[key] = true
 		entries++
-		if v != 0 {
-			allZero = false
-		}
+		allZero = allZero && val == 0
 	}
 	return entries, entries > 0 && allZero, entries > 0
 }
 
-func dpLimitValueIsZero(v interface{}) bool {
-	switch tv := v.(type) {
-	case float64:
-		return tv == 0
+// bpftool can print scalars or byte arrays. Both Android ABIs supported
+// by this module use little-endian words, including 64-bit tether quotas.
+func dpUnsignedMapValue(v any, bits int) (uint64, bool) {
+	switch x := v.(type) {
+	case json.Number:
+		n, err := strconv.ParseUint(x.String(), 10, bits)
+		return n, err == nil
 	case string:
-		u, err := strconv.ParseUint(strings.TrimSpace(tv), 0, 64)
-		return err == nil && u == 0
-	case []interface{}:
-		if len(tv) == 0 {
-			return false
+		n, err := strconv.ParseUint(strings.TrimSpace(x), 0, bits)
+		return n, err == nil
+	case []any:
+		if bits == 8 || len(x) != bits/8 {
+			return 0, false
 		}
-		for _, b := range tv {
-			if !dpLimitValueIsZero(b) {
-				return false
+		var word uint64
+		for i, b := range x {
+			n, ok := dpUnsignedMapValue(b, 8)
+			if !ok {
+				return 0, false
 			}
+			word |= n << (8 * i)
 		}
-		return true
+		return word, true
 	}
-	return false
+	return 0, false
 }
 
 // parseIngressPrioLayout 解析 `tc filter show dev <iface> ingress`, 验证:
@@ -2328,11 +2341,19 @@ func dpInspectOffloadGuard(env *dpVerifyEnv) (DataplaneOffloadGuard, string) {
 	return dpParseOffloadGuard(env, dpReadJSONMap(env, filepath.Join(env.HNCDir, "run", "offload_guard.json")))
 }
 func dpGuardForWindow(env *dpVerifyEnv, iface string, active bool) (DataplaneOffloadGuard, string) {
-	m := dpReadJSONMap(env, filepath.Join(env.HNCDir, "run", "offload_guard.json"))
+	m := readOffloadGuard(env.HNCDir)
 	og, state := dpParseOffloadGuard(env, m)
-	if !active || !offloadFreshAt(m, iface, !active, offloadSampleTTL, env.Now()) {
+	if !active || m["generation_current"] != true || !offloadFreshAt(m, iface, !active, offloadSampleTTL, env.Now()) {
 		return DataplaneOffloadGuard{Mode: og.Mode, HWNAT: "unknown", Stale: true}, "UNKNOWN"
 	}
+	if state == "ACTIVE" && m["sample_available"] != true {
+		state = "UNKNOWN"
+	}
+	if m["hwnat"] == nil {
+		og.HWNAT = "unknown"
+	}
+	og.SlowpathActive = offloadIntervening(m) && m["slowpath"] == "ok"
+	og.TetherOffloadDisabled = og.TetherOffloadDisabled && m["tether_setting_known"] == true
 	return og, state
 }
 func dpParseOffloadGuard(env *dpVerifyEnv, m map[string]any) (DataplaneOffloadGuard, string) {

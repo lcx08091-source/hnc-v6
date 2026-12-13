@@ -20,28 +20,12 @@ func TestOffloadControlRequiresCurrentQuota(t *testing.T) {
 	state := filepath.Join(run, "hnc_state")
 	path := offloadGuardPath(dir)
 	now := time.Now()
-	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
-	if err != nil {
-		t.Fatal(err)
-	}
 	idx := sysIfindex("lo")
 	if idx < 1 {
 		t.Fatal("loopback index unavailable")
 	}
-	guard := func() map[string]any {
-		return map[string]any{
-			"mode": "auto", "iface": "lo", "ifindex": idx, "boot_id": strings.TrimSpace(string(boot)),
-			"offload_state": "CAPABLE", "fallback_active": true, "last_check": now.Unix(),
-			"sample_available": true, "sample_reason": "ok", "reason_code": "ok", "slowpath": "ok", "hwnat": "skipped_not_mtk",
-			"tether_setting_known": true, "tether_offload_disabled": true,
-		}
-	}
-	quota := func() map[string]any {
-		return map[string]any{
-			"iface": "lo", "ifindex": idx, "probe": "tether_quota", "check_available": true,
-			"tether_limit_zeroed": true, "tether_limit_entries": 1, "tether_limit_nonzero": 0,
-		}
-	}
+	guard := func() map[string]any { return verifiedGuardFixture(t, "lo", idx, now) }
+	quota := func() map[string]any { return verifiedQuotaFixture("lo", idx) }
 	stub := func(m map[string]any, rc int, extra string) {
 		writeStub(t, dir, "hnc_clsact_ctl", fmt.Sprintf("#!/bin/sh\n[ \"$*\" = 'check lo --quota' ] || exit 3\n%s\necho '%s'\nexit %d\n", extra, clsactReportText(m), rc))
 	}
@@ -127,4 +111,29 @@ func TestOffloadControlRequiresCurrentQuota(t *testing.T) {
 	if active() {
 		t.Error("symlink accepted as current guard")
 	}
+}
+
+func verifiedGuardFixture(t *testing.T, iface string, idx int, now time.Time) map[string]any {
+	t.Helper()
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[string]any{
+		"mode": "auto", "iface": iface, "ifindex": idx, "boot_id": strings.TrimSpace(string(boot)),
+		"offload_state": "CAPABLE", "fallback_active": true, "last_check": now.Unix(),
+		"sample_available": true, "sample_reason": "ok", "reason_code": "ok", "slowpath": "ok",
+		"hwnat": "skipped_not_mtk", "tether_setting_known": true, "tether_offload_disabled": true,
+	}
+}
+func verifiedQuotaFixture(iface string, idx int) map[string]any {
+	return map[string]any{
+		"iface": iface, "ifindex": idx, "probe": "tether_quota", "check_available": true,
+		"tether_limit_zeroed": true, "tether_limit_entries": 1, "tether_limit_nonzero": 0,
+	}
+}
+func writeProbeController(t *testing.T, dir, iface string, idx int) {
+	t.Helper()
+	writeStub(t, dir, "hnc_clsact_ctl", fmt.Sprintf("#!/bin/sh\ncase \"$*\" in\n'check %s --hooks') echo '%s';;\n'check %s --quota') echo '%s';;\n*) exit 4;;\nesac\n",
+		iface, clsactReportText(clsactTestReport(iface, idx)), iface, clsactReportText(verifiedQuotaFixture(iface, idx))))
 }

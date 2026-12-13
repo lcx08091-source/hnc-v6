@@ -644,6 +644,10 @@ func TestIngressPolicePrioUnificationIPv6FallbackAndStatsPos3(t *testing.T) {
 	nativeTCQdiscShowFn = func(_, _ string) string { return "qdisc clsact ffff: parent ffff:fff1" }
 	nativeCollectDevIPv6Fn = func(_, _, _ string) []string { return []string{"2409:8a00:1234::88"} }
 	tcCmds = nil
+	if err := applyNativeIngressPolice(dir, "wlan2", 2, "aa:bb:cc:dd:ee:02", "192.168.43.20", 1_250_000, 0x00820000, 0x00ff0000); err == nil || len(tcCmds) != 0 {
+		t.Fatalf("stale clsact marker authorized IPv6 police: err=%v writes=%v", err, tcCmds)
+	}
+	writeProbeController(t, dir, "wlan2", 99)
 	if err := applyNativeIngressPolice(dir, "wlan2", 2, "aa:bb:cc:dd:ee:02", "192.168.43.20", 1_250_000, 0x00820000, 0x00ff0000); err != nil {
 		t.Fatalf("applyNativeIngressPolice clsact+IPv6 failed: %v", err)
 	}
