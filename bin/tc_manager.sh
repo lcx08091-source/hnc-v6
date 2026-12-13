@@ -2782,7 +2782,7 @@ delay_runtime_state() {
 # 同一个 tc_action.lock 内先保存两侧，后写入并核验。只有确认旧上行
 # 不再产生弱网效果时才允许把全部 RTT 放在下行。
 delay_apply_leaves() {
-    local iface=$1 cid=$2 delay=$3 jitter=$4 loss=$5 ip=$6 down_before=$7 up_before=$8
+    local iface=$1 cid=$2 delay=$3 jitter=$4 loss=$5 ip=$6 down_before=$7 up_before=$8 policy=$9
     local half eg ig ifb_ok=0
     if ! gt0 "$delay" && ! gt0 "$jitter" && ! gt0 "$loss"; then
         if netem_active "$down_before"; then
@@ -2802,7 +2802,7 @@ delay_apply_leaves() {
     half=$(awk -v d="$delay" 'BEGIN{print int((d+1)/2),int(d/2)}')
     eg=${half% *}
     ig=${half#* }
-    if uplink_supported_runtime && tc_ifb_path_ready "$iface" &&
+    if [ "$policy" != strict_egress ] && uplink_supported_runtime && tc_ifb_path_ready "$iface" &&
         ensure_device_class "$IFB_IFACE" "$cid" "$ip" keep_rate &&
         set_netem_only "$IFB_IFACE" "$cid" "$ig" "$jitter" "$loss"; then
         ifb_ok=1
@@ -2852,7 +2852,7 @@ set_delay() {
     up_before=$(netem_snapshot "$IFB_IFACE" "$cid") || return 14
     DELAY_MODE=""
     DELAY_VERIFY=verified
-    if delay_apply_leaves "$iface" "$cid" "$delay_ms" "$jitter_ms" "$loss" "$ip" "$down_before" "$up_before" &&
+    if delay_apply_leaves "$iface" "$cid" "$delay_ms" "$jitter_ms" "$loss" "$ip" "$down_before" "$up_before" "$7" &&
         delay_runtime_state "$iface" "$mark_id" "$delay_ms" "$jitter_ms" "$loss" "$DELAY_MODE"; then
         echo "DELAY_APPLY_MODE=$DELAY_MODE"
         echo "DELAY_VERIFY=$DELAY_VERIFY"
