@@ -18,10 +18,10 @@ import (
 // work and wait for the original children to be reaped. Explicitly managed
 // teardown commands (e.g. DNS removal) have their own context and deadline.
 type commandSet struct {
+	running sync.WaitGroup // ARM32: keep the atomic state first, including in old toolchains.
 	mu      sync.Mutex
 	ctx     context.Context
 	cancel  context.CancelFunc
-	running sync.WaitGroup
 }
 
 func newCommandSet() *commandSet {
