@@ -155,26 +155,67 @@ _hi_log() {
     echo "[$(date '+%H:%M:%S' 2>/dev/null)] [IFACE] $*" >> "$_HI_LOG" 2>/dev/null || true
 }
 
-# 带超时执行(兼容现代 timeout SECS CMD 与老 BusyBox timeout -t SECS CMD)
+# 某些 Toybox 的空命令会偶发返回 127，不能因此失去超时保护。
+# 只探测一次命令行格式。对只支持旧语法且未提供帮助的版本才尝试 -t。
 _HI_TIMEOUT_MODE=""
+_hi_timeout_init() {
+    local help
+    [ -z "$_HI_TIMEOUT_MODE" ] || return 0
+    if ! command -v timeout >/dev/null 2>&1; then
+        _HI_TIMEOUT_MODE=dumpsys
+        return 0
+    fi
+    help=$(LC_ALL=C timeout --help 2>&1) || :
+    case "$help" in
+        *"[-t "*|*" -t "*) _HI_TIMEOUT_MODE=dash_t ;;
+        *Toybox*--foreground*) _HI_TIMEOUT_MODE=toy ;;
+        *DURATION*|*"SECS "*|*"SECONDS "*) _HI_TIMEOUT_MODE=pos ;;
+        *) if timeout -t 1 true >/dev/null 2>&1; then
+               _HI_TIMEOUT_MODE=dash_t
+           else
+               _HI_TIMEOUT_MODE=pos
+           fi ;;
+    esac
+}
 _hi_to() {
     local t="$1"; shift
-    if [ -z "$_HI_TIMEOUT_MODE" ]; then
-        if ! command -v timeout >/dev/null 2>&1; then
-            _HI_TIMEOUT_MODE="none"
-        elif timeout 1 true >/dev/null 2>&1; then
-            _HI_TIMEOUT_MODE="pos"
-        elif timeout -t 1 true >/dev/null 2>&1; then
-            _HI_TIMEOUT_MODE="dash_t"
-        else
-            _HI_TIMEOUT_MODE="none"
-        fi
-    fi
+    _hi_timeout_init
     case "$_HI_TIMEOUT_MODE" in
-        pos)    timeout "$t" "$@" ;;
-        dash_t) timeout -t "$t" "$@" ;;
-        *)      "$@" ;;
+        pos)    timeout "$t" dumpsys "$@" ;;
+        dash_t) timeout -t "$t" dumpsys "$@" ;;
+        toy)    timeout --foreground "$t" dumpsys "$@" ;;
+        *)      dumpsys -t "$t" "$@" ;;
     esac
+}
+
+# Wi-Fi 服务输出可能很长。只缓存有用行，管道最后一行带本次命令的
+# 退出状态。超时前即使已经打印接口名，也不能用半份输出确认热点。
+_hi_dump() {
+    local kind="$1"; shift
+    {
+        if _hi_to "$@" 2>/dev/null; then
+            printf '\nHNC_DUMP_OK\n'
+        else
+            printf '\nHNC_DUMP_FAIL\n'
+        fi
+    } | LC_ALL=C awk -v kind="$kind" '
+        { last=$0 }
+        kind=="wifi" {
+            if (!ap && /mApInterfaceName[:=]/) {
+                v=$0; sub(/.*mApInterfaceName[:=][[:space:]]*/, "", v); sub(/[[:space:],].*/, "", v)
+                if (v!="" && v!="null" && length(v)<=32) ap=v
+            }
+            next
+        }
+        /Tether state|State - lastError|Current upstream interface|^[[:space:]]*[A-Za-z0-9_.:@-]+ - [A-Za-z]+State/ {
+            size+=length($0)+1
+            if (size<=65536) lines[++n]=$0
+        }
+        END {
+            if (last!="HNC_DUMP_OK" || size>65536) exit 1
+            if (kind=="wifi") { if (ap!="") print ap; exit }
+            for(i=1;i<=n;i++) print lines[i]
+        }'
 }
 
 # 私网/热点地址段判定: RFC 1918 + RFC 6598 CGNAT 100.64.0.0/10(Android 14+ 随机热点子网常用)
@@ -264,10 +305,10 @@ _hi_candidates() {
 # `ip route get` 的本机出口(开 VPN 时就是 tun0)。
 _hi_tether_raw() {
     local out
-    out=$(_hi_to 5 dumpsys tethering 2>/dev/null)
+    out=$(_hi_dump tether 5 tethering) || out=""
     case "$out" in
         *"State - lastError"*|*"Tether state"*) ;;
-        *) out=$(_hi_to 5 dumpsys connectivity tethering 2>/dev/null) ;;
+        *) out=$(_hi_dump tether 5 connectivity tethering) || out="" ;;
     esac
     printf '%s\n' "$out"
 }
@@ -309,9 +350,7 @@ _hi_tetherctrl_ifaces() {
 }
 
 _hi_softap_iface() {
-    _hi_to 8 dumpsys wifi 2>/dev/null | awk '
-        /mApInterfaceName[:=]/ { v = $0; sub(/.*mApInterfaceName[:=][[:space:]]*/, "", v); sub(/[[:space:],].*/, "", v)
-            if (v != "" && v != "null") { print v; exit } }'
+    _hi_dump wifi 8 wifi || :
 }
 
 _hi_read_override() {
@@ -383,6 +422,7 @@ hnc_iface_detect() {
 
     # 1. Tethering 服务(有候选才跑 dumpsys; 顺便收集 USB/BT/以太共享)
     if [ -n "$cands" ]; then
+        _hi_timeout_init
         _HI_TETHER_RAW=$(_hi_tether_raw)
         states=$(_hi_tether_states)
         while read -r n st; do

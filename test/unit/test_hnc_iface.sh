@@ -61,6 +61,16 @@ M
     } > "$FX/mock/iptables"
     chmod +x "$FX/mock/"*
     export FX
+    # standalone 模式的 BusyBox ash 会优先内建 ip 和 timeout。仅在测试副本
+    # 中固定网络命令到同一组替身，避免误读主机路由或绕过故障注入。
+    cat >> "$HNC_TEST_DIR/bin/hnc_env.sh" <<'HIF_TEST'
+
+ip() { "$FX/mock/ip" "$@"; }
+iptables() { "$FX/mock/iptables" "$@"; }
+timeout() {
+    if [ -x "$FX/mock/timeout" ]; then "$FX/mock/timeout" "$@"; else command timeout "$@"; fi
+}
+HIF_TEST
 }
 # link <name> <up|down> [ipv4]
 link() {
@@ -397,6 +407,52 @@ mkdir "$HNC_TEST_DIR/run/iface_detect.json"
 out=$(irun detect); rc=$?
 assert_eq 75 "$rc" && assert_eq '' "$out" &&
 assert_eq '' "$(ls -A "$HNC_TEST_DIR/run/iface_detect.json")" && test_pass
+
+# 用受控的短命令误报、半条响应和超大输出验证只采用成功结束的探测。
+for scenario in probe127 cut_tether cut_wifi long_tether; do
+    test_start "hnc_iface：限时探测与回执 $scenario"
+    fx_init
+    link wlan2 up 192.168.43.1; link ap0 up 192.168.44.1; link rmnet_data0 up 10.1.1.2
+    upstream rmnet_data0
+    printf '%s\n' "$scenario" > "$FX/scenario"
+    {
+        printf '#!%s\n' "$HNC_TEST_SH"
+        cat <<'M'
+case "$1" in
+    --help) echo 'Toybox usage: timeout [--foreground] DURATION COMMAND'; exit 0 ;;
+    1|-t) if [ "$(cat "$FX/scenario")" = probe127 ]; then echo short-probe >> "$FX/calls"; exit 127; fi ;;
+    --foreground) shift ;;
+esac
+shift
+export IFACE_BOUNDED=true
+exec "$@"
+M
+    } > "$FX/mock/timeout"
+    {
+        printf '#!%s\n' "$HNC_TEST_SH"
+        cat <<'M'
+if [ "$IFACE_BOUNDED" != true ]; then echo unbounded >> "$FX/calls"; fi
+case "$(cat "$FX/scenario")/$1" in
+    probe127/tethering) echo ' wlan2 - TetheredState - lastError = 0' ;;
+    cut_tether/tethering) echo ' wlan2 - TetheredState - lastError = 0'; exit 124 ;;
+    cut_tether/connectivity) echo ' ap0 - TetheredState - lastError = 0' ;;
+    cut_wifi/wifi) echo 'mApInterfaceName: wlan2'; exit 124 ;;
+    long_tether/tethering)
+        awk 'BEGIN{for(i=0;i<10000;i++)print "irrelevant telemetry data"}'
+        echo ' wlan2 - TetheredState - lastError = 0' ;;
+esac
+M
+    } > "$FX/mock/dumpsys"
+    chmod +x "$FX/mock/"*
+    out=$(irun detect)
+    want='wlan2/"tethering"'
+    case "$scenario" in cut_tether) want='ap0/"tethering"' ;; cut_wifi) want='ap0/"scan"' ;; esac
+    if grep -Eq '^(short-probe|unbounded)$' "$FX/calls"; then
+        test_fail "不应依靠可能误报的短命令，也不应无时限执行 dumpsys"
+    else
+        assert_eq "$want" "$out/$(jf method)" "损坏或不完整响应不能当成成功" && test_pass
+    fi
+done
 
 if [ "$_HNC_IFACE_STANDALONE" = 1 ]; then
     print_test_summary
