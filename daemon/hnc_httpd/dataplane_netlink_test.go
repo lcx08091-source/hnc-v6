@@ -1272,6 +1272,11 @@ func TestRC10NativeRuleSetPresetRollback19eXXAndBlacklistSync(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "run", "hnc_state"), []byte("ACTIVE:wlan2\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "data", "devices.json"), []byte(`{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","online":true}}`), 0o644)
 
+	mockLimitLink(t, 11, 12)
+	// ACK 与读回分开。原命令记录保留，另向假内核提交确认成功的更新。
+	k := newHNC08Kernel()
+	k.put(11, 1, DefaultHTBRootRateBps)
+	k.put(12, 1, DefaultHTBRootRateBps)
 	nlEnsureFWBaseHooksFn = func() bool { return true }
 	nlResolveIfaceIndexFn = func(name string) (int, error) {
 		if name == "wlan2" {
@@ -1282,16 +1287,15 @@ func TestRC10NativeRuleSetPresetRollback19eXXAndBlacklistSync(t *testing.T) {
 		}
 		return 0, errors.New("no iface")
 	}
-	nlDumpClassesForRuleFn = func(_ int) (map[string]HTBClassStat, error) {
-		return map[string]HTBClassStat{"1:1": {ClassID: "1:1"}}, nil
-	}
+	nlDumpClassesForRuleFn = k.dump
 	nlPipeFirewallOnlyFn = func(_, _, _, _ string, _ int, _, _ bool) error { return nil }
 	var upsertedRates []uint64
-	nlUpsertDevHTBFn = func(_ string, _ int, _ uint16, rateBps, _ uint64, _, _, _, _, _ uint32, _ string, _ bool) error {
+	nlUpsertDevHTBFn = func(_ string, idx int, minor uint16, rateBps, _ uint64, _, _, _, _, _ uint32, _ string, _ bool) error {
 		upsertedRates = append(upsertedRates, rateBps)
+		k.put(idx, minor, rateBps)
 		return nil
 	}
-	nlDeleteDevHTBFn = func(_ int, _ uint16, _, _ uint32) error { return nil }
+	nlDeleteDevHTBFn = k.del
 
 	if n := syncPendingOnlineDeviceLimits(dir); n != 1 {
 		t.Fatalf("expected 1 pending online device limit synced, got %d", n)
@@ -1323,14 +1327,17 @@ func TestRC10NativeRuleSetPresetRollback19eXXAndBlacklistSync(t *testing.T) {
 	defID := fmt.Sprintf("1:%x", v6AppLimitDefBase+uint16(mid5))
 	_ = os.WriteFile(filepath.Join(dir, "data", "app_limits.json"),
 		[]byte(`{"version":1,"items":[{"mac":"aa:bb:cc:dd:ee:05","app_id":"bilibili","down_mbps":4}]}`), 0o644)
-	nlUpsertDevHTBFn = func(_ string, _ int, _ uint16, _, _ uint64, _, _, _, _, _ uint32, _ string, _ bool) error { return nil }
-	nlDumpClassesForRuleFn = func(_ int) (map[string]HTBClassStat, error) {
-		return map[string]HTBClassStat{"1:1": {ClassID: "1:1"}, defID: {ClassID: defID}}, nil
-	}
+	nlUpsertDevHTBFn = k.upsert
+	k.put(11, v6AppLimitDefBase+uint16(mid5), 12*125000)
 	nlOpenRuleSocketFn = func() (int, error) { return -1, nil }
 	var sent9eMsgs [][]byte
 	nlSendSingleRtnlAckFn = func(_ int, msg []byte, _ uint32) error {
 		sent9eMsgs = append(sent9eMsgs, append([]byte(nil), msg...))
+		parsed, err := parseTCClassDumpMsgs(msg, 11)
+		if err != nil {
+			return err
+		}
+		k.put(11, v6AppLimitDefBase+uint16(mid5), parsed[defID].CeilBps)
 		return nil
 	}
 	if !tryNativeRuleClear(dir, mac) {

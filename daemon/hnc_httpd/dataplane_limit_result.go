@@ -7,6 +7,7 @@ import (
 
 // 只有此错误表示 police 尚未改变任何系统状态，调用者可安全切换兼容实现。
 var errLimitPolicePreflight = errors.New("ingress police preflight")
+var errLimitChanged = errors.New("设备限速或队列占用已更改")
 
 // dataplane_limit_result.go — HNC-08: 单设备限速原生写入的步骤记录 / 补偿 / 核验。
 //
@@ -44,6 +45,8 @@ type limitPrevKernel struct {
 	MarkMask uint32
 	IP       string
 
+	ChildBps    uint64
+	SharedUp    bool
 	DownKnown   bool
 	DownExisted bool
 	DownBps     uint64
@@ -70,6 +73,8 @@ type limitNativeResult struct {
 	VerifyErr     string
 
 	// PendingRepair: 补偿或核验没能回到上一次有效状态 → 明确标为待修复(可重试)。
+	Busy          bool
+	PoliceTouched bool
 	PendingRepair bool
 	Cause         string
 }
@@ -112,7 +117,7 @@ func limitRateMatch(got, want uint64) bool {
 	} else {
 		diff = want - got
 	}
-	return diff*50 <= want // 2%
+	return diff <= want/50 // 2%
 }
 
 // 以操作前的接口和 mark 定位原队列，防止脚本回退丢失身份或读到重建后的其他设备。

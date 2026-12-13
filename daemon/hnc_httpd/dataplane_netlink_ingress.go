@@ -49,7 +49,7 @@ type tcIngressFilter struct {
 	police, drop       bool
 	rate               uint64 // 字节/秒
 	source             string
-	hash               bool
+	hash, matchAny     bool
 }
 
 func (f *tcIngressFilter) parsePolice(data []byte) bool {
@@ -154,6 +154,8 @@ func (f *tcIngressFilter) parseOptions(data []byte) bool {
 	switch f.kind {
 	case "u32":
 		f.hash = a.u32(4) > 0 && a[rtnlTcaU32Sel] == nil
+		sel := a[rtnlTcaU32Sel]
+		f.matchAny = len(sel) >= rtnlU32SelHdrSize+rtnlU32KeySize && sel[2] == 1 && sel[0]&rtnlTcU32Terminal != 0 && binary.LittleEndian.Uint32(sel[rtnlU32SelHdrSize:]) == 0
 		f.source = ingressSource(a[rtnlTcaU32Sel], f.protocol)
 	case "fw":
 		f.markMask = a.u32(rtnlTcaFwMask)
