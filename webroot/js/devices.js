@@ -43,7 +43,7 @@ function badges(d) {
   b += policyBadges(d);
   if (d.applyError) b += '<span class="badge b-red" title="' + esc(d.applyError) + '">应用出错</span>';
   if (d.vpn) b += vpnBadge(d.vpn);
-  if (d.autoInhFrom) b += '<span class="badge b-ok" title="更换随机 MAC 后已自动无感继承 ' + esc(d.autoInhName || d.autoInhFrom) + ' 的名称与规则（置信度 ' + (d.autoInhScore || 90) + '）">无感继承</span>';
+  if (d.autoInhFrom) b += '<span class="badge b-ok" title="自动合并自 ' + esc(d.autoInhName || d.autoInhFrom) + (d.autoInhScore ? '（匹配度 ' + num(d.autoInhScore) + '）' : '') + '">无感继承</span>';
   else if (d.rmac) b += '<span class="badge b-gray" title="Android/iOS 隐私 Wi-Fi 的随机 MAC；高置信度换地址时自动继承规则">随机 MAC</span>';
   if (d.mergedInto) b += '<span class="badge b-gray" title="这个旧 MAC 已合并到 ' + esc(d.mergedInto) + '">已合并</span>';
   if (typeof v6DeviceBadgesHtml === 'function') b += v6DeviceBadgesHtml(d, true);
@@ -421,8 +421,8 @@ function devBody(d) {
   if (d.sim) h += '<div class="note warn" style="padding:0 2px">这是模拟设备 · 各项操作只改模拟状态，不会碰 tc / iptables</div>';
   h += vpnNote(d);
   if (d.mergedInto) { var mt = devBy(d.mergedInto); h += '<div class="note" style="padding:0 2px">旧随机 MAC 已合并到「' + esc(mt ? mt.name : d.mergedInto) + '」</div>'; }
-  if (d.autoInhFrom) { h += '<div class="note" style="padding:0 2px;color:var(--badge-ok)">已通过指纹自动继承「' + esc(d.autoInhName || d.autoInhFrom) + '」规则（置信 ' + num(d.autoInhScore, 90) + ' 分）</div>'; }
-  else if (d.mergedFrom) { h += '<div class="note" style="padding:0 2px">已合并旧地址「' + esc(d.mergedFromName || d.mergedFrom) + '」的名称与规则</div>'; }
+  if (d.autoInhFrom) { h += '<div class="note" style="padding:0 2px;color:var(--badge-ok)">已自动合并旧地址「' + esc(d.autoInhName || d.autoInhFrom) + '」' + (d.autoInhScore ? '（匹配 ' + num(d.autoInhScore) + ' 分）' : '') + '，请核对继承的规则</div>'; }
+  else if (d.mergedFrom) { h += '<div class="note" style="padding:0 2px">已合并旧地址「' + esc(d.mergedFromName || d.mergedFrom) + '」，请核对迁移的规则</div>'; }
   if (d.mergedFrom || d.mergedInto) {
     h += '<button type="button" class="btn pri wide press" data-act="device-unmerge"' + busy + '>' + ico('isolate') + '<span>拆分恢复独立设备</span></button>';
   }

@@ -1415,7 +1415,7 @@
         ok: true,
         suggestions: sg,
         aliases: ALIASES,
-        merged_list: mergedList,
+        merged_list: mergedList, auto_inherit_available: true, legacy_guard_pending: 0,
         mutex_apart_count: MUTEX_APART_COUNT,
         min_score: 40,
         alert_score: 60
@@ -1699,6 +1699,7 @@
     },
     device_merge: function (p) {
       var to = needDev(p.to_mac), from = dev(p.from_mac), oldMac = String(p.from_mac || '').toLowerCase();
+      if (oldMac === to.mac || ALIASES[oldMac] || ALIASES[to.mac]) throw err('conflict', 409, { detail: '绑定已变化，请重新核对' });
       ALIASES[oldMac] = to.mac; MERGE_DONE[to.mac] = 1;
       if (from) {
         MERGE_ARCHIVES[oldMac] = {
@@ -1720,6 +1721,7 @@
       var reqFrom = String((p && (p.from_mac || p.old_mac)) || '').toLowerCase();
       var reqTo = String((p && (p.to_mac || p.new_mac || p.mac)) || '').toLowerCase();
       var oldMac = '';
+      if (reqFrom && (!ALIASES[reqFrom] || reqTo && ALIASES[reqFrom] !== reqTo)) throw err('conflict', 409, { detail: '当前绑定与拆分目标不一致' });
       if (reqFrom && ALIASES[reqFrom]) {
         oldMac = reqFrom;
       } else if (reqTo) {
@@ -2032,6 +2034,7 @@
       return { ok: true, status: waitForHotspot ? 'pending_sync' : 'verified', detail: det || '',
         steps: { config: 'verified', firewall: waitForHotspot ? 'pending' : 'verified' } };
     }
+    if (name === 'device_merge' || name === 'device_unmerge') return { ok: true, status: 'applied', steps: { config: 'verified' }, detail: det };
     if (name === 'hotspot_start') return { ok: true, status: 'queued', detail: '演示 · 热点启动请求已提交' };
     if (name === 'hotspot_stop') return { ok: true, status: 'requested', detail: '演示 · 热点关闭请求已提交' };
     if (/^hotspot_(save|iface_set|schedule_set)$/.test(name)) return { ok: true, status: 'saved', steps: { config: 'verified' } };

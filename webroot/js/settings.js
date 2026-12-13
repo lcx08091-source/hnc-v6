@@ -54,24 +54,78 @@ function mergeRowHtml(d) {
   var nm = m.old_name || m.old_mac, rs = Array.isArray(m.reasons) ? m.reasons : [];
   return '<div class="mrg" data-merge="' + esc(m.old_mac) + '"><div class="mrg-t">' + ico('merge') + '<span>可能是「' + esc(nm) + '」换了 MAC（<b>' + mergeScoreTxt(m) + '</b>）' + (num(m.old_last_seen) ? '<span class="note" style="font-weight:500;display:block">旧设备 ' + ago(m.old_last_seen) + '离线 · <span class="mono">' + esc(m.old_mac) + '</span></span>' : '') + '</span></div>' +
     (rs.length ? '<ul class="mrg-r">' + rs.slice(0, 6).map(function (r) { return '<li' + (/不同/.test(r) ? ' class="neg"' : '') + '>' + esc(r) + '</li>'; }).join('') + '</ul>' : '') +
-    '<div class="note">合并后「' + esc(nm) + '」的名称、限速、配额、封锁和历史流量都转到这台设备</div>' +
+    '<div class="note">确认后将尝试把「' + esc(nm) + '」的名称、限速、配额、封锁和历史用量迁移到这台设备</div>' +
     '<div class="btns"><button class="btn sec press" data-act="merge-no">不是</button><button class="btn pri press" data-act="merge-yes">合并</button></div></div>';
 }
 /* GET /api/mac_merge: 全部待确认建议 + 已合并的别名表(设置页 / 告警入口用; 设备卡直接用 /api/devices 的 merge_suggestion) */
 S.mm = null;
-function loadMacMerge() { return api.getSafe('/api/mac_merge', null, null).then(function (r) { S.mm = r && Array.isArray(r.suggestions) ? r : null; return S.mm; }); }
+function loadMacMerge() {
+  var accept = statusReader();
+  return api.get('/api/mac_merge').then(function (r) {
+    if (!Array.isArray(r.suggestions) || r.suggestions.some(function (s) {
+      return !s || !isMac(s.new_mac) || !isMac(s.old_mac) || s.new_mac === s.old_mac ||
+        (s.reasons != null && !Array.isArray(s.reasons));
+    })) throw new Error('合并建议读回不完整');
+    // 拆分核对以完整别名表为准，不能用一条设备卡上的最后合并记录推断其他地址。
+    var aliases = Object.create(null), resolved = Object.create(null);
+    var bind = function (from, to) {
+      if (!isMac(from) || !isMac(to)) throw new Error('设备别名格式异常');
+      from = from.toLowerCase(); to = to.toLowerCase();
+      if (aliases[from] && aliases[from] !== to) throw new Error('设备别名指向不一致');
+      aliases[from] = to;
+    };
+    if (r.aliases && typeof r.aliases === 'object' && !Array.isArray(r.aliases)) {
+      Object.keys(r.aliases).forEach(function (from) { bind(from, r.aliases[from]); });
+    } else if (r.aliases === undefined && Array.isArray(r.merged_list)) {
+      r.mmLegacy = true;
+      r.merged_list.forEach(function (x) { bind(x.from_mac || x.old_mac, x.to_mac || x.new_mac); });
+    } else throw new Error('设备别名读回不完整');
+    Object.keys(aliases).forEach(function (from) {
+      var to = from, path = [];
+      while (aliases[to] && !resolved[to]) {
+        if (resolved[to] === false) throw new Error('设备别名相互指向');
+        resolved[to] = false; path.push(to);
+        to = aliases[to];
+      }
+      path.forEach(function (mac) { resolved[mac] = resolved[to] || to; });
+    });
+    r.aliases = resolved;
+    if (!accept('mmReadSeq')) return null;
+    S.mmError = ''; S.mm = r;
+    return r;
+  }).catch(function (e) {
+    if (!accept('mmReadSeq')) return null;
+    S.mmError = errText(e); S.mm = null;
+    return null;
+  });
+}
+// 从告警进入时“已读”也可能在写入。等短队列结束再查，并且只更新发起查询的弹层。
+function waitMergeRead(done) {
+  sheet('<h3>核对设备地址</h3><div class="empty" id="mm-wait">正在读取当前记录</div><button class="btn sec wide press" data-close>取消</button>', { kind: 'merge-read' });
+  var box = $('#mm-wait');
+  return api._q.then(function () { return loadMacMerge(); }).then(function (m) {
+    if ($('#mm-wait') !== box || $('#sheet').dataset.kind !== 'merge-read') return;
+    if (!m) { box.textContent = S.mmError || '暂时无法读取设备别名，请稍后重试'; return; }
+    done();
+  });
+}
 function mmFind(newMac, oldMac) {
-  var s = null, d = devBy(newMac);
-  (S.mm ? S.mm.suggestions : []).forEach(function (x) { if (!s && x.new_mac === newMac && (!oldMac || x.old_mac === oldMac)) s = x; });
-  if (!s && d && d.merge && (!oldMac || d.merge.old_mac === oldMac)) s = Object.assign({ new_mac: newMac, new_name: d.name, randomized: d.rmac }, d.merge);
-  return s;
+  var rows = (S.mm ? S.mm.suggestions : []).filter(function (x) {
+    return x.new_mac === newMac && (!oldMac || x.old_mac === oldMac);
+  });
+  return rows.length === 1 ? rows[0] : null;
 }
 function mergeSheet(newMac, oldMac, hint, fetched) {
   newMac = String(newMac || '').toLowerCase();
+  oldMac = String(oldMac || '').toLowerCase();
+  if (!fetched && (hint || !S.mm)) {
+    return waitMergeRead(function () { mergeSheet(newMac, oldMac, hint, true); });
+  }
   var s = mmFind(newMac, oldMac);
-  if (!s && !fetched) { loadMacMerge().then(function () { if (!hint || $('#sheet').dataset.kind === 'merge') mergeSheet(newMac, oldMac, hint, true); }); if (!hint) return; }
-  if (!s && hint && isMac(hint.old_mac)) s = Object.assign({ new_mac: newMac, stale: true }, hint);
-  if (!s) { sheet('<h3>疑似同一设备换了 MAC</h3><div class="empty">这条建议已经处理过了（已合并或已忽略）</div><button class="btn sec wide press" data-close>关闭</button>', { kind: 'merge' }); return; }
+  if (!s) {
+    sheet('<h3>疑似同一设备换了 MAC</h3><div class="empty">未找到唯一匹配的待处理建议，请在设备合并列表重新核对</div><button class="btn sec wide press" data-close>关闭</button>', { kind: 'merge' });
+    return;
+  }
   var d = devBy(newMac), od = devBy(s.old_mac), nn = (d && d.name) || s.new_name || newMac, on = s.old_name || (od && od.name) || s.old_mac, sc = clamp(num(s.score), 0, 100), rs = Array.isArray(s.reasons) ? s.reasons : [];
   var oldSeen = num(s.old_last_seen) || (od && !od.online ? od.lastSeen : 0);
   sheet('<h3>疑似同一设备换了 MAC</h3><div class="sub">手机的「隐私 Wi-Fi 地址」会定期更换 MAC，HNC 会把它当成新设备。下面是判断两者是同一台的线索</div>' +
@@ -79,30 +133,88 @@ function mergeSheet(newMac, oldMac, hint, fetched) {
     '<div><div class="k">新 MAC' + (s.randomized !== false && (!d || d.rmac) ? ' · 随机' : '') + '</div><div class="n">' + esc(nn) + '</div><div class="m">' + esc(newMac) + '</div><div class="k">' + (d && d.online ? '在线' : num(s.new_first_seen) ? ago(s.new_first_seen) + '出现' : '&nbsp;') + '</div></div></div>' +
     '<div class="qrow"><div class="h"><span class="k">匹配度</span><span class="v">' + sc + ' / 100</span></div><div class="pbar' + (sc >= 60 ? '' : ' warn') + '"><i style="width:' + sc + '%"></i></div></div>' +
     (rs.length ? '<ul class="mrg-r" style="margin:10px 0">' + rs.map(function (r) { return '<li' + (/不同/.test(r) ? ' class="neg"' : '') + '>' + esc(r) + '</li>'; }).join('') + '</ul>' : '') +
-    '<div class="note" style="margin:6px 0 12px">合并 = 把旧 MAC 的名称、限速 / 延迟 / 黑白名单、配额与分时段、应用限速与时长、封锁项，以及历史流量都转到新 MAC 上；旧 MAC 的规则随后清掉。点「不是」以后不再对这一对提示。' + (s.stale ? '<br>（来自告警，建议可能已经过期）' : '') + '</div>' +
+    '<div class="note" style="margin:6px 0 12px">合并将尝试迁移旧 MAC 的名称、网络与应用规则、配额和历史用量，并清理旧规则。提交后请核对两个地址的状态。选择「不是同一台」将忽略这条建议。</div>' +
     '<div class="btns"><button class="btn sec press" id="mm-no">不是同一台</button><button class="btn pri press" id="mm-yes">合并</button></div>', { kind: 'merge' });
   $('#mm-yes').onclick = function () { doMerge(newMac, s.old_mac, on, false); };
   $('#mm-no').onclick = function () { dismissMerge(newMac, s.old_mac, on); };
 }
-function isConflict(e) { return !!(e && e.body && e.body.error === 'conflict'); }
+function isConflict(e) { return !!(e && e.status === 409 && e.body && e.body.error === 'conflict'); }
+function canForceMerge(e) {
+  return isConflict(e) && e.body.status !== 'partial' && /\bforce=true\b/.test(e.body.detail || '');
+}
 function mergeAfter() {
-  return Promise.all([loadDevices().catch(function () {}), loadAppLimits().catch(function () {}), loadMacMerge(), S.encdns ? loadEncdns() : null]).then(function () {
-    if (S.page === 'devices') renderDevList(false); else if (S.page === 'settings') renderSettings(false);
+  var gen = api.writeGen;
+  return Promise.all([loadDevices().catch(function () { return null; }), loadAppLimits(),
+    loadMacMerge(), S.encdns ? loadEncdns() : true]).then(function (out) {
+    if (api.writeGen !== gen || api.writeInFlight) return {};
+    return { table: out[2], rules: !!(out[0] && out[3] && !S.devicesStale && !S.rulesStale && !S.appLimitsStale) };
   });
 }
-function doMerge(to, from, oldName, force) {
-  if (S.busy[to]) { toast('这台设备还有操作在进行', 'warn'); return Promise.resolve(false); }
-  var p = { from_mac: from, to_mac: to }; if (force) p.force = 'true';
-  setBusy(to, true); var b = $('#mm-yes'); if (b) b.disabled = true;
-  return api.action('device_merge', p).then(function (r) {
-    if ($('#sheet').dataset.kind === 'merge') closeSheet();
-    toast('已合并 · 「' + oldName + '」的名称和规则已转到新 MAC' + (/清理未完成/.test(r.detail || '') ? '（旧 MAC 有残留规则，可手动清）' : ''), /清理未完成/.test(r.detail || '') ? 'warn' : 'ok');
-    return true;
-  }, function (e) {
-    if (isConflict(e)) { mergeConflict(to, from, oldName, e); return false; }
-    toast(errText(e), 'err'); if (b) b.disabled = false; return false;
-  }).then(function (ok) { setBusy(to, false); return mergeAfter().then(function () { return ok; }); });
+function mergeResult(split, to, from, r, e, read) {
+  var label = split ? '拆分' : '合并', pair = read.table && read.table.aliases;
+  if (split && read.table && read.table.mmLegacy && !pair[from]) pair = null;
+  var match = !!pair && (split ? !pair[from] : pair[from] === to);
+  var observed = !pair ? '别名回读不可用' : match ? (split ? '别名已解除' : '别名已绑定') :
+    split && pair[from] === to ? '仍保留原绑定' : '别名回读与请求不一致';
+  var body = r || e && e.body || {}, steps = body.steps || {};
+  var detail = String(body.detail || '').split('仍有步骤待核验').pop().trim().slice(0, 130);
+  function feedback(msg, tone) { return { text: msg, tone: tone, matched: match }; }
+  if (e) {
+    if (steps.rollback === 'failed' || steps.config === 'unknown') {
+      return feedback(label + '未完成，回滚或恢复未核实 · ' + observed + ' · ' + detail, 'err');
+    }
+    if (e.status === 0 || !body.error && (e.status === 200 || e.status >= 500)) {
+      return feedback(label + '回执未确认 · ' + observed + '，请核对两端规则，勿重复提交', 'warn');
+    }
+    return feedback(label + '失败 · ' + (detail || errText(e)) + ' · ' + observed, 'err');
+  }
+  if (steps.config !== 'verified') return feedback(label + (body.status ? '保存未核验' : '使用旧版回执，迁移步骤未核验') + ' · ' + observed + (detail ? ' · ' + detail : ''), 'warn');
+  if (!/^(applied|verified)$/.test(body.status) || steps.firewall && steps.firewall !== 'verified') {
+    return feedback(label + '配置已保存，部分步骤待核验 · ' + observed + (detail ? ' · ' + detail : ''), 'warn');
+  }
+  if (!match) return feedback(label + '配置已保存 · ' + observed + '，请刷新核对', 'warn');
+  if (!read.rules) return feedback(label + '配置已保存 · ' + observed + '，设备或应用规则回读不可用', 'warn');
+  if (split && /无归档|旧版合并/.test(detail)) return feedback('已拆分别名，无归档可还原，现有规则保留', 'warn');
+  return feedback('已' + label + ' · ' + observed + '，已刷新设备与应用规则', 'ok');
 }
+function submitMerge(split, to, from, oldName, force) {
+  to = String(to || '').toLowerCase(); from = String(from || '').toLowerCase();
+  if (!isMac(to) || !isMac(from) || to === from) { toast('请重新确认两个设备地址', 'warn'); return Promise.resolve(false); }
+  if (S.mmWriting || S.busy[from] || S.busy[to]) { toast('正在核对设备变更，请稍候', 'warn'); return Promise.resolve(false); }
+  var p = { from_mac: from, to_mac: to };
+  if (split) { p.mac = to; p.new_mac = to; p.old_mac = from; }
+  else if (force) p.force = 'true';
+  var id = split ? '#mm-unmerge-ok' : '#mm-yes', b = $('#sheet').dataset.kind === (split ? 'unmerge' : 'merge') ? $(id) : null;
+  var page = S.page, owner = function () {
+    var sh = $('#sheet');
+    return b ? $(id) === b && sh.dataset.kind === (split ? 'unmerge' : 'merge') : page === S.page && !sh.classList.contains('show');
+  };
+  S.mmWriting = true;
+  setBusy(to, true); setBusy(from, true); pend(b, true);
+  var release = function () {
+    S.mmWriting = false;
+    setBusy(to, false); setBusy(from, false); pend(b, false);
+    if (S.page === 'devices') renderDevList(false); else if (S.page === 'settings') renderSettings(false);
+  };
+  var failure, result;
+  return api.action(split ? 'device_unmerge' : 'device_merge', p).then(function (r) { result = r; }, function (e) { failure = e; })
+    .then(mergeAfter).then(function (read) {
+      release();
+      // 已有绑定、回滚失败或修复占用同样可能返回 409，只有后端明确允许覆盖才二次确认。
+      if (!split && !force && canForceMerge(failure) && read.table && owner()) {
+        return mergeConflict(to, from, oldName, failure);
+      }
+      var feedback = mergeResult(split, to, from, result, failure, read);
+      if (b && owner() && (!failure || feedback.matched || !read.table)) closeSheet(0);
+      toast(feedback.text, feedback.tone);
+      return feedback.tone === 'ok';
+    }, function (e) {
+      release();
+      toast('设备变更后刷新失败，请核对两端配置 · ' + errText(e), 'err');
+      return false;
+    });
+}
+function doMerge(to, from, oldName, force) { return submitMerge(false, to, from, oldName, force); }
 /* 409: 新 MAC 已有不同的同类设置 —— 讲清楚会覆盖什么, 确认后 force=true(以旧设备设置为准) */
 function mergeConflict(to, from, oldName, e) {
   var det = String((e.body && e.body.detail) || e.detail || ''), m = det.match(/设置[:：]\s*([^;；]+)/), what = m ? m[1].trim() : '';
@@ -114,128 +226,92 @@ function mergeConflict(to, from, oldName, e) {
   });
 }
 function dismissMerge(to, from, oldName) {
-  return api.action('device_merge_dismiss', { from_mac: from, to_mac: to }).then(function () {
-    if ($('#sheet').dataset.kind === 'merge') closeSheet();
-    toast('好的，不再把它当成「' + oldName + '」');
-  }, function (e) { toast(errText(e), 'err'); }).then(mergeAfter);
+  if (S.mmWriting || S.busy[from] || S.busy[to]) { toast('正在核对设备变更，请稍候', 'warn'); return Promise.resolve(false); }
+  var b = $('#sheet').dataset.kind === 'merge' ? $('#mm-no') : null;
+  S.mmWriting = true;
+  var failure;
+  return api.action('device_merge_dismiss', { from_mac: from, to_mac: to }).catch(function (e) { failure = e; })
+    .then(mergeAfter).then(function (read) {
+      S.mmWriting = false;
+      if (S.page === 'devices') renderDevList(false); else if (S.page === 'settings') renderSettings(false);
+      if (failure) { toast(errText(failure), 'err'); return false; }
+      if (!read.table || mmFind(to, from)) { toast('忽略建议的结果未核实，请刷新核对', 'warn'); return false; }
+      if (b && $('#mm-no') === b && $('#sheet').dataset.kind === 'merge') closeSheet();
+      toast('已忽略与「' + oldName + '」的合并建议');
+      return true;
+    }, function (e) { S.mmWriting = false; toast('请刷新核对设备建议 · ' + errText(e), 'err'); return false; });
 }
 function mmBuildMergedList(m) {
   if (!m) return [];
-  if (Array.isArray(m.merged_list) && m.merged_list.length) {
-    return m.merged_list.map(function (x) {
-      var nm = String((x && (x.new_mac || x.to_mac || x.mac)) || '').toLowerCase();
-      var om = String((x && (x.old_mac || x.from_mac)) || '').toLowerCase();
-      var d = nm ? devBy(nm) : null;
-      return {
-        new_mac: nm,
-        old_mac: om,
-        new_name: (d && d.name) || (x && x.new_name) || nm,
-        old_name: (x && x.old_name) || (d && d.mergedFromName) || om,
-        auto: !!(x && x.auto),
-        score: num(x && x.score),
-        ts: num(x && x.ts)
-      };
-    }).filter(function (x) { return isMac(x.new_mac) && isMac(x.old_mac); });
-  }
-  var al = m.aliases && typeof m.aliases === 'object' ? m.aliases : {};
-  return Object.keys(al).sort().map(function (o) {
-    var oldM = String(o || '').toLowerCase(), newM = String(al[o] || '').toLowerCase();
-    var d = newM ? devBy(newM) : null, od = oldM ? devBy(oldM) : null;
+  var details = Object.create(null);
+  (Array.isArray(m.merged_list) ? m.merged_list : []).forEach(function (x) {
+    var nm = String(x && (x.new_mac || x.to_mac || x.mac) || '').toLowerCase();
+    var om = String(x && (x.old_mac || x.from_mac) || '').toLowerCase();
+    if (isMac(nm) && isMac(om) && m.aliases && m.aliases[om] === nm) details[om] = x;
+  });
+  return Object.keys(m.aliases || {}).map(function (om) {
+    var nm = m.aliases[om], d = devBy(nm), od = devBy(om), x = details[om] || {};
     return {
-      new_mac: newM,
-      old_mac: oldM,
-      new_name: (d && d.name) || newM,
-      old_name: (d && d.mergedFrom === oldM && d.mergedFromName) || (od && od.name) || oldM,
-      auto: !!(d && d.autoInhFrom === oldM),
-      score: d && d.autoInhFrom === oldM ? num(d.autoInhScore) : 0,
-      ts: 0
+      new_mac: nm, old_mac: om,
+      new_name: (d && d.name) || x.new_name || x.to_name || nm,
+      old_name: x.old_name || x.from_name || (d && d.mergedFrom === om && d.mergedFromName) || (od && od.name) || om,
+      auto: x.auto_inherit === true || x.auto === true || x.auto == null && x.auto_inherit == null && !!(d && d.autoInhFrom === om),
+      ts: num(x.merged_at || x.ts), archive: x.has_archive, review: x.manual_review === true
     };
-  }).filter(function (x) { return isMac(x.new_mac) && isMac(x.old_mac); });
+  }).sort(function (a, b) { return b.ts - a.ts || a.old_mac.localeCompare(b.old_mac); });
 }
 function mmFindMerged(newMac, oldMac) {
-  newMac = String(newMac || '').toLowerCase();
-  oldMac = String(oldMac || '').toLowerCase();
-  var list = mmBuildMergedList(S.mm);
-  for (var i = 0; i < list.length; i++) {
-    if (newMac && list[i].new_mac === newMac && (!oldMac || list[i].old_mac === oldMac)) return list[i];
-    if (!newMac && oldMac && list[i].old_mac === oldMac) return list[i];
-  }
-  var d = newMac ? devBy(newMac) : null;
-  if (d && (oldMac || d.mergedFrom)) {
-    var om = oldMac || d.mergedFrom;
-    return {
-      new_mac: d.mac,
-      old_mac: om,
-      new_name: d.name || d.mac,
-      old_name: d.mergedFromName || om,
-      auto: d.autoInhFrom === om,
-      score: num(d.autoInhScore)
-    };
-  }
-  return (isMac(newMac) && isMac(oldMac)) ? { new_mac: newMac, old_mac: oldMac, new_name: newMac, old_name: oldMac } : null;
+  var list = mmBuildMergedList(S.mm).filter(function (x) {
+    return (!newMac || x.new_mac === newMac) && (!oldMac || x.old_mac === oldMac);
+  });
+  return (newMac || oldMac) && list.length === 1 ? list[0] : null;
 }
 function unmergeSheet(newMac, oldMac, oldName, fetched) {
   newMac = String(newMac || '').toLowerCase();
   oldMac = String(oldMac || '').toLowerCase();
+  if (!fetched) return waitMergeRead(function () { unmergeSheet(newMac, oldMac, oldName, true); });
   var rec = mmFindMerged(newMac, oldMac);
-  if (!rec && !fetched) {
-    loadMacMerge().then(function () { unmergeSheet(newMac, oldMac, oldName, true); });
-    return;
-  }
   if (!rec) {
-    sheet('<h3>拆分恢复独立设备</h3><div class="empty">该设备当前没有可拆分的合并记录（可能已拆分恢复）</div><button class="btn sec wide press" data-close>关闭</button>', { kind: 'unmerge' });
+    sheet('<h3>拆分恢复独立设备</h3><div class="empty">未找到唯一匹配的地址绑定，请在设备合并列表选择具体地址</div><button class="btn sec wide press" data-close>关闭</button>', { kind: 'unmerge' });
     return;
   }
   var d = devBy(rec.new_mac);
   var nn = (d && d.name) || rec.new_name || rec.new_mac;
-  var on = oldName || rec.old_name || rec.old_mac;
-  sheet('<h3>拆分恢复独立设备</h3><div class="sub">两台同型号设备（双胞胎机型）被误判为换随机 MAC 合并时，可一键拆分恢复为两台独立设备</div>' +
-    '<div class="mm-cmp"><div><div class="k">拆出独立设备</div><div class="n">' + esc(on) + '</div><div class="m">' + esc(rec.old_mac) + '</div><div class="k">' + (rec.auto ? '曾自动无感继承' : '曾手动合并') + '</div></div>' + ico('isolate') +
-    '<div><div class="k">当前在线设备</div><div class="n">' + esc(nn) + '</div><div class="m">' + esc(rec.new_mac) + '</div><div class="k">' + (d && d.online ? '当前在线' : '已记录') + '</div></div></div>' +
-    '<div class="note" style="margin:6px 0 12px">拆分后将解除两者的地址别名绑定，各自恢复独立的设备条目与流量统计，并自动写入<b>双胞胎互斥保护名单</b>，后台以后绝不再将这两台设备自动合并。</div>' +
+  var on = rec.old_name && rec.old_name !== rec.old_mac ? rec.old_name : oldName || rec.old_mac;
+  sheet('<h3>拆分恢复独立设备</h3><div class="sub">请核对要拆分的具体地址，避免误拆其他设备。</div>' +
+    '<div class="mm-cmp"><div><div class="k">拆出独立设备</div><div class="n">' + esc(on) + '</div><div class="m">' + esc(rec.old_mac) + '</div><div class="k">' + (rec.auto ? '曾自动无感继承' : '已合并') + '</div></div>' + ico('isolate') +
+    '<div><div class="k">合并目标</div><div class="n">' + esc(nn) + '</div><div class="m">' + esc(rec.new_mac) + '</div><div class="k">' + (d && d.online ? '当前在线' : '已记录') + '</div></div></div>' +
+    '<div class="note" style="margin:6px 0 12px">拆分会解除地址绑定，并尝试记录互斥保护。' +
+    (rec.review ? '<b>这条绑定需要手动核对。</b>' : '') +
+    (rec.archive === false ? '未查到合并前归档，拆分后请手动核对两台设备的规则。' :
+      '<b>如有归档，会恢复合并前的设置，可能覆盖合并后对设备的修改。</b>') + '</div>' +
     '<div class="btns"><button type="button" class="btn sec press" data-close>取消</button><button type="button" class="btn pri press" id="mm-unmerge-ok">确认拆分恢复</button></div>', { kind: 'unmerge' });
   $('#mm-unmerge-ok').onclick = function () { doUnmerge(rec.new_mac, rec.old_mac, on); };
 }
-function doUnmerge(to, from, oldName) {
-  to = String(to || '').toLowerCase();
-  from = String(from || '').toLowerCase();
-  var lockKey = to || from;
-  if (lockKey && S.busy[lockKey]) { toast('这台设备还有操作在进行', 'warn'); return Promise.resolve(false); }
-  var p = {};
-  if (to) { p.mac = to; p.to_mac = to; p.new_mac = to; }
-  if (from) { p.from_mac = from; p.old_mac = from; if (!p.mac) p.mac = from; }
-  if (lockKey) setBusy(lockKey, true);
-  var b = $('#mm-unmerge-ok'); if (b) b.disabled = true;
-  return api.action('device_unmerge', p).then(function () {
-    if ($('#sheet') && $('#sheet').dataset.kind === 'unmerge') closeSheet(0);
-    toast('已拆分恢复独立设备' + (oldName ? ' · 「' + oldName + '」已独立并锁定双胞胎互斥' : ' · 已锁定双胞胎互斥不再误合并'));
-    return true;
-  }, function (e) {
-    toast(errText(e), 'err');
-    if (b) b.disabled = false;
-    return false;
-  }).then(function (ok) {
-    if (lockKey) setBusy(lockKey, false);
-    return mergeAfter().then(function () { return ok; });
-  });
-}
+function doUnmerge(to, from, oldName) { return submitMerge(true, to, from, oldName, false); }
 function mergeSettingsHtml() {
   var m = S.mm;
-  if (!m) return sItem(['gray', 'merge'], '设备合并建议', '当前后端不支持（需要新版 hnc_httpd）', val('—'));
+  if (!m) return sItem(['gray', 'merge'], '设备合并与拆分', esc(S.mmError || '暂未读取设备别名'),
+    '<button type="button" class="linkish" data-act="mm-retry">重读</button>');
   var sg = m.suggestions || [], mList = mmBuildMergedList(m), mutexCnt = Math.round(num(m.mutex_apart_count, 0));
-  var body = (sg.length ? sg.map(function (s) {
+  var warnings = [];
+  if (m.auto_inherit_available === false) warnings.push('无法读取继承策略，自动继承已暂停');
+  if (num(m.legacy_guard_pending) > 0) warnings.push(num(m.legacy_guard_pending) + ' 条旧版保护记录暂保留，请手动核对黑名单和限速');
+  var body = warnings.map(function (text) { return '<div class="note" style="color:var(--orange)">' + esc(text) + '</div>'; }).join('') +
+    (sg.length ? sg.map(function (s) {
     var d = devBy(s.new_mac), nn = (d && d.name) || s.new_name || s.new_mac;
     return '<div class="mm-row"><span class="t">「' + esc(nn) + '」可能是「' + esc(s.old_name || s.old_mac) + '」</span><button class="linkish" data-mm-open="' + esc(s.new_mac + '|' + s.old_mac) + '">查看</button><span class="s">' + mergeScoreTxt(s) + (s.new_online ? ' · 新 MAC 在线' : '') + ((s.reasons || []).length ? ' · ' + esc(s.reasons.slice(0, 2).join(' · ')) : '') + '</span></div>';
   }).join('') : '<div class="note">暂时没有疑似换了 MAC 的设备</div>') +
     '<div class="mm-sub">已合并的旧 MAC（' + mList.length + '）</div>' + (mList.length ? mList.map(function (it) {
-      return '<div class="mm-row"><span class="t mono" style="font-size:12px">' + esc(it.old_mac) + ' → ' + esc(it.new_mac) + '</span><span></span><span class="s">原「' + esc(it.old_name || it.old_mac) + '」并入「' + esc(it.new_name || it.new_mac) + '」' + (it.auto ? '（自动无感继承）' : '') + ' · 旧 MAC 历史流量计入新 MAC</span>' +
+      return '<div class="mm-row"><span class="t mono" style="font-size:12px">' + esc(it.old_mac) + ' → ' + esc(it.new_mac) + '</span><span></span><span class="s">原「' + esc(it.old_name || it.old_mac) + '」并入「' + esc(it.new_name || it.new_mac) + '」' + (it.auto ? '（自动无感继承）' : '') + (it.review ? ' · 需手动核对' : '') + (it.archive === false ? ' · 未查到合并前归档' : '') + '</span>' +
         '<div style="grid-column:1/-1;margin-top:6px"><button type="button" class="btn sec press" data-mm-unmerge="' + esc(it.new_mac + '|' + it.old_mac + '|' + (it.old_name || '')) + '">' + ico('isolate') + '<span>拆分恢复独立设备</span></button></div></div>';
     }).join('') : '<div class="note">还没有合并过</div>') +
-    (mutexCnt > 0 ? '<div class="note" style="margin-top:8px;color:var(--badge-ok)">双胞胎互斥锁定：已保护 ' + mutexCnt + ' 对同型号独立设备，同时在线或手动拆分后永不误合并。</div>' : '') +
+    (mutexCnt > 0 ? '<div class="note" style="margin-top:8px;color:var(--badge-ok)">双胞胎互斥锁定：已保护 ' + mutexCnt + ' 对设备，保护有效期内暂停自动合并。</div>' : '') +
     '<div class="note" style="margin-top:8px">手机的「隐私 Wi-Fi 地址」（随机 MAC）会不定期更换。HNC 按主机名、DHCP 指纹、TLS 指纹、常用应用和上下线时间打分，' + num(m.min_score, 40) + ' 分以上给出建议，' + num(m.alert_score, 60) + ' 分以上发提醒；两台设备若曾同时在线则自动建立双胞胎互斥锁。</div>';
   var sumParts = [];
   if (sg.length) sumParts.push(sg.length + ' 条待确认');
-  else sumParts.push('随机 MAC 换地址后自动接续规则');
+  else sumParts.push('暂无待处理建议');
+  if (warnings.length || mList.some(function (x) { return x.review; })) sumParts.push('需核对');
   if (mList.length) sumParts.push('已合并 ' + mList.length + ' 个');
   if (mutexCnt > 0) sumParts.push('双胞胎互斥 ' + mutexCnt + ' 对');
   return sFold('mmerge', ['orange', 'merge'], '设备合并与双胞胎拆分', sumParts.join(' · '),

@@ -1664,10 +1664,14 @@ cases['settings-read-recovery'] = async function () {
   timeReads[0]({mac:'m',app_controls_available:true});
   await priorUsage;
   assert(time.appControlsMissing({},timeState.appTime.m) && time.appControlsWaiting({},timeState.appTime.m),'旧读回不能覆盖应用管控不可读与待同步');
-  const guard = load(js('settings'), ['isConflict','scBusy']);
+  const guard = load(js('settings'), ['isConflict','canForceMerge','scBusy']);
   for (const error of ['sync_busy','repair_busy','conflict','busy']) {
     const e = {status:409,body:{error},message:error};
     assert(guard.isConflict(e)===(error==='conflict'),'只有真正的设备合并冲突才允许覆盖确认');
+    assert(!guard.canForceMerge(e),'绑定冲突和占用不能提示用户覆盖设置');
+    const allowed={...e,body:{error,detail:'确认以旧设备的设置为准请带 force=true'}};
+    assert(guard.canForceMerge(allowed)===(error==='conflict'),'只有明确可强制迁移的设置冲突能确认覆盖');
+    assert(!guard.canForceMerge({...allowed,body:{...allowed.body,status:'partial'}}),'部分执行或回滚失败必须核对现状');
     assert(guard.scBusy(e)===(error==='busy'),'长操作占用不得触发额外自检轮询');
   }
   const S = { devices: [], hotspot: {}, spark: [], cfg: {} }, requests = [];
