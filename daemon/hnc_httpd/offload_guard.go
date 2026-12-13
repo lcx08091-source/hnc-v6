@@ -107,17 +107,6 @@ func offloadBinding(hncDir string) (iface string, down bool) {
 func offloadFresh(g map[string]any, iface string, down bool, maxAge time.Duration) bool {
 	return offloadFreshAt(g, iface, down, maxAge, time.Now())
 }
-func guardInteger(v any) (int64, bool) {
-	i, ok := toInt64(v)
-	switch n := v.(type) {
-	case int64, int:
-		return i, ok
-	case float64:
-		return i, ok && float64(i) == n
-	default:
-		return 0, false
-	}
-}
 
 func offloadFreshAt(g map[string]any, iface string, down bool, maxAge time.Duration, now time.Time) bool {
 	if g == nil {
@@ -132,7 +121,7 @@ func offloadFreshAt(g map[string]any, iface string, down bool, maxAge time.Durat
 	if bound && fresh != true {
 		return false
 	}
-	lc, valid := guardInteger(g["last_check"])
+	lc, valid := evidenceInteger(g["last_check"])
 	age := now.Sub(time.Unix(lc, 0))
 	if !valid || lc <= 0 || age > maxAge || age < -5*time.Second {
 		return false
@@ -144,7 +133,7 @@ func offloadFreshAt(g map[string]any, iface string, down bool, maxAge time.Durat
 	if iface != "" && iface != asString(g["iface"]) {
 		return false
 	}
-	idx, valid := guardInteger(g["ifindex"])
+	idx, valid := evidenceInteger(g["ifindex"])
 	if bound && iface != "" && (!valid || idx <= 0) {
 		return false
 	}
@@ -359,7 +348,7 @@ func verifiedOffloadUntil(hncDir, iface string) time.Time {
 	if after["last_check"] != g["last_check"] || after["ifindex"] != g["ifindex"] || !offloadControlCandidate(after, iface) {
 		return time.Time{}
 	}
-	checked, _ := guardInteger(after["last_check"])
+	checked, _ := evidenceInteger(after["last_check"])
 	return time.Unix(checked, 0).Add(offloadSampleTTL)
 }
 
