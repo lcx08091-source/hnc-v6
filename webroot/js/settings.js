@@ -2110,6 +2110,8 @@ function dpvDefaultData(leakOn) {
       ip_mark_entries: 0,
       tether_limit_readable: null,
       tether_limit_zeroed: false,
+      clsact_check_available: null,
+      clsact_reason: '',
       clsact_attached: false,
       ifb_redirect_prio2: false
     },
@@ -2490,7 +2492,9 @@ function dpvNormalize(raw, leakOn) {
       ip_mark_entries: ipEntries,
       tether_limit_readable: typeof bpf.tether_limit_readable === 'boolean' ? bpf.tether_limit_readable : null,
       tether_limit_zeroed: bpf.tether_limit_readable === true && bpf.tether_limit_zeroed === true,
-      clsact_attached: bpf.clsact_attached === true,
+      clsact_check_available: typeof bpf.clsact_check_available === 'boolean' ? bpf.clsact_check_available : null,
+      clsact_reason: dpvStr(bpf.clsact_reason, ''),
+      clsact_attached: bpf.clsact_check_available === true && bpf.clsact_reason === 'ok' && bpf.clsact_attached === true,
       ifb_redirect_prio2: bpf.ifb_redirect_prio2 === true
     },
     offload_guard: {
@@ -2682,6 +2686,28 @@ function dpvDiagRowHtml() {
     '<span class="hint-a">查看明细</span></button>';
 }
 
+// 挂点核验和映射计数取自不同读回。旧接口只有 attached，无法证明双向绑定。
+function dpvClsactState(d) {
+  var bpf = d.bpf_maps, reason = bpf.clsact_reason;
+  if (!d.sampled_ok || d.is_unavailable) return { label: d.is_unavailable ? '不可读' : '待采样', cls: 'is-muted' };
+  if (!d.hotspot_active || reason === 'not_applicable') return { label: '热点未开启', cls: 'is-muted' };
+  if (bpf.clsact_attached) return { label: '双向挂载已核验', cls: 'is-ok' };
+  if (bpf.clsact_check_available === true) {
+    if (reason === 'not_attached') {
+      var standby = (d.offload_guard.mode || 'auto') === 'auto' && d.summary.controlled_devices === 0 &&
+        !d.is_bypass && !setHasActiveControlPolicy();
+      return standby ? { label: '自动按需待命', cls: 'is-muted' } : { label: '未挂载', cls: 'is-warn' };
+    }
+    if (reason === 'egress_degraded') return { label: '出口分流降级', cls: 'is-warn' };
+    if (reason === 'binding_mismatch') return { label: '映射绑定不符', cls: 'is-warn' };
+    if (reason === 'map_missing') return { label: '缺少分流映射', cls: 'is-warn' };
+  }
+  var cause = reason === 'iface_changed' ? '接口已切换' : reason === 'iface_unavailable' ? '热点接口不可读' :
+    reason === 'map_unreadable' ? '映射不可读' : reason === 'binding_unavailable' ? '映射绑定待核验' :
+    reason === 'netlink_unavailable' ? '内核接口不可读' : '挂载待核验';
+  return { label: cause, cls: 'is-muted' };
+}
+
 function dpvRenderCardHtml(data, isBusy) {
   var d = dpvNormalize(data || DPV_STATE.lastData, DPV_STATE.leakEnabled);
   var sum = d.summary;
@@ -2722,8 +2748,8 @@ function dpvRenderCardHtml(data, isBusy) {
   var mapsKnown = bpf.bpf_map_readable === true;
   var mapNote = !kpiReady ? (d.is_unavailable ? '不可读' : '待采样') :
     hsStandby ? '热点未开启' : !mapsKnown ? (bpf.bpf_map_readable === false ? '映射不可读' : '映射状态未确认') : '';
-  var clsactCls = mapNote ? 'is-muted' : (bpf.clsact_attached ? 'is-ok' : 'is-warn');
-  var clsactTxt = mapNote || (bpf.clsact_attached ? '已挂载 · ' + dpvInt(bpf.mac_mark_entries) + ' 项' : autoNoPolicyIdle ? '按需待命' : '未挂载');
+  var clsact = dpvClsactState(d);
+  var clsactTxt = clsact.label + (clsact.cls === 'is-ok' && mapsKnown ? ' · ' + dpvInt(bpf.mac_mark_entries) + ' 项' : '');
   var ifbCls = mapNote ? 'is-muted' : (bpf.ifb_redirect_prio2 ? 'is-ok' : 'is-warn');
   var ifbTxt = mapNote || (bpf.ifb_redirect_prio2 ? '就绪 · ' : '待核验 · ') + dpvInt(bpf.ip_mark_entries) + ' 项';
   // 系统 tether_limit 与 HNC 分流映射不是同一个读取结果。
@@ -2785,8 +2811,8 @@ function dpvRenderCardHtml(data, isBusy) {
     '      </div>' +
     '      <div class="dpv-bpf-grid" role="list" aria-label="底层模块状态">' +
     '        <div class="dpv-bpf-item" role="listitem">' +
-    '          <span class="dpv-bpf-name">下行标记挂点 (clsact)</span>' +
-    '          <span class="dpv-bpf-val ' + clsactCls + '">' +
+    '          <span class="dpv-bpf-name">双向标记挂点 (clsact)</span>' +
+    '          <span class="dpv-bpf-val ' + clsact.cls + '">' +
     clsactTxt +
     '          </span>' +
     '        </div>' +
@@ -3007,6 +3033,10 @@ function dpvRenderSheetContentHtml(data, isBusy) {
         : '后台任务共 ' + dpvInt(glk.total_goroutines) + ' 个 · 卡住泄漏 ' + dpvInt(glk.leaked_count) + ' 个 · 耗时 ' + dpvInt(glk.duration_ms) + ' ms — ' + dpvEsc(glk.message))
     : dpvEsc(glk.message);
 
+  var quicTxt = d.ipv6_quic_controlled ? '已上报 IPv6 QUIC 策略，效果待核验' : 'IPv6 QUIC 策略待核验';
+  var mapTxt = bpf.bpf_map_readable === true
+    ? 'BPF mac_mark ' + dpvInt(bpf.mac_mark_entries) + ' 项 / ip_mark ' + dpvInt(bpf.ip_mark_entries) + ' 项'
+    : 'BPF 映射不可读或未上报';
   var plainSummaryLine = !sampled
     ? '点击下方「刷新实时数据」即可核对每台限速设备的流量是否真正经过限速通道。'
     : (d.is_unavailable
@@ -3017,7 +3047,7 @@ function dpvRenderSheetContentHtml(data, isBusy) {
             : (!d.netd_low16_known
                 ? ('路由标记状态待上报 · 已登记设备地址 ' + dpvInt(bpf.mac_mark_entries) + ' 项 / IP ' + dpvInt(bpf.ip_mark_entries) + ' 项')
                 : (d.netd_low16_protected
-                    ? '已保留路由标记低 16 位 · ' + (d.ipv6_quic_controlled ? '已上报双栈 QUIC 管控' : '按需启用双栈 QUIC 管控') + ' · 已登记设备地址 ' + dpvInt(bpf.mac_mark_entries) + ' 项 / IP ' + dpvInt(bpf.ip_mark_entries) + ' 项'
+                    ? '已保留路由标记低 16 位 · ' + quicTxt + ' · 已登记设备地址 ' + dpvInt(bpf.mac_mark_entries) + ' 项 / IP ' + dpvInt(bpf.ip_mark_entries) + ' 项'
                     : '检测到限速标记可能与手机系统网络冲突，建议点击下方「一键修复限速」自动恢复'))));
 
   var pipeMaskLine = !sampled || d.is_unavailable || !d.netd_low16_known
@@ -3047,8 +3077,8 @@ function dpvRenderSheetContentHtml(data, isBusy) {
     '    <details class="v6-adv-fold" style="margin-top:8px"><summary>底层技术参数（开发者）</summary>' +
     '      <div class="v6-adv-body" style="gap:4px;padding-top:6px">' +
     '        <div><strong>正交位域契约：</strong>' + pipeMaskLine + '</div>' +
-    '        <div><strong>clsact / GRO 管道：</strong>eBPF 返回 <code>TC_ACT_UNSPEC (-1)</code>（prio 1 着色 → prio 2 ifb0/police 128KB 突发桶）· ' + (d.ipv6_quic_controlled ? '双栈 IPv4/IPv6 QUIC (UDP 443) 已闭环管控' : '按需启用双栈 QUIC 管控') + '</div>' +
-    '        <div><strong>采集引擎状态：</strong>' + (sampled && !d.is_unavailable ? dpvEsc(d.engine_label) + ' · BPF mac_mark ' + dpvInt(bpf.mac_mark_entries) + ' 项 / ip_mark ' + dpvInt(bpf.ip_mark_entries) + ' 项' : (d.is_unavailable ? '暂不可读' : '尚未采样核验')) + '</div>' +
+    '        <div><strong>clsact 核验：</strong>' + dpvClsactState(d).label + ' · ' + quicTxt + '</div>' +
+    '        <div><strong>采集引擎状态：</strong>' + (sampled && !d.is_unavailable ? dpvEsc(d.engine_label) + ' · ' + mapTxt : (d.is_unavailable ? '暂不可读' : '尚未采样核验')) + '</div>' +
     '      </div>' +
     '    </details>' +
     '  </div>' +
@@ -3097,7 +3127,6 @@ function dpvRenderSelfCheckSummaryHtml(data) {
   var d = dpvNormalize(data || DPV_STATE.lastData, DPV_STATE.leakEnabled);
   var sum = d.summary;
   var sampled = Boolean(d.sampled_ok);
-  var gm = (d.offload_guard && d.offload_guard.mode) || (typeof S === 'object' && S && S.cfg && S.cfg.clsact_bpf_mode) || 'auto';
   var maskTxt = !d.netd_low16_known
     ? '标记隔离待核验'
     : (d.netd_low16_protected
@@ -3120,7 +3149,7 @@ function dpvRenderSelfCheckSummaryHtml(data) {
           ? '热点未开启 · 待机无需挂载内核限速队列'
           : (d.is_bypass
               ? '热点硬件加速可能绕过限速队列 · 点击右侧查看双路径指引与一键兜底'
-              : (maskTxt + ' · ' + (d.bpf_maps.clsact_attached ? '已检测到 clsact 挂载' : (gm === 'auto' && sum.controlled_devices === 0 && !setHasActiveControlPolicy() ? '自动按需待命' : '底层分流待挂载')))));
+              : (maskTxt + ' · ' + 'clsact ' + dpvClsactState(d).label)));
   return (
     '<div class="dpv-selfcheck-bar" data-dpv-selfcheck="1">' +
     '  <div class="dpv-selfcheck-left">' +

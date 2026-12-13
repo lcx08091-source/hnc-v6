@@ -494,7 +494,7 @@ cases['diagnostics-observations'] = function () {
     'dpvHasBadToken', 'dpvStr', 'dpvEsc', 'dpvNum', 'dpvInt', 'dpvBytes', 'dpvDeltaBytes',
     'dpvRateMbps', 'dpvQueueText', 'dpvObsRate', 'dpvFormatMarkHex', 'dpvFormatCheckedTime',
     'dpvVerdictMeta', 'dpvAppLabel', 'dpvExtractGuidancePaths', 'dpvDefaultData', 'dpvNormalize', 'dpvSummaryState',
-    'dpvBlacklistHintHtml', 'dpvRenderDeviceItemHtml', 'dpvRenderBypassOrUnavailBoxHtml', 'dpvRenderCardHtml', 'dpvRenderSheetContentHtml', 'dpvIsLeakToggleOn'
+    'dpvBlacklistHintHtml', 'dpvRenderDeviceItemHtml', 'dpvRenderBypassOrUnavailBoxHtml', 'dpvClsactState', 'dpvRenderSelfCheckSummaryHtml', 'dpvRenderCardHtml', 'dpvRenderSheetContentHtml', 'dpvIsLeakToggleOn'
   ], { S, ...h, DPV_APP_NAMES: {}, DPV_STATE: {}, DPV_ICONS: {}, setHasActiveControlPolicy: () => true });
   const raw = {
     ok: true, hotspot_active: true, engine: { label: '报告引擎' },
@@ -546,6 +546,26 @@ cases['diagnostics-observations'] = function () {
     assert(body.includes('已观察到清零') === (ready === true), '两种映射独立核验，未读取的值不能证明清零');
     if (ready === false) assert(body.includes('tether_limit 不可读') && !body.includes('未清零'), '读取失败并非未清零');
   }
+  for (const [check, attached, reason, label] of [
+    [true, true, 'ok', '双向挂载已核验'], [true, false, 'not_attached', '未挂载'],
+    [true, false, 'egress_degraded', '出口分流降级'], [true, false, 'binding_mismatch', '映射绑定不符'],
+    [true, false, 'map_missing', '缺少分流映射'], [false, false, 'iface_changed', '接口已切换'],
+    [false, false, 'map_unreadable', '映射不可读'], [false, false, 'binding_unavailable', '映射绑定待核验'],
+    [false, false, 'check_unavailable', '挂载待核验'], [false, true, 'ok', '挂载待核验'],
+    [true, true, 'unknown', '挂载待核验'], [undefined, true, undefined, '挂载待核验']
+  ]) {
+    const report = d.dpvNormalize({ ...raw, bpf_maps: {
+      bpf_map_readable: true, mac_mark_entries: 7, clsact_attached: attached,
+      clsact_check_available: check, clsact_reason: reason
+    } });
+    const verified = check === true && attached && reason === 'ok';
+    for (const html of [d.dpvRenderCardHtml(report, false), d.dpvRenderSelfCheckSummaryHtml(report), d.dpvRenderSheetContentHtml(report, false)]) {
+      assert(html.includes(label) && html.includes('双向挂载已核验') === verified, '同一核验状态应展示相同证据 ' + label);
+      assert(html.includes('未挂载') === (reason === 'not_attached'), '不可读、旧接口或单侧挂载不能显示未挂载 ' + reason);
+    }
+  }
+  const policyHint = d.dpvRenderSheetContentHtml({ ...raw, ipv6_quic_controlled: true }, false);
+  assert(policyHint.includes('IPv6 QUIC 策略') && !/已闭环管控|BPF mac_mark 0 项/.test(policyHint), '策略不代表实际效果，映射不可读时不能以零代替');
   for (const summary of [{ hitting_count: 2 }, { hitting_count: 1, rule_ready_count: 1 }]) {
     const report = d.dpvNormalize({ ...raw, summary, devices: [
       { mac: 'a', verdict: 'hit', blacklisted: true, reason_code: 'blacklist_rules_ready', evidence: 'rule_ready' },
