@@ -1338,7 +1338,7 @@ set_uplink_police() {
     case "$rate" in *kbit) ;; *) return 1 ;; esac
     case "${rate%kbit}" in ''|*[!0-9]*|0*) return 1 ;; esac
     [ "${rate%kbit}" -le 10485760 ] 2>/dev/null || return 1
-    idx=$(tc_ifindex "$iface") || return 1
+    idx=$(tc_ifindex "$iface") || return 14
     marker="$HNC_DIR/run/tc_police_$iface.$idx.$class_id"
     local _mid; _mid=$(_mark_for_class_id "$class_id")
     local _dmark; _dmark=$(hnc_dev_mark_hex "$_mid") || return 1
@@ -1394,7 +1394,7 @@ set_uplink_police() {
     fi
     if [ -z "$_mac" ] && [ -n "$_ip4" ] && command -v ip >/dev/null 2>&1; then
         _n4_out=$(ip -4 neigh show dev "$iface" to "$_ip4" 2>/dev/null) ||
-            _n4_out=$(ip neigh show dev "$iface" 2>/dev/null) || return 1
+            _n4_out=$(ip neigh show dev "$iface" 2>/dev/null) || return 14
         _mac=$(printf '%s\n' "$_n4_out" | awk -v want="$_ip4" '
             $1==want && $NF!="FAILED" && $NF!="INCOMPLETE" {
                 for(i=1;i<NF;i++) if($i=="lladdr") {
@@ -1402,14 +1402,14 @@ set_uplink_police() {
                     owner=m
                 }
             }
-            END{if(owner)print owner}') || return 1
+            END{if(owner)print owner}') || return 14
     fi
     if [ -z "$_mac" ] && [ -z "$_ip4" ]; then
         _mac=$(_resolve_mac_by_mid "$_mid")
     fi
 
     if { [ -n "$_mac" ] || [ -n "$_direct_v6" ]; } && command -v ip >/dev/null 2>&1; then
-        _n6_out=$(tc_read_neighbours6 "$iface") || return 1
+        _n6_out=$(tc_read_neighbours6 "$iface") || return 14
         if [ -z "$_mac" ] && [ -n "$_direct_v6" ] && [ -n "$_n6_out" ]; then
             _mac=$(printf '%s\n' "$_n6_out" | awk -v t="$_direct_v6" 'tolower($1) == tolower(t) {for(i=2;i<NF;i++) if($i=="lladdr"){print tolower($(i+1)); exit}}')
         fi
@@ -1432,15 +1432,20 @@ set_uplink_police() {
             }')
     fi
     for _v6 in $_direct_v6 $_v6_list; do
-        key=$(tc_ipv6_key "$_v6") || return 1
+        key=$(tc_ipv6_key "$_v6") || return 14
         case "$_seen_v6" in *" $key "*) continue ;; esac
         _seen_v6="${_seen_v6}$key "
         sources="$sources $_v6"
         expected="${expected}${expected:+ }ipv6/$key"
     done
-    [ -n "$expected" ] && [ "$idx" = "$(tc_ifindex "$iface")" ] || return 1
-    ensure_ingress_qdisc "$iface" || return 1
-    dump=$(tc_ingress_rules "$iface") || return 1
+    [ -n "$expected" ] || return 1
+    [ "$idx" = "$(tc_ifindex "$iface")" ] || return 14
+    if ! ensure_ingress_qdisc "$iface"; then
+        # 有旧归属时，第一次读失败后再清理可能恰好成功，造成旧规则丢失。
+        [ ! -e "$marker" ] && [ ! -L "$marker" ] || return 14
+        return 1
+    fi
+    dump=$(tc_ingress_rules "$iface") || return 14
     # 先到的 redirect 会截走数据包，不得宣称后续 police 生效，也不在此
     # 撤掉同口其他设备依赖的导流。
     if printf '%s\n' "$dump" | grep -Eiq 'mirred.*redirect'; then return 1; fi
@@ -1946,7 +1951,7 @@ EOF
 
 set_limit() {
     local iface=$1 mark_id=$2 down=${3:-0} up=${4:-0} ip=${5:-}
-    local cid mode=full rc=0 line
+    local cid mode=full rc=0 line police_rc=1
     _validate_mark_id "$mark_id" && tc_valid_iface "$iface" && [ "$iface" != "$IFB_IFACE" ] || return 1
     case "$down$up" in *[!0-9.]*) return 1 ;; esac
     awk -v d="$down" -v u="$up" 'function valid(v){return v~/^[0-9]+([.][0-9]+)?$/ && v<=10485.76 && (v==0||v>=0.001)}
@@ -1971,15 +1976,24 @@ set_limit() {
         if uplink_supported_runtime && { tc_ifb_path_ready "$iface" || ensure_ingress_mirred_v1 "$iface"; } &&
             tc_apply_device_rate "$IFB_IFACE" "$cid" "$up" "$ip" "$iface" && tc_ifb_path_ready "$iface"; then
             clear_uplink_police "$iface" "$cid" || return 14
-        elif [ "$(cap_uplink_mode_value)" = police ] &&
-            set_uplink_police "$iface" "$cid" "$ip" "$(mbps_to_rate "$up")" "${HNC_CLIENT_MAC:-}"; then
-            tc_reset_rate "$IFB_IFACE" "$cid" || return 14
-            mode=full_police
         else
-            if ! gt0 "$down"; then echo "LIMIT_APPLY_MODE=unsupported"; return 8; fi
-            clear_uplink_police "$iface" "$cid" && tc_reset_rate "$IFB_IFACE" "$cid" || return 14
-            mode=down_only
-            rc=8
+            if [ "$(cap_uplink_mode_value)" = police ]; then
+                police_rc=0
+                set_uplink_police "$iface" "$cid" "$ip" "$(mbps_to_rate "$up")" "${HNC_CLIENT_MAC:-}" || police_rc=$?
+            fi
+            # 只有明确不支持或已补偿的安装失败才能降级。证据读取失败、
+            # 接口换代或撤销未确认时，不得清掉原上行并回执下行成功。
+            case "$police_rc" in
+                0)
+                    tc_reset_rate "$IFB_IFACE" "$cid" || return 14
+                    mode=full_police ;;
+                1)
+                    if ! gt0 "$down"; then echo "LIMIT_APPLY_MODE=unsupported"; return 8; fi
+                    clear_uplink_police "$iface" "$cid" && tc_reset_rate "$IFB_IFACE" "$cid" || return 14
+                    mode=down_only
+                    rc=8 ;;
+                *) return 14 ;;
+            esac
         fi
     else
         clear_uplink_police "$iface" "$cid" && tc_reset_rate "$IFB_IFACE" "$cid" || return 14

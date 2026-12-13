@@ -98,6 +98,57 @@ if test_rate 10 2 &&
 else test_fail "只挂一族、读回失败或残留双重限速"; fi
 mock_teardown
 
+for family in v4 v6 invalid6 qdisc; do
+    test_start "police 外层 set_limit：$family 读取异常保留双向旧策略，重试成功后再更新"
+    police_env
+    ingress="$HNC_DIR/tc-wlan2.ingress"
+    marker="$HNC_DIR/run/tc_police_wlan2.5.5"
+    if test_rate 10 2 && grep -qx LIMIT_APPLY_MODE=full_police "$HNC_DIR/out" &&
+        grep -q 'pref 5305 ' "$ingress" && cp "$ingress" "$ingress.old" &&
+        cp "$marker" "$marker.old" && cp "$HNC_DIR/tc-ifb0.rate" "$HNC_DIR/before-ifb"; then
+        # 无 MAC 提示时先读 IPv4，已知 MAC 时直接读 IPv6。
+        case "$family" in
+            v4) echo '{}' > "$HNC_DIR/data/devices.json"; touch "$HNC_DIR/tc-neigh-denied" ;;
+            v6) touch "$HNC_DIR/tc-neigh-denied" ;;
+            invalid6) echo '2408:::55 dev wlan2 lladdr aa:bb:cc:00:00:05 REACHABLE' > "$HNC_DIR/tc-neigh6" ;;
+            qdisc)
+                # 邻居核对完才注入一次失败，第二次即可读。不能让错误路径又走主动清理。
+                mv "$MOCK_BIN_DIR/tc" "$MOCK_BIN_DIR/tc.original"
+                { echo "#!$HNC_TEST_SH"; cat <<'TC_FIRST'
+if [ "$*" = 'qdisc show dev wlan2' ] && [ ! -e "$HNC_DIR/failed-read" ] &&
+    grep -q '^ip|-6 neigh show dev wlan2' "$MOCK_LOG"; then
+    touch "$HNC_DIR/failed-read"
+    exit 2
+fi
+exec "${0%/*}/tc.original" "$@"
+TC_FIRST
+                } > "$MOCK_BIN_DIR/tc"
+                chmod +x "$MOCK_BIN_DIR/tc" ;;
+        esac
+        : > "$MOCK_LOG"
+        rc=0
+        test_rate 11 3 || rc=$?
+        if [ "$rc" != 14 ] || { [ "$family" = qdisc ] && [ ! -e "$HNC_DIR/failed-read" ]; } ||
+            grep -Eq '^LIMIT_(VERIFY|APPLY_MODE)=' "$HNC_DIR/out" ||
+            grep -Eq '^tc\|(filter|class|qdisc) (del|add|change|replace) ' "$MOCK_LOG" ||
+            ! cmp -s "$ingress.old" "$ingress" || ! cmp -s "$marker.old" "$marker" ||
+            ! cmp -s "$HNC_DIR/before-ifb" "$HNC_DIR/tc-ifb0.rate" ||
+            ! grep -qx 10000kbit "$HNC_DIR/tc-wlan2.rate"; then
+            test_fail "查询失败后降级或改写规则 rc=$rc $(cat "$HNC_DIR/out")"
+        else
+            rm -f "$HNC_DIR/tc-neigh-denied"
+            echo "2408:8000::55 dev wlan2 lladdr aa:bb:cc:00:00:05 REACHABLE" > "$HNC_DIR/tc-neigh6"
+            if HNC_CLIENT_MAC=aa:bb:cc:00:00:05 test_rate 11 3 &&
+                grep -qx LIMIT_APPLY_MODE=full_police "$HNC_DIR/out" &&
+                grep -qx LIMIT_VERIFY=verified "$HNC_DIR/out" &&
+                grep -qx 11000kbit "$HNC_DIR/tc-wlan2.rate" &&
+                grep -q 'rate 3000kbit' "$ingress" && grep -q 'pref 5305 ' "$ingress"; then test_pass
+            else test_fail "邻居读取恢复后未完成双向更新"; fi
+        fi
+    else test_fail "双向初始策略未建立"; fi
+    mock_teardown
+done
+
 for failure in mismatch ipv6 u32; do
     test_start "police $failure：不能用仅 fw 或缺一族宣称上传成功"
     police_env

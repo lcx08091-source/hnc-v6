@@ -59,6 +59,28 @@ lr_ticket() {
     : > "$lr_pending"
 }
 
+test_start "限速恢复：police 查询失败不可写成上行零，恢复后按原双向配置重放"
+lr_env
+tc_state_caps false police
+echo "2408:8000::55 dev wlan2 lladdr $lr_mac REACHABLE" > "$HNC_DIR/tc-neigh6"
+touch "$HNC_DIR/tc-wlan2.no-redirect"
+lr_ing="$HNC_DIR/tc-wlan2.ingress"
+if lr_act limit 10 2 && lr_done && grep -q 'pref 5305 ' "$lr_ing" &&
+    cp "$lr_ing" "$lr_ing.saved" && cp "$lr_rules" "$lr_rules.saved" &&
+    touch "$HNC_DIR/tc-neigh-denied" &&
+    ! lr_act limit 11 3 && echo "$lr_out" | grep -q 'limit_repair_pending=1' &&
+    cmp -s "$lr_rules" "$lr_rules.saved" && cmp -s "$lr_ing" "$lr_ing.saved" &&
+    grep -qx 10000kbit "$HNC_DIR/tc-wlan2.rate" &&
+    [ -f "$lr_pending" ] && [ -f "$lr_file" ] &&
+    rm "$HNC_DIR/tc-neigh-denied" && lr_wd && lr_done &&
+    grep -qx 10000kbit "$HNC_DIR/tc-wlan2.rate" &&
+    grep -q 'pref 5305 ' "$lr_ing" && grep -q 'rate 2000kbit' "$lr_ing" &&
+    cmp -s "$lr_rules" "$lr_rules.saved" &&
+    lr_act limit 11 3 && lr_done && grep -qx 11000kbit "$HNC_DIR/tc-wlan2.rate" &&
+    grep -q 'rate 3000kbit' "$lr_ing"; then test_pass
+else test_fail "上行意图丢失，或未恢复已提交的双向限速 $lr_out"; fi
+mock_teardown
+
 test_start "限速恢复：首次保存失败就地清除未提交的双向队列与分类器"
 lr_env
 lr_store_failure
