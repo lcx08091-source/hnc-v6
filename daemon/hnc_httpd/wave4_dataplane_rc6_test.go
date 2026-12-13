@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -456,15 +457,13 @@ func TestWave4BackupGuardsAndTun0Execution(t *testing.T) {
 		v6ExecTun0IptCmdFn = origIptCmd
 		v6Tun0ForceDataplane = origForce
 		globalV6MultiIface.tun0ApplyMu.Lock()
-		globalV6MultiIface.appliedTun0Subnets = nil
-		globalV6MultiIface.lastTun0MangleDigest = ""
-		globalV6MultiIface.tun0MangleActive = false
+		globalV6MultiIface.tun0BootCleaned = false
 		globalV6MultiIface.tun0ApplyMu.Unlock()
 	}()
 
 	var mu sync.Mutex
 	var ipCmds []string
-	var iptCmds []string
+	table := &tun0Fixture{t: t, chains: map[string][]string{}}
 	var restoredPayloads []string
 	liveRules := []string{"0:\tfrom all lookup local", "10500:\tfrom all uidrange 0-99999 lookup tun0"}
 	chainExists := false
@@ -506,54 +505,19 @@ func TestWave4BackupGuardsAndTun0Execution(t *testing.T) {
 		}
 		mu.Lock()
 		restoredPayloads = append(restoredPayloads, s)
-		chainExists = true
+		e := table.restore(payload)
+		chainExists = len(table.chains) > 0
 		mu.Unlock()
-		return nil
+		return e
 	}
 	v6ExecTun0IptCmdFn = func(args ...string) (string, error) {
-		line := strings.Join(args, " ")
 		mu.Lock()
 		defer mu.Unlock()
-		iptCmds = append(iptCmds, line)
-		switch line {
-		case "-t mangle -L HNC_TUN_GUARD -n":
-			if !chainExists {
-				return "", errors.New("No chain/target/match by that name")
-			}
-			return "Chain HNC_TUN_GUARD", nil
-		case "-t mangle -C FORWARD -j HNC_TUN_GUARD":
-			if !fwdLinked {
-				return "", errors.New("missing")
-			}
-			return "", nil
-		case "-t mangle -I FORWARD 1 -j HNC_TUN_GUARD":
-			fwdLinked = true
-			return "", nil
-		case "-t mangle -D FORWARD -j HNC_TUN_GUARD":
-			if !fwdLinked {
-				return "", errors.New("missing")
-			}
-			fwdLinked = false
-			return "", nil
-		case "-t mangle -C PREROUTING -j HNC_TUN_GUARD":
-			if !preLinked {
-				return "", errors.New("missing")
-			}
-			return "", nil
-		case "-t mangle -I PREROUTING 1 -j HNC_TUN_GUARD":
-			preLinked = true
-			return "", nil
-		case "-t mangle -D PREROUTING -j HNC_TUN_GUARD":
-			if !preLinked {
-				return "", errors.New("missing")
-			}
-			preLinked = false
-			return "", nil
-		case "-t mangle -X HNC_TUN_GUARD":
-			chainExists = false
-			return "", nil
-		}
-		return "", nil
+		out, e := table.ipt(args...)
+		chainExists = len(table.chains) > 0
+		fwdLinked = slices.Contains(table.hooks, "-A FORWARD -j HNC_TUN_GUARD")
+		preLinked = slices.Contains(table.hooks, "-A PREROUTING -j HNC_TUN_LOCAL")
+		return out, e
 	}
 
 	// 第 1 次对账: tun0 + wlan2 + rndis0 在线 -> 下发 8960/8961 私网绕行规则与 HNC_TUN_GUARD

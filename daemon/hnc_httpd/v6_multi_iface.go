@@ -112,13 +112,10 @@ type v6MultiIfaceEngine struct {
 	fastlaneInstalls atomic.Uint64
 	tun0GuardChecks  atomic.Uint64
 
-	mu                   sync.RWMutex
-	lastSnap             V6MultiIfaceSnapshot
-	tun0ApplyMu          sync.Mutex
-	appliedTun0Subnets   map[string]int
-	lastTun0MangleDigest string
-	tun0MangleActive     bool
-	tun0BootCleaned      bool
+	mu              sync.RWMutex
+	lastSnap        V6MultiIfaceSnapshot
+	tun0ApplyMu     sync.Mutex
+	tun0BootCleaned bool
 }
 
 var globalV6MultiIface = &v6MultiIfaceEngine{}
@@ -717,29 +714,38 @@ func buildTun0AntiLoopPlanDetail(
 		// HNC 全栈严格只写 [31:16] 0xffff0000, 低 16 位 [15:0] 100% 留给 Android netd / Clash / WireGuard 绕行标记!
 		Low16MarkSafe: true,
 	}
-	if !plan.VPNActive || len(downstreams) == 0 {
+	if !plan.VPNActive || len(downstreams) == 0 || len(subnets) == 0 {
 		return plan
 	}
 
+	routes, routeErr := parseTun0Routes(existingIPRules)
+	if rulesKnown && routeErr != nil {
+		rulesKnown = false
+		plan.IPRulesKnown = false
+		plan.IPRulesReason = "ip_rule_malformed"
+	}
 	if !rulesKnown {
 		plan.LoopRiskDetected = true
 		plan.LoopRiskReasons = append(plan.LoopRiskReasons,
 			fmt.Sprintf("VPN 接口(%s)在线但无法读取系统 ip rule 策略路由表（%s），无法确认热点网段前置直连绕行是否就绪", strings.Join(vpnIfaces, ","), plan.IPRulesReason))
 	}
 
-	joinedRules := strings.Join(existingIPRules, "\n")
-	pref := v6Tun0BypassRulePrefBase
+	if rulesKnown {
+		specs, err := routes.specs(subnets, nil)
+		if err != nil {
+			plan.LoopRiskDetected = true
+			plan.LoopRiskReasons = append(plan.LoopRiskReasons, "热点网段或可用的前置直连优先级不足，无法安全安装完整策略")
+		} else {
+			plan.IPRuleSpecs = specs
+		}
+	}
 	for _, sub := range subnets {
-		hasBypass := strings.Contains(joinedRules, "to "+sub+" lookup main") ||
-			strings.Contains(joinedRules, "to "+sub+" lookup local_network")
+		_, hasBypass := routes.direct[sub]
 		if rulesKnown && !hasBypass {
 			plan.LoopRiskDetected = true
 			plan.LoopRiskReasons = append(plan.LoopRiskReasons,
 				fmt.Sprintf("VPN 接口(%s)在线但 ip rule 缺少目的网段 %s 的前置直连绕行规则，回包易误入 tun0 形成路由环路", strings.Join(vpnIfaces, ","), sub))
 		}
-		plan.IPRuleSpecs = append(plan.IPRuleSpecs,
-			fmt.Sprintf("ip -4 rule add pref %d to %s lookup main", pref, sub))
-		pref++
 	}
 
 	clampMSS := v6Tun0SafeClampMSS
@@ -764,7 +770,7 @@ func buildTun0AntiLoopPlanDetail(
 		// 严防下游接口发往本机网关自身的包被策略路由重投进 tun0
 		if ds.GatewayIPv4 != "" {
 			plan.MangleGuardRules = append(plan.MangleGuardRules,
-				fmt.Sprintf("-A HNC_TUN_GUARD -i %s -d %s/32 -j ACCEPT", ds.Name, ds.GatewayIPv4))
+				fmt.Sprintf("-A HNC_TUN_LOCAL -i %s -d %s/32 -j ACCEPT", ds.Name, ds.GatewayIPv4))
 		}
 	}
 	return plan
@@ -1036,239 +1042,6 @@ func execTun0IptCmdOS(args ...string) (string, error) {
 	return strings.TrimSpace(out), err
 }
 
-type tun0ManagedRuleEntry struct {
-	pref   int
-	subnet string
-}
-
-// parseManagedTun0BypassRules 仅提取落在 [8960..8975] 优先级区间、不触碰 fwmark/uidrange、
-// 且指向热点私有 IPv4 网段 lookup main 的 HNC 托管绕行规则。
-func parseManagedTun0BypassRules(lines []string) []tun0ManagedRuleEntry {
-	var out []tun0ManagedRuleEntry
-	for _, raw := range lines {
-		ln := strings.TrimSpace(raw)
-		if ln == "" || strings.Contains(ln, "fwmark") || strings.Contains(ln, "uidrange") {
-			continue
-		}
-		colon := strings.IndexByte(ln, ':')
-		if colon <= 0 {
-			continue
-		}
-		pref, err := strconv.Atoi(strings.TrimSpace(ln[:colon]))
-		if err != nil || pref < v6Tun0BypassRulePrefBase || pref > v6Tun0BypassRulePrefMax {
-			continue
-		}
-		rest := strings.Fields(ln[colon+1:])
-		var toSpec string
-		hasLookupMain := false
-		for i := 0; i < len(rest); i++ {
-			if rest[i] == "to" && i+1 < len(rest) {
-				toSpec = rest[i+1]
-				i++
-			} else if (rest[i] == "lookup" || rest[i] == "table") && i+1 < len(rest) && rest[i+1] == "main" {
-				hasLookupMain = true
-				i++
-			}
-		}
-		if !hasLookupMain || toSpec == "" {
-			continue
-		}
-		if normSub, _, _, ok := v6NormalizeSubnetV4(toSpec); ok {
-			out = append(out, tun0ManagedRuleEntry{pref: pref, subnet: normSub})
-		}
-	}
-	return out
-}
-
-func liveIPRulesContainTun0Bypass(lines []string, pref int, subnet string) bool {
-	prefPrefix := strconv.Itoa(pref) + ":"
-	wantMain := "to " + subnet + " lookup main"
-	wantTableMain := "to " + subnet + " table main"
-	wantLocalNet := "to " + subnet + " lookup local_network"
-	for _, raw := range lines {
-		ln := strings.TrimSpace(raw)
-		if strings.Contains(ln, wantLocalNet) {
-			return true
-		}
-		if strings.HasPrefix(ln, prefPrefix) && (strings.Contains(ln, wantMain) || strings.Contains(ln, wantTableMain)) {
-			return true
-		}
-	}
-	return false
-}
-
-// syncTun0GuardDataplane 在 globalV6MultiIface.mu 锁外幂等同步/清理本机 tun0 防环路策略路由与 HNC_TUN_GUARD 钳制链。
-// 严格保护低 16 位 skb->mark (0x0000ffff) 零触碰，且所有子进程通过 subprocEnvWithFallbackPath 继承完整 Android BOOTCLASSPATH。
-func syncTun0GuardDataplane(plan *V6Tun0GuardPlan, existingRules []string) error {
-	globalV6MultiIface.tun0ApplyMu.Lock()
-	defer globalV6MultiIface.tun0ApplyMu.Unlock()
-
-	if globalV6MultiIface.appliedTun0Subnets == nil {
-		globalV6MultiIface.appliedTun0Subnets = make(map[string]int)
-	}
-	if plan != nil {
-		plan.Low16MarkSafe = true
-	}
-
-	liveManaged := parseManagedTun0BypassRules(existingRules)
-	wantActive := plan != nil && plan.VPNActive && len(plan.ProtectedSubnets) > 0 &&
-		(len(plan.IPRuleSpecs) > 0 || len(plan.MangleGuardRules) > 0)
-
-	if !wantActive {
-		delSeen := make(map[string]bool)
-		delRule := func(pref int, sub string) {
-			if pref < v6Tun0BypassRulePrefBase || pref > v6Tun0BypassRulePrefMax || sub == "" {
-				return
-			}
-			k := strconv.Itoa(pref) + "|" + sub
-			if delSeen[k] {
-				return
-			}
-			delSeen[k] = true
-			if v6ExecTun0IPCmdFn != nil {
-				_, _ = v6ExecTun0IPCmdFn("-4", "rule", "del", "pref", strconv.Itoa(pref), "to", sub, "lookup", "main")
-			}
-		}
-		for sub, pref := range globalV6MultiIface.appliedTun0Subnets {
-			delRule(pref, sub)
-		}
-		for _, lm := range liveManaged {
-			delRule(lm.pref, lm.subnet)
-		}
-		clear(globalV6MultiIface.appliedTun0Subnets)
-
-		if (globalV6MultiIface.tun0MangleActive || !globalV6MultiIface.tun0BootCleaned) && v6ExecTun0IptCmdFn != nil {
-			if _, lErr := v6ExecTun0IptCmdFn("-t", "mangle", "-L", v6Tun0GuardChainName, "-n"); lErr == nil {
-				for range 4 {
-					if _, dErr := v6ExecTun0IptCmdFn("-t", "mangle", "-D", "FORWARD", "-j", v6Tun0GuardChainName); dErr != nil {
-						break
-					}
-				}
-				for range 4 {
-					if _, dErr := v6ExecTun0IptCmdFn("-t", "mangle", "-D", "PREROUTING", "-j", v6Tun0GuardChainName); dErr != nil {
-						break
-					}
-				}
-				_, _ = v6ExecTun0IptCmdFn("-t", "mangle", "-F", v6Tun0GuardChainName)
-				_, _ = v6ExecTun0IptCmdFn("-t", "mangle", "-X", v6Tun0GuardChainName)
-			}
-			globalV6MultiIface.tun0MangleActive = false
-			globalV6MultiIface.lastTun0MangleDigest = ""
-			globalV6MultiIface.tun0BootCleaned = true
-		}
-		return nil
-	}
-
-	// 1. 构建当前活跃下游私有网段的目标 pref 映射 [8960..8975]
-	wantPrefBySub := make(map[string]int, len(plan.ProtectedSubnets))
-	orderedSubs := make([]string, 0, len(plan.ProtectedSubnets))
-	for i, rawSub := range plan.ProtectedSubnets {
-		normSub, _, _, ok := v6NormalizeSubnetV4(rawSub)
-		if !ok {
-			continue
-		}
-		pref := v6Tun0BypassRulePrefBase + i
-		if pref > v6Tun0BypassRulePrefMax {
-			break
-		}
-		if _, exists := wantPrefBySub[normSub]; !exists {
-			wantPrefBySub[normSub] = pref
-			orderedSubs = append(orderedSubs, normSub)
-		}
-	}
-
-	// 2. 先清理已下线网段或槽位漂移的旧 ip rule
-	delStaleSeen := make(map[string]bool)
-	delStale := func(pref int, sub string) {
-		k := strconv.Itoa(pref) + "|" + sub
-		if delStaleSeen[k] {
-			return
-		}
-		delStaleSeen[k] = true
-		if v6ExecTun0IPCmdFn != nil {
-			_, _ = v6ExecTun0IPCmdFn("-4", "rule", "del", "pref", strconv.Itoa(pref), "to", sub, "lookup", "main")
-		}
-	}
-	for sub, oldPref := range globalV6MultiIface.appliedTun0Subnets {
-		if wantPref, ok := wantPrefBySub[sub]; !ok || wantPref != oldPref {
-			delStale(oldPref, sub)
-			delete(globalV6MultiIface.appliedTun0Subnets, sub)
-		}
-	}
-	for _, lm := range liveManaged {
-		if wantPref, ok := wantPrefBySub[lm.subnet]; !ok || wantPref != lm.pref {
-			delStale(lm.pref, lm.subnet)
-		}
-	}
-
-	// 3. 幂等补齐缺失的热点私有网段前置直连绕行规则
-	var applyErrs []string
-	allRulesReady := true
-	for _, sub := range orderedSubs {
-		pref := wantPrefBySub[sub]
-		if liveIPRulesContainTun0Bypass(existingRules, pref, sub) {
-			globalV6MultiIface.appliedTun0Subnets[sub] = pref
-			continue
-		}
-		if v6ExecTun0IPCmdFn != nil {
-			out, err := v6ExecTun0IPCmdFn("-4", "rule", "add", "pref", strconv.Itoa(pref), "to", sub, "lookup", "main")
-			if err != nil && !strings.Contains(strings.ToLower(out), "file exists") {
-				allRulesReady = false
-				applyErrs = append(applyErrs, fmt.Sprintf("ip rule add %s: %v", sub, err))
-				continue
-			}
-			globalV6MultiIface.appliedTun0Subnets[sub] = pref
-		}
-	}
-	if allRulesReady && len(orderedSubs) > 0 {
-		plan.LoopRiskDetected = false
-	}
-
-	// 4. 幂等原子加载 *mangle HNC_TUN_GUARD (TCPMSS clamp + 网关自身直通保护, 绝不改写 0x0000ffff mark)
-	for _, r := range plan.MangleGuardRules {
-		if strings.Contains(strings.ToLower(r), "0x0000ffff") || strings.Contains(strings.ToLower(r), "--set-mark") {
-			return errors.New("forbidden low-16-bit mark mutation in HNC_TUN_GUARD")
-		}
-	}
-	snippet := BuildTun0GuardRestoreSnippet(*plan)
-	digest := string(snippet)
-	if (!globalV6MultiIface.tun0MangleActive || globalV6MultiIface.lastTun0MangleDigest != digest) && v6ExecTun0IptRestoreFn != nil {
-		if err := v6ExecTun0IptRestoreFn(snippet); err != nil {
-			applyErrs = append(applyErrs, fmt.Sprintf("iptables-restore HNC_TUN_GUARD: %v", err))
-		} else {
-			hooksOK := true
-			if v6ExecTun0IptCmdFn != nil {
-				if _, cErr := v6ExecTun0IptCmdFn("-t", "mangle", "-C", "FORWARD", "-j", v6Tun0GuardChainName); cErr != nil {
-					if _, iErr := v6ExecTun0IptCmdFn("-t", "mangle", "-I", "FORWARD", "1", "-j", v6Tun0GuardChainName); iErr != nil {
-						if _, aErr := v6ExecTun0IptCmdFn("-t", "mangle", "-A", "FORWARD", "-j", v6Tun0GuardChainName); aErr != nil {
-							hooksOK = false
-							applyErrs = append(applyErrs, fmt.Sprintf("iptables link FORWARD -> %s: %v", v6Tun0GuardChainName, aErr))
-						}
-					}
-				}
-				if _, cErr := v6ExecTun0IptCmdFn("-t", "mangle", "-C", "PREROUTING", "-j", v6Tun0GuardChainName); cErr != nil {
-					if _, iErr := v6ExecTun0IptCmdFn("-t", "mangle", "-I", "PREROUTING", "1", "-j", v6Tun0GuardChainName); iErr != nil {
-						if _, aErr := v6ExecTun0IptCmdFn("-t", "mangle", "-A", "PREROUTING", "-j", v6Tun0GuardChainName); aErr != nil {
-							hooksOK = false
-							applyErrs = append(applyErrs, fmt.Sprintf("iptables link PREROUTING -> %s: %v", v6Tun0GuardChainName, aErr))
-						}
-					}
-				}
-			}
-			if hooksOK {
-				globalV6MultiIface.lastTun0MangleDigest = digest
-				globalV6MultiIface.tun0MangleActive = true
-				globalV6MultiIface.tun0BootCleaned = true
-			}
-		}
-	}
-
-	if len(applyErrs) > 0 {
-		return errors.New(strings.Join(applyErrs, "; "))
-	}
-	return nil
-}
-
 // ReconcileMultiDownstreamV6 自动探测全部活跃下游接口(wlan1+wlan2+ap0+rndis0/ncm0),
 // 同步本机 tun0 防环路策略路由与 HNC_TUN_GUARD 链, 并在每个需要整形的三层下游口上幂等确保 HTB 根树与 1:fffe 2.5Gbps 局域网互传直通类就绪。
 func (s *server) ReconcileMultiDownstreamV6() (V6MultiIfaceSnapshot, error) {
@@ -1288,18 +1061,27 @@ func (s *server) reconcileMultiDownstreamV6(locked bool) (V6MultiIfaceSnapshot, 
 	if s != nil {
 		hncDir = s.hncDir
 	}
+	native := useNativeDataplane(hncDir)
+	if !locked && (native || v6Tun0ForceDataplane) {
+		unlock, err := acquireNativeDataplaneLock(hncDir, "multi_iface")
+		if err != nil {
+			return V6MultiIfaceSnapshot{}, err
+		}
+		defer unlock()
+	}
 	inputs := v6CollectProbeInputsFn(hncDir)
 	snap, liveRules := analyzeMultiInterfacesWithLiveRulesDetail(inputs, preferred)
-	native := useNativeDataplane(hncDir)
 	if !native && !v6Tun0ForceDataplane {
 		return snap, nil
 	}
-	if !locked {
-		unlock, err := acquireNativeDataplaneLock(hncDir, "multi_iface")
-		if err != nil {
+	if tun0Pending(hncDir) {
+		if err := finishTun0CleanupLocked(hncDir); err != nil {
 			return snap, err
 		}
-		defer unlock()
+		if cleanupRulesSuppressed(hncDir) {
+			return snap, nil
+		}
+		snap, liveRules = analyzeMultiInterfacesWithLiveRulesDetail(inputs, preferred)
 	}
 	if native {
 		RefreshDataplaneTierIfNeeded(hncDir, snap.PrimaryDownstream)
@@ -1314,19 +1096,13 @@ func (s *server) reconcileMultiDownstreamV6(locked bool) (V6MultiIfaceSnapshot, 
 	}
 
 	var errs []string
-	if err := syncTun0GuardDataplane(&snap.Tun0Guard, liveRules); err != nil {
-		errs = append(errs, "tun0_guard: "+err.Error())
+	tunErr := syncTun0GuardDataplane(hncDir, &snap, liveRules, false)
+	if tunErr != nil {
+		errs = append(errs, "tun0_guard: "+tunErr.Error())
 	}
 	globalV6MultiIface.mu.Lock()
 	globalV6MultiIface.lastSnap = snap
 	globalV6MultiIface.mu.Unlock()
-
-	if len(snap.ManagedDownstreams) == 0 {
-		if len(errs) > 0 {
-			return snap, fmt.Errorf("multi-iface reconcile partial errors: %s", strings.Join(errs, "; "))
-		}
-		return snap, nil
-	}
 
 	var allSubnets []string
 	for _, ds := range snap.ManagedDownstreams {
@@ -1341,6 +1117,9 @@ func (s *server) reconcileMultiDownstreamV6(locked bool) (V6MultiIfaceSnapshot, 
 			errs = append(errs, ds.Name+": "+err.Error())
 		}
 	}
+	if tunErr != nil && len(errs) == 1 {
+		return snap, fmt.Errorf("%w: %w", errTun0Partial, tunErr)
+	}
 	if len(errs) > 0 {
 		return snap, fmt.Errorf("multi-iface reconcile partial errors: %s", strings.Join(errs, "; "))
 	}
@@ -1350,7 +1129,15 @@ func (s *server) reconcileMultiDownstreamV6(locked bool) (V6MultiIfaceSnapshot, 
 // BuildTun0GuardRestoreSnippet 生成供 iptables-restore --noflush 增量提交的 HNC_TUN_GUARD 链载荷。
 func BuildTun0GuardRestoreSnippet(plan V6Tun0GuardPlan) []byte {
 	var buf bytes.Buffer
-	buf.WriteString("*mangle\n:HNC_TUN_GUARD - [0:0]\n")
+	buf.WriteString("*mangle\n")
+	for _, h := range tun0Hooks {
+		for _, line := range plan.MangleGuardRules {
+			if strings.HasPrefix(line, "-A "+h.name+" ") {
+				fmt.Fprintf(&buf, ":%s - [0:0]\n", h.name)
+				break
+			}
+		}
+	}
 	for _, rule := range plan.MangleGuardRules {
 		buf.WriteString(rule)
 		buf.WriteByte('\n')
@@ -1367,6 +1154,7 @@ func (s *server) apiV6MultiIface(w http.ResponseWriter, r *http.Request) {
 	}
 	preferred := s.currentHotspotIface()
 	snap := analyzeMultiInterfacesWithLiveRules(CollectLiveIfaceProbeInputs(s.hncDir), preferred)
+	verifyTun0Snapshot(s.hncDir, &snap.Tun0Guard)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"snapshot": snap,

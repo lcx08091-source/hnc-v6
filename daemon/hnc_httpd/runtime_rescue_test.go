@@ -121,18 +121,24 @@ func TestRescuePendingWrites620(t *testing.T) {
 func TestRescueOnlyEntry620(t *testing.T) {
 	if dir := os.Getenv("HNC_TEST_RESCUE_ROOT620"); dir != "" {
 		os.Args = []string{"hnc_httpd", "-hnc-dir", dir, "-rescue-run"}
+		if extra := os.Getenv("HNC_TEST_RESCUE_ARG620"); extra != "" {
+			os.Args = append(os.Args, extra)
+		}
 		main()
 		return
 	}
 	dir := controlScript620(t, "exit 0")
 	source := dir + "/run/apk_domains.json"
 	writeFileT(t, source, `{"ok":true}`)
-	invoke := func(want int) {
+	invoke := func(want int, extra ...string) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRescueOnlyEntry620$")
 		cmd.Env = append(os.Environ(), "HNC_TEST_RESCUE_ROOT620="+dir)
+		if len(extra) != 0 {
+			cmd.Env = append(cmd.Env, "HNC_TEST_RESCUE_ARG620="+extra[0])
+		}
 		out, e := cmd.CombinedOutput()
 		var ee *exec.ExitError
 		if (want == 0 && e != nil) || (want != 0 && (!errors.As(e, &ee) || ee.ExitCode() != want)) {
@@ -146,6 +152,9 @@ func TestRescueOnlyEntry620(t *testing.T) {
 	defer lock.Close()
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
+	}
+	for _, arg := range []string{"-cleanup-tun0", "-recover-backup", "-rollback-config=restore", "unexpected"} {
+		invoke(65, arg)
 	}
 	invoke(75)
 	if _, err := os.Stat(source); err != nil {
