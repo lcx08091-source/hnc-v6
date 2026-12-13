@@ -17,7 +17,7 @@ elif ! _l620_log=$(cc -std=c11 -O2 -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 \
     test_fail "$_l620_log"
 else
     _l620_failed=""
-    for _l620_case in counter marker lock alias pid log fifo guard owner; do
+    for _l620_case in counter marker lock alias pid log fifo guard owner adj; do
         _l620_home="$_l620_dir/$_l620_case"
         mkdir -p "$_l620_home/run" "$_l620_home/logs" "$_l620_home/proc" "$_l620_home/bin"
         if ! _l620_log=$(cd "$_l620_home" && timeout 2 ../check "$_l620_case" 2>&1); then

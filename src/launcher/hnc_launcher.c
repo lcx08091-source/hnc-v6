@@ -196,13 +196,27 @@ static void log_msg(const char *fmt, ...)
 
 /* ─── 文件操作与进程加固 helpers ───────────────────────────────────── */
 
-static void set_oom_score_adj(const char *val)
+/* procfs 将每次写入解释为一个完整数值。短写后不能单独追加数字后缀。 */
+static int set_oom_score_adj(const char *val)
 {
-	int fd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+	int fd;
+	do {
+		fd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+	} while (fd < 0 && errno == EINTR);
 	if (fd < 0)
-		return;
-	(void)write(fd, val, strlen(val));
-	close(fd);
+		return -1;
+	const size_t len = strlen(val);
+	ssize_t n;
+	do {
+		n = write(fd, val, len);
+	} while (n < 0 && errno == EINTR);
+	if (n < 0 || (size_t)n != len) {
+		int err = n < 0 ? errno : EIO;
+		close(fd);
+		errno = err;
+		return -1;
+	}
+	return close(fd);
 }
 
 static int write_pid_file(const char *path, pid_t pid)
@@ -851,7 +865,8 @@ static pid_t spawn_dpid(void)
 
 	if (pid == 0) {
 		/* 子进程恢复默认 oom_score_adj=0 (不继承守护进程 -900 免死金牌) */
-		set_oom_score_adj("0\n");
+		if (set_oom_score_adj("0\n") < 0)
+			log_msg("dpid oom_score_adj reset unavailable: errno=%d", errno);
 
 		struct sigaction sa_dfl;
 		sigset_t empty_mask;
@@ -1148,7 +1163,8 @@ int main(int argc, char **argv)
 	}
 
 	/* 守护进程自身写 oom_score_adj=-900 防 LMKD 误杀 (子进程在 fork 后重置为 0) */
-	set_oom_score_adj("-900\n");
+	if (set_oom_score_adj("-900\n") < 0)
+		log_msg("launcher oom_score_adj unavailable: errno=%d", errno);
 
 	if (install_signal_handlers() < 0) {
 		log_msg("failed to install signal handlers: errno=%d %s",

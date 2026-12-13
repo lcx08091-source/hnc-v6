@@ -1,4 +1,7 @@
 /* 仅用于测试。测试脚本会在编译前重写所有数据和进程路径。 */
+#ifndef _FORTIFY_SOURCE
+#define _FORTIFY_SOURCE 2
+#endif
 #include <assert.h>
 #include <sys/resource.h>
 #include <sys/types.h>
@@ -7,11 +10,49 @@ static pid_t fixture_fork(void) { return 93842; }
 #define main isolated_launcher_main
 #define kill fixture_kill
 #define syscall fixture_syscall
+#define write fixture_write
 #include "isolated_launcher.c"
+#undef write
 #undef fork
 #undef main
 #undef kill
 #undef syscall
+
+extern ssize_t write(int fd, const void *buf, size_t size);
+static int adj_mode, adj_calls, adj_fd;
+ssize_t fixture_write(int fd, const void *buf, size_t size)
+{
+    if (!adj_mode)
+        return write(fd, buf, size);
+    adj_fd=fd;
+    adj_calls++;
+    if (adj_mode==1 && adj_calls==1) { errno=EINTR; return -1; }
+    if (adj_mode==2) return 1;
+    if (adj_mode==3) { errno=EACCES; return -1; }
+    return write(fd, buf, size);
+}
+
+static void check_adj(void)
+{
+    assert(mkdir("./proc/self",0700)==0);
+    assert(set_oom_score_adj("0\n")==-1 && errno==ENOENT);
+    FILE *f=fopen("./proc/self/oom_score_adj","w");
+    assert(f && fclose(f)==0);
+    adj_mode=1;
+    assert(set_oom_score_adj("-900\n")==0 && adj_calls==2);
+    assert(fcntl(adj_fd,F_GETFD)<0 && errno==EBADF);
+    f=fopen("./proc/self/oom_score_adj","r");
+    char buf[32];
+    assert(f && fgets(buf,sizeof(buf),f) && !strcmp(buf,"-900\n") && fclose(f)==0);
+    adj_mode=2;
+    adj_calls=0;
+    assert(set_oom_score_adj("-900\n")==-1 && errno==EIO && adj_calls==1);
+    assert(fcntl(adj_fd,F_GETFD)<0 && errno==EBADF);
+    adj_mode=3;
+    adj_calls=0;
+    assert(set_oom_score_adj("0\n")==-1 && errno==EACCES && adj_calls==1);
+    assert(fcntl(adj_fd,F_GETFD)<0 && errno==EBADF);
+}
 
 static int signals;
 static int pidfd_mode;
@@ -287,6 +328,7 @@ int main(int argc,char **argv)
     assert(argc == 2);
     g_log=stderr;
     if (!strcmp(argv[1],"counter")) check_counter();
+    else if (!strcmp(argv[1],"adj")) check_adj();
     else if (!strcmp(argv[1],"marker")) check_marker();
     else if (!strcmp(argv[1],"lock")) check_lock();
     else if (!strcmp(argv[1],"alias")) check_alias();
