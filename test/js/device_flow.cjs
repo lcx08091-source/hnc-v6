@@ -12,13 +12,17 @@ async function check(page, preview) {
   const base = 'http://hnc.invalid';
   const issues = [], posts = [];
   const ok = { ok: true, status: 'applied', steps: { down: 'applied', up: 'applied' } };
-  let answer = () => ok, devicesReply, flowReply;
+  let answer = () => ok, devicesReply, flowReply, firewallReply;
   const cuts = [];
   page.setDefaultTimeout(8000);
   page.on('pageerror', e => issues.push(String(e)));
   await page.route('**/*', async route => {
     const req = route.request();
     if (req.url() === base + '/') return route.fulfill({ path: preview, contentType: 'text/html; charset=utf-8' });
+    if (req.url() === base + '/api/local_apps/firewall' && firewallReply) {
+      assert.equal(req.method(), 'GET');
+      return route.fulfill({ json: firewallReply });
+    }
     if (req.url() === base + '/api/devices' && devicesReply) {
       assert.equal(req.method(), 'GET');
       return route.fulfill({ json: devicesReply });
@@ -474,6 +478,58 @@ async function check(page, preview) {
   await page.locator('[data-v6-act="scalpel-close"]').click();
   assert.deepEqual(issues, []);
   console.log('PASS 实时连接失效后缓存只读，恢复后仅提交所选完整记录，失败不隐藏原记录');
+
+  const uid = 14561, pkg = 'example.test.app';
+  const fw = (mode, sync_dirty = false) => ({ ok: true, sync_dirty, blocked_domains: [], uid_rules: [
+    { uid, pkg, mode, app_name: '测试应用', block_targets: ['198.51.100.16'] }
+  ] });
+  firewallReply = fw('block_all');
+  posts.length = 0;
+  await page.evaluate(({ uid, pkg }) => {
+    testToasts.length = 0;
+    const previous = req;
+    window.req = function (method, url, data, options) {
+      if (url === V6_API.localFirewall) return fetchReq(method, url, data, options);
+      if (url.startsWith(V6_API.scalpelFlows + '?')) return Promise.resolve({
+        readable: true, scope: 'host', host_readable: true, host_uid_readable: false, flows: []
+      });
+      return previous(...arguments);
+    };
+    V6.host.fwLoadedAt = 0;
+    V6.mutUntil.hostFw = 0;
+    v6OpenHostAppSheet(uid, pkg, '测试应用', false);
+    v6PauseHostAppSheetTimer();
+  }, { uid, pkg });
+  const picker = page.locator('#v6-host-fw-picker');
+  const allow = picker.locator('[data-fw-mode="allow"]');
+  const activeMode = () => picker.locator('.on').getAttribute('data-fw-mode');
+  await picker.locator('[data-fw-mode="block_all"].on').waitFor();
+  assert.match(await page.locator('#v6-host-sheet-flows').innerText(), /UID 归属/);
+  answer = () => { firewallReply = {}; return { ok: false, error: '无法应用' }; };
+  await allow.click();
+  await page.waitForFunction(() => !V6.host.fwSaving && testToasts.some(t => t[0].includes('无法应用')));
+  assert.equal(await picker.locator('.on').count(), 0);
+  assert.match(await page.locator('#v6-host-sheet-ips').innerText(), /请刷新/);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].action, 'self_firewall_set');
+  assert.equal(posts[0].params.mode, 'allow');
+  assert.equal(posts[0].params.block_targets, undefined);
+  firewallReply = fw('block_all');
+  await page.evaluate(() => v6LoadHostFirewall(true));
+  assert.equal(await activeMode(), 'block_all');
+  answer = () => { firewallReply = fw('allow', true); return { ok: true }; };
+  await allow.click();
+  await page.waitForFunction(() => !V6.host.fwSaving && testToasts.some(t => t[0].includes('同步尚未确认') && t[1] === 'warn'));
+  assert.equal(await activeMode(), 'allow');
+  assert.match(await page.locator('#v6-host-sheet-ips').innerText(), /待防火墙同步/);
+  answer = () => { firewallReply = fw('block_cleartext'); return { ok: true }; };
+  await picker.locator('[data-fw-mode="block_cleartext"]').click();
+  await page.waitForFunction(() => !V6.host.fwSaving && testToasts.some(t => t[0].includes('已保存「测试应用」')));
+  assert.equal(await activeMode(), 'block_cleartext');
+  assert.match(await page.locator('#v6-host-sheet-ips').innerText(), /198\.51\.100\.16/);
+  assert.equal(posts.length, 3);
+  assert.deepEqual(issues, []);
+  console.log('PASS 本机防火墙写入失败、复读失败、恢复、待同步与保留 IP 目标');
 
 }
 

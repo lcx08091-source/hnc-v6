@@ -1257,7 +1257,7 @@ cases['host-read-generation'] = async function () {
     ['power', 'v6LoadHostPower', 'apps'], ['privacy', 'v6LoadHostPrivacy', 'findings'],
     ['traffic', 'v6LoadHostTraffic', 'apps'], ['fw', 'v6LoadHostFirewall', 'uid_rules']
   ]) {
-    const reqOk = id => ({ ok: true, available: true, [field]: [{ id }], blocked_domains: [], summary: {}, device_summary: {} });
+    const reqOk = id => ({ ok: true, available: true, [field]: [{ id, uid: 14560, mode: 'block_cellular' }], blocked_domains: [], summary: {}, device_summary: {} });
     const state = () => V6.host[kind === 'fw' ? 'firewall' : kind];
     const older = h[name](false), newer = h[name](true);
     req.pop().resolve(reqOk(2)); await newer;
@@ -1266,6 +1266,11 @@ cases['host-read-generation'] = async function () {
     const bad = h[name](true);
     req.pop().resolve({});
     assert(await bad === null && V6.host[kind + 'Err'] && state()[field][0].id === 2, kind + ' 无效回包不能算刷新成功');
+    if (kind === 'fw') {
+      const invalid = h[name](true);
+      req.pop().resolve({ ...reqOk(4), uid_rules: [{ uid: 14560, mode: 'broken' }] });
+      assert(await invalid === null && state()[field][0].id === 2, '无效模式不可转换为放行');
+    }
     const deny = h[name](true);
     req.pop().resolve({ ...reqOk(4), available: false, reason_code: 'unavailable' });
     assert(await deny === null && V6.host[kind + 'Err'] && state()[field][0].id === 2, kind + ' 无权限时不丢失旧快照');
@@ -1321,6 +1326,107 @@ cases['flow-source-freshness'] = function () {
     assert(rejected, '不可见的来源不能展示空列表 ' + scope);
   }
   h.v6ValidateFlowReply({ ...sample, flows: [] }, 'host', true);
+};
+
+cases['host-firewall-rollback'] = async function () {
+  const uid = 14561, ip = '198.51.100.16', app = 'example.test.app';
+  const messages = [], posts = [], undo = [];
+  let available = true, dirty = false, mode = 'block_all', targets = [ip], error = true, drift = false;
+  const state = () => {
+    const rule = { uid, mode, pkg: app, block_targets: targets.slice() };
+    return { uid_map: { [uid]: rule }, uid_rules: [rule], uid_rule_count: 1, blocked_set: {}, blocked_domains: [], sync_dirty: dirty };
+  };
+  const V6 = { mutUntil: {}, host: { firewall: state(), fwLoadedAt: Date.now(), appSheet: {} } };
+  const names = ['v6CommitHostFirewall', 'v6SetHostUidFirewall', 'v6NormFwMode', 'v6HostUidMode', 'v6LookupHostUidRule', 'v6FwModeZh'];
+  const h = loadSafe(js('vector_v6'), names, {
+    V6, S: { page: 'stats' }, v6IsHostAppProtected: () => false, v6CleanHostRealPkg: x => x, num: Number, errText: e => e.message,
+    v6SyncHostLeakEventsBlocked: () => {}, v6PaintHostAppSheetFwButtons: () => {}, v6RefreshNavBadges: () => {},
+    toast: (text, tone) => messages.push([text, tone]), undoToast: (text, fn) => undo.push(fn), busyWhile: (el, p) => p,
+    v6LoadHostFirewall: async () => {
+      if (!available) return null;
+      V6.host.firewall = state();
+      return { ok: true, sync_dirty: dirty };
+    },
+    api: { action: async (act, p) => {
+      posts.push([act, p]);
+      if (error) { available = false; throw new Error('模拟执行失败'); }
+      if (!drift) mode = p.mode;
+      return { ok: true };
+    } }
+  });
+  const change = value => h.v6SetHostUidFirewall(uid, value, app, 'test', null, false);
+  await change('allow');
+  assert(V6.host.firewall.uid_map[uid].mode === 'block_all' && !undo.length, '操作失败并且重读失败，界面不可擅自改成放行');
+  error = false; available = true; dirty = true;
+  await change('allow');
+  assert(messages.at(-1)[1] === 'warn' && messages.at(-1)[0].includes('同步') && !undo.length, '未同步规则不能报告生效');
+  assert(posts[1][0] === 'self_firewall_set' && !('block_targets' in posts[1][1]), '切换模式不覆盖 IP 目标');
+  dirty = false; drift = true;
+  await change('block_all');
+  assert(messages.at(-1)[1] === 'warn' && !undo.length, '读回结果不匹配不能提示已保存');
+  drift = false;
+  await change('block_all');
+  assert(undo.length === 1 && V6.host.firewall.uid_map[uid].block_targets[0] === ip, '核验成功后允许撤销，保留旧地址');
+  await undo[0]();
+  assert(V6.host.firewall.uid_map[uid].mode === 'allow', '撤销须核验原始模式');
+  const count = posts.length;
+  await change('missing');
+  assert(posts.length === count, '非法模式不应降级为放行');
+};
+
+cases['host-firewall-owned-changes'] = async function () {
+  const uid = 14560, pkg = 'example.test.app', ip = '198.51.100.7', ip2 = '198.51.100.8';
+  let blocked = ['test.example'], targets = [ip, ip2], confirm = () => true, lock;
+  const make = () => {
+    const rule = { uid, mode: 'block_cellular', pkg, block_targets: targets.slice() };
+    return { uid_map: { [uid]: rule }, uid_rules: [rule], blocked_set: Object.fromEntries(blocked.map(d => [d, 1])), blocked_domains: blocked.slice() };
+  };
+  const V6 = { host: { firewall: make(), fwLoadedAt: Date.now() }, mutUntil: {} };
+  const messages = [], posts = [], undo = [];
+  const h = loadSafe(js('vector_v6'), [
+    'v6CommitHostFirewall', 'v6UnblockHostUidIp', 'v6ClearHostUidIps', 'v6BlockHostDomain', 'v6UnblockHostDomain', 'v6ClearHostFirewall'
+  ], {
+    V6, V6_API: {}, errText: e => e.message, busyWhile: (el, p) => p, document: { getElementById: () => null },
+    v6HostEventAppLabel: s => s, v6CleanHostRealPkg: x => x, v6ValidIp: () => true,
+    confirmSheet: async () => confirm(), toast: (m, t) => messages.push([m, t]), undoToast: (m, f) => undo.push(f),
+    v6LoadHostFirewall: async () => { if (lock) await lock; V6.host.firewall = make(); return { ok: true }; },
+    v6LoadLeakGuard: () => {},
+    api: {
+      post: async (url, p) => {
+        posts.push(p);
+        if (p.action === 'unblock') targets = targets.filter(x => x !== p.dst_host);
+        if (p.action === 'block') targets.push(p.dst_host);
+        return { ok: true };
+      },
+      action: async (act, p) => {
+        posts.push({ act, ...p });
+        if (act === 'self_dns_unblock') blocked = blocked.filter(x => x !== p.domain);
+        if (act === 'self_dns_block') blocked.push(p.domain);
+        if (act === 'self_firewall_set') targets = JSON.parse(p.block_targets);
+        return { ok: true };
+      }
+    }
+  });
+  await h.v6BlockHostDomain('test.example');
+  assert(!posts.length && !undo.length, '重复添加域名不生成可误删原规则的撤销');
+  let release;
+  lock = new Promise(resolve => { release = resolve; });
+  const adding = h.v6BlockHostDomain('new.example');
+  const duplicate = await h.v6BlockHostDomain('third.example');
+  release(); lock = null; await adding;
+  assert(!duplicate && posts.length === 1 && undo.length === 1 && blocked.length === 2, '并发提交不得相互覆盖');
+  await undo.pop()();
+  assert(blocked.join() === 'test.example', '域名撤销仅移除本次新增项');
+  await h.v6UnblockHostUidIp(uid, ip, pkg, 'test');
+  assert(targets.join() === ip2 && posts.at(-1).uid === uid && posts.at(-1).target_scope === 'host', '仅移除本机所选 UID 的一个 IP');
+  await undo.pop()();
+  assert(targets.includes(ip) && targets.includes(ip2) && posts.at(-1).force === false, '撤销应保留现有 IP 与安全确认');
+  await h.v6ClearHostUidIps(uid, pkg, 'test');
+  assert(!targets.length && posts.at(-1).mode === 'block_cellular', '清除 IP 不得更改应用模式');
+  const n = posts.length;
+  confirm = () => { blocked.push('late.example'); return true; };
+  await h.v6ClearHostFirewall(null);
+  assert(posts.length === n && messages.at(-1)[0].includes('已变化'), '清空确认后若规则已变，不得清空新增项');
 };
 
 async function main() {
