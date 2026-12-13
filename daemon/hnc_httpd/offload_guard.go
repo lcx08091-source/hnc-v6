@@ -76,6 +76,9 @@ func offloadFresh(g map[string]any, iface string, down bool, maxAge time.Duratio
 	if iface != "" && iface != asString(g["iface"]) {
 		return false
 	}
+	if idx, _ := toInt64(g["ifindex"]); idx > 0 && (!isValidHotspotIfaceName(iface) || int64(sysIfindex(iface)) != idx) {
+		return false
+	}
 	switch state {
 	case "ACTIVE", "IDLE", "NOMAP", "CAPABLE", "UNKNOWN", "SKIPPED":
 		return true

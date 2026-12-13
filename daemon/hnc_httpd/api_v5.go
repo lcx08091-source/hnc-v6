@@ -338,12 +338,14 @@ type offloadResp struct {
 	SampleAvailable bool           `json:"sample_available"`
 	SampleReason    string         `json:"sample_reason"`
 	iface           string
+	ifindex         int
 	checkedAt       time.Time
 }
 
 func offloadFromGuard(g map[string]any) offloadResp {
 	state := asString(g["offload_state"])
 	ts, _ := toInt64(g["last_check"])
+	idx, _ := toInt64(g["ifindex"])
 	available, ok := g["sample_available"].(bool)
 	if !ok {
 		available = state == "ACTIVE" || state == "IDLE"
@@ -353,7 +355,7 @@ func offloadFromGuard(g map[string]any) offloadResp {
 		reason = "legacy_sample"
 	}
 	return offloadResp{Detail: state, Active: state == "ACTIVE" && available, SampleAvailable: available,
-		SampleReason: reason, checkedAt: time.Unix(ts, 0), iface: asString(g["iface"])}
+		SampleReason: reason, checkedAt: time.Unix(ts, 0), iface: asString(g["iface"]), ifindex: int(idx)}
 }
 
 // 硬件节点与开关状态不证明有流量。提示仅来自当前热点的最新守护快照，绝不写入流量缓存。
@@ -426,7 +428,8 @@ func (s *server) apiOffloadStatus(w http.ResponseWriter, r *http.Request) {
 	iface, down := offloadBinding(s.hncDir)
 	g := readOffloadGuard(s.hncDir)
 	age := time.Since(resp.checkedAt)
-	if !ready || age > offloadSampleTTL || age < -5*time.Second || iface != resp.iface {
+	changed := resp.ifindex > 0 && (!isValidHotspotIfaceName(iface) || sysIfindex(iface) != resp.ifindex)
+	if !ready || changed || age > offloadSampleTTL || age < -5*time.Second || iface != resp.iface {
 		resp = offloadResp{Detail: "PENDING", SampleReason: "not_sampled"}
 	}
 	if down {
