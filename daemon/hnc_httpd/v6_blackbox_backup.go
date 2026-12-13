@@ -1710,8 +1710,8 @@ func checkRestoreHostEvidence(hncDir string, files map[string][]byte) error {
 		}
 	}
 	if raw := files["app_limits.json"]; raw != nil {
-		var af AppLimitFile
-		if err := json.Unmarshal(raw, &af); err != nil {
+		af, err := decodeAppLimits(raw)
+		if err != nil {
 			return err
 		}
 		for _, item := range af.Items {
@@ -1840,12 +1840,12 @@ func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error
 			}
 		}
 	case "app_limits.json":
-		var af AppLimitFile
-		if err := json.Unmarshal(canon, &af); err != nil {
+		af, err := decodeAppLimits(canon)
+		if err != nil {
 			return fmt.Errorf("app_limits.json: %w", err)
 		}
 		for _, it := range af.Items {
-			if it.MAC != strings.TrimSpace(it.MAC) || canonMAC(it.MAC) == "" || it.DownMbps > 0 && isBackupProtectedHostMAC(hncDir, canonMAC(it.MAC)) || !validAppID(it.AppID) || math.IsNaN(it.DownMbps) || it.DownMbps < 0 || it.DownMbps > 10000 {
+			if it.MAC != strings.TrimSpace(it.MAC) || it.DownMbps > 0 && isBackupProtectedHostMAC(hncDir, canonMAC(it.MAC)) {
 				return fmt.Errorf("app_limits.json: invalid item (%s, %s, %v)", it.MAC, it.AppID, it.DownMbps)
 			}
 		}
@@ -1987,6 +1987,11 @@ func ExportBackupBundle(hncDir string) (V6BackupBundle, error) {
 			canon, err = sanitizeBackupRulesJSON(canon)
 			if err != nil {
 				return V6BackupBundle{}, fmt.Errorf("cannot sanitize rules: %w", err)
+			}
+		}
+		if name == "app_limits.json" {
+			if err := validateBackupFileSemanticsWithDir(hncDir, name, canon); err != nil {
+				return V6BackupBundle{}, err
 			}
 		}
 		canonMap[name] = canon
@@ -2235,8 +2240,8 @@ func restoreBackupFiles(hncDir string, canonMap map[string][]byte, reload bool, 
 			raw = mergePreservedSensitiveRulesJSON(raw, rulesPath)
 		}
 		if name == "app_limits.json" {
-			var af AppLimitFile
-			if err := json.Unmarshal(raw, &af); err != nil {
+			af, err := decodeAppLimits(raw)
+			if err != nil {
 				return nil, err
 			}
 			formatted[backupTxnFlat] = appLimitFlatBytes(af)
@@ -2249,6 +2254,13 @@ func restoreBackupFiles(hncDir string, canonMap map[string][]byte, reload bool, 
 		}
 		buf.WriteByte('\n')
 		formatted[name] = buf.Bytes()
+		// 接近上限时，缩进可能将可用清单扩展成应用读取器甚至无法打开的文件。
+		if name == "app_limits.json" && buf.Len() > v6BackupMaxSingleFile {
+			if len(raw) > v6BackupMaxSingleFile {
+				return nil, errors.New("app_limits.json 超过备份上限")
+			}
+			formatted[name] = raw
+		}
 		if name != backupLocalCtlState {
 			restored = append(restored, name)
 		}

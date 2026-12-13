@@ -199,7 +199,13 @@ func readAppLimits(hncDir string) (AppLimitFile, error) {
 	if err != nil {
 		return AppLimitFile{}, err
 	}
-	return decodeAppLimits(b)
+	f, err := decodeAppLimits(b)
+	if err == nil {
+		for i := range f.Items {
+			f.Items[i].MAC = canonMAC(f.Items[i].MAC)
+		}
+	}
+	return f, err
 }
 
 // 缺省的旧字段允许沿用零值，显式 null 不能被当成关闭限速或版本 0。
@@ -228,9 +234,9 @@ func decodeAppLimits(b []byte) (AppLimitFile, error) {
 	seen := make(map[string]bool, len(f.Items))
 	for i := range f.Items {
 		it := &f.Items[i]
-		it.MAC = canonMAC(it.MAC)
-		key := appLimitOwnerKey(it.MAC, it.AppID)
-		if it.MAC == "" || !validAppID(it.AppID) || it.DownMbps < 0 || it.DownMbps > 10000 || seen[key] {
+		mac := canonMAC(it.MAC)
+		key := appLimitOwnerKey(mac, it.AppID)
+		if mac == "" || !validAppID(it.AppID) || it.DownMbps < 0 || it.DownMbps > 10000 || seen[key] {
 			return AppLimitFile{}, fmt.Errorf("app_limits.json 第 %d 项无效或重复", i+1)
 		}
 		seen[key] = true
@@ -259,7 +265,7 @@ func appLimitFlatBytes(file AppLimitFile) []byte {
 		if it.DownMbps <= 0 {
 			continue
 		}
-		flat = append(flat, []byte(fmt.Sprintf("%s %s %g\n", it.MAC, it.AppID, it.DownMbps))...)
+		flat = append(flat, []byte(fmt.Sprintf("%s %s %g\n", canonMAC(it.MAC), it.AppID, it.DownMbps))...)
 	}
 
 	return flat
