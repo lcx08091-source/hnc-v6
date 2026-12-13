@@ -22,7 +22,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"log"
-	"net"
 	"os"
 	"sync"
 	"syscall"
@@ -160,7 +159,7 @@ type ctDestroy struct {
 	Dst    string
 	UpB    uint64
 	DnB    uint64
-	HasCnt bool      // 事件里带计数器(acct 开着)
+	HasCnt bool      // 双向最终字节均可信
 	At     time.Time // 收到事件的时间(用于判断快照是否已过期)
 }
 
@@ -198,94 +197,36 @@ func ctProtoName(n uint8) string {
 	return "unknown"
 }
 
-// nlAttrs 遍历一段 netlink 属性, 回调 (type, payload)
-func nlAttrs(b []byte, fn func(t uint16, v []byte)) {
+// nlAttrs 遍历一段 netlink 属性，遇到截断或无效的长度返回 false。
+func nlAttrs(b []byte, fn func(t uint16, v []byte)) bool {
 	for len(b) >= 4 {
 		l := int(binary.LittleEndian.Uint16(b[0:2]))
 		t := binary.LittleEndian.Uint16(b[2:4]) & nlaTypeMask
 		if l < 4 || l > len(b) {
-			return
+			return false
 		}
 		fn(t, b[4:l])
 		al := (l + 3) &^ 3
 		if al > len(b) {
-			return
+			return false
 		}
 		b = b[al:]
 	}
+	return len(b) == 0
 }
 
 // parseCtDestroy 解析一条 nfnetlink conntrack 消息体(nlmsghdr 之后的部分:
 // nfgenmsg(4B) + 属性)。只接受 IPCTNL_MSG_CT_DELETE; 其余返回 false。
 func parseCtDestroy(msgType uint16, payload []byte, at time.Time) (ctDestroy, bool) {
-	if msgType != nfnlSubsysCtnetlink<<8|ipctnlMsgCtDelete || len(payload) < 4 {
+	if msgType != nfnlSubsysCtnetlink<<8|ipctnlMsgCtDelete {
 		return ctDestroy{}, false
 	}
-	ev := ctDestroy{At: at}
-	var proto uint8
-	var sport, dport uint16
-	var src, dst net.IP
-	readCounters := func(v []byte) (uint64, bool) {
-		var n uint64
-		ok := false
-		nlAttrs(v, func(t uint16, x []byte) {
-			switch {
-			case t == ctaCountersBytes && len(x) >= 8:
-				n, ok = binary.BigEndian.Uint64(x[:8]), true
-			case t == ctaCounters32Bytes && len(x) >= 4 && !ok:
-				n, ok = uint64(binary.BigEndian.Uint32(x[:4])), true
-			}
-		})
-		return n, ok
-	}
-	nlAttrs(payload[4:], func(t uint16, v []byte) {
-		switch t {
-		case ctaTupleOrig:
-			nlAttrs(v, func(t2 uint16, v2 []byte) {
-				switch t2 {
-				case ctaTupleIP:
-					nlAttrs(v2, func(t3 uint16, v3 []byte) {
-						switch {
-						case t3 == ctaIPv4Src && len(v3) >= 4:
-							src = net.IP(append([]byte(nil), v3[:4]...))
-						case t3 == ctaIPv4Dst && len(v3) >= 4:
-							dst = net.IP(append([]byte(nil), v3[:4]...))
-						case t3 == ctaIPv6Src && len(v3) >= 16:
-							src = net.IP(append([]byte(nil), v3[:16]...))
-						case t3 == ctaIPv6Dst && len(v3) >= 16:
-							dst = net.IP(append([]byte(nil), v3[:16]...))
-						}
-					})
-				case ctaTupleProto:
-					nlAttrs(v2, func(t3 uint16, v3 []byte) {
-						switch {
-						case t3 == ctaProtoNum && len(v3) >= 1:
-							proto = v3[0]
-						case t3 == ctaProtoSrcPort && len(v3) >= 2:
-							sport = binary.BigEndian.Uint16(v3[:2])
-						case t3 == ctaProtoDstPort && len(v3) >= 2:
-							dport = binary.BigEndian.Uint16(v3[:2])
-						}
-					})
-				}
-			})
-		case ctaCountersOrig:
-			if n, ok := readCounters(v); ok {
-				ev.UpB, ev.HasCnt = n, true
-			}
-		case ctaCountersReply:
-			if n, ok := readCounters(v); ok {
-				ev.DnB, ev.HasCnt = n, true
-			}
-		}
-	})
-	if src == nil || dst == nil {
+	// 无计数也保留完整元组，供 NEW 事件识别建连时间。
+	e, ok := parseCtAttributes(payload, nil)
+	if !ok {
 		return ctDestroy{}, false
 	}
-	ev.Src, ev.Dst = src.String(), dst.String()
-	e := ctEntry{Proto: ctProtoName(proto), Src: ev.Src, Dst: ev.Dst, Sport: int(sport), Dport: int(dport)}
-	ev.Key = e.key()
-	return ev, true
+	return ctDestroy{Key: e.key(), Src: e.Src, Dst: e.Dst, UpB: e.UpB, DnB: e.DnB, HasCnt: e.Acct, At: at}, true
 }
 
 // ctEventsDrain 取走缓冲的事件; 返回 (事件, 订阅是否在线, 本周期是否丢过)
