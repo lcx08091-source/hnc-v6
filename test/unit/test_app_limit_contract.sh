@@ -36,7 +36,7 @@ assert_contains "$(cat "$HNC_DIR/app-tc.classes")" 'class htb 1:9001 parent 1:5 
 test_pass
 mock_teardown
 
-for app_transition in legacy expired future offline duplicate expired-inventory stale-last-seen nested-only; do
+for app_transition in legacy missing-lock expired future offline duplicate expired-inventory stale-last-seen nested-only; do
     test_start "应用映射失效后精确清除旧标记与子树并保留父类 ($app_transition)"
     app_contract_seed
     app_contract_run
@@ -47,6 +47,7 @@ for app_transition in legacy expired future offline duplicate expired-inventory 
             mock_set_stdout ip "2408:8000::55 dev wlan2 lladdr aa:bb:cc:dd:ee:05 REACHABLE" ;;
     esac
     case "$app_transition" in
+        missing-lock) echo 6019302 > "$HNC_DIR/data/runtime_version" ;;
         expired-inventory) touch -t 202001010000 "$HNC_DIR/data/devices.json" ;;
         stale-last-seen) echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","last_seen":1}}' > "$HNC_DIR/data/devices.json" ;;
         nested-only) echo '{"aa:bb:cc:dd:ee:05":{"metadata":{"ip":"192.168.43.55","online":true}}}' > "$HNC_DIR/data/devices.json" ;;
@@ -243,6 +244,11 @@ tc_app_session_cases() {
     local r="$HNC_DIR/run" f="$HNC_DIR/run/dpid.lock" id
     . "$HNC_DIR/bin/app_tree_ownership.sh"
     [ "$(tc_app_hotspot_session "$r")" = - ] || return 1
+    echo 6019302 > "$HNC_DIR/data/runtime_version"
+    [ -z "$(tc_app_hotspot_session "$r")" ] || return 1
+    rm "$HNC_DIR/data/runtime_version" && ln -s gone "$HNC_DIR/data/runtime_version" || return 1
+    [ -z "$(tc_app_hotspot_session "$r")" ] || return 1
+    rm "$HNC_DIR/data/runtime_version" || return 1
     touch "$r/dpid.pid"
     [ -z "$(tc_app_hotspot_session "$r")" ] || return 1
     echo 'HNC1 ready 1797218550000000001' > "$f"

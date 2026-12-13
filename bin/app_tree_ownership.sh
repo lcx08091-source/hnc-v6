@@ -210,13 +210,14 @@ tc_app_read_session() {
     printf '%s\n' "$id"
 }
 
-# 与 runfs.HotspotSession 同一契约：无锁且无 PID 才是旧档。
+# 与 runfs.HotspotSession 同一契约，无锁、无 PID 且无运行版本才是旧档。
 # reset、残缺或异常文件均禁止使用动态地址。纳秒串不能转浮点数或 32 位整数。
 tc_app_hotspot_session() {
     local dir=$1 lock="$1/dpid.lock"
     [ -d "$dir" ] && [ -x "$dir" ] && [ ! -L "$dir" ] && [ ! -L "$lock" ] || return 1
     if [ ! -e "$lock" ]; then
         [ ! -e "$dir/dpid.pid" ] && [ ! -L "$dir/dpid.pid" ] || return 1
+        [ ! -e "$dir/../data/runtime_version" ] && [ ! -L "$dir/../data/runtime_version" ] || return 1
         printf '%s\n' -
         return
     fi

@@ -9,6 +9,39 @@ import (
 	"testing"
 )
 
+// 旧目录可能保留上一次的映射。系统重启会清 PID，丢失锁时不能变成离线模式。
+func TestInstalledHotspotWithoutLock620(t *testing.T) {
+	dir := t.TempDir()
+	run := filepath.Join(dir, "run")
+	for _, p := range []string{run, filepath.Join(dir, "data")} {
+		if err := os.Mkdir(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(run, "ip_app_map.flat"), []byte("203.0.113.5\tvideo\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if v := HotspotSession(run); v != LegacySession {
+		t.Fatalf("offline fixture: %q", v)
+	}
+	p := filepath.Join(dir, "data", "runtime_version")
+	if err := os.WriteFile(p, []byte("6019302\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if v := HotspotSession(run); v != "" {
+		t.Errorf("missing producer in installed tree accepted: %q", v)
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("gone", p); err != nil {
+		t.Fatal(err)
+	}
+	if v := HotspotSession(run); v != "" {
+		t.Errorf("broken runtime marker accepted: %q", v)
+	}
+}
+
 func TestHotspotSession620(t *testing.T) {
 	dir := t.TempDir()
 	lock := filepath.Join(dir, "dpid.lock")
