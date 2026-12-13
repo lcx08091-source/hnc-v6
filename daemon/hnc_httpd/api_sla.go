@@ -7,7 +7,7 @@
 // null / 省略,绝不编造数字。计数器来源:
 //   dpid.start_count            (dpid main 启动 +1, 持久, lifetime 重启数)
 //   watchdog_full_restore.count (watchdog full_restore +1, 持久)
-//   dpid.crashflag              (崩溃环启动时间戳, 健康跑 5min 后清; 行数=近期崩溃启动)
+//   dpid.crashflag              (近 60 秒的保护记录，含当前启动预记，不等于真实崩溃次数)
 //   tc_repair_fail_count        (watchdog tc 修复连续失败数, 熔断器)
 //   uplink_fail_count           (上行 IFB/police 失败累计)
 //   tc_qos_fallback / uplink_unsupported (能力降级标记, 存在=降级中)
@@ -21,45 +21,52 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"hnc.io/dpid/runfs"
 )
 
 func (s *server) apiSLA(w http.ResponseWriter, r *http.Request) {
 	run := filepath.Join(s.hncDir, "run")
 
-	readInt := func(name string) interface{} {
-		b, err := os.ReadFile(filepath.Join(run, name))
+	now := time.Now()
+	readInt := func(name string) any {
+		b, err := runfs.ReadRegular(filepath.Join(run, name), 128)
 		if err != nil {
 			return nil
 		}
 		n, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
-		if err != nil {
+		if err != nil || n < 0 {
 			return nil
 		}
 		return n
 	}
-	countLines := func(name string) interface{} {
-		b, err := os.ReadFile(filepath.Join(run, name))
+	recentProtection := func() any {
+		b, err := runfs.ReadRegular(filepath.Join(run, "dpid.crashflag"), runfs.CrashMaxBytes)
 		if err != nil {
 			return nil
 		}
-		var c int64
-		for _, ln := range strings.Split(string(b), "\n") {
-			if strings.TrimSpace(ln) != "" {
-				c++
-			}
+		marks, valid := runfs.RecentCrashMarks(b, now)
+		if !valid {
+			return nil
 		}
-		return c
+		return len(marks)
 	}
-	marker := func(name string) bool {
-		_, err := os.Stat(filepath.Join(run, name))
-		return err == nil
+	marker := func(name string) any {
+		st, err := os.Lstat(filepath.Join(run, name))
+		if os.IsNotExist(err) {
+			return false
+		}
+		if err != nil || !runfs.ValidRegular(st) {
+			return nil
+		}
+		return true
 	}
 
 	resp := map[string]interface{}{
-		"generated_at": time.Now().Unix(),
+		"generated_at": now.Unix(),
 		// 重启 / 崩溃
 		"dpid_restart_count":          readInt("dpid.start_count"),
-		"dpid_crash_recent":           countLines("dpid.crashflag"),
+		"dpid_crash_recent":           recentProtection(),
 		"watchdog_full_restore_count": readInt("watchdog_full_restore.count"),
 		// tc / 上行健康
 		"tc_repair_fail_count": readInt("tc_repair_fail_count"),
