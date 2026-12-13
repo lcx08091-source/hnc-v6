@@ -77,7 +77,9 @@ func (s *ruleSweep) owns(root, child *os.Root, dir os.FileInfo, files []os.FileI
 	}
 	d := dir.Sys().(*syscall.Stat_t)
 	c := target.Sys().(*syscall.Stat_t)
-	proof := fmt.Sprintf("hnc-json-del-v1 %s\n%d:%d\n%d:%d\n%x\n", dir.Name(), d.Dev, d.Ino, c.Dev, c.Ino, sum.Sum(nil))
+	r := receipt.Sys().(*syscall.Stat_t)
+	proof := fmt.Sprintf("hnc-json-del-v2 %s\n%d:%d\n%d:%d\n%d:%d\n%x\n",
+		dir.Name(), d.Dev, d.Ino, c.Dev, c.Ino, r.Dev, r.Ino, sum.Sum(nil))
 	got, err := verifyRescue(child, "owner", []byte(proof))
 	return err == nil && sameFile(got, receipt)
 }

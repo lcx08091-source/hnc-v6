@@ -987,7 +987,14 @@ device_generation() (
     NF!=4 || $3!~/^[0-9]+$/ || $3+0>(NR<=2?4194304:1048576) {bad=1}
     END {exit (bad || NR!=n)}
   ' || return 1
-  _sums=$(sha256sum "$@") && [ "$_meta" = "$(stat -c '%d:%i:%s:%Y' "$@")" ] || return 1
+  _sums=$(sha256sum "$@") || return 1
+  _digest=$(printf '%s\n%s\n' "$_meta" "$_sums" | sha256sum) || return 1
+  # 读完整组输入后才复核候选，再核对设备代次和新出现的回执。
+  if [ "$_phase" = candidate ] && ! _del_stage_intact; then
+    echo "hnc_json: private candidate changed before commit" >&2
+    return 1
+  fi
+  [ "$_meta" = "$(stat -c '%d:%i:%s:%Y' "$@")" ] || return 1
   for _file in "$_base/data/hnc.paused" "$_base/run/rule_seen.pending" "$_base/run/tc_limit_repair_$_mid"; do
     [ ! -e "$_file" ] && [ ! -L "$_file" ] || return 1
   done
@@ -1000,7 +1007,6 @@ device_generation() (
     case "$_idx" in ''|0*|*[!0-9]*) return 1 ;; esac
     printf '%s %s 0 0 0 none\n' "$_iface" "$_idx" | cmp -s - "$_delay" || return 1
   fi
-  _digest=$(printf '%s\n%s\n' "$_meta" "$_sums" | sha256sum) || return 1
   _digest=${_digest%% *}
   case "$_digest" in *[!0-9a-f]*) return 1 ;; esac
   [ "${#_digest}" = 64 ] && printf 'v1/%s/%s/%s\n' "$_mid" "$_iface" "$_digest"
@@ -1009,22 +1015,62 @@ device_generation_matches() {
   case "$2" in v1/*/*/*) ;; *) return 1 ;; esac
   _fields=${2#v1/}
   _rest=${_fields#*/}
-  _actual=$(device_generation "$1" "${_fields%%/*}" "${_rest%%/*}") || return 1
+  _actual=$(device_generation "$1" "${_fields%%/*}" "${_rest%%/*}" "${3:-commit}") || return 1
   [ "$_actual" = "$2" ]
 }
 
 # 仅为已确认代次的设备删除创建私有候选。目录和候选都在目标分区。
 # 归属凭据必须从首次独占创建时的描述符取得，不能给后来换入的路径背书。
+_del_receipt() {
+  _del_dir_id=${_del_id%%[[:space:]]*}
+  _del_file_id=${_del_id##*[[:space:]]}
+  printf 'hnc-json-del-v2 %s\n%s\n%s\n%s\n%s\n' "${_del_stage##*/}" \
+    "${_del_dir_id#*:}" "${_del_file_id#*:}" "${_del_owner_id#*:}" "$_del_hash"
+}
+
+_del_write_receipt() {
+  if _del_owner_id=$(stat -Lc '%h:%d:%i' /proc/self/fd/6 6>&6 2>/dev/null) &&
+      [ "${_del_owner_id%%:*}" = 1 ] && _del_receipt >&6; then
+    return 0
+  fi
+  _del_abandon_unsealed "$_del_stage/owner" <&6
+  return 1
+}
+
+# 生成尚未完成，不能依靠摘要。调用者将首次创建的描述符传入 fd 0，只核对身份，不读内容。
+_del_abandon_unsealed() {
+  if [ ! -L "$_del_stage" ] && [ -f "$1" ] && [ ! -L "$1" ] &&
+      _del_open=$(stat -Lc '%h:%d:%i' /proc/self/fd/0 2>/dev/null) &&
+      [ "${_del_open%%:*}" = 1 ] && [ "$_del_open" = "$(stat -c '%h:%d:%i' "$1" 2>/dev/null)" ]; then
+    rm -f "$1" 2>/dev/null || true
+  fi
+}
+
+_del_render() {
+  del_object_key_inner "$@" >&7 || return 1
+  # 无后台回收凭据时也必须保留本次写入的摘要，不能跳过发布前的内容校验。
+  if [ "$_del_proof" != 1 ] || ! _del_sum=$(sha256sum /proc/self/fd/7 7>&7 2>/dev/null); then
+    _del_proof=0
+    _del_stage_matches && _del_sum=$(sha256sum "$tmp") || return 1
+  fi
+  _del_hash=${_del_sum%% *}
+  case "$_del_hash" in *[!0-9a-f]*) return 1 ;; esac
+  [ "${#_del_hash}" = 64 ]
+}
+
 _del_write_stage() {
+  _del_hash=""
   _del_proof=1
-  _del_id=$(stat -Lc '%d:%i' "$_del_stage" /proc/self/fd/7 7>&7 2>/dev/null) || {
+  _del_id=$(stat -Lc '%h:%d:%i' "$_del_stage" /proc/self/fd/7 7>&7 2>/dev/null) || {
     # 部分系统不能通过 procfs 访问继承描述符。保持原写入能力，但不允许事后回收。
     _del_proof=0
-    _del_id=$(stat -c '%d:%i' "$_del_stage" "$tmp") || return 1
+    _del_id=$(stat -c '%h:%d:%i' "$_del_stage" "$tmp") || return 1
   }
-  del_object_key_inner "$@" >&7 || return 1
-  if [ "$_del_proof" = 1 ] && _del_sum=$(sha256sum /proc/self/fd/7 7>&7 2>/dev/null) &&
-      printf 'hnc-json-del-v1 %s\n%s\n%s\n' "${_del_stage##*/}" "$_del_id" "${_del_sum%% *}" > "$_del_stage/owner"; then
+  if ! _del_render "$@"; then
+    _del_abandon_unsealed "$tmp" <&7
+    return 1
+  fi
+  if [ "$_del_proof" = 1 ] && _del_write_receipt 6>"$_del_stage/owner"; then
     tmp2="$_del_stage/owner"
   else
     echo "hnc_json: automatic recovery of interrupted candidate unavailable" >&2
@@ -1032,21 +1078,27 @@ _del_write_stage() {
 }
 
 _del_stage_matches() {
-  [ -n "$_del_id" ] && [ ! -L "$_del_stage" ] && [ ! -L "$tmp" ] && [ -f "$tmp" ] &&
-    [ "$_del_id" = "$(stat -c '%d:%i' "$_del_stage" "$tmp" 2>/dev/null)" ]
+  _del_file_id=${_del_id##*[[:space:]]}
+  [ "${_del_file_id%%:*}" = 1 ] && [ ! -L "$_del_stage" ] && [ ! -L "$tmp" ] && [ -f "$tmp" ] &&
+    [ "$_del_id" = "$(stat -c '%h:%d:%i' "$_del_stage" "$tmp" 2>/dev/null)" ]
 }
 
 _del_stage_intact() {
-  _del_stage_matches || return 1
-  [ -n "$tmp2" ] || return 0
-  _del_now=$(sha256sum "$tmp") && [ "${_del_now%% *}" = "${_del_sum%% *}" ]
+  [ -n "${_del_hash:-}" ] && _del_stage_matches || return 1
+  _del_now=$(sha256sum "$tmp") && [ "${_del_now%% *}" = "$_del_hash" ] && _del_stage_matches
 }
 
 _del_stage_exit() {
-  if { [ ! -e "$tmp" ] && [ ! -L "$tmp" ] && [ ! -L "$_del_stage" ] &&
-      [ -n "$_del_id" ] && [ "${_del_id%%[[:space:]]*}" = "$(stat -c '%d:%i' "$_del_stage" 2>/dev/null)" ]; } ||
-      _del_stage_intact; then
-    rm -f "$tmp" "${tmp2:-}" 2>/dev/null || true
+  if [ -e "$tmp" ] && _del_stage_intact; then
+    rm -f "$tmp" 2>/dev/null || true
+  fi
+  if [ ! -e "$tmp" ] && [ ! -L "$tmp" ] && [ ! -L "$_del_stage" ] && [ -n "$_del_id" ] &&
+      [ "${_del_id%%[[:space:]]*}" = "$(stat -c '%h:%d:%i' "$_del_stage" 2>/dev/null)" ]; then
+    if [ -n "$tmp2" ] && [ ! -L "$tmp2" ] && [ -f "$tmp2" ] &&
+        [ "$_del_owner_id" = "$(stat -c '%h:%d:%i' "$tmp2" 2>/dev/null)" ] &&
+        _del_receipt | cmp -s - "$tmp2"; then
+      rm -f "$tmp2" 2>/dev/null || true
+    fi
     rmdir "$_del_stage" 2>/dev/null || true
   fi
   _release_locks
@@ -1078,7 +1130,7 @@ del_object_key() {
     set -C
     _del_write_stage "$target" "$key" "$parent" 1 7>"$tmp" || _del_rc=1
     set +C
-    _del_stage_matches || return 1
+    [ "$_del_rc" != 0 ] || _del_stage_matches || return 1
   else
     tmp="$target_dir/.$target_base.hnc_json_del.$$"
     del_object_key_inner "$target" "$key" "$parent" 0 > "$tmp" || _del_rc=1
@@ -1089,12 +1141,8 @@ del_object_key() {
   fi
   validate_file "$tmp" || { echo "hnc_json: candidate JSON failed validation" >&2; return 1; }
   fsync_file "$tmp" || { echo "hnc_json: cannot sync $target" >&2; return 1; }
-  if [ "$#" = 4 ] && ! _del_stage_intact; then
-    echo "hnc_json: private candidate changed before commit" >&2
-    return 1
-  fi
   # fsync 期间也可能已上线或有另一应用策略接管同一设备。
-  if [ "$#" = 4 ] && ! device_generation_matches "$target" "$4"; then
+  if [ "$#" = 4 ] && ! device_generation_matches "$target" "$4" candidate; then
     echo "hnc_json: device snapshot changed before commit" >&2
     return 1
   fi
