@@ -39,7 +39,8 @@ Usage:
   hnc_json get-device <file> <mac> <key>
   hnc_json set-device <file> <mac> <key> <value> [TYPE]
   hnc_json set-device-batch <file> <mac> <key> <value> <TYPE> [<key> <value> <TYPE> ...]
-  hnc_json del-device <file> <mac> [dev:ino:size:mtime:sha256]
+  hnc_json device-generation <rules.json> <mid> <iface>
+  hnc_json del-device <file> <mac> [generation]
   hnc_json get-object-key <file> <key>
   hnc_json set-object-key <file> <key> <value> [TYPE]
   hnc_json del-object-key <file> <key>
@@ -837,7 +838,7 @@ set_device() {
 
 del_object_key_inner() {
   f="$1"; key="$2"; parent="${3:-}"
-  awk -v key="$(awk_v "$key")" -v parent="$(awk_v "$parent")" '
+  awk -v key="$(awk_v "$key")" -v parent="$(awk_v "$parent")" -v fold="${4:-0}" '
   function ch(i){ return substr(s,i,1) }
   function skip_ws(i){ while(i<=n && ch(i) ~ /[ \t\r\n]/) i++; return i }
   function prev_non_ws(i){ while(i>=1 && ch(i) ~ /[ \t\r\n]/) i--; return i }
@@ -895,7 +896,7 @@ del_object_key_inner() {
       colon=skip_ws(ni)
       if(ch(colon) != ":") return 0
       vs=skip_ws(colon+1); ve=value_end(vs)
-      if(k==target){ fk=i; fs=vs; fe=ve; return 1 }
+      if(k==target || (fold && parent=="devices" && target==key && tolower(k)==tolower(key))){ fk=i; fs=vs; fe=ve; return 1 }
       i=ve
     }
     return 0
@@ -940,20 +941,49 @@ get_object_key() {
   get_top "$target" "$key"
 }
 
-# 过期回收先撤销网络规则，再提交删除。两步之间若 HTTP 或其它写者
-# 刷新了配置，必须保留新记录。只在 JSON 写锁内复核，命中前不得创建空表。
-device_generation_matches() {
-  [ -f "$1" ] && [ ! -L "$1" ] || return 1
-  _gen=$(stat -c '%d:%i:%s:%Y' "$1") || return 1
-  [ "$_gen" = "${2%:*}" ] || return 1
-  _size=${_gen%:*}; _size=${_size##*:}
-  case "$_size" in ''|*[!0-9]*|????????*) return 1 ;; esac
-  [ "$_size" -le 4194304 ] || return 1
-  _digest=$(sha256sum < "$1") || return 1
+# 只为过期回收核实固定输入。名单/应用表/热点由不同写者维护，不能假定
+# 它们也持有 JSON 锁。将代次和内容一并核对，防同秒等长替换或原地更新。
+device_generation() (
+  _base="$HNC_BASE"
+  _mid="$2"; _iface="$3"
+  [ "$1" = "$_base/data/rules.json" ] && [ ! -L "$_base" ] &&
+    [ ! -L "$_base/data" ] && [ ! -L "$_base/run" ] || return 1
+  case "$_mid" in 0|[1-9]|[1-9][0-9]) ;; *) return 1 ;; esac
+  case "$_iface" in ''|[-.]*|*..*|*[!a-zA-Z0-9_.:-]*) return 1 ;; esac
+  [ "${#_iface}" -le 32 ] || return 1
+  _net="${HNC_SYS_NET:-/sys/class/net}/$_iface/ifindex"
+  _state="$_base/run/hnc_state"
+  if [ ! -e "$_state" ] && [ ! -L "$_state" ]; then _state="$_base/run/iface.cache"; fi
+  set -- "$1" "$_base/data/devices.json" "$_net" "$_state"
+  for _file in "$_base/run/devices.flat" "$_base/data/app_limits.json" "$_base/data/app_limits.flat" \
+      "$_base/run/app_limits.devs" "$_base/run/app_limits.tree" "$_base/run/app_qos.state" \
+      "$_base/run/app_qos.pending" "$_base/data/clock_hwm" "$_base/data/rule_seen.v1"; do
+    [ ! -L "$_file" ] || return 1
+    [ ! -e "$_file" ] || set -- "$@" "$_file"
+  done
+  for _file do
+    [ -f "$_file" ] && [ ! -L "$_file" ] && [ -r "$_file" ] || return 1
+  done
+  _meta=$(stat -c '%d:%i:%s:%Y' "$@") || return 1
+  printf '%s\n' "$_meta" | awk -F: -v n="$#" '
+    NF!=4 || $3!~/^[0-9]+$/ || $3+0>(NR<=2?4194304:1048576) {bad=1}
+    END {exit (bad || NR!=n)}
+  ' || return 1
+  _sums=$(sha256sum "$@") && [ "$_meta" = "$(stat -c '%d:%i:%s:%Y' "$@")" ] || return 1
+  for _file in "$_base/data/hnc.paused" "$_base/run/rule_seen.pending" "$_base/run/tc_limit_repair_$_mid"; do
+    [ ! -e "$_file" ] && [ ! -L "$_file" ] || return 1
+  done
+  _digest=$(printf '%s\n%s\n' "$_meta" "$_sums" | sha256sum) || return 1
   _digest=${_digest%% *}
   case "$_digest" in *[!0-9a-f]*) return 1 ;; esac
-  [ "${#_digest}" = 64 ] && [ "$_gen:$_digest" = "$2" ] &&
-    [ ! -L "$1" ] && [ "$_gen" = "$(stat -c '%d:%i:%s:%Y' "$1")" ]
+  [ "${#_digest}" = 64 ] && printf 'v1/%s/%s/%s\n' "$_mid" "$_iface" "$_digest"
+)
+device_generation_matches() {
+  case "$2" in v1/*/*/*) ;; *) return 1 ;; esac
+  _fields=${2#v1/}
+  _rest=${_fields#*/}
+  _actual=$(device_generation "$1" "${_fields%%/*}" "${_rest%%/*}") || return 1
+  [ "$_actual" = "$2" ]
 }
 
 del_object_key() {
@@ -973,13 +1003,20 @@ del_object_key() {
   bak="$BACKUP_DIR/$target_base.$ts.$$.bak"
   tmp="$target_dir/.$target_base.hnc_json_del.$$"
   cp -p "$target" "$bak" 2>/dev/null || cp "$target" "$bak" 2>/dev/null || true
-  if ! del_object_key_inner "$target" "$key" "$parent" > "$tmp" || [ ! -s "$tmp" ]; then
+  # 只有已核验代次的过期回收允许大小写折叠，先前已拒绝同 MAC 的重复键。
+  fold_mac=0; [ "$#" != 4 ] || fold_mac=1
+  if ! del_object_key_inner "$target" "$key" "$parent" "$fold_mac" > "$tmp" || [ ! -s "$tmp" ]; then
     rm -f "$tmp"
     echo "hnc_json: del-object-key parser failed for $target" >&2
     return 1
   fi
   validate_file "$tmp" || { rm -f "$tmp"; echo "hnc_json: candidate JSON failed validation" >&2; return 1; }
   fsync_file "$tmp" || { echo "hnc_json: cannot sync $target" >&2; return 1; }
+  # fsync 期间也可能已上线或有另一应用策略接管同一设备。
+  if [ "$#" = 4 ] && ! device_generation_matches "$target" "$4"; then
+    echo "hnc_json: device snapshot changed before commit" >&2
+    return 1
+  fi
   mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
   prune_backups "$target_base"
 }
@@ -991,6 +1028,8 @@ del_device() {
   target="$1"; mac="$2"
   [ -n "$mac" ] || { echo "hnc_json: empty mac" >&2; return 2; }
   if [ "$#" = 3 ]; then
+    case "$mac" in *[!0-9a-fA-F:]*) return 2 ;; esac
+    case "$mac" in ??:??:??:??:??:??) ;; *) return 2 ;; esac
     del_object_key "$target" "$mac" devices "$3"
     return $?
   fi
@@ -1230,6 +1269,10 @@ case "$cmd" in
   del-object-key|object-del)
     [ $# -eq 3 ] || { usage >&2; exit 2; }
     del_object_key "$2" "$3"
+    ;;
+  device-generation)
+    [ $# -eq 4 ] || { usage >&2; exit 2; }
+    device_generation "$2" "$3" "$4"
     ;;
   del-device|device-del)
     [ $# -eq 3 ] || [ $# -eq 4 ] || { usage >&2; exit 2; }

@@ -3,6 +3,7 @@
 # tc_restore_plan.sh IFACE [MID] 输出 TC 重放计划或指定槽的唯一 MAC。
 # tc_restore_plan.sh IFACE --firewall [SNAPSHOT_DIR] 仅列出需持有的 MARK 与黑名单。
 # tc_restore_plan.sh IFACE --clients [SNAPSHOT_DIR] 输出规则与当前设备并集
+# tc_restore_plan.sh IFACE --stale 在 --clients 末尾追加配置时间或 -、保留标志。
 # tc_restore_plan.sh - --whitelist 仅读取配置，输出模式和可授权的非模拟 MAC。
 # tc_restore_plan.sh - --slots 仅取配置，不读取地址表，供离线保存使用。
 # tc_restore_plan.sh - --qos 仅取同一快照的顶层模式和校准百分比，未设置输出 -。
@@ -24,6 +25,11 @@ export LC_ALL=C
 data="$base/data"
 flat="$base/run/devices.flat"
 lookup=${2:-}
+report_stale=0
+if [ "$lookup" = --stale ]; then
+    [ "$#" = 2 ] && [ -f "$data/rules.json" ] && [ -f "$data/devices.json" ] || exit 1
+    lookup=--clients; report_stale=1
+fi
 report_apps=0
 if [ "$lookup" = --repairs-app ]; then lookup=--repairs; report_apps=1; fi
 compare_apps=0
@@ -88,11 +94,11 @@ if [ -z "$lookup" ] || [ "$lookup" = --clients ] || [ "$lookup" = --repairs ]; t
         : > "$tmp/flat"
     fi
 fi
-if [ "$lookup" != --clients ] && [ "$lookup" != --slots ] && [ "$lookup" != --whitelist ] && [ "$lookup" != --qos ] && ! missing "$data/app_limits.flat"; then
+if { [ "$lookup" != --clients ] || [ "$report_stale" = 1 ]; } && [ "$lookup" != --slots ] && [ "$lookup" != --whitelist ] && [ "$lookup" != --qos ] && ! missing "$data/app_limits.flat"; then
     snapshot "$data/app_limits.flat" "$tmp/apps" 1048576
     app_flat=1
 fi
-if { [ "$lookup" = --repairs ] || [ "$lookup" = --offload ] || [ "$lookup" = --app-limits ] || [ -z "$lookup" ]; } &&
+if { [ "$report_stale" = 1 ] || [ "$lookup" = --repairs ] || [ "$lookup" = --offload ] || [ "$lookup" = --app-limits ] || [ -z "$lookup" ]; } &&
     ! missing "$data/app_limits.json"; then
     snapshot "$data/app_limits.json" "$tmp/app_json" 1048576
     sh "$base/bin/json_guard.sh" "$tmp/app_json" >/dev/null
@@ -100,7 +106,7 @@ if { [ "$lookup" = --repairs ] || [ "$lookup" = --offload ] || [ "$lookup" = --a
 fi
 sh "$base/bin/json_guard.sh" "$tmp/rules" >/dev/null
 sh "$base/bin/json_guard.sh" "$tmp/live" >/dev/null
-awk -v now="$now" -v iface="$1" -v lookup="$lookup" \
+awk -v report_stale="$report_stale" -v now="$now" -v iface="$1" -v lookup="$lookup" \
     -v has_json="$app_json" -v has_flat="$app_flat" -v compare_apps="$compare_apps" -v report_apps="$report_apps" '
 function skip() { while (substr(doc,pos,1) ~ /[ \t\r\n]/) pos++ }
 function ch() { return substr(doc,pos,1) }
@@ -244,6 +250,14 @@ function object(kind,m,    k,n,v,key) {
             if (ch()=="t") allow[m]=1
             value()
         }
+        else if (report_stale && kind=="rule" && k=="last_seen_persist") {
+            # 只接受 JSON 整数秒，阻止带符号的字符串、嵌套字段和小数进入回收。
+            n=(ch()=="\""); v=value()
+            if (!n && length(v)==10 && v~/^[1-9][0-9]+$/) persisted[m]=v
+        } else if (report_stale && kind=="rule" && k~/^(whitelist|delay_pending_sync|sqm_pending_sync|limit_pending_sync)$/) {
+            n=(ch()=="\""); v=value()
+            if (n || v!~/^(false|0)$/) protect[m]=1
+        }
         else if (kind=="rules" || kind=="live") {
             n=tolower(k)
             if (!macok(n) || used[kind,n]++) bad()
@@ -332,9 +346,14 @@ function client(m,    mid,d,enabled,conflict,app,ip,online) {
     conflict=flag(m,"sqm_enabled",0)
     if (flag(m,"delay_enabled",1) && (number(m,"delay_ms",10000,0,1)+number(m,"jitter_ms",5000,0,1)+number(m,"loss_pct",100,0,0))>0) conflict=1
     app=flag(m,"app_qos",0)
+    if (report_stale) {
+        if (number(m,"limit_target_up_mbps",10485.76,1,0)>0 || apps[m]) protect[m]=1
+        if (mid+0==0 && d+number(m,"up_mbps",10485.76,1,0)>0) protect[m]=1
+    }
     if (invalid!="") bad()
     ip=address[m]; online=(active[m] && (ip=="" || refs[ip]==1))
     result[m]="client " m " " ((online && ip!="") ? ip : "-") " " (online+0) " " (mid+0) " " d " " enabled " " conflict " " app " " ((m in clients)+0)
+    if (report_stale) result[m]=result[m] " " ((m in persisted)?persisted[m]:"-") " " (protect[m]+0)
 }
 function device(m,    mid,d,u,rtt,jitter,loss,ip,pending,target,sqm,app) {
     invalid=""
@@ -413,6 +432,7 @@ END {
         exit 0
     }
     parse(config,"root")
+    if (report_stale && (app_error || !(("root","","devices") in seen))) bad()
     if (lookup=="--offload") {
         if (global_on && offload_global_rate(global_rate["global_shaper_down"])+offload_global_rate(global_rate["global_shaper_up"])>0) security=1
         for (m in denied) security=1

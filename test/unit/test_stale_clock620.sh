@@ -16,6 +16,7 @@ ttl_start() {
     echo '{}' > "$ttl_live"
     echo ACTIVE:wlan2 > "$ttl_dir/run/hnc_state"
     ttl_now=$(date +%s)
+    ttl_wall=
     ttl_old=$((ttl_now - 40 * 86400))
     { echo "#!$HNC_TEST_SH"; cat <<'DATE'
 if [ "$*" = +%s ]; then echo "$TTL_NOW"; else echo now; fi
@@ -56,7 +57,7 @@ ttl_seed() {
 }
 ttl_run() {
     ttl_rc=0
-    HNC_DIR="$ttl_dir" HNC="$ttl_dir" HNC_SYS_NET="$ttl_dir/net" TTL_NOW="$ttl_now" TTL_ACTION="${1:-}" \
+    HNC_DIR="$ttl_dir" HNC="$ttl_dir" HNC_SYS_NET="$ttl_dir/net" HNC_CLOCK_NOW="${ttl_wall:-$ttl_now}" TTL_NOW="$ttl_now" TTL_ACTION="${1:-}" \
         timeout 7 sh "$ttl_dir/bin/cleanup_stale_rules.sh" > "$ttl_dir/out" 2>&1 || ttl_rc=$?
 }
 ttl_preserved() {
@@ -74,7 +75,7 @@ for ttl_value in 0 -30 '"030"' 3651 4294967297 '"1\n0"'; do
     ttl_preserved "$ttl_want" && test_pass
     mock_teardown
 done
-for ttl_seen in - 0 -1000 '"01000"' 9999999999 2145916800 "$(( $(date +%s) + 86400 ))" exact; do
+for ttl_seen in - 0 1 1000 -1000 '"01000"' 9999999999 2145916800 "$(( $(date +%s) + 86400 ))" exact; do
     ttl_start "缺失、异常、未来及恰在到期边界的设备时间不触发撤销 $ttl_seen"
     [ "$ttl_seen" != exact ] || ttl_seen=$((ttl_now - 30 * 86400))
     ttl_seed 30 "$ttl_seen"
@@ -98,7 +99,7 @@ for ttl_case in missing stale malformed fifo link partial mismatch; do
     ttl_preserved 14 && test_pass
     mock_teardown
 done
-for ttl_case in present ipv6 allow delay sqm app pending; do
+for ttl_case in present ipv6 allow delay sqm app pending delay_pending delay_disabled; do
     ttl_start "在线记录、独立策略或未恢复的设备编号不可被过期回收 $ttl_case"
     ttl_ext=
     case "$ttl_case" in
@@ -109,6 +110,8 @@ for ttl_case in present ipv6 allow delay sqm app pending; do
         sqm) ttl_ext=',"sqm_enabled":true' ;;
         app) printf '%s user:video 5\n' "$ttl_mac" > "$ttl_dir/data/app_limits.flat" ;;
         pending) ttl_ext=',"limit_pending_sync":true' ;;
+        delay_pending) ttl_ext=',"delay_pending_sync":true,"delay_ms":0' ;;
+        delay_disabled) ttl_ext=',"delay_pending_sync":true,"delay_enabled":false,"delay_ms":300' ;;
     esac
     ttl_seed 30 "$ttl_old" "$ttl_ext"
     ttl_run
@@ -129,7 +132,10 @@ for ttl_case in - 3650; do
     ttl_start "可信离线已到期时清理，保留其他名单与名称 $ttl_case"
     ttl_days="$ttl_case"
     [ "$ttl_days" != - ] || ttl_days=30
-    ttl_seed "$ttl_case" "$((ttl_now - ttl_days * 86400 - 1))"
+    # 模拟 2035 年的可信墙钟，确保 3650 天前也属于 2025 年后的有效记录。
+    [ "$ttl_days" != 3650 ] || ttl_wall=2080000000
+    ttl_at=${ttl_wall:-$ttl_now}
+    ttl_seed "$ttl_case" "$((ttl_at - ttl_days * 86400 - 1))"
     ttl_run
     ttl_after=$(cat "$ttl_rules")
     assert_eq 0 "$ttl_rc" "$(cat "$ttl_dir/logs/cleanup_stale.log")" && assert_eq "remove wlan2 7" "$(cat "$ttl_dir/attempt")" &&
@@ -260,14 +266,186 @@ mock_teardown
 ttl_start "JSON 锁内代次核验拒绝空参数及同 inode 同 mtime 等长的原地变化"
 ttl_seed 30 "$ttl_old"
 ttl_gen=$(stat -c '%d:%i:%s:%Y' "$ttl_rules")
-ttl_hash=$(sha256sum < "$ttl_rules")
-ttl_hash=${ttl_hash%% *}
+ttl_snapshot=$(HNC="$ttl_dir" HNC_SYS_NET="$ttl_dir/net" sh "$ttl_dir/bin/hnc_json" device-generation "$ttl_rules" 7 wlan2)
 cp -p "$ttl_rules" "$ttl_dir/old"
 sed 's/"down_mbps":5/"down_mbps":8/' "$ttl_dir/old" > "$ttl_rules"
 touch -r "$ttl_dir/old" "$ttl_rules"
-if [ "$ttl_gen" = "$(stat -c '%d:%i:%s:%Y' "$ttl_rules")" ] &&
-    ! HNC="$ttl_dir" sh "$ttl_dir/bin/hnc_json" del-device "$ttl_rules" "$ttl_mac" "" >/dev/null 2>&1 &&
-    ! HNC="$ttl_dir" sh "$ttl_dir/bin/hnc_json" del-device "$ttl_rules" "$ttl_mac" "$ttl_gen:$ttl_hash" >/dev/null 2>&1 &&
+if [ -n "$ttl_snapshot" ] && [ "$ttl_gen" = "$(stat -c '%d:%i:%s:%Y' "$ttl_rules")" ] &&
+    ! HNC="$ttl_dir" HNC_SYS_NET="$ttl_dir/net" sh "$ttl_dir/bin/hnc_json" del-device "$ttl_rules" "$ttl_mac" "" >/dev/null 2>&1 &&
+    ! HNC="$ttl_dir" HNC_SYS_NET="$ttl_dir/net" sh "$ttl_dir/bin/hnc_json" del-device "$ttl_rules" "$ttl_mac" "$ttl_snapshot" >/dev/null 2>&1 &&
     grep -q '"down_mbps":8' "$ttl_rules"; then test_pass
 else test_fail "同一秒改动被覆盖"; fi
+mock_teardown
+
+ttl_start "旧版 xtables 拒绝 -w 2 语法时仍以有界命令读回，不能改为无限等待"
+ttl_seed 30 "$ttl_old"
+mkdir "$MOCK_BIN_DIR/old"
+for ttl_cmd in iptables ip6tables; do
+    mv "$MOCK_BIN_DIR/$ttl_cmd" "$MOCK_BIN_DIR/old/$ttl_cmd"
+    { echo "#!$HNC_TEST_SH";cat <<'OLD'
+if [ "$1" = -w ]; then
+    echo "old|$*" >> "$MOCK_LOG"
+    [ "$2" = 2 ] && exit 2
+    exit 1
+fi
+exec "${0%/*}/old/${0##*/}" "$@"
+OLD
+    } > "$MOCK_BIN_DIR/$ttl_cmd"
+    chmod +x "$MOCK_BIN_DIR/$ttl_cmd"
+done
+HNC_IPT_FORCE_PROBE=1 ttl_run
+assert_eq 0 "$ttl_rc" "$(cat "$ttl_dir/logs/cleanup_stale.log")" && assert_mock_called 'old|-w 2' &&
+    assert_mock_not_called 'old|-w -t' && assert_mock_called 'ip6tables|-t mangle -S' && test_pass
+mock_teardown
+
+ttl_start "旧大写 MAC 能按唯一匹配回收，不留下已撤销记录"
+ttl_seed 30 "$ttl_old"
+sed 's/cc:cc:cc:cc:cc:07/CC:CC:CC:CC:CC:07/g' "$ttl_dir/seed" > "$ttl_rules"
+ttl_run
+assert_eq 0 "$ttl_rc" "$(cat "$ttl_dir/logs/cleanup_stale.log")" && assert_contains "$(cat "$ttl_rules")" '"devices":{}' &&
+    assert_file_not_exists "$ttl_work" && test_pass
+mock_teardown
+
+ttl_start "规则表缺失 devices 字段不能当作空名单回收所有 MARK"
+ttl_seed 30 "$ttl_old"
+echo '{"version":1}' > "$ttl_rules"
+cp "$ttl_rules" "$ttl_dir/seed"
+printf '%s\n' '-P FORWARD ACCEPT' '-N HNC_MARK' '-A HNC_MARK -d 192.168.43.7/32 -j MARK --set-xmark 0x870000/0xff0000' > "$ttl_dir/run/iptables.mangle"
+ttl_run
+ttl_preserved 8 && assert_mock_not_called 'mangle -D' && test_pass
+mock_teardown
+
+ttl_start "TC 锁已有活进程时延后，保留持有者和已有通知"
+ttl_seed 30 "$ttl_old"
+mkdir "$ttl_dir/run/tc_action.lock"
+echo "$$ limit $ttl_now" > "$ttl_dir/run/tc_action.lock/owner"
+echo old > "$ttl_work"
+ttl_run
+ttl_preserved 11 && assert_eq old "$(cat "$ttl_work")" &&
+    assert_eq "$$ limit $ttl_now" "$(cat "$ttl_dir/run/tc_action.lock/owner")" && test_pass
+mock_teardown
+
+ttl_start "内核中另一设备持有同一设备位，保留类与规则等待重新核实"
+ttl_seed 30 "$ttl_old"
+cat > "$ttl_dir/run/ip6tables.mangle" <<'MANGLE'
+-P FORWARD ACCEPT
+-N HNC_MARK
+-A HNC_MARK -m mac --mac-source cc:cc:cc:cc:cc:09 -m mark --mark 0x0/0xff0000 -j MARK --set-xmark 0x870000/0xff0000
+MANGLE
+ttl_run
+ttl_preserved 14 && assert_file_not_exists "$ttl_work" && assert_mock_not_called 'mangle -D' && test_pass
+mock_teardown
+
+for ttl_case in recent floor corrupt pending dangling clock_jump; do
+    ttl_start "近期开过热点、时钟跳跃或持久化未确认时不回收 $ttl_case"
+    ttl_seed 30 "$ttl_old"
+    ttl_expect=14
+    ttl_file="$ttl_dir/data/rule_seen.v1"
+    case "$ttl_case" in
+        recent) ttl_expect=0
+            printf 'v1\t%s\t%s\t1\n%s\t%s\n' "$ttl_old" "$ttl_now" "$ttl_mac" "$((ttl_now - 86400))" > "$ttl_file" ;;
+        floor) ttl_expect=0
+            printf 'v1\t%s\t%s\t0\n' "$((ttl_now - 86400))" "$ttl_now" > "$ttl_file" ;;
+        corrupt) printf 'v1\t%s\t%s\t1\n' "$ttl_old" "$ttl_now" > "$ttl_file" ;;
+        pending) echo pending > "$ttl_dir/run/rule_seen.pending" ;;
+        dangling) ln -s "$ttl_file" "$ttl_dir/run/rule_seen.pending" ;;
+        clock_jump) echo "$((ttl_now - 601))" > "$ttl_dir/data/clock_hwm" ;;
+    esac
+    ttl_run
+    ttl_preserved "$ttl_expect" && assert_file_not_exists "$ttl_work" && test_pass
+    mock_teardown
+done
+
+for ttl_case in live flat state pause app claim index seen; do
+    ttl_start "最后一次提交时相关证据换代，保留原规则和恢复标记 $ttl_case"
+    ttl_seed 30 "$ttl_old"
+    mv "$ttl_dir/bin/hnc_json" "$ttl_dir/bin/real_json"
+    cat > "$ttl_dir/bin/hnc_json" <<'RACE'
+if [ "$1" = del-device ]; then
+    case "$TTL_ACTION" in
+        live) printf '{"%s":{"online":true}}\n' "$3" > "$HNC_DIR/data/devices.json" ;;
+        flat) echo "$3 192.168.43.7 wlan2" > "$HNC_DIR/run/devices.flat" ;;
+        app) echo "$3 user:video 5" > "$HNC_DIR/data/app_limits.flat" ;;
+        claim) echo "$3 7" > "$HNC_DIR/run/tc_limit_repair_7" ;;
+        index) echo 6 > "$HNC_DIR/net/wlan2/ifindex" ;;
+        state) echo OFF > "$HNC_DIR/run/hnc_state" ;;
+        pause) : > "$HNC_DIR/data/hnc.paused" ;;
+        seen) : > "$HNC_DIR/run/rule_seen.pending" ;;
+        *) exit 72 ;;
+    esac
+    echo "$TTL_ACTION" > "$HNC_DIR/raced"
+fi
+exec sh "$HNC_DIR/bin/real_json" "$@"
+RACE
+    ttl_run "$ttl_case"
+    assert_eq "$ttl_case" "$(cat "$ttl_dir/raced")" &&
+        assert_eq 14 "$ttl_rc" && assert_file_exists "$ttl_work" &&
+        assert_eq "$(cat "$ttl_dir/seed")" "$(cat "$ttl_rules")" && test_pass
+    mock_teardown
+done
+
+for ttl_case in qos pending devices tree malformed; do
+    ttl_start "规则表临时无槽不能越过应用子树的父类凭据 $ttl_case"
+    ttl_seed 30 "$ttl_now"
+    case "$ttl_case" in
+        qos) echo 'wlan2 8' > "$ttl_dir/run/app_qos.state" ;;
+        pending) echo 'wlan2 8' > "$ttl_dir/run/app_qos.pending" ;;
+        devices) echo 'wlan2 8' > "$ttl_dir/run/app_limits.devs" ;;
+        tree) echo 'APP wlan2 1:8 1:9001' > "$ttl_dir/run/app_limits.tree" ;;
+        malformed) echo 'wlan2 -100' > "$ttl_dir/run/app_qos.pending" ;;
+    esac
+    printf '%s\n' '-P FORWARD ACCEPT' '-N HNC_MARK' '-A HNC_MARK -d 192.168.43.8/32 -j MARK --set-xmark 0x880000/0xff0000' > "$ttl_dir/run/iptables.mangle"
+    ttl_run
+    ttl_preserved 14 && assert_mock_not_called 'mangle -D' && test_pass
+    mock_teardown
+done
+
+ttl_start "旧设备清单契约保持十列，新增过期清单拒绝重复字段和非整数时间"
+ttl_seed 30 "$ttl_old" ',"whitelist":true'
+ttl_plan() { HNC_DIR="$ttl_dir" TTL_NOW="$ttl_now" sh "$ttl_dir/bin/tc_restore_plan.sh" wlan2 "$1"; }
+ttl_row="client $ttl_mac - 0 7 5 1 0 0 0"
+ttl_orig=$(ttl_plan --clients)
+ttl_extra=$(ttl_plan --stale)
+ttl_seed 30 "$ttl_old" ',"last_seen_persist":1'
+ttl_cls=ok
+if ttl_plan --stale > "$ttl_dir/dup" || [ -s "$ttl_dir/dup" ]; then ttl_cls=bad; fi
+ttl_seed 30 "\"$ttl_old\""
+assert_eq "$ttl_row" "$ttl_orig" && assert_eq "$ttl_row $ttl_old 1" "$ttl_extra" &&
+    assert_eq ok "$ttl_cls" && assert_eq "$ttl_row - 0" "$(ttl_plan --stale)" && test_pass
+mock_teardown
+
+ttl_start "超过百条未到期记录只读取一次设备清单，不会逐个启动 JSON 命令"
+awk -v now="$ttl_now" 'BEGIN {
+    printf "{\"devices\":{"
+    for(i=1;i<=128;i++) printf "%s\"ce:00:00:00:00:%02x\":{\"last_seen_persist\":%s}", (i>1 ? "," : ""),i,now
+    print "}}"
+}' > "$ttl_rules"
+cp "$ttl_rules" "$ttl_dir/seed"
+mv "$ttl_dir/bin/hnc_json" "$ttl_dir/bin/real_json"
+cat > "$ttl_dir/bin/hnc_json" <<'COUNT'
+[ "$1" != get-device ] || echo "$3" >> "$HNC_DIR/lookups"
+exec sh "$HNC_DIR/bin/real_json" "$@"
+COUNT
+ttl_run
+ttl_preserved 0 && assert_file_not_exists "$ttl_dir/lookups" &&
+    assert_contains "$(cat "$ttl_dir/logs/cleanup_stale.log")" "scanned=128 removed=0" && test_pass
+mock_teardown
+
+ttl_start "多台同时到期在设备之间让出锁，后续可从余下规则继续"
+awk -v then="$ttl_old" 'BEGIN {
+    printf "{\"devices\":{"
+    for(i=1;i<=5;i++) printf "%s\"ce:00:00:00:00:%02x\":{\"last_seen_persist\":%s}", (i>1 ? "," : ""),i,then
+    print "}}"
+}' > "$ttl_rules"
+ttl_run
+ttl_first="$ttl_rc"
+ttl_left=$(HNC_DIR="$ttl_dir" TTL_NOW="$ttl_now" sh "$ttl_dir/bin/tc_restore_plan.sh" wlan2 --stale | wc -l)
+ttl_batches=1
+while [ "$ttl_rc" = 75 ] && [ "$ttl_batches" -lt 5 ] && [ ! -e "$ttl_dir/run/tc_action.lock" ]; do
+    ttl_run
+    ttl_batches=$((ttl_batches + 1))
+done
+assert_eq 75 "$ttl_first" && [ "$ttl_left" -gt 0 ] && [ "$ttl_left" -lt 5 ] &&
+    assert_eq 0 "$ttl_rc" && assert_file_not_exists "$ttl_work" &&
+    assert_contains "$(cat "$ttl_rules")" '"devices":{}' && test_pass
 mock_teardown
