@@ -259,3 +259,31 @@ func TestSelfStudioToggleScreenAndPokeAcknowledgement(t *testing.T) {
 		t.Fatal("poke failure reported as acknowledged")
 	}
 }
+
+func TestSelfStudioDistinguishesCaptureAndAttribution(t *testing.T) {
+	s := studioSaveFixture(t)
+	if err := os.WriteFile(selfPolicyPath(s.hncDir), []byte("{\"mode\":\"smart_screen\"}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		age     int64
+		sources int
+		pkg     bool
+		want    string
+	}{{0, 4, true, "active"}, {0, 1, true, "partial"}, {0, 4, false, "partial"}, {0, 0, false, "unavailable"}, {45, 4, true, "stale"}, {-60, 4, true, "stale"}} {
+		now := time.Now().Unix()
+		b, _ := json.Marshal(map[string]any{"generated_at": now, "self": map[string]any{"enabled": true, "observed_at": now, "attribution_status": "active", "attribution_sources": tc.sources, "attribution_expected": 4, "package_map_available": tc.pkg, "last_attrib_tick": now - tc.age, "interfaces": []any{map[string]any{"name": "ccmni0", "capture_open": true}}}})
+		if err := os.WriteFile(filepath.Join(s.hncDir, "run", "dpi_state.json"), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		w := studioRequest(s.apiSelfStudio, "GET", "")
+		var view map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil {
+			t.Fatal(err)
+		}
+		c, ok := view["capture"].(map[string]any)
+		if !ok || c["capturing_now"] != true || c["attribution_status"] != tc.want {
+			t.Fatalf("抓包和归属可见性混淆: %+v，期待 %s", c, tc.want)
+		}
+	}
+}
