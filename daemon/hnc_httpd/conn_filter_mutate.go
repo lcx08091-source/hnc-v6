@@ -63,9 +63,23 @@ func (f *connBlockFile) add(it connBlock) (bool, actionResp) {
 
 type connEdit func(*connBlockFile) actionResp
 
+// 同一份配置只给引发同步失败的那次删除保留重试资格。
+// 其他 MAC、类别或连接目标的缺项仍返回 not found，不能借此消费前次回执。
+func (x *connSources) acceptFilterEdit(prev filterSync, key string, r actionResp) bool {
+	if !r.OK && !(r.Error == "not found" && key != "" && key == prev.RetryDelete && prev.State != "" && prev.State != actionStepVerified && prev.Source == x.digest()) {
+		return false
+	}
+	x.retryDelete = key
+	return true
+}
+
 // 接受整批内存修改后只提交一次。读改写均在同一把跨进程锁内，执行脚本前释放。
 // 失败后重试同一添加/删除仍会重新应用，不能只凭 JSON 中已有/已无目标就提示成功。
 func (s *server) editConnBlocks(edit connEdit) actionResp {
+	return s.editConnBlocksKey("", edit)
+}
+
+func (s *server) editConnBlocksKey(key string, edit connEdit) actionResp {
 	connBlockMu.Lock()
 	defer connBlockMu.Unlock()
 	dir := s.hncDir
@@ -81,7 +95,7 @@ func (s *server) editConnBlocks(edit connEdit) actionResp {
 	}
 	before := slices.Clone(x.blocks.Items)
 	result := edit(&x.blocks)
-	if !result.OK && !(result.Error == "not found" && prev.State != "" && prev.State != actionStepVerified) {
+	if !x.acceptFilterEdit(prev, key, result) {
 		unlock()
 		return result
 	}
@@ -115,7 +129,17 @@ func actionConnBlockAdd(s *server, p map[string]string) actionResp {
 	if !r.OK {
 		return r
 	}
-	return s.editConnBlocks(func(f *connBlockFile) actionResp { _, result := f.add(it); return result })
+	return s.editConnBlocks(func(f *connBlockFile) actionResp {
+		// 用户重新声明同一封锁后，不再允许自动撤销通过旧来源或旧撤销 ID 解封。
+		for i, cur := range f.Items {
+			if it.sameTarget(cur) && (cur.Owner == ownerLeash || cur.Owner == ownerLeak) {
+				f.Items[i] = it
+				return actionResp{OK: true}
+			}
+		}
+		_, result := f.add(it)
+		return result
+	})
 }
 
 func actionConnBlockDel(s *server, p map[string]string) actionResp {
@@ -123,7 +147,8 @@ func actionConnBlockDel(s *server, p map[string]string) actionResp {
 	if !r.OK {
 		return r
 	}
-	return s.editConnBlocks(func(f *connBlockFile) actionResp {
+	key := filterDigest([]byte(it.MAC), []byte(it.Kind), []byte(it.Value))
+	return s.editConnBlocksKey(key, func(f *connBlockFile) actionResp {
 		before := len(f.Items)
 		f.Items = slices.DeleteFunc(f.Items, it.sameTarget)
 		if len(f.Items) == before {

@@ -1370,11 +1370,14 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, resp)
 
 		case "bypass_once":
-			mac := canonMAC(req.MAC)
-			rawHost := strings.TrimSpace(req.DstHost)
-			host := canonicalUpdateHostGroup(rawHost, "")
-			skey := strings.TrimSpace(req.SessionKey)
-			if skey == "" && mac != "" && host != "" {
+			mac, _, target, valid := parseLeashSelector(req.MAC, req.DstHost, req.SessionKey, true)
+			if !valid {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "invalid or inconsistent update session"})
+				return
+			}
+			host := canonicalUpdateHostGroup(target, "")
+			skey := ""
+			if mac != "" && host != "" {
 				skey = mac + "|" + host
 			}
 			if !s.lockFilterWrite(w, r, false) {
@@ -1413,11 +1416,14 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 				writeActionResp(w, actionHTTPStatus(cbResp), cbResp)
 				return
 			}
+			matched := 0
 			eng.mu.Lock()
 			for k := range keys {
-				eng.bypassedSet[k] = true
 				delete(eng.pausedSet, k)
 				if sess := eng.sessions[k]; sess != nil {
+					// 只为可随真实会话过期的键记录一次性放行，避免注入永久豁免。
+					eng.bypassedSet[k] = true
+					matched++
 					sess.BypassOnce = true
 					sess.Paused = false
 					sess.State = leashStateBypassed
@@ -1429,7 +1435,6 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 				writeActionResp(w, actionHTTPStatus(cbResp), cbResp)
 				return
 			}
-			matched := len(keys)
 			var resp map[string]any
 			if isOffReadOnly() {
 				resp = eng.ReadOnlySnapshot()
@@ -1444,25 +1449,9 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 
 		case "pause_update", "resume_update":
 			pause := act == "pause_update"
-			mac := canonMAC(req.MAC)
-			rawHost := strings.TrimSpace(req.DstHost)
-			if skey := strings.TrimSpace(req.SessionKey); skey != "" && (mac == "" || rawHost == "") {
-				if parts := strings.SplitN(skey, "|", 2); len(parts) == 2 {
-					if mac == "" {
-						mac = canonMAC(parts[0])
-					}
-					if rawHost == "" {
-						rawHost = parts[1]
-					}
-				}
-			}
-			if mac == "" {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "valid mac required"})
-				return
-			}
-			kind, normVal, ok := normalizeBlockTarget(rawHost)
+			mac, kind, normVal, ok := parseLeashSelector(req.MAC, req.DstHost, req.SessionKey, false)
 			if !ok {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "valid dst_host required"})
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "invalid or inconsistent update session"})
 				return
 			}
 			if !s.lockFilterWrite(w, r, false) {

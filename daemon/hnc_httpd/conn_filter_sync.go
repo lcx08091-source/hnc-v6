@@ -86,7 +86,8 @@ func (s *server) syncConnFilters(x connSources, prev filterSync, force bool) act
 	}
 	now := time.Now()
 	f := s.effectiveBlocks(x, now)
-	ips, dns := s.expandConnBlocks(f), expandConnBlockDomains(f)
+	ips, waitClient := s.expandConnBlockTargets(f)
+	dns := expandConnBlockDomains(f)
 	flat, dnsFlat := []byte(joinLines(ips)), []byte(joinLines(dns))
 	if len(flat) > maxConnExpansionBytes || len(dnsFlat) > maxConnExpansionBytes {
 		return connFileFail(errors.New("封锁列表超出容量"))
@@ -106,13 +107,20 @@ func (s *server) syncConnFilters(x connSources, prev filterSync, force bool) act
 	same := bytes.Equal(old, flat) && bytes.Equal(oldDNS, dnsFlat)
 	iface := readHotspotIfaceName(dir)
 	target := filterDigest(flat, dnsFlat, []byte(iface))
+	if waitClient {
+		target = filterDigest(flat, dnsFlat, []byte(iface), []byte("pending-client"))
+	}
 	rec := filterSync{ActiveApps: derivedEvidence(f), Iface: iface, HadConfig: x.blockData != nil, HadApps: x.appData != nil, Source: x.digest(), Target: target, State: actionStepUnknown, Attempts: 1}
+	rec.RetryDelete = x.retryDelete
+	if rec.RetryDelete == "" && prev.Source == rec.Source {
+		rec.RetryDelete = prev.RetryDelete
+	}
 	if prev.Target == target {
 		rec.Attempts = min(8, max(0, prev.Attempts)+1)
 	}
 	if !force && same {
 		switch {
-		case prev.Target == target && prev.State == actionStepVerified, prev.State == "" && len(flat) == 0 && len(dnsFlat) == 0:
+		case prev.Target == target && prev.State == actionStepVerified, prev.State == "" && !waitClient && len(flat) == 0 && len(dnsFlat) == 0:
 			if prev.State != "" && (prev.Source != rec.Source || !maps.Equal(prev.ActiveApps, rec.ActiveApps)) {
 				rec.State, rec.Attempts, rec.At = prev.State, 0, prev.At
 				if err := rec.store(dir, connSyncFile); err != nil {
@@ -163,10 +171,13 @@ func (s *server) syncConnFilters(x connSources, prev filterSync, force bool) act
 		return filterReadbackFailed("封锁策略同步期间发生变化", true)
 	}
 	valid, pending := connBlockReceipt(rc, out, ips, dns)
-	if !sameFiles() || target != filterDigest(flat, dnsFlat, []byte(readHotspotIfaceName(dir))) {
+	if !sameFiles() || iface != readHotspotIfaceName(dir) {
 		valid = false
 	}
-	r := filterResult("sync failed", rc, out, valid, pending)
+	r := filterResult("sync failed", rc, out, valid, pending || waitClient)
+	if waitClient && valid {
+		r.Detail += "，全热点 IP 规则等待真实设备上线"
+	}
 	if valid && (rc == 0 || rc == 8) {
 		triggerOffloadGuardApplyAsync(dir)
 	}

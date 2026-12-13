@@ -16,21 +16,23 @@ import (
 // 在发布派生文件前标记 pending。即使进程在写 flat 后中断，下一轮仍能补执行。
 // 不把 MAC / 域名复制进标记，摘要只用于检查配置或派生文件是否已经换代。
 type filterSync struct {
-	Iface      string          `json:"iface,omitempty"`
-	ActiveApps map[string]bool `json:"active_apps,omitempty"`
-	Target     string          `json:"target"`
-	Source     string          `json:"source"`
-	State      string          `json:"state"`
-	HadConfig  bool            `json:"config,omitempty"`
-	HadApps    bool            `json:"app_controls,omitempty"`
-	Attempts   int             `json:"attempts,omitempty"`
-	At         int64           `json:"ts,omitempty"`
+	Iface       string          `json:"iface,omitempty"`
+	ActiveApps  map[string]bool `json:"active_apps,omitempty"`
+	Target      string          `json:"target"`
+	Source      string          `json:"source"`
+	State       string          `json:"state"`
+	HadConfig   bool            `json:"config,omitempty"`
+	HadApps     bool            `json:"app_controls,omitempty"`
+	RetryDelete string          `json:"retry_delete,omitempty"`
+	Attempts    int             `json:"attempts,omitempty"`
+	At          int64           `json:"ts,omitempty"`
 }
 
 const (
 	seenConnBlocks uint32 = 1 << iota
 	seenAppControls
 	seenEncdns
+	encdnsOutOfSync
 )
 
 const (
@@ -76,6 +78,7 @@ func (v filterSync) finish(dir, name string, r actionResp) actionResp {
 	v.At = time.Now().Unix()
 	if v.State == actionStepVerified {
 		v.Attempts = 0
+		v.RetryDelete = ""
 	}
 	if err := v.store(dir, name); err != nil {
 		r.OK = false
