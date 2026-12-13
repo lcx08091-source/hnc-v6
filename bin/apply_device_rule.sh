@@ -5,7 +5,7 @@
 # 让 Go httpd 一次 exec 完成"远端设限速→实际生效"
 #
 # 用法:
-#   apply_device_rule.sh limit  <mac> <down_mbps> <up_mbps>
+#   apply_device_rule.sh limit  <mac> <down_mbps> <up_mbps> [manual_target_up_mbps]
 #   apply_device_rule.sh clear  <mac>
 #   apply_device_rule.sh bl_add <mac>
 #   apply_device_rule.sh bl_del <mac>
@@ -109,6 +109,11 @@ get_ip() {
                     }
                 }
                 blk = (endpos > 0) ? substr(rest, 1, endpos) : ""
+                if (blk ~ /"online"[[:space:]]*:[[:space:]]*(false|0|"false")([[:space:]]*,|[[:space:]]*$)/) {
+                    print "offline"
+                    found = 1
+                    exit
+                }
                 if (match(blk, /"ip"[[:space:]]*:[[:space:]]*"[0-9.]+"/)) {
                     seg = substr(blk, RSTART, RLENGTH)
                     if (match(seg, /[0-9.]+/)) {
@@ -126,6 +131,7 @@ get_ip() {
     ')
     # v5.8.8 (audit): 只回合法 IPv4,挡掉 1.2.3.4.5 这类畸形(awk 已限 [0-9.]、不可注入,
     # 这里再保证四段合法八位组),否则返回空,调用方按"无 IP"处理。
+    if [ "$_ip" = offline ] && [ "${2:-}" = check_online ]; then echo offline; return; fi
     if valid_ipv4 "$_ip"; then printf '%s\n' "$_ip"; else echo ""; fi
 }
 
@@ -339,117 +345,163 @@ is_mac_blacklisted() {
 # 整机限速与延迟、SQM 和应用子类共用设备标记与父类。
 has_other_tc_policy() {
     local field value cid
-    for field in delay_enabled sqm_enabled; do
-        value=$(sh "$JSON_SET" device_get "$MAC" "$field" 2>/dev/null)
+    for field in sqm_enabled app_qos delay_enabled; do
+        value=$(sh "$JSON_SET" device_get "$MAC" "$field" 2>/dev/null) || emit_err "cannot read $field"
         [ "$value" = "true" ] && return 0
     done
-    for field in delay_ms jitter_ms loss_pct; do
-        value=$(sh "$JSON_SET" device_get "$MAC" "$field" 2>/dev/null)
-        num_gt0 "$value" && return 0
-    done
+    # 仅旧设备缺少显式开关时从数值推断。开关为 false 的缓存参数不占队列。
+    if [ -z "$value" ]; then
+        for field in delay_ms jitter_ms loss_pct; do
+            value=$(sh "$JSON_SET" device_get "$MAC" "$field" 2>/dev/null) || emit_err "cannot read $field"
+            num_gt0 "$value" && return 0
+        done
+    fi
+    if [ -s "$HNC_DIR/data/app_limits.flat" ] &&
+        awk -v mac="$MAC" 'tolower($1)==tolower(mac) && $3+0>0 { found=1; exit } END{exit !found}' "$HNC_DIR/data/app_limits.flat"; then
+        return 0
+    fi
     cid="$MID"; [ "$MID" = "1" ] && cid=100
     [ -n "$IFACE" ] || return 1
-    grep -qx "$IFACE $cid" "$HNC_DIR/run/app_qos.state" 2>/dev/null ||
-        grep -qx "$IFACE $cid" "$HNC_DIR/run/app_limits.devs" 2>/dev/null
+    grep -Fxq "$IFACE $cid" "$HNC_DIR/run/app_qos.state" 2>/dev/null ||
+        grep -Fxq "$IFACE $cid" "$HNC_DIR/run/app_limits.devs" 2>/dev/null
+}
+
+valid_limit_rate() {
+    valid_nonneg_num "$1" && awk -v v="$1" 'BEGIN{exit !(v+0==0 || (v+0>=0.064 && v+0<=10485.76))}'
+}
+
+limit_pending_error() {
+    : > "$HNC_DIR/run/tc_restore_pending" || log "cannot set tc_restore_pending"
+    emit_err "$1 limit_repair_pending=1"
+}
+
+limit_target_check() {
+    case "$MAC" in 00:00:00:00:00:00|ff:ff:ff:ff:ff:ff) emit_err "protected mac" ;; esac
+    case "$IFACE" in
+        "") return 0 ;;
+        [-.]*|*..*|*[!A-Za-z0-9_.:-]*) emit_err "invalid hotspot interface" ;;
+    esac
+    if [ -r "/sys/class/net/$IFACE/address" ] && [ "$(cat "/sys/class/net/$IFACE/address")" = "$MAC" ]; then
+        emit_err "protected mac"
+    fi
+}
+
+# tc_manager 在成功或下行部分降级时单独报告核验结果。旧脚本仅退出 0 时不能伪造已验证。
+limit_tc_verified() { printf '%s\n' "$1" | grep -qx 'LIMIT_VERIFY=verified'; }
+
+# 仅上行在执行时才发现不受支持。此时尚未提交限速配置，应恢复原有 TC 与标记。
+restore_after_uplink_rejection() {
+    local enabled old_dn old_up out rc
+    enabled=$(sh "$JSON_SET" device_get "$MAC" limit_enabled 2>/dev/null) || return 1
+    if [ "$enabled" = true ]; then
+        old_dn=$(sh "$JSON_SET" device_get "$MAC" down_mbps 2>/dev/null) || return 1
+        old_up=$(sh "$JSON_SET" device_get "$MAC" up_mbps 2>/dev/null) || return 1
+        old_dn=${old_dn:-0}; old_up=${old_up:-0}
+        valid_limit_rate "$old_dn" && valid_limit_rate "$old_up" || return 1
+    elif has_other_tc_policy; then
+        old_dn=0; old_up=0
+    else
+        out=$(sh "$TC" remove "$IFACE" "$MID" 2>&1)
+        rc=$?
+        log "rollback remove mid=$MID rc=$rc: $out"
+        [ "$rc" = 0 ] && limit_tc_verified "$out" || return 1
+        sh "$IPT" unmark "$IP" "$MAC" "$MID" >> "$LOG" 2>&1 || return 1
+        is_mac_blacklisted "$MAC" || notify_offload "$MAC" 0
+        return 0
+    fi
+    out=$(HNC_CLIENT_MAC="$MAC" sh "$TC" set_limit "$IFACE" "$MID" "$old_dn" "$old_up" "$IP" 2>&1)
+    rc=$?
+    log "rollback set_limit mid=$MID rc=$rc: $out"
+    [ "$rc" = 0 ] && limit_tc_verified "$out"
 }
 
 case "$CMD" in
     limit)
-        DN_MBPS=$1
-        UP_MBPS=$2
-        [ -z "$DN_MBPS" ] && DN_MBPS=0
-        [ -z "$UP_MBPS" ] && UP_MBPS=0
-        if ! valid_nonneg_num "$DN_MBPS" || ! valid_nonneg_num "$UP_MBPS"; then
-            emit_err "invalid rate: down='$DN_MBPS' up='$UP_MBPS' (expected non-negative number)"
+        MAC=$(printf '%s' "$MAC" | tr 'A-F' 'a-f')
+        DN_MBPS=${1:-0}; UP_MBPS=${2:-0}; TARGET_UP=${3:-$UP_MBPS}
+        if ! valid_limit_rate "$DN_MBPS" || ! valid_limit_rate "$UP_MBPS" || ! valid_limit_rate "$TARGET_UP"; then
+            emit_err "invalid rate"
         fi
-        IP=$(get_ip "$MAC")
+        if ! num_gt0 "$DN_MBPS" && ! num_gt0 "$UP_MBPS"; then
+            emit_err "zero limit needs clear"
+        fi
+        if num_gt0 "$UP_MBPS"; then PENDING_UP=0; else PENDING_UP=$TARGET_UP; fi
+        IP=$(get_ip "$MAC" check_online)
         IFACE=$(sh "$DETECT" iface 2>/dev/null)
-        if [ -z "$IP" ] && ! has_device_or_v6_online "$MAC" "$IFACE"; then
-            emit_err "device not found in devices.json (mac=$MAC, 设备可能离线或还没被探到)"
+        limit_target_check
+        OFFLINE=false
+        if [ "$IP" = offline ] || [ -z "$IFACE" ] ||
+            { [ "$IFACE" = wlan0 ] && ! is_authoritative_wlan0_ap; } ||
+            { [ -z "$IP" ] && ! has_device_or_v6_online "$MAC" "$IFACE"; }; then
+            OFFLINE=true
         fi
-        if [ -z "$IFACE" ] || { [ "$IFACE" = "wlan0" ] && ! is_authoritative_wlan0_ap; }; then
-            emit_err "no active hotspot iface (got '$IFACE')"
-        fi
-        gate_lock || emit_err "gate_lock timeout (5s), another global op in progress"
+        gate_lock || emit_err "TC_ACTION_BUSY=1 gate_lock timeout"
         if ! MID=$(get_or_assign_mid "$MAC"); then
             gate_unlock
             emit_err "mark_id exhausted; too many devices with persistent rules"
         fi
+        if [ "$OFFLINE" = true ]; then
+            js_set_dev mark_id "$MID"
+            js_set_dev down_mbps "$DN_MBPS"
+            js_set_dev up_mbps "$UP_MBPS"
+            js_set_dev limit_enabled true
+            js_set_dev limit_pending_sync true
+            js_set_dev limit_target_up_mbps "$PENDING_UP"
+            js_set_dev last_seen_persist "$(now_ts)"
+            js_set_dev_flush
+            gate_unlock
+            [ -z "$JSON_FAILED" ] || emit_err "offline preset write failed"
+            echo "ok limit_pending_sync=1"
+            exit 0
+        fi
         if ! sh "$JSON_SET" device "$MAC" mark_id "$MID" >> "$LOG" 2>&1; then
             gate_unlock
-            emit_err "failed to write mark_id=$MID to rules.json (mid alloc race risk)"
+            emit_err "failed to write mark_id=$MID to rules.json"
         fi
-        sh "$JSON_SET" device "$MAC" last_seen_persist "$(now_ts)" >> "$LOG" 2>&1 || log "WARN: failed to update last_seen_persist for $MAC"
         gate_unlock
-        log "limit mac=$MAC ip=${IP:-(v6-only)} mid=$MID dn=${DN_MBPS}mbps up=${UP_MBPS}mbps iface=$IFACE"
-        # 1. iptables mark (纯 IPv6 设备无 IPv4 时传 "-" 挂载 L2 MAC + IPv6 下行正交标记)
-        sh "$IPT" mark "${IP:--}" "$MAC" "$MID" >> "$LOG" 2>&1 \
-            || emit_err "iptables mark failed (mid=$MID, see apply.log)"
-        # 2. tc set_limit (内部在 HNC_MARK 已就位后同步执行一次 v6_sync.sh, 无需下方再次重复派发)
+        log "limit mac=$MAC ip=${IP:-(v6-only)} mid=$MID dn=$DN_MBPS up=$UP_MBPS iface=$IFACE"
+        sh "$IPT" mark "${IP:--}" "$MAC" "$MID" >> "$LOG" 2>&1 ||
+            limit_pending_error "iptables mark failed (mid=$MID)"
         TC_OUT=$(HNC_CLIENT_MAC="$MAC" sh "$TC" set_limit "$IFACE" "$MID" "$DN_MBPS" "$UP_MBPS" "$IP" 2>&1)
         TC_RC=$?
-        [ -n "$TC_OUT" ] && log "tc set_limit output rc=$TC_RC: $TC_OUT"
-        if [ "$TC_RC" -ne 0 ] && [ "$TC_RC" -ne 8 ]; then
-            # 修改失败时，旧限速或延迟等功能仍依赖原设备标记。
-            PREV_LIMIT=$(sh "$JSON_SET" device_get "$MAC" limit_enabled 2>/dev/null)
-            if [ "$PREV_LIMIT" != "true" ] && ! has_other_tc_policy; then
-                sh "$IPT" unmark "$IP" "$MAC" "$MID" >> "$LOG" 2>&1 || log "rollback iptables unmark warn (mid=$MID)"
+        log "tc set_limit output rc=$TC_RC: $TC_OUT"
+        if [ "$TC_RC" != 0 ] && [ "$TC_RC" != 8 ]; then
+            PREV_LIMIT=$(sh "$JSON_SET" device_get "$MAC" limit_enabled 2>/dev/null) ||
+                limit_pending_error "cannot read previous limit"
+            if [ "$PREV_LIMIT" != true ] && ! has_other_tc_policy; then
+                sh "$IPT" unmark "$IP" "$MAC" "$MID" >> "$LOG" 2>&1 ||
+                    limit_pending_error "iptables rollback failed (mid=$MID)"
             fi
-            # 11/12 在取得锁前退出，其他失败可能已经改动部分队列。
-            if [ "$TC_RC" -ne 11 ] && [ "$TC_RC" -ne 12 ]; then
-                : > "$HNC_DIR/run/tc_restore_pending"
-            fi
+            case "$TC_RC" in
+                11|12|13|66) emit_err "tc set_limit failed (rc=$TC_RC)" ;;
+                *) limit_pending_error "tc set_limit failed (rc=$TC_RC)" ;;
+            esac
         fi
-        [ -x "$HNC_DIR/bin/hnc_clsact_sync.sh" ] && \
-            sh "$HNC_DIR/bin/hnc_clsact_sync.sh" >> "$LOG" 2>&1 || true
-        if [ "$TC_RC" -ne 0 ] && [ "$TC_RC" -ne 8 ]; then
-            emit_err "tc set_limit failed (rc=$TC_RC)"
-        fi
-        PARTIAL_TC=""
-        if [ $TC_RC -eq 8 ]; then
-            PARTIAL_TC="uplink"
-            UP_MBPS=0
+        RESULT="ok"
+        if [ "$TC_RC" = 8 ]; then
             if ! num_gt0 "$DN_MBPS"; then
-                log "tc set_limit partial rc=8 with down=0 -> effective 0/0 limit; rolling back (mac=$MAC mid=$MID)"
-                if ! has_other_tc_policy; then
-                    sh "$TC" remove "$IFACE" "$MID" >> "$LOG" 2>&1 || true
-                    sh "$IPT" unmark "$IP" "$MAC" "$MID" >> "$LOG" 2>&1 || log "rollback iptables unmark warn (mid=$MID)"
-                    is_mac_blacklisted "$MAC" || notify_offload "$MAC" 0
-                fi
-                [ -n "$IP" ] && js_set_dev ip "$IP"
-                js_set_dev down_mbps 0
-                js_set_dev up_mbps 0
-                js_set_dev limit_enabled false
-                js_set_dev last_seen_persist "$(now_ts)"
-                js_set_dev_flush
-                [ -x "$HNC_DIR/bin/hnc_clsact_sync.sh" ] && \
-                    sh "$HNC_DIR/bin/hnc_clsact_sync.sh" >> "$LOG" 2>&1 || true
+                restore_after_uplink_rejection || limit_pending_error "uplink rollback failed"
                 emit_err "uplink shaping unsupported on this kernel/ROM and downlink limit is 0"
             fi
-            log "tc set_limit partial: uplink failed, downlink kept (mac=$MAC mid=$MID)"
+            PENDING_UP=$TARGET_UP
+            UP_MBPS=0
+            RESULT="ok partial_tc_fail=uplink"
         fi
-        notify_offload "$MAC" 1
-        [ -s "$HNC_DIR/data/app_limits.flat" ] && : > "$HNC_DIR/run/app_limit.dirty" 2>/dev/null || true
-        # 3. 写 rules.json
         [ -n "$IP" ] && js_set_dev ip "$IP"
         js_set_dev down_mbps "$DN_MBPS"
         js_set_dev up_mbps "$UP_MBPS"
         js_set_dev limit_enabled true
+        js_set_dev limit_pending_sync false
+        js_set_dev limit_target_up_mbps "$PENDING_UP"
         js_set_dev last_seen_persist "$(now_ts)"
-        js_set_dev_flush
-        if [ -n "$JSON_FAILED" ]; then
-            log "limit applied (tc/iptables OK) but partial JSON write failed: $JSON_FAILED"
-            echo "error: partial_json_fail=$JSON_FAILED"
-            exit 8
-        else
-            if [ -n "$PARTIAL_TC" ]; then
-                log "limit applied with partial tc warning: $PARTIAL_TC"
-                echo "ok partial_tc_fail=$PARTIAL_TC"
-            else
-                log "limit applied OK"
-                echo "ok"
-            fi
+        js_set_dev_flush || limit_pending_error "partial_json_fail=$JSON_FAILED"
+        notify_offload "$MAC" 1
+        [ -s "$HNC_DIR/data/app_limits.flat" ] && : > "$HNC_DIR/run/app_limit.dirty"
+        if [ -x "$HNC_DIR/bin/hnc_clsact_sync.sh" ]; then
+            sh "$HNC_DIR/bin/hnc_clsact_sync.sh" >> "$LOG" 2>&1 || log "clsact map sync pending"
         fi
+        if limit_tc_verified "$TC_OUT"; then RESULT="$RESULT limit_verified=1"; else RESULT="$RESULT limit_verified=0"; fi
+        echo "$RESULT"
         ;;
 
     alloc_mid)
@@ -478,62 +530,49 @@ case "$CMD" in
         ;;
 
     clear)
+        MAC=$(printf '%s' "$MAC" | tr 'A-F' 'a-f')
         IP=$(get_ip "$MAC")
         IFACE=$(sh "$DETECT" iface 2>/dev/null)
-        MID=$(sh "$JSON_SET" device_get "$MAC" mark_id 2>/dev/null)
-        if [ -z "$MID" ] || ! echo "$MID" | grep -qE '^[0-9]+$'; then
-            log "clear mac=$MAC: no existing mid, skipping tc/iptables (nothing to clear)"
-            js_set_dev down_mbps 0
-            js_set_dev up_mbps 0
-            js_set_dev limit_enabled false
-            js_set_dev limit_pending_sync false
-            js_set_dev_flush
-            mkdir -p "$HNC_DIR/run" 2>/dev/null || true
-            : > "$HNC_DIR/run/app_limit.dirty" 2>/dev/null || true
-            if [ -n "$JSON_FAILED" ]; then
-                log "clear mac=$MAC (no-mid path) partial JSON write failed: $JSON_FAILED"
-                echo "error: partial_json_fail=$JSON_FAILED"
-                exit 8
+        limit_target_check
+        MID=$(sh "$JSON_SET" device_get "$MAC" mark_id 2>/dev/null) || emit_err "cannot read mark_id"
+        RESULT="ok"
+        RELEASE=false
+        if [ -z "$MID" ]; then
+            PREV_LIMIT=$(sh "$JSON_SET" device_get "$MAC" limit_enabled 2>/dev/null) || emit_err "cannot read previous limit"
+            [ "$PREV_LIMIT" != true ] || limit_pending_error "missing mark_id for active limit"
+        elif ! printf '%s' "$MID" | grep -Eq '^[1-9][0-9]?$'; then
+            limit_pending_error "invalid mark_id"
+        elif [ -n "$IFACE" ] && { [ "$IFACE" != wlan0 ] || is_authoritative_wlan0_ap; }; then
+            if has_other_tc_policy; then
+                TC_OUT=$(HNC_CLIENT_MAC="$MAC" sh "$TC" set_limit "$IFACE" "$MID" 0 0 "$IP" 2>&1)
+                TC_RC=$?
             else
-                echo "ok"
+                TC_OUT=$(sh "$TC" remove "$IFACE" "$MID" 2>&1)
+                TC_RC=$?
+                RELEASE=true
             fi
-            exit 0
-        fi
-        log "clear mac=$MAC ip=$IP mid=$MID iface=$IFACE"
-        if has_other_tc_policy; then
-            if [ -n "$IFACE" ] && { [ "$IFACE" != "wlan0" ] || is_authoritative_wlan0_ap; }; then
-                HNC_CLIENT_MAC="$MAC" sh "$TC" set_limit "$IFACE" "$MID" 0 0 "$IP" >> "$LOG" 2>&1 \
-                    || emit_err "tc clear rate failed (mid=$MID rc=$?)"
-            else
-                log "clear warn: no active iface, preserved iptables mark for other rules"
+            log "tc clear mid=$MID rc=$TC_RC: $TC_OUT"
+            case "$TC_RC" in
+                0) if limit_tc_verified "$TC_OUT"; then RESULT="$RESULT limit_verified=1"; else RESULT="$RESULT limit_verified=0"; fi ;;
+                11|12|13|66) emit_err "tc clear failed (mid=$MID rc=$TC_RC)" ;;
+                *) limit_pending_error "tc clear failed (mid=$MID rc=$TC_RC)" ;;
+            esac
+            if [ "$RELEASE" = true ]; then
+                [ -n "$IP" ] || IP=$(get_rule_ip "$MAC")
+                valid_ipv4 "$IP" || IP=""
+                sh "$IPT" unmark "$IP" "$MAC" "$MID" >> "$LOG" 2>&1 ||
+                    limit_pending_error "iptables unmark failed (mid=$MID)"
             fi
-            log "clear limit only: other rules preserved (mac=$MAC mid=$MID)"
-        else
-            if [ -n "$IFACE" ] && { [ "$IFACE" != "wlan0" ] || is_authoritative_wlan0_ap; }; then
-                sh "$TC" remove "$IFACE" "$MID" >> "$LOG" 2>&1 || emit_err "tc remove failed (mid=$MID rc=$?)"
-            fi
-            is_mac_blacklisted "$MAC" || notify_offload "$MAC" 0
-            UNMARK_IP=$IP
-            [ -n "$UNMARK_IP" ] || UNMARK_IP=$(get_rule_ip "$MAC")
-            valid_ipv4 "$UNMARK_IP" || UNMARK_IP=""
-            sh "$IPT" unmark "$UNMARK_IP" "$MAC" "$MID" >> "$LOG" 2>&1 || emit_err "iptables unmark failed (mid=$MID)"
         fi
         js_set_dev down_mbps 0
         js_set_dev up_mbps 0
         js_set_dev limit_enabled false
         js_set_dev limit_pending_sync false
-        js_set_dev_flush
-        # 触发 apply_app_limits 重算并抬高单应用 1:9eXX 兜底 ceil(消除旧整机限速 ceil 残留钳制)
-        mkdir -p "$HNC_DIR/run" 2>/dev/null || true
-        : > "$HNC_DIR/run/app_limit.dirty" 2>/dev/null || true
-        if [ -n "$JSON_FAILED" ]; then
-            log "clear applied (tc/iptables OK) but partial JSON write failed: $JSON_FAILED"
-            echo "error: partial_json_fail=$JSON_FAILED"
-            exit 8
-        else
-            log "clear OK"
-            echo "ok"
-        fi
+        js_set_dev limit_target_up_mbps 0
+        js_set_dev_flush || limit_pending_error "partial_json_fail=$JSON_FAILED"
+        if [ "$RELEASE" = true ]; then is_mac_blacklisted "$MAC" || notify_offload "$MAC" 0; fi
+        : > "$HNC_DIR/run/app_limit.dirty"
+        echo "$RESULT"
         ;;
 
     bl_add)

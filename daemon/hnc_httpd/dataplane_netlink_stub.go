@@ -1114,6 +1114,9 @@ func tryNativeRuleClear(_, _ string) bool {
 }
 
 // tryNativeRuleSetEx / tryNativeRuleClearEx 非 Linux 平台: 原生路径不可用, 交给调用方回退 Shell。
+func tryNativeLimit(_, _, _, _ string, _ limitWrite) limitNativeResult { return limitNativeResult{} }
+func markLimitRepair(_ string) error                                   { return errNetlinkUnsupportedOS }
+
 func tryNativeRuleSetEx(_, _, _, _ string) limitNativeResult {
 	return limitNativeResult{}
 }

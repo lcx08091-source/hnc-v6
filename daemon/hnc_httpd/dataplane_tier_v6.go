@@ -158,8 +158,6 @@ var (
 	defaultDPActorOnce  sync.Once
 	defaultDPActor      *DataplaneActor
 	defaultDPActorReady atomic.Bool
-
-	dpSyncPendingLimitsHook func(hncDir string)
 )
 
 func defaultDPTierHooks() dpTierHooks {
@@ -191,9 +189,6 @@ func init() {
 	RegisterServerVectorSyncProvider("dataplane_tier", func(s *server) any {
 		if s != nil && s.hncDir != "" {
 			RefreshDataplaneTierIfNeeded(s.hncDir, "")
-			if dpSyncPendingLimitsHook != nil {
-				dpSyncPendingLimitsHook(s.hncDir)
-			}
 		}
 		return CurrentDataplaneTierStatus()
 	})

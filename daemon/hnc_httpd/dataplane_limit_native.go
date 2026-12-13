@@ -361,18 +361,13 @@ func checkClearedLimit(dir, mac string, t clearTarget, res limitNativeResult) ac
 	case ifb > 0:
 		check(limitStepUp, ifb, t.sharedUp)
 	default:
-		summary := nlDumpIngressFilterSummary(idx)
-		switch {
-		case devicePolicePresent(summary, t.mid):
-			fail(limitStepUp, "设备上行 police 仍在生效")
-		case summary == "":
-			r.Steps[limitStepUp] = actionStepUnknown
-		default:
-			r.Steps[limitStepUp] = actionStepVerified
-		}
+		r.Steps[limitStepUp] = actionStepVerified
+	}
+	if err := checkDevicePolice(dir, t.iface, mac, "", t.mid, 0); err != nil {
+		fail(limitStepUp, "入口过滤器无法确认清除: "+err.Error())
 	}
 	dm, exists, readErr := rulesStore.GetDeviceMap(dir, mac)
-	if readErr != nil || (exists && (anyToRuleBool(dm["limit_enabled"]) || anyToRuleBool(dm["limit_pending_sync"]))) {
+	if readErr != nil || (exists && (!checkLimitConfig(dm, "0", "0", false) || numberStringPositive(anyToRuleString(dm["limit_target_up_mbps"])))) {
 		fail("config", "设备配置仍有限速或无法读取")
 	}
 	if r.OK && (r.Steps[limitStepUp] == actionStepUnknown || r.Steps[limitStepDown] == actionStepUnknown) {
