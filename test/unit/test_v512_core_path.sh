@@ -166,9 +166,12 @@ assert_mock_not_called "ingress pref 2" "mirred 已在 pref 2, 不应 del pref 2
     assert_mock_not_called "filter add" "mirred 已在, 不应重装" && test_pass
 mock_teardown
 
+. "$HNC_REPO_ROOT/test/helpers/iptables_mock.sh"
+
 # ═══ watchdog action full_init: 延迟 re-restore 不得拖住调用方的 stdout 管道 ═══
 test_start "watchdog action full_init: 被 \$(...) 捕获时不因后台 sleep 15 阻塞"
 mock_setup
+install_iptables_mock "$MOCK_BIN_DIR"
 echo "wlan2" > "$HNC_TEST_DIR/run/iface.cache"
 mock_set_stdout ip "    inet 192.168.43.1/24 scope global wlan2"
 echo '{"version":1,"devices":{},"blacklist":[],"whitelist":[]}' > "$HNC_TEST_DIR/data/rules.json"
@@ -178,7 +181,7 @@ t1=$(date +%s)
 # 结束后把状态改掉,让残留的后台子 shell 醒来后什么都不做
 echo "PENDING" > "$HNC_TEST_DIR/run/hnc_state"
 el=$((t1 - t0))
-if [ "$el" -lt 12 ]; then test_pass; else test_fail "full_init 捕获输出耗时 ${el}s(后台子 shell 持有管道)"; fi
+if [ "$el" -lt 12 ] && printf '%s\n' "$_out" | grep -q '^ACTIVE:wlan2$'; then test_pass; else test_fail "full_init 捕获输出耗时 ${el}s(后台子 shell 持有管道)"; fi
 mock_teardown
 
 # v5.33: 「mq 子队列下的 HNC htb 视为健康」与「pending 时判不健康」两条规则健康
@@ -189,11 +192,11 @@ mock_teardown
 # ═══ watchdog full_restore: restore 因锁竞争失败 → 下轮仍判不健康 ═══
 test_start "watchdog full_restore: restore rc=12 时落 pending(Go 规则健康检查见标记判不健康)"
 mock_setup
+install_iptables_mock "$MOCK_BIN_DIR"
 echo "wlan2" > "$HNC_TEST_DIR/run/iface.cache"
 date +%s > "$HNC_TEST_DIR/run/capability_probe_last"
 mock_set_stdout ip "    inet 192.168.43.1/24 scope global wlan2"
 mock_set_stdout tc "qdisc htb 1: root refcnt 2 r2q 10 default 0x9999"
-mock_set_stdout iptables "-A HNC_RESTORE -m connmark ! --mark 0x0/0xffff0000 -j CONNMARK --restore-mark --nfmask 0xffff0000 --ctmask 0xffff0000"
 echo '{"version":1,"devices":{},"blacklist":["dd:dd:dd:dd:dd:08"],"whitelist":[]}' > "$HNC_TEST_DIR/data/rules.json"
 # 模拟另一个活着的 tc 写者持有 tc_action_lock(租约内)
 mkdir -p "$HNC_TEST_DIR/run/tc_action.lock"
@@ -205,6 +208,7 @@ mock_teardown
 
 test_start "watchdog full_restore: tc_htb=false 时仍恢复黑名单"
 mock_setup
+install_iptables_mock "$MOCK_BIN_DIR"
 echo "wlan2" > "$HNC_TEST_DIR/run/iface.cache"
 date +%s > "$HNC_TEST_DIR/run/capability_probe_last"
 mock_set_stdout ip "    inet 192.168.43.1/24 scope global wlan2"
@@ -212,6 +216,17 @@ echo '{"tc_htb": false, "tc_netem": false, "uplink_supported": false}' > "$HNC_T
 echo '{"version":1,"devices":{},"blacklist":["dd:dd:dd:dd:dd:08"],"whitelist":[]}' > "$HNC_TEST_DIR/data/rules.json"
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/watchdog.sh" action full_restore test >/dev/null 2>&1
 assert_mock_called "HNC_CTRL -m mac --mac-source dd:dd:dd:dd:dd:08 -j DROP" "黑名单 DROP 必须恢复" && test_pass
+mock_teardown
+
+test_start "watchdog full_restore: 防火墙恢复被拒仍需在下轮重试"
+mock_setup
+install_iptables_mock "$MOCK_BIN_DIR"
+echo "wlan2" > "$HNC_TEST_DIR/run/iface.cache"
+mock_set_stdout ip "    inet 192.168.43.1/24 scope global wlan2"
+echo 'deny iptables mangle -S' > "$HNC_TEST_DIR/ipt.fault"
+HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/watchdog.sh" action full_restore test >/dev/null 2>&1
+assert_exit_nonzero "$?" "未读到防火墙状态不能上报成功" &&
+    assert_file_exists "$HNC_TEST_DIR/run/tc_restore_pending" "失败后须排队恢复" && test_pass
 mock_teardown
 
 # ═══ device_detect iface: 缓存的接口已消失 → 重新探测 ═══════════

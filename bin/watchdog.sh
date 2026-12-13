@@ -280,6 +280,8 @@ full_restore() {
         return 75
     fi
 
+    # 在第一次写入前记录未完成恢复，防火墙探测或挂链失败也必须由下一轮接续。
+    : > "$RUN/tc_restore_pending" || return 1
     sh "$HNC_DIR/bin/iptables_manager.sh" init >> "$LOG" 2>&1 || return $?
     sh "$HNC_DIR/bin/whitelist_sync.sh" >> "$LOG" 2>&1 || true
     sh "$HNC_DIR/bin/quic_block_sync.sh" >> "$LOG" 2>&1 || true
@@ -287,8 +289,6 @@ full_restore() {
     sh "$HNC_DIR/bin/encdns_sync.sh" >> "$LOG" 2>&1 || true
     sh "$HNC_DIR/bin/webui_guard.sh" apply >> "$LOG" 2>&1 || true
     # Go 主循环已按接口代次执行能力探测，不能在恢复时绕过退避再跑一遍。
-    # 即使随后遇到动作锁，已发起的完整恢复仍需下一轮接续。
-    : > "$RUN/tc_restore_pending"
     if ! watchdog_tc_core_supported; then
         watchdog_mark_tc_unsupported_once tc_htb
         sh "$HNC_DIR/bin/tc_manager.sh" restore "$iface" >> "$LOG" 2>&1 || return $?

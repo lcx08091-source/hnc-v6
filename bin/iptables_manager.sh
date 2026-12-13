@@ -34,7 +34,7 @@
 #        restore 后 tc fw filter 再也匹配不到 → v6 下行限速全部失效。
 #        在 v4 侧不易察觉是因为 v4 下行还有一条 -d IP 规则直接打全 mark 兜底。)
 #   4. $IP6T 不可用时优雅降级到纯 v4 模式（IPV6_OK=0，日志 warn）
-#   5. 代码结构：引入 ipt_dual / ipt_dual_q / _ensure_chain / _ensure_link 助手
+#   5. 代码结构：引入 ipt_dual 与 hnc_iptables_lifecycle.sh 分别管理设备和全局链
 #
 # 架构（v4+v6）:
 #   mangle/PREROUTING  → HNC_RESTORE: CONNMARK → MARK
@@ -94,13 +94,8 @@ _ipt_probe_wait_bin() {
     "$_b" -w 2 -t filter -L -n >/dev/null 2>&1
     _rc=$?
     if [ "$_rc" -eq 2 ]; then
-        "$_b" -w -t filter -L -n >/dev/null 2>&1
-        _rc=$?
-        if [ "$_rc" -eq 2 ]; then
-            printf '%s\n' "$_b"
-        else
-            printf '%s -w\n' "$_b"
-        fi
+        # 旧实现仅支持无限等待的 -w，改为可上报的快速失败。
+        printf '%s\n' "$_b"
     else
         # rc=0 或 rc=4(短暂 xtables 锁竞争超时)等非语法错误: 保持 -w 2 绝不误清!
         printf '%s -w 2\n' "$_b"
@@ -230,28 +225,6 @@ ipt_dual_del_all() {
     return 0
 }
 
-_ensure_chain() {
-    _ipt_resolve
-    local table=$1 chain=$2
-    $IPT -t "$table" -N "$chain" 2>/dev/null
-    $IPT -t "$table" -F "$chain" 2>/dev/null
-    if ipv6_table_ok "$table"; then
-        $IP6T -t "$table" -N "$chain" 2>/dev/null
-        $IP6T -t "$table" -F "$chain" 2>/dev/null
-    fi
-}
-
-_ensure_link() {
-    _ipt_resolve
-    local table=$1 parent=$2 child=$3 pos=${4:-1}
-    $IPT -t "$table" -C "$parent" -j "$child" 2>/dev/null \
-        || $IPT -t "$table" -I "$parent" "$pos" -j "$child"
-    if ipv6_table_ok "$table"; then
-        $IP6T -t "$table" -C "$parent" -j "$child" 2>/dev/null \
-            || $IP6T -t "$table" -I "$parent" "$pos" -j "$child" 2>/dev/null
-    fi
-}
-
 _ensure_fwd_ordered_one() {
     local _cmd="$1" _child="$2" _st _pos
     [ -n "$_cmd" ] && [ -n "$_child" ] || return 0
@@ -310,212 +283,6 @@ _ensure_fwd_ordered_link() {
     fi
 }
 
-_ensure_postrouting_tail() {
-    _ipt_resolve
-    local _cmd="$1" _ch="$2" _del_n _k
-    if ! $_cmd -t mangle -C POSTROUTING -j "$_ch" 2>/dev/null; then
-        $_cmd -t mangle -A POSTROUTING -j "$_ch"
-        return $?
-    fi
-    _del_n=$($_cmd -t mangle -L POSTROUTING -n --line-numbers 2>/dev/null | awk -v ch="$_ch" '
-        $1 ~ /^[0-9]+$/ {
-            ln = $1 + 0
-            max_ln = ln
-            if ($2 == ch) { cnt++; eg_ln = ln }
-        }
-        END {
-            if (cnt > 0 && (cnt > 1 || eg_ln < max_ln)) printf "%d\n", cnt
-        }
-    ')
-    if [ -n "$_del_n" ]; then
-        _k=0
-        while [ "$_k" -lt "$_del_n" ]; do
-            $_cmd -t mangle -D POSTROUTING -j "$_ch" 2>/dev/null || break
-            _k=$((_k + 1))
-        done
-        $_cmd -t mangle -A POSTROUTING -j "$_ch"
-    fi
-}
-
-_heal_postrouting_before_save() {
-    _ipt_resolve
-    local _cmd="$1" _ch="$2" _del_n _k _save_ln
-    _del_n=$($_cmd -t mangle -L POSTROUTING -n --line-numbers 2>/dev/null | awk -v ch="$_ch" '
-        $1 ~ /^[0-9]+$/ {
-            ln = $1 + 0
-            if ($2 == "HNC_SAVE" && save_ln == 0) save_ln = ln
-            if ($2 == ch) { cnt++; max_ch = ln }
-        }
-        END {
-            if (cnt > 0 && save_ln > 0 && (max_ch > save_ln || cnt > 1)) printf "%d\n", cnt
-        }
-    ')
-    [ -n "$_del_n" ] || return 0
-    _k=0
-    while [ "$_k" -lt "$_del_n" ]; do
-        $_cmd -t mangle -D POSTROUTING -j "$_ch" 2>/dev/null || break
-        _k=$((_k + 1))
-    done
-    _save_ln=$($_cmd -t mangle -L POSTROUTING -n --line-numbers 2>/dev/null | awk '$1 ~ /^[0-9]+$/ && $2 == "HNC_SAVE" {print $1; exit}')
-    if [ -n "$_save_ln" ]; then
-        $_cmd -t mangle -I POSTROUTING "$_save_ln" -j "$_ch" 2>/dev/null \
-            || $_cmd -t mangle -A POSTROUTING -j "$_ch" 2>/dev/null
-    else
-        $_cmd -t mangle -A POSTROUTING -j "$_ch" 2>/dev/null
-    fi
-}
-
-# 检测是否存在活跃 VPN 口(tun+/wg+/utun+/sing_tun+/Meta)且系统或该接口显式设了 disable_ipv6=1
-_vpn_ipv6_disabled() {
-    local _sys_net="${HNC_SYS_NET:-/sys/class/net}"
-    local _proc_v6="${HNC_PROC_IPV6_CONF:-/proc/sys/net/ipv6/conf}"
-    local _d _ifn _oper _flags _dis_all _dis_if
-    _dis_all=$(cat "$_proc_v6/all/disable_ipv6" 2>/dev/null | tr -d ' \t\r\n')
-    for _d in "$_sys_net"/tun* "$_sys_net"/wg* "$_sys_net"/utun* "$_sys_net"/sing_tun* "$_sys_net"/Meta; do
-        [ -e "$_d" ] || continue
-        _ifn=${_d##*/}
-        _oper=$(cat "$_d/operstate" 2>/dev/null | tr -d ' \t\r\n')
-        [ "$_oper" = "down" ] && continue
-        _flags=$(cat "$_d/flags" 2>/dev/null | tr -d ' \t\r\n')
-        case "$_flags" in
-            0x*) [ $(( _flags & 1 )) -eq 0 ] && continue ;;
-        esac
-        _dis_if=$(cat "$_proc_v6/$_ifn/disable_ipv6" 2>/dev/null | tr -d ' \t\r\n')
-        if [ "$_dis_all" = "1" ] || [ "$_dis_if" = "1" ]; then
-            return 0
-        fi
-    done
-    return 1
-}
-
-# ═══════════════════════════════════════════════════════════════
-# 初始化所有链（v4 + v6）
-# ═══════════════════════════════════════════════════════════════
-init_chains() {
-    ipv6_mangle_ok >/dev/null 2>&1 || true
-    ipv6_filter_ok >/dev/null 2>&1 || true
-    log "=== Init chains (ipv6_mangle=$IPV6_OK ipv6_filter=$IPV6_FILTER_OK) ==="
-
-    for mod in xt_CONNMARK xt_connmark xt_mark xt_mac xt_conntrack xt_TCPMSS \
-               nf_conntrack nf_conntrack_ipv6 nf_defrag_ipv6 \
-               ip6t_REJECT ip6t_mac; do
-        modprobe "$mod" 2>/dev/null || true
-    done
-    echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
-    if _vpn_ipv6_disabled; then
-        log "Active VPN has disable_ipv6=1; skip enabling ipv6/conf/all/forwarding to prevent IPv6 leak"
-    else
-        echo 1 > /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null || true
-    fi
-
-    # ── HNC_PREROUTE_GUARD (mangle/PREROUTING): 清净高 16 位防 clsact 残留与代理碰撞 ──
-    if $IPT -t mangle -S PREROUTING 2>/dev/null | grep -q 'HNC_RESTORE'; then
-        ipt_dual_del_all -t mangle -D PREROUTING -j HNC_RESTORE
-    fi
-    _ensure_chain mangle HNC_PREROUTE_GUARD
-    ipt_dual -t mangle -A HNC_PREROUTE_GUARD \
-        -m mark --mark 0x00800000/0x00800000 \
-        -j MARK --set-xmark 0x0/0xffff0000
-    _ensure_link mangle PREROUTING HNC_PREROUTE_GUARD 1
-
-    # ── HNC_RESTORE (mangle/FORWARD pos 1): CONNMARK → MARK ───
-    _ensure_chain mangle HNC_RESTORE
-    ipt_dual -t mangle -A HNC_RESTORE \
-        -m connmark ! --mark "0x0/$CONNMARK_MASK" \
-        -j CONNMARK --restore-mark \
-        --nfmask "$CONNMARK_MASK" --ctmask "$CONNMARK_MASK"
-    _ensure_link mangle FORWARD HNC_RESTORE 1
-
-    # ── HNC_MARK (mangle/FORWARD pos 2): MAC/IP → MARK ────────
-    _ensure_chain mangle HNC_MARK
-    _ensure_link mangle FORWARD HNC_MARK 2
-
-    # ── HNC_STATS (mangle/FORWARD pos 3): 双栈流量字节计数 (v4 + v6) ──
-    if ! $IPT -t mangle -L HNC_STATS -n >/dev/null 2>&1; then
-        $IPT -t mangle -N HNC_STATS 2>/dev/null
-        rm -f "$HNC_DIR/run/stats_v6_map" "$HNC_DIR/run/stats_v6_retired" 2>/dev/null
-    fi
-    $IPT -t mangle -C FORWARD -j HNC_STATS 2>/dev/null \
-        || $IPT -t mangle -I FORWARD 3 -j HNC_STATS 2>/dev/null \
-        || $IPT -t mangle -A FORWARD -j HNC_STATS
-    if ipv6_mangle_ok; then
-        if ! $IP6T -t mangle -L HNC_STATS -n >/dev/null 2>&1; then
-            $IP6T -t mangle -N HNC_STATS 2>/dev/null
-            rm -f "$HNC_DIR/run/stats_v6_map" "$HNC_DIR/run/stats_v6_retired" 2>/dev/null
-        fi
-        $IP6T -t mangle -C FORWARD -j HNC_STATS 2>/dev/null \
-            || $IP6T -t mangle -I FORWARD 3 -j HNC_STATS 2>/dev/null \
-            || $IP6T -t mangle -A FORWARD -j HNC_STATS 2>/dev/null
-    fi
-
-    # ── HNC_TCPMSS (mangle/FORWARD): 双栈 TCPMSS 钳制防 VPN/CLAT/PPPoE 握手卡死(缺模块容错跳过) ──
-    $IPT -t mangle -N HNC_TCPMSS 2>/dev/null || true
-    $IPT -t mangle -F HNC_TCPMSS 2>/dev/null || true
-    if $IPT -t mangle -A HNC_TCPMSS -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; then
-        $IPT -t mangle -C FORWARD -j HNC_TCPMSS 2>/dev/null \
-            || $IPT -t mangle -I FORWARD 4 -j HNC_TCPMSS 2>/dev/null \
-            || $IPT -t mangle -A FORWARD -j HNC_TCPMSS 2>/dev/null || true
-    else
-        ipt_del_all "$IPT" -t mangle -D FORWARD -j HNC_TCPMSS
-        $IPT -t mangle -X HNC_TCPMSS 2>/dev/null || true
-    fi
-    if ipv6_mangle_ok; then
-        $IP6T -t mangle -N HNC_TCPMSS 2>/dev/null || true
-        $IP6T -t mangle -F HNC_TCPMSS 2>/dev/null || true
-        if $IP6T -t mangle -A HNC_TCPMSS -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; then
-            $IP6T -t mangle -C FORWARD -j HNC_TCPMSS 2>/dev/null \
-                || $IP6T -t mangle -I FORWARD 4 -j HNC_TCPMSS 2>/dev/null \
-                || $IP6T -t mangle -A FORWARD -j HNC_TCPMSS 2>/dev/null || true
-        else
-            ipt_del_all "$IP6T" -t mangle -D FORWARD -j HNC_TCPMSS
-            $IP6T -t mangle -X HNC_TCPMSS 2>/dev/null || true
-        fi
-    fi
-
-    # ── HNC_SAVE (mangle/POSTROUTING pos 1): MARK → CONNMARK ──
-    _ensure_chain mangle HNC_SAVE
-    ipt_dual -t mangle -A HNC_SAVE \
-        -m mark ! --mark "0x0/$CONNMARK_MASK" \
-        -j CONNMARK --save-mark \
-        --nfmask "$CONNMARK_MASK" --ctmask "$CONNMARK_MASK"
-    _ensure_link mangle POSTROUTING HNC_SAVE 1
-
-    # ── HNC_EGRESS_FIX (mangle/POSTROUTING tail): 修复 bw_mangle 冲刷并保护多蜂窝/VPN 出向 mark ──
-    _ensure_chain mangle HNC_EGRESS_FIX
-    for _eg_if in ccmni+ sipa_eth+ seth_+ gti+ wwan+ v4-+ clat+ tun+ wg+ tailscale+ utun+ sing_tun+ Meta; do
-        ipt_dual -t mangle -A HNC_EGRESS_FIX -o "$_eg_if" -j RETURN
-    done
-    ipt_dual -t mangle -A HNC_EGRESS_FIX \
-        ! -o rmnet+ -m connmark --mark 0x00800000/0x00800000 \
-        -j CONNMARK --restore-mark \
-        --nfmask "$CONNMARK_MASK" --ctmask "$CONNMARK_MASK"
-    for _pr_ch in HNC_APP_LIMIT_DOWN HNC_APP_QOS; do
-        _heal_postrouting_before_save "$IPT" "$_pr_ch"
-        ipv6_mangle_ok && _heal_postrouting_before_save "$IP6T" "$_pr_ch" 2>/dev/null || true
-    done
-    _ensure_postrouting_tail "$IPT" HNC_EGRESS_FIX
-    if ipv6_mangle_ok; then
-        _ensure_postrouting_tail "$IP6T" HNC_EGRESS_FIX 2>/dev/null || true
-    fi
-
-    # ── HNC_CTRL (filter/FORWARD): 黑名单 DROP ───────────────
-    _ensure_chain filter HNC_CTRL
-    _ensure_fwd_ordered_link HNC_CTRL
-
-    # ── HNC_WHITELIST (filter/FORWARD): 白名单模式 ───────────
-    _ensure_chain filter HNC_WHITELIST
-    _ensure_fwd_ordered_link HNC_WHITELIST
-
-    log "=== Chains initialized OK ==="
-}
-
-# ═══════════════════════════════════════════════════════════════
-# 为设备打 MARK
-# v4 上行：src IP+MAC (精确) + MAC 兜底 (应对 IP 未识别)
-# v4 下行：dst IP
-# v6 上行：MAC 兜底
-# v6 下行：靠 HNC_RESTORE 从 conntrack 恢复 mark
-# ═══════════════════════════════════════════════════════════════
 _IPT_IP6_CANON_AWK='
 function canon_ip6(raw,    s, hal, nl, nr, L, R, z, out, i, h) {
     s = tolower(raw)
@@ -967,24 +734,32 @@ whitelist_remove() {
 STATS_LOCK_DIR="$HNC_DIR/run/stats_v6.lock"
 stats_lock() {
     mkdir -p "$HNC_DIR/run" 2>/dev/null
-    local _n=0 _lp _ts _now
+    local _n=0 _lp _ts _now _stale _grave
     while ! mkdir "$STATS_LOCK_DIR" 2>/dev/null; do
         _lp=$(cat "$STATS_LOCK_DIR/pid" 2>/dev/null)
-        _ts=$(cat "$STATS_LOCK_DIR/ts" 2>/dev/null)
-        _now=$(date +%s 2>/dev/null || echo 0)
-        if [ -n "$_lp" ] && ! kill -0 "$_lp" 2>/dev/null; then
-            rm -rf "$STATS_LOCK_DIR" 2>/dev/null
-            continue
-        fi
-        case "$_ts:$_now" in
-            *[!0-9:]*|:*) ;;
-            *) [ "$_ts" -gt 0 ] && [ $((_now - _ts)) -ge 15 ] && rm -rf "$STATS_LOCK_DIR" 2>/dev/null && continue ;;
+        _stale=0
+        case "$_lp" in
+            ''|0*|*[!0-9]*|??????????*)
+                # 持锁进程在写 pid 前退出时，给目录初始化留出余量。
+                _ts=$(stat -c %Y "$STATS_LOCK_DIR" 2>/dev/null)
+                _now=$(date +%s 2>/dev/null || echo 0)
+                case "$_ts:$_now" in *[!0-9:]*|:*) ;;
+                    *) [ $((_now - _ts)) -ge 30 ] && _stale=1 ;;
+                esac ;;
+            *) [ ! -d "/proc/$_lp" ] && ! kill -0 "$_lp" 2>/dev/null && _stale=1 ;;
         esac
+        if [ "$_stale" = 1 ] && [ "$(cat "$STATS_LOCK_DIR/pid" 2>/dev/null)" = "$_lp" ]; then
+            _grave="$STATS_LOCK_DIR.stale.$$"
+            if mv "$STATS_LOCK_DIR" "$_grave" 2>/dev/null; then
+                rm -rf "$_grave"
+                continue
+            fi
+        fi
         _n=$((_n + 1))
         [ "$_n" -ge 30 ] && return 1
         sleep 0.1 2>/dev/null || sleep 1
     done
-    echo "$$" > "$STATS_LOCK_DIR/pid" 2>/dev/null
+    echo "$$" > "$STATS_LOCK_DIR/pid" 2>/dev/null || { rmdir "$STATS_LOCK_DIR"; return 1; }
     date +%s > "$STATS_LOCK_DIR/ts" 2>/dev/null
     return 0
 }
@@ -1026,103 +801,8 @@ _ensure_v4_stats_ip() {
 }
 
 # ═══════════════════════════════════════════════════════════════
-# 清理所有规则（v4+v6）
-# 双栈清理所有链 + 解绑所有 builtin 跳转
+# 双栈统计地址归一化
 # ═══════════════════════════════════════════════════════════════
-cleanup() {
-    _ipt_resolve
-    log "Cleanup all HNC rules..."
-
-    # 解除 builtin 链上的 jump（v4+v6 双栈，循环 -D 清除可能的历史重复挂载）
-    for entry in \
-        "mangle PREROUTING  HNC_PREROUTE_GUARD" \
-        "mangle PREROUTING  HNC_RESTORE" \
-        "mangle FORWARD     HNC_RESTORE" \
-        "mangle FORWARD     HNC_MARK"    \
-        "mangle FORWARD     HNC_STATS"   \
-        "mangle FORWARD     HNC_TCPMSS"  \
-        "mangle POSTROUTING HNC_SAVE"    \
-        "mangle POSTROUTING HNC_EGRESS_FIX" \
-        "filter FORWARD     HNC_CTRL"    \
-        "filter FORWARD     HNC_ISOLATE" \
-        "filter FORWARD     HNC_WHITELIST"; do
-        set -- $entry
-        ipt_dual_del_all -t "$1" -D "$2" -j "$3"
-    done
-
-    # flush + delete 所有用户链（v4）
-    for chain in HNC_PREROUTE_GUARD HNC_RESTORE HNC_MARK HNC_STATS HNC_TCPMSS HNC_SAVE HNC_EGRESS_FIX; do
-        $IPT -t mangle -F "$chain" 2>/dev/null
-        $IPT -t mangle -X "$chain" 2>/dev/null
-    done
-    for chain in HNC_CTRL HNC_ISOLATE HNC_WHITELIST; do
-        $IPT -t filter -F "$chain" 2>/dev/null
-        $IPT -t filter -X "$chain" 2>/dev/null
-    done
-
-    # flush + delete 所有用户链（v6，mangle 与 filter 独立判断）
-    if ipv6_mangle_ok; then
-        for chain in HNC_PREROUTE_GUARD HNC_RESTORE HNC_MARK HNC_STATS HNC_TCPMSS HNC_SAVE HNC_EGRESS_FIX; do
-            $IP6T -t mangle -F "$chain" 2>/dev/null
-            $IP6T -t mangle -X "$chain" 2>/dev/null
-        done
-    fi
-    if ipv6_filter_ok; then
-        for chain in HNC_CTRL HNC_ISOLATE HNC_WHITELIST; do
-            $IP6T -t filter -F "$chain" 2>/dev/null
-            $IP6T -t filter -X "$chain" 2>/dev/null
-        done
-    fi
-    # 兜底回收应用限速、应用 QoS 与 v6 战术子链(严格只删 HNC 热点转发链, 绝不误拆本机 OUTPUT 持久防火墙或宿主 ROM 规则)
-    for _T in "$IPT" "$(ipv6_mangle_ok && echo "$IP6T")"; do
-        [ -z "$_T" ] && continue
-        for _ac in HNC_APP_LIMIT HNC_APP_LIMIT_UP HNC_APP_QOS_MARK HNC_V6_EXPRESS HNC_V6_LEASH HNC_TUN_GUARD; do
-            for _k in 1 2 3 4; do $_T -t mangle -D FORWARD -j "$_ac" 2>/dev/null || break; done
-        done
-        for _ac in HNC_V6_EXPRESS HNC_V6_LEASH HNC_TUN_GUARD; do
-            for _k in 1 2 3 4; do $_T -t mangle -D PREROUTING -j "$_ac" 2>/dev/null || break; done
-        done
-        for _ac in HNC_APP_LIMIT_DOWN HNC_APP_QOS HNC_V6_EXPRESS HNC_V6_LEASH HNC_TUN_GUARD; do
-            for _k in 1 2 3 4; do $_T -t mangle -D POSTROUTING -j "$_ac" 2>/dev/null || break; done
-        done
-        for _ac in HNC_APP_LIMIT HNC_APP_LIMIT_UP HNC_APP_LIMIT_DOWN HNC_APP_QOS HNC_APP_QOS_IP HNC_APP_QOS_MARK \
-                   HNC_V6_EXPRESS HNC_V6_LEASH HNC_TUN_GUARD \
-                   $($_T -t mangle -S 2>/dev/null | awk '/^-N HNC_AL_C[0-9]+$/{print $2}'); do
-            $_T -t mangle -F "$_ac" 2>/dev/null || true
-            $_T -t mangle -X "$_ac" 2>/dev/null || true
-        done
-    done
-    for _T in "$IPT" "$(ipv6_filter_ok && echo "$IP6T")"; do
-        [ -z "$_T" ] && continue
-        for _qc in HNC_QUIC HNC_QUIC_APPLIM HNC_SCALPEL HNC_V6_EXPRESS HNC_V6_LEASH; do
-            for _k in 1 2 3 4; do $_T -t filter -D FORWARD -j "$_qc" 2>/dev/null || break; done
-            $_T -t filter -F "$_qc" 2>/dev/null || true
-            $_T -t filter -X "$_qc" 2>/dev/null || true
-        done
-    done
-    rm -f "$HNC_DIR/run/stats_v6_map" "$HNC_DIR/run/stats_v6_retired" 2>/dev/null
-    rm -rf "$HNC_DIR/run/stats_v6.lock" 2>/dev/null
-
-    log "Cleanup complete"
-}
-
-# ═══════════════════════════════════════════════════════════════
-# per-device 流量统计扩展（ensure_stats_online / stats_all）
-# ═══════════════════════════════════════════════════════════════
-#   stats_all
-#     一次性输出所有 IP 的累计 rx/tx 字节,空格分隔,一行一个。
-#     格式: <ip> <rx_bytes> <tx_bytes>
-#     注: rx = download = 设备是 dst (-d ip 规则)
-#         tx = upload   = 设备是 src (-s ip 规则)
-
-# ensure_stats_online — 让 HNC_STATS 的 per-IP 计数规则与当前在线设备【对齐】:
-#   - 在线 IP 缺规则 → 幂等补上(先 -C 检测、缺了才 -A,绝不删/重加,保住累计)
-#   - 链里有但已不在线的 IP → 删掉(兜底防链无限增长; 该设备在线时已被采样过)
-#
-# 安全护栏: devices.json 缺失/解析不出任何在线 IP 时【只补不删】(空集不当作
-# "全部离线"去清空整条链, 防 devices.json 半写/损坏瞬间误删所有计数)。
-# 双栈 HNC_STATS 计数辅助 — 兼容有无 opt 列的 ip6tables -nvxL 输出
-# AWK 内置 IPv6 规范化片段: 展开 :: 并去除每组前导 0, 消除 ip -6 neigh 与 ip6tables -nvxL 缩写差异
 _IP6_CANON_AWK='
 function canon_ip6(raw,    s, hal, nl, nr, L, R, z, out, i, h) {
     s = tolower(raw)
@@ -1186,7 +866,7 @@ ensure_stats_online() {
     local v6_map="$HNC_DIR/run/stats_v6_map"
     local v6_ret="$HNC_DIR/run/stats_v6_retired"
 
-    stats_lock || return 0
+    stats_lock || return 11
     if ! $IPT -t mangle -L HNC_STATS -n >/dev/null 2>&1; then
         $IPT -t mangle -N HNC_STATS 2>/dev/null
         rm -f "$v6_map" "$v6_ret" 2>/dev/null
@@ -1435,7 +1115,7 @@ stats_all() {
     local v6_ret="$HNC_DIR/run/stats_v6_retired"
     local d4_tmp="$HNC_DIR/run/.s4.$$" d6_tmp="$HNC_DIR/run/.s6.$$" map_tmp="$HNC_DIR/run/.sm.$$"
 
-    stats_lock || true
+    stats_lock || return 11
     $IPT -t mangle -L HNC_STATS -nvx 2>/dev/null > "$d4_tmp"
     _ip6_stats_dump > "$d6_tmp"
     : > "$map_tmp"
@@ -1535,18 +1215,14 @@ fi
 
 case "$1" in
     # ═══ 全局写 gate 锁 ══════════════════════════════════════
-    init)
-        gate_lock || exit 11
-        init_chains
-        rc=$?
-        gate_unlock
-        exit $rc ;;
-    cleanup)
-        gate_lock || exit 11
-        cleanup
-        rc=$?
-        gate_unlock
-        exit $rc ;;
+    init|cleanup)
+        [ -r "$HNC_DIR/bin/hnc_lock.sh" ] && [ -r "$HNC_DIR/bin/hnc_iptables_lifecycle.sh" ] || {
+            log "$1: required lifecycle or lock helper missing"
+            exit 1
+        }
+        . "$HNC_DIR/bin/hnc_iptables_lifecycle.sh" || exit 1
+        hnc_ipt_lifecycle "$1"
+        exit $? ;;
     whitelist_on)
         gate_lock || exit 11
         whitelist_mode_on "$2"

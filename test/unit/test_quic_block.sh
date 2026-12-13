@@ -78,11 +78,17 @@ qseed '{"quic_block":true}' "ACTIVE:wlan2"
 out=$(qrun)
 : > "$HNC_TEST_DIR/ipt.log"
 : > "$HNC_TEST_DIR/ip6t.log"
+. "$HNC_REPO_ROOT/test/helpers/iptables_mock.sh"
+install_iptables_mock "$HNC_TEST_DIR/stub"
+for _bin in iptables ip6tables; do
+    printf '%s\n' '-P FORWARD ACCEPT' '-N HNC_QUIC' '-A FORWARD -j HNC_QUIC' > "$HNC_TEST_DIR/run/$_bin.filter"
+done
 HNC_DIR="$HNC_TEST_DIR" HNC_IPT="$HNC_TEST_DIR/stub/iptables -w 2" HNC_IP6T="$HNC_TEST_DIR/stub/ip6tables -w 2" \
     PATH="$HNC_TEST_DIR/stub:$PATH" sh "$HNC_REPO_ROOT/bin/iptables_manager.sh" cleanup >/dev/null 2>&1
 rc_cleanup=$?
 [ "$out" = "QUIC_BLOCK=on iface=wlan2" ] \
     && [ "$rc_cleanup" -eq 0 ] \
+    && ! grep -q HNC_QUIC "$HNC_TEST_DIR/run/iptables.filter" "$HNC_TEST_DIR/run/ip6tables.filter" \
     && grep -qE -- '-t filter -D FORWARD -j HNC_QUIC$' "$HNC_TEST_DIR/ipt.log" \
     && grep -qE -- '-t filter -F HNC_QUIC$' "$HNC_TEST_DIR/ipt.log" \
     && grep -qE -- '-t filter -X HNC_QUIC$' "$HNC_TEST_DIR/ipt.log" \

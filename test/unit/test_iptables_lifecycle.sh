@@ -1,0 +1,108 @@
+#!/system/bin/sh
+. "$HNC_REPO_ROOT/test/helpers/iptables_mock.sh"
+_life_start() {
+    test_start "$1"
+    mock_setup
+    install_iptables_mock "$MOCK_BIN_DIR"
+    _life_run="$HNC_TEST_DIR/run"
+    _v4="$_life_run/iptables.mangle"
+    _v6="$_life_run/ip6tables.mangle"
+    _fault="$HNC_TEST_DIR/ipt.fault"
+    echo ACTIVE:wlan2 > "$_life_run/hnc_state"
+    echo '{"devices":{},"blacklist":[]}' > "$HNC_TEST_DIR/data/rules.json"
+}
+_life_do() {
+    HNC_DIR="$HNC_TEST_DIR" HNC_TEST_MODE=1 sh "$HNC_TEST_DIR/bin/iptables_manager.sh" "$@" > "$HNC_TEST_DIR/result" 2>&1
+}
+_life_fail() {
+    test_fail "$(cat "$HNC_TEST_DIR/result" "$HNC_TEST_DIR/logs/iptables.log" 2>/dev/null)"
+}
+_life_start "iptables 缺 connmark 扩展或规则只返成功时不发布半套挂钩"
+echo 'missing iptables mangle -A HNC_SAVE ' > "$_fault"
+_life_do init; _a=$?
+grep -q 'HNC_' "$_v4"; _b=$?
+echo 'drop ip6tables mangle -A HNC_RESTORE ' > "$_fault"
+_life_do init; _c=$?
+[ "$_a" != 0 ] && [ "$_b" != 0 ] && [ "$_c" != 0 ] &&
+    ! grep -q 'HNC_' "$_v4" "$_v6" && test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables 权限被拒、读取超时、空快照应在写入前失败，IPv6 缺 mangle 仍可用 filter"
+_bad=0
+for effect in deny timeout drop; do
+    echo "$effect ip6tables mangle -S" > "$_fault"
+    if _life_do init || grep -q 'HNC_' "$_v4"; then _bad=1; fi
+done
+echo 'absent ip6tables mangle -S' > "$_fault"
+[ "$_bad" = 0 ] && _life_do init && grep -q '^-N HNC_CTRL$' "$_life_run/ip6tables.filter" &&
+    grep -q '^-A FORWARD -j HNC_MARK$' "$_v4" && ! grep -q 'HNC_' "$_v6" && test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables 重复初始化保留计数与生效配置，只删换绑 IP，修复重复入口"
+_life_do init; _a=$?
+echo '{"devices":{"aa:bb:cc:dd:ee:05":{"mark_id":5,"limit_enabled":true}},"blacklist":["aa:bb:cc:dd:ee:05"]}' > "$HNC_TEST_DIR/data/rules.json"
+printf 'aa:bb:cc:dd:ee:05\t192.0.2.5\twlan2\n' > "$_life_run/devices.flat"
+cat >> "$_v4" <<'RULES'
+-A FORWARD -j HNC_MARK
+-A HNC_MARK -d 192.0.2.5/32 -j MARK --set-xmark 0x850000/0xff0000
+-A HNC_STATS -d 192.0.2.5/32 -j RETURN
+RULES
+echo '-A HNC_CTRL -m mac --mac-source aa:bb:cc:dd:ee:05 -j DROP' >> "$_life_run/iptables.filter"
+echo '-A HNC_CTRL -d 192.0.2.5 -j DROP' >> "$_life_run/iptables.filter"
+_life_do init; _b=$?
+grep -q '^-A HNC_MARK -d 192.0.2.5' "$_v4"; _c=$?
+# 测试桩仅支持原样文本。实际 xtables 可读回短十六进制与 /32 并按等价参数删除。
+sed -i 's/HNC_MARK -d 192.0.2.5\/32/HNC_MARK -d 192.0.2.5/;s/0x850000\/0xff0000/0x850000\/0x00ff0000/' "$_v4"
+printf 'aa:bb:cc:dd:ee:06\t192.0.2.5\twlan2\n' > "$_life_run/devices.flat"
+_life_do init; _d=$?
+[ "$_a$_b$_c$_d" = 0000 ] && [ "$(grep -c '^-A FORWARD -j HNC_MARK$' "$_v4")" = 1 ] &&
+    grep -q '^-A HNC_STATS -d 192.0.2.5' "$_v4" && ! grep -q '^-A HNC_MARK -d ' "$_v4" &&
+    grep -q '^-A HNC_CTRL -m mac ' "$_life_run/iptables.filter" &&
+    ! grep -q '^-A HNC_CTRL -d ' "$_life_run/iptables.filter" && test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables cleanup 保留相似名称和外部引用，静默漏删可被读回并重试"
+_life_do init; _a=$?
+cat >> "$_life_run/iptables.filter" <<'RULES'
+-N HNC_CTRL_BACKUP
+-A FORWARD -j HNC_CTRL_BACKUP
+-A HNC_CTRL_BACKUP -j HNC_CTRL
+RULES
+_life_do cleanup; _b=$?
+grep -q 'HNC_CTRL_BACKUP -j HNC_CTRL$' "$_life_run/iptables.filter"; _c=$?
+sed -i '/HNC_CTRL_BACKUP -j HNC_CTRL$/d' "$_life_run/iptables.filter"
+echo 'drop iptables mangle -X HNC_RESTORE' > "$_fault"
+_life_do cleanup; _d=$?
+grep -q '^-N HNC_RESTORE$' "$_v4"; _e=$?
+rm -f "$_fault"
+[ "$_a$_c$_e" = 000 ] && [ "$_b" != 0 ] && [ "$_d" != 0 ] && _life_do cleanup && _life_do cleanup &&
+    ! grep -q HNC_ "$_v4" "$_v6" && grep -q '^-A FORWARD -j HNC_CTRL_BACKUP$' "$_life_run/iptables.filter" &&
+    test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables 初始化发布阶段失效时，已移动的旧入口恢复原有相对位置，校验无残留"
+_life_do init; _a=$?
+cat >> "$_v4" <<'RULES'
+-N EXTRA
+-A FORWARD -j EXTRA
+-A FORWARD -j HNC_MARK
+RULES
+grep '^-A FORWARD ' "$_v4" > "$_v4.before"
+echo 'deny_once iptables mangle -I FORWARD 2 -j HNC_MARK' > "$_fault"
+_life_do init; _b=$?
+grep '^-A FORWARD ' "$_v4" > "$_v4.after"
+[ "$_a" = 0 ] && [ "$_b" != 0 ] && cmp -s "$_v4.before" "$_v4.after" &&
+    grep -q 'init rollback verified' "$HNC_TEST_DIR/logs/iptables.log" &&
+    _life_do init && [ "$(grep -c '^-A FORWARD -j HNC_MARK$' "$_v4")" = 1 ] && test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables 拒绝抢占仍存活但旧时间戳的统计锁，持有者退出后可以恢复"
+mkdir -p "$_life_run/stats_v6.lock"
+echo "$$" > "$_life_run/stats_v6.lock/pid"
+echo 1 > "$_life_run/stats_v6.lock/ts"
+_life_do stats_all; _a=$?
+_lp=$(cat "$_life_run/stats_v6.lock/pid" 2>/dev/null)
+echo 99999999 > "$_life_run/stats_v6.lock/pid"
+[ "$_a" = 11 ] && [ "$_lp" = "$$" ] && _life_do init &&
+    [ ! -d "$_life_run/stats_v6.lock" ] && test_pass || _life_fail
+mock_teardown
