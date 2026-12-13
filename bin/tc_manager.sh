@@ -275,6 +275,79 @@ tc_class_rate() {
     printf '%s\n' "$line" | awk '{for(i=4;i<NF;i++) if($i=="rate"){print $(i+1);exit}}'
 }
 
+# 根队列可以由 ROM 预先安装。只允许同一代网卡上有创建记录的 HNC 根被重调或删除。
+tc_root_marker() {
+    local dev=$1 idx run="$HNC_DIR/run"
+    idx=$(tc_ifindex "$dev") || return 1
+    if [ "$dev" = "$IFB_IFACE" ]; then
+        [ "$(cat "$run/tc_ifb_root_$dev" 2>/dev/null)" = "$idx" ] || return 1
+        echo root
+    elif [ "$(cat "$run/tc_ifindex_$dev" 2>/dev/null)" = "$idx" ]; then
+        if [ "$(cat "$run/tc_root_owned_$dev" 2>/dev/null)" = "$dev" ]; then
+            echo root
+        else
+            case "$(cat "$run/tc_mq_child_$dev" 2>/dev/null)" in
+                "$dev parent=:1"|"$dev parent=0:1") echo mq ;;
+                *) return 1 ;;
+            esac
+        fi
+    else
+        return 1
+    fi
+}
+
+tc_htb_owned() {
+    local dev=$1 kind dump
+    kind=$(tc_root_marker "$dev") || return 1
+    dump=$(tc_dump_dev qdisc "$dev") || return 1
+    case "$kind" in
+        root) printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: root( |$)' || return 1 ;;
+        mq) printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: parent 0?:1( |$)' || return 1 ;;
+    esac
+    class_exists "$dev" 1
+}
+
+tc_ingress_dump() {
+    local dev=$1 dump ok=0
+    tc_valid_iface "$dev" || return 2
+    if dump=$(tc filter show dev "$dev" ingress 2>/dev/null); then
+        [ -z "$dump" ] || { printf '%s\n' "$dump"; return 0; }
+        ok=1
+    fi
+    if dump=$(tc filter show dev "$dev" parent ffff: 2>/dev/null); then
+        printf '%s\n' "$dump"
+    elif [ "$ok" != 1 ]; then
+        return 2
+    fi
+}
+
+# 接口名必须完整匹配，不能把指向 ifb01 或 ifb1 的重定向当作 ifb0。
+# 仅凭共享 IFB 上存在历史 class 无法确认本接口的上行数据路径。
+tc_has_ifb_redirect() {
+    local dump
+    dump=$(tc_ingress_dump "$1") || return 2
+    printf '%s\n' "$dump" | awk -v ifb="$IFB_IFACE" '
+        $1=="filter"{proto=""; for(i=2;i<NF;i++) if($i=="protocol") proto=$(i+1)}
+        tolower($0) ~ ("mirred.*redirect.*[[:space:]]" ifb "([[:space:])]|$)") {
+            if(proto=="all") all=1
+            if(proto=="ip") ip=1
+            if(proto=="ipv6") ip6=1
+        }
+        END{exit !(all || (ip && ip6))}'
+}
+
+tc_ifb_up() {
+    ip link show dev "$IFB_IFACE" 2>/dev/null | grep -Eq '<([^>]*,)?UP(,|>)'
+}
+
+tc_ifb_path_ready() {
+    local dump
+    tc_ifb_up || return 1
+    dump=$(tc_dump_dev qdisc "$IFB_IFACE") || return 1
+    printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: root( |$)' &&
+        class_exists "$IFB_IFACE" 1 && tc_has_ifb_redirect "$1"
+}
+
 # 旧版 tc 在 delay=0 时完全省略 jitter。只保护本次实际写入的弱网叶子，
 # 普通 netem 占位仍可按带宽调整。记录仅用于防覆盖，不是内核生效证明。
 netem_remember() {
@@ -314,7 +387,7 @@ leaf_has_active_netem() {
             if($i=="delay" && ($(i+1)+0>0 || ($(i+2) ~ /(ns|us|ms|s)$/ && $(i+2)+0>0))) exit 0
         }}
         {exit 1}'; then return 0; fi
-    netem_remembered "$dev" "$class_id" >/dev/null
+    netem_remembered "$dev" "$class_id" | awk '{if($1+0==0 && $2+0>0) hidden=1} END{exit !hidden}'
 }
 
 sqm_leaf_replace() {
@@ -609,7 +682,7 @@ INGRESS_POLICE_PRIO_BASE=300  # rc18: per-client ingress police filter prio (IFB
 _validate_mark_id() {
     local mid=$1
     case "$mid" in
-        ''|*[!0-9]*)
+        ''|0*|???*|*[!0-9]*)
             log "ERROR: invalid mark_id '$mid' (not a positive integer)"
             return 1 ;;
         *)
@@ -948,7 +1021,9 @@ ensure_device_class() {
     # Existing active netem must be preserved; real delay/jitter/loss still wins over SQM.
     # v5.30 T4: 应用感知 QoS 开着的设备, 叶子在 3 个子 class 上(apply_app_qos.sh), 这里不动。
     local leaf_kind; leaf_kind=$(sqm_preferred_leaf)
-    if subclasses_own_class "$dev" "$class_id"; then
+    if [ "${4:-}" = keep_rate ]; then
+        : # 由弱网更新流程操作叶子
+    elif subclasses_own_class "$dev" "$class_id"; then
         log "  Leaf of 1:$class_id managed by child classes (app_qos/app_limits), skip"
     elif leaf_has_active_netem "$dev" "$class_id"; then
         : # keep real netem as-is; set_netem_only owns delay parameters.
@@ -1039,16 +1114,138 @@ class_args_for() {
 
 # 仅修改 leaf netem 参数（不动 class rate）
 # 参数：dev class_id delay_ms jitter_ms loss
+# 系统 tc 可能以 us、ms、s 打印时间。未打印 delay 时无法根据文本
+# 断言是否还有纯抖动，返回 "-"，不能把这个未知量标为已验证。
+tc_netem_values() {
+    printf '%s\n' "$1" | awk '
+        function ms(v) {
+            if (v !~ /^[0-9]+([.][0-9]+)?(ns|us|ms|s)$/) exit 2
+            if (v ~ /ns$/) return (v+0)/1000000
+            if (v ~ /us$/) return (v+0)/1000
+            if (v ~ /ms$/) return v+0
+            return (v+0)*1000
+        }
+        $1=="qdisc" && $2=="netem" {
+            delay=0; jitter="-"; loss=0
+            for(i=4;i<=NF;i++){
+                if($i=="delay"){
+                    delay=ms($(i+1))
+                    jitter=($(i+2) ~ /^[0-9]+([.][0-9]+)?(ns|us|ms|s)$/ ? ms($(i+2)) : 0)
+                } else if($i=="loss"){
+                    v=($(i+1)=="random" ? $(i+2) : $(i+1))
+                    if(v !~ /^[0-9]+([.][0-9]+)?%$/) exit 2
+                    loss=v+0
+                }
+            }
+            if(delay>10000 || jitter+0>5000 || loss>100) exit 2
+            printf "%.6f %s %.8f\n",delay,(jitter=="-" ? "-" : sprintf("%.6f",jitter)),loss
+            exit 0
+        }
+        {exit 2}'
+}
+
+# 快照只包含可安全传回 tc 的固定参数。未安装 class 和已有低延迟队列要区分。
+netem_snapshot() {
+    local dev=$1 cid=$2 cls leaf values delay jitter loss old kind
+    cls=$(tc_class_line "$dev" "$cid") || return 2
+    [ -n "$cls" ] || { echo absent; return 0; }
+    leaf=$(tc_leaf "$dev" "$cid") || return 2
+    case "$leaf" in
+        'qdisc netem '*)
+            values=$(tc_netem_values "$leaf") || return 2
+            read -r delay jitter loss <<EOF
+$values
+EOF
+            if [ "$jitter" = - ]; then
+                jitter=0
+                if old=$(netem_remembered "$dev" "$cid") && ! gt0 "${old%% *}"; then
+                    old=${old#* }
+                    jitter=${old%% *}
+                fi
+            fi
+            awk -v d="$delay" -v j="$jitter" -v l="$loss" 'BEGIN{printf "netem %.10g %.10g %.10g\n",d,j,l}'
+            ;;
+        *)
+            kind=$(printf '%s\n' "$leaf" | awk '$1=="qdisc"{print $2;exit}')
+            case "$kind" in
+                cake|fq_codel|fq|sfq) echo "$kind" ;;
+                *) echo default ;;
+            esac ;;
+    esac
+}
+
+netem_active() {
+    case "$1" in
+        'netem '*) printf '%s\n' "$1" | awk '{exit !($2+0>0 || $3+0>0 || $4+0>0)}' ;;
+        *) return 1 ;;
+    esac
+}
+
+netem_verify() {
+    local dev=$1 cid=$2 d=$3 j=$4 l=$5 line values
+    line=$(tc_leaf "$dev" "$cid") || return 1
+    case "$line" in
+        'qdisc netem '*) ;;
+        *) ! gt0 "$d" && ! gt0 "$j" && ! gt0 "$l"; return $? ;;
+    esac
+    values=$(tc_netem_values "$line") || return 1
+    # tc 的时间与百分比文本存在小数舍入，仍严格区分零与任何正数。
+    printf '%s\n' "$values" | awk -v d="$d" -v j="$j" -v l="$l" '
+        function close_to(a,b,e){return ((a+0>0)==(b+0>0) && a-b<=e && b-a<=e)}
+        function time_ok(a,b){return close_to(a,b,b>=1000 ? 5 : 0.05)}
+        {exit !(time_ok($1,d) && ($2=="-" || time_ok($2,j)) && close_to($3,l,0.001))}' || return 1
+    case "$values" in *' - '*) if gt0 "$j"; then DELAY_VERIFY=applied; fi ;; esac
+    return 0
+}
+
 set_netem_only() {
+    local prev line
+    # 某些 tc 隐藏零基础延迟的抖动。显式关闭此类规则时，先核验旧叶子
+    # 确已摘除，避免把与旧输出相同的空白参数误当作已清除。
+    if ! gt0 "$3" && ! gt0 "$4" && ! gt0 "$5" && prev=$(netem_remembered "$1" "$2") &&
+        printf '%s\n' "$prev" | awk '{exit !($1+0==0 && $2+0>0)}'; then
+        line=$(tc_leaf "$1" "$2") || return 1
+        case "$line" in 'qdisc netem '*)
+            tc qdisc del dev "$1" parent "1:$2" 2>/dev/null || return 1
+            line=$(tc_leaf "$1" "$2") || return 1
+            case "$line" in 'qdisc netem '*) return 1 ;; esac
+            ;;
+        esac
+    fi
     apply_netem_leaf "$@" || return 1
+    netem_verify "$@" || { log_error "netem readback mismatch on $1 1:$2"; return 1; }
     netem_remember "$@" || return 1
+}
+
+netem_restore_leaf() {
+    local dev=$1 cid=$2 snapshot=$3 current kind d j l handle
+    current=$(netem_snapshot "$dev" "$cid") || return 1
+    [ "$snapshot" != "$current" ] || return 0
+    case "$snapshot" in
+        'netem '*)
+            read -r kind d j l <<EOF
+$snapshot
+EOF
+            set_netem_only "$dev" "$cid" "$d" "$j" "$l"
+            ;;
+        cake|fq_codel|fq|sfq)
+            handle=$((cid+1000))
+            [ "$dev" != "$IFB_IFACE" ] || handle=$((cid+2000))
+            lowlat_leaf_set "$dev" "1:$cid" "$handle" "$snapshot" &&
+                [ "$(leaf_qdisc_kind_exact "$dev" "$cid")" = "$snapshot" ] &&
+                netem_remember "$dev" "$cid" 0 0 0 ;;
+        absent|default)
+            if netem_active "$current"; then set_netem_only "$dev" "$cid" 0 0 0 || return 1; fi
+            netem_verify "$dev" "$cid" 0 0 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 apply_netem_leaf() {
     local dev=$1 class_id=$2 delay_ms=${3:-0} jitter_ms=${4:-0} loss=${5:-0}
     if subclasses_own_class "$dev" "$class_id"; then
-        log "  netem on 1:$class_id skipped: leaf managed by child classes (app_qos/app_limits)"
-        return 0
+        log_error "netem owner conflict: $dev 1:$class_id"
+        return 1
     fi
     local leaf_handle
     if [ "$dev" = "$IFB_IFACE" ]; then
@@ -1100,17 +1297,9 @@ apply_netem_leaf() {
                 return 0
             fi ;;
     esac
-    # 新参数不被内核接受时保留正在生效的弱网叶子，避免失败操作清空原规则。
-    if [ "$_zero_netem" != 1 ] && leaf_has_active_netem "$dev" "$class_id"; then
-        return 1
-    fi
-    tc qdisc del    dev "$dev" parent "1:$class_id" 2>/dev/null || true
+    # 旧 ROM 可能只支持 add。不能先删旧叶子再发现新参数不可用。
     # shellcheck disable=SC2086
-    tc qdisc add    dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem $args 2>/dev/null && return 0
-    if [ "$_zero_netem" = "1" ]; then
-        log "set_netem_only: sch_netem unavailable on $dev 1:$class_id while clearing delay; falling back to default FIFO leaf"
-        return 0
-    fi
+    tc qdisc add dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem $args 2>/dev/null && return 0
     return 1
 }
 
@@ -2578,125 +2767,109 @@ set_limit() {
 #
 #   实测:设 250ms,ping RTT 从 ~500ms 降到 ~270ms(250 + ~20 base RTT)
 # ═══════════════════════════════════════════════════════════════
-set_delay() {
-    local iface=$1 mark_id=$2 delay_ms=${3:-0} jitter_ms=${4:-0} loss=${5:-0} ip=${6:-}
-    _validate_mark_id "$mark_id" || return 1
-    local _nv
-    for _nv in "$delay_ms" "$jitter_ms" "$loss"; do
-        if ! printf '%s' "$_nv" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
-            log_error "set_delay: invalid numeric param '$_nv' (delay=$delay_ms jitter=$jitter_ms loss=$loss)"
-            return 1
+# 更新结果只写入有界运行记录，供手动设置、脚本恢复和原生恢复共用。
+# marker 中的请求值与设备代次一起核对，不能用上次操作代替本次核验。
+delay_runtime_state() {
+    local iface=$1 mid=$2 idx marker
+    idx=$(tc_ifindex "$iface") || idx=-
+    marker="$HNC_DIR/run/tc_delay_$mid"
+    printf '%s %s %s %s %s %s\n' "$iface" "$idx" "$3" "$4" "$5" "$6" > "$marker.tmp.$$" &&
+        mv -f "$marker.tmp.$$" "$marker" && return 0
+    rm -f "$marker.tmp.$$" 2>/dev/null
+    return 1
+}
+
+# 同一个 tc_action.lock 内先保存两侧，后写入并核验。只有确认旧上行
+# 不再产生弱网效果时才允许把全部 RTT 放在下行。
+delay_apply_leaves() {
+    local iface=$1 cid=$2 delay=$3 jitter=$4 loss=$5 ip=$6 down_before=$7 up_before=$8
+    local half eg ig ifb_ok=0
+    if ! gt0 "$delay" && ! gt0 "$jitter" && ! gt0 "$loss"; then
+        if netem_active "$down_before"; then
+            set_netem_only "$iface" "$cid" 0 0 0 || return 1
         fi
-    done
-    local class_id; class_id=$(_class_id_for_mark "$mark_id")  # v5.12: mid=1 → 1:100
-
-    # v3.8.5: 把 RTT delay 除以 2 分给两个方向
-    # egress 向上取整,ingress 向下取整(奇数精度保留; 用 awk 避免 mksh 浮点算术崩溃与算术注入)
-    local delay_eg delay_ig _half
-    if gt0 "$delay_ms"; then
-        _half=$(awk -v d="$delay_ms" 'BEGIN {
-            half = (d + 0) / 2.0
-            ig = int(half)
-            eg = (half > ig) ? ig + 1 : ig
-            print eg, ig
-        }')
-        delay_eg=${_half% *}
-        delay_ig=${_half#* }
-    else
-        delay_eg=0
-        delay_ig=0
-    fi
-
-    log "set_delay: mark=$mark_id ip=${ip:-(none)} RTT=${delay_ms}ms (eg ${delay_eg}ms + ig ${delay_ig}ms) jitter=${jitter_ms}ms loss=${loss}%"
-
-    # hotfix16.9: netem path requires both HTB leaf classes and sch_netem.
-    # If probe says unavailable, return immediately instead of trying qdisc ops.
-    if ! tc_delay_supported_runtime; then
-        if gt0 "$delay_ms" || gt0 "$jitter_ms" || gt0 "$loss"; then
-            log_tc_unsupported_once "set_delay" "tc_netem"
-            echo "DELAY_APPLY_MODE=unsupported"
-            return 66
+        if netem_active "$up_before"; then
+            set_netem_only "$IFB_IFACE" "$cid" 0 0 0 || return 1
         fi
-        log_tc_unsupported_once "set_delay_clear" "tc_netem"
-        echo "DELAY_APPLY_MODE=unsupported_clear_skip"
+        DELAY_MODE=none
         return 0
     fi
 
-    # v3.5.0 alpha-2:P0-3 完整修复
-    # v3.4.11 只修了 set_netem_only 内部逻辑,但 set_delay 的入口判断仍然是
-    # `if gt0 delay_ms`,导致 loss-only(delay=0 jitter=0 loss=5)进入 else
-    # 分支被当成"关闭延迟",把 netem 重置为 0 → loss 完全丢失。
-    # 修复:入口判断改为 delay/jitter/loss 任一 > 0 都进入"启用"分支
+    ensure_egress_htb_ready "$iface" set_delay || return 1
+    ensure_device_class "$iface" "$cid" "$ip" keep_rate || return 1
+    # 升级到双向前需确认 IFB 已 UP、HTB 及来自当前 AP 的重定向都齐备。
+    # 上传类别存在且可用时先装上传，再决定下行分配半程或全部 RTT。
+    half=$(awk -v d="$delay" 'BEGIN{print int((d+1)/2),int(d/2)}')
+    eg=${half% *}
+    ig=${half#* }
+    if uplink_supported_runtime && tc_ifb_path_ready "$iface" &&
+        ensure_device_class "$IFB_IFACE" "$cid" "$ip" keep_rate &&
+        set_netem_only "$IFB_IFACE" "$cid" "$ig" "$jitter" "$loss"; then
+        ifb_ok=1
+    fi
+    if [ "$ifb_ok" = 1 ]; then
+        DELAY_MODE=full
+    else
+        # 上行安装失败可能遗留旧参数。先读回，残留清不掉则整体回滚。
+        local up_now
+        up_now=$(netem_snapshot "$IFB_IFACE" "$cid") || return 1
+        if netem_active "$up_now"; then
+            set_netem_only "$IFB_IFACE" "$cid" 0 0 0 || return 1
+        fi
+        eg=$delay
+        DELAY_MODE=egress_only
+    fi
+    set_netem_only "$iface" "$cid" "$eg" "$jitter" "$loss" || return 1
+    if [ "$ifb_ok" = 1 ]; then tc_ifb_path_ready "$iface" || return 1; fi
+    return 0
+}
+
+set_delay() {
+    local iface=$1 mark_id=$2 delay_ms=${3:-0} jitter_ms=${4:-0} loss=${5:-0} ip=${6:-}
+    _validate_mark_id "$mark_id" && tc_valid_iface "$iface" || return 1
+    case "$delay_ms$jitter_ms$loss" in *[!0-9.]*) return 1 ;; esac
+    [ "${#delay_ms}" -le 5 ] && [ "${#jitter_ms}" -le 4 ] && [ "${#loss}" -le 32 ] || return 1
+    # 兼容脚本恢复的数值与 Go API 使用相同上限，拒绝非法数值和非整毫秒。
+    awk -v d="$delay_ms" -v j="$jitter_ms" -v l="$loss" 'BEGIN{
+        exit !(d~/^[0-9]+$/ && j~/^[0-9]+$/ && l~/^[0-9]+([.][0-9]+)?$/ &&
+               d+0<=10000 && j+0<=5000 && l+0<=100)}' || return 1
+    local cid down_before up_before rollback=0
+    cid=$(_class_id_for_mark "$mark_id")
     if gt0 "$delay_ms" || gt0 "$jitter_ms" || gt0 "$loss"; then
-        # WebUI 要求双向操作前重新核对应用子树归属，防止排队等锁时
-        # 叶子被其他策略占用。历史调用和内部恢复保留原有的单向兼容行为。
-        if [ "${7:-}" = strict ] && subclasses_own_class "$iface" "$class_id"; then
+        if ! tc_delay_supported_runtime; then
+            log_tc_unsupported_once set_delay tc_netem
+            echo "DELAY_APPLY_MODE=unsupported"
+            return 66
+        fi
+        if subclasses_own_class "$iface" "$cid" || subclasses_own_class "$IFB_IFACE" "$cid"; then
             echo "DELAY_APPLY_MODE=conflict"
             return 13
         fi
-        # 先确保下行/egress HTB 树和 class；这是 MIUI14 ifb 不可用时必须保留的最小可用路径。
-        ensure_egress_htb_ready "$iface" "set_delay" || return 1
-        ensure_device_class "$iface" "$class_id" "$ip" keep_rate || return 1
-
-        # IFB/uplink 是 best-effort。失败不再短路整个 delay，否则 wlan1 会停留在 0ms placeholder。
-        local ifb_ok=1
-        if ! uplink_supported_runtime; then
-            ifb_ok=0
-            log_uplink_unsupported_once "set_delay"
-            log "  set_delay: uplink unsupported, skip ifb0 path"
-        else
-            ensure_device_class "$IFB_IFACE" "$class_id" "$ip" keep_rate || ifb_ok=0
-        fi
-
-        # IFB 可用: 用户输入 delay_ms 是 RTT, 平分到两个方向。
-        # IFB 不可用: 把完整 delay_ms 打到 wlan egress, 让用户体感/ping 更接近期望值。
-        local eg_apply ig_apply
-        if [ "$ifb_ok" = "1" ]; then
-            eg_apply=$delay_eg
-            ig_apply=$delay_ig
-        else
-            eg_apply=$delay_ms
-            ig_apply=0
-        fi
-
-        if ! set_netem_only "$iface" "$class_id" "$eg_apply" "$jitter_ms" "$loss"; then
-            log_error "set_delay: egress netem set failed dev=$iface class=1:$class_id; retrying after HTB self-heal"
-            ensure_egress_htb_ready "$iface" "set_delay_netem_retry" && ensure_device_class "$iface" "$class_id" "$ip" keep_rate && \
-                set_netem_only "$iface" "$class_id" "$eg_apply" "$jitter_ms" "$loss" \
-                || { log_error "set_delay: egress netem set failed after retry dev=$iface class=1:$class_id"; return 1; }
-        fi
-
-        if [ "$ifb_ok" = "1" ]; then
-            if set_netem_only "$IFB_IFACE" "$class_id" "$ig_apply" "$jitter_ms" "$loss"; then
-                echo "DELAY_APPLY_MODE=full"
-                log "  Netem applied (full duplex): RTT=${delay_ms}ms (eg=${eg_apply}ms + ig=${ig_apply}ms) jitter=${jitter_ms}ms loss=${loss}%"
-                return 0
-            fi
-            log_error "set_delay: ingress netem set failed dev=$IFB_IFACE class=1:$class_id; falling back to full delay_ms on $iface (egress_only)"
-            if set_netem_only "$iface" "$class_id" "$delay_ms" "$jitter_ms" "$loss"; then
-                echo "DELAY_APPLY_MODE=egress_only"
-                log "  Netem applied EGRESS-ONLY (ifb0 netem fallback): ${delay_ms}ms on $iface (jitter=${jitter_ms}ms loss=${loss}%)"
-                return 0
-            fi
-            log_error "set_delay: egress_only fallback also failed dev=$iface class=1:$class_id; clearing egress netem"
-            set_netem_only "$iface" "$class_id" 0 0 0 || true
-            return 1
-        else
-            echo "DELAY_APPLY_MODE=egress_only"
-            log "  Netem applied EGRESS-ONLY: ${eg_apply}ms on $iface (IFB unavailable, jitter=${jitter_ms}ms loss=${loss}%)"
-            return 0
-        fi
-    else
-        # 关延迟：把 leaf netem 重置为无延迟，class 及 rate 不动
-        if class_exists "$iface" "$class_id"; then
-            set_netem_only "$iface" "$class_id" 0 0 0 || { log_error "set_delay: egress netem clear failed dev=$iface class=1:$class_id"; return 1; }
-            log "  Delay cleared on $iface 1:$class_id (class+rate preserved)"
-        fi
-        if class_exists "$IFB_IFACE" "$class_id"; then
-            set_netem_only "$IFB_IFACE" "$class_id" 0 0 0 || { log_error "set_delay: ingress netem clear failed dev=$IFB_IFACE class=1:$class_id"; return 1; }
-            log "  Delay cleared on $IFB_IFACE 1:$class_id (class+rate preserved)"
-        fi
     fi
+
+    # 即使缓存显示 tc_netem=false，也不能在未读取已有队列时声称已清除。
+    down_before=$(netem_snapshot "$iface" "$cid") || return 14
+    up_before=$(netem_snapshot "$IFB_IFACE" "$cid") || return 14
+    DELAY_MODE=""
+    DELAY_VERIFY=verified
+    if delay_apply_leaves "$iface" "$cid" "$delay_ms" "$jitter_ms" "$loss" "$ip" "$down_before" "$up_before" &&
+        delay_runtime_state "$iface" "$mark_id" "$delay_ms" "$jitter_ms" "$loss" "$DELAY_MODE"; then
+        echo "DELAY_APPLY_MODE=$DELAY_MODE"
+        echo "DELAY_VERIFY=$DELAY_VERIFY"
+        log "set_delay: $DELAY_MODE mark=$mark_id RTT=${delay_ms}ms jitter=${jitter_ms}ms loss=${loss}% ($DELAY_VERIFY)"
+        return 0
+    fi
+
+    netem_restore_leaf "$iface" "$cid" "$down_before" || rollback=1
+    netem_restore_leaf "$IFB_IFACE" "$cid" "$up_before" || rollback=1
+    if [ "$rollback" != 0 ]; then
+        delay_runtime_state "$iface" "$mark_id" "$delay_ms" "$jitter_ms" "$loss" pending || true
+        : > "$HNC_DIR/run/tc_restore_pending"
+        log_error "set_delay: rollback unverified $iface 1:$cid"
+        return 14
+    fi
+    echo "DELAY_ROLLBACK=ok"
+    return 1
 }
 
 set_all() {

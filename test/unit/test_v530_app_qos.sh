@@ -15,6 +15,7 @@
 #     remove 先拆子 class。
 # 「改动前会失败」: v5.29 没有 apply_app_qos.sh / ensure_class / 叶子保护(2、3 全失败)。
 
+. "$HNC_REPO_ROOT/test/fixtures/tc_env.sh"
 AQ_GOLDEN="$HNC_REPO_ROOT/test/golden/tc_manager_cmds.txt"
 AQ_TD="${HNC_TEST_DIR}-aq"
 
@@ -24,13 +25,15 @@ AQ_TREE="$(printf 'qdisc htb 1: root refcnt 2 r2q 10 default 0x9999 direct_packe
 
 # 场景: $1 = 要跑的 tc_manager.sh; 输出 mock 记录(tc / ip / iptables 调用)
 aq_tc_scenario() {
-    mock_set_stdout tc "$AQ_TREE"
     rm -rf "$AQ_TD"; mkdir -p "$AQ_TD/bin" "$AQ_TD/run" "$AQ_TD/data" "$AQ_TD/logs"
     cp "$HNC_REPO_ROOT"/bin/*.sh "$AQ_TD/bin/" 2>/dev/null
     rm -f "$AQ_TD/bin/tc_state_snapshot.sh"   # 后台快照会让记录顺序不确定
     cp "$1" "$AQ_TD/bin/tc_manager.sh"
+    # 使用有记忆的队列：启用弱网后要先关闭，才能让 SQM 接管叶子。
+    tc_state_bind "$AQ_TD"
+    rm -f "$AQ_TD"/tc-*.rate "$AQ_TD"/tc-*.leaf
     for _c in "init wlan2" "set_limit wlan2 5 10 2 192.168.43.5" "set_delay wlan2 5 50 10 1 192.168.43.5" \
-              "set_sqm wlan2 5 on 192.168.43.5" "set_limit wlan2 1 3 0 192.168.43.6" \
+              "set_delay wlan2 5 0 0 0 192.168.43.5" "set_sqm wlan2 5 on 192.168.43.5" "set_limit wlan2 1 3 0 192.168.43.6" \
               "set_delay wlan2 1 0 0 0 192.168.43.6" "remove wlan2 5"; do
         # shellcheck disable=SC2086
         HNC_DIR="$AQ_TD" sh "$AQ_TD/bin/tc_manager.sh" $_c >/dev/null 2>&1
@@ -50,6 +53,7 @@ if [ -f "$AQ_GOLDEN" ] && [ "$(wc -l < "$AQ_GOLDEN")" -ge 100 ] \
    && grep -q '^tc|class add dev wlan2 parent 1:1 classid 1:5 htb' "$AQ_GOLDEN" \
    && grep -q '^tc|class change dev wlan2 parent 1:1 classid 1:5 htb rate 10000kbit' "$AQ_GOLDEN" \
    && grep -q '^tc|qdisc replace dev wlan2 parent 1:5 handle 1005: netem delay 25ms 10ms' "$AQ_GOLDEN" \
+   && grep -q '^tc|qdisc replace dev ifb0 parent 1:5 handle 2005: netem delay 25ms 10ms' "$AQ_GOLDEN" \
    && grep -q '^tc|qdisc replace dev wlan2 parent 1:5 handle 1005: cake' "$AQ_GOLDEN" \
    && grep -q '^tc|filter add dev wlan2 parent 1: protocol all pref 1 handle 0x00850000/0x00ff0000 fw flowid 1:5' "$AQ_GOLDEN" \
    && grep -q '^tc|class add dev wlan2 parent 1:1 classid 1:100 htb' "$AQ_GOLDEN" \
@@ -195,14 +199,18 @@ assert_mock_not_called "class del dev wlan2 classid 1:5" "设备 class 本身保
 mock_teardown
 
 # ── tc_manager.sh 的叶子保护 ───────────────────────────────────────────
-test_start "app_qos: 开着的设备 set_delay 不碰下行叶子(上行照常), set_limit 照改 rate"
+# v6.2：自动恢复和 API 对应用子树采用相同互斥条件，不能只写上行半程 RTT。
+test_start "app_qos: 开着的设备拒绝两侧 set_delay，set_limit 照改 rate"
 aq_env; mock_setup
 mock_set_stdout tc "$AQ_TREE"
 echo "wlan2 5" > "$AQ_TD/run/app_qos.state"
-HNC_DIR="$AQ_TD" sh "$AQ_TD/bin/tc_manager.sh" set_delay wlan2 5 50 0 0 192.168.43.5 >/dev/null 2>&1
+HNC_DIR="$AQ_TD" sh "$AQ_TD/bin/tc_manager.sh" set_delay wlan2 5 50 0 0 192.168.43.5 > "$AQ_TD/result" 2>&1
+_delay_rc=$?
 HNC_DIR="$AQ_TD" sh "$AQ_TD/bin/tc_manager.sh" set_limit wlan2 5 10 0 192.168.43.5 >/dev/null 2>&1
 assert_mock_not_called "dev wlan2 parent 1:5 handle 1005: netem" "app QoS 管着的下行 class 不应挂 netem" && \
-assert_mock_called "dev ifb0 parent 1:5 handle 2005: netem delay 25ms" "上行(ifb0)不归 app QoS 管, 延迟照常" && \
+assert_eq 13 "$_delay_rc" "应返回队列冲突" && \
+assert_eq DELAY_APPLY_MODE=conflict "$(cat "$AQ_TD/result")" "脚本必须明确提示未生效" && \
+assert_mock_not_called "dev ifb0 parent 1:5 handle 2005: netem" "不允许只设置上行一半延迟" && \
 assert_mock_not_called "qdisc replace dev wlan2 parent 1:5 " && \
 assert_mock_called "classid 1:5 htb rate 10000kbit" "限速仍然改设备 class" && test_pass
 mock_teardown

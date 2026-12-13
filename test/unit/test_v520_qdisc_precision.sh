@@ -226,14 +226,16 @@ assert_mock_called "parent 1:5 handle 1005: netem delay 0ms" && \
 mock_teardown
 
 test_start "set_delay 真实延迟: 即使默认叶子 AQM 开也必须用 netem"
-mock_setup
-mock_set_stdout tc "$TC_TREE"
+. "$HNC_REPO_ROOT/test/fixtures/tc_env.sh"
+tc_state_env
+echo "fq_codel limit 10240p" > "$HNC_DIR/tc-wlan2.leaf"
 write_caps fq_codel
-tcm set_delay wlan2 5 80 0 0 192.168.43.5 >/dev/null 2>&1
+tcm set_delay wlan2 5 80 0 0 192.168.43.5 > "$HNC_DIR/out" 2>&1
 # ensure_device_class 可能先放默认叶子, 但最后一次落在 1005: 上的必须是 netem
 last=$(grep 'handle 1005: ' "$MOCK_LOG" | tail -1)
 assert_mock_called "handle 1005: netem delay 40ms" "RTT 80 → 下行 40ms netem" && \
-    assert_contains "$last" "netem delay 40ms" "最终叶子必须是 netem" && test_pass
+    assert_contains "$last" "netem delay 40ms" "最终叶子必须是 netem" && \
+    assert_contains "$(cat "$HNC_DIR/out")" "DELAY_APPLY_MODE=full" "上下行都应成功" && test_pass
 mock_teardown
 
 # ─── B. 限速参数表 ──────────────────────────────────────────────

@@ -1,7 +1,10 @@
 # 仅用于 ./test/run_all.sh 所建的独立测试目录，退出时由 mock_teardown 还原 PATH。
 tc_state_env() {
     mock_setup
-    export HNC_DIR="$HNC_TEST_DIR" HNC_SKIP_TC_SNAPSHOT=1 HNC_SKIP_INNER_V6_SYNC=1 HNC_SYS_NET="$HNC_TEST_DIR/net"
+    tc_state_bind "$HNC_TEST_DIR"
+}
+tc_state_bind() {
+    export HNC_DIR="$1" HNC_SKIP_TC_SNAPSHOT=1 HNC_SKIP_INNER_V6_SYNC=1 HNC_SYS_NET="$1/net"
     mkdir -p "$HNC_SYS_NET/wlan2" "$HNC_SYS_NET/ifb0"
     echo 5 > "$HNC_SYS_NET/wlan2/ifindex"
     echo 6 > "$HNC_SYS_NET/ifb0/ifindex"

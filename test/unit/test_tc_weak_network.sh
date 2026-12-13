@@ -1,32 +1,8 @@
 #!/system/bin/sh
 # 验证锁竞争与弱网参数组合。仅模拟 tc 和设备状态，不操作宿主网卡。
+. "$HNC_REPO_ROOT/test/fixtures/tc_env.sh"
 weak_env() {
-    mock_setup
-    export HNC_DIR="$HNC_TEST_DIR" HNC_SKIP_TC_SNAPSHOT=1
-    echo 'exit 0' > "$HNC_DIR/bin/v6_sync.sh"
-    { echo "#!$HNC_TEST_SH"; cat <<'EOF'
-echo "tc|$*" >> "$MOCK_LOG"
-case "$*" in
-    'qdisc show dev '*)
-        echo 'qdisc htb 1: root refcnt 2 default 0x9999'
-        if [ -f "$HNC_DIR/only_jitter" ]; then
-            echo 'qdisc netem 1005: parent 1:5 limit 100 delay 0ms 12ms 25%'
-        else
-            echo 'qdisc netem 1005: parent 1:5 limit 100 delay 10ms loss 1%'
-        fi ;;
-    'class show dev '*' classid 1:5')
-        # 某些 Android tc 仅支持列出全部 class，不支持 classid 过滤。
-        exit 1 ;;
-    'class show dev '*)
-        echo 'class htb 1:1 root rate 1000Mbit ceil 1000Mbit'
-        echo 'class htb 1:5 parent 1:1 rate 3Mbit ceil 3Mbit' ;;
-    *'distribution normal'*)
-        [ ! -f "$HNC_DIR/no_dist" ] || { echo 'No such file or directory: normal.dist' >&2; exit 1; } ;;
-    *' netem '*) [ ! -f "$HNC_DIR/fail_netem" ] || exit 1 ;;
-esac
-exit 0
-EOF
-    } > "$MOCK_BIN_DIR/tc"
+    tc_state_env
     lock="$HNC_DIR/run/tc_action.lock"
 }
 weak_tc() { sh "$HNC_DIR/bin/tc_manager.sh" "$@"; }
@@ -119,7 +95,8 @@ fi
 mock_teardown
 test_start "弱网：重新限速不覆盖现有纯抖动叶子"
 weak_env
-touch "$HNC_DIR/only_jitter"
+touch "$HNC_DIR/tc-wlan2.visible"
+echo "netem delay 0ms 12ms 25% limit 100" > "$HNC_DIR/tc-wlan2.leaf"
 if weak_tc set_limit wlan2 5 6 0 192.168.43.5 >/dev/null 2>&1 &&
     grep -q 'classid 1:5 htb rate 6000kbit' "$MOCK_LOG" &&
     ! grep -Eq 'qdisc (change|replace|del) dev wlan2 parent 1:5' "$MOCK_LOG"; then
