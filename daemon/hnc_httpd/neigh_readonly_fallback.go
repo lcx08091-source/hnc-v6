@@ -84,7 +84,7 @@ func canUseNeighReadonlyFallback(hncDir string) bool {
 	if hncDir == "" {
 		return false
 	}
-	if _, err := os.Stat(filepath.Join(hncDir, "run", "neigh_fallback.disabled")); err == nil {
+	if _, err := os.Lstat(filepath.Join(hncDir, "run", "neigh_fallback.disabled")); !os.IsNotExist(err) {
 		return false
 	}
 	return neighTestHookInstalled.Load() || useNativeDataplane(hncDir)
@@ -121,7 +121,7 @@ func observeRefreshAckForNeighFallback(hncDir string) bool {
 		return false
 	}
 	reqPath := filepath.Join(hncDir, "run", "devices.refresh")
-	reqBytes, err := os.ReadFile(reqPath)
+	reqBytes, err := readStatusFile(reqPath, 128)
 	if err != nil {
 		return false
 	}
@@ -131,7 +131,7 @@ func observeRefreshAckForNeighFallback(hncDir string) bool {
 	}
 
 	ackPath := filepath.Join(hncDir, "run", "devices.refresh.ack")
-	ackBytes, ackErr := os.ReadFile(ackPath)
+	ackBytes, ackErr := readStatusFile(ackPath, 128)
 	ackToken := ""
 	if ackErr == nil {
 		ackToken = strings.TrimSpace(string(ackBytes))
@@ -153,25 +153,8 @@ func readActiveHotspotIfaceFromState(hncDir string) (string, bool) {
 	if strings.TrimSpace(hncDir) == "" {
 		return "", false
 	}
-	raw, err := os.ReadFile(filepath.Join(hncDir, "run", "hnc_state"))
-	if err != nil {
-		return "", false
-	}
-	line := strings.TrimSpace(string(raw))
-	if nl := strings.IndexAny(line, "\r\n"); nl >= 0 {
-		line = strings.TrimSpace(line[:nl])
-	}
-	if !strings.HasPrefix(line, "ACTIVE:") {
-		return "", false
-	}
-	ifaceName := strings.TrimSpace(strings.TrimPrefix(line, "ACTIVE:"))
-	if sep := strings.IndexAny(ifaceName, " \t:"); sep >= 0 {
-		ifaceName = ifaceName[:sep]
-	}
-	if ifaceName == "" {
-		return "", false
-	}
-	return ifaceName, true
+	name := readLiveHotspotState(hncDir).iface
+	return name, name != ""
 }
 
 func (s *server) mergeReadonlyNeighFallback(devicesPath string, devicesMap map[string]any, nowSec int64) map[string]any {
@@ -247,7 +230,7 @@ func (st *neighFallbackDirState) sampleIfTriggered(ifaceName, devicesPath string
 
 	windowActive := !st.armedUntil.IsZero() && now.Before(st.armedUntil)
 	if !windowActive {
-		info, statErr := os.Stat(devicesPath)
+		info, statErr := statusFileInfo(devicesPath, statusDevicesMaxBytes)
 		if statErr == nil && now.Sub(info.ModTime()) <= neighDevicesStaleAfter {
 			return nil
 		}

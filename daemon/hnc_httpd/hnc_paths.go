@@ -17,7 +17,7 @@ const (
 
 // moduleDir 模块目录: run/service.path(service.sh 开机写入) > hotspot_net_ctl > 历史 hotspot_network_control。
 func moduleDir(hncDir string) string {
-	if b, err := os.ReadFile(filepath.Join(hncDir, "run", "service.path")); err == nil {
+	if b, err := readStatusFile(filepath.Join(hncDir, "run", "service.path"), 4096); err == nil {
 		if v := strings.TrimSpace(string(b)); v != "" {
 			return v
 		}

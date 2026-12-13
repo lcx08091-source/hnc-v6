@@ -4,7 +4,7 @@
 // "命令跑完才回调",撑不起 EventSource 这种长连接流式推送 → 本机继续走轮询。
 // 远程 SPA 是真浏览器,EventSource 走 https 到本端口,可用。
 //
-// 机制:服务端每 ~1.5s stat devices.json,mtime 变化时推一个 "changed" 事件;远程
+// 机制:服务端每 ~1.5s 观察 devices.json 的文件身份、时间和长度，变化时推 "changed";远程
 // SPA 收到后做一次它原有的刷新(loadDevices),从而停掉盲目 1Hz 轮询 —— 空闲(无
 // 变化)时只发心跳、几乎零开销;有变化时近实时。SPA 在 SSE 失败/不支持时自动回退轮询。
 
@@ -14,11 +14,9 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
-	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -231,25 +229,16 @@ func (s *server) apiEvents(w http.ResponseWriter, r *http.Request) {
 		_ = rc.SetWriteDeadline(time.Time{})
 		return err == nil
 	}
+	// 先记录初始快照，避免连接回执发出到首次采样之间的变化被漏掉。
+	devicesPath := filepath.Join(s.hncDir, "data", "devices.json")
+	// 不读设备表正文。丢失、损坏类型、超限统一为不可用，恢复时也只通知一次。
+	lastDevices, _ := statusFileInfo(devicesPath, statusDevicesMaxBytes)
+	lastState := readLiveHotspotState(s.hncDir)
+
 	// 连上立即发一次,让 SPA 马上拉一遍最新状态。
 	if !write("event: changed\ndata: {\"reason\":\"connect\"}\n\n") {
 		return
 	}
-
-	devicesPath := filepath.Join(s.hncDir, "data", "devices.json")
-	lastMod := int64(-1)
-	if fi, err := os.Stat(devicesPath); err == nil {
-		lastMod = fi.ModTime().UnixNano()
-	}
-	statePath := filepath.Join(s.hncDir, "run", "hnc_state")
-	readStateToken := func() string {
-		b, err := os.ReadFile(statePath)
-		if err != nil {
-			return ""
-		}
-		return strings.TrimSpace(string(b))
-	}
-	lastState := readStateToken()
 
 	// v5.22: 基准 1.5s; 热点未开时 5s(设备表几乎不变, power_sched.go sse_poll)
 	pollEvery, _ := powerInterval("sse_poll", activityNow(), loopFlags{})
@@ -277,19 +266,16 @@ func (s *server) apiEvents(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			if curState := readStateToken(); curState != lastState {
+			if curState := readLiveHotspotState(s.hncDir); curState != lastState {
 				lastState = curState
 				if !write("event: changed\ndata: {\"reason\":\"state\"}\n\n") {
 					return
 				}
 			}
-			if fi, err := os.Stat(devicesPath); err == nil {
-				m := fi.ModTime().UnixNano()
-				if m != lastMod {
-					lastMod = m
-					if !write("event: changed\ndata: {\"reason\":\"devices\"}\n\n") {
-						return
-					}
+			if cur, _ := statusFileInfo(devicesPath, statusDevicesMaxBytes); !sameStatusFile(lastDevices, cur) {
+				lastDevices = cur
+				if !write("event: changed\ndata: {\"reason\":\"devices\"}\n\n") {
+					return
 				}
 			}
 		}

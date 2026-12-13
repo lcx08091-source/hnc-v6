@@ -16,7 +16,6 @@ import (
 	"fmt"
 	"math"
 	"net"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -577,7 +576,7 @@ func readAutorateDiskCurMbps(hncDir string) (downMbps, upMbps float64) {
 		return 0, 0
 	}
 	for _, rel := range []string{filepath.Join("run", "autorate.json"), filepath.Join("data", "autorate.json")} {
-		b, err := os.ReadFile(filepath.Join(hncDir, rel))
+		b, err := readStatusFile(filepath.Join(hncDir, rel), 1<<20)
 		if err != nil || len(b) == 0 {
 			continue
 		}
@@ -611,7 +610,7 @@ func readStaticShaperDiskBps(hncDir string) (downBps, upBps int64) {
 	if hncDir == "" {
 		return 0, 0
 	}
-	b, err := os.ReadFile(filepath.Join(hncDir, "data", "rules.json"))
+	b, err := readStatusFile(filepath.Join(hncDir, "data", "rules.json"), controlRulesMaxBytes)
 	if err != nil || len(b) == 0 {
 		return 0, 0
 	}

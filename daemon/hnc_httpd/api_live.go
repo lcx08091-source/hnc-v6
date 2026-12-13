@@ -79,9 +79,10 @@ func (s *server) apiLive(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	iface := s.currentHotspotIface()
+	state := readLiveHotspotState(s.hncDir)
+	iface := s.hotspotIfaceFrom(state)
 	ip := ifaceIPv4(iface)
-	active := hotspotActiveFromState(s.hncDir, iface, ip, online)
+	active := state.active(iface, ip, online)
 	// 模拟环境开启且有模拟设备: 视为热点在线(否则前端把所有设备画成离线)
 	simLive := s.simActive()
 	if simLive {
@@ -104,20 +105,23 @@ func (s *server) apiLive(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := map[string]interface{}{
-		"hotspot_active":       active,
-		"iface":                iface,
-		"hotspot_iface":        iface,
-		"hotspot_ip":           ip,
-		"online":               online,
-		"total":                total,
-		"active_flows":         int(hsFlows),
-		"hotspot_flows":        int(hsFlows),
-		"host_flows":           int(hostFlows),
-		"rx_bps":               rxBps,
-		"tx_bps":               txBps,
-		"devices_sig":          liveDevicesSig(devices, active, iface),
-		"backend_version":      s.serverVersion(),
-		"backend_version_code": s.serverVersionCode(),
+		"hotspot_active":          active,
+		"hotspot_state_available": state.iface != "" || state.off != "",
+		"devices_available":       payload["devices_available"],
+		"rules_available":         payload["rules_available"],
+		"iface":                   iface,
+		"hotspot_iface":           iface,
+		"hotspot_ip":              ip,
+		"online":                  online,
+		"total":                   total,
+		"active_flows":            int(hsFlows),
+		"hotspot_flows":           int(hsFlows),
+		"host_flows":              int(hostFlows),
+		"rx_bps":                  rxBps,
+		"tx_bps":                  txBps,
+		"devices_sig":             liveDevicesSig(devices, active, iface),
+		"backend_version":         s.serverVersion(),
+		"backend_version_code":    s.serverVersionCode(),
 	}
 	// v5.20: 探测来源 + USB/蓝牙共享(只上报, 不管控), 供 WebUI/自检展示
 	if d := readIfaceDetect(s.hncDir); d.Method != "" {
@@ -143,7 +147,7 @@ func (s *server) apiLive(w http.ResponseWriter, r *http.Request) {
 	if s.signalCtl != nil {
 		resp["signal"] = s.signalCtl.Snapshot(s)
 	}
-	if !active && hotspotExplicitlyInactive(s.hncDir) && !simLive {
+	if !active && state.off != "" && !simLive {
 		resp["throttle_sources"] = []string{}
 		resp["active_limiter_reason"] = ""
 	} else {
@@ -157,47 +161,52 @@ func (s *server) apiLive(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Query().Get("devices") == "1" {
 		resp["devices"] = devices
-		resp["devices_available"] = payload["devices_available"]
-		resp["rules_available"] = payload["rules_available"]
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func isExplicitlyInactiveStateLine(line string) bool {
-	return strings.HasPrefix(line, "INACTIVE") ||
-		strings.HasPrefix(line, "OFF") ||
-		strings.HasPrefix(line, "DOWN") ||
-		strings.HasPrefix(line, "PENDING") ||
-		strings.HasPrefix(line, "IDLE")
+// 看门狗发布 PENDING 或 ACTIVE:<iface>，兼容旧版明确的停用状态。
+// 文件尚未生成或旧版空文件时仍可向下探测；损坏、不可读时不复活历史接口。
+type liveHotspotState struct {
+	iface   string
+	off     string
+	invalid bool
+}
+
+func readLiveHotspotState(hncDir string) liveHotspotState {
+	if hncDir == "" {
+		return liveHotspotState{}
+	}
+	b, err := readStatusFile(filepath.Join(hncDir, "run", "hnc_state"), 128)
+	if err != nil {
+		return liveHotspotState{invalid: !os.IsNotExist(err)}
+	}
+	line := strings.TrimSpace(string(b))
+	switch line {
+	case "":
+		return liveHotspotState{}
+	case "INACTIVE", "OFF", "DOWN", "PENDING", "IDLE", "PASSIVE":
+		return liveHotspotState{off: line}
+	}
+	if name, ok := strings.CutPrefix(line, "ACTIVE:"); ok && isValidHotspotIfaceName(name) {
+		return liveHotspotState{iface: name}
+	}
+	return liveHotspotState{invalid: true}
 }
 
 func hotspotExplicitlyInactive(hncDir string) bool {
-	if hncDir == "" {
-		return false
-	}
-	b, err := os.ReadFile(filepath.Join(hncDir, "run", "hnc_state"))
-	if err != nil {
-		return false
-	}
-	line := strings.TrimSpace(string(b))
-	return isExplicitlyInactiveStateLine(line)
+	return readLiveHotspotState(hncDir).off != ""
 }
 
-// currentHotspotIface 走 s.jsonCache 读 rules.json 兜底 —— /api/live 每次轮询
-// 都会调到这里, 与 buildDevicesPayload 共享同一份缓存, 消除重复读盘。
+// currentHotspotIface 与 buildDevicesPayload 共享 rules.json 缓存。
 func (s *server) currentHotspotIface() string {
+	return s.hotspotIfaceFrom(readLiveHotspotState(s.hncDir))
+}
+
+func (s *server) hotspotIfaceFrom(state liveHotspotState) string {
 	hncDir := s.hncDir
-	// 明确停用时不把上一次的热点口当成当前设备。旧 ROM 可能已把它切回 STA。
-	if b, err := os.ReadFile(filepath.Join(hncDir, "run", "hnc_state")); err == nil {
-		line := strings.TrimSpace(string(b))
-		if isExplicitlyInactiveStateLine(line) {
-			return ""
-		}
-		if strings.HasPrefix(line, "ACTIVE:") {
-			if v := strings.TrimSpace(strings.TrimPrefix(line, "ACTIVE:")); v != "" && ifaceNameOK(v) {
-				return v
-			}
-		}
+	if state.off != "" || state.iface != "" {
+		return state.iface
 	}
 	// 与看门狗采用相同的五分钟窗口。空结果也有意义，不回退到旧缓存或配置。
 	d := readIfaceDetect(hncDir)
@@ -209,15 +218,18 @@ func (s *server) currentHotspotIface() string {
 			return d.Iface
 		}
 	}
-	if b, err := os.ReadFile(filepath.Join(hncDir, "run", "iface.cache")); err == nil {
-		if v := strings.TrimSpace(string(b)); v != "" && v != "wlan0" && ifaceNameOK(v) {
+	if state.invalid {
+		return ""
+	}
+	if b, err := readStatusFile(filepath.Join(hncDir, "run", "iface.cache"), 128); err == nil {
+		if v := strings.TrimSpace(string(b)); v != "wlan0" && isValidHotspotIfaceName(v) {
 			return v
 		}
 	}
 	if raw, err := s.jsonCache.read(filepath.Join(hncDir, "data", "rules.json")); err == nil {
 		if m, ok := raw.(map[string]interface{}); ok {
 			if v, ok := m["hotspot_iface"].(string); ok {
-				if v = strings.TrimSpace(v); v != "wlan0" && ifaceNameOK(v) {
+				if v = strings.TrimSpace(v); v != "wlan0" && isValidHotspotIfaceName(v) {
 					return v
 				}
 			}
@@ -253,11 +265,11 @@ func (d ifaceDetect) fresh() bool {
 
 func readIfaceDetect(hncDir string) ifaceDetect {
 	var d ifaceDetect
-	b, err := os.ReadFile(filepath.Join(hncDir, "run", "iface_detect.json"))
+	b, err := readStatusFile(filepath.Join(hncDir, "run", "iface_detect.json"), 256<<10)
 	if err != nil {
 		return d
 	}
-	if json.Unmarshal(b, &d) != nil || !ifaceNameOK(d.Iface) {
+	if json.Unmarshal(b, &d) != nil || d.Iface != "" && !isValidHotspotIfaceName(d.Iface) {
 		return ifaceDetect{}
 	}
 	return d
@@ -300,19 +312,17 @@ func ifaceIPv4(iface string) string {
 }
 
 func hotspotActiveFromState(hncDir, iface, ip string, online int) bool {
-	if b, err := os.ReadFile(filepath.Join(hncDir, "run", "hnc_state")); err == nil {
-		line := strings.TrimSpace(string(b))
-		if isExplicitlyInactiveStateLine(line) {
-			return false
-		}
-		if strings.HasPrefix(line, "ACTIVE") {
-			return true
-		}
+	return readLiveHotspotState(hncDir).active(iface, ip, online)
+}
+
+func (state liveHotspotState) active(iface, ip string, online int) bool {
+	if state.off != "" {
+		return false
 	}
-	if iface != "" && ip != "" {
+	if state.iface != "" || iface != "" && ip != "" {
 		return true
 	}
-	return online > 0
+	return !state.invalid && online > 0
 }
 
 func liveDevicesSig(devices []map[string]interface{}, active bool, iface string) string {

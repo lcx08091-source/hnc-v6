@@ -93,12 +93,12 @@ func compatClean(s string) string {
 // readCompatRawJSON 读一个 run/ 下的 JSON 文件做整段转出(仅限无敏感值的
 // 能力文件; 其他文件一律不走这里)。
 func readCompatRawJSON(path string) json.RawMessage {
-	b, err := os.ReadFile(path)
+	b, err := readStatusFile(path, statusCapsMaxBytes)
 	if err != nil || len(b) == 0 {
 		return nil
 	}
-	var v interface{}
-	if json.Unmarshal(b, &v) != nil {
+	var v map[string]any
+	if json.Unmarshal(b, &v) != nil || v == nil {
 		return nil
 	}
 	// 递归删除任何疑似键(纵深防御: capabilities 理论上只有布尔/字符串枚举)
@@ -135,7 +135,7 @@ func scrubSensitive(v interface{}) bool {
 
 // readCompatKV 从 JSON 文件取白名单键。
 func readCompatKV(path string, keys ...string) map[string]interface{} {
-	b, err := os.ReadFile(path)
+	b, err := readStatusFile(path, statusCapsMaxBytes)
 	if err != nil {
 		return nil
 	}
@@ -176,7 +176,7 @@ func buildCompatReport(hncDir string, c *scCtx) *compatReport {
 		Brand:   compatClean(c.prop("ro.product.brand")),
 		Model:   compatClean(c.prop("ro.product.model")),
 	}
-	if b, err := os.ReadFile("/proc/version"); err == nil {
+	if b, err := readStatusFile("/proc/version", 64<<10); err == nil {
 		if line, _, _ := strings.Cut(string(b), "\n"); line != "" {
 			// 只留 "Linux version X.Y.Z-..." — 括号里是编译机用户@主机,
 			// 兼容排查用不上还带环境信息, 一并去掉。
@@ -194,7 +194,7 @@ func buildCompatReport(hncDir string, c *scCtx) *compatReport {
 	rep.QdiscCaps = readCompatRawJSON(filepath.Join(hncDir, "run", "qdisc_caps.json"))
 	// offload 兜底: 只取三键(state 文本可能带 iface 名, 属于通用网卡名)
 	rep.Offload = readCompatKV(filepath.Join(hncDir, "run", "offload_guard.json"), "mode", "state", "fallback")
-	if b, err := os.ReadFile(filepath.Join(hncDir, "run", "dpid_launcher.choice")); err == nil {
+	if b, err := readStatusFile(filepath.Join(hncDir, "run", "dpid_launcher.choice"), 4096); err == nil {
 		if v := compatClean(strings.TrimSpace(string(b))); v != "" {
 			rep.DpidChoice = v
 		}
@@ -212,7 +212,7 @@ func buildCompatReport(hncDir string, c *scCtx) *compatReport {
 		rep.Selfcheck = s
 	}
 	// 看门狗动作记账: 每动作 calls_1h/fails_1h/last_rc
-	if b, err := os.ReadFile(filepath.Join(hncDir, "run", "watchdog_actions.json")); err == nil {
+	if b, err := readStatusFile(filepath.Join(hncDir, "run", "watchdog_actions.json"), statusCapsMaxBytes); err == nil {
 		var m struct {
 			Actions map[string]map[string]interface{} `json:"actions"`
 		}
