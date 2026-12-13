@@ -31,7 +31,7 @@ grep -q 'period_start' "$HNC_REPO_ROOT/daemon/hnc_httpd/action_v512.go" \
   && test_pass || test_fail "usage_month 未复用权威合计"
 
 test_start "quota_global: 设置页文案改为计费月口径"
-grep -q '按计费日起算' "$HNC_REPO_ROOT/webroot/js/settings.js" && test_pass || test_fail "settings.js 文案未改"
+grep -q '按计费日起算' "$HNC_REPO_ROOT/webroot/js/settings_panel.js" && test_pass || test_fail "settings_panel.js 文案未改"
 
 test_start "quota_global: 单测覆盖五种场景"
 grep -q 'TestGlobalQuotaWarnOverNoDevicePolicy' "$HNC_REPO_ROOT/daemon/hnc_httpd/quota_global_test.go" \

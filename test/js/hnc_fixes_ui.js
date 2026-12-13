@@ -18,7 +18,7 @@ const srcOf = (n) => fs.readFileSync(js(n), 'utf8');
 const plain = (h) => String(h).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
 // 本地增强抽取器: 与 test/js/extract_fns.js 同样「按名字抽真实函数体」,
 // 但额外跳过正则字面量(共享抽取器遇到 /[&<>"']/ 这类正则会误判引号导致括号失配)。
-// 只用于 settings.js 的联查提示用例, 不改动共享抽取器, 避免影响交接检查器的行为。
+// 允许一次从共享脚本和按需加载的设置面板抽取函数，保留同一个执行上下文。
 function extractSafe(src, name) {
   const re = new RegExp('(^|\\n)function ' + name + '\\s*\\(');
   const m = re.exec(src);
@@ -58,9 +58,9 @@ function extractSafe(src, name) {
 
 function loadSafe(file, names, globals) {
   const vm = require('vm');
-  const src = fs.readFileSync(file, 'utf8');
+  const src = [].concat(file).map(f => fs.readFileSync(f, 'utf8')).join('\n');
   const ctx = vm.createContext(Object.assign({}, globals || {}));
-  vm.runInContext(names.map((n) => extractSafe(src, n)).join('\n'), ctx, { filename: file });
+  vm.runInContext(names.map((n) => extractSafe(src, n)).join('\n'), ctx, { filename: String(file) });
   return ctx;
 }
 
@@ -98,7 +98,7 @@ cases['power-sample-validity'] = function () {
 
 // ── HNC-02 前端: 黑名单联查提示 ────────────────────────────────────────
 cases['hnc02-blacklist-hint'] = function () {
-  const h = loadSafe(js('settings'), ['dpvBlacklistHintHtml', 'dpvStr', 'dpvEsc', 'dpvHasBadToken'], {});
+  const h = loadSafe(js('settings_panel'), ['dpvBlacklistHintHtml', 'dpvStr', 'dpvEsc', 'dpvHasBadToken'], {});
   const ready = plain(h.dpvBlacklistHintHtml({ reason_code: 'blacklist_rules_ready', evidence: 'rule_ready', verdict: 'hit' }));
   assert(/规则就绪/.test(ready) && /流量命中/.test(ready), 'rule_ready 必须说明「规则就绪≠流量命中」: ' + ready);
   assert(/blacklist_rules_ready/.test(ready), '必须显示原因码: ' + ready);
@@ -112,7 +112,7 @@ cases['hnc02-blacklist-hint'] = function () {
 };
 
 cases['hnc02-source-guards'] = function () {
-  const src = srcOf('settings');
+  const src = srcOf('settings_panel');
   assert(/reason_code: dpvStr\(d\.reason_code/.test(src), 'normalize 必须透传设备 reason_code');
   assert(/evidence: dpvStr\(d\.evidence/.test(src), 'normalize 必须透传设备 evidence');
   assert(/var blStats = \{/.test(src), '必须汇总黑名单联查统计');
@@ -479,7 +479,7 @@ cases['restore-warnings'] = async function () {
   const rec = [], S = { page: 'devices' }, vault = {};
   let gets = 0, writes = 0;
   let result = { ok: true, restored_count: 3, policy_warning: '请核对原手动速度', dataplane_reloaded: false, warnings: ['部分未同步'] };
-  const h = loadSafe(js('settings'), ['backupWarnings', 'setVaultConfirmAndRestore', 'setVaultSyncMeta', 'setVaultRefresh'], {
+  const h = loadSafe(js('settings_panel'), ['backupWarnings', 'setVaultConfirmAndRestore', 'setVaultSyncMeta', 'setVaultRefresh'], {
     api: { post: async () => { writes++; if(result instanceof Error) throw result; return result; } },
     loadSettingsData: async () => { gets++; }, confirmSheet: async () => true, toast: (msg, tone) => rec.push([msg, tone]),
     SET_VAULT: vault, S, num: Number, esc: String, errText: e => e.message
@@ -628,7 +628,7 @@ cases['shaper-capability-and-actual'] = function () {
 cases['diagnostics-observations'] = function () {
   const S = { hotspot: { active: true }, cfg: {}, offload: {}, appLimits: [], devices: [] };
   const h = load(js('core'), ['num', 'hasActiveControlPolicy', 'offloadGuardTakenOver'], { S });
-  const d = loadSafe(js('settings'), [
+  const d = loadSafe(js('settings_panel'), [
     'dpvHasBadToken', 'dpvStr', 'dpvEsc', 'dpvNum', 'dpvInt', 'dpvBytes', 'dpvDeltaBytes',
     'dpvRateMbps', 'dpvQueueText', 'dpvObsRate', 'dpvFormatMarkHex', 'dpvFormatCheckedTime',
     'dpvVerdictMeta', 'dpvAppLabel', 'dpvExtractGuidancePaths', 'dpvDefaultData', 'dpvNormalize', 'dpvSummaryState',
@@ -794,7 +794,7 @@ cases['offload-and-lan'] = function () {
 cases['diagnostics-stale'] = async function () {
   const state = { loading: false, seq: 0, lastData: null };
   const responses = [];
-  const c = loadSafe(js('settings'), ['dpvSummaryState', 'dpvLoadSilent', 'dpvReadFailure'], {
+  const c = loadSafe(js('settings_panel'), ['dpvSummaryState', 'dpvLoadSilent', 'dpvReadFailure'], {
     DPV_STATE: state, dpvFetchVerifyStrict: () => new Promise((resolve, reject) => responses.push({ resolve, reject })),
     dpvRefreshRenderedViews: () => {}, errText: e => e.message,
     dpvNormalize: r => ({ ...r, sampled_ok: true, is_unavailable: !r.available })
@@ -1310,7 +1310,7 @@ cases['guard-mode-readback'] = async function () {
     return r;
   } };
   const core = loadSafe(js('core'), ['detailJSON', 'applyOffloadStatus', 'errText'], { S });
-  const h = loadSafe(js('settings'), ['guardModeOutcome', 'changeGuardMode', 'clsactSummary', 'clsactCheck',
+  const h = loadSafe([js('settings'), js('settings_panel')], ['guardModeOutcome', 'changeGuardMode', 'clsactSummary', 'clsactCheck',
     'repairClsact', 'dpvSetOffloadGuardAlways'], {
     S, api, ...core, toast: (...args) => messages.push(args), DPV_STATE: { seq: 0 }, dpvRefreshRenderedViews: () => {},
     dpvRunVerifyAction: async () => { reports++; return { sampled_ok: true }; },
@@ -1950,7 +1950,8 @@ cases['settings-read-recovery'] = async function () {
   timeReads[0]({mac:'m',app_controls_available:true});
   await priorUsage;
   assert(time.appControlsMissing({},timeState.appTime.m) && time.appControlsWaiting({},timeState.appTime.m),'旧读回不能覆盖应用管控不可读与待同步');
-  const guard = load(js('settings'), ['isConflict','canForceMerge','scBusy']);
+  const guard = load(js('settings'), ['isConflict','canForceMerge']);
+  guard.scBusy = load(js('settings_panel'), ['scBusy']).scBusy;
   for (const error of ['sync_busy','repair_busy','conflict','busy']) {
     const e = {status:409,body:{error},message:error};
     assert(guard.isConflict(e)===(error==='conflict'),'只有真正的设备合并冲突才允许覆盖确认');

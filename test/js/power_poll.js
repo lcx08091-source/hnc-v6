@@ -130,7 +130,7 @@ async function recordTest() {
   const hint = {};
   const document = {hidden: false, getElementById: () => hint,
     addEventListener: (type, fn) => { listener = fn; }, removeEventListener: () => { listener = null; }};
-  const ctx = load(file('settings'), ['recStart', 'recPoll', 'syncRecPolling', 'stopRecPolling'], {
+  const ctx = load(file('settings_panel'), ['recStart', 'recPoll', 'syncRecPolling', 'stopRecPolling'], {
     S: {page: 'settings'}, REC: {}, document, toast: () => {}, hncControlBlocked: () => blocked,
     setInterval: fn => (timer = fn), clearInterval: () => { timer = null; },
     api: {action: async () => {}, getSafe: async () => { calls++; return {capture_rec: {recording: true, minutes: 10}}; }}

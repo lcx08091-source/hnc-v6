@@ -107,8 +107,9 @@ func TestWebUIHTTPCompressionAndVersionedAssets(t *testing.T) {
 	}
 	for path, contents := range map[string]string{
 		corePath: "test content",
-		filepath.Join(dir, "webroot", "js", "vector_v6.js"): "var vector = true;",
-		filepath.Join(dir, "webroot", "index.html"):         `<script src="js/core.js"></script><script src="js/vector_v6.js"></script>`,
+		filepath.Join(dir, "webroot", "js", "vector_v6.js"):      "var vector = true;",
+		filepath.Join(dir, "webroot", "js", "settings_panel.js"): "var panel = true;",
+		filepath.Join(dir, "webroot", "index.html"):              `<script src="js/core.js"></script><script src="js/settings_panel.js"></script><script src="js/vector_v6.js"></script>`,
 	} {
 		if err := os.WriteFile(path, []byte(contents), 0644); err != nil {
 			t.Fatal(err)
@@ -141,6 +142,14 @@ func TestWebUIHTTPCompressionAndVersionedAssets(t *testing.T) {
 	if !strings.Contains(string(html), `data-hnc-src="js/vector_v6.js?v=`) ||
 		strings.Contains(string(html), `<script src="js/vector_v6.js`) {
 		t.Fatalf("vector script was not deferred: %s", html)
+	}
+	panel := regexp.MustCompile(`data-hnc-src="(js/settings_panel\.js\?v=[a-f0-9]+)"`).FindSubmatch(html)
+	if len(panel) != 2 || strings.Contains(string(html), `<script src="js/settings_panel.js`) {
+		t.Fatalf("设置面板必须按需加载且附资源版本: %s", html)
+	}
+	resp := get("/"+string(panel[1]), "", "")
+	if resp.Code != http.StatusOK || resp.Body.String() != "var panel = true;" || !strings.Contains(resp.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("设置面板资源无法按索引版本加载: %v %s", resp.Code, resp.Body)
 	}
 	gzipAsset := get("/", "gzip", "")
 	if expected := fmt.Sprintf(`"%x"`, sha256.Sum256(gzipAsset.Body.Bytes())); gzipAsset.Header().Get("ETag") != expected {

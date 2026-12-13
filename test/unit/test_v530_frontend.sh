@@ -62,11 +62,11 @@ else
     test_fail "webroot/index.html 与 webroot/css/liquid.css 均缺少: $_lg_miss"
 fi
 
-test_start "v5.30 前端: webroot/js/settings.js 包含 data-lg-variant-pick 版本切换控件"
-if grep -q 'data-lg-variant-pick' "$HNC_REPO_ROOT/webroot/js/settings.js" 2>/dev/null; then
+test_start "v5.30 前端: webroot/js/settings_panel.js 包含 data-lg-variant-pick 版本切换控件"
+if grep -q 'data-lg-variant-pick' "$HNC_REPO_ROOT/webroot/js/settings_panel.js" 2>/dev/null; then
     test_pass
 else
-    test_fail "webroot/js/settings.js 未找到 data-lg-variant-pick"
+    test_fail "webroot/js/settings_panel.js 未找到 data-lg-variant-pick"
 fi
 
 test_start "v5.30 前端: tools/ui_mock/build.js 支持 --variant=prism 与 --variant=dew 独立预览构建"

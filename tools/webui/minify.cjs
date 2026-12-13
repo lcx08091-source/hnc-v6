@@ -6,7 +6,7 @@ async function main() {
   const root = path.resolve(process.argv[2] || 'webroot');
   const index = await fs.readFile(path.join(root, 'index.html'), 'utf8');
   const scripts = Array.from(index.matchAll(/<script src="([^"]+\.js)">/g), match => match[1]);
-  const deferred = new Set(['hyalite.js', 'js/vector_v6.js']);
+  const deferred = new Set(['hyalite.js', 'js/vector_v6.js', 'js/settings_panel.js']);
   let initialBytes = 0;
   for (const name of scripts) {
     const file = path.join(root, name);

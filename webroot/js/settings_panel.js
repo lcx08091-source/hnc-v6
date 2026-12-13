@@ -1,0 +1,2432 @@
+/* 设置页专用内容。HTTP 按需加载，管理器和离线预览仍按索引中的顺序执行。 */
+(function () {
+'use strict';
+if (window.HNCSettingsPanel || (document.currentScript && document.currentScript.hasAttribute('data-hnc-cancelled'))) return;
+
+function renderSettingsPanel(anim1) {
+  var c = S.cfg || {}, ac = S.alertCfg || {}, mq = ac.monthly_quota || {}, an = ac.anomaly_traffic || {}, ud = ac.unknown_device || {}, sla = S.sla || {}, rs = S.runStatus || {};
+  var guardView = offloadPresentation();
+  var cfgIssue = S.cfgError || (!configSnapshotValid(c) ? '配置尚未读取' : '');
+  var alertIssue = S.alertCfgError || (!S.alertCfg ? '告警配置尚未读取' : '');
+  var retryConfig = cfgIssue ? sBtn(['orange', 'refresh'], '配置状态未确认', esc(cfgIssue), 'cfg-retry', '重新读取') : '';
+  var retryAlerts = alertIssue ? sBtn(['orange', 'refresh'], '告警设置未确认', esc(alertIssue), 'alert-retry', '重新读取') : '';
+  var gsOn = c.global_shaper_enabled === true, hsAuto = c.hotspot_autostart === true, lv = S.live || {};
+  var flowSt = setDualFlowStats(lv, rs), tempSt = setDualTempStats(lv, rs);
+  var groups = [];
+  var scR = scRep(), scW = scR ? (num((scR.summary || {}).fail) ? 'fail' : num((scR.summary || {}).warn) ? 'warn' : 'ok') : '';
+  groups.push(['诊断', sBtn([scW === 'fail' ? 'red' : scW === 'warn' ? 'orange' : 'green', 'check'], '自检报告', SC.running ? '正在自检…' : scR ? scAgo(scR.generated_at) + '生成 · ' + scSumTxt(scR.summary) : '一键检查限速能力、防火墙、热点、IPv6、时间等，约 20 秒', 'sc-open', scR ? '查看' : '一键自检') + sFold('logs', ['gray', 'doc'], '运行日志', 'service · hotspotd · dpid · iptables/tc 等',
+    '<div style="display:flex;gap:8px"><select class="selbox" id="log-file" style="flex:1">' + LOG_FILES.map(function (f) { return '<option' + (f === S.logFile ? ' selected' : '') + '>' + f + '</option>'; }).join('') + '</select><button class="btn sec press" data-act="log-refresh">' + ico('refresh') + '刷新</button><button class="btn sec press" data-act="log-copy">' + ico('copy') + '</button></div>' +
+    '<div class="logv" id="logv"><div class="t">展开后自动加载</div></div>')]);
+  groups.push(['热点', sFold('hs', ['blue', 'wifi'], '开机自动开热点', '开机后自动开 WiFi 热点；ColorOS 可能不放行命令行开热点',
+      '<div class="grid2"><label class="field">SSID<span class="box"><input id="hs-ssid" maxlength="32" placeholder="留空 = 不改" value="' + esc(c.hotspot_ssid || '') + '" style="font-family:var(--font)"></span></label>' +
+      '<label class="field">密码<span class="box"><input id="hs-pass" type="password" maxlength="63" placeholder="留空 = 不改" autocomplete="new-password"></span></label></div>' +
+      '<label class="field">开机后延迟<span class="box"><input id="hs-delay" type="number" min="0" max="3600" step="1" value="' + esc(c.hotspot_delay_sec == null ? '' : c.hotspot_delay_sec) + '" placeholder="留空不改"><span class="u">秒</span></span></label>' +
+      '<div class="btns"><button class="btn sec press" data-act="hs-start">' + ico('power') + '立即开启</button><button class="btn sec press" data-act="hs-stop">立即关闭</button><button class="btn pri press" data-act="hs-save">保存</button></div>',
+      toggle(hsAuto, 'data-set="hs-auto" aria-label="开机自动开热点"')) +
+    sFold('hsched', ['purple', 'bolt'], '定时与充电', schedDesc(c),
+      '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t">按时段开关热点</div><div class="s">进入时段自动开，离开时段自动关；跨午夜可填 22:00 → 07:00</div></span>' + toggle(c.hotspot_time_enable, 'data-local="sched-time" aria-label="按时段开关热点"') + '</div>' +
+      '<div class="grid2"><label class="field">开始<span class="box"><input id="hs-t-start" type="time" value="' + esc(c.hotspot_time_start || '08:00') + '"></span></label><label class="field">结束<span class="box"><input id="hs-t-end" type="time" value="' + esc(c.hotspot_time_end || '23:00') + '"></span></label></div>' +
+      '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t">只在充电时开热点</div><div class="s">拔掉充电器后自动关热点，插上后自动开（同时受时段限制）</div></span>' + toggle(c.hotspot_charging_only, 'data-local="sched-charge" aria-label="只在充电时开热点"') + '</div>' +
+      '<div class="note">只在状态切换的那一刻动作：时段外你手动开的热点不会被反复关掉。开机自启也遵守这里的规则。</div>' +
+      '<button class="btn pri press" data-act="sched-save">保存</button>') +
+    sItem(['blue', 'wifi'], '热点接口', '当前热点使用的接口（实时）' + (lv.iface_method ? ' · 识别方式：' + esc(IFM_T[lv.iface_method] || lv.iface_method) : ''), val(esc(S.hotspot.iface || '—') + (S.hotspot.active === false ? ' · 未开启' : ''))) + tetherNote(lv) +
+    sFold('iface', ['cyan', 'wifi'], '热点接口偏好', '默认自动识别；ColorOS 常见 wlan2', '<div style="display:flex;gap:8px">' + inp('iface-pref', c.hotspot_iface || 'auto', '', 'maxlength="15" placeholder="auto" style="font-family:var(--mono)"') + '<button class="btn pri press" data-act="iface-save">保存</button></div><div class="note">填 auto 让 HNC 自动识别；手动填接口名（如 wlan2 / ap0）用于识别不准的机型。</div>', val(esc(c.hotspot_iface || 'auto'))) +
+    sItem(['orange', 'rocket'], '硬件 offload', '热点转发路径采样', val(esc(guardView.label), guardView.warning ? 'warn' : '')) +
+    sItem(['red', 'shield'], '网站封锁 · DNS 层', '封锁网站时顺带拦掉该设备对这个域名的 DNS 查询，第一次连接就拦住', val({ available: '可用', unavailable: '内核不支持（只按 IP 拦）', unknown: '首次封锁时检测' }[c.conn_block_dns_layer] || '—', c.conn_block_dns_layer === 'unavailable' ? 'warn' : 'ok'))]);
+  groups.push(['设备', rmacPolicyHtml(c) + mergeSettingsHtml()]);   // 随机 MAC 无感继承 + 防绕过护栏 + 合并建议
+  // 告警总开关 + 新设备接入提醒(后端早就有, 旧新界面都没做设置)
+  groups.push(['告警', sItem(['red', 'bolt'], '告警总开关', '关掉后所有提醒都不再产生（已有记录保留）', toggle(ac.enabled !== false, 'data-set="amaster" aria-label="告警总开关"')) +
+    sFold('ud', ['blue', 'wifi'], '新设备接入提醒', '陌生设备连上热点时提醒；认识的设备可在告警里点「认识它」',
+      '<div class="grid2"><label class="field">免打扰开始' + inp('ud-qs', ud.quiet_hour_start != null ? ud.quiet_hour_start : 23, '点', 'type="number" min="0" max="23"') + '</label><label class="field">免打扰结束' + inp('ud-qe', ud.quiet_hour_end != null ? ud.quiet_hour_end : 7, '点', 'type="number" min="0" max="23"') + '</label></div>' +
+      '<label class="field">同一台设备最短提醒间隔' + inp('ud-iv', num(ud.min_interval_sec, 1800) / 60, '分钟', 'type="number" min="0" step="any"') + '</label>' +
+      '<div class="note">免打扰时段内只记录、不弹通知；开始 = 结束 表示不设免打扰。</div><button class="btn pri press" data-act="ud-save">保存</button>',
+      toggle(ud.enabled !== false, 'data-set="ud" aria-label="新设备接入提醒"')) +
+    sFold('aq', ['orange', 'gauge'], '月度流量配额', '按计费日起算，与设备卡「本月」同一口径；单独设置了配额的设备按自己的配额提醒',
+      '<div class="grid2"><label class="field">配额' + inp('aq-gb', alertQuotaGB(mq.limit_bytes), 'GB/台/月', 'type="number" min="0.01" max="10240" step="any"') + '</label><label class="field">预警' + inp('aq-pct', mq.warn_at_pct || 80, '%', 'type="number" min="1" max="99"') + '</label></div><button class="btn pri press" data-act="aq-save">保存并启用</button>',
+      toggle(mq.enabled, 'data-set="aq" aria-label="月度流量配额"')) +
+    sFold('aa', ['red', 'heart'], '异常流量检测', '当前小时超过 7 日同时段均值 × 阈值时提醒',
+      '<div class="grid2"><label class="field">倍数阈值' + inp('aa-ratio', an.ratio_threshold || 3, '倍', 'type="number" min="0" max="1000" step="any"') + '</label><label class="field">最低量' + inp('aa-mb', num(an.min_bytes, 52 * 1048576) / 1048576, 'MB') + '</label></div><button class="btn pri press" data-act="aa-save">保存并启用</button>',
+      toggle(an.enabled, 'data-set="aa" aria-label="异常流量检测"'))]);
+  groups.push(['全局带宽整形', autorateFoldHtml(c) + sFold('gs', ['purple', 'layers'], '固定总带宽整形（静态上限）', '点「应用」更新静态上限并停用 5G 自适应',
+    '<div class="grid2"><label class="field">下行上限' + inp('gs-down', rateToMbps(c.global_shaper_down), 'Mbps', 'type="number" min="0" max="10485.76" step="0.001"') + '</label><label class="field">上行上限' + inp('gs-up', rateToMbps(c.global_shaper_up), 'Mbps', 'type="number" min="0" max="10485.76" step="0.001"') + '</label></div>' +
+    '<div class="note" id="gs-observation">' + esc(shaperObservationText(S.shaper)) + '</div>' +
+    '<div class="note">留空或 0 表示该方向不限。目标与规则状态不代表实测吞吐。' + (htbOk() ? '' : ' · <b>内核不支持 HTB，无法启用</b>') + '</div><button class="btn pri press" data-act="gs-apply"' + (htbOk() ? '' : ' disabled') + '>应用</button>',
+    toggle(gsOn, 'data-set="gs" aria-label="全局带宽整形"' + (gsOn || htbOk() ? '' : ' disabled'))) + aqmRowHtml(c) + qosCalibrationHtml(c)]);
+  var fx = c.flywheel_exclude_user || [];
+  groups.push(['飞轮排除名单', sFold('fw', ['cyan', 'shield'], '不参与规则学习的应用', 'VPN / 代理会代理别的应用流量，排除后不污染规则 · ' + fx.length + ' 个',
+    '<div class="chips">' + (fx.length ? fx.map(function (p) { return '<span class="chip">' + esc(p) + '<button class="linkish danger" data-fw-del="' + esc(p) + '" aria-label="移除">×</button></span>'; }).join('') : '<span class="note">还没有手动排除的应用（内置名单已包含常见 VPN / 代理）</span>') + '</div>' +
+    '<div style="display:flex;gap:8px">' + inp('fw-pkg', '', '', 'data-fw-inp="1" maxlength="128" placeholder="包名，如 com.github.metacubex.clash.meta" style="font-family:var(--mono)"') + '<button class="btn pri press" data-act="fw-add">添加</button></div><div class="note">约 5 分钟内生效；也可以在应用页的应用详情里一键排除。</div>')]);
+  var m = S.metrics || {}, age = S.lastOk ? Math.round((Date.now() - S.lastOk) / 1000) : null;
+  groups.push(['刷新与功耗', sFold('rmode', ['green', 'refresh'], '设备页刷新模式', '实时更跟手；省电会降低前台轮询频率', seg('rmode', [['realtime', '实时'], ['balanced', '均衡'], ['powersave', '省电']], S.refreshMode), val({ realtime: '实时', balanced: '均衡', powersave: '省电' }[S.refreshMode])) +
+    sItem(['gray', 'info'], '数据新鲜度', '/api/live 最近一次成功返回', val(age == null ? '—' : age <= 2 ? '刚刚' : age + ' 秒前', age != null && age <= 8 ? 'ok' : 'warn'), ' id="fresh-row"') +
+    sItem(['gray', 'cpu'], '控制面指标', m.instrumented === false ? '实时读取（未开启埋点）' : 'snapshot ' + (m.snapshot_age_ms != null ? m.snapshot_age_ms + 'ms' : '—') + ' · cache ' + num(m.json_cache_hits) + '/' + num(m.json_cache_misses) + ' · shell 兜底 ' + num(m.shell_fallback_count), val(S.metrics ? '正常' : '—', S.metrics ? 'ok' : '')) +
+    powerFold() +
+    sFold('caps', ['gray', 'flask'], '兼容性能力', 'tc / IFB / netem / 队列 / 启动器', '<dl class="kv">' + Object.keys(S.caps || {}).filter(function (k) { var v = S.caps[k]; return v === null || typeof v !== 'object'; }).sort().map(function (k) { var v = S.caps[k]; return '<dt>' + esc(k) + '</dt><dd style="color:' + (v === true ? 'var(--badge-ok)' : v === false ? 'var(--badge-red)' : 'inherit') + '">' + esc(v == null || v === 'unknown' ? '未知 · 待重测' : String(v)) + '</dd>'; }).join('') + '</dl>', val(capsSummary()))]);
+  var rUrl = remoteUrl(), remOn = c.remote_enabled === true;
+  var tokenRows = sFold('tokens', ['gray', 'dev'], '已授权设备', '管理能远程访问的设备' + (IS_LOCAL ? '' : ' · 撤销只能在本机操作'), '<div id="tokens-list" class="note">展开后加载</div>');
+  groups.push(['远程访问', (IS_LOCAL ? sItem(['blue', 'globe'], '启用远程访问服务', '开启后 :8443 监听，热点内其他设备可用浏览器访问（约 1 分钟生效）', toggle(remOn, 'data-set="remote" aria-label="远程访问服务"')) : sItem(['blue', 'globe'], '远程访问服务', '你正在通过远程访问使用 HNC；开关只能在本机 WebUI 里改', val('已开启', 'ok'))) +
+    (remOn || !IS_LOCAL ? '<div class="row">' + gi('gray', 'link') + '<span class="tx"><div class="t">访问地址</div><div class="s mono">' + esc(rUrl || '无法获取本机 IP · 请确认热点已开启') + '</div></span>' + (rUrl ? '<button class="linkish" data-act="url-copy">复制</button><button class="linkish" data-act="url-share">分享</button>' : '') + '</div>' : '') +
+    (IS_LOCAL ? sItem(['purple', 'lock'], '远程 PIN 配对鉴权', '安全基线常驻保护 · 局域网浏览器首次访问必须验证 6 位配对码', val('强制开启', 'ok')) : '') +
+    (IS_LOCAL ? sBtn(['orange', 'star'], '生成配对码', '远端新设备首次连接用 · 120 秒有效', 'pair-new', '生成') : '') +
+    webAccessPanel(c.webui_access) +
+    tokenRows]);
+  groups.push(['运行状态',
+    sItem(['cyan', 'link'], '活跃连接分流', '热点转发流与本机应用套接字正交分离（关热点不影响本机计数）', val(esc(flowSt.text), flowSt.hs > 0 || flowSt.host > 0 ? 'ok' : '')) +
+    sItem(['orange', 'thermo'], '真实机身与电池温度', esc(tempSt.sub), val(esc(tempSt.label), tempSt.cls)) +
+    (!S.runStatus ? sItem(['gray', 'cpu'], '守护进程运行态', '后端暂未提供 /api/run_status', val('—')) :
+      sItem(['green', 'cpu'], 'hotspotd 进程', rs.hotspotd_pid ? 'pid ' + rs.hotspotd_pid + (rs.hotspotd_rss_kb ? ' · ' + Math.round(rs.hotspotd_rss_kb / 1024) + ' MB' : '') : (S.hotspot.active === false ? '热点未开启 · 按需休眠零耗电' : '未运行'), val(rs.hotspotd === 'up' ? '运行中' : (S.hotspot.active === false ? '待机休眠' : '未运行'), rs.hotspotd === 'up' ? 'ok' : (S.hotspot.active === false ? '' : 'bad'))) +
+      sItem(['purple', 'layers'], 'tc 规则数', 'qdisc + class（热点接口 + IFB）', val(num(rs.tc_rules))) +
+      sItem(['orange', 'shield'], 'iptables 规则', 'mangle 表里 HNC 的 MARK 规则', val(num(rs.ipt_rules))) +
+      sItem(['blue', 'heart'], '看门狗 watchdog', '规则巡检 / 进程保活 / 定时开关热点' + (rs.watchdog_pid ? ' · pid ' + rs.watchdog_pid : '') + (num(rs.watchdog_hb_age) > 120 ? ' · 心跳 ' + num(rs.watchdog_hb_age) + ' 秒未更新' : ''),
+        val(num(rs.watchdog) > 0 ? (num(rs.watchdog_hb_age) > 120 ? '可能卡住' : '正常') : '未运行', num(rs.watchdog) > 0 && !(num(rs.watchdog_hb_age) > 120) ? 'ok' : 'bad'))) + scStatusRows()]);
+  var nz = function (v) { return v == null ? '未统计' : String(v); }, slaCls = function (v) { return v == null ? '' : num(v) ? 'warn' : 'ok'; };
+  groups.push(['运行健康', statsHealthHtml() + (!S.sla ? sItem(['gray', 'heart'], '运行健康', '暂无数据', val('—')) :
+    slaCaptureRows(sla) +
+    sItem(['gray', 'layers'], 'watchdog 全量重建', 'tc 树被整体重建的次数', val(nz(sla.watchdog_full_restore_count), slaCls(sla.watchdog_full_restore_count))) +
+    sItem(['gray', 'tool'], 'tc 修复失败 / 上行失败', '自修复熔断 · 上行 IFB/police 失败', val(nz(sla.tc_repair_fail_count) + ' / ' + nz(sla.uplink_fail_count), sla.tc_repair_fail_count == null && sla.uplink_fail_count == null ? '' : num(sla.tc_repair_fail_count) + num(sla.uplink_fail_count) ? 'warn' : 'ok')))]);
+  groups.push(['维护', setVaultRowsHtml() +
+    (localControlAvailable() ? sBtn(['orange', 'bolt'], '暂停 HNC', '保留配置并停止网络管控，可从本机模块管理器恢复', 'svc-pause', '暂停', 'warn') : '') +
+    sBtn(['blue', 'refresh'], '重启 HNC 服务', '重新启动所有后台管控与识别服务（已设好的规则不会丢失，耗时约几秒）', 'svc-restart', '重启', 'danger') +
+    (retryConfig || sFold('ttl', ['orange', 'refresh'], '离线规则自动清理', num(c.stale_rule_ttl_days, 30) ? '设备离线超过 ' + num(c.stale_rule_ttl_days, 30) + ' 天后，自动删掉它的限速/延迟规则' : '已关闭 · 离线设备的规则永久保留',
+      '<div style="display:flex;gap:8px"><span class="box" style="flex:1"><input id="ttl-days" type="number" min="0" max="3650" value="' + num(c.stale_rule_ttl_days, 30) + '"><span class="u">天</span></span><button class="btn pri press" data-act="ttl-save">保存</button></div><div class="note">填 0 = 永不自动清理。黑名单不受影响。</div>',
+      val(num(c.stale_rule_ttl_days, 30) ? num(c.stale_rule_ttl_days, 30) + ' 天' : '关闭'))) +
+    sBtn(['orange', 'trash'], '清理缓存', 'hostname_cache · dev_class_cache', 'cache-clear', '清理', 'warn') +
+    sBtn(['green', 'down'], '导出规则', '复制 rules.json（限速/延迟/黑名单/模板）', 'rules-json', '导出') +
+    sBtn(['cyan', 'doc'], 'JSON 健康面板', 'rules / devices / tokens 的完整性与备份', 'json-health', '打开') +
+    sBtn(['purple', 'down'], '导出诊断包', '快照、配置、日志尾部和 tc/iptables/ip 状态', 'debug-bundle', '导出')]);
+  // 应用识别与 DNS 策略 —— 按协议主次排列，强制 QUIC 回落 TCP 置于开关区末尾兜底
+  groups.push(['应用识别', encdnsSettingsHtml(c) + dnsTakeoverFold() + fgEngineFold() +
+    (cfgIssue ? retryConfig : sItem(['blue', 'shield'], '自动获取服务器证书', '遇到陌生域名时，读取网站公开安全证书里的所属公司名，辅助认出是哪款新应用', toggle(c.discover_cert_probe !== false, 'data-set="certprobe" aria-label="自动获取服务器证书"'))) +
+    (S.appLimitSharedKnown ? sItem(['orange', 'warn'], '按应用限速包含共享 IP', '默认跳过多款应用共用的云服务器 IP，防止限速甲应用时误伤乙应用；打开后一并限速', toggle(S.appLimitShared, 'data-set="appshared" aria-label="按应用限速包含共享 IP"')) : '') +
+    (cfgIssue ? '' : sItem(['purple', 'flask'], '强制 QUIC 回落 TCP（兜底排障）', '平时无需开启（系统默认已能直接识别主流 HTTP/3 流量，单应用限速也会自动单独回退）。仅在开启「加密 DNS 严格拦截 / 域名封锁」仍有浏览器绕过、个别应用漏识别、本机挂代理开热点刷视频转圈，或多人刷短视频抢网压不住游戏延迟时再打开（注意：开启后会停用手机系统硬件转发加速，且 Hysteria2 / TUIC 等纯 QUIC 节点将无法连接）', toggle(c.quic_block === true, 'data-set="quic" aria-label="强制 QUIC 回落 TCP（兜底排障）"'))) +
+    sBtn(['purple', 'rule_hub'], '应用规则中心', '新发现应用、候选晋级、识别纠正与规则包已统一整合至此', 'go-rules-hub', '前往') +
+    sBtn(['cyan', 'flask'], '应用识别学习与准确率自测', '利用本机日常联网自动学习新应用特征、查看识别准确率，已整合至「分析」页', 'go-dpi-studio', '前往')]);
+  var cs = clsactSummary(S.clsact);
+  var gm = c.clsact_bpf_mode || 'auto', og = S.offload.guard || c.offload_guard || null;
+  if (og && og.stale) og = null;
+  var ogS = guardView.label + (guardView.hint ? ' · ' + guardView.hint : '');
+  var modeNote = S.guardModeNotice ? '<br>' + esc('上次设置 · ' + S.guardModeNotice.text) : '';
+  groups.push(['硬件加速兜底', sItem(['orange', 'rocket'], '防止系统热点加速绕过限速', '自动模式会根据策略和检测结果尝试切换转发路径。请结合队列计数和客户端测速确认实际效果。', '') +
+    '<div class="row" style="padding-top:0">' + seg('guard-mode', [['auto', '自动'], ['on', '始终'], ['off', '关闭']], gm, 'small') + '</div>' +
+    '<div class="row">' + gi(guardView.warning ? 'orange' : guardView.taken ? 'green' : 'gray', 'layers') + '<span class="tx"><div class="t">当前状态</div><div class="s" id="guard-s">' + esc(ogS) + (og && og.detail && gm !== 'off' && S.hotspot.active !== false ? '<br>' + esc(og.detail) : '') + (og && og.last_check && S.hotspot.active !== false ? ' · ' + ago(og.last_check) + '检测' : '') + modeNote + '</div></span></div>' +
+    (gm === 'on' ? '<div class="row">' + gi('gray', 'flask') + '<span class="tx"><div class="t">clsact 打标（附带）</div><div class="s" id="clsact-s">' + cs.label + '</div></span><button class="linkish" data-act="clsact-check">检查</button>' + (cs.repair ? '<button class="linkish danger" data-act="clsact-repair">修复</button>' : '') + '</div>' : '')]);
+  if (S.open.look === undefined) S.open.look = true;
+  var curStyleKey = S.style === 'liquid' ? (S.glassMode === 'frosted' ? 'frosted' : 'liquid') : (S.style === 'cyber' ? 'cyber' : 'default');
+  var curStyleName = appearanceStyleTitle();
+  var gxLbl = glassTintLabel(S.glassTint);
+  var curLgVar = resolveLgVariantId(S.lgVariant);
+  var curVarLabel = resolveLgVariantLabel(curLgVar);
+  var curVarDesc = resolveLgVariantDesc(curLgVar);
+  var lgVarIcons = {
+    pure: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;flex-shrink:0" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M8.5 9.5a4.5 4.5 0 0 1 4-2"/></svg>',
+    prism: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;flex-shrink:0" aria-hidden="true"><path d="M12 4L3.5 19h17L12 4z"/><path d="M12 4l3.5 15"/></svg>',
+    dew: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;flex-shrink:0" aria-hidden="true"><path d="M12 3.5C8 8.8 5.5 12.2 5.5 15.5a6.5 6.5 0 0 0 13 0c0-3.3-2.5-6.7-6.5-12z"/><path d="M9.2 15.2a3 3 0 0 0 2.6 2.6"/></svg>'
+  };
+  groups.push(['外观', sFold('look', ['purple', 'palette'], '主题与动画', curStyleName + ' · 浅色 / 深色 / 跟随系统 · 120fps 动态引擎',
+    '<div class="note" style="margin-bottom:2px">四大独立视觉架构（点按即时切换，均支持浅色 / 纯正 OLED 暗夜双态）</div>' +
+    '<div class="style-pick style-pick-4">' + [
+      ['liquid', '液态折射', '光学棱镜边缘 · 水滴透镜', 'pv-liquid'],
+      ['frosted', '经典毛玻璃', '均匀柔雾缎面 · 零色散', 'pv-frosted'],
+      ['default', '极简精密', '微米级实心边框 · 零模糊', 'pv-default'],
+      ['cyber', '赛博机甲', '切角装甲遥测 · 等宽数显', 'pv-cyber']
+    ].map(function (t) {
+      return '<button type="button" class="style-card press' + (curStyleKey === t[0] ? ' on' : '') + '" data-style-pick="' + t[0] + '">' +
+        '<span class="pv ' + t[3] + '"><span class="pv-top"><i class="pv-pill"></i><i class="pv-dot"></i></span><span class="pv-body"><i class="pv-bar"></i><i class="pv-sub"></i></span></span>' +
+        '<span class="style-meta"><b>' + t[1] + '</b><small>' + t[2] + '</small></span>' +
+      '</button>';
+    }).join('') + '</div>' +
+    // 液态玻璃质感配方三档微晶按钮组 + 玻璃透光度五档离散胶囊(只在液态玻璃风格下显示, liquid.css .lg-only): 零滑条防展开手势误触
+    '<div class="lg-only">' +
+    '<div class="note" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:2px 0 0"><span>质感配方</span><span class="gx-val" id="lg-variant-v">' + esc(curVarLabel) + '</span></div>' +
+    '<div class="note" id="lg-variant-desc" style="margin:2px 0 8px;font-size:12px">' + esc(curVarDesc) + '</div>' +
+    '<div class="gx-pills gx-pills-3" id="lg-variant" role="radiogroup" aria-label="液态玻璃质感配方">' +
+      [['pure', '纯透无框'], ['prism', '棱镜色散'], ['dew', '凝脂水滴']].map(function (it) {
+        var id = it[0], isOn = curLgVar === id;
+        return '<button type="button" class="gx-btn press' + (isOn ? ' on' : '') + '" data-lg-variant-pick="' + id + '" role="radio" aria-checked="' + (isOn ? 'true' : 'false') + '">' + lgVarIcons[id] + it[1] + '</button>';
+      }).join('') +
+    '</div>' +
+    '<div class="note" style="margin:8px 0 -2px">玻璃透光度微调 · <span id="glass-tint-v">' + gxLbl + '</span>' + (typeof PERF !== 'undefined' && PERF.low ? '（已手动简化特效）' : '') + '</div>' +
+    '<div class="gx-pills-5" id="glass-tint" role="group" aria-label="玻璃浓度">' +
+      [[0, '清透'], [25, '偏清透'], [50, '标准'], [75, '偏着色'], [100, '着色']].map(function (g) {
+        var isOn = gxLbl === g[1];
+        return '<button type="button" class="gx-btn press' + (isOn ? ' on' : '') + '" data-gx-tint="' + g[0] + '" aria-pressed="' + isOn + '">' + g[1] + '</button>';
+      }).join('') +
+    '</div></div>' +
+    '<div class="note" style="margin-bottom:-2px">颜色</div><div class="theme-pick">' + [['auto', '跟随系统', 'linear-gradient(135deg,#F5F5F7 50%,#1c1c1e 50%)'], ['light', '浅色', '#F5F5F7'], ['dark', '深色', '#1c1c1e']].map(function (t) {
+      return '<button class="press' + (S.theme === t[0] ? ' on' : '') + '" data-theme-pick="' + t[0] + '"><span class="sw" style="background:' + t[2] + '"></span>' + t[1] + '</button>'; }).join('') + '</div>' +
+    (typeof wpSettingsHtml === 'function' ? wpSettingsHtml() : '') + '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t">界面动画</div><div class="s">弹簧切页、列表浮现、按压回弹</div></span>' + toggle(S.motion, 'data-set="motion" aria-label="界面动画"') + '</div>' + fxSettingsHtml())]);
+  groups.push(['模拟环境（调试）', simGroupHtml()]);
+  var l = S.live || {};
+  var wLabel = S.whoami && (S.whoami.session_label || S.whoami.label);
+  var HNC_UI_VC = HNC_UI_CODE;
+  var bVer = cleanVer(l.backend_version, HNC_UI_VER);
+  var bVc = cleanVer(l.backend_version_code, HNC_UI_VC);
+  var bChan = /-alpha/i.test(bVer) ? 'ALPHA 内测通道' : /-beta/i.test(bVer) ? 'BETA 公测通道' : /-rc/i.test(bVer) ? 'RC 准正式通道' : 'STABLE 稳定通道';
+  groups.push(['关于', sItem(['blue', 'info'], '版本', 'HNC 后端 · ' + bChan + ' · versionCode ' + esc(bVc), val(esc(bVer))) +
+    sBtn(['blue', 'refresh'], '模块更新', '稳定版 / Dev 开发版', 'module-update', '检查') +
+    sBtn(['green', 'doc'], '更新日志', '查看完整变更记录', 'changelog', '查看') +
+    (KSU || (S.whoami && S.whoami.authenticated === false) ? '' : '<button class="row" data-act="logout">' + gi('red', 'lock') + '<span class="tx"><div class="t">退出登录' + (wLabel ? '（' + esc(wLabel) + '）' : '') + '</div><div class="s">清除这台设备的远程访问凭据</div></span><span class="hint-a danger">退出</span></button>')]);
+  // 按级别分类 + 全部收拢为可折叠卡片(默认仅展开「热点」或全折叠，一屏清爽浏览)
+  S.setLv = S.setLv || LS.get('hnc6.set_lv', 'all');
+  var gMap = {}; groups.forEach(function (g) { gMap[g[0]] = g[1]; });
+  var mmCnt = S.mm && Array.isArray(S.mm.suggestions) ? S.mm.suggestions.length : 0;
+  var scard = function (key, ic, title, sub, badgeHtml, rowsHtml) {
+    // 未读到配置时不把旧值或控件默认值当作当前状态。诊断、撤销授权等独立入口仍可使用。
+    var alerts = key === 'scard-alert';
+    if ((alerts && alertIssue) || (cfgIssue && /^scard-(hs|rem|qos|guard|devm)$/.test(key))) {
+      sub = alerts ? '告警设置未确认' : '配置状态未确认';
+      badgeHtml = '<span class="badge b-warn">待核验</span>';
+      rowsHtml = alerts ? retryAlerts : retryConfig + (key === 'scard-rem' ? tokenRows : key === 'scard-devm' ? mergeSettingsHtml() : '');
+    }
+    var isOpen = !!S.open[key];
+    return '<div class="sgrp scard glass' + (isOpen ? ' open' : '') + '" data-foldkey="' + key + '" data-ic-color="' + ic[0] + '">' +
+      '<button class="sgrp-h scard-h press" data-act="fold" data-key="' + key + '">' +
+      gi(ic[0], ic[1]) +
+      '<span class="tx"><b>' + title + '</b><small' + (key === 'scard-look' ? ' id="appearance-sub"' : '') + '>' + sub + '</small></span>' +
+      (badgeHtml || '') + ico('chev', 'chev') + '</button>' +
+      '<div class="fold"><div><div class="fold-in"><div class="rows scard-rows">' + rowsHtml + '</div></div></div></div></div>';
+  };
+  var basicCards = [
+    scard('scard-hs', ['blue', 'wifi'], '热点与接口设置',
+      '接口 ' + esc(S.hotspot.iface || '待确认') + ' · ' + (hsAuto ? '开机自启已开' : '手动开启') + ' · 定时与接口偏好',
+      '<span class="badge ' + (S.hotspot.active === false ? 'b-gray' : 'b-ok') + '">' + (S.hotspot.active === false ? '未开启' : '运行中') + '</span>',
+      gMap['热点'] || ''),
+    scard('scard-rem', ['indigo', 'globe'], '远程访问与设备授权',
+      (remOn ? esc(rUrl || ':8443 监听中') : '远程管理已关闭') + ' · 配对码 · 访问白名单',
+      '<span class="badge ' + (remOn ? 'b-ok' : 'b-gray') + '">' + (remOn ? '已开启' : '已关闭') + '</span>',
+      gMap['远程访问'] || ''),
+    scard('scard-look', ['purple', 'palette'], '外观、主题与动效',
+      appearanceSubLabel(),
+      '<span class="badge b-acc">' + curStyleName.split(' · ')[0] + '</span>',
+      gMap['外观'] || ''),
+    scard('scard-alert', ['orange', 'bolt'], '告警与配额提醒',
+      '新设备接入提醒 · 月度流量配额 · 异常流量检测',
+      '<span class="badge ' + (ac.enabled !== false ? 'b-ok' : 'b-gray') + '">' + (ac.enabled !== false ? '已开启' : '已关闭') + '</span>',
+      gMap['告警'] || '')
+  ];
+  var v6LgHits = num(window.V6 && V6.lg && V6.lg.total_hits);
+  var v6TempS = tempSt.hasTemp ? tempSt.shortText : '正常';
+  var advCards = [
+    scard('scard-v6', ['blue', 'vector'], '智能护航与本机守护',
+      '游戏通话优先 · 本机管控 · 温控保护（' + esc(v6TempS) + '）· 隐私安检（' + v6LgHits + ' 条）',
+      (function(){ var _rv = cleanVer(l.backend_version, HNC_UI_VER); var _short = _rv.replace(/^(v\d+\.\d+)\.\d+-(alpha|beta|rc)\.?(\d+).*$/i, function(_, m, c, n){ return m + ' ' + (c.toLowerCase() === 'rc' ? 'RC' + n : c.charAt(0).toUpperCase() + n); }); return '<span class="badge b-acc" title="' + esc(_rv) + '">' + esc(_short) + '</span>'; })(),
+      typeof v6SettingsBodyHtml === 'function' ? v6SettingsBodyHtml() : ''),
+    scard('scard-dpi', ['purple', 'search'], '应用识别与 DNS 策略',
+      (cfgIssue ? 'QUIC 状态待核验 · ' : c.quic_block === true ? 'QUIC 回落已开 · ' : '') + '加密 DNS（' + (ENC_T[(S.encdns && S.encdns.policy) || 'off'] || '关闭') + '）· ' + (S.fgcmp && S.fgcmp.engine === 'classic' ? '前台灵敏实时' : '前台智能防抖') + ' · 应用识别学习',
+      '<span class="badge b-pur">智能识别</span>',
+      gMap['应用识别'] || ''),
+    scard('scard-qos', ['cyan', 'layers'], '5G 自适应整形与全局队列',
+      ((c.autorate && c.autorate.enabled) ? (gsOn ? '自适应与静态上限均已配置' : '已配置自适应控制') : gsOn ? '静态下行目标 ' + (rateToMbps(c.global_shaper_down) || '∞') + ' Mbps' : '未启用全局限速') + ' · 默认队列 AQM（' + sqmLabel() + '）',
+      '<span class="badge ' + ((gsOn || (c.autorate && c.autorate.enabled)) ? 'b-acc' : 'b-gray') + '">' + ((c.autorate && c.autorate.enabled) ? '5G 自适应' : gsOn ? '静态整形' : '按设备') + '</span>',
+      gMap['全局带宽整形'] || ''),
+    scard('scard-guard', ['orange', 'rocket'], '硬件加速兜底',
+      esc(ogS),
+      '<span class="badge ' + (guardView.warning ? 'b-warn' : gm === 'off' || S.hotspot.active === false ? 'b-gray' : 'b-acc') + '">' + ({ auto: '自动模式', on: '始终模式', off: '配置为关闭' }[gm] || '模式未确认') + '</span>',
+      gMap['硬件加速兜底'] || ''),
+    scard('scard-devm', ['green', 'merge'], '随机 MAC 继承、隔离与合并',
+      '随机 MAC 策略 · 客户端隔离 · VPN 排除（' + fx.length + ' 个）',
+      mmCnt ? '<span class="badge b-warn">' + mmCnt + ' 条建议</span>' : '<span class="badge b-gray">正常</span>',
+      (gMap['设备'] || '') + (gMap['飞轮排除名单'] || ''))
+  ];
+  var dpvNorm = typeof dpvNormalize === 'function' ? dpvNormalize(DPV_STATE.lastData, DPV_STATE.leakEnabled) : null;
+  var dpvStatus = dpvSummaryState(dpvNorm);
+  var dpvHasErr = dpvStatus.cls === 'b-warn';
+  if (dpvHasErr && S.open['scard-dpv'] === undefined) S.open['scard-dpv'] = true;
+  var dpvSubTxt = dpvStatus.sub;
+  var dpvBadgeHtml = '<span class="badge ' + dpvStatus.cls + '" id="dpv-scard-badge">' + esc(dpvStatus.text) + '</span>';
+  var diagCards = [
+    (function () {
+      var qh = S.quickHealth && !S.quickHealth._err ? S.quickHealth : null;
+      var qhSt = qh && typeof qhNormStatus === 'function' ? qhNormStatus(qh.overall || qh.status || qh.overall_status || qh.level) : '';
+      var qhSub = qh && (qh.headline || qh.one_liner || qh.summary_text) ? String(qh.headline || qh.one_liner || qh.summary_text) : '热点转发 · 后台负载 · 限速防绕过 · 内存空间';
+      if (qh && qhSt === 'ok' && qhPickCards(qh).some(qhAppPending)) { qhSt = 'warn'; qhSub = '应用限速待同步，请稍后复测'; }
+      var qhBdg = qhSt === 'fail' ? '<span class="badge b-red">需修复</span>' : qhSt === 'warn' ? '<span class="badge b-warn">可优化</span>' : qh ? '<span class="badge b-ok">健康</span>' : '<span class="badge b-ok">秒检</span>';
+      return '<div class="sgrp scard glass" data-ic-color="green"><button type="button" class="sgrp-h scard-h press" data-act="quick-health">' +
+        gi('green', 'shield') + '<span class="tx"><b>一句话省电与健康体检</b><small>' + esc(qhSub) + '</small></span>' +
+        qhBdg + ico('right', 'chev') + '</button></div>';
+    })(),
+    scard('scard-dpv', [dpvHasErr ? 'orange' : 'green', 'shield'], '限速队列核验',
+      esc(dpvSubTxt),
+      dpvBadgeHtml,
+      dpvRenderSettingsSlotHtml()),
+    scard('scard-diag', [scW === 'fail' ? 'red' : scW === 'warn' ? 'orange' : 'green', 'check'], '自检报告与运行日志',
+      (scR ? '自检 ' + scSumTxt(scR.summary) : '一键兼容性自检') + ' · 14 类系统与守护日志',
+      scR ? '<span class="badge ' + (scW === 'fail' ? 'b-red' : scW === 'warn' ? 'b-warn' : 'b-ok') + '">' + esc(scSumTxt(scR.summary)) + '</span>' : '<span class="badge b-gray">可自检</span>',
+      gMap['诊断'] || ''),
+    scard('scard-stat', ['blue', 'heart'], '运行状态与统计健康',
+      esc(flowSt.text) + (tempSt.hasTemp ? ' · ' + esc(tempSt.label) : '') + ' · tc ' + num(rs.tc_rules) + ' / ipt ' + num(rs.ipt_rules),
+      '<span class="badge ' + (rs.hotspotd === 'up' ? 'b-ok' : (S.hotspot.active === false && S.runStatus && num(rs.watchdog) > 0 ? 'b-ok' : 'b-gray')) + '">' + (rs.hotspotd === 'up' ? '运行正常' : (S.hotspot.active === false ? '待机省电' : '状态')) + '</span>',
+      (gMap['运行状态'] || '') + (gMap['运行健康'] || '')),
+    scard('scard-maint', ['orange', 'tool'], '维护、配置保险箱与功耗',
+      '配置保险箱（快照导出/恢复）· 刷新模式（' + ({ realtime: '实时', balanced: '均衡', powersave: '省电' }[S.refreshMode]) + '）· 诊断导出',
+      '<span class="badge b-acc">' + ({ realtime: '实时', balanced: '均衡', powersave: '省电' }[S.refreshMode]) + '</span>',
+      (gMap['刷新与功耗'] || '') + (gMap['维护'] || '')),
+    scard('scard-about', ['gray', 'info'], '模拟环境与关于本模块',
+      '调试模拟设备 · 后端版本 ' + esc(bVer) + ' · 模块更新与日志',
+      '<span class="badge b-gray">' + esc(bVer) + '</span>',
+      (gMap['模拟环境（调试）'] || '') + (gMap['关于'] || ''))
+  ];
+  var cols = function (list) { if (!wide()) return '<div class="scard-stack">' + list.join('') + '</div>'; var hf = Math.ceil(list.length / 2); return '<div class="cols"><div>' + list.slice(0, hf).join('') + '</div><div>' + list.slice(hf).join('') + '</div></div>'; };
+  var lvSec = function (id, title, sub, cards) {
+    var hide = S.setLv !== 'all' && S.setLv !== id ? ' hidden' : '';
+    return '<div class="set-lv-sec" data-lv-sec="' + id + '"' + hide + '>' +
+      '<div class="sec set-lv-hd"><span>' + title + ' <small>' + sub + '</small></span><span class="r">' + cards.length + ' 项</span></div>' +
+      cols(cards) + '</div>';
+  };
+  var anyOpen = ['scard-hs','scard-rem','scard-look','scard-alert','scard-v6','scard-dpi','scard-qos','scard-guard','scard-devm','scard-dpv','scard-diag','scard-stat','scard-maint','scard-about'].some(function (k) { return S.open[k]; });
+  var h = '<div class="wrap">' +
+    '<div class="set-top-bar">' + seg('set-lv', [['all', '全部 (' + (basicCards.length + advCards.length + diagCards.length) + ')'], ['basic', '常用 (' + basicCards.length + ')'], ['adv', '进阶 (' + advCards.length + ')'], ['diag', '诊断 (' + diagCards.length + ')']], S.setLv) +
+    '<div class="set-top-meta"><span class="note">按级别分类折叠 · 点卡片展开对应设置</span><button class="linkish" data-act="set-fold-toggle">' + (anyOpen ? '全部收起' : '展开常用') + '</button></div></div>' +
+    lvSec('basic', '一、基础常用', '热点 · 远程 · 外观 · 告警', basicCards) +
+    lvSec('adv', '二、进阶与识别', '智能识别 · 带宽队列 · 加速兜底 · 设备合并', advCards) +
+    lvSec('diag', '三、诊断与系统', '自检日志 · 运行健康 · 维护备份 · 模拟与关于', diagCards) +
+    '<div class="foot hnc-build-wm" id="hnc-build-wm">' + (/-alpha/i.test(bVer) ? '<span class="wm-chan">[ALPHA]</span>' : /-beta/i.test(bVer) ? '<span class="wm-chan">[BETA]</span>' : /-rc/i.test(bVer) ? '<span class="wm-chan">[RC]</span>' : '') + '<span>HNC · ' + esc(bVer) + ' · VC ' + esc(bVc) + (bVer !== HNC_UI_VER ? ' · 页面 ' + esc(HNC_UI_VER) : '') + '</span></div></div>';
+  var p = $('#p-settings');
+  if (!anim1 && p.firstElementChild) morph(p, h); else p.innerHTML = h;
+  placeSegs(p);
+  if (S.open.logs) loadLog();
+  if (S.open.tokens) loadTokens();
+  if (S.open.dnst) { if (S.dns) paintDNS(); else loadDNS(); }
+  if (S.open.fpl) { if (S.fpl) paintFP(); else loadFP(); }
+  if (S.open.deval) { if (S.eval) paintEval(); else loadEval(); }
+  if (S.open.fgeng) { if (S.fgcmp) paintFgEngine(); else loadFgEngine(); }
+  if (S.open.rpack) { if (S.rpack) paintRulepack(); else loadRulepack(); }
+}
+
+/* ═════ 自检报告(GET /api/selfcheck · action selfcheck_run / selfcheck_export) ═════ */
+var SC_ST = { ok: [uiSvg('check'), '正常'], warn: [uiSvg('warn'), '警告'], fail: [uiSvg('cross'), '失败'], info: [uiSvg('info'), '信息'] };
+var SC_RANK = { fail: 3, warn: 2, ok: 1, info: 0 };
+var SC_IC = { system: 'cpu', shaping: 'gauge', firewall: 'shield', offload: 'rocket', network: 'wifi', ipv6: 'layers', time: 'refresh', process: 'heart', ident: 'search' };
+var SC = { running: false, t0: 0, timer: 0, waitT: 0, seenAt: 0, redact: LS.get('hnc6.sc-redact', '1') !== '0' };
+function loadSelfcheck() {
+  return api.getSafe('/api/selfcheck', null, null).then(function (r) {
+    if (r && typeof r === 'object') { S.sc = r; if (r.running && !SC.running) scWaitIdle(); }
+    return r;
+  });
+}
+function scRep() { return S.sc && S.sc.available && Array.isArray(S.sc.sections) ? S.sc : null; }
+function scSec(id) { var r = scRep(); if (!r) return null; for (var i = 0; i < r.sections.length; i++) if (r.sections[i].id === id) return r.sections[i]; return null; }
+function scFind(sec, id) { var s = scSec(sec); if (!s) return null; var it = s.items || []; for (var i = 0; i < it.length; i++) if (it[i].id === id) return it[i]; return null; }
+function scStat(st) { return SC_ST[st] ? st : 'info'; }
+function scWorst(items) { var w = 'info'; (items || []).forEach(function (x) { var s = scStat(x.status); if (SC_RANK[s] > SC_RANK[w]) w = s; }); return w; }
+function scCount(items) { var c = { ok: 0, warn: 0, fail: 0, info: 0 }; (items || []).forEach(function (x) { c[scStat(x.status)]++; }); return c; }
+function scSumTxt(s) { s = s || {}; return '正常 ' + num(s.ok) + ' · 警告 ' + num(s.warn) + ' · 失败 ' + num(s.fail); }
+function scAgo(ts) { return Date.now() / 1000 - num(ts) < 10 ? '刚刚' : ago(ts); }
+function scDur(ms) { ms = num(ms); return ms >= 1000 ? (ms / 1000).toFixed(1) + ' 秒' : Math.round(ms) + ' 毫秒'; }
+function scItemHtml(it) {
+  var st = scStat(it.status);
+  return '<div class="sc-it ' + st + '" data-scid="' + esc(it.id || '') + '"><span class="sc-i" aria-label="' + SC_ST[st][1] + '">' + SC_ST[st][0] + '</span><div style="min-width:0">' +
+    '<div class="sc-l"><span class="t">' + esc(it.label || it.id || '') + '</span><span class="v">' + esc(it.value == null || it.value === '' ? '—' : it.value) + '</span></div>' +
+    (it.detail ? '<div class="s">' + esc(it.detail) + '</div>' : '') + (it.fix ? '<div class="sc-fix"><b>建议</b>' + esc(it.fix) + '</div>' : '') + '</div></div>';
+}
+function scBody() {
+  var r = scRep(), h = '', el = SC.running ? Math.floor((Date.now() - SC.t0) / 1000) : 0;
+  h += SC.running ? '<button class="btn pri wide" data-act="sc-run" disabled><span class="spin"></span>正在自检… <span id="sc-el">' + el + '</span> 秒</button><div class="pbar" style="margin-top:8px"><i id="sc-pb" style="width:' + Math.min(95, el / 18 * 100).toFixed(0) + '%;animation:none;transition:width .5s linear"></i></div><div class="note" style="text-align:center;margin-top:6px">大约需要 20 秒，期间可以关掉这个窗口</div>'
+    : '<button class="btn pri wide press" data-act="sc-run">' + ico('check') + (r ? '重新自检' : '一键自检') + '</button>';
+  var extraTools = '<div class="btns" style="margin-top:6px"><button class="btn sec press" data-act="compat-report" style="flex:1">' + ico('down') + '导出兼容性报告(脱敏)</button></div>' +
+    '<div class="btns" style="margin-top:6px"><button class="btn sec press" data-act="rec-start" style="flex:2.2">' + ico('flask') + '录制握手流量 10 分钟</button><button class="btn sec press" data-act="rec-stop" style="flex:1">停止</button></div>' +
+    '<div id="rec-hint" style="margin-top:4px;font-size:12px;opacity:.7">录制内容包含连接设备访问的域名,只存本机、请勿随意分享。录完自动出现在「导出」列表。</div>';
+  if (!r) {
+    return h + '<div class="note" style="text-align:center;margin:14px 0 10px">' + (SC.running ? '' : '还没有自检记录。自检会检查机型与系统、限速能力、防火墙、硬件加速、热点、IPv6、时间、进程和识别引擎，只读不改任何设置。') + '</div>' + extraTools;
+  }
+  var s = r.summary || {}, scVer = cleanVer(r.version, '');
+  h += '<div class="sc-meta">' + esc(scAgo(r.generated_at)) + '生成 · 耗时 ' + scDur(r.duration_ms) + (scVer ? ' · ' + esc(scVer) : '') + (r.redacted ? ' · 已打码' : '') + '</div>';
+  h += '<div class="sc-chips">' + ['ok', 'warn', 'fail', 'info'].map(function (k) { return '<div class="sc-chip ' + k + (num(s[k]) ? ' has' : '') + '"><b class="num">' + SC_ST[k][0] + ' ' + num(s[k]) + '</b><span>' + SC_ST[k][1] + '</span></div>'; }).join('') + '</div>';
+  h += dpvRenderSelfCheckSummaryHtml();
+  if (SC.seenAt !== r.generated_at) {   // 新报告: 含警告 / 失败的分组自动展开, 其余收起
+    SC.seenAt = r.generated_at;
+    r.sections.forEach(function (sec) { var w = scWorst(sec.items); S.open['sc-' + sec.id] = w === 'warn' || w === 'fail'; });
+  }
+  h += '<div class="rows sc-secs">' + r.sections.map(function (sec) {
+    var items = sec.items || [], w = scWorst(items), c = scCount(items);
+    var sub = [c.fail ? c.fail + ' 失败' : '', c.warn ? c.warn + ' 警告' : '', c.ok ? c.ok + ' 正常' : '', c.info ? c.info + ' 信息' : ''].filter(Boolean).join(' · ') + (sec.elapsed_ms != null ? ' · 用时 ' + scDur(sec.elapsed_ms) : '');
+    var badge = w === 'fail' ? '<span class="badge b-red">' + c.fail + ' 项失败</span>' : w === 'warn' ? '<span class="badge b-warn">' + c.warn + ' 项警告</span>' : '<span class="badge b-ok">正常</span>';
+    return sFold('sc-' + sec.id, [w === 'fail' ? 'red' : w === 'warn' ? 'orange' : w === 'ok' ? 'green' : 'gray', SC_IC[sec.id] || 'flask'], esc(sec.title || sec.id), sub,
+      '<div class="sc-items">' + (items.length ? items.map(scItemHtml).join('') : '<div class="note">（无检查项）</div>') + '</div>', badge);
+  }).join('') + '</div>';
+  h += '<div class="sc-exp"><span class="tx" style="flex:1;min-width:0"><div class="t" style="font-size:14px;font-weight:600">打码 MAC / IP</div><div class="note">导出给别人看时建议打开</div></span>' + toggle(SC.redact, 'id="sc-redact" data-local="sc-redact" aria-label="打码 MAC/IP"') + '</div>';
+  h += '<div class="btns" style="margin-top:10px"><button class="btn sec press" data-close style="flex:1">关闭</button><button class="btn pri press" data-act="sc-export" style="flex:1.4">' + ico('down') + '导出报告</button></div>';
+  h += extraTools;
+  return h;
+}
+function paintSc() {
+  var b = $('#sc-body'); if (!b || $('#sheet').dataset.kind !== 'selfcheck') return;
+  b.innerHTML = scBody(); placeSegs(b);
+}
+function scSheet() {
+  sheet('<h3>自检报告</h3><div class="sub">检查这台手机能不能完整支持 HNC 的各项功能</div><div id="sc-body">' + scBody() + '</div>', { tall: true, kind: 'selfcheck', onClose: function () { stopRecPolling(); if (S.page === 'settings') renderSettings(false); } });
+  if (!SC.running) loadSelfcheck().then(paintSc);
+}
+function scTick() {
+  clearInterval(SC.timer);
+  SC.timer = setInterval(function () {
+    if (!SC.running) { clearInterval(SC.timer); return; }
+    if (!backgroundReadsAllowed()) return;
+    var s = (Date.now() - SC.t0) / 1000, e = $('#sc-el'), p = $('#sc-pb');
+    if (e) e.textContent = Math.floor(s); if (p) p.style.width = Math.min(95, s / 18 * 100).toFixed(0) + '%';
+  }, 500);
+}
+function scDone() { SC.running = false; clearInterval(SC.timer); paintSc(); if (S.page === 'settings' && $('#sheet').dataset.kind !== 'selfcheck') renderSettings(false); }
+function scBusy(e) { return !!e && (e.body ? e.body.error === 'busy' : /\bbusy\b/.test(String(e.message || ''))); }
+/* 别处(另一个窗口 / 导出时顺带)正在跑: 每 2 秒看一次, 跑完就刷新 */
+function scWaitIdle() {
+  if (SC.running) return;
+  SC.running = true; SC.t0 = Date.now(); paintSc(); scTick();
+  var pending = false; clearInterval(SC.waitT);
+  var timer = SC.waitT = setInterval(function () {
+    if (!backgroundReadsAllowed() || Date.now() - SC.t0 >= 50000) {
+      clearInterval(timer); SC.waitT = 0; scDone(); return;
+    }
+    if (pending) return;
+    pending = true;
+    api.getSafe('/api/selfcheck', null, null).then(function (r) {
+      if (SC.waitT !== timer) return;
+      pending = false;
+      if (r && !r.running) { clearInterval(timer); SC.waitT = 0; S.sc = r; scDone(); }
+    });
+  }, 2000);
+}
+function scRun() {
+  if (SC.running) return;
+  SC.running = true; SC.t0 = Date.now(); paintSc(); scTick();
+  api.action('selfcheck_run', {}, { timeout: 45000, maxTime: 43 }).then(function (r) {
+    var rep = detailJSON(r);
+    if (rep && Array.isArray(rep.sections)) { rep.available = true; rep.running = false; S.sc = rep; }
+    var s = (rep && rep.summary) || {};
+    toast('自检完成 · ' + scSumTxt(s), num(s.fail) ? 'err' : num(s.warn) ? 'warn' : 'ok');
+    scDone();
+  }).catch(function (e) {
+    SC.running = false; clearInterval(SC.timer);
+    if (scBusy(e)) { toast('自检正在进行，请稍候', 'warn'); scWaitIdle(); return; }
+    toast('自检失败：' + errText(e), 'err'); paintSc();
+  });
+}
+function scExport(btn) {
+  var tg = $('#sc-redact'); if (tg) SC.redact = tg.getAttribute('aria-checked') === 'true';
+  LS.set('hnc6.sc-redact', SC.redact ? '1' : '0');
+  btn.disabled = true; toast('正在生成报告…');
+  api.action('selfcheck_export', { redact: SC.redact ? '1' : '0' }, { timeout: 45000, maxTime: 43 }).then(function (r) {
+    var d = detailJSON(r), name = String(d.name || ''), jn = String(d.json_name || ''), okN = /^[A-Za-z0-9._-]+$/;
+    var tag = d.redacted ? '（已打码）' : '（未打码）';
+    if (!okN.test(name)) { toast('报告已生成' + tag); return; }
+    if (KSU) {
+      var files = [name].concat(okN.test(jn) ? [jn] : []);
+      return shell('mkdir -p /sdcard/Download && cp ' + files.map(function (f) { return sq(HNC_DIR + '/exports/' + f); }).join(' ') + ' /sdcard/Download/ && echo ok').then(function () { toast('报告已存到 /sdcard/Download/' + name + tag); });
+    }
+    downloadExport(name, '/api/exports/' + encodeURIComponent(name)); toast('报告已生成 · ' + name + tag);
+  }).catch(function (e) { toast(scBusy(e) ? '自检正在进行，请稍候再导出' : errText(e), scBusy(e) ? 'warn' : 'err'); }).then(function () { btn.disabled = false; });
+}
+/* 设置页「运行状态」里的两行: 取自最近一次自检(没有单独的状态接口) */
+function scStatusRows() {
+  var r = scRep(), when = r ? '来自 ' + scAgo(r.generated_at) + '的自检' : '运行一次自检后显示';
+  var cov = scFind('ipv6', 'v6_uncovered'), nb = scFind('ipv6', 'v6_neigh'), v6v = '—', v6c = '';
+  if (cov) { var cs = scStat(cov.status); v6v = cs === 'ok' ? '全部覆盖' : cs === 'warn' ? cov.value + ' 个未覆盖' : String(cov.value || '').split(/[(（]/)[0]; v6c = cs === 'ok' ? 'ok' : cs === 'warn' || cs === 'fail' ? 'warn' : ''; }
+  else if (nb) v6v = String(nb.value || '').split(/[,，]/)[0];
+  var tsec = scSec('time'), tv = '—', tc = '';
+  if (tsec) {
+    var ck = scFind('time', 'clock'), at = scFind('time', 'auto_time'), tw = scWorst(tsec.items);
+    tv = ck && ck.status === 'fail' ? '系统时间错误' : at && at.status === 'warn' ? '自动时间已关' : tw === 'warn' ? '有警告' : '正常';
+    tc = tw === 'fail' ? 'bad' : tw === 'warn' ? 'warn' : 'ok';
+  }
+  return sItem(['cyan', 'layers'], 'IPv6 新地址跟踪', '设备换了新的 IPv6 临时地址后是否及时纳入限速 · ' + (nb && cov ? esc(nb.value) + ' · ' : '') + when, val(esc(v6v), v6c)) +
+    sItem(['gray', 'refresh'], '系统时间', '按天统计、配额、定时规则都依赖系统时间 · ' + when, val(tv, tc));
+}
+// 手动检查与管理器订阅分开。浏览器仅保存本地偏好，不通过 HTTP 修改模块。
+// 订阅写入由管理器独立执行，关闭弹层不能取消。重开后先等这次写入结束，再读实际订阅。
+var managerChannelWrite = null;
+function showModuleUpdate() {
+  var key = 'hnc6.updateChannel', chosen = LS.get(key, '') === 'dev' ? 'dev' : 'stable';
+  var subscribed = '', generation = 0, closed = false, touched = false, reload = false;
+  sheet('<h3>模块更新</h3><div class="sub">当前版本 ' + esc(cleanVer(S.live && S.live.backend_version, HNC_UI_VER)) + ' · 仅在点击检查时访问 GitHub</div>' +
+    '<div class="btns" role="group" aria-label="检查通道"><button class="btn press" id="upd-stable">稳定版</button><button class="btn press" id="upd-dev">Dev 开发版</button></div>' +
+    '<p class="note" id="upd-desc"></p><div class="note" role="status" id="upd-result"></div>' +
+    '<div class="btns"><button class="btn sec press" data-close>关闭</button><button class="btn pri press" id="upd-check">检查更新</button></div>' +
+    '<div class="note" id="upd-manager"></div><button hidden class="btn sec wide press" id="upd-apply"></button>',
+    { onClose: function () { closed = true; } });
+  var check = $('#upd-check'), result = $('#upd-result'), info = $('#upd-manager'), save = $('#upd-apply');
+  function display() {
+    var dev = chosen === 'dev';
+    ['stable','dev'].forEach(function (c) {
+      var b = $('#upd-' + c);
+      b.className = 'btn press ' + (c === chosen ? 'pri' : 'sec');
+      b.setAttribute('aria-pressed', String(c === chosen));
+      b.onclick = function () {
+        chosen = c; touched = true; generation++;
+        LS.set(key, c); result.textContent = ''; check.disabled = false; display();
+      };
+    });
+    $('#upd-desc').textContent = dev ? '包含 Alpha、Beta 和 RC，可能不稳定。没有更新的预发布版时提供稳定版。' : '只检查正式发布的版本，适合日常使用。';
+    if (subscribed) info.textContent = '管理器订阅 · ' + (subscribed === 'dev' ? 'Dev 开发版' : '稳定版');
+    save.hidden = !reload && (!subscribed || subscribed === chosen);
+    if (reload) { save.textContent = '重新读取管理器订阅'; return; }
+    save.textContent = dev ? '将管理器订阅切到 Dev' : '将管理器订阅切回稳定版';
+  }
+  function manager(action) {
+    return execRaw('sh ' + sq(MOD_DIR + '/bin/hnc_update_channel.sh') + ' ' + action, 5000).then(function (r) {
+      var m = JSON.parse(r.out);
+      if (m.available === false) {
+        subscribed = '';
+        if (!closed) { info.textContent = m.error || '此安装包仅支持手动检查'; display(); }
+        else if (action !== 'status') toast(m.error || '管理器订阅不可用', 'warn');
+        return;
+      }
+      if (r.code || m.ok !== true || m.available !== true || (m.channel !== 'dev' && m.channel !== 'stable') || (action !== 'status' && action !== m.channel)) throw Error();
+      subscribed = m.channel;
+      if (!touched && !LS.get(key, '')) chosen = subscribed;
+      if (!closed) display();
+      if (action !== 'status') toast('订阅已更新，请刷新模块管理器');
+    }).catch(function () {
+      if (!closed) {
+        subscribed = ''; reload = true;
+        info.textContent = '管理器订阅未确认，请重新读取。';
+        display();
+      } else if (action !== 'status') toast('未能确认管理器订阅', 'warn');
+    });
+  }
+  save.onclick = function () {
+    if (closed || save.disabled || managerChannelWrite) return;
+    if (reload) {
+      reload = false; save.disabled = true;
+      manager('status').then(function () { save.disabled = false; });
+      return;
+    }
+    if (!subscribed || chosen === subscribed) return;
+    save.disabled = true; subscribed = '';
+    info.textContent = '正在更新管理器订阅…';
+    managerChannelWrite = manager(chosen).then(function () {
+      managerChannelWrite = null; save.disabled = false;
+    });
+  };
+  check.onclick = function () {
+    var id = ++generation;
+    touched = true; check.disabled = true;
+    result.textContent = '正在检查…';
+    api.get('/api/module_update', {channel: chosen}, {timeout: 12000, maxTime: 10}).then(function (r) {
+      if (closed || id !== generation) return;
+      if (r.channel !== chosen || !r.version || !r.version_code) throw Error('更新信息不完整');
+      var delta = r.version_code - r.current_code;
+      var msg = !r.current_code ? '通道版本' : delta > 0 ? '发现新版本' : delta < 0 ? '当前版本较新，通道版本' : '已是最新版本';
+      result.textContent = msg + ' ' + r.version + (r.preview ? '（预发布）' : '（正式版）');
+      var link = r.download_url || r.release_url;
+      if (!link || !/^https:\/\/github\.com\/lcx08091-source\/hnc-v6\/releases\//.test(link) || delta < 0) return;
+      var copy = document.createElement('button');
+      copy.className = 'btn sec wide press'; copy.textContent = r.download_url ? '复制适配本机的安装包链接' : '复制 GitHub 发布页链接';
+      copy.onclick = function () { copyText(link).then(function (ok) { toast(ok ? '已复制' : '复制失败'); }); };
+      result.appendChild(copy);
+    }).catch(function (e) { if (!closed && id === generation) result.textContent = errText(e); })
+      .then(function () { if (id === generation) check.disabled = false; });
+  };
+  display();
+  if (!localControlAvailable()) info.textContent = '此处只保存本面板的检查偏好，管理器订阅保持不变。';
+  else if (managerChannelWrite) {
+    info.textContent = '正在更新管理器订阅…';
+    managerChannelWrite.then(function () { if (!closed) manager('status'); });
+  } else manager('status');
+}
+
+var clCache = null;
+function loadRemoteChangelog() {
+  if (clCache) return Promise.resolve(clCache);
+  if (window.__HNC_REMOTE_CHANGELOG) return Promise.resolve(window.__HNC_REMOTE_CHANGELOG);
+  if (window.__HNC_MOCK_CHANGELOG) return Promise.resolve(window.__HNC_MOCK_CHANGELOG);
+  return new Promise(function (resolve) {
+    var m = window.__HNC_MOCK_META || {};
+    var fbVer = cleanVer(m.version, '') || cleanVer(S.live && S.live.backend_version, '') || HNC_UI_VER;
+    var fallback = '<p class="note">HNC ' + esc(fbVer) + ' · 当前无法载入更新日志，请查看 GitHub 发布页。</p>';
+    if (location.protocol === 'file:' || window.__HNC_MOCK_META) { resolve(fallback); return; }
+    try {
+      var xhr = new XMLHttpRequest();
+      xhr.open('GET', 'changelog.html', true);
+      xhr.timeout = 4000;
+      xhr.onload = function () { resolve(xhr.status >= 200 && xhr.status < 300 && xhr.responseText ? xhr.responseText : fallback); };
+      xhr.onerror = xhr.ontimeout = function () { resolve(fallback); };
+      xhr.send();
+    } catch (_) { resolve(fallback); }
+  });
+}
+function showChangelog() {
+  sheet('<h3>更新日志</h3><div class="cl-body" id="cl-body"><div class="note" style="text-align:center">正在按需加载更新日志…</div></div><button class="btn sec wide press" data-close style="margin-top:12px">关闭</button>', { tall: true });
+  loadRemoteChangelog().then(function (txt) {
+    clCache = txt;
+    var doc = new DOMParser().parseFromString(txt, 'text/html');
+    $$('script,iframe,object,embed,form,link,meta,style', doc).forEach(function (n) { n.remove(); });
+    $$('*', doc.body).forEach(function (n) {
+      Array.prototype.slice.call(n.attributes).forEach(function (a) {
+        var an = a.name.toLowerCase();
+        if (/^on/.test(an)) { n.removeAttribute(a.name); return; }
+        if (an === 'href' || an === 'xlink:href' || an === 'src' || an === 'action' || an === 'formaction') {
+          var av = String(a.value || '').replace(/[\u0000-\u0020]+/g, '');
+          if (/^(javascript|vbscript|data):/i.test(av)) n.removeAttribute(a.name);
+        }
+      });
+    });
+    var b = $('#cl-body'); if (b) b.innerHTML = doc.body.innerHTML;
+  }).catch(function (e) { var b = $('#cl-body'); if (b) b.innerHTML = '<div class="note err">读取 changelog.html 失败：' + esc(errText(e)) + '</div>'; });
+}
+
+
+/* v5.29 T5: 兼容性报告(白名单收集, 不含 MAC/IP/SSID/设备名等) */
+function compatExport(btn) {
+  btn.disabled = true; toast('正在生成兼容性报告…');
+  api.action('compat_report', {}, { timeout: 45000, maxTime: 43 }).then(function (r) {
+    var d = detailJSON(r), name = String(d && d.name || '');
+    if (!/^[A-Za-z0-9._-]+$/.test(name)) { toast('报告已生成'); return; }
+    if (KSU) {
+      return shell('mkdir -p /sdcard/Download && cp ' + sq(HNC_DIR + '/exports/' + name) + ' /sdcard/Download/ && echo ok')
+        .then(function () { toast('报告已存到 /sdcard/Download/' + name); });
+    }
+    downloadExport(name, '/api/exports/' + encodeURIComponent(name));
+    toast('报告已生成 · ' + name);
+  }).catch(function (e) { toast(errText(e), 'err'); })
+  .then(function () { btn.disabled = false; });
+}
+
+/* v5.29 T4: 流量录制(DPI 回归): capture_record / capture_record_stop + 状态轮询 */
+// dpid 空闲时 10 秒才看一次请求文件: 点了开始后的 25 秒内「还没在录」算
+// 正在启动, 继续轮询(rc1 点完立刻查一次, 查到没在录就停轮询并显示「未在录制」)
+var REC = { timer: 0, pendingUntil: 0, busy: false };
+// 仅在自检弹层可见时刷新录制状态。退到后台只停前端轮询，不影响手机上的录制任务。
+function stopRecPolling() {
+  clearInterval(REC.timer); REC.timer = 0;
+  document.removeEventListener('visibilitychange', syncRecPolling);
+}
+function syncRecPolling() {
+  clearInterval(REC.timer); REC.timer = 0;
+  if (document.hidden) return;
+  if (!document.getElementById('rec-hint')) { stopRecPolling(); return; }
+  REC.timer = setInterval(recPoll, 5000);
+  recPoll();
+}
+function recStart(btn) {
+  api.action('capture_record', { minutes: '10' }, { timeout: 12000 }).then(function () {
+    toast('已请求录制(最长 10 分钟)'); REC.pendingUntil = Date.now() + 25000;
+    document.addEventListener('visibilitychange', syncRecPolling);
+    syncRecPolling();
+  }).catch(function (e) { toast(errText(e), 'err'); });
+}
+function recPoll() {
+  if (document.hidden || REC.busy) return;
+  if (!document.getElementById('rec-hint') || (typeof hncControlBlocked === 'function' && hncControlBlocked())) {
+    stopRecPolling(); return;
+  }
+  REC.busy = true;
+  api.getSafe('/api/health', null, {}).then(function (h) {
+    REC.busy = false;
+    var r = h && h.capture_rec;
+    var hint = document.getElementById('rec-hint');
+    if (!r || !r.recording) {
+      if (Date.now() < REC.pendingUntil) { if (hint) hint.textContent = '等待抓包进程开始录制…'; return; }
+      stopRecPolling();
+      if (hint) hint.textContent = '未在录制。录制内容包含连接设备访问的域名,只存本机、请勿随意分享。';
+      return;
+    }
+    REC.pendingUntil = 0;
+    var left = Math.max(0, Math.round((r.minutes * 60 - (Date.now() / 1000 - (r.started_at || 0))) / 60));
+    var mb = (r.bytes || 0) / 1048576;
+    if (hint) hint.textContent = '录制中 · 剩余约 ' + left + ' 分钟 · 已 ' + mb.toFixed(1) + ' MB(上限 20 MB)';
+    if (S.page !== 'settings') stopRecPolling();
+  });
+}
+function recStop() {
+  REC.pendingUntil = 0;
+  api.action('capture_record_stop', {}, { timeout: 12000 }).then(function () { toast('停止中,文件稍后出现在「导出」列表'); recPoll(); })
+    .catch(function (e) { toast(errText(e), 'err'); });
+}
+
+/* ═════════════════════ 限速队列核验面板 & 后台服务卡死自检（协程泄漏扫描） ═════════════════════
+ * 100% 双向兼容专线 3 dataplane_verify.go JSON 契约与动作返回格式 (actionResp.Detail JSON 字符串)
+ * 全量 24×24 viewBox · stroke-width="1.85" 双层光学纯矢量 SVG · 零位图 · 零坏词安全兜底
+ */
+var DPV_API_PATH = '/api/dataplane_verify';
+var DPV_RUN_ACT = 'dataplane_verify_run';
+var DPV_APP_NAMES = {
+  douyin: '抖音', kuaishou: '快手', wechat: '微信', honor_of_kings: '王者荣耀',
+  genshin: '原神', peacekeeper: '和平精英', bilibili: 'B站 (哔哩哔哩)', iqiyi: '爱奇艺',
+  tencent_video: '腾讯视频', xiaomi_store: '小米应用商店', tencent_meeting: '腾讯会议',
+  feishu: '飞书', icloud: 'iCloud', nintendo_eshop: '任天堂 eShop',
+  nintendo_online: 'Nintendo Switch Online', qqmusic: 'QQ音乐', xiaohongshu: '小红书',
+  amap: '高德地图', taobao: '淘宝', weibo: '微博', netease_music: '网易云音乐',
+  windows_update: 'Windows 更新', teams: 'Microsoft Teams', short_video: '短视频流媒体',
+  moba_game: '实时竞技对战', cloud_sync: '云盘同步传输'
+};
+var DPV_STATE = {
+  loading: false,
+  resyncing: false,
+  guardSwitching: false,
+  seq: 0,
+  leakEnabled: false,
+  leakUserToggled: false,
+  lastData: null,
+  sheetOpen: false
+};
+
+var DPV_ICONS = {
+  dataplane:
+    '<svg class="dpv-ico" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M12 3L4.5 6.2v5.4c0 5.05 3.2 9.55 7.5 10.9 4.3-1.35 7.5-5.85 7.5-10.9V6.2L12 3z" fill="currentColor" fill-opacity=".16"/>' +
+    '<path d="M12 3L4.5 6.2v5.4c0 5.05 3.2 9.55 7.5 10.9 4.3-1.35 7.5-5.85 7.5-10.9V6.2L12 3z"/>' +
+    '<path d="M7.5 12.2h2.4l1.6-3.2 2.2 6 1.6-2.8h1.9"/>' +
+    '</svg>',
+  runVerify:
+    '<svg class="dpv-ico" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<circle cx="12" cy="12" r="8.5" fill="currentColor" fill-opacity=".16"/>' +
+    '<circle cx="12" cy="12" r="8.5"/>' +
+    '<path d="M12.8 7.5L9.2 12.4h3.1l-.9 4.1 3.8-5.1h-3.1l.7-3.9z"/>' +
+    '</svg>',
+  repair:
+    '<svg class="dpv-ico" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<circle cx="12" cy="12" r="8.5" fill="currentColor" fill-opacity=".16"/>' +
+    '<path d="M19.2 12a7.2 7.2 0 0 1-12.3 5.1M4.8 12a7.2 7.2 0 0 1 12.3-5.1"/>' +
+    '<path d="M14.4 6.9h3V3.9M9.6 17.1h-3v3"/>' +
+    '</svg>',
+  counters:
+    '<svg class="dpv-ico" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<rect x="3.5" y="4.5" width="17" height="15" rx="3" fill="currentColor" fill-opacity=".16"/>' +
+    '<rect x="3.5" y="4.5" width="17" height="15" rx="3"/>' +
+    '<path d="M7.5 15.5v-3M12 15.5V8.5M16.5 15.5v-5"/>' +
+    '</svg>',
+  fwmark:
+    '<svg class="dpv-ico" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<rect x="3.5" y="5.5" width="17" height="13" rx="2.5" fill="currentColor" fill-opacity=".16"/>' +
+    '<rect x="3.5" y="5.5" width="17" height="13" rx="2.5"/>' +
+    '<path d="M7.5 10h4M7.5 14h9M14.5 10h2"/>' +
+    '</svg>',
+  leakScan:
+    '<svg class="dpv-ico" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<circle cx="12" cy="12" r="8.5" fill="currentColor" fill-opacity=".16"/>' +
+    '<circle cx="12" cy="12" r="8.5"/>' +
+    '<circle cx="12" cy="12" r="2.3"/>' +
+    '<path d="M12 5.8v2.1M12 16.1v2.1M5.8 12h2.1M16.1 12h2.1"/>' +
+    '</svg>'
+};
+
+function dpvHasBadToken(str) {
+  if (typeof str !== 'string') return true;
+  var t = str.trim();
+  return (
+    t === 'undefined' ||
+    t === 'NaN' ||
+    t === 'null' ||
+    t === '[object Object]'
+  );
+}
+
+function dpvStr(val, fallback) {
+  var fb = typeof fallback === 'string' ? fallback : '';
+  if (val === null || typeof val === 'undefined') return fb;
+  if (typeof val === 'number') return isFinite(val) ? String(val) : fb;
+  if (typeof val === 'boolean') return val ? 'true' : 'false';
+  if (typeof val === 'string') {
+    var t = val.trim();
+    if (!t || dpvHasBadToken(t)) return fb;
+    return val;
+  }
+  return fb;
+}
+
+function dpvEsc(val, fallback) {
+  var raw = dpvStr(val, fallback);
+  if (typeof esc === 'function') {
+    var out = String(esc(raw));
+    if (!dpvHasBadToken(out)) return out;
+  }
+  return raw.replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+
+function dpvNum(val, defVal) {
+  var d = typeof defVal === 'number' && isFinite(defVal) ? defVal : 0;
+  if (val === null || typeof val === 'undefined' || val === '') return d;
+  var n = Number(val);
+  return typeof n === 'number' && isFinite(n) ? n : d;
+}
+
+function dpvInt(val) {
+  var n = Math.max(0, Math.floor(dpvNum(val, 0)));
+  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+function dpvBytes(val) {
+  var b = Math.max(0, dpvNum(val, 0));
+  if (typeof bytes === 'function') {
+    var s = String(bytes(b));
+    if (s && !dpvHasBadToken(s)) return s;
+  }
+  if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB';
+  if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
+  if (b >= 1024) return Math.round(b / 1024) + ' KB';
+  return Math.round(b) + ' B';
+}
+
+function dpvDeltaBytes(val) {
+  var d = Math.max(0, dpvNum(val, 0));
+  return '+' + dpvBytes(d);
+}
+
+function dpvRateMbps(mbps) {
+  var m = dpvNum(mbps, 0);
+  if (m <= 0) return '不限速';
+  // 目标按整数 Kbps 保存。保留三位避免 1.001 Mbps 在对照内核读回时变成 1 Mbps。
+  if (m >= 1) return Number(m.toFixed(3)) + ' Mbps';
+  return Math.max(1, Math.round(m * 1000)) + ' Kbps';
+}
+
+function dpvQueueText(queue) {
+  if (!queue || typeof queue.backlog_bytes !== 'number' || typeof queue.qlen !== 'number') return '';
+  return ' · 积压 ' + dpvBytes(queue.backlog_bytes) + ' / ' + dpvInt(queue.qlen) + ' 包';
+}
+
+function dpvObsRate(kbps) {
+  var k = dpvNum(kbps, 0);
+  if (k < 0) return '';
+  if (k >= 1000) return (k / 1000).toFixed(3) + ' Mbps';
+  return k > 0 && k < 1 ? '<1 Kbps' : Math.round(k) + ' Kbps';
+}
+
+/* v5.40.0 正交设备 mark 编码：0x00800000 | (mid << 16)，如 mid=1 -> 0x00810000，mid=5 -> 0x00850000 */
+function dpvFormatMarkHex(mid) {
+  var m = Math.floor(dpvNum(mid, 0));
+  if (m <= 0) return '—';
+  var v = ((0x00800000 | ((m & 0xff) << 16)) >>> 0).toString(16);
+  while (v.length < 8) v = '0' + v;
+  return '0x' + v;
+}
+
+function dpvFormatCheckedTime(tsSec, fallbackStr) {
+  var t = Math.floor(dpvNum(tsSec, 0));
+  if (t > 1000000000) {
+    var d = new Date(t * 1000);
+    var p = function (n) { return n < 10 ? '0' + n : String(n); };
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+      p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  }
+  return dpvStr(fallbackStr, '待首次采样');
+}
+
+function dpvVerdictMeta(verdict) {
+  var v = dpvStr(verdict, 'idle').toLowerCase();
+  if (v === 'hit') return { key: 'hit', label: '队列计数命中', cls: 'dpv-status-hit' };
+  if (v === 'bypass') return { key: 'bypass', label: '疑似硬件加速旁路', cls: 'dpv-status-bypass' };
+  if (v === 'bypass_offload') return { key: 'bypass_offload', label: '疑似快径旁路', cls: 'dpv-status-bypass' };
+  if (v === 'unavailable' || v === 'unknown') return { key: 'unavailable', label: '状态不可读', cls: 'dpv-status-idle' };
+  if (v === 'missing_class' || v === 'missing') return { key: 'missing_class', label: '内核队列缺失', cls: 'dpv-status-missing' };
+  if (v === 'missing_rule') return { key: 'missing_rule', label: '掩码过滤器缺失', cls: 'dpv-status-missing' };
+  if (v === 'idle') return { key: 'idle', label: '本次未见流量', cls: 'dpv-status-idle' };
+  return { key: 'unavailable', label: '状态待核验', cls: 'dpv-status-idle' };
+}
+
+function dpvAppLabel(appId, rawName) {
+  var nm = dpvStr(rawName, '');
+  if (nm) return nm;
+  var id = dpvStr(appId, '');
+  if (!id) return '受控应用流';
+  if (DPV_APP_NAMES[id]) return DPV_APP_NAMES[id] + ' (' + id + ')';
+  return id;
+}
+
+function dpvExtractGuidancePaths(src, sum, off) {
+  var out = [];
+  var rawArr = (Array.isArray(src.guidance_paths) ? src.guidance_paths : null) ||
+    (Array.isArray(src.bypass_paths) ? src.bypass_paths : null) ||
+    (Array.isArray(src.remediation_paths) ? src.remediation_paths : null) ||
+    (Array.isArray(src.paths) ? src.paths : null) ||
+    (sum && Array.isArray(sum.guidance_paths) ? sum.guidance_paths : null) ||
+    (off && Array.isArray(off.guidance_paths) ? off.guidance_paths : null);
+  if (rawArr) {
+    rawArr.forEach(function (it) {
+      if (!it) return;
+      if (typeof it === 'string') {
+        if (it.trim()) out.push(it.trim());
+      } else if (typeof it === 'object') {
+        var title = dpvStr(it.title || it.label || it.name, '');
+        var desc = dpvStr(it.desc || it.detail || it.text || it.steps || it.guidance, '');
+        if (title && desc) out.push(title + '：' + desc);
+        else if (title || desc) out.push(title || desc);
+      }
+    });
+  }
+  var p1 = dpvStr(src.path_a || src.path_1 || src.system_toggle_guide || (off && off.system_toggle_guide), '');
+  var p2 = dpvStr(src.path_b || src.path_2 || src.always_guard_guide || (off && off.always_guard_guide), '');
+  if (p1 && out.indexOf(p1) < 0) out.push(p1);
+  if (p2 && out.indexOf(p2) < 0) out.push(p2);
+  return out;
+}
+
+/* 未采样 / 首次静默加载未返回时的诚实中性态（严禁伪装 BPF 已挂载或全绿健康） */
+function dpvDefaultData(leakOn) {
+  var ifc = (typeof S === 'object' && S && S.hotspot && S.hotspot.iface) ? S.hotspot.iface : '—';
+  var hsOn = (typeof S === 'object' && S && S.hotspot && typeof S.hotspot.active === 'boolean') ? S.hotspot.active : false;
+  return {
+    ok: false,
+    sampled_ok: false,
+    verdict: 'unsampled',
+    is_unavailable: false,
+    unavailable_reason: '',
+    reason_code: '',
+    is_bypass: false,
+    bypass_guidance: '',
+    bypass_paths: [],
+    checked_at: 0,
+    checked_at_str: '待首次采样',
+    iface: ifc || '—',
+    hotspot_active: hsOn,
+    engine_mode: 'pending',
+    engine_label: '待采样核验',
+    mark_layout: '',
+    fwmark_mask: '—',
+    netd_low16_known: false,
+    netd_low16_protected: false,
+    ipv6_quic_controlled: false,
+    bpf_maps: {
+      mac_mark_entries: 0,
+      ip_mark_entries: 0,
+      tether_limit_readable: null,
+      tether_limit_zeroed: false,
+      clsact_check_available: null,
+      clsact_reason: '',
+      clsact_attached: false,
+      ifb_redirect_prio2: false
+    },
+    offload_guard: {
+      mode: '',
+      slowpath_active: false,
+      tether_offload_disabled: false,
+      hwnat: 'unknown'
+    },
+    summary: {
+      controlled_devices: 0,
+      hitting_count: 0,
+      rule_ready_count: 0,
+      sample_text: '尚未采样',
+      idle_count: 0,
+      unavailable_count: 0,
+      bypass_or_missing_count: 0,
+      app_classes_total: 0,
+      overall_status: 'unsampled',
+      headline: '尚未开始检验：请点击下方「立即重新检验」，核对每台限速设备的流量是否真正经过限速通道'
+    },
+    devices: [],
+    goroutineleak: {
+      sampled: false,
+      supported: false,
+      trigger: '',
+      total_goroutines: 0,
+      leaked_count: 0,
+      duration_ms: 0,
+      status: 'idle',
+      message: '平时不耗电（仅在怀疑后台控制服务卡顿或无响应时，打开右侧开关检查是否有后台任务卡住）',
+      preview_stacks: []
+    }
+  };
+}
+
+function dpvNormalize(raw, leakOn) {
+  var base = dpvDefaultData(leakOn);
+  if (!raw || typeof raw !== 'object') return base;
+  var src = raw.data && typeof raw.data === 'object' && (raw.data.summary || raw.data.devices || raw.data.verdict) ? raw.data : raw;
+  if (src.sampled_ok === false) return base;
+  var topVerdictRaw = dpvStr(src.verdict || (src.summary && src.summary.verdict), '').toLowerCase();
+  var hasPayload = Boolean(
+    src.ok === true ||
+    src.sampled_ok === true ||
+    topVerdictRaw === 'unavailable' ||
+    topVerdictRaw === 'bypass' ||
+    topVerdictRaw === 'bypass_offload' ||
+    src.checked_at > 0 ||
+    (src.summary && typeof src.summary === 'object') ||
+    Array.isArray(src.devices) ||
+    (src.bpf_maps && typeof src.bpf_maps === 'object') ||
+    (src.goroutineleak && typeof src.goroutineleak === 'object')
+  );
+  if (!hasPayload) return base;
+  if (src.ok === false && topVerdictRaw !== 'unavailable' && topVerdictRaw !== 'bypass' && !(src.summary && typeof src.summary === 'object')) {
+    return base;
+  }
+
+  var eng = src.engine && typeof src.engine === 'object' ? src.engine : {};
+  var sum = src.summary && typeof src.summary === 'object' ? src.summary : {};
+  var bpf = src.bpf_maps && typeof src.bpf_maps === 'object' ? src.bpf_maps : {};
+  var off = src.offload_guard && typeof src.offload_guard === 'object' ? src.offload_guard : {};
+  var glk = src.goroutineleak && typeof src.goroutineleak === 'object' ? src.goroutineleak : null;
+  var devs = Array.isArray(src.devices) ? src.devices : [];
+
+  var normDevs = [];
+  var hitCnt = 0, idleCnt = 0, unavailCnt = 0, errCnt = 0, bypassDevCnt = 0, appTotal = 0;
+  var devBypassReasons = [], pendingCnt = 0, baselineCnt = 0, ruleCnt = 0;
+  var reasonCode = dpvStr(src.reason_code || sum.reason_code, '');
+  var bypassCode = function (code) { return /^(?:qcom_)?tether_bpf_bypass$|^hw_offload_bypass$/.test(code); };
+  var legacyChip = reasonCode === 'qcom_tether_bpf_bypass';
+  if (legacyChip) reasonCode = 'tether_bpf_bypass';
+
+  for (var i = 0; i < devs.length; i++) {
+    var d = devs[i] || {};
+    var mid = typeof d.mark_id !== 'undefined' ? Math.floor(dpvNum(d.mark_id, 0)) : Math.floor(dpvNum(d.cid, 0));
+    var classId = dpvStr(d.class_id || d.htb_class, mid === 1 ? '1:100' : (mid > 0 ? '1:' + mid : '—'));
+    var markHex = dpvStr(d.mark_hex || d.fwmark_hex, dpvFormatMarkHex(mid));
+
+    var downLimitMbps = typeof d.down_limit_mbps !== 'undefined'
+      ? dpvNum(d.down_limit_mbps, 0)
+      : dpvNum(d.rate_down_kbps, 0) / 1000;
+    var upLimitMbps = typeof d.up_limit_mbps !== 'undefined'
+      ? dpvNum(d.up_limit_mbps, 0)
+      : dpvNum(d.rate_up_kbps, 0) / 1000;
+
+    // 只采用后端同一次核验给出的设备下行校准值，不从设备目标或内核读回反推。
+    var scale = d.down_scale_percent, adjusted = d.down_calibrated_kbps;
+    var calibrated = downLimitMbps > 0 && Number.isSafeInteger(adjusted) && adjusted > 0 &&
+      Number.isInteger(scale) && scale >= 50 && scale <= 120 && scale !== 100;
+
+    var rawApps = Array.isArray(d.app_classes)
+      ? d.app_classes
+      : (Array.isArray(d.app_subclasses) ? d.app_subclasses : []);
+    var normApps = [];
+    for (var j = 0; j < rawApps.length; j++) {
+      var a = rawApps[j] || {};
+      var aClassId = dpvStr(a.class_id || a.classid, '—');
+      var aParent = dpvStr(a.parent_class_id || a.parent, classId !== '—' ? classId : '—');
+      var aDownMbps = typeof a.down_limit_mbps !== 'undefined'
+        ? dpvNum(a.down_limit_mbps, 0)
+        : dpvNum(a.ceil_kbps, 0) / 1000;
+      var aSent = dpvNum(a.sent_bytes, 0);
+      var aDelta = dpvNum(a.delta_bytes, 0);
+      var aReady = a.observed_kbps_ready === true && Number.isFinite(a.observed_kbps) && a.observed_kbps >= 0;
+      var aVerdict = dpvStr(a.verdict || a.status, aDelta > 0 ? 'hit' : aReady ? 'idle' : 'unavailable');
+      if (a.class_present === false && aVerdict !== 'unavailable') aVerdict = 'missing_class';
+      if (d.reason_code === 'pending_sync' || d.limit_pending_sync === true || d.verdict === 'unavailable') aVerdict = 'unavailable';
+      if (aVerdict === 'unavailable' || d.reason_code === 'baseline') aReady = false;
+      normApps.push({
+        app_id: dpvStr(a.app_id, 'app_' + (j + 1)),
+        app_label: dpvAppLabel(a.app_id, a.app_name || a.app_label),
+        class_id: aClassId,
+        parent_class_id: aParent,
+        down_limit_mbps: aDownMbps,
+        class_present: typeof a.class_present === 'boolean' ? a.class_present : null,
+        observed_kbps_ready: aReady && a.class_present !== false,
+        queue: a.queue || null,
+        sent_bytes: aSent,
+        delta_bytes: aDelta,
+        drops: dpvNum(a.drops, 0),
+        delta_drops: dpvNum(a.delta_drops, 0),
+        overlimits: dpvNum(a.overlimits, 0),
+        observed_kbps: dpvNum(a.observed_kbps, 0),
+        verdict: aVerdict
+      });
+    }
+
+    // 详情、首页和刷新路径都可能复用已经归一化的结果。保留不可读与真实零速率的区别。
+    var downReady = (d.down_observed_kbps_ready === true || (d.down_observed_kbps_ready == null && d.down_observed_ready === true)) &&
+      Number.isFinite(d.down_observed_kbps) && d.down_observed_kbps >= 0;
+    var upReady = (d.up_observed_kbps_ready === true || (d.up_observed_kbps_ready == null && d.up_observed_ready === true)) &&
+      Number.isFinite(d.up_observed_kbps) && d.up_observed_kbps >= 0;
+    var rawVerdict = dpvStr(d.verdict || d.status, '');
+    var code = dpvStr(d.reason_code, '');
+    if (code === 'qcom_tether_bpf_bypass') { legacyChip = true; code = 'tether_bpf_bypass'; }
+    if (bypassCode(code) && rawVerdict !== 'unavailable') rawVerdict = 'bypass';
+    var pending = code === 'pending_sync' || d.limit_pending_sync === true;
+    var baseline = code === 'baseline';
+    if (!rawVerdict && (pending || baseline)) rawVerdict = 'idle';
+    var upUnavailable = /^(uplink_pending|tc_up_read_failed|netem_down_only|sqm_down_only|police_counter_unavailable)$/.test(code);
+    if (upUnavailable) upReady = false;
+    if (pending || baseline || code === 'offline' || rawVerdict === 'unavailable' && !upUnavailable) downReady = upReady = false;
+    if (pending) pendingCnt++;
+    if (baseline) baselineCnt++;
+    if (!rawVerdict) {
+      var hasDelta = dpvNum(d.down_delta_bytes, 0) + dpvNum(d.up_delta_bytes, 0) > 0;
+      rawVerdict = hasDelta ? 'hit' : downReady || upReady ? 'idle' : 'unavailable';
+    }
+    var vMeta = dpvVerdictMeta(rawVerdict);
+    var label = dpvStr(d.status_label || d.status_text, vMeta.label);
+    if (vMeta.key === 'idle' && (pending || baseline)) label = pending ? '规则待同步' : '等待第二次采样';
+    var ruleOnly = vMeta.key === 'hit' && (d.evidence === 'rule_ready' || d.blacklisted === true);
+    if (ruleOnly) label = code === 'blacklist_v4_only' ? '仅 IPv4 规则就绪' : '规则已读回';
+    if (vMeta.key === 'bypass' || vMeta.key === 'bypass_offload') label = vMeta.label;
+    if (ruleOnly) ruleCnt++;
+    else if (vMeta.key === 'hit') hitCnt++;
+    else if (vMeta.key === 'idle') idleCnt++;
+    else if (vMeta.key === 'unavailable') unavailCnt++;
+    else {
+      errCnt++;
+      if (vMeta.key === 'bypass' || vMeta.key === 'bypass_offload') {
+        bypassDevCnt++;
+        var bTxt = dpvStr(d.guidance_cn || d.guidance || d.advice, '');
+        if (bTxt && devBypassReasons.indexOf(bTxt) < 0) devBypassReasons.push(bTxt);
+      }
+    }
+    appTotal += normApps.length;
+
+    normDevs.push({
+      mac: dpvStr(d.mac, '—'),
+      name: dpvStr(d.name, dpvStr(d.mac, '受控设备 #' + (i + 1))),
+      ip: dpvStr(d.ip, '—'),
+      online: d.online === true,
+      blacklisted: Boolean(d.blacklisted),
+      mark_id: mid,
+      mark_hex: markHex,
+      class_id: classId,
+      down_limit_mbps: downLimitMbps,
+      down_scale_percent: calibrated ? scale : null,
+      down_calibrated_kbps: calibrated ? adjusted : null,
+      up_limit_mbps: upLimitMbps,
+      app_qos: Boolean(d.app_qos),
+      limit_apply_mode: dpvStr(d.limit_apply_mode, ''),
+      limit_pending_sync: d.limit_pending_sync === true,
+      delay_apply_mode: dpvStr(d.delay_apply_mode, ''),
+      delay_pending_sync: d.delay_pending_sync === true,
+      app_limits_count: typeof d.app_limits_count !== 'undefined' ? dpvNum(d.app_limits_count, normApps.length) : normApps.length,
+      down_sent_bytes: dpvNum(d.down_sent_bytes, 0),
+      down_delta_bytes: dpvNum(d.down_delta_bytes, 0),
+      down_drops: dpvNum(d.down_drops, 0),
+      down_delta_drops: dpvNum(d.down_delta_drops, 0),
+      down_overlimits: dpvNum(d.down_overlimits, 0),
+      down_observed_kbps: dpvNum(d.down_observed_kbps, 0),
+      down_observed_ready: downReady,
+      up_unavailable: upUnavailable,
+      down_kernel_ceil_kbps: dpvNum(d.down_kernel_ceil_kbps, 0),
+      down_queue: d.down_queue || null,
+      up_sent_bytes: dpvNum(d.up_sent_bytes, 0),
+      up_delta_bytes: dpvNum(d.up_delta_bytes, 0),
+      up_drops: dpvNum(d.up_drops, 0),
+      up_delta_drops: dpvNum(d.up_delta_drops, 0),
+      up_overlimits: dpvNum(d.up_overlimits, 0),
+      up_observed_kbps: dpvNum(d.up_observed_kbps, 0),
+      up_observed_ready: upReady,
+      up_kernel_ceil_kbps: dpvNum(d.up_kernel_ceil_kbps, 0),
+      up_queue: d.up_queue || null,
+      verdict: vMeta.key,
+      status_label: label,
+      status_cls: vMeta.cls,
+      reason_code: dpvStr(d.reason_code, ''),
+      evidence: dpvStr(d.evidence, ''),
+      reason: bypassCode(code) ? (code === 'tether_bpf_bypass' ? '采样提示热点 BPF 可能绕过队列，请结合客户端测速核验' : '采样提示硬件转发可能绕过队列，请结合客户端测速核验') :
+        dpvStr(d.reason || d.reason_cn || d.detail, ''),
+      fix: legacyChip && bypassCode(code) ? '' : dpvStr(d.fix || d.guidance_cn || d.guidance || d.advice, ''),
+      guidance_paths: legacyChip && bypassCode(code) ? [] : dpvExtractGuidancePaths(d, null, null),
+      app_classes: normApps
+    });
+  }
+
+  // HNC-02: 黑名单联查汇总 —— 区分「规则就绪」「仅 IPv4」「阻断规则缺失」「不可读」。
+  var blStats = { total: 0, rule_ready: 0, v4_only: 0, missing: 0, unavailable: 0 };
+  for (var bi = 0; bi < normDevs.length; bi++) {
+    var bd = normDevs[bi];
+    if (!bd || !bd.blacklisted) continue;
+    blStats.total++;
+    if (bd.verdict === 'hit') {
+      if (bd.reason_code === 'blacklist_v4_only') blStats.v4_only++;
+      else blStats.rule_ready++;
+    } else if (bd.verdict === 'unavailable') {
+      blStats.unavailable++;
+    } else {
+      blStats.missing++;
+    }
+  }
+
+  var engineMode = dpvStr(src.engine_mode || eng.mode, 'unknown');
+  var engineLabel = dpvStr(
+    src.engine_label || eng.label,
+    engineMode === 'shell_compat'
+      ? 'tc -s 兼容解析引擎'
+      : (engineMode === 'go_native_netlink' ? 'Go 原生 RTNetlink 统计引擎' : (engineMode === 'unknown' ? '引擎未上报' : engineMode))
+  );
+  var low16Known = typeof src.netd_low16_known === 'boolean' ? src.netd_low16_known : (typeof src.netd_low16_protected === 'boolean' || typeof eng.netd_low16_preserved === 'boolean');
+  var low16Protected = typeof src.netd_low16_protected === 'boolean'
+    ? src.netd_low16_protected
+    : (eng.netd_low16_preserved === true);
+  var markLayout = dpvStr(src.mark_layout, '');
+  var fwmarkMask = markLayout.indexOf('0xffff0000') !== -1
+    ? '0xffff0000'
+    : dpvStr(src.fwmark_mask || eng.fwmark_mask, low16Protected ? '0xffff0000' : (markLayout || '—'));
+  var ipv6Quic = typeof src.ipv6_quic_controlled === 'boolean'
+    ? src.ipv6_quic_controlled
+    : (sum.quic_guard_dualstack === true);
+
+  var ctrlTotal = typeof sum.controlled_devices !== 'undefined'
+    ? dpvNum(sum.controlled_devices, normDevs.length)
+    : dpvNum(sum.controlled_total, normDevs.length);
+  var hittingCount = typeof sum.hitting_count !== 'undefined'
+    ? dpvNum(sum.hitting_count, hitCnt)
+    : dpvNum(sum.hit_active, hitCnt);
+  // 旧版汇总将黑名单规则读回也记为 hit。根据设备证据排除这部分记录。
+  var ruleReadyCount = dpvNum(sum.rule_ready_count, ruleCnt);
+  if (sum.rule_ready_count == null && ruleCnt) hittingCount = hitCnt;
+  var sampleText = '受控 ' + ctrlTotal + ' 台 · 队列命中 ' + hittingCount + ' 台' + (ruleReadyCount ? ' · 规则就绪 ' + ruleReadyCount + ' 台' : '');
+  var idleCount = typeof sum.idle_count !== 'undefined'
+    ? dpvNum(sum.idle_count, idleCnt)
+    : dpvNum(sum.ready_idle, idleCnt);
+  var bypassMissingCount = typeof sum.bypass_or_missing_count !== 'undefined'
+    ? dpvNum(sum.bypass_or_missing_count, errCnt)
+    : (typeof sum.bypass_suspected !== 'undefined' || typeof sum.missing_queue !== 'undefined'
+        ? dpvNum(sum.bypass_suspected, 0) + dpvNum(sum.missing_queue, 0)
+        : errCnt);
+
+  unavailCnt = Math.max(unavailCnt, dpvNum(sum.unavailable_count, 0));
+  if (!reasonCode && pendingCnt && pendingCnt === normDevs.length) reasonCode = 'pending_sync';
+  if (!reasonCode && baselineCnt && baselineCnt === normDevs.length) reasonCode = 'baseline';
+  var rawOverall = dpvStr(topVerdictRaw || sum.overall_status || sum.health, '').toLowerCase();
+  if (rawOverall === 'healthy') rawOverall = 'ok';
+  if (rawOverall === 'error') rawOverall = 'fail';
+  if (rawOverall === 'bypass_offload') rawOverall = 'bypass';
+  var isUnavailable = rawOverall === 'unavailable' || (unavailCnt > 0 && unavailCnt === normDevs.length && !hittingCount) || (src.available === false);
+  var isBypass = !isUnavailable && (bypassCode(reasonCode) || src.is_bypass === true || rawOverall === 'bypass' || bypassDevCnt > 0 || src.bypass_detected === true || off.bypass_detected === true);
+  if (isUnavailable) rawOverall = 'unavailable';
+  else if (isBypass && rawOverall !== 'fail') rawOverall = 'bypass';
+  else if (rawOverall !== 'ok' && rawOverall !== 'idle' && rawOverall !== 'warn' && rawOverall !== 'fail') {
+    rawOverall = bypassMissingCount > 0 ? 'warn' : (hittingCount > 0 ? 'ok' : 'idle');
+  }
+
+  var hsActive = typeof src.hotspot_active === 'boolean'
+    ? src.hotspot_active
+    : ((typeof S === 'object' && S && S.hotspot && typeof S.hotspot.active === 'boolean') ? S.hotspot.active : false);
+
+  var unavailReason = dpvStr(
+    src.unavailable_reason || src.reason_cn || src.reason_zh || src.reason || src.detail || src.error || sum.reason || (isUnavailable ? sum.headline : ''),
+    isUnavailable ? '当前内核接口、Netlink 权限或热点队列状态暂不可读' : ''
+  );
+  var bypassGuidance = dpvStr(
+    src.bypass_guidance || src.dual_path_guidance || src.guidance_cn || src.guidance_zh || src.guidance || sum.guidance_cn || sum.guidance || off.guidance_cn || off.guidance || src.advice || (isBypass ? (src.fix || sum.fix) : ''),
+    devBypassReasons.join('；')
+  );
+  var bypassPaths = dpvExtractGuidancePaths(src, sum, off);
+  if (legacyChip) { bypassGuidance = ''; bypassPaths = []; }
+  if (isBypass && !bypassPaths.length && !bypassGuidance) {
+    bypassPaths = [
+      '若系统热点设置中有「热点硬件加速 / WLAN 共享加速」，可暂时关闭并重测。不同机型入口可能不同。',
+      '若没有系统开关，可切换 HNC 的「始终」模式后复测。常驻模式可能增加耗电。'
+    ];
+  }
+
+  var defaultHeadline = isUnavailable
+    ? ('数据面核验暂不可读：' + unavailReason)
+    : reasonCode === 'pending_sync' ? '规则待同步，请等设备上线后核验'
+    : reasonCode === 'baseline' ? '首次采样仅建立基线，请产生流量后再测'
+    : !hsActive
+      ? '当前未开启热点，开启热点后即可查看设备队列计数'
+      : isBypass
+        ? '采样提示热点转发可能绕过限速队列，请在客户端复测'
+        : bypassMissingCount > 0
+          ? '发现 ' + bypassMissingCount + ' 台设备的限速队列或规则异常，请点击下方「一键修复限速」'
+          : hittingCount || ruleReadyCount
+            ? sampleText + '。请在客户端测速核实实际吞吐。'
+            : ctrlTotal > 0
+              ? '全部 ' + ctrlTotal + ' 台设备暂无流量命中证据，请产生流量后重新检验'
+              : '当前没有发现受控设备';
+
+  var ipEntries = typeof bpf.ip_mark_entries !== 'undefined'
+    ? dpvNum(bpf.ip_mark_entries, 0)
+    : (dpvNum(bpf.ip_mark_v4_entries, 0) + dpvNum(bpf.ip_mark_v6_entries, 0));
+
+  var leakSampled = glk
+    ? Boolean(glk.sampled === true || glk.enabled === true)
+    : false;
+  var leakSupported = glk ? Boolean(glk.supported === true) : false;
+  var leakLeaked = glk ? dpvNum(glk.leaked_count, 0) : 0;
+  var leakStatus = glk
+    ? dpvStr(glk.status, !leakSupported ? 'unsupported' : (leakLeaked > 0 ? 'leak_detected' : (leakSampled ? 'clean' : 'idle')))
+    : 'idle';
+  var leakObj = {
+    sampled: leakSampled,
+    supported: leakSupported,
+    trigger: glk ? dpvStr(glk.trigger, '') : '',
+    total_goroutines: glk ? dpvNum(glk.total_goroutines, 0) : 0,
+    leaked_count: leakLeaked,
+    duration_ms: glk
+      ? (typeof glk.duration_ms !== 'undefined' ? dpvNum(glk.duration_ms, 0) : dpvNum(glk.checked_ms, 0))
+      : 0,
+    status: leakStatus,
+    message: glk
+      ? dpvStr(glk.message || glk.note, base.goroutineleak.message)
+      : base.goroutineleak.message,
+    preview_stacks: glk && Array.isArray(glk.preview_stacks)
+      ? glk.preview_stacks
+      : (glk && Array.isArray(glk.samples) ? glk.samples : [])
+  };
+
+  return {
+    ok: src.ok !== false,
+    sampled_ok: true,
+    verdict: rawOverall,
+    is_unavailable: isUnavailable,
+    unavailable_reason: unavailReason,
+    guard_notice: typeof src.guard_notice === 'string' ? src.guard_notice : '',
+    restore_issue: src.restore_issue && typeof src.restore_issue === 'object' ? src.restore_issue : null,
+    reason_code: reasonCode,
+    is_bypass: isBypass,
+    bypass_guidance: bypassGuidance,
+    bypass_paths: bypassPaths,
+    checked_at: dpvNum(src.checked_at, 0),
+    checked_at_str: dpvFormatCheckedTime(src.checked_at, dpvStr(src.checked_at_str, '刚刚就绪')),
+    iface: dpvStr(src.iface, base.iface !== '—' ? base.iface : '—'),
+    hotspot_active: hsActive,
+    engine_mode: engineMode,
+    engine_label: engineLabel,
+    mark_layout: markLayout,
+    fwmark_mask: fwmarkMask,
+    netd_low16_known: low16Known,
+    netd_low16_protected: low16Protected,
+    ipv6_quic_controlled: ipv6Quic,
+    bpf_maps: {
+      bpf_map_readable: typeof bpf.bpf_map_readable === 'boolean' ? bpf.bpf_map_readable : null,
+      tether_bpf_detected: typeof bpf.tether_bpf_detected === 'boolean' ? bpf.tether_bpf_detected : null,
+      mac_mark_entries: dpvNum(bpf.mac_mark_entries, 0),
+      ip_mark_entries: ipEntries,
+      tether_limit_readable: typeof bpf.tether_limit_readable === 'boolean' ? bpf.tether_limit_readable : null,
+      tether_limit_zeroed: bpf.tether_limit_readable === true && bpf.tether_limit_zeroed === true,
+      clsact_check_available: typeof bpf.clsact_check_available === 'boolean' ? bpf.clsact_check_available : null,
+      clsact_reason: dpvStr(bpf.clsact_reason, ''),
+      clsact_attached: bpf.clsact_check_available === true && bpf.clsact_reason === 'ok' && bpf.clsact_attached === true,
+      ifb_redirect_prio2: bpf.ifb_redirect_prio2 === true
+    },
+    offload_guard: {
+      mode: dpvStr(off.mode || (typeof S === 'object' && S && S.cfg && S.cfg.clsact_bpf_mode), ''),
+      fallback_active: off.fallback_active === true,
+      clsact: dpvStr(off.clsact, ''),
+      slowpath_active: off.slowpath_active === true || off.slowpath === 'ok',
+      tether_offload_disabled: off.tether_offload_disabled === true,
+      hwnat: dpvStr(off.hwnat, 'unknown')
+    },
+    summary: {
+      controlled_devices: ctrlTotal,
+      hitting_count: hittingCount,
+      rule_ready_count: ruleReadyCount,
+      sample_text: sampleText,
+      idle_count: idleCount,
+      unavailable_count: unavailCnt,
+      bypass_or_missing_count: bypassMissingCount,
+      app_classes_total: dpvNum(sum.app_classes_total, dpvNum(sum.app_classes_active, appTotal)),
+      overall_status: rawOverall,
+      headline: isUnavailable || isBypass || hittingCount || ruleReadyCount || reasonCode === 'baseline' || reasonCode === 'pending_sync' ?
+        defaultHeadline : dpvStr(sum.headline, defaultHeadline)
+    },
+    blacklist: blStats,
+    devices: normDevs,
+    goroutineleak: leakObj
+  };
+}
+
+function dpvSummaryState(d) {
+  if (!d || !d.sampled_ok) return { text: '待检验', sub: '检查限速队列与硬件加速旁路风险', cls: 'b-gray' };
+  if (d.restore_issue) return { text: '未完整执行', sub: d.restore_issue.detail || d.restore_issue.error || '规则重下发未确认', cls: 'b-warn' };
+  if (d.is_unavailable && /^(uplink_pending|tc_up_read_failed|netem_down_only|sqm_down_only|police_counter_unavailable)$/.test(d.reason_code)) {
+    return { text: '上行待核验', sub: '上行观测不完整，请查看设备明细', cls: 'b-warn' };
+  }
+  if (d.is_unavailable) return { text: '暂不可读', sub: d.unavailable_reason || '未能读取内核队列状态', cls: 'b-gray' };
+  if (d.reason_code === 'pending_sync') return { text: '待同步', sub: d.summary.headline, cls: 'b-warn' };
+  if (d.reason_code === 'baseline') return { text: '首次采样', sub: d.summary.headline, cls: 'b-gray' };
+  if (!d.hotspot_active) return { text: '热点待机', sub: '热点未开启，连接设备后重测', cls: 'b-gray' };
+  if (d.is_bypass) return { text: '旁路风险', sub: '硬件加速可能绕过限速队列，请复测', cls: 'b-warn' };
+  var sum = d.summary;
+  if (sum.bypass_or_missing_count > 0 || sum.unavailable_count > 0 || d.verdict === 'warn' || d.verdict === 'fail') {
+    return { text: '待核验', sub: '队列异常或缺失 ' + sum.bypass_or_missing_count + ' 台 · 不可读 ' + sum.unavailable_count + ' 台', cls: 'b-warn' };
+  }
+  return { text: sum.hitting_count > 0 ? '有命中' : sum.rule_ready_count ? '规则就绪' : '待观察', sub: sum.sample_text, cls: 'b-acc' };
+}
+function dpvFetchVerifyStrict(leakOn) {
+  var params = leakOn ? { goroutineleak: '1' } : null;
+  if (typeof api === 'object' && api && typeof api.get === 'function') {
+    return api.get(DPV_API_PATH, params).then(function (res) {
+      if (!res || typeof res !== 'object') {
+        throw new Error('数据面核验响应无效');
+      }
+      if (res.ok === false && !res.verdict && !res.summary) {
+        throw new Error(res.error || '数据面核验响应无效');
+      }
+      var norm = dpvNormalize(res, leakOn);
+      if (!norm.sampled_ok) throw new Error('限速队列核验没有有效样本');
+      return norm;
+    });
+  }
+  return Promise.reject(new Error('API 请求通道不可用'));
+}
+
+function dpvRunVerifyAction(leakOn, resync) {
+  var payload = leakOn
+    ? { check_goroutineleak: '1', goroutineleak: '1' }
+    : { check_goroutineleak: '0' };
+  if (resync) payload.resync = '1';
+  if (typeof api === 'object' && api && typeof api.action === 'function') {
+    return api.action(DPV_RUN_ACT, payload, resync ? undefined : { timeout: 25000, maxTime: 22 }).then(function (res) {
+      if (res && typeof res === 'object') {
+        // HNC-07: 修复未完全生效(重放动态带宽 / 读回核验失败)时不得静默回退成「读取成功」。
+        if (resync && (res.ok === false || res.status === 'partial' || res.status === 'failed' || res.status === 'pending_sync')) {
+          var issue = {
+            status: res.status || 'failed',
+            error: res.error || '',
+            detail: typeof res.detail === 'string' ? res.detail : ''
+          };
+          return dpvFetchVerifyStrict(leakOn).then(function (norm) {
+            norm.restore_issue = issue;
+            return norm;
+          }, function () {
+            var e = new Error(issue.detail || issue.error || '修复未完全生效');
+            e.restoreIssue = issue;
+            throw e;
+          });
+        }
+        if (res.summary || Array.isArray(res.devices) || res.verdict) {
+          return dpvNormalize(res, leakOn);
+        }
+        var parsed = typeof detailJSON === 'function' ? detailJSON(res) : null;
+        if (parsed && (parsed.summary || Array.isArray(parsed.devices) || parsed.verdict)) {
+          return dpvNormalize(parsed, leakOn);
+        }
+      }
+      return dpvFetchVerifyStrict(leakOn);
+    }, function (actErr) {
+      if (actErr.body && actErr.body.error === 'repair_busy') throw actErr;
+      if (resync) {
+        return dpvFetchVerifyStrict(leakOn).then(function (norm) {
+          norm.restore_issue = { status: actErr.status === 0 ? 'unknown' : 'failed', detail: errText(actErr) };
+          return norm;
+        }, function () {
+          throw actErr;
+        });
+      }
+      return dpvFetchVerifyStrict(leakOn);
+    });
+  }
+  if (resync) {
+    return Promise.reject(new Error('当前环境未提供重下发动作通道'));
+  }
+  return dpvFetchVerifyStrict(leakOn);
+}
+
+function dpvReadFailure(e) {
+  return dpvNormalize({ ok: false, verdict: 'unavailable', available: false, unavailable_reason: errText(e) });
+}
+function dpvLoadSilent() {
+  if (DPV_STATE.loading) return Promise.resolve(DPV_STATE.lastData);
+  var seq = ++DPV_STATE.seq;
+  return dpvFetchVerifyStrict(DPV_STATE.leakEnabled).catch(dpvReadFailure).then(function (norm) {
+    if (seq !== DPV_STATE.seq) return DPV_STATE.lastData;
+    DPV_STATE.lastData = norm;
+    dpvRefreshRenderedViews();
+    return norm;
+  });
+}
+
+function dpvRenderBypassOrUnavailBoxHtml(d, isBusy) {
+  if (!d || !d.sampled_ok) return '';
+  if (d.restore_issue) return '<div class="note warn">规则重下发未确认 · ' + dpvEsc(d.restore_issue.detail || d.restore_issue.error || '请检查运行日志') + '</div>';
+  if (d.is_unavailable) {
+    var downVisible = d.devices.some(function (dev) { return dev.up_unavailable && dev.down_observed_ready; });
+    return '<div class="dbox" style="margin:8px 0;padding:12px 14px">' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">' +
+        '<b>' + (downVisible ? '上行状态待核验，保留下行可读样本' : '数据面状态暂不可读') + '</b>' +
+        '<span class="badge b-gray">不可读</span>' +
+      '</div>' +
+      '<div class="note" style="margin:0;color:var(--text-2)">' + dpvEsc(d.unavailable_reason || '未能读取内核 HTB / Netlink 队列状态') + '</div>' +
+      (d.reason_code ? '<div class="note mono" style="margin-top:4px">原因码：' + dpvEsc(d.reason_code) + '</div>' : '') +
+    '</div>';
+  }
+  if (!d.is_bypass) return '';
+  var pathsHtml = (d.bypass_paths && d.bypass_paths.length)
+    ? '<div style="display:grid;gap:6px;margin-top:6px">' + d.bypass_paths.map(function (p, idx) {
+        return '<div class="note" style="margin:0;color:var(--text-1);line-height:1.5">' + (d.bypass_paths.length > 1 && !/^路径/.test(p) ? ('<b>路径 ' + (idx + 1) + '：</b>') : '') + dpvEsc(p) + '</div>';
+      }).join('') + '</div>'
+    : '';
+  var guardMode = (d.offload_guard && d.offload_guard.mode) || (typeof S === 'object' && S && S.cfg && S.cfg.clsact_bpf_mode) || '';
+  var guardAlwaysOn = guardMode === 'on' || guardMode === 'always';
+  return '<div class="dbox" style="margin:8px 0;padding:12px 14px;border:1px solid rgba(255,149,0,.35);background:rgba(255,149,0,.08)">' +
+    '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:4px">' +
+      '<b style="color:var(--text-1)">热点硬件加速旁路风险</b>' +
+      '<span class="badge b-warn">疑似旁路</span>' +
+    '</div>' +
+    (d.bypass_guidance ? '<div class="note" style="margin:0;color:var(--text-1);line-height:1.5;white-space:pre-line">' + dpvEsc(d.bypass_guidance) + '</div>' : '') +
+    pathsHtml +
+    '<div class="dpv-actions" style="margin-top:10px">' +
+      '<button type="button" class="dpv-btn dpv-btn-warn press" data-dpv-act="offload-guard-always"' + (isBusy ? ' disabled' : '') + '>' +
+        DPV_ICONS.repair +
+        '<span>' + (isBusy && DPV_STATE.guardSwitching ? '正在切换为始终兜底…' : (guardAlwaysOn ? '重新执行始终兜底压制' : '一键切为始终兜底')) + '</span>' +
+      '</button>' +
+    '</div>' +
+  '</div>';
+}
+
+function dpvDiagRowHtml() {
+  var d = dpvNormalize(DPV_STATE.lastData, DPV_STATE.leakEnabled);
+  var s = d.summary;
+  var maskSummary = !d.netd_low16_known
+    ? '路由标记待核验'
+    : (d.netd_low16_protected
+        ? '与系统路由互不冲突'
+        : '存在系统网络标记冲突 (' + dpvEsc(d.mark_layout || '未保护') + ')');
+  var sub = !d.sampled_ok
+    ? '尚未检验 · 点击查看并核对每台设备的限速生效情况'
+    : (d.is_unavailable
+        ? ('暂不可读 · ' + dpvEsc(d.unavailable_reason))
+        : (d.is_bypass
+            ? '热点转发可能绕过队列 · 请结合客户端测速核验'
+            : (dpvEsc(s.sample_text) + ' · ' + maskSummary)));
+  var icoTone = !d.sampled_ok || d.is_unavailable
+    ? 'gray'
+    : (d.is_bypass || s.bypass_or_missing_count > 0 || (d.netd_low16_known && !d.netd_low16_protected) ? 'orange' : 'blue');
+  return '<button type="button" class="row" data-dpv-act="sheet" data-dpv-diag-row="1">' +
+    gi(icoTone, 'gauge') +
+    '<span class="tx"><div class="t">每台设备限速生效明细</div><div class="s">' + sub + '</div></span>' +
+    '<span class="hint-a">查看明细</span></button>';
+}
+
+// 挂点核验和映射计数取自不同读回。旧接口只有 attached，无法证明双向绑定。
+function dpvClsactState(d) {
+  var bpf = d.bpf_maps, reason = bpf.clsact_reason;
+  if (!d.sampled_ok || d.is_unavailable) return { label: d.is_unavailable ? '不可读' : '待采样', cls: 'is-muted' };
+  if (!d.hotspot_active || reason === 'not_applicable') return { label: '热点未开启', cls: 'is-muted' };
+  if (bpf.clsact_attached) return { label: '双向挂载已核验', cls: 'is-ok' };
+  if (bpf.clsact_check_available === true) {
+    if (reason === 'not_attached') {
+      var standby = (d.offload_guard.mode || 'auto') === 'auto' && d.summary.controlled_devices === 0 &&
+        !d.is_bypass && !setHasActiveControlPolicy();
+      return standby ? { label: '自动按需待命', cls: 'is-muted' } : { label: '未挂载', cls: 'is-warn' };
+    }
+    if (reason === 'egress_degraded') return { label: '出口分流降级', cls: 'is-warn' };
+    if (reason === 'binding_mismatch') return { label: '映射绑定不符', cls: 'is-warn' };
+    if (reason === 'map_missing') return { label: '缺少分流映射', cls: 'is-warn' };
+  }
+  var cause = reason === 'iface_changed' ? '接口已切换' : reason === 'iface_unavailable' ? '热点接口不可读' :
+    reason === 'map_unreadable' ? '映射不可读' : reason === 'binding_unavailable' ? '映射绑定待核验' :
+    reason === 'netlink_unavailable' ? '内核接口不可读' : '挂载待核验';
+  return { label: cause, cls: 'is-muted' };
+}
+
+function dpvRenderCardHtml(data, isBusy) {
+  var d = dpvNormalize(data || DPV_STATE.lastData, DPV_STATE.leakEnabled);
+  var sum = d.summary;
+  var bpf = d.bpf_maps;
+  var off = d.offload_guard;
+  var sampled = Boolean(d.sampled_ok);
+  var kpiReady = sampled && !d.is_unavailable;
+  var markLayout = d.mark_layout;
+  var low16Known = Boolean(d.netd_low16_known);
+  var low16Protected = Boolean(d.netd_low16_protected);
+
+  var hsStandby = kpiReady && !d.hotspot_active;
+  var guardModeEff = off.mode || (typeof S === 'object' && S && S.cfg && S.cfg.clsact_bpf_mode) || 'auto';
+  var autoNoPolicyIdle = kpiReady && d.hotspot_active && guardModeEff === 'auto' && sum.controlled_devices === 0 && !setHasActiveControlPolicy() && !d.is_bypass;
+
+  var degraded = off.clsact === 'degraded' || off.clsact === 'failed' || off.hwnat === 'failed' || off.hwnat === 'detected_no_knob';
+  var offloadHealthy = kpiReady && !d.is_bypass && !degraded && offloadGuardTakenOver(off);
+  var hwnatLabel = !kpiReady ? '硬件加速 · ' + (d.is_unavailable ? '不可读' : '待检验') :
+    hsStandby ? '热点未开启 · 待机' :
+    d.is_bypass ? '检测到硬件加速旁路风险' :
+    degraded ? '硬件加速控制受限，请核验' :
+    offloadHealthy ? '已报告慢路径或硬件开关介入' :
+    autoNoPolicyIdle ? '无活跃策略 · 自动待命' :
+    off.tether_offload_disabled ? '系统开关已设置，实际状态未确认' : '硬件加速状态未确认';
+
+  var fwmarkBadgeCls = !kpiReady || !low16Known ? '' : (low16Protected ? 'dpv-chip-ok' : (hsStandby ? '' : 'dpv-chip-warn'));
+  var fwmarkBadgeText = !kpiReady || !low16Known
+    ? '系统网络标记隔离（' + (d.is_unavailable ? '不可读' : (hsStandby ? '热点待机' : '待检验')) + '）'
+    : (low16Protected
+        ? '保留系统路由标记位 (' + dpvEsc(d.fwmark_mask) + ')'
+        : '存在标记冲突 (' + dpvEsc(markLayout || '未保护') + ')');
+
+  var hasAnomaly = kpiReady && !hsStandby && (d.is_bypass || sum.bypass_or_missing_count > 0);
+  var repairBtnCls = hasAnomaly ? 'dpv-btn dpv-btn-warn press' : 'dpv-btn dpv-btn-secondary press';
+  var runLabel = isBusy && !DPV_STATE.resyncing && !DPV_STATE.guardSwitching ? '正在检验限速通道…' : '立即重新检验';
+  var repairLabel = isBusy && DPV_STATE.resyncing ? '正在修复限速规则…' : '一键修复限速';
+
+  var mapsKnown = bpf.bpf_map_readable === true;
+  var mapNote = !kpiReady ? (d.is_unavailable ? '不可读' : '待采样') :
+    hsStandby ? '热点未开启' : !mapsKnown ? (bpf.bpf_map_readable === false ? '映射不可读' : '映射状态未确认') : '';
+  var clsact = dpvClsactState(d);
+  var clsactTxt = clsact.label + (clsact.cls === 'is-ok' && mapsKnown ? ' · ' + dpvInt(bpf.mac_mark_entries) + ' 项' : '');
+  var ifbCls = mapNote ? 'is-muted' : (bpf.ifb_redirect_prio2 ? 'is-ok' : 'is-warn');
+  var ifbTxt = mapNote || (bpf.ifb_redirect_prio2 ? '就绪 · ' : '待核验 · ') + dpvInt(bpf.ip_mark_entries) + ' 项';
+  // 系统 tether_limit 与 HNC 分流映射不是同一个读取结果。
+  var tlNote = !kpiReady || hsStandby ? mapNote :
+    bpf.tether_limit_readable === false ? 'tether_limit 不可读' :
+    bpf.tether_bpf_detected === false ? '未检测到 tether BPF' :
+    bpf.tether_limit_readable !== true ? 'tether_limit 待核验' : '';
+  var tlCls = tlNote ? 'is-muted' : bpf.tether_limit_zeroed ? 'is-ok' : 'is-warn';
+  var tlTxt = tlNote || (bpf.tether_limit_zeroed ? '已观察到清零' : autoNoPolicyIdle ? '按需待命' : '未清零，请核验');
+
+  return (
+    '<div class="dpv-inline-wrap" id="dpv-settings-card" aria-label="限速队列核验">' +
+    '  <div class="dpv-plain-intro">' +
+    '核对限速队列与过包计数。硬件加速可能影响观测，请结合客户端测速确认上下行效果。' +
+    (sampled ? ' <span class="note">（热点接口 ' + dpvEsc(d.iface && d.iface !== '—' ? d.iface : '未绑定接口') + ' · 检验时间 ' + dpvEsc(d.checked_at_str) + '）</span>' : '') +
+    '  </div>' +
+    '  <div class="dpv-kpi-grid">' +
+    '    <div class="dpv-kpi-cell">' +
+    '      <span class="dpv-kpi-num">' + (kpiReady ? dpvInt(sum.controlled_devices) : '—') + '</span>' +
+    '      <span class="dpv-kpi-label">已设限速设备</span>' +
+    '    </div>' +
+    '    <div class="dpv-kpi-cell ' + (kpiReady ? 'is-hit' : '') + '">' +
+    '      <span class="dpv-kpi-num">' + (kpiReady ? dpvInt(sum.hitting_count) : '—') + '</span>' +
+    '      <span class="dpv-kpi-label">队列命中</span>' +
+    '    </div>' +
+    '    <div class="dpv-kpi-cell ' + (kpiReady ? 'is-idle' : '') + '">' +
+    '      <span class="dpv-kpi-num">' + (kpiReady ? dpvInt(sum.idle_count) : '—') + '</span>' +
+    '      <span class="dpv-kpi-label">空闲待命</span>' +
+    '    </div>' +
+    '    <div class="dpv-kpi-cell ' + (hasAnomaly ? 'is-alert' : '') + '">' +
+    '      <span class="dpv-kpi-num">' + (kpiReady ? dpvInt(sum.bypass_or_missing_count) : '—') + '</span>' +
+    '      <span class="dpv-kpi-label">绕过/失效异常</span>' +
+    '    </div>' +
+    '  </div>' +
+    '  <p class="dpv-verdict-line">' + dpvEsc(sum.headline) + '</p>' +
+    (d.guard_notice ? '<div class="note warn">' + dpvEsc(d.guard_notice) + '</div>' : '') +
+    dpvRenderBypassOrUnavailBoxHtml(d, isBusy) +
+    '  <div class="dpv-actions">' +
+    '    <button type="button" class="dpv-btn dpv-btn-primary press" data-dpv-act="run"' + (isBusy ? ' disabled' : '') + '>' +
+    DPV_ICONS.runVerify +
+    '<span>' + runLabel + '</span>' +
+    '    </button>' +
+    '    <button type="button" class="' + repairBtnCls + '" data-dpv-act="repair"' + (isBusy ? ' disabled' : '') + '>' +
+    DPV_ICONS.repair +
+    '<span>' + repairLabel + '</span>' +
+    '    </button>' +
+    '    <button type="button" class="dpv-btn dpv-btn-secondary press" data-dpv-act="sheet">' +
+    DPV_ICONS.counters +
+    '<span>查看每台设备详情</span>' +
+    '    </button>' +
+    '  </div>' +
+    '  <details class="v6-adv-fold dpv-tech-fold">' +
+    '    <summary><span>底层内核队列与硬件加速技术指标</span><span class="v6-adv-r"><span>开发者详情</span></span></summary>' +
+    '    <div class="v6-adv-body">' +
+    '      <div class="dpv-tag-strip">' +
+    '        <span class="dpv-chip ' + (kpiReady ? 'dpv-chip-primary' : '') + '">' + dpvEsc(d.engine_label) + '</span>' +
+    '        <span class="dpv-chip ' + fwmarkBadgeCls + '">' + DPV_ICONS.fwmark + '<span>' + fwmarkBadgeText + '</span></span>' +
+    '        <span class="dpv-chip ' + (!kpiReady || hsStandby ? '' : (offloadHealthy ? 'dpv-chip-ok' : 'dpv-chip-warn')) + '">' + dpvEsc(hwnatLabel) + '</span>' +
+    '      </div>' +
+    '      <div class="dpv-bpf-grid" role="list" aria-label="底层模块状态">' +
+    '        <div class="dpv-bpf-item" role="listitem">' +
+    '          <span class="dpv-bpf-name">双向标记挂点 (clsact)</span>' +
+    '          <span class="dpv-bpf-val ' + clsact.cls + '">' +
+    clsactTxt +
+    '          </span>' +
+    '        </div>' +
+    '        <div class="dpv-bpf-item" role="listitem">' +
+    '          <span class="dpv-bpf-name">上行重定向队列 (ifb0)</span>' +
+    '          <span class="dpv-bpf-val ' + ifbCls + '">' +
+    ifbTxt +
+    '          </span>' +
+    '        </div>' +
+    '        <div class="dpv-bpf-item" role="listitem">' +
+    '          <span class="dpv-bpf-name">防加速绕过开关 (tether_limit)</span>' +
+    '          <span class="dpv-bpf-val ' + tlCls + '">' +
+    tlTxt +
+    '          </span>' +
+    '        </div>' +
+    '      </div>' +
+    '    </div>' +
+    '  </details>' +
+    '</div>'
+  );
+}
+
+function dpvRenderSettingsSlotHtml() {
+  return '<div id="dpv-settings-mount" data-dpv-mount="1">' + dpvRenderCardHtml(DPV_STATE.lastData, DPV_STATE.loading) + '</div>';
+}
+
+// HNC-02: 黑名单联查诊断提示 —— 规则就绪 ≠ 真实流量命中, 缺失/不可读必须说清楚。
+function dpvBlacklistHintHtml(dev) {
+  var code = dpvStr(dev && dev.reason_code, '');
+  var ev = dpvStr(dev && dev.evidence, '');
+  var line;
+  if (code === 'blacklist_v4_only') {
+    line = '仅 IPv4 侧全量阻断规则就绪，IPv6 侧不适用（按单栈显示）';
+  } else if (ev === 'rule_ready') {
+    line = '双栈 HNC_CTRL 全量阻断规则已挂接就绪 —— 规则就绪 ≠ 真实流量命中（真实命中需看内核规则计数器）';
+  } else if (dev && dev.verdict === 'unavailable') {
+    line = '防火墙规则不可读，无法核验黑名单阻断状态（不伪报生效）';
+  } else {
+    line = '黑名单未形成有效全量阻断，请点击「一键修复限速」重新下发双栈规则';
+  }
+  return '<div class="dpv-dev-fix">黑名单联查：' + dpvEsc(line) +
+    (code ? '（原因码：' + dpvEsc(code) + '）' : '') + '</div>';
+}
+
+function dpvRenderDeviceItemHtml(dev, iface) {
+  var unavailable = dev.verdict === 'unavailable' || dev.reason_code === 'pending_sync' || dev.reason_code === 'offline' || dev.limit_pending_sync || dev.evidence === 'rule_ready';
+  var downUnavailable = unavailable && !(dev.up_unavailable && dev.down_observed_ready);
+  var upUnavailable = unavailable || dev.up_unavailable;
+  var noDelta = dev.reason_code === 'baseline';
+  var subHtml = '';
+  if (dev.app_classes && dev.app_classes.length > 0) {
+    var rows = '';
+    for (var i = 0; i < dev.app_classes.length; i++) {
+      var sub = dev.app_classes[i];
+      var dotCls = sub.verdict === 'missing_class' ? 'is-err' : (sub.verdict === 'hit' ? 'is-hit' : 'is-idle');
+      var obsTxt = sub.verdict === 'unavailable' ? '采样未就绪' : sub.observed_kbps_ready ? '采样 ' + dpvObsRate(sub.observed_kbps) : sub.class_present === false ? '队列缺失' : '采样未就绪';
+      rows +=
+        '<div class="dpv-subapp-row">' +
+        '  <div class="dpv-subapp-main">' +
+        '    <span class="dpv-subapp-dot ' + dotCls + '"></span>' +
+        '    <span class="dpv-subapp-name">' + dpvEsc(sub.app_label) + '</span>' +
+        '    <span class="dpv-mono-tag">' + dpvEsc(sub.class_id) + ' ← ' + dpvEsc(sub.parent_class_id) + '</span>' +
+        '<span class="dpv-tier-tag">' + dpvEsc(obsTxt) + '</span>' +
+        '  </div>' +
+        '  <div class="dpv-subapp-metrics">' +
+        '    <span>限速 ' + dpvEsc(dpvRateMbps(sub.down_limit_mbps)) + '</span>' +
+        (sub.verdict === 'unavailable' || sub.class_present === false ? '<span>队列统计不可用</span>' :
+        '    <span>累计 ' + dpvEsc(dpvBytes(sub.sent_bytes)) + ' <em>(' + (noDelta ? '—' : dpvEsc(dpvDeltaBytes(sub.delta_bytes))) + ')</em></span>' +
+        '    <span>整形 ' + dpvInt(sub.overlimits) + ' / 丢包 ' + dpvInt(sub.drops) + dpvEsc(dpvQueueText(sub.queue), '') + '</span>') +
+        '  </div>' +
+        '</div>';
+    }
+    var parentNote = (dev.class_id && dev.class_id !== '—')
+      ? '归位挂载于设备类 ' + dpvEsc(dev.class_id) + ' 下'
+      : '挂载于根类 1:1 下';
+    subHtml =
+      '<div class="dpv-subapps">' +
+      '  <div class="dpv-subapps-hd">单应用 HTB 子类命中明细（' + parentNote + '）</div>' +
+      rows +
+      '</div>';
+  }
+
+  var downObs = dev.down_observed_ready ? dpvObsRate(dev.down_observed_kbps) : '采样未就绪';
+  var upObs = dev.up_observed_ready ? dpvObsRate(dev.up_observed_kbps) : '采样未就绪';
+  if (dev.limit_pending_sync || dev.reason_code === 'pending_sync') upObs = downObs = '规则待同步';
+  else if (dev.reason_code === 'offline') upObs = downObs = '设备离线';
+  else if (dev.reason_code === 'police_counter_unavailable') upObs = '上行 police 规则已核对，计数不可读';
+  else if (dev.reason_code === 'netem_down_only') upObs = '弱网仅确认下行';
+  else if (dev.reason_code === 'sqm_down_only') upObs = '低延迟仅确认下行';
+  else if (dev.reason_code === 'uplink_pending') upObs = '上行目标已保留，待同步';
+  else if (dev.reason_code === 'baseline') upObs = downObs = '首次采样，等待复测';
+  else if (dev.limit_apply_mode === 'down_only') upObs = '仅下行，上行目标待同步';
+  if (dev.delay_pending_sync) downObs += ' · 弱网待同步';
+  else if (dev.delay_apply_mode === 'egress_only') downObs += ' · 弱网仅下行';
+
+  return (
+    '<article class="dpv-dev-card">' +
+    '  <div class="dpv-dev-top">' +
+    '    <div>' +
+    '      <div class="dpv-dev-name">' + dpvEsc(dev.name) + (dev.online ? '' : ' · 离线') + '</div>' +
+    '      <div class="dpv-dev-addr">' + dpvEsc(dev.mac) + ' · ' + dpvEsc(dev.ip) + '</div>' +
+    '    </div>' +
+    '    <span class="dpv-status-badge ' + dev.status_cls + '">' + dpvEsc(dev.status_label) + '</span>' +
+    '  </div>' +
+    '  <div class="dpv-dev-meta">' +
+    (dev.class_id && dev.class_id !== '—' ? '<span class="dpv-mono-tag">HTB ' + dpvEsc(dev.class_id) + ' (mid=' + dpvInt(dev.mark_id) + ')</span>' : '') +
+    (dev.mark_hex && dev.mark_hex !== '—' ? '<span class="dpv-mono-tag">Mark ' + dpvEsc(dev.mark_hex) + '</span>' : '') +
+    '    <span class="dpv-mono-tag">限速 ↓' + dpvEsc(dpvRateMbps(dev.down_limit_mbps)) + ' / ↑' + dpvEsc(dpvRateMbps(dev.up_limit_mbps)) + '</span>' +
+    (dev.down_calibrated_kbps ? '<span class="dpv-mono-tag">校准后下行 ' +
+      dpvEsc(dpvRateMbps(dev.down_calibrated_kbps / 1000)) + '（' + dpvInt(dev.down_scale_percent) + '%）</span>' : '') +
+    (dev.down_kernel_ceil_kbps || dev.up_kernel_ceil_kbps ? '<span class="dpv-mono-tag">内核上限 ↓' +
+      (dev.down_kernel_ceil_kbps ? dpvObsRate(dev.down_kernel_ceil_kbps) : '—') + ' / ↑' +
+      (dev.up_kernel_ceil_kbps ? dpvObsRate(dev.up_kernel_ceil_kbps) : '—') + '</span>' : '') +
+    (dev.app_qos ? '<span class="dpv-mono-tag is-quic">三档 fq_codel QoS</span>' : '') +
+    (dev.blacklisted ? '<span class="dpv-mono-tag">双栈 MAC 黑名单</span>' : '') +
+    '  </div>' +
+    '  <div class="dpv-counter-pair">' +
+    '    <div class="dpv-counter-box">' +
+    '      <div class="dpv-counter-label">下行 HTB 队列 (' + dpvEsc(iface && iface !== '—' ? iface : '未绑定接口') + ' egress' + (downObs ? ' · ' + dpvEsc(downObs) : '') + ')</div>' +
+    '      <div class="dpv-counter-bytes">' +
+    '        <strong>' + (downUnavailable ? '—' : dpvEsc(dpvBytes(dev.down_sent_bytes))) + '</strong>' +
+    '        <span class="dpv-delta">' + (noDelta || downUnavailable ? '—' : dpvEsc(dpvDeltaBytes(dev.down_delta_bytes))) + '</span>' +
+    '      </div>' +
+    '      <div class="dpv-counter-sub">' + (downUnavailable ? '队列统计不可用' : 'overlimits ' + dpvInt(dev.down_overlimits) + ' · drops ' + dpvInt(dev.down_drops) + (dev.down_delta_drops > 0 ? ' (+' + dpvInt(dev.down_delta_drops) + ')' : '') + dpvEsc(dpvQueueText(dev.down_queue))) + '</div>' +
+    '    </div>' +
+    '    <div class="dpv-counter-box">' +
+    '      <div class="dpv-counter-label">上行 HTB 队列 (ifb0 / clsact' + (upObs ? ' · ' + dpvEsc(upObs) : '') + ')</div>' +
+    '      <div class="dpv-counter-bytes">' +
+    '        <strong>' + (upUnavailable ? '—' : dpvEsc(dpvBytes(dev.up_sent_bytes))) + '</strong>' +
+    '        <span class="dpv-delta">' + (noDelta || upUnavailable ? '—' : dpvEsc(dpvDeltaBytes(dev.up_delta_bytes))) + '</span>' +
+    '      </div>' +
+    '      <div class="dpv-counter-sub">' + (upUnavailable ? '队列统计不可用' : 'overlimits ' + dpvInt(dev.up_overlimits) + ' · drops ' + dpvInt(dev.up_drops) + (dev.up_delta_drops > 0 ? ' (+' + dpvInt(dev.up_delta_drops) + ')' : '') + dpvEsc(dpvQueueText(dev.up_queue))) + '</div>' +
+    '    </div>' +
+    '  </div>' +
+    (dev.reason ? '<div class="dpv-dev-reason">' + dpvEsc(dev.reason) + '</div>' : '') +
+    (dev.fix ? '<div class="dpv-dev-fix">修复建议：' + dpvEsc(dev.fix) + '</div>' : '') +
+    (dev.blacklisted ? dpvBlacklistHintHtml(dev) : '') +
+    (dev.guidance_paths && dev.guidance_paths.length ? '<div class="dpv-dev-fix">' + dev.guidance_paths.map(function (gp) { return '<div>' + dpvEsc(gp) + '</div>'; }).join('') + '</div>' : '') +
+    subHtml +
+    '</article>'
+  );
+}
+
+function dpvIsLeakToggleOn(normData, explicitArg) {
+  var glk = normData && normData.goroutineleak;
+  if (normData && normData.sampled_ok && glk && glk.sampled) {
+    if (glk.trigger === 'diag_flag_file' || !DPV_STATE.leakUserToggled) {
+      return true;
+    }
+  }
+  if (explicitArg && glk && glk.sampled) {
+    return true;
+  }
+  return Boolean(DPV_STATE.leakEnabled);
+}
+
+function dpvRenderSheetContentHtml(data, isBusy) {
+  var explicitArg = Boolean(data && data !== DPV_STATE.lastData);
+  var d = dpvNormalize(data || DPV_STATE.lastData, DPV_STATE.leakEnabled);
+  var sampled = Boolean(d.sampled_ok);
+  var bpf = d.bpf_maps;
+  var sum = d.summary;
+  var glk = d.goroutineleak;
+  var leakOn = dpvIsLeakToggleOn(d, explicitArg);
+
+  var devListHtml = '';
+  if (!sampled) {
+    devListHtml =
+      '<div class="dpv-empty">' +
+      '尚未读取数据：请点击上方「刷新实时数据」或「一键修复限速」，查看每台设备的限速通道实时流量。' +
+      '</div>';
+  } else if (d.is_unavailable && !d.devices.some(function (dev) { return dev.up_unavailable && dev.down_observed_ready; })) {
+    devListHtml =
+      '<div class="dpv-empty">' +
+      '数据面核验暂不可读：' + dpvEsc(d.unavailable_reason || '未能读取内核 HTB / Netlink 队列状态') +
+      (d.reason_code ? '（' + dpvEsc(d.reason_code) + '）' : '') +
+      '</div>';
+  } else if (d.devices.length === 0) {
+    devListHtml =
+      '<div class="dpv-empty">' +
+      '目前还没有给任何热点设备设置限速、应用优先级或拉黑。给任意设备开启限速后，这里会实时展示它的限速生效流量与状态。' +
+      '</div>';
+  } else {
+    for (var i = 0; i < d.devices.length; i++) {
+      devListHtml += dpvRenderDeviceItemHtml(d.devices[i], d.iface);
+    }
+  }
+
+  var leakErr = glk.status === 'error';
+  var leakUnsupported = (glk.sampled && !glk.supported) || glk.status === 'unsupported';
+  var leakBadgeCls = !leakOn
+    ? 'dpv-pill-info'
+    : (leakErr || leakUnsupported)
+      ? 'dpv-pill-warn'
+      : (glk.leaked_count > 0 || glk.status === 'leak_detected')
+        ? 'dpv-pill-danger'
+        : glk.sampled
+          ? 'dpv-pill-ok'
+          : 'dpv-pill-info';
+  var leakBadgeTxt = !leakOn
+    ? '按需待命'
+    : leakErr
+      ? '采样异常'
+      : leakUnsupported
+        ? '运行时不支持'
+        : (glk.leaked_count > 0 || glk.status === 'leak_detected')
+          ? '发现异常 ' + dpvInt(glk.leaked_count)
+          : glk.sampled
+            ? '运行流畅（无卡死）'
+            : '待检测';
+
+  var stacksHtml = '';
+  if (leakOn && glk.preview_stacks && glk.preview_stacks.length > 0) {
+    stacksHtml = '<pre class="dpv-leak-stacks">' + dpvEsc(glk.preview_stacks.join('\n\n')) + '</pre>';
+  }
+
+  var leakDescText = (leakOn && glk.sampled)
+    ? ((leakErr || leakUnsupported)
+        ? '后台任务共 ' + dpvInt(glk.total_goroutines) + ' 个 · 耗时 ' + dpvInt(glk.duration_ms) + ' ms — ' + dpvEsc(glk.message)
+        : '后台任务共 ' + dpvInt(glk.total_goroutines) + ' 个 · 卡住泄漏 ' + dpvInt(glk.leaked_count) + ' 个 · 耗时 ' + dpvInt(glk.duration_ms) + ' ms — ' + dpvEsc(glk.message))
+    : dpvEsc(glk.message);
+
+  var quicTxt = d.ipv6_quic_controlled ? '已上报 IPv6 QUIC 策略，效果待核验' : 'IPv6 QUIC 策略待核验';
+  var mapTxt = bpf.bpf_map_readable === true
+    ? 'BPF mac_mark ' + dpvInt(bpf.mac_mark_entries) + ' 项 / ip_mark ' + dpvInt(bpf.ip_mark_entries) + ' 项'
+    : 'BPF 映射不可读或未上报';
+  var plainSummaryLine = !sampled
+    ? '点击下方「刷新实时数据」即可核对每台限速设备的流量是否真正经过限速通道。'
+    : (d.is_unavailable
+        ? ('暂不可读：' + dpvEsc(d.unavailable_reason || '未能读取内核队列状态'))
+        : (d.is_bypass
+            ? '热点硬件加速可能绕过限速队列，请参考下方双路径指引处理'
+            : bpf.bpf_map_readable !== true ? 'BPF 映射不可读或未上报，无法确认分流项数'
+            : (!d.netd_low16_known
+                ? ('路由标记状态待上报 · 已登记设备地址 ' + dpvInt(bpf.mac_mark_entries) + ' 项 / IP ' + dpvInt(bpf.ip_mark_entries) + ' 项')
+                : (d.netd_low16_protected
+                    ? '已保留路由标记低 16 位 · ' + quicTxt + ' · 已登记设备地址 ' + dpvInt(bpf.mac_mark_entries) + ' 项 / IP ' + dpvInt(bpf.ip_mark_entries) + ' 项'
+                    : '检测到限速标记可能与手机系统网络冲突，建议点击下方「一键修复限速」自动恢复'))));
+
+  var pipeMaskLine = !sampled || d.is_unavailable || !d.netd_low16_known
+    ? '等待后端上报正交 fwmark 掩码状态'
+    : (d.netd_low16_protected
+        ? '设备标记 <code>0x00800000 | (mid &lt;&lt; 16)</code>（如 mid=1 → <code>0x00810000</code>，mid=5 → <code>0x00850000</code>），掩码 <code>' + dpvEsc(d.fwmark_mask) + '</code>，低 16 位 <code>0x0000ffff</code> 完整保留给 Android netd 策略路由'
+        : '检测到低 16 位 netd 掩码冲突 (' + dpvEsc(d.mark_layout) + ')，建议点击「一键修复限速」恢复 <code>0xffff0000</code> 正交掩码保护');
+
+  var hasAnomaly = sampled && !d.is_unavailable && (d.is_bypass || sum.bypass_or_missing_count > 0);
+
+  // HNC-02: 黑名单联查汇总行(规则就绪 / 仅 IPv4 / 缺失 / 不可读 分开报)。
+  var blacklistLine = '';
+  if (sampled && d.blacklist && d.blacklist.total > 0) {
+    var bl = d.blacklist;
+    blacklistLine = '<div class="dpv-dev-fix">黑名单联查：共 ' + dpvInt(bl.total) + ' 台 · 双栈规则就绪 ' + dpvInt(bl.rule_ready) + ' 台' +
+      (bl.v4_only > 0 ? ' · 仅 IPv4 就绪 ' + dpvInt(bl.v4_only) + ' 台' : '') +
+      (bl.missing > 0 ? ' · 阻断规则缺失 ' + dpvInt(bl.missing) + ' 台' : '') +
+      (bl.unavailable > 0 ? ' · 防火墙不可读 ' + dpvInt(bl.unavailable) + ' 台' : '') +
+      '。规则就绪 ≠ 真实流量命中。</div>';
+  }
+  var sheetRepairCls = 'dpv-btn dpv-btn-compact press' + (hasAnomaly ? ' dpv-btn-warn' : '');
+
+  return (
+    '<div class="dpv-sheet-body" id="dpv-sheet-root">' +
+    '  <div class="dpv-pipe-banner">' +
+    '    <div><strong>当前通道状态：</strong>' + plainSummaryLine + '</div>' +
+    '    <details class="v6-adv-fold" style="margin-top:8px"><summary>底层技术参数（开发者）</summary>' +
+    '      <div class="v6-adv-body" style="gap:4px;padding-top:6px">' +
+    '        <div><strong>正交位域契约：</strong>' + pipeMaskLine + '</div>' +
+    '        <div><strong>clsact 核验：</strong>' + dpvClsactState(d).label + ' · ' + quicTxt + '</div>' +
+    '        <div><strong>采集引擎状态：</strong>' + (sampled && !d.is_unavailable ? dpvEsc(d.engine_label) + ' · ' + mapTxt : (d.is_unavailable ? '暂不可读' : '尚未采样核验')) + '</div>' +
+    '      </div>' +
+    '    </details>' +
+    '  </div>' +
+    (d.guard_notice ? '<div class="note warn">' + dpvEsc(d.guard_notice) + '</div>' : '') +
+    dpvRenderBypassOrUnavailBoxHtml(d, isBusy) +
+    '  <div class="dpv-leak-box">' +
+    '    <div class="dpv-leak-row">' +
+    '      <div class="dpv-leak-info">' +
+    '        <div class="dpv-leak-title">' +
+    DPV_ICONS.leakScan +
+    '<span>后台服务卡死自检（协程泄漏扫描）</span>' +
+    '<span class="dpv-pill ' + leakBadgeCls + '">' + dpvEsc(leakBadgeTxt) + '</span>' +
+    '        </div>' +
+    '        <div class="dpv-leak-desc">' +
+    leakDescText +
+    '        </div>' +
+    '      </div>' +
+    '      <button type="button" role="switch" aria-checked="' + (leakOn ? 'true' : 'false') + '" class="dpv-switch ' + (leakOn ? 'is-on' : '') + '" data-dpv-act="toggle-leak" aria-label="切换后台服务卡死自检">' +
+    '        <span class="dpv-switch-knob"></span>' +
+    '      </button>' +
+    '    </div>' +
+    stacksHtml +
+    '  </div>' +
+    '  <div class="dpv-sheet-toolbar">' +
+    '    <span class="dpv-sheet-count">已设限速设备明细（' + (!sampled ? '尚未检验' : (d.is_unavailable ? '状态不可读' : ('共 ' + dpvInt(d.devices.length) + ' 台 · 单应用规则 ' + dpvInt(sum.app_classes_total) + ' 个'))) + '）</span>' +
+    '    <div class="dpv-sheet-actions">' +
+    '      <button type="button" class="' + sheetRepairCls + '" data-dpv-act="repair"' + (isBusy ? ' disabled' : '') + '>' +
+    DPV_ICONS.repair +
+    '<span>' + (isBusy && DPV_STATE.resyncing ? '修复中…' : '一键修复限速') + '</span>' +
+    '      </button>' +
+    '      <button type="button" class="dpv-btn dpv-btn-compact press" data-dpv-act="run"' + (isBusy ? ' disabled' : '') + '>' +
+    DPV_ICONS.runVerify +
+    '<span>' + (isBusy && !DPV_STATE.resyncing && !DPV_STATE.guardSwitching ? '读取中…' : '刷新实时数据') + '</span>' +
+    '      </button>' +
+    '    </div>' +
+    '  </div>' +
+    blacklistLine +
+    '  <div class="dpv-dev-list">' +
+    devListHtml +
+    '  </div>' +
+    '</div>'
+  );
+}
+
+function dpvRenderSelfCheckSummaryHtml(data) {
+  var d = dpvNormalize(data || DPV_STATE.lastData, DPV_STATE.leakEnabled);
+  var sum = d.summary;
+  var sampled = Boolean(d.sampled_ok);
+  var maskTxt = !d.netd_low16_known
+    ? '标记隔离待核验'
+    : (d.netd_low16_protected
+        ? '与系统路由互不冲突'
+        : '存在系统网络标记冲突 (' + dpvEsc(d.mark_layout || '未保护') + ')');
+  var titleTxt = !sampled
+    ? '限速队列核验：待检验'
+    : (d.is_unavailable
+        ? '限速队列核验：暂不可读'
+        : !d.hotspot_active
+          ? '限速队列核验：热点待机省电中'
+          : (d.is_bypass
+              ? '限速队列核验：疑似系统加速绕过限速队列'
+              : ('限速队列核验：' + dpvEsc(sum.sample_text))));
+  var subTxt = !sampled
+    ? '点击右侧「核验明细」查看每台设备的限速过包情况'
+    : (d.is_unavailable
+        ? dpvEsc(d.unavailable_reason || '未能读取内核队列状态')
+        : !d.hotspot_active
+          ? '热点未开启 · 待机无需挂载内核限速队列'
+          : (d.is_bypass
+              ? '热点硬件加速可能绕过限速队列 · 点击右侧查看双路径指引与一键兜底'
+              : (maskTxt + ' · ' + 'clsact ' + dpvClsactState(d).label)));
+  return (
+    '<div class="dpv-selfcheck-bar" data-dpv-selfcheck="1">' +
+    '  <div class="dpv-selfcheck-left">' +
+    DPV_ICONS.dataplane +
+    '    <div>' +
+    '      <div class="dpv-selfcheck-title">' + titleTxt + '</div>' +
+    '      <div class="dpv-selfcheck-sub">' + subTxt + '</div>' +
+    '    </div>' +
+    '  </div>' +
+    '  <button type="button" class="dpv-btn dpv-btn-compact press" data-dpv-act="sheet">核验明细</button>' +
+    '</div>'
+  );
+}
+
+function dpvRefreshRenderedViews() {
+  if (typeof document === 'undefined') return;
+  var mountEl = document.getElementById('dpv-settings-mount') || document.querySelector('[data-dpv-mount]');
+  if (mountEl) {
+    var openTech = !!mountEl.querySelector('.dpv-tech-fold[open]');
+    mountEl.innerHTML = dpvRenderCardHtml(DPV_STATE.lastData, DPV_STATE.loading);
+    if (openTech) {
+      var tf = mountEl.querySelector('.dpv-tech-fold');
+      if (tf) tf.open = true;
+    }
+    var scardEl = document.querySelector('.scard[data-foldkey="scard-dpv"]');
+    if (scardEl && DPV_STATE.lastData && DPV_STATE.lastData.sampled_ok) {
+      var dn = dpvNormalize(DPV_STATE.lastData, DPV_STATE.leakEnabled);
+      var subEl = scardEl.querySelector('.scard-h small');
+      var bdgEl = document.getElementById('dpv-scard-badge');
+      var status = dpvSummaryState(dn);
+      if (subEl) subEl.textContent = status.sub;
+      if (bdgEl) {
+        bdgEl.className = 'badge ' + status.cls;
+        bdgEl.textContent = status.text;
+      }
+    }
+  }
+  var sheetRoot = document.getElementById('dpv-sheet-root');
+  if (sheetRoot && sheetRoot.parentNode) {
+    var openSheetAdv = !!sheetRoot.querySelector('.v6-adv-fold[open]');
+    var html = dpvRenderSheetContentHtml(DPV_STATE.lastData, DPV_STATE.loading);
+    if (typeof morphOuter === 'function') {
+      morphOuter(sheetRoot, html);
+    } else {
+      sheetRoot.outerHTML = html;
+    }
+    if (openSheetAdv) {
+      var newRoot = document.getElementById('dpv-sheet-root');
+      var af = newRoot && newRoot.querySelector('.v6-adv-fold');
+      if (af) af.open = true;
+    }
+  }
+  var diagRows = document.querySelectorAll('[data-dpv-diag-row]');
+  for (var j = 0; j < diagRows.length; j++) {
+    var rowHtml = dpvDiagRowHtml();
+    if (typeof morphOuter === 'function') {
+      morphOuter(diagRows[j], rowHtml);
+    } else {
+      diagRows[j].outerHTML = rowHtml;
+    }
+  }
+  var scBars = document.querySelectorAll('[data-dpv-selfcheck]');
+  for (var i = 0; i < scBars.length; i++) {
+    var barHtml = dpvRenderSelfCheckSummaryHtml(DPV_STATE.lastData);
+    if (typeof morphOuter === 'function') {
+      morphOuter(scBars[i], barHtml);
+    } else {
+      scBars[i].outerHTML = barHtml;
+    }
+  }
+}
+
+function dpvOpenSheet() {
+  var title = '每台设备限速生效明细';
+  var contentHtml = dpvRenderSheetContentHtml(DPV_STATE.lastData, DPV_STATE.loading);
+  if (typeof sheet === 'function' && typeof document !== 'undefined' && document.getElementById('sheet')) {
+    sheet(
+      '<h3>' + dpvEsc(title) + '</h3>' +
+      '<div class="sub">查看每台设备上下行队列计数与硬件加速旁路风险</div>' +
+      contentHtml +
+      '<button type="button" class="btn sec wide press" data-close style="margin-top:12px">关闭</button>',
+      { tall: true, kind: 'dpv', onClose: function () { DPV_STATE.sheetOpen = false; } }
+    );
+    DPV_STATE.sheetOpen = true;
+    return;
+  }
+  DPV_STATE.sheetOpen = true;
+}
+
+function dpvSetOffloadGuardAlways() {
+  if (DPV_STATE.loading) return Promise.resolve(DPV_STATE.lastData);
+  var mySeq = ++DPV_STATE.seq;
+  DPV_STATE.loading = true;
+  DPV_STATE.resyncing = false;
+  DPV_STATE.guardSwitching = true;
+  dpvRefreshRenderedViews();
+
+  var notice;
+  return changeGuardMode('on').then(function (result) {
+    notice = result;
+    return Promise.all([
+      typeof loadConfig === 'function' ? loadConfig().catch(function () {}) : Promise.resolve(),
+      typeof loadOffload === 'function' ? loadOffload().catch(function () {}) : Promise.resolve(),
+      // 无论写入是否成功，都允许继续读取目前的有效状态。
+      (result.saved ? dpvRunVerifyAction(DPV_STATE.leakEnabled, false) : dpvFetchVerifyStrict(DPV_STATE.leakEnabled)).catch(dpvReadFailure)
+    ]);
+  }).then(function (arr) {
+    var norm = arr && arr[2] ? arr[2] : dpvDefaultData(DPV_STATE.leakEnabled);
+    if (!notice.ok) norm.guard_notice = notice.text;
+    if (mySeq === DPV_STATE.seq) {
+      DPV_STATE.lastData = norm;
+      DPV_STATE.loading = false;
+      DPV_STATE.guardSwitching = false;
+      dpvRefreshRenderedViews();
+      if (typeof S === 'object' && S && S.page === 'settings' && typeof renderSettings === 'function') {
+        renderSettings(false);
+      }
+      if (typeof toast === 'function') {
+        var result = dpvSummaryState(norm);
+        var guard = offloadPresentation();
+        var tone = notice.ok && (result.cls !== 'b-acc' || guard.warning || !guard.taken) ? 'warn' : notice.tone;
+        toast(notice.text + ' · ' + result.sub, tone);
+      }
+    }
+    return norm;
+  }).catch(function (err) {
+    if (mySeq === DPV_STATE.seq) {
+      DPV_STATE.loading = false;
+      DPV_STATE.guardSwitching = false;
+      DPV_STATE.lastData = dpvReadFailure(err);
+      dpvRefreshRenderedViews();
+      if (typeof toast === 'function') {
+        var msg = typeof errText === 'function' ? errText(err) : String((err && err.message) || err || '切换始终兜底失败');
+        toast(msg, 'err');
+      }
+    }
+    return DPV_STATE.lastData || dpvDefaultData(DPV_STATE.leakEnabled);
+  });
+}
+
+function dpvTriggerVerify(runAction, resync, isManualToggle) {
+  if (DPV_STATE.loading || S.quickRepairBusy || api.repairBusy) {
+    if (runAction && typeof toast === 'function') toast('限速核验或修复正在进行，请稍候', 'warn');
+    return Promise.resolve(DPV_STATE.lastData);
+  }
+  if (runAction && resync && (api.queuedActions || api.writeInFlight)) {
+    toast(errText(repairConflict()), 'warn');
+    return Promise.resolve(DPV_STATE.lastData);
+  }
+  var mySeq = ++DPV_STATE.seq;
+  var doResync = Boolean(runAction && resync);
+  DPV_STATE.loading = true;
+  DPV_STATE.resyncing = doResync;
+  DPV_STATE.guardSwitching = false;
+  dpvRefreshRenderedViews();
+
+  if (doResync && typeof toast === 'function') toast('正在修复限速，最长约 3 分钟。其他修改请在完成后提交。', 'warn');
+  var p = runAction
+    ? dpvRunVerifyAction(DPV_STATE.leakEnabled, doResync)
+    : dpvFetchVerifyStrict(DPV_STATE.leakEnabled);
+
+  return p.then(function (norm) {
+    if (mySeq === DPV_STATE.seq) {
+      DPV_STATE.lastData = norm;
+      DPV_STATE.loading = false;
+      DPV_STATE.resyncing = false;
+      dpvRefreshRenderedViews();
+      if (runAction && typeof toast === 'function') {
+        if (!norm.sampled_ok) {
+          toast('限速队列核验暂无样本', 'warn');
+        } else if (norm.is_unavailable) {
+          toast('数据面状态暂不可读：' + (norm.unavailable_reason || '请确认热点与内核状态'), 'warn');
+        } else if (norm.is_bypass) {
+          toast('疑似热点硬件加速绕过限速队列，请查看双路径指引或切为始终兜底', 'warn');
+        } else if (doResync && norm.restore_issue) {
+          toast(
+            (norm.restore_issue.status === 'unknown' ? '修复响应中断，当前仅重新读取状态 · ' : '修复未完全生效 · ') + (norm.restore_issue.detail || norm.restore_issue.error || '请查看日志'),
+            'warn'
+          );
+        } else if (norm.reason_code === 'pending_sync' || norm.reason_code === 'baseline' || !norm.hotspot_active || norm.summary.unavailable_count > 0 || norm.verdict === 'fail' || norm.verdict === 'warn') {
+          toast(dpvSummaryState(norm).sub, 'warn');
+        } else if (doResync) {
+          toast(
+            norm.summary.bypass_or_missing_count > 0
+              ? '已执行重下发修复，仍有 ' + dpvInt(norm.summary.bypass_or_missing_count) + ' 台设备异常，请检查内核状态'
+              : '已提交重下发 · ' + norm.summary.sample_text,
+            norm.summary.bypass_or_missing_count > 0 ? 'warn' : 'ok'
+          );
+        } else {
+          toast(
+            '核验完成：' + norm.summary.sample_text,
+            norm.summary.bypass_or_missing_count > 0 ? 'warn' : 'ok'
+          );
+        }
+      } else if (
+        isManualToggle &&
+        !DPV_STATE.leakEnabled &&
+        norm.goroutineleak &&
+        norm.goroutineleak.sampled &&
+        norm.goroutineleak.trigger === 'diag_flag_file' &&
+        typeof toast === 'function'
+      ) {
+        toast('诊断标志文件 diag_goroutineleak.enabled 生效中，移除该文件后可关闭常驻采样', 'warn');
+      }
+    }
+    return norm;
+  }).catch(function (err) {
+    if (mySeq === DPV_STATE.seq) {
+      DPV_STATE.loading = false;
+      DPV_STATE.resyncing = false;
+      DPV_STATE.lastData = dpvReadFailure(err);
+      dpvRefreshRenderedViews();
+      if ((runAction || isManualToggle) && typeof toast === 'function') {
+        var msg = typeof errText === 'function' ? errText(err) : String((err && err.message) || err || '请求失败');
+        toast(msg, 'err');
+      }
+    }
+    return DPV_STATE.lastData || dpvDefaultData(DPV_STATE.leakEnabled);
+  });
+}
+
+function dpvBindGlobalDelegate() {
+  if (typeof document === 'undefined' || document.__dpvBound) return;
+  document.__dpvBound = true;
+  document.addEventListener('click', function (ev) {
+    var t = typeof evEl === 'function' ? evEl(ev) : (ev && ev.target && ev.target.nodeType === 3 ? ev.target.parentNode : ev && ev.target);
+    if (!t || typeof t.closest !== 'function') return;
+    var btn = t.closest('[data-dpv-act]');
+    if (!btn) return;
+    var act = btn.getAttribute('data-dpv-act');
+    if (act === 'run') {
+      ev.preventDefault();
+      dpvTriggerVerify(true, false);
+    } else if (act === 'repair') {
+      ev.preventDefault();
+      dpvTriggerVerify(true, true);
+    } else if (act === 'offload-guard-always') {
+      ev.preventDefault();
+      dpvSetOffloadGuardAlways();
+    } else if (act === 'sheet') {
+      ev.preventDefault();
+      if (!DPV_STATE.lastData || !DPV_STATE.lastData.sampled_ok) {
+        dpvTriggerVerify(false, false).then(function () { dpvOpenSheet(); });
+      } else {
+        dpvOpenSheet();
+      }
+    } else if (act === 'toggle-leak') {
+      ev.preventDefault();
+      var curOn = dpvIsLeakToggleOn(DPV_STATE.lastData, false);
+      DPV_STATE.leakUserToggled = true;
+      DPV_STATE.leakEnabled = !curOn;
+      dpvTriggerVerify(false, false, true);
+    }
+  });
+}
+
+dpvBindGlobalDelegate();
+if (typeof window !== 'undefined') {
+  window.HNCDataPlaneVerify = {
+    refresh: dpvTriggerVerify,
+    repair: function () { return dpvTriggerVerify(true, true); },
+    setOffloadGuardAlways: dpvSetOffloadGuardAlways,
+    openVerifySheet: dpvOpenSheet,
+    normalize: dpvNormalize,
+    formatMarkHex: dpvFormatMarkHex,
+    hasBadToken: dpvHasBadToken,
+    renderCardHtml: dpvRenderCardHtml,
+    renderSheetHtml: dpvRenderSheetContentHtml,
+    renderSelfCheckSummaryHtml: dpvRenderSelfCheckSummaryHtml
+  };
+}
+
+/* ═══ 配置保险箱 · 导出全量快照与原子恢复 (/api/backup) ═══ */
+var SET_VAULT_BOUND = false;
+function setVaultSyncMeta(sha, cnt, restored) {
+  if (sha != null) SET_VAULT.lastSha = String(sha || '');
+  if (cnt != null) SET_VAULT.lastCount = Math.max(0, Math.round(num(cnt, 0)));
+  if (restored != null) SET_VAULT.lastRestored = Math.max(0, Math.round(num(restored, 0)));
+  if (typeof window !== 'undefined' && window.V6 && window.V6.vault && typeof window.V6.vault === 'object') {
+    if (sha != null) window.V6.vault.last_sha256 = SET_VAULT.lastSha;
+    if (cnt != null) window.V6.vault.last_file_count = SET_VAULT.lastCount;
+    if (restored != null) window.V6.vault.last_restored = SET_VAULT.lastRestored;
+  }
+}
+function setVaultExport(btn) {
+  var p = api.get('/api/backup', null, { timeout: 10000 }).then(function (res) {
+    if (!res || typeof res !== 'object' || res.ok === false || !res.files) {
+      throw new Error((res && res.error) || '备份导出载荷无效');
+    }
+    var verTag = String(res.module_version || HNC_UI_VER).replace(/[^a-zA-Z0-9._-]+/g, '-');
+    var tsTag = Math.floor(Date.now() / 1000);
+    var fn = 'hnc-backup-' + verTag + '-' + tsTag + '.json';
+    var raw = JSON.stringify(res, null, 2);
+    var sha = String(res.sha256 || '');
+    var cnt = num(res.file_count, Object.keys(res.files || {}).length);
+    setVaultSyncMeta(sha, cnt, null);
+    if (S.page === 'settings') renderSettings(false);
+    if (KSU && !window.__HNC_MOCK_META) {
+      var base = (typeof API_BASE === 'string' && API_BASE) ? API_BASE : 'http://127.0.0.1:8444';
+      var runSave = function (forceSec) {
+        return loadSecret(!!forceSec).then(function (sec) {
+          var authHdr = sec ? (' -H ' + sq('X-HNC-Local-Admin: ' + sec)) : '';
+          return shell('mkdir -p /sdcard/Download && curl -g -fsSL' + authHdr + ' -H ' + sq('Cache-Control: no-cache') + ' ' + sq(base + '/api/backup?download=1') + ' -o ' + sq('/sdcard/Download/' + fn) + ' && echo ok');
+        });
+      };
+      return runSave(false).catch(function () {
+        return runSave(true);
+      }).then(function () {
+        toast('配置快照已存到 /sdcard/Download/' + fn + (sha ? ' · SHA256 ' + sha.slice(0, 8) + '…' : ''));
+      }, function () {
+        sheet('<h3>配置保险箱快照</h3><div class="sub">' + esc(fn) + (sha ? ' · SHA256 ' + esc(sha.slice(0, 12)) + '…' : '') + '</div>' +
+          '<textarea class="textarea" readonly id="sv-exp-txt">' + esc(raw) + '</textarea>' +
+          '<div class="btns" style="margin-top:12px"><button class="btn sec press" data-close>关闭</button><button class="btn pri press" id="sv-exp-copy">复制 JSON</button></div>', { tall: true });
+        var cpBtn = $('#sv-exp-copy');
+        if (cpBtn) cpBtn.onclick = function () { copyText(raw).then(function (ok) { toast(ok ? '已复制整机备份 JSON' : '复制失败', ok ? 'ok' : 'err'); }); };
+      });
+    }
+    var downloaded = false;
+    try {
+      var blob = new Blob([raw], { type: 'application/json;charset=utf-8' });
+      var u = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = u;
+      a.download = fn;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () { URL.revokeObjectURL(u); }, 3000);
+      downloaded = true;
+    } catch (_) {}
+    if (downloaded) {
+      toast('配置快照已导出 · ' + fn + (sha ? ' · SHA256 ' + sha.slice(0, 8) + '…' : ''));
+    } else {
+      copyText(raw).then(function (ok) {
+        toast(ok ? '已复制备份快照到剪贴板 · ' + cnt + ' 项配置' : '浏览器不支持直接下载，请检查权限', ok ? 'ok' : 'warn');
+      });
+    }
+  }).catch(function (e) {
+    toast('导出配置快照失败：' + errText(e), 'err');
+  });
+  return btn ? busyWhile(btn, p) : p;
+}
+function setVaultParseBundle(txt) {
+  var s = String(txt || '').trim();
+  if (!s) throw new Error('请先选择备份 JSON 文件或粘贴快照内容');
+  if (s.length > 4 * 1024 * 1024 || (typeof Blob !== 'undefined' && new Blob([s]).size > 4 * 1024 * 1024)) {
+    throw new Error('备份文件超过 4 MiB 上限');
+  }
+  var parsed;
+  try { parsed = JSON.parse(s); } catch (e) { throw new Error('备份 JSON 语法错误：' + e.message); }
+  if (!parsed || typeof parsed !== 'object' || !parsed.files || typeof parsed.files !== 'object') {
+    throw new Error('不是有效的 HNC 整机备份快照（缺少 files 清单）');
+  }
+  if (!parsed.sha256 || typeof parsed.sha256 !== 'string') {
+    throw new Error('备份快照缺少 SHA256 完整性摘要');
+  }
+  return parsed;
+}
+function backupWarnings(res) {
+  var notes = [];
+  function append(t) {
+    if (typeof t !== 'string' || !t.trim() || notes.indexOf(t.trim()) >= 0) return;
+    notes.push(t.trim());
+  }
+  append(res.policy_warning);
+  if (res.status === 'partial') append(res.detail || '部分网络或安全设置未同步');
+  if (Array.isArray(res.warnings)) res.warnings.forEach(append);
+  if (res.dataplane_reloaded !== true) append('网络规则重载未确认，请核对设备状态');
+  return notes.join(' · ');
+}
+function setVaultRefresh() {
+  return Promise.all([
+    typeof loadSettingsData === 'function' ? loadSettingsData().catch(function () { return false; }) : null,
+    typeof globalRefresh === 'function' ? globalRefresh().catch(function () { return false; }) : null,
+    typeof v6LoadCockpitAll === 'function' ? v6LoadCockpitAll().catch(function () { return false; }) : null
+  ]).then(function (results) {
+    return results.indexOf(false) < 0 && !S.cfgError && !S.alertCfgError;
+  });
+}
+function setVaultConfirmAndRestore(parsed, srcLabel) {
+  var cnt = num(parsed.file_count, Object.keys(parsed.files || {}).length);
+  var sha = String(parsed.sha256 || '');
+  var ver = String(parsed.module_version || '未知版本');
+  return confirmSheet(
+    '原子恢复整机配置？',
+    '即将校验并恢复备份快照' + (srcLabel ? '（<b>' + esc(srcLabel) + '</b>）' : '') + '：<br>' +
+    '· 来源版本：<b>' + esc(ver) + '</b> · 共 <b>' + cnt + '</b> 项配置<br>' +
+    '· SHA256：<span class="mono">' + esc(sha.slice(0, 16)) + '…</span><br><br>' +
+    '后端将在完整校验单文件与总表 SHA256 及业务护栏后原子替换配置（当前远程登录会话与热点密码不会被清空）。',
+    '校验并恢复',
+    { safe: false }
+  ).then(function (ok) {
+    if (!ok) return false;
+    return api.post('/api/backup', parsed).then(function (res) {
+      if (!res || res.ok !== true || !Number.isInteger(res.restored_count) || res.restored_count < 0) {
+        throw new Error(res && res.error || '未收到完整的恢复结果，请核对配置');
+      }
+      var restoredCnt = res.restored_count, warning = backupWarnings(res);
+      setVaultSyncMeta(res.sha256 || sha, cnt, restoredCnt);
+      SET_VAULT.lastWarning = warning;
+      return setVaultRefresh().then(function (fresh) {
+        if (!fresh) SET_VAULT.lastWarning = [warning, '状态刷新失败，请重试'].filter(Boolean).join(' · ');
+        if (S.page === 'settings') renderSettings(false);
+        var msg = '已恢复 ' + restoredCnt + ' 项配置';
+        if (SET_VAULT.lastWarning) toast(msg + ' · ' + SET_VAULT.lastWarning, 'warn');
+        else toast(msg + '，已重载网络规则');
+        return true;
+      });
+    }).catch(function (e) {
+      if (e.status >= 400 && e.status < 500) {
+        toast('恢复请求被拒绝 · ' + errText(e), 'err');
+        return false;
+      }
+      // 写入可能早于断连或超时完成。只读取状态，不重复覆盖整机配置。
+      return setVaultRefresh().then(function (fresh) {
+        SET_VAULT.lastWarning = '配置恢复结果未确认 · ' + (fresh ? '已重新读取，请核对当前配置' : '状态刷新失败，请重新读取');
+        if (S.page === 'settings') renderSettings(false);
+        toast(SET_VAULT.lastWarning + ' · ' + errText(e), 'err');
+        return false;
+      });
+    });
+  });
+}
+function setVaultOpenImportSheet() {
+  sheet(
+    '<h3>恢复整机配置</h3>' +
+    '<div class="sub">选择之前导出的 <code>hnc-backup-*.json</code> 快照文件，或直接将备份 JSON 粘贴到下方。恢复前会自动校验 SHA256 完整性。</div>' +
+    '<button type="button" class="btn sec wide press" id="sv-pick-btn" style="margin-bottom:10px">' + ico('doc') + '选择本地备份 JSON 文件</button>' +
+    '<textarea class="textarea" id="sv-paste-txt" rows="6" placeholder="或直接在此粘贴整机备份 JSON 内容…"></textarea>' +
+    '<div class="btns" style="margin-top:12px"><button type="button" class="btn sec press" data-close>取消</button><button type="button" class="btn pri press" id="sv-apply-btn">校验并恢复</button></div>',
+    { kind: 'set-vault-import' }
+  );
+  var pickBtn = $('#sv-pick-btn'), applyBtn = $('#sv-apply-btn');
+  if (pickBtn) {
+    pickBtn.onclick = function () {
+      var fi = $('#set-vault-file');
+      if (fi) { fi.value = ''; fi.click(); }
+    };
+  }
+  if (applyBtn) {
+    applyBtn.onclick = function () {
+      var ta = $('#sv-paste-txt');
+      var parsed;
+      try { parsed = setVaultParseBundle(ta ? ta.value : ''); }
+      catch (e) { toast(errText(e), 'err'); return; }
+      setVaultConfirmAndRestore(parsed, '粘贴的快照');
+    };
+  }
+}
+function setVaultBindGlobalDelegate() {
+  if (SET_VAULT_BOUND || typeof document === 'undefined') return;
+  SET_VAULT_BOUND = true;
+  document.addEventListener('click', function (ev) {
+    var t = ev.target && ev.target.closest ? ev.target.closest('[data-set-vault]') : null;
+    if (!t) return;
+    ev.preventDefault();
+    var act = t.getAttribute('data-set-vault');
+    if (act === 'export') setVaultExport(t);
+    else if (act === 'import') setVaultOpenImportSheet();
+  });
+  document.addEventListener('change', function (ev) {
+    var fi = ev.target;
+    if (!fi || (fi.id !== 'set-vault-file' && fi.id !== 'v6-backup-file')) return;
+    var file = fi.files && fi.files[0];
+    if (!file) return;
+    if (file.size > 4 * 1024 * 1024) {
+      toast('备份文件超过 4 MiB 上限', 'err');
+      fi.value = '';
+      return;
+    }
+    var fname = String(file.name || 'hnc-backup.json');
+    var fr = new FileReader();
+    fr.onload = function () {
+      fi.value = '';
+      var parsed;
+      try { parsed = setVaultParseBundle(String(fr.result || '')); }
+      catch (e) { toast(errText(e), 'err'); return; }
+      setVaultConfirmAndRestore(parsed, fname);
+    };
+    fr.onerror = function () {
+      fi.value = '';
+      toast('读取备份文件失败', 'err');
+    };
+    fr.readAsText(file);
+  });
+}
+setVaultBindGlobalDelegate();
+
+// 分析页与修复面板只在诊断功能可用时读取这两项。
+window.DPV_STATE = DPV_STATE;
+window.dpvLoadSilent = dpvLoadSilent;
+window.HNCSettingsPanel = {
+  render: renderSettingsPanel, loadSelfcheck: loadSelfcheck,
+  scSheet: scSheet, scRun: scRun, scExport: scExport, compatExport: compatExport,
+  recStart: recStart, recStop: recStop, showModuleUpdate: showModuleUpdate, showChangelog: showChangelog
+};
+})();

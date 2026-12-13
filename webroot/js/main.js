@@ -62,6 +62,12 @@ function onEnter(name) {
     syncPrismPage();
   }
   if (name === 'stats') { afterAseg(); syncPrismPage(); loadUsage().then(function () { var rk = $('#pu-dev-rank'); if (rk && typeof hsMonthRankHtml === 'function') rk.innerHTML = hsMonthRankHtml(); scheduleWpSceneSync(); }); }
+  if (name === 'settings' && !window.HNCSettingsPanel) {
+    if (!settingsPanelError) requestSettingsPanel();
+    else renderSettings(false);
+    schedulePoll(50);
+    return;
+  }
   if (name === 'settings') loadSettingsData().then(function () { if (S.page === 'settings') { renderSettings(false); syncPrismPage(); } if (S.cfg.clsact_bpf_mode === 'on' && !S.clsact) clsactCheck(true); });
   schedulePoll(50);
 }
@@ -79,6 +85,7 @@ function go(name) {
   markTabBtn(name);
   if (name === S.page) {
     if (name === 'vector' && vectorPlaceholder && !window.HNCVectorV6) onEnter(name);
+    if (name === 'settings' && !window.HNCSettingsPanel) requestSettingsPanel();
     $('#p-' + name).scrollTo({ top: 0, behavior: motionOn() ? 'smooth' : 'auto' });
     syncTab(name);
     if (name === 'apps' && typeof paintAppsDot === 'function') paintAppsDot();
@@ -88,7 +95,7 @@ function go(name) {
   var from = $('#p-' + S.page), to = $('#p-' + name);
   S.page = name; closeDD(); syncTab(name); LS.set('hnc6.page', name); navSync();
   to.classList.add('on'); from.classList.remove('on');
-  if (!to.firstElementChild) {
+  if (!to.firstElementChild || (name === 'settings' && to.querySelector('[data-settings-placeholder]'))) {
     RENDER[name](false);
   } else {
     placeSegs(to);
@@ -2275,16 +2282,16 @@ document.addEventListener('click', function (e) {
     case 'rules-json': busyWhile(a, exportRulesJson()); break;
     case 'json-health': location.href = 'json-health.html'; break;
     case 'debug-bundle': debugBundle(a); break;
-    case 'sc-open': scSheet(); break;
-    case 'sc-run': scRun(); break;
-    case 'sc-export': scExport(a); break;
-    case 'compat-report': compatExport(a); break;
-    case 'rec-start': recStart(a); break;
-    case 'rec-stop': recStop(a); break;
+    case 'sc-open': window.HNCSettingsPanel.scSheet(); break;
+    case 'sc-run': window.HNCSettingsPanel.scRun(); break;
+    case 'sc-export': window.HNCSettingsPanel.scExport(a); break;
+    case 'compat-report': window.HNCSettingsPanel.compatExport(a); break;
+    case 'rec-start': window.HNCSettingsPanel.recStart(a); break;
+    case 'rec-stop': window.HNCSettingsPanel.recStop(a); break;
     case 'clsact-check': busyWhile(a, clsactCheck()); break;
     case 'clsact-repair': busyWhile(a, repairClsact()); break;
-    case 'module-update': showModuleUpdate(); break;
-    case 'changelog': showChangelog(); break;
+    case 'module-update': window.HNCSettingsPanel.showModuleUpdate(); break;
+    case 'changelog': window.HNCSettingsPanel.showChangelog(); break;
     case 'pwr-refresh': loadPower(true).then(function () { toast('已刷新守护进程功耗采样'); }); break;
     case 'dns-read': busyWhile(a, loadDNS()); break;
     case 'dns-log-open':
@@ -2794,6 +2801,7 @@ function startPanel() {
   controlBusy = false;
   RENDER[S.page](true);
   if (S.page === 'vector' && vectorPlaceholder) onEnter('vector');
+  if (S.page === 'settings' && !window.HNCSettingsPanel) requestSettingsPanel();
   boot(false);
 }
 if (typeof navSync === 'function') navSync();
