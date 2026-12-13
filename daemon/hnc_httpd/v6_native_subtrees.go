@@ -977,63 +977,6 @@ func parseIPv6NeighDumpMsgs(b []byte, allowedIfindexes map[int]bool) (map[string
 	return rankAndCapIPv6Neighbors(allCands, v6IPv6MaxAddrs), done, err
 }
 
-// acquireV6SyncLock 获取与 ./bin/v6_sync.sh 完全兼容的 <hncDir>/run/v6_sync.lock 目录锁(含 <lock>/pid 死进程回收),
-// 杜绝 Go 原生 IPv6 u32 同步与 watchdog/事件脚本并发交错操作同一 prio 段。
-var v6SyncLocalMu sync.Mutex
-
-func acquireV6SyncLock(hncDir string) (func(), error) {
-	hncDir = strings.TrimSpace(hncDir)
-	if hncDir == "" {
-		return func() {}, nil
-	}
-	v6SyncLocalMu.Lock()
-	runDir := filepath.Join(hncDir, "run")
-	if err := os.MkdirAll(runDir, 0o755); err != nil {
-		v6SyncLocalMu.Unlock()
-		return nil, err
-	}
-	lockDir := filepath.Join(runDir, "v6_sync.lock")
-	pidPath := filepath.Join(lockDir, "pid")
-	selfPID := os.Getpid()
-	selfPIDStr := strconv.Itoa(selfPID)
-
-	for round := 0; round < 120; round++ {
-		if err := os.Mkdir(lockDir, 0o755); err == nil {
-			_ = os.WriteFile(pidPath, []byte(selfPIDStr+"\n"), 0o644)
-			var once sync.Once
-			return func() {
-				once.Do(func() {
-					if b, rErr := os.ReadFile(pidPath); rErr == nil {
-						if holder := strings.TrimSpace(string(b)); holder == "" || holder == selfPIDStr {
-							_ = os.RemoveAll(lockDir)
-						}
-					} else {
-						_ = os.RemoveAll(lockDir)
-					}
-					v6SyncLocalMu.Unlock()
-				})
-			}, nil
-		}
-		if b, rErr := os.ReadFile(pidPath); rErr == nil {
-			if pid, pErr := strconv.Atoi(strings.TrimSpace(string(b))); pErr == nil && pid > 0 && !dpPidAlive(pid) {
-				_ = os.RemoveAll(lockDir)
-				continue
-			}
-		} else if st, sErr := os.Stat(lockDir); sErr == nil && time.Since(st.ModTime()) >= 5*time.Second {
-			_ = os.RemoveAll(lockDir)
-			continue
-		}
-		if st, sErr := os.Stat(lockDir); sErr == nil && time.Since(st.ModTime()) >= 60*time.Second {
-			_ = os.RemoveAll(lockDir)
-			continue
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	v6SyncLocalMu.Unlock()
-	return nil, errors.New("v6_sync.lock busy timeout")
-}
-
-// DumpNativeIPv6Neighbors 通过原生 AF_NETLINK RTM_GETNEIGH 读取指定下游接口上的活跃全局 IPv6 邻居映射。
 func DumpNativeIPv6Neighbors(allowedIfindexes map[int]bool) (map[string][]net.IP, error) {
 	return dumpNativeIPv6NeighborsOS(allowedIfindexes)
 }
@@ -1054,28 +997,47 @@ func NativeSyncIPv6FiltersV6(downIfindexes []int, ifbIfindex int, midByMAC map[s
 	return nativeSyncIPv6FiltersCore("", downIfindexes, ifbIfindex, midByMAC, upLimitedMAC)
 }
 
-func writeNativeV6SyncSnapshot(hncDir, iface, mac string, mid int, hasIngress bool, addrs []string, nowUnix int64) {
+// 与 ./bin/v6_sync.sh 的单调时钟一致。可选 ifindex 只在已知设备代次时写入，
+// 未包含代次的历史快照仍由脚本结合 HTB 归属和真实过滤器核验。
+func writeNativeV6SyncSnapshot(hncDir, iface, mac string, mid int, hasIngress bool, addrs []string, seen int64, indices ...int) error {
 	hncDir = strings.TrimSpace(hncDir)
 	mac = strings.ToLower(strings.TrimSpace(mac))
-	if hncDir == "" || !macRE.MatchString(mac) || mid < 1 || mid > 99 {
-		return
-	}
-	snapDir := filepath.Join(hncDir, "run", "v6")
-	if os.MkdirAll(snapDir, 0o755) != nil {
-		return
-	}
-	ingFlag := 0
-	if hasIngress {
-		ingFlag = 1
+	if hncDir == "" || !macRE.MatchString(mac) || mid < 1 || mid > 99 || !isValidHotspotIfaceName(iface) || seen < 0 {
+		return errors.New("invalid IPv6 snapshot owner")
 	}
 	var sb strings.Builder
-	if iface != "" {
-		fmt.Fprintf(&sb, "#hnc_v6 iface=%s mark=%d ing=%d\n", iface, mid, ingFlag)
+	ingress := 0
+	if hasIngress {
+		ingress = 1
 	}
-	for _, a := range addrs {
-		fmt.Fprintf(&sb, "%s %d\n", a, nowUnix)
+	fmt.Fprintf(&sb, "#hnc_v6 iface=%s mark=%d ing=%d", iface, mid, ingress)
+	if len(indices) > 0 {
+		if len(indices) != 2 || indices[0] <= 0 || hasIngress && indices[1] <= 0 {
+			return errors.New("invalid IPv6 snapshot ifindex")
+		}
+		ifb := 0
+		if hasIngress {
+			ifb = indices[1]
+		}
+		fmt.Fprintf(&sb, " ifindex=%d ifbindex=%d", indices[0], ifb)
 	}
-	_ = discoverWriteAtomic(filepath.Join(snapDir, mac), []byte(sb.String()))
+	sb.WriteByte('\n')
+	saved := make(map[string]bool)
+	for _, raw := range addrs {
+		ip := net.ParseIP(raw)
+		if ip == nil || ip.To4() != nil || !ip.IsGlobalUnicast() {
+			return fmt.Errorf("invalid IPv6 snapshot address %q", raw)
+		}
+		if !saved[ip.String()] {
+			saved[ip.String()] = true
+			fmt.Fprintf(&sb, "%s %d\n", ip.String(), seen)
+		}
+	}
+	snapDir := filepath.Join(hncDir, "run", "v6")
+	if err := os.MkdirAll(snapDir, 0700); err != nil {
+		return err
+	}
+	return writeFileAtomicWithPerm(filepath.Join(snapDir, mac), []byte(sb.String()), 0600)
 }
 
 func nativeSyncIPv6FiltersCore(hncDir string, downIfindexes []int, ifbIfindex int, midByMAC map[string]int, upLimitedMAC map[string]bool) (int, error) {
@@ -1105,10 +1067,21 @@ func nativeSyncIPv6FiltersCore(hncDir string, downIfindexes []int, ifbIfindex in
 	defer closeRTNetlinkSocket(fd)
 
 	primaryIface := ""
+	primaryIdx := 0
 	if hncDir != "" {
 		primaryIface = readHotspotIfaceName(hncDir)
+		if primaryIface != "" {
+			primaryIdx, _ = nlIfaceIndexByName(primaryIface)
+		}
+		if !allow[primaryIdx] {
+			ifi, err := net.InterfaceByIndex(downIfindexes[0])
+			if err != nil {
+				return 0, fmt.Errorf("IPv6 快照接口不可用: %w", err)
+			}
+			primaryIface, primaryIdx = ifi.Name, ifi.Index
+		}
 	}
-	nowUnix := time.Now().Unix()
+	seenAt := int64(bootUptime() / time.Second)
 
 	totalSynced := 0
 	for mac, mid := range midByMAC {
@@ -1157,7 +1130,9 @@ func nativeSyncIPv6FiltersCore(hncDir string, downIfindexes []int, ifbIfindex in
 			}
 		}
 		if hncDir != "" && len(syncedAddrs) > 0 {
-			writeNativeV6SyncSnapshot(hncDir, primaryIface, macKey, mid, hasIngress, syncedAddrs, nowUnix)
+			if err := writeNativeV6SyncSnapshot(hncDir, primaryIface, macKey, mid, hasIngress, syncedAddrs, seenAt, primaryIdx, ifbIfindex); err != nil {
+				return totalSynced, fmt.Errorf("IPv6 快照写入失败: %w", err)
+			}
 		}
 	}
 	return totalSynced, nil
