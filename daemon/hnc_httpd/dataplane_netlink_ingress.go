@@ -1,0 +1,320 @@
+//go:build linux || android
+
+package main
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"syscall"
+)
+
+// tc filter 的 TCA_OPTIONS 内按分类器分别编号。只沿 UAPI 指定的层级解码；
+// 厂商的 BPF 程序名、cookie、说明文字里也可能出现 ifb0/mirred/police 字样。
+type tcFilterAttrs map[uint16][]byte
+
+func readTCFilterAttrs(buf []byte) (tcFilterAttrs, bool) {
+	attrs := make(tcFilterAttrs)
+	for len(buf) > 0 {
+		if len(buf) < rtnlAttrHdr {
+			return nil, false
+		}
+		n := int(binary.LittleEndian.Uint16(buf))
+		if n < rtnlAttrHdr || n > len(buf) {
+			return nil, false
+		}
+		kind := binary.LittleEndian.Uint16(buf[2:]) & nlaTypeMask
+		attrs[kind] = buf[rtnlAttrHdr:n]
+		buf = buf[min(len(buf), rtnlAlign(n)):]
+	}
+	return attrs, true
+}
+
+func (a tcFilterAttrs) u32(attr uint16) uint32 {
+	if b := a[attr]; len(b) == 4 {
+		return binary.LittleEndian.Uint32(b)
+	}
+	return 0
+}
+
+// 独立于 tc 的文本显示。协议、优先级和 police 参数也用于切换上行路径及清除时的归属核验。
+type tcIngressFilter struct {
+	priority, protocol uint16
+	handle, markMask   uint32
+	kind               string
+	redirect           int
+	hncBPF             bool
+	police, drop       bool
+	rate               uint64 // 字节/秒
+	source             string
+	hash               bool
+}
+
+func (f *tcIngressFilter) parsePolice(data []byte) bool {
+	attrs, ok := readTCFilterAttrs(data)
+	if !ok {
+		return false
+	}
+	// TCA_POLICE_TBF(struct tc_police)，action 在偏移 4，rate.rate 在 28。
+	tbf := attrs[1]
+	if len(tbf) < 32 {
+		return false
+	}
+	f.police = true
+	f.drop = binary.LittleEndian.Uint32(tbf[4:]) == 2 // TC_ACT_SHOT
+	f.rate = uint64(binary.LittleEndian.Uint32(tbf[28:]))
+	if rate64 := attrs[8]; len(rate64) == 8 {
+		f.rate = binary.LittleEndian.Uint64(rate64)
+	} // TCA_POLICE_RATE64
+	return true
+}
+
+func (f *tcIngressFilter) parseActions(data []byte) bool {
+	list, ok := readTCFilterAttrs(data)
+	if !ok {
+		return false
+	}
+	// 按执行顺序解析，防止同一个报文因 map 遍历顺序不同而得出不同结论。
+	for i := 1; i <= len(list); i++ {
+		entry, exists := list[uint16(i)]
+		if !exists {
+			return false
+		}
+		act, ok := readTCFilterAttrs(entry)
+		if !ok {
+			return false
+		}
+		switch rtnlCString(act[1]) { // TCA_ACT_KIND、TCA_ACT_OPTIONS
+		case "mirred":
+			opts, ok := readTCFilterAttrs(act[2])
+			if !ok || len(opts[2]) < 28 {
+				return false
+			}
+			// TCA_MIRRED_PARMS(struct tc_mirred)：tc_gen 后依次为 eaction 和 ifindex。
+			parms := opts[2]
+			if binary.LittleEndian.Uint32(parms[20:]) == 1 { // TCA_EGRESS_REDIR；镜像不构成重定向
+				f.redirect = int(int32(binary.LittleEndian.Uint32(parms[24:])))
+			}
+		case "police":
+			if !f.parsePolice(act[2]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// 仅承认在源地址固定偏移上的完整 /32 或 /128 条件。其它 u32 选择器不作为本设备依据。
+func ingressSource(sel []byte, proto uint16) string {
+	if len(sel) < rtnlU32SelHdrSize {
+		return ""
+	}
+	n, offset := 1, rtnlIPv4SrcOff
+	if proto == rtnlEthPIPv6 {
+		n, offset = 4, 8
+	} else if proto != rtnlEthPIP {
+		return ""
+	}
+	if int(sel[2]) != n || len(sel) < rtnlU32SelHdrSize+n*rtnlU32KeySize {
+		return ""
+	}
+	addr := make(net.IP, 4*n)
+	for i := 0; i < n; i++ {
+		key := sel[rtnlU32SelHdrSize+i*rtnlU32KeySize:]
+		if binary.LittleEndian.Uint32(key) != 0xffffffff || binary.LittleEndian.Uint32(key[8:]) != uint32(offset+4*i) || binary.LittleEndian.Uint32(key[12:]) != 0 {
+			return ""
+		}
+		copy(addr[4*i:], key[4:8])
+	}
+	return addr.String()
+}
+
+func (f *tcIngressFilter) parseOptions(data []byte) bool {
+	var act, police uint16
+	switch f.kind {
+	case "u32":
+		act, police = 7, 6 // TCA_U32_ACT / POLICE；2 是 TCA_U32_HASH
+	case "fw":
+		act, police = 4, 2
+	case "bpf":
+		act, police = 1, 2
+	case "matchall":
+		act = 2
+	case "flower":
+		act = 3
+	default:
+		return true // 不解读其它分类器的私有结构
+	}
+	a, ok := readTCFilterAttrs(data)
+	if !ok {
+		return false
+	}
+	switch f.kind {
+	case "u32":
+		f.hash = a.u32(4) > 0 && a[rtnlTcaU32Sel] == nil
+		f.source = ingressSource(a[rtnlTcaU32Sel], f.protocol)
+	case "fw":
+		f.markMask = a.u32(rtnlTcaFwMask)
+	case "bpf":
+		// TCA_BPF_NAME 与 TCA_BPF_FLAGS。对应 hnc_clsact_ctl 安装的入口程序。
+		f.hncBPF = rtnlCString(a[7]) == "hnc_clsact" && a.u32(8)&1 != 0
+	}
+	if police != 0 && a[police] != nil && !f.parsePolice(a[police]) {
+		return false
+	}
+	return a[act] == nil || f.parseActions(a[act])
+}
+
+func (f tcIngressFilter) summary(ifb int) string {
+	proto := "all"
+	switch f.protocol {
+	case rtnlEthPIP:
+		proto = "ip"
+	case rtnlEthPIPv6:
+		proto = "ipv6"
+	}
+	s := fmt.Sprintf("filter parent ffff: protocol %s pref %d %s handle 0x%x", proto, f.priority, f.kind, f.handle)
+	if f.hncBPF {
+		s += " hnc_clsact direct-action"
+	}
+	if f.redirect > 0 && f.redirect == ifb {
+		s += " action mirred (Egress Redirect to device ifb0)"
+	}
+	if f.police {
+		s += fmt.Sprintf(" police rate %dkbit", f.rate/125)
+	}
+	return s
+}
+
+func parseIngressFilterChunk(b []byte, seq uint32, ifidx int, filters *[]tcIngressFilter) (bool, error) {
+	for len(b) > 0 {
+		if len(b) < rtnlMsgHdrLen {
+			return false, errors.New("tc filter: truncated header")
+		}
+		n := int(binary.LittleEndian.Uint32(b))
+		if n < rtnlMsgHdrLen || n > len(b) {
+			return false, errors.New("tc filter: invalid length")
+		}
+		msg := b[:n]
+		b = b[min(len(b), rtnlAlign(n)):]
+		if seq != 0 && binary.LittleEndian.Uint32(msg[8:]) != seq {
+			continue
+		}
+		kind := binary.LittleEndian.Uint16(msg[4:])
+		if done, err := rtnlDumpFrameStatus(msg, kind); done || err != nil {
+			return done, err
+		}
+		if kind != rtnlNewTFilter {
+			continue
+		}
+		if len(msg) < rtnlMsgHdrLen+rtnlTcMsgLen {
+			return false, errors.New("tc filter: truncated tcmsg")
+		}
+		if ifidx > 0 && int(int32(binary.LittleEndian.Uint32(msg[20:]))) != ifidx {
+			continue
+		}
+		parent := binary.LittleEndian.Uint32(msg[28:])
+		if parent != 0xfffffff2 && parent != 0xffff0000 && parent != rtnlTcHIngress {
+			continue
+		}
+		info := binary.LittleEndian.Uint32(msg[32:])
+		a, ok := readTCFilterAttrs(msg[rtnlMsgHdrLen+rtnlTcMsgLen:])
+		if !ok {
+			return false, errors.New("tc filter: malformed attributes")
+		}
+		if a.u32(11) != 0 {
+			continue
+		} // TCA_CHAIN：HNC 只使用默认链。
+		f := tcIngressFilter{priority: uint16(info >> 16), protocol: rtnlHtons(uint16(info)), kind: rtnlCString(a[rtnlTcaKind]), handle: binary.LittleEndian.Uint32(msg[24:])}
+		if f.priority == 0 || f.kind == "" || len(a[rtnlTcaOptions]) == 0 {
+			continue
+		}
+		if !f.parseOptions(a[rtnlTcaOptions]) {
+			return false, errors.New("tc filter: malformed options")
+		}
+		*filters = append(*filters, f)
+	}
+	return false, nil
+}
+
+// 不能把不支持某个 parent 的空结果当成“没有过滤器”。先确定真实挂点，
+// 仅接收完整的内核分片序列，失败时由上层决定是否改用脚本读取。
+func nlReadIngressFilters(ifidx int) ([]tcIngressFilter, error) {
+	if ifidx <= 0 {
+		return nil, errors.New("tc filter: invalid ifindex")
+	}
+	fd, err := openRTNetlinkSocket()
+	if err != nil {
+		return nil, err
+	}
+	defer syscall.Close(fd)
+	qdiscs, err := rtnlDumpQdiscsOnSocket(fd, ifidx)
+	if err != nil {
+		return nil, err
+	}
+	var parent uint32
+	for _, q := range qdiscs {
+		switch q.kind {
+		case "clsact":
+			parent = 0xfffffff2
+		case "ingress":
+			parent = 0xffff0000
+		}
+	}
+	if parent == 0 {
+		return nil, nil
+	}
+	seq := rtnlNextSeq()
+	req := rtnlBuildTCMsg(rtnlGetTFilter, rtnlFRequest|rtnlFDump, seq, ifidx, 0, parent, 0, nil)
+	if err := rtnlSendtoRetry(fd, req); err != nil {
+		return nil, err
+	}
+	var filters []tcIngressFilter
+	buf := make([]byte, 65536)
+	for chunks := 0; chunks < 256; {
+		n, err := rtnlRecvKernel(fd, buf)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if n <= 0 {
+			break
+		}
+		done, err := parseIngressFilterChunk(buf[:n], seq, ifidx, &filters)
+		if err != nil {
+			return nil, err
+		}
+		if done {
+			return filters, nil
+		}
+		chunks++
+	}
+	return nil, errors.New("tc filter: incomplete dump")
+}
+
+func summarizeIngressFilters(filters []tcIngressFilter, lines *[]string) {
+	var ifb int
+	for _, f := range filters {
+		if f.redirect > 0 {
+			ifb, _ = nlResolveIfaceIndexFn("ifb0")
+			break
+		}
+	}
+	for _, f := range filters {
+		*lines = append(*lines, f.summary(ifb))
+	}
+}
+
+func nlDumpIngressFilterSummary(ifindex int) string {
+	filters, err := nlReadIngressFilters(ifindex)
+	if err != nil {
+		return ""
+	}
+	var lines []string
+	summarizeIngressFilters(filters, &lines)
+	return strings.Join(lines, "\n")
+}

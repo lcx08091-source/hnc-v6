@@ -85,13 +85,11 @@ func nativeTCAbsentErr(err error) bool {
 	if err == nil {
 		return true
 	}
-	s := strings.ToLower(err.Error())
-	for _, k := range []string{"no such file", "not found", "does not exist", "cannot find", "invalid handle", "enoent", "einval", "no such device"} {
-		if strings.Contains(s, k) {
-			return true
-		}
-	}
-	return false
+	// 只认内核明确的 ENOENT/ESRCH。tc 本身缺失、设备消失、语法错误及 EINVAL 不能视作清理成功。
+	s := strings.ToLower(strings.TrimSpace(err.Error()))
+	return strings.HasSuffix(s, "rtnetlink answers: no such file or directory") ||
+		strings.HasSuffix(s, "rtnetlink answers: no such process") ||
+		strings.HasSuffix(s, "error: filter with specified priority/protocol not found.")
 }
 
 // limitRateMatch 读回速率是否与期望一致(允许 2% 误差, 覆盖 Shell 与原生换算差异)。
