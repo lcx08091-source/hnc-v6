@@ -341,10 +341,10 @@ func saveAppLimits(hncDir string, file AppLimitFile) error {
 // 只通知看门狗，不等待或假定内核规则已生效。原子替换不跟随旧标记的符号链接。
 func triggerAppLimitApply(hncDir string) error {
 	marker := filepath.Join(hncDir, "run", "app_limit.dirty")
-	if err := os.MkdirAll(filepath.Dir(marker), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(marker), 0700); err != nil {
 		return err
 	}
-	return writeFileAtomicWithPerm(marker, nil, 0644)
+	return writeFileAtomicWithPerm(marker, nil, 0600)
 }
 
 func appLimitPending(hncDir, detail string) actionResp {

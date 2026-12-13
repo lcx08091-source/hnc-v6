@@ -39,15 +39,6 @@ func appSubtreeGuard(dm map[string]any) actionResp {
 
 var appQoSFirewallFn = applyDeviceFirewallAtomic
 
-func appQoSQueued(dir, detail string) actionResp {
-	r := actionResp{OK: true, Status: actionStatusPendingSync, Detail: detail}.withStep("config", actionStepApplied)
-	if err := writeFileAtomicWithPerm(filepath.Join(dir, "run", "app_limit.dirty"), nil, 0600); err != nil {
-		r.OK, r.Error, r.Detail, r.Status = false, "watchdog notify failed", "已保存配置，未能通知看门狗："+err.Error(), actionStatusPartial
-		return r.withStep("watchdog", actionStepFailed)
-	}
-	return r.withStep("watchdog", actionStepPending)
-}
-
 func rollbackAppQoS(dir, mac string, mid int, prior map[string]any) error {
 	return rulesStore.Mutate(dir, func(root map[string]any) error {
 		current, ok := getOrEnsureDeviceEntryLocked(root, mac, false)
@@ -154,7 +145,7 @@ func actionAppQosSet(hncDir string, p map[string]string) actionResp {
 				return res
 			}
 		}
-		return appQoSQueued(hncDir, "app_qos="+val+" mac="+mac)
+		return appLimitPending(hncDir, "app_qos="+val+" mac="+mac)
 	}
 	if enabled {
 		// 设备 class 挂在 mark_id 上; 没有就分配(只分配 mid + iptables mark, 不碰限速)
@@ -174,5 +165,5 @@ func actionAppQosSet(hncDir string, p map[string]string) actionResp {
 		return actionResp{OK: false, Error: "rules.json write failed", Detail: strings.TrimSpace(out)}
 	}
 	// 看门狗 appLimitApplyLoop 见到这个标记 3 秒内重新生成计划并下发
-	return appQoSQueued(hncDir, "app_qos="+val+" mac="+mac)
+	return appLimitPending(hncDir, "app_qos="+val+" mac="+mac)
 }

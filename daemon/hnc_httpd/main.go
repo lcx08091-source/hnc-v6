@@ -250,6 +250,14 @@ func main() {
 	// 启动急救: 在写入 run/httpd.pid 之前执行 EXDEV 安全的 run/ 抢救迁移与孤儿 .tmp 清理
 	rescueRunTmpfs(*flagHNCDir)
 
+	// 修复 JSON 已发布而伴生文件尚未同步时的异常退出。仅对有效源操作。
+	if err := repairAppLimitFlat(*flagHNCDir); err != nil {
+		log.Printf("应用限速伴生文件或通知未恢复: %v", err)
+		if e := markLimitRepair(*flagHNCDir); e != nil {
+			log.Printf("无法登记应用限速待恢复状态: %v", e)
+		}
+	}
+
 	// 写 pid
 	pidFile := *flagHNCDir + "/run/httpd.pid"
 	if err := os.WriteFile(pidFile, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0644); err != nil {
