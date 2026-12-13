@@ -446,8 +446,10 @@ type ctlDevState struct {
 }
 
 type ctlStateFile struct {
-	Version int                     `json:"version"`
-	Devices map[string]*ctlDevState `json:"devices"`
+	// 保留最近一次明确的计费来源。旧版没有该字段，默认允许首次安装缺省。
+	BillingSource string                  `json:"billing_source,omitempty"`
+	Version       int                     `json:"version"`
+	Devices       map[string]*ctlDevState `json:"devices"`
 	// v5.26 T4: 全局告警月度配额的每设备去重(mac → 已发档位的计费月 key)。
 	// 加字段不改旧字段, 旧状态文件自动补 nil。
 	GlobalAlertWarn map[string]string `json:"global_alert_warn,omitempty"`
@@ -698,6 +700,7 @@ func (c *limitCtl) saveStateLocked(now time.Time, force bool) error {
 		persistedDevs[mac] = s
 	}
 	snap := ctlStateFile{
+		BillingSource:   c.st.BillingSource,
 		Version:         c.st.Version,
 		Devices:         persistedDevs,
 		GlobalAlertWarn: c.st.GlobalAlertWarn,
@@ -817,44 +820,66 @@ func numOf(v interface{}) float64 {
 	return 0
 }
 
-// 可选配置缺省时兼容旧版。存在但读不出、格式或数值错误时返回 0，
-// 由调用者暂停本轮结算，防止误按自然月清空累计量。
-func readBillingDayCached(hncDir string, cache *jsonFileCache) (int, map[string]interface{}, bool) {
-	readObject := func(path string) (map[string]interface{}, bool) {
+const (
+	billingPhone = "phone_usage_config.json"
+	billingRules = "rules.json"
+)
+
+type billingSnapshot struct {
+	day    int // 0 表示读不到可靠的结算日
+	source string
+	rules  map[string]any
+}
+
+func checkedBillingDay(v any, max int) int {
+	day := numOf(v)
+	if day >= 1 && day <= float64(max) && math.Trunc(day) == day {
+		return int(day)
+	}
+	return 0
+}
+
+// 首装和没有计费选项的旧配置默认 1 日。曾经明确指定计费日的来源
+// 若整个文件暂时消失，则保留旧用量，不能默认为切换账期。新配置显式
+// 设置为 1 日仍然有效。规则中的旧版结算日支持 29 至 31 日按月末截断。
+func readBillingSnapshot(hncDir string, cache *jsonFileCache, previous string) billingSnapshot {
+	readObject := func(path string) (map[string]any, bool) {
 		raw, err := cache.read(path)
 		if os.IsNotExist(err) {
 			return nil, true
 		}
-		m, ok := raw.(map[string]interface{})
+		m, ok := raw.(map[string]any)
 		return m, err == nil && ok && m != nil
 	}
-	rules, ok := readObject(filepath.Join(hncDir, "data", "rules.json"))
-	if !ok {
-		return 0, nil, false
+	rules, ok := readObject(rulesFilePath(hncDir))
+	if !ok || rules != nil && !validRuleContainers(rules) {
+		return billingSnapshot{}
 	}
+	b := billingSnapshot{rules: rules}
 	phone, ok := readObject(puConfigPath(hncDir))
-	if !ok {
-		return 0, rules, rules != nil
+	if !ok || phone == nil && previous == billingPhone {
+		return b
 	}
-	for _, cfg := range []map[string]interface{}{phone, rules} {
-		if v, has := cfg["billing_day"]; has {
-			day := numOf(v)
-			if !(day >= 1 && day <= 31 && math.Trunc(day) == day) {
-				return 0, rules, rules != nil
-			}
-			return int(day), rules, rules != nil
-		}
+	if value, has := phone["billing_day"]; has {
+		b.day, b.source = checkedBillingDay(value, 28), billingPhone
+		return b
 	}
-	return 1, rules, rules != nil
+	if rules == nil && previous == billingRules {
+		return b
+	}
+	if value, has := rules["billing_day"]; has {
+		b.day, b.source = checkedBillingDay(value, 31), billingRules
+		return b
+	}
+	b.day = 1
+	return b
 }
 
 func (c *limitCtl) readBillingDay() int {
-	var cache *jsonFileCache
-	if c != nil {
-		cache = c.jsonCache
-	}
-	bd, _, _ := readBillingDayCached(c.hncDir, cache)
-	return bd
+	c.mu.Lock()
+	previous := c.st.BillingSource
+	c.mu.Unlock()
+	return readBillingSnapshot(c.hncDir, c.jsonCache, previous).day
 }
 
 func (c *limitCtl) hasActivePolicyOrOverrideLocked() bool {
@@ -885,15 +910,15 @@ func readObserved(hncDir string) (map[string]limitRule, int, bool) {
 
 // readPolicyRules 一次读取速率、待同步标记和黑名单，不混用两次读取的快照。
 func readPolicyRules(hncDir string) (map[string]limitObservation, int, bool) {
-	bd, root, ok := readBillingDayCached(hncDir, nil)
-	if !ok || root == nil {
-		return nil, bd, false
+	snapshot := readBillingSnapshot(hncDir, nil, "")
+	if snapshot.rules == nil {
+		return nil, snapshot.day, false
 	}
-	out, ok := policyObservations(root)
+	out, ok := policyObservations(snapshot.rules)
 	if !ok {
 		return nil, 0, false
 	}
-	return out, bd, ok
+	return out, snapshot.day, ok
 }
 
 func policyObservations(root map[string]any) (map[string]limitObservation, bool) {
@@ -1078,12 +1103,18 @@ func (c *limitCtl) tick(now time.Time) {
 		rulesOK    bool
 	)
 	devs, devsOK = c.readDevices(useIdleCache, now)
+	var cache *jsonFileCache
 	if useIdleCache {
-		billingDay, _, rulesOK = readBillingDayCached(c.hncDir, c.jsonCache)
-	} else {
-		obs, billingDay, rulesOK = readPolicyRules(c.hncDir)
+		cache = c.jsonCache
 	}
-
+	billing := readBillingSnapshot(c.hncDir, cache, c.st.BillingSource)
+	billingDay, rulesOK = billing.day, billing.rules != nil
+	if !useIdleCache && rulesOK {
+		obs, rulesOK = policyObservations(billing.rules)
+		if !rulesOK {
+			billingDay = 0
+		}
+	}
 	if billingDay == 0 {
 		c.viewMu.Lock()
 		if c.viewIssue == "" {
@@ -1092,6 +1123,10 @@ func (c *limitCtl) tick(now time.Time) {
 		}
 		c.viewMu.Unlock()
 		return
+	}
+	if c.st.BillingSource != billing.source {
+		c.st.BillingSource = billing.source
+		c.dirty = true
 	}
 	ms := billingPeriodStart(now, billingDay)
 	monKey := ms.Format("2006-01-02")
