@@ -104,8 +104,28 @@ tc_app_child_owned() {
 }
 
 # 单条删除前后均核验同代接口。读回时只有刚主动解绑定的这一个类可暂时没有过滤器。
+# 分类器删除后若 class 删除失败，补回原分类器；否则留下无签名子类，下一轮无法判定归属。
+tc_restore_inner_bindings() {
+    local dev=$1 cid=$2 child=$3 idx=$4 before=$5 current type target pref proto kind handle
+    current=$(tc_app_tree_snapshot "$dev" "$cid" "$child") || return 1
+    printf '%s\n' "$current" | grep -Fxq "C $child" || return 1
+    while read -r type target pref proto kind handle; do
+        [ "$type" = F ] && [ "$target" = "$child" ] || continue
+        printf '%s\n' "$current" | grep -Fxq "F $child $pref $proto $kind $handle" && continue
+        [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+        set -- filter add dev "$dev" parent "1:$cid" protocol "$proto" pref "$pref" handle "$handle" "$kind"
+        if [ "$kind" = u32 ]; then set -- "$@" match u32 0 0; fi
+        tc "$@" flowid "1:$child" 2>/dev/null || return 1
+    done <<SNAPSHOT
+$before
+SNAPSHOT
+    current=$(tc_app_tree_snapshot "$dev" "$cid") || return 1
+    [ "$idx" = "$(tc_ifindex "$dev")" ] &&
+        [ "$(printf '%s\n' "$current" | grep "^F $child " | sort)" = "$(printf '%s\n' "$before" | grep "^F $child " | sort)" ]
+}
+
 tc_remove_inner_target() {
-    local dev=$1 cid=$2 child=$3 remove_class=$4 idx snap line type target pref proto kind handle
+    local dev=$1 cid=$2 child=$3 remove_class=$4 idx snap line type target pref proto kind handle after
     case "$child" in ''|*[!0-9a-f]*) return 1 ;; esac
     idx=$(tc_ifindex "$dev") || return 1
     line=$(tc_class_line "$dev" "$child") || return 1
@@ -116,17 +136,26 @@ tc_remove_inner_target() {
     while read -r type target pref proto kind handle; do
         [ "$type" = F ] && [ "$target" = "$child" ] || continue
         [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
-        tc filter del dev "$dev" parent "1:$cid" protocol "$proto" pref "$pref" handle "$handle" "$kind" 2>/dev/null || return 1
+        if ! tc filter del dev "$dev" parent "1:$cid" protocol "$proto" pref "$pref" handle "$handle" "$kind" 2>/dev/null; then
+            tc_restore_inner_bindings "$dev" "$cid" "$child" "$idx" "$snap" || return 2
+            return 1
+        fi
     done <<SNAPSHOT
 $snap
 SNAPSHOT
-    snap=$(tc_app_tree_snapshot "$dev" "$cid" "$child") || return 1
-    if printf '%s\n' "$snap" | grep -q "^F $child "; then return 1; fi
+    if ! after=$(tc_app_tree_snapshot "$dev" "$cid" "$child") ||
+        printf '%s\n' "$after" | grep -q "^F $child "; then
+        tc_restore_inner_bindings "$dev" "$cid" "$child" "$idx" "$snap" || return 2
+        return 1
+    fi
     [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
     if [ "$remove_class" = 1 ]; then
-        tc class del dev "$dev" parent "1:$cid" classid "1:$child" 2>/dev/null || return 1
-        line=$(tc_class_line "$dev" "$child") || return 1
-        [ -z "$line" ] && [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+        if ! tc class del dev "$dev" parent "1:$cid" classid "1:$child" 2>/dev/null ||
+            ! line=$(tc_class_line "$dev" "$child") || [ -n "$line" ]; then
+            tc_restore_inner_bindings "$dev" "$cid" "$child" "$idx" "$snap" || return 2
+            return 1
+        fi
+        [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
     fi
     return 0
 }

@@ -20,8 +20,19 @@ tc(){
                 *"pref 9 handle 802::800 u32") sed -i '/flowid 1:9e05/d;/match 00000000/d' "$state/filter";;
                 *) bad "unexpected filter deletion: $*";;
             esac;;
+        "filter add")
+            echo "$*" >> "$state/writes"
+            case "$*" in
+                *"protocol all pref 1 handle 0x4000000/0xfc000000 fw flowid 1:9001")
+                    echo 'filter protocol all pref 1 fw chain 0 handle 0x4000000/0xfc000000 classid 1:9001' >> "$state/filter" ;;
+                *"protocol all pref 9 handle 802::800 u32 match u32 0 0 flowid 1:9e05")
+                    echo 'filter protocol all pref 9 u32 chain 0 fh 802::800 order 2048 key ht 802 bkt 0 flowid 1:9e05 not_in_hw' >> "$state/filter"
+                    echo '  match 00000000/00000000 at 0' >> "$state/filter" ;;
+                *) bad "unexpected rollback: $*";;
+            esac;;
         "class del")
             echo "$*" >> "$state/writes"
+            [ ! -e "$state/reject" ] || return 2
             case "$*" in
                 *"classid 1:9001") sed -i '/class htb 1:9001 /d' "$state/class";;
                 *"classid 1:9e05") sed -i '/class htb 1:9e05 /d' "$state/class";;
@@ -81,6 +92,14 @@ reset_tree
 touch "$state/noop"
 if tc_remove_inner_child wlan2 5 9001; then bad 'no-op ACK counted';fi
 grep -q '^class htb 1:9001 ' "$state/class" || bad 'deleted still-referenced class'
+for candidate in 9001 9e05;do
+    reset_tree
+    touch "$state/reject"
+    if tc_remove_inner_child wlan2 5 "$candidate"; then bad 'class reject counted';fi
+    tc_app_child_owned wlan2 5 "$candidate" || bad 'lost binding after rejected class deletion'
+    rm "$state/reject"
+    tc_remove_inner_child wlan2 5 "$candidate" || bad 'cleanup not retryable after compensation'
+done
 reset_tree
 cat >>"$state/class" <<'QOS'
 class htb 1:a015 parent 1:5
