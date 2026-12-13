@@ -259,6 +259,16 @@ func main() {
 		}
 		log.Fatalf("启动暂停，配置恢复失败，已保留事务现场: %v", err)
 	}
+	// 回滚已有自己的已校验快照，不可在恢复它之前写入另一份历史规则。
+	if *flagRollbackConfig != "restore" {
+		if err := rulesStore.recoverMissingAtStartup(*flagHNCDir); err != nil {
+			log.Printf("启动暂停，规则文件未能恢复: %v", err)
+			if maintenance && errors.Is(err, errRulesLockTimeout) {
+				os.Exit(75)
+			}
+			os.Exit(74)
+		}
+	}
 	if *flagRollbackConfig != "" {
 		if err := rollbackConfig(*flagHNCDir, *flagRollbackConfig); err != nil {
 			log.Printf("rollback configuration failed: %v", err)
