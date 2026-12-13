@@ -45,11 +45,19 @@ func HotspotSession(runDir string) string {
 	if err != nil || !ValidRegular(st) || st.Size() != int64(hotspotRecordSize) {
 		return ""
 	}
-	b, err := ReadRegularTail(path, st, int64(hotspotRecordSize))
+	f, err := os.OpenFile(path, regularFlags, 0)
 	if err != nil {
 		return ""
 	}
-	if session, ready := ParseHotspotRecord(string(b)); ready {
+	defer f.Close()
+	if opened, err := f.Stat(); err != nil || !sameFile(st, opened) {
+		return ""
+	}
+	var b [hotspotRecordSize]byte
+	if _, err := f.ReadAt(b[:], 0); err != nil {
+		return ""
+	}
+	if session, ready := ParseHotspotRecord(string(b[:])); ready && exclusiveHolder(f) && StillSource(path, st) {
 		return session
 	}
 	return ""
