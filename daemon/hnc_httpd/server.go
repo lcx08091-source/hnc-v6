@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -1072,25 +1071,21 @@ func (s *server) apiStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawName := "stats_raw.jsonl"
-	dailyName := "stats_daily.jsonl"
-	rawPath := filepath.Join(s.hncDir, "data", rawName)
-	dailyPath := filepath.Join(s.hncDir, "data", dailyName)
-
-	raw := readJSONL(rawPath)
-	daily := readJSONL(dailyPath)
-
-	// 过滤 mac(v5.21: 合并过的旧 MAC 的行也算进来; 行本身的 mac 不改, 计数器差分仍按原 MAC 分组)
-	if macFilter != "" {
-		resolve := macAliasResolver(s.hncDir)
-		raw = filterByMACResolved(raw, resolve(macFilter), resolve)
-		daily = filterByMACResolved(daily, resolve(macFilter), resolve)
+	buckets, partial, err := readLegacyStats(r.Context(), s.hncDir, rangeParam, macFilter, time.Now())
+	if err != nil {
+		statsUnavailable(w)
+		return
 	}
-
-	buckets := aggregate(rangeParam, raw, daily)
-	buckets = s.simMergeStats(rangeParam, macFilter, buckets) // 模拟环境; 关闭时原样
-
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	buckets = s.simMergeStats(rangeParam, macFilter, buckets)
+	sampled := false
+	for _, b := range buckets {
+		if b.Sampled {
+			sampled = true
+			break
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "available": true, "data_status": statsDataStatus(partial, sampled),
 		"range":   rangeParam,
 		"mac":     macFilter,
 		"source":  sourceParam,
@@ -1124,30 +1119,6 @@ func readJSON(path string) (interface{}, error) {
 		return nil, err
 	}
 	return v, nil
-}
-
-// readJSONL 按行解析,容忍损坏行(rollup 的 awk 也这么做)
-func readJSONL(path string) []map[string]interface{} {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	var out []map[string]interface{}
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		var m map[string]interface{}
-		if err := json.Unmarshal([]byte(line), &m); err != nil {
-			continue // 跳过损坏行
-		}
-		out = append(out, m)
-	}
-	return out
 }
 
 func setNoStore(w http.ResponseWriter) {
@@ -1230,179 +1201,6 @@ func validMAC(m string) bool {
 		}
 	}
 	return true
-}
-
-// filterByMACResolved 按别名解析后的 MAC 过滤统计行(v5.21 设备合并)。
-func filterByMACResolved(rows []map[string]interface{}, mac string, resolve func(string) string) []map[string]interface{} {
-	out := make([]map[string]interface{}, 0, len(rows))
-	for _, r := range rows {
-		if m, _ := r["mac"].(string); m != "" && resolve(m) == mac {
-			out = append(out, r)
-		}
-	}
-	return out
-}
-
-// Bucket 聚合结果:label + rx + tx
-type Bucket struct {
-	Label string `json:"label"`
-	RX    int64  `json:"rx"`
-	TX    int64  `json:"tx"`
-}
-
-// aggregate 按 range 聚合 raw + daily 到桶数组
-// 算法跟 WebUI 的 aggregateStats 等价
-func aggregate(rangeParam string, raw, daily []map[string]interface{}) []Bucket {
-	now := time.Now()
-	loc := now.Location()
-	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
-	todayStr := todayStart.Format("2006-01-02")
-
-	// 今日从 raw 实时算 delta
-	// 历史从 daily 读
-	if rangeParam == "today" {
-		return aggregateToday(raw, todayStart)
-	}
-
-	// week / month / all
-	var dates []string
-	switch rangeParam {
-	case "week":
-		dates = lastNDates(now, 7)
-	case "month":
-		dates = lastNDates(now, 30)
-	case "all":
-		// 从最早 daily 日期到今天,最多 90 天; 先将 earliest 钳制在 today - 89 天,
-		// 防止未校时(如 1970-01-01)或异常日期让 datesFromTo 构造超大跨度切片。
-		minDate := todayStart.AddDate(0, 0, -89).Format("2006-01-02")
-		earliest := todayStr
-		for _, d := range daily {
-			if ds, _ := d["date"].(string); ds != "" && ds < earliest {
-				earliest = ds
-			}
-		}
-		if earliest < minDate {
-			earliest = minDate
-		}
-		dates = datesFromTo(earliest, todayStr)
-		if len(dates) > 90 {
-			dates = dates[len(dates)-90:]
-		}
-	}
-
-	// 按 date 聚合 daily
-	dmap := make(map[string]*Bucket)
-	for _, d := range daily {
-		date, _ := d["date"].(string)
-		if date == "" {
-			continue
-		}
-		b, ok := dmap[date]
-		if !ok {
-			b = &Bucket{}
-			dmap[date] = b
-		}
-		b.RX += int64(getFloat(d, "rx"))
-		b.TX += int64(getFloat(d, "tx"))
-	}
-
-	// 今日用 raw 实时覆盖 daily
-	todayBuckets := aggregateToday(raw, todayStart)
-	var todayRx, todayTx int64
-	for _, b := range todayBuckets {
-		todayRx += b.RX
-		todayTx += b.TX
-	}
-	if todayRx > 0 || todayTx > 0 {
-		dmap[todayStr] = &Bucket{RX: todayRx, TX: todayTx}
-	}
-
-	out := make([]Bucket, 0, len(dates))
-	for _, d := range dates {
-		b := dmap[d]
-		label := d[5:] // MM-DD
-		if b == nil {
-			out = append(out, Bucket{Label: label})
-		} else {
-			out = append(out, Bucket{Label: label, RX: b.RX, TX: b.TX})
-		}
-	}
-	return out
-}
-
-// aggregateToday 把今日 raw 按小时分桶,每 MAC 独立算 delta 后汇总
-func aggregateToday(raw []map[string]interface{}, todayStart time.Time) []Bucket {
-	t0 := todayStart.Unix()
-	t1 := t0 + 86400
-	buckets := make([]Bucket, 24)
-	for i := 0; i < 24; i++ {
-		buckets[i].Label = twoDigit(i) + ":00"
-	}
-
-	// 按 mac 分组,时间排序,算 delta; 取当日零点前最后一条有效 raw 采样作零点基线消除跨零点丢窗
-	byMac := make(map[string][]map[string]interface{})
-	preMidnight := make(map[string]map[string]interface{})
-	for _, r := range raw {
-		if r == nil {
-			continue
-		}
-		ts := int64(getFloat(r, "ts"))
-		if ts <= 0 || ts >= t1 {
-			continue
-		}
-		mac, _ := r["mac"].(string)
-		if mac == "" {
-			continue
-		}
-		if ts < t0 {
-			if prev, exists := preMidnight[mac]; !exists || ts >= int64(getFloat(prev, "ts")) {
-				preMidnight[mac] = r
-			}
-			continue
-		}
-		byMac[mac] = append(byMac[mac], r)
-	}
-	for mac, arr := range byMac {
-		sort.Slice(arr, func(i, j int) bool {
-			return getFloat(arr[i], "ts") < getFloat(arr[j], "ts")
-		})
-		if pre, ok := preMidnight[mac]; ok {
-			withBase := make([]map[string]interface{}, 0, len(arr)+1)
-			withBase = append(withBase, pre)
-			withBase = append(withBase, arr...)
-			arr = withBase
-		}
-		for i := 1; i < len(arr); i++ {
-			curRx := int64(getFloat(arr[i], "rx"))
-			prevRx := int64(getFloat(arr[i-1], "rx"))
-			curTx := int64(getFloat(arr[i], "tx"))
-			prevTx := int64(getFloat(arr[i-1], "tx"))
-			dRx := curRx - prevRx
-			if dRx < 0 {
-				dRx = 0
-			}
-			dTx := curTx - prevTx
-			if dTx < 0 {
-				dTx = 0
-			}
-			ts := int64(getFloat(arr[i], "ts"))
-			hour := time.Unix(ts, 0).In(todayStart.Location()).Hour()
-			if hour >= 0 && hour < 24 {
-				buckets[hour].RX += dRx
-				buckets[hour].TX += dTx
-			}
-		}
-	}
-	return buckets
-}
-
-func getFloat(m map[string]interface{}, k string) float64 {
-	if v, ok := m[k]; ok {
-		if f, ok2 := v.(float64); ok2 {
-			return f
-		}
-	}
-	return 0
 }
 
 func twoDigit(n int) string {

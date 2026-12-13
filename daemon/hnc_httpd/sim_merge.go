@@ -412,6 +412,9 @@ func (s *server) simMergeStats(rangeParam, macFilter string, buckets []Bucket) [
 		}
 		if rangeParam == "today" {
 			for h := 0; h < 24 && h < len(buckets); h++ {
+				if h <= now.Hour() || v.Hours[h][0] > 0 || v.Hours[h][1] > 0 {
+					buckets[h].Sampled = true
+				}
 				buckets[h].RX += int64(v.Hours[h][0])
 				buckets[h].TX += int64(v.Hours[h][1])
 			}
@@ -419,6 +422,7 @@ func (s *server) simMergeStats(rangeParam, macFilter string, buckets []Bucket) [
 		}
 		for j := len(buckets) - 1; j >= 0; j-- {
 			if buckets[j].Label == todayLabel {
+				buckets[j].Sampled = true
 				buckets[j].RX += int64(v.Down)
 				buckets[j].TX += int64(v.Up)
 				break

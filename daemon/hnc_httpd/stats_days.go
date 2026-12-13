@@ -9,14 +9,13 @@
 package main
 
 import (
-	"bufio"
-	"encoding/json"
+	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"net/http"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -56,16 +55,9 @@ func dayFileKeys(from, to time.Time) []string {
 	return keys
 }
 
-// onlineHoursDayRE / onlineHoursMACRE v5.11: online_hours.jsonl 坏行兜底解析。
-// bin/watchdog.sh 的 `_oh_ts=$(_now_s)` 把变量当命令执行, 写出的行是
-// {"t":,"day":"YYYYMMDD","mac":"…"} —— 不是合法 JSON, 旧读侧 Unmarshal 失败
-// 即丢弃, /api/online_hours 因此恒为空。聚合只需要 day / mac(/ m)字段,
-// 这里对坏行按字段正则提取, 已落盘的历史数据也能恢复。
-var (
-	onlineHoursDayRE = regexp.MustCompile(`"day"\s*:\s*"([0-9]{8})"`)
-	onlineHoursMACRE = regexp.MustCompile(`"mac"\s*:\s*"([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})"`)
-	onlineHoursMinRE = regexp.MustCompile(`"m"\s*:\s*([0-9]+)`)
-)
+// 早期看门狗曾把时间戳写成空值。只修复这一种已知前缀，仍严格解码
+// 余下字段，避免把损坏或截断的分钟记录当作整小时。
+var onlineEmptyTimestamp = regexp.MustCompile(`^\{\s*"t"\s*:\s*,`)
 
 const (
 	// onlineLegacyRowMin v5.30 之前的行没有 m 字段: 那时一行 = 一次 ~55 分钟的
@@ -80,64 +72,50 @@ const (
 // 每 ~55 分钟 / 跨日 / 退出时落一行 {"t","day","mac","m"}; 有 m 按 m 算,
 // 旧行没有 m 按 onlineLegacyRowMin 算。now 注入(测试不读真实时钟)。
 func onlineMinutesByMAC(hncDir string, days int, now time.Time) map[string]map[string]int {
-	out := map[string]map[string]int{}
-	path := filepath.Join(hncDir, "run", "online_hours.jsonl")
-	f, err := os.Open(path)
-	if err != nil {
-		return out
-	}
-	defer f.Close()
-	cutoff := now.AddDate(0, 0, -days).Format("20060102")
-	resolve := macAliasResolver(hncDir) // v5.21: 合并过的旧 MAC 在线时长算到新 MAC 上
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 8192), 256*1024)
-	for sc.Scan() {
-		line := sc.Bytes()
-		if len(line) < 10 {
-			continue
-		}
+	data, _, _ := readOnlineMinutes(context.Background(), hncDir, days, now)
+	return data
+}
+
+func readOnlineMinutes(ctx context.Context, dir string, days int, now time.Time) (map[string]map[string]int, bool, error) {
+	out := make(map[string]map[string]int)
+	path := filepath.Join(dir, "run", "online_hours.jsonl")
+	cutoff := now.AddDate(0, 0, 1-days).Format("20060102")
+	today := now.Format("20060102")
+	resolve := macAliasResolver(dir)
+	partial, err := scanStatsRows(ctx, path, maxOnlineStatsBytes, 256<<10, func(line []byte) bool {
 		var row struct {
-			Day string `json:"day"`
-			MAC string `json:"mac"`
-			M   *int   `json:"m"`
+			Day string         `json:"day"`
+			MAC string         `json:"mac"`
+			M   jsontext.Value `json:"m"`
+			T   *int64         `json:"t"`
 		}
-		if err := json.Unmarshal(line, &row); err != nil {
-			// v5.11: 坏行兜底(见 onlineHoursDayRE 注释)
-			dm := onlineHoursDayRE.FindSubmatch(line)
-			mm := onlineHoursMACRE.FindSubmatch(line)
-			if dm == nil || mm == nil {
-				continue
-			}
-			row.Day = string(dm[1])
-			row.MAC = strings.ToLower(string(mm[1]))
-			row.M = nil
-			if m := onlineHoursMinRE.FindSubmatch(line); m != nil {
-				if v, err := strconv.Atoi(string(m[1])); err == nil {
-					row.M = &v
-				}
-			}
+		if onlineEmptyTimestamp.Match(line) {
+			line = onlineEmptyTimestamp.ReplaceAll(line, []byte(`{"t":0,`))
 		}
-		if row.MAC == "" || row.Day < cutoff {
-			continue
+		if json.Unmarshal(line, &row, json.RejectUnknownMembers(true)) != nil || !validMAC(strings.ToLower(row.MAC)) {
+			return false
+		}
+		if _, err := time.Parse("20060102", row.Day); err != nil || row.Day > today {
+			return false
 		}
 		mins := onlineLegacyRowMin
-		if row.M != nil {
-			mins = *row.M
+		if row.M != nil && (json.Unmarshal(row.M, &mins) != nil || mins <= 0 || mins > onlineDayMaxMin) {
+			return false
 		}
-		if mins <= 0 {
-			continue
+		if row.Day < cutoff {
+			return true
 		}
-		row.MAC = resolve(strings.ToLower(row.MAC))
-		if out[row.MAC] == nil {
-			out[row.MAC] = map[string]int{}
+		mac := resolve(strings.ToLower(row.MAC))
+		if out[mac] == nil {
+			out[mac] = make(map[string]int)
 		}
-		v := out[row.MAC][row.Day] + mins
-		if v > onlineDayMaxMin {
-			v = onlineDayMaxMin
-		}
-		out[row.MAC][row.Day] = v
+		out[mac][row.Day] = min(onlineDayMaxMin, out[mac][row.Day]+mins)
+		return true
+	})
+	if err != nil {
+		return nil, false, err
 	}
-	return out
+	return out, partial, nil
 }
 
 // onlineNowFn /api/online_hours 的「现在」(测试注入, 不读真实时钟)。
@@ -174,8 +152,14 @@ func (s *server) apiOnlineHours(w http.ResponseWriter, r *http.Request) {
 		days = 30
 	}
 	// v5.30 T1a: online_min = 按天在线分钟(新); hours = 分钟 / 60 向下取整(兼容旧前端)。
-	mins := s.simMergeOnlineMinutes(onlineMinutesByMAC(s.hncDir, days, onlineNowFn())) // 模拟环境; 关闭时原样
+	mins, partial, err := readOnlineMinutes(r.Context(), s.hncDir, days, onlineNowFn())
+	if err != nil {
+		statsUnavailable(w)
+		return
+	}
+	mins = s.simMergeOnlineMinutes(mins)
 	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok": true, "available": true, "data_status": statsDataStatus(partial, len(mins) > 0),
 		"days":       days,
 		"hours":      onlineHoursFromMinutes(mins),
 		"online_min": mins,
