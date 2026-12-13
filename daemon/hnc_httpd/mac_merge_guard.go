@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"hnc.io/dpid/alert"
 )
 
 // 别名表是提交点，归档包含可写回的原始设备规则。解析失败、特殊文件或
@@ -57,6 +59,9 @@ func checkArchivedDevice(mac string, snap macDeviceSnap) error {
 		if err != nil || !delay.active() {
 			return bad
 		}
+	}
+	if snap.KnownFirstSeen < 0 || snap.KnownMarkedAt < 0 {
+		return bad
 	}
 	if snap.EncdnsPolicy != "" && !validEncdnsPolicy(snap.EncdnsPolicy) {
 		return bad
@@ -156,6 +161,7 @@ func checkedArchives(dir string, now int64) (*macMergeArchiveFile, error) {
 }
 
 type mergeConfigInputs struct {
+	known               map[string]alert.KnownDevice
 	src                 connSources
 	enc                 encdnsConf
 	encRaw              []byte
@@ -168,6 +174,10 @@ func (s *server) mergeConfigSnapshot() (mergeConfigInputs, error) {
 	dir := s.hncDir
 	var x mergeConfigInputs
 	var err error
+	x.known, err = alert.KnownDevices(alert.NewConfig(dir))
+	if err != nil {
+		return x, err
+	}
 	x.src, err = s.readConnSources(lastFilterSync(dir, connSyncFile))
 	if err != nil {
 		return x, err
@@ -345,6 +355,13 @@ func (s *server) mergeFingerprint(a *macMergeArchive, staging bool) (string, err
 	old := macDeviceSnap{Rule: macRuleSnap{Loss: "0"}}
 	if !staging {
 		old = settings(from, oldPol, oldCtl)
+	}
+	// 自动检测的 first_seen 不代表用户确认。只对比用户是否主动标为已知。
+	if in.known[from].MarkedKnownAt > 0 {
+		old.KnownMarkedAt = 1
+	}
+	if in.known[to].MarkedKnownAt > 0 || staging && old.KnownMarkedAt != 0 {
+		target.KnownMarkedAt = 1
 	}
 	b, err := json.Marshal([2]macDeviceSnap{old, target})
 	if err != nil {
