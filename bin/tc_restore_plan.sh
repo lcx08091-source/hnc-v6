@@ -66,7 +66,6 @@ missing() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
 snapshot() {
     [ ! -L "$1" ] && [ -f "$1" ] || exit 1
     ident=$(stat -c '%d:%i:%s:%Y' "$1") || exit 1
-    stamp=${ident##*:}
     size=${ident%:*}
     size=${size##*:}
     case "$size" in ''|*[!0-9]*|????????*) exit 1 ;; esac
@@ -76,7 +75,25 @@ snapshot() {
     [ ! -L "$1" ] && [ -f "$1" ] && [ "$ident" = "$(stat -c '%d:%i:%s:%Y' "$1")" ] &&
         [ "$size" = "$(stat -c %s "$2")" ] || exit 1
 }
-now=$(date +%s)
+# 手机的 shell 可能将 10 位时间戳按有符号 32 位整数回绕；与逐条时间统一用 awk 比较。
+# 文件过期返回 3，只有行越界返回 4。取证失败不能按已确认的空表处理。
+live_window() {
+    for value in "$@"; do
+        case "$value" in ''|*[!0-9]*|???????????*) return 1 ;; esac
+    done
+    awk -v wall="$1" -v original="$2" -v current="${3:-$2}" -v oldest="${4:-$2}" -v newest="${5:-$2}" '
+        BEGIN {
+            low=wall-90; high=wall+5
+            if (original+0<low || original+0>high || current+0<low || current+0>high) exit 3
+            if (oldest+0<low || newest+0>high) exit 4
+        }' </dev/null
+}
+expire_live() {
+    [ "$lookup" != --clients ] || exit 3
+    live_src='' live_stamp=''
+    printf '{}\n' > "$tmp/live"
+    : > "$tmp/flat"
+}
 if [ "$lookup" = --app-limits ] || { { [ "$lookup" = --clients ] || [ "$lookup" = --slots ]; } && missing "$data/rules.json"; }; then
     printf '{}\n' > "$tmp/rules"
 else
@@ -88,19 +105,6 @@ printf '{}\n' > "$tmp/live"
 : > "$tmp/app_json"
 app_json=0
 app_flat=0
-if [ -z "$lookup" ] || [ "$lookup" = --clients ] || [ "$lookup" = --repairs ]; then
-    stamp=0
-    if ! missing "$data/devices.json"; then
-        snapshot "$data/devices.json" "$tmp/live" 4194304
-    elif ! missing "$flat"; then
-        snapshot "$flat" "$tmp/flat" 4194304
-    fi
-    if [ "$stamp" -lt "$((now-90))" ] || [ "$stamp" -gt "$((now+5))" ]; then
-        [ "$lookup" != --clients ] || exit 3
-        printf '{}\n' > "$tmp/live"
-        : > "$tmp/flat"
-    fi
-fi
 if { [ "$lookup" != --clients ] || [ "$report_stale" = 1 ]; } && [ "$lookup" != --slots ] && [ "$lookup" != --whitelist ] && [ "$lookup" != --qos ] && ! missing "$data/app_limits.flat"; then
     snapshot "$data/app_limits.flat" "$tmp/apps" 1048576
     app_flat=1
@@ -112,7 +116,6 @@ if { [ "$report_stale" = 1 ] || [ "$lookup" = --repairs ] || [ "$lookup" = --off
     app_json=1
 fi
 sh "$base/bin/json_guard.sh" "$tmp/rules" >/dev/null
-sh "$base/bin/json_guard.sh" "$tmp/live" >/dev/null
 iface=$1
 set -- "$tmp/rules" "$tmp/live" "$tmp/apps" "$tmp/flat" "$tmp/app_json"
 # 仅回收需要核实独立策略。每份只读一次，文件存在但不可读时不得按空配置处理。
@@ -125,12 +128,39 @@ if [ "$report_stale" = 1 ]; then
         sh "$base/bin/json_guard.sh" "$tmp/$name" >/dev/null
         set -- "$@" "$tmp/$name"
     done
+fi
+
+# 静态策略先校验完，再取最新设备表，缩短与守护进程周期更新相撞的时间。
+# 记录快照原件的身份和时间，不采用私有副本的修改时间。
+live_src='' live_id='' live_stamp='' now=0
+if [ -z "$lookup" ] || [ "$lookup" = --clients ] || [ "$lookup" = --repairs ]; then
+    if ! missing "$data/devices.json"; then
+        live_src="$data/devices.json"; live_copy="$tmp/live"
+    elif [ "$report_stale" = 0 ] && ! missing "$flat"; then
+        live_src=$flat; live_copy="$tmp/flat"
+    fi
+    if [ -n "$live_src" ]; then
+        snapshot "$live_src" "$live_copy" 4194304
+        live_id=$ident
+        live_size=$size
+        live_stamp=${ident##*:}
+        now=$(date +%s) || exit 1
+        live_window "$now" "$live_stamp" || {
+            [ "$?" = 3 ] || exit 1
+            expire_live
+        }
+    fi
+    [ -n "$live_src" ] || [ "$lookup" != --clients ] || exit 3
+    sh "$base/bin/json_guard.sh" "$tmp/live" >/dev/null
+fi
+if [ "$report_stale" = 1 ]; then
     # 有些 awk 把空字节当作行尾。按所有私有快照的实际字节数一次核对，
     # 不允许合法前缀掩盖后续的在线设备或用户策略。
     text_bytes=$(cat "$@" | tr -d '\000' | wc -c) || exit 1
     [ "$snapshot_bytes" -eq "$text_bytes" ] || exit 1
 fi
-awk -v report_stale="$report_stale" -v now="$now" -v iface="$iface" -v lookup="$lookup" \
+build_plan() {
+awk -v report_stale="$report_stale" -v now="$now" -v stamp="$live_stamp" -v iface="$iface" -v lookup="$lookup" \
     -v has_json="$app_json" -v has_flat="$app_flat" -v compare_apps="$compare_apps" -v report_apps="$report_apps" '
 function skip() { while (ch() ~ /[ \t\r\n]/) pos++ }
 # 固定两段缓存，避免部分 awk 每次取字符都回到整张表的开头。
@@ -574,6 +604,7 @@ END {
     }
     if (flat_error) bad()
     parse(current,"live")
+    oldest=newest=stamp+0
     for (m in clients) {
         if (live[m,"iface"]!="" && live[m,"iface"]!=iface) continue
         if (live[m,"mac"]!="" && tolower(live[m,"mac"])!=m) continue
@@ -582,10 +613,14 @@ END {
         if ((m,"last_seen") in live) {
             ts=live[m,"last_seen"]
             if (ts!~/^[0-9]+$/ || ts+0<now-90 || ts+0>now+5) continue
+            if (ts+0<oldest) oldest=ts+0
+            if (ts+0>newest) newest=ts+0
         }
         if (ipok(ip)) { refs[ip]++; address[m]=ip; active[m]=1 }
         else if ((m,"online") in live && (ip=="" || ip=="-" || ip6ok(ip))) active[m]=1
     }
+    # 仅供下方发布前复核，不输出到调用者。覆盖文件时间和已采纳的逐条证据。
+    if (stamp!="") printf "%.0f:%.0f\n", oldest, newest
     if (lookup=="--clients" || lookup=="--slots") {
         for (i=1;i<=count;i++) client(order[i])
         for (m in clients) if (!(m in result)) client(m)
@@ -600,3 +635,43 @@ END {
     for (m in denied) print "blacklist",m
     for (i=1;i<=count;i++) device(order[i])
 }' "$@"
+}
+
+# 只缓冲含动态表的计划，避免边打印边发现换主。静态配置和已降级到纯 MAC 的计划直接输出。
+if [ -z "$live_src" ]; then
+    build_plan "$@"
+    exit
+fi
+newline='
+'
+for pass in 1 2; do
+    rows=$(build_plan "$@") || exit 1
+    bounds=${rows%%"$newline"*}
+    case "$bounds" in *[!0-9:]*|:*|*:|*:*:*) exit 1 ;; *:*) ;; *) exit 1 ;; esac
+    case "$rows" in *"$newline"*) rows=${rows#*"$newline"} ;; *) rows= ;; esac
+
+    published=$(date +%s) || exit 1
+    [ -f "$live_src" ] && [ ! -L "$live_src" ] || exit 1
+    current=$(stat -c '%d:%i:%s:%Y' "$live_src") || exit 1
+    if [ "$current" != "$live_id" ]; then
+        # 定期原子刷新相同内容不应阻止恢复。只有大小一致且比对期间未再次换代才接受。
+        bytes=${current%:*}
+        [ "${bytes##*:}" = "$live_size" ] && cmp -s "$live_copy" "$live_src" || exit 1
+    fi
+    if [ "$published" != "$now" ] || [ "$current" != "$live_id" ]; then
+        live_window "$published" "$live_stamp" "${current##*:}" "${bounds%:*}" "${bounds#*:}" || {
+            case "$?" in
+                3) expire_live; build_plan "$@"; exit ;;
+                # 仍是有效文件，只重新计算一次跨过时限的行，不重新读取配置或设备表。
+                4) [ "$pass" = 1 ] || exit 1; now=$published; continue ;;
+                *) exit 1 ;;
+            esac
+        }
+        [ -f "$live_src" ] && [ ! -L "$live_src" ] &&
+            [ "$current" = "$(stat -c '%d:%i:%s:%Y' "$live_src")" ] || exit 1
+    fi
+    [ "$live_src" != "$flat" ] || missing "$data/devices.json" || exit 1
+    [ -z "$rows" ] || printf '%s\n' "$rows"
+    exit 0
+done
+exit 1
