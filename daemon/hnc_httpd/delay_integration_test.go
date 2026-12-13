@@ -34,7 +34,7 @@ func delayHTTPEnv(t *testing.T) string {
 			t.Fatal(err)
 		}
 	}
-	for _, name := range []string{"hnc_env.sh", "hnc_lock.sh", "hnc_constants.sh", "tc_rate_calc.sh", "tc_manager.sh"} {
+	for _, name := range []string{"hnc_env.sh", "tc_ownership.sh", "hnc_lock.sh", "hnc_constants.sh", "tc_rate_calc.sh", "tc_manager.sh"} {
 		b, err := os.ReadFile(filepath.Join(repo, "bin", name))
 		if err != nil {
 			t.Fatal(err)

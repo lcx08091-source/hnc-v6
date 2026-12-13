@@ -141,11 +141,15 @@ mock_teardown
 
 # ═══ ensure_ingress: 已有 mirred 时不得反复 del+重装 ════════════
 test_start "ensure_ingress: 识别 iproute2 真实输出的 pref 2 mirred, 不重装"
-mock_setup
-mock_set_stdout tc "filter parent ffff: protocol all pref 2 matchall chain 0
+. "$HNC_REPO_ROOT/test/fixtures/tc_env.sh"
+tc_state_env
+cat > "$HNC_DIR/tc-wlan2.ingress" <<'EOF'
+filter parent ffff: protocol all pref 2 matchall chain 0
 filter parent ffff: protocol all pref 2 matchall chain 0 handle 0x1
-	action order 1: mirred (Egress Redirect to device ifb0) stolen"
-tcm ensure_ingress wlan2 >/dev/null 2>&1
+    action order 1: mirred (Egress Redirect to device ifb0) stolen
+EOF
+out=$(tcm ensure_ingress wlan2 2>&1)
+assert_contains "$out" "TC_IFB_PATH=verified" && \
 assert_mock_not_called "ingress pref 2" "mirred 已在 pref 2, 不应 del pref 2" && \
     assert_mock_not_called "filter add" "mirred 已在, 不应重装" && test_pass
 mock_teardown

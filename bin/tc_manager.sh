@@ -144,11 +144,20 @@ qos_scale_raw() {
 qos_scale_percent() { qos_scale_raw; }
 
 qos_root_fallback_active() {
-    [ -f "$QOS_FALLBACK_MARKER" ] && return 0
-    [ -f "$CAP_FILE" ] && grep -Eq '"downlink_mode"[[:space:]]*:[[:space:]]*"(root_htb|htb_root)"|"qos_fallback_required"[[:space:]]*:[[:space:]]*true' "$CAP_FILE" 2>/dev/null && return 0
+    local dev=${1:-} idx current
+    if [ -z "$dev" ]; then
+        # calc_class_args 的离线参数演算允许旧版单值文件；实际应用必须匹配接口代次。
+        [ -f "$QOS_FALLBACK_MARKER" ] && return 0
+        [ -f "$CAP_FILE" ] && grep -Eq '"downlink_mode"[[:space:]]*:[[:space:]]*"(root_htb|htb_root)"|"qos_fallback_required"[[:space:]]*:[[:space:]]*true' "$CAP_FILE" 2>/dev/null
+        return $?
+    fi
+    idx=$(tc_ifindex "$dev") || return 1
+    current=$(cat "$QOS_FALLBACK_MARKER" 2>/dev/null)
+    [ "$current" = "root_htb $dev $idx" ] && return 0
+    if [ "$current" = root_htb ] && [ "$(cat "$HNC_DIR/run/tc_ifindex_$dev" 2>/dev/null)" = "$idx" ] &&
+        [ "$(cat "$HNC_DIR/run/tc_root_owned_$dev" 2>/dev/null)" = "$dev" ]; then return 0; fi
     return 1
 }
-
 qos_effective_mbps_for_downlink() {
     local requested=${1:-0} scale mode saved
     mode=$(qos_mode)
@@ -156,7 +165,7 @@ qos_effective_mbps_for_downlink() {
     [ -n "$saved" ] || saved=$(json_top_string tc_qos_scale 2>/dev/null | tr -d '\r\n %')
     scale=$(qos_scale_percent)
     # Precise mode defaults to 85% only when user has not saved a scale.
-    if qos_root_fallback_active; then
+    if qos_root_fallback_active "${2:-}"; then
         if [ -z "$saved" ] && [ "$mode" = "precise" ]; then
             scale=85
         fi
@@ -165,12 +174,6 @@ qos_effective_mbps_for_downlink() {
         awk -v v="$requested" 'BEGIN{printf "%.6f", v+0}'
     fi
 }
-
-qos_mark_root_fallback() {
-    mkdir -p "$HNC_DIR/run" 2>/dev/null || true
-    echo root_htb > "$QOS_FALLBACK_MARKER" 2>/dev/null || true
-}
-qos_clear_root_fallback() { rm -f "$QOS_FALLBACK_MARKER" 2>/dev/null || true; }
 
 sqm_mode_raw() {
     local v
@@ -310,32 +313,30 @@ tc_htb_owned() {
 tc_ingress_dump() {
     local dev=$1 dump ok=0
     tc_valid_iface "$dev" || return 2
-    if dump=$(tc filter show dev "$dev" ingress 2>/dev/null); then
+    if dump=$(tc filter show dev "$dev" ingress 2>&1); then
         [ -z "$dump" ] || { printf '%s\n' "$dump"; return 0; }
         ok=1
+    else
+        case "$dump" in *'Permission denied'*|*'Operation not permitted'*) return 2 ;; esac
     fi
-    if dump=$(tc filter show dev "$dev" parent ffff: 2>/dev/null); then
+    if dump=$(tc filter show dev "$dev" parent ffff: 2>&1); then
         printf '%s\n' "$dump"
-    elif [ "$ok" != 1 ]; then
-        return 2
+    else
+        case "$dump" in *'Permission denied'*|*'Operation not permitted'*) return 2 ;; esac
+        [ "$ok" = 1 ] || return 2
     fi
 }
 
-# 接口名必须完整匹配，不能把指向 ifb01 或 ifb1 的重定向当作 ifb0。
-# 仅凭共享 IFB 上存在历史 class 无法确认本接口的上行数据路径。
 tc_has_ifb_redirect() {
-    local dump
+    local dump pref2
     dump=$(tc_ingress_dump "$1") || return 2
-    printf '%s\n' "$dump" | awk -v ifb="$IFB_IFACE" '
-        $1=="filter"{proto=""; for(i=2;i<NF;i++) if($i=="protocol") proto=$(i+1)}
-        tolower($0) ~ ("mirred.*redirect.*[[:space:]]" ifb "([[:space:])]|$)") {
-            if(proto=="all") all=1
-            if(proto=="ip") ip=1
-            if(proto=="ipv6") ip6=1
-        }
-        END{exit !(all || (ip && ip6))}'
+    pref2=$(tc_read_mirred "$dump" 2) || pref2=""
+    case "$pref2" in
+        'all matchall') return 0 ;;
+        'ip u32') [ "$(tc_read_mirred "$dump" 3)" = 'ipv6 u32' ] ;;
+        *) [ "$(tc_read_mirred "$dump" 1)" = 'all matchall' ] ;;
+    esac
 }
-
 tc_ifb_up() {
     ip link show dev "$IFB_IFACE" 2>/dev/null | grep -Eq '<([^>]*,)?UP(,|>)'
 }
@@ -847,32 +848,24 @@ quantum_for_rate() {
 # 后续只能在排除这些既有类且校验 HNC 专用 fw 标记后认领新增项。
 tc_snapshot_shared_classes() {
     local dev=$1 idx snapshot dump
-    IFS= read -r idx 2>/dev/null < "${HNC_SYS_NET:-/sys/class/net}/$dev/ifindex" || return 0
-    case "$idx" in ''|0|*[!0-9]*) return 0 ;; esac
+    idx=$(tc_ifindex "$dev") || return 1
     snapshot="$HNC_DIR/run/tc_class_before_$dev.$idx"
     [ ! -f "$snapshot" ] || return 0
-    dump=$(tc class show dev "$dev" 2>/dev/null) || return 0
-    printf '%s\n' "$dump" | awk '$1=="class" {print $3}' > "$snapshot.tmp.$$" &&
-        mv -f "$snapshot.tmp.$$" "$snapshot" || rm -f "$snapshot.tmp.$$"
+    dump=$(tc_dump_dev class "$dev") || return 1
+    tc_save_marker "$snapshot" "$(printf '%s\n' "$dump" | awk '$1=="class" {print $3}')"
 }
 
-# 在 OEM 预装的 HTB 根下仅跟踪成功 add 的 class，change 不接管存量。
-# ifindex 与标记一起保存，重建接口或删除设备后旧记录立即失效。
 tc_class_owner() {
     local dev=$1 cid=${2#1:} idx marker
-    case "$cid" in ''|*[!0-9]*) return 0 ;; esac
-    IFS= read -r idx 2>/dev/null < "${HNC_SYS_NET:-/sys/class/net}/$dev/ifindex" || return 0
-    case "$idx" in ''|0|*[!0-9]*) return 0 ;; esac
+    case "$cid" in ''|*[!0-9]*) return 1 ;; esac
+    idx=$(tc_ifindex "$dev") || return 1
     marker="$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid"
     if [ "$3" = add ]; then
-        printf '%s\n' "$cid" > "$marker" 2>/dev/null || log "WARN: cannot record HTB class 1:$cid on $dev"
+        tc_save_marker "$marker" "$cid"
     else
         rm -f "$marker" 2>/dev/null
     fi
-    return 0
 }
-
-# HTB class add-or-change（幂等）
 tc_class_set() {
     local dev=$1 parent=$2 classid=$3; shift 3
     tc class change dev "$dev" parent "$parent" classid "$classid" htb "$@" 2>/dev/null && return 0
@@ -1123,9 +1116,9 @@ set_rate_only() {
 # precise 模式且用户未保存比例时默认 85; 上行(ifb0/police)永不缩放。
 class_args_for() {
     local mbps=${1:-0} dir=${2:-down} eff scale fb=false
-    qos_root_fallback_active && fb=true
+    qos_root_fallback_active "${3:-}" && fb=true
     if [ "$dir" = "down" ]; then
-        eff=$(qos_effective_mbps_for_downlink "$mbps")
+        eff=$(qos_effective_mbps_for_downlink "$mbps" "${3:-}")
         scale=100
         if [ "$fb" = true ]; then
             local saved; saved=$(cat "$QOS_SCALE_FILE" 2>/dev/null | head -1 | tr -d '\r\n %')
@@ -1354,13 +1347,6 @@ tune_leaf_netem_limit() {
 # limit per-client uplink with an ingress police filter matched by src IP on the
 # hotspot iface. No IFB redirect needed. Best-effort: any failure falls back to
 # downlink-only (same as before this path existed). IPv4 + pure-IPv6 dual-stack.
-ensure_ingress_qdisc() {
-    local iface=$1
-    tc qdisc show dev "$iface" 2>/dev/null | grep -qE 'qdisc (ingress|clsact) ffff:' && return 0
-    tc qdisc add dev "$iface" handle ffff: ingress 2>/dev/null && return 0
-    # clsact and ingress are mutually exclusive; if one already exists reuse it
-    tc qdisc show dev "$iface" 2>/dev/null | grep -qE 'qdisc (ingress|clsact) ffff:'
-}
 _ingress_filter_parent() {
     local iface=$1
     if tc qdisc show dev "$iface" 2>/dev/null | grep -q 'qdisc clsact ffff:'; then
@@ -2073,329 +2059,23 @@ disable_offload() {
         log "WARN: skipped unverifiable TC tuning on $iface"
 }
 
-# 仅对成功创建的设备或 HTB 根记账，记录 ifindex 防止接口同名重建后误删。
-record_ifb_owner() {
-    local idx
-    idx=$(cat "${HNC_SYS_NET:-/sys/class/net}/$IFB_IFACE/ifindex" 2>/dev/null)
-    case "$idx" in ''|0|*[!0-9]*) return 0 ;; esac
-    echo "$idx" > "$HNC_DIR/run/tc_ifb_${1}_$IFB_IFACE" 2>/dev/null || true
-}
+# 接口代次、根队列和 IFB 的创建/回读/回收共用相同的归属判断。
+if [ -f "${0%/*}/tc_ownership.sh" ]; then
+    . "${0%/*}/tc_ownership.sh"
+elif [ -f "$HNC_DIR/bin/tc_ownership.sh" ]; then
+    . "$HNC_DIR/bin/tc_ownership.sh"
+else
+    log_error "missing tc_ownership.sh"
+    exit 1
+fi
 
-# ─── 加载 IFB 模块 ───────────────────────────────────────────
-load_ifb() {
-    if ! uplink_supported_runtime; then
-        log_uplink_unsupported_once "load_ifb"
-        return 1
-    fi
-    modprobe ifb numifbs=2 2>/dev/null \
-        || insmod /system/lib/modules/ifb.ko numifbs=2 2>/dev/null || true
-    local i=0
-    while [ $i -lt 3 ] && ! ip link show "$IFB_IFACE" >/dev/null 2>&1; do
-        ip link add "$IFB_IFACE" type ifb 2>/dev/null && record_ifb_owner owned
-        i=$((i+1))
-        usleep 200000 2>/dev/null || sleep 1
-    done
-    if ! ip link show "$IFB_IFACE" >/dev/null 2>&1; then
-        log_error "load_ifb: $IFB_IFACE unavailable"
-        return 1
-    fi
-    ip link set "$IFB_IFACE" up 2>/dev/null || true
-    log "IFB $IFB_IFACE ready"
-    return 0
-}
-
-# ═══════════════════════════════════════════════════════════════
-# v5.0 alpha.2 P0-0: 独立安装 ingress mirred (wlan2 → ifb0)
-#
-# 背景:
-#   v4.x init_tc 把 mirred 安装放在 root htb add 之后的同一流程里。
-#   ColorOS / RMX5010 上 wlan2 的 root htb 被 oplus-netd 预装, HNC 的
-#   `tc qdisc add dev wlan2 root handle 1:` 会因 File exists 失败(tc.log
-#   显示 "invalid argument 'root'", 是 ColorOS 定制 iproute2 的错误翻译),
-#   init_tc 直接 return, 导致 ingress mirred 永远不装。
-#
-#   结果: 上行流量被 oplus pref 49152 mirred 抢到 ifb1, HNC 的 ifb0 永远
-#   收不到数据包, 上行限速在 v4.x 所有版本都完全失效。
-#
-#   真机验证 (RMX5010 + SD8 Elite + ColorOS 16 + Android 16):
-#   装前: 上行限速 2 Mbit/s 实际 45-55 Mbps (~22x 超标)
-#   装后: 上行 2.16 Mbit/s (92% 精度)
-#
-# 设计:
-#   - 跟 root htb add 完全解耦, 任何情况下都尝试装
-#   - 用 matchall (而非 u32 match u32 0 0), 一条 filter 同时覆盖 v4+v6
-#   - pref 1 抢在 ColorOS oplus-netd 的 pref 49152 之前
-#   - 幂等: 重复调用会先 del 旧 filter 再 add
-# ═══════════════════════════════════════════════════════════════
-install_ingress_mirred_once() {
-    [ ! -f "$HNC_DIR/data/hnc.paused" ] || return 1
-    local iface=$1
-    [ -z "$iface" ] && { log_error "install_ingress_mirred: empty iface"; return 1; }
-
-    # v5.0 alpha.2 hotfix4: iface 不存在时 silent skip
-    # ColorOS 上 wlan2 按需创建, 热点没开时不存在。restore_rules / watchdog 会
-    # 在热点没开时调我们, 此时 tc 报 "Cannot find device" 会被翻译成
-    # "invalid argument 'ingress'" 等迷惑性错误。静默跳过, 等 wlan2 真的 UP
-    # 再装。
-    if ! ip link show "$iface" >/dev/null 2>&1; then
-        log "install_ingress_mirred: $iface not present yet, skip (will retry when iface up)"
-        return 0
-    fi
-
-    # v5.0 alpha.2 hotfix3: 直接用 ingress 简写, 不再用 parent spec 探测
-    # ColorOS 定制 tc 有多重错误翻译:
-    #   - hotfix1 以为要用 parent ffff:fff2 (因为某次 ingress 简写报错)
-    #   - hotfix3 真机验证: ColorOS tc 反而不认 parent ffff:fff2, 只认 ingress 简写
-    # 真机上 Ling 手动跑 "tc filter add dev wlan2 ingress prio 1 protocol all matchall..."
-    # 永远成功, 改回这个语法。
-    #
-    # 如果 ingress 失败, 再试 parent ffff: (老式 ingress qdisc) 作为 fallback.
-
-    # 确保有 ingress 挂点 (clsact 或老式 ingress qdisc 都行)
-    if ! tc qdisc show dev "$iface" 2>/dev/null | grep -qE "clsact ffff:|ingress "; then
-        # 什么都没有, 尝试装 clsact (优先) 或 ingress
-        tc qdisc add dev "$iface" clsact 2>/dev/null \
-            || tc qdisc add dev "$iface" handle ffff: ingress 2>/dev/null \
-            || log_error "install_ingress_mirred: cannot add clsact/ingress qdisc on $iface"
-    fi
-
-    # v5.40.0 T2 第 4 项: 将 ifb0 mirred 统一挂载于 prio 2 (pref 2), 把 prio 1 永久留给 hnc_clsact.o!
-    tc filter del dev "$iface" ingress pref 2 2>/dev/null || true
-    if [ -z "${HNC_TEST_MODE:-}" ]; then
-        tc filter del dev "$iface" ingress pref 3 2>/dev/null || true
-    fi
-
-    # 主路径: ingress 简写 + prio 2 matchall
-    local _out
-    _out=$(tc filter add dev "$iface" ingress prio 2 protocol all matchall \
-           action mirred egress redirect dev "$IFB_IFACE" 2>&1)
-    if [ -z "$_out" ]; then
-        log "install_ingress_mirred: $iface ingress pref 2 matchall → $IFB_IFACE OK"
-        return 0
-    fi
-
-    log_error "install_ingress_mirred: matchall failed: $_out, trying u32 fallback"
-
-    # Fallback 1: ingress 简写 + prio 2/3 u32 (旧内核)
-    _out=$(tc filter add dev "$iface" ingress protocol ip prio 2 u32 \
-           match u32 0 0 action mirred egress redirect dev "$IFB_IFACE" 2>&1)
-    if [ -z "$_out" ]; then
-        log "install_ingress_mirred: $iface ingress pref 2 u32 (v4+v6) → $IFB_IFACE OK"
-        tc filter add dev "$iface" ingress protocol ipv6 prio 3 u32 \
-            match u32 0 0 action mirred egress redirect dev "$IFB_IFACE" 2>/dev/null || true
-        return 0
-    fi
-
-    log_error "install_ingress_mirred: u32 also failed: $_out, trying parent ffff: fallback"
-
-    # Fallback 2: 老式 parent ffff: prio 2 (非 clsact 内核)
-    tc filter del dev "$iface" parent ffff: pref 2 2>/dev/null || true
-    if [ -z "${HNC_TEST_MODE:-}" ]; then
-        tc filter del dev "$iface" parent ffff: pref 3 2>/dev/null || true
-    fi
-    _out=$(tc filter add dev "$iface" parent ffff: prio 2 protocol all matchall \
-           action mirred egress redirect dev "$IFB_IFACE" 2>&1)
-    if [ -z "$_out" ]; then
-        log "install_ingress_mirred: $iface parent ffff: pref 2 matchall → $IFB_IFACE OK"
-        return 0
-    fi
-
-    log_error "install_ingress_mirred: $iface mirred add FAILED (all paths): $_out (上行限速将失效!)"
-    return 1
-}
-
-# v5.0 beta.1: netlink 直通路径 (方向 B)
-#
-# 背景: alpha.4 hotfix2 的异步 45s 长轮询能 work, 但用户重启后要等 30-45s
-# 才能有上行限速. 用户感知不佳, 且 oplus-netd 如果改为 > 45s 窗口就会彻底
-# 失败 (已见 RMX5010 真机偶发 FAILED after 15 attempts).
-#
-# 方向 B: 写一个独立 C 工具 hnc_tc_ingress, 绕过 /system/bin/tc 魔改二进制,
-# 直接构造 RTM_NEWTFILTER netlink 消息发给内核 rtnetlink socket.
-#
-# 外部 AI 审查判定根因: ColorOS /system/bin/tc 在用户空间前置校验阶段就抛
-# "invalid argument 'ingress'", netlink 消息根本没发给内核. 内核本身一直
-# 能接受这消息. 绕过魔改 tc 之后, wlan2 一 UP 就能立即注入, 耗时 < 10ms.
-#
-# 集成策略:
-#   1. 先试 netlink 直通工具 (10ms 成功)
-#   2. 失败才回落 hotfix2 异步长轮询 (30-45s 后成功)
-# 双保险, 支持所有 ROM (netlink 失败会优雅降级到 shell tc 路径)
-install_ingress_mirred_via_netlink() {
-    [ ! -f "$HNC_DIR/data/hnc.paused" ] || return 1
-    local iface=$1
-    local netlink_bin="$HNC_DIR/bin/hnc_tc_ingress"
-
-    # 工具缺失 → 调用方回落异步路径
-    if [ ! -x "$netlink_bin" ]; then
-        return 99
-    fi
-
-    # 确保 ifb0 存在 + UP (netlink 工具要求 ifb 已就绪)
-    if ! ip link show "$IFB_IFACE" >/dev/null 2>&1; then
-        modprobe ifb 2>/dev/null || true
-        ip link add "$IFB_IFACE" type ifb 2>/dev/null && record_ifb_owner owned
-    fi
-    ip link set "$IFB_IFACE" up 2>/dev/null || true
-
-    # 调直通工具, 输出拼到我们自己日志
-    local _out
-    _out=$("$netlink_bin" "$iface" "$IFB_IFACE" 2 2>&1)
-    local rc=$?
-    if [ $rc -eq 0 ]; then
-        log "install_ingress_mirred: via netlink OK (${_out})"
-        return 0
-    fi
-
-    # netlink 失败原因分类
-    case $rc in
-        1) log_error "install_ingress_mirred: netlink iface '$iface' not found (rc=1)" ;;
-        2) log_error "install_ingress_mirred: netlink ifb '$IFB_IFACE' not found (rc=2)" ;;
-        3) log "install_ingress_mirred: netlink kernel reject (rc=3, ${_out}), will fallback" ;;
-        4) log_error "install_ingress_mirred: netlink CLI error (rc=4, ${_out})" ;;
-        *) log "install_ingress_mirred: netlink unknown rc=$rc (${_out}), will fallback" ;;
-    esac
-    return $rc
-}
-
-install_ingress_mirred() {
-    local iface=$1
-    [ -z "$iface" ] && { log_error "install_ingress_mirred: empty iface"; return 1; }
-
-    if ! uplink_supported_runtime; then
-        log_uplink_unsupported_once "install_ingress_mirred"
-        return 0
-    fi
-
-    # 热点关了时 silent skip (hotfix4)
-    if ! ip link show "$iface" >/dev/null 2>&1; then
-        log "install_ingress_mirred: $iface not present yet, skip (will retry when iface up)"
-        return 0
-    fi
-
-    # beta.1 优先路径: netlink 直通 (< 10ms, ColorOS 免受魔改 tc 阻塞)
-    install_ingress_mirred_via_netlink "$iface"
-    case $? in
-        0)
-            # netlink 路径成功, 不再跑 shell tc, 不启动异步 worker
-            return 0
-            ;;
-        1)
-            # iface missing: shell path will also fail.
-            return 1
-            ;;
-        *)
-            # netlink 不可用 (99) 或 kernel reject (3) 或其他 → 回落
-            log "install_ingress_mirred: falling back to async shell tc path"
-            ;;
-    esac
-
-    # === 回落路径 (alpha.4 hotfix2 + async worker) ===
-
-    # 首次同步尝试
-    install_ingress_mirred_once "$iface"
-    if [ $? -eq 0 ]; then
-        return 0
-    fi
-
-    [ -n "$HNC_TEST_MODE" ] && return 0
-    log "install_ingress_mirred: initial shell attempt failed, spawning async worker (ColorOS race window)"
-
-    # 后台 worker: 最多等 45s, 每 3s 重试一次
-    (
-        local attempt=1
-        local max=15
-        local sleep_s=3
-
-        while [ $attempt -le $max ]; do
-            sleep $sleep_s
-            [ -f "$HNC_DIR/data/hnc.paused" ] && exit 0
-
-            # 热点关了就退出
-            if ! ip link show "$iface" >/dev/null 2>&1; then
-                log "install_ingress_mirred (async): $iface gone, worker exit"
-                exit 0
-            fi
-
-            # 每次重试前先试 netlink 一次 (可能工具现在起效了)
-            install_ingress_mirred_via_netlink "$iface"
-            if [ $? -eq 0 ]; then
-                log "install_ingress_mirred (async): netlink succeeded on attempt $attempt"
-                exit 0
-            fi
-
-            # 再试 shell tc
-            local oplus_ready=0
-            if tc filter show dev "$iface" ingress 2>/dev/null | grep -qE "pref (4[89][0-9]{3}|5[0-9]{4})"; then
-                oplus_ready=1
-            fi
-
-            install_ingress_mirred_once "$iface"
-            if [ $? -eq 0 ]; then
-                if [ $oplus_ready -eq 1 ]; then
-                    log "install_ingress_mirred (async): shell succeeded on attempt $attempt (oplus-netd ready detected)"
-                else
-                    log "install_ingress_mirred (async): shell succeeded on attempt $attempt"
-                fi
-                exit 0
-            fi
-
-            attempt=$((attempt + 1))
-        done
-
-        log_error "install_ingress_mirred (async): FAILED after $max attempts (~45s). Uplink shaping broken."
-    ) >/dev/null 2>&1 &
-
-    return 0
-}
-
-# hotfix17.2/17.3: Xiaomi/MIUI mq handling.
-# Child leaves under qdisc mq look tempting, but Mi 10 rejects parent :1/0:1.
-# Keep one best-effort child attempt for ROMs that allow it, then immediately
-# fall back to root replace. Root replace with /system/bin/tc and WITHOUT r2q is
-# verified on Mi 10 and restore-to-mq works in cleanup/probe.
-try_mq_child_htb() {
-    local iface=$1
-    local parent out last_out
-    [ -n "$iface" ] || return 1
-    for parent in :1 0:1; do
-        out=$(tc qdisc replace dev "$iface" parent "$parent" handle 1: htb default 9999 2>&1)
-        if [ -z "$out" ]; then
-            log "init_tc: mq child htb installed on $iface parent $parent"
-            echo "$iface parent=$parent" > "$HNC_DIR/run/tc_mq_child_$iface" 2>/dev/null || true
-            qos_clear_root_fallback
-            return 0
-        fi
-        last_out=$out
-    done
-    log "init_tc: mq child htb unsupported on $iface, will try root HTB fallback: $last_out"
-    return 1
-}
-
-root_htb_replace_verified() {
-    local iface=$1 out
-    out=$(tc qdisc replace dev "$iface" root handle 1: htb default 9999 2>&1)
-    if [ -z "$out" ]; then
-        echo "$iface" > "$HNC_DIR/run/tc_root_owned_$iface" 2>/dev/null || true
-        qos_mark_root_fallback
-        log "init_tc: root HTB installed on $iface via verified root fallback (qos=$(qos_mode))"
-        return 0
-    fi
-    log_error "init_tc: verified root HTB fallback failed on $iface: $out"
-    return 1
-}
-
-
-# hotfix17.4: just-in-time TC self-heal.
-# MIUI14 may restore wlan1 root qdisc from HNC HTB back to mq after hotspot
-# recreation/cleanup. set_limit/set_delay must not assume class 1:* still exists.
 egress_htb_tree_ready() {
-    local iface=$1
-    [ -n "$iface" ] || return 1
+    local iface=$1 dump
+    tc_valid_iface "$iface" || return 1
     ip link show "$iface" >/dev/null 2>&1 || return 1
-    tc qdisc show dev "$iface" 2>/dev/null | grep -q '^qdisc htb 1:' || return 1
-    tc class show dev "$iface" 2>/dev/null | grep -q 'class htb 1:1' || return 1
-    return 0
+    dump=$(tc_dump_dev qdisc "$iface") || return 1
+    printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: (root|parent 0?:1)( |$)' || return 1
+    class_exists "$iface" 1
 }
 
 egress_root_summary() {
@@ -2440,294 +2120,37 @@ ensure_egress_htb_ready() {
 # ═══════════════════════════════════════════════════════════════
 init_tc() {
     local iface=${1:-$(sh "$HNC_DIR/bin/device_detect.sh" iface)}
-
-    # v3.4.1: 参数验证。空 iface 或不存在的接口直接 return，
-    # 避免 watchdog 误调时把 tc 命令带空参数运行（v3.4.0 真机日志里
-    # 出现过 "tc: invalid argument '1:1'" 这类错误就是这里来的）
-    if [ -z "$iface" ] || ! ip link show "$iface" >/dev/null 2>&1; then
-        log_error "init_tc: skipped, invalid iface='$iface'"
+    if ! tc_valid_iface "$iface" || ! ip link show "$iface" >/dev/null 2>&1; then
+        log_error "init_tc: invalid or missing iface"
         return 1
     fi
-
-    log "=== TC init: $iface ==="
-
     if ! tc_limit_supported_runtime; then
-        log_tc_unsupported_once "init_tc" "tc_htb"
+        log_tc_unsupported_once init_tc tc_htb
         echo "TC_INIT_MODE=unsupported"
         return 0
     fi
-
-    # 立即记录本次 ifindex，以便建树中途退出时也能清理已完成的部分。
-    local _ifidx _oldidx
-    _ifidx=$(cat "${HNC_SYS_NET:-/sys/class/net}/$iface/ifindex" 2>/dev/null)
-    if [ -n "$_ifidx" ]; then
-        _oldidx=$(cat "$HNC_DIR/run/tc_ifindex_$iface" 2>/dev/null)
-        if [ "$_ifidx" != "$_oldidx" ]; then
-            rm -f "$HNC_DIR/run/tc_root_owned_$iface" "$HNC_DIR/run/tc_mq_child_$iface"
-        fi
-        echo "$_ifidx" > "$HNC_DIR/run/tc_ifindex_$iface" 2>/dev/null
-    fi
+    tc_register_dev "$iface" && tc_ensure_root "$iface" || {
+        log_error "init_tc: HTB root or base classes unavailable on $iface"
+        return 1
+    }
     disable_offload "$iface"
-    if uplink_supported_runtime; then
-        load_ifb || log "init_tc: IFB unavailable; continuing downlink-only"
+    # 接口变化后的重试归 watchdog 调度，不在锁外留可能改写下一代接口的后台进程。
+    if uplink_supported_runtime && ensure_ingress_mirred_v1 "$iface"; then
+        echo "TC_INIT_MODE=full"
     else
-        log_uplink_unsupported_once "init_tc"
+        log "init_tc: no verified IFB route on $iface; using downlink and police fallback"
+        echo "TC_INIT_MODE=egress_only"
     fi
-
-    # ── Egress HTB（下载：热点→设备）────────────────────────
-    # rc3.1.32: root htb add 冷启时可能失败 (wlan2 kernel 状态切换中, kernel tc
-    # offload 锁等), 20:04:04 真机日志 `init_tc: failed to add root htb on wlan2`
-    # 之后 return 1 导致 ifb0 + mirred 全没跑. 学 rc3.1.29 范式: 捕获 stderr +
-    # 失败重试最多 3 次 (each retry sleep 1s). 手动 20 分钟后跑同样命令能成功,
-    # 印证是时序问题.
-    #
-    # HNC_TEST_MODE=1 时跳过重试逻辑 · mock 环境的 tc 会 echo 调用记录到 stdout
-    # (非空 != 失败), 新逻辑会误判. 测试只需验证命令组合正确性, 不验证重试,
-    # 走单次 add 的老路径就够了.
-    #
-    # v5.0 alpha.3 P1: 不再无条件 del root qdisc
-    # alpha.2 真机发现: 每次 init_tc (watchdog 10s 触发 + restore_rules 触发) 都
-    # `tc qdisc del root` 把 wlan2 上已有的 class 1:80 清掉, 然后 restore_rules
-    # 要重建所有 class. 如果 watchdog 在 restore 之间插一脚, class 临时消失,
-    # 下行限速在那个窗口里飞。
-    # 改为: 先检测, 是 htb root 就保留 (下面 add 会因 File exists 失败, 走复用
-    # 分支); 不是 htb (比如 noqueue, 或 pfifo) 才删重建。
-    # hotfix13: only reuse HNC-compatible root qdisc (htb handle 1:).
-    # Other roots such as fq/fq_codel/cake/hfsc are not compatible with HNC classes
-    # under 1:, so delete/rebuild instead of falsely preserving them.
-    _htb_added_by_hnc=0
-    _root_htb_ok=0
-    _existing_root_line=$(tc qdisc show dev "$iface" 2>/dev/null | grep " root" | head -1)
-    case "$_existing_root_line" in
-        *"qdisc htb 1:"*root*)
-            log "init_tc: reusing existing HNC-compatible root qdisc on $iface: $_existing_root_line"
-            _root_htb_ok=1
-            ;;
-        "")
-            ;;
-        *"qdisc mq "*root*)
-            log "init_tc: detected mq root on $iface; trying root HTB replace first (mq child fallback if locked)"
-            ;;
-        *)
-            log "init_tc: replacing incompatible root qdisc on $iface: $_existing_root_line"
-            tc qdisc del dev "$iface" root 2>/dev/null || true
-            ;;
+    _hnc_install_clsact_bpf "$iface"
+    # 全局整形与建树分开报告。上行暂不可用保留下行，不强制重建全部设备。
+    local _gs_init_rc=0
+    apply_global_shaper_if_enabled "$iface" || _gs_init_rc=$?
+    case "$_gs_init_rc" in
+        0) ;;
+        8) echo "GLOBAL_SHAPER=down_only" ;;
+        *) echo "GLOBAL_SHAPER=failed"; return "$_gs_init_rc" ;;
     esac
-    if [ "$_root_htb_ok" = "1" ]; then
-        _htb_add_ok=1
-    elif [ -n "$HNC_TEST_MODE" ]; then
-        # 测试路径: 单次 add, 保持旧行为方便 mock 断言
-        tc qdisc add dev "$iface" root handle 1: htb default 9999 2>/dev/null \
-            || { log_error "init_tc: failed to add root htb on $iface (test mode)"; return 1; }
-        _htb_add_ok=1     # v5.0 alpha.2 P0-0: 测试模式下也要设, 避免后续 return 0
-        _htb_added_by_hnc=1
-    else
-        # 生产路径: 捕获 stderr + 重试 3 次
-        _htb_add_ok=0
-        _htb_retry=0
-
-        # C031: mq 根队列下优先尝试 root_htb_replace_verified 用根 htb 1: 替换 mq 统管全部 TX 队列,
-        # 仅在锁根 ROM 失败时降级 try_mq_child_htb!
-        if echo "$_existing_root_line" | grep -q "qdisc mq"; then
-            if root_htb_replace_verified "$iface"; then
-                rm -f "$HNC_DIR/run/tc_mq_child_$iface" 2>/dev/null || true
-                _htb_add_ok=1
-                _htb_added_by_hnc=1
-            elif try_mq_child_htb "$iface"; then
-                rm -f "$HNC_DIR/run/tc_root_owned_$iface" 2>/dev/null || true
-                _htb_add_ok=1
-            fi
-        fi
-
-        while [ $_htb_add_ok -ne 1 ] && [ $_htb_retry -lt 3 ]; do
-            _htb_out=$(tc qdisc replace dev "$iface" root handle 1: htb default 9999 2>&1)
-            if [ -z "$_htb_out" ]; then
-                _htb_add_ok=1
-                _htb_added_by_hnc=1
-                [ $_htb_retry -gt 0 ] && log "init_tc: root htb add succeeded on retry #$_htb_retry"
-                break
-            fi
-            # v5.0 alpha.2 P0-0: 识别 "root qdisc 已被 ROM 预装" 的情况
-            # ColorOS oplus-netd 在 wlan2 预装 htb 1: root, 再 add 会失败:
-            #   上游 iproute2 报: RTNETLINK answers: File exists
-            #   ColorOS 定制 tc 报: tc: invalid argument 'root' to 'command'
-            # 此时检查现有 root qdisc 是否为 htb, 是则复用 (HNC 的 class 1:80
-            # 会挂到这个已有 htb 下, set_limit 正常工作). 不是则按原逻辑重试.
-            # hotfix16.2: fixed mq root fallback. Some ColorOS builds keep qdisc mq as an immutable root.
-            # Attach HNC handle 1: under mq child :1 so existing class/filter code can work.
-            # hotfix17.3: do not repeatedly re-try mq child leaves inside the retry loop.
-            if echo "$_htb_out" | grep -qE "File exists|invalid argument 'root'"; then
-                _existing_qdisc=$(tc qdisc show dev "$iface" 2>/dev/null | \
-                                   grep "^qdisc htb 1:" | grep "root" | head -1)
-                if [ -n "$_existing_qdisc" ]; then
-                    log "init_tc: root htb already installed by ROM on $iface, reusing: $_existing_qdisc"
-                    _htb_add_ok=1
-                    break
-                fi
-            fi
-            log_error "init_tc: root htb add failed (attempt $((_htb_retry+1))/3) on $iface: $_htb_out"
-            # 冷启时序问题 retry 前 del 一次 (可能上次 add 部分成功了残留).
-            # hotfix17.2: do not delete mq root between retries; qdisc replace root handles it.
-            if ! echo "$_existing_root_line" | grep -q "qdisc mq"; then
-                tc qdisc del dev "$iface" root 2>/dev/null || true
-            fi
-            sleep 1
-            _htb_retry=$((_htb_retry + 1))
-        done
-
-        if [ $_htb_add_ok -eq 0 ]; then
-            log_error "init_tc: root htb add FAILED after 3 retries on $iface, continuing to install ingress mirred anyway (上行仍需要)"
-            # v5.0 alpha.2 P0-0: 不再 return 1
-            # 即使 root htb add 失败, 也要装 ingress mirred, 不然上行限速直接挂.
-            # 下行 class 可能因为没有 default 9999 class 表现略异, 但 set_limit
-            # 的 ensure_device_class 会建自己的 class, 影响面仅限于未限速设备.
-        fi
-    fi
-
-    # v5.0 alpha.2 P0-0: 独立装 ingress mirred, 与 root htb add 结果脱钩
-    if uplink_supported_runtime; then
-        install_ingress_mirred "$iface"
-    else
-        log_uplink_unsupported_once "init_tc"
-    fi
-    _hnc_install_clsact_bpf "$iface"
-
-    # 以下 class / ingress qdisc / ifb 等代码只在 root htb OK 时执行
-    # rc36 (TC-1): root htb 彻底失败时返回 1(此前静默 return 0 误导调用方)。ingress
-    # mirred 已在上面无条件装好,这里返回 1 只是如实上报"HTB 树没建成",让
-    # ensure_egress_htb_ready / CLI init 拿到准确状态;set_limit 等会据此正确中止而非
-    # 在缺失的 parent 1:1 上继续。
-    if [ "$_htb_add_ok" != "1" ]; then
-        log_error "init_tc: HTB tree NOT built on $iface (root htb failed); returning 1 after ingress mirred install"
-        return 1
-    fi
-
-    if [ "$_htb_added_by_hnc" = "1" ]; then
-        echo "$iface" > "$HNC_DIR/run/tc_root_owned_$iface" 2>/dev/null || true
-    elif [ ! -f "$HNC_DIR/run/tc_root_owned_$iface" ] && [ ! -f "$HNC_DIR/run/tc_mq_child_$iface" ]; then
-        tc_snapshot_shared_classes "$iface"
-    fi
-    tc class add dev "$iface" parent 1:  classid 1:1    htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null
-    tc class add dev "$iface" parent 1:1 classid 1:9999 htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null && tc_class_owner "$iface" 9999 add || true
-    # v5.20: 默认类叶子走 qdisc_caps 默认链(fq_codel 优先 → cake → fq → sfq), 已有叶子不动
-    default_class_leaf_ensure "$iface" || true
-
-    if uplink_supported_runtime; then
-        # 非测试模式下 L1869 已完成首轮 install_ingress_mirred, 跳过冗余第二次调用; 测试模式保留黄金序列不变
-        if [ -n "${HNC_TEST_MODE:-}" ]; then
-            install_ingress_mirred "$iface" || log_error "init_tc: ingress mirred ensure failed on $iface"
-        fi
-        # ── IFB0 Egress HTB（上传整形）──────────────────────────
-        # v5.0 alpha.3 P1: 同 wlan2, 保留已有 htb qdisc, 避免清掉 class 1:XX
-        _ifb_root=$(tc qdisc show dev "$IFB_IFACE" 2>/dev/null | awk '$4 == "root" {print $2; exit}')
-        case "$_ifb_root" in
-            htb)
-                tc_snapshot_shared_classes "$IFB_IFACE"
-                log "init_tc: preserving existing ifb0 htb root"
-                ;;
-            *)
-                tc qdisc del dev "$IFB_IFACE" root 2>/dev/null || true
-                tc qdisc add dev "$IFB_IFACE" root handle 1: htb default 9999 2>/dev/null && record_ifb_owner root
-                ;;
-        esac
-        # class 1:1 / 1:9999 add 是幂等的 (已存在会 silent fail, 无害)
-        tc class add dev "$IFB_IFACE" parent 1:  classid 1:1    htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null
-        tc class add dev "$IFB_IFACE" parent 1:1 classid 1:9999 htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null && tc_class_owner "$IFB_IFACE" 9999 add || true
-        default_class_leaf_ensure "$IFB_IFACE" || true  # v5.20
-    else
-        log_uplink_unsupported_once "init_tc"
-        log "init_tc: skip IFB0 root/classes because uplink is unsupported"
-    fi
-
-    # rc36 (GS-1): HTB 树刚建好,若持久化里全局整形是开的,把 1:1 ceil 重新压回 WAN 带宽。
-    # 防 ROM 换根 qdisc 触发重建后整形静默失效。树已就绪,set_global_shaper 不会递归。
-    apply_global_shaper_if_enabled "$iface" || log "init: global shaper needs reconciliation"
-
-    # 非测试模式下 L1873 已安装 clsact BPF, 跳过冗余第二次调用
-    if [ -n "${HNC_TEST_MODE:-}" ]; then
-        _hnc_install_clsact_bpf "$iface"
-    fi
-
     log "=== TC init OK ==="
-}
-
-# ═══════════════════════════════════════════════════════════════
-# 设置设备限速
-# 用法: set_limit <iface> <mark_id> <down_mbps> <up_mbps> [ip]
-#
-# v3.3.2 重构：限速与延迟完全解耦
-#   - 启用限速：ensure_device_class（首次建 class+leaf+filter）+ set_rate_only
-#   - 关闭限速：只把 rate 重置为 DEFAULT_RATE，不删 class，不碰 leaf netem
-#   - 结果：关限速时若该设备还有延迟，延迟保持不变
-# ═══════════════════════════════════════════════════════════════
-# ─── v5.1 hotfix: ifb0 root htb 自愈 ──────────────────────
-ensure_ifb_root_v1() {
-    if ! uplink_supported_runtime; then
-        log_uplink_unsupported_once "ensure_ifb_root_v1"
-        return 1
-    fi
-    if ! ip link show "$IFB_IFACE" >/dev/null 2>&1; then
-        load_ifb || return 1
-    fi
-    local _root
-    _root=$(tc qdisc show dev "$IFB_IFACE" 2>/dev/null | awk '$4 == "root" {print $2; exit}')
-    [ "$_root" = "htb" ] && return 0
-    log "ensure_ifb_root_v1: ifb0 root='$_root' rebuilding htb"
-    ip link set dev "$IFB_IFACE" up 2>/dev/null || true
-    tc qdisc del dev "$IFB_IFACE" root 2>/dev/null || true
-    tc qdisc add dev "$IFB_IFACE" root handle 1: htb default 9999 2>/dev/null || return 1
-    record_ifb_owner root
-    tc class add dev "$IFB_IFACE" parent 1:  classid 1:1    htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null || true
-    tc class add dev "$IFB_IFACE" parent 1:1 classid 1:9999 htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null && tc_class_owner "$IFB_IFACE" 9999 add || true
-    default_class_leaf_ensure "$IFB_IFACE" || true  # v5.20
-    log "ensure_ifb_root_v1: rebuilt OK"
-    return 0
-}
-
-# ─── v5.1 hotfix: wlan2 ingress pref 1 mirred 自愈 ─────
-ensure_ingress_mirred_v1() {
-    local iface=$1
-    [ -z "$iface" ] && return 1
-    if ! uplink_supported_runtime; then
-        log_uplink_unsupported_once "ensure_ingress_mirred_v1"
-        return 0
-    fi
-    # hotfix13: use the unified netlink/shell fallback path.
-    # Accept matchall, u32 and parent ffff: variants instead of only pref-1 matchall.
-    # v5.12: iproute2 实际输出是 "mirred (Egress Redirect to device ifb0) stolen",
-    # 旧模式 "mirred.*redirect dev ifb0"(区分大小写 + "dev")永远匹配不到 → 每次
-    # set_limit(up>0)/ensure_ingress 都判"缺失"去 del pref 1 再重装:上行在重装
-    # 窗口内不经 ifb0 整形;netlink 工具不可用时还会每次再起一个 45s 的异步重试
-    # worker。改为与 watchdog ensure_tc_uplink_healthy 相同的宽松匹配。
-    local _ing_dump
-    _ing_dump=$(tc filter show dev "$iface" ingress 2>/dev/null)
-    [ -z "$_ing_dump" ] && _ing_dump=$(tc filter show dev "$iface" parent ffff: 2>/dev/null)
-    if printf '%s
-' "$_ing_dump" | grep -qiE "mirred.*redirect.*$IFB_IFACE"; then
-        # 若旧版 mirred 仍占在 pref 1 且当前存在 clsact 产物, 平滑迁至 pref 2 释放 pref 1 并安装 clsact!
-        if printf '%s
-' "$_ing_dump" | awk -v ifb="$IFB_IFACE" '
-            BEGIN { cur=0; hit=0; ifb_lc=tolower(ifb) }
-            {
-                ln=tolower($0)
-                for (i=1; i<NF; i++) if (($i=="pref" || $i=="prio") && $(i+1) ~ /^[0-9]+$/) cur=$(i+1)+0
-                if (ln ~ ("mirred.*redirect.*" ifb_lc) && cur == 1) { hit=1; exit 0 }
-            }
-            END { exit(hit ? 0 : 1) }
-        ' && [ -f "${HNC_DIR:-/data/local/hnc}/bin/hnc_clsact.o" ] && [ -x "${HNC_DIR:-/data/local/hnc}/bin/hnc_clsact_ctl" ]; then
-            log "ensure_ingress_mirred_v1: migrating legacy pref 1 mirred to pref 2 on $iface for clsact"
-            tc filter del dev "$iface" ingress pref 1 2>/dev/null || tc filter del dev "$iface" parent ffff: pref 1 2>/dev/null || true
-            install_ingress_mirred "$iface"
-            _hnc_install_clsact_bpf "$iface"
-            return 0
-        fi
-        return 0
-    fi
-    log "ensure_ingress_mirred_v1: mirred missing on $iface, reinstalling via unified path"
-    install_ingress_mirred "$iface"
-    local _mrc=$?
-    _hnc_install_clsact_bpf "$iface"
-    return $_mrc
 }
 
 _maybe_v6_sync_in_set_limit() {
@@ -2760,7 +2183,7 @@ set_limit() {
         ensure_egress_htb_ready "$iface" "set_limit" || return 1
         ensure_device_class "$iface" "$class_id" "$ip" || return 1
         # v5.20: rate/burst/quantum 统一由 class_args_for 计算(含校准比例语义)
-        local _dn_args; _dn_args=$(class_args_for "$down_mbps" down)
+        local _dn_args; _dn_args=$(class_args_for "$down_mbps" down "$iface")
         local dn_effective_mbps dn_rate dn_burst dn_quantum
         dn_effective_mbps=$(echo "$_dn_args" | awk '{print $1}')
         dn_rate=$(echo "$_dn_args" | awk '{print $2}')
@@ -3756,6 +3179,7 @@ case "$1" in
         tc_action_lock ensure_ingress || exit 12
         ensure_ingress_mirred_v1 "$2"
         rc=$?
+        if [ "$rc" = 0 ]; then _hnc_install_clsact_bpf "$2"; fi
         tc_snapshot_async "$2"
         tc_action_unlock
         exit $rc ;;
