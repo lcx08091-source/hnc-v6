@@ -430,3 +430,103 @@ func TestAppPeriod620RejectInvalidSources(t *testing.T) {
 		})
 	}
 }
+
+// 日表是在首次采样时创建的。主动拆分后应立即重新按设备计算，不应等到重启。
+func TestAppPeriod620FirstSampleUnmerge(t *testing.T) {
+	dir, s := period620Setup(t)
+	now := time.Now()
+	if err := saveMACAliases(dir, map[string]string{period620Old: period620Dev}); err != nil {
+		t.Fatal(err)
+	}
+	d := loadAppUsageDay(dir, now.Format("20060102"))
+	for i := 0; i < 6; i++ {
+		appTimeStep(d, map[string]uint64{period620Old + "|douyin": 1 << 20}, map[string]string{"douyin": "video"}, now, 10)
+	}
+	appUsage.mu.Lock()
+	appUsage.day = d
+	appUsage.mu.Unlock()
+	period620Set(t, s)
+	if !period620Blocked(dir) {
+		t.Fatal("未根据首次采样限制合并设备")
+	}
+	if err := saveMACAliases(dir, nil); err != nil {
+		t.Fatal(err)
+	}
+	s.connBlockRefresh()
+	if period620Blocked(dir) {
+		t.Fatal("首日已有实际采样，显式拆分仍沿用了旧 MAC 时长")
+	}
+}
+
+func TestAppPeriod620RetainPartial(t *testing.T) {
+	dir, s := period620Setup(t)
+	now := time.Now()
+	setTodayActive(now, period620Dev+"|douyin", 120)
+	path := filepath.Join(dir, "bin", "connblock_sync.sh")
+	if err := os.WriteFile(path, []byte(readFileStr(path)+"\nexit 8\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := actionAppTimeLimitSet(s, map[string]string{"mac": period620Dev, "app_id": "douyin", "minutes": "1"})
+	if r.stepState("firewall") != actionStepPartial || !period620Blocked(dir) {
+		t.Fatalf("前置 rc8 未生效 %+v", r)
+	}
+	writeFileT(t, macAliasesPath(dir), "{")
+	s.connBlockRefresh()
+	if !period620Blocked(dir) {
+		t.Fatal("设备仅支持部分规则时，归属异常导致已有部分目标被清空")
+	}
+	if got := s.connBlockDerived(nextLocalMidnight(now)); len(got) > 0 {
+		t.Fatal("部分目标跨日仍被应用")
+	}
+}
+
+func TestAppPeriod620AliasMissingAfterRestart(t *testing.T) {
+	dir, s := period620Setup(t)
+	now := time.Now()
+	if err := saveMACAliases(dir, map[string]string{period620Old: period620Dev}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAppUsageDay(dir, period620Day(now, period620Old)); err != nil {
+		t.Fatal(err)
+	}
+	period620Set(t, s)
+	if !period620Blocked(dir) {
+		t.Fatal("同日存量封锁未建立")
+	}
+	if err := os.Remove(macAliasesPath(dir)); err != nil {
+		t.Fatal(err)
+	}
+	appUsage.mu.Lock()
+	appUsage.aliasDir = ""
+	appUsage.mu.Unlock()
+	s = newServer(dir)
+	s.connBlockRefresh()
+	for _, ep := range []string{"app_time", "app_usage"} {
+		r := period620Get(t, s, ep+"?mac="+period620Dev)
+		if r["history_status"] != "unavailable" || r["history_reason"] != "aliases_unavailable" || !period620Blocked(dir) {
+			t.Errorf("%s: 重启并丢失合并证据后显示正常零用量，状态 %v/%v", ep, r["history_status"], r["history_reason"])
+		}
+	}
+	writeFileT(t, macAliasesPath(dir), "{}")
+	s.connBlockRefresh()
+	if period620Blocked(dir) {
+		t.Fatal("主动拆分后仍受限")
+	}
+}
+
+func TestAppPeriod620MalformedCells(t *testing.T) {
+	dir, s := period620Setup(t)
+	path := appUsagePath(dir, time.Now().Format("20060102"))
+	for _, payload := range []string{
+		`{"hours":{"8":{"aa:bb:cc:00:00:01|app":[7]}}}`,
+		`{"hours":{"8":{"aa:bb:cc:00:00:01|app":[7,8,9]}}}`,
+		`{"hours":{"8":{"no-app":[7,8]}}}`,
+		`{"hours":{},"active":{"3":{"aa:bb:cc:00:00:01|douyin":null}}}`,
+	} {
+		writeFileT(t, path, payload)
+		r := period620Get(t, s, "app_usage")
+		if r["history_status"] != "unavailable" || r["history_reason"] != "invalid_day" {
+			t.Errorf("残缺单元被接受 %s", payload)
+		}
+	}
+}

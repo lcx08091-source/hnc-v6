@@ -24,6 +24,7 @@ package main
 import (
 	"encoding/json"
 	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -96,6 +97,21 @@ func appUsageLegacyPath(hncDir, date string) string {
 
 var errAppDay = errors.New("invalid app usage day")
 
+// JSON null 转整数时默认会变成 0。这里只接收明确的计量值，
+// 有效值仍由标准解码器处理，包括上下行二元组的长度与数值边界。
+func requireAppValue[T any](dec *jsontext.Decoder, _ *T) error {
+	if dec.PeekKind() == 'n' {
+		return errAppDay
+	}
+	return errors.ErrUnsupported
+}
+
+var appDayValues = jsonv2.WithUnmarshalers(jsonv2.JoinUnmarshalers(
+	jsonv2.UnmarshalFromFunc(requireAppValue[uint32]),
+	jsonv2.UnmarshalFromFunc(requireAppValue[uint64]),
+	jsonv2.UnmarshalFromFunc(requireAppValue[[2]uint64]),
+))
+
 func validAppDate(date string) bool {
 	_, err := time.Parse("20060102", date)
 	return err == nil
@@ -113,12 +129,18 @@ func readAppDay(path, date string) (*appUsageDay, error) {
 		return nil, fmt.Errorf("read app day: %w", err)
 	}
 	var d appUsageDay
-	if !jsontext.Value(b).IsValid() || json.Unmarshal(b, &d) != nil || d.Hours == nil || d.Date != "" && d.Date != date {
+	if jsonv2.Unmarshal(b, &d, jsonv2.MatchCaseInsensitiveNames(true), appDayValues) != nil || d.Hours == nil || d.Date != "" && d.Date != date {
 		return nil, errAppDay
 	}
 	for h, cells := range d.Hours {
 		if i, err := strconv.Atoi(h); err != nil || i < 0 || i > 23 || cells == nil {
 			return nil, errAppDay
+		}
+		for key := range cells {
+			_, app, ok := strings.Cut(key, "|")
+			if !ok || app == "" {
+				return nil, errAppDay
+			}
 		}
 	}
 	for h, cells := range d.Active {
@@ -250,7 +272,7 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 			}
 		}
 		appUsage.day = loadAppUsageDay(s.hncDir, date)
-		if appUsage.day != nil && appUsage.day.blank && s.appDayExpected(now) {
+		if appUsage.day != nil && appUsage.day.blank && s.appHistoryGap(now, nil) != "" {
 			// 热重启时已有当日达限凭据。禁止新建空表遮住正在恢复的日文件。
 			appUsage.day = nil
 		}
@@ -671,12 +693,13 @@ func (s *server) AppUsageLoop(stop <-chan struct{}) {
 // readable/acct 只描述当前连接表。历史查询另行报告日表与设备归属是否完整，
 // 即使实时采集不可用，也可查看已可靠保存的历史。
 type appHistoryStatus struct {
-	reason       string
-	found, byMAC bool
+	reason                     string
+	found, byMAC, missingAlias bool
 }
 
 func (h *appHistoryStatus) resolver(dir string) func(string) string {
-	al, _, err := appUsageAliases(dir)
+	al, present, err := appUsageAliases(dir)
+	h.missingAlias = !present
 	if err != nil {
 		h.reason = "aliases_unavailable"
 	}
@@ -685,8 +708,8 @@ func (h *appHistoryStatus) resolver(dir string) func(string) string {
 
 func (h *appHistoryStatus) day(s *server, date string, now time.Time) *appUsageDay {
 	d, err := copyAppUsageDay(s.hncDir, date)
-	if d == nil && err == nil && date == now.Format("20060102") && s.appDayExpected(now) {
-		err = os.ErrNotExist
+	if h.reason == "" && err == nil && (d == nil || h.missingAlias) && date == now.Format("20060102") {
+		h.reason = s.appHistoryGap(now, d)
 	}
 	if err != nil && h.reason == "" {
 		h.reason = "read_failed"

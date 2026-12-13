@@ -295,42 +295,59 @@ func appTimeUsedToday(dir string, now time.Time) (map[string]int, bool, error) {
 			return nil, false, err
 		}
 	}
-	out := map[string]int{}
-	if d == nil {
-		return out, rolled, nil
-	}
-	for _, cells := range d.Active {
-		for key, sec := range cells {
-			out[key] += int(sec)
-		}
-	}
-	return out, !d.blank, nil
+	return appActiveSeconds(d), d != nil || rolled, nil
 }
 
-// 上次回执只证明当日此设备、此应用已有真实派生规则，不用于生成新的限制。
+func appActiveSeconds(d *appUsageDay) map[string]int {
+	out := map[string]int{}
+	if d != nil {
+		for _, cells := range d.Active {
+			for key, sec := range cells {
+				out[key] += int(sec)
+			}
+		}
+	}
+	return out
+}
+
+// 同一天的回执只用来保护本设备本应用已展开的目标。部分支持的设备
+// 也可能有有效的 IPv4 规则，仍保留其目标，并继续向界面报告待核实。
 func confirmedAppTime(prev filterSync, l appTimeLimit, now time.Time) bool {
-	return prev.State == actionStepVerified && prev.HadApps && prev.At >= l.Ts &&
+	return (prev.State == actionStepVerified || prev.State == actionStepPartial) && prev.HadApps && prev.At >= l.Ts &&
 		prev.At >= dayStart(now).Unix() && prev.At < nextLocalMidnight(now).Unix() &&
 		prev.ActiveApps[appEvidenceKey(l.MAC, connBlockSrcAppTime, l.AppID)]
 }
 
-// 旧版没有日文件是合法首装状态。只有当日同一限制已被实际展开并核验，
-// 才能在没有采样进程内存的情况下判定文件异常丢失。
-func (s *server) appDayExpected(now time.Time) bool {
+// 当前日表或设备映射文件缺失时，额外检查同日回执。首次运行、
+// 正常跨日及明确保存的空别名表均允许从零开始。
+func (s *server) appHistoryGap(now time.Time, d *appUsageDay) string {
 	prev := lastFilterSync(s.hncDir, connSyncFile)
 	if !prev.HadApps || len(prev.ActiveApps) == 0 {
-		return false
+		return ""
 	}
 	x, err := s.readConnSources(prev)
 	if err != nil {
-		return false
+		return ""
 	}
+	return missingAppSource(x, prev, now, appActiveSeconds(d), d != nil)
+}
+
+func missingAppSource(x connSources, prev filterSync, now time.Time, used map[string]int, found bool) string {
 	for _, l := range x.apps.TimeLimits {
-		if confirmedAppTime(prev, l, now) {
-			return true
+		if !confirmedAppTime(prev, l, now) || used[l.MAC+"|"+l.AppID] >= l.Minutes*60 {
+			continue
+		}
+		if !found {
+			return "read_failed"
+		}
+		// 热重启后若同一应用的记录仅在其它 MAC 下，缺少合并表不足以证明主动拆分。
+		for k := range used {
+			if strings.HasSuffix(k, "|"+l.AppID) && k != l.MAC+"|"+l.AppID {
+				return "aliases_unavailable"
+			}
 		}
 	}
-	return false
+	return ""
 }
 
 func (s *server) controlTimeUsage(x connSources, prev filterSync, now time.Time) (map[string]int, bool) {
@@ -345,25 +362,10 @@ func (s *server) controlTimeUsage(x connSources, prev filterSync, now time.Time)
 	if err != nil {
 		return nil, false
 	}
-	used = mergeTimeKeys(al, used)
-	// 服务重启后仅有同步回执。对仍是同一份配置且明确达限的设备，
-	// 缺日表、或缺映射且同一应用只在其他 MAC 下有用量时，不作零用量处理。
-	for _, l := range x.apps.TimeLimits {
-		if !confirmedAppTime(prev, l, now) || used[l.MAC+"|"+l.AppID] >= l.Minutes*60 {
-			continue
-		}
-		if !found {
-			return nil, false
-		}
-		if !present && prev.Source == x.digest() {
-			for k := range used {
-				if strings.HasSuffix(k, "|"+l.AppID) && k != l.MAC+"|"+l.AppID {
-					return nil, false
-				}
-			}
-		}
+	if (!found || !present) && missingAppSource(x, prev, now, used, found) != "" {
+		return nil, false
 	}
-	return used, true
+	return mergeTimeKeys(al, used), true
 }
 
 func nextLocalMidnight(now time.Time) time.Time {
