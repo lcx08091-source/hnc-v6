@@ -2324,41 +2324,58 @@ tc_repair_row_for() {
         END {exit n!=1}'
 }
 
+tc_repair_state() {
+    local file="$HNC_DIR/run/hnc_state" state
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then echo absent; return 0; fi
+    state=$(tc_marker_value "$file") || return 1
+    # 迁移时看门狗先退回 PENDING，再为新接口重放，最后才写 ACTIVE。
+    case "$state" in "ACTIVE:$1"|PENDING) echo "$state" ;; *) return 1 ;; esac
+}
+
+tc_repair_one() {
+    local iface=$1 idx=$2 requested=$3 expected=$4 replay=$5 path=$6 state=$7
+    local ticket mac mid row plan current inode
+    mid=${path##*_}
+    inode=$(stat -c '%d:%i' "$path") || return 1
+    ticket=$(tc_marker_value "$path") || return 1
+    mac=${ticket% *}
+    [ "$ticket" = "$mac $mid" ] && printf '%s\n' "$mac" | grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || return 1
+    [ -z "$expected" ] || [ "$expected" = "$mac" ] || return 1
+    plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --repairs) || return 1
+    row=$(tc_repair_row_for "$plan" "$mid") || return 1
+    tc_lock_verify && [ "$idx" = "$(tc_ifindex "$iface")" ] && [ "$state" = "$(tc_repair_state "$iface")" ] &&
+        [ "$ticket" = "$(tc_marker_value "$path")" ] && [ "$inode" = "$(stat -c '%d:%i' "$path")" ] || return 1
+    set -- $row
+    if [ "$2" != "$mac" ]; then
+        # 仅有新预约不能证明旧限速已消失。只有完整重放确已下发新主的
+        # 设备策略，才能按新主的目标检查其它下游，绝不按旧 MAC 删除。
+        [ -z "$requested" ] && printf '%s\n' "$replay" | awk -v m="$2" -v i="$mid" '
+            $1=="device" && $2==m && $3==i && !$11 && $5+$6+$7+$8+$9+$10>0 {ok=1}
+            END{exit !ok}' || return 1
+    fi
+    tc_repair_limit_row "$iface" "$mid" "$2" "$4" "$5" "$6" "$7" "$replay" || return 1
+    current=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --repairs) || return 1
+    [ "$row" = "$(tc_repair_row_for "$current" "$mid")" ] &&
+        tc_lock_verify && [ "$idx" = "$(tc_ifindex "$iface")" ] && [ "$state" = "$(tc_repair_state "$iface")" ] &&
+        [ "$inode" = "$(stat -c '%d:%i' "$path")" ] &&
+        [ "$ticket" = "$(tc_marker_value "$path")" ] && rm -f "$path"
+}
+
 # 记录仅指向待核验的槽，不能证明当前规则、地址或内核对象归属。
-# 每次重新读取最新配置并核对两端；普通重放没有记录时不额外启动子进程。
+# 普通重放没有记录时不额外启动子进程。单槽失败不阻挡其它槽的独立恢复。
 tc_repair_limits() {
-    local iface=$1 idx=$2 requested=$3 expected=$4 replay=$5 path ticket mac mid row plan current inode
-    local found=0
+    local iface=$1 idx=$2 requested=$3 expected=$4 replay=$5 path state="" found=0 failed=0
     for path in "$HNC_DIR/run/tc_limit_repair_"[1-9] "$HNC_DIR/run/tc_limit_repair_"[1-9][0-9]; do
         [ -e "$path" ] || [ -L "$path" ] || continue
-        mid=${path##*_}
-        [ -z "$requested" ] || [ "$requested" = "$mid" ] || continue
-        inode=$(stat -c '%d:%i' "$path") || return 1
-        ticket=$(tc_marker_value "$path") || return 1
-        mac=${ticket% *}
-        [ "$ticket" = "$mac $mid" ] && printf '%s\n' "$mac" | grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || return 1
-        [ -z "$expected" ] || [ "$expected" = "$mac" ] || return 1
-        tc_lock_verify && [ "$idx" = "$(tc_ifindex "$iface")" ] || return 1
-        plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --repairs) || return 1
-        row=$(tc_repair_row_for "$plan" "$mid") || return 1
-        [ "$idx" = "$(tc_ifindex "$iface")" ] && [ "$ticket" = "$(tc_marker_value "$path")" ] &&
-            [ "$inode" = "$(stat -c '%d:%i' "$path")" ] || return 1
-        set -- $row
-        if [ "$2" = "$mac" ]; then
-            tc_repair_limit_row "$iface" "$mid" "$mac" "$4" "$5" "$6" "$7" "$replay" || return 1
-        else
-            # 新设备已合法接管，旧记录过期。即时调用必须报告冲突，只有完整
-            # 重放能回收这条记录，绝不能按旧 MAC 清理现持有人的类和标记。
-            [ -z "$requested" ] || return 1
-        fi
-        current=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --repairs) || return 1
-        [ "$row" = "$(tc_repair_row_for "$current" "$mid")" ] &&
-            tc_lock_verify && [ "$idx" = "$(tc_ifindex "$iface")" ] &&
-            [ "$inode" = "$(stat -c '%d:%i' "$path")" ] &&
-            [ "$ticket" = "$(tc_marker_value "$path")" ] && rm -f "$path" || return 1
+        [ -z "$requested" ] || [ "$requested" = "${path##*_}" ] || continue
         found=1
+        [ -n "$state" ] || state=$(tc_repair_state "$iface") || return 1
+        if ! tc_repair_one "$iface" "$idx" "$requested" "$expected" "$replay" "$path" "$state"; then
+            failed=1
+            log_error "limit repair incomplete: slot=${path##*_} interface=$iface"
+        fi
     done
-    [ -z "$requested" ] || [ "$found" = 1 ]
+    [ "$failed" = 0 ] && { [ -z "$requested" ] || [ "$found" = 1 ]; }
 }
 
 # 仅能力不足或等待上线时返回 8，保留原因供能力/设备变化时重新同步。
@@ -2582,6 +2599,7 @@ case "$1" in
     set_limit|remove|repair_limit)
         if [ "${HNC_LIMIT_TXN:-}" = 1 ]; then
             [ -n "${HNC_LIMIT_IFINDEX:-}" ] && [ "$HNC_LIMIT_IFINDEX" = "$(tc_ifindex "$2")" ] || exit 14
+            [ -n "${HNC_LIMIT_STATE:-}" ] && [ "$HNC_LIMIT_STATE" = "$(tc_repair_state "$2")" ] || exit 14
         fi ;;
 esac
 case "$1" in

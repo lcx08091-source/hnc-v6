@@ -283,19 +283,29 @@ limit_row() {
         END {exit found!=1}'
 }
 
+limit_hotspot() {
+    local p="$HNC_DIR/run/hnc_state"
+    if [ ! -e "$p" ] && [ ! -L "$p" ]; then echo absent; return 0; fi
+    [ "$(tc_marker_value "$p")" = "ACTIVE:$IFACE" ] || return 1
+    echo "ACTIVE:$IFACE"
+}
+
 limit_current() {
-    tc_lock_verify && [ "$LIMIT_IDX" = "$(tc_ifindex "$IFACE")" ] &&
+    tc_lock_verify && [ "$LIMIT_STATE" = "$(limit_hotspot)" ] &&
+        [ "$LIMIT_IDX" = "$(tc_ifindex "$IFACE")" ] &&
         [ "$LIMIT_INODE" = "$(stat -c '%d:%i' "$LIMIT_FILE" 2>/dev/null)" ] &&
         [ "$(tc_marker_value "$LIMIT_FILE")" = "$MAC $MID" ]
 }
 
 limit_tc() {
     limit_current || return 14
-    HNC_LIMIT_TXN=1 HNC_CLIENT_MAC="$MAC" HNC_LIMIT_IFINDEX="$LIMIT_IDX" sh "$TC" "$@"
+    HNC_LIMIT_TXN=1 HNC_CLIENT_MAC="$MAC" HNC_LIMIT_IFINDEX="$LIMIT_IDX" \
+        HNC_LIMIT_STATE="$LIMIT_STATE" sh "$TC" "$@"
 }
 
 limit_arm() {
     local prev
+    LIMIT_STATE=$(limit_hotspot) || emit_err "inactive or changed hotspot interface"
     LIMIT_IDX=$(tc_ifindex "$IFACE") || emit_err "cannot identify hotspot interface"
     prev=$(limit_row) || emit_err "invalid or changed device slot"
     set -- $prev
@@ -344,7 +354,8 @@ limit_repair() {
     result=$(limit_tc repair_limit "$IFACE" "$MID" "$MAC" 2>&1) || rc=$?
     log "repair mid=$MID rc=$rc: $result"
     [ ! -e "$LIMIT_FILE" ] && [ ! -L "$LIMIT_FILE" ] || return 1
-    if [ "$rc" = 0 ] && [ "$LIMIT_IDX" = "$(tc_ifindex "$IFACE")" ] && tc_lock_verify &&
+    if [ "$rc" = 0 ] && [ "$LIMIT_STATE" = "$(limit_hotspot)" ] &&
+        [ "$LIMIT_IDX" = "$(tc_ifindex "$IFACE")" ] && tc_lock_verify &&
         printf '%s\n' "$result" | awk '/^LIMIT_ROLLBACK=/{n++} END{exit !(n==1 && $0=="LIMIT_ROLLBACK=verified")}'; then
         return 0
     fi

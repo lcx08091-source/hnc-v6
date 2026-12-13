@@ -159,14 +159,14 @@ done
 if [ "$lr_ok" = 1 ]; then test_pass; else test_fail "禁用目标复活或离线意图丢失"; fi
 mock_teardown
 
-test_start "限速恢复：旧 MAC 不得清理已被另一设备接管的槽"
+test_start "限速恢复：新 MAC 只预约槽号时不得凭旧记录清理或报告完成"
 lr_env
 lr_ticket
 echo '{"devices":{"aa:bb:cc:dd:ee:09":{"mark_id":5}}}' > "$lr_rules"
 echo 7Mbit > "$HNC_DIR/tc-wlan2.rate"
 echo 5 > "$HNC_DIR/run/tc_class_owned_wlan2.5.5"
 if ! tc_state_run repair_limit wlan2 5 "$lr_mac" >/dev/null &&
-    [ -f "$lr_file" ] && tc_state_run restore wlan2 >/dev/null && lr_done &&
+    [ -f "$lr_file" ] && ! tc_state_run restore wlan2 >/dev/null && [ -f "$lr_file" ] && [ -f "$lr_pending" ] &&
     [ "$(cat "$HNC_DIR/tc-wlan2.rate")" = 7Mbit ] && ! grep -Eq 'ipt\|unmark|tc\|class del ' "$MOCK_LOG"; then test_pass
 else test_fail "抢占槽未安全处理"; fi
 mock_teardown
@@ -345,4 +345,52 @@ if lr_act clear && [ "$lr_out" = "ok" ] &&
     lr_act clear && [ "$lr_out" = "ok limit_mid=6" ] &&
     ! grep -Eq '^tc\||^ipt\|' "$MOCK_LOG"; then test_pass
 else test_fail "离线回执缺少对应槽位或冒充已核验 $lr_out"; fi
+mock_teardown
+
+test_start "限速恢复：新主确有新规则时各口都须确认其新值"
+lr_env
+lr_ticket
+lr_second
+echo '{"devices":{"aa:bb:cc:dd:ee:09":{"mark_id":5,"down_mbps":4.5}}}' > "$lr_rules"
+echo '{"aa:bb:cc:dd:ee:09":{"ip":"192.168.43.9","iface":"wlan2","online":true}}' > "$HNC_DIR/data/devices.json"
+if tc_state_run restore wlan2 > /dev/null && lr_done &&
+    [ "$(cat "$HNC_DIR/tc-wlan2.rate")" = 4500kbit ] && [ "$(cat "$HNC_DIR/tc-wlan3.rate")" = 4500kbit ] &&
+    ! grep -q "ipt|unmark.*$lr_mac" "$MOCK_LOG"; then test_pass
+else test_fail "旧票据覆盖不了新主的其它下游，也不能按旧 MAC 移除"; fi
+mock_teardown
+
+test_start "限速恢复：批写时切换主热点，原口同代仍在也不能报成功"
+lr_env
+mv "$HNC_DIR/bin/json_set_batch.sh" "$HNC_DIR/bin/json_set_orig.sh"
+cat > "$HNC_DIR/bin/json_set_batch.sh" <<'BATCH'
+mkdir -p "$HNC_SYS_NET/wlan3"
+echo 11 > "$HNC_SYS_NET/wlan3/ifindex"
+echo ACTIVE:wlan3 > "$HNC_DIR/run/hnc_state"
+echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.5","iface":"wlan3","online":true}}' > "$HNC_DIR/data/devices.json"
+exec sh "$HNC_DIR/bin/json_set_orig.sh" "$@"
+BATCH
+if ! lr_act limit 4.5 0 && [ -f "$lr_file" ] && [ -f "$lr_pending" ] &&
+    ! grep -q 'ipt|unmark' "$MOCK_LOG" && [ "$(grep -c 'ipt|mark ' "$MOCK_LOG")" = 1 ]; then test_pass
+else test_fail "对非活动口确认成功或按旧口补偿 $lr_out"; fi
+mock_teardown
+
+test_start "限速恢复：前一无主体记录不妨碍独立设备恢复，最终仍报未完成"
+lr_env
+lr_ticket
+echo 'aa:bb:cc:dd:ee:01 1' > "$HNC_DIR/run/tc_limit_repair_1"
+if tc_state_run set_limit wlan2 5 10 0 192.168.43.5 >/dev/null &&
+    ! tc_state_run restore wlan2 >/dev/null && [ -f "$lr_pending" ] &&
+    [ -f "$HNC_DIR/run/tc_limit_repair_1" ] && [ ! -f "$lr_file" ] && lr_removed; then test_pass
+else test_fail "前一条无主记录导致后续正常设备未能恢复"; fi
+mock_teardown
+
+test_start "限速恢复：首次修改时其它下游拒绝改速、撤销，标记必须留到下次核验"
+lr_env
+lr_second
+touch "$HNC_DIR/tc-wlan3.class-ignore"
+if ! lr_act limit 20 5 && [ -f "$lr_file" ] && [ -f "$lr_pending" ] &&
+    [ "$(cat "$HNC_DIR/tc-wlan3.rate")" = 10Mbit ] &&
+    rm "$HNC_DIR/tc-wlan3.class-ignore" && tc_state_run restore wlan2 >/dev/null &&
+    lr_done && lr_removed && [ ! -f "$HNC_DIR/tc-wlan3.rate" ]; then test_pass
+else test_fail "首次动作绕过已有下游的读回 $lr_out"; fi
 mock_teardown
