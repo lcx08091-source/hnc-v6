@@ -202,3 +202,24 @@ func TestRemoteListenerConfigGeneration620(t *testing.T) {
 		}
 	}
 }
+
+func TestAlertConfig620TogglePreservesOldUnits(t *testing.T) {
+	dir := t.TempDir()
+	path := alertConfigPath(dir)
+	toggle := func(section, state string) actionResp {
+		return actionAlertConfigSet(dir, map[string]string{"section": section, "enabled": state})
+	}
+	writeFileT(t, path, `{}`)
+	if got := toggle("monthly_quota", "true"); got.OK || got.Error != "bad params" {
+		t.Fatalf("enabled missing quota: %+v", got)
+	}
+	writeFileT(t, path, `{"enabled":true,"monthly_quota":{"enabled":true,"limit_bytes":555,"warn_at_pct":78},"unknown_device":{"min_interval_sec":777},"anomaly_traffic":{"ratio_threshold":2.75,"min_bytes":9876}}`)
+	orig := alert.LoadConfig(path)
+	for _, section := range []string{"unknown_device", "anomaly_traffic", "monthly_quota"} {
+		mustOK(t, toggle(section, "false"), "disable "+section)
+		mustOK(t, toggle(section, "true"), "enable "+section)
+		if now := alert.LoadConfig(path); now != orig {
+			t.Errorf("%s changed settings: %+v", section, now)
+		}
+	}
+}

@@ -54,6 +54,11 @@ func alertPatch(section string, p map[string]string) (map[string]any, error) {
 		return nil, fmt.Errorf("enabled must be true/false")
 	}
 	sec := map[string]any{"enabled": raw == "true"}
+	// 旧版本可能保存了不整 MiB 的阈值。纯开关操作保留每个字节，
+	// 不把 UI 的展示单位转换回配置，也不清空未传入的静默时段。
+	if len(p) == 2 && (section == "monthly_quota" || section == "anomaly_traffic" || section == "unknown_device") {
+		return sec, nil
+	}
 	defaults := alert.DefaultConfig()
 	switch section {
 	case "master":
@@ -122,11 +127,14 @@ func actionAlertConfigSet(dir string, p map[string]string) actionResp {
 	if e != nil {
 		return actionResp{Error: "read failed", Detail: "提醒配置不可读或格式异常，保留原文件"}
 	}
+	if section == "monthly_quota" && patch["enabled"] == true && patch["limit_bytes"] == nil && cfg.MonthlyQuota.LimitBytes <= 0 {
+		return actionResp{Error: "bad params", Detail: "启用月度配额前请先设定额度"}
+	}
 	// 显式保存总开关，保证降级到依赖数字哨兵的读取器时仍按用户设置执行。
 	raw["enabled"] = cfg.Enabled
 	if section == "master" {
 		raw["enabled"] = patch["enabled"]
-		if !cfg.UnknownDevice.Enabled || !patch["enabled"].(bool) {
+		if !patch["enabled"].(bool) {
 			// 旧采集器用正数冷却时间识别显式配置。补齐该分区的
 			// 当前值，既能兼容旧版，也不用虚构月配额。
 			u := cfg.UnknownDevice
