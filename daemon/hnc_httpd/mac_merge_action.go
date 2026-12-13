@@ -419,6 +419,9 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 	h := s.hncDir
 	ops := macMergeOpsFor(s)
 	res := &mergeResult{}
+	if !canMigrateMACs(h, from, to) {
+		return nil, &mergeErr{"bad params", "不允许合并这两台设备"}
+	}
 
 	// 在 s.actionMu 内拦截重复合并: 已合并的旧 MAC 其原规则/名称已被阶段二清理, 重复合并会生成空 FromSnap 覆盖原归档快照!
 	curAliases, _, err := checkedAliases(h, now.Unix())
@@ -484,6 +487,9 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 	mfPre := loadMacMergeFile(h)
 	apartLocked := isMacMutexApart(mfPre, from, to, now.Unix())
 	macMergeMu.Unlock()
+	if mfPre.readErr != nil {
+		return nil, &mergeErr{"read failed", mfPre.readErr.Error()}
+	}
 	if apartLocked {
 		conflicts = append(conflicts, "双端曾同时在线产生真实流量(互斥锁保护中)")
 	}
@@ -1222,9 +1228,11 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 	if s.markKnownIfOldKnown(from, to) {
 		mig["known_devices"] = true
 	}
-	s.macMergeAfterMerge(from, to)
-
-	mig["mac_merge_suggestions"] = true
+	if err := s.macMergeAfterMerge(from, to); err != nil {
+		warn("mac_merge_suggestions: %v", err)
+	} else {
+		mig["mac_merge_suggestions"] = true
+	}
 	usageCache.mu.Lock()
 	usageCache.out = nil
 	usageCache.mu.Unlock()
@@ -1391,7 +1399,7 @@ func (s *server) markKnownIfOldKnown(from, to string) bool {
 }
 
 // macMergeAfterMerge 画像并入新 MAC; 与这两个 MAC 相关的建议清掉。
-func (s *server) macMergeAfterMerge(from, to string) {
+func (s *server) macMergeAfterMerge(from, to string) error {
 	macMergeMu.Lock()
 	defer macMergeMu.Unlock()
 	f := loadMacMergeFile(s.hncDir)
@@ -1441,7 +1449,7 @@ func (s *server) macMergeAfterMerge(from, to string) {
 			f.Suggestions[mac] = kept
 		}
 	}
-	_ = saveMacMergeFile(s.hncDir, f)
+	return saveMacMergeFile(s.hncDir, f)
 }
 
 // ─── 合并归档快照 & 无损秒拆 (device_unmerge / 旧 MAC 重连自动秒拆) ──────────
@@ -2097,6 +2105,15 @@ func (s *server) deviceUnmerge(from, to string, auto bool, now time.Time) (*unme
 	if actual != to {
 		return nil, &mergeErr{"conflict", "当前绑定与拆分目标不一致，已保留原绑定"}
 	}
+	if !canMigrateMACs(h, from, to) {
+		return nil, &mergeErr{"bad params", "不允许拆分这两台设备"}
+	}
+	macMergeMu.Lock()
+	prevErr := loadMacMergeFile(h).readErr
+	macMergeMu.Unlock()
+	if prevErr != nil {
+		return nil, &mergeErr{"read failed", prevErr.Error()}
+	}
 	history, err := checkedArchives(h, nowU)
 	if err != nil {
 		return nil, &mergeErr{"read failed", err.Error()}
@@ -2345,9 +2362,13 @@ func (s *server) deviceUnmerge(from, to string, auto bool, now time.Time) (*unme
 	{
 		rmacMu.Lock()
 		st := loadRMACState(h)
-		if rec, ok := st.AutoInherited[to]; ok && (rec.OldMAC == "" || rec.OldMAC == from) {
+		if st.readErr != nil {
+			warn("自动继承记录损坏，未清理")
+		} else if rec, ok := st.AutoInherited[to]; ok && (rec.OldMAC == "" || rec.OldMAC == from) {
 			delete(st.AutoInherited, to)
-			saveRMACState(h, st)
+			if err := saveRMACState(h, st); err != nil {
+				warn("自动继承记录清理失败")
+			}
 		}
 		rmacMu.Unlock()
 	}

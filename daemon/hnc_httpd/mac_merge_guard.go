@@ -40,6 +40,12 @@ func optionalMergeObject(path string, dst any) error {
 	return nil
 }
 
+// 后台的自动继承和自动拆分不经过 HTTP 参数检查，与手动入口同样保护主机和模拟设备。
+func canMigrateMACs(dir, from, to string) bool {
+	return normalizeMAC(from) == from && from != "" && normalizeMAC(to) == to && to != "" && from != to &&
+		!isSimMACPrefix(from) && !isSimMACPrefix(to) && !isProtectedMAC(dir, from) && !isProtectedMAC(dir, to)
+}
+
 func checkArchivedDevice(mac string, snap macDeviceSnap) error {
 	r := snap.Rule
 	bad := errors.New("归档中含无效或不属本设备的设置")
@@ -236,7 +242,7 @@ func (s *server) migrateEncdns(expected []byte, now time.Time, edit func(map[str
 	if syncRules {
 		r := s.applyEncdnsLocked(c, b, prev)
 		if !r.OK || r.Status == actionStatusPendingSync {
-			return b, "加密 DNS 已保存，待同步核验 " + r.Detail, nil
+			return b, "加密 DNS 已保存，待同步核验", nil
 		}
 	}
 	return b, "", nil
