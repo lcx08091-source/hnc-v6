@@ -404,6 +404,7 @@ cases['templates-and-addresses'] = function () {
   const note = d.appLimNote({ down_mbps: 1, ips_total: 7, ips_shared_skipped: 2, ips_limited: 5 });
   assert(note.includes('5 个候选') && note.includes('跳过 2') && !note.includes('已限速'), '候选地址不能被认为已生效');
   assert(d.appLimNote({ down_mbps: 1, ips_total: 7, ips_candidates: 3, ips_limited: 5 }).includes('3 个候选'), '优先采用新候选字段');
+  assert(d.appLimNote({ down_mbps: 1, ips_total: 0, ips_unscoped: 2 }).includes('缺少设备归属'), '旧版无 MAC 的缓存不能用于限速');
   assert(!d.appLimNote({ down_mbps: 1, ips_total: 0 }).includes('自动生效'), '尚未识别服务器时不保证效果');
 };
 
@@ -492,7 +493,7 @@ cases['diagnostics-observations'] = function () {
   const d = loadSafe(js('settings'), [
     'dpvHasBadToken', 'dpvStr', 'dpvEsc', 'dpvNum', 'dpvInt', 'dpvBytes', 'dpvDeltaBytes',
     'dpvRateMbps', 'dpvQueueText', 'dpvObsRate', 'dpvFormatMarkHex', 'dpvFormatCheckedTime',
-    'dpvVerdictMeta', 'dpvAppLabel', 'dpvExtractGuidancePaths', 'dpvDefaultData', 'dpvNormalize',
+    'dpvVerdictMeta', 'dpvAppLabel', 'dpvExtractGuidancePaths', 'dpvDefaultData', 'dpvNormalize', 'dpvSummaryState',
     'dpvBlacklistHintHtml', 'dpvRenderDeviceItemHtml', 'dpvRenderBypassOrUnavailBoxHtml', 'dpvRenderCardHtml'
   ], { S, ...h, DPV_APP_NAMES: {}, DPV_STATE: {}, DPV_ICONS: {}, setHasActiveControlPolicy: () => true });
   const raw = {
@@ -530,15 +531,52 @@ cases['diagnostics-observations'] = function () {
   const item = d.dpvRenderDeviceItemHtml(zero, 'ap0');
   assert(zero.down_observed_ready && item.includes('0 Kbps') && item.includes('3 包'), '真零值及应用队列应保留');
   assert(!d.dpvRenderCardHtml({ ...raw, verdict: 'bypass' }, false).includes('高通'), '通用旁路迹象不能推断芯片厂商');
+  for (const reason_code of ['tether_bpf_bypass', 'hw_offload_bypass', 'qcom_tether_bpf_bypass']) {
+    const old = reason_code.startsWith('qcom') ? '高通平台' : '';
+    const report = d.dpvNormalize({ ...raw, devices: [{ ...dev, reason_code, verdict: 'bypass', reason: old, status_label: old, fix: old }],
+      summary: { overall_status: 'fail', reason_code, headline: old, advice: old } });
+    const body = d.dpvRenderCardHtml(report, false) + d.dpvRenderDeviceItemHtml(report.devices[0], 'ap0');
+    assert(report.is_bypass && body.includes('疑似') && !/高通|100%/.test(body), '旁路只作风险提示 ' + reason_code);
+  }
+  for (const ready of [false, true, null]) {
+    const report = d.dpvNormalize({ ...raw, bpf_maps: {
+      bpf_map_readable: ready !== true, tether_bpf_detected: true, tether_limit_readable: ready, tether_limit_zeroed: true
+    } });
+    const body = d.dpvRenderCardHtml(report, false);
+    assert(body.includes('已观察到清零') === (ready === true), '两种映射独立核验，未读取的值不能证明清零');
+    if (ready === false) assert(body.includes('tether_limit 不可读') && !body.includes('未清零'), '读取失败并非未清零');
+  }
+  for (const summary of [{ hitting_count: 2 }, { hitting_count: 1, rule_ready_count: 1 }]) {
+    const report = d.dpvNormalize({ ...raw, summary, devices: [
+      { mac: 'a', verdict: 'hit', blacklisted: true, reason_code: 'blacklist_rules_ready', evidence: 'rule_ready' },
+      { mac: 'b', verdict: 'hit', down_delta_bytes: 1 }
+    ] });
+    const body = d.dpvRenderCardHtml(report, false);
+    assert(report.summary.hitting_count === 1 && report.summary.rule_ready_count === 1 && body.includes('队列命中 1 台 · 规则就绪 1 台'), '新旧 API 均应区分规则就绪与队列实际命中');
+  }
+  for (const reason_code of ['baseline', 'pending_sync', 'tc_read_failed']) {
+    const verdict = reason_code === 'tc_read_failed' ? 'unavailable' : 'idle';
+    const report = d.dpvNormalize({ ...raw, devices: [{ ...dev, reason_code, verdict, down_observed_kbps: 55000 }] });
+    assert(JSON.stringify(report) === JSON.stringify(d.dpvNormalize(report)), '归一化应保持稳定 ' + reason_code);
+    const body = d.dpvRenderDeviceItemHtml(report.devices[0], 'ap0');
+    const hint = d.dpvSummaryState(report);
+    assert(!/55(?:\.00)? Mbps|0 Kbps/.test(body), '无有效增量不能展示实测速率 ' + reason_code);
+    if (reason_code === 'baseline') assert(hint.text === '首次采样' && body.includes('等待第二次采样'), '建立基线须等待后续计数');
+    else assert(body.includes('队列统计不可用') && hint.text === (verdict === 'idle' ? '待同步' : '暂不可读'), '待同步与不可读应区分');
+  }
 };
 
 cases['offload-and-lan'] = function () {
   const S = { hotspot: { active: true }, cfg: { clsact_bpf_mode: 'on' }, offload: {}, appLimits: [], devices: [] };
   const guard = load(js('core'), ['num', 'offloadGuardTakenOver', 'applyOffloadStatus', 'offloadPresentation', 'hasActiveControlPolicy', 'offloadRisk'], { S });
   for (const og of [{ clsact: 'installed' }, { clsact_attached: true }, { tether_offload_disabled: true },
-    { tether_limit_zeroed: true }, { fallback_active: true, clsact: 'degraded' }, { fallback_active: true, hwnat: 'detected_no_knob' }]) {
+    { tether_limit_zeroed: true }, { fallback_active: true, hwnat: 'already_disabled' }, { fallback_active: true, clsact: 'degraded' }, { fallback_active: true, hwnat: 'detected_no_knob' }]) {
     assert(!guard.offloadGuardTakenOver(og), '证据不足或降级不能显示全面接管 ' + JSON.stringify(og));
   }
+  const c = loadSafe(js('settings'), ['clsactSummary'], { S });
+  assert(!c.clsactSummary({ check_available: false, clsact: false }).repair, '未读到不能提示修复缺失队列');
+  assert(c.clsactSummary({ check_available: true, clsact: false }).repair, '明确缺少队列可修复');
+  assert(c.clsactSummary({ check_available: true }).label.includes('未上报'), '未报告的巡检情况不能认定为异常');
   assert(guard.offloadGuardTakenOver({ slowpath: 'ok' }) && guard.offloadGuardTakenOver({ fallback_active: true }), '真实接管信息不应丢失');
   guard.applyOffloadStatus({ active: true, detail: 'CAPABLE', hint: '缺少采样', offload_guard: { sample_available: false } });
   assert(!S.offload.active && guard.offloadPresentation().hint === '缺少采样', '能力并非活跃，保留提示');
@@ -576,6 +614,93 @@ cases['diagnostics-stale'] = async function () {
   await c.dpvLoadSilent();
   assert(responses.length === 2, '手工检查进行中不应再发起后台核验');
   assert(c.dpvSummaryState({ sampled_ok: true, restore_issue: { detail: '部分失败' } }).cls === 'b-warn', '仅获取新报告不证明重下发已完成');
+};
+
+cases['dpi-sample-health'] = function () {
+  const S = { dpiSpark: { packets: [], dns_events: [], tls_events: [], kernel_drops: [] } };
+  const h = load(js('core'), ['dpiObservation', 'ingestDpiState'], { S });
+  const status = (capture_status, extra = {}) => ({
+    available: true, capture_status, capture_available: capture_status === 'active',
+    state: { mode: 'ok', generated_at: 101, stats_sampled_at: 100, stats: { packets: 9, dns_events: 1 },
+      capture_status: 'active', capture_available: true, ...extra }
+  });
+  const active = status('active');
+  h.ingestDpiState(active);
+  h.ingestDpiState(active);
+  assert(h.dpiObservation().active && S.dpiSpark.packets.length === 1, '同一采样时间不可重复加入趋势');
+  for (const code of ['blind', 'stale', 'unknown', 'disabled', 'idle']) {
+    h.ingestDpiState(status(code));
+    const obs = h.dpiObservation();
+    assert(obs.status === code && !obs.active && !obs.hasStats, 'HTTP 顶层状态优先于旧快照 ' + code);
+  }
+  h.ingestDpiState(status('waiting', { stats: { packets: 0 } }));
+  assert(!h.dpiObservation().active && h.dpiObservation().hasStats && S.dpiSpark.packets[0] === 0, '等待阶段真实采样的零包数应保留');
+  h.ingestDpiState(status('waiting', { stats_sampled_at: 0, stats: { packets: 0 } }));
+  assert(!h.dpiObservation().hasStats, '未采样的零包数不能当作真实计数');
+  h.ingestDpiState(status('active', { stats_sampled_at: 1 }));
+  assert(!h.dpiObservation().active && !h.dpiObservation().hasStats, '过期采样不能展示为实时');
+  h.ingestDpiState({ available: true, state: { mode: 'ok', stats: { packets: 38 } } });
+  assert(!h.dpiObservation().active && !h.dpiObservation().hasStats, '旧版只有历史计数不能证明当前采集可用');
+  h.ingestDpiState(status('active'));
+  S.dpiReadAt -= 46000;
+  assert(h.dpiObservation().status === 'stale', '离开页面期间缓存也要过期');
+  h.ingestDpiState(status('active'), '超时');
+  assert(!h.dpiObservation().active && !h.dpiObservation().hasStats && !S.self, '读失败不能沿用旧实时状态');
+  for (let i = 1; i < 90; i++) {
+    h.ingestDpiState(status('active', { generated_at: i + 100, stats_sampled_at: i + 100, stats: { packets: i } }));
+  }
+  assert(S.dpiSpark.packets.length === 30 && !S.dpiSpark.tls_events.length, '趋势窗口和缺失计数器');
+  h.ingestDpiState(status('active', { generated_at: 190, stats_sampled_at: 190, stats: { packets: 1 } }));
+  assert(S.dpiSpark.packets.length === 1, '同接口重绑计数器回退时重置趋势');
+};
+
+cases['dpi-read-coalescing'] = async function () {
+  const S = { dpiSpark: {} }, reqs = [];
+  const api = { writeGen: 0, get: () => new Promise((resolve, reject) => reqs.push({resolve, reject})) };
+  const h = load(js('core'), ['dpiObservation', 'ingestDpiState', 'loadDpiState'], { S, api, errText: e => e.message, dpiRead: null });
+  const a = h.loadDpiState(), b = h.loadDpiState();
+  assert(reqs.length === 1, '应用页和分析页同时读取应合并请求');
+  api.writeGen++;
+  const newer = h.loadDpiState();
+  reqs[1].resolve({ available: true, state: { capture_status: 'disabled' } });
+  await newer;
+  reqs[0].resolve({ available: true, state: { capture_status: 'idle' } });
+  await Promise.all([a, b]);
+  assert(h.dpiObservation().status === 'disabled', '旧请求不可覆盖新状态');
+  const fail = h.loadDpiState(); reqs[2].reject(new Error('状态读取超时')); await fail;
+  assert(h.dpiObservation().reason.includes('超时') && !h.dpiObservation().active, '错误状态可见');
+  const restored = h.loadDpiState(); reqs[3].resolve({ available: true, state: { capture_status: 'idle' } }); await restored;
+  assert(h.dpiObservation().status === 'idle' && !S.dpiErr, '失败后可重新采集');
+};
+
+cases['studio-sampler-status'] = function () {
+  const S = { studio: null, self: null };
+  let usable = false;
+  const h = load(js('apps'), ['studioCurMode', 'studioStatus', 'appRows'], { S, num: x => Number(x) || 0, dpiObservation: () => ({ usable }) });
+  assert(h.studioStatus().cls === 'warn' && h.studioCurMode() === '', '尚未读取配置不可展示为开启或已关闭');
+  S.studio = { capture: { mode: 'smart_screen', enabled: true, capturing_now: true } };
+  assert(h.studioStatus().cls !== 'ok', '允许采集不代表实际正在采集');
+  S.self = { enabled: true, apps_by_uid: { app: { active_conns: 1 } } };
+  assert(!h.appRows().length && h.studioStatus().cls !== 'ok', '历史快照不能作为实时归因');
+  usable = true;
+  assert(h.studioStatus().cls === 'ok', '策略与采集端一致后显示已开启');
+  S.studio.capture.capturing_now = false;
+  S.studio.capture.screen_known = false;
+  assert(h.studioStatus().v === '暂停采集', '无法确认屏幕状态不能当成已熄屏');
+  S.studio.capture = { mode: 'off', enabled: false };
+  assert(h.studioStatus().v === '已关闭', '已明确关闭');
+};
+
+cases['app-limits-snapshot'] = async function () {
+  const S = { appLimits: [{ mac: 'a' }] };
+  let reply = null;
+  const api = { writeGen: 0, getSafe: () => Promise.resolve(reply) };
+  const h = load(js('core'), ['loadAppLimits'], { S, api });
+  await h.loadAppLimits();
+  assert(S.appLimitsStale && S.appLimits.length === 1, '读取失败不可抹掉原有限速');
+  reply = { items: [] };
+  await h.loadAppLimits();
+  assert(!S.appLimitsStale && S.appLimits.length === 0, '可信空快照可以清空');
 };
 
 async function main() {

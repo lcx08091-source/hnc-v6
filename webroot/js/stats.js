@@ -322,34 +322,16 @@ function barTip(col) {
 
 /* ═════════════════════ 分析页 · DPI ═════════════════════ */
 var MODE_T = { ok: 'AF_PACKET 旁路抓包', af_packet: 'AF_PACKET 旁路抓包', conntrack: 'conntrack 连接表旁路', waiting: '等待热点拉起', rebinding: '重新绑定网卡中', unavailable: '抓包不可用', blind: '盲区（硬件旁路或受限）' };
-function isDpiEngineAlive() {
-  var r = S.dpi;
-  if (!r || !r.available || !r.state) return false;
-  if (r.alive === false || r.stale === true) return false;
-  var st = r.state;
-  if (st.alive === false || st.stale === true) return false;
-  var h = String(st.health || 'ok');
-  if (/crash|down|dead|stopped|error/i.test(h) || st.mode === 'unavailable') return false;
-  if (!(S.sim && S.sim.enabled) && S.proc && S.proc.counts && typeof S.proc.counts.hnc_dpid === 'number' && S.proc.counts.hnc_dpid <= 0) return false;
-  return true;
-}
-function loadDpi(full) {
-  var ps = [api.get('/api/dpi_state', null, { timeout: 9000 }).then(function (r) {
-    S.dpi = r; S.dpiErr = '';
-    if (isDpiEngineAlive()) {
-      S.self = r.state.self || S.self;
-      var st = r.state.stats || {};
-      ['packets', 'dns_events', 'tls_events', 'kernel_drops'].forEach(function (k) { var a = S.dpiSpark[k]; a.push(num(st[k])); if (a.length > 30) a.shift(); });
-    }
-  }).catch(function (e) { S.dpiErr = errText(e); })];
+function loadDpi(full, force) {
+  var ps = [loadDpiState()];
   if (full) {
     ps.push(api.getSafe('/api/dpi_probe', null, null).then(function (r) { S.probe = r && r.probe; }));
-    ps.push(loadDpiHist(S.dpiDays)); ps.push(loadAppUsage(S.dpiDays)); ps.push(loadDpiUnk(S.dpiDays));
+    ps.push(loadDpiHist(S.dpiDays, force)); ps.push(loadAppUsage(S.dpiDays, force)); ps.push(loadDpiUnk(S.dpiDays, force));
     if (KSU || S.procHealthOk !== false) ps.push(loadProcHealth());
     ps.push(loadDisc());
-    ps.push(api.getSafe('/api/self/studio', null, null).then(function (r) { if (r) S.studio = r; }));
+    ps.push(loadSelfStudio());
   }
-  return Promise.all(ps).then(function () { if (S.page === 'stats' && S.aseg === 'dpi') paintDpi(); paintAppsDot(); });
+  return Promise.all(ps).then(function (results) { if (S.page === 'stats' && S.aseg === 'dpi') paintDpi(); paintAppsDot(); return results[0]; });
 }
 function loadDpiHist(days, force) {
   var c = S.dpiHist[days], dk = new Date().toDateString();
@@ -460,35 +442,14 @@ function dpiL3ProbeRow(pr, hsStandby) {
   var hint = status.hint || (pr && pr.offload_hint ? '采集端报告转发路径可能受限，请核验' : '');
   return stRow(title, esc(status.label), status.warning || hint ? 'warn' : '', esc(hint));
 }
-function dpiL4ProbeState() {
-  var stCap = (S.studio && S.studio.capture) || null;
-  var mode = typeof studioCurMode === 'function' ? studioCurMode() : ((stCap && stCap.mode) || '');
-  if (stCap) {
-    if (mode === 'off' || stCap.mode === 'off') {
-      return { v: '已手动关闭', cls: '', s: '本机真值自训练已手动关闭· 可在上方自训工作台开启' };
-    }
-    if (stCap.capturing_now === false || (stCap.capturing_now == null && stCap.screen_on === false)) {
-      if (stCap.screen_known === false) return { v: '暂停采集', cls: '', s: '未能确认亮屏，已暂停自动采样' };
-      return { v: '熄屏省电暂停', cls: '', s: '熄屏暂停采集，确认亮屏后自动恢复' };
-    }
-    return { v: mode === 'lease_15m' ? '15m 集中快训中' : '亮屏常驻', cls: 'ok', s: '本机双网卡 Socket inode → Android 应用 UID 零误差蒸馏至热点' };
-  }
-  var hasExplicitCfg = S.selfCfg && typeof S.selfCfg.enabled === 'boolean';
-  var rawOn = S.self ? S.self.enabled === true : (hasExplicitCfg ? S.selfCfg.enabled : false);
-  if (rawOn) return { v: '亮屏常驻', cls: 'ok', s: '本机双网卡 Socket inode → Android 应用 UID 零误差蒸馏至热点' };
-  if ((S.self && (S.self.paused_screen_off === true || S.self.mode === 'smart_screen')) || (S.selfCfg && (S.selfCfg.opt_in === true || S.selfCfg.paused_screen_off === true || S.selfCfg.mode === 'smart_screen'))) {
-    return { v: '熄屏省电暂停', cls: '', s: '熄屏暂停采集，确认亮屏后自动恢复' };
-  }
-  return { v: '已手动关闭', cls: '', s: '本机双网卡 Socket inode → Android 应用 UID 零误差蒸馏至热点' };
-}
 function paintDpi() {
   var hero = $('#dpi-hero'); if (!hero) return;
-  var r = S.dpi, dpiAlive = isDpiEngineAlive(), st = dpiAlive ? r.state : null, s = (st && st.stats) || {};
-  var health = st ? (st.health || 'ok') : 'down', ok = dpiAlive && !/stall|crash|down|error/i.test(health) && st.mode !== 'unavailable';
-  var badge = !r ? ['加载中', 'b-gray'] : !dpiAlive ? ['DPI 引擎未运行', 'b-gray'] : ok ? ['运行中', 'b-ok'] : [health, 'b-warn'];
-  var inactiveMsg = S.dpiErr || (r && r.error) || (r && r.stale ? 'DPI 引擎未运行（状态快照已陈旧）' : 'DPI 引擎未运行');
-  var hsStandby = S.hotspot.active === false || !!(st && st.mode === 'waiting');
+  var r = S.dpi, obs = dpiObservation(), dpiAlive = obs.active, st = dpiAlive ? r.state : null, s = obs.stats;
+  var health = st && st.health || '未上报', ok = dpiAlive && health === 'ok';
+  var badge = [obs.label, dpiAlive ? 'b-ok' : /blind|stale|unknown/.test(obs.status) ? 'b-warn' : 'b-gray'];
+  var hsStandby = S.hotspot.active === false || obs.status === 'idle';
   var pr = S.probe, ur = st && st.unidentified_ratio;
+  if (ur && (!Number.isFinite(ur.ratio) || ur.ratio < 0 || ur.ratio > 1 || !(ur.total_bytes > 0))) ur = null;
   var apIf = !hsStandby ? ([st && st.interface, S.hotspot && S.hotspot.iface, pr && pr.ap_iface].filter(function (x) { return !isNonApProbeIface(x); })[0] || '待绑定') : '';
   var ringHtml = '';
   if (dpiAlive && ur && ur.total_bytes) {
@@ -512,10 +473,13 @@ function paintDpi() {
   }
   morph(hero, '<div class="glass dpihero" id="dpihero-card" data-mkey="dpihero">' +
     '<div class="dpihero-eyebrow"><span class="l">主力识别通道 · 五层被动感知</span><span class="badge ' + badge[1] + ' dpihero-badge">' + (badge[1] === 'b-ok' ? '<span class="breathe"></span>&nbsp;' : '') + esc(badge[0]) + '</span></div>' +
-    '<div class="top"><div class="dpihero-mode-wrap"><div class="mode">' + esc(st ? (hsStandby ? '热点待机中 · 本机抓包就绪' : (MODE_T[st.mode] || st.mode || '—')) : inactiveMsg) + '</div></div><div id="dpi-ring-slot" class="dpi-ring-slot">' + ringHtml + '</div></div>' +
-    (st ? '<div class="note" style="margin-top:6px">' + esc(hsStandby ? '热点待机中 · 本机抓包就绪' : apIf) + ' · 运行 ' + hms(st.uptime_s) + (st.stall_seconds ? ' · 停滞 ' + st.stall_seconds + ' 秒' : '') + (st.blind_reason ? ' · ' + esc(st.blind_reason) : '') + ' · 客户端 ' + num(st.client_count) + '</div>' : '<div class="note" style="margin-top:6px">DPI 引擎未运行，暂不引用陈旧快照伪造实时活跃占比</div>') +
+    '<div class="top"><div class="dpihero-mode-wrap"><div class="mode">' + esc(st ? MODE_T[st.mode] || st.mode || '热点 DPI' : '热点流量观测') + '</div></div><div id="dpi-ring-slot" class="dpi-ring-slot">' + ringHtml + '</div></div>' +
+    '<div class="note" style="margin-top:6px">' + esc(obs.reason) +
+      (st ? ' · ' + esc(apIf) + (Number.isFinite(st.uptime_s) ? ' · 运行 ' + hms(st.uptime_s) : '') +
+        (Number.isFinite(st.client_count) ? ' · 客户端 ' + st.client_count : '') : '') + '</div>' +
     '<div class="grid">' + [['packets', '已抓包', 'var(--blue)'], ['dns_events', 'DNS 事件', 'var(--cyan)'], ['tls_events', 'TLS 事件', 'var(--purple)'], ['kernel_drops', '内核丢包', 'var(--red)']].map(function (x) {
-      return '<div data-mkey="dpim:' + x[0] + '"><div class="n num">' + (dpiAlive ? fmtN(s[x[0]]) : '—') + '</div><div class="l">' + x[1] + '</div>' + (dpiAlive ? sparkSvg(S.dpiSpark[x[0]], x[2]) : '<svg class="spark-mini" width="100" height="26"></svg>') + '</div>'; }).join('') + '</div>' +
+      var sampled = obs.hasStats && Number.isFinite(s[x[0]]) && s[x[0]] >= 0;
+      return '<div data-mkey="dpim:' + x[0] + '"><div class="n num">' + (sampled ? fmtN(s[x[0]]) : '—') + '</div><div class="l">' + x[1] + '</div>' + (sampled ? sparkSvg(S.dpiSpark[x[0]], x[2]) : '<svg class="spark-mini" width="100" height="26"></svg>') + '</div>'; }).join('') + '</div>' +
     '<div class="dpi-algo-bar">' +
       '<span class="dpi-algo-pill"><b>零样本</b> 8跳 CNAME 穿透</span>' +
       '<span class="dpi-algo-pill"><b>零样本</b> 120ms 时间因果突发传播</span>' +
@@ -532,25 +496,24 @@ function paintDpi() {
   if (stSlot && !stSlot.contains(document.activeElement) && typeof selfStudioCardHtml === 'function') { morph(stSlot, selfStudioCardHtml()); placeSegs(stSlot); }
   // 状态
   var p = S.proc;
-  morph($('#dpi-status'), !dpiAlive ? stRow('DPI 引擎', esc(inactiveMsg), '') +
-    (p ? stRow('进程健康', esc(p.status || '—'), /ok|healthy/i.test(p.status) ? 'ok' : 'warn', p.counts ? 'dpid ' + num(p.counts.hnc_dpid) + ' · httpd ' + num(p.counts.hnc_httpd) + ' · hotspotd ' + num(p.counts.hotspotd) + ' · watchdog ' + num(p.counts.watchdog_main) + ' · launcher ' + num(p.counts.dpid_guard_main) : esc(p.detail || '')) : '') :
+  morph($('#dpi-status'), !dpiAlive ? stRow('热点 DPI 采集', esc(obs.label), badge[1] === 'b-warn' ? 'warn' : '', esc(obs.reason)) +
+    (p ? stRow('进程健康', esc(p.status || '—'), /^(ok|healthy)$/i.test(p.status) ? 'ok' : 'warn', p.counts ? 'dpid ' + num(p.counts.hnc_dpid) + ' · httpd ' + num(p.counts.hnc_httpd) + ' · hotspotd ' + num(p.counts.hotspotd) + ' · watchdog ' + num(p.counts.watchdog_main) + ' · launcher ' + num(p.counts.dpid_guard_main) : esc(p.detail || '')) : '') :
     stRow('健康度', esc(health), ok ? 'ok' : 'warn') + stRow('规则库', fmtDpiRuleVersionHtml(st.l3_rule_version, st.dfp_enabled), '') +
     stRow('识别覆盖', ur && ur.total_bytes ? Math.round((1 - num(ur.ratio)) * 100) + '%' : '—', '', ur && ur.total_bytes ? '已识别 ' + bytes(ur.identified_bytes) + ' / ' + bytes(ur.total_bytes) : '按字节') +
     stRow('去重域名', num(st.unique_sni) + ' SNI · ' + num(st.unique_hostnames) + ' 主机名 · ' + num(st.unique_ja4) + ' 种指纹', '') +
     (st.evidence_summary && st.evidence_summary.total ? stRow('识别依据统计', num(st.evidence_summary.total) + ' 条', '', Object.keys(st.evidence_summary.by_source || {}).map(function (k) { var zh = { sni: 'TLS域名', dns: 'DNS解析', cname: 'CNAME链', quic: 'QUIC握手', ja4: '协议指纹', fp: '学习指纹', burst: '并发关联', proto: '流量形态', ip: '已知IP' }[k] || k; return esc(zh) + ' ' + esc(st.evidence_summary.by_source[k]); }).join(' · ')) : '') +
     stRow('重新绑定', num(st.rebind_count) + ' 次', '', '<button class="linkish" data-act="dpi-rebind">立即重新绑定</button>') +
-    (p ? stRow('进程健康', esc(p.status || '—'), /ok|healthy/i.test(p.status) ? 'ok' : 'warn', p.counts ? 'dpid ' + num(p.counts.hnc_dpid) + ' · httpd ' + num(p.counts.hnc_httpd) + ' · hotspotd ' + num(p.counts.hotspotd) + ' · watchdog ' + num(p.counts.watchdog_main) + ' · launcher ' + num(p.counts.dpid_guard_main) : esc(p.detail || '')) : ''));
+    (p ? stRow('进程健康', esc(p.status || '—'), /^(ok|healthy)$/i.test(p.status) ? 'ok' : 'warn', p.counts ? 'dpid ' + num(p.counts.hnc_dpid) + ' · httpd ' + num(p.counts.hnc_httpd) + ' · hotspotd ' + num(p.counts.hotspotd) + ' · watchdog ' + num(p.counts.watchdog_main) + ' · launcher ' + num(p.counts.dpid_guard_main) : esc(p.detail || '')) : ''));
   // 五层抓包与流量感知矩阵探测
-  var l4St = dpiL4ProbeState();
-  morph($('#dpi-probe'), (!pr ? '' :
-    stRow('L1 · AF_PACKET + cBPF 旁路抓头', !dpiAlive ? 'DPI 引擎未运行' : (pr.af_packet_available ? (hsStandby ? '热点待机中 · 本机抓包就绪' : '就绪 · 零改包') : '受限 · 自动降级'), !dpiAlive ? '' : (pr.af_packet_available ? 'ok' : 'warn'), '只抓 DNS / TLS / QUIC 握手包头（384B），不解密正文 · ' + (hsStandby ? '热点待机中 · 本机抓包就绪' : '接口 ' + esc(apIf))) +
-    stRow('L2 · nf_conntrack 内核连接对账', pr.conntrack_readable ? '可读 · 全字节' : '不可读', pr.conntrack_readable ? 'ok' : 'warn', '即使 AF_PACKET 受限仍可按连接表统计真实上下行字节 · ' + esc(pr.conntrack_path || '/proc/net/nf_conntrack')) +
-    dpiL3ProbeRow(pr, hsStandby)) +
-    (!dpiAlive
-      ? stRow('L4 · /proc/net UID 本机真值对齐', 'DPI 引擎未运行', '', 'DPI 引擎未运行，暂不展示陈旧 L4 实时协议分布') +
-        stRow('L5 · 被动终端栈与密文几何画像', 'DPI 引擎未运行', '', 'DPI 引擎未运行，暂不展示陈旧 L5 协议特征与活跃占比')
-      : stRow('L4 · /proc/net UID 本机真值对齐', l4St.v, l4St.cls, l4St.s) +
-        stRow('L5 · 被动终端栈与密文几何画像', st && st.dfp_enabled !== false ? '已启用' : '基础模式', 'ok', 'DHCP Option 55/60 + mDNS + JA4 + 8 包 SPLT 序列应对 ECH/无域名流')));
+  var l4St = studioStatus();
+  morph($('#dpi-probe'),
+    stRow('L1 · AF_PACKET 采集', esc(obs.label), dpiAlive ? 'ok' : badge[1] === 'b-warn' ? 'warn' : '', esc(obs.reason)) +
+    stRow('L2 · 内核连接表', !pr || typeof pr.conntrack_readable !== 'boolean' ? '未上报' : pr.conntrack_readable ? '可读' : '不可读',
+      pr && pr.conntrack_readable === false ? 'warn' : '', '连接表可见范围受内核和硬件转发路径影响') +
+    dpiL3ProbeRow(pr, hsStandby) +
+    stRow('L4 · 本机 UID 归因', l4St.v, l4St.cls, l4St.s) +
+    stRow('L5 · 被动终端画像', !dpiAlive ? esc(obs.label) : st.dfp_enabled === true ? '已配置' : '基础模式', '',
+      dpiAlive ? '从可见的握手与协议特征推断' : '暂不展示历史画像为实时状态'));
   paintDpiHist(); paintClients(); paintUnknown(); paintUnkTraffic(); paintIdent(); paintDiscEntry();
   if (S.open.deval) {
     var evEl0 = $('#eval-body');
@@ -579,7 +542,7 @@ function paintUnkTraffic() {
   var r = c.r || {}, items = (r.items || []).slice(0, 20), tot = num(r.total_unknown_bytes), tb = num(r.tunnel_bytes), ib = num(r.inferred_bytes);
   // 已从「未识别」里分出去的两块 —— VPN/代理隧道、共现推断
   var split = tb > 0 || ib > 0 ? '<div class="note" style="padding:10px 14px 0">另有 ' + [tb > 0 ? '<b>' + bytes(tb) + '</b> 已归为 ' + ico('tunnel', 'tun-i') + 'VPN 隧道' : '', ib > 0 ? '<b>' + bytes(ib) + '</b> 为推测归属（按同一时刻建连的应用）' : ''].filter(Boolean).join('、') + '，不算在未识别里</div>' : '';
-  if (!items.length) { morph(el, split + '<div class="empty">' + (tot ? '有 ' + bytes(tot) + ' 未识别流量，但没记下去向' : uiSvg('check') + ' 这段时间的流量已全部精准识别') + '</div>'); return; }
+  if (!items.length) { morph(el, split + '<div class="empty">' + (tot ? '有 ' + bytes(tot) + ' 未识别流量，但没记下去向' : '这段时间暂无未识别流量记录') + '</div>'); return; }
   morph(el, split + '<div class="note" style="padding:10px 14px 0">' + ({ 1: '今日', 3: '近 3 天', 7: '近 7 天' }[S.dpiDays] || '') + '未识别共 ' + bytes(tot) + ' · 下面是最多的 ' + items.length + ' 个去向</div>' +
     items.map(function (u) {
       var ds = devNames(u.macs || []);
@@ -596,7 +559,7 @@ function paintDpiHist() {
   if (ar && num(ar.total_up) + num(ar.total_down) > 0) {
     var hrs0 = ar.by_hour || [], hm0 = Math.max.apply(null, hrs0.map(function (h) { return num(h.up) + num(h.down); }).concat([1]));
     morph(el, appUsageBars(ar, 7) + (S.dpiDays === 1 && hrs0.length ? '<div class="note" style="margin-top:10px" data-mkey="dh-hr-lbl">按小时分布</div><div class="mini-bars" data-mkey="dh-hr-bars">' + hrs0.map(function (h, i) { var v = num(h.up) + num(h.down); return '<i data-mkey="mb:' + i + '" title="' + i + ':00 · ' + bytes(v) + '" style="height:' + Math.max(1.5, v / hm0 * 100).toFixed(1) + '%;animation-delay:' + i * 15 + 'ms"></i>'; }).join('') + '</div><div class="mini-axis" data-mkey="dh-hr-ax"><span>0</span><span>6</span><span>12</span><span>18</span><span>23</span></div>' : '') +
-      '<div class="note" style="margin-top:8px" data-mkey="dh-src-note">真实流量 · 来自内核连接表</div>');
+      '<div class="note" style="margin-top:8px" data-mkey="dh-src-note">内核连接表可见流量</div>');
     return;
   }
   var c = S.dpiHist[S.dpiDays];
@@ -614,7 +577,8 @@ function paintDpiHist() {
 }
 function paintClients() {
   var el = $('#dpi-clients'); if (!el) return;
-  if (!isDpiEngineAlive()) { morph(el, '<div class="empty">DPI 引擎未运行</div>'); return; }
+  var obs = dpiObservation();
+  if (!obs.active) { morph(el, '<div class="empty">' + esc(obs.reason) + '</div>'); return; }
   var st = S.dpi && S.dpi.available && S.dpi.state, cl = st && st.clients ? Object.keys(st.clients).map(function (k) { return st.clients[k]; }) : [];
   var now = Date.now() / 1000;
   cl = cl.filter(function (c) {
@@ -811,6 +775,8 @@ function paintIdent() {
 }
 function paintUnknown() {
   var el = $('#dpi-unknown'); if (!el) return;
+  var obs = dpiObservation();
+  if (!obs.active) { morph(el, '<div class="empty">' + esc(obs.reason) + '</div>'); return; }
   var unk = unknownHints(), list = unk || domainHints();
   var tt = $('#dpi-unknown-t'); if (tt) tt.textContent = unk ? '自动标注公共 CDN / SDK · 避免误绑单应用' : '高频域名观察 · 自动识别公共基础设施';
   if (!list) { morph(el, '<div class="empty">等待 dpid 数据…</div>'); return; }

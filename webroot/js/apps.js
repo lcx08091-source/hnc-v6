@@ -12,31 +12,58 @@ function studioCurMode() {
   var st = S.studio || {}, cap = st.capture || {}, self = S.self || {};
   if (cap.mode === 'smart_screen' || cap.mode === 'lease_15m' || cap.mode === 'off') return cap.mode;
   if (num(cap.lease_rem_sec) > 0) return 'lease_15m';
-  return (cap.enabled || self.enabled) ? 'smart_screen' : 'off';
+  if (cap.enabled === true || self.enabled === true) return 'smart_screen';
+  return cap.enabled === false ? 'off' : '';
+}
+
+// 自训的亮屏策略只表示允许采集，需等采集端也报告开启才能显示运行状态。
+function studioStatus() {
+  var cap = S.studio && S.studio.capture || {}, mode = studioCurMode();
+  if (mode === 'off') return { v: '已关闭', cls: '', s: '可在上方自训工作台开启本机采样' };
+  if (cap.capturing_now === false) {
+    if (cap.screen_known === false) return { v: '暂停采集', cls: '', s: '未能确认亮屏，已暂停自动采样' };
+    if (cap.screen_on === false) return { v: '熄屏暂停', cls: '', s: '确认亮屏后自动恢复' };
+    return { v: '暂停采集', cls: '', s: '当前采集策略已暂停' };
+  }
+  if (mode && cap.capturing_now === true && dpiObservation().usable && S.self && S.self.enabled === true) {
+    return { v: mode === 'lease_15m' ? '集中快训中' : '采集中', cls: 'ok', s: '按可见套接字与 UID 归属记录本机应用' };
+  }
+  return { v: '待确认', cls: 'warn', s: mode ? '等待本机采样状态回报' : '未读取到本机自训配置' };
+}
+
+var studioRead;
+function loadSelfStudio() {
+  var gen = api.writeGen;
+  if (studioRead && studioRead.gen === gen) return studioRead.promise;
+  var slot = studioRead = { gen: gen };
+  var finish = function () { if (slot === studioRead) studioRead = null; };
+  slot.promise = api.getSafe('/api/self/studio', null, null).then(function (r) {
+    if (studioRead !== slot || gen !== api.writeGen || api.writeInFlight) return;
+    S.studio = r && r.capture && r.ok !== false ? r : null;
+    S.selfIfaces = null;
+    if (!S.studio) { S.selfCfg = null; return; }
+    var cap = r.capture;
+    S.selfCfg = {
+      enabled: cap.enabled === true,
+      auto_expand_enabled: cap.auto_expand_enabled === true,
+      auto_promote_enabled: cap.auto_promote_enabled === true
+    };
+    if (Array.isArray(cap.active_ifaces) && cap.active_ifaces.length) {
+      var hsAct = S.hotspot && S.hotspot.active === true && S.hotspot.iface && !/^(vgate|veth|tun|ppp|dummy|lo)/i.test(S.hotspot.iface);
+      S.selfIfaces = {
+        enabled: cap.enabled === true,
+        ap_iface: hsAct ? S.hotspot.iface : '',
+        ifaces: cap.active_ifaces.map(function (x) { return { name: x.name, rx_bytes: num(x.rx_bytes), eligible: true }; })
+      };
+    }
+  }).then(finish, function (e) { finish(); throw e; });
+  return slot.promise;
 }
 
 function loadApps() {
   return Promise.all([
-    api.get('/api/dpi_state', null, { timeout: 9000 }).then(function (r) { S.dpi = r; S.self = r && r.available && r.state ? (r.state.self || null) : null; }).catch(function (e) { S.dpiErr = errText(e); }),
-    api.getSafe('/api/self/studio', null, null).then(function (r) {
-      if (!r) return;
-      S.studio = r;
-      if (r.capture) {
-        S.selfCfg = {
-          enabled: r.capture.enabled !== false,
-          auto_expand_enabled: r.capture.auto_expand_enabled !== false,
-          auto_promote_enabled: r.capture.auto_promote_enabled !== false
-        };
-        if (Array.isArray(r.capture.active_ifaces) && r.capture.active_ifaces.length) {
-          var hsAct = S.hotspot && S.hotspot.active === true && S.hotspot.iface && !/^(vgate|veth|tun|ppp|dummy|lo)/i.test(S.hotspot.iface);
-          S.selfIfaces = {
-            enabled: r.capture.enabled !== false,
-            ap_iface: hsAct ? S.hotspot.iface : '',
-            ifaces: r.capture.active_ifaces.map(function (x) { return { name: x.name, rx_bytes: num(x.rx_bytes), eligible: true }; })
-          };
-        }
-      }
-    }),
+    loadDpiState(),
+    loadSelfStudio(),
     typeof loadAppUsage === 'function' ? loadAppUsage(1) : Promise.resolve(),
     typeof loadDisc === 'function' ? loadDisc() : Promise.resolve()
   ]).then(function () {
@@ -56,14 +83,13 @@ function selfStudioCardHtml() {
   var remSec = num(cap.lease_rem_sec, lease.remaining_sec);
   var leaseOn = mode === 'lease_15m' && remSec > 0;
   var remMin = leaseOn ? Math.max(1, Math.ceil(remSec / 60)) : 0;
-  var screenOn = cap.screen_on !== false;
-  var capNow = cap.capturing_now != null ? !!cap.capturing_now : (mode !== 'off' && (mode === 'lease_15m' || screenOn));
+  var report = studioStatus(), capNow = report.cls === 'ok';
   var smp = num(cnt.samples_written, st.samples_today);
   var appCnt = num(cnt.user_apps, st.samples_apps);
   var fpUse = num(cnt.usable_fps, st.usable_fp);
   var distObj = st.distill || st.last_distill || null;
-  var rawProtoApps = st.prototype_apps != null ? st.prototype_apps : (distObj && distObj.prototype_apps != null ? distObj.prototype_apps : appCnt);
-  var protoApps = num(rawProtoApps, appCnt);
+  var protoApps = cnt.prototype_apps != null ? cnt.prototype_apps : st.prototype_apps;
+  if (!Number.isFinite(protoApps)) protoApps = '—';
   var domCnt = num(cnt.expanded_rules, st.auto_expanded_rules) + num(cnt.promoted_rules, st.auto_promoted_rules) + num(cnt.candidate_high, self.candidate_high);
   var suCnt = num(cnt.usable_startups, st.usable_startup);
   var ifList = [];
@@ -73,13 +99,9 @@ function selfStudioCardHtml() {
     ifList = S.selfIfaces.ifaces.filter(function (x) { return x.eligible; }).map(function (x) { return x.name; });
   }
   var ifTxt = ifList.length ? ifList.slice(0, 3).join(' + ') : '等待接口信息';
-  var badge = leaseOn
-    ? '<span class="badge b-ok studio-live-pill"><span class="breathe" style="width:6px;height:6px;margin-right:4px"></span>15m 集中快训 · 剩 ' + remMin + ' 分钟</span>'
-    : mode === 'smart_screen'
-      ? (capNow
-          ? '<span class="badge b-ok studio-live-pill"><span class="breathe" style="width:6px;height:6px;margin-right:4px"></span>亮屏常驻采集中 · 熄屏自动蒸馏</span>'
-          : '<span class="badge b-acc">' + (cap.screen_known === false ? '无法确认亮屏 · 暂停采集' : '熄屏暂停采集') + '</span>')
-      : '<span class="badge b-gray">自训练已关闭</span>';
+  var badge = capNow
+    ? '<span class="badge b-ok studio-live-pill"><span class="breathe" style="width:6px;height:6px;margin-right:4px"></span>' + report.v + (leaseOn ? ' · 剩 ' + remMin + ' 分钟' : '') + '</span>'
+    : '<span class="badge ' + (report.cls === 'warn' ? 'b-warn' : 'b-gray') + '">' + report.v + (report.cls === 'warn' ? ' · ' + report.s : '') + '</span>';
   var recipe = S.studioRecipeOpen ? (
     '<div class="studio-recipe">' +
       '<div class="studio-step"><b>1</b><span><b>零样本即刻生效</b>：无任何本机样本时，8 跳 DNS CNAME 专属链回溯与 120ms 门控时间因果突发传播（<span class="mono">CausalBurstEngine</span>）自动覆盖并发无 SNI / ECH 流。</span></div>' +
@@ -103,22 +125,22 @@ function selfStudioCardHtml() {
     '<div class="studio-mode-bar">' +
       seg('studio-mode', [['smart_screen', '亮屏智能常驻'], ['lease_15m', '15m 集中快训'], ['off', '关闭']], mode, 'small') +
     '</div>' +
-    '<div class="studio-metrics">' +
-      '<div class="studio-m"><span class="l">累计真值样本</span><b class="num">' + smp + '</b><small>' + (appCnt ? appCnt + ' 个本机应用' : 'UID 精确对齐') + '</small></div>' +
-      '<div class="studio-m"><span class="l">少样本应用原型</span><b class="num">' + (protoApps || fpUse) + '</b><small>专属栈 ' + fpUse + ' · K≥1 即生效</small></div>' +
+    (st.counters ? '<div class="studio-metrics">' +
+      '<div class="studio-m"><span class="l">累计真值样本</span><b class="num">' + smp + '</b><small>' + (appCnt ? appCnt + ' 个本机应用' : '按可见 UID 归属') + '</small></div>' +
+      '<div class="studio-m"><span class="l">少样本应用原型</span><b class="num">' + protoApps + '</b><small>专属栈 ' + fpUse + ' · 按实测数据更新</small></div>' +
       '<div class="studio-m"><span class="l">冷启动与扩展规则</span><b class="num">' + (suCnt + domCnt) + '</b><small>启动 ' + suCnt + ' · 域名 ' + domCnt + '</small></div>' +
       '<div class="studio-m"><span class="l">自训网卡</span><b class="mono" style="font-size:12.5px">' + esc(ifTxt) + '</b><small>按实际探测结果显示</small></div>' +
-    '</div>' +
+    '</div>' : '<div class="note">自训统计暂不可用</div>') +
     (distObj && distObj.ts ? '<div class="note" style="margin-top:4px">最近蒸馏：' + esc(ago(distObj.ts)) + ' · 扫描 ' + num(distObj.samples_read) + ' 条样本 · 专属指纹 ' + num(distObj.exclusive_fps) + ' 个 · 少样本原型 ' + num(distObj.prototype_apps, protoApps) + ' 个</div>' : '') +
     '<div class="studio-actions studio-actions-2col">' +
       '<button type="button" class="btn pri press" data-act="studio-distill">立即蒸馏并同步热点</button>' +
       '<button type="button" class="btn sec press" data-act="studio-export">导出规则包</button>' +
     '</div>' +
     recipe +
-    '<div style="border-top:1px solid var(--divider);margin-top:8px;padding-top:8px;display:grid;gap:6px">' +
+    (typeof c.auto_expand_enabled === 'boolean' && typeof c.auto_promote_enabled === 'boolean' ? '<div style="border-top:1px solid var(--divider);margin-top:8px;padding-top:8px;display:grid;gap:6px">' +
       '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t" style="font-size:13px">已知应用新子域自动扩展</div><div class="s">同一应用命中 ≥10 次的新子域自动扩进本机规则</div></span>' + toggle(c.auto_expand_enabled !== false, 'data-selftog="auto_expand/toggle" aria-label="自动扩展规则"') + '</div>' +
       '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t" style="font-size:13px">高置信独占主域名自动晋级</div><div class="s">关闭时仅在「应用 → 应用规则中心」待你一键审核</div></span>' + toggle(c.auto_promote_enabled !== false, 'data-selftog="auto_promote/toggle" aria-label="HIGH 自动晋级"') + '</div>' +
-    '</div>' +
+    '</div>' : '<div class="note">自动扩展与晋级配置待读取</div>') +
   '</div>';
 }
 
@@ -157,7 +179,7 @@ function paintAppsDot() {
 }
 
 function appRows() {
-  var m = (S.self && S.self.apps_by_uid) || {};
+  var m = (dpiObservation().usable && S.self && S.self.enabled === true && S.self.apps_by_uid) || {};
   return Object.keys(m).map(function (u) { var a = m[u]; return { uid: u, a: a, name: appName(a, u), bytes: num(a.rx_bytes) + num(a.tx_bytes) }; })
     .sort(function (x, y) { return (num(y.a.active_conns) - num(x.a.active_conns)) || (y.bytes - x.bytes) || (num(y.a.last_seen) - num(x.a.last_seen)); });
 }
@@ -166,22 +188,13 @@ function renderApps(anim1) {
   if (S.appsSub !== 'active' && S.appsSub !== 'rules') S.appsSub = 'active';
   var self = S.self, rows = appRows(), active = rows.filter(function (r) { return num(r.a.active_conns) > 0; }).length;
   var au = S.appUsage && S.appUsage[1] && S.appUsage[1].d;
-  var hsAppCnt = au && Array.isArray(au.by_app) ? au.by_app.filter(function (a) { return a.id && a.id.charAt(0) !== '_'; }).length : 0;
+  var hsAppCnt = au && Array.isArray(au.by_app) ? au.by_app.filter(function (a) { return a.id && a.id.charAt(0) !== '_'; }).length : '—';
   var pend = rulesPendingCount();
-  var dpiAlive = typeof isDpiEngineAlive === 'function' ? isDpiEngineAlive() : !!(S.dpi && S.dpi.available && S.dpi.state);
-  var stMode = typeof studioCurMode === 'function' ? studioCurMode() : (self && self.enabled ? 'smart_screen' : 'off');
-  var capObj = (S.studio && S.studio.capture) || {};
-  var capNow = dpiAlive && (capObj.capturing_now != null ? !!capObj.capturing_now : !!(self && self.enabled));
-  var st = !dpiAlive
-    ? (S.hotspot && S.hotspot.active === false && stMode === 'off' ? ['待机静默', 'var(--text-3)'] : ['引擎待机', 'var(--text-3)'])
-    : !self
-      ? ['待连接', 'var(--text-3)']
-      : capNow
-        ? ['采集中', 'var(--badge-ok)']
-        : stMode === 'off'
-          ? ['已关闭', 'var(--text-3)']
-          : ['休眠中', 'var(--accent, var(--blue))'];
-  var foot = '热点今日识别 ' + hsAppCnt + ' 个应用 · 本机活跃 ' + active + ' 个应用 · 自训工作台已整合至「分析 → DPI 与自训」';
+  var dpiAlive = dpiObservation().usable;
+  var report = studioStatus(), capNow = report.cls === 'ok';
+  if (!dpiAlive || !self || self.enabled !== true) active = '—';
+  var st = [report.v, capNow ? 'var(--badge-ok)' : 'var(--text-3)'];
+  var foot = '热点 DPI · ' + dpiObservation().label + ' · 自训工作台位于「分析 → DPI 与自训」';
 
   var h = '<div class="wrap">' +
     '<div class="glass ahero"><div class="stats">' +
@@ -251,7 +264,7 @@ function appsSub() {
   if (S.appsSub !== 'rules') {
     var au = S.appUsage && S.appUsage[1] && S.appUsage[1].d;
     var hsHtml = (au && typeof appUsageBars === 'function' && (num(au.total_up) + num(au.total_down) > 0))
-      ? '<div class="sec" data-mkey="apps-hs-sec"><span>热点客户端活跃应用 <small>今日全设备连接表真实字节</small></span><button class="linkish" data-act="go-dpi-studio">自训与覆盖率 ›</button></div>' +
+      ? '<div class="sec" data-mkey="apps-hs-sec"><span>热点客户端活跃应用 <small>今日连接表可见字节</small></span><button class="linkish" data-act="go-dpi-studio">自训与覆盖率 ›</button></div>' +
         '<div class="glass" data-mkey="apps-hs-bars" style="padding:12px 14px">' + appUsageBars(au, 6) + '</div>'
       : '';
 
@@ -270,19 +283,15 @@ function appsSub() {
       '<span class="tx"><div class="t" style="font-size:13.5px;font-weight:650">本机守护中心</div><div class="s">实时网速 · 后台耗电耗流 · 本机防火墙</div></span>' +
       '<span class="hint-a" style="display:inline-flex;align-items:center;gap:2px">前往' + ico('right', 'chev') + '</span></button>';
 
-    var dpiAlive2 = typeof isDpiEngineAlive === 'function' ? isDpiEngineAlive() : !!(S.dpi && S.dpi.available && S.dpi.state);
-    var stMode2 = typeof studioCurMode === 'function' ? studioCurMode() : (self && self.enabled ? 'smart_screen' : 'off');
+    var dpiAlive2 = dpiObservation().usable;
+    var studio = studioStatus();
     var emptyMsg = qStr && allRows.length
       ? '未找到匹配「' + esc(qStr) + '」的本机应用'
       : !dpiAlive2
-        ? (S.hotspot && S.hotspot.active === false ? '热点未开启 · DPI 引擎待机，可前往 <button class="linkish" data-act="go-dpi-studio">DPI 与自训</button> 开启本机采样' : 'DPI 引擎暂未运行 · 可前往 <button class="linkish" data-act="go-dpi-studio">DPI 与自训</button> 查看状态')
-        : stMode2 === 'off'
+        ? (S.hotspot && S.hotspot.active === false ? '热点未开启 · DPI 引擎待机，可前往 <button class="linkish" data-act="go-dpi-studio">DPI 与自训</button> 开启本机采样' : '本机采样状态暂不可用 · 可前往 <button class="linkish" data-act="go-dpi-studio">DPI 与自训</button> 查看状态')
+        : studioCurMode() === 'off'
           ? '本机自训采样已关闭 · 可前往 <button class="linkish" data-act="go-dpi-studio">DPI 与自训</button> 开启'
-          : !self
-            ? 'DPI 引擎运行中 · 暂未上报本机归因数据'
-            : !self.enabled
-              ? '本机采样休眠中 · 亮屏后自动恢复，或前往 <button class="linkish" data-act="go-dpi-studio">DPI 与自训</button> 切换'
-              : '采样器已就绪 · 等待首批连接…';
+          : studio.cls === 'ok' ? '采样器已就绪 · 等待首批连接…' : studio.v + ' · ' + studio.s;
     var hostHtml = '<div class="sec"><span>热点手机本机应用 <small>UID 级真实套接字归因 · 点开可排除代理</small></span><button class="linkish" data-act="self-conns">此刻连接明细</button></div>' +
       hostGuardEntryHtml +
       (!rows.length
