@@ -49,6 +49,82 @@ async function pollTest() {
   await settle();
   assert.deepEqual(calls, ['sync', 'sync', 'sync', 'vector', 'timer']);
 }
+async function recoveryTest() {
+  const S = { connected: true, booted: true, page: 'devices', refreshMode: 'balanced', devices: [],
+    live: { online: 0, devices_sig: 'aa' }, sig: 'aa', devLoaded: true, fullDevicesAt: Date.now() - 30000,
+    vectorSyncState: 'supported', lastOk: Date.now() };
+  const document = { hidden: false };
+  let response, legacy = 0, full = 0, timer = 0, reboot = 0, stops = 0;
+  const ctx = load(file('main'), ['pollOnce'], {
+    S, document, burstUntil: 0, num: Number, api: { writeGen: 0, writeInFlight: 0 },
+    tickN: 0, pollBusy: false, hncControlBlocked: () => false, shapeOf: () => '',
+    loadVectorSync: async () => { if (response instanceof Error) throw response; return response; },
+    loadLive: async () => { legacy++; return S.live; },
+    loadLiveAndDevices: async () => { legacy++; full++; return S.live; },
+    loadDevices: async () => { full++; S.fullDevicesAt = Date.now(); S.rulesStale = false; },
+    stopSSE: () => stops++, stopSlowPolls: () => stops++, boot: () => reboot++,
+    schedulePoll: () => timer++, errText: String,
+    paintHero: () => {}, drawSpark: () => {}, paintFresh: () => {}, patchRates: () => {}, renderDevices: () => {}
+  });
+  const tick = async () => { ctx.pollOnce(); await settle(); assert.equal(ctx.pollBusy, false); };
+  response = { live: S.live, got: { devices: true } };
+  await tick();
+  assert.equal(full, 1, '简版签名不变也应定期同步完整规则');
+  await tick();
+  assert.equal(full, 1, '避免重复拉取');
+  S.rulesStale = true; S.devRetryAt = Date.now() + 5000;
+  await tick();
+  assert.equal(full, 1, '等待退避时间');
+  S.devRetryAt = 0;
+  await tick();
+  assert.equal(full, 2, '同一签名下规则恢复');
+  S.devRefreshPending = true;
+  response = Object.assign(new Error('坏的聚合快照'), { status: 502 });
+  await tick();
+  assert.equal(legacy, 1); assert.equal(full, 3, '合并回退不应重复读取设备');
+  await tick();
+  assert.equal(legacy, 2); assert.equal(full, 3, '聚合降级期间保留实时读取');
+  S.vectorRetryAt = 0;
+  response = Object.assign(new Error('访问被拒'), { status: 401 });
+  await tick();
+  assert.equal(legacy, 2, '鉴权失败不应重试另一套接口');
+  assert.equal(stops, 2, '失联后停止后台任务');
+  assert.equal(S.connected, false);
+  assert.equal(timer, 7);
+  await tick();
+  assert.equal(reboot, 1, '重新连接必须重走初始化');
+}
+
+async function eventStreamTest() {
+  let timer = 0, blocked = false;
+  const document = { hidden: false }, S = { connected: true, booted: true }, sources = [];
+  class Source {
+    constructor() { sources.push(this); }
+    addEventListener(type, handler) { this[type] = handler; }
+    close() { this.closed = true; }
+  }
+  const ctx = load(file('main'), ['startSSE', 'stopSSE'], {
+    es: null, esRetryT: 0, esBackoff: 3000, EventSource: Source, S, document, KSU: false,
+    hncControlBlocked: () => blocked, clearTimeout: () => {}, setTimeout: () => timer++,
+    schedulePoll: () => timer++, burstUntil: 0
+  });
+  ctx.startSSE();
+  ctx.startSSE();
+  assert.equal(sources.length, 1);
+  sources[0].onopen();
+  sources[0].changed();
+  assert.equal(timer, 1);
+  assert.ok(S.sse && S.devRefreshPending);
+  ctx.stopSSE();
+  ctx.startSSE();
+  sources[1].onopen();
+  sources[0].onerror(); sources[0].changed();
+  assert.ok(S.sse && timer === 1, '旧事件源不得覆盖新连接或额外轮询');
+  ctx.stopSSE();
+  blocked = true; ctx.startSSE();
+  assert.equal(sources.length, 2);
+}
+
 async function recordTest() {
   let listener, timer, calls = 0, blocked = false;
   const hint = {};
@@ -77,5 +153,5 @@ async function recordTest() {
   assert.equal(timer, null);
   assert.equal(listener, null);
 }
-pollTest().then(recordTest).then(() => console.log('OK: 省电刷新、后台切换、服务暂停、录制状态轮询'))
+pollTest().then(recoveryTest).then(eventStreamTest).then(recordTest).then(() => console.log('OK: 省电刷新、后台切换、断线与聚合回退、事件源回收、服务暂停、录制状态轮询'))
   .catch(err => { console.error(err); process.exitCode = 1; });

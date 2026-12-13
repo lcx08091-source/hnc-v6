@@ -809,7 +809,7 @@ var api = {
         return req('POST', '/api/action', { action: name, params: p }, Object.assign({}, defOpt, opt));
       }).then(function (o) {
         if (!skipFence) { api.writeInFlight = Math.max(0, api.writeInFlight - 1); api.bumpWriteGen(); }
-        if (!o || !o.ok) { var e = HttpError((o && o.error) || '操作失败', 200, o); e.detail = o && o.detail; throw e; }
+        if (!o || o.ok !== true) { var e = HttpError((o && o.error) || '操作失败或回包无效', 200, o); e.detail = o && o.detail; throw e; }
         return o;
       }, function (e) {
         if (!skipFence) { api.writeInFlight = Math.max(0, api.writeInFlight - 1); api.bumpWriteGen(); }
@@ -938,7 +938,8 @@ var DEFAULT_TEMPLATES = [
 var S = {
   page: 'devices', connected: false, booted: false, bootErr: '',
   live: null, lastOk: 0, sig: '', hotspot: { active: null, iface: '', ip: '' },
-  devices: [], devLoaded: false, cfg: {}, caps: {}, capsLoaded: false,
+  devices: [], devLoaded: false, devicesStale: false, rulesStale: false, fullDevicesAt: 0, devRetryAt: 0,
+  cfg: {}, caps: {}, capsLoaded: false,
   offload: { active: false, detail: '' }, alerts: { unread: 0, list: [] },
   appLimits: [], templates: [], onlineMin: {}, spark: [],
   filter: LS.get('hnc_device_filter', 'recent'), q: '', batch: false, picked: {}, open: {}, sel: null, busy: {},
@@ -948,7 +949,7 @@ var S = {
   lgVariant: normLgVariant((typeof window !== 'undefined' && window.__HNC_PREVIEW_VARIANT__) || LS.get('hnc6.lg_variant', 'pure')),
   dpi: null, probe: null, dpiHist: {}, dpiDays: 1, dpiFilter: 'all', dpiSpark: { packets: [], dns_events: [], tls_events: [], kernel_drops: [] },
   self: null, selfCfg: {}, logFile: 'combined',
-  vectorSyncState: 'unknown', vecDevSig: '', coreHealthy: null, coreUptimeSec: 0, bulkheads: null, coreSnap: null, coreSyncErr: '', v6: null
+  vectorSyncState: 'unknown', coreHealthy: null, coreUptimeSec: 0, bulkheads: null, coreSnap: null, coreSyncErr: '', v6: null
 };
 if (['recent', 'online_only', 'all', 'offline_rules'].indexOf(S.filter) < 0) S.filter = 'recent';
 /* 折叠状态记在本机(设置分组、「高级」「诊断」、设备卡里的「更多控制」和各小节); 设备卡本身展开与否、自检分组不记 */
@@ -1209,13 +1210,35 @@ function mapDevice(d) {
   return o;
 }
 function devBy(mac) { mac = String(mac || '').toLowerCase(); for (var i = 0; i < S.devices.length; i++) if (S.devices[i].mac === mac) return S.devices[i]; return null; }
+// 同一写入代次内，手动刷新和轮询也会交错。分开记录汇总与设备的接收次序。
+var statusReadSeq = 0, deviceRead;
+function statusReader(guardGen) {
+  var id = ++statusReadSeq, gen = guardGen == null ? api.writeGen : guardGen;
+  return function (area) {
+    if (gen !== api.writeGen || api.writeInFlight > 0 || (typeof hncControlBlocked === 'function' && hncControlBlocked())) return false;
+    if (id < (S[area] || 0)) return false;
+    S[area] = id;
+    return true;
+  };
+}
+function deviceSnapshotError(r, brief) {
+  // 设备和规则来自同一份完整列表。部分缺失时保留最后可用的一整份，避免把空规则写回表单。
+  S.devicesStale = !r || r.devices_available === false;
+  S.rulesStale = !r || r.rules_available === false;
+  if (!S.devicesStale && !S.rulesStale) S.devicesStale = true;
+  if (!brief || !S.devRetryAt) S.devRetryAt = Date.now() + 4000;
+  if (typeof paintFresh === 'function') paintFresh();
+  return S.devices;
+}
 function applyLive(l) {
-  if (l && typeof l === 'object') {
-    var bv = cleanVer(l.backend_version, '');
-    if (bv) l.backend_version = bv; else delete l.backend_version;
-    var bvc = cleanVer(l.backend_version_code, '');
-    if (bvc) l.backend_version_code = bvc; else delete l.backend_version_code;
+  if (!l || typeof l !== 'object' || Array.isArray(l) ||
+      (typeof l.hotspot_active !== 'boolean' && !Number.isFinite(l.rx_bps))) {
+    throw new Error('后端未返回有效的实时状态');
   }
+  var bv = cleanVer(l.backend_version, '');
+  if (bv) l.backend_version = bv; else delete l.backend_version;
+  var bvc = cleanVer(l.backend_version_code, '');
+  if (bvc) l.backend_version_code = bvc; else delete l.backend_version_code;
   S.live = l; S.lastOk = Date.now(); S.connected = true;
   var act = l.hotspot_active; S.hotspot.active = typeof act === 'boolean' ? act : S.hotspot.active;
   S.hotspot.iface = l.hotspot_iface || l.iface || (S.hotspot.active === false ? '' : S.hotspot.iface);
@@ -1234,50 +1257,69 @@ function applyLive(l) {
     if (typeof ingestSignalSample === 'function') { try { ingestSignalSample(l.signal); } catch (_) {} }
     if (typeof paintSignalPill === 'function') paintSignalPill();
   }
-  S.spark.push(num(l.rx_bps)); if (S.spark.length > 30) S.spark.shift();
+  if (l.devices_available !== false && Number.isFinite(l.rx_bps) && l.rx_bps >= 0) {
+    S.spark.push(l.rx_bps); if (S.spark.length > 30) S.spark.shift();
+  } else S.spark.length = 0;
   if (typeof renderOffloadBanner === 'function') renderOffloadBanner();
 }
 function loadLive(guardGen) {
+  var accept = statusReader(guardGen);
   return api.get('/api/live', null, { timeout: 7000 }).then(function (l) {
-    if (guardGen != null && (guardGen !== api.writeGen || api.writeInFlight > 0)) return S.live || l;
+    if (!accept('liveReadSeq')) return S.live || l;
     applyLive(l);
+    if ((l.devices_available === false || l.rules_available === false) && accept('devicesReadSeq')) deviceSnapshotError(l, true);
     return l;
   });
 }
 function loadDevices(guardGen) {
-  return api.get('/api/devices', null, { timeout: 8000 }).then(function (r) {
-    if (guardGen != null && (guardGen !== api.writeGen || api.writeInFlight > 0)) return S.devices;
+  var gen = guardGen == null ? api.writeGen : guardGen;
+  if (deviceRead && deviceRead.gen === gen) return deviceRead.promise;
+  var accept = statusReader(gen), request = deviceRead = { gen: gen };
+  var finish = function () { if (deviceRead === request) deviceRead = null; };
+  request.promise = api.get('/api/devices', null, { timeout: 8000 }).then(function (r) {
+    if (!accept('devicesReadSeq')) return S.devices;
     return applyDevices(r);
-  });
+  }, function (e) {
+    if (!accept('devicesReadSeq')) return S.devices;
+    deviceSnapshotError(null);
+    throw e;
+  }).then(function (v) { finish(); return v; }, function (e) { finish(); throw e; });
+  return request.promise;
 }
 function applyDevices(r) {
-  {
-    if (typeof r.hotspot_active === 'boolean') S.hotspot.active = r.hotspot_active;
-    if (S.hotspot.active === false) {
-      S.hotspot.ip = '';
-      if (!r.hotspot_iface) S.hotspot.iface = '';
-    } else {
-      if (r.hotspot_iface) S.hotspot.iface = r.hotspot_iface;
-      if (r.hotspot_ip) S.hotspot.ip = r.hotspot_ip;
-    }
-    S.devices = (r.devices || []).map(mapDevice).sort(function (a, b) {
-      // 稳定排序: 在线在前、封锁在后、再按名字 —— 不按实时速率, 否则每次轮询卡片都会跳来跳去
-      return (b.online - a.online) || (a.blocked - b.blocked) || (a.online ? 0 : b.lastSeen - a.lastSeen) || a.name.localeCompare(b.name, 'zh-CN') || a.mac.localeCompare(b.mac);
-    });
-    S.devLoaded = true;
-    // 后端有没有限速策略引擎(配额 / 分时段) —— 旧后端的设备行里没有 effective 字段, 此时不显示这两块
-    S.polSupport = (r.devices || []).some(function (x) { return x && typeof x.effective === 'object' && x.effective; });
-    if (r.devices_sig) S.sig = r.devices_sig;
-    if (typeof renderOffloadBanner === 'function') renderOffloadBanner();
-    return S.devices;
+  if (!r || !Array.isArray(r.devices) || r.devices_available === false || r.rules_available === false ||
+      r.devices.some(function (d) { return !d || !isMac(d.mac); })) return deviceSnapshotError(r);
+  if (typeof r.hotspot_active === 'boolean') S.hotspot.active = r.hotspot_active;
+  if (S.hotspot.active === false) {
+    S.hotspot.ip = '';
+    if (!r.hotspot_iface) S.hotspot.iface = '';
+  } else {
+    if (r.hotspot_iface) S.hotspot.iface = r.hotspot_iface;
+    if (r.hotspot_ip) S.hotspot.ip = r.hotspot_ip;
   }
+  S.devices = r.devices.map(mapDevice).sort(function (a, b) {
+    // 稳定排序: 在线在前、封锁在后、再按名字 —— 不按实时速率, 否则每次轮询卡片都会跳来跳去
+    return (b.online - a.online) || (a.blocked - b.blocked) || (a.online ? 0 : b.lastSeen - a.lastSeen) || a.name.localeCompare(b.name, 'zh-CN') || a.mac.localeCompare(b.mac);
+  });
+  S.devLoaded = true;
+  S.devicesStale = S.rulesStale = false;
+  S.fullDevicesAt = Date.now();
+  S.devRetryAt = 0;
+  // 后端有没有限速策略引擎(配额 / 分时段) —— 旧后端的设备行里没有 effective 字段, 此时不显示这两块
+  S.polSupport = r.devices.some(function (x) { return x && typeof x.effective === 'object' && x.effective; });
+  S.sig = r.devices_sig || (S.live && S.live.devices_sig) || '';
+  if (typeof renderOffloadBanner === 'function') renderOffloadBanner();
+  return S.devices;
 }
 /* 一次请求同时拿汇总和设备列表(本机桥接每个请求都要拉起一个 curl 进程) */
 function loadLiveAndDevices(guardGen) {
+  var gen = guardGen == null ? api.writeGen : guardGen, accept = statusReader(gen);
   return api.get('/api/live', { devices: 1 }, { timeout: 8000 }).then(function (l) {
-    if (guardGen != null && (guardGen !== api.writeGen || api.writeInFlight > 0)) return S.live || l;
+    if (!accept('liveReadSeq')) return S.live || l;
     applyLive(l);
-    if (Array.isArray(l.devices)) applyDevices(l); else return loadDevices(guardGen).then(function () { return l; });
+    if (!accept('devicesReadSeq')) return l;
+    if (Array.isArray(l.devices) || l.devices_available === false || l.rules_available === false) applyDevices(l);
+    else return loadDevices(gen).then(function () { return l; });
     return l;
   });
 }
@@ -1297,7 +1339,7 @@ function loadCaps() {
     S.caps = r.capabilities || (r.available === false ? {} : r) || {}; S.capsLoaded = true;
     S.qcaps = r.qdisc_caps && typeof r.qdisc_caps === 'object' ? r.qdisc_caps : null;   // 低延迟 qdisc 兜底链实测结果
     return S.caps;
-  }).catch(function () { S.caps = {}; S.capsLoaded = true; return {}; });
+  }).catch(function () { S.caps = {}; S.qcaps = null; S.capsLoaded = true; return {}; });
 }
 function loadOffload() {
   return api.getSafe('/api/offload_status', null, null).then(function (o) {
@@ -1442,16 +1484,24 @@ function applyTemplates(remote) {
 function loadTemplates() {
   return api.getSafe('/api/templates', null, {}).then(applyTemplates);
 }
-/* 每台设备本自然月流量(与月度配额告警同源); 开了配额时显示占比 */
+/* 本计费周期流量与月度配额告警同源，读取失败不可沿用上个周期的数值。 */
 S.usage = null;
-function loadUsage() { return api.getSafe('/api/usage_month', null, null).then(function (r) { if (r && r.devices) S.usage = r; paintUsage(); }); }
+function loadUsage() {
+  var accept = statusReader();
+  return api.getSafe('/api/usage_month', null, null).then(function (r) {
+    if (!accept('usageReadSeq')) return;
+    S.usage = r && r.ok !== false && r.devices && typeof r.devices === 'object' && !Array.isArray(r.devices) ? r : null;
+    S.usageUnavailable = !S.usage;
+    paintUsage();
+  });
+}
 function usageOf(mac) { var u = S.usage && S.usage.devices && S.usage.devices[mac]; return u ? num(u.rx) + num(u.tx) : 0; }
 function paintUsage() {
   var q = S.alertCfg && S.alertCfg.enabled !== false && S.alertCfg.monthly_quota, lim = q && q.enabled ? num(q.limit_bytes) : 0;
   S.devices.forEach(function (d) {
     var el = document.getElementById('mu-' + d.mac.replace(/:/g, '')); if (!el) return;
     var v = usageOf(d.mac);
-    el.textContent = v ? ' · 本月 ' + bytes(v) + (lim ? '（配额 ' + Math.round(v / lim * 100) + '%）' : '') : '';
+    el.textContent = S.usageUnavailable ? ' · 本期用量不可用' : v ? ' · 本期 ' + bytes(v) + (lim ? '（配额 ' + Math.round(v / lim * 100) + '%）' : '') : '';
     var od = S.usage && num(S.usage.oldest_data), since = S.usage && num(S.usage.since);
     el.title = od && od - since > 2 * 86400 ? '本月数据从 ' + new Date(od * 1000).toLocaleDateString() + ' 起（更早的已被清理）' : '';
     el.style.color = lim && v >= lim ? 'var(--badge-red)' : lim && v >= lim * num(q.warn_at_pct, 80) / 100 ? 'var(--badge-warn)' : '';
@@ -1481,16 +1531,18 @@ var V6_SYNC_PATH = '/api/vector_sync';
 function computeVecDevSig(arr) {
   if (!Array.isArray(arr)) return '';
   return arr.map(function (d) {
+    if (!d || !d.mac) return '?';
     return [String(d.mac || '').toLowerCase(), d.ip || '', d.online ? 1 : 0, d.status || '', d.limit_enabled ? 1 : 0, num(d.down_mbps), num(d.up_mbps), d.hostname || ''].join(':');
   }).join('|');
 }
 function patchVectorDevicesInPlace(arr) {
-  if (!S.devLoaded || !Array.isArray(arr) || !Array.isArray(S.devices)) return false;
+  if (!S.devLoaded || S.devicesStale || S.rulesStale || !Array.isArray(arr) || !Array.isArray(S.devices)) return false;
+  if (!arr.length && S.devices.length) return false;
   var byMac = {};
   S.devices.forEach(function (d) { byMac[d.mac] = d; });
   for (var i = 0; i < arr.length; i++) {
     var vd = arr[i] || {}, mk = String(vd.mac || '').toLowerCase();
-    if (!mk || !byMac[mk]) return false; // 发现新接入 MAC，需拉一次完整 /api/devices
+    if (!mk || !byMac[mk] || typeof vd.online !== 'boolean' || !!vd.sim !== !!byMac[mk].sim) return false; // 发现新接入 MAC，需拉一次完整 /api/devices
   }
   var seen = {}, active = S.hotspot.active !== false;
   arr.forEach(function (vd) {
@@ -1500,7 +1552,7 @@ function patchVectorDevicesInPlace(arr) {
     d.ip = vd.ip || '';
     var isSim = d.sim === true || vd.sim === true;
     d.online = (active || isSim) && vd.online === true;
-    d.blocked = vd.status === 'blocked';
+    // 简版快照不能覆盖完整规则，变化由签名触发完整拉取。
     d.rx = d.online ? num(vd.rx_bps) : 0;
     d.tx = d.online ? num(vd.tx_bps) : 0;
   });
@@ -1565,10 +1617,14 @@ function applyShaperObservation(tier) {
   };
   if (typeof paintShaperObservation === 'function') paintShaperObservation();
 }
-function applyVectorSyncPayload(r) {
+function applyVectorSyncPayload(r, accept) {
   if (!r || typeof r !== 'object') return {};
   var got = { health: false, live: false, devices: false, cfg: false, caps: false, alerts: false, offload: false, appLimits: false, templates: false };
-  if (noteCoreSnap(r, Date.now()) === false) return got;
+  var ordered = noteCoreSnap(r, Date.now()) !== false;
+  if (accept && S.coreSnap && S.coreSnap.ttlMs && Date.now() - S.coreSnap.observedAt > S.coreSnap.ttlMs) {
+    throw new Error('聚合快照已过期，改用实时接口');
+  }
+  if (!ordered) { got.stale = true; return got; }
   if (r.extensions && r.extensions.dataplane_tier) applyShaperObservation(r.extensions.dataplane_tier);
 
   var hObj = (r.health && typeof r.health === 'object') ? r.health : null;
@@ -1582,20 +1638,29 @@ function applyVectorSyncPayload(r) {
     : (r.devices && typeof r.devices === 'object' && Array.isArray(r.devices.devices) ? r.devices.devices
     : (lvObj && Array.isArray(lvObj.devices) ? lvObj.devices : null));
 
+  var devMeta = r.devices && !Array.isArray(r.devices) ? r.devices : {};
+  var flags = {
+    devices_available: r.devices_available !== false && devMeta.devices_available !== false && (!lvObj || lvObj.devices_available !== false),
+    rules_available: r.rules_available !== false && devMeta.rules_available !== false && (!lvObj || lvObj.rules_available !== false)
+  };
+  var complete = flags.devices_available && flags.rules_available;
+  if (lvObj && accept && !accept('liveReadSeq')) { got.stale = true; return got; }
   if (lvObj) {
     var verStr = cleanVer((hObj && hObj.backend_version) || r.version || r.backend_version, '');
     if (verStr && !cleanVer(lvObj.backend_version, '')) lvObj.backend_version = verStr;
     var verCode = cleanVer((hObj && (hObj.backend_version_code || hObj.version_code)) || r.version_code || r.backend_version_code, '');
     if (verCode && !cleanVer(lvObj.backend_version_code, '')) lvObj.backend_version_code = verCode;
-    if (rawDevArr && !lvObj.devices_sig) {
-      var vSig = computeVecDevSig(rawDevArr);
-      if (S.vecDevSig && S.vecDevSig !== vSig) lvObj.devices_sig = 'vsync:' + vSig;
-      S.vecDevSig = vSig;
-    }
+    if (complete && rawDevArr && !lvObj.devices_sig) lvObj.devices_sig = 'vsync:' + computeVecDevSig(rawDevArr);
+    if (!flags.devices_available) lvObj.devices_available = false;
     applyLive(lvObj);
     got.live = true;
   }
-  if (rawDevArr) {
+  if (!complete) {
+    if (!accept || accept('devicesReadSeq')) {
+      deviceSnapshotError(flags, true);
+      got.devicesUnavailable = true;
+    }
+  } else if (rawDevArr && (!accept || (!deviceRead && accept('devicesReadSeq')))) {
     var hasFullMeta = rawDevArr.some(function (x) {
       return x && (x.ident !== undefined || x.effective !== undefined || x.dpi_apps !== undefined || x.sqm_enabled !== undefined || x.delay_ms !== undefined);
     });
@@ -1607,7 +1672,8 @@ function applyVectorSyncPayload(r) {
         hotspot_iface: lvObj ? (lvObj.hotspot_iface || lvObj.iface) : r.hotspot_iface,
         hotspot_ip: lvObj ? lvObj.hotspot_ip : r.hotspot_ip
       });
-      got.devices = true;
+      got.fullDevices = true;
+      got.devices = !S.devicesStale && !S.rulesStale;
     } else if (patchVectorDevicesInPlace(rawDevArr)) {
       got.devices = true;
     }
@@ -1667,15 +1733,19 @@ function loadVectorSync(params, guardGen) {
     uErr.isVectorSyncUnsupported = true;
     return Promise.reject(uErr);
   }
+  var accept = statusReader(guardGen);
+  var stale = function () { return { got: {}, stale: true, live: S.live }; };
   return api.get(V6_SYNC_PATH, params || null, { timeout: 8000 }).then(function (r) {
+    if (!accept('vectorReadSeq')) return stale();
+    var got = applyVectorSyncPayload(r, accept);
+    if (got.stale) return stale();
+    if (!got.live) throw new Error('聚合快照缺少有效的实时状态');
     S.vectorSyncState = 'supported';
+    S.vectorRetryAt = 0;
     S.coreSyncErr = '';
-    if (guardGen != null && (guardGen !== api.writeGen || api.writeInFlight > 0)) {
-      return { raw: r, got: {}, stale: true, live: S.live || r.live || r };
-    }
-    var got = applyVectorSyncPayload(r);
-    return { raw: r, got: got, live: S.live || r.live || r };
-  }, function (e) {
+    return { raw: r, got: got, live: S.live };
+  }).catch(function (e) {
+    if (!accept('vectorReadSeq')) return stale();
     // HNC-05: 失败 / 旧版不支持一律不得沿用旧健康数据冒充新鲜观测(观测时间不续期, 自然过期)。
     S.coreSyncErr = String((e && (e.message || e.error)) || e || 'vector_sync failed');
     S.coreSyncErrAt = Date.now();

@@ -22,6 +22,9 @@ async function main() {
       if (url.origin === origin && url.pathname === '/api/module_update') {
         return route.fulfill({json: {channel: url.searchParams.get('channel'), version:'v6.1.1', version_code:6010001, current_code:6010001}});
       }
+      // 聚合接口保留空响应，校验普通接口降级。实时状态和设备列表需满足真实契约。
+      if (url.origin === origin && url.pathname === '/api/live') return route.fulfill({json: {hotspot_active:false, online:0, total:0, rx_bps:0, tx_bps:0}});
+      if (url.origin === origin && url.pathname === '/api/devices') return route.fulfill({json: {devices:[], devices_available:true, rules_available:true, hotspot_active:false}});
       if (url.origin === origin && url.pathname.startsWith('/api/')) return route.fulfill({json: {}});
       return route.abort();
     });
@@ -49,18 +52,30 @@ async function main() {
             version_code: dev?6019301:6010001, current_code:6010001, preview:dev,
             download_url:'https://github.com/lcx08091-source/hnc-v6/releases/download/v6.1.1/HNC-v6_1_1-arm64.zip'}) + '\n__HNC_HTTP__200';
         } else if (cmd.startsWith('cat ')) out = 'a'.repeat(64);
+        else if (cmd.includes('/api/live')) out = JSON.stringify({hotspot_active:false, online:0, total:0, rx_bps:0, tx_bps:0}) + '\n__HNC_HTTP__200';
+        else if (cmd.includes('/api/devices')) out = JSON.stringify({devices:[], devices_available:true, rules_available:true, hotspot_active:false}) + '\n__HNC_HTTP__200';
         else out = '{}\n__HNC_HTTP__200';
         setTimeout(() => window[callback](code, out, ''), 1);
       } };
     });
     async function openSettings() {
       await page.waitForFunction(() => window.__hnc6 && window.__hnc6.S.booted);
-      await page.evaluate(() => {
-        window.__hnc6.S.setLv = 'all';
-        window.__hnc6.S.open['scard-maint'] = true;
-        window.__hnc6.S.open['scard-about'] = true;
-        window.__hnc6.go('settings');
-      });
+      assert.deepEqual(await page.evaluate(() => {
+        const s = window.__hnc6.S;
+        return [s.connected, s.devLoaded, s.live.hotspot_active, s.devicesStale, s.rulesStale];
+      }), [true, true, false, false, false]);
+      await page.evaluate(() => window.__hnc6.go('settings'));
+      // 恢复时可能已在设置页，直接改 S.open 不会展开现有 DOM。通过实际按钮打开卡片。
+      await page.locator('[data-seg="set-lv"] [data-v="diag"]').click();
+      for (const key of ['scard-maint', 'scard-about']) {
+        const card = page.locator('[data-foldkey="' + key + '"]');
+        if (!await card.evaluate(el => el.classList.contains('open'))) {
+          const toggle = card.locator('[data-key="' + key + '"]');
+          await toggle.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
+          await toggle.click();
+        }
+        await page.locator('[data-foldkey="' + key + '"].open').waitFor();
+      }
     }
     async function checkStopped(title) {
       await page.getByRole('heading', {name: title, exact: true}).waitFor();
@@ -74,6 +89,7 @@ async function main() {
     await page.goto(origin + '/index.html');
     await openSettings();
     const pause = page.locator('[data-act=svc-pause]').first();
+    await pause.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
     await pause.click();
     await page.locator('#cf-ok').click();
     await page.locator('[data-control=pause]').waitFor();
@@ -86,6 +102,7 @@ async function main() {
     await openSettings();
     await pause.waitFor();
     const updates = page.locator('[data-act=module-update]').first();
+    await updates.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
     await updates.click();
     await page.locator('#upd-manager').filter({hasText:'稳定版'}).waitFor();
     assert.equal(await page.locator('#upd-stable').getAttribute('aria-pressed'), 'true');
@@ -104,6 +121,7 @@ async function main() {
     await page.goto(origin + '/index.html?browser');
     await openSettings();
     assert.equal(await pause.count(), 0);
+    await updates.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
     await updates.click();
     await page.click('#upd-dev');
     await page.click('#upd-check');

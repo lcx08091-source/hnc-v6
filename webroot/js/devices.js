@@ -26,6 +26,7 @@ function modeSuffix(kind, d) {
   return ' · 目标';
 }
 function badges(d) {
+  if (S.devicesStale || S.rulesStale) return '<span class="badge b-warn">缓存</span>';
   var b = '';
   if (d.sim) b += '<span class="badge b-sim" title="模拟环境里的虚构设备，操作不会碰 tc / iptables">模拟</span>';
   if (d.blocked) b += '<span class="badge b-red">列入黑名单</span>';
@@ -397,6 +398,7 @@ function devBody(d) {
   var curTab = (S.devTab && S.devTab[d.mac]) || 'limit';
   if (curTab === 'quota') atNeed(d);
   var h = '<div class="dev-body">';
+  if (S.devicesStale || S.rulesStale) h += '<div class="note warn">当前为上次读取的设备和规则，状态可能已变化，请刷新后核对。</div>';
   if (d.sim) h += '<div class="note warn" style="padding:0 2px">这是模拟设备 · 各项操作只改模拟状态，不会碰 tc / iptables</div>';
   h += vpnNote(d);
   if (d.mergedInto) { var mt = devBy(d.mergedInto); h += '<div class="note" style="padding:0 2px">旧随机 MAC 已合并到「' + esc(mt ? mt.name : d.mergedInto) + '」</div>'; }
@@ -776,7 +778,7 @@ function devCard(d) {
         '<span class="dev-meta" style="display:block">' + esc(d.online ? (d.idShort || d.vendor || '在线') : (d.idShort ? d.idShort + ' · ' : '') + meta) + '<span id="ct-' + macId + '">' + connCountText(d) + '</span><span id="oh-' + macId + '"></span><span id="mu-' + macId + '"></span></span>' +
         '<span class="dev-apps" data-apps' + (appsLine(d) ? '' : ' hidden') + '>' + appsLine(d) + '</span>' +
       '</span>' +
-      (d.online ? '<span class="dev-rate num"><span class="d">↓ <b data-rx>' + r.v + '</b> ' + r.u + '</span><span class="u">↑ <b data-tx>' + t.v + '</b> ' + t.u + '</span>' + ico(wide() ? 'right' : 'chev', 'chev') + '</span>'
+      (S.devicesStale || S.rulesStale ? '<span class="dev-rate"><span class="off">待刷新</span></span>' : d.online ? '<span class="dev-rate num"><span class="d">↓ <b data-rx>' + r.v + '</b> ' + r.u + '</span><span class="u">↑ <b data-tx>' + t.v + '</b> ' + t.u + '</span>' + ico(wide() ? 'right' : 'chev', 'chev') + '</span>'
         : '<span class="dev-rate"><span class="off">' + (d.blocked ? '已阻止' : '离线') + '</span>' + ico(wide() ? 'right' : 'chev', 'chev') + '</span>') +
     '</button>' + mergeRowHtml(d) + (wide() ? '' : '<div class="fold"><div><div class="fold-in">' + (open || closing ? devBody(d) : '') + '</div></div></div>') +
   '</article>';
@@ -801,6 +803,7 @@ function pct100(v) { v = num(v); return Math.round(v <= 1 ? v * 100 : v); }
 function fgActive(d) { var f = d.fg; return d.online && f && f.state === 'active' && f.name ? f : null; }
 function ttTag(d) { var t = d.ttype; return d.online && t && t.label && t.type !== 'background' ? '<span class="tt">此刻在：' + esc(t.label) + '</span>' : ''; }
 function appsLine(d) {
+  if (S.devicesStale || S.rulesStale) return '';
   var cb = callBadge(d), f = fgActive(d);
   if (f) {
     var ev0 = Array.isArray(f.evidence_tags) && f.evidence_tags[0] ? '<span class="fg-mini-tag">' + esc(f.evidence_tags[0]) + '</span>' : '';
@@ -848,6 +851,7 @@ function resortIfNeeded() {
   if (want !== screenOrder().join('|')) renderDevList(false);
 }
 function devHotspotFlows() {
+  if (S.devicesStale || S.rulesStale || !S.devLoaded) return '—';
   var onCnt = S.devices.filter(function (d) { return d.online; }).length;
   if ((S.hotspot.active === false && !simOn()) || onCnt <= 0) return 0;
   var l = S.live || {};
@@ -875,6 +879,9 @@ function devStandbyHostBtnHtml(asCardRow) {
     '</button></div>';
 }
 function devListHtml() {
+  if ((S.devicesStale || S.rulesStale) && (!S.devLoaded || !S.devices.length)) {
+    return '<div class="glass empty">设备或规则暂不可读，等待刷新。<button class="linkish" data-act="refresh">重新读取</button></div>';
+  }
   if (!S.devLoaded) return '<div class="skel"></div><div class="skel"></div><div class="skel"></div>';
   var all = displayOrder(visibleDevs());
   var onCnt = S.devices.filter(function (d) { return d.online; }).length;
@@ -885,9 +892,13 @@ function devListHtml() {
 }
 function freshText() {
   if (!S.connected) return { t: S.bootErr ? '未连接后端' : '正在连接 HNC 后端…', c: S.bootErr ? 'err' : '' };
+  if (S.devicesStale || S.rulesStale) {
+    var source = S.devicesStale && S.rulesStale ? '设备和规则' : S.devicesStale ? '设备' : '规则';
+    return { t: source + '暂不可读 · ' + (S.devLoaded && S.devices.length ? '显示缓存，正在重试' : '正在重试'), c: 'stale' };
+  }
   var age = Math.round((Date.now() - S.lastOk) / 1000);
   var mode = { realtime: '实时模式', balanced: '均衡模式', powersave: '省电模式' }[S.refreshMode];
-  if (age > 8) return { t: '数据可能已过期 · ' + age + ' 秒前 · 正在重试', c: 'stale' };
+  if (age > Math.max(8, typeof pollDelay === 'function' ? pollDelay() / 1000 + 3 : 8)) return { t: '数据可能已过期 · ' + age + ' 秒前 · 正在重试', c: 'stale' };
   return { t: '已更新 · ' + (age <= 1 ? '刚刚' : age + ' 秒前') + ' · ' + mode, c: '' };
 }
 function paintFresh() { var el = $('#fresh'); if (!el) return; var f = freshText(); el.textContent = f.t; el.className = 'fresh ' + f.c; }
@@ -1057,7 +1068,7 @@ function renderDevList(animate) {
   if (flip) $$('#dev-list > .dev').forEach(function (c) { before[c.getAttribute('data-dev')] = c.getBoundingClientRect().top; });
   // 卡片元素复用 → 正在输入的框、焦点、光标位置天然保留(此前整表 innerHTML 要先快照再还原)
   morph(list, devListHtml()); syncDirtyBwControls(list); placeSegs(list); paintOnlineHours(); paintSimBanner();
-  var lo = $('#list-on'); if (lo) lo.textContent = (S.hotspot.active === false && !simOn()) ? 0 : S.devices.filter(function (d) { return d.online; }).length;
+  var lo = $('#list-on'); if (lo) lo.textContent = S.devicesStale || S.rulesStale || !S.devLoaded ? '—' : (S.hotspot.active === false && !simOn()) ? 0 : S.devices.filter(function (d) { return d.online; }).length;
   var lf = $('#list-hs-flows'); if (lf) lf.textContent = devHotspotFlows();
   if (wide()) { var sd = $('#dev-side'); if (sd) { morph(sd, devSide()); syncDirtyBwControls(sd); placeSegs(sd); } }
   if (animate) { stagger(list); return; }
@@ -1071,16 +1082,32 @@ function renderDevList(animate) {
 function paintHero(tw) {
   var isSim = simOn(), heroOff = S.hotspot.active === false && !isSim;
   var devOn = S.devices.filter(function (d) { return d.online; }).length;
-  var l = S.live || {}, dn = num(l.rx_bps) / 1048576, up = num(l.tx_bps) / 1048576;
-  if (tw) { tween($('#h-dn'), dn, 2); tween($('#h-up'), up, 2); }
-  else if ($('#h-dn')) { $('#h-dn').textContent = dn.toFixed(2); $('#h-up').textContent = up.toFixed(2); }
-  if ($('#h-on')) { $('#h-on').textContent = heroOff ? 0 : Math.max(devOn, S.hotspot.active === false ? 0 : num(l.online, 0)); $('#h-total').textContent = Math.max(S.devices.length, num(l.total, S.devices.length)); }
-  var lf = $('#list-hs-flows'); if (lf) lf.textContent = devHotspotFlows();
-  var dot = $('#h-dot'); if (dot) { dot.classList.toggle('off', heroOff); $('#h-state').textContent = S.hotspot.active === false ? (isSim ? '模拟在线' : '热点关') : '在线'; }
+  var l = S.live || {}, unknown = !S.connected || S.devicesStale || l.devices_available === false;
+  var speed = function (sel, value) {
+    var el = $(sel);
+    if (!el) return;
+    if (el._twRaf) { cancelAnimationFrame(el._twRaf); el._twRaf = 0; }
+    if (unknown || !Number.isFinite(value) || value < 0) el.textContent = '—';
+    else if (tw) tween(el, value / 1048576, 2);
+    else el.textContent = (value / 1048576).toFixed(2);
+  };
+  speed('#h-dn', l.rx_bps); speed('#h-up', l.tx_bps);
+  var pending = unknown || S.rulesStale || !S.devLoaded;
+  if ($('#h-on')) {
+    $('#h-on').textContent = pending ? '—' : heroOff ? 0 : Math.max(devOn, S.hotspot.active === false ? 0 : num(l.online, 0));
+    $('#h-total').textContent = pending ? '—' : Math.max(S.devices.length, num(l.total, S.devices.length));
+  }
+  var lo = $('#list-on'); if (lo) lo.textContent = pending ? '—' : heroOff ? 0 : devOn;
+  var lf = $('#list-hs-flows'); if (lf) lf.textContent = pending ? '—' : devHotspotFlows();
+  var dot = $('#h-dot'); if (dot) {
+    dot.classList.toggle('off', heroOff || pending);
+    $('#h-state').textContent = pending ? '待刷新' : S.hotspot.active === false ? (isSim ? '模拟在线' : '热点关') : '在线';
+  }
   paintLimiterBar();
 }
 function drawSpark() {
   var el = $('#spark'); if (!el) return;
+  if (!S.connected || S.devicesStale || S.spark.length < 2) { el.innerHTML = ''; return; }
   var s = S.spark.length > 1 ? S.spark : [0, 0], W = Math.round(el.clientWidth) || 300, H = 40, mx = Math.max.apply(null, s) * 1.15 || 1, st = W / (s.length - 1);
   var pts = s.map(function (v, i) { return [i * st, H - 3 - v / mx * (H - 8)]; });
   var line = pts.map(function (p, i) { return (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1); }).join(' '), last = pts[pts.length - 1];
@@ -1091,6 +1118,7 @@ function drawSpark() {
 }
 /* 轮询里的就地刷新: 只改速率数字, 不重建卡片(展开中的卡片与正在输入的框不受影响) */
 function patchRates() {
+  if (S.devicesStale || S.rulesStale) return;
   S.devices.forEach(function (d) {
     var c = document.querySelector('.dev[data-dev="' + cssEscMac(d.mac) + '"]'); if (!c) return;
     var rx = $('[data-rx]', c), tx = $('[data-tx]', c);
@@ -1104,7 +1132,7 @@ function rollNum(el, str, unit) {
   if (!apple() || !fxOn('num') || !sameUnit || !/^\d+(\.\d+)?$/.test(str)) { el.textContent = str; return; }
   tween(el, parseFloat(str), (str.split('.')[1] || '').length);
 }
-function shapeOf() { return S.devices.map(function (d) { return [d.mac, d.merge ? d.merge.old_mac + '/' + d.merge.score : '', d.vpn ? d.vpn.level : '', d.rmac ? 1 : 0, d.mergedInto, d.mergedFrom || '', d.mergedFromName || '', d.autoInhFrom || '', d.iface || '', d.online ? 1 : 0, d.blocked ? 1 : 0, d.down, d.up, d.targetUp, d.delay, d.jitter, d.loss, d.sqm ? 1 : 0, d.wl ? 1 : 0, d.appQos ? 1 : 0, d.name, d.limitMode, d.delayMode, d.limitPending, d.delayPending, d.applyError, d.sim ? 1 : 0,
+function shapeOf() { return [S.devLoaded, S.devicesStale, S.rulesStale, S.appLimitsStale].join(':') + '|' + S.devices.map(function (d) { return [d.mac, d.ip, d.merge ? d.merge.old_mac + '/' + d.merge.score : '', d.vpn ? d.vpn.level : '', d.rmac ? 1 : 0, d.mergedInto, d.mergedFrom || '', d.mergedFromName || '', d.autoInhFrom || '', d.iface || '', d.online ? 1 : 0, d.blocked ? 1 : 0, d.down, d.up, d.targetUp, d.delay, d.jitter, d.loss, d.sqm ? 1 : 0, d.wl ? 1 : 0, d.appQos ? 1 : 0, d.name, d.limitMode, d.delayMode, d.limitPending, d.delayPending, d.applyError, d.sim ? 1 : 0,
   /* HNC-04: 新增的下发/核验状态也要进签名, 否则设备卡不会随状态变化重绘 */
   d.eff ? [d.eff.reason, d.eff.blocked ? 1 : 0, d.eff.down_mbps, d.eff.up_mbps, d.eff.apply_error || '', d.eff.apply_state || '', d.eff.applied ? 1 : 0, d.eff.verified ? 1 : 0, d.eff.pending_sync ? 1 : 0, d.eff.blocked_pending_release, d.eff.observation_available, JSON.stringify(d.eff.observed), JSON.stringify(d.eff.steps)].join(',') : '', d.quota ? [d.quota.state, d.quota.applied ? 1 : 0, d.quota.daily_gb, d.quota.monthly_gb, d.quota.action, d.quota.throttle_mbps, d.quota.throttle_up_mbps, d.quota.triggered ? 1 : 0, d.quota.apply_state || '', d.quota.verified ? 1 : 0, d.quota.pending_sync ? 1 : 0].join(',') : '',
   d.sched ? JSON.stringify(d.sched.windows) + ',' + d.sched.active_window_index : '', d.atl.map(function (x) { return x.app_id + (x.exhausted ? '!' : '') + x.minutes; }).join(','), d.cblocks.map(function (x) { return x.category; }).join(','), typeof v6DeviceShapeSig === 'function' ? v6DeviceShapeSig(d) : ''].join(':'); }).join('|'); }
@@ -1154,14 +1182,16 @@ function devAct(mac, fn, okMsg, src, undoOpt) {
     ok = false;
     toast((e.body && e.body.status === 'partial' ? '操作未完整执行，请核验 · ' : '') + errText(e), 'err');
   }).then(function () {
-    return loadDevices().catch(function () {
+    return loadDevices().then(function () {
+      if (ok && (S.devicesStale || S.rulesStale)) { tone = 'warn'; msg = '刷新失败，请核对设备状态 · ' + msg; }
+    }).catch(function () {
       if (ok) { tone = 'warn'; msg = '刷新失败，请核对设备状态 · ' + msg; }
     });
   }).then(sheetSettled).then(function () {
     setBusy(mac, false); pend(src, false);
-    if (ok && undoOpt && undoOpt.clearAllDirty) clearDevDirty(mac);
+    if (ok && !S.devicesStale && !S.rulesStale && undoOpt && undoOpt.clearAllDirty) clearDevDirty(mac);
     refreshCard(mac);
-    if (ok) resetCleanDevInputs(mac);
+    if (ok && !S.devicesStale && !S.rulesStale) resetCleanDevInputs(mac);
     updateStatsCounters(); freezeList(5600);
     if (ok && msg) {
       if (undoOpt && typeof undoOpt.undo === 'function' && typeof undoToast === 'function') {
@@ -1380,13 +1410,14 @@ function applyTemplate(targets, t) {
     if (rejected) msg += ' · ' + rejected + ' 台未改动（' + rejectWhy + '）';
     if (failed) msg += ' · ' + failed + ' 台未完成（' + errorText + '）';
     return loadDevices().then(function () {
+      if (S.devicesStale || S.rulesStale) { toast(msg + ' · 设备刷新失败', 'warn'); return; }
       completed.forEach(function (it) { it.acknowledge(); });
       toast(msg, completed.length === targets.length ? 'ok' : 'warn');
     }, function () { toast(msg + ' · 设备刷新失败', 'warn'); });
   }).then(function () {
     freezeList(1500);
     if (S.page === 'devices') renderDevList(false);
-    completed.forEach(function (it) { resetCleanDevInputs(it.mac); });
+    if (!S.devicesStale && !S.rulesStale) completed.forEach(function (it) { resetCleanDevInputs(it.mac); });
   }).then(function () { _tplApplying = false; }, function (e) { _tplApplying = false; throw e; });
 }
 function tplSheet(targets, manage) {
@@ -1454,13 +1485,15 @@ function globalRefresh(msg, tone) {
   var stale = false;
   var fail = function () { stale = true; };
   return Promise.all([loadLive().catch(fail), loadDevices().catch(fail)]).then(function () {
-    if (S.page === 'devices') { renderDevList(false); resetCleanDevInputs(); paintHero(true); paintFresh(); }
+    stale = stale || !!(S.devicesStale || S.rulesStale);
+    if (S.page === 'devices') { renderDevList(false); if (!stale) resetCleanDevInputs(); paintHero(true); paintFresh(); }
     if (stale) toast((typeof msg === 'string' ? msg + ' · ' : '') + '状态刷新失败，请重试', tone === 'err' ? 'err' : 'warn');
     else if (msg) toast(typeof msg === 'function' ? msg() : msg, tone);
     return !stale;
   });
 }
 function doCleanOffline() {
+  if (S.devicesStale || S.rulesStale) { toast('设备或规则暂不可读，请刷新后再清理', 'warn'); return; }
   var off = S.devices.filter(function (d) { return !d.online; }), withRule = off.filter(function (d) { return d.hasRule; }).length;
   if (!off.length) { toast('没有离线设备'); return; }
   confirmSheet('清理离线设备', '共 ' + off.length + ' 台离线设备' + (withRule ? '，其中 ' + withRule + ' 台还留着规则' : '') + '。清理只影响列表，不影响在线设备。', '清理', {

@@ -30,15 +30,27 @@ function calSimLine(r, sm) {
 /* ═════════════════════ 分析页 · 流量统计(原版统计页) ═════════════════════ */
 var RANGE_T = { today: '今日 24 小时', week: '近 7 天', month: '近 30 天' };
 S.stats = { today: null, week: null, month: null };
-/* 统计页只用全量真实统计(iptables 计数器, 每个字节都算); 按应用的真实流量由 /api/app_usage(连接表字节)提供。 */
+/* 统计基于可见的 iptables 计数器。应用用量读取 /api/app_usage 的连接表字节。 */
 function loadStats(range) {
   return api.get('/api/stats', { source: 'legacy', range: range }, { timeout: 12000 }).then(function (r) { S.stats[range] = r.buckets || []; return S.stats[range]; });
 }
 function counts() {
-  return [[S.devices.filter(function (d) { return d.online; }).length, '在线设备'], [S.devices.filter(function (d) { return d.limitOn; }).length, '限速中'],
-    [S.devices.filter(function (d) { return d.hasDelay; }).length, '延迟注入'], [S.devices.filter(function (d) { return d.blocked; }).length, '已封锁']];
+  var known = S.connected && S.devLoaded && !S.devicesStale && !S.rulesStale;
+  return [['online', '在线设备'], ['limitOn', '限速配置'], ['hasDelay', '弱网配置'], ['blocked', '封锁配置']].map(function (item) {
+    return [known ? S.devices.filter(function (d) { return d[item[0]]; }).length : '—', item[1]];
+  });
 }
-function updateStatsCounters() { $$('#p-stats [data-cnt]').forEach(function (el, i) { var c = counts()[i]; if (c) tween(el, c[0], 0); }); }
+function updateStatsCounters() {
+  var values = counts();
+  $$('#p-stats [data-cnt]').forEach(function (el, i) {
+    var c = values[i]; if (!c) return;
+    if (typeof c[0] === 'number') tween(el, c[0], 0);
+    else {
+      if (el._twRaf) { cancelAnimationFrame(el._twRaf); el._twRaf = 0; }
+      el.textContent = c[0];
+    }
+  });
+}
 function renderStats(anim1) {
   var h = '<div class="wrap">' + seg('aseg', [['stats', '流量账单'], ['dpi', 'DPI 与自训']], S.aseg) + '<div id="aseg-body" class="subview">' + (S.aseg === 'stats' ? statsBody() : dpiBody()) + '</div></div>';
   var p = $('#p-stats'); if (!anim1 && p.firstElementChild) morph(p, h); else p.innerHTML = h; placeSegs(p);
@@ -217,7 +229,7 @@ function afterAseg() {
   }
 }
 function statsBody() {
-  return '<div class="counters">' + counts().map(function (c) { return '<div class="glass counter"><div class="n num" data-cnt>0</div><div class="l">' + c[1] + '</div></div>'; }).join('') + '</div>' +
+  return '<div class="counters">' + counts().map(function (c) { return '<div class="glass counter"><div class="n num" data-cnt>' + c[0] + '</div><div class="l">' + c[1] + '</div></div>'; }).join('') + '</div>' +
     '<div class="sec"><span>本月流量 <small>本机 · 热点</small></span>' + seg('pu-period', [['cycle', '本期'], ['today', '今天'], ['7d', '7天'], ['30d', '30天']], S.puPeriod, 'small') + '</div>' +
     '<div class="glass pu"><div id="pu-body" style="display:grid;gap:12px">' + puBodyHtml() + '</div><div class="pu-set dfold' + (S.open.puset ? ' open' : '') + '" data-foldkey="puset"><button class="ctrl-t dfold-h" data-act="fold" data-key="puset"><i style="background:var(--green)"></i><span class="dft">套餐与计费日</span><span class="dfs" id="pu-set-s">' + esc(puSetSummary()) + '</span>' + ico('chev', 'chev') + '</button><div class="fold"><div><div class="fold-in dfold-in" id="pu-set">' + puSetHtml() + '</div></div></div></div></div>' +
     '<div class="note" style="margin:2px 4px 10px">下面是全量真实统计 · 来自内核计数器，热点设备的每个字节都算在内（包括没识别出应用的流量）</div>' +
@@ -346,6 +358,7 @@ function activeHistColors() {
   return (S && S.style === 'cyber') ? HIST_COLORS_CYBER : HIST_COLORS;
 }
 function hsMonthRankHtml() {
+  if (S.usageUnavailable) return '<div class="note warn">本计费周期用量暂不可用，请检查结算日配置或稍后刷新。</div>';
   var um = S.usage && S.usage.devices;
   if (!um) return '<div class="note">加载设备月度用量中…</div>';
   var all = Object.keys(um).map(function (mac) {

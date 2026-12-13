@@ -12,12 +12,16 @@ async function check(page, preview) {
   const base = 'http://hnc.invalid';
   const issues = [], posts = [];
   const ok = { ok: true, status: 'applied', steps: { down: 'applied', up: 'applied' } };
-  let answer = () => ok;
+  let answer = () => ok, devicesReply;
   page.setDefaultTimeout(8000);
   page.on('pageerror', e => issues.push(String(e)));
   await page.route('**/*', async route => {
     const req = route.request();
     if (req.url() === base + '/') return route.fulfill({ path: preview, contentType: 'text/html; charset=utf-8' });
+    if (req.url() === base + '/api/devices' && devicesReply) {
+      assert.equal(req.method(), 'GET');
+      return route.fulfill({ json: devicesReply });
+    }
     if (req.url() !== base + '/api/action') return route.abort();
     const body = req.postDataJSON();
     posts.push(body);
@@ -42,6 +46,7 @@ async function check(page, preview) {
       return local(...arguments);
     };
     // 保留点击前的设备快照，使后续读取独立于正在模拟的执行器状态。
+    window.testLoadDevices = loadDevices;
     window.loadDevices = async () => S.devices;
     window.testToasts = [];
     const show = toast, undo = undoToast;
@@ -358,6 +363,50 @@ async function check(page, preview) {
   assert.equal(await page.locator('#dpi-cov-ring').count(), 0);
   assert.deepEqual(issues, []);
   console.log('PASS DPI 采集受限、待采样、真实零值、恢复与过期展示');
+
+  await page.evaluate(() => {
+    document.querySelector('#p-stats').classList.remove('on');
+    document.querySelector('#p-devices').classList.add('on');
+    S.live = { online: 1, total: 1, hotspot_active: true, rx_bps: 0, tx_bps: 0 };
+    S.hotspot.active = true;
+    S.connected = true;
+    S.lastOk = Date.now();
+  });
+  await setup({ dev: { down: 8, up: 2, limitOn: true } }); await open();
+  await field('down').fill('1.125');
+  await page.evaluate(() => {
+    window.loadDevices = window.testLoadDevices;
+    const previous = req;
+    window.req = function (method, url, data, options) {
+      if (url === '/api/devices') return fetchReq(method, url, data, options);
+      return previous(...arguments);
+    };
+  });
+  const refresh = async reply => {
+    devicesReply = reply;
+    await page.evaluate(async () => {
+      await loadDevices();
+      renderDevList(false); paintHero(false); paintFresh();
+    });
+  };
+  const observed = { mac: devs[0].mac, ip: '192.168.1.5', online: true, hostname: devs[0].name, down_mbps: 16, up_mbps: 4, limit_enabled: true };
+  await refresh({ devices: [], devices_available: false, rules_available: true });
+  assert.match(await page.locator('#fresh').innerText(), /设备暂不可读.*缓存/);
+  assert.equal(await page.locator('#h-on').innerText(), '—');
+  assert.equal(await page.locator('#h-dn').innerText(), '—');
+  assert.equal(await field('down').inputValue(), '1.125');
+  await refresh({ devices: [{ mac: observed.mac }], rules_available: false, devices_available: true });
+  assert.match(await page.locator('#fresh').innerText(), /规则暂不可读.*缓存/);
+  assert.equal(await field('down').inputValue(), '1.125');
+  assert.equal(await field('up').inputValue(), '0.25');
+  await refresh({ devices: [observed], rules_available: true, devices_available: true });
+  assert.match(await page.locator('#fresh').innerText(), /已更新/);
+  assert.equal(await page.locator('#h-on').innerText(), '1');
+  assert.equal(await page.locator('#h-dn').innerText(), '0.00');
+  assert.equal(await field('down').inputValue(), '1.125');
+  assert.equal(await field('up').inputValue(), '0.5');
+  assert.deepEqual(issues, []);
+  console.log('PASS 设备或规则不可读保留上次完整值，恢复时仅更新未修改的表单');
 
 }
 
