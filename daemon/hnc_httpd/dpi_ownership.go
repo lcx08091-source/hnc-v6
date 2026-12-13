@@ -137,7 +137,10 @@ func (s *server) addRealDeviceIPs(now time.Time, offline map[string]bool, add fu
 		}
 	}
 	devPath := filepath.Join(s.hncDir, "data", "devices.json")
-	if raw, err := s.jsonCache.read(devPath); err == nil {
+	if raw, file, err := s.jsonCache.readSnapshot(devPath, false); err == nil {
+		// 名单无逐条时间时，用同一快照的文件时间核实在线窗。
+		// DPI 的地址证据保留得更久，不能用作设备名单的在线期限。
+		legacyFresh := freshDeviceListing(file, n)
 		devices, _ := raw.(map[string]any)
 		for mac, v := range devices {
 			d, _ := v.(map[string]any)
@@ -156,7 +159,7 @@ func (s *server) addRealDeviceIPs(now time.Time, offline map[string]bool, add fu
 				continue
 			}
 			ts, _ := toInt64(d["last_seen"])
-			if !isDeviceEntryOnline(d, asString(d["ip"]), n, false) || ts == 0 && !freshDPIFile(devPath, n) {
+			if !isDeviceEntryOnline(d, asString(d["ip"]), n, false) || ts == 0 && !legacyFresh {
 				continue
 			}
 			rank := 1

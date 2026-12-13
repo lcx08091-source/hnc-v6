@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,13 +14,61 @@ import (
 
 var errExpressUnverified = errors.New("护航操作未通过原生安全核验")
 
-func (e *vectorExpressEngine) pendingLocked() {
+type expressDiskState struct {
+	VectorExpressDataplaneSpec
+	CleanupPending bool `json:"cleanup_pending,omitempty"`
+}
+
+// 有效的旧激活记录需要在首轮重新核实。只有近期记录可以在首轮之前兼容重放。
+// 即使已过重放窗口，仍可能有上个进程遗留的队列需要归还。
+func savedExpressState(dir string) (review bool, replayPct int) {
+	path := filepath.Join(dir, "run", "vector_express_state.json")
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		return false, 0
+	}
+	b, _, err := readRegularSnapshot(path, st, expressConfigLimit)
+	var spec expressDiskState
+	if err != nil || json.Unmarshal(b, &spec) != nil {
+		return false, 0
+	}
+	if spec.CleanupPending {
+		return true, 0
+	}
+	if !spec.Active || spec.BgPoolCeilPct < 50 || spec.BgPoolCeilPct > 98 {
+		return false, 0
+	}
+	now := time.Now()
+	age := now.Sub(st.ModTime())
+	if age < -5*time.Second || age > 2*time.Minute ||
+		(spec.UpdatedAt != 0 && (spec.UpdatedAt < now.Unix()-120 || spec.UpdatedAt > now.Unix()+5)) {
+		return true, 0
+	}
+	return true, spec.BgPoolCeilPct
+}
+
+func (e *vectorExpressEngine) beginExpressIntentLocked(spec VectorExpressDataplaneSpec) {
+	// 持续仅下行可能已用尽启用时的重检次数。归还是独立操作，单独计退避。
+	if spec.Active != e.lastApplied.Active {
+		e.dpFailures = 0
+	}
+	e.lastApplied = spec
+	e.dpApplySeq++
 	e.dpCheckAfter = time.Time{}
 	e.dpStatus, e.dpMode, e.dpDetail = "pending_sync", "", "等待核验护航队列和流量标记"
 }
 
 func (e *vectorExpressEngine) recheckDueLocked(now time.Time) bool {
-	return !e.dpCheckAfter.IsZero() && !now.Before(e.dpCheckAfter)
+	return !e.dpCheckAfter.IsZero() && (e.dpApplySeq == 0 || !now.Before(e.dpCheckAfter))
+}
+
+// 空闲时只为失败的归还安排有限次补偿。耗尽后等下一次活动变化，
+// 不为每分钟一次的重试常驻唤醒。已归还、启用中、未知能力都不设表。
+func (e *vectorExpressEngine) releaseRetry() (time.Time, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.dpCheckAfter, !e.lastApplied.Active && e.dpFailures > 0 && e.dpFailures <= 3 &&
+		(e.dpStatus == "failed" || e.dpStatus == "partial") && !e.dpCheckAfter.IsZero()
 }
 
 func (e *vectorExpressEngine) resultLocked() (string, string, string) {
@@ -157,8 +206,9 @@ func (e *vectorExpressEngine) saveExpressResult(j expressDataplaneJob, out expre
 			return nil
 		}
 	}
-	saved := j.spec
+	saved := expressDiskState{VectorExpressDataplaneSpec: j.spec}
 	if out.status != "verified" && out.mode != "down_only" {
+		saved.CleanupPending = true
 		saved.Active = false
 		saved.HwOffloadBypass = false
 		saved.BgPoolCeilPct = 100
@@ -184,6 +234,15 @@ func (e *vectorExpressEngine) executeDataplaneJob(j expressDataplaneJob) {
 	e.mu.Unlock()
 	if !current {
 		return
+	}
+	// 旧的 active 回执不能授权重启后的进程在归还途中重新启动护航。
+	// 先在同一文件标记待清理。写入失败也要尝试归还并核验最终状态。
+	if !j.active && dir != "" {
+		if review, _ := savedExpressState(dir); review {
+			if err := e.saveExpressResult(j, expressOutcome{status: "pending_sync"}); err != nil {
+				log.Printf("vector express: cannot persist pending release: %v", err)
+			}
+		}
 	}
 	out := e.runExpressJob(dir, j)
 	e.mu.Lock()
@@ -218,6 +277,10 @@ func (e *vectorExpressEngine) executeDataplaneJob(j expressDataplaneJob) {
 	case "partial", "failed":
 		e.dpFailures = min(e.dpFailures+1, 5)
 		e.dpCheckAfter = time.Now().Add(min(time.Minute, 5*time.Second<<(e.dpFailures-1)))
+		if !j.active && !j.hotspotOff && e.dpFailures <= 3 {
+			// 无客户端时巡检已停表，通知循环为本次异步归还安排退避。
+			e.Wake()
+		}
 	}
 }
 

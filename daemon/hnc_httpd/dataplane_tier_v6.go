@@ -1383,22 +1383,16 @@ func resolveActiveVectorExpressParamsFull(s *server, hncDir string) (active bool
 	}
 	if !active && hncDir != "" {
 		// 冷启动只承认同一短窗口内的已确认快照，已有状态机决定时以其为准。
-		path := filepath.Join(hncDir, "run", "vector_express_state.json")
-		now := time.Now()
-		if st, err := os.Lstat(path); err == nil && st.Mode().IsRegular() && now.Sub(st.ModTime()) >= -5*time.Second && now.Sub(st.ModTime()) <= 2*time.Minute {
-			b, _, e := readRegularSnapshot(path, st, expressConfigLimit)
-			var spec VectorExpressDataplaneSpec
-			if e == nil && json.Unmarshal(b, &spec) == nil && spec.Active && spec.BgPoolCeilPct >= 50 && spec.BgPoolCeilPct <= 98 && (spec.UpdatedAt == 0 || spec.UpdatedAt >= now.Unix()-120 && spec.UpdatedAt <= now.Unix()+5) {
-				cfg, _, err := readBackupRegular(filepath.Join(hncDir, "data", "vector_express.json"), expressConfigLimit)
-				enabled := os.IsNotExist(err)
-				if err == nil {
-					p, pe := parseExpressPatch(cfg, true)
-					enabled = pe == nil && p.apply(defaultVectorExpressConfig()).Enabled
-				}
-				if enabled {
-					active = true
-					bgPct = spec.BgPoolCeilPct
-				}
+		if _, pct := savedExpressState(hncDir); pct != 0 {
+			cfg, _, err := readBackupRegular(filepath.Join(hncDir, "data", "vector_express.json"), expressConfigLimit)
+			enabled := os.IsNotExist(err)
+			if err == nil {
+				p, pe := parseExpressPatch(cfg, true)
+				enabled = pe == nil && p.apply(defaultVectorExpressConfig()).Enabled
+			}
+			if enabled {
+				active = true
+				bgPct = pct
 			}
 		}
 	}

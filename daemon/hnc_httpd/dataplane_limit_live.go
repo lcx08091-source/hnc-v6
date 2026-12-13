@@ -18,13 +18,20 @@ type limitLiveDevice struct {
 	Online bool
 }
 
+func freshDeviceListing(st os.FileInfo, now int64) bool {
+	if st == nil || !st.Mode().IsRegular() {
+		return false
+	}
+	age := now - st.ModTime().Unix()
+	return age >= -5 && age <= activityOnlineWindow
+}
+
 func limitLiveFile(path string, now time.Time) ([]byte, error) {
 	st, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
-	age := now.Unix() - st.ModTime().Unix()
-	if age < -5 || age > activityOnlineWindow {
+	if !freshDeviceListing(st, now.Unix()) {
 		return nil, fmt.Errorf("%s: device snapshot expired or ahead of clock", filepath.Base(path))
 	}
 	b, _, err := readBackupRegular(path, 4<<20)

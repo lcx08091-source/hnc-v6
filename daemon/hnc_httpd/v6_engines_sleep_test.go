@@ -158,7 +158,16 @@ func TestV6VectorExpressSleepUnlimitAndDualTrackFallback(t *testing.T) {
 		dpMu.Lock()
 		fallbackCalls = append(fallbackCalls, script+" "+strings.Join(args, " "))
 		dpMu.Unlock()
-		return 0, ""
+		// 成功的兼容脚本必须带三行核验回执。空输出触发补偿，不能用来验证成功停表。
+		if script == "tc_manager.sh" && len(args) == 4 && args[0] == "vector_express" && args[1] == "wlan2" {
+			if args[2] == "off" && args[3] == "100" {
+				return 0, "VECTOR_EXPRESS=off\nVECTOR_APPLY_MODE=off\nVECTOR_VERIFY=verified\n"
+			}
+			if args[2] == "on" && args[3] == "85" {
+				return 0, "VECTOR_EXPRESS=on\nVECTOR_APPLY_MODE=full\nVECTOR_VERIFY=verified\n"
+			}
+		}
+		return 1, ""
 	}
 
 	stopCh := make(chan struct{})
@@ -209,7 +218,7 @@ func TestV6VectorExpressSleepUnlimitAndDualTrackFallback(t *testing.T) {
 		t.Fatalf("HotspotOff unlimit mismatch: invalidations=%d lastFallback=%q", gotInv, lastFB)
 	}
 	sumOff := exp.summary()
-	if sumOff["state"] != expressStateIdle || sumOff["bg_ceil_pct"] != 100 {
+	if sumOff["state"] != expressStateIdle || sumOff["bg_ceil_pct"] != 100 || sumOff["dataplane_status"] != "verified" || sumOff["dataplane_mode"] != "off" {
 		t.Fatalf("expected idle_fullspeed & bg_ceil_pct=100 on HotspotOff, got %+v", sumOff)
 	}
 	samplesAtSleep := sampleCount.Load()

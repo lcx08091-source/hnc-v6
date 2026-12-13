@@ -191,6 +191,13 @@ func newVectorExpressEngine(s *server) *vectorExpressEngine {
 		},
 	}
 	eng.loadConfigLocked()
+	if s != nil && s.hncDir != "" {
+		review, _ := savedExpressState(s.hncDir)
+		if review || defaultDPActorReady.Load() && CurrentDataplaneTierStatus().ExpressActive && useNativeDataplane(s.hncDir) {
+			// 构造和只读 API 不写规则，首轮决策再确认或归还。
+			eng.dpCheckAfter = time.Now()
+		}
+	}
 	return eng
 }
 
@@ -321,8 +328,8 @@ func isRealtimeAppCategory(cat string) bool {
 		c == "voip" || c == "meeting" || c == "rtc"
 }
 
-// collectOnlineMACSet 聚合当前在线设备 MAC 集合（实时信号、devices.json online=true 与模拟在线设备）。
-// 严格在 e.mu 锁外调用，避免持锁期间发生磁盘/缓存读取。
+// 自动巡检的信号来自已去重的实时地址表。未采样的静态同步也从同一来源
+// 确认手动名单，避免由原始 online 字段重新启用过期或归属不明确的设备。
 func (e *vectorExpressEngine) collectOnlineMACSet(now time.Time, signals []VectorExpressDeviceSignal) map[string]bool {
 	online := make(map[string]bool, len(signals))
 	for _, sig := range signals {
@@ -330,31 +337,13 @@ func (e *vectorExpressEngine) collectOnlineMACSet(now time.Time, signals []Vecto
 			online[cm] = true
 		}
 	}
-	if e == nil || e.srv == nil || e.srv.hncDir == "" {
-		return online
-	}
-	if raw, err := e.srv.jsonCache.read(filepath.Join(e.srv.hncDir, "data", "devices.json")); err == nil {
-		if m, ok := raw.(map[string]interface{}); ok {
-			for mac, v := range m {
-				d, _ := v.(map[string]interface{})
-				if d == nil {
-					continue
-				}
-				if on, _ := d["online"].(bool); on {
-					if cm := canonMAC(mac); cm != "" {
-						online[cm] = true
-					}
-				}
-			}
-		}
-	}
-	if e.srv.simActive() {
-		views, _ := e.srv.simViews(now)
-		for i := range views {
-			if !views[i].D.Offline {
-				if cm := canonMAC(views[i].D.MAC); cm != "" {
-					online[cm] = true
-				}
+	if signals == nil && e.srv != nil && e.srv.hncDir != "" {
+		e.mu.Lock()
+		needRoster := e.cfg.Enabled && len(e.cfg.ForcedMACs) > 0
+		e.mu.Unlock()
+		if needRoster {
+			for mac := range e.srv.currentDeviceIPs(now) {
+				online[mac] = true
 			}
 		}
 	}
@@ -965,9 +954,7 @@ func (e *vectorExpressEngine) prepareDataplaneLocked(now time.Time, active bool,
 		EscortedMACs:    cpMACs,
 		UpdatedAt:       now.Unix(),
 	}
-	e.lastApplied = spec
-	e.dpApplySeq++
-	e.pendingLocked()
+	e.beginExpressIntentLocked(spec)
 	return e.dpApplySeq, spec, e.applyHook
 }
 
@@ -1028,9 +1015,7 @@ func (e *vectorExpressEngine) resetForHotspotOff(now time.Time) {
 		EscortedMACs:    []string{},
 		UpdatedAt:       now.Unix(),
 	}
-	e.lastApplied = spec
-	e.dpApplySeq++
-	e.pendingLocked()
+	e.beginExpressIntentLocked(spec)
 	seq := e.dpApplySeq
 	if prevState != expressStateIdle || prevActive {
 		e.transitions.Add(1)
@@ -1060,7 +1045,8 @@ func (e *vectorExpressEngine) needsHotspotOffCleanup() bool {
 		return true
 	}
 	e.mu.Lock()
-	dirty := e.state != expressStateIdle || e.lastApplied.Active || e.lastApplied.BgPoolCeilPct != 100 || len(e.escortedMACs) > 0
+	dirty := e.state != expressStateIdle || e.lastApplied.Active || e.lastApplied.BgPoolCeilPct != 100 || len(e.escortedMACs) > 0 ||
+		(e.dpStatus == "failed" || e.dpStatus == "partial") && e.recheckDueLocked(time.Now())
 	e.mu.Unlock()
 	return dirty
 }
@@ -1206,6 +1192,14 @@ func (e *vectorExpressEngine) readActivity() (<-chan struct{}, Activity, bool) {
 }
 
 func (e *vectorExpressEngine) evalNoClientsRelease(now time.Time, syncedOnce *bool) (time.Duration, bool) {
+	if syncedOnce != nil && *syncedOnce {
+		// 自动重试耗尽后，下一次真实活动变化仍允许到期的归还继续。
+		e.mu.Lock()
+		if !e.lastApplied.Active && e.dpFailures > 0 && e.recheckDueLocked(now) {
+			*syncedOnce = false
+		}
+		e.mu.Unlock()
+	}
 	if syncedOnce != nil && !*syncedOnce {
 		*syncedOnce = true
 		// 静态同步一次(处理 ForcedMACs 或将先前活跃态推进为 cooldown_hold / idle_fullspeed), 随后若无冷却直接停表不死循环!
@@ -1218,6 +1212,9 @@ func (e *vectorExpressEngine) evalNoClientsRelease(now time.Time, syncedOnce *bo
 	e.mu.Unlock()
 
 	if st != expressStateCooldown || lastRT.IsZero() {
+		if at, ok := e.releaseRetry(); ok {
+			return at.Sub(now), true
+		}
 		return 0, false
 	}
 	rem := holdDur - now.Sub(lastRT)
@@ -1288,6 +1285,11 @@ func (e *vectorExpressEngine) runLoop(stop <-chan struct{}) {
 	}
 
 	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
 		actCh, act, simOn := e.readActivity()
 		now := time.Now()
 
@@ -1310,7 +1312,12 @@ func (e *vectorExpressEngine) runLoop(stop <-chan struct{}) {
 				e.resetForHotspotOff(now)
 				resetDone = true
 			}
-			e.loopMode.Store(int32(v6EngineModeSleeping))
+			if at, ok := e.releaseRetry(); ok {
+				armRelTimer(time.Until(at))
+				e.loopMode.Store(int32(v6EngineModeReleaseTimer))
+			} else {
+				e.loopMode.Store(int32(v6EngineModeSleeping))
+			}
 		} else {
 			wasActive = false
 			resetDone = false
@@ -1335,10 +1342,11 @@ func (e *vectorExpressEngine) runLoop(stop <-chan struct{}) {
 			}
 		case tickNow := <-tkCh:
 			patrolOnce(tickNow)
-		case timerNow := <-relTimerCh:
+		case <-relTimerCh:
 			relTimer = nil
 			relTimerCh = nil
-			e.Step(timerNow, nil)
+			// 先重读活动状态，避免关热点后的重试按旧信号激活。
+			noClientsSynced = false
 		}
 	}
 }

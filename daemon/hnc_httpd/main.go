@@ -391,7 +391,7 @@ func main() {
 	startLoop("tokens", srv.tokens.SaveLoop, true)
 	startLoop("rate_limiter_gc", srv.limiter.GCLoop, false)
 	startLoop("prune", srv.pruneLoop, false)
-	startLoop("restore_finalize", srv.restoreFinalizeLoop, false)
+	startLoop("restore_finalize", srv.restoreFinalizeLoop, true)
 	startLoop("write_counter_gc", srv.writeCounter.GCLoop, false)
 	startLoop("offload", srv.OffloadLoop, false)
 	startLoop("app_usage", srv.AppUsageLoop, true)
@@ -409,7 +409,7 @@ func main() {
 	startLoop("dns_takeover", srv.DNSTakeoverLoop, false)
 	startLoop("foreground_truth", srv.fgTruthLoop, false)
 	startLoop("self_resident", srv.SelfResidentLoop, false)
-	startLoop("autorate", srv.AutorateLoop, false)
+	startLoop("autorate", srv.AutorateLoop, true)
 	hub := srv.CoreHub()
 	hub.Start(nil)
 	srv.backgroundLoops.Guard("v6_start", func() { srv.StartV6FeatureLoops(stopCh) })
@@ -455,12 +455,13 @@ func main() {
 	go func() {
 		httpCommands.wait()
 		shutdownWG.Wait()
+		srv.waitV6FeatureLoops()
 		close(waitDone)
 	}()
 	select {
 	case <-waitDone:
 	case <-ctx.Done():
-		log.Printf("WARN: timed out waiting for helpers or persistence loops on shutdown")
+		log.Printf("WARN: timed out waiting for helpers, persistence or feature loops on shutdown")
 	}
 	srv.flushCriticalStateOnShutdown(time.Now())
 	log.Printf("shutdown complete")

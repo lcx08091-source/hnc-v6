@@ -44,6 +44,7 @@ type v6ServerState struct {
 	// 64 位原子计数严格置于 offset 0, 保证 32 位 ARM (armeabi-v7a) 8 字节对齐
 	summaryCalls     atomic.Uint64
 	featureLoopsOnce sync.Once
+	featureLoopsWG   sync.WaitGroup
 
 	leakGuard    *leakGuardEngine
 	express      *vectorExpressEngine
@@ -146,9 +147,21 @@ func (s *server) StartV6FeatureLoops(stop <-chan struct{}) {
 			{"flow_scalpel", st.scalpel.runLoop},
 			{"thermo_cruise", st.thermo.runLoop},
 		} {
-			go s.backgroundLoops.Run(worker.name, stop, func() { worker.run(stop) })
+			st.featureLoopsWG.Go(func() {
+				s.backgroundLoops.Run(worker.name, stop, func() { worker.run(stop) })
+			})
 		}
 	})
+}
+
+// 仅在启动完成、停止信号已发出后调用。先收回生产者，再等最后一次
+// 已投递的护航写操作退出。单纯退出 HTTP 服务不会撤销仍在使用的策略。
+func (s *server) waitV6FeatureLoops() {
+	if raw, ok := v6Registry.Load(s); ok {
+		st := raw.(*v6ServerState)
+		st.featureLoopsWG.Wait()
+		st.express.WaitDataplaneIdle()
+	}
 }
 
 // ── 模块 1: LeakGuard 核心结构与常量 ─────────────────────────────────────────
