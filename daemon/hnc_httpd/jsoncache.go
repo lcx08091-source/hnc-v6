@@ -15,6 +15,7 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -77,6 +78,18 @@ func invalidateJSONCaches(path string) {
 	}
 }
 
+func decodeCachedJSON(path string, data []byte) (any, error) {
+	var v any
+	if err := json.Unmarshal(data, &v); err != nil {
+		return nil, err
+	}
+	if filepath.Base(path) == "rules.json" && filepath.Base(filepath.Dir(path)) == "data" {
+		root, _ := v.(map[string]any)
+		normalizeLegacyDeviceLimits(root)
+	}
+	return v, nil
+}
+
 // read 返回 path 解析后的 JSON, mtime+size 未变时直接命中缓存。
 func (c *jsonFileCache) read(path string) (interface{}, error) {
 	if c == nil {
@@ -84,11 +97,7 @@ func (c *jsonFileCache) read(path string) (interface{}, error) {
 		if err != nil {
 			return nil, err
 		}
-		var v interface{}
-		if err := json.Unmarshal(data, &v); err != nil {
-			return nil, err
-		}
-		return v, nil
+		return decodeCachedJSON(path, data)
 	}
 	st, err := os.Stat(path)
 	if err != nil {
@@ -115,8 +124,8 @@ func (c *jsonFileCache) read(path string) (interface{}, error) {
 		}
 		return nil, err
 	}
-	var v interface{}
-	if err := json.Unmarshal(data, &v); err != nil {
+	v, err := decodeCachedJSON(path, data)
+	if err != nil {
 		return nil, err
 	}
 	// 读后再 stat 一次 (tokens.go 的双检模式): 读取期间文件被 rename 替换时

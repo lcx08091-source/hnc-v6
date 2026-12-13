@@ -912,7 +912,7 @@ func policyObservations(root map[string]any) (map[string]limitObservation, bool)
 			return nil, false
 		}
 		o := limitObservation{Pending: truthy(d["limit_pending_sync"])}
-		if truthy(d["limit_enabled"]) {
+		if truthy(d["limit_enabled"]) || legacyDeviceLimit(d) {
 			o.Rule.DownKbit = mbpsToKbit(numOf(d["down_mbps"]))
 			o.Rule.UpKbit = mbpsToKbit(numOf(d["up_mbps"]))
 			o.TargetUpKbit = mbpsToKbit(numOf(d["limit_target_up_mbps"]))
