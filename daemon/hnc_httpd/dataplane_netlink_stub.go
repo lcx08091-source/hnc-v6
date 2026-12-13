@@ -1804,31 +1804,6 @@ func pipeRestoreTablesIsolated(binPath string, payload []byte) (bool, bool, bool
 	return mangleOK, filterOK, anyOK, lastErr
 }
 
-func readLiveDeviceIPv4Map(hncDir string) map[string]string {
-	out := make(map[string]string)
-	if hncDir == "" {
-		return out
-	}
-	b, err := os.ReadFile(filepath.Join(hncDir, "data", "devices.json"))
-	if err != nil {
-		return out
-	}
-	var raw map[string]map[string]interface{}
-	if json.Unmarshal(b, &raw) != nil {
-		return out
-	}
-	for k, d := range raw {
-		m := strings.ToLower(strings.TrimSpace(k))
-		if !macRE.MatchString(m) {
-			continue
-		}
-		if ip, ok := d["ip"].(string); ok && validStrictIPv4(ip) {
-			out[m] = strings.TrimSpace(ip)
-		}
-	}
-	return out
-}
-
 func nlEnsureHTBRootOnSocket(_ int, _ int, _ uint16, _ uint64) error {
 	return errNetlinkUnsupportedOS
 }

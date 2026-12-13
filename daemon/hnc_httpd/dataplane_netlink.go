@@ -1900,44 +1900,6 @@ func deviceNeedsMarkRule(dm map[string]interface{}) bool {
 	return false
 }
 
-func readLiveDeviceIPv4Map(hncDir string) map[string]string {
-	out := make(map[string]string)
-	if hncDir == "" {
-		return out
-	}
-	b, err := os.ReadFile(filepath.Join(hncDir, "data", "devices.json"))
-	if err != nil {
-		return out
-	}
-	var raw map[string]map[string]interface{}
-	if json.Unmarshal(b, &raw) != nil {
-		return out
-	}
-	onlineOwnerByIP := make(map[string]string)
-	for k, d := range raw {
-		m := strings.ToLower(strings.TrimSpace(k))
-		if !macRE.MatchString(m) {
-			continue
-		}
-		ip, ok := d["ip"].(string)
-		if !ok || !validStrictIPv4(ip) {
-			continue
-		}
-		ip = strings.TrimSpace(ip)
-		if onl, hasOnl := d["online"].(bool); hasOnl && onl {
-			onlineOwnerByIP[ip] = m
-		}
-		out[m] = ip
-	}
-	// 若某 IPv4 已由当前在线设备持有, 剔除离线旧设备残留的同名旧 IP 防止孤儿 IP 黑洞连坐
-	for m, ip := range out {
-		if owner, hasOnlineOwner := onlineOwnerByIP[ip]; hasOnlineOwner && owner != m {
-			delete(out, m)
-		}
-	}
-	return out
-}
-
 func validStrictIPv4(s string) bool {
 	s = strings.TrimSpace(s)
 	if s == "" || !ipv4RE.MatchString(s) {
@@ -3005,43 +2967,17 @@ func syncLimitDefaultChild(idx int, minor uint16, mid int, ceil uint64) error {
 
 func isDeviceCurrentlyOnlineForLimit(hncDir, iface, mac string) (string, bool) {
 	mac = strings.ToLower(strings.TrimSpace(mac))
-	if hncDir == "" || !macRE.MatchString(mac) {
+	if hncDir == "" || !macRE.MatchString(mac) || !isValidHotspotIfaceName(iface) {
 		return "", false
 	}
-	if b, err := os.ReadFile(filepath.Join(hncDir, "data", "devices.json")); err == nil && len(b) > 0 {
-		var raw map[string]map[string]interface{}
-		if json.Unmarshal(b, &raw) == nil {
-			for k, dev := range raw {
-				if !strings.EqualFold(strings.TrimSpace(k), mac) || dev == nil {
-					continue
-				}
-				onlVal, hasOnl := dev["online"]
-				if hasOnl && !anyToRuleBool(onlVal) {
-					return "", false
-				}
-				ip := strings.TrimSpace(anyToRuleString(dev["ip"]))
-				if !validStrictIPv4(ip) {
-					ip = ""
-				}
-				if hasOnl || ip != "" {
-					return ip, true
-				}
-			}
-		}
+	live, err := readLimitLiveDevices(hncDir, iface, time.Now())
+	if err != nil && !os.IsNotExist(err) {
+		return "", false
 	}
-	if b, err := os.ReadFile(filepath.Join(hncDir, "run", "devices.flat")); err == nil && len(b) > 0 {
-		for _, ln := range strings.Split(strings.ToLower(string(b)), "\n") {
-			for _, f := range strings.Fields(ln) {
-				if f == mac {
-					return "", true
-				}
-			}
-		}
+	if d, found := live[mac]; found {
+		return d.IP, d.Online
 	}
-	if iface != "" && len(collectDeviceIPv6Addrs(hncDir, iface, mac)) > 0 {
-		return "", true
-	}
-	return "", false
+	return "", len(collectDeviceIPv6Addrs(hncDir, iface, mac)) > 0
 }
 
 // tryNativeResetDeviceRateToDefault 在保留 HNC_MARK 打标与根 fw/u32 过滤器的前提下,

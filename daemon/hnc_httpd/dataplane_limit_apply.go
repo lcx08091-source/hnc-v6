@@ -171,12 +171,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		}
 	}
 	write.expected = dm
-	if ip == "" {
-		ip = lookupCurrentDeviceIP(dir, mac)
-	}
-	if ip == "" {
-		ip = anyToRuleString(dm["ip"])
-	}
+	// 无 IPv4 的在线设备只使用 MAC/IPv6；旧配置地址可能已被 DHCP 分给其他设备。
 	ip = filterActiveSubnetIPv4(iface, ip)
 	minor, err := htbClassMinorForMid(mid)
 	if err != nil {
