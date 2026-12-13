@@ -47,40 +47,30 @@ type onlineKey struct{ day, mac string }
 // onlineAccum 在线分钟累加器。只在主循环 goroutine 串行使用(onExit 在主循环
 // 返回之后调用), 不需要锁。
 type onlineAccum struct {
-	file    string                // run/online_hours.jsonl
-	devices string                // data/devices.json
-	clockOK func(time.Time) bool  // 时钟可信才采样(否则 day 会是 1970 之类)
-	pending map[onlineKey]int     // 还没落盘的分钟
-	last    time.Time             // 上次采样
-	flushed time.Time             // 上次落盘(首次采样时置为采样时刻)
-	failLog func(string, ...any)  // 落盘失败记日志
-	readDev func() ([]byte, bool) // 读 devices.json(测试可替换)
+	file    string               // run/online_hours.jsonl
+	devices string               // data/devices.json
+	clockOK func(time.Time) bool // 时钟可信才采样(否则 day 会是 1970 之类)
+	pending map[onlineKey]int    // 还没落盘的分钟
+	last    time.Time            // 上次采样
+	flushed time.Time            // 上次落盘(首次采样时置为采样时刻)
+	failLog func(string, ...any) // 落盘失败记日志
+	source  os.FileInfo          // 与本轮设备表字节来自同一代文件
 }
 
 func newOnlineAccum(file, devices string) *onlineAccum {
-	a := &onlineAccum{
+	return &onlineAccum{
 		file:    file,
 		devices: devices,
 		clockOK: clockSaneNow,
 		pending: map[onlineKey]int{},
 		failLog: logf,
 	}
-	a.readDev = func() ([]byte, bool) {
-		if err := checkOnlineParent(a.devices); err != nil {
-			return nil, false
-		}
-		st, err := os.Lstat(a.devices)
-		if err != nil || !runfs.ValidRegular(st) {
-			return nil, false
-		}
-		// 和看门狗其他设备表读取使用相同预算。采样期间换代的文件留待下轮。
-		b, err := readWDFile(a.devices, 16<<20)
-		if err != nil || !runfs.StillSource(a.devices, st) {
-			return nil, false
-		}
-		return b, true
-	}
-	return a
+}
+
+func (a *onlineAccum) readDev() ([]byte, bool) {
+	raw, source, err := readWDTable(a.devices)
+	a.source = source
+	return raw, err == nil
 }
 
 // onlineAcc 生产实例; budget_test / online_minutes_test 换成临时目录里的实例。
@@ -149,7 +139,8 @@ func (a *onlineAccum) sample(now time.Time) {
 		a.flushed = now
 	}
 	if b, ok := a.readDev(); ok {
-		if macs := onlineMACs(b, now.Unix()); len(macs) > 0 {
+		macs := onlineSnapshotMACs(b, now.Unix(), wdLegacyCurrent(a.source, now.Unix()))
+		if len(macs) > 0 && wdTableCurrent(a.devices, a.source) {
 			split := creditSplit(now, credit)
 			for _, mac := range macs {
 				for day, m := range split {

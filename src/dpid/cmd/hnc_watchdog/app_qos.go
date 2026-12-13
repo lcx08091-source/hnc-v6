@@ -28,7 +28,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"hnc.io/dpid/dataplan"
 )
@@ -77,34 +76,43 @@ func buildAppQosPlan(rules, devices, ipmap []byte, iface string) (string, int) {
 	if json.Unmarshal(rules, &r) != nil || r == nil {
 		return "", 0
 	}
-	plan, n := r.plan(devices, iface)
+	now := nowFn().Unix()
+	var devs map[string]map[string]any
+	if json.Unmarshal(devices, &devs) != nil {
+		devs = nil
+	}
+	plan, n := r.plan(devs, iface, now, true)
 	if n > 0 {
-		plan += dataplan.AppQoSIPLines(ipmap, time.Now().Unix())
+		plan += dataplan.AppQoSIPLines(ipmap, now)
 	}
 	return plan, n
 }
 
-func (r *appQosRules) plan(devices []byte, iface string) (string, int) {
+func (r *appQosRules) plan(devs map[string]map[string]any, iface string, now int64, allowLegacy bool) (string, int) {
 	if iface == "" || len(iface) > 15 || strings.ContainsAny(iface, "/\\:\x00 \t\n\r") {
 		return "", 0
 	}
-	var devs map[string]map[string]interface{}
-	_ = json.Unmarshal(devices, &devs)
 	devIP := map[string]string{}
 	ipOwners := make(map[string]string)
-	now := time.Now().Unix()
 	for mac, d := range devs {
-		if online, present := d["online"]; present && !boolish(online) {
+		// 旧格式只有地址时仅使用本轮核实的新鲜文件。单台离线或过期
+		// 只撤回它的地址，不改变下面按 rules.json 建立的设备队列。
+		if on, known := wdClientPresence(d, now, allowLegacy); known && !on {
 			continue
 		}
-		if seen, present := d["last_seen"]; present {
-			ts := int64(intish(seen))
-			if ts < now-90 || ts > now+5 {
+		// 与 ./bin/tc_restore_plan.sh 的归属检查一致，避免旧接口或换主的地址
+		// 导致 ./bin/apply_app_qos.sh 拒绝整份计划。
+		if bound, exists := d["iface"]; exists && bound != "" && bound != iface {
+			continue
+		}
+		if owner, exists := d["mac"]; exists && owner != "" {
+			if id, _ := owner.(string); !strings.EqualFold(id, mac) {
 				continue
 			}
 		}
-		if ip, _ := d["ip"].(string); net.ParseIP(ip).To4() != nil {
-			m, addr := strings.ToLower(mac), net.ParseIP(ip).String()
+		ip, _ := d["ip"].(string)
+		if parsed := net.ParseIP(ip).To4(); parsed != nil {
+			m, addr := strings.ToLower(mac), parsed.String()
 			if prev, exists := ipOwners[addr]; exists && prev != m {
 				delete(devIP, prev)
 				ipOwners[addr] = ""
@@ -185,7 +193,8 @@ func appQosNeedsCleanup(runPath string) (bool, error) {
 // appQosTick appLimitApplyLoop 每轮调: 关闭 → 什么都不做; 有设备开(或有残留
 // 状态要拆)→ 写计划、起 apply_app_qos.sh。
 func appQosTick(iface string) error {
-	rules, err := os.ReadFile(filepath.Join(appQosDataDir, "rules.json"))
+	rulePath := filepath.Join(appQosDataDir, "rules.json")
+	rules, ruleSource, err := readWDTable(rulePath)
 	if err != nil {
 		return fmt.Errorf("read QoS config: %w", err)
 	}
@@ -193,9 +202,27 @@ func appQosTick(iface string) error {
 	if json.Unmarshal(rules, &r) != nil || r == nil {
 		return fmt.Errorf("invalid QoS config")
 	}
-	devs, _ := os.ReadFile(filepath.Join(appQosDataDir, "devices.json"))
-	plan, n := r.plan(devs, iface)
+	devPath := filepath.Join(appQosDataDir, "devices.json")
+	raw, source, devErr := readWDTable(devPath)
+	var devs map[string]map[string]any
+	if devErr == nil && (json.Unmarshal(raw, &devs) != nil || devs == nil) {
+		devErr = fmt.Errorf("invalid QoS device table")
+		devs = nil
+	}
+	now := nowFn().Unix()
+	plan, n := r.plan(devs, iface, now, wdLegacyCurrent(source, now))
 	planPath := filepath.Join(appQosRunDir, "app_qos.plan")
+	if n > 0 {
+		// 热点刚启动尚无设备表时允许只建立队列。读到损坏或换代
+		// 则保留原计划并由应用调度器重试，不阻止上面的显式关闭。
+		if devErr != nil && (source != nil || !os.IsNotExist(devErr)) {
+			return fmt.Errorf("read QoS devices: %w", devErr)
+		}
+		plan += dataplan.CurrentAppQoSIPLines(appQosRunDir, now)
+	}
+	if !wdTableCurrent(rulePath, ruleSource) || n > 0 && !wdTableCurrent(devPath, source) {
+		return fmt.Errorf("QoS inputs changed during planning")
+	}
 	if n == 0 {
 		if pending, err := appQosNeedsCleanup(appQosRunDir); err != nil {
 			return err
@@ -205,8 +232,6 @@ func appQosTick(iface string) error {
 			}
 			return nil
 		}
-	} else {
-		plan += dataplan.CurrentAppQoSIPLines(appQosRunDir, time.Now().Unix())
 	}
 	if err := wdWriteAtomic(planPath, []byte(plan), 0o644); err != nil {
 		return fmt.Errorf("write QoS plan: %w", err)
