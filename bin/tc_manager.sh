@@ -806,6 +806,14 @@ tc_ipv4_key() {
          printf "%02x%02x%02x%02x\n",$1,$2,$3,$4}'
 }
 
+tc_valid_client_ip() {
+    case "$1" in
+        ''|-) return 0 ;;
+        *:*) tc_ipv6_key "$1" >/dev/null ;;
+        *) tc_ipv4_key "$1" >/dev/null ;;
+    esac
+}
+
 tc_fw_state() {
     local dev=$1 mark=$2 cid=$3 dump
     dump=$(tc filter show dev "$dev" parent 1: 2>/dev/null) || return 2
@@ -1556,7 +1564,8 @@ device_sqm_leaf() {
 # set_sqm <iface> <mark_id> <on|off> [ip]
 set_sqm() {
     local iface=$1 mark_id=$2 want=$3 ip=${4:-} class_id down up kind rc=0
-    _validate_mark_id "$mark_id" && tc_valid_iface "$iface" || return 1
+    _validate_mark_id "$mark_id" && tc_valid_iface "$iface" && [ "$iface" != "$IFB_IFACE" ] &&
+        tc_valid_client_ip "$ip" || return 1
     case "$want" in on|off) ;; *) return 1 ;; esac
     class_id=$(_class_id_for_mark "$mark_id")
     if [ "$want" = on ] && ! tc_limit_supported_runtime; then
@@ -2160,18 +2169,23 @@ EOF
 
 set_limit() {
     local iface=$1 mark_id=$2 down=${3:-0} up=${4:-0} ip=${5:-}
-    local cid mode=full rc=0
+    local cid mode=full rc=0 line
     _validate_mark_id "$mark_id" && tc_valid_iface "$iface" && [ "$iface" != "$IFB_IFACE" ] || return 1
     case "$down$up" in *[!0-9.]*) return 1 ;; esac
     awk -v d="$down" -v u="$up" 'function valid(v){return v~/^[0-9]+([.][0-9]+)?$/ && v<=10485.76 && (v==0||v>=0.001)}
         BEGIN{exit !(valid(d)&&valid(u))}' || return 1
-    case "$ip" in ''|-|*:*) ;; *) tc_ipv4_key "$ip" >/dev/null || return 1 ;; esac
+    tc_valid_client_ip "$ip" || return 1
     cid=$(_class_id_for_mark "$mark_id")
     if ! tc_limit_supported_runtime && { gt0 "$down" || gt0 "$up"; }; then
         log_tc_unsupported_once set_limit tc_htb
         echo "LIMIT_APPLY_MODE=unsupported"
         return 66
     fi
+
+    # 上下行会共用 mark。先确认下行类可写，不能修改完 IFB 才发现同槽外部叶子。
+    if gt0 "$down" || gt0 "$up"; then tc_ifindex "$iface" >/dev/null || return 14; fi
+    line=$(tc_class_line "$iface" "$cid") || return 14
+    [ -z "$line" ] || tc_device_class_owned "$iface" "$cid" || return 14
 
     # 上传先行。仅限上传的请求若动态探测失败，不得先把原下行复位。
     # 下发/移除时均需检查另一条链路，避免旧 IFB 与 police 双重限速。
@@ -2279,7 +2293,8 @@ delay_apply_leaves() {
 
 set_delay() {
     local iface=$1 mark_id=$2 delay_ms=${3:-0} jitter_ms=${4:-0} loss=${5:-0} ip=${6:-}
-    _validate_mark_id "$mark_id" && tc_valid_iface "$iface" || return 1
+    _validate_mark_id "$mark_id" && tc_valid_iface "$iface" && [ "$iface" != "$IFB_IFACE" ] &&
+        tc_valid_client_ip "$ip" || return 1
     case "$delay_ms$jitter_ms$loss" in *[!0-9.]*) return 1 ;; esac
     [ "${#delay_ms}" -le 5 ] && [ "${#jitter_ms}" -le 4 ] && [ "${#loss}" -le 32 ] || return 1
     # 兼容脚本恢复的数值与 Go API 使用相同上限，拒绝非法数值和非整毫秒。
@@ -2719,7 +2734,8 @@ case "$1" in
             [ "$_ec_try" -ge 12 ] && exit 12
             usleep 250000 2>/dev/null || sleep 0.25 2>/dev/null || sleep 1
         done
-        _validate_mark_id "$3" && ensure_device_class "$2" "$(_class_id_for_mark "$3")" "$4"
+        _validate_mark_id "$3" && tc_valid_iface "$2" && [ "$2" != "$IFB_IFACE" ] &&
+            tc_valid_client_ip "$4" && ensure_device_class "$2" "$(_class_id_for_mark "$3")" "$4"
         rc=$?
         tc_action_unlock
         exit $rc ;;
