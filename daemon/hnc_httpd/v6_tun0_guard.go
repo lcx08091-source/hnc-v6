@@ -184,6 +184,7 @@ func (s *tun0Claims) migrateLegacy(dir string, snap V6MultiIfaceSnapshot, v tun0
 // 发现同名链被外部更改时停止，不依靠旧缓存判定“已装好”。
 func (s *tun0Claims) inspectGuards(v tun0Table) error {
 	changed := false
+	var result error
 	for _, h := range tun0Hooks {
 		c := v[h.name]
 		claim, owned := s.Chains[h.name]
@@ -196,17 +197,19 @@ func (s *tun0Claims) inspectGuards(v tun0Table) error {
 		}
 		got := tun0Digest(c.rules)
 		if !owned || c.legacyPre || c.linked && !claim.Linked || (got != claim.Digest && got != claim.Next) {
-			return fmt.Errorf("tun0: unverified %s or hook; preserved", h.name)
+			result = errors.Join(result, fmt.Errorf("tun0: unverified %s or hook; preserved", h.name))
+			continue
 		}
 		if claim.Digest != got || claim.Next != "" || claim.Linked != c.linked {
 			s.Chains[h.name] = tun0ChainClaim{Digest: got, Linked: c.linked}
 			changed = true
 		}
 	}
+	// 另一条链出现冲突时，也必须及时注销已确认消失的链，防止误认之后的同名空链。
 	if changed {
-		return s.save()
+		result = errors.Join(result, s.save())
 	}
-	return nil
+	return result
 }
 
 func (s *tun0Claims) dropGuard(name, parent string, c *tun0Chain) error {

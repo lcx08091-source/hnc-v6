@@ -515,9 +515,14 @@ func runTun0Guest(t *testing.T, dir string, idx int) {
 	if strings.Contains(rules, "192.168.43.0/24") || !strings.Contains(rules, "10.123.0.0/16") {
 		t.Fatalf("incorrect cleanup: %s", rules)
 	}
+	if scripts := os.Getenv("HNC_TUN0_SCRIPTS"); scripts != "" {
+		release()
+		runTun0WorkflowGuest(t, scripts, snapshot, execLine)
+	} else {
+		execLine("ip link del tun0")
+	}
 	execLine("ip -4 rule del pref 8960 to 10.123.0.0/16 lookup main")
 	execLine("iptables -t mangle -X HNC_TUN_GUARD_BACKUP")
-	execLine("ip link del tun0")
 	t.Log("partial 6.1.x migration, hook recovery, duplicate suppression and selective policy routing cleanup passed")
 }
 
@@ -566,6 +571,7 @@ func runTun0MaintenanceGuest(t *testing.T, dir, cli string) {
 		}
 	}
 	launch(65, "-recover-backup")
+	launch(65, "-rescue-run")
 	fd, e := os.OpenFile(filepath.Join(dir, "run", "httpd.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if e != nil {
 		t.Fatal(e)
@@ -580,4 +586,72 @@ func runTun0MaintenanceGuest(t *testing.T, dir, cli string) {
 	}
 	launch(0)
 	t.Log("real cleanup-tun0 command passed incompatible flags, singleton exclusion, verified release and corrupt config isolation")
+}
+
+// 单独安装最小清理运行目录，避免让其他测试的设备 HTB 树进入清理范围。
+// 脚本、维护二进制、策略路由和 xtables 都是真实组件。
+func runTun0WorkflowGuest(t *testing.T, scripts string, snapshot func() (V6MultiIfaceSnapshot, []string), execLine func(string) string) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range []string{"run", "data", "logs", "bin", "daemon/hnc_httpd"} {
+		if e := os.MkdirAll(filepath.Join(dir, name), 0700); e != nil {
+			t.Fatal(e)
+		}
+	}
+	install := func(source, relative string) {
+		t.Helper()
+		if out, e := exec.Command("cp", source, filepath.Join(dir, relative)).CombinedOutput(); e != nil {
+			t.Fatalf("install %s: %s %v", relative, out, e)
+		}
+	}
+	for _, name := range []string{"cleanup.sh", "hnc_env.sh", "hnc_proc.sh", "tc_ownership.sh", "hnc_iptables_lifecycle.sh"} {
+		install(filepath.Join(scripts, name), "bin/"+name)
+	}
+	install(os.Getenv("HNC_TUN0_CLI"), "daemon/hnc_httpd/hnc_httpd")
+	apply := func() {
+		t.Helper()
+		unlock, e := acquireNativeDataplaneLock(dir, "guest_tun0_workflow")
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer unlock()
+		p, lines := snapshot()
+		if e := syncTun0GuardDataplane(dir, &p, lines, false); e != nil {
+			t.Fatal(e)
+		}
+		if !tun0CleanupNeeded(dir) || !strings.Contains(execLine("ip -4 rule show"), "8961:") {
+			t.Fatal("missing rule before cleanup")
+		}
+	}
+	check := func(step string) {
+		t.Helper()
+		rules, table := execLine("ip -4 rule show"), execLine("iptables -t mangle -S")
+		if strings.Contains(rules, "8961:") || !strings.Contains(rules, "10.123.0.0/16") || strings.Contains(table, "HNC_TUN_GUARD\n") || strings.Contains(table, "HNC_TUN_LOCAL") || !strings.Contains(table, "-N HNC_TUN_GUARD_BACKUP\n") || tun0CleanupNeeded(dir) {
+			t.Fatalf("%s left unexpected state: %s %s", step, rules, table)
+		}
+		t.Logf("verified guest %s cleanup and retained external route and chain", step)
+	}
+	logs := func() string { b, _ := os.ReadFile(filepath.Join(dir, "logs", "service.log")); return string(b) }
+	apply()
+	cmd := exec.Command("sh", filepath.Join(dir, "bin", "cleanup.sh"), "rules")
+	cmd.Env = append(os.Environ(), "HNC_DIR="+dir)
+	if out, e := cmd.CombinedOutput(); e != nil || strings.TrimSpace(string(out)) != "HNC_CLEANUP=verified" {
+		t.Fatalf("shell and command cleanup: %v %s %s", e, out, logs())
+	}
+	check("shell and maintenance command")
+	apply()
+	if r := actionCleanupRules(dir); !r.OK || r.Status != actionStatusVerified {
+		t.Fatalf("HTTPD handoff: %+v %s", r, logs())
+	}
+	check("HTTPD handoff")
+	// 清理冷却与 VPN 退出是两个独立场景。用新一轮主动恢复后的台账验证实际隧道退出。
+	if e := os.Remove(filepath.Join(dir, "run", "cleanup_rules.marker")); e != nil {
+		t.Fatal(e)
+	}
+	apply()
+	execLine("ip link del tun0")
+	if e := retryTun0Cleanup(dir, nil); e != nil {
+		t.Fatal(e)
+	}
+	check("VPN exit")
 }
