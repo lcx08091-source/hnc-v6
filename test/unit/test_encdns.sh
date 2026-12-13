@@ -3,13 +3,15 @@
 
 ESCRIPT="$HNC_REPO_ROOT/bin/encdns_sync.sh"
 
+. "$HNC_REPO_ROOT/test/helpers/iptables_mock.sh"
 eseed() {
+mkdir -p "$HNC_TEST_DIR/stub" "$HNC_TEST_DIR/state/run"
+install_iptables_mock "$HNC_TEST_DIR/stub"
 mkdir -p "$HNC_TEST_DIR/data" "$HNC_TEST_DIR/run" "$HNC_TEST_DIR/logs"
-# 桩: 记录参数; -D 永远失败(链上没挂过); -nvxL 输出 $STUB_LIST_<chain> 文件内容
+# 桩: 字段和规则镜像分开保存; -nvxL 输出 $STUB_LIST_<chain> 文件内容
 cat > "$HNC_TEST_DIR/ipt_stub.sh" <<'STUB'
 echo "$FAM $*" >> "$IPT_LOG"
 case " $* " in
-    *" -D "*) exit 1 ;;
     *" -nvxL "*)
         for a in "$@"; do ch=$a; done
         f="$STUB_DIR/list.$FAM.$ch"
@@ -17,7 +19,8 @@ case " $* " in
         exit 0 ;;
     *" -nL HNC_ENCDNS"*) [ -f "$STUB_DIR/has_chain" ] && exit 0; exit 1 ;;
 esac
-exit 0
+b=iptables; [ "$FAM" != 6 ] || b=ip6tables
+HNC_DIR="$STUB_DIR/state" exec "$STUB_DIR/stub/$b" "$@"
 STUB
 cat > "$HNC_TEST_DIR/resolvers.txt" <<'LIST'
 # test list
@@ -41,6 +44,18 @@ L() { cat "$HNC_TEST_DIR/ipt.log"; }
 
 test_start "encdns: no config → off, chains torn down (INPUT+FORWARD, v4+v6)"
 eseed
+for t in iptables ip6tables; do
+    cat > "$HNC_TEST_DIR/state/run/$t.filter" <<'OLD'
+-P FORWARD ACCEPT
+-P INPUT ACCEPT
+-N HNC_ENCDNS
+-N HNC_ENCDNS_STRICT
+-N HNC_ENCDNS_DOT
+-A FORWARD -j HNC_ENCDNS
+-A INPUT -j HNC_ENCDNS
+-A HNC_ENCDNS_STRICT -j HNC_ENCDNS_DOT
+OLD
+done
 out=$(HNC_ENCDNS_IFACE=wlan2 erun)
 [ "$out" = "ENCDNS=off" ] \
   && grep -q -- "^4 -t filter -D INPUT -j HNC_ENCDNS" "$HNC_TEST_DIR/ipt.log" \
@@ -117,25 +132,23 @@ out2=$(HNC_ENCDNS_IFACE='wlan2;reboot' erun)
 [ "$ok1" = 1 ] && [ "$out2" = "ENCDNS=on global=pending devices=0 rules=4 string_layer=0" ] \
   && ! grep -q reboot "$HNC_TEST_DIR/ipt.log" && test_pass || test_fail "out=$out out2=$out2"
 
-test_start "encdns: idempotent — second run tears down then produces identical rule set"
+test_start "encdns: idempotent — second identical replay preserves both families and all counters"
 eseed
 econf '{"policy":"strict","devices":{"aa:bb:cc:00:00:01":"off"}}'
 HNC_ENCDNS_IFACE=wlan2 erun >/dev/null
-grep -- " -A \| -I " "$HNC_TEST_DIR/ipt.log" | grep -v EDPROBE > "$HNC_TEST_DIR/r1"
+cat "$HNC_TEST_DIR/state/run/"*tables.filter > "$HNC_TEST_DIR/r1"
 : > "$HNC_TEST_DIR/ipt.log"
-HNC_ENCDNS_IFACE=wlan2 erun >/dev/null
-grep -- " -A \| -I " "$HNC_TEST_DIR/ipt.log" > "$HNC_TEST_DIR/r2"
-grep -q -- "-D FORWARD -j HNC_ENCDNS" "$HNC_TEST_DIR/ipt.log" && grep -q -- "-F HNC_ENCDNS_DOT" "$HNC_TEST_DIR/ipt.log" \
-  && [ -s "$HNC_TEST_DIR/r1" ] && cmp -s "$HNC_TEST_DIR/r1" "$HNC_TEST_DIR/r2" \
-  && ! grep -q HNC_EDPROBE "$HNC_TEST_DIR/ipt.log" && test_pass || test_fail "rule sets differ or re-probed"
+out=$(HNC_ENCDNS_IFACE=wlan2 erun)
+cat "$HNC_TEST_DIR/state/run/"*tables.filter > "$HNC_TEST_DIR/r2"
+[ "$out" = "ENCDNS=on global=strict devices=1 rules=22 string_layer=1" ] &&
+  grep -q -- "-A HNC_ENCDNS_STRICT " "$HNC_TEST_DIR/r1" &&
+  ! grep -qE -- ' -[DAFINX] ' "$HNC_TEST_DIR/ipt.log" &&
+  cmp -s "$HNC_TEST_DIR/r1" "$HNC_TEST_DIR/r2" &&
+  ! grep -q HNC_EDPROBE "$HNC_TEST_DIR/ipt.log" && test_pass || test_fail "rule sets differ or re-probed"
 
 test_start "encdns: no xt_string → strict keeps IP layer only, caps recorded false"
 eseed
-cat > "$HNC_TEST_DIR/ipt_stub.sh" <<'STUB'
-echo "$FAM $*" >> "$IPT_LOG"
-case " $* " in *" -D "*|*" -m string "*) exit 1 ;; esac
-exit 0
-STUB
+echo 'missing -m string' > "$HNC_TEST_DIR/state/ipt.fault"
 econf '{"policy":"strict"}'
 out=$(HNC_ENCDNS_IFACE=wlan2 erun)
 [ "$out" = "ENCDNS=on global=strict devices=0 rules=10 string_layer=0" ] \
