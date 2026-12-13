@@ -15,6 +15,15 @@ stats620_seed() {
     # standalone BusyBox ash 的同名内置 applet 优先于 PATH。以命令函数装入同一组
     # 测试替身；未注入的命令仍调用原 applet。本地脚本内容保持与生产源码一致。
     cat > "$st/hooks" <<'HOOKS'
+sort() {
+    if [ ! -s "$HNC_DIR/fail-sort" ]; then command sort "$@"; return; fi
+    case "$TMPDIR" in "$HNC_DIR/data/"*) echo data > "$HNC_DIR/where-sort" ;; esac
+    case "$(cat "$HNC_DIR/fail-sort")" in
+        exit) head -n 1 "$@"; return 5 ;;
+        short) head -n 1 "$@" ;;
+        reversed) command sort -r "$@" ;;
+    esac
+}
 awk() {
     if [ -f "$HNC_DIR/fail-awk" ]; then command sh "$HNC_DIR/fail-awk" "$@"
     else command awk "$@"; fi
@@ -368,6 +377,127 @@ for scenario in single zero reset resetzero increase carry; do
     if stats620_call rollup "$mid" && grep -Fq "$expected" "$daily" &&
         grep -Fq "\"name\":\"phone\"$extra}" "$daily"; then test_pass
     else test_fail "日表丢失有效区间、零值或回卷状态"; fi
+done
+
+for scenario in mirror conflict latest stale mixed scrambled large all-bad; do
+    test_start "日表按设备合并时间顺序和同秒冲突 ($scenario)"
+    stats620_seed
+    base=$((now - now % 86400 - 86400))
+    flags=''
+    case "$scenario" in
+        mirror)
+            stats620_add_row "$base" 7 2
+            stats620_add_row "$base" 7 2
+            numbers='0,"tx":0'
+            flags=',"sampled":false'
+            ;;
+        conflict)
+            stats620_add_row "$((base-10))" 5 2
+            stats620_add_row "$((base+2))" 100 10
+            stats620_add_row "$((base+2))" 101 11
+            stats620_add_row "$((base+3))" 150 12
+            stats620_add_row "$((base+4))" 152 16
+            numbers='2,"tx":4'
+            flags=',"partial":true'
+            ;;
+        latest|stale)
+            stats620_add_row "$((base-3))" 80 9
+            stats620_add_row "$((base-3))" 90 7
+            if [ "$scenario" = stale ]; then
+                stats620_add_row "$((base-1))" 111 5
+                numbers='39,"tx":7'
+            else
+                numbers='0,"tx":0'
+                flags=',"sampled":false,"partial":true'
+            fi
+            stats620_add_row "$((base+3))" 150 12
+            ;;
+        mixed)
+            stats620_add_row "$((base-1))" 117 12
+            stats620_add_row "$((base+3))" 150 14
+            stats620_add_row "$((base+5))" 160 19
+            sed -i '2s/aa:bb:cc:dd:ee:05/AA:BB:CC:DD:EE:05/' "$raw"
+            numbers='43,"tx":7'
+            ;;
+        scrambled)
+            stats620_add_row "$((base+100))" 134 19
+            stats620_add_row "$((base-2))" 100 1
+            stats620_add_row "$((base+2))" 123 3
+            stats620_add_row "$((base+20))" 125 10
+            numbers='34,"tx":18'
+            ;;
+        large)
+            stats620_add_row "$((base-1))" 9007199254740992 1
+            stats620_add_row "$((base+1))" 9007199254740993 1
+            stats620_add_row "$((base+1))" 9007199254740992 1
+            stats620_add_row "$((base+60))" 9007199254740995 10
+            stats620_add_row "$((base+70))" 9007199254740998 11
+            numbers='3,"tx":1'
+            flags=',"partial":true'
+            ;;
+        all-bad)
+            stats620_add_row "$((base+2))" 2 3
+            stats620_add_row "$((base+1))" 1 1
+            stats620_add_row "$((base+2))" 2 2
+            stats620_add_row "$((base+1))" 1 2
+            numbers='0,"tx":0'
+            flags=',"sampled":false,"partial":true'
+            ;;
+    esac
+    if stats620_call rollup "$mid" && [ "$(wc -l < "$daily")" = 1 ] &&
+        grep -Fq "\"mac\":\"aa:bb:cc:dd:ee:05\",\"rx\":$numbers,\"name\":\"phone\"$flags}" "$daily"; then test_pass
+    else test_fail "同秒、乱序或跨日基线未按实际差分计算"; fi
+done
+
+for failure in exit short reversed; do
+    test_start "归档排序出错或结果不完整时拒绝发布，解除故障后可恢复 ($failure)"
+    stats620_seed
+    stats620_raw
+    echo "$failure" > "$st/fail-sort"
+    if stats620_rejected rollup "$mid" && cmp -s "$raw" "$st/original-raw" && cmp -s "$daily" "$st/original-daily" &&
+        [ "$(cat "$st/where-sort")" = data ] &&
+        rm "$st/fail-sort" && stats620_call rollup "$mid" && grep -Fq '"rx":500,"tx":40,' "$daily"; then test_pass
+    else test_fail "排序失败未拦截、临时目录错误或原始计数被破坏"; fi
+done
+
+for which in raw daily line; do
+    test_start "统计读写预算超限保留原件与日期，原件修复后重试 ($which)"
+    stats620_seed
+    stats620_raw
+    echo "$mid" > "$marker"
+    case "$which" in
+        raw) dd if=/dev/zero of="$raw" bs=1 count=1 seek=33554432 2>/dev/null ;;
+        daily) dd if=/dev/zero of="$daily" bs=1 count=1 seek=16777216 2>/dev/null ;;
+        line) head -c 65536 /dev/zero | tr '\000' x >> "$raw"; echo >> "$raw" ;;
+    esac
+    before=$(stat -c '%d:%i:%s' "$raw" "$daily")
+    if stats620_rejected rollup "$mid" && [ "$before" = "$(stat -c '%d:%i:%s' "$raw" "$daily")" ] &&
+        { [ "$which" = line ] || { stats620_rejected sample && [ "$before" = "$(stat -c '%d:%i:%s' "$raw" "$daily")" ]; }; } &&
+        grep -qx "$mid" "$marker" && cp "$st/original-daily" "$daily" && cp "$st/original-raw" "$raw" &&
+        stats620_call sample && grep -qx "$today" "$marker" && grep -Fq '"rx":500,"tx":40,' "$daily"; then test_pass
+    else test_fail "超过处理预算仍被使用，或原件修复后无法继续"; fi
+done
+
+test_start "本次追加预计超过 32 MiB 时不得部分写入或推进日期"
+stats620_seed
+dd if=/dev/zero of="$raw" bs=1 count=1 seek=33554420 2>/dev/null
+echo "$today" > "$marker"
+if stats620_rejected sample && [ "$(stat -c %s "$raw")" = 33554421 ] &&
+    grep -qx "$today" "$marker" && [ ! -e "$daily" ] && grep -q 'stats_raw.jsonl' "$st/logs/stats.log"; then test_pass
+else test_fail "追加越过上限，或未给出诊断"; fi
+
+for scenario in missing archived; do
+    test_start "重启日期标记缺失时恢复未归档的上一日，已提交结果保留 ($scenario)"
+    stats620_seed
+    stats620_raw
+    expected=500
+    if [ "$scenario" = archived ]; then
+        expected=700
+        printf '{"date":"%s","mac":"aa:bb:cc:dd:ee:05","rx":700,"tx":40}\n' "$mid" >> "$daily"
+    fi
+    if stats620_call sample && grep -qx "$today" "$marker" && [ "$(grep -c "$mid" "$daily")" = 1 ] &&
+        grep -Fq "\"rx\":$expected,\"tx\":40" "$daily" && grep -Fq '"rx":41,"tx":14' "$raw"; then test_pass
+    else test_fail "丢失上次归档或按残缺历史覆盖了已提交的值"; fi
 done
 
 STATS620_BACKUPS=1
