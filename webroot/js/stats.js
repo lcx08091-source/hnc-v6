@@ -593,7 +593,12 @@ function rebindDpi(btn) {
   })).catch(function (e) { toast('DPI 状态读取失败 · ' + errText(e), 'warn'); });
 }
 function loadProcHealth() {
-  return api.get('/api/proc_health', null, { timeout: 9000 }).then(function (r) { S.proc = r; S.procHealthOk = true; }).catch(function () { S.proc = null; S.procHealthOk = false; });
+  var session = S.dpiSession;
+  return api.get('/api/proc_health', null, { timeout: 9000 }).then(function (r) {
+    if (session === S.dpiSession) { S.proc = r; S.procHealthOk = true; }
+  }).catch(function () {
+    if (session === S.dpiSession) { S.proc = null; S.procHealthOk = false; }
+  });
 }
 var HIST_COLORS_CYBER = ['#38BDF8', '#F59E0B', '#34D399', '#A78BFA', '#FB7185', '#2DD4BF', '#60A5FA', '#FBBF24'];
 function activeHistColors() {
@@ -724,7 +729,7 @@ function dpiL3ProbeRow(pr, hsStandby) {
   var hint = status.hint || '';
   return stRow(title, esc(status.label), status.warning || hint ? 'warn' : '', esc(hint));
 }
-function paintDpi() {
+function paintDpi(observationOnly) {
   var hero = $('#dpi-hero'); if (!hero) return;
   var r = S.dpi, obs = dpiObservation(), dpiAlive = obs.active, st = dpiAlive ? r.state : null, s = obs.stats;
   var health = st && st.health || '未上报', ok = dpiAlive && health === 'ok';
@@ -775,7 +780,7 @@ function paintDpi() {
     });
   }
   var stSlot = $('#dpi-studio-slot');
-  if (stSlot && !stSlot.contains(document.activeElement) && typeof selfStudioCardHtml === 'function') { morph(stSlot, selfStudioCardHtml()); placeSegs(stSlot); }
+  if (stSlot && typeof selfStudioCardHtml === 'function') { morph(stSlot, selfStudioCardHtml()); placeSegs(stSlot); }
   // 状态
   var p = S.proc;
   var rebindRow = !hsStandby && obs.status !== 'disabled' && (dpiAlive || S.hotspot.active === true) ?
@@ -790,15 +795,18 @@ function paintDpi() {
     rebindRow +
     (p ? stRow('进程健康', esc(p.status || '—'), /^(ok|healthy)$/i.test(p.status) ? 'ok' : 'warn', p.counts ? 'dpid ' + num(p.counts.hnc_dpid) + ' · httpd ' + num(p.counts.hnc_httpd) + ' · hotspotd ' + num(p.counts.hotspotd) + ' · watchdog ' + num(p.counts.watchdog_main) + ' · launcher ' + num(p.counts.dpid_guard_main) : esc(p.detail || '')) : ''));
   // 五层抓包与流量感知矩阵探测
-  var l4St = studioStatus();
+  var l4St = selfAttribution();
   morph($('#dpi-probe'),
     stRow('L1 · AF_PACKET 采集', esc(obs.label), dpiAlive ? 'ok' : badge[1] === 'b-warn' ? 'warn' : '', esc(obs.reason)) +
     dpiL2ProbeRow(pr) +
     dpiL3ProbeRow(pr, hsStandby) +
-    stRow('L4 · 本机 UID 归因', l4St.v, l4St.cls, l4St.s) +
+    stRow('L4 · 本机 UID 归因', l4St.label, l4St.complete ? 'ok' : l4St.status === 'disabled' ? '' : 'warn', esc(l4St.note)) +
     stRow('L5 · 被动终端画像', !dpiAlive ? esc(obs.label) : st.dfp_enabled === true ? '已配置' : '基础模式', '',
       dpiAlive ? '从可见的握手与协议特征推断' : '暂不展示历史画像为实时状态'));
-  paintDpiHist(); paintClients(); paintUnknown(); paintUnkTraffic(); paintIdent(); paintDiscEntry();
+  paintClients();
+  S.dpiPainted = observationKey();
+  if (observationOnly === true) return;
+  paintDpiHist(); paintUnknown(); paintUnkTraffic(); paintIdent(); paintDiscEntry();
   if (S.open.deval && S.eval && typeof paintEval === 'function') {
     var evEl0 = $('#eval-body');
     if (evEl0 && !evEl0.hasAttribute('data-keep')) paintEval();
@@ -899,6 +907,7 @@ function dpiClientRecent(c, now, ips) {
   return age !== null && age < 120 && (ips || dpiClientAddresses(c)).length > 0;
 }
 function paintClients() {
+  S.dpiClientExpiry = 0;
   var el = $('#dpi-clients'); if (!el) return;
   var obs = dpiObservation();
   if (!obs.active) { el.innerHTML = '<div class="empty">' + esc(obs.reason) + '</div>'; return; }
@@ -914,6 +923,7 @@ function paintClients() {
     var d = c.client_mac ? devBy(c.client_mac) : null, ips = dpiClientAddresses(c);
     var seen = dpiClientAge(c, now) === null ? '时间未知' : ago(c.last_seen, now);
     var history = !dpiClientRecent(c, now, ips);
+    if (!history && (!S.dpiClientExpiry || c.last_seen + 120 < S.dpiClientExpiry)) S.dpiClientExpiry = c.last_seen + 120;
     return '<div class="dpi-client-card">' +
       '<span class="dpi-dev-av">' + (d ? d.icon : ico('dev')) + '</span>' +
       '<div class="dpi-dev-main">' +

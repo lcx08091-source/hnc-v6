@@ -1242,7 +1242,7 @@ cases['dpi-read-coalescing'] = async function () {
 cases['studio-sampler-status'] = function () {
   const S = { studio: null, self: null };
   let usable = false;
-  const h = load(js('apps'), ['studioCurMode', 'studioStatus', 'selfAttribution', 'appRows'], { S, appName: a => a.pkg || 'uid', num: x => Number(x) || 0, dpiObservation: () => ({ usable }) });
+  const h = loadSafe([js('core'),js('apps')], ['dpiClockAnchor', 'dpiServerNow', 'studioExpired', 'studioCurMode', 'studioStatus', 'selfAttribution', 'appRows'], { S, appName: a => a.pkg || 'uid', num: x => Number(x) || 0, dpiObservation: () => ({ usable }) });
   assert(h.studioStatus().cls === 'warn' && h.studioCurMode() === '', '尚未读取配置不可展示为开启或已关闭');
   S.studio = { capture: { mode: 'smart_screen', enabled: true, capturing_now: true } };
   assert(h.studioStatus().cls !== 'ok', '允许采集不代表实际正在采集');
@@ -1253,6 +1253,7 @@ cases['studio-sampler-status'] = function () {
   S.self.attribution_status = 'unavailable';
   assert(!h.appRows().length, '采集接口可用但无法读取 UID 时不可使用旧应用列表');
   const now = Math.floor(Date.now() / 1000);
+  S.dpi = {state:{capture_checked_at:now}};
   Object.assign(S.self, { attribution_status: 'partial', attribution_sources: 2, attribution_expected: 4,
     package_map_available: false, last_attrib_tick: now, observed_at: now });
   S.self.apps_by_uid.app.pkg = 'old.app';
@@ -1260,6 +1261,11 @@ cases['studio-sampler-status'] = function () {
     h.appRows()[0].name === 'uid' && S.self.apps_by_uid.app.pkg === 'old.app', '部分可见只显示 UID，不能污染缓存');
   Object.assign(S.self, { attribution_status: 'active', package_map_available: true, attribution_sources: 4 });
   assert(h.selfAttribution().complete && h.appRows()[0].name === 'old.app', '归属恢复重新显示应用');
+  S.self.last_attrib_tick = now - 10;
+  assert(h.selfAttribution().complete, '第十秒内仍然可读');
+  S.dpi.state.capture_checked_at = now + 1;
+  assert(!h.appRows().length && h.selfAttribution().status === 'stale', '快照生成时间不能覆盖服务端核验时间');
+  S.dpi.state.capture_checked_at = now;
   S.self.last_attrib_tick = now - 11;
   assert(!h.appRows().length && h.selfAttribution().status === 'stale', '过期应用归属不得展示为实时');
   S.studio.capture.capturing_now = false;
@@ -1795,9 +1801,9 @@ cases['logout-revocation-feedback'] = async function () {
     S, location, fetch: async () => ({ status: 401, text: async () => '{}' }),
     setTimeout: (fn, delay) => { if (delay === 600) timers.push(fn); }, clearTimeout: () => {}
   });
-  const _mh = {}, dialog = {dataset:{}};
+  const _mh = {}, dialog = {dataset:{}}, invalidations = [];
   const h = loadSafe([js('sheets'), js('main')], ['holdModalBack', 'leaveModalPage', 'afterModalHistory', '_mhClearFlight', 'logoutCurrentSession', 'hncControlBlocked'], {
-    _mh, _mhModalFlags: () => ({target:0}), syncModalHistory: () => {},
+    _mh, _mhModalFlags: () => ({target:0}), syncModalHistory: () => {}, invalidateDpiSession: x => invalidations.push(x),
     S, location, ...req, api: { post: async () => { if (response && response.message) throw response; return response; } },
     pollT: 0, clearTimeout: () => {}, stopSSE: () => stopped++, stopSlowPolls: () => stopped++, v6OnVisibility: () => stopped++,
     esc: msg => String(msg).replace(/</g, '&lt;'), controlBusy: false, controlPaused: false,
@@ -1812,7 +1818,7 @@ cases['logout-revocation-feedback'] = async function () {
     location.href === '/' && warnings.at(-1).includes('退出未确认') && !onClose, '会话无法核实时应允许重试，不能提示已停用');
   await req.fetchReq('GET', '/api/live').catch(() => {});
   response = req.HttpError('未能写入', 503, { error: 'revoke_persist_failed', detail: '重启后可能恢复 <示例>' });
-  assert(!await h.logoutCurrentSession() && h.hncControlBlocked() && stopped === 3, '撤销写入失败应停止会话轮询');
+  assert(!await h.logoutCurrentSession() && h.hncControlBlocked() && stopped === 3 && invalidations.length === 1, '撤销写入失败应停止会话轮询');
   timers.forEach(fn => fn());
   assert(timers.length && location.href === '/' && warnings.at(-1).includes('重启后可能恢复 &lt;示例>'), '并发 401 不得掩盖撤销状态，详情须转义');
   onClose();
@@ -1820,7 +1826,7 @@ cases['logout-revocation-feedback'] = async function () {
   S.logoutPending = S.logoutNotice = false;
   location.href = '/';
   response = { ok: true };
-  assert(await h.logoutCurrentSession() && location.href === '/pair', '正常退出沿用原流程');
+  assert(await h.logoutCurrentSession() && location.href === '/pair' && invalidations.length === 2, '正常退出清除观测并前往配对');
   S.logoutPending = false;
   location.href = '/';
   _mh.inFlight = true;
