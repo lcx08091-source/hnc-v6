@@ -192,6 +192,7 @@ pfd_seed() {
     rm -rf "$MOD"; mkdir -p "$MOD/bin" "$MOD/daemon/hnc_httpd" "$MOD/webroot"
     printf 'id=hnc\nversion=vX\nversionCode=%s\n' "$1" > "$MOD/module.prop"
     cp "$HNC_REPO_ROOT/bin/hnc_rollback.sh" "$MOD/bin/"
+    cp "$HNC_REPO_ROOT/bin/hnc_json" "$MOD/bin/"
     cp "$HNC_REPO_ROOT/bin/hnc_runtime_sync.sh" "$MOD/bin/"   # v5.33: 同步只此一份, post-fs-data 调它
     echo "NEW-BIN" > "$MOD/bin/hnc_watchdog"
     echo "NEW-HTTPD" > "$MOD/daemon/hnc_httpd/hnc_httpd"
@@ -202,7 +203,7 @@ pfd_run() { HNC_TEST_MODE=1 sh "$MOD/post-fs-data.sh" >/dev/null 2>&1; }
 
 test_start "rollback: post-fs-data 升级开机 → .prev 是旧版, 运行目录换成新版"
 pfd_seed 5290001 5280001
-pfd_run
+pfd_run &&
 [ "$(cat "$HNC/.prev/bin/hnc_watchdog" 2>/dev/null)" = OLD-BIN-v528 ] \
   && [ "$(cat "$HNC/.prev/daemon/hnc_httpd/hnc_httpd" 2>/dev/null)" = OLD-HTTPD-v528 ] \
   && [ "$(cat "$HNC/bin/hnc_watchdog")" = NEW-BIN ] \
@@ -213,7 +214,7 @@ pfd_run
 test_start "rollback: post-fs-data 钉住时不把坏版本拷回运行目录"
 pfd_seed 5290001 5280001
 echo 5290001 > "$HNC/data/rollback.pinned"   # 上次开机已回滚并钉住 5290001
-pfd_run
+pfd_run &&
 [ "$(cat "$HNC/bin/hnc_watchdog")" = OLD-BIN-v528 ] \
   && [ "$(cat "$HNC/daemon/hnc_httpd/hnc_httpd")" = OLD-HTTPD-v528 ] \
   && [ ! -f "$HNC/data/rollback.observing" ] \
