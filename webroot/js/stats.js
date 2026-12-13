@@ -334,7 +334,8 @@ function loadUsageWindow(path, cache, days, force) {
   var key = path + '/' + days, stamp = new Date().toDateString(), c = cache[days], gen = api.writeGen;
   var old = usageWindowReads[key], dpi = path === '/api/dpi_history';
   if (!force && old && old.gen === gen && old.stamp === stamp) return old.promise;
-  var ttl = dpi ? 300000 : 60000;
+  var ttl = dpi ? 300000 : path === '/api/dpi_unknown' ? 120000 : 60000;
+  if (!dpi && c && c.d && /^(partial|unavailable)$/.test(c.d.history_status)) ttl = 15000;
   if (dpi && c && c.d && (c.d.history_status !== 'available' || !(c.d.sample_count > 0))) ttl = 15000;
   if (c && !force && c.dk === stamp && Date.now() >= c.at && Date.now() - c.at < ttl) return Promise.resolve(c.d);
   var slot = usageWindowReads[key] = { gen: gen, stamp: stamp };
@@ -350,22 +351,41 @@ function loadUsageWindow(path, cache, days, force) {
     cache[days] = { at: Date.now(), dk: stamp, d: r };
     return r;
   };
-  slot.promise = api.get(path, { days: days }, { timeout: 12000 }).then(function (r) { return save(r); },
-    function (e) { return save(null, errText(e)); });
+  slot.promise = api.get(path, { days: days }, { timeout: path === '/api/dpi_unknown' ? 10000 : 12000 }).then(function (r) { return save(r); },
+    function (e) { return save(null, path === '/api/dpi_unknown' && e && e.status === 404 ? '当前后端还不支持（需要新版 hnc_httpd）' : errText(e)); });
   return slot.promise;
 }
 function loadAppUsage(days, force) {
   return loadUsageWindow('/api/app_usage', S.appUsage, days, force);
 }
+// 三个接口使用同一历史来源。readable 只说明此刻能否读连接表，不抹去已保存的历史。
+function appHistoryReading(r) {
+  var status = r && r.history_status;
+  var reasons = { aliases_unavailable: '设备归属不可用', invalid_day: '日期记录异常', read_failed: '历史读取失败' };
+  var reason = r && Object.prototype.hasOwnProperty.call(reasons, r.history_reason) ? ' · ' + reasons[r.history_reason] : '';
+  if (!r || r.ok === false || (status && !/^(available|partial|empty)$/.test(status))) {
+    return { unavailable: true, note: '应用历史不可用' + reason };
+  }
+  if (status === 'empty') return { empty: true, note: '暂无应用历史样本' };
+  if (status === 'partial') return { partial: true, note: '部分记录 · 仅汇总已读取的样本' + reason };
+  return {};
+}
 /* 按应用的真实流量(横条): 未识别 / 局域网 / SDK·CDN 用灰色, 真应用彩色 */
 function appUsageBars(r, max) {
+  var history = appHistoryReading(r);
+  var note = history.note ? '<div class="note' + (history.empty ? '' : ' warn') + '">' + esc(history.note) + '</div>' : '';
+  if (history.unavailable || history.empty) return note;
+  if (r.readable === false) {
+    if (!r.history_status) return '<div class="note warn">读不到内核连接表，按应用统计不可用（总量统计不受影响）</div>';
+    note += '<div class="note warn">当前连接表不可读，仅显示已保存的历史。</div>';
+  }
   var apps = (r.by_app || []).map(function (a) { return { id: a.id, n: a.name || a.id, v: num(a.up) + num(a.down), t: num(a.active_sec), inf: num(a.inferred_bytes), gray: a.id === '_unknown' || a.id === '_local' || a.sdk }; });
   var tot = num(r.total_up) + num(r.total_down);
-  if (!tot) return '';
+  if (!tot) return note;
   var top = apps.slice(0, max || 8), rest = sum(apps.slice(max || 8), function (a) { return a.v; }); if (rest > 0) top.push({ id: '_rest', n: '其他', v: rest, gray: true });
   var mx = Math.max.apply(null, top.map(function (a) { return a.v; }).concat([1])), unk = apps.filter(function (a) { return a.n === '未识别'; })[0], pal = activeHistColors();
-  return '<div class="note" style="margin-bottom:6px;color:var(--text-2)" data-mkey="aub-sum">合计 ↓ ' + bytes(r.total_down) + ' · ↑ ' + bytes(r.total_up) + (unk ? ' · 未识别占 ' + Math.round(unk.v / tot * 100) + '%' : '') + (num(r.inferred_bytes) > 0 ? ' · 其中 ' + bytes(r.inferred_bytes) + ' 为推测归属' : '') + '</div>' +
-    top.map(function (a, i) { return '<div class="hbar" data-mkey="aub:' + esc(a.id || a.n || i) + '"><span class="n" style="color:var(--text-1);font-weight:600"' + (a.id === TUNNEL_ID ? ' title="VPN/代理隧道：隧道里的应用看不到，按协议特征归到这里"' : '') + '>' + appNmH(a.id, a.n) + '</span><span><i class="b" style="display:block;width:' + Math.max(2, a.v / mx * 100).toFixed(1) + '%;background:' + (a.gray ? 'var(--text-3)' : pal[i % 8]) + ';animation-delay:' + i * 40 + 'ms"></i></span><span class="v" style="color:var(--text-2)">' + bytes(a.v) + ' · ' + (a.v / tot * 100).toFixed(0) + '%' + (a.t >= 60 && !a.gray && a.id !== TUNNEL_ID ? '<small style="color:var(--text-2)">使用 ' + fmtDur(a.t) + '</small>' : '') + (a.inf > 0 ? '<small style="color:var(--text-2)" title="目的地址没有域名，按同一时刻建连的应用推测">含推测 ' + bytes(a.inf) + '</small>' : '') + '</span></div>'; }).join('');
+  return note + '<div class="note" style="margin-bottom:6px;color:var(--text-2)" data-mkey="aub-sum">' + (history.partial ? '已记录' : '合计') + ' ↓ ' + bytes(r.total_down) + ' · ↑ ' + bytes(r.total_up) + (unk && !history.partial ? ' · 未识别占 ' + Math.round(unk.v / tot * 100) + '%' : '') + (num(r.inferred_bytes) > 0 ? ' · 其中 ' + bytes(r.inferred_bytes) + ' 为推测归属' : '') + '</div>' +
+    top.map(function (a, i) { return '<div class="hbar" data-mkey="aub:' + esc(a.id || a.n || i) + '"><span class="n" style="color:var(--text-1);font-weight:600"' + (a.id === TUNNEL_ID ? ' title="VPN/代理隧道：隧道里的应用看不到，按协议特征归到这里"' : '') + '>' + appNmH(a.id, a.n) + '</span><span><i class="b" style="display:block;width:' + Math.max(2, a.v / mx * 100).toFixed(1) + '%;background:' + (a.gray ? 'var(--text-3)' : pal[i % 8]) + ';animation-delay:' + i * 40 + 'ms"></i></span><span class="v" style="color:var(--text-2)">' + bytes(a.v) + (history.partial ? '' : ' · ' + (a.v / tot * 100).toFixed(0) + '%') + (a.t >= 60 && !a.gray && a.id !== TUNNEL_ID ? '<small style="color:var(--text-2)">使用 ' + fmtDur(a.t) + '</small>' : '') + (a.inf > 0 ? '<small style="color:var(--text-2)" title="目的地址没有域名，按同一时刻建连的应用推测">含推测 ' + bytes(a.inf) + '</small>' : '') + '</span></div>'; }).join('');
 }
 function paintStatsApps() {
   var el = $('#st-apps'); if (!el) return;
@@ -374,7 +394,6 @@ function paintStatsApps() {
   if (!c) { morph(el, '<div class="note">加载中…</div>'); return; }
   var r = c.d;
   if (!r) { morph(el, '<div class="note err">' + esc(c.err || '加载失败') + '</div>'); return; }
-  if (r.readable === false) { morph(el, '<div class="note warn">读不到内核连接表，按应用统计不可用（总量统计不受影响）</div>'); return; }
   var h = appUsageBars(r, 8);
   morph(el, h || '<div class="note">' + (r.acct === false ? '内核连接字节计数还没打开，已尝试打开，新连接开始计入' : '这段时间还没有按应用统计的流量记录') + '</div>');
 }
@@ -481,7 +500,7 @@ function loadDpiHist(days, force) {
 // DPI 历史只含可见的握手样本。完整性、样本数与实际业务流量分别判断。
 function dpiHistoryReading(r) {
   var status = r && r.history_status;
-  var reasons = { writer_failed: '采集器写入异常', read_failed: '历史读取失败', invalid_row: '部分记录异常', truncated: '数据被截断' };
+  var reasons = { aliases_unavailable: '设备归属不可用', writer_failed: '采集器写入异常', read_failed: '历史读取失败', invalid_row: '部分记录异常', truncated: '数据被截断' };
   var reason = r && Object.prototype.hasOwnProperty.call(reasons, r.history_reason) ? ' · ' + reasons[r.history_reason] : '';
   var missing = { warn: true, note: 'DPI 历史暂不可用' + reason };
   if (!r || r.ok === false || (status && !/^(available|partial|empty)$/.test(status))) return missing;
@@ -726,21 +745,23 @@ function paintDpi() {
 /* 未识别流量(按字节) —— 连接表里没被规则库认出来的域名 / IP */
 S.dpiUnk = {};
 function loadDpiUnk(days, force) {
-  var c = S.dpiUnk[days], dk = new Date().toDateString();
-  if (c && !force && c.dk === dk && Date.now() - c.at < 120000) return Promise.resolve(c);
-  return api.get('/api/dpi_unknown', { days: days }, { timeout: 10000 }).then(function (r) { S.dpiUnk[days] = { at: Date.now(), dk: dk, r: r }; })
-    .catch(function (e) { S.dpiUnk[days] = { at: Date.now(), dk: dk, err: e && e.status === 404 ? '当前后端还不支持（需要新版 hnc_httpd）' : errText(e) }; });
+  return loadUsageWindow('/api/dpi_unknown', S.dpiUnk, days, force);
 }
 function paintUnkTraffic() {
   var el = $('#dpi-unk2'); if (!el) return;
   var c = S.dpiUnk[S.dpiDays];
   if (!c) { morph(el, '<div class="empty">加载中…</div>'); return; }
   if (c.err) { morph(el, '<div class="note" style="padding:12px 14px">' + esc(c.err) + '</div>'); return; }
-  var r = c.r || {}, items = (r.items || []).slice(0, 20), tot = num(r.total_unknown_bytes), tb = num(r.tunnel_bytes), ib = num(r.inferred_bytes);
+  var r = c.d || c.r, history = appHistoryReading(r);
+  var note = history.note ? '<div class="note' + (history.empty ? '' : ' warn') + '" style="padding:10px 14px">' + esc(history.note) + '</div>' : '';
+  if (history.unavailable || history.empty) { morph(el, note); return; }
+  var items = (r.items || []).slice(0, 20), tot = num(r.total_unknown_bytes), tb = num(r.tunnel_bytes), ib = num(r.inferred_bytes);
   // 已从「未识别」里分出去的两块 —— VPN/代理隧道、共现推断
   var split = tb > 0 || ib > 0 ? '<div class="note" style="padding:10px 14px 0">另有 ' + [tb > 0 ? '<b>' + bytes(tb) + '</b> 已归为 ' + ico('tunnel', 'tun-i') + 'VPN 隧道' : '', ib > 0 ? '<b>' + bytes(ib) + '</b> 为推测归属（按同一时刻建连的应用）' : ''].filter(Boolean).join('、') + '，不算在未识别里</div>' : '';
+  split = note + split;
+  if (history.partial && !items.length && !tot) { morph(el, split); return; }
   if (!items.length) { morph(el, split + '<div class="empty">' + (tot ? '有 ' + bytes(tot) + ' 未识别流量，但没记下去向' : '这段时间暂无未识别流量记录') + '</div>'); return; }
-  morph(el, split + '<div class="note" style="padding:10px 14px 0">' + ({ 1: '今日', 3: '近 3 天', 7: '近 7 天' }[S.dpiDays] || '') + '未识别共 ' + bytes(tot) + ' · 下面是最多的 ' + items.length + ' 个去向</div>' +
+  morph(el, split + '<div class="note" style="padding:10px 14px 0">' + ({ 1: '今日', 3: '近 3 天', 7: '近 7 天' }[S.dpiDays] || '') + (history.partial ? '已记录未识别 ' : '未识别共 ') + bytes(tot) + ' · 下面是最多的 ' + items.length + ' 个去向</div>' +
     items.map(function (u) {
       var ds = devNames(u.macs || []);
       return '<div class="client unk2" data-mkey="unk2:' + esc(u.name_or_ip) + '"><div class="top"><span class="nm">' + esc(u.name_or_ip) + '</span><span class="pill-count">' + bytes(u.bytes) + '</span></div>' +
@@ -754,16 +775,20 @@ function paintDpiHist() {
   // 优先用连接表的真实按应用流量; 还没有累计数据时才退回 DPI 历史(只含握手包, 偏小)
   var au = S.appUsage[S.dpiDays], ar = au && au.d;
   var c = S.dpiHist[S.dpiDays], r = c && c.d, view = dpiHistoryReading(r);
-  if (ar && ar.ok !== false && ar.readable !== false && num(ar.total_up) + num(ar.total_down) > 0) {
-    var hrs0 = ar.by_hour || [], hm0 = Math.max.apply(null, hrs0.map(function (h) { return num(h.up) + num(h.down); }).concat([1]));
+  var history = appHistoryReading(ar);
+  if (ar && !history.unavailable && !history.empty && (ar.readable !== false || ar.history_status) && num(ar.total_up) + num(ar.total_down) > 0) {
+    var hrs0 = history.partial ? [] : ar.by_hour || [], hm0 = Math.max.apply(null, hrs0.map(function (h) { return num(h.up) + num(h.down); }).concat([1]));
     morph(el, appUsageBars(ar, 7) + (S.dpiDays === 1 && hrs0.length ? '<div class="note" style="margin-top:10px" data-mkey="dh-hr-lbl">按小时分布</div><div class="mini-bars" data-mkey="dh-hr-bars">' + hrs0.map(function (h, i) { var v = num(h.up) + num(h.down); return '<i data-mkey="mb:' + i + '" title="' + i + ':00 · ' + bytes(v) + '" style="height:' + Math.max(1.5, v / hm0 * 100).toFixed(1) + '%;animation-delay:' + i * 15 + 'ms"></i>'; }).join('') + '</div><div class="mini-axis" data-mkey="dh-hr-ax"><span>0</span><span>6</span><span>12</span><span>18</span><span>23</span></div>' : '') +
       '<div class="note" style="margin-top:8px" data-mkey="dh-src-note">内核连接表可见流量</div>' +
       (c && (view.warn || c.err) ? '<div class="note warn">' + esc(c.err ? 'DPI 历史读取失败 · ' + c.err : view.note) + '</div>' : ''));
     return;
   }
-  if (!c) { morph(el, '<div class="note">加载中…</div>'); return; }
-  if (!r) { morph(el, '<div class="note err">' + esc(c.err || '加载失败') + '</div>'); return; }
-  var note = '<div class="note' + (view.warn ? ' warn' : '') + '">' + esc(view.note) + '</div>';
+  // 切换到 DPI 握手样本时保留连接表历史的缺失原因。
+  var reason = au && (au.err || history.note);
+  var prior = reason ? '<div class="note' + (history.empty ? '' : ' warn') + '">按应用流量 · ' + esc(reason) + '</div>' : '';
+  if (!c) { morph(el, prior + '<div class="note">加载中…</div>'); return; }
+  if (!r) { morph(el, prior + '<div class="note err">' + esc(c.err || '加载失败') + '</div>'); return; }
+  var note = prior + '<div class="note' + (view.warn ? ' warn' : '') + '">' + esc(view.note) + '</div>';
   if (!view.total) { morph(el, note); return; }
   var apps = view.apps.map(function (a) { return { id: a.app_id || a.id, n: a.name || a.app_id || '未知', v: a.rx + a.tx }; }).sort(function (a, b) { return b.v - a.v; });
   var tot = view.total;
