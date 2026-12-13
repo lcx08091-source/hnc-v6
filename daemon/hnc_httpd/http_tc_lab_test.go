@@ -1,0 +1,313 @@
+//go:build linux && hnc_kernel_vm
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+)
+
+// 只测试完全隔离的 QEMU 来宾。TC、veth、IFB、防火墙、HTTP 和数据传输均走实际路径。
+// 设备发现使用固定配置，不能代表 Android 热点、无线固件或硬件卸载。
+const labAddr = "192.168.43.5:19091"
+const labMAC = "02:5a:00:00:00:05"
+
+func requireHTTPLab(t *testing.T) {
+	t.Helper()
+	data, err := os.ReadFile("/proc/cmdline")
+	outer, _ := os.Readlink("/proc/1/ns/net")
+	inner, _ := os.Readlink("/proc/self/ns/net")
+	if err != nil || os.Getenv("HNC_HTTP_LAB") != "1" || !strings.Contains(string(data), "hnc_tc_lab=1") || inner == "" || outer == inner {
+		t.Skip("requires test/sim/run_http_tc_lab.sh in the dedicated QEMU guest")
+	}
+}
+
+// 传输结束后由接收端确认，测速区间包括接收时间，排除 TCP 本地缓冲的假吞吐。
+func TestHTTPTCPeer(t *testing.T) {
+	requireHTTPLab(t)
+	if os.Getenv("HNC_LAB_PEER") != "1" {
+		t.Skip("helper")
+	}
+	tcp, err := net.Listen("tcp4", labAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcp.Close()
+	udp, err := net.ListenPacket("udp4", labAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	go func() {
+		var buffer [64]byte
+		for {
+			n, addr, err := udp.ReadFrom(buffer[:])
+			if err != nil {
+				return
+			}
+			if n == 1 {
+				if _, err = udp.WriteTo(buffer[:n], addr); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	fmt.Println("PEER_READY")
+	for {
+		c, e := tcp.Accept()
+		if e != nil {
+			t.Fatal(e)
+		}
+		_ = c.SetDeadline(time.Now().Add(30 * time.Second))
+		var h [5]byte
+		if _, e = io.ReadFull(c, h[:]); e != nil {
+			t.Fatal(e)
+		}
+		count := int(binary.BigEndian.Uint32(h[1:]))
+		if count < 1 || count > 4<<20 {
+			t.Fatal("peer: unexpected transfer size", count)
+		}
+		switch h[0] {
+		case 'D':
+			_, e = io.CopyN(io.Discard, c, int64(count))
+			if e == nil {
+				_, e = c.Write([]byte{'K'})
+			}
+		case 'U':
+			_, e = c.Write(make([]byte, count))
+		default:
+			t.Fatal("bad transfer direction")
+		}
+		c.Close()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+}
+
+func labTransfer(t *testing.T, direction byte, size int) float64 {
+	t.Helper()
+	conn, e := net.DialTimeout("tcp4", labAddr, 3*time.Second)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(25 * time.Second))
+	var h [5]byte
+	h[0] = direction
+	binary.BigEndian.PutUint32(h[1:], uint32(size))
+	start := time.Now()
+	if _, e = conn.Write(h[:]); e != nil {
+		t.Fatal(e)
+	}
+	if direction == 'D' {
+		if _, e = conn.Write(make([]byte, size)); e != nil {
+			t.Fatal(e)
+		}
+		ack := []byte{0}
+		if _, e = io.ReadFull(conn, ack); e != nil || ack[0] != 'K' {
+			t.Fatalf("down transfer verification err=%v ack=%q", e, ack)
+		}
+	} else if _, e = io.CopyN(io.Discard, conn, int64(size)); e != nil {
+		t.Fatal(e)
+	}
+	span := time.Since(start)
+	rate := float64(size*8) / span.Seconds() / 1e6
+	t.Logf("TCP %c bytes=%d elapsed=%s delivered=%.3f Mbps", direction, size, span, rate)
+	return rate
+}
+func labMedianRTT(t *testing.T, loss bool) time.Duration {
+	t.Helper()
+	c, err := net.DialTimeout("udp4", labAddr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var times []time.Duration
+	for i := 0; i < 9; i++ {
+		start := time.Now()
+		timeout := time.Second
+		if loss {
+			timeout = 250 * time.Millisecond
+		}
+		_ = c.SetDeadline(start.Add(timeout))
+		if _, err = c.Write([]byte{byte(i)}); err != nil {
+			t.Fatal(err)
+		}
+		var b [2]byte
+		n, err := c.Read(b[:])
+		if err != nil {
+			if x, ok := err.(net.Error); loss && ok && x.Timeout() {
+				continue
+			}
+			t.Fatal(err)
+		}
+		if n != 1 || b[0] != byte(i) {
+			t.Fatal("invalid echo", n, b)
+		}
+		times = append(times, time.Since(start))
+	}
+	t.Logf("UDP received=%d/9 rtt=%s", len(times), times)
+	if loss {
+		if len(times) != 0 {
+			t.Fatal("100% loss allowed packets")
+		}
+		return 0
+	}
+	if len(times) != 9 {
+		t.Fatal("lost UDP packet without simulated loss")
+	}
+	sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
+	return times[len(times)/2]
+}
+
+func TestHTTPTCKernel(t *testing.T) {
+	requireHTTPLab(t)
+	dir := os.Getenv("HNC_DIR")
+	if dir != "/data/local/hnc" || !useNativeDataplane(dir) {
+		t.Fatal("invalid lab", dir)
+	}
+	writeFileT(t, filepath.Join(dir, "run", "local_admin.secret"), testAdminHexSecret+"\n")
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	peer := exec.CommandContext(ctx, "ip", "netns", "exec", "peer", "/lab.test", "-test.run", "^TestHTTPTCPeer$", "-test.timeout", "4m")
+	peer.Env = append(os.Environ(), "HNC_LAB_PEER=1")
+	peer.Stderr = os.Stderr
+	out, err := peer.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := peer.Start(); e != nil {
+		t.Fatal(e)
+	}
+	defer func() { _ = peer.Process.Kill(); _ = peer.Wait() }()
+	ready, e := bufio.NewReader(out).ReadString('\n')
+	if e != nil || strings.TrimSpace(ready) != "PEER_READY" {
+		t.Fatal("cannot start peer", ready, e)
+	}
+	s := newServer(dir)
+	s.signalCtl = nil
+	server := httptest.NewServer(s.handler())
+	defer server.Close()
+	client := server.Client()
+	client.Timeout = 40 * time.Second
+	request := func(path string, body []byte, dst any) {
+		t.Helper()
+		method := "GET"
+		if body != nil {
+			method = "POST"
+		}
+		req, e := http.NewRequestWithContext(ctx, method, server.URL+path, bytes.NewReader(body))
+		if e != nil {
+			t.Fatal(e)
+		}
+		req.Header.Set("X-HNC-Local-Admin", testAdminHexSecret)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-HNC-CSRF", "1")
+		resp, e := client.Do(req)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer resp.Body.Close()
+		b, e := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if e != nil || resp.StatusCode != 200 || json.Unmarshal(b, dst) != nil {
+			t.Fatalf("request %s %s: HTTP %d %s error %v", path, body, resp.StatusCode, b, e)
+		}
+	}
+	act := func(name string, pairs ...string) actionResp {
+		t.Helper()
+		params := map[string]string{"mac": labMAC}
+		for i := 0; i < len(pairs); i += 2 {
+			params[pairs[i]] = pairs[i+1]
+		}
+		body, _ := json.Marshal(map[string]any{"action": name, "params": params})
+		var a actionResp
+		request("/api/action", body, &a)
+		t.Logf("HTTP %s %v => %+v", name, pairs, a)
+		if !a.OK || a.Status == actionStatusPartial || a.Status == actionStatusFailed || a.Status == actionStatusUnsupported {
+			t.Fatalf("incomplete operation %+v", a)
+		}
+		return a
+	}
+	inspect := func(want string) DataplaneDeviceEntry {
+		t.Helper()
+		var r DataplaneVerifyReport
+		request("/api/dataplane_verify", nil, &r)
+		if !r.OK || !r.HotspotActive || r.Iface != "wlan2" || len(r.Devices) != 1 || r.Devices[0].Verdict != want {
+			t.Fatalf("diagnostic expected %s got %+v", want, r)
+		}
+		d := r.Devices[0]
+		t.Logf("REPORT %s/%s d=%d u=%d kernel=%d/%d", d.Verdict, d.ReasonCode, d.DownDeltaBytes, d.UpDeltaBytes, d.DownKernelCeilKbps, d.UpKernelCeilKbps)
+		return d
+	}
+	base := labMedianRTT(t, false)
+	freeDown := labTransfer(t, 'D', 512<<10)
+	freeUp := labTransfer(t, 'U', 512<<10)
+	if freeDown < 4 || freeUp < 2 {
+		t.Fatalf("baseline insufficient %.3f/%.3f", freeDown, freeUp)
+	}
+	act("rule_set", "rate_down", "2mbit", "rate_up", "1mbit")
+	d := inspect("idle")
+	if d.DownKernelCeilKbps != 2000 || d.UpKernelCeilKbps != 1000 || d.ReasonCode != "baseline" {
+		t.Fatalf("wrong rate or baseline %+v", d)
+	}
+	down := labTransfer(t, 'D', 768<<10)
+	up := labTransfer(t, 'U', 512<<10)
+	if down < 1.4 || down > 2.3 || up < .7 || up > 1.15 {
+		t.Fatalf("rates outside delivered bounds %.3f/%.3f", down, up)
+	}
+	d = inspect("hit")
+	if d.DownDeltaBytes < 768<<10 || d.UpDeltaBytes < 512<<10 {
+		t.Fatal("incomplete counters", d)
+	}
+	act("delay_set", "delay_ms", "101", "jitter_ms", "0", "loss_pct", "0")
+	inspect("idle")
+	added := labMedianRTT(t, false) - base
+	if added < 85*time.Millisecond || added > 145*time.Millisecond {
+		t.Fatalf("target 101ms additional RTT, observed %v", added)
+	}
+	act("delay_set", "delay_ms", "120", "jitter_ms", "15", "loss_pct", "0")
+	inspect("idle")
+	if med := labMedianRTT(t, false) - base; med < 70*time.Millisecond || med > 180*time.Millisecond {
+		t.Fatalf("jitter median %v", med)
+	}
+	act("delay_set", "delay_ms", "0", "jitter_ms", "0", "loss_pct", "100")
+	inspect("idle")
+	labMedianRTT(t, true)
+	if r := act("rule_sqm", "enabled", "true"); r.Status != actionStatusPendingSync {
+		t.Fatalf("SQM should wait: %+v", r)
+	}
+	act("delay_clear")
+	inspect("idle")
+	if med := labMedianRTT(t, false) - base; med > 40*time.Millisecond {
+		t.Fatalf("RTT did not recover: %v", med)
+	}
+	act("rule_sqm", "enabled", "false")
+	act("rule_clear")
+	if after := labTransfer(t, 'D', 512<<10); after < 4 {
+		t.Fatalf("stale download rate %.3f", after)
+	}
+	if after := labTransfer(t, 'U', 512<<10); after < 2 {
+		t.Fatalf("stale upload rate %.3f", after)
+	}
+	var r DataplaneVerifyReport
+	request("/api/dataplane_verify", nil, &r)
+	if !r.OK || len(r.Devices) != 0 || r.Summary.OverallStatus != "ok" {
+		t.Fatalf("still controlled: %+v", r)
+	}
+}
