@@ -16,13 +16,15 @@ import (
 // 在发布派生文件前标记 pending。即使进程在写 flat 后中断，下一轮仍能补执行。
 // 不把 MAC / 域名复制进标记，摘要只用于检查配置或派生文件是否已经换代。
 type filterSync struct {
-	Target    string `json:"target"`
-	Source    string `json:"source"`
-	State     string `json:"state"`
-	HadConfig bool   `json:"config,omitempty"`
-	HadApps   bool   `json:"app_controls,omitempty"`
-	Attempts  int    `json:"attempts,omitempty"`
-	At        int64  `json:"ts,omitempty"`
+	Iface      string          `json:"iface,omitempty"`
+	ActiveApps map[string]bool `json:"active_apps,omitempty"`
+	Target     string          `json:"target"`
+	Source     string          `json:"source"`
+	State      string          `json:"state"`
+	HadConfig  bool            `json:"config,omitempty"`
+	HadApps    bool            `json:"app_controls,omitempty"`
+	Attempts   int             `json:"attempts,omitempty"`
+	At         int64           `json:"ts,omitempty"`
 }
 
 const (
@@ -39,7 +41,7 @@ func filterDigest(parts ...[]byte) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 func lastFilterSync(dir, name string) filterSync {
-	raw, _, err := readBackupRegular(filepath.Join(dir, "run", name), 2048)
+	raw, _, err := readBackupRegular(filepath.Join(dir, "run", name), 32<<10)
 	var v filterSync
 	if err != nil || json.Unmarshal(raw, &v) != nil {
 		return filterSync{}

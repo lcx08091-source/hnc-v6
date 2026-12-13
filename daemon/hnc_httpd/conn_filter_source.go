@@ -104,7 +104,47 @@ func (x connSources) unchanged(dir string) bool {
 	return err == nil && bytes.Equal(a, x.appData)
 }
 
-func (x connSources) digest() string { return filterDigest(x.blockData, x.appData) }
+func (x connSources) digest() string {
+	// 模拟设备只产生展示配置，不得让模拟操作改写真机的核验结论。
+	var real appControlsFile
+	for _, it := range x.apps.TimeLimits {
+		if !dpiCtlSkipMAC(it.MAC) {
+			real.TimeLimits = append(real.TimeLimits, it)
+		}
+	}
+	for _, it := range x.apps.CategoryBlocks {
+		if !dpiCtlSkipMAC(it.MAC) {
+			real.CategoryBlocks = append(real.CategoryBlocks, it)
+		}
+	}
+	data, _ := json.Marshal(real)
+	return filterDigest(x.blockData, data)
+}
+
+func appEvidenceKey(mac, source, ref string) string {
+	return filterDigest([]byte(mac), []byte(source), []byte(ref))[:32]
+}
+
+func derivedEvidence(f connBlockFile) map[string]bool {
+	// 只记录本次真正展开出规则的应用/类别。每个来源只保留一个摘要。
+	keys := map[string]bool{}
+	type target struct{ mac, source, ref string }
+	var last target
+	for _, it := range f.Items {
+		if it.Source != connBlockSrcCategory && it.Source != connBlockSrcAppTime {
+			continue
+		}
+		key := target{it.MAC, it.Source, it.Ref}
+		if key != last {
+			keys[appEvidenceKey(key.mac, key.source, key.ref)] = true
+			last = key
+		}
+	}
+	return keys
+}
+func (v filterSync) matchesSource(dir string, x connSources) bool {
+	return v.State == actionStepVerified && v.Source == x.digest() && v.Iface == readHotspotIfaceName(dir)
+}
 
 func (s *server) effectiveBlocks(x connSources, now time.Time) connBlockFile {
 	f := connBlockFile{Items: make([]connBlock, 0, len(x.blocks.Items))}
@@ -130,11 +170,18 @@ func (s *server) blocksForAPI(mac string, now time.Time) ([]connBlock, bool, boo
 		return nil, false, true
 	}
 	var out []connBlock
-	for _, it := range s.effectiveBlocks(x, now).Items {
+	all := s.effectiveBlocks(x, now)
+	for _, it := range all.Items {
 		if it.MAC == mac {
 			out = append(out, it)
 		}
 	}
-	pending := prev.State != "" && (prev.State != actionStepVerified || prev.Source != x.digest()) || prev.State == "" && len(out) > 0
+	pending := !prev.matchesSource(s.hncDir, x) && (prev.State != "" || len(out) > 0)
+	if !pending && prev.State == actionStepVerified {
+		// 反查表会在两次后台同步之间先变化。新展开的地址仍是期望目标，无法证明已封锁。
+		ips := []byte(joinLines(s.expandConnBlocks(all)))
+		dns := []byte(joinLines(expandConnBlockDomains(all)))
+		pending = prev.Target != filterDigest(ips, dns, []byte(prev.Iface))
+	}
 	return out, true, pending
 }

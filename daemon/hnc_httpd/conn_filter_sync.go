@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,15 +104,16 @@ func (s *server) syncConnFilters(x connSources, prev filterSync, force bool) act
 		return filterRejected("read failed", "缺少生成现有规则的配置，保留旧封锁")
 	}
 	same := bytes.Equal(old, flat) && bytes.Equal(oldDNS, dnsFlat)
-	target := filterDigest(flat, dnsFlat, []byte(readHotspotIfaceName(dir)))
-	rec := filterSync{HadConfig: x.blockData != nil, HadApps: x.appData != nil, Source: x.digest(), Target: target, State: actionStepUnknown, Attempts: 1}
+	iface := readHotspotIfaceName(dir)
+	target := filterDigest(flat, dnsFlat, []byte(iface))
+	rec := filterSync{ActiveApps: derivedEvidence(f), Iface: iface, HadConfig: x.blockData != nil, HadApps: x.appData != nil, Source: x.digest(), Target: target, State: actionStepUnknown, Attempts: 1}
 	if prev.Target == target {
 		rec.Attempts = min(8, max(0, prev.Attempts)+1)
 	}
 	if !force && same {
 		switch {
 		case prev.Target == target && prev.State == actionStepVerified, prev.State == "" && len(flat) == 0 && len(dnsFlat) == 0:
-			if prev.State != "" && prev.Source != rec.Source {
+			if prev.State != "" && (prev.Source != rec.Source || !maps.Equal(prev.ActiveApps, rec.ActiveApps)) {
 				rec.State, rec.Attempts, rec.At = prev.State, 0, prev.At
 				if err := rec.store(dir, connSyncFile); err != nil {
 					return connFileFail(err)

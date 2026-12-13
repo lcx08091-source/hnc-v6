@@ -1188,9 +1188,33 @@ func actionCategoryBlockSet(s *server, p map[string]string) actionResp {
 
 // appControlsByMAC mac → {"app_time_limits":[...], "category_blocks":[...]}(只含有配置的设备)
 func (s *server) appControlsByMAC(now time.Time) map[string]map[string]interface{} {
-	ctl := loadAppControls(s.hncDir)
+	items, _, _ := s.appControlsView(now)
+	return items
+}
+
+// 设备与时长页面共用一次来源快照和上次同步回执。达到时长上限、
+// 匹配应用目录、实际展开出规则、下发成功是四个不同的状态。
+func (s *server) appControlsView(now time.Time) (map[string]map[string]interface{}, bool, bool) {
+	prev := lastFilterSync(s.hncDir, connSyncFile)
+	x, err := readConnSources(s.hncDir, prev)
+	if err != nil {
+		return nil, false, true
+	}
+	ctl := x.apps
+	current := prev.matchesSource(s.hncDir, x)
+	pending := prev.HadApps && !current
 	if len(ctl.TimeLimits) == 0 && len(ctl.CategoryBlocks) == 0 {
-		return nil
+		return nil, true, pending
+	}
+	enforced := func(mac, source, ref string, should bool) bool {
+		if dpiCtlSkipMAC(mac) {
+			return false
+		}
+		matched := prev.ActiveApps[appEvidenceKey(mac, source, ref)]
+		if matched != should || should && !current {
+			pending = true
+		}
+		return should && current && matched
 	}
 	cat := loadAppCatalogWithUserRules(s.hncDir, now)
 	used := aliasUsedKeys(s.hncDir, appTimeUsedToday(now))
@@ -1217,7 +1241,7 @@ func (s *server) appControlsByMAC(now time.Time) map[string]map[string]interface
 		exhausted := l.Minutes > 0 && u >= l.Minutes*60
 		it := map[string]interface{}{"app_id": l.AppID, "name": name, "category": category,
 			"minutes": l.Minutes, "used_sec": u, "used_min": u / 60, "exhausted": exhausted,
-			"enforced": exhausted && !dpiCtlSkipMAC(l.MAC)}
+			"enforced": enforced(l.MAC, connBlockSrcAppTime, l.AppID, exhausted)}
 		if dpiCtlSkipMAC(l.MAC) {
 			it["sim"] = true
 		}
@@ -1230,9 +1254,13 @@ func (s *server) appControlsByMAC(now time.Time) map[string]map[string]interface
 		m := get(cb.MAC)
 		m["category_blocks"] = append(m["category_blocks"].([]map[string]interface{}), map[string]interface{}{
 			"category": cb.Category, "app_count": len(cat.byCat[cb.Category]), "ts": cb.Ts,
-			"enforced": !dpiCtlSkipMAC(cb.MAC)})
+			"enforced": enforced(cb.MAC, connBlockSrcCategory, cb.Category, true)})
 	}
-	return out
+	for _, row := range out {
+		row["app_controls_available"] = true
+		row["app_controls_sync_pending"] = pending
+	}
+	return out, true, pending
 }
 
 // ─── 查询 API ──────────────────────────────────────────────────────────
@@ -1379,7 +1407,9 @@ func (s *server) apiAppTime(w http.ResponseWriter, r *http.Request) {
 		resp["sim_included"] = true
 	}
 	if mac != "" {
-		c := s.appControlsByMAC(now)[mac]
+		controls, available, pending := s.appControlsView(now)
+		resp["app_controls_available"], resp["app_controls_sync_pending"] = available, pending
+		c := controls[mac]
 		if c == nil {
 			c = map[string]interface{}{"app_time_limits": []map[string]interface{}{}, "category_blocks": []map[string]interface{}{}}
 		}
