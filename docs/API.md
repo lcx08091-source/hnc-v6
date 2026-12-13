@@ -2067,6 +2067,7 @@ GET `/api/encdns`:
 - `/api/devices[].traffic_type {type, label, confidence(0–1), since}`,`type` ∈ `video_stream | live_stream | video_call | voice_call | gaming | download | upload | browsing | background | unknown`。
 - `/api/devices[].fg {state(active|paused|idle|stale|unknown), app_id, name, category, confidence(0–100), since, reasons[], background:[{app_id,name,category,label}], label("正在用：X"), bg_label("后台：A、B"), score, tick_sec, coarse?, stale?, updated}`。
 - GET `/api/fg_timeline?mac=&days=1..8` → `{ok, mac, days, sessions:[{mac, app_id, name, category, start, end, sec, confidence, open}], by_app:[{app_id, name, category, fg_sec, fg_min, sessions, active_sec}], current}`。时间线按天存 `run/fg_timeline.YYYYMMDD.json`。`active_sec` 为按字节阈值算的时长(应用限时用的口径),仅作对照。
+  - RC3 只有在能核对当前设备归属且有有效观测时才返回实时前台。`current: null` 表示缺少实时判断，仍可读取历史，不能用设备卡片缓存回填。离线或归属失效后不再把历史段标为正在进行。
 
 ### 21.4 DNS 接管(可选,默认关)
 
