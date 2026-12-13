@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"path/filepath"
 	"time"
@@ -9,6 +10,27 @@ import (
 	"hnc.io/dpid/output"
 	"hnc.io/dpid/probe"
 )
+
+func resetHotspotSession(sw *output.Writer, tracker *shmRuntimeTracker) {
+	now := time.Now()
+	// 与独立 SHM/conntrack 更新同步，禁止上一轮扫描在清空后反向覆盖。
+	conntrackScanMu.Lock()
+	if tracker != nil {
+		tracker.resetIdle(true)
+		tracker.conntrackUpdatedUnix.Store(0)
+	}
+	err := sw.ResetHotspotEvidence(now)
+	conntrackScanMu.Unlock()
+	if flowLog != nil {
+		err = errors.Join(err, flowLog.ResetSession(now))
+	}
+	if err != nil {
+		log.Printf("WARN: reset previous hotspot evidence: %v", err)
+	}
+	if tracker != nil {
+		tracker.notifyPoke()
+	}
+}
 
 // 启动时缺少 AF_PACKET 或中途打开失败并不等于整个进程生命周期均不可用。
 // 非接口类错误固定冷却，避免权限长期拒绝时被高频 activity 通知绕过。

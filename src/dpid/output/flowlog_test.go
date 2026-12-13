@@ -108,3 +108,22 @@ func TestFlowLogFlush(t *testing.T) {
 		t.Fatalf("bad file: %+v", f)
 	}
 }
+
+func TestFlowLogDoesNotJoinOwnersOrDifferentNames(t *testing.T) {
+	l := testFlowLog(t)
+	now := time.Unix(1_800_000_000, 0)
+	record := func(mac, host string, sec int) {
+		l.Record(mac, "192.168.43.10", 44321, "203.0.113.1", 443, false, "t13d_x_y", []string{"h2"}, host, now.Add(time.Duration(sec)*time.Second))
+	}
+	record("aa:bb:cc:dd:ee:01", "first.example", 0)
+	record("aa:bb:cc:dd:ee:02", "first.example", 1)
+	record("aa:bb:cc:dd:ee:02", "next.example", 2)
+	record("aa:bb:cc:dd:ee:02", "next.example", 3)
+	if got := l.Snapshot(now.Add(3 * time.Second)); len(got) != 3 || got[1].MAC != "aa:bb:cc:dd:ee:02" || got[2].SNI != "next.example" || got[2].Ts != now.Unix()+3 {
+		t.Fatalf("five-tuple reuse collapsed independent clients: %+v", got)
+	}
+	record("aa:bb:cc:dd:ee:02", "future.example", 3600)
+	if got := l.Snapshot(now.Add(3 * time.Second)); len(got) != 3 {
+		t.Fatal("future timestamps were published")
+	}
+}

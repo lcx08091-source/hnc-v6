@@ -656,6 +656,12 @@ func main() {
 	statePath := filepath.Join(cfg.RunDir, stateFileName)
 	sw := output.NewWriter(statePath, version)
 	sw.SetModuleVersion(moduleVersion, versionCode)
+	ipNames := output.NewIPNameTable()
+	ipNames.SetPath(filepath.Join(cfg.RunDir, ipNameFileName))
+	sw.SetIPNameTable(ipNames)
+	flowLog = output.NewFlowLog()
+	flowLog.SetPath(filepath.Join(cfg.RunDir, flowLogFileName))
+	resetHotspotSession(sw, nil)
 
 	if reason := checkCrashLoop(cfg.RunDir); reason != "" {
 		log.Printf("ERROR: %s", reason)
@@ -767,9 +773,6 @@ func main() {
 	bumpStartCount(cfg.RunDir) // rc42: 持久 lifetime 启动计数, 供 /api/sla
 
 	// v5.13: IP→域名反查表提前初始化, 供 SHM conntrack KeepAlive、本机自抓包 DNS/HTTP 与主抓包共用。
-	ipNames := output.NewIPNameTable()
-	ipNames.SetPath(filepath.Join(cfg.RunDir, ipNameFileName))
-	sw.SetIPNameTable(ipNames) // v5.18: RecordFlow 域名兜底(取代 nDPI ip_to_host.json)
 	go flushEvery(ctx, 10*time.Second, "dpi_ipname", ipNames.Flush)
 
 	// v6.0.0 Vector: LeakGuard 明文隐私嗅探引擎 + 16KB 双槽 seqcount_latch 共享内存快照。
@@ -915,7 +918,6 @@ func main() {
 	// to consume. Holding the data only in memory and dumping on a clock tick
 	// keeps the file lock contention near zero.
 	if sw.IPAppMap != nil {
-		sw.IPAppMap.SetPath(filepath.Join(cfg.RunDir, "ip_app_map.json"))
 		go func() {
 			cur := ipAppMapFlushEvery(actReader.Get())
 			tk := time.NewTicker(cur)
@@ -1105,8 +1107,6 @@ func main() {
 	sw.SetDeviceIdentifier(devID)
 	go flushEvery(ctx, 15*time.Second, "dpi_devid", devID.Flush)
 	// v6.x DPI v2: 每连接 ClientHello 指纹(五元组 → JA4/ALPN/SNI 归类)
-	flowLog = output.NewFlowLog()
-	flowLog.SetPath(filepath.Join(cfg.RunDir, flowLogFileName))
 	go flushEvery(ctx, 10*time.Second, "dpi_flows", flowLog.Flush)
 
 	// v5.15: 未知应用发现器
@@ -1731,6 +1731,7 @@ func runCapture(
 		rebindWG.Wait()
 		attemptWG.Wait()
 		h.Close()
+		resetHotspotSession(sw, shmTracker)
 		if ctx.Err() != nil {
 			return nil
 		}

@@ -26,9 +26,11 @@ import (
 const (
 	DefaultFlowLogPath = "/data/local/hnc/run/dpi_flows.json"
 
-	flowLogMax      = 1024 // 环形缓冲上限(条)
-	flowLogMaxAge   = 600  // 秒: 只导出最近 10 分钟
-	flowLogDedupSec = 120  // 同五元组 + 同 JA4 在此窗口内视为同一连接
+	flowLogMax = 1024 // 环形缓冲上限(条)
+	// FlowLogMaxAgeSec 也是 httpd 重新载入五元组时的时效窗口。
+	FlowLogMaxAgeSec = 600
+	flowLogMaxAge    = FlowLogMaxAgeSec
+	flowLogDedupSec  = 120 // 同五元组 + 同 JA4 在此窗口内视为同一连接
 )
 
 // FlowRecord 一个 ClientHello(TLS 或 QUIC Initial)。
@@ -57,6 +59,7 @@ type FlowRecord struct {
 type flowLogFile struct {
 	Schema      int          `json:"schema"`
 	Boot        int64        `json:"boot"`
+	Session     int64        `json:"session"`
 	GeneratedAt int64        `json:"generated_at"`
 	Seq         int64        `json:"seq"`
 	Flows       []FlowRecord `json:"flows"`
@@ -64,15 +67,17 @@ type flowLogFile struct {
 
 // FlowLog 有界环形缓冲。
 type FlowLog struct {
-	mu    sync.Mutex
-	path  string
-	max   int
-	ring  []FlowRecord
-	next  int            // 下一个写入槽
-	idx   map[string]int // 五元组 key → 槽位(槽被覆盖时删除)
-	seq   int64
-	boot  int64
-	dirty bool
+	flushMu sync.Mutex
+	mu      sync.Mutex
+	path    string
+	max     int
+	ring    []FlowRecord
+	next    int            // 下一个写入槽
+	idx     map[string]int // 五元组 key → 槽位(槽被覆盖时删除)
+	seq     int64
+	boot    int64
+	session int64
+	dirty   bool
 	// classify 可替换(单测); 默认按规则库后缀归类
 	classify func(host string) (id, name, category string, ok bool)
 }
@@ -80,7 +85,7 @@ type FlowLog struct {
 func NewFlowLog() *FlowLog {
 	return &FlowLog{
 		path: DefaultFlowLogPath, max: flowLogMax, idx: make(map[string]int),
-		boot: time.Now().Unix(),
+		boot: time.Now().Unix(), session: time.Now().UnixNano(),
 		classify: func(host string) (string, string, string, bool) {
 			r, ok := classifyHost(host)
 			if !ok || r.ID == "" {
@@ -145,9 +150,11 @@ func (l *FlowLog) RecordQTP(mac, cip string, sport int, dip string, dport int, u
 	}
 	if i, ok := l.idx[key]; ok && i < len(l.ring) {
 		old := &l.ring[i]
-		if old.JA4 == ja4 && rec.Ts-old.Ts >= 0 && rec.Ts-old.Ts <= flowLogDedupSec {
+		if old.MAC == rec.MAC && old.SNI == rec.SNI && old.ALPN == rec.ALPN && old.QTP == rec.QTP &&
+			old.JA4 == ja4 && rec.Ts-old.Ts >= 0 && rec.Ts-old.Ts <= flowLogDedupSec {
 			if rec.Ts > old.Ts {
 				old.Ts = rec.Ts
+				l.dirty = true
 			}
 			return
 		}
@@ -194,7 +201,7 @@ func (l *FlowLog) snapshotLocked(now int64) []FlowRecord {
 	}
 	for k := 0; k < n; k++ {
 		r := l.ring[(start+k)%n]
-		if now-r.Ts > flowLogMaxAge {
+		if now-r.Ts > flowLogMaxAge || r.Ts > now+5 {
 			continue
 		}
 		out = append(out, r)
@@ -202,14 +209,28 @@ func (l *FlowLog) snapshotLocked(now int64) []FlowRecord {
 	return out
 }
 
+// ResetSession 在旧采集回调退出后调用。序列仍单调递增，旧客户端可继续读取。
+func (l *FlowLog) ResetSession(now time.Time) error {
+	l.mu.Lock()
+	l.session = max(l.session+1, now.UnixNano())
+	l.ring = nil
+	l.next = 0
+	clear(l.idx)
+	l.dirty = true
+	l.mu.Unlock()
+	return l.Flush(now)
+}
+
 // Flush 有新条目时原子写 JSON。
 func (l *FlowLog) Flush(now time.Time) error {
+	l.flushMu.Lock()
+	defer l.flushMu.Unlock()
 	l.mu.Lock()
 	if !l.dirty {
 		l.mu.Unlock()
 		return nil
 	}
-	out := flowLogFile{Schema: 1, Boot: l.boot, GeneratedAt: now.Unix(), Seq: l.seq, Flows: l.snapshotLocked(now.Unix())}
+	out := flowLogFile{Schema: 1, Boot: l.boot, Session: l.session, GeneratedAt: now.Unix(), Seq: l.seq, Flows: l.snapshotLocked(now.Unix())}
 	path := l.path
 	l.dirty = false
 	l.mu.Unlock()
