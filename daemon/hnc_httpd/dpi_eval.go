@@ -63,9 +63,10 @@ type evalSample struct {
 
 // dpiEvalQUICMethod v5.27 T2: QUIC 样本上的指纹指标。
 type dpiEvalQUICMethod struct {
-	Coverage float64 `json:"coverage"`
-	Accuracy float64 `json:"accuracy"`
-	Judged   int     `json:"judged"`
+	Coverage   float64 `json:"coverage"`
+	Accuracy   float64 `json:"accuracy"`
+	Judged     int     `json:"judged"`
+	AccuracyNA bool    `json:"accuracy_na,omitempty"`
 }
 
 // dpiEvalQUIC v5.27 T2: 只统计 quic=true 的样本, 对比「仅 JA4」与「JA4 + 传输参数」。
@@ -92,6 +93,7 @@ type dpiEvalByApp struct {
 	Truth      string  `json:"truth"`
 	Name       string  `json:"name"`
 	Samples    int     `json:"samples"`
+	Judged     int     `json:"judged"`
 	Coverage   float64 `json:"coverage"`
 	Accuracy   float64 `json:"accuracy"`
 	AccuracyNA bool    `json:"accuracy_na,omitempty"` // 没有标准答案(包名不在对照表), 只算覆盖率
@@ -481,6 +483,7 @@ func evalDPI(hncDir string, days int, now time.Time) dpiEvalResult {
 		st := *stat[m]
 		st.Coverage = ratio(st.Predicted, st.Samples)
 		st.Accuracy = ratio(st.Correct, st.Judged)
+		st.AccuracyNA = st.Judged == 0
 		if m == "owner" && ownerAccuracyNA {
 			st.AccuracyNA = true
 			st.Accuracy = 0
@@ -506,9 +509,10 @@ func evalDPI(hncDir string, days int, now time.Time) dpiEvalResult {
 			Truth:      truth,
 			Name:       lookup(truth),
 			Samples:    ag.n,
+			Judged:     ag.judged,
 			Coverage:   ratio(ag.predicted, ag.n),
 			Accuracy:   ratio(ag.correct, ag.judged),
-			AccuracyNA: strings.HasPrefix(truth, "pkg:"),
+			AccuracyNA: ag.judged == 0 || strings.HasPrefix(truth, "pkg:"),
 		})
 	}
 	sort.Slice(res.ByApp, func(i, j int) bool {
@@ -599,7 +603,7 @@ func quicTally(a *quicAgg, pred, truth string, labeled bool) {
 }
 
 func (a quicAgg) method(samples int) dpiEvalQUICMethod {
-	return dpiEvalQUICMethod{Coverage: ratio(a.predicted, samples), Accuracy: ratio(a.correct, a.judged), Judged: a.judged}
+	return dpiEvalQUICMethod{Coverage: ratio(a.predicted, samples), Accuracy: ratio(a.correct, a.judged), Judged: a.judged, AccuracyNA: a.judged == 0}
 }
 
 // labelStatsSkippedSystem 读 dpid 写的 label_samples.stats.json(优先 data/self_studio/, 回退 run/)。
