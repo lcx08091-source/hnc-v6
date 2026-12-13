@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -57,5 +58,29 @@ func TestLimitOwnerExplicitDelaySwitch(t *testing.T) {
 		if deviceHasDelayOwner(dm) || !deviceHasSecondaryQdiscOwner("", "", "", 1, dm) {
 			t.Errorf("关闭 %s 影响了 SQM", field)
 		}
+	}
+}
+
+func TestAppLimitSlotExhaustionPreservesSettings(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:05"
+	dir := aqFake(t, `{"devices":{}}`)
+	f := AppLimitFile{Version: 1}
+	for i := 0; i < 63; i++ {
+		f.Items = append(f.Items, AppLimitItem{MAC: mac, AppID: fmt.Sprintf("a%d", i), DownMbps: 3})
+	}
+	if err := saveAppLimits(dir, f); err != nil {
+		t.Fatal(err)
+	}
+	p := map[string]string{"mac": mac, "app_id": "extra", "down_mbps": "2"}
+	if r := actionAppLimitSet(dir, p); r.OK || r.Error != "conflict" {
+		t.Fatalf("slot 64 accepted %+v", r)
+	}
+	if got := loadAppLimits(dir); len(got.Items) != 63 || got.Items[62].AppID != "a62" {
+		t.Fatalf("existing rules lost %+v", got)
+	}
+	p["app_id"] = "a62"
+	mustOK(t, actionAppLimitSet(dir, p), "allow edit at capacity")
+	if got := loadAppLimits(dir); len(got.Items) != 63 || got.Items[62].DownMbps != 2 {
+		t.Fatalf("edit failed %+v", got)
 	}
 }
