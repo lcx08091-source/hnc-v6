@@ -420,7 +420,7 @@ func flowClsPredict(key string) (string, float64, bool) {
 // fcEvalSplit 按本地时区的「今天 0 点」切分样本池: 今天之前的做训练, 今天
 // 已认出的做考题。纯函数(测试直接喂)。
 func fcEvalSplit(samples []fcSample, now time.Time) (train, test []fcSample) {
-	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
+	midnight := localDayStart(now).Unix()
 	for _, s := range samples {
 		if s.ts < midnight {
 			train = append(train, s)

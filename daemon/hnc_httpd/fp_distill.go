@@ -55,6 +55,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"hnc.io/dpid/tzlocal"
 )
 
 // ─── 单机快速蒸馏参数常量 ──────────────────────────────────────────────
@@ -523,7 +525,7 @@ func readDistillLabelSamples(hncDir string, days int, cur startupCursor, now tim
 	if err != nil {
 		return nil, nil, cur, err
 	}
-	cutoff := now.Local().AddDate(0, 0, -(days - 1)).Format("20060102")
+	cutoff := tzlocal.CivilDate(now.Local(), 1-days).Format("20060102")
 	today := now.Local().Format("20060102")
 	dates := make([]string, 0, len(files))
 	for d := range files {
@@ -1135,7 +1137,7 @@ func tierSortRank(tier string) int {
 func loadRecentSelfFG(hncDir string, days int, now time.Time) []selfFGRecord {
 	var out []selfFGRecord
 	for i := days - 1; i >= 0; i-- {
-		day := now.Local().AddDate(0, 0, -i).Format("20060102")
+		day := tzlocal.CivilDate(now.Local(), -i).Format("20060102")
 		out = append(out, readSelfFGRecordsForDay(hncDir, day)...)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Ts < out[j].Ts })

@@ -1441,7 +1441,7 @@ func (s *server) apiAppTime(w http.ResponseWriter, r *http.Request) {
 	since := ""
 	simSec := map[string]uint64{} // 模拟设备贡献的秒数(sim_merge.go)
 	for i := days - 1; i >= 0; i-- {
-		date := now.AddDate(0, 0, -i).Format("20060102")
+		date := tzlocal.CivilDate(now, -i).Format("20060102")
 		d := hist.day(s, date, now)
 		if d == nil {
 			continue
@@ -1567,7 +1567,7 @@ func (s *server) apiDPIUnknown(w http.ResponseWriter, r *http.Request) {
 	agg := map[string]*appUnknownAgg{}
 	var total, tunnelTotal, inferredTotal, orgTotal uint64
 	for i := days - 1; i >= 0; i-- {
-		date := now.AddDate(0, 0, -i).Format("20060102")
+		date := tzlocal.CivilDate(now, -i).Format("20060102")
 		d := hist.day(s, date, now)
 		if d == nil {
 			continue

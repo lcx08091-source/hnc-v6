@@ -343,3 +343,87 @@ func TestCalendar620CalibrationBuckets(t *testing.T) {
 		}
 	})
 }
+
+func TestCalendar620ForegroundAndGuardian(t *testing.T) {
+	calendarCases620(t, func(t *testing.T, first, end time.Time) {
+		before, now := first.Add(-10*time.Minute), first.Add(2*time.Hour)
+		train, test := fcEvalSplit([]fcSample{{ts: before.Unix()}, {ts: first.Unix()}}, now)
+		if len(train) != 1 || len(test) != 1 {
+			t.Errorf("昨天训练、今天评估各 1 条，实际 %d/%d", len(train), len(test))
+		}
+		key := &nsKey{Section: "uid", UID: 12000, Tag: "0x0", Set: "FOREGROUND", Idents: []nsIdent{{Type: "WIFI"}}, BucketSec: 60, Buckets: []nsBucket{{St: before.Unix(), Rx: 100}, {St: first.Unix(), Rx: 3}}}
+		c := &guardianNetstatsCacheEntry{dump: &nsDump{Keys: []*nsKey{key}}}
+		for _, sample := range []struct {
+			period string
+			want   uint64
+		}{{"today", 3}, {"7d", 103}, {"30d", 103}} {
+			result := guardianAggregateNetstatsSplits(c, nil, sample.period, "wifi", now)
+			if got := result[key.UID].fgRx; got != sample.want {
+				t.Errorf("守护页 %s 应用前台 Wi-Fi 得到 %d B，预期 %d B", sample.period, got, sample.want)
+			}
+		}
+		m := newFgModel()
+		m.day = &fgDay{Date: before.Format("20060102"), Devices: map[string][]fgSession{tMAC: {{Start: first.Add(-time.Minute).Unix(), End: first.Unix(), App: "douyin"}}}}
+		m.devs[tMAC] = &fgDev{open: true, shown: "douyin"}
+		m.rollDayLocked(first.Add(time.Second))
+		if got := m.day.Devices[tMAC]; len(got) != 1 || got[0].Start != first.Unix() {
+			t.Errorf("当天续段 %+v，预期起点 %d", got, first.Unix())
+		}
+	})
+}
+
+// 样本文件按当前进程本地时区归档。可用 TZ=America/Santiago、America/Havana、
+// Africa/Cairo 复测短日次日 00:30，UTC 和 Asia/Shanghai 为无跳变对照。
+func TestCalendar620LabelWindows(t *testing.T) {
+	for _, now := range []time.Time{
+		time.Date(2026, 9, 7, 0, 30, 0, 0, time.Local),
+		time.Date(2026, 3, 9, 0, 30, 0, 0, time.Local),
+		time.Date(2026, 4, 25, 0, 30, 0, 0, time.Local),
+	} {
+		t.Run(now.Format("20060102"), func(t *testing.T) {
+			dir := clockTestDir(t)
+			prevDate := now.Add(-12 * time.Hour).Format("20060102")
+			var wantDays int
+			for _, age := range []time.Duration{25 * time.Hour, 24 * time.Hour, 23*time.Hour + 45*time.Minute, 5 * time.Hour, time.Minute} {
+				at := now.Add(-age)
+				if err := appendSelfFG(dir, at, selfFGRecord{Ts: at.Unix(), Pkg: "com.app", Source: "activities"}); err != nil {
+					t.Fatal(err)
+				}
+				appendSample(t, dir, at, evalSample{Ts: at.Unix(), UID: 12000, Pkg: "com.app"})
+				if at.Format("20060102") >= prevDate {
+					wantDays++
+				}
+			}
+			if got := summarizeSelfFG(dir, now).Switches24h; got != 4 {
+				t.Errorf("24h 前台切换 %d，预期 4", got)
+			}
+			if rows, _, _ := loadEvalSamples(dir, 1, now.Add(-24*time.Hour).Unix(), now); len(rows) != 4 {
+				t.Errorf("24h 评估样本 %d，预期 4", len(rows))
+			}
+			if rows := loadRecentSelfFG(dir, 2, now); len(rows) != wantDays {
+				t.Errorf("两个自然日前台记录 %d，预期 %d", len(rows), wantDays)
+			}
+			if rows, _, _, err := readDistillLabelSamples(dir, 2, startupCursor{}, now); err != nil || len(rows) != wantDays {
+				t.Errorf("两个自然日蒸馏记录 %d，预期 %d，err=%v", len(rows), wantDays, err)
+			}
+		})
+	}
+}
+
+func TestCalendar620ClockRollback(t *testing.T) {
+	now := time.Date(2026, 2, 1, 14, 30, 0, 0, time.Local)
+	dir := clockTestDir(t)
+	for _, at := range []time.Time{now, now.Add(time.Minute)} {
+		if err := appendSelfFG(dir, at, selfFGRecord{Ts: at.Unix(), Pkg: "com.app", Source: "activities"}); err != nil {
+			t.Fatal(err)
+		}
+		appendSample(t, dir, at, evalSample{Ts: at.Unix(), UID: 12000, Pkg: "com.app"})
+	}
+	if sum := summarizeSelfFG(dir, now); sum.Switches24h != 1 || sum.LastTs != now.Unix() {
+		t.Fatalf("时钟回退后不能把未来记录计入已发生的切换 %+v", sum)
+	}
+	rows, _, _ := loadEvalSamples(dir, 1, now.Add(-24*time.Hour).Unix(), now)
+	if len(rows) != 1 || rows[0].Ts != now.Unix() {
+		t.Fatal("评估样本必须落在指定的窗口之内")
+	}
+}
