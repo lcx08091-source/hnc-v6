@@ -82,7 +82,6 @@ func TestLimitScriptNoLossOnFailure(t *testing.T) {
 			want := "unsupported"
 			switch mode {
 			case "rollback-denied":
-				mockScriptExit(t, dir, "HNC_MOCK_RESTORE_RC", "14")
 				wantRepair = true
 				want = "partial"
 				fallthrough
@@ -109,6 +108,11 @@ func TestLimitScriptNoLossOnFailure(t *testing.T) {
 				mockScriptExit(t, dir, "HNC_MOCK_TC_RC", "13")
 				want = "conflict"
 			}
+			if wantRepair {
+				// 旧测试把首次失败等同于必须全量重放。现在显式拒绝本轮
+				// 单设备补偿，确保两处失败后仍保留准确的恢复凭据。
+				mockScriptExit(t, dir, "HNC_MOCK_RESTORE_RC", "14")
+			}
 			var r actionResp
 			if mode == "remove-denied" || mode == "unmark-denied" {
 				r = actionRuleClear(dir, p)
@@ -128,6 +132,67 @@ func TestLimitScriptNoLossOnFailure(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(dir, "run", "tc_restore_pending")); (err == nil) != wantRepair {
 				t.Fatalf("repair marker mismatch: %v", err)
+			}
+			checkLimitScriptTicket(t, dir, wantRepair)
+		})
+	}
+}
+
+func checkLimitScriptTicket(t *testing.T, dir string, pending bool) {
+	t.Helper()
+	p := filepath.Join(dir, "run", "tc_limit_repair_9")
+	b, err := os.ReadFile(p)
+	if pending && (err != nil || string(b) != hnc08MAC+" 9\n") || !pending && !os.IsNotExist(err) {
+		t.Fatalf("unexpected per-slot repair ticket %q err=%v pending=%v", b, err, pending)
+	}
+}
+
+func TestLimitScriptRecoveryReceipts(t *testing.T) {
+	for _, mode := range []string{"tc", "unmark", "json", "lost-ack"} {
+		t.Run(mode, func(t *testing.T) {
+			dir, trace := limitScriptEnv(t)
+			setLimitCaps(t, dir, true)
+			p := map[string]string{"mac": hnc08MAC, "rate_down": "12mbit", "rate_up": "3mbit"}
+			batch := filepath.Join(dir, "bin", "json_set_batch.sh")
+			switch mode {
+			case "tc":
+				mockScriptExit(t, dir, "HNC_MOCK_TC_RC", "14")
+			case "unmark":
+				mockScriptExit(t, dir, "HNC_MOCK_UNMARK_RC", "1")
+			case "json", "lost-ack":
+				body := "exit 3\n"
+				if mode == "lost-ack" {
+					if err := os.Rename(batch, batch+".real"); err != nil {
+						t.Fatal(err)
+					}
+					body = "sh \"$0.real\" \"$@\" || exit 2\n" + body
+				}
+				if err := os.WriteFile(batch, []byte(body), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var r actionResp
+			if mode == "unmark" {
+				r = actionRuleClear(dir, p)
+			} else {
+				r = actionRuleSet(dir, p)
+			}
+			calls := hnc08ScriptCalls(trace)
+			if r.OK || !strings.Contains(calls, "tc: repair_limit wlan2 9 "+hnc08MAC) {
+				t.Fatalf("repair was not attempted after failed write: %+v %q", r, calls)
+			}
+			dn, up := hnc08Cfg(t, dir)
+			if mode == "lost-ack" {
+				if dn != "12" || up != "3" || r.Error != "partial" || r.Status != actionStatusPartial || r.stepState("reconcile") != actionStepVerified {
+					t.Fatalf("committed change overwritten or mislabeled: %s/%s %+v %q", dn, up, r, calls)
+				}
+			} else if dn != "10" || up != "2" || r.Error != "apply failed" || r.Status != actionStatusFailed ||
+				r.stepState("rollback") != actionStepCompensated || !strings.Contains(calls, "tc: set_limit wlan2 9 10 2 ") {
+				t.Fatalf("previous rule not restored: %s/%s %+v %q", dn, up, r, calls)
+			}
+			checkLimitScriptTicket(t, dir, false)
+			if _, err := os.Stat(filepath.Join(dir, "run", "tc_restore_pending")); !os.IsNotExist(err) {
+				t.Fatalf("verified recovery spuriously scheduled full restore: %v", err)
 			}
 		})
 	}
