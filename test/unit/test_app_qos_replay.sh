@@ -113,3 +113,46 @@ if aq_replay && aq_valid && grep -qxF "$foreign" "$root"; then
     else test_fail "删除失败后丢失待清理状态或原分类器"; fi
 else test_fail "预置数据被覆盖"; fi
 mock_teardown
+
+for hookcase in duplicate before_save false_ack; do
+    test_start "应用调度：$hookcase 双栈入口按完整规则去重，保留有条件和相似跳转"
+    aq_replay_env
+    if ! aq_replay || ! aq_valid; then
+        test_fail "初始应用失败"; mock_teardown; continue
+    fi
+    for t in iptables ip6tables; do
+        table="$HNC_DIR/app-xt.$t.mangle"
+        cat >> "$table" <<'RULES'
+-A FORWARD -j HNC_APP_QOS_MARK
+-A FORWARD -i guest0 -j HNC_APP_QOS_MARK
+-A POSTROUTING -j HNC_APP_QOS_OTHER
+-A POSTROUTING -o guest0 -j HNC_APP_QOS
+RULES
+        [ "$hookcase" != before_save ] || echo '-A POSTROUTING -j HNC_SAVE' >> "$table"
+        echo '-A POSTROUTING -j HNC_APP_QOS' >> "$table"
+    done
+    : > "$MOCK_LOG"
+    good=1
+    if [ "$hookcase" = false_ack ]; then
+        echo '.*-D FORWARD -j HNC_APP_QOS_MARK$' > "$HNC_DIR/app-xt.noop"
+        if aq_replay; then good=0; fi
+        rm -f "$HNC_DIR/app-xt.noop"
+    fi
+    aq_replay && aq_valid || good=0
+    for t in iptables ip6tables; do
+        table="$HNC_DIR/app-xt.$t.mangle"
+        awk '
+            $0=="-A FORWARD -j HNC_APP_QOS_MARK" {f++}
+            $0=="-A POSTROUTING -j HNC_APP_QOS" {p++; if(save)bad=1}
+            $0=="-A FORWARD -i guest0 -j HNC_APP_QOS_MARK" {otherF++}
+            $0=="-A POSTROUTING -o guest0 -j HNC_APP_QOS" {otherP++}
+            $0=="-A POSTROUTING -j HNC_APP_QOS_OTHER" {similar++}
+            $0=="-A POSTROUTING -j HNC_SAVE"{save++}
+            END{exit(bad||f!=1||p!=1||otherF!=1||otherP!=1||similar!=1)}' "$table" || good=0
+    done
+    if grep -Eq ' -[FX] HNC_APP_QOS| -D .*guest0| -D .*QOS_OTHER| -D (FORWARD|POSTROUTING) [0-9]' "$MOCK_LOG"; then good=0; fi
+    : > "$MOCK_LOG"
+    if [ "$good" = 1 ] && aq_replay && aq_unchanged; then test_pass
+    else test_fail "入口数量或顺序不符，未发现写入无效或误碰其他规则"; fi
+    mock_teardown
+done

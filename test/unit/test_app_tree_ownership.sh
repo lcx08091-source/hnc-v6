@@ -2,13 +2,15 @@
 # 隔离 tc 状态与命令日志。测试内从不调用系统 tc。
 set -eu
 base=${HNC_REPO_ROOT:-$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)}
+. "$base/bin/tc_ownership.sh"
 . "$base/bin/app_tree_ownership.sh"
 state=$(mktemp -d)
 trap 'rm -rf "$state"' EXIT
 bad(){ echo "FAIL $*" >&2; exit 1; }
 tc_ifindex(){ cat "$state/idx"; }
-tc_device_class_owned(){ [ "$1" = wlan2 ] && [ "$2" = 5 ] && [ ! -f "$state/foreign" ]; }
-tc_class_line(){ awk -v id="1:$2" '$3==id{print;exit}' "$state/class"; }
+HNC_DIR=$state
+mkdir "$state/run"
+log_error(){ echo "$*" >&2; }
 tc(){
     case "$1 $2" in
         "class show"|"filter show"|"qdisc show") [ ! -e "$state/read-error" ] && cat "$state/$1";;
@@ -42,7 +44,8 @@ tc(){
     esac
 }
 reset_tree(){
-    rm -f "$state/foreign" "$state/read-error" "$state/noop" "$state/writes"
+    rm -f "$state/read-error" "$state/noop" "$state/writes"
+    echo 5 > "$state/run/tc_class_owned_wlan2.99.5"
     echo 99 >"$state/idx"
     cat > "$state/class" <<'CLASSES'
 class htb 1:5 parent 1:1 rate 10Mbit ceil 10Mbit
@@ -74,7 +77,8 @@ tc_remove_inner_child wlan2 5 9e05 || bad 'idempotent clear'
 for fail in foreign read-error wrong-mask wrong-flowid wrong-protocol wrong-class wrong-leaf with-action wrong-match missing-filter nested;do
     reset_tree
     case "$fail" in
-        foreign|read-error) touch "$state/$fail";;
+        foreign) echo 6 > "$state/run/tc_class_owned_wlan2.99.5";;
+        read-error) touch "$state/$fail";;
         wrong-mask) sed -i 's/0xfc000000/0xfc000001/' "$state/filter";;
         wrong-flowid) sed -i 's/flowid 1:9e05/flowid 1:9e06/' "$state/filter";;
         wrong-protocol) sed -i 's/protocol all pref 1/protocol ipv6 pref 1/' "$state/filter";;
