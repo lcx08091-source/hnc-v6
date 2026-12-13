@@ -170,6 +170,51 @@ async function test() {
     await assert.rejects(ctx.api.action('example'), e => e.status === 401);
     assert.equal(writes, 1);
   }
+  {
+    const { ctx, calls } = bridge('next0', [good, good, good, good]);
+    const action = 'dataplane_verify_run';
+    await ctx.api.action(action, {resync:'1'});
+    await ctx.api.action(action, {repair:' YES '});
+    await ctx.api.action(action, {repair:'0', resync:'false'});
+    await ctx.api.action('rule_set', {resync:'1'});
+    assert.deepEqual(calls.requests.map(c=>Number(c.match(/--max-time (\d+)/)[1])), [175,175,30,10],
+      '只有核验动作的显式修复使用长超时');
+  }
+  {
+    const {ctx}=bridge('browser');
+    let finish, timer, requests=[];
+    ctx.setTimeout = (fn,ms) => { timer=ms; return setTimeout(fn,ms); };
+    ctx.fetch = async (url,opt) => {
+      requests.push(JSON.parse(opt.body));
+      return {ok:true,status:200,text:()=>new Promise(resolve=>{finish=resolve;})};
+    };
+    const repair=ctx.api.action('dataplane_verify_run',{repair:'true'});
+    const rejected = p => p.then(()=>{throw Error('不应排队后执行');},e=>e);
+    const second=rejected(ctx.api.action('dataplane_verify_run',{resync:'on'}));
+    const ordinary=rejected(ctx.api.action('rule_set',{}));
+    await settleCallbacks();
+    assert.equal(timer,180000);
+    assert.equal(ctx.api.repairBusy,true);
+    assert.equal(ctx.api.writeInFlight,1);
+    for (const pending of [second,ordinary]) {
+      const e=await Promise.race([pending,settleCallbacks()]);
+      assert(e && e.status===409 && /修复/.test(e.message), '立即报告修复占用，不挂起等待');
+    }
+    finish('{"ok":true}'); await repair; await ctx.api._q;
+    assert.equal(ctx.api.repairBusy,false);
+    assert.equal(ctx.api.writeInFlight,0);
+    assert.equal(requests.length,1);
+    const device=ctx.api.action('rule_set',{});
+    await settleCallbacks();
+    assert.equal(timer,12000);
+    const busy=await rejected(ctx.api.action('dataplane_verify_run',{resync:1}));
+    assert.equal(busy.status,409);
+    finish('{"ok":true}'); await device;
+    ctx.fetch=async()=>{throw Error('断开');};
+    await assert.rejects(ctx.api.action('dataplane_verify_run',{resync:true}),/断开/);
+    assert.equal(ctx.api.repairBusy,false);
+    assert.equal(ctx.api.writeInFlight,0);
+  }
   console.log('OK: 管理器重载、多行输出、鉴权、写入单次执行、正文超时、释放请求队列、预览隔离与浏览器路径');
 }
 test().catch(err => { console.error(err); process.exitCode = 1; });

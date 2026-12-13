@@ -773,7 +773,17 @@ function qs(params) {
     .map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]); }).join('&');
   return q ? '?' + q : '';
 }
+// 与后端 dpParamTruthy 同步。只有用户发起的重下发才需要长超时。
+function isDataplaneRepair(name, params) {
+  var yes = function (v) { return /^(1|true|yes|on|ok)$/i.test(String(v || '').trim()); };
+  return name === 'dataplane_verify_run' && !!params && (yes(params.resync) || yes(params.repair));
+}
+function repairConflict() {
+  return HttpError(api.repairBusy ? '限速修复进行中，本次操作未提交，请稍后重试' : '有其他操作正在提交，请稍后再修复限速', 409, { error: 'repair_busy' });
+}
 var api = {
+  repairBusy: false,
+  queuedActions: 0,
   writeGen: 0,
   writeInFlight: 0,
   bumpWriteGen: function () { api.writeGen = (api.writeGen || 0) + 1; return api.writeGen; },
@@ -786,6 +796,7 @@ var api = {
   getSafe: function (path, params, fallback) { return api.get(path, params).catch(function () { return fallback; }); },
   post: function (path, body, opt) {
     var skipFence = /^\/api\/(logout|export|rollback_ack)/.test(String(path || ''));
+    if (!skipFence && api.repairBusy) return Promise.reject(repairConflict());
     if (!skipFence) { api.bumpWriteGen(); api.writeInFlight++; }
     return Promise.resolve().then(function () {
       return req('POST', path, body, opt);
@@ -800,15 +811,19 @@ var api = {
   /* 写操作: 全局串行(与旧版一致, 避免 tc/json 竞态); params 的值必须全是字符串(后端 map[string]string) */
   _q: Promise.resolve(),
   action: function (name, params, opt) {
+    var repair = isDataplaneRepair(name, params);
+    if (api.repairBusy || (repair && (api.queuedActions || api.writeInFlight))) return Promise.reject(repairConflict());
     var p = {}; params = params || {};
     Object.keys(params).forEach(function (k) { if (params[k] !== undefined && params[k] !== null) p[k] = String(params[k]); });
     var slow = /^(debug_bundle|cleanup_all|dpi_rules_update|capture_record|selfcheck_run|selfcheck_export|compat_report|self_studio_start|self_studio_distill|self_studio_export|dpi_distill_now|flow_cls_retrain|dpi_rulepack_export|device_merge|device_unmerge|encdns_set|clsact_mode_set|dataplane_verify_run)$/.test(name);
     var skipFence = /^(debug_bundle|selfcheck_run|selfcheck_export|compat_report|capture_record|dpi_rulepack_export|self_studio_export|clsact_check)$/.test(name);
     var defOpt = slow ? { timeout: 35000, maxTime: 30 } : { timeout: 12000, maxTime: 10 };
+    // 手动恢复的服务端预算为 170 秒，给 curl 和 WebView 逐层预留响应时间。
+    var options = repair ? { timeout: 180000, maxTime: 175 } : Object.assign({}, defOpt, opt);
     var run = function () {
       if (!skipFence) { api.bumpWriteGen(); api.writeInFlight++; }
       return Promise.resolve().then(function () {
-        return req('POST', '/api/action', { action: name, params: p }, Object.assign({}, defOpt, opt));
+        return req('POST', '/api/action', { action: name, params: p }, options);
       }).then(function (o) {
         if (!skipFence) { api.writeInFlight = Math.max(0, api.writeInFlight - 1); api.bumpWriteGen(); }
         if (!o || o.ok !== true) { var e = HttpError((o && o.error) || '操作失败或回包无效', 200, o); e.detail = o && o.detail; throw e; }
@@ -818,8 +833,16 @@ var api = {
         throw e;
       });
     };
-    var pr = api._q.catch(function () {}).then(run);
-    api._q = pr.catch(function () {});
+    // 预约与互斥判断同步进行，不让后续点击排到几分钟之后才执行。
+    if (repair) {
+      api.repairBusy = true;
+      return run().then(function (r) { api.repairBusy = false; return r; },
+        function (e) { api.repairBusy = false; throw e; });
+    }
+    api.queuedActions++;
+    var release = function () { api.queuedActions--; };
+    var pr = api._q.then(run);
+    api._q = pr.then(release, release);
     return pr;
   }
 };
