@@ -945,7 +945,10 @@ func fastFlagUpIfacesFrom(sysNetDir string, skip map[string]bool) ([]string, boo
 		return nil, false
 	}
 	defer syscall.Close(fd)
+	return fastFlagUpIfacesOnSocket(sysNetDir, skip, fd)
+}
 
+func fastFlagUpIfacesOnSocket(sysNetDir string, skip map[string]bool, fd int) ([]string, bool) {
 	checkFlags := func(name string) (bool, bool) {
 		if len(name) > 0 && len(name) < 16 {
 			var req [40]byte
@@ -974,7 +977,7 @@ func fastFlagUpIfacesFrom(sysNetDir string, skip map[string]bool) ([]string, boo
 	ifc := linuxIfconf{len: int32(len(raw)), buf: &raw[0]}
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.SIOCGIFCONF, uintptr(unsafe.Pointer(&ifc)))
 	runtime.KeepAlive(&raw)
-	if errno == 0 {
+	if errno == 0 && ifc.len >= 0 && int(ifc.len) <= len(raw) {
 		anyProbeOK = true
 		stride := 32
 		if unsafe.Sizeof(uintptr(0)) == 8 {
@@ -1084,7 +1087,11 @@ func parseDecIntFast(b []byte) (int, bool) {
 		if c < '0' || c > '9' {
 			return 0, false
 		}
-		v = v*10 + int(c-'0')
+		n := int(c - '0')
+		if v > (int(^uint(0)>>1)-n)/10 {
+			return 0, false
+		}
+		v = v*10 + n
 	}
 	return v, true
 }
@@ -1137,11 +1144,11 @@ func parseDefaultGatewayFromProc(routeRaw, arpRaw []byte, skip map[string]bool) 
 			continue
 		}
 		metric, okM := parseDecIntFast(fMetric)
-		if !okM {
-			metric = 0
+		if !okM || flagsVal&0x200 != 0 { // RTF_REJECT
+			continue
 		}
-		hasGW := gwVal != 0
-		if !hasBest || (hasGW && !bestHasGW) || (hasGW == bestHasGW && metric < bestMetric) {
+		hasGW := gwVal != 0 && flagsVal&0x2 != 0
+		if !hasBest || metric < bestMetric {
 			hasBest = true
 			bestHasGW = hasGW
 			bestMetric = metric
@@ -1160,7 +1167,7 @@ func parseDefaultGatewayFromProc(routeRaw, arpRaw []byte, skip map[string]bool) 
 		return gwIP, ""
 	}
 	firstArp := true
-	var fallbackMAC string
+	var matchMAC string
 	for off := 0; off < len(arpRaw); {
 		end := off
 		for end < len(arpRaw) && arpRaw[end] != '\n' {
@@ -1179,25 +1186,25 @@ func parseDefaultGatewayFromProc(routeRaw, arpRaw []byte, skip map[string]bool) 
 		fMAC, p := nextProcField(line, p)
 		_, p = nextProcField(line, p) // Mask
 		fDev, _ := nextProcField(line, p)
-		if string(fIP) != gwIP || len(fFlags) == 0 || string(fFlags) == "0x0" || len(fMAC) != 17 {
+		if string(fIP) != gwIP || string(fDev) != gwIface || len(fMAC) != 17 {
+			continue
+		}
+		if len(fFlags) > 2 && fFlags[0] == '0' && (fFlags[1] == 'x' || fFlags[1] == 'X') {
+			fFlags = fFlags[2:]
+		}
+		if flags, ok := parseHexU32Fast(fFlags); !ok || flags&0x2 == 0 { // ATF_COM
 			continue
 		}
 		macLow := strings.ToLower(string(fMAC))
 		if macLow == "00:00:00:00:00:00" || !macRE.MatchString(macLow) {
 			continue
 		}
-		devName := string(fDev)
-		if devName != "" && isIgnoredUpstreamIface(devName, skip) {
-			continue
+		if matchMAC != "" && macLow != matchMAC {
+			return gwIP, ""
 		}
-		if gwIface != "" && devName == gwIface {
-			return gwIP, macLow
-		}
-		if fallbackMAC == "" {
-			fallbackMAC = macLow
-		}
+		matchMAC = macLow
 	}
-	return gwIP, fallbackMAC
+	return gwIP, matchMAC
 }
 
 func defaultGatewaySigFromProc(routePath, arpPath string, skip map[string]bool) (gwIP, gwMAC string) {
@@ -1211,26 +1218,44 @@ func defaultGatewaySigFromProc(routePath, arpPath string, skip map[string]bool) 
 	return parseDefaultGatewayFromProc(routeRaw, arpRaw, skip)
 }
 
-// defaultUpstreamSig 零子进程(<100us)获取当前默认上游出口签名:
-// net.Dial("udp", "223.5.5.5:53") 出口源 IP + /proc/net/route 默认网关 IP + /proc/net/arp 网关 MAC +
-// IPv6 /64 兜底 + 非热点/非回环 FlagUp 接口签名;
-// 完全断网无默认路由时返回 "", 调用方不清空 Serve-Stale 保活缓存。
+// 只让内核为 UDP 目的地址选择本地源地址，不发包、不启动读写协程。
+// 同一次观察的 IPv4 描述符也用于读取接口标志，结果不跨查询缓存。
+func dnsRouteSource(fd int, dst syscall.Sockaddr) net.IP {
+	if fd < 0 || syscall.Connect(fd, dst) != nil {
+		return nil
+	}
+	addr, err := syscall.Getsockname(fd)
+	if err != nil {
+		return nil
+	}
+	switch a := addr.(type) {
+	case *syscall.SockaddrInet4:
+		return net.IP(a.Addr[:])
+	case *syscall.SockaddrInet6:
+		return net.IP(a.Addr[:])
+	}
+	return nil
+}
+
+// 出口源 IP + 默认网关和同接口的完整邻居 + 非热点接口。
+// 完全断网时返回空，调用方保留 Serve-Stale 保活缓存。
 func defaultUpstreamSig(hotspotIfaces ...string) string {
 	var v4Src, v6Pfx string
-	if c, err := net.Dial("udp", "223.5.5.5:53"); err == nil {
-		if ua, ok := c.LocalAddr().(*net.UDPAddr); ok && ua.IP != nil && !ua.IP.IsLoopback() && !ua.IP.IsUnspecified() {
-			if ip4 := ua.IP.To4(); ip4 != nil {
-				v4Src = ip4.String()
-			}
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+	if err == nil {
+		defer syscall.Close(fd)
+		ip := dnsRouteSource(fd, &syscall.SockaddrInet4{Port: 53, Addr: [4]byte{223, 5, 5, 5}})
+		if ip4 := ip.To4(); ip4 != nil && !ip4.IsLoopback() && !ip4.IsUnspecified() {
+			v4Src = ip4.String()
 		}
-		_ = c.Close()
 	}
 	if v4Src == "" {
-		if c, err := net.Dial("udp6", "[2400:3200::1]:53"); err == nil {
-			if ua, ok := c.LocalAddr().(*net.UDPAddr); ok && ua.IP != nil && ua.IP.To4() == nil && ua.IP.IsGlobalUnicast() {
-				v6Pfx = ua.IP.Mask(net.CIDRMask(64, 128)).String() + "/64"
+		if fd6, e := syscall.Socket(syscall.AF_INET6, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0); e == nil {
+			ip := dnsRouteSource(fd6, &syscall.SockaddrInet6{Port: 53, Addr: [16]byte{0x24, 0x00, 0x32, 0x00, 15: 1}})
+			_ = syscall.Close(fd6)
+			if ip != nil && ip.To4() == nil && ip.IsGlobalUnicast() {
+				v6Pfx = ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
 			}
-			_ = c.Close()
 		}
 	}
 	if v4Src == "" && v6Pfx == "" {
@@ -1242,7 +1267,13 @@ func defaultUpstreamSig(hotspotIfaces ...string) string {
 			skip[h] = true
 		}
 	}
-	ifs, ok := fastFlagUpIfaces(skip)
+	var ifs []string
+	var ok bool
+	if err == nil {
+		ifs, ok = fastFlagUpIfacesOnSocket("/sys/class/net", skip, fd)
+	} else {
+		ifs, ok = fastFlagUpIfaces(skip)
+	}
 	if !ok && v4Src == "" {
 		if list, err := net.Interfaces(); err == nil {
 			for _, ifc := range list {
