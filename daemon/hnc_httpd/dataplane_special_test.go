@@ -3,6 +3,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -69,5 +70,39 @@ func TestSpecialReadbackLegacyExpressRequiresProof(t *testing.T) {
 	lan := tcIngressFilter{kind: "u32", priority: 2, protocol: rtnlEthPIP, classID: 0x1fffe}
 	if got, err := read(lan, exact); err != nil || got.legacy.absent() || !got.legacy.all {
 		t.Fatalf("valid legacy: %+v %v", got, err)
+	}
+}
+
+func TestSpecialReadbackFromTC(t *testing.T) {
+	dir := mockOwnedHTBLinks(t, 9)
+	spec := v6SpecialClassSpec{classID: 0x19990, leafHandle: 0x99900000, mark: 0x3000000, mask: 0x3000000, prio4: 6, prio6: 7}
+	const dump = "qdisc htb 1: root refcnt 3 r2q 10 default 0x9999 direct_packets_stat 0 direct_qlen 1000\n" +
+		"qdisc fq_codel 9990: parent 1:9990 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms\n" +
+		"qdisc clsact ffff: parent ffff:fff1\n" +
+		"class htb 1:9999 parent 1:1 leaf 9999: prio 7 rate 450Mbit ceil 450Mbit burst 1602b cburst 1602b\n" +
+		"class htb 1:1 root rate 1Gbit ceil 1Gbit burst 1600b cburst 1600b\n" +
+		"class fq_codel 77aa:387 parent 77aa:\n" +
+		"class htb 1:9990 parent 1:1 leaf 9990: prio 7 rate 1500Kbit ceil 1500Kbit burst 8Kb cburst 8Kb\n" +
+		"filter protocol ip pref 6 fw chain 0\n" +
+		"filter protocol ip pref 6 fw chain 0 handle 0x3000000/0x3000000 classid 1:9990\n" +
+		"filter protocol ipv6 pref 7 fw chain 0\n" +
+		"filter protocol ipv6 pref 7 fw chain 0 handle 0x3000000/0x3000000 classid 1:9990\n"
+	st, err := parseV6SpecialText(dir, "wlan9", 9, spec, dump)
+	if err != nil || st.root.RateBps != 125000000 || st.def.CeilBps != 56250000 || st.target.class.CeilBps != 187500 || st.target.class.Prio != 7 || st.target.all || !st.target.ipv4 || !st.target.ipv6 {
+		t.Fatalf("readback %+v err=%v", st, err)
+	}
+	for _, bad := range []string{
+		strings.Replace(dump, "classid 1:9990", "classid 1:9999", 1),
+		strings.Replace(dump, "parent 1:9990", "parent 1:9999", 1),
+		strings.Replace(dump, "0x3000000/0x3000000", "0x3000000", 1),
+		strings.Replace(dump, "1500Kbit", "1500x", 1),
+		strings.Replace(dump, "fq_codel 9990:", "fq_codel 1234:", 1),
+		dump + " action order 1: mirred (Egress Redirect to device ifb0) stolen\n",
+		dump + "filter protocol ipv6 pref 7 fw chain 0\n",
+		dump + "class htb 1:abcd parent 1:9990 prio 1 rate 1Mbit ceil 1Mbit\n",
+	} {
+		if _, err := parseV6SpecialText(dir, "wlan9", 9, spec, bad); err == nil {
+			t.Fatalf("accepted unsafe snapshot %s", bad)
+		}
 	}
 }

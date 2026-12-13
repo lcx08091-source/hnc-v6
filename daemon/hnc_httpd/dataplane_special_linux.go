@@ -106,7 +106,7 @@ func readV6SpecialClass(dir, iface string, idx, fd int, spec v6SpecialClassSpec)
 		return st, errors.New("tc: invalid special class interface")
 	}
 	if fd < 0 {
-		return st, errors.New("tc: text verification unavailable")
+		return readV6SpecialText(dir, iface, idx, spec)
 	}
 	qs, err := nlBatchDumpQdiscsFn(fd, idx)
 	if err != nil {
