@@ -240,9 +240,9 @@ func verifyDeviceLimitApplied(dir, mac, down, up string) (bool, string) {
 	if e1 != nil || e2 != nil {
 		return false, "非法限速值"
 	}
-	ip, _ := isDeviceCurrentlyOnlineForLimit(dir, iface, mac)
-	if ip == "" {
-		ip = anyToRuleString(dm["ip"])
+	ip, online := isDeviceCurrentlyOnlineForLimit(dir, iface, mac)
+	if !online {
+		return false, "限速客户端已离线或地址归属未确认"
 	}
 	if err := checkLimitQueues(dir, iface, mac, ip, mid, idx, ifb, dnBps, upBps, deviceHasSecondaryQdiscOwner(dir, iface, mac, mid, dm), deviceHasDelayOwner(dm)); err != nil {
 		return false, err.Error()

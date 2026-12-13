@@ -1,10 +1,7 @@
 package main
 
 import (
-	"encoding/json"
 	"math"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -54,7 +51,7 @@ func (c *limitCtl) syncPendingLimits(stop <-chan struct{}, queue *pendingLimitQu
 	}
 	queue.nextScan = now.Add(5 * time.Second)
 	iface := readHotspotIfaceName(c.hncDir)
-	if iface == "" {
+	if iface == "" || cleanupRulesSuppressed(c.hncDir) {
 		queue.retries = nil
 		return 0
 	}
@@ -80,31 +77,14 @@ func (c *limitCtl) syncPendingLimits(stop <-chan struct{}, queue *pendingLimitQu
 	if len(candidates) == 0 {
 		return 0
 	}
-	var devices map[string]map[string]any
-	if b, e := os.ReadFile(filepath.Join(c.hncDir, "data", "devices.json")); e == nil {
-		if json.Unmarshal(b, &devices) != nil {
-			return 0
-		}
-	}
-	online := map[string]bool{}
-	if b, e := os.ReadFile(filepath.Join(c.hncDir, "run", "devices.flat")); e == nil {
-		for _, word := range strings.Fields(strings.ToLower(string(b))) {
-			if candidates[word] != nil {
-				online[word] = true
-			}
-		}
-	}
-	for raw, dev := range devices {
-		mac := strings.ToLower(raw)
-		if v, ok := dev["online"]; ok {
-			online[mac] = anyToRuleBool(v)
-		} else if validStrictIPv4(anyToRuleString(dev["ip"])) {
-			online[mac] = true
-		}
+	// 调度退避可由测试时钟推进。文件年龄始终使用实际观测时间。
+	devices, err := readLimitLiveDevices(c.hncDir, iface, time.Now())
+	if err != nil {
+		return 0
 	}
 	var macs []string
 	for mac := range candidates {
-		if online[mac] {
+		if devices[mac].Online {
 			macs = append(macs, mac)
 		}
 	}
@@ -138,7 +118,7 @@ func (c *limitCtl) syncPendingLimits(stop <-chan struct{}, queue *pendingLimitQu
 		if up != "0" && down == "0" && known && !supported {
 			continue
 		}
-		key := iface + "|" + down + "|" + up + "|" + strconv.FormatBool(known && supported)
+		key := iface + "|" + devices[mac].IP + "|" + down + "|" + up + "|" + strconv.FormatBool(known && supported)
 		retry := queue.retries[mac]
 		if retry.key == key && now.Before(retry.after) {
 			continue
@@ -153,7 +133,12 @@ func (c *limitCtl) syncPendingLimits(stop <-chan struct{}, queue *pendingLimitQu
 			return applied
 		}
 		current, found, err := rulesStore.GetDeviceMap(c.hncDir, mac)
-		unchanged := err == nil && found && (limitWrite{expected: dm}).matches(current) && readHotspotIfaceName(c.hncDir) == iface
+		unchanged := err == nil && found && (limitWrite{expected: dm}).matches(current) &&
+			readHotspotIfaceName(c.hncDir) == iface && !cleanupRulesSuppressed(c.hncDir)
+		if unchanged {
+			latest, e := readLimitLiveDevices(c.hncDir, iface, time.Now())
+			unchanged = e == nil && latest[mac] == devices[mac]
+		}
 		var result actionResp
 		if unchanged {
 			result = actionSetLimit(c.hncDir, map[string]string{"mac": mac, "rate_down": down, "rate_up": up}, false, current)

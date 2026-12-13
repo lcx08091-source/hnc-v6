@@ -3,8 +3,10 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -178,7 +180,7 @@ func (b pendingBarrier) Lock()   { close(b.entered); <-b.release }
 func (b pendingBarrier) Unlock() {}
 
 func TestLimitRespectsCancellationAndLaterEdits(t *testing.T) {
-	for _, mode := range []string{"stop", "user-edit", "hotspot-off"} {
+	for _, mode := range []string{"stop", "user-edit", "hotspot-off", "cleanup", "address-claimed"} {
 		t.Run(mode, func(t *testing.T) {
 			k, dir, _ := hnc08Env(t)
 			if err := rulesStore.SetDeviceField(dir, hnc08MAC, "limit_pending_sync", true); err != nil {
@@ -199,6 +201,10 @@ func TestLimitRespectsCancellationAndLaterEdits(t *testing.T) {
 				close(stop)
 			case "user-edit":
 				hnc08Seed(t, dir, "7", "1")
+			case "cleanup":
+				mockScriptExit(t, dir, "cleanup_rules.marker", strconv.FormatInt(time.Now().Unix(), 10))
+			case "address-claimed":
+				limitTestDevices(t, dir, fmt.Sprintf("{%q:{\"ip\":%q},\"02:5a:00:00:00:78\":{\"ip\":%q}}", hnc08MAC, hnc08IP, hnc08IP))
 			case "hotspot-off":
 				if err := os.Remove(filepath.Join(dir, "run", "hnc_state")); err != nil {
 					t.Fatal(err)
