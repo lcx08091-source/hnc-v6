@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -116,5 +117,23 @@ func TestSimWeaknetEffectsAndDeferredSQM(t *testing.T) {
 		if r := simDeviceAction(&d, "rule_set", map[string]string{"rate_down": zero, "rate_up": zero}); !r.OK || d.LimitDownMbps != 0 || d.LimitUpMbps != 0 {
 			t.Errorf("double zero did not clear %s: %+v", zero, r)
 		}
+	}
+}
+
+func TestQuickHealthInterruptedLimit620(t *testing.T) {
+	dir := setupQuickHealthTestDir(t)
+	writeFileT(t, filepath.Join(dir, "run", "hnc_state"), "ACTIVE:wlan2")
+	writeFileT(t, filepath.Join(dir, "data", "rules.json"), `{"devices":{"aa:bb:cc:dd:ee:08":{"mark_id":9}}}`)
+	ticket := filepath.Join(dir, "run", "tc_limit_repair_9")
+	writeFileT(t, ticket, "aa:bb:cc:dd:ee:08 9\n")
+	card := (&server{}).evalShapingOffloadCard(dir, true)
+	if card.Metrics["restore_pending"] != true || card.ReasonCode != "tc_restore_pending" || card.Status != qhStatusWarn {
+		t.Fatal(card)
+	}
+	if err := os.Remove(ticket); err != nil {
+		t.Fatal(err)
+	}
+	if card = (&server{}).evalShapingOffloadCard(dir, true); card.Metrics["restore_pending"] != false || card.ReasonCode == "tc_restore_pending" {
+		t.Fatal(card)
 	}
 }

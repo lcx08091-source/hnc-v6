@@ -357,6 +357,11 @@ func nativeCheckHealth(iface string) int {
 	if !strings.Contains(out, "CONNMARK") && !connmarkUnsupported(probe) {
 		return natHealthLost
 	}
+	if pending, err := dataplan.LimitRepairPending(natRunDir); err != nil {
+		return natHealthUnknown
+	} else if pending {
+		return natHealthDeviceClassLost
+	}
 	if checkClasses {
 		return checkOnlineDownlinkClasses(iface)
 	}

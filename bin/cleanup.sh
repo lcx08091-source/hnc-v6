@@ -433,6 +433,11 @@ fi
 rm -f "$RUN"/stats_map.* "$RUN"/rollup_names.* "$RUN"/rollup_agg.* "$RUN"/.s4.* "$RUN"/.s6.* "$RUN"/.sm.* \
       "$RUN"/.stats_* 2>/dev/null
 if [ "$cleanup_rc" = 0 ]; then
+    # 热重启或清理失败必须保留恢复依据。成功撤销全部规则后才回收 1..99 的槽位。
+    rm -f "$RUN"/tc_limit_repair_[1-9] "$RUN"/tc_limit_repair_[1-9][0-9] ||
+        cleanup_error "cannot clear limit repair records"
+fi
+if [ "$cleanup_rc" = 0 ]; then
     rm -f "$RUN/tc_restore_pending" "$RUN/tc_restore_partial" "$RUN/tc_restore_done" "$RUN/tc_restore_done.working" "$RUN/tc_cleanup_pending"
 fi
 if [ "$MODE" = "all" ] || [ "$MODE" = "restart" ]; then

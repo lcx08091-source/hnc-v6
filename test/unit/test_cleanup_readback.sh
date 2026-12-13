@@ -36,11 +36,14 @@ run_cleanup() { sh "$HNC_DIR/bin/cleanup.sh" rules > "$HNC_DIR/answer" 2>&1; }
 
 test_start "清除规则拒绝把权限不足和删除后仍存在的跳转当成成功"
 clean_fixture
-touch "$HNC_DIR/deny"
+touch "$HNC_DIR/deny" "$HNC_DIR/run/tc_limit_repair_1" "$HNC_DIR/run/tc_limit_repair_99" "$HNC_DIR/run/tc_limit_repair_02"
 if ! run_cleanup && ! grep -q 'HNC_CLEANUP=verified' "$HNC_DIR/answer" &&
+    [ -e "$HNC_DIR/run/tc_limit_repair_1" ] && [ -e "$HNC_DIR/run/tc_limit_repair_99" ] &&
     rm "$HNC_DIR/deny" && touch "$HNC_DIR/leak" && ! run_cleanup &&
     grep -q 'remaining HNC jump in iptables filter' "$HNC_DIR/logs/service.log" &&
+    [ -e "$HNC_DIR/run/tc_limit_repair_1" ] && [ -e "$HNC_DIR/run/tc_limit_repair_99" ] &&
     rm "$HNC_DIR/leak" && run_cleanup && grep -Fxq HNC_CLEANUP=verified "$HNC_DIR/answer" &&
+    [ ! -e "$HNC_DIR/run/tc_limit_repair_1" ] && [ ! -e "$HNC_DIR/run/tc_limit_repair_99" ] && [ -e "$HNC_DIR/run/tc_limit_repair_02" ] &&
     ! grep -Eq '(-D|-X|-F) .*(HNC_CTRL_BACKUP|HNC_SELF_UID|HNC_WEBUI)' "$MOCK_LOG"; then
     test_pass
 else

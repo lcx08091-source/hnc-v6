@@ -99,6 +99,7 @@ fi
 rm -f "$HNC_DIR"/run/offload_guard.* "$HNC_DIR/run/offload_quota.state" "$HNC_DIR/run/offload_quota.state.tmp" \
       "$HNC_DIR"/run/tc_ingress_* "$HNC_DIR"/run/tc_mirred_* "$HNC_DIR"/run/tc_police_* \
       "$HNC_DIR"/run/tc_ifb_user_* "$HNC_DIR"/run/tc_ifb_owned_* "$HNC_DIR"/run/tc_ifb_root_* "$HNC_DIR"/run/tc_ifb_up_* \
+      "$HNC_DIR"/run/tc_limit_repair_[1-9] "$HNC_DIR"/run/tc_limit_repair_[1-9][0-9] \
       "$HNC_DIR"/run/tc_u32_* "$HNC_DIR"/run/tc_netem_* "$HNC_DIR"/run/tc_delay_[0-9]* \
       "$HNC_DIR/run/tc_state.json" "$HNC_DIR/run/tc_cleanup_pending" "$HNC_DIR/run/tc_restore_partial" \
       "$HNC_DIR/run/tc_restore_done" "$HNC_DIR/run/tc_restore_done.working" "$HNC_DIR/run/tc_restore_done.tmp" \

@@ -1043,3 +1043,49 @@ func TestWatchdogProbePermissionNotAPDown(t *testing.T) {
 		t.Fatalf("permission failure mistaken for AP down: %#v, %d", r, *n)
 	}
 }
+
+func TestHealthNativeInterruptedLimit620(t *testing.T) {
+	e := newNatTestEnv(t)
+	e.inject(t, "wlan2", htbRoot(), nil)
+	e.write(t, "tc_ifindex_wlan2", "5")
+	// 首次限速中断，持久化只有编号，没有可供常规检查的速率。
+	if err := os.WriteFile(filepath.Join(e.dataDir, "devices.json"), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.dataDir, "rules.json"), []byte(`{"devices":{"aa:bb:cc:dd:ee:08":{"mark_id":9}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int) {
+		t.Helper()
+		if rc := nativeCheckHealth("wlan2"); rc != want {
+			t.Errorf("健康检查=%d 期望=%d", rc, want)
+		}
+	}
+	for _, id := range []string{"0", "03", "100", "8.tmp", "83.1", "-1", "13.bak"} {
+		e.write(t, "tc_limit_repair_"+id, "?")
+	}
+	check(natHealthOK)
+	lock := filepath.Join(e.runDir, "tc_action.lock")
+	if err := os.Mkdir(lock, 0700); err != nil {
+		t.Fatal(err)
+	}
+	e.write(t, "tc_limit_repair_9", "aa:bb:cc:dd:ee:08 9\n")
+	check(natHealthOK)
+	old := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(lock, old, old); err != nil {
+		t.Fatal(err)
+	}
+	check(natHealthDeviceClassLost)
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	check(natHealthDeviceClassLost)
+	if err := os.Remove(filepath.Join(e.runDir, "tc_limit_repair_9")); err != nil {
+		t.Fatal(err)
+	}
+	check(natHealthOK)
+	e.write(t, "tc_limit_repair_99", "aa:bb:cc:dd:ee:08 99\n")
+	check(natHealthDeviceClassLost)
+	e.write(t, "tc_restore_pending", "limit\n")
+	check(natHealthLost)
+}

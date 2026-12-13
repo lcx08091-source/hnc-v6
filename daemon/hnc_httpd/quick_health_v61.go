@@ -21,6 +21,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"hnc.io/dpid/dataplan"
 )
 
 const (
@@ -605,8 +607,13 @@ func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now
 		if _, err := os.Stat(filepath.Join(hncDir, "run", "tc_qos_fallback")); err == nil {
 			qosFallback = true
 		}
-		if _, err := os.Stat(filepath.Join(hncDir, "run", "tc_restore_pending")); err == nil {
+		run := filepath.Join(hncDir, "run")
+		if _, err := os.Lstat(filepath.Join(run, "tc_restore_pending")); err == nil {
 			restorePending = true
+		} else if waiting, err := dataplan.LimitRepairPending(run); err == nil {
+			restorePending = waiting
+		} else if !os.IsNotExist(err) {
+			rulesReady = false
 		}
 	}
 
