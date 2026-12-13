@@ -29,6 +29,7 @@
 
 #include <arpa/inet.h>
 #include <net/if.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -948,6 +949,11 @@ static int unpin_map(const char *path, int expected_fd)
 
 static int parse_mac_key(const char *s, struct mac_key *out)
 {
+    if (!s || strlen(s) != 17)
+        return -1;
+    for (int i = 0; i < 17; i++)
+        if ((i % 3 == 2) ? s[i] != ':' : !isxdigit((unsigned char)s[i]))
+            return -1;
     unsigned int b[6];
     char tail = 0;
     if (sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x%c",
@@ -1664,147 +1670,187 @@ static int cmd_check(const char *iface)
 
 static int cmd_update(const char *target, const char *markstr)
 {
-    uint32_t mark = 0;
-    if (parse_and_normalize_mark(markstr, 1, &mark) < 0) {
-        LOGE("invalid mark: %s", markstr);
-        return RC_MAP;
-    }
+    uint32_t mark = 0, ip_key = 0;
     struct mac_key mk;
-    if (parse_mac_key(target, &mk) == 0) {
-        int mfd = open_pinned_path(MAC_MAP_PIN, 0);
-        if (mfd < 0)
-            return RC_MAP;
-        int rc = (mark == 0) ? bpf_map_delete_any(mfd, &mk) : bpf_map_elem_update(mfd, &mk, mark);
-        close(mfd);
-        return (rc == 0 || rc == -ENOENT) ? RC_OK : RC_MAP;
-    }
-    uint32_t ip_key;
-    if (inet_pton(AF_INET, target, &ip_key) != 1) {
-        LOGE("invalid ip or mac: %s", target);
+    if (parse_and_normalize_mark(markstr, 1, &mark) < 0)
         return RC_MAP;
-    }
-    int fd = open_pinned_path(MAP_PIN, 0);
+    int mac = parse_mac_key(target, &mk) == 0;
+    if (!mac && inet_pton(AF_INET, target, &ip_key) != 1)
+        return RC_MAP;
+    const void *key = mac ? (const void *)&mk : (const void *)&ip_key;
+    int fd = open_pinned_path(mac ? MAC_MAP_PIN : MAP_PIN, 0);
     if (fd < 0)
         return RC_MAP;
-    int rc = (mark == 0) ? bpf_map_delete_any(fd, &ip_key) : bpf_map_elem_update(fd, &ip_key, mark);
+    int rc = mark == 0 ? bpf_map_delete_any(fd, key) : bpf_map_elem_update(fd, key, mark);
+    uint32_t actual = 0;
+    int readback = bpf_map_lookup_any(fd, key, &actual);
     close(fd);
-    return (rc == 0 || rc == -ENOENT) ? RC_OK : RC_MAP;
+    if (mark == 0)
+        return (rc == 0 || rc == -ENOENT) && readback == -ENOENT ? RC_OK : RC_MAP;
+    return rc == 0 && readback == 0 && actual == mark ? RC_OK : RC_MAP;
+}
+
+#define MARK_CAPACITY 256U
+struct mark_entry {
+    uint8_t key[sizeof(struct mac_key)];
+    uint32_t value;
+};
+
+struct mark_table {
+    size_t size;
+    struct mark_entry entries[MARK_CAPACITY];
+};
+
+struct mark_sync {
+    int fd;
+    size_t ksz;
+    struct mark_table before, desired;
+};
+
+static const struct mark_entry *mark_find(const struct mark_table *t, const void *key, size_t ksz)
+{
+    for (size_t i = 0; i < t->size; i++)
+        if (memcmp(t->entries[i].key, key, ksz) == 0)
+            return &t->entries[i];
+    return NULL;
+}
+
+static int mark_put(struct mark_table *t, const void *key, size_t ksz, uint32_t value)
+{
+    const struct mark_entry *e = mark_find(t, key, ksz);
+    if (e)
+        return e->value == value ? 0 : -EEXIST;
+    if (t->size >= MARK_CAPACITY)
+        return -E2BIG;
+    memcpy(t->entries[t->size].key, key, ksz);
+    t->entries[t->size++].value = value;
+    return 0;
+}
+
+static int read_marks(struct mark_sync *ip, struct mark_sync *mac)
+{
+    char line[256];
+    int has_v6 = 0;
+    while (fgets(line, sizeof(line), stdin)) {
+        char key[64], value[64], tail;
+        if (!strchr(line, '\n') && !feof(stdin))
+            return -EMSGSIZE;
+        int n = sscanf(line, "%63s %63s %c", key, value, &tail);
+        if (n <= 0 || key[0] == '#')
+            continue;
+        uint32_t mark;
+        if (n != 2 || parse_and_normalize_mark(value, 0, &mark) < 0)
+            return -EINVAL;
+        struct mac_key mk;
+        struct in_addr addr;
+        struct in6_addr v6;
+        int rc;
+        if (parse_mac_key(key, &mk) == 0)
+            rc = mark_put(&mac->desired, &mk, mac->ksz, mark);
+        else if (inet_pton(AF_INET, key, &addr) == 1)
+            rc = mark_put(&ip->desired, &addr.s_addr, ip->ksz, mark);
+        else if (inet_pton(AF_INET6, key, &v6) == 1) {
+            /* v6 由同批 MAC 项匹配，本版本没有独立 IPv6 地址表。 */
+            has_v6 = 1;
+            continue;
+        } else {
+            return -EINVAL;
+        }
+        if (rc != 0)
+            return rc;
+    }
+    return ferror(stdin) || (has_v6 && !mac->desired.size) ? -EINVAL : 0;
+}
+
+static int mark_snapshot(const struct mark_sync *s, struct mark_table *out)
+{
+    out->size = 0;
+    if (s->fd < 0)
+        return 0;
+    for (;;) {
+        uint8_t key[sizeof(struct mac_key)] = {0};
+        const void *prev = out->size ? out->entries[out->size - 1].key : NULL;
+        int rc = bpf_map_get_next_any(s->fd, prev, key);
+        if (rc == -ENOENT)
+            return 0;
+        uint32_t value = 0;
+        if (rc != 0 || out->size >= MARK_CAPACITY || mark_find(out, key, s->ksz) ||
+            bpf_map_lookup_any(s->fd, key, &value) != 0)
+            return -EIO;
+        memcpy(out->entries[out->size].key, key, s->ksz);
+        out->entries[out->size++].value = value;
+    }
+}
+
+static int mark_delta(const struct mark_sync *s, const struct mark_table *old, const struct mark_table *goal)
+{
+    /* 先回收失效键，满表也能切换设备，不重写未改变的标记。 */
+    for (size_t i = 0; i < old->size; i++) {
+        const struct mark_entry *e = &old->entries[i];
+        if (!mark_find(goal, e->key, s->ksz) && bpf_map_delete_any(s->fd, e->key) != 0)
+            return -EIO;
+    }
+    for (size_t i = 0; i < goal->size; i++) {
+        const struct mark_entry *e = &goal->entries[i];
+        const struct mark_entry *was = mark_find(old, e->key, s->ksz);
+        if ((!was || was->value != e->value) && bpf_map_elem_update(s->fd, e->key, e->value) != 0)
+            return -EIO;
+    }
+    return 0;
+}
+
+static int marks_match(const struct mark_sync *s, const struct mark_table *want)
+{
+    struct mark_table actual;
+    if (mark_snapshot(s, &actual) != 0 || actual.size != want->size)
+        return 0;
+    for (size_t i = 0; i < actual.size; i++) {
+        const struct mark_entry *got = &actual.entries[i];
+        const struct mark_entry *e = mark_find(want, got->key, s->ksz);
+        if (!e || e->value != got->value)
+            return 0;
+    }
+    return 1;
+}
+
+static int restore_marks(const struct mark_sync *s)
+{
+    struct mark_table partial;
+    return mark_snapshot(s, &partial) == 0 && mark_delta(s, &partial, &s->before) == 0 &&
+           marks_match(s, &s->before);
 }
 
 static int cmd_sync(void)
 {
-    int ip_fd  = open_pinned_path(MAP_PIN, 0);
-    if (ip_fd < 0)
+    struct mark_sync ip = { .fd = -1, .ksz = sizeof(uint32_t) };
+    struct mark_sync mac = { .fd = -1, .ksz = sizeof(struct mac_key) };
+    int rc = read_marks(&ip, &mac);
+    if (rc != 0) {
+        LOGE("sync: invalid or incomplete request (%s)", strerror(-rc));
         return RC_MAP;
-    int mac_fd = open_pinned_path(MAC_MAP_PIN, 1);
-
-    uint32_t active_ips[256];
-    uint32_t active_ip_marks[256];
-    size_t active_ip_cnt = 0;
-
-    struct mac_key active_macs[256];
-    uint32_t active_mac_marks[256];
-    size_t active_mac_cnt = 0;
-
-    char line[256];
-    while (fgets(line, sizeof(line), stdin)) {
-        char keystr[64], markstr[64];
-        if (sscanf(line, "%63s %63s", keystr, markstr) != 2 || keystr[0] == '#')
-            continue;
-        uint32_t mark = 0;
-        if (parse_and_normalize_mark(markstr, 0, &mark) < 0)
-            continue;
-
-        struct mac_key mk;
-        if (parse_mac_key(keystr, &mk) == 0) {
-            int dup = 0;
-            for (size_t i = 0; i < active_mac_cnt; i++) {
-                if (memcmp(&active_macs[i], &mk, sizeof(mk)) == 0) {
-                    active_mac_marks[i] = mark;
-                    dup = 1;
-                    break;
-                }
-            }
-            if (!dup && active_mac_cnt < 256) {
-                active_macs[active_mac_cnt] = mk;
-                active_mac_marks[active_mac_cnt] = mark;
-                active_mac_cnt++;
-            }
-            continue;
-        }
-        struct in_addr addr;
-        if (inet_pton(AF_INET, keystr, &addr) == 1) {
-            int dup = 0;
-            for (size_t i = 0; i < active_ip_cnt; i++) {
-                if (active_ips[i] == addr.s_addr) {
-                    active_ip_marks[i] = mark;
-                    dup = 1;
-                    break;
-                }
-            }
-            if (!dup && active_ip_cnt < 256) {
-                active_ips[active_ip_cnt] = addr.s_addr;
-                active_ip_marks[active_ip_cnt] = mark;
-                active_ip_cnt++;
-            }
-        }
     }
-
-    /* Prune stale entries BEFORE inserting new entries so full 256-entry maps
-     * never reject new clients with -E2BIG. */
-    int rem_ip = 0, rem_mac = 0;
-    uint32_t cur_ip = 0, next_ip = 0;
-    int irc = bpf_map_get_next_any(ip_fd, NULL, &cur_ip);
-    for (int guard = 0; irc == 0 && guard < 1024; guard++) {
-        int nrc = bpf_map_get_next_any(ip_fd, &cur_ip, &next_ip);
-        int keep = 0;
-        for (size_t i = 0; i < active_ip_cnt; i++) {
-            if (active_ips[i] == cur_ip) { keep = 1; break; }
-        }
-        if (!keep && bpf_map_delete_any(ip_fd, &cur_ip) == 0)
-            rem_ip++;
-        cur_ip = next_ip;
-        irc = nrc;
+    ip.fd = open_pinned_path(MAP_PIN, 0);
+    if (ip.fd < 0)
+        return RC_MAP;
+    mac.fd = open_pinned_path(MAC_MAP_PIN, 1);
+    if ((mac.fd < 0 && (errno != ENOENT || mac.desired.size)) ||
+        mark_snapshot(&ip, &ip.before) || mark_snapshot(&mac, &mac.before)) {
+        LOGE("sync: cannot read current mark tables");
+        rc = RC_MAP;
+    } else if (mark_delta(&ip, &ip.before, &ip.desired) ||
+               mark_delta(&mac, &mac.before, &mac.desired) ||
+               !marks_match(&ip, &ip.desired) || !marks_match(&mac, &mac.desired)) {
+        int ip_ok = restore_marks(&ip);
+        int mac_ok = restore_marks(&mac);
+        LOGE("sync failed; rollback verified: ip=%d mac=%d", ip_ok, mac_ok);
+        rc = RC_MAP;
     }
-
-    if (mac_fd >= 0) {
-        struct mac_key cur_m, next_m;
-        memset(&cur_m, 0, sizeof(cur_m));
-        memset(&next_m, 0, sizeof(next_m));
-        int mrc = bpf_map_get_next_any(mac_fd, NULL, &cur_m);
-        for (int guard = 0; mrc == 0 && guard < 1024; guard++) {
-            int nmrc = bpf_map_get_next_any(mac_fd, &cur_m, &next_m);
-            int keep = 0;
-            for (size_t i = 0; i < active_mac_cnt; i++) {
-                if (memcmp(&active_macs[i], &cur_m, sizeof(struct mac_key)) == 0) {
-                    keep = 1;
-                    break;
-                }
-            }
-            if (!keep && bpf_map_delete_any(mac_fd, &cur_m) == 0)
-                rem_mac++;
-            cur_m = next_m;
-            mrc = nmrc;
-        }
-    }
-
-    int n_ip = 0, n_mac = 0;
-    for (size_t i = 0; i < active_ip_cnt; i++) {
-        if (bpf_map_elem_update(ip_fd, &active_ips[i], active_ip_marks[i]) == 0)
-            n_ip++;
-    }
-    if (mac_fd >= 0) {
-        for (size_t i = 0; i < active_mac_cnt; i++) {
-            if (bpf_map_elem_update(mac_fd, &active_macs[i], active_mac_marks[i]) == 0)
-                n_mac++;
-        }
-        close(mac_fd);
-    }
-
-    close(ip_fd);
-    LOGI("sync: updated ip=%d mac=%d, removed stale ip=%d mac=%d",
-         n_ip, n_mac, rem_ip, rem_mac);
-    return RC_OK;
+    close(ip.fd);
+    if (mac.fd >= 0)
+        close(mac.fd);
+    if (!rc)
+        LOGI("sync: verified ip=%zu mac=%zu", ip.desired.size, mac.desired.size);
+    return rc;
 }
 
 static int detach_hnc_filters_on_ifindex(int nlfd, unsigned ifindex)
@@ -1918,7 +1964,7 @@ static void usage(const char *prog)
         prog, prog, prog, prog, prog, prog, prog);
 }
 
-int main(int argc, char **argv)
+static int run_command(int argc, char **argv)
 {
     if (argc < 2) { usage(argv[0]); return RC_USAGE; }
     const char *cmd = argv[1];
@@ -1957,4 +2003,50 @@ int main(int argc, char **argv)
     }
     usage(argv[0]);
     return RC_USAGE;
+}
+
+/* guard、tc 恢复与独立同步可能同时触发，共享 pin 的写入由同一把进程锁串行化。 */
+static int writer_lock(void)
+{
+    const char *dir = getenv("HNC_DIR");
+    if (!dir || dir[0] != '/' || strstr(dir, ".."))
+        dir = "/data/local/hnc";
+    char path[576];
+    int n = snprintf(path, sizeof(path), "%s/run", dir);
+    if (n <= 0 || (size_t)n >= sizeof(path) || (mkdir(path, 0700) != 0 && errno != EEXIST))
+        return -1;
+    n = snprintf(path, sizeof(path), "%s/run/clsact_ctl.lock", dir);
+    if (n <= 0 || (size_t)n >= sizeof(path))
+        return -1;
+    int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return -1;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() && st.st_nlink == 1) {
+        for (int i = 0; i < 40; i++) {
+            if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+                return fd;
+            if (errno != EWOULDBLOCK && errno != EINTR)
+                break;
+            usleep(50000);
+        }
+    }
+    close(fd);
+    return -1;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2 || (strcmp(argv[1], "install") && strcmp(argv[1], "repair") &&
+                     strcmp(argv[1], "update") && strcmp(argv[1], "sync") &&
+                     strcmp(argv[1], "uninstall")))
+        return run_command(argc, argv);
+    int fd = writer_lock();
+    if (fd < 0) {
+        LOGE("cannot acquire clsact writer lock");
+        return RC_MAP;
+    }
+    int rc = run_command(argc, argv);
+    close(fd);
+    return rc;
 }
