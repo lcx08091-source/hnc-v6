@@ -234,6 +234,7 @@ func TestDataplaneRC2RejectToDropFallbackAndTableIsolation(t *testing.T) {
 
 func TestNativeRC2NoIFBFullRestoreAndColorOSIngressBypass(t *testing.T) {
 	dir := setupNativeTierTestEnv(t, "wlan2")
+	writeFileT(t, filepath.Join(dir, "data", "devices.json"), `{"aa:bb:cc:dd:ee:11":{"ip":"192.168.43.21","online":true}}`)
 	if err := os.WriteFile(filepath.Join(dir, "data", "rules.json"), []byte(`{
 		"version": 1,
 		"devices": {

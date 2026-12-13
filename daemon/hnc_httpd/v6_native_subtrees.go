@@ -589,6 +589,8 @@ func buildAppLimitSubtreeNetlinkBatchWithAQM(
 //     (确保在 POSTROUTING HNC_EGRESS_FIX 清除高 8 位前持久化进 conntrack, 后续下行包零漏标!);
 //   - HNC_QUIC_APPLIM: 对受限应用目的 IP 的 UDP 443 返回 REJECT, 引导 HTTP/3 平滑回落 TCP 精确控速。
 func BuildAppLimitFirewallPayloads(assignments []V6AppLimitSlotAssignment, devIPv4ByMAC map[string]string, devIPv6ByMAC map[string][]string) ([]byte, []byte) {
+	devIPv4ByMAC = exclusiveFirewallIPv4(devIPv4ByMAC)
+	devIPv6ByMAC = exclusiveFirewallIPv6(devIPv6ByMAC)
 	var v4, v6 bytes.Buffer
 
 	v4.WriteString("*mangle\n:HNC_APP_LIMIT_UP - [0:0]\n:HNC_APP_LIMIT_DOWN - [0:0]\n")
@@ -1159,100 +1161,6 @@ var (
 	v6ClearIngressPoliceFn = func(_, _ string, _ int) error { return nil }
 )
 
-func subtreeDeviceNeedsMark(hncDir, mac string, mid int, dm map[string]any) bool {
-	if mid < 1 || mid > 99 {
-		return false
-	}
-	if anyToRuleBool(dm["limit_enabled"]) || anyToRuleBool(dm["delay_enabled"]) ||
-		anyToRuleBool(dm["sqm_enabled"]) || anyToRuleBool(dm["app_qos"]) {
-		return true
-	}
-	for _, f := range []string{"down_mbps", "up_mbps", "delay_ms", "jitter_ms", "loss_pct"} {
-		if numFieldGT0(dm[f]) {
-			return true
-		}
-	}
-	return deviceHasSecondaryQdiscOwner(hncDir, "", mac, mid, dm)
-}
-
-func isSubtreeGlobalOrULAIPv6(ip net.IP) bool {
-	if ip == nil || ip.To4() != nil {
-		return false
-	}
-	return !ip.IsUnspecified() && !ip.IsLoopback() && !ip.IsMulticast() && !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast()
-}
-
-func collectSubtreeDeviceIPv6Addrs(hncDir, mac string, liveIPv6 map[string][]string, neighMap map[string][]net.IP) []string {
-	mac = strings.ToLower(strings.TrimSpace(mac))
-	if !macRE.MatchString(mac) {
-		return nil
-	}
-	seen := make(map[string]bool)
-	var out []string
-	addAddr := func(raw string) bool {
-		if len(out) >= v6IPv6MaxAddrs {
-			return false
-		}
-		parsed := net.ParseIP(strings.TrimSpace(raw))
-		if !isSubtreeGlobalOrULAIPv6(parsed) {
-			return true
-		}
-		s := parsed.String()
-		if !seen[s] {
-			seen[s] = true
-			out = append(out, s)
-		}
-		return len(out) < v6IPv6MaxAddrs
-	}
-	for _, raw := range liveIPv6[mac] {
-		if !addAddr(raw) {
-			return out
-		}
-	}
-	for _, ip6 := range neighMap[mac] {
-		if isSubtreeGlobalOrULAIPv6(ip6) && !addAddr(ip6.String()) {
-			return out
-		}
-	}
-	if hncDir != "" && len(out) < v6IPv6MaxAddrs {
-		if b, err := os.ReadFile(filepath.Join(hncDir, "run", "v6", mac)); err == nil && len(b) > 0 {
-			type snapEntry struct {
-				addr   string
-				seenTS int64
-				idx    int
-			}
-			var snaps []snapEntry
-			for i, ln := range strings.Split(string(b), "\n") {
-				trimmed := strings.TrimSpace(ln)
-				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-					continue
-				}
-				fs := strings.Fields(trimmed)
-				if len(fs) == 0 {
-					continue
-				}
-				var ts int64
-				if len(fs) >= 2 {
-					ts, _ = strconv.ParseInt(fs[1], 10, 64)
-				}
-				snaps = append(snaps, snapEntry{addr: fs[0], seenTS: ts, idx: i})
-			}
-			sort.Slice(snaps, func(i, j int) bool {
-				if snaps[i].seenTS != snaps[j].seenTS {
-					return snaps[i].seenTS > snaps[j].seenTS
-				}
-				return snaps[i].idx < snaps[j].idx
-			})
-			for _, se := range snaps {
-				if !addAddr(se.addr) {
-					break
-				}
-			}
-		}
-	}
-	return out
-}
-
 // BuildFirewallPayloads 从 rules.json 快照(root)与在线 IPv4 映射(liveIPv4)全量构造设备级
 // 双栈 iptables-restore / ip6tables-restore --noflush 载荷(:HNC_MARK - [0:0] 与 :HNC_CTRL - [0:0])。
 func BuildFirewallPayloads(hncDir string, root map[string]any, liveIPv4 map[string]string, rejectDropFallback bool) ([]byte, []byte) {
@@ -1261,134 +1169,30 @@ func BuildFirewallPayloads(hncDir string, root map[string]any, liveIPv4 map[stri
 
 func buildFirewallPayloadsWithIPv6(hncDir string, root map[string]any, liveIPv4 map[string]string, liveIPv6 map[string][]string, rejectDropFallback bool) ([]byte, []byte) {
 	if root == nil && hncDir != "" {
-		root, _ = rulesStore.ReadAll(hncDir)
+		var err error
+		root, err = rulesStore.ReadAll(hncDir)
+		if err != nil {
+			return nil, nil
+		}
 	}
 	if liveIPv4 == nil && hncDir != "" {
-		liveIPv4 = readLiveDeviceIPv4Map(hncDir)
+		var err error
+		liveIPv4, err = currentFirewallAddresses(hncDir, readHotspotIfaceName(hncDir), "", "")
+		if err != nil {
+			return nil, nil
+		}
 	}
-
-	type devEntry struct {
-		mac  string
-		ipv4 string
-		mid  int
-	}
-	markedByMAC := make(map[string]devEntry)
-	devIPByMAC := make(map[string]string)
-	if devs, ok := root["devices"].(map[string]any); ok {
-		for rawMAC, rawObj := range devs {
-			mac := strings.ToLower(strings.TrimSpace(rawMAC))
-			dm, ok := rawObj.(map[string]any)
-			if !ok || !macRE.MatchString(mac) {
-				continue
-			}
-			ip := strings.TrimSpace(liveIPv4[mac])
-			if !validStrictIPv4(ip) {
-				if sIP := strings.TrimSpace(anyToRuleString(dm["ip"])); validStrictIPv4(sIP) {
-					ip = sIP
-				} else {
-					ip = ""
+	marked, blocked := desiredFirewallDevices(hncDir, root, liveIPv4, "", 0, false, false)
+	if liveIPv6 == nil && (len(marked) > 0 || len(blocked) > 0) && v6DumpIPv6NeighborsFn != nil {
+		if iface := readHotspotIfaceName(hncDir); iface != "" {
+			if idx, err := v6ResolveIfaceIndexFn(iface); err == nil && idx > 0 {
+				if nm, err := v6DumpIPv6NeighborsFn(map[int]bool{idx: true}); err == nil {
+					liveIPv6 = firewallIPv6FromNeighbors(nm)
 				}
 			}
-			if ip != "" {
-				devIPByMAC[mac] = ip
-			}
-			mid := anyToRuleInt(dm["mark_id"])
-			if subtreeDeviceNeedsMark(hncDir, mac, mid, dm) {
-				markedByMAC[mac] = devEntry{mac: mac, ipv4: ip, mid: mid}
-			}
 		}
 	}
-
-	blockedByMAC := make(map[string]string)
-	addBlocked := func(raw string) {
-		mac := strings.ToLower(strings.TrimSpace(raw))
-		if !macRE.MatchString(mac) {
-			return
-		}
-		ip := strings.TrimSpace(liveIPv4[mac])
-		if !validStrictIPv4(ip) {
-			ip = devIPByMAC[mac]
-		}
-		blockedByMAC[mac] = ip
-	}
-	switch bl := root["blacklist"].(type) {
-	case []any:
-		for _, v := range bl {
-			addBlocked(anyToRuleString(v))
-		}
-	case []string:
-		for _, v := range bl {
-			addBlocked(v)
-		}
-	}
-
-	markedList := make([]devEntry, 0, len(markedByMAC))
-	for _, d := range markedByMAC {
-		markedList = append(markedList, d)
-	}
-	sort.Slice(markedList, func(i, j int) bool { return markedList[i].mac < markedList[j].mac })
-
-	blockedList := make([]devEntry, 0, len(blockedByMAC))
-	for mac, ip := range blockedByMAC {
-		blockedList = append(blockedList, devEntry{mac: mac, ipv4: ip})
-	}
-	sort.Slice(blockedList, func(i, j int) bool { return blockedList[i].mac < blockedList[j].mac })
-
-	var neighMap map[string][]net.IP
-	if liveIPv6 == nil && (len(markedList) > 0 || len(blockedList) > 0) && v6DumpIPv6NeighborsFn != nil {
-		if nm, nErr := v6DumpIPv6NeighborsFn(nil); nErr == nil {
-			neighMap = nm
-		}
-	}
-
-	var v4, v6 bytes.Buffer
-	v4.WriteString("*mangle\n:HNC_MARK - [0:0]\n")
-	v6.WriteString("*mangle\n:HNC_MARK - [0:0]\n")
-	for _, d := range markedList {
-		markVal, markMask := readDeviceMarkSpec(hncDir, d.mid)
-		xmark := fmt.Sprintf("0x%08x/0x%08x", markVal, markMask)
-		zeroMatch := fmt.Sprintf("0x0/0x%08x", markMask)
-		if d.ipv4 != "" {
-			fmt.Fprintf(&v4, "-A HNC_MARK -s %s/32 -m mac --mac-source %s -j MARK --set-xmark %s\n", d.ipv4, d.mac, xmark)
-		}
-		fmt.Fprintf(&v4, "-A HNC_MARK -m mac --mac-source %s -m mark --mark %s -j MARK --set-xmark %s\n", d.mac, zeroMatch, xmark)
-		if d.ipv4 != "" {
-			fmt.Fprintf(&v4, "-A HNC_MARK -d %s/32 -j MARK --set-xmark %s\n", d.ipv4, xmark)
-		}
-		fmt.Fprintf(&v6, "-A HNC_MARK -m mac --mac-source %s -m mark --mark %s -j MARK --set-xmark %s\n", d.mac, zeroMatch, xmark)
-		for _, ip6 := range collectSubtreeDeviceIPv6Addrs(hncDir, d.mac, liveIPv6, neighMap) {
-			fmt.Fprintf(&v6, "-A HNC_MARK -d %s/128 -j MARK --set-xmark %s\n", ip6, xmark)
-		}
-	}
-	v4.WriteString("COMMIT\n")
-	v6.WriteString("COMMIT\n")
-
-	v4.WriteString("*filter\n:HNC_CTRL - [0:0]\n")
-	v6.WriteString("*filter\n:HNC_CTRL - [0:0]\n")
-	for _, b := range blockedList {
-		if rejectDropFallback {
-			fmt.Fprintf(&v4, "-A HNC_CTRL -m mac --mac-source %s -p tcp -j DROP\n", b.mac)
-			fmt.Fprintf(&v6, "-A HNC_CTRL -m mac --mac-source %s -p tcp -j DROP\n", b.mac)
-		} else {
-			fmt.Fprintf(&v4, "-A HNC_CTRL -m mac --mac-source %s -p tcp -j REJECT --reject-with tcp-reset\n", b.mac)
-			fmt.Fprintf(&v6, "-A HNC_CTRL -m mac --mac-source %s -p tcp -j REJECT --reject-with tcp-reset\n", b.mac)
-		}
-		fmt.Fprintf(&v4, "-A HNC_CTRL -m mac --mac-source %s -p udp --dport 443 -j DROP\n", b.mac)
-		fmt.Fprintf(&v4, "-A HNC_CTRL -m mac --mac-source %s -j DROP\n", b.mac)
-		if b.ipv4 != "" {
-			fmt.Fprintf(&v4, "-A HNC_CTRL -s %s/32 -m mac --mac-source %s -j DROP\n", b.ipv4, b.mac)
-			fmt.Fprintf(&v4, "-A HNC_CTRL -d %s/32 -j DROP\n", b.ipv4)
-		}
-		fmt.Fprintf(&v6, "-A HNC_CTRL -m mac --mac-source %s -p udp --dport 443 -j DROP\n", b.mac)
-		fmt.Fprintf(&v6, "-A HNC_CTRL -m mac --mac-source %s -j DROP\n", b.mac)
-		for _, ip6 := range collectSubtreeDeviceIPv6Addrs(hncDir, b.mac, liveIPv6, neighMap) {
-			fmt.Fprintf(&v6, "-A HNC_CTRL -d %s/128 -j DROP\n", ip6)
-		}
-	}
-	v4.WriteString("COMMIT\n")
-	v6.WriteString("COMMIT\n")
-
-	return v4.Bytes(), v6.Bytes()
+	return renderDeviceFirewall(hncDir, marked, blocked, exclusiveFirewallIPv6(liveIPv6), rejectDropFallback)
 }
 
 func writeNativeRestoreAppQoSPlan(hncDir, iface string, root map[string]any, liveIPv4 map[string]string) error {
@@ -1730,10 +1534,9 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 		}
 	}
 
-	onlineLiveIPv4 := readLiveDeviceIPv4Map(s.hncDir)
-	liveIPv4 := make(map[string]string, len(onlineLiveIPv4)+8)
-	for k, v := range onlineLiveIPv4 {
-		liveIPv4[k] = v
+	liveIPv4, err := currentFirewallAddresses(s.hncDir, readHotspotIfaceName(s.hncDir), "", "")
+	if err != nil {
+		return rep, errors.Join(err, markLimitRepair(s.hncDir))
 	}
 
 	type devRestoreSpec struct {
@@ -1774,14 +1577,6 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 			}
 			seenDeviceMid[mid] = mac
 			ip := liveIPv4[mac]
-			if ip == "" {
-				if sIP := strings.TrimSpace(anyToRuleString(dm["ip"])); validStrictIPv4(sIP) {
-					ip = sIP
-				}
-			}
-			if ip != "" {
-				liveIPv4[mac] = ip
-			}
 			var dnBps, upBps uint64
 			if anyToRuleBool(dm["limit_enabled"]) && !anyToRuleBool(dm["limit_pending_sync"]) {
 				var de, ue error
