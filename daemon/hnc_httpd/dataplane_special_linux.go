@@ -86,10 +86,14 @@ func inspectV6SpecialTree(dir, iface string, idx int, spec v6SpecialClassSpec, q
 		if !ok && slot.absent() && q.kind == "" {
 			return nil
 		}
-		if !ok || c.HandleRaw != id || c.ParentRaw != rtnlHtbRootCls || c.RateBps == 0 || c.CeilBps < c.RateBps || !(slot.all || slot.ipv4 || slot.ipv6) {
+		if !ok || c.HandleRaw != id || c.ParentRaw != rtnlHtbRootCls || c.RateBps == 0 || c.CeilBps < c.RateBps {
 			return fmt.Errorf("tc: %s unsigned or incomplete %s", iface, name)
 		}
-		if slot == &st.legacy && (q.handle != handle || !slot.all && !(slot.ipv4 && slot.ipv6)) {
+		recoverable := !slot.hasFW() && spec.unfinishedClass.matchesUnfinished(c, q.handle, q.kind)
+		if !recoverable && !slot.hasFW() {
+			return fmt.Errorf("tc: %s missing filter signature on %s", iface, name)
+		}
+		if !recoverable && slot == &st.legacy && (q.handle != handle || !slot.all && !(slot.ipv4 && slot.ipv6)) {
 			return fmt.Errorf("tc: %s legacy signature incomplete on %s", iface, name)
 		}
 		slot.class = c

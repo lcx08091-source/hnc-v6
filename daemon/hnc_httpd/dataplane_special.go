@@ -9,6 +9,7 @@ type v6SpecialClassSpec struct {
 	classID, leafHandle, mark, mask uint32
 	prio4, prio6                    uint16
 	legacyClassID, legacyLeaf       uint32
+	unfinishedClass                 *v6SpecialSlot // 仅供同一持锁事务补偿，常规读回必须为空。
 }
 type v6SpecialState struct {
 	root, def      HTBClassStat
