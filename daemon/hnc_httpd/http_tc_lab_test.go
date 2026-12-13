@@ -560,6 +560,32 @@ func TestHTTPTCKernel(t *testing.T) {
 	if med := rtt() - base; med > 40*time.Millisecond {
 		t.Fatalf("RTT did not recover: %v", med)
 	}
+	// SQM 仍占用设备类，限速已撤销。模拟一次先前中断留下的孤立上行限速。
+	act("rule_clear")
+	act("delay_set", "delay_ms", "40", "jitter_ms", "0", "loss_pct", "0")
+	if raw, err := exec.CommandContext(ctx, "tc", "class", "change", "dev", "ifb0", "parent", "1:1", "classid", "1:5", "htb", "rate", "1mbit", "ceil", "1mbit").CombinedOutput(); err != nil {
+		t.Fatalf("cannot inject stale IFB class %v: %s", err, raw)
+	}
+	if before := labWAN(t, ctx, "up"); before < .65 || before > 1.2 {
+		t.Fatalf("injection did not limit upload: %.3f", before)
+	}
+	act("delay_clear")
+	for _, p := range []struct {
+		dev, dir string
+		floor    float64
+	}{{"ifb0", "up", 2}, {"wlan2", "down", 4}} {
+		idx, err := nlIfaceIndexByName(p.dev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, present, err := nlReadDeviceClassRate(idx, 5)
+		after := labWAN(t, ctx, p.dir)
+		t.Logf("SHARED RESET %s class=%d B/s present=%v TCP=%.3f Mbps", p.dev, got, present, after)
+		if err != nil || !present || !limitRateMatch(got, DefaultHTBRootRateBps) || after < p.floor {
+			t.Fatalf("stale %s rate after delay_clear %v", p.dev, err)
+		}
+	}
+	act("rule_set", "rate_down", "2mbit", "rate_up", "1mbit")
 	act("rule_sqm", "enabled", "false")
 	act("rule_clear")
 	if after := labWAN(t, ctx, "down"); after < 4 {
