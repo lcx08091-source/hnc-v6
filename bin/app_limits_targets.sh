@@ -147,7 +147,8 @@ AL_CHECK
 al_reset_targets() {
     local IFACE IFACE_IDX mode restore=$1 action cid
     AL_PREVIOUS=""
-    rm -f "$AL_DEVS_FILE" || return 1
+    # 旧版本可能只有设备表。读取失败或补叶中断时仍需保留，不能先拆保护。
+    # 在同一把 tc_action.lock 下，ensure_class 读内核实际子类决定是否补叶。
     while read -r IFACE IFACE_IDX mode; do
         action=$restore
         [ "$mode" != retire ] || action=1
@@ -161,7 +162,13 @@ al_reset_targets() {
     done <<AL_RESET_ALL
 $AL_ALL
 AL_RESET_ALL
-    [ "$restore" = 0 ] || rm -f "$AL_TREE_FILE"
+    # 重建时由调用方在核验新树后原子替换；撤销时须确认所有接口仍是这一代。
+    [ "$restore" != 0 ] || return 0
+    IFACE=$AL_PRIMARY
+    IFACE_IDX=$AL_PRIMARY_IDX
+    al_still_owned && al_verify_bindings &&
+        tc_app_snapshot_current "$AL_DEVS_FILE" "$AL_INPUT/app_limits.devs" &&
+        tc_app_state_safe "$AL_TREE_FILE" && rm -f "$AL_TREE_FILE" "$AL_DEVS_FILE"
 }
 
 al_restore_unused_leaves() {

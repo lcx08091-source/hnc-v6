@@ -1799,7 +1799,7 @@ al_restore_unused_leaves || exit 14
 
 if [ "$applied" -gt 0 ] && [ "$batch_top_inited" = 1 ]; then
     al_all_classes_alive "$APP_SIG" || exit 14
-    tc_regular_or_missing "$AL_DEVS_FILE" && tc_regular_or_missing "$AL_TREE_FILE" &&
+    tc_app_snapshot_current "$AL_DEVS_FILE" "$AL_INPUT/app_limits.devs" && tc_app_state_safe "$AL_TREE_FILE" &&
         sort -u "$DEVS_TMP" > "$AL_INPUT/devs" && mv -f "$AL_INPUT/devs" "$AL_DEVS_FILE" || exit 14
     mv -f "$TREE_TMP" "$AL_TREE_FILE" || exit 14
     used_slots=$((next_client_idx - 1))
@@ -1850,7 +1850,6 @@ if [ "$applied" -gt 0 ] && [ "$batch_top_inited" = 1 ]; then
 else
     if [ -s "$TREE_TMP" ]; then mv -f "$TREE_TMP" "$AL_TREE_FILE" || exit 14; fi
     al_reset_targets 1 || exit 14
-    rm -f "$AL_DEVS_FILE" "$AL_TREE_FILE" 2>/dev/null
     cleanup_ipt_app_limits || exit 14
 fi
 
