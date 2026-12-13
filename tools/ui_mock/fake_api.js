@@ -3661,6 +3661,8 @@
   function v6MultiIfacePayload() {
     return {
       ok: true,
+      updated_at: now(),
+      managed_downstreams: MOCK_HS_ACTIVE ? [{ iface: IFACE }, { iface: 'ap_br_wlan2' }] : [],
       primary_downstream: MOCK_HS_ACTIVE ? IFACE : '',
       shape_targets: MOCK_HS_ACTIVE ? [IFACE, 'ap_br_wlan2'] : [],
       dual_band_or_mlo: MOCK_HS_ACTIVE,
@@ -3674,7 +3676,7 @@
       lan_fastlane_class: '1:fffe',
       lan_fastlane_gbps: 2.5,
       tun0_guard: {
-        vpn_active: false,
+        ip_rules_known: true, vpn_active: false,
         loop_risk_detected: false,
         low16_mark_safe: true
       }

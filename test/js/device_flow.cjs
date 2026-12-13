@@ -1031,6 +1031,25 @@ async function checkSettings(page, preview) {
   assert.deepEqual(saved[0],saved[1]);
   assert.deepEqual(errors,[]);
   console.log('PASS 设置与护航导入共用摘要校验、手动确认、恢复回读及部分警告');
+
+  const presentation=await page.evaluate(()=>{
+    const old=V6.multiIface;
+    const snap={updated_at:Math.floor(Date.now()/1000),managed_downstreams:[{}],shape_targets:['ap03'],tun0_guard:{vpn_active:true,ip_rules_known:false,low16_mark_safe:true,loop_risk_detected:false}};
+    function run(s,cache){
+      v6ApplyMultiIfaceData(s,cache);
+      const h=document.createElement('div');
+      h.innerHTML=v6RenderBlackboxCardHtml();
+      return h.textContent;
+    }
+    const out=[run({snapshot:snap}),run({snapshot:{...snap,managed_downstreams:null,shape_targets:null}}),run(snap,true),run({snapshot:{...snap,managed_downstreams:[],shape_targets:[]}})];
+    V6.multiIface=old;
+    return out;
+  });
+  assert.match(presentation[0],/整形目标.*ap03/);
+  assert.match(presentation[0],/防环待核验/);
+  assert.doesNotMatch(presentation.slice(1).join(''),/ap03|安全隔离/);
+  assert.match(presentation[3],/暂无整形目标/);
+  console.log('PASS 多网目标为未知和空集时清除旧接口，探测失败后聚合缓存不能恢复旧状态');
 }
 
 async function main() {
