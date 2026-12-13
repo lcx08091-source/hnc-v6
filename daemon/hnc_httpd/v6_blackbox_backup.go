@@ -321,37 +321,27 @@ type blackboxAttribution struct {
 	culpritIsHog  bool
 }
 
+func blackboxSharePct(rate, total int64) float64 {
+	if rate <= 0 || total <= 0 {
+		return 0
+	}
+	return 100 * float64(rate) / float64(total)
+}
+
 func attributeBlackboxSpike(
 	in BlackboxTickInput,
-	rttSpike, downBwSpike, bwSpike bool,
+	rttSpike, hitUplink, bwSpike bool,
 	effDownBps, effUpBps int64,
 	downUtilPct, upUtilPct float64,
 	culprit *BlackboxDeviceSample,
-	culpritTotal int64,
-	sharePct float64,
 ) blackboxAttribution {
 	hitThermal := in.ThermalShaperOn || in.ThermalStage >= 2
 
-	hitUplink := false
-	if in.UpCapacityBps > 0 {
-		hitUplink = upUtilPct >= v6BlackboxUpSaturatePct
-	} else {
-		hitUplink = effUpBps >= v6BlackboxBurstFloorBps*2 ||
-			(rttSpike && effUpBps >= v6BlackboxBurstFloorBps/2 && effUpBps > effDownBps)
-	}
-
-	// 严格保护低速率设备: 仅当单设备总流量 >= 500 KB/s (4 Mbps) 且显著挤占带宽池时才认定为抢网
-	hitHog := false
-	if culpritTotal >= v6BlackboxMinHogBps {
-		switch {
-		case in.CapacityBps > 0 && (downUtilPct >= 75.0 || float64(culprit.RxBps)/float64(in.CapacityBps) >= 0.50) && sharePct >= 45.0:
-			hitHog = true
-		case in.CapacityBps <= 0 && culprit.RxBps >= v6BlackboxBurstFloorBps && sharePct >= 45.0:
-			hitHog = true
-		case downBwSpike && sharePct >= 45.0:
-			hitHog = true
-		}
-	}
+	// 设备上下行速率不可相互补足。整口存在未归属流量时，不能只用已知设备作分母。
+	downShare := blackboxSharePct(culprit.RxBps, effDownBps)
+	hitHog := culprit.RxBps >= v6BlackboxMinHogBps && downShare >= 45 &&
+		((in.CapacityBps > 0 && (downUtilPct >= 75 || float64(culprit.RxBps) >= float64(in.CapacityBps)/2)) ||
+			(in.CapacityBps <= 0 && culprit.RxBps >= v6BlackboxBurstFloorBps))
 
 	// 严格区分蜂窝上游、Wi-Fi STA 中继上游与无信号遥测上游，绝不在 wifi_sta 或 !SignalAvailable 时误判为 5G/蜂窝基站抖动
 	sigMode := strings.ToLower(strings.TrimSpace(in.SignalMode))
@@ -407,21 +397,21 @@ func attributeBlackboxSpike(
 		secondary = append([]string(nil), dims[1:]...)
 	}
 
-	// 判断是否存在真实抢网设备: 纯上游抖动(cell/wifi/upstream)或纯 thermal_throttle 强制 CulpritIsHog=false!
-	uploaderIsHog := hitUplink && culprit.TxBps >= v6BlackboxMinHogBps &&
-		(effUpBps <= 0 || float64(culprit.TxBps)/float64(effUpBps) >= 0.45)
-	culpritIsHog := culpritTotal >= v6BlackboxMinHogBps && (hitHog || uploaderIsHog)
-	if causeDim == BlackboxDimCellJitter || causeDim == BlackboxDimWifiJitter || causeDim == BlackboxDimUpstreamJitter {
-		culpritIsHog = false
+	// 同时触发发热和带宽事件时，保留发热主因，设备和应用仍按带宽方向判断。
+	culpritIsHog := hitHog
+	direction := BlackboxDimDeviceHog
+	if hitUplink {
+		direction = BlackboxDimUplinkSaturated
+		culpritIsHog = culprit.TxBps >= v6BlackboxMinHogBps && blackboxSharePct(culprit.TxBps, effUpBps) >= 45
 	}
-	if causeDim == BlackboxDimThermalThrottle && !hitHog && !uploaderIsHog {
-		culpritIsHog = false
+	switch {
+	case bwSpike && !culpritIsHog:
+		culprit.ActiveAppID, culprit.ActiveAppName = "", ""
+	case bwSpike:
+		in.selectBlackboxApp(culprit, direction)
+	default:
+		in.selectBlackboxApp(culprit, causeDim)
 	}
-
-	if causeDim == BlackboxDimUplinkSaturated {
-		culpritIsHog = uploaderIsHog
-	}
-	in.selectBlackboxApp(culprit, causeDim)
 	devLabel := strings.TrimSpace(culprit.Name)
 	if devLabel == "" {
 		devLabel = strings.TrimSpace(culprit.IP)
@@ -461,10 +451,10 @@ func attributeBlackboxSpike(
 	case BlackboxDimDeviceHog:
 		if culpritIsHog && devLabel != "" {
 			verdict = fmt.Sprintf("%s%s 突发大流量下载，挤占热点带宽引起卡顿", devLabel, appPart)
-			rootCause = fmt.Sprintf("%s%s 瞬时占用了 %.0f%% 的热点流量，跑满带宽池触发队列排队膨胀", devLabel, appPart, sharePct)
+			rootCause = fmt.Sprintf("%s%s 瞬时占用了 %.0f%% 的热点下行流量，跑满带宽池触发队列排队膨胀", devLabel, appPart, downShare)
 		} else {
-			verdict = "局域网内多台设备同时高负载用网，跑满热点总带宽引起排队延迟"
-			rootCause = "热点下行总带宽瞬时跑满，多台设备叠加吞吐触及上限引起缓冲延迟"
+			verdict = "热点带宽接近上限，暂时无法定位到具体设备"
+			rootCause = "现有设备的下载速率和下行占比不足以判断哪台设备造成了拥塞"
 		}
 	case BlackboxDimWifiJitter:
 		if wifiWeak {
@@ -510,7 +500,7 @@ func (jb *JitterBlackbox) RecordSample(in BlackboxTickInput) (BlackboxFrame, *Bl
 	var totalRx, totalTx int64
 	var culprit BlackboxDeviceSample
 	var culpritTotal int64
-	var topUploader BlackboxDeviceSample
+	var topUploader, topDownloader BlackboxDeviceSample
 	for _, d := range in.Devices {
 		rx := d.RxBps
 		tx := d.TxBps
@@ -522,17 +512,16 @@ func (jb *JitterBlackbox) RecordSample(in BlackboxTickInput) (BlackboxFrame, *Bl
 		}
 		totalRx += rx
 		totalTx += tx
+		d.RxBps, d.TxBps = rx, tx
 		sum := rx + tx
 		if sum > culpritTotal || (sum == culpritTotal && sum > 0 && d.MAC < culprit.MAC) {
-			culprit = d
-			culprit.RxBps = rx
-			culprit.TxBps = tx
-			culpritTotal = sum
+			culprit, culpritTotal = d, sum
 		}
 		if tx > topUploader.TxBps || (tx == topUploader.TxBps && tx > 0 && d.MAC < topUploader.MAC) {
 			topUploader = d
-			topUploader.RxBps = rx
-			topUploader.TxBps = tx
+		}
+		if rx > topDownloader.RxBps || (rx == topDownloader.RxBps && rx > 0 && d.MAC < topDownloader.MAC) {
+			topDownloader = d
 		}
 	}
 	totalBps := totalRx + totalTx
@@ -570,11 +559,6 @@ func (jb *JitterBlackbox) RecordSample(in BlackboxTickInput) (BlackboxFrame, *Bl
 		utilPct = upUtilPct
 	}
 
-	sharePct := 0.0
-	if totalBps > 0 && culpritTotal > 0 {
-		sharePct = (float64(culpritTotal) / float64(totalBps)) * 100.0
-	}
-
 	jb.mu.Lock()
 	defer jb.mu.Unlock()
 
@@ -587,16 +571,17 @@ func (jb *JitterBlackbox) RecordSample(in BlackboxTickInput) (BlackboxFrame, *Bl
 		(in.UpCapacityBps <= 0 && effUpBps >= v6BlackboxBurstFloorBps*2)
 	bwSpike := downBwSpike || upBwSpike
 
-	// 若发生上行饱和而无下行饱和, 且存在独立的上行上传大户, 优先锁定该上传大户作为观察目标
-	if upBwSpike && !downBwSpike && topUploader.TxBps >= v6BlackboxMinHogBps && topUploader.MAC != culprit.MAC {
-		if effUpBps > 0 && float64(topUploader.TxBps)/float64(effUpBps) >= 0.45 {
-			culprit = topUploader
-			culpritTotal = topUploader.RxBps + topUploader.TxBps
-			if totalTx > 0 {
-				sharePct = (float64(topUploader.TxBps) / float64(totalTx)) * 100.0
-			}
-		}
+	// 未饱和时保留双向合计。饱和时，峰值、占比和应用必须来自同一方向。
+	// 双向都满时沿用上行优先；整口有流量但没有同向设备样本则不指认设备。
+	hitUplink := upBwSpike || (in.UpCapacityBps <= 0 && rttSpike && effUpBps >= v6BlackboxBurstFloorBps/2 && effUpBps > effDownBps)
+	shareBase := totalBps
+	switch {
+	case bwSpike && hitUplink:
+		culprit, culpritTotal, shareBase = topUploader, topUploader.TxBps, effUpBps
+	case downBwSpike:
+		culprit, culpritTotal, shareBase = topDownloader, topDownloader.RxBps, effDownBps
 	}
+	sharePct := blackboxSharePct(culpritTotal, shareBase)
 
 	reason := ""
 	switch {
@@ -610,7 +595,7 @@ func (jb *JitterBlackbox) RecordSample(in BlackboxTickInput) (BlackboxFrame, *Bl
 
 	var attr blackboxAttribution
 	if reason != "" {
-		attr = attributeBlackboxSpike(in, rttSpike, downBwSpike, bwSpike, effDownBps, effUpBps, downUtilPct, upUtilPct, &culprit, culpritTotal, sharePct)
+		attr = attributeBlackboxSpike(in, rttSpike, hitUplink, bwSpike, effDownBps, effUpBps, downUtilPct, upUtilPct, &culprit)
 	} else {
 		in.selectBlackboxApp(&culprit, "")
 	}
