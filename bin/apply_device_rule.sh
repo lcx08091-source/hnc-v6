@@ -10,7 +10,8 @@
 #   apply_device_rule.sh bl_add <mac>
 #   apply_device_rule.sh bl_del <mac>
 #
-# 输出: stdout 行 "ok\n" 或 "error: <reason>\n",exit 0/1
+# 黑名单整体验证后才回 BLOCKLIST=applied action=bl_add|bl_del v6=0|1，
+# 争用 11、失败或无法核验 14。限速与分配使用各自的回执。
 #
 # 关键差异 vs WebUI 的 applyLimit:
 #   - mid 查 rules.json 复用,不存在则按 MAC 哈希分配 + 线性探测避碰
@@ -78,85 +79,6 @@ num_gt0() {
 
 now_ts() {
     date +%s 2>/dev/null || echo 0
-}
-
-# ── helper: 读 devices.json 拿 IP ─────────────────────────────────
-get_ip() {
-    local mac=$1
-    [ -f "$DEVICES" ] || { echo ""; return; }
-    local _ip
-    _ip=$(tr -d '\r\n' < "$DEVICES" 2>/dev/null | awk -v m="$mac" '
-    BEGIN { found=0 }
-    {
-        s = tolower($0)
-        needle = "\"" tolower(m) "\""
-        pos = 1
-        while ((off = index(substr(s, pos), needle)) > 0) {
-            idx = pos + off - 1
-            tail = substr(s, idx + length(needle))
-            if (match(tail, /^[[:space:]]*:[[:space:]]*\{/)) {
-                rest = substr(tail, RSTART + RLENGTH)
-                depth = 1; ins = 0; endpos = 0; n = length(rest)
-                for (i = 1; i <= n && depth > 0; i++) {
-                    c = substr(rest, i, 1)
-                    if (ins) {
-                        if (c == "\\") { i++; continue }
-                        if (c == "\"") ins = 0
-                    } else {
-                        if (c == "\"") ins = 1
-                        else if (c == "{") depth++
-                        else if (c == "}") { depth--; if (depth == 0) { endpos = i - 1; break } }
-                    }
-                }
-                blk = (endpos > 0) ? substr(rest, 1, endpos) : ""
-                if (blk ~ /"online"[[:space:]]*:[[:space:]]*(false|0|"false")([[:space:]]*,|[[:space:]]*$)/) {
-                    print "offline"
-                    found = 1
-                    exit
-                }
-                if (match(blk, /"ip"[[:space:]]*:[[:space:]]*"[0-9.]+"/)) {
-                    seg = substr(blk, RSTART, RLENGTH)
-                    if (match(seg, /[0-9.]+/)) {
-                        print substr(seg, RSTART, RLENGTH)
-                        found = 1
-                        exit
-                    }
-                }
-                exit
-            }
-            pos = idx + length(needle)
-        }
-    }
-    END { if (!found) print "" }
-    ')
-    # v5.8.8 (audit): 只回合法 IPv4,挡掉 1.2.3.4.5 这类畸形(awk 已限 [0-9.]、不可注入,
-    # 这里再保证四段合法八位组),否则返回空,调用方按"无 IP"处理。
-    if [ "$_ip" = offline ] && [ "${2:-}" = check_online ]; then echo offline; return; fi
-    if valid_ipv4 "$_ip"; then printf '%s\n' "$_ip"; else echo ""; fi
-}
-
-# rules.json fallback IP, used when the device is offline but old IP-specific
-# iptables DROP/MARK rules need cleanup.
-get_rule_ip() {
-    local mac=$1 _rip
-    _rip=$(sh "$JSON_SET" device_get "$mac" ip 2>/dev/null | awk 'NR==1{print; exit}')
-    if [ -z "$_rip" ]; then
-        local _lmac
-        _lmac=$(printf '%s' "$mac" | tr 'A-Z' 'a-z')
-        [ "$_lmac" != "$mac" ] && _rip=$(sh "$JSON_SET" device_get "$_lmac" ip 2>/dev/null | awk 'NR==1{print; exit}')
-    fi
-    if valid_ipv4 "$_rip"; then printf '%s\n' "$_rip"; else echo ""; fi
-}
-
-get_blocked_ip() {
-    local mac=$1 _bip
-    _bip=$(sh "$JSON_SET" device_get "$mac" blocked_ip 2>/dev/null | awk 'NR==1{print; exit}')
-    if [ -z "$_bip" ]; then
-        local _lmac
-        _lmac=$(printf '%s' "$mac" | tr 'A-Z' 'a-z')
-        [ "$_lmac" != "$mac" ] && _bip=$(sh "$JSON_SET" device_get "$_lmac" blocked_ip 2>/dev/null | awk 'NR==1{print; exit}')
-    fi
-    if valid_ipv4 "$_bip"; then printf '%s\n' "$_bip"; else echo ""; fi
 }
 
 # ── helper: 读/分配 mark_id ──────────────────────────────────────
@@ -373,6 +295,116 @@ restore_after_uplink_rejection() {
     [ "$rc" = 0 ] && limit_tc_verified "$out"
 }
 
+# 封禁的地址只取本轮活跃接口的在线唯一绑定。blocked_ip 是结果记录，不是归属证明。
+bl_target() {
+    local file="$HNC_DIR/run/hnc_state" state="" idx=""
+    IFACE=""
+    if [ -e "$file" ] || [ -L "$file" ]; then
+        [ -f "$file" ] && [ ! -L "$file" ] || return 1
+        state=$(head -c 128 "$file") || return 1
+    fi
+    case "$state" in
+        ACTIVE:*)
+            IFACE=${state#ACTIVE:}
+            case "$IFACE" in ''|[-.]*|*..*|*[!A-Za-z0-9_.:-]*) return 1 ;; esac
+            read -r idx < "${HNC_SYS_NET:-/sys/class/net}/$IFACE/ifindex" || return 1
+            case "$idx" in ''|0*|*[!0-9]*) return 1 ;; esac ;;
+    esac
+    BL_GENERATION="$IFACE:$idx"
+    [ -f "$RULES" ] && [ ! -L "$RULES" ] && load_limit_target || return 1
+    [ -n "$IFACE" ] || IP=""
+    [ -z "$IP" ] || valid_ipv4 "$IP"
+}
+
+# 接口与默认网关不能被当成客户端封禁。撤销旧规则不受此限制。
+bl_protected_target() {
+    local file addr current gateway
+    case "$MAC" in 00:00:00:00:00:00|ff:ff:ff:ff:ff:ff|02:5e:00:*) return 0 ;; esac
+    for file in "${HNC_SYS_NET:-/sys/class/net}"/*/address; do
+        [ -f "$file" ] || continue
+        addr=$(tr 'A-F' 'a-f' < "$file") || return 0
+        [ "$MAC" != "$addr" ] || return 0
+    done
+    [ -n "$IP" ] || return 1
+    current=$("${IP_BIN:-ip}" -o -4 addr show 2>/dev/null) || return 0
+    gateway=$("${IP_BIN:-ip}" -4 route show default 2>/dev/null) || return 0
+    printf '%s\n' "$current" "$gateway" | awk -v ip="$IP" '
+        { for (i=1;i<NF;i++) if ($i=="inet" || $i=="via") {
+            split($(i+1), a, "/"); if (a[1]==ip) hit=1
+        } }
+        END { exit !hit }'
+}
+
+bl_error() {
+    log "ERROR: $CMD $1"
+    echo "error: $1"
+    exit 14
+}
+
+# 直接读已持久化的两项，不接受仅依赖写脚本返回码的成功状态。
+bl_read_intent() {
+    local raw rc=0 json="$HNC_DIR/bin/hnc_json"
+    raw=$(sh "$json" get-top "$RULES" blacklist 2>> "$LOG") || rc=$?
+    case "$rc" in 0) ;; 3) raw='[]' ;; *) return 1 ;; esac
+    BL_ENTRY=$(printf '%s\n' "$raw" | awk -v mac="$MAC" '
+        {s=s $0}
+        END {
+            gsub(/[[:space:]]/,"",s)
+            if (s !~ /^\[("[0-9A-Fa-f:]+"(,"[0-9A-Fa-f:]+")*)?\]$/) exit 1
+            s=substr(s,2,length(s)-2); gsub(/"/,"",s)
+            n=split(s,entries,",")
+            for(i=1;i<=n;i++) if(tolower(entries[i])==mac) {
+                if(found++) exit 1
+                print entries[i]
+            }
+        }') || return 1
+    rc=0
+    raw=$(sh "$json" get-device "$RULES" "$MAC" blocked_ip 2>> "$LOG") || rc=$?
+    case "$rc" in 0) ;; 3) raw='""' ;; *) return 1 ;; esac
+    case "$raw" in \"*\") BL_IP=${raw#\"}; BL_IP=${BL_IP%\"} ;; *) return 1 ;; esac
+    [ -z "$BL_IP" ] || valid_ipv4 "$BL_IP"
+}
+
+bl_store() {
+    local action=$1 ip=$2 entry=$3
+    bl_read_intent || return 1
+    if [ "$action" = bl_add ] && [ -z "$BL_ENTRY" ]; then
+        HNC="$HNC_DIR" sh "$JSON_SET" bl_add "$entry" >> "$LOG" 2>&1 || return 1
+    elif [ "$action" = bl_del ] && [ -n "$BL_ENTRY" ]; then
+        HNC="$HNC_DIR" sh "$JSON_SET" bl_del "$BL_ENTRY" >> "$LOG" 2>&1 || return 1
+    fi
+    if [ "$BL_IP" != "$ip" ]; then
+        HNC="$HNC_DIR" sh "$JSON_SET" device "$MAC" blocked_ip "$ip" >> "$LOG" 2>&1 || return 1
+    fi
+    bl_read_intent && [ "$BL_IP" = "$ip" ] || return 1
+    case "$action:$BL_ENTRY" in bl_add:?*|bl_del:) return 0 ;; *) return 1 ;; esac
+}
+
+bl_filter() {
+    local command=blacklist_remove
+    [ "$1" != bl_add ] || command=blacklist_add
+    BL_REPLY=$(sh "$IPT" "$command" "${IP:--}" "$MAC" 2>> "$LOG") || return 1
+    case "$BL_REPLY" in "BLOCKLIST=applied action=$1 v6="[01]) return 0 ;; esac
+    return 1
+}
+
+# 只补偿本设备，不回写整份旧 rules.json。旧地址已经换主时仅按当前证据补挂。
+bl_compensate() {
+    local reason=$1 recovered=1
+    if ! bl_target; then recovered=0; IP=""; fi
+    [ "$old_action" != bl_add ] || old_ip=$IP
+    bl_store "$old_action" "$old_ip" "$old_entry" || recovered=0
+    if [ "$old_action" = bl_add ] && bl_protected_target; then
+        recovered=0
+    else
+        bl_filter "$old_action" || recovered=0
+    fi
+    if [ "$recovered" != 1 ] && [ "$BL_MUTATION" = 1 ]; then
+        limit_marker tc_restore_pending || log "cannot set tc_restore_pending"
+    fi
+    bl_error "$reason rollback_verified=$recovered"
+}
+
 case "$CMD" in
     limit)
         MAC=$(printf '%s' "$MAC" | tr 'A-F' 'a-f')
@@ -526,79 +558,48 @@ case "$CMD" in
         echo "$RESULT"
         ;;
 
-    bl_add)
-        IP=$(get_ip "$MAC")
-        OLD_BLOCKED_IP=$(get_blocked_ip "$MAC")
-        log "bl_add mac=$MAC ip=${IP:-(no-ip)} old_blocked_ip=${OLD_BLOCKED_IP:-(none)}"
-        if [ -n "$IP" ]; then
-            if [ -n "$OLD_BLOCKED_IP" ] && [ "$OLD_BLOCKED_IP" != "$IP" ]; then
-                sh "$IPT" blacklist_remove "$OLD_BLOCKED_IP" "$MAC" >> "$LOG" 2>&1 || true
-            fi
-            sh "$IPT" blacklist_add "$IP" "$MAC" >> "$LOG" 2>&1 \
-                || emit_err "iptables blacklist_add failed (see apply.log)"
-        else
-            sh "$IPT" blacklist_add "" "$MAC" >> "$LOG" 2>&1 \
-                || emit_err "iptables blacklist_add failed (mac-only path, see apply.log)"
+    bl_add|bl_del)
+        MAC=$(printf '%s' "$MAC" | tr 'A-F' 'a-f')
+        gate_lock || { echo "error: blocklist gate busy"; exit 11; }
+        trap 'gate_unlock' EXIT
+        trap 'exit 143' TERM
+        trap 'exit 130' INT
+        bl_target && bl_read_intent || bl_error "invalid blocklist or device snapshot"
+        old_ip=$BL_IP; old_entry=$BL_ENTRY
+        old_action=bl_del; [ -z "$old_entry" ] || old_action=bl_add
+        target_ip=$IP; generation=$BL_GENERATION
+        desired_ip=""
+        if [ "$CMD" = bl_add ]; then
+            bl_protected_target && bl_error "protected or unverified target"
+            desired_ip=$IP
         fi
-        # 通知 offload 调度器立即压制并踢除该 MAC 的硬件快路径存量流, 使其回落软件 FORWARD/HNC_CTRL 阻断
-        notify_offload "$MAC" 1
-        _bl_json_ok=1
-        sh "$JSON_SET" bl_add "$MAC" >/dev/null 2>&1 || _bl_json_ok=0
-        if [ -n "$IP" ]; then
-            sh "$JSON_SET" device "$MAC" blocked_ip "$IP" >> "$LOG" 2>&1 || _bl_json_ok=0
+        log "$CMD mac=$MAC ip=${IP:-(mac-only)}"
+        BL_MUTATION=0
+        if ! bl_filter "$CMD"; then
+            case "$BL_REPLY" in
+                "BLOCKLIST=failed changes=verified") BL_MUTATION=1; bl_compensate "filter not verified" ;;
+                "BLOCKLIST=failed changes=possible") bl_compensate "filter not verified" ;;
+            esac
+            bl_error "filter not verified"
         fi
-        if [ "$_bl_json_ok" = "1" ]; then
-            if [ -f "$HNC_DIR/bin/hnc_clsact_sync.sh" ]; then
-                sh "$HNC_DIR/bin/hnc_clsact_sync.sh" >> "$LOG" 2>&1 || true
-            fi
-            log "bl_add OK"
-            echo "ok"
-        else
-            log "bl_add applied to iptables but JSON bl_add/blocked_ip failed"
-            echo "error: partial_json_fail=blacklist_add"
-            exit 8
+        BL_MUTATION=1
+        if ! bl_target || [ "$BL_GENERATION" != "$generation" ] || [ "$IP" != "$target_ip" ]; then
+            bl_compensate "client binding changed"
         fi
-        ;;
-
-    bl_del)
-        LIVE_IP=$(get_ip "$MAC")
-        BLOCKED_IP=$(get_blocked_ip "$MAC")
-        IP="$LIVE_IP"
-        [ -z "$IP" ] && IP="$BLOCKED_IP"
-        [ -z "$IP" ] && IP=$(get_rule_ip "$MAC")
-        valid_ipv4 "$IP" || IP=""
-        log "bl_del mac=$MAC ip=${IP:-(no-ip)} blocked_ip=${BLOCKED_IP:-(none)}"
-        if [ -n "$IP" ]; then
-            sh "$IPT" blacklist_remove "$IP" "$MAC" >> "$LOG" 2>&1 \
-                || log "iptables blacklist_remove warn (rule may not exist)"
-        else
-            sh "$IPT" blacklist_remove "" "$MAC" >> "$LOG" 2>&1 \
-                || log "iptables blacklist_remove warn (mac-only path)"
+        bl_store "$CMD" "$desired_ip" "$MAC" || bl_compensate "persisted state not verified"
+        if [ "$CMD" = bl_add ]; then
+            notify_offload "$MAC" 1
+        elif [ "$PREV_LIMIT" = false ] && ! has_other_tc_policy; then
+            notify_offload "$MAC" 0
         fi
-        if [ -n "$BLOCKED_IP" ] && [ "$BLOCKED_IP" != "$IP" ]; then
-            sh "$IPT" blacklist_remove "$BLOCKED_IP" "$MAC" >> "$LOG" 2>&1 \
-                || log "iptables blacklist_remove old blocked_ip=$BLOCKED_IP warn"
+        gate_unlock
+        trap - EXIT
+        if [ -f "$HNC_DIR/bin/hnc_clsact_sync.sh" ]; then
+            sh "$HNC_DIR/bin/hnc_clsact_sync.sh" >> "$LOG" 2>&1 || bl_error "filter and config saved, clsact sync failed"
+        elif [ -e "$HNC_DIR/run/offload_guard.clsact" ]; then
+            bl_error "filter and config saved, clsact sync unavailable"
         fi
-        if sh "$JSON_SET" bl_del "$MAC" >/dev/null 2>&1; then
-            if [ -n "$BLOCKED_IP" ]; then
-                sh "$JSON_SET" device "$MAC" blocked_ip "" >> "$LOG" 2>&1 \
-                    || log "WARN: failed to clear blocked_ip for $MAC"
-            fi
-            if [ -f "$HNC_DIR/bin/hnc_clsact_sync.sh" ]; then
-                sh "$HNC_DIR/bin/hnc_clsact_sync.sh" >> "$LOG" 2>&1 || true
-            fi
-            _bl_le=$(sh "$JSON_SET" device_get "$MAC" limit_enabled 2>/dev/null)
-            _bl_de=$(sh "$JSON_SET" device_get "$MAC" delay_enabled 2>/dev/null)
-            if [ "$_bl_le" != "true" ] && [ "$_bl_de" != "true" ]; then
-                notify_offload "$MAC" 0
-            fi
-            log "bl_del OK"
-            echo "ok"
-        else
-            log "bl_del applied to iptables but JSON bl_del failed"
-            echo "error: partial_json_fail=blacklist_del"
-            exit 8
-        fi
+        printf '%s\n' "$BL_REPLY"
         ;;
 
     *)

@@ -346,6 +346,7 @@ _ipt_ensure() {
     _hncip_run "$cmd" "$table" -C "$chain" "$@" >/dev/null 2>&1 || rc=$?
     [ "$rc" != 0 ] || return 0
     [ "$rc" = 1 ] || return 1
+    [ "$table:$chain" != filter:HNC_CTRL ] || _HC_BLOCK_TOUCHED=1
     if [ "$op" = -I ]; then
         _hncip_run "$cmd" "$table" -I "$chain" 1 "$@" || return 1
     else
@@ -353,6 +354,7 @@ _ipt_ensure() {
     fi
     _hncip_run "$cmd" "$table" -C "$chain" "$@" >/dev/null 2>&1 ||
         { log "$cmd $table $chain write not verified"; return 1; }
+    [ "$table:$chain" != filter:HNC_CTRL ] || _HC_BLOCK_UPDATED=1
 }
 
 # 旧版两种实时来源都不存在时保留显式调用方传入的地址。表已存在则必须有新鲜且唯一的绑定。
@@ -1009,6 +1011,15 @@ case "$1" in
         . "$HNC_DIR/bin/hnc_iptables_lifecycle.sh" || exit 1
         case "$1" in
             init|cleanup) hnc_ipt_lifecycle "$1" ;;
+            blacklist_add|blacklist_remove|bl_del)
+                _HC_BLOCK_TOUCHED=0 _HC_BLOCK_UPDATED=0
+                hnc_ipt_device_update "$@"
+                rc=$?
+                if [ "$rc" != 0 ] && [ "$_HC_BLOCK_TOUCHED" = 1 ]; then
+                    if [ "$_HC_BLOCK_UPDATED" = 1 ]; then echo "BLOCKLIST=failed changes=verified"
+                    else echo "BLOCKLIST=failed changes=possible"; fi
+                fi
+                exit "$rc" ;;
             *) hnc_ipt_device_update "$@" ;;
         esac
         exit $? ;;
