@@ -88,7 +88,7 @@ async function test(page) {
   const post=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/action');
   await ok();await post;
   console.log('首次提交',JSON.stringify(writes[0]));
-  assert.deepEqual(writes[0],{action:'cleanup_offline_devices',params:{targets:[plain,limited,blocked].join(','),revision:rev,include_rules:'0'}});
+  assert.deepEqual(writes[0],{action:'cleanup_offline_confirmed',params:{targets:[plain,limited,blocked].join(','),revision:rev,include_rules:'0'}});
   assert.match(text,/3 台/);assert.match(text,/永久删除/);assert.match(text,/备注/);
   console.log(await notice(/隐藏 1 台/));
   assert(reads.some(x=>x.write===1));
@@ -100,7 +100,7 @@ async function test(page) {
   assert.equal(await card(outside).count(),1);
   assert.equal(await card(plain).count(),0);
   const refresh=()=>page.evaluate(async()=>{await window.loadDevices();window.renderDevList(false);});
-  assert.deepEqual(await page.evaluate(()=>window.syncWriteBudget('cleanup_offline_devices',{})),{
+  assert.deepEqual(await page.evaluate(()=>window.syncWriteBudget('cleanup_offline_confirmed',{})),{
     label:'清理离线设备',maxTime:37,timeout:40000});
   await refresh();
   assert.equal(await card(plain).count(),0,'无变化的下一次轮询维持隐藏');
@@ -223,6 +223,8 @@ async function test(page) {
     return route.fulfill({status:500,json:{ok:false,status:'partial',error:'cleanup incomplete',detail:'已处理 4 台，请核对剩余规则'}});
   },{checked:true,pattern:/部分操作.*4 台/});
   assert.equal(await page.evaluate(()=>window.__hnc6.S.devices.find(d=>d.name==='目标2').limitOn),false,'部分完成后须刷新规则');
+  await unexpected('提交时回退到旧后端',route=>route.fulfill({status:400,json:{ok:false,error:'unknown action'}}),{pattern:/本页未隐藏.*不支持安全清理/});
+  assert.equal(writes.at(-1).action,'cleanup_offline_confirmed','禁止回退到会忽略目标的旧清理动作');
   await unexpected('网络断开',route=>route.abort('connectionreset'));
   await unexpected('读回不可用',route=>{failRead=true;return route.fulfill({json:receipt()});});
   await unexpected('确认后设备重新上线',route=>{data.devices[0].online=true;return route.fulfill({json:receipt()});});
