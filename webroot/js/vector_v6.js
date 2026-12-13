@@ -1060,16 +1060,35 @@ function v6PushStreamEvent(evObj) {
   v6RefreshActiveSubviewDom();
 }
 
-function v6DataplaneTierZh(tier) {
-  var s = String(tier || '').trim();
-  if (!s) return '';
-  if (s === 'tier1_ebpf_edt') return 'eBPF / EDT';
-  if (s === 'tier2_native_netlink') return '原生 Netlink';
-  if (s === 'tier3_atomic_batch') return 'tc 批处理';
-  if (/tier[_-]?a|ebpf/i.test(s)) return 'Tier-A eBPF';
-  if (/tier[_-]?b|native|netlink/i.test(s)) return 'Tier-B 原生队列';
-  if (/tier[_-]?c|compat|shell/i.test(s)) return 'Tier-C 兼容队列';
-  return s;
+// 每次只采纳同一来源的层级与核验证据，旧版字符串不得继承上一帧就绪标志。
+function v6RecordTier(sources) {
+  for (var i = 0; i < sources.length; i++) {
+    var source = sources[i];
+    if (!source) continue;
+    var tier = typeof source === 'string' ? source : source.active_tier || source.tier;
+    if (!tier && source.probe_stale !== true) continue;
+    V6.express.tier = String(tier || '');
+    V6.express.tierProbe = typeof source === 'object' ? source : null;
+    return;
+  }
+}
+function v6DataplaneTierZh(tier, probe) {
+  var s = String(tier || '').trim(), p = probe || {};
+  if (!s && p.probe_stale !== true) return '';
+  var hs = typeof S !== 'undefined' && S.hotspot || {};
+  var now = Math.floor(Date.now() / 1000);
+  if (hs.active === false || p.probe_stale === true ||
+      (hs.iface && p.probed_iface && hs.iface !== p.probed_iface) ||
+      (p.probed_at > 0 && (now < p.probed_at || now - p.probed_at >= 90)) ||
+      (p.valid_until > 0 && now >= p.valid_until)) return '待核验';
+  var prefix = p.probe_stale === false ? '' : '此前探测 · ';
+  if (s === 'tier1_ebpf_edt') return !prefix && p.edt_ready === true ? 'eBPF / EDT' : '待核验';
+  if (s === 'tier2_native_netlink') return prefix + '原生 Netlink';
+  if (s === 'tier3_atomic_batch') return prefix + 'tc 批处理';
+  if (/tier[_-]?a|ebpf/i.test(s)) return prefix + 'Tier-A eBPF';
+  if (/tier[_-]?b|native|netlink/i.test(s)) return prefix + 'Tier-B 原生队列';
+  if (/tier[_-]?c|compat|shell/i.test(s)) return prefix + 'Tier-C 兼容队列';
+  return '待核验';
 }
 
 /* ── Vector Express 数据归一化 ── */
@@ -1109,9 +1128,7 @@ function v6ApplyExpressData(r, forceAccept) {
   if (r.cooldown_remaining_sec != null) V6.express.cooldown_remaining_sec = Math.max(0, Math.round(num(r.cooldown_remaining_sec)));
   if (r.transitions != null) V6.express.transitions = Math.max(0, Math.round(num(r.transitions)));
   if (r.dataplane && r.dataplane.qdisc) V6.express.qdisc = String(r.dataplane.qdisc);
-  if (r.dataplane && (r.dataplane.tier || r.dataplane.active_tier)) V6.express.tier = String(r.dataplane.tier || r.dataplane.active_tier);
-  else if (typeof r.dataplane_tier === 'string' && r.dataplane_tier) V6.express.tier = r.dataplane_tier;
-  else if (r.dataplane_tier && (r.dataplane_tier.active_tier || r.dataplane_tier.tier)) V6.express.tier = String(r.dataplane_tier.active_tier || r.dataplane_tier.tier);
+  v6RecordTier([r.dataplane, r.dataplane_tier]);
   V6._committed.express = {
     enabled: V6.express.enabled,
     auto_detect: V6.express.auto_detect,
@@ -1695,12 +1712,8 @@ function v6IngestVectorSync(r) {
 
   var pk = (ext.v6_pack && typeof ext.v6_pack === 'object') ? ext.v6_pack : ((r.v6_pack && typeof r.v6_pack === 'object') ? r.v6_pack : null);
   if (pk) v6ApplyScreenshotPackSummary(pk);
-  var dpTierVal = (r.extensions && r.extensions.dataplane_tier && (r.extensions.dataplane_tier.active_tier || r.extensions.dataplane_tier.tier)) ||
-    (ext && ext.dataplane_tier && (ext.dataplane_tier.active_tier || ext.dataplane_tier.tier)) ||
-    (r.dataplane && (r.dataplane.active_tier || r.dataplane.tier)) ||
-    (typeof r.dataplane_tier === 'string' ? r.dataplane_tier : (r.dataplane_tier && (r.dataplane_tier.active_tier || r.dataplane_tier.tier))) ||
-    (r.bulkheads && r.bulkheads.dataplane && (r.bulkheads.dataplane.active_tier || r.bulkheads.dataplane.tier)) || '';
-  if (dpTierVal) V6.express.tier = String(dpTierVal);
+  v6RecordTier([r.extensions && r.extensions.dataplane_tier, ext && ext.dataplane_tier,
+    r.dataplane, r.dataplane_tier, r.bulkheads && r.bulkheads.dataplane]);
 
   V6.loaded = true;
   S.v6 = V6;
@@ -2165,7 +2178,7 @@ function v6HeroHeadlineInfo() {
 //   只有「明确存在 + 新鲜」的观测才能显示正常; 真实异常无论是否新鲜都必须显示;
 //   未知 / 未接入 / 过期一律不得给出绿色正常提示。
 function v6BulkheadHumanHtml(wantVerdict) {
-  var dpTierTxt = v6DataplaneTierZh(V6.express && V6.express.tier);
+  var dpTierTxt = v6DataplaneTierZh(V6.express && V6.express.tier, V6.express && V6.express.tierProbe);
   var map = [
     ['dataplane', '流量限速引擎' + (dpTierTxt ? '（探测能力 · ' + dpTierTxt + '）' : '')],
     ['dpi_shm', '应用识别引擎'],
@@ -2440,7 +2453,7 @@ function v6RenderExpressCardHtml() {
   }).join('') : '<div class="note" style="margin:0">当前暂无在线设备；设备连入热点后可点选固定为常驻优先</div>';
 
   var qdiscHuman = ex.qdisc === 'fq_codel' ? '智能防卡顿队列 (fq_codel)' : escapeHtml(ex.qdisc || '标准队列');
-  var tierHuman = v6DataplaneTierZh(ex.tier);
+  var tierHuman = v6DataplaneTierZh(ex.tier, ex.tierProbe);
   return '<div class="sgrp scard glass open" id="v6-card-express">' +
     '<div class="sgrp-h scard-h scard-head">' +
       gi('green', 'bolt') +

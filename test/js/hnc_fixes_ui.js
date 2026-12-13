@@ -475,16 +475,44 @@ cases['restore-warnings'] = async function () {
 cases['shaper-capability-and-actual'] = function () {
   const S = {};
   const h = load(js('core'), ['applyShaperObservation'], { S });
-  const v = load(js('vector_v6'), ['v6DataplaneTierZh']);
+  let now = 100;
+  const V6 = { express: { forced_macs: [] }, _committed: {}, mutUntil: { express: 0 } };
+  S.hotspot = { active: true, iface: 'wlan1' };
+  const v = load(js('vector_v6'), ['v6DataplaneTierZh'], { S, Date: { now: () => now * 1000 } });
   const view = load(js('settings'), ['shaperObservationText'], v);
   h.applyShaperObservation({ active_tier: 'tier1_ebpf_edt', shaper_backend: 'tc_shell', shaper_status: 'partial', global_down_kbps: 1001, global_up_kbps: 0 });
   let text = view.shaperObservationText(S.shaper);
   assert(text.includes('探测能力') && text.includes('tc 脚本') && text.includes('部分') && text.includes('1.001') && !text.includes('实测'), '能力与下发方式混淆 ' + text);
+  assert(!text.includes('EDT') && text.includes('待核验'), '旧版未确认 EDT 不能显示就绪 ' + text);
   h.applyShaperObservation({ active_tier: 'tier3_atomic_batch', shaper_status: 'pending_sync' });
   text = view.shaperObservationText(S.shaper);
   assert(text.includes('批处理') && text.includes('待同步') && !text.includes('tc 脚本') && !text.includes('不限'), '不得保留旧执行器或虚构目标 ' + text);
   h.applyShaperObservation({ active_tier: 'tier2_native_netlink' });
   assert(view.shaperObservationText(S.shaper).includes('暂无'), '能力探测不能充当实际下发信息');
+  assert(view.shaperObservationText(S.shaper).includes('此前探测'), '旧版 Netlink 能力只能注明此前探测');
+  const probe = { active_tier: 'tier1_ebpf_edt', probe_stale: false, edt_ready: true, probed_at: 95, valid_until: 106, probed_iface: 'wlan1', shaper_backend: 'netlink_htb' };
+  const inspect = (extra = {}) => { h.applyShaperObservation({ ...probe, ...extra }); return view.shaperObservationText(S.shaper); };
+  assert(inspect().includes('EDT'), '就绪且有效的 EDT 能力仍须展示');
+  for (const extra of [{ edt_ready: false }, { probe_stale: true }, { probed_at: 101 }, { valid_until: 100 }, { probed_iface: 'ap1' }]) {
+    text = inspect(extra);
+    assert(text.includes('待核验') && text.includes('Netlink HTB') && !text.includes('EDT'), '过期或未确认能力不能覆盖最近下发方式 ' + text);
+  }
+  S.hotspot.active = false;
+  assert(inspect().includes('待核验'), '未开启热点不能展示旧接口能力');
+  S.hotspot.active = true;
+  const express = load(js('vector_v6'), ['v6RecordTier', 'v6ApplyExpressData'], { V6 });
+  express.v6ApplyExpressData({ dataplane: { qdisc: 'fq' }, dataplane_tier: probe });
+  const label = () => v.v6DataplaneTierZh(V6.express.tier, V6.express.tierProbe);
+  assert(label().includes('EDT'), '护航页应保留完整探测证据');
+  now = 106;
+  assert(label().includes('待核验') && view.shaperObservationText(S.shaper).includes('待核验'), '前端保留的快照应在依据失效时同步变更');
+  now = 185;
+  assert(inspect({ valid_until: undefined }).includes('待核验'), '无截止时间的能力最多缓存 90 秒');
+  now = 100;
+  express.v6ApplyExpressData({ dataplane_tier: 'tier1_ebpf_edt' });
+  assert(label().includes('待核验'), '新快照不能继承上次 EDT 确认');
+  express.v6RecordTier([{ probe_stale: true }, { active_tier: 'tier2_native_netlink' }]);
+  assert(label().includes('待核验') && !label().includes('Netlink'), '明确失效不能回退到历史探测');
 };
 
 cases['diagnostics-observations'] = function () {

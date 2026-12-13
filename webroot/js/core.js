@@ -1298,6 +1298,7 @@ function applyLive(l) {
     }
   }
   if (typeof paintAutorateObservation === 'function') paintAutorateObservation();
+  if (S.shaper && typeof paintShaperObservation === 'function') paintShaperObservation();
   if (l && l.signal && typeof l.signal === 'object') {
     S.signal = l.signal;
     if (typeof ingestSignalSample === 'function') { try { ingestSignalSample(l.signal); } catch (_) {} }
@@ -1686,7 +1687,7 @@ function noteCoreSnap(r, nowMs) {
 function applyShaperObservation(tier) {
   if (!tier || typeof tier !== 'object') return;
   S.shaper = {
-    tier: String(tier.active_tier || ''), backend: String(tier.shaper_backend || ''),
+    tier: String(tier.active_tier || ''), probe: tier, backend: String(tier.shaper_backend || ''),
     status: String(tier.shaper_status || ''),
     down: Number.isFinite(tier.global_down_kbps) && tier.global_down_kbps >= 0 ? tier.global_down_kbps : null,
     up: Number.isFinite(tier.global_up_kbps) && tier.global_up_kbps >= 0 ? tier.global_up_kbps : null
@@ -1701,7 +1702,6 @@ function applyVectorSyncPayload(r, accept) {
     throw new Error('聚合快照已过期，改用实时接口');
   }
   if (!ordered) { got.stale = true; return got; }
-  if (r.extensions && r.extensions.dataplane_tier) applyShaperObservation(r.extensions.dataplane_tier);
 
   var hObj = (r.health && typeof r.health === 'object') ? r.health : null;
   if (hObj || r.rollback || typeof r.healthy === 'boolean') {
@@ -1754,6 +1754,8 @@ function applyVectorSyncPayload(r, accept) {
       got.devices = true;
     }
   }
+  // 汇总包通过实时读序列校验，且切换到同一帧的热点接口后，才能展示探测结果。
+  if (r.extensions && r.extensions.dataplane_tier) applyShaperObservation(r.extensions.dataplane_tier);
   var cfgObj = r.config || r.cfg;
   if (cfgObj && configSnapshotValid(cfgObj) && (!accept || accept('cfgReadSeq'))) {
     S.cfgError = '';

@@ -416,7 +416,8 @@ function aqmRowHtml(c) {
 /* v5.38.0: 上游 5G 信号波动自适应总带宽 (CAKE/HTB Autorate) + 随机 MAC 全栈护栏 */
 function shaperObservationText(obs) {
   if (!obs) return '暂无全局整形下发记录';
-  var capability = obs.tier && typeof v6DataplaneTierZh === 'function' ? '探测能力 ' + v6DataplaneTierZh(obs.tier) + ' · ' : '';
+  var tier = typeof v6DataplaneTierZh === 'function' ? v6DataplaneTierZh(obs.tier, obs.probe) : '';
+  var capability = tier ? '探测能力 ' + tier + ' · ' : '';
   var backend = { netlink_htb: 'Netlink HTB', tc_batch: 'tc 批处理', tc_shell: 'tc 脚本' }[obs.backend];
   var status = { applied: '指令已下发', verified: '规则已核验', partial: '仅部分完成', failed: '下发失败', pending_sync: '待同步' }[obs.status];
   if (!status && !backend) return capability + '暂无全局整形下发记录';
@@ -427,7 +428,9 @@ function shaperObservationText(obs) {
 function paintShaperObservation() {
   if (S.page !== 'settings') return;
   var note = $('#gs-observation');
-  if (note) note.textContent = shaperObservationText(S.shaper);
+  if (!note) return;
+  var text = shaperObservationText(S.shaper);
+  if (text !== note.textContent) note.textContent = text;
 }
 function autorateStateLabel(ar) {
   var stMap = { apply_failed: '最近下发失败', active: '动态巡航中', backoff: '拥塞退避中', idle_traffic: '低流量待机', sleeping: '空闲待机', disabled: '未启用' };
@@ -1652,12 +1655,12 @@ function applyBandwidth(btn, auto, enabled) {
     if (acknowledge) acknowledge(outcome);
     msg = controlText(outcome, label);
     tone = outcome.tone;
-    S.shaper = { tier: S.shaper && S.shaper.tier, status: r.status || '' };
+    S.shaper = { tier: S.shaper && S.shaper.tier, probe: S.shaper && S.shaper.probe, status: r.status || '' };
   }).catch(function (e) {
     var partial = e.body && e.body.status === 'partial';
     msg = label + (partial ? '未完整执行' : '提交失败') + ' · ' + errText(e);
     tone = 'err';
-    S.shaper = { tier: S.shaper && S.shaper.tier, status: partial ? 'partial' : '' };
+    S.shaper = { tier: S.shaper && S.shaper.tier, probe: S.shaper && S.shaper.probe, status: partial ? 'partial' : '' };
   }).then(function () {
     // 部分成功甚至返回错误时也可能已写入配置。读取真实值，不靠切回开关推测状态。
     return loadConfig().catch(function () {
