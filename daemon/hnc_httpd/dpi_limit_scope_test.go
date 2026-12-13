@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -107,6 +108,29 @@ func TestDPINativeQoSRefreshOrFail(t *testing.T) {
 	}
 	if data, err := os.ReadFile(plan); err != nil || string(data) != "iface wlan2\ndev 1 "+a+" 192.168.43.22\nip 1 203.0.113.1\n" {
 		t.Fatalf("unsafe restore plan %s %v", data, err)
+	}
+	lock, err := os.Create(filepath.Join(dir, "run/dpid.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ marker, want string }{
+		{"HNC1 ready 1797218550000000000\n", "epoch 1797218550000000000\nip 1 203.0.113.1\n"},
+		{"HNC1 reset 1797218550000000001\n", ""},
+		{"", ""},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "run/dpid.lock"), []byte(tc.marker), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := write(); err != nil {
+			t.Fatal(err)
+		}
+		if data, err := os.ReadFile(plan); err != nil || string(data) != "iface wlan2\ndev 1 "+a+" 192.168.43.22\n"+tc.want {
+			t.Errorf("marker=%q plan=%q err=%v", tc.marker, data, err)
+		}
 	}
 	delete(root, "devices")
 	if err := write(); err != nil {

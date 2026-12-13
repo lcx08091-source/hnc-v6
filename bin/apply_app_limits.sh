@@ -44,6 +44,7 @@ AL_TREE_FILE="$RUN/app_limits.tree"
 AL_INPUT=""
 AL_READ_OK=0
 AL_MUTATING=0
+AL_SESSION=""
 AL_CANDIDATE_MAC=""
 AL_NOTIFY_MAC=""
 HAD_DIRTY=0
@@ -329,7 +330,9 @@ if ! al_lock; then
 fi
 _al_cleanup() {
     local rc=$1
-    if [ "$rc" != 0 ] && [ "${AL_MUTATING:-0}" = 1 ] && al_still_owned; then
+    # 签名复核期间也可能换代。仅在仍持有同一代接口与锁时断开本模块旧分类入口。
+    if [ "$rc" != 0 ] && { [ "$AL_MUTATING" = 1 ] ||
+        { [ -n "$AL_SESSION" ] && ! al_session_current; }; } && al_still_owned; then
         detach_app_hooks || log_error "failed to detach partial netfilter rules"
     fi
     tc_lock_release || rc=14
@@ -472,17 +475,38 @@ load_limit_clients() {
         printf '%s\n' "$V6_NEIGH_SORTED"
     } | awk '$1=="client"{if($10==1 && $4!=1)skip[$2]=1;next} NF==2 && !($2 in skip){print $1,$2}') || return 1
 }
-FLAT_FRESH=0
-[ -s "$IP_APP_FLAT" ] && file_fresh "$IP_APP_FLAT" 300 && FLAT_FRESH=1
-IPNAME_JSON="$RUN/dpi_ipname.json"
-NAMES_FRESH=0
-[ -s "$IPNAME_JSON" ] && file_fresh "$IPNAME_JSON" 300 && NAMES_FRESH=1
+
+# 热点正在切换或 dpid 已退出时，两个动态源都不可用。
+# 用户直接指定的 IP 不依赖这两个文件，仍按原来的优先级参加匹配。
+al_select_evidence() {
+    FLAT_FRESH=0
+    NAMES_FRESH=0
+    IPNAME_JSON="$RUN/dpi_ipname.json"
+    AL_SESSION=$(tc_app_hotspot_session "$RUN") || AL_SESSION=""
+    if [ -z "$AL_SESSION" ]; then
+        IP_APP_FLAT=""
+        IPNAME_JSON=""
+        return 0
+    fi
+    [ -f "$IP_APP_FLAT" ] && [ ! -L "$IP_APP_FLAT" ] &&
+        [ -s "$IP_APP_FLAT" ] && file_fresh "$IP_APP_FLAT" 300 && FLAT_FRESH=1
+    if [ -f "$IPNAME_JSON" ] && [ ! -L "$IPNAME_JSON" ] && [ -s "$IPNAME_JSON" ]; then
+        file_fresh "$IPNAME_JSON" 300 && NAMES_FRESH=1
+    else
+        IPNAME_JSON=""
+    fi
+    return 0
+}
+
+al_session_current() {
+    [ -z "$AL_SESSION" ] || [ "$AL_SESSION" = "$(tc_app_hotspot_session "$RUN")" ]
+}
 
 compute_full_sig() {
     {
         printf 'iface=%s|v6=%s|rules=%s\n' "$IFACE" "$IPV6_OK" "$APP_FW_SIG"
         cat "$LIMITS_FLAT" 2>/dev/null
-        printf 'generation=%s|flat=%s|names=%s\n%s\n' "$IFACE_IDX" "$FLAT_FRESH" "$NAMES_FRESH" "$DEV_MAC_IP_MAP"
+        printf 'generation=%s|session=%s|flat=%s|names=%s\n%s\n' "$IFACE_IDX" "$AL_SESSION" "$FLAT_FRESH" "$NAMES_FRESH" "$DEV_MAC_IP_MAP"
         printf 'targets=%s\n' "$AL_LIVE"
         sort "$EFF_IP_APP_FLAT"
         sort "$IPNAME_APP_FLAT"
@@ -660,7 +684,8 @@ al_tc_lock || { log "WARN: tc_action.lock busy, deferring app_limits refresh"; e
 # JSON 与伴生表由另一进程依次发布。只根据同一轮完整快照安装或撤销；
 # 有目标但缺伴生表、两份不一致及读取失败均留给看门狗重试。
 al_inputs_current() {
-    tc_app_snapshot_current "$HNC_DIR/data/app_limits.json" "$AL_INPUT/app_limits.json" &&
+    al_session_current &&
+        tc_app_snapshot_current "$HNC_DIR/data/app_limits.json" "$AL_INPUT/app_limits.json" &&
         tc_app_snapshot_current "$HNC_DIR/data/app_limits.flat" "$AL_INPUT/app_limits.flat"
 }
 al_before_write() {
@@ -947,6 +972,7 @@ fi
 
 al_load_clients || { log_error "invalid device or rule snapshot"; exit 14; }
 AL_READ_OK=1
+al_select_evidence
 EFF_IP_APP_FLAT="$AL_INPUT/effective"
 : > "$EFF_IP_APP_FLAT.raw" || exit 14
 # 两列旧表无法证明客户端归属；任何输入文件中的 "*" 均不是合法客户端。
@@ -1840,10 +1866,11 @@ if [ "$applied" -gt 0 ] && [ "$batch_top_inited" = 1 ]; then
         fi
         echo "COMMIT"
     } > "$V4_BATCH"
+    al_session_current || exit 14
     if ! run_restore_noflush "$IPT_RESTORE_BIN" "$V4_BATCH"; then
         replay_al_batch_fallback "$IPT" "$V4_BATCH" mangle || exit 14
     fi
-    ensure_quic_fwd_hook "$IPT" || exit 14
+    al_session_current && ensure_quic_fwd_hook "$IPT" || exit 14
 
     if [ "$IPV6_OK" = 1 ]; then
         {
@@ -1861,7 +1888,7 @@ if [ "$applied" -gt 0 ] && [ "$batch_top_inited" = 1 ]; then
         if ! run_restore_noflush "$IP6T_RESTORE_BIN" "$V6_BATCH"; then
             replay_al_batch_fallback "$IP6T" "$V6_BATCH" mangle || exit 14
         fi
-        ensure_quic_fwd_hook "$IP6T" || exit 14
+        al_session_current && ensure_quic_fwd_hook "$IP6T" || exit 14
     fi
 
     ensure_top_hooks || exit 14

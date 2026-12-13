@@ -77,10 +77,14 @@ func buildAppQosPlan(rules, devices, ipmap []byte, iface string) (string, int) {
 	if json.Unmarshal(rules, &r) != nil || r == nil {
 		return "", 0
 	}
-	return r.plan(devices, ipmap, iface)
+	plan, n := r.plan(devices, iface)
+	if n > 0 {
+		plan += dataplan.AppQoSIPLines(ipmap, time.Now().Unix())
+	}
+	return plan, n
 }
 
-func (r *appQosRules) plan(devices, ipmap []byte, iface string) (string, int) {
+func (r *appQosRules) plan(devices []byte, iface string) (string, int) {
 	if iface == "" || len(iface) > 15 || strings.ContainsAny(iface, "/\\:\x00 \t\n\r") {
 		return "", 0
 	}
@@ -155,7 +159,6 @@ func (r *appQosRules) plan(devices, ipmap []byte, iface string) (string, int) {
 			fmt.Fprintf(&b, "dev %d %s\n", d.mid, d.mac)
 		}
 	}
-	b.WriteString(dataplan.AppQoSIPLines(ipmap, time.Now().Unix()))
 	return b.String(), len(ds)
 }
 
@@ -191,8 +194,7 @@ func appQosTick(iface string) error {
 		return fmt.Errorf("invalid QoS config")
 	}
 	devs, _ := os.ReadFile(filepath.Join(appQosDataDir, "devices.json"))
-	ipmap := dataplan.ReadAppMap(filepath.Join(appQosRunDir, "ip_app_map.json"))
-	plan, n := r.plan(devs, ipmap, iface)
+	plan, n := r.plan(devs, iface)
 	planPath := filepath.Join(appQosRunDir, "app_qos.plan")
 	if n == 0 {
 		if pending, err := appQosNeedsCleanup(appQosRunDir); err != nil {
@@ -203,6 +205,8 @@ func appQosTick(iface string) error {
 			}
 			return nil
 		}
+	} else {
+		plan += dataplan.CurrentAppQoSIPLines(appQosRunDir, time.Now().Unix())
 	}
 	if err := wdWriteAtomic(planPath, []byte(plan), 0o644); err != nil {
 		return fmt.Errorf("write QoS plan: %w", err)

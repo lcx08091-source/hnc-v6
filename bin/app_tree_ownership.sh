@@ -168,3 +168,57 @@ SNAPSHOT
 
 tc_remove_inner_filters() { tc_remove_inner_target "$1" "$2" "$3" 0; }
 tc_remove_inner_child() { tc_remove_inner_target "$1" "$2" "$3" 1; }
+
+# 无 flock 的系统只认可 dpid 本人持有的同一文件独占锁。
+# fdinfo 不可读、PID 复用或单纯打开了文件，均不能证明本轮正在采集。
+tc_app_dpid_holds_lock() {
+    local file="$1/dpid.pid" pid proc name fd kind owner advisory mode start _num _rest
+    [ -f "$file" ] && [ ! -L "$file" ] && pid=$(head -c 32 < "$file") || return 1
+    case "$pid" in ''|0*|*[!0-9]*|???????????*) return 1 ;; esac
+    proc="/proc/$pid"
+    IFS= read -r name < "$proc/comm" && [ "$name" = hnc_dpid ] || return 1
+    for fd in "$proc"/fd/*; do
+        [ "$fd" -ef /proc/self/fd/0 ] || continue
+        while read -r start _num kind advisory mode owner _rest; do
+            [ "$start$kind:$advisory:$mode:$owner" = "lock:FLOCK:ADVISORY:WRITE:$pid" ] &&
+                [ "$fd" -ef "$1/dpid.lock" ] && return 0
+        done < "$proc/fdinfo/${fd##*/}"
+    done
+    return 1
+}
+
+tc_app_read_session() {
+    local dir=$1 line id reason rc LC_ALL=C
+    [ "$(stat -Lc '%h:%s' /proc/self/fd/0 2>/dev/null)" = 1:31 ] &&
+        IFS= read -r line || return 1
+    case "$line" in 'HNC1 ready '*) id=${line#HNC1 ready } ;; *) return 1 ;; esac
+    [ "${#id}" = 19 ] || return 1
+    case "$id" in
+        0*|*[!0-9]*) return 1 ;;
+        9*) [ "$id" = 9223372036854775807 ] || [ "x$id" \< x9223372036854775807 ] || return 1 ;;
+    esac
+    # 共享锁成功意味着独占者已离开。无报错且状态为 1 也需通过独立对照，
+    # 避免把不支持 fd 的工具或执行失败误认作锁冲突。
+    if command -v flock >/dev/null 2>&1 && flock -s -n 0 < "$dir" >/dev/null 2>&1; then
+        reason=$(flock -s -n 0 2>&1) && return 1
+        rc=$?
+        [ "$rc" = 1 ] && [ -z "$reason" ] || return 1
+    else
+        tc_app_dpid_holds_lock "$dir" 2>/dev/null || return 1
+    fi
+    [ ! -L "$dir/dpid.lock" ] && [ /proc/self/fd/0 -ef "$dir/dpid.lock" ] || return 1
+    printf '%s\n' "$id"
+}
+
+# 与 runfs.HotspotSession 同一契约：无锁且无 PID 才是旧档。
+# reset、残缺或异常文件均禁止使用动态地址。纳秒串不能转浮点数或 32 位整数。
+tc_app_hotspot_session() {
+    local dir=$1 lock="$1/dpid.lock"
+    [ -d "$dir" ] && [ -x "$dir" ] && [ ! -L "$dir" ] && [ ! -L "$lock" ] || return 1
+    if [ ! -e "$lock" ]; then
+        [ ! -e "$dir/dpid.pid" ] && [ ! -L "$dir/dpid.pid" ] || return 1
+        printf '%s\n' -
+        return
+    fi
+    [ -f "$lock" ] && [ -r "$lock" ] && tc_app_read_session "$dir" < "$lock"
+}

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -150,5 +151,45 @@ func TestBuildAppQosPlanSkipsOwnedQueues(t *testing.T) {
 	plan, n := buildAppQosPlan([]byte(rules), nil, []byte(`{"generated_ts":1,"entries":[{"ip":"192.0.2.1","category":"game","last_seen":1}]}`), "wlan2")
 	if n != 2 || plan != "iface wlan2\ndev 3 aa:bb:cc:00:00:03\ndev 5 aa:bb:cc:00:00:05\n" {
 		t.Fatalf("unexpected QoS plan %s", plan)
+	}
+}
+
+func TestAppApplyOnceQoSHotspotSession(t *testing.T) {
+	w := withQosWorld(t)
+	if err := os.WriteFile(filepath.Join(w.data, "rules.json"), []byte(qosRules), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const devs = "iface wlan2\ndev 5 aa:bb:cc:00:00:05 192.168.43.5\ndev 7 aa:bb:cc:00:00:07\n"
+	const ips = "ip 1 1.1.1.1\nip 3 3.3.3.3\nip 1 240e::1\n"
+	lock, err := os.Create(filepath.Join(w.run, "dpid.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ marker, want string }{
+		{"HNC1 ready 1797218550000000000\n", "epoch 1797218550000000000\n" + ips},
+		{"HNC1 reset 1797218550000000001\n", ""},
+		{"", ""},
+		{"HNC1 ready 1797218550000000001\n", "epoch 1797218550000000001\n" + ips},
+	} {
+		if err := os.WriteFile(filepath.Join(w.run, "dpid.lock"), []byte(tc.marker), 0600); err != nil {
+			t.Fatal(err)
+		}
+		w.once()
+		b, err := os.ReadFile(filepath.Join(w.run, "app_qos.plan"))
+		if err != nil || string(b) != devs+tc.want {
+			t.Errorf("marker=%q plan=%q err=%v", tc.marker, b, err)
+		}
+	}
+	// 被杀后 ready 与快照仍可能留在原处，独占锁已消失。
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	w.once()
+	if b, err := os.ReadFile(filepath.Join(w.run, "app_qos.plan")); err != nil || string(b) != devs {
+		t.Fatalf("unlocked plan=%q err=%v", b, err)
 	}
 }

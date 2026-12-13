@@ -587,7 +587,12 @@ do_migrate() {
     # Go 会重新生成当前接口的计划。仅手工兼容入口迁移旧的、明确属于旧口的计划。
     if [ "${HNC_WATCHDOG_GO:-}" != 1 ] && [ -s "$plan" ]; then
         tc_regular_or_missing "$plan" && tmp=$(tc_marker_temp "$plan") || return 1
-        awk -v old="$old" -v new="$new" '$1=="iface" && $2==old{$2=new} {print}' "$plan" > "$tmp" &&
+        # 换口时只迁移设备槽位和 MAC；远端分类与旧租约都不能带到新接口。
+        awk -v old="$old" -v new="$new" '
+            $1=="iface" && $2==old {move=1; $2=new}
+            move && ($1=="ip" || $1=="epoch") {next}
+            move && $1=="dev" && NF==4 {print $1,$2,$3; next}
+            {print}' "$plan" > "$tmp" &&
             mv -f "$tmp" "$plan" || { rm -f "$tmp"; return 1; }
     fi
     wd_current || return $?

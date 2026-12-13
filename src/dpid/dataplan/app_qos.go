@@ -6,9 +6,12 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
+
+	"hnc.io/dpid/runfs"
 )
 
 const maxAppMapSize = 2 << 20
@@ -30,6 +33,23 @@ func ReadAppMap(path string) []byte {
 		return nil
 	}
 	return b
+}
+
+// CurrentAppQoSIPLines 将动态分类绑定到读取前后的同一热点会话。
+// 切换中或无可用分类时保留设备队列，去掉所有远端 IP 行。
+func CurrentAppQoSIPLines(runDir string, now int64) string {
+	session := runfs.HotspotSession(runDir)
+	if session == "" {
+		return ""
+	}
+	lines := AppQoSIPLines(ReadAppMap(filepath.Join(runDir, "ip_app_map.json")), now)
+	if lines == "" || runfs.HotspotSession(runDir) != session {
+		return ""
+	}
+	if session == runfs.LegacySession {
+		return lines
+	}
+	return "epoch " + session + "\n" + lines
 }
 
 // AppQoSTier 保持全局分类的实时、交互和后台三档语义。
