@@ -11,9 +11,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -164,8 +166,7 @@ type updateLeashEngine struct {
 	lastMangleDigestV4 string
 	lastMangleDigestV6 string
 	cfgSaveMu          sync.Mutex
-	cfgSaveSeq         uint64
-	lastSavedCfgSeq    uint64
+	configError        string
 
 	pollInterval     time.Duration
 	idleExpire       time.Duration
@@ -243,7 +244,16 @@ func v6EngineLoopModeSleepingFallback() v6EngineLoopMode {
 }
 
 func (e *updateLeashEngine) sampleLiveFlows() []UpdateFlowInput {
-	if e != nil && e.flowsHook != nil {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	active := e.cfg.Enabled && e.configError == ""
+	e.mu.Unlock()
+	if !active {
+		return nil
+	}
+	if e.flowsHook != nil {
 		return e.flowsHook()
 	}
 	return e.collectLiveFlows()
@@ -255,24 +265,6 @@ func (e *updateLeashEngine) configPath() string {
 
 func (e *updateLeashEngine) activeRunPath() string {
 	return filepath.Join(e.srv.hncDir, "run", "update_leash_active.json")
-}
-
-func (e *updateLeashEngine) loadConfigLocked() {
-	if e.srv == nil || e.srv.hncDir == "" {
-		return
-	}
-	b, err := os.ReadFile(e.configPath())
-	if err != nil {
-		return
-	}
-	var c UpdateLeashConfig
-	if json.Unmarshal(b, &c) != nil {
-		return
-	}
-	if c.GraceMB >= leashMinGraceMB && c.GraceMB <= leashMaxGraceMB &&
-		c.LeashKbps >= leashMinKbps && c.LeashKbps <= leashMaxKbps {
-		e.cfg = c
-	}
 }
 
 // ReloadFromDisk 在整机备份恢复后从磁盘重新加载 UpdateLeash 配置、更新规则后缀，并与 conn_blocks.json 对齐 pausedSet。
@@ -290,6 +282,7 @@ func (e *updateLeashEngine) ReloadFromDisk() {
 	}
 	now := time.Now()
 
+	e.cfgSaveMu.Lock()
 	e.mu.Lock()
 	e.cfg = defaultUpdateLeashConfig()
 	e.loadConfigLocked()
@@ -362,26 +355,11 @@ func (e *updateLeashEngine) ReloadFromDisk() {
 		e.pausedSet = newPaused
 	}
 	e.mu.Unlock()
+	e.cfgSaveMu.Unlock()
 
 	if !e.isHotspotOffReadOnly() {
 		e.Wake()
 	}
-}
-
-func (e *updateLeashEngine) persistConfigBytesUnlocked(seq uint64, b []byte) error {
-	if e.srv == nil || e.srv.hncDir == "" || len(b) == 0 {
-		return nil
-	}
-	e.cfgSaveMu.Lock()
-	defer e.cfgSaveMu.Unlock()
-	if seq < e.lastSavedCfgSeq {
-		return nil
-	}
-	if err := discoverWriteAtomic(e.configPath(), b); err != nil {
-		return err
-	}
-	e.lastSavedCfgSeq = seq
-	return nil
 }
 
 func (e *updateLeashEngine) reloadRuleSuffixesLocked() {
@@ -404,7 +382,10 @@ func (e *updateLeashEngine) reloadRuleSuffixesLocked() {
 		filepath.Join(e.srv.hncDir, "data", "dpi_rules.d", "96-system-updates-v6.json"),
 	}
 	for _, p := range candidates {
-		b, err := os.ReadFile(p)
+		if backupDirCheck(filepath.Dir(p), false) != nil || backupDirCheck(filepath.Dir(filepath.Dir(p)), false) != nil {
+			continue
+		}
+		b, _, err := readBackupRegular(p, v6BackupMaxBodyBytes)
 		if err != nil {
 			continue
 		}
@@ -1229,7 +1210,12 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 			MAC        string `json:"mac"`
 			DstHost    string `json:"dst_host"`
 		}
-		dec := json.NewDecoder(r.Body)
+		raw, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": "bad json"})
+			return
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad json", "detail": err.Error()})
@@ -1239,49 +1225,20 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 		act := strings.ToLower(strings.TrimSpace(req.Action))
 		switch act {
 		case "", "config":
-			eng.mu.Lock()
-			prevCfg := eng.cfg
-			next := eng.cfg
-			if req.Enabled != nil {
-				next.Enabled = *req.Enabled
-			}
-			if req.GraceMB != nil {
-				if *req.GraceMB < leashMinGraceMB || *req.GraceMB > leashMaxGraceMB {
-					eng.mu.Unlock()
-					writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "grace_mb must be 10..10240"})
-					return
-				}
-				next.GraceMB = *req.GraceMB
-			}
-			if req.LeashKbps != nil {
-				if *req.LeashKbps < leashMinKbps || *req.LeashKbps > leashMaxKbps {
-					eng.mu.Unlock()
-					writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "leash_kbps must be 128..1000000"})
-					return
-				}
-				next.LeashKbps = *req.LeashKbps
-			}
-			eng.cfg = next
-			eng.cfgSaveSeq++
-			saveSeq := eng.cfgSaveSeq
-			cfgBytes, mErr := json.MarshalIndent(eng.cfg, "", "  ")
-			eng.mu.Unlock()
-			if mErr != nil {
-				eng.mu.Lock()
-				if eng.cfgSaveSeq == saveSeq {
-					eng.cfg = prevCfg
-				}
-				eng.mu.Unlock()
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "write failed", "detail": mErr.Error()})
+			p, err := parseLeashPatch(raw, false)
+			if err != nil {
+				writeJSON(w, 400, map[string]any{"ok": false, "error": "bad params", "detail": err.Error()})
 				return
 			}
-			if err := eng.persistConfigBytesUnlocked(saveSeq, cfgBytes); err != nil {
-				eng.mu.Lock()
-				if eng.cfgSaveSeq == saveSeq {
-					eng.cfg = prevCfg
+			if s.rejectExpiredAction(w, r) {
+				return
+			}
+			if code, err := s.saveLeashConfig(eng, p, act == "config"); err != nil {
+				kind := "write failed"
+				if code == 409 {
+					kind = "conflict"
 				}
-				eng.mu.Unlock()
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "write failed", "detail": err.Error()})
+				writeJSON(w, code, map[string]any{"ok": false, "error": kind, "detail": err.Error()})
 				return
 			}
 			if isOffReadOnly() {
