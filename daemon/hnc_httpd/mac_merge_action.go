@@ -1041,6 +1041,10 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 			}
 			pendingArchive.UsageTransferred = mergeCtlUsageWithTransfer(dst, pendingArchive.FromSnap.CtlState)
 			var err error
+			pendingArchive.AutoTarget, err = s.mergeFingerprint(pendingArchive, true)
+			if err != nil {
+				return err
+			}
 			snap, err = stageMergeArchive(h, pendingArchive, now.Unix())
 			return err
 		}, undo: func() {
@@ -1498,6 +1502,8 @@ type macUsageTransfer struct {
 }
 
 type macMergeArchive struct {
+	AutoTarget          string           `json:"auto_target,omitempty"`
+	ManualReview        bool             `json:"manual_review,omitempty"`
 	RedirectedAliases   []string         `json:"redirected_aliases,omitempty"`
 	FromMAC             string           `json:"from_mac"`
 	ToMAC               string           `json:"to_mac"`
@@ -1725,35 +1731,9 @@ func (s *server) buildMergeArchiveBeforeCommit(
 	macMergeMu.Unlock()
 
 	snapFor := func(mac string, want, obs ruleState, pol *devicePolicy, ctl *ctlDevState, prof *macProfile) macDeviceSnap {
-		sn := macDeviceSnap{
-			Rule:          ruleStateToSnap(want, obs),
-			DeviceName:    names[mac],
-			IdentOverride: cloneIdentMap(idents[mac]),
-			LimitPolicy:   clonePolicy(pol),
-			CtlState:      ctl,
-			EncdnsPolicy:  encCfg.Devices[mac],
-			Profile:       prof,
-		}
-		for _, it := range appLim.Items {
-			if it.MAC == mac {
-				sn.AppLimits = append(sn.AppLimits, it)
-			}
-		}
-		for _, tl := range appCtl.TimeLimits {
-			if tl.MAC == mac {
-				sn.TimeLimits = append(sn.TimeLimits, tl)
-			}
-		}
-		for _, cb := range appCtl.CategoryBlocks {
-			if cb.MAC == mac {
-				sn.CategoryBlocks = append(sn.CategoryBlocks, cb)
-			}
-		}
-		for _, it := range cbFile.Items {
-			if it.MAC == mac {
-				sn.ConnBlocks = append(sn.ConnBlocks, it)
-			}
-		}
+		sn := mergeDeviceSettings(mac, want, obs, names, idents, appLim, appCtl, cbFile, encCfg, pol)
+		sn.CtlState = ctl
+		sn.Profile = prof
 		sn.KnownExisted, sn.KnownFirstSeen, sn.KnownMarkedAt = readKnownDeviceSnap(h, mac)
 		return sn
 	}
@@ -2123,6 +2103,15 @@ func (s *server) deviceUnmerge(from, to string, auto bool, now time.Time) (*unme
 		return nil, &mergeErr{"conflict", "归档属于另一设备，请先拆分最近的合并"}
 	}
 
+	if auto {
+		if arch == nil || arch.ManualReview || arch.AutoTarget == "" {
+			return nil, errMergeReview
+		}
+		observed, err := s.mergeFingerprint(arch, false)
+		if err != nil || observed != arch.AutoTarget {
+			return nil, errMergeReview
+		}
+	}
 	restoredSet := map[string]bool{}
 	if arch != nil {
 		// 1) 还原双方规则(在线走 ops.rule 实时挂载, 离线走 ops.persistOfflineRule 经 rulesStore 写回)

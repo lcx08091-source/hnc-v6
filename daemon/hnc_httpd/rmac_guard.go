@@ -365,7 +365,7 @@ func (s *server) rmacReconcile(now time.Time) {
 			for _, oldMAC := range onlineMergedOld {
 				toMAC := resolveMACAlias(fastAliases, fastAliases[oldMAC])
 				arch := findMacMergeArchive(s.hncDir, oldMAC, toMAC, nowU)
-				if arch == nil {
+				if arch == nil || arch.ManualReview {
 					continue
 				}
 				if !st0.canAutoMigrate(oldMAC, toMAC) || !rmacReconnected(arch, byMAC[oldMAC], nowU) {
@@ -391,7 +391,21 @@ func (s *server) rmacReconcile(now time.Time) {
 					continue
 				}
 				res, err := s.deviceUnmerge(oldMAC, toMAC, true, now)
+				review := errors.Is(err, errMergeReview)
+				if review {
+					_ = markMergeForReview(s.hncDir, latest, nowU)
+				}
 				s.actionMu.Unlock()
+				if review {
+					cfg := alert.NewConfig(s.hncDir)
+					if alert.LoadConfig(cfg.AlertsConfigPath).Enabled {
+						_ = alert.Append(cfg.AlertsJSONLPath, alert.Alert{
+							ID: "mac_merge_review_" + strings.ReplaceAll(oldMAC, ":", "") + "_" + strconv.FormatInt(latest.MergedAt, 10),
+							Ts: nowU, Kind: "mac_merge_review", MAC: oldMAC,
+							Detail: "旧设备已上线，合并后设置有变化或无法比对，已保留绑定，请手动核对",
+						})
+					}
+				}
 				if err == nil {
 					detail := fmt.Sprintf("检测到旧设备「%s」(%s)重新连入热点，已自动拆分与「%s」(%s)的合并", oldName, oldMAC, toName, toMAC)
 					if len(res.Warnings) > 0 {
@@ -497,7 +511,8 @@ func (s *server) rmacReconcile(now time.Time) {
 				err = errors.New("stale auto-inherit candidate")
 			} else {
 				var res *mergeResult
-				res, err = s.deviceMerge(best.OldMAC, newMAC, true, now)
+				// 自动匹配不代表用户同意覆盖冲突项。force 仅限手动确认。
+				res, err = s.deviceMerge(best.OldMAC, newMAC, false, now)
 				if err == nil {
 					rmacMu.Lock()
 					st := loadRMACState(s.hncDir)

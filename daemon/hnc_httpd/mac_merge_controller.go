@@ -8,6 +8,14 @@ import (
 
 var errMergeLedgerRollback = errors.New("设备用量账本回退未完成")
 
+func mergedManualRule(a *macMergeArchive) limitRule {
+	src, dst := a.FromSnap.Rule, a.ToBefore.Rule
+	if src.Limit {
+		dst.DownKbit, dst.UpKbit = src.DownKbit, src.UpKbit
+	}
+	return limitRule{DownKbit: dst.DownKbit, UpKbit: dst.UpKbit, Blocked: src.BL || dst.BL}
+}
+
 func replaceMergeEntry[T any](m map[string]*T, key string, entry *T) {
 	if entry == nil {
 		delete(m, key)
@@ -85,11 +93,7 @@ func (s *server) commitMergeLedger(a *macMergeArchive, now time.Time, reverse bo
 		if next != nil {
 			// 目标上的临时限速可能与这次迁入的手动基准数值相同。
 			// 不能依赖下一轮仅按数值变化识别用户意图。
-			src, dst := a.FromSnap.Rule, a.ToBefore.Rule
-			if src.Limit {
-				dst.DownKbit, dst.UpKbit = src.DownKbit, src.UpKbit
-			}
-			next.Base = limitRule{DownKbit: dst.DownKbit, UpKbit: dst.UpKbit, Blocked: src.BL || dst.BL}
+			next.Base = mergedManualRule(a)
 			next.Adopted = true
 		}
 	}

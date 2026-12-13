@@ -247,3 +247,111 @@ func (s *server) migrateEncdns(expected []byte, now time.Time, edit func(map[str
 	}
 	return b, "", nil
 }
+
+func mergeDeviceSettings(mac string, want, obs ruleState, names map[string]string, idents map[string]map[string]any, appLim AppLimitFile, appCtl appControlsFile, cbFile connBlockFile, encCfg encdnsConf, pol *devicePolicy) macDeviceSnap {
+	sn := macDeviceSnap{
+		Rule:          ruleStateToSnap(want, obs),
+		DeviceName:    names[mac],
+		IdentOverride: cloneIdentMap(idents[mac]),
+		LimitPolicy:   clonePolicy(pol),
+		EncdnsPolicy:  encCfg.Devices[mac],
+	}
+	for _, it := range appLim.Items {
+		if it.MAC == mac {
+			sn.AppLimits = append(sn.AppLimits, it)
+		}
+	}
+	for _, tl := range appCtl.TimeLimits {
+		if tl.MAC == mac {
+			sn.TimeLimits = append(sn.TimeLimits, tl)
+		}
+	}
+	for _, cb := range appCtl.CategoryBlocks {
+		if cb.MAC == mac {
+			sn.CategoryBlocks = append(sn.CategoryBlocks, cb)
+		}
+	}
+	for _, it := range cbFile.Items {
+		if it.MAC == mac {
+			sn.ConnBlocks = append(sn.ConnBlocks, it)
+		}
+	}
+
+	return sn
+}
+
+// 自动拆分只能恢复仍属本次迁移的设置。摘要仅覆盖两端的手动配置，剔除
+// 临时配额、流量账单、设备昵称以外的动态画像及 IP/mark 等可变运行状态。
+// 旧归档不含摘要时仍可手动拆分，不用无法验证的新状态覆盖归档。
+var errMergeReview = errors.New("设备合并后设置有变化或旧归档无法比对，请手动核对")
+
+func (s *server) mergeFingerprint(a *macMergeArchive, staging bool) (string, error) {
+	in, err := s.mergeConfigSnapshot()
+	if err != nil {
+		return "", err
+	}
+	limits, err := readAppLimits(s.hncDir)
+	if err != nil {
+		return "", err
+	}
+	rules, err := readRuleStates(s.hncDir)
+	if err != nil {
+		return "", err
+	}
+	from, to := a.FromMAC, a.ToMAC
+	var oldPol, newPol *devicePolicy
+	var oldCtl, newCtl *ctlDevState
+	if c := s.limitCtl; c != nil {
+		c.mu.Lock()
+		oldPol = clonePolicy(c.policies[from])
+		newPol = clonePolicy(c.policies[to])
+		oldCtl = cloneCtlDevState(c.st.Devices[from])
+		newCtl = cloneCtlDevState(c.st.Devices[to])
+		c.mu.Unlock()
+	}
+	// 直接编辑文件后控制器尚未 tick 时也应保护新值。仅推进副本。
+	var obs map[string]limitObservation
+	if !staging && (oldCtl != nil || newCtl != nil) {
+		var ok bool
+		obs, _, ok = readPolicyRules(s.hncDir)
+		if !ok {
+			return "", errMergeReview
+		}
+	}
+	settings := func(mac string, pol *devicePolicy, ctl *ctlDevState) macDeviceSnap {
+		r := rules[mac]
+		if staging {
+			r = withBase(r, mergedManualRule(a))
+		} else if ctl != nil {
+			ctl.observeRule(obs[mac], "")
+			r = withBase(r, ctl.Base)
+		}
+		r.exists = false
+		return mergeDeviceSettings(mac, r, r, in.names, in.idents, limits, in.src.apps, in.src.blocks, in.enc, pol)
+	}
+	target := settings(to, newPol, newCtl)
+	old := macDeviceSnap{Rule: macRuleSnap{Loss: "0"}}
+	if !staging {
+		old = settings(from, oldPol, oldCtl)
+	}
+	b, err := json.Marshal([2]macDeviceSnap{old, target})
+	if err != nil {
+		return "", err
+	}
+	return filterDigest([]byte("hnc-device-v1"), b), nil
+}
+
+func markMergeForReview(dir string, a *macMergeArchive, now int64) error {
+	macArchiveMu.Lock()
+	defer macArchiveMu.Unlock()
+	f, err := checkedArchiveFileUnlocked(dir, now)
+	if err != nil {
+		return err
+	}
+	current := findArchiveInSlice(f.Archives, a.FromMAC, a.ToMAC)
+	if current == nil || current.MergedAt != a.MergedAt || current.AutoTarget != a.AutoTarget {
+		return errMergeReview
+	}
+	current.ManualReview = true
+	return saveMacMergeArchivesUnlocked(dir, f, now)
+}
