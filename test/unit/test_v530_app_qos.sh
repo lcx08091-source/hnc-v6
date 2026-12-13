@@ -1,10 +1,11 @@
 #!/system/bin/sh
 # test/unit/test_v530_app_qos.sh — v5.30 T4: 应用感知 QoS(默认关, 逐台开)。
 #
-#  1. 关闭(默认)时 tc_manager.sh 的命令序列与 v5.29 逐条一致: 同一套 mock 场景
+#  1. 关闭(默认)时核对 ./bin/tc_manager.sh 完整命令序列。Android 16 的 tc 不接受
+#     qdisc show ... parent，因此 v6.2 改为完整读取后按设备匹配。保留原有写操作断言。
 #     (init / set_limit / set_delay / set_sqm / remove …)的 tc / ip 调用记录, 与
-#     test/golden/tc_manager_v529_cmds.txt(由 v5.29 的 tc_manager.sh 生成)比对。
-#     golden 只在 UPDATE_TESTDATA=1 时重新生成(从 git 取 v5.29 版本), 平时只读;
+#     test/golden/tc_manager_cmds.txt 比对。
+#     golden 只在 UPDATE_TESTDATA=1 时从工作树重新生成, 平时只读;
 #     并有底线断言(必须含建 class / netem / filter 等关键命令), 防止把空输出锁进去。
 #  2. apply_app_qos.sh: 关闭时零命令; 开启时 3 个子 class(rate 50/35/15、ceil =
 #     父 ceil、prio 0/1/2)、内部过滤器、根 pref 50 掩码 fw、iptables 档位规则;
@@ -14,8 +15,7 @@
 #     remove 先拆子 class。
 # 「改动前会失败」: v5.29 没有 apply_app_qos.sh / ensure_class / 叶子保护(2、3 全失败)。
 
-AQ_V529_COMMIT=914d46a
-AQ_GOLDEN="$HNC_REPO_ROOT/test/golden/tc_manager_v529_cmds.txt"
+AQ_GOLDEN="$HNC_REPO_ROOT/test/golden/tc_manager_cmds.txt"
 AQ_TD="${HNC_TEST_DIR}-aq"
 
 # mock 的 tc 输出: HNC 的 HTB 树已在(否则 set_limit 走自愈分支就返回了, 覆盖不到
@@ -44,8 +44,9 @@ if [ "${UPDATE_TESTDATA:-0}" = "1" ]; then
     mock_teardown
 fi
 
-test_start "app_qos: golden(v5.29 命令序列)不是空壳"
+test_start "app_qos: golden(设备规则命令序列)不是空壳"
 if [ -f "$AQ_GOLDEN" ] && [ "$(wc -l < "$AQ_GOLDEN")" -ge 100 ] \
+   && ! grep -q '^tc|qdisc show dev .* parent ' "$AQ_GOLDEN" \
    && grep -q '^tc|class add dev wlan2 parent 1:1 classid 1:5 htb' "$AQ_GOLDEN" \
    && grep -q '^tc|class change dev wlan2 parent 1:1 classid 1:5 htb rate 10000kbit' "$AQ_GOLDEN" \
    && grep -q '^tc|qdisc replace dev wlan2 parent 1:5 handle 1005: netem delay 25ms 10ms' "$AQ_GOLDEN" \
@@ -58,13 +59,13 @@ else
     test_fail "golden 缺关键命令或太短: $(wc -l < "$AQ_GOLDEN" 2>/dev/null) 行"
 fi
 
-test_start "app_qos: 关闭时 tc_manager 命令序列与 v5.29 逐条一致"
+test_start "app_qos: 关闭时 tc_manager 命令序列与已审核样本逐条一致"
 mock_setup
 aq_tc_scenario "$HNC_REPO_ROOT/bin/tc_manager.sh" > "$AQ_TD.now"
 if diff "$AQ_GOLDEN" "$AQ_TD.now" > "$AQ_TD.diff" 2>&1; then
     test_pass
 else
-    test_fail "与 v5.29 不一致:
+    test_fail "与已审核样本不一致:
 $(head -20 "$AQ_TD.diff")"
 fi
 mock_teardown

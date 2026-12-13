@@ -1,0 +1,38 @@
+# 仅用于 ./test/run_all.sh 所建的独立测试目录，退出时由 mock_teardown 还原 PATH。
+tc_state_env() {
+    mock_setup
+    export HNC_DIR="$HNC_TEST_DIR" HNC_SKIP_TC_SNAPSHOT=1 HNC_SKIP_INNER_V6_SYNC=1 HNC_SYS_NET="$HNC_TEST_DIR/net"
+    mkdir -p "$HNC_SYS_NET/wlan2" "$HNC_SYS_NET/ifb0"
+    echo 5 > "$HNC_SYS_NET/wlan2/ifindex"
+    echo 6 > "$HNC_SYS_NET/ifb0/ifindex"
+    echo 5 > "$HNC_DIR/run/tc_ifindex_wlan2"
+    echo 6 > "$HNC_DIR/run/tc_ifb_root_ifb0"
+    echo wlan2 > "$HNC_DIR/run/tc_root_owned_wlan2"
+    echo '{"devices":{"aa:bb:cc:00:00:05":{"mark_id":5,"ip":"192.168.43.5"}}}' > "$HNC_DIR/data/rules.json"
+    for _nic in wlan2 ifb0; do
+        echo 3Mbit > "$HNC_DIR/tc-$_nic.rate"
+        echo 'netem delay 10ms loss 1% limit 100' > "$HNC_DIR/tc-$_nic.leaf"
+    done
+    for _bin in v6_sync.sh iptables_manager.sh; do echo 'exit 0' > "$HNC_DIR/bin/$_bin"; done
+    for _bin in ethtool modprobe insmod; do
+        printf '#!%s\nexit 1\n' "$HNC_TEST_SH" > "$MOCK_BIN_DIR/$_bin"
+        chmod +x "$MOCK_BIN_DIR/$_bin"
+    done
+    { echo "#!$HNC_TEST_SH"; cat "$HNC_REPO_ROOT/test/fixtures/tc_state.sh"; } > "$MOCK_BIN_DIR/tc"
+    { echo "#!$HNC_TEST_SH"; cat <<'TC_IP'
+echo "ip|$*" >> "$MOCK_LOG"
+case "$*" in
+    'link show dev ifb0'|'link show ifb0')
+        if [ -f "$HNC_DIR/tc-ifb0.absent" ]; then exit 1; fi
+        if [ -f "$HNC_DIR/tc-ifb0.down" ]; then
+            echo "6: ifb0: <BROADCAST,NOARP> mtu 1500 qdisc htb state DOWN"
+        else
+            echo "6: ifb0: <BROADCAST,NOARP,UP> mtu 1500 qdisc htb state UNKNOWN"
+        fi ;;
+    'link show dev wlan2'|'link show wlan2') echo "5: wlan2: <UP,BROADCAST> mtu 1500 qdisc htb state UP" ;;
+esac
+exit 0
+TC_IP
+    } > "$MOCK_BIN_DIR/ip"
+}
+tc_state_run() { sh "$HNC_DIR/bin/tc_manager.sh" "$@"; }
