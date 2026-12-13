@@ -36,6 +36,9 @@ var (
 
 const rulesMaxGoodBackups = 5
 
+// 访问判定与监听器读同一份控制配置，限制异常文件的单次分配。
+const controlRulesMaxBytes = 16 << 20
+
 // rulesCrossLockTimeout 跨进程 flock(run/.json_fd) + mkdir(run/json.lock) 最大等待时间(单测可调)。
 var rulesCrossLockTimeout = 3 * time.Second
 
@@ -116,6 +119,38 @@ func normalizeLegacyDeviceLimits(root map[string]any) {
 			d["limit_enabled"] = true
 		}
 	}
+}
+
+// 访问策略与设置页读取同一版本且绝不触发自动修复。读取请求不能
+// 把损坏的现状悄悄替换成旧缓存，尤其是曾经关闭鉴权的配置。
+func readControlRules(dir string, before os.FileInfo) (map[string]any, error) {
+	if err := checkConfigWriteTarget(dir); err != nil {
+		return nil, err
+	}
+	p := rulesFilePath(dir)
+	if before == nil {
+		var err error
+		before, err = os.Lstat(p)
+		if err != nil {
+			return nil, err
+		}
+	}
+	b, _, err := readRegularSnapshot(p, before, controlRulesMaxBytes)
+	if err != nil {
+		return nil, err
+	}
+	root, err := decodeRulesBytes(b)
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range []string{"auth_required", "remote_enabled"} {
+		if v, exists := root[key]; exists {
+			if _, ok := v.(bool); !ok {
+				return nil, fmt.Errorf("invalid rules.json %s", key)
+			}
+		}
+	}
+	return root, nil
 }
 
 func decodeRulesBytes(b []byte) (map[string]interface{}, error) {

@@ -24,7 +24,6 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -58,6 +57,7 @@ type remoteListener struct {
 	gen        int                // 每次 start +1; Serve 意外退出时只清理同一代
 
 	// rules.json 读取缓存(只在 Loop 的 goroutine 里用)
+	rulesInfo os.FileInfo
 	rulesMod  time.Time
 	rulesSize int64
 	want      bool
@@ -121,21 +121,18 @@ func (rl *remoteListener) sync() {
 // 进程刚启动还没有结论时按关处理。
 func (rl *remoteListener) wantRemote() bool {
 	p := filepath.Join(rl.hncDir, "data", "rules.json")
-	st, err := os.Stat(p)
+	st, err := os.Lstat(p)
+	if err != nil || !st.Mode().IsRegular() || st.Size() > controlRulesMaxBytes {
+		return rl.want
+	}
+	if rl.rulesInfo != nil && os.SameFile(st, rl.rulesInfo) && st.ModTime().Equal(rl.rulesMod) && st.Size() == rl.rulesSize {
+		return rl.want
+	}
+	m, err := readControlRules(rl.hncDir, st)
 	if err != nil {
 		return rl.want
 	}
-	if st.ModTime().Equal(rl.rulesMod) && st.Size() == rl.rulesSize {
-		return rl.want
-	}
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return rl.want
-	}
-	var m map[string]interface{}
-	if json.Unmarshal(b, &m) != nil {
-		return rl.want
-	}
+	rl.rulesInfo = st
 	rl.rulesMod, rl.rulesSize = st.ModTime(), st.Size()
 	v, _ := m["remote_enabled"].(bool)
 	rl.want = v

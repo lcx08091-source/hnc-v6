@@ -14,6 +14,8 @@
 package main
 
 import (
+	"hnc.io/dpid/alert"
+
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -1653,6 +1655,9 @@ func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error
 		if _, _, err := decodePhoneConfig(canon); err != nil {
 			return fmt.Errorf("phone_usage_config.json: %w", err)
 		}
+	case "alerts_config.json":
+		_, _, err := alert.DecodeConfig(canon)
+		return err
 	case "rules.json":
 		if !validRuleContainers(rootObj) {
 			return errors.New("rules.json: invalid devices or access lists")

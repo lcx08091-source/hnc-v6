@@ -32,6 +32,9 @@ func (c *limitCtl) globalQuotaOnCached(useCache bool) bool {
 		if root == nil {
 			return false
 		}
+		if master, present := root["enabled"]; present && master != true {
+			return false
+		}
 		mq, _ := root["monthly_quota"].(map[string]interface{})
 		if mq == nil {
 			return false
@@ -41,7 +44,7 @@ func (c *limitCtl) globalQuotaOnCached(useCache bool) bool {
 		return en && lim > 0
 	}
 	uc := alert.LoadConfig(acfg.AlertsConfigPath)
-	return uc.MonthlyQuota.Enabled && uc.MonthlyQuota.LimitBytes > 0
+	return uc.Enabled && uc.MonthlyQuota.Enabled && uc.MonthlyQuota.LimitBytes > 0
 }
 
 // NoteUsageMonthRequest 记录 /api/usage_month 被请求过: 之后 limitUsageMonthKeep 内

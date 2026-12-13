@@ -17,9 +17,8 @@
 // device discovered via OUI fallback ("Xiaomi 设备") is still unknown
 // until the user confirms it.
 //
-// MVP scope (rc30.5): unknown-device detection only. The anomalyTraffic
-// and monthlyQuota functions exist as no-op stubs so the JSON schema and
-// supervisor wiring don't need to change when those land in a later rc.
+// Unknown-device and anomaly detectors use the same settings as the HTTP API.
+// Monthly quota evaluation uses limitCtl's billing-period counters in httpd.
 package alert
 
 import (
@@ -123,7 +122,7 @@ func DefaultConfig() AlertConfig {
 		AnomalyTraffic: AnomalyCfg{
 			Enabled:        true, // rc30.7: default on now that the detector is field-tested
 			RatioThreshold: 3.0,
-			MinBytes:       52 * 1024 * 1024, // 50 MB
+			MinBytes:       52 * 1024 * 1024, // 52 MiB（沿用既有默认值）
 		},
 		MonthlyQuota: QuotaCfg{
 			Enabled:    false, // off by default — user has to set their cap
@@ -131,49 +130,6 @@ func DefaultConfig() AlertConfig {
 			WarnAtPct:  80,
 		},
 	}
-}
-
-func LoadConfig(path string) AlertConfig {
-	cfg := DefaultConfig()
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return cfg
-	}
-	var stored AlertConfig
-	if err := json.Unmarshal(b, &stored); err != nil {
-		return cfg
-	}
-	// Detection of "user has configured this section" uses a sentinel
-	// non-zero numeric field. Because Go can't distinguish a JSON-absent
-	// bool from a JSON-false bool without going to *bool everywhere, we
-	// require the user to write at least one positive numeric value to
-	// signal "I configured this section" — then we trust their flags.
-	//
-	//   UnknownDevice  → MinIntervalSec > 0
-	//   AnomalyTraffic → RatioThreshold > 0
-	//   MonthlyQuota   → LimitBytes > 0
-	//
-	// In practice this is enforced by the WebUI: when the user toggles a
-	// section on/off the WebUI writes the full section (with defaults if
-	// it had to fill them in), so the sentinel is always present.
-	if stored.UnknownDevice.MinIntervalSec > 0 {
-		cfg.UnknownDevice = stored.UnknownDevice
-	}
-	if stored.AnomalyTraffic.RatioThreshold > 0 {
-		cfg.AnomalyTraffic = stored.AnomalyTraffic
-	}
-	if stored.MonthlyQuota.LimitBytes > 0 {
-		cfg.MonthlyQuota = stored.MonthlyQuota
-	}
-	// Top-level "Enabled" is a master switch. Default is true, so we only
-	// turn it off if the user explicitly disabled it AND configured at
-	// least one section (proving it's a deliberate file, not a zero-value
-	// accident on a brand new install).
-	if !stored.Enabled && (stored.UnknownDevice.MinIntervalSec > 0 ||
-		stored.AnomalyTraffic.RatioThreshold > 0 || stored.MonthlyQuota.LimitBytes > 0) {
-		cfg.Enabled = false
-	}
-	return cfg
 }
 
 // ──────────── known-devices ledger ────────────
@@ -435,7 +391,10 @@ func postNotification(title, body string) error {
 // Designed to be cheap when nothing has changed (no new MACs) — that's the
 // common case, called every 5 min.
 func Run(cfg Config) (int, error) {
-	uc := LoadConfig(cfg.AlertsConfigPath)
+	uc, _, err := ReadConfig(cfg.AlertsConfigPath)
+	if err != nil {
+		return 0, fmt.Errorf("alerts settings: %w", err)
+	}
 	if !uc.Enabled {
 		return 0, nil
 	}
