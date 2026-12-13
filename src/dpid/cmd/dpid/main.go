@@ -905,35 +905,9 @@ func main() {
 		}()
 	}
 
-	// rc30.4 + RC2: traffic history sampler persisted under <hnc>/data/dpi_history
-	// (migrating any residual stats.*.jsonl out of 32M tmpfs run/).
 	initHistoryStorage(cfg.RunDir)
-	historySampler := output.NewHistorySampler(sw)
-	go func() {
-		cur := historySampleEvery(actReader.Get(), output.HistorySampleEvery)
-		tk := time.NewTicker(cur)
-		defer tk.Stop()
-		retime := func() {
-			if want := historySampleEvery(actReader.Get(), output.HistorySampleEvery); want != cur {
-				cur = want
-				tk.Reset(cur)
-			}
-		}
-		// Establish baseline immediately so the first row arrives at the
-		// FIRST scheduled tick, not the second.
-		historySampler.Tick(time.Now())
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-wakeHistCh:
-				retime()
-			case t := <-tk.C:
-				historySampler.Tick(t)
-				retime()
-			}
-		}
-	}()
+	var captureWorkers sync.WaitGroup
+	finishHistory := startHistorySampler(sw, wakeHistCh, &captureWorkers)
 
 	// rc30.6: IP→app reverse map flusher. Writes /run/ip_app_map.json
 	// every 30s (stretched to 120s when hotspot is off) for apply_app_limits.sh
@@ -996,10 +970,9 @@ func main() {
 	var selfCaptureOn atomic.Bool
 	byteSwitch := make(chan struct{}, 1)
 	selfStatusCh := make(chan struct{}, 1)
-	var selfWorkers sync.WaitGroup
-	selfWorkers.Add(2)
+	captureWorkers.Add(2)
 	go func() {
-		defer selfWorkers.Done()
+		defer captureWorkers.Done()
 		checkFlags := func() (captureEnabled bool, explicitEnabled bool) {
 			captureEnabled = output.ControlFlagEnabled(selfAttribFlag)
 			explicitEnabled = captureEnabled || output.ControlFlagEnabled(selfAttribAltFlag)
@@ -1104,7 +1077,7 @@ func main() {
 
 	// v5.6.0-rc1 + v6.1.0: self-iface AF_PACKET capture supervisor (TLS SNI + HTTP LeakGuard + DNS ipNames).
 	go func() {
-		defer selfWorkers.Done()
+		defer captureWorkers.Done()
 		runSelfCaptures(ctx, cfg, selfAttrib, ipNames, leakEngine, func() string {
 			if cur := resolveCurrentIface(cfg); cur != "" {
 				return cur
@@ -1162,12 +1135,13 @@ func main() {
 	}
 
 	cancel()
-	selfStopped := make(chan struct{})
-	go func() { selfWorkers.Wait(); close(selfStopped) }()
+	finishHistory()
+	captureStopped := make(chan struct{})
+	go func() { captureWorkers.Wait(); close(captureStopped) }()
 	select {
-	case <-selfStopped:
+	case <-captureStopped:
 	case <-time.After(1200 * time.Millisecond):
-		log.Print("WARN: self capture shutdown timed out")
+		log.Print("WARN: capture or history shutdown timed out")
 	}
 	sw.SetSelf(nil)
 	if !cfg.DisableCapture {
@@ -1968,9 +1942,7 @@ func initHistoryStorage(runDir string) string {
 	cleanRun := filepath.Clean(runDir)
 	histDir := filepath.Join(filepath.Dir(cleanRun), "data", "dpi_history")
 	output.HistoryDir = histDir
-	if err := os.MkdirAll(histDir, 0o755); err != nil {
-		log.Printf("WARN: mkdir history_dir %s: %v", histDir, err)
-	} else if err := output.MigrateLegacyHistory(cleanRun, histDir); err != nil {
+	if err := output.MigrateLegacyHistory(cleanRun, histDir); err != nil {
 		log.Printf("WARN: migrate legacy history from %s to %s: %v", cleanRun, histDir, err)
 	}
 	return histDir
