@@ -3,6 +3,8 @@ package main
 // 所有动作都运行 t.TempDir() 内的回执桩。只验证控制面落盘、重试与回执解释，
 // 不执行真实网络命令，脚本的内核读回由 test/unit 的隔离仿真另行检查。
 import (
+	"encoding/json"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -56,9 +58,13 @@ func TestFilterReceipts(t *testing.T) {
 		{"quic", "quic_block_sync.sh", "echo QUIC_BLOCK=on iface=wlan2; exit 14", "partial", "failed", false},
 		{"quic", "quic_block_sync.sh", "echo QUIC_BLOCK=on iface=wlan2; echo stale", "partial", "unknown", false},
 		{"quic", "quic_block_sync.sh", "exit 0", "partial", "unknown", false},
+		{"encdns", "encdns_sync.sh", "echo ENCDNS=on global=pending devices=0 rules=0 string_layer=0", "pending_sync", "pending", true},
+		{"encdns", "encdns_sync.sh", "echo ENCDNS=on global=strict devices=0 rules=2 string_layer=0; exit 8", "partial", "partial", false},
+		{"encdns", "encdns_sync.sh", "echo ENCDNS=on global=dot devices=0 rules=2 string_layer=1", "partial", "unknown", false},
+		{"encdns", "encdns_sync.sh", "echo ENCDNS=on global=strict devices=0 rules=2 string_layer=1", "verified", "verified", true},
 	} {
 		t.Run(tt.kind+"_"+tt.fw, func(t *testing.T) {
-			dir, _ := filterEnv(t)
+			dir, s := filterEnv(t)
 			writeStub(t, dir, tt.script, tt.receipt+"\n")
 			var r actionResp
 			p := map[string]string{"enabled": "true"}
@@ -69,7 +75,8 @@ func TestFilterReceipts(t *testing.T) {
 				r = actionDeviceWhitelistSet(dir, map[string]string{"mac": filterMAC, "enabled": "false"})
 			case "quic":
 				r = actionQUICBlockSet(dir, p)
-
+			case "encdns":
+				r = actionEncdnsSet(s, map[string]string{"policy": "strict"})
 			}
 			assertFilter(t, r, tt.ok, tt.status, "verified", tt.fw)
 		})
@@ -87,5 +94,40 @@ func TestFilterWhitelistEmptyRejectsBeforeWrite(t *testing.T) {
 		if r.OK || r.Error != "empty whitelist" || !os.IsNotExist(err) || filterRead(t, rulesFilePath(dir)) != old {
 			t.Errorf("unsafe whitelist %s => %+v", old, r)
 		}
+	}
+}
+
+func TestFilterEncdnsRetryAfterFailure(t *testing.T) {
+	dir, s := filterEnv(t)
+	p := map[string]string{"mac": filterMAC, "policy": "strict"}
+	writeStub(t, dir, "encdns_sync.sh", "echo boom; exit 14\n")
+	if r := actionEncdnsSet(s, p); r.OK {
+		t.Fatal(r)
+	}
+	old := filterRead(t, encdnsPath(dir))
+	writeStub(t, dir, "encdns_sync.sh", `if [ "$1" = --counters ]; then echo '{}'; exit 0; fi
+ echo yes > "$HNC_DIR/run/applied"
+ echo ENCDNS=on global=off devices=1 rules=3 string_layer=1`)
+	encdnsCountersInvalidate()
+	rec := httptest.NewRecorder()
+	s.apiEncdns(rec, httptest.NewRequest("GET", "/api/encdns", nil))
+	var body map[string]any
+	if json.Unmarshal(rec.Body.Bytes(), &body) != nil || body["sync_pending"] != true {
+		t.Errorf("failed sync masked: %d %s", rec.Code, rec.Body.String())
+	}
+	r := actionEncdnsSet(s, p)
+	if !r.OK || r.Status != "verified" || r.Detail == "no change" {
+		t.Errorf("retry skipped or unverified: %+v", r)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "run", "applied")); err != nil {
+		t.Errorf("did not invoke recovery: %v", err)
+	}
+	if filterRead(t, encdnsPath(dir)) != old {
+		t.Error("retry rewrote policy")
+	}
+	rec = httptest.NewRecorder()
+	s.apiEncdns(rec, httptest.NewRequest("GET", "/api/encdns", nil))
+	if json.Unmarshal(rec.Body.Bytes(), &body) != nil || body["sync_pending"] != false {
+		t.Errorf("still pending: %s", rec.Body.String())
 	}
 }
