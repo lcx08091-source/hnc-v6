@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"math"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,17 +46,172 @@ type legacyStatsRow struct {
 }
 
 func (r *legacyStatsRow) decode(line []byte) bool {
-	if json.Unmarshal(line, r) != nil || r.RX == nil || r.TX == nil || *r.RX < 0 || *r.TX < 0 {
+	if r.decodeSample(line) {
+		return true
+	}
+	// 把通用解码的临时对象留在本分支，避免每条固定格式样本都在堆上分配整行。
+	var row legacyStatsRow
+	if json.Unmarshal(line, &row) != nil {
 		return false
 	}
-	r.MAC = strings.ToLower(r.MAC)
-	return validMAC(r.MAC)
+	*r = row
+	return true
+}
+
+// ./bin/stats_sample.sh 的固定行占绝大多数。只接受四个字段的精确字面布局，
+// 四个值必须各自完整通过与通用路径相同的校验。空格、其他顺序、扩展
+// 及任何未匹配内容均交还完整 JSON 解码，不能在任意位置抽取计数。
+func (r *legacyStatsRow) decodeSample(line []byte) bool {
+	body, ok := bytes.CutPrefix(line, []byte(`{"ts":`))
+	if !ok || len(body) == 0 || body[len(body)-1] != '}' {
+		return false
+	}
+	tsText, body, ok := bytes.Cut(body[:len(body)-1], []byte(`,"mac":"`))
+	if !ok {
+		return false
+	}
+	macText, body, ok := bytes.Cut(body, []byte(`","rx":`))
+	if !ok || len(macText) != 17 {
+		return false
+	}
+	rxText, txText, ok := bytes.Cut(body, []byte(`,"tx":`))
+	if !ok {
+		return false
+	}
+	ts, tsOK := statsUint(tsText)
+	rx, rxOK := statsUint(rxText)
+	tx, txOK := statsUint(txText)
+	mac := strings.ToLower(string(macText))
+	if !tsOK || ts == 0 || !rxOK || !txOK || !validMAC(mac) {
+		return false
+	}
+	*r = legacyStatsRow{MAC: mac, TS: &ts, RX: &rx, TX: &tx}
+	return true
+}
+
+func statsUint(v []byte) (int64, bool) {
+	if len(v) == 0 || len(v) > 19 || len(v) > 1 && v[0] == '0' {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(string(v), 10, 63)
+	return int64(n), err == nil
+}
+
+// 与归档脚本共用同一行约定。json/v2 检查完整语法、UTF-8 和重名键；
+// 直接读取顶层原文，额外拒绝转义键、大小写别名和被解成零值的 null。
+// 扩展字段可带对象和数组，但内部字段绝不作为本行的计数或时间。
+func (r *legacyStatsRow) UnmarshalJSONFrom(d *jsontext.Decoder) error {
+	if start, err := d.ReadToken(); err != nil || start.Kind() != '{' {
+		return errStatsInput
+	}
+	*r = legacyStatsRow{}
+	var counters [3]int64
+	var extra map[string]bool
+	for d.PeekKind() == '"' {
+		name, err := d.ReadValue()
+		if err != nil || bytes.IndexByte(name, '\\') >= 0 {
+			return errStatsInput
+		}
+		key := string(name[1 : len(name)-1])
+		switch key {
+		case "mac":
+			v, err := d.ReadValue()
+			if err != nil || v.Kind() != '"' || len(v) != 19 {
+				return errStatsInput
+			}
+			r.MAC = strings.ToLower(string(v[1:18]))
+			if !validMAC(r.MAC) {
+				return errStatsInput
+			}
+		case "date":
+			v, err := d.ReadValue()
+			if err != nil || v.Kind() != '"' || len(v) != 12 {
+				return errStatsInput
+			}
+			r.Date = string(v[1:11])
+			if _, err := time.Parse(time.DateOnly, r.Date); err != nil || r.Date < "1970-01-01" {
+				return errStatsInput
+			}
+		case "ts", "rx", "tx":
+			v, err := d.ReadValue()
+			if err != nil || v.Kind() != '0' {
+				return errStatsInput
+			}
+			n, ok := statsUint(v)
+			if !ok {
+				return errStatsInput
+			}
+			switch key {
+			case "ts":
+				if n == 0 {
+					return errStatsInput
+				}
+				counters[0], r.TS = n, &counters[0]
+			case "rx":
+				counters[1], r.RX = n, &counters[1]
+			case "tx":
+				counters[2], r.TX = n, &counters[2]
+			}
+		case "name":
+			if d.PeekKind() != '"' || d.SkipValue() != nil {
+				return errStatsInput
+			}
+		case "partial", "sampled":
+			v, err := d.ReadValue()
+			if err != nil || v.Kind() != 'f' && v.Kind() != 't' {
+				return errStatsInput
+			}
+			value := v.Kind() == 't'
+			if key == "sampled" {
+				r.Sampled = &value
+			} else {
+				r.Partial = value
+			}
+		default:
+			fold := strings.ToLower(string(name[1 : len(name)-1]))
+			switch fold {
+			case "mac", "date", "ts", "rx", "tx", "name", "partial", "sampled":
+				return errStatsInput
+			}
+			if extra == nil {
+				extra = make(map[string]bool)
+			}
+			if extra[fold] || !skipStatsExtension(d) {
+				return errStatsInput
+			}
+			extra[fold] = true
+		}
+	}
+	if end, err := d.ReadToken(); err != nil || end.Kind() != '}' {
+		return errStatsInput
+	}
+	if r.MAC == "" || r.RX == nil || r.TX == nil || (r.TS == nil) == (r.Date == "") {
+		return errStatsInput
+	}
+	// 仅日表允许“没有可用区间”，且不得同时带有非零用量。
+	if r.Sampled != nil && !*r.Sampled && (r.TS != nil || *r.RX != 0 || *r.TX != 0) {
+		return errStatsInput
+	}
+	return nil
+}
+
+// 扩展对象连同最外层记录最多嵌套 32 层，和 ./bin/stats_rollup.sh 保持一致。
+func skipStatsExtension(d *jsontext.Decoder) bool {
+	for {
+		if _, err := d.ReadToken(); err != nil || d.StackDepth() > 32 {
+			return false
+		}
+		if d.StackDepth() == 1 {
+			return true
+		}
+	}
 }
 
 type statsPoint struct{ ts, rx, tx int64 }
 type statsSeries struct {
 	base         statsPoint
 	baseConflict bool
+	basePartial  bool
 	points       []statsPoint
 }
 
@@ -123,7 +281,7 @@ func aggregateLegacyStats(ctx context.Context, dir, span, mac string, now time.T
 		if !row.decode(line) {
 			return false
 		}
-		if _, err := time.Parse(layout, row.Date); err != nil || row.Date > today {
+		if row.Date == "" || row.Date > today {
 			return false
 		}
 		if !match(row.MAC) {
@@ -137,7 +295,7 @@ func aggregateLegacyStats(ctx context.Context, dir, span, mac string, now time.T
 			partial = true
 		}
 		if row.Sampled != nil && !*row.Sampled {
-			return *row.RX == 0 && *row.TX == 0
+			return true
 		}
 		b := counts[row.Date]
 		if b == nil {
@@ -193,9 +351,10 @@ func readHourlyStats(ctx context.Context, path string, match func(string) bool, 
 	first, last := localDayStart(now).Unix(), tzlocal.DayStart(now, 1).Unix()
 	cutoff := now.Unix() + 5
 	series := make(map[string]*statsSeries)
+	var marked bool
 	partial, err := scanStatsRows(ctx, path, maxRawStatsBytes, 64<<10, func(line []byte) bool {
 		var row legacyStatsRow
-		if !row.decode(line) || row.TS == nil || *row.TS <= 0 || *row.TS > cutoff || *row.TS >= last {
+		if !row.decode(line) || row.TS == nil || *row.TS > cutoff || *row.TS >= last {
 			return false
 		}
 		if !match(row.MAC) {
@@ -212,10 +371,13 @@ func readHourlyStats(ctx context.Context, path string, match func(string) bool, 
 			case p.ts > s.base.ts:
 				s.base = p
 				s.baseConflict = false
-			case p.ts == s.base.ts && p != s.base:
-				s.baseConflict = true
+				s.basePartial = row.Partial
+			case p.ts == s.base.ts:
+				s.baseConflict = s.baseConflict || p != s.base
+				s.basePartial = s.basePartial || row.Partial
 			}
 		} else {
+			marked = marked || row.Partial
 			s.points = append(s.points, p)
 		}
 		return true
@@ -223,6 +385,7 @@ func readHourlyStats(ctx context.Context, path string, match func(string) bool, 
 	if err != nil {
 		return nil, false, err
 	}
+	partial = partial || marked
 	out := make([]Bucket, 24)
 	for i := range out {
 		out[i].Label = twoDigit(i) + ":00"
@@ -234,6 +397,10 @@ func readHourlyStats(ctx context.Context, path string, match func(string) bool, 
 		points := s.points
 		sort.Slice(points, func(i, j int) bool { return points[i].ts < points[j].ts })
 		prev := s.base
+		// 只有实际参与今日差分的午夜前最后一条基线才能传递不完整标志。
+		if len(points) > 0 && s.basePartial {
+			partial = true
+		}
 		if len(points) > 0 && s.baseConflict {
 			prev = statsPoint{}
 			partial = true
