@@ -44,7 +44,7 @@
 #   sh hnc_lock.sh gate_lock
 
 # PATH 健壮性(保持和项目其他 shell 一致)
-[ -z "$HNC_SKIP_PATH_HARDENING" ] && [ -z "$HNC_TEST_MODE" ] && \
+[ -z "${HNC_SKIP_PATH_HARDENING:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && \
     export PATH=/system/bin:/system/xbin:/vendor/bin:$PATH
 
 HNC_DIR=${HNC_DIR:-/data/local/hnc}
@@ -76,7 +76,7 @@ _short_sleep() {
 # 然后 rm 该文件放行。worker 进入 hook 时 touch .ack 文件
 # 通知主测试"我已到达并被挂起",消除主测试的时序假设。
 _hook() {
-    [ -z "$HNC_LOCK_HOOK" ] && return 0
+    [ -z "${HNC_LOCK_HOOK:-}" ] && return 0
     local hook_file="$HNC_LOCK_HOOK.$1"
     local ack_file="${hook_file}.ack"
     if [ -e "$hook_file" ]; then
@@ -123,8 +123,12 @@ _mac_sanitize() {
 _try_reclaim_stale() {
     local lockdir=$1
     local holder holder2
-    holder=$(cat "$lockdir/pid" 2>/dev/null)
-    if [ -z "$holder" ]; then
+    [ ! -L "$lockdir" ] && [ ! -L "$lockdir/pid" ] || return 1
+    [ ! -e "$lockdir/pid" ] || [ -f "$lockdir/pid" ] || return 1
+    holder=$(cat "$lockdir/pid" 2>/dev/null || true)
+    local broken=0
+    case "$holder" in ''|0|*[!0-9]*) broken=1 ;; esac
+    if [ "$broken" = 1 ]; then
         # 空 PID 文件: 检查 lockdir 创建多久了
         local mtime now age
         mtime=$(stat -c %Y "$lockdir" 2>/dev/null) || mtime=0
@@ -132,7 +136,7 @@ _try_reclaim_stale() {
         age=$((now - mtime))
         if [ "$mtime" -gt 0 ] && [ "$age" -gt 5 ]; then
             if mkdir "${lockdir}.reclaim" 2>/dev/null; then
-                if [ -d "$lockdir" ] && [ -z "$(cat "$lockdir/pid" 2>/dev/null)" ]; then
+                if [ -d "$lockdir" ] && [ "$(cat "$lockdir/pid" 2>/dev/null)" = "$holder" ]; then
                     rm -f "$lockdir/pid" "$lockdir/depth" 2>/dev/null
                     rmdir "$lockdir" 2>/dev/null
                     rmdir "${lockdir}.reclaim" 2>/dev/null
@@ -144,7 +148,7 @@ _try_reclaim_stale() {
         return 1
     fi
     # PID 还活着: 不拆
-    if kill -0 "$holder" 2>/dev/null; then
+    if kill -0 "$holder" 2>/dev/null || [ -d "/proc/$holder" ]; then
         return 1
     fi
     # PID 已死: 持 .reclaim 互斥并二次复读确认 pid 未切换给新进程后再拆锁(防 TOCTOU 竞态)
@@ -168,7 +172,7 @@ _try_reclaim_stale() {
 # 仅当 env 声称的持有者与 gate/pid 文件内容一致时才算数,
 # 防止 stale/伪造 env 在别人持 gate 时冒领豁免。
 _gate_held_by_caller() {
-    [ -n "$HNC_GATE_HELD" ] || return 1
+    [ -n "${HNC_GATE_HELD:-}" ] || return 1
     [ -d "$GATE_LOCK" ] || return 1
     [ "$(cat "$GATE_LOCK/pid" 2>/dev/null)" = "$HNC_GATE_HELD" ] || return 1
     return 0
@@ -197,7 +201,10 @@ mac_lock() {
 
         # 2. 尝试抢 per-MAC 锁
         if mkdir "$lockdir" 2>/dev/null; then
-            echo "${HNC_LOCK_HOLDER_PID:-$$}" > "$lockdir/pid"
+            if ! (set -C; echo "${HNC_LOCK_HOLDER_PID:-$$}" > "$lockdir/pid") 2>/dev/null; then
+                rmdir "$lockdir" 2>/dev/null || true
+                return 11
+            fi
 
             # 3. 双重检查: 抢锁过程中 gate 刚好出现?
             # 如果是,让步给 gate,释放自己的 mac 锁(自己链上的 gate 不算)
@@ -236,6 +243,8 @@ mac_unlock() {
     local mac
     mac=$(_mac_sanitize "$1") || return 0
     local lockdir="$MAC_LOCK_DIR/$mac"
+    [ ! -L "$lockdir" ] && [ ! -L "$lockdir/pid" ] && [ -f "$lockdir/pid" ] || return 0
+    [ "$(cat "$lockdir/pid" 2>/dev/null)" = "${HNC_LOCK_HOLDER_PID:-$$}" ] || return 0
     rm -f "$lockdir/pid" 2>/dev/null
     rmdir "$lockdir" 2>/dev/null
     return 0
@@ -278,7 +287,10 @@ gate_lock() {
             return 0
         fi
         if mkdir "$GATE_LOCK" 2>/dev/null; then
-            echo "$_cur_holder" > "$GATE_LOCK/pid"
+            if ! (set -C; echo "$_cur_holder" > "$GATE_LOCK/pid") 2>/dev/null; then
+                rmdir "$GATE_LOCK" 2>/dev/null || true
+                return 11
+            fi
             rm -f "$GATE_LOCK/depth" 2>/dev/null
             acquired=1
             break
@@ -338,6 +350,7 @@ gate_lock() {
 
 gate_unlock() {
     if [ -d "$GATE_LOCK" ]; then
+        [ ! -L "$GATE_LOCK" ] && [ ! -L "$GATE_LOCK/pid" ] && [ -f "$GATE_LOCK/pid" ] || return 0
         local _d _holder _cur
         _d=$(cat "$GATE_LOCK/depth" 2>/dev/null)
         case "$_d" in ''|*[!0-9]*) _d=0 ;; esac
@@ -352,9 +365,9 @@ gate_unlock() {
         fi
         _holder=$(cat "$GATE_LOCK/pid" 2>/dev/null)
         _cur="${HNC_LOCK_HOLDER_PID:-$$}"
-        if [ "${_HNC_LOCK_CLI:-0}" != "1" ] && _gate_held_by_caller && [ -n "$_holder" ] && [ "$_cur" != "$_holder" ]; then
-            return 0
-        fi
+        [ "$_cur" = "$_holder" ] || return 0
+    else
+        return 0
     fi
     if [ "${_HNC_GATE_AUTO_HELD:-0}" = "1" ]; then
         unset HNC_GATE_HELD _HNC_GATE_AUTO_HELD

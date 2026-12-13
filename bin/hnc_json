@@ -12,6 +12,9 @@
 # 2 参数错、文件缺失或 JSON 非法 / 3 键不存在(读命令的正常空答案)。
 
 set -eu
+umask 077
+tmp=""
+tmp2=""
 
 SELF="$0"
 HNC_BASE="${HNC:-${HNC_DIR:-/data/local/hnc}}"
@@ -56,72 +59,80 @@ log_lock_stale() {
     >> "$HNC_BASE/logs/hnc_json.log" 2>/dev/null || true
 }
 
-# 陈旧锁回收: 持锁进程已死 → 拆; 有 ts 且超过 30 秒 → 拆(ts 缺失时只按死进程拆)。
-# 防并发 TOCTOU 竞态铁律:
-#   前任持锁进程 P1 正常退出时会先删锁再终止。若旁观进程 P3 在 P1 删锁前读到 lp=P1,
-#   待 P1 退出、P2 刚建好新锁目录瞬间 P3 执行 `! kill -0 P1` 会为真 —— 若不二次核对当前锁内
-#   pid 仍等于 P1, P3 就会误删 P2 正在持有的活锁, 导致多进程并发进临界区丢更新!
-#   因此必须在确认 `! kill -0` 后持 `.reclaim` 互斥目录再次复读 pid 一致性才能拆锁。
-reclaim_stale_lock_dir() {
-  _rd="$1"
-  [ -d "$_rd" ] || return 1
-  lp="$(cat "$_rd/pid" 2>/dev/null || true)"
-  if [ -n "$lp" ] && ! kill -0 "$lp" 2>/dev/null; then
-    mkdir "${_rd}.reclaim" 2>/dev/null || return 1
-    lp2="$(cat "$_rd/pid" 2>/dev/null || true)"
-    if [ -n "$lp2" ] && [ "$lp2" = "$lp" ] && ! kill -0 "$lp2" 2>/dev/null; then
-      lp3="$(cat "$_rd/pid" 2>/dev/null || true)"
-      if [ "$lp3" = "$lp2" ]; then
-        log_lock_stale "dead pid=$lp2 path=$_rd"
-        rm -rf "$_rd" 2>/dev/null || true
-        rmdir "${_rd}.reclaim" 2>/dev/null || true
-        return 0
-      fi
-    fi
-    rmdir "${_rd}.reclaim" 2>/dev/null || true
-    return 1
-  fi
-  now="$(date +%s 2>/dev/null || echo 0)"
-  ts="$(cat "$_rd/ts" 2>/dev/null || echo 0)"
-  case "$now" in *[!0-9]*|'') return 1 ;; esac
-  case "$ts" in *[!0-9]*|''|0) return 1 ;; esac
-  age=$((now - ts))
-  if [ "$age" -ge 30 ]; then
-    mkdir "${_rd}.reclaim" 2>/dev/null || return 1
-    ts2="$(cat "$_rd/ts" 2>/dev/null || echo 0)"
-    if [ "$ts2" = "$ts" ]; then
-      log_lock_stale "age=${age}s pid=${lp:-unknown} path=$_rd"
-      rm -rf "$_rd" 2>/dev/null || true
-      rmdir "${_rd}.reclaim" 2>/dev/null || true
+# 与 Go 的 rules_lock.go 一致。活进程持有的锁不能因墙钟跳变或长任务被拆除。
+# PID 尚未写入或文件残缺时，留 5 秒初始化时间。回收前再次检查目录身份和持有者。
+_lock_orphan() {
+  _lo_dir="$1"; _lo_pid="$2"
+  case "$_lo_pid" in
+    ''|0|*[!0-9]*)
+      _lo_mt="$(stat -c %Y "$_lo_dir" 2>/dev/null || true)"
+      _lo_now="$(date +%s 2>/dev/null || true)"
+      case "$_lo_mt:$_lo_now" in *[!0-9:]*|:*|*:) return 1 ;; esac
+      [ "$((_lo_now - _lo_mt))" -ge 5 ]
+      ;;
+    *)
+      if kill -0 "$_lo_pid" 2>/dev/null || [ -d "/proc/$_lo_pid" ]; then return 1; fi
       return 0
-    fi
-    rmdir "${_rd}.reclaim" 2>/dev/null || true
-  fi
-  return 1
+      ;;
+  esac
 }
 
-# Spin-acquire one mkdir lock dir. Writes pid+ts. Returns 0 on acquire, 1 on timeout.
+_lock_id() {
+  [ -d "$1" ] && [ ! -L "$1" ] && stat -c '%d:%i' "$1" 2>/dev/null
+}
+
+_remove_lock_owned() {
+  _ro_path="$1"; _ro_id="$2"; _ro_pid="$3"
+  [ -n "$_ro_id" ] && [ "$(_lock_id "$_ro_path")" = "$_ro_id" ] || return 1
+  [ ! -L "$_ro_path/pid" ] && [ ! -L "$_ro_path/ts" ] || return 1
+  [ "$(cat "$_ro_path/pid" 2>/dev/null || true)" = "$_ro_pid" ] || return 1
+  [ "$(_lock_id "$_ro_path")" = "$_ro_id" ] || return 1
+  rm -f "$_ro_path/ts" "$_ro_path/pid" 2>/dev/null || return 1
+  [ "$(_lock_id "$_ro_path")" = "$_ro_id" ] && rmdir "$_ro_path" 2>/dev/null
+}
+
+reclaim_stale_lock_dir() {
+  _rd="$1"
+  _rd_id="$(_lock_id "$_rd")" || return 1
+  [ ! -L "$_rd/pid" ] && { [ ! -e "$_rd/pid" ] || [ -f "$_rd/pid" ]; } || return 1
+  lp="$(cat "$_rd/pid" 2>/dev/null || true)"
+  _lock_orphan "$_rd" "$lp" || return 1
+  if ! mkdir "${_rd}.reclaim" 2>/dev/null; then
+    if [ ! -L "${_rd}.reclaim" ] && _lock_orphan "${_rd}.reclaim" ""; then
+      rmdir "${_rd}.reclaim" 2>/dev/null || true
+    fi
+    return 1
+  fi
+  if _lock_orphan "$_rd" "$lp" && _remove_lock_owned "$_rd" "$_rd_id" "$lp"; then
+    log_lock_stale "abandoned pid=${lp:-unknown} path=$_rd"
+  fi
+  rmdir "${_rd}.reclaim" 2>/dev/null || true
+}
+
+_lock_pause() {
+  usleep 50000 2>/dev/null || sleep 0.05 2>/dev/null || sleep 1
+}
+
 _acquire_lock_dir() {
   _ld="$1"
   i=0
   while ! mkdir "$_ld" 2>/dev/null; do
+    [ ! -L "$_ld" ] && { [ ! -e "$_ld" ] || [ -d "$_ld" ]; } || return 1
     i=$((i+1))
     reclaim_stale_lock_dir "$_ld" >/dev/null 2>&1 || true
-    if [ "$i" -gt 60 ] && [ ! -f "$_ld/pid" ]; then
-      if mkdir "${_ld}.reclaim" 2>/dev/null; then
-        if [ -d "$_ld" ] && [ ! -f "$_ld/pid" ]; then
-          log_lock_stale "missing pid after ${i} tries path=$_ld"
-          rm -rf "$_ld" 2>/dev/null || true
-        fi
-        rmdir "${_ld}.reclaim" 2>/dev/null || true
-      fi
-    fi
     [ "$i" -gt 150 ] && { echo "hnc_json: lock timeout: $_ld" >&2; return 1; }
-    usleep 50000 2>/dev/null || sleep 0.05 2>/dev/null || sleep 1
+    _lock_pause
   done
-  echo $$ > "$_ld/pid" 2>/dev/null || true
-  date +%s > "$_ld/ts" 2>/dev/null || true
-  return 0
+  _LOCK_ID="$(_lock_id "$_ld")" || { rmdir "$_ld" 2>/dev/null || true; return 1; }
+  if ! (set -C; echo "$$" > "$_ld/pid") 2>/dev/null; then
+    _remove_lock_owned "$_ld" "$_LOCK_ID" "" || true
+    return 1
+  fi
+  if ! (set -C; date +%s > "$_ld/ts") 2>/dev/null; then
+    _remove_lock_owned "$_ld" "$_LOCK_ID" "$$" || true
+    return 1
+  fi
+  [ "$(_lock_id "$_ld")" = "$_LOCK_ID" ] && [ "$(cat "$_ld/pid" 2>/dev/null)" = "$$" ]
 }
 
 # 本进程是否已持锁。array_add_unique / array_del_value 要把「读当前值 → 算新值 →
@@ -131,10 +142,7 @@ _LOCK_HELD=0
 _FLOCK_HELD=0
 _release_locks() {
   if [ "$_LOCK_HELD" = "1" ]; then
-    _cur_owner="$(cat "$LOCKDIR/pid" 2>/dev/null || true)"
-    if [ -z "$_cur_owner" ] || [ "$_cur_owner" = "$$" ]; then
-      rm -rf "$LOCKDIR" 2>/dev/null || true
-    fi
+    _remove_lock_owned "$LOCKDIR" "$_LOCK_ID" "$$" || true
   fi
   _LOCK_HELD=0
   if [ "$_FLOCK_HELD" = "1" ]; then
@@ -152,18 +160,32 @@ _on_exit() {
 
 acquire_lock() {
   [ "$_LOCK_HELD" = "1" ] && return 0
-  mkdir -p "$HNC_BASE/run" 2>/dev/null || true
-  # v6.1.0-rc.4: 优先在内核 VFS 层用 flock 排他排队(9>&9 兼容 Android mksh FD_CLOEXEC),
-  # 零轮询唤醒、零多核拆锁竞态; 内层仍维护 json.lock 目录以兼容外部只读状态断言。
+  mkdir -p "$HNC_BASE/run" 2>/dev/null || return 1
+  [ ! -L "$HNC_BASE/run" ] || return 1
+  # 锁顺序与 Go 相同，先 flock 再 mkdir。没有 flock 时只使用目录协议。
+  # 9>&9 兼容 Android mksh FD_CLOEXEC，使用追加方式避免截断已有文件。
+  _lf="$HNC_BASE/run/.json_fd"
+  [ ! -L "$_lf" ] && { [ ! -e "$_lf" ] || [ -f "$_lf" ]; } || return 1
   if command -v flock >/dev/null 2>&1; then
-    if ( exec 9>"$HNC_BASE/run/.json_fd" ) 2>/dev/null; then
-      exec 9>"$HNC_BASE/run/.json_fd"
-      if flock -x 9 9>&9 2>/dev/null; then
+    exec 9>>"$_lf"
+    _fi=0
+    while :; do
+      if flock -x -n 9 9>&9 2>/dev/null; then
         _FLOCK_HELD=1
+        break
       else
-        exec 9>&- 2>/dev/null || true
+        _frc=$?
       fi
-    fi
+      # 部分 ROM 的 flock 不支持 fd 或该文件系统不支持 flock。
+      if [ "$_frc" -ne 1 ]; then exec 9>&-; break; fi
+      _fi=$((_fi+1))
+      if [ "$_fi" -gt 150 ]; then
+        exec 9>&-
+        echo "hnc_json: flock timeout: $_lf" >&2
+        return 1
+      fi
+      _lock_pause
+    done
   fi
   if ! _acquire_lock_dir "$LOCKDIR"; then
     if [ "$_FLOCK_HELD" = "1" ]; then
@@ -563,6 +585,7 @@ fsync_file() {
 
 ensure_json_file_locked() {
   _ej_target="$1"; _ej_default="$2"
+  [ ! -L "$_ej_target" ] && { [ ! -e "$_ej_target" ] || [ -f "$_ej_target" ]; } || return 1
   [ -f "$_ej_target" ] && return 0
   _ej_dir="$(dirname "$_ej_target")"
   _ej_base="$(basename "$_ej_target")"
@@ -901,7 +924,8 @@ replace_file() {
     return 1
   fi
   validate_file "$tmp" || { rm -f "$tmp"; echo "hnc_json: replacement JSON failed validation" >&2; return 2; }
-  acquire_lock || return 1
+  acquire_lock || { rm -f "$tmp"; return 1; }
+  [ ! -L "$target" ] && { [ ! -e "$target" ] || [ -f "$target" ]; } || return 1
   bak=""
   _saved_valid_bak=0
   if [ -f "$target" ]; then
