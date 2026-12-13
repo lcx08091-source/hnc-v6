@@ -868,10 +868,19 @@ tc_filter_u32_set() {
             return $?
         fi
         rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") || return 2
-        if ! printf '%s\n' "$rows" | awk -v k="$key" '$2==k{ok=1} END{exit !ok}'; then
+        # 写入期间同一 handle 可能被复用。回读除本次新增地址外只能包含已知旧行。
+        if ! printf '%s\n' "$rows" | awk -v k="$key" -v old="$before" '
+            BEGIN{n=split(old,a,"\n");for(i=1;i<=n;i++)seen[a[i]]=1}
+            $2==k{ok++;next}
+            !($0 in seen){bad=1}
+            END{exit (ok!=1 || bad)}'; then
             [ -n "$before" ] || return 2
             tc_u32_rejected_change "$dev" "$prio" "$cid" "$direction" "$idx" "$before" "$ip"
             return $?
+        fi
+        if [ -n "$before" ] && ! { tc_ifindex "$dev" "$idx" && tc_device_class_owned "$dev" "$cid"; }; then
+            tc_save_marker "$HNC_DIR/run/tc_restore_pending" ""
+            return 14
         fi
     fi
     while read -r h addr; do
@@ -1661,7 +1670,7 @@ set_sqm() {
         echo "SQM_APPLY_MODE=unsupported"
         return 66
     fi
-    local down_idx="" up_idx=""
+    local down_idx="" up_idx="" up_kind=""
     if tc_queue_address_needed "$ip"; then
         down_idx=$(tc_ifindex "$iface") || return 14
         up_idx=$(tc_ifindex "$IFB_IFACE") || up_idx=-
@@ -1684,29 +1693,37 @@ set_sqm() {
                 { [ "$up" = absent ] || netem_same_port "$IFB_IFACE" "$up_idx"; } &&
                 ensure_device_class "$IFB_IFACE" "$class_id" "$ip" keep_rate "$iface" &&
                 device_sqm_leaf "$IFB_IFACE" "$class_id" on; then
-                echo "SQM_APPLY_MODE=on"
-                echo "SQM_QDISC_UP=$LOWLAT_APPLIED"
-            elif [ "$?" = 14 ]; then
-                rc=14
-            elif tc_queue_address_sync "$IFB_IFACE" "$mark_id" "$class_id" "$ip" "$up" "$up_idx"; then
-                echo "SQM_APPLY_MODE=egress_only"
-            else
+                up_kind=$LOWLAT_APPLIED
+            elif [ "$?" = 14 ] || ! tc_queue_address_sync "$IFB_IFACE" "$mark_id" "$class_id" "$ip" "$up" "$up_idx"; then
                 rc=14
             fi
-            if [ "$rc" = 0 ]; then echo "SQM_QDISC=$kind"; return 0; fi
+            if [ "$rc" = 0 ] && netem_same_port "$iface" "$down_idx" &&
+                { [ "$up" = absent ] || netem_same_port "$IFB_IFACE" "$up_idx"; }; then
+                if [ -n "$up_kind" ]; then
+                    echo "SQM_APPLY_MODE=on"
+                    echo "SQM_QDISC_UP=$up_kind"
+                else
+                    echo "SQM_APPLY_MODE=egress_only"
+                fi
+                echo "SQM_QDISC=$kind"
+                return 0
+            fi
+            rc=14
         else
             rc=67
             echo "SQM_APPLY_MODE=no_aqm"
         fi
     elif tc_queue_address_sync "$iface" "$mark_id" "$class_id" "$ip" "$down" "$down_idx" &&
-        tc_queue_address_sync "$IFB_IFACE" "$mark_id" "$class_id" "$ip" "$up" "$up_idx"; then
+        tc_queue_address_sync "$IFB_IFACE" "$mark_id" "$class_id" "$ip" "$up" "$up_idx" &&
+        netem_same_port "$iface" "$down_idx" && netem_same_port "$IFB_IFACE" "$up_idx"; then
         # 关闭脏状态时，仅还原没有被弱网或单应用策略占用的叶子。
         if [ "$down" != absent ] && ! netem_active "$down" && ! subclasses_own_class "$iface" "$class_id"; then
-            device_sqm_leaf "$iface" "$class_id" off || rc=1
+            netem_same_port "$iface" "$down_idx" && device_sqm_leaf "$iface" "$class_id" off || rc=1
         fi
         if [ "$rc" = 0 ] && [ "$up" != absent ] && ! netem_active "$up" && ! subclasses_own_class "$IFB_IFACE" "$class_id"; then
-            device_sqm_leaf "$IFB_IFACE" "$class_id" off || rc=1
+            netem_same_port "$IFB_IFACE" "$up_idx" && device_sqm_leaf "$IFB_IFACE" "$class_id" off || rc=1
         fi
+        netem_same_port "$iface" "$down_idx" && netem_same_port "$IFB_IFACE" "$up_idx" || rc=14
         if [ "$rc" = 0 ]; then echo "SQM_APPLY_MODE=off"; return 0; fi
     else
         rc=14

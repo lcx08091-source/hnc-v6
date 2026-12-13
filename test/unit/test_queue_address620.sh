@@ -173,6 +173,24 @@ case "$1 $2 $4 $5 $6:$fault" in
         echo 9 > "$HNC_DIR/run/tc_class_owned_wlan2.5.5"
         : > "$HNC_DIR/fired"
         exit 0 ;;
+    'filter show ifb0 parent 1::swapped_ap')
+        "$real" "$@" || exit $?
+        if [ ! -e "$HNC_DIR/fired" ]; then
+            : > "$HNC_DIR/fired"
+            echo 15 > "$HNC_SYS_NET/wlan2/ifindex"
+            echo 5 > "$HNC_DIR/run/tc_class_owned_wlan2.15.5"
+            echo 'fq_codel limit 2048' > "$HNC_DIR/tc-wlan2.leaf"
+        fi
+        exit 0 ;;
+    'filter add wlan2 parent 1::reused'|'filter add wlan2 parent 1::new_owner')
+        "$real" "$@" || exit $?
+        if [ "$fault" = reused ]; then
+            sed -i '/c0a82b05/s/c0a82b05/c0a82b11/' "$HNC_DIR/tc-wlan2.filters"
+        else
+            echo 9 > "$HNC_DIR/run/tc_class_owned_wlan2.5.5"
+        fi
+        : > "$HNC_DIR/fired"
+        exit 0 ;;
     'filter add wlan2 parent 1::changed')
         sed -i '/c0a82b05/s/c0a82b05/c0a82b11/' "$HNC_DIR/tc-wlan2.filters"
         : > "$HNC_DIR/fired"
@@ -232,4 +250,29 @@ HNC_CLIENT_MAC=aa:bb:cc:00:00:05 queue_run620 strict 192.168.43.9
 if [ "$queue_rc" = 0 ] && grep -qx 'DELAY_APPLY_MODE=egress_only' "$HNC_DIR/out" &&
     cmp -s "$HNC_DIR/keep-wlan2" "$HNC_DIR/tc-wlan2.filters"; then test_pass
 else test_fail "误拒绝了没有旧地址的兼容模式，rc=$queue_rc"; fi
+mock_teardown
+
+for fault in reused new_owner; do
+    test_start "换址成功写入后遇到 $fault，不能继续删除已被接管的旧句柄"
+    queue_env620
+    queue_wrap620 "$fault"
+    HNC_CLIENT_MAC=aa:bb:cc:00:00:05 queue_run620 delay 192.168.43.9
+    if [ "$queue_rc" = 14 ] && [ -f "$HNC_DIR/fired" ] && [ -e "$HNC_DIR/run/tc_restore_pending" ] &&
+        ! grep -E '^tc[|]filter del dev wlan2' "$MOCK_LOG" &&
+        grep -q 'c0a82b09/ffffffff' "$HNC_DIR/tc-wlan2.filters" &&
+        grep -Eq 'c0a82b(05|11)/ffffffff' "$HNC_DIR/tc-wlan2.filters"; then test_pass
+    else test_fail "按换址前的归属删除或误报成功，rc=$queue_rc"; fi
+    mock_teardown
+done
+
+test_start "关闭 SQM 同步旧上行时热点换代，不得修改后来的下行队列"
+queue_env620
+for dev in wlan2 ifb0; do echo 'fq_codel limit 1024' > "$HNC_DIR/tc-$dev.leaf"; done
+queue_wrap620 swapped_ap
+queue_run620 sqm -
+if [ "$queue_rc" = 14 ] && [ -f "$HNC_DIR/fired" ] && [ -e "$HNC_DIR/run/tc_restore_pending" ] &&
+    ! grep -q '^SQM_APPLY_MODE=' "$HNC_DIR/out" &&
+    ! grep -E '^tc[|]qdisc (add|del|change|replace) dev wlan2' "$MOCK_LOG" &&
+    grep -qx 'fq_codel limit 2048' "$HNC_DIR/tc-wlan2.leaf"; then test_pass
+else test_fail "跨代修改新口叶子或误报 SQM 成功，rc=$queue_rc"; fi
 mock_teardown
