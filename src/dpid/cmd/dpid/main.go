@@ -570,6 +570,7 @@ type Config struct {
 	invalidConfig  bool
 	manual         *manualRebind
 	lease          *hotspotLease
+	sampleWake     <-chan struct{}
 	Iface          string `json:"iface,omitempty"`
 	Snaplen        int    `json:"snaplen,omitempty"`
 	RcvBufBytes    int    `json:"rcv_buf_bytes,omitempty"`
@@ -746,9 +747,12 @@ func main() {
 	wakeIPMapCh := make(chan struct{}, 1)
 	wakeSelfCh := make(chan struct{}, 1)
 	wakeCaptureCh := make(chan struct{}, 1)
+	// 与重新打开接口的通知分开，状态协程不能抢走重试唤醒。
+	wakeSampleCh := make(chan struct{}, 1)
+	cfg.sampleWake = wakeSampleCh
 	wakeAppMetaCh := make(chan struct{}, 1)
 	wakeCapturePeers := func() {
-		for _, ch := range []chan struct{}{wakeHistCh, wakeIPMapCh, wakeSelfCh, wakeAppMetaCh} {
+		for _, ch := range []chan struct{}{wakeHistCh, wakeIPMapCh, wakeSelfCh, wakeAppMetaCh, wakeSampleCh} {
 			select {
 			case ch <- struct{}{}:
 			default:
@@ -1582,30 +1586,22 @@ func runCapture(
 		attemptWG.Add(1)
 		go func(local captureRunner) {
 			defer attemptWG.Done()
-			// v5.22: 基准 5s; 热点上没有在线设备时 30s(activity.StateFlushEvery)
-			for {
-				tk := time.NewTimer(activity.StateFlushEvery(actReader.Get()))
-				select {
-				case <-attemptCtx.Done():
-					tk.Stop()
-					return
-				case <-tk.C:
-					s := local.Stats()
-					active := actReader.Get()
-					sw.ObserveCaptureStats(epoch, output.Stats{
-						Packets:        s.Packets,
-						KernelDrops:    s.KernelDrops,
-						DNSEvents:      s.DNSEvents,
-						TLSEvents:      s.TLSEvents,
-						FlowEvents:     s.FlowEvents,
-						IgnoredPackets: s.IgnoredPackets,
-						ParseErrors:    s.ParseErrors,
-						IPAppMapSize:   sw.IPAppMapSize(),
-						HTTPEvents:     s.HTTPEvents,
-					}, active.OK && active.Hotspot && active.Clients > 0, time.Now())
-					if err := sw.Flush(); err != nil {
-						log.Printf("WARN: flush state: %v", err)
-					}
+			for waitCaptureSample(attemptCtx, cfg.sampleWake, actReader.Get) {
+				s := local.Stats()
+				active := actReader.Get()
+				sw.ObserveCaptureStats(epoch, output.Stats{
+					Packets:        s.Packets,
+					KernelDrops:    s.KernelDrops,
+					DNSEvents:      s.DNSEvents,
+					TLSEvents:      s.TLSEvents,
+					FlowEvents:     s.FlowEvents,
+					IgnoredPackets: s.IgnoredPackets,
+					ParseErrors:    s.ParseErrors,
+					IPAppMapSize:   sw.IPAppMapSize(),
+					HTTPEvents:     s.HTTPEvents,
+				}, active.OK && active.Hotspot && active.Clients > 0, time.Now())
+				if err := sw.Flush(); err != nil {
+					log.Printf("WARN: flush state: %v", err)
 				}
 			}
 		}(h)
