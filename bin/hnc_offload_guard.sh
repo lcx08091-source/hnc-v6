@@ -429,8 +429,8 @@ slowpath_restore_ipc_only() {
 # 仅当旧版或无 pref 标记的 mirred 占在 pref 1 时才返回 0(阻塞 clsact); 若 mirred 明确在 pref 2+ 则返回 1(放行 clsact)!
 pref1_held_by_mirred() {
     local ifc="$1" dump candidate tc_bin="${TC_BIN:-}"
-    # BusyBox standalone ash may resolve its incomplete tc applet before
-    # PATH. Use the same explicit binary selection as tc_manager.
+    # BusyBox 独立模式的 ash 可能先调用功能不全的内置 tc，再查找 PATH。
+    # 这里与 tc_manager 一样，优先按明确路径选择可执行文件。
     if [ -z "$tc_bin" ]; then
         for candidate in "$HNC_DIR/bin/hnc_tc" "$HNC_DIR/bin/tc" /system/bin/tc /vendor/bin/tc /system/xbin/tc; do
             [ -x "$candidate" ] && { tc_bin=$candidate; break; }

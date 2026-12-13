@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# All network / radio commands in these tests are disposable fixtures.
+# 测试中的网络和无线设备命令都由临时脚本模拟。
 hn_mock() {
     HNC_DIR="$HNC_TEST_DIR"; HNC="$HNC_DIR"; HNC_TEST_MODE=1
     HNC_SYS_NET="$HNC_DIR/net"; HNC_HOTSPOT_FORWARD="$HNC_DIR/ip_forward"

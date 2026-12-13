@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Switch from launcher to direct without touching the current daemon's protection state.
+# 从启动器切换到直接启动时，保留当前守护进程的保护状态。
 test_start "dpid direct switch: preserve launcher lock and crash guard, retire obsolete records"
 RUN="$HNC_TEST_DIR/run"
 DPID_GUARD_PID="$RUN/dpid_guard.pid"
@@ -13,7 +13,7 @@ sed -n '/^if \[ "\$_dpid_choice" = "direct" \]; then/,/^unset _dpid_choice/p' "$
     _dpid_choice=direct
     pidfile_live_pid(){ echo 99999999; }
     find_live_dpid_guard_pid(){ :; }
-    # Stub the race where a recorded launcher exits before identity recheck.
+    # 模拟记录中的启动器在复核进程身份前退出。
     pid_matches(){ return 1; }
     usleep(){ :; }
     kill(){ exit 1; }

@@ -224,7 +224,7 @@ M
 exit 0
 M
 } > "$CX/mock/iptables"
-# Mock only device operations. A real AP marker is required before recording success.
+# 只模拟设备操作。检测到热点已开启的标记后，才能记录启动成功。
 printf '#!%s\nexit 0\n' "${HNC_TEST_SH:-/system/bin/sh}" > "$CX/mock/sleep"
 chmod +x "$CX/mock/ip" "$CX/mock/iptables" "$CX/mock/sleep"
 cat > "$HNC_TEST_DIR/bin/hnc_iface.sh" <<'M'

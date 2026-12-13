@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Real competing shell processes in a temporary tree. All radio, route and AP reads are stubs.
+# 在临时目录中运行真实的并发 Shell 进程，模拟无线设备、路由和热点状态查询。
 worker_fixture() {
     export HNC_DIR="$HNC_TEST_DIR" HNC="$HNC_TEST_DIR" HNC_TEST_MODE=1
     wr="$HNC_TEST_DIR/run"

@@ -1,4 +1,4 @@
-/* Test only. The runner also rewrites all data and process paths before compilation. */
+/* 仅用于测试。测试脚本会在编译前重写所有数据和进程路径。 */
 #include <assert.h>
 #include <sys/resource.h>
 #include <sys/types.h>
@@ -170,7 +170,7 @@ static void check_alias(void)
 
 static void check_pid(void)
 {
-    /* The process that owns dpid.lock may have raced this fork. */
+    /* 调用 fork 时，另一个进程可能已抢先持有 dpid.lock。 */
     save(PID_DPID,"83412\n");
     assert(spawn_dpid()==93842);
     expect(PID_DPID,"83412\n");
