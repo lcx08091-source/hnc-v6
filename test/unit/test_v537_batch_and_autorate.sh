@@ -65,28 +65,18 @@ mock_teardown
 
 test_start "v5.37: apply_app_qos commits HNC_APP_QOS_IP via single --noflush batch"
 v537_make_env
+. "$HNC_REPO_ROOT/test/fixtures/tc_app_env.sh"
+tc_app_bind "$HNC_TEST_DIR" 5 20Mbit
+echo '{"devices":{"aa:bb:cc:dd:ee:01":{"mark_id":5,"app_qos":true}}}' > "$HNC_DIR/data/rules.json"
 {
     printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
     cat <<'EOF'
 echo "iptables-restore|$*" >> "$MOCK_LOG"
-cat >> "$MOCK_LOG.qos_v4"
-exit 0
+cat > "$MOCK_LOG.qos_v4"
+sh "$HNC_DIR/app_restore_mock" iptables < "$MOCK_LOG.qos_v4"
 EOF
 } > "$MOCK_BIN_DIR/iptables-restore"
 chmod +x "$MOCK_BIN_DIR/iptables-restore"
-{
-    printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
-    cat <<'EOF'
-echo "tc|$*" >> "$MOCK_LOG"
-case "$*" in
-    "class show dev wlan2 classid 1:5"|"class show dev wlan2")
-        echo "class htb 1:5 parent 1:1 rate 20Mbit ceil 20Mbit"
-        ;;
-esac
-exit 0
-EOF
-} > "$MOCK_BIN_DIR/tc"
-chmod +x "$MOCK_BIN_DIR/tc"
 cat > "$HNC_DIR/run/app_qos.plan" <<'EOF'
 iface wlan2
 dev 5 aa:bb:cc:dd:ee:01 192.168.43.10
@@ -94,6 +84,7 @@ ip 1 203.0.113.88
 ip 3 203.0.113.99
 EOF
 sh "$HNC_DIR/bin/apply_app_qos.sh"
+assert_exit_zero "$?" "双栈批次读回成功" &&
 assert_eq "1" "$(grep -c '^iptables-restore|.*--noflush' "$MOCK_LOG")" "single qos --noflush commit" &&
 assert_contains "$(cat "$MOCK_LOG.qos_v4")" "-A HNC_APP_QOS_IP -s 203.0.113.88 -m mark --mark 0x0/0xfc000000 -j MARK --set-xmark 0x01000000/0x03000000" "RT rule in batch" &&
 test_pass

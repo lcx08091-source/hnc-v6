@@ -152,19 +152,18 @@ EOF
 fi
 
 # ═══ 5. 单应用限速 + 三档 fq_codel app_qos 同设备完美共存 ═════════════
+. "$HNC_REPO_ROOT/test/fixtures/tc_app_env.sh"
 test_start "v5.40 T2-8: 同设备开启 app_limits + app_qos 正交共存, 关闭 app_qos 不误删 prio 1 并补回 1:9e05"
 mock_setup
 v540_seed_al
+tc_app_bind "$HNC_TEST_DIR" 5 20Mbit
 cat > "$HNC_TEST_DIR/data/rules.json" <<'EOF'
-{"version":1,"devices":{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","mark_id":5,"down_mbps":20,"limit_enabled":true}}}
+{"version":1,"devices":{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","mark_id":5,"down_mbps":20,"limit_enabled":true,"app_qos":true}}}
 EOF
-mock_set_stdout tc "qdisc htb 1: root refcnt 2 default 0x9999
-class htb 1:1 root rate 1000Mbit ceil 1000Mbit
-class htb 1:5 parent 1:1 prio 0 rate 20Mbit ceil 20Mbit"
 echo "aa:bb:cc:dd:ee:05 douyin 4" > "$HNC_TEST_DIR/data/app_limits.flat"
-echo "203.0.113.10 douyin" > "$HNC_TEST_DIR/run/ip_app_map.flat"
+echo "203.0.113.10 douyin aa:bb:cc:dd:ee:05" > "$HNC_TEST_DIR/run/ip_app_map.flat"
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_limits.sh" >/dev/null 2>&1
-
+_al_rc=$?
 : > "$MOCK_LOG"
 cat > "$HNC_TEST_DIR/run/app_qos.plan" <<'EOF'
 iface wlan2
@@ -173,9 +172,10 @@ ip 1 1.1.1.1
 ip 3 3.3.3.3
 EOF
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_qos.sh" >/dev/null 2>&1
+assert_exit_zero "$?" "安装三档队列" && assert_exit_zero "$_al_rc" "预置应用限速" && \
 assert_mock_not_regex '^tc\|filter del dev wlan2 parent 1:5$' "不得盲删整个 parent 1:5 过滤器(保护 prio 1)" && \
 assert_mock_not_called "parent 1:5 prio 1" "不得碰 prio 1 单应用限速过滤器" && \
-assert_mock_called "class del dev wlan2 classid 1:9e05" "开启 app_qos 后移除冗余 1:9e05, 改走 1:a015..a017" && \
+assert_mock_called "class del dev wlan2 parent 1:5 classid 1:9e05" "开启 app_qos 后移除冗余 1:9e05, 改走 1:a015..a017" && \
 assert_mock_called "parent 1:5 protocol all prio 2 handle 0x01000000/0x03000000 fw flowid 1:a015" && \
 assert_mock_called "parent 1:5 protocol all prio 2 handle 0x03000000/0x03000000 fw flowid 1:a017" && \
 assert_mock_called "parent 1:5 protocol all prio 9 u32 match u32 0 0 flowid 1:a016" || { mock_teardown; true; }
@@ -184,9 +184,11 @@ if [ -n "$MOCK_BIN_DIR" ]; then
     : > "$MOCK_LOG"
     : > "$HNC_TEST_DIR/run/app_qos.plan"
     HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_qos.sh" >/dev/null 2>&1
+    assert_exit_zero "$?" "拆除三档队列" && \
     assert_mock_not_regex '^tc\|filter del dev wlan2 parent 1:5$' "关闭 app_qos 时不得盲删 prio 1" && \
-    assert_mock_called "parent 1:5 prio 2" "精确拆除 prio 2 QoS 过滤器" && \
-    assert_mock_called "class del dev wlan2 classid 1:a015" && \
+    assert_mock_called "parent 1:5 protocol all pref 2 handle 0x01000000/0x03000000 fw" "精确拆除 prio 2 QoS 过滤器" && \
+    assert_mock_called "class del dev wlan2 parent 1:5 classid 1:a015" && \
+    grep -q "pref 1 fw .*classid 1:9001" "$HNC_TEST_DIR/app-tc.filters.1:5" && \
     assert_mock_called "parent 1:5 classid 1:9e05 htb" "仍有 app_limits 时自动补回 1:9e05 默认兜底子类" && \
     assert_mock_called "parent 1:5 protocol all prio 9 u32 match u32 0 0 flowid 1:9e05" && \
     test_pass
@@ -388,99 +390,96 @@ test_pass
 mock_teardown
 
 # ═══ 11. Wave 4 [BLOCKER-03]: Per-Protocol 回退 pref 3 / pref 51 一致性与 remove 清理 ═══
-test_start "v5.40 W4-B03: apply_app_limits 回退路径 IPv6 fw 使用 pref 3(先 del 后 add), apply_app_qos 使用 pref 51"
+test_start "v5.40 W4-B03: apply_app_limits 回退路径 IPv6 fw 使用 pref 3，apply_app_qos 使用 pref 51，不盲删同优先级对象"
 mock_setup
 v540_seed_al
-cat > "$HNC_TEST_DIR/data/rules.json" <<'EOF'
-{"version":1,"devices":{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","mark_id":5,"down_mbps":10,"limit_enabled":true}}}
-EOF
-{
-    printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
-    cat <<'EOF'
-echo "tc|$*" >> "$MOCK_LOG"
-case "$*" in
-    *"filter add"*"parent 1: protocol all"*)
-        exit 2
-        ;;
-    *"qdisc show"*)
-        echo "qdisc htb 1: root refcnt 2 default 0x9999"
-        ;;
-    *"class show"*)
-        echo "class htb 1:1 root rate 1000Mbit ceil 1000Mbit"
-        echo "class htb 1:5 parent 1:1 prio 0 rate 10Mbit ceil 10Mbit"
-        ;;
-esac
-exit 0
-EOF
-} > "$MOCK_BIN_DIR/tc"
-chmod +x "$MOCK_BIN_DIR/tc"
+tc_app_bind "$HNC_TEST_DIR" 5 10000kbit
+echo '{"devices":{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","mark_id":5,"down_mbps":10,"limit_enabled":true,"app_qos":true}}}' > "$HNC_TEST_DIR/data/rules.json"
+: > "$HNC_TEST_DIR/app-tc.filters.1:"
+echo 'filter add .*parent 1: protocol all ' > "$HNC_TEST_DIR/app-tc.reject"
 echo "aa:bb:cc:dd:ee:05 douyin 3" > "$HNC_TEST_DIR/data/app_limits.flat"
-echo "203.0.113.10 douyin" > "$HNC_TEST_DIR/run/ip_app_map.flat"
+echo "203.0.113.10 douyin aa:bb:cc:dd:ee:05" > "$HNC_TEST_DIR/run/ip_app_map.flat"
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_limits.sh" >/dev/null 2>&1
-assert_mock_called "tc|filter del dev wlan2 parent 1: protocol ipv6 pref 3 handle 0x00850000/0x00ff0000 fw" && \
+assert_exit_zero "$?" "预置应用限速" && \
+assert_mock_not_called "tc|filter del dev wlan2 parent 1: protocol ipv6 pref 3" "空槽不得预先删规则" && \
+assert_mock_called "tc|filter add dev wlan2 parent 1: protocol ip pref 1 handle 0x00850000/0x00ff0000 fw flowid 1:5" && \
 assert_mock_called "tc|filter add dev wlan2 parent 1: protocol ipv6 pref 3 handle 0x00850000/0x00ff0000 fw flowid 1:5" && \
 assert_mock_not_called "parent 1: protocol ipv6 pref 1" "IPv6 根 fw 过滤器不得再挂 pref 1" || { mock_teardown; true; }
 
 if [ -n "$MOCK_BIN_DIR" ]; then
     : > "$MOCK_LOG"
-    rm -f "$HNC_TEST_DIR/data/app_limits.flat" "$HNC_TEST_DIR/run/app_limits.devs"
     cat > "$HNC_TEST_DIR/run/app_qos.plan" <<'EOF'
 iface wlan2
 dev 5 aa:bb:cc:dd:ee:05 192.168.43.55
 ip 1 1.1.1.1
 EOF
     HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_qos.sh" >/dev/null 2>&1
+    assert_exit_zero "$?" "应用调度双栈分流" && \
     assert_mock_called "tc|filter add dev wlan2 parent 1: protocol ip pref 50 handle 0x00850000/0x00ff0000 fw flowid 1:5" && \
-    assert_mock_called "tc|filter del dev wlan2 parent 1: protocol ipv6 pref 51 handle 0x00850000/0x00ff0000 fw" && \
+    assert_mock_not_called "tc|filter del dev wlan2 parent 1: protocol ipv6 pref 51" "空槽不得预先删规则" && \
     assert_mock_called "tc|filter add dev wlan2 parent 1: protocol ipv6 pref 51 handle 0x00850000/0x00ff0000 fw flowid 1:5" && \
     test_pass
     mock_teardown
 fi
 
 # ═══ 12. Wave 4 [BLOCKER-04]: 显式 teardown 补叶子 + 状态缺失内核扫描反推补叶子 + ensure_class 退避重试 ═══
-test_start "v5.40 W4-B04: apply_app_qos teardown 补回叶子、apply_app_limits 缺 tree 文件内核扫描反推补叶子、ensure_class 锁竞争重试"
-tc_state_env
+test_start "v5.40 W4-B04: apply_app_qos teardown 补回设备叶子"
+mock_setup
 v540_seed_al
-rm -f "$HNC_TEST_DIR/tc-wlan2.leaf"
-echo 20Mbit > "$HNC_TEST_DIR/tc-wlan2.rate"
+tc_app_bind "$HNC_TEST_DIR" 5 20Mbit
+sed -i '/parent 1:5$/d' "$HNC_TEST_DIR/app-tc.leaves"
 echo "wlan2 5" > "$HNC_TEST_DIR/run/app_qos.state"
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_qos.sh" teardown wlan2 5 >/dev/null 2>&1
-assert_mock_called "parent 1:5 handle 1005:" "显式 teardown 无 app_limits 时必须补回 1:5 默认叶子" || { mock_teardown; true; }
+assert_exit_zero "$?" "显式 teardown 已回读队列" && \
+assert_mock_called "parent 1:5 handle 1005:" "显式 teardown 无 app_limits 时必须补回 1:5 默认叶子" && test_pass
+mock_teardown
 
-if [ -n "$MOCK_BIN_DIR" ]; then
-    # 模拟 run/app_limits.tree 状态文件丢失, 仅内核存在 1:9001 / 1:9e05 parent 1:5
-    : > "$MOCK_LOG"
-    rm -f "$HNC_TEST_DIR/run/app_limits.tree" "$HNC_TEST_DIR/run/app_limits.devs" "$HNC_TEST_DIR/run/app_qos.state"
-    rm -f "$HNC_TEST_DIR/tc-wlan2.leaf"
-    cat > "$HNC_TEST_DIR/tc-wlan2.classes" <<'EOF'
+test_start "v5.40 W4-B04: 丢失应用状态文件后由内核签名精确恢复父类叶子"
+mock_setup
+v540_seed_al
+tc_app_bind "$HNC_TEST_DIR" 5 20Mbit
+sed -i '/parent 1:5$/d' "$HNC_DIR/app-tc.leaves"
+cat >> "$HNC_DIR/app-tc.classes" <<'EOF'
 class htb 1:9001 parent 1:5 prio 0 rate 4000Kbit ceil 4000Kbit
 class htb 1:9e05 parent 1:5 prio 2 rate 16000Kbit ceil 20Mbit
 EOF
-    : > "$HNC_TEST_DIR/data/app_limits.flat"
+cat > "$HNC_DIR/app-tc.filters.1:5" <<'EOF'
+filter protocol all pref 1 fw chain 0 handle 0x04000000/0xfc000000 classid 1:9001
+filter protocol all pref 9 u32 chain 0 fh 802::800 order 2048 key ht 802 bkt 0 flowid 1:9e05 not_in_hw
+ match 00000000/00000000 at 0
+EOF
+: > "$HNC_TEST_DIR/data/app_limits.flat"
+assert_file_not_exists "$HNC_DIR/run/app_limits.tree" && assert_file_not_exists "$HNC_DIR/run/app_limits.devs" &&
     HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_limits.sh" >/dev/null 2>&1
-    assert_mock_called "class del dev wlan2 classid 1:9001" && \
-    assert_mock_called "class del dev wlan2 classid 1:9e05" && \
-    assert_mock_called "parent 1:5 handle 1005:" "状态文件缺失时必须从内核子类 parent 1:5 反推并补回默认叶子" || { mock_teardown; true; }
-fi
+assert_exit_zero "$?" &&
+    assert_mock_called "class del dev wlan2 parent 1:5 classid 1:9001" &&
+    assert_mock_called "class del dev wlan2 parent 1:5 classid 1:9e05" &&
+    assert_mock_called "parent 1:5 protocol all pref 9 handle 802::800 u32" &&
+    assert_mock_called "parent 1:5 handle 1005:" "状态文件缺失时必须从内核子类 parent 1:5 反推并补回默认叶子" &&
+    assert_contains "$(cat "$HNC_DIR/app-tc.leaves")" "1005: parent 1:5" &&
+    assert_not_contains "$(cat "$HNC_DIR/app-tc.classes")" "parent 1:5 " && test_pass
+mock_teardown
 
-if [ -n "$MOCK_BIN_DIR" ]; then
-    # 模拟短暂持有 tc_action.lock (300ms 后释放), 验证 ensure_class 退避重试成功不报 exit 12
-    rm -f "$HNC_TEST_DIR/tc-wlan2.leaf"
-    : > "$MOCK_LOG"
-    mkdir -p "$HNC_TEST_DIR/run/tc_action.lock"
-    echo "$$ set_limit $(date +%s)" > "$HNC_TEST_DIR/run/tc_action.lock/owner"
-    (
-        usleep 300000 2>/dev/null || sleep 1
-        rm -rf "$HNC_TEST_DIR/run/tc_action.lock" 2>/dev/null
-    ) &
-    HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/tc_manager.sh" ensure_class wlan2 5 192.168.43.55 >/dev/null 2>&1
-    _ec_rc=$?
-    wait 2>/dev/null
-    assert_eq "0" "$_ec_rc" "ensure_class 遇短暂锁竞争应重试成功而非 exit 12" && \
-    assert_mock_called "parent 1:5 handle 1005:" && \
-    test_pass
-    mock_teardown
-fi
+test_start "v5.40 W4-B04: ensure_class 对短时 TC 锁竞争执行有界退避"
+mock_setup
+v540_seed_al
+tc_app_bind "$HNC_TEST_DIR" 5 20Mbit
+sed -i '/parent 1:5$/d' "$HNC_DIR/app-tc.leaves"
+mkdir -p "$HNC_TEST_DIR/run/tc_action.lock"
+echo "$$ set_limit $(date +%s)" > "$HNC_TEST_DIR/run/tc_action.lock/owner"
+(
+    usleep 300000 2>/dev/null || sleep 1
+    rm -f "$HNC_TEST_DIR/run/tc_action.lock/owner"
+    rmdir "$HNC_TEST_DIR/run/tc_action.lock"
+) &
+_ec_owner=$!
+HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/tc_manager.sh" ensure_class wlan2 5 192.168.43.55 >/dev/null 2>&1
+_ec_rc=$?
+wait "$_ec_owner"
+assert_eq "0" "$_ec_rc" "ensure_class 遇短暂锁竞争应重试成功而非 exit 12" &&
+    assert_mock_called "parent 1:5 handle 1005:" &&
+    assert_contains "$(cat "$HNC_DIR/app-tc.leaves")" "1005: parent 1:5" && test_pass
+mock_teardown
 
 # ═══ 13. Wave 4 [RISK-02/03/04]: offload_guard 死锁回收、cleanup_tc 5301..7400 清理与 gate_lock 重入安全 ═══
 test_start "v5.40 W4-RISK: offload_guard.lock 死 PID 回收、cleanup_tc 清理 5301..7400 及 gate_lock 重入不误删父锁"

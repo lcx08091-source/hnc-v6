@@ -16,6 +16,7 @@
 # 「改动前会失败」: v5.29 没有 apply_app_qos.sh / ensure_class / 叶子保护(2、3 全失败)。
 
 . "$HNC_REPO_ROOT/test/fixtures/tc_env.sh"
+. "$HNC_REPO_ROOT/test/fixtures/tc_app_env.sh"
 AQ_GOLDEN="$HNC_REPO_ROOT/test/golden/tc_manager_cmds.txt"
 AQ_TD="${HNC_TEST_DIR}-aq"
 
@@ -83,7 +84,15 @@ aq_env() {
     rm -f "$AQ_TD/bin/tc_state_snapshot.sh"
 }
 aq_apply() { HNC_DIR="$AQ_TD" sh "$AQ_TD/bin/apply_app_qos.sh" "$@" >/dev/null 2>&1; }
-AQ_CLASS5='class htb 1:5 parent 1:1 leaf 1005: prio 0 rate 20Mbit ceil 20Mbit burst 1600b cburst 1600b'
+# 使用带状态的子类/过滤器及两族防火墙，成功断言必须经过写后读回。
+aq_bind_parent() {
+    local mid=$1 mac=$2 ip=$3
+    tc_app_bind "$AQ_TD" "$mid" "$4"
+    if [ "$mid" = 100 ]; then mid=1; fi
+    echo "{\"devices\":{\"$mac\":{\"mark_id\":$mid,\"app_qos\":true}}}" > "$AQ_TD/data/rules.json"
+    if [ -n "$ip" ]; then echo "{\"$mac\":{\"ip\":\"$ip\",\"online\":true}}" > "$AQ_TD/data/devices.json"
+    else echo '{}' > "$AQ_TD/data/devices.json"; fi
+}
 AQ_PLAN='iface wlan2
 dev 5 aa:bb:cc:00:00:05 192.168.43.5
 ip 1 1.1.1.1
@@ -99,12 +108,13 @@ mock_teardown
 
 test_start "app_qos: 开启 → 3 个子 class(50/35/15、ceil=父、prio 0/1/2)+ 过滤器 + iptables"
 aq_env; mock_setup
-mock_set_stdout tc "$AQ_CLASS5"
+aq_bind_parent 5 aa:bb:cc:00:00:05 192.168.43.5 20Mbit
 printf '%s\n' "$AQ_PLAN" > "$AQ_TD/run/app_qos.plan"
 aq_apply
-assert_mock_called "tc|class change dev wlan2 parent 1:5 classid 1:a015 htb rate 10000kbit ceil 20Mbit prio 0" && \
-assert_mock_called "tc|class change dev wlan2 parent 1:5 classid 1:a016 htb rate 7000kbit ceil 20Mbit prio 1" && \
-assert_mock_called "tc|class change dev wlan2 parent 1:5 classid 1:a017 htb rate 3000kbit ceil 20Mbit prio 2" && \
+assert_exit_zero "$?" "读回完整" && \
+assert_mock_called "tc|class add dev wlan2 parent 1:5 classid 1:a015 htb rate 10000kbit ceil 20Mbit prio 0" && \
+assert_mock_called "tc|class add dev wlan2 parent 1:5 classid 1:a016 htb rate 7000kbit ceil 20Mbit prio 1" && \
+assert_mock_called "tc|class add dev wlan2 parent 1:5 classid 1:a017 htb rate 3000kbit ceil 20Mbit prio 2" && \
 assert_mock_called "tc|qdisc replace dev wlan2 parent 1:a015 handle b015: fq_codel" && \
 assert_mock_called "tc|filter add dev wlan2 parent 1:5 protocol all prio 2 handle 0x01000000/0x03000000 fw flowid 1:a015" && \
 assert_mock_called "tc|filter add dev wlan2 parent 1:5 protocol all prio 2 handle 0x03000000/0x03000000 fw flowid 1:a017" && \
@@ -121,7 +131,7 @@ mock_teardown
 
 test_start "app_qos: 子 class rate 之和 = 设备 rate(总限速不变)"
 aq_env; mock_setup
-mock_set_stdout tc 'class htb 1:7 parent 1:1 leaf 1007: prio 0 rate 3Mbit ceil 3Mbit burst 1600b cburst 1600b'
+aq_bind_parent 7 aa:bb:cc:00:00:07 "" 3Mbit
 printf 'iface wlan2\ndev 7 aa:bb:cc:00:00:07\n' > "$AQ_TD/run/app_qos.plan"
 aq_apply
 _sum=$(grep -o 'classid 1:a01[def] htb rate [0-9]*kbit ceil 3Mbit' "$MOCK_LOG" | awk '{s += $5 + 0} END {print s}')
@@ -130,7 +140,8 @@ mock_teardown
 
 test_start "app_qos: mark_id=1 → 设备 class 1:100, 子 class 1:a005..a007"
 aq_env; mock_setup
-mock_set_stdout tc 'class htb 1:100 parent 1:1 leaf 1100: prio 0 rate 8Mbit ceil 10Mbit burst 1600b cburst 1600b'
+aq_bind_parent 100 aa:bb:cc:00:00:01 192.168.43.1 8Mbit
+sed -i '/^class htb 1:100 /s/ceil 8Mbit/ceil 10Mbit/' "$AQ_TD/app-tc.classes"
 printf 'iface wlan2\ndev 1 aa:bb:cc:00:00:01 192.168.43.1\n' > "$AQ_TD/run/app_qos.plan"
 aq_apply
 assert_mock_called "parent 1:100 classid 1:a005 htb rate 4000kbit ceil 10Mbit prio 0" && \
@@ -138,31 +149,26 @@ assert_mock_called "pref 50 handle 0x00810000/0x00ff0000 fw flowid 1:100" && \
 assert_eq "wlan2 100" "$(cat "$AQ_TD/run/app_qos.state")" "state" && test_pass
 mock_teardown
 
-AQ_CHILDREN="$AQ_CLASS5
-class htb 1:a015 parent 1:5 leaf b015: prio 0 rate 10Mbit ceil 20Mbit burst 1600b cburst 1600b
-class htb 1:a016 parent 1:5 leaf b016: prio 1 rate 7Mbit ceil 20Mbit burst 1600b cburst 1600b
-class htb 1:a017 parent 1:5 leaf b017: prio 2 rate 3Mbit ceil 20Mbit burst 1600b cburst 1600b"
-
 test_start "app_qos: 计划没变且子 class 对得上 → 不碰 tc 也不重建 iptables"
 aq_env; mock_setup
-mock_set_stdout tc "$AQ_CLASS5"
+aq_bind_parent 5 aa:bb:cc:00:00:05 192.168.43.5 20Mbit
 printf '%s\n' "$AQ_PLAN" > "$AQ_TD/run/app_qos.plan"
 aq_apply
 : > "$MOCK_LOG"
-mock_set_stdout tc "$AQ_CHILDREN"
 aq_apply
-assert_mock_not_called "class change" && assert_mock_not_called "filter" && \
+assert_mock_not_called "class change" && assert_mock_not_called "filter add" && \
+assert_mock_not_called "filter del" && assert_mock_not_called "qdisc replace" && \
+assert_mock_called "filter show dev wlan2 parent 1:5" && \
 assert_mock_not_called "mangle -A HNC_APP_QOS" && \
 assert_mock_called "tc|class show dev wlan2" && assert_mock_called "mangle -C POSTROUTING -j HNC_APP_QOS" && assert_mock_not_called "mangle -F HNC_APP_QOS" && test_pass
 mock_teardown
 
 test_start "app_qos: 只有 IP 行变了 → 只重建 iptables, 不碰 tc(不删过滤器)"
 aq_env; mock_setup
-mock_set_stdout tc "$AQ_CLASS5"
+aq_bind_parent 5 aa:bb:cc:00:00:05 192.168.43.5 20Mbit
 printf '%s\n' "$AQ_PLAN" > "$AQ_TD/run/app_qos.plan"
 aq_apply
 : > "$MOCK_LOG"
-mock_set_stdout tc "$AQ_CHILDREN"
 printf '%s\nip 1 9.9.9.9\n' "$AQ_PLAN" > "$AQ_TD/run/app_qos.plan"
 aq_apply
 assert_mock_not_called "class change" && assert_mock_not_called "filter del" && \
@@ -171,11 +177,11 @@ mock_teardown
 
 test_start "app_qos: 设备限速改了(父 rate 20→40Mbit)→ 子 class 按新 rate 重分"
 aq_env; mock_setup
-mock_set_stdout tc "$AQ_CLASS5"
+aq_bind_parent 5 aa:bb:cc:00:00:05 192.168.43.5 20Mbit
 printf '%s\n' "$AQ_PLAN" > "$AQ_TD/run/app_qos.plan"
 aq_apply
 : > "$MOCK_LOG"
-mock_set_stdout tc "$(echo "$AQ_CHILDREN" | sed 's/^class htb 1:5 parent 1:1 leaf 1005: prio 0 rate 20Mbit ceil 20Mbit/class htb 1:5 parent 1:1 leaf 1005: prio 0 rate 40Mbit ceil 40Mbit/')"
+sed -i '/^class htb 1:5 /s/20Mbit/40Mbit/g' "$AQ_TD/app-tc.classes"
 aq_apply
 assert_mock_called "classid 1:a015 htb rate 20000kbit ceil 40Mbit prio 0" && \
 assert_mock_called "classid 1:a017 htb rate 6000kbit ceil 40Mbit prio 2" && test_pass
@@ -183,17 +189,16 @@ mock_teardown
 
 test_start "app_qos: 关掉 → 拆子 class / 过滤器 / iptables, 再让 tc_manager 补叶子"
 aq_env; mock_setup
-tc_state_bind "$AQ_TD"
-echo 20Mbit > "$AQ_TD/tc-wlan2.rate"
-rm -f "$AQ_TD/tc-wlan2.leaf"
+aq_bind_parent 5 aa:bb:cc:00:00:05 192.168.43.5 20Mbit
 printf '%s\n' "$AQ_PLAN" > "$AQ_TD/run/app_qos.plan"
 aq_apply
 : > "$MOCK_LOG"
 : > "$AQ_TD/run/app_qos.plan"
 aq_apply
+assert_exit_zero "$?" "删除结果已读回" && \
 assert_mock_called "tc|filter del dev wlan2 parent 1:5" && \
-assert_mock_called "tc|class del dev wlan2 classid 1:a015" && \
-assert_mock_called "tc|class del dev wlan2 classid 1:a017" && \
+assert_mock_called "tc|class del dev wlan2 parent 1:5 classid 1:a015" && \
+assert_mock_called "tc|class del dev wlan2 parent 1:5 classid 1:a017" && \
 assert_mock_called "tc|filter del dev wlan2 parent 1: protocol all pref 50 handle 0x00850000/0x00ff0000 fw" && \
 assert_mock_called "parent 1:5 handle 1005:" "tc_manager ensure_class 应补回设备叶子" && \
 assert_mock_called "mangle -X HNC_APP_QOS" && \
