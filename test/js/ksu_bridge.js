@@ -226,7 +226,7 @@ async function test() {
       ['/api/leakguard/undo-block',185,190000,{target_scope:'both'}],
       ['/api/leakguard/undo-block',185,190000],
       ['rmac_policy_set',52,55000], ['client_isolation_set',52,55000],
-      ['delay_set',125,130000], ['delay_clear',125,130000],
+      ['delay_set',125,130000], ['delay_clear',125,130000], ['rule_sqm',125,130000],
       ['device_merge',425,430000], ['device_unmerge',425,430000],
       ['/api/backup',425,430000], ['/api/restore',425,430000], ['/api/v6/native_subtrees',175,180000,{action:'full_restore'}],
       ['/api/v6/native_subtrees',6,9000,{action:'tune_qos'}], ['debug_bundle',105,110000], ['rule_set',10,12000]
@@ -252,7 +252,7 @@ async function test() {
     const error=p=>p.then(()=>{throw Error('不应排队后执行');},e=>e);
     for (const [key,match] of [['whitelist_set',/白名单/],['webui_access_set',/WebUI/],['encdns_set',/加密 DNS/],['dpi_rebind',/DPI 接口重绑/],
       ['rmac_policy_set',/随机 MAC/],['client_isolation_set',/客户端隔离/],
-      ['delay_set',/弱网设置/],['delay_clear',/清除弱网/],['device_merge',/设备合并/],['device_unmerge',/设备拆分/],['hotspot_stop',/关闭热点/],['/api/backup',/配置恢复/]]) {
+      ['delay_set',/弱网设置/],['delay_clear',/清除弱网/],['rule_sqm',/低延迟模式/],['device_merge',/设备合并/],['device_unmerge',/设备拆分/],['hotspot_stop',/关闭热点/],['/api/backup',/配置恢复/]]) {
       const prior=callsN;
       const write=submit(browser,key);
       const rejected=[submit(browser,key),submit(browser,'rule_set'),submit(browser,'/api/backup'),
@@ -269,7 +269,7 @@ async function test() {
       assert.equal(browser.api.writeInFlight,0);assert(!browser.api.syncBusy);
     }
     browser.fetch=async()=>{throw Error('断开');};
-    for (const name of ['/api/backup','encdns_set','delay_set','delay_clear','rmac_policy_set','client_isolation_set']) {
+    for (const name of ['/api/backup','encdns_set','delay_set','delay_clear','rule_sqm','rmac_policy_set','client_isolation_set']) {
       await assert.rejects(submit(browser,name),/断开/);
       assert(!browser.api.syncBusy);
       assert.equal(browser.api.writeInFlight,0);
