@@ -655,10 +655,11 @@ func topSNIs(m map[string]int, n int) []string {
 // loadEvalSamples 读最近 days 天的 label_samples.*.jsonl(优先 data/self_studio/, 回退兼容 run/),
 // 返回窗口内样本 + 是否有 .capped 标记 + 因系统 UID 被跳过的条数。
 func loadEvalSamples(hncDir string, days int, cutoff int64, now time.Time) ([]evalSample, bool, int) {
-	// 收集窗口内的日期(YYYYMMDD 字符串比较即可, 定长)。
-	daySet := map[string]bool{}
-	for d := 0; d < days; d++ {
-		daySet[now.AddDate(0, 0, -d).Local().Format("20060102")] = true
+	// 截止时间是连续 days×24h 前，首日通常不完整，也可能经过跳时。
+	firstDate := time.Unix(cutoff, 0).Local().Format("20060102")
+	lastDate := now.Local().Format("20060102")
+	inWindow := func(day string) bool {
+		return days > 0 && day >= firstDate && day <= lastDate && validSampleDate(day)
 	}
 	capped := false
 	chosenByDay := map[string]string{}
@@ -674,7 +675,7 @@ func loadEvalSamples(hncDir string, days int, cutoff int64, now time.Time) ([]ev
 			}
 			if strings.HasSuffix(name, ".capped") {
 				day := strings.TrimSuffix(strings.TrimPrefix(name, "label_samples."), ".capped")
-				if daySet[day] {
+				if inWindow(day) {
 					capped = true
 				}
 				continue
@@ -683,7 +684,7 @@ func loadEvalSamples(hncDir string, days int, cutoff int64, now time.Time) ([]ev
 				continue
 			}
 			day := strings.TrimSuffix(strings.TrimPrefix(name, "label_samples."), ".jsonl")
-			if daySet[day] {
+			if inWindow(day) {
 				if _, exists := chosenByDay[day]; !exists {
 					chosenByDay[day] = filepath.Join(dir, name)
 				}
@@ -717,7 +718,7 @@ func loadEvalSamples(hncDir string, days int, cutoff int64, now time.Time) ([]ev
 			if json.Unmarshal([]byte(line), &s) != nil {
 				continue
 			}
-			if s.Ts < cutoff {
+			if s.Ts < cutoff || s.Ts > now.Unix() {
 				continue
 			}
 			if s.UID < dpiEvalMinUID {

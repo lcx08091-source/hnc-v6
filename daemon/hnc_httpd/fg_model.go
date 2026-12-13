@@ -69,6 +69,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"hnc.io/dpid/tzlocal"
 )
 
 const (
@@ -1294,7 +1296,7 @@ func (m *fgModel) buildViewLocked(d *fgDev, rank []*fgApp, now time.Time, dt flo
 // ─── 时间线 ───────────────────────────────────────────────────────────
 
 func fgMidnight(t time.Time) time.Time {
-	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+	return localDayStart(t)
 }
 
 func (m *fgModel) rollDayLocked(now time.Time) {
@@ -1518,7 +1520,7 @@ func (m *fgModel) flush(now time.Time) {
 	if !clockSane(dir, now) {
 		return
 	}
-	cut := now.AddDate(0, 0, -fgKeepDays).Format("20060102")
+	cut := tzlocal.CivilDate(now, -fgKeepDays).Format("20060102")
 	for _, sub := range []string{"data", "run"} {
 		ents, _ := os.ReadDir(filepath.Join(dir, sub))
 		for _, e := range ents {
@@ -1661,7 +1663,7 @@ func (s *server) fgTimelinePayload(m *fgModel, mac string, days int, now time.Ti
 	var total int64
 	var engMix [3]int64 // v5.28 B4: 各节拍段的时长(秒)汇总
 	for i := days - 1; i >= 0; i-- {
-		date := now.AddDate(0, 0, -i).Format("20060102")
+		date := tzlocal.CivilDate(now, -i).Format("20060102")
 		d, open := m.dayCopy(date)
 		if d != nil {
 			if since == "" {

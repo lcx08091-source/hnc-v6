@@ -1543,8 +1543,7 @@ func guardianAggregateNetstatsSplits(
 	useWindow := false
 	switch period {
 	case "today":
-		y, m, d := now.Date()
-		winFrom = time.Date(y, m, d, 0, 0, 0, 0, now.Location()).Unix()
+		winFrom = localDayStart(now).Unix()
 		useWindow = true
 	case "7d":
 		winFrom = nowUnix - 7*86400

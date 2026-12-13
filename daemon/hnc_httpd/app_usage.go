@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/runfs"
+	"hnc.io/dpid/tzlocal"
 )
 
 const (
@@ -703,7 +704,7 @@ func (s *server) appUsageFlush(now time.Time) {
 		appUsage.mu.Unlock()
 	}
 	if clockSane(s.hncDir, now) {
-		migrateAndPruneAppUsageFiles(s.hncDir, now.AddDate(0, 0, -appUsageKeepDays).Format("20060102"))
+		migrateAndPruneAppUsageFiles(s.hncDir, tzlocal.CivilDate(now, -appUsageKeepDays).Format("20060102"))
 	}
 }
 
@@ -712,7 +713,7 @@ func (s *server) AppUsageLoop(stop <-chan struct{}) {
 	last := time.Now()
 	lastFlush := last
 	if clockSane(s.hncDir, last) {
-		migrateAndPruneAppUsageFiles(s.hncDir, last.AddDate(0, 0, -appUsageKeepDays).Format("20060102"))
+		migrateAndPruneAppUsageFiles(s.hncDir, tzlocal.CivilDate(last, -appUsageKeepDays).Format("20060102"))
 	}
 	fgSt.load(s.hncDir, last)  // DPI v2: 载入今天已有的前台时间线
 	setStartupHMMDir(s.hncDir) // v5.27 T4: 前台 HMM 读本目录的启动事件(startup_fp.go)
@@ -817,7 +818,7 @@ func (s *server) apiAppUsage(w http.ResponseWriter, r *http.Request) {
 	srcAgg := newAppUsageSrcAgg() // v6.x DPI v2: 指纹/用户纠正字节(fp_learn.go)
 	since := ""
 	for i := days - 1; i >= 0; i-- {
-		date := now.AddDate(0, 0, -i).Format("20060102")
+		date := tzlocal.CivilDate(now, -i).Format("20060102")
 		d := hist.day(s, date, now)
 		if d == nil {
 			continue

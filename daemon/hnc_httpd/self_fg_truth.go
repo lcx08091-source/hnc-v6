@@ -26,6 +26,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"hnc.io/dpid/tzlocal"
 )
 
 const (
@@ -238,7 +240,7 @@ func appendSelfFG(hncDir string, t time.Time, rec selfFGRecord) error {
 // sweepSelfFG 删除 7 天前的 self_fg.*.jsonl(同时覆盖 data/self_studio/ 与旧版 run/)。
 // 只删自己前缀 + 标准日期名的文件, 绝不碰别人的东西。读目录失败 / 删除失败都静默。
 func sweepSelfFG(hncDir string, now time.Time) {
-	cutoff := now.AddDate(0, 0, -selfFGRetainDays).Format("20060102")
+	cutoff := tzlocal.CivilDate(now.Local(), -selfFGRetainDays).Format("20060102")
 	for _, dir := range selfStudioScanDirs(hncDir) {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -318,11 +320,13 @@ type selfFGSummary struct {
 func summarizeSelfFG(hncDir string, now time.Time) selfFGSummary {
 	var sum selfFGSummary
 	sum.Source = "none"
-	cutoff := now.Add(-24 * time.Hour).Unix()
-	// 扫最近两天的文件(跨零点时 24 小时窗口会横跨两个日期文件)。
-	for _, day := range []string{now.AddDate(0, 0, -1).Local().Format("20060102"), now.Local().Format("20060102")} {
+	cutoff := now.Add(-24 * time.Hour)
+	// 连续 24 小时可能横跨三个日期文件。按墙钟日期选文件，再按时间戳筛选。
+	last := tzlocal.CivilDate(now.Local(), 0)
+	for date := tzlocal.CivilDate(cutoff.Local(), 0); !date.After(last); date = date.AddDate(0, 0, 1) {
+		day := date.Format("20060102")
 		for _, rec := range readSelfFGRecordsForDay(hncDir, day) {
-			if rec.Ts < cutoff {
+			if rec.Ts < cutoff.Unix() || rec.Ts > now.Unix() {
 				continue
 			}
 			sum.Switches24h++
