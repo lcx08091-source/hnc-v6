@@ -510,30 +510,54 @@ var (
 )
 
 type webuiBoundaryEntry struct {
-	at                time.Time
-	downSet           map[string]bool
-	upSet             map[string]bool
-	configuredHotspot string
-	ifaces            []webuiIfaceInfo
-	downV4            []*net.IPNet
-	downV6            []*net.IPNet
-	explicitIdle      bool
+	at           time.Time
+	downSet      map[string]bool
+	upSet        map[string]bool
+	files        webuiBoundaryFiles
+	sawState     bool
+	sawEvidence  bool
+	validUntil   time.Time
+	ifaces       []webuiIfaceInfo
+	downV4       []*net.IPNet
+	downV6       []*net.IPNet
+	explicitIdle bool
 }
 
 const webuiIfaceDetectMaxAge = 3 * time.Minute
 
-type webuiDetectInfo struct {
-	Iface              string   `json:"iface"`
-	Method             string   `json:"method"`
-	Authoritative      bool     `json:"authoritative"`
-	Wlan0AP            bool     `json:"wlan0_ap"`
-	USBTether          []string `json:"usb_tether"`
-	BTTether           []string `json:"bt_tether"`
-	Upstream           string   `json:"upstream"`
-	TetherUpstream     string   `json:"tether_upstream"`
-	LocalUpstream      string   `json:"local_upstream"`
-	DefaultRouteIfaces []string `json:"default_route_ifaces"`
-	Ts                 int64    `json:"ts"`
+// 文件身份变化使两秒的网卡缓存立即失效。先查直接父目录，不能让
+// 符号链接、管道或已损坏的记录伪装成没有任何热点信息的首装状态。
+type webuiBoundaryFiles [5]os.FileInfo
+
+func webuiBoundarySources(hncDir string) (files webuiBoundaryFiles, ok bool) {
+	run := filepath.Join(hncDir, "run")
+	if err := backupDirCheck(run, false); err != nil {
+		return files, os.IsNotExist(err)
+	}
+	for i, name := range []string{"hnc_state", "iface_detect.json", "hotspot_iface", "iface.cache", "wan_iface"} {
+		st, err := os.Lstat(filepath.Join(run, name))
+		if os.IsNotExist(err) {
+			continue
+		}
+		limit := int64(128)
+		if name == "iface_detect.json" {
+			limit = 256 << 10
+		}
+		files[i] = st
+		if err != nil || !st.Mode().IsRegular() || st.Size() > limit {
+			return files, false
+		}
+	}
+	return files, true
+}
+
+func (f webuiBoundaryFiles) same(other webuiBoundaryFiles) bool {
+	for i, file := range f {
+		if !sameStatusFile(file, other[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func isExplicitIdleStateLine(upper string) bool {
@@ -545,138 +569,101 @@ func isExplicitIdleStateLine(upper string) bool {
 	return false
 }
 
-func readWebUIIfaceDetect(hncDir string, now time.Time) (webuiDetectInfo, bool) {
-	var d webuiDetectInfo
-	p := filepath.Join(hncDir, "run", "iface_detect.json")
-	st, err := os.Stat(p)
-	if err != nil || st.IsDir() {
-		return d, false
-	}
-	b, err := os.ReadFile(p)
-	if err != nil || json.Unmarshal(b, &d) != nil || !ifaceNameOK(d.Iface) {
-		return webuiDetectInfo{}, false
-	}
-	fresh := false
-	if d.Ts > 0 {
-		age := now.Unix() - d.Ts
-		fresh = age >= -60 && age <= int64(webuiIfaceDetectMaxAge/time.Second)
-	} else {
-		fresh = now.Sub(st.ModTime()) <= webuiIfaceDetectMaxAge
-	}
-	return d, fresh
+func readWebUIIfaceDetect(hncDir string, now time.Time) (liveRouteHints, bool) {
+	return readRouteHints(hncDir, now, webuiIfaceDetectMaxAge)
 }
 
 func loadWebUIBoundary(hncDir string) webuiBoundaryEntry {
-	webuiBoundaryMu.Lock()
-	if e, ok := webuiBoundarySnap[hncDir]; ok && webuiBoundaryTTL > 0 && time.Since(e.at) <= webuiBoundaryTTL {
-		webuiBoundaryMu.Unlock()
-		return e
-	}
-	webuiBoundaryMu.Unlock()
-
+	files, safe := webuiBoundarySources(hncDir)
 	now := time.Now()
-	downSet := map[string]bool{}
-	upSet := map[string]bool{}
-	activeStateSet := map[string]bool{}
-	explicitIdle := false
-
-	if b, err := os.ReadFile(filepath.Join(hncDir, "run", "hnc_state")); err == nil {
-		for _, ln := range strings.Split(string(b), "\n") {
-			ln = strings.TrimSpace(ln)
-			if ln == "" {
-				continue
-			}
-			upper := strings.ToUpper(ln)
-			if strings.HasPrefix(upper, "ACTIVE:") {
-				if v := strings.TrimSpace(ln[len("ACTIVE:"):]); v != "" && ifaceNameOK(v) {
-					activeStateSet[v] = true
-					explicitIdle = false
-				}
-			} else if isExplicitIdleStateLine(upper) {
-				for k := range activeStateSet {
-					delete(activeStateSet, k)
-				}
-				explicitIdle = true
-			}
+	webuiBoundaryMu.Lock()
+	prev, cached := webuiBoundarySnap[hncDir]
+	webuiBoundaryMu.Unlock()
+	if safe && cached && webuiBoundaryTTL > 0 && now.Sub(prev.at) <= webuiBoundaryTTL &&
+		(prev.validUntil.IsZero() || now.Before(prev.validUntil)) && files.same(prev.files) {
+		return prev
+	}
+	// 成功观察后状态消失时保持拒绝，等待状态恢复。干净首装仍使用原 ACL。
+	sawState := prev.sawState || files[0] != nil
+	sawEvidence := prev.sawEvidence || !safe || !files.same(webuiBoundaryFiles{})
+	state := readLiveHotspotState(hncDir)
+	explicitIdle := !safe || state.invalid || state.off != "" || sawState && state.iface == ""
+	downSet, upSet := map[string]bool{}, map[string]bool{}
+	var validUntil time.Time
+	expire := func(at time.Time) {
+		if deadline := at.Add(webuiIfaceDetectMaxAge); validUntil.IsZero() || deadline.Before(validUntil) {
+			validUntil = deadline
 		}
 	}
-	readFirstIface := func(rel string) string {
-		b, err := os.ReadFile(filepath.Join(hncDir, rel))
-		if err != nil {
+	// 旧提示没有时间戳，只在主状态和新探测文件都未发布时补充热点名。
+	readHint := func(name string, st os.FileInfo) string {
+		if st == nil {
 			return ""
 		}
-		v := strings.TrimSpace(strings.SplitN(string(b), "\n", 2)[0])
-		if v != "" && ifaceNameOK(v) {
-			return v
+		if age := now.Sub(st.ModTime()); age < -time.Minute || age > webuiIfaceDetectMaxAge {
+			return ""
 		}
-		return ""
+		b, _, err := readRegularSnapshot(filepath.Join(hncDir, "run", name), st, 128)
+		v := strings.TrimSpace(string(b))
+		if err != nil || !isValidHotspotIfaceName(v) {
+			return ""
+		}
+		expire(st.ModTime())
+		return v
 	}
 
 	det, detFresh := readWebUIIfaceDetect(hncDir, now)
-
-	addCandidateDown := func(v string) {
-		v = strings.TrimSpace(v)
-		if v == "" || !ifaceNameOK(v) || v == "wlan0" {
+	if detFresh {
+		expire(det.observedAt)
+	}
+	upCandidates := []string{det.Upstream, det.TetherUpstream, det.LocalUpstream, readHint("wan_iface", files[4])}
+	for _, up := range append(upCandidates, det.DefaultRouteIfaces...) {
+		up = strings.TrimSpace(up)
+		if isValidHotspotIfaceName(up) {
+			upSet[up] = true
+			upSet[strings.TrimPrefix(up, "v4-")] = true
+		}
+	}
+	addDown := func(v string) {
+		if !isValidHotspotIfaceName(v) || v == "lo" || isCellIface(v) || isVPNIface(v) || strings.HasPrefix(v, "clat") || strings.HasPrefix(v, "v4-") || upSet[v] {
 			return
 		}
 		downSet[v] = true
 	}
-
 	if !explicitIdle {
-		for v := range activeStateSet {
-			addCandidateDown(v)
+		switch {
+		case state.iface != "":
+			// 当代 ACTIVE 只指明一个热点，不能把上一代缓存的副 STA 一并授权。
+			addDown(state.iface)
+		case detFresh && det.Method != "none":
+			if det.Iface != "wlan0" || det.Wlan0AP {
+				addDown(det.Iface)
+			}
+			if det.Wlan0AP && det.Iface == "" {
+				addDown("wlan0")
+			}
+		case files[1] == nil:
+			primary, cache := readHint("hotspot_iface", files[2]), readHint("iface.cache", files[3])
+			if primary == "" {
+				primary = cache
+			}
+			if primary != "wlan0" && (cache == "" || cache == primary) {
+				addDown(primary)
+			}
 		}
-		addCandidateDown(readFirstIface(filepath.Join("run", "hotspot_iface")))
-		addCandidateDown(readFirstIface(filepath.Join("run", "iface.cache")))
-		addCandidateDown(det.Iface)
-		for _, u := range det.USBTether {
-			addCandidateDown(u)
-		}
-		for _, bt := range det.BTTether {
-			addCandidateDown(bt)
-		}
-
-		// 单芯片机型 wlan0 严格活跃热点态门控:
-		// 仅当未处于显式空闲/待命态、未被最新探测指认为上游 STA, 且满足
-		// hnc_state == "ACTIVE:wlan0" 或新鲜 iface_detect.json 明确 wlan0_ap == true 时才视为下游口。
-		wlan0DetectedAsUpstream := false
-		if detFresh && !det.Wlan0AP {
-			for _, u := range append([]string{det.Upstream, det.TetherUpstream, det.LocalUpstream}, det.DefaultRouteIfaces...) {
-				if strings.TrimSpace(u) == "wlan0" {
-					wlan0DetectedAsUpstream = true
-					break
+		if detFresh && (state.iface == "" || det.Iface == "" || state.iface == det.Iface) {
+			for _, usb := range det.USBTether {
+				if hncUSBTetherRE.MatchString(usb) {
+					addDown(usb)
+				}
+			}
+			for _, bt := range det.BTTether {
+				if hncBTTetherRE.MatchString(bt) {
+					addDown(bt)
 				}
 			}
 		}
-		if !wlan0DetectedAsUpstream && (activeStateSet["wlan0"] || (detFresh && det.Wlan0AP)) {
-			downSet["wlan0"] = true
-		}
 	}
-
-	upCandidates := []string{
-		det.Upstream,
-		det.TetherUpstream,
-		det.LocalUpstream,
-		readFirstIface(filepath.Join("run", "wan_iface")),
-	}
-	upCandidates = append(upCandidates, det.DefaultRouteIfaces...)
-	for _, up := range upCandidates {
-		up = strings.TrimSpace(up)
-		if up != "" && ifaceNameOK(up) && !downSet[up] {
-			upSet[up] = true
-		}
-	}
-
-	configuredHotspot := ""
-	if b, err := os.ReadFile(filepath.Join(hncDir, "data", "rules.json")); err == nil {
-		var m map[string]interface{}
-		if json.Unmarshal(b, &m) == nil {
-			if v, ok := m["hotspot_iface"].(string); ok {
-				configuredHotspot = strings.TrimSpace(v)
-			}
-		}
-	}
-
 	ifaces := webuiListIfaces()
 	var downV4, downV6 []*net.IPNet
 	for _, ifi := range ifaces {
@@ -696,16 +683,30 @@ func loadWebUIBoundary(hncDir string) webuiBoundaryEntry {
 	}
 
 	e := webuiBoundaryEntry{
-		at:                now,
-		downSet:           downSet,
-		upSet:             upSet,
-		configuredHotspot: configuredHotspot,
-		ifaces:            ifaces,
-		downV4:            downV4,
-		downV6:            downV6,
-		explicitIdle:      explicitIdle,
+		at:           now,
+		downSet:      downSet,
+		upSet:        upSet,
+		files:        files,
+		sawState:     sawState,
+		sawEvidence:  sawEvidence,
+		validUntil:   validUntil,
+		ifaces:       ifaces,
+		downV4:       downV4,
+		downV6:       downV6,
+		explicitIdle: explicitIdle,
+	}
+	// 枚举网卡期间若正好切换代次，本次拒绝且不缓存混合结果。
+	if after, ok := webuiBoundarySources(hncDir); !safe || !ok || !files.same(after) {
+		e = webuiBoundaryEntry{explicitIdle: true, sawState: sawState || after[0] != nil, sawEvidence: true}
 	}
 	webuiBoundaryMu.Lock()
+	// 另一读取者可能在枚举期间看到了有效或损坏的运行状态。
+	latest := webuiBoundarySnap[hncDir]
+	e.sawEvidence = e.sawEvidence || latest.sawEvidence
+	e.sawState = e.sawState || latest.sawState
+	if e.sawState && e.files[0] == nil {
+		e.explicitIdle = true
+	}
 	if len(webuiBoundarySnap) > 16 {
 		webuiBoundarySnap = map[string]webuiBoundaryEntry{}
 	}
@@ -765,7 +766,7 @@ func webuiRemoteBoundaryAllowed(hncDir string, client net.IP, dstLocal net.IP) b
 				hitUp = true
 			}
 		}
-		if hitUp && !hitDown {
+		if hitUp || b.sawEvidence && !hitDown {
 			return false
 		}
 	}
@@ -776,7 +777,7 @@ func webuiRemoteBoundaryAllowed(hncDir string, client net.IP, dstLocal net.IP) b
 
 	hasActiveDown := len(b.downV4) > 0 || len(b.downV6) > 0
 	if !hasActiveDown {
-		return true
+		return !b.sawEvidence
 	}
 
 	if v4 := client.To4(); v4 != nil {
