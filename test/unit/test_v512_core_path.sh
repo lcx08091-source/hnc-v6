@@ -40,33 +40,42 @@ TCM="$HNC_REPO_ROOT/bin/tc_manager.sh"
 tcm() {
     HNC_DIR="$HNC_TEST_DIR" sh "$TCM" "$@"
 }
-TC_TREE="qdisc htb 1: root refcnt 2 r2q 10 default 0x9999
-class htb 1:1 root rate 1Gbit ceil 1Gbit
-class htb 1:9999 parent 1:1 leaf 9999: prio 0 rate 1Gbit"
+. "$HNC_REPO_ROOT/test/fixtures/tc_env.sh"
 
 test_start "set_limit mark_id=1: 设备 class 用 1:100, 不碰父类 1:1"
-mock_setup
-mock_set_stdout tc "$TC_TREE"
+tc_state_env
+echo 100 > "$HNC_DIR/tc-cid"
+rm -f "$HNC_DIR"/tc-*.rate "$HNC_DIR"/tc-*.leaf
 tcm set_limit wlan2 1 10 0 192.168.43.5 >/dev/null 2>&1
-assert_mock_called "classid 1:100 htb" "mid=1 应映射到 class 1:100" && \
+assert_exit_zero "$?" && assert_mock_called "classid 1:100 htb" "mid=1 应映射到 class 1:100" && \
     assert_mock_not_called "classid 1:1 htb" "绝不能改写父类 1:1" && \
     assert_mock_called "handle 0x00810000/0x00ff0000 fw" "fwmark 使用正交掩码 0x00810000/0x00ff0000" && \
     assert_mock_called "prio 101 u32" "u32 优先级仍按 mark_id=1 → 101" && test_pass
 mock_teardown
 
 test_start "set_limit mark_id=1 清限速: 不得把父类 1:1 复位成 1000mbit"
-mock_setup
-mock_set_stdout tc "$TC_TREE"
+tc_state_env
+echo 100 > "$HNC_DIR/tc-cid"
+echo 100 > "$HNC_DIR/run/tc_class_owned_wlan2.5.100"
+echo 100 > "$HNC_DIR/run/tc_class_owned_ifb0.6.100"
 tcm set_limit wlan2 1 0 0 192.168.43.5 >/dev/null 2>&1
-assert_mock_not_called "classid 1:1 htb" "清限速不能改父类 1:1" && test_pass
+assert_exit_zero "$?" && assert_mock_not_called "classid 1:1 htb" "清限速不能改父类 1:1" && test_pass
 mock_teardown
 
 # ═══ remove_device 不得误删 mark_id+1 设备的 u32 filter ═══════
 test_start "remove mark_id=5: 只删 prio 105, 不碰 mark_id=6 的 prio 106"
-mock_setup
+tc_state_env
+cat > "$HNC_DIR/tc-wlan2.filters" <<'EOF'
+filter protocol ip pref 105 u32 fh 800::805 flowid 1:5
+  match c0a82b05/ffffffff at 16
+filter protocol ip pref 106 u32 fh 801::806 flowid 1:6
+  match c0a82b06/ffffffff at 16
+EOF
 tcm remove wlan2 5 >/dev/null 2>&1
-assert_mock_called "parent 1: prio 105" "应删自己的 prio 105" && \
-    assert_mock_not_called "prio 106" "不能删相邻设备 prio 106" && test_pass
+assert_exit_zero "$?" && \
+    assert_mock_called "parent 1: protocol ip pref 105 handle 800::805 u32" "应按句柄删除自己的 pref 105" && \
+    assert_mock_not_called "pref 106" "不能删相邻设备 pref 106" && \
+    assert_contains "$(cat "$HNC_DIR/tc-wlan2.filters")" "801::806" "相邻设备仍在" && test_pass
 mock_teardown
 
 # ═══ apply_app_limits 不得删除默认类 1:9999(十六进制 0x9999)════
@@ -126,6 +135,7 @@ mock_teardown
 # ═══ cleanup_stale_rules: 持 gate 时 unmark 不得自阻塞 + 离线设备也要 unmark ═══
 test_start "cleanup_stale_rules: 陈旧离线设备的 MARK 规则被真正删除"
 mock_setup
+tc_state_bind "$HNC_TEST_DIR" keep_helpers
 mock_set_exit iptables 1     # 让 ipt_del_all 一次即停(规则"已不存在")
 mock_set_exit ip6tables 1
 echo "wlan2" > "$HNC_TEST_DIR/run/iface.cache"

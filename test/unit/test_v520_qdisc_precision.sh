@@ -288,28 +288,20 @@ assert_eq "" "$bad" "1~100Mbps 不应偏离旧 burst(仅 ±1k 取整差)" && tes
 mock_teardown
 
 test_start "set_limit 下发显式 quantum, ceil=rate"
-mock_setup
-mock_set_stdout tc "$TC_TREE"
+tc_state_env
 tcm set_limit wlan2 5 300 0 192.168.43.5 >/dev/null 2>&1
-assert_mock_called "classid 1:5 htb rate 300000kbit ceil 300000kbit burst 750k cburst 750k quantum 60000" && test_pass
+assert_exit_zero "$?" && \
+    assert_mock_called "classid 1:5 htb rate 300000kbit ceil 300000kbit burst 750k cburst 750k quantum 60000" && test_pass
 mock_teardown
 
 test_start "set_limit: tc 拒绝 quantum 时退回旧参数(不带 quantum)"
-mock_setup
-{
-    printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
-    cat <<'EOF'
-echo "tc|$*" >> "$MOCK_LOG"
-case "$*" in *" quantum "*" 60000"*|*"quantum 60000"*) exit 1 ;; esac
-[ -n "$MOCK_STDOUT_tc" ] && printf '%s\n' "$MOCK_STDOUT_tc"
-exit 0
-EOF
-} > "$MOCK_BIN_DIR/tc"
-chmod +x "$MOCK_BIN_DIR/tc"
-mock_set_stdout tc "$TC_TREE"
+tc_state_env
+touch "$HNC_DIR/tc-wlan2.reject-quantum"
 tcm set_limit wlan2 5 300 0 192.168.43.5 >/dev/null 2>&1; rc=$?
 assert_eq "0" "$rc" "quantum 被拒不能让限速失败" && \
-    assert_mock_called "classid 1:5 htb rate 300000kbit ceil 300000kbit burst 750k cburst 750k" && test_pass
+    assert_mock_called "classid 1:5 htb rate 300000kbit ceil 300000kbit burst 750k cburst 750k quantum 60000" && \
+    assert_eq 1 "$(grep -c 'classid 1:5 htb rate 300000kbit ceil 300000kbit burst 750k cburst 750k$' "$MOCK_LOG")" \
+        "必须真的回退至无 quantum 语法" && test_pass
 mock_teardown
 
 # ─── 校准比例(tc_qos_scale 100/85/75)语义 ──────────────────────

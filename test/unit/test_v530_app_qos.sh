@@ -183,7 +183,9 @@ mock_teardown
 
 test_start "app_qos: 关掉 → 拆子 class / 过滤器 / iptables, 再让 tc_manager 补叶子"
 aq_env; mock_setup
-mock_set_stdout tc "$AQ_CLASS5"
+tc_state_bind "$AQ_TD"
+echo 20Mbit > "$AQ_TD/tc-wlan2.rate"
+rm -f "$AQ_TD/tc-wlan2.leaf"
 printf '%s\n' "$AQ_PLAN" > "$AQ_TD/run/app_qos.plan"
 aq_apply
 : > "$MOCK_LOG"
@@ -203,7 +205,8 @@ mock_teardown
 # v6.2：自动恢复和 API 对应用子树采用相同互斥条件，不能只写上行半程 RTT。
 test_start "app_qos: 开着的设备拒绝两侧 set_delay，set_limit 照改 rate"
 aq_env; mock_setup
-mock_set_stdout tc "$AQ_TREE"
+tc_state_bind "$AQ_TD"
+rm -f "$AQ_TD/tc-wlan2.leaf" "$AQ_TD/tc-ifb0.leaf"
 echo "wlan2 5" > "$AQ_TD/run/app_qos.state"
 HNC_DIR="$AQ_TD" sh "$AQ_TD/bin/tc_manager.sh" set_delay wlan2 5 50 0 0 192.168.43.5 > "$AQ_TD/result" 2>&1
 _delay_rc=$?
@@ -218,6 +221,8 @@ mock_teardown
 
 test_start "app_qos: remove 先拆子 class 再删设备 class"
 aq_env; mock_setup
+tc_state_bind "$AQ_TD"
+for _c in a015 a016 a017; do echo "class htb 1:$_c parent 1:5 rate 1Mbit ceil 3Mbit"; done > "$AQ_TD/tc-wlan2.classes"
 echo "wlan2 5" > "$AQ_TD/run/app_qos.state"
 HNC_DIR="$AQ_TD" sh "$AQ_TD/bin/tc_manager.sh" remove wlan2 5 >/dev/null 2>&1
 _l1=$(grep -n 'class del dev wlan2 classid 1:a015' "$MOCK_LOG" | head -1 | cut -d: -f1)

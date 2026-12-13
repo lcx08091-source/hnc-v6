@@ -459,6 +459,33 @@ tc_device_class_owned() {
 
 # 导出设备实际 police 规则。表头和哈希桶不计作规则。任一优先级混入
 # 未标记的普通 filter、不同协议、不同高位掩码或非源地址匹配即拒绝整组删除。
+# u32 使用四个网络字节序 /32 关键字。压缩或大小写不同的同一地址必须
+# 匹配同一条规则。空字段仅允许连续一处 "::"，混合 IPv4 地址交由上层处理。
+tc_ipv6_key() {
+    case "$1" in ''|*[!a-fA-F0-9:]*|*:::*) return 1 ;; esac
+    awk -v s="$1" '
+        function hex(v) {
+            if(v!~/^[0-9a-f]+$/ || length(v)>4)exit 1
+            return substr("0000",length(v)+1) v
+        }
+        BEGIN{
+            s=tolower(s)
+            p=index(s,"::")
+            if(!p){
+                n=split(s,a,":");if(n!=8)exit 1
+                for(i=1;i<=n;i++)out=out hex(a[i])
+            } else {
+                l=substr(s,1,p-1);r=substr(s,p+2)
+                x=(l==""?0:split(l,a,":"));y=(r==""?0:split(r,b,":"))
+                if(x+y>=8)exit 1
+                for(i=1;i<=x;i++)out=out hex(a[i])
+                for(i=x+y;i<8;i++)out=out "0000"
+                for(i=1;i<=y;i++)out=out hex(b[i])
+            }
+            print out
+        }'
+}
+
 tc_police_rows() {
     local cid=$1 marker=$2 dump=$3 known=""
     case "$cid" in [2-9]|[1-9][0-9]|100) ;; *) return 1 ;; esac

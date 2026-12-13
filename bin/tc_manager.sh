@@ -796,54 +796,114 @@ tc_class_set() {
     return 1
 }
 
-# fw mark filter（备用，prio=1）
+# 设备分类器更新以实际地址、方向、优先级、掩码和目标类为依据。
+# 重放无需删除现有规则；设备换地址时先安装新地址，再按 handle 撤旧。
+tc_ipv4_key() {
+    case "$1" in ''|*[!0-9.]*) return 1 ;; esac
+    printf '%s\n' "$1" | awk -F. '
+        NF!=4 {exit 1}
+        {for(i=1;i<=4;i++)if($i!~/^[0-9]+$/||$i>255||$i~/^0[0-9]/)exit 1
+         printf "%02x%02x%02x%02x\n",$1,$2,$3,$4}'
+}
+
+tc_fw_state() {
+    local dev=$1 mark=$2 cid=$3 dump
+    dump=$(tc filter show dev "$dev" parent 1: 2>/dev/null) || return 2
+    printf '%s\n' "$dump" | awk -v sig="$mark/$DEV_MARK_MASK" -v flow="1:$cid" '
+        BEGIN{gsub(/0x0+/,"0x",sig)}
+        $1=="filter" && / fw /{
+            p="";h="";pr="";c=""
+            for(i=2;i<NF;i++){
+                if($i=="pref"||$i=="prio")p=$(i+1)
+                if($i=="protocol")pr=$(i+1)
+                if($i=="handle")h=tolower($(i+1))
+                if($i=="flowid"||$i=="classid")c=$(i+1)
+            }
+            gsub(/0x0+/,"0x",h)
+            if((p!=1&&p!=3) || h!=sig)next
+            if(c!=flow){bad=1;next}
+            if(p==1&&(pr=="ip"||pr=="all"))v4=1
+            if(p==3&&pr=="ipv6" || p==1&&pr=="all")v6=1
+        }
+        END{if(bad)exit 2; print (v4 ? "4" : "") (v6 ? "6" : "")}'
+}
+
 tc_filter_fw_set() {
-    local dev=$1 mark=$2 flowid=$3
-    local handle_spec="${mark}/${DEV_MARK_MASK}"
-    if [ -z "$HNC_TEST_MODE" ]; then
-        tc filter del dev "$dev" parent 1: protocol all pref "$FILTER_PRIO_FW" handle "$handle_spec" fw 2>/dev/null || true
-        tc filter del dev "$dev" parent 1: protocol ip pref "$FILTER_PRIO_FW" handle "$handle_spec" fw 2>/dev/null || true
-        tc filter del dev "$dev" parent 1: protocol ipv6 pref 3 handle "$handle_spec" fw 2>/dev/null || true
-        if tc filter add dev "$dev" parent 1: protocol all pref "$FILTER_PRIO_FW" handle "$handle_spec" fw flowid "$flowid" 2>/dev/null; then
-            return 0
-        fi
-        tc filter add dev "$dev" parent 1: protocol ip pref "$FILTER_PRIO_FW" handle "$handle_spec" fw flowid "$flowid" 2>/dev/null || return 1
-        tc filter add dev "$dev" parent 1: protocol ipv6 pref 3 handle "$handle_spec" fw flowid "$flowid" 2>/dev/null || true
+    local dev=$1 mark=$2 cid=$3 state
+    state=$(tc_fw_state "$dev" "$mark" "$cid") || return 2
+    [ "$state" != 46 ] || return 0
+    if [ -z "$state" ] && tc filter add dev "$dev" parent 1: protocol all pref "$FILTER_PRIO_FW" \
+        handle "$mark/$DEV_MARK_MASK" fw flowid "1:$cid" 2>/dev/null; then
+        [ "$(tc_fw_state "$dev" "$mark" "$cid")" = 46 ] || return 2
         return 0
     fi
-    tc filter del dev "$dev" parent 1: protocol all pref "$FILTER_PRIO_FW" handle "$handle_spec" fw 2>/dev/null || true
-    if tc filter add dev "$dev" parent 1: protocol all pref "$FILTER_PRIO_FW" handle "$handle_spec" fw \
-        flowid "$flowid" 2>/dev/null; then
-        return 0
+    if [ "$state" != 4 ]; then
+        tc filter add dev "$dev" parent 1: protocol ip pref "$FILTER_PRIO_FW" handle "$mark/$DEV_MARK_MASK" \
+            fw flowid "1:$cid" 2>/dev/null || return 1
     fi
-    log_error "fw filter add failed on $dev mark=$handle_spec flowid=$flowid"
-    return 1
+    if [ "$state" != 6 ]; then
+        tc filter add dev "$dev" parent 1: protocol ipv6 pref 3 handle "$mark/$DEV_MARK_MASK" \
+            fw flowid "1:$cid" 2>/dev/null || return 1
+    fi
+    [ "$(tc_fw_state "$dev" "$mark" "$cid")" = 46 ] || return 2
 }
 
-# u32 dst IP filter（下载方向：热点→设备，按 dst IP 分类）
-# 关键：不依赖 iptables mark，捕获所有协议（TCP/UDP/QUIC）
-# v3.3.4：删除了原 IPv6 u32 分支——原代码用 $ip（IPv4 地址）做 "ip6 dst $ip/128"
-#         永远不可能匹配，是静默失败的死代码。IPv6 流量现在完全靠 fw mark filter
-#         （由 tc_filter_fw_set 注册）配合 iptables_manager.sh 的 CONNMARK 路径分类。
-tc_filter_u32_dst() {
-    local dev=$1 prio=$2 ip=$3 flowid=$4
-    [ -z "$ip" ] && return 0
-    tc filter del dev "$dev" parent 1: prio "$prio" 2>/dev/null || true
-    tc filter add dev "$dev" parent 1: protocol ip prio "$prio" u32 \
-        match ip dst "$ip/32" flowid "$flowid" 2>/dev/null \
-        && log "u32 dst $ip → $flowid on $dev"
+tc_u32_ip_rows() {
+    local dev=$1 prio=$2 cid=$3 direction=$4 dump off=16
+    [ "$direction" != src ] || off=12
+    dump=$(tc filter show dev "$dev" parent 1: 2>/dev/null) || return 2
+    printf '%s\n' "$dump" | awk -v prio="$prio" -v c="1:$cid" -v off="$off" '
+        function finish(){
+            if(!picked || h=="")return
+            if(h!~/^[[:xdigit:]]+::[[:xdigit:]]+$/ || n!=1 || !key || target!=c)bad=1
+            else print h,key
+        }
+        $1=="filter"{
+            finish()
+            pr="";kind="";p="";h="";target="";key="";n=0;chain=0
+            for(i=2;i<=NF;i++){
+                if($i=="pref"||$i=="prio")p=$(i+1)
+                if($i=="protocol")pr=$(i+1)
+                if($i=="u32")kind=$i
+                if($i=="fh")h=$(i+1)
+                if($i=="flowid"||$i=="classid")target=$(i+1)
+                if($i=="chain")chain=$(i+1)
+            }
+            picked=(p==prio)
+            if(picked && (kind!="u32"||pr!="ip"||chain!=0))bad=1
+            if(/ ht divisor /)h=""
+        }
+        picked && $1=="match"{
+            split(tolower($2),a,"/");n++
+            if(length(a[1])==8 && a[1]~/^[0-9a-f]+$/ && a[2]=="ffffffff" && $3=="at" && $4==off)key=a[1]
+        }
+        picked && /police|mirred|action order/{bad=1}
+        END{finish(); if(bad)exit 2}'
 }
 
-# u32 src IP filter（上传方向：设备→ifb0，按 src IP 分类）
-# 核心修复：替代 fw mark，解决 mirred redirect 时序问题
-# v3.3.4：同样删除了假的 IPv6 分支
-tc_filter_u32_src() {
-    local dev=$1 prio=$2 ip=$3 flowid=$4
-    [ -z "$ip" ] && return 0
-    tc filter del dev "$dev" parent 1: prio "$prio" 2>/dev/null || true
-    tc filter add dev "$dev" parent 1: protocol ip prio "$prio" u32 \
-        match ip src "$ip/32" flowid "$flowid" 2>/dev/null \
-        && log "u32 src $ip → $flowid on $dev"
+tc_filter_u32_set() {
+    local dev=$1 prio=$2 ip=$3 cid=$4 direction=$5 key rows h addr kept=0 changed=0
+    key=$(tc_ipv4_key "$ip") || return 2
+    rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") || return 2
+    if ! printf '%s\n' "$rows" | awk -v k="$key" '$2==k{ok=1} END{exit !ok}'; then
+        tc filter add dev "$dev" parent 1: protocol ip prio "$prio" u32 \
+            match ip "$direction" "$ip/32" flowid "1:$cid" 2>/dev/null || return 1
+        rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") || return 2
+        printf '%s\n' "$rows" | awk -v k="$key" '$2==k{ok=1} END{exit !ok}' || return 2
+    fi
+    while read -r h addr; do
+        [ -n "$addr" ] || continue
+        if [ "$addr" = "$key" ] && [ "$kept" = 0 ]; then kept=1; continue; fi
+        tc filter del dev "$dev" parent 1: protocol ip pref "$prio" handle "$h" u32 2>/dev/null || return 2
+        changed=1
+    done <<EOF
+$rows
+EOF
+    if [ "$changed" = 1 ]; then
+        rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") || return 2
+        printf '%s\n' "$rows" | awk -v k="$key" '$2==k{ok++} END{exit !(ok==1&&NR==1)}' || return 2
+    fi
+    return 0
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -905,60 +965,21 @@ ensure_device_class() {
     # v3.3.6 的 del+add 是为了刷新 cburst, 但在 ColorOS oplus_netd 接管 root htb
     # 时会出现 del 成功、add 失败的破坏性中间态。tc class change 可以原地刷新
     # rate/burst/cburst, 不触碰子 qdisc 和 filter, 是这里唯一安全的幂等路径。
-    local class_line saved_rate="" class_present=0
+    local class_line idx
+    idx=$(tc_ifindex "$dev") || return 1
+    if [ "$dev" != "$IFB_IFACE" ]; then tc_register_dev "$dev" || return 1; fi
     class_line=$(tc_class_line "$dev" "$class_id") || return 1
-    if [ -n "$class_line" ]; then
-        class_present=1
-        saved_rate=$(printf '%s\n' "$class_line" | awk '{for(i=4;i<NF;i++) if($i=="rate"){print $(i+1);exit}}')
+    if [ -z "$class_line" ]; then
+        if [ "$dev" != "$IFB_IFACE" ]; then ensure_egress_htb_ready "$dev" ensure_device_class || return 1; fi
+        [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+        tc class add dev "$dev" parent 1:1 classid "1:$class_id" htb rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" \
+            burst 200k cburst 200k 2>/dev/null || return 1
+        tc_class_owner "$dev" "$class_id" add || return 1
     fi
-
-    # 2. class 生命周期: 已存在就 change, 不存在才 add。绝不在 ensure 路径 del class。
-    local use_rate="${saved_rate:-$DEFAULT_RATE}"
-    local use_burst; use_burst=$(qos_class_burst_for_rate "$use_rate")
-    if [ "$class_present" = 1 ] && { [ "${4:-}" = keep_rate ] || [ -z "$saved_rate" ]; }; then
-        # 调整弱网只改叶子。部分 ROM 的 tc 不支持 classid 查询，读不到
-        # rate 时强刷 DEFAULT_RATE 会把既有限速意外重置为 1000 Mbit。
-        :
-    elif [ "$class_present" = "1" ]; then
-        if tc class change dev "$dev" parent 1:1 classid "1:$class_id" \
-            htb rate "$use_rate" ceil "$use_rate" burst "$use_burst" cburst "$use_burst" 2>/dev/null; then
-            log "  Updated class 1:$class_id on $dev (rate=$use_rate, no rebuild)"
-        else
-            # hotfix17.4: root qdisc may have been restored to mq after class was
-            # observed. Rebuild HTB once and retry before failing.
-            if [ "$dev" != "$IFB_IFACE" ] && ensure_egress_htb_ready "$dev" "ensure_device_class_change" && \
-                tc class change dev "$dev" parent 1:1 classid "1:$class_id" \
-                    htb rate "$use_rate" ceil "$use_rate" burst "$use_burst" cburst "$use_burst" 2>/dev/null; then
-                log "  Updated class 1:$class_id on $dev after HTB self-heal"
-            else
-                log_error "ensure_device_class: class change failed dev=$dev class=1:$class_id (kept existing class, no del+add)"
-                return 1
-            fi
-        fi
-    else
-        if [ "$dev" != "$IFB_IFACE" ]; then
-            ensure_egress_htb_ready "$dev" "ensure_device_class" || return 1
-        fi
-        if tc class add dev "$dev" parent 1:1 classid "1:$class_id" \
-            htb rate "$use_rate" ceil "$use_rate" burst "$use_burst" cburst "$use_burst" 2>/dev/null; then
-            tc_class_owner "$dev" "$class_id" add
-            log "  Created class 1:$class_id on $dev (rate=$use_rate)"
-        else
-            if [ "$dev" != "$IFB_IFACE" ] && ensure_egress_htb_ready "$dev" "ensure_device_class_retry" && \
-                tc class add dev "$dev" parent 1:1 classid "1:$class_id" \
-                    htb rate "$use_rate" ceil "$use_rate" burst "$use_burst" cburst "$use_burst" 2>/dev/null; then
-                tc_class_owner "$dev" "$class_id" add
-                log "  Created class 1:$class_id on $dev after HTB self-heal"
-            else
-                log_error "ensure_device_class: class add failed dev=$dev class=1:$class_id"
-                return 1
-            fi
-        fi
-    fi
-
-    # 3. leaf qdisc: v5.3 adds optional SQM leaf for delay-free classes.
-    # Existing active netem must be preserved; real delay/jitter/loss still wins over SQM.
-    # v5.30 T4: 应用感知 QoS 开着的设备, 叶子在 3 个子 class 上(apply_app_qos.sh), 这里不动。
+    tc_device_class_owned "$dev" "$class_id" || {
+        log_error "class 1:$class_id on $dev has no verified owner"
+        return 1
+    }
     local leaf_kind; leaf_kind=$(sqm_preferred_leaf)
     if [ "${4:-}" = keep_rate ]; then
         : # 由弱网更新流程操作叶子
@@ -992,26 +1013,18 @@ ensure_device_class() {
         fi
     fi
 
-    # 4. 创建 u32 filter (若有 IP)
-    # rc30.13.1 fix: 上一版续行 `（若有 IP）` 没有 `#` 前缀, shell 把中文括号
-    # 当成命令执行, 每次 ensure_device_class 都报 command not found 污染 stderr.
-    # 还活着是因为没开 set -e. 合并进上一行注释即可.
-    local u32_ok=0
+    local u32_ok=0 rc=0
     if [ -n "$ip" ] && [ "$ip" != "-" ] && [ "${ip#*:}" = "$ip" ]; then
-        if [ "$direction" = "src" ]; then
-            tc_filter_u32_src "$dev" "$prio" "$ip" "1:$class_id" && u32_ok=1 || \
-                log_error "ensure_device_class: u32 src filter failed dev=$dev ip=$ip class=1:$class_id"
-        else
-            tc_filter_u32_dst "$dev" "$prio" "$ip" "1:$class_id" && u32_ok=1 || \
-                log_error "ensure_device_class: u32 dst filter failed dev=$dev ip=$ip class=1:$class_id"
-        fi
+        tc_filter_u32_set "$dev" "$prio" "$ip" "$class_id" "$direction" || rc=$?
+        if [ "$rc" = 2 ]; then return 1; fi
+        [ "$rc" != 0 ] || u32_ok=1
     fi
-
-    # 5. 创建 fw 备用 filter。若没有 IP/u32,fw filter 是唯一分类路径,失败必须上报。
-    if ! tc_filter_fw_set "$dev" "$mark" "1:$class_id"; then
-        [ "$u32_ok" = "1" ] || return 1
-    fi
-    return 0
+    # IFB 的转发先于 PREROUTING，单独 fw 无法证明上传已进入该设备类。
+    if [ "$dev" = "$IFB_IFACE" ] && [ "$u32_ok" != 1 ]; then return 1; fi
+    rc=0
+    tc_filter_fw_set "$dev" "$mark" "$class_id" || rc=$?
+    if [ "$rc" != 0 ] && { [ "$rc" != 1 ] || [ "$u32_ok" != 1 ]; }; then return 1; fi
+    [ "$idx" = "$(tc_ifindex "$dev")" ]
 }
 
 # 仅修改 class 的 rate/ceil/burst（不动 leaf qdisc）
@@ -1019,12 +1032,44 @@ ensure_device_class() {
 # v5.20: 可选第 5 参数 quantum。先带 quantum 下发; 个别魔改 tc 不认 quantum 时
 # 退回旧参数(不带 quantum), 绝不因为 quantum 让限速整体失败。ceil 恒 = rate(硬上限)。
 set_rate_only() {
-    local dev=$1 class_id=$2 rate=$3 burst=$4 quantum=${5:-}
-    if [ -n "$quantum" ]; then
-        tc_class_set "$dev" 1:1 "1:$class_id" rate "$rate" ceil "$rate" burst "$burst" cburst "$burst" quantum "$quantum" && return 0
-        log "set_rate_only: quantum $quantum rejected on $dev 1:$class_id; retry without quantum"
+    local dev=$1 class_id=$2 rate=$3 burst=$4 quantum=${5:-} idx line
+    idx=$(tc_ifindex "$dev") || return 1
+    set -- class change dev "$dev" parent 1:1 classid "1:$class_id" htb rate "$rate" ceil "$rate" burst "$burst" cburst "$burst"
+    if [ -z "$quantum" ] || ! tc "$@" quantum "$quantum" 2>/dev/null; then
+        # Android 各版 tc 对 quantum 的支持不同。仅重试去掉可选参数，不重建类。
+        tc "$@" 2>/dev/null || return 1
     fi
-    tc_class_set "$dev" 1:1 "1:$class_id" rate "$rate" ceil "$rate" burst "$burst" cburst "$burst"
+    line=$(tc_class_line "$dev" "$class_id") || return 1
+    [ "$idx" = "$(tc_ifindex "$dev")" ] && tc_rate_matches "$line" "$rate"
+}
+
+tc_rate_matches() {
+    printf '%s\n' "$1" | awk -v requested="$2" '
+        function bps(s, n){
+            s=tolower(s)
+            if(s!~/^[0-9]+([.][0-9]+)?[kmg]?bit$/)return -1
+            n=s+0
+            if(s~/gbit$/)n*=1000000000
+            else if(s~/mbit$/)n*=1000000
+            else if(s~/kbit$/)n*=1000
+            return n
+        }
+        $1=="class" && $2=="htb" && $4=="parent" && $5=="1:1"{
+            for(i=6;i<NF;i++){
+                if($i=="rate")rate=bps($(i+1))
+                if($i=="ceil")ceil=bps($(i+1))
+            }
+        }
+        END{want=bps(requested);exit !(want>0 && rate==want && ceil==want)}'
+}
+
+tc_reset_rate() {
+    local dev=$1 cid=$2 line
+    line=$(tc_class_line "$dev" "$cid") || return 1
+    [ -n "$line" ] || return 0
+    tc_device_class_owned "$dev" "$cid" || return 1
+    tc_rate_matches "$line" "$DEFAULT_RATE" && return 0
+    set_rate_only "$dev" "$cid" "$DEFAULT_RATE" 200k
 }
 
 # v5.20: 限速参数计算(纯函数, 无 tc 调用), 供 set_limit 与 calc_class_args 自检共用。
@@ -1088,6 +1133,7 @@ netem_snapshot() {
     local dev=$1 cid=$2 cls leaf values delay jitter loss old kind
     cls=$(tc_class_line "$dev" "$cid") || return 2
     [ -n "$cls" ] || { echo absent; return 0; }
+    tc_device_class_owned "$dev" "$cid" || return 2
     leaf=$(tc_leaf "$dev" "$cid") || return 2
     case "$leaf" in
         'qdisc netem '*)
@@ -1309,19 +1355,56 @@ _resolve_mac_by_mid() {
     }'
 }
 
+# 为每个来源地址验证方向、分类器和速率。部分内核禁止 fw，已验证的
+# 按地址匹配可独立生效；反过来仅有 fw 不足以确认热点入口已经打标。
+tc_police_verify() {
+    local iface=$1 idx=$2 cid=$3 marker=$4 expected=$5 rate=$6 dump rows
+    [ "$idx" = "$(tc_ifindex "$iface")" ] || return 1
+    dump=$(tc_ingress_rules "$iface") || return 1
+    rows=$(tc_police_rows "$cid" "$marker" "$dump") || return 1
+    printf '%s\n' "$rows" | awk -v need="$expected" -v kbit="${rate%kbit}" '
+        BEGIN{n=split(need,a," "); for(i=1;i<=n;i++)want[a[i]]=1}
+        NF{
+            unit=tolower($5);sub(/^[0-9.]+/,"",unit)
+            scale=(unit=="bit"?0.001:unit=="kbit"?1:unit=="mbit"?1000:unit=="gbit"?1000000:0)
+            if(!scale||int($5*scale+0.5)!=kbit)bad=1
+            if($3=="u32"){
+                k=$2 "/" $4
+                if(!(k in want) || seen[k]++)bad=1
+            }
+        }
+        END{
+            for(k in want)if(!seen[k])bad=1
+            exit !n||bad
+        }'
+}
+
+tc_add_police() {
+    local iface=$1 parent=$2 pref=$3 proto=$4 marker=$5 kind=$6 rate=$7 burst=$8
+    shift 8
+    # parent 仅来自 _ingress_filter_parent 的固定枚举。
+    tc filter add dev "$iface" $parent protocol "$proto" prio "$pref" "$@" \
+        police rate "$rate" burst "$burst" mtu 65535 drop 2>/dev/null || return 1
+    tc_own_filter "$marker" "$pref $proto $kind" || return 14
+}
+
 set_uplink_police() {
     local iface=$1 class_id=$2 ip=${3:-} rate=$4 hint_mac=${5:-}
-    [ -n "$rate" ] || return 1
+    local idx marker dump expected="" key sources="" failed=0 _hm _rc
+    tc_valid_iface "$iface" && [ "$iface" != "$IFB_IFACE" ] || return 1
+    case "$rate" in *kbit) ;; *) return 1 ;; esac
+    case "${rate%kbit}" in ''|*[!0-9]*|0*) return 1 ;; esac
+    [ "${rate%kbit}" -le 10485760 ] 2>/dev/null || return 1
+    idx=$(tc_ifindex "$iface") || return 1
+    marker="$HNC_DIR/run/tc_police_$iface.$idx.$class_id"
     local _mid; _mid=$(_mark_for_class_id "$class_id")
     local _dmark; _dmark=$(hnc_dev_mark_hex "$_mid") || return 1
     local pburst; pburst=$(police_burst_bytes "$rate")
-    local _ing_parent; _ing_parent=$(_ingress_filter_parent "$iface")
+    local _ing_parent
     local prio=$((INGRESS_POLICE_PRIO_BASE + class_id))
     local prio6=$((INGRESS_POLICE_PRIO_BASE + 5000 + class_id))
     local prio_fw4=$((INGRESS_POLICE_PRIO_BASE + 6000 + class_id))
     local prio_fw6=$((INGRESS_POLICE_PRIO_BASE + 7000 + class_id))
-
-    clear_uplink_police "$iface" "$class_id" "$_ing_parent"
 
     local _ip4="" _mac="" _direct_v6="" _v6 _n6_out _v6_list="" _seen_v6=" "
     case "$ip" in
@@ -1347,13 +1430,11 @@ set_uplink_police() {
         done
     fi
 
-    local _any_ok=0
     if [ -n "$_ip4" ]; then
-        # shellcheck disable=SC2086
-        tc filter add dev "$iface" $_ing_parent protocol ip prio "$prio" u32             match ip src "$_ip4/32" police rate "$rate" burst "$pburst" mtu 65535 drop 2>/dev/null && _any_ok=1
+        key=$(tc_ipv4_key "$_ip4") || return 1
+        expected="ip/$key"
     fi
-
-    # 解析该客户端 MAC 并为所有全局单播 IPv6 邻居挂载 u32 ip6 src police
+    if [ -n "$_direct_v6" ]; then tc_ipv6_key "$_direct_v6" >/dev/null || return 1; fi
     if [ -z "$_mac" ] && [ -n "$_ip4" ] && [ -f "$DEVICES_FILE" ]; then
         _mac=$(tr -d '\r\n' < "$DEVICES_FILE" 2>/dev/null | awk -v t="$_ip4" '
             {
@@ -1401,23 +1482,42 @@ set_uplink_police() {
             }')
     fi
     for _v6 in $_direct_v6 $_v6_list; do
-        [ -n "$_v6" ] || continue
-        case "$_seen_v6" in *" $_v6 "*) continue ;; esac
-        _seen_v6="${_seen_v6}${_v6} "
-        # shellcheck disable=SC2086
-        tc filter add dev "$iface" $_ing_parent protocol ipv6 prio "$prio6" u32             match ip6 src "${_v6}/128" police rate "$rate" burst "$pburst" mtu 65535 drop 2>/dev/null && _any_ok=1 || true
+        key=$(tc_ipv6_key "$_v6") || return 1
+        case "$_seen_v6" in *" $key "*) continue ;; esac
+        _seen_v6="${_seen_v6}$key "
+        sources="$sources $_v6"
+        expected="${expected}${expected:+ }ipv6/$key"
     done
-
-    # 若既无 IPv4、又无 MAC、又无 IPv6 地址, 拒绝空挂假成功
-    [ -n "$_ip4" ] || [ -n "$_mac" ] || [ "$_seen_v6" != " " ] || return 1
-
-    # 双栈正交 fw 掩码兜底 (配合 pref 1 clsact L2 MAC 打标器覆盖临时 IPv6 轮换!)
-    # shellcheck disable=SC2086
-    tc filter add dev "$iface" $_ing_parent protocol ip prio "$prio_fw4"         handle "${_dmark}/${DEV_MARK_MASK}" fw police rate "$rate" burst "$pburst" mtu 65535 drop 2>/dev/null && _any_ok=1 || true
-    # shellcheck disable=SC2086
-    tc filter add dev "$iface" $_ing_parent protocol ipv6 prio "$prio_fw6"         handle "${_dmark}/${DEV_MARK_MASK}" fw police rate "$rate" burst "$pburst" mtu 65535 drop 2>/dev/null && _any_ok=1 || true
-
-    [ "$_any_ok" = 1 ]
+    [ -n "$expected" ] && [ "$idx" = "$(tc_ifindex "$iface")" ] || return 1
+    ensure_ingress_qdisc "$iface" || return 1
+    dump=$(tc_ingress_rules "$iface") || return 1
+    # 先到的 redirect 会截走数据包，不得宣称后续 police 生效，也不在此
+    # 撤掉同口其他设备依赖的导流。
+    if printf '%s\n' "$dump" | grep -Eiq 'mirred.*redirect'; then return 1; fi
+    clear_uplink_police "$iface" "$class_id" || return 14
+    _ing_parent=$(_ingress_filter_parent "$iface")
+    if [ -n "$_ip4" ]; then
+        tc_add_police "$iface" "$_ing_parent" "$prio" ip "$marker" u32 "$rate" "$pburst" \
+            u32 match ip src "$_ip4/32" || failed=1
+    fi
+    for _v6 in $sources; do
+        tc_add_police "$iface" "$_ing_parent" "$prio6" ipv6 "$marker" u32 "$rate" "$pburst" \
+            u32 match ip6 src "$_v6/128" || failed=1
+    done
+    if [ "$failed" = 0 ]; then
+        _rc=0
+        tc_add_police "$iface" "$_ing_parent" "$prio_fw4" ip "$marker" fw "$rate" "$pburst" \
+            handle "$_dmark/$DEV_MARK_MASK" fw || _rc=$?
+        [ "$_rc" != 14 ] || failed=1
+        tc_add_police "$iface" "$_ing_parent" "$prio_fw6" ipv6 "$marker" fw "$rate" "$pburst" \
+            handle "$_dmark/$DEV_MARK_MASK" fw || _rc=$?
+        [ "$_rc" != 14 ] || failed=1
+    fi
+    if [ "$failed" = 0 ] && tc_police_verify "$iface" "$idx" "$class_id" "$marker" "$expected" "$rate"; then
+        return 0
+    fi
+    clear_uplink_police "$iface" "$class_id" || return 14
+    return 1
 }
 
 device_sqm_leaf() {
@@ -2031,123 +2131,61 @@ _maybe_v6_sync_in_set_limit() {
     sh "$HNC_DIR/bin/v6_sync.sh" sync >> "$LOG" 2>&1 || true
 }
 
+tc_apply_device_rate() {
+    local dev=$1 cid=$2 mbps=$3 ip=$4 direction=down args eff rate burst quantum scale fb
+    [ "$dev" != "$IFB_IFACE" ] || direction=up
+    if ! gt0 "$mbps"; then tc_reset_rate "$dev" "$cid"; return $?; fi
+    if [ "$direction" = down ]; then ensure_egress_htb_ready "$dev" set_limit || return 1; fi
+    ensure_device_class "$dev" "$cid" "$ip" || return 1
+    args=$(class_args_for "$mbps" "$direction" "$dev") || return 1
+    read -r eff rate burst quantum scale fb <<EOF
+$args
+EOF
+    [ "$quantum" != - ] || quantum=""
+    set_rate_only "$dev" "$cid" "$rate" "$burst" "$quantum" || return 1
+    tune_leaf_netem_limit "$dev" "$cid" "$eff"
+    log "rate verified $dev 1:$cid $rate (requested=$mbps effective=$eff scale=$scale fallback=$fb)"
+}
+
 set_limit() {
-    local iface=$1 mark_id=$2 down_mbps=${3:-0} up_mbps=${4:-0} ip=${5:-}
-    _validate_mark_id "$mark_id" || return 1
-    local class_id; class_id=$(_class_id_for_mark "$mark_id")  # v5.12: mid=1 → 1:100
-
-    log "set_limit: mark=$mark_id ip=${ip:-(none)} dn=${down_mbps}M up=${up_mbps}M qos=$(qos_mode) scale=$(qos_scale_percent)%"
-
-    # hotfix16.9: if capability_probe proved HTB unavailable, do not try to
-    # create classes/qdiscs. On MIUI14 this used to block WebUI until timeout.
-    if ! tc_limit_supported_runtime; then
-        if gt0 "$down_mbps" || gt0 "$up_mbps"; then
-            log_tc_unsupported_once "set_limit" "tc_htb"
-            echo "LIMIT_APPLY_MODE=unsupported"
-            return 66
-        fi
-        log_tc_unsupported_once "set_limit_clear" "tc_htb"
-        echo "LIMIT_APPLY_MODE=unsupported_clear_skip"
-        return 0
+    local iface=$1 mark_id=$2 down=${3:-0} up=${4:-0} ip=${5:-}
+    local cid mode=full rc=0
+    _validate_mark_id "$mark_id" && tc_valid_iface "$iface" && [ "$iface" != "$IFB_IFACE" ] || return 1
+    case "$down$up" in *[!0-9.]*) return 1 ;; esac
+    awk -v d="$down" -v u="$up" 'function valid(v){return v~/^[0-9]+([.][0-9]+)?$/ && v<=10485.76 && (v==0||v>=0.001)}
+        BEGIN{exit !(valid(d)&&valid(u))}' || return 1
+    case "$ip" in ''|-|*:*) ;; *) tc_ipv4_key "$ip" >/dev/null || return 1 ;; esac
+    cid=$(_class_id_for_mark "$mark_id")
+    if ! tc_limit_supported_runtime && { gt0 "$down" || gt0 "$up"; }; then
+        log_tc_unsupported_once set_limit tc_htb
+        echo "LIMIT_APPLY_MODE=unsupported"
+        return 66
     fi
 
-    # ── Egress（下载：热点→设备）──────────────────────────────
-    if gt0 "$down_mbps"; then
-        ensure_egress_htb_ready "$iface" "set_limit" || return 1
-        ensure_device_class "$iface" "$class_id" "$ip" || return 1
-        # v5.20: rate/burst/quantum 统一由 class_args_for 计算(含校准比例语义)
-        local _dn_args; _dn_args=$(class_args_for "$down_mbps" down "$iface")
-        local dn_effective_mbps dn_rate dn_burst dn_quantum
-        dn_effective_mbps=$(echo "$_dn_args" | awk '{print $1}')
-        dn_rate=$(echo "$_dn_args" | awk '{print $2}')
-        dn_burst=$(echo "$_dn_args" | awk '{print $3}')
-        dn_quantum=$(echo "$_dn_args" | awk '{print $4}'); [ "$dn_quantum" = "-" ] && dn_quantum=""
-        if ! set_rate_only "$iface" "$class_id" "$dn_rate" "$dn_burst" "$dn_quantum"; then
-            log_error "set_limit: egress rate set failed dev=$iface class=1:$class_id; retrying after HTB self-heal"
-            ensure_egress_htb_ready "$iface" "set_limit_rate_retry" && ensure_device_class "$iface" "$class_id" "$ip" && \
-                set_rate_only "$iface" "$class_id" "$dn_rate" "$dn_burst" "$dn_quantum" || { log_error "set_limit: egress rate set failed after retry dev=$iface class=1:$class_id"; return 1; }
-        fi
-        tune_leaf_netem_limit "$iface" "$class_id" "$dn_effective_mbps"  # rc18: size placeholder queue to the rate
-        log "  Egress 1:$class_id @ $dn_rate burst $dn_burst quantum ${dn_quantum:-auto} (requested=${down_mbps}M effective=${dn_effective_mbps}M)"
-    else
-        # 关限速：只重置 rate，保留 leaf netem（可能承载延迟）
-        if class_exists "$iface" "$class_id"; then
-            set_rate_only "$iface" "$class_id" "$DEFAULT_RATE" 200k || { log_error "set_limit: egress rate clear failed dev=$iface class=1:$class_id"; return 1; }
-            tune_leaf_netem_limit "$iface" "$class_id" 0  # rc18: rate cleared → generous placeholder queue
-            log "  Egress 1:$class_id rate cleared (leaf preserved)"
-        fi
-    fi
-
-    # ── Ingress（上传：设备→热点，通过 ifb0）────────────────
-    # hotfix5: do not make downlink-only rules depend on IFB/mirred. Some Android
-    # kernels/ROM states cannot prepare IFB immediately; downlink shaping can still
-    # work, so only initialise IFB when an uplink limit is requested. When up=0,
-    # best-effort clear an existing ifb class if it is present, but never fail the
-    # whole downlink rule just because IFB is unavailable.
-    if gt0 "$up_mbps"; then
-        if ! uplink_supported_runtime; then
-            # rc18: IFB/mirred unavailable. Try the ingress-police fallback that
-            # capability_probe already detected (uplink_mode=police) before giving
-            # up on uplink. Per-client police by src IP on the hotspot iface — no
-            # IFB needed. IPv4 only; best-effort → falls back to downlink-only.
-            if [ "$(cap_uplink_mode_value 2>/dev/null)" = "police" ] && \
-               ensure_ingress_qdisc "$iface" && \
-               set_uplink_police "$iface" "$class_id" "$ip" "$(mbps_to_rate "$up_mbps")" "${HNC_CLIENT_MAC:-}"; then
-                log "  Ingress(police) src=${ip:-(v6-only)} @ ${up_mbps}M (IFB unavailable → police fallback)"
-                echo "LIMIT_APPLY_MODE=full_police"
-                _maybe_v6_sync_in_set_limit
-                return 0
-            fi
-            log_uplink_unsupported_once "set_limit"
-            log "  Ingress skipped: uplink unsupported (no IFB, no police); keeping downlink only"
-            echo "LIMIT_APPLY_MODE=down_only"
-            _maybe_v6_sync_in_set_limit
-            return 8
-        fi
-        if ! ensure_ifb_root_v1; then
-            log_error "set_limit: ensure_ifb_root_v1 failed, keeping downlink only"
-            echo "LIMIT_APPLY_MODE=down_only"
-            _maybe_v6_sync_in_set_limit
-            return 8
-        fi
-        if ! ensure_ingress_mirred_v1 "$iface"; then
-            log_error "set_limit: ensure_ingress_mirred_v1 failed, keeping downlink only"
-            echo "LIMIT_APPLY_MODE=down_only"
-            _maybe_v6_sync_in_set_limit
-            return 8
-        fi
-        if ! ensure_device_class "$IFB_IFACE" "$class_id" "$ip"; then
-            log_error "set_limit: ensure_device_class ifb0 failed, keeping downlink only"
-            echo "LIMIT_APPLY_MODE=down_only"
-            _maybe_v6_sync_in_set_limit
-            return 8
-        fi
-        local up_rate;  up_rate=$(mbps_to_rate "$up_mbps")
-        local up_burst; up_burst=$(burst_for_rate "$up_mbps")
-        local up_quantum; up_quantum=$(quantum_for_rate "$up_mbps")  # v5.20
-        if ! set_rate_only "$IFB_IFACE" "$class_id" "$up_rate" "$up_burst" "$up_quantum"; then
-            log_error "set_limit: ingress rate set failed, keeping downlink only"
-            echo "LIMIT_APPLY_MODE=down_only"
-            _maybe_v6_sync_in_set_limit
-            return 8
-        fi
-        log "  Ingress(ifb0) 1:$class_id @ $up_rate burst $up_burst"
-        echo "LIMIT_APPLY_MODE=full"
-    else
-        clear_uplink_police "$iface" "$class_id"  # rc18: best-effort clear police fallback filter
-        if class_exists "$IFB_IFACE" "$class_id"; then
-            set_rate_only "$IFB_IFACE" "$class_id" "$DEFAULT_RATE" 200k || log_error "set_limit: ingress rate clear best-effort failed dev=$IFB_IFACE class=1:$class_id"
-            log "  Ingress(ifb0) 1:$class_id rate cleared best-effort (leaf preserved)"
+    # 上传先行。仅限上传的请求若动态探测失败，不得先把原下行复位。
+    # 下发/移除时均需检查另一条链路，避免旧 IFB 与 police 双重限速。
+    if gt0 "$up"; then
+        if uplink_supported_runtime && { tc_ifb_path_ready "$iface" || ensure_ingress_mirred_v1 "$iface"; } &&
+            tc_apply_device_rate "$IFB_IFACE" "$cid" "$up" "$ip" && tc_ifb_path_ready "$iface"; then
+            clear_uplink_police "$iface" "$cid" || return 14
+        elif [ "$(cap_uplink_mode_value)" = police ] &&
+            set_uplink_police "$iface" "$cid" "$ip" "$(mbps_to_rate "$up")" "${HNC_CLIENT_MAC:-}"; then
+            tc_reset_rate "$IFB_IFACE" "$cid" || return 14
+            mode=full_police
         else
-            log "  Ingress(ifb0) skipped: up=0 and no existing class 1:$class_id"
+            if ! gt0 "$down"; then echo "LIMIT_APPLY_MODE=unsupported"; return 8; fi
+            clear_uplink_police "$iface" "$cid" && tc_reset_rate "$IFB_IFACE" "$cid" || return 14
+            mode=down_only
+            rc=8
         fi
-        echo "LIMIT_APPLY_MODE=full"
+    else
+        clear_uplink_police "$iface" "$cid" && tc_reset_rate "$IFB_IFACE" "$cid" || return 14
     fi
-
-    # v3.4.0：触发 v6 sync，让 IPv6 流量也能被这条限速规则覆盖
-    # sync_all 是幂等的，对没有变化的设备零开销
-    _maybe_v6_sync_in_set_limit
-    return 0
+    tc_apply_device_rate "$iface" "$cid" "$down" "$ip" || return 14
+    _maybe_v6_sync_in_set_limit || return 14
+    echo "LIMIT_APPLY_MODE=$mode"
+    echo "LIMIT_VERIFY=verified"
+    return "$rc"
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -2298,72 +2336,57 @@ set_all() {
 }
 
 # ─── 移除设备所有规则 ────────────────────────────────────────
-remove_device() {
-    local iface=$1 mark_id=$2
-    _validate_mark_id "$mark_id" || return 1
-    local class_id; class_id=$(_class_id_for_mark "$mark_id")  # v5.12: mid=1 → 1:100
-    local mark; mark=$(hnc_dev_mark_hex "$mark_id")
-    local handle_spec="${mark}/${DEV_MARK_MASK}"
-    local prio=$((FILTER_PRIO_BASE + mark_id))
-
-    # 1) 若挂载了 app_qos 或 app_limits 子类, 必须先清空 parent 1:$class_id 的过滤器和所有子类(1:a0XX, 1:9XXX, 1:9eXX)!
-    local _had_aq=0
-    if app_qos_owns_class "$iface" "$class_id"; then
-        _had_aq=1
-        HNC_SKIP_ENSURE_CLASS=1 sh "$HNC_DIR/bin/apply_app_qos.sh" teardown "$iface" "$mark_id" >/dev/null 2>&1 || true
-    fi
-    if app_limits_owns_class "$iface" "$class_id"; then
-        tc filter del dev "$iface" parent "1:$class_id" 2>/dev/null || true
-        if [ -f "$HNC_DIR/run/app_limits.tree" ]; then
-            awk -v d="$iface" -v p="1:$class_id" '($1=="APP" || $1=="DEF") && $2==d && $3==p {print $4}' "$HNC_DIR/run/app_limits.tree" 2>/dev/null |                 while read -r _sc; do
-                    [ -n "$_sc" ] && tc class del dev "$iface" classid "$_sc" 2>/dev/null || true
-                done
-            awk -v d="$iface" -v p="1:$class_id" -v c="$class_id" '
-                $1=="DEV" && $2==d && $3==c { next }
-                ($1=="APP" || $1=="DEF") && $2==d && $3==p { next }
-                { print }
-            ' "$HNC_DIR/run/app_limits.tree" > "$HNC_DIR/run/app_limits.tree.tmp" 2>/dev/null                 && mv -f "$HNC_DIR/run/app_limits.tree.tmp" "$HNC_DIR/run/app_limits.tree" 2>/dev/null || true
+# 只有回读确认本设备类和过滤器已消失，才释放设备归属和二级队列记录。
+tc_forget_device_state() {
+    local iface=$1 cid=$2 file
+    for file in "$APP_QOS_STATE" "$APP_LIMITS_DEVS" "$HNC_DIR/run/app_limits.tree"; do
+        [ -f "$file" ] || continue
+        awk -v dev="$iface" -v c="$cid" '
+            $1==dev && $2==c {next}
+            $1=="DEV" && $2==dev && $3==c {next}
+            ($1=="APP"||$1=="DEF") && $2==dev && $3=="1:" c {next}
+            {print}' "$file" > "$file.tmp.$$" || return 1
+        if cmp -s "$file.tmp.$$" "$file" 2>/dev/null; then
+            rm -f "$file.tmp.$$"
+            continue
         fi
-        tc class show dev "$iface" 2>/dev/null | awk -v p="1:$class_id" '
-            $1=="class" && $2=="htb" {
-                for(i=4;i<=NF;i++) if($i=="parent" && $(i+1)==p) print $3
-            }' | while read -r _sc; do
-                [ -n "$_sc" ] && tc class del dev "$iface" classid "$_sc" 2>/dev/null || true
-            done
-        tc class del dev "$iface" classid "1:$(printf '%x' $((0x9e00 + mark_id)))" 2>/dev/null || true
-        grep -vx "$iface $class_id" "$APP_LIMITS_DEVS" > "$APP_LIMITS_DEVS.tmp" 2>/dev/null || : > "$APP_LIMITS_DEVS.tmp"
-        if [ -s "$APP_LIMITS_DEVS.tmp" ]; then
-            mv -f "$APP_LIMITS_DEVS.tmp" "$APP_LIMITS_DEVS"
+        # 清设备时仅释放该设备的持有记录。让观察器随后同步应用链，
+        # 避免此处在 tc_action.lock 内调用锁顺序相反的子脚本。
+        : > "$HNC_DIR/run/app_limit.dirty" || return 1
+        rm -f "$HNC_DIR/run/app_limits.full_state.sig" "$HNC_DIR/run/app_qos.sig" || return 1
+        if [ -s "$file.tmp.$$" ]; then
+            mv -f "$file.tmp.$$" "$file" || return 1
         else
-            rm -f "$APP_LIMITS_DEVS.tmp" "$APP_LIMITS_DEVS" 2>/dev/null
+            rm -f "$file.tmp.$$" "$file" || return 1
         fi
-    fi
-
-    for dev in "$iface" "$IFB_IFACE"; do
-        tc filter del dev "$dev" parent 1: prio "$prio" 2>/dev/null || true
-        tc filter del dev "$dev" parent 1: protocol all pref "$FILTER_PRIO_FW" handle "$handle_spec" fw 2>/dev/null || true
-        if [ -z "$HNC_TEST_MODE" ]; then
-            tc filter del dev "$dev" parent 1: protocol ip pref "$FILTER_PRIO_FW" handle "$handle_spec" fw 2>/dev/null || true
-            tc filter del dev "$dev" parent 1: protocol ipv6 pref 3 handle "$handle_spec" fw 2>/dev/null || true
-        fi
-        if [ "$dev" = "$iface" ] && { [ -z "$HNC_TEST_MODE" ] || [ "$_had_aq" = "1" ]; }; then
-            tc filter del dev "$dev" parent 1: protocol all pref 50 handle "$handle_spec" fw 2>/dev/null || true
-            tc filter del dev "$dev" parent 1: protocol ip pref 50 handle "$handle_spec" fw 2>/dev/null || true
-            tc filter del dev "$dev" parent 1: protocol ipv6 pref 50 handle "$handle_spec" fw 2>/dev/null || true
-            tc filter del dev "$dev" parent 1: protocol ipv6 pref 51 handle "$handle_spec" fw 2>/dev/null || true
-        fi
-        tc qdisc del dev "$dev" parent "1:$class_id" 2>/dev/null || true
-        tc class del dev "$dev" classid "1:$class_id" 2>/dev/null && { tc_class_owner "$dev" "$class_id" del; netem_remember "$dev" "$class_id" 0 0 0; } || true
     done
-    clear_uplink_police "$iface" "$class_id"
-    log "Removed TC rules: mark_id=$mark_id"
 }
 
-# ─── 恢复持久化规则 ──────────────────────────────────────────
-# rc3.1.30 Bug B 修复 · 用 MAC 查 devices.json 里当前真实 IP
-# devices.json 由 hotspotd C daemon 实时维护 (netlink RTGRP_NEIGH event-driven).
-# 跟 apply_device_rule.sh 的 get_ip() 同逻辑 · 挪过来避免跨脚本 source 依赖.
-# 找不到时返回空字符串 (调用方需 fallback).
+remove_device() {
+    local iface=$1 mark_id=$2 cid dev idx line
+    _validate_mark_id "$mark_id" && tc_valid_iface "$iface" && [ "$iface" != "$IFB_IFACE" ] || return 1
+    cid=$(_class_id_for_mark "$mark_id")
+    # 先核对两侧，任一侧归属不明时保留另一侧。
+    for dev in "$iface" "$IFB_IFACE"; do
+        if ! tc_ifindex "$dev" >/dev/null; then tc_missing_dev "$dev" && continue; return 14; fi
+        line=$(tc_class_line "$dev" "$cid") || return 14
+        [ -z "$line" ] || tc_device_class_owned "$dev" "$cid" || return 14
+    done
+    clear_uplink_police "$iface" "$cid" || return 14
+    for dev in "$iface" "$IFB_IFACE"; do
+        if ! idx=$(tc_ifindex "$dev"); then tc_missing_dev "$dev" && continue; return 14; fi
+        tc_cleanup_htb "$dev" "$idx" "$cid" || return 14
+        line=$(tc_class_line "$dev" "$cid") || return 14
+        [ -z "$line" ] && [ "$idx" = "$(tc_ifindex "$dev")" ] || return 14
+        tc_class_owner "$dev" "$cid" del && netem_remember "$dev" "$cid" 0 0 0 || return 14
+    done
+    tc_forget_device_state "$iface" "$cid" || return 14
+    rm -f "$HNC_DIR/run/tc_delay_$mark_id" || return 14
+    log "Removed TC rules: mark_id=$mark_id"
+    echo "LIMIT_VERIFY=verified"
+    return 0
+}
+
 get_current_ip() {
     local mac=$1
     [ -f "$DEVICES_FILE" ] || { echo ""; return; }

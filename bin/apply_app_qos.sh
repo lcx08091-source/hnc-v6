@@ -76,9 +76,17 @@ has_applim_on_dev() {
 }
 
 class_rate_ceil() {
-    tc class show dev "$1" classid "1:$2" 2>/dev/null | awk -v c0="1:$2" '
-        $1 == "class" && $3 == c0 { for (i = 1; i <= NF; i++) { if ($i == "rate") r = $(i+1); if ($i == "ceil") c = $(i+1) } }
-        END { if (r == "") exit 1; if (c == "") c = r; print r, c }'
+    local classes
+    classes=$(tc class show dev "$1" 2>/dev/null) || return 1
+    printf '%s\n' "$classes" | awk -v c0="1:$2" '
+        $1 == "class" && $2 == "htb" && $3 == c0 && $4 == "parent" && $5 == "1:1" {
+            n++
+            for (i=6;i<NF;i++) {
+                if ($i=="rate") r=$(i+1)
+                if ($i=="ceil") c=$(i+1)
+            }
+        }
+        END { if (n!=1 || !r) exit 1; if (c=="") c=r; print r,c }'
 }
 
 to_kbit() {
