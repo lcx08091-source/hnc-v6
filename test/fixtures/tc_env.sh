@@ -32,7 +32,9 @@ tc_state_bind() {
 echo "ip|$*" >> "$MOCK_LOG"
 case "$*" in
     *'addr show wlan2'*|*'addr show dev wlan2'*) echo '    inet 192.168.43.1/24 scope global wlan2' ;;
-    *'-6 '*neigh*) [ ! -f "$HNC_DIR/tc-neigh6" ] || cat "$HNC_DIR/tc-neigh6" ;;
+    *neigh*)
+        [ ! -f "$HNC_DIR/tc-neigh-denied" ] || exit 2
+        case "$*" in *'-4 '*neigh*) ;; *) [ ! -f "$HNC_DIR/tc-neigh6" ] || cat "$HNC_DIR/tc-neigh6" ;; esac ;;
     'link show dev ifb0'|'link show ifb0')
         if [ -f "$HNC_DIR/tc-ifb0.absent" ]; then echo 'Device "ifb0" does not exist.' >&2; exit 1; fi
         if [ -f "$HNC_DIR/tc-ifb0.down" ]; then

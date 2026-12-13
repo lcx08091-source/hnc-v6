@@ -2,6 +2,7 @@
 # test/unit/test_v6_sync_grace.sh — v5.20 v6_sync: 地址宽限 / 每台上限 / 增量补装 / sync_macs / 锁
 # 全部走 mock(test/lib.sh 的 PATH 拦截),不碰真实 tc/iptables/ip。
 
+. "$HNC_REPO_ROOT/test/fixtures/v6_env.sh"
 V6="$HNC_REPO_ROOT/bin/v6_sync.sh"
 MAC5="aa:bb:cc:dd:ee:05"
 IPT_MARKED5="MARK       all  --  0.0.0.0/0            0.0.0.0/0            MAC $MAC5 MARK xset 0x00850000/0x00ff0000"
@@ -18,6 +19,7 @@ $a dev wlan2 lladdr $MAC5 REACHABLE"
 }
 
 seed() {
+    v6_state_bind
     echo "wlan2" > "$HNC_TEST_DIR/run/iface.cache"
     mkdir -p "$HNC_TEST_DIR/run/v6"
     mock_set_stdout iptables "$IPT_MARKED5"
@@ -33,8 +35,9 @@ snap5() { cat "$HNC_TEST_DIR/run/v6/$MAC5" 2>/dev/null; }
 test_start "v6_sync grace: 地址消失未满宽限 → 保留 filter, 不重建"
 mock_setup
 seed
-mock_set_stdout ip "$(neigh_lines 2408:1::5)"
-mock_set_stdout tc "filter parent 1: protocol ipv6 pref 205 u32 chain 0"
+neigh_lines 2408:1::5 > "$HNC_DIR/tc-neigh6"
+v6_state_filter wlan2 805 5
+v6_state_filter wlan2 806 6
 printf '%s\n%s\n%s\n' "$HDR5" "2408:1::5 1000" "2408:1::6 1000" > "$HNC_TEST_DIR/run/v6/$MAC5"
 HNC_V6_NOW=1100 v6 sync
 assert_mock_not_called "filter del dev wlan2" "宽限期内不能 flush" && \
@@ -47,12 +50,13 @@ mock_teardown
 test_start "v6_sync grace: 地址消失超过宽限 → 重建时去掉过期地址"
 mock_setup
 seed
-mock_set_stdout ip "$(neigh_lines 2408:1::5)"
-mock_set_stdout tc "filter parent 1: protocol ipv6 pref 205 u32 chain 0"
+neigh_lines 2408:1::5 > "$HNC_DIR/tc-neigh6"
+v6_state_filter wlan2 805 5
+v6_state_filter wlan2 806 6
 printf '%s\n%s\n%s\n' "$HDR5" "2408:1::5 1000" "2408:1::6 1000" > "$HNC_TEST_DIR/run/v6/$MAC5"
 HNC_V6_NOW=1400 v6 sync
-assert_mock_called "filter del dev wlan2 parent 1: prio 205 protocol ipv6" "过期后必须 flush 该设备 prio 段" && \
-    assert_mock_called "match ip6 dst 2408:1::5/128 flowid 1:5" "当前地址重建" && \
+assert_mock_called "filter del dev wlan2 parent 1: protocol ipv6 pref 205 handle 800::806 u32" "过期后必须按句柄移除该地址" && \
+    assert_contains "$(cat "$HNC_DIR/tc-wlan2.filters")" "800::805" "当前地址应保留且不重复安装" && \
     assert_mock_not_called "2408:1::6/128" "过期地址不能再装" && \
     assert_not_contains "$(snap5)" "2408:1::6" "快照去掉过期地址" && test_pass
 mock_teardown
@@ -61,20 +65,21 @@ mock_teardown
 test_start "v6_sync grace: HNC_V6_GRACE=60 时 100s 前的地址已过期"
 mock_setup
 seed
-mock_set_stdout ip "$(neigh_lines 2408:1::5)"
-mock_set_stdout tc "filter parent 1: protocol ipv6 pref 205 u32 chain 0"
+neigh_lines 2408:1::5 > "$HNC_DIR/tc-neigh6"
+v6_state_filter wlan2 805 5
+v6_state_filter wlan2 806 6
 printf '%s\n%s\n%s\n' "$HDR5" "2408:1::5 1000" "2408:1::6 1000" > "$HNC_TEST_DIR/run/v6/$MAC5"
 HNC_V6_GRACE=60 HNC_V6_NOW=1100 v6 sync
 assert_mock_not_called "2408:1::6/128" "过期地址不能再装" && \
-    assert_mock_called "filter del dev wlan2 parent 1: prio 205 protocol ipv6" "应重建" && test_pass
+    assert_mock_called "filter del dev wlan2 parent 1: protocol ipv6 pref 205 handle 800::806 u32" "应撤回精确句柄" && test_pass
 mock_teardown
 
 # ═══ 临时地址轮换: 只新增 → 增量补装, 不 flush ═══════════════════
 test_start "v6_sync incremental: 新增临时地址只补装新 filter, 不 flush"
 mock_setup
 seed
-mock_set_stdout ip "$(neigh_lines 2408:1::5 2408:1::7)"
-mock_set_stdout tc "filter parent 1: protocol ipv6 pref 205 u32 chain 0"
+neigh_lines 2408:1::5 2408:1::7 > "$HNC_DIR/tc-neigh6"
+v6_state_filter wlan2 805 5
 printf '%s\n%s\n' "$HDR5" "2408:1::5 1000" > "$HNC_TEST_DIR/run/v6/$MAC5"
 HNC_V6_NOW=1010 v6 sync_macs "$MAC5"
 assert_mock_called "filter add dev wlan2 parent 1: protocol ipv6 prio 205 u32 match ip6 dst 2408:1::7/128 flowid 1:5" "新地址必须补装" && \
@@ -86,9 +91,10 @@ mock_teardown
 test_start "v6_sync incremental: 有上行 class 时同时补装 ifb0 src filter"
 mock_setup
 seed
-mock_set_stdout ip "$(neigh_lines 2408:1::5 2408:1::7)"
-mock_set_stdout tc "class htb 1:5 parent 1:1 prio 0 rate 5Mbit
-filter parent 1: protocol ipv6 pref 205 u32 chain 0"
+neigh_lines 2408:1::5 2408:1::7 > "$HNC_DIR/tc-neigh6"
+echo 5Mbit > "$HNC_DIR/tc-ifb0.rate"
+v6_state_filter wlan2 805 5
+v6_state_filter ifb0 805 5
 printf '%s\n%s\n' "#hnc_v6 iface=wlan2 mark=5 ing=1" "2408:1::5 1000" > "$HNC_TEST_DIR/run/v6/$MAC5"
 HNC_V6_NOW=1010 v6 sync_macs "$MAC5"
 assert_mock_called "filter add dev ifb0 parent 1: protocol ipv6 prio 205 u32 match ip6 src 2408:1::7/128 flowid 1:5" "上行 filter 必须补装" && \
@@ -98,10 +104,10 @@ mock_teardown
 test_start "v6_sync incremental: 新增地址但 tc 上 filter 已丢 → 全量重建"
 mock_setup
 seed
-mock_set_stdout ip "$(neigh_lines 2408:1::5 2408:1::7)"
+neigh_lines 2408:1::5 2408:1::7 > "$HNC_DIR/tc-neigh6"
 printf '%s\n%s\n' "$HDR5" "2408:1::5 1000" > "$HNC_TEST_DIR/run/v6/$MAC5"
 HNC_V6_NOW=1010 v6 sync_macs "$MAC5"
-assert_mock_called "filter del dev wlan2 parent 1: prio 205 protocol ipv6" "filter 丢了要 flush 重建" && \
+assert_mock_not_called "filter del" "filter 丢失后只重建缺失地址，不执行组删除" && \
     assert_mock_called "match ip6 dst 2408:1::5/128" "旧地址也重装" && \
     assert_mock_called "match ip6 dst 2408:1::7/128" "新地址装上" && test_pass
 mock_teardown
@@ -114,7 +120,7 @@ addrs=""
 i=10
 while [ $i -le 25 ]; do addrs="$addrs 2408:1::$i"; i=$((i+1)); done
 # shellcheck disable=SC2086
-mock_set_stdout ip "$(neigh_lines $addrs)"
+neigh_lines $addrs > "$HNC_DIR/tc-neigh6"
 printf '%s\n%s\n%s\n' "$HDR5" "2408:1::1 900" "2408:1::2 950" > "$HNC_TEST_DIR/run/v6/$MAC5"
 HNC_V6_NOW=1000 v6 sync
 n=$(grep -c "filter add dev wlan2" "$MOCK_LOG")
@@ -128,8 +134,8 @@ mock_teardown
 test_start "v6_sync cap: HNC_V6_MAX_ADDRS=2 按最近看到保留"
 mock_setup
 seed
-mock_set_stdout ip "$(neigh_lines 2408:1::9)"
-mock_set_stdout tc "filter parent 1: protocol ipv6 pref 205 u32 chain 0"
+neigh_lines 2408:1::9 > "$HNC_DIR/tc-neigh6"
+v6_state_filter wlan2 801 1
 printf '%s\n%s\n%s\n' "$HDR5" "2408:1::1 900" "2408:1::2 950" > "$HNC_TEST_DIR/run/v6/$MAC5"
 HNC_V6_MAX_ADDRS=2 HNC_V6_NOW=1000 v6 sync
 assert_mock_called "2408:1::9/128" "当前地址" && \
@@ -141,8 +147,9 @@ mock_teardown
 test_start "v6_sync compat: 旧格式快照(仅地址)按刚看到处理, 不误删"
 mock_setup
 seed
-mock_set_stdout ip "$(neigh_lines 2408:1::5)"
-mock_set_stdout tc "filter parent 1: protocol ipv6 pref 205 u32 chain 0"
+neigh_lines 2408:1::5 > "$HNC_DIR/tc-neigh6"
+v6_state_filter wlan2 805 5
+v6_state_filter wlan2 806 6
 printf '%s\n%s\n%s\n' "$HDR5" "2408:1::5" "2408:1::6" > "$HNC_TEST_DIR/run/v6/$MAC5"
 HNC_V6_NOW=5000 v6 sync
 assert_mock_not_called "filter del" "旧格式地址在宽限内, 不应重建" && \
@@ -153,7 +160,7 @@ mock_teardown
 test_start "v6_sync sync_macs: 未限速且无快照的 MAC 不动 tc; 非法 MAC 忽略"
 mock_setup
 seed
-mock_set_stdout ip "$(neigh_lines 2408:1::5)"
+neigh_lines 2408:1::5 > "$HNC_DIR/tc-neigh6"
 HNC_V6_NOW=1000 v6 sync_macs aa:bb:cc:dd:ee:99 'bad;rm' "$MAC5"
 assert_mock_not_called "prio 299" "无关设备不应有 tc 操作" && \
     assert_mock_called "match ip6 dst 2408:1::5/128 flowid 1:5" "有 mark 的设备照常同步" && \
@@ -164,7 +171,7 @@ mock_teardown
 test_start "v6_sync sync_macs: 大写 MAC 规范成小写"
 mock_setup
 seed
-mock_set_stdout ip "$(neigh_lines 2408:1::5)"
+neigh_lines 2408:1::5 > "$HNC_DIR/tc-neigh6"
 HNC_V6_NOW=1000 v6 sync_macs AA:BB:CC:DD:EE:05
 assert_mock_called "match ip6 dst 2408:1::5/128 flowid 1:5" "大写 MAC 也能匹配 mark" && \
     assert_file_exists "$HNC_TEST_DIR/run/v6/$MAC5" && test_pass
@@ -174,7 +181,7 @@ mock_teardown
 test_start "v6_sync lock: stale 锁(pid 已死)被回收, 结束后锁释放"
 mock_setup
 seed
-mock_set_stdout ip "$(neigh_lines 2408:1::5)"
+neigh_lines 2408:1::5 > "$HNC_DIR/tc-neigh6"
 mkdir -p "$HNC_TEST_DIR/run/v6_sync.lock"
 echo 999999 > "$HNC_TEST_DIR/run/v6_sync.lock/pid"
 HNC_V6_NOW=1000 v6 sync
@@ -187,7 +194,7 @@ mock_teardown
 test_start "v6_sync compat: 同时支持 -S HNC_MARK 正交格式与旧 0x800005 格式平滑解析"
 mock_setup
 seed
-mock_set_stdout ip "$(neigh_lines 2408:1::5)"
+neigh_lines 2408:1::5 > "$HNC_DIR/tc-neigh6"
 mock_set_stdout tc ""
 mock_set_stdout iptables "-A HNC_MARK -m mac --mac-source $MAC5 -m mark --mark 0x0/0x00ff0000 -j MARK --set-xmark 0x00850000/0x00ff0000"
 HNC_V6_NOW=1000 v6 sync_one "$MAC5"
@@ -195,7 +202,7 @@ assert_mock_called "prio 205 u32 match ip6 dst 2408:1::5/128 flowid 1:5" "-S 0x0
 
 if [ -n "$MOCK_BIN_DIR" ]; then
     : > "$MOCK_LOG"
-    rm -rf "$HNC_TEST_DIR/run/v6/$MAC5"
+    rm -f "$HNC_TEST_DIR/run/v6/$MAC5" "$HNC_DIR/tc-wlan2.filters"
     mock_set_stdout iptables "MARK       all  --  0.0.0.0/0            0.0.0.0/0            MAC $MAC5 MARK set 0x800005"
     HNC_V6_NOW=1000 v6 sync_one "$MAC5"
     assert_mock_called "prio 205 u32 match ip6 dst 2408:1::5/128 flowid 1:5" "旧 0x800005 兼容解析为 mid=5" && test_pass
