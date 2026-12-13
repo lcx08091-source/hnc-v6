@@ -92,7 +92,7 @@ _stats_prepare() {
     function row_space() {
         while (substr(doc,pos,1) ~ /[ \t\r]/) pos++
     }
-    function row_string(    i,c) {
+    function row_string(    i,c,h) {
         if (substr(doc,pos++,1)!="\"") exit 1
         i=pos
         while (pos<=length(doc)) {
@@ -101,14 +101,19 @@ _stats_prepare() {
             if (c=="\\") {
                 c=substr(doc,pos++,1)
                 if (c=="u") {
-                    if (substr(doc,pos,4)!~/^[a-fA-F0-9]{4}$/) exit 1
+                    h=tolower(substr(doc,pos,4))
+                    if (h!~/^[a-f0-9]{4}$/ || h~/^d[c-f]/) exit 1
                     pos+=4
+                    if (h~/^d[89ab]/) {
+                        if (substr(doc,pos,6)!~/^\\u[dD][c-fC-F][0-9a-fA-F]{2}$/) exit 1
+                        pos+=6
+                    }
                 } else if (!index("\"\\/bfnrt",c)) exit 1
             } else if (c~/[[:cntrl:]]/ && c!="\177") exit 1
         }
         exit 1
     }
-    function row_value(depth,    c,obj,last,k,key,start) {
+    function row_value(depth,    c,obj,last,k,key,start,scope) {
         c=substr(doc,pos,1)
         if (c=="\"") { row_string(); return }
         if (c!="[" && c!="{") {
@@ -118,12 +123,15 @@ _stats_prepare() {
             return
         }
         if (depth>32) exit 1
+        scope=pos
         obj=(c=="{"); last=obj ? "}" : "]"
         pos++; row_space()
         if (substr(doc,pos,1)==last) { pos++; return }
         for (;;) {
             if (obj) {
                 k=row_string()
+                # 以对象起始位置区分同名成员。转义键无法在各设备上一致解码，保留原件。
+                if (index(k,"\\") || (depth>1 && nested[scope,k]++)) exit 1
                 row_space()
                 if (substr(doc,pos++,1)!=":") exit 1
                 row_space()
@@ -132,7 +140,7 @@ _stats_prepare() {
             row_value(depth+1)
             if (depth==1) {
                 key=tolower(k)
-                if (index(k,"\\") || key in fld) exit 1
+                if (key in fld) exit 1
                 if (k!=key && key~/^(ts|date|mac|rx|tx|sampled|partial|name)$/) exit 1
                 fld[key]=substr(doc,start,pos-start)
             }
@@ -163,6 +171,7 @@ _stats_prepare() {
         } else {
             if (doc!~/^[ \t\r]*[{]/ || doc!~/[}][ \t\r]*$/) return 0
             for (k in fld) delete fld[k]
+            for (k in nested) delete nested[k]
             pos=1; row_space(); row_value(1); row_space()
             if (pos!=length(doc)+1) exit 1
             if ("name" in fld && substr(fld["name"],1,1)!="\"") exit 1
@@ -539,6 +548,16 @@ trap 'exit 143' TERM HUP
 # 从第一次读取 raw 起覆盖两个发布动作，防止并发日归档互相覆盖。
 _stats_lock || exit 11
 _stats_history_ok || exit 1
+# 部分 awk 会将零字节当成行尾或字符串结尾。只在归档锁内核对每张表，
+# 不让坏行的前缀变成可信样本，也不让裁剪覆盖含坏行的原件。
+for input in "$RAW_FILE" "$DAILY_FILE"; do
+    [ -s "$input" ] || continue
+    bytes=$(stat -c %s "$input") && text_bytes=$(LC_ALL=C tr -d '\000' < "$input" | wc -c) &&
+        [ "$bytes" -eq "$text_bytes" ] || {
+        log "ERROR: $input 含零字节或读取不完整，请检查原件后重试"
+        exit 1
+    }
+done
 DATE_START=$(_stats_day_edge "$TARGET_DATE" start) &&
     DATE_NEXT=$(_stats_day_edge "$TARGET_DATE" next) && [ "$DATE_START" -lt "$DATE_NEXT" ] || {
     log "ERROR: 无法验证 $TARGET_DATE 的本地日界，请检查 date 和时区设置，原件已保留"
