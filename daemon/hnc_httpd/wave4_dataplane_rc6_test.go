@@ -184,6 +184,7 @@ func TestWave4NativeDataplaneFixes(t *testing.T) {
 // 2. VectorExpress 与 UpdateLeash: 双栈独立重试摘要、HotspotOff 只读快照、bypass_once 清理 conn_blocks 与 ReloadFromDisk 对齐 pausedSet
 func TestWave4ExpressAndLeashFixes(t *testing.T) {
 	s, mux, dir := newV6TestMux(t)
+	filterStubConn(t, dir)
 	exp := s.v6State().express
 	leash := s.v6State().leash
 

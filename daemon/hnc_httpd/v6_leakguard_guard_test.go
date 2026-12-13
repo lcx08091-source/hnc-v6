@@ -127,6 +127,7 @@ func TestLeakGuardRequireMutationAnd0600FilePermissions(t *testing.T) {
 
 func TestLeakGuardWhitelistGuardrailsScopesPurgeAndConfigPreservation(t *testing.T) {
 	s, mux, dir := newV6TestMux(t)
+	filterStubConn(t, dir)
 	lg := s.v6State().leakGuard
 	lg.notifyExec = func(context.Context, string, ...string) error { return nil }
 
@@ -252,6 +253,7 @@ func TestLeakGuardWhitelistGuardrailsScopesPurgeAndConfigPreservation(t *testing
 
 func TestLeakGuardThreeTierCDNInfraGuardAndAlsoIPSkip(t *testing.T) {
 	_, mux, dir := newV6TestMux(t)
+	filterStubConn(t, dir)
 	_ = os.WriteFile(filepath.Join(dir, "data", "devices.json"), []byte(`{
 		"aa:bb:cc:dd:ee:01": {"ip": "192.168.43.101", "hostname": "Pixel", "last_seen": 1800000000}
 	}`), 0o600)
@@ -349,6 +351,7 @@ func TestLeakGuardThreeTierCDNInfraGuardAndAlsoIPSkip(t *testing.T) {
 
 func TestLeakGuardPerMACIsolationTombstoneAnd10StepUndoStack(t *testing.T) {
 	s, mux, dir := newV6TestMux(t)
+	filterStubConn(t, dir)
 	lg := s.v6State().leakGuard
 	lg.notifyExec = func(context.Context, string, ...string) error { return nil }
 
@@ -817,6 +820,7 @@ func TestLeakGuardExpandConnBlocksSharedInfraAndReservedIPFilter(t *testing.T) {
 
 func TestLeakGuardEmptyMACGuardUndoStackAlsoIPAndDNSSync(t *testing.T) {
 	s, mux, dir := newV6TestMux(t)
+	filterStubConn(t, dir)
 	lg := s.v6State().leakGuard
 	lg.notifyExec = func(context.Context, string, ...string) error { return nil }
 
@@ -901,9 +905,7 @@ func TestLeakGuardEmptyMACGuardUndoStackAlsoIPAndDNSSync(t *testing.T) {
 	}
 
 	// 修复底层脚本后再次执行 undo-block: 必须彻底移除域名及关联 AlsoIP, 且立即刷新 s.dnsTK() 放行!
-	if err := os.WriteFile(syncScript, []byte("exit 0\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	filterStubConn(t, dir)
 	recOKUndo := doGuardJSONReq(t, mux, http.MethodPost, "/api/leakguard/undo-block", `{}`)
 	if recOKUndo.Code != http.StatusOK {
 		t.Fatalf("retry undo after script recovery failed: %d %s", recOKUndo.Code, recOKUndo.Body.String())
@@ -1099,6 +1101,7 @@ func TestBlackboxRTTProbeActiveIdleNoFlushAndWifiStaAttribution(t *testing.T) {
 
 func TestLeakGuardDualDomainEventsTargetScopeAndSelfFirewallClosedLoop(t *testing.T) {
 	s, mux, dir := newV6TestMux(t)
+	filterStubConn(t, dir)
 	lg := s.v6State().leakGuard
 	sf := s.v6State().selfFirewall
 	lg.notifyExec = func(context.Context, string, ...string) error { return nil }
@@ -1284,6 +1287,7 @@ func TestLeakGuardDualDomainEventsTargetScopeAndSelfFirewallClosedLoop(t *testin
 
 func TestRC7LeakGuardAlertsSyncDedupHostWhitelistSummaryAndHostIPBlock(t *testing.T) {
 	s, mux, dir := newV6TestMux(t)
+	filterStubConn(t, dir)
 	mux.HandleFunc("/api/action", s.handleAction)
 	mux.HandleFunc("/api/alerts", s.apiAlerts)
 	lg := s.v6State().leakGuard
@@ -1483,7 +1487,3 @@ func TestRC7LeakGuardAlertsSyncDedupHostWhitelistSummaryAndHostIPBlock(t *testin
 		t.Fatalf("expected empty /api/alerts after alert_clear, got %s", getAlertsRec.Body.String())
 	}
 }
-
-
-
-

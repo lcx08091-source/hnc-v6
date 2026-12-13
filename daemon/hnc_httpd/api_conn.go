@@ -1164,7 +1164,7 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 	apps := s.loadIPApps()
 	fpSt, now := fpFor(s.hncDir), time.Now() // v6.x DPI v2
 	blocked := map[string]bool{}
-	devBlocks := s.connBlocksForWithDerived(mac, time.Now()) // v6.x: 含时长用完 / 类别封锁的派生项(带 source)
+	devBlocks, blocksOK, blocksPending := s.blocksForAPI(mac, now) // v6.x: 含时长用完 / 类别封锁的派生项(带 source)
 	for _, l := range s.expandConnBlocks(connBlockFile{Items: devBlocks}) {
 		if sp := strings.IndexByte(l, ' '); sp > 0 {
 			blocked[l[sp+1:]] = true
@@ -1262,7 +1262,11 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 			item["local"] = true
 		}
 		if blocked[e.Dst] {
-			item["blocked"] = true
+			if blocksPending {
+				item["block_pending"] = true
+			} else {
+				item["blocked"] = true
+			}
 		}
 		if label == "" {
 			label = "未识别"
@@ -1315,6 +1319,8 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 	base["mac"] = mac
 	base["ips"] = ips
 	base["blocks"] = devBlocks
+	base["blocks_available"] = blocksOK
+	base["blocks_sync_pending"] = blocksPending
 	base["total"] = len(rows)
 	base["conns"] = list
 	base["groups"] = groups
@@ -1669,18 +1675,10 @@ func (s *server) liveAppsByMAC() map[string][]map[string]interface{} {
 
 // actionQUICBlockSet v5.14: 「强制 QUIC 回落 TCP」开关(执行见 bin/quic_block_sync.sh)
 func actionQUICBlockSet(hncDir string, p map[string]string) actionResp {
-	r := actionSetTopBool(hncDir, "quic_block", p, "", "")
-	if !r.OK {
-		return r
+	if p["enabled"] != "true" && p["enabled"] != "false" {
+		return filterRejected("bad params", "enabled must be true/false")
 	}
-	rc, out := runBin(hncDir, "quic_block_sync.sh")
-	if rc != 0 {
-		return actionResp{OK: false, Error: "quic block sync failed", Detail: lastLine(strings.TrimSpace(out))}
-	}
-	if d := lastLine(strings.TrimSpace(out)); d != "" {
-		r.Detail = d
-	}
-	return r
+	return applyQUIC(hncDir, p["enabled"] == "true")
 }
 
 // ─── v5.16: 通话检测 ──────────────────────────────────────────────────

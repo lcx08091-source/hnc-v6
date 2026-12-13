@@ -3177,88 +3177,6 @@ func (s *server) apiLeakGuardWhitelist(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func applyConnBlockActionForMACs(s *server, act, kind, normVal string, targetMACs []string, scriptExists bool) (applied int, lastDetail string, errResp *actionResp) {
-	applied, lastDetail, _, errResp = applyConnBlockActionTrackMACs(s, act, kind, normVal, targetMACs, scriptExists)
-	return applied, lastDetail, errResp
-}
-
-func applyConnBlockActionTrackMACs(s *server, act, kind, normVal string, targetMACs []string, scriptExists bool) (applied int, lastDetail string, mutatedMACs []string, errResp *actionResp) {
-	preSet := make(map[string]bool)
-	if s != nil && s.hncDir != "" {
-		for _, it := range readConnBlocks(s.hncDir).Items {
-			if it.Kind == kind && strings.EqualFold(it.Value, normVal) {
-				preSet[strings.ToLower(strings.TrimSpace(it.MAC))] = true
-			}
-		}
-	}
-	for _, mac := range targetMACs {
-		nm := strings.ToLower(strings.TrimSpace(mac))
-		params := map[string]string{
-			"mac":   mac,
-			"kind":  kind,
-			"value": normVal,
-			"label": "LeakGuard 反制",
-		}
-		var resp actionResp
-		if act == "block" {
-			resp = actionConnBlockAdd(s, params)
-		} else {
-			resp = actionConnBlockDel(s, params)
-		}
-		if resp.OK {
-			applied++
-			lastDetail = resp.Detail
-			if act == "block" && !preSet[nm] && resp.Detail != "已经封锁过了" {
-				mutatedMACs = append(mutatedMACs, nm)
-				preSet[nm] = true
-			} else if act == "unblock" && preSet[nm] {
-				mutatedMACs = append(mutatedMACs, nm)
-				delete(preSet, nm)
-			}
-			continue
-		}
-		if resp.Error == "sync failed" && !scriptExists {
-			applied++
-			lastDetail = "saved (sandbox no connblock_sync.sh)"
-			if act == "block" && !preSet[nm] {
-				mutatedMACs = append(mutatedMACs, nm)
-				preSet[nm] = true
-			} else if act == "unblock" && preSet[nm] {
-				mutatedMACs = append(mutatedMACs, nm)
-				delete(preSet, nm)
-			}
-			continue
-		}
-		if act == "unblock" && resp.Error == "not found" {
-			continue
-		}
-		if len(mutatedMACs) > 0 {
-			rbAct := "unblock"
-			if act == "unblock" {
-				rbAct = "block"
-			}
-			for _, rbMAC := range mutatedMACs {
-				rbParams := map[string]string{
-					"mac":   rbMAC,
-					"kind":  kind,
-					"value": normVal,
-					"label": "LeakGuard 反制",
-				}
-				if rbAct == "block" {
-					_ = actionConnBlockAdd(s, rbParams)
-				} else {
-					_ = actionConnBlockDel(s, rbParams)
-				}
-			}
-			if s != nil {
-				s.refreshDNSTKBlocklist(time.Now())
-			}
-		}
-		return applied, lastDetail, nil, &resp
-	}
-	return applied, lastDetail, mutatedMACs, nil
-}
-
 // apiLeakGuardBlockDomain POST /api/leakguard/block-domain
 // 支持 action: "block" | "unblock", target_scope: "hotspot" | "host" | "both",
 // 集成三级共享基础设施防误杀守卫、空 MAC 爆炸半径防呆、also_ip 共享 IP 剥离、本机 HNC_SELF_DNS / 按应用 UID 公网 IP 封禁联动与 10 条撤销栈。
@@ -3424,20 +3342,24 @@ func (s *server) apiLeakGuardBlockDomain(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	if !s.lockFilterWrite(w, r, targetScope == leakTargetScopeBoth) {
+		return
+	}
+	defer s.actionMu.Unlock()
 	var (
-		targetMACs          []string
-		applied             int
-		lastDetail          string
-		skippedSharedIP     bool
-		skippedIPVendor     string
-		blockedAlsoIP       string
-		normAlsoIP          string
-		unblockedIPs        []string
-		hotspotScriptExists bool
-		mutatedMainMACs     []string
-		addedAlsoIPMACs     []string
-		removedAlsoIPMACs   map[string][]string
+		targetMACs                                 []string
+		applied                                    int
+		lastDetail                                 string
+		skippedSharedIP                            bool
+		skippedIPVendor, blockedAlsoIP, normAlsoIP string
+		unblockedIPs                               []string
+		batch                                      leakFilterBatch
+		undoID                                     string
 	)
+	if act == "block" {
+		sum := sha1.Sum([]byte(fmt.Sprintf("%d|%s|%s|%s|%d|%s", time.Now().UnixNano(), targetScope, kind, normVal, reqUID, reqMAC)))
+		undoID = "ub_" + hex.EncodeToString(sum[:6])
+	}
 
 	if doHotspot {
 		if reqScope != "global" {
@@ -3486,80 +3408,33 @@ func (s *server) apiLeakGuardBlockDomain(w http.ResponseWriter, r *http.Request)
 			sort.Strings(targetMACs)
 		}
 
-		if stFile, err := os.Stat(filepath.Join(s.hncDir, "bin", "connblock_sync.sh")); err == nil && !stFile.IsDir() {
-			hotspotScriptExists = true
+		addIP := ""
+		if raw := strings.TrimSpace(req.AlsoIP); raw != "" && kind == "domain" {
+			if k, ip, ok := normalizeBlockTarget(raw); ok && k == "ip" {
+				normAlsoIP = ip
+				if act == "block" {
+					if shared, vendor := detectSharedInfraTarget(s, normVal, ip); shared {
+						skippedSharedIP, skippedIPVendor = true, vendor
+					} else {
+						addIP = ip
+					}
+				}
+			}
 		}
-
-		var errResp *actionResp
-		applied, lastDetail, mutatedMainMACs, errResp = applyConnBlockActionTrackMACs(s, act, kind, normVal, targetMACs, hotspotScriptExists)
-		if errResp != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"ok":     false,
-				"error":  errResp.Error,
-				"detail": errResp.Detail,
-			})
+		result := batch.apply(s, act, kind, normVal, addIP, undoID, targetMACs)
+		if !result.OK && result.stepState("config") != actionStepVerified {
+			writeActionResp(w, actionHTTPStatus(result), result)
 			return
 		}
-
-		if rawAlso := strings.TrimSpace(req.AlsoIP); rawAlso != "" && kind == "domain" {
-			if ipKind, parsedIP, ipOK := normalizeBlockTarget(rawAlso); ipOK && ipKind == "ip" && !strings.EqualFold(parsedIP, normVal) {
-				normAlsoIP = parsedIP
-				if act == "block" {
-					if shared, vendor := detectSharedInfraTarget(s, normVal, normAlsoIP); shared {
-						skippedSharedIP = true
-						skippedIPVendor = vendor
-					} else {
-						if _, _, ipAdded, ipErr := applyConnBlockActionTrackMACs(s, "block", "ip", normAlsoIP, targetMACs, hotspotScriptExists); ipErr == nil {
-							blockedAlsoIP = normAlsoIP
-							addedAlsoIPMACs = ipAdded
-						}
-					}
-				} else {
-					unblockedIPs = append(unblockedIPs, normAlsoIP)
-				}
-			}
+		// 落盘成功但未完全同步时同样保留撤销凭据，避免故障后的条目无人认领。
+		applied, lastDetail = batch.count, result.Detail
+		if act == "block" {
+			blockedAlsoIP = batch.also
+		} else if batch.also != "" {
+			unblockedIPs = append(unblockedIPs, batch.also)
 		}
-		if act == "unblock" && kind == "domain" {
-			eng.mu.Lock()
-			for _, cur := range eng.undoStack {
-				if cur.Kind == kind && cur.DstHost == normVal && cur.AlsoIP != "" {
-					dup := false
-					for _, existing := range unblockedIPs {
-						if strings.EqualFold(existing, cur.AlsoIP) {
-							dup = true
-							break
-						}
-					}
-					if !dup {
-						unblockedIPs = append(unblockedIPs, cur.AlsoIP)
-					}
-				}
-			}
-			eng.mu.Unlock()
-			removedAlsoIPMACs = make(map[string][]string, len(unblockedIPs))
-			for _, uip := range unblockedIPs {
-				_, _, ipRemoved, ipErr := applyConnBlockActionTrackMACs(s, "unblock", "ip", uip, targetMACs, hotspotScriptExists)
-				if ipErr != nil {
-					for prevIP, prevMACs := range removedAlsoIPMACs {
-						if len(prevMACs) > 0 {
-							_, _, _ = applyConnBlockActionForMACs(s, "block", "ip", prevIP, prevMACs, hotspotScriptExists)
-						}
-					}
-					if len(mutatedMainMACs) > 0 {
-						_, _, _ = applyConnBlockActionForMACs(s, "block", kind, normVal, mutatedMainMACs, hotspotScriptExists)
-					}
-					s.refreshDNSTKBlocklist(time.Now())
-					writeJSON(w, http.StatusInternalServerError, map[string]any{
-						"ok":     false,
-						"error":  ipErr.Error,
-						"detail": ipErr.Detail,
-					})
-					return
-				}
-				if len(ipRemoved) > 0 {
-					removedAlsoIPMACs[uip] = ipRemoved
-				}
-			}
+		if act == "block" && !doHost && batch.count == 0 && batch.also == "" {
+			undoID = ""
 		}
 	}
 
@@ -3567,14 +3442,8 @@ func (s *server) apiLeakGuardBlockDomain(w http.ResponseWriter, r *http.Request)
 		if act == "block" {
 			// 上方已完成三级基础设施守卫确认, 此处传 force=true 直接落盘并同步 HNC_SELF_DNS
 			if _, _, _, herr := sf.BlockDomain(normVal, true); herr != nil {
-				if doHotspot {
-					if len(addedAlsoIPMACs) > 0 && normAlsoIP != "" {
-						_, _, _ = applyConnBlockActionForMACs(s, "unblock", "ip", normAlsoIP, addedAlsoIPMACs, hotspotScriptExists)
-					}
-					if len(mutatedMainMACs) > 0 {
-						_, _, _ = applyConnBlockActionForMACs(s, "unblock", kind, normVal, mutatedMainMACs, hotspotScriptExists)
-					}
-					s.refreshDNSTKBlocklist(time.Now())
+				if doHotspot && !batch.rollback(s, w) {
+					return
 				}
 				writeJSON(w, http.StatusBadRequest, map[string]any{
 					"ok":     false,
@@ -3591,16 +3460,8 @@ func (s *server) apiLeakGuardBlockDomain(w http.ResponseWriter, r *http.Request)
 			}
 		} else {
 			if _, _, herr := sf.UnblockDomain(normVal); herr != nil {
-				if doHotspot {
-					for prevIP, prevMACs := range removedAlsoIPMACs {
-						if len(prevMACs) > 0 {
-							_, _, _ = applyConnBlockActionForMACs(s, "block", "ip", prevIP, prevMACs, hotspotScriptExists)
-						}
-					}
-					if len(mutatedMainMACs) > 0 {
-						_, _, _ = applyConnBlockActionForMACs(s, "block", kind, normVal, mutatedMainMACs, hotspotScriptExists)
-					}
-					s.refreshDNSTKBlocklist(time.Now())
+				if doHotspot && !batch.rollback(s, w) {
+					return
 				}
 				writeJSON(w, http.StatusBadRequest, map[string]any{
 					"ok":     false,
@@ -3622,11 +3483,8 @@ func (s *server) apiLeakGuardBlockDomain(w http.ResponseWriter, r *http.Request)
 	if doHost && kind == "ip" && reqUID > 0 && sf != nil {
 		if act == "block" {
 			if _, _, herr := sf.AddUIDBlockTarget(reqUID, normVal, reqPkg, req.AppName); herr != nil {
-				if doHotspot {
-					if len(mutatedMainMACs) > 0 {
-						_, _, _ = applyConnBlockActionForMACs(s, "unblock", kind, normVal, mutatedMainMACs, hotspotScriptExists)
-					}
-					s.refreshDNSTKBlocklist(time.Now())
+				if doHotspot && !batch.rollback(s, w) {
+					return
 				}
 				errCode := "self_uid_block_failed"
 				errDetail := herr.Error()
@@ -3651,11 +3509,8 @@ func (s *server) apiLeakGuardBlockDomain(w http.ResponseWriter, r *http.Request)
 			}
 		} else {
 			if _, herr := sf.RemoveUIDBlockTarget(reqUID, normVal); herr != nil {
-				if doHotspot {
-					if len(mutatedMainMACs) > 0 {
-						_, _, _ = applyConnBlockActionForMACs(s, "block", kind, normVal, mutatedMainMACs, hotspotScriptExists)
-					}
-					s.refreshDNSTKBlocklist(time.Now())
+				if doHotspot && !batch.rollback(s, w) {
+					return
 				}
 				errCode := "self_uid_unblock_failed"
 				errDetail := herr.Error()
@@ -3682,7 +3537,6 @@ func (s *server) apiLeakGuardBlockDomain(w http.ResponseWriter, r *http.Request)
 
 	cbNow := readConnBlocks(s.hncDir)
 	now := time.Now().Unix()
-	var undoID string
 
 	eng.mu.Lock()
 	if act == "block" {
@@ -3698,18 +3552,18 @@ func (s *server) apiLeakGuardBlockDomain(w http.ResponseWriter, r *http.Request)
 		if targetScope == leakTargetScopeBoth && kind != "domain" && hostUndoUID == 0 {
 			effectiveUndoScope = leakTargetScopeHotspot
 		}
-		sum := sha1.Sum([]byte(fmt.Sprintf("%d|%s|%s|%s|%d|%s", time.Now().UnixNano(), effectiveUndoScope, kind, normVal, hostUndoUID, strings.Join(targetMACs, ","))))
-		undoID = "ub_" + hex.EncodeToString(sum[:6])
-		eng.pushUndoLocked(LeakBlockUndoEntry{
-			ID:          undoID,
-			DstHost:     normVal,
-			Kind:        kind,
-			TargetScope: effectiveUndoScope,
-			UID:         hostUndoUID,
-			AlsoIP:      blockedAlsoIP,
-			MACs:        append([]string(nil), targetMACs...),
-			CreatedAt:   now,
-		})
+		if undoID != "" {
+			eng.pushUndoLocked(LeakBlockUndoEntry{
+				ID:          undoID,
+				DstHost:     normVal,
+				Kind:        kind,
+				TargetScope: effectiveUndoScope,
+				UID:         hostUndoUID,
+				AlsoIP:      blockedAlsoIP,
+				MACs:        append([]string(nil), targetMACs...),
+				CreatedAt:   now,
+			})
+		}
 	} else {
 		if doHotspot {
 			if !hasAnyDeviceConnBlock(cbNow, normVal) {
@@ -3727,7 +3581,7 @@ func (s *server) apiLeakGuardBlockDomain(w http.ResponseWriter, r *http.Request)
 	}
 	eng.recomputeEventsBlockedLocked(cbNow)
 	undoCnt := len(eng.undoStack)
-	_ = eng.saveStateLocked()
+	saveErr := eng.saveStateLocked()
 	eng.mu.Unlock()
 
 	if doHotspot {
@@ -3774,6 +3628,20 @@ func (s *server) apiLeakGuardBlockDomain(w http.ResponseWriter, r *http.Request)
 		respBody["guard_forced"] = true
 		respBody["vendor"] = guardDecision.Vendor
 	}
+	if doHotspot {
+		respBody["status"], respBody["steps"] = batch.result.Status, batch.result.Steps
+		if !batch.result.OK {
+			respBody["ok"], respBody["error"] = false, batch.result.Error
+			writeJSON(w, actionHTTPStatus(batch.result), respBody)
+			return
+		}
+	}
+	if saveErr != nil {
+		respBody["ok"], respBody["error"], respBody["status"] = false, "write state failed", actionStatusPartial
+		respBody["detail"] = "策略已修改，撤销记录保存失败"
+		writeJSON(w, http.StatusInternalServerError, respBody)
+		return
+	}
 	writeJSON(w, http.StatusOK, respBody)
 }
 
@@ -3814,6 +3682,10 @@ func (s *server) apiLeakGuardUndoBlock(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !s.lockFilterWrite(w, r, reqTargetScopeRaw == "" || reqTargetScopeRaw == leakTargetScopeBoth) {
+		return
+	}
+	defer s.actionMu.Unlock()
 	st := s.v6State()
 	eng := st.leakGuard
 	sf := st.selfFirewall
@@ -3902,68 +3774,21 @@ func (s *server) apiLeakGuardUndoBlock(w http.ResponseWriter, r *http.Request) {
 		errResp       *actionResp
 	)
 
+	var batch leakFilterBatch
 	if undoHotspot {
-		scriptExists := false
-		if stFile, err := os.Stat(filepath.Join(s.hncDir, "bin", "connblock_sync.sh")); err == nil && !stFile.IsDir() {
-			scriptExists = true
-		}
-
-		existingCB := readConnBlocks(s.hncDir)
-		macSet := make(map[string]bool, len(entry.MACs))
-		for _, m := range entry.MACs {
-			nm := strings.ToLower(strings.TrimSpace(m))
-			if validMAC(nm) && !macSet[nm] {
-				macSet[nm] = true
-				macsToUnblock = append(macsToUnblock, nm)
-			}
-		}
-		if len(macsToUnblock) == 0 {
-			for _, it := range existingCB.Items {
-				nm := strings.ToLower(strings.TrimSpace(it.MAC))
-				if it.Kind == entry.Kind && strings.EqualFold(it.Value, entry.DstHost) && validMAC(nm) && !macSet[nm] {
-					macSet[nm] = true
-					macsToUnblock = append(macsToUnblock, nm)
+		macsToUnblock = append([]string(nil), entry.MACs...)
+		if len(macsToUnblock) == 0 || entry.ID == "" {
+			result := filterRejected("conflict", "旧撤销记录缺少明确的设备或来源，保留原规则")
+			errResp = &result
+		} else {
+			result := batch.apply(s, "undo", entry.Kind, entry.DstHost, entry.AlsoIP, entry.ID, macsToUnblock)
+			applied, lastDetail = batch.count, result.Detail
+			if !result.OK || result.Status == actionStatusPendingSync {
+				result.OK = false
+				if result.Error == "" {
+					result.Error = "sync pending"
 				}
-			}
-		}
-		sort.Strings(macsToUnblock)
-
-		alsoMACsToUnblock := append([]string(nil), macsToUnblock...)
-		if entry.AlsoIP != "" {
-			alsoSet := make(map[string]bool, len(alsoMACsToUnblock))
-			for _, m := range alsoMACsToUnblock {
-				alsoSet[m] = true
-			}
-			for _, it := range existingCB.Items {
-				nm := strings.ToLower(strings.TrimSpace(it.MAC))
-				if it.Kind == "ip" && strings.EqualFold(it.Value, entry.AlsoIP) && validMAC(nm) && !alsoSet[nm] {
-					alsoSet[nm] = true
-					alsoMACsToUnblock = append(alsoMACsToUnblock, nm)
-				}
-			}
-			sort.Strings(alsoMACsToUnblock)
-		}
-
-		applied, lastDetail, errResp = applyConnBlockActionForMACs(s, "unblock", entry.Kind, entry.DstHost, macsToUnblock, scriptExists)
-		if errResp == nil && entry.AlsoIP != "" {
-			alsoApplied, alsoDetail, ipErrResp := applyConnBlockActionForMACs(s, "unblock", "ip", entry.AlsoIP, alsoMACsToUnblock, scriptExists)
-			if ipErrResp != nil {
-				errResp = ipErrResp
-			} else {
-				applied += alsoApplied
-				if lastDetail == "" && alsoDetail != "" {
-					lastDetail = alsoDetail
-				}
-			}
-		}
-		if errResp == nil && applied == 0 && scriptExists {
-			connBlockMu.Lock()
-			syncOut, syncErr := s.connBlockSyncLocked(true)
-			connBlockMu.Unlock()
-			if syncErr != nil {
-				errResp = &actionResp{OK: false, Error: "sync failed", Detail: syncOut}
-			} else if lastDetail == "" {
-				lastDetail = syncOut
+				errResp = &result
 			}
 		}
 	}
@@ -3999,18 +3824,23 @@ func (s *server) apiLeakGuardUndoBlock(w http.ResponseWriter, r *http.Request) {
 		eng.mu.Lock()
 		eng.undoStack = prevStackSnapshot
 		remUndo := len(eng.undoStack)
-		_ = eng.saveStateLocked()
+		stateErr := eng.saveStateLocked()
 		eng.mu.Unlock()
 		if undoHotspot {
 			s.refreshDNSTKBlocklist(time.Now())
 		}
-		status := http.StatusInternalServerError
+		status := actionHTTPStatus(*errResp)
+		if stateErr != nil {
+			errResp.Detail += "；撤销栈重存失败"
+		}
+
 		if errResp.Error == "bad params" {
 			status = http.StatusBadRequest
 		}
 		writeJSON(w, status, map[string]any{
-			"ok":             false,
-			"error":          errResp.Error,
+			"ok":    false,
+			"error": errResp.Error,
+			"steps": errResp.Steps, "status": errResp.Status,
 			"detail":         errResp.Detail,
 			"undo_id":        entry.ID,
 			"remaining_undo": remUndo,

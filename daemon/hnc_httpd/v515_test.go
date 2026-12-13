@@ -304,7 +304,7 @@ func TestConnBlocks(t *testing.T) {
 		_ = os.MkdirAll(filepath.Join(dir, d), 0o755)
 	}
 	// 假脚本: 把收到的 flat 复制一份, 输出最后一行
-	_ = os.WriteFile(filepath.Join(dir, "bin", "connblock_sync.sh"), []byte("cp \"$HNC_DIR/run/conn_blocks.flat\" \"$HNC_DIR/run/synced\" 2>/dev/null; echo CONN_BLOCK=on rules=$(wc -l < \"$HNC_DIR/run/conn_blocks.flat\")\n"), 0o755)
+	filterStubConn(t, dir)
 	t.Setenv("HNC_DIR", dir)
 	_ = os.WriteFile(filepath.Join(dir, "run", "dpi_ipname.json"), []byte(`{"entries":{"198.51.100.11":{"name":"v26.solo-stream.example.net"},"198.51.100.22":{"name":"solo-stream.example.net"},"1.1.1.1":{"name":"dns1.solo-stream.example.net"},"8.8.4.4":{"name":"dns2.solo-stream.example.net"},"3.3.3.3":{"name":"notsolo-stream.example.net"}}}`), 0o644)
 	s := newServer(dir)

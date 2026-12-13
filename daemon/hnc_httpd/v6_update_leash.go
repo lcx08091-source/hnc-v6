@@ -312,7 +312,7 @@ func (e *updateLeashEngine) ReloadFromDisk() {
 			if !matched {
 				matched, vendor = e.matchUpdateTargetLocked(grpHost, "")
 			}
-			if strings.Contains(it.Label, "UpdateLeash") || e.pausedSet[skey] || matched {
+			if isLeashBlock(it) || (it.Owner == "" && it.Label == "UpdateLeash 暂停更新") {
 				newPaused[skey] = true
 				delete(e.bypassedSet, skey)
 				if sess, exists := e.sessions[skey]; exists {
@@ -1377,91 +1377,59 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 			if skey == "" && mac != "" && host != "" {
 				skey = mac + "|" + host
 			}
-			type unpausePair struct {
-				mac     string
-				grpHost string
+			if !s.lockFilterWrite(w, r, false) {
+				return
 			}
-			var unpaused []unpausePair
-
+			defer s.actionMu.Unlock()
+			// 在确认配置来源前不要把会话提前改为“已放行”。同一组内只清本模块管理的项。
+			keys := map[string]bool{}
 			eng.mu.Lock()
-			matched := 0
 			if skey != "" {
-				wasPaused := eng.pausedSet[skey]
-				eng.bypassedSet[skey] = true
-				delete(eng.pausedSet, skey)
-				if sess, ok := eng.sessions[skey]; ok {
-					if sess.Paused {
-						wasPaused = true
+				keys[skey] = true
+			} else {
+				for k, sess := range eng.sessions {
+					if (mac == "" || sess.MAC == mac) && (host == "" || sess.DstHost == host) {
+						keys[k] = true
 					}
+				}
+			}
+			eng.mu.Unlock()
+			cbResp := s.editConnBlocks(func(f *connBlockFile) actionResp {
+				kept := f.Items[:0]
+				for _, cur := range f.Items {
+					group := canonicalUpdateHostGroup(cur.Value, cur.Value)
+					if keys[cur.MAC+"|"+group] {
+						if !isLeashBlock(cur) {
+							return filterRejected("conflict", "同组存在其他来源或旧版封锁，已保留原规则")
+						}
+						continue
+					}
+					kept = append(kept, cur)
+				}
+				f.Items = kept
+				return actionResp{OK: true}
+			})
+			if !cbResp.OK && cbResp.stepState("config") != actionStepVerified {
+				writeActionResp(w, actionHTTPStatus(cbResp), cbResp)
+				return
+			}
+			eng.mu.Lock()
+			for k := range keys {
+				eng.bypassedSet[k] = true
+				delete(eng.pausedSet, k)
+				if sess := eng.sessions[k]; sess != nil {
 					sess.BypassOnce = true
 					sess.Paused = false
 					sess.State = leashStateBypassed
 					sess.AppliedKbps = 0
 				}
-				if parts := strings.SplitN(skey, "|", 2); len(parts) == 2 {
-					pm := canonMAC(parts[0])
-					ph := strings.TrimSpace(parts[1])
-					if pm != "" && ph != "" && (wasPaused || rawHost != "" || ph != "") {
-						unpaused = append(unpaused, unpausePair{mac: pm, grpHost: ph})
-					}
-				}
-				matched++
-			} else {
-				for k, sess := range eng.sessions {
-					if (mac == "" || sess.MAC == mac) && (host == "" || sess.DstHost == host) {
-						wasPaused := eng.pausedSet[k] || sess.Paused
-						eng.bypassedSet[k] = true
-						delete(eng.pausedSet, k)
-						sess.BypassOnce = true
-						sess.Paused = false
-						sess.State = leashStateBypassed
-						sess.AppliedKbps = 0
-						if wasPaused && sess.MAC != "" && sess.DstHost != "" {
-							unpaused = append(unpaused, unpausePair{mac: sess.MAC, grpHost: sess.DstHost})
-						}
-						matched++
-					}
-				}
 			}
 			eng.mu.Unlock()
-
-			// 同步清理底层 conn_blocks 中的暂停更新阻断项，防止 bypass_once 内存放行后内核仍继续 DROP
-			if s != nil && s.hncDir != "" && len(unpaused) > 0 {
-				delSeen := make(map[string]bool)
-				tryDel := func(m, target string) {
-					kind, normVal, ok := normalizeBlockTarget(target)
-					if !ok || m == "" {
-						return
-					}
-					dk := m + "|" + kind + "|" + normVal
-					if delSeen[dk] {
-						return
-					}
-					delSeen[dk] = true
-					_ = actionConnBlockDel(s, map[string]string{
-						"mac":   m,
-						"kind":  kind,
-						"value": normVal,
-					})
-				}
-				cbf := readConnBlocks(s.hncDir)
-				for _, up := range unpaused {
-					if rawHost != "" && (mac == "" || mac == up.mac) {
-						tryDel(up.mac, rawHost)
-					}
-					tryDel(up.mac, up.grpHost)
-					for _, it := range cbf.Items {
-						if canonMAC(it.MAC) != up.mac {
-							continue
-						}
-						itGrp := canonicalUpdateHostGroup(it.Value, it.Value)
-						if itGrp == up.grpHost || strings.EqualFold(strings.TrimSpace(it.Value), up.grpHost) {
-							tryDel(up.mac, it.Value)
-						}
-					}
-				}
+			if !cbResp.OK {
+				writeActionResp(w, actionHTTPStatus(cbResp), cbResp)
+				return
 			}
-
+			matched := len(keys)
 			var resp map[string]any
 			if isOffReadOnly() {
 				resp = eng.ReadOnlySnapshot()
@@ -1471,6 +1439,7 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 			}
 			resp["action"] = "bypass_once"
 			resp["bypassed_sessions"] = matched
+			resp["status"], resp["steps"] = cbResp.Status, cbResp.Steps
 			writeJSON(w, http.StatusOK, resp)
 
 		case "pause_update", "resume_update":
@@ -1496,34 +1465,28 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "valid dst_host required"})
 				return
 			}
-			scriptExists := false
-			if st, err := os.Stat(filepath.Join(s.hncDir, "bin", "connblock_sync.sh")); err == nil && !st.IsDir() {
-				scriptExists = true
-			}
-			cbParams := map[string]string{
-				"mac":   mac,
-				"kind":  kind,
-				"value": normVal,
-				"label": "UpdateLeash 暂停更新",
-			}
-			var cbResp actionResp
-			if pause {
-				cbResp = actionConnBlockAdd(s, cbParams)
-			} else {
-				cbResp = actionConnBlockDel(s, cbParams)
-			}
-			if !cbResp.OK && !(cbResp.Error == "sync failed" && !scriptExists) && !(!pause && cbResp.Error == "not found") {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": cbResp.Error, "detail": cbResp.Detail})
+			if !s.lockFilterWrite(w, r, false) {
 				return
 			}
-
+			defer s.actionMu.Unlock()
+			cbResp := s.changeUpdatePause(mac, kind, normVal, pause)
+			if !cbResp.OK && cbResp.stepState("config") != actionStepVerified {
+				writeActionResp(w, actionHTTPStatus(cbResp), cbResp)
+				return
+			}
 			grpHost := canonicalUpdateHostGroup(normVal, normVal)
 			skey := mac + "|" + grpHost
 			now := time.Now()
 			eng.mu.Lock()
 			if pause {
 				eng.pausedSet[skey] = true
-				if _, exists := eng.sessions[skey]; !exists {
+				delete(eng.bypassedSet, skey)
+				if sess := eng.sessions[skey]; sess != nil {
+					sess.BypassOnce = false
+					sess.Paused = true
+					sess.State = leashStatePaused
+					sess.AppliedKbps = 0
+				} else {
 					_, vendor := eng.matchUpdateTargetLocked(grpHost, "")
 					eng.sessions[skey] = &UpdateLeashSession{
 						SessionKey:     skey,
@@ -1540,10 +1503,20 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 				}
 			} else {
 				delete(eng.pausedSet, skey)
+				if sess := eng.sessions[skey]; sess != nil {
+					sess.Paused = false
+					if sess.State == leashStatePaused {
+						sess.State = leashStateGrace
+					}
+				}
 			}
 			eng.mu.Unlock()
-
+			if !cbResp.OK {
+				writeActionResp(w, actionHTTPStatus(cbResp), cbResp)
+				return
+			}
 			resp := eng.snapshot(false)
+			resp["status"], resp["steps"] = cbResp.Status, cbResp.Steps
 			resp["action"] = act
 			resp["paused"] = pause
 			resp["dst_host"] = normVal

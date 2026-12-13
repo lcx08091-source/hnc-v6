@@ -784,11 +784,13 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 	out = s.simAppendDevices(out, seen)
 
 	// v6.x: 应用时长上限 / 类别封锁(app_time.go); 只给有配置的设备加这两个字段
-	if ctl := s.appControlsByMAC(time.Now()); len(ctl) > 0 {
+	ctl, controlsAvailable, controlsPending := s.appControlsView(time.Now())
+	if len(ctl) > 0 {
 		for _, d := range out {
 			if c := ctl[strings.ToLower(asString(d["mac"]))]; c != nil {
 				d["app_time_limits"] = c["app_time_limits"]
 				d["category_blocks"] = c["category_blocks"]
+				d["app_controls_available"], d["app_controls_sync_pending"] = controlsAvailable, controlsPending
 			}
 		}
 	}
@@ -836,12 +838,14 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 		hsActive = true
 	}
 	return http.StatusOK, map[string]interface{}{
-		"devices":           out,
-		"rules_available":   rulesReady,
-		"devices_available": devicesReady,
-		"hotspot_active":    hsActive,
-		"whitelist_mode":    rulesMap["whitelist_mode"],
-		"remote_enabled":    rulesMap["remote_enabled"],
+		"devices":                   out,
+		"rules_available":           rulesReady,
+		"app_controls_available":    controlsAvailable,
+		"app_controls_sync_pending": controlsPending,
+		"devices_available":         devicesReady,
+		"hotspot_active":            hsActive,
+		"whitelist_mode":            rulesMap["whitelist_mode"],
+		"remote_enabled":            rulesMap["remote_enabled"],
 	}
 }
 

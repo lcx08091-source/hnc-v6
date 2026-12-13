@@ -19,7 +19,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -49,27 +51,47 @@ func encdnsPath(hncDir string) string { return filepath.Join(hncDir, "data", "en
 
 func validEncdnsPolicy(p string) bool { return p == "off" || p == "dot" || p == "strict" }
 
-func loadEncdns(hncDir string) encdnsConf {
+func decodeEncdns(b []byte) (encdnsConf, error) {
 	c := encdnsConf{Policy: "off", Devices: map[string]string{}}
-	b, err := os.ReadFile(encdnsPath(hncDir))
-	if err != nil {
-		return c
+	if b == nil {
+		return c, nil
 	}
-	var x encdnsConf
-	if json.Unmarshal(b, &x) != nil {
-		return c
+	var raw encdnsConf
+	if json.Unmarshal(b, &raw) != nil || !validEncdnsPolicy(raw.Policy) || len(raw.Devices) > encdnsMaxDevices {
+		return c, errors.New("加密 DNS 策略损坏")
 	}
-	if validEncdnsPolicy(x.Policy) {
-		c.Policy = x.Policy
-	}
-	for m, p := range x.Devices {
-		m = strings.ToLower(strings.TrimSpace(m))
-		if validMAC(m) && validEncdnsPolicy(p) {
-			c.Devices[m] = p
+	for k, v := range raw.Devices {
+		mac := strings.ToLower(k)
+		if !validMAC(mac) || isSimMAC(mac) || mac == allHotspotMAC || !validEncdnsPolicy(v) || c.Devices[mac] != "" {
+			return encdnsConf{Policy: "off", Devices: map[string]string{}}, errors.New("加密 DNS 设备策略损坏")
 		}
+		c.Devices[mac] = v
 	}
-	c.Ts = x.Ts
+	c.Policy, c.Ts = raw.Policy, raw.Ts
+	return c, nil
+}
+
+func readEncdns(dir string, prev filterSync) (encdnsConf, []byte, error) {
+	b, err := filterConfigBytes(dir, encdnsPath(dir), prev.HadConfig)
+	if err != nil {
+		return encdnsConf{Policy: "off", Devices: map[string]string{}}, nil, err
+	}
+	c, err := decodeEncdns(b)
+	return c, b, err
+}
+
+func loadEncdns(dir string) encdnsConf {
+	// 兼容只读旧调用者。写入与规则应用一律使用能区分读取失败的 readEncdns。
+	c, _, _ := readEncdns(dir, lastFilterSync(dir, encSyncFile))
 	return c
+}
+
+func encdnsTarget(dir string, c encdnsConf, b []byte) string {
+	iface := ""
+	if c.Policy != "off" {
+		iface = readHotspotIfaceName(dir)
+	}
+	return filterDigest(b, []byte(iface))
 }
 
 func actionEncdnsSet(s *server, p map[string]string) actionResp {
@@ -82,62 +104,120 @@ func actionEncdnsSet(s *server, p map[string]string) actionResp {
 			scope = "device"
 		}
 	}
-	encdnsMu.Lock()
-	defer encdnsMu.Unlock()
-
-	c := loadEncdns(s.hncDir)
 	switch scope {
 	case "global":
 		if !validEncdnsPolicy(policy) {
-			return actionResp{OK: false, Error: "bad params", Detail: "policy must be off|dot|strict"}
+			return filterRejected("bad params", "policy must be off|dot|strict")
 		}
-		if c.Policy == policy {
-			return actionResp{OK: true, Detail: "no change"}
-		}
-		c.Policy = policy
 	case "device":
-		if !validMAC(mac) {
-			return actionResp{OK: false, Error: "bad params", Detail: "invalid mac"}
+		if !validMAC(mac) || mac == allHotspotMAC || isSimMAC(mac) {
+			return filterRejected("bad params", "invalid mac")
 		}
-		if dpiCtlSkipMAC(mac) {
-			return actionResp{OK: false, Error: "bad params", Detail: "模拟设备不下发 iptables"}
-		}
-		switch {
-		case policy == "inherit" || policy == "":
-			if _, ok := c.Devices[mac]; !ok {
-				return actionResp{OK: true, Detail: "no change"}
-			}
-			delete(c.Devices, mac)
-		case validEncdnsPolicy(policy):
-			if c.Devices[mac] == policy {
-				return actionResp{OK: true, Detail: "no change"}
-			}
-			if _, ok := c.Devices[mac]; !ok && len(c.Devices) >= encdnsMaxDevices {
-				return actionResp{OK: false, Error: "too many", Detail: "按设备覆盖已达上限 64"}
-			}
-			c.Devices[mac] = policy
-		default:
-			return actionResp{OK: false, Error: "bad params", Detail: "policy must be off|dot|strict|inherit"}
+		if !validEncdnsPolicy(policy) && policy != "" && policy != "inherit" {
+			return filterRejected("bad params", "policy must be off|dot|strict|inherit")
 		}
 	default:
-		return actionResp{OK: false, Error: "bad params", Detail: "scope must be global|device"}
+		return filterRejected("bad params", "scope must be global|device")
 	}
-	c.Ts = time.Now().Unix()
-	b, _ := json.Marshal(c)
-	if err := discoverWriteAtomic(encdnsPath(s.hncDir), b); err != nil {
-		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
+	encdnsMu.Lock()
+	defer encdnsMu.Unlock()
+	dir := s.hncDir
+	unlock, err := acquireCrossProcJSONLock(dir)
+	if err != nil {
+		return filterRejected("write failed", err.Error())
 	}
+	prev := lastFilterSync(dir, encSyncFile)
+	c, old, err := readEncdns(dir, prev)
+	if err != nil {
+		unlock()
+		return filterRejected("read failed", err.Error())
+	}
+	var changed bool
+	switch {
+	case scope == "global":
+		changed = c.Policy != policy
+		c.Policy = policy
+	case policy == "inherit" || policy == "":
+		_, changed = c.Devices[mac]
+		delete(c.Devices, mac)
+	default:
+		if _, ok := c.Devices[mac]; !ok && len(c.Devices) >= encdnsMaxDevices {
+			unlock()
+			return filterRejected("too many", "按设备覆盖已达上限 64")
+		}
+		changed = c.Devices[mac] != policy
+		c.Devices[mac] = policy
+	}
+	data := old
+	if changed || data == nil {
+		c.Ts = time.Now().Unix()
+		data, err = json.Marshal(c)
+		if err == nil {
+			err = commitFilterConfig(dir, encdnsPath(dir), old, data)
+		}
+	}
+	unlock()
+	if err != nil {
+		return filterRejected("write failed", err.Error())
+	}
+	if !changed && prev.State == actionStepVerified && prev.Target == encdnsTarget(dir, c, data) {
+		// 只有本代同一目标已读回才允许幂等快返，避免清掉已累计的计数器。
+		return actionResp{OK: true, Status: actionStatusApplied, Detail: "no change"}.withStep("config", actionStepVerified).withStep("firewall", actionStepSkipped)
+	}
+	return s.applyEncdnsLocked(c, data, prev)
+}
 
-	encdnsCountersInvalidate()
-	rc, out := runBin(s.hncDir, "encdns_sync.sh")
-	encdnsCountersInvalidate()
-	s.refreshDNSTKBlocklist(time.Now())
-	out = lastLine(strings.TrimSpace(out))
-	if rc != 0 {
-		return actionResp{OK: false, Error: "encdns sync failed", Detail: out}
+func (s *server) applyEncdnsLocked(c encdnsConf, data []byte, prev filterSync) actionResp {
+	dir := s.hncDir
+	target := encdnsTarget(dir, c, data)
+	rec := filterSync{HadConfig: true, Target: target, State: actionStepUnknown, Attempts: 1}
+	if prev.Target == target {
+		rec.Attempts = min(8, max(0, prev.Attempts)+1)
 	}
-	triggerOffloadGuardApplyAsync(s.hncDir)
-	return actionResp{OK: true, Detail: out}
+	if err := rec.store(dir, encSyncFile); err != nil {
+		return filterResult("sync record failed", 1, err.Error(), false, false).withStep("firewall", actionStepSkipped)
+	}
+	encdnsCountersInvalidate()
+	rc, out := runBin(dir, "encdns_sync.sh")
+	encdnsCountersInvalidate()
+	current, err := filterConfigBytes(dir, encdnsPath(dir), true)
+	if err != nil || !bytes.Equal(current, data) {
+		return filterReadbackFailed("加密 DNS 设置在同步期间发生变化", true)
+	}
+	s.refreshDNSTKBlocklist(time.Now())
+	f := parseFilterReceipt(out, "ENCDNS")
+	pending := f["global"] == "pending" && c.Policy != "off"
+	valid := len(f) == 1 && rc == 0 && f["ENCDNS"] == "off" && c.Policy == "off" && len(c.Devices) == 0
+	if c.Policy != "off" || len(c.Devices) > 0 {
+		valid = len(f) == 5 && f["ENCDNS"] == "on" && (f["global"] == c.Policy || pending) &&
+			f.number("devices") == len(c.Devices) && f.number("rules") >= 0 &&
+			(f["string_layer"] == "0" || f["string_layer"] == "1")
+	}
+	if target != encdnsTarget(dir, c, current) {
+		valid = false
+	}
+	result := filterResult("encdns sync failed", rc, out, valid, pending)
+	if valid && (rc == 0 || rc == 8) {
+		triggerOffloadGuardApplyAsync(dir)
+	}
+	return rec.finish(dir, encSyncFile, result)
+}
+
+// 只重试有未完成回执的显式动作；既有开机重放仍归守护进程管理。
+func (s *server) retryEncdns(now time.Time) {
+	if !encdnsMu.TryLock() {
+		return
+	}
+	defer encdnsMu.Unlock()
+	prev := lastFilterSync(s.hncDir, encSyncFile)
+	if !prev.HadConfig || prev.State == actionStepVerified {
+		return
+	}
+	c, data, err := readEncdns(s.hncDir, prev)
+	if err != nil || (prev.Target == encdnsTarget(s.hncDir, c, data) && prev.cooling(now)) {
+		return
+	}
+	s.applyEncdnsLocked(c, data, prev)
 }
 
 // ─── 计数(iptables -nvxL, 2 秒缓存)──────────────────────────────────
@@ -247,7 +327,13 @@ func (s *server) apiEncdns(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
 		return
 	}
-	c := loadEncdns(s.hncDir)
+	prev := lastFilterSync(s.hncDir, encSyncFile)
+	c, data, err := readEncdns(s.hncDir, prev)
+	if err != nil {
+		configReadUnavailable(w, "加密 DNS 策略")
+		return
+	}
+	pending := data != nil && (prev.State != actionStepVerified || prev.Target != encdnsTarget(s.hncDir, c, data))
 	macs := make([]string, 0, len(c.Devices))
 	for m := range c.Devices {
 		macs = append(macs, m)
@@ -258,7 +344,7 @@ func (s *server) apiEncdns(w http.ResponseWriter, r *http.Request) {
 		devs = append(devs, map[string]string{"mac": m, "policy": c.Devices[m]})
 	}
 	resp := map[string]interface{}{
-		"ok": true, "policy": c.Policy, "devices": c.Devices, "device_list": devs,
+		"ok": true, "sync_pending": pending, "policy": c.Policy, "devices": c.Devices, "device_list": devs,
 		"policies": encdnsPolicies, "string_layer": encdnsStringLayer(s.hncDir),
 		"tradeoff": encdnsTradeoff, "updated_at": c.Ts, "dpid": s.encdnsDpid(),
 	}
