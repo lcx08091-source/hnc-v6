@@ -527,7 +527,7 @@ fi
 WORK=""
 _rollup_cleanup() {
     if [ -n "$WORK" ] && [ -d "$WORK" ] && [ ! -L "$WORK" ]; then
-        rm -f "$WORK/names" "$WORK/agg" "$WORK/raw" "$WORK/daily" "$WORK/count" "$WORK/points" "$WORK/ordered"
+        rm -f "$WORK/names" "$WORK/agg" "$WORK/raw" "$WORK/daily" "$WORK/count" "$WORK/ranges" "$WORK/periods" "$WORK/points" "$WORK/ordered"
         rmdir "$WORK"
     fi
     _stats_unlock
@@ -544,6 +544,33 @@ DATE_START=$(_stats_day_edge "$TARGET_DATE" start) &&
     log "ERROR: 无法验证 $TARGET_DATE 的本地日界，请检查 date 和时区设置，原件已保留"
     exit 1
 }
+# 手工归档仍只重算指定日。采样器在长时间休眠、重启或日期标记提交失败后，
+# 要先补齐有原始记录的所有已结束日期，才能把标记推进到今天。
+AUTO_END=
+DATE_END=$DATE_NEXT
+if [ -n "${HNC_STATS_SAMPLE_TS:-}" ]; then
+    AUTO_END=$(_stats_local_date "$NOW_TS") && DATE_END=$(_stats_day_edge "$AUTO_END" start) &&
+        [ "$DATE_END" -ge "$DATE_NEXT" ] || {
+        log "ERROR: 无法核验 $TARGET_DATE 之后的本地日界，保留原件和日期标记"
+        exit 1
+    }
+fi
+# 每个有数据的 UTC 日只记录最早、最晚两秒，避免为每个样本调用 date。
+# 这些区间只用于定位，真实归属始终以本地自然日为准。
+_stats_periods() {
+    local start last day through=$DATE_NEXT
+    printf '%s %s\n' "$through" "$TARGET_DATE" || return 1
+    while read -r start last; do
+        [ "$through" -le "$start" ] || start=$through
+        while [ "$start" -le "$last" ]; do
+            day=$(_stats_local_date "$start") && through=$(_stats_day_edge "$day" next) &&
+                [ "$through" -gt "$start" ] && [ "$through" -le "$DATE_END" ] &&
+                printf '%s %s\n' "$through" "$day" || return 1
+            start=$through
+        done
+    done < "$WORK/ranges"
+}
+
 if [ ! -f "$RAW_FILE" ]; then
     log "raw file missing, skipping stats rollup (logs backup will still run)"
 else
@@ -573,34 +600,80 @@ AGG_TMP="$WORK/agg"
 exec 4>"$WORK/points" 5<"$WORK/points" 6>"$WORK/ordered" 7<"$WORK/ordered"
 rm -f "$WORK/points" "$WORK/ordered" || exit 1
 CUTOFF=$(awk -v now="$NOW_TS" -v h="$RAW_RETAIN_HOURS" 'BEGIN { printf "%.0f\n", now - h * 3600 }') || exit 1
-: > "$WORK/raw" || exit 1
-LC_ALL=C awk -v de="$DATE_NEXT" -v report="$WORK/count" -v keep="$WORK/raw" -v cutoff="$CUTOFF" "$_stats_rows"'
+DAILY_CUTOFF_TS=$(awk -v now="$NOW_TS" -v d="$DAILY_RETAIN_DAYS" 'BEGIN { printf "%.0f\n", now - d * 86400 }') || exit 1
+CUTOFF_DATE=$(_stats_local_date "$DAILY_CUTOFF_TS") || {
+    log "ERROR: 无法验证本地保留期日期，原件已保留"
+    exit 1
+}
+: > "$WORK/raw" && : > "$WORK/daily" && : > "$WORK/ranges" || exit 1
+set -- "$RAW_FILE"
+if [ -n "$AUTO_END" ] && [ -f "$DAILY_FILE" ]; then set -- "$DAILY_FILE" "$RAW_FILE"; fi
+LC_ALL=C awk -v de="$DATE_END" -v after="$DATE_NEXT" -v report="$WORK/count" \
+    -v keep="$WORK/raw" -v cutoff="$CUTOFF" -v ranges="$WORK/ranges" \
+    -v daily="$DAILY_FILE" -v dest="$WORK/daily" -v from="$TARGET_DATE" \
+    -v until="$AUTO_END" -v since="$CUTOFF_DATE" "$_stats_rows"'
 length($0)>=65536 { exit 1 }
-!/^[ \t\r]*$/ {
+/^[ \t\r]*$/ { next }
+FILENAME==daily {
+    if (!read_row(1)) exit 1
+    if (day>=since) {
+        print > dest
+        old_bytes+=length($0)+1
+        # 时间戳零只在临时排序流中表示该设备当天已提交，排在所有正时间戳前。
+        if (day>=from && day<until) {
+            printf "%s %19d %s 0 0\n", mac, 0, day
+            rows++
+        }
+    }
+    next
+}
+{
     # 写入中断留下的残行不参与计算，仍保留原文供排查；完整对象由 read_row 严格核验。
-    if (!read_row(0)) { bad=1; print > keep; next }
+    ok=read_row(0)
+    if (!ok || ts+0>=cutoff+0) { print > keep; raw_bytes+=length($0)+1 }
+    if (!ok) { bad=1; next }
     valid=1
-    if (ts+0>=cutoff+0) print > keep
     if (ts+0>=de+0) next
+    if (ts+0>=after+0) {
+        slot=int(ts/86400)
+        if (!(slot in low) || ts+0<low[slot]) low[slot]=ts+0
+        if (ts+0>high[slot]) high[slot]=ts+0
+        if (!first || slot<first) first=slot
+        if (slot>last) last=slot
+    }
     printf "%s %19.0f %s %s %d\n", mac, ts, rx, tx, clipped
     rows++
 }
 END {
     if (bad && !valid) exit 1
-    printf "%d %d\n", rows, bad > report
-}' "$RAW_FILE" >&4 || { log "ERROR: 检查 stats_raw.jsonl 的可读性、行格式和 64 KiB 行上限，原件已保留"; exit 1; }
-_stats_file "$WORK/raw" "$_stats_raw_limit" || exit 1
+    for (i=first; i<=last; i++) {
+        if (i in low) printf "%.0f %.0f\n", low[i], high[i] > ranges
+    }
+    printf "%d %d %d %d\n", rows, bad, raw_bytes, old_bytes > report
+}' "$@" >&4 || { log "ERROR: 检查统计表的可读性、行格式和 64 KiB 行上限，原件已保留"; exit 1; }
 exec 4>&-
-read -r expected damaged < "$WORK/count" || exit 1
+read -r expected damaged raw_bytes old_bytes < "$WORK/count" &&
+    [ "$(stat -c %s "$WORK/raw")" = "$raw_bytes" ] && _stats_file "$WORK/raw" "$_stats_raw_limit" &&
+    [ "$(stat -c %s "$WORK/daily")" = "$old_bytes" ] && _stats_periods > "$WORK/periods" || {
+    log "ERROR: 统计暂存不完整或本地日期不可核验，原件已保留"
+    exit 1
+}
 TMPDIR="$WORK" LC_ALL=C sort <&5 >&6 || { log "ERROR: 统计样本排序失败，请检查 sort 和 data 可用空间"; exit 1; }
 exec 5<&- 6>&-
 
 # 整个归档只保留当前设备的上一点和同秒待确认点。冲突秒不能
 # 参与相邻任一段求差，午夜前也只能用最后一秒的无冲突基线。
-LC_ALL=C awk -v ds="$DATE_START" -v target="$TARGET_DATE" -v expected="$expected" \
+LC_ALL=C awk -v ds="$DATE_START" -v calendar="$WORK/periods" -v expected="$expected" \
     -v damaged="$damaged" -v namesfile="$MAC_NAMES_TMP" "$_stats_counts"'
 BEGIN {
     ds = ds + 0
+    while ((r = getline line < calendar) > 0) {
+        if (split(line,p," ")!=2 || p[1]+0<=stop[n]) exit 1
+        stop[++n]=p[1]+0
+        dates[n]=p[2]
+    }
+    close(calendar)
+    if (r<0 || !n) exit 1
     while ((r = getline line < namesfile) > 0) {
         t = index(line, "\t")
         if (t > 1) names[substr(line, 1, t - 1)] = substr(line, t + 1)
@@ -617,10 +690,18 @@ function json_name(value,    i,c,out) {
     }
     return out
 }
-function point(    dx,dy) {
+function point(    dx,dy,base_bad) {
+    base_bad=conflict || clipped
     if (ts < ds) {
         partial = conflict || clipped
     } else {
+        while (ts>=stop[period]) {
+            publish()
+            if (++period>n) exit 1
+            seen=sampled=0
+            sum_rx=sum_tx="0"
+            partial=prev_bad
+        }
         seen = 1
         if (conflict) partial = 1
         else if (have_prev) {
@@ -637,33 +718,41 @@ function point(    dx,dy) {
         }
         if (clipped) partial=1
     }
+    prev_bad=base_bad
     have_prev = !conflict
     prev_rx = rx
     prev_tx = tx
 }
 function publish(    name,flags) {
-    if (!seen) return
+    if (!seen || committed[dates[period]]==mac) return
     name = (mac in names) ? json_name(names[mac]) : ""
     flags = sampled ? "" : ",\"sampled\":false"
     if (partial || damaged) flags = flags ",\"partial\":true"
     printf "{\"date\":\"%s\",\"mac\":\"%s\",\"rx\":%s,\"tx\":%s,\"name\":\"%s\"%s}\n", \
-        target, mac, sum_rx, sum_tx, name, flags
+        dates[period], mac, sum_rx, sum_tx, name, flags
 }
 {
     if (NF!=5 || $1<mac || ($1==mac && $2+0<ts)) exit 1
-    if ($1==mac && $2+0==ts) {
+    if ($1!=mac) {
+        if (pending) { point(); publish() }
+        mac=$1
+        seen=have_prev=sampled=partial=prev_bad=pending=ts=0
+        period=1
+        sum_rx=sum_tx="0"
+    }
+    if ($2=="0") {
+        if (pending || committed[$3]==mac) exit 1
+        committed[$3]=mac
+        next
+    }
+    if (pending && $2+0==ts) {
         # 加前缀强制精确字符串比较，避免 2^53 以上的相邻值被视作同一计数。
         if (("x" $3)!=("x" rx) || ("x" $4)!=("x" tx)) conflict=1
         if ($5) clipped=1
         next
     }
-    if (NR>1) point()
-    if ($1!=mac) {
-        publish()
-        mac=$1
-        seen=have_prev=sampled=partial=0
-        sum_rx=sum_tx="0"
-    }
+    if (pending) point()
+    pending=1
     ts=$2+0
     rx=$3
     tx=$4
@@ -672,7 +761,7 @@ function publish(    name,flags) {
 }
 END {
     if (NR!=expected) exit 1
-    if (NR>0) { point(); publish() }
+    if (pending) { point(); publish() }
 }' <&7 > "$AGG_TMP" || { log "ERROR: 统计排序不完整或聚合失败，原件已保留"; exit 1; }
 exec 7<&-
 
@@ -683,21 +772,18 @@ log "aggregated $agg_count device-days for $TARGET_DATE"
 # 3. 先把两张表全部暂存到同一文件系统。任一读取或写入失败均不裁剪原始计数。
 publish_daily=0
 if [ -f "$DAILY_FILE" ] || [ -s "$AGG_TMP" ]; then
-    DAILY_CUTOFF_TS=$(awk -v now="$NOW_TS" -v d="$DAILY_RETAIN_DAYS" 'BEGIN { printf "%.0f\n", now - d * 86400 }') || exit 1
-    CUTOFF_DATE=$(_stats_local_date "$DAILY_CUTOFF_TS") || {
-        log "ERROR: 无法验证本地保留期日期，原件已保留"
-        exit 1
-    }
     set -- "$AGG_TMP"
-    [ ! -f "$DAILY_FILE" ] || set -- "$DAILY_FILE" "$AGG_TMP"
     replace=""
-    [ ! -s "$AGG_TMP" ] || replace=$TARGET_DATE
+    if [ -z "$AUTO_END" ]; then
+        [ ! -f "$DAILY_FILE" ] || set -- "$DAILY_FILE" "$AGG_TMP"
+        [ ! -s "$AGG_TMP" ] || replace=$TARGET_DATE
+    fi
     LC_ALL=C awk -v cutoff="$CUTOFF_DATE" -v target="$replace" -v fresh="$AGG_TMP" "$_stats_rows"'
         length($0)>=65536 { exit 1 }
         !/^[ \t\r]*$/ {
             if (!read_row(1)) exit 1
             if (day >= cutoff && (day != target || FILENAME == fresh)) print
-        }' "$@" > "$WORK/daily" && _stats_file "$WORK/daily" "$_stats_daily_limit" || {
+        }' "$@" >> "$WORK/daily" && _stats_file "$WORK/daily" "$_stats_daily_limit" || {
         log "ERROR: 请检查 stats_daily.jsonl 的 16 MiB 文件上限、64 KiB 行上限和 data 可用空间，原件已保留"
         exit 1
     }
