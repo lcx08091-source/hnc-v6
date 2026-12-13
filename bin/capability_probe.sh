@@ -45,33 +45,69 @@ find_bin() {
 
 TC_BIN=$(find_bin)
 IP_BIN=$(command -v ip 2>/dev/null || echo ip)
-# rc1.22 webfix4: Linux IFNAMSIZ limits ifname to 15 chars (16 with NUL).
-# Old names "hnc_probe_dummy_$$" etc were 16-21 chars and got rejected by
-# `ip link add` ("dev not a valid ifname"), making capability_probe wrongly
-# conclude IFB/HTB/netem/mirred are all unsupported even when the kernel
-# fully supports them. Use compact prefixes; PID's last 5 digits keep names
-# unique within reasonable concurrency.
-__shortpid=$$
-case "$__shortpid" in
-    ?????*) __shortpid=$(printf '%s' "$__shortpid" | tail -c 5) ;;
-esac
-DUMMY="hnc_p_d_${__shortpid}"
-PEER="hnc_p_p_${__shortpid}"
-IFB="hnc_p_i_${__shortpid}"
+# Linux 的 PID 最多 7 位，加上前缀仍不超过 IFNAMSIZ-1。并发探测不能截断 PID。
+DUMMY="hnc_p_d_$$"
+PEER="hnc_p_p_$$"
+IFB="hnc_p_i_$$"
 TMPERR="$RUN/cap_probe_err.$$"
-
-cleanup() {
-    "$TC_BIN" qdisc del dev "$DUMMY" root >/dev/null 2>&1 || true
-    "$TC_BIN" qdisc del dev "$DUMMY" clsact >/dev/null 2>&1 || true
-    "$TC_BIN" qdisc del dev "$DUMMY" ingress >/dev/null 2>&1 || true
-    "$IP_BIN" link del "$DUMMY" >/dev/null 2>&1 || true
-    "$IP_BIN" link del "$PEER" >/dev/null 2>&1 || true
-    "$IP_BIN" link del "$IFB" >/dev/null 2>&1 || true
-    rm -f "$TMPERR" 2>/dev/null || true
+TMP="$OUT.tmp.$$"
+SYS_NET=${HNC_SYS_NET:-/sys/class/net}
+cap_index() {
+    local v
+    { read -r v < "$SYS_NET/$1/ifindex"; } 2>/dev/null || v=
+    if [ -z "$v" ]; then
+        v=$("$IP_BIN" -o link show dev "$1" 2>/dev/null | sed -n '1s/^\([0-9][0-9]*\):.*/\1/p')
+    fi
+    case "$v" in ''|0*|*[!0-9]*|???????????*) echo 0 ;; *) echo "$v" ;; esac
 }
-trap cleanup EXIT INT TERM
+
+# 设备名可能冲突；创建失败时绝不能清理同名的外部设备。删链路自带清理 qdisc。
+cap_del_owned() {
+    [ -n "$2" ] || return 0
+    [ "$(cap_index "$1")" = "$2" ] || return 0
+    "$IP_BIN" link del "$1" >/dev/null 2>&1
+}
+
+DUMMY_OWN=""
+PEER_OWN=""
+IFB_OWN=""
+cleanup() {
+    local err=0
+    cap_del_owned "$DUMMY" "$DUMMY_OWN" || err=1
+    cap_del_owned "$PEER" "$PEER_OWN" || err=1
+    cap_del_owned "$IFB" "$IFB_OWN" || err=1
+    rm -f "$TMPERR" "$TMP" "$RUN/cap_qdisc_out.$$" 2>/dev/null || true
+    if [ "$err" != 0 ]; then
+        log "scratch cleanup incomplete pid=$$"
+        exit 75
+    fi
+}
+trap cleanup EXIT
+trap 'exit 75' INT TERM
+
+# 仅在明确可用的沙箱中判定内核能力。权限、忙碌、接口消失等不证明内核不支持。
+PROBE_COMPLETE=true
+PROBE_REASON=ready
+cap_incomplete() {
+    PROBE_COMPLETE=false
+    if [ "$PROBE_REASON" = ready ] || [ "$1" = permissions ]; then PROBE_REASON=$1; fi
+}
+cap_transient() {
+    case "$1" in
+        *"Operation not permitted"*|*"Permission denied"*|*"permission denied"*)
+            cap_incomplete permissions ;;
+        *"temporarily unavailable"*|*"or resource busy"*|*"File exists"*|*"No such device"*|*"Cannot find device"*|*"Cannot allocate memory"*|*"timed out"*)
+            cap_incomplete temporary_error ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
 
 run_tc() {
+    [ "${DUMMY_CREATE:-}" != true ] || [ "$(cap_index "$DUMMY")" = "$DUMMY_OWN" ] || {
+        echo 'No such device' > "$TMPERR"
+        return 1
+    }
     : > "$TMPERR"
     "$TC_BIN" "$@" > /dev/null 2>"$TMPERR"
 }
@@ -83,14 +119,13 @@ last_err() { head -1 "$TMPERR" 2>/dev/null | tr '\r\n' ' ' | cut -c1-180; }
 
 probe_root_qdisc() {
     # $1=name, rest=tc args after qdisc replace dev DUMMY root
-    "$TC_BIN" qdisc del dev "$DUMMY" root >/dev/null 2>&1 || true
-    : > "$TMPERR"
-    "$TC_BIN" qdisc replace dev "$DUMMY" root "$@" > /dev/null 2>"$TMPERR"
+    run_tc qdisc del dev "$DUMMY" root || true
+    run_tc qdisc replace dev "$DUMMY" root "$@"
 }
 
 reset_ingress() {
-    "$TC_BIN" qdisc del dev "$DUMMY" clsact >/dev/null 2>&1 || true
-    "$TC_BIN" qdisc del dev "$DUMMY" ingress >/dev/null 2>&1 || true
+    run_tc qdisc del dev "$DUMMY" clsact >/dev/null 2>&1 || true
+    run_tc qdisc del dev "$DUMMY" ingress >/dev/null 2>&1 || true
 }
 ensure_ingress_parent() {
     # rc1.22 webfix5: prefer 'ingress' qdisc over 'clsact' for filter probes.
@@ -145,6 +180,13 @@ cap_run_bounded() {
             kill -TERM "$_cr_pid" 2>/dev/null
             sleep 1
             kill -KILL "$_cr_pid" 2>/dev/null
+            wait "$_cr_pid" 2>/dev/null || true
+            # 仅在确认由该子进程创建且 ifindex 未变时，代为清理超时残留。
+            local _owner="$RUN/qdisc_probe_$_cr_pid.owner" _idx
+            if [ -s "$_owner" ] && read -r _idx < "$_owner"; then
+                case "$_idx" in ''|0*|*[!0-9]*) ;; *) cap_del_owned "hnc_q_$_cr_pid" "$_idx" || return 75 ;; esac
+                rm -f "$_owner"
+            fi
             return 124
         fi
         sleep 1
@@ -157,17 +199,33 @@ cap_run_bounded() {
 TC_VERSION=$({ "$TC_BIN" -V 2>&1 || true; } | head -1 | tr '\r\n' ' ' | cut -c1-160)
 [ -n "$TC_VERSION" ] || TC_VERSION="unknown"
 TC_BINARY_OK=false
-run_tc qdisc show >/dev/null 2>&1 && TC_BINARY_OK=true
+if run_tc qdisc show; then
+    TC_BINARY_OK=true
+else
+    cap_transient "$(last_err)" || cap_incomplete tc_unavailable
+fi
 
 DUMMY_CREATE=false
 PEER_CREATE=false
 if run_ip link add dev "$DUMMY" type dummy; then
+    DUMMY_OWN=$(cap_index "$DUMMY")
     DUMMY_CREATE=true
-    run_ip link set dev "$DUMMY" up || true
+    if ! run_ip link set dev "$DUMMY" up; then
+        DUMMY_CREATE=false
+        cap_transient "$(last_err)" || cap_incomplete sandbox_unavailable
+    fi
+else
+    cap_transient "$(last_err)" || cap_incomplete sandbox_unavailable
 fi
 if run_ip link add dev "$PEER" type dummy; then
+    PEER_OWN=$(cap_index "$PEER")
     PEER_CREATE=true
-    run_ip link set dev "$PEER" up || true
+    if ! run_ip link set dev "$PEER" up; then
+        PEER_CREATE=false
+        cap_transient "$(last_err)" || cap_incomplete sandbox_unavailable
+    fi
+else
+    cap_transient "$(last_err)" || cap_incomplete sandbox_unavailable
 fi
 
 # Defaults: null means unknown/unsafe to decide. Existing HNC gates only disable on explicit false.
@@ -194,12 +252,12 @@ if [ "$DUMMY_CREATE" = true ] && [ "$TC_BINARY_OK" = true ]; then
         TC_CAKE_AUTORATE_ERR="$TC_CAKE_ERR"
     fi
     if probe_root_qdisc netem delay 50ms; then TC_NETEM=true; else TC_NETEM=false; TC_NETEM_ERR=$(last_err); fi
-    "$TC_BIN" qdisc del dev "$DUMMY" root >/dev/null 2>&1 || true
+    run_tc qdisc del dev "$DUMMY" root >/dev/null 2>&1 || true
 
     reset_ingress
-    if run_tc qdisc add dev "$DUMMY" ingress; then TC_INGRESS=true; else TC_INGRESS=false; fi
+    if run_tc qdisc add dev "$DUMMY" ingress; then TC_INGRESS=true; else TC_INGRESS=false; cap_transient "$(last_err)" && TC_INGRESS=null; fi
     reset_ingress
-    if run_tc qdisc add dev "$DUMMY" clsact; then TC_CLSACT=true; else TC_CLSACT=false; fi
+    if run_tc qdisc add dev "$DUMMY" clsact; then TC_CLSACT=true; else TC_CLSACT=false; cap_transient "$(last_err)" && TC_CLSACT=null; fi
 
     PARENT=$(ensure_ingress_parent)
     if [ "$PARENT" != none ]; then
@@ -208,66 +266,81 @@ if [ "$DUMMY_CREATE" = true ] && [ "$TC_BINARY_OK" = true ]; then
         else
             TC_U32=false; TC_U32_ERR=$(last_err)
         fi
-        "$TC_BIN" filter del dev "$DUMMY" parent ffff: >/dev/null 2>&1 || true
+        run_tc filter del dev "$DUMMY" parent ffff: >/dev/null 2>&1 || true
 
         if run_tc filter add dev "$DUMMY" parent ffff: protocol ip prio 11 u32 match ip src 0.0.0.0/0 police rate 1mbit burst 32k drop; then
             TC_POLICE=true
         else
             TC_POLICE=false; TC_POLICE_ERR=$(last_err)
         fi
-        "$TC_BIN" filter del dev "$DUMMY" parent ffff: >/dev/null 2>&1 || true
+        run_tc filter del dev "$DUMMY" parent ffff: >/dev/null 2>&1 || true
 
-        if [ "$PEER_CREATE" = true ] && run_tc filter add dev "$DUMMY" parent ffff: protocol ip prio 12 u32 match ip src 0.0.0.0/0 action mirred egress redirect dev "$PEER"; then
+        if [ "$PEER_CREATE" != true ] || [ "$(cap_index "$PEER")" != "$PEER_OWN" ]; then
+            TC_MIRRED=null; cap_incomplete sandbox_unavailable
+        elif run_tc filter add dev "$DUMMY" parent ffff: protocol ip prio 12 u32 match ip src 0.0.0.0/0 action mirred egress redirect dev "$PEER"; then
             TC_MIRRED=true
         else
             TC_MIRRED=false; TC_MIRRED_ERR=$(last_err)
         fi
-        "$TC_BIN" filter del dev "$DUMMY" parent ffff: >/dev/null 2>&1 || true
+        run_tc filter del dev "$DUMMY" parent ffff: >/dev/null 2>&1 || true
 
         if run_tc filter add dev "$DUMMY" parent ffff: protocol ip prio 13 matchall action drop; then
             TC_MATCHALL=true
         else
             TC_MATCHALL=false; TC_MATCHALL_ERR=$(last_err)
         fi
-        "$TC_BIN" filter del dev "$DUMMY" parent ffff: >/dev/null 2>&1 || true
+        run_tc filter del dev "$DUMMY" parent ffff: >/dev/null 2>&1 || true
 
         if run_tc filter add dev "$DUMMY" parent ffff: protocol ip prio 14 flower src_ip 0.0.0.0/0 action drop; then
             TC_FLOWER=true
         else
             TC_FLOWER=false; TC_FLOWER_ERR=$(last_err)
         fi
-        "$TC_BIN" filter del dev "$DUMMY" parent ffff: >/dev/null 2>&1 || true
+        run_tc filter del dev "$DUMMY" parent ffff: >/dev/null 2>&1 || true
     fi
 fi
 
 IFB_CREATE=false
 if run_ip link add dev "$IFB" type ifb; then
+    IFB_OWN=$(cap_index "$IFB")
     IFB_CREATE=true
-    run_ip link del "$IFB" || true
+elif cap_transient "$(last_err)"; then
+    IFB_CREATE=null
 fi
 
-# Compatibility + mode decisions.
-UPLINK_SUPPORTED=false
-[ "$IFB_CREATE" = true ] && [ "$TC_MIRRED" = true ] && [ "$TC_HTB" = true ] && UPLINK_SUPPORTED=true
-UPLINK_POLICE_SUPPORTED=false
-[ "$TC_POLICE" = true ] && UPLINK_POLICE_SUPPORTED=true
+cap_transient "$TC_HTB_ERR" && TC_HTB=null
+cap_transient "$TC_TBF_ERR" && TC_TBF=null
+cap_transient "$TC_NETEM_ERR" && TC_NETEM=null
+cap_transient "$TC_MIRRED_ERR" && TC_MIRRED=null
+cap_transient "$TC_POLICE_ERR" && TC_POLICE=null
+cap_transient "$TC_U32_ERR" && TC_U32=null
+cap_transient "$TC_MATCHALL_ERR" && TC_MATCHALL=null
+cap_transient "$TC_FLOWER_ERR" && TC_FLOWER=null
+if [ "$TC_INGRESS" = false ] && [ "$TC_CLSACT" = false ]; then
+    TC_MIRRED=false; TC_POLICE=false
+fi
+UPLINK_SUPPORTED=null
+case "$IFB_CREATE $TC_MIRRED $TC_HTB" in
+    "true true true") UPLINK_SUPPORTED=true ;;
+    *false*) UPLINK_SUPPORTED=false ;;
+esac
+UPLINK_POLICE_SUPPORTED=$TC_POLICE
 
 DOWNLINK_MODE=unknown
 if [ "$TC_HTB" = true ]; then DOWNLINK_MODE=htb; elif [ "$TC_TBF" = true ]; then DOWNLINK_MODE=tbf_global; elif [ "$TC_HTB" = false ]; then DOWNLINK_MODE=unsupported; fi
-# v5.2.1 D-1: 当 qos_fallback_required=true 时, downlink_mode 改为 root_htb.
-# 背景: webroot/index.html:3702 和 tc_manager.sh:127 都判 downlink_mode == 'root_htb'
-# 来决定是否走 fallback, 但 capability_probe 之前从来不写这个值. 那两处判定一直
-# 是死代码, 仅靠旁边的 qos_fallback_required 字段救场. D-1 让 enum 真正对齐:
-# fallback 模式下输出 root_htb (语义: 走 root htb 而不是 mq child htb).
-if [ -s "$RUN/tc_qos_fallback" ] && [ "$DOWNLINK_MODE" = "htb" ]; then
-    DOWNLINK_MODE=root_htb
+UPLINK_MODE=unknown
+if [ "$UPLINK_SUPPORTED" = true ]; then UPLINK_MODE=ifb_htb
+elif [ "$UPLINK_POLICE_SUPPORTED" = true ]; then UPLINK_MODE=police
+elif [ "$UPLINK_SUPPORTED" = false ] && [ "$UPLINK_POLICE_SUPPORTED" = false ]; then UPLINK_MODE=unsupported
 fi
-UPLINK_MODE=unsupported
-if [ "$UPLINK_SUPPORTED" = true ]; then UPLINK_MODE=ifb_htb; elif [ "$UPLINK_POLICE_SUPPORTED" = true ]; then UPLINK_MODE=police; fi
 DELAY_MODE=unknown
 if [ "$TC_NETEM" = true ] && [ "$TC_HTB" = true ]; then DELAY_MODE=netem; elif [ "$TC_NETEM" = false ] || [ "$TC_HTB" = false ]; then DELAY_MODE=unsupported; fi
 compute_sqm() {
+    cap_transient "$TC_FQ_CODEL_ERR" && TC_FQ_CODEL=null
+    cap_transient "$TC_CAKE_ERR" && TC_CAKE=null
+    cap_transient "$TC_CAKE_AUTORATE_ERR" && TC_CAKE_AUTORATE=null
     SQM_SUPPORTED=false
+    if [ "$TC_FQ_CODEL" = null ] || [ "$TC_CAKE" = null ]; then SQM_SUPPORTED=null; fi
     SQM_RECOMMENDED_MODE=off
     if [ "$TC_FQ_CODEL" = true ] || [ "$TC_CAKE" = true ]; then
         SQM_SUPPORTED=true
@@ -281,6 +354,9 @@ if [ -z "$IFACE" ] && [ -f "$RUN/iface.cache" ]; then
     IFACE=$(head -1 "$RUN/iface.cache" 2>/dev/null | tr -d '\r\n')
     [ "$IFACE" != wlan0 ] || IFACE=""
 fi
+case "$IFACE" in -*|.|..|*[!a-zA-Z0-9_.:-]*|????????????????*) IFACE="" ;; esac
+IFINDEX=0
+[ -n "$IFACE" ] && IFINDEX=$(cap_index "$IFACE")
 REAL_QDISC=""
 if [ -n "$IFACE" ]; then
     REAL_QDISC=$("$TC_BIN" qdisc show dev "$IFACE" 2>&1 | head -3 | tr '\r\n' ' ' | cut -c1-240)
@@ -290,7 +366,21 @@ fi
 QOS_MODE=$(cat "$RUN/tc_qos_mode" 2>/dev/null | head -1 | tr -d '\r\n ' | tr 'A-Z' 'a-z')
 case "$QOS_MODE" in precise|precision|strict|accurate) QOS_MODE=precise ;; *) QOS_MODE=compat ;; esac
 QOS_FALLBACK_REQUIRED=false
-[ -s "$RUN/tc_qos_fallback" ] && QOS_FALLBACK_REQUIRED=true
+# 真实接口是否降级由 tc_manager 判定。沙箱无法证明真实网卡精确模式已恢复，
+# 也不能清理其它接口（或同名旧一代）的标记。
+if [ "$IFINDEX" -gt 0 ] && [ -s "$RUN/tc_qos_fallback" ] && [ "$DOWNLINK_MODE" = htb ]; then
+    read -r _mode _dev _idx _extra < "$RUN/tc_qos_fallback"
+    if [ "$_mode" = root_htb ] && [ -z "$_extra" ]; then
+        if [ -z "$_dev$_idx" ] && [ -s "$RUN/tc_ifindex_$IFACE" ]; then
+            read -r _idx < "$RUN/tc_ifindex_$IFACE"
+            _dev="$IFACE"
+        fi
+        if [ "$_dev" = "$IFACE" ] && [ "$_idx" = "$IFINDEX" ]; then
+            QOS_FALLBACK_REQUIRED=true
+            DOWNLINK_MODE=root_htb
+        fi
+    fi
+fi
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -380,10 +470,13 @@ fi
 write_caps_json() {
 NOW=$(json_int "$(date +%s 2>/dev/null)" 0)
 TMP="$OUT.tmp.$$"
-cat > "$TMP" <<EOF_JSON
+cat > "$TMP" <<EOF_JSON || return 1
 {
   "schema": 2,
   "generated_at": $NOW,
+  "probe_complete": $PROBE_COMPLETE,
+  "probe_reason": "$PROBE_REASON",
+  "probe_ifindex": $IFINDEX,
   "qdisc_probe": "$(json_escape "$QDISC_PROBE_STATE")",
   "probe": "hotfix17_dummy_sandbox",
   "tc_binary": "$(json_escape "$TC_BIN")",
@@ -458,12 +551,28 @@ cat > "$TMP" <<EOF_JSON
 }
 EOF_JSON
 
-mv -f "$TMP" "$OUT" 2>/dev/null || { cp -f "$TMP" "$OUT" 2>/dev/null; rm -f "$TMP" 2>/dev/null; }
-chmod 644 "$OUT" 2>/dev/null || true
+[ ! -d "$OUT" ] && chmod 600 "$TMP" && mv -f "$TMP" "$OUT"
 }
 
+# 仅记录同一活动接口从降级到可用的变化，通知看门狗恢复规则。
+# 单看设备数或已有 HTB 根无法发现之前未装上的上行、延迟规则。
+CAP_PROMOTED=0
+if [ -s "$OUT" ] && [ -n "$IFACE" ] && [ "$(cat "$RUN/hnc_state" 2>/dev/null)" = "ACTIVE:$IFACE" ]; then
+    for _cap in tc_htb tc_netem uplink_supported uplink_police_supported; do
+        case "$_cap" in
+            tc_htb) _v=$TC_HTB ;;
+            tc_netem) _v=$TC_NETEM ;;
+            uplink_supported) _v=$UPLINK_SUPPORTED ;;
+            uplink_police_supported) _v=$UPLINK_POLICE_SUPPORTED ;;
+        esac
+        if [ "$_v" = true ] && grep -Eq "\"$_cap\"[[:space:]]*:[[:space:]]*(null|false)" "$OUT"; then
+            CAP_PROMOTED=1; break
+        fi
+    done
+fi
+
 # 第 1 次落盘: 基础能力先写(qdisc_probe=pending), 保证开机后很快就有 capabilities.json
-write_caps_json
+write_caps_json || exit 1
 
 # 第 2 步: 带总超时的低延迟 qdisc 兜底链探测, 结果变化时重测并重写
 if [ "$QDISC_PROBE_STATE" = pending ]; then
@@ -484,12 +593,9 @@ if [ "$QDISC_PROBE_STATE" = pending ]; then
             QDISC_PROBE_STATE=timeout
             [ -n "$_qc_boot" ] && echo "$_qc_boot" > "$RUN/qdisc_caps_timeout" 2>/dev/null
             log "qdisc_caps.sh probe timed out after ${CAP_QDISC_TIMEOUT}s; module loading disabled for this boot"
-            # 被 KILL 的 qdisc_caps 来不及清理它的一次性 dummy
-            for _qd in $("$IP_BIN" -o link show 2>/dev/null | sed -n 's/^[0-9]*: \(hnc_q_[0-9]*\)[:@].*/\1/p'); do
-                "$IP_BIN" link del "$_qd" >/dev/null 2>&1 || true
-            done
         else
-            QDISC_PROBE_STATE=done
+            QDISC_PROBE_STATE=failed
+            cap_incomplete sandbox_unavailable
         fi
     fi
     _qc_new=$(tail -1 "$_qc_out" 2>/dev/null | tr -d '\r\n ')
@@ -504,10 +610,10 @@ if [ "$QDISC_PROBE_STATE" = pending ]; then
         else
             TC_CAKE_AUTORATE=false; TC_CAKE_AUTORATE_ERR="$TC_CAKE_ERR"
         fi
-        "$TC_BIN" qdisc del dev "$DUMMY" root >/dev/null 2>&1 || true
+        run_tc qdisc del dev "$DUMMY" root >/dev/null 2>&1 || true
         compute_sqm
     fi
-    write_caps_json
+    write_caps_json || exit 1
 fi
 
 {
@@ -516,23 +622,18 @@ fi
 } | tee "$RAW" 2>/dev/null
 
 
-# rc1.22 webfix6: clear stale "unsupported" markers when probe re-confirms support.
-# These markers are written by tc_manager.sh / watchdog.sh on first failure and
-# never cleared; once they exist runtime checks short-circuit to "unsupported"
-# even if subsequent probes confirm capability is fine. Clear them here so a
-# successful re-probe heals all dependent code paths.
-if [ "$UPLINK_SUPPORTED" = true ]; then
+if [ "$CAP_PROMOTED" = 1 ] && [ "$IFINDEX" = "$(cap_index "$IFACE")" ] &&
+   [ "$(cat "$RUN/hnc_state" 2>/dev/null)" = "ACTIVE:$IFACE" ] &&
+   [ ! -e "$HNC/data/hnc.paused" ]; then
+    touch "$RUN/tc_restore_pending" || exit 1
+fi
+[ "$PROBE_COMPLETE" = true ] || exit 75
+# 仅确认能力晋级时解除历史的能力门禁。实际 IFB 故障的退避由 watchdog 管理。
+if [ "$UPLINK_SUPPORTED" = true ] && grep -q 'capability_probe uplink_supported=false' "$RUN/uplink_unsupported" 2>/dev/null; then
     rm -f "$RUN/uplink_unsupported" "$RUN/uplink_fail_count" "$RUN/uplink_unsupported_logged" 2>/dev/null || true
 fi
 if [ "$TC_HTB" = true ] && [ "$TC_NETEM" = true ]; then
     rm -f "$RUN/tc_netem_unsupported_logged" "$RUN/tc_htb_unsupported_logged" 2>/dev/null || true
-fi
-if [ "$DOWNLINK_MODE" = "htb" ]; then
-    # 真正精确模式 (mq child htb 等高精度路径) confirmed; 清 root-htb fallback marker.
-    # v5.2.1 D-1 修复后, "精确模式" = downlink_mode=="htb" (非 root_htb / htb_root / tbf_global).
-    # 之前这里判 "!= root_htb && != htb_root", 由于 probe 从不写 root_htb, 条件永远成立,
-    # 每次 probe 都清 fallback marker — 把 fallback 状态意外重置. 现在显式只有 htb 时才清.
-    rm -f "$RUN/tc_qos_fallback" 2>/dev/null || true
 fi
 
 exit 0

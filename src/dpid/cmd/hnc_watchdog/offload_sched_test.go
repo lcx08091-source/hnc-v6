@@ -525,3 +525,14 @@ func TestOffloadFirstDelayImmediateWakeOnHotspotStart(t *testing.T) {
 		t.Fatalf("expected sub-second wake from 20s first delay, took %v", took)
 	}
 }
+
+func TestPendingOffloadQuotaPreventsIdlePause(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "offload_quota.state")
+	if err := os.WriteFile(path, []byte{1}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !offloadNeedsCleanup(dir) {
+		t.Fatal("已有未恢复配额，不能停止清理")
+	}
+}

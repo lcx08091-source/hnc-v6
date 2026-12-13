@@ -1,7 +1,7 @@
 /* scheduler.h — HNC v5.0 offload 调度核心
  *
  * 职责:
- *   1) 启动时选举 + 初始化 adapter (失败回落 null)
+ *   1) 启动时选举 + 初始化 adapter，失败回落 null 后按需重新探测
  *   2) 维护"受限设备 mac 集合", 计数从 0→>0 时触发 adapter->disable_*,
  *      从 >0→0 时触发 adapter->restore_*
  *   3) 探测当前热点上游 ifindex (v5.0 alpha.1: 默认路由 oif)
@@ -11,7 +11,7 @@
  * 线程安全:
  *   - 所有公开函数加 sched.lock 保护内部状态
  *   - worker 线程独立 lock (sched.worker_lock + cond), 避免与主调度互锁
- *   - adapter->status() 是 lock-free 读 cache, 调度内部不需锁 adapter
+ *   - adapter->status() 只读缓存，按调度锁、适配器锁的顺序获取
  *
  * 与 hotspotd.c 的接口:
  *   - main() 早期调 hnc_scheduler_init()
@@ -67,6 +67,7 @@ typedef struct {
 
     /* Adapter 实时状态 (来自 adapter->status()) */
     int      active;
+    offload_err_t sample_error; /* 未采样、缺少计数器、权限错误与真实静止分开 */
     int64_t  last_refresh_ts;
     uint64_t last_delta_bytes;
     int      globally_disabled;

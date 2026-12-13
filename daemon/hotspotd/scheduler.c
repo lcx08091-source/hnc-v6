@@ -47,8 +47,9 @@
 static struct {
     int               initialized;
 
-    /* 选中的 adapter (init 时固定, shutdown 前不变) */
+    /* 仅允许在 sched.lock 内从 null 晋级，成功后到 shutdown 前保持不变。 */
     offload_adapter_t *adapter;
+    int64_t           adapter_retry_after;
 
     /* 主调度状态 lock */
     pthread_mutex_t   lock;
@@ -77,6 +78,7 @@ static struct {
     /* refresh 完成计数 (单调递增, 测试与前端可用于"refresh 是否真的发生"
      * 的判断, 不依赖 wall clock 秒精度) */
     int64_t           worker_refresh_count;
+    offload_err_t     last_sample_error;
 
     /* v5.9.0: EEMPTY 快速重试状态 (sched.lock 保护, 见文件头 define 注释) */
     int               eempty_retry_pending;
@@ -745,6 +747,39 @@ static enum hotspot_state hotspot_state(void)
     return AP_ACTIVE;
 }
 
+/* 只做本地内核能力探测，不执行外部命令。初始化与冷启补探使用相同的
+ * schema 检查，失败时关闭已打开的资源，避免留下半初始化的适配器。 */
+static offload_adapter_t *select_ready_adapter(void)
+{
+    extern offload_adapter_t adapter_null;
+    offload_adapter_t *a = offload_select_adapter();
+    if (!a) return NULL;
+    offload_err_t e = a->init();
+    if (e == OFFLOAD_OK && a->self_check) e = a->self_check();
+    if (e == OFFLOAD_OK) return a;
+    fprintf(stderr, "[sched] adapter %s unavailable: %s, falling back to null\n",
+            a->name, offload_err_str(e));
+    if (a->shutdown) a->shutdown();
+    offload_set_active_adapter(&adapter_null);
+    adapter_null.init();
+    return &adapter_null;
+}
+
+/* 只在热点已开启时按需重选。首个事件可立即重试，同一轮大量设备通知
+ * 或路由变更只触发一次探测。单调时钟避免校时后永久跳过。 */
+static int promote_adapter_locked(void)
+{
+    if (sched.adapter->granularity != OFFLOAD_GRAN_NONE) return 0;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 ||
+        (int64_t)ts.tv_sec < sched.adapter_retry_after) return 0;
+    sched.adapter_retry_after = (int64_t)ts.tv_sec + 30;
+    offload_adapter_t *next = select_ready_adapter();
+    if (!next || next->granularity == OFFLOAD_GRAN_NONE) return 0;
+    sched.adapter = next;
+    return 1;
+}
+
 static void *worker_main(void *arg)
 {
     (void)arg;
@@ -768,6 +803,7 @@ static void *worker_main(void *arg)
             pthread_mutex_unlock(&sched.worker_lock);
             break;
         }
+        int requested = sched.worker_refresh_requested;
         sched.worker_refresh_requested = 0;
         pthread_mutex_unlock(&sched.worker_lock);
 
@@ -776,9 +812,24 @@ static void *worker_main(void *arg)
         enum hotspot_state ap = hotspot_state();
         pthread_mutex_lock(&sched.lock);
         int suppressing = sched.limited_count > 0 || sched.force_global_disabled;
+        int idle = ap == AP_OFF || (ap == AP_NO_CLIENTS && !suppressing);
+        int promoted = 0;
+        if (idle) {
+            sched.last_sample_error = OFFLOAD_EAGAIN;
+            if (ap == AP_OFF) {
+                /* 关热点后丢弃旧意图。已写入的配额另有恢复记录，由守卫撤销。 */
+                sched.adapter_retry_after = 0;
+                sched.limited_count = 0;
+                sched.force_global_disabled = 0;
+                sched.eempty_retry_pending = 0;
+                sched.eempty_fast_credits = 0;
+            }
+        } else if (suppressing || requested) {
+            promoted = promote_adapter_locked();
+        }
+        offload_adapter_t *adapter = sched.adapter;
         pthread_mutex_unlock(&sched.lock);
-        if (sched.adapter->granularity == OFFLOAD_GRAN_NONE || ap == AP_OFF ||
-            (ap == AP_NO_CLIENTS && !suppressing)) {
+        if (adapter->granularity == OFFLOAD_GRAN_NONE || idle) {
             next_wait_sec = HNC_SCHED_REFRESH_INTERVAL_SEC;
             continue;
         }
@@ -787,6 +838,11 @@ static void *worker_main(void *arg)
         int p_idx = 0;
         char p_name[HNC_SCHED_IFNAME_LEN] = {0};
         int p_rc = probe_primary_upstream(&p_idx, p_name, sizeof(p_name));
+        /* 探测过程中用户可能刚好暂停或关热点，不能按旧状态重新压制。 */
+        if (hotspot_state() == AP_OFF) {
+            next_wait_sec = HNC_SCHED_REFRESH_INTERVAL_SEC;
+            continue;
+        }
 
         pthread_mutex_lock(&sched.lock);
         int prev_ifindex = sched.primary_upstream_ifindex;
@@ -796,8 +852,8 @@ static void *worker_main(void *arg)
         /* 关键: 之前没探到 (=0) 现在探到了, 且当前有限速/全局压制 → 立即触发
          * disable. 否则即便探到上游, adapter 状态还停留在
          * "fallback disable_global", 不会切换到精准 disable_upstream. */
-        int need_retrigger = (prev_ifindex == 0 && now_ifindex > 0
-                              && has_suppression);
+        int need_retrigger = has_suppression &&
+                             (promoted || (prev_ifindex == 0 && now_ifindex > 0));
         /* 上游切换 (e.g. WiFi 下线切 4G): 老 ifindex 还在 disabled_set
          * 里, 新 ifindex 没被 disable. 也要 retrigger. */
         if (prev_ifindex > 0 && now_ifindex > 0 && prev_ifindex != now_ifindex
@@ -846,13 +902,11 @@ static void *worker_main(void *arg)
         pthread_mutex_unlock(&sched.lock);
 
         /* 跑 refresh (可能 sleep 5s) */
-        if (sched.adapter && sched.adapter->refresh_active) {
-            offload_err_t e = sched.adapter->refresh_active();
-            if (e != OFFLOAD_OK) {
-                fprintf(stderr, "[sched] refresh_active: %s\n", offload_err_str(e));
-            }
-        }
+        offload_err_t e = adapter->refresh_active ? adapter->refresh_active() : OFFLOAD_ENOTSUP;
+        if (e != OFFLOAD_OK && e != OFFLOAD_EAGAIN)
+            fprintf(stderr, "[sched] refresh_active: %s\n", offload_err_str(e));
         pthread_mutex_lock(&sched.lock);
+        sched.last_sample_error = e;
         sched.worker_last_refresh_ts = (int64_t)cyc_ts;
         sched.worker_refresh_count++;
         pthread_mutex_unlock(&sched.lock);
@@ -873,49 +927,22 @@ int hnc_scheduler_init(void)
     /* 探测平台 */
     platform_probe();
 
-    /* 选 adapter */
-    sched.adapter = offload_select_adapter();
-    if (sched.adapter == NULL) {
-        fprintf(stderr, "[sched] FATAL: no adapter selected (not even null!)\n");
-        return -1;
-    }
+    sched.adapter = select_ready_adapter();
+    if (!sched.adapter) return -1;
+    sched.adapter_retry_after = 0;
+    sched.worker_last_refresh_ts = 0;
+    sched.worker_refresh_count = 0;
+    sched.last_sample_error = OFFLOAD_EAGAIN;
 
-    /* init adapter, 失败回落 null */
-    offload_err_t e = sched.adapter->init();
-    if (e != OFFLOAD_OK) {
-        fprintf(stderr, "[sched] adapter %s init failed: %s, falling back to null\n",
-                sched.adapter->name, offload_err_str(e));
-        /* 找 null adapter */
-        extern offload_adapter_t adapter_null;
-        sched.adapter = &adapter_null;
-        offload_set_active_adapter(sched.adapter);
-        sched.adapter->init();   /* null 永远成功 */
-    } else {
-        /* schema self-check */
-        if (sched.adapter->self_check) {
-            offload_err_t sc = sched.adapter->self_check();
-            if (sc != OFFLOAD_OK) {
-                fprintf(stderr, "[sched] adapter %s self_check FAIL: %s, falling back\n",
-                        sched.adapter->name, offload_err_str(sc));
-                sched.adapter->shutdown();
-                extern offload_adapter_t adapter_null;
-                sched.adapter = &adapter_null;
-                offload_set_active_adapter(sched.adapter);
-                sched.adapter->init();
-            }
-        }
-    }
-
-    /* 初始化 lock */
-    pthread_mutex_init(&sched.lock, NULL);
-    pthread_mutex_init(&sched.worker_lock, NULL);
-    {
-        pthread_condattr_t cattr;
-        pthread_condattr_init(&cattr);
-        pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
-        pthread_cond_init(&sched.worker_cond, &cattr);
-        pthread_condattr_destroy(&cattr);
-    }
+    /* 避免不支持单调时钟时错误使用实时时钟等待，导致后台空转。 */
+    if (pthread_mutex_init(&sched.lock, NULL) != 0) goto fail_adapter;
+    if (pthread_mutex_init(&sched.worker_lock, NULL) != 0) goto fail_lock;
+    pthread_condattr_t cattr;
+    if (pthread_condattr_init(&cattr) != 0) goto fail_worker_lock;
+    int cond_rc = pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    if (!cond_rc) cond_rc = pthread_cond_init(&sched.worker_cond, &cattr);
+    pthread_condattr_destroy(&cattr);
+    if (cond_rc) goto fail_worker_lock;
     offload_set_sleep_fn(scheduler_sleep_interruptible);
     sched.force_global_disabled = 0;
 
@@ -926,13 +953,15 @@ int hnc_scheduler_init(void)
     sched.primary_upstream_ifname[0] = '\0';
 
     /* 启动 worker 线程 */
+    offload_adapter_t *initial = sched.adapter;
     sched.worker_should_stop = 0;
     sched.worker_refresh_requested = 0;
     int rc = pthread_create(&sched.worker_tid, NULL, worker_main, NULL);
     if (rc != 0) {
         fprintf(stderr, "[sched] pthread_create worker failed: %d\n", rc);
-        sched.adapter->shutdown();
-        return -1;
+        offload_set_sleep_fn(NULL);
+        pthread_cond_destroy(&sched.worker_cond);
+        goto fail_worker_lock;
     }
 
     pthread_mutex_lock(&sched.lock);
@@ -940,13 +969,14 @@ int hnc_scheduler_init(void)
     sched.initialized = 1;
     pthread_mutex_unlock(&sched.lock);
 
-    fprintf(stderr, "[sched] init OK (adapter=%s gran=%s)\n", sched.adapter->name,
-            offload_gran_str(sched.adapter->granularity));
-    if (sched.adapter->granularity == OFFLOAD_GRAN_NONE) return 0;
+    fprintf(stderr, "[sched] init OK (adapter=%s gran=%s)\n", initial->name,
+            offload_gran_str(initial->granularity));
     enum hotspot_state ap = hotspot_state();
     if (ap == AP_OFF) return 0;
     int guard_fb = is_offload_guard_fallback_active(ap == AP_NO_CLIENTS);
     int rebuilt = rebuild_from_rules(ap == AP_NO_CLIENTS, &guard_fb);
+    /* 初次探测失败时保留设备意图。下一次显式刷新或工作线程重选后补齐。 */
+    if (initial->granularity == OFFLOAD_GRAN_NONE) return 0;
     if (rebuilt > 0 || guard_fb) {
         int p_idx = 0;
         char p_name[HNC_SCHED_IFNAME_LEN] = {0};
@@ -978,6 +1008,14 @@ int hnc_scheduler_init(void)
     }
 
     return 0;
+
+fail_worker_lock:
+    pthread_mutex_destroy(&sched.worker_lock);
+fail_lock:
+    pthread_mutex_destroy(&sched.lock);
+fail_adapter:
+    sched.adapter->shutdown();
+    return -1;
 }
 
 void hnc_scheduler_shutdown(void)
@@ -1015,7 +1053,7 @@ void hnc_scheduler_shutdown(void)
 
 void hnc_scheduler_notify_device_limit_changed(const char *mac, int is_limited)
 {
-    if (!sched.initialized || sched.adapter->granularity == OFFLOAD_GRAN_NONE) return;
+    if (!sched.initialized) return;
     if (is_limited && hotspot_state() == AP_OFF) return;
 
     char norm[18];
@@ -1029,11 +1067,14 @@ void hnc_scheduler_notify_device_limit_changed(const char *mac, int is_limited)
 
     /* 仅在可能发生 0 -> >0 跃迁时于锁外探测主上游, 避免批量限速/解除限速时重复探测;
      * 解限分支于锁外检查 offload_guard.state, 避免持锁做文件 I/O */
-    int may_need_probe = 0;
+    int may_need_probe = 0, promoted = 0;
     int ext_guard_fb = 0;
     if (is_limited) {
+        if (guard_explicitly_off()) return;
         pthread_mutex_lock(&sched.lock);
-        may_need_probe = (sched.limited_count == 0);
+        promoted = promote_adapter_locked();
+        may_need_probe = (sched.limited_count == 0 || promoted) &&
+                         sched.adapter->granularity != OFFLOAD_GRAN_NONE;
         pthread_mutex_unlock(&sched.lock);
     } else {
         ext_guard_fb = is_offload_guard_fallback_active(0);
@@ -1044,9 +1085,8 @@ void hnc_scheduler_notify_device_limit_changed(const char *mac, int is_limited)
     int p_rc = -1;
     int did_probe = 0;
     if (may_need_probe) {
-        /* 实时通知可能是尚未写入 rules.json 的黑名单，只有明确关闭才跳过。 */
-        if (guard_explicitly_off()) return;
         p_rc = probe_primary_upstream(&p_idx, p_name, sizeof(p_name));
+        if (hotspot_state() == AP_OFF) return;
         did_probe = 1;
     }
 
@@ -1061,7 +1101,7 @@ void hnc_scheduler_notify_device_limit_changed(const char *mac, int is_limited)
     new_count = sched.limited_count;
 
     /* 状态机: 0 → >0 / >0 → 0 */
-    if (old_count == 0 && new_count > 0) {
+    if ((old_count == 0 || promoted) && new_count > 0) {
         if (did_probe)
             apply_primary_upstream_locked(p_rc, p_idx, p_name);
         sched.eempty_fast_credits = HNC_SCHED_EEMPTY_FAST_RETRIES;
@@ -1105,12 +1145,13 @@ void hnc_scheduler_request_refresh(void)
 
 offload_err_t hnc_scheduler_force_disable_global(void)
 {
-    if (!sched.initialized || sched.adapter == NULL) return OFFLOAD_EINTERNAL;
+    if (!sched.initialized) return OFFLOAD_EINTERNAL;
     if (hotspot_state() == AP_OFF) return OFFLOAD_EAGAIN;
     if (guard_explicitly_off()) return OFFLOAD_ENOTSUP;
 
     pthread_mutex_lock(&sched.lock);
-    if (sched.adapter == NULL || sched.adapter->disable_global == NULL) {
+    promote_adapter_locked();
+    if (sched.adapter->disable_global == NULL) {
         pthread_mutex_unlock(&sched.lock);
         return OFFLOAD_ENOTSUP;
     }
@@ -1126,11 +1167,24 @@ offload_err_t hnc_scheduler_force_disable_global(void)
     return e;
 }
 
+static int quota_recovery_pending(void)
+{
+    const char *root = getenv("HNC_DIR");
+    if (!root || !*root) root = "/data/local/hnc";
+    char path[512];
+    int n = snprintf(path, sizeof(path), "%s/run/offload_quota.state", root);
+    if (n < 0 || (size_t)n >= sizeof(path)) return 1;
+    return access(path, F_OK) == 0 || errno != ENOENT;
+}
+
 offload_err_t hnc_scheduler_force_restore_global(void)
 {
-    if (!sched.initialized || sched.adapter == NULL) return OFFLOAD_EINTERNAL;
+    if (!sched.initialized) return OFFLOAD_EINTERNAL;
 
+    /* 上一次进程可能在有未恢复配额时退出，关热点也需允许补探。 */
+    int pending = quota_recovery_pending();
     pthread_mutex_lock(&sched.lock);
+    if (pending) promote_adapter_locked();
     if (sched.adapter == NULL || sched.adapter->restore_global == NULL) {
         pthread_mutex_unlock(&sched.lock);
         return OFFLOAD_ENOTSUP;
@@ -1141,6 +1195,7 @@ offload_err_t hnc_scheduler_force_restore_global(void)
     sched.eempty_fast_credits   = 0;
     offload_err_t e = sched.adapter->restore_global();
     pthread_mutex_unlock(&sched.lock);
+    if ((e == OFFLOAD_OK || e == OFFLOAD_EEMPTY) && quota_recovery_pending()) return OFFLOAD_EAGAIN;
     return e;
 }
 
@@ -1153,12 +1208,14 @@ void hnc_scheduler_get_summary(hnc_offload_summary_t *out)
     if (out == NULL) return;
     memset(out, 0, sizeof(*out));
 
-    if (!sched.initialized || sched.adapter == NULL) {
+    if (!sched.initialized) {
         snprintf(out->adapter_name, sizeof(out->adapter_name), "uninitialized");
+        out->sample_error = OFFLOAD_EAGAIN;
         return;
     }
 
-    /* Adapter 元 + 状态 (lock-free) */
+    /* 锁内完成快照，防止读取到晋级前适配器的名字和晋级后的采样数据。 */
+    pthread_mutex_lock(&sched.lock);
     snprintf(out->adapter_name, sizeof(out->adapter_name),
              "%s", sched.adapter->name);
     out->adapter_type = (int)sched.adapter->type;
@@ -1168,7 +1225,9 @@ void hnc_scheduler_get_summary(hnc_offload_summary_t *out)
     memset(&st, 0, sizeof(st));
     if (sched.adapter->status) sched.adapter->status(&st);
 
-    out->active                  = st.active;
+    out->sample_error            = sched.adapter->granularity == OFFLOAD_GRAN_NONE ?
+                                   OFFLOAD_ENOTSUP : sched.last_sample_error;
+    out->active                  = out->sample_error == OFFLOAD_OK && st.active;
     out->last_refresh_ts         = st.last_refresh_ts;
     out->last_delta_bytes        = st.last_delta_bytes;
     out->globally_disabled       = st.globally_disabled;
@@ -1188,7 +1247,6 @@ void hnc_scheduler_get_summary(hnc_offload_summary_t *out)
      * v5.9.0: worker_started/ts/count 三个字段的读也移进锁内 —— 写侧
      * (worker_main 尾部)已收进 sched.lock, 旧的锁外读是形式 data race
      * (C11 UB), 挪两行零成本消除。 */
-    pthread_mutex_lock(&sched.lock);
     out->limited_device_count    = sched.limited_count;
     out->primary_upstream_ifindex = sched.primary_upstream_ifindex;
     snprintf(out->primary_upstream_ifname,
@@ -1272,7 +1330,7 @@ ok:
     int n = snprintf(buf, buf_size,
         "{"
         "\"adapter\":{\"name\":\"%s\",\"type\":%d,\"granularity\":%d},"
-        "\"active\":%s,"
+        "\"active\":%s,\"sample_available\":%s,\"sample_status\":\"%s\","
         "\"last_refresh_ts\":%lld,"
         "\"last_delta_bytes\":%llu,"
         "\"globally_disabled\":%s,"
@@ -1288,6 +1346,8 @@ ok:
         s->adapter_type,
         s->adapter_gran,
         s->active ? "true" : "false",
+        s->sample_error == OFFLOAD_OK ? "true" : "false",
+        offload_err_str(s->sample_error),
         (long long)s->last_refresh_ts,
         (unsigned long long)s->last_delta_bytes,
         s->globally_disabled ? "true" : "false",

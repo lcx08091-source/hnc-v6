@@ -27,6 +27,7 @@ STATUS="$RUN/offload_guard.json"
 STATE="$RUN/offload_guard.state"
 CLSACT_FLAG="$RUN/offload_guard.clsact"
 IPC_FLAG="$RUN/offload_guard.ipc"
+QUOTA_STATE="$RUN/offload_quota.state"
 ORIG_TETHER_DATA="$DATA_DIR/orig_tether_offload_disabled"
 SUPPRESSED_FLAG_DATA="$DATA_DIR/offload_suppressed_by_hnc"
 ORIG_TETHER_FILE="$RUN/orig_tether_offload_disabled"
@@ -334,7 +335,7 @@ slowpath_disable() {
 slowpath_restore_ipc_only() {
     local out required=0
     # 没有热点进程或不支持 BPF 的机型，只有已确认压制过才要求 IPC 恢复成功。
-    if [ -f "$IPC_FLAG" ] || grep -qE '"slowpath":"(ok|empty)"' "$STATUS" 2>/dev/null; then
+    if [ -f "$IPC_FLAG" ] || [ -e "$QUOTA_STATE" ] || grep -qE '"slowpath":"(ok|empty)"' "$STATUS" 2>/dev/null; then
         required=1
         [ -f "$IPC_FLAG" ] || : > "$IPC_FLAG"
     fi
@@ -347,6 +348,7 @@ slowpath_restore_ipc_only() {
         ERR:ENOTSUP) [ "$required" = 0 ]; return $? ;;
         *) : > "$IPC_FLAG"; return 1 ;;
     esac
+    [ ! -e "$QUOTA_STATE" ] || return 1
     rm -f "$IPC_FLAG" || return 1
     # 暂停、卸载后不再派发旧限速通知，避免刚恢复又被调度器压制。
     [ "$1" = restore_stop ] && return 0
@@ -466,7 +468,7 @@ hwnat_restore() {
 }
 
 needs_restore() {
-    [ -f "$CLSACT_FLAG" ] || [ -f "$IPC_FLAG" ] || [ -f "$RUN/mtk_hwnat.state" ] || has_orig_tether_backup
+    [ -f "$CLSACT_FLAG" ] || [ -f "$IPC_FLAG" ] || [ -e "$QUOTA_STATE" ] || [ -f "$RUN/mtk_hwnat.state" ] || has_orig_tether_backup
 }
 
 do_restore() {

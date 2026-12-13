@@ -20,7 +20,7 @@ HNC_VER=$(sed -n 's/^version=//p' ../../module.prop 2>/dev/null | head -n 1 | tr
 # v5.33 整块删了(见下方 build done 前的注释)。
 SRCS="hotspotd.c hnc_helpers.c \
       platform.c scheduler.c upstream.c \
-      offload/adapter.c offload/adapter_null.c offload/adapter_bpf.c"
+      offload/adapter.c offload/adapter_null.c offload/adapter_bpf.c offload/quota_journal.c"
 OUTDIR=prebuilt/${ARCH}
 OUT=${OUTDIR}/hotspotd
 

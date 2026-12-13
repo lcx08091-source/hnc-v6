@@ -109,6 +109,7 @@ func offloadNeedsCleanup(runPath string) bool {
 	for _, name := range []string{
 		"offload_guard.clsact",
 		"offload_guard.ipc",
+		"offload_quota.state",
 		"orig_tether_offload_disabled",
 		"mtk_hwnat.state",
 	} {
