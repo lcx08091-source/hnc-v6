@@ -500,6 +500,7 @@ function leaf_allowed(cid,kind,handle,up,   main){
     if (handle=="0:") return 1
     if (kind!~/^(netem|fq_codel|fq|sfq|cake|pfifo|pfifo_fast|bfifo)$/) return 0
     if (cid=="9999") return handle=="9999:" || handle=="7999:"
+    if ((cid=="8010" || cid=="9990") && kind!~/^(fq_codel|fq|sfq|pfifo)$/) return 0
     if (cid=="8010") return handle==(up?"8110:":"8010:")
     if (cid=="9990") return handle==(up?"9991:":"9990:")
     if (cid=="fffe") return !up && kind=="fq_codel" && handle=="fffe:"
@@ -850,6 +851,9 @@ tc_htb_cleanup_plan() {
             expected["1:fffe"]="0xfe0000/0xff0000"
             expected["1:8010"]="0x1000000/0x3000000"
             expected["1:9990"]="0x3000000/0x3000000"
+            # 新 FW 签名还要求设备标志为 0。保留旧版本同一类的精确签名，支持升级后回收。
+            special["1:8010"]="0x1000000/0x3800000"
+            special["1:9990"]="0x3000000/0x3800000"
         }
         $1=="class" && $2=="htb" {
             c=$3
@@ -881,13 +885,17 @@ tc_htb_cleanup_plan() {
                     if(expected[c]!=key || /police|mirred|action order|indev / ||
                         !((p==1 && (pr=="ip" || pr=="all")) || (p==3 && pr=="ipv6")) ||
                         lane_fw[p]++)bad[c]=1
-                } else if(expected[c]!=key ||
-                    !(((p==1 || p==50 || ((p==3 || p==51) && pr=="ipv6")) && (c in id)) ||
-                    (c=="1:8010" && (p==4 || p==5)) || (c=="1:9990" && (p==6 || p==7)))){bad[c]=1;next}
+                } else if(c in special){
+                    low=(c=="1:8010"?4:6)
+                    if(parent[c]!="1:1" || (key!=expected[c] && key!=special[c]) ||
+                       !((p==low && (pr=="all" || pr=="ip")) || (p==low+1 && pr=="ipv6")) ||
+                       special_seen[c,p]++ || /police|mirred|action |indev /){bad[c]=1;next}
+                } else if(expected[c]!=key || !(c in id) ||
+                    !(p==1 || p==50 || ((p==3 || p==51) && pr=="ipv6"))){bad[c]=1;next}
                 sig[c]=1
             } else if(k=="u32"){
                 if(h!~/^[[:xdigit:]]+::[[:xdigit:]]+$/ || !((c in id) && (p==100+id[c] || p==200+id[c]) ||
-                    c=="1:fffe" || c=="1:8010" || c=="1:9990")){bad[c]=1;next}
+                    c=="1:fffe")){bad[c]=1;next}
                 if(c=="1:fffe"){
                     if(pr!="ip" || p!=2 || /police|mirred|action order|indev /){bad[c]=1;next}
                     checks=2;start=12;parts[12]=parts[16]=0
