@@ -84,3 +84,21 @@ if tc_state_run cleanup wlan2 keep_ifb >/dev/null &&
     [ ! -f "$HNC_DIR/tc-ifb0.rate" ]; then test_pass
 else test_fail "清理遗漏或干扰了其他策略"; fi
 mock_teardown
+
+for mode in historical reused duplicate; do
+    test_start "TC 回收：历史导流归属 $mode"
+    cleanup_ready
+    rm -f "$HNC_DIR/run/tc_mirred_wlan2.5"
+    printf 'filter protocol all pref 2 matchall\n action order 1: mirred (Egress Redirect to device ifb0) stolen\n' > "$HNC_DIR/tc-wlan2.ingress"
+    case "$mode" in
+        reused) echo 6 > "$HNC_DIR/run/tc_ifb_user_wlan2.5" ;;
+        duplicate) printf 'filter protocol all pref 4 matchall\n action order 1: mirred (Egress Redirect to device ifb1) stolen\n' >> "$HNC_DIR/tc-wlan2.ingress" ;;
+    esac
+    rc=0
+    tc_state_run cleanup wlan2 keep_ifb >/dev/null || rc=$?
+    if [ "$mode" = historical ] && [ "$rc" = 0 ] && ! grep -q 'mirred' "$HNC_DIR/tc-wlan2.ingress"; then test_pass
+    elif [ "$mode" != historical ] && grep -q 'mirred' "$HNC_DIR/tc-wlan2.ingress" && ! grep -q 'filter del' "$MOCK_LOG" &&
+        { [ "$mode" != duplicate ] || [ "$rc" != 0 ]; }; then test_pass
+    else test_fail "旧版认领条件不完整或删除了未知导流"; fi
+    mock_teardown
+done
