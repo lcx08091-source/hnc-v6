@@ -51,10 +51,15 @@ hnc_burst_k() {
 # hnc_quantum <mbps> → 整数字节
 hnc_quantum() {
     awk -v v="${1:-0}" 'BEGIN {
+        # 已经精确到整 bit 的速率先还原为整数，避免 2.002 Mbps
+        # 在转换时变成 2001999.999...，使 quantum 比 netlink 少 1 字节。
+        p = index(v, ".")
+        whole = (v ~ /^[0-9]+([.][0-9]+)?$/ && (!p || length(v)-p<=6))
         v = v + 0
         if (v >= 4.8) { print 60000; exit }
         if (v <= 0) { print 1514; exit }
-        q = int(v * 1000000 / 8 / 10)
+        bits = v * 1000000
+        q = int((whole ? int(bits + 0.5) : bits) / 80)
         if (q < 1514) q = 1514
         if (q > 60000) q = 60000
         print q
