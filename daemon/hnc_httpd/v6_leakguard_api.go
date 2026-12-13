@@ -1357,31 +1357,26 @@ func (s *server) buildDeviceDirectory() (nameByMAC map[string]string, macByIP ma
 		}
 	}
 
-	if raw, err := os.ReadFile(filepath.Join(s.hncDir, "data", "devices.json")); err == nil {
-		var dm map[string]map[string]any
-		if json.Unmarshal(raw, &dm) == nil {
-			for mac, d := range dm {
-				m := strings.ToLower(strings.TrimSpace(mac))
-				if ip := strings.TrimSpace(asString(d["ip"])); ip != "" && ip != "-" {
-					if parsed := net.ParseIP(ip); parsed != nil {
-						macByIP[parsed.String()] = m
-					}
-				}
-				dropJunkHostname(d)
-				if hn := strings.TrimSpace(asString(d["hostname"])); hn != "" {
-					nameByMAC[m] = hn
-				}
+	// 名称可来自历史快照，地址仅来自上面的当前归属判定。缓存对象只读。
+	if raw, err := s.jsonCache.read(filepath.Join(s.hncDir, "data", "devices.json")); err == nil {
+		dm, _ := raw.(map[string]any)
+		for mac, entry := range dm {
+			d, _ := entry.(map[string]any)
+			m := canonMAC(mac)
+			if m == "" || d == nil {
+				continue
+			}
+			if hn := strings.TrimSpace(asString(d["hostname"])); hn != "" && (d["hostname_src"] == "manual" || !isJunkHostname(hn)) {
+				nameByMAC[m] = hn
 			}
 		}
 	}
-
-	if raw, err := os.ReadFile(filepath.Join(s.hncDir, "data", "device_names.json")); err == nil {
-		var nm map[string]string
-		if json.Unmarshal(raw, &nm) == nil {
-			for mac, label := range nm {
-				if trimmed := strings.TrimSpace(label); trimmed != "" {
-					nameByMAC[strings.ToLower(strings.TrimSpace(mac))] = trimmed
-				}
+	if raw, err := s.jsonCache.read(filepath.Join(s.hncDir, "data", "device_names.json")); err == nil {
+		nm, _ := raw.(map[string]any)
+		for mac, label := range nm {
+			m := canonMAC(mac)
+			if text, ok := label.(string); ok && m != "" && strings.TrimSpace(text) != "" {
+				nameByMAC[m] = strings.TrimSpace(text)
 			}
 		}
 	}

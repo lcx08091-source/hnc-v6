@@ -1520,73 +1520,13 @@ func scalpelBuildTetherV6PrefixOwners(macByIP map[string]string, hotspotGatewayI
 	return out
 }
 
-// scalpelBuildDeviceDirectory 在 s.buildDeviceDirectory() 基础上补齐 data/devices.json 中的 ipv6/ip6/ips 多地址映射。
+// 连接页使用与 DPI 和设备目录相同的地址集合，不额外追加已离线或存在冲突的 IP。
 func scalpelBuildDeviceDirectory(s *server) (nameByMAC map[string]string, macByIP map[string]string) {
-	if s == nil || s.hncDir == "" {
-		return map[string]string{}, map[string]string{}
-	}
-	simEnabled := s.simOn()
 	nameByMAC, macByIP = s.buildDeviceDirectory()
-	if !simEnabled {
-		for m := range nameByMAC {
-			if strings.HasPrefix(strings.ToLower(m), simMACPrefix) {
-				delete(nameByMAC, m)
-			}
-		}
-		for ip, m := range macByIP {
-			if strings.HasPrefix(strings.ToLower(m), simMACPrefix) {
-				delete(macByIP, ip)
-			}
-		}
-	}
-	addIP := func(m, rawIP string) {
-		trimmed := strings.TrimSpace(rawIP)
-		if m == "" || trimmed == "" || trimmed == "-" {
-			return
-		}
-		if !simEnabled && strings.HasPrefix(strings.ToLower(m), simMACPrefix) {
-			return
-		}
-		if addr, err := netip.ParseAddr(trimmed); err == nil {
-			canon := addr.Unmap().String()
-			if macByIP[canon] == "" {
-				macByIP[canon] = m
-			}
-		}
-	}
-	var raw any
-	var rerr error
-	if s.jsonCache != nil {
-		raw, rerr = s.jsonCache.read(filepath.Join(s.hncDir, "data", "devices.json"))
-	} else {
-		raw, rerr = readJSON(filepath.Join(s.hncDir, "data", "devices.json"))
-	}
-	if rerr == nil {
-		if dm, ok := raw.(map[string]any); ok {
-			for mac, v := range dm {
-				cMac := canonMAC(mac)
-				d, _ := v.(map[string]any)
-				if cMac == "" || d == nil {
-					continue
-				}
-				if !simEnabled && (strings.HasPrefix(cMac, simMACPrefix) || d["sim"] == true) {
-					continue
-				}
-				for _, k := range []string{"ipv6", "ip6", "ips", "client_ips"} {
-					val := d[k]
-					switch tv := val.(type) {
-					case string:
-						addIP(cMac, tv)
-					case []any:
-						for _, elem := range tv {
-							addIP(cMac, asString(elem))
-						}
-					case []string:
-						for _, elem := range tv {
-							addIP(cMac, elem)
-						}
-					}
-				}
+	if s != nil && s.hncDir != "" && !s.simOn() {
+		for mac := range nameByMAC {
+			if strings.HasPrefix(mac, simMACPrefix) {
+				delete(nameByMAC, mac)
 			}
 		}
 	}
@@ -1712,6 +1652,8 @@ func scalpelHotspotOnlineState(s *server) (hotspotActive bool, onlineCount int, 
 	hotspotActive = hotspotActiveFromState(s.hncDir, hotspotIface, hotspotIP, onlineCount)
 	if simLive {
 		hotspotActive = true
+	} else if !hotspotActive {
+		onlineCount = 0
 	}
 	return hotspotActive, onlineCount, hotspotIface, hotspotIP
 }

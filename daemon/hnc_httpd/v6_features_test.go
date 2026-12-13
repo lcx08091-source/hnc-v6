@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -57,9 +58,10 @@ func TestV6LeakGuardFullLifecycleAndInjectionGuard(t *testing.T) {
 	filterStubConn(t, dir)
 
 	// 写入设备表与手动备注名, 验证 GET /api/leakguard/events 实时关联补齐 device_name
-	_ = os.WriteFile(filepath.Join(dir, "data", "devices.json"), []byte(`{
-		"aa:bb:cc:dd:ee:01": {"ip": "192.168.43.101", "hostname": "dhcp-old-name", "last_seen": 1800000000}
-	}`), 0o644)
+	// 此处验证在线设备的当前归属，固定日期会落在有效时间窗之外。
+	writeFileT(t, filepath.Join(dir, "data", "devices.json"), fmt.Sprintf(`{
+		"aa:bb:cc:dd:ee:01": {"ip": "192.168.43.101", "hostname": "dhcp-old-name", "last_seen": %d}
+	}`, time.Now().Unix()))
 	_ = os.WriteFile(filepath.Join(dir, "data", "device_names.json"), []byte(`{
 		"aa:bb:cc:dd:ee:01": "小明的Pad"
 	}`), 0o644)
@@ -611,12 +613,13 @@ func TestV6FlowScalpelNetlinkAndRestore(t *testing.T) {
 	ctState.snap = nil
 	ctState.mu.Unlock()
 
-	_ = os.WriteFile(filepath.Join(dir, "data", "devices.json"), []byte(`{
-		"aa:bb:cc:dd:ee:88": {"ip": "192.168.43.88", "hostname": "LivingRoomTV", "last_seen": 1800000000}
-	}`), 0o644)
-	_ = os.WriteFile(filepath.Join(dir, "run", "dpi_ipname.json"), []byte(`{
-		"entries": {"104.16.132.229": {"name": "cdn.cloudflare-stream.example", "app": "bilibili", "app_name": "哔哩哔哩", "ts": 1800000000}}
-	}`), 0o644)
+	// 此处验证在线设备的当前归属，固定日期会落在有效时间窗之外。
+	writeFileT(t, filepath.Join(dir, "data", "devices.json"), fmt.Sprintf(`{
+		"aa:bb:cc:dd:ee:88": {"ip": "192.168.43.88", "hostname": "LivingRoomTV", "last_seen": %d}
+	}`, time.Now().Unix()))
+	writeFileT(t, filepath.Join(dir, "run", "dpi_ipname.json"), fmt.Sprintf(`{
+		"entries": {"104.16.132.229": {"name": "cdn.cloudflare-stream.example", "app": "bilibili", "app_name": "哔哩哔哩", "ts": %d}}
+	}`, time.Now().Unix()))
 
 	flowsRec := doV6JSONReq(t, mux, http.MethodGet, "/api/v6/scalpel/flows?mac=aa:bb:cc:dd:ee:88", "")
 	if flowsRec.Code != http.StatusOK {
@@ -630,6 +633,12 @@ func TestV6FlowScalpelNetlinkAndRestore(t *testing.T) {
 	if flowsBody.Total != 1 || flowsBody.Flows[0]["domain"] != "cdn.cloudflare-stream.example" ||
 		flowsBody.Flows[0]["app_name"] != "哔哩哔哩" {
 		t.Fatalf("scalpel flows filter/enrichment mismatch: %+v", flowsBody)
+	}
+	// 当设备离线时，同一条历史连接不应再归属于这台设备。
+	writeFileT(t, filepath.Join(dir, "data", "devices.json"), `{"aa:bb:cc:dd:ee:88":{"ip":"192.168.43.88","online":false}}`)
+	older := doV6JSONReq(t, mux, http.MethodGet, "/api/v6/scalpel/flows?mac=aa:bb:cc:dd:ee:88", "")
+	if older.Code != http.StatusOK || json.Unmarshal(older.Body.Bytes(), &flowsBody) != nil || flowsBody.Total != 0 || len(flowsBody.Flows) != 0 {
+		t.Fatalf("离线设备仍冒领该 IP 的连接 %+v", flowsBody)
 	}
 }
 

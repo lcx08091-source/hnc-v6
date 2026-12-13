@@ -2056,7 +2056,10 @@ func mergeDpiStateFallbackDevices(devMap map[string]any, dpiRaw any, nowUnix int
 			}
 		}
 		seenSec, _ := toInt64(cm["last_seen"])
-		liveClient := bestIP != "" && seenSec > 0 && nowUnix-seenSec <= activityOnlineWindow
+		liveClient := bestIP != "" && seenSec > 0 && seenSec <= nowUnix+5 && nowUnix-seenSec <= activityOnlineWindow
+		if !liveClient {
+			continue
+		}
 
 		matchedKey := ""
 		for k := range copied {
@@ -2067,17 +2070,18 @@ func mergeDpiStateFallbackDevices(devMap map[string]any, dpiRaw any, nowUnix int
 		}
 		if matchedKey != "" {
 			if dm, ok := copied[matchedKey].(map[string]any); ok {
-				if asString(dm["ip"]) == "" && bestIP != "" {
+				if dm["online"] == false {
+					continue
+				}
+				if asString(dm["ip"]) == "" {
 					dm["ip"] = bestIP
 				}
-				if liveClient {
-					prevSeen, _ := toInt64(dm["last_seen"])
-					if seenSec > prevSeen {
-						dm["last_seen"] = float64(seenSec)
-					}
+				prevSeen, _ := toInt64(dm["last_seen"])
+				if seenSec > prevSeen {
+					dm["last_seen"] = float64(seenSec)
 				}
 			}
-		} else if liveClient {
+		} else {
 			copied[mac] = map[string]any{
 				"mac":       mac,
 				"ip":        bestIP,
@@ -2257,8 +2261,12 @@ func (s *server) mergeLiveObservationsReadonly(devMap map[string]any, shmRes dpi
 		return copied, shmOnline
 	}
 	if s != nil && s.jsonCache != nil && s.hncDir != "" {
-		if dpiRaw, err := s.jsonCache.read(filepath.Join(s.hncDir, "run", "dpi_state.json")); err == nil && dpiRaw != nil {
-			devMap = mergeDpiStateFallbackDevices(devMap, dpiRaw, now.Unix())
+		path := filepath.Join(s.hncDir, "run", "dpi_state.json")
+		if dpiRaw, err := s.jsonCache.read(path); err == nil {
+			root, _ := dpiRaw.(map[string]any)
+			if currentDPIClientSource(root, path, now.Unix()) {
+				devMap = mergeDpiStateFallbackDevices(devMap, root, now.Unix())
+			}
 		}
 	}
 	return devMap, shmOnline
@@ -2266,13 +2274,13 @@ func (s *server) mergeLiveObservationsReadonly(devMap map[string]any, shmRes dpi
 
 // isDeviceEntryOnline 统一 /api/devices、/api/live、/api/vector_sync 与手术刀热点在线判定:
 //   - 若只读 SHM 槽位确认活跃(FlagOnline 或 ActiveFlows>0), 即使纯 IPv6 流量期间 IPv4 ARP 已老化亦判为在线;
-//   - 存在 last_seen 字段时严格要求 last_seen > 0 && now-last_seen <= 90 (activityOnlineWindow);
+//   - 无实时证据时尊重显式离线。时间戳只允许过去 90 秒至未来 5 秒的时钟偏差。
 //   - 仅在合成单测省略 last_seen 字段时回退检查显式 online 布尔值或有效 IP。
 func isDeviceEntryOnline(dm map[string]any, devIP string, nowUnix int64, shmLive bool) bool {
 	if shmLive {
 		return true
 	}
-	if dm == nil {
+	if dm == nil || dm["online"] == false {
 		return false
 	}
 	if rawLS, hasLS := dm["last_seen"]; hasLS && rawLS != nil {
@@ -2280,7 +2288,7 @@ func isDeviceEntryOnline(dm map[string]any, devIP string, nowUnix int64, shmLive
 		if !ok {
 			return false
 		}
-		return devIP != "-" && lastSeen > 0 && (nowUnix-lastSeen) <= activityOnlineWindow
+		return devIP != "-" && lastSeen > 0 && lastSeen <= nowUnix+5 && lastSeen >= nowUnix-activityOnlineWindow
 	}
 	if b, ok := dm["online"].(bool); ok {
 		return b && devIP != "-"

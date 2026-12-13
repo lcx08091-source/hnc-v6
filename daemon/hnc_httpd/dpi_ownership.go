@@ -53,13 +53,32 @@ type deviceAddressClaim struct {
 	ambiguous bool
 }
 
+// 只判断是否能采纳目录中的近期地址证据。链路本身能否观测流量由
+// CaptureObservation 单独判断。无时间戳的历史快照必须有新鲜的文件时间。
+func currentDPIClientSource(root map[string]any, path string, now int64) bool {
+	if root == nil {
+		return false
+	}
+	if raw, has := root["mode"]; has && raw != "" && raw != "ok" {
+		return false
+	}
+	if root["health"] == "degraded" {
+		return false
+	}
+	if raw, has := root["generated_at"]; has {
+		ts, ok := toInt64(raw)
+		return ok && ts > 0 && ts >= now-activityOnlineWindow && ts <= now+5
+	}
+	return freshDPIFile(path, now)
+}
+
 func (s *server) currentDeviceIPs(now time.Time) map[string][]string {
 	n := now.Unix()
 	claims := make(map[string]deviceAddressClaim)
 	offline := make(map[string]bool)
 	add := func(mac, ip string, rank int, ts int64) {
 		mac = strings.ToLower(strings.TrimSpace(mac))
-		if !validMAC(mac) || offline[mac] {
+		if !validMAC(mac) || offline[mac] || rank > 0 && strings.HasPrefix(mac, simMACPrefix) {
 			return
 		}
 		addr, err := netip.ParseAddr(strings.TrimSpace(ip))
@@ -76,6 +95,34 @@ func (s *server) currentDeviceIPs(now time.Time) map[string][]string {
 			claims[ip] = old
 		}
 	}
+	state := readLiveHotspotState(s.hncDir)
+	if !state.invalid && state.off == "" {
+		s.addRealDeviceIPs(now, offline, add)
+	}
+	if s.simActive() {
+		views, _ := s.simViews(now)
+		for i := range views {
+			if !views[i].D.Offline {
+				add(views[i].D.MAC, views[i].D.IP, 0, n)
+			}
+		}
+	}
+	out := make(map[string][]string)
+	for ip, c := range claims {
+		if !c.ambiguous && !offline[c.mac] {
+			out[c.mac] = append(out[c.mac], ip)
+		}
+	}
+	for mac := range out {
+		sort.Strings(out[mac])
+	}
+	return out
+}
+
+// 地址进入同一份候选表。附加 IPv6、旧版多地址字段也必须经过时间、
+// 显式离线和同代冲突判断，目录调用方不能再次从原文件复活已排除的地址。
+func (s *server) addRealDeviceIPs(now time.Time, offline map[string]bool, add func(string, string, int, int64)) {
+	n := now.Unix()
 	live := make(map[string]bool)
 	if vector := s.readDpiShmSnapshotReadonly(now); vector.Valid && !vector.Stale {
 		for mac, d := range vector.ByMAC {
@@ -88,18 +135,27 @@ func (s *server) currentDeviceIPs(now time.Time) map[string][]string {
 			add(mac, d.IPv6, 4, n)
 		}
 	}
-	if raw, err := s.jsonCache.read(filepath.Join(s.hncDir, "data", "devices.json")); err == nil {
-		devices, _ := raw.(map[string]interface{})
+	devPath := filepath.Join(s.hncDir, "data", "devices.json")
+	if raw, err := s.jsonCache.read(devPath); err == nil {
+		devices, _ := raw.(map[string]any)
 		for mac, v := range devices {
-			d, _ := v.(map[string]interface{})
-			mac = strings.ToLower(strings.TrimSpace(mac))
+			d, _ := v.(map[string]any)
+			mac = canonMAC(mac)
+			if d == nil || mac == "" || d["sim"] == true || strings.HasPrefix(mac, simMACPrefix) {
+				continue
+			}
+			if id := asString(d["mac"]); id != "" && canonMAC(id) != mac {
+				continue
+			}
 			online, known := d["online"].(bool)
-			if known && !online && !live[mac] {
-				offline[mac] = true
+			if known && !online {
+				if !live[mac] {
+					offline[mac] = true
+				}
 				continue
 			}
 			ts, _ := toInt64(d["last_seen"])
-			if ts > n+5 || !isDeviceEntryOnline(d, asString(d["ip"]), n, false) {
+			if !isDeviceEntryOnline(d, asString(d["ip"]), n, false) || ts == 0 && !freshDPIFile(devPath, n) {
 				continue
 			}
 			rank := 1
@@ -107,15 +163,24 @@ func (s *server) currentDeviceIPs(now time.Time) map[string][]string {
 				rank = 3
 			}
 			add(mac, asString(d["ip"]), rank, ts)
+			for _, key := range []string{"ipv6", "ip6", "ips", "client_ips"} {
+				switch ips := d[key].(type) {
+				case string:
+					add(mac, ips, rank, ts)
+				case []any:
+					for _, ip := range ips {
+						if v, ok := ip.(string); ok {
+							add(mac, v, rank, ts)
+						}
+					}
+				}
+			}
 		}
 	}
 	path := filepath.Join(s.hncDir, "run", "dpi_state.json")
 	if raw, err := s.jsonCache.read(path); err == nil {
 		root, _ := raw.(map[string]interface{})
-		generated, stamped := toInt64(root["generated_at"])
-		fresh := freshDPIObservation(generated, n) && n-generated <= 90 || !stamped && freshDPIFile(path, n)
-		mode := asString(root["mode"])
-		if fresh && (mode == "" || mode == "ok") {
+		if currentDPIClientSource(root, path, n) {
 			clients, _ := root["clients"].(map[string]interface{})
 			for _, v := range clients {
 				c, _ := v.(map[string]interface{})
@@ -132,25 +197,6 @@ func (s *server) currentDeviceIPs(now time.Time) map[string][]string {
 			}
 		}
 	}
-	if s.simActive() {
-		views, _ := s.simViews(now)
-		for i := range views {
-			if !views[i].D.Offline {
-				// 模拟设备不能抢占物理地址。
-				add(views[i].D.MAC, views[i].D.IP, 0, n)
-			}
-		}
-	}
-	out := make(map[string][]string)
-	for ip, c := range claims {
-		if !c.ambiguous && !offline[c.mac] {
-			out[c.mac] = append(out[c.mac], ip)
-		}
-	}
-	for mac := range out {
-		sort.Strings(out[mac])
-	}
-	return out
 }
 
 const selfDPIClient = output.SelfCaptureScope
