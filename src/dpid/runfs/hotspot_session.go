@@ -1,0 +1,56 @@
+package runfs
+
+import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// dpid.lock 已在 dpid 整个生命周期由唯一写入者锁定。原位写入等长的
+// reset / ready 记录，无需替换锁文件，也不依赖秒级 mtime 或额外临时空间。
+const (
+	LegacySession     = "-"
+	hotspotRecordSize = len("HNC1 ready 1000000000000000000\n")
+)
+
+// ParseHotspotRecord 严格校验完整的 ASCII 行。不要通过 JSON 的 float64 传递纳秒。
+func ParseHotspotRecord(record string) (session string, ready bool) {
+	if len(record) != hotspotRecordSize || record[len(record)-1] != '\n' {
+		return "", false
+	}
+	ready = strings.HasPrefix(record, "HNC1 ready ")
+	if !ready && !strings.HasPrefix(record, "HNC1 reset ") {
+		return "", false
+	}
+	id := record[len("HNC1 ready ") : len(record)-1]
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil || n < 1_000_000_000_000_000_000 {
+		return "", false
+	}
+	return id, ready
+}
+
+// HotspotSession 返回可用会话。空字符串表示换代中、读取失败或无法验证，
+// 此时动态证据不可用。旧离线目录没有锁和 PID，保留无代次兼容行为。
+// 读取跨文件证据应在前后核对同一非空值。
+func HotspotSession(runDir string) string {
+	path := filepath.Join(runDir, "dpid.lock")
+	st, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		if _, err := os.Lstat(filepath.Join(runDir, "dpid.pid")); os.IsNotExist(err) {
+			return LegacySession
+		}
+	}
+	if err != nil || !ValidRegular(st) || st.Size() != int64(hotspotRecordSize) {
+		return ""
+	}
+	b, err := ReadRegularTail(path, st, int64(hotspotRecordSize))
+	if err != nil {
+		return ""
+	}
+	if session, ready := ParseHotspotRecord(string(b)); ready {
+		return session
+	}
+	return ""
+}
