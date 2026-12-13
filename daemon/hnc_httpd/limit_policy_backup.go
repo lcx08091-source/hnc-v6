@@ -30,7 +30,7 @@ func projectBackupRules(hncDir string, rules, definitions []byte) ([]byte, bool,
 		return nil, false, errors.New("rules.json: invalid device or blacklist")
 	}
 	var state ctlStateFile
-	raw, err := os.ReadFile(filepath.Join(hncDir, "data", backupLocalCtlState))
+	raw, _, err := readBackupRegular(filepath.Join(hncDir, "data", backupLocalCtlState), v6BackupMaxBodyBytes)
 	if err == nil {
 		state, err = decodePolicyState(raw)
 	}
@@ -145,7 +145,7 @@ func restoredLocalPolicyState(hncDir string, servers []*server) ([]byte, error) 
 		}
 	}
 	if raw == nil && err == nil {
-		raw, err = os.ReadFile(filepath.Join(hncDir, "data", backupLocalCtlState))
+		raw, _, err = readBackupRegular(filepath.Join(hncDir, "data", backupLocalCtlState), v6BackupMaxBodyBytes)
 	}
 	if os.IsNotExist(err) {
 		return nil, nil

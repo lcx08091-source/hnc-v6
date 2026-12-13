@@ -180,6 +180,19 @@ func loadAppLimits(hncDir string) AppLimitFile {
 	return f
 }
 
+// appLimitFlatBytes 供手动设置与整机恢复共用，保证 shell 伴生文件一致。
+func appLimitFlatBytes(file AppLimitFile) []byte {
+	var flat []byte
+	for _, it := range file.Items {
+		if it.DownMbps <= 0 {
+			continue
+		}
+		flat = append(flat, []byte(fmt.Sprintf("%s %s %g\n", it.MAC, it.AppID, it.DownMbps))...)
+	}
+
+	return flat
+}
+
 // saveAppLimits writes BOTH the canonical JSON and the flat shell-readable
 // companion file. Atomic via tmp+rename.
 // saveAppLimits 原子提交两份文件 (JSON + flat).
@@ -200,13 +213,7 @@ func saveAppLimits(hncDir string, file AppLimitFile) error {
 	}
 
 	// 2) 准备 flat 数据
-	var flat []byte
-	for _, it := range file.Items {
-		if it.DownMbps <= 0 {
-			continue
-		}
-		flat = append(flat, []byte(fmt.Sprintf("%s %s %g\n", it.MAC, it.AppID, it.DownMbps))...)
-	}
+	flat := appLimitFlatBytes(file)
 
 	// 3) 两份唯一临时文件都写盘并落盘同步
 	jpath := filepath.Join(hncDir, appLimitsJSONRelPath)

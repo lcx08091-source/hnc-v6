@@ -1775,6 +1775,12 @@ func ExportBackupBundle(hncDir string) (V6BackupBundle, error) {
 		return V6BackupBundle{}, errors.New("empty hncDir")
 	}
 	dataDir := filepath.Join(hncDir, "data")
+	if err := backupDirCheck(dataDir, false); err != nil && !os.IsNotExist(err) {
+		return V6BackupBundle{}, err
+	}
+	if _, err := os.Lstat(filepath.Join(dataDir, backupTxnDir)); !os.IsNotExist(err) {
+		return V6BackupBundle{}, errors.New("restore is incomplete; refusing mixed backup")
+	}
 	candidates := make([]string, 0, len(v6BackupStaticAllowList)+8)
 	seen := make(map[string]bool, len(v6BackupStaticAllowList)+8)
 	for _, name := range v6BackupStaticAllowList {
@@ -1795,7 +1801,7 @@ func ExportBackupBundle(hncDir string) (V6BackupBundle, error) {
 	canonMap := make(map[string][]byte)
 	rawFiles := make(map[string]json.RawMessage)
 	for _, name := range candidates {
-		b, err := os.ReadFile(filepath.Join(dataDir, name))
+		b, _, err := readBackupRegular(filepath.Join(dataDir, name), v6BackupMaxSingleFile)
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
@@ -1804,11 +1810,12 @@ func ExportBackupBundle(hncDir string) (V6BackupBundle, error) {
 		}
 		canon, err := canonicalCompactJSON(b)
 		if err != nil {
-			continue
+			return V6BackupBundle{}, fmt.Errorf("%s: %w", name, err)
 		}
 		if name == "rules.json" {
-			if sanitized, sErr := sanitizeBackupRulesJSON(canon); sErr == nil {
-				canon = sanitized
+			canon, err = sanitizeBackupRulesJSON(canon)
+			if err != nil {
+				return V6BackupBundle{}, fmt.Errorf("cannot sanitize rules: %w", err)
 			}
 		}
 		canonMap[name] = canon
@@ -1835,7 +1842,7 @@ func ExportBackupBundle(hncDir string) (V6BackupBundle, error) {
 		rawFiles["rules.json"] = projected
 	}
 	manifestSHA, fileSHAs := computeBackupManifestSHA256(canonMap)
-	return V6BackupBundle{
+	bundle := V6BackupBundle{
 		ManualPolicyRules: manual && canonMap["limit_policies.json"] != nil,
 		SchemaVersion:     v6BackupSchemaVersion,
 		ModuleVersion:     version,
@@ -1845,7 +1852,15 @@ func ExportBackupBundle(hncDir string) (V6BackupBundle, error) {
 		Files:             rawFiles,
 		FileSHA256:        fileSHAs,
 		SHA256:            manifestSHA,
-	}, nil
+	}
+	encoded, err := json.Marshal(bundle)
+	if err != nil {
+		return V6BackupBundle{}, err
+	}
+	if len(rawFiles) > 64 || int64(len(encoded))+1 > v6BackupMaxBodyBytes || len(projected) > v6BackupMaxSingleFile {
+		return V6BackupBundle{}, errors.New("backup exceeds restore limits")
+	}
+	return bundle, nil
 }
 
 // validateBackupBundle 纯内存执行整机备份载荷的白名单、语法、业务语义及常量时间 SHA256 校验。
@@ -1859,6 +1874,9 @@ func validateBackupBundleWithDir(hncDir string, bundle V6BackupBundle) (map[stri
 	}
 	if len(bundle.Files) == 0 {
 		return nil, errors.New("backup bundle contains zero files")
+	}
+	if bundle.FileCount != 0 && bundle.FileCount != len(bundle.Files) {
+		return nil, errors.New("backup file_count mismatch")
 	}
 	if len(bundle.Files) > 64 {
 		return nil, errors.New("backup bundle exceeds maximum file count (64)")
@@ -1967,9 +1985,15 @@ func restoreValidatedBackupBundle(hncDir string, canonMap map[string][]byte, opt
 		return nil, fmt.Errorf("mkdir data: %w", err)
 	}
 
+	if err := backupDirCheck(dataDir, false); err != nil {
+		return nil, err
+	}
 	// 将旧版误写键名归一化至真实配置文件名(若新旧同时出现则优先保留新键名)
 	effectiveMap := make(map[string][]byte, len(canonMap))
 	for k, v := range canonMap {
+		if !isAllowedBackupConfigName(k) {
+			return nil, fmt.Errorf("invalid backup key %q", k)
+		}
 		if mapped, isLegacy := v6BackupLegacyKeyMap[k]; isLegacy {
 			if _, hasNew := canonMap[mapped]; !hasNew {
 				effectiveMap[mapped] = v
@@ -2007,94 +2031,61 @@ func restoreValidatedBackupBundle(hncDir string, canonMap map[string][]byte, opt
 	}
 	defer releaseAllLocks()
 
-	keys := make([]string, 0, len(effectiveMap))
-	for k := range effectiveMap {
-		keys = append(keys, k)
+	if err := rollbackBackupLocked(dataDir); err != nil {
+		return nil, err
 	}
-	sort.Strings(keys)
-
-	// 阶段 1: 全部预写成规范 JSON 至 .tmp 隐藏文件并 fsync, 任一失败全量清理回滚
-	type stagedPair struct {
-		name      string
-		tmp       string
-		dest      string
-		formatted []byte
+	if err := backupDirCheck(filepath.Join(dataDir, ".json_backups"), false); err != nil && !os.IsNotExist(err) {
+		return nil, err
 	}
-	staged := make([]stagedPair, 0, len(keys))
-	cleanupTmp := func() {
-		for _, sp := range staged {
-			_ = os.Remove(sp.tmp)
-		}
-	}
-
-	pid := os.Getpid()
-	tsNano := time.Now().UnixNano()
-	for _, name := range keys {
-		rawContent := effectiveMap[name]
+	formatted := make(map[string][]byte, len(effectiveMap)+1)
+	restored := make([]string, 0, len(effectiveMap))
+	for name, raw := range effectiveMap {
 		if name == "rules.json" {
-			rawContent = mergePreservedSensitiveRulesJSON(rawContent, filepath.Join(dataDir, "rules.json"))
-		}
-		var outBuf bytes.Buffer
-		if name == "webui_access.json" {
-			// webui_guard.sh 要求单行紧凑 JSON
-			outBuf.Write(rawContent)
-			outBuf.WriteByte('\n')
-		} else {
-			if err := json.Indent(&outBuf, rawContent, "", "  "); err != nil {
-				cleanupTmp()
-				return nil, fmt.Errorf("format %s: %w", name, err)
+			rulesPath := filepath.Join(dataDir, name)
+			if _, _, err := readBackupRegular(rulesPath, v6BackupMaxBodyBytes); err != nil && !os.IsNotExist(err) {
+				return nil, err
 			}
-			outBuf.WriteByte('\n')
+			raw = mergePreservedSensitiveRulesJSON(raw, rulesPath)
 		}
-		formattedBytes := append([]byte(nil), outBuf.Bytes()...)
-
-		destPath := filepath.Join(dataDir, name)
-		tmpPath := filepath.Join(dataDir, fmt.Sprintf(".%s.restore.%d.%d.tmp", name, pid, tsNano))
-		f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-		if err != nil {
-			cleanupTmp()
-			return nil, fmt.Errorf("stage %s: %w", name, err)
+		if name == "app_limits.json" {
+			var af AppLimitFile
+			if err := json.Unmarshal(raw, &af); err != nil {
+				return nil, err
+			}
+			formatted[backupTxnFlat] = appLimitFlatBytes(af)
 		}
-		_, wErr := f.Write(formattedBytes)
-		sErr := f.Sync()
-		cErr := f.Close()
-		if wErr != nil || sErr != nil || cErr != nil {
-			_ = os.Remove(tmpPath)
-			cleanupTmp()
-			return nil, fmt.Errorf("flush %s failed", name)
+		var buf bytes.Buffer
+		if name == "webui_access.json" {
+			buf.Write(raw)
+		} else if err := json.Indent(&buf, raw, "", "  "); err != nil {
+			return nil, fmt.Errorf("format %s: %w", name, err)
 		}
-		staged = append(staged, stagedPair{name: name, tmp: tmpPath, dest: destPath, formatted: formattedBytes})
+		buf.WriteByte('\n')
+		formatted[name] = buf.Bytes()
+		if name != backupLocalCtlState {
+			restored = append(restored, name)
+		}
 	}
-
-	// 阶段 2: 依次执行 POSIX 原子 os.Rename 替换目标文件, 并同步失效进程内缓存与写入 rulesStore 好快照备份
-	restored := make([]string, 0, len(staged))
-	for _, sp := range staged {
-		if err := os.Rename(sp.tmp, sp.dest); err != nil {
-			cleanupTmp()
-			return restored, fmt.Errorf("atomic rename %s: %w", sp.name, err)
-		}
-		invalidateJSONCaches(sp.dest)
-		if sp.name == "rules.json" {
+	sort.Strings(restored)
+	items, err := stageBackupTransaction(dataDir, formatted)
+	if err != nil {
+		return nil, fmt.Errorf("stage restore: %w", err)
+	}
+	if err = commitBackupLocked(dataDir, items); err != nil {
+		return nil, err
+	}
+	for name, b := range formatted {
+		path := filepath.Join(dataDir, name)
+		invalidateJSONCaches(path)
+		if name == "rules.json" {
 			rulesStore.cachedSnapshot = nil
 			rulesStore.cachedPath = ""
 			rulesStore.cachedModNano = 0
 			rulesStore.cachedSize = 0
-			rulesStore.writeGoodBackupLocked(hncDir, sp.dest, sp.formatted)
-		}
-		if sp.name != backupLocalCtlState {
-			restored = append(restored, sp.name)
+			rulesStore.writeGoodBackupLocked(hncDir, path, b)
 		}
 	}
-
 	releaseAllLocks()
-
-	// 同步伴生 app_limits.flat 与脏标记, 使 rulesStore / 数据面立即感知恢复后的新状态
-	if rawAL, ok := effectiveMap["app_limits.json"]; ok {
-		var af AppLimitFile
-		if json.Unmarshal(rawAL, &af) == nil {
-			_ = saveAppLimits(hncDir, af)
-		}
-	}
 	triggerAppLimitApply(hncDir)
 
 	// 清空服务端 JSON 缓存并触发全部活跃 v6 引擎从磁盘热重载最新配置
@@ -2154,7 +2145,7 @@ func mergeMissingBackupSensitiveMap(dst, src map[string]any) bool {
 // 完整剥离, 100% 保持往返 SHA256 一致性。调用方需已持有 rulesStore.mu。
 func mergePreservedSensitiveRulesJSON(incomingCanon []byte, existingRulesPath string) []byte {
 	var oldRoot map[string]any
-	if existingRaw, err := os.ReadFile(existingRulesPath); err == nil && len(bytes.TrimSpace(existingRaw)) > 0 {
+	if existingRaw, _, err := readBackupRegular(existingRulesPath, v6BackupMaxBodyBytes); err == nil && len(bytes.TrimSpace(existingRaw)) > 0 {
 		decOld := json.NewDecoder(bytes.NewReader(existingRaw))
 		decOld.UseNumber()
 		_ = decOld.Decode(&oldRoot)
@@ -2206,7 +2197,7 @@ func runBackupRestoreSyncScript(hncDir, script string, timeout time.Duration, ar
 }
 
 // RestoreBackupBundle 严格校验整机备份载荷(白名单文件名 + 单文件/总表 SHA256 + 业务语义校验),
-// 通过两阶段同目录 `.tmp` 预写 + fsync + `os.Rename` 原子恢复全部配置, 任何一步失败保证零半截污染!
+// 通过两阶段同目录 `.tmp` 预写 + fsync + `os.Rename` 原子恢复全部配置, 异常按本地事务日志恢复。
 func RestoreBackupBundle(hncDir string, bundle V6BackupBundle) ([]string, error) {
 	if strings.TrimSpace(hncDir) == "" {
 		return nil, errors.New("empty hncDir")
@@ -2268,8 +2259,7 @@ func (s *server) apiBackupPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var bundle V6BackupBundle
-	dec := json.NewDecoder(bytes.NewReader(body))
-	if err := dec.Decode(&bundle); err != nil {
+	if err := json.Unmarshal(body, &bundle); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid backup json: " + err.Error()})
 		return
 	}
