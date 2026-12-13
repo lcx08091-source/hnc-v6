@@ -103,6 +103,7 @@ func TestModuleUpdateVersionPairs(t *testing.T) {
 		{"v6.2.0-rc.1", 6019301, false, true},
 		{"v6.2.0-rc.2", 6019302, false, true},
 		{"v6.2.0-rc.3", 6019303, false, true},
+		{"v6.2.0-rc.4", 6019304, false, true},
 		{"v6.2.0", 6020000, true, true},
 		{"v6.2.0-rc.1", 6009301, false, false},
 		{"v6.2.0-rc.1", 6019101, false, false},
@@ -113,6 +114,7 @@ func TestModuleUpdateVersionPairs(t *testing.T) {
 		{"v6.2.0-alpha.1", 6019200, false, false},
 		{"v6.2.0-rc.2", 6019301, false, false},
 		{"v6.2.0-rc.3", 6019302, false, false},
+		{"v6.2.0-rc.4", 6019303, false, false},
 		{"v6.2.0-rc.699", 6019999, false, true},
 		{"v6.2.0-rc.700", 6020000, false, false},
 		{"v6.1.1-hf1", 6010002, true, true},
@@ -149,6 +151,13 @@ func TestModuleUpdateReadback(t *testing.T) {
 	dev := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(stable, "v6.1.1", "v6.2.0-rc.1"), "6010001", "6019301"), "v6_1_1", "v6_2_0-rc_1")
 	rc2 := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(dev, "v6.2.0-rc.1", "v6.2.0-rc.2"), "6019301", "6019302"), "v6_2_0-rc_1", "v6_2_0-rc_2")
 	rc3 := strings.NewReplacer("v6.2.0-rc.1", "v6.2.0-rc.3", "6019301", "6019303", "v6_2_0-rc_1", "v6_2_0-rc_3").Replace(dev)
+	rc4 := strings.NewReplacer("v6.2.0-rc.1", "v6.2.0-rc.4", "6019301", "6019304", "v6_2_0-rc_1", "v6_2_0-rc_4").Replace(dev)
+	for arch, suffix := range map[string]string{"arm": "armv7", "arm64": "arm64"} {
+		got := (moduleManifest{Version: "v6.2.0-rc.4"}).packageURL(arch)
+		if got != hncReleases+"download/v6.2.0-rc.4/HNC-v6_2_0-rc_4-"+suffix+".zip" {
+			t.Fatalf("RC4 %s 安装包路径错误 %q", arch, got)
+		}
+	}
 	for _, tc := range []struct {
 		channel, body string
 		status        int
@@ -167,6 +176,14 @@ func TestModuleUpdateReadback(t *testing.T) {
 		{"dev", rc3, 200, "v6.2.0-rc.3", "v6.2.0-rc.3", 6019303, 6019303},
 		{"stable", stable, 200, "v6.2.0-rc.3", "v6.1.1", 6019303, 6010001},
 		{"stable", rc3, 502, "", "", 0, 0},
+		{"dev", rc4, 200, "v6.1.1", "v6.2.0-rc.4", 6010001, 6019304},
+		{"dev", rc4, 200, "v6.2.0-rc.1", "v6.2.0-rc.4", 6019301, 6019304},
+		{"dev", rc4, 200, "v6.2.0-rc.2", "v6.2.0-rc.4", 6019302, 6019304},
+		{"dev", rc4, 200, "v6.2.0-rc.3", "v6.2.0-rc.4", 6019303, 6019304},
+		{"dev", rc4, 200, "v6.2.0-rc.4", "v6.2.0-rc.4", 6019304, 6019304},
+		{"stable", stable, 200, "v6.2.0-rc.4", "v6.1.1", 6019304, 6010001},
+		{"stable", rc4, 502, "", "", 0, 0},
+		{"dev", strings.Replace(rc4, "6019304", "6019303", 1), 502, "", "", 0, 0},
 		{"stable", stable, 200, "v6.2.0-rc.1", "v6.1.1", 6019301, 6010001},
 		{"dev", stable, 200, "v6.2.0-rc.1", "v6.1.1", 6019301, 6010001},
 		{"stable", dev, 502, "", "", 0, 0},
@@ -181,6 +198,8 @@ func TestModuleUpdateReadback(t *testing.T) {
 			version, versionCode = "v6.2.0-rc.2", "6019302"
 		} else if tc.code == 6019303 {
 			version, versionCode = "v6.2.0-rc.3", "6019303"
+		} else if tc.code == 6019304 {
+			version, versionCode = "v6.2.0-rc.4", "6019304"
 		}
 		source := hncUpdateRaw + "main/update.json"
 		if tc.channel == "dev" {
@@ -206,7 +225,7 @@ func TestModuleUpdateReadback(t *testing.T) {
 			Code             int `json:"version_code"`
 			Preview          bool
 		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || got.Current != tc.current || got.CurrentCode != tc.code || got.Version != tc.tag || got.Code != tc.remote || got.Preview != (tc.tag == "v6.2.0-rc.1" || tc.tag == "v6.2.0-rc.2" || tc.tag == "v6.2.0-rc.3") {
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || got.Current != tc.current || got.CurrentCode != tc.code || got.Version != tc.tag || got.Code != tc.remote || got.Preview != strings.HasPrefix(tc.tag, "v6.2.0-rc.") {
 			t.Errorf("unexpected response %s (err %v)", rec.Body.String(), err)
 		}
 	}

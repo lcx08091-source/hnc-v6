@@ -2,8 +2,8 @@
 """从仓库根运行 python3 -Bu ./test/fixtures/upgrade620.py /绝对路径/hnc_httpd。
 
 可在 hnc_httpd 后追加 Linux BusyBox 可执行文件路径，以其 timeout 复测。
-默认从 v6.1.1 升级。加 --from-rc1 或 --from-rc2 改用对应的发布提交。
-加 --via-rc1 /路径/RC1版Linux助手 和/或 --via-rc2 /路径/RC2版Linux助手，
+默认从 v6.1.1 升级。加 --from-rc1、--from-rc2 或 --from-rc3 改用对应的发布提交。
+可组合 --via-rc1、--via-rc2 和 --via-rc3，各自跟对应 Linux 助手路径，
 按发布顺序验证 v6.1.1 经指定候选到当前候选的连续升级与回退。
 宿主 Linux 和 Python 3.12，需可读的原版提交和当前源码构建的 Linux hnc_httpd。
 在临时目录重放两版打包的相关文件、安装与引导脚本。老版及其他原生
@@ -32,6 +32,7 @@ BASE = "ada83189ba92daf7b0e297136b14d531f15acb55"
 OLD, OLD_TAG = "6010001", "v6.1.1"
 RC1 = ("45e4613181c15aa838dc2e71ff3b1177098ac57d", "6019301", "v6.2.0-rc.1")
 RC2 = ("4c64051f79d2c13220974aa1bd6b9b4624d61e0a", "6019302", "v6.2.0-rc.2")
+RC3 = ("9be65cfa8f960f2f0e045e74831a4184dfffeb93", "6019303", "v6.2.0-rc.3")
 HTTPD = Path("daemon/hnc_httpd/hnc_httpd")
 DEV = "https://raw.githubusercontent.com/lcx08091-source/hnc-v6/dev/update-dev.json"
 MAC = "02:00:00:00:00:11"
@@ -544,16 +545,18 @@ if __name__ == "__main__":
     parser.add_argument("httpd", type=Path)
     parser.add_argument("busybox", type=Path, nargs="?")
     history = parser.add_mutually_exclusive_group()
-    history.add_argument("--from-rc1", action="store_true", help="从 v6.2.0-rc.1 的发布提交升级")
-    history.add_argument("--from-rc2", action="store_true", help="从 v6.2.0-rc.2 的发布提交升级")
-    parser.add_argument("--via-rc1", type=Path, help="使用指定的 RC1 版 Linux 助手，从正式版连续升级")
-    parser.add_argument("--via-rc2", type=Path, help="使用指定的 RC2 版 Linux 助手，从正式版连续升级")
+    candidates = {"rc1": RC1, "rc2": RC2, "rc3": RC3}
+    for name, rev in candidates.items():
+        history.add_argument(f"--from-{name}", dest="source", action="store_const", const=rev,
+                             help=f"从 {rev[2]} 的发布提交升级")
+        parser.add_argument(f"--via-{name}", type=Path, help=f"从正式版连续升级时使用的 {rev[2]} Linux 助手")
     args = parser.parse_args()
-    if args.from_rc1 or args.from_rc2:
-        if args.via_rc1 or args.via_rc2:
+    stages = [(getattr(args, "via_" + name), rev) for name, rev in candidates.items()]
+    if args.source:
+        if any(p for p, _ in stages):
             parser.error("连续升级仅能从正式版开始")
-        BASE, OLD, OLD_TAG = RC1 if args.from_rc1 else RC2
-    via = [(p.resolve(strict=True), rev) for p, rev in ((args.via_rc1, RC1), (args.via_rc2, RC2)) if p]
+        BASE, OLD, OLD_TAG = args.source
+    via = [(p.resolve(strict=True), rev) for p, rev in stages if p]
     helper = args.httpd.resolve(strict=True)
     if not helper.is_file() or not os.access(helper, os.X_OK):
         raise SystemExit(__doc__)

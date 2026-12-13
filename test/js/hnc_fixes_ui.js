@@ -2547,6 +2547,24 @@ cases['module-update-version-source'] = async function () {
   assert(/已是最新版本/.test(result()) && !el('#upd-result').button,'已安装 RC3 时不可重复提示升级');
   await answer(check(),{...rc3,version_code:6019302});
   assert(!/发现新版本|已是最新/.test(result()),'版本码仍为 RC2 的 RC3 清单不能使用');
+  const rc4={...dev,version:'v6.2.0-rc.4',version_code:6019304,current:rc3.version,current_code:rc3.version_code};
+  let copied;
+  page.copyText=async link=>{copied=link;return true;};
+  page.toast=()=>{};
+  for(const from of [stable,dev,rc2,rc3]){
+    for(const abi of ['arm64','armv7']){
+      const url=repo+'download/v6.2.0-rc.4/HNC-v6_2_0-rc_4-'+abi+'.zip';
+      await answer(check(),{...rc4,current:from.version,current_code:from.version_code,download_url:url});
+      assert(title().includes('当前版本 '+from.version) && result().includes('发现新版本 v6.2.0-rc.4（预发布）'),from.version+' 应提示升级 RC4');
+      copied=null;
+      el('#upd-result').button.onclick();
+      assert(copied===url,'RC4 安装包链接必须匹配 '+abi);
+    }
+  }
+  await answer(check(),{...rc4,current:rc4.version,current_code:rc4.version_code});
+  assert(/已是最新版本/.test(result()) && !el('#upd-result').button,'已安装 RC4 时不可重复提示升级');
+  await answer(check(),{...rc4,version_code:6019303,release_url:repo+'tag/'+rc4.version});
+  assert(/更新信息不完整或与通道不符/.test(result()) && !el('#upd-result').button,'RC4 不得复用 RC3 的版本码');
   await answer(check(),{...dev,preview:false});
   assert(!/发现新版本|已是最新/.test(result()),'标签与预发布标记冲突时不声称发现可用版本');
   await answer(check(),{...dev,version_code:6019101});
@@ -2554,6 +2572,10 @@ cases['module-update-version-source'] = async function () {
   choose('stable');
   await answer(check(),{...dev,channel:'stable'});
   assert(!/发现新版本|已是最新/.test(result()),'稳定通道不能显示候选版更新');
+  await answer(check(),{...rc4,channel:'stable',release_url:repo+'tag/'+rc4.version});
+  assert(/更新信息不完整或与通道不符/.test(result()) && !el('#upd-result').button,'稳定通道必须拒绝 RC4');
+  await answer(check(),{...stable,current:rc4.version,current_code:rc4.version_code,release_url:repo+'tag/'+stable.version});
+  assert(/当前版本较新/.test(result()) && !el('#upd-result').button,'RC4 检查稳定通道不得引导降级');
   const closed=check();
   close(); page.showModuleUpdate();
   const reopened=title();

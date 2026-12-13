@@ -1,7 +1,7 @@
 id=hotspot_net_ctl
 name=Hotspot Network Control (HNC)
-version=v6.2.0-rc.3
-versionCode=6019303
+version=v6.2.0-rc.4
+versionCode=6019304
 author=HNC Team
-description=HNC v6.2.0-rc.3 · 热点限速、弱网与按设备统计。修复热点切换后的设备归属与应用限速，待 Android 真机验收。
+description=HNC v6.2.0-rc.4 · 热点限速、弱网与按设备统计。缩短设备重新上线后 DPI 首次统计的等待，待 Android 真机验收。
 updateJson=https://raw.githubusercontent.com/lcx08091-source/hnc-v6/main/update.json
