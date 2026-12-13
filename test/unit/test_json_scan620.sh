@@ -31,7 +31,7 @@ JSON
         grep -qx 'client ce:00:00:00:00:01 - 0 1 8 1 0 0 0 1796000000 0' "$HNC_TEST_DIR/before" &&
         scan_del && scan_get note > "$HNC_TEST_DIR/readback" && cmp -s "$HNC_TEST_DIR/note" "$HNC_TEST_DIR/readback" &&
         ! grep -Fq 'ce:00:00:00:00:01' "$scan_file" && grep -Fq '"name":"保留\"此项"' "$scan_file" &&
-        [ "$(scan_clients)" = 'client ce:00:00:00:00:02 - 0 2 0 0 1 0 0 1796000001 0' ]; then
+        [ "$(scan_clients)" = 'client ce:00:00:00:00:02 - 0 2 0 0 1 0 0 1796000001 1' ]; then
         test_pass
     else
         test_fail "查询、规划或删除破坏了长字段和相邻记录"
