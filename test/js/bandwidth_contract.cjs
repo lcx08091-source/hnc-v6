@@ -1,6 +1,6 @@
 // node test/js/bandwidth_contract.cjs [后端仓库根目录]
-// 热点明确 OFF，临时目录不提供外部命令，所有网络规则均保持不动。
-// 只验证静态和动态带宽的配置、回读、文件持久化和停机行为，不证明真机吞吐。
+// 静态和动态带宽在热点 OFF 下核对；校准阶段只模拟接口名、索引及 HTB 降级标记。
+// 真实读写临时配置，禁用外部命令。全程不执行 TC 操作，不证明真机吞吐。
 'use strict';
 const pausePreview = require('./preview_idle.cjs');
 const assert = require('node:assert/strict');
@@ -55,11 +55,39 @@ func TestWebUIBandwidthContract(t *testing.T) {
 		switch in.Op {
 		case "restart":
 			mux = initServer()
+		case "qos-stale":
+			withMockDPTierHooks(t, func(h *dpTierHooks) {
+				h.ifaceIndex = func(name string) (int, error) {
+					if name != "ap0" {
+						t.Fatalf("unexpected interface: %s", name)
+					}
+					return 22, nil
+				}
+			})
+			write("run/hnc_state", "ACTIVE:ap0\n")
+			write("run/tc_qos_fallback", "root_htb ap0 11\n")
+		case "qos":
+			write("run/tc_qos_fallback", "root_htb ap0 22\n")
+		case "qos-cache-fail":
+			path := filepath.Join(dir, "run", "tc_qos_scale")
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
 		case "read":
 		case "request":
 			if in.Path == "/api/action" && in.Method == http.MethodPost {
 				var a actionReq
-				if json.Unmarshal([]byte(in.Body), &a) != nil || (a.Action != "autorate_set" && a.Action != "global_shaper_set") || !hotspotExplicitlyInactive(dir) || globalShaperIface(dir) != "" {
+				if json.Unmarshal([]byte(in.Body), &a) != nil {
+					t.Fatal("invalid action")
+				}
+				if a.Action == "qos_set" {
+					if readHotspotIfaceName(dir) != "ap0" {
+						t.Fatal("unexpected qos_set")
+					}
+				} else if (a.Action != "autorate_set" && a.Action != "global_shaper_set") || !hotspotExplicitlyInactive(dir) || globalShaperIface(dir) != "" {
 					t.Fatal("unexpected action")
 				}
 			} else if in.Path != "/api/config" || in.Method != http.MethodGet {
@@ -126,7 +154,7 @@ async function verify(page,html,call) {
     window.fetch=window.testFetch; window.notices=[];
     window.toast=function(text,tone){ notices.push([text,tone]);return show(...arguments); };
     window.req=function(method,url,body,opt){
-      if(url==='/api/config'||(url==='/api/action' && ['autorate_set','global_shaper_set'].includes(body.action)))return fetchReq(method,url,body,opt);
+      if(url==='/api/config'||(url==='/api/action' && ['autorate_set','global_shaper_set','qos_set'].includes(body.action)))return fetchReq(method,url,body,opt);
       return local(...arguments);
     };
     S.hotspot.active=false; S.hotspot.iface=''; S.caps={tc_htb:true,uplink_supported:true}; S.page='settings'; S.setLv='all';
@@ -184,7 +212,44 @@ async function verify(page,html,call) {
   await refresh();assert.equal(await ar.getAttribute('aria-checked'),'false');
   assert.equal(await page.locator('#ar-dmax').inputValue(),'5');
   assert.equal(await page.locator('#ar-umax').inputValue(),'2');
-  assert.deepEqual(errors,[]);
   console.log('PASS 独立关闭动态并保留峰值，页面 GET',reads,'POST',writes.length);
+
+  const row=page.locator('[data-foldkey="qos-calibration"]'), beforeQos=writes.length;
+  assert.equal(await row.count(),0);
+  await call('qos-stale');await refresh();assert.equal(await row.count(),0);
+  await call('qos');await refresh();assert.equal(await row.count(),1);
+  assert.equal(writes.length,beforeQos);
+  await row.locator('button[data-act="fold"]').first().tap();
+  const current=async (mode,scale,explicit)=>{
+    assert.equal(await row.locator('[data-seg="qos-mode"] .on').getAttribute('data-v'),mode);
+    assert.equal(await row.locator('[data-seg="qos-scale"] .on').getAttribute('data-v'),String(scale));
+    assert.equal(await page.evaluate(()=>S.cfg.tc_qos_scale_explicit),explicit);
+  };
+  const choose=async(k,v,partial=false)=>{
+    const count=writes.length, readCount=reads;
+    const completed=page.waitForResponse(r=>r.url()===base+'/api/action');
+    await row.locator('[data-seg="qos-'+k+'"] [data-v="'+v+'"]').tap();
+    await completed;await page.waitForFunction(()=>!qosSaving);
+    assert.equal(writes.length,count+1);assert.equal(reads,readCount+2);
+    const {action,params,result}=writes.at(-1),[msg,tone]=await page.evaluate(()=>notices.at(-1));
+    assert.equal(action,'qos_set');assert.deepEqual(params,{[k]:String(v)});
+    assert.equal(result.ok,!partial);assert.equal(result.steps.config,'verified');
+    assert.equal(result.status,partial?'partial':'pending_sync');
+    assert.equal(result.steps.cache,partial?'failed':'applied');
+    assert.equal(result.steps.runtime,'pending');assert.equal(tone,partial?'warn':'ok',msg);
+    assert.match(msg,partial?/已保存.*缓存更新失败/:/下次应用设备限速/);
+    console.log(JSON.stringify({action,params,result,msg,tone}));
+    const rules=JSON.parse((await call('read')).rules);
+    assert.equal(rules['tc_qos_'+k],v);
+    return rules;
+  };
+  await current('compat',100,false);
+  assert.equal((await choose('mode','precise')).tc_qos_scale,undefined);await current('precise',85,false);
+  await choose('mode','compat');await current('compat',100,false);
+  await choose('scale',75);await choose('mode','precise');await refresh();await current('precise',75,true);
+  await choose('scale',100);await refresh();await current('precise',100,true);
+  await call('qos-cache-fail');await choose('scale',85,true);await refresh();await current('precise',85,true);
+  assert.deepEqual(errors,[]);
+  console.log('PASS HTB 标记代次、模式默认、手动比例保持、恢复 100%、缓存失败与重启回读，页面 GET',reads,'POST',writes.length);
 }
 runContract('Bandwidth',source,verify).catch(e=>{console.error(e);process.exitCode=1;});

@@ -1637,13 +1637,6 @@ function doRelease() {
     }).catch(function (e) { toast(errText(e), 'err'); });
   });
 }
-function setQos(kind, v, el) {
-  var p = kind === 'mode' ? { mode: v } : { scale: v };
-  busyWhile(el, api.action('qos_set', p)).then(function () {
-    if (kind === 'mode') { S.cfg.tc_qos_mode = v; LS.set('hnc.qos-mode', v); } else { S.cfg.tc_qos_scale = +v; LS.set('hnc.qos-scale', v); }
-    toast(kind === 'mode' ? '限速策略：' + (v === 'precise' ? '精确' : '兼容') + ' · 下次应用规则时生效' : '校准：' + ({ 100: '标准', 85: '稳准', 75: '严格' }[v] || v + '%'));
-  }).catch(function (e) { toast(errText(e), 'err'); });
-}
 // 安全设置分开核对配置文件和防火墙。旧版可能仅返回脚本末行，不能据此推断实际转发效果。
 function filterFeedback(label, result, error, matches, pending, sim) {
   var r = result || error && error.body || {}, steps = r.steps || {};

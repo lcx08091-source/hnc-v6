@@ -892,6 +892,7 @@ var api = {
     var skipFence = /^(debug_bundle|selfcheck_run|selfcheck_export|compat_report|capture_record|dpi_rulepack_export|self_studio_export|clsact_check)$/.test(name);
     // 设备限速的独立预算包含写队列、TC 锁、脚本执行、失败恢复和回读。
     var defOpt = name === 'rule_set' || name === 'rule_clear' ? { timeout: 40000, maxTime: 37 } :
+      name === 'qos_set' ? { timeout: 23000, maxTime: 20 } :
       slow ? { timeout: 35000, maxTime: 30 } : { timeout: 12000, maxTime: 10 };
     // 手动恢复的服务端预算为 170 秒，给 curl 和 WebView 逐层预留响应时间。
     var sync = syncWriteBudget(name, p);
