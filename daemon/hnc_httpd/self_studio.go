@@ -11,6 +11,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"hnc.io/dpid/output"
 )
 
 type selfStudioPolicy struct {
@@ -91,7 +96,7 @@ func ensureStudioPolicyLocked(s *server) {
 // 以配置文件为准，损坏、未知模式或显式关闭时不能回退到可能已过期的标记。
 func loadStudioPolicy(hncDir string) selfStudioPolicy {
 	fallback := selfStudioPolicy{Mode: "off", PrevMode: "off", UpdatedUnix: time.Now().Unix()}
-	b, err := os.ReadFile(selfPolicyPath(hncDir))
+	b, err := readDPIRulesFile(selfPolicyPath(hncDir), studioPolicyLimit)
 	if err == nil {
 		var p selfStudioPolicy
 		if json.Unmarshal(b, &p) != nil {
@@ -151,10 +156,48 @@ func loadStudioPolicy(hncDir string) selfStudioPolicy {
 	return fallback
 }
 
-func saveStudioPolicyLocked(hncDir string) {
-	if b, err := json.MarshalIndent(studioPolicy, "", "  "); err == nil {
-		_ = discoverWriteAtomic(selfPolicyPath(hncDir), append(b, '\n'))
+const studioPolicyLimit = 64 << 10
+
+func studioPolicyBytes(hncDir string) ([]byte, error) {
+	b, err := readDPIRulesFile(selfPolicyPath(hncDir), studioPolicyLimit)
+	if os.IsNotExist(err) {
+		return nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	var policy selfStudioPolicy
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(b, &policy) != nil || json.Unmarshal(b, &raw) != nil || raw == nil {
+		return nil, errors.New("本机采集策略已损坏，保留原文件")
+	}
+	switch policy.Mode {
+	case "off", "smart_screen", "lease_15m", "always", "":
+	default:
+		return nil, errors.New("无法识别本机采集策略版本，保留原文件")
+	}
+	return b, nil
+}
+
+func writeStudioPolicy(hncDir string, p selfStudioPolicy) error {
+	b, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return err
+	}
+	return discoverWriteAtomic(selfPolicyPath(hncDir), append(b, '\n'))
+}
+
+// 调用者持有 studioMu；跨进程 JSON 锁只覆盖文件操作，不在其中等待 dpid。
+func saveStudioPolicyLocked(hncDir string) error {
+	release, err := acquireCrossProcJSONLock(hncDir)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if _, err = studioPolicyBytes(hncDir); err != nil {
+		return err
+	}
+	return writeStudioPolicy(hncDir, studioPolicy)
 }
 
 func screenCurrentlyOn() bool {
@@ -173,68 +216,98 @@ type studioRuntimeKey struct {
 
 var lastStudioRuntime studioRuntimeKey // 由 studioMu 保护
 
-func reconcileStudioFlagsLocked(s *server, now time.Time) (captureActive bool, screenOn bool, remSec int64) {
-	ensureStudioPolicyLocked(s)
-	nowU := now.Unix()
-	screenOn = screenCurrentlyOn()
-
-	if studioPolicy.Mode == "lease_15m" {
-		if studioPolicy.LeaseEndUnix <= nowU || studioPolicy.LeaseEndUnix > nowU+180*60 {
-			// 到期或时钟大幅回拨都不能无限延长采集。
-			finishStudioLeaseLocked(s)
-		} else {
-			remSec = studioPolicy.LeaseEndUnix - nowU
-		}
+func studioLeaseExpired(p selfStudioPolicy, now int64) bool {
+	return p.Mode == "lease_15m" && (p.LeaseEndUnix <= now || p.LeaseEndUnix > now+180*60)
+}
+func finishStudioLease(p *selfStudioPolicy) {
+	p.Mode = p.PrevMode
+	if p.Mode != "smart_screen" {
+		p.Mode = "off"
 	}
-
-	switch studioPolicy.Mode {
-	case "smart_screen":
-		captureActive = screenOn
-	case "lease_15m":
-		captureActive = true
-	default:
-		captureActive = false
-	}
-
-	_, prevSelfErr := os.Stat(s.selfFlagPath())
-	prevCap := prevSelfErr == nil
-
-	// 从关闭状态临时快训仅保存带期限的策略，不能留下无期限的常驻授权。
-	resident := studioPolicy.Mode == "smart_screen" || (studioPolicy.Mode == "lease_15m" && studioPolicy.PrevMode == "smart_screen")
-	_ = setStudioFlagFile(selfOptInPath(s.hncDir), resident)
-	_ = setStudioFlagFile(s.selfFlagPath(), captureActive)
-	_ = setStudioFlagFile(s.autoExpandFlagPath(), captureActive && studioPolicy.AutoExpand)
-	_ = setStudioFlagFile(s.autoPromoteFlagPath(), captureActive && studioPolicy.AutoPromote)
-
-	key := studioRuntimeKey{s.hncDir, studioPolicy.Mode, studioPolicy.LeaseEndUnix, captureActive, screenOn, studioPolicy.AutoExpand, studioPolicy.AutoPromote}
-	if _, err := os.Stat(selfRuntimePath(s.hncDir)); key != lastStudioRuntime || err != nil {
-		rt, _ := json.Marshal(map[string]interface{}{
-			"mode":          studioPolicy.Mode,
-			"capture_on":    captureActive,
-			"screen_on":     screenOn,
-			"auto_expand":   studioPolicy.AutoExpand,
-			"auto_promote":  studioPolicy.AutoPromote,
-			"lease_rem_sec": remSec,
-			"updated_unix":  nowU,
-		})
-		if err := discoverWriteAtomic(selfRuntimePath(s.hncDir), rt); err == nil {
-			lastStudioRuntime = key
-		}
-	}
-
-	if prevCap != captureActive {
-		notifySelfCaptureWake(s)
-	}
-	return captureActive, screenOn, remSec
+	p.LeaseEndUnix = 0
 }
 
-func finishStudioLeaseLocked(s *server) {
-	studioPolicy.Mode = studioPolicy.PrevMode
-	if studioPolicy.Mode != "smart_screen" {
-		studioPolicy.Mode = "off"
+func reconcileStudioFlagsLocked(s *server, now time.Time) (bool, bool, int64) {
+	on, screen, rem, err := syncStudioFlagsLocked(s, now)
+	if err != nil {
+		log.Printf("本机采集运行标志同步失败: %v", err)
 	}
-	studioPolicy.LeaseEndUnix = 0
-	saveStudioPolicyLocked(s.hncDir)
+	return on, screen, rem
+}
+
+func syncStudioFlagsLocked(s *server, now time.Time) (bool, bool, int64, error) {
+	ensureStudioPolicyLocked(s)
+	var err error
+	if studioLeaseExpired(studioPolicy, now.Unix()) {
+		finishStudioLease(&studioPolicy)
+		// 到期必须先撤销采集，落盘锁忙也不能延长旧会话。
+		on, screen, rem, applyErr := applyStudioFlagsLocked(s, now)
+		err = saveStudioPolicyLocked(s.hncDir)
+		return on, screen, rem, errors.Join(err, applyErr)
+	}
+	on, screen, rem, applyErr := applyStudioFlagsLocked(s, now)
+	return on, screen, rem, errors.Join(err, applyErr)
+}
+
+func studioCaptureRequested(p selfStudioPolicy, screenOn bool) bool {
+	return p.Mode == "lease_15m" || (p.Mode == "smart_screen" && screenOn)
+}
+
+// 策略决定要做什么。实际状态始终从调和后的文件读取，句柄状态另由 dpid 回报。
+func applyStudioFlagsLocked(s *server, now time.Time) (bool, bool, int64, error) {
+	p := studioPolicy
+	screen := screenCurrentlyOn()
+	want := studioCaptureRequested(p, screen)
+	rem := int64(0)
+	if p.Mode == "lease_15m" {
+		rem = max(p.LeaseEndUnix-now.Unix(), int64(0))
+	}
+	prev := output.ControlFlagEnabled(s.selfFlagPath())
+	resident := p.Mode == "smart_screen" || (p.Mode == "lease_15m" && p.PrevMode == "smart_screen")
+	var err error
+	if want {
+		// 先检查所有目标，避免在目录/管道等异常文件尚未处理时开启一部分权限。
+		for _, target := range []string{s.selfFlagPath(), s.autoExpandFlagPath(), s.autoPromoteFlagPath(), selfOptInPath(s.hncDir), selfRuntimePath(s.hncDir)} {
+			if _, e := studioFlagExists(target); e != nil {
+				return prev, screen, rem, e
+			}
+		}
+		if err = setStudioFlagFile(selfOptInPath(s.hncDir), resident); err == nil {
+			err = setStudioFlagFile(s.autoExpandFlagPath(), p.AutoExpand)
+		}
+		if err == nil {
+			err = setStudioFlagFile(s.autoPromoteFlagPath(), p.AutoPromote)
+		}
+		if err == nil {
+			err = setStudioFlagFile(s.selfFlagPath(), true)
+		}
+	} else {
+		// 关闭时尽力撤销每一个授权，不能因为一个失败就跳过其余开关。
+		err = errors.Join(setStudioFlagFile(s.selfFlagPath(), false), setStudioFlagFile(s.autoExpandFlagPath(), false), setStudioFlagFile(s.autoPromoteFlagPath(), false), setStudioFlagFile(selfOptInPath(s.hncDir), resident))
+	}
+	actual := output.ControlFlagEnabled(s.selfFlagPath())
+	if prev != actual {
+		notifySelfCaptureWake(s)
+	}
+	if actual != want || output.ControlFlagEnabled(s.autoExpandFlagPath()) != (want && p.AutoExpand) || output.ControlFlagEnabled(s.autoPromoteFlagPath()) != (want && p.AutoPromote) || output.ControlFlagEnabled(selfOptInPath(s.hncDir)) != resident {
+		err = errors.Join(err, errors.New("本机采集开关回读不一致"))
+	}
+	if err != nil {
+		return actual, screen, rem, err
+	}
+	key := studioRuntimeKey{s.hncDir, p.Mode, p.LeaseEndUnix, actual, screen, p.AutoExpand, p.AutoPromote}
+	exists, err := studioFlagExists(selfRuntimePath(s.hncDir))
+	if err != nil {
+		return actual, screen, rem, err
+	}
+	if key != lastStudioRuntime || !exists {
+		rt, _ := json.Marshal(map[string]interface{}{"mode": p.Mode, "capture_on": actual, "screen_on": screen, "auto_expand": p.AutoExpand, "auto_promote": p.AutoPromote, "lease_rem_sec": rem, "updated_unix": now.Unix()})
+		if err := discoverWriteAtomic(selfRuntimePath(s.hncDir), rt); err != nil {
+			return actual, screen, rem, err
+		}
+		lastStudioRuntime = key
+	}
+	return actual, screen, rem, nil
 }
 
 func cancelStudioLeaseLocked() {
@@ -262,11 +335,16 @@ func armStudioLeaseLocked(s *server) {
 		studioStopTimer = nil
 		// 先撤销快训，再做可能耗时的本地模型更新。查询接口可能已经处理过到期。
 		if studioPolicy.Mode == "lease_15m" {
-			finishStudioLeaseLocked(s)
+			finishStudioLease(&studioPolicy)
 			reconcileStudioFlagsLocked(s, time.Now())
+			if err := saveStudioPolicyLocked(s.hncDir); err != nil {
+				log.Printf("快训到期策略保存失败: %v", err)
+			}
 		}
 		studioMu.Unlock()
-		_, _ = runStudioDistillPipeline(s)
+		if _, err := runStudioDistillPipeline(s); err != nil {
+			log.Printf("快训到期蒸馏失败: %v", err)
+		}
 	})
 }
 
@@ -309,7 +387,7 @@ func (s *server) SelfResidentLoop(stopCh <-chan struct{}) {
 			now := time.Now()
 			studioMu.Lock()
 			ensureStudioPolicyLocked(s)
-			wasCapErr := func() bool { _, e := os.Stat(s.selfFlagPath()); return e == nil }()
+			wasCapErr := output.ControlFlagEnabled(s.selfFlagPath())
 			capNow, screenOn, _ := reconcileStudioFlagsLocked(s, now)
 			needQuietDistill := !capNow && !screenOn && activityNow().screenOff() && studioPolicy.Mode == "smart_screen" && !studioDistilling &&
 				now.Unix()-studioPolicy.LastDistillUnix >= 900 && hasNewLabelSamplesLocked(s.hncDir)
@@ -326,13 +404,11 @@ func (s *server) SelfResidentLoop(stopCh <-chan struct{}) {
 					studioQuietTimer = nil
 					studioMu.Unlock()
 
-					_, _ = runStudioDistillPipeline(s)
-
+					if _, err := runStudioDistillPipeline(s); err != nil {
+						log.Printf("熄屏蒸馏失败: %v", err)
+					}
 					studioMu.Lock()
 					studioDistilling = false
-					studioPolicy.LastDistillUnix = time.Now().Unix()
-					studioPolicy.LastSampleSize = todaySampleFileSize(s.hncDir)
-					saveStudioPolicyLocked(s.hncDir)
 					studioMu.Unlock()
 				})
 			} else if (screenOn || studioPolicy.Mode == "off") && studioQuietTimer != nil {
@@ -375,25 +451,56 @@ func hasNewLabelSamplesLocked(hncDir string) bool {
 	return sz-studioPolicy.LastSampleSize >= 2048
 }
 
+var studioPokeMu sync.Mutex
+
 func pokeDPIDStudio(hncDir string, waitMax time.Duration) bool {
+	// 同一标记最多等待一次，后续请求有独立的运行文件通知，未确认就返回待同步。
+	if !studioPokeMu.TryLock() {
+		return false
+	}
+	defer studioPokeMu.Unlock()
 	poke := filepath.Join(hncDir, "run", "self_studio.poke")
-	_ = discoverWriteAtomic(poke, []byte("1\n"))
+	if _, err := studioFlagExists(poke); err != nil {
+		return false
+	}
+	if err := discoverWriteAtomic(poke, []byte("1\n")); err != nil {
+		return false
+	}
+	if !output.ControlFlagEnabled(filepath.Join(hncDir, "run", "dpid.pid")) {
+		return false
+	}
 	deadline := time.Now().Add(waitMax)
 	for time.Now().Before(deadline) {
-		if _, err := os.Stat(poke); os.IsNotExist(err) {
+		if _, err := os.Lstat(poke); os.IsNotExist(err) {
 			return true
+		} else if err != nil {
+			return false
 		}
 		time.Sleep(45 * time.Millisecond)
 	}
 	return false
 }
 
+func studioFlagExists(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("%s 不是普通文件", filepath.Base(path))
+	}
+	return true, nil
+}
+
 func setStudioFlagFile(path string, on bool) error {
+	exists, err := studioFlagExists(path)
+	if err != nil || exists == on {
+		return err
+	}
 	if on {
-		// 不反复替换已有标志，避免每次刷新页面都触发 dpid 的文件监控。
-		if _, err := os.Stat(path); err == nil {
-			return nil
-		}
 		return discoverWriteAtomic(path, []byte("enabled\n"))
 	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
@@ -430,6 +537,10 @@ func countLocalUsableArtifacts(hncDir string, rp rpSources, now time.Time) (usab
 	return usableFPs, usableStartups
 }
 
+func currentSelfSample(ts, now int64) bool {
+	return ts > 0 && ts >= now-90 && ts <= now+5
+}
+
 func (s *server) apiSelfStudio(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"ok": false, "error": "GET only"})
@@ -439,27 +550,40 @@ func (s *server) apiSelfStudio(w http.ResponseWriter, r *http.Request) {
 	hncDir := s.hncDir
 
 	studioMu.Lock()
-	captureActive, screenOn, leaseRem := reconcileStudioFlagsLocked(s, now)
+	captureActive, screenOn, leaseRem, syncErr := syncStudioFlagsLocked(s, now)
+	requested := studioCaptureRequested(studioPolicy, screenOn)
 	curMode := studioPolicy.Mode
-	expOn := studioPolicy.AutoExpand && curMode != "off"
-	proOn := studioPolicy.AutoPromote && curMode != "off"
+	policyAt := studioPolicy.UpdatedUnix
+	expOn := studioPolicy.AutoExpand
+	proOn := studioPolicy.AutoPromote
 	lastD := lastStudioDistill
 	studioMu.Unlock()
 
 	var userApps, activeApps, tlsEvents, dnsEvents, candHigh, expRules, proRules int
-	var activeIfaces []map[string]interface{}
-	if b, err := os.ReadFile(filepath.Join(hncDir, "run", "dpi_state.json")); err == nil && len(b) < 8<<20 {
+	activeIfaces := make([]map[string]interface{}, 0)
+	interfaceStatus := make([]map[string]interface{}, 0)
+	var capturing, known bool
+	syncError := ""
+	if syncErr != nil {
+		syncError = syncErr.Error()
+	}
+	if b, err := readDPIRulesFile(filepath.Join(hncDir, "run", "dpi_state.json"), 8<<20); err == nil {
 		var st struct {
-			Self *struct {
-				CandidateHigh     int `json:"candidate_high"`
-				CandidatePromoted int `json:"candidate_promoted"`
-				AutoExpandedCount int `json:"auto_expanded_count"`
-				AutoPromotedCount int `json:"auto_promoted_count"`
+			GeneratedAt int64 `json:"generated_at"`
+			Self        *struct {
+				ObservedAt        int64 `json:"observed_at"`
+				Enabled           bool  `json:"enabled"`
+				CandidateHigh     int   `json:"candidate_high"`
+				CandidatePromoted int   `json:"candidate_promoted"`
+				AutoExpandedCount int   `json:"auto_expanded_count"`
+				AutoPromotedCount int   `json:"auto_promoted_count"`
 				Interfaces        []struct {
-					Name      string `json:"name"`
-					RxBytes   uint64 `json:"rx_bytes"`
-					TLSEvents uint64 `json:"tls_events"`
-					DNSEvents uint64 `json:"dns_events"`
+					CaptureOpen *bool  `json:"capture_open"`
+					LastError   string `json:"last_error"`
+					Name        string `json:"name"`
+					RxBytes     uint64 `json:"rx_bytes"`
+					TLSEvents   uint64 `json:"tls_events"`
+					DNSEvents   uint64 `json:"dns_events"`
 				} `json:"interfaces"`
 				AppsByUID map[string]struct {
 					IsSystem    bool `json:"is_system"`
@@ -467,7 +591,7 @@ func (s *server) apiSelfStudio(w http.ResponseWriter, r *http.Request) {
 				} `json:"apps_by_uid"`
 			} `json:"self"`
 		}
-		if json.Unmarshal(b, &st) == nil && st.Self != nil {
+		if json.Unmarshal(b, &st) == nil && st.Self != nil && currentSelfSample(st.GeneratedAt, now.Unix()) && st.GeneratedAt >= policyAt && (st.Self.ObservedAt == 0 || (currentSelfSample(st.Self.ObservedAt, now.Unix()) && st.Self.ObservedAt >= policyAt)) {
 			candHigh = st.Self.CandidateHigh
 			expRules = st.Self.AutoExpandedCount
 			proRules = st.Self.CandidatePromoted
@@ -475,6 +599,11 @@ func (s *server) apiSelfStudio(w http.ResponseWriter, r *http.Request) {
 				proRules = st.Self.AutoPromotedCount
 			}
 			for _, ifc := range st.Self.Interfaces {
+				if ifc.CaptureOpen != nil {
+					known = true
+				}
+				open := captureActive && st.Self.Enabled && ifc.Name != "" && ifc.CaptureOpen != nil && *ifc.CaptureOpen && ifc.LastError == ""
+				capturing = capturing || open
 				kind := "other"
 				lowIf := strings.ToLower(ifc.Name)
 				if strings.HasPrefix(lowIf, "wlan") {
@@ -486,13 +615,17 @@ func (s *server) apiSelfStudio(w http.ResponseWriter, r *http.Request) {
 				}
 				tlsEvents += int(ifc.TLSEvents)
 				dnsEvents += int(ifc.DNSEvents)
-				activeIfaces = append(activeIfaces, map[string]interface{}{
-					"name":       ifc.Name,
-					"kind":       kind,
+				status := map[string]interface{}{
+					"name": ifc.Name,
+					"kind": kind, "capture_open": open, "last_error": ifc.LastError,
 					"rx_bytes":   ifc.RxBytes,
 					"tls_events": ifc.TLSEvents,
 					"dns_events": ifc.DNSEvents,
-				})
+				}
+				interfaceStatus = append(interfaceStatus, status)
+				if open {
+					activeIfaces = append(activeIfaces, status)
+				}
 			}
 			for _, ap := range st.Self.AppsByUID {
 				if !ap.IsSystem {
@@ -542,7 +675,11 @@ func (s *server) apiSelfStudio(w http.ResponseWriter, r *http.Request) {
 		"capture": map[string]interface{}{
 			"mode":                 curMode,
 			"enabled":              curMode != "off",
-			"capturing_now":        captureActive,
+			"capturing_now":        capturing,
+			"capture_requested":    requested,
+			"self_capture_enabled": captureActive,
+			"capture_state_known":  known,
+			"sync_error":           syncError,
 			"screen_on":            screenOn,
 			"screen_known":         activityNow().ScreenKnown,
 			"lease_active":         curMode == "lease_15m" && leaseRem > 0,
@@ -550,6 +687,9 @@ func (s *server) apiSelfStudio(w http.ResponseWriter, r *http.Request) {
 			"auto_promote_enabled": proOn,
 			"lease_rem_sec":        leaseRem,
 			"active_ifaces":        activeIfaces,
+			"interface_status":     interfaceStatus,
+			"auto_expand_active":   output.ControlFlagEnabled(s.autoExpandFlagPath()),
+			"auto_promote_active":  output.ControlFlagEnabled(s.autoPromoteFlagPath()),
 			"tls_events":           tlsEvents,
 			"dns_events":           dnsEvents,
 		},
@@ -595,118 +735,158 @@ func dispatchStudioAction(s *server, action string, p map[string]string) (action
 	}
 }
 
+type studioChange struct {
+	Mode               string `json:"mode"`
+	Status             string `json:"status"`
+	Enabled            bool   `json:"enabled"`
+	CaptureRequested   bool   `json:"capture_requested"`
+	SelfCaptureEnabled bool   `json:"self_capture_enabled"`
+	LeaseRemaining     int64  `json:"lease_rem_sec"`
+	AutoStopMin        int    `json:"auto_stop_min"`
+	Synced             bool   `json:"dpid_synced"`
+}
+
+func changeStudioPolicy(s *server, revoke bool, change func(*selfStudioPolicy, time.Time)) (studioChange, error) {
+	studioMu.Lock()
+	out, err := commitStudioChangeLocked(s, revoke, change)
+	studioMu.Unlock()
+	if err != nil {
+		return out, err
+	}
+	out.Synced = pokeDPIDStudio(s.hncDir, 900*time.Millisecond)
+	out.Status = "pending_sync"
+	if out.Synced {
+		out.Status = "ok"
+	}
+	return out, nil
+}
+
+func commitStudioChangeLocked(s *server, revoke bool, change func(*selfStudioPolicy, time.Time)) (studioChange, error) {
+	ensureStudioPolicyLocked(s)
+	release, err := acquireCrossProcJSONLock(s.hncDir)
+	if err == nil {
+		defer release()
+	}
+	var raw []byte
+	if err == nil {
+		raw, err = studioPolicyBytes(s.hncDir)
+	}
+	now := time.Now()
+	before := studioPolicy
+	if studioLeaseExpired(before, now.Unix()) {
+		finishStudioLease(&before)
+	}
+	next := before
+	change(&next, now)
+	next.UpdatedUnix = now.Unix()
+	if err == nil {
+		err = writeStudioPolicy(s.hncDir, next)
+	}
+	if err != nil && !revoke {
+		return studioChange{}, err
+	}
+
+	// 用户显式撤销时，即使持久化失败也撤掉运行授权，不能为回滚而重新抓包。
+	studioPolicy = next
+	actual, screen, rem, applyErr := applyStudioFlagsLocked(s, now)
+	if applyErr != nil && !revoke {
+		studioPolicy = before
+		_, _, _, restoreFlags := applyStudioFlagsLocked(s, now)
+		var restorePolicy error
+		if raw == nil {
+			restorePolicy = os.Remove(selfPolicyPath(s.hncDir))
+			if os.IsNotExist(restorePolicy) {
+				restorePolicy = nil
+			}
+		} else {
+			restorePolicy = discoverWriteAtomic(selfPolicyPath(s.hncDir), raw)
+		}
+		if restoreFlags != nil || restorePolicy != nil {
+			return studioChange{}, fmt.Errorf("同步失败，恢复未完全确认: %w", errors.Join(applyErr, restoreFlags, restorePolicy))
+		}
+		return studioChange{}, applyErr
+	}
+	if next.Mode != "smart_screen" && studioQuietTimer != nil {
+		studioQuietTimer.Stop()
+		studioQuietTimer = nil
+	}
+	armStudioLeaseLocked(s)
+	if err != nil || applyErr != nil {
+		return studioChange{}, errors.Join(err, applyErr)
+	}
+	return studioChange{Mode: next.Mode, Enabled: next.Mode != "off", SelfCaptureEnabled: actual, CaptureRequested: studioCaptureRequested(next, screen), LeaseRemaining: rem}, nil
+}
+
 func actionSelfStudioStart(s *server, p map[string]string) actionResp {
 	rawMode := strings.TrimSpace(p["mode"])
 	if rawMode == "" {
 		rawMode = "smart_screen"
 	}
-	var normMode string
-	observeOnly := false
+	mode := rawMode
 	switch rawMode {
-	case "smart_screen":
-		normMode = "smart_screen"
-	case "lease_15m", "full":
-		normMode = "lease_15m"
-	case "observe":
-		normMode = "lease_15m"
-		observeOnly = true
-	case "off", "stop":
-		normMode = "off"
+	case "smart_screen", "off":
+	case "lease_15m", "full", "observe":
+		mode = "lease_15m"
+	case "stop":
+		mode = "off"
 	default:
 		return actionResp{OK: false, Error: "bad params", Detail: "mode must be smart_screen, lease_15m, full, observe, or off"}
 	}
-
-	now := time.Now()
-	studioMu.Lock()
-	ensureStudioPolicyLocked(s)
-	cancelStudioLeaseLocked()
-	if v := strings.TrimSpace(p["auto_expand"]); v != "" {
-		if b, ok := parseBoolStr(v); ok {
-			studioPolicy.AutoExpand = b
+	opts := make(map[string]bool, 2)
+	for _, name := range []string{"auto_expand", "auto_promote", "distill"} {
+		if v, supplied := p[name]; supplied {
+			b, ok := parseBoolStr(v)
+			if !ok {
+				return actionResp{OK: false, Error: "bad params", Detail: name + " must be boolean"}
+			}
+			opts[name] = b
 		}
-	}
-	if v := strings.TrimSpace(p["auto_promote"]); v != "" {
-		if b, ok := parseBoolStr(v); ok {
-			studioPolicy.AutoPromote = b
-		}
-	}
-
-	if normMode == "off" {
-		if studioQuietTimer != nil {
-			studioQuietTimer.Stop()
-			studioQuietTimer = nil
-		}
-		studioPolicy.Mode = "off"
-		studioPolicy.PrevMode = "off"
-		studioPolicy.LeaseEndUnix = 0
-		studioPolicy.UpdatedUnix = now.Unix()
-		saveStudioPolicyLocked(s.hncDir)
-		_, _, _ = reconcileStudioFlagsLocked(s, now)
-		studioMu.Unlock()
-		if p["distill"] == "1" {
-			_, _ = runStudioDistillPipeline(s)
-		}
-		woke := pokeDPIDStudio(s.hncDir, 900*time.Millisecond)
-		b, _ := json.Marshal(map[string]interface{}{
-			"mode":          "off",
-			"auto_stop_min": 0,
-			"lease_rem_sec": 0,
-			"dpid_synced":   woke,
-		})
-		return actionResp{OK: true, Detail: string(b)}
-	}
-
-	if normMode == "smart_screen" {
-		studioPolicy.Mode = "smart_screen"
-		studioPolicy.PrevMode = "smart_screen"
-		studioPolicy.LeaseEndUnix = 0
-		studioPolicy.UpdatedUnix = now.Unix()
-		saveStudioPolicyLocked(s.hncDir)
-		_, _, _ = reconcileStudioFlagsLocked(s, now)
-		studioMu.Unlock()
-		woke := pokeDPIDStudio(s.hncDir, 900*time.Millisecond)
-		b, _ := json.Marshal(map[string]interface{}{
-			"mode":          "smart_screen",
-			"auto_stop_min": 0,
-			"lease_rem_sec": 0,
-			"dpid_synced":   woke,
-		})
-		return actionResp{OK: true, Detail: string(b)}
-	}
-
-	// normMode == "lease_15m"
-	if studioPolicy.Mode != "lease_15m" {
-		studioPolicy.PrevMode = studioPolicy.Mode
-		if studioPolicy.PrevMode == "" {
-			studioPolicy.PrevMode = "smart_screen"
-		}
-	}
-	studioPolicy.Mode = "lease_15m"
-	if observeOnly {
-		studioPolicy.AutoExpand = false
-		studioPolicy.AutoPromote = false
 	}
 	autoMin := 15
-	if m, err := strconv.Atoi(strings.TrimSpace(p["auto_stop_min"])); err == nil && m >= 1 && m <= 180 {
+	if raw, ok := p["auto_stop_min"]; ok && mode == "lease_15m" {
+		m, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || m < 1 || m > 180 {
+			return actionResp{OK: false, Error: "bad params", Detail: "auto_stop_min must be 1..180"}
+		}
 		autoMin = m
 	}
-	dur := time.Duration(autoMin) * time.Minute
-	studioPolicy.LeaseEndUnix = now.Add(dur).Unix()
-	studioPolicy.UpdatedUnix = now.Unix()
-	saveStudioPolicyLocked(s.hncDir)
-	_, _, rem := reconcileStudioFlagsLocked(s, now)
 
-	armStudioLeaseLocked(s)
-	studioMu.Unlock()
-
-	woke := pokeDPIDStudio(s.hncDir, 900*time.Millisecond)
-	b, _ := json.Marshal(map[string]interface{}{
-		"mode":          rawMode,
-		"auto_stop_min": autoMin,
-		"lease_rem_sec": rem,
-		"dpid_synced":   woke,
+	out, err := changeStudioPolicy(s, mode == "off", func(next *selfStudioPolicy, now time.Time) {
+		if b, ok := opts["auto_expand"]; ok {
+			next.AutoExpand = b
+		}
+		if b, ok := opts["auto_promote"]; ok {
+			next.AutoPromote = b
+		}
+		if mode == "lease_15m" {
+			if next.Mode != "lease_15m" {
+				next.PrevMode = next.Mode
+			}
+			if rawMode == "observe" {
+				next.AutoExpand = false
+				next.AutoPromote = false
+			}
+			next.LeaseEndUnix = now.Add(time.Duration(autoMin) * time.Minute).Unix()
+		} else {
+			next.PrevMode = mode
+			next.LeaseEndUnix = 0
+		}
+		next.Mode = mode
 	})
-	return actionResp{OK: true, Detail: string(b)}
+	if err != nil {
+		return actionResp{OK: false, Error: "本机采集策略未完全应用", Detail: err.Error()}
+	}
+	if mode == "off" && opts["distill"] {
+		if _, err = runStudioDistillPipeline(s); err != nil {
+			return actionResp{OK: false, Status: "partial", Error: "已停止采集，蒸馏失败", Detail: err.Error()}
+		}
+	}
+	if mode == "lease_15m" {
+		out.AutoStopMin = autoMin
+		out.Mode = rawMode
+	}
+	b, _ := json.Marshal(out)
+	return actionResp{OK: true, Status: out.Status, Detail: string(b)}
 }
 
 // detectDynamicVPNConduitUIDsAndPkgs 汇总动态检测到的 VPN/代理导管 UID 与包名:
@@ -880,11 +1060,17 @@ func runStudioDistillPipeline(s *server) (studioDistillSummary, error) {
 	purgeDynamicVPNConduitSamples(s.hncDir)
 	now := time.Now()
 	rep, err := s.DistillPersonalNow(now, DistillOptions{LookbackDays: 7, AllowUnmappedPkg: true})
+	if err != nil {
+		return studioDistillSummary{}, err
+	}
 	nbN, nbCls, _ := TriggerFlowClsRetrain(s.hncDir, now)
 	protoApps := distillFewShotPrototypes(s.hncDir, now)
-	_ = exportCompiledFPForDPID(s.hncDir, now)
-	_ = os.Chtimes(rpRulesDir(s.hncDir), now, now)
-	_ = discoverWriteAtomic(filepath.Join(s.hncDir, "run", "dpi_rules.reload"), []byte(strconv.FormatInt(now.UnixNano(), 10)+"\n"))
+	if err := exportCompiledFPForDPID(s.hncDir, now); err != nil {
+		return studioDistillSummary{}, err
+	}
+	if err := discoverWriteAtomic(filepath.Join(s.hncDir, "run", "dpi_rules.reload"), []byte(strconv.FormatInt(now.UnixNano(), 10)+"\n")); err != nil {
+		return studioDistillSummary{}, err
+	}
 
 	sum := studioDistillSummary{
 		Ts:            now.Unix(),
@@ -899,12 +1085,17 @@ func runStudioDistillPipeline(s *server) (studioDistillSummary, error) {
 		Hints:         rep.Hints,
 	}
 	studioMu.Lock()
-	lastStudioDistill = &sum
+	defer studioMu.Unlock()
+	ensureStudioPolicyLocked(s)
+	before := studioPolicy
 	studioPolicy.LastDistillUnix = now.Unix()
 	studioPolicy.LastSampleSize = todaySampleFileSize(s.hncDir)
-	saveStudioPolicyLocked(s.hncDir)
-	studioMu.Unlock()
-	return sum, err
+	if err := saveStudioPolicyLocked(s.hncDir); err != nil {
+		studioPolicy = before
+		return sum, err
+	}
+	lastStudioDistill = &sum
+	return sum, nil
 }
 
 func actionSelfStudioDistill(s *server, _ map[string]string) actionResp {
@@ -918,7 +1109,9 @@ func actionSelfStudioDistill(s *server, _ map[string]string) actionResp {
 
 func actionSelfStudioExport(s *server, p map[string]string) actionResp {
 	if p["distill_first"] != "0" {
-		_, _ = runStudioDistillPipeline(s)
+		if _, err := runStudioDistillPipeline(s); err != nil {
+			return actionResp{OK: false, Error: "distill failed", Detail: err.Error()}
+		}
 	}
 	return actionDPIRulepackExport(s, p)
 }
