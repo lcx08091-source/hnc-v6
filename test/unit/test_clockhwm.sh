@@ -9,9 +9,12 @@ test_start "clockhwm: 共享包存在且常量齐备"
   && grep -q 'func Sane(nowUnix, hwm int64) bool' "$HNC_REPO_ROOT/src/dpid/clockhwm/clockhwm.go" && test_pass || test_fail "clockhwm 包缺失"
 
 test_start "clockhwm: httpd 与看门狗两侧都委托共享包"
-grep -q 'clockhwm.Sane' "$HNC_REPO_ROOT/daemon/hnc_httpd/clock_guard.go" \
-  && grep -q 'clockhwm.Sane' "$HNC_REPO_ROOT/src/dpid/cmd/hnc_watchdog/duties.go" \
-  && grep -q 'clockhwm.ReadHWM' "$HNC_REPO_ROOT/src/dpid/cmd/hnc_watchdog/duties.go" && test_pass || test_fail "两侧未接入"
+# ReadHWM 保留首行兼容语义。实际记账必须经严格的 Load 和 Sane，读失败不得当作无水位。
+grep -Fq 'clockhwm.Sane(now.Unix(), hwm)' "$HNC_REPO_ROOT/daemon/hnc_httpd/clock_guard.go" \
+  && grep -Fq 'clockhwm.Load(st.path)' "$HNC_REPO_ROOT/daemon/hnc_httpd/clock_guard.go" \
+  && grep -Fq 'clockhwm.FileSane(dataDir+"/clock_hwm", now.Unix())' "$HNC_REPO_ROOT/src/dpid/cmd/hnc_watchdog/duties.go" \
+  && grep -A3 '^func FileSane(' "$HNC_REPO_ROOT/src/dpid/clockhwm/clockhwm.go" | grep -Fq 'err == nil && Sane(now, s.Unix)' \
+  && test_pass || test_fail "两侧未接入严格的水位读取和判断"
 
 test_start "clockhwm: clock_guard 自愈与跳变检测逻辑保留"
 grep -q 'clockMinYear' "$HNC_REPO_ROOT/daemon/hnc_httpd/clock_guard.go" \

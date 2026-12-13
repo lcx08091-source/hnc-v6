@@ -137,10 +137,10 @@ HNC 使用 Go 1.27 实现控制与分析，C 和 eBPF 负责部分内核交互�
 
 1. **瞬态内存盘 `/data/local/hnc/run/`（`32MB tmpfs`）**：
    - 开机挂载为上限 `32MB` 的内存文件系统，保护手机 UFS 闪存免受高频状态刷写磨损。主要 Go 写入进程共用 `runfs.lock`，从较大文件的余量检查到原子替换持有同一把锁，给 PID、锁和小型状态文件保留空间。
-   - **严禁放入任何随时间增长的历史流水或样本文件**，仅存放固定上限的瞬态文件：`shm_vector.bin`（16KB）、`dpi_state.json`、各守护进程 `*.pid`（`httpd.pid`、`dpid.pid`、`watchdog.pid`、`launcher.pid`、`hotspotd.pid`、`dpid_guard.pid`）、`hotspotd.sock`、`local_admin.secret`（`0600`）、`iface_detect.json`、`capabilities.json`、`root_env.json` 及运行期锁文件。
+   - 运行目录只保存受限临时文件。`online_hours.jsonl` 在 512 KiB 触发裁剪，保留较新的完整行。常用状态文件还包括 `shm_vector.bin`（16KB）、`dpi_state.json`、各守护进程 `*.pid`（`httpd.pid`、`dpid.pid`、`watchdog.pid`、`launcher.pid`、`hotspotd.pid`、`dpid_guard.pid`）、`hotspotd.sock`、`local_admin.secret`（`0600`）、`iface_detect.json`、`capabilities.json`、`root_env.json` 及运行期锁文件。
 2. **持久化目录 `/data/local/hnc/data/`（硬配额轮转）**：
    - 核心配置：`rules.json`、`device_names.json`、`known_devices.json`、`remote_tokens.json`、`leakguard_config.json`、`vector_express.json`、`update_leash.json`、`thermo_cruise.json`、`rmac_policy.json`、`encdns.json`、`self_policy.json`、`self_firewall.json` 等。
-   - 历史流量统计子目录 `data/stats/`：存放按日/跨月统计账单（`stats.*.jsonl`、`phone_usage.*.json`、`app_usage.*.json` 等）。
+   - 设备原始计数与归档分别在 `data/stats_raw.jsonl` 和 `data/stats_daily.jsonl`。应用和整机用量按本地日期存为 `data/app_usage.YYYYMMDD.json`、`data/phone_usage.YYYYMMDD.json`。识别历史在 `data/dpi_history/stats.YYYYMMDD.jsonl`。
    - 本机真值自训练子目录 `data/self_studio/`：存放本机自训练工作台流水与蒸馏中间集（`self_attrib.*.jsonl`、`label_samples.*.jsonl`、`self_fg.*.jsonl`、`apk_domains.json` 等），实施单文件截断与目录总容量硬配额轮转。
    - **零孤儿临时文件铁律**：所有原子写操作统一采用同目录临时文件写入 + `fsync` + `close` + `rename`；任一环节失败（特别是磁盘满 `ENOSPC`）立即调用 `os.Remove` 清理临时文件，严禁遗留 `0` 字节 `.tmp.*` 孤儿文件。
 
@@ -246,6 +246,8 @@ HNC 使用 Go 1.27 实现控制与分析，C 和 eBPF 负责部分内核交互�
    - 管理器直接读取 `webroot/index.html` 的相对脚本路径。HTTP 入口由 `webasset.Cache.Index` 写入内容摘要，将折射库、护航和 `js/settings_panel.js` 改成按需引用。保留 `js/settings.js` 的公用函数供首页和统计页调用。诊断、设置页完整渲染和配置保险箱仅在需要时载入。
    - HTTP 初始脚本压缩后合计不得超过 700,000 字节。进入设置页时只允许一个在途加载。12 秒仍无结果则显示可重试提示，重试保留内容摘要并使用独立请求地址。失效的旧脚本不能重新安装全局监听器。切换页面、暂停服务或退出后不能靠旧响应恢复已关闭的控件。
 
+   - 护航保留预热。预热挂起、资源超时或重连后，由进入页面或显式操作发起重试。液态玻璃库失败时可在下一次重新绑定后恢复，动画帧不循环重试。脚本晚到时保留原有页面状态和事件处理器。
+
 ### 统计、计费和控制器的恢复边界
 
 1. `hnc_watchdog` 的设备快照与 `hnc_httpd` 的只读视图共享在线时间窗。显式离线、地址冲突、超期、尚未启用的模拟设备不能据此重新认领流量。近期活动窗口为 90 秒，未来偏差最多 5 秒。`run/online_hours.jsonl` 用整批替换保存在线分钟。写入失败保留内存中的待写批次，突然断电时这部分仍可能丢失。
@@ -254,6 +256,12 @@ HNC 使用 Go 1.27 实现控制与分析，C 和 eBPF 负责部分内核交互�
 4. 数据故障不会抬高已确认的下限。正常扫描每 15 分钟刷新，故障时按分钟复核。旧版本缺下限字段、同周期已有超额回执且执行记录仍匹配时，可暂保留原约束。人工变更、明确解绑、清除与新周期独立判定。别名文件突然丢失且仍存在已合并的计费下限时，保留已确认来源，待合法表恢复后重算。
 5. 卸载通知要与已发布配置、热点接口和代次一致。`limited_device_count` 表示已确认的策略数量，`last_quota_operation` 和 `last_quota_status` 描述最近一次执行。归还仍依赖保存的配额日志与当前值，不能凭计数归零认定已恢复。真实快路径可见性和省电效果需要设备上的流量与耗电对照。
 6. 应用日表按本地日期保存，流量与活跃时长各自判断小时键。旧表的单个补零键仍可续记，同一表有多个指向同一小时的键时保留原件并报错。重启后读取已保存时长。若记录或别名不可确认，仅对同日、同一设备和应用已有执行证据的目标保留限制，界面继续显示待核实。跨日保存失败时仅暂存上一份未提交快照供重试。
+
+7. `tzlocal.CivilDate` 只用于生成日期标签，`DayStart` 和 `DateStart` 取得本地日期实际开始时刻。当地午夜可能被跳过或重复。历史按时间戳筛选，连续 24 小时与一个自然日分别计算。旧账总量高于可拆分的来源时，接口以 `split_unavailable` 说明方向缺失。
+8. `data/clock_hwm` 记录可信时间的高水位。墙钟允许范围为 1735689600 至 2145916800（UTC 秒），允许回拨 600 秒。看门狗只读，HTTP 服务与 `./bin/hnc_clock.sh` 使用同一数据目录的非阻塞独占锁。正常每 300 秒至多推进一次，写入后核对结果。脚本缺少锁工具时保留高水位，由 HTTP 负责推进。无法读取、链接、非普通文件或超过 64 字节的记录暂停依赖它的记账。
+9. 仅格式损坏的普通短文件或确实落后水位时，HTTP 服务在确认系统自动对时且开机已满 10 分钟后尝试重置。未能确认自动对时时，要在同一进程持续观察同一份异常水位满 6 小时。越界墙钟不得用于重置。读回成功才报告恢复。任务失败后保留证据，`run/clock_state.json` 分列可信状态、可读性和待写状态。
+10. 长期离线规则清理沿用六小时维护周期。主循环只在热点活动时启动一个可取消任务，不等待清理脚本，也不借用后台任务更新主循环心跳。脚本退出成功、热点状态未变且日期标记读回成功后，当天才停止重复执行。锁忙、暂时失败及超时按 5 分钟、30 分钟延后再试，仍失败则等下个维护周期。配置或依赖错误直接等下个维护周期。
+11. `/api/dpi_state`、聚合接口与自检共用采集证据判定。启动能力、当前采集和硬件转发风险分别显示。短期转发提示按启动标识、接口代次和剩余采样寿命判断，重新读取不会刷新采样时刻。详见 [统计与应用接口](docs/API.md#4-统计)。
 
 ### 本机暂停与恢复
 
