@@ -88,7 +88,13 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 	}()
 
 	iface := readHotspotIfaceName(dir)
-	ip, online := isDeviceCurrentlyOnlineForLimit(dir, iface, mac)
+	ip, online, liveErr := currentLimitClient(dir, iface, mac)
+	if liveErr != nil && !write.enabled {
+		// 尚未下发任何操作，不能误报回滚失败，也不应走脚本二次变更。
+		res.SnapshotUnavailable = true
+		res.Cause = liveErr.Error()
+		return res
+	}
 	if iface == "" || write.enabled && !online {
 		write.pending = write.enabled
 		if _, err := rulesStore.writeDeviceLimit(dir, mac, "", down, up, write); err != nil {

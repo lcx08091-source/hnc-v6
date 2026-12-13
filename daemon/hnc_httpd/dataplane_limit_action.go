@@ -2,10 +2,19 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"strings"
+	"time"
 )
 
+func limitSnapshotConflict() actionResp {
+	return actionResp{Error: "conflict", Status: actionStatusFailed, Detail: "设备清单过期或不可用，未更改限速。请在设备列表刷新后重试。"}
+}
+
 func nativeLimitFailure(res limitNativeResult) actionResp {
+	if res.SnapshotUnavailable {
+		return limitSnapshotConflict()
+	}
 	if res.Busy {
 		return limitScriptFailure(12, res.Cause, res.Steps)
 	}
@@ -158,6 +167,11 @@ func scriptSetLimit(dir, mac, down, up, targetUp string, wantDown, wantUp, block
 func scriptClearLimit(dir, mac string) actionResp {
 	// 脚本可能移除 mark_id，必须在写入前记录旧队列的身份。
 	target := captureClearTarget(dir, mac)
+	if target.iface != "" && target.mid > 0 {
+		if _, err := readLimitLiveDevices(dir, target.iface, time.Now()); err != nil && !os.IsNotExist(err) {
+			return limitSnapshotConflict()
+		}
+	}
 	prev, _, err := rulesStore.limitDeviceAndSlot(dir, mac)
 	if err != nil {
 		return actionResp{Error: "read failed", Status: actionStatusFailed, Detail: err.Error()}

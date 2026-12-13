@@ -446,6 +446,7 @@ func TestHTTPTCKernel(t *testing.T) {
 	}
 	t.Logf("EXPRESS forwarded bytes=%d", afterExp-beforeExp)
 	express(false)
+	refreshDevices(live)
 	act("rule_set", "rate_down", "2mbit", "rate_up", "1mbit")
 	// 直接重放两次，覆盖 HTTP 互斥、持久化重建及跨栈重复提交。
 	restore(1)
@@ -475,6 +476,8 @@ func TestHTTPTCKernel(t *testing.T) {
 	if d.DownDeltaBytes < 768<<10 || d.UpDeltaBytes < 512<<10 {
 		t.Fatal("incomplete counters", d)
 	}
+	// 此来宾没有常驻设备扫描器。每轮操作前写入本次已联通的设备清单。
+	refreshDevices(live)
 	act("delay_set", "delay_ms", "101", "jitter_ms", "0", "loss_pct", "0")
 	inspect("idle")
 	added := rtt() - base
@@ -536,6 +539,7 @@ func TestHTTPTCKernel(t *testing.T) {
 			t.Fatalf("rollback jitter median %v", med)
 		}
 	}()
+	refreshDevices(live)
 	act("delay_set", "delay_ms", "0", "jitter_ms", "0", "loss_pct", "100")
 	inspect("idle")
 	labWAN(t, ctx, "loss")
@@ -560,6 +564,31 @@ func TestHTTPTCKernel(t *testing.T) {
 	if med := rtt() - base; med > 40*time.Millisecond {
 		t.Fatalf("RTT did not recover: %v", med)
 	}
+	// 过期清单应在写入前明确拒绝，保留原双向限速。核验后再模拟扫描器发布新清单。
+	aged := time.Now().Add(-2 * time.Minute)
+	if err := os.Chtimes(filepath.Join(dir, "data", "devices.json"), aged, aged); err != nil {
+		t.Fatal(err)
+	}
+	oldBody, _ := json.Marshal(map[string]any{"action": "rule_clear", "params": map[string]string{"mac": labMAC}})
+	var oldResp actionResp
+	call("/api/action", oldBody, &oldResp, http.StatusConflict)
+	t.Logf("STALE SNAPSHOT %+v", oldResp)
+	if oldResp.OK || oldResp.Error != "conflict" || oldResp.Status != actionStatusFailed {
+		t.Fatalf("过期清单结果错误 %+v", oldResp)
+	}
+	for _, side := range []struct {
+		dev  string
+		rate uint64
+	}{{"wlan2", 250000}, {"ifb0", 125000}} {
+		idx, e := nlIfaceIndexByName(side.dev)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = nlVerifyDeviceClass(idx, 5, true, side.rate); e != nil {
+			t.Fatalf("过期清单越过写入边界 %s %v", side.dev, e)
+		}
+	}
+	refreshDevices(live)
 	// SQM 仍占用设备类，限速已撤销。模拟一次先前中断留下的孤立上行限速。
 	act("rule_clear")
 	act("delay_set", "delay_ms", "40", "jitter_ms", "0", "loss_pct", "0")
@@ -585,6 +614,7 @@ func TestHTTPTCKernel(t *testing.T) {
 			t.Fatalf("stale %s rate after delay_clear %v", p.dev, err)
 		}
 	}
+	refreshDevices(live)
 	act("rule_set", "rate_down", "2mbit", "rate_up", "1mbit")
 	act("rule_sqm", "enabled", "false")
 	act("rule_clear")

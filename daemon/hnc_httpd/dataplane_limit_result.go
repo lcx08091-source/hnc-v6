@@ -74,10 +74,11 @@ type limitNativeResult struct {
 	VerifyErr     string
 
 	// PendingRepair: 补偿或核验没能回到上一次有效状态 → 明确标为待修复(可重试)。
-	Busy          bool
-	PoliceTouched bool
-	PendingRepair bool
-	Cause         string
+	SnapshotUnavailable bool
+	Busy                bool
+	PoliceTouched       bool
+	PendingRepair       bool
+	Cause               string
 }
 
 func (r *limitNativeResult) mark(step, state string) {

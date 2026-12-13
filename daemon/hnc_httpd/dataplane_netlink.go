@@ -2743,18 +2743,24 @@ func syncLimitDefaultChild(idx int, minor uint16, mid int, ceil uint64) error {
 }
 
 func isDeviceCurrentlyOnlineForLimit(hncDir, iface, mac string) (string, bool) {
+	ip, online, _ := currentLimitClient(hncDir, iface, mac)
+	return ip, online
+}
+
+// 无在线记录允许按编号撤销旧规则。已有清单过期或不可读时，防火墙不能安全重建。
+func currentLimitClient(hncDir, iface, mac string) (string, bool, error) {
 	mac = strings.ToLower(strings.TrimSpace(mac))
 	if hncDir == "" || !macRE.MatchString(mac) || !isValidHotspotIfaceName(iface) {
-		return "", false
+		return "", false, nil
 	}
 	live, err := readLimitLiveDevices(hncDir, iface, time.Now())
 	if err != nil && !os.IsNotExist(err) {
-		return "", false
+		return "", false, err
 	}
 	if d, found := live[mac]; found {
-		return d.IP, d.Online
+		return d.IP, d.Online, nil
 	}
-	return "", len(collectDeviceIPv6Addrs(hncDir, iface, mac)) > 0
+	return "", len(collectDeviceIPv6Addrs(hncDir, iface, mac)) > 0, nil
 }
 
 // 设备仅保留 SQM 或应用策略时，只有双向限速均已解除，才能省去脚本重置。

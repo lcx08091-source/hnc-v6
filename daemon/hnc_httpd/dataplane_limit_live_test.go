@@ -141,3 +141,60 @@ func TestLimitReceiptRequiresRealReadback(t *testing.T) {
 		}
 	}
 }
+
+// 过期或破损与一份可信的空表含义不同。提交前拒绝，无须制造“回滚失败”。
+func TestLimitClearIncompleteSnapshot620(t *testing.T) {
+	for _, backend := range []string{"native", "script"} {
+		for _, kind := range []string{"expired", "corrupt", "ahead", "empty"} {
+			t.Run(backend+"/"+kind, func(t *testing.T) {
+				var dir, trace string
+				var k *hnc08Kernel
+				calls := 0
+				if backend == "native" {
+					k, dir, _ = hnc08Env(t)
+					trace = hnc08Script(t, dir, 1)
+					nlPipeFirewallOnlyFn = func(_, _, _, _ string, _ int, _, _ bool) error { calls++; return nil }
+				} else {
+					dir, trace = limitScriptEnv(t)
+				}
+				path := filepath.Join(dir, "data", "devices.json")
+				switch kind {
+				case "corrupt":
+					limitTestDevices(t, dir, "{")
+				case "empty":
+					limitTestDevices(t, dir, "{}")
+				default:
+					when := time.Now().Add(-2 * time.Minute)
+					if kind == "ahead" {
+						when = time.Now().Add(time.Minute)
+					}
+					if err := os.Chtimes(path, when, when); err != nil {
+						t.Fatal(err)
+					}
+				}
+				p := map[string]string{"mac": hnc08MAC}
+				r := actionRuleClear(dir, p)
+				if kind == "empty" {
+					if !r.OK {
+						t.Fatalf("有效空表应能撤销旧限速 %+v", r)
+					}
+					return
+				}
+				if r.OK || r.Error != "conflict" || r.Status != actionStatusFailed || actionHTTPStatus(r) != 409 ||
+					calls != 0 || (k != nil && k.countUpserts(0)+k.countDeletes(0) != 0) || hnc08ScriptCalls(trace) != "" {
+					t.Fatalf("设备快照无效时进入写路径或伪报部分结果 %+v fw=%d trace=%q", r, calls, hnc08ScriptCalls(trace))
+				}
+				if _, err := os.Stat(filepath.Join(dir, "run", "tc_restore_pending")); !os.IsNotExist(err) {
+					t.Fatal("未改动不应生成恢复标记", err)
+				}
+				if down, up := hnc08Cfg(t, dir); down != "10" || up != "2" {
+					t.Fatalf("破坏原策略 %s/%s", down, up)
+				}
+				hnc08Online(t, dir)
+				if again := actionRuleClear(dir, p); !again.OK {
+					t.Fatalf("刷新设备清单后不能撤销 %+v", again)
+				}
+			})
+		}
+	}
+}
