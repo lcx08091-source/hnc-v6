@@ -19,6 +19,8 @@
 //  7. watch 悄悄离开(没人找它, 表项一直 STALE): 15 秒后还在(与真机一致);
 //  8. tv 换个 IP 回来; 9. 一下子连进 5 台。
 //
+// 10. 设备带着未完成的 DELAY 探测离开，即使没有新流量，内核转 FAILED 后也应下线。
+//
 // 在用网的设备由后台每 20 秒 poke 一次(真实设备在用网时就会刷新邻居表; 不 poke 的话
 // 静默设备 90 秒后按离线移出, 测的就不是本步骤了)。被测的设备不 poke。
 package main
@@ -111,10 +113,26 @@ func TestDevscanSim(t *testing.T) {
 	// 在用网的设备: 后台每 20 秒 poke 一次
 	var keepMu sync.Mutex
 	keep := map[string]bool{}
-	setKeep := func(name string, on bool) { keepMu.Lock(); keep[name] = on; keepMu.Unlock() }
+	// 关闭时还要等已经开始的最后一个 poke，避免刚判定 STALE 就又收到返回流量。
+	var inFlight string
+	var finished chan struct{}
+	setKeep := func(name string, on bool) {
+		keepMu.Lock()
+		keep[name] = on
+		var wait chan struct{}
+		if !on && inFlight == name {
+			wait = finished
+		}
+		keepMu.Unlock()
+		if wait != nil {
+			<-wait
+		}
+	}
 	stopKeep := make(chan struct{})
-	defer close(stopKeep)
+	doneKeep := make(chan struct{})
+	defer func() { close(stopKeep); <-doneKeep }()
 	go func() {
+		defer close(doneKeep)
 		tk := time.NewTicker(20 * time.Second)
 		defer tk.Stop()
 		for {
@@ -131,7 +149,25 @@ func TestDevscanSim(t *testing.T) {
 				}
 				keepMu.Unlock()
 				for _, n := range names {
-					_ = exec.Command("bash", simnet, "poke", n).Run()
+					select {
+					case <-stopKeep:
+						return
+					default:
+					}
+					keepMu.Lock()
+					if !keep[n] {
+						keepMu.Unlock()
+						continue
+					}
+					inFlight, finished = n, make(chan struct{})
+					keepMu.Unlock()
+					if out, err := exec.Command("bash", simnet, "poke", n).CombinedOutput(); err != nil {
+						t.Errorf("后台 poke %s 失败: %v %s", n, err, out)
+					}
+					keepMu.Lock()
+					inFlight = ""
+					close(finished)
+					keepMu.Unlock()
 				}
 			}
 		}
@@ -314,12 +350,20 @@ func TestDevscanSim(t *testing.T) {
 
 	t.Logf("7. watch 悄悄离开(没人找它, 表项一直 STALE)")
 	setKeep("watch", false)
+	// UDP poke 到关闭的端口会让网关回复 ICMP。在 DELAY 时拔线，内核仍会主动探测，
+	// 因而该场景必须先验证「无待处理的探测」，不能只靠 --quiet。
+	if !waitFor(60*time.Second, func() bool { return strings.Contains(neighOf(watch), "105:STALE") }) {
+		t.Fatalf("7. 静默离开前未能进入 STALE: %s", neighOf(watch))
+	}
 	sim("del", "watch", "--quiet")
 	time.Sleep(15 * time.Second)
+	if !strings.Contains(neighOf(watch), "105:STALE") {
+		t.Errorf("7. 静默间隔结束后邻居状态不符合预期: %s", neighOf(watch))
+	}
 	if _, ok := devs()[watch]; !ok {
 		t.Errorf("7: watch 悄悄离开 15 秒就下线了(没有流量找它时发现不了它走了, 应还在)")
 	} else {
-		t.Logf("7 ✓ 15 秒后 watch 还在(与真机一致)")
+		t.Logf("7 ✓ 静默 STALE 15 秒后 watch 还在")
 	}
 	// 之后在不在都行: 最后一个邻居事件 90 秒后会按离线移出(第 9 步可能赶上)
 	want[watch] = simWant{optional: true}
@@ -339,6 +383,22 @@ func TestDevscanSim(t *testing.T) {
 		want[mac] = simWant{ip: ip}
 	}
 	waitWant("9", 30*time.Second, want)
+
+	t.Log("10. 已有待完成探测的设备静默离开")
+	const pendingMAC = "02:5a:00:00:00:0c"
+	sim("add", "pending", pendingMAC, "192.168.43.122")
+	want[pendingMAC] = simWant{ip: "192.168.43.122"}
+	waitWant("10a", 10*time.Second, want)
+	// add 发送的数据包会让网关回复，网关的 DELAY 探测通常还有 5 秒。
+	if !strings.Contains(neighOf(pendingMAC), "122:DELAY") {
+		t.Fatalf("10. 离开前未能进入 DELAY: %s", neighOf(pendingMAC))
+	}
+	sim("del", "pending", "--quiet")
+	delete(want, pendingMAC)
+	waitWant("10b", 20*time.Second, want)
+	if state := neighOf(pendingMAC); state != "" && !strings.Contains(state, "122:FAILED") {
+		t.Errorf("10. 已下线但邻居状态不符: %s", state)
+	}
 }
 
 // waitFor 时限内反复检查 cond, 成立返回 true。
