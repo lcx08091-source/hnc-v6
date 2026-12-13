@@ -106,7 +106,7 @@ func expandConnBlockDomains(f connBlockFile) []string {
 
 // connBlockDNSLayer DNS 层能力: available | unavailable | unknown(还没探测过)
 func connBlockDNSLayer(hncDir string) string {
-	b, err := os.ReadFile(filepath.Join(hncDir, "run", "connblock_caps.json"))
+	b, _, err := readBackupRegular(filepath.Join(hncDir, "run", "connblock_caps.json"), 16<<10)
 	if err != nil {
 		return "unknown"
 	}
@@ -143,6 +143,13 @@ func readConnBlocks(hncDir string) connBlockFile {
 // 死定律五: 域名规则反查出的候选 IP 若属于私网/CGNAT/Fake-IP 或共享 CDN/大厂云网关,
 // 仅保留精确 DNS/SNI 域名阻断, 严禁自动展开进 HNC_CONNBLK 防火墙链导致连坐断流!
 func (s *server) expandConnBlocks(f connBlockFile) []string {
+	ips, _ := s.expandConnBlockTargets(f)
+	return ips
+}
+
+// 全热点 IP 按真实客户逐 MAC 展开以绕开受保护的设备。
+// 无客户时仍有待执行意图，不能将空表读回当作该 IP 已被封锁。
+func (s *server) expandConnBlockTargets(f connBlockFile) ([]string, bool) {
 	var names map[string]ipName
 	var globalMACs []string
 	var globalMACsLoaded bool
@@ -156,7 +163,7 @@ func (s *server) expandConnBlocks(f connBlockFile) []string {
 			if s != nil {
 				for dm := range s.deviceIPsByMAC() {
 					dm = strings.ToLower(strings.TrimSpace(dm))
-					if validMAC(dm) && dm != "00:00:00:00:00:00" && !isProtectedMAC(s.hncDir, dm) {
+					if validMAC(dm) && dm != allHotspotMAC && !isSimMAC(dm) && !isProtectedMAC(s.hncDir, dm) {
 						globalMACs = append(globalMACs, dm)
 					}
 				}
@@ -167,9 +174,13 @@ func (s *server) expandConnBlocks(f connBlockFile) []string {
 	}
 
 	set := map[string]bool{}
+	pending := false
 	for _, it := range f.Items {
 		macList := targetMACsFor(it.MAC)
 		if len(macList) == 0 {
+			if it.Kind == "ip" && it.MAC == allHotspotMAC {
+				pending = true
+			}
 			continue
 		}
 		switch it.Kind {
@@ -239,7 +250,7 @@ func (s *server) expandConnBlocks(f connBlockFile) []string {
 		out = append(out, k)
 	}
 	sort.Strings(out)
-	return out
+	return out, pending
 }
 
 type offloadGuardAsyncSlot struct {

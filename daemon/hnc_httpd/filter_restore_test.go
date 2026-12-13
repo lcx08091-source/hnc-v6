@@ -29,6 +29,7 @@ func TestFilterRestoreRemovesOldAndKeepsFailureEvidence(t *testing.T) {
 	s, _, dir := newV6TestMux(t)
 	t.Cleanup(s.dnsTK().Shutdown)
 	filterStubConn(t, dir)
+	writeStub(t, dir, "webui_guard.sh", "echo WEBUI_GUARD=applied mode=all entries=0 v6=1\n")
 	filterWrite(t, rulesFilePath(dir), `{"devices":{"aa:bb:cc:00:00:07":{"whitelist":true}},"quic_block":true,"whitelist_mode":true}`)
 	filterWrite(t, connBlocksFlat(dir), filterMAC+" 198.51.100.11\n")
 	filterWrite(t, connBlocksDNS(dir), filterMAC+" test-old.example\n")
@@ -76,5 +77,21 @@ func TestFilterRestoreRejectsInvalidInputWithoutReplacingUserRules(t *testing.T)
 		if _, err := RestoreBackupBundle(dir, filterBundle(t, files)); err == nil || filterRead(t, rulesFilePath(dir)) != old {
 			t.Errorf("accepted damaged %s: %v", name, err)
 		}
+	}
+}
+
+func TestFilterRestoreClearsOldBooleanFormats(t *testing.T) {
+	dir, s := filterEnv(t)
+	filterWrite(t, rulesFilePath(dir), `{"devices":{},"quic_block":1,"whitelist_mode":"on"}`)
+	writeStub(t, dir, "quic_block_sync.sh", `echo quic >> "$HNC_DIR/run/cleanup";echo QUIC_BLOCK=off`)
+	writeStub(t, dir, "whitelist_sync.sh", `echo whitelist >> "$HNC_DIR/run/cleanup";echo WHITELIST=off`)
+	const next = `{"devices":{}}`
+	plan := planFilterRestore(dir, map[string][]byte{"rules.json": []byte(next)})
+	filterWrite(t, rulesFilePath(dir), next)
+	if err := plan.apply(s); err != nil {
+		t.Fatal(err)
+	}
+	if got := filterRead(t, filepath.Join(dir, "run", "cleanup")); got != "whitelist\nquic\n" {
+		t.Fatal("old filter cleanup mismatch", got)
 	}
 }

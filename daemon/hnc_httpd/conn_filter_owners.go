@@ -26,6 +26,39 @@ func (s *server) lockFilterWrite(w http.ResponseWriter, r *http.Request, allowRo
 // 不凭域名分组、用户可编辑的 label 或曾经暂停过的会话认领规则。
 func isLeashBlock(it connBlock) bool { return it.Owner == ownerLeash }
 
+// session_key 和单列设备、主机同时出现时必须指向同一会话。
+// 不把非法 MAC 归一成空字符串后匹配全部设备，也不接受全热点占位 MAC。
+func parseLeashSelector(rawMAC, rawHost, rawKey string, partial bool) (mac, kind, value string, ok bool) {
+	mac = canonMAC(rawMAC)
+	if rawMAC != "" && mac == "" {
+		return
+	}
+	if rawHost != "" {
+		var valid bool
+		kind, value, valid = normalizeBlockTarget(rawHost)
+		if !valid {
+			return
+		}
+	}
+	if rawKey != "" {
+		a, b, found := strings.Cut(strings.TrimSpace(rawKey), "|")
+		m := canonMAC(a)
+		k, v, valid := normalizeBlockTarget(b)
+		if !found || m == "" || !valid || mac != "" && mac != m || value != "" && canonicalUpdateHostGroup(value, "") != canonicalUpdateHostGroup(v, "") {
+			return
+		}
+		mac = m
+		if value == "" {
+			kind, value = k, v
+		}
+	}
+	if mac == allHotspotMAC || mac == "ff:ff:ff:ff:ff:ff" || isSimMAC(mac) {
+		return
+	}
+	ok = mac != "" && value != "" || partial && (mac != "" || value != "")
+	return
+}
+
 func (s *server) changeUpdatePause(mac, kind, value string, pause bool) actionResp {
 	item, r := newConnItem(mac, kind, value, "UpdateLeash 暂停更新", pause)
 	if !r.OK {
@@ -33,19 +66,28 @@ func (s *server) changeUpdatePause(mac, kind, value string, pause bool) actionRe
 	}
 	item.Owner = ownerLeash
 	return s.editConnBlocks(func(f *connBlockFile) actionResp {
-		for i, cur := range f.Items {
+		if !pause {
+			// 会话列表展示规范化主机名。按该主机恢复时也要找到原先暂停的具体子域名。
+			// 具体子域名请求不能扩大到其余兄弟项。
+			group := canonicalUpdateHostGroup(value, "")
+			sameGroup := func(cur connBlock) bool {
+				return cur.MAC == mac && cur.Kind == kind && canonicalUpdateHostGroup(cur.Value, "") == group
+			}
+			for _, cur := range f.Items {
+				if sameGroup(cur) && (!isLeashBlock(cur) || value != group && value != cur.Value) {
+					return filterRejected("conflict", "同组存在其他来源或目标的封锁，已保留原规则")
+				}
+			}
+			f.Items = slices.DeleteFunc(f.Items, sameGroup)
+			return actionResp{OK: true}
+		}
+		for _, cur := range f.Items {
 			if !item.sameTarget(cur) {
 				continue
 			}
 			if !isLeashBlock(cur) {
 				return filterRejected("conflict", "此目标另有手动或旧版封锁，已保留原规则")
 			}
-			if !pause {
-				f.Items = slices.Delete(f.Items, i, i+1)
-			}
-			return actionResp{OK: true}
-		}
-		if !pause {
 			return actionResp{OK: true}
 		}
 		_, result := f.add(item)

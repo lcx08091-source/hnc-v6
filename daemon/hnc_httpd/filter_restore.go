@@ -37,8 +37,8 @@ func planFilterRestore(dir string, formatted map[string][]byte) filterRestorePla
 	old, _, err := readBackupRegular(rulesFilePath(dir), controlRulesMaxBytes)
 	if !os.IsNotExist(err) {
 		before, decodeErr := decodeRulesBytes(old)
-		plan.whitelist = plan.whitelist || decodeErr != nil || before["whitelist_mode"] == true
-		plan.quic = plan.quic || decodeErr != nil || before["quic_block"] == true
+		plan.whitelist = plan.whitelist || decodeErr != nil || anyToRuleBool(before["whitelist_mode"])
+		plan.quic = plan.quic || decodeErr != nil || anyToRuleBool(before["quic_block"])
 	}
 	return plan
 }

@@ -15,6 +15,7 @@ type connSources struct {
 	blocks             connBlockFile
 	apps               appControlsFile
 	blockData, appData []byte
+	retryDelete        string
 }
 
 func decodeConnBlocks(b []byte) (connBlockFile, error) {
@@ -189,9 +190,10 @@ func (s *server) blocksForAPI(mac string, now time.Time) ([]connBlock, bool, boo
 	pending := !prev.matchesSource(s.hncDir, x) && (prev.State != "" || len(out) > 0)
 	if !pending && prev.State == actionStepVerified {
 		// 反查表会在两次后台同步之间先变化。新展开的地址仍是期望目标，无法证明已封锁。
-		ips := []byte(joinLines(s.expandConnBlocks(all)))
+		lines, wait := s.expandConnBlockTargets(all)
+		ips := []byte(joinLines(lines))
 		dns := []byte(joinLines(expandConnBlockDomains(all)))
-		pending = prev.Target != filterDigest(ips, dns, []byte(prev.Iface))
+		pending = wait || prev.Target != filterDigest(ips, dns, []byte(prev.Iface))
 	}
 	return out, true, pending
 }

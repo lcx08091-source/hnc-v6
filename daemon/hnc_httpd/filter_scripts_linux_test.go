@@ -7,8 +7,51 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
+
+func TestFilterCapabilitiesRejectSpecialFiles(t *testing.T) {
+	dir, _ := filterEnv(t)
+	for _, test := range []struct {
+		name string
+		read func(string) string
+	}{
+		{"connblock_caps.json", connBlockDNSLayer},
+		{"encdns_caps.json", encdnsStringLayer},
+	} {
+		path := filepath.Join(dir, "run", test.name)
+		if err := syscall.Mkfifo(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan string, 1)
+		go func() { done <- test.read(dir) }()
+		select {
+		case status := <-done:
+			if status != "unknown" {
+				t.Fatal("unexpected capability", status)
+			}
+		case <-time.After(time.Second):
+			// 退化版本若在 open 阻塞，配对写端并关闭，测试退出后不遗留阻塞读者。
+			if f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NONBLOCK, 0600); err == nil {
+				_ = f.Close()
+			}
+			t.Fatal("capability lookup hung on FIFO", path)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		filterWrite(t, path, `{"dns_layer":true,"string_layer":true}`+strings.Repeat(" ", 16384))
+		if got := test.read(dir); got != "unknown" {
+			t.Fatal("oversized capability accepted", got)
+		}
+		filterWrite(t, path, `{"dns_layer":true,"string_layer":true}`)
+		if got := test.read(dir); got != "available" {
+			t.Fatal(got)
+		}
+	}
+}
 
 // Go 动作 → 仓库中真实脚本 → 仅在临时目录中读写的双栈文本表。
 // 子进程 PATH 只有白名单中的文件工具和模拟 iptables，不能回退宿主网络工具。

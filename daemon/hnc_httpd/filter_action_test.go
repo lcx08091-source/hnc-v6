@@ -3,6 +3,7 @@ package main
 // 所有动作都运行 t.TempDir() 内的回执桩。只验证控制面落盘、重试与回执解释，
 // 不执行真实网络命令，脚本的内核读回由 test/unit 的隔离仿真另行检查。
 import (
+	"context"
 	"encoding/json"
 	"net/http/httptest"
 	"os"
@@ -64,6 +65,7 @@ func TestFilterReceipts(t *testing.T) {
 		{"encdns", "encdns_sync.sh", "echo ENCDNS=on global=strict devices=0 rules=2 string_layer=0; exit 8", "partial", "partial", false},
 		{"encdns", "encdns_sync.sh", "echo ENCDNS=on global=dot devices=0 rules=2 string_layer=1", "partial", "unknown", false},
 		{"encdns", "encdns_sync.sh", "echo ENCDNS=on global=strict devices=0 rules=2 string_layer=1", "verified", "verified", true},
+		{"encdns", "encdns_sync.sh", "echo ENCDNS=on global=strict devices=0 rules=0 string_layer=1", "partial", "unknown", false},
 		{"connblock", "connblock_sync.sh", "echo CONN_BLOCK=on rules=1; exit 8", "partial", "partial", false},
 		{"connblock", "connblock_sync.sh", "echo CONN_BLOCK=on rules=0", "partial", "unknown", false},
 		{"connblock", "connblock_sync.sh", "echo CONN_BLOCK=off", "partial", "unknown", false},
@@ -288,6 +290,21 @@ func TestFilterCrossWriteDuringSync(t *testing.T) {
 	filterStubConn(t, dir)
 	assertFilter(t, actionConnBlockDel(s, p), true, "verified", "verified", "verified")
 }
+
+func TestFilterRejectsPriorHotspotReceipt(t *testing.T) {
+	dir, _ := filterEnv(t)
+	state := filepath.Join(dir, "run", "hnc_state")
+	filterWrite(t, state, "ACTIVE:wlan2\n")
+	p := map[string]string{"enabled": "true"}
+	writeStub(t, dir, "whitelist_sync.sh", `echo ACTIVE:wlan3 > "$HNC_DIR/run/hnc_state";echo WHITELIST=on count=1`)
+	assertFilter(t, actionWhitelistSet(dir, p), false, "partial", "verified", "unknown")
+	writeStub(t, dir, "quic_block_sync.sh", "echo QUIC_BLOCK=on iface=wlan2\n")
+	assertFilter(t, actionQUICBlockSet(dir, p), false, "partial", "verified", "unknown")
+	writeStub(t, dir, "quic_block_sync.sh", `echo ACTIVE:wlan2 > "$HNC_DIR/run/hnc_state";echo QUIC_BLOCK=on iface=wlan3`)
+	assertFilter(t, actionQUICBlockSet(dir, p), false, "partial", "verified", "unknown")
+	writeStub(t, dir, "quic_block_sync.sh", "echo QUIC_BLOCK=on iface=wlan2\n")
+	assertFilter(t, actionQUICBlockSet(dir, p), true, "verified", "verified", "verified")
+}
 func TestFilterConnPartialOrPending(t *testing.T) {
 	dir, s := filterEnv(t)
 	p := map[string]string{"mac": allHotspotMAC, "kind": "domain", "value": "test-filter.example"}
@@ -368,5 +385,85 @@ func TestFilterRefreshYieldsToForegroundWriter(t *testing.T) {
 	s.connBlockRefresh()
 	if got := filterRead(t, filepath.Join(dir, "run", "synced")); got != filterMAC+" 198.51.100.55\n" {
 		t.Fatal(got)
+	}
+}
+
+func TestFilterEncdnsObservationAndRecovery(t *testing.T) {
+	dir, s := filterEnv(t)
+	state := filepath.Join(dir, "run", "hnc_state")
+	calls := filepath.Join(dir, "run", "applied")
+	filterWrite(t, state, "ACTIVE:wlan2\n")
+	writeStub(t, dir, "encdns_sync.sh", `
+if [ "$1" = --counters ]; then echo '{"chain":false,"total_pkts":0,"total_bytes":0}'; exit 0; fi
+cat "$HNC_DIR/run/hnc_state" >> "$HNC_DIR/run/applied"
+echo ENCDNS=on global=dot devices=0 rules=2 string_layer=0`)
+	p := map[string]string{"policy": "dot"}
+	assertFilter(t, actionEncdnsSet(s, p), true, "verified", "verified", "verified")
+	read := func() {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		s.apiEncdns(rr, httptest.NewRequest("GET", "/api/encdns", nil))
+		var result map[string]any
+		if rr.Code != 200 || json.Unmarshal(rr.Body.Bytes(), &result) != nil || result["sync_pending"] != true || result["counters_error"] != nil {
+			t.Fatalf("lost chain not recognized %d %s", rr.Code, rr.Body.String())
+		}
+	}
+	read()
+	if got := filterRead(t, calls); got != "ACTIVE:wlan2\n" {
+		t.Fatal("GET rewrote rules", got)
+	}
+	assertFilter(t, actionEncdnsSet(s, p), true, "verified", "verified", "verified")
+	read()
+	s.connBlockRefresh()
+	s.connBlockRefresh()
+	filterWrite(t, state, "ACTIVE:wlan3\n")
+	s.connBlockRefresh()
+	s.connBlockRefresh()
+	if got := filterRead(t, calls); got != "ACTIVE:wlan2\nACTIVE:wlan2\nACTIVE:wlan2\nACTIVE:wlan3\n" {
+		t.Fatalf("wrong recovery sequence %q", got)
+	}
+}
+
+func TestFilterEncdnsCountersUnavailableAndCancel(t *testing.T) {
+	dir, s := filterEnv(t)
+	for _, script := range []string{"exit 13", "echo null", `echo '{}'`, `echo '{"chain":true,"total_pkts":-1,"total_bytes":20}'`} {
+		writeStub(t, dir, "encdns_sync.sh", script+"\n")
+		encdnsCountersInvalidate()
+		if got, reason := s.encdnsCounters(context.Background()); got != nil || reason == "" {
+			t.Fatal("reported zero instead of unavailable", script, got, reason)
+		}
+	}
+	writeStub(t, dir, "encdns_sync.sh", "sleep 10\n")
+	encdnsCountersInvalidate()
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if got, reason := s.encdnsCounters(ctx); got != nil || reason == "" || time.Since(start) > 3*time.Second {
+		t.Fatal("counter read did not stop", got, reason, time.Since(start))
+	}
+	// 取消上一调用不能污染下一个读请求，即使两次间隔不到缓存有效期。
+	writeStub(t, dir, "encdns_sync.sh", `echo '{"chain":true,"total_pkts":0,"total_bytes":0}'`)
+	if got, reason := s.encdnsCounters(context.Background()); reason != "" || got["total_pkts"] != float64(0) {
+		t.Fatal("valid zero lost", got, reason)
+	}
+}
+
+func TestFilterEncdnsReturnOnlyDoesNotLoop(t *testing.T) {
+	dir, s := filterEnv(t)
+	writeStub(t, dir, "encdns_sync.sh", `
+if [ "$1" = --counters ]; then echo '{"chain":false,"total_pkts":0,"total_bytes":0}'; exit 0; fi
+echo apply >> "$HNC_DIR/run/applied"
+echo ENCDNS=on global=off devices=1 rules=2 string_layer=0`)
+	p := map[string]string{"mac": filterMAC, "policy": "off"}
+	assertFilter(t, actionEncdnsSet(s, p), true, "verified", "verified", "verified")
+	rr := httptest.NewRecorder()
+	s.apiEncdns(rr, httptest.NewRequest("GET", "/api/encdns", nil))
+	var result map[string]any
+	if rr.Code != 200 || json.Unmarshal(rr.Body.Bytes(), &result) != nil || result["sync_pending"] != false || result["counters_error"] != nil {
+		t.Fatal(rr.Code, rr.Body.String())
+	}
+	s.connBlockRefresh()
+	if got := filterRead(t, filepath.Join(dir, "run", "applied")); got != "apply\n" {
+		t.Fatal("replayed an existing exception", got)
 	}
 }

@@ -150,6 +150,7 @@ func syncSavedWhitelist(dir, mac string, enabled, mode bool, members map[string]
 	if !same() {
 		return filterReadbackFailed("白名单写入后读回不匹配", false)
 	}
+	iface := readHotspotIfaceName(dir)
 	rc, out := runBin(dir, "whitelist_sync.sh")
 	if !same() {
 		return filterReadbackFailed("白名单在同步期间发生变化", true)
@@ -158,6 +159,9 @@ func syncSavedWhitelist(dir, mac string, enabled, mode bool, members map[string]
 	pending := f["WHITELIST"] == "pending"
 	valid := !mode && rc == 0 && len(f) == 1 && f["WHITELIST"] == "off" ||
 		mode && (pending && len(f) == 1 && rc == 0 || f["WHITELIST"] == "on" && len(f) == 2 && f.number("count") == len(members))
+	if mode && valid && iface != readHotspotIfaceName(dir) {
+		return filterResult("whitelist sync failed", rc, "白名单同步期间热点接口变化，请重新同步", false, false)
+	}
 	return filterResult("whitelist sync failed", rc, out, valid, pending)
 }
 
@@ -175,6 +179,7 @@ func syncSavedQUIC(dir string, on bool) actionResp {
 	if !same() {
 		return filterReadbackFailed("QUIC 设置写入后读回不匹配", false)
 	}
+	iface := readHotspotIfaceName(dir)
 	rc, out := runBin(dir, "quic_block_sync.sh")
 	if !same() {
 		return filterReadbackFailed("QUIC 设置在同步期间发生变化", true)
@@ -184,5 +189,8 @@ func syncSavedQUIC(dir string, on bool) actionResp {
 	valid := !on && len(f) == 1 && f["QUIC_BLOCK"] == "off" && rc == 0 ||
 		on && rc == 0 && (pending && len(f) == 1 || f["QUIC_BLOCK"] == "on" && len(f) == 2 && isValidHotspotIfaceName(f["iface"])) ||
 		on && rc == 8 && len(f) == 2 && f["QUIC_BLOCK"] == "partial" && f["ipv6_filter"] == "unsupported"
+	if on && valid && (iface != readHotspotIfaceName(dir) || iface != "" && f["QUIC_BLOCK"] == "on" && iface != f["iface"]) {
+		return filterResult("quic block sync failed", rc, "QUIC 回落回执与当前热点接口不一致，请重新同步", false, false)
+	}
 	return filterResult("quic block sync failed", rc, out, valid, pending)
 }

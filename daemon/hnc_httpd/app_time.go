@@ -1000,7 +1000,7 @@ func (s *server) appKnownUserApp(appID string) (string, bool) {
 }
 
 // 模拟设备只保存配置，真实设备重算派生项；上一次在落盘后失败时，同值也可重试。
-func (s *server) editAppControls(mac string, edit func(*appControlsFile) actionResp) actionResp {
+func (s *server) editAppControls(mac, key string, edit func(*appControlsFile) actionResp) actionResp {
 	connBlockMu.Lock()
 	defer connBlockMu.Unlock()
 	appCtlMu.Lock()
@@ -1018,7 +1018,7 @@ func (s *server) editAppControls(mac string, edit func(*appControlsFile) actionR
 		return filterRejected("read failed", err.Error())
 	}
 	result := edit(&x.apps)
-	if !result.OK && !(result.Error == "not found" && prev.State != "" && prev.State != actionStepVerified) {
+	if !x.acceptFilterEdit(prev, key, result) {
 		unlock()
 		appCtlMu.Unlock()
 		return result
@@ -1077,7 +1077,7 @@ func actionAppTimeLimitSet(s *server, p map[string]string) actionResp {
 	if _, ok := s.appKnownUserApp(appID); !ok && !(dpiCtlSkipMAC(mac) && s.simKnownApp(appID)) {
 		return actionResp{OK: false, Error: "bad params", Detail: "unknown app_id (或属于系统/SDK 类, 不计时长)"}
 	}
-	return s.editAppControls(mac, func(f *appControlsFile) actionResp {
+	return s.editAppControls(mac, "", func(f *appControlsFile) actionResp {
 		found := false
 		for i := range f.TimeLimits {
 			if f.TimeLimits[i].MAC == mac && f.TimeLimits[i].AppID == appID {
@@ -1105,7 +1105,8 @@ func actionAppTimeLimitDel(s *server, p map[string]string) actionResp {
 	if mac == "" || !validMAC(mac) || !validCtlID(appID) {
 		return actionResp{OK: false, Error: "bad params", Detail: "mac/app_id required"}
 	}
-	return s.editAppControls(mac, func(f *appControlsFile) actionResp {
+	key := filterDigest([]byte(mac), []byte("app_time"), []byte(appID))
+	return s.editAppControls(mac, key, func(f *appControlsFile) actionResp {
 		kept := f.TimeLimits[:0]
 		found := false
 		for _, l := range f.TimeLimits {
@@ -1163,7 +1164,7 @@ func actionCategoryBlockSet(s *server, p map[string]string) actionResp {
 			return actionResp{OK: false, Error: "bad params", Detail: "unknown category (或属于系统/SDK 类, 不可封锁)"}
 		}
 	}
-	return s.editAppControls(mac, func(f *appControlsFile) actionResp {
+	return s.editAppControls(mac, "", func(f *appControlsFile) actionResp {
 		idx := -1
 		for i, cb := range f.CategoryBlocks {
 			if cb.MAC == mac && cb.Category == c {
