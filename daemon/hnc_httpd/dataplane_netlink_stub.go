@@ -1858,6 +1858,10 @@ func nlSendBatchWithCompatFallback(_ int, _ [][]byte, _ bool) (int, error) {
 	return 0, errNetlinkUnsupportedOS
 }
 
+func applyOwnedLANFastlaneOnSocket(_ string, _, _ int, _ [][]byte) error {
+	return errNetlinkUnsupportedOS
+}
+
 func nlSendVerifiedBatch(_ int, _ [][]byte, _ bool) (int, error) {
 	return 0, errNetlinkUnsupportedOS
 }

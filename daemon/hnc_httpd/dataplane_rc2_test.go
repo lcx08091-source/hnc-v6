@@ -543,15 +543,16 @@ func TestDataplaneRC2LegacyKernelEthPAllDualStackAndLeafFallback(t *testing.T) {
 		t.Fatalf("expected fallback to scaled pfifo on ultra-trimmed kernel, got %v", seenQdiscKinds)
 	}
 
-	// 3) 验证 v6_multi_iface applyLANFastlaneBatchOnSocket (1:fffe 2.5Gbps 直通类)
+	// 3) 验证 v6_multi_iface applyOwnedLANFastlaneOnSocket (1:fffe 2.5Gbps 直通类)
 	seenFilterProtos = nil
 	seenQdiscKinds = nil
 	fastMsgs, err := BuildLANFastlaneNetlinkBatch(9, []string{"192.168.43.1/24"}, pschedDefaultTickUsec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := applyLANFastlaneBatchOnSocket(77, 9, fastMsgs); err != nil {
-		t.Fatalf("applyLANFastlaneBatchOnSocket failed: %v", err)
+	installTCBatchAt(t, tcBatchFixture{}, lanReadbackFixture(t, true, "pfifo"), 2)
+	if err := applyOwnedLANFastlaneOnSocket(htbDir, 77, 9, fastMsgs); err != nil {
+		t.Fatalf("applyOwnedLANFastlaneOnSocket failed: %v", err)
 	}
 	joinedFast := strings.Join(seenFilterProtos, ",")
 	if !strings.Contains(joinedFast, "1:@ip/p1") || !strings.Contains(joinedFast, "1:@ipv6/p3") {

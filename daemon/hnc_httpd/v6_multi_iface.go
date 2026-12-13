@@ -155,6 +155,14 @@ func v6NormalizeSubnetV4(cidrStr string) (subnetStr, hostIPStr string, ipNet *ne
 		return "", "", nil, false
 	}
 	masked := v4.Mask(nw.Mask)
+	// 只检查网关会让 192.168.43.1/8 等地址把公网带入免限速和 VPN 绕行范围。
+	last := make(net.IP, len(masked))
+	for i, b := range masked {
+		last[i] = b | ^nw.Mask[i]
+	}
+	if !v6IsPrivateIPv4(masked) || !v6IsPrivateIPv4(last) {
+		return "", "", nil, false
+	}
 	canonNet := &net.IPNet{IP: masked, Mask: nw.Mask}
 	return canonNet.String(), v4.String(), canonNet, true
 }
@@ -883,7 +891,7 @@ func buildU32LANPairFilterMsg(seq uint32, ifindex int, parent uint32, prio uint1
 //  1. RTM_NEWTCLASS: parent 1:1 -> classid 1:fffe, RATE64=CEIL64=312,500,000 B/s (2.5Gbps), prio=0;
 //  2. RTM_NEWQDISC:  parent 1:fffe -> handle fffe: fq_codel 低延迟叶子队列;
 //  3. RTM_NEWTFILTER(fw): prio 1 handle 0x00fe0000/0x00ff0000 -> flowid 1:fffe (支持显式局域网标记直通);
-//  4. RTM_DELTFILTER + RTM_NEWTFILTER(u32): prio 2 两两匹配全部活跃热点/USB 下游子网互传流量 -> flowid 1:fffe。
+//  4. RTM_NEWTFILTER(u32): prio 2 两两匹配全部活跃热点/USB 下游子网互传流量 -> flowid 1:fffe。
 func BuildLANFastlaneNetlinkBatch(ifindex int, lanSubnets []string, tickInUsec float64) ([][]byte, error) {
 	if ifindex <= 0 {
 		return nil, fmt.Errorf("BuildLANFastlaneNetlinkBatch: invalid ifindex %d", ifindex)
@@ -916,18 +924,25 @@ func BuildLANFastlaneNetlinkBatch(ifindex int, lanSubnets []string, tickInUsec f
 	)
 	msgs = append(msgs, fwMsg)
 
-	// 4. 先清理旧 prio 2 IPv4 互传过滤器段, 再为所有下游子网对(含同口内互传与 wlan2<->rndis0 跨口互传)建立双键 u32 直通规则
+	// 4. 旧过滤器只允许在读回归属后按具体 handle 删除。这里仅为所有下游子网对(含同口内互传与 wlan2<->rndis0 跨口互传)建立双键 u32 直通规则
 	cleanSubnets := make([]string, 0, len(lanSubnets))
 	seen := map[string]bool{}
 	for _, s := range lanSubnets {
-		if norm, _, _, ok := v6NormalizeSubnetV4(s); ok && !seen[norm] {
+		norm, _, _, ok := v6NormalizeSubnetV4(s)
+		if !ok {
+			return nil, fmt.Errorf("LAN fastlane: invalid private subnet %q", s)
+		}
+		if !seen[norm] {
+			// 与同拓扑的 tun0 绕行槽位数量一致，避免子网对的二次方增长。
+			if len(cleanSubnets) >= v6Tun0BypassRulePrefMax-v6Tun0BypassRulePrefBase+1 {
+				return nil, errors.New("LAN fastlane: too many downstream subnets")
+			}
 			seen[norm] = true
 			cleanSubnets = append(cleanSubnets, norm)
 		}
 	}
 	sort.Strings(cleanSubnets)
 	if len(cleanSubnets) > 0 {
-		msgs = append(msgs, buildDelFilterMsg(rtnlNextSeq(), ifindex, rtnlHtbRootMaj, 0, v6LANFastlaneFilterPri, rtnlEthPIP, ""))
 		for _, srcSub := range cleanSubnets {
 			for _, dstSub := range cleanSubnets {
 				u32Msg, err := buildU32LANPairFilterMsg(
@@ -945,20 +960,26 @@ func BuildLANFastlaneNetlinkBatch(ifindex int, lanSubnets []string, tickInUsec f
 	return msgs, nil
 }
 
-func applyLANFastlaneBatchOnSocket(fd int, ifindex int, msgs [][]byte) error {
-	if _, err := nlSendBatchWithCompatFallback(fd, msgs, true); err != nil {
-		return fmt.Errorf("install 1:fffe class on ifindex=%d: %w", ifindex, err)
-	}
-	return nil
-}
-
-// EnsureLANFastlaneOnIface 通过原生 AF_NETLINK 在指定网卡上幂等安装 1:fffe 2.5Gbps 局域网直通类
-// (支持老内核 4.14/4.19 ETH_P_ALL -> ETH_P_IP + ETH_P_IPV6 双栈回退及 fq_codel -> fq -> sfq -> pfifo 自适应叶子降级)。
+// 独立入口与设备限速共享跨进程锁。整机恢复通过内部入口复用已持有的锁。
 func EnsureLANFastlaneOnIface(ifindex int, lanSubnets []string) error {
 	if ifindex <= 0 {
-		return fmt.Errorf("EnsureLANFastlaneOnIface: invalid ifindex %d", ifindex)
+		return fmt.Errorf("LAN fastlane: invalid ifindex %d", ifindex)
 	}
-	if err := nlEnsureHTBRoot(ifindex, rtnlDefMinor, DefaultHTBRootRateBps); err != nil {
+	dir := *flagHNCDir
+	if dir == "" {
+		return errors.New("LAN fastlane: missing HNC directory")
+	}
+	unlock, err := acquireNativeDataplaneLock(dir, "lan_fastlane")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return ensureLANFastlaneLocked(dir, ifindex, lanSubnets)
+}
+
+func ensureLANFastlaneLocked(dir string, ifindex int, lanSubnets []string) error {
+	msgs, err := BuildLANFastlaneNetlinkBatch(ifindex, lanSubnets, readPschedTickInUsec())
+	if err != nil {
 		return err
 	}
 	fd, err := openRTNetlinkSocket()
@@ -966,15 +987,9 @@ func EnsureLANFastlaneOnIface(ifindex int, lanSubnets []string) error {
 		return err
 	}
 	defer closeRTNetlinkSocket(fd)
-
-	msgs, err := BuildLANFastlaneNetlinkBatch(ifindex, lanSubnets, readPschedTickInUsec())
-	if err != nil {
+	if err := applyOwnedLANFastlaneOnSocket(dir, fd, ifindex, msgs); err != nil {
 		return err
 	}
-	if err := applyLANFastlaneBatchOnSocket(fd, ifindex, msgs); err != nil {
-		return err
-	}
-	globalV6MultiIface.fastlaneInstalls.Add(1)
 	return nil
 }
 
@@ -1257,6 +1272,13 @@ func syncTun0GuardDataplane(plan *V6Tun0GuardPlan, existingRules []string) error
 // ReconcileMultiDownstreamV6 自动探测全部活跃下游接口(wlan1+wlan2+ap0+rndis0/ncm0),
 // 同步本机 tun0 防环路策略路由与 HNC_TUN_GUARD 链, 并在每个需要整形的三层下游口上幂等确保 HTB 根树与 1:fffe 2.5Gbps 局域网互传直通类就绪。
 func (s *server) ReconcileMultiDownstreamV6() (V6MultiIfaceSnapshot, error) {
+	if s == nil || s.hncDir == "" {
+		return V6MultiIfaceSnapshot{}, errors.New("multi-iface: missing HNC directory")
+	}
+	return s.reconcileMultiDownstreamV6(false)
+}
+
+func (s *server) reconcileMultiDownstreamV6(locked bool) (V6MultiIfaceSnapshot, error) {
 	globalV6MultiIface.reconcileRuns.Add(1)
 	preferred := ""
 	if s != nil {
@@ -1268,10 +1290,18 @@ func (s *server) ReconcileMultiDownstreamV6() (V6MultiIfaceSnapshot, error) {
 	}
 	inputs := v6CollectProbeInputsFn(hncDir)
 	snap, liveRules := analyzeMultiInterfacesWithLiveRulesDetail(inputs, preferred)
-	if !useNativeDataplane(hncDir) && !v6Tun0ForceDataplane {
+	native := useNativeDataplane(hncDir)
+	if !native && !v6Tun0ForceDataplane {
 		return snap, nil
 	}
-	if useNativeDataplane(hncDir) {
+	if !locked {
+		unlock, err := acquireNativeDataplaneLock(hncDir, "multi_iface")
+		if err != nil {
+			return snap, err
+		}
+		defer unlock()
+	}
+	if native {
 		RefreshDataplaneTierIfNeeded(hncDir, snap.PrimaryDownstream)
 	}
 	if s != nil {
@@ -1307,7 +1337,7 @@ func (s *server) ReconcileMultiDownstreamV6() (V6MultiIfaceSnapshot, error) {
 		if !ds.ShapeEnabled || ds.Ifindex <= 0 {
 			continue
 		}
-		if err := EnsureLANFastlaneOnIface(ds.Ifindex, allSubnets); err != nil {
+		if err := ensureLANFastlaneLocked(hncDir, ds.Ifindex, allSubnets); err != nil {
 			errs = append(errs, ds.Name+": "+err.Error())
 		}
 	}

@@ -115,11 +115,17 @@ func leashReadbackFixture(proto uint16, leaf string, rate uint64) tcBatchFixture
 // 两个独立快照，不根据发给内核的请求自动生成“成功”回包。
 func installTCBatchFixtures(t *testing.T, before, after tcBatchFixture) {
 	t.Helper()
+	installTCBatchAt(t, before, after, 1)
+	nlBatchSendAckFn = func(int, []byte, uint32) error { return nil }
+}
+
+func installTCBatchAt(t *testing.T, before, after tcBatchFixture, reads int) {
+	t.Helper()
 	q, c, f, s := nlBatchDumpQdiscsFn, nlBatchDumpClassesFn, nlBatchDumpFiltersFn, nlBatchSendAckFn
 	t.Cleanup(func() { nlBatchDumpQdiscsFn, nlBatchDumpClassesFn, nlBatchDumpFiltersFn, nlBatchSendAckFn = q, c, f, s })
 	read := 0
 	which := func() tcBatchFixture {
-		if read == 0 {
+		if read < reads {
 			return before
 		}
 		return after
@@ -139,7 +145,6 @@ func installTCBatchFixtures(t *testing.T, before, after tcBatchFixture) {
 		read++
 		return v.filters, v.err
 	}
-	nlBatchSendAckFn = func(int, []byte, uint32) error { return nil }
 }
 
 func TestTCBatchReadbackACKIsNotProof(t *testing.T) {
@@ -229,7 +234,7 @@ func TestTCBatchReadbackU32DistinctSelectors(t *testing.T) {
 		{"already present", rows[:2], rows[:2], true, 0},
 		{"one missing", nil, rows[:1], false, 2},
 		{"wrong subnet mask", nil, rows[1:], false, 2},
-		{"deleting stale exact handle", rows[:1], rows[:2], true, 2},
+		{"deleting stale exact handle", rows[:1], rows[:2], true, 3},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			installTCBatchFixtures(t, tcBatchFixture{filters: test.before}, tcBatchFixture{filters: test.after})
@@ -237,7 +242,6 @@ func TestTCBatchReadbackU32DistinctSelectors(t *testing.T) {
 			if test.name == "deleting stale exact handle" {
 				del := buildDelFilterMsg(rtnlNextSeq(), 9, 0x10000, rows[0].handle, 2, rtnlEthPIP, "u32")
 				batch = append([][]byte{del}, batch...)
-				test.sent = 3
 			}
 			n, err := nlSendVerifiedBatch(-1, batch, false)
 			if n != test.sent || (err == nil) != test.ok {

@@ -3,6 +3,8 @@
 package main
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -86,6 +89,7 @@ func TestLimitIsolatedKernel(t *testing.T) {
 			t.Fatal("missing default class not restored")
 		}
 		runTCBatchGuest(t, dir, idx, show)
+		runLANFastlaneGuest(t, dir, idx, show)
 	}
 	for _, pair := range [][2]string{{"10", "2"}, {"10", "0"}, {"0", "2"}, {"20", "5"}, {"0", "0"}} {
 		var result limitNativeResult
@@ -331,4 +335,90 @@ func runTCBatchGuest(t *testing.T, dir string, idx int, show func(string) string
 	}
 	show("filter del dev wlan2 parent 1: protocol all pref 6 handle 0x3000000 fw")
 	t.Log("tc batch readback verified with dual stack, consecutive updates, selective remove and shared filter protection")
+}
+
+func runLANFastlaneGuest(t *testing.T, dir string, idx int, show func(string) string) {
+	t.Helper()
+	fd, err := openRTNetlinkSocket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRTNetlinkSocket(fd)
+	const left, right = "192.168.43.0/24", "172.19.0.0/16"
+	plan := func(subnets ...string) [][]byte {
+		b, e := BuildLANFastlaneNetlinkBatch(idx, subnets, readPschedTickInUsec())
+		if e != nil {
+			t.Fatal(e)
+		}
+		return b
+	}
+	show("filter add dev wlan2 parent 1: protocol ip pref 2 u32 match ip src 10.3.0.0/16 flowid 1:9999")
+	records := func() []tcIngressFilter {
+		fs, e := nlReadTCFilters(fd, idx, rtnlHtbRootMaj)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return fs
+	}
+	var foreign tcIngressFilter
+	for _, f := range records() {
+		if f.priority == 2 && f.kind == "u32" && f.classID == 0x19999 {
+			foreign = f
+		}
+	}
+	if foreign.handle == 0 {
+		t.Fatal("missing external test selector")
+	}
+	// 唯一注入点是 fw ACK；旧类读取、创建和补偿都由隔离内核执行。
+	send := nlBatchSendAckFn
+	defer func() { nlBatchSendAckFn = send }()
+	nlBatchSendAckFn = func(fd int, m []byte, seq uint32) error {
+		if binary.LittleEndian.Uint16(m[4:]) == rtnlNewTFilter {
+			return syscall.EPERM
+		}
+		return send(fd, m, seq)
+	}
+	if e := applyOwnedLANFastlaneOnSocket(dir, fd, idx, plan(left)); !errors.Is(e, syscall.EPERM) ||
+		strings.Contains(show("class show dev wlan2"), "class htb 1:fffe ") {
+		t.Fatalf("first filter rejection left an unsigned class: %v", e)
+	}
+	writes := 0
+	nlBatchSendAckFn = func(fd int, m []byte, seq uint32) error { writes++; return send(fd, m, seq) }
+	for _, test := range []struct {
+		subnets               []string
+		wantPairs, wantWrites int
+	}{
+		{[]string{left, right}, 4, -1}, {[]string{left, right}, 4, 0}, {[]string{left}, 1, 3}, {nil, 0, 1},
+	} {
+		writes = 0
+		if e := applyOwnedLANFastlaneOnSocket(dir, fd, idx, plan(test.subnets...)); e != nil {
+			show("filter show dev wlan2 parent 1:")
+			t.Fatalf("LAN plan %v failed: %v", test.subnets, e)
+		}
+		got, retained := 0, false
+		for _, f := range records() {
+			if lanPairSelector(f, false) {
+				got++
+			}
+			if sameTCFilter(f, foreign) {
+				retained = true
+			}
+		}
+		if got != test.wantPairs || !retained || test.wantWrites >= 0 && writes != test.wantWrites {
+			t.Fatalf("%v: selectors=%d retained=%v writes=%d", test.subnets, got, retained, writes)
+		}
+	}
+	show("class show dev wlan2")
+	show("filter show dev wlan2 parent 1:")
+	var remove [][]byte
+	for _, f := range records() {
+		if lanFWSignature(f) || sameTCFilter(f, foreign) {
+			remove = append(remove, buildDelFilterMsg(rtnlNextSeq(), idx, rtnlHtbRootMaj, f.handle, f.priority, f.protocol, f.kind))
+		}
+	}
+	remove = append(remove, buildDelQdiscMsg(rtnlNextSeq(), idx, v6LANFastlaneHandle, v6LANFastlaneLeafMaj), buildDelClassMsg(rtnlNextSeq(), idx, rtnlHtbRootCls, v6LANFastlaneHandle))
+	if _, e := nlSendVerifiedBatch(fd, remove, false); e != nil {
+		t.Fatal(e)
+	}
+	t.Log("LAN private pairs 4 -> 4 (0 writes) -> 1 -> 0, same pref preserved; injected FW denial rolled back new class")
 }

@@ -42,6 +42,9 @@ func decodeTCBatchOp(m []byte) (tcBatchOp, error) {
 	}
 	switch op.kind {
 	case rtnlNewTClass, rtnlDelTClass:
+		if op.kind == rtnlDelTClass && op.handle == rtnlHtbRootMaj|rtnlDefMinor {
+			return op, errors.New("tc: refusing default class removal")
+		}
 		if op.handle>>16 != 1 || op.handle == rtnlHtbRootMaj || op.handle == rtnlHtbRootCls || op.handle == op.parent {
 			return op, errors.New("tc: invalid child class")
 		}
@@ -83,6 +86,9 @@ func decodeTCBatchOp(m []byte) (tcBatchOp, error) {
 		}
 		op.filter = f
 	case rtnlDelTFilter:
+		if kind := rtnlCString(a[rtnlTcaKind]); op.handle == 0 || (kind != "fw" && kind != "u32") {
+			return op, errors.New("tc: refusing unscoped filter deletion")
+		}
 		info := binary.LittleEndian.Uint32(m[32:])
 		op.filter = tcIngressFilter{handle: op.handle, kind: rtnlCString(a[rtnlTcaKind]), priority: uint16(info >> 16), protocol: rtnlHtons(uint16(info))}
 	default:
