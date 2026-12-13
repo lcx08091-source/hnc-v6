@@ -54,7 +54,7 @@ async function recoveryTest() {
     live: { online: 0, devices_sig: 'aa' }, sig: 'aa', devLoaded: true, fullDevicesAt: Date.now() - 30000,
     vectorSyncState: 'supported', lastOk: Date.now() };
   const document = { hidden: false };
-  let response, legacy = 0, full = 0, timer = 0, reboot = 0, stops = 0;
+  let response, legacy = 0, full = 0, timer = 0, reboot = 0, stops = 0, invalidations = 0;
   const ctx = load(file('main'), ['pollOnce'], {
     S, document, burstUntil: 0, num: Number, api: { writeGen: 0, writeInFlight: 0 },
     tickN: 0, pollBusy: false, hncControlBlocked: () => false, shapeOf: () => '',
@@ -62,7 +62,7 @@ async function recoveryTest() {
     loadLive: async () => { legacy++; return S.live; },
     loadLiveAndDevices: async () => { legacy++; full++; return S.live; },
     loadDevices: async () => { full++; S.fullDevicesAt = Date.now(); S.rulesStale = false; },
-    stopSSE: () => stops++, stopSlowPolls: () => stops++, boot: () => reboot++,
+    stopSSE: () => stops++, stopSlowPolls: () => stops++, boot: () => reboot++, invalidateDpiSession: () => invalidations++,
     schedulePoll: () => timer++, errText: String,
     paintHero: () => {}, drawSpark: () => {}, paintFresh: () => {}, patchRates: () => {}, renderDevices: () => {}
   });
@@ -89,6 +89,7 @@ async function recoveryTest() {
   await tick();
   assert.equal(legacy, 2, '鉴权失败不应重试另一套接口');
   assert.equal(stops, 2, '失联后停止后台任务');
+  assert.equal(invalidations, 1, '短暂聚合失败可回退，确认断开后才清空当前采样');
   assert.equal(S.connected, false);
   assert.equal(timer, 7);
   await tick();

@@ -754,6 +754,7 @@ function bridgeReq(method, path, body, opt, retried) {
     }
     if (status < 400 && !out.trim()) throw HttpError('管理器桥接未返回响应正文，请用本机浏览器打开面板', status);
     var obj = parseJSON(out, status);
+    if (status === 401 && typeof invalidateDpiSession === 'function') invalidateDpiSession('本地密钥校验失败');
     if (status >= 400) throw HttpError(status === 401 ? '本地密钥校验失败 (401) · 可在设置里重启服务' : (obj.error || ('HTTP ' + status)) + (obj.detail ? ' · ' + obj.detail : ''), status, obj);
     return obj;
   });
@@ -778,6 +779,7 @@ function fetchReq(method, path, body, opt) {
     return resp.text().then(function (txt) {
       if (timedOut) throw HttpError('请求超时', 0);
       if (resp.status === 401) {
+        if (typeof invalidateDpiSession === 'function') invalidateDpiSession('需要重新配对');
         if (location.pathname.indexOf('/pair') !== 0) setTimeout(function () {
           if (typeof S === 'undefined' || !S.logoutPending) location.href = '/pair';
         }, 600);
@@ -1571,8 +1573,10 @@ function dpiObservation() {
   var timed = Number.isSafeInteger(stamp) && stamp > 0 && Number.isSafeInteger(generated) && generated > 0 && now > 0;
   var labels = { active: '采集中', waiting: '等待样本', idle: '热点待机', disabled: '已关闭', blind: '采集受限', stale: '快照已过期', unknown: '状态未知' };
   if (!Object.prototype.hasOwnProperty.call(labels, state) || S.dpiErr || !available && state === 'active') state = 'unknown';
-  if (available && (r.stale || st.stale || elapsed < -5 || elapsed > 90 ||
-      (now && Number.isFinite(generated) && (now - generated > 90 || generated > now + 5)) ||
+  // 热点的 45 秒事件/样本窗口独立于同一快照内的本机接口和 UID 时钟。
+  var snapshotStale = r.stale || st.stale || elapsed < -5 || elapsed > 90 ||
+    (now && Number.isFinite(generated) && (now - generated > 90 || generated > now + 5));
+  if (available && (snapshotStale ||
       ((state === 'active' || state === 'waiting') && timed && (now - stamp > 45 || stamp > generated + 5)))) {
     if (state !== 'stale') reason = 'DPI 采样已过期，等待新数据';
     state = 'stale';
@@ -1587,7 +1591,7 @@ function dpiObservation() {
   }
   var hasStats = available && timed && (state === 'active' || state === 'waiting') &&
     Number.isFinite(stats.packets) && stats.packets >= 0;
-  var usable = available && state !== 'stale' && st.alive !== false && r.alive !== false;
+  var usable = available && !snapshotStale && now > 0 && Number.isFinite(generated) && generated > 0 && st.alive !== false && r.alive !== false;
   var label = !S.dpi && !S.dpiErr ? '加载中' : labels[state];
   return {
     status: state, active: state === 'active', usable: usable, label: label,
@@ -1623,10 +1627,11 @@ function ingestDpiState(r, error, startedAt) {
   return obs;
 }
 function loadDpiState() {
+  if (S.connected === false || S.logoutNotice) return Promise.resolve(false);
   var gen = api.writeGen;
   if (dpiRead && dpiRead.gen === gen) return dpiRead.promise;
   var current = dpiRead = { gen: gen, startedAt: Date.now() };
-  var valid = function () { return current === dpiRead && gen === api.writeGen && !api.writeInFlight; };
+  var valid = function () { return current === dpiRead && S.connected !== false && !S.logoutNotice && gen === api.writeGen && !api.writeInFlight; };
   var finish = function () { if (current === dpiRead) dpiRead = null; };
   current.promise = api.get('/api/dpi_state', null, { timeout: 9000 }).then(function (r) {
     if (!valid()) return false;

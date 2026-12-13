@@ -16,10 +16,24 @@ function studioCurMode() {
   return cap.enabled === false ? 'off' : '';
 }
 
+// 工作台有独立的状态读取。复读同一份报告不能延长接口状态的有效期。
+function studioExpired() {
+  var st = S.studio;
+  if (!st) return false;
+  var elapsed = S.studioReadAt ? (Date.now() - S.studioReadAt) / 1000 : 0;
+  var checked = dpiServerNow(), stamp = st.generated_at, cap = st.capture || {};
+  if (elapsed < -5 || elapsed > 90) return true;
+  if (stamp != null && (!Number.isSafeInteger(stamp) || stamp <= 0 || checked - stamp > 90)) return true;
+  var now = Math.max(checked, (stamp || 0) + Math.max(0, Math.floor(elapsed)));
+  if (cap.mode === 'lease_15m' && cap.lease_rem_sec > 0 && (stamp ? now - stamp : elapsed) >= cap.lease_rem_sec) return true;
+  var seen = S.self && S.self.observed_at;
+  return !!(cap.capturing_now && seen && now && (now - seen > 90 || seen > now + 5));
+}
 // 自训的亮屏策略只表示允许采集，需等采集端也报告开启才能显示运行状态。
 function studioStatus() {
   var cap = S.studio && S.studio.capture || {}, mode = studioCurMode();
   if (cap.sync_error) return { v: '同步异常', cls: 'warn', s: '采集策略和运行标记未同步' };
+  if (studioExpired()) return { v: '接口状态已过期', cls: 'warn', s: '等待本机采集接口重新确认' };
   if (mode === 'off' && cap.capturing_now) return { v: '等待停止', cls: 'warn', s: '已选择关闭，采集端尚未停止' };
   if (mode === 'off' && cap.capture_state_known === false) return { v: '已设为关闭', cls: '', s: '尚未收到采集端确认' };
   if (mode === 'off') return { v: '已关闭', cls: '', s: '可在上方自训工作台开启本机采样' };
@@ -46,12 +60,14 @@ function studioStatus() {
 
 var studioRead;
 function loadSelfStudio() {
+  if (S.connected === false || S.logoutNotice) return Promise.resolve();
   var gen = api.writeGen;
   if (studioRead && studioRead.gen === gen) return studioRead.promise;
-  var slot = studioRead = { gen: gen };
+  var slot = studioRead = { gen: gen, startedAt: Date.now() };
   var finish = function () { if (slot === studioRead) studioRead = null; };
   slot.promise = api.getSafe('/api/self/studio', null, null).then(function (r) {
-    if (studioRead !== slot || gen !== api.writeGen || api.writeInFlight) return;
+    if (studioRead !== slot || S.connected === false || S.logoutNotice || gen !== api.writeGen || api.writeInFlight) return;
+    if (!r || !r.generated_at || !S.studio || S.studio.generated_at !== r.generated_at) S.studioReadAt = slot.startedAt;
     S.studio = r && r.capture && r.ok !== false ? r : null;
     S.selfIfaces = null;
     if (!S.studio) { S.selfCfg = null; return; }
@@ -74,16 +90,21 @@ function loadSelfStudio() {
 }
 
 function loadApps() {
+  var session = S.dpiSession, gen = api.writeGen;
+  function valid() {
+    return session === S.dpiSession && S.connected !== false && !S.logoutNotice && gen === api.writeGen && !api.writeInFlight;
+  }
+  if (!valid()) return Promise.resolve();
   return Promise.all([
     loadDpiState(),
     loadSelfStudio(),
     typeof loadAppUsage === 'function' ? loadAppUsage(1) : Promise.resolve(),
     typeof loadDisc === 'function' ? loadDisc() : Promise.resolve()
   ]).then(function () {
-    if (!S.studio) {
+    if (valid() && !S.studio) {
       return Promise.all([
-        api.getSafe('/api/self', null, {}).then(function (r) { S.selfCfg = r || {}; }),
-        api.getSafe('/api/self/ifaces', null, null).then(function (r) { S.selfIfaces = r; })
+        api.getSafe('/api/self', null, {}).then(function (r) { if (valid() && !S.studio) S.selfCfg = r || {}; }),
+        api.getSafe('/api/self/ifaces', null, null).then(function (r) { if (valid() && !S.studio) S.selfIfaces = r; })
       ]);
     }
   }).then(paintAppsDot);
@@ -107,7 +128,7 @@ function selfStudioCardHtml() {
   var domCnt = num(cnt.expanded_rules, st.auto_expanded_rules) + num(cnt.promoted_rules, st.auto_promoted_rules) + num(cnt.candidate_high, self.candidate_high);
   var suCnt = num(cnt.usable_startups, st.usable_startup);
   var ifList = Array.isArray(cap.active_ifaces) ? cap.active_ifaces.map(function (x) { return x.name; }) : [];
-  var known = cap.capture_state_known === true;
+  var known = cap.capture_state_known === true && !studioExpired() && !cap.sync_error;
   if (!known && !ifList.length && S.selfIfaces && Array.isArray(S.selfIfaces.ifaces)) {
     ifList = S.selfIfaces.ifaces.filter(function (x) { return x.eligible; }).map(function (x) { return x.name; });
   }
@@ -199,15 +220,13 @@ function paintAppsDot() {
 function selfAttribution() {
   var self = S.self || {}, status = self.attribution_status || '', legacy = !status;
   var usable = dpiObservation().usable && self.enabled === true;
-  var age = (S.dpiReadAt ? (Date.now() - S.dpiReadAt) / 1000 : 0);
-  var generated = S.dpi && S.dpi.state && S.dpi.state.generated_at;
-  var observed = Math.max(num(generated), num(self.observed_at));
-  var tick = num(self.last_attrib_tick);
+  var now = dpiServerNow(), observed = self.observed_at, tick = self.last_attrib_tick;
   if (!usable) status = self.enabled === false ? 'disabled' : 'unknown';
+  else if (!now || (observed != null && (!Number.isSafeInteger(observed) || observed <= 0 || now - observed > 90 || observed > now + 5))) status = 'stale';
   else if (legacy) status = self.apps_by_uid ? 'legacy' : 'waiting';
   else if (status === 'active' || status === 'partial') {
     if (self.attribution_sources === 0) status = 'unavailable';
-    else if (!tick || !observed || age < -1 || observed - tick < -1 || observed - tick + age > 10) status = 'stale';
+    else if (!Number.isSafeInteger(tick) || tick <= 0 || tick > now + 1 || now - tick > 10) status = 'stale';
     else if (self.package_map_available === false || self.attribution_sources < self.attribution_expected) status = 'partial';
   }
   var labels = { disabled: '已暂停', waiting: '待采样', unavailable: '不可用', partial: '部分可见', active: '归属可用', stale: '已过期', legacy: '旧版快照' };
@@ -236,8 +255,7 @@ function appRows() {
   }).sort(function (x, y) { return (num(y.a.active_conns) - num(x.a.active_conns)) || (y.bytes - x.bytes) || (num(y.a.last_seen) - num(x.a.last_seen)); });
 }
 
-function renderApps(anim1) {
-  if (S.appsSub !== 'active' && S.appsSub !== 'rules') S.appsSub = 'active';
+function appsHeroHtml() {
   var rows = appRows(), active = rows.filter(function (r) { return num(r.a.active_conns) > 0; }).length;
   var au = S.appUsage && S.appUsage[1] && S.appUsage[1].d;
   var hsAppCnt = au && au.ok !== false && (au.history_status ? au.history_status === 'available' : au.readable !== false) && Array.isArray(au.by_app) ? au.by_app.filter(function (a) { return a && typeof a.id === 'string' && a.id && a.id.charAt(0) !== '_'; }).length : '—';
@@ -247,18 +265,43 @@ function renderApps(anim1) {
   var st = [attr.label, capNow ? 'var(--badge-ok)' : 'var(--text-3)'];
   var foot = '热点 DPI · ' + dpiObservation().label + ' · 自训工作台位于「分析 → DPI 与自训」';
 
-  var h = '<div class="wrap">' +
-    '<div class="glass ahero"><div class="stats">' +
+  return '<div class="glass ahero"><div class="stats">' +
       '<div><div class="l">热点今日应用</div><div class="v num">' + hsAppCnt + '</div></div><div class="hero-div"></div>' +
       '<div class="press" data-apps-host-jump="live" role="button" tabindex="0" title="点击打开本机守护实时管控" style="cursor:pointer"><div class="l">本机活跃应用</div><div class="v num">' + active + (rows.length > active ? '<small style="font-size:12px;color:var(--text-3)"> / ' + rows.length + '</small>' : '') + '</div></div><div class="hero-div"></div>' +
       '<div><div class="l">待确认新规则</div><div class="v num" style="color:' + (pend ? 'var(--orange)' : 'var(--text-1)') + '">' + pend + '</div></div><div class="hero-div"></div>' +
       '<div class="press" data-apps-host-jump="live" role="button" tabindex="0" title="实时网速 · 后台耗电耗流 · 本机防火墙" style="cursor:pointer"><div class="l">本机归因</div><div class="v" style="color:' + st[1] + '">' + st[0] + '</div></div></div>' +
-      '<div class="foot2"><span class="breathe' + (capNow ? '' : ' off') + '"></span><span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + foot + '</span></div></div>' +
+      '<div class="foot2"><span class="breathe' + (capNow ? '' : ' off') + '"></span><span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + foot + '</span></div></div>';
+}
+
+// 轮询和本地到期只刷新观测数据，避免重新进入规则页、覆盖草稿或触发额外加载。
+function paintAppsObservation() {
+  var page = $('#p-apps'), hero = $('#p-apps .ahero'), sub = $('#apps-sub');
+  if (!hero || !sub) return;
+  var top = page.scrollTop;
+  morphOuter(hero, appsHeroHtml());
+  if (S.appsSub === 'active') {
+    morph(sub, appsSub());
+    placeSegs(sub);
+  } else if (S.appsSub === 'rules' && !sub.contains(document.activeElement) &&
+      !sub.querySelector('[data-dirty="1"], .row-wrap.open, #rules.open')) {
+    morph(sub, appsSub());
+    placeSegs(sub);
+    paintUnknown();
+  }
+  if (page.scrollTop !== top) page.scrollTop = top;
+  S.appsPainted = observationKey();
+}
+
+function renderApps(anim1) {
+  if (S.appsSub !== 'active' && S.appsSub !== 'rules') S.appsSub = 'active';
+  var pend = rulesPendingCount();
+  var h = '<div class="wrap">' + appsHeroHtml() +
     seg('apps-sub', [['active', '活跃应用'], ['rules', '应用规则中心' + (pend ? ' · ' + pend : '')]], S.appsSub) +
     '<div class="subview" id="apps-sub">' + appsSub() + '</div></div>';
 
   var p = $('#p-apps'); if (!anim1 && p.firstElementChild) morph(p, h); else p.innerHTML = h; placeSegs(p);
   if (anim1) stagger($('.wrap', p));
+  S.appsPainted = observationKey();
   paintAppsDot();
   if (S.appsSub === 'rules') {
     if (typeof paintUnknown === 'function') paintUnknown();
@@ -268,7 +311,10 @@ function renderApps(anim1) {
 }
 
 function ifaceChips() {
-  var d = S.selfIfaces; if (!d || !d.ifaces) return '';
+  // 空状态保留位置，避免接口变化时移动有焦点的搜索框。
+  var empty = '<div data-mkey="app-ifaces" hidden></div>';
+  var d = S.selfIfaces; if (!d || !Array.isArray(d.ifaces)) return empty;
+  var verified = studioStatus().cls === 'ok';
   var out = [];
   var hsAct = S.hotspot && S.hotspot.active === true;
   if (hsAct && d.ap_iface && !/^(vgate|veth|tun|ppp|dummy|lo)/i.test(d.ap_iface)) {
@@ -276,10 +322,10 @@ function ifaceChips() {
   }
   d.ifaces.filter(function (x) { return x.eligible; }).slice(0, 6).forEach(function (x) {
     var k = /^(rmnet|ccmni)/.test(x.name) ? ' · 移动网络' : /^wlan/.test(x.name) ? ' · WiFi' : /^eth/.test(x.name) ? ' · 以太网' : '';
-    out.push('<span class="chip' + (x.capture_open === true ? ' on' : '') + '" title="' +
-      (x.capture_open === true ? '接口已打开' : '候选接口') + ' · 接收计数 ' + bytes(x.rx_bytes) + '">' + esc(x.name) + k + '</span>');
+    out.push('<span class="chip' + (verified && x.capture_open === true ? ' on' : '') + '" title="' +
+      (verified && x.capture_open === true ? '接口已打开' : '候选接口') + ' · 接收计数 ' + bytes(x.rx_bytes) + '">' + esc(x.name) + k + '</span>');
   });
-  return out.length ? '<div class="chips">' + out.join('') + '</div>' : '';
+  return out.length ? '<div class="chips" data-mkey="app-ifaces">' + out.join('') + '</div>' : empty;
 }
 
 var selfConnSeq = 0;
@@ -316,7 +362,7 @@ function appsSearchBarHtml(ph) {
     '<input id="app-q" type="search" placeholder="' + esc(ph || '搜索活跃应用名称 · 包名 · UID') + '" value="' + esc(S.appQ || '') + '" autocomplete="off"></label>';
 }
 function appsSub() {
-  var self = S.self;
+  var self = dpiObservation().usable ? S.self : null;
   // ── 子页 1: 活跃应用 (热点客户端今日应用排行 + 本机运行应用归因 + 代理排除) ──
   if (S.appsSub !== 'rules') {
     var au = S.appUsage && S.appUsage[1] && S.appUsage[1].d;
@@ -386,7 +432,7 @@ function appsSub() {
       ? candGrp('待确认晋级', cs.filter(function (c) { return !c.promoted && c.tier !== 'shared'; }), function () { return '<span style="display:flex;gap:6px"><button class="btn sec press" data-cand="reject">共享豁免</button><button class="btn pri press" data-cand="promote">晋级规则</button></span>'; }) +
         candGrp('已晋级生效', cs.filter(function (c) { return c.promoted; }), function () { return '<button class="btn sec press" data-cand="reject">撤销</button>'; }) +
         candGrp('已识别公共基础设施（自动隔离）', cs.filter(function (c) { return !c.promoted && c.tier === 'shared'; }), function () { return '<span class="badge b-gray">不绑单应用</span>'; })
-      : '<div class="glass empty">暂无待审本机候选域名 · 已覆盖当前活跃域名</div>') +
+      : '<div class="glass empty">' + (self ? '暂无待审本机候选域名' : '本机候选域名暂不可用') + '</div>') +
 
     (unm.length ? '<div class="sec"><span>本机未匹配 SNI 实时观察 <small>自动标注公共 CDN / SDK</small></span><span class="r">' + num(self.unmatched_snis_pending, unm.length) + '</span></div><div class="glass sni">' +
       unm.slice(0, 6).map(function (s) {

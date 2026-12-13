@@ -2574,6 +2574,7 @@ function pollOnce() {
     if (stopped() || pollGen !== api.writeGen || api.writeInFlight > 0) return;
     if (S.connected && ((e && (e.status === 401 || e.status === 403)) || Date.now() - S.lastOk > 8000)) {
       S.connected = false; S.bootErr = errText(e); stopSSE(); stopSlowPolls();
+      invalidateDpiSession('已断开连接，等待重新读取');
       if (typeof v6OnVisibility === 'function') v6OnVisibility(true);
       if (S.page === 'devices') renderDevices(false);
     } else if (S.page === 'devices' && (S.devicesStale || S.rulesStale)) {
@@ -2596,25 +2597,44 @@ function pollOnce() {
       if (tickN % 3 === 0 && !S.connMac) S.devices.forEach(function (x) { if (x.online && (wide() ? S.sel === x.mac : S.open[x.mac])) refreshConnMini(x.mac); });
     }
     if (S.page === 'apps' && tickN % 5 === 0) loadApps().then(function () {
-      if (S.page !== 'apps' || document.querySelector('#p-apps :focus')) return;
-      var sc = $('#p-stats .studio-card') || $('#p-apps .studio-card');
-      if (sc && typeof selfStudioCardHtml === 'function') { sc = morphOuter(sc, selfStudioCardHtml()); placeSegs(sc); }
-      if (!document.querySelector('#p-apps .row-wrap.open') && !document.querySelector('#p-apps #rules.open')) {
-        var b = $('#apps-sub');
-        if (b && S.appsSub !== 'export' && S.appsSub !== 'set') {
-          b.innerHTML = appsSub();
-          placeSegs(b);
-          if (S.appsSub === 'rules' && typeof paintUnknown === 'function') paintUnknown();
-        }
-      }
+      if (S.page === 'apps' && !stopped() && S.connected) paintAppsObservation();
     });
     schedulePoll();
   });
 }
+// 断连时废弃全部实时读取。已经发出的旧请求即使在重连之后返回，也不再持有当前读取槽。
+function invalidateDpiSession(reason) {
+  S.dpiSession = (S.dpiSession || 0) + 1;
+  dpiRead = studioRead = dpiProbeRead = null;
+  S.studio = S.selfCfg = S.selfIfaces = S.probe = S.proc = null;
+  S.studioReadAt = 0;
+  ingestDpiState(null, reason);
+  refreshObservationAge();
+}
+
+// 仅比较有限状态；画像列表的下一个到期点由绘制时计算。这里不读接口，也不新增定时器。
+function observationKey() {
+  var obs = dpiObservation(), attr = selfAttribution(), report = studioStatus();
+  return [obs.status, obs.hasStats, obs.reason, attr.status, report.v, report.cls].join('|');
+}
+function refreshObservationAge() {
+  if (document.hidden) return;
+  if (S.page === 'stats' && S.aseg === 'dpi') {
+    if (S.dpiPainted !== observationKey()) paintDpi(true);
+    else if (S.dpiClientExpiry && dpiServerNow() >= S.dpiClientExpiry) paintClients();
+  } else if (S.page === 'apps' && S.appsPainted !== observationKey()) {
+    paintAppsObservation();
+  }
+}
+
 var freshT = 0, slowT = [];
 function startFreshTick() {
   clearInterval(freshT); freshT = 0;
-  if (S.booted && !document.hidden) freshT = setInterval(function () { if (!document.hidden && S.page === 'devices') paintFresh(); }, 1000);
+  if (S.booted && !document.hidden) freshT = setInterval(function () {
+    if (document.hidden) return;
+    if (S.page === 'devices') paintFresh();
+    else refreshObservationAge();
+  }, 1000);
 }
 function stopSlowPolls() {
   clearInterval(freshT); freshT = 0;
@@ -2640,6 +2660,7 @@ document.addEventListener('visibilitychange', function () {
     if (isSignalSheetOpen()) { startSignalSheetPoll(); tickSignalSheetPoll(); }
     if (S.booted) {
       if (S.page === 'stats' && statsEntryPending) onEnter('stats');
+      else refreshObservationAge();
       startSlowPolls(); burstUntil = Date.now() + 2000; schedulePoll(0); loadAlerts(); startSSE();
     }
     else if (!booting) { boot(true); }
@@ -2664,6 +2685,7 @@ function logoutCurrentSession() {
   return api.post('/api/logout', {}).then(function (r) {
     if (!r || r.ok !== true) throw HttpError(r && r.error || '未收到退出确认', 200, r);
     releaseBack();
+    invalidateDpiSession('已退出登录');
     closePending();
     returnToPair();
     return true;
@@ -2673,6 +2695,7 @@ function logoutCurrentSession() {
     if (body && body.error === 'revoke_persist_failed') {
       // 服务端已清除本机 Cookie。暂停会话轮询，避免并发 401 抢在告警前跳转。
       S.logoutNotice = true;
+      invalidateDpiSession('当前会话已停用');
       clearTimeout(pollT); stopSSE(); stopSlowPolls();
       if (typeof v6OnVisibility === 'function') v6OnVisibility(true);
       sheet('<h3>当前会话已停用</h3><div class="note warn">' +
@@ -2738,6 +2761,7 @@ function runLocalControl(action) {
   controlBusy = true;
   S.booted = false;
   clearTimeout(pollT); stopSSE(); stopSlowPolls(); stopSignalSheetPoll();
+  invalidateDpiSession('本机服务正在切换');
   if (typeof v6OnVisibility === 'function') v6OnVisibility(true);
   showLocalControl('HNC', action === 'pause' ? '正在停止服务并检查网络规则…' : action === 'resume' ? '正在恢复服务并检查连接…' : '正在检查服务状态…');
   localControlRequest(action).then(function (r) {
@@ -2762,7 +2786,12 @@ function boot(retry) {
   S.booted = false;
   S.vectorRetryAt = 0;
   if (S.vectorSyncState === 'unsupported') S.vectorSyncState = 'unknown';
-  if (retry) { S.bootErr = ''; S.connected = false; if (S.page === 'devices') renderDevices(false); if (KSU) { secret = ''; secretAt = 0; } }
+  if (retry) {
+    S.bootErr = ''; S.connected = false;
+    invalidateDpiSession('正在重新连接');
+    if (S.page === 'devices') renderDevices(false);
+    if (KSU) { secret = ''; secretAt = 0; }
+  }
   var bootDevices = function () {
     return loadDevices().catch(function (e) {
       if (e && (e.status === 401 || e.status === 403)) throw e;
@@ -2830,6 +2859,7 @@ function boot(retry) {
   }).catch(function (e) {
     if (hncControlBlocked()) return;
     S.connected = false; S.bootErr = errText(e); stopSSE(); stopSlowPolls();
+    invalidateDpiSession('已断开连接，等待重新读取');
     if (typeof v6OnVisibility === 'function') v6OnVisibility(true);
     if (S.page === 'devices') renderDevices(false); else toast('连不上 HNC 后端：' + S.bootErr, 'err');
     schedulePoll(4000);
@@ -3244,7 +3274,7 @@ function showRollbackBanner(rb) {
         var rows = appRows().filter(function(r){ return !r.a.is_system && r.bytes > 0; }).slice(0, 6);
         var tot = rows.reduce(function(s, r){ return s + r.bytes; }, 0);
         if (tot > 0) {
-          var barHtml = '<div class="glass app-cat-card">' +
+          var barHtml = '<div class="glass app-cat-card" data-mkey="apps-traffic">' +
             '<div style="display:flex;justify-content:space-between;font-size:12px;font-weight:650"><span>本机主力应用流量占比</span><span class="num">Top ' + rows.length + ' · ' + bytes(tot) + '</span></div>' +
             '<div class="app-cat-bar">' + rows.map(function(r){
               return '<i style="width:' + (r.bytes / tot * 100).toFixed(1) + '%;background:' + appColor(r.a.pkg || r.name) + '"></i>';
@@ -3253,6 +3283,9 @@ function showRollbackBanner(rb) {
               return '<span><i style="background:' + appColor(r.a.pkg || r.name) + '"></i>' + esc(r.name) + ' ' + Math.round(r.bytes / tot * 100) + '%</span>';
             }).join('') + '</div></div>';
           html = barHtml + html;
+        } else {
+          // 归属过期时保留同一槽位，移动有焦点的搜索框会中断 WebView 输入法。
+          html = '<div data-mkey="apps-traffic" hidden></div>' + html;
         }
       }
       return html;
@@ -3282,13 +3315,10 @@ function showRollbackBanner(rb) {
   document.addEventListener('input', function(e) {
     if (e.target && e.target.id === 'app-q') {
       S.appQ = e.target.value;
-      var pos = e.target.selectionStart;
       var sub = $('#apps-sub');
-      if (sub && S.appsSub !== 'rules' && S.appsSub !== 'export' && S.appsSub !== 'set') {
-        sub.innerHTML = appsSub();
+      if (sub && S.appsSub === 'active') {
+        morph(sub, appsSub());
         placeSegs(sub);
-        var ni = $('#app-q');
-        if (ni) { ni.focus(); try { ni.setSelectionRange(pos, pos); } catch (_) {} }
       }
     }
   });
@@ -4177,8 +4207,8 @@ function showRollbackBanner(rb) {
   /* ── 4. 升级 DPI 环形覆盖率仪表盘生长动画 ── */
   var _v8PaintDpi = window.paintDpi;
   if (typeof _v8PaintDpi === 'function') {
-    window.paintDpi = function() {
-      _v8PaintDpi();
+    window.paintDpi = function(observationOnly) {
+      _v8PaintDpi(observationOnly);
       var ringProg = $('#dpi-cov-ring circle:nth-child(2)');
       if (ringProg && !ringProg.dataset.animated && typeof motionOn === 'function' && motionOn()) {
         ringProg.dataset.animated = '1';
