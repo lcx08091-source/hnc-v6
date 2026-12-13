@@ -271,3 +271,27 @@ func TestManualCleanup620ClearedFields(t *testing.T) {
 		t.Fatal(d)
 	}
 }
+
+func TestManualCleanup620OnlySimple(t *testing.T) {
+	const head = `{"devices":{"` + cleanC + `":{`
+	for _, content := range []string{
+		`"mark_id":7,"limit_enabled":true,"down_mbps":3,"up_mbps":"bad"`,
+		`"mark_id":7,"limit_enabled":false,"down_mbps":8`,
+		`"mark_id":7,"limit_enabled":false,"up_mbps":8`,
+		`"mark_id":7,"limit_enabled":true,"down_mbps":0`,
+		`"mark_id":"7","limit_enabled":true,"down_mbps":1`,
+		`"down_mbps":2`, `"mark_id":8.1`, `"mark_id":101`,
+		`"mark_id":4,"up_mbps":0.012`, `"ip":"-"`,
+		`"mark_id":7,"limit_enabled":true,"down_mbps":3,"delay_apply_mode":"full"`,
+	} {
+		f := newCleanupFixture(t)
+		p := head + content + "}}}"
+		f.write("data/rules.json", p)
+		rev, _ := f.get()
+		res := f.post(rev, cleanC, "1")
+		var d offlineCleanupResult
+		if !res.OK || json.Unmarshal([]byte(res.Detail), &d) != nil || d.Protected != 1 || d.Removed != 0 || f.read("calls") != "" || f.read("data/rules.json") != p {
+			t.Errorf("不能把 %s 当作可清理规则 %+v", content, res)
+		}
+	}
+}

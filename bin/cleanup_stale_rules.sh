@@ -7,6 +7,7 @@
 [ -z "$HNC_SKIP_PATH_HARDENING" ] && [ -z "$HNC_TEST_MODE" ] && \
     export PATH=/system/bin:/system/xbin:/vendor/bin:$PATH
 
+umask 077
 HNC_DIR=${HNC_DIR:-/data/local/hnc}
 if [ -f "$HNC_DIR/bin/hnc_env.sh" ]; then
     . "$HNC_DIR/bin/hnc_env.sh"
@@ -449,7 +450,8 @@ read -r active iface idx <<HOTSPOT
 $hotspot
 HOTSPOT
 [ -z "$confirmed_mac" ] || [ "$active" = "ACTIVE:$iface" ] || stop_cleanup 14 inactive
-_HC_TMP=$(umask 077; mktemp -d "$HNC_DIR/run/.stale.XXXXXX") || stop_cleanup 14 snapshot_directory
+# PID 与随机后缀同时保留，供看门狗仅在进程退出且过期后清理中断遗留。
+_HC_TMP=$(mktemp -d "$HNC_DIR/run/.stale.$$.XXXXXX") || stop_cleanup 14 snapshot_directory
 policy_id=$(csr_policy_id) || stop_cleanup 14 snapshot_changed
 # 短暂的上线刷新遇到慢速解析器时，先让出两把锁，再读取一次最新设备。
 # 持续换代交给看门狗的有界重试，不在门禁里循环。
@@ -494,6 +496,11 @@ while read -r kind mac ip online mid down enabled shared qos present saved prote
         fi
         # 上一条已落盘，另一写者可能在我们重新取快照前调整了保留期。
         [ "$ttl_days" = "$(csr_ttl)" ] || csr_defer ttl_changed
+    fi
+    # 正在恢复的弱网动作仍可持有队列。跳过该台，不应挡住本批的其他设备。
+    if [ "$mid" != 0 ] && { [ -e "$HNC_DIR/run/tc_delay_$mid" ] || [ -L "$HNC_DIR/run/tc_delay_$mid" ]; }; then
+        skipped_protected=$((skipped_protected + 1))
+        continue
     fi
     generation=$(csr_generation) || csr_defer rules_changed
     if [ -z "$confirmed_mac" ]; then

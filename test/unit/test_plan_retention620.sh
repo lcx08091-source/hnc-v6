@@ -154,3 +154,12 @@ if [ "$pr_ok" = 1 ] && rm "$pr_dir/limit_policies.json" && pr_seed ',"limit_enab
     pr_want 1 && echo '{"devices":{"aa:bb:cc:dd:ee:07":{"up_mbps":-1}}}' > "$pr_dir/rules.json" &&
     [ "$(pr_read --clients)" = "client $pr_mac - 0 0 0 0 0 0 0" ] && pr_reject; then test_pass
 else test_fail "未拦截损坏的策略或使原有无槽清单失败 $pr_doc"; fi
+
+pr_start "已禁用但仍保存的正目标不能作为空行自动回收"
+pr_ok=1
+for pr_key in '"limit_enabled":false,"down_mbps":2' '"limit_enabled":false,"up_mbps":1' \
+    '"delay_enabled":false,"delay_ms":20' '"delay_enabled":false,"loss_pct":0.25'; do
+    pr_seed ",$pr_key"
+    pr_want 1 || { pr_ok=0; break; }
+done
+if [ "$pr_ok" = 1 ]; then test_pass; else test_fail "$pr_key $(cat "$pr_out")"; fi

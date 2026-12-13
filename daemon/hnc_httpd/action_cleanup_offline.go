@@ -182,10 +182,12 @@ func (s *server) offlineProtected(r offlineRules) (map[string]bool, bool) {
 }
 
 func offlineSimpleRule(row map[string]any) bool {
+	var mark int64
+	hasRate := false
 	for key, v := range row {
 		switch key {
 		case "ip":
-			if _, ok := v.(string); !ok {
+			if ip, ok := v.(string); !ok || !validLimitDeviceIPv4(ip) {
 				return false
 			}
 		// 关闭弱网及移出黑名单后，旧写者仍可留下明确为空的附属字段。
@@ -202,12 +204,25 @@ func offlineSimpleRule(row map[string]any) bool {
 			if !ok || len(t) != 10 || displayedRuleTime(t, time.Now().Unix()) == 0 {
 				return false
 			}
-		case "mark_id", "down_mbps", "up_mbps":
-			switch v.(type) {
-			case string, json.Number:
-			default:
+		case "mark_id":
+			n, ok := v.(json.Number)
+			if !ok {
 				return false
 			}
+			id, err := n.Int64()
+			if err != nil || id < 0 || id > 99 {
+				return false
+			}
+			mark = id
+		case "down_mbps", "up_mbps":
+			if _, ok := v.(json.Number); !ok {
+				return false
+			}
+			value, ok := storedLimitRate(v)
+			if !ok {
+				return false
+			}
+			hasRate = hasRate || value != "0"
 		case "limit_enabled":
 			if _, ok := v.(bool); !ok {
 				return false
@@ -228,7 +243,11 @@ func offlineSimpleRule(row map[string]any) bool {
 			return false
 		}
 	}
-	return true
+	// 开关与已存目标不一致时，保留整行供恢复。旧版没有开关时沿用有效槽位和速率。
+	if enabled, ok := row["limit_enabled"].(bool); ok && enabled != hasRate {
+		return false
+	}
+	return !hasRate || mark > 0
 }
 
 // 旧版、混装和未完成升级时不能把确认参数传给旧的全量清理入口。

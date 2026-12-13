@@ -50,7 +50,8 @@ if [ "$#" -gt 2 ]; then
     flat="$data/devices.flat"
 fi
 [ -d "$data" ] && [ ! -L "$data" ] || exit 1
-tmp=$(mktemp -d "$base/run/.tc-plan.XXXXXX")
+# 中断时留下的私有目录由看门狗按所有者和期限回收。
+tmp=$(mktemp -d "$base/run/.tc-plan.$$.XXXXXX")
 cleanup() {
     rm -f "$tmp/rules" "$tmp/live" "$tmp/apps" "$tmp/flat" "$tmp/app_json"
     if [ "$report_stale" = 1 ]; then
@@ -426,6 +427,7 @@ function client(m,    mid,d,u,enabled,conflict,app,ip,online,delay,netem) {
     enabled=flag(m,"limit_enabled",1)
     # 过期清理会删除整份记录，不能让显式开关跳过另一方向或隐藏字段的校验。
     d=(enabled || report_stale) ? number(m,"down_mbps",10485.76,1,0) : 0
+    if (report_stale && !enabled && d>0) protect[m]=1
     if (!enabled) d=0
     if (report_stale || (mid+0>0 && !((m,"limit_enabled") in rule))) u=number(m,"up_mbps",10485.76,1,0)
     if (!((m,"limit_enabled") in rule)) enabled=(mid+0>0 && d+u>0)
@@ -436,7 +438,10 @@ function client(m,    mid,d,u,enabled,conflict,app,ip,online,delay,netem) {
     app=flag(m,"app_qos",0)
     if (report_stale) {
         if (number(m,"limit_target_up_mbps",10485.76,1,0)>0 || apps[m]) protect[m]=1
-        if ((mid+0==0 && d+u>0) || (enabled && d+u==0)) protect[m]=1
+        if ((mid+0==0 && d+u>0) || (enabled && d+u==0) || (!enabled && u>0) || (!delay && netem>0)) protect[m]=1
+        # 保留不能按正式限速精度恢复的旧配置，包括开关暂时关闭的数值。
+        offload_rate(m,"down_mbps")
+        offload_rate(m,"up_mbps")
     }
     if (invalid!="") bad()
     ip=address[m]; online=(active[m] && (ip=="" || refs[ip]==1))
