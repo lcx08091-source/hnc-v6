@@ -1328,23 +1328,24 @@ function v6OnlineClientCount() {
 }
 
 function v6HotspotFlowCount() {
-  if (!v6IsHotspotActive() || v6OnlineClientCount() <= 0) return 0;
-  if (V6.scalpel.hasSplitCounts) return Math.max(0, V6.scalpel.hotspotFlows);
-  if (typeof S !== 'undefined' && S.live && S.live.hotspot_flows != null) {
-    return Math.max(0, Math.round(num(S.live.hotspot_flows, 0)));
-  }
-  return 0;
+  if (!v6IsHotspotActive()) return 0;
+  var sc = V6.scalpel;
+  if (sc.readable === false || sc.hotspotReadable === false || sc.countPartial ||
+      (sc.sampledAt != null && !freshNetworkSample(sc.sampledAt))) return '—';
+  var value = sc.hasSplitCounts ? sc.hotspotFlows : S.live && S.live.hotspot_flows;
+  return v6FlowNumber(value, Number.MAX_SAFE_INTEGER, '—');
 }
 
 function v6HostFlowCount() {
-  if (typeof S !== 'undefined' && S.live && S.live.host_flows != null && !V6.scalpel.hasSplitCounts) {
-    return Math.max(0, Math.round(num(S.live.host_flows, 0)));
-  }
-  if (V6.scalpel.hasSplitCounts) return Math.max(0, V6.scalpel.hostFlows);
-  if (typeof S !== 'undefined' && S.live && S.live.host_flows != null) {
-    return Math.max(0, Math.round(num(S.live.host_flows, 0)));
-  }
-  return Math.max(0, num(V6.scalpel.globalTotalFlows, 0));
+  var sc = V6.scalpel;
+  if (sc.readable === false || sc.hostReadable === false || sc.countPartial ||
+      (sc.sampledAt != null && !freshNetworkSample(sc.sampledAt))) return '—';
+  var value = sc.hasSplitCounts ? sc.hostFlows : S.live && S.live.host_flows;
+  return v6FlowNumber(value, Number.MAX_SAFE_INTEGER, '—');
+}
+
+function v6TotalFlowCount(hotspot, host) {
+  return Number.isFinite(hotspot) && Number.isFinite(host) ? hotspot + host : '—';
 }
 
 function v6NormScalpelFlowList(fl) {
@@ -1406,15 +1407,23 @@ function v6NormScalpelFlowList(fl) {
   return rows;
 }
 
-function v6ValidateFlowReply(r, scope) {
+function v6ValidateFlowReply(r, scope, needsUid) {
   if (!r || r.ok === false || r.readable === false || !Array.isArray(r.flows)) throw new Error('实时连接表暂不可读');
   if (r.scope && r.scope !== scope) throw new Error('读取的连接范围不匹配，请刷新');
+  if (r.sampled_at != null && !freshNetworkSample(r.sampled_at)) throw new Error('连接快照已过期，请刷新');
+  if (scope === 'hotspot' && r.hotspot_readable === false) throw new Error('热点连接表暂不可读');
+  if (scope === 'host' && r.host_readable === false) throw new Error('本机连接表暂不可读');
+  if (scope === 'host' && needsUid && r.host_uid_readable === false) throw new Error('无法读取应用 UID 归属，连接状态待确认');
+  if (r.count_partial && !r.flows.length) throw new Error('连接表未读完，当前范围的连接数量暂不可用');
 }
 
 function v6ApplyScalpelData(r, isDrawerScoped, fromDrawerFetch) {
   if (!r || typeof r !== 'object') return;
   if (r.readable === false || r.ok === false) { V6.scalpel.readable = false; return; }
   if (typeof r.readable === 'boolean') V6.scalpel.readable = r.readable;
+  if (fromDrawerFetch) {
+    V6.scalpel.drawerPartial = !!r.count_partial || (r.scope === 'all' && (r.host_readable === false || r.hotspot_readable === false));
+  }
   if (!isDrawerScoped) {
     var rawHsCut = r.cut_total != null ? r.cut_total : r.total_cut_count;
     if (rawHsCut != null || r.host_cut_total != null || r.total_cuts != null) {
@@ -1434,10 +1443,14 @@ function v6ApplyScalpelData(r, isDrawerScoped, fromDrawerFetch) {
       V6.scalpel.activeRulesCount = Math.max(0, Math.round(num(r.active_rules, 0) + num(r.host_active_rules, 0)));
     }
   }
-  if (!isDrawerScoped && (r.hotspot_flows != null || r.host_flows != null)) {
+  if ((!isDrawerScoped || r.count_source) && (r.hotspot_flows != null || r.host_flows != null)) {
     V6.scalpel.hasSplitCounts = true;
-    V6.scalpel.hotspotFlows = (!v6IsHotspotActive() || v6OnlineClientCount() <= 0) ? 0 : Math.max(0, Math.round(num(r.hotspot_flows, 0)));
-    V6.scalpel.hostFlows = Math.max(0, Math.round(num(r.host_flows, 0)));
+    V6.scalpel.sampledAt = r.sampled_at;
+    V6.scalpel.countPartial = r.count_partial === true;
+    V6.scalpel.hotspotReadable = r.hotspot_readable;
+    V6.scalpel.hostReadable = r.host_readable;
+    V6.scalpel.hotspotFlows = r.hotspot_flows;
+    V6.scalpel.hostFlows = r.host_flows;
   }
 
   var parsed = Array.isArray(r.flows) ? v6NormScalpelFlowList(r.flows) : null;
@@ -1747,7 +1760,7 @@ function v6LoadCockpitAll() {
     api.get(V6_API.express, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; V6.apiSupported.v6 = true; v6ApplyExpressData(r, false); }).catch(function (e) { if (!isStale() && e && e.status === 404) V6.apiSupported.v6 = false; }),
     api.get(V6_API.updateLeash, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; V6.apiSupported.v6 = true; v6ApplyLeashData(r, false); }).catch(function () {}),
     api.get(V6_API.thermo, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; V6.apiSupported.v6 = true; v6ApplyThermoData(r, false); }).catch(function () {}),
-    api.get(V6_API.scalpelFlows, { scope: 'all', limit: 120 }, { timeout: 7000 }).then(function (r) { if (isStale()) return; v6ApplyScalpelData(r, false); }).catch(function () {}),
+    api.get(V6_API.scalpelFlows, { scope: 'all', limit: 120 }, { timeout: 7000 }).then(function (r) { if (isStale()) return; v6ApplyScalpelData(r, false); }).catch(function () { if (!isStale() && V6.scalpel) V6.scalpel.readable = false; }),
     api.get(V6_API.blackbox, { limit: 12, incidents_only: '1' }, { timeout: 7000 }).then(function (r) { if (isStale()) return; v6ApplyBlackboxData(r); }).catch(function () {}),
     api.get(V6_API.multiIface, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; v6ApplyMultiIfaceData(r); }).catch(function () {})
   ]).then(function () {
@@ -3034,7 +3047,8 @@ function v6HostAppFlowsInnerHtml() {
   if (!st.flows.length) {
     return '<div class="lgd-summary-line"><span>当前该应用没有活跃网络套接字连接</span></div>';
   }
-  return '<div class="v6-tuple-list" style="max-height:300px">' + st.flows.map(function (f) {
+  return (st.partial ? '<div class="note warn">仅读到部分连接</div>' : '') +
+    '<div class="v6-tuple-list" style="max-height:300px">' + st.flows.map(function (f) {
     var rxB = f.rx_bps == null ? { v: '—', u: '' } : bps(f.rx_bps);
     var txB = f.tx_bps == null ? { v: '—', u: '' } : bps(f.tx_bps);
     var pCls = f.frozen ? 'b-bad' : (f.protoBadge === 'QUIC' ? 'b-pur' : (f.proto === 'udp' ? 'b-acc' : ''));
@@ -3071,7 +3085,8 @@ function v6FetchHostAppFlows() {
   st.loading = true;
   return api.get(V6_API.scalpelFlows, { scope: 'host', uid: reqUid, limit: 100 }, { timeout: 6000 }).then(function (r) {
     if (!st.open || reqUid !== V6.host.appSheet.uid || reqSeq !== st.reqSeq) return;
-    v6ValidateFlowReply(r, 'host');
+    v6ValidateFlowReply(r, 'host', true);
+    st.partial = r.count_partial === true;
     var flows = v6NormScalpelFlowList(r.flows);
     // Android 的主应用和同一用户的配对 SDK 沙盒可能共用详情页。
     var appId = reqUid % 100000;
@@ -4772,10 +4787,12 @@ function v6ScalpelListHtml() {
   if (V6.scalpel.err) {
     return '<div class="note err">' + escapeHtml(V6.scalpel.err) + '</div>' + v6CachedFlowNote();
   }
+  var partial = V6.scalpel.drawerPartial ? '<div class="note warn">仅能读取部分连接，请核对系统权限和采样范围</div>' : '';
+  if (!list.length && partial) return partial;
   if (!list.length) {
     return '<div class="empty">' + (V6.scalpel.scopeDomain === 'hotspot' && !v6IsHotspotActive() ? '当前热点未开启，热点连接为 0' : '当前筛选范围内没有活跃连接') + '</div>';
   }
-  return list.map(function (f) {
+  return partial + list.map(function (f) {
     var rxB = f.rx_bps == null ? { v: '—', u: '' } : bps(f.rx_bps);
     var txB = f.tx_bps == null ? { v: '—', u: '' } : bps(f.tx_bps);
     var pCls = f.frozen ? 'b-bad' : (f.protoBadge === 'QUIC' ? 'b-pur' : (f.proto === 'udp' ? 'b-acc' : ''));
@@ -4844,7 +4861,7 @@ function v6ScalpelDrawerBodyHtml() {
     '</div>' +
     (!isScoped
       ? ('<div style="margin-bottom:8px" id="v6-sc-scope-mount">' + seg('v6-sc-scope', [
-          ['all', '全部 (' + (hsCnt + hostCnt) + ')'],
+          ['all', '全部 (' + v6TotalFlowCount(hsCnt, hostCnt) + ')'],
           ['hotspot', '热点设备 (' + hsCnt + ')'],
           ['host', '本机应用 (' + hostCnt + ')']
         ], sc.scopeDomain || 'all', 'small') + '</div>')
@@ -4883,7 +4900,7 @@ function v6RefreshScalpelDrawerList() {
     var bAll = scopeMount.querySelector('button[data-v="all"]');
     var bHs = scopeMount.querySelector('button[data-v="hotspot"]');
     var bHo = scopeMount.querySelector('button[data-v="host"]');
-    if (bAll) bAll.textContent = '全部 (' + (hsCnt + hostCnt) + ')';
+    if (bAll) bAll.textContent = '全部 (' + v6TotalFlowCount(hsCnt, hostCnt) + ')';
     if (bHs) bHs.textContent = '热点设备 (' + hsCnt + ')';
     if (bHo) bHo.textContent = '本机应用 (' + hostCnt + ')';
     if (typeof placeSegs === 'function') placeSegs(scopeMount);
@@ -4908,17 +4925,13 @@ function v6FetchScalpelFlows() {
     if (!V6.scalpel.open || reqSeq !== V6.scalpel.reqSeq) return;
     V6.scalpel.loading = false;
     if (V6.scalpel.paused && Array.isArray(V6.scalpel.drawerFlows)) return;
+    if (r && r.readable === false) V6.scalpel.readable = false;
     v6ValidateFlowReply(r, domScope);
     if (isDevScoped && r.flows.some(function (f) {
       return !f || f.scope === 'host' || (reqMac && f.mac && String(f.mac).toLowerCase() !== reqMac) ||
         (reqIp && f.src_ip !== reqIp && f.dst_ip !== reqIp);
     })) throw new Error('连接归属与当前设备不符，请刷新');
     V6.scalpel.err = '';
-    if (r.hotspot_flows != null || r.host_flows != null) {
-      V6.scalpel.hasSplitCounts = true;
-      V6.scalpel.hotspotFlows = (!v6IsHotspotActive() || v6OnlineClientCount() <= 0) ? 0 : Math.max(0, Math.round(num(r.hotspot_flows, 0)));
-      V6.scalpel.hostFlows = Math.max(0, Math.round(num(r.host_flows, 0)));
-    }
     v6ApplyScalpelData(r, isScopedReq, true);
     v6RefreshScalpelDrawerList();
     if (S.page === 'vector') {
@@ -4932,6 +4945,7 @@ function v6FetchScalpelFlows() {
     if (V6.scalpel.paused && Array.isArray(V6.scalpel.drawerFlows)) return;
     V6.scalpel.drawerFlows = [];
     V6.scalpel.drawerTotal = 0;
+    if (!isScopedReq) V6.scalpel.readable = false;
     V6.scalpel.err = errText(e);
     v6RefreshScalpelDrawerList();
   });
