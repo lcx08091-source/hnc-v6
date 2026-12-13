@@ -132,8 +132,11 @@ hs_lookup() {
         END{if(bad||header!=1||hits>1)exit 2;print 0+hits}') || return 2
     if [ "$count" = 0 ]; then
         why=$(LC_ALL=C hs_rule -C "$1" 2>&1); rc=$?
+        # 1.8.11 legacy uses ENOENT even for an absent selector in a
+        # verified built-in chain. This is only evidence of absence here.
+        # Any successful insertion still needs both -S and -C readback.
         case "$rc/$why" in
-            1/|1/*"Bad rule (does a matching rule exist in that chain?)"*) return 1 ;;
+            1/|1/"iptables: No chain/target/match by that name."|1/*"Bad rule (does a matching rule exist in that chain?)"*) return 1 ;;
             2/*|1/*"load match"*) return 3 ;;
             *) return 2 ;;
         esac

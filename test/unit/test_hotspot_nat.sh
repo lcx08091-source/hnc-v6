@@ -75,7 +75,9 @@ case "$op" in
         [ ! -e "$HNC_DIR/no-check" ] || exit 2
         [ ! -e "$HNC_DIR/deny-check" ] || { echo "Permission denied" >&2; exit 1; }
         case "$*" in *"-m conntrack "*) [ ! -e "$HNC_DIR/no-ct-check" ] || exit 2 ;; esac
-        grep -Fxq -- "$*" "$db" ;;
+        grep -Fxq -- "$*" "$db" && exit 0
+        if [ -e "$HNC_DIR/legacy-check" ]; then echo "iptables: No chain/target/match by that name." >&2; fi
+        exit 1 ;;
     -D)
         [ ! -e "$HNC_DIR/del-fail" ] || exit 1
         [ ! -e "$HNC_DIR/del-noop" ] || exit 0
@@ -262,3 +264,11 @@ rules=$(cat "$HNC_DIR/rules.FORWARD")
 hn_nat cleanup; cleared=$?
 assert_eq "0 0 0" "$rc $cleared $(hn_own)" &&
     assert_contains "$rules" "-m state --state RELATED,ESTABLISHED" && test_pass
+
+test_start "hotspot NAT: legacy iptables 1.8.11 missing selector requires valid chain and exact check after add"
+hn_rules
+touch "$HNC_DIR/legacy-check"
+hn_nat apply ap0 rmnet0; rc=$?
+count=$(hn_own)
+hn_nat cleanup; cleared=$?
+assert_eq "0 3 0 0" "$rc $count $cleared $(hn_own)" && test_pass
