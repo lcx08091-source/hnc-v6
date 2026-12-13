@@ -819,23 +819,37 @@ tc_u32_ip_rows() {
 # 地址已不再属于本设备时，先移除本设备旧 IPv4 分类器。不能因 fw
 # 标记仍存在而把 DHCP 重分配后的流量继续送入旧队列。
 tc_filter_u32_clear() {
-    local dev=$1 prio=$2 cid=$3 direction=$4 idx=${5:-} rows h key
+    local dev=$1 prio=$2 cid=$3 direction=$4 idx=$5 rows h key
     rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") || return 1
-    [ -z "$idx" ] || tc_ifindex "$dev" "$idx" || return 1
+    tc_ifindex "$dev" "$idx" || return 1
+    [ "$#" != 6 ] || [ "$rows" = "$6" ] || return 1
     [ -n "$rows" ] || return 0
-    [ -z "$idx" ] || tc_device_class_owned "$dev" "$cid" || return 1
+    tc_device_class_owned "$dev" "$cid" || return 1
     while read -r h key; do
         [ -n "$h" ] || continue
-        [ -z "$idx" ] || tc_ifindex "$dev" "$idx" || return 1
+        tc_ifindex "$dev" "$idx" || return 1
         tc filter del dev "$dev" parent 1: protocol ip pref "$prio" handle "$h" u32 2>/dev/null || return 1
     done <<EOF
 $rows
 EOF
     rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") && [ -z "$rows" ] &&
-        { [ -z "$idx" ] || tc_ifindex "$dev" "$idx"; }
+        tc_ifindex "$dev" "$idx"
 }
+
+# 新匹配被拒或写后未出现时，原地址不再归属该设备，不能退到 fw 后保留误伤。
+# 只在有明确换址来源、代次与旧匹配逐条一致时撤旧，否则保留现场供重放核验。
+tc_u32_rejected_change() {
+    local dev=$1 prio=$2 cid=$3 direction=$4 idx=$5 before=$6 ip=$7
+    tc_save_marker "$HNC_DIR/run/tc_restore_pending" "" || log_error "IPv4 pending marker failed on $dev 1:$cid"
+    if tc_queue_address_needed "$ip" && tc_ifindex "$dev" "$idx"; then
+        tc_filter_u32_clear "$dev" "$prio" "$cid" "$direction" "$idx" "$before" ||
+            log_error "IPv4 stale match unverified on $dev 1:$cid"
+    fi
+    return 14
+}
+
 tc_filter_u32_set() {
-    local dev=$1 prio=$2 ip=$3 cid=$4 direction=$5 idx=${6:-} key rows h addr kept=0 changed=0
+    local dev=$1 prio=$2 ip=$3 cid=$4 direction=$5 idx=$6 key rows before h addr kept=0 changed=0
     key=$(tc_ipv4_key "$ip") || return 2
     rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") || return 2
     if [ "${7:-}" = existing ]; then
@@ -845,16 +859,34 @@ tc_filter_u32_set() {
         tc_device_class_owned "$dev" "$cid" || return 2
     fi
     if ! printf '%s\n' "$rows" | awk -v k="$key" '$2==k{ok=1} END{exit !ok}'; then
-        [ -z "$idx" ] || tc_ifindex "$dev" "$idx" || return 2
-        tc filter add dev "$dev" parent 1: protocol ip prio "$prio" u32 \
-            match ip "$direction" "$ip/32" flowid "1:$cid" 2>/dev/null || return 1
+        before=$rows
+        tc_ifindex "$dev" "$idx" || return 2
+        if ! tc filter add dev "$dev" parent 1: protocol ip prio "$prio" u32 \
+            match ip "$direction" "$ip/32" flowid "1:$cid" 2>/dev/null; then
+            [ -n "$before" ] || return 1
+            tc_u32_rejected_change "$dev" "$prio" "$cid" "$direction" "$idx" "$before" "$ip"
+            return $?
+        fi
         rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") || return 2
-        printf '%s\n' "$rows" | awk -v k="$key" '$2==k{ok=1} END{exit !ok}' || return 2
+        # 写入期间同一 handle 可能被复用。回读除本次新增地址外只能包含已知旧行。
+        if ! printf '%s\n' "$rows" | awk -v k="$key" -v old="$before" '
+            BEGIN{n=split(old,a,"\n");for(i=1;i<=n;i++)seen[a[i]]=1}
+            $2==k{ok++;next}
+            !($0 in seen){bad=1}
+            END{exit (ok!=1 || bad)}'; then
+            [ -n "$before" ] || return 2
+            tc_u32_rejected_change "$dev" "$prio" "$cid" "$direction" "$idx" "$before" "$ip"
+            return $?
+        fi
+        if [ -n "$before" ] && ! { tc_ifindex "$dev" "$idx" && tc_device_class_owned "$dev" "$cid"; }; then
+            tc_save_marker "$HNC_DIR/run/tc_restore_pending" ""
+            return 14
+        fi
     fi
     while read -r h addr; do
         [ -n "$addr" ] || continue
         if [ "$addr" = "$key" ] && [ "$kept" = 0 ]; then kept=1; continue; fi
-        [ -z "$idx" ] || tc_ifindex "$dev" "$idx" || return 2
+        tc_ifindex "$dev" "$idx" || return 2
         tc filter del dev "$dev" parent 1: protocol ip pref "$prio" handle "$h" u32 2>/dev/null || return 2
         changed=1
     done <<EOF
@@ -864,7 +896,7 @@ EOF
         rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") || return 2
         printf '%s\n' "$rows" | awk -v k="$key" '$2==k{ok++} END{exit !(ok==1&&NR==1)}' || return 2
     fi
-    [ -z "$idx" ] || tc_ifindex "$dev" "$idx" || return 2
+    tc_ifindex "$dev" "$idx" || return 2
     return 0
 }
 
@@ -1015,11 +1047,18 @@ ensure_device_class() {
 
     local u32_ok=0 rc=0
     if [ -n "$ip" ] && [ "$ip" != "-" ] && [ "${ip#*:}" = "$ip" ]; then
-        tc_filter_u32_set "$dev" "$prio" "$ip" "$class_id" "$direction" || rc=$?
-        if [ "$rc" = 2 ]; then return 1; fi
+        tc_filter_u32_set "$dev" "$prio" "$ip" "$class_id" "$direction" "$idx" || rc=$?
         [ "$rc" != 0 ] || u32_ok=1
     elif [ "$ip" = - ] || [ "${ip#*:}" != "$ip" ]; then
-        tc_filter_u32_clear "$dev" "$prio" "$class_id" "$direction" || return 1
+        tc_filter_u32_clear "$dev" "$prio" "$class_id" "$direction" "$idx" || rc=2
+    fi
+    if [ "$rc" = 14 ]; then return 14; fi
+    if [ "$rc" = 2 ]; then
+        if [ "${4:-}" = keep_rate ] && tc_queue_address_needed "$ip"; then
+            tc_save_marker "$HNC_DIR/run/tc_restore_pending" ""
+            return 14
+        fi
+        return 1
     fi
     # IFB 的转发先于 PREROUTING，单独 fw 无法证明上传已进入该设备类。
     if [ "$dev" = "$IFB_IFACE" ] && [ "$u32_ok" != 1 ]; then
@@ -1631,7 +1670,7 @@ set_sqm() {
         echo "SQM_APPLY_MODE=unsupported"
         return 66
     fi
-    local down_idx="" up_idx=""
+    local down_idx="" up_idx="" up_kind=""
     if tc_queue_address_needed "$ip"; then
         down_idx=$(tc_ifindex "$iface") || return 14
         up_idx=$(tc_ifindex "$IFB_IFACE") || up_idx=-
@@ -1646,33 +1685,45 @@ set_sqm() {
             return 13
         fi
         ensure_egress_htb_ready "$iface" set_sqm || return 1
-        ensure_device_class "$iface" "$class_id" "$ip" keep_rate || return 1
+        netem_same_port "$iface" "$down_idx" || return 14
+        ensure_device_class "$iface" "$class_id" "$ip" keep_rate || return $?
         if device_sqm_leaf "$iface" "$class_id" on; then
             kind=$LOWLAT_APPLIED
             if uplink_supported_runtime && tc_ifb_path_ready "$iface" &&
+                { [ "$up" = absent ] || netem_same_port "$IFB_IFACE" "$up_idx"; } &&
                 ensure_device_class "$IFB_IFACE" "$class_id" "$ip" keep_rate "$iface" &&
                 device_sqm_leaf "$IFB_IFACE" "$class_id" on; then
-                echo "SQM_APPLY_MODE=on"
-                echo "SQM_QDISC_UP=$LOWLAT_APPLIED"
-            elif tc_queue_address_sync "$IFB_IFACE" "$mark_id" "$class_id" "$ip" "$up" "$up_idx"; then
-                echo "SQM_APPLY_MODE=egress_only"
-            else
+                up_kind=$LOWLAT_APPLIED
+            elif [ "$?" = 14 ] || ! tc_queue_address_sync "$IFB_IFACE" "$mark_id" "$class_id" "$ip" "$up" "$up_idx"; then
                 rc=14
             fi
-            if [ "$rc" = 0 ]; then echo "SQM_QDISC=$kind"; return 0; fi
+            if [ "$rc" = 0 ] && netem_same_port "$iface" "$down_idx" &&
+                { [ "$up" = absent ] || netem_same_port "$IFB_IFACE" "$up_idx"; }; then
+                if [ -n "$up_kind" ]; then
+                    echo "SQM_APPLY_MODE=on"
+                    echo "SQM_QDISC_UP=$up_kind"
+                else
+                    echo "SQM_APPLY_MODE=egress_only"
+                fi
+                echo "SQM_QDISC=$kind"
+                return 0
+            fi
+            rc=14
         else
             rc=67
             echo "SQM_APPLY_MODE=no_aqm"
         fi
     elif tc_queue_address_sync "$iface" "$mark_id" "$class_id" "$ip" "$down" "$down_idx" &&
-        tc_queue_address_sync "$IFB_IFACE" "$mark_id" "$class_id" "$ip" "$up" "$up_idx"; then
+        tc_queue_address_sync "$IFB_IFACE" "$mark_id" "$class_id" "$ip" "$up" "$up_idx" &&
+        netem_same_port "$iface" "$down_idx" && netem_same_port "$IFB_IFACE" "$up_idx"; then
         # 关闭脏状态时，仅还原没有被弱网或单应用策略占用的叶子。
         if [ "$down" != absent ] && ! netem_active "$down" && ! subclasses_own_class "$iface" "$class_id"; then
-            device_sqm_leaf "$iface" "$class_id" off || rc=1
+            netem_same_port "$iface" "$down_idx" && device_sqm_leaf "$iface" "$class_id" off || rc=1
         fi
         if [ "$rc" = 0 ] && [ "$up" != absent ] && ! netem_active "$up" && ! subclasses_own_class "$IFB_IFACE" "$class_id"; then
-            device_sqm_leaf "$IFB_IFACE" "$class_id" off || rc=1
+            netem_same_port "$IFB_IFACE" "$up_idx" && device_sqm_leaf "$IFB_IFACE" "$class_id" off || rc=1
         fi
+        netem_same_port "$iface" "$down_idx" && netem_same_port "$IFB_IFACE" "$up_idx" || rc=14
         if [ "$rc" = 0 ]; then echo "SQM_APPLY_MODE=off"; return 0; fi
     else
         rc=14
@@ -2070,7 +2121,7 @@ tc_apply_device_rate() {
     [ "$dev" != "$IFB_IFACE" ] || direction=up
     if ! gt0 "$mbps"; then tc_reset_rate "$dev" "$cid"; return $?; fi
     if [ "$direction" = down ]; then ensure_egress_htb_ready "$dev" set_limit || return 1; fi
-    ensure_device_class "$dev" "$cid" "$ip" rate "${5:-}" || return 1
+    ensure_device_class "$dev" "$cid" "$ip" rate "${5:-}" || return $?
     args=$(class_args_for "$mbps" "$direction" "$dev") || return 1
     read -r eff rate burst quantum scale fb <<EOF
 $args
@@ -2108,6 +2159,9 @@ set_limit() {
         if uplink_supported_runtime && { tc_ifb_path_ready "$iface" || ensure_ingress_mirred_v1 "$iface"; } &&
             tc_apply_device_rate "$IFB_IFACE" "$cid" "$up" "$ip" "$iface" && tc_ifb_path_ready "$iface"; then
             clear_uplink_police "$iface" "$cid" || return 14
+        elif [ "$?" = 14 ]; then
+            # 旧地址撤销或换址失败不是上行能力不足，不能以降级掩盖待恢复。
+            return 14
         else
             if [ "$(cap_uplink_mode_value)" = police ]; then
                 police_rc=0
@@ -2202,7 +2256,7 @@ delay_apply_leaves() {
             tc_ifindex "$IFB_IFACE" "$fresh" || return 1
         DELAY_UP_IDX=$fresh
     fi
-    ensure_device_class "$iface" "$cid" "$ip" keep_rate "" "$down_idx" || return 1
+    ensure_device_class "$iface" "$cid" "$ip" keep_rate "" "$down_idx" || return $?
     # 升级到双向前需确认 IFB 已 UP、HTB 及来自当前 AP 的重定向都齐备。
     # 上传类别存在且可用时先装上传，再决定下行分配半程或全部 RTT。
     half=$(awk -v d="$delay" 'BEGIN{print int((d+1)/2),int(d/2)}')
@@ -2212,6 +2266,8 @@ delay_apply_leaves() {
         ensure_device_class "$IFB_IFACE" "$cid" "$ip" keep_rate "$iface" "$DELAY_UP_IDX" &&
         set_netem_only "$IFB_IFACE" "$cid" "$ig" "$jitter" "$loss" "$DELAY_UP_IDX"; then
         ifb_ok=1
+    elif [ "$?" = 14 ]; then
+        return 14
     fi
     netem_same_port "$IFB_IFACE" "$DELAY_UP_IDX" || return 1
     if [ "$ifb_ok" = 1 ]; then
