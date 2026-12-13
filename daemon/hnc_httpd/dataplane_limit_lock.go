@@ -166,6 +166,9 @@ func tryReclaimTCActionLock(path string) bool {
 
 	// mkdir 会改变父目录的 mtime，故使用先前保存的时间并重新检查 inode、owner 和存活性。
 	claimPath := filepath.Join(path, "reclaim")
+	if !l.current() {
+		return false
+	}
 	if err := l.Mkdir("reclaim", 0700); err != nil {
 		if os.IsExist(err) && l.current() {
 			reapOldClaim(claimPath)
@@ -202,11 +205,45 @@ func tryReclaimTCActionLock(path string) bool {
 	if err != nil || !os.SameFile(l.id, frozen) {
 		return false
 	}
-	_ = claim.Remove("owner")
-	_ = l.Remove("reclaim")
-	_ = l.Remove("owner")
-	_ = os.Remove(stale)
-	return true
+	if claim.Remove("owner") != nil || l.Remove("reclaim") != nil || l.Remove("owner") != nil {
+		return false
+	}
+	return finishReclaimedTC(l, stale)
+}
+
+// 另一进程可能刚用旧目录句柄执行 mkdirat("reclaim")，随后发现已换代而退出。
+// 只处理本次刚隔离的旧目录及空的并发 claim，绝不清理其他代次或未知内容。
+func finishReclaimedTC(l pinnedDPLock, stale string) bool {
+	for round := 0; round < dpTCLockMaxRounds; round++ {
+		frozen, err := os.Lstat(stale)
+		if err != nil || !os.SameFile(l.id, frozen) {
+			return false
+		}
+		if err := os.Remove(stale); err == nil {
+			return true
+		} else if !os.IsExist(err) {
+			return false
+		}
+		d, err := l.Open(".")
+		if err != nil {
+			return false
+		}
+		names, readErr := d.ReadDir(-1)
+		d.Close()
+		if readErr != nil {
+			return false
+		}
+		if len(names) == 0 {
+			continue
+		}
+		if len(names) != 1 || names[0].Name() != "reclaim" || !names[0].IsDir() {
+			return false
+		}
+		if err := l.Remove("reclaim"); err != nil && !os.IsNotExist(err) {
+			return false
+		}
+	}
+	return false
 }
 
 // 原生变更与 tc_manager/app_qos/app_limits 共享 pid op epoch 协议。

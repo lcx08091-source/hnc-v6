@@ -79,17 +79,37 @@ assert_exit_zero "$?" && \
 mock_teardown
 
 # ═══ apply_app_limits 不得删除默认类 1:9999(十六进制 0x9999)════
+. "$HNC_REPO_ROOT/test/fixtures/tc_app_env.sh"
 test_start "apply_app_limits: 清理应用段 class 时不碰默认类 1:9999"
 mock_setup
+tc_app_bind "$HNC_TEST_DIR" 5 10Mbit
 echo "wlan2" > "$HNC_TEST_DIR/run/active_iface"
-mock_set_stdout tc "class htb 1:1 root rate 1Gbit ceil 1Gbit
-class htb 1:9999 parent 1:1 leaf 9999: prio 0 rate 1Gbit
-class htb 1:9001 parent 1:1 prio 0 rate 5Mbit
-class htb 1:5 parent 1:1 leaf 1005: prio 0 rate 10Mbit"
+# 仅有 1:9001 的号段无法证明 HNC 归属。正向夹具包含实际设备父类、叶子和 fw 签名。
+echo 'class htb 1:9001 parent 1:5 leaf 9001: prio 0 rate 5Mbit ceil 5Mbit' >> "$HNC_DIR/app-tc.classes"
+sed -i '/parent 1:5$/d' "$HNC_DIR/app-tc.leaves"
+echo 'qdisc fq_codel 9001: parent 1:9001' >> "$HNC_DIR/app-tc.leaves"
+echo 'filter protocol all pref 1 fw chain 0 handle 0x04000000/0xfc000000 classid 1:9001' > "$HNC_DIR/app-tc.filters.1:5"
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_limits.sh" >/dev/null 2>&1
-assert_mock_called "class del dev wlan2 classid 1:9001" "应用段 class 应被清理" && \
+assert_exit_zero "$?" && \
+    assert_mock_called "class del dev wlan2 parent 1:5 classid 1:9001" "应用段 class 应被清理" && \
     assert_mock_not_called "classid 1:9999" "默认类 1:9999 绝不能删" && \
-    assert_mock_not_called "classid 1:5" "设备 class 不能删" && test_pass
+    assert_mock_not_called "classid 1:5" "设备 class 不能删" && \
+    assert_not_contains "$(cat "$HNC_DIR/app-tc.classes")" 'class htb 1:9001 ' && \
+    assert_contains "$(cat "$HNC_DIR/app-tc.classes")" 'class htb 1:5 parent 1:1 ' && \
+    assert_contains "$(cat "$HNC_DIR/app-tc.classes")" 'class htb 1:9999 parent 1:1 ' && test_pass
+mock_teardown
+
+test_start "apply_app_limits: 根下无签名的 OEM 1:9001 不属于应用子树"
+mock_setup
+tc_app_bind "$HNC_TEST_DIR" 5 10Mbit
+echo "wlan2" > "$HNC_TEST_DIR/run/active_iface"
+echo 'class htb 1:9001 parent 1:1 prio 0 rate 5Mbit' >> "$HNC_DIR/app-tc.classes"
+al_before=$(cat "$HNC_DIR/app-tc.classes")
+HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_limits.sh" >/dev/null 2>&1
+assert_exit_nonzero "$?" && \
+    assert_mock_not_called "class del dev wlan2" && \
+    assert_mock_not_called "filter del dev wlan2" && \
+    assert_eq "$al_before" "$(cat "$HNC_DIR/app-tc.classes")" "外部类、设备类和默认类必须原样保留" && test_pass
 mock_teardown
 
 # ═══ v6_sync: 地址不变但 tc 上 filter 已丢 → 必须重建 ════════════

@@ -428,42 +428,55 @@ rm -f "$HNC_TEST_DIR/tc-wlan2.leaf"
 echo 20Mbit > "$HNC_TEST_DIR/tc-wlan2.rate"
 echo "wlan2 5" > "$HNC_TEST_DIR/run/app_qos.state"
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_qos.sh" teardown wlan2 5 >/dev/null 2>&1
-assert_mock_called "parent 1:5 handle 1005:" "显式 teardown 无 app_limits 时必须补回 1:5 默认叶子" || { mock_teardown; true; }
+assert_mock_called "parent 1:5 handle 1005:" "显式 teardown 无 app_limits 时必须补回 1:5 默认叶子" && test_pass
+mock_teardown
 
-if [ -n "$MOCK_BIN_DIR" ]; then
-    # 模拟 run/app_limits.tree 状态文件丢失, 仅内核存在 1:9001 / 1:9e05 parent 1:5
-    : > "$MOCK_LOG"
-    rm -f "$HNC_TEST_DIR/run/app_limits.tree" "$HNC_TEST_DIR/run/app_limits.devs" "$HNC_TEST_DIR/run/app_qos.state"
-    rm -f "$HNC_TEST_DIR/tc-wlan2.leaf"
-    cat > "$HNC_TEST_DIR/tc-wlan2.classes" <<'EOF'
+test_start "v5.40 W4-B04: 丢失应用状态文件后由内核签名精确恢复父类叶子"
+mock_setup
+v540_seed_al
+tc_app_bind "$HNC_TEST_DIR" 5 20Mbit
+sed -i '/parent 1:5$/d' "$HNC_DIR/app-tc.leaves"
+cat >> "$HNC_DIR/app-tc.classes" <<'EOF'
 class htb 1:9001 parent 1:5 prio 0 rate 4000Kbit ceil 4000Kbit
 class htb 1:9e05 parent 1:5 prio 2 rate 16000Kbit ceil 20Mbit
 EOF
-    : > "$HNC_TEST_DIR/data/app_limits.flat"
+cat > "$HNC_DIR/app-tc.filters.1:5" <<'EOF'
+filter protocol all pref 1 fw chain 0 handle 0x04000000/0xfc000000 classid 1:9001
+filter protocol all pref 9 u32 chain 0 fh 802::800 order 2048 key ht 802 bkt 0 flowid 1:9e05 not_in_hw
+ match 00000000/00000000 at 0
+EOF
+: > "$HNC_TEST_DIR/data/app_limits.flat"
+assert_file_not_exists "$HNC_DIR/run/app_limits.tree" && assert_file_not_exists "$HNC_DIR/run/app_limits.devs" &&
     HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_limits.sh" >/dev/null 2>&1
-    assert_mock_called "class del dev wlan2 classid 1:9001" && \
-    assert_mock_called "class del dev wlan2 classid 1:9e05" && \
-    assert_mock_called "parent 1:5 handle 1005:" "状态文件缺失时必须从内核子类 parent 1:5 反推并补回默认叶子" || { mock_teardown; true; }
-fi
+assert_exit_zero "$?" &&
+    assert_mock_called "class del dev wlan2 parent 1:5 classid 1:9001" &&
+    assert_mock_called "class del dev wlan2 parent 1:5 classid 1:9e05" &&
+    assert_mock_called "parent 1:5 protocol all pref 9 handle 802::800 u32" &&
+    assert_mock_called "parent 1:5 handle 1005:" "状态文件缺失时必须从内核子类 parent 1:5 反推并补回默认叶子" &&
+    assert_contains "$(cat "$HNC_DIR/app-tc.leaves")" "1005: parent 1:5" &&
+    assert_not_contains "$(cat "$HNC_DIR/app-tc.classes")" "parent 1:5 " && test_pass
+mock_teardown
 
-if [ -n "$MOCK_BIN_DIR" ]; then
-    # 模拟短暂持有 tc_action.lock (300ms 后释放), 验证 ensure_class 退避重试成功不报 exit 12
-    rm -f "$HNC_TEST_DIR/tc-wlan2.leaf"
-    : > "$MOCK_LOG"
-    mkdir -p "$HNC_TEST_DIR/run/tc_action.lock"
-    echo "$$ set_limit $(date +%s)" > "$HNC_TEST_DIR/run/tc_action.lock/owner"
-    (
-        usleep 300000 2>/dev/null || sleep 1
-        rm -rf "$HNC_TEST_DIR/run/tc_action.lock" 2>/dev/null
-    ) &
-    HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/tc_manager.sh" ensure_class wlan2 5 192.168.43.55 >/dev/null 2>&1
-    _ec_rc=$?
-    wait 2>/dev/null
-    assert_eq "0" "$_ec_rc" "ensure_class 遇短暂锁竞争应重试成功而非 exit 12" && \
-    assert_mock_called "parent 1:5 handle 1005:" && \
-    test_pass
-    mock_teardown
-fi
+test_start "v5.40 W4-B04: ensure_class 对短时 TC 锁竞争执行有界退避"
+mock_setup
+v540_seed_al
+tc_app_bind "$HNC_TEST_DIR" 5 20Mbit
+sed -i '/parent 1:5$/d' "$HNC_DIR/app-tc.leaves"
+mkdir -p "$HNC_TEST_DIR/run/tc_action.lock"
+echo "$$ set_limit $(date +%s)" > "$HNC_TEST_DIR/run/tc_action.lock/owner"
+(
+    usleep 300000 2>/dev/null || sleep 1
+    rm -f "$HNC_TEST_DIR/run/tc_action.lock/owner"
+    rmdir "$HNC_TEST_DIR/run/tc_action.lock"
+) &
+_ec_owner=$!
+HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/tc_manager.sh" ensure_class wlan2 5 192.168.43.55 >/dev/null 2>&1
+_ec_rc=$?
+wait "$_ec_owner"
+assert_eq "0" "$_ec_rc" "ensure_class 遇短暂锁竞争应重试成功而非 exit 12" &&
+    assert_mock_called "parent 1:5 handle 1005:" &&
+    assert_contains "$(cat "$HNC_DIR/app-tc.leaves")" "1005: parent 1:5" && test_pass
+mock_teardown
 
 # ═══ 13. Wave 4 [RISK-02/03/04]: offload_guard 死锁回收、cleanup_tc 5301..7400 清理与 gate_lock 重入安全 ═══
 test_start "v5.40 W4-RISK: offload_guard.lock 死 PID 回收、cleanup_tc 清理 5301..7400 及 gate_lock 重入不误删父锁"

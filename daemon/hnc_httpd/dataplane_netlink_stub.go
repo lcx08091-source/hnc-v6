@@ -1063,13 +1063,11 @@ func hasActiveAppLimitsState(hncDir string) bool {
 	return false
 }
 
-func markAppLimitsDirtyIfNeeded(hncDir string) {
+func markAppLimitsDirtyIfNeeded(hncDir string) error {
 	if !hasActiveAppLimitsState(hncDir) {
-		return
+		return nil
 	}
-	runDir := filepath.Join(hncDir, "run")
-	_ = os.MkdirAll(runDir, 0o755)
-	_ = os.WriteFile(filepath.Join(runDir, "app_limit.dirty"), []byte("1\n"), 0o644)
+	return triggerAppLimitApply(hncDir)
 }
 
 func deviceHasNonDelaySecondaryOwner(hncDir, iface, mac string, mid int) bool {
