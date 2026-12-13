@@ -170,6 +170,8 @@ Set-Cookie: hnc_token=<TokenID>.<Secret>; Path=/; Max-Age=2592000; HttpOnly; Sec
 
 ### 2.1 GET `/api/devices` — 设备列表(合并视图)
 
+RC3 对没有逐行 `last_seen` 的旧设备表使用 90 秒在线窗口。文件时间超前超过 5 秒也无效。过期的在线声明不再提供实时地址或作为清理依据，保留历史计数。共享内存、DPI 和邻居表可独立提供新证据。设备表与规则表中的重复 JSON 键会使该次读取不可用。模拟行不能授权真实限速或计入真实设备配额。修复损坏的规则按已有备份恢复逻辑处理，没有可靠副本时保留原始的重名配置。
+
 通过鉴权后，无参数请求返回 200。先检查 `devices_available` 和 `rules_available`。设备或规则暂不可用时保留上一次可用列表，暂停清理等写操作。响应中附带的部分数据仅用于诊断。应用控制分别看 `app_controls_available` 和 `app_controls_sync_pending`。
 
 - `data/devices.json` 是看门狗写入的观测表。`data/rules.json` 保存控制目标，`data/device_names.json` 中的手动名优先于自动识别。读缓存按文件身份、时间和大小复核。当前 DPI 共享内存和只读邻居补充数据可以参与合并，重复读取同一份证据不能使其续期。
@@ -240,14 +242,20 @@ Set-Cookie: hnc_token=<TokenID>.<Secret>; Path=/; Max-Age=2592000; HttpOnly; Sec
 | `rule_clear` | `mac` | 小写 MAC | `apply_device_rule.sh clear <mac>` | `"limit cleared"` |
 | `bl_add` | `mac` | 小写 MAC + 受保护 MAC 检查 | `apply_device_rule.sh bl_add <mac>` | `"blacklisted"` |
 | `bl_del` | `mac` | 小写 MAC | `apply_device_rule.sh bl_del <mac>` | `"removed from blacklist"` |
-| `delay_set` | `mac`、`delay_ms`、`jitter_ms`、`loss_pct` **全部必填** | `delay_ms`/`jitter_ms`:纯数字 0–5000(毫秒);`loss_pct`:`^[0-9]+(\.[0-9]+)?$` 且 0–100(百分比) | 有任一非零且 capabilities 明确 `tc_htb=false` 或 `tc_netem=false` → `unsupported`。流程:`device_detect.sh iface` → `json_set.sh device_get <mac> mark_id`(无则 `apply_device_rule.sh alloc_mid <mac>`)→ `tc_manager.sh set_delay <iface> <mid> <delay> <jitter> <loss> <当前ip>`(失败且是新分配的 mid 会回滚 `iptables_manager.sh unmark` + `json_set.sh device <mac> mark_id 0`)→ `hnc_ipc OFFLOAD_NOTIFY_LIMIT <mac> 1` → `json_set_batch.sh device <mac> delay_enabled true delay_ms … jitter_ms … loss_pct …` | `"delay injected"` |
-| `delay_clear` | `mac` | 小写 MAC | 若设备还有正限速:`tc_manager.sh set_delay <iface> <mid> 0 0 0 <ip>`;否则 `tc_manager.sh remove` + `iptables_manager.sh unmark` + offload 通知 0。最后批量写 `delay_enabled=false, delay_ms=0, jitter_ms=0, loss_pct=0`。无 mark_id 时直接 OK | `"delay cleared"` 或 `"already cleared (no mid)"` |
-| `rule_sqm` | `mac`、`enabled` | `enabled` 接受 `true/1/on/yes` 或 `false/0/off/no/""`(空=false) | 开启且 `tc_htb=false` → `unsupported`。`device_detect.sh iface` → 取/分配 mark_id(关闭且无 mid 时只写 flag)→ `tc_manager.sh set_sqm <iface> <mid> on\|off <ip>` → `json_set.sh device <mac> sqm_enabled true\|false` | `"sqm=true mac=…"` / `"sqm off (no class)"` |
+| `delay_set` | `mac`、`delay_ms`、`jitter_ms`、`loss_pct` | 真实设备的延迟为 0–10000 整数毫秒，抖动为 0–5000 整数毫秒，丢包为 0–100 的十进制百分比。三个数值全为零时按清除处理 | 检查父类占用、HTB 和 netem 能力，锁内核对当前设备与接口，按方向设置并读回，再保存目标 | 双向须看 `steps.down` 和 `steps.up`。仅下行返回 `partial`，上行显示 `unsupported` |
+| `delay_clear` | `mac` | 无标记时仍清零已保存的弱网参数 | 有限速、SQM 或应用子队列时保留父类，核验弱网解除并按需重挂 SQM。没有其他使用者时再核对移除及解除打标 | 完成为 `applied`。涉及其他队列的部分成功须核实相应步骤 |
+| `rule_sqm` | `mac`、`enabled` | 开启接受 `true/1/on/yes`，关闭接受 `false/0/off/no` 或空值 | 检查应用队列冲突。弱网占用时只保存 SQM 偏好，清除弱网后再启用 | 等待返回 `pending_sync`。实际队列按方向核验，双向确认为 `verified`，仅下行为 `partial` |
 | `device_rename` | `mac`,`name`(可空) | `mac` 接受 `aa:bb…` 或 `aa-bb-…`,大小写均可(保存为小写冒号);`name` trim 后 ≤32 **字节**、无控制字符;空串 = 删除手动名 | 进程内互斥 + 读改写 `$HNC/data/device_names.json`(紧凑 JSON,tmp+rename)。文件损坏 → `read failed` 且**不覆盖** | `"set aa:… -> \"名字\""` / `"cleared name for …"` / `"no manual name set; nothing to clear"` |
 | `whitelist_set` | `enabled` | 仅 `"true"`/`"false"` | `json_set.sh top whitelist_mode <v>`(只写 JSON,生效依赖 watchdog/iptables 同步) | 无 detail |
 | `refresh` | — | — | `device_detect.sh scan` | 脚本 stdout |
 | `cleanup_rules` | — | — | `cleanup.sh rules`(60s 超时) | 无 detail |
 | `cleanup_offline_confirmed` | 必传 `targets`、`revision`，可选 `include_rules` | 见下文 | 仅勾选撤销时逐台调用 `./bin/cleanup_offline_devices.sh` | 检查 `ok`、`status`、`steps.cleanup` 和 `detail` |
+
+**弱网和低延迟的超时与恢复**
+
+RC3 对上述三个操作保留 120 秒 HTTP 写入时限。取得操作锁后，命令阶段共用 96 秒。弱网首次下发单步至多 45 秒。新分配设备标记、需要预留 SQM 恢复或只清除弱网参数时，单步至多 35 秒。补偿前扣除 SQM 等后续步骤需要的时间，按剩余时间为恢复预留 20–40 秒。普通单步和后台逐口重放的单次队列命令仍为 20 秒。若剩余时间不够完整执行并回收下一条命令，就停止派发。收到 `tc_busy` 或请求超时时应先读回设备、规则和状态，不自动重复发送。
+
+`verified` 仅反映已核实的队列回执，实际 RTT、丢包和吞吐需另测。`steps.rollback=compensated` 表示已核实恢复，`rollback=failed` 或待同步时不能推断原队列已恢复。应重新获取配置与两侧实际队列，核实标记和当前接口后再修复。地址表不可用、地址换主和 IPv6 单栈须分别处理。无法证明上行路径时不显示双向成功。
 
 **手动清理离线设备**
 
