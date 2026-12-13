@@ -129,7 +129,8 @@ _check_daily_rollup() {
 # 0b. 对齐 HNC_STATS 的 per-IP 计数规则(rc46)
 # ═══════════════════════════════════════════════════════════════
 if [ -z "$HNC_TEST_MODE" ] && [ -x "$IPT_MGR" ]; then
-    sh "$IPT_MGR" ensure_stats_online >/dev/null 2>&1 || { log "ERROR: stats rules unavailable"; exit 1; }
+    # 外部工具可能启动独立的超时监视器，原始采样锁只由写入器持有。
+    sh "$IPT_MGR" ensure_stats_online 8>&- >/dev/null 2>&1 || { log "ERROR: stats rules unavailable"; exit 1; }
 fi
 
 # ═══════════════════════════════════════════════════════════════
@@ -143,7 +144,7 @@ _stats_map_version() {
     done
 }
 map_version=$(_stats_map_version) || exit 1
-stats_out=$(_run_stats_all 2>/dev/null) || { log "ERROR: stats_all failed"; exit 1; }
+stats_out=$(exec 8>&-; _run_stats_all 2>/dev/null) || { log "ERROR: stats_all failed"; exit 1; }
 if [ -z "$stats_out" ]; then
     _check_daily_rollup 0 || exit 1
     exit 0

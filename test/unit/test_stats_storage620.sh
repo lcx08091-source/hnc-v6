@@ -133,6 +133,19 @@ if stats620_rejected sample && stats620_rejected rollup "$mid" &&
     rm "$st/tools/flock" && stats620_call sample && [ "$(wc -l < "$raw")" -eq 3 ]; then test_pass
 else test_fail "获取锁失败后仍写入，rc=$sr"; fi
 
+test_start "外部计数器及其超时监视器不得继承原始采样锁"
+stats620_seed
+printf '#!%s\nexit 0\n' "$HNC_TEST_SH" > "$st/tools/flock"
+chmod +x "$st/tools/flock"
+cat > "$st/reader" <<'READER'
+[ ! -e "/proc/$$/fd/8" ] || exit 5
+cat "$HNC_DIR/in"
+READER
+STATS620_CMD="sh $st/reader"
+if stats620_call sample && [ -f "$st/run/stats_raw.lock" ] && stats620_call sample &&
+    [ "$(wc -l < "$raw")" -eq 2 ]; then test_pass
+else test_fail "计数器仍带着锁句柄或快速续采被阻塞"; fi
+
 test_start "聚合器返回部分内容后失败时不得覆盖历史或裁剪原始计数"
 stats620_seed
 stats620_raw
