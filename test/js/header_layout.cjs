@@ -45,6 +45,20 @@ async function check(page,html) {
           const box=title.getBoundingClientRect();
           if (!preview && getComputedStyle(header).paddingLeft==='60px' && innerWidth<=600) throw Error('预览覆盖样式仍有效');
           const info=[glass,preview?'预览':'生产样式',name,hidden?'无信号':'有信号'];
+          if (preview) {
+            header.classList.remove('hs-on');
+            header.style.setProperty('--st',0);
+            const r=mode.getBoundingClientRect(), css=getComputedStyle(mode);
+            if (r.width<36 || r.height<12 || +css.opacity<0.9 || css.visibility!=='visible' ||
+                mode.scrollWidth>mode.clientWidth || r.left<0 || r.right>innerWidth)
+              failures.push([...info,'首屏演示标识不可见']);
+            for(const child of header.querySelectorAll('.hbtn, #sig-pill, .brand')) {
+              const c=child.getBoundingClientRect();
+              if(c.width&&c.right>r.left&&c.left<r.right)failures.push([...info,'演示标识遮挡',child.id||'brand']);
+            }
+            header.classList.add('hs-on');
+            header.style.setProperty('--st',1);
+          }
           if (box.width<29 || title.scrollWidth>title.clientWidth || Math.abs((box.left+box.right-innerWidth)/2)>1)
             failures.push([...info,'标题截断或偏移']);
           for (const child of header.querySelectorAll('.hbtn, #sig-pill, .brand')) {
@@ -58,13 +72,44 @@ async function check(page,html) {
         }
         if (preview && mode.textContent!=='演示数据') failures.push([glass,'缺少预览标识']);
       }
+      // 预览角标仅适用于预览。关闭其专用样式，用实际设备卡验证混合列表中的模拟标签。
+      demoStyle.disabled=true;
+      const sample={...S.devices[0],sim:true,blocked:false,limitOn:true,down:10,sqm:false,appQos:true,name:'测试用模拟设备'};
+      const list=document.getElementById('dev-list');
+      for(const source of ['devicesStale','rulesStale']) {
+        S[source]=true;
+        S.open[sample.mac]=true;
+        S.busy[sample.mac]=true;
+        list.innerHTML=devCard(sample);
+        const title=list.querySelector('.dev-h');
+        const labels=Array.from(title.querySelectorAll('.badge'));
+        const text=labels.map(x=>x.textContent);
+        if(!text.includes('模拟')||!text.includes('缓存')||text.length!==2) failures.push([source,'缓存标记错误',text]);
+        const parent=title.getBoundingClientRect();
+        for(const item of labels){
+          const r=item.getBoundingClientRect(),css=getComputedStyle(item);
+          if(!r.width||!r.height||css.visibility!=='visible'||+css.opacity<0.9||r.left<parent.left||r.right>parent.right)
+            failures.push([source,'标签不可见',item.textContent]);
+        }
+        if(!title.innerText.includes('待刷新')) failures.push([source,'过期速率仍可见']);
+        if(!wide()){
+          if(!list.innerText.includes('这是模拟设备'))failures.push([source,'展开模拟警告缺失']);
+          if(!list.querySelector('[data-cc-tog="sqm"]:disabled'))failures.push([source,'冲突时仍可开启 SQM']);
+          for(const action of ['apply-limit','clear-limit','apply-delay','clear-delay']){
+            if(!list.querySelector('[data-act="'+action+'"]:disabled'))failures.push([source,'设备忙但按钮可用',action]);
+          }
+        }
+        S[source]=false;
+        delete S.busy[sample.mac];
+        delete S.open[sample.mac];
+      }
       return failures;
     });
-    if (results.length) bad.push({width, count:results.length, examples:results.slice(0,2)});
+    if (results.length) bad.push({width, count:results.length, examples:results.slice(0,3)});
   }
   assert.deepEqual(errors,[]);
   assert.equal(bad.length,0,JSON.stringify(bad));
-  console.log('PASS 生产样式与预览顶栏，液态与磨砂玻璃，18 种宽度，长短标题与有无信号');
+  console.log('PASS 生产样式与预览顶栏，液态与磨砂玻璃，18 种宽度，长短标题与有无信号，模拟与缓存标识及忙态保护');
 }
 
 async function main() {
