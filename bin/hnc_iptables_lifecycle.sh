@@ -419,6 +419,25 @@ _hncip_same_clients() {
     [ -z "$_HC_SOURCE" ]
 }
 
+_hncip_neighbors6() {
+    local iface=$1
+    case "$iface" in ''|-*|*[!a-zA-Z0-9_.:-]*) return 1 ;; esac
+    if ! "${IP_BIN:-ip}" -6 neigh show dev "$iface" > "$_HC_TMP/v6.neigh" 2>/dev/null; then
+        "${IP_BIN:-ip}" neigh show dev "$iface" > "$_HC_TMP/v6.neigh" 2>/dev/null || return 1
+    fi
+    awk -v dev="$iface" '
+        $1~/^[0-9a-fA-F:]+$/ && $1~/:/ && $NF !~ /^(FAILED|INCOMPLETE)$/ {
+            ip=tolower($1)
+            if (ip~/^(fe[89ab][0-9a-f]:|ff|::$|::1$)/) next
+            mac=""; iface=""
+            for (i=2;i<NF;i++) {
+                if ($i=="lladdr") mac=tolower($(i+1))
+                if ($i=="dev") iface=$(i+1)
+            }
+            if ((iface=="" || iface==dev) && length(mac)==17 && mac~/^[0-9a-f:]+$/) print mac,ip
+        }' "$_HC_TMP/v6.neigh" > "$_HC_TMP/live6"
+}
+
 # 仅在恢复已有动态策略时加载权威配置。文件缺失或不合法时拒绝按空配置清表。
 _hncip_load_policy() {
     local parser="$HNC_DIR/bin/tc_restore_plan.sh" rc=0
@@ -430,10 +449,7 @@ _hncip_load_policy() {
         { log "invalid firewall policy snapshot"; return 1; }
     : > "$_HC_TMP/live6" || return 1
     if [ -n "$_HC_IFACE" ] && grep -qE '^-A HNC_MARK -d [0-9a-fA-F:]+:' "$_HC_TMP/v6.mangle" 2>/dev/null; then
-        ip -6 neigh show dev "$_HC_IFACE" > "$_HC_TMP/v6.neigh" 2>/dev/null || return 1
-        awk '$1 ~ /^[0-9a-fA-F:]+$/ && $NF !~ /^(FAILED|INCOMPLETE)$/ {
-            for (i=2;i<NF;i++) if ($i=="lladdr") print tolower($(i+1)), tolower($1)
-        }' "$_HC_TMP/v6.neigh" >> "$_HC_TMP/live6" || return 1
+        _hncip_neighbors6 "$_HC_IFACE" || return 1
     fi
     return 0
 }
@@ -492,13 +508,15 @@ _hncip_dynamic_plan() {
             if (mac!="" && !mac_ok(mac)) next
             if (ip!="" && !ip_ok(ip) && !(ip~/^[0-9a-f:]+$/ && ip~/:/)) next
             key=canon_ip6(ip)
-            owner=(key in conflict)?"":holder[key]
+            owner=((key in conflict) || !(key in holder))?"":holder[key]
             if ($2=="HNC_MARK" && target=="MARK" && slot~/^0x[89abcdef][0-9a-f]0000$/) {
                 if (mac!="" && !side) {kind="mark_mac";keep=(mark[mac]==slot)}
                 if (mac!="" && side=="-s") {kind="mark_src";keep=(mark[mac]==slot && mac==owner)}
                 if (mac=="" && side=="-d") {
                     kind="mark_dst"
                     keep=(owner!="" && bymark[slot]==owner)
+                    # 临时 IPv6 地址轮换由 v6_sync 的同代快照维护宽限。可证实换主时仍立即删除。
+                    if (ip~/:/ && !(key in holder) && bymark[slot]!="") keep=1
                 }
             } else if ($2=="HNC_CTRL" && (target=="DROP" || target=="REJECT")) {
                 if (mac!="" && !side) {
@@ -700,6 +718,47 @@ _hncip_device_plan() {
         }' "$_HC_TMP/live" "$_HC_TMP/items"
 }
 
+# 仅识别完整设备位掩码的目的地址/源 MAC 配对。使用当前归属核实换绑，拒绝按 mark 前缀猜测。
+_hncip_stale_addresses() {
+    local cmd=$1 mac=$2 mark=$3 family=$4 ip=$5 slot file="$_HC_TMP/current" neighbors=/dev/null
+    slot=$(printf '0x%x' "$mark") || return 1
+    _hncip_run "$cmd" mangle -S HNC_MARK > "$file" || return 1
+    _hncip_dynamic_plan "$file" 1 > "$file.selectors" || return 1
+    [ "$family" != v6 ] || neighbors="$_HC_TMP/live6"
+    awk -v slot="$slot" -v mac="$mac" -v ip="$ip" -v family="$family" \
+        -v live="$neighbors" -v verified="$_HC_SOURCE" "$_IPT_IP6_CANON_AWK"'
+        FILENAME==live {
+            addr=canon_ip6($2)
+            if ((addr in holder) && holder[addr]!=$1) conflict[addr]=1
+            holder[addr]=$1
+            next
+        }
+        family=="v4" && $1=="mark_src" && $2==mac && $4==slot && $3!=ip {print}
+        $1=="mark_dst" {
+            if (family=="v4") {
+                if ($4==slot && $3!=ip) print
+                else if (verified!="" && $3==ip && $4!=slot) print
+                next
+            }
+            addr=canon_ip6($3)
+            if (!(addr in holder)) next
+            if ($4==slot && (conflict[addr] || holder[addr]!=mac)) print
+            else if ($4!=slot && !conflict[addr] && holder[addr]==mac) print
+        }' "$neighbors" "$file.selectors"
+}
+
+_hncip_gc_addresses() {
+    local cmd=$1 plan="$_HC_TMP/stale" kind owner addr slot pending
+    _hncip_stale_addresses "$@" > "$plan" || return 1
+    [ -s "$plan" ] || return 0
+    while read -r kind owner addr slot; do
+        _hncip_delete "$cmd" mangle "$kind" "$owner" "$addr" "$slot" 2>/dev/null ||
+            log "stale $kind remove failed, verifying"
+    done < "$plan"
+    pending=$(_hncip_stale_addresses "$@") || return 1
+    [ -z "$pending" ] || { log "stale device addresses remain"; return 1; }
+}
+
 # 旧设备的 MAC-only 重放没有地址证据。新设备已占用该槽时，不能回收它的下行规则。
 _hncip_slot_available() {
     local mac=$1 slot cmd file="$_HC_TMP/slot"
@@ -786,6 +845,8 @@ hnc_ipt_device_update() {
     if [ "$action" = unmark ] && [ ! -e "$_HC_TMP/reused" ] &&
         { [ -f "$HNC_DIR/run/v6/$mac" ] || grep -q '^v6 mark_' "$plan"; }; then
         sh "$HNC_DIR/bin/v6_sync.sh" clear "$mac" || return $?
+        # v6_sync 已核验并回收其拥有的目标地址，不再重复操作已消失的条目。
+        _hncip_device_plan "$table" "$mac" "$slot" "$ips" "$retain" > "$plan" || return 1
     fi
     [ -s "$plan" ] || return 0
     # 先删除无 MAC 的地址，再复核。失败时保留源地址与 MAC 的对应关系，下一轮仍能重试。

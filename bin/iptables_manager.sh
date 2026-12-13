@@ -313,54 +313,26 @@ function canon_ip6(raw,    s, hal, nl, nr, L, R, z, out, i, h) {
 '
 
 _sync_v6_dst_marks_for_mac() {
-    local mac=$1 mark=$2 mark_id=${3:-0}
+    local mac=$1 mark=$2
     [ -n "$mac" ] && [ -n "$mark" ] || return 0
     ipv6_mangle_ok || return 0
-    local iface _n6_raw _want6 _cur6 _mark_short _old6 _a6
+    local iface _want6 _a6
     iface="${HNC_IPT_IFACE:-}"
     [ -n "$iface" ] || iface=$(sed -n 's/^ACTIVE://p' "$HNC_DIR/run/hnc_state" 2>/dev/null | head -n 1 | tr -d ' \t\r\n')
     [ -n "$iface" ] || iface=$(cat "$HNC_DIR/run/iface.cache" 2>/dev/null | head -n 1 | tr -d ' \t\r\n')
     [ -n "$iface" ] || iface=$(cat "$HNC_DIR/run/active_iface" 2>/dev/null | head -n 1 | tr -d ' \t\r\n')
     [ -n "$iface" ] || [ -n "${HNC_TEST_MODE:-}" ] || iface=$(sh "$HNC_DIR/bin/device_detect.sh" iface 2>/dev/null | tr -d ' \t\r\n')
     [ -n "$iface" ] || return 0
-    if ! _n6_raw=$(ip -6 neigh show dev "$iface" 2>/dev/null) || { [ -z "$_n6_raw" ] && [ -z "${HNC_TEST_MODE:-}" ]; }; then
-        _n6_raw=$(ip neigh show dev "$iface" 2>/dev/null)
-    fi
-    _want6=$(printf '%s\n' "$_n6_raw" | awk -v m="$mac" '
+    _hncip_neighbors6 "$iface" || return 1
+    _hncip_gc_addresses "$IP6T" "$mac" "$mark" v6 - || return 1
+    _want6=$(awk -v mac="$mac" "$_IPT_IP6_CANON_AWK"'
         {
-            line = tolower($0); mc = tolower(m)
-            if (index(line, mc) > 0 && $1 ~ /:/ && tolower($1) !~ /^(fe80:|ff)/ && $1 != "::1" && $1 != "::") {
-                st = toupper($NF)
-                if (st != "FAILED" && st != "INCOMPLETE") print tolower($1)
-            }
-        }' | sort -u)
-    [ -n "$_want6" ] || return 0
-    _mark_short=$(printf '0x%x' $(( 0x00800000 | (mark_id << 16) )))
-    _cur6=$($IP6T -t mangle -S HNC_MARK 2>/dev/null) || return 1
-    if [ -n "$_cur6" ]; then
-        for _old6 in $(printf '%s\n' "$_cur6" | awk -v mk="$mark" -v mks="$_mark_short" -v want="$_want6" "$_IPT_IP6_CANON_AWK"'
-            BEGIN {
-                n = split(want, wa, "\n")
-                for (i = 1; i <= n; i++) if (wa[i] != "") wset[canon_ip6(wa[i])] = 1
-            }
-            $1 == "-A" && $2 == "HNC_MARK" {
-                hm = 0; hk = 0; d = ""
-                for (i = 3; i <= NF; i++) {
-                    if ($i == "--mac-source") hm = 1
-                    if ($i == "--set-xmark" || $i == "--set-mark") {
-                        t = tolower($(i+1))
-                        if (index(t, tolower(mk)) == 1 || index(t, tolower(mks)) == 1) hk = 1
-                    }
-                    if ($i == "-d") d = $(i+1)
-                }
-                if (!hm && hk && d != "") {
-                    cd = canon_ip6(d)
-                    if (!(cd in wset)) print d
-                }
-            }' | sort -u); do
-            ipt_del_all "$IP6T" -t mangle -D HNC_MARK -d "$_old6" -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}"
-        done
-    fi
+            key=canon_ip6($2)
+            if ((key in owner) && owner[key]!=$1) conflict[key]=1
+            owner[key]=$1; ip[key]=$2
+        }
+        END {for (key in owner) if (!conflict[key] && owner[key]==mac) print ip[key]}
+    ' "$_HC_TMP/live6") || return 1
     for _a6 in $_want6; do
         _ipt_ensure "$IP6T" mangle HNC_MARK -A -d "$_a6/128" \
             -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}" || return 1
@@ -371,15 +343,15 @@ _sync_v6_dst_marks_for_mac() {
 _ipt_ensure() {
     local cmd=$1 table=$2 chain=$3 op=$4 rc=0
     shift 4
-    $cmd -t "$table" -C "$chain" "$@" >/dev/null 2>&1 || rc=$?
+    _hncip_run "$cmd" "$table" -C "$chain" "$@" >/dev/null 2>&1 || rc=$?
     [ "$rc" != 0 ] || return 0
     [ "$rc" = 1 ] || return 1
     if [ "$op" = -I ]; then
-        $cmd -t "$table" -I "$chain" 1 "$@" || return 1
+        _hncip_run "$cmd" "$table" -I "$chain" 1 "$@" || return 1
     else
-        $cmd -t "$table" -A "$chain" "$@" || return 1
+        _hncip_run "$cmd" "$table" -A "$chain" "$@" || return 1
     fi
-    $cmd -t "$table" -C "$chain" "$@" >/dev/null 2>&1 ||
+    _hncip_run "$cmd" "$table" -C "$chain" "$@" >/dev/null 2>&1 ||
         { log "$cmd $table $chain write not verified"; return 1; }
 }
 
@@ -412,7 +384,7 @@ mark_device() {
     ipv6_mangle_ok || [ "$IPV6_OK" = 0 ] || { log "cannot verify IPv6 mangle"; return 1; }
     if [ "$ip" = "-" ]; then _hncip_slot_available "$mac" "$mark" || return 1; fi
     log "Marking $ip ($mac) mark=${mark}/${DEV_MARK_MASK}"
-    _gc_stale_ips_for_mac "$mac" "$mark" "$ip" "$mark_id" || return 1
+    _hncip_gc_addresses "$IPT" "$mac" "$mark" v4 "$ip" || return 1
 
     if [ "$ip" != "-" ]; then
         _ipt_ensure "$IPT" mangle HNC_MARK -A -s "$ip" -m mac --mac-source "$mac" \
@@ -429,58 +401,8 @@ mark_device() {
             -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}" || return 1
         _ensure_v4_stats_ip "$ip" || log "stats rule unavailable for $ip"
     fi
-    _sync_v6_dst_marks_for_mac "$mac" "$mark" "$mark_id" || return 1
+    _sync_v6_dst_marks_for_mac "$mac" "$mark" || return 1
     echo "$mark"
-}
-
-# ═══════════════════════════════════════════════════════════════
-# v3.4.11 P1-4: GC 陈旧 IP 规则
-# 参数: mac (xx:xx:xx:xx:xx:xx) / mark (0x800001 格式) / current_ip (跳过的当前 IP)
-# 行为: 扫描 HNC_MARK，统计规则由 ensure_stats_online 单独回收。
-# ═══════════════════════════════════════════════════════════════
-_gc_stale_ips_for_mac() {
-    local mac=$1 mark=$2 cur_ip=$3 mark_id=${4:-0}
-    local stale_ips ip_line mark_short
-    mark_short=$(printf '0x%x' $(( 0x00800000 | (mark_id << 16) )))
-
-    ip_line=$($IPT -t mangle -S HNC_MARK 2>/dev/null) || return 1
-    stale_ips=$(printf '%s\n' "$ip_line" | awk -v m="$mac" -v mk="$mark" -v mks="$mark_short" '
-        function strip_cidr(ip) { sub(/\/32$/, "", ip); return ip }
-        {
-            has_mac = 0; has_mark = 0; src_ip = ""; dst_ip = ""
-            for (i = 1; i <= NF; i++) {
-                if ($i == "--mac-source" && tolower($(i+1)) == tolower(m)) has_mac = 1
-                if ($i == "--set-xmark" || $i == "--set-mark") {
-                    tok = tolower($(i+1))
-                    if (index(tok, tolower(mk)) == 1 || index(tok, tolower(mks)) == 1) has_mark = 1
-                }
-                if ($i == "-s") src_ip = strip_cidr($(i+1))
-                if ($i == "-d") dst_ip = strip_cidr($(i+1))
-            }
-            # src 规则: 必须含 mac
-            if (has_mac && src_ip != "") print src_ip
-            # dst 规则: 含 mark 不含 mac
-            if (!has_mac && has_mark && dst_ip != "") print dst_ip
-        }
-    ' | sort -u)
-
-    # 步骤 2: 对每个非 cur_ip 的旧 IP 删除设备打标，保留已重新分配地址的流量账户。
-    # 注意:这里用 pipe-while 是 OK 的($IPT -D 是直接 syscall,不依赖循环内变量),
-    # 但为了跟 device_detect.sh 风格一致 + 防御 ash subshell 的潜在问题,改用临时文件法
-    [ -z "$stale_ips" ] && return 0
-    local _gc_tmp=$HNC_DIR/run/.gc_$$
-    printf '%s\n' "$stale_ips" > "$_gc_tmp"
-    while IFS= read -r old_ip; do
-        [ -z "$old_ip" ] && continue
-        [ "$old_ip" = "$cur_ip" ] && continue
-        log "GC stale IP: $old_ip (mac=$mac mark=$mark)"
-        ipt_del_all "$IPT" -t mangle -D HNC_MARK -s "$old_ip" -m mac --mac-source "$mac" \
-            -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}"
-        ipt_del_all "$IPT" -t mangle -D HNC_MARK -d "$old_ip" \
-            -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}"
-    done < "$_gc_tmp"
-    rm -f "$_gc_tmp"
-    return 0
 }
 
 # ═══════════════════════════════════════════════════════════════
