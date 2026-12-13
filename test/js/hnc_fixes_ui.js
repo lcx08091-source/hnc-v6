@@ -1038,6 +1038,41 @@ cases['snapshot-read-order'] = async function () {
   assert(S.lastOk === seen && S.live.rx_bps === 100, '过期聚合数据不得覆盖实时读数');
 };
 
+cases['quota-history-state'] = function () {
+  const GB = 1073741824;
+  const q = { state: 'warn', action: 'block', daily_gb: 1, monthly_gb: 2, used_today: GB * .9, used_month: GB };
+  const d = { mac: 'aa', quota: q, atl: [], cblocks: [], eff: { reason: 'quota', blocked: true, apply_state: 'verified', applied: true, verified: true } };
+  const helpers = load(js('core'), ['num', 'clamp', 'bytes', 'trim0', 'mbpsToMBs']);
+  const h = loadSafe(js('devices'), ['policyState', 'effWhat', 'effLine', 'policyBadges', 'quotaPct', 'qBar', 'quotaFold', 'shapeOf'], {
+    ...helpers, GB, S: { devices: [d] }, EFF_SRC: { quota: '配额' }, esc: String, seg: () => '', dFold: (k, c, t, s, body) => s + ' ' + body
+  });
+  const badge = () => plain(h.policyBadges(d)), fold = () => h.quotaFold(d);
+  assert(badge().includes('90%') && plain(fold()).includes('50%'), '旧版无历史状态的健康配额仍显示进度');
+  q.history_status = 'partial';
+  assert(badge().includes('部分记录') && plain(fold()).includes('部分记录') && plain(fold()).includes('1.00 GB') &&
+    !/%|pbar/.test(fold() + badge()), '不完整历史不能用准确百分比或进度条描述');
+  Object.assign(q, { state: 'exceeded', used_month: GB * 3, exceeded_period: 'monthly', triggered: true, applied: true, verified: true });
+  assert(badge().includes('已达配额') && plain(fold()).includes('本月已达配额') && plain(fold()).includes('规则已核验') &&
+    !/%|pbar/.test(fold()), '部分记录下已确认的超额下限仍有效');
+  d.eff.apply_state = 'failed';
+  assert(badge().includes('执行失败') && !plain(fold()).includes('规则已核验'), '已达配额也不能声称执行成功');
+  d.eff.apply_state = 'verified';
+  Object.assign(q, { state: 'unknown', preserved: true, triggered: false, history_status: 'unavailable', used_month: 0, used_today: 0 });
+  const words = badge() + plain(fold()) + plain(h.effLine(d));
+  assert(/历史不可用/.test(words) && /暂保留/.test(badge()) && /待核实/.test(words) && /暂保留/.test(plain(h.effLine(d))) &&
+    !/已超|超配额|已达配额|用量超额|0 B|%/.test(words), '上次已执行的规则暂保留，无法重算时不可称已核实超额或当前零用量');
+  q.preserved = false;
+  assert(!/暂保留/.test(badge() + plain(fold()) + plain(h.effLine(d))) && /历史不可用/.test(badge()), '从未接管时不虚构保留规则');
+  for (const [key, value] of Object.entries({ used_today: 23, used_month: 42, billing_day: 7, history_status: 'partial',
+    history_reason: 'invalid_row', preserved: true, exceeded_period: 'daily', apply_error: '失败' })) {
+    const prev = h.shapeOf();
+    q[key] = value;
+    assert(h.shapeOf() !== prev, '配额信息未进入重绘签名 ' + key);
+  }
+  Object.assign(q, { state: 'ok', preserved: false, history_status: 'ok', used_today: GB / 8, used_month: GB / 4 });
+  assert(plain(fold()).includes('13%') && !/暂保留|待核实|部分记录|历史不可用/.test(plain(fold()) + badge()), '完整采样恢复后进度和警告同步恢复');
+};
+
 cases['usage-month-contract'] = async function () {
   const S = { devices: [{ mac: 'aa' }, { mac: 'bb' }], alertCfg: { monthly_quota: { enabled: true, limit_bytes: 100, warn_at_pct: 80 } } };
   const slots = { 'mu-aa': { style: {} }, 'mu-bb': { style: {} } }, queue = [], el = slots['mu-aa'];

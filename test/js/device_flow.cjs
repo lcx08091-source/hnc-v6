@@ -108,7 +108,21 @@ async function check(page, preview) {
   const card = i => page.locator('#dev-list [data-dev="' + devs[i].mac + '"]');
   const field = f => card(0).locator('[data-f="' + f + '"]');
   const tap = async elem => {
-    await elem.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
+    await elem.evaluate(async el => {
+      // 展开时控件会继续向下移动，过早居中会让底栏截获点击。只等上层实际展开结束。
+      if (!el.closest('.dev .fold')) return el.scrollIntoView({ block: 'center', behavior: 'instant' });
+      const transitions = [];
+      for (let p = el.parentElement; p; p = p.parentElement) {
+        if (p.matches('.fold,.fold-in')) transitions.push(...p.getAnimations()
+          .filter(a => ['grid-template-rows', 'transform', 'opacity'].includes(a.transitionProperty))
+          .map(a => a.finished.catch(() => {})));
+      }
+      await Promise.all(transitions);
+      el.scrollIntoView({ block: 'center', behavior: 'instant' });
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const r = el.getBoundingClientRect(), hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      if (!el.contains(hit)) throw new Error('折叠内控件被遮挡 ' + el.outerHTML.slice(0, 90) + ' ← ' + hit?.outerHTML.slice(0, 90));
+    });
     await elem.click();
   };
   const open = (i = 0) => tap(card(i).locator('.dev-h'));
@@ -345,6 +359,36 @@ async function check(page, preview) {
   assert.equal(await field('q-month').inputValue(), '1.234');
   assert.equal(Number(await field('q-thr-up').inputValue()), 0.125 / 8);
   await field('q-month').fill('2.008');
+  const quotaBox = card(0).locator('[data-foldkey^="q-"]');
+  await tap(quotaBox.locator('[data-seg="q-act"] [data-v="block"]'));
+  const patchQuota = async (patch, expected = 'block') => {
+    const changed = await page.evaluate(patch => {
+      const d = S.devices[0], before = shapeOf();
+      d.quota = { ...d.quota, ...patch };
+      if (shapeOf() === before) return false;
+      renderDevList(false);
+      return true;
+    }, patch);
+    assert.equal(changed, true, '配额刷新必须更新卡片');
+    assert.equal(await field('q-month').inputValue(), '2.008', '刷新配额时保留输入草稿');
+    assert.equal(await quotaBox.locator('[data-seg="q-act"] button.on').getAttribute('data-v'), expected, '保留草稿且接受已保存策略变化');
+  };
+  await patchQuota({ used_month: 2 * 1073741824, exceeded_period: 'monthly', history_status: 'partial' });
+  assert.match(await quotaBox.innerText(), /部分记录[\s\S]*本月已达配额/);
+  assert.equal(await quotaBox.locator('.pbar').count(), 0);
+  await patchQuota({ state: 'unknown', history_status: 'unavailable', preserved: true, used_month: 0 });
+  assert.match(await quotaBox.innerText(), /历史不可用[\s\S]*暂保留/);
+  assert.doesNotMatch(await quotaBox.innerText(), /已达配额|已超|用量超额|0 B|%/);
+  await patchQuota({ state: 'ok', history_status: 'ok', preserved: false, used_month: 100000000 });
+  assert.equal(await quotaBox.locator('.pbar').count(), 2);
+  const stat = await quotaBox.locator('.qrow').last().innerText();
+  await patchQuota({ used_month: 200000000 });
+  assert.notEqual(await quotaBox.locator('.qrow').last().innerText(), stat, '只更新月读数时也要重绘');
+  assert.deepEqual(posts, [], '读回不重复发送策略');
+  await tap(quotaBox.locator('[data-seg="q-act"] [data-v="throttle"]'));
+  await patchQuota({ action: 'block' });
+  await patchQuota({ action: 'throttle' }, 'throttle');
+  console.log('PASS 配额历史缺损与恢复同步重绘，未提交的月上限仍保留');
   await action('quota-save'); await finish();
   assert.deepEqual(posts, [{ action: 'quota_set', params: {
     mac: devs[0].mac, daily_gb: '0.001', monthly_gb: '2.008', action: 'throttle',
