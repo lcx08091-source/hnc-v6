@@ -29,6 +29,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"hnc.io/dpid/activity"
 )
 
 const (
@@ -38,7 +40,7 @@ const (
 	screenDumpsysEvery   = 60 * time.Second
 	screenVerifyEvery    = 30 * time.Minute
 	screenCmdTimeout     = 3 * time.Second
-	activityOnlineWindow = 90 // 秒, 与 buildDevicesPayload 的 online 判定一致
+	activityOnlineWindow = activity.ClientWindowSeconds
 )
 
 // 活动档位(policy 的输入, 见 power_sched.go 表)
@@ -546,17 +548,8 @@ func (s *server) activityHotspot() (bool, string) {
 func countOnlineClients(devs map[string]interface{}, nowSec float64, window float64) int {
 	n := 0
 	for _, raw := range devs {
-		d, _ := raw.(map[string]interface{})
-		if d == nil {
-			continue
-		}
-		if ls, ok := d["last_seen"].(float64); ok {
-			if ls > 0 && nowSec-ls < window {
-				n++
-			}
-			continue
-		}
-		if b, ok := d["online"].(bool); ok && b {
+		d, _ := raw.(map[string]any)
+		if on, _ := activity.ClientPresence(d, int64(nowSec), int64(window)); on && d["sim"] != true {
 			n++
 		}
 	}

@@ -21,7 +21,7 @@ import (
 
 const (
 	statsSampleEvery = 300 * time.Second // 与 watchdog.sh STATS_INTERVAL / power_sched.go stats_sample 一致
-	onlineWindowSec  = 90                // 与 httpd activityOnlineWindow 一致
+	onlineWindowSec  = activity.ClientWindowSeconds
 	onlineHoursFile  = runDir + "/online_hours.jsonl"
 )
 
@@ -43,25 +43,22 @@ func clockSaneNow(now time.Time) bool {
 }
 
 // onlineMACs devices.json 里此刻在线且未被拉黑的设备(纯函数, 便于测试)。
-// 在线 = online:true 或 last_seen 在 onlineWindowSec 秒内(与 httpd 判定一致)。
+// 复用界面的时间窗，拒绝显式离线或异常时钟，不按大小写重复计费。
 func onlineMACs(b []byte, now int64) []string {
 	var devs map[string]map[string]interface{}
 	if json.Unmarshal(b, &devs) != nil {
 		return nil
 	}
 	var out []string
+	seen := make(map[string]bool, len(devs))
 	for mac, d := range devs {
-		if st, _ := d["status"].(string); st == "blocked" {
+		id := strings.ToLower(mac)
+		if !isValidClientMAC(id) || seen[id] || d["status"] == "blocked" || d["sim"] == true {
 			continue
 		}
-		on := false
-		if ls, ok := d["last_seen"].(float64); ok {
-			on = ls > 0 && now-int64(ls) < onlineWindowSec
-		} else if v, ok := d["online"].(bool); ok {
-			on = v
-		}
-		if on && len(mac) == 17 {
-			out = append(out, strings.ToLower(mac))
+		if on, _ := activity.ClientPresence(d, now, onlineWindowSec); on {
+			seen[id] = true
+			out = append(out, id)
 		}
 	}
 	return out

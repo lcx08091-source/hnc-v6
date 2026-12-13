@@ -29,6 +29,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"hnc.io/dpid/activity"
 	"hnc.io/dpid/runfs"
 	"hnc.io/dpid/shm"
 
@@ -2280,18 +2281,8 @@ func isDeviceEntryOnline(dm map[string]any, devIP string, nowUnix int64, shmLive
 	if shmLive {
 		return true
 	}
-	if dm == nil || dm["online"] == false {
-		return false
-	}
-	if rawLS, hasLS := dm["last_seen"]; hasLS && rawLS != nil {
-		lastSeen, ok := toInt64(rawLS)
-		if !ok {
-			return false
-		}
-		return devIP != "-" && lastSeen > 0 && lastSeen <= nowUnix+5 && lastSeen >= nowUnix-activityOnlineWindow
-	}
-	if b, ok := dm["online"].(bool); ok {
-		return b && devIP != "-"
+	if on, known := activity.ClientPresence(dm, nowUnix, activityOnlineWindow); known {
+		return on && devIP != "-"
 	}
 	return devIP != "" && devIP != "-"
 }
