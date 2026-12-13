@@ -93,6 +93,7 @@ type V6NativeRestoreReport struct {
 	DownstreamIfaces []string         `json:"downstream_ifaces"`
 	DevicesRestored  int              `json:"devices_restored"`
 	AppLimitClasses  int              `json:"app_limit_classes"`
+	AppLimitPending  int              `json:"app_limit_pending"`
 	AppQoSDevices    int              `json:"app_qos_devices"`
 	IPv6AddrsSynced  int              `json:"ipv6_addrs_synced"`
 	QoSRatios        QoSDynamicRatios `json:"qos_ratios"`
@@ -591,6 +592,17 @@ func buildAppLimitSubtreeNetlinkBatchWithAQM(
 //     (确保在 POSTROUTING HNC_EGRESS_FIX 清除高 8 位前持久化进 conntrack, 后续下行包零漏标!);
 //   - HNC_QUIC_APPLIM: 对受限应用目的 IP 的 UDP 443 返回 REJECT, 引导 HTTP/3 平滑回落 TCP 精确控速。
 func BuildAppLimitFirewallPayloads(assignments []V6AppLimitSlotAssignment, devIPv4ByMAC map[string]string, devIPv6ByMAC map[string][]string) ([]byte, []byte) {
+	var normalized []V6AppLimitSlotAssignment
+	for _, a := range assignments {
+		if a.Slot < 1 || a.Slot > v6AppLimitMaxSlots || !macRE.MatchString(strings.ToLower(a.MAC)) {
+			continue
+		}
+		a.MAC = strings.ToLower(a.MAC)
+		a.IPv4Targets = appFirewallIPs(a.IPv4Targets, false)
+		a.IPv6Targets = appFirewallIPs(a.IPv6Targets, true)
+		normalized = append(normalized, a)
+	}
+	assignments = normalized
 	devIPv4ByMAC = exclusiveFirewallIPv4(devIPv4ByMAC)
 	devIPv6ByMAC = exclusiveFirewallIPv6(devIPv6ByMAC)
 	var v4, v6 bytes.Buffer
@@ -662,6 +674,10 @@ func (s *server) PlanAppLimitSlotAssignments(midByMAC map[string]int) []V6AppLim
 		return nil
 	}
 	af := loadAppLimits(s.hncDir)
+	return s.planAppLimitFile(af, midByMAC)
+}
+
+func (s *server) planAppLimitFile(af AppLimitFile, midByMAC map[string]int) []V6AppLimitSlotAssignment {
 	if len(af.Items) == 0 {
 		return nil
 	}
@@ -1191,9 +1207,8 @@ var (
 	v6ResolveIfaceIndexFn      = nlIfaceIndexByName
 	v6DumpIPv6NeighborsFn      = DumpNativeIPv6Neighbors
 	v6SyncOwnedDeviceFn        = syncOwnedDeviceV6
-	v6EnsureBaseHooksFn        = ensureFirewallBaseHooksLinked
 	v6ResolveRestoreBinFn      = resolveIptablesRestoreBin
-	v6TriggerAppQoSFn          = defaultTriggerAppQoSScript
+	v6RestoreAppQoSFn          = syncNativeAppQoS
 	v6AppQoSSyncInFlight       atomic.Bool
 	v6UpsertDeviceHTBWithDirFn = func(_ string, ifindex int, classMinor uint16, rateBps, ceilBps uint64, burstBytes, cburstBytes, quantum, markVal, markMask uint32, ipv4 string, isUplink bool) error {
 		return nlUpsertDeviceHTB(ifindex, classMinor, rateBps, ceilBps, burstBytes, cburstBytes, quantum, markVal, markMask, ipv4, isUplink)
@@ -1346,44 +1361,6 @@ func syncNativeAppQoS(dir string) error {
 	return nil
 }
 
-func collectActiveAppLimitMACsForRestore(hncDir string) []string {
-	hncDir = strings.TrimSpace(hncDir)
-	if hncDir == "" {
-		return nil
-	}
-	seen := make(map[string]bool)
-	var out []string
-	addMAC := func(raw string) {
-		m := strings.ToLower(strings.TrimSpace(raw))
-		if macRE.MatchString(m) && !seen[m] {
-			seen[m] = true
-			out = append(out, m)
-		}
-	}
-	af := loadAppLimits(hncDir)
-	for _, it := range af.Items {
-		if it.DownMbps > 0 && !math.IsNaN(it.DownMbps) && !math.IsInf(it.DownMbps, 0) {
-			addMAC(it.MAC)
-		}
-	}
-	if b, err := os.ReadFile(filepath.Join(hncDir, "data", "app_limits.flat")); err == nil && len(b) > 0 {
-		for _, ln := range strings.Split(string(b), "\n") {
-			ln = strings.TrimSpace(ln)
-			if ln == "" || strings.HasPrefix(ln, "#") {
-				continue
-			}
-			fs := strings.Fields(ln)
-			if len(fs) >= 3 {
-				if v, pErr := strconv.ParseFloat(fs[2], 64); pErr == nil && v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
-					addMAC(fs[0])
-				}
-			}
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
 // 原生 HTB 更新只会保留现有 netem，不会在新接口上创建它。必须释放
 // tc_action.lock 后再交给与手动设置相同的脚本，并检查当前规则是否仍属于本设备。
 func replayNativeDelay(hncDir string, ifaces []string, mac, ip string, mid int) error {
@@ -1534,7 +1511,7 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 	// 1. 多口发现与 1:fffe 直通类就绪
 	miSnap, miErr := v6ReconcileRestoreFn(s)
 	if miErr != nil {
-		rep.Warnings = append(rep.Warnings, miErr.Error())
+		return rep, errors.Join(miErr, markLimitRepair(s.hncDir))
 	}
 	var downIfindexes []int
 	for _, ds := range miSnap.ManagedDownstreams {
@@ -1566,36 +1543,10 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 	}
 
 	// 2. 读取 rules.json 与在线 IP 表, 并对仅配置单应用限速(尚无 mark_id)的设备预分配持久 mark_id(limit_enabled=false)
-	root, err := rulesStore.ReadAll(s.hncDir)
+	root, appFile, appMACs, err := readRestoreInputs(s.hncDir)
 	if err != nil {
-		return rep, err
+		return rep, errors.Join(err, markLimitRepair(s.hncDir))
 	}
-	if appLimMACs := collectActiveAppLimitMACsForRestore(s.hncDir); len(appLimMACs) > 0 {
-		devsPre, _ := root["devices"].(map[string]any)
-		allocatedAny := false
-		for _, m := range appLimMACs {
-			existingMid := 0
-			for rawK, rawV := range devsPre {
-				if strings.EqualFold(strings.TrimSpace(rawK), m) {
-					if dm, ok := rawV.(map[string]any); ok {
-						existingMid = anyToRuleInt(dm["mark_id"])
-					}
-					break
-				}
-			}
-			if existingMid < 1 || existingMid > 99 {
-				if newMid, aErr := rulesStore.AllocMarkID(s.hncDir, m); aErr == nil && newMid >= 1 && newMid <= 99 {
-					allocatedAny = true
-				}
-			}
-		}
-		if allocatedAny {
-			if refreshed, rErr := rulesStore.ReadAll(s.hncDir); rErr == nil {
-				root = refreshed
-			}
-		}
-	}
-
 	liveIPv4, err := currentFirewallAddresses(s.hncDir, readHotspotIfaceName(s.hncDir), "", "")
 	if err != nil {
 		return rep, errors.Join(err, markLimitRepair(s.hncDir))
@@ -1640,7 +1591,7 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 			seenDeviceMid[mid] = mac
 			ip := liveIPv4[mac]
 			var dnBps, upBps uint64
-			if anyToRuleBool(dm["limit_enabled"]) && !anyToRuleBool(dm["limit_pending_sync"]) {
+			if (anyToRuleBool(dm["limit_enabled"]) || legacyDeviceLimit(dm)) && !anyToRuleBool(dm["limit_pending_sync"]) {
 				var de, ue error
 				dnBps, de = mbpsStrToBytesPerSec(anyToRuleString(dm["down_mbps"]))
 				upBps, ue = mbpsStrToBytesPerSec(anyToRuleString(dm["up_mbps"]))
@@ -1652,7 +1603,11 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 			hasDelay := deviceHasDelayOwner(dm)
 			hasSQM := anyToRuleBool(dm["sqm_enabled"]) && !hasDelay
 			appQoS := anyToRuleBool(dm["app_qos"]) && !hasDelay
-			hasAppLim := deviceHasAppLimitsForMAC(s.hncDir, "", mac, mid)
+			hasAppLim := appMACs[mac]
+			if hasAppLim && (hasDelay || hasSQM) {
+				deviceFailure("", fmt.Errorf("设备 %s 的应用限速与独占队列冲突", mac))
+				continue
+			}
 			if upBps == 0 && !seenUpInactiveMid[mid] {
 				seenUpInactiveMid[mid] = true
 				upInactiveMids = append(upInactiveMids, mid)
@@ -1680,11 +1635,11 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 	sort.Ints(upInactiveMids)
 	sort.Slice(devSpecs, func(i, j int) bool { return devSpecs[i].mac < devSpecs[j].mac })
 
-	assignments := s.PlanAppLimitSlotAssignments(midByMAC)
-	byDevAsg := make(map[int][]V6AppLimitSlotAssignment)
-	for _, asg := range assignments {
-		byDevAsg[asg.Mid] = append(byDevAsg[asg.Mid], asg)
+	if deviceErr != nil {
+		return rep, errors.Join(deviceErr, markLimitRepair(s.hncDir))
 	}
+	byDevAsg := make(map[int][]V6AppLimitSlotAssignment)
+	var families []fwRestoreFamily
 	type pendingUplinkPoliceFallback struct {
 		iface  string
 		mid    int
@@ -1716,41 +1671,41 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 		}
 		devIPv6ByMAC := firewallIPv6FromNeighbors(neighByMAC)
 
-		// 同步设备级双栈 HNC_MARK / HNC_CTRL 防火墙规则(含 IPv6 -d <ip6>/128 下行打标防被 1:8010 抢占)
-		if v6EnsureBaseHooksFn() {
-			v4DevFW, v6DevFW := buildFirewallPayloadsWithIPv6(s.hncDir, root, liveIPv4, devIPv6ByMAC, false)
-			if v4Bin := v6ResolveRestoreBinFn("iptables-restore"); v4Bin != "" {
-				mangleOK, filterOK, anyOK, _ := pipeRestoreTablesIsolated(v4Bin, v4DevFW)
-				if !anyOK {
-					v4Drop, v6Drop := buildFirewallPayloadsWithIPv6(s.hncDir, root, liveIPv4, devIPv6ByMAC, true)
-					if mOK, fOK, dOK, _ := pipeRestoreTablesIsolated(v4Bin, v4Drop); mOK || fOK || dOK {
-						anyOK = true
-						v6DevFW = v6Drop
-					}
-				} else if mangleOK || filterOK {
-					anyOK = true
-				}
-				if anyOK {
-					rep.FirewallUpdated = true
-					iptBin := v6ResolveRestoreBinFn("iptables")
-					for _, ds := range devSpecs {
-						if validStrictIPv4(ds.ipv4) {
-							ensureNativeIPv4StatsRule(iptBin, ds.ipv4)
-						}
-					}
-				}
-			}
-			if v6Bin := v6ResolveRestoreBinFn("ip6tables-restore"); needV6 && v6Bin != "" {
-				if mOK, fOK, v6OK, _ := pipeRestoreTablesIsolated(v6Bin, v6DevFW); mOK || fOK || v6OK {
-					rep.FirewallUpdated = true
-				} else {
-					_, v6Drop := buildFirewallPayloadsWithIPv6(s.hncDir, root, liveIPv4, devIPv6ByMAC, true)
-					if m2, f2, d2, _ := pipeRestoreTablesIsolated(v6Bin, v6Drop); m2 || f2 || d2 {
-						rep.FirewallUpdated = true
-					}
-				}
+		// 先完成两族预检，再提交设备和应用链。每次提交都要满足 mangle 和 filter，
+		// 清理、重挂和统计挂点操作结束后再次整表读回。
+		assignments, pending, aErr := s.restoreActiveAppLimits(appFile, midByMAC, liveIPv4, devIPv6ByMAC)
+		if aErr != nil {
+			return rep, errors.Join(aErr, markLimitRepair(s.hncDir))
+		}
+		rep.AppLimitPending = pending
+		for _, a := range assignments {
+			byDevAsg[a.Mid] = append(byDevAsg[a.Mid], a)
+		}
+		var app4, app6 []byte
+		if len(assignments) > 0 {
+			app4, app6 = BuildAppLimitFirewallPayloads(assignments, liveIPv4, devIPv6ByMAC)
+		}
+		dev4, dev6 := buildFirewallPayloadsWithIPv6(s.hncDir, root, liveIPv4, devIPv6ByMAC, false)
+		families, err = prepareFirewallFamilies(dev4, dev6, app4, app6, needV6)
+		if err != nil {
+			return rep, errors.Join(err, markLimitRepair(s.hncDir))
+		}
+		for _, f := range families {
+			if err := f.apply(); err != nil {
+				return rep, errors.Join(err, markLimitRepair(s.hncDir))
 			}
 		}
+		for _, ds := range devSpecs {
+			if validStrictIPv4(ds.ipv4) {
+				ensureNativeIPv4StatsRule(families[0].bin, ds.ipv4)
+			}
+		}
+		for _, f := range families {
+			if err := f.verify(); err != nil {
+				return rep, errors.Join(err, markLimitRepair(s.hncDir))
+			}
+		}
+		rep.FirewallUpdated = true
 
 		// 离线预设只能在单设备事务核实在线身份、双向分类及速率后提交。
 		// 全量重放不会预先删除 limit_pending_sync，也不会将待同步设备计为成功。
@@ -1947,59 +1902,26 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 					var eb [][]byte
 					eb = append(eb, buildVectorExpressLegacyCleanupBatch(s.hncDir, downIdx, false, expMark, expMask)...)
 					eb = append(eb, buildVectorExpressUpsertBatch(downIdx, false, DefaultHTBRootRateBps, bgBps, expMark, expMask, tick)...)
-					nSent, _ := sendNetlinkBatchBestEffort(fd, eb)
+					nSent, applyErr := sendNetlinkBatchBestEffort(fd, eb)
+					deviceFailure("", applyErr)
 					rep.NetlinkMessages += nSent
 				}
 				if ifbIdx > 0 {
 					var ub [][]byte
 					ub = append(ub, buildVectorExpressLegacyCleanupBatch(s.hncDir, ifbIdx, true, expMark, expMask)...)
 					ub = append(ub, buildVectorExpressUpsertBatch(ifbIdx, true, DefaultHTBRootRateBps, upBgBps, expMark, expMask, tick)...)
-					nSent, _ := sendNetlinkBatchBestEffort(fd, ub)
+					nSent, applyErr := sendNetlinkBatchBestEffort(fd, ub)
+					deviceFailure("", applyErr)
 					rep.NetlinkMessages += nSent
 				}
 			}
 		}
 
-		// 同步应用限速双栈防火墙链及顶层挂载跳转; 若应用限速已全部清空则彻底拆除 HNC_APP_LIMIT* / HNC_AL_* / HNC_QUIC_APPLIM
-		if len(assignments) > 0 {
-			v4App, v6App := BuildAppLimitFirewallPayloads(assignments, liveIPv4, devIPv6ByMAC)
-			v4Restored := false
-			if v4Bin := v6ResolveRestoreBinFn("iptables-restore"); v4Bin != "" {
-				if mangleOK, _, anyOK, _ := pipeRestoreTablesIsolated(v4Bin, v4App); mangleOK || anyOK {
-					rep.FirewallUpdated = true
-					v4Restored = true
-				}
+		if len(assignments) == 0 && deviceErr == nil {
+			if err := os.Remove(filepath.Join(s.hncDir, "run", "app_limits.devs")); err != nil && !os.IsNotExist(err) {
+				deviceFailure("", err)
 			}
-			v6Restored := false
-			if v6Bin := v6ResolveRestoreBinFn("ip6tables-restore"); v6Bin != "" {
-				if mangleOK, _, anyOK, _ := pipeRestoreTablesIsolated(v6Bin, v6App); mangleOK || anyOK {
-					rep.FirewallUpdated = true
-					v6Restored = true
-				}
-			}
-			if v4Restored || v6ResolveRestoreBinFn("iptables-restore") == "" {
-				ensureAppLimitTopHooksOnBin(v6ResolveRestoreBinFn("iptables"))
-			}
-			if v6Restored || v6ResolveRestoreBinFn("ip6tables-restore") == "" {
-				ensureAppLimitTopHooksOnBin(v6ResolveRestoreBinFn("ip6tables"))
-			}
-		} else {
-			_ = os.Remove(filepath.Join(s.hncDir, "run", "app_limits.devs"))
-			emptyV4, emptyV6 := buildEmptyAppLimitFirewallPayloads()
-			if v4Bin := v6ResolveRestoreBinFn("iptables-restore"); v4Bin != "" {
-				if mOK, fOK, anyOK, _ := pipeRestoreTablesIsolated(v4Bin, emptyV4); mOK || fOK || anyOK {
-					rep.FirewallUpdated = true
-				}
-			}
-			if v6Bin := v6ResolveRestoreBinFn("ip6tables-restore"); v6Bin != "" {
-				if mOK, fOK, anyOK, _ := pipeRestoreTablesIsolated(v6Bin, emptyV6); mOK || fOK || anyOK {
-					rep.FirewallUpdated = true
-				}
-			}
-			teardownEmptyAppLimitChainsOnBin(v6ResolveRestoreBinFn("iptables"))
-			teardownEmptyAppLimitChainsOnBin(v6ResolveRestoreBinFn("ip6tables"))
 		}
-
 		// 全部邻居确认后才可写已同步快照，避免失败后脚本误判为无需重试。
 		if !failed[""] && needV6 {
 			for mac := range failed {
@@ -2009,7 +1931,7 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 			rep.IPv6AddrsSynced = synced
 			deviceFailure("", nErr)
 		}
-	} else if len(devSpecs) > 0 {
+	} else {
 		deviceFailure("", errors.New("无可用的原生下游整形接口"))
 	}
 
@@ -2084,14 +2006,15 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 		}
 	}
 
-	if rep.AppQoSDevices > 0 && useNativeDataplane(s.hncDir) && len(rep.DownstreamIfaces) > 0 {
-		if err := triggerAppLimitApply(s.hncDir); err != nil {
-			rep.Warnings = append(rep.Warnings, "app QoS notification: "+err.Error())
+	if rep.AppQoSDevices > 0 && !failed[""] {
+		if err := writeNativeRestoreAppQoSPlan(s.hncDir, primaryIface, root, s.currentAppQoSIPv4()); err != nil {
+			deviceFailure("", errors.Join(fmt.Errorf("app QoS plan: %w", err), triggerAppLimitApply(s.hncDir)))
+		} else if err := v6RestoreAppQoSFn(s.hncDir); err != nil {
+			deviceFailure("", fmt.Errorf("app QoS sync: %w", err))
 		}
-		if err := writeNativeRestoreAppQoSPlan(s.hncDir, rep.DownstreamIfaces[0], root, s.currentAppQoSIPv4()); err != nil {
-			rep.Warnings = append(rep.Warnings, "app QoS plan: "+err.Error())
-		} else {
-			v6TriggerAppQoSFn(s.hncDir)
+		if failed[""] {
+			rep.DevicesRestored, rep.AppLimitClasses, rep.AppQoSDevices = 0, 0, 0
+			deviceFailure("", markLimitRepair(s.hncDir))
 		}
 	}
 
@@ -2127,87 +2050,8 @@ func buildEmptyAppLimitFirewallPayloads() ([]byte, []byte) {
 	return []byte(empty), []byte(empty)
 }
 
-func teardownEmptyAppLimitChainsOnBin(iptBin string) {
-	iptBin = strings.TrimSpace(iptBin)
-	if iptBin == "" {
-		return
-	}
-	for _, hook := range [][3]string{
-		{"mangle", "FORWARD", "HNC_APP_LIMIT_UP"},
-		{"mangle", "POSTROUTING", "HNC_APP_LIMIT_DOWN"},
-		{"mangle", "FORWARD", "HNC_APP_LIMIT"},
-		{"mangle", "POSTROUTING", "HNC_APP_LIMIT"},
-		{"filter", "FORWARD", "HNC_QUIC_APPLIM"},
-	} {
-		for tries := 0; tries < 4; tries++ {
-			if _, err := runSubtreeIptCmd(iptBin, "-t", hook[0], "-D", hook[1], "-j", hook[2]); err != nil {
-				break
-			}
-		}
-	}
-
-	var dynALChains []string
-	if saveOut, err := runSubtreeIptCmd(iptBin, "-t", "mangle", "-S"); err == nil && saveOut != "" {
-		for _, rawLn := range strings.Split(saveOut, "\n") {
-			fs := strings.Fields(strings.TrimSpace(rawLn))
-			if len(fs) >= 2 && fs[0] == "-N" && strings.HasPrefix(fs[1], "HNC_AL_") {
-				dynALChains = append(dynALChains, fs[1])
-			}
-		}
-	}
-
-	mangleChains := []string{"HNC_APP_LIMIT", "HNC_APP_LIMIT_UP", "HNC_APP_LIMIT_DOWN"}
-	mangleChains = append(mangleChains, dynALChains...)
-	for _, ch := range mangleChains {
-		_, _ = runSubtreeIptCmd(iptBin, "-t", "mangle", "-F", ch)
-	}
-	for _, ch := range mangleChains {
-		_, _ = runSubtreeIptCmd(iptBin, "-t", "mangle", "-X", ch)
-	}
-	_, _ = runSubtreeIptCmd(iptBin, "-t", "filter", "-F", "HNC_QUIC_APPLIM")
-	_, _ = runSubtreeIptCmd(iptBin, "-t", "filter", "-X", "HNC_QUIC_APPLIM")
-}
-
 func runSubtreeIptCmd(iptBin string, args ...string) (string, error) {
 	return runIptWithWaitFallback(iptBin, args...)
-}
-
-func findIptLastChainRuleLine(listOut, saveOut string, targets ...string) int {
-	want := make(map[string]bool, len(targets))
-	for _, t := range targets {
-		want[t] = true
-	}
-	lastMatch := 0
-	for _, rawLn := range strings.Split(listOut, "\n") {
-		fs := strings.Fields(strings.TrimSpace(rawLn))
-		if len(fs) < 2 {
-			continue
-		}
-		n, err := strconv.Atoi(fs[0])
-		if err != nil || n <= 0 {
-			continue
-		}
-		if want[fs[1]] {
-			lastMatch = n
-		}
-	}
-	if lastMatch > 0 || strings.TrimSpace(saveOut) == "" {
-		return lastMatch
-	}
-	ruleIdx := 0
-	for _, rawLn := range strings.Split(saveOut, "\n") {
-		fs := strings.Fields(strings.TrimSpace(rawLn))
-		if len(fs) < 4 || fs[0] != "-A" {
-			continue
-		}
-		ruleIdx++
-		for i := 2; i+1 < len(fs); i++ {
-			if (fs[i] == "-j" || fs[i] == "-g") && want[fs[i+1]] {
-				lastMatch = ruleIdx
-			}
-		}
-	}
-	return lastMatch
 }
 
 func findIptFirstChainRuleLine(listOut, saveOut, target string) int {
@@ -2241,118 +2085,6 @@ func findIptFirstChainRuleLine(listOut, saveOut, target string) int {
 		}
 	}
 	return 0
-}
-
-// ensureAppLimitTopHooksOnBin 幂等确保单应用限速三条顶层跳转链就绪:
-//   - mangle/FORWARD -> HNC_APP_LIMIT_UP;
-//   - filter/FORWARD -> HNC_QUIC_APPLIM (置于 HNC_ISOLATE/HNC_CTRL/HNC_WHITELIST/HNC_QUIC 之后防越权抢占);
-//   - mangle/POSTROUTING -> HNC_APP_LIMIT_DOWN (严格位于 HNC_SAVE 之前, 防止尾部 HNC_EGRESS_FIX 覆盖前漏存 CONNMARK)。
-func ensureAppLimitTopHooksOnBin(iptBin string) {
-	iptBin = strings.TrimSpace(iptBin)
-	if iptBin == "" {
-		return
-	}
-	ensureChainExists := func(tbl, chain string) {
-		if _, err := runSubtreeIptCmd(iptBin, "-t", tbl, "-L", chain, "-n"); err != nil {
-			_, _ = runSubtreeIptCmd(iptBin, "-t", tbl, "-N", chain)
-		}
-	}
-
-	// 1. mangle/FORWARD -> HNC_APP_LIMIT_UP (置于 HNC_MARK/HNC_STATS 之后, 含错位自动重排)
-	locateMangleForwardLines := func() (int, int) {
-		listOut, _ := runSubtreeIptCmd(iptBin, "-t", "mangle", "-L", "FORWARD", "-n", "--line-numbers")
-		aLn := findIptLastChainRuleLine(listOut, "", "HNC_STATS", "HNC_MARK")
-		uLn := findIptFirstChainRuleLine(listOut, "", "HNC_APP_LIMIT_UP")
-		if aLn == 0 && uLn == 0 {
-			saveOut, _ := runSubtreeIptCmd(iptBin, "-t", "mangle", "-S", "FORWARD")
-			aLn = findIptLastChainRuleLine(listOut, saveOut, "HNC_STATS", "HNC_MARK")
-			uLn = findIptFirstChainRuleLine(listOut, saveOut, "HNC_APP_LIMIT_UP")
-		}
-		return aLn, uLn
-	}
-	_, hasUpErr := runSubtreeIptCmd(iptBin, "-t", "mangle", "-C", "FORWARD", "-j", "HNC_APP_LIMIT_UP")
-	if hasUpErr == nil {
-		if anchorM, upLn := locateMangleForwardLines(); anchorM > 0 && upLn > 0 && upLn < anchorM {
-			_, _ = runSubtreeIptCmd(iptBin, "-t", "mangle", "-D", "FORWARD", "-j", "HNC_APP_LIMIT_UP")
-			hasUpErr = errors.New("reinsert HNC_APP_LIMIT_UP after HNC_MARK/HNC_STATS")
-		}
-	}
-	if hasUpErr != nil {
-		ensureChainExists("mangle", "HNC_APP_LIMIT_UP")
-		anchorLn, _ := locateMangleForwardLines()
-		if anchorLn > 0 {
-			if _, iErr := runSubtreeIptCmd(iptBin, "-t", "mangle", "-I", "FORWARD", strconv.Itoa(anchorLn+1), "-j", "HNC_APP_LIMIT_UP"); iErr != nil {
-				_, _ = runSubtreeIptCmd(iptBin, "-t", "mangle", "-A", "FORWARD", "-j", "HNC_APP_LIMIT_UP")
-			}
-		} else {
-			_, _ = runSubtreeIptCmd(iptBin, "-t", "mangle", "-A", "FORWARD", "-j", "HNC_APP_LIMIT_UP")
-		}
-	}
-
-	// 2. filter/FORWARD -> HNC_QUIC_APPLIM (置于 HNC_SCALPEL/HNC_ISOLATE/HNC_CTRL/HNC_WHITELIST/HNC_QUIC 之后防越权抢占, 含错位重排; 空链保留 -I FORWARD 1)
-	locateFilterForwardLines := func() (int, int) {
-		fListOut, _ := runSubtreeIptCmd(iptBin, "-t", "filter", "-L", "FORWARD", "-n", "--line-numbers")
-		aLn := findIptLastChainRuleLine(fListOut, "", "HNC_SCALPEL", "HNC_ISOLATE", "HNC_CTRL", "HNC_WHITELIST", "HNC_QUIC")
-		qLn := findIptFirstChainRuleLine(fListOut, "", "HNC_QUIC_APPLIM")
-		if aLn == 0 && qLn == 0 {
-			fSaveOut, _ := runSubtreeIptCmd(iptBin, "-t", "filter", "-S", "FORWARD")
-			aLn = findIptLastChainRuleLine(fListOut, fSaveOut, "HNC_SCALPEL", "HNC_ISOLATE", "HNC_CTRL", "HNC_WHITELIST", "HNC_QUIC")
-			qLn = findIptFirstChainRuleLine(fListOut, fSaveOut, "HNC_QUIC_APPLIM")
-		}
-		return aLn, qLn
-	}
-	_, hasQuicErr := runSubtreeIptCmd(iptBin, "-t", "filter", "-C", "FORWARD", "-j", "HNC_QUIC_APPLIM")
-	if hasQuicErr == nil {
-		if anchorF, quicLn := locateFilterForwardLines(); anchorF > 0 && quicLn > 0 && quicLn < anchorF {
-			_, _ = runSubtreeIptCmd(iptBin, "-t", "filter", "-D", "FORWARD", "-j", "HNC_QUIC_APPLIM")
-			hasQuicErr = errors.New("reinsert HNC_QUIC_APPLIM after security chains")
-		}
-	}
-	if hasQuicErr != nil {
-		ensureChainExists("filter", "HNC_QUIC_APPLIM")
-		anchorF, _ := locateFilterForwardLines()
-		if anchorF > 0 {
-			if _, iErr := runSubtreeIptCmd(iptBin, "-t", "filter", "-I", "FORWARD", strconv.Itoa(anchorF+1), "-j", "HNC_QUIC_APPLIM"); iErr != nil {
-				_, _ = runSubtreeIptCmd(iptBin, "-t", "filter", "-A", "FORWARD", "-j", "HNC_QUIC_APPLIM")
-			}
-		} else if _, iErr := runSubtreeIptCmd(iptBin, "-t", "filter", "-I", "FORWARD", "1", "-j", "HNC_QUIC_APPLIM"); iErr != nil {
-			_, _ = runSubtreeIptCmd(iptBin, "-t", "filter", "-A", "FORWARD", "-j", "HNC_QUIC_APPLIM")
-		}
-	}
-
-	// 3. mangle/POSTROUTING -> HNC_APP_LIMIT_DOWN (严格位于 HNC_SAVE 之前!)
-	locatePostLines := func() (int, int) {
-		lOut, _ := runSubtreeIptCmd(iptBin, "-t", "mangle", "-L", "POSTROUTING", "-n", "--line-numbers")
-		sLn := findIptFirstChainRuleLine(lOut, "", "HNC_SAVE")
-		dLn := findIptFirstChainRuleLine(lOut, "", "HNC_APP_LIMIT_DOWN")
-		if sLn == 0 && dLn == 0 {
-			sOut, _ := runSubtreeIptCmd(iptBin, "-t", "mangle", "-S", "POSTROUTING")
-			sLn = findIptFirstChainRuleLine(lOut, sOut, "HNC_SAVE")
-			dLn = findIptFirstChainRuleLine(lOut, sOut, "HNC_APP_LIMIT_DOWN")
-		}
-		return sLn, dLn
-	}
-
-	saveLn, downLn := locatePostLines()
-	_, hasDownErr := runSubtreeIptCmd(iptBin, "-t", "mangle", "-C", "POSTROUTING", "-j", "HNC_APP_LIMIT_DOWN")
-	if hasDownErr == nil && saveLn > 0 && downLn > saveLn {
-		// 若已有 HNC_APP_LIMIT_DOWN 误排在 HNC_SAVE 之后, 先摘除再重插到 HNC_SAVE 之前
-		_, _ = runSubtreeIptCmd(iptBin, "-t", "mangle", "-D", "POSTROUTING", "-j", "HNC_APP_LIMIT_DOWN")
-		saveLn, _ = locatePostLines()
-		hasDownErr = errors.New("reinsert HNC_APP_LIMIT_DOWN before HNC_SAVE")
-	}
-	if hasDownErr != nil {
-		ensureChainExists("mangle", "HNC_APP_LIMIT_DOWN")
-		if saveLn > 0 {
-			if _, iErr := runSubtreeIptCmd(iptBin, "-t", "mangle", "-I", "POSTROUTING", strconv.Itoa(saveLn), "-j", "HNC_APP_LIMIT_DOWN"); iErr != nil {
-				_, _ = runSubtreeIptCmd(iptBin, "-t", "mangle", "-A", "POSTROUTING", "-j", "HNC_APP_LIMIT_DOWN")
-			}
-		} else {
-			if _, iErr := runSubtreeIptCmd(iptBin, "-t", "mangle", "-I", "POSTROUTING", "1", "-j", "HNC_APP_LIMIT_DOWN"); iErr != nil {
-				_, _ = runSubtreeIptCmd(iptBin, "-t", "mangle", "-A", "POSTROUTING", "-j", "HNC_APP_LIMIT_DOWN")
-			}
-		}
-	}
 }
 
 func (s *server) apiV6NativeSubtreesGet(w http.ResponseWriter, _ *http.Request) {

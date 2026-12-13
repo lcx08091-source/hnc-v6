@@ -653,36 +653,17 @@ func TestRC7W06DeadlockOffloadAndSubtreeFixes(t *testing.T) {
 	})
 
 	// 2. B022: filter/FORWARD HNC_QUIC_APPLIM 错位排在 HNC_WHITELIST 之前时自动摘除并重插到锚点之后
-	origRunner := nativeIptCmdRunner
-	var quicCmds []string
-	quicMisordered := true
-	nativeIptCmdRunner = func(_ string, args ...string) (string, error) {
-		cmdStr := strings.Join(args, " ")
-		quicCmds = append(quicCmds, cmdStr)
-		switch {
-		case strings.Contains(cmdStr, "-t mangle -C FORWARD -j HNC_APP_LIMIT_UP"):
-			return "", nil
-		case strings.Contains(cmdStr, "-t filter -C FORWARD -j HNC_QUIC_APPLIM"):
-			if quicMisordered {
-				return "", nil
-			}
-			return "", errors.New("deleted")
-		case strings.Contains(cmdStr, "-t filter -D FORWARD -j HNC_QUIC_APPLIM"):
-			quicMisordered = false
-			return "", nil
-		case strings.Contains(cmdStr, "-t filter -L FORWARD -n --line-numbers"):
-			if quicMisordered {
-				return "Chain FORWARD (policy ACCEPT)\n1    HNC_QUIC_APPLIM  all  --  0.0.0.0/0  0.0.0.0/0\n2    HNC_CTRL         all  --  0.0.0.0/0  0.0.0.0/0\n3    HNC_WHITELIST    all  --  0.0.0.0/0  0.0.0.0/0\n", nil
-			}
-			return "Chain FORWARD (policy ACCEPT)\n1    HNC_CTRL       all  --  0.0.0.0/0  0.0.0.0/0\n2    HNC_WHITELIST  all  --  0.0.0.0/0  0.0.0.0/0\n", nil
-		case strings.Contains(cmdStr, "-t mangle -C POSTROUTING -j HNC_APP_LIMIT_DOWN"):
-			return "", nil
-		}
-		return "", nil
+	lab := installFWLab(t)
+	lab.tables["iptables mangle"] += "-N HNC_APP_LIMIT_UP\n-N HNC_APP_LIMIT_DOWN\n-A FORWARD -j HNC_APP_LIMIT_UP\n-A POSTROUTING -j HNC_APP_LIMIT_DOWN\n"
+	lab.tables["iptables filter"] = "-P FORWARD ACCEPT\n-N HNC_QUIC_APPLIM\n-N HNC_CTRL\n-N HNC_WHITELIST\n-A FORWARD -j HNC_QUIC_APPLIM\n-A FORWARD -j HNC_CTRL\n-A FORWARD -j HNC_WHITELIST\n"
+	if err := ensureAppLimitTopHooksOnBin("/system/bin/iptables"); err != nil {
+		t.Fatal(err)
 	}
-	ensureAppLimitTopHooksOnBin("/system/bin/iptables")
-	nativeIptCmdRunner = origRunner
-	joinedQuic := strings.Join(quicCmds, "\n")
+	img, e := fwReadImage("iptables", "filter")
+	if e != nil || img.checkAppHooks(true) != nil {
+		t.Fatalf("quic readback: %+v %v", img, e)
+	}
+	joinedQuic := strings.ReplaceAll(strings.Join(lab.calls, "\n"), "iptables ", "-t ")
 	if !strings.Contains(joinedQuic, "-t filter -D FORWARD -j HNC_QUIC_APPLIM") ||
 		!strings.Contains(joinedQuic, "-t filter -I FORWARD 3 -j HNC_QUIC_APPLIM") {
 		t.Fatalf("expected HNC_QUIC_APPLIM relocated after HNC_WHITELIST (pos 3), got:\n%s", joinedQuic)

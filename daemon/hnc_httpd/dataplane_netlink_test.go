@@ -1114,40 +1114,19 @@ func TestV6ExpressAndUpdateLeashNetlinkEncoding(t *testing.T) {
 func TestEnsureAppLimitTopHooksBeforeHNCSaveAndBatchMultiIfindex(t *testing.T) {
 	// 1. 验证 ensureAppLimitTopHooksOnBin 确保 mangle/FORWARD(HNC_APP_LIMIT_UP)、filter/FORWARD(HNC_QUIC_APPLIM)
 	//    以及 mangle/POSTROUTING 严格在 HNC_SAVE 之前挂载 HNC_APP_LIMIT_DOWN (含错位自动纠正)
-	origRunner := nativeIptCmdRunner
-	defer func() { nativeIptCmdRunner = origRunner }()
-
-	var recorded []string
-	postMisordered := true
-	nativeIptCmdRunner = func(_ string, args ...string) (string, error) {
-		cmdStr := strings.Join(args, " ")
-		recorded = append(recorded, cmdStr)
-		switch {
-		case strings.Contains(cmdStr, "-t mangle -C FORWARD -j HNC_APP_LIMIT_UP"):
-			return "", errors.New("missing")
-		case strings.Contains(cmdStr, "-t mangle -L FORWARD -n --line-numbers"):
-			return "Chain FORWARD (policy ACCEPT)\n1    HNC_RESTORE  all  --  0.0.0.0/0  0.0.0.0/0\n2    HNC_MARK     all  --  0.0.0.0/0  0.0.0.0/0\n3    HNC_STATS    all  --  0.0.0.0/0  0.0.0.0/0\n", nil
-		case strings.Contains(cmdStr, "-t filter -C FORWARD -j HNC_QUIC_APPLIM"):
-			return "", errors.New("missing")
-		case strings.Contains(cmdStr, "-t mangle -C POSTROUTING -j HNC_APP_LIMIT_DOWN"):
-			if postMisordered {
-				return "", nil
-			}
-			return "", errors.New("deleted")
-		case strings.Contains(cmdStr, "-t mangle -D POSTROUTING -j HNC_APP_LIMIT_DOWN"):
-			postMisordered = false
-			return "", nil
-		case strings.Contains(cmdStr, "-t mangle -L POSTROUTING -n --line-numbers"):
-			if postMisordered {
-				return "Chain POSTROUTING (policy ACCEPT)\n1    HNC_SAVE            all  --  0.0.0.0/0  0.0.0.0/0\n2    HNC_APP_LIMIT_DOWN  all  --  0.0.0.0/0  0.0.0.0/0\n", nil
-			}
-			return "Chain POSTROUTING (policy ACCEPT)\n2    HNC_SAVE  all  --  0.0.0.0/0  0.0.0.0/0\n", nil
-		}
-		return "", nil
+	lab := installFWLab(t)
+	lab.tables["iptables mangle"] = "-P FORWARD ACCEPT\n-N HNC_MARK\n-N HNC_STATS\n-N HNC_SAVE\n-N HNC_APP_LIMIT_UP\n-N HNC_APP_LIMIT_DOWN\n-A FORWARD -j HNC_RESTORE\n-A FORWARD -j HNC_MARK\n-A FORWARD -j HNC_STATS\n-A POSTROUTING -j HNC_RESTORE\n-A POSTROUTING -j HNC_SAVE\n-A POSTROUTING -j HNC_APP_LIMIT_DOWN\n"
+	lab.tables["iptables filter"] = "-P FORWARD ACCEPT\n-N HNC_QUIC_APPLIM\n"
+	if err := ensureAppLimitTopHooksOnBin("/system/bin/iptables"); err != nil {
+		t.Fatal(err)
 	}
-
-	ensureAppLimitTopHooksOnBin("/system/bin/iptables")
-	allCmds := strings.Join(recorded, "\n")
+	for _, tab := range []string{"filter", "mangle"} {
+		img, err := fwReadImage("iptables", tab)
+		if err != nil || img.checkAppHooks(true) != nil {
+			t.Fatalf("hook order %v %v", err, img)
+		}
+	}
+	allCmds := strings.ReplaceAll(strings.Join(lab.calls, "\n"), "iptables ", "-t ")
 	if !strings.Contains(allCmds, "-t mangle -I FORWARD 4 -j HNC_APP_LIMIT_UP") {
 		t.Fatalf("expected HNC_APP_LIMIT_UP inserted at FORWARD pos 4, got:\n%s", allCmds)
 	}

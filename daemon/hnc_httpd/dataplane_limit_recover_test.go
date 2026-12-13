@@ -38,13 +38,12 @@ func installLimitRestoreKernel(t *testing.T, s *server) *hnc08Kernel {
 		}
 		return len(ips), nil
 	}
-	base, bins, neigh, resolve, owned := v6EnsureBaseHooksFn, v6ResolveRestoreBinFn, v6DumpIPv6NeighborsFn, v6ResolveIfaceIndexFn, nlLimitRootOwnedFn
+	neigh, resolve, owned := v6DumpIPv6NeighborsFn, v6ResolveIfaceIndexFn, nlLimitRootOwnedFn
 	t.Cleanup(func() {
 		v6UpsertDeviceHTBWithDirFn, v6DumpHTBClassStatsOnSockFn, v6CleanupOwnedHTBFn, v6ReconcileRestoreFn = up, dump, clean, reconcile
-		v6EnsureBaseHooksFn, v6ResolveRestoreBinFn, v6DumpIPv6NeighborsFn, v6ResolveIfaceIndexFn, nlLimitRootOwnedFn = base, bins, neigh, resolve, owned
+		v6DumpIPv6NeighborsFn, v6ResolveIfaceIndexFn, nlLimitRootOwnedFn = neigh, resolve, owned
 	})
-	v6EnsureBaseHooksFn = func() bool { return false }
-	v6ResolveRestoreBinFn = func(string) string { return "" }
+	installFWLab(t)
 	v6DumpIPv6NeighborsFn = func(map[int]bool) (map[string][]net.IP, error) { return nil, nil }
 	v6ResolveIfaceIndexFn = nlResolveIfaceIndexFn
 	nlLimitRootOwnedFn = func(_, name string, idx int) bool { return name == "ap0" && idx == 99 }
