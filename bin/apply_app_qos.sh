@@ -760,7 +760,8 @@ aq_reconcile_hooks() {
 ipt_build() {
     probe_ipv6 || return 1
     local v4_batch="$AQ_TMP/v4" v6_batch="$AQ_TMP/v6" v6_neigh="" _n6_raw="" T batch rbin rows
-    if [ "$IPV6_OK" = 1 ]; then
+    # 纯槽位计划不重建历史邻居地址，保留两族 MAC 与队列归属。
+    if [ "$IPV6_OK" = 1 ] && [ -z "$AQ_SLOT_GEN" ]; then
         _n6_raw=$(ip -6 neigh show dev "$IFACE" 2>/dev/null) ||
             _n6_raw=$(ip neigh show dev "$IFACE" 2>/dev/null) || return 1
         v6_neigh=$(printf '%s\n' "$_n6_raw" | awk "$TC_IPV6_AWK"'
@@ -876,7 +877,7 @@ aq_validate_plan() {
         function mac(v,   b,i) {
             if(split(v,b,":")!=6)return 0
             for(i=1;i<=6;i++)if(b[i]!~/^[a-fA-F0-9][a-fA-F0-9]$/)return 0
-            return v!="00:00:00:00:00:00" && tolower(v)!="ff:ff:ff:ff:ff:ff"
+            return v!="00:00:00:00:00:00" && tolower(v)!="ff:ff:ff:ff:ff:ff" && tolower(v)!~/^02:5e:00:/
         }
         !NF {next}
         $1=="iface" {
@@ -906,9 +907,23 @@ aq_validate_plan() {
         }' "$PLAN"
 }
 
+# 在线表缺失或过期不能授权任何地址。仅槽位撤回仍须确认同一热点、接口
+# 代次和规则快照，避免旧计划在接口重建后抢走另一批设备的配置。
+aq_slot_generation() {
+    local rules="$HNC_DIR/data/rules.json"
+    [ -f "$rules" ] && [ ! -L "$rules" ] &&
+        [ "$(tc_marker_value "$RUN/hnc_state")" = "ACTIVE:$IFACE" ] &&
+        [ "$AQ_IDX" = "$(tc_ifindex "$IFACE")" ] &&
+        [ "$AQ_IDX" = "$(tc_marker_value "$RUN/tc_ifindex_$IFACE")" ] &&
+        stat -c '%d:%i:%s:%Y' "$RUN/hnc_state" "$rules" 2>/dev/null
+}
+aq_slot_current() {
+    [ -z "$AQ_SLOT_GEN" ] || [ "$AQ_SLOT_GEN" = "$(aq_slot_generation)" ]
+}
+
 # 仅带动态地址的计划需要核对会话。无代次的旧地址只供无锁、无 PID 的旧档使用。
 aq_session_current() {
-    [ -z "$AQ_SESSION" ] || [ "$AQ_SESSION" = "$(tc_app_hotspot_session "$RUN")" ]
+    aq_slot_current && { [ -z "$AQ_SESSION" ] || [ "$AQ_SESSION" = "$(tc_app_hotspot_session "$RUN")" ]; }
 }
 
 # 原始快照留给 aq_inputs_current 比对，实际签名和下发均使用去掉旧地址的副本。
@@ -923,12 +938,28 @@ aq_drop_ips() {
 # 计划由调度器生成，安装前后重新核对持久化开关、槽号与在线表。
 # 避免排队期间撤销的应用策略、DHCP 换主或转给弱网的父类被旧计划抢回。
 aq_check_clients() {
-    local clients="$AQ_TMP/clients"
-    sh "$HNC_DIR/bin/tc_restore_plan.sh" "$IFACE" --clients > "$clients" || return 1
-    awk '
-        FILENAME==ARGV[1] && $1=="client"{
+    local clients="$AQ_TMP/clients" rc=0 slots=0
+    sh "$HNC_DIR/bin/tc_restore_plan.sh" "$IFACE" --clients > "$clients" || rc=$?
+    if [ "$rc" = 3 ] && [ ! -s "$clients" ]; then
+        # 只接受调度器明确生成的纯槽位计划。会话失效之后临时移除地址
+        # 的副本不能绕过原本对本地 IP、远端分类和 epoch 的归属检查。
+        awk '!NF || ($1=="iface" && NF==2){next}
+            $1=="dev" && NF==3 {n++;next}
+            {bad=1} END{exit (bad || !n)}' "$AQ_RAW_PLAN" || return 1
+        if [ -z "$AQ_SLOT_GEN" ]; then
+            AQ_SLOT_GEN=$(aq_slot_generation) && [ -n "$AQ_SLOT_GEN" ] || return 1
+        fi
+        aq_slot_current && sh "$HNC_DIR/bin/tc_restore_plan.sh" - --slots > "$clients" &&
+            aq_slot_current || return 1
+        slots=1
+    else
+        [ "$rc" = 0 ] && [ -z "$AQ_SLOT_GEN" ] || return 1
+    fi
+    awk -v slots="$slots" '
+        FILENAME==ARGV[1] {
+            if($1!="client" || NF!=10)exit 1
             m=$2
-            if($8==0 && $9==1) {
+            if($8==0 && $9==1 && $5>0 && m!~/^02:5e:00:/ && m!="00:00:00:00:00:00" && m!="ff:ff:ff:ff:ff:ff") {
                 owner[m]=$5
                 if($4==1)addr[m]=$3
             }
@@ -937,7 +968,9 @@ aq_check_clients() {
         $1=="dev"{
             m=tolower($3)
             if(!(m in owner) || owner[m]!=$2 || (NF==4 && addr[m]!=$4))exit 1
+            delete owner[m]
         }
+        END{if(slots) for(m in owner)exit 1}
     ' "$clients" "$PLAN"
 }
 
@@ -1029,7 +1062,7 @@ $AQ_PENDING"
         [ -n "$dev" ] || continue
         printf '%s\n' "$desired" | grep -Fxq "$dev $cid" && continue
         mid=$cid; [ "$cid" != 100 ] || mid=1
-        tc_lock_verify && aq_retire "$dev" "$mid" || return 1
+        tc_lock_verify && aq_slot_current && aq_retire "$dev" "$mid" || return 1
     done <<EOF
 $combined
 EOF
@@ -1039,7 +1072,7 @@ EOF
     fi
     while read -r mid mac ip; do
         [ -n "$mid" ] || continue
-        tc_lock_verify && [ "$AQ_IDX" = "$(tc_ifindex "$IFACE")" ] || return 1
+        tc_lock_verify && aq_slot_current && [ "$AQ_IDX" = "$(tc_ifindex "$IFACE")" ] || return 1
         cid=$(class_for_mid "$mid")
         if children_ok "$IFACE" "$mid" && aq_ready "$IFACE" "$mid" "$cid"; then continue; fi
         AQ_NEW=""
@@ -1083,6 +1116,7 @@ aq_tc_lock || { log "busy: preserve previous application QoS state"; exit 12; }
 AQ_TMP=$(mktemp -d "$RUN/.al_input.XXXXXX") || exit 14
 SOURCE=""
 AQ_SESSION=""
+AQ_SLOT_GEN=""
 if ! tc_app_prepare_inputs "$AQ_TMP"; then
     log_error "application state unavailable or inconsistent; preserving previous queues"
     if [ ! -e "$RUN/app_limit.dirty" ] && [ ! -L "$RUN/app_limit.dirty" ]; then
