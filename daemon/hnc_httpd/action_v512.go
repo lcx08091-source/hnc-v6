@@ -94,6 +94,10 @@ func (s *server) apiUsageMonth(w http.ResponseWriter, r *http.Request) {
 	s.limitCtl.NoteUsageMonthRequest() // 5 分钟内 tick 会算 DPI 下限
 	now := time.Now()
 	billingDay, _, _ := readBillingDayCached(s.hncDir, nil)
+	if billingDay == 0 {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{"ok": false, "error": "billing_unavailable", "detail": "结算日配置不可读，月用量暂不可用"})
+		return
+	}
 	start := billingPeriodStart(now, billingDay)
 
 	usageCache.mu.Lock()

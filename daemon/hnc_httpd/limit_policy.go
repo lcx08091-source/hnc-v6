@@ -115,23 +115,6 @@ func defaultQuotaNotifyExec(ctx context.Context, title, body string) error {
 	return err
 }
 
-func dispatchQuotaNotificationsAsync(items []quotaAsyncNotif) {
-	fn := getQuotaNotifyExecFn()
-	if fn == nil {
-		return
-	}
-	for _, it := range items {
-		item := it
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), quotaNotifyTimeout)
-			defer cancel()
-			if err := fn(ctx, item.title, item.body); err != nil {
-				log.Printf("limitctl: async quota notification error/timeout: %v", err)
-			}
-		}()
-	}
-}
-
 // ── 纯数据类型 ────────────────────────────────────────────────
 
 // limitRule 一台设备在 tc/iptables 层的规则。kbit, 0 = 该方向不限速。
@@ -391,15 +374,25 @@ type usageAcc struct {
 	// 合计记到 rx 上); MonthBytes 仍是配额判定的唯一口径。
 	MonthRx uint64 `json:"month_rx,omitempty"`
 	MonthTx uint64 `json:"month_tx,omitempty"`
+	// 不并入差分计数，旧文件无值时从当前历史重建。
+	HistDay     uint64 `json:"hist_day,omitempty"`
+	HistMonthRx uint64 `json:"hist_month_rx,omitempty"`
+	HistMonthTx uint64 `json:"hist_month_tx,omitempty"`
+	HistSources string `json:"hist_sources,omitempty"`
+}
+
+func (u usageAcc) hasBytes() bool {
+	return u.DayBytes > 0 || u.MonthBytes > 0 || u.HistDay > 0 || u.HistMonthRx > 0 || u.HistMonthTx > 0
 }
 
 // rollover 进入新周期时清零对应累加。
 func (u *usageAcc) rollover(dayKey, monthKey string) {
 	if u.DayKey != dayKey {
-		u.DayKey, u.DayBytes = dayKey, 0
+		u.DayKey, u.DayBytes, u.HistDay = dayKey, 0, 0
 	}
 	if u.MonthKey != monthKey {
 		u.MonthKey, u.MonthBytes, u.MonthRx, u.MonthTx = monthKey, 0, 0, 0
+		u.HistMonthRx, u.HistMonthTx = 0, 0
 	}
 }
 
@@ -488,6 +481,7 @@ type limitCtl struct {
 	histMonSplit map[string]rxTxPair // v5.26 T4: 月度 DPI 合计的 rx/tx 拆分
 	histOldest   int64               // v5.26 T4: 本计费月 DPI 数据最老一行(oldest_data)
 	histMonKey   string              // 已计算 DPI 下限的计费月 key(空=没算过, usage_month 走回退)
+	histAliases  map[string]string
 	histAt       time.Time
 	histKey      string
 	lastRollDay  string
@@ -500,8 +494,9 @@ type limitCtl struct {
 	stateLoaded  bool
 	fileIssue    string
 
-	viewMu sync.RWMutex
-	view   map[string]limitView
+	viewMu    sync.RWMutex
+	viewIssue string
+	view      map[string]limitView
 
 	poke chan struct{}
 	// apply 把 obs → to 的差异落到系统; 测试注入。
@@ -553,7 +548,7 @@ func (c *limitCtl) isZeroPasserbyDevLocked(mac string, s *ctlDevState) bool {
 	if c.policies[mac] != nil || s.Adopted {
 		return false
 	}
-	return s.Usage.DayBytes == 0 && s.Usage.MonthBytes == 0
+	return !s.Usage.hasBytes()
 }
 
 func (c *limitCtl) isEvictableDevLocked(mac string, s *ctlDevState) bool {
@@ -652,7 +647,7 @@ func (c *limitCtl) enforceDeviceCapLocked(devs map[string]devObs, devsOK bool) {
 		var hasBytes bool
 		if s != nil {
 			ls = s.LastSeen
-			hasBytes = s.Usage.DayBytes > 0 || s.Usage.MonthBytes > 0
+			hasBytes = s.Usage.hasBytes()
 		}
 		cands = append(cands, evictCand{
 			mac:      mac,
@@ -809,46 +804,35 @@ func numOf(v interface{}) float64 {
 	return 0
 }
 
+// 可选配置缺省时兼容旧版。存在但读不出、格式或数值错误时返回 0，
+// 由调用者暂停本轮结算，防止误按自然月清空累计量。
 func readBillingDayCached(hncDir string, cache *jsonFileCache) (int, map[string]interface{}, bool) {
-	var rulesRoot map[string]interface{}
-	rulesOK := false
-	rulesPath := filepath.Join(hncDir, "data", "rules.json")
-	if cache != nil {
-		if v, err := cache.read(rulesPath); err == nil {
-			if m, ok := v.(map[string]interface{}); ok {
-				rulesRoot, rulesOK = m, true
+	readObject := func(path string) (map[string]interface{}, bool) {
+		raw, err := cache.read(path)
+		if os.IsNotExist(err) {
+			return nil, true
+		}
+		m, ok := raw.(map[string]interface{})
+		return m, err == nil && ok && m != nil
+	}
+	rules, ok := readObject(filepath.Join(hncDir, "data", "rules.json"))
+	if !ok {
+		return 0, nil, false
+	}
+	phone, ok := readObject(puConfigPath(hncDir))
+	if !ok {
+		return 0, rules, rules != nil
+	}
+	for _, cfg := range []map[string]interface{}{phone, rules} {
+		if v, has := cfg["billing_day"]; has {
+			day := numOf(v)
+			if !(day >= 1 && day <= 31 && math.Trunc(day) == day) {
+				return 0, rules, rules != nil
 			}
-		}
-	} else if b, err := os.ReadFile(rulesPath); err == nil {
-		if json.Unmarshal(b, &rulesRoot) == nil {
-			rulesOK = true
+			return int(day), rules, rules != nil
 		}
 	}
-	bd := 0
-	puPath := puConfigPath(hncDir)
-	if cache != nil {
-		if v, err := cache.read(puPath); err == nil {
-			if m, ok := v.(map[string]interface{}); ok {
-				if n := int(numOf(m["billing_day"])); n >= 1 && n <= 31 {
-					bd = n
-				}
-			}
-		}
-	} else if raw, err := os.ReadFile(puPath); err == nil {
-		var cfg struct {
-			BillingDay int `json:"billing_day"`
-		}
-		if json.Unmarshal(raw, &cfg) == nil && cfg.BillingDay >= 1 && cfg.BillingDay <= 31 {
-			bd = cfg.BillingDay
-		}
-	}
-	if bd == 0 && rulesRoot != nil {
-		bd = int(numOf(rulesRoot["billing_day"]))
-	}
-	if bd < 1 || bd > 31 {
-		bd = 1
-	}
-	return bd, rulesRoot, rulesOK
+	return 1, rules, rules != nil
 }
 
 func (c *limitCtl) readBillingDay() int {
@@ -893,6 +877,9 @@ func readPolicyRules(hncDir string) (map[string]limitObservation, int, bool) {
 		return nil, bd, false
 	}
 	out, ok := policyObservations(root)
+	if !ok {
+		return nil, 0, false
+	}
 	return out, bd, ok
 }
 
@@ -937,37 +924,8 @@ func policyObservations(root map[string]any) (map[string]limitObservation, bool)
 
 // sumStatsHistory 汇总 data/dpi_history/stats.YYYYMMDD.jsonl(回退 run/stats.YYYYMMDD.jsonl) 在 [from,to) 的每 MAC tx+rx。
 func sumStatsHistory(hncDir string, from, to time.Time) map[string]uint64 {
-	out := map[string]uint64{}
-	resolve := macAliasResolver(hncDir) // v5.21: 合并过的旧 MAC 用量计入新 MAC 的配额
-	for _, dk := range dayFileKeys(from, to) {
-		path, ok := resolveStatsJSONLPath(hncDir, dk)
-		if !ok {
-			continue
-		}
-		f, err := os.Open(path)
-		if err != nil {
-			continue
-		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for sc.Scan() {
-			var row struct {
-				T   int64  `json:"t"`
-				MAC string `json:"mac"`
-				TX  uint64 `json:"tx"`
-				RX  uint64 `json:"rx"`
-			}
-			if json.Unmarshal(sc.Bytes(), &row) != nil || row.MAC == "" {
-				continue
-			}
-			if row.T < from.Unix() || row.T >= to.Unix() {
-				continue
-			}
-			out[resolve(row.MAC)] += row.TX + row.RX
-		}
-		f.Close()
-	}
-	return out
+	daily, _, _ := scanPolicyHistory(hncDir, from, from, to, loadMACAliases(hncDir))
+	return daily
 }
 
 func maxU(a, b uint64) uint64 {
@@ -982,13 +940,17 @@ type rxTxPair struct {
 	RX, TX uint64
 }
 
-// sumStatsHistorySplit 与 sumStatsHistory 同源同过滤, 但保留 rx/tx 拆分,
-// 并返回窗口内最老一行的时间戳(usage_month 的 oldest_data)。只服务月度:
-// 配额判定仍用合计(sumStatsHistory), 拆分只影响 API 展示。
+// sumStatsHistorySplit 使用同一过滤与归属口径并附带最早数据时间。
 func sumStatsHistorySplit(hncDir string, from, to time.Time) (map[string]rxTxPair, int64) {
+	_, monthly, oldest := scanPolicyHistory(hncDir, from, from, to, loadMACAliases(hncDir))
+	return monthly, oldest
+}
+
+// 扫描计费月一次，同时得到今日流量。两组数据共用同一份 MAC 归属快照。
+func scanPolicyHistory(hncDir string, from, day, to time.Time, aliases map[string]string) (map[string]uint64, map[string]rxTxPair, int64) {
+	daily := map[string]uint64{}
 	out := map[string]rxTxPair{}
-	oldest := int64(0)
-	resolve := macAliasResolver(hncDir)
+	var oldest int64
 	for _, dk := range dayFileKeys(from, to) {
 		path, ok := resolveStatsJSONLPath(hncDir, dk)
 		if !ok {
@@ -1007,7 +969,11 @@ func sumStatsHistorySplit(hncDir string, from, to time.Time) (map[string]rxTxPai
 				TX  uint64 `json:"tx"`
 				RX  uint64 `json:"rx"`
 			}
-			if json.Unmarshal(sc.Bytes(), &row) != nil || row.MAC == "" {
+			if json.Unmarshal(sc.Bytes(), &row) != nil {
+				continue
+			}
+			row.MAC = strings.ToLower(row.MAC)
+			if !macRE.MatchString(row.MAC) || limitSkipMAC(row.MAC) {
 				continue
 			}
 			if row.T < from.Unix() || row.T >= to.Unix() {
@@ -1016,14 +982,18 @@ func sumStatsHistorySplit(hncDir string, from, to time.Time) (map[string]rxTxPai
 			if oldest == 0 || row.T < oldest {
 				oldest = row.T
 			}
-			p := out[resolve(row.MAC)]
+			mac := resolveMACAlias(aliases, row.MAC)
+			if row.T >= day.Unix() {
+				daily[mac] += row.RX + row.TX
+			}
+			p := out[mac]
 			p.RX += row.RX
 			p.TX += row.TX
-			out[resolve(row.MAC)] = p
+			out[mac] = p
 		}
 		f.Close()
 	}
-	return out, oldest
+	return daily, out, oldest
 }
 
 func (c *limitCtl) devState(mac string) *ctlDevState {
@@ -1101,6 +1071,15 @@ func (c *limitCtl) tick(now time.Time) {
 		obs, billingDay, rulesOK = readPolicyRules(c.hncDir)
 	}
 
+	if billingDay == 0 {
+		c.viewMu.Lock()
+		if c.viewIssue == "" {
+			c.viewIssue = "规则或结算日配置不可读，已暂停自动策略并保留上次用量"
+			log.Printf("limitctl: %s", c.viewIssue)
+		}
+		c.viewMu.Unlock()
+		return
+	}
 	ms := billingPeriodStart(now, billingDay)
 	monKey := ms.Format("2006-01-02")
 
@@ -1143,23 +1122,7 @@ func (c *limitCtl) tick(now time.Time) {
 	c.enforceDeviceCapLocked(devs, devsOK)
 	// 2) 历史下限(DPI 增量文件), 15 分钟 / 周期切换时刷新
 	hk := dayKey + "|" + monKey
-	if c.histKey != hk || now.Sub(c.histAt) >= limitHistEvery || now.Before(c.histAt) {
-		// v5.26 T4: DPI 下限不再只服务设备配额 —— 有设备策略、全局告警
-		// 月度配额开启、或最近 5 分钟有人请求过 /api/usage_month, 都要算。
-		if len(c.policies) > 0 || c.globalQuotaOn() || now.Sub(c.usageMonthAt) < limitUsageMonthKeep {
-			c.histDay = sumStatsHistory(c.hncDir, ds, now.Add(time.Second))
-			split, oldest := sumStatsHistorySplit(c.hncDir, ms, now.Add(time.Second))
-			c.histMonSplit, c.histOldest = split, oldest
-			c.histMonKey = monKey
-			c.histMon = make(map[string]uint64, len(split))
-			for m, v := range split {
-				c.histMon[m] = v.RX + v.TX
-			}
-		} else {
-			c.histDay, c.histMon, c.histMonSplit, c.histOldest, c.histMonKey = nil, nil, nil, 0, ""
-		}
-		c.histAt, c.histKey = now, hk
-	}
+	c.refreshHistoryLocked(now, ds, ms, dayKey, monKey, len(c.policies) > 0 || globalOn || now.Sub(c.usageMonthAt) < limitUsageMonthKeep)
 
 	// 3) 需要 reconcile 的 MAC: 有策略的 + 仍有未恢复覆盖的
 	macs := map[string]bool{}
@@ -1308,6 +1271,7 @@ func (c *limitCtl) tick(now time.Time) {
 	c.saveStateLocked(now, false)
 
 	c.viewMu.Lock()
+	c.viewIssue = ""
 	c.view = view
 	c.viewMu.Unlock()
 
@@ -1694,8 +1658,6 @@ func (c *limitCtl) maybeAlert(mac string, s *ctlDevState, q *quotaPolicy, period
 	if *alerted == key {
 		return nil
 	}
-	*alerted = key
-	c.dirty = true
 	acfg := alert.NewConfig(c.hncDir)
 	uc := alert.LoadConfig(acfg.AlertsConfigPath)
 	if !uc.Enabled {
@@ -1723,6 +1685,8 @@ func (c *limitCtl) maybeAlert(mac string, s *ctlDevState, q *quotaPolicy, period
 		log.Printf("limitctl: alert append: %v", err)
 		return nil
 	}
+	*alerted = key
+	c.dirty = true
 	return &quotaAsyncNotif{
 		title: "HNC · 设备配额",
 		body:  a.Detail,
