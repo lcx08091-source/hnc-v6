@@ -19,6 +19,7 @@ import (
 	"hnc_httpd/internal/webasset"
 
 	"hnc.io/dpid/runfs"
+	"hnc.io/dpid/tzlocal"
 )
 
 // rateSample — RateLoop 私有的"上一帧"快照: 字节计数器变化时才前移, ts 记录
@@ -1215,7 +1216,7 @@ func twoDigit(n int) string {
 
 func lastNDates(now time.Time, n int) []string {
 	out := make([]string, n)
-	base := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	base := tzlocal.CivilDate(now, 0)
 	for i := 0; i < n; i++ {
 		d := base.AddDate(0, 0, -(n - 1 - i))
 		out[i] = d.Format("2006-01-02")

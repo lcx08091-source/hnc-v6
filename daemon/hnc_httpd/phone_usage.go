@@ -70,6 +70,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/alert"
+	"hnc.io/dpid/tzlocal"
 )
 
 const (
@@ -363,7 +364,7 @@ func puSaveDay(hncDir string, d *puDay) error {
 
 func puReadDaysFromDisk(hncDir string, from, to time.Time) []*puDay {
 	var out []*puDay
-	for t := puMidnight(from); !t.After(to); t = t.AddDate(0, 0, 1) {
+	for t := puMidnight(from); !t.After(to); t = tzlocal.DayStart(t, 1) {
 		if d, ok := puLoadDay(hncDir, t.Format("20060102")); ok {
 			out = append(out, d)
 		}
@@ -860,38 +861,29 @@ func puCycleStart(now time.Time, billingDay int) time.Time {
 	if billingDay < 1 || billingDay > 28 {
 		billingDay = 1
 	}
-	y, m, d := now.Date()
-	if d < billingDay {
-		m--
-		if m < time.January {
-			m, y = time.December, y-1
-		}
-	}
-	return time.Date(y, m, billingDay, 0, 0, 0, 0, now.Location())
+	return billingPeriodStart(now, billingDay)
 }
 
 // puCycleEnd 下一个周期起点(不含)
 func puCycleEnd(start time.Time) time.Time {
-	return time.Date(start.Year(), start.Month()+1, start.Day(), 0, 0, 0, 0, start.Location())
+	return tzlocal.DateStart(start.Year(), start.Month()+1, start.Day(), start.Location())
 }
 
 func puMidnight(t time.Time) time.Time {
-	y, m, d := t.Date()
-	return time.Date(y, m, d, 0, 0, 0, 0, t.Location())
+	return localDayStart(t)
 }
 
 // puPeriodStart period → 起点(本地零点)。未知 period 当 cycle。
 func puPeriodStart(period string, now time.Time, billingDay int) (string, time.Time) {
-	today := puMidnight(now)
 	switch period {
 	case "month":
-		return period, time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+		return period, tzlocal.DateStart(now.Year(), now.Month(), 1, now.Location())
 	case "today":
-		return period, today
+		return period, puMidnight(now)
 	case "7d":
-		return period, today.AddDate(0, 0, -6)
+		return period, tzlocal.DayStart(now, -6)
 	case "30d":
-		return period, today.AddDate(0, 0, -29)
+		return period, tzlocal.DayStart(now, -29)
 	default:
 		return "cycle", puCycleStart(now, billingDay)
 	}
@@ -1462,7 +1454,7 @@ func (e *puEngine) flush(now time.Time) {
 	if !sane {
 		return
 	}
-	cut := now.AddDate(0, 0, -puKeepDays).Format("20060102")
+	cut := tzlocal.CivilDate(now, -puKeepDays).Format("20060102")
 	puMigrateLegacyRunDays(e.hncDir, cut)
 	ents, _ := os.ReadDir(filepath.Join(e.hncDir, "data"))
 	for _, en := range ents {
@@ -1495,7 +1487,7 @@ func reflectDayEqual(a, b *puDay) bool {
 // days 读 [from, to] 每天(含), 今天及尚未成功落盘的跨零点脏天优先取内存里的最新值。缺失的天跳过。
 func (e *puEngine) days(from, to time.Time) []*puDay {
 	var out []*puDay
-	for t := puMidnight(from); !t.After(to); t = t.AddDate(0, 0, 1) {
+	for t := puMidnight(from); !t.After(to); t = tzlocal.DayStart(t, 1) {
 		date := t.Format("20060102")
 		e.mu.Lock()
 		var d *puDay

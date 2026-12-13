@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/output"
+	"hnc.io/dpid/tzlocal"
 )
 
 const (
@@ -121,7 +122,7 @@ func (s *server) apiDPIHistoryAt(w http.ResponseWriter, r *http.Request, now tim
 	// 过滤: UTC+8 下 days=1 实际是本地 08:00 起(凌晨看到的是昨天 08:00 以后),
 	// 与 by_hour 的本地小时口径打架。现按窗口覆盖的日期集合找文件(dpid 以
 	// UTC 日期命名, 见 dayFileKeys)并按行 t 过滤。
-	windowStart := localDayStart(now).AddDate(0, 0, -(days - 1))
+	windowStart := tzlocal.DayStart(now, 1-days)
 	fromTs, toTs := windowStart.Unix(), now.Unix()
 
 	// 每个日期只扫描一次。默认只保留聚合桶，显式 raw=1 也逐行输出。

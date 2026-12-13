@@ -18,11 +18,13 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"hnc.io/dpid/tzlocal"
 )
 
-// localDayStart 返回 t 所在本地日的零点。
+// localDayStart 返回 t 所在本地日的首个实际时刻。
 func localDayStart(t time.Time) time.Time {
-	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+	return tzlocal.DayStart(t, 0)
 }
 
 // dayFileKeys v5.11: 返回覆盖 [from, to] 时间窗所需的按日文件名键(YYYYMMDD),
@@ -39,8 +41,9 @@ func dayFileKeys(from, to time.Time) []string {
 	seen := map[string]bool{}
 	var keys []string
 	add := func(start, end time.Time) {
-		d := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, start.Location())
-		for !d.After(end) {
+		// 遍历日期标签，避免跳过午夜后把 01 点带到后面的普通日期。
+		d, last := tzlocal.CivilDate(start, 0), tzlocal.CivilDate(end.In(start.Location()), 0)
+		for !d.After(last) {
 			k := d.Format("20060102")
 			if !seen[k] {
 				seen[k] = true
@@ -79,7 +82,7 @@ func onlineMinutesByMAC(hncDir string, days int, now time.Time) map[string]map[s
 func readOnlineMinutes(ctx context.Context, dir string, days int, now time.Time) (map[string]map[string]int, bool, error) {
 	out := make(map[string]map[string]int)
 	path := filepath.Join(dir, "run", "online_hours.jsonl")
-	cutoff := now.AddDate(0, 0, 1-days).Format("20060102")
+	cutoff := tzlocal.CivilDate(now, 1-days).Format("20060102")
 	today := now.Format("20060102")
 	aliases, _, aliasErr := cachedMACAliases(dir)
 	if aliasErr != nil {
