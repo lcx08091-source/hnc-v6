@@ -55,7 +55,12 @@ tc_ifindex() {
     tc_valid_iface "$dev" || return 1
     IFS= read -r idx 2>/dev/null < "${HNC_SYS_NET:-/sys/class/net}/$dev/ifindex" || return 1
     case "$idx" in ''|0*|*[!0-9]*) return 1 ;; esac
-    printf '%s\n' "$idx"
+    # 单参输出当前代次，双参只比较，避免每次核验再起子进程。
+    case "$#" in
+        1) printf '%s\n' "$idx" ;;
+        2) [ "$idx" = "$2" ] ;;
+        *) return 1 ;;
+    esac
 }
 
 tc_dump_dev() {
@@ -74,20 +79,41 @@ tc_dump_dev() {
 tc_leaf() {
     local dump
     dump=$(tc_dump_dev qdisc "$1") || return 2
-    printf '%s\n' "$dump" | awk -v p="1:$2" '
-        $1=="qdisc" {for(i=3;i<NF;i++) if($i=="parent" && $(i+1)==p){print;exit}}'
+    tc_leaf_from_dump "$dump" "$2" "${3:-}"
+}
+
+# 调用方只在同锁、同一代且中间无写入时复用读数，空结果不另行查询。
+tc_leaf_from_dump() {
+    # 弱网快照和写后核验需完整扫完，拒绝截断或同一父类出现多个叶子。
+    printf '%s\n' "$1" | awk -v p="1:$2" -v strict="${3:-}" '
+        $1=="qdisc" {
+            if(strict=="strict" && (NF<4 || $NF=="parent"))exit 2
+            for(i=3;i<NF;i++)if($i=="parent" && $(i+1)==p){
+                if(++n>1)exit 2
+                print
+                if(strict!="strict")exit
+            }
+        }'
 }
 
 tc_class_line() {
     local dump
     dump=$(tc_dump_dev class "$1") || return 2
-    printf '%s\n' "$dump" | awk -v cid="1:$2" '$1=="class" && $2=="htb" && $3==cid {print;exit}'
+    tc_class_line_from_dump "$dump" "$2"
+}
+
+tc_class_line_from_dump() {
+    printf '%s\n' "$1" | awk -v cid="1:$2" '$1=="class" && $2=="htb" && $3==cid {print;exit}'
 }
 
 tc_class_rate() {
     local line
     line=$(tc_class_line "$1" "$2") || return 2
-    printf '%s\n' "$line" | awk '{for(i=4;i<NF;i++) if($i=="rate"){print $(i+1);exit}}'
+    tc_rate_from_class_line "$line"
+}
+
+tc_rate_from_class_line() {
+    printf '%s\n' "$1" | awk '{for(i=4;i<NF;i++) if($i=="rate"){print $(i+1);exit}}'
 }
 
 # 这些单行凭据在 root 下读取。只接受有限长度的普通文件，
@@ -722,7 +748,7 @@ tc_device_class_owned() {
 tc_device_class_owned_from_dump() {
     local dev=$1 cid=$2 idx=$3 classes=$4 leaves=$5 before dump
     case "$cid" in [2-9]|[1-9][0-9]|100) ;; *) return 1 ;; esac
-    [ -n "$idx" ] && [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+    tc_ifindex "$dev" "$idx" || return 1
     printf '%s\n' "$classes" "$leaves" | awk -v c="$cid" -v iface="$dev" -v ifb="${IFB_IFACE:-ifb0}" "$TC_LEAF_AWK$TC_HTB_AWK"'
         $1=="class" && $3=="1:" c {
             if(++parents!=1 || $2!="htb" || $4!="parent" || $5!="1:1")bad=1
@@ -735,7 +761,7 @@ tc_device_class_owned_from_dump() {
     tc_regular_or_missing "$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid" || return 1
     if [ -f "$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid" ]; then
         before=$(tc_marker_value "$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid") || return 1
-        [ "$before" = "$cid" ] && [ "$idx" = "$(tc_ifindex "$dev")" ]
+        [ "$before" = "$cid" ] && tc_ifindex "$dev" "$idx"
         return $?
     fi
     before="$HNC_DIR/run/tc_class_before_$dev.$idx"
@@ -746,7 +772,7 @@ tc_device_class_owned_from_dump() {
         tc_root_marker "$dev" >/dev/null || return 1
     fi
     dump=$(tc filter show dev "$dev" parent 1: 2>/dev/null) || return 1
-    tc_device_fw_signature "$cid" "$dump" && [ "$idx" = "$(tc_ifindex "$dev")" ]
+    tc_device_fw_signature "$cid" "$dump" && tc_ifindex "$dev" "$idx"
 }
 
 # u32 使用四个网络字节序 /32 关键字。压缩或大小写不同的同一地址必须
