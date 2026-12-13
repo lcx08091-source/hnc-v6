@@ -449,11 +449,12 @@ func withDetect(t *testing.T, onDetect func()) *int {
 	t.Helper()
 	n := 0
 	old := ifaceDetectFn
-	ifaceDetectFn = func() {
+	ifaceDetectFn = func() bool {
 		n++
 		if onDetect != nil {
 			onDetect()
 		}
+		return onDetect == nil
 	}
 	t.Cleanup(func() { ifaceDetectFn = old })
 	return &n

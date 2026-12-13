@@ -80,8 +80,6 @@ var (
 	ifaceHintReadFn = readAPBinding
 	// ifaceDetectFn 跑唯一的热点网卡探测器(默认 runIfaceDetect)。
 	ifaceDetectFn = runIfaceDetect
-	// 主循环串行调用，区分暂时起不来探测器和明确的热点关闭。
-	ifaceDetectFailed bool
 	// probeHotspotFn / checkHealthFn 主循环用的两项检查(测试替换成「世界状态」)。
 	probeHotspotFn = probeHotspot
 	checkHealthFn  = checkHealth
@@ -107,12 +105,15 @@ const ifaceDetectTimeout = 15 * time.Second
 
 // runIfaceDetect `sh bin/hnc_iface.sh get`, 经动作记账(动作名 iface_detect)。
 // 输出不用 —— 它把结论写进 run/iface_detect.json, 调用方重读。
-func runIfaceDetect() {
+// 返回 true 仅表示已证实热点关闭。未能探测时必须保留上次活动代次。
+func runIfaceDetect() bool { return runIfaceDetectAt(binDir + "/hnc_iface.sh") }
+
+func runIfaceDetectAt(script string) bool {
 	start := nowFn()
 	ctx, cancel := context.WithTimeout(watchdogCtx, ifaceDetectTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, shellPath(), binDir+"/hnc_iface.sh", "get")
-	cmd.Env = os.Environ()
+	cmd := exec.CommandContext(ctx, shellPath(), script, "get")
+	cmd.Env = append(os.Environ(), "HNC_DIR="+hncDir, "HNC="+hncDir, "HNC_IFACE_LIB=0")
 	cmd.Stdout, cmd.Stderr = nil, nil
 	safeexec.Harden(cmd, time.Second)
 	err := cmd.Run()
@@ -124,24 +125,32 @@ func runIfaceDetect() {
 	} else if err != nil {
 		rc = -1
 	}
-	ifaceDetectFailed = err != nil || rc < 0 || rc == 126 || rc == 127
+	// rc=1 is also used for shell/open failures. Require a fresh explicit
+	// empty interface before allowing retirement of the previous AP.
+	if rc == 0 || rc == 1 {
+		iface, valid := ifacehint.ReadDetectState(natRunDir, nowFn(), natHintFresh)
+		if !valid || (rc == 1) != (iface == "") {
+			rc = 75
+		}
+	}
 	runStatsFn("iface_detect", rc, err, nowFn().Sub(start).Seconds()*1000, nowFn())
+	return rc == 1 && err == nil
 }
 
 // probeHotspot 热点探测(v5.33 起唯一一份; 原 shell probe_valid_hotspot):
 // 先用 5 分钟内的探测结果判; 判不了(陈旧 / 没有 / 网卡没私网 IPv4)就跑一次
-// hnc_iface.sh get 刷新, 再判一次。成功 → rc 0 + "<口> <IP>"; 否则 rc 1(热点没开)。
+// hnc_iface.sh get 刷新, 再判一次。成功 → rc 0 + "<口> <IP>"; rc 1(明确关闭)，rc 2(暂不可观测)。
 func probeHotspot() actionResult {
 	r := nativeProbeHotspot()
+	confirmedOff := false
 	if r.unknown {
-		ifaceDetectFailed = false
-		ifaceDetectFn()
+		confirmedOff = ifaceDetectFn()
 		r = nativeProbeHotspot()
 	}
 	if r.ok {
 		return actionResult{exitCode: 0, stdout: r.iface + " " + r.ip}
 	}
-	if r.blocked || ifaceDetectFailed {
+	if r.blocked || !confirmedOff {
 		return actionResult{exitCode: 2}
 	}
 	return actionResult{exitCode: 1}

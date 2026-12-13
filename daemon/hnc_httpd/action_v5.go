@@ -10,12 +10,15 @@
 package main
 
 import (
+	"encoding/json"
 	"log"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -318,7 +321,7 @@ func validSSID(s string) bool {
 		return false
 	}
 	for _, r := range s {
-		if r < 0x20 { // 拒绝控制字符
+		if unicode.IsControl(r) { // 拒绝控制字符
 			return false
 		}
 	}
@@ -334,14 +337,42 @@ func validPass(s string) bool {
 		return false
 	}
 	for _, r := range s {
-		if r < 0x20 {
+		if unicode.IsControl(r) {
 			return false
 		}
 	}
 	return true
 }
 
+func hotspotWorkerReady(hncDir string) bool {
+	bin := filepath.Join(hncDir, "bin")
+	dir, err := os.Lstat(bin)
+	if err != nil || !dir.IsDir() {
+		return false
+	}
+	f, err := os.Lstat(filepath.Join(bin, "hotspot_autostart.sh"))
+	return err == nil && f.Mode().IsRegular() && f.Size() > 0 && f.Mode().Perm()&0444 != 0
+}
+
 func actionHotspotStart(hncDir string) actionResp {
+	if !hotspotWorkerReady(hncDir) {
+		return actionResp{Error: "hotspot helper unavailable"}
+	}
+	if _, err := os.Lstat(filepath.Join(hncDir, "data", "hnc.paused")); !os.IsNotExist(err) {
+		return actionResp{Error: "hotspot start blocked", Detail: "请先恢复 HNC 服务"}
+	}
+	m, err := readControlRules(hncDir, nil)
+	_, _, valid := hotspotStartupOptions(m)
+	if err != nil || !valid {
+		return actionResp{Error: "hotspot config unavailable"}
+	}
+	for key, check := range map[string]func(string) bool{"hotspot_ssid": validSSID, "hotspot_pass": validPass} {
+		if v, ok := m[key]; ok {
+			if s, ok := v.(string); !ok || (s != "" && !check(s)) {
+				return actionResp{Error: "invalid hotspot settings"}
+			}
+		}
+	}
 	// rc24: run DETACHED with start-now (skips the boot delay). hotspot_autostart.sh
 	// can take 10-90s (SELinux inject + wifi service wait + cmd retries); running it
 	// synchronously under the global write lock timed out the HTTP request (~9s
@@ -350,15 +381,18 @@ func actionHotspotStart(hncDir string) actionResp {
 	if err := runBinDetached(hncDir, "hotspot_autostart.sh", "start-now"); err != nil {
 		return actionResp{OK: false, Error: "hotspot start failed", Detail: err.Error()}
 	}
-	return actionResp{OK: true, Detail: "已触发启动,正在后台拉起热点(请稍候)"}
+	return actionResp{OK: true, Status: "queued", Detail: "已提交热点启动请求，等待系统确认"}
 }
 
 func actionHotspotStop(hncDir string) actionResp {
-	rc, out := runBin(hncDir, "hotspot_autostart.sh", "stop")
-	if rc != 0 {
-		return actionResp{OK: false, Error: "hotspot stop failed", Detail: out}
+	if !hotspotWorkerReady(hncDir) {
+		return actionResp{Error: "hotspot helper unavailable"}
 	}
-	return actionResp{OK: true, Detail: "hotspot stopped"}
+	rc, _ := runBin(hncDir, "hotspot_autostart.sh", "stop")
+	if rc != 0 {
+		return actionResp{OK: false, Error: "hotspot stop failed", Detail: "热点停止或共享规则清理失败，请检查热点日志"}
+	}
+	return actionResp{OK: true, Status: "requested", Detail: "已提交热点停止请求，等待系统确认"}
 }
 
 // actionHotspotSave · 保存热点配置
@@ -372,7 +406,7 @@ func actionHotspotSave(hncDir string, p map[string]string) actionResp {
 		return actionResp{OK: false, Error: "bad params", Detail: "invalid ssid"}
 	}
 	if pass != "" && !validPass(pass) {
-		return actionResp{OK: false, Error: "bad params", Detail: "invalid password (8-63 UTF-8 chars, no control characters)"}
+		return actionResp{OK: false, Error: "bad params", Detail: "invalid password (8-63 UTF-8 bytes, no control characters)"}
 	}
 	delay, ok := atoiClamp(delayStr, 0, 3600)
 	if delayStr != "" && !ok {
@@ -381,50 +415,40 @@ func actionHotspotSave(hncDir string, p map[string]string) actionResp {
 	if autostart != "" && autostart != "true" && autostart != "false" {
 		return actionResp{OK: false, Error: "bad params", Detail: "autostart must be true/false"}
 	}
-	// rc3 修 N-3: hotspot_autostart.sh 没有 save 子命令, 直接写 rules.json.
-	// 字段名用 hotspot_auto / hotspot_ssid / hotspot_pass / hotspot_delay
-	// (这是 service.sh:141 + watchdog 实际读的名字, 开机自启动才能生效)
-	if useNativeDataplane(hncDir) {
-		batch := map[string]interface{}{}
-		if ssid != "" {
-			batch["hotspot_ssid"] = ssid
-		}
-		if pass != "" {
-			batch["hotspot_pass"] = pass
-		}
-		if delayStr != "" {
-			batch["hotspot_delay"] = delay
-		}
-		if autostart != "" {
-			batch["hotspot_auto"] = (autostart == "true")
-		}
-		if err := rulesStore.SetTopBatch(hncDir, batch); err != nil {
-			return actionResp{OK: false, Error: "save config failed", Detail: err.Error()}
-		}
-	} else {
-		if ssid != "" {
-			if rc, out := runBin(hncDir, "json_set.sh", "top", "hotspot_ssid", ssid); rc != 0 {
-				return actionResp{OK: false, Error: "save ssid failed", Detail: out}
-			}
-		}
-		if pass != "" {
-			if rc, out := runBin(hncDir, "json_set.sh", "top", "hotspot_pass", pass); rc != 0 {
-				return actionResp{OK: false, Error: "save pass failed", Detail: out}
-			}
-		}
-		if delayStr != "" {
-			if rc, out := runBin(hncDir, "json_set.sh", "top", "hotspot_delay", strconv.Itoa(delay)); rc != 0 {
-				return actionResp{OK: false, Error: "save delay failed", Detail: out}
-			}
-		}
-		if autostart != "" {
-			if rc, out := runBin(hncDir, "json_set.sh", "top", "hotspot_auto", autostart); rc != 0 {
-				return actionResp{OK: false, Error: "save autostart failed", Detail: out}
-			}
-		}
-		rulesStore.Invalidate(hncDir)
+	// 内核能力降级不应改变配置写入语义。一次持锁事务保存整组键，
+	// SSID 和密码始终按字符串处理，也不经过 shell argv 或回传执行输出。
+	if ssid == "" && pass == "" && delayStr == "" && autostart == "" {
+		return actionResp{Error: "bad params", Detail: "no hotspot settings supplied"}
 	}
-	return actionResp{OK: true, Detail: "config saved"}
+	// 空密码意为保留当前密码。已损坏的源文件不能默默回滚到备份里的旧密码或自启状态。
+	if _, err := readControlRules(hncDir, nil); err != nil && !os.IsNotExist(err) {
+		return actionResp{Error: "hotspot config unavailable"}
+	}
+	err := rulesStore.Mutate(hncDir, func(m map[string]any) error {
+		if ssid != "" {
+			m["hotspot_ssid"] = ssid
+		}
+		if pass != "" {
+			m["hotspot_pass"] = pass
+		}
+		if delayStr != "" {
+			m["hotspot_delay"] = delay
+		}
+		if autostart != "" {
+			m["hotspot_auto"] = autostart == "true"
+		}
+		return nil
+	})
+	if err != nil {
+		return actionResp{Error: "save hotspot config failed"}
+	}
+	saved, err := readControlRules(hncDir, nil)
+	if err != nil || ssid != "" && saved["hotspot_ssid"] != ssid || pass != "" && saved["hotspot_pass"] != pass ||
+		delayStr != "" && saved["hotspot_delay"] != json.Number(strconv.Itoa(delay)) ||
+		autostart != "" && saved["hotspot_auto"] != (autostart == "true") {
+		return actionResp{Error: "hotspot config verification failed", Detail: "写入后的读回不一致，请刷新配置后重试"}
+	}
+	return actionResp{OK: true, Status: "saved", Detail: "热点配置已保存"}
 }
 
 // ────────────────────────────────────────────────────────────────

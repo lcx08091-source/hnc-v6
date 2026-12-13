@@ -92,16 +92,19 @@ detect_up_iface() {
     done
 }
 detect_ap_iface() {
-    _up="$1"
-    # v5.20: 走唯一权威探测器(tethering / softap / AP 名扫描), 失败才用旧名单
+    local up=$1 candidate
     if [ -f "$HNC_DIR/bin/hnc_iface.sh" ]; then
-        _i=$(HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hnc_iface.sh" detect 2>/dev/null)
-        [ -n "$_i" ] && [ "$_i" != "$_up" ] && { echo "$_i"; return; }
+        candidate=$(HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hnc_iface.sh" detect 2>/dev/null) || return $?
+        [ -n "$candidate" ] && [ "$candidate" != "$up" ] || return 1
+        echo "$candidate"
+        return 0
     fi
-    for _i in ap0 wlan1 wlan2 wlan3 swlan0 wlan0; do
-        [ "$_i" = "$_up" ] && continue
-        ip addr show "$_i" 2>/dev/null | grep -q 'inet ' && { echo "$_i"; return; }
+    # 旧设备缺少探测器时，不凭私网 IPv4 将 STA 或副 STA 当作热点。
+    for candidate in ap0 swlan0; do
+        [ "$candidate" = "$up" ] && continue
+        ip addr show "$candidate" 2>/dev/null | grep -q 'inet ' && { echo "$candidate"; return 0; }
     done
+    return 1
 }
 setup_nat() {
     up=$(detect_up_iface)
@@ -328,11 +331,10 @@ stop)
 
 status)
     ison=0
-    # v5.20: 先问权威探测器, 再退回旧名单
-    [ -f "$HNC_DIR/bin/hnc_iface.sh" ] && [ -n "$(HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hnc_iface.sh" get 2>/dev/null)" ] && ison=1
-    [ "$ison" = "0" ] && for iface in ap0 wlan1 wlan2 wlan3 swlan0; do
-        ip addr show "$iface" 2>/dev/null | grep -q 'inet ' && ison=1 && break
-    done
+    if [ -f "$HNC_DIR/bin/hnc_iface.sh" ]; then
+        candidate=$(HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hnc_iface.sh" get 2>/dev/null)
+        case $? in 0) [ -z "$candidate" ] || ison=1 ;; 1) ;; *) exit 75 ;; esac
+    elif detect_ap_iface "" >/dev/null; then ison=1; fi
     [ "$ison" = "0" ] && cmd wifi status 2>/dev/null | grep -qiE "ap started|hotspot" && ison=1
     echo $ison
     ;;

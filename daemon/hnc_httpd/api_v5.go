@@ -32,7 +32,7 @@ type configResp struct {
 	// 前端/JSON 输出保持向前兼容的 hotspot_autostart/hotspot_delay_sec 名字
 	HotspotAutostart bool   `json:"hotspot_autostart"`
 	HotspotSSID      string `json:"hotspot_ssid,omitempty"`
-	HotspotDelaySec  int    `json:"hotspot_delay_sec,omitempty"`
+	HotspotDelaySec  int    `json:"hotspot_delay_sec"`
 	// rc32: 全局带宽整形器 (opt-in, 默认关)。down/up 为 tc 速率字符串 "<n>mbit"/"<n>kbit"。
 	GlobalShaperEnabled bool            `json:"global_shaper_enabled"`
 	GlobalShaperDown    string          `json:"global_shaper_down,omitempty"`
@@ -105,20 +105,13 @@ func (s *server) apiConfig(w http.ResponseWriter, r *http.Request) {
 	if v, ok := m["tc_leaf_aqm"].(string); ok && (v == "on" || v == "off" || v == "auto") {
 		resp.TcLeafAqm = v
 	}
-	// Autostart: 优先读 hotspot_auto (shell 名), 回退到 hotspot_autostart
-	resp.HotspotAutostart = boolField(m, "hotspot_auto")
-	if _, present := m["hotspot_auto"]; !present {
-		resp.HotspotAutostart = boolField(m, "hotspot_autostart")
+	auto, delay, valid := hotspotStartupOptions(m)
+	if !valid {
+		configReadUnavailable(w, "热点启动配置")
+		return
 	}
-	if ssid, ok := m["hotspot_ssid"].(string); ok {
-		resp.HotspotSSID = ssid
-	}
-	// Delay: 优先读 hotspot_delay (shell), 回退到 hotspot_delay_sec
-	if d, ok := m["hotspot_delay"]; ok {
-		resp.HotspotDelaySec = anyToRuleInt(d)
-	} else {
-		resp.HotspotDelaySec = anyToRuleInt(m["hotspot_delay_sec"])
-	}
+	resp.HotspotAutostart, resp.HotspotDelaySec = auto, delay
+	resp.HotspotSSID, _ = m["hotspot_ssid"].(string)
 	resp.HotspotTimeEnable = boolField(m, "hotspot_time_enable")
 	resp.HotspotChargingOnly = boolField(m, "hotspot_charging_only")
 	resp.QUICBlock = boolField(m, "quic_block")
@@ -176,6 +169,45 @@ func (s *server) apiConfig(w http.ResponseWriter, r *http.Request) {
 	// 启动时单向迁移 auth_required 到 rules.json 后删除. 字段单源化让 toggle / 后端
 	// 视角永远一致, 杜绝 rc3.1.9~12 那种"前端 ON 但 middleware 不认"的 skew.
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// 和 service.sh、hotspot_autostart.sh 保持一致。仅缺少新键时才读取旧键。
+// 0 表示立即启动，未配置延迟才用 60 秒。
+func hotspotStartupOptions(m map[string]any) (auto bool, delay int, valid bool) {
+	delay = 60
+	a, ok := m["hotspot_auto"]
+	if !ok {
+		a, ok = m["hotspot_autostart"]
+	}
+	if ok {
+		switch a {
+		case true, "true":
+			auto = true
+		case false, "false":
+		default:
+			return false, 0, false
+		}
+	}
+	v, ok := m["hotspot_delay"]
+	if !ok {
+		v, ok = m["hotspot_delay_sec"]
+	}
+	if ok {
+		var raw string
+		switch x := v.(type) {
+		case json.Number:
+			raw = x.String()
+		case string:
+			raw = x
+		default:
+			return false, 0, false
+		}
+		delay, ok = atoiClamp(raw, 0, 3600)
+		if !ok {
+			return false, 0, false
+		}
+	}
+	return auto, delay, true
 }
 
 func boolField(m map[string]interface{}, key string) bool {
