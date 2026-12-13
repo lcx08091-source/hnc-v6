@@ -4,7 +4,7 @@
 # 背景: 真机(GKI 6.6 / ColorOS)疑似没编 sch_cake / sch_fq_codel, 低延迟模式一直退 sfq。
 # 很多 GKI 设备其实把这些调度器编成了 vendor 模块(.ko)只是没加载。本脚本:
 #   1) 看 /proc/modules 是否已加载(仅记录; 内建模块不在 /proc/modules 里, 以 tc 探测为准)
-#   2) 在一次性 dummy(建不了就 ifb, 再不行才用 lo 且只 add 不 replace)上
+#   2) 在一次性 dummy(建不了就 ifb, 再失败则保留未知状态)上
 #      `tc qdisc replace dev <probe> root <kind>` 探测, 探完一定清理
 #   3) 探测失败时尝试 `modprobe sch_xxx`(含 -d <dir>)与 `insmod <dir>/sch_xxx.ko`,
 #      目录: /vendor/lib/modules /vendor_dlkm/lib/modules /system/lib/modules /lib/modules/$(uname -r)
@@ -14,7 +14,7 @@
 #      {schema, probed_at, boot_id, kernel, probe_dev, available:[..], chosen, reason,
 #       aqm, default_leaf_aqm_eligible, order:[..], loaded_modules:[..],
 #       tried:[{name, method, ok, err[, path]}]}
-#   绝不大声失败: 任何错误只进 json/日志, 退出码恒 0。
+#   探测成功返回 0，沙箱暂不可用返回 75，无法保存结果返回 1。
 #
 # 用法:
 #   qdisc_caps.sh probe [--force]  探测并写 json(模块加载每次开机只试一次; --force 强制再试)
@@ -125,31 +125,36 @@ qc_tried_add() {
 
 QC_DEV=""
 QC_DEV_KIND=none
-QC_DEV_CREATED=0
-qc_setup_dev() {
-    local short=$$
-    case "$short" in ?????*) short=$(printf '%s' "$short" | tail -c 5) ;; esac
-    local cand="hnc_q_${short}"
-    if "$QC_IP" link add dev "$cand" type dummy >/dev/null 2>&1; then
-        "$QC_IP" link set dev "$cand" up >/dev/null 2>&1 || true
-        QC_DEV="$cand"; QC_DEV_KIND=dummy; QC_DEV_CREATED=1; return 0
+QC_OWNER="$RUN/qdisc_probe_$$.owner"
+QC_INDEX=""
+qc_index() {
+    local idx
+    { read -r idx < "${HNC_SYS_NET:-/sys/class/net}/$QC_DEV/ifindex"; } 2>/dev/null || idx=
+    if [ -z "$idx" ]; then
+        idx=$("$QC_IP" -o link show dev "$QC_DEV" 2>/dev/null | sed -n '1s/^\([0-9][0-9]*\):.*/\1/p')
     fi
-    if "$QC_IP" link add dev "$cand" type ifb >/dev/null 2>&1; then
-        "$QC_IP" link set dev "$cand" up >/dev/null 2>&1 || true
-        QC_DEV="$cand"; QC_DEV_KIND=ifb; QC_DEV_CREATED=1; return 0
-    fi
-    # 最后手段: lo。只 add(lo 默认 noqueue, 已有自定义 root 时 add 会失败 → 记为无法探测),
-    # 探完立即 del root 恢复。绝不 replace lo 的现有 qdisc。
-    QC_DEV=lo; QC_DEV_KIND=lo; QC_DEV_CREATED=0
-    return 0
+    case "$idx" in ''|0*|*[!0-9]*|???????????*) echo 0 ;; *) echo "$idx" ;; esac
 }
-
+qc_setup_dev() {
+    local cand="hnc_q_$$" kind
+    for kind in dummy ifb; do
+        if "$QC_IP" link add dev "$cand" type "$kind" >/dev/null 2>&1; then
+            QC_DEV="$cand"
+            QC_DEV_KIND="$kind"
+            QC_INDEX=$(qc_index)
+            [ "$QC_INDEX" = 0 ] || echo "$QC_INDEX" > "$QC_OWNER" || return 1
+            "$QC_IP" link set dev "$cand" up >/dev/null 2>&1
+            return $?
+        fi
+    done
+    return 1
+}
 qc_cleanup_dev() {
     [ -n "$QC_DEV" ] || return 0
-    if [ "$QC_DEV_CREATED" = 1 ]; then
-        "$QC_TC" qdisc del dev "$QC_DEV" root >/dev/null 2>&1 || true
-        "$QC_IP" link del "$QC_DEV" >/dev/null 2>&1 || true
+    if [ "$QC_INDEX" = "$(qc_index)" ]; then
+        "$QC_IP" link del "$QC_DEV" >/dev/null 2>&1 || return 1
     fi
+    rm -f "$QC_OWNER"
     QC_DEV=""
 }
 
@@ -158,13 +163,10 @@ QC_ERR=""
 qc_tc_probe() {
     local kind=$1 args out rc
     args=$(qc_kind_args "$kind")
-    if [ "$QC_DEV_KIND" = lo ]; then
-        # shellcheck disable=SC2086
-        out=$("$QC_TC" qdisc add dev lo root handle 7fe1: $args 2>&1 >/dev/null); rc=$?
-        [ "$rc" = 0 ] && "$QC_TC" qdisc del dev lo root >/dev/null 2>&1
-    else
-        # shellcheck disable=SC2086
-        out=$("$QC_TC" qdisc replace dev "$QC_DEV" root $args 2>&1 >/dev/null); rc=$?
+    [ -n "$QC_DEV" ] && [ "$QC_INDEX" = "$(qc_index)" ] || exit 75
+    # shellcheck disable=SC2086
+    out=$("$QC_TC" qdisc replace dev "$QC_DEV" root $args 2>&1 >/dev/null); rc=$?
+    if [ "$QC_INDEX" = "$(qc_index)" ]; then
         "$QC_TC" qdisc del dev "$QC_DEV" root >/dev/null 2>&1 || true
     fi
     QC_ERR=$(printf '%s' "$out" | head -1)
@@ -262,8 +264,12 @@ qc_probe() {
         load_skip="skipped: module loading timed out earlier this boot"
     fi
 
-    trap 'qc_cleanup_dev' EXIT INT TERM
-    qc_setup_dev
+    trap 'qc_cleanup_dev' EXIT
+    trap 'exit 75' INT TERM
+    qc_setup_dev || {
+        qc_log 'probe: scratch unavailable, leaving previous snapshot intact'
+        return 75
+    }
 
     for kind in $QC_ORDER; do
         mod=$(qc_module_for "$kind")
@@ -296,7 +302,7 @@ qc_probe() {
         fi
         skipped="$skipped $kind($(printf '%s' "$perr" | cut -c1-60))"
     done
-    qc_cleanup_dev
+    qc_cleanup_dev || return 75
     trap - EXIT INT TERM
 
     available=${available# }
@@ -323,7 +329,7 @@ qc_probe() {
     order_json="[${order_json%,}]"
 
     local tmp="$OUT.tmp.$$"
-    cat > "$tmp" <<EOF_QC
+    cat > "$tmp" <<EOF_QC || { rm -f "$tmp"; return 1; }
 {
   "schema": 1,
   "probed_at": $now,
@@ -342,15 +348,14 @@ qc_probe() {
   "tried": [$QC_TRIED]
 }
 EOF_QC
-    mv -f "$tmp" "$OUT" 2>/dev/null || { cp -f "$tmp" "$OUT" 2>/dev/null; rm -f "$tmp" 2>/dev/null; }
-    chmod 644 "$OUT" 2>/dev/null || true
+    [ ! -d "$OUT" ] && chmod 600 "$tmp" && mv -f "$tmp" "$OUT" || { rm -f "$tmp"; return 1; }
     qc_log "probe: dev=$QC_DEV_KIND available=[$available] chosen=${chosen:-none} loaded=[${QC_LOADED# }] load_attempted=$allow_load"
     echo "${chosen:-none}"
     return 0
 }
 
 case "${1:-probe}" in
-    probe)  qc_probe "$2" ;;
+    probe)  qc_probe "$2"; exit $? ;;
     chosen) qc_read_chosen ;;
     chain)  qc_chain ;;
     *)      echo "Usage: qdisc_caps.sh {probe [--force]|chosen|chain}" ;;

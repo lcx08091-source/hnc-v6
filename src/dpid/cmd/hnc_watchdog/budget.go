@@ -60,22 +60,43 @@ const capProbeEvery = 6 * time.Hour
 // 热点网卡变了、或距上次探测 ≥ capProbeEvery。非并发安全 —— 只在主循环
 // 串行使用(budget_test 同样串行驱动)。
 type capProbeGate struct {
-	done   bool
-	iface  string
-	lastAt time.Time
+	done    bool
+	iface   string
+	ifindex int
+	lastAt  time.Time
+	retry   time.Duration
 }
 
 func (g *capProbeGate) due(iface string, now time.Time) bool {
 	if !g.done || g.iface != iface {
 		return true
 	}
-	return now.Sub(g.lastAt) >= capProbeEvery
+	if idx := readPositiveIfIndex(iface); idx > 0 && idx != g.ifindex {
+		return true
+	}
+	wait := capProbeEvery
+	if g.retry > 0 {
+		wait = g.retry
+	}
+	return now.Before(g.lastAt) || now.Sub(g.lastAt) >= wait
 }
 
 func (g *capProbeGate) mark(iface string, now time.Time) {
-	g.done = true
-	g.iface = iface
-	g.lastAt = now
+	*g = capProbeGate{done: true, iface: iface, ifindex: readPositiveIfIndex(iface), lastAt: now}
+}
+
+// 异常退出、权限或启动依赖未就绪只启动短退避。保持每个网卡代次独立。
+// 持续失败时最长 15 分钟重试，避免不支持沙箱的手机一直唤醒 shell。
+func (g *capProbeGate) failed(iface string, now time.Time) {
+	idx := readPositiveIfIndex(iface)
+	wait := time.Minute
+	if g.iface == iface && g.ifindex == idx && g.retry > 0 {
+		wait = g.retry * 2
+		if wait > 15*time.Minute {
+			wait = 15 * time.Minute
+		}
+	}
+	*g = capProbeGate{done: true, iface: iface, ifindex: idx, lastAt: now, retry: wait}
 }
 
 // ── 健康时的附带检查节拍(A1) ─────────────────────────────────────────────

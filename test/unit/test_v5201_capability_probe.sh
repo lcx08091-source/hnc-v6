@@ -150,3 +150,84 @@ assert_contains "$(cat "$HNC_TEST_DIR/run/fake_qc.log")" "noload=" && \
     assert_contains "$(cap_json)" '"qdisc_probe": "done"' && \
     assert_contains "$(cap_json)" '"qdisc_lowlat_chosen": "sfq"' && test_pass
 unset MOCK_QC_MODE MOCK_DMESG_FILE
+
+test_start "capability_probe: 临时设备名冲突保留未知能力，绝不删除非本次创建的设备"
+cap_mock_setup
+rm -f "$HNC_TEST_DIR/bin/qdisc_caps.sh"
+{
+    printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
+    cat <<'MOCK'
+echo "ip $*" >> "$HNC/run/cap-collision"
+case "$*" in *"link add "*) echo 'RTNETLINK answers: File exists' >&2; exit 2 ;; esac
+exit 0
+MOCK
+} > "$CPM/ip"
+{
+    printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
+    cat <<'MOCK'
+echo "tc $*" >> "$HNC/run/cap-collision"
+exit 0
+MOCK
+} > "$HNC_TEST_DIR/bin/hnc_tc"
+cap_run; rc=$?
+calls=$(cat "$HNC_TEST_DIR/run/cap-collision")
+j=$(cap_json)
+assert_eq 75 "$rc" "临时设备忙需退避重试" && \
+    assert_contains "$calls" 'tc qdisc show' "确认实际执行了替身 tc" && \
+    assert_not_contains "$calls" 'link del' "不能删除冲突的网卡" && \
+    assert_not_contains "$calls" 'qdisc del' "不能清除冲突网卡的队列" && \
+    assert_contains "$j" '"probe_complete": false' "应标明探测未完成" && \
+    assert_contains "$j" '"uplink_supported": null' "不能把未知判为不支持" && \
+    assert_contains "$j" '"uplink_mode": "unknown"' "未探测不能判 unsupported" && test_pass
+
+test_start "capability_probe: 老接口及同名旧代降级标记不可污染新接口"
+cap_mock_setup
+export HNC_PROBE_IFACE=ap0 HNC_SYS_NET="$HNC_TEST_DIR/sys/net"
+mkdir -p "$HNC_SYS_NET/ap0"
+echo 81 > "$HNC_SYS_NET/ap0/ifindex"
+echo "root_htb wlan2 81" > "$HNC_TEST_DIR/run/tc_qos_fallback"
+cap_run
+j1=$(cap_json)
+echo "root_htb ap0 77" > "$HNC_TEST_DIR/run/tc_qos_fallback"
+cap_run
+j2=$(cap_json)
+echo "root_htb ap0 81" > "$HNC_TEST_DIR/run/tc_qos_fallback"
+cap_run
+j3=$(cap_json)
+assert_contains "$j1" '"qos_fallback_required": false' "异口标记无效" && \
+    assert_contains "$j2" '"downlink_mode": "htb"' "同名旧 ifindex 标记无效" && \
+    assert_contains "$j3" '"downlink_mode": "root_htb"' "同代降级信息必须保留" && test_pass
+unset HNC_PROBE_IFACE HNC_SYS_NET MOCK_DMESG_FILE
+
+test_start "capability_probe: tc 读权限暂时不足不能记作永久缺少 HTB"
+cap_mock_setup
+{
+    printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
+    cat <<'MOCK'
+case "$*" in *" htb "*) echo 'RTNETLINK answers: Operation not permitted' >&2; exit 2 ;; esac
+exit 0
+MOCK
+} > "$HNC_TEST_DIR/bin/hnc_tc"
+cap_run; rc=$?
+j=$(cap_json)
+assert_eq 75 "$rc" "权限错误需退出重试" && \
+    assert_contains "$j" '"tc_htb": null' "权限失败不能判定内核能力" && \
+    assert_contains "$j" '"probe_reason": "permissions"' "权限原因可诊断" && \
+    assert_contains "$j" '"uplink_supported": null' "上行依赖 HTB" && test_pass
+unset MOCK_DMESG_FILE
+
+test_start "capability_probe: 同一活跃接口能力恢复时只通知一次规则重放"
+cap_mock_setup
+export HNC_PROBE_IFACE=ap0 HNC_SYS_NET="$HNC_TEST_DIR/sys/net"
+mkdir -p "$HNC_SYS_NET/ap0"
+echo 9 > "$HNC_SYS_NET/ap0/ifindex"
+echo "ACTIVE:ap0" > "$HNC_TEST_DIR/run/hnc_state"
+echo '{"tc_htb":true,"uplink_supported":null}' > "$HNC_TEST_DIR/run/capabilities.json"
+rm -f "$HNC_TEST_DIR/run/tc_restore_pending"
+cap_run
+first=0; [ ! -f "$HNC_TEST_DIR/run/tc_restore_pending" ] || first=1
+rm -f "$HNC_TEST_DIR/run/tc_restore_pending"
+cap_run
+second=0; [ ! -f "$HNC_TEST_DIR/run/tc_restore_pending" ] || second=1
+assert_eq '1,0' "$first,$second" '普通成功重测不可重复触发重放' && test_pass
+unset HNC_PROBE_IFACE HNC_SYS_NET MOCK_DMESG_FILE

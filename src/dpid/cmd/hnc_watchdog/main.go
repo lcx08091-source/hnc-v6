@@ -526,6 +526,7 @@ func runAction(name string, args ...string) actionResult {
 	touchMainLoopStep()
 	rc := 0
 	if err != nil {
+		rc = -1 // 包括根本没成功启动 shell 的情况。
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
 			rc = ee.ExitCode()
@@ -1355,9 +1356,16 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 	onlineAcc.sample(now)
 	m4Writer.tick(newIface, now)
 	if aux.cap.due(newIface, now) {
-		_ = runActionFn("capability_probe", newIface)
+		res := runActionFn("capability_probe", newIface)
 		touchMainLoopStep()
-		aux.cap.mark(newIface, now)
+		if res.exitCode != 0 || res.err != nil {
+			aux.cap.failed(newIface, now)
+		} else {
+			if aux.cap.retry > 0 || aux.cap.iface != newIface || aux.cap.ifindex != readPositiveIfIndex(newIface) {
+				aux.lastUplink = time.Time{}
+			}
+			aux.cap.mark(newIface, now)
+		}
 	}
 
 	healthRC := checkHealthFn(newIface)
@@ -1383,9 +1391,12 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 			aux.lastStatsSample = now
 		}
 		if recovering || now.Sub(aux.lastUplink) >= tcUplinkEvery {
-			if ok, unknown := nativeUplinkOK(newIface); !ok || unknown {
-				touchMainLoopStep()
-				_ = runActionFn("tc_uplink_healthy")
+			// 已知不支持 IFB 时只保留能力重探测，不每三分钟空跑 shell。
+			if supported, known := capBool("uplink_supported"); !known || supported {
+				if ok, unknown := nativeUplinkOK(newIface); !ok || unknown {
+					touchMainLoopStep()
+					_ = runActionFn("tc_uplink_healthy", newIface)
+				}
 			}
 			touchMainLoopStep()
 			aux.lastUplink = now

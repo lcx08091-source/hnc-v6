@@ -56,3 +56,33 @@ echo "$((now - 21700)) wlan2" > "$HNC_TEST_DIR/run/capability_probe_last"
 cap_run wlan2
 assert_eq "0" "$c1" "旧格式且刚测过不应重测" && assert_eq "1" "$(cap_calls)" "超过 6 小时应重测" && test_pass
 mock_teardown
+
+test_start "cap_probe: 失败不能算 6 小时成功，短退避后必须再探测"
+mock_setup; cap_stub
+echo '[ ! -e "$HNC/run/transient" ] || exit 75' >> "$HNC_TEST_DIR/bin/capability_probe.sh"
+touch "$HNC_TEST_DIR/run/transient"
+cap_run wlan2; rc=$?
+cap_run wlan2; rc2=$?
+c1=$(cap_calls)
+last=$(cat "$HNC_TEST_DIR/run/capability_probe_last" 2>/dev/null)
+rm -f "$HNC_TEST_DIR/run/transient"
+echo "$(( $(date +%s) - 65 )) wlan2 0" > "$HNC_TEST_DIR/run/capability_probe_retry"
+cap_run wlan2; rc3=$?
+cap_run wlan2
+assert_eq "75,75,0" "$rc,$rc2,$rc3" "暂时失败必须传回看门狗" && \
+    assert_eq "1" "$c1" "失败后立即重入应限频" && \
+    assert_eq "" "$last" "失败不能刷新成功时间戳" && \
+    assert_eq "2" "$(cap_calls)" "超过短退避后重试一次，成功恢复六小时节流" && test_pass
+mock_teardown
+
+test_start "cap_probe: 同名接口重建按新 ifindex 立即重测"
+mock_setup; cap_stub
+export HNC_SYS_NET="$HNC_TEST_DIR/sys/net"
+mkdir -p "$HNC_SYS_NET/wlan2"
+echo 77 > "$HNC_SYS_NET/wlan2/ifindex"
+cap_run wlan2; cap_run wlan2
+echo 81 > "$HNC_SYS_NET/wlan2/ifindex"
+cap_run wlan2; cap_run wlan2
+assert_eq "2" "$(cap_calls)" "同名异 ifindex 立即重测且各只一次" && test_pass
+unset HNC_SYS_NET
+mock_teardown

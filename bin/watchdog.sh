@@ -97,32 +97,57 @@ watchdog_mark_uplink_unsupported_once() {
     fi
 }
 
-# Rerun capability probe once hotspot iface is ACTIVE (throttled to 6h per boot+iface).
+# 记录同名网卡的代次，避免切换热点频段后继承旧降级状态。
+wd_valid_iface() {
+    case "$1" in ''|-*|.|..|*[!a-zA-Z0-9_.:-]*|????????????????*) return 1 ;; esac
+    return 0
+}
+wd_ifindex() {
+    local idx
+    { read -r idx < "${HNC_SYS_NET:-/sys/class/net}/$1/ifindex"; } 2>/dev/null || idx=
+    case "$idx" in ''|0*|*[!0-9]*) echo 0 ;; *) echo "$idx" ;; esac
+}
+
+# 成功缓存 6h，暂时失败单独退避。保留一、二字段旧格式的本次开机兼容。
 CAP_PROBE_MIN_INTERVAL=21600
 run_capability_probe_active() {
-    local iface="$1" now last last_if
-    [ -n "$iface" ] || return 0
-    [ -x "$HNC_DIR/bin/capability_probe.sh" ] || return 0
-    ip link show "$iface" >/dev/null 2>&1 || return 0
-
+    local iface="$1" idx now last last_if last_idx up boot_at file window rc
+    wd_valid_iface "$iface" || return 64
+    [ -f "$HNC_DIR/bin/capability_probe.sh" ] || return 127
+    ip link show "$iface" >/dev/null 2>&1 || return 75
+    idx=$(wd_ifindex "$iface")
     now=$(date +%s 2>/dev/null || echo 0)
-    read -r last last_if < "$RUN/capability_probe_last" 2>/dev/null
-    case "$last" in ''|*[!0-9]*) last=0 ;; esac
-    [ -n "$last_if" ] || last_if="$iface"
-    local up boot_at
     up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
     case "$up" in ''|*[!0-9]*) boot_at=0 ;; *) boot_at=$((now - up)) ;; esac
-    if [ "$last_if" = "$iface" ] && [ "$last" -ge "$boot_at" ] 2>/dev/null \
-       && [ "$now" -ge "$last" ] 2>/dev/null \
-       && [ $((now - last)) -lt "$CAP_PROBE_MIN_INTERVAL" ] 2>/dev/null; then
+    for file in capability_probe_retry capability_probe_last; do
+        [ -s "$RUN/$file" ] || continue
+        read -r last last_if last_idx < "$RUN/$file" || continue
+        case "$last" in ''|0*|*[!0-9]*|????????????*) continue ;; esac
+        [ -z "$last_if" ] || [ "$last_if" = "$iface" ] || continue
+        [ -z "$last_idx" ] || [ "$last_idx" = "$idx" ] || continue
+        window=$CAP_PROBE_MIN_INTERVAL
+        [ "$file" = capability_probe_retry ] && window=60
+        if [ "$last" -ge "$boot_at" ] && [ "$now" -ge "$last" ] && [ $((now-last)) -lt "$window" ]; then
+            [ "$file" != capability_probe_retry ] || return 75
+            watchdog_cap_false probe_complete || return 0
+        fi
+    done
+
+    log "capability_probe: running for active iface=$iface index=$idx"
+    # watchdog 整个 action 有 30s 上限，给回写结果与清理临时口留余量。
+    HNC="$HNC_DIR" HNC_PROBE_IFACE="$iface" CAP_QDISC_TIMEOUT=8 \
+        sh "$HNC_DIR/bin/capability_probe.sh" >> "$HNC_DIR/logs/capabilities.log" 2>&1
+    rc=$?
+    if [ "$rc" = 0 ] && [ "$idx" = "$(wd_ifindex "$iface")" ] && ! watchdog_cap_false probe_complete; then
+        echo "$now $iface $idx" > "$RUN/capability_probe_last.$$" &&
+            mv -f "$RUN/capability_probe_last.$$" "$RUN/capability_probe_last" || return 1
+        rm -f "$RUN/capability_probe_retry"
         return 0
     fi
-
-    # 能力探测不写接口缓存，避免 wlan0 退回 STA 后仍被误认为热点。
-    echo "$now $iface" > "$RUN/capability_probe_last" 2>/dev/null || true
-    log "capability_probe: running for active iface=$iface"
-    HNC="$HNC_DIR" HNC_PROBE_IFACE="$iface" sh "$HNC_DIR/bin/capability_probe.sh" >> "$HNC_DIR/logs/capabilities.log" 2>&1 || \
-        log "capability_probe: failed for iface=$iface"
+    log "capability_probe: incomplete iface=$iface index=$idx rc=$rc"
+    echo "$now $iface $idx" > "$RUN/capability_probe_retry.$$" &&
+        mv -f "$RUN/capability_probe_retry.$$" "$RUN/capability_probe_retry" || return 1
+    return 75
 }
 
 # TC repair circuit breaker.
