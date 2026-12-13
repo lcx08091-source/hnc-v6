@@ -1,81 +1,93 @@
 #!/system/bin/sh
-# hnc_runtime_sync.sh — 模块目录 → 运行目录(/data/local/hnc)的同步, 唯一一份(v5.33)。
-#
-# 用法:
-#   hnc_runtime_sync.sh sync  <MODDIR> <HNC_DIR>   拷文件 + 修权限
-#   hnc_runtime_sync.sh perms <MODDIR> <HNC_DIR>   只修权限(回滚钉住时: 运行目录留着 .prev 恢复的旧文件)
-# 日志行写 stdout, 调用方重定向到自己的日志。
-#
-# post-fs-data.sh(每次开机)与 service.sh(WebUI「重启后端」直接 fork service.sh, 不经
-# post-fs-data)都调它。v5.33 之前两边各写一份: 拷贝目录不一样(post-fs-data 还拷从来不存在
-# 的 api/ 和不进安装包的 test/)、httpd 换不换的判断不一样、原生二进制的 chmod / chcon 清单
-# 抄了两遍。
-#
-#   1. bin/ 与 webroot/ 整个拷过去(cp -rf, 运行目录里多出来的旧文件由 service.sh 的旧文件
-#      清理负责)。
-#   2. daemon/hnc_httpd/hnc_httpd 内容变了才换: 先停掉旧 httpd(手动重启服务时它还占着
-#      8444), 再拷(rc14 / hotfix17.3)。
-#   3. 原生二进制 chmod 755 + chcon system_file, 模块目录与运行目录都做: cp 后 context
-#      变成 system_data_file, ColorOS 16 / SukiSU 上 Go fork+exec 报 EPERM(rc30.11, 真机
-#      RMX5010 实测); 模块目录先修好, cp 出来的权限就对。
-
+# 模块目录 → 运行目录。sync 先校验整批差异与旧文件备份，再逐个原子替换，
+# 最后用 committed 确认整批生效。recover 只处理本模块未完成的批次。
+# 钉住旧版时 perms 只修执行权限和 SELinux 标签，不同步文件或版本。
 MODE=$1
 MODDIR=$2
 HNC_DIR=$3
+RUN="$HNC_DIR/run"
+STAGE="$HNC_DIR/.hnc-sync-v1"
+NATIVE_BINS="hotspotd hnc_ipc hnc_tc_ingress mdns_resolve hnc_dpid hnc_watchdog hnc_launcher fork_probe hnc_clsact_ctl"
+COUNT=0
 
-_he_loaded=0
-for _he in "${MODDIR:-}/bin/hnc_env.sh" "${HNC_DIR:-/data/local/hnc}/bin/hnc_env.sh" "${0%/*}/hnc_env.sh"; do
-    case "$_he" in /bin/hnc_env.sh) continue ;; esac
-    if [ -f "$_he" ]; then . "$_he"; _he_loaded=1; break; fi
-done
-if [ "$_he_loaded" = "0" ] && [ -z "${HNC_SKIP_PATH_HARDENING:-}" ] && [ -z "${HNC_TEST_MODE:-}" ]; then
+case "$MODE" in sync|perms|recover) ;; *) echo "usage: $0 sync|perms|recover <MODDIR> <HNC_DIR>" >&2; exit 2 ;; esac
+case "$MODDIR:$HNC_DIR" in /*:/*) ;; *) exit 2 ;; esac
+[ "$MODDIR" != / ] && [ "$HNC_DIR" != / ] && [ "$MODDIR" != "$HNC_DIR" ] || exit 2
+
+_dir() { [ ! -L "$1" ] && [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ]; }
+_regular() { [ ! -L "$1" ] && [ -f "$1" ] && [ -r "$1" ]; }
+_absent() { [ ! -L "$1" ] && [ ! -e "$1" ]; }
+_ensure_dir() {
+    _absent "$1" && mkdir -m "$2" "$1" 2>/dev/null
+    _dir "$1"
+}
+_dir "$MODDIR" && _dir "$MODDIR/bin" && _ensure_dir "$HNC_DIR" 700 && _ensure_dir "$RUN" 700 || exit 74
+if [ -z "$HNC_SKIP_PATH_HARDENING" ] && [ -z "$HNC_TEST_MODE" ]; then
     export PATH="/system/bin:/system/xbin:/vendor/bin:/apex/com.android.runtime/bin:${PATH:-}:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:/data/local/hnc/bin"
 fi
-unset _he _he_loaded
+if _regular "$MODDIR/bin/hnc_env.sh"; then . "$MODDIR/bin/hnc_env.sh"; fi
 
-case "$MODE" in sync|perms) ;; *) echo "usage: $0 sync|perms <MODDIR> <HNC_DIR>" >&2; exit 2 ;; esac
-[ -d "$MODDIR" ] && [ -n "$HNC_DIR" ] || { echo "usage: $0 $MODE <MODDIR> <HNC_DIR>" >&2; exit 2; }
-RUN="$HNC_DIR/run"
-
-# 原生二进制(无 .sh 后缀, 不被 *.sh 的 chmod 覆盖; 纯脚本 hnc_json 单独 chmod 755 不混入原生清单)。
-NATIVE_BINS="hotspotd hnc_ipc hnc_tc_ingress mdns_resolve hnc_dpid hnc_watchdog hnc_launcher fork_probe hnc_clsact_ctl"
-
-fix_exec() {
-    [ -f "$1" ] || return 0
-    chmod 755 "$1" 2>/dev/null
-    chcon u:object_r:system_file:s0 "$1" 2>/dev/null || true
+# 安装包中的回滚脚本和同步脚本共用运行锁。旧版单独复制本脚本时沿用相同锁名。
+_sync_lock() {
+    _guard="$RUN/.rollback-guard"
+    _guard_script="${0%/*}/hnc_rollback.sh"
+    if _regular "$_guard_script" && [ "${0##*/}" = hnc_runtime_sync.sh ]; then
+        _hnc_import_guard=1
+        # shellcheck source=bin/hnc_rollback.sh
+        . "$_guard_script" || return 1
+        unset _hnc_import_guard
+        rb_take_runtime_lock "$HNC_DIR"
+    elif command -v flock >/dev/null 2>&1; then
+        _regular "$_guard.fd" || _absent "$_guard.fd" || return 1
+        exec 8>>"$_guard.fd"
+        flock -n -x 8 8>&8
+    else
+        mkdir "$_guard" && : > "$_guard/pid.$$" || return 1
+        trap 'rm -f "$_guard/pid.$$"; rmdir "$_guard" 2>/dev/null || true' EXIT
+    fi
 }
 
+_is_native_bin_name() {
+    case " $NATIVE_BINS .hnc_mc sh hnc_httpd " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
+
+# Android 上从 /data 运行的程序要恢复 system_file 标签。链接本身不可 chmod，
+# multicall 的相对 applet 链接通过修复 .hnc_mc 本体获得权限。
+_set_file_mode() {
+    _regular "$1" || return 1
+    case "$(stat -c '%h:%a' "$1")" in
+        "1:$2") ;;
+        1:*) chmod "$2" "$1" || return 1 ;;
+        *) return 1 ;; # 不对有其他硬链接的未知文件改权限或标签
+    esac
+    if _is_native_bin_name "${3##*/}"; then
+        chcon u:object_r:system_file:s0 "$1" 2>/dev/null || true
+    fi
+}
+_fix_existing() {
+    _absent "$1" || _set_file_mode "$1" 755 "$1"
+}
 fix_perms() {
-    for _dir in "$MODDIR/bin" "$HNC_DIR/bin"; do
-        [ -d "$_dir" ] || continue
-        chmod 755 "$_dir"/*.sh 2>/dev/null || true
-        [ -f "$_dir/hnc_json" ] && chmod 755 "$_dir/hnc_json" 2>/dev/null || true
-        if [ -d "$_dir/diag" ]; then
-            chmod 755 "$_dir/diag" 2>/dev/null || true
-            for _df in "$_dir/diag"/*; do
-                [ -f "$_df" ] || continue
-                chmod 755 "$_df" 2>/dev/null || true
+    for _fp_root in "$MODDIR" "$HNC_DIR"; do
+        _dir "$_fp_root/bin" || return 1
+        for _fp_b in $NATIVE_BINS .hnc_mc hnc_json; do
+            _fix_existing "$_fp_root/bin/$_fp_b" || return 1
+        done
+        for _fp_file in "$MODDIR"/bin/*.sh; do
+            _absent "$_fp_file" && continue
+            _regular "$_fp_file" && _fix_existing "$_fp_root/bin/${_fp_file##*/}" || return 1
+        done
+        if ! _absent "$_fp_root/bin/diag"; then
+            _dir "$_fp_root/bin/diag" || return 1
+            for _fp_file in "$MODDIR"/bin/diag/*; do
+                _absent "$_fp_file" && continue
+                _regular "$_fp_file" && _fix_existing "$_fp_root/bin/diag/${_fp_file##*/}" || return 1
             done
         fi
-        for _b in $NATIVE_BINS; do fix_exec "$_dir/$_b"; done
+        _dir "$_fp_root/daemon" && _dir "$_fp_root/daemon/hnc_httpd" &&
+            _fix_existing "$_fp_root/daemon/hnc_httpd/hnc_httpd" || return 1
     done
-    fix_exec "$HNC_DIR/bin/.hnc_mc"
-    fix_exec "$HNC_DIR/bin/sh"
-    fix_exec "$MODDIR/daemon/hnc_httpd/hnc_httpd"
-    fix_exec "$HNC_DIR/daemon/hnc_httpd/hnc_httpd"
 }
-
-if [ "$MODE" = perms ]; then
-    fix_perms
-    exit 0
-fi
-
-echo "runtime sync: $MODDIR -> $HNC_DIR"
-# v5.9.3 BUG-009: 资源目录 755(这里没有凭据; 顶层 / data / logs / run 的 700 由调用方收)
-mkdir -p "$HNC_DIR/bin" "$HNC_DIR/webroot" "$HNC_DIR/daemon/hnc_httpd" 2>/dev/null
-chmod 755 "$HNC_DIR/bin" "$HNC_DIR/webroot" "$HNC_DIR/daemon" "$HNC_DIR/daemon/hnc_httpd" 2>/dev/null
-fix_perms   # 先修模块目录权限与 SELinux 上下文
 
 _first_tok() { set -- $1; printf '%s' "${1:-}"; }
 _first_two_tok() { set -- $1; printf '%s:%s' "${1:-}" "${2:-}"; }
@@ -84,7 +96,7 @@ _first_two_tok() { set -- $1; printf '%s:%s' "${1:-}" "${2:-}"; }
 _files_same() {
     _fs_a="$1"
     _fs_b="$2"
-    [ -f "$_fs_a" ] && [ -f "$_fs_b" ] && [ ! -L "$_fs_b" ] || return 1
+    _regular "$_fs_a" && _regular "$_fs_b" || return 1
     if command -v cmp >/dev/null 2>&1; then
         cmp -s "$_fs_a" "$_fs_b" 2>/dev/null && return 0
         return 1
@@ -102,207 +114,211 @@ _files_same() {
     return 1
 }
 
-_is_native_bin_name() {
-    case " $NATIVE_BINS .hnc_mc sh hnc_httpd " in
-        *" $1 "*) return 0 ;;
-    esac
-    return 1
+
+
+# 不从事务记录接收绝对路径或任意 data 文件。只允许模块的这两棵目录、
+# httpd 及两个版本文件。每次重放还要重新核验所有上级目录。
+_managed_path() {
+    case "$1" in bin/*|webroot/*|daemon/hnc_httpd/hnc_httpd|module.prop|data/runtime_version) ;; *) return 1 ;; esac
+    case "/$1/" in *//*|*/./*|*/../*|*[!a-zA-Z0-9_./@+-]*) return 1 ;; esac
+    _mp_dir="${1%/*}"
+    [ "$1" != "$_mp_dir" ] || return 0
+    while :; do
+        _dir "$HNC_DIR/$_mp_dir" || return 1
+        case "$_mp_dir" in */*) _mp_dir="${_mp_dir%/*}" ;; *) return 0 ;; esac
+    done
+}
+_file_id() {
+    if _absent "$1"; then printf '%s' -; return 0; fi
+    _regular "$1" && stat -c '%d:%i' "$1"
 }
 
-# _sync_file <src> <dst> <default_mode>: 差异检测 + 同目录 .tmp.$$ + mv -f 原子覆盖(根治 ETXTBSY 与半截文件)
-_sync_file() {
-    _sf_src="$1"
-    _sf_dst="$2"
-    _sf_mode="${3:-644}"
-    [ -e "$_sf_src" ] || [ -L "$_sf_src" ] || return 0
-    _sf_tmp="${_sf_dst}.tmp.$$"
-    if [ -L "$_sf_src" ]; then
-        rm -f "$_sf_tmp" 2>/dev/null || true
-        if cp -af "$_sf_src" "$_sf_tmp" 2>/dev/null; then
-            mv -f "$_sf_tmp" "$_sf_dst" 2>/dev/null || rm -f "$_sf_tmp" 2>/dev/null || true
-        else
-            rm -f "$_sf_tmp" 2>/dev/null || true
-            cp -af "$_sf_src" "$_sf_dst" 2>/dev/null || true
-        fi
-        return 0
-    fi
-    [ -f "$_sf_src" ] || return 0
-    if _files_same "$_sf_src" "$_sf_dst"; then
-        chmod "$_sf_mode" "$_sf_dst" 2>/dev/null || true
-        return 0
-    fi
-    rm -f "$_sf_tmp" 2>/dev/null || true
-    if cp -f "$_sf_src" "$_sf_tmp" 2>/dev/null && { [ ! -s "$_sf_src" ] || [ -s "$_sf_tmp" ]; }; then
-        chmod "$_sf_mode" "$_sf_tmp" 2>/dev/null || true
-        if _is_native_bin_name "${_sf_dst##*/}"; then
-            fix_exec "$_sf_tmp"
-        fi
-        mv -f "$_sf_tmp" "$_sf_dst" 2>/dev/null || rm -f "$_sf_tmp" 2>/dev/null || true
+_known_stage() {
+    _dir "$STAGE" && _regular "$STAGE/owner" && [ "$(cat "$STAGE/owner")" = hnc-sync-v1 ] || return 1
+    for _ks_item in "$STAGE"/* "$STAGE"/.[!.]* "$STAGE"/..?*; do
+        _absent "$_ks_item" && continue
+        _regular "$_ks_item" || return 1
+        _ks_name=${_ks_item##*/}
+        case "$_ks_name" in
+            owner|list|count|pending|committed) ;;
+            n.*|o.*) case "${_ks_name#*.}" in ''|0*|*[!0-9]*) return 1 ;; esac ;;
+            *) return 1 ;;
+        esac
+    done
+}
+_clear_stage() {
+    _known_stage && rm -f "$STAGE"/n.* "$STAGE"/o.* "$STAGE/list" "$STAGE/pending" "$STAGE/committed" "$STAGE/count" &&
+        rm -f "$STAGE/owner" && rmdir "$STAGE"
+}
+
+# 提前准备本轮所有变更。备份首选硬链接，受文件系统限制时保留原属性复制。
+# 在最后一个目标准备成功前，运行目录中的旧文件和启动进程均不变。
+_stage_file() {
+    _sf_rel="$1"; _sf_mode="$2"; _sf_src="$MODDIR/$1"; _sf_dst="$HNC_DIR/$1"
+    _managed_path "$_sf_rel" || return 1
+    if [ "$1" = data/runtime_version ]; then
+        if _regular "$_sf_dst" && [ "$(cat "$_sf_dst")" = "$SYNC_VERSION" ]; then return 0; fi
     else
-        rm -f "$_sf_tmp" 2>/dev/null || true
+        _regular "$_sf_src" || return 1
+        if _files_same "$_sf_src" "$_sf_dst"; then return 0; fi
     fi
+    _sf_prev=$(_file_id "$_sf_dst") || return 1
+    if [ "$COUNT" = 0 ]; then
+        mkdir -m 700 "$STAGE" && printf 'hnc-sync-v1\n' > "$STAGE/owner" || return 1
+    fi
+    COUNT=$((COUNT + 1))
+    _sf_new="$STAGE/n.$COUNT"; _sf_old="$STAGE/o.$COUNT"; _sf_backup=-
+    if [ "$_sf_rel" = data/runtime_version ]; then
+        printf '%s\n' "$SYNC_VERSION" > "$_sf_new" && [ "$(cat "$_sf_new")" = "$SYNC_VERSION" ] || return 1
+    else
+        cp "$_sf_src" "$_sf_new" && _files_same "$_sf_src" "$_sf_new" || return 1
+    fi
+    _set_file_mode "$_sf_new" "$_sf_mode" "$_sf_rel" || return 1
+    _sf_next=$(_file_id "$_sf_new") || return 1
+    [ "${_sf_next%%:*}" = "$(stat -c '%d' "${_sf_dst%/*}")" ] || return 1
+    if [ "$_sf_prev" != - ]; then
+        if ! ln "$_sf_dst" "$_sf_old" 2>/dev/null; then
+            _absent "$_sf_old" && cp -p "$_sf_dst" "$_sf_old" && _files_same "$_sf_dst" "$_sf_old" || return 1
+            if _is_native_bin_name "${_sf_rel##*/}"; then chcon u:object_r:system_file:s0 "$_sf_old" 2>/dev/null || true; fi
+        fi
+        _sf_backup=$(_file_id "$_sf_old") || return 1
+    fi
+    printf '%s %s %s %s %s\n' "$COUNT" "$_sf_rel" "$_sf_prev" "$_sf_next" "$_sf_backup" >> "$STAGE/list"
 }
 
-_sync_tree() {
-    _st_src="$1"
-    _st_dst="$2"
-    _st_defmode="${3:-644}"
-    [ -d "$_st_src" ] || return 0
-    mkdir -p "$_st_dst" 2>/dev/null || true
-    chmod 755 "$_st_dst" 2>/dev/null || true
-    rm -f "$_st_dst"/*.tmp.* "$_st_dst"/.[!.]*.tmp.* 2>/dev/null || true
-    for _st_item in "$_st_src"/*; do
-        [ -e "$_st_item" ] || [ -L "$_st_item" ] || continue
+_stage_tree() {
+    _dir "$MODDIR/$1" && _ensure_dir "$HNC_DIR/$1" 755 || return 1
+    for _st_item in "$MODDIR/$1"/*; do
+        _absent "$_st_item" && continue
         _st_bn=${_st_item##*/}
-        case "$_st_bn" in *.tmp.*|*.new.*) continue ;; esac
-        if [ -d "$_st_item" ] && [ ! -L "$_st_item" ]; then
-            ( _sync_tree "$_st_item" "$_st_dst/$_st_bn" "$_st_defmode" )
+        case "$_st_bn" in *.tmp.*|*.new.*) continue ;; *[!a-zA-Z0-9_.@+-]*) return 1 ;; esac
+        [ ! -L "$_st_item" ] || return 1
+        if [ -d "$_st_item" ]; then
+            _stage_tree "$1/$_st_bn" "$2" || return 1
         else
-            _st_m="$_st_defmode"
-            if [ -x "$_st_item" ] || _is_native_bin_name "$_st_bn"; then
-                _st_m=755
-            fi
-            _sync_file "$_st_item" "$_st_dst/$_st_bn" "$_st_m"
+            _st_mode="$2"
+            if [ -x "$_st_item" ] || _is_native_bin_name "$_st_bn"; then _st_mode=755; fi
+            _stage_file "$1/$_st_bn" "$_st_mode" || return 1
         fi
     done
+    return 0
 }
 
-D_MOD="$MODDIR/bin/hnc_dpid"
-D_RUN="$HNC_DIR/bin/hnc_dpid"
-_need_dpid_restart=0
-if [ -f "$D_MOD" ] && { [ ! -s "$D_RUN" ] || ! _files_same "$D_MOD" "$D_RUN"; }; then
-    _need_dpid_restart=1
-fi
-
-_sync_tree "$MODDIR/bin" "$HNC_DIR/bin" 755
-_sync_tree "$MODDIR/webroot" "$HNC_DIR/webroot" 644
-_mod_bn=$(basename "$MODDIR" 2>/dev/null)
-if [ -e "$MODDIR/update" ] && [ -n "$_mod_bn" ] && [ -d "${HNC_MODULES_UPDATE_ROOT:-/data/adb/modules_update}/$_mod_bn" ]; then
-    echo "runtime sync: live update staged at ${HNC_MODULES_UPDATE_ROOT:-/data/adb/modules_update}/$_mod_bn, deferring module.prop/runtime_version bump until reboot"
-elif [ -f "$MODDIR/module.prop" ]; then
-    _sync_file "$MODDIR/module.prop" "$HNC_DIR/module.prop" 644
-fi
-unset _mod_bn
-
-if [ "$_need_dpid_restart" = "1" ] && [ -s "$D_RUN" ] && _files_same "$D_MOD" "$D_RUN"; then
-    _dp_proot="${HNC_PROC_ROOT:-/proc}"
-    _is_real_dpid_pid() {
-        _idp="$1"
-        case "$_idp" in ''|*[!0-9]*) return 1 ;; esac
-        [ "$_idp" = "$$" ] && return 1
-        [ -n "${PPID:-}" ] && [ "$_idp" = "$PPID" ] && return 1
-        [ -r "$_dp_proot/$_idp/cmdline" ] || return 1
-        if [ -r "$_dp_proot/$_idp/comm" ]; then
-            _idc=$(tr -d '\r\n' < "$_dp_proot/$_idp/comm" 2>/dev/null)
-            [ "$_idc" = "hnc_dpid" ] || return 1
-        fi
-        _ida0=$(tr '\000' '\n' < "$_dp_proot/$_idp/cmdline" 2>/dev/null | head -n 1)
-        [ "${_ida0##*/}" = "hnc_dpid" ]
-    }
-    _dpid_pids=""
-    for _dpf in "$RUN/dpid.child.pid" "$RUN/dpid.pid"; do
-        [ -f "$_dpf" ] || continue
-        _cand_dp=$(tr -d ' \r\n' < "$_dpf" 2>/dev/null)
-        if _is_real_dpid_pid "$_cand_dp"; then
-            case " $_dpid_pids " in *" $_cand_dp "*) ;; *) _dpid_pids="$_dpid_pids $_cand_dp" ;; esac
-        fi
-    done
-    if [ "$_dp_proot" != "/proc" ] || { [ "${HNC_DIR:-/data/local/hnc}" = "/data/local/hnc" ] && [ -z "${HNC_TEST_MODE:-}" ]; }; then
-        for _pd in "$_dp_proot"/[0-9]*; do
-            [ -r "$_pd/cmdline" ] || continue
-            _pp=${_pd##*/}
-            if _is_real_dpid_pid "$_pp"; then
-                case " $_dpid_pids " in *" $_pp "*) ;; *) _dpid_pids="$_dpid_pids $_pp" ;; esac
-            fi
-        done
-        if [ "$_dp_proot" = "/proc" ]; then
-            for _pp in $(pidof hnc_dpid 2>/dev/null); do
-                _is_real_dpid_pid "$_pp" || continue
-                case " $_dpid_pids " in *" $_pp "*) ;; *) _dpid_pids="$_dpid_pids $_pp" ;; esac
-            done
-        fi
-    fi
-    if [ -n "$_dpid_pids" ]; then
-        for _p in $_dpid_pids; do
-            [ -n "$_p" ] && kill "$_p" 2>/dev/null || true
-        done
+# 只通知仍执行本轮旧 inode 的 HNC 进程。不能按名字或过时的 pid 文件批量终止。
+# 启动器的单实例检查负责接管新进程，保留新一代已更新的 pid 文件。
+_retire_previous() {
+    case "$1" in
+        bin/hnc_dpid) _rp_name=hnc_dpid ;;
+        daemon/hnc_httpd/hnc_httpd) _rp_name=hnc_httpd ; echo "runtime sync: refreshed hnc_httpd binary from module" ;;
+        *) return 0 ;;
+    esac
+    [ "$2" != - ] && [ "$HNC_DIR" = /data/local/hnc ] && [ -z "$HNC_TEST_MODE" ] || return 0
+    for _rp_dir in /proc/[0-9]*; do
+        [ -r "$_rp_dir/comm" ] && IFS= read -r _rp_comm < "$_rp_dir/comm" && [ "$_rp_comm" = "$_rp_name" ] || continue
+        case "$(readlink "$_rp_dir/exe" 2>/dev/null)" in "$HNC_DIR/$1"|"$HNC_DIR/$1 (deleted)") ;; *) continue ;; esac
+        [ "$(stat -Lc '%d:%i' "$_rp_dir/exe" 2>/dev/null)" = "$2" ] || continue
+        _rp_pid=${_rp_dir##*/}
+        kill "$_rp_pid" 2>/dev/null || continue
         sleep 0.2 2>/dev/null || sleep 1
-        for _p in $_dpid_pids; do
-            [ -z "$_p" ] && continue
-            if kill -0 "$_p" 2>/dev/null; then
-                kill -9 "$_p" 2>/dev/null || true
-            fi
-            echo "runtime sync: stopped old hnc_dpid pid=$_p for refreshed binary"
-        done
-        rm -f "$RUN/dpid.pid" "$RUN/dpid.child.pid" 2>/dev/null || true
-    fi
-fi
+        if [ "$(stat -Lc '%d:%i' "$_rp_dir/exe" 2>/dev/null)" = "$2" ]; then kill -9 "$_rp_pid" 2>/dev/null || true; fi
+        echo "runtime sync: stopped old $_rp_name pid=$_rp_pid"
+    done
+    return 0
+}
 
-H_MOD="$MODDIR/daemon/hnc_httpd/hnc_httpd"
-H_RUN="$HNC_DIR/daemon/hnc_httpd/hnc_httpd"
-_need_httpd=0
-if [ ! -f "$H_MOD" ]; then
-    echo "runtime sync WARN: module hnc_httpd missing at $H_MOD"
-elif [ ! -s "$H_RUN" ]; then
-    _need_httpd=1
-elif ! _files_same "$H_MOD" "$H_RUN"; then
-    if ! command -v cmp >/dev/null 2>&1 && ! command -v sha256sum >/dev/null 2>&1 && ! command -v cksum >/dev/null 2>&1; then
-        echo "runtime sync WARN: cmp/sha256sum/cksum unavailable, forcing refresh of $H_RUN"
+# 旧文件有两种可接受的身份，原 inode 或无硬链接支持时恢复出来的备份 inode。
+# 其他身份表示同名文件已被别的写者替换，不能删除或覆盖。
+_walk_plan() {
+    _wp_count=0
+    while read -r _wp_i _wp_rel _wp_orig _wp_new _wp_saved; do
+        _wp_count=$((_wp_count+1))
+        [ "$_wp_i" = "$_wp_count" ] && _managed_path "$_wp_rel" || return 1
+        case "$_wp_orig:$_wp_new:$_wp_saved" in *[!0-9:-]*) return 1 ;; esac
+        [ -n "$_wp_orig" ] && [ -n "$_wp_new" ] && [ "$_wp_new" != - ] && [ -n "$_wp_saved" ] || return 1
+        _wp_dst="$HNC_DIR/$_wp_rel"
+        _wp_live=$(_file_id "$_wp_dst") || return 1
+        case "$1" in
+            apply)
+                [ "$_wp_live" = "$_wp_orig" ] && [ "$(_file_id "$STAGE/n.$_wp_i")" = "$_wp_new" ] &&
+                    [ "$(_file_id "$STAGE/o.$_wp_i")" = "$_wp_saved" ] &&
+                    mv -f "$STAGE/n.$_wp_i" "$_wp_dst" || return 1 ;;
+            verify)
+                [ "$_wp_live" = "$_wp_new" ] || return 1
+                if [ "$_wp_rel" = data/runtime_version ]; then
+                    [ "$(cat "$_wp_dst")" = "$SYNC_VERSION" ] || return 1
+                else
+                    _files_same "$MODDIR/$_wp_rel" "$_wp_dst" || return 1
+                fi ;;
+            committed)
+                [ "$_wp_live" = "$_wp_new" ] || return 1
+                _retire_previous "$_wp_rel" "$_wp_orig" ;;
+            restored)
+                [ "$_wp_live" = "$_wp_orig" ] || [ "$_wp_live" = "$_wp_saved" ] || return 1 ;;
+            check|undo)
+                if [ "$_wp_live" = "$_wp_orig" ] || [ "$_wp_live" = "$_wp_saved" ]; then continue; fi
+                [ "$_wp_live" = "$_wp_new" ] || return 1
+                if [ "$_wp_orig" = - ]; then
+                    [ "$1" = check ] || rm "$_wp_dst" || return 1
+                else
+                    [ "$_wp_saved" != - ] && [ "$(_file_id "$STAGE/o.$_wp_i")" = "$_wp_saved" ] || return 1
+                    [ "$1" = check ] || mv -f "$STAGE/o.$_wp_i" "$_wp_dst" || return 1
+                fi ;;
+        esac
+    done < "$2"
+    [ "$_wp_count" -gt 0 ] && [ "$_wp_count" = "$(cat "$STAGE/count")" ]
+}
+
+_recover() {
+    _absent "$STAGE" && return 0
+    _known_stage || return 1
+    if [ -f "$STAGE/committed" ]; then
+        [ ! -e "$STAGE/pending" ] && _walk_plan committed "$STAGE/committed" || return 1
+    elif [ -f "$STAGE/pending" ]; then
+        _walk_plan check "$STAGE/pending" && _walk_plan undo "$STAGE/pending" &&
+            _walk_plan restored "$STAGE/pending" || return 1
+        echo "runtime sync: restored previous files after interrupted upgrade"
     fi
-    _need_httpd=1
-fi
-if [ "$_need_httpd" = "1" ]; then
-    _h_tmp="$H_RUN.tmp.$$"
-    rm -f "$_h_tmp" 2>/dev/null || true
-    if cp -f "$H_MOD" "$_h_tmp" 2>/dev/null && [ -s "$_h_tmp" ]; then
-        fix_exec "$_h_tmp"
-        # 旧 httpd 还在跑就先停(占着 8444, 新进程起不来)。
-        # 严格校验 comm 与 argv[0] 基底名为 hnc_httpd 且排除 $$/$PPID; 沙箱模式下仅读沙箱 pidfile, 绝不扫宿主机 /proc。
-        _is_real_httpd_pid() {
-            _irp="$1"
-            case "$_irp" in ''|*[!0-9]*) return 1 ;; esac
-            [ "$_irp" = "$$" ] && return 1
-            [ -n "${PPID:-}" ] && [ "$_irp" = "$PPID" ] && return 1
-            [ -r "/proc/$_irp/cmdline" ] || return 1
-            if [ -r "/proc/$_irp/comm" ]; then
-                _irc=$(tr -d '\r\n' < "/proc/$_irp/comm" 2>/dev/null)
-                [ "$_irc" = "hnc_httpd" ] || return 1
-            fi
-            _ira0=$(tr '\000' '\n' < "/proc/$_irp/cmdline" 2>/dev/null | head -n 1)
-            [ "${_ira0##*/}" = "hnc_httpd" ]
-        }
-        _old=""
-        if [ -f "$RUN/httpd.pid" ]; then
-            _old=$(tr -d ' \r\n' < "$RUN/httpd.pid" 2>/dev/null)
-            _is_real_httpd_pid "$_old" || _old=""
-        fi
-        _proc_httpds=""
-        if [ "${HNC_DIR:-/data/local/hnc}" = "/data/local/hnc" ] && [ -z "${HNC_TEST_MODE:-}" ]; then
-            for _pd in /proc/[0-9]*; do
-                [ -r "$_pd/cmdline" ] || continue
-                _pp=${_pd##*/}
-                _is_real_httpd_pid "$_pp" && _proc_httpds="$_proc_httpds $_pp"
-            done
-            for _pp in $(pidof hnc_httpd 2>/dev/null); do
-                _is_real_httpd_pid "$_pp" || continue
-                case " $_proc_httpds " in *" $_pp "*) ;; *) _proc_httpds="$_proc_httpds $_pp" ;; esac
-            done
-        fi
-        for _p in $_old $_proc_httpds; do
-            [ -n "$_p" ] && kill -9 "$_p" 2>/dev/null && echo "runtime sync: stopped old hnc_httpd pid=$_p"
-        done
-        rm -f "$RUN/httpd.pid" 2>/dev/null
-        if mv -f "$_h_tmp" "$H_RUN" 2>/dev/null; then
-            fix_exec "$H_RUN"
-            echo "runtime sync: refreshed hnc_httpd binary from module"
-        else
-            rm -f "$_h_tmp" 2>/dev/null || true
-            echo "runtime sync WARN: failed to replace $H_RUN"
-        fi
-    else
-        rm -f "$_h_tmp" 2>/dev/null || true
-        echo "runtime sync WARN: failed to stage $H_MOD -> $_h_tmp, keeping existing hnc_httpd"
+    _clear_stage
+}
+
+_sync() {
+    _mod_bn=${MODDIR##*/}
+    if [ -e "$MODDIR/update" ] && [ -n "$_mod_bn" ] && [ -d "${HNC_MODULES_UPDATE_ROOT:-/data/adb/modules_update}/$_mod_bn" ]; then
+        echo "runtime sync: live update staged, defer publication until reboot"
+        return 0
     fi
+    _dir "$MODDIR/daemon" && _dir "$MODDIR/daemon/hnc_httpd" &&
+        _regular "$MODDIR/daemon/hnc_httpd/hnc_httpd" && [ -s "$MODDIR/daemon/hnc_httpd/hnc_httpd" ] || return 1
+    if [ "${HNC_RB_DEFER_VERSION:-}" = 1 ]; then
+        _regular "$MODDIR/module.prop" && _regular "$MODDIR/bin/hnc_watchdog" && [ -s "$MODDIR/bin/hnc_watchdog" ] &&
+            _dir "$MODDIR/webroot" && _regular "$MODDIR/webroot/index.html" && [ -s "$MODDIR/webroot/index.html" ] &&
+            _dir "$HNC_DIR/data" || return 1
+        SYNC_VERSION=$(sed -n '/^versionCode=/{s/^versionCode=//p;q;}' "$MODDIR/module.prop" | tr -d ' \t\r\n')
+        case "$SYNC_VERSION" in ''|*[!0-9]*) return 1 ;; esac
+    fi
+    _ensure_dir "$HNC_DIR/daemon" 755 && _ensure_dir "$HNC_DIR/daemon/hnc_httpd" 755 &&
+        _stage_tree bin 755 || return 1
+    if ! _absent "$MODDIR/webroot"; then _stage_tree webroot 644 || return 1; fi
+    _stage_file daemon/hnc_httpd/hnc_httpd 755 || return 1
+    if ! _absent "$MODDIR/module.prop"; then _stage_file module.prop 644 || return 1; fi
+    if [ "${HNC_RB_DEFER_VERSION:-}" = 1 ]; then _stage_file data/runtime_version 600 || return 1; fi
+    if [ "$COUNT" = 0 ]; then fix_perms; return $?; fi
+    printf '%s\n' "$COUNT" > "$STAGE/count" && mv "$STAGE/list" "$STAGE/pending" &&
+        _walk_plan apply "$STAGE/pending" && _walk_plan verify "$STAGE/pending" &&
+        fix_perms && mv "$STAGE/pending" "$STAGE/committed" &&
+        _absent "$STAGE/pending" && _regular "$STAGE/committed"
+}
+
+_sync_lock || { echo "runtime sync: upgrade lock busy"; exit 75; }
+_absent "$HNC_DIR/.rollback-runtime" || { echo "runtime sync: rollback in progress"; exit 74; }
+_recover || { echo "runtime sync: previous transaction unresolved, preserving files"; exit 74; }
+[ "$MODE" != recover ] || exit 0
+if [ "$MODE" = perms ]; then fix_perms || exit 74; exit 0; fi
+echo "runtime sync: $MODDIR -> $HNC_DIR"
+if ! _sync; then
+    echo "runtime sync: failed, deferring startup"
+    _recover || echo "runtime sync: previous files could not be restored, preserving journal"
+    exit 74
 fi
-fix_perms
+_recover || { echo "runtime sync: publication could not be verified, preserving journal"; exit 74; }
 exit 0

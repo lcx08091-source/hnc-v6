@@ -127,6 +127,10 @@ unset _hnc_boot _hnc_prev _hnc_hot _hnc_pf _hnc_p _hnc_tmp
 # 运行目录里从没用过的 api/(模块里就没有)和 test/(测试不进安装包): 空的就删
 rmdir "$HNC_DIR/api" "$HNC_DIR/test" 2>/dev/null
 
+# 上轮同步若被中断，先恢复运行文件，随后才允许调用旧版离线命令及制作快照。
+if [ -e "$HNC_DIR/.hnc-sync-v1" ] || [ -L "$HNC_DIR/.hnc-sync-v1" ]; then
+    sh "$MODDIR/bin/hnc_runtime_sync.sh" recover "$MODDIR" "$HNC_DIR" >> "$HNC_DIR/logs/boot.log" 2>&1 || exit $?
+fi
 # 事务目录只由本模块整机恢复创建。先回滚中断的事务，再读规则、迁移或制作升级快照。
 if [ -e "$HNC_DIR/data/.hnc-restore-v1" ] || [ -L "$HNC_DIR/data/.hnc-restore-v1" ]; then
     HNC_RB_LOG="$HNC_DIR/logs/rollback.log" sh "$MODDIR/bin/hnc_rollback.sh" recover-pending "$MODDIR" "$HNC_DIR" || exit $?
@@ -143,7 +147,7 @@ if [ ! -f "$MODDIR/bin/hnc_rollback.sh" ] && { [ -e "$HNC_DIR/.rollback-runtime"
     exit 74
 fi
 if [ -f "$MODDIR/bin/hnc_rollback.sh" ]; then
-    HNC_RB_LOG="$HNC_DIR/logs/rollback.log" sh "$MODDIR/bin/hnc_rollback.sh" snapshot "$MODDIR" "$HNC_DIR"
+    HNC_RB_DEFER_VERSION=1 HNC_RB_LOG="$HNC_DIR/logs/rollback.log" sh "$MODDIR/bin/hnc_rollback.sh" snapshot "$MODDIR" "$HNC_DIR"
     _HNC_RB=$?
     if [ "$_HNC_RB" = 75 ]; then
         echo "[HNC] rollback: upgrade busy, defer startup before migration" >> "$HNC_DIR/logs/boot.log"
@@ -177,6 +181,15 @@ if [ -f "$MODDIR/bin/hnc_rollback.sh" ]; then
 fi
 [ "$_HNC_RB" = 3 ] && echo "[HNC] rollback: version pinned, skip runtime sync (staying on .prev)" >> "$HNC_DIR/logs/boot.log"
 
+# v5.33: 模块 → 运行目录的同步(bin/ webroot/ hnc_httpd + 原生二进制 chmod / chcon)只有
+# bin/hnc_runtime_sync.sh 一份, service.sh 也调它。之前这里还拷从来不存在的 api/ 和不进
+# 安装包的 test/。回滚钉住(rc=3)时只修权限, 不同步。
+if [ "$_HNC_RB" = 3 ]; then
+    sh "$MODDIR/bin/hnc_runtime_sync.sh" perms "$MODDIR" "$HNC_DIR" >> "$HNC_DIR/logs/boot.log" 2>&1 || exit $?
+else
+    HNC_RB_DEFER_VERSION=1 sh "$MODDIR/bin/hnc_runtime_sync.sh" sync "$MODDIR" "$HNC_DIR" >> "$HNC_DIR/logs/boot.log" 2>&1 || exit $?
+fi
+
 # 初始化规则文件 · rc3.1.13 起 auth_required 也在这
 [ ! -f "$HNC_DIR/data/rules.json" ] && cat > "$HNC_DIR/data/rules.json" << 'EOF'
 {
@@ -204,15 +217,6 @@ fi
 # config.json 弃用 · 不再创建默认, 仅做单向迁移
 _HNC_PFD_VER=$(sed -n '/^version=/{s/^version=//p;q;}' "$MODDIR/module.prop" 2>/dev/null | tr -d ' \t\r\n"')
 echo "[HNC] === post-fs-data (${_HNC_PFD_VER:-unknown}) starting ===" >> "$HNC_DIR/logs/boot.log"
-
-# v5.33: 模块 → 运行目录的同步(bin/ webroot/ hnc_httpd + 原生二进制 chmod / chcon)只有
-# bin/hnc_runtime_sync.sh 一份, service.sh 也调它。之前这里还拷从来不存在的 api/ 和不进
-# 安装包的 test/。回滚钉住(rc=3)时只修权限, 不同步。
-if [ "$_HNC_RB" = 3 ]; then
-    sh "$MODDIR/bin/hnc_runtime_sync.sh" perms "$MODDIR" "$HNC_DIR" >> "$HNC_DIR/logs/boot.log" 2>&1
-else
-    sh "$MODDIR/bin/hnc_runtime_sync.sh" sync "$MODDIR" "$HNC_DIR" >> "$HNC_DIR/logs/boot.log" 2>&1
-fi
 
 # 早阶预置 .hnc_mc 与白名单 applet 软链(解决 Android 11-13 + Magisk 开机缺 awk / base64 / strings / paste)
 if ! command -v hnc_provision_fallback_tools >/dev/null 2>&1; then

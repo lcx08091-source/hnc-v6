@@ -43,6 +43,10 @@ chmod 700 "$HNC_DIR" "$HNC_DIR/logs" "$RUN" 2>/dev/null || true
 [ -d "$HNC_DIR/data" ] && chmod 700 "$HNC_DIR/data" 2>/dev/null || true
 [ -d "$HNC_DIR/data/self_studio" ] && chmod 0755 "$HNC_DIR/data/self_studio" 2>/dev/null || true
 
+# 上轮同步若被中断，先恢复运行文件，随后才允许调用旧版离线命令及制作快照。
+if [ -e "$HNC_DIR/.hnc-sync-v1" ] || [ -L "$HNC_DIR/.hnc-sync-v1" ]; then
+    sh "$MODDIR/bin/hnc_runtime_sync.sh" recover "$MODDIR" "$HNC_DIR" >> "$LOG" 2>&1 || exit $?
+fi
 # 事务目录只由本模块整机恢复创建。先回滚中断的事务，再读规则、迁移或制作升级快照。
 if [ -e "$HNC_DIR/data/.hnc-restore-v1" ] || [ -L "$HNC_DIR/data/.hnc-restore-v1" ]; then
     HNC_RB_LOG="$HNC_DIR/logs/rollback.log" sh "$MODDIR/bin/hnc_rollback.sh" recover-pending "$MODDIR" "$HNC_DIR" || exit $?
@@ -55,7 +59,7 @@ if [ ! -f "$MODDIR/bin/hnc_rollback.sh" ] && { [ -e "$HNC_DIR/.rollback-runtime"
     exit 74
 fi
 if [ -f "$MODDIR/bin/hnc_rollback.sh" ]; then
-    HNC_RB_LOG="$HNC_DIR/logs/rollback.log" sh "$MODDIR/bin/hnc_rollback.sh" snapshot "$MODDIR" "$HNC_DIR"
+    HNC_RB_DEFER_VERSION=1 HNC_RB_LOG="$HNC_DIR/logs/rollback.log" sh "$MODDIR/bin/hnc_rollback.sh" snapshot "$MODDIR" "$HNC_DIR"
     _RB=$?
     if [ "$_RB" = 75 ]; then
         echo "[HNC] rollback: upgrade busy, defer startup before migration" >> "$LOG"
@@ -441,19 +445,19 @@ prune_stale_service_sentinels() {
 }
 
 # Kill old buggy sentinel/service shells before this fixed service starts supervisors.
+if [ "$_RB" = 3 ]; then
+    log "rollback: version pinned, skip runtime sync (staying on .prev)"
+    sh "$MODDIR/bin/hnc_runtime_sync.sh" perms "$MODDIR" "$HNC_DIR" >> "$LOG" 2>&1 || exit $?
+else
+    HNC_RB_DEFER_VERSION=1 sh "$MODDIR/bin/hnc_runtime_sync.sh" sync "$MODDIR" "$HNC_DIR" >> "$LOG" 2>&1 || exit $?
+fi
+
 prune_stale_service_sentinels
 echo "$$" > "$RUN/service.pid" 2>/dev/null || true
 trap 'rm -f "$RUN/service.pid" 2>/dev/null || true' EXIT
 
 log "=== HNC ${_HNC_SVC_VER:+$_HNC_SVC_VER }Service Starting ==="
 log "Android $(getprop ro.build.version.release) / $(getprop ro.product.brand) $(getprop ro.product.model)"
-
-if [ "$_RB" = 3 ]; then
-    log "rollback: version pinned, skip runtime sync (staying on .prev)"
-    sh "$MODDIR/bin/hnc_runtime_sync.sh" perms "$MODDIR" "$HNC_DIR" >> "$LOG" 2>&1
-else
-    sh "$MODDIR/bin/hnc_runtime_sync.sh" sync "$MODDIR" "$HNC_DIR" >> "$LOG" 2>&1
-fi
 
 # v5.22 (armeabi-v7a): ABI 兜底。正常安装由 customize.sh 选好二进制并删掉
 # bin/<abi>/ 覆盖层; 若安装器没跑 customize.sh(覆盖层随 cp -rf 进了运行目录),
@@ -1099,6 +1103,13 @@ check_pause
 
     while true; do
         check_pause
+        if [ -e "$HNC_DIR/.hnc-sync-v1" ] || [ -L "$HNC_DIR/.hnc-sync-v1" ]; then
+            if ! sh "$MODDIR/bin/hnc_runtime_sync.sh" recover "$MODDIR" "$HNC_DIR" >> "$LOG" 2>&1; then
+                log "sentinel: runtime sync unresolved, defer watchdog"
+                sleep 30
+                continue
+            fi
+        fi
         # 哨兵进程可能仍在运行，而上轮回滚脚本被中断。切换未结束时运行目录下
         # 的脚本或 watchdog 可能只替换了一部分，只能由模块副本先恢复。
         if [ -e "$HNC_DIR/.rollback-runtime" ] || [ -L "$HNC_DIR/.rollback-runtime" ]; then

@@ -187,6 +187,24 @@ rb_take_runtime_lock() {
     trap 'rm -f "$_guard/pid.$$"; rmdir "$_guard" 2>/dev/null || true' EXIT
 }
 
+# 同包的同步脚本只加载上述锁及路径检查函数，独立调用仍走末尾的子命令分发。
+if [ "${_hnc_import_guard:-}" = 1 ] && [ "${0##*/}" = hnc_runtime_sync.sh ]; then return 0; fi
+
+# 拒绝跨文件系统的复制退路和把目录嵌进另一个同名目录。即使工具返回
+# 成功，也要同时核实源已消失、目标仍是刚才检查过的 inode。
+rb_move() {
+    [ ! -L "$1" ] && [ ! -L "$2" ] && rb_readable_dir "${2%/*}" || return 1
+    if [ -d "$1" ]; then
+        [ ! -e "$2" ] || return 1
+    else
+        [ -f "$1" ] && rb_regular_or_absent "$2" || return 1
+    fi
+    _rm_id=$(stat -c '%d:%i' "$1") || return 1
+    [ "${_rm_id%%:*}" = "$(stat -c '%d' "${2%/*}")" ] || return 1
+    mv -f "$1" "$2" || rb_log "rollback: rename reported failure, checking destination"
+    [ ! -e "$1" ] && [ ! -L "$1" ] && [ ! -L "$2" ] && [ "$(stat -c '%d:%i' "$2")" = "$_rm_id" ]
+}
+
 # 配置恢复前允许撤销运行树替换。写入 restoring 后可能已执行了配置提交，
 # 此时必须完成同一轮恢复并补发版本及钉住标记，不能再单独撤销运行树。
 rb_config_format() {
@@ -201,21 +219,21 @@ rb_config_format() {
 
 rb_commit_config() {
     printf '%s %s %s\n' "$2" "$3" "$4" > "$1/commit.tmp" &&
-        mv "$1/commit.tmp" "$1/committed"
+        rb_move "$1/commit.tmp" "$1/committed"
 }
 
 rb_publish_runtime() {
     _rp_stage="$1/.rollback-runtime"
     printf '%s\n' "$2" > "$_rp_stage/pinned" &&
         printf '%s\n' "$3" > "$_rp_stage/version" &&
-        mv -f "$_rp_stage/pinned" "$1/data/rollback.pinned" &&
-        mv -f "$_rp_stage/version" "$1/data/runtime_version" || return 1
+        rb_move "$_rp_stage/pinned" "$1/data/rollback.pinned" &&
+        rb_move "$_rp_stage/version" "$1/data/runtime_version" || return 1
     rb_write_record "$1/data" "$2" "$3" "$4" "$(date +%s)" rolled_back || return 1
     rb_observe_cleanup "$1/data" || return 1
     # 保留完整恢复记录，直到钉住、版本、记录及观察窗均处理完。换名后清理被
     # 中断时最多留下本轮私有目录，不会让下次启动误判为未提交的运行树。
     _rp_done="$1/.rollback-complete-$$"
-    [ ! -L "$_rp_done" ] && [ ! -e "$_rp_done" ] && mv "$_rp_stage" "$_rp_done" || return 1
+    [ ! -L "$_rp_done" ] && [ ! -e "$_rp_done" ] && rb_move "$_rp_stage" "$_rp_done" || return 1
     rm -rf "$_rp_done" || rb_log "rollback: old runtime cleanup failed"
 }
 
@@ -260,7 +278,7 @@ rb_resume_config() {
         _rr_config=$_rb_config_state
         rb_commit_config "$_rr_stage" "$_rr_bad" "$_rr_good" "$_rr_config" || return 1
     elif [ "$_rr_commit" = "$_rr_stage/commit.tmp" ]; then
-        mv "$_rr_commit" "$_rr_stage/committed" || return 1
+        rb_move "$_rr_commit" "$_rr_stage/committed" || return 1
     fi
     rb_publish_runtime "$_rr_home" "$_rr_bad" "$_rr_good" "interrupted config_restore=$_rr_config"
 }
@@ -316,9 +334,9 @@ rb_resume_runtime() (
                 esac
                 rb_known_snapshot "$1/.prev" && [ -f "$1/$_rr_file" ] && [ ! -L "$1/$_rr_file" ] &&
                     cmp -s "$1/$_rr_file" "$1/.prev/$_rr_file" || return 1
-                [ ! -e "$_rr_new" ] && mv "$_rr_live" "$_rr_new" || return 1
+                [ ! -e "$_rr_new" ] && rb_move "$_rr_live" "$_rr_new" || return 1
             fi
-            if [ -e "$_rr_saved" ]; then mv "$_rr_saved" "$_rr_live" || return 1; fi
+            if [ -e "$_rr_saved" ]; then rb_move "$_rr_saved" "$_rr_live" || return 1; fi
         done
     fi
     rb_log "rollback: recovered interrupted runtime switch"
@@ -479,7 +497,7 @@ rb_restore_legacy() (
     mkdir "$_lc_stage" || return 1
     if ! _lc_id=$(stat -c '%d:%i' "$_lc_stage") ||
        ! printf '%s %s %s\n' "$$" "$_rl_id" "$_lc_id" > "$1/.rollback-runtime/legacy.tmp" ||
-       ! mv "$1/.rollback-runtime/legacy.tmp" "$1/.rollback-runtime/legacy"; then
+       ! rb_move "$1/.rollback-runtime/legacy.tmp" "$1/.rollback-runtime/legacy"; then
         rmdir "$_lc_stage"
         return 1
     fi
@@ -501,10 +519,10 @@ rb_restore_legacy() (
     done
     _lc_done=""
     for _lc_name in $_lc_files; do
-        if ! mv -f "$_lc_stage/new/$_lc_name" "$_lc_data/$_lc_name"; then
+        if ! rb_move "$_lc_stage/new/$_lc_name" "$_lc_data/$_lc_name"; then
             for _lc_done_name in $_lc_done; do
                 if [ -f "$_lc_stage/old/$_lc_done_name" ]; then
-                    mv -f "$_lc_stage/old/$_lc_done_name" "$_lc_data/$_lc_done_name" || return 74
+                    rb_move "$_lc_stage/old/$_lc_done_name" "$_lc_data/$_lc_done_name" || return 74
                 else
                     rm -f "$_lc_data/$_lc_done_name" || return 74
                 fi
@@ -594,7 +612,7 @@ rb_write_observing() {
     else
         printf '%s\n' "$_wo_ep" > "$_wo_d/rollback.observing.tmp" || return 1
     fi
-    mv -f "$_wo_d/rollback.observing.tmp" "$_wo_d/rollback.observing"
+    rb_move "$_wo_d/rollback.observing.tmp" "$_wo_d/rollback.observing"
 }
 
 # ── 快照 ─────────────────────────────────────────────────────────────
@@ -625,6 +643,7 @@ rb_recover_pending() {
 rb_snapshot() {
     rb_safe_home "$2" && rb_readable_dir "$1" && rb_regular_or_absent "$1/module.prop" || { rb_log "snapshot: unsafe paths"; return 74; }
     rb_take_runtime_lock "$2" || { rb_log "snapshot: upgrade lock busy, defer startup"; return 75; }
+    [ ! -e "$2/.hnc-sync-v1" ] && [ ! -L "$2/.hnc-sync-v1" ] || return 74
     rb_recover_pending "$1" "$2" || { [ "$?" = 75 ] && return 75; return 74; }
     rb_resume_runtime "$2"
     case $? in
@@ -668,7 +687,7 @@ rb_snapshot() {
             fi
         done
         if [ ! -d "$_prev" ] && [ -f "$_bak/version" ] && rb_runtime_ok "$_bak"; then
-            mv "$_bak" "$_prev" || return 74
+            rb_move "$_bak" "$_prev" || return 74
         fi
         rb_clear_snapshot "$_tmp" || return 74
         _prev_ver=""
@@ -718,9 +737,10 @@ rb_snapshot() {
         rb_log "snapshot: new version $_new != pinned $_pin, unpin"
         rm -f "$_d/rollback.pinned" "$_d/rollback.json" "$_d/rollback.ack" 2>/dev/null || true
     fi
-    if [ "$_new" != "$_old" ]; then
+    # 启动器将版本与运行文件一起提交。独立 snapshot 命令仍维持既有发布语义。
+    if [ "$_new" != "$_old" ] && [ "${HNC_RB_DEFER_VERSION:-}" != 1 ]; then
         printf '%s\n' "$_new" > "$_d/runtime_version.tmp" &&
-            mv -f "$_d/runtime_version.tmp" "$_d/runtime_version" || return 74
+            rb_move "$_d/runtime_version.tmp" "$_d/runtime_version" || return 74
     fi
     return 0
 }
@@ -730,6 +750,7 @@ rb_snapshot() {
 rb_observe() {
     rb_safe_home "$1" || { rb_log "observe: unsafe paths"; return 1; }
     rb_take_runtime_lock "$1" || return 1
+    [ ! -e "$1/.hnc-sync-v1" ] && [ ! -L "$1/.hnc-sync-v1" ] || return 74
     rb_resume_runtime "$1" || return $?
     _hnc="$1"; _d=$(rb_data "$_hnc"); _r=$(rb_run "$_hnc")
     _obs="$_d/rollback.observing"
@@ -914,10 +935,10 @@ rb_pack_snapshot() (
     rb_pack_cfg_snapshot "$_hnc" "$_moddir" || return $?
     printf '%s\n' "$_old" > "$_tmp/version" || return 1
     if [ -d "$_prev" ]; then
-        mv "$_prev" "$_bak" || return 1
+        rb_move "$_prev" "$_bak" || return 1
     fi
-    if ! mv "$_tmp" "$_prev"; then
-        if [ -d "$_bak" ] && [ ! -e "$_prev" ]; then mv "$_bak" "$_prev"; fi
+    if ! rb_move "$_tmp" "$_prev"; then
+        if [ -d "$_bak" ] && [ ! -e "$_prev" ]; then rb_move "$_bak" "$_prev"; fi
         return 1
     fi
     rb_clear_snapshot "$_bak" || rb_log "snapshot: old snapshot cleanup failed"
@@ -928,9 +949,9 @@ rb_pack_snapshot() (
 # 配置校验、单实例锁或任一换名失败均撤销已换目录，不写入钉住和成功记录。
 rb_unwind_runtime() {
     for _ru_sub in $_rb_changed; do
-        mv "$_hnc/$_ru_sub" "$_rb_stage/new/$_ru_sub" || return 1
+        rb_move "$_hnc/$_ru_sub" "$_rb_stage/new/$_ru_sub" || return 1
         if [ -e "$_rb_stage/old/$_ru_sub" ]; then
-            mv "$_rb_stage/old/$_ru_sub" "$_hnc/$_ru_sub" || return 1
+            rb_move "$_rb_stage/old/$_ru_sub" "$_hnc/$_ru_sub" || return 1
         fi
     done
     return 0
@@ -948,13 +969,13 @@ rb_install_runtime() {
     rb_stop_core
     for _ri_sub in $_rb_parts; do
         if [ -e "$_hnc/$_ri_sub" ]; then
-            mv "$_hnc/$_ri_sub" "$_rb_stage/old/$_ri_sub" || return 1
+            rb_move "$_hnc/$_ri_sub" "$_rb_stage/old/$_ri_sub" || return 1
         else
             : > "$_rb_stage/missing.$_ri_sub" || return 1
         fi
-        if ! mv "$_rb_stage/new/$_ri_sub" "$_hnc/$_ri_sub"; then
+        if ! rb_move "$_rb_stage/new/$_ri_sub" "$_hnc/$_ri_sub"; then
             if [ -e "$_rb_stage/old/$_ri_sub" ]; then
-                mv "$_rb_stage/old/$_ri_sub" "$_hnc/$_ri_sub" || _rb_keep_stage=1
+                rb_move "$_rb_stage/old/$_ri_sub" "$_hnc/$_ri_sub" || _rb_keep_stage=1
             fi
             return 1
         fi
@@ -972,7 +993,7 @@ rb_install_runtime() {
     # 校验/锁冲突才能删除意图并撤销运行树。超时、崩溃或残留事务留给下轮恢复。
     rb_config_format "$_hnc"
     printf '%s %s %s\n' "$_bad" "$_good" "$_rb_format" > "$_rb_stage/restoring.tmp" &&
-        mv "$_rb_stage/restoring.tmp" "$_rb_stage/restoring" || return 1
+        rb_move "$_rb_stage/restoring.tmp" "$_rb_stage/restoring" || return 1
     rb_restore_cfg_snapshot "$_hnc" "$_rb_stage/old" && return 0
     case $? in
         1|65|75)
@@ -1052,7 +1073,7 @@ rb_write_record() {
     printf '{"from":"%s","to":"%s","reason":"%s","at":%s,"action":"%s"}\n' \
         "$_from" "$_to" "$_reason" "$_at" "$_action" \
         > "$_d/rollback.json.tmp" 2>/dev/null \
-        && mv -f "$_d/rollback.json.tmp" "$_d/rollback.json" 2>/dev/null
+        && rb_move "$_d/rollback.json.tmp" "$_d/rollback.json" 2>/dev/null
 }
 
 rb_observe_cleanup() {

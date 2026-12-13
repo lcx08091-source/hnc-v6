@@ -21,6 +21,7 @@ import time
 MAC = "aa:bb:cc:dd:ee:01"
 ROOT = Path.cwd()
 SCRIPT = ROOT / "bin/hnc_rollback.sh"
+SYNC = ROOT / "bin/hnc_runtime_sync.sh"
 
 
 def put(path, obj):
@@ -31,7 +32,7 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def interrupt_move(home, env, destination, *args):
+def interrupt_move(home, env, destination, *args, script=SCRIPT, after=False):
     """Stop this script's private session at a rename or a real helper invocation."""
     # 隔离容器的 PID 1 可能不主动回收孤儿。只回收本次测试新建进程组中的子孙。
     libc = ctypes.CDLL(None, use_errno=True)
@@ -53,6 +54,7 @@ if [ "${0##*/}" = timeout ]; then
     fi
 fi
 if [ "$last" = "$PAUSE_AT" ]; then
+    if [ "$PAUSE_AFTER" = yes ]; then "$REAL_MV" "$@" || exit $?; fi
     printf '%s' "$PPID" > "$STOP_FILE"
     while [ ! -f "$RELEASE_FILE" ]; do sleep 0.01; done
     exit 1
@@ -65,10 +67,11 @@ exec "$REAL_MV" "$@"
         marker.unlink(missing_ok=True)
     guarded = dict(env, REAL_MV=shutil.which("mv"), REAL_TIMEOUT=shutil.which("timeout"),
                    PATH=str(shim) + ":" + env["PATH"],
-                   STOP_FILE=str(stop), RELEASE_FILE=str(release), PAUSE_AT=str(destination))
+                   STOP_FILE=str(stop), RELEASE_FILE=str(release), PAUSE_AT=str(destination),
+                   PAUSE_AFTER="yes" if after else "no")
     if not args:
         args = ("observe", home)
-    with subprocess.Popen(["sh", SCRIPT, *args], env=guarded, stdout=subprocess.PIPE,
+    with subprocess.Popen(["sh", script, *args], env=guarded, stdout=subprocess.PIPE,
                           start_new_session=True) as child:
         end = time.monotonic() + 8
         try:
@@ -143,17 +146,23 @@ def scenario(binary, mode):
                 raise RuntimeError((result, log.read_text()))
             return result.returncode
 
-        def boot_prefix(expected):
+        def boot_prefix(expected, include_sync=False):
             for name in ("post-fs-data.sh", "service.sh"):
                 body = (ROOT / name).read_text()
-                start = body.index('if [ -e "$HNC_DIR/data/.hnc-restore-v1"')
+                start = body.index('if [ -e "$HNC_DIR/.hnc-sync-v1"')
                 check = body.index('snapshot "$MODDIR" "$HNC_DIR"', start)
                 end = body.index("\nfi\n", check) + 4
                 for later in ('clsact_bpf_enabled', 'self_firewall_sync.sh', 'hnc_runtime_sync.sh" sync'):
                     if later in body:
                         assert end < body.index(later), name
                 # Run just the real recovery/upgrade prefix, never Android initialization.
-                prefix = body[start:end] + '\nexit 99\n'
+                prefix = body[start:end]
+                if include_sync:
+                    sync = body.index('hnc_runtime_sync.sh" sync', end)
+                    begin_sync = body.rindex('\nif [ "$', end, sync)
+                    end_sync = body.index("\nfi\n", sync) + 4
+                    prefix += '\nlog() { :; }\n' + body[begin_sync:end_sync]
+                prefix += '\nexit 99\n'
                 boot_env = dict(env, MODDIR=str(mod), HNC_DIR=str(home), LOG=str(log))
                 result = subprocess.run(["sh", "-c", prefix], env=boot_env, timeout=5, capture_output=True)
                 assert result.returncode == expected and not result.stderr, (name, result)
@@ -193,6 +202,10 @@ def scenario(binary, mode):
             helper.write_text("#!/bin/sh\nexit 137\n")
             boot_prefix(74)
             shutil.copy2(SCRIPT, helper)
+            shutil.copy2(SYNC, mod / "bin/hnc_runtime_sync.sh")
+            (mod / "bin/hnc_watchdog").write_text("new-watchdog")
+            (mod / "webroot").mkdir()
+            (mod / "webroot/index.html").write_text("new-web")
             shim = home / "fault"
             shim.mkdir()
             mv = shim / "mv"
@@ -207,8 +220,10 @@ exec "$REAL_MV" "$@"
             for name in ("rollback.observing", "runtime_version"):
                 env["FAULT_AT"] = str(data / name)
                 assert command("snapshot", mod, home) == 74
-                boot_prefix(74)
+                boot_prefix(74, include_sync=True)
                 assert (data / "runtime_version").read_text().strip() == "6010001"
+                assert watchdog.read_text().strip() == "old-watchdog"
+                assert (home / "webroot/index.html").read_text().strip() == "old-web"
                 assert not (data / "rollback.pinned").exists()
             env["PATH"] = old_path
 
@@ -267,6 +282,30 @@ exec "$REAL_MV" "$@"
         (data / "rollback.failstreak").write_text("5\n")
         finished = False
         stage = home / ".rollback-runtime"
+        if mode in ("lost-pin", "lost-original"):
+            faults = home / "rename"
+            faults.mkdir()
+            mv = faults / "mv"
+            mv.write_text("""#!/bin/sh
+for dest in "$@"; do :; done
+[ "$dest" != "$LOST" ] || exit 0
+exec "$REAL_MV" "$@"
+""")
+            mv.chmod(0o755)
+            old_path = env["PATH"]
+            target = data / "rollback.pinned" if mode == "lost-pin" else stage / "old/bin"
+            env.update(REAL_MV=shutil.which("mv"), LOST=str(target), PATH=str(faults) + ":" + old_path)
+            assert command("observe", home) == 1, log.read_text()
+            assert not (data / "rollback.pinned").exists() and not (data / "rollback.json").exists()
+            assert (data / "runtime_version").read_text().strip() == "6019301"
+            env["PATH"] = old_path
+            if mode == "lost-original":
+                assert not (home / "bin/bin").exists() and watchdog.read_text().strip() == "new-watchdog"
+                assert before == (rules.read_bytes(), state.read_bytes())
+            else:
+                assert (stage / "committed").exists()
+                assert command("snapshot", mod, home) == 3, log.read_text()
+                finished = True
         if mode in ("config-cut", "commit-cut", "resume-twice", "resume-guard"):
             at = stage / "committed" if mode == "commit-cut" else "after-restore"
             interrupt_move(home, env, at)
@@ -391,6 +430,150 @@ exec "$REAL_MV" "$@"
         print("PASS", mode)
 
 
+SYNC_CASES = (
+    "sync-busy", "sync-copy", "sync-truncate", "sync-rename", "sync-missing-rename",
+    "sync-before-write", "sync-mid-write", "sync-before-commit", "sync-after-commit",
+    "sync-foreign", "sync-links", "sync-live-update", "sync-no-flock",
+    "sync-lost-commit", "sync-lost-undo", "sync-no-hardlinks",
+)
+
+
+def runtime_scenario(mode):
+    """Use files containing generation names. No Android app or real daemon is run."""
+    with tempfile.TemporaryDirectory() as root:
+        home, mod, shim = (Path(root) / x for x in ("home", "mod", "commands"))
+        shim.mkdir()
+        files = ("bin/hnc_watchdog", "webroot/index.html", "daemon/hnc_httpd/hnc_httpd", "module.prop")
+        for folder, generation in ((home, "6010001"), (mod, "6019301")):
+            for name in files:
+                target = folder / name
+                target.parent.mkdir(exist_ok=True, parents=True)
+                target.write_text(f"versionCode={generation}\n")
+        stage = home / ".hnc-sync-v1"
+        (home / "run").mkdir()
+        (home / "data").mkdir()
+        version = home / "data/runtime_version"
+        version.write_text("6010001\n")
+        rules = home / "data/rules.json"
+        rules.write_text('{"manual":true}')
+        (mod / "bin/sub").mkdir()
+        (mod / "bin/sub/only-new.sh").write_text("new")
+        guard, extra, applet = home / "bin/hnc_watchdog", home / "bin/keep.tmp.12", home / "bin/sh"
+        extra.write_text("not-owned")
+        (home / "bin/.hnc_mc").write_text("multicall")
+        applet.symlink_to(".hnc_mc")
+        env = dict(os.environ, HNC_TEST_MODE="1", HNC_PROC_ROOT=str(home / "no-proc"),
+                   HNC_RB_DEFER_VERSION="1", HNC_MODULES_UPDATE_ROOT=str(Path(root) / "staged"))
+
+        def invoke(expected, action="sync"):
+            result = subprocess.run(["sh", SYNC, action, mod, home], env=env, timeout=15, capture_output=True)
+            assert result.returncode == expected, (mode, result)
+
+        def check(expected):
+            assert version.read_text().strip() == expected
+            for name in files:
+                assert (home / name).read_text().strip() == f"versionCode={expected}", (mode, name)
+            assert (home / "bin/sub/only-new.sh").exists() == (expected == "6019301")
+            assert not stage.exists() and not (home / "run/.rollback-guard").exists()
+            assert extra.read_text() == "not-owned" and os.readlink(applet) == ".hnc_mc"
+            assert rules.read_text() == '{"manual":true}'
+
+        if mode == "sync-busy":
+            with (home / "run/.rollback-guard.fd").open("a") as fd:
+                fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
+                invoke(75)
+            (home / ".rollback-runtime").mkdir()
+            invoke(74)
+            (home / ".rollback-runtime").rmdir()
+        if mode in ("sync-copy", "sync-truncate", "sync-rename", "sync-missing-rename",
+                    "sync-lost-commit", "sync-lost-undo"):
+            if mode == "sync-lost-undo":
+                interrupt_move(home, env, home / "module.prop", "sync", mod, home, script=SYNC)
+            tool = "cp" if mode in ("sync-copy", "sync-truncate") else "mv"
+            cmd = shim / tool
+            cmd.write_text("""#!/bin/sh
+for last in "$@"; do :; done
+case "$FAULT:$1:$last" in
+    sync-copy:*daemon/hnc_httpd/hnc_httpd:*) exit 1 ;;
+    sync-truncate:*daemon/hnc_httpd/hnc_httpd:*) echo bad > "$last"; exit 0 ;;
+    sync-rename:*:*/module.prop) exit 1 ;;
+    sync-missing-rename:*:*/module.prop) exit 0 ;;
+    sync-lost-commit:*:*/committed|sync-lost-undo:*:*/hnc_watchdog) exit 0 ;;
+esac
+exec "$REAL_CMD" "$@"
+""")
+            cmd.chmod(0o755)
+            old_path = env["PATH"]
+            env.update(REAL_CMD=shutil.which(tool), FAULT=mode, PATH=str(shim) + ":" + old_path)
+            invoke(74, "recover" if mode == "sync-lost-undo" else "sync")
+            env["PATH"] = old_path
+            if mode == "sync-lost-undo":
+                assert stage.is_dir()
+                invoke(0, "recover")
+        if mode == "sync-no-hardlinks":
+            (shim / "ln").write_text("#!/bin/sh\nexit 1\n")
+            (shim / "ln").chmod(0o755)
+            env["PATH"] = str(shim) + ":" + env["PATH"]
+            interrupt_move(home, env, stage / "committed", "sync", mod, home, script=SYNC)
+            invoke(0, "recover")
+        if mode in ("sync-before-write", "sync-mid-write", "sync-before-commit", "sync-after-commit", "sync-no-flock"):
+            if mode == "sync-no-flock":
+                for command in ("sh", "mkdir", "stat", "ln", "mv", "cp", "cmp", "sed", "tr", "chmod", "cat", "rm",
+                                "rmdir", "sleep", "date"):
+                    (shim / command).symlink_to(shutil.which(command))
+                env["PATH"] = str(shim)
+            cut = {"sync-before-write": stage / "pending", "sync-mid-write": home / "module.prop",
+                   "sync-no-flock": home / "module.prop"}.get(mode, stage / "committed")
+            interrupt_move(home, env, cut, "sync", mod, home, script=SYNC, after=mode == "sync-after-commit")
+            assert stage.is_dir()
+            if mode == "sync-mid-write":
+                assert guard.read_text().strip() == "versionCode=6019301"
+                assert version.read_text().strip() == "6010001"
+                installed = guard.rename(home / "saved")
+                guard.write_text("external edit")
+                invoke(74, "recover")
+                assert guard.read_text() == "external edit" and stage.is_dir()
+                installed.replace(guard)
+                interrupt_move(home, env, home / "webroot/index.html", "recover", mod, home, script=SYNC)
+            invoke(0, "recover")
+        if mode == "sync-foreign":
+            stage.mkdir()
+            (stage / "keep").write_text("external")
+            invoke(74, "recover")
+            assert (stage / "keep").read_text() == "external"
+            (stage / "keep").unlink()
+            (stage / "owner").write_text("hnc-sync-v1")
+            (stage / "n.private.1").write_text("external")
+            invoke(74, "recover")
+            assert (stage / "n.private.1").read_text() == "external"
+            (stage / "n.private.1").unlink()
+            (stage / "owner").unlink()
+            stage.rmdir()
+        if mode == "sync-links":
+            for path in (home / "bin", home / "daemon/hnc_httpd", mod / "webroot", guard):
+                saved = path.rename(path.with_suffix(".saved"))
+                path.symlink_to(saved)
+                invoke(74)
+                if path == guard:
+                    invoke(74, "perms")
+                assert path.is_symlink() and saved.exists()
+                path.unlink()
+                saved.rename(path)
+        if mode == "sync-live-update":
+            (Path(env["HNC_MODULES_UPDATE_ROOT"]) / mod.name).mkdir(parents=True)
+            (mod / "update").touch()
+            invoke(0)
+            (mod / "update").unlink()
+        check("6019301" if mode == "sync-after-commit" else "6010001")
+        invoke(0)
+        check("6019301")
+        identities = [(home / name).stat().st_ino for name in files]
+        invoke(0)
+        assert identities == [(home / name).stat().st_ino for name in files]
+        check("6019301")
+        print("PASS", mode)
+
+
 def main():
     if not __debug__ or len(sys.argv) != 2 or not SCRIPT.is_file():
         raise SystemExit("Run from the repository root with a Linux hnc_httpd binary and assertions enabled")
@@ -402,8 +585,11 @@ def main():
         "fallback-httpd", "both-unavailable", "interrupted-swap", "interrupted-publish",
         "config-cut", "commit-cut", "resume-twice", "resume-guard", "foreign-dirs",
         "legacy-unmarked", "before-config", "interrupted-missing-bin", "legacy-cut", "snapshot-publication",
+        "lost-pin", "lost-original",
     ):
         scenario(binary, case)
+    for case in SYNC_CASES:
+        runtime_scenario(case)
     print(f"elapsed_s {time.monotonic()-start:.3f}")
 
 
