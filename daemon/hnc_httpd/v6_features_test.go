@@ -1046,7 +1046,10 @@ func TestV6SelfStudioMigrationAndTmpfsRescue(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "run", "app_labels_live.json"), []byte(`{"com.demo.app":"DemoApp"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	orphan := filepath.Join(dir, "run", "orphan_crash.json.tmp.99999999")
+	// .tmp.<pid> 来自写入进程。选择超出 Linux PID 上限且可解析为 int32 的值，
+	// 避免构建机上恰好存在同号进程，或因权限不足无法确认写入者已经退出。
+	const absentPID = "99999999"
+	orphan := filepath.Join(dir, "run", "orphan_crash.json.tmp."+absentPID)
 	if err := os.WriteFile(orphan, []byte("stale"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1078,7 +1081,7 @@ func TestV6SelfStudioMigrationAndTmpfsRescue(t *testing.T) {
 		"fg_timeline." + day + ".json",
 		"apk_domains.json",
 		"app_labels_live.json",
-		"orphan_crash.json.tmp.99999999",
+		filepath.Base(orphan),
 	} {
 		if _, err := os.Stat(filepath.Join(dir, "run", mustGone)); !os.IsNotExist(err) {
 			t.Fatalf("run/%s should have been removed by rescueRunTmpfs", mustGone)
@@ -1112,23 +1115,32 @@ func TestV6SelfStudioMigrationAndTmpfsRescue(t *testing.T) {
 	if _, err := os.Stat(rescuedAttrib); !os.IsNotExist(err) {
 		t.Fatalf("self_attrib_purge did not delete data/self_studio/self_attrib.*")
 	}
-	staleTmp := filepath.Join(dir, "data", "dangling.json.tmp.12")
-	freshTmp := filepath.Join(dir, "data", "inflight.json.tmp.99")
-	_ = os.WriteFile(staleTmp, []byte("x"), 0o644)
+	// 两个同龄的过期文件中，只有无主文件应被删除。另用新文件检验宽限期。
+	staleTmp := filepath.Join(dir, "data", "dangling.json.tmp."+absentPID)
+	freshTmp := filepath.Join(dir, "data", "inflight.json.tmp."+absentPID)
+	ownedTmp := filepath.Join(dir, "data", fmt.Sprintf("dangling.json.tmp.%d", os.Getpid()))
+	writeFileT(t, staleTmp, "stale")
+	writeFileT(t, freshTmp, "fresh")
+	writeFileT(t, ownedTmp, "writing")
 	staleAt := time.Now().Add(-15 * time.Minute)
-	_ = os.Chtimes(staleTmp, staleAt, staleAt)
-	_ = os.WriteFile(freshTmp, []byte("y"), 0o644)
-	_ = os.WriteFile(filepath.Join(dir, "run", "label_samples.20260101.jsonl"), []byte("{}\n"), 0o644)
+	for _, path := range []string{staleTmp, ownedTmp} {
+		if err := os.Chtimes(path, staleAt, staleAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFileT(t, filepath.Join(dir, "run", "label_samples.20260101.jsonl"), "{}\n")
 	if r := actionCacheClear(dir); !r.OK {
 		t.Fatalf("actionCacheClear failed: %+v", r)
 	}
-	if _, err := os.Stat(staleTmp); !os.IsNotExist(err) {
+	if _, err := os.Lstat(staleTmp); !os.IsNotExist(err) {
 		t.Fatal("actionCacheClear did not remove stale data/*.tmp.*")
 	}
-	if _, err := os.Stat(freshTmp); err != nil {
-		t.Fatalf("actionCacheClear must preserve fresh in-flight data/*.tmp.*: %v", err)
+	if b, err := os.ReadFile(freshTmp); err != nil || string(b) != "fresh" {
+		t.Fatalf("actionCacheClear 破坏了宽限期内的临时文件，内容=%q，错误=%v", b, err)
 	}
-	_ = os.Remove(freshTmp)
+	if b, err := os.ReadFile(ownedTmp); err != nil || string(b) != "writing" {
+		t.Fatalf("actionCacheClear 破坏了仍有写入者的过期文件，内容=%q，错误=%v", b, err)
+	}
 	if _, err := os.Stat(filepath.Join(dir, "run", "label_samples.20260101.jsonl")); !os.IsNotExist(err) {
 		t.Fatal("actionCacheClear did not remove legacy run/label_samples.*")
 	}
