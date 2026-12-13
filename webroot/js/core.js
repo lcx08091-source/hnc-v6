@@ -389,6 +389,21 @@ function markDirtyInput(el) {
     el.setAttribute('data-dirty', '1');
   }
 }
+// 保存过程中又编辑了数值时，只推进服务器基准。下一次提交仍需比较新草稿与最新读回。
+function syncNumberDraft(el, submitted, observed, accepted) {
+  if (!el || !el.isConnected || !Number.isFinite(observed)) return;
+  var value = String(observed), current = el.value;
+  var keep = current !== value && (current !== submitted || !accepted && el.getAttribute('data-dirty') === '1');
+  el.defaultValue = value;
+  if (keep) {
+    if (el.value !== current) el.value = current;
+    el.setAttribute('data-dirty', '1');
+    el.setAttribute('data-dirty-base', value);
+  } else {
+    if (el.value !== value) el.value = value;
+    clearDirtyInputs(el);
+  }
+}
 function clearDirtyInputs(root) {
   if (arguments.length > 0 && !root) return;
   var scope = root || (typeof document !== 'undefined' ? document : null);
@@ -433,7 +448,7 @@ function morphAttrs(a, b) {
   if (isTextInp && keepDirty) {
     var baseVal = a.getAttribute('data-dirty-base');
     if (baseVal == null) baseVal = '';
-    var control = a.closest && a.closest('.bw-ctrl, [data-foldkey^="dly-"], [data-foldkey="gs"], [data-foldkey="autorate"], [data-foldkey="hs"], [data-foldkey="hsched"], [data-foldkey="iface"], #webacc-macs');
+    var control = a.closest && a.closest('.bw-ctrl, [data-foldkey^="dly-"], [data-foldkey="gs"], [data-foldkey="autorate"], [data-foldkey="hs"], [data-foldkey="hsched"], [data-foldkey="iface"], #v6-card-leash, #webacc-macs');
     if (bVal === a.value || (!control && bVal !== baseVal)) {
       keepDirty = false;
       a.removeAttribute('data-dirty');

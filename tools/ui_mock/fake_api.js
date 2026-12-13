@@ -3243,7 +3243,8 @@
       enabled: V6_UL_STATE.enabled,
       grace_mb: V6_UL_STATE.grace_mb,
       leash_kbps: V6_UL_STATE.leash_kbps,
-      leashed_count: lCnt,
+      leashed_count: lCnt, applied_count: lCnt, unapplied_count: 0,
+      dataplane_status: lCnt ? 'applied' : 'idle', config_available: true,
       active_sessions: computed.length,
       sessions: computed
     };
@@ -4416,20 +4417,21 @@
   POST['/api/v6/update_leash'] = function (b) {
     var act = (b && b.action) || 'config';
     if (act === 'config') {
-      if (b && typeof b.enabled === 'boolean') V6_UL_STATE.enabled = b.enabled;
-      if (b && b.grace_mb != null) V6_UL_STATE.grace_mb = lim(round(+b.grace_mb || 200), 10, 10240);
-      if (b && b.leash_kbps != null) V6_UL_STATE.leash_kbps = lim(round(+b.leash_kbps || 1500), 128, 1000000);
-    } else {
-      var sk = String((b && b.session_key) || '');
-      V6_UL_STATE.sessions.forEach(function (s) {
-        if (s.session_key === sk || (b.mac && s.mac === String(b.mac).toLowerCase() && (!b.dst_host || s.dst_host === b.dst_host))) {
-          if (act === 'bypass_once') { s.bypass_once = true; s.paused = false; s.state = 'bypassed'; s.applied_kbps = 0; }
-          else if (act === 'pause_update') { s.paused = true; s.state = 'paused'; s.down_bps = 0; }
-          else if (act === 'resume_update') { s.paused = false; s.state = s.bypass_once ? 'bypassed' : 'leashed'; s.down_bps = 184000; }
-        }
-      });
+      if (b.enabled != null && typeof b.enabled !== 'boolean' ||
+          b.grace_mb != null && (!Number.isInteger(b.grace_mb) || b.grace_mb < 10 || b.grace_mb > 10240) ||
+          b.leash_kbps != null && (!Number.isInteger(b.leash_kbps) || b.leash_kbps < 128 || b.leash_kbps > 1000000)) throw err('bad params', 400);
+      ['enabled', 'grace_mb', 'leash_kbps'].forEach(function (k) { if (b[k] != null) V6_UL_STATE[k] = b[k]; });
+      return v6LeashPayload();
     }
-    return v6LeashPayload();
+    var row = V6_UL_STATE.sessions.find(function (s) {
+      return s.session_key === b.session_key && s.mac === b.mac && s.dst_host === b.dst_host;
+    });
+    if (!row || !/^(bypass_once|pause_update|resume_update)$/.test(act)) throw err('bad params', 400);
+    row.paused = act === 'pause_update';
+    row.bypass_once = act === 'bypass_once';
+    row.down_bps = row.paused ? 0 : 184000;
+    return Object.assign(v6LeashPayload(), { action: act, bypassed_sessions: row.bypass_once ? 1 : 0,
+      status: 'verified', steps: { config: 'verified', firewall: 'verified' } });
   };
   POST['/api/v6/thermo'] = function (b) {
     if (b && typeof b.enabled === 'boolean') V6_TH_STATE.enabled = b.enabled;
