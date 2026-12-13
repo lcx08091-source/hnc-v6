@@ -36,9 +36,14 @@ case "$op" in
     -L) exit 0 ;;
     -S) awk -v c="$c" '!c||$2==c' "$f" ;;
     -C) grep -Fxq -e "-A $c $*" "$f" ;;
-    -A|-I)
-        if [ "$op" = -I ];then case "${1:-}" in [0-9]*)shift;; esac; fi
-        echo "-A $c $*" >> "$f" ;;
+    -A) echo "-A $c $*" >> "$f" ;;
+    -I)
+        pos=1
+        case "${1:-}" in [0-9]*) pos=$1; shift ;; esac
+        awk -v row="-A $c $*" -v anchor="$c" -v pos="$pos" '
+            $1=="-A" && $2==anchor && ++n==pos {print row; inserted=1}
+            {print}
+            END{if(!inserted){if(pos!=n+1)exit 1;print row}}' "$f" > "$f.tmp" && mv "$f.tmp" "$f" ;;
     -N) if grep -Fxq -e "-N $c" "$f"; then exit 1;fi;echo "-N $c" >> "$f" ;;
     -D) grep -Fxq -e "-A $c $*" "$f" || exit 1
         awk -v row="-A $c $*" '!drop && $0==row{drop=1;next}1' "$f" > "$f.tmp" && mv "$f.tmp" "$f" ;;

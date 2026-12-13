@@ -630,8 +630,8 @@ aq_family_rows() {
 }
 
 aq_family_matches() {
-    local batch=$1 rows=$2
-    printf '%s\n' "$rows" | awk "$TC_IPV6_AWK"'
+    local batch=$1 rows=$2 body_only=${3:-0}
+    printf '%s\n' "$rows" | awk -v body="$body_only" "$TC_IPV6_AWK"'
         function mark(v, a,i) {
             if(split(v,a,"/")!=2){bad=1;return ""}
             for(i=1;i<=2;i++){
@@ -665,18 +665,26 @@ aq_family_matches() {
         }
         $1=="-A" {
             if($2=="FORWARD" && NF==4 && $3=="-j" && $4=="HNC_APP_QOS_MARK"){f++;next}
-            if($2=="POSTROUTING" && $NF=="HNC_SAVE"){save=1;next}
-            if($2=="POSTROUTING" && NF==4 && $3=="-j" && $4=="HNC_APP_QOS"){if(save)bad=1;p++;next}
+            if($2=="POSTROUTING" && $(NF-1)=="-j" && $NF=="HNC_SAVE"){save=1;next}
+            if($2=="POSTROUTING" && NF==4 && $3=="-j" && $4=="HNC_APP_QOS"){if(save && !body)bad=1;p++;next}
+            # 指向同一链的条件跳转不属于 HNC 的无条件入口。
+            if($2!~/^HNC_APP_QOS(_IP|_MARK)?$/)next
             if(canonical()!=expected[$2,++seen[$2]])bad=1
             remaining--
         }
-        END {exit (bad||remaining!=0||f!=1||p!=1)}
+        END {exit (bad||remaining!=0||(!body && (f!=1||p!=1)))}
     ' "$batch" -
 }
 
 aq_family_remove() {
     local T=$1 rows ch anchor chain count
     rows=$(aq_family_rows "$T") || return 1
+    # 外部链仍引用本组件时保留链内容，不能先 -F 再从 -X 失败推测归属。
+    printf '%s\n' "$rows" | awk '
+        $1=="-A" && $2!~/^HNC_APP_QOS(_IP|_MARK)?$/ && $NF~/^HNC_APP_QOS(_IP|_MARK)?$/ {
+            if(NF!=4 || $3!="-j" || !(($2=="FORWARD" && $4=="HNC_APP_QOS_MARK") ||
+                ($2=="POSTROUTING" && $4=="HNC_APP_QOS")))exit 1
+        }' || return 1
     for anchor in FORWARD POSTROUTING; do
         chain=$CHAIN
         [ "$anchor" != FORWARD ] || chain=$CHAIN_MARK
@@ -701,37 +709,61 @@ ipt_remove() {
     [ "$IPV6_OK" != 1 ] || aq_family_remove "$IP6T"
 }
 
-heal_postrouting_before_save() {
-    local _cmd="$1" _ch="$2" _del_n _k _save_ln
-    [ -n "$_cmd" ] || return 0
-    _del_n=$($_cmd -t mangle -L POSTROUTING -n --line-numbers 2>/dev/null | awk -v ch="$_ch" '
-        $1 ~ /^[0-9]+$/ {
-            ln = $1 + 0
-            if ($2 == "HNC_SAVE" && save_ln == 0) save_ln = ln
-            if ($2 == ch) { cnt++; max_ch = ln }
+# 只计数完整的无条件跳转。-L 显示同名 target 的规则可能还带接口或地址限制，
+# 因而不能按 -L 的行号删除。每次删除均使用完整参数，次数以本轮读数为上限。
+aq_hook_counts() {
+    printf '%s\n' "$1" | awk '
+        $1=="-A" && $2=="POSTROUTING" && $(NF-1)=="-j" && $NF=="HNC_SAVE" {save=1}
+        $1=="-A" && NF==4 && $3=="-j" {
+            if($2=="FORWARD" && $4=="HNC_APP_QOS_MARK")f++
+            if($2=="POSTROUTING" && $4=="HNC_APP_QOS"){p++; if(save)late=1}
         }
-        END {
-            if (cnt > 0 && save_ln > 0 && (max_ch > save_ln || cnt > 1)) printf "%d\n", cnt
+        END{print f+0,p+0,late+0}'
+}
+
+aq_insert_hook() {
+    local T=$1 anchor=$2 chain=$3 rows pos
+    rows=$($T -t mangle -S "$anchor" 2>/dev/null) || return 1
+    pos=$(printf '%s\n' "$rows" | awk -v a="$anchor" '
+        $1=="-A" && $2==a {
+            n++
+            if($(NF-1)!="-j")next
+            if(a=="FORWARD" && $NF~/^HNC_(MARK|STATS)$/)pos=n+1
+            if(a=="POSTROUTING" && $NF=="HNC_SAVE" && !pos)pos=n
         }
-    ')
-    [ -n "$_del_n" ] || return 0
-    _k=0
-    while [ "$_k" -lt "$_del_n" ]; do
-        $_cmd -t mangle -D POSTROUTING -j "$_ch" 2>/dev/null || break
-        _k=$((_k + 1))
-    done
-    _save_ln=$($_cmd -t mangle -L POSTROUTING -n --line-numbers 2>/dev/null | awk '$1 ~ /^[0-9]+$/ && $2 == "HNC_SAVE" {print $1; exit}')
-    if [ -n "$_save_ln" ]; then
-        $_cmd -t mangle -I POSTROUTING "$_save_ln" -j "$_ch" 2>/dev/null \
-            || $_cmd -t mangle -A POSTROUTING -j "$_ch" 2>/dev/null
+        END{print pos+0}') || return 1
+    if [ "$pos" = 0 ]; then
+        $T -t mangle -A "$anchor" -j "$chain" 2>/dev/null
     else
-        $_cmd -t mangle -A POSTROUTING -j "$_ch" 2>/dev/null
+        $T -t mangle -I "$anchor" "$pos" -j "$chain" 2>/dev/null
     fi
+}
+
+aq_reconcile_hooks() {
+    local T=$1 rows=$2 counts f p late changed=0
+    counts=$(aq_hook_counts "$rows") || return 1
+    set -- $counts
+    f=$1; p=$2; late=$3
+    while [ "$f" -gt 1 ]; do
+        $T -t mangle -D FORWARD -j "$CHAIN_MARK" 2>/dev/null || return 1
+        f=$((f-1)); changed=1
+    done
+    # -D 按顺序删第一条。最后一条落在 HNC_SAVE 之后时必须重新插到其前面。
+    while [ "$p" -gt "$((1-late))" ]; do
+        $T -t mangle -D POSTROUTING -j "$CHAIN" 2>/dev/null || return 1
+        p=$((p-1)); changed=1
+    done
+    if [ "$changed" = 1 ]; then
+        rows=$(aq_family_rows "$T") && [ "$(aq_hook_counts "$rows")" = "$f $p 0" ] || return 1
+    fi
+    [ "$f" = 1 ] || aq_insert_hook "$T" FORWARD "$CHAIN_MARK" || return 1
+    [ "$p" = 1 ] || aq_insert_hook "$T" POSTROUTING "$CHAIN" || return 1
+    $T -t mangle -C POSTROUTING -j "$CHAIN" 2>/dev/null
 }
 
 ipt_build() {
     probe_ipv6 || return 1
-    local v4_batch="$AQ_TMP/v4" v6_batch="$AQ_TMP/v6" v6_neigh="" _n6_raw="" T _anchor_ln _save_ln batch rbin rows
+    local v4_batch="$AQ_TMP/v4" v6_batch="$AQ_TMP/v6" v6_neigh="" _n6_raw="" T batch rbin rows
     if [ "$IPV6_OK" = 1 ]; then
         _n6_raw=$(ip -6 neigh show dev "$IFACE" 2>/dev/null) ||
             _n6_raw=$(ip neigh show dev "$IFACE" 2>/dev/null) || return 1
@@ -814,29 +846,13 @@ ipt_build() {
         if aq_family_matches "$batch" "$rows" && $T -t mangle -C POSTROUTING -j "$CHAIN" 2>/dev/null; then
             continue
         fi
-        run_restore_noflush "$rbin" "$batch" ||
-            replay_qos_batch_fallback "$T" "$batch" || return 1
-        if ! $T -t mangle -C FORWARD -j "$CHAIN_MARK" 2>/dev/null; then
-            _anchor_ln=$($T -t mangle -L FORWARD -n --line-numbers 2>/dev/null | awk '$2 == "HNC_STATS" || $2 == "HNC_MARK" {ln=$1} END{if(ln) print ln}')
-            if [ -n "$_anchor_ln" ]; then
-                $T -t mangle -I FORWARD $((_anchor_ln + 1)) -j "$CHAIN_MARK" 2>/dev/null \
-                    || $T -t mangle -A FORWARD -j "$CHAIN_MARK" 2>/dev/null
-            else
-                $T -t mangle -A FORWARD -j "$CHAIN_MARK" 2>/dev/null
-            fi
+        # 若仅入口重复或顺序漂移，复用已逐条核验的分类链。
+        if ! aq_family_matches "$batch" "$rows" 1; then
+            run_restore_noflush "$rbin" "$batch" ||
+                replay_qos_batch_fallback "$T" "$batch" || return 1
+            rows=$(aq_family_rows "$T") || return 1
         fi
-        if ! $T -t mangle -C POSTROUTING -j "$CHAIN" 2>/dev/null; then
-            # v5.40.2: 插入到 HNC_SAVE 之前, 避免尾部 HNC_EGRESS_FIX (--nfmask 0xffff0000) 覆盖清零 [25:24] 应用 QoS 档位
-            _save_ln=$($T -t mangle -L POSTROUTING -n --line-numbers 2>/dev/null | awk '$1 ~ /^[0-9]+$/ && $2 == "HNC_SAVE" {print $1; exit}')
-            if [ -n "$_save_ln" ]; then
-                $T -t mangle -I POSTROUTING "$_save_ln" -j "$CHAIN" 2>/dev/null \
-                    || $T -t mangle -A POSTROUTING -j "$CHAIN" 2>/dev/null
-            else
-                $T -t mangle -A POSTROUTING -j "$CHAIN" 2>/dev/null
-            fi
-        else
-            heal_postrouting_before_save "$T" "$CHAIN" || return 1
-        fi
+        aq_reconcile_hooks "$T" "$rows" || return 1
         rows=$(aq_family_rows "$T") && aq_family_matches "$batch" "$rows" || return 1
     done
 }
