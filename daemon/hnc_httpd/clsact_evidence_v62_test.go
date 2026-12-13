@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-// These reports match hnc_clsact_ctl check. Only the controller reads BPF.
+// 模拟 hnc_clsact_ctl check 的输出格式。实际 BPF 读取由控制器负责。
 func clsactTestReport(iface string, index int) map[string]any {
 	return map[string]any{
 		"iface": iface, "ifindex": index, "ok": true, "check_available": true, "reason_code": "ok",

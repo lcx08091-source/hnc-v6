@@ -14,11 +14,11 @@ import (
 	"hnc.io/dpid/safeexec"
 )
 
-// Ordinary helper commands belong to this httpd. During shutdown refuse new
-// work and wait for the original children to be reaped. Explicitly managed
-// teardown commands (e.g. DNS removal) have their own context and deadline.
+// httpd 管理常规辅助命令。关停时拒绝新任务，等待已启动的子进程回收。
+// 移除 DNS 规则等显式清理操作单独管理，
+// 各自使用独立的上下文和截止时间。
 type commandSet struct {
-	running sync.WaitGroup // ARM32: keep the atomic state first, including in old toolchains.
+	running sync.WaitGroup // 原子状态置首，兼容 ARM32 旧工具链的对齐要求。
 	mu      sync.Mutex
 	ctx     context.Context
 	cancel  context.CancelFunc

@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// Read-only host identity for a synthetic hotspot.
+// 模拟热点只从宿主读取启动标识和回环接口索引。
 func testGuardSnapshot(t *testing.T, dir string, now time.Time) map[string]any {
 	t.Helper()
 	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
@@ -81,7 +81,7 @@ func TestGuardWindowSameNameRestart(t *testing.T) {
 	if g, state := dpGuardForWindow(env, "lo", true); g.Stale || !g.SlowpathActive || g.TetherOffloadDisabled || state != "ACTIVE" {
 		t.Fatalf("unexpected live window %s %+v", state, g)
 	}
-	// The interface can retain its ifindex across a stop/start event.
+	// 热点关闭再开启后，接口的 ifindex 可能保持不变。
 	path := offloadGuardPath(dir)
 	if err := os.Chtimes(path, now.Add(-time.Second), now.Add(-time.Second)); err != nil {
 		t.Fatal(err)

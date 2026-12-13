@@ -170,7 +170,7 @@ func TestTierRenewalDemotionAndRecovery(t *testing.T) {
 	if !s.ProbeStale || s.OffloadControlled || s.ClsactBPFReady || s.EDTReady || s.RTNetlinkReady || s.ActiveTier == DataplaneTierEDT {
 		t.Fatalf("expired capabilities survived actor write: %+v", s)
 	}
-	// Drive the next request past its cache deadline without sleeping.
+	// 直接让缓存过期，下一次请求即可重探，无需等待。
 	forceDue := func() { dpTierRefreshMu.Lock(); dpTierCache.next = time.Time{}; dpTierRefreshMu.Unlock() }
 	proof = false
 	forceDue()

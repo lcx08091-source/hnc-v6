@@ -635,8 +635,8 @@ func (a *DataplaneActor) Status() DataplaneTierStatus {
 	return st
 }
 
-// A write to an unrelated counter or shaper must never renew probe evidence.
-// Read-side expiry performs no I/O, even when the hotspot has gone idle.
+// 更新其他计数器或整形器时，不能延长探测结果的有效期。
+// 读取状态只在内存中判断是否过期，热点空闲时也不会触发 I/O。
 func (s *DataplaneTierStatus) expireProbe(serial uint64, now time.Time) {
 	s.ProbeStale = s.ProbedAt == 0 || serial != s.probeSerial || !now.Before(s.probeExpiry) ||
 		now.Unix() < s.ProbedAt || now.Unix() >= s.ValidUntil
@@ -648,13 +648,13 @@ func (s *DataplaneTierStatus) expireProbe(serial uint64, now time.Time) {
 	s.EDTReady = false
 	s.SchFQAvailable = false
 	s.RTNetlinkReady = false
-	// Match an unprobed actor. This is the first path to try, not evidence
-	// that a native shaper has succeeded (see ShaperBackend).
+	// 恢复到尚未探测时的首选尝试路径。
+	// 实际采用的整形后端见 ShaperBackend。
 	s.ActiveTier = DataplaneTierNativeNetlink
 }
 
-// Called inside the actor. Suppress a native attempt only when the latest
-// failure still refers to this hotspot generation and has not expired.
+// 在 DataplaneActor 内判断。只有最近一次失败仍在有效期内，
+// 且对应当前热点代次时，才跳过原生路径。
 func (a *DataplaneActor) nativeProbeAllowsRTNL(iface string, idx int) bool {
 	p := a.probeState
 	if p.tier != DataplaneTierAtomicBatch || p.iface != iface || p.index != idx || p.serial != a.probeSerial.Load() {
@@ -666,8 +666,8 @@ func (a *DataplaneActor) nativeProbeAllowsRTNL(iface string, idx int) bool {
 
 // ── 启动期与运行期自适应实证探针 ProbeDataplaneTier ────────────────────────────
 
-// No scheduler of its own. Existing UI and topology requests may trigger a
-// probe. A healthy result expires at the earlier of the guard and this TTL.
+// 由已有的界面和拓扑请求触发探测，不单独创建定时任务。
+// 探测成功时，守护样本和探测缓存中较早的过期时间决定有效期。
 const dpTierActiveRecheckInterval = 15 * time.Second
 
 type dpTierSignature struct {
@@ -725,8 +725,8 @@ type dpTierProbe struct {
 	serial    uint64
 }
 
-// The default actor represents one active hotspot. Cache only its latest
-// generation, even when a module tree has been replaced.
+// 默认的 DataplaneActor 只管理一个活跃热点。
+// 仅缓存最新代次，模块目录被替换后也不保留旧条目。
 type dpTierCacheEntry struct {
 	dir    string
 	sig    dpTierSignature
@@ -796,7 +796,7 @@ func newTierProbe(actor *DataplaneActor, dir, iface string, automatic bool) *dpT
 	return &dpTierProbe{actor: actor, hooks: h, dir: dir, sig: sig, serial: serial, automatic: automatic}
 }
 
-// RefreshDataplaneTierSync must not be called under nativeDPLockMu.
+// 持有 nativeDPLockMu 时不能调用 RefreshDataplaneTierSync。
 func RefreshDataplaneTierSync(hncDir, iface string) string {
 	if req := newTierProbe(nil, hncDir, iface, true); req != nil {
 		return req.run()
@@ -804,8 +804,8 @@ func RefreshDataplaneTierSync(hncDir, iface string) string {
 	return CurrentDataplaneTierStatus().ActiveTier
 }
 
-// Keep one worker and only the latest pending generation. A stale result
-// cannot publish after a pause, restart or same-name interface replacement.
+// 只启动一个工作协程，待处理请求只保留最新代次。
+// 暂停、重启或同名接口被替换后，禁止发布旧探测结果。
 func RefreshDataplaneTierIfNeeded(hncDir, iface string) {
 	req := newTierProbe(nil, hncDir, iface, true)
 	if req == nil {
@@ -848,8 +848,8 @@ func WaitDataplaneTierRefreshIdle() {
 	}
 }
 
-// ProbeDataplaneTier probes capabilities. It does not certify that a shaper
-// has processed traffic or select a backend on behalf of a writer.
+// ProbeDataplaneTier 只探测能力。实际整形后端由写入方选择，
+// 整形器是否处理过流量也需要另行核实。
 func ProbeDataplaneTier(hncDir, iface string) string {
 	return probeDataplaneTierOnActor(DefaultDataplaneActor(), hncDir, iface)
 }
@@ -883,8 +883,8 @@ func (p *dpTierProbe) run() string {
 		return a.Status().ActiveTier
 	}
 	now := time.Now()
-	// Report validity in whole Unix seconds. Keep a monotonic deadline as
-	// well so changing the wall clock cannot prolong a stale success.
+	// 对外使用整秒的 Unix 时间戳表示有效期。
+	// 内部同时使用单调时钟，防止调慢系统时间延长旧结果的有效期。
 	expiry := now.Add(offloadSampleTTL - time.Duration(now.Nanosecond()))
 	rtnl, clsact, fq := h.probeKernel(p.sig.index)
 	offloadOK, clsactOK, edtOK := false, false, false
@@ -896,8 +896,8 @@ func (p *dpTierProbe) run() string {
 		}
 		clsactOK = clsact && !p.cancelled() && h.clsactPinnedReady(dir, iface)
 		fq = fq || h.schFQSysReady(dir)
-		// The bundled HNC classifier marks traffic and counts bytes. Only
-		// positive readback of an actual timestamp scheduler can enable EDT.
+		// 内置的 HNC 分类器负责打标和统计字节数。
+		// 只有读回确认按时间戳调度的程序已就绪，才能启用 EDT。
 		edtOK = offloadOK && clsactOK && fq && h.edtReady != nil && h.edtReady(dir, iface)
 	}
 	selected := DataplaneTierAtomicBatch
@@ -953,8 +953,8 @@ func defaultCheckOffloadControlled(hncDir, iface string) bool {
 	return verifiedOffloadUntil(hncDir, iface).After(time.Now())
 }
 
-// A pin or marker may outlive either hook. Confirm that the two live programs
-// still reference these maps on the requested hotspot generation.
+// 挂钩移除后，固定的映射或标记文件仍可能保留。
+// 须确认当前热点代次的两个在用程序仍引用这些映射。
 func defaultCheckClsactPinnedReady(hncDir, iface string) bool {
 	result, err := clsactReadback(hncDir, iface)
 	return err == nil && result.OK
@@ -979,9 +979,9 @@ func defaultCheckSchFQSysReady(hncDir string) bool {
 	if hncDir == "" {
 		return false
 	}
-	// bin/qdisc_caps.sh records successful probes in available[] and the
-	// producer's boot ID. A chosen preference or a previous kernel is not
-	// evidence that the running kernel can create fq.
+	// ./bin/qdisc_caps.sh 将探测成功的队列写入 available[]，并记录本次启动标识。
+	// 只有匹配本次启动的探测结果才能证明当前内核可以创建 fq。
+	// 用户偏好和上次启动的记录都不能作为依据。
 	b, _ := readOffloadSnapshot(filepath.Join(hncDir, "run", "qdisc_caps.json"), 64<<10)
 	return qdiscProbeSupportsFQ(b)
 }

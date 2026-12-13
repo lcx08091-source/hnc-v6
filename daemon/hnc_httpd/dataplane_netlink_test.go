@@ -1477,8 +1477,8 @@ func TestRC10IPv6DownlinkMarkAppLimitAutoMidAndTierRefresh(t *testing.T) {
 	if got := CurrentDataplaneTierStatus().ActiveTier; got != DataplaneTierNativeNetlink {
 		t.Fatalf("legacy markers promoted tier to %s", got)
 	}
-	// Use the live controller protocol in both directions, with a guard
-	// bound to the same generation. The renewal changes the cache signature.
+	// 按控制器协议模拟双向挂钩，并让守护快照匹配同一接口代次。
+	// 更新挂载标记后，缓存签名应随之改变。
 	writeProbeController(t, dir, "wlan2", 11)
 	writeFileT(t, offloadGuardPath(dir), clsactReportText(verifiedGuardFixture(t, "wlan2", 11, time.Now())))
 

@@ -221,7 +221,7 @@ func TestLimitPoliceDualStackInterrupted(t *testing.T) {
 		t.Fatalf("expected safe fallback, err=%v calls=%v", err, k.calls)
 	}
 	k.filters = []tcIngressFilter{{priority: 1, protocol: rtnlEthPAll, kind: "bpf", hncBPF: true}}
-	// Ingress alone does not validate the egress program, pins or generation.
+	// 只看到入站过滤器，无法核实出站程序、固定的映射或接口代次。
 	for _, id := range []int{0, 100} {
 		writeProbeController(t, dir, "wlan2", id)
 		if err := k.apply(dir); !errors.Is(err, errLimitPolicePreflight) || len(k.calls) != 0 {

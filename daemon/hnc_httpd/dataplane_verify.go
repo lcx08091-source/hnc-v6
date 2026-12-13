@@ -999,8 +999,8 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 	markLayout, low16Protected := checkNetdLow16Protection(iptMangleV4, iptMangleV6, tcEgressFilters)
 	offGuard, offloadRawState := dpGuardForWindow(env, iface, hotspotActive)
 	bpfMaps := dpInspectBPFMaps(env, iface, hotspotActive, tcIngressFilters, offGuard)
-	// Do not run the controller twice. Use this window’s quota readback to
-	// invalidate an old IPC success when the system has restored its limit.
+	// 复用本次采样读回的配额，避免重复调用控制器。
+	// 系统已恢复配额时，旧 IPC 成功回执随即失效。
 	offGuard.SlowpathActive = offGuard.SlowpathActive && bpfMaps.TetherLimitReadable && bpfMaps.TetherLimitZeroed
 	ipv6QUICControlled := hotspotActive && readHealth.downIndex > 0 && env.Ifindex != nil &&
 		env.Ifindex(iface) == readHealth.downIndex && dpCheckIPv6QUICControlled(readHealth.iptFilterV6OK, iptFilterV6, iface)
@@ -2065,7 +2065,7 @@ func dpInspectBPFMaps(
 	if !hotspotActive {
 		return out
 	}
-	// A prio-1 ingress filter alone cannot prove the egress hook or map bindings.
+	// 仅凭优先级为 1 的入站过滤器，无法确认出站挂钩或映射绑定。
 	_, out.IFBRedirectPrio2 = parseIngressPrioLayout(tcIngressFilters)
 	ctl, m := clsactProbe(env, iface, false)
 	out.ClsactCheckAvailable = ctl.Available
@@ -2081,7 +2081,7 @@ func dpInspectBPFMaps(
 		entries, ok := clsactCount(m["tether_limit_entries"], 256)
 		nonzero, nok := clsactCount(m["tether_limit_nonzero"], 256)
 		valid := ok && nok && nonzero <= entries && zero == (entries > 0 && nonzero == 0)
-		// Empty, conflicting and incomplete reports are not evidence of suppression.
+		// 报告为空、内容矛盾或字段不全时，无法确认卸载受到抑制。
 		out.TetherLimitZeroed = valid && zero == true && (!out.TetherLimitReadable || out.TetherLimitZeroed)
 		out.TetherLimitReadable = valid
 	}
@@ -2091,7 +2091,7 @@ func dpInspectBPFMaps(
 		macOK = macOK && m["mac_map"] == true
 		ipOK = ipOK && m["map"] == true
 	} else {
-		// A complete textual dump is independent evidence of readability, never attachment.
+		// 完整的文本转储只能证明映射可读，不能证明程序已挂载。
 		macCount, macOK = dpCountPinnedMapEntries(env, env.BPFMACMapPin)
 		ipCount, ipOK = dpCountPinnedMapEntries(env, env.BPFIPMapPin)
 	}
@@ -2203,8 +2203,8 @@ func parseTetherLimitMapZeroed(raw string) (entries int, allZero, parsed bool) {
 	return entries, entries > 0 && allZero, entries > 0
 }
 
-// bpftool can print scalars or byte arrays. Both Android ABIs supported
-// by this module use little-endian words, including 64-bit tether quotas.
+// bpftool 可输出标量或字节数组。本模块支持的两种 Android ABI
+// 均按小端序存储整数，包括 64 位网络共享配额。
 func dpUnsignedMapValue(v any, bits int) (uint64, bool) {
 	switch x := v.(type) {
 	case json.Number:
@@ -2445,9 +2445,9 @@ func dpParseOffloadGuard(env *dpVerifyEnv, m map[string]any) (DataplaneOffloadGu
 	}, rawState
 }
 
-// Match the global chain as installed by quic_block_sync.sh, not a
-// configured switch or another chain mentioning port 443. This confirms
-// the hook and rule, not traffic or hardware forwarding behaviour.
+// 核对 ./bin/quic_block_sync.sh 安装的全局链及其挂接规则。
+// 配置开关和其他链中提到 443 端口的规则均不能替代这项检查。
+// 检查结果不代表实际流量命中情况或硬件转发行为。
 func dpCheckIPv6QUICControlled(readable bool, table, iface string) bool {
 	if !readable || !isValidHotspotIfaceName(iface) {
 		return false

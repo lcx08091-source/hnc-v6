@@ -375,8 +375,8 @@ func hotspotWorkerReady(hncDir string) bool {
 	return err == nil && f.Mode().IsRegular() && f.Size() > 0 && f.Mode().Perm()&0444 != 0
 }
 
-// Capture the stop generation *before* launching a detached shell. A worker
-// first scheduled after a subsequent stop must not reactivate the hotspot.
+// 在启动后台脚本前记录最近一次停止热点的代次。
+// 如果用户随后又停了热点，延迟运行的旧任务就不能重开热点。
 func hotspotStopGeneration(hncDir string) (string, bool) {
 	run := filepath.Join(hncDir, "run")
 	if f, err := os.Lstat(run); os.IsNotExist(err) {
