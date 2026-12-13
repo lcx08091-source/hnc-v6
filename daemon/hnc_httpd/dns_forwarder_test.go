@@ -882,6 +882,9 @@ func TestDNSForwarderServeStale800msFallbackAndRedlines(t *testing.T) {
 	start := time.Now()
 	m2 := mustResp(t, f.handle(dnsBuildQuery(0x102, "fast.test", dnsTypeA, 0, false), dnsTestClient, "udp"))
 	elapsed := time.Since(start)
+	// 即使时间断言先失败，也要知道收到的是旧记录还是上游新答复。
+	t.Logf("stale fallback elapsed=%v upstream_hits=%d stale=%d on_answer=%d rcode=%d answers=%+v",
+		elapsed, u.hits.Load(), f.Stats().Stale, answerCalls.Load(), m2.Rcode, m2.Answers)
 	if elapsed < 700*time.Millisecond || elapsed > 1050*time.Millisecond {
 		t.Fatalf("800ms fast fallback took %v (want ~800ms, well below 1100ms/2500ms)", elapsed)
 	}
