@@ -67,7 +67,7 @@ func hotspotIdle() bool {
 var linkWake = make(chan struct{}, 1)
 
 // startLinkWatch 后台订阅网卡事件; 失败只记日志, 主循环照旧按间隔轮询。
-func startLinkWatch() {
+func startLinkWatch(workers *sync.WaitGroup) {
 	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, syscall.NETLINK_ROUTE)
 	if err != nil {
 		logf("link watch: socket: %v (fall back to polling)", err)
@@ -90,14 +90,14 @@ func startLinkWatch() {
 		closeOnce.Do(func() { _ = f.Close() })
 	}
 	done := make(chan struct{})
-	go func() {
+	workers.Go(func() {
 		select {
 		case <-stopCh:
 			closeWatch()
 		case <-done:
 		}
-	}()
-	go func() {
+	})
+	workers.Go(func() {
 		defer close(done)
 		defer closeWatch()
 		buf := make([]byte, 32<<10)
@@ -134,7 +134,7 @@ func startLinkWatch() {
 				wakeMain()
 			}
 		}
-	}()
+	})
 }
 
 func wakeMain() {
@@ -154,7 +154,7 @@ func linkWatchIdle(s activity.Snapshot, statePath string) bool {
 	if !s.HotspotOff() || s.Level != activity.LevelHotspotOff {
 		return false
 	}
-	b, err := os.ReadFile(statePath)
+	b, err := readWDFile(statePath, 128)
 	return err == nil && strings.TrimSpace(string(b)) == "PENDING"
 }
 

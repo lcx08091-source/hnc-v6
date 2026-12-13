@@ -23,7 +23,10 @@ echo '{"chain":true,"v6":true,"dot":{"pkts":20,"bytes":1300},"doh_ip":{"pkts":11
 exit 0
 fi
 cp "$HNC_DIR/data/encdns.json" "$HNC_DIR/run/synced.json"
-echo "ENCDNS=on global=x devices=0 rules=4 string_layer=1"
+p=$(sed -n 's/.*"policy":"\([a-z]*\)".*/\1/p' "$HNC_DIR/run/synced.json")
+n=$(grep -oE '"[a-f0-9:]{17}":' "$HNC_DIR/run/synced.json" | wc -l)
+if [ "$p" = off ] && [ "$n" -eq 0 ]; then echo ENCDNS=off; exit; fi
+echo "ENCDNS=on global=$p devices=$n rules=4 string_layer=1"
 `)
 	encdnsCountersInvalidate()
 	return dir, newServer(dir)

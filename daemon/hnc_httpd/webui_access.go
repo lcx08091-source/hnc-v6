@@ -27,13 +27,17 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -61,12 +65,12 @@ func webuiAccessPath(hncDir string) string {
 	return filepath.Join(hncDir, "data", "webui_access.json")
 }
 
-// ── 配置读取(mtime+size 缓存) ─────────────────────────────────
+// 32 个条目（含完整 IPv6 表示），给手写缩进和未来字段预留空间。
+const webuiACLMaxBytes = 16 << 10
 
 type webuiCfgCacheEntry struct {
-	mtime time.Time
-	size  int64
-	cfg   webuiAccessCfg
+	file os.FileInfo
+	cfg  webuiAccessCfg
 }
 
 var (
@@ -74,65 +78,154 @@ var (
 	webuiCfgCache = map[string]webuiCfgCacheEntry{}
 )
 
-func loadWebUIAccess(hncDir string) webuiAccessCfg {
-	p := webuiAccessPath(hncDir)
-	st, err := os.Stat(p)
+func loadWebUIAccess(dir string) webuiAccessCfg {
+	cfg, err := readWebUIACL(dir, true)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return webuiAccessCfg{Mode: webuiModeAll, Macs: []string{}}
-		}
-		log.Printf("webui_access: stat failed, fail-closed to local_only: %v", err)
 		return webuiAccessCfg{Mode: webuiModeLocalOnly, Macs: []string{}}
 	}
-	webuiCfgMu.Lock()
-	if e, ok := webuiCfgCache[p]; ok && e.mtime.Equal(st.ModTime()) && e.size == st.Size() {
-		webuiCfgMu.Unlock()
-		return e.cfg
-	}
-	webuiCfgMu.Unlock()
-	cfg := parseWebUIAccess(p)
-	webuiCfgMu.Lock()
-	webuiCfgCache[p] = webuiCfgCacheEntry{mtime: st.ModTime(), size: st.Size(), cfg: cfg}
-	webuiCfgMu.Unlock()
 	return cfg
 }
 
-func parseWebUIAccess(p string) webuiAccessCfg {
-	b, err := os.ReadFile(p)
-	if err != nil {
-		log.Printf("webui_access: read failed, fail-closed to local_only: %v", err)
-		return webuiAccessCfg{Mode: webuiModeLocalOnly, Macs: []string{}}
+// 默认策略只适用于没有配置的目录。损坏、符号链接、未完成的迁移均不能放宽访问。
+// 缓存匹配文件身份，避免同一时刻同长度的原子替换复用上一次允许名单。
+func readWebUIACL(dir string, cached bool) (webuiAccessCfg, error) {
+	if err := checkConfigWriteTarget(dir); err != nil {
+		return webuiAccessCfg{}, err
 	}
+	p := webuiAccessPath(dir)
+	st, err := os.Lstat(p)
+	if err != nil {
+		if cached && os.IsNotExist(err) {
+			return webuiAccessCfg{Mode: webuiModeAll, Macs: []string{}}, nil
+		}
+		return webuiAccessCfg{}, err
+	}
+	same := func(other os.FileInfo) bool {
+		return other != nil && st.Size() == other.Size() && st.ModTime().Equal(other.ModTime()) && os.SameFile(st, other)
+	}
+	if cached {
+		webuiCfgMu.Lock()
+		hit := webuiCfgCache[p]
+		webuiCfgMu.Unlock()
+		if same(hit.file) {
+			return hit.cfg, nil
+		}
+	}
+	raw, _, err := readRegularSnapshot(p, st, webuiACLMaxBytes)
+	if err != nil {
+		return webuiAccessCfg{}, err
+	}
+	cfg, err := decodeWebUIACL(raw)
+	if err != nil {
+		return webuiAccessCfg{}, err
+	}
+	if after, err := os.Lstat(p); err != nil || !same(after) {
+		return webuiAccessCfg{}, errors.New("访问控制配置已换代")
+	}
+	webuiCfgMu.Lock()
+	if len(webuiCfgCache) >= 64 {
+		clear(webuiCfgCache)
+	}
+	webuiCfgCache[p] = webuiCfgCacheEntry{file: st, cfg: cfg}
+	webuiCfgMu.Unlock()
+	return cfg, nil
+}
+
+func decodeWebUIACL(raw []byte) (webuiAccessCfg, error) {
 	var c webuiAccessCfg
-	if err := json.Unmarshal(b, &c); err != nil {
-		log.Printf("webui_access: parse failed, fail-closed to local_only: %v", err)
-		return webuiAccessCfg{Mode: webuiModeLocalOnly, Macs: []string{}}
+	var fields map[string]json.RawMessage
+	if len(raw) > webuiACLMaxBytes || !jsontext.Value(raw).IsValid() || json.Unmarshal(raw, &fields) != nil {
+		return c, errors.New("访问控制配置格式错误")
+	}
+	// 与 WebUI guard 的根键和纯文本值保持一致。旧包的 allowed_macs
+	// 从未授权访问，保留兼容读取但绝不把它升级为有效的 macs。
+	if bytes.IndexByte(raw, '\\') >= 0 {
+		return c, errors.New("访问控制字段不能使用转义")
+	}
+	for key, v := range fields {
+		switch key {
+		case "mode", "macs", "updated", "allowed_macs":
+			if string(v) == "null" {
+				return c, errors.New("访问控制字段不能为空")
+			}
+		default:
+			return c, errors.New("访问控制字段不明确")
+		}
+	}
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return c, err
 	}
 	switch c.Mode {
 	case webuiModeAll, webuiModeAllowlist, webuiModeLocalOnly:
 	default:
-		log.Printf("webui_access: bad mode %q, fail-closed to local_only", c.Mode)
-		c.Mode = webuiModeLocalOnly
+		return c, errors.New("无效的访问模式")
 	}
-	// 条目再校验一遍(手改文件不能把垃圾带进判定)
-	clean, _ := normalizeAllowEntries(strings.Join(c.Macs, ","))
-	c.Macs = clean
-	return c
+	if c.Updated < 0 {
+		return c, errors.New("更新时间无效")
+	}
+	if len(c.Macs) > webuiAccessMaxList {
+		return c, errors.New("白名单超出长度限制")
+	}
+	for _, item := range c.Macs {
+		normalized, bad := normalizeAllowEntries(item)
+		if len(normalized) != 1 || bad != "" || strings.ContainsAny(item, ",; \n\t\r") {
+			return c, errors.New("白名单条目格式错误")
+		}
+	}
+	c.Macs, _ = normalizeAllowEntries(strings.Join(c.Macs, ","))
+	return c, nil
 }
 
-func saveWebUIAccess(hncDir string, c webuiAccessCfg) error {
-	p := webuiAccessPath(hncDir)
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+func saveWebUIAccess(dir string, c webuiAccessCfg) error {
+	release, err := acquireCrossProcJSONLock(dir)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err = checkConfigWriteTarget(dir); err != nil {
+		return err
+	}
+	p := webuiAccessPath(dir)
+	if err = os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+		return err
+	}
+	if st, err := os.Lstat(p); err == nil {
+		if !st.Mode().IsRegular() {
+			return errors.New("访问控制目标不是常规文件")
+		}
+	} else if !os.IsNotExist(err) {
 		return err
 	}
 	if c.Macs == nil {
 		c.Macs = []string{}
 	}
-	b, err := json.Marshal(c) // 单行: webui_guard.sh 用 sed/grep 解析
+	b, err := json.Marshal(c)
 	if err != nil {
 		return err
 	}
-	return writeFileAtomicWithPerm(p, append(b, '\n'), 0o600)
+	if _, err = decodeWebUIACL(b); err != nil {
+		return err
+	}
+	if err = writeFileAtomicWithPerm(p, append(b, '\n'), 0600); err != nil {
+		return err
+	}
+	return verifyWebUIACL(dir, c)
+}
+
+func webuiGuardConfirmed(cfg webuiAccessCfg, line string) bool {
+	want := fmt.Sprintf("WEBUI_GUARD=applied mode=%s entries=%d v6=", cfg.Mode, len(cfg.Macs))
+	return line == want+"0" || line == want+"1"
+}
+
+func verifyWebUIACL(dir string, want webuiAccessCfg) error {
+	c, err := readWebUIACL(dir, false)
+	if err != nil {
+		return err
+	}
+	if c.Mode != want.Mode || c.Updated != want.Updated || !slices.Equal(c.Macs, want.Macs) {
+		return errors.New("访问控制配置与提交结果不一致，请刷新")
+	}
+	return nil
 }
 
 // normalizeAllowEntries 解析逗号/空白分隔的 MAC / IP 列表: MAC 统一小写冒号格式,
@@ -762,19 +855,23 @@ func (s *server) webuiAccessGuard(next http.Handler) http.Handler {
 // ── /api/config 字段 ───────────────────────────────────────────
 
 type webuiAccessView struct {
-	Mode     string   `json:"mode"`
-	Macs     []string `json:"macs"`
-	Port     int      `json:"port"`
-	Firewall string   `json:"firewall"` // run/webui_guard.state 首行(applied/failed 等), 没有则 ""
+	ConfigValid bool     `json:"config_valid"`
+	Mode        string   `json:"mode"`
+	Macs        []string `json:"macs"`
+	Port        int      `json:"port"`
+	Firewall    string   `json:"firewall"` // run/webui_guard.state 首行(applied/failed 等), 没有则 ""
 }
 
 func webuiAccessForConfig(hncDir string) webuiAccessView {
-	c := loadWebUIAccess(hncDir)
-	v := webuiAccessView{Mode: c.Mode, Macs: c.Macs, Port: 8443}
+	c, readErr := readWebUIACL(hncDir, true)
+	if readErr != nil {
+		c = webuiAccessCfg{Mode: webuiModeLocalOnly}
+	}
+	v := webuiAccessView{ConfigValid: readErr == nil, Mode: c.Mode, Macs: c.Macs, Port: 8443}
 	if flagPort != nil && *flagPort > 0 {
 		v.Port = *flagPort
 	}
-	if b, err := os.ReadFile(filepath.Join(hncDir, "run", "webui_guard.state")); err == nil {
+	if b, _, err := readBackupRegular(filepath.Join(hncDir, "run", "webui_guard.state"), 4096); readErr == nil && err == nil {
 		v.Firewall = strings.TrimSpace(strings.SplitN(string(b), "\n", 2)[0])
 	}
 	if v.Macs == nil {
@@ -834,12 +931,19 @@ func actionWebUIAccessSet(s *server, p map[string]string) actionResp {
 	}
 	// 防火墙层; 失败不回滚(Go 层已按新配置生效), 但如实告知
 	rc, out := runBin(s.hncDir, "webui_guard.sh", "apply")
-	last := strings.TrimSpace(out)
-	if i := strings.LastIndexByte(last, '\n'); i >= 0 {
-		last = last[i+1:]
+	if err := verifyWebUIACL(s.hncDir, cfg); err != nil {
+		return actionResp{Error: "access verification failed", Status: actionStatusFailed, Detail: err.Error(), Steps: map[string]string{"http": actionStepFailed, "firewall": actionStepUnknown}}
 	}
-	if rc != 0 {
-		return actionResp{OK: true, Detail: "saved (mode=" + mode + "); firewall apply failed, HTTP-level guard active: " + last}
+	last := lastLine(out)
+	steps := map[string]string{"http": actionStepVerified, "firewall": actionStepVerified}
+	if rc != 0 || !webuiGuardConfirmed(cfg, last) {
+		steps["firewall"] = actionStepFailed
+		msg := "访问策略已保存，HTTP 层已核实，防火墙未能完整核实"
+		if rc == 8 {
+			steps["firewall"] = actionStepPartial
+			msg = "访问策略已保存，HTTP 层已核实，防火墙仅部分生效"
+		}
+		return actionResp{OK: true, Status: actionStatusPartial, Detail: fmt.Sprintf("%s (rc=%d)", msg, rc), Steps: steps}
 	}
-	return actionResp{OK: true, Detail: "webui access mode=" + mode + fmt.Sprintf(" entries=%d", len(entries)) + "; " + last}
+	return actionResp{OK: true, Status: actionStatusVerified, Steps: steps, Detail: last}
 }

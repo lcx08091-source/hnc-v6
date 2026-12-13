@@ -119,6 +119,7 @@ func TestWave4RC6_LeakGuardHostCaptureAwakeWhenHotspotOff(t *testing.T) {
 //  2) C068: target_scope="both" 在本机防火墙 HNC_SELF_DNS 同步失败时必须回滚前半程已写入的热点 conn_blocks 与 DNS 接管表。
 func TestWave4RC6_LeakGuardBothScopeRollbackAndProtectedMACFilter(t *testing.T) {
 	s, mux, dir := newV6TestMux(t)
+	filterStubConn(t, dir)
 	lg := s.v6State().leakGuard
 	lg.notifyExec = func(context.Context, string, ...string) error { return nil }
 

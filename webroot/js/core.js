@@ -433,7 +433,7 @@ function morphAttrs(a, b) {
   if (isTextInp && keepDirty) {
     var baseVal = a.getAttribute('data-dirty-base');
     if (baseVal == null) baseVal = '';
-    var control = a.closest && a.closest('.bw-ctrl, [data-foldkey^="dly-"]');
+    var control = a.closest && a.closest('.bw-ctrl, [data-foldkey^="dly-"], [data-foldkey="gs"], [data-foldkey="autorate"], #webacc-macs');
     if (bVal === a.value || (!control && bVal !== baseVal)) {
       keepDirty = false;
       a.removeAttribute('data-dirty');
@@ -638,17 +638,22 @@ function parseJSON(txt, status) {
   try { return JSON.parse(txt); }
   catch (_) { throw HttpError(status >= 400 ? 'HTTP ' + status + ' · ' + String(txt).slice(0, 60) : '返回的不是 JSON: ' + String(txt).slice(0, 60), status); }
 }
-function splitUtf16Safe(str, chunkSize) {
-  var chunks = [], i = 0, len = str.length;
-  while (i < len) {
-    var end = Math.min(i + chunkSize, len);
-    if (end < len) {
-      var code = str.charCodeAt(end - 1);
-      if (code >= 0xD800 && code <= 0xDBFF) end++;
+// Linux 的单参数限制按字节计算。sq 会把每个单引号转为 4 个 ASCII 字节。
+// 每段最多 96 KiB，给 curl、请求头与管理器包装预留 32 KiB，完整保留 UTF-16 代理对。
+function splitShellBody(str) {
+  var chunks = [], start = 0, bytes = 0;
+  for (var i = 0; i < str.length; i++) {
+    var c = str.charCodeAt(i);
+    var pair = c >= 0xd800 && c <= 0xdbff && str.charCodeAt(i + 1) >= 0xdc00 && str.charCodeAt(i + 1) <= 0xdfff;
+    var n = pair || c === 39 ? 4 : c < 128 ? 1 : c < 2048 ? 2 : 3;
+    if (bytes + n > 96 * 1024) {
+      chunks.push(str.slice(start, i));
+      start = i; bytes = 0;
     }
-    chunks.push(str.slice(i, end));
-    i = end;
+    bytes += n;
+    if (pair) i++;
   }
+  chunks.push(str.slice(start));
   return chunks;
 }
 function curlCmd(method, path, bodyStr, sec, maxTime, bodyFile) {
@@ -664,15 +669,18 @@ function curlCmd(method, path, bodyStr, sec, maxTime, bodyFile) {
 function ksuBridge(method, path, body, sec, opt) {
   var bodyStr = method === 'POST' ? JSON.stringify(body || {}) : '';
   var tmo = (opt.timeout || 9000) + 2000;
-  if (method !== 'POST' || bodyStr.length <= 65536) {
+  var parts = splitShellBody(bodyStr);
+  if (method !== 'POST' || parts.length === 1) {
     return execRaw(curlCmd(method, path, bodyStr, sec, opt.maxTime, ''), tmo);
   }
-  // 超过 64KB 请求体按 48KB 分片写入 /data/local/hnc/run/.webui_req.$$.tmp，绕过 Linux MAX_ARG_STRLEN (128KB) E2BIG 限制
-  var parts = splitUtf16Safe(bodyStr, 49152);
   var tmpPath = '';
-  var p = execRaw('umask 077 && mkdir -p /data/local/hnc/run && _f="/data/local/hnc/run/.webui_req.$$.tmp" && printf \'%s\' ' + sq(parts[0]) + ' > "$_f" && printf \'%s\' "$_f"', 8000).then(function (r0) {
+  // 不截断碰巧重名的暂存文件。第一个写入失败时路径尚未回传，须在同一条命令中回收。
+  var stage = 'umask 077 && mkdir -p /data/local/hnc/run && _f="/data/local/hnc/run/.webui_req.$$.tmp"' +
+    ' && (set -C; : > "$_f") && { printf \'%s\' ' + sq(parts[0]) +
+    ' >> "$_f" && printf \'%s\' "$_f" || { rm -f "$_f"; exit 1; }; }';
+  var p = execRaw(stage, 8000).then(function (r0) {
     var fp = String(r0.out || '').trim();
-    if (r0.code !== 0 || fp.indexOf('/data/local/hnc/run/.webui_req.') !== 0) {
+    if (r0.code !== 0 || !/^\/data\/local\/hnc\/run\/\.webui_req\.[0-9]+\.tmp$/.test(fp)) {
       return { code: r0.code || -1, out: '', err: r0.err || 'failed to stage request chunk 0' };
     }
     tmpPath = fp;
@@ -686,17 +694,18 @@ function ksuBridge(method, path, body, sec, opt) {
       })(parts[idx]);
     }
     return chain.then(function (lastW) {
-      if (lastW.code !== 0) {
-        return execRaw('rm -f ' + sq(tmpPath), 3000).then(function () { return lastW; });
-      }
+      if (lastW.code !== 0) return lastW;
       var sendCmd = curlCmd(method, path, '', sec, Math.max(opt.maxTime || 6, 15), tmpPath) + '; _rc=$?; rm -f ' + sq(tmpPath) + '; exit $_rc';
       return execRaw(sendCmd, Math.max(tmo, 18000));
     });
   });
+  var clean = function () {
+    return tmpPath ? execRaw('rm -f ' + sq(tmpPath), 3000) : Promise.resolve();
+  };
   return p.then(function (res) {
-    if (res.code !== 0 && tmpPath) execRaw('rm -f ' + sq(tmpPath), 3000);
+    if (res.code !== 0) return clean().then(function () { return res; });
     return res;
-  });
+  }, function (e) { return clean().then(function () { throw e; }); });
 }
 function bridgeReq(method, path, body, opt, retried) {
   opt = opt || {};
@@ -773,7 +782,54 @@ function qs(params) {
     .map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]); }).join('&');
   return q ? '?' + q : '';
 }
+// 与后端 dpParamTruthy 同步。只有用户发起的重下发才需要长超时。
+function isDataplaneRepair(name, params) {
+  var yes = function (v) { return /^(1|true|yes|on|ok)$/i.test(String(v || '').trim()); };
+  return name === 'dataplane_verify_run' && !!params && (yes(params.resync) || yes(params.repair));
+}
+// 只有这些写入会等待跨进程恢复或较长的规则同步。秒数给 curl，外层控制器多预留 2~5 秒。
+var syncWriteLabels = {
+  webui_access_set: 'WebUI 访问设置', whitelist_set: '全局白名单', device_whitelist_set: '设备白名单',
+  encdns_set: '加密 DNS', conn_block_add: '连接封锁', conn_block_del: '解除连接封锁',
+  app_time_limit_set: '应用时长设置', app_time_limit_del: '清除应用时长', category_block_set: '应用分类设置',
+  device_merge: '设备合并', device_unmerge: '设备拆分', cleanup_rules: '规则撤销',
+  '/api/leakguard/block-domain': '访问规则设置', '/api/leakguard/undo-block': '撤销访问规则',
+  '/api/v6/update_leash': '后台更新限幅', '/api/backup': '配置恢复', '/api/restore': '配置恢复', '/api/v6/native_subtrees': '分流规则重放'
+};
+function syncWriteBudget(key, body) {
+  if (!Object.prototype.hasOwnProperty.call(syncWriteLabels, key)) return null;
+  if (key === '/api/v6/native_subtrees' && String(body && body.action || '').trim() !== 'full_restore') return null;
+  var scope = String(body && body.target_scope || '').toLowerCase().trim();
+  var seconds = 95;
+  if (key === '/api/backup' || key === '/api/restore') seconds = 425;
+  else if (key === '/api/v6/native_subtrees') seconds = 175;
+  else if ((key === '/api/leakguard/block-domain' && scope === 'both') ||
+           (key === '/api/leakguard/undo-block' && (!scope || scope === 'both'))) seconds = 185;
+  else if (/^(webui_access_set|whitelist_set|device_whitelist_set)$/.test(key)) seconds = 50;
+  var margin = seconds === 50 ? 2 : seconds === 95 ? 3 : 5;
+  return { label: syncWriteLabels[key], maxTime: seconds, timeout: (seconds + margin) * 1000 };
+}
+function syncBusyError(label) {
+  var text = api.syncBusy ? api.syncBusy + '正在执行，本次操作未提交' : '有其他操作正在提交，请稍后再试' + label;
+  return HttpError(text, 409, { error: 'sync_busy' });
+}
+function runSyncWrite(opt, run) {
+  if (api.syncBusy || api.queuedActions || api.writeInFlight) return Promise.reject(syncBusyError(opt.label));
+  api.syncBusy = opt.label;
+  var timer = setTimeout(function () {
+    if (typeof toast === 'function') toast('正在执行' + opt.label + '，其他修改请在完成后提交', 'warn');
+  }, 1500);
+  var clear = function () { clearTimeout(timer); api.syncBusy = ''; };
+  return run().then(function (r) { clear(); return r; }, function (e) { clear(); throw e; });
+}
+function repairConflict() {
+  if (api.syncBusy) return syncBusyError();
+  return HttpError(api.repairBusy ? '限速修复进行中，本次操作未提交，请稍后重试' : '有其他操作正在提交，请稍后再修复限速', 409, { error: 'repair_busy' });
+}
 var api = {
+  repairBusy: false,
+  syncBusy: '',
+  queuedActions: 0,
   writeGen: 0,
   writeInFlight: 0,
   bumpWriteGen: function () { api.writeGen = (api.writeGen || 0) + 1; return api.writeGen; },
@@ -786,29 +842,36 @@ var api = {
   getSafe: function (path, params, fallback) { return api.get(path, params).catch(function () { return fallback; }); },
   post: function (path, body, opt) {
     var skipFence = /^\/api\/(logout|export|rollback_ack)/.test(String(path || ''));
-    if (!skipFence) { api.bumpWriteGen(); api.writeInFlight++; }
-    return Promise.resolve().then(function () {
-      return req('POST', path, body, opt);
-    }).then(function (r) {
-      if (!skipFence) { api.writeInFlight = Math.max(0, api.writeInFlight - 1); api.bumpWriteGen(); }
-      return r;
-    }, function (e) {
-      if (!skipFence) { api.writeInFlight = Math.max(0, api.writeInFlight - 1); api.bumpWriteGen(); }
-      throw e;
-    });
+    if (!skipFence && (api.repairBusy || api.syncBusy)) return Promise.reject(repairConflict());
+    var sync = syncWriteBudget(path, body);
+    var run = function () {
+      if (!skipFence) { api.bumpWriteGen(); api.writeInFlight++; }
+      var done = function () {
+        if (!skipFence) { api.writeInFlight = Math.max(0, api.writeInFlight - 1); api.bumpWriteGen(); }
+      };
+      return Promise.resolve().then(function () { return req('POST', path, body, sync || opt); })
+        .then(function (r) { done(); return r; }, function (e) { done(); throw e; });
+    };
+    return sync ? runSyncWrite(sync, run) : run();
   },
   /* 写操作: 全局串行(与旧版一致, 避免 tc/json 竞态); params 的值必须全是字符串(后端 map[string]string) */
   _q: Promise.resolve(),
   action: function (name, params, opt) {
+    var repair = isDataplaneRepair(name, params);
+    if (api.syncBusy || api.repairBusy || (repair && (api.queuedActions || api.writeInFlight))) return Promise.reject(repairConflict());
     var p = {}; params = params || {};
     Object.keys(params).forEach(function (k) { if (params[k] !== undefined && params[k] !== null) p[k] = String(params[k]); });
     var slow = /^(debug_bundle|cleanup_all|dpi_rules_update|capture_record|selfcheck_run|selfcheck_export|compat_report|self_studio_start|self_studio_distill|self_studio_export|dpi_distill_now|flow_cls_retrain|dpi_rulepack_export|device_merge|device_unmerge|encdns_set|clsact_mode_set|dataplane_verify_run)$/.test(name);
     var skipFence = /^(debug_bundle|selfcheck_run|selfcheck_export|compat_report|capture_record|dpi_rulepack_export|self_studio_export|clsact_check)$/.test(name);
     var defOpt = slow ? { timeout: 35000, maxTime: 30 } : { timeout: 12000, maxTime: 10 };
+    // 手动恢复的服务端预算为 170 秒，给 curl 和 WebView 逐层预留响应时间。
+    var sync = syncWriteBudget(name, p);
+    var options = repair ? { timeout: 180000, maxTime: 175 } :
+      name === 'debug_bundle' ? { timeout: 110000, maxTime: 105 } : sync || Object.assign({}, defOpt, opt);
     var run = function () {
       if (!skipFence) { api.bumpWriteGen(); api.writeInFlight++; }
       return Promise.resolve().then(function () {
-        return req('POST', '/api/action', { action: name, params: p }, Object.assign({}, defOpt, opt));
+        return req('POST', '/api/action', { action: name, params: p }, options);
       }).then(function (o) {
         if (!skipFence) { api.writeInFlight = Math.max(0, api.writeInFlight - 1); api.bumpWriteGen(); }
         if (!o || o.ok !== true) { var e = HttpError((o && o.error) || '操作失败或回包无效', 200, o); e.detail = o && o.detail; throw e; }
@@ -818,8 +881,19 @@ var api = {
         throw e;
       });
     };
-    var pr = api._q.catch(function () {}).then(run);
-    api._q = pr.catch(function () {});
+    // 预约与互斥判断同步进行，不让后续点击排到几分钟之后才执行。
+    if (repair) {
+      api.repairBusy = true;
+      return run().then(function (r) { api.repairBusy = false; return r; },
+        function (e) { api.repairBusy = false; throw e; });
+    }
+    if (sync) return runSyncWrite(sync, run);
+    // 只读诊断包在服务端独立加锁，不占用设备写入队列。
+    if (name === 'debug_bundle') return run();
+    api.queuedActions++;
+    var release = function () { api.queuedActions--; };
+    var pr = api._q.then(run);
+    api._q = pr.then(release, release);
     return pr;
   }
 };
@@ -1177,6 +1251,7 @@ function mapDevice(d) {
     loss: delayEnabled ? num(d.loss_pct) : 0,
     limitPending: d.limit_pending_sync === true || d.limit_pending_sync === 'true',
     delayPending: d.delay_pending_sync === true || d.delay_pending_sync === 'true',
+    appControlsUnknown: d.app_controls_available === false, appControlsPending: d.app_controls_sync_pending === true,
     sqm: d.sqm_enabled === true || d.sqm_enabled === 'true', wl: d.whitelist === true || d.whitelist === 'true', appQos: appQosOf(d),
     rx: 0, tx: 0, apps: Array.isArray(d.dpi_apps) ? d.dpi_apps : [], live: Array.isArray(d.live_apps) ? d.live_apps : [], call: d.live_call && d.live_call.label ? d.live_call : null,
     limitMode: d.limit_apply_mode || '', delayMode: d.delay_apply_mode || '', applyError: d.apply_error || '',
@@ -1275,6 +1350,7 @@ function applyLive(l) {
     }
   }
   if (typeof paintAutorateObservation === 'function') paintAutorateObservation();
+  if (S.shaper && typeof paintShaperObservation === 'function') paintShaperObservation();
   if (l && l.signal && typeof l.signal === 'object') {
     S.signal = l.signal;
     if (typeof ingestSignalSample === 'function') { try { ingestSignalSample(l.signal); } catch (_) {} }
@@ -1324,6 +1400,13 @@ function applyDevices(r) {
     // 稳定排序: 在线在前、封锁在后、再按名字 —— 不按实时速率, 否则每次轮询卡片都会跳来跳去
     return (b.online - a.online) || (a.blocked - b.blocked) || (a.online ? 0 : b.lastSeen - a.lastSeen) || a.name.localeCompare(b.name, 'zh-CN') || a.mac.localeCompare(b.mac);
   });
+  if (r.app_controls_available != null || r.app_controls_sync_pending != null) {
+    S.devices.forEach(function (d) {
+      if (d.sim) return;
+      if (r.app_controls_available != null) d.appControlsUnknown = r.app_controls_available === false;
+      if (r.app_controls_sync_pending != null) d.appControlsPending = r.app_controls_sync_pending === true;
+    });
+  }
   S.devLoaded = true;
   S.devicesStale = S.rulesStale = false;
   // MAC 轮换、地址变化或模拟状态切换后，不可重用上一个地址的连接明细。
@@ -1663,7 +1746,7 @@ function noteCoreSnap(r, nowMs) {
 function applyShaperObservation(tier) {
   if (!tier || typeof tier !== 'object') return;
   S.shaper = {
-    tier: String(tier.active_tier || ''), backend: String(tier.shaper_backend || ''),
+    tier: String(tier.active_tier || ''), probe: tier, backend: String(tier.shaper_backend || ''),
     status: String(tier.shaper_status || ''),
     down: Number.isFinite(tier.global_down_kbps) && tier.global_down_kbps >= 0 ? tier.global_down_kbps : null,
     up: Number.isFinite(tier.global_up_kbps) && tier.global_up_kbps >= 0 ? tier.global_up_kbps : null
@@ -1678,7 +1761,6 @@ function applyVectorSyncPayload(r, accept) {
     throw new Error('聚合快照已过期，改用实时接口');
   }
   if (!ordered) { got.stale = true; return got; }
-  if (r.extensions && r.extensions.dataplane_tier) applyShaperObservation(r.extensions.dataplane_tier);
 
   var hObj = (r.health && typeof r.health === 'object') ? r.health : null;
   if (hObj || r.rollback || typeof r.healthy === 'boolean') {
@@ -1731,6 +1813,8 @@ function applyVectorSyncPayload(r, accept) {
       got.devices = true;
     }
   }
+  // 汇总包通过实时读序列校验，且切换到同一帧的热点接口后，才能展示探测结果。
+  if (r.extensions && r.extensions.dataplane_tier) applyShaperObservation(r.extensions.dataplane_tier);
   var cfgObj = r.config || r.cfg;
   if (cfgObj && configSnapshotValid(cfgObj) && (!accept || accept('cfgReadSeq'))) {
     S.cfgError = '';

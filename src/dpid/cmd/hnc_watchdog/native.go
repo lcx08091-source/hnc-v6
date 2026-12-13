@@ -21,6 +21,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -61,19 +62,13 @@ var (
 	execCommandFn = func(name string, args ...string) (string, int, error) {
 		ctx, cancel := context.WithTimeout(watchdogCtx, nativeExecTimeout)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, resolveSysBinPath(name), args...)
-		safeexec.Harden(cmd, time.Second)
-		b, err := cmd.CombinedOutput()
-		rc := 0
-		if ctx.Err() == context.DeadlineExceeded {
-			rc = -1
-			err = ctx.Err()
-		} else if ee, ok := err.(*exec.ExitError); ok {
-			rc = ee.ExitCode()
-		} else if err != nil {
-			rc = -1
+		path := resolveSysBinPath(name)
+		if path == "" {
+			return "", -1, os.ErrNotExist
 		}
-		return string(b), rc, err
+		cmd := safeexec.Harden(exec.CommandContext(ctx, path, args...), time.Second)
+		out, rc, err := watchdogCapture(ctx, cmd, wdDumpLimit, true)
+		return string(out), rc, err
 	}
 	// netIfAddrsFn 网卡地址列表(默认真实 Addrs 方法; 测试注入假地址)。
 	netIfAddrsFn = func(ni *net.Interface) ([]net.Addr, error) { return ni.Addrs() }
@@ -92,27 +87,11 @@ var (
 	checkHealthFn  = checkHealth
 )
 
-func resolveSysBinPath(name string) string {
-	if strings.Contains(name, "/") {
-		return name
-	}
-	if p, err := exec.LookPath(name); err == nil && p != "" {
-		return p
-	}
-	for _, dir := range []string{"/system/bin", "/system/xbin", "/vendor/bin"} {
-		cand := dir + "/" + name
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
-			return cand
-		}
-	}
-	return name
-}
-
-// execSysCmd 先按命令名调 execCommandFn; 若启动失败(rc < 0)且为裸命令名(如 iptables / tc),
-// 自动兜底试一次 /system/bin/<name>, 防止 Magisk/KSU 极简 PATH 丢失 /system/bin。
+// Only retry genuine missing tools. Cancellation, permission denial and a
+// lost pipe are not reasons to execute the same probe a second time.
 func execSysCmd(name string, args ...string) (string, int, error) {
 	out, rc, err := execCommandFn(name, args...)
-	if rc < 0 && !strings.Contains(name, "/") {
+	if rc < 0 && (errors.Is(err, os.ErrNotExist) || errors.Is(err, exec.ErrNotFound)) && !strings.Contains(name, "/") {
 		if out2, rc2, err2 := execCommandFn("/system/bin/"+name, args...); rc2 >= 0 {
 			return out2, rc2, err2
 		}
@@ -257,22 +236,6 @@ const (
 	natHealthDeviceClassLost = 3 // 热点根队列正常，只重放设备规则
 )
 
-// capBool 读 run/capabilities.json 的布尔能力键(与 shell
-// watchdog_cap_bool_value, watchdog.sh:90 同口径: 显式 true / false,
-// 其余 unknown)。
-func capBool(key string) (bool, bool) {
-	b, err := os.ReadFile(natRunDir + "/capabilities.json")
-	if err != nil {
-		return false, false
-	}
-	var m map[string]interface{}
-	if json.Unmarshal(b, &m) != nil {
-		return false, false
-	}
-	v, ok := m[key].(bool)
-	return v, ok
-}
-
 func isXtablesWaitUnsupported(out string) bool {
 	lo := strings.ToLower(out)
 	return strings.Contains(lo, "bad argument") ||
@@ -317,20 +280,19 @@ func iptablesDumpChain(chain string) (string, int) {
 	if isXtablesLockBusy(out, rc) {
 		return out, natHealthBusy
 	}
-	if rc == 1 || rc == 2 || isXtablesChainMissing(out) {
+	if isXtablesChainMissing(out) {
 		return out, natHealthLost
 	}
-	return out, natHealthBusy
+	// A denied or unsupported query can return rc=1/2 too. Do not rebuild
+	// working traffic control merely because a chain cannot be inspected.
+	return out, natHealthUnknown
 }
 
 // connmarkUnsupported 判断内核是否明确缺少 xt_CONNMARK target 支持:
 // 仅当 capabilities.json 显式标记 ipt_connmark=false 或 xt_connmark=false,
 // 或 /proc/net/ip_tables_targets 可读非空且不含 CONNMARK 时返回 true, 豁免 HNC_RESTORE 空链检查以防恢复风暴。
-func connmarkUnsupported() bool {
-	if v, known := capBool("ipt_connmark"); known && !v {
-		return true
-	}
-	if v, known := capBool("xt_connmark"); known && !v {
+func connmarkUnsupported(probe capSnapshot) bool {
+	if probe.noConnmark {
 		return true
 	}
 	if b, err := os.ReadFile(iptTargetsPath); err == nil {
@@ -354,8 +316,8 @@ func nativeCheckHealth(iface string) int {
 	if _, err := os.Stat(natRunDir + "/tc_restore_pending"); err == nil {
 		return natHealthLost
 	}
-	tcCore, known := capBool("tc_htb")
-	checkClasses := !known || tcCore
+	probe, known := currentCapabilities(iface)
+	checkClasses := !known || probe.htb
 	if checkClasses {
 		qs, err := nlQdiscListFn(ifIndex(iface))
 		if err != nil {
@@ -383,7 +345,7 @@ func nativeCheckHealth(iface string) int {
 	if st != natHealthOK {
 		return st
 	}
-	if !strings.Contains(out, "CONNMARK") && !connmarkUnsupported() {
+	if !strings.Contains(out, "CONNMARK") && !connmarkUnsupported(probe) {
 		return natHealthLost
 	}
 	if checkClasses {
@@ -395,9 +357,12 @@ func nativeCheckHealth(iface string) int {
 // 只对当前接口仍在线、且启用了下行限速的设备检查类。其他接口
 // 或已经离线的设备无需触发恢复。
 func checkOnlineDownlinkClasses(iface string) int {
-	data, err := os.ReadFile(filepath.Join(natDataDir, "rules.json"))
-	if err != nil {
+	data, err := readWDFile(filepath.Join(natDataDir, "rules.json"), 16<<20)
+	if os.IsNotExist(err) {
 		return natHealthOK
+	}
+	if err != nil {
+		return natHealthUnknown
 	}
 	var rules struct {
 		Devices map[string]struct {
@@ -406,22 +371,25 @@ func checkOnlineDownlinkClasses(iface string) int {
 			Enabled  json.RawMessage `json:"limit_enabled"`
 		} `json:"devices"`
 	}
-	if json.Unmarshal(data, &rules) != nil || len(rules.Devices) == 0 {
+	if json.Unmarshal(data, &rules) != nil || string(bytes.TrimSpace(data)) == "null" {
+		return natHealthUnknown
+	}
+	if len(rules.Devices) == 0 {
 		return natHealthOK
 	}
-	data, err = os.ReadFile(filepath.Join(natDataDir, "devices.json"))
+	data, err = readWDFile(filepath.Join(natDataDir, "devices.json"), 16<<20)
 	if err != nil {
-		return natHealthOK
+		return natHealthUnknown
 	}
 	var devices map[string]devscan.Device
-	if json.Unmarshal(data, &devices) != nil {
-		return natHealthOK
+	if json.Unmarshal(data, &devices) != nil || devices == nil {
+		return natHealthUnknown
 	}
 	now := nowFn().Unix()
 	var wanted []uint32
 	for mac, rule := range rules.Devices {
 		device, ok := devices[strings.ToLower(mac)]
-		if !ok || device.Iface != iface || device.Status == "blocked" || device.LastSeen <= 0 ||
+		if !ok || device.Iface != iface || device.Status == "blocked" || device.LastSeen <= 0 || device.LastSeen > now+5 ||
 			now-device.LastSeen > int64(devscan.OfflineThreshold/time.Second) {
 			continue
 		}
@@ -431,6 +399,9 @@ func checkOnlineDownlinkClasses(iface string) int {
 		}
 		mid, _ := rule.MarkID.Int64()
 		kbps, _ := rule.DownMbps.Float64()
+		if mid < 1 || mid > 99 {
+			continue
+		}
 		if minor := dataplan.DeviceClassMinor(int(mid)); minor != 0 && kbps > 0 {
 			wanted = append(wanted, nlroute.TC_HMaj(1)|uint32(minor))
 		}
@@ -476,7 +447,7 @@ func readSysIfIndex(iface string) (string, error) {
 }
 
 func readFileTrim(p string) (string, error) {
-	b, err := os.ReadFile(p)
+	b, err := readWDFile(p, 8192)
 	if err != nil {
 		return "", err
 	}
@@ -489,7 +460,7 @@ func readFileTrim(p string) (string, error) {
 //   - 热点口 ingress/clsact 是否存在指向 ifb0 的 mirred 动作: 优先走纯 Go nlIngressMirredFn
 //     (RTM_GETTFILTER, 0 fork); 若 netlink 查询不可用则回退 tc filter show。
 func nativeUplinkOK(iface string) (ok, unknown bool) {
-	if cap, known := capBool("uplink_supported"); known && !cap {
+	if cap, known := currentCapabilities(iface); known && !cap.uplink {
 		return false, false
 	}
 	ifb, err := netInterfaceByNameFn("ifb0")

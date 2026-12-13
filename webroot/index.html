@@ -4292,6 +4292,23 @@ html.has-wallpaper:not([data-style="cyber"]) .hbtn{
   .header { gap: 6px; padding-left: max(14px, env(safe-area-inset-left, 0px)); padding-right: max(12px, env(safe-area-inset-right, 0px)); }
   [data-glass="liquid"] .hbtn, :root[data-glass="frosted"] .hbtn { width: 37px; height: 37px; margin-left: 2px; }
 }
+/* 液态与磨砂顶栏均使用绝对居中的小标题。两侧各给最长的「智能护航」留出半个标题和间距。 */
+[data-style="apple"] .header #sig-pill > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 768px) {
+  [data-style="apple"] .header #sig-pill[hidden] ~ #v6-nav-btn { margin-left: auto; }
+}
+@media (max-width: 380px) {
+  :root[data-style="apple"] .header { gap: 4px; padding-left: max(8px, env(safe-area-inset-left, 0px)); padding-right: max(8px, env(safe-area-inset-right, 0px)); }
+  :root[data-style="apple"] .header .hbtn { width: 36px; height: 36px; margin-left: 0; }
+  [data-style="apple"] .header #sig-pill { max-width: min(126px, calc(50% - 38px)); }
+}
+@media (min-width: 769px) {
+  [data-style="apple"] .header #sig-pill { max-width: min(220px, 18vw); }
+}
+@media (min-width: 769px) and (max-width: 1040px) {
+  [data-style="apple"] .header .brand { margin-right: 0; }
+  [data-style="apple"] .header #v6-nav-btn { margin-left: auto; }
+}
 /* 修复默认极简浅色主题底栏选中项蓝底蓝字隐身 & 赛博主题字体色 */
 :root:not([data-style]):not([data-glass]):not([data-has-wp="1"]):not([data-theme="dark"]) #tabbar:not(.drag) #lens-in .tab {
   color: #FFFFFF !important;

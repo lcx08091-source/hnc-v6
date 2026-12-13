@@ -877,6 +877,9 @@ func trigger(p *badRaw64Target, sl []badRawSliceElem, i int) {
 }
 
 func TestCoreHubHotUpgradeSilentShmFallbackAndArtEnvWhitelist(t *testing.T) {
+	if runInFreshHubProcess(t) {
+		return
+	}
 	srv, dir := setupTestV6Server(t)
 	hub := srv.CoreHub()
 	defer hub.Close()

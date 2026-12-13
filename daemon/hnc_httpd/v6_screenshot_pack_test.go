@@ -361,6 +361,8 @@ func TestV6BackupExportRestoreRoundtripAndTamperGuard(t *testing.T) {
 	dstDir := t.TempDir()
 	mustWrite(dstDir, "data/rules.json", `{"version":1,"auth_required":false,"whitelist_mode":false,"devices":{},"blacklist":[],"whitelist":[]}`)
 	dstSrv := newServer(dstDir)
+	filterStubConn(t, dstDir)
+	writeStub(t, dstDir, "webui_guard.sh", "echo WEBUI_GUARD=applied mode=all entries=0 v6=1\n")
 	dstMux := http.NewServeMux()
 	dstSrv.registerV6ScreenshotPackRoutes(dstMux)
 

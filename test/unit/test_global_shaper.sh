@@ -12,7 +12,7 @@ mock_teardown
 test_start "只上传缺少真实重定向时不先清空原下载"
 shaper_test_env
 touch "$HNC_DIR/tc-wlan2.no-redirect"
-echo '{"uplink_supported":false}' > "$HNC_DIR/run/capabilities.json"
+tc_state_caps false
 tc_state_run global_shaper wlan2 on 0 4mbit; rc=$?
 assert_ne "0" "$rc" "仅上行不可用应失败" &&
 assert_eq "100Mbit" "$(cat "$HNC_DIR/tc-wlan2.main")" "下载保持" &&

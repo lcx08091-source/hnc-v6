@@ -23,6 +23,11 @@ func hnc01Env(t *testing.T) string {
 	t.Helper()
 	dir := setupNativeTierTestEnv(t, "wlan2")
 
+	// 仅本组故障注入隔离提交逻辑。读回和邻居故障另由 TestDeviceFW620 使用状态表覆盖。
+	verify, collect := nlVerifyDeviceTableFn, nativeCollectDevIPv6Fn
+	t.Cleanup(func() { nlVerifyDeviceTableFn, nativeCollectDevIPv6Fn = verify, collect })
+	nlVerifyDeviceTableFn = func(string, string, []byte) error { return nil }
+	nativeCollectDevIPv6Fn = func(string, string, string) []string { return nil }
 	origPipe := nativePipeRestoreExecFn
 	origResolve := nlResolveRestoreBinFn
 	origEnsure := nlEnsureFWBaseHooksFn

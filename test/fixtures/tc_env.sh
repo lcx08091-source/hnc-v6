@@ -82,3 +82,9 @@ filter protocol all pref 9 u32 chain 0 fh 800::800 order 2048 flowid 1:$1
   match 00000000/00000000 at 0
 EOF
 }
+
+# 与 bin/capability_probe.sh 发布的当前代次、完整 schema 2 一致。
+tc_state_caps() {
+    printf '{"schema":2,"probe_complete":true,"probe_iface":"wlan2","probe_ifindex":5,"generated_at":%s,"tc_htb":%s,"tc_netem":%s,"uplink_supported":%s,"uplink_mode":"%s"}\n' \
+        "$(date +%s)" "${3:-true}" "${4:-true}" "$1" "${2:-unsupported}" > "$HNC_DIR/run/capabilities.json"
+}

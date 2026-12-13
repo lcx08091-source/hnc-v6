@@ -84,7 +84,7 @@ function mergeSheet(newMac, oldMac, hint, fetched) {
   $('#mm-yes').onclick = function () { doMerge(newMac, s.old_mac, on, false); };
   $('#mm-no').onclick = function () { dismissMerge(newMac, s.old_mac, on); };
 }
-function isConflict(e) { return !!e && (e.status === 409 || (e.body && e.body.error === 'conflict')); }
+function isConflict(e) { return !!(e && e.body && e.body.error === 'conflict'); }
 function mergeAfter() {
   return Promise.all([loadDevices().catch(function () {}), loadAppLimits().catch(function () {}), loadMacMerge(), S.encdns ? loadEncdns() : null]).then(function () {
     if (S.page === 'devices') renderDevList(false); else if (S.page === 'settings') renderSettings(false);
@@ -94,7 +94,7 @@ function doMerge(to, from, oldName, force) {
   if (S.busy[to]) { toast('这台设备还有操作在进行', 'warn'); return Promise.resolve(false); }
   var p = { from_mac: from, to_mac: to }; if (force) p.force = 'true';
   setBusy(to, true); var b = $('#mm-yes'); if (b) b.disabled = true;
-  return api.action('device_merge', p, { timeout: 30000, maxTime: 28 }).then(function (r) {
+  return api.action('device_merge', p).then(function (r) {
     if ($('#sheet').dataset.kind === 'merge') closeSheet();
     toast('已合并 · 「' + oldName + '」的名称和规则已转到新 MAC' + (/清理未完成/.test(r.detail || '') ? '（旧 MAC 有残留规则，可手动清）' : ''), /清理未完成/.test(r.detail || '') ? 'warn' : 'ok');
     return true;
@@ -206,7 +206,7 @@ function doUnmerge(to, from, oldName) {
   if (from) { p.from_mac = from; p.old_mac = from; if (!p.mac) p.mac = from; }
   if (lockKey) setBusy(lockKey, true);
   var b = $('#mm-unmerge-ok'); if (b) b.disabled = true;
-  return api.action('device_unmerge', p, { timeout: 30000, maxTime: 28 }).then(function () {
+  return api.action('device_unmerge', p).then(function () {
     if ($('#sheet') && $('#sheet').dataset.kind === 'unmerge') closeSheet(0);
     toast('已拆分恢复独立设备' + (oldName ? ' · 「' + oldName + '」已独立并锁定双胞胎互斥' : ' · 已锁定双胞胎互斥不再误合并'));
     return true;
@@ -244,17 +244,56 @@ function mergeSettingsHtml() {
 /* ═══ 加密 DNS 策略(GET /api/encdns + encdns_set) ═══ */
 S.encdns = null;
 var ENC_T = { off: '关闭', dot: '标准', strict: '严格', inherit: '跟随全局' };
-function loadEncdns() { return api.getSafe('/api/encdns', null, null).then(function (r) { S.encdns = r && typeof r.policy === 'string' ? r : null; return S.encdns; }); }
+function loadEncdns() {
+  var accept = statusReader();
+  return api.get('/api/encdns').then(function (r) {
+    if (['off', 'dot', 'strict'].indexOf(r.policy) < 0 || (r.devices != null && (typeof r.devices !== 'object' || Array.isArray(r.devices)))) {
+      throw new Error('加密 DNS 策略回包不完整');
+    }
+    if (!accept('encdnsReadSeq')) return null;
+    S.encdnsError = ''; S.encdns = r;
+    return r;
+  }).catch(function (e) {
+    if (!accept('encdnsReadSeq')) return null;
+    S.encdnsError = errText(e); S.encdns = null;
+  });
+}
+function changeEncdns(el, policy, d) {
+  var mac = d && d.mac, scope = el.closest('[data-seg]') || el;
+  var redraw = function () {
+    if (S.page === 'settings') renderSettings(false);
+    S.devices.forEach(function (x) { if (x.mac === mac || S.open[x.mac] || S.sel === x.mac) refreshCard(x.mac); });
+  };
+  if (!S.encdns || S.encdnsError || (d && (S.devicesStale || S.rulesStale || d.sim || !devBy(mac)))) {
+    redraw(); toast('请刷新设备和加密 DNS 策略', 'warn'); return;
+  }
+  if (api.syncBusy || api.repairBusy) { redraw(); toast(errText(repairConflict()), 'warn'); return; }
+  var params = d ? { scope: 'device', mac: mac, policy: policy } : { policy: policy };
+  var label = (d ? d.name + ' · ' : '') + '加密 DNS 策略 · ' + ENC_T[policy];
+  var task = runFilterChange('encdns_set', params, label, loadEncdns, function (r) {
+    var v = d ? (r.devices && r.devices[mac] || 'inherit') : r.policy;
+    return { matches: v === policy, pending: r.sync_pending };
+  });
+  return busyWhile(scope, task).then(function (f) {
+    redraw();
+    if (policy === 'strict' && S.encdns && S.encdns.string_layer === 'unavailable') {
+      f.text += ' · 当前内核不支持域名匹配'; f.tone = 'warn';
+    }
+    return presentFilterChange(f);
+  });
+}
 function encdnsDevPol(mac) { var e = S.encdns; return e && e.devices && e.devices[mac] ? e.devices[mac] : 'inherit'; }
 function encdnsDevBlock(d) {
-  var e = S.encdns; if (!e || d.sim) return '';
+  var e = S.encdns; if (d.sim) return '';
+  if (!e) return S.encdnsError ? '<div class="note warn">加密 DNS 配置不可读，请到设置页重新读取</div>' : '';
   var cur = encdnsDevPol(d.mac), g = ENC_T[e.policy] || e.policy || '关闭';
   return '<div class="ctrl"><div class="ctrl-t"><i style="background:var(--red)"></i>加密 DNS 拦截</div>' + seg('encdns-dev', [['inherit', '跟随全局'], ['off', '关闭'], ['dot', '标准'], ['strict', '严格']], cur, 'small') +
+    (e.sync_pending ? '<div class="note warn">防火墙待同步</div>' : '') +
     '<div class="note">' + (cur === 'inherit' ? '跟随全局（' + esc(g) + '）' : cur === 'off' ? '这台设备不拦截（豁免全局设置）' : '单独设为「' + esc(ENC_T[cur] || cur) + '」') + '。如果它手动指定了「私人 DNS」主机名导致无法上网，选「关闭」即可恢复</div></div>';
 }
 function encdnsSettingsHtml(c0) {
   var e = S.encdns;
-  if (!e) return sItem(['gray', 'shield'], '加密 DNS 拦截', '当前后端不支持（需要新版 hnc_httpd）', val('—'));
+  if (!e) return sBtn(['gray', 'shield'], '加密 DNS 拦截', esc(S.encdnsError || '配置未读取'), 'encdns-retry', '重新读取');
   var pol = ENC_T[e.policy] ? e.policy : 'off', c = e.counters, dp = e.dpid, nDev = Array.isArray(e.device_list) ? e.device_list.length : Object.keys(e.devices || {}).length;
   var slT = { available: '支持', unavailable: '当前内核不支持（严格档仅按常见公共服务器 IP 拦截）', unknown: '未检测（首次开启严格档时自动检测）' }[e.string_layer] || '—';
   var pk = function (k) { return c && c[k] ? num(c[k].pkts) : 0; };
@@ -270,11 +309,11 @@ function encdnsSettingsHtml(c0) {
   return '<div class="row" style="align-items:flex-start" id="encdns-row">' + gi('red', 'shield') + '<span class="tx"><div class="t">加密 DNS 拦截</div><div class="s">拦下加密域名解析请求，让接入设备自动回退普通 DNS，使应用识别与网站封锁更准确</div>' +
     '<div style="margin-top:8px">' + seg('encdns', [['off', '关闭'], ['dot', '标准'], ['strict', '严格']], pol, 'small') + '</div>' +
     '<div class="note" style="margin-top:6px"><b>标准</b>：只拦手机系统默认自动私人 DNS，最稳妥不易断网；<b>严格</b>：额外封堵浏览器和 App 内置公共加密 DNS，封锁更彻底。手动指定私人 DNS 的设备如无法上网，可在设备卡里单独选「关闭」。</div>' +
+    (e.sync_pending ? '<div class="note warn">配置已保存，防火墙待同步</div>' : '') +
     (e.tradeoff ? '<div class="note warn" style="margin-top:6px">' + esc(e.tradeoff) + '</div>' : '') +
     '<div class="note" style="margin-top:6px">按域名精准识别能力：' + slT + (nDev ? ' · 已有 ' + nDev + ' 台设备单独设置（可在设备卡里修改）' : ' · 可在设备卡里按设备单独设置') + '</div>' + cnt +
     (dpT ? '<div class="note" style="margin-top:4px">' + dpT + '</div>' : '') + '</span></div>';
 }
-function encdnsDetailTxt(r) { var d = String((r && r.detail) || ''); return /no change/.test(d) ? '（未变化）' : /global=pending/.test(d) ? ' · 热点开启后生效' : /string_layer=0/.test(d) ? ' · 当前内核仅支持按 IP 拦截' : ''; }
 /* ═══ 统计健康(GET /api/stats_health) ═══ */
 S.sh = null;
 function loadStatsHealth() { return api.getSafe('/api/stats_health', null, null).then(function (r) { S.sh = r && Array.isArray(r.issues) ? r : null; return S.sh; }); }
@@ -416,7 +455,8 @@ function aqmRowHtml(c) {
 /* v5.38.0: 上游 5G 信号波动自适应总带宽 (CAKE/HTB Autorate) + 随机 MAC 全栈护栏 */
 function shaperObservationText(obs) {
   if (!obs) return '暂无全局整形下发记录';
-  var capability = obs.tier && typeof v6DataplaneTierZh === 'function' ? '探测能力 ' + v6DataplaneTierZh(obs.tier) + ' · ' : '';
+  var tier = typeof v6DataplaneTierZh === 'function' ? v6DataplaneTierZh(obs.tier, obs.probe) : '';
+  var capability = tier ? '探测能力 ' + tier + ' · ' : '';
   var backend = { netlink_htb: 'Netlink HTB', tc_batch: 'tc 批处理', tc_shell: 'tc 脚本' }[obs.backend];
   var status = { applied: '指令已下发', verified: '规则已核验', partial: '仅部分完成', failed: '下发失败', pending_sync: '待同步' }[obs.status];
   if (!status && !backend) return capability + '暂无全局整形下发记录';
@@ -427,7 +467,9 @@ function shaperObservationText(obs) {
 function paintShaperObservation() {
   if (S.page !== 'settings') return;
   var note = $('#gs-observation');
-  if (note) note.textContent = shaperObservationText(S.shaper);
+  if (!note) return;
+  var text = shaperObservationText(S.shaper);
+  if (text !== note.textContent) note.textContent = text;
 }
 function autorateStateLabel(ar) {
   var stMap = { apply_failed: '最近下发失败', active: '动态巡航中', backoff: '拥塞退避中', idle_traffic: '低流量待机', sleeping: '空闲待机', disabled: '未启用' };
@@ -459,9 +501,9 @@ function autorateFoldHtml(c) {
   var stTxt = autorateStateLabel(ar);
   var body = '<div id="ar-observation">' + autorateObservationHtml(ar) + '</div>' +
     '<div class="grid2"><label class="field">下行保底' + inp('ar-dmin', num(ar.down_min_mbps, 24), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label>' +
-    '<label class="field">下行峰值' + inp('ar-dmax', num(ar.down_max_mbps, 320), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label></div>' +
+    '<label class="field">下行峰值' + inp('ar-dmax', num(ar.down_max_mbps, 320), 'Mbps', 'type="number" min="5" max="10000" step="0.001"') + '</label></div>' +
     '<div class="grid2"><label class="field">上行保底' + inp('ar-umin', num(ar.up_min_mbps, 8), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label>' +
-    '<label class="field">上行峰值' + inp('ar-umax', num(ar.up_max_mbps, 80), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label></div>' +
+    '<label class="field">上行峰值' + inp('ar-umax', num(ar.up_max_mbps, 80), 'Mbps', 'type="number" min="2" max="10000" step="0.001"') + '</label></div>' +
     '<label class="field">拥塞退避 RTT 膨胀阈值 (ΔRTT)' + inp('ar-delta', num(ar.rtt_delta_ms, 25), 'ms', 'type="number" min="5" max="250" step="any"') + '</label>' +
     '<div class="note">开启后保留静态基准，按更严格的上限执行。自适应控制最低目标为下行 5、上行 2 Mbps。</div>' +
     '<button class="btn pri press" data-act="ar-save"' + (htbOk() ? '' : ' disabled') + '>保存自适应带宽策略</button>';
@@ -614,11 +656,7 @@ function renderSettings(anim1) {
     (remOn || !IS_LOCAL ? '<div class="row">' + gi('gray', 'link') + '<span class="tx"><div class="t">访问地址</div><div class="s mono">' + esc(rUrl || '无法获取本机 IP · 请确认热点已开启') + '</div></span>' + (rUrl ? '<button class="linkish" data-act="url-copy">复制</button><button class="linkish" data-act="url-share">分享</button>' : '') + '</div>' : '') +
     (IS_LOCAL ? sItem(['purple', 'lock'], '远程 PIN 配对鉴权', '安全基线常驻保护 · 局域网浏览器首次访问必须验证 6 位配对码', val('强制开启', 'ok')) : '') +
     (IS_LOCAL ? sBtn(['orange', 'star'], '生成配对码', '远端新设备首次连接用 · 120 秒有效', 'pair-new', '生成') : '') +
-    (c.webui_access ? sFold('webacc', ['red', 'shield'], 'WebUI 访问控制', { all: '热点内所有设备都能打开登录页', allowlist: '只有名单里的设备能连接', local_only: '只有本机能打开' }[c.webui_access.mode || 'all'] || '',
-      seg('webacc-mode', [['all', '全部'], ['allowlist', '白名单'], ['local_only', '仅本机']], S.webaccMode || c.webui_access.mode || 'all', 'small') +
-      '<label class="field" style="margin-top:10px">白名单（MAC 或 IP，逗号分隔，最多 32 个）' + inp('webacc-macs', (c.webui_access.macs || []).join(', '), '', 'placeholder="aa:bb:cc:dd:ee:ff, 192.168.43.25"') + '</label>' +
-      '<div class="note">在防火墙层直接断开不允许的设备；蜂窝网络上任何模式都连不上。本机和 KSU 里的 WebUI 永远可用。设置会把你自己锁在外面时会被拒绝。' + (c.webui_access.firewall ? '<br>防火墙状态：' + esc(c.webui_access.firewall) : '') + '</div>' +
-      '<button class="btn pri wide press" data-act="webacc-save">保存</button>', val({ all: '全部', allowlist: '白名单', local_only: '仅本机' }[c.webui_access.mode || 'all'] || '—')) : '') +
+    webAccessPanel(c.webui_access) +
     tokenRows]);
   groups.push(['运行状态',
     sItem(['cyan', 'link'], '活跃连接分流', '热点转发流与本机应用套接字正交分离（关热点不影响本机计数）', val(esc(flowSt.text), flowSt.hs > 0 || flowSt.host > 0 ? 'ok' : '')) +
@@ -1400,17 +1438,118 @@ function retrySettingsRead(el, alerts) {
     else if (S.page === 'devices') renderDevices(false);
   });
 }
+// 仅当并发写入或更晚的读取淘汰了首次回读时，再向最新代次读取一次。
+function readAfterSettingChange(load) {
+  var read = function () { return Promise.resolve(api._q).then(function () { return load(); }); };
+  return read().then(function (c) { return c === null ? read() : c; });
+}
+var webAccessBusy = false;
+var webAccessModes = { all: '全部', allowlist: '白名单', local_only: '仅本机' };
+function webAccessKnown(a) {
+  return !!a && Object.prototype.hasOwnProperty.call(webAccessModes, a.mode) && Array.isArray(a.macs);
+}
+function webAccessPanel(a) {
+  if (!a) return '';
+  if (!webAccessKnown(a)) return sBtn(['orange', 'shield'], 'WebUI 访问控制', '访问配置缺失', 'cfg-retry', '重新读取');
+  var invalid = a.config_valid === false, mode = invalid ? 'local_only' : a.mode;
+  var summary = invalid ? '访问配置不可读，HTTP 已退回仅本机' : '当前 HTTP 访问策略 · ' + webAccessModes[mode];
+  if (invalid && !IS_LOCAL) return sItem(['orange', 'shield'], 'WebUI 访问控制', summary + '。请在本机重建名单', val('仅本机', 'warn'));
+  return sFold('webacc', ['red', 'shield'], 'WebUI 访问控制', summary,
+    seg('webacc-mode', [['all', '全部'], ['allowlist', '白名单'], ['local_only', '仅本机']], S.webaccMode || mode, 'small') +
+    '<label class="field" style="margin-top:10px">白名单（MAC 或 IP，逗号分隔，最多 32 个）' + inp('webacc-macs', invalid ? '' : a.macs.join(', '), '', 'placeholder="aa:bb:cc:dd:ee:ff, 192.168.43.25"') + '</label>' +
+    '<div class="note">保存后按所选模式限制登录页访问。名单为空时，白名单模式仅允许本机。防火墙规则单独核验。' +
+    (invalid ? '<br>原名单无法读取，只有主动确认重建才会覆盖。' : a.firewall ? '<br>上次防火墙记录 · ' + esc(a.firewall) : '') + '</div>' +
+    (S.webaccNotice ? '<div class="note warn">上次提交 · ' + esc(S.webaccNotice) + '</div>' : '') +
+    '<button class="btn pri wide press" data-act="webacc-save">' + (invalid ? '重建名单' : '保存') + '</button>', val(webAccessModes[mode], invalid ? 'warn' : ''));
+}
+// 仅用于比较回读值。有效性和自锁校验由后端执行，原始输入不在浏览器里改写为其他地址。
+function webAccessEntries(entries) {
+  var seen = Object.create(null);
+  entries.forEach(function (item) {
+    var key = String(item).toLowerCase().trim().replace(/-/g, ':');
+    if (!key) return;
+    if (/^[a-f0-9:.]+$/.test(key) && key.indexOf(':') !== -1 && !/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(key)) {
+      try {
+        key = new URL('http://[' + key + ']/').hostname.slice(1, -1);
+        var m = /^::ffff:([a-f0-9]+):([a-f0-9]+)$/.exec(key);
+        if (m) {
+          var hi = parseInt(m[1], 16), lo = parseInt(m[2], 16);
+          key = [hi >> 8, hi & 255, lo >> 8, lo & 255].join('.');
+        }
+      } catch (_) {} // 较旧 WebView 不支持 URL 时仅按文本比较。
+    }
+    seen[key] = true;
+  });
+  return Object.keys(seen).sort().join(',');
+}
+function saveWebUIAccess(btn) {
+  if (api.repairBusy || api.syncBusy) { toast(errText(repairConflict()), 'warn'); return; }
+  if (webAccessBusy) { toast('访问控制正在提交', 'warn'); return; }
+  var a = S.cfg && S.cfg.webui_access, input = $('#webacc-macs');
+  if (S.cfgError || !webAccessKnown(a) || !input) { toast('请重新读取访问配置', 'warn'); return; }
+  var rebuild = a.config_valid === false;
+  if (rebuild && !IS_LOCAL) { toast('请在本机重建名单', 'warn'); return; }
+  var draft = S.webaccMode, mode = draft || (rebuild ? 'local_only' : a.mode), raw = input.value;
+  var entries = raw.split(/[\s,，;；]+/).filter(Boolean), params = { mode: mode, macs: entries.join(',') };
+  var submit = function () {
+    if (api.repairBusy || api.syncBusy) { toast(errText(repairConflict()), 'warn'); return; }
+    if (webAccessBusy || S.cfgError || S.webaccMode !== draft || input.value !== raw ||
+        $('#webacc-macs') !== input || !webAccessKnown(S.cfg.webui_access) || rebuild !== (S.cfg.webui_access.config_valid === false)) {
+      toast('访问配置已有变化，请重新核对', 'warn'); return;
+    }
+    webAccessBusy = true;
+    var result, error, observed;
+    // webui_guard.sh 最多运行 30 秒。断线后只回读，不重放写入。
+    var task = api.action('webui_access_set', params)
+      .then(function (r) { result = r; }, function (e) { error = e; })
+      .then(function () { return readAfterSettingChange(loadConfig); })
+      .then(function (c) { if (c) observed = c.webui_access; else S.cfgError = '其他设置正在变更'; }, function (e) { S.cfgError = errText(e); });
+    return busyWhile(btn, task).then(function () {
+      webAccessBusy = false;
+      var steps = result && result.steps || {}, code = error && error.body && error.body.error;
+      var known = webAccessKnown(observed) && observed.config_valid !== false;
+      var same = known && observed.mode === mode && webAccessEntries(observed.macs) === webAccessEntries(entries);
+      var msg, tone = 'warn';
+      if (error && error.status === 409 && code === 'self_lockout') {
+        msg = '这样设置会把当前设备锁在外面，请将它加入名单或在本机修改'; tone = 'err';
+      } else if (error && error.status === 409 && code === 'repair_busy') {
+        msg = '限速修复进行中，访问设置未提交';
+      } else if (error) {
+        msg = '访问设置提交未确认 · ' + errText(error);
+      } else if (known && !same) {
+        msg = '访问配置回读与请求不一致，请核对模式和名单';
+      } else if (steps.http === 'verified' && (steps.firewall === 'failed' || steps.firewall === 'partial')) {
+        msg = result.detail || ('HTTP 已核验，防火墙' + (steps.firewall === 'partial' ? '仅部分生效' : '未完整核验'));
+      } else if (same && result.status === 'verified' && steps.http === 'verified' && steps.firewall === 'verified') {
+        msg = '访问控制 · ' + webAccessModes[mode] + ' · HTTP 与防火墙已核验'; tone = 'ok';
+      } else {
+        msg = same ? '访问配置已读回，防火墙未核验' : '访问设置已提交';
+      }
+      if (!known) msg += ' · 当前状态未确认，请重新读取';
+      else if (error) msg += ' · 回读模式为' + webAccessModes[observed.mode];
+      if (same && !error && input.value === raw) clearDirtyInputs(input);
+      if ((same || !known) && S.webaccMode === draft) S.webaccMode = null;
+      S.webaccNotice = tone === 'ok' ? '' : msg;
+      if (S.page === 'settings') renderSettings(false);
+      toast(msg, tone);
+    });
+  };
+  if (!rebuild) return submit();
+  return confirmSheet('确认重建 WebUI 白名单？', '原访问配置不可读。将使用当前输入重建名单并切换为「' +
+    webAccessModes[mode] + '」。原有条目会被覆盖。', '重建名单').then(function (ok) { if (ok) return submit(); });
+}
 // 开关写入回执与配置回读是独立结果。网络故障可能发生在落盘之后，禁止重放写入或直接回拨开关。
 function saveSetting(el, action, params, label) {
+  if (api.repairBusy || api.syncBusy) {
+    if (el.hasAttribute('aria-checked')) el.setAttribute('aria-checked', String(el.getAttribute('aria-checked') !== 'true'));
+    toast(errText(repairConflict()), 'warn');
+    return;
+  }
   var alerts = action === 'alert_config_set', load = alerts ? loadAlertConfig : loadConfig;
   var wanted = (action === 'hotspot_save' ? params.autostart : params.enabled) === 'true';
   var error, result, observed, readError, sameValues = true;
-  var read = function () { return Promise.resolve(api._q).then(function () { return load(); }); };
-  var task = api.action(action, params).then(function (r) { result = r; }, function (e) { error = e; }).then(read)
-    .then(function (c) {
-      // 仅当并发写入或更晚的读取淘汰了首次回读时，再向最新代次读取一次。
-      return c === null ? read() : c;
-    }).then(function (c) {
+  var task = api.action(action, params).then(function (r) { result = r; }, function (e) { error = e; })
+    .then(function () { return readAfterSettingChange(load); }).then(function (c) {
       if (!c) { readError = '有其他设置正在变更'; return; }
       if (alerts) {
         observed = params.section === 'master' ? c.enabled : c[params.section].enabled;
@@ -1427,6 +1566,9 @@ function saveSetting(el, action, params, label) {
     if (el.hasAttribute('aria-checked')) el.setAttribute('aria-checked', readError ? 'mixed' : String(observed));
     if (alerts) paintUsage();
     if (S.page === 'settings') renderSettings(false);
+    if (action === 'quic_block_set') {
+      return presentFilterChange(filterFeedback(label + (wanted ? '开启' : '关闭'), result, error, readError ? null : observed === wanted));
+    }
     if (readError) {
       toast(label + (error ? '提交未确认' : '配置已保存') + ' · 当前状态未确认，请重新读取', 'warn');
     } else if (error) {
@@ -1479,7 +1621,7 @@ function setToggleCfg(kind, el) {
       }); return;
     case 'dnslog': return saveDNS(el, { log_queries: String(on) }, '查询日志');
     case 'dnsredact': return saveDNS(el, { log_redact: String(on) }, '日志脱敏');
-    case 'authreq': run(api.action('auth_required_set', { enabled: String(on) }).then(function () { if (S.cfg) { S.cfg.auth_required = on; S.cfg.remote_auth_required = on; } toast('已同步远程鉴权配置'); })); return;
+    case 'authreq': toast('远程访问必须配对登录', 'warn'); return;
     case 'quic': return saveSetting(el, 'quic_block_set', { enabled: String(on) }, '强制 QUIC 回落');
   }
 }
@@ -1625,40 +1767,66 @@ function bandwidthParams(auto, enabled) {
   if (![down, up, dMax, uMax].every(function (v) { return v >= 1 && v <= 10000; })) throw new Error('自适应带宽应为 1 到 10000 Mbps');
   issue = rateIssue(down, up, 'global') || rateIssue(dMax, uMax, 'global');
   if (issue) throw new Error(issue);
+  if (dMax < 5 || uMax < 2) throw new Error('自适应下行峰值不能低于 5 Mbps，上行峰值不能低于 2 Mbps');
   if (dMax < down || uMax < up) throw new Error('峰值带宽不能低于保底带宽');
   if (!(delta >= 5 && delta <= 250)) throw new Error('RTT 阈值应为 5 到 250 ms');
   // 自适应是仲裁器输入。保存与开关共用一条写请求，避免先关掉用户静态基准。
   return { autorate_enabled: 'true', down_min_mbps: down, down_max_mbps: dMax, up_min_mbps: up, up_max_mbps: uMax, rtt_delta_ms: delta };
 }
+function bandwidthConfirmed(c, auto, enabled, p) {
+  var ar = c.autorate || {};
+  if (auto) {
+    if (ar.enabled !== enabled) return false;
+    return !enabled || ['down_min_mbps', 'down_max_mbps', 'up_min_mbps', 'up_max_mbps', 'rtt_delta_ms'].every(function (k) {
+      return ar[k] === p[k];
+    });
+  }
+  if (c.global_shaper_enabled !== enabled) return false;
+  return !enabled || (ar.enabled !== true && rateToMbps(c.global_shaper_down) === rateToMbps(p.rate_down) &&
+    rateToMbps(c.global_shaper_up) === rateToMbps(p.rate_up));
+}
 var bandwidthBusy = false;
 function applyBandwidth(btn, auto, enabled) {
   var syncSwitch = function () {
-    if (btn.hasAttribute('aria-checked')) btn.setAttribute('aria-checked', String(auto ? !!(S.cfg.autorate && S.cfg.autorate.enabled) : !!S.cfg.global_shaper_enabled));
+    if (!btn.hasAttribute('aria-checked')) return;
+    var c = S.cfg || {}, active = auto ? c.autorate && c.autorate.enabled : c.global_shaper_enabled;
+    btn.setAttribute('aria-checked', !S.cfgError && typeof active === 'boolean' ? String(active) : 'mixed');
   };
+  if (api.repairBusy || api.syncBusy) { syncSwitch(); toast(errText(repairConflict()), 'warn'); return; }
   if (bandwidthBusy) { syncSwitch(); toast('带宽设置正在提交', 'warn'); return; }
   var p;
   try { p = bandwidthParams(auto, enabled); } catch (e) { syncSwitch(); toast(errText(e), 'err'); return; }
   var label = auto ? '自适应整形' : '静态整形';
   var acknowledge = enabled ? acknowledgeInputs(btn.closest('[data-foldkey]')) : null;
-  var msg, tone;
+  var msg, tone, outcome;
   bandwidthBusy = true;
   var pending = api.action(auto ? 'autorate_set' : 'global_shaper_set', p).then(function (r) {
-    var outcome = controlOutcome(r, !!(enabled && (auto || p.rate_down)), !!(enabled && (auto || p.rate_up)), cap('uplink_supported') !== false);
-    if (acknowledge) acknowledge(outcome);
+    outcome = controlOutcome(r, !!(enabled && (auto || p.rate_down)), !!(enabled && (auto || p.rate_up)), cap('uplink_supported') !== false);
     msg = controlText(outcome, label);
     tone = outcome.tone;
-    S.shaper = { tier: S.shaper && S.shaper.tier, status: r.status || '' };
+    S.shaper = { tier: S.shaper && S.shaper.tier, probe: S.shaper && S.shaper.probe, status: r.status || '' };
   }).catch(function (e) {
     var partial = e.body && e.body.status === 'partial';
     msg = label + (partial ? '未完整执行' : '提交失败') + ' · ' + errText(e);
     tone = 'err';
-    S.shaper = { tier: S.shaper && S.shaper.tier, status: partial ? 'partial' : '' };
+    S.shaper = { tier: S.shaper && S.shaper.tier, probe: S.shaper && S.shaper.probe, status: partial ? 'partial' : '' };
   }).then(function () {
     // 部分成功甚至返回错误时也可能已写入配置。读取真实值，不靠切回开关推测状态。
-    return loadConfig().catch(function () {
+    var unconfirmed = function () {
       if (!tone) tone = 'warn';
-      msg += ' · 配置刷新失败，请核对开关状态';
-    });
+      msg = (outcome && outcome.complete ? label + '已提交' : msg) + ' · 配置状态未确认，请重新读取';
+    };
+    return readAfterSettingChange(loadConfig).then(function (c) {
+      if (!c || (auto && (!c.autorate || typeof c.autorate.enabled !== 'boolean'))) {
+        S.cfgError = c ? '未返回自适应配置' : '其他设置正在变更';
+        return unconfirmed();
+      }
+      if (!outcome) return;
+      if (!bandwidthConfirmed(c, auto, enabled, p)) {
+        tone = 'warn';
+        msg = (outcome.complete ? label : msg) + ' · 配置回读与请求不一致，请核对当前设置';
+      } else if (acknowledge) acknowledge(outcome);
+    }, unconfirmed);
   });
   return busyWhile(btn, pending).then(function () {
     bandwidthBusy = false;
@@ -1694,8 +1862,8 @@ function exportRulesJson() {
   }).catch(function (e) { toast(errText(e), 'err'); });
 }
 function debugBundle(btn) {
-  btn.disabled = true; toast('正在生成诊断包（最长约 1 分钟）…');
-  api.action('debug_bundle', {}, { timeout: 90000, maxTime: 88 }).then(function (r) {
+  btn.disabled = true; toast('正在生成诊断包（最长约 2 分钟）…');
+  api.action('debug_bundle', {}).then(function (r) {
     var d = detailJSON(r), name = d.name || String(r.detail || '').split('/').pop();
     if (KSU && /^[A-Za-z0-9._-]+$/.test(name)) return shell('mkdir -p /sdcard/Download && cp ' + sq(HNC_DIR + '/exports/' + name) + ' /sdcard/Download/ && echo ok').then(function () { toast('诊断包已存到 /sdcard/Download/' + name); });
     if (!KSU && name) { downloadExport(name, '/api/exports/' + encodeURIComponent(name)); toast('诊断包已生成 · ' + name); return; }
@@ -1776,7 +1944,7 @@ function scTick() {
   }, 500);
 }
 function scDone() { SC.running = false; clearInterval(SC.timer); paintSc(); if (S.page === 'settings' && $('#sheet').dataset.kind !== 'selfcheck') renderSettings(false); }
-function scBusy(e) { return e && (e.status === 409 || (e.body && e.body.error === 'busy') || /\bbusy\b/.test(String(e.message || ''))); }
+function scBusy(e) { return !!e && (e.body ? e.body.error === 'busy' : /\bbusy\b/.test(String(e.message || ''))); }
 /* 别处(另一个窗口 / 导出时顺带)正在跑: 每 2 秒看一次, 跑完就刷新 */
 function scWaitIdle() {
   if (SC.running) return;
@@ -2746,7 +2914,7 @@ function dpvRunVerifyAction(leakOn, resync) {
     : { check_goroutineleak: '0' };
   if (resync) payload.resync = '1';
   if (typeof api === 'object' && api && typeof api.action === 'function') {
-    return api.action(DPV_RUN_ACT, payload, { timeout: 25000, maxTime: 22 }).then(function (res) {
+    return api.action(DPV_RUN_ACT, payload, resync ? undefined : { timeout: 25000, maxTime: 22 }).then(function (res) {
       if (res && typeof res === 'object') {
         // HNC-07: 修复未完全生效(重放动态带宽 / 读回核验失败)时不得静默回退成「读取成功」。
         if (resync && (res.ok === false || res.status === 'partial' || res.status === 'failed' || res.status === 'pending_sync')) {
@@ -2773,10 +2941,11 @@ function dpvRunVerifyAction(leakOn, resync) {
         }
       }
       return dpvFetchVerifyStrict(leakOn);
-    }).catch(function (actErr) {
+    }, function (actErr) {
+      if (actErr.body && actErr.body.error === 'repair_busy') throw actErr;
       if (resync) {
         return dpvFetchVerifyStrict(leakOn).then(function (norm) {
-          norm.restore_issue = { status: 'failed', detail: errText(actErr) };
+          norm.restore_issue = { status: actErr.status === 0 ? 'unknown' : 'failed', detail: errText(actErr) };
           return norm;
         }, function () {
           throw actErr;
@@ -3472,6 +3641,14 @@ function dpvSetOffloadGuardAlways() {
 }
 
 function dpvTriggerVerify(runAction, resync, isManualToggle) {
+  if (DPV_STATE.loading || S.quickRepairBusy || api.repairBusy) {
+    if (runAction && typeof toast === 'function') toast('限速核验或修复正在进行，请稍候', 'warn');
+    return Promise.resolve(DPV_STATE.lastData);
+  }
+  if (runAction && resync && (api.queuedActions || api.writeInFlight)) {
+    toast(errText(repairConflict()), 'warn');
+    return Promise.resolve(DPV_STATE.lastData);
+  }
   var mySeq = ++DPV_STATE.seq;
   var doResync = Boolean(runAction && resync);
   DPV_STATE.loading = true;
@@ -3479,6 +3656,7 @@ function dpvTriggerVerify(runAction, resync, isManualToggle) {
   DPV_STATE.guardSwitching = false;
   dpvRefreshRenderedViews();
 
+  if (doResync && typeof toast === 'function') toast('正在修复限速，最长约 3 分钟。其他修改请在完成后提交。', 'warn');
   var p = runAction
     ? dpvRunVerifyAction(DPV_STATE.leakEnabled, doResync)
     : dpvFetchVerifyStrict(DPV_STATE.leakEnabled);
@@ -3498,7 +3676,7 @@ function dpvTriggerVerify(runAction, resync, isManualToggle) {
           toast('疑似热点硬件加速绕过限速队列，请查看双路径指引或切为始终兜底', 'warn');
         } else if (doResync && norm.restore_issue) {
           toast(
-            '修复未完全生效：' + (norm.restore_issue.detail || norm.restore_issue.error || '请查看日志'),
+            (norm.restore_issue.status === 'unknown' ? '修复响应中断，当前仅重新读取状态 · ' : '修复未完全生效 · ') + (norm.restore_issue.detail || norm.restore_issue.error || '请查看日志'),
             'warn'
           );
         } else if (norm.reason_code === 'pending_sync' || norm.reason_code === 'baseline' || !norm.hotspot_active || norm.summary.unavailable_count > 0 || norm.verdict === 'fail' || norm.verdict === 'warn') {
@@ -3667,7 +3845,9 @@ function setVaultExport(btn) {
 function setVaultParseBundle(txt) {
   var s = String(txt || '').trim();
   if (!s) throw new Error('请先选择备份 JSON 文件或粘贴快照内容');
-  if (s.length > 4 * 1024 * 1024) throw new Error('备份文件超过 4 MB 上限');
+  if (s.length > 4 * 1024 * 1024 || (typeof Blob !== 'undefined' && new Blob([s]).size > 4 * 1024 * 1024)) {
+    throw new Error('备份文件超过 4 MiB 上限');
+  }
   var parsed;
   try { parsed = JSON.parse(s); } catch (e) { throw new Error('备份 JSON 语法错误：' + e.message); }
   if (!parsed || typeof parsed !== 'object' || !parsed.files || typeof parsed.files !== 'object') {
@@ -3690,6 +3870,15 @@ function backupWarnings(res) {
   if (res.dataplane_reloaded !== true) append('网络规则重载未确认，请核对设备状态');
   return notes.join(' · ');
 }
+function setVaultRefresh() {
+  return Promise.all([
+    typeof loadSettingsData === 'function' ? loadSettingsData().catch(function () { return false; }) : null,
+    typeof globalRefresh === 'function' ? globalRefresh().catch(function () { return false; }) : null,
+    typeof v6LoadCockpitAll === 'function' ? v6LoadCockpitAll().catch(function () { return false; }) : null
+  ]).then(function (results) {
+    return results.indexOf(false) < 0 && !S.cfgError && !S.alertCfgError;
+  });
+}
 function setVaultConfirmAndRestore(parsed, srcLabel) {
   var cnt = num(parsed.file_count, Object.keys(parsed.files || {}).length);
   var sha = String(parsed.sha256 || '');
@@ -3704,18 +3893,15 @@ function setVaultConfirmAndRestore(parsed, srcLabel) {
     { safe: false }
   ).then(function (ok) {
     if (!ok) return false;
-    return api.post('/api/backup', parsed, { timeout: 60000, maxTime: 58 }).then(function (res) {
+    return api.post('/api/backup', parsed).then(function (res) {
       if (!res || res.ok !== true || !Number.isInteger(res.restored_count) || res.restored_count < 0) {
         throw new Error(res && res.error || '未收到完整的恢复结果，请核对配置');
       }
       var restoredCnt = res.restored_count, warning = backupWarnings(res);
       setVaultSyncMeta(res.sha256 || sha, cnt, restoredCnt);
       SET_VAULT.lastWarning = warning;
-      return Promise.all([
-        typeof loadSettingsData === 'function' ? loadSettingsData().catch(function () { return false; }) : null,
-        typeof globalRefresh === 'function' ? globalRefresh().catch(function () { return false; }) : null
-      ]).then(function (results) {
-        if (results.indexOf(false) >= 0) SET_VAULT.lastWarning = [warning, '状态刷新失败，请重试'].filter(Boolean).join(' · ');
+      return setVaultRefresh().then(function (fresh) {
+        if (!fresh) SET_VAULT.lastWarning = [warning, '状态刷新失败，请重试'].filter(Boolean).join(' · ');
         if (S.page === 'settings') renderSettings(false);
         var msg = '已恢复 ' + restoredCnt + ' 项配置';
         if (SET_VAULT.lastWarning) toast(msg + ' · ' + SET_VAULT.lastWarning, 'warn');
@@ -3723,8 +3909,17 @@ function setVaultConfirmAndRestore(parsed, srcLabel) {
         return true;
       });
     }).catch(function (e) {
-      toast('恢复整机配置失败：' + errText(e), 'err');
-      return false;
+      if (e.status >= 400 && e.status < 500) {
+        toast('恢复请求被拒绝 · ' + errText(e), 'err');
+        return false;
+      }
+      // 写入可能早于断连或超时完成。只读取状态，不重复覆盖整机配置。
+      return setVaultRefresh().then(function (fresh) {
+        SET_VAULT.lastWarning = '配置恢复结果未确认 · ' + (fresh ? '已重新读取，请核对当前配置' : '状态刷新失败，请重新读取');
+        if (S.page === 'settings') renderSettings(false);
+        toast(SET_VAULT.lastWarning + ' · ' + errText(e), 'err');
+        return false;
+      });
     });
   });
 }
@@ -3767,11 +3962,11 @@ function setVaultBindGlobalDelegate() {
   });
   document.addEventListener('change', function (ev) {
     var fi = ev.target;
-    if (!fi || fi.id !== 'set-vault-file') return;
+    if (!fi || (fi.id !== 'set-vault-file' && fi.id !== 'v6-backup-file')) return;
     var file = fi.files && fi.files[0];
     if (!file) return;
     if (file.size > 4 * 1024 * 1024) {
-      toast('备份文件超过 4 MB 上限', 'err');
+      toast('备份文件超过 4 MiB 上限', 'err');
       fi.value = '';
       return;
     }

@@ -176,6 +176,74 @@ func labMedianRTT(t *testing.T, loss bool) time.Duration {
 	return times[len(times)/2]
 }
 
+// 真正从上游网络空间穿过 FORWARD。网关到客户端与客户端在同一子网，
+// 全量重放后该流量会进入 1:fffe 局域网直通类，不可用来证明公网限速。
+func TestHTTPTCUpstream(t *testing.T) {
+	requireHTTPLab(t)
+	mode := os.Getenv("HNC_LAB_TEST")
+	if mode == "" {
+		t.Skip("helper")
+	}
+	ips, err := net.InterfaceByName("remote0")
+	if err != nil || ips == nil {
+		t.Fatal("not in isolated upstream namespace")
+	}
+	var value float64
+	switch mode {
+	case "rtt", "loss":
+		value = float64(labMedianRTT(t, mode == "loss"))
+	case "down":
+		value = labTransfer(t, 'D', 768<<10)
+	case "up":
+		value = labTransfer(t, 'U', 512<<10)
+	default:
+		t.Fatal("unrecognized lab mode")
+	}
+	fmt.Printf("UPSTREAM_RESULT %.9f\n", value)
+}
+
+func labWAN(t *testing.T, ctx context.Context, kind string) float64 {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, "ip", "netns", "exec", "upstream", "/lab.test", "-test.v", "-test.run", "^TestHTTPTCUpstream$", "-test.timeout", "38s")
+	cmd.Env = append(os.Environ(), "HNC_LAB_TEST="+kind)
+	raw, err := cmd.CombinedOutput()
+	t.Logf("WAN %s: %s", kind, raw)
+	if err != nil {
+		t.Fatalf("WAN %s failed: %v", kind, err)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		var value float64
+		if n, e := fmt.Sscanf(line, "UPSTREAM_RESULT %f", &value); n == 1 && e == nil {
+			return value
+		}
+	}
+	t.Fatal("missing WAN result")
+	return 0
+}
+
+func labLANClass(t *testing.T, ctx context.Context) uint64 {
+	t.Helper()
+	raw, err := exec.CommandContext(ctx, "tc", "-s", "class", "show", "dev", "wlan2").CombinedOutput()
+	if err != nil {
+		t.Fatal("LAN class dump", err)
+	}
+	found := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "class ") {
+			found = strings.HasPrefix(line, "class htb 1:fffe parent 1:1 ")
+		}
+		if !found {
+			continue
+		}
+		var n uint64
+		if count, err := fmt.Sscanf(strings.TrimSpace(line), "Sent %d bytes", &n); count == 1 && err == nil {
+			return n
+		}
+	}
+	t.Fatal("LAN class counters not found")
+	return 0
+}
+
 func TestHTTPTCKernel(t *testing.T) {
 	requireHTTPLab(t)
 	dir := os.Getenv("HNC_DIR")
@@ -244,6 +312,30 @@ func TestHTTPTCKernel(t *testing.T) {
 		}
 		return a
 	}
+	refreshDevices := func(raw string) {
+		t.Helper()
+		writeFileT(t, filepath.Join(dir, "data", "devices.json"), raw)
+	}
+	const live = `{"02:5a:00:00:00:05":{"mac":"02:5a:00:00:00:05","ip":"192.168.43.5","iface":"wlan2","online":true}}`
+	restore := func(count int) {
+		t.Helper()
+		var res struct {
+			OK     bool                  `json:"ok"`
+			Report V6NativeRestoreReport `json:"report"`
+		}
+		request("/api/v6/native_subtrees", []byte(`{"action":"full_restore"}`), &res)
+		t.Logf("RESTORE %+v", res)
+		if !res.OK || !res.Report.Complete || !res.Report.FirewallUpdated || len(res.Report.Warnings) > 0 || res.Report.DevicesRestored != count {
+			t.Fatalf("unexpected full replay %+v", res)
+		}
+		var got struct {
+			Last V6NativeRestoreReport `json:"last_restore"`
+		}
+		request("/api/v6/native_subtrees", nil, &got)
+		if !got.Last.Complete || got.Last.RestoredAtMs != res.Report.RestoredAtMs || got.Last.DevicesRestored != count {
+			t.Fatalf("stale receipt %+v", got)
+		}
+	}
 	inspect := func(want string) DataplaneDeviceEntry {
 		t.Helper()
 		var r DataplaneVerifyReport
@@ -285,19 +377,35 @@ func TestHTTPTCKernel(t *testing.T) {
 		}
 	}
 	forward(false)
-	base := labMedianRTT(t, false)
-	freeDown := labTransfer(t, 'D', 512<<10)
-	freeUp := labTransfer(t, 'U', 512<<10)
+	rtt := func() time.Duration { return time.Duration(labWAN(t, ctx, "rtt")) }
+	base := rtt()
+	freeDown := labWAN(t, ctx, "down")
+	freeUp := labWAN(t, ctx, "up")
 	if freeDown < 4 || freeUp < 2 {
 		t.Fatalf("baseline insufficient %.3f/%.3f", freeDown, freeUp)
 	}
 	act("rule_set", "rate_down", "2mbit", "rate_up", "1mbit")
+	// 直接重放两次，覆盖 HTTP 互斥、持久化重建及跨栈重复提交。
+	restore(1)
+	restore(1)
 	d := inspect("idle")
 	if d.DownKernelCeilKbps != 2000 || d.UpKernelCeilKbps != 1000 || d.ReasonCode != "baseline" {
 		t.Fatalf("wrong rate or baseline %+v", d)
 	}
-	down := labTransfer(t, 'D', 768<<10)
-	up := labTransfer(t, 'U', 512<<10)
+	beforeLAN := labLANClass(t, ctx)
+	if rate := labTransfer(t, 'D', 768<<10); rate < 4 {
+		t.Fatalf("LAN pass-through throttled %.3f", rate)
+	}
+	afterLAN := labLANClass(t, ctx)
+	if afterLAN < beforeLAN+768<<10 {
+		t.Fatalf("LAN bypass counters before=%d after=%d", beforeLAN, afterLAN)
+	}
+	t.Logf("LAN direct 1:fffe bytes=%d", afterLAN-beforeLAN)
+	down := labWAN(t, ctx, "down")
+	up := labWAN(t, ctx, "up")
+	if n := labLANClass(t, ctx); n != afterLAN {
+		t.Fatalf("WAN entered LAN bypass: before=%d after=%d", afterLAN, n)
+	}
 	if down < 1.4 || down > 2.3 || up < .7 || up > 1.15 {
 		t.Fatalf("rates outside delivered bounds %.3f/%.3f", down, up)
 	}
@@ -307,18 +415,18 @@ func TestHTTPTCKernel(t *testing.T) {
 	}
 	act("delay_set", "delay_ms", "101", "jitter_ms", "0", "loss_pct", "0")
 	inspect("idle")
-	added := labMedianRTT(t, false) - base
+	added := rtt() - base
 	if added < 85*time.Millisecond || added > 145*time.Millisecond {
 		t.Fatalf("target 101ms additional RTT, observed %v", added)
 	}
 	act("delay_set", "delay_ms", "120", "jitter_ms", "15", "loss_pct", "0")
 	inspect("idle")
-	if med := labMedianRTT(t, false) - base; med < 70*time.Millisecond || med > 180*time.Millisecond {
+	if med := rtt() - base; med < 70*time.Millisecond || med > 180*time.Millisecond {
 		t.Fatalf("jitter median %v", med)
 	}
 	act("delay_set", "delay_ms", "0", "jitter_ms", "0", "loss_pct", "100")
 	inspect("idle")
-	labMedianRTT(t, true)
+	labWAN(t, ctx, "loss")
 	if r := act("rule_sqm", "enabled", "true"); r.Status != actionStatusPendingSync {
 		t.Fatalf("SQM should wait: %+v", r)
 	}
@@ -337,15 +445,15 @@ func TestHTTPTCKernel(t *testing.T) {
 		}
 	}
 	inspect("idle")
-	if med := labMedianRTT(t, false) - base; med > 40*time.Millisecond {
+	if med := rtt() - base; med > 40*time.Millisecond {
 		t.Fatalf("RTT did not recover: %v", med)
 	}
 	act("rule_sqm", "enabled", "false")
 	act("rule_clear")
-	if after := labTransfer(t, 'D', 512<<10); after < 4 {
+	if after := labWAN(t, ctx, "down"); after < 4 {
 		t.Fatalf("stale download rate %.3f", after)
 	}
-	if after := labTransfer(t, 'U', 512<<10); after < 2 {
+	if after := labWAN(t, ctx, "up"); after < 2 {
 		t.Fatalf("stale upload rate %.3f", after)
 	}
 	var r DataplaneVerifyReport
@@ -353,9 +461,20 @@ func TestHTTPTCKernel(t *testing.T) {
 	if !r.OK || len(r.Devices) != 0 || r.Summary.OverallStatus != "ok" {
 		t.Fatalf("still controlled: %+v", r)
 	}
+	refreshDevices(live)
 	if a := act("bl_add"); a.Steps["v4_block"] != "verified" || a.Steps["v6_block"] != "verified" {
 		t.Fatal("firewall did not verify both stacks", a)
 	}
+	forward(true)
+	// 设备清单在来宾内受控更新。旧租约由另一 MAC 接手时，不得沿用旧的按地址封禁。
+	refreshDevices(`{"02:5a:00:00:00:05":{"ip":"192.168.43.5","iface":"wlan2","online":false},"02:5a:00:00:00:06":{"ip":"192.168.43.5","iface":"wlan2","online":true}}`)
+	restore(0)
+	rows, e := exec.CommandContext(ctx, "iptables", "-t", "filter", "-S", "HNC_CTRL").CombinedOutput()
+	if e != nil || bytes.Contains(rows, []byte("192.168.43.5")) || !strings.Contains(strings.ToLower(string(rows)), labMAC) {
+		t.Fatalf("stale or missing MAC-only block: %s %v", rows, e)
+	}
+	refreshDevices(live)
+	restore(0)
 	forward(true)
 	act("bl_del")
 	forward(false)

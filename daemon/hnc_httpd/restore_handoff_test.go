@@ -121,7 +121,7 @@ func TestRestoreRepairPartial(t *testing.T) {
 			}
 			hnc07HookArbiter(s.shaperArbiter(), k, fail)
 			hnc07FakeTCManager(t, dir, rc)
-			if err := os.WriteFile(filepath.Join(dir, "bin", "hnc_offload_guard.sh"), []byte(fmt.Sprintf("echo guard\nexit %d\n", offload)), 0755); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, "bin", "hnc_offload_guard.sh"), []byte(repairGuardReceipt620(hnc07Down)+fmt.Sprintf("exit %d\n", offload)), 0755); err != nil {
 				t.Fatal(err)
 			}
 			resp, handled := dispatchDataplaneVerifyAction(s, "dataplane_verify_run", map[string]string{"resync": "1"})

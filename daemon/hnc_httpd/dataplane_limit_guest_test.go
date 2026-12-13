@@ -90,6 +90,12 @@ func TestLimitIsolatedKernel(t *testing.T) {
 		}
 		runTCBatchGuest(t, dir, idx, show)
 		runLANFastlaneGuest(t, dir, idx, show)
+		func() {
+			prev := nativeIptCmdRunner
+			nativeIptCmdRunner = ipt
+			defer func() { nativeIptCmdRunner = prev }()
+			runTun0Guest(t, dir, idx)
+		}()
 	}
 	for _, pair := range [][2]string{{"10", "2"}, {"10", "0"}, {"0", "2"}, {"20", "5"}, {"0", "0"}} {
 		var result limitNativeResult
@@ -421,4 +427,231 @@ func runLANFastlaneGuest(t *testing.T, dir string, idx int, show func(string) st
 		t.Fatal(e)
 	}
 	t.Log("LAN private pairs 4 -> 4 (0 writes) -> 1 -> 0, same pref preserved; injected FW denial rolled back new class")
+}
+
+// 这里使用真实 ip、iptables、iptables-restore。设备拓扑由专用来宾中的
+// wlan2 和 tun0 提供，网关与 VPN 名和用户手机无关。
+func runTun0Guest(t *testing.T, dir string, idx int) {
+	t.Helper()
+	execLine := func(line string) string {
+		t.Helper()
+		f := strings.Fields(line)
+		raw, e := exec.Command(f[0], f[1:]...).CombinedOutput()
+		if e != nil {
+			t.Fatalf("%s: %v %s", line, e, raw)
+		}
+		return string(raw)
+	}
+	release, err := acquireNativeDataplaneLock(dir, "guest_tun0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	execLine("ip link add tun0 type dummy")
+	execLine("ip link set tun0 up")
+	execLine("ip -4 rule add pref 8960 to 192.168.43.0/24 lookup main")
+	execLine("iptables -t mangle -N HNC_TUN_GUARD_BACKUP")
+	ap := V6IfaceProbeInput{Name: "wlan2", Ifindex: idx, OperUp: true, Carrier: true, MTU: 1500, IPv4CIDRs: []string{"192.168.43.1/24"}}
+	tun := V6IfaceProbeInput{Name: "tun0", OperUp: true, Carrier: true, MTU: 1400}
+	snapshot := func() (V6MultiIfaceSnapshot, []string) {
+		return analyzeMultiInterfacesWithLiveRulesDetail([]V6IfaceProbeInput{ap, tun}, "wlan2")
+	}
+	// 旧版 TCPMSS 与网关规则共用一条链，第二个跳转被内核拒绝。
+	old, _ := snapshot()
+	for i, line := range old.Tun0Guard.MangleGuardRules {
+		old.Tun0Guard.MangleGuardRules[i] = strings.Replace(line, v6Tun0LocalChainName, v6Tun0GuardChainName, 1)
+	}
+	if e := execTun0IptRestoreOS(BuildTun0GuardRestoreSnippet(old.Tun0Guard)); e != nil {
+		t.Fatal(e)
+	}
+	execLine("iptables -t mangle -I FORWARD 1 -j HNC_TUN_GUARD")
+	if out, e := execTun0IptCmdOS("-t", "mangle", "-I", "PREROUTING", "1", "-j", "HNC_TUN_GUARD"); e != nil {
+		t.Logf("legacy TCPMSS PREROUTING rejected: %s", out)
+	}
+	apply := func() {
+		t.Helper()
+		snap, live := snapshot()
+		if e := syncTun0GuardDataplane(dir, &snap, live, false); e != nil || snap.Tun0Guard.LoopRiskDetected {
+			t.Fatalf("guard %v: %s\n%s\n%v", e, execLine("ip -4 rule show"), execLine("iptables -t mangle -S"), snap.Tun0Guard)
+		}
+	}
+	apply()
+	before := execLine("iptables -t mangle -S")
+	t.Logf("migrated VPN rules:\n%s", before)
+	if !strings.Contains(before, "-A FORWARD -j HNC_TUN_GUARD\n") || !strings.Contains(before, "-A PREROUTING -j HNC_TUN_LOCAL\n") || strings.Contains(before, "-A PREROUTING -j HNC_TUN_GUARD\n") {
+		t.Fatal("wrong hooks")
+	}
+	apply()
+	if execLine("iptables -t mangle -S") != before {
+		t.Fatal("non-idempotent hooks")
+	}
+	execLine("iptables -t mangle -D PREROUTING -j HNC_TUN_LOCAL")
+	apply()
+	if execLine("iptables -t mangle -S") != before {
+		t.Fatal("hook not recovered")
+	}
+	if err := cleanupTun0Locked(dir); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(execLine("ip -4 rule show"), "192.168.43.0/24") ||
+		!strings.Contains(execLine("iptables -t mangle -S"), "-N HNC_TUN_GUARD_BACKUP\n") {
+		t.Fatal("unowned rule or similarly named chain removed")
+	}
+	execLine("ip -4 rule del pref 8960 to 192.168.43.0/24 lookup main")
+	execLine("ip -4 rule add pref 8960 to 10.123.0.0/16 lookup main")
+	apply()
+	rules := execLine("ip -4 rule show")
+	t.Logf("owned and external ip rules:\n%s", rules)
+	if !strings.Contains(rules, "8961:") || !strings.Contains(rules, "192.168.43.0/24") {
+		t.Fatal("reserved slot not avoided")
+	}
+	if cli := os.Getenv("HNC_TUN0_CLI"); cli != "" {
+		release()
+		runTun0MaintenanceGuest(t, dir, cli)
+	} else if e := cleanupTun0Locked(dir); e != nil {
+		t.Fatal(e)
+	}
+	rules = execLine("ip -4 rule show")
+	if strings.Contains(rules, "192.168.43.0/24") || !strings.Contains(rules, "10.123.0.0/16") {
+		t.Fatalf("incorrect cleanup: %s", rules)
+	}
+	if scripts := os.Getenv("HNC_TUN0_SCRIPTS"); scripts != "" {
+		release()
+		runTun0WorkflowGuest(t, scripts, snapshot, execLine)
+	} else {
+		execLine("ip link del tun0")
+	}
+	execLine("ip -4 rule del pref 8960 to 10.123.0.0/16 lookup main")
+	execLine("iptables -t mangle -X HNC_TUN_GUARD_BACKUP")
+	t.Log("partial 6.1.x migration, hook recovery, duplicate suppression and selective policy routing cleanup passed")
+}
+
+// 在来宾配置 HNC_TUN0_CLI 为同源码的 Linux 二进制后，确认停机工具既不与
+// 存活 HTTPD 抢占，也不因升级事务损坏而在清理之前执行配置恢复。
+func runTun0MaintenanceGuest(t *testing.T, dir, cli string) {
+	t.Helper()
+	rules := filepath.Join(dir, "data", "rules.json")
+	prior, e := os.ReadFile(rules)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(rules, []byte("{"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	defer func() {
+		if e := os.WriteFile(rules, prior, 0600); e != nil {
+			t.Error(e)
+		}
+	}()
+	ledger := filepath.Join(dir, "run", tun0OwnershipName)
+	saved, e := os.ReadFile(ledger)
+	if e != nil {
+		t.Fatal(e)
+	}
+	launch := func(want int, more ...string) {
+		t.Helper()
+		args := append([]string{"-hnc-dir", dir, "-cleanup-tun0"}, more...)
+		cmd := exec.Command(cli, args...)
+		out, err := cmd.Output()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != want {
+			if x, ok := err.(*exec.ExitError); ok {
+				t.Logf("stderr=%s", x.Stderr)
+			}
+			t.Fatalf("%v: want rc=%d got %s, %v", args, want, out, err)
+		}
+		if want != 0 {
+			if b, e := os.ReadFile(ledger); e != nil || string(b) != string(saved) {
+				t.Fatalf("failed call mutated ownership %s: %v", b, e)
+			}
+		} else if strings.TrimSpace(string(out)) != "HNC_TUN0=verified" || tun0CleanupNeeded(dir) {
+			t.Fatalf("false or incomplete CLI confirmation: %s", out)
+		}
+		if b, e := os.ReadFile(rules); e != nil || string(b) != "{" {
+			t.Fatalf("maintenance repaired config: %s %v", b, e)
+		}
+	}
+	launch(65, "-recover-backup")
+	launch(65, "-rescue-run")
+	fd, e := os.OpenFile(filepath.Join(dir, "run", "httpd.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e := syscall.Flock(int(fd.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
+		fd.Close()
+		t.Fatal(e)
+	}
+	launch(75)
+	if e := fd.Close(); e != nil {
+		t.Fatal(e)
+	}
+	launch(0)
+	t.Log("real cleanup-tun0 command passed incompatible flags, singleton exclusion, verified release and corrupt config isolation")
+}
+
+// 单独安装最小清理运行目录，避免让其他测试的设备 HTB 树进入清理范围。
+// 脚本、维护二进制、策略路由和 xtables 都是真实组件。
+func runTun0WorkflowGuest(t *testing.T, scripts string, snapshot func() (V6MultiIfaceSnapshot, []string), execLine func(string) string) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range []string{"run", "data", "logs", "bin", "daemon/hnc_httpd"} {
+		if e := os.MkdirAll(filepath.Join(dir, name), 0700); e != nil {
+			t.Fatal(e)
+		}
+	}
+	install := func(source, relative string) {
+		t.Helper()
+		if out, e := exec.Command("cp", source, filepath.Join(dir, relative)).CombinedOutput(); e != nil {
+			t.Fatalf("install %s: %s %v", relative, out, e)
+		}
+	}
+	for _, name := range []string{"cleanup.sh", "hnc_env.sh", "hnc_proc.sh", "tc_ownership.sh", "hnc_iptables_lifecycle.sh"} {
+		install(filepath.Join(scripts, name), "bin/"+name)
+	}
+	install(os.Getenv("HNC_TUN0_CLI"), "daemon/hnc_httpd/hnc_httpd")
+	apply := func() {
+		t.Helper()
+		unlock, e := acquireNativeDataplaneLock(dir, "guest_tun0_workflow")
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer unlock()
+		p, lines := snapshot()
+		if e := syncTun0GuardDataplane(dir, &p, lines, false); e != nil {
+			t.Fatal(e)
+		}
+		if !tun0CleanupNeeded(dir) || !strings.Contains(execLine("ip -4 rule show"), "8961:") {
+			t.Fatal("missing rule before cleanup")
+		}
+	}
+	check := func(step string) {
+		t.Helper()
+		rules, table := execLine("ip -4 rule show"), execLine("iptables -t mangle -S")
+		if strings.Contains(rules, "8961:") || !strings.Contains(rules, "10.123.0.0/16") || strings.Contains(table, "HNC_TUN_GUARD\n") || strings.Contains(table, "HNC_TUN_LOCAL") || !strings.Contains(table, "-N HNC_TUN_GUARD_BACKUP\n") || tun0CleanupNeeded(dir) {
+			t.Fatalf("%s left unexpected state: %s %s", step, rules, table)
+		}
+		t.Logf("verified guest %s cleanup and retained external route and chain", step)
+	}
+	logs := func() string { b, _ := os.ReadFile(filepath.Join(dir, "logs", "service.log")); return string(b) }
+	apply()
+	cmd := exec.Command("sh", filepath.Join(dir, "bin", "cleanup.sh"), "rules")
+	cmd.Env = append(os.Environ(), "HNC_DIR="+dir)
+	if out, e := cmd.CombinedOutput(); e != nil || strings.TrimSpace(string(out)) != "HNC_CLEANUP=verified" {
+		t.Fatalf("shell and command cleanup: %v %s %s", e, out, logs())
+	}
+	check("shell and maintenance command")
+	apply()
+	if r := actionCleanupRules(dir); !r.OK || r.Status != actionStatusVerified {
+		t.Fatalf("HTTPD handoff: %+v %s", r, logs())
+	}
+	check("HTTPD handoff")
+	// 清理冷却与 VPN 退出是两个独立场景。用新一轮主动恢复后的台账验证实际隧道退出。
+	if e := os.Remove(filepath.Join(dir, "run", "cleanup_rules.marker")); e != nil {
+		t.Fatal(e)
+	}
+	apply()
+	execLine("ip link del tun0")
+	if e := retryTun0Cleanup(dir, nil); e != nil {
+		t.Fatal(e)
+	}
+	check("VPN exit")
 }

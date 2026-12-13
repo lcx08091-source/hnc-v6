@@ -90,16 +90,8 @@ func isProtectedMAC(hncDir, mac string) bool {
 // 活跃时读 /sys/class/net/<iface>/address
 // 任何一步失败返 "" (caller 会 fail-open)
 func readHotspotIfaceMAC(hncDir string) string {
-	stateBytes, err := os.ReadFile(filepath.Join(hncDir, "run", "hnc_state"))
-	if err != nil {
-		return ""
-	}
-	state := strings.TrimSpace(string(stateBytes))
-	if !strings.HasPrefix(state, "ACTIVE:") {
-		return ""
-	}
-	iface := strings.TrimSpace(strings.TrimPrefix(state, "ACTIVE:"))
-	if !isValidHotspotIfaceName(iface) {
+	iface := readHotspotIfaceName(hncDir)
+	if iface == "" {
 		return ""
 	}
 	macBytes, err := os.ReadFile("/sys/class/net/" + iface + "/address")
@@ -228,6 +220,9 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !prepareControlResponse(w, req.Action) {
+		return
+	}
 	// DPI 规则包有独立的跨进程锁和总时限；慢速下载不应阻塞限速和撤销。
 	if req.Action == "dpi_rules_update" {
 		resp, handled := simInterceptAction(s, req.Action, req.Params)
@@ -254,7 +249,8 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// v5.40.0 T2.9: 纯只读数据面自检(不带 resync/repair 参数时)在全局写锁 actionMu 外执行, 避免阻塞控制操作
-	if req.Action == "dataplane_verify_run" && !dpParamTruthy(req.Params["resync"]) && !dpParamTruthy(req.Params["repair"]) {
+	manualRepair := req.Action == "dataplane_verify_run" && wantsDPRepair(req.Params)
+	if req.Action == "dataplane_verify_run" && !manualRepair {
 		if resp, ok := dispatchDPVerifyContext(r.Context(), s, req.Action, req.Params); ok {
 			st := http.StatusOK
 			if !resp.OK {
@@ -288,10 +284,7 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 	// 避免阻塞后台 autorate 与其他实时设备控制按钮长达 90 秒。
 	if req.Action == "debug_bundle" {
 		resp := runDebugBundleIsolated(s.hncDir)
-		st := http.StatusOK
-		if !resp.OK {
-			st = http.StatusInternalServerError
-		}
+		st := actionHTTPStatus(resp)
 		auditLog(s.hncDir, tid, req.Action, redactSensitive(req.Params),
 			map[bool]string{true: "ok", false: "error"}[resp.OK], resp.Error+resp.Detail)
 		writeActionResp(w, st, resp)
@@ -305,7 +298,11 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 	// they rely on each JSON file's atomic tmp+rename publish (see
 	// buildDevicesPayload), so a slow action cannot freeze the whole UI.
 	waitStart := time.Now()
-	if !s.lockActionForHTTP(w, r) {
+	if manualRepair {
+		if !s.lockRepairForHTTP(w, r) {
+			return
+		}
+	} else if !s.lockActionForHTTP(w, r) {
 		return
 	}
 	waited := time.Since(waitStart)
@@ -314,6 +311,9 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := func() actionResp {
 		defer s.actionMu.Unlock()
+		if manualRepair {
+			defer s.manualRepair.Store(false)
+		}
 		return dispatchAction(s, req.Action, req.Params, tid == "loopback" || isLoopbackRequest(r))
 	}()
 	if resp.OK {
@@ -1020,7 +1020,8 @@ func applyBlacklistAction(dir, mac string, blocked bool) actionResp {
 	if useNativeDataplane(dir) {
 		res = tryNativeBlacklistSetEx(dir, mac, blocked)
 		if res.OK {
-			return blacklistResp(dir, mac, blocked, detail, res.Commit, true)
+			r := blacklistResp(dir, mac, blocked, detail, res.Commit, true)
+			return confirmBlacklistAction(dir, mac, blocked, r)
 		}
 		// 已有补偿任务时不再并行用脚本覆盖同一份规则。
 		if res.Partial {
@@ -1038,18 +1039,40 @@ func applyBlacklistAction(dir, mac string, blocked bool) actionResp {
 		return r
 	}
 	r := blacklistResp(dir, mac, blocked, detail, fwCommitResult{}, false)
-	if res.RolledBack {
-		// 已知原生提交失败时，脚本退出码无法证明回退成功。
-		stored, err := storedBlacklistIntent(dir, mac)
-		if r.Status != actionStatusVerified || err != nil || stored != blocked {
-			r.OK = false
-			r.Status, r.Error, r.Detail = actionStatusPartial, "partial", "firewall fallback not confirmed in rules and kernel"
-			for k, v := range res.Commit.steps() {
-				r = r.withStep("native_"+k, v)
-			}
+	need6, _ := fwV6Needed(dir)
+	want := "BLOCKLIST=applied action=" + op + " v6="
+	ack := lastLine(out)
+	if ack != want+"1" && (need6 || ack != want+"0") {
+		r.OK = false
+		r.Status, r.Error, r.Detail = actionStatusPartial, "partial", "设备过滤脚本未确认本次操作及所需协议栈"
+		r = r.withStep("script", actionStepUnknown)
+	} else {
+		r = r.withStep("script", actionStepVerified)
+	}
+	// 首次建链与原生回退都必须有回执、配置和内核三层证据。
+	if r.Status == actionStatusApplied {
+		r.OK = false
+		r.Status, r.Error, r.Detail = actionStatusPartial, "partial", "设备过滤脚本已返回，内核读回未确认"
+	}
+	if res.RolledBack && !r.OK {
+		for k, v := range res.Commit.steps() {
+			r = r.withStep("native_"+k, v)
 		}
 	}
-	return r
+	return confirmBlacklistAction(dir, mac, blocked, r)
+}
+
+func confirmBlacklistAction(dir, mac string, blocked bool, r actionResp) actionResp {
+	stored, err := storedBlacklistIntent(dir, mac)
+	if err == nil && stored == blocked {
+		return r.withStep("rules", actionStepVerified)
+	}
+	r.OK = false
+	r.Status, r.Error, r.Detail = actionStatusPartial, "partial", "黑名单持久化未确认，请刷新设备状态"
+	if err != nil {
+		return r.withStep("rules", actionStepUnknown)
+	}
+	return r.withStep("rules", actionStepFailed)
 }
 
 // blacklistStackState 单个协议栈的读回结论: 拉黑要「链已挂接 + 全量阻断」, 解封要「不再被全量阻断」。
@@ -1197,7 +1220,9 @@ const (
 var debugBundleMu sync.Mutex
 
 func runDebugBundleIsolated(hncDir string) actionResp {
-	debugBundleMu.Lock()
+	if !debugBundleMu.TryLock() {
+		return actionResp{Error: "conflict", Detail: "诊断包仍在生成中，本次请求未执行"}
+	}
 	defer debugBundleMu.Unlock()
 	return actionDebugBundle(hncDir)
 }
@@ -1247,7 +1272,13 @@ func runBinInnerContext(parent context.Context, hncDir, script string, args ...s
 	// rc3 修 N-7: 按 script 分级超时. cleanup / hotspot 整条链耗时 30s+,
 	// 默认 10s 会在高负载下误杀 (比如并发 apply 多台设备时)
 	timeoutSec := execTimeoutSec
+	limit := commandTextLimit
 	switch script {
+	case "tc_manager.sh":
+		if len(args) > 0 && args[0] == "restore" {
+			// 与守护进程冷重放相同的边界。保留末行回执，超出上限视为无法核验。
+			timeoutSec, limit = 80, 64<<10
+		}
 	case "cleanup.sh":
 		timeoutSec = 60
 	case "hotspot_autostart.sh":
@@ -1261,33 +1292,22 @@ func runBinInnerContext(parent context.Context, hncDir, script string, args ...s
 		timeoutSec = 30
 	case "webui_guard.sh": // v5.22: 白名单最多 32 条 × v4/v6 每条一次 exec
 		timeoutSec = 30
-	case "encdns_sync.sh": // v5.21: strict 档数百条 iptables 规则(每条一次 exec)
+	case "encdns_sync.sh", "connblock_sync.sh": // 按规则和协议栈同步，旧设备逐条调用
 		timeoutSec = 60
 	case "hnc_offload_guard.sh": // v5.18: apply 含 check_offload 5s 采样 + hotspotd IPC
 		timeoutSec = 25
+		if len(args) > 0 && args[0] == "apply" {
+			limit = 4096
+		}
 	case "json_doctor.sh":
 		timeoutSec = 20
 	}
-	return execHelper(parent, hncDir, script, args, true, timeoutSec, commandTextLimit)
+	return execHelper(parent, hncDir, script, args, true, timeoutSec, limit)
 }
 
-// actionDPIRebind · v5.3.0-rc17
-// Manually restart the passive DPI guard/capture path.  This is intentionally
-// low-risk: hnc_dpid is observe-only and does not touch tc/iptables.
+// 等待运行中的采集器确认本轮接口与进程身份。此回执不证明有可见流量。
 func actionDPIRebind(hncDir string, p map[string]string) actionResp {
-	iface := strings.TrimSpace(p["iface"])
-	args := []string{}
-	if iface != "" {
-		if !isValidHotspotIfaceName(iface) {
-			return actionResp{OK: false, Error: "bad params", Detail: "invalid iface"}
-		}
-		args = append(args, iface)
-	}
-	rc, out := runBin(hncDir, "dpi_rebind.sh", args...)
-	if rc != 0 {
-		return actionResp{OK: false, Error: "dpi rebind failed", Detail: strings.TrimSpace(out)}
-	}
-	return actionResp{OK: true, Detail: strings.TrimSpace(out)}
+	return actionDPIRebind620(hncDir, p)
 }
 
 // ── clsact BPF (T1 tier, opt-in) ────────────────────────────────
@@ -1295,7 +1315,7 @@ func actionDPIRebind(hncDir string, p map[string]string) actionResp {
 // readHotspotIfaceName reads the current active hotspot interface from hnc_state.
 // Returns empty string if not active or unreadable. (回移自 5.9.91 分叉)
 func readHotspotIfaceName(hncDir string) string {
-	stateBytes, err := os.ReadFile(filepath.Join(hncDir, "run", "hnc_state"))
+	stateBytes, _, err := readBackupRegular(filepath.Join(hncDir, "run", "hnc_state"), 128)
 	if err != nil {
 		return ""
 	}

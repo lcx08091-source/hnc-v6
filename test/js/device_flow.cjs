@@ -537,7 +537,7 @@ async function check(page, preview) {
 async function checkSettings(page, preview) {
   const base = 'http://localhost', errors = [], posts = [];
   let config, alerts, unavailable = true, dropPost = false, hold;
-  let dnsError = false;
+  let dnsError = false, aclScenario = '', accessReads = 0;
   const dns = {ok:true, enabled:true, active:true, healthy:true, state:'active', cleanup_pending:false, rules_verified:true,
     block_mode:'nxdomain', log_queries:false, log_redact:true, stats:{queries:0,cached:0,blocked:0,p50_ms:0,p95_ms:0}};
   function pauseRead(path) {
@@ -575,6 +575,25 @@ async function checkSettings(page, preview) {
           if (p.quiet_start != null) Object.assign(part,{quiet_hour_start:Number(p.quiet_start),quiet_hour_end:Number(p.quiet_end),min_interval_sec:Number(p.min_interval_sec)});
         }
       }
+      else if (body.action === 'webui_access_set') {
+        const p = body.params, s = aclScenario;
+        if (['self_lockout','repair_busy'].includes(s)) return route.fulfill({status:409,json:{ok:false,error:s}});
+        const mode = s === 'conflict' ? 'local_only' : p.mode;
+        const macs = s === 'mismatch' ? ['192.0.2.55'] : p.macs.includes('AA-BB')
+          ? ['aa:bb:cc:dd:ee:01','2001:db8::1','192.0.2.20'] : p.macs.split(',').filter(Boolean);
+        const firewall = ['partial','failed'].includes(s) ? s : 'verified';
+        config.webui_access = {mode,macs,config_valid:true,firewall:firewall==='verified'?'applied mode='+mode:firewall};
+        if (s === 'drop') return route.abort('failed');
+        if (s === 'legacy') return route.fulfill({json:{ok:true,detail:'WEBUI_GUARD=applied'}});
+        return route.fulfill({json:{ok:true,status:firewall==='verified'?'verified':'partial',steps:{http:'verified',firewall}}});
+      }
+      else if (body.action === 'autorate_set') {
+        config.autorate = { enabled:body.params.autorate_enabled === 'true' };
+        for (const key of ['down_min_mbps','down_max_mbps','up_min_mbps','up_max_mbps','rtt_delta_ms']) {
+          if (body.params[key] != null) config.autorate[key] = Number(body.params[key]);
+        }
+        return route.fulfill({json:{ok:true,status:'verified',steps:{down:'verified',up:'verified'}}});
+      }
       else if (body.action === 'dns_takeover_set') {
         if (body.params.log_queries != null) {
           dns.log_queries = body.params.log_queries === 'true';
@@ -591,6 +610,7 @@ async function checkSettings(page, preview) {
     if (!['/api/config','/api/alert_config'].includes(path)) return route.abort();
     assert.equal(req.method(),'GET');
     if (unavailable) return route.fulfill({ status:503, json:{ok:false,error:'config_unavailable',detail:'本机配置暂不可读'} });
+    if (aclScenario && path === '/api/config') accessReads++;
     const json = { ...(path === '/api/config' ? config : alerts) };
     if (hold && hold.path === path) {
       const paused = hold; hold = null;
@@ -610,7 +630,7 @@ async function checkSettings(page, preview) {
     window.notices = [];
     window.toast = function (msg, tone) { notices.push([msg, tone]); return show(...arguments); };
     window.req = function (method, path, data, opt) {
-      if (path === '/api/action' && ['alert_config_set','remote_enabled_set','dns_takeover_set'].includes(data.action)) return fetchReq(method,path,data,opt);
+      if (path === '/api/action' && ['alert_config_set','remote_enabled_set','dns_takeover_set','autorate_set','webui_access_set'].includes(data.action)) return fetchReq(method,path,data,opt);
       // 在聚合快照不提供配置的后端，设置页只会收到直接读取的那份配置。
       if (path.startsWith('/api/vector_sync')) return local(...arguments).then(r => {
         const live = {...r}; delete live.config; delete live.cfg; return live;
@@ -627,7 +647,23 @@ async function checkSettings(page, preview) {
     const card = page.locator('[data-foldkey="' + key + '"]');
     const button = card.locator('[data-key="' + key + '"]').first();
     await button.scrollIntoViewIfNeeded();
-    if (!await card.evaluate(el => el.classList.contains('open'))) await button.tap();
+    if (!await card.evaluate(el => el.classList.contains('open'))) {
+      await button.tap();
+      // ensureAboveTabbar 在折叠动画后调整滚动位置，最大移动 320px。等卡片真正停稳后再触控。
+      await card.evaluate(el=>new Promise((resolve,reject)=>{
+        const start=performance.now(), delay=motionOn() ? themePhys().foldMs : 30;
+        let last, stable=0;
+        function frame(now) {
+          const rect=el.getBoundingClientRect(), key=rect.top+'|'+rect.bottom;
+          stable=key===last && now-start>delay ? stable+1 : 0;
+          if (stable>=3 && el.classList.contains('open')) return resolve();
+          if (now-start>4000) return reject(Error('折叠卡片尚未稳定'));
+          last=key;
+          requestAnimationFrame(frame);
+        }
+        requestAnimationFrame(frame);
+      }));
+    }
     return card;
   };
   await page.evaluate(() => go('settings'));
@@ -777,6 +813,224 @@ async function checkSettings(page, preview) {
   assert.deepEqual(demo,[{enabled:false,limit_bytes:96636764,warn_at_pct:92},0,'pending_sync','waiting_hotspot',true,true,'off',true,false]);
   assert.deepEqual(errors,[]);
   console.log('PASS 仅开发预览的告警阈值、DNS 待热点、接管和撤销契约');
+
+  await page.evaluate(() => {
+    const previous = req;
+    const sample = {ok:true,hotspot_active:true,summary:{controlled_devices:1,hitting_count:1},devices:[{mac:'0a:00:00:00:00:01',verdict:'hit',down_delta_bytes:1}]};
+    window.calls = [];
+    window.req = function (method,url,data,opt) {
+      if (url === '/api/action' && data.action === 'dataplane_verify_run') {
+        calls.push([method,opt.timeout,opt.maxTime]);
+        if (data.params.resync === '1') return new Promise((resolve,reject) => {
+          window.breakRepair = () => { window.breakRepair = null; reject(HttpError('回执中断',0)); };
+        });
+        return Promise.resolve(sample);
+      }
+      if (url.startsWith('/api/dataplane_verify')) { calls.push([method,'sample']); return Promise.resolve(sample); }
+      if (url.startsWith('/api/health_check')) { calls.push([method,'health']); return Promise.resolve({cards:[{id:'dataplane',status:'ok'}]}); }
+      return previous(...arguments);
+    };
+  });
+  const diag = await open('scard-dpv');
+  const repair = diag.locator('[data-dpv-act="repair"]');
+  await repair.tap();
+  await page.waitForFunction(() => api.repairBusy && window.breakRepair);
+  assert.equal(await repair.isDisabled(),true);
+  assert.deepEqual(await page.evaluate(async () => {
+    const conflict = api.action('alert_config_set',{section:'master',enabled:'false'}).then(()=>0,e=>e.status);
+    const duplicate = execQuickHealthFix('dataplane_verify_run');
+    return Promise.race([Promise.all([conflict,duplicate]),new Promise(resolve => setTimeout(()=>resolve(null),600))]);
+  }), [409,false]);
+  await page.evaluate(() => breakRepair());
+  await page.waitForFunction(() => !DPV_STATE.loading && DPV_STATE.lastData.restore_issue);
+  assert.match(await diag.innerText(),/重下发未确认/);
+  assert.equal(await repair.isDisabled(),false);
+  await diag.locator('[data-dpv-act="run"]').tap();
+  await page.waitForFunction(() => !DPV_STATE.loading && !DPV_STATE.lastData.restore_issue);
+  await page.evaluate(() => renderQuickHealthSheet({cards:[{id:'dataplane',status:'fail',fix_action:'dataplane_verify_run'}]}));
+  const healthRepair = page.locator('[data-qh-fix="dataplane_verify_run"]');
+  await healthRepair.tap();
+  await page.waitForFunction(() => api.repairBusy && window.breakRepair);
+  assert.equal(await healthRepair.isDisabled(),true);
+  await page.evaluate(async () => { await HNCDataPlaneVerify.repair(); breakRepair(); });
+  await page.waitForFunction(() => !S.quickRepairBusy && S.quickHealth && S.quickHealth.subline && S.quickHealth.subline.includes('未确认'));
+  assert.deepEqual(await page.evaluate(() => calls), [
+    ['POST',180000,175], ['GET','sample'], ['POST',25000,22], ['POST',180000,175], ['GET','health']
+  ]);
+  assert.equal(posts.length,12);
+  assert.deepEqual(errors,[]);
+  console.log('PASS 设置和健康页仅手动修复使用长预算，跨入口防重、占用即拒绝、断连只读');
+
+  config.global_shaper_enabled = false;
+  config.autorate = {enabled:false, down_min_mbps:1, up_min_mbps:1, down_max_mbps:10, up_max_mbps:9, rtt_delta_ms:5};
+  await page.evaluate(async () => {
+    closeSheet(0);
+    S.caps = {tc_htb:true, uplink_supported:true};
+    await loadConfig();
+    renderSettings(false);
+  });
+  await open('scard-qos');
+  const ar = await open('autorate');
+  const apply = ar.locator('[data-act="ar-save"]');
+  const edit = async (id, value) => {
+    await ar.locator('#ar-'+id).fill(value);
+    await ar.locator('#ar-'+id).blur();
+  };
+  await edit('dmax','4.999'); await apply.tap();
+  assert.match(await page.evaluate(() => notices.at(-1)[0]),/下行.*5/);
+  await edit('dmax','5'); await edit('umax','1.999'); await apply.tap();
+  assert.match(await page.evaluate(() => notices.at(-1)[0]),/上行.*2/);
+  assert.equal(posts.length,12);
+  await edit('umax','2');
+  const delayed = pauseRead('/api/config');
+  await apply.tap(); await delayed.entered;
+  assert.equal(config.autorate.enabled,true);
+  assert.equal(config.global_shaper_enabled,false);
+  config.autorate.down_max_mbps = 6; // 提交已核验，随后有更新的配置，手动刷新先返回。
+  await page.evaluate(() => loadConfig());
+  delayed.release();
+  await page.waitForFunction(() => !bandwidthBusy);
+  assert.equal(await page.evaluate(() => S.cfg.autorate.down_max_mbps),6);
+  assert.match(await page.evaluate(() => notices.at(-1)[0]),/回读.*不一致/);
+  assert.equal(await page.evaluate(() => notices.at(-1)[1]),'warn');
+  assert.equal(await ar.locator('#ar-dmax').inputValue(),'5', '冲突时保留正在编辑的草稿');
+  assert.equal(posts.length,13);
+  await apply.tap();
+  await page.waitForFunction(() => !bandwidthBusy && S.cfg.autorate.down_max_mbps === 5);
+  assert.equal(posts.length,14);
+  assert.match(await page.evaluate(() => notices.at(-1)[0]),/已核验/);
+  const baseline = await page.evaluate(async () => {
+    const post = (action,params) => previewReq('POST','/api/action',{action,params});
+    await post('global_shaper_set',{enabled:'false'});
+    await post('autorate_set',{autorate_enabled:'true',down_max_mbps:'8',up_max_mbps:'3'});
+    const cfg = await previewReq('GET','/api/config');
+    return [cfg.global_shaper_enabled,cfg.autorate.enabled];
+  });
+  assert.deepEqual(baseline,[false,true]);
+  assert.deepEqual(errors,[]);
+  console.log('PASS 自适应峰值下界、配置外部变更和同代旧回读、保留输入及静态基准');
+
+  await open('scard-rem');
+  const access = await open('webacc');
+  const selectAccess = mode => access.locator('[data-seg="webacc-mode"] [data-v="'+mode+'"]').tap();
+  const saveAccess = access.locator('[data-act="webacc-save"]'), addresses = access.locator('#webacc-macs');
+  const notice = () => page.evaluate(()=>notices.at(-1));
+  const sendAccess = async scenario => {
+    aclScenario = scenario;
+    const last = await page.evaluate(()=>notices.length), count = posts.length;
+    await saveAccess.tap();
+    await page.waitForFunction(n=>notices.length > n && !document.querySelector('[data-act="webacc-save"].pending'),last);
+    assert.equal(posts.length,count+1);
+    return notice();
+  };
+  await selectAccess('local_only');
+  const denied = await sendAccess('repair_busy');
+  assert.doesNotMatch(denied[0],/锁在|白名单/);
+  assert.match(denied[0],/修复/);
+  assert.equal(await page.evaluate(()=>S.cfg.webui_access.mode),'all');
+  assert.match((await sendAccess('self_lockout'))[0],/锁在/);
+  assert.equal(accessReads,2);
+  await selectAccess('allowlist');
+  await addresses.fill('AA-BB-CC-DD-EE-01，aa:bb:cc:dd:ee:01;2001:0db8::1 ::ffff:192.0.2.20');
+  const partial = await sendAccess('partial');
+  assert.equal(partial[1],'warn');
+  assert.match(partial[0],/HTTP.*防火墙.*部分/);
+  assert.match(await access.innerText(),/上次防火墙记录/);
+  assert.equal(await addresses.inputValue(),'aa:bb:cc:dd:ee:01, 2001:db8::1, 192.0.2.20');
+  const failed = await sendAccess('failed');
+  assert.equal(failed[1],'warn'); assert.match(failed[0],/HTTP.*防火墙.*未/);
+  const legacy = await sendAccess('legacy');
+  assert.equal(legacy[1],'warn'); assert.match(legacy[0],/防火墙.*未/);
+  const success = await sendAccess('verified');
+  assert.match(success[0],/HTTP.*防火墙.*已核验/);
+  assert.equal(success[1],'ok');
+  await selectAccess('local_only');
+  const drop = await sendAccess('drop');
+  assert.equal(drop[1],'warn'); assert.match(drop[0],/未确认.*回读/);
+  assert.equal(await page.evaluate(()=>S.cfg.webui_access.mode),'local_only');
+  await selectAccess('all');
+  const conflict = await sendAccess('conflict');
+  assert.equal(conflict[1],'warn'); assert.match(conflict[0],/回读.*不一致/);
+  assert.equal(await page.evaluate(()=>S.cfg.webui_access.mode),'local_only');
+  await selectAccess('allowlist');
+  const mismatch = await sendAccess('mismatch');
+  assert.equal(mismatch[1],'warn'); assert.match(mismatch[0],/回读.*不一致/);
+  const slowACL = pauseRead('/api/config');
+  aclScenario = 'verified';
+  await addresses.fill('192.0.2.21');
+  await saveAccess.tap(); await slowACL.entered;
+  assert.equal(await saveAccess.isDisabled(),true);
+  await addresses.fill('192.0.2.22');
+  await addresses.blur();
+  slowACL.release();
+  await page.waitForFunction(()=>!webAccessBusy);
+  assert.equal(await addresses.inputValue(),'192.0.2.22');
+  assert.deepEqual(await page.evaluate(()=>S.cfg.webui_access.macs),['192.0.2.21']);
+  unavailable = true;
+  const unknown = await sendAccess('verified');
+  assert.equal(unknown[1],'warn'); assert.match(unknown[0],/未确认|未核验/);
+  await retry.waitFor();
+  assert.equal(await saveAccess.count(),0);
+  unavailable = false;
+  config.webui_access = {mode:'local_only',macs:[],config_valid:false,firewall:'applied stale'};
+  await retry.tap(); await open('webacc');
+  assert.match(await access.innerText(),/配置不可读.*仅本机/);
+  assert.doesNotMatch(await access.innerText(),/applied stale/);
+  const before = posts.length;
+  await saveAccess.tap(); await page.locator('#cf-ok').waitFor();
+  assert.match(await page.locator('#sheet').innerText(),/重建.*名单/);
+  await page.locator('#sheet [data-close]').first().tap();
+  assert.equal(posts.length,before);
+  await saveAccess.tap(); await page.locator('#cf-ok').tap();
+  await page.waitForFunction(()=>S.cfg.webui_access.config_valid === true && !webAccessBusy);
+  assert.equal(posts.length,before+1);
+  assert.equal(await page.evaluate(()=>S.cfg.webui_access.mode),'local_only');
+  assert.deepEqual(errors,[]);
+  console.log('PASS WebUI 访问模式、名单规范化、分层核验、409 分流、旧版本、断连、编辑冲突、配置损坏重建');
+
+  const bundle = JSON.stringify({files:{'rules.json':'{}'},file_count:1,sha256:'a'.repeat(64)});
+  await page.evaluate(()=>{
+    const prior = req;
+    window.restores=[];
+    window.req = function(method,path,body,opt) {
+      if (path==='/api/backup' && method==='POST') {
+        restores.push({body,seconds:opt.maxTime,ms:opt.timeout});
+        return Promise.resolve({ok:true,status:'partial',restored_count:1,warnings:['防火墙待核验'],dataplane_reloaded:false});
+      }
+      return prior(...arguments);
+    };
+  });
+  const vault = await open('scard-maint');
+  await vault.locator('[data-set-vault="import"]').tap();
+  await page.locator('#sv-paste-txt').fill(bundle);
+  await page.locator('#sv-apply-btn').tap();
+  const confirmRestore = async n=>{
+    await page.locator('#cf-ok').waitFor();
+    assert.match(await page.locator('#sheet').innerText(),/SHA256/);
+    const prior = await page.evaluate(()=>notices.length);
+    await page.locator('#cf-ok').tap();
+    await page.waitForFunction(([count,prior])=>restores.length===count && notices.length>prior && notices.at(-1)[0].includes('防火墙待核验') && !api.syncBusy,[n,prior]);
+    assert.equal((await notice())[1],'warn');
+    assert.match(await vault.innerText(),/防火墙待核验/);
+  };
+  await confirmRestore(1);
+  const cockpit = await open('scard-v6');
+  const pick = cockpit.locator('[data-v6-act="backup-import-pick"]');
+  const choose = async content=>{
+    const picker = page.waitForEvent('filechooser');
+    await pick.tap();
+    await (await picker).setFiles({name:'hnc-test.json',mimeType:'application/json',buffer:Buffer.from(content)});
+  };
+  await choose('{"files":{}}');
+  await page.waitForFunction(()=>notices.at(-1)[0].includes('缺少 SHA256'));
+  assert.equal(await page.evaluate(()=>restores.length),1);
+  await choose(bundle); await confirmRestore(2);
+  const saved = await page.evaluate(()=>restores);
+  assert.equal(saved.length,2);
+  assert.deepEqual(saved[0],{body:JSON.parse(bundle),seconds:425,ms:430000});
+  assert.deepEqual(saved[0],saved[1]);
+  assert.deepEqual(errors,[]);
+  console.log('PASS 设置与护航导入共用摘要校验、手动确认、恢复回读及部分警告');
 }
 
 async function main() {

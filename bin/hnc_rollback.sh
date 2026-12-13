@@ -618,19 +618,33 @@ rb_write_observing() {
 # ── 快照 ─────────────────────────────────────────────────────────────
 # 返回: 0 = 正常(继续 sync); 3 = pinned 且模块版本没变(跳过 sync);
 #       74 = 恢复或版本发布未完成；75 = 正在使用，保留现场并延后迁移。
-# 启动前必须先处理被中断的配置事务。只有存在事务目录才运行一次短命命令。
-# 它会检查单实例锁，不能与正在运行的 httpd 同时修改配置。
+# 启动前先处理被中断的配置事务。缺少规则但有历史快照时，同样必须先
+# 由原生助手在单实例锁与配置锁下恢复，不能等到迁移脚本创建空文件。
 rb_recover_pending() {
     _br_mod="$1"; _br_home="$2"; _br_dir="$2/data/.hnc-restore-v1"
-    [ -e "$_br_dir" ] || [ -L "$_br_dir" ] || return 0
-    [ -d "$_br_dir" ] && [ ! -L "$_br_dir" ] || { rb_log "recovery: unsafe transaction path"; return 1; }
+    _br_rules="$2/data/rules.json"; _br_bak="$2/data/.json_backups"; _br_missing=0
+    rb_readable_dir "$2" && rb_readable_dir "$2/data" && rb_regular_or_absent "$_br_rules" || return 74
+    if [ ! -e "$_br_rules" ] && { [ -e "$_br_bak" ] || [ -L "$_br_bak" ]; }; then
+        rb_readable_dir "$_br_bak" || return 74
+        for _br_file in "$_br_bak"/rules.json.*.bak; do
+            [ -e "$_br_file" ] || [ -L "$_br_file" ] || continue
+            _br_missing=1
+            break
+        done
+    fi
+    if [ -e "$_br_dir" ] || [ -L "$_br_dir" ]; then
+        rb_readable_dir "$_br_dir" || { rb_log "recovery: unsafe transaction path"; return 74; }
+    elif [ "$_br_missing" = 0 ]; then
+        return 0
+    fi
     for _br_root in "$_br_mod" "$_br_home"; do
         _br_bin="$_br_root/daemon/hnc_httpd/hnc_httpd"
         [ ! -L "$_br_root" ] && [ ! -L "$_br_root/daemon" ] && [ ! -L "$_br_root/daemon/hnc_httpd" ] || continue
         [ -f "$_br_bin" ] && [ -x "$_br_bin" ] && [ ! -L "$_br_bin" ] || continue
         rb_run_helper "$_br_bin" -hnc-dir "$_br_home" -recover-backup
         _br_rc=$?
-        if [ "$_br_rc" = 0 ] && [ ! -e "$_br_dir" ] && [ ! -L "$_br_dir" ]; then
+        if [ "$_br_rc" = 0 ] && [ ! -e "$_br_dir" ] && [ ! -L "$_br_dir" ] &&
+            rb_regular_or_absent "$_br_rules" && { [ "$_br_missing" = 0 ] || [ -s "$_br_rules" ]; }; then
             rb_log "recovery: previous configuration transaction resolved"
             return 0
         fi

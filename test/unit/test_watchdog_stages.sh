@@ -235,7 +235,7 @@ mock_teardown
 
 test_start "watchdog：不支持 HTB 的环境保留黑名单与隔离，不创建反复下发的应用通知"
 repair_setup
-echo '{"tc_htb":false}' > "$rr/capabilities.json"
+printf '{"schema":2,"probe_complete":true,"generated_at":%s,"probe_iface":"wlan2","probe_ifindex":5,"tc_htb":false,"uplink_supported":false}\n' "$(date +%s)" > "$rr/capabilities.json"
 echo 'a' > "$HNC_DIR/data/app_limits.flat"
 repair_action full_restore audit wlan2 5
 assert_eq 8 "$repair_rc" &&
@@ -255,4 +255,11 @@ repair_action migrate wlan2 ap0 192.168.43.1 8
 assert_eq 75 "$init" && assert_eq 75 "$repair_rc" &&
 assert_eq '' "$(cat "$rr/actions")" &&
 assert_eq ACTIVE:wlan2 "$(cat "$rr/hnc_state")" && test_pass
+mock_teardown
+
+test_start "watchdog：异代 HTB 不可用不能关闭当前新接口的恢复"
+repair_setup
+printf '{"schema":2,"probe_complete":true,"generated_at":%s,"probe_iface":"wlan2","probe_ifindex":4,"tc_htb":false,"uplink_supported":false}\n' "$(date +%s)" > "$rr/capabilities.json"
+repair_action full_restore audit wlan2 5
+assert_eq 0 "$repair_rc" && assert_contains "$(cat "$rr/actions")" 'tc_manager.init' && test_pass
 mock_teardown

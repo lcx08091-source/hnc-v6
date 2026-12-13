@@ -303,6 +303,11 @@ func TestDataplaneVerifyResyncUsesRestoreAndReplaysExpress18010(t *testing.T) {
 	writeScript := func(name string) {
 		p := filepath.Join(dir, "bin", name)
 		body := fmt.Sprintf("#!/system/bin/sh\necho \"%s $*\" >> '%s'\nexit 0\n", name, execLog)
+		if name == "tc_manager.sh" {
+			body = strings.Replace(body, "exit 0", "echo 'RESTORE_VERIFY=verified iface=wlan2 ifindex=9'\nexit 0", 1)
+		} else {
+			body = strings.Replace(body, "exit 0", repairGuardReceipt620(9)+"exit 0", 1)
+		}
 		if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -353,6 +358,7 @@ func TestDataplaneVerifyResyncUsesRestoreAndReplaysExpress18010(t *testing.T) {
 
 func TestDataplaneResyncReportsRestoreFailure(t *testing.T) {
 	dir := setupNativeTierTestEnv(t, "wlan2")
+	hnc07Install(t, newHNC07Kernel())
 	bin := filepath.Join(dir, "bin", "tc_manager.sh")
 	if err := os.WriteFile(bin, []byte("echo restore busy\nexit 12\n"), 0755); err != nil {
 		t.Fatal(err)

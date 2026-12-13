@@ -458,9 +458,11 @@ cases['policy-observation'] = function () {
 
 cases['restore-warnings'] = async function () {
   const rec = [], S = { page: 'devices' }, vault = {};
+  let gets = 0, writes = 0;
   let result = { ok: true, restored_count: 3, policy_warning: '请核对原手动速度', dataplane_reloaded: false, warnings: ['部分未同步'] };
-  const h = loadSafe(js('settings'), ['backupWarnings', 'setVaultConfirmAndRestore', 'setVaultSyncMeta'], {
-    api: { post: async () => result }, confirmSheet: async () => true, toast: (msg, tone) => rec.push([msg, tone]),
+  const h = loadSafe(js('settings'), ['backupWarnings', 'setVaultConfirmAndRestore', 'setVaultSyncMeta', 'setVaultRefresh'], {
+    api: { post: async () => { writes++; if(result instanceof Error) throw result; return result; } },
+    loadSettingsData: async () => { gets++; }, confirmSheet: async () => true, toast: (msg, tone) => rec.push([msg, tone]),
     SET_VAULT: vault, S, num: Number, esc: String, errText: e => e.message
   });
   const restore = () => h.setVaultConfirmAndRestore({ files: {}, file_count: 3, sha256: 'abcd' }, '快照');
@@ -470,21 +472,81 @@ cases['restore-warnings'] = async function () {
   assert(!(await restore()) && rec[1][1] === 'err', '缺少实际恢复数不能宣称成功');
   result = { ok: true, restored_count: 2, dataplane_reloaded: true };
   assert(await restore() && !vault.lastWarning && rec[2][0].includes('2 项'), '按实际恢复数展示，成功后移除旧告警');
+  result = Object.assign(new Error('超时'),{status:0});
+  assert(!(await restore()) && /未确认.*已重新读取/.test(vault.lastWarning) && gets===4 && writes===4, '恢复回执丢失只回读配置');
+  result = Object.assign(new Error('同步占用'),{status:409});
+  assert(!(await restore()) && /拒绝/.test(rec.at(-1)[0]) && gets===4, '明确拒绝时不声称已经恢复');
+  const actions=[], observed=[], V6={};
+  let attempt, read;
+  const rep = {complete:true,restored_at_ms:42};
+  const r = loadSafe(js('vector_v6'), ['v6RestoreSubtrees'], {
+    api:{
+      post:async (url,p)=>{actions.push(p.action);if (attempt instanceof Error) throw attempt; return attempt;},
+      get:async ()=>{actions.push('get');if (read instanceof Error) throw read; return read;}
+    }, V6_API:{nativeSubtrees:'/api/v6/native_subtrees'}, V6,
+    busyWhile:(_,p)=>p, num:v=>Number(v)||0, statusReader:()=>()=>true,
+    v6ApplyScreenshotPackSummary:p=>observed.push(p.native_subtrees.full_restores), v6RefreshActiveSubviewDom:()=>{},
+    toast:(msg,tone)=>rec.push([msg,tone]),errText:e=>e.message
+  });
+  for (const [post,get,text,ok] of [
+    [rep,rep,/已核对本次报告/,true],
+    [rep,{...rep,restored_at_ms:45},/未完整核验/],
+    [rep,{...rep,complete:false},/未完整核验/],
+    [rep,{...rep,app_limit_pending:2},/2 项应用限速待同步/],
+    [rep,{...rep,warnings:['接口有变化']},/接口有变化/],
+    [new Error('断开'),rep,/未确认/],
+    [rep,new Error('读取失败'),/回读失败/]
+  ]) {
+    actions.length=0;
+    attempt=post instanceof Error ? post : {ok:true,report:post};
+    read=get instanceof Error ? get : {ok:true,last_restore:get,counters:{full_restores:3}};
+    assert((await r.v6RestoreSubtrees())===!!ok && text.test(rec.at(-1)[0]),'重放与实际报告核对 '+text);
+    assert(!V6.restoringSubtrees && actions.join(',')==='full_restore,get','释放忙态且仅回读一次');
+  }
+  assert(observed.length===6 && observed.every(n=>n===3),'回读真实 counters.full_restores');
 };
 
 cases['shaper-capability-and-actual'] = function () {
   const S = {};
   const h = load(js('core'), ['applyShaperObservation'], { S });
-  const v = load(js('vector_v6'), ['v6DataplaneTierZh']);
+  let now = 100;
+  const V6 = { express: { forced_macs: [] }, _committed: {}, mutUntil: { express: 0 } };
+  S.hotspot = { active: true, iface: 'wlan1' };
+  const v = load(js('vector_v6'), ['v6DataplaneTierZh'], { S, Date: { now: () => now * 1000 } });
   const view = load(js('settings'), ['shaperObservationText'], v);
   h.applyShaperObservation({ active_tier: 'tier1_ebpf_edt', shaper_backend: 'tc_shell', shaper_status: 'partial', global_down_kbps: 1001, global_up_kbps: 0 });
   let text = view.shaperObservationText(S.shaper);
   assert(text.includes('探测能力') && text.includes('tc 脚本') && text.includes('部分') && text.includes('1.001') && !text.includes('实测'), '能力与下发方式混淆 ' + text);
+  assert(!text.includes('EDT') && text.includes('待核验'), '旧版未确认 EDT 不能显示就绪 ' + text);
   h.applyShaperObservation({ active_tier: 'tier3_atomic_batch', shaper_status: 'pending_sync' });
   text = view.shaperObservationText(S.shaper);
   assert(text.includes('批处理') && text.includes('待同步') && !text.includes('tc 脚本') && !text.includes('不限'), '不得保留旧执行器或虚构目标 ' + text);
   h.applyShaperObservation({ active_tier: 'tier2_native_netlink' });
   assert(view.shaperObservationText(S.shaper).includes('暂无'), '能力探测不能充当实际下发信息');
+  assert(view.shaperObservationText(S.shaper).includes('此前探测'), '旧版 Netlink 能力只能注明此前探测');
+  const probe = { active_tier: 'tier1_ebpf_edt', probe_stale: false, edt_ready: true, probed_at: 95, valid_until: 106, probed_iface: 'wlan1', shaper_backend: 'netlink_htb' };
+  const inspect = (extra = {}) => { h.applyShaperObservation({ ...probe, ...extra }); return view.shaperObservationText(S.shaper); };
+  assert(inspect().includes('EDT'), '就绪且有效的 EDT 能力仍须展示');
+  for (const extra of [{ edt_ready: false }, { probe_stale: true }, { probed_at: 101 }, { valid_until: 100 }, { probed_iface: 'ap1' }]) {
+    text = inspect(extra);
+    assert(text.includes('待核验') && text.includes('Netlink HTB') && !text.includes('EDT'), '过期或未确认能力不能覆盖最近下发方式 ' + text);
+  }
+  S.hotspot.active = false;
+  assert(inspect().includes('待核验'), '未开启热点不能展示旧接口能力');
+  S.hotspot.active = true;
+  const express = load(js('vector_v6'), ['v6RecordTier', 'v6ApplyExpressData'], { V6 });
+  express.v6ApplyExpressData({ dataplane: { qdisc: 'fq' }, dataplane_tier: probe });
+  const label = () => v.v6DataplaneTierZh(V6.express.tier, V6.express.tierProbe);
+  assert(label().includes('EDT'), '护航页应保留完整探测证据');
+  now = 106;
+  assert(label().includes('待核验') && view.shaperObservationText(S.shaper).includes('待核验'), '前端保留的快照应在依据失效时同步变更');
+  now = 185;
+  assert(inspect({ valid_until: undefined }).includes('待核验'), '无截止时间的能力最多缓存 90 秒');
+  now = 100;
+  express.v6ApplyExpressData({ dataplane_tier: 'tier1_ebpf_edt' });
+  assert(label().includes('待核验'), '新快照不能继承上次 EDT 确认');
+  express.v6RecordTier([{ probe_stale: true }, { active_tier: 'tier2_native_netlink' }]);
+  assert(label().includes('待核验') && !label().includes('Netlink'), '明确失效不能回退到历史探测');
 };
 
 cases['diagnostics-observations'] = function () {
@@ -1068,7 +1130,7 @@ cases['quick-health-feedback'] = async function () {
     get: async () => { if (health instanceof Error) throw health; return health; }
   };
   const q = loadSafe(js('sheets'), ['execQuickHealthFix', 'qhParseActionSpec', 'qhPickCards'], {
-    S, api, QH_FIX_LABELS: { clsact_mode_set: '始终', cache_clear: '清理', self_attrib_purge: '清理归属',
+    S, api, ...load(js('core'), ['isDataplaneRepair']), QH_FIX_LABELS: { clsact_mode_set: '始终', cache_clear: '清理', self_attrib_purge: '清理归属',
       dataplane_verify_run: '下发', restart_service: '重启' },
     $: () => ({ classList: { contains: () => true }, dataset: { kind: 'quick-health' } }),
     changeGuardMode: async mode => ({ ok: false, text: mode + ' 已保存 · 待同步', tone: 'warn' }),
@@ -1462,6 +1524,38 @@ cases['host-firewall-owned-changes'] = async function () {
 };
 
 cases['settings-read-recovery'] = async function () {
+  const f = loadSafe(js('devices'), ['filterFeedback','connectionRules'], {errText:e=>e.message});
+  const feedback=(result,error,match=true)=>f.filterFeedback('测试',result,error,match,false,false);
+  const verified={ok:true,status:'verified',steps:{config:'verified',firewall:'verified'}};
+  assert(feedback(verified).tone==='ok','已回读且两个步骤均核验');
+  assert(feedback(verified,undefined,null).tone==='warn' && feedback(verified,undefined,false).tone==='warn','缺失或冲突不能提示核验成功');
+  for (const detail of ['WHITELIST=pending','QUIC_BLOCK=pending','ENCDNS=on global=pending']) {
+    const pending = feedback({ok:true,detail});
+    assert(pending.saved && pending.tone==='warn' && /待同步/.test(pending.text),'旧脚本等待热点 '+detail);
+  }
+  assert(feedback({ok:true,detail:'WHITELIST=on count=1'}).tone==='warn','旧版本成功回执不证明规则已核验');
+  assert(feedback(undefined,{message:'sync failed',body:{error:'whitelist sync failed'}}).tone==='warn','旧同步失败只确认读回配置');
+  assert(!feedback(undefined,{message:'无法写入',body:{status:'failed',steps:{config:'failed'}}}).saved,'拒绝写入不能提供撤销');
+  assert(f.connectionRules({blocks_available:false,blocks:[]})===null && f.connectionRules({blocks:null}).length===0,'不可用与明确的空集合分离');
+  const timeReads=[], timeState={appTime:{}}, timeAPI={writeGen:0,get:()=>new Promise(resolve=>timeReads.push(resolve))};
+  const time=loadSafe(js('devices'),['loadAppTime','appControlsMissing','appControlsWaiting'],{
+    api:timeAPI,S:timeState,atBusy:{},paintAppTime:()=>{},errText:e=>e.message
+  });
+  const priorUsage=time.loadAppTime('m');
+  timeAPI.writeGen+=2;
+  const currentUsage=time.loadAppTime('m',true);
+  assert(timeReads.length===2,'写入前的在途设备时长读取不能被新回读复用');
+  timeReads[1]({mac:'m',app_controls_available:false,app_controls_sync_pending:true});
+  await currentUsage;
+  timeReads[0]({mac:'m',app_controls_available:true});
+  await priorUsage;
+  assert(time.appControlsMissing({},timeState.appTime.m) && time.appControlsWaiting({},timeState.appTime.m),'旧读回不能覆盖应用管控不可读与待同步');
+  const guard = load(js('settings'), ['isConflict','scBusy']);
+  for (const error of ['sync_busy','repair_busy','conflict','busy']) {
+    const e = {status:409,body:{error},message:error};
+    assert(guard.isConflict(e)===(error==='conflict'),'只有真正的设备合并冲突才允许覆盖确认');
+    assert(guard.scBusy(e)===(error==='busy'),'长操作占用不得触发额外自检轮询');
+  }
   const S = { devices: [], hotspot: {}, spark: [], cfg: {} }, requests = [];
   const api = { writeGen: 0, writeInFlight: 0, get: path => new Promise((resolve, reject) => requests.push({ path, resolve, reject })) };
   const h = loadSafe(js('core'), [
@@ -1496,6 +1590,44 @@ cases['settings-read-recovery'] = async function () {
   h.applyVectorSyncPayload({config:{ ...c, remote_enabled:false }},h.statusReader());
   requests.shift().resolve(c); await oldCfg;
   assert(!S.cfg.remote_enabled, '旧设置页请求不得覆盖新聚合响应');
+
+  const values = {'#gs-down':1.001, '#gs-up':0, '#ar-dmin':1, '#ar-dmax':5, '#ar-umin':1, '#ar-umax':2, '#ar-delta':5.25};
+  const events = [], writes = [], reads = [];
+  let active, accepted = 0;
+  const btn = { hasAttribute:()=>true, setAttribute:(_,v)=>{active=v;}, closest:()=>null };
+  const ctl = load(js('core'), ['errText','trim0','controlOutcome','controlText','fieldNumber','fmtRate','rateIssue']);
+  const bw = load(js('settings'), ['bandwidthParams','applyBandwidth','bandwidthConfirmed','rateToMbps','readAfterSettingChange'], {
+    S, api, ...ctl, bandwidthBusy:false, $:id=>({value:String(values[id])}), htbOk:()=>true, cap:()=>true,
+    toast:(m,t)=>events.push([m,t]), busyWhile:(_,promise)=>promise, acknowledgeInputs:()=>()=>{accepted++;},
+    repairConflict:()=>new Error('限速修复中'), loadConfig:async()=>{
+      assert(reads.length,'不得无限重试带宽回读');
+      const row = reads.shift();
+      if (row) { S.cfg=row; S.cfgError=''; }
+      return row;
+    }
+  });
+  api.action = async (name,p)=>{ writes.push([name,p]); return {ok:true,status:'verified',steps:{down:'verified',up:'verified'}}; };
+  const fixed = {global_shaper_enabled:true, global_shaper_down:'1001kbit', global_shaper_up:'0', autorate:{enabled:false}};
+  const ar = {enabled:true,down_min_mbps:1,down_max_mbps:5,up_min_mbps:1,up_max_mbps:2,rtt_delta_ms:5.25};
+  reads.push(null,null);
+  await bw.applyBandwidth(btn,true,true);
+  assert(active==='mixed' && S.cfgError && events.at(-1)[1]==='warn' && !events.at(-1)[0].includes('已核验') && !accepted && !reads.length && writes.length===1,
+    '两次带宽复读均遭淘汰时不能显示旧开关或重发写请求');
+  reads.push(null,{...fixed,autorate:ar});
+  await bw.applyBandwidth(btn,true,true);
+  assert(active==='true' && !S.cfgError && events.at(-1)[0].includes('已核验') && accepted===1 && writes.length===2 && !reads.length, '新代次完整回读后才确认带宽');
+  reads.push({...fixed,autorate:ar},{...fixed,global_shaper_up:'64kbit'},fixed);
+  for (const reason of ['自适应仍开启','上行未清空']) {
+    await bw.applyBandwidth(btn,false,true);
+    assert(events.at(-1)[1]==='warn' && events.at(-1)[0].includes('不一致') && accepted===1, reason+' 不可清空静态带宽草稿');
+  }
+  await bw.applyBandwidth(btn,false,true);
+  assert(events.at(-1)[0].includes('已核验') && accepted===2 && !reads.length && writes.length===5, '完整静态读回接受 1001 kbit 和单向清除');
+  api.repairBusy = true;
+  S.shaper = {tier:'tier2_native_netlink',backend:'tc_shell',status:'applied'};
+  await bw.applyBandwidth(btn,false,false);
+  assert(active==='true' && writes.length===5 && S.shaper.backend==='tc_shell' && events.at(-1)[1]==='warn', '修复期间应立即拒绝并保留上次整形记录');
+
 };
 
 cases['dns-read-status'] = async function () {

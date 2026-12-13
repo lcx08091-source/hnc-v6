@@ -87,15 +87,27 @@ func newActionRec() *actionRec {
 	}
 }
 
-func (r *actionRec) call(name string, _ ...string) actionResult {
+func (r *actionRec) call(name string, args ...string) actionResult {
 	r.counts[name]++
 	if r.hook != nil {
 		r.hook(name)
 	}
-	if rc, ok := r.rc[name]; ok {
-		return actionResult{exitCode: rc}
+	res := actionResult{exitCode: r.rc[name]}
+	if name == "capability_probe" && res.exitCode == 0 && len(args) == 1 {
+		b := capFixture(args[0], readPositiveIfIndex(args[0]), nowFn(), true, true)
+		res.err = wdWriteAtomic(filepath.Join(natRunDir, "capabilities.json"), []byte(b), 0600)
 	}
-	return actionResult{exitCode: 0}
+	// d84d597 and 751c1d9 make the driver responsible for publishing ACTIVE
+	// under its lock. The fixture must perform both sides of the protocol.
+	if (name == "full_init" || name == "migrate") && (res.exitCode == 0 || res.exitCode == 8) {
+		n := len(args)
+		if n < 3 || !validWDInterface(args[n-3]) || args[n-1] != strconv.Itoa(readPositiveIfIndex(args[n-3])) {
+			return actionResult{exitCode: 75}
+		}
+		res.stdout = "ACTIVE:" + args[n-3]
+		res.err = wdWriteAtomic(filepath.Join(natRunDir, "hnc_state"), []byte(res.stdout+"\n"), 0600)
+	}
+	return res
 }
 
 // probe 热点探测的世界状态桩(不起 sh, 不计数)。
@@ -133,12 +145,21 @@ func withFakeEnv(t *testing.T, clk *fakeClock, rec *actionRec) {
 		return activity.Snapshot{OK: true, Level: activity.LevelNoClients, Hotspot: true, Clients: 0}
 	}
 	nowFn = clk.Now
+	oldUp := capUptime
+	capUptime = func() int64 { return 86400 }
+	t.Cleanup(func() { capUptime = oldUp })
 	t.Cleanup(func() {
 		runActionFn, runV6SyncFn, runStatsSampleFn, runScriptFn = oldAct, oldV6, oldStats, oldScript
 		isDozeFn, hotspotIdleFn, actSnapshotFn, nowFn = oldIsDoze, oldIdle, oldActSnap, oldNow
 		probeHotspotFn, checkHealthFn, ifaceDetectFn = oldProbe, oldHealth, oldDetect
 	})
 	withNativeUnknown(t)
+	// The simulated probe above reports a real AP. Individual negative
+	// tests can still make its index unreadable or replace the generation.
+	sysIfIndexFn = func(string) (string, error) { return "5", nil }
+	oldPlan, oldApp, oldCls := offloadWakeCh, appLimitWakeCh, clsactWakeCh
+	offloadWakeCh, appLimitWakeCh, clsactWakeCh = make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
+	t.Cleanup(func() { offloadWakeCh, appLimitWakeCh, clsactWakeCh = oldPlan, oldApp, oldCls })
 	withTempOnlineAcc(t) // v5.30 T1a: 在线分钟累加器也隔离到临时目录(不读真实 devices.json)
 	// v5.30: 动作记账落盘也指到临时目录(原先 tick 会试着写真实 /data/local/hnc/run)
 	actTmp := filepath.Join(t.TempDir(), "watchdog_actions.json")
@@ -294,8 +315,7 @@ func TestBudgetActiveStatsAndV6(t *testing.T) {
 
 // TestBudgetActiveIfaceSwitch 场景 2: 第 30 分钟网卡 wlan2 → ap0。
 // 状态机口径与生产一致: hnc_state 写的是旧网卡, 热点探测报告新
-// 网卡 → migrate 一次 + writeState 同步; writeStateFn 桩负责让下一轮的
-// 状态跟着变(沙箱里 run/ 不可写, writeState 本身会静默失败)。
+// 网卡 → migrate 一次。下轮读取模拟驱动在临时 run/ 发布的状态。
 func TestBudgetActiveIfaceSwitch(t *testing.T) {
 	clk := &fakeClock{now: time.Date(2026, 10, 4, 12, 0, 0, 0, time.Local)}
 	rec := newActionRec()
@@ -303,16 +323,8 @@ func TestBudgetActiveIfaceSwitch(t *testing.T) {
 	withFakeEnv(t, clk, rec)
 
 	ls := newLoopState()
-	cur := "wlan2" // 模拟 run/hnc_state 的当前内容
-	st := func(int) wdState { return wdState{kind: stateActive, iface: cur} }
-	oldWrite := writeStateFn
-	writeStateFn = func(s wdState) {
-		if s.kind == stateActive && s.iface != "" {
-			cur = s.iface // migrate 成功 → 状态文件换成新网卡
-			rec.probeOut = s.iface + " 192.168.43.1\n"
-		}
-	}
-	t.Cleanup(func() { writeStateFn = oldWrite })
+	stateFixture(t, "ACTIVE:wlan2")
+	st := func(int) wdState { return readState() }
 
 	// 第 30 分钟: 内核侧网卡换成 ap0 —— probe 报告新网卡, 状态还是旧的。
 	driveHourWithHook(ls, clk, func(round int) {

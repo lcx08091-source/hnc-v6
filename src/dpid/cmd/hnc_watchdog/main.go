@@ -58,9 +58,7 @@ const (
 	wdLog    = logDir + "/watchdog.log"
 	stateFil = runDir + "/hnc_state"
 
-	hbFile      = runDir + "/watchdog.heartbeat"
-	wdPidFile   = runDir + "/watchdog.pid"
-	passiveMark = runDir + "/watchdog_passive.marker"
+	hbFile = runDir + "/watchdog.heartbeat"
 
 	intervalNormal     = 60 * time.Second
 	intervalRecovery   = 30 * time.Second
@@ -70,7 +68,6 @@ const (
 	mainLoopHbMaxStale = 90 * time.Second
 	mainLoopStallFatal = 120 * time.Second
 	auxScriptTimeout   = 15 * time.Second
-	takeoverStaleSec   = 120
 	logRotateInterval  = 6 * time.Hour
 	logMaxBytes        = 1 << 20 // 1 MiB
 
@@ -109,7 +106,7 @@ func readWatchdogModuleProp(baseDir string) (modVer, verCode string) {
 			continue
 		}
 		seen[p] = struct{}{}
-		b, err := os.ReadFile(p)
+		b, err := readWDFile(p, 64<<10)
 		if err != nil {
 			continue
 		}
@@ -201,7 +198,7 @@ func watchdogShouldStop() bool {
 	if isWatchdogStopping() {
 		return true
 	}
-	if _, err := os.Stat(pausePath); err == nil {
+	if _, err := os.Lstat(pausePath); !os.IsNotExist(err) {
 		cancelWatchdog()
 		return true
 	}
@@ -256,7 +253,7 @@ func currentMainLoopStallAge(nowMono int64) time.Duration {
 
 func openLog() {
 	_ = os.MkdirAll(logDir, 0o755)
-	f, err := os.OpenFile(wdLog, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := openWDLog(wdLog, os.O_APPEND|os.O_CREATE|os.O_WRONLY)
 	if err == nil {
 		logFile = f
 	}
@@ -277,14 +274,19 @@ var wdLogPath = wdLog
 // rotateLogIfBig 采用 copytruncate 原地轮转日志(复制副本至 .1 后原地 Truncate(0)),
 // 保持原文件 inode 不变, 避免长驻句柄继续写向被重命名的旧 inode。
 func rotateLogIfBig() {
-	st, err := os.Stat(wdLogPath)
-	if err != nil || st.Size() < logMaxBytes {
+	st, err := os.Lstat(wdLogPath)
+	if err != nil || !st.Mode().IsRegular() || st.Size() < logMaxBytes {
 		return
 	}
 	logMu.Lock()
 	copied := copyLogBackup(wdLogPath, wdLogPath+".1")
 	if copied || st.Size() >= 4*logMaxBytes {
-		_ = os.Truncate(wdLogPath, 0)
+		if f, err := openWDLog(wdLogPath, os.O_WRONLY); err == nil {
+			if current, err := f.Stat(); err == nil && os.SameFile(st, current) {
+				_ = f.Truncate(0)
+			}
+			_ = f.Close()
+		}
 		if logFile != nil && wdLogPath == wdLog {
 			_ = logFile.Truncate(0)
 		}
@@ -296,16 +298,26 @@ func rotateLogIfBig() {
 }
 
 func copyLogBackup(srcPath, dstPath string) bool {
-	src, err := os.Open(srcPath)
+	src, err := openWDLog(srcPath, os.O_RDONLY)
 	if err != nil {
 		return false
 	}
 	defer src.Close()
-	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	dst, err := openWDLog(dstPath, os.O_WRONLY|os.O_CREATE)
 	if err != nil {
 		return false
 	}
-	_, copyErr := io.Copy(dst, src)
+	if err := dst.Truncate(0); err != nil {
+		_ = dst.Close()
+		return false
+	}
+	if st, err := src.Stat(); err == nil && st.Size() > 4*logMaxBytes {
+		if _, err = src.Seek(-4*logMaxBytes, io.SeekEnd); err != nil {
+			_ = dst.Close()
+			return false
+		}
+	}
+	_, copyErr := io.Copy(dst, io.LimitReader(src, 4*logMaxBytes))
 	closeErr := dst.Close()
 	return copyErr == nil && closeErr == nil
 }
@@ -332,7 +344,10 @@ func heartbeatTickOnce() bool {
 	}
 	stall := currentMainLoopStallAge(wdMonoNowFn())
 	if stall < mainLoopHbMaxStale {
-		writeHeartbeat()
+		if err := publishHeartbeat(); err != nil {
+			logf("cannot publish watchdog heartbeat: %v", err)
+			return false
+		}
 		return true
 	}
 	if stall >= mainLoopStallFatal {
@@ -345,62 +360,14 @@ func heartbeatTickOnce() bool {
 			Kind:   "watchdog_stall",
 			Detail: fmt.Sprintf("hnc_watchdog 主循环卡死 %v, 已主动退出由哨兵重拉恢复", stall.Round(time.Second)),
 		})
-		releaseLock()
+		// Keep the lease until process exit. Dropping it while the main loop
+		// is still executing would let another writer start prematurely.
 		wdStallExitFn(1)
 		return false
 	}
 	logf("WARN: mainLoop step stale (%v >= %v), withholding watchdog.heartbeat",
 		stall.Round(time.Second), mainLoopHbMaxStale)
 	return false
-}
-
-func writeHeartbeat() {
-	_ = os.WriteFile(wdHeartbeatPath, []byte(strconv.FormatInt(time.Now().Unix(), 10)), 0o644)
-}
-
-// ─── lock with heartbeat takeover ───────────────────────────────────────
-
-func acquireLock() bool {
-	if data, err := os.ReadFile(wdPidFile); err == nil {
-		oldPid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
-		if oldPid > 0 && oldPid != os.Getpid() && daemonPidAlive(oldPid, "hnc_watchdog", "watchdog.sh") {
-			age := readHeartbeatAge()
-			if age >= 0 && age < takeoverStaleSec {
-				logf("another watchdog already running pid=%d (heartbeat fresh, %ds)", oldPid, age)
-				return false
-			}
-			logf("watchdog pid=%d alive but heartbeat stale (age=%ds); taking over", oldPid, age)
-			_ = syscall.Kill(oldPid, syscall.SIGTERM)
-			time.Sleep(500 * time.Millisecond)
-			if daemonPidAlive(oldPid, "hnc_watchdog", "watchdog.sh") {
-				_ = syscall.Kill(oldPid, syscall.SIGKILL)
-				time.Sleep(300 * time.Millisecond)
-			}
-		}
-	}
-	_ = os.MkdirAll(runDir, 0o755)
-	return os.WriteFile(wdPidFile, []byte(strconv.Itoa(os.Getpid())), 0o644) == nil
-}
-
-func releaseLock() {
-	if data, err := os.ReadFile(wdPidFile); err == nil {
-		owner, _ := strconv.Atoi(strings.TrimSpace(string(data)))
-		if owner == os.Getpid() {
-			_ = os.Remove(wdPidFile)
-		}
-	}
-}
-
-func readHeartbeatAge() int64 {
-	data, err := os.ReadFile(wdHeartbeatPath)
-	if err != nil {
-		return -1
-	}
-	hb, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
-	if err != nil || hb <= 0 {
-		return -1
-	}
-	return time.Now().Unix() - hb
 }
 
 func processAlive(pid int) bool {
@@ -492,22 +459,18 @@ type actionResult struct {
 }
 
 // shellPath returns the shell interpreter to run business-logic scripts with.
-// Prefers /system/bin/sh, falls back to binDir/sh, then /bin/sh or PATH sh.
+// Never use a shell from inherited PATH.
 func shellPath() string {
-	const sysSh = "/system/bin/sh"
-	if _, err := os.Stat(sysSh); err == nil {
-		return sysSh
+	for _, path := range []string{"/system/bin/sh", binDir + "/sh", "/bin/sh", "/usr/bin/sh"} {
+		stat := os.Stat
+		if path == binDir+"/sh" {
+			stat = os.Lstat
+		}
+		if st, err := stat(path); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0 {
+			return path
+		}
 	}
-	if fb := binDir + "/sh"; func() bool { _, e := os.Stat(fb); return e == nil }() {
-		return fb
-	}
-	if _, err := os.Stat("/bin/sh"); err == nil {
-		return "/bin/sh"
-	}
-	if p, err := exec.LookPath("sh"); err == nil && p != "" {
-		return p
-	}
-	return sysSh
+	return "/system/bin/sh"
 }
 
 // runAction forks watchdog.sh with the action subcommand. Returns the
@@ -517,39 +480,16 @@ func runAction(name string, args ...string) actionResult {
 		return actionResult{exitCode: -1, err: context.Canceled}
 	}
 	start := nowFn() // v5.28 A2: 耗时统计
-	ctx, cancel := context.WithTimeout(watchdogCtx, actionTimeout)
+	ctx, cancel := context.WithTimeout(watchdogCtx, watchdogActionTimeout(name))
 	defer cancel()
-
-	cmdArgs := append([]string{wdShell, "action", name}, args...)
-	cmd := exec.CommandContext(ctx, shellPath(), cmdArgs...)
-	cmd.Env = os.Environ()
-	// Isolate from our own pgrp so action kills don't propagate to us.
-	safeexec.Harden(cmd, 2*time.Second)
-
 	touchMainLoopStep()
-	out, err := cmd.Output()
+	res := invokeAction(ctx, hncDir, wdShell, name, args...)
 	touchMainLoopStep()
-	rc := 0
-	if err != nil {
-		rc = -1 // 包括根本没成功启动 shell 的情况。
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			rc = ee.ExitCode()
-			err = nil
-		} else if errors.Is(err, exec.ErrWaitDelay) {
-			if cmd.ProcessState != nil {
-				rc = cmd.ProcessState.ExitCode()
-			}
-			err = nil
-		}
+	runStatsFn(name, res.exitCode, res.err, nowFn().Sub(start).Seconds()*1000, nowFn())
+	if res.err == nil && (res.exitCode == 0 || res.exitCode == 8) && (name == "full_restore" || name == "restore_rules") {
+		wakeAppLimitLoop()
 	}
-	if ctx.Err() == context.DeadlineExceeded {
-		err = fmt.Errorf("action %s timed out after %v", name, actionTimeout)
-		rc = -1
-	}
-	elapsed := nowFn().Sub(start).Seconds() * 1000
-	runStatsFn(name, rc, err, elapsed, nowFn())
-	return actionResult{exitCode: rc, stdout: strings.TrimSpace(string(out)), err: err}
+	return res
 }
 
 // runBoundedShellScript 以独立进程组 + 硬超时(15s)执行辅助脚本, 超时瞬间连根 SIGKILL 整个进程组。
@@ -589,6 +529,7 @@ type stateKind int
 const (
 	statePending stateKind = iota
 	stateActive
+	stateUnavailable
 )
 
 type wdState struct {
@@ -597,24 +538,36 @@ type wdState struct {
 }
 
 func readState() wdState {
-	data, _ := os.ReadFile(stateFil)
-	s := strings.TrimSpace(string(data))
-	if strings.HasPrefix(s, "ACTIVE:") && validWDInterface(strings.TrimPrefix(s, "ACTIVE:")) {
-		return wdState{kind: stateActive, iface: strings.TrimPrefix(s, "ACTIVE:")}
+	data, err := readWDFile(filepath.Join(natRunDir, "hnc_state"), 128)
+	if os.IsNotExist(err) {
+		return wdState{kind: statePending}
 	}
-	return wdState{kind: statePending}
+	if err != nil {
+		return wdState{kind: stateUnavailable}
+	}
+	raw := strings.TrimSuffix(string(data), "\n")
+	if raw == "PENDING" {
+		return wdState{kind: statePending}
+	}
+	if iface, ok := strings.CutPrefix(raw, "ACTIVE:"); ok && validWDInterface(iface) {
+		return wdState{kind: stateActive, iface: iface}
+	}
+	return wdState{kind: stateUnavailable}
 }
 
+// watchdog.sh owns ACTIVE transitions inside its restore lock. The Go
+// supervisor publishes only PENDING before retiring the former interface.
 func writeState(s wdState) {
-	var str string
-	switch s.kind {
-	case stateActive:
-		str = "ACTIVE:" + s.iface
-	default:
-		str = "PENDING"
+	if s.kind != statePending {
+		return
 	}
-	if err := wdWriteAtomic(stateFil, []byte(str), 0600); err != nil {
-		logf("write state %s failed: %v", str, err)
+	path := filepath.Join(natRunDir, "hnc_state")
+	if err := checkRuntimeTarget(path); err != nil {
+		logf("state: %v", err)
+		return
+	}
+	if err := wdWriteAtomic(path, []byte("PENDING"), 0600); err != nil {
+		logf("state: %v", err)
 	}
 }
 
@@ -665,7 +618,7 @@ func parseLauncherChoice(raw string) string {
 }
 
 func readLauncherChoiceAt(path string) string {
-	b, err := os.ReadFile(path)
+	b, err := readWDFile(path, 128)
 	if err != nil {
 		return ""
 	}
@@ -930,7 +883,7 @@ func ensureDaemonRunning(d daemonSpec) {
 	alivePid := 0
 
 	// Is the watched pidfile alive? (Prefer kernel pidfd handle when spawned by us)
-	if data, err := os.ReadFile(watchPidFile); err == nil {
+	if data, err := readWDFile(watchPidFile, 32); err == nil {
 		if pid, _ := strconv.Atoi(strings.TrimSpace(string(data))); pid > 0 {
 			if proc := lookupSpawnedProcess(watchPidFile, pid); proc != nil {
 				if alive, supported := pidfdProcessAlive(proc); supported {
@@ -952,7 +905,10 @@ func ensureDaemonRunning(d daemonSpec) {
 	if alivePid <= 0 {
 		if live := findLiveByName(expectedName); live > 0 {
 			alivePid = live
-			_ = os.WriteFile(watchPidFile, []byte(strconv.Itoa(live)), 0o644)
+			if err := publishWDNumber(watchPidFile, int64(live)); err != nil {
+				logf("%s: cannot repair pidfile: %v", d.name, err)
+				return
+			}
 			logf("%s: live without pidfile, repaired (pid=%d)", d.name, live)
 		}
 	}
@@ -981,7 +937,7 @@ func ensureDaemonRunning(d daemonSpec) {
 			untrackSpawnedProcess(watchPidFile, proc)
 		}
 		forgetProtectedPID(alivePid)
-		_ = os.Remove(watchPidFile)
+		clearOwnedPID(watchPidFile, alivePid)
 		httpdUnresponsiveStreak = 0
 	}
 
@@ -1009,40 +965,40 @@ func spawnDaemon(bin string, args []string, logPath, pidFile string) error {
 	if watchdogShouldStop() {
 		return context.Canceled
 	}
-	out, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		out = nil
+	if err := checkRuntimeTarget(pidFile); err != nil {
+		return err
 	}
 	cmd := exec.Command(bin, args...)
 	cmd.Env = os.Environ()
-	if out != nil {
-		cmd.Stdout = out
-		cmd.Stderr = out
+	if out, err := openWDLog(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY); err == nil {
+		defer out.Close()
+		cmd.Stdout, cmd.Stderr = out, out
 	} else {
-		cmd.Stdout = io.Discard
-		cmd.Stderr = io.Discard
+		// A nil output points to /dev/null; io.Discard creates a pipe that
+		// can keep Wait blocked after the launcher exits.
+		logf("daemon log %s unavailable: %v", filepath.Base(logPath), err)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := withRuntimeLaunchGuard(cmd.Start); err != nil {
-		if out != nil {
-			_ = out.Close()
+	if err := withRuntimeLaunchGuard(func() error {
+		if err := cmd.Start(); err != nil {
+			return err
 		}
+		if err := publishWDNumber(pidFile, int64(cmd.Process.Pid)); err != nil {
+			_ = safeexec.KillGroup(cmd)
+			_ = cmd.Wait()
+			return fmt.Errorf("publish daemon pid: %w", err)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
-	protectDaemonProcessFn(cmd.Process.Pid)
 	ensureDaemonProtectedOnce(cmd.Process.Pid)
 	if filepath.Base(bin) == "hnc_httpd" {
 		httpdLastSpawnAt = nowFn()
 		httpdUnresponsiveStreak = 0
 	}
 	trackSpawnedProcess(pidFile, cmd.Process)
-	go func() {
-		_ = cmd.Wait()
-		if out != nil {
-			_ = out.Close()
-		}
-	}()
-	_ = os.WriteFile(pidFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644)
+	go reapDaemon(cmd, pidFile)
 	return nil
 }
 
@@ -1144,10 +1100,13 @@ type restoreThrottle struct {
 	activeIfIndex   int
 	exemptedIfIndex int
 	refreshAt       time.Time
+	refreshDelay    time.Duration
+	activation      activationRetry
 	cleanupAfter    time.Time
 }
 
 func (r *restoreThrottle) resetActiveIface() {
+	r.refreshDelay = 0
 	r.refreshAt = time.Time{}
 	r.activeIface = ""
 	r.activeIfIndex = 0
@@ -1206,8 +1165,7 @@ func (r *restoreThrottle) currentWindowDur() time.Duration {
 	return dur
 }
 
-func (r *restoreThrottle) onHealthFail() bool {
-	now := nowFn()
+func (r *restoreThrottle) refreshWindow(now time.Time) {
 	if r.windowStart.IsZero() || now.Sub(r.windowStart) >= r.currentWindowDur() {
 		r.windowStart = now
 		r.windowCount = 0
@@ -1222,9 +1180,13 @@ func (r *restoreThrottle) onHealthFail() bool {
 			r.passiveMode = false
 			r.passiveLogged = false
 			r.passiveExitTS = now
-			_ = os.Remove(passiveMark)
+			clearPassiveMarker(natRunDir)
 		}
 	}
+}
+
+func (r *restoreThrottle) onHealthFail() bool {
+	r.refreshWindow(nowFn())
 	if r.passiveMode {
 		if !r.passiveLogged {
 			logf("health_fail in passive mode, skipping restore")
@@ -1241,25 +1203,35 @@ func (r *restoreThrottle) onRestoreDone() {
 	if r.windowCount >= restoreWindowMax {
 		logf("RESTORE window limit hit, entering passive mode")
 		r.passiveMode = true
-		_ = os.WriteFile(passiveMark, []byte{}, 0o644)
+		if err := wdWriteAtomic(filepath.Join(natRunDir, "watchdog_passive.marker"), nil, 0644); err != nil {
+			logf("passive marker: %v", err)
+		}
 	}
 }
 
 // ─── signal handling ────────────────────────────────────────────────────
 
-func handleSignals() {
+func handleSignals() func() {
 	ch := make(chan os.Signal, 4)
 	signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	done := make(chan struct{})
+	stopped := make(chan struct{})
 	go func() {
-		sig := <-ch
-		logf("received signal %v, shutting down", sig)
-		cancelWatchdog()
-		go func() {
-			<-ch
-			logf("second signal, forced exit")
+		defer close(stopped)
+		select {
+		case sig := <-ch:
+			cancelWatchdog()
+			logf("received signal %v, shutting down", sig)
+		case <-done:
+			return
+		}
+		select {
+		case <-ch:
 			os.Exit(2)
-		}()
+		case <-done:
+		}
 	}()
+	return func() { signal.Stop(ch); close(done); <-stopped }
 }
 
 // ─── main loop ──────────────────────────────────────────────────────────
@@ -1275,6 +1247,11 @@ func mainLoop() {
 			interval := ls.currentInterval
 			if isDozeFn() {
 				interval = intervalDoze
+			}
+			// The first lease refresh has a specific deadline even when the
+			// last activity sample still describes a sleeping, offline AP.
+			if d := ls.throttle.refreshAt.Sub(nowFn()); d > 0 && d < interval {
+				interval = d
 			}
 			if d := hsSched.maxSleep(nowFn()); d >= 0 && d < interval {
 				interval = d
@@ -1314,9 +1291,10 @@ func cleanupRulesMarkerActive(runPath string, now time.Time) bool {
 		return false
 	}
 	markerPath := filepath.Join(runPath, "cleanup_rules.marker")
-	b, err := os.ReadFile(markerPath)
+	b, err := readWDFile(markerPath, 96)
 	if err != nil {
-		return false
+		// 不能读取已存在的抑制标记时，不自动恢复被用户手动停止的规则。
+		return !os.IsNotExist(err)
 	}
 	mts, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
 	if err == nil && mts > 0 {
@@ -1340,31 +1318,17 @@ func handlePending(throttle *restoreThrottle) time.Duration {
 	touchMainLoopStep()
 	res := probeHotspotFn()
 	touchMainLoopStep()
-	if res.exitCode != 0 || res.stdout == "" {
+	if res.err != nil || res.exitCode != 0 || res.stdout == "" {
+		if throttle != nil && res.err == nil && res.exitCode == 1 {
+			throttle.activation = activationRetry{}
+		}
 		return intervalProbe
 	}
 	parts := strings.Fields(res.stdout)
-	if len(parts) < 2 {
-		logf("probe_hotspot: unexpected result %q", res.stdout)
+	if len(parts) != 2 {
 		return intervalProbe
 	}
-	iface, ip := parts[0], parts[1]
-	if cleanupRulesMarkerActive(natRunDir, nowFn()) {
-		logf("STATE PENDING: cleanup_rules.marker active, deferring full_init on %s", iface)
-		return intervalProbe
-	}
-	logf("STATE PENDING -> ACTIVE:%s (ip=%s); running full_init", iface, ip)
-	res = runActionFn("full_init", iface, ip)
-	touchMainLoopStep()
-	if !activated(res, iface) {
-		logf("full_init returned rc=%d; staying PENDING", res.exitCode)
-		return intervalProbe
-	}
-	writeStateFn(wdState{kind: stateActive, iface: iface})
-	m4Writer.tick(iface, nowFn())
-	wakeAppLimitLoop()
-	wakeOffloadSched()
-	return throttle.afterActivation(iface, res)
+	return throttle.activate("", parts[0], parts[1])
 }
 
 func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux) time.Duration {
@@ -1387,6 +1351,9 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 			return intervalRecovery
 		}
 		writeStateFn(wdState{kind: statePending})
+		if readState().kind != statePending {
+			return intervalRecovery
+		}
 		// 关热点后立即处理上一次的 offload 压制，避免等满整轮待机间隔。
 		wakeOffloadPlan()
 		if !finishRetirement(throttle) {
@@ -1395,31 +1362,22 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		return intervalProbe
 	}
 	parts := strings.Fields(probe.stdout)
-	if len(parts) < 2 {
-		return intervalNormal
+	if len(parts) != 2 || !validWDInterface(parts[0]) {
+		return intervalRecovery
 	}
 	newIface, newIP := parts[0], parts[1]
 
 	if newIface != activeIface {
-		logf("iface changed %s -> %s; migrating", activeIface, newIface)
-		res := runActionFn("migrate", activeIface, newIface, newIP)
-		touchMainLoopStep()
-		if activated(res, newIface) {
-			writeStateFn(wdState{kind: stateActive, iface: newIface})
-			m4Writer.tick(newIface, nowFn())
-			wakeAppLimitLoop()
-			wakeOffloadSched()
-			return throttle.afterActivation(newIface, res)
-		} else {
-			if throttle != nil {
-				throttle.resetActiveIface()
-			}
-			logf("migrate rc=%d; stopping stale m4 writer", res.exitCode)
-			m4Writer.hotspotDown()
+		// Do not keep attributing traffic to the previous AP during retries.
+		m4Writer.hotspotDown()
+		if throttle != nil {
+			throttle.resetActiveIface()
 		}
-		return intervalNormal
+		return throttle.activate(activeIface, newIface, newIP)
 	}
-
+	if throttle != nil {
+		throttle.activation = activationRetry{}
+	}
 	if throttle != nil && throttle.activeIface != "" && throttle.activeIface != newIface {
 		throttle.resetActiveIface()
 	}
@@ -1427,30 +1385,58 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 	now := nowFn()
 	onlineAcc.sample(now)
 	m4Writer.tick(newIface, now)
-	if aux.cap.due(newIface, now) {
+	// If sysfs is temporarily hidden, allow passive discovery to continue
+	// but do not trigger writes without an interface-generation token.
+	idx := readPositiveIfIndex(newIface)
+	if idx <= 0 {
+		return intervalRecovery
+	}
+	// Refresh an evicted snapshot without defeating failure backoff.
+	proof, valid := activeCapabilities(natRunDir, newIface, idx, now)
+	if aux.cap.due(newIface, now) || !valid && aux.cap.retry == 0 {
 		res := runActionFn("capability_probe", newIface)
 		touchMainLoopStep()
-		if res.exitCode != 0 || res.err != nil {
+		if readPositiveIfIndex(newIface) != idx {
+			return intervalRecovery
+		}
+		now = nowFn()
+		proof, valid = activeCapabilities(natRunDir, newIface, idx, now)
+		if res.exitCode != 0 || res.err != nil || !valid {
 			aux.cap.failed(newIface, now)
 		} else {
-			if aux.cap.retry > 0 || aux.cap.iface != newIface || aux.cap.ifindex != readPositiveIfIndex(newIface) {
-				aux.lastUplink = time.Time{}
-			}
-			aux.cap.mark(newIface, now)
+			// A previously unsupported uplink may now be usable, even on
+			// the same generation. Check it in this round.
+			aux.lastUplink = time.Time{}
+			aux.cap.mark(newIface, proof.when)
 		}
 	}
 
 	healthRC := checkHealthFn(newIface)
 	touchMainLoopStep()
+	if readPositiveIfIndex(newIface) != idx {
+		return intervalRecovery
+	}
+	job := pendingForGeneration(newIface, idx)
+	if job.core() && (healthRC == natHealthOK || healthRC == natHealthDeviceClassLost) {
+		healthRC = natHealthLost
+	}
 	switch healthRC {
-	case 0:
-		idx := readPositiveIfIndex(newIface)
+	case natHealthOK:
+		aux.pending.resume(job)
+		if job.stage != "" && readPositiveIfIndex(newIface) != idx {
+			return intervalRecovery
+		}
 		if throttle.refreshDue(newIface, idx, nowFn()) {
 			res := runActionFn("restore_rules", newIface, strconv.Itoa(idx))
 			touchMainLoopStep()
-			if res.exitCode != 0 && res.exitCode != 8 {
+			if readPositiveIfIndex(newIface) != idx {
 				return intervalRecovery
 			}
+			if res.err != nil || res.exitCode != 0 && res.exitCode != 8 {
+				throttle.deferRefresh(newIface, idx)
+				return intervalRecovery
+			}
+			throttle.refreshDelay = 0
 		}
 		if throttle != nil {
 			throttle.recordHealthyIface(newIface, idx)
@@ -1472,7 +1458,7 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		}
 		if recovering || now.Sub(aux.lastUplink) >= tcUplinkEvery {
 			// 已知不支持 IFB 时只保留能力重探测，不每三分钟空跑 shell。
-			if supported, known := capBool("uplink_supported"); (!known || supported) && !uplinkCooling(newIface, now) {
+			if (!valid || proof.uplink) && !uplinkCooling(newIface, now) {
 				if ok, unknown := nativeUplinkOK(newIface); !ok || unknown {
 					touchMainLoopStep()
 					_ = runActionFn("tc_uplink_healthy", newIface, strconv.Itoa(idx))
@@ -1486,7 +1472,7 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		}
 		return intervalNormal
 
-	case 2:
+	case natHealthBusy, natHealthUnknown:
 		return intervalNormal
 
 	default:
@@ -1494,6 +1480,9 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 			return intervalNormal
 		}
 		curIdx := readPositiveIfIndex(newIface)
+		if curIdx != idx {
+			return intervalRecovery
+		}
 		if throttle == nil {
 			throttle = &restoreThrottle{}
 		}
@@ -1594,36 +1583,38 @@ func main() {
 	time.Local = tzlocal.Location()
 
 	openLog()
+	stopSignals := handleSignals()
+	defer stopSignals()
 	hardenSelfProcess()
 	logf("hnc_watchdog %s starting, pid=%d", version, os.Getpid())
 
 	if !acquireLock() {
-		os.Exit(0)
+		return
 	}
 	defer releaseLock()
 	if watchdogShouldStop() {
 		return
 	}
 
-	if _, err := os.Stat(wdShell); err != nil {
+	if info, err := os.Lstat(wdShell); err != nil || !info.Mode().IsRegular() {
 		logf("FATAL: shell action driver missing at %s, cannot supervise", wdShell)
+		releaseLock()
 		os.Exit(3)
 	}
 
+	var workers sync.WaitGroup
+	touchMainLoopStep()
+	workers.Go(heartbeatLoop)
 	if err := wdActionsFlushFn(actionsFile, nowFn()); err != nil {
 		logf("action stats initial flush: %v", err)
 	}
 
-	touchMainLoopStep()
-	handleSignals()
-	go heartbeatLoop()
-	startLinkWatch()
-	startOffloadSched()
-
-	go alertScanLoop()
-	go appLimitApplyLoop()
-
+	startLinkWatch(&workers)
+	startOffloadSched(&workers)
+	workers.Go(alertScanLoop)
+	workers.Go(appLimitApplyLoop)
 	mainLoop()
+	stopWatchdogWorkers(&workers)
 	onExit()
 	logf("hnc_watchdog exiting normally")
 }
@@ -1662,8 +1653,8 @@ func appLimitHasWork(dataPath, runPath string) bool {
 			return true
 		}
 	}
-	b, err := os.ReadFile(filepath.Join(dataPath, "rules.json"))
-	if err == nil && len(b) < 8<<20 && bytes.Contains(b, []byte(`"app_qos"`)) {
+	b, err := readWDFile(filepath.Join(dataPath, "rules.json"), 16<<20)
+	if err == nil && bytes.Contains(b, []byte(`"app_qos"`)) {
 		var r struct {
 			Devices map[string]map[string]interface{} `json:"devices"`
 		}
@@ -1709,8 +1700,16 @@ func appLimitNextWait(idle, hasWork, quietOrNoClients bool, sinceLastApply time.
 func appLimitApplyLoop() {
 	script := binDir + "/apply_app_limits.sh"
 	dirty := runDir + "/app_limit.dirty"
-	if !sleepUntil(45 * time.Second) {
+	// 初始冷却期间若初始化已完成，立即接手通知，不让冷启动后的
+	// 应用限速空窗固定持续 45 秒。
+	start := time.NewTimer(45 * time.Second)
+	select {
+	case <-stopCh:
+		start.Stop()
 		return
+	case <-appLimitWakeCh:
+		start.Stop()
+	case <-start.C:
 	}
 	var lastApply time.Time
 	var retry appLimitRetry

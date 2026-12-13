@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -88,13 +89,21 @@ func TestHNC06RealPathsPublishObservationsToVectorSync(t *testing.T) {
 		t.Fatal("预期脚本返回非 0")
 	}
 
-	// 任务恢复: 修好写盘后再成功写一次。
+	// 移除故障目录后仍然不是首装。无快照的写入必须失败，
+	// 提供真实的已知良好备份后再由受控写路径恢复。
 	if err := os.RemoveAll(rulesPath); err != nil {
 		t.Fatal(err)
 	}
 	rulesStore.Invalidate(dir)
+	if err := rulesStore.SetBlacklist(dir, "aa:bb:cc:dd:ee:06", true); !errors.Is(err, errMissingRules) {
+		t.Fatalf("不得将已知丢失的规则当作首装: %v", err)
+	}
+	writeFileT(t, filepath.Join(dir, "data", ".json_backups", "rules.json.1.bak"), `{"devices":{},"blacklist":[],"hotspot_ssid":"from-backup"}`)
 	if err := rulesStore.SetBlacklist(dir, "aa:bb:cc:dd:ee:06", true); err != nil {
 		t.Fatalf("恢复后写入应成功: %v", err)
+	}
+	if got, err := rulesStore.ReadAll(dir); err != nil || got["hotspot_ssid"] != "from-backup" {
+		t.Fatalf("写入没有保留恢复的配置: %v %v", got, err)
 	}
 
 	s.CoreHub().RefreshSnapshotNow()

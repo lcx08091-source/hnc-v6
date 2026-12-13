@@ -1,12 +1,12 @@
-// dataplane_tier_v6.go — HNC v6.0.0 · Vector (T2 零子进程三级自适应限速引擎):
+// dataplane_tier_v6.go — HNC v6.0.0 · Vector (T2 原生数据面与有界只读能力探测):
 //
 // 核心架构与硬门禁保证:
 //  1. 单写者串行执行器 DataplaneActor:
 //     - 所有内核 RTNetlink 写操作收敛至唯一常驻写协程复用长连接 AF_NETLINK, 彻底消除跨协程写竞争;
-//     - CurrentDataplaneTierStatus() 纯走 atomic.Value + 64 位原子计数器, 零锁阻塞读请求 (< 30ns);
+//     - CurrentDataplaneTierStatus() 纯走 atomic.Value + 64 位原子计数器, 读快照时不访问文件或执行外部命令;
 //     - 内置按 (操作域, hncDir, iface, ifindex) 索引的 O(1) 增量摘要对账表, 自动去重无变化的重复下发。
-//  2. 三级自适应限速层级与启动期实证探针 ProbeDataplaneTier(hncDir, iface):
-//     - tier1_ebpf_edt: 硬件卸载已受控 + clsact BPF 就绪 + sch_fq (或 mq 子队列 fq) 实测可用;
+//  2. 三级自适应限速层级与运行期探针 ProbeDataplaneTier(hncDir, iface):
+//     - tier1_ebpf_edt: 预留层级，除卸载、clsact 与 fq 外还要求 EDT 时间戳调度器已绑定且有读回证据。
 //     - tier2_native_netlink: 长连接 AF_NETLINK 原生维护 HTB 根/设备类/1:8010 Vector Express/1:9990 UpdateLeash + fq_codel 叶子;
 //     - tier3_atomic_batch: 内存拼装 `tc -force -batch -` + `iptables-restore -w 2 --noflush` 管道兜底 (单次事务严格 <= 3 次子进程)。
 //  3. 32 位 ARM 对齐铁律: 所有包含 atomic.Uint64 / atomic.Int64 的结构体一律将 64 位原子字段置于 offset 0;
@@ -47,6 +47,13 @@ const (
 // DataplaneTierStatus 暴露给 /api/vector_sync 与 /api/dataplane_verify 的零阻塞实时层级快照。
 // 铁律锁序: arb.mu(先释放) -> DefaultDataplaneActor().Do -> nativeDPLockMu, 严禁持 nativeDPLockMu 调用 Actor.Do!
 type DataplaneTierStatus struct {
+	EDTReady            bool  `json:"edt_ready"`
+	ProbeStale          bool  `json:"probe_stale"`
+	ProbedAt            int64 `json:"probed_at,omitempty"`
+	ProbedIfindex       int   `json:"probed_ifindex,omitempty"`
+	ValidUntil          int64 `json:"valid_until,omitempty"`
+	probeSerial         uint64
+	probeExpiry         time.Time
 	ActiveTier          string `json:"active_tier"` // 探测能力，不能用作最近一次实际执行结果。
 	ShaperBackend       string `json:"shaper_backend,omitempty"`
 	ShaperStatus        string `json:"shaper_status,omitempty"`
@@ -72,12 +79,16 @@ type DataplaneTierStatus struct {
 }
 
 type dataplaneProbeSnapshot struct {
-	tier              string
-	iface             string
-	offloadControlled bool
-	clsactBPFReady    bool
-	schFQAvailable    bool
-	rtnetlinkReady    bool
+	index                int
+	probedAt, validUntil time.Time
+	serial               uint64
+	edtReady             bool
+	tier                 string
+	iface                string
+	offloadControlled    bool
+	clsactBPFReady       bool
+	schFQAvailable       bool
+	rtnetlinkReady       bool
 }
 
 type v6ShaperDesiredState struct {
@@ -109,7 +120,7 @@ type dataplaneActorJob struct {
 }
 
 // DataplaneActor 单写者串行数据面执行器。
-// 严格遵守 32 位 ARM 对齐铁律: 所有 64 位原子字段严格排在结构体最起始位置 (offset 0..63)。
+// 严格遵守 32 位 ARM 对齐铁律: 所有 64 位原子字段严格排在结构体最起始位置 (从 offset 0 开始连续排列)。
 type DataplaneActor struct {
 	savedForks             atomic.Uint64
 	nlOpsTotal             atomic.Uint64
@@ -120,6 +131,7 @@ type DataplaneActor struct {
 	lastApplyUsec          atomic.Int64
 	lastUpdatedUnix        atomic.Int64
 	closedFlag             atomic.Int64
+	probeSerial            atomic.Uint64
 
 	statusSnap atomic.Value // 存放不可变 DataplaneTierStatus 值副本
 	reqCh      chan dataplaneActorJob
@@ -152,7 +164,8 @@ type dpTierHooks struct {
 	runTier3Cmd       func(bin string, args []string, stdin []byte) error
 	resolveBin        func(name string) string
 	acquireLock       func(hncDir, op string) (func(), error)
-	offloadControlled func(hncDir, iface string) bool
+	offloadValidUntil func(hncDir, iface string) time.Time
+	edtReady          func(hncDir, iface string) bool
 	clsactPinnedReady func(hncDir, iface string) bool
 	schFQSysReady     func(hncDir string) bool
 }
@@ -179,7 +192,7 @@ func defaultDPTierHooks() dpTierHooks {
 		runTier3Cmd:       defaultRunTier3PipeCmd,
 		resolveBin:        resolveDataplaneSystemBin,
 		acquireLock:       acquireNativeDataplaneLock,
-		offloadControlled: defaultCheckOffloadControlled,
+		offloadValidUntil: verifiedOffloadUntil,
 		clsactPinnedReady: defaultCheckClsactPinnedReady,
 		schFQSysReady:     defaultCheckSchFQSysReady,
 	}
@@ -549,6 +562,10 @@ func (a *DataplaneActor) publishSnapshotLocked() {
 		upBgCeil = a.expressSpec.upBgCeilKbps
 	}
 	snap := DataplaneTierStatus{
+		EDTReady:            a.probeState.edtReady,
+		ProbedIfindex:       a.probeState.index,
+		probeSerial:         a.probeState.serial,
+		probeExpiry:         a.probeState.validUntil,
 		ActiveTier:          tier,
 		SavedForks:          a.savedForks.Load(),
 		LastNetlinkUsec:     a.lastApplyUsec.Load(),
@@ -572,6 +589,10 @@ func (a *DataplaneActor) publishSnapshotLocked() {
 		ProbedIface:         a.probeState.iface,
 		UpdatedAt:           now,
 	}
+	if !a.probeState.probedAt.IsZero() {
+		snap.ProbedAt = a.probeState.probedAt.Unix()
+		snap.ValidUntil = a.probeState.validUntil.Unix()
+	}
 	a.statusSnap.Store(snap)
 }
 
@@ -583,7 +604,7 @@ func CurrentDataplaneTierStatus() DataplaneTierStatus {
 // Status 无锁读取指定 DataplaneActor 的最新层级与性能指标。
 func (a *DataplaneActor) Status() DataplaneTierStatus {
 	if a == nil {
-		return DataplaneTierStatus{ActiveTier: DataplaneTierNativeNetlink}
+		return DataplaneTierStatus{ActiveTier: DataplaneTierNativeNetlink, ProbeStale: true}
 	}
 	var st DataplaneTierStatus
 	if raw := a.statusSnap.Load(); raw != nil {
@@ -603,236 +624,326 @@ func (a *DataplaneActor) Status() DataplaneTierStatus {
 	if u := a.lastUpdatedUnix.Load(); u > 0 {
 		st.UpdatedAt = u
 	}
+	st.expireProbe(a.probeSerial.Load(), time.Now())
 	return st
+}
+
+// A write to an unrelated counter or shaper must never renew probe evidence.
+// Read-side expiry performs no I/O, even when the hotspot has gone idle.
+func (s *DataplaneTierStatus) expireProbe(serial uint64, now time.Time) {
+	s.ProbeStale = s.ProbedAt == 0 || serial != s.probeSerial || !now.Before(s.probeExpiry) ||
+		now.Unix() < s.ProbedAt || now.Unix() >= s.ValidUntil
+	if !s.ProbeStale {
+		return
+	}
+	s.OffloadControlled = false
+	s.ClsactBPFReady = false
+	s.EDTReady = false
+	s.SchFQAvailable = false
+	s.RTNetlinkReady = false
+	// Match an unprobed actor. This is the first path to try, not evidence
+	// that a native shaper has succeeded (see ShaperBackend).
+	s.ActiveTier = DataplaneTierNativeNetlink
+}
+
+// Called inside the actor. Suppress a native attempt only when the latest
+// failure still refers to this hotspot generation and has not expired.
+func (a *DataplaneActor) nativeProbeAllowsRTNL(iface string, idx int) bool {
+	p := a.probeState
+	if p.tier != DataplaneTierAtomicBatch || p.iface != iface || p.index != idx || p.serial != a.probeSerial.Load() {
+		return true
+	}
+	now := time.Now()
+	return now.Before(p.probedAt) || !now.Before(p.validUntil) || now.Unix() < p.probedAt.Unix() || now.Unix() >= p.validUntil.Unix()
 }
 
 // ── 启动期与运行期自适应实证探针 ProbeDataplaneTier ────────────────────────────
 
+// No scheduler of its own. Existing UI and topology requests may trigger a
+// probe. A healthy result expires at the earlier of the guard and this TTL.
 const dpTierActiveRecheckInterval = 15 * time.Second
+
+type dpTierSignature struct {
+	iface string
+	index int
+	files [4]os.FileInfo
+}
+
+func (s dpTierSignature) same(other dpTierSignature) bool {
+	if s.iface != other.iface || s.index != other.index {
+		return false
+	}
+	for i, before := range s.files {
+		after := other.files[i]
+		if before == nil || after == nil {
+			if before != nil || after != nil {
+				return false
+			}
+			continue
+		}
+		if !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+			return false
+		}
+	}
+	return true
+}
+
+func tierSignature(h dpTierHooks, dir, requested string) (dpTierSignature, bool) {
+	raw, st := readOffloadSnapshot(filepath.Join(dir, "run", "hnc_state"), 128)
+	iface, active := strings.CutPrefix(strings.TrimSpace(string(raw)), "ACTIVE:")
+	if !active || !isValidHotspotIfaceName(iface) || (requested != "" && requested != iface) {
+		return dpTierSignature{}, false
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "data", "hnc.paused")); !os.IsNotExist(err) {
+		return dpTierSignature{}, false
+	}
+	idx, err := h.ifaceIndex(iface)
+	if err != nil || idx <= 0 {
+		return dpTierSignature{}, false
+	}
+	s := dpTierSignature{iface: iface, index: idx}
+	s.files[0] = st
+	for i, file := range []string{"qdisc_caps.json", "offload_guard.json", "offload_guard.clsact"} {
+		s.files[i+1], _ = os.Lstat(filepath.Join(dir, "run", file))
+	}
+	return s, true
+}
+
+type dpTierProbe struct {
+	automatic bool
+	actor     *DataplaneActor
+	hooks     dpTierHooks
+	dir       string
+	sig       dpTierSignature
+	serial    uint64
+}
+
+// The default actor represents one active hotspot. Cache only its latest
+// generation, even when a module tree has been replaced.
+type dpTierCacheEntry struct {
+	dir    string
+	sig    dpTierSignature
+	serial uint64
+	next   time.Time
+}
 
 var (
 	dpTierRefreshMu      sync.Mutex
-	dpTierLastSigByDir   = make(map[string]string, 2)
-	dpTierLastProbeAt    = make(map[string]time.Time, 2)
-	dpTierRefreshRunning bool
-	dpTierRefreshPendDir string
-	dpTierRefreshPendIfc string
-	dpTierRefreshWaiters []chan struct{}
+	dpTierCache          dpTierCacheEntry
+	dpTierRefreshDone    chan struct{}
+	dpTierRefreshPending *dpTierProbe
 )
 
 func clearDataplaneTierCache(hncDir string) {
-	hncDir = strings.TrimSpace(hncDir)
+	dir := strings.TrimSpace(hncDir)
 	dpTierRefreshMu.Lock()
-	if hncDir == "" {
-		clear(dpTierLastSigByDir)
-		clear(dpTierLastProbeAt)
-	} else {
-		delete(dpTierLastSigByDir, hncDir)
-		delete(dpTierLastProbeAt, hncDir)
-	}
-	dpTierRefreshMu.Unlock()
-}
-
-func buildDataplaneTierRuntimeSig(hncDir, iface string) string {
-	var sb strings.Builder
-	sb.Grow(160)
-	sb.WriteString(iface)
-	for _, rel := range []string{
-		"run/hnc_state",
-		"run/qdisc_caps.json",
-		"run/clsact.state",
-		"run/offload_guard.json",
-		"run/offload_guard.state",
-		"run/offload_slowpath.active",
-	} {
-		sb.WriteByte('|')
-		if st, err := os.Stat(filepath.Join(hncDir, rel)); err == nil {
-			sb.WriteString(strconv.FormatInt(st.Size(), 10))
-			sb.WriteByte('@')
-			sb.WriteString(strconv.FormatInt(st.ModTime().UnixNano(), 10))
-		} else {
-			sb.WriteByte('-')
+	if dpTierCache.dir != "" && (dir == "" || dir == dpTierCache.dir) {
+		if defaultDPActorReady.Load() {
+			defaultDPActor.probeSerial.Add(1)
 		}
-	}
-	return sb.String()
-}
-
-func shouldRefreshDataplaneTier(hncDir, iface string) (string, string, bool) {
-	hncDir = strings.TrimSpace(hncDir)
-	if hncDir == "" || !useNativeDataplane(hncDir) {
-		return "", "", false
-	}
-	resolved := strings.TrimSpace(iface)
-	if resolved == "" {
-		resolved = readHotspotIfaceName(hncDir)
-	}
-	if resolved == "" {
-		clearDataplaneTierCache(hncDir)
-		return "", "", false
-	}
-	sig := buildDataplaneTierRuntimeSig(hncDir, resolved)
-	now := time.Now()
-	curTier := ""
-	if defaultDPActorReady.Load() {
-		curTier = CurrentDataplaneTierStatus().ActiveTier
-	}
-	screenOff := activityNow().screenOff()
-
-	dpTierRefreshMu.Lock()
-	prevSig, hasSig := dpTierLastSigByDir[hncDir]
-	lastAt := dpTierLastProbeAt[hncDir]
-	need := !hasSig || prevSig != sig
-	if !need && !screenOff && curTier != DataplaneTierEDT && now.Sub(lastAt) >= dpTierActiveRecheckInterval {
-		need = true
-	}
-	if need {
-		dpTierLastSigByDir[hncDir] = sig
-		dpTierLastProbeAt[hncDir] = now
+		dpTierCache = dpTierCacheEntry{}
+		dpTierRefreshPending = nil
 	}
 	dpTierRefreshMu.Unlock()
-	return resolved, sig, need
 }
 
-// RefreshDataplaneTierSync 在确认不持有 nativeDPLockMu 的上下文中按需同步刷新数据面 Tier 探针。
-func RefreshDataplaneTierSync(hncDir, iface string) string {
-	resolved, _, need := shouldRefreshDataplaneTier(hncDir, iface)
-	if !need {
-		return CurrentDataplaneTierStatus().ActiveTier
+func tierIdle() bool {
+	act := activityNow()
+	return act.Known && !act.WebUIActive && (!act.HotspotActive || act.ClientsOnline <= 0)
+}
+
+func newTierProbe(actor *DataplaneActor, dir, iface string, automatic bool) *dpTierProbe {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return nil
 	}
-	return ProbeDataplaneTier(hncDir, resolved)
+	if automatic && (tierIdle() || !useNativeDataplane(dir)) {
+		clearDataplaneTierCache(dir)
+		return nil
+	}
+	h := getDPTierHooks()
+	sig, ok := tierSignature(h, dir, strings.TrimSpace(iface))
+	if !ok {
+		if actor == nil || (defaultDPActorReady.Load() && actor == defaultDPActor) {
+			clearDataplaneTierCache(dir)
+		} else {
+			actor.probeSerial.Add(1)
+		}
+		return nil
+	}
+	if actor == nil {
+		actor = DefaultDataplaneActor()
+	}
+	if !defaultDPActorReady.Load() || actor != defaultDPActor {
+		return &dpTierProbe{actor: actor, hooks: h, dir: dir, sig: sig, serial: actor.probeSerial.Add(1), automatic: automatic}
+	}
+	now := time.Now()
+	dpTierRefreshMu.Lock()
+	defer dpTierRefreshMu.Unlock()
+	if automatic && dpTierCache.dir == dir && dpTierCache.serial == actor.probeSerial.Load() &&
+		dpTierCache.sig.same(sig) && now.Before(dpTierCache.next) {
+		return nil
+	}
+	serial := actor.probeSerial.Add(1)
+	dpTierCache = dpTierCacheEntry{dir: dir, sig: sig, serial: serial, next: now.Add(offloadSampleTTL)}
+	return &dpTierProbe{actor: actor, hooks: h, dir: dir, sig: sig, serial: serial, automatic: automatic}
 }
 
-// RefreshDataplaneTierIfNeeded 按运行时状态文件签名去重触发异步单飞 ProbeDataplaneTier:
-//   - 热点未开启或熄屏无状态变化时零唤醒、零空转;
-//   - 异步单飞脱离调用方锁栈执行, 严格遵守 arb.mu -> Actor.Do -> nativeDPLockMu 铁律锁序。
+// RefreshDataplaneTierSync must not be called under nativeDPLockMu.
+func RefreshDataplaneTierSync(hncDir, iface string) string {
+	if req := newTierProbe(nil, hncDir, iface, true); req != nil {
+		return req.run()
+	}
+	return CurrentDataplaneTierStatus().ActiveTier
+}
+
+// Keep one worker and only the latest pending generation. A stale result
+// cannot publish after a pause, restart or same-name interface replacement.
 func RefreshDataplaneTierIfNeeded(hncDir, iface string) {
-	resolved, _, need := shouldRefreshDataplaneTier(hncDir, iface)
-	if !need {
+	req := newTierProbe(nil, hncDir, iface, true)
+	if req == nil {
 		return
 	}
-	hncDir = strings.TrimSpace(hncDir)
 	dpTierRefreshMu.Lock()
-	if dpTierRefreshRunning {
-		dpTierRefreshPendDir = hncDir
-		dpTierRefreshPendIfc = resolved
+	if req.serial != req.actor.probeSerial.Load() {
 		dpTierRefreshMu.Unlock()
 		return
 	}
-	dpTierRefreshRunning = true
+	if dpTierRefreshDone != nil {
+		dpTierRefreshPending = req
+	} else {
+		dpTierRefreshDone = make(chan struct{})
+		go runPendingTierProbes(req)
+	}
 	dpTierRefreshMu.Unlock()
-
-	go func(firstDir, firstIfc string) {
-		dir, ifc := firstDir, firstIfc
-		for {
-			_ = ProbeDataplaneTier(dir, ifc)
-			dpTierRefreshMu.Lock()
-			if dpTierRefreshPendDir != "" {
-				dir = dpTierRefreshPendDir
-				ifc = dpTierRefreshPendIfc
-				dpTierRefreshPendDir = ""
-				dpTierRefreshPendIfc = ""
-				dpTierRefreshMu.Unlock()
-				continue
-			}
-			dpTierRefreshRunning = false
-			waiters := dpTierRefreshWaiters
-			dpTierRefreshWaiters = nil
-			dpTierRefreshMu.Unlock()
-			for _, ch := range waiters {
-				close(ch)
-			}
-			return
-		}
-	}(hncDir, resolved)
 }
 
-// WaitDataplaneTierRefreshIdle 等待异步 Tier 刷新单飞任务排空(供测试确定性同步)。
+func runPendingTierProbes(req *dpTierProbe) {
+	for req != nil {
+		req.run()
+		dpTierRefreshMu.Lock()
+		req = dpTierRefreshPending
+		dpTierRefreshPending = nil
+		if req == nil {
+			close(dpTierRefreshDone)
+			dpTierRefreshDone = nil
+		}
+		dpTierRefreshMu.Unlock()
+	}
+}
+
 func WaitDataplaneTierRefreshIdle() {
 	dpTierRefreshMu.Lock()
-	if !dpTierRefreshRunning {
-		dpTierRefreshMu.Unlock()
-		return
-	}
-	ch := make(chan struct{})
-	dpTierRefreshWaiters = append(dpTierRefreshWaiters, ch)
+	done := dpTierRefreshDone
 	dpTierRefreshMu.Unlock()
-	<-ch
+	if done != nil {
+		<-done
+	}
 }
 
-// ProbeDataplaneTier 实测探测当前设备内核与硬件卸载受控状态, 选定最优限速层级:
-//   - tier1_ebpf_edt: 硬件卸载已受控 + clsact BPF 生效 + sch_fq (或 mq 子队列 fq) 可用;
-//   - tier2_native_netlink: AF_NETLINK RTNetlink 原生 HTB + fq_codel 可用;
-//   - tier3_atomic_batch: 回退内存 `tc -force -batch -` + `iptables-restore -w 2 --noflush` 批处理管道。
+// ProbeDataplaneTier probes capabilities. It does not certify that a shaper
+// has processed traffic or select a backend on behalf of a writer.
 func ProbeDataplaneTier(hncDir, iface string) string {
 	return probeDataplaneTierOnActor(DefaultDataplaneActor(), hncDir, iface)
 }
 
 func probeDataplaneTierOnActor(actor *DataplaneActor, hncDir, iface string) string {
-	hncDir = strings.TrimSpace(hncDir)
-	iface = strings.TrimSpace(iface)
-	if iface == "" && hncDir != "" {
-		iface = readHotspotIfaceName(hncDir)
+	if req := newTierProbe(actor, hncDir, iface, false); req != nil {
+		return req.run()
 	}
-	h := getDPTierHooks()
+	return actor.Status().ActiveTier
+}
 
-	ifidx := 0
-	if iface != "" {
-		if idx, err := h.ifaceIndex(iface); err == nil && idx > 0 {
-			ifidx = idx
+func (p *dpTierProbe) cancelled() bool {
+	return p.actor.probeSerial.Load() != p.serial || (p.automatic && tierIdle())
+}
+
+func (p *dpTierProbe) current() bool {
+	if p.cancelled() {
+		return false
+	}
+	if _, err := os.Lstat(filepath.Join(p.dir, "run", "native_dp.disabled")); p.automatic && !os.IsNotExist(err) {
+		return false
+	}
+	sig, ok := tierSignature(p.hooks, p.dir, p.sig.iface)
+	return ok && sig.same(p.sig)
+}
+
+func (p *dpTierProbe) run() string {
+	a, h, dir, iface := p.actor, p.hooks, p.dir, p.sig.iface
+	if p.cancelled() {
+		a.probeSerial.CompareAndSwap(p.serial, p.serial+1)
+		return a.Status().ActiveTier
+	}
+	now := time.Now()
+	// Report validity in whole Unix seconds. Keep a monotonic deadline as
+	// well so changing the wall clock cannot prolong a stale success.
+	expiry := now.Add(offloadSampleTTL - time.Duration(now.Nanosecond()))
+	rtnl, clsact, fq := h.probeKernel(p.sig.index)
+	offloadOK, clsactOK, edtOK := false, false, false
+	if rtnl && !p.cancelled() {
+		until := h.offloadValidUntil(dir, iface)
+		offloadOK = until.After(now)
+		if offloadOK && until.Before(expiry) {
+			expiry = now.Add(until.Sub(now))
 		}
+		clsactOK = clsact && !p.cancelled() && h.clsactPinnedReady(dir, iface)
+		fq = fq || h.schFQSysReady(dir)
+		// The bundled HNC classifier marks traffic and counts bytes. Only
+		// positive readback of an actual timestamp scheduler can enable EDT.
+		edtOK = offloadOK && clsactOK && fq && h.edtReady != nil && h.edtReady(dir, iface)
 	}
-	hasRTNL, qdiscHasClsact, qdiscHasFQ := h.probeKernel(ifidx)
-	offloadOK := h.offloadControlled(hncDir, iface)
-	clsactOK := qdiscHasClsact && h.clsactPinnedReady(hncDir, iface)
-	schFQOK := qdiscHasFQ || h.schFQSysReady(hncDir)
-
 	selected := DataplaneTierAtomicBatch
-	switch {
-	case hasRTNL && offloadOK && clsactOK && schFQOK:
-		selected = DataplaneTierEDT
-	case hasRTNL:
-		selected = DataplaneTierNativeNetlink
-	default:
-		selected = DataplaneTierAtomicBatch
+	if !rtnl {
+		fq = false
+		if !activityNow().screenOff() {
+			expiry = now.Add(dpTierActiveRecheckInterval - time.Duration(now.Nanosecond()))
+		}
 	}
-
-	_ = actor.Do("probe_tier", func(a *DataplaneActor) error {
-		if a.probeState.tier != selected || a.probeState.iface != iface {
-			// 网卡变化或内核能力恢复时，即使限速值不变也要允许重新下发。
-			delete(a.reconcileMap, "shaper:"+hncDir+":"+iface)
+	if edtOK {
+		selected = DataplaneTierEDT
+	} else if rtnl {
+		selected = DataplaneTierNativeNetlink
+	}
+	published := false
+	err := a.Do("probe_tier", func(actor *DataplaneActor) error {
+		if !p.current() || !time.Now().Before(expiry) {
+			return nil
 		}
-		a.probeState = dataplaneProbeSnapshot{
-			tier:              selected,
-			iface:             iface,
-			offloadControlled: offloadOK,
-			clsactBPFReady:    clsactOK,
-			schFQAvailable:    schFQOK,
-			rtnetlinkReady:    hasRTNL,
+		if actor.probeState.tier != selected || actor.probeState.iface != iface || actor.probeState.index != p.sig.index {
+			delete(actor.reconcileMap, "shaper:"+dir+":"+iface)
 		}
-		a.publishSnapshotLocked()
+		actor.probeState = dataplaneProbeSnapshot{
+			tier: selected, iface: iface, index: p.sig.index, serial: p.serial, probedAt: now, validUntil: expiry,
+			offloadControlled: offloadOK, clsactBPFReady: clsactOK, schFQAvailable: fq,
+			rtnetlinkReady: rtnl, edtReady: edtOK,
+		}
+		actor.publishSnapshotLocked()
+		published = true
 		return nil
 	})
-
-	if hncDir != "" && useNativeDataplane(hncDir) {
-		if iface != "" && defaultDPActorReady.Load() && actor == defaultDPActor {
-			sig := buildDataplaneTierRuntimeSig(hncDir, iface)
-			dpTierRefreshMu.Lock()
-			dpTierLastSigByDir[hncDir] = sig
-			dpTierLastProbeAt[hncDir] = time.Now()
-			dpTierRefreshMu.Unlock()
+	if err != nil || !published {
+		a.probeSerial.CompareAndSwap(p.serial, p.serial+1)
+		return a.Status().ActiveTier
+	}
+	if defaultDPActorReady.Load() && a == defaultDPActor {
+		dpTierRefreshMu.Lock()
+		if dpTierCache.serial == p.serial {
+			dpTierCache.next = expiry
 		}
-		st := actor.Status()
-		if b, err := json.Marshal(st); err == nil {
-			runDir := filepath.Join(hncDir, "run")
-			_ = os.MkdirAll(runDir, 0o755)
+		dpTierRefreshMu.Unlock()
+	}
+	if useNativeDataplane(dir) && a.probeSerial.Load() == p.serial {
+		if b, err := json.Marshal(a.Status()); err == nil {
+			runDir := filepath.Join(dir, "run")
 			_ = discoverWriteAtomic(filepath.Join(runDir, "dataplane_tier.json"), append(b, '\n'))
 		}
 	}
-	return selected
+	return a.Status().ActiveTier
 }
 
 func defaultCheckOffloadControlled(hncDir, iface string) bool {
-	return verifyCurrentOffload(hncDir, iface)
+	return verifiedOffloadUntil(hncDir, iface).After(time.Now())
 }
 
 // A pin or marker may outlive either hook. Confirm that the two live programs
@@ -858,29 +969,28 @@ func defaultCheckSchFQSysReady(hncDir string) bool {
 	if _, err := os.Stat("/sys/module/sch_fq"); err == nil {
 		return true
 	}
-	if hncDir != "" {
-		if b, err := os.ReadFile(filepath.Join(hncDir, "run", "qdisc_caps.json")); err == nil && len(b) > 0 {
-			var qc struct {
-				Available []string `json:"available"`
-				Chosen    string   `json:"chosen"`
-				SchFQ     bool     `json:"sch_fq"`
-				FQ        bool     `json:"fq"`
-			}
-			if json.Unmarshal(b, &qc) == nil {
-				if qc.SchFQ || qc.FQ {
-					return true
-				}
-				chosen := strings.ToLower(strings.TrimSpace(qc.Chosen))
-				if chosen == "fq" || chosen == "sch_fq" {
-					return true
-				}
-				for _, item := range qc.Available {
-					name := strings.ToLower(strings.TrimSpace(item))
-					if name == "fq" || name == "sch_fq" {
-						return true
-					}
-				}
-			}
+	if hncDir == "" {
+		return false
+	}
+	// bin/qdisc_caps.sh records successful probes in available[] and the
+	// producer's boot ID. A chosen preference or a previous kernel is not
+	// evidence that the running kernel can create fq.
+	b, _ := readOffloadSnapshot(filepath.Join(hncDir, "run", "qdisc_caps.json"), 64<<10)
+	return qdiscProbeSupportsFQ(b)
+}
+
+func qdiscProbeSupportsFQ(b []byte) bool {
+	var qc struct {
+		Schema    int      `json:"schema"`
+		BootID    string   `json:"boot_id"`
+		Available []string `json:"available"`
+	}
+	if json.Unmarshal(b, &qc) != nil || qc.Schema != 1 || !guardBootMatches(qc.BootID) {
+		return false
+	}
+	for _, item := range qc.Available {
+		if item == "fq" {
+			return true
 		}
 	}
 	return false
@@ -957,7 +1067,7 @@ func resetGlobalShaperOnActor(actor *DataplaneActor, hncDir string) error {
 			return errors.New("无法确认可复位的 HNC 根队列")
 		}
 
-		if a.probeState.tier != DataplaneTierAtomicBatch {
+		if a.nativeProbeAllowsRTNL(iface, downIdx) {
 			nlErr := a.runWithPersistentSocket(h, func(fd int) error {
 				_, err := h.tuneShaperOnSock(fd, downIdx, 0, ifbIdx, 0)
 				return err
@@ -1069,7 +1179,7 @@ func tuneGlobalShaperOnActor(actor *DataplaneActor, hncDir string, downKbps, upK
 			return errGlobalShaperNeedIFBInit
 		}
 
-		if a.probeState.tier != DataplaneTierAtomicBatch {
+		if a.nativeProbeAllowsRTNL(iface, downIdx) {
 			nlErr := a.runWithPersistentSocket(h, func(fd int) error {
 				_, err := h.tuneShaperOnSock(fd, downIdx, downBps, ifbIdx, upBps)
 				return err
@@ -1233,7 +1343,7 @@ func applyVectorExpressOnActor(actor *DataplaneActor, hncDir string, enable bool
 			}
 		}
 
-		if a.probeState.tier != DataplaneTierAtomicBatch {
+		if a.nativeProbeAllowsRTNL(iface, downIdx) {
 			nlErr := a.runWithPersistentSocket(h, func(fd int) error {
 				_, bErr := h.applyBatchOnSock(fd, allMsgs)
 				return bErr
@@ -1492,7 +1602,7 @@ func applyUpdateLeashOnActor(actor *DataplaneActor, hncDir string, leashMark uin
 			}
 		}
 
-		if a.probeState.tier != DataplaneTierAtomicBatch {
+		if a.nativeProbeAllowsRTNL(iface, downIdx) {
 			nlErr := a.runWithPersistentSocket(h, func(fd int) error {
 				_, bErr := h.applyBatchOnSock(fd, allMsgs)
 				return bErr

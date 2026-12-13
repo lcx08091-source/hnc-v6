@@ -43,33 +43,15 @@ import (
 
 // ── 白名单 ────────────────────────────────────────────────────
 
-// syncWhitelist 让 rules.json 的白名单状态落到 iptables(bin/whitelist_sync.sh)。
-func syncWhitelist(hncDir string, prev actionResp) actionResp {
-	rc, out := runBin(hncDir, "whitelist_sync.sh")
-	out = strings.TrimSpace(out)
-	if rc != 0 {
-		return actionResp{OK: false, Error: "whitelist sync failed", Detail: lastLine(out)}
-	}
-	if d := lastLine(out); d != "" {
-		prev.Detail = d
-	}
-	return prev
-}
-
 func actionDeviceWhitelistSet(hncDir string, p map[string]string) actionResp {
 	mac := strings.ToLower(strings.TrimSpace(p["mac"]))
-	if !validMAC(mac) {
-		return actionResp{OK: false, Error: "bad params", Detail: "invalid mac"}
+	if !validMAC(mac) || mac == allHotspotMAC || mac == "ff:ff:ff:ff:ff:ff" || isSimMAC(mac) {
+		return filterRejected("bad params", "invalid mac")
 	}
-	v := p["enabled"]
-	if v != "true" && v != "false" {
-		return actionResp{OK: false, Error: "bad params", Detail: "enabled must be true/false"}
+	if p["enabled"] != "true" && p["enabled"] != "false" {
+		return filterRejected("bad params", "enabled must be true/false")
 	}
-	if err := rulesStore.SetWhitelist(hncDir, mac, v == "true"); err != nil {
-		return actionResp{OK: false, Error: "write failed", Detail: strings.TrimSpace(err.Error())}
-	}
-	rulesStore.Invalidate(hncDir)
-	return syncWhitelist(hncDir, actionResp{OK: true})
+	return applyWhitelist(hncDir, mac, p["enabled"] == "true")
 }
 
 // ── QoS 策略(仅 root HTB 兼容链路时生效, 见 tc_manager.sh qos_*) ──
@@ -198,6 +180,11 @@ func isProtectedRunSelfFile(name string) bool {
 
 func actionCacheClear(hncDir string) actionResp {
 	n := 0
+	for _, sub := range []string{"", "run", "cache", "data", "data/self_studio", "data/dpi_history"} {
+		if e := backupDirCheck(filepath.Join(hncDir, sub), false); e != nil && !os.IsNotExist(e) {
+			return actionResp{Error: "unsafe cache directory", Detail: e.Error()}
+		}
+	}
 	for _, f := range []string{"hostname_cache", "dev_class_cache"} {
 		if err := os.Remove(filepath.Join(hncDir, "cache", f)); err == nil {
 			n++
@@ -220,13 +207,8 @@ func actionCacheClear(hncDir string) actionResp {
 			if e.IsDir() {
 				continue
 			}
-			name := e.Name()
-			if isOrphanTmpFileName(name) {
-				info, ierr := e.Info()
-				if ierr != nil || !info.ModTime().Before(cutoff) {
-					continue
-				}
-				if os.Remove(filepath.Join(dir, name)) == nil {
+			if expiredTemporary(dir, e, cutoff) {
+				if os.Remove(filepath.Join(dir, e.Name())) == nil {
 					n++
 				}
 			}
@@ -240,10 +222,10 @@ func actionCacheClear(hncDir string) actionResp {
 				continue
 			}
 			name := e.Name()
-			if isProtectedRunSelfFile(name) {
+			if isProtectedRunSelfFile(name) || isOrphanTmpFileName(name) || !e.Type().IsRegular() {
 				continue
 			}
-			if strings.HasPrefix(name, "self_") || strings.HasPrefix(name, "label_samples.") {
+			if rescueRunTargetDir(hncDir, name) == selfStudioDir(hncDir) {
 				if os.Remove(filepath.Join(runDir, name)) == nil {
 					n++
 				}

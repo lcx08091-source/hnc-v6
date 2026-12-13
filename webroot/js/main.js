@@ -1881,8 +1881,8 @@ document.addEventListener('click', function (e) {
     else if (k === 'rmode') { S.refreshMode = v; LS.set('hnc.refresh-mode', v); toast('刷新模式：' + q.textContent); schedulePoll(50); }
     else if (k === 'qos-mode') setQos('mode', v, q);
     else if (k === 'qos-scale') setQos('scale', v, q);
-    else if (k === 'encdns') { var encOk = false; busyWhile(q, api.action('encdns_set', { policy: v }, { timeout: 30000, maxTime: 28 }).then(function (r) { encOk = true; return loadEncdns().then(function () { return r; }); }, function (e) { toast(errText(e), 'err'); return loadEncdns(); })).then(function (r) { if (S.page === 'settings') renderSettings(false); if (encOk) toast('加密 DNS 拦截：' + (ENC_T[v] || v) + encdnsDetailTxt(r)); }); }
-    else if (k === 'encdns-dev') { var ec = ctxDev(q); if (ec.d) { var ed = ec.d; devAct(ed.mac, function () { return api.action('encdns_set', { scope: 'device', mac: ed.mac, policy: v }, { timeout: 30000, maxTime: 28 }).then(function (r) { return loadEncdns().then(function () { return r; }); }); }, function (r) { return ed.name + ' · 加密 DNS：' + (ENC_T[v] || v) + encdnsDetailTxt(r); }, q); } }
+    else if (k === 'encdns') changeEncdns(q, v);
+    else if (k === 'encdns-dev') { var ec = ctxDev(q); if (ec.d) changeEncdns(q, v, ec.d); }
     else if (k === 'pu-ns') { if (!S.puCfg) { toast('请先重新读取套餐配置', 'err'); return; } busyWhile(q, api.action('phone_usage_set', { use_netstats: v })).then(function () { toast('流量数据来源：' + q.textContent); if (S.puCfg) S.puCfg.use_netstats = v; S.pu = {}; return refreshPU(true); }).catch(function (e) { toast(errText(e), 'err'); }); }
     else if (k === 'delay-pre') {
       var cx = ctxDev(q);
@@ -1918,9 +1918,8 @@ document.addEventListener('click', function (e) {
     if (q.hasAttribute('data-local')) return;   // 表单内开关, 点「保存」才提交
     if (ta === 'wl-mode') { setWhitelistMode(nv, q); return; }
     if (!tc.d) return;
-    var tMac = tc.d.mac, tNm = tc.d.name;
     if (ta === 'sqm' || ta === 'appqos') toggleQueue(tc.d, q, ta, nv);
-    if (ta === 'wl') devAct(tMac, function () { return api.action('device_whitelist_set', { mac: tMac, enabled: String(nv) }); }, nv ? tNm + ' 已加入白名单' : tNm + ' 已移出白名单', q, { undo: function () { return devAct(tMac, function () { return api.action('device_whitelist_set', { mac: tMac, enabled: String(!nv) }); }, !nv ? tNm + ' 已恢复加入白名单' : tNm + ' 已移出白名单'); } });
+    if (ta === 'wl') deviceWhitelist(tc.d, nv, q);
     return;
   }
   if ((q = t.closest('[data-filter]'))) { S.filter = q.getAttribute('data-filter'); LS.set('hnc_device_filter', S.filter); closeDD(); listFreezeUntil = 0; renderDevList(false); renderDevices(false); return; }
@@ -1945,18 +1944,7 @@ document.addEventListener('click', function (e) {
     var prevBlks = (S.conn[dm] && S.conn[dm].r && S.conn[dm].r.blocks) || [];
     var prevBlk = prevBlks.filter(function (x) { return x.kind === bKind && x.value === bVal; })[0];
     var prevLbl = prevBlk ? (prevBlk.label || '') : '';
-    api.action('conn_block_del', { mac: dm, kind: bKind, value: bVal }).then(function () {
-      undoToast('已解除封锁 ' + bVal, function () {
-        return api.action('conn_block_add', { mac: dm, kind: bKind, value: bVal, label: prevLbl }).then(function () {
-          toast('已恢复封锁 ' + bVal);
-          return loadConns(dm);
-        }).then(function () {
-          if (S.connMac === dm) paintConnSheet();
-          paintConnMini(dm);
-        });
-      });
-      return loadConns(dm);
-    }).then(paintConnSheet).catch(function (e2) { toast(errText(e2), 'err'); });
+    changeConnectionRule(dm, bKind, bVal, prevLbl, false, q);
     return;
   }
   if ((q = t.closest('[data-unign]'))) { api.action('discover_unignore', { id: q.getAttribute('data-unign') }).then(function () { toast('已撤销忽略'); return loadDisc(); }).catch(function (e2) { toast(errText(e2), 'err'); }); return; }
@@ -1973,14 +1961,8 @@ document.addEventListener('click', function (e) {
   if ((q = t.closest('[data-atl]'))) { var atd = ctxDev(q).d; if (atd) appTimeSheet(atd, q.getAttribute('data-atl'), q.getAttribute('data-name') || q.getAttribute('data-atl')); return; }
   if ((q = t.closest('[data-cblk]'))) {
     var cbd = ctxDev(q).d; if (!cbd) return;
-    var cbMac = cbd.mac, cat = q.getAttribute('data-cblk'), catLbl = catLabel(cat), cen = !q.classList.contains('on'), ccnt = q.querySelector('small');
-    var go2 = function () {
-      return devAct(cbMac, function () { return api.action('category_block_set', { mac: cbMac, category: cat, enabled: String(cen) }); }, (cen ? '已封锁「' : '已解除「') + catLbl + '」类应用', null, {
-        undo: function () {
-          return devAct(cbMac, function () { return api.action('category_block_set', { mac: cbMac, category: cat, enabled: String(!cen) }); }, (!cen ? '已恢复封锁「' : '已撤销封锁「') + catLbl + '」类应用').then(function () { return loadAppTime(cbMac, true); });
-        }
-      }).then(function () { return loadAppTime(cbMac, true); });
-    };
+    var cat = q.getAttribute('data-cblk'), catLbl = catLabel(cat), cen = !q.classList.contains('on'), ccnt = q.querySelector('small');
+    var go2 = function () { return categoryBlock(cbd, cat, cen, q); };
     if (cen) confirmSheet('封锁「' + catLbl + '」类应用？', esc(cbd.name) + ' 将无法使用这一类的' + (ccnt ? ' ' + esc(ccnt.textContent) + ' 个' : '') + '应用' + (cat === 'social' ? '。<br>「社交」包含字节系服务，同公司的其他应用也可能受影响' : '') + '。可以随时再点一次解除。', '封锁').then(function (ok) { if (ok) go2(); });
     else go2();
     return;
@@ -2121,11 +2103,11 @@ document.addEventListener('click', function (e) {
     case 'clear-all':
       confirmSheet('暂时撤销运行中的规则？', '仅撤销 HNC 当前下发的规则，已保存的配置和设备列表会保留。10 分钟后可自动恢复，重启服务也可能提前恢复。', '暂时撤销').then(function (ok) {
         if (!ok) return;
-        return busyWhile(a, api.action('cleanup_rules', {}, { timeout: 30000, maxTime: 28 }).then(function (r) {
+        return busyWhile(a, api.action('cleanup_rules', {}).then(function (r) {
           if (r.status !== 'applied' && r.status !== 'verified') return globalRefresh('撤销未确认，请核对规则状态', 'warn');
           return globalRefresh('已暂时撤销 · 10 分钟后或服务重启时可恢复');
         }, function (e2) {
-          return globalRefresh((e2.body && e2.body.status === 'partial' ? '撤销未完整执行' : '撤销失败') + ' · ' + errText(e2), 'err');
+          return globalRefresh((e2.body && e2.body.status === 'partial' ? '撤销未完整执行' : e2.status ? '撤销失败' : '撤销结果未确认') + ' · ' + errText(e2), 'err');
         }));
       });
       break;
@@ -2246,14 +2228,8 @@ document.addEventListener('click', function (e) {
         });
         return loadConfig();
       }).then(function () { if (S.page === 'settings') renderSettings(false); if (S.page === 'apps') renderApps(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
-    case 'webacc-save': (function () {
-      var mode = S.webaccMode || ((S.cfg.webui_access || {}).mode) || 'all', mi = $('#webacc-macs');
-      busyWhile(a, api.action('webui_access_set', { mode: mode, macs: mi ? mi.value.replace(/[\s，]+/g, ',').replace(/,+/g, ',').replace(/^,|,$/g, '') : '' })).then(function () {
-        S.webaccMode = null; toast('WebUI 访问控制：' + ({ all: '全部', allowlist: '白名单', local_only: '仅本机' }[mode] || mode)); return loadConfig();
-      }).then(function () { if (S.page === 'settings') renderSettings(false); }).catch(function (e) {
-        toast(e && e.status === 409 ? '这样设置会把当前设备锁在外面：请把它加进白名单，或在本机 WebUI 里修改' : errText(e), 'err');
-      });
-    })(); break;
+    case 'encdns-retry': busyWhile(a, loadEncdns()).then(function () { if (S.page === 'settings') renderSettings(false); }); break;
+    case 'webacc-save': saveWebUIAccess(a); break;
     case 'url-copy': copyText(remoteUrl()).then(function (ok) { toast(ok ? '已复制访问地址' : '复制失败', ok ? 'ok' : 'err'); }); break;
     case 'url-share': if (navigator.share) navigator.share({ title: 'HNC', url: remoteUrl() }).catch(function () {}); else copyText(remoteUrl()).then(function () { toast('已复制访问地址'); }); break;
     case 'pair-new': busyWhile(a, pairNew()); break;
@@ -3040,7 +3016,6 @@ function showRollbackBanner(rb) {
       if (mac2 && S.busy[mac2]) { toast('这台设备还有操作在进行'); return; }
       var dTarget = mac2 ? devBy(mac2) : null;
       if (!dTarget) return;
-      var cMac = dTarget.mac, cNm = dTarget.name;
       var kind = cc.getAttribute('data-cc-tog');
       var nextOn = !cc.classList.contains('on');
       cc.classList.toggle('on', nextOn);
@@ -3049,9 +3024,7 @@ function showRollbackBanner(rb) {
         toggleQueue(dTarget, cc, kind, nextOn);
       } else if (kind === 'wl') {
         cc.classList.toggle('wl-on', nextOn);
-        devAct(cMac, function () { return api.action('device_whitelist_set', { mac: cMac, enabled: String(nextOn) }); }, nextOn ? cNm + ' 已加入白名单' : cNm + ' 已移出白名单', cc, {
-          undo: function () { return devAct(cMac, function () { return api.action('device_whitelist_set', { mac: cMac, enabled: String(!nextOn) }); }, !nextOn ? cNm + ' 已恢复加入白名单' : cNm + ' 已移出白名单'); }
-        });
+        deviceWhitelist(dTarget, nextOn, cc);
       }
       return;
     }

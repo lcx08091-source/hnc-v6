@@ -173,7 +173,8 @@ func TestShaperActorBackendAndOwnership(t *testing.T) {
 		}
 		h.probeKernel = func(int) (bool, bool, bool) { return hasRT, hasCls, true }
 		h.clsactPinnedReady = func(string, string) bool { return pinned }
-		h.offloadControlled = func(string, string) bool { return true }
+		h.edtReady = func(string, string) bool { return true }
+		h.offloadValidUntil = func(string, string) time.Time { return time.Now().Add(offloadSampleTTL) }
 		h.ownedRoot = func(string, string, int) bool { return owned }
 		h.ifbPathReady = func(int, int) bool { return redirect }
 		h.openSocket = func() (int, error) { return 12, nil }

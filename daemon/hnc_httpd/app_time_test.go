@@ -214,7 +214,7 @@ func setupAppCtlDir(t *testing.T) (string, *server) {
 	 "3.3.3.3":{"name":"api.kuaishou.com","app":"kuaishou","category":"video"},
 	 "4.4.4.4":{"name":"notdouyin.com"}}}`), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "run", "ip_app_map.json"), []byte(`{"entries":[{"ip":"7.7.7.7","app_id":"douyin","category":"video"},{"ip":"10.0.0.9","app_id":"douyin","category":"video"}]}`), 0o644)
-	writeStub(t, dir, "connblock_sync.sh", "echo CONN_BLOCK=on rules=$(wc -l < \"$HNC_DIR/run/conn_blocks.flat\")\n")
+	filterStubConn(t, dir)
 	t.Setenv("HNC_DIR", dir)
 	return dir, newServer(dir)
 }
@@ -495,4 +495,3 @@ func TestAppTimeRC2AppUsageDualDirAndMigration(t *testing.T) {
 		t.Fatalf("expected legacy run/ file removed after migration, err=%v", err)
 	}
 }
-

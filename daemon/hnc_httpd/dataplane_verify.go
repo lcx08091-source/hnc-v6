@@ -432,40 +432,15 @@ func dispatchDPVerifyContext(ctx context.Context, s *server, action string, p ma
 	}
 	// HNC-07: 恢复收尾的结论(verified / applied / pending_sync), 随响应一起返回。
 	finalizeStatus := ""
-	if s != nil && s.hncDir != "" && (dpParamTruthy(p["resync"]) || dpParamTruthy(p["repair"])) {
-		iface := readHotspotIfaceName(s.hncDir)
-		if iface == "" {
-			return actionResp{OK: false, Error: "restore unavailable", Detail: "no active hotspot interface"}, true
+	if wantsDPRepair(p) {
+		if s == nil || s.hncDir == "" {
+			return actionResp{Error: "restore unavailable", Detail: "no controller"}, true
 		}
-		restoreIfidx, _ := resolveIfaceIndexForRestore(iface)
-		guardRC, guardOut := runBin(s.hncDir, "hnc_offload_guard.sh", "apply")
-		rc, detail := runBin(s.hncDir, "tc_manager.sh", "restore", iface)
-		InvalidateDataplaneReconcileNative(s.hncDir, "")
-		var problems []string
-		if guardRC != 0 {
-			problems = append(problems, fmt.Sprintf("offload rc=%d: %.240s", guardRC, strings.TrimSpace(guardOut)))
+		out := repairCurrentDataplane(s, p["iface"])
+		if !out.OK {
+			return out, true
 		}
-		if rc != 0 {
-			problems = append(problems, fmt.Sprintf("tc restore rc=%d: %.240s", rc, strings.TrimSpace(detail)))
-		}
-		if rc != 0 && rc != 8 {
-			if err := markLimitRepair(s.hncDir); err != nil {
-				problems = append(problems, "无法安排重试: "+err.Error())
-			}
-			return actionResp{Error: "restore failed", Status: actionStatusFailed, Detail: strings.Join(problems, " / ")}, true
-		}
-		// rc=8 可能已恢复静态根类。仍需恢复动态仲裁结果，整体不能报完整成功。
-		fin := finishRestoreNow(s, iface, restoreIfidx, true)
-		if !fin.OK {
-			problems = append(problems, fin.Detail)
-			if err := markLimitRepair(s.hncDir); err != nil {
-				problems = append(problems, "无法安排重试: "+err.Error())
-			}
-		}
-		if len(problems) > 0 {
-			return actionResp{Error: "restore partial", Status: actionStatusPartial, Detail: strings.Join(problems, " / "), Steps: map[string]string{"finalize": fin.Status}}, true
-		}
-		finalizeStatus = fin.Status
+		finalizeStatus = out.Status
 	}
 	wantLeak := dpParamTruthy(p["check_goroutineleak"]) || dpParamTruthy(p["goroutineleak"])
 	trigger := ""

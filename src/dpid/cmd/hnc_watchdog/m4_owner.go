@@ -32,6 +32,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -1234,58 +1235,24 @@ func macFallback(mac string) string {
 	return nc
 }
 
-// resolveM4ShellPath 动态探测当前环境可用的 POSIX sh 解释器:
-// 若单测显式覆写了 shBin 且存在则优先使用, 否则依次探测 shellPath()(含 /system/bin/sh
-// 与 /data/local/hnc/bin/sh Magic Mount 兜底副本)、/bin/sh、/usr/bin/sh 与 PATH。
+// Tests can supply the interpreter explicitly. Production uses the same
+// fixed candidates as the main watchdog and never inherited PATH.
 func resolveM4ShellPath() string {
-	if shBin != "" && shBin != "/system/bin/sh" {
-		if _, err := os.Stat(shBin); err == nil {
+	if shBin != "" && shBin != "/system/bin/sh" && filepath.IsAbs(shBin) {
+		if st, err := os.Stat(shBin); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0 {
 			return shBin
 		}
-	}
-	for _, cand := range []string{shellPath(), "/system/bin/sh", binDir + "/sh", "/bin/sh", "/usr/bin/sh"} {
-		if cand == "" {
-			continue
-		}
-		if _, err := os.Stat(cand); err == nil {
-			return cand
-		}
-	}
-	if p, err := exec.LookPath("sh"); err == nil && p != "" {
-		return p
 	}
 	return shellPath()
 }
 
-func resolveIptablesBin(name string) string {
-	for _, cand := range []string{
-		"/system/bin/" + name,
-		"/system/xbin/" + name,
-		"/vendor/bin/" + name,
-		binDir + "/" + name,
-		"/sbin/" + name,
-		"/usr/sbin/" + name,
-		"/bin/" + name,
-		"/usr/bin/" + name,
-	} {
-		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
-			return cand
-		}
-	}
-	if p, err := exec.LookPath(name); err == nil && p != "" {
-		return p
-	}
-	return ""
-}
+func resolveIptablesBin(name string) string { return resolveSysBinPath(name) }
 
 // m4IptablesExecFn 执行单次 iptables / ip6tables 子进程(单测可注入替换)。
 var m4IptablesExecFn = execIptablesRaw
 
 func execIptablesRaw(parentCtx context.Context, nameOrPath string, args ...string) (stdout, stderr string, rc int, err error) {
-	binPath := nameOrPath
-	if !strings.Contains(binPath, "/") {
-		binPath = resolveIptablesBin(binPath)
-	}
+	binPath := resolveIptablesBin(nameOrPath)
 	if binPath == "" {
 		return "", "binary not found", -1, os.ErrNotExist
 	}
@@ -1296,23 +1263,12 @@ func execIptablesRaw(parentCtx context.Context, nameOrPath string, args ...strin
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, binPath, args...)
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
 	safeexec.Harden(cmd, 500*time.Millisecond)
-
-	runErr := cmd.Run()
-	stdout, stderr = outBuf.String(), errBuf.String()
-	if ctx.Err() != nil {
-		return stdout, stderr, -1, ctx.Err()
+	out, code, runErr := watchdogCapture(ctx, cmd, wdDumpLimit, true)
+	if code != 0 {
+		return "", string(out), code, runErr
 	}
-	if runErr == nil {
-		return stdout, stderr, 0, nil
-	}
-	if ee, ok := runErr.(*exec.ExitError); ok {
-		return stdout, stderr, ee.ExitCode(), runErr
-	}
-	return stdout, stderr, -1, runErr
+	return string(out), "", 0, nil
 }
 
 func isIptablesUnsupportedWaitOpt(rc int, stderr string) bool {
@@ -1603,27 +1559,21 @@ func aggregateDualStackStats(v4Out, v6Out string, macIP map[string]string, v6Map
 	return stats
 }
 
+// The compatibility fixture is a plain, bounded "cat /absolute/file"
+// snapshot. Never evaluate unrecognised environment text with a root shell.
 func runStatsAllOverrideCmd(parentCtx context.Context, cmdStr string) (map[string][2]int64, error) {
+	if err := parentCtx.Err(); err != nil {
+		return nil, err
+	}
 	fields := strings.Fields(cmdStr)
-	if len(fields) == 0 {
-		return map[string][2]int64{}, nil
+	if len(fields) != 2 || fields[0] != "cat" || !filepath.IsAbs(fields[1]) {
+		return nil, errors.New("invalid STATS_ALL_CMD fixture")
 	}
-	ctx, cancel := context.WithTimeout(parentCtx, m4StatsTimeout)
-	defer cancel()
-
-	var cmd *exec.Cmd
-	if p, err := exec.LookPath(fields[0]); err == nil && p != "" {
-		cmd = exec.CommandContext(ctx, p, fields[1:]...)
-	} else {
-		cmd = exec.CommandContext(ctx, resolveM4ShellPath(), "-c", cmdStr)
-	}
-	cmd.Env = os.Environ()
-	safeexec.Harden(cmd, time.Second)
-	out, err := cmd.Output()
+	b, err := readWDFile(fields[1], wdDumpLimit)
 	if err != nil {
 		return nil, err
 	}
-	return parseStatsAllLines(string(out)), nil
+	return parseStatsAllLines(string(b)), nil
 }
 
 func runStatsAllScript(parentCtx context.Context) (map[string][2]int64, error) {
@@ -1632,7 +1582,7 @@ func runStatsAllScript(parentCtx context.Context) (map[string][2]int64, error) {
 	cmd := exec.CommandContext(ctx, resolveM4ShellPath(), iptablesMgrPath, "stats_all")
 	cmd.Env = os.Environ()
 	safeexec.Harden(cmd, time.Second)
-	out, err := cmd.Output()
+	out, _, err := watchdogCapture(ctx, cmd, wdDumpLimit, false)
 	if err != nil {
 		return nil, err
 	}

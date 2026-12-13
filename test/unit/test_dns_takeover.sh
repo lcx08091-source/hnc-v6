@@ -12,44 +12,7 @@ rm -f "$HNC_TEST_DIR"/fail.* "$HNC_TEST_DIR"/list.* "$HNC_TEST_DIR"/has_chain.* 
 # 桩保存 HNC 本次实际写入的链、跳转及规则，外部只读规则另存 save.*。
 # fail.* 模拟非零退出，noop.* 模拟命令返回 0 却没有实际修改。
 rm -f "$HNC_TEST_DIR"/rules.* "$HNC_TEST_DIR"/noop.* "$HNC_TEST_DIR/run/dns_takeover.v6"
-cat > "$HNC_TEST_DIR/ipt_stub.sh" <<'STUB'
-echo "$FAM $*" >> "$IPT_LOG"
-for mode in fail noop; do
-    [ -f "$STUB_DIR/$mode.$FAM" ] || continue
-    while read -r pat; do
-        [ -n "$pat" ] || continue
-        case " $* " in *"$pat"*) [ "$mode" = fail ] && exit 1; exit 0 ;; esac
-    done < "$STUB_DIR/$mode.$FAM"
-done
-[ "$1" = "-t" ] || exit 2
-tbl=$2; shift 2
-rules="$STUB_DIR/rules.$FAM.$tbl"
-case "$1" in
-    -S)
-        case "$tbl" in filter) echo "-P INPUT ACCEPT";; *) echo "-P PREROUTING ACCEPT";; esac
-        [ ! -f "$STUB_DIR/save.$FAM.$tbl" ] || cat "$STUB_DIR/save.$FAM.$tbl"
-        [ ! -f "$rules" ] || cat "$rules"
-        ;;
-    -N|-A) echo "$*" >> "$rules" ;;
-    -I) chain=$2; shift 3; echo "-A $chain $*" >> "$rules" ;;
-    -D)
-        shift; [ -f "$rules" ] && grep -F -x -q -- "-A $*" "$rules" || exit 1
-        awk -v row="-A $*" '$0 == row && !removed++ {next} {print}' "$rules" > "$rules.new" && mv "$rules.new" "$rules"
-        ;;
-    -F|-X)
-        [ -f "$rules" ] || exit 1
-        awk -v ch="$2" -v op="$1" '($1=="-A" || op=="-X" && $1=="-N") && $2==ch {next} {print}' "$rules" > "$rules.new" && mv "$rules.new" "$rules"
-        ;;
-    -nvxL)
-        if [ -f "$STUB_DIR/list.$FAM" ]; then cat "$STUB_DIR/list.$FAM"; else
-            echo "Chain HNC_DNSTK (1 references)"
-            echo "  0 0 DNAT udp"
-            echo "  0 0 DNAT tcp"
-        fi ;;
-    -nL) [ -f "$rules" ] && grep -F -x -q -- "-N HNC_DNSTK" "$rules" || exit 1 ;;
-esac
-exit 0
-STUB
+cp "$HNC_REPO_ROOT/test/fixtures/dns_takeover_iptables.sh" "$HNC_TEST_DIR/ipt_stub.sh" || return 1
 : > "$HNC_TEST_DIR/ipt.log"
 }
 drun_raw() {
@@ -282,3 +245,66 @@ rm "$HNC_TEST_DIR/fail.6"
 again=$(drun_raw remove); rc2=$?
 [ "$rc" -ne 0 ] && [ "$rc2" = 0 ] && [ "$again" = "DNSTK=off" ] &&
   ! grep -q HNC_DNSTK "$HNC_TEST_DIR"/rules.6.* && test_pass || test_fail "remove=$bad/$rc retry=$again/$rc2"
+
+test_start "dns_takeover: counters validate requested gateway interface, listener port and destinations"
+dseed
+drun apply wlan2 15353 192.168.43.1 192.168.43.1 >/dev/null
+good=$(drun_raw counters wlan2 15353 192.168.43.1 192.168.43.1)
+wrongif=$(drun_raw counters wlan3 15353 192.168.43.1 192.168.43.1)
+wrongport=$(drun_raw counters wlan2 15354 192.168.43.1 192.168.43.1)
+wrongdst=$(drun_raw counters wlan2 15353 192.168.43.1 192.168.43.2)
+echo "$good" | grep -q '"present":true' && echo "$wrongif" | grep -q '"present":false' &&
+  [ "$wrongif" = "$wrongport" ] && [ "$wrongport" = "$wrongdst" ] && test_pass ||
+  test_fail "good=$good wrongif=$wrongif wrongport=$wrongport wrongdst=$wrongdst"
+
+test_start "dns_takeover: failing to create IPv6 INPUT keeps verified IPv4 and removes partial IPv6"
+dseed
+echo "-t filter -N HNC_DNSTK_IN" >"$HNC_TEST_DIR/fail.6"
+out=$(drun_raw apply wlan2 15353 192.168.43.1 192.168.43.1 2408:1:2::1); rc=$?
+[ "$rc" = 0 ] && [ "$out" = "DNSTK=on iface=wlan2 port=15353 rules=2 v6=unsupported" ] &&
+  grep -q -- "-A PREROUTING -j HNC_DNSTK" "$HNC_TEST_DIR/rules.4.nat" &&
+  ! grep -q HNC_DNSTK "$HNC_TEST_DIR"/rules.6.* && test_pass || test_fail "apply=$out/$rc"
+
+test_start "dns_takeover: lock contention refuses to mutate both families"
+dseed
+mkdir -p "$HNC_TEST_DIR/dns_path"
+printf '%s\n' '#!/bin/sh' 'exit 1' >"$HNC_TEST_DIR/dns_path/flock"
+chmod 0700 "$HNC_TEST_DIR/dns_path/flock"
+out=$(PATH="$HNC_TEST_DIR/dns_path:$PATH" drun_raw apply wlan2 15353 192.168.43.1 192.168.43.1); rc=$?
+[ "$rc" -ne 0 ] && [ "$out" = "DNSTK=error lock_busy" ] && [ ! -s "$HNC_TEST_DIR/ipt.log" ] &&
+  test_pass || test_fail "apply=$out/$rc"
+
+test_start "dns_takeover: canonical -S names, host masks, protocol match modules and mixed DNAT/REDIRECT"
+dseed
+cat > "$HNC_TEST_DIR/rules.4.nat" <<'EOF4'
+-N HNC_DNSTK
+-A PREROUTING -j HNC_DNSTK
+-A HNC_DNSTK -d 192.168.43.1/32 -i wlan2 -p udp -m udp --dport 53 -j DNAT --to-destination 192.168.43.1:15353
+-A HNC_DNSTK -d 192.168.43.1/32 -i wlan2 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 15353
+EOF4
+cat > "$HNC_TEST_DIR/rules.6.nat" <<'EOF6'
+-N HNC_DNSTK
+-A PREROUTING -j HNC_DNSTK
+-A HNC_DNSTK -d 2408:1:2::1/128 -i wlan2 -p tcp -m tcp --dport 53 -j DNAT --to-destination [2408:1:2::1]:15353
+-A HNC_DNSTK -d 2408:1:2::1/128 -i wlan2 -p udp -m udp --dport 53 -j REDIRECT --to-ports 15353
+EOF6
+for family in 4 6; do
+    cat > "$HNC_TEST_DIR/rules.$family.filter" <<'EOF_FILTER'
+-N HNC_DNSTK_IN
+-A INPUT -j HNC_DNSTK_IN
+-A HNC_DNSTK_IN -i wlan2 -p udp -m udp --dport 15353 -j ACCEPT
+-A HNC_DNSTK_IN -i wlan2 -p tcp -m tcp --dport 15353 -j ACCEPT
+EOF_FILTER
+done
+out=$(drun_raw counters wlan2 15353 192.168.43.1 192.168.43.1 2408:1:2::1); rc=$?
+[ "$rc" = 0 ] && [ "$out" = '{"present":true,"pkts":0,"v6_present":true,"pkts_v6":0}' ] &&
+  test_pass || test_fail "counters=$out/$rc"
+
+test_start "dns_takeover: independent references to HNC chains must survive and prevent teardown"
+dseed
+drun apply wlan2 15353 192.168.43.1 192.168.43.1 >/dev/null
+echo "-A FOREIGN -j HNC_DNSTK" >> "$HNC_TEST_DIR/rules.4.nat"
+cp "$HNC_TEST_DIR/rules.4.nat" "$HNC_TEST_DIR/original"
+out=$(drun_raw remove); rc=$?
+[ "$rc" -ne 0 ] && cmp -s "$HNC_TEST_DIR/original" "$HNC_TEST_DIR/rules.4.nat" &&
+  test_pass || test_fail "remove=$out/$rc"

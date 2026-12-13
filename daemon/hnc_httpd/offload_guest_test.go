@@ -23,6 +23,15 @@ func TestOffloadControllerIsolatedKernel(t *testing.T) {
 	b := dpInspectBPFMaps(env, iface, true, "", DataplaneOffloadGuard{})
 	t.Logf("%s %+v", mode, b)
 	switch mode {
+	case "ingress":
+		idx, err := nlIfaceIndexByName(iface)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt, cl, _ := nlProbeKernelCapabilities(idx)
+		if !rt || cl {
+			t.Fatalf("plain ingress misclassified: rtnl=%v clsact=%v", rt, cl)
+		}
 	case "complete", "binding_mismatch", "egress_degraded":
 		want := mode == "complete"
 		reason := mode
@@ -42,6 +51,25 @@ func TestOffloadControllerIsolatedKernel(t *testing.T) {
 		}
 		if yes := defaultCheckOffloadControlled(dir, iface); yes != want {
 			t.Fatalf("tier offload=%v, want %v", yes, want)
+		}
+		if want {
+			idx, err := nlIfaceIndexByName(iface)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rt, cl, fq := nlProbeKernelCapabilities(idx)
+			if !rt || !cl || !fq {
+				t.Fatalf("kernel lacks fixture prerequisites: rtnl=%v clsact=%v fq=%v", rt, cl, fq)
+			}
+			actor := NewDataplaneActor()
+			defer actor.Close()
+			probeDataplaneTierOnActor(actor, dir, iface)
+			status := actor.Status()
+			t.Logf("real classifier without EDT: %+v", status)
+			if status.ActiveTier != DataplaneTierNativeNetlink || status.EDTReady || status.ProbeStale ||
+				!status.OffloadControlled || !status.ClsactBPFReady || !status.SchFQAvailable || !status.RTNetlinkReady || status.ProbedIfindex != idx {
+				t.Fatal("bound marking BPF and fq must not be reported as an EDT scheduler")
+			}
 		}
 	default:
 		t.Fatalf("unknown HNC_OFFLOAD_VM_MODE=%s", mode)

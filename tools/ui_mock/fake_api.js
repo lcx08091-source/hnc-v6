@@ -309,7 +309,7 @@
     clsact_bpf_mode: 'auto', tc_leaf_aqm: 'auto', stale_rule_ttl_days: 30, quic_block: false, discover_cert_probe: true,
     conn_block_dns_layer: 'available', sim_enabled: false,
     offload_guard: { mode: 'auto', offload_state: 'IDLE', fallback_active: true, since: T - 3600, detail: '受控限速策略活跃，eBPF 二层加速与慢路径整形已协同生效', last_check: T - 18, slowpath: 'active', clsact: 'on', iface: IFACE },
-    webui_access: { mode: 'all', macs: [], port: 8443, firewall: 'applied mode=all entries=0 v4=ok v6=ok' }
+    webui_access: { config_valid: true, mode: 'all', macs: [], port: 8443, firewall: 'applied mode=all entries=0 v4=ok v6=ok' }
   };
   var ALERT_CFG = {
     enabled: true,
@@ -747,7 +747,7 @@
     return {
       ok: true, mac: d.mac, ts: t, readable: true, acct: true, total: list.length, conns: list, bps: bps, down_bytes: dn, up_bytes: up,
       groups: Object.keys(groups).map(function (k) { return groups[k]; }).sort(function (a, b) { return b.bps - a.bps || b.bytes - a.bytes; }),
-      blocks: d.blocks
+      blocks: d.blocks, blocks_available: true, blocks_sync_pending: false
     };
   }
   function connCounts() {
@@ -1338,7 +1338,7 @@
     },
     '/api/encdns': function () {
       var dl = Object.keys(ENC.devices).map(function (m) { return { mac: m, policy: ENC.devices[m] }; });
-      return { ok: true, policy: ENC.policy, devices: ENC.devices, device_list: dl, policies: ['off', 'dot', 'strict'], string_layer: 'available',
+      return { ok: true, sync_pending: false, policy: ENC.policy, devices: ENC.devices, device_list: dl, policies: ['off', 'dot', 'strict'], string_layer: 'available',
         counters: ENC.policy === 'off' ? null : { chain: true, v6: true, dot: { pkts: 214, bytes: 13096 }, doh_ip: { pkts: ENC.policy === 'strict' ? 61 : 0, bytes: 3904 }, doh_sni: { pkts: ENC.policy === 'strict' ? 7 : 0, bytes: 3619 },
           doh_dns: { pkts: ENC.policy === 'strict' ? 18 : 0, bytes: 1350 }, total_pkts: ENC.policy === 'strict' ? 300 : 214, total_bytes: 21969, v4_pkts: 190, v6_pkts: 24 },
         dpid: dpiState().state.encdns, tradeoff: '把「私人 DNS」设成指定主机名的设备在拦截后会整体无法解析（断网），遇到这种设备请在它的设备卡里单独选「关闭」。', updated_at: T - 86400 };
@@ -1827,7 +1827,13 @@
     clsact_check: function () { return J({ ok: true, clsact: true, bpf_filter: true, map: true, watchdog: true, iface: IFACE }); },
     tc_leaf_aqm_set: function (p) { CFG.tc_leaf_aqm = p.mode; return ''; },
     qos_set: function (p) { if (p.mode) CFG.tc_qos_mode = p.mode; if (p.scale) CFG.tc_qos_scale = +p.scale; return ''; },
-    webui_access_set: function (p) { CFG.webui_access.mode = p.mode; if (p.macs != null) CFG.webui_access.macs = String(p.macs).split(',').filter(Boolean); return 'webui access mode=' + p.mode; },
+    webui_access_set: function (p) {
+      var a = CFG.webui_access;
+      if (['all', 'allowlist', 'local_only'].indexOf(p.mode) < 0) throw err('bad params', 400);
+      if (p.macs != null) a.macs = String(p.macs).split(',').filter(Boolean);
+      a.mode = p.mode; a.config_valid = true;
+      a.firewall = 'applied mode=' + p.mode + ' entries=' + a.macs.length + ' v6=1';
+    },
     phone_usage_set: function (p) {
       ['billing_day', 'warn_percent', 'plan_sim1_gb', 'plan_sim2_gb'].forEach(function (k) { if (p[k] != null && p[k] !== '') PU_CFG[k] = +p[k]; });
       if (p.use_netstats) PU_CFG.use_netstats = p.use_netstats;
@@ -1952,7 +1958,6 @@
       if (AUTORATE.enabled) {
         AUTORATE.cur_down_mbps = round((AUTORATE.down_min_mbps + AUTORATE.down_max_mbps) * 0.58);
         AUTORATE.cur_up_mbps = round((AUTORATE.up_min_mbps + AUTORATE.up_max_mbps) * 0.58);
-        CFG.global_shaper_enabled = true;
       }
       return '5G autorate ' + (AUTORATE.enabled ? 'on' : 'off');
     },
@@ -2022,6 +2027,12 @@
     var name = body && body.action, p = (body && body.params) || {}, fn = name ? ACT[name] : null;
     if (!fn) throw err('unknown action', 400, { detail: String(name || '') });
     var det = fn(p);
+    if (/^(whitelist_set|device_whitelist_set|quic_block_set|encdns_set|conn_block_add|conn_block_del|category_block_set|app_time_limit_set|app_time_limit_del)$/.test(name)) {
+      var waitForHotspot = !MOCK_HS_ACTIVE && (name === 'whitelist_set' || name === 'quic_block_set') && bool(p.enabled);
+      return { ok: true, status: waitForHotspot ? 'pending_sync' : 'verified', detail: det || '',
+        steps: { config: 'verified', firewall: waitForHotspot ? 'pending' : 'verified' } };
+    }
+    if (name === 'webui_access_set') return { ok: true, status: 'verified', steps: { http: 'verified', firewall: 'verified' } };
     if (name === 'dns_takeover_set') {
       var pending = DNS.enabled && !MOCK_HS_ACTIVE;
       return { ok: true, status: pending ? 'pending_sync' : 'verified', steps: { config: 'verified', runtime: pending ? 'pending' : 'verified' } };
@@ -3671,11 +3682,13 @@
   }
 
   var V6_SUBTREES_RESTORES = 2;
+  var mockRestoreReport = null;
   function v6SubtreesPayload() {
     var exOn = v6ExpressPayload().active;
     return {
       ok: true,
       full_restores: V6_SUBTREES_RESTORES,
+      last_restore: mockRestoreReport,
       dynamic_qos: exOn
         ? { mode: 'gaming_60_30_10', tier1_pct: 60, tier2_pct: 30, tier3_pct: 10 }
         : { mode: 'balanced_50_35_15', tier1_pct: 50, tier2_pct: 35, tier3_pct: 15 }
@@ -4441,7 +4454,8 @@
   };
   POST['/api/v6/native_subtrees'] = function () {
     V6_SUBTREES_RESTORES += 1;
-    return v6SubtreesPayload();
+    mockRestoreReport = { complete: true, restored_at_ms: Date.now(), app_limit_pending: 0 };
+    return Object.assign({ report: mockRestoreReport }, v6SubtreesPayload());
   };
   POST['/api/backup'] = function (b) {
     if (!b || typeof b !== 'object' || Array.isArray(b)) {
@@ -4732,8 +4746,7 @@
   st.textContent = '#mode-pill.sample{display:inline-block!important;color:var(--orange,#FF9500);background:color-mix(in srgb,var(--orange,#FF9500) 14%,transparent);' +
     'box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--orange,#FF9500) 35%,transparent);position:relative;z-index:1;transition:opacity .15s ease}' +
     '[data-style="apple"] .header #mode-pill.sample{opacity:calc(1 - var(--st,0))}' +
-    '.header.hs-on #mode-pill.sample{opacity:0!important;pointer-events:none!important}' +
-    '@media (max-width:600px){.header{padding-left:60px!important}}';
+    '.header.hs-on #mode-pill.sample{opacity:0!important;pointer-events:none!important}';
   (document.head || document.documentElement).appendChild(st);
   function demoPill() {
     var p = document.getElementById('mode-pill'); if (!p) return;

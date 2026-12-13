@@ -54,6 +54,7 @@ func doV6JSONReq(t *testing.T, mux *http.ServeMux, method, path, body string) *h
 
 func TestV6LeakGuardFullLifecycleAndInjectionGuard(t *testing.T) {
 	s, mux, dir := newV6TestMux(t)
+	filterStubConn(t, dir)
 
 	// 写入设备表与手动备注名, 验证 GET /api/leakguard/events 实时关联补齐 device_name
 	_ = os.WriteFile(filepath.Join(dir, "data", "devices.json"), []byte(`{
@@ -406,6 +407,7 @@ func TestV6UpdateLeash200MBStateMachineAndRules(t *testing.T) {
 	}
 
 	s, mux, dir := newV6TestMux(t)
+	filterStubConn(t, dir)
 	_ = os.WriteFile(filepath.Join(dir, "etc", "dpi_rules.d", "96-system-updates-v6.json"), rb, 0o644)
 	leash := s.v6State().leash
 	leash.mu.Lock()
@@ -910,13 +912,11 @@ func TestV6DataplaneAndLimitRegressions(t *testing.T) {
 	if _, err := os.Stat("/sys/module/sch_fq"); err != nil {
 		qDir := t.TempDir()
 		_ = os.MkdirAll(filepath.Join(qDir, "run"), 0o755)
-		_ = os.WriteFile(filepath.Join(qDir, "run", "qdisc_caps.json"),
-			[]byte(`{"schema":1,"available":["fq_codel","sfq"],"chosen":"fq_codel"}`), 0o644)
+		writeFileT(t, filepath.Join(qDir, "run", "qdisc_caps.json"), tierQdiscFixture(t, "fq_codel", "sfq"))
 		if defaultCheckSchFQSysReady(qDir) {
 			t.Fatal("defaultCheckSchFQSysReady must not match fq_codel as fq")
 		}
-		_ = os.WriteFile(filepath.Join(qDir, "run", "qdisc_caps.json"),
-			[]byte(`{"schema":1,"available":["fq_codel","fq"],"chosen":"fq_codel"}`), 0o644)
+		writeFileT(t, filepath.Join(qDir, "run", "qdisc_caps.json"), tierQdiscFixture(t, "fq_codel", "fq"))
 		if !defaultCheckSchFQSysReady(qDir) {
 			t.Fatal("defaultCheckSchFQSysReady should match available=[\"fq\"]")
 		}
@@ -1008,7 +1008,7 @@ func TestV6SelfStudioMigrationAndTmpfsRescue(t *testing.T) {
 		t.Fatalf("self_fg daily cap violated: err=%v size=%d max=%d", err, fiCap.Size(), selfFGMaxDayBytes)
 	}
 
-	// 2) main.go rescueRunTmpfs: 抢救 >4 MiB 膨胀文件(仅保留尾部 <=4 MiB) + 迁出 fg_timeline/apk_domains/app_labels_live + 立即删 run/ 原文件与 *.tmp*
+	// 2) main.go rescueRunTmpfs: 抢救 >4 MiB JSONL(仅保留完整尾行 <=4 MiB) + 迁出 fg_timeline/apk_domains/app_labels_live + 核验后删 run/ 原件与过期无主临时文件
 	bloatedAttrib := filepath.Join(dir, "run", "self_attrib."+day+".jsonl")
 	var sb strings.Builder
 	row := `{"t":1800000000,"conns":[{"remote":"1.1.1.1:443"}]}` + "\n"
@@ -1033,7 +1033,12 @@ func TestV6SelfStudioMigrationAndTmpfsRescue(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "run", "app_labels_live.json"), []byte(`{"com.demo.app":"DemoApp"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "run", "orphan_crash.json.tmp.999"), []byte("stale"), 0o644); err != nil {
+	orphan := filepath.Join(dir, "run", "orphan_crash.json.tmp.99999999")
+	if err := os.WriteFile(orphan, []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	staleOrphan := time.Now().Add(-2 * orphanTmpMinAge)
+	if err := os.Chtimes(orphan, staleOrphan, staleOrphan); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "run", "self_capture.enabled"), []byte("enabled\n"), 0o644); err != nil {
@@ -1060,7 +1065,7 @@ func TestV6SelfStudioMigrationAndTmpfsRescue(t *testing.T) {
 		"fg_timeline." + day + ".json",
 		"apk_domains.json",
 		"app_labels_live.json",
-		"orphan_crash.json.tmp.999",
+		"orphan_crash.json.tmp.99999999",
 	} {
 		if _, err := os.Stat(filepath.Join(dir, "run", mustGone)); !os.IsNotExist(err) {
 			t.Fatalf("run/%s should have been removed by rescueRunTmpfs", mustGone)

@@ -123,6 +123,8 @@ type dnsForwarder struct {
 	cache   *dnsCache
 	limiter *dnsRateLimiter
 
+	// 与缓存换代共用发布边界，避免在途旧网络答案在清空之后重新写入 DPI。
+	answerMu   sync.RWMutex
 	netSigMu   sync.Mutex
 	lastNetSig string
 
@@ -174,7 +176,17 @@ func (f *dnsForwarder) baseCtx() context.Context {
 	return context.Background()
 }
 
+func (f *dnsForwarder) publishAnswer(seq uint64, ev dnsAnswerEvent) {
+	f.answerMu.RLock()
+	defer f.answerMu.RUnlock()
+	if f.baseCtx().Err() == nil && f.cache.seq() == seq && f.onAnswer != nil {
+		f.onAnswer(ev)
+	}
+}
+
 func (f *dnsForwarder) FlushCache() {
+	f.answerMu.Lock()
+	defer f.answerMu.Unlock()
 	f.cache.Flush()
 	f.st.staleFlush.Add(1)
 	if f.onFlush != nil {
@@ -246,40 +258,54 @@ func (f *dnsForwarder) SetBlockMode(m string) {
 	f.blockMode.Store(m)
 }
 
-// Listen 在每个地址的 port 上开 UDP + TCP。任何一个失败则全部关闭并返回错误。
+// Listen 成组启用本批地址的 UDP 和 TCP。补绑 IPv6 失败时只关闭本批套接字，
+// 不打断已经在服务的 IPv4，也不让半开的监听器收发请求。
 func (f *dnsForwarder) Listen(addrs []string, port int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {
 		return errors.New("forwarder closed")
 	}
-	for _, a := range addrs {
-		hp := net.JoinHostPort(a, strconv.Itoa(port))
-		ua, err := net.ResolveUDPAddr("udp", hp)
-		if err != nil {
-			f.closeLocked()
-			return err
+	type pair struct {
+		udp  *net.UDPConn
+		tcp  net.Listener
+		addr string
+	}
+	batch := make([]pair, 0, len(addrs))
+	rollback := func() {
+		for _, p := range batch {
+			p.udp.Close()
+			p.tcp.Close()
 		}
-		uc, err := net.ListenUDP("udp", ua)
+	}
+	for _, a := range addrs {
+		ip := net.ParseIP(a)
+		if ip == nil || ip.IsUnspecified() {
+			rollback()
+			return errors.New("invalid DNS listener IP")
+		}
+		hp := net.JoinHostPort(ip.String(), strconv.Itoa(port))
+		uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: ip, Port: port})
 		if err != nil {
-			f.closeLocked()
+			rollback()
 			return err
 		}
 		ln, err := net.Listen("tcp", hp)
 		if err != nil {
 			uc.Close()
-			f.closeLocked()
+			rollback()
 			return err
 		}
-		f.udp = append(f.udp, uc)
-		f.tcp = append(f.tcp, ln)
-		f.listen = append(f.listen, hp)
-		if ip := net.ParseIP(a); ip != nil {
-			f.local[ip.String()] = true
-		}
+		batch = append(batch, pair{uc, ln, hp})
+	}
+	for i, p := range batch {
+		f.udp = append(f.udp, p.udp)
+		f.tcp = append(f.tcp, p.tcp)
+		f.listen = append(f.listen, p.addr)
+		f.local[net.ParseIP(addrs[i]).String()] = true
 		f.wg.Add(2)
-		go f.serveUDP(uc)
-		go f.serveTCP(ln)
+		go f.serveUDP(p.udp)
+		go f.serveTCP(p.tcp)
 	}
 	return nil
 }
@@ -575,7 +601,7 @@ func (f *dnsForwarder) handle(query []byte, src net.IP, proto string) []byte {
 	}
 	if !internal && !isProbe && !captiveHijack && f.onAnswer != nil && m.Rcode == dnsRcodeNoError {
 		if ips, cn := dnsAnswerIPs(q.QName, m.Answers); len(ips) > 0 {
-			f.onAnswer(dnsAnswerEvent{MAC: mac, QName: q.QName, CNAME: cn, IPs: ips, Ts: t0})
+			f.publishAnswer(seq, dnsAnswerEvent{MAC: mac, QName: q.QName, CNAME: cn, IPs: ips, Ts: t0})
 		}
 	}
 	logIt(resp, dnsLogEntry{Answers: dnsLogAnswers(m)})
@@ -765,7 +791,7 @@ func (f *dnsForwarder) handleWithStale(
 	}
 	if !captiveHijack && !isCaptivePortalProbeDomain(q.QName) && f.onAnswer != nil && m.Rcode == dnsRcodeNoError {
 		if ips, cn := dnsAnswerIPs(q.QName, m.Answers); len(ips) > 0 {
-			f.onAnswer(dnsAnswerEvent{MAC: mac, QName: q.QName, CNAME: cn, IPs: ips, Ts: now})
+			f.publishAnswer(seq, dnsAnswerEvent{MAC: mac, QName: q.QName, CNAME: cn, IPs: ips, Ts: now})
 		}
 	}
 	logIt(outResp, dnsLogEntry{Answers: dnsLogAnswers(m)})

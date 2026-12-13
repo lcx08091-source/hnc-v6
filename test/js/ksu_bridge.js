@@ -170,6 +170,115 @@ async function test() {
     await assert.rejects(ctx.api.action('example'), e => e.status === 401);
     assert.equal(writes, 1);
   }
+  {
+    const { ctx, calls } = bridge('next0', [good, good, good, good]);
+    const action = 'dataplane_verify_run';
+    await ctx.api.action(action, {resync:'1'});
+    await ctx.api.action(action, {repair:' YES '});
+    await ctx.api.action(action, {repair:'0', resync:'false'});
+    await ctx.api.action('rule_set', {resync:'1'});
+    assert.deepEqual(calls.requests.map(c=>Number(c.match(/--max-time (\d+)/)[1])), [175,175,30,10],
+      '只有核验动作的显式修复使用长超时');
+  }
+  {
+    const {ctx}=bridge('browser');
+    let finish, timer, requests=[];
+    ctx.setTimeout = (fn,ms) => { timer=ms; return setTimeout(fn,ms); };
+    ctx.fetch = async (url,opt) => {
+      requests.push(JSON.parse(opt.body));
+      return {ok:true,status:200,text:()=>new Promise(resolve=>{finish=resolve;})};
+    };
+    const repair=ctx.api.action('dataplane_verify_run',{repair:'true'});
+    const rejected = p => p.then(()=>{throw Error('不应排队后执行');},e=>e);
+    const second=rejected(ctx.api.action('dataplane_verify_run',{resync:'on'}));
+    const ordinary=rejected(ctx.api.action('rule_set',{}));
+    await settleCallbacks();
+    assert.equal(timer,180000);
+    assert.equal(ctx.api.repairBusy,true);
+    assert.equal(ctx.api.writeInFlight,1);
+    for (const pending of [second,ordinary]) {
+      const e=await Promise.race([pending,settleCallbacks()]);
+      assert(e && e.status===409 && /修复/.test(e.message), '立即报告修复占用，不挂起等待');
+    }
+    finish('{"ok":true}'); await repair; await ctx.api._q;
+    assert.equal(ctx.api.repairBusy,false);
+    assert.equal(ctx.api.writeInFlight,0);
+    assert.equal(requests.length,1);
+    const device=ctx.api.action('rule_set',{});
+    await settleCallbacks();
+    assert.equal(timer,12000);
+    const busy=await rejected(ctx.api.action('dataplane_verify_run',{resync:1}));
+    assert.equal(busy.status,409);
+    finish('{"ok":true}'); await device;
+    ctx.fetch=async()=>{throw Error('断开');};
+    await assert.rejects(ctx.api.action('dataplane_verify_run',{resync:true}),/断开/);
+    assert.equal(ctx.api.repairBusy,false);
+    assert.equal(ctx.api.writeInFlight,0);
+  }
+  {
+    const tests = [
+      ...['webui_access_set','whitelist_set','device_whitelist_set'].map(s=>[s,50,52000]),
+      ...['encdns_set','conn_block_add','conn_block_del','app_time_limit_set','app_time_limit_del','category_block_set',
+        'device_merge','device_unmerge','cleanup_rules','/api/leakguard/block-domain',
+        '/api/v6/update_leash'].map(s=>[s,95,98000]),
+      ['/api/leakguard/block-domain',185,190000,{target_scope:'both'}],
+      ['/api/leakguard/undo-block',95,98000,{target_scope:'host'}],
+      ['/api/leakguard/undo-block',185,190000,{target_scope:'both'}],
+      ['/api/leakguard/undo-block',185,190000],
+      ['/api/backup',425,430000], ['/api/restore',425,430000], ['/api/v6/native_subtrees',175,180000,{action:'full_restore'}],
+      ['/api/v6/native_subtrees',6,9000,{action:'tune_qos'}], ['debug_bundle',105,110000], ['rule_set',10,12000]
+    ];
+    const submit=(ctx,name,body)=>name.startsWith('/') ? ctx.api.post(name,body||{}) : ctx.api.action(name,body||{});
+    const {ctx,calls}=bridge('next0',tests.map(()=>good));
+    const browser=bridge('browser').ctx, timers=[];
+    browser.setTimeout=(fn,ms)=>{if (ms>=6000) timers.push(ms); return setTimeout(fn,ms);};
+    browser.fetch=async()=>({ok:true,status:200,text:async()=>'{"ok":true}'});
+    for (const [name,sec,ms,body] of tests) {
+      await submit(ctx,name,body);
+      assert.equal(Number(calls.requests.at(-1).match(/--max-time (\d+)/)[1]),sec,'管理器预算 '+name);
+      await submit(browser,name,body);
+      assert.equal(timers.at(-1),ms,'浏览器预算 '+name);
+    }
+    assert.equal(calls.requests.length,tests.length);
+    const messages=[];
+    let end, callsN=0;
+    browser.fetch=async()=>{
+      callsN++;
+      return {ok:true,status:200,text:()=>new Promise(resolve=>{end=resolve;})};
+    };
+    const error=p=>p.then(()=>{throw Error('不应排队后执行');},e=>e);
+    for (const [key,match] of [['whitelist_set',/白名单/],['webui_access_set',/WebUI/],['encdns_set',/加密 DNS/],['/api/backup',/配置恢复/]]) {
+      const prior=callsN;
+      const write=submit(browser,key);
+      const rejected=[submit(browser,key),submit(browser,'rule_set'),submit(browser,'/api/backup'),
+        submit(browser,'dataplane_verify_run',{repair:'on'})].map(error);
+      await settleCallbacks();
+      assert.equal(browser.api.writeInFlight,1);
+      for (const item of rejected) {
+        const e=await Promise.race([item,settleCallbacks()]);
+        assert(e && e.status===409 && e.body.error==='sync_busy','立即报告占用');
+        assert.match(e.message,match,'显示具体占用操作'); messages.push(e.message);
+      }
+      end('{"ok":true}');await write;await browser.api._q;
+      assert.equal(callsN,prior+1,'占用期间的点击未追加写入');
+      assert.equal(browser.api.writeInFlight,0);assert(!browser.api.syncBusy);
+    }
+    browser.fetch=async()=>{throw Error('断开');};
+    for (const name of ['/api/backup','encdns_set']) {
+      await assert.rejects(submit(browser,name),/断开/);
+      assert(!browser.api.syncBusy);
+      assert.equal(browser.api.writeInFlight,0);
+    }
+    // 只读打包有独立的服务端锁，不能占用设备写入队列。
+    let count=0;
+    browser.fetch=async()=>({ok:true,status:200,text:async()=>++count===1?new Promise(resolve=>{end=resolve;}):'{"ok":true}'});
+    const bundle=submit(browser,'debug_bundle');
+    await settleCallbacks();
+    const device=await Promise.race([submit(browser,'rule_set'),settleCallbacks()]);
+    assert(device && device.ok);
+    end('{"ok":true}');await bundle;
+    console.log('OK: '+tests.length+' 组管理器和浏览器预算，'+messages.length+' 次并发拒绝及异常释放');
+  }
   console.log('OK: 管理器重载、多行输出、鉴权、写入单次执行、正文超时、释放请求队列、预览隔离与浏览器路径');
 }
 test().catch(err => { console.error(err); process.exitCode = 1; });

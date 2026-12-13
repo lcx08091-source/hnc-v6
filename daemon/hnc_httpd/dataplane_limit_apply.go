@@ -225,7 +225,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		var fwErr error
 		if limitRootLive(dir, iface, idx) && readHotspotIfaceName(dir) == iface {
 			rMid, keep := deviceActiveMarkInStore(dir, mac)
-			fwErr = pipeFirewallOnly(dir, iface, mac, ip, rMid, keep, rulesStore.IsBlacklisted(dir, mac))
+			fwErr = pipeLimitFirewallOnly(dir, iface, mac, ip, rMid, keep, rulesStore.IsBlacklisted(dir, mac))
 		} else {
 			fwErr = errors.New("热点接口或根队列已改变，停止防火墙补偿")
 		}
@@ -240,7 +240,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		return res
 	}
 
-	if err := pipeFirewallOnly(dir, iface, mac, ip, mid, write.enabled || sharedDn, blocked); err != nil {
+	if err := pipeLimitFirewallOnly(dir, iface, mac, ip, mid, write.enabled || sharedDn, blocked); err != nil {
 		return fail(limitStepFirewall, err)
 	}
 	res.mark(limitStepFirewall, actionStepApplied)

@@ -168,9 +168,15 @@ func hnc07ScriptRestoreStatic(k *hnc07Kernel, downKbps, upKbps int) {
 	k.put(hnc07Up, 1, kbpsToBytesPerSec(upKbps))
 }
 
+const repairReceipt620 = "echo 'RESTORE_VERIFY=verified iface=wlan2 ifindex=11'\n"
+
+func repairGuardReceipt620(idx int) string {
+	return fmt.Sprintf("echo '{\"mode\":\"off\",\"offload_state\":\"SKIPPED\",\"reason_code\":\"ok\",\"iface\":\"wlan2\",\"ifindex\":%d,\"last_check\":'$(date +%%s)'}'\n", idx)
+}
+
 func hnc07FakeTCManager(t *testing.T, dir string, rc int) {
 	t.Helper()
-	script := "#!/bin/sh\nexit " + fmt.Sprintf("%d", rc) + "\n"
+	script := "#!/bin/sh\n" + repairReceipt620 + "exit " + fmt.Sprintf("%d", rc) + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "bin", "tc_manager.sh"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

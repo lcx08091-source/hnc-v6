@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1442,13 +1443,14 @@ func TestRC10IPv6DownlinkMarkAppLimitAutoMidAndTierRefresh(t *testing.T) {
 		t.Fatalf("unexpected v6 sync snapshot content: err=%v raw=%q", rErr, string(snapRaw))
 	}
 
-	// 4. 验证 RefreshDataplaneTierIfNeeded 按状态签名去重自动激活 Tier-1 (tier1_ebpf_edt)
-	_ = os.WriteFile(filepath.Join(dir, "run", "qdisc_caps.json"), []byte(`{"available":["fq_codel","fq"],"chosen":"fq"}`), 0o644)
+	// 4. 只有明确注入实际 EDT 读回，才能从可标记的 RTNL 晋级到 Tier-1。
+	var edtProof atomic.Bool
+	writeFileT(t, filepath.Join(dir, "run", "qdisc_caps.json"), tierQdiscFixture(t, "fq_codel", "fq"))
 	_ = os.WriteFile(filepath.Join(dir, "run", "clsact.state"), []byte("active\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "run", "offload_guard.state"), []byte("active=1\n"), 0o644)
 	withMockDPTierHooks(t, func(h *dpTierHooks) {
 		h.ifaceIndex = func(_ string) (int, error) { return 11, nil }
-		// 本用例验证可晋级的正例。只有缓存标记、内核已无 clsact 的反例另测。
+		h.edtReady = func(string, string) bool { return edtProof.Load() }
 		h.probeKernel = func(_ int) (bool, bool, bool) { return true, true, false }
 	})
 	t.Cleanup(func() {
@@ -1481,7 +1483,14 @@ func TestRC10IPv6DownlinkMarkAppLimitAutoMidAndTierRefresh(t *testing.T) {
 
 	RefreshDataplaneTierIfNeeded(dir, "wlan2")
 	WaitDataplaneTierRefreshIdle()
-	if gotTier := CurrentDataplaneTierStatus().ActiveTier; gotTier != DataplaneTierEDT {
+	if s := CurrentDataplaneTierStatus(); s.ActiveTier != DataplaneTierNativeNetlink || s.EDTReady || !s.ClsactBPFReady || !s.OffloadControlled || !s.SchFQAvailable || s.ProbeStale {
+		t.Fatalf("controller readback alone cannot certify EDT: %+v", s)
+	}
+	edtProof.Store(true)
+	writeFileT(t, filepath.Join(dir, "run", "offload_guard.clsact"), "renewed")
+	RefreshDataplaneTierIfNeeded(dir, "wlan2")
+	WaitDataplaneTierRefreshIdle()
+	if gotTier := CurrentDataplaneTierStatus().ActiveTier; gotTier != DataplaneTierEDT || !CurrentDataplaneTierStatus().EDTReady {
 		t.Fatalf("expected RefreshDataplaneTierIfNeeded to activate %s, got %s", DataplaneTierEDT, gotTier)
 	}
 }

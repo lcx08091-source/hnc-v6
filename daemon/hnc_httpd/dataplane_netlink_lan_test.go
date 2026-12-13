@@ -172,7 +172,7 @@ func TestLANFastlaneReconcileLockBoundary(t *testing.T) {
 	dir := t.TempDir()
 	s := &server{hncDir: dir}
 	owner := filepath.Join(dir, "run", "tc_action.lock", "owner")
-	v6CollectProbeInputsFn = func(string) []V6IfaceProbeInput { return nil }
+	v6CollectProbeInputsFn = func(string) []V6IfaceProbeInput { return []V6IfaceProbeInput{} }
 	v6ReadLiveIPRulesFn = func() ([]string, string, bool) { return nil, "", true }
 	v6ExecTun0IPCmdFn = func(...string) (string, error) { t.Fatal("unexpected ip write"); return "", os.ErrPermission }
 	v6ExecTun0IptRestoreFn = func([]byte) error { t.Fatal("unexpected iptables write"); return os.ErrPermission }
@@ -186,7 +186,7 @@ func TestLANFastlaneReconcileLockBoundary(t *testing.T) {
 			if e != nil || !strings.Contains(string(b), " "+origin+" ") {
 				t.Fatalf("missing lock during reconciliation: %q %v", b, e)
 			}
-			return "", os.ErrNotExist
+			return "-P PREROUTING ACCEPT\n-P FORWARD ACCEPT", nil
 		}
 		if origin == "multi_iface" {
 			if _, err := s.ReconcileMultiDownstreamV6(); err != nil {
