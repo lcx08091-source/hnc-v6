@@ -84,7 +84,7 @@ function mergeSheet(newMac, oldMac, hint, fetched) {
   $('#mm-yes').onclick = function () { doMerge(newMac, s.old_mac, on, false); };
   $('#mm-no').onclick = function () { dismissMerge(newMac, s.old_mac, on); };
 }
-function isConflict(e) { return !!e && (e.status === 409 || (e.body && e.body.error === 'conflict')); }
+function isConflict(e) { return !!(e && e.body && e.body.error === 'conflict'); }
 function mergeAfter() {
   return Promise.all([loadDevices().catch(function () {}), loadAppLimits().catch(function () {}), loadMacMerge(), S.encdns ? loadEncdns() : null]).then(function () {
     if (S.page === 'devices') renderDevList(false); else if (S.page === 'settings') renderSettings(false);
@@ -94,7 +94,7 @@ function doMerge(to, from, oldName, force) {
   if (S.busy[to]) { toast('这台设备还有操作在进行', 'warn'); return Promise.resolve(false); }
   var p = { from_mac: from, to_mac: to }; if (force) p.force = 'true';
   setBusy(to, true); var b = $('#mm-yes'); if (b) b.disabled = true;
-  return api.action('device_merge', p, { timeout: 30000, maxTime: 28 }).then(function (r) {
+  return api.action('device_merge', p).then(function (r) {
     if ($('#sheet').dataset.kind === 'merge') closeSheet();
     toast('已合并 · 「' + oldName + '」的名称和规则已转到新 MAC' + (/清理未完成/.test(r.detail || '') ? '（旧 MAC 有残留规则，可手动清）' : ''), /清理未完成/.test(r.detail || '') ? 'warn' : 'ok');
     return true;
@@ -206,7 +206,7 @@ function doUnmerge(to, from, oldName) {
   if (from) { p.from_mac = from; p.old_mac = from; if (!p.mac) p.mac = from; }
   if (lockKey) setBusy(lockKey, true);
   var b = $('#mm-unmerge-ok'); if (b) b.disabled = true;
-  return api.action('device_unmerge', p, { timeout: 30000, maxTime: 28 }).then(function () {
+  return api.action('device_unmerge', p).then(function () {
     if ($('#sheet') && $('#sheet').dataset.kind === 'unmerge') closeSheet(0);
     toast('已拆分恢复独立设备' + (oldName ? ' · 「' + oldName + '」已独立并锁定双胞胎互斥' : ' · 已锁定双胞胎互斥不再误合并'));
     return true;
@@ -1444,7 +1444,7 @@ function webAccessEntries(entries) {
   return Object.keys(seen).sort().join(',');
 }
 function saveWebUIAccess(btn) {
-  if (api.repairBusy) { toast(errText(repairConflict()), 'warn'); return; }
+  if (api.repairBusy || api.syncBusy) { toast(errText(repairConflict()), 'warn'); return; }
   if (webAccessBusy) { toast('访问控制正在提交', 'warn'); return; }
   var a = S.cfg && S.cfg.webui_access, input = $('#webacc-macs');
   if (S.cfgError || !webAccessKnown(a) || !input) { toast('请重新读取访问配置', 'warn'); return; }
@@ -1453,7 +1453,7 @@ function saveWebUIAccess(btn) {
   var draft = S.webaccMode, mode = draft || (rebuild ? 'local_only' : a.mode), raw = input.value;
   var entries = raw.split(/[\s,，;；]+/).filter(Boolean), params = { mode: mode, macs: entries.join(',') };
   var submit = function () {
-    if (api.repairBusy) { toast(errText(repairConflict()), 'warn'); return; }
+    if (api.repairBusy || api.syncBusy) { toast(errText(repairConflict()), 'warn'); return; }
     if (webAccessBusy || S.cfgError || S.webaccMode !== draft || input.value !== raw ||
         $('#webacc-macs') !== input || !webAccessKnown(S.cfg.webui_access) || rebuild !== (S.cfg.webui_access.config_valid === false)) {
       toast('访问配置已有变化，请重新核对', 'warn'); return;
@@ -1461,7 +1461,7 @@ function saveWebUIAccess(btn) {
     webAccessBusy = true;
     var result, error, observed;
     // webui_guard.sh 最多运行 30 秒。断线后只回读，不重放写入。
-    var task = api.action('webui_access_set', params, { timeout: 36000, maxTime: 34 })
+    var task = api.action('webui_access_set', params)
       .then(function (r) { result = r; }, function (e) { error = e; })
       .then(function () { return readAfterSettingChange(loadConfig); })
       .then(function (c) { if (c) observed = c.webui_access; else S.cfgError = '其他设置正在变更'; }, function (e) { S.cfgError = errText(e); });
@@ -1501,7 +1501,7 @@ function saveWebUIAccess(btn) {
 }
 // 开关写入回执与配置回读是独立结果。网络故障可能发生在落盘之后，禁止重放写入或直接回拨开关。
 function saveSetting(el, action, params, label) {
-  if (api.repairBusy) {
+  if (api.repairBusy || api.syncBusy) {
     if (el.hasAttribute('aria-checked')) el.setAttribute('aria-checked', String(el.getAttribute('aria-checked') !== 'true'));
     toast(errText(repairConflict()), 'warn');
     return;
@@ -1750,7 +1750,7 @@ function applyBandwidth(btn, auto, enabled) {
     var c = S.cfg || {}, active = auto ? c.autorate && c.autorate.enabled : c.global_shaper_enabled;
     btn.setAttribute('aria-checked', !S.cfgError && typeof active === 'boolean' ? String(active) : 'mixed');
   };
-  if (api.repairBusy) { syncSwitch(); toast(errText(repairConflict()), 'warn'); return; }
+  if (api.repairBusy || api.syncBusy) { syncSwitch(); toast(errText(repairConflict()), 'warn'); return; }
   if (bandwidthBusy) { syncSwitch(); toast('带宽设置正在提交', 'warn'); return; }
   var p;
   try { p = bandwidthParams(auto, enabled); } catch (e) { syncSwitch(); toast(errText(e), 'err'); return; }
@@ -1820,8 +1820,8 @@ function exportRulesJson() {
   }).catch(function (e) { toast(errText(e), 'err'); });
 }
 function debugBundle(btn) {
-  btn.disabled = true; toast('正在生成诊断包（最长约 1 分钟）…');
-  api.action('debug_bundle', {}, { timeout: 90000, maxTime: 88 }).then(function (r) {
+  btn.disabled = true; toast('正在生成诊断包（最长约 2 分钟）…');
+  api.action('debug_bundle', {}).then(function (r) {
     var d = detailJSON(r), name = d.name || String(r.detail || '').split('/').pop();
     if (KSU && /^[A-Za-z0-9._-]+$/.test(name)) return shell('mkdir -p /sdcard/Download && cp ' + sq(HNC_DIR + '/exports/' + name) + ' /sdcard/Download/ && echo ok').then(function () { toast('诊断包已存到 /sdcard/Download/' + name); });
     if (!KSU && name) { downloadExport(name, '/api/exports/' + encodeURIComponent(name)); toast('诊断包已生成 · ' + name); return; }
@@ -1902,7 +1902,7 @@ function scTick() {
   }, 500);
 }
 function scDone() { SC.running = false; clearInterval(SC.timer); paintSc(); if (S.page === 'settings' && $('#sheet').dataset.kind !== 'selfcheck') renderSettings(false); }
-function scBusy(e) { return e && (e.status === 409 || (e.body && e.body.error === 'busy') || /\bbusy\b/.test(String(e.message || ''))); }
+function scBusy(e) { return !!e && (e.body ? e.body.error === 'busy' : /\bbusy\b/.test(String(e.message || ''))); }
 /* 别处(另一个窗口 / 导出时顺带)正在跑: 每 2 秒看一次, 跑完就刷新 */
 function scWaitIdle() {
   if (SC.running) return;
@@ -3840,7 +3840,7 @@ function setVaultConfirmAndRestore(parsed, srcLabel) {
     { safe: false }
   ).then(function (ok) {
     if (!ok) return false;
-    return api.post('/api/backup', parsed, { timeout: 60000, maxTime: 58 }).then(function (res) {
+    return api.post('/api/backup', parsed).then(function (res) {
       if (!res || res.ok !== true || !Number.isInteger(res.restored_count) || res.restored_count < 0) {
         throw new Error(res && res.error || '未收到完整的恢复结果，请核对配置');
       }

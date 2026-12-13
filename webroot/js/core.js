@@ -778,11 +778,42 @@ function isDataplaneRepair(name, params) {
   var yes = function (v) { return /^(1|true|yes|on|ok)$/i.test(String(v || '').trim()); };
   return name === 'dataplane_verify_run' && !!params && (yes(params.resync) || yes(params.repair));
 }
+// 只有这些写入会等待跨进程恢复或较长的规则同步。秒数给 curl，外层控制器多预留 2~5 秒。
+var syncWriteLabels = {
+  webui_access_set: 'WebUI 访问设置', whitelist_set: '全局白名单', device_whitelist_set: '设备白名单',
+  encdns_set: '加密 DNS', conn_block_add: '连接封锁', conn_block_del: '解除连接封锁',
+  app_time_limit_set: '应用时长设置', app_time_limit_del: '清除应用时长', category_block_set: '应用分类设置',
+  device_merge: '设备合并', device_unmerge: '设备拆分', cleanup_rules: '规则撤销',
+  '/api/leakguard/block-domain': '访问规则设置', '/api/leakguard/undo-block': '撤销访问规则',
+  '/api/v6/update_leash': '后台更新限幅', '/api/backup': '配置恢复', '/api/v6/native_subtrees': '分流规则重放'
+};
+function syncWriteBudget(key, body) {
+  if (!Object.prototype.hasOwnProperty.call(syncWriteLabels, key)) return null;
+  if (key === '/api/v6/native_subtrees' && String(body && body.action || '').trim() !== 'full_restore') return null;
+  var seconds = key === '/api/backup' ? 245 : key === '/api/v6/native_subtrees' ? 175 :
+    /^(webui_access_set|whitelist_set|device_whitelist_set)$/.test(key) ? 50 : 95;
+  return { label: syncWriteLabels[key], maxTime: seconds, timeout: (seconds + (seconds > 95 ? 5 : seconds === 95 ? 3 : 2)) * 1000 };
+}
+function syncBusyError(label) {
+  var text = api.syncBusy ? api.syncBusy + '正在执行，本次操作未提交' : '有其他操作正在提交，请稍后再试' + label;
+  return HttpError(text, 409, { error: 'sync_busy' });
+}
+function runSyncWrite(opt, run) {
+  if (api.syncBusy || api.queuedActions || api.writeInFlight) return Promise.reject(syncBusyError(opt.label));
+  api.syncBusy = opt.label;
+  var timer = setTimeout(function () {
+    if (typeof toast === 'function') toast('正在执行' + opt.label + '，其他修改请在完成后提交', 'warn');
+  }, 1500);
+  var clear = function () { clearTimeout(timer); api.syncBusy = ''; };
+  return run().then(function (r) { clear(); return r; }, function (e) { clear(); throw e; });
+}
 function repairConflict() {
+  if (api.syncBusy) return syncBusyError();
   return HttpError(api.repairBusy ? '限速修复进行中，本次操作未提交，请稍后重试' : '有其他操作正在提交，请稍后再修复限速', 409, { error: 'repair_busy' });
 }
 var api = {
   repairBusy: false,
+  syncBusy: '',
   queuedActions: 0,
   writeGen: 0,
   writeInFlight: 0,
@@ -796,30 +827,32 @@ var api = {
   getSafe: function (path, params, fallback) { return api.get(path, params).catch(function () { return fallback; }); },
   post: function (path, body, opt) {
     var skipFence = /^\/api\/(logout|export|rollback_ack)/.test(String(path || ''));
-    if (!skipFence && api.repairBusy) return Promise.reject(repairConflict());
-    if (!skipFence) { api.bumpWriteGen(); api.writeInFlight++; }
-    return Promise.resolve().then(function () {
-      return req('POST', path, body, opt);
-    }).then(function (r) {
-      if (!skipFence) { api.writeInFlight = Math.max(0, api.writeInFlight - 1); api.bumpWriteGen(); }
-      return r;
-    }, function (e) {
-      if (!skipFence) { api.writeInFlight = Math.max(0, api.writeInFlight - 1); api.bumpWriteGen(); }
-      throw e;
-    });
+    if (!skipFence && (api.repairBusy || api.syncBusy)) return Promise.reject(repairConflict());
+    var sync = syncWriteBudget(path, body);
+    var run = function () {
+      if (!skipFence) { api.bumpWriteGen(); api.writeInFlight++; }
+      var done = function () {
+        if (!skipFence) { api.writeInFlight = Math.max(0, api.writeInFlight - 1); api.bumpWriteGen(); }
+      };
+      return Promise.resolve().then(function () { return req('POST', path, body, sync || opt); })
+        .then(function (r) { done(); return r; }, function (e) { done(); throw e; });
+    };
+    return sync ? runSyncWrite(sync, run) : run();
   },
   /* 写操作: 全局串行(与旧版一致, 避免 tc/json 竞态); params 的值必须全是字符串(后端 map[string]string) */
   _q: Promise.resolve(),
   action: function (name, params, opt) {
     var repair = isDataplaneRepair(name, params);
-    if (api.repairBusy || (repair && (api.queuedActions || api.writeInFlight))) return Promise.reject(repairConflict());
+    if (api.syncBusy || api.repairBusy || (repair && (api.queuedActions || api.writeInFlight))) return Promise.reject(repairConflict());
     var p = {}; params = params || {};
     Object.keys(params).forEach(function (k) { if (params[k] !== undefined && params[k] !== null) p[k] = String(params[k]); });
     var slow = /^(debug_bundle|cleanup_all|dpi_rules_update|capture_record|selfcheck_run|selfcheck_export|compat_report|self_studio_start|self_studio_distill|self_studio_export|dpi_distill_now|flow_cls_retrain|dpi_rulepack_export|device_merge|device_unmerge|encdns_set|clsact_mode_set|dataplane_verify_run)$/.test(name);
     var skipFence = /^(debug_bundle|selfcheck_run|selfcheck_export|compat_report|capture_record|dpi_rulepack_export|self_studio_export|clsact_check)$/.test(name);
     var defOpt = slow ? { timeout: 35000, maxTime: 30 } : { timeout: 12000, maxTime: 10 };
     // 手动恢复的服务端预算为 170 秒，给 curl 和 WebView 逐层预留响应时间。
-    var options = repair ? { timeout: 180000, maxTime: 175 } : Object.assign({}, defOpt, opt);
+    var sync = syncWriteBudget(name, p);
+    var options = repair ? { timeout: 180000, maxTime: 175 } :
+      name === 'debug_bundle' ? { timeout: 110000, maxTime: 105 } : sync || Object.assign({}, defOpt, opt);
     var run = function () {
       if (!skipFence) { api.bumpWriteGen(); api.writeInFlight++; }
       return Promise.resolve().then(function () {
@@ -839,6 +872,9 @@ var api = {
       return run().then(function (r) { api.repairBusy = false; return r; },
         function (e) { api.repairBusy = false; throw e; });
     }
+    if (sync) return runSyncWrite(sync, run);
+    // 只读诊断包在服务端独立加锁，不占用设备写入队列。
+    if (name === 'debug_bundle') return run();
     api.queuedActions++;
     var release = function () { api.queuedActions--; };
     var pr = api._q.then(run);

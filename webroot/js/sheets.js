@@ -1016,6 +1016,7 @@ function execQuickHealthFix(fixActRaw, fixParamsObj, btnEl) {
   }
   var label = QH_FIX_LABELS[spec.name] || '解除连接封锁';
   var repair = isDataplaneRepair(spec.name, spec.params);
+  if (api.syncBusy) { toast(errText(repairConflict()), 'warn'); return Promise.resolve(false); }
   if (api.repairBusy || (repair && (S.quickRepairBusy || (typeof DPV_STATE !== 'undefined' && DPV_STATE.loading) || api.queuedActions || api.writeInFlight))) {
     toast('有其他操作正在执行，本次未提交，请稍后重试', 'warn');
     return Promise.resolve(false);
