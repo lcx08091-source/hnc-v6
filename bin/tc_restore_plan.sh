@@ -108,15 +108,30 @@ sh "$base/bin/json_guard.sh" "$tmp/rules" >/dev/null
 sh "$base/bin/json_guard.sh" "$tmp/live" >/dev/null
 awk -v report_stale="$report_stale" -v now="$now" -v iface="$1" -v lookup="$lookup" \
     -v has_json="$app_json" -v has_flat="$app_flat" -v compare_apps="$compare_apps" -v report_apps="$report_apps" '
-function skip() { while (substr(doc,pos,1) ~ /[ \t\r\n]/) pos++ }
-function ch() { return substr(doc,pos,1) }
+function skip() { while (ch() ~ /[ \t\r\n]/) pos++ }
+# 固定两段缓存，避免部分 awk 每次取字符都回到整张表的开头。
+# 保留 substr 的字符单位，过长字段直接从该文档取出，不截断文字。
+function piece(p, size) {
+    if (docSize<=1024 || size>16384) return substr(doc,p,size)
+    if (!pgAt || p<pgAt || p+size>pgAt+16384) {
+        pgAt=p; pgText=substr(doc,p,16384)
+    }
+    return substr(pgText,p-pgAt+1,size)
+}
+function ch() {
+    if (docSize<=1024) return substr(doc,pos,1)
+    if (!winAt || pos<winAt || pos>=winAt+256) {
+        winAt=pos; winText=piece(pos,256)
+    }
+    return substr(winText,pos-winAt+1,1)
+}
 function bad() { exit 1 }
 function string(    start,c) {
     if (ch()!="\"") bad()
     start=++pos
-    while (pos<=length(doc)) {
+    while (pos<=docSize) {
         c=ch(); pos++
-        if (c=="\"") return substr(doc,start,pos-start-1)
+        if (c=="\"") return piece(start,pos-start-1)
         if (c=="\\") pos++
     }
     bad()
@@ -133,13 +148,13 @@ function value(    c,start,depth) {
             if (c=="{"||c=="[") depth++
             if (c=="}"||c=="]") depth--
             pos++
-        } while (depth && pos<=length(doc))
+        } while (depth && pos<=docSize)
         if (depth) bad()
         return "!"
     }
     while (ch() ~ /[0-9a-zE+.-]/) pos++
     if (pos==start) bad()
-    return substr(doc,start,pos-start)
+    return piece(start,pos-start)
 }
 function macok(m,    i,b) {
     if (length(m)!=17 || split(m,b,":")!=6) return 0
@@ -274,8 +289,10 @@ function object(kind,m,    k,n,v,key) {
     pos++
 }
 function parse(s,kind) {
-    doc=s; pos=1; skip(); object(kind,""); skip()
-    if (pos<=length(doc)) bad()
+    doc=s; docSize=length(doc); pos=1
+    pgAt=winAt=0
+    skip(); object(kind,""); skip()
+    if (pos<=docSize) bad()
 }
 function flag(m,k,fallback,   v) {
     if (!((m,k) in rule)) return fallback

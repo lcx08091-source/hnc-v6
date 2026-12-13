@@ -9,8 +9,23 @@ FILE=$1
 [ -f "$FILE" ] || { echo "json_guard: missing file: $FILE" >&2; exit 1; }
 
 awk '
-function ch(){ return substr(s,i,1) }
-function skipws(   c){ while(i<=n){ c=substr(s,i,1); if(c==" "||c=="\t"||c=="\r"||c=="\n") i++; else break } }
+# 部分 awk 的 substr 按字符从串首扫描。只缓存一页和当前小块，
+# 偏移仍按原 awk 的字符单位计算，跨块字面量也读取原有长度。
+function piece(p, size) {
+    if (n<=1024 || size>16384) return substr(s,p,size)
+    if (!pgAt || p<pgAt || p+size>pgAt+16384) {
+        pgAt=p; pgText=substr(s,p,16384)
+    }
+    return substr(pgText,p-pgAt+1,size)
+}
+function ch() {
+    if (n<=1024) return substr(s,i,1)
+    if (!winAt || i<winAt || i>=winAt+256) {
+        winAt=i; winText=piece(i,256)
+    }
+    return substr(winText,i-winAt+1,1)
+}
+function skipws(   c){ while(i<=n){ c=ch(); if(c==" "||c=="\t"||c=="\r"||c=="\n") i++; else break } }
 function ishex(c){ return c ~ /^[0-9A-Fa-f]$/ }
 function fail(msg){ err=msg " at byte " i; return 0 }
 function parse_string(   c,e,k){
@@ -56,7 +71,7 @@ function parse_number(   start,c,hasdigit){
 }
 function parse_literal(lit,   L){
     L=length(lit)
-    if(substr(s,i,L)==lit){ i+=L; return 1 }
+    if(piece(i,L)==lit){ i+=L; return 1 }
     return 0
 }
 function parse_value(   c){
