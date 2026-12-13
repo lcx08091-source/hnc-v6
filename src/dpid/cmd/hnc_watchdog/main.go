@@ -1644,14 +1644,21 @@ func appLimitHasWork(dataPath, runPath string) bool {
 	for _, name := range []string{
 		"app_limits.devs",
 		"app_limits.tree",
-		"app_limits.applied.sig",
 		"app_limits.full_state.sig",
 		"app_limits_inactive.marker",
-		"app_qos.state",
+		"app_limit.dirty.processing",
 	} {
-		if _, err := os.Stat(filepath.Join(runPath, name)); err == nil {
+		if _, err := os.Lstat(filepath.Join(runPath, name)); !os.IsNotExist(err) {
 			return true
 		}
+	}
+	if pending, err := appQosNeedsCleanup(runPath); pending || err != nil {
+		return true
+	}
+	// 兼容旧版已撤销但只写入换行的签名。非空或无法核实的记录仍需检查。
+	sig, sigErr := readWDFile(filepath.Join(runPath, "app_limits.applied.sig"), 8<<10)
+	if len(bytes.TrimSpace(sig)) != 0 || (sigErr != nil && !os.IsNotExist(sigErr)) {
+		return true
 	}
 	b, err := readWDFile(filepath.Join(dataPath, "rules.json"), 16<<20)
 	if err == nil && bytes.Contains(b, []byte(`"app_qos"`)) {

@@ -337,13 +337,27 @@ HAD_DIRTY=0
 if [ -f "$DIRTY" ]; then
     mv -f "$DIRTY" "${DIRTY}.processing" 2>/dev/null || exit 14
     HAD_DIRTY=1
+elif [ -f "${DIRTY}.processing" ]; then
+    # 独立调用被中断时，下一轮仍须完整核验，不按旧签名跳过。
+    HAD_DIRTY=1
 fi
 
 APP_SIG=""
 tc_snapshot_if_changed() {
-    prev=$(cat "$APP_SIG_FILE" 2>/dev/null)
-    [ "$prev" = "$APP_SIG" ] && return 0
-    tc_save_marker "$APP_SIG_FILE" "$APP_SIG" || return 1
+    local prev=""
+    if [ -f "$APP_SIG_FILE" ]; then
+        prev=$(cat "$APP_SIG_FILE") || return 1
+    fi
+    # 只在实际子树已核验或回收后更新。历史版本会将空签名写成换行，
+    # 看门狗若仅按文件存在判断，撤销最后一条限速后仍会每 30 秒启动脚本。
+    if [ -z "$APP_SIG" ]; then
+        [ -f "$APP_SIG_FILE" ] || return 0
+        rm -f "$APP_SIG_FILE" || return 1
+        [ -n "$prev" ] || return 0
+    else
+        [ "$prev" = "$APP_SIG" ] && return 0
+        tc_save_marker "$APP_SIG_FILE" "$APP_SIG" || return 1
+    fi
     log "tc app rules changed ['$prev' -> '$APP_SIG'], refreshing tc_state snapshot"
     [ -x "$HNC_DIR/bin/tc_state_snapshot.sh" ] || return 0
     HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/tc_state_snapshot.sh" "$IFACE" >/dev/null 2>&1
@@ -593,7 +607,7 @@ detach_app_hooks() {
 }
 
 al_tc_lock || { log "WARN: tc_action.lock busy, deferring app_limits refresh"; exit 12; }
-al_still_owned || exit 14
+al_still_owned && tc_regular_or_missing "$APP_SIG_FILE" || exit 14
 
 class_for_mid() { if [ "$1" = "1" ]; then echo 100; else printf '%d' "$1"; fi; }
 def_minor_for_mid() { printf '%x' $((0x9e00 + $1)); }

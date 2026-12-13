@@ -7,7 +7,7 @@
 //
 // 生成 run/app_qos.plan 交给 bin/apply_app_qos.sh 下发(结构、mark 位分配见该脚本头)。
 //
-// 关闭(没有设备开, 也没有 run/app_qos.state 残留)时不写计划、不起脚本 ——
+// 关闭(没有设备开, 也没有待清理的运行记录)时不写计划、不起脚本 ——
 // tc / iptables 一条命令都不多(与 v5.29 一致)。
 //
 // 类别 → 档位(appQosTier, 纯函数):
@@ -159,6 +159,26 @@ func (r *appQosRules) plan(devices, ipmap []byte, iface string) (string, int) {
 	return b.String(), len(ds)
 }
 
+// app_qos.pending 在操作前写入，app_qos.sig 和 app_qos.state 也可能
+// 在中断后只剩一份。调度与空计划收尾必须依据同一组证据。
+func appQosNeedsCleanup(runPath string) (bool, error) {
+	pending := false
+	for _, name := range []string{"app_qos.state", "app_qos.pending", "app_qos.sig"} {
+		st, err := os.Lstat(filepath.Join(runPath, name))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if !st.Mode().IsRegular() {
+			return false, fmt.Errorf("invalid QoS marker %s", name)
+		}
+		pending = true
+	}
+	return pending, nil
+}
+
 // appQosTick appLimitApplyLoop 每轮调: 关闭 → 什么都不做; 有设备开(或有残留
 // 状态要拆)→ 写计划、起 apply_app_qos.sh。
 func appQosTick(iface string) error {
@@ -175,13 +195,13 @@ func appQosTick(iface string) error {
 	plan, n := r.plan(devs, ipmap, iface)
 	planPath := filepath.Join(appQosRunDir, "app_qos.plan")
 	if n == 0 {
-		if _, err := os.Stat(filepath.Join(appQosRunDir, "app_qos.state")); os.IsNotExist(err) {
+		if pending, err := appQosNeedsCleanup(appQosRunDir); err != nil {
+			return err
+		} else if !pending {
 			if removeErr := os.Remove(planPath); removeErr != nil && !os.IsNotExist(removeErr) {
 				return removeErr
 			}
 			return nil
-		} else if err != nil {
-			return err
 		}
 	}
 	if err := wdWriteAtomic(planPath, []byte(plan), 0o644); err != nil {
