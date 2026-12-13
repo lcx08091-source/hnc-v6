@@ -475,10 +475,42 @@ func (s *server) apiDevices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, payload)
 }
 
+// 缓存读成功仅证明 JSON 语法正确。设备、规则和简版汇总必须用同一份结构校验。
+// 空对象代表有效的空快照，损坏或不完整的数据不能让前端覆盖最后一份可用状态。
+func deviceSnapshotAvailable(rows map[string]any) bool {
+	if rows == nil {
+		return false
+	}
+	for _, v := range rows {
+		if row, ok := v.(map[string]any); !ok || row == nil {
+			return false
+		}
+	}
+	return true
+}
+func ruleSnapshotAvailable(root map[string]any) bool {
+	if root == nil {
+		return false
+	}
+	if raw, ok := root["devices"]; ok {
+		rows, _ := raw.(map[string]any)
+		if !deviceSnapshotAvailable(rows) {
+			return false
+		}
+	}
+	if raw, ok := root["blacklist"]; ok {
+		if _, list := raw.([]any); !list {
+			return false
+		}
+	}
+	return true
+}
+
 // 在线与离线设备共享目标字段。方向由匹配当前代次和目标的执行收据决定，
 // 不再复制上次启动留下的成功标志，也不在高频读取路径执行任何外部命令。
 func mergeDeviceRule(hncDir, mac string, row, rule map[string]any, inactive bool) {
 	for _, k := range []string{"mark_id", "down_mbps", "up_mbps", "delay_ms", "jitter_ms", "loss_pct", "limit_enabled", "sqm_enabled", "whitelist", "app_qos", "apply_error"} {
+		delete(row, k)
 		if v, ok := rule[k]; ok {
 			row[k] = v
 		}
@@ -519,7 +551,7 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 		devicesRaw = map[string]interface{}{}
 	}
 	devicesMap, _ := devicesRaw.(map[string]interface{})
-	devicesReady := err == nil && devicesMap != nil
+	devicesReady := err == nil && deviceSnapshotAvailable(devicesMap)
 	if devicesMap == nil {
 		log.Printf("apiDevices: devices.json root is not an object, using empty device snapshot")
 		devicesMap = map[string]interface{}{}
@@ -527,7 +559,7 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 
 	rulesRaw, rulesErr := s.jsonCache.read(rulesPath)
 	rulesMap, _ := rulesRaw.(map[string]interface{})
-	rulesReady := rulesErr == nil && rulesMap != nil
+	rulesReady := rulesErr == nil && ruleSnapshotAvailable(rulesMap)
 	if rulesMap == nil {
 		rulesMap = map[string]interface{}{}
 	}
@@ -608,16 +640,9 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 		// v5.30 T1b: 存量 devices.json 里的 "null" 之类垃圾名当作没有名字
 		// (下面还能退到 dpid 抓到的名字 / 厂商 / MAC); 手动命名不动。
 		dropJunkHostname(merged)
-		// 叠加 rules.json 里的规则
-		if deviceRules != nil {
-			ruleRaw, ok := deviceRules[mac]
-			if !ok {
-				ruleRaw = deviceRules[macKey]
-			}
-			if rule, ok := ruleRaw.(map[string]interface{}); ok {
-				mergeDeviceRule(s.hncDir, macKey, merged, rule, explicitInactive)
-			}
-		}
+		// 规则与执行状态只由规则表和本代内核读回记录提供。
+		rule := dpLookupCaseInsensitiveObj(deviceRules, macKey)
+		mergeDeviceRule(s.hncDir, macKey, merged, rule, explicitInactive)
 		// v5.13: 设备识别结果; hotspotd 没拿到主机名时用 dpid 抓到的(DHCP/mDNS)
 		if id := dpiIdent[macKey]; id != nil {
 			merged["ident"] = id
@@ -639,8 +664,10 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 		// 黑名单状态
 		if blSet[macKey] {
 			merged["status"] = "blocked"
-		} else {
+		} else if rulesReady {
 			merged["status"] = "allowed"
+		} else {
+			merged["status"] = "unknown"
 		}
 		// online 判断(与 CoreHub /api/vector_sync 完全同源: isDeviceEntryOnline)
 		devIP := strings.TrimSpace(asString(merged["ip"]))

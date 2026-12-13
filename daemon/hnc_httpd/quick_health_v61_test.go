@@ -159,7 +159,7 @@ func TestQuickHealthDegradedAndFailureBranches(t *testing.T) {
 	// 高耗电 power_stats + 硬件加速抢跑 offload_guard + 32M tmpfs 空间告急
 	_ = os.WriteFile(filepath.Join(dir, "run", "power_stats.json"), []byte(quickPowerFixture(now, 410.5, 95.2)), 0o600)
 	_ = os.WriteFile(filepath.Join(dir, "run", "offload_guard.json"), []byte(`{
-		"offload_state":"ACTIVE","fallback":0
+		"offload_state":"ACTIVE","fallback":0,"iface":"wlan2","last_check":1780000100,"sample_available":true
 	}`), 0o600)
 
 	s := newServer(dir)

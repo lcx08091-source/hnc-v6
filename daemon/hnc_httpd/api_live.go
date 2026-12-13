@@ -157,6 +157,8 @@ func (s *server) apiLive(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Query().Get("devices") == "1" {
 		resp["devices"] = devices
+		resp["devices_available"] = payload["devices_available"]
+		resp["rules_available"] = payload["rules_available"]
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

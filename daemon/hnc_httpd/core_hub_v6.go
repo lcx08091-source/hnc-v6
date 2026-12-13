@@ -872,6 +872,8 @@ func (b *Bulkhead) Health() BulkheadHealth {
 // ─── WorldSnapshot 无锁 RCU 原子快照与 CoreHub 中枢 ──────────────────
 
 type VectorLiveSummary struct {
+	DevicesAvailable    bool           `json:"devices_available"`
+	RulesAvailable      bool           `json:"rules_available"`
 	HotspotActive       bool           `json:"hotspot_active"`
 	Iface               string         `json:"iface"`
 	HotspotIface        string         `json:"hotspot_iface"`
@@ -2248,6 +2250,7 @@ func buildVectorLiveSummaryInternal(s *server, now time.Time, shmRes dpiShmReadR
 			devMap, _ = raw.(map[string]any)
 		}
 	}
+	sum.DevicesAvailable = deviceSnapshotAvailable(devMap)
 	devMap, shmOnline := s.mergeLiveObservationsReadonly(devMap, shmRes, now)
 	devMap = s.mergeReadonlyNeighFallback(devicesPath, devMap, now.Unix())
 	var ruleDevs map[string]any
@@ -2255,6 +2258,7 @@ func buildVectorLiveSummaryInternal(s *server, now time.Time, shmRes dpiShmReadR
 	if s.jsonCache != nil {
 		if raw, err := s.jsonCache.read(filepath.Join(s.hncDir, "data", "rules.json")); err == nil {
 			if rm, ok := raw.(map[string]any); ok {
+				sum.RulesAvailable = ruleSnapshotAvailable(rm)
 				ruleDevs, _ = rm["devices"].(map[string]any)
 				if bl, ok := rm["blacklist"].([]any); ok && len(bl) > 0 {
 					blSet = make(map[string]bool, len(bl))

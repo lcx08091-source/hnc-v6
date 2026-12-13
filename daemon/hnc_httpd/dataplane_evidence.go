@@ -256,18 +256,8 @@ func dpReadRules(env *dpVerifyEnv, h *dpReadHealth) (rules, devs map[string]any,
 		}
 		return json.Unmarshal(b, dst)
 	}
-	h.rulesUnavailable = read("data/rules.json", &rules) != nil || rules == nil
-	if v, ok := rules["devices"]; ok {
-		if _, valid := v.(map[string]any); !valid {
-			h.rulesUnavailable = true
-		}
-	}
-	if v, ok := rules["blacklist"]; ok {
-		if _, valid := v.([]any); !valid {
-			h.rulesUnavailable = true
-		}
-	}
-	h.devicesUnavailable = read("data/devices.json", &devs) != nil || devs == nil
+	h.rulesUnavailable = read("data/rules.json", &rules) != nil || !ruleSnapshotAvailable(rules)
+	h.devicesUnavailable = read("data/devices.json", &devs) != nil || !deviceSnapshotAvailable(devs)
 	var f AppLimitFile
 	if err := read(appLimitsJSONRelPath, &f); err != nil {
 		h.appsUnavailable = !errors.Is(err, os.ErrNotExist)

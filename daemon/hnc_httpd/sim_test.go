@@ -190,6 +190,7 @@ func TestSimDeviceActionsNeverExec(t *testing.T) {
 		{"conn_block_add", map[string]string{"mac": mac, "kind": "ip", "value": "8.8.8.8"}},
 		{"conn_block_del", map[string]string{"mac": mac, "kind": "ip", "value": "8.8.8.8"}},
 		{"delay_clear", map[string]string{"mac": mac}},
+		{"rule_sqm", map[string]string{"mac": mac, "enabled": "false"}}, // 释放设备叶子后再开启应用限速
 		{"app_limit_set", map[string]string{"mac": upper, "app_id": "douyin", "down_mbps": "3"}},
 		{"app_limit_set", map[string]string{"mac": mac, "app_id": "weixin", "down_mbps": "1"}},
 		{"app_limit_clear", map[string]string{"mac": mac, "app_id": "weixin"}},
@@ -210,6 +211,18 @@ func TestSimDeviceActionsNeverExec(t *testing.T) {
 		if !r.OK {
 			t.Errorf("%s on sim mac: %+v", c.action, r)
 		}
+		if c.action == "delay_clear" {
+			st := simFor(s.hncDir)
+			st.mu.Lock()
+			deferred := st.findLocked(mac).SQM
+			st.mu.Unlock()
+			if !deferred {
+				t.Fatal("SQM preference lost on clearing simulated weak network")
+			}
+			if res := dispatchAction(s, "app_limit_set", map[string]string{"mac": mac, "app_id": "douyin", "down_mbps": "3"}, false); res.OK || res.Error != "conflict" {
+				t.Fatalf("SQM needs the same leaf as app limits: %+v", res)
+			}
+		}
 		if l := execLog(marker); l != "" {
 			t.Fatalf("%s on sim mac executed a script: %q", c.action, l)
 		}
@@ -223,7 +236,7 @@ func TestSimDeviceActionsNeverExec(t *testing.T) {
 	if r := dispatchAction(s, "rule_set", map[string]string{"mac": mac, "rate_down": "1kbit"}, false); r.OK {
 		t.Error("rule_set below min rate accepted for sim")
 	}
-	if r := dispatchAction(s, "delay_set", map[string]string{"mac": mac, "delay_ms": "9999", "jitter_ms": "0", "loss_pct": "0"}, false); r.OK {
+	if r := dispatchAction(s, "delay_set", map[string]string{"mac": mac, "delay_ms": "10001", "jitter_ms": "0", "loss_pct": "0"}, false); r.OK {
 		t.Error("delay_set out of range accepted for sim")
 	}
 	if l := execLog(marker); l != "" {
@@ -249,7 +262,7 @@ func TestSimDeviceActionsNeverExec(t *testing.T) {
 	d := *st.findLocked(mac)
 	st.mu.Unlock()
 	if d.LimitDownMbps != 4 || d.LimitUpMbps != 0 || !d.Blocked || d.DelayMs != 0 || d.JitterMs != 0 || d.LossPct != 0 ||
-		!d.SQM || !d.Whitelist || d.Name != "模拟-改名" || d.Ident["type"] != "tablet" || len(d.ConnBlocks) != 1 ||
+		d.SQM || !d.Whitelist || d.Name != "模拟-改名" || d.Ident["type"] != "tablet" || len(d.ConnBlocks) != 1 ||
 		d.AppLimits["douyin"] != 3 || len(d.AppLimits) != 1 {
 		t.Errorf("sim device state not updated: %+v", d)
 	}
@@ -287,7 +300,7 @@ func TestSimActionValidation(t *testing.T) {
 	}
 	mac := simAddOne(t, s, map[string]string{"name": "模拟-测试", "type": "tv", "rx": "2m", "tx": "100k", "jitter": "0.3"})
 	for _, p := range []map[string]string{
-		{"mac": mac, "jitter": "1.5"}, {"mac": mac, "limit_down_mbps": "abc"}, {"mac": mac, "delay_ms": "6000"},
+		{"mac": mac, "jitter": "1.5"}, {"mac": mac, "limit_down_mbps": "abc"}, {"mac": mac, "delay_ms": "10001"},
 		{"mac": mac, "blocked": "yes please"}, {"mac": mac, "type": "car"},
 	} {
 		if r := dispatchAction(s, "sim_device_update", p, false); r.OK {

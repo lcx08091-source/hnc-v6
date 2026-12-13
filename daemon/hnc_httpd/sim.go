@@ -299,7 +299,9 @@ func simRate(d *simDevice, seed int64, t float64) (rx, tx int64) {
 	if w < 0 {
 		w = 0
 	}
-	return int64(r), int64(w)
+	// 模拟的是交付字节的期望值。RTT 和抖动不直接换算成实际 TCP 吞吐。
+	delivery := 1 - min(100.0, max(0.0, d.LossPct))/100
+	return int64(r * delivery), int64(w * delivery)
 }
 
 // 家庭作息曲线(仅用于首次回填零点至今的历史)
@@ -904,12 +906,20 @@ func simApplyFields(hncDir string, d *simDevice, p map[string]string) *actionRes
 		}
 	}
 	if v, ok := p["delay_ms"]; ok && v != "" {
-		x, ok := atoiClamp(v, 0, 5000)
+		x, ok := atoiClamp(v, 0, 10000)
 		if !ok {
-			r := simBad("delay_ms must be 0..5000")
+			r := simBad("delay_ms must be 0..10000")
 			return &r
 		}
 		n.DelayMs = x
+	}
+	if n.SQM && (n.AppQoS || len(n.AppLimits) > 0) {
+		r := simSQMConflict()
+		return &r
+	}
+	if len(n.AppLimits) > 0 && (n.DelayMs > 0 || n.JitterMs > 0 || n.LossPct > 0) {
+		r := appLimitDelayConflict()
+		return &r
 	}
 	if n.AppQoS && (n.DelayMs > 0 || n.JitterMs > 0 || n.LossPct > 0) {
 		r := actionResp{OK: false, Error: "conflict", Detail: "按应用分优先级与延迟模拟互斥, 请先关闭其中一项"}
@@ -1465,6 +1475,10 @@ var simConfigOnlyActions = map[string]bool{
 }
 
 // simDeviceAction 按原动作的参数校验规则改模拟设备状态(纯内存, 无 I/O)。
+func simSQMConflict() actionResp {
+	return actionResp{Error: "conflict", Status: actionStatusFailed, Detail: "模拟设备的低延迟与应用队列互斥。"}
+}
+
 func simDeviceAction(d *simDevice, action string, p map[string]string) actionResp {
 	switch action {
 	case "rule_set", "template_apply":
@@ -1493,6 +1507,9 @@ func simDeviceAction(d *simDevice, action string, p map[string]string) actionRes
 		if err != nil {
 			return simBad("rate_up: " + err.Error())
 		}
+		if dv == 0 && uv == 0 {
+			return simBad("use rule_clear to remove limits")
+		}
 		d.LimitDownMbps, d.LimitUpMbps = dv, uv
 		return actionResp{OK: true, Detail: "limit applied (sim)"}
 	case "rule_clear":
@@ -1505,15 +1522,11 @@ func simDeviceAction(d *simDevice, action string, p map[string]string) actionRes
 		d.Blocked = false
 		return actionResp{OK: true, Detail: "removed from blacklist (sim)"}
 	case "delay_set":
-		delay, ok1 := atoiClamp(p["delay_ms"], 0, 5000)
-		jit, ok2 := atoiClamp(p["jitter_ms"], 0, 5000)
-		if !ok1 || !ok2 {
-			return simBad("delay_ms/jitter_ms out of range (0-5000)")
+		target, err := parseDelayTarget(p["delay_ms"], p["jitter_ms"], p["loss_pct"])
+		if err != nil {
+			return simBad(err.Error())
 		}
-		loss, ok := simParseFloat(p["loss_pct"], 0, 100)
-		if !ok {
-			return simBad("loss_pct out of range (0-100)")
-		}
+		delay, jit, loss := target.delay, target.jitter, target.loss
 		if (delay > 0 || jit > 0 || loss > 0) && len(d.AppLimits) > 0 {
 			return actionResp{Error: "conflict", Detail: "请先清除该设备的单应用限速，再开启弱网模拟。"}
 		}
@@ -1533,6 +1546,9 @@ func simDeviceAction(d *simDevice, action string, p map[string]string) actionRes
 		if enabled && (d.DelayMs > 0 || d.JitterMs > 0 || d.LossPct > 0) {
 			return actionResp{OK: false, Error: "conflict", Detail: "这台设备开着延迟模拟; 两者都要占用下行队列, 先关掉延迟模拟再开"}
 		}
+		if enabled && d.SQM {
+			return simSQMConflict()
+		}
 		d.AppQoS = enabled
 		return actionResp{OK: true, Detail: "app_qos=" + strconv.FormatBool(enabled) + " mac=" + d.MAC}
 	case "rule_sqm":
@@ -1540,8 +1556,14 @@ func simDeviceAction(d *simDevice, action string, p map[string]string) actionRes
 		if !ok {
 			return simBad("enabled must be true/false")
 		}
+		if v && (d.AppQoS || len(d.AppLimits) > 0) {
+			return simSQMConflict()
+		}
 		d.SQM = v
-		return actionResp{OK: true}
+		if v && (d.DelayMs > 0 || d.JitterMs > 0 || d.LossPct > 0) {
+			return actionResp{OK: true, Status: actionStatusPendingSync, Steps: map[string]string{"sqm": actionStepPending}, Detail: "模拟环境中已保存，关闭弱网后启用。"}
+		}
+		return actionResp{OK: true, Status: actionStatusApplied, Detail: "模拟设备低延迟偏好已更新。"}
 	case "device_whitelist_set":
 		v := p["enabled"]
 		if v != "true" && v != "false" {
@@ -1638,6 +1660,9 @@ func simDeviceAction(d *simDevice, action string, p map[string]string) actionRes
 		rate, err := strconv.ParseFloat(strings.TrimSpace(p["down_mbps"]), 64)
 		if err != nil || math.IsNaN(rate) || rate < 0 || rate > 10000 {
 			return simBad("down_mbps must be 0..10000")
+		}
+		if rate > 0 && d.SQM {
+			return simSQMConflict()
 		}
 		if rate > 0 && (d.DelayMs > 0 || d.JitterMs > 0 || d.LossPct > 0) {
 			return appLimitDelayConflict()

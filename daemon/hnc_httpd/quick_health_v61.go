@@ -138,7 +138,7 @@ func (s *server) buildQuickHealthReport(env quickHealthEnv) QuickHealthCheckRepo
 
 	itemHotspot, hotspotActive := s.evalHotspotForwardCard(hncDir, now, env)
 	itemPower := s.evalZeroWakeupPowerCard(hncDir, hotspotActive, now)
-	itemShaping := s.evalShapingOffloadCard(hncDir, hotspotActive)
+	itemShaping := s.evalShapingOffloadCardAt(hncDir, hotspotActive, now)
 	itemTmpfs := s.evalTmpfsConfigCard(hncDir, env)
 
 	items := []QuickHealthCheckItem{
@@ -514,6 +514,9 @@ func (s *server) evalZeroWakeupPowerCard(hncDir string, hotspotActive bool, now 
 // ─── 卡片 3: 限速与加速规则一致性 ─────────────────────────────────────
 
 func (s *server) evalShapingOffloadCard(hncDir string, hotspotActive bool) QuickHealthCheckItem {
+	return s.evalShapingOffloadCardAt(hncDir, hotspotActive, time.Now())
+}
+func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now time.Time) QuickHealthCheckItem {
 	item := QuickHealthCheckItem{
 		ID:        "shaping_offload",
 		Title:     "限速与加速规则一致性",
@@ -528,10 +531,12 @@ func (s *server) evalShapingOffloadCard(hncDir string, hotspotActive bool) Quick
 	globalShaper := false
 	clsactMode := "auto"
 	appLimitsCount := 0
+	rulesReady, appsReady, pending := false, true, false
 
 	if hncDir != "" {
 		if raw, err := s.readCachedJSON(filepath.Join(hncDir, "data", "rules.json")); err == nil {
 			if m, ok := raw.(map[string]any); ok {
+				rulesReady = ruleSnapshotAvailable(m)
 				clsactMode = clsactModeFromRules(m)
 				globalShaper = boolField(m, "global_shaper_enabled")
 				if bl, ok2 := m["blacklist"].([]any); ok2 {
@@ -543,12 +548,14 @@ func (s *server) evalShapingOffloadCard(hncDir string, hotspotActive bool) Quick
 						if !ok3 {
 							continue
 						}
-						dn, _ := dm["down_mbps"].(float64)
-						up, _ := dm["up_mbps"].(float64)
-						limOn := boolField(dm, "limit_enabled") || dn > 0 || up > 0
-						dlyOn := boolField(dm, "delay_enabled")
-						sqmOn := boolField(dm, "sqm_enabled")
-						if limOn || dlyOn || sqmOn {
+						limOn := anyToRuleBool(dm["limit_enabled"]) && (numFieldGT0(dm["down_mbps"]) || numFieldGT0(dm["up_mbps"]))
+						delay, e := savedDelayTarget(dm)
+						if e != nil {
+							rulesReady = false
+						}
+						unsynced := anyToRuleBool(dm["delay_pending_sync"]) || anyToRuleBool(dm["limit_pending_sync"]) || limOn && numFieldGT0(dm["limit_target_up_mbps"])
+						pending = pending || unsynced
+						if limOn || delay.active() || anyToRuleBool(dm["sqm_enabled"]) || anyToRuleBool(dm["app_qos"]) || unsynced {
 							controlledDevices++
 						}
 					}
@@ -556,11 +563,19 @@ func (s *server) evalShapingOffloadCard(hncDir string, hotspotActive bool) Quick
 			}
 		}
 		if raw, err := s.readCachedJSON(filepath.Join(hncDir, "data", "app_limits.json")); err == nil {
-			if m, ok := raw.(map[string]any); ok {
-				if arr, ok2 := m["items"].([]any); ok2 {
-					appLimitsCount = len(arr)
+			m, ok := raw.(map[string]any)
+			items, list := m["items"].([]any)
+			appsReady = ok && (list || m["items"] == nil)
+			for _, entry := range items {
+				row, ok := entry.(map[string]any)
+				if !ok || !numFieldGT0(row["down_mbps"]) {
+					appsReady = false
+					continue
 				}
+				appLimitsCount++
 			}
+		} else if !os.IsNotExist(err) {
+			appsReady = false
 		}
 	}
 
@@ -597,30 +612,22 @@ func (s *server) evalShapingOffloadCard(hncDir string, hotspotActive bool) Quick
 
 	offloadState := "UNKNOWN"
 	offloadBypass := false
-	offloadGuardPresent := false
-	if hncDir != "" {
-		if og := readOffloadGuard(hncDir); len(og) > 0 {
-			offloadGuardPresent = true
-			if st := asString(og["offload_state"]); st != "" {
-				offloadState = st
-			} else if st := asString(og["state"]); st != "" {
-				offloadState = st
-			}
-			fbActive := dpJSONBool(og["fallback_active"]) || dpJSONBool(og["fallback"])
-			if !fbActive {
-				if fbInt, ok := toInt64(og["fallback_active"]); ok && fbInt > 0 {
-					fbActive = true
-				} else if fbInt, ok := toInt64(og["fallback"]); ok && fbInt > 0 {
-					fbActive = true
-				}
-			}
-			// 硬件卸载处于 ACTIVE 且用户把兜底强制关成 off 时, 限速会被硬件直通绕过
-			if offloadState == "ACTIVE" && clsactMode == "off" && !fbActive && (controlledDevices > 0 || appLimitsCount > 0 || globalShaper) {
-				offloadBypass = true
-			}
+	offloadGuardPresent, guardFresh, available := false, false, false
+	if og := readOffloadGuard(hncDir); len(og) > 0 {
+		offloadGuardPresent = true
+		iface, down := offloadBinding(hncDir)
+		guardFresh = offloadFreshAt(og, iface, down, offloadSampleTTL, now)
+		if guardFresh {
+			sample := offloadFromGuard(og)
+			offloadState = sample.Detail
+			available = sample.SampleAvailable
+			offloadBypass = sample.Active && clsactMode == "off" && (controlledDevices > 0 || appLimitsCount > 0 || globalShaper)
 		}
 	}
-
+	restorePending = restorePending || pending
+	if _, err := os.Stat(filepath.Join(hncDir, "run", "tc_restore_partial")); err == nil {
+		restorePending = true
+	}
 	item.Metrics = map[string]any{
 		"controlled_devices":    controlledDevices,
 		"blacklisted_count":     blacklistedCount,
@@ -629,21 +636,33 @@ func (s *server) evalShapingOffloadCard(hncDir string, hotspotActive bool) Quick
 		"total_policies":        totalPolicies,
 		"clsact_mode":           clsactMode,
 		"offload_state":         offloadState,
-		"offload_guard_present": offloadGuardPresent,
-		"tc_htb_supported":      htbSupported,
-		"tc_htb_known":          htbKnown,
-		"tc_repair_fails":       tcRepairFails,
-		"qos_fallback":          qosFallback,
-		"restore_pending":       restorePending,
+		"offload_guard_present": offloadGuardPresent, "offload_guard_fresh": guardFresh, "sample_available": available, "rules_available": rulesReady && appsReady,
+		"tc_htb_supported": htbSupported,
+		"tc_htb_known":     htbKnown,
+		"tc_repair_fails":  tcRepairFails,
+		"qos_fallback":     qosFallback,
+		"restore_pending":  restorePending,
 	}
 
 	switch {
+	case !rulesReady || !appsReady:
+		item.Status = qhStatusWarn
+		item.ReasonCode = "rules_unavailable"
+		item.Badge = "配置不可读"
+		item.Verdict = "设备或应用配置未能完整读取，无法核对规则。"
+		item.Detail = "请查看配置体检结果。"
+	case !hotspotActive && totalPolicies > 0:
+		item.Status = qhStatusWarn
+		item.ReasonCode = "hotspot_inactive"
+		item.Badge = "等待热点"
+		item.Verdict = fmt.Sprintf("已保存 %d 项策略，热点关闭时无法核验队列。", totalPolicies)
+		item.Detail = "开启热点后再检查方向、速率和流量计数。"
 	case (controlledDevices > 0 || appLimitsCount > 0 || globalShaper) && htbKnown && !htbSupported:
 		item.Status = qhStatusFail
 		item.ReasonCode = "tc_htb_unsupported"
 		item.Badge = "内核受限"
 		item.Verdict = "当前手机内核未开启 HTB 流量整形支持，限速规则无法挂入内核"
-		item.Detail = "拉黑与统计仍可正常工作；可前往设置页打开兼容性自检查看当前 ROM 支持详情"
+		item.Detail = "可前往设置页查看兼容性自检。防火墙和流量统计需要分别核验。"
 		item.FixKind = qhFixNav
 		item.FixLabel = "查看兼容自检"
 		item.NavTarget = "settings"
@@ -687,20 +706,34 @@ func (s *server) evalShapingOffloadCard(hncDir string, hotspotActive bool) Quick
 		item.FixLabel = "一键校准规则"
 		item.FixAction = "dataplane_verify_run"
 		item.FixParams = map[string]string{"resync": "1"}
+	case hotspotActive && !guardFresh:
+		item.Status = qhStatusWarn
+		item.ReasonCode = "offload_guard_stale"
+		item.Badge = "状态已过期"
+		item.Verdict = "守卫状态过期或属于其他热点，暂时无法判定。"
+		item.Detail = "等待当前接口的新采样后再检查。"
 	case totalPolicies == 0:
 		item.Status = qhStatusOK
-		item.Badge = "满速直通"
-		item.Verdict = "当前未开启设备限速或拉黑规则，接入设备享受原速转发"
-		item.Detail = "需要限制某台设备网速或应用流量时，可在设备页随时开启，立即生效"
+		item.Badge = "暂无策略"
+		item.Verdict = "当前未配置设备限速、弱网、应用队列、全局整形或黑名单。"
+		item.Detail = "实际速率受无线信号和上游链路影响。"
+	case !available:
+		item.Status = qhStatusWarn
+		item.ReasonCode = "offload_unavailable"
+		item.Badge = "采样不可用"
+		item.Verdict = "没有可用的硬件卸载流量样本，无法判断是否绕过队列。"
+		item.Detail = "请在设备持续传输时查看数据面自检。"
+	case qosFallback:
+		item.Status = qhStatusWarn
+		item.ReasonCode = "tc_qos_fallback"
+		item.Badge = "兼容模式"
+		item.Verdict = "系统记录了队列降级，暂不能确认双向限速效果。"
+		item.Detail = "请检查实际分类器、速率和计数。"
 	default:
 		item.Status = qhStatusOK
-		item.Badge = "规则一致"
-		item.Verdict = fmt.Sprintf("已配置 %d 项管控策略，限速队列与硬件加速协同正常", totalPolicies)
-		if qosFallback {
-			item.Detail = fmt.Sprintf("当前运行于兼容限速模式（防旁路模式：%s），上下行限速稳定生效", clsactMode)
-		} else {
-			item.Detail = fmt.Sprintf("防旁路模式：%s · 规则树健康无报错", clsactMode)
-		}
+		item.Badge = "配置可读"
+		item.Verdict = fmt.Sprintf("已读取 %d 项配置，未发现待恢复标记。", totalPolicies)
+		item.Detail = fmt.Sprintf("防旁路模式 %s。当前仅检查配置和守卫快照，队列命中请查看数据面自检。", clsactMode)
 	}
 
 	return item
