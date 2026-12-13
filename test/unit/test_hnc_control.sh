@@ -14,6 +14,7 @@ control_env() {
 echo "${0##*/}|$*" >> "$MOCK_LOG"
 case "$*" in
     *"-S")
+        echo "-P FORWARD ACCEPT"
         [ -f "$HNC_DIR/leak" ] && echo "-A FORWARD -j HNC_CTRL"
         exit 0 ;;
     *) exit 1 ;;
@@ -21,6 +22,19 @@ esac
 EOF
         } > "$MOCK_BIN_DIR/$c"
     done
+    { echo "#!$HNC_TEST_SH"; cat <<'EOF'
+echo "ip|$*" >> "$MOCK_LOG"
+case "$*" in
+    'link del dev ifb0') rm "$HNC_SYS_NET/ifb0/ifindex" ;;
+    'link show dev ifb0') [ -e "$HNC_SYS_NET/ifb0/ifindex" ] || { echo 'Device ifb0 does not exist' >&2; exit 1; } ;;
+esac
+EOF
+    } > "$MOCK_BIN_DIR/ip"
+    { echo "#!$HNC_TEST_SH"; cat <<'EOF'
+echo "tc|$*" >> "$MOCK_LOG"
+case "$*" in 'qdisc show dev ifb0') echo 'qdisc noqueue 0: root' ;; esac
+EOF
+    } > "$MOCK_BIN_DIR/tc"
     for s in device_detect dns_takeover webui_guard tc_state_snapshot; do
         echo 'exit 0' > "$HNC_DIR/bin/$s.sh"
     done
@@ -51,7 +65,7 @@ echo wlan2 > "$HNC_DIR/run/tc_root_owned_wlan2"
 if control pause | grep -q '"state":"paused"' && control pause | grep -q '"paused":true' &&
     [ "$(cat "$HNC_DIR/offload")" = restore_stop ] &&
     [ "$(cat "$HNC_DIR/data/rules.json")" = '{"hotspot_auto":true}' ] &&
-    ! grep -qE 'link del ifb0|qdisc del dev wlan2' "$MOCK_LOG" &&
+    ! grep -qE 'link del (dev )?ifb0|qdisc del dev wlan2' "$MOCK_LOG" &&
     sh "$HNC_REPO_ROOT/action.sh" | grep -q '暂停' && [ ! -e "$HNC_DIR/starts" ] &&
     ! sh "$HNC_DIR/bin/tc_manager.sh" restore wlan2; then
     test_pass
@@ -75,7 +89,7 @@ else
     else
         rm -f "$HNC_DIR/leak"
         echo 42 > "$HNC_DIR/run/tc_ifb_owned_ifb0"
-        if control pause | grep -q '"state":"paused"' && grep -q 'link del ifb0' "$MOCK_LOG" &&
+        if control pause | grep -q '"state":"paused"' && grep -q 'link del dev ifb0' "$MOCK_LOG" &&
             control resume | grep -q '"state":"running"' && control resume | grep -q '"paused":false' &&
             control status | grep -q '"state":"running"' && [ "$(cat "$HNC_DIR/starts")" = start ]; then
             test_pass
@@ -229,13 +243,16 @@ control_env
 export HNC_TUNING_ROOT="$HNC_DIR/kernel"
 mkdir -p "$HNC_TUNING_ROOT/proc/sys/net/netfilter"
 echo 0 > "$HNC_TUNING_ROOT/proc/sys/net/netfilter/nf_conntrack_acct"
-echo 'exit 1' > "$MOCK_BIN_DIR/modprobe"
-echo 'exit 1' > "$MOCK_BIN_DIR/insmod"
-chmod +x "$MOCK_BIN_DIR/modprobe" "$MOCK_BIN_DIR/insmod"
-mock_set_stdout tc "qdisc clsact ffff: parent ffff:fff1"
-mock_set_stdout ip "5: wlan2: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc clsact"
+# 新的建树路径要求对 HTB 和 IFB 读回，模拟命令也必须反映创建后的状态。
+. "$HNC_REPO_ROOT/test/fixtures/tc_env.sh"
+tc_state_bind "$HNC_TEST_DIR"
+rm -f "$HNC_DIR/tc-wlan2.rate" "$HNC_DIR/tc-wlan2.leaf" "$HNC_DIR/run/tc_root_owned_wlan2"
+echo 'qdisc noqueue 0: root' > "$HNC_DIR/tc-wlan2.root"
+touch "$HNC_DIR/tc-wlan2.no-main"
 if sh "$HNC_DIR/bin/tc_manager.sh" init wlan2 >/dev/null 2>&1 &&
-    grep -q 'qdisc add dev wlan2 root handle 1: htb' "$MOCK_LOG" &&
+    grep -q 'qdisc replace dev wlan2 root handle 1: htb' "$MOCK_LOG" &&
+    grep -q '^qdisc htb 1: root' "$HNC_DIR/tc-wlan2.root" &&
+    [ "$(cat "$HNC_DIR/run/tc_root_owned_wlan2")" = wlan2 ] &&
     grep -q 'skipped unverifiable TC tuning' "$HNC_DIR/logs/tc.log" &&
     [ "$(cat "$HNC_TUNING_ROOT/proc/sys/net/netfilter/nf_conntrack_acct")" = 0 ]; then
     test_pass
@@ -250,24 +267,32 @@ control_env
 echo 43 > "$HNC_DIR/run/tc_ifindex_wlan2"
 echo 1:7 > "$HNC_DIR/run/tc_class_before_wlan2.43"
 touch "$HNC_DIR/run/tc_class_owned_wlan2.43.5" "$HNC_DIR/run/tc_class_owned_wlan2.41.7"
+cat > "$HNC_DIR/classes" <<'EOF'
+class htb 1:1 root
+class htb 1:5 parent 1:1
+class htb 1:6 parent 1:1
+class htb 1:7 parent 1:1
+class htb 1:9 parent 1:1
+class htb 1:9005 parent 1:5
+class htb 1:9007 parent 1:7
+EOF
+cat > "$HNC_DIR/filters" <<'EOF'
+filter parent 1: protocol all pref 1 fw handle 0x850000/0xff0000 classid 1:5
+filter parent 1: protocol all pref 1 fw handle 0x860000/0xff0000 classid 1:6
+filter parent 1: protocol all pref 1 fw handle 0x870000/0xff0000 classid 1:7
+filter parent 1: protocol all pref 1 fw handle 0x890000/0x0f0000 classid 1:9
+filter parent 1: protocol ip pref 105 u32 fh 800::800 order 2048 key ht 800 bkt 0 flowid 1:5 not_in_hw
+EOF
 { echo "#!$HNC_TEST_SH"; cat <<'EOF'
 echo "tc|$*" >> "$MOCK_LOG"
 case "$*" in
     'qdisc show dev wlan2') echo 'qdisc htb 1: root' ;;
-    'class show dev wlan2')
-        echo 'class htb 1:1 root'
-        echo 'class htb 1:5 parent 1:1'
-        echo 'class htb 1:6 parent 1:1'
-        echo 'class htb 1:7 parent 1:1'
-        echo 'class htb 1:9 parent 1:1'
-        echo 'class htb 1:9005 parent 1:5'
-        echo 'class htb 1:9007 parent 1:7' ;;
-    'filter show dev wlan2 parent 1:')
-        echo 'filter parent 1: protocol all pref 1 fw handle 0x850000/0xff0000 classid 1:5'
-        echo 'filter parent 1: protocol all pref 1 fw handle 0x860000/0xff0000 classid 1:6'
-        echo 'filter parent 1: protocol all pref 1 fw handle 0x870000/0xff0000 classid 1:7'
-        echo 'filter parent 1: protocol all pref 1 fw handle 0x890000/0x0f0000 classid 1:9'
-        echo 'filter parent 1: protocol ip pref 105 u32 fh 800::800 order 2048 key ht 800 bkt 0 flowid 1:5 not_in_hw' ;;
+    'class show dev wlan2') cat "$HNC_DIR/classes" ;;
+    'filter show dev wlan2 parent 1:') cat "$HNC_DIR/filters" ;;
+    'class del dev wlan2 classid '*)
+        awk -v id="$6" '$3!=id' "$HNC_DIR/classes" > "$HNC_DIR/classes.next" && mv "$HNC_DIR/classes.next" "$HNC_DIR/classes" ;;
+    'filter del dev wlan2 parent 1: protocol '*)
+        awk -v key="${12}" 'index($0,key)==0' "$HNC_DIR/filters" > "$HNC_DIR/filters.next" && mv "$HNC_DIR/filters.next" "$HNC_DIR/filters" ;;
 esac
 EOF
 } > "$MOCK_BIN_DIR/tc"
