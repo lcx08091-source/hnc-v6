@@ -126,9 +126,18 @@ func applyWhitelist(dir, mac string, enabled bool) actionResp {
 	if err != nil {
 		return filterRejected("write failed", err.Error())
 	}
+	return syncSavedWhitelist(dir, mac, enabled, mode, members)
+}
+
+func sameFilterMode(root map[string]any, key string, want bool) bool {
+	v, exists := root[key]
+	return !exists && !want || v == want
+}
+
+func syncSavedWhitelist(dir, mac string, enabled, mode bool, members map[string]bool) actionResp {
 	same := func() bool {
 		root, err := readControlRules(dir, nil)
-		if err != nil || root["whitelist_mode"] != mode || !maps.Equal(members, whitelistMembers(root)) {
+		if err != nil || !sameFilterMode(root, "whitelist_mode", mode) || !maps.Equal(members, whitelistMembers(root)) {
 			return false
 		}
 		if mac == "" {
@@ -156,7 +165,13 @@ func applyQUIC(dir string, on bool) actionResp {
 	if err := rulesStore.Mutate(dir, func(root map[string]any) error { root["quic_block"] = on; return nil }); err != nil {
 		return filterRejected("write failed", err.Error())
 	}
-	same := func() bool { root, err := readControlRules(dir, nil); return err == nil && root["quic_block"] == on }
+	return syncSavedQUIC(dir, on)
+}
+func syncSavedQUIC(dir string, on bool) actionResp {
+	same := func() bool {
+		root, err := readControlRules(dir, nil)
+		return err == nil && sameFilterMode(root, "quic_block", on)
+	}
 	if !same() {
 		return filterReadbackFailed("QUIC 设置写入后读回不匹配", false)
 	}
