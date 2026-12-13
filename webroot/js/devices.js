@@ -6,6 +6,7 @@ var FILTERS = [['recent', '近 7 天活跃', '在线或 7 天内出现过'], ['o
 function visibleDevs() {
   var q = S.q.trim().toLowerCase(), wk = Date.now() / 1000 - 7 * 86400;
   return S.devices.filter(function (d) {
+    if (S.hiddenOffline && S.hiddenOffline[d.mac]) return false;
     if (S.filter === 'online_only' && !d.online) return false;
     if (S.filter === 'recent' && !d.online && !(d.lastSeen > wk) && !d.hasRule) return false;
     if (S.filter === 'offline_rules' && !(!d.online && d.hasRule)) return false;
@@ -1143,13 +1144,13 @@ function renderDevices(anim1) {
         '<div class="row">' + gi('green', 'home') + '<span class="tx"><div class="t">白名单模式</div><div class="s">仅允许白名单内的设备联网（在设备卡里把设备加入白名单）</div></span>' + (S.cfgError || typeof S.cfg.whitelist_mode !== 'boolean' ? '<button class="linkish" data-act="cfg-retry">状态未确认 · 重读</button>' : toggle(S.cfg.whitelist_mode === true, 'data-act="wl-mode" aria-label="白名单模式"')) + '</div>' +
         '<button class="row" data-act="refresh">' + gi('blue', 'refresh') + '<span class="tx"><div class="t">刷新设备列表</div><div class="s">重新扫描热点连接设备</div></span><span class="hint-a">刷新</span></button>' +
         '<button class="row" data-act="clear-all">' + gi('orange', 'trash') + '<span class="tx"><div class="t">暂时撤销运行中的规则</div><div class="s">保留配置，10 分钟后可自动恢复</div></span><span class="hint-a warn">撤销</span></button>' +
-        '<button class="row" data-act="clean-offline">' + gi('orange', 'trash') + '<span class="tx"><div class="t">清理离线设备</div><div class="s">移除 devices.json 中所有离线设备</div></span><span class="hint-a warn">清理</span></button>' +
+        '<button class="row" data-act="clean-offline">' + gi('orange', 'trash') + '<span class="tx"><div class="t">清理离线设备</div><div class="s">只处理当前筛选的非模拟离线设备，默认仅本页隐藏</div></span><span class="hint-a warn">清理</span></button>' +
         '<button class="row" data-act="release">' + gi('red', 'power') + '<span class="tx"><div class="t">释放并重启资源</div><div class="s">危险操作：清 tc / iptables 后自动拉起后端</div></span><span class="hint-a danger">重启</span></button>' +
       '</div></div></div></div>' +
     '<div class="toolbar"><button class="chip press' + (S.batch ? ' on' : '') + '" data-act="batch">' + ico('box') + '批量</button><button class="chip press" data-act="tpl">' + ico('star') + '模板</button><button class="chip press" data-act="quick-health">' + ico('shield') + '省电体检</button></div>' +
     (S.batch ? '<div class="glass batchbar swap"><div class="top"><span>已选 <b class="num" id="picked-n">' + Object.keys(S.picked).length + '</b> 台</span><button class="hint-a" data-act="b-all">全选</button><button class="hint-a" data-act="b-none">清空</button><button class="hint-a" data-act="batch">退出</button></div>' +
       '<div class="btns"><button class="btn sec press" data-act="b-tpl">应用模板</button><button class="btn sec press" data-act="b-clear">清除限速</button><button class="btn sec press" data-act="b-cdelay">清除延迟</button><button class="btn dan press" data-act="b-block">加黑</button><button class="btn ok press" data-act="b-unblock">解黑</button></div></div>' : '') +
-    '<div class="sec"><span>设备列表</span><span class="r"><span id="list-on">' + on + '</span> 在线 · 热点连接 <span id="list-hs-flows">' + hsFlows + '</span> · ' + (visibleDevs().length < S.devices.length ? ('显示 ' + visibleDevs().length + ' / 共 ' + S.devices.length) : ('共 ' + S.devices.length)) + '</span></div>' +
+    '<div class="sec"><span>设备列表</span><span class="r"><span id="list-on">' + on + '</span> 在线 · 热点连接 <span id="list-hs-flows">' + hsFlows + '</span> · <span id="list-count">' + devListCount() + '</span></span></div>' +
     '<div class="dev-list' + (S.batch ? ' batch' : '') + '" id="dev-list">' + devListHtml() + '</div></div>' +
     (wide() ? '<div class="dev-side" id="dev-side">' + devSide() + '</div>' : '') + '</div>';
   var p = $('#p-devices');
@@ -1212,8 +1213,13 @@ function resetCleanDevInputs(mac) {
   });
 }
 /* 列表刷新: 就地 morph(卡片按 data-dev 复用) + FLIP —— 位置变了的卡片从旧位置平滑移过去, 新卡片淡入 */
+function devListCount() {
+  var count = visibleDevs().length;
+  return (count < S.devices.length ? '显示 ' + count + ' / ' : '') + '共 ' + S.devices.length;
+}
 function renderDevList(animate) {
   var list = $('#dev-list'); if (!list) return;
+  var count = $('#list-count'); if (count) count.textContent = devListCount();
   var before = {}, flip = !animate && motionOn() && list.firstElementChild;
   if (flip) $$('#dev-list > .dev').forEach(function (c) { before[c.getAttribute('data-dev')] = c.getBoundingClientRect().top; });
   // 卡片元素复用 → 正在输入的框、焦点、光标位置天然保留(此前整表 innerHTML 要先快照再还原)
@@ -1286,7 +1292,7 @@ function rollNum(el, str, unit) {
   if (!apple() || !fxOn('num') || !sameUnit || !/^\d+(\.\d+)?$/.test(str)) { el.textContent = str; return; }
   tween(el, parseFloat(str), (str.split('.')[1] || '').length);
 }
-function shapeOf() { return [S.devLoaded, S.devicesStale, S.rulesStale, S.appLimitsStale].join(':') + '|' + S.devices.map(function (d) { return [d.mac, d.ip, d.merge ? d.merge.old_mac + '/' + d.merge.score : '', d.vpn ? d.vpn.level : '', d.rmac ? 1 : 0, d.mergedInto, d.mergedFrom || '', d.mergedFromName || '', d.autoInhFrom || '', d.iface || '', d.online ? 1 : 0, d.blocked ? 1 : 0, d.down, d.up, d.targetUp, d.delay, d.jitter, d.loss, d.sqm ? 1 : 0, d.wl ? 1 : 0, d.appQos ? 1 : 0, d.name, d.limitMode, d.delayMode, d.limitPending, d.delayPending, d.applyError, d.sim ? 1 : 0,
+function shapeOf() { return [S.devLoaded, S.devicesStale, S.rulesStale, S.appLimitsStale].join(':') + '|' + S.devices.map(function (d) { return [d.mac, S.hiddenOffline && S.hiddenOffline[d.mac] ? 1 : 0, d.ip, d.merge ? d.merge.old_mac + '/' + d.merge.score : '', d.vpn ? d.vpn.level : '', d.rmac ? 1 : 0, d.mergedInto, d.mergedFrom || '', d.mergedFromName || '', d.autoInhFrom || '', d.iface || '', d.online ? 1 : 0, d.blocked ? 1 : 0, d.down, d.up, d.targetUp, d.delay, d.jitter, d.loss, d.sqm ? 1 : 0, d.wl ? 1 : 0, d.appQos ? 1 : 0, d.name, d.limitMode, d.delayMode, d.limitPending, d.delayPending, d.applyError, d.sim ? 1 : 0,
   /* HNC-04: 新增的下发/核验状态也要进签名, 否则设备卡不会随状态变化重绘 */
   d.eff ? [d.eff.reason, d.eff.blocked ? 1 : 0, d.eff.down_mbps, d.eff.up_mbps, d.eff.apply_error || '', d.eff.apply_state || '', d.eff.applied ? 1 : 0, d.eff.verified ? 1 : 0, d.eff.pending_sync ? 1 : 0, d.eff.blocked_pending_release, d.eff.observation_available, JSON.stringify(d.eff.observed), JSON.stringify(d.eff.steps)].join(',') : '', d.quota ? [d.quota.state, d.quota.applied ? 1 : 0, d.quota.daily_gb, d.quota.monthly_gb, d.quota.action, d.quota.throttle_mbps, d.quota.throttle_up_mbps, d.quota.triggered, d.quota.apply_state || '', d.quota.verified ? 1 : 0, d.quota.pending_sync ? 1 : 0,
     d.quota.used_today, d.quota.used_month, d.quota.billing_day, d.quota.exceeded_period, d.quota.apply_error,
@@ -1677,21 +1683,126 @@ function globalRefresh(msg, tone) {
     return !stale;
   });
 }
+// 离线清理的范围与设备列表相同。折叠不改变筛选范围，模拟设备不参与。
+var cleaningOffline = false;
+function offlineTargets() {
+  return visibleDevs().filter(function (d) { return !d.online && !d.sim; }).map(function (d) { return d.mac; }).sort();
+}
+function cleanupSnapshot(raw) {
+  if (!raw || raw.ok === false || typeof raw.cleanup_revision !== 'string' || !/^[0-9a-f]{64}$/.test(raw.cleanup_revision)) return null;
+  var rows = Object.create(null);
+  if (raw.devices.some(function (d) {
+    var mac = String(d.mac).toLowerCase();
+    if (rows[mac] || typeof d.online !== 'boolean' || typeof d.cleanup_has_entry !== 'boolean' ||
+        (d.sim != null && typeof d.sim !== 'boolean')) return true;
+    rows[mac] = d;
+    return false;
+  })) return null;
+  return { revision: raw.cleanup_revision, rows: rows,
+    allowRules: raw.hotspot_active === true && !raw.sim && !raw.sim_active && !simOn() };
+}
+// 回执中的目标、计数与规则删除数均须能和确认时的快照一一对应。
+function offlineReceipt(r, before, ids, rules) {
+  if (!r || r.ok !== true || r.status !== 'verified' || !r.steps || r.steps.cleanup !== 'verified' || typeof r.detail !== 'string') return null;
+  var dt = detailJSON(r);
+  if (!dt || dt.ok !== true || !Array.isArray(dt.hidden) ||
+      [dt.removed, dt.rules_removed, dt.kept_with_rules, dt.skipped_online, dt.protected].some(function (n) {
+        return !Number.isInteger(n) || n < 0 || n > ids.length;
+      }) || dt.removed !== dt.hidden.length || dt.removed + dt.kept_with_rules + dt.skipped_online + dt.protected !== ids.length) return null;
+  var seen = Object.create(null), deleted = 0;
+  if (dt.hidden.some(function (mac) {
+    if (typeof mac !== 'string' || seen[mac] || ids.indexOf(mac) < 0) return true;
+    seen[mac] = true;
+    if (before.rows[mac].cleanup_has_entry) deleted++;
+    return false;
+  }) || dt.rules_removed !== deleted || deleted > (rules ? 4 : 0)) return null;
+  return dt;
+}
 function doCleanOffline() {
-  if (S.devicesStale || S.rulesStale) { toast('设备或规则暂不可读，请刷新后再清理', 'warn'); return; }
-  var off = S.devices.filter(function (d) { return !d.online; }), withRule = off.filter(function (d) { return d.hasRule; }).length;
-  if (!off.length) { toast('没有离线设备'); return; }
-  confirmSheet('清理离线设备', '共 ' + off.length + ' 台离线设备' + (withRule ? '，其中 ' + withRule + ' 台还留着规则' : '') + '。清理只影响列表，不影响在线设备。', '清理', {
-    extra: withRule ? '<label class="cb"><input type="checkbox" id="co-rules"> 连同带规则的设备一起清理</label>' : '',
-    read: function () { var c = $('#co-rules'); return { rules: !!(c && c.checked) }; }
-  }).then(function (r) {
-    if (!r) return;
-    api.action('cleanup_offline_devices', { include_rules: r.rules ? '1' : '0' }).then(function (o) {
-      var dt = detailJSON(o);
-      toast('已清理 ' + num(dt.removed) + ' 台' + (num(dt.kept_with_rules) ? ' · 保留 ' + dt.kept_with_rules + ' 台带规则的' : ''));
-      return globalRefresh();
-    }).catch(function (e) { toast(errText(e), 'err'); });
-  });
+  if (cleaningOffline) { toast('正在核对离线设备，请稍候', 'warn'); return; }
+  if (S.devicesStale || S.rulesStale || !backgroundReadsAllowed()) { toast('设备或规则暂不可读，请刷新后再清理', 'warn'); return; }
+  var ids = offlineTargets(), targets = ids.join(','), gen = api.writeGen, view = S.cleanupView;
+  var query = S.q, filter = S.filter, pill = S.qpill;
+  if (!ids.length) { toast('当前筛选中没有可清理的离线设备'); return; }
+  if (ids.length > 128) { toast('每次最多清理 128 台，请用搜索或筛选缩小范围', 'warn'); return; }
+  function current(version) {
+    return S.page === 'devices' && S.cleanupView === view && S.q === query && S.filter === filter && S.qpill === pill &&
+      backgroundReadsAllowed() && !api.writeInFlight && api.writeGen === version;
+  }
+  var before, rules, submitted = false;
+  function check(raw) {
+    var snap = cleanupSnapshot(raw);
+    if (!snap) throw new Error('当前后端不支持安全清理或设备快照不完整，请刷新核对');
+    if (!current(gen) || targets !== offlineTargets().join(',') || (before && snap.revision !== before.revision) ||
+        ids.some(function (mac) {
+          var row = snap.rows[mac];
+          return !row || row.online || row.sim || (before && row.cleanup_has_entry !== before.rows[mac].cleanup_has_entry);
+        })) throw new Error('筛选、设备或规则已变化，请重新确认');
+    return snap;
+  }
+  function ask(raw) {
+    before = check(raw);
+    var count = ids.filter(function (mac) { return before.rows[mac].cleanup_has_entry; }).length;
+    var names = ids.map(function (mac) { return esc(devBy(mac).name) + ' · ' + esc(mac); });
+    var extra = count ? '<label class="cb"><input type="checkbox" id="co-rules"' + (before.allowRules ? '' : ' disabled') +
+      '> 永久删除可安全撤销的离线限速规则和无控制的设备规则行</label>' +
+      '<div class="note warn">' + (before.allowRules ? '每次最多删除 4 台的规则。' : '删除规则需开启热点并退出模拟。') +
+      '弱网、SQM、黑白名单、配额和应用控制等保留。</div>' : '';
+    return confirmSheet('清理离线设备', '当前筛选有 ' + ids.length + ' 台非模拟离线设备，其中 ' + count +
+      ' 台有规则记录。默认仅在本页隐藏无规则的设备，保留配置和备注。设备重连、添加规则或重开页面后恢复显示。' +
+      '<details><summary>核对设备名单</summary><div style="max-height:20vh;overflow:auto;overflow-wrap:anywhere">' + names.join('<br>') + '</div></details>', '确认清理', {
+      extra: extra, read: function () { var c = $('#co-rules'); return { rules: !!(c && !c.disabled && c.checked) }; }
+    });
+  }
+  function verify(r, e) {
+    var version = api.writeGen, dt = !e && offlineReceipt(r, before, ids, rules);
+    // 失败、超时或部分执行也只回读，不自动重放删除。
+    return loadDevices(version, true).catch(function () { return null; }).then(function (raw) {
+      var after = cleanupSnapshot(raw);
+      if (!dt || !after || !current(version) || (dt.rules_removed > 0) !== (after.revision !== before.revision)) {
+        var part = r && r.status === 'partial';
+        var why = r && (part || !r.ok) && typeof r.detail === 'string' && !/^\s*[\[{]/.test(r.detail) && r.detail ||
+          r && r.error || (e && e.message);
+        toast((part ? '部分操作未完成' : '清理结果未核实') + '，本页未隐藏' + (!after ? '，读回失败' : '') +
+          (why ? ' · ' + String(why).slice(0, 120) : '，请刷新核对'), 'warn');
+        return;
+      }
+      var candidates = Object.create(null);
+      dt.hidden.forEach(function (mac) {
+        if (after.rows[mac]) candidates[mac] = { seen: num(before.rows[mac].last_seen) };
+      });
+      var kept = activeOfflineMarks(candidates);
+      if (Object.keys(kept || {}).length !== Object.keys(candidates).length) {
+        toast('设备或控制状态已变化，本页未隐藏，请核对最新规则', 'warn');
+        return;
+      }
+      if (kept) S.hiddenOffline = Object.assign(S.hiddenOffline || Object.create(null), kept);
+      dt.hidden.forEach(function (mac) {
+        delete S.picked[mac]; delete S.open[mac]; if (S.sel === mac) S.sel = '';
+      });
+      toast('本页隐藏 ' + Object.keys(candidates).length + ' 台' +
+        (dt.rules_removed ? ' · 删除 ' + dt.rules_removed + ' 台的规则' : '') +
+        (dt.kept_with_rules + dt.protected ? ' · 保留 ' + (dt.kept_with_rules + dt.protected) + ' 台' : '') +
+        (dt.skipped_online ? ' · 跳过已上线 ' + dt.skipped_online + ' 台' : ''));
+    });
+  }
+  function finish(e) {
+    cleaningOffline = false;
+    if (S.page === 'devices') renderDevices(false);
+    if (e) toast(submitted ? '清理结果未核实，请刷新核对' : '未提交 · ' + errText(e), 'warn');
+  }
+  cleaningOffline = true;
+  return loadDevices(gen, true).then(ask).then(function (choice) {
+    if (!choice) return;
+    rules = choice.rules;
+    return loadDevices(gen, true).then(function (raw) {
+      var latest = check(raw);
+      if (rules && (!before.allowRules || !latest.allowRules)) throw new Error('当前不能删除规则，请开启热点并退出模拟');
+      submitted = true;
+      return api.action('cleanup_offline_devices', { targets: targets, revision: before.revision, include_rules: rules ? '1' : '0' })
+        .then(function (r) { return verify(r); }, function (e) { return verify(e.body, e); });
+    });
+  }).then(finish, finish);
 }
 function doRelease() {
   confirmSheet('释放并重启资源', '会清掉 tc / iptables 规则，随后自动拉起后端；期间热点可能短暂断流，约 10 秒。', '释放并重启').then(function (ok) {

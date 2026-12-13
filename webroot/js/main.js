@@ -100,6 +100,7 @@ function go(name) {
     scheduleWpSceneSync();
     return;
   }
+  if (S.page === 'devices') S.cleanupView = (S.cleanupView || 0) + 1;
   // 导航离开时取消尚未消费的深链，否则晚到的旧请求会抢回用户新选的子页。
   if (S.page === 'vector' && window.__pendingV6Subtab) window.__pendingV6Subtab = null;
   var from = $('#p-' + S.page), to = $('#p-' + name);
@@ -2717,6 +2718,7 @@ function runLocalControl(action) {
 function boot(retry) {
   if (hncControlBlocked()) return Promise.resolve();
   if (booting) return booting;
+  S.cleanupView = (S.cleanupView || 0) + 1;
   S.booted = false;
   S.vectorRetryAt = 0;
   if (S.vectorSyncState === 'unsupported') S.vectorSyncState = 'unknown';
