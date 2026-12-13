@@ -46,28 +46,19 @@ log_error() {
     echo "[$(TZ=Asia/Shanghai date '+%H:%M:%S')] [WDG] [ERROR] $1" >> "$LOG" 2>/dev/null || true
 }
 
-# capability-aware uplink gate. If capability_probe already proved
-# IFB/mirred is unavailable, watchdog must not keep repairing ifb0/ingress.
-watchdog_cap_bool_value() {
-    local key=$1 cap="$RUN/capabilities.json"
-    [ -f "$cap" ] || return 1
-    if grep -Eq "\"${key}\"[[:space:]]*:[[:space:]]*true" "$cap" 2>/dev/null; then
-        echo true
-        return 0
-    fi
-    if grep -Eq "\"${key}\"[[:space:]]*:[[:space:]]*false" "$cap" 2>/dev/null; then
-        echo false
-        return 0
-    fi
-    return 1
-}
+if [ -r "$HNC_DIR/bin/hnc_capability_read.sh" ]; then
+    . "$HNC_DIR/bin/hnc_capability_read.sh" || exit 1
+else
+    log_error "missing hnc_capability_read.sh"
+    exit 1
+fi
 
-watchdog_cap_uplink_value() {
-    watchdog_cap_bool_value uplink_supported
+watchdog_cap_bool_value() {
+    hnc_cap_read "${2:-$WD_IF}" "${3:-$WD_IDX}" 0 "$1"
 }
 
 watchdog_cap_false() {
-    [ "$(watchdog_cap_bool_value "$1" 2>/dev/null || echo unknown)" = "false" ]
+    [ "$(watchdog_cap_bool_value "$@" 2>/dev/null || echo unknown)" = "false" ]
 }
 
 watchdog_tc_core_supported() {
@@ -111,17 +102,26 @@ wd_ifindex() {
 # 成功缓存 6h，暂时失败单独退避。保留一、二字段旧格式的本次开机兼容。
 CAP_PROBE_MIN_INTERVAL=21600
 run_capability_probe_active() {
-    local iface="$1" idx now last last_if last_idx up boot_at file window rc
+    local iface="$1" idx now last last_if last_idx up boot_at file window rc line before after
     wd_valid_iface "$iface" || return 64
-    [ -f "$HNC_DIR/bin/capability_probe.sh" ] || return 127
-    ip link show "$iface" >/dev/null 2>&1 || return 75
+    [ -f "$HNC_DIR/bin/capability_probe.sh" ] && [ -r "$HNC_DIR/bin/tc_ownership.sh" ] || return 127
+    . "$HNC_DIR/bin/tc_ownership.sh" || return 127
+    # 调用系统 iproute2 或测试提供的绝对路径，避免 BusyBox standalone
+    # 对同名内置 applet 的优先解析吞掉来自测试或打包版本的结果。
+    local ip_cmd=ip
+    if [ "${HNC_TEST_MODE:-}" = 1 ] && [ "${IP_BIN:-}" = "$HNC_DIR/mock_bin/ip" ]; then ip_cmd=$IP_BIN
+    elif [ -x /system/bin/ip ]; then ip_cmd=/system/bin/ip; fi
+    "$ip_cmd" link show "$iface" >/dev/null 2>&1 || return 75
     idx=$(wd_ifindex "$iface")
-    now=$(date +%s 2>/dev/null || echo 0)
+    [ "$idx" != 0 ] || return 75
+    now=$(date +%s 2>/dev/null) || return 75
     up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
-    case "$up" in ''|*[!0-9]*) boot_at=0 ;; *) boot_at=$((now - up)) ;; esac
+    case "$up" in ''|*[!0-9]*) return 75 ;; *) boot_at=$((now - up - 1)) ;; esac
     for file in capability_probe_retry capability_probe_last; do
-        [ -s "$RUN/$file" ] || continue
-        read -r last last_if last_idx < "$RUN/$file" || continue
+        line=$(tc_marker_value "$RUN/$file") || continue
+        read -r last last_if last_idx <<EOF_MARKER
+$line
+EOF_MARKER
         case "$last" in ''|0*|*[!0-9]*|????????????*) continue ;; esac
         [ -z "$last_if" ] || [ "$last_if" = "$iface" ] || continue
         [ -z "$last_idx" ] || [ "$last_idx" = "$idx" ] || continue
@@ -129,24 +129,28 @@ run_capability_probe_active() {
         [ "$file" = capability_probe_retry ] && window=60
         if [ "$last" -ge "$boot_at" ] && [ "$now" -ge "$last" ] && [ $((now-last)) -lt "$window" ]; then
             [ "$file" != capability_probe_retry ] || return 75
-            watchdog_cap_false probe_complete || return 0
+            hnc_cap_read "$iface" "$idx" "$last" probe_complete >/dev/null && return 0
         fi
     done
 
     log "capability_probe: running for active iface=$iface index=$idx"
     # watchdog 整个 action 有 30s 上限，给回写结果与清理临时口留余量。
+    before=$(stat -c "%i:%y" "$RUN/capabilities.json" 2>/dev/null)
     HNC="$HNC_DIR" HNC_PROBE_IFACE="$iface" CAP_QDISC_TIMEOUT=8 \
         sh "$HNC_DIR/bin/capability_probe.sh" >> "$HNC_DIR/logs/capabilities.log" 2>&1
     rc=$?
-    if [ "$rc" = 0 ] && [ "$idx" = "$(wd_ifindex "$iface")" ] && ! watchdog_cap_false probe_complete; then
-        echo "$now $iface $idx" > "$RUN/capability_probe_last.$$" &&
-            mv -f "$RUN/capability_probe_last.$$" "$RUN/capability_probe_last" || return 1
-        rm -f "$RUN/capability_probe_retry"
+    after=$(stat -c "%i:%y" "$RUN/capabilities.json" 2>/dev/null)
+    if [ "$rc" = 0 ] && [ -n "$after" ] && [ "$before" != "$after" ] &&
+            hnc_cap_read "$iface" "$idx" "$now" probe_complete >/dev/null; then
+        tc_regular_or_missing "$RUN/capability_probe_last" &&
+            tc_save_marker "$RUN/capability_probe_last" "$now $iface $idx" || return 1
+        tc_regular_or_missing "$RUN/capability_probe_retry" &&
+            rm -f "$RUN/capability_probe_retry" || return 1
         return 0
     fi
     log "capability_probe: incomplete iface=$iface index=$idx rc=$rc"
-    echo "$now $iface $idx" > "$RUN/capability_probe_retry.$$" &&
-        mv -f "$RUN/capability_probe_retry.$$" "$RUN/capability_probe_retry" || return 1
+    tc_regular_or_missing "$RUN/capability_probe_retry" &&
+        tc_save_marker "$RUN/capability_probe_retry" "$now $iface $idx" || return 1
     return 75
 }
 
@@ -571,25 +575,33 @@ ensure_tc_uplink_healthy() {
     local retry="$RUN/ensure_tc_uplink.last_retry" fails="$RUN/uplink_fail_count" marker="$RUN/uplink_unsupported"
     [ -n "$iface" ] || iface=$(get_iface)
     wd_active "$iface" "$2" || return $?
-    if watchdog_cap_false uplink_supported; then
+    if watchdog_cap_false uplink_supported "$iface" "${2:-$(wd_ifindex "$iface")}"; then
         watchdog_mark_uplink_unsupported_once
         return 8
     fi
     now=$(date +%s) || return 1
     idx=$(wd_ifindex "$iface")
     cnt=0
-    if [ -s "$retry" ] && read -r last dev prev < "$retry" && [ "$iface" = "$dev" ] && [ "$idx" = "$prev" ]; then
-        [ ! -s "$fails" ] || read -r cnt < "$fails"
-        case "$cnt" in ''|*[!0-9]*|????*) cnt=0 ;; esac
+    [ "$idx" != 0 ] || return 75
+    local line up rest
+    tc_regular_or_missing "$retry" && tc_regular_or_missing "$fails" && tc_regular_or_missing "$marker" || return 1
+    if line=$(tc_marker_value "$retry"); then
+        read -r last dev prev <<EOF_RETRY
+$line
+EOF_RETRY
         case "$last" in ''|0*|*[!0-9]*|????????????*) last=0 ;; esac
-        if [ "$now" -ge "$last" ]; then
+        { IFS=. read -r up rest < /proc/uptime; } 2>/dev/null || up=0
+        case "$up" in ''|*[!0-9]*) up=0 ;; esac
+        if [ "$iface" = "$dev" ] && [ "$idx" = "$prev" ] && [ "$now" -ge "$last" ] && [ $((now-last)) -le $((up+1)) ]; then
+            cnt=$(tc_marker_value "$fails") || cnt=0
+            case "$cnt" in ''|*[!0-9]*|????*) cnt=0 ;; esac
             if [ "$cnt" -ge 3 ] && [ $((now-last)) -lt 1800 ]; then return 75; fi
             if [ $((now-last)) -lt 60 ]; then return 75; fi
         fi
     fi
     # 旧代的运行期故障不能阻塞新代。能力门禁已在上面单独检查。
     rm -f "$marker" "$RUN/uplink_unsupported_logged"
-    echo "$now $iface $idx" > "$retry" || return 1
+    tc_save_marker "$retry" "$now $iface $idx" || return 1
     out=$(sh "$HNC_DIR/bin/tc_manager.sh" ensure_ingress "$iface" 2>> "$LOG")
     rc=$?
     if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -qx 'TC_IFB_PATH=verified'; then
@@ -600,10 +612,11 @@ ensure_tc_uplink_healthy() {
     fi
     case "$rc" in 0) rc=1 ;; 11|12) return "$rc" ;; esac
     cnt=$((cnt + 1))
-    echo "$cnt" > "$fails" || return 1
+    tc_save_marker "$fails" "$cnt" || return 1
     if [ "$cnt" -ge 3 ]; then
-        printf '{"ifb_unsupported":true,"since":%s,"iface":"%s","ifindex":%s,"reason":"IFB path verification failed"}\n' \
-            "$now" "$iface" "$idx" > "$marker" || return 1
+        line=$(printf '{"ifb_unsupported":true,"since":%s,"iface":"%s","ifindex":%s,"reason":"IFB path verification failed"}' \
+            "$now" "$iface" "$idx") || return 1
+        tc_save_marker "$marker" "$line" || return 1
     fi
     log_error "ensure_tc_uplink: $iface IFB verification failed rc=$rc attempts=$cnt"
     return "$rc"
