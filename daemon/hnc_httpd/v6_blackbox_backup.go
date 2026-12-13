@@ -30,7 +30,6 @@ import (
 	"math"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -2283,25 +2282,44 @@ func runBackupRestoreSyncScript(hncDir, script string, timeout time.Duration, ar
 	}
 	scriptPath := filepath.Join(hncDir, "bin", script)
 	st, err := os.Lstat(scriptPath)
-	if os.IsNotExist(err) {
-		return nil
-	}
 	if err != nil {
 		return err
 	}
 	if !st.Mode().IsRegular() {
 		return errors.New("invalid backup sync script")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	var acl webuiAccessCfg
+	var missing bool
+	if script == "webui_guard.sh" {
+		acl, err = readWebUIACL(hncDir, false)
+		if os.IsNotExist(err) {
+			missing = true
+			acl = webuiAccessCfg{Mode: webuiModeAll}
+		} else if err != nil {
+			return err
+		}
+	}
+	parent, done := httpCommands.acquire()
+	defer done()
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	cmdArgs := append([]string{scriptPath}, args...)
-	cmd := hardenCmd(exec.CommandContext(ctx, "sh", cmdArgs...))
-	cmd.Env = hubAppendAndroidEnv(
-		"HNC_DIR="+hncDir,
-		"HNC="+hncDir,
-		"PATH="+hncExecPATH,
-	)
-	return cmd.Run()
+	rc, out := runBinContext(ctx, hncDir, script, args...)
+	if rc != 0 {
+		return fmt.Errorf("%s rc=%d", script, rc)
+	}
+	if script == "webui_guard.sh" {
+		if !webuiGuardConfirmed(acl, lastLine(out)) {
+			return errors.New("WebUI 防护回执与配置不一致")
+		}
+		if missing {
+			if _, err := os.Lstat(webuiAccessPath(hncDir)); os.IsNotExist(err) {
+				return nil
+			}
+			return errors.New("防护同步时访问配置发生变化")
+		}
+		return verifyWebUIACL(hncDir, acl)
+	}
+	return nil
 }
 
 // RestoreBackupBundle 严格校验整机备份载荷(白名单文件名 + 单文件/总表 SHA256 + 业务语义校验),
@@ -2370,7 +2388,7 @@ func (s *server) apiBackupPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 连接封锁、WebUI 及加密 DNS 可能依次重放，另含原生策略和写后回读。
-	if !setActionWriteBudget(w, 240*time.Second) {
+	if !setActionWriteBudget(w, 420*time.Second) {
 		s.actionMu.Unlock()
 		return
 	}

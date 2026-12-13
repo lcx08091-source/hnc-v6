@@ -212,6 +212,11 @@ func saveWebUIAccess(dir string, c webuiAccessCfg) error {
 	return verifyWebUIACL(dir, c)
 }
 
+func webuiGuardConfirmed(cfg webuiAccessCfg, line string) bool {
+	want := fmt.Sprintf("WEBUI_GUARD=applied mode=%s entries=%d v6=", cfg.Mode, len(cfg.Macs))
+	return line == want+"0" || line == want+"1"
+}
+
 func verifyWebUIACL(dir string, want webuiAccessCfg) error {
 	c, err := readWebUIACL(dir, false)
 	if err != nil {
@@ -929,10 +934,9 @@ func actionWebUIAccessSet(s *server, p map[string]string) actionResp {
 	if err := verifyWebUIACL(s.hncDir, cfg); err != nil {
 		return actionResp{Error: "access verification failed", Status: actionStatusFailed, Detail: err.Error(), Steps: map[string]string{"http": actionStepFailed, "firewall": actionStepUnknown}}
 	}
-	want := fmt.Sprintf("WEBUI_GUARD=applied mode=%s entries=%d v6=", mode, len(entries))
 	last := lastLine(out)
 	steps := map[string]string{"http": actionStepVerified, "firewall": actionStepVerified}
-	if rc != 0 || (last != want+"0" && last != want+"1") {
+	if rc != 0 || !webuiGuardConfirmed(cfg, last) {
 		steps["firewall"] = actionStepFailed
 		msg := "访问策略已保存，HTTP 层已核实，防火墙未能完整核实"
 		if rc == 8 {
