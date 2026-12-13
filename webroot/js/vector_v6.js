@@ -229,7 +229,7 @@ var V6 = {
     tier: ''
   },
   leash: {
-    configKnown: false, hasConfig: false, sessionsKnown: false, readAt: 0, directAt: 0, saving: false,
+    configKnown: false, repairSHA: '', hasConfig: false, sessionsKnown: false, readAt: 0, directAt: 0, saving: false,
     enabled: false, grace_mb: 0, leash_kbps: 0, sessions: [], leashed_count: 0, applied_count: null,
     evidence: false, dataplane_status: 'unknown', dataplane_error: ''
   },
@@ -1160,10 +1160,13 @@ function v6LeashConfig(r) {
 function v6ApplyLeashData(r, forceAccept, aggregate) {
   var ul = V6.leash, now = Date.now(), cfg = v6LeashConfig(r);
   if (!forceAccept && (ul.saving || now < V6.mutUntil.leash)) return false;
-  if (aggregate && (now - ul.directAt < 10000 || !cfg)) return false;
+  if (aggregate && (now - ul.directAt < 10000 || !cfg || ul.directAt && !ul.configKnown)) return false;
   if (!aggregate) ul.directAt = now;
   ul.readAt = now;
   ul.configKnown = !!cfg;
+  // 重建只接受明细接口确认的损坏常规文件，聚合缓存、上次值和旧版响应都不能授权覆盖。
+  ul.repairSHA = !aggregate && r && r.ok === true && r.config_available === false && r.config_repairable === true &&
+    typeof r.repair_sha256 === 'string' && /^[a-f0-9]{64}$/.test(r.repair_sha256) ? r.repair_sha256 : '';
   ul.configError = String(r && r.config_error || (r && r.config_available === false ? '本地配置不可读，自动限速已停用' : ''));
   if (cfg) {
     ul.hasConfig = true;
@@ -1230,7 +1233,7 @@ function v6LeashReading(ul) {
   if (status === 'partial' || status === 'failed') {
     view.text = status === 'failed' ? '规则执行失败' : '规则部分执行';
     if (view.applied > 0) view.text += ' · 已核验 ' + view.applied + '/' + ul.leashed_count;
-  } else if (status === 'pending_sync') view.text = '规则待同步';
+  } else if (status === 'pending_sync') view.text = (active ? '' : ul.enabled ? '待热点开启 · ' : '配置已关闭 · ') + '规则待同步';
   else if (!active) view.text = ul.enabled ? '待热点开启' : '配置已关闭';
   else if (view.applied > 0) {
     view.text = '共享上限已核验 ' + view.applied + ' 项'; view.tone = 'ok';
@@ -2612,7 +2615,10 @@ function v6RenderLeashCardHtml() {
       (view.fresh ? toggle(ul.enabled, 'data-v6-tog="leash" aria-label="后台大下载自动限幅总开关"') : retry) + '</div>';
   var message = '<div class="note' + (view.tone === 'ok' ? '' : ' warn') + '">' +
     escapeHtml(view.text + (view.detail ? ' · ' + view.detail : '')) + '</div>';
-  if (!ul.configKnown && !ul.hasConfig) return header + message + '</div>';
+  if (!ul.configKnown && (!ul.hasConfig || ul.configError)) {
+    if (ul.repairSHA && S.connected !== false) message += '<div class="btns"><button class="btn sec press" data-v6-act="leash-repair">重建限幅配置</button></div>';
+    return header + message + '</div>';
+  }
   var sessHtml = message + v6LeashRows(ul, view);
   if (!view.fresh) sessHtml += '<div class="note">下方为上次读取的设置，需重新核对才能提交。</div>';
   var presets = [100, 200, 500, 1024];
@@ -5904,13 +5910,46 @@ function v6LeashSession(ul, body) {
   });
   return rows.length === 1 ? rows[0] : null;
 }
-function v6SaveLeashValues(el) {
-  var grace = $('#v6-ul-grace'), speed = $('#v6-ul-kbps');
+function v6LeashNumbers(grace, speed) {
   var mb = fieldNumber(grace), kbps = fieldNumber(speed);
   if (!Number.isInteger(mb) || mb < 10 || mb > 10240 || !Number.isInteger(kbps) || kbps < 128 || kbps > 1000000) {
     toast('额度应为 10–10240 MiB，下载上限应为 128–1000000 kbps，均填整数', 'warn');
-    return;
+    return null;
   }
+  return { grace_mb: mb, leash_kbps: kbps };
+}
+function v6OpenLeashRepair(el) {
+  var digest = V6.leash.repairSHA, gen = api.writeGen;
+  if (!digest || V6.leash.saving || S.connected === false) { toast('请先重读限幅配置', 'warn'); return; }
+  sheet('<h3>重建限幅配置</h3><div class="sub">无法从原文件确定设置，请重新选择开关和填写两个整数。</div>' +
+    '<label class="field">后台大下载自动限幅<select id="v6-ul-repair-state" class="selbox">' +
+      '<option value="">请选择</option><option value="off">关闭</option><option value="on">开启</option></select></label>' +
+    '<label class="field">每组免限额' + inp('v6-ul-repair-grace', '', 'MiB', 'type="number" inputmode="numeric" min="10" max="10240" placeholder="10–10240"') + '</label>' +
+    '<label class="field">共享下载上限' + inp('v6-ul-repair-rate', '', 'kbps', 'type="number" inputmode="numeric" min="128" max="1000000" placeholder="128–1000000"') + '</label>' +
+    '<div class="btns"><button class="btn sec press" data-close>取消</button><button class="btn pri press" id="v6-ul-repair-review">核对设置</button></div>');
+  $('#v6-ul-repair-review').onclick = function () {
+    var state = $('#v6-ul-repair-state').value;
+    if (state !== 'on' && state !== 'off') { toast('请选择开启或关闭限幅', 'warn'); return; }
+    var values = v6LeashNumbers($('#v6-ul-repair-grace'), $('#v6-ul-repair-rate'));
+    if (!values) return;
+    var enabled = state === 'on';
+    confirmSheet('确认重建限幅配置？', '自动限幅' + (enabled ? '开启' : '关闭') +
+      '，每组前 ' + values.grace_mb + ' MiB 免限，共享下载上限 ' + values.leash_kbps +
+      ' kbps。会先备份损坏原件再写入上述设置。', '确认重建').then(function (ok) {
+      if (!ok) return;
+      if (gen !== api.writeGen || digest !== V6.leash.repairSHA || S.page !== 'vector' || !el.isConnected || !backgroundReadsAllowed()) {
+        toast('限幅配置或页面已变化，本次未覆盖', 'warn'); return;
+      }
+      return v6PostLeash({ action: 'config', repair_sha256: digest, enabled: enabled,
+        grace_mb: values.grace_mb, leash_kbps: values.leash_kbps }, el);
+    });
+  };
+}
+function v6SaveLeashValues(el) {
+  var grace = $('#v6-ul-grace'), speed = $('#v6-ul-kbps');
+  var values = v6LeashNumbers(grace, speed);
+  if (!values) return;
+  var mb = values.grace_mb, kbps = values.leash_kbps;
   var body = { action: 'config' };
   // 非本次编辑项可能已在其他终端更改，不从旧表单回填。
   if (mb !== Number(grace.defaultValue)) body.grace_mb = mb;
@@ -5920,6 +5959,7 @@ function v6SaveLeashValues(el) {
 }
 function v6PostLeash(body, el, undoExpected, displayed) {
   var ul = V6.leash, act = body.action, config = act === 'config';
+  var repair = config && !!body.repair_sha256, readingRepair = false;
   if (ul.saving || api.repairBusy || api.syncBusy || api.queuedActions || api.writeInFlight) {
     toast(ul.saving ? '正在核对更新限幅，请稍后再试' : '有其他操作正在执行，本次未提交', 'warn');
     return Promise.resolve(false);
@@ -5941,9 +5981,12 @@ function v6PostLeash(body, el, undoExpected, displayed) {
     if (api.writeGen !== gen || api.writeInFlight || page !== S.page || !backgroundReadsAllowed()) {
       toast('状态已变化，更新限幅未提交', 'warn'); return false;
     }
-    if (!v6ApplyLeashData(response, true)) { toast(ul.configError || '更新限幅配置不可读，本次未提交', 'warn'); return false; }
-    if (!fresh || !before || act === 'read') { toast('已重新读取更新限幅，请核对配置', 'warn'); return false; }
-    if (config) {
+    var readable = v6ApplyLeashData(response, true);
+    if (repair) {
+      if (ul.repairSHA !== body.repair_sha256) { toast('配置已变化或无法安全重建，已重读，本次未覆盖', 'warn'); return false; }
+    } else if (!readable) { toast(ul.configError || '更新限幅配置不可读，本次未提交', 'warn'); return false; }
+    else if (!fresh || !before || act === 'read') { toast('已重新读取更新限幅，请核对配置', 'warn'); return false; }
+    else if (config) {
       if (!keys.length || keys.some(function (k) { return before[k] !== ul[k]; })) {
         sync(false);
         toast('更新限幅配置已变化，已重读，本次未覆盖', 'warn'); return false;
@@ -5964,12 +6007,22 @@ function v6PostLeash(body, el, undoExpected, displayed) {
     wrote = true;
     return api.post(V6_API.updateLeash, body).then(function (r) {
       if (!r || r.ok !== true) throw HttpError('更新限幅回执异常', 200, r);
+      if (!repair) return r;
+      var cfg = v6LeashConfig(r);
+      if (r.config_available !== true || !cfg || keys.some(function (k) { return body[k] !== cfg[k]; })) throw new Error('重建回执与请求不一致');
+      readingRepair = true;
+      return get();
+    }).then(function (r) {
+      if (repair && (!r || r.ok !== true || r.config_available !== true)) throw new Error('无法读回重建配置');
       if (api.writeGen !== gen + 2 || api.writeInFlight || !v6ApplyLeashData(r, true)) throw new Error('保存回执与当前状态不符');
       var view = v6LeashReading(ul), feedback;
       if (config) {
-        if (keys.some(function (k) { return body[k] !== ul[k]; })) throw new Error('配置回执与请求不一致');
+        if (keys.some(function (k) { return body[k] !== ul[k]; })) {
+          if (repair) { toast('重建后配置已变化，已读回最新值，请核对', 'warn'); return false; }
+          throw new Error('配置回执与请求不一致');
+        }
         sync(true);
-        feedback = { text: (undoExpected ? '已撤销限幅配置变更' : '更新限幅配置已保存') + ' · ' + view.text, tone: view.tone };
+        feedback = { text: (repair ? '限幅配置已重建并回读' : undoExpected ? '已撤销限幅配置变更' : '更新限幅配置已保存') + ' · ' + view.text, tone: view.tone };
       } else {
         var row = v6LeashSession(ul, body);
         var matched = row && (act === 'bypass_once' ? row.bypass_once && r.bypassed_sessions > 0 :
@@ -5990,13 +6043,16 @@ function v6PostLeash(body, el, undoExpected, displayed) {
   }).catch(function (e) {
     if (api.writeGen === gen || wrote && api.writeGen === gen + 2) v6ApplyLeashData(null, true);
     if (!wrote) { toast('更新限幅未提交 · ' + errText(e), 'warn'); return false; }
-    var base = label + '回执未确认 · ' + errText(e);
+    if (readingRepair) { toast('已收到重建回执，回读未确认，请重新核对 · ' + errText(e), 'warn'); return false; }
+    var base = repair && e.status === 409 ? errText(e) : label + '回执未确认 · ' + errText(e);
     if (!backgroundReadsAllowed() || api.writeInFlight) { toast(base + '，请刷新核对', 'warn'); return false; }
     var readGen = api.writeGen;
     return get().catch(function () { return null; }).then(function (r) {
       var known = readGen === api.writeGen && !api.writeInFlight && v6ApplyLeashData(r, true);
       if (config && known) sync(false);
-      if (!config && e.body && e.body.steps) {
+      if (repair && !known && ul.repairSHA) {
+        toast(base + ' · 原件仍损坏，请重新核对', 'warn');
+      } else if (!config && e.body && e.body.steps) {
         var row = known && v6LeashSession(ul, body);
         var observed = row && (act === 'bypass_once' ? row.bypass_once : row.paused === (act === 'pause_update'));
         var f = filterFeedback(label, null, e, row ? observed : null);
@@ -6631,6 +6687,9 @@ function v6BindEvents() {
       case 'leash-preset-grace':
         var pMb = Number(actEl.getAttribute('data-mb'));
         if ([100, 200, 500, 1024].indexOf(pMb) >= 0) v6PostLeash({ action: 'config', grace_mb: pMb }, actEl);
+        break;
+      case 'leash-repair':
+        v6OpenLeashRepair(actEl);
         break;
       case 'leash-save':
         v6SaveLeashValues(actEl);

@@ -1,7 +1,7 @@
 // node test/js/vector_contract.cjs [后端仓库根目录]
 // 移动页面 + Go httptest，临时目录、热点关闭、后台循环停用；验证保存、CAS、回读和重启，不操作宿主网络。
 'use strict';
-const assert=require('node:assert/strict'),runContract=require('./ui_contract.cjs');
+const assert=require('node:assert/strict'),{createHash}=require('node:crypto'),runContract=require('./ui_contract.cjs');
 const source=String.raw`package main
 
 import (
@@ -49,6 +49,14 @@ func TestWebUIVectorContract(t *testing.T) {
 		switch in.Op {
 		case "restart":
 			mux=initServer()
+		case "damage":
+			write("data/update_leash.json",in.Body)
+			mux=initServer()
+		case "unsafe":
+			path:=filepath.Join(dir,"data","update_leash.json")
+			if err:=os.Remove(path);err!=nil{t.Fatal(err)}
+			if err:=os.Symlink("vector_express.json",path);err!=nil{t.Fatal(err)}
+			mux=initServer()
 		case "request":
 			if in.Path!=ex && in.Path!=ul {t.Fatal("unexpected endpoint")}
 			if in.Method==http.MethodPost && in.Path==ul {
@@ -69,8 +77,16 @@ func TestWebUIVectorContract(t *testing.T) {
 		}
 		for _,name:=range []string{"vector_express","update_leash"} {
 			data,err:=os.ReadFile(filepath.Join(dir,"data",name+".json"))
-			if err==nil {out[name]=json.RawMessage(data)} else if !os.IsNotExist(err){ t.Fatal(err) }
+			if err==nil && json.Valid(data) {out[name]=json.RawMessage(data)} else if err!=nil&&!os.IsNotExist(err){t.Fatal(err)}
 		}
+		archives,_:=filepath.Glob(filepath.Join(dir,"data","update_leash.json.corrupt.*"))
+		copies:=[]string{}
+		for _,path:=range archives{
+			st,err:=os.Stat(path);if err!=nil || st.Mode().Perm()!=0600{t.Fatal("bad backup permissions")}
+			b,err:=os.ReadFile(path);if err!=nil{t.Fatal(err)}
+			copies=append(copies,string(b))
+		}
+		out["archives"]=copies
 		if err:=output.Encode(out);err!=nil{t.Fatal(err)}
 	}
 	if err:=input.Err();err!=nil{t.Fatal(err)}
@@ -80,7 +96,7 @@ func TestWebUIVectorContract(t *testing.T) {
 async function verify(page,html,call) {
   const base='http://localhost',errors=[],writes=[],reads=[];
   const ex='/api/v6/express',ul='/api/v6/update_leash',target='02:ab:cd:ef:00:01',other='02:ab:cd:ef:00:02';
-  let conflict=false,drop=false;
+  let conflict=false,drop=false,replaceDamage=false,changeAfter=false,dropRead=0;
   page.setDefaultTimeout(9000);
   page.on('pageerror',e=>errors.push(String(e)));
   const otherWrite=async(path,payload)=>{
@@ -95,12 +111,20 @@ async function verify(page,html,call) {
       conflict=false;
       await otherWrite(ex,{forced_macs:[target,other]});
     }
+    if(method==='POST'&&path===ul&&replaceDamage) {
+      replaceDamage=false;
+      await call('damage',{body:'{second'});
+    }
     const headers=req.headers(),result=await call('request',{method,path,body:req.postData()||'',
       csrf:headers['x-hnc-csrf'],contentType:headers['content-type']});
     if(method==='POST') {
-      writes.push({path,status:result.status,request:req.postDataJSON(),reply:JSON.parse(result.body),config:result[path===ex?'vector_express':'update_leash']});
+      writes.push({path,status:result.status,archives:result.archives,request:req.postDataJSON(),reply:JSON.parse(result.body),config:result[path===ex?'vector_express':'update_leash']});
       if(drop){drop=false;return route.abort('failed');}
-    } else reads.push(path);
+      if(changeAfter){changeAfter=false;await otherWrite(ul,{action:'config',grace_mb:512});}
+    } else {
+      reads.push(path);
+      if(path===ul && dropRead && --dropRead===0)return route.abort('failed');
+    }
     return route.fulfill({status:result.status,body:result.body,contentType:'application/json'});
   });
   await page.addInitScript(()=>{window.testFetch=window.fetch.bind(window);});
@@ -157,6 +181,7 @@ async function verify(page,html,call) {
   r=await act(save,/配置已保存.*(待命|热点未开启|待热点)/);
   assert.deepEqual(r.config,{enabled:true,grace_mb:123,leash_kbps:129});
   assert.equal(r.reply.applied_count,0);
+  assert.equal(r.reply.dataplane_status,'pending_sync');assert.match(r.text,/规则待同步/);
   await call('restart');await page.evaluate(()=>readCurrent());
   assert.equal(await grace.inputValue(),'123');assert.equal(await rate.inputValue(),'129');
   await otherWrite(ul,{action:'config',grace_mb:875});
@@ -170,7 +195,68 @@ async function verify(page,html,call) {
   assert.equal(r.tone,'warn');assert.equal(r.config.enabled,false);
   assert.equal(await page.locator('[data-v6-tog="leash"]').getAttribute('aria-checked'),'false');
   assert(reads.slice(old).every(value=>value===ul));assert(reads.length>old);
+  const repair='[data-v6-act="leash-repair"]',state=page.locator('#v6-ul-repair-state');
+  const amount=page.locator('#v6-ul-repair-grace'),speed=page.locator('#v6-ul-repair-rate'),next='#v6-ul-repair-review';
+  const damaged=async body=>{
+    await call('damage',{body});
+    await page.evaluate(()=>readCurrent());
+    assert.equal(await page.locator('[data-v6-tog="leash"]').count(),0);
+    assert.equal(await page.locator(save).count(),0);
+    assert.equal(await page.locator(repair).count(),1);
+  };
+  await damaged('{first');
+  const noWrites=writes.length;
+  const prepare=async (invalid=false)=>{
+    await page.evaluate(()=>sheetSettled());
+    await tap(repair);
+    assert.equal(await state.inputValue(),'');
+    assert.equal(await amount.inputValue(),'');assert.equal(await speed.inputValue(),'');
+    if(invalid) {
+      await tap(next);assert.equal(await page.locator('#cf-ok').count(),0);
+      assert.match(await page.evaluate(()=>notices.at(-1)[0]),/请选择/);
+    }
+    await state.selectOption('off');await speed.fill('129');
+    if(invalid) {
+      await amount.fill('150.5');await tap(next);
+      assert.match(await page.evaluate(()=>notices.at(-1)[0]),/整数/);
+      assert.equal(await page.locator('#cf-ok').count(),0);
+    }
+    await amount.fill('150');await tap(next);
+    assert.match(await page.locator('#sheet-body').textContent(),/关闭.*150 MiB.*129 kbps.*备份/);
+  };
+  await prepare(true);
+  await tap('#sheet [data-close]');
+  assert.equal(writes.length,noWrites);
+  await prepare();replaceDamage=true;
+  r=await act('#cf-ok',/已变化.*未覆盖/);
+  assert.equal(r.status,409);assert.deepEqual(r.archives,[]);
+  assert.equal(r.request.repair_sha256,createHash('sha256').update('{first').digest('hex'));
+  assert.equal(await page.locator(repair).count(),1);
+  await prepare();
+  const count=reads.length;
+  r=await act('#cf-ok',/重建.*回读/);
+  assert.deepEqual(r.request,{action:'config',enabled:false,grace_mb:150,leash_kbps:129,
+    repair_sha256:createHash('sha256').update('{second').digest('hex')});
+  assert.deepEqual(r.config,{enabled:false,grace_mb:150,leash_kbps:129});
+  assert.deepEqual(r.archives,['{second']);assert.deepEqual(reads.slice(count),[ul,ul]);
+  assert.equal(await page.locator(repair).count(),0);assert.equal(await grace.inputValue(),'150');
+  await damaged('{lost');await prepare();drop=true;
+  r=await act('#cf-ok',/回执未确认.*已重新读取/);
+  assert.equal(r.status,200);assert.deepEqual(r.archives,['{second','{lost']);
+  assert.equal(await page.locator(repair).count(),0);
+  await damaged('{concurrent');await prepare();changeAfter=true;
+  r=await act('#cf-ok',/重建后.*已变化/);
+  assert.equal(r.tone,'warn');assert.equal(await grace.inputValue(),'512');
+  await damaged('{failedread');await prepare();dropRead=2;
+  const beforeLoss=reads.length;
+  r=await act('#cf-ok',/回读未确认/);
+  assert.equal(r.tone,'warn');assert.deepEqual(reads.slice(beforeLoss),[ul,ul]);
+  assert.equal(await page.locator('[data-v6-tog="leash"]').count(),0);
+  await call('unsafe');await page.evaluate(()=>readCurrent());
+  assert.equal(await page.locator(repair).count(),0);assert.equal(await page.locator(save).count(),0);
+  assert.match(await page.locator('#v6-card-leash').textContent(),/不可读/);
   assert.deepEqual(errors,[]);
-  console.log('PASS 更新共享上限按整数落盘，重建服务保持，修改单项保留另一端值，丢弃一次回执后未重放，页面 GET '+reads.length+' / POST '+writes.length+'，另端 POST 2');
+  console.log('PASS 常规损坏文件才提供重建，三字段显式核对与二次确认，取消未提交，409 保留他端原件，成功后回读和 0600 备份，丢包未重试');
+  console.log('PASS 更新共享上限按整数落盘，重建服务保持，修改单项保留另一端值，丢弃一次回执后未重放，页面 GET '+reads.length+' / POST '+writes.length+'，另端 POST 3');
 }
 runContract('Vector',source,verify).catch(e=>{console.error(e);process.exitCode=1;});

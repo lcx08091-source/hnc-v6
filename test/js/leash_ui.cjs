@@ -156,6 +156,15 @@ async function check(page,html) {
   await page.evaluate(()=>reset({config_available:false,config_error:'限幅配置损坏，已停用'}));
   assert.match(await card.innerText(),/配置损坏/);assert.equal(await toggle.count(),0);
   n=await begin('ok');await tap(card.locator('[data-v6-tile="leash"]'));await end(n,/配置损坏/,'warn');
+  assert.equal(await selectors('repair').count(),0);
+  await page.evaluate(()=>{
+    reset({config_available:false,config_error:'损坏',config_repairable:true,repair_sha256:'a'.repeat(64)});
+    V6.leash.directAt-=15000;V6.mutUntil.leash=0;
+    v6ApplyLeashData(original,false,true); renderVectorPage(false);
+  });
+  assert.equal(await toggle.count(),0);assert.equal(await selectors('repair').count(),1);
+  await page.evaluate(()=>reset({config_available:false,config_repairable:true,repair_sha256:'错误'}));
+  assert.equal(await selectors('repair').count(),0);
   assert.deepEqual(errors,[]);
   console.log('PASS 回执不符、读取失败和配置损坏如实提示，重读不会改写配置');
 }
