@@ -77,7 +77,7 @@ type ArbiterSnapshot struct {
 }
 
 // RootShaperArbiter 统一根类 1:1 速率仲裁器。
-// 严格遵守 32 位 ARM 对齐铁律: 所有 64 位原子字段位于 offset 0..39。
+// 严格遵守 32 位 ARM 对齐铁律: 所有 64 位原子字段位于 offset 0..47。
 type RootShaperArbiter struct {
 	evalTotal        atomic.Uint64
 	applyTotal       atomic.Uint64
@@ -218,14 +218,7 @@ func (a *RootShaperArbiter) syncPassiveInputsLocked() {
 	a.reloadStaticFromDiskLocked()
 
 	if a.autorateExplicit {
-		if a.srv.autorate != nil {
-			ar := a.srv.autorate.Snapshot()
-			if ar.Enabled && ar.State != "disabled" && ar.SleepReason != "hotspot_off" && (ar.CurDownMbps > 0 || ar.CurUpMbps > 0) {
-				a.autorateActive = true
-				a.autorateDown = ar.CurDownMbps
-				a.autorateUp = ar.CurUpMbps
-			}
-		}
+		// 显式更新比上次状态采样新，读请求不得将其改回旧速率。
 		return
 	}
 
@@ -516,11 +509,23 @@ func buildArbiterLimiterReason(
 	}
 }
 
+// beginUpdate 只在写者之间串行，计算结果和下发属于同一次操作。
+// 读侧 Snapshot 可以刷新观测值，但不能替换已排队的命令。外部调用期间不持 a.mu。
+func (a *RootShaperArbiter) beginUpdate() func() {
+	if a.applySlot == nil {
+		return func() {}
+	}
+	a.applySlot <- struct{}{}
+	return func() { <-a.applySlot }
+}
+
 // SetStaticBaseline 更新用户手动静态总限速基准并立即仲裁下发 (不修改 autorate/thermo 状态)。
 func (a *RootShaperArbiter) SetStaticBaseline(now time.Time, iface string, enabled bool, downMbps, upMbps float64, strictApply bool) error {
 	if a == nil {
 		return nil
 	}
+	release := a.beginUpdate()
+	defer release()
 	a.mu.Lock()
 	a.staticLoaded = true
 	a.staticEnabled = enabled && (downMbps > 0 || upMbps > 0)
@@ -546,6 +551,8 @@ func (a *RootShaperArbiter) UpdateAutorate(now time.Time, iface string, active b
 	if a == nil {
 		return ArbiterSnapshot{ThrottleSources: []string{}}, nil
 	}
+	release := a.beginUpdate()
+	defer release()
 	a.mu.Lock()
 	a.reloadStaticFromDiskLocked()
 	a.autorateExplicit = active && (downMbps > 0 || upMbps > 0)
@@ -572,6 +579,8 @@ func (a *RootShaperArbiter) UpdateThermoStage2(now time.Time, stage2Active bool,
 	if a == nil {
 		return ArbiterSnapshot{ThrottleSources: []string{}}
 	}
+	release := a.beginUpdate()
+	defer release()
 	a.mu.Lock()
 	a.syncPassiveInputsLocked()
 	prevHadThermo := a.thermoStage2Active || a.thermoRecovering
@@ -636,6 +645,8 @@ func (a *RootShaperArbiter) ResetForHotspotOff(now time.Time) {
 	if a == nil {
 		return
 	}
+	release := a.beginUpdate()
+	defer release()
 	a.mu.Lock()
 	a.thermoStage2Active = false
 	a.thermoRecovering = false
@@ -709,6 +720,8 @@ func (a *RootShaperArbiter) ReplayAfterRestoreErr(now time.Time, iface string) (
 	if a == nil {
 		return ArbiterSnapshot{ThrottleSources: []string{}}, nil
 	}
+	release := a.beginUpdate()
+	defer release()
 	a.mu.Lock()
 	a.syncPassiveInputsLocked()
 	prevActive := a.appliedActive
@@ -733,17 +746,6 @@ func absInt(x int) int {
 func (a *RootShaperArbiter) applyArbitratedState(snap ArbiterSnapshot, force bool, strictInitial bool) error {
 	if a == nil {
 		return nil
-	}
-	// 令动态控制与用户操作遵守同一顺序，等待时不占用读侧状态锁。
-	if a.applySlot != nil {
-		a.applySlot <- struct{}{}
-		defer func() { <-a.applySlot }()
-		a.mu.Lock()
-		// 连续请求合并到最新一次计算值，避免较晚完成的旧下发覆盖新值。
-		if a.lastSnap.EvalTotal > snap.EvalTotal {
-			snap = a.lastSnap
-		}
-		a.mu.Unlock()
 	}
 	iface := strings.TrimSpace(snap.HotspotIface)
 	// police 只能限单设备，不能替代全局上传整形。保留静态和动态原始目标。

@@ -5,12 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"math"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,6 +54,7 @@ type autorateConfig struct {
 }
 
 type autorateStatus struct {
+	ApplyError      string   `json:"apply_error,omitempty"`
 	Enabled         bool     `json:"enabled"`
 	DownMinMbps     float64  `json:"down_min_mbps"`
 	DownMaxMbps     float64  `json:"down_max_mbps"`
@@ -89,6 +90,7 @@ type autorateCtl struct {
 	srv               *server
 	mu                sync.RWMutex
 	cfg               autorateConfig
+	revision          uint64
 	st                autorateStatus
 	wakeCh            chan struct{}
 	prevDev           map[string][2]uint64
@@ -136,13 +138,13 @@ func normalizeAutorateConfig(c autorateConfig) autorateConfig {
 		c.DownMinMbps = autorateDefaultDownMinMbps
 	}
 	if invalidFiniteFloat(c.DownMaxMbps) || c.DownMaxMbps < c.DownMinMbps || c.DownMaxMbps > 10000 {
-		c.DownMaxMbps = math.Max(c.DownMinMbps*2, autorateDefaultDownMaxMbps)
+		c.DownMaxMbps = math.Min(10000, math.Max(c.DownMinMbps*2, autorateDefaultDownMaxMbps))
 	}
 	if invalidFiniteFloat(c.UpMinMbps) || c.UpMinMbps < 1 || c.UpMinMbps > 10000 {
 		c.UpMinMbps = autorateDefaultUpMinMbps
 	}
 	if invalidFiniteFloat(c.UpMaxMbps) || c.UpMaxMbps < c.UpMinMbps || c.UpMaxMbps > 10000 {
-		c.UpMaxMbps = math.Max(c.UpMinMbps*2, autorateDefaultUpMaxMbps)
+		c.UpMaxMbps = math.Min(10000, math.Max(c.UpMinMbps*2, autorateDefaultUpMaxMbps))
 	}
 	if invalidFiniteFloat(c.RTTDeltaMs) || c.RTTDeltaMs < 5 || c.RTTDeltaMs > 250 {
 		c.RTTDeltaMs = autorateDefaultDeltaMS
@@ -268,6 +270,7 @@ func (c *autorateCtl) DisableFromStaticShaper() error {
 	}
 	c.mu.Lock()
 	srv := c.srv
+	c.revision++
 	c.cfg = cfg
 	c.syncStatusConfigLocked(cfg)
 	c.resetDisabledStateLocked("")
@@ -306,83 +309,106 @@ func parseBoolStr(s string) (bool, bool) {
 	}
 }
 
+// ApplyConfig 经动作写队列调用。先提交并核实网络，再原子发布配置。
+// 失败时控制器仍持有原配置，补偿以变更之前的动态速率为准，避免重置为初值。
 func (c *autorateCtl) ApplyConfig(next autorateConfig, hotspotIface string) actionResp {
 	next = normalizeAutorateConfig(next)
 	if next.Enabled {
 		if supported, known := tcHTBSupported(c.hncDir); known && !supported {
-			return actionResp{OK: false, Error: "unsupported", Detail: "tc_htb=false; 5G 自适应整形依赖内核 HTB"}
+			return actionResp{Status: actionStatusUnsupported, Error: "unsupported", Detail: "tc_htb=false; 5G 自适应整形依赖内核 HTB"}
 		}
 	}
-	initDown := math.Max(ArbiterAutoFloorDownMbps, round2((next.DownMinMbps+next.DownMaxMbps)*0.6))
-	initUp := math.Max(ArbiterAutoFloorUpMbps, round2((next.UpMinMbps+next.UpMaxMbps)*0.6))
-
+	c.mu.RLock()
+	srv, prior := c.srv, c.st
+	c.mu.RUnlock()
+	if srv == nil {
+		return actionResp{Status: actionStatusFailed, Error: "controller unavailable", Detail: "整形控制器未绑定服务"}
+	}
+	initDown := math.Max(ArbiterAutoFloorDownMbps, math.Min(next.DownMaxMbps, round2((next.DownMinMbps+next.DownMaxMbps)*0.6)))
+	initUp := math.Max(ArbiterAutoFloorUpMbps, math.Min(next.UpMaxMbps, round2((next.UpMinMbps+next.UpMaxMbps)*0.6)))
+	if hotspotIface != "" && globalShaperIface(srv.hncDir) != hotspotIface {
+		return actionResp{Status: actionStatusFailed, Error: "hotspot changed", Detail: "热点接口已变化，请刷新"}
+	}
+	arb := srv.shaperArbiter()
+	var result actionResp
+	if hotspotIface != "" {
+		if _, err := arb.UpdateAutorate(time.Now(), hotspotIface, next.Enabled, initDown, initUp, true); err != nil {
+			return arb.undoAutorate(hotspotIface, prior, "shaper apply failed", err)
+		}
+		var err error
+		result, err = arb.inspectApplied(hotspotIface)
+		if err != nil {
+			return arb.undoAutorate(hotspotIface, prior, "shaper verify failed", err)
+		}
+		if result.Status != actionStatusPartial {
+			if next.Enabled {
+				result.Detail = "自适应整形已启用。" + result.Detail
+			} else {
+				result.Detail = "自适应整形已关闭。" + result.Detail
+			}
+		}
+	} else {
+		result = actionResp{OK: true, Status: actionStatusPendingSync, Detail: "已保存自适应设置，等待热点可用后同步", Steps: map[string]string{"down": actionStepPending, "up": actionStepPending}}
+	}
 	if err := c.saveConfigToDisk(next); err != nil {
-		return actionResp{OK: false, Error: "autorate write failed", Detail: err.Error()}
+		if hotspotIface != "" {
+			return arb.undoAutorate(hotspotIface, prior, "autorate write failed", err)
+		}
+		return actionResp{Status: actionStatusFailed, Error: "autorate write failed", Detail: err.Error()}
 	}
 
 	c.mu.Lock()
-	srv := c.srv
+	c.revision++
 	c.cfg = next
 	c.syncStatusConfigLocked(next)
-	c.calmMidTicks = 0
-	c.st.CurDownMbps = initDown
-	c.st.CurUpMbps = initUp
+	c.resetDisabledStateLocked("")
+	c.st.CurDownMbps, c.st.CurUpMbps = initDown, initUp
+	c.st.HotspotIface, c.st.UpstreamIface = hotspotIface, ""
+	c.st.ApplyError = ""
 	if next.Enabled {
-		c.appliedIface = hotspotIface
-		c.appliedDown = initDown
-		c.appliedUp = initUp
 		c.st.State = "sleeping"
-		c.st.RTTMs = 0
-		c.st.DeltaRTTMs = 0
-	} else {
-		c.resetDisabledStateLocked("")
+		if hotspotIface != "" {
+			c.appliedIface = hotspotIface
+			c.appliedDown, c.appliedUp = initDown, initUp
+		} else {
+			c.st.SleepReason = "hotspot_off"
+		}
 	}
 	c.st.UpdatedAt = time.Now().Unix()
 	c.mu.Unlock()
-
-	// 铁律: 严禁覆写 rules.json 的 global_shaper_* 用户静态基准! 统一经由 RootShaperArbiter 仲裁下发 1:1。
-	if srv != nil {
-		if _, err := srv.shaperArbiter().UpdateAutorate(time.Now(), hotspotIface, next.Enabled, initDown, initUp, true); err != nil {
-			return actionResp{OK: false, Error: "shaper apply failed", Detail: err.Error()}
-		}
-	} else if hotspotIface != "" {
-		staticDownBps, staticUpBps := readStaticShaperDiskBps(c.hncDir)
-		if next.Enabled {
-			effDown := initDown
-			effUp := initUp
-			if staticDownBps > 0 {
-				if sd := bpsToMbpsFloat(staticDownBps); sd < effDown {
-					effDown = sd
-				}
-			}
-			if staticUpBps > 0 {
-				if su := bpsToMbpsFloat(staticUpBps); su < effUp {
-					effUp = su
-				}
-			}
-			if rc, out := runBin(c.hncDir, "tc_manager.sh", "global_shaper", hotspotIface, "on", mbpsToTcRate(effDown), mbpsToTcRate(effUp)); rc != 0 {
-				return actionResp{OK: false, Error: "shaper apply failed", Detail: strings.TrimSpace(out)}
-			}
-			InvalidateDataplaneReconcileNative(c.hncDir, "")
-		} else {
-			if staticDownBps > 0 || staticUpBps > 0 {
-				_, _ = runBin(c.hncDir, "tc_manager.sh", "global_shaper", hotspotIface, "on",
-					mbpsToTcRate(bpsToMbpsFloat(staticDownBps)), mbpsToTcRate(bpsToMbpsFloat(staticUpBps)))
-			} else {
-				_, _ = runBin(c.hncDir, "tc_manager.sh", "global_shaper", hotspotIface, "off", "0", "0")
-			}
-			InvalidateDataplaneReconcileNative(c.hncDir, "")
-		}
+	if hotspotIface == "" {
+		arb.ResetForHotspotOff(time.Now())
 	}
 	c.Poke()
+	return result
+}
 
-	if !next.Enabled {
-		return actionResp{OK: true, Detail: "5G autorate off"}
+func (a *RootShaperArbiter) undoAutorate(iface string, prior autorateStatus, kind string, cause error) actionResp {
+	r := actionResp{Error: kind, Status: actionStatusPartial, Detail: cause.Error(), Steps: map[string]string{"rollback": actionStepFailed}}
+	if globalShaperIface(a.srv.hncDir) != iface {
+		a.ResetForHotspotOff(time.Now())
+		r.Detail += "。原接口已不可用，配置保持不变"
+		return r
 	}
-	return actionResp{
-		OK:     true,
-		Detail: fmt.Sprintf("5G autorate on down=[%.0f..%.0f]Mbps up=[%.0f..%.0f]Mbps delta=%.0fms", next.DownMinMbps, next.DownMaxMbps, next.UpMinMbps, next.UpMaxMbps, next.RTTDeltaMs),
+	InvalidateDataplaneReconcileNative(a.srv.hncDir, iface)
+	if _, err := a.UpdateAutorate(time.Now(), iface, prior.Enabled, prior.CurDownMbps, prior.CurUpMbps, true); err != nil {
+		r.Detail += "。恢复原整形失败，" + err.Error()
+		return r
 	}
+	v, err := a.inspectApplied(iface)
+	if err != nil {
+		r.Detail += "。恢复读回失败，" + err.Error()
+		return r
+	}
+	if v.Status != actionStatusVerified {
+		r.Steps["rollback"] = actionStepUnknown
+		r.Detail += "。尚未核实原整形是否已完整恢复"
+		return r
+	}
+	r.Status = actionStatusFailed
+	r.Steps["rollback"] = actionStepVerified
+	r.Detail += "。已恢复并核对原整形"
+	return r
 }
 
 func (s *server) apiAutorate(w http.ResponseWriter, r *http.Request) {
@@ -402,8 +428,16 @@ func actionAutorateSet(s *server, p map[string]string) actionResp {
 			return actionResp{OK: false, Error: "bad params", Detail: "autorate_enabled must be true/false"}
 		}
 		cur.Enabled = en
-	} else if en, ok := parseEnabledParam(p); ok {
+	} else if en, ok := parseEnabledParam(p); ok && strings.TrimSpace(p["enabled"]) != "" {
 		cur.Enabled = en
+	} else {
+		return actionResp{Error: "bad params", Detail: "enabled must be true/false"}
+	}
+	if raw := strings.TrimSpace(p["min_percent"]); raw != "" {
+		pct, err := strconv.Atoi(raw)
+		if err != nil || pct < 15 || pct > 90 {
+			return actionResp{Error: "bad params", Detail: "min_percent must be 15..90"}
+		}
 	}
 
 	badFloatKey := ""
@@ -413,13 +447,14 @@ func actionAutorateSet(s *server, p map[string]string) actionResp {
 			return 0, false
 		}
 		f, err := strconv.ParseFloat(v, 64)
-		if err == nil && invalidFiniteFloat(f) {
+		lo, hi := 1.0, 10000.0
+		if key == "rtt_delta_ms" || key == "max_delta_rtt_ms" {
+			lo, hi = 5, 250
+		}
+		if err != nil || invalidFiniteFloat(f) || f < lo || f > hi {
 			if badFloatKey == "" {
 				badFloatKey = key
 			}
-			return 0, false
-		}
-		if err != nil || invalidFiniteFloat(f) || f <= 0 || f > 10000 {
 			return 0, false
 		}
 		return f, true
@@ -453,18 +488,16 @@ func actionAutorateSet(s *server, p map[string]string) actionResp {
 		cur.RTTDeltaMs = f
 	}
 	if badFloatKey != "" {
-		return actionResp{OK: false, Error: "bad params", Detail: badFloatKey + " must be a finite number"}
+		return actionResp{OK: false, Error: "bad params", Detail: badFloatKey + " 超出有效范围，带宽 1..10000 Mbps，RTT 5..250 ms"}
 	}
 	if cur.DownMinMbps > cur.DownMaxMbps || cur.UpMinMbps > cur.UpMaxMbps {
 		return actionResp{OK: false, Error: "bad params", Detail: "min bandwidth cannot exceed max bandwidth"}
 	}
 
-	iface := s.currentHotspotIface()
-	if iface == "" {
-		_, out := runBin(s.hncDir, "device_detect.sh", "iface")
-		iface = strings.TrimSpace(out)
+	if cur.Enabled && (cur.DownMaxMbps < ArbiterAutoFloorDownMbps || cur.UpMaxMbps < ArbiterAutoFloorUpMbps || cur.DownMaxMbps > 10000 || cur.UpMaxMbps > 10000) {
+		return actionResp{Error: "bad params", Detail: "动态整形下行上限须为 5..10000，上行上限须为 2..10000 Mbps"}
 	}
-	return s.autorate.ApplyConfig(cur, iface)
+	return s.autorate.ApplyConfig(cur, globalShaperIface(s.hncDir))
 }
 
 type autorateIfaceState struct {
@@ -674,16 +707,26 @@ func probeReflectorRTT(upstreamIface string, reflectors []string, cursor *int) (
 	return best, true
 }
 
+func (c *autorateCtl) configMatchesLocked(cfg autorateConfig) bool {
+	return cfg.Enabled == c.cfg.Enabled && cfg.DownMinMbps == c.cfg.DownMinMbps && cfg.DownMaxMbps == c.cfg.DownMaxMbps &&
+		cfg.UpMinMbps == c.cfg.UpMinMbps && cfg.UpMaxMbps == c.cfg.UpMaxMbps && cfg.RTTDeltaMs == c.cfg.RTTDeltaMs &&
+		slices.Equal(cfg.Reflectors, c.cfg.Reflectors)
+}
+
 func (s *server) AutorateLoop(stopCh <-chan struct{}) {
 	ctl := s.autorate
 	ctl.bindServer(s)
 	for {
 		cfg := ctl.Config()
 		if !cfg.Enabled {
+			// 仅动作和恢复入口撤销整形，休眠循环不在启动时重复更改队列。
 			ctl.mu.Lock()
+			if ctl.cfg.Enabled {
+				ctl.mu.Unlock()
+				continue
+			}
 			ctl.resetDisabledStateLocked("autorate_disabled")
 			ctl.mu.Unlock()
-			_, _ = s.shaperArbiter().UpdateAutorate(time.Now(), "", false, 0, 0, false)
 			select {
 			case <-stopCh:
 				return
@@ -706,7 +749,13 @@ func (s *server) AutorateLoop(stopCh <-chan struct{}) {
 			var resetIface string
 			var resetDown, resetUp float64
 			needIdleResetTune := false
+			s.actionMu.Lock()
 			ctl.mu.Lock()
+			if !ctl.configMatchesLocked(cfg) {
+				ctl.mu.Unlock()
+				s.actionMu.Unlock()
+				continue
+			}
 			ctl.calmMidTicks = 0
 			if ctl.st.CurDownMbps > 0 && ctl.st.CurDownMbps < idleMidDown {
 				ctl.st.CurDownMbps = idleMidDown
@@ -740,9 +789,8 @@ func (s *server) AutorateLoop(stopCh <-chan struct{}) {
 			ctl.prevSampleAt = time.Time{}
 			ctl.mu.Unlock()
 			if reason == "hotspot_off" {
-				_, _ = s.shaperArbiter().UpdateAutorate(time.Now(), "", false, 0, 0, false)
+				s.shaperArbiter().ResetForHotspotOff(time.Now())
 			} else if needIdleResetTune && resetIface != "" {
-				s.actionMu.Lock()
 				if _, aErr := s.shaperArbiter().UpdateAutorate(time.Now(), resetIface, true, resetDown, resetUp, false); aErr == nil {
 					ctl.mu.Lock()
 					if ctl.cfg.Enabled && ctl.appliedIface == resetIface {
@@ -751,8 +799,8 @@ func (s *server) AutorateLoop(stopCh <-chan struct{}) {
 					}
 					ctl.mu.Unlock()
 				}
-				s.actionMu.Unlock()
 			}
+			s.actionMu.Unlock()
 			if invalidateDP {
 				hncDir := ctl.hncDir
 				if hncDir == "" {
@@ -809,9 +857,16 @@ func (s *server) autorateStep(cfg autorateConfig) {
 	upstreamIface := s.resolvePhysicalUpstream(curDev)
 	probeBindIface := resolveProbeBindIface(upstreamIface)
 
+	ctl.mu.Lock()
+	if !ctl.configMatchesLocked(cfg) || !ctl.cfg.Enabled {
+		ctl.mu.Unlock()
+		return
+	}
+	revision := ctl.revision
 	if ctl.prevSampleAt.IsZero() || now.Sub(ctl.prevSampleAt) <= 100*time.Millisecond {
 		ctl.prevDev = curDev
 		ctl.prevSampleAt = now
+		ctl.mu.Unlock()
 		return
 	}
 	dt := now.Sub(ctl.prevSampleAt).Seconds()
@@ -819,6 +874,8 @@ func (s *server) autorateStep(cfg autorateConfig) {
 	hsCur, hsCurOK := curDev[hotspotIface]
 	ctl.prevDev = curDev
 	ctl.prevSampleAt = now
+	fastRTT, lastBackoffAt, refCursor := ctl.fastRTT, ctl.lastBackoffAt, ctl.refCursor
+	ctl.mu.Unlock()
 	if !hsOK || !hsCurOK || dt <= 0 {
 		return
 	}
@@ -880,31 +937,31 @@ func (s *server) autorateStep(cfg autorateConfig) {
 		newState = "idle_traffic"
 		nextDown = curDown + (midDown-curDown)*0.05
 		nextUp = curUp + (midUp-curUp)*0.05
-	} else if rtt, ok := autorateProbeRTTFn(probeBindIface, cfg.Reflectors, &ctl.refCursor); ok {
+	} else if rtt, ok := autorateProbeRTTFn(probeBindIface, cfg.Reflectors, &refCursor); ok {
 		sampleRTT = rtt
 		reanchorBase := baseRTT <= 0 ||
 			((upstreamChanged || ratChanged) && rtt < baseRTT) ||
 			((upstreamChanged || ratChanged) && maxLoad < autorateActiveBloat && rtt <= baseRTT+cfg.RTTDeltaMs)
 		if reanchorBase {
 			baseRTT = rtt
-			ctl.fastRTT = rtt
+			fastRTT = rtt
 		} else if upstreamChanged || ratChanged {
 			// 跨代际制式或物理上游切换瞬间处于拥塞/高膨胀状态: 仅更新 fastRTT 触发退避, 严禁将拥塞 RTT 写入 baseRTT!
-			ctl.fastRTT = rtt
+			fastRTT = rtt
 		} else {
 			if rtt < baseRTT {
 				baseRTT = 0.92*baseRTT + 0.08*rtt
 			} else if maxLoad < 0.50 {
 				baseRTT = 0.998*baseRTT + 0.002*rtt
 			}
-			ctl.fastRTT = 0.50*ctl.fastRTT + 0.50*rtt
+			fastRTT = 0.50*fastRTT + 0.50*rtt
 		}
-		deltaRTT = math.Max(0, ctl.fastRTT-baseRTT)
+		deltaRTT = math.Max(0, fastRTT-baseRTT)
 
 		if deltaRTT > cfg.RTTDeltaMs {
 			calmTicks = 0
 			newState = "backoff"
-			if now.Sub(ctl.lastBackoffAt) >= autorateRefractory {
+			if now.Sub(lastBackoffAt) >= autorateRefractory {
 				excess := math.Min(1.0, (deltaRTT-cfg.RTTDeltaMs)/cfg.RTTDeltaMs)
 				beta := 0.85 - 0.15*excess
 				downBusy := loadDown >= autorateActiveBloat
@@ -915,7 +972,7 @@ func (s *server) autorateStep(cfg autorateConfig) {
 				if upBusy || !downBusy {
 					nextUp = math.Max(cfg.UpMinMbps, curUp*beta)
 				}
-				ctl.lastBackoffAt = now
+				lastBackoffAt = now
 				scaleDnInc = 1
 			}
 		} else {
@@ -959,66 +1016,41 @@ func (s *server) autorateStep(cfg autorateConfig) {
 	nextDown = math.Max(ArbiterAutoFloorDownMbps, math.Max(cfg.DownMinMbps, math.Min(effDownMax, nextDown)))
 	nextUp = math.Max(ArbiterAutoFloorUpMbps, math.Max(cfg.UpMinMbps, math.Min(effUpMax, nextUp)))
 
-	ctl.mu.RLock()
-	prevIface := ctl.appliedIface
-	prevDown := ctl.appliedDown
-	prevUp := ctl.appliedUp
-	stillEnabled := ctl.cfg.Enabled
-	ctl.mu.RUnlock()
-	if !stillEnabled {
+	// 探测可能比一次用户操作更慢。等待动作期间发生过修改的样本一律丢弃，
+	// 包括参数先改再改回的情形。完成网络等待后才进入写队列。
+	if !s.actionMu.TryLock() {
 		return
 	}
-
+	defer s.actionMu.Unlock()
+	ctl.mu.RLock()
+	current := ctl.cfg.Enabled && ctl.revision == revision
+	prevIface, prevDown, prevUp := ctl.appliedIface, ctl.appliedDown, ctl.appliedUp
+	ctl.mu.RUnlock()
+	if !current || globalShaperIface(s.hncDir) != hotspotIface {
+		return
+	}
 	needTune := prevIface != hotspotIface ||
 		math.Abs(nextDown-prevDown) >= math.Max(0.5, prevDown*autorateTuneDeadband) ||
 		math.Abs(nextUp-prevUp) >= math.Max(0.3, prevUp*autorateTuneDeadband)
-
-	tunedOK := false
-	if needTune {
-		// 严格遵守全局锁序 s.actionMu -> arb.mu / ctl.mu, 统一经由 RootShaperArbiter 仲裁下发 1:1
-		s.actionMu.Lock()
-		ctl.mu.RLock()
-		stillEnabled = ctl.cfg.Enabled
-		prevIface = ctl.appliedIface
-		prevDown = ctl.appliedDown
-		prevUp = ctl.appliedUp
-		ctl.mu.RUnlock()
-		if !stillEnabled {
-			s.actionMu.Unlock()
-			return
-		}
-		needTune = prevIface != hotspotIface ||
-			math.Abs(nextDown-prevDown) >= math.Max(0.5, prevDown*autorateTuneDeadband) ||
-			math.Abs(nextUp-prevUp) >= math.Max(0.3, prevUp*autorateTuneDeadband)
-		if needTune {
-			if _, aErr := s.shaperArbiter().UpdateAutorate(now, hotspotIface, true, nextDown, nextUp, false); aErr == nil {
-				tunedOK = true
-			} else {
-				log.Printf("autorate: arbiter tune failed on %s: %v", hotspotIface, aErr)
-			}
-		}
-		ctl.mu.Lock()
-		if !ctl.cfg.Enabled {
-			ctl.mu.Unlock()
-			s.actionMu.Unlock()
-			return
-		}
-		if tunedOK {
-			ctl.appliedIface = hotspotIface
-			ctl.appliedDown = nextDown
-			ctl.appliedUp = nextUp
-		}
-		ctl.mu.Unlock()
-		s.actionMu.Unlock()
-	} else {
-		_, _ = s.shaperArbiter().UpdateAutorate(now, hotspotIface, true, nextDown, nextUp, false)
-	}
-
+	_, aErr := s.shaperArbiter().UpdateAutorate(now, hotspotIface, true, nextDown, nextUp, false)
 	ctl.mu.Lock()
-	if !ctl.cfg.Enabled {
+	if !ctl.cfg.Enabled || ctl.revision != revision {
 		ctl.mu.Unlock()
 		return
 	}
+	ctl.refCursor = refCursor
+	if aErr != nil {
+		ctl.st.ApplyError = aErr.Error()
+		ctl.st.State = "apply_failed"
+		ctl.st.UpdatedAt = now.Unix()
+		ctl.mu.Unlock()
+		return
+	}
+	ctl.st.ApplyError = ""
+	if needTune {
+		ctl.appliedIface, ctl.appliedDown, ctl.appliedUp = hotspotIface, nextDown, nextUp
+	}
+	ctl.fastRTT, ctl.lastBackoffAt = fastRTT, lastBackoffAt
 	ctl.calmMidTicks = calmTicks
 	ctl.st.State = newState
 	ctl.st.SleepReason = ""
