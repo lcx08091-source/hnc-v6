@@ -319,6 +319,16 @@ func TestVectorExpressAndUpdateLeashNativeBatches(t *testing.T) {
 
 	// 3. 应用 UpdateLeash (rateKbps=0 -> 默认 1500 Kbps 维护 1:9990)
 	captured = nil
+	// 分离提交和实际快照，只有确认两个方向的配置才允许上报已生效。
+	readLeash, sendLeash := inspectV6SpecialClass, sendLeashNativeBatch
+	t.Cleanup(func() { inspectV6SpecialClass, sendLeashNativeBatch = readLeash, sendLeash })
+	sendLeashNativeBatch = getDPTierHooks().applyBatchOnSock
+	inspectV6SpecialClass = func(_, _ string, idx, fd int, spec v6SpecialClassSpec) (v6SpecialState, error) {
+		if len(captured) == 0 {
+			return v6SpecialState{}, nil
+		}
+		return v6SpecialState{target: activeMockLeash(spec, 1500)}, nil
+	}
 	if err := applyUpdateLeashOnActor(actor, dir, 0, 0); err != nil {
 		t.Fatalf("applyUpdateLeashOnActor default 1500kbps failed: %v", err)
 	}

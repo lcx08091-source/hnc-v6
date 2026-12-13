@@ -89,6 +89,7 @@ func TestLimitIsolatedKernel(t *testing.T) {
 			t.Fatal("missing default class not restored")
 		}
 		runTCBatchGuest(t, dir, idx, show)
+		runUpdateLeashGuest(t, dir, show)
 		runLANFastlaneGuest(t, dir, idx, show)
 		func() {
 			prev := nativeIptCmdRunner

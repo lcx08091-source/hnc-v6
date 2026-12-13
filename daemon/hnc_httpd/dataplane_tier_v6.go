@@ -108,9 +108,11 @@ type v6ExpressDesiredState struct {
 }
 
 type v6LeashDesiredState struct {
-	active    bool
-	leashMark uint32
-	rateKbps  int
+	dir, iface string
+	ifindex    int
+	active     bool
+	leashMark  uint32
+	rateKbps   int
 }
 
 type dataplaneActorJob struct {
@@ -1460,108 +1462,21 @@ func RemoveUpdateLeashNative(hncDir string, leashMark uint32) error {
 }
 
 func applyUpdateLeashOnActor(actor *DataplaneActor, hncDir string, leashMark uint32, rateKbps int) error {
-	if !useNativeDataplane(hncDir) {
-		return errors.New("native dataplane disabled for test/compat environment")
+	if actor == nil || !useNativeDataplane(hncDir) {
+		return errors.New("UpdateLeash: native dataplane unavailable")
 	}
-	iface := readHotspotIfaceName(hncDir)
-	if iface == "" {
-		return errors.New("ApplyUpdateLeashNative: hotspot interface inactive")
+	// mangle 仅写 [25:24]=3。拒绝其他值，避免误领 Express 或设备槽位。
+	if leashMark != 0 && leashMark != v6LeashDefaultMark {
+		return errors.New("UpdateLeash: unexpected mark")
 	}
-	if leashMark == 0 {
-		leashMark = v6LeashDefaultMark
-	}
-	leashMask := resolveOrthogonalFilterMask(leashMark, DefaultAppQoSMarkMask)
-
-	enable := true
-	if rateKbps < 0 {
-		enable = false
-		rateKbps = 0
-	} else if rateKbps == 0 {
+	if rateKbps == 0 {
 		rateKbps = v6LeashDefaultKbps
 	}
-
-	h := getDPTierHooks()
-	downIdx, err := h.ifaceIndex(iface)
-	if err != nil || downIdx <= 0 {
-		return fmt.Errorf("ApplyUpdateLeashNative: resolve %s ifindex: %w", iface, err)
+	if rateKbps > 0 && (rateKbps < leashMinKbps || rateKbps > leashMaxKbps) {
+		return errors.New("UpdateLeash: invalid rate")
 	}
-	ifbIdx := 0
-	if idx, uErr := h.ifaceIndex("ifb0"); uErr == nil && idx > 0 {
-		ifbIdx = idx
-	}
-
 	return actor.Do("update_leash", func(a *DataplaneActor) error {
-		if a.reconcileMap == nil {
-			a.reconcileMap = make(map[string]string, 16)
-		}
-		a.trackIfindexLocked(hncDir, iface, downIdx)
-		a.trackIfindexLocked(hncDir, "ifb0", ifbIdx)
-		aqmMode := readTCLeafAQMMode(hncDir)
-		digestKey := "leash:" + hncDir + ":" + iface
-		digestVal := fmt.Sprintf("%d:%d:%t:0x%08x:%d:%s", downIdx, ifbIdx, enable, leashMark&leashMask, rateKbps, aqmMode)
-		if prev, ok := a.reconcileMap[digestKey]; ok && prev == digestVal {
-			a.dedupHits.Add(1)
-			a.savedForks.Add(1)
-			a.publishSnapshotLocked()
-			return nil
-		}
-
-		unlock, lockErr := h.acquireLock(hncDir, "update_leash")
-		if lockErr != nil {
-			a.nlFallbacks.Add(1)
-			a.publishSnapshotLocked()
-			return lockErr
-		}
-		defer unlock()
-
-		rateBps := kbpsToBytesPerSec(rateKbps)
-		tick := readPschedTickInUsec()
-		var allMsgs [][]byte
-		if enable {
-			allMsgs = append(allMsgs, swapBatchLeafToScaledPfifoIfOff(buildUpdateLeashUpsertBatch(downIdx, false, rateBps, leashMark, leashMask, tick), downIdx, rtnlHtbRootMaj|uint32(v6LeashClassMinor), v6LeashLeafDown, rateBps, aqmMode)...)
-			if ifbIdx > 0 {
-				allMsgs = append(allMsgs, swapBatchLeafToScaledPfifoIfOff(buildUpdateLeashUpsertBatch(ifbIdx, true, rateBps, leashMark, leashMask, tick), ifbIdx, rtnlHtbRootMaj|uint32(v6LeashClassMinor), v6LeashLeafUp, rateBps, aqmMode)...)
-			}
-		} else {
-			allMsgs = append(allMsgs, buildUpdateLeashRemoveBatch(downIdx, false, leashMark, leashMask)...)
-			if ifbIdx > 0 {
-				allMsgs = append(allMsgs, buildUpdateLeashRemoveBatch(ifbIdx, true, leashMark, leashMask)...)
-			}
-		}
-
-		if a.nativeProbeAllowsRTNL(iface, downIdx) {
-			nlErr := a.runWithPersistentSocket(h, func(fd int) error {
-				_, bErr := h.applyBatchOnSock(fd, allMsgs)
-				return bErr
-			})
-			if nlErr == nil {
-				a.reconcileMap[digestKey] = digestVal
-				a.leashSpec = v6LeashDesiredState{
-					active:    enable,
-					leashMark: leashMark & leashMask,
-					rateKbps:  rateKbps,
-				}
-				a.savedForks.Add(2)
-				a.publishSnapshotLocked()
-				return nil
-			}
-			a.nlFallbacks.Add(1)
-		}
-
-		tcLines := buildTier3UpdateLeashBatchLines(iface, ifbIdx > 0, enable, leashMark&leashMask, leashMask, rateKbps, hncDir)
-		if bErr := execTier3AtomicBatch(h, tcLines, nil, nil); bErr == nil {
-			a.tier3Batches.Add(1)
-			a.reconcileMap[digestKey] = digestVal
-			a.leashSpec = v6LeashDesiredState{
-				active:    enable,
-				leashMark: leashMark & leashMask,
-				rateKbps:  rateKbps,
-			}
-			a.publishSnapshotLocked()
-			return nil
-		}
-		a.publishSnapshotLocked()
-		return errors.New("ApplyUpdateLeashNative: netlink and tier3 batch failed")
+		return a.reconcileLeash(getDPTierHooks(), hncDir, rateKbps)
 	})
 }
 
