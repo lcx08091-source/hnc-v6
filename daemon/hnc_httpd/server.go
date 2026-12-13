@@ -564,17 +564,16 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 	rulesPath := filepath.Join(s.hncDir, "data", "rules.json")
 	namesPath := filepath.Join(s.hncDir, "data", "device_names.json")
 
-	devicesRaw, err := s.jsonCache.read(devicesPath)
+	now := time.Now()
+	nowUnix := now.Unix()
+	devicesMap, devicesReady, err := s.jsonCache.readDeviceListing(devicesPath, nowUnix)
 	if err != nil {
 		// hotfix5: devices.json can be temporarily missing while hotspotd starts or
 		// when the hotspot is off. Still return persistent rules/blacklist entries
 		// so the remote and on-device UI can show and clear configured state.
 		log.Printf("apiDevices: read devices.json failed, using empty device snapshot: %v", err)
-		devicesRaw = map[string]interface{}{}
-	}
-	devicesMap, _ := devicesRaw.(map[string]interface{})
-	devicesReady := err == nil && deviceSnapshotAvailable(devicesMap)
-	if devicesMap == nil {
+		devicesMap = map[string]interface{}{}
+	} else if devicesMap == nil {
 		log.Printf("apiDevices: devices.json root is not an object, using empty device snapshot")
 		devicesMap = map[string]interface{}{}
 	}
@@ -614,8 +613,6 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 		}
 	}
 
-	now := time.Now()
-	nowUnix := now.Unix()
 	explicitInactive := hotspotExplicitlyInactive(s.hncDir) && !s.simActive()
 	simOn := s.simOn()
 

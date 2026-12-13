@@ -1613,15 +1613,12 @@ func scalpelHotspotOnlineState(s *server) (hotspotActive bool, onlineCount int, 
 	hotspotIP = ifaceIPv4(hotspotIface)
 	simEnabled := s.simOn()
 	simLive := s.simActive()
-	nowUnix := time.Now().Unix()
+	now := time.Now()
+	nowUnix := now.Unix()
 
 	onlineMACs := make(map[string]bool)
 	if s.jsonCache != nil {
-		now := time.Now()
-		var devMap map[string]any
-		if raw, err := s.jsonCache.read(filepath.Join(s.hncDir, "data", "devices.json")); err == nil {
-			devMap, _ = raw.(map[string]any)
-		}
+		devMap, _, _ := s.jsonCache.readDeviceListing(filepath.Join(s.hncDir, "data", "devices.json"), nowUnix)
 		shmRes := s.readDpiShmSnapshotReadonly(now)
 		var shmOnline map[string]bool
 		devMap, shmOnline = s.mergeLiveObservationsReadonly(devMap, shmRes, now)

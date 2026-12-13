@@ -544,12 +544,16 @@ func (s *server) activityHotspot() (bool, string) {
 	return false, ""
 }
 
-// countOnlineClients devices.json → last_seen 在 window 秒内的设备数(纯函数, 测试直接喂)
-func countOnlineClients(devs map[string]interface{}, nowSec float64, window float64) int {
+// 仅计数时直接遍历缓存，不复制展示行。无文件元数据的内存数据沿用旧版判定。
+func countOnlineClients(devs map[string]any, nowSec, window float64, legacyFresh ...bool) int {
+	allowLegacy := len(legacyFresh) == 0 || legacyFresh[0]
 	n := 0
-	for _, raw := range devs {
+	for mac, raw := range devs {
 		d, _ := raw.(map[string]any)
-		if on, _ := activity.ClientPresence(d, int64(nowSec), int64(window)); on && d["sim"] != true {
+		if _, stamped := d["last_seen"]; !stamped && !allowLegacy {
+			continue
+		}
+		if on, _ := activity.ClientPresence(d, int64(nowSec), int64(window)); on && !simulatedListingRow(mac, d) {
 			n++
 		}
 	}
@@ -557,12 +561,9 @@ func countOnlineClients(devs map[string]interface{}, nowSec float64, window floa
 }
 
 func (s *server) activityClients(now time.Time) int {
-	n := 0
-	if raw, err := s.jsonCache.read(filepath.Join(s.hncDir, "data", "devices.json")); err == nil {
-		if m, ok := raw.(map[string]interface{}); ok {
-			n = countOnlineClients(m, float64(now.Unix()), activityOnlineWindow)
-		}
-	}
+	raw, st, _ := s.jsonCache.readSnapshot(filepath.Join(s.hncDir, "data", "devices.json"), false)
+	rows, _ := raw.(map[string]any)
+	n := countOnlineClients(rows, float64(now.Unix()), activityOnlineWindow, freshDeviceListing(st, now.Unix()))
 	if n == 0 && s.simHasOnline() {
 		n = 1
 	}

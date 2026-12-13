@@ -821,6 +821,8 @@ func (c *limitCtl) readDevices(useCache bool, now time.Time) (map[string]devObs,
 		return nil, false
 	}
 	inactive := hotspotExplicitlyInactive(c.hncDir)
+	// 文件时间与实际读取时刻比较；策略周期的 now 可能早于等待动作锁后的读取。
+	legacyFresh := freshDeviceListing(st, time.Now().Unix())
 	out := make(map[string]devObs, len(root))
 	for mac, raw := range root {
 		d, _ := raw.(map[string]interface{})
@@ -828,7 +830,8 @@ func (c *limitCtl) readDevices(useCache bool, now time.Time) (map[string]devObs,
 			continue
 		}
 		ip := strings.TrimSpace(asString(d["ip"]))
-		o := devObs{online: !inactive && d["online"] != false && isDeviceEntryOnline(d, ip, now.Unix(), false)}
+		_, stamped := d["last_seen"]
+		o := devObs{online: !inactive && (stamped || legacyFresh) && isDeviceEntryOnline(d, ip, now.Unix(), false)}
 		rx, ok1 := toInt64(d["rx_bytes"])
 		tx, ok2 := toInt64(d["tx_bytes"])
 		if ok1 && ok2 && rx >= 0 && tx >= 0 {

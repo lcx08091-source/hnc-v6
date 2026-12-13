@@ -257,7 +257,15 @@ func dpReadRules(env *dpVerifyEnv, h *dpReadHealth) (rules, devs map[string]any,
 		return json.Unmarshal(b, dst)
 	}
 	h.rulesUnavailable = read("data/rules.json", &rules) != nil || !ruleSnapshotAvailable(rules)
-	h.devicesUnavailable = read("data/devices.json", &devs) != nil || !deviceSnapshotAvailable(devs)
+	if env.ReadDeviceListing != nil {
+		var available bool
+		var err error
+		devs, available, err = env.ReadDeviceListing(filepath.Join(env.HNCDir, "data", "devices.json"), env.Now().Unix())
+		h.devicesUnavailable = err != nil || !available
+	} else {
+		// 纯内存依赖只读注入的数据，不从宿主目录补查时间。
+		h.devicesUnavailable = read("data/devices.json", &devs) != nil || !deviceSnapshotAvailable(devs)
+	}
 	var f AppLimitFile
 	if err := read(appLimitsJSONRelPath, &f); err != nil {
 		h.appsUnavailable = !errors.Is(err, os.ErrNotExist)
