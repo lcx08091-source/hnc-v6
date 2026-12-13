@@ -18,6 +18,7 @@ package output
 
 import (
 	"encoding/json"
+	"errors"
 	"strconv"
 	"sync"
 	"time"
@@ -80,6 +81,8 @@ type FlowLog struct {
 	dirty   bool
 	// classify 可替换(单测); 默认按规则库后缀归类
 	classify func(host string) (id, name, category string, ok bool)
+
+	published sessionSnapshot
 }
 
 func NewFlowLog() *FlowLog {
@@ -97,6 +100,8 @@ func NewFlowLog() *FlowLog {
 }
 
 func (l *FlowLog) SetPath(p string) {
+	l.flushMu.Lock()
+	defer l.flushMu.Unlock()
 	l.mu.Lock()
 	l.path = p
 	l.mu.Unlock()
@@ -211,6 +216,9 @@ func (l *FlowLog) snapshotLocked(now int64) []FlowRecord {
 
 // ResetSession 在旧采集回调退出后调用。序列仍单调递增，旧客户端可继续读取。
 func (l *FlowLog) ResetSession(now time.Time) error {
+	l.flushMu.Lock()
+	defer l.flushMu.Unlock()
+	l.published.rotating = true
 	l.mu.Lock()
 	l.session = max(l.session+1, now.UnixNano())
 	l.ring = nil
@@ -218,13 +226,20 @@ func (l *FlowLog) ResetSession(now time.Time) error {
 	clear(l.idx)
 	l.dirty = true
 	l.mu.Unlock()
-	return l.Flush(now)
+	if err := l.flushLocked(now); err != nil {
+		return errors.Join(err, l.published.revoke(l.path))
+	}
+	return nil
 }
 
 // Flush 有新条目时原子写 JSON。
 func (l *FlowLog) Flush(now time.Time) error {
 	l.flushMu.Lock()
 	defer l.flushMu.Unlock()
+	return l.flushLocked(now)
+}
+
+func (l *FlowLog) flushLocked(now time.Time) error {
 	l.mu.Lock()
 	if !l.dirty {
 		l.mu.Unlock()
@@ -236,7 +251,7 @@ func (l *FlowLog) Flush(now time.Time) error {
 	l.mu.Unlock()
 	b, err := json.Marshal(out)
 	if err == nil {
-		err = atomicWrite(path, b, 0o644)
+		err = l.published.publish(path, b, len(out.Flows) != 0)
 	}
 	if err != nil {
 		l.mu.Lock()
