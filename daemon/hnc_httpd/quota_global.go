@@ -64,16 +64,19 @@ func (c *limitCtl) NoteUsageMonthRequest() {
 }
 
 // monthUsageLocked 本计费月每设备 rx+tx 合计 = max(自有累加, DPI 合计)。
-// 自有累加的 MonthKey 不是本计费月时视为 0, 且仅当 c.histMonKey == monKey 时合并
+// 自有累加的 MonthKey 不是本计费月时视为 0, 且仅当计费月标签和起点都匹配时合并
 // DPI 历史下限, 防止跨月首轮混入上月值。调用方持 mu。
 func (c *limitCtl) monthUsageLocked(ms time.Time) map[string]uint64 {
 	monKey := ms.Format("2006-01-02")
-	useHist := c.histMonKey == monKey
+	useHist := c.historyMonthCurrent(monKey, ms)
 	out := map[string]uint64{}
 	for mac, s := range c.st.Devices {
 		var own uint64
 		if s.Usage.MonthKey == monKey {
-			own = max(s.Usage.MonthBytes, s.Usage.HistMonthRx+s.Usage.HistMonthTx)
+			own = s.Usage.MonthBytes
+			if !s.Usage.otherHistoryMonth(ms.Unix()) {
+				own = max(own, s.Usage.HistMonthRx+s.Usage.HistMonthTx)
+			}
 		}
 		if useHist {
 			out[mac] = max(own, c.histMon[mac])
@@ -125,7 +128,7 @@ func (c *limitCtl) MonthUsageSplit() (devices map[string]rxTxPair, periodStart t
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	monKey := ms.Format("2006-01-02")
-	if c.histMonKey != monKey {
+	if !c.historyMonthCurrent(monKey, ms) {
 		return nil, ms, 0, false
 	}
 	devices, _ = c.monthUsageSplitLocked(monKey, c.histMonSplit)

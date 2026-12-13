@@ -14,12 +14,8 @@ elif [ -f "${0%/*}/hnc_env.sh" ]; then
 fi
 RULES="$HNC_DIR/data/rules.json"
 DEVICES="$HNC_DIR/data/devices.json"
-JSON_SET="$HNC_DIR/bin/json_set.sh"
-[ -f "$JSON_SET" ] || JSON_SET="${0%/*}/json_set.sh"
-APPLY="$HNC_DIR/bin/apply_device_rule.sh"
-[ -f "$APPLY" ] || APPLY="${0%/*}/apply_device_rule.sh"
+TC="$HNC_DIR/bin/tc_manager.sh"
 IPTM="$HNC_DIR/bin/iptables_manager.sh"
-[ -f "$IPTM" ] || IPTM="${0%/*}/iptables_manager.sh"
 LOG="$HNC_DIR/logs/cleanup_stale.log"
 if [ -f "$HNC_DIR/bin/hnc_constants.sh" ]; then
     . "$HNC_DIR/bin/hnc_constants.sh"
@@ -32,383 +28,422 @@ log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG" 2>/dev/null || true
 }
 
-[ -f "$RULES" ] || { log "rules.json missing, skip"; exit 0; }
+# 0 完成或无需动作，8 配置/依赖异常，11 锁忙，14 时钟/在线快照或撤销需重试，75 分批让出。
+stop_cleanup() {
+    log "cleanup rc=$1 reason=$2"
+    exit "$1"
+}
+log_error() { log "$*"; }
 
-ttl_days=$(HNC="$HNC_DIR" sh "$JSON_SET" top_get stale_rule_ttl_days 2>/dev/null | awk 'NR==1{print; exit}')
-[ -z "$ttl_days" ] && ttl_days=30
-case "$ttl_days" in
-    0) log "stale cleanup disabled (stale_rule_ttl_days=0)"; exit 0 ;;
-    *[!0-9]*) log "invalid stale_rule_ttl_days='$ttl_days', skip"; exit 0 ;;
-esac
+export HNC="$HNC_DIR" HNC_DIR
+JSON="$HNC_DIR/bin/hnc_json"
+PLAN="$HNC_DIR/bin/tc_restore_plan.sh"
+FLAT="$HNC_DIR/run/devices.flat"
+for helper in "$JSON" "$PLAN" "$TC" "$IPTM" "$HNC_DIR/bin/hnc_iptables_lifecycle.sh" "$HNC_DIR/bin/hnc_clock.sh" "$HNC_DIR/bin/hnc_rule_seen.sh" "$HNC_DIR/bin/hnc_lock.sh" "$HNC_DIR/bin/tc_ownership.sh"; do
+    [ -f "$helper" ] && [ ! -L "$helper" ] || stop_cleanup 8 "missing helper ${helper##*/}"
+done
+. "$HNC_DIR/bin/hnc_clock.sh" || stop_cleanup 8 clock_helper
+. "$HNC_DIR/bin/hnc_rule_seen.sh" || stop_cleanup 8 seen_helper
+. "$HNC_DIR/bin/hnc_lock.sh" || stop_cleanup 8 lock_helper
+. "$HNC_DIR/bin/tc_ownership.sh" || stop_cleanup 8 owner_helper
+. "$HNC_DIR/bin/hnc_iptables_lifecycle.sh" || stop_cleanup 8 firewall_helper
+[ -d "$HNC_DIR/run" ] && [ ! -L "$HNC_DIR/run" ] && [ -d "$HNC_DIR/data" ] && [ ! -L "$HNC_DIR/data" ] ||
+    stop_cleanup 8 unsafe_directory
 
-now=$(date +%s 2>/dev/null) || now=0
-[ "$now" -gt 0 ] || { log "date +%s failed, skip"; exit 0; }
-# v5.20: 时钟不可信(未对时 / 落后高水位)时不判 TTL —— 跑到未来的时钟会把所有
-# 规则都当成"长期未见"删掉。见 hnc_clock.sh。
-if [ -f "$HNC_DIR/bin/hnc_clock.sh" ]; then
-    . "$HNC_DIR/bin/hnc_clock.sh"
-    hnc_clock_sane "$now" || { log "clock not trustworthy (now=$now high_water=$(hnc_clock_hwm)), skip"; exit 0; }
-fi
-threshold=$((now - ttl_days * 86400))
+# 文件大小也可能溢出 mksh 整数。先判位数再比较，避免管道、链接或超大文件参与清理。
+csr_identity() {
+    local id size
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] || return 1
+    id=$(stat -c '%d:%i:%s:%Y' "$1") || return 1
+    size=${id%:*}; size=${size##*:}
+    case "$size" in ''|*[!0-9]*|????????*) return 1 ;; esac
+    [ "$size" -le 4194304 ] && printf '%s\n' "$id"
+}
+csr_time_ok() {
+    local high
+    hnc_clock_sane "$1" && high=$(hnc_clock_hwm) || return 1
+    # 清理不可逆。时间大幅前跳时，等可信写者重新确认时间再决定是否过期。
+    [ "$high" = 0 ] || [ "$(($1 - high))" -le "$HNC_CLOCK_TOLERANCE" ]
+}
+csr_generation() {
+    sh "$JSON" device-generation "$RULES" "$mid" "$iface"
+}
+csr_ttl() {
+    local days rc=0
+    days=$(sh "$JSON" get-top "$RULES" stale_rule_ttl_days) || rc=$?
+    case "$rc" in 0) ;; 3) days=30 ;; *) return 1 ;; esac
+    case "$days" in ''|*[!0-9]*|0?*|?????*) return 1 ;; esac
+    [ "$days" -le 3650 ] && printf '%s\n' "$days"
+}
+csr_live_id() {
+    local id flat=-
+    id=$(csr_identity "$DEVICES") && _hnc_clock_seconds "${id##*:}" || return 1
+    if [ -e "$FLAT" ] || [ -L "$FLAT" ]; then flat=$(csr_identity "$FLAT") || return 1; fi
+    printf '%s %s\n' "$id" "$flat"
+}
+csr_clients() {
+    local id
+    id=$(csr_live_id) && sh "$PLAN" "$iface" --stale > "$_HC_TMP/clients" || return 1
+    # JSON 是全量设备表。flat 只含部分设备，若反而多出 MAC，说明读到了
+    # 两个代次，不能把缺项判断为离线。新鲜度和完整 JSON 校验由 --stale 负责。
+    if [ -s "$FLAT" ]; then
+        awk '
+            FILENAME==ARGV[1] {if ($1=="client" && $10==1) live[$2]=1; next}
+            NF && $1!~/^#/ && ((NF!=2 && NF!=3) || !(tolower($1) in live)) {exit 1}
+        ' "$_HC_TMP/clients" "$FLAT" || return 1
+    fi
+    [ "$id" = "$(csr_live_id)" ] || return 1
+    live_id=$id
+}
+# 0 可继续，1 已有在线证据，2 状态不确定。可见但无地址的客户端也受保护；
+# JSON 未收录的 IPv6 邻居不能当作离线。清理和提交前各自核实。
+csr_offline() {
+    local neighbors rc=0
+    [ "$live_id" = "$(csr_live_id)" ] || csr_clients || return 2
+    # 表内其它记录把这个 MAC 作为自身字段，不容许按错误键删除。
+    grep -Fiq "\"$mac\"" "$DEVICES" || rc=$?
+    [ "$rc" = 1 ] || return 2
+    neighbors=$(csr_timeout 2 "${IP_BIN:-ip}" neigh show 2>/dev/null) || return 2
+    rc=0
+    printf '%s\n' "$neighbors" | awk -v m="$mac" '
+        $NF!~/^(FAILED|INCOMPLETE)$/ {for (i=1;i<NF;i++) if ($i=="lladdr" && tolower($(i+1))==m) exit 3}
+    ' || rc=$?
+    case "$rc" in 0) ;; 3) return 1 ;; *) return 2 ;; esac
+    [ "$live_id" = "$(csr_live_id)" ] || return 2
+}
+# 0 可回收，1 仍有独立策略或待补挂意图，2 归属不明。
+csr_unshared() {
+    local rc cid
+    # 首轮过滤后再次用同一解析器核实当前记录和应用配置。上一台成功提交后，
+    # 配置已换代，不能沿用初始清单覆盖另一台设备的新设置。
+    csr_clients && awk -v m="$mac" -v n="$mid" -v saved="$saved" '
+        $2==m && $5==n && $8==0 && $9==0 && $10==0 && $11==saved && $12==0 {found++}
+        END {exit found!=1}
+    ' "$_HC_TMP/clients" || return 2
+    [ "$mid" != 0 ] || return 0
+    cid=$mid; [ "$cid" != 1 ] || cid=100
+    rc=0
+    tc_app_recorded_parent "$HNC_DIR/run" "$iface" "$cid" || rc=$?
+    case "$rc" in 0) return 1 ;; 1) ;; *) return 2 ;; esac
+    [ ! -e "$HNC_DIR/run/tc_limit_repair_$mid" ] && [ ! -L "$HNC_DIR/run/tc_limit_repair_$mid" ] || return 2
+}
+csr_defer() { stop_cleanup 14 "$mac $1"; }
 
-. "$HNC_DIR/bin/hnc_lock.sh" 2>/dev/null || {
-    gate_lock() { return 0; }
-    gate_unlock() { return 0; }
+csr_hotspot() {
+    local active current_id
+    if [ -e "$state" ] || [ -L "$state" ]; then
+        active=$(tc_marker_value "$state") || return 1
+        iface=${active#ACTIVE:}
+        [ "$active" = "ACTIVE:$iface" ] || return 1
+    else
+        # 老版直接调用时只留下接口缓存。实际撤销仍要求同名接口与 ifindex 同时匹配。
+        active=absent
+        iface=$(tc_marker_value "$HNC_DIR/run/iface.cache") || return 1
+    fi
+    tc_valid_iface "$iface" && [ "$iface" != lo ] && [ "$iface" != ifb0 ] || return 1
+    current_id=$(tc_ifindex "$iface") || return 1
+    printf '%s %s %s\n' "$active" "$iface" "$current_id"
+}
+csr_current() {
+    tc_lock_verify && _gate_held_by_caller && [ ! -e "$HNC_DIR/data/hnc.paused" ] &&
+        [ "$hotspot" = "$(csr_hotspot)" ] && [ "$rules_id" = "$(csr_identity "$RULES")" ]
+}
+# 重放者也持有 tc_action.lock。只占用空闲的 .working，绝不删除之前已有的
+# 记录或后来到达的 pending。故障、进程退出或重启时，原配置仍可用于恢复。
+csr_arm() {
+    work_owner=""
+    tc_regular_or_missing "$work" || return 1
+    [ ! -f "$work" ] || return 0
+    (umask 077; set -C; printf 'stale %s\n' "$$" > "$work") || return 1
+    work_owner=$(stat -c '%d:%i' "$work")
+}
+csr_disarm() {
+    [ -n "$work_owner" ] || return 0
+    tc_lock_verify && [ "$work_owner" = "$(stat -c '%d:%i' "$work")" ] &&
+        [ "stale $$" = "$(tc_marker_value "$work")" ] && rm -f "$work"
+}
+csr_release() {
+    if [ -n "$_HC_TMP" ]; then
+        rm -f "$_HC_TMP/clients" "$_HC_TMP/scan" "$_HC_TMP/seen" "$_HC_TMP/v4" "$_HC_TMP/v6" "$_HC_TMP/stderr" "$_HC_TMP/plan"
+        rmdir "$_HC_TMP"
+    fi
+    [ "$held_gate" != 1 ] || gate_unlock
+    tc_lock_release || log "TC lock release failed"
+}
+csr_remove() {
+    local receipt rc=0
+    csr_arm || return 1
+    receipt=$(HNC_LIMIT_TXN=1 HNC_CLIENT_MAC="$mac" HNC_LIMIT_IFINDEX="$idx" HNC_LIMIT_STATE="$active" \
+        sh "$TC" remove "$iface" "$mid" </dev/null 2>> "$LOG") || rc=$?
+    # 11 / 12 为锁未取得，尚无任何写入。其它错误可能已有部分改动，必须保留重放凭据。
+    case "$rc" in 11|12) csr_disarm; return 1 ;; 0) ;; *) return 1 ;; esac
+    [ "$receipt" = LIMIT_VERIFY=verified ] && csr_current && csr_offline || return 1
+    sh "$IPTM" unmark "" "$mac" "$mid" </dev/null >> "$LOG" 2>&1
 }
 
-gate_lock || { log "gate_lock failed, skip this round"; exit 1; }
-# v5.12: gate 传递(同 tc_manager restore)。下面的 apply_device_rule clear 会 fork
-# iptables_manager unmark,它的 mac_lock 见 gate 目录会等满 5s 退 11 —— 本脚本自己
-# 持 gate 就自己把自己堵死:陈旧设备的 MARK 规则(v4+v6)永远删不掉,紧接着
-# device_remove 又把 mark_id 释放,mid 复用后该 MAC 回来会被打上新主人的 mark。
-# gate/pid 由 gate_lock 写为本进程 $$,hnc_lock.sh 校验一致才豁免门禁。
-export HNC_GATE_HELD=$$
+# Toybox 0.8.9 的默认超时进程组可能在子命令已执行时误报 127。
+# 单次 ip / xtables 调用尽量只等待并终止直接子进程，不重试网络写入。
+csr_timeout() { timeout $foreground "$@"; }
+# 旧版 xtables 不识别带秒数的 -w。只有明确的参数错误才退到不等待，
+# 不沿用会无限阻塞的裸 -w，也不能把权限不足当作语法差异。
+csr_ipt_cmd() {
+    local rc=0
+    if [ -z "${MOCK_LOG:-}" ] || [ -n "${HNC_IPT_FORCE_PROBE:-}" ]; then
+        csr_timeout 3 "$1" -w 2 -t mangle -L -n >/dev/null 2>&1 || rc=$?
+    fi
+    if [ "$rc" = 2 ]; then printf '%s\n' "$1"; else printf '%s -w 2\n' "$1"; fi
+}
+# TC 父类只有编号，不携带 MAC。如果任一栈还把这一位分配给另一个
+# 设备，撤销本设备前不能只凭 rules.json 推断内核仍归它。
+csr_slot_matches() {
+    awk -v m="$mac" -v slot="$mid" '
+        BEGIN {want=sprintf("0x%x0000",128+slot)}
+        $1=="-A" && $2=="HNC_MARK" {
+            addr=""; key=""
+            for (i=3;i<NF;i++) {
+                if ($i=="--mac-source") addr=tolower($(i+1))
+                if ($i=="--set-xmark" && split(tolower($(i+1)),a,"/")==2) {
+                    sub(/^0x0+/,"0x",a[1]); sub(/^0x0+/,"0x",a[2])
+                    if (a[2]=="0xff0000") key=a[1]
+                }
+            }
+            if (addr && key && ((slot && key==want && addr!=m) || (addr==m && (!slot || key!=want)))) exit 1
+        }
+    ' "$_HC_TMP/v4" "$_HC_TMP/v6"
+}
+# 只认 FORWARD 到 HNC_MARK 的直连与本项目的完整规则形状。读失败、外部引用、
+# 重复入口不能解释成空表。两族都核实后才允许撤销任何规则。
+csr_read_marks() {
+    local family cmd rc
+    for family in v4 v6; do
+        cmd=$IPT; [ "$family" = v4 ] || cmd=$IP6T
+        if [ "$family" = v6 ] && ! command -v "${cmd%% *}" >/dev/null 2>&1 && [ ! -d /proc/sys/net/ipv6 ]; then
+            : > "$_HC_TMP/v6" || return 1
+            continue
+        fi
+        rc=0
+        _hncip_read "$cmd" mangle "$_HC_TMP/$family" || rc=$?
+        if [ "$rc" = 3 ] && [ "$family" = v6 ]; then
+            : > "$_HC_TMP/v6" || return 1
+            continue
+        fi
+        [ "$rc" = 0 ] && awk '
+            $1=="-N" && $2=="HNC_MARK" {decl++}
+            $1=="-A" {
+                if ($2=="HNC_MARK") body++
+                for (i=3;i<NF;i++) if (($i=="-j" || $i=="-g") && $(i+1)=="HNC_MARK") {
+                    if ($0=="-A FORWARD -j HNC_MARK") link++
+                    else bad=1
+                }
+            }
+            END { exit (bad || link>1 || decl>1 || ((body||link) && !decl)) }
+        ' "$_HC_TMP/$family" || return 1
+    done
+}
+# C039 双栈孤儿清理。设备和编号来自同代 TC 解析器。只要有归属就保留，
+# 只有已确认换址才清旧 IPv4 地址，不能把缺失观测或历史地址当成证据。
+csr_orphans() {
+    awk '
+        function plain_ip(s, a,i) {
+            if (s~/:/) {sub(/\/128$/,"",s);return (s~/^[a-f0-9:]+$/ && length(s)<=39) ? s : ""}
+            sub(/\/32$/,"",s)
+            if (split(s,a,"[.]")!=4) return ""
+            for (i=1;i<=4;i++) if (a[i]!~/^(0|[1-9][0-9]?[0-9]?)$/ || a[i]+0>255) return ""
+            return s
+        }
+        function valid_mac(m,a,i) {
+            if (split(m,a,":")!=6) return 0
+            for (i=1;i<=6;i++) if (a[i]!~/^[a-f0-9][a-f0-9]$/) return 0
+            return 1
+        }
+        FILENAME==ARGV[1] {
+            if (!NF) next
+            if ($1!="client" || NF!=12) exit 1
+            if ($5>0) {
+                if ($5 in owner) exit 1
+                bymac[$2]=$5
+                owner[$5]=$2
+            }
+            if ($4 && $3!="-") ip[$2]=$3
+            next
+        }
+        $1=="-A" && $2=="HNC_MARK" {
+            if ($(NF-3)!="-j" || $(NF-2)!="MARK" || $(NF-1)!="--set-xmark") next
+            if (split(tolower($NF),b,"/")!=2) next
+            sub(/^0x0+/,"0x",b[1]);sub(/^0x0+/,"0x",b[2])
+            if (b[2]!="0xff0000" || b[1]!~/^0x[89a-f][0-9a-f]0000$/) next
+            hex="0123456789abcdef"
+            mid=(index(hex,substr(b[1],3,1))-1)*16+index(hex,substr(b[1],4,1))-1-128
+            if (mid<1 || mid>99) next
+            mac=src=dst="-";kind=""
+            if ((NF==14 || NF==10) && $3=="-m" && $4=="mac" && $5=="--mac-source") {
+                mac=tolower($6)
+                if (NF==10) kind="legacy_mac"
+                else if ($7=="-m" && $8=="mark" && $9=="--mark" && tolower($10)~/^0x0+\/0x0*ff0000$/) kind="mark_mac"
+            } else if (NF==12 && $3=="-s" && $5=="-m" && $6=="mac" && $7=="--mac-source") {
+                mac=tolower($8);src=plain_ip(tolower($4));kind="mark_src"
+            } else if (NF==8 && $3=="-d") {
+                dst=plain_ip(tolower($4));kind="mark_dst"
+            } else if (NF==8 && $3=="-s") {
+                src=plain_ip(tolower($4));kind="legacy_src"
+            } else if (NF==10 && $3=="-s" && $5=="-d") {
+                src=plain_ip(tolower($4));dst=plain_ip(tolower($6));kind="legacy_pair"
+            }
+            if (!kind || !src || !dst || (mac!="-" && !valid_mac(mac))) next
+            if (mid in owner) {
+                addr=(dst=="-" ? src : dst)
+                if ((mac=="-" || mac==owner[mid]) &&
+                    (addr!~/[.]/ || !(owner[mid] in ip) || addr==ip[owner[mid]])) next
+            }
+            print (FILENAME==ARGV[2]?"v4":"v6"),kind,mac,src,dst,mid,b[1],(mid in owner)+0
+        }
+    ' "$_HC_TMP/clients" "$_HC_TMP/v4" "$_HC_TMP/v6"
+}
+csr_delete_orphans() {
+    local family kind owner src dst id slot cmd rc after assigned cid
+    csr_orphans > "$_HC_TMP/plan" || return 1
+    [ -s "$_HC_TMP/plan" ] || return 0
+    while read -r family kind owner src dst id slot assigned; do
+        [ ! -e "$HNC_DIR/run/tc_limit_repair_$id" ] && [ ! -L "$HNC_DIR/run/tc_limit_repair_$id" ] || return 1
+        # 规则快照未列出父类，但应用子树或待补挂状态仍有归属时，不动该槽。
+        # 已明确换主的槽只清旧 MAC，不能因新主也用了应用策略而阻止回收。
+        if [ "$assigned" = 0 ]; then
+            cid=$id; [ "$cid" != 1 ] || cid=100
+            rc=0
+            tc_app_recorded_parent "$HNC_DIR/run" "$iface" "$cid" || rc=$?
+            [ "$rc" = 1 ] || return 1
+        fi
+        csr_current && [ "$live_id" = "$(csr_live_id)" ] || return 1
+        cmd=$IPT; [ "$family" = v4 ] || cmd=$IP6T
+        rc=0
+        case "$kind" in
+            mark_mac|mark_src) _hncip_delete "$cmd" mangle "$kind" "$owner" "$src" "$slot" || rc=$? ;;
+            mark_dst) _hncip_delete "$cmd" mangle "$kind" - "$dst" "$slot" || rc=$? ;;
+            legacy_*)
+                case "$kind" in
+                    legacy_mac) set -- -m mac --mac-source "$owner" ;;
+                    legacy_src) set -- -s "$src" ;;
+                    legacy_pair) set -- -s "$src" -d "$dst" ;;
+                    *) return 1 ;;
+                esac
+                _hncip_run "$cmd" mangle -D HNC_MARK "$@" -j MARK --set-xmark "$slot/$DEV_MARK_MASK" || rc=$? ;;
+            *) return 1 ;;
+        esac
+        [ "$rc" = 0 ] || log "$family $kind rc=$rc, verifying"
+        orphan_deleted=$((orphan_deleted+1))
+    done < "$_HC_TMP/plan"
+    csr_read_marks && after=$(csr_orphans) && [ -z "$after" ]
+}
 
+rules_id=$(csr_identity "$RULES") || stop_cleanup 8 unsafe_rules
+ttl_days=$(csr_ttl) || stop_cleanup 8 invalid_ttl
+[ "$ttl_days" != 0 ] || stop_cleanup 0 disabled
+sh "$JSON" get-top "$RULES" devices >/dev/null || stop_cleanup 8 missing_devices
+now=$(hnc_clock_now) && csr_time_ok "$now" || stop_cleanup 14 "clock not trustworthy"
+threshold=$((now - ttl_days * 86400))
+state="$HNC_DIR/run/hnc_state"
+work="$HNC_DIR/run/tc_restore_pending.working"
+# 与 init / restore 一致，先取 TC 锁再取全局门禁，子进程复用两把锁。
+_HC_TMP=""
+held_gate=0
+tc_lock_enter stale_cleanup || stop_cleanup 11 tc_busy
+trap 'csr_release' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+gate_lock || stop_cleanup 11 lock_busy
+held_gate=1
+hotspot=$(csr_hotspot) || stop_cleanup 14 hotspot_unavailable
+read -r active iface idx <<HOTSPOT
+$hotspot
+HOTSPOT
+csr_current || stop_cleanup 14 snapshot_changed
+started=$(hnc_clock_uptime) && _hnc_clock_seconds "$started" || stop_cleanup 14 uptime
+_HC_TMP=$(umask 077; mktemp -d "$HNC_DIR/run/.stale.XXXXXX") || stop_cleanup 14 snapshot_directory
+csr_clients || stop_cleanup 14 device_snapshot
+[ ! -e "$HNC_DIR/run/rule_seen.pending" ] && [ ! -L "$HNC_DIR/run/rule_seen.pending" ] ||
+    stop_cleanup 14 last_seen_pending
+[ "$rules_id" = "$(csr_identity "$RULES")" ] || stop_cleanup 14 rules_changed
+command -v timeout >/dev/null 2>&1 || stop_cleanup 8 missing_timeout
+foreground=""
+if timeout --help 2>&1 | grep -q -- --foreground; then foreground=--foreground; fi
+_HC_TIMEOUT=csr_timeout
+IPT=${HNC_IPT:-$(csr_ipt_cmd iptables)}
+IP6T=${HNC_IP6T:-$(csr_ipt_cmd ip6tables)}
+DEV_MARK_MASK=0x00ff0000
+csr_read_marks || stop_cleanup 14 unreadable_marks
 removed=0
 scanned=0
 skipped_online=0
 skipped_no_seen=0
-
-# 提取 devices 字典里的 MAC key(兼容单行与格式化多行 JSON, 跳过字符串值的 device_names)。
-for mac in $(tr -d '\r\n' < "$RULES" 2>/dev/null \
-           | grep -oE '"[0-9a-fA-F:]{17}"[[:space:]]*:[[:space:]]*\{' \
-           | grep -oE '[0-9a-fA-F:]{17}' \
-           | tr 'A-Z' 'a-z' \
-           | sort -u); do
+skipped_protected=0
+# 旧配置很多但近期刚使用过的热点，只需读一遍最近在线表。这里仅能保留，
+# 真正回收还要在核验代次后逐个读取，不能凭初筛结论删除。
+if [ -e "$HNC_DIR/data/rule_seen.v1" ] || [ -L "$HNC_DIR/data/rule_seen.v1" ]; then
+    hnc_rule_seen_table "$now" > "$_HC_TMP/seen" || stop_cleanup 14 last_seen_unknown
+    awk -v t="$threshold" '
+        FILENAME==ARGV[1] {
+            if ($1=="-") start=$2
+            else seen[$1]=$2
+            next
+        }
+        start+0>=t || seen[$2]+0>=t {$12=1}
+        {print}
+    ' "$_HC_TMP/seen" "$_HC_TMP/clients" > "$_HC_TMP/scan" || stop_cleanup 14 snapshot_failed
+else
+    cp "$_HC_TMP/clients" "$_HC_TMP/scan" || stop_cleanup 14 snapshot_failed
+fi
+while read -r kind mac ip online mid down enabled shared qos present saved protected; do
+    [ "$kind" = client ] || continue
     scanned=$((scanned + 1))
-
-    # 当前还在线的设备绝不自动清理,避免 last_seen_persist 尚未刷新时误删。
-    if [ -f "$DEVICES" ] && grep -qi "\"$mac\"" "$DEVICES" 2>/dev/null; then
-        skipped_online=$((skipped_online + 1))
-        continue
+    if [ "$present" = 1 ]; then skipped_online=$((skipped_online + 1)); continue; fi
+    if [ "$protected" = 1 ] || [ "$shared" = 1 ] || [ "$qos" = 1 ] || { [ "$mid" = 0 ] && [ "$enabled" = 1 ]; }; then
+        skipped_protected=$((skipped_protected + 1)); continue
     fi
-
-    last_seen=$(HNC="$HNC_DIR" sh "$JSON_SET" device_get "$mac" last_seen_persist 2>/dev/null | awk 'NR==1{print; exit}')
-    case "$last_seen" in
-        ''|0) skipped_no_seen=$((skipped_no_seen + 1)); continue ;;
-        *[!0-9]*) skipped_no_seen=$((skipped_no_seen + 1)); continue ;;
-    esac
-
-    if [ "$last_seen" -lt "$threshold" ]; then
-        age_days=$(( (now - last_seen) / 86400 ))
-        log "remove stale device=$mac last_seen=$last_seen age=${age_days}d ttl=${ttl_days}d"
-        # best-effort 清限速/mark/tc; 失败也继续删除 rules entry,避免无限膨胀。
-        HNC_DIR="$HNC_DIR" HNC="$HNC_DIR" sh "$APPLY" clear "$mac" >> "$LOG" 2>&1 || log "WARN: clear failed for stale $mac (continuing)"
-        HNC="$HNC_DIR" sh "$JSON_SET" device_remove "$mac" >> "$LOG" 2>&1 \
-            && removed=$((removed + 1)) \
-            || log "WARN: device_remove failed for stale $mac"
+    work_owner=""
+    last_seen=$saved
+    if ! _hnc_clock_wall "$last_seen" || [ "$last_seen" -gt "$now" ]; then
+        skipped_no_seen=$((skipped_no_seen + 1)); continue
     fi
-done
-
-# C039: 双栈(IPv4 + IPv6)扫描 mangle/HNC_MARK, 严格按正交设备掩码 0x00ff0000 删齐
-# 孤儿 --mac-source 与孤儿 -s/-d 规则(100% 禁碰低 16 位 0x0000ffff netd 路由位)。
-_csr_resolve_ipt() {
-    local _bin="$1" _w=""
-    command -v "$_bin" >/dev/null 2>&1 || return 1
-    if command -v hnc_ipt_wait_args >/dev/null 2>&1; then
-        _w=$(hnc_ipt_wait_args "$_bin")
-    else
-        _w="-w 2"
-        if [ -z "${HNC_TEST_MODE:-}" ] && [ -z "${MOCK_LOG:-}" ]; then
-            "$_bin" -w 2 -t mangle -L -n >/dev/null 2>&1
-            if [ $? -eq 2 ]; then
-                "$_bin" -w -t mangle -L -n >/dev/null 2>&1
-                [ $? -eq 2 ] && _w="" || _w="-w"
-            fi
+    [ "$last_seen" -lt "$threshold" ] || continue
+    # 已提交的记录不会再被下轮枚举。仅在两台设备之间释放锁，让出门禁；
+    # 不提前写入看门狗的当日完成标记，不中断单台撤销和回执核实。
+    if [ "$removed" -gt 0 ]; then
+        elapsed=$(hnc_clock_uptime) && _hnc_clock_seconds "$elapsed" || csr_defer uptime
+        if [ "$removed" -ge 4 ] || [ "$((elapsed - started))" -ge 2 ]; then
+            stop_cleanup 75 "batch_yield removed=$removed"
         fi
     fi
-    if [ -n "$_w" ]; then
-        printf '%s %s\n' "$_bin" "$_w"
-    else
-        printf '%s\n' "$_bin"
-    fi
-}
+    generation=$(csr_generation) || csr_defer rules_changed
+    last_seen=$(hnc_rule_seen "$mac" "$now" "$last_seen") && _hnc_clock_wall "$last_seen" ||
+        csr_defer last_seen_unknown
+    [ "$last_seen" -lt "$threshold" ] || continue
+    check=0
+    csr_offline || check=$?
+    case "$check" in 1) skipped_online=$((skipped_online + 1)); continue ;; 0) ;; *) csr_defer offline_unknown ;; esac
+    check=0
+    csr_unshared || check=$?
+    case "$check" in 1) skipped_protected=$((skipped_protected + 1)); continue ;; 0) ;; *) csr_defer shared_unknown ;; esac
+    csr_slot_matches || csr_defer slot_conflict
+    csr_current && [ "$generation" = "$(csr_generation)" ] || csr_defer changed
+    # 普通 clear 还会把保留的限速写成零。过期清理先仅撤销系统规则，
+    # 所有读回通过后才一次性删记录，期间重新上线或配置变化都能按原意重放。
+    if [ "$mid" != 0 ]; then csr_remove || csr_defer clear_failed; fi
+    csr_current && csr_unshared && csr_offline && current=$(hnc_clock_now) && csr_time_ok "$current" &&
+        [ "$last_seen" -lt "$((current - ttl_days * 86400))" ] || csr_defer changed_after_clear
+    sh "$JSON" del-device "$RULES" "$mac" "$generation" >> "$LOG" 2>&1 || csr_defer delete_failed
+    rules_id=$(csr_identity "$RULES") || csr_defer lost_rules
+    rc=0
+    sh "$JSON" get-device "$RULES" "$mac" last_seen_persist >/dev/null || rc=$?
+    [ "$rc" = 3 ] || csr_defer still_present
+    csr_disarm || csr_defer pending_changed
+    removed=$((removed + 1))
+    log "removed stale device=$mac age=$(((now - last_seen) / 86400))d ttl=${ttl_days}d"
+done < "$_HC_TMP/scan"
 
-_csr_del_loop() {
-    local _cmd="$1" _n=0
-    shift
-    # shellcheck disable=SC2086
-    while $_cmd -t mangle -D HNC_MARK "$@" 2>/dev/null; do
-        _n=$((_n + 1))
-        [ "$_n" -ge 8 ] && break
-    done
-    return $_n
-}
-
-_csr_mask="${HNC_MARK_MASK:-0x00ff0000}"
-_csr_ipt="${HNC_IPT:-}"
-[ -n "$_csr_ipt" ] || _csr_ipt=$(_csr_resolve_ipt iptables 2>/dev/null || true)
-_csr_ip6t="${HNC_IP6T:-}"
-[ -n "$_csr_ip6t" ] || _csr_ip6t=$(_csr_resolve_ipt ip6tables 2>/dev/null || true)
-
-_csr_rules_in="$RULES"
-[ -r "$_csr_rules_in" ] || _csr_rules_in="/dev/null"
-_csr_devs_in="/dev/null"
-[ -f "$DEVICES" ] && [ -r "$DEVICES" ] && _csr_devs_in="$DEVICES"
-
-_csr_unmarked=" "
+if [ "$removed" -gt 0 ]; then
+    csr_clients && csr_read_marks || stop_cleanup 14 refresh_failed
+fi
 orphan_deleted=0
-
-for _csr_cmd in "$_csr_ipt" "$_csr_ip6t"; do
-    [ -n "$_csr_cmd" ] || continue
-    # shellcheck disable=SC2086
-    _csr_dump=$($_csr_cmd -t mangle -S HNC_MARK 2>/dev/null) || _csr_dump=""
-    [ -n "$_csr_dump" ] || continue
-
-    _csr_ops=$(printf '%s\n' "$_csr_dump" | awk -v rf="$_csr_rules_in" -v df="$_csr_devs_in" '
-        function hex_or_dec(s,    h, v, i, c, d) {
-            s = tolower(s)
-            gsub(/[^0-9a-fx]/, "", s)
-            if (s == "") return -1
-            if (s ~ /^0x/) {
-                h = substr(s, 3)
-                if (h == "") return -1
-                v = 0
-                for (i = 1; i <= length(h); i++) {
-                    c = substr(h, i, 1)
-                    d = index("0123456789abcdef", c) - 1
-                    if (d < 0) return -1
-                    v = v * 16 + d
-                }
-                return v
-            }
-            if (s ~ /^[0-9]+$/) return s + 0
-            return -1
-        }
-        function strip_host_cidr(a) {
-            sub(/\/(32|128)$/, "", a)
-            return a
-        }
-        function is_mac_str(s) {
-            return (s ~ /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)
-        }
-        function parse_json_devices(path, is_online,    ln, js, n, i, c, ch, s, nt, tt, tv, sec, depth, cur_m, k, vt, vv) {
-            js = ""
-            while ((getline ln < path) > 0) js = js " " ln
-            close(path)
-            n = length(js); nt = 0; i = 1
-            while (i <= n) {
-                c = substr(js, i, 1)
-                if (c == " " || c == "\t" || c == "\r" || c == "\n") { i++; continue }
-                if (c == "{" || c == "}" || c == "[" || c == "]" || c == ":" || c == ",") {
-                    tt[++nt] = c; tv[nt] = c; i++; continue
-                }
-                if (c == "\"") {
-                    i++; s = ""
-                    while (i <= n) {
-                        ch = substr(js, i, 1)
-                        if (ch == "\\") { s = s substr(js, i + 1, 1); i += 2; continue }
-                        if (ch == "\"") { i++; break }
-                        s = s ch; i++
-                    }
-                    tt[++nt] = "S"; tv[nt] = s; continue
-                }
-                s = ""
-                while (i <= n) {
-                    ch = substr(js, i, 1)
-                    if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n" || \
-                        ch == "{" || ch == "}" || ch == "[" || ch == "]" || ch == ":" || ch == "," || ch == "\"") break
-                    s = s ch; i++
-                }
-                tt[++nt] = "L"; tv[nt] = s
-            }
-            if (is_online) {
-                cur_m = ""; depth = 0
-                for (k = 1; k <= nt; k++) {
-                    if (tt[k] == "{") { depth++; continue }
-                    if (tt[k] == "}") { if (depth == 2) cur_m = ""; depth--; continue }
-                    if (depth == 1 && tt[k] == "S" && tt[k+1] == ":" && tt[k+2] == "{") {
-                        s = tolower(tv[k])
-                        if (is_mac_str(s)) cur_m = s
-                        continue
-                    }
-                    if (depth == 2 && cur_m != "" && tt[k] == "S" && tv[k] == "ip" && tt[k+1] == ":" && tt[k+2] == "S") {
-                        on_ip[cur_m] = tv[k+2]; k += 2; continue
-                    }
-                }
-                return
-            }
-            sec = 0; depth = 0; cur_m = ""
-            for (k = 1; k <= nt; k++) {
-                if (!sec) {
-                    if (tt[k] == "S" && tv[k] == "devices" && tt[k+1] == ":" && tt[k+2] == "{") {
-                        sec = 1; depth = 1; k += 2
-                    }
-                    continue
-                }
-                if (tt[k] == "{") { depth++; continue }
-                if (tt[k] == "}") {
-                    if (depth == 2) cur_m = ""
-                    depth--
-                    if (depth <= 0) { sec = 0; break }
-                    continue
-                }
-                if (depth == 1 && tt[k] == "S" && tt[k+1] == ":" && tt[k+2] == "{") {
-                    s = tolower(tv[k])
-                    if (is_mac_str(s)) {
-                        cur_m = s
-                        dev_ok[cur_m] = 1
-                    }
-                    continue
-                }
-                if (depth == 2 && cur_m != "" && tt[k] == "S" && tt[k+1] == ":") {
-                    vt = tt[k+2]; vv = tv[k+2]
-                    if (tv[k] == "mark_id" && (vt == "L" || vt == "S") && vv ~ /^[0-9]+$/) {
-                        dev_mid[cur_m] = vv + 0
-                        mid_owner[vv + 0] = cur_m
-                        k += 2; continue
-                    }
-                    if (tv[k] == "ip" && vt == "S" && vv != "") {
-                        dev_ip[cur_m] = vv
-                        k += 2; continue
-                    }
-                }
-            }
-        }
-        BEGIN {
-            parse_json_devices(rf, 0)
-            parse_json_devices(df, 1)
-        }
-        $1 == "-A" && $2 == "HNC_MARK" {
-            rmac = ""; rsrc = ""; rdst = ""; rxm = ""; mmk = ""
-            inv = 0
-            for (i = 3; i <= NF; i++) {
-                if ($i == "!") { inv = 1; continue }
-                if ($i == "--mac-source" && i < NF) { rmac = tolower($(i+1)); i++; continue }
-                if ($i == "-s" && i < NF && !inv) { rsrc = $(i+1); i++; continue }
-                if ($i == "-d" && i < NF && !inv) { rdst = $(i+1); i++; continue }
-                if ($i == "--mark" && i < NF && !inv) { mmk = $(i+1); i++; continue }
-                if ($i == "--set-xmark" && i < NF) { rxm = $(i+1); i++; continue }
-                inv = 0
-            }
-            if (rxm == "" || index(rxm, "/") == 0) next
-            split(rxm, mp, "/")
-            v = hex_or_dec(mp[1])
-            msk = hex_or_dec(mp[2])
-            # 严守 0x00ff0000 (16711680) 正交设备掩码, 绝不触碰 0x0000ffff 低 16 位
-            if (v < 0 || msk != 16711680 || (msk % 65536) != 0) next
-            seg = int(v / 65536) % 256
-            if (seg <= 128 || seg > 227) next
-            mid = seg - 128
-            mhex = sprintf("0x%08x", 8388608 + mid * 65536)
-
-            orphan = 0
-            if (rmac != "") {
-                if (!(rmac in dev_ok)) {
-                    orphan = 1
-                } else if ((rmac in dev_mid) && dev_mid[rmac] != mid) {
-                    orphan = 1
-                } else if (rsrc != "") {
-                    sip = strip_host_cidr(rsrc)
-                    if (index(sip, ".") > 0 && (dev_ip[rmac] != "" || on_ip[rmac] != "") && sip != dev_ip[rmac] && sip != on_ip[rmac]) {
-                        orphan = 1
-                    }
-                }
-                if (orphan && !(rmac in dev_ok)) {
-                    ip4 = strip_host_cidr(rsrc)
-                    if (index(ip4, ".") == 0) ip4 = "-"
-                    printf "UNMARK %s %d %s\n", rmac, mid, ip4
-                }
-            } else if (rsrc != "" || rdst != "") {
-                if (!(mid in mid_owner)) {
-                    orphan = 1
-                } else {
-                    om = mid_owner[mid]
-                    chk_ip = strip_host_cidr(rdst != "" ? rdst : rsrc)
-                    if (index(chk_ip, ".") > 0 && (dev_ip[om] != "" || on_ip[om] != "") && chk_ip != dev_ip[om] && chk_ip != on_ip[om]) {
-                        orphan = 1
-                    }
-                }
-            }
-            if (!orphan) next
-
-            if (rmac != "" && rsrc != "" && rdst == "") {
-                printf "DEL_SMAC %s %s %s\n", rsrc, rmac, mhex
-            } else if (rmac != "" && rsrc == "" && rdst == "" && mmk != "") {
-                printf "DEL_MAC_MM %s %s %s\n", rmac, mmk, mhex
-            } else if (rmac != "" && rsrc == "" && rdst == "") {
-                printf "DEL_MAC %s - %s\n", rmac, mhex
-            } else if (rmac == "" && rsrc != "" && rdst != "") {
-                printf "DEL_SD %s %s %s\n", rsrc, rdst, mhex
-            } else if (rmac == "" && rsrc != "") {
-                printf "DEL_S %s - %s\n", rsrc, mhex
-            } else if (rmac == "" && rdst != "") {
-                printf "DEL_D %s - %s\n", rdst, mhex
-            }
-        }
-    ')
-
-    [ -n "$_csr_ops" ] || continue
-    while read -r _op _a1 _a2 _a3; do
-        [ -n "$_op" ] || continue
-        case "$_op" in
-            UNMARK)
-                _ukey="$_a1:$_a2"
-                case "$_csr_unmarked" in
-                    *" $_ukey "*) ;;
-                    *)
-                        _csr_unmarked="$_csr_unmarked$_ukey "
-                        _uip="$_a3"
-                        [ "$_uip" = "-" ] && _uip=""
-                        if [ -f "$IPTM" ]; then
-                            HNC_DIR="$HNC_DIR" sh "$IPTM" unmark "$_uip" "$_a1" "$_a2" >> "$LOG" 2>&1 || true
-                        fi
-                        ;;
-                esac
-                ;;
-            DEL_SMAC)
-                _plain="${_a1%/*}"
-                _csr_del_loop "$_csr_cmd" -s "$_a1" -m mac --mac-source "$_a2" -j MARK --set-xmark "${_a3}/${_csr_mask}"
-                orphan_deleted=$((orphan_deleted + $?))
-                if [ "$_plain" != "$_a1" ]; then
-                    _csr_del_loop "$_csr_cmd" -s "$_plain" -m mac --mac-source "$_a2" -j MARK --set-xmark "${_a3}/${_csr_mask}"
-                    orphan_deleted=$((orphan_deleted + $?))
-                fi
-                ;;
-            DEL_MAC_MM)
-                _csr_del_loop "$_csr_cmd" -m mac --mac-source "$_a1" -m mark --mark "$_a2" -j MARK --set-xmark "${_a3}/${_csr_mask}"
-                orphan_deleted=$((orphan_deleted + $?))
-                _csr_del_loop "$_csr_cmd" -m mac --mac-source "$_a1" -m mark --mark "0x0/${_csr_mask}" -j MARK --set-xmark "${_a3}/${_csr_mask}"
-                orphan_deleted=$((orphan_deleted + $?))
-                ;;
-            DEL_MAC)
-                _csr_del_loop "$_csr_cmd" -m mac --mac-source "$_a1" -j MARK --set-xmark "${_a3}/${_csr_mask}"
-                orphan_deleted=$((orphan_deleted + $?))
-                ;;
-            DEL_SD)
-                _ps="${_a1%/*}"; _pd="${_a2%/*}"
-                _csr_del_loop "$_csr_cmd" -s "$_a1" -d "$_a2" -j MARK --set-xmark "${_a3}/${_csr_mask}"
-                orphan_deleted=$((orphan_deleted + $?))
-                if [ "$_ps" != "$_a1" ] || [ "$_pd" != "$_a2" ]; then
-                    _csr_del_loop "$_csr_cmd" -s "$_ps" -d "$_pd" -j MARK --set-xmark "${_a3}/${_csr_mask}"
-                    orphan_deleted=$((orphan_deleted + $?))
-                fi
-                ;;
-            DEL_S)
-                _ps="${_a1%/*}"
-                _csr_del_loop "$_csr_cmd" -s "$_a1" -j MARK --set-xmark "${_a3}/${_csr_mask}"
-                orphan_deleted=$((orphan_deleted + $?))
-                if [ "$_ps" != "$_a1" ]; then
-                    _csr_del_loop "$_csr_cmd" -s "$_ps" -j MARK --set-xmark "${_a3}/${_csr_mask}"
-                    orphan_deleted=$((orphan_deleted + $?))
-                fi
-                ;;
-            DEL_D)
-                _pd="${_a1%/*}"
-                _csr_del_loop "$_csr_cmd" -d "$_a1" -j MARK --set-xmark "${_a3}/${_csr_mask}"
-                orphan_deleted=$((orphan_deleted + $?))
-                if [ "$_pd" != "$_a1" ]; then
-                    _csr_del_loop "$_csr_cmd" -d "$_pd" -j MARK --set-xmark "${_a3}/${_csr_mask}"
-                    orphan_deleted=$((orphan_deleted + $?))
-                fi
-                ;;
-        esac
-    done <<EOF
-$_csr_ops
-EOF
-done
-
-unset HNC_GATE_HELD
-gate_unlock
-log "cleanup done scanned=$scanned removed=$removed orphan_mark_deleted=$orphan_deleted skipped_online=$skipped_online skipped_no_seen=$skipped_no_seen ttl_days=$ttl_days"
+csr_current && [ "$live_id" = "$(csr_live_id)" ] && csr_delete_orphans || stop_cleanup 14 orphan_unverified
+log "cleanup done scanned=$scanned removed=$removed orphan_mark_deleted=$orphan_deleted skipped_online=$skipped_online skipped_no_seen=$skipped_no_seen skipped_protected=$skipped_protected ttl_days=$ttl_days"
 exit 0

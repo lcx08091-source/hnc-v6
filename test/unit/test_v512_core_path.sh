@@ -171,8 +171,9 @@ cat > "$HNC_TEST_DIR/run/iptables.mangle" <<'RULES'
 RULES
 echo "wlan2" > "$HNC_TEST_DIR/run/iface.cache"
 mock_set_stdout ip "    inet 192.168.43.1/24 scope global wlan2"
-cat > "$HNC_TEST_DIR/data/rules.json" <<'EOF'
-{"version":1,"stale_rule_ttl_days":30,"devices":{"cc:cc:cc:cc:cc:07":{"mark_id":7,"down_mbps":5,"limit_enabled":true,"last_seen_persist":1000}},"blacklist":[],"whitelist":[]}
+# 1970 年的记录不再具备过期证据，改为当前时间减 40 天，保留原有删除断言。
+cat > "$HNC_TEST_DIR/data/rules.json" <<EOF
+{"version":1,"stale_rule_ttl_days":30,"devices":{"cc:cc:cc:cc:cc:07":{"mark_id":7,"down_mbps":5,"limit_enabled":true,"last_seen_persist":$(( $(date +%s) - 40*86400 ))}},"blacklist":[],"whitelist":[]}
 EOF
 echo '{}' > "$HNC_TEST_DIR/data/devices.json"
 HNC_DIR="$HNC_TEST_DIR" HNC="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/cleanup_stale_rules.sh" >/dev/null 2>&1

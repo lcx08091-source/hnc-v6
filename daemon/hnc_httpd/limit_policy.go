@@ -381,6 +381,10 @@ type usageAcc struct {
 	HistMonthRx uint64 `json:"hist_month_rx,omitempty"`
 	HistMonthTx uint64 `json:"hist_month_tx,omitempty"`
 	HistSources string `json:"hist_sources,omitempty"`
+	// 日期标签相同也可能来自不同的时区。仅为 DPI 下限记录实际起点，
+	// 不改写已有防火墙累计、旧账方向或上一次计数器基线。
+	HistDayStart   int64 `json:"hist_day_start,omitempty"`
+	HistMonthStart int64 `json:"hist_month_start,omitempty"`
 }
 
 func (u usageAcc) hasBytes() bool {
@@ -390,11 +394,11 @@ func (u usageAcc) hasBytes() bool {
 // rollover 进入新周期时清零对应累加。
 func (u *usageAcc) rollover(dayKey, monthKey string) {
 	if u.DayKey != dayKey {
-		u.DayKey, u.DayBytes, u.HistDay = dayKey, 0, 0
+		u.DayKey, u.DayBytes, u.HistDay, u.HistDayStart = dayKey, 0, 0, 0
 	}
 	if u.MonthKey != monthKey {
 		u.MonthKey, u.MonthBytes, u.MonthRx, u.MonthTx = monthKey, 0, 0, 0
-		u.HistMonthRx, u.HistMonthTx = 0, 0
+		u.HistMonthRx, u.HistMonthTx, u.HistMonthStart = 0, 0, 0
 		u.MonthMeasured = false
 	}
 }
@@ -509,7 +513,9 @@ type limitCtl struct {
 	histDayIssue bool
 	histRevision uint64
 	histAt       time.Time
-	histKey      string
+	histDayStart int64
+	histMonStart int64
+	histDayRetry bool
 	lastRollDay  string
 	usageMonthAt time.Time  // v5.26 T4: /api/usage_month 最近一次被请求的时刻
 	guard        clockGuard // v5.20: 时钟不可信/跳变检测(clock_guard.go)
@@ -1132,6 +1138,7 @@ func (c *limitCtl) tick(now time.Time) {
 	for _, s := range c.st.Devices {
 		before := s.Usage
 		s.Usage.rollover(dayKey, monKey)
+		s.Usage.bindHistoryStarts(ds.Unix(), ms.Unix())
 		if s.Usage != before {
 			c.usageDirty = true
 		}
@@ -1139,7 +1146,6 @@ func (c *limitCtl) tick(now time.Time) {
 	c.pruneDailyRolloverLocked(now, ds, dayKey, monKey, devs, devsOK)
 	c.enforceDeviceCapLocked(devs, devsOK)
 	// 2) 历史下限(DPI 增量文件), 15 分钟 / 周期切换时刷新
-	hk := dayKey + "|" + monKey
 	c.refreshHistoryLocked(now, ds, ms, dayKey, monKey, len(c.policies) > 0 || globalOn || now.Sub(c.usageMonthAt) < limitUsageMonthKeep)
 
 	// 3) 需要 reconcile 的 MAC: 有策略的 + 仍有未恢复覆盖的
@@ -1195,10 +1201,10 @@ func (c *limitCtl) tick(now time.Time) {
 			q, ws = pol.Quota, pol.Schedule
 		}
 		var histDayBytes, histMonBytes uint64
-		if c.histKey == hk {
+		if c.histDayStart == ds.Unix() {
 			histDayBytes = c.histDay[mac]
 		}
-		if c.histMonKey == monKey {
+		if c.historyMonthCurrent(monKey, ms) {
 			histMonBytes = c.histMon[mac]
 		}
 		usedDay := max(s.Usage.DayBytes, histDayBytes)
@@ -1212,13 +1218,22 @@ func (c *limitCtl) tick(now time.Time) {
 		qState, exceeded, period := evalQuota(q, usedDay, usedMon)
 		historyStatus, historyReason := "ok", ""
 		preserved := false
-		if q != nil && !sim && (q.DailyGB > 0 && c.histDayIssue || q.MonthlyGB > 0 && c.histIssue != "") {
+		dayShift := s.Usage.otherHistoryDay(ds.Unix())
+		monthShift := s.Usage.otherHistoryMonth(ms.Unix())
+		dayIssue := c.histDayIssue || dayShift
+		monthIssue := c.histIssue != "" && (c.histIssue != unverifiedPeriod || monthShift)
+		if q != nil && !sim && (q.DailyGB > 0 && dayIssue || q.MonthlyGB > 0 && monthIssue) {
 			historyStatus, historyReason = "unavailable", c.histIssue
+			if historyReason == "" {
+				historyReason = unverifiedPeriod
+			}
 			if q.DailyGB > 0 && usedDay > 0 || q.MonthlyGB > 0 && usedMon > 0 {
 				historyStatus = "partial"
 			}
 			if !exceeded {
-				preserved = keepConfirmedQuota(s, q, dayKey, monKey, c.histDayIssue, now)
+				preserved = keepConfirmedQuota(s, q, dayKey, monKey,
+					dayIssue && (dayShift || s.Usage.HistDay == 0),
+					monthIssue && (monthShift || s.Usage.HistMonthRx == 0 && s.Usage.HistMonthTx == 0), now)
 				if preserved || qState == "ok" {
 					qState = "unknown"
 				}

@@ -18,6 +18,7 @@ import (
 	"hnc_httpd/internal/loops"
 	"hnc_httpd/internal/webasset"
 
+	"hnc.io/dpid/ruleseen"
 	"hnc.io/dpid/runfs"
 	"hnc.io/dpid/tzlocal"
 )
@@ -712,6 +713,9 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 	// disconnect, making the remote UI look out of sync with rules.json. Append
 	// rule-only / blacklist-only entries as offline rows so the UI still shows the
 	// configured state and can clear it.
+	// 只有确实要补离线行时才读一次。热路径不读表、不调用脚本。
+	var observations map[string]int64
+	loadedObservations := false
 	appendRuleOnly := func(mac string, rule map[string]interface{}) {
 		mac = strings.ToLower(strings.TrimSpace(mac))
 		if mac == "" || seen[mac] {
@@ -730,12 +734,19 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 				merged["ip"] = ip
 			}
 			mergeDeviceRule(s.hncDir, mac, merged, rule, explicitInactive)
-			// v5.9.1: 虚行补 last_seen —— 前端的"近 N 天活跃"过滤按该字段
-			// 判定,缺失时虚行恒被过滤掉(等价于只看在线)。rules.json 的
-			// last_seen_persist 由 cleanup_stale_rules.sh 维护,是这里唯一
-			// 可用的离线时间来源;取不到就留 0(前端按"很久以前"处理)。
-			if v, exists := rule["last_seen_persist"]; exists {
+			// 旧配置时间只有兼容意义，不得把清理保护起点或节流余量当作真实观测。
+			if !loadedObservations {
+				loadedObservations = true
+				if sample, err := ruleseen.Load(filepath.Join(s.hncDir, "data")); err == nil && sample.Written <= now.Unix() {
+					observations = sample.Last
+				}
+			}
+			if last := observations[mac]; last != 0 {
+				merged["last_seen"] = last
+				merged["last_seen_source"] = "observed"
+			} else if v, exists := rule["last_seen_persist"]; exists {
 				merged["last_seen"] = v
+				merged["last_seen_source"] = "rule"
 			}
 		}
 		if _, exists := merged["last_seen"]; !exists {

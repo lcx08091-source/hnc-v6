@@ -86,6 +86,106 @@ _stats_prepare() {
         return count_text(k)
     }
     '
+    # 已落盘的 JSONL 必须能被读取端精确读取，不能把损坏的大数当作饱和计数。
+    # 常规采样行只拆四个字段；其余行按 JSON 结构走，绝不从子对象里找计数。
+    _stats_rows='
+    function row_space() {
+        while (substr(doc,pos,1) ~ /[ \t\r]/) pos++
+    }
+    function row_string(    i,c) {
+        if (substr(doc,pos++,1)!="\"") exit 1
+        i=pos
+        while (pos<=length(doc)) {
+            c=substr(doc,pos++,1)
+            if (c=="\"") return substr(doc,i,pos-i-1)
+            if (c=="\\") {
+                c=substr(doc,pos++,1)
+                if (c=="u") {
+                    if (substr(doc,pos,4)!~/^[a-fA-F0-9]{4}$/) exit 1
+                    pos+=4
+                } else if (!index("\"\\/bfnrt",c)) exit 1
+            } else if (c~/[[:cntrl:]]/ && c!="\177") exit 1
+        }
+        exit 1
+    }
+    function row_value(depth,    c,obj,last,k,key,start) {
+        c=substr(doc,pos,1)
+        if (c=="\"") { row_string(); return }
+        if (c!="[" && c!="{") {
+            start=pos
+            while (substr(doc,pos,1) ~ /[a-zA-Z0-9.+-]/) pos++
+            if (substr(doc,start,pos-start)!~/^(true|false|null|-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?)$/) exit 1
+            return
+        }
+        if (depth>32) exit 1
+        obj=(c=="{"); last=obj ? "}" : "]"
+        pos++; row_space()
+        if (substr(doc,pos,1)==last) { pos++; return }
+        for (;;) {
+            if (obj) {
+                k=row_string()
+                row_space()
+                if (substr(doc,pos++,1)!=":") exit 1
+                row_space()
+            }
+            start=pos
+            row_value(depth+1)
+            if (depth==1) {
+                key=tolower(k)
+                if (index(k,"\\") || key in fld) exit 1
+                if (k!=key && key~/^(ts|date|mac|rx|tx|sampled|partial|name)$/) exit 1
+                fld[key]=substr(doc,start,pos-start)
+            }
+            row_space()
+            c=substr(doc,pos++,1)
+            if (c==last) return
+            if (c!=",") exit 1
+            row_space()
+        }
+    }
+    function row_date_ok(d,    y,m,n,days) {
+        if (d!~/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/) return 0
+        y=substr(d,1,4)+0; m=substr(d,6,2)+0; n=substr(d,9,2)+0
+        days=(m==2 ? 28+(y%4==0 && (y%100!=0 || y%400==0)) : (m==4 || m==6 || m==9 || m==11 ? 30 : 31))
+        return y>=1970 && m>=1 && m<=12 && n>=1 && n<=days
+    }
+    function row_uint(v) {
+        return v~/^(0|[1-9][0-9]*)$/ && (length(v)<19 || (length(v)==19 && ("x" v)<="x9223372036854775807"))
+    }
+    function read_row(daily,    k,part) {
+        if (length($0)>=65536) exit 1
+        doc=$0
+        clipped=0
+        if (!daily && doc~/^[{]"ts":[0-9]+,"mac":"[a-fA-F0-9:]+","rx":[0-9]+,"tx":[0-9]+[}][ \t\r]*$/) {
+            split(doc,part,",")
+            ts=substr(part[1],7); mac=tolower(substr(part[2],8,length(part[2])-8))
+            rx=substr(part[3],6); tx=substr(part[4],6,index(part[4],"}")-6)
+        } else {
+            if (doc!~/^[ \t\r]*[{]/ || doc!~/[}][ \t\r]*$/) return 0
+            for (k in fld) delete fld[k]
+            pos=1; row_space(); row_value(1); row_space()
+            if (pos!=length(doc)+1) exit 1
+            if ("name" in fld && substr(fld["name"],1,1)!="\"") exit 1
+            if ("sampled" in fld && fld["sampled"]!~/^(true|false)$/) exit 1
+            if ("partial" in fld && fld["partial"]!~/^(true|false)$/) exit 1
+            if (fld["sampled"]=="false" && (!daily || fld["rx"]!="0" || fld["tx"]!="0")) exit 1
+            clipped=(fld["partial"]=="true")
+            if (daily) {
+                day=substr(fld["date"],2,length(fld["date"])-2)
+                if ("ts" in fld || substr(fld["date"],1,1)!="\"" || !row_date_ok(day)) exit 1
+            } else {
+                if ("date" in fld) exit 1
+                ts=fld["ts"]
+            }
+            if (substr(fld["mac"],1,1)!="\"") exit 1
+            mac=tolower(substr(fld["mac"],2,length(fld["mac"])-2))
+            rx=fld["rx"]; tx=fld["tx"]
+        }
+        if (mac!~/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/ || !row_uint(rx) || !row_uint(tx)) exit 1
+        if (!daily && (!row_uint(ts) || ts+0<=0)) exit 1
+        return 1
+    }
+    '
     umask 077
     for path in "$HNC_DIR" "$HNC_DIR/data" "$HNC_DIR/run" "$HNC_DIR/logs"; do
         [ ! -L "$path" ] && { [ -d "$path" ] || mkdir -p "$path"; } || return 1
@@ -472,43 +572,24 @@ fi
 AGG_TMP="$WORK/agg"
 exec 4>"$WORK/points" 5<"$WORK/points" 6>"$WORK/ordered" 7<"$WORK/ordered"
 rm -f "$WORK/points" "$WORK/ordered" || exit 1
-LC_ALL=C awk -v de="$DATE_NEXT" -v report="$WORK/count" "$_stats_counts"'
-function unpack(    s) {
-    if ($0 !~ /^[[:space:]]*[{].*[}][[:space:]]*$/) return 0
-    if (!match($0, /"ts"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*[,}]/)) return 0
-    s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", s)
-    ts = s + 0
-    if (ts <= 0) return 0
-    if (ts >= de) return 1
-
-    if (!match($0, /"mac"[[:space:]]*:[[:space:]]*"[^"]*"/)) return 0
-    s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*"/, "", s); sub(/"$/, "", s)
-    mac = tolower(s)
-    if (mac !~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) return 0
-    clipped = 0
-
-    if (!match($0, /"rx"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*[,}]/)) return 0
-    s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", s)
-    sub(/[[:space:]]*[,}]$/, "", s)
-    rx = count_text(s)
-
-    if (!match($0, /"tx"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*[,}]/)) return 0
-    s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", s)
-    sub(/[[:space:]]*[,}]$/, "", s)
-    tx = count_text(s)
+CUTOFF=$(awk -v now="$NOW_TS" -v h="$RAW_RETAIN_HOURS" 'BEGIN { printf "%.0f\n", now - h * 3600 }') || exit 1
+: > "$WORK/raw" || exit 1
+LC_ALL=C awk -v de="$DATE_NEXT" -v report="$WORK/count" -v keep="$WORK/raw" -v cutoff="$CUTOFF" "$_stats_rows"'
+length($0)>=65536 { exit 1 }
+!/^[ \t\r]*$/ {
+    # 写入中断留下的残行不参与计算，仍保留原文供排查；完整对象由 read_row 严格核验。
+    if (!read_row(0)) { bad=1; print > keep; next }
+    valid=1
+    if (ts+0>=cutoff+0) print > keep
+    if (ts+0>=de+0) next
     printf "%s %19.0f %s %s %d\n", mac, ts, rx, tx, clipped
     rows++
-    return 1
-}
-length($0) >= 65536 { exit 1 }
-!/^[[:space:]]*$/ {
-    if (!unpack()) bad=1
-    else valid=1
 }
 END {
     if (bad && !valid) exit 1
     printf "%d %d\n", rows, bad > report
 }' "$RAW_FILE" >&4 || { log "ERROR: 检查 stats_raw.jsonl 的可读性、行格式和 64 KiB 行上限，原件已保留"; exit 1; }
+_stats_file "$WORK/raw" "$_stats_raw_limit" || exit 1
 exec 4>&-
 read -r expected damaged < "$WORK/count" || exit 1
 TMPDIR="$WORK" LC_ALL=C sort <&5 >&6 || { log "ERROR: 统计样本排序失败，请检查 sort 和 data 可用空间"; exit 1; }
@@ -600,14 +681,6 @@ log "aggregated $agg_count device-days for $TARGET_DATE"
 
 # ═══════════════════════════════════════════════════════════════
 # 3. 先把两张表全部暂存到同一文件系统。任一读取或写入失败均不裁剪原始计数。
-CUTOFF=$(awk -v now="$NOW_TS" -v h="$RAW_RETAIN_HOURS" 'BEGIN { printf "%.0f\n", now - h * 3600 }') || exit 1
-awk -v cutoff="$CUTOFF" '
-    match($0, /"ts"[[:space:]]*:[[:space:]]*[0-9]+/) {
-        s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", s)
-        if ((s + 0) >= cutoff + 0) print
-    }' "$RAW_FILE" > "$WORK/raw" || exit 1
-_stats_file "$WORK/raw" "$_stats_raw_limit" || exit 1
-
 publish_daily=0
 if [ -f "$DAILY_FILE" ] || [ -s "$AGG_TMP" ]; then
     DAILY_CUTOFF_TS=$(awk -v now="$NOW_TS" -v d="$DAILY_RETAIN_DAYS" 'BEGIN { printf "%.0f\n", now - d * 86400 }') || exit 1
@@ -619,12 +692,11 @@ if [ -f "$DAILY_FILE" ] || [ -s "$AGG_TMP" ]; then
     [ ! -f "$DAILY_FILE" ] || set -- "$DAILY_FILE" "$AGG_TMP"
     replace=""
     [ ! -s "$AGG_TMP" ] || replace=$TARGET_DATE
-    LC_ALL=C awk -v cutoff="$CUTOFF_DATE" -v target="$replace" -v fresh="$AGG_TMP" '
-        length($0) >= 65536 { exit 1 }
-        match($0, /"date"[[:space:]]*:[[:space:]]*"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]"/) {
-            s = substr($0, RSTART, RLENGTH)
-            sub(/.*:[[:space:]]*"/, "", s); sub(/"$/, "", s)
-            if (s >= cutoff && (s != target || FILENAME == fresh)) print
+    LC_ALL=C awk -v cutoff="$CUTOFF_DATE" -v target="$replace" -v fresh="$AGG_TMP" "$_stats_rows"'
+        length($0)>=65536 { exit 1 }
+        !/^[ \t\r]*$/ {
+            if (!read_row(1)) exit 1
+            if (day >= cutoff && (day != target || FILENAME == fresh)) print
         }' "$@" > "$WORK/daily" && _stats_file "$WORK/daily" "$_stats_daily_limit" || {
         log "ERROR: 请检查 stats_daily.jsonl 的 16 MiB 文件上限、64 KiB 行上限和 data 可用空间，原件已保留"
         exit 1
