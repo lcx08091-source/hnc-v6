@@ -274,7 +274,7 @@ hncf_dns_diff() {
     }
     function pattern(raw, i,c,hex,out) {
         gsub(/"/,"",raw)
-        if(raw!~/^\|[a-zA-Z0-9.|-]+$/){bad=1;return ""}
+        if(raw!~/^[|][a-zA-Z0-9.|-]+$/){bad=1;return ""}
         for(i=1;i<=length(raw);i++){
             c=substr(raw,i,1)
             if(c=="|"){hex=!hex;continue}
