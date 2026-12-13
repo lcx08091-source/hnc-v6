@@ -148,7 +148,7 @@ func (s *server) apiUsageMonth(w http.ResponseWriter, r *http.Request) {
 		statsUnavailable(w)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.simMergeUsageMonth(out))
+	writeJSON(w, http.StatusOK, s.simMergeUsageMonth(out, now, start))
 }
 
 // 缓存仅限同一控制器、结算周期、别名及历史代次的健康结果。
@@ -212,19 +212,20 @@ func (s *server) usageMonthSnapshot(ctx context.Context, now, start time.Time, b
 			c.mu.Unlock()
 		}
 	}
-	sampled := oldest > 0
-	for _, p := range devices {
-		if p.RX > 0 || p.TX > 0 {
-			sampled = true
-			break
+	sampled := len(devices) > 0
+	if issue != "" && oldest == 0 {
+		sampled = false
+		for _, p := range devices {
+			if p.RX > 0 || p.TX > 0 {
+				sampled = true
+				break
+			}
 		}
 	}
 	if !sampled && issue != "" {
 		return nil
 	}
-	if !sampled {
-		devices = map[string]rxTxPair{}
-	}
+
 	out := map[string]any{
 		"ok": true, "available": true, "data_status": statsDataStatus(issue != "", sampled), "history_reason": issue,
 		"month": now.Format("2006-01"), "since": start.Unix(), "period_start": start.Unix(), "oldest_data": oldest, "devices": devices,

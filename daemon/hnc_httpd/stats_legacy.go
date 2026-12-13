@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json/v2"
 	"math"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"hnc.io/dpid/output"
 )
 
 // Bucket 保留旧版图表的时间槽。没有可用区间与测得零增量用 sampled 区分。
@@ -29,11 +32,13 @@ func (b *Bucket) add(rx, tx int64) error {
 }
 
 type legacyStatsRow struct {
-	MAC  string `json:"mac"`
-	TS   *int64 `json:"ts"`
-	Date string `json:"date"`
-	RX   *int64 `json:"rx"`
-	TX   *int64 `json:"tx"`
+	MAC     string `json:"mac"`
+	TS      *int64 `json:"ts"`
+	Date    string `json:"date"`
+	RX      *int64 `json:"rx"`
+	TX      *int64 `json:"tx"`
+	Sampled *bool  `json:"sampled"`
+	Partial bool   `json:"partial"`
 }
 
 func (r *legacyStatsRow) decode(line []byte) bool {
@@ -51,7 +56,44 @@ type statsSeries struct {
 	points       []statsPoint
 }
 
+// 采样和归档脚本持有目录锁，旧系统可没有 flock。打开前和结束后
+// 同时核对锁和两份文件的代次，防止短写、轮转或跨代拼接。
+func legacySources(dir, span string) ([2]os.FileInfo, error) {
+	var files [2]os.FileInfo
+	for i, name := range []string{"stats_raw.jsonl", "stats_daily.jsonl"} {
+		if i == 1 && span == "today" {
+			break
+		}
+		st, err := output.HistoryFileInfo(filepath.Join(dir, "data", name))
+		if err == nil {
+			files[i] = st
+		} else if !os.IsNotExist(err) {
+			return files, err
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "run", "stats_raw.lock.d")); !os.IsNotExist(err) {
+		return files, errStatsInput
+	}
+	return files, nil
+}
+
 func readLegacyStats(ctx context.Context, dir, span, mac string, now time.Time) ([]Bucket, bool, error) {
+	before, err := legacySources(dir, span)
+	if err != nil {
+		return nil, false, err
+	}
+	data, partial, err := aggregateLegacyStats(ctx, dir, span, mac, now)
+	if err != nil {
+		return nil, false, err
+	}
+	after, err := legacySources(dir, span)
+	if err != nil || !sameStatusFile(before[0], after[0]) || !sameStatusFile(before[1], after[1]) {
+		return nil, false, errStatsInput
+	}
+	return data, partial, nil
+}
+
+func aggregateLegacyStats(ctx context.Context, dir, span, mac string, now time.Time) ([]Bucket, bool, error) {
 	// 别名只用于选取记录。同一设备更换地址后，两个计数器仍需分别求差。
 	var aliases map[string]string
 	if mac != "" {
@@ -71,6 +113,8 @@ func readLegacyStats(ctx context.Context, dir, span, mac string, now time.Time) 
 	today := now.Format(layout)
 	earliest := today
 	lower := now.AddDate(0, 0, -89).Format(layout)
+	weekStart := now.AddDate(0, 0, -6).Format(layout)
+	monthStart := now.AddDate(0, 0, -29).Format(layout)
 	counts := map[string]*Bucket{}
 	var sumErr error
 	bad, err := scanStatsRows(ctx, filepath.Join(dir, "data", "stats_daily.jsonl"), maxDailyStatsBytes, 64<<10, func(line []byte) bool {
@@ -85,8 +129,14 @@ func readLegacyStats(ctx context.Context, dir, span, mac string, now time.Time) 
 			return true
 		}
 		earliest = min(earliest, max(lower, row.Date))
-		if row.Date < lower {
+		if row.Date < lower || span == "week" && row.Date < weekStart || span == "month" && row.Date < monthStart {
 			return true
+		}
+		if row.Partial {
+			partial = true
+		}
+		if row.Sampled != nil && !*row.Sampled {
+			return *row.RX == 0 && *row.TX == 0
 		}
 		b := counts[row.Date]
 		if b == nil {

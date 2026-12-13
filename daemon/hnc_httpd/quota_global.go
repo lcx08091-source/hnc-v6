@@ -145,7 +145,10 @@ func (c *limitCtl) monthUsageSplitLocked(monKey string, history map[string]rxTxP
 				own = rxTxPair{ownSum, 0}
 			}
 		}
-		hs := history[mac]
+		hs, hasHistory := history[mac]
+		if !hasHistory && ownSum == 0 && (s.Usage.MonthKey != monKey || !s.Usage.MonthMeasured) {
+			continue
+		}
 		if ownSum >= hs.RX+hs.TX {
 			out[mac] = own
 		} else {

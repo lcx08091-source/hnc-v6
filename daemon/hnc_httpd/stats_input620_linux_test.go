@@ -237,3 +237,42 @@ func TestStatsInput620MinuteWindowAndAliases(t *testing.T) {
 		t.Fatalf("跨日或别名聚合 %v %v %v", got, bad, err)
 	}
 }
+
+func TestStatsInput620WriterInFlight(t *testing.T) {
+	dir := t.TempDir()
+	s := newServer(dir)
+	defer simStores.Delete(dir)
+	const mac = "aa:bb:cc:dd:ee:01"
+	today := localDayStart(time.Now())
+	rows := fmt.Sprintf("{\"ts\":%d,\"mac\":%q,\"rx\":0,\"tx\":10}\n{\"ts\":%d,\"mac\":%q,\"rx\":1,\"tx\":20}\n", today.Unix()-1, mac, today.Unix(), mac)
+	writeFileT(t, filepath.Join(dir, "data/stats_raw.jsonl"), rows)
+	lock := filepath.Join(dir, "run/stats_raw.lock.d")
+	if err := os.MkdirAll(filepath.Join(lock, "123"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	readStats620(t, s, "/api/stats?range=today", 503, "unavailable")
+	if err := os.RemoveAll(lock); err != nil {
+		t.Fatal(err)
+	}
+	readStats620(t, s, "/api/stats?range=today", 200, "ok")
+	writeFileT(t, macAliasesPath(dir), "{")
+	readStats620(t, s, "/api/stats?range=today&mac="+mac, 503, "unavailable")
+	readStats620(t, s, "/api/online_hours", 503, "unavailable")
+	readStats620(t, s, "/api/stats?range=today", 200, "ok")
+}
+
+func TestStatsInput620ArchivedIntervals(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 10, 20, 13, 0, 0, 0, time.UTC)
+	const row = `{"date":"2026-10-19","mac":"aa:bb:cc:dd:ee:01","rx":0,"tx":0`
+	for _, tc := range []struct {
+		flags            string
+		sampled, partial bool
+	}{{"", true, false}, {`,"sampled":false`, false, false}, {`,"sampled":false,"partial":true`, false, true}, {`,"partial":true`, true, true}} {
+		writeFileT(t, filepath.Join(dir, "data/stats_daily.jsonl"), row+tc.flags+"}\n")
+		days, bad, err := readLegacyStats(t.Context(), dir, "week", "", now)
+		if err != nil || bad != tc.partial || len(days) != 7 || days[5].Sampled != tc.sampled {
+			t.Errorf("归档标志 %q 错误 %v/%t/%v", tc.flags, err, bad, days)
+		}
+	}
+}

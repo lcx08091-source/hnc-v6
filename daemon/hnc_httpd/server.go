@@ -1153,6 +1153,9 @@ func asString(v interface{}) string {
 // toInt64 · JSON 数字 (encoding/json 解出 float64) → int64
 func toInt64(v interface{}) (int64, bool) {
 	switch x := v.(type) {
+	case json.Number:
+		n, err := x.Int64()
+		return n, err == nil
 	case float64:
 		return int64(x), true
 	case int64:

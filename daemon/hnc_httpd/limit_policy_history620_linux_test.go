@@ -152,3 +152,102 @@ func TestPolicyHistory620BadRowsAndOverflow(t *testing.T) {
 	}
 	checkMonth620(t, f, 200, "partial", 80, 20)
 }
+
+func TestPolicyHistory620Midnight(t *testing.T) {
+	for _, period := range []string{"daily", "monthly"} {
+		for _, stale := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/stale%v", period, stale), func(t *testing.T) {
+				mono := fakeMono(t)
+				base := at(28, 23, 59).Add(time.Second)
+				if period == "monthly" {
+					base = at(30, 23, 59).Add(time.Second)
+				}
+				f := newFixture(t)
+				f.rules[tMAC] = limitRule{DownKbit: 10000, UpKbit: 5000}
+				f.writeRules()
+				f.writeDevices(map[string][2]int64{tMAC: {0, 0}})
+				if v := f.c.actionQuotaSet(map[string]string{"mac": tMAC, period + "_gb": "0.001", "action": "throttle"}); !v.OK {
+					t.Fatal(v)
+				}
+				path := filepath.Join(f.dir, "data", "dpi_history", "stats."+base.UTC().Format("20060102")+".jsonl")
+				writeFileT(t, path, usageRow620(base, tMAC, 2<<20, 0))
+				f.tickExpect(base, 1, "上期真实超额")
+				dev := filepath.Join(f.dir, "data", "devices.json")
+				for _, online := range []bool{false, true} {
+					now := base.Add(80 * time.Second)
+					if online {
+						now = now.Add(time.Minute)
+					}
+					sample := now.Add(-time.Second)
+					if stale && !online {
+						sample = base.Add(57 * time.Second)
+					}
+					writeFileT(t, dev, fmt.Sprintf(`{"%s":{"ip":"192.168.43.10","last_seen":%d,"online":%t,"rx_bytes":%d,"tx_bytes":0}}`, tMAC, sample.Unix(), online, 2<<20))
+					if err := os.Chtimes(dev, sample, sample); err != nil {
+						t.Fatal(err)
+					}
+					*mono = time.Hour + now.Sub(base)
+					f.c.tick(now)
+					_, q := hnc04View(t, f.c, tMAC)
+					if (q["state"] == "exceeded") == stale {
+						t.Errorf("时刻 %v 采样 %v 误判 %+v", now, sample, q)
+					}
+					if stale && q["used_today"] != uint64(0) {
+						t.Error("前一日增量算入新日")
+					}
+					if period == "daily" && q["used_month"] != uint64(2<<20) {
+						t.Errorf("日切换丢失月增量 %v", q["used_month"])
+					}
+				}
+				want := 1000
+				if stale {
+					want = 10000
+				}
+				if got := f.rules[tMAC].DownKbit; got != want {
+					t.Errorf("重连后实际 %d 目标 %d", got, want)
+				}
+			})
+		}
+	}
+}
+
+func TestPolicyHistory620OldStateDuringDamage(t *testing.T) {
+	now := nowBase()
+	f, path := quotaInput620(t, now)
+	writeFileT(t, path, usageRow620(now, tMAC, 1700000000, 20))
+	f.tickExpect(now, 1, "先确认当期配额已执行")
+	raw, err := os.ReadFile(f.c.statePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old ctlStateFile
+	if err = json.Unmarshal(raw, &old); err != nil {
+		t.Fatal(err)
+	}
+	st := old.Devices[tMAC]
+	st.Usage.HistDay, st.Usage.HistMonthRx, st.Usage.HistMonthTx = 0, 0, 0
+	b, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFileT(t, f.c.statePath(), string(b))
+	writeFileT(t, path, "{\n")
+	f.newCtl()
+	f.tickExpect(now.Add(time.Minute), 0, "旧状态缺少下限且当期历史文件暂不可读")
+	_, q := hnc04View(t, f.c, tMAC)
+	if !f.rules[tMAC].Blocked || q["history_status"] != "unavailable" || q["preserved"] != true {
+		t.Fatalf("历史不可用未说明保留原因 %+v", q)
+	}
+	writeFileT(t, path, usageRow620(now, tMAC, 10, 20))
+	f.tickExpect(now.Add(2*time.Minute), 1, "恢复后按核实的当期用量重新判断")
+}
+
+func TestPolicyHistory620RealZero(t *testing.T) {
+	now := nowBase()
+	f, _ := quotaInput620(t, now)
+	f.tickExpect(now, 0, "首条只建立基线")
+	checkMonth620(t, f, 200, "empty", 0, 0)
+	f.writeDevices(map[string][2]int64{tMAC: {0, 0}})
+	f.tickExpect(now.Add(time.Minute), 0, "同周期再次测得零增长")
+	checkMonth620(t, f, 200, "ok", 0, 0)
+}

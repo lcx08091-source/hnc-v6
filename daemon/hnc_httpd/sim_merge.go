@@ -640,22 +640,30 @@ func simLimitInfos(hncDir string, now, periodStart time.Time) map[string]simLimi
 	if len(views) == 0 {
 		return nil
 	}
-	today := localDayStart(now)
 	out := make(map[string]simLimitInfo, len(views))
 	for i := range views {
 		v := &views[i]
 		day := v.Down + v.Up
-		mon := day
-		for t := periodStart; t.Before(today); t = t.AddDate(0, 0, 1) {
-			rx, tx := simEstDayBytes(v, seed, t)
-			mon += uint64(rx + tx)
-		}
+		rx, tx := simPeriodBytes(v, seed, periodStart, now)
+		mon := rx + tx
 		out[v.D.MAC] = simLimitInfo{
 			Base: limitRule{DownKbit: mbpsToKbit(v.D.LimitDownMbps), UpKbit: mbpsToKbit(v.D.LimitUpMbps), Blocked: v.D.Blocked},
 			Day:  day, Month: mon,
 		}
 	}
 	return out
+}
+
+// 配额视图和本期用量共用计费日、逐日估算及取整规则。
+func simPeriodBytes(v *simView, seed int64, start, now time.Time) (uint64, uint64) {
+	rx, tx := v.Down, v.Up
+	today := localDayStart(now)
+	for t := start; t.Before(today); t = t.AddDate(0, 0, 1) {
+		r, u := simEstDayBytes(v, seed, t)
+		rx += uint64(r)
+		tx += uint64(u)
+	}
+	return rx, tx
 }
 
 // simEstDayBytes 过去某一天的估算字节(基准速率 × 作息均值 × 1 天 × 日波动); 被拉黑/离线的设备 0
@@ -710,8 +718,7 @@ func (s *server) simHistRows(fromTs, toTs int64, macFilter string) []histRow {
 
 // simMergeUsageMonth /api/usage_month: 今日累计 + 本月此前每天的估算(基准速率 × 作息均值 × 1 天 × 日波动)。
 // 不改动缓存里的原 map, 开启时返回拷贝。
-func (s *server) simMergeUsageMonth(out map[string]interface{}) map[string]interface{} {
-	now := time.Now()
+func (s *server) simMergeUsageMonth(out map[string]interface{}, now, start time.Time) map[string]interface{} {
 	views, seed := s.simViews(now)
 	if len(views) == 0 {
 		return out
@@ -722,12 +729,7 @@ func (s *server) simMergeUsageMonth(out map[string]interface{}) map[string]inter
 	}
 	for i := range views {
 		v := &views[i]
-		rx, tx := float64(v.Down), float64(v.Up)
-		for day := 1; day < now.Day(); day++ {
-			r, t := simEstDayBytes(v, seed, time.Date(now.Year(), now.Month(), day, 0, 0, 0, 0, now.Location()))
-			rx += r
-			tx += t
-		}
+		rx, tx := simPeriodBytes(v, seed, start, now)
 		devs[v.D.MAC] = map[string]interface{}{"rx": uint64(rx), "tx": uint64(tx), "sim": true}
 	}
 	cp := make(map[string]interface{}, len(out)+1)
@@ -735,6 +737,9 @@ func (s *server) simMergeUsageMonth(out map[string]interface{}) map[string]inter
 		cp[k] = val
 	}
 	cp["devices"] = devs
+	if cp["data_status"] == "empty" {
+		cp["data_status"] = "ok"
+	}
 	return cp
 }
 

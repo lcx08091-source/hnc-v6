@@ -13,7 +13,9 @@ package main
 // 读失败不缓存 (文件可能只是暂时缺失, 如 hotspotd 启动窗口)。
 
 import (
+	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,6 +24,7 @@ import (
 )
 
 type jsonCacheEntry struct {
+	exact   bool
 	file    os.FileInfo
 	modTime time.Time
 	size    int64
@@ -99,48 +102,61 @@ func decodeCachedJSON(path string, data []byte) (any, error) {
 
 // read 返回 path 解析后的 JSON。先核验文件类型，不能命中软链指向的同一 inode。
 func (c *jsonFileCache) read(path string) (interface{}, error) {
+	v, _, err := c.readSnapshot(path, false)
+	return v, err
+}
+
+// 计费读者需要原始整数精度，以及与这些字节对应的同一份文件时间。
+// 其余调用方继续使用原有 float64 类型，不能互相复用解码结果。
+func (c *jsonFileCache) readSnapshot(path string, exact bool) (any, os.FileInfo, error) {
 	limit := statusJSONLimit(path)
-	if c == nil {
-		data, err := readStatusFile(path, limit)
-		if err != nil {
-			return nil, err
-		}
-		return decodeCachedJSON(path, data)
-	}
 	st, err := statusFileInfo(path, limit)
 	if err != nil {
 		c.Invalidate(path)
-		return nil, err
+		return nil, nil, err
 	}
-	c.mu.Lock()
-	e, ok := c.entries[path]
-	c.mu.Unlock()
-	if ok && sameStatusFile(e.file, st) {
-		return e.val, nil
+	if c != nil {
+		c.mu.Lock()
+		e, ok := c.entries[path]
+		c.mu.Unlock()
+		if ok && e.exact == exact && sameStatusFile(e.file, st) {
+			return e.val, st, nil
+		}
 	}
-
 	data, _, err := readRegularSnapshot(path, st, limit)
 	if err != nil {
 		c.Invalidate(path)
-		return nil, err
+		return nil, nil, err
 	}
-	v, err := decodeCachedJSON(path, data)
+	var v any
+	if exact {
+		if !jsontext.Value(data).IsValid() {
+			c.Invalidate(path)
+			return nil, nil, os.ErrInvalid
+		}
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.UseNumber()
+		err = dec.Decode(&v)
+	} else {
+		v, err = decodeCachedJSON(path, data)
+	}
 	if err != nil {
 		c.Invalidate(path)
-		return nil, err
+		return nil, nil, err
 	}
-	// 读取过程中发布了下一代时，这份完整旧快照可以返回，但不写入缓存。
-	// 若路径消失或已变成异常文件，则不能再把缓存内容暴露给只读指标。
+	if c == nil {
+		return v, st, nil
+	}
+	// 读取中发布了下一代时，可以返回完整旧快照但不再缓存。
 	st2, err := statusFileInfo(path, limit)
 	if err != nil {
 		c.Invalidate(path)
-		return nil, err
+		return nil, nil, err
 	}
-	if !sameStatusFile(st, st2) {
-		return v, nil
+	if sameStatusFile(st, st2) {
+		c.mu.Lock()
+		c.entries[path] = jsonCacheEntry{file: st, modTime: st.ModTime(), size: st.Size(), val: v, exact: exact}
+		c.mu.Unlock()
 	}
-	c.mu.Lock()
-	c.entries[path] = jsonCacheEntry{file: st, modTime: st.ModTime(), size: st.Size(), val: v}
-	c.mu.Unlock()
-	return v, nil
+	return v, st, nil
 }

@@ -361,13 +361,15 @@ func limitSkipMAC(mac string) bool { return strings.HasPrefix(strings.ToLower(ma
 // ── 用量累加(计数器差分, 处理复位) ──────────────────────────
 
 type usageAcc struct {
-	HavePrev   bool   `json:"have_prev"`
-	PrevRx     int64  `json:"prev_rx"`
-	PrevTx     int64  `json:"prev_tx"`
-	DayKey     string `json:"day_key"`
-	DayBytes   uint64 `json:"day_bytes"`
-	MonthKey   string `json:"month_key"`
-	MonthBytes uint64 `json:"month_bytes"`
+	HavePrev      bool   `json:"have_prev"`
+	PrevSampleNS  int64  `json:"prev_sample_ns,omitempty"`
+	MonthMeasured bool   `json:"month_measured,omitempty"`
+	PrevRx        int64  `json:"prev_rx"`
+	PrevTx        int64  `json:"prev_tx"`
+	DayKey        string `json:"day_key"`
+	DayBytes      uint64 `json:"day_bytes"`
+	MonthKey      string `json:"month_key"`
+	MonthBytes    uint64 `json:"month_bytes"`
 	// v5.26 T4: 月度 rx/tx 拆分, /api/usage_month 用。加字段不改旧字段:
 	// 旧状态文件没有这两项时为 0(过渡月拆分缺失, MonthUsageSplit 会把
 	// 合计记到 rx 上); MonthBytes 仍是配额判定的唯一口径。
@@ -392,16 +394,27 @@ func (u *usageAcc) rollover(dayKey, monthKey string) {
 	if u.MonthKey != monthKey {
 		u.MonthKey, u.MonthBytes, u.MonthRx, u.MonthTx = monthKey, 0, 0, 0
 		u.HistMonthRx, u.HistMonthTx = 0, 0
+		u.MonthMeasured = false
 	}
 }
 
 // add 喂入一次累计计数器读数。首次只建基线; 计数器回退视为复位, 复位后
 // 新增 = 当前值。
 func (u *usageAcc) add(rx, tx int64, dayKey, monthKey string) {
+	u.addObserved(rx, tx, dayKey, monthKey, true, true, 0)
+}
+
+// 应用发生在零点前、读取发生在零点后时，旧快照只更新基线。
+// 正常跨日的首次新样本仍按原口径结算；跨日但未跨月时不丢本月增量。
+func (u *usageAcc) addObserved(rx, tx int64, dayKey, monthKey string, dayValid, monthValid bool, stamp int64) {
 	u.rollover(dayKey, monthKey)
 	if rx < 0 || tx < 0 {
 		return
 	}
+	if u.HavePrev && stamp != 0 && stamp == u.PrevSampleNS && rx == u.PrevRx && tx == u.PrevTx {
+		return
+	}
+	u.PrevSampleNS = stamp
 	if !u.HavePrev {
 		u.HavePrev, u.PrevRx, u.PrevTx = true, rx, tx
 		return
@@ -414,10 +427,16 @@ func (u *usageAcc) add(rx, tx int64, dayKey, monthKey string) {
 	}
 	drx, dtx := d(rx, u.PrevRx), d(tx, u.PrevTx)
 	u.PrevRx, u.PrevTx = rx, tx
-	u.DayBytes += drx + dtx
-	u.MonthBytes += drx + dtx
-	u.MonthRx += drx
-	u.MonthTx += dtx
+	delta := drx + dtx
+	if dayValid && delta <= math.MaxUint64-u.DayBytes {
+		u.DayBytes += delta
+	}
+	if monthValid && delta <= math.MaxUint64-u.MonthBytes && drx <= math.MaxUint64-u.MonthRx && dtx <= math.MaxUint64-u.MonthTx {
+		u.MonthMeasured = true
+		u.MonthBytes += delta
+		u.MonthRx += drx
+		u.MonthTx += dtx
+	}
 }
 
 // ── 控制器 ────────────────────────────────────────────────────
@@ -465,9 +484,11 @@ type limitView struct {
 }
 
 type devObs struct {
-	online bool
-	rx, tx int64
-	hasCnt bool
+	fileStamp int64
+	observed  int64
+	online    bool
+	rx, tx    int64
+	hasCnt    bool
 }
 
 type limitCtl struct {
@@ -781,19 +802,15 @@ func (c *limitCtl) Loop(stop <-chan struct{}) {
 // 过期的地址均不能触发限速补挂。历史计数器仍可用于增量结算。
 func (c *limitCtl) readDevices(useCache bool, now time.Time) (map[string]devObs, bool) {
 	path := filepath.Join(c.hncDir, "data", "devices.json")
-	var root map[string]interface{}
-	if useCache && c.jsonCache != nil {
-		raw, err := c.jsonCache.read(path)
-		if err != nil {
-			return nil, false
-		}
-		root, _ = raw.(map[string]interface{})
-	} else {
-		b, err := readStatusFile(path, statusDevicesMaxBytes)
-		if err != nil || json.Unmarshal(b, &root) != nil {
-			return nil, false
-		}
+	var cache *jsonFileCache
+	if useCache {
+		cache = c.jsonCache
 	}
+	raw, st, err := cache.readSnapshot(path, true)
+	if err != nil {
+		return nil, false
+	}
+	root, _ := raw.(map[string]any)
 	if root == nil {
 		return nil, false
 	}
@@ -810,6 +827,13 @@ func (c *limitCtl) readDevices(useCache bool, now time.Time) (map[string]devObs,
 		tx, ok2 := toInt64(d["tx_bytes"])
 		if ok1 && ok2 && rx >= 0 && tx >= 0 {
 			o.rx, o.tx, o.hasCnt = rx, tx, true
+			stamp := st.ModTime()
+			o.fileStamp = stamp.UnixNano()
+			// 旧版没有 last_seen 时沿用原口径。只有两个证据均早于周期
+			// 才判为旧记录，不能单凭设备曾经离线就忽略实际新增计数。
+			if seen, ok := toInt64(d["last_seen"]); ok && seen > 0 && stamp.Unix() > 0 {
+				o.observed = max(seen, stamp.Unix())
+			}
 		}
 		out[strings.ToLower(mac)] = o
 	}
@@ -1097,8 +1121,9 @@ func (c *limitCtl) tick(now time.Time) {
 				dsRec.LastSeen = now.Unix()
 			}
 			before := dsRec.Usage
-			dsRec.Usage.add(o.rx, o.tx, dayKey, monKey) // 用量按 limitStatePersist 周期落盘
+			dsRec.Usage.addObserved(o.rx, o.tx, dayKey, monKey, o.observed == 0 || o.observed >= ds.Unix(), o.observed == 0 || o.observed >= ms.Unix(), o.fileStamp)
 			if dsRec.Usage != before {
+				c.histRevision++
 				c.usageDirty = true
 			}
 		}
@@ -1184,7 +1209,21 @@ func (c *limitCtl) tick(now time.Time) {
 			usedMon = histMonBytes
 		}
 		qState, exceeded, period := evalQuota(q, usedDay, usedMon)
-		eff := effectiveRule(s.Base, quotaVerdictOf(q, exceeded), ws, now)
+		historyStatus, historyReason := "ok", ""
+		preserved := false
+		if q != nil && !sim && (q.DailyGB > 0 && c.histDayIssue || q.MonthlyGB > 0 && c.histIssue != "") {
+			historyStatus, historyReason = "unavailable", c.histIssue
+			if q.DailyGB > 0 && usedDay > 0 || q.MonthlyGB > 0 && usedMon > 0 {
+				historyStatus = "partial"
+			}
+			if !exceeded {
+				preserved = keepConfirmedQuota(s, q, dayKey, monKey, c.histDayIssue, now)
+				if preserved || qState == "ok" {
+					qState = "unknown"
+				}
+			}
+		}
+		eff := effectiveRule(s.Base, quotaVerdictOf(q, exceeded || preserved), ws, now)
 
 		if exceeded && !sim {
 			if n := c.maybeAlert(mac, s, q, period, dayKey, monKey, usedDay, usedMon, now); n != nil {
@@ -1218,13 +1257,14 @@ func (c *limitCtl) tick(now time.Time) {
 				"action":           q.Action,
 				"throttle_mbps":    q.ThrottleDownMbps,
 				"throttle_up_mbps": q.ThrottleUpMbps,
-				"used_today":       usedDay,
-				"used_month":       usedMon,
-				"state":            qState,
-				"exceeded_period":  period,
-				"triggered":        triggered,
-				"billing_day":      billingDay,
-				"month_start":      ms.Unix(),
+				"history_status":   historyStatus, "history_reason": historyReason, "preserved": preserved,
+				"used_today":      usedDay,
+				"used_month":      usedMon,
+				"state":           qState,
+				"exceeded_period": period,
+				"triggered":       triggered,
+				"billing_day":     billingDay,
+				"month_start":     ms.Unix(),
 			}
 		}
 		if len(ws) > 0 {
