@@ -188,6 +188,15 @@ func offlineSimpleRule(row map[string]any) bool {
 			if _, ok := v.(string); !ok {
 				return false
 			}
+		// 关闭弱网及移出黑名单后，旧写者仍可留下明确为空的附属字段。
+		case "delay_apply_mode":
+			if v != "none" {
+				return false
+			}
+		case "blocked_ip":
+			if v != "" {
+				return false
+			}
 		case "last_seen_persist":
 			t, ok := v.(json.Number)
 			if !ok || len(t) != 10 || displayedRuleTime(t, time.Now().Unix()) == 0 {

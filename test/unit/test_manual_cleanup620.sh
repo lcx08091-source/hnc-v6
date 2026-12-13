@@ -60,3 +60,30 @@ for mode in no_args old_cli missing wrong_sha changed_name malformed_plan blocke
     esac
     mock_teardown
 done
+
+# 已撤销 HNC 的旧队列，在 JSON 锁里提交前独立配置换代。四条路径均不得丢失原规则。
+for mode in limit_policies app_controls conn_blocks tc_delay; do
+    ttl_start "手动清理提交前新增独立控制时保留重放凭据 $mode"
+    ttl_seed 30 "$ttl_old"
+    mv "$ttl_dir/bin/hnc_json" "$ttl_dir/bin/real_json"
+    echo "$mode" > "$ttl_dir/fixture"
+    cat > "$ttl_dir/bin/hnc_json" <<'RACE'
+if [ "$1" = del-device ]; then
+    item=$(cat "$HNC_DIR/fixture")
+    case "$item" in
+        tc_delay) echo 'wlan2 - 100 0 0 pending' > "$HNC_DIR/run/tc_delay_7" ;;
+        limit_policies) printf '{"devices":{"%s":{"quota":{"action":"block","daily_gb":1}}}}\n' "$3" > "$HNC_DIR/data/limit_policies.json" ;;
+        app_controls) printf '{"category_blocks":[{"mac":"%s","category":"game"}]}\n' "$3" > "$HNC_DIR/data/app_controls.json" ;;
+        conn_blocks) printf '{"items":[{"mac":"%s","kind":"ip","value":"192.0.2.9"}]}\n' "$3" > "$HNC_DIR/data/conn_blocks.json" ;;
+    esac
+fi
+exec sh "$HNC_DIR/bin/real_json" "$@"
+RACE
+    fault=
+    digest=$(sha256sum < "$ttl_rules")
+    manual_run --confirmed-offline-v1 "$(printf '%.64s' "$digest")" "$ttl_mac"
+    assert_eq 14 "$ttl_rc" "$(cat "$ttl_dir/logs/cleanup_stale.log")" &&
+        assert_file_exists "$ttl_work" && assert_file_exists "$ttl_dir/unmark" &&
+        assert_eq "$(cat "$ttl_dir/seed")" "$(cat "$ttl_rules")" && test_pass
+    mock_teardown
+done

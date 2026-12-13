@@ -259,3 +259,15 @@ func TestManualCleanup620Unverified(t *testing.T) {
 		})
 	}
 }
+
+func TestManualCleanup620ClearedFields(t *testing.T) {
+	f := newCleanupFixture(t)
+	// 设备曾开启弱网及封禁。撤销后写者会保留以下确定为空的字段。
+	f.write("data/rules.json", strings.Replace(f.read("data/rules.json"), `"mark_id":7,`,
+		`"blocked_ip":"","delay_apply_mode":"none","delay_enabled":false,"delay_ms":0,"jitter_ms":0,"loss_pct":0,"delay_pending_sync":false,"sqm_enabled":false,"mark_id":7,`, 1))
+	rev, _ := f.get()
+	d := f.verified(f.post(rev, cleanC, "1"))
+	if d.RulesRemoved != 1 || d.Removed != 1 || d.Hidden[0] != cleanC {
+		t.Fatal(d)
+	}
+}
