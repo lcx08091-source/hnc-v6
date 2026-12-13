@@ -26,9 +26,10 @@ function modeSuffix(kind, d) {
   return ' · 目标';
 }
 function badges(d) {
-  if (S.devicesStale || S.rulesStale) return '<span class="badge b-warn">缓存</span>';
   var b = '';
   if (d.sim) b += '<span class="badge b-sim" title="模拟环境里的虚构设备，操作不会碰 tc / iptables">模拟</span>';
+  // 缓存只遮蔽可能过期的状态，始终保留模拟身份。
+  if (S.devicesStale || S.rulesStale) return b + '<span class="badge b-warn">缓存</span>';
   if (d.blocked) b += '<span class="badge b-red">列入黑名单</span>';
   else if (!d.online) b += '<span class="badge b-gray">离线</span>';
   if (typeof isUsbTetherIface === 'function' && isUsbTetherIface(d.iface)) {

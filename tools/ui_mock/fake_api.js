@@ -4769,6 +4769,8 @@
   var st = document.createElement('style');
   st.textContent = '#mode-pill.sample{display:inline-block!important;color:var(--orange,#FF9500);background:color-mix(in srgb,var(--orange,#FF9500) 14%,transparent);' +
     'box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--orange,#FF9500) 35%,transparent);position:relative;z-index:1;transition:opacity .15s ease}' +
+    // 生产端有信号时会隐藏窄屏模式标签。预览首屏仍需明确数据为演示。
+    '@media(max-width:460px){.header #sig-pill:not([hidden]) + #mode-pill.sample{display:inline-block!important;padding:4px 5px;font-size:10px;flex:0 0 auto}}' +
     '[data-style="apple"] .header #mode-pill.sample{opacity:calc(1 - var(--st,0))}' +
     '.header.hs-on #mode-pill.sample{opacity:0!important;pointer-events:none!important}';
   (document.head || document.documentElement).appendChild(st);

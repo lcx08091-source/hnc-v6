@@ -62,7 +62,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     // 走界面自带的「减少动态效果」模式, 动画直接到终点, 截图也更稳定(视觉样式不变)
     const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, colorScheme: scheme, reducedMotion: 'reduce', isMobile: true, hasTouch: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai' });
     // 截图稳定: 关掉自动降级探测(无头浏览器帧率不准, 否则会把液态玻璃自动简化掉)
-    await ctx.addInitScript(() => { try { if (localStorage.getItem('hnc6.lowfx') == null) localStorage.setItem('hnc6.lowfx', '0'); } catch (_) {} });
+    // 预览在未写偏好时默认浅色。明确选择跟随系统，逐屏核对实际渲染的模式。
+    await ctx.addInitScript(() => {
+      localStorage.setItem('hnc6.theme', 'auto');
+      localStorage.setItem('hnc6.lowfx', '0');
+    });
     const page = await ctx.newPage();
     await page.route('**/*', route => route.request().url() === fileUrl
       ? route.fulfill({ path: pageFile, contentType: 'text/html; charset=utf-8' })
@@ -74,6 +78,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
     let n = 0;
     const shot = async (name) => {
+      const used = await page.evaluate(() => document.documentElement.dataset.theme);
+      if (used !== scheme) problems.push(tag(name + ' 实际主题为 ' + used));
       const f = path.join(shots, scheme + '-' + String(++n).padStart(2, '0') + '-' + name + '.png');
       await page.screenshot({ path: f }); shotList.push(f);
     };
@@ -128,6 +134,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         return p && p.textContent === '演示数据' && document.querySelectorAll('#dev-list .dev').length >= 5 && parseFloat((document.getElementById('h-dn') || {}).textContent) > 0;
       }, null, { timeout: 15000 });
       await settle(1800);
+
+      if (!await page.locator('#mode-pill').isVisible()) problems.push(tag('首屏演示数据标识不可见'));
 
       // ── 设备 ──
       await scrollShots('devices', 5);
