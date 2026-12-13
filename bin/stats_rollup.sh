@@ -12,12 +12,82 @@
 # 1. 从 raw 里筛出 target_date 的所有行,按 MAC 分组,时间排序
 # 2. 对每个 MAC: 当天 delta = max(0, cur - prev) 的累加
 #    其中 prev:
-#      - 第一个采样点: prev = 0(当天没历史 → 从 0 算起,保守估计低于真值)
+#      - 第一个采样点: 有跨日基线就计算差值，无基线时仅记为起点
 #      - 之后的采样点: prev = 上一条的 cur
 #      - 跳变(cur < prev): delta = 0,prev 更新为 cur(从新累计起点继续)
 # 3. 每 MAC 输出一行 {"date":"YYYY-MM-DD","mac":"..","rx":N,"tx":N,"name":".."} 到 daily
 # 4. 清理 raw: 保留 < 48 小时内的采样点,删掉更早的(给下次 rollup 留安全边界)
 # 5. 清理 daily: 保留最近 90 天
+
+# 两个写入器共用同一锁。函数段被采样器加载时不执行归档或设置任何全局变量。
+_stats_file() {
+    local path=$1 info
+    [ ! -L "$path" ] || return 1
+    [ -e "$path" ] || return 0
+    [ -f "$path" ] && [ -r "$path" ] || return 1
+    info=$(stat -c '%h:%s' "$path") || return 1
+    [ "${info%%:*}" = 1 ] || return 1
+    [ -z "${2:-}" ] || [ "${info#*:}" -le "$2" ]
+}
+
+_stats_prepare() {
+    local path
+    umask 077
+    for path in "$HNC_DIR" "$HNC_DIR/data" "$HNC_DIR/run" "$HNC_DIR/logs"; do
+        [ ! -L "$path" ] && { [ -d "$path" ] || mkdir -p "$path"; } || return 1
+    done
+    _stats_file "$LOG" && _stats_file "$RAW_FILE" && _stats_file "$DEVICES_FILE" 4194304 &&
+        _stats_file "$HNC_DIR/data/clock_hwm" 32 && _stats_file "$HNC_DIR/run/stats_raw.lock"
+}
+
+# 新版始终用原子 mkdir 互斥，即使两个写入器看到的 PATH 不同也能串行。
+# 子目录名是持有者 PID；只回收死亡持有者的空目录，严禁解锁未知对象。
+_stats_owned() {
+    [ -n "${_sr_dir:-}" ] && [ ! -L "$_sr_dir" ] || return 1
+    set -- "$_sr_dir"/*
+    [ "$#" = 1 ] && [ "$1" = "$_sr_dir/$$" ] && [ ! -L "$1" ] && [ -d "$1" ]
+}
+
+_stats_unlock() {
+    if [ "${_sr_fd:-0}" = 1 ]; then exec 8>&-; _sr_fd=0; fi
+    [ -n "${_sr_dir:-}" ] || return 0
+    [ ! -L "$_sr_dir" ] && rmdir "$_sr_dir/$$" && rmdir "$_sr_dir" || return 1
+    _sr_dir=
+}
+
+_stats_lock() {
+    local lock="$HNC_DIR/run/stats_raw.lock" dir="$HNC_DIR/run/stats_raw.lock.d" pid mtime now
+    _stats_file "$lock" && [ ! -L "$dir" ] || return 1
+    if ! mkdir "$dir" 2>/dev/null; then
+        [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+        set -- "$dir"/*
+        [ "$#" = 1 ] && [ ! -L "$1" ] || return 1
+        if [ -d "$1" ]; then
+            pid=${1##*/}
+            case "$pid" in ''|0*|*[!0-9]*|??????????*) return 1 ;; esac
+            if [ -d "/proc/$pid" ] || kill -0 "$pid" 2>/dev/null; then return 1; fi
+            rmdir "$1" 2>/dev/null || return 1
+        else
+            # 进程可能刚创建目录就被杀死，给写入持有者标记留出保护期。
+            mtime=$(stat -c %Y "$dir") && now=$(date +%s) &&
+                [ "$((now-mtime))" -gt 25 ] || return 1
+        fi
+        rmdir "$dir" 2>/dev/null && mkdir "$dir" 2>/dev/null || return 1
+    fi
+    mkdir "$dir/$$" 2>/dev/null || return 1
+    _sr_dir=$dir
+    _stats_owned || return 1
+    # 兼容仍在运行的旧版。工具存在但失败或被占用时拒绝无锁写入。
+    if command -v flock >/dev/null 2>&1; then
+        exec 8>>"$lock"
+        _sr_fd=1
+        flock -n -x 8 8>&8 2>/dev/null || return 1
+    fi
+}
+
+if [ "${_stats_load_only:-}" = "$$" ]; then return 0; fi
+_sr_dir=
+_sr_fd=0
 
 HNC_DIR=${HNC_DIR:-/data/local/hnc}
 
@@ -103,6 +173,11 @@ uint_gt() {
     awk 'BEGIN { exit !(ARGV[1] > ARGV[2]) }' "$_ug_a" "$_ug_b"
 }
 
+_stats_prepare && _stats_file "$DAILY_FILE" && _stats_file "$NAMES_FILE" 4194304 || exit 1
+for window in "$RAW_RETAIN_HOURS" "$DAILY_RETAIN_DAYS" "${BACKUP_RETAIN_DAYS:-7}"; do
+    case "$window" in ''|*[!0-9]*) log "ERROR: invalid retention"; exit 1 ;; esac
+done
+
 # v5.20: 时钟不可信时整轮跳过 —— raw/daily 保留期清理用当前时间算截止点(跑到
 # 未来的时钟会把历史全删), .backup-YYYYMMDD 也会用错的日期。见 hnc_clock.sh。
 if [ -f "$HNC_DIR/bin/hnc_clock.sh" ]; then
@@ -129,35 +204,25 @@ if ! printf '%s' "$TARGET_DATE" | grep -Eq '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[1
     exit 1
 fi
 
-# v4.0 Patch 1.6: raw 缺失时只跳过 stats 聚合,logs 备份仍要跑
+WORK=""
+_rollup_cleanup() {
+    if [ -n "$WORK" ] && [ -d "$WORK" ] && [ ! -L "$WORK" ]; then
+        rm -f "$WORK/names" "$WORK/agg" "$WORK/raw" "$WORK/daily"
+        rmdir "$WORK"
+    fi
+    _stats_unlock
+}
+trap _rollup_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+# 从第一次读取 raw 起覆盖两个发布动作，防止并发日归档互相覆盖。
+_stats_lock || exit 11
+_stats_file "$RAW_FILE" && _stats_file "$DAILY_FILE" || exit 1
 if [ ! -f "$RAW_FILE" ]; then
     log "raw file missing, skipping stats rollup (logs backup will still run)"
-    SKIP_STATS=1
-fi
-
-MAC_NAMES_TMP=""
-AGG_TMP=""
-FILTER_TMP=""
-RAW_PRUNE_TMP=""
-DAILY_PRUNE_TMP=""
-_raw_locked=0
-_rollup_cleanup() {
-    if [ "${_raw_locked:-0}" = "1" ]; then
-        flock -u 8 8>&8 2>/dev/null || true
-        exec 8>&- 2>/dev/null || true
-        _raw_locked=0
-    fi
-    rm -f ${MAC_NAMES_TMP:+"$MAC_NAMES_TMP"} \
-          ${AGG_TMP:+"$AGG_TMP"} \
-          ${FILTER_TMP:+"$FILTER_TMP"} \
-          ${RAW_PRUNE_TMP:+"$RAW_PRUNE_TMP"} \
-          ${DAILY_PRUNE_TMP:+"$DAILY_PRUNE_TMP"} 2>/dev/null || true
-}
-trap '_rollup_cleanup' EXIT
-trap '_rollup_cleanup; trap - EXIT; exit 130' INT
-trap '_rollup_cleanup; trap - EXIT; exit 143' TERM
-
-if [ -z "$SKIP_STATS" ]; then
+else
+WORK=$(mktemp -d "$HNC_DIR/data/.stats.XXXXXX") || exit 1
 log "rollup for $TARGET_DATE"
 _raw_bytes=$(wc -c < "$RAW_FILE" 2>/dev/null | tr -dc '0-9')
 if uint_gt "${_raw_bytes:-0}" "2147483647"; then
@@ -167,9 +232,8 @@ fi
 # ═══════════════════════════════════════════════════════════════
 # 1. 先构建 MAC → name 映射(给输出的 daily 行加可读名, 识别 \" 与 \\ 转义)
 # ═══════════════════════════════════════════════════════════════
-MAC_NAMES_TMP="$HNC_DIR/run/rollup_names.$$"
-mkdir -p "$HNC_DIR/run" 2>/dev/null
-: > "$MAC_NAMES_TMP"
+MAC_NAMES_TMP="$WORK/names"
+: > "$MAC_NAMES_TMP" || exit 1
 
 # device_names.json (扁平 {"mac":"name",...}) — 识别 \" 等转义序列
 if [ -f "$NAMES_FILE" ]; then
@@ -234,7 +298,7 @@ if [ -f "$NAMES_FILE" ]; then
                 i = skip_val(i)
             }
         }
-    }' "$NAMES_FILE" >> "$MAC_NAMES_TMP" 2>/dev/null
+    }' "$NAMES_FILE" >> "$MAC_NAMES_TMP" 2>/dev/null || exit 1
 fi
 
 # devices.json hostname 兜底(不覆盖已有的 manual, 识别字符串转义与花括号嵌套)
@@ -328,7 +392,7 @@ if [ -f "$DEVICES_FILE" ]; then
             }
             i = ve
         }
-    }' "$DEVICES_FILE" >> "$MAC_NAMES_TMP" 2>/dev/null
+    }' "$DEVICES_FILE" >> "$MAC_NAMES_TMP" 2>/dev/null || exit 1
 fi
 
 # ═══════════════════════════════════════════════════════════════
@@ -347,7 +411,7 @@ if [ -z "$DATE_START" ] || [ "$DATE_START" = "0" ]; then
     exit 1
 fi
 
-AGG_TMP="$HNC_DIR/run/rollup_agg.$$"
+AGG_TMP="$WORK/agg"
 awk -v ds="$DATE_START" -v de="$DATE_END" -v target="$TARGET_DATE" \
     -v namesfile="$MAC_NAMES_TMP" '
 BEGIN {
@@ -413,100 +477,47 @@ END {
         printf "{\"date\":\"%s\",\"mac\":\"%s\",\"rx\":%.0f,\"tx\":%.0f,\"name\":\"%s\"}\n", \
             target, mac, rx, tx, name
     }
-}' "$RAW_FILE" > "$AGG_TMP"
+}' "$RAW_FILE" > "$AGG_TMP" || { log "ERROR: rollup read or aggregation failed"; exit 1; }
 
 agg_count=$(wc -l < "$AGG_TMP" 2>/dev/null | tr -d ' ')
 log "aggregated $agg_count device-days for $TARGET_DATE"
 
 # ═══════════════════════════════════════════════════════════════
-# 3. Append 到 daily,但先去重(可能之前已经跑过同一天的 rollup)
-# ═══════════════════════════════════════════════════════════════
-if [ -s "$AGG_TMP" ]; then
-    if [ -f "$DAILY_FILE" ]; then
-        FILTER_TMP="${DAILY_FILE}.filter.$$"
-        grep -Fv "\"date\":\"$TARGET_DATE\"" "$DAILY_FILE" > "$FILTER_TMP" 2>/dev/null
-        _grc=$?
-        if [ "$_grc" -le 1 ] && cat "$AGG_TMP" >> "$FILTER_TMP" 2>/dev/null && mv -f "$FILTER_TMP" "$DAILY_FILE"; then
-            FILTER_TMP=""
-        else
-            log "ERROR: failed to update $DAILY_FILE (grep_rc=$_grc), keeping existing file"
-            rm -f "$FILTER_TMP" 2>/dev/null || true
-            FILTER_TMP=""
-            exit 1
-        fi
-    else
-        FILTER_TMP="${DAILY_FILE}.new.$$"
-        if cp "$AGG_TMP" "$FILTER_TMP" 2>/dev/null && mv -f "$FILTER_TMP" "$DAILY_FILE"; then
-            FILTER_TMP=""
-        else
-            log "ERROR: failed to create $DAILY_FILE"
-            rm -f "$FILTER_TMP" 2>/dev/null || true
-            FILTER_TMP=""
-            exit 1
-        fi
-    fi
-fi
-rm -f "$AGG_TMP" "$MAC_NAMES_TMP"
-AGG_TMP=""; MAC_NAMES_TMP=""
-
-# ═══════════════════════════════════════════════════════════════
-# 4. 清理 raw: 只保留最近 RAW_RETAIN_HOURS 小时 (与 stats_sample 追加共享 flock 互斥)
-# ═══════════════════════════════════════════════════════════════
-NOW_TS=$(date +%s 2>/dev/null || echo 0)
-CUTOFF=$(awk -v now="$NOW_TS" -v h="$RAW_RETAIN_HOURS" 'BEGIN { printf "%.0f\n", (now + 0) - (h + 0) * 3600 }')
-RAW_PRUNE_TMP="${RAW_FILE}.prune.$$"
-STATS_RAW_LOCK="$HNC_DIR/run/stats_raw.lock"
-_raw_locked=0
-if command -v flock >/dev/null 2>&1 && ( exec 8>"$STATS_RAW_LOCK" ) 2>/dev/null; then
-    exec 8>"$STATS_RAW_LOCK"
-    if flock -x 8 8>&8 2>/dev/null; then
-        _raw_locked=1
-    else
-        exec 8>&- 2>/dev/null || true
-    fi
-fi
-if awk -v cutoff="$CUTOFF" '
-BEGIN { cutoff = cutoff + 0 }
-{
-    if (match($0, /"ts"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+# 3. 先把两张表全部暂存到同一文件系统。任一读取或写入失败均不裁剪原始计数。
+NOW_TS=$(date +%s) || exit 1
+case "$NOW_TS" in ''|*[!0-9]*) exit 1 ;; esac
+CUTOFF=$(awk -v now="$NOW_TS" -v h="$RAW_RETAIN_HOURS" 'BEGIN { printf "%.0f\n", now - h * 3600 }') || exit 1
+awk -v cutoff="$CUTOFF" '
+    match($0, /"ts"[[:space:]]*:[[:space:]]*[0-9]+/) {
         s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", s)
-        if ((s + 0) >= cutoff) print
-    }
-}' "$RAW_FILE" > "$RAW_PRUNE_TMP" && mv -f "$RAW_PRUNE_TMP" "$RAW_FILE"; then
-    RAW_PRUNE_TMP=""
-fi
-if [ "$_raw_locked" = "1" ]; then
-    flock -u 8 8>&8 2>/dev/null || true
-    exec 8>&- 2>/dev/null || true
-    _raw_locked=0
-fi
+        if ((s + 0) >= cutoff + 0) print
+    }' "$RAW_FILE" > "$WORK/raw" || exit 1
 
+if [ -f "$DAILY_FILE" ] || [ -s "$AGG_TMP" ]; then
+    DAILY_CUTOFF_TS=$(awk -v now="$NOW_TS" -v d="$DAILY_RETAIN_DAYS" 'BEGIN { printf "%.0f\n", now - d * 86400 }') || exit 1
+    CUTOFF_DATE=$(date -d "@$DAILY_CUTOFF_TS" +%Y-%m-%d 2>/dev/null)
+    [ -n "$CUTOFF_DATE" ] || CUTOFF_DATE=$(epoch_to_ymd_posix "$DAILY_CUTOFF_TS") || exit 1
+    [ -n "$CUTOFF_DATE" ] || exit 1
+    set -- "$AGG_TMP"
+    [ ! -f "$DAILY_FILE" ] || set -- "$DAILY_FILE" "$AGG_TMP"
+    replace=""
+    [ ! -s "$AGG_TMP" ] || replace=$TARGET_DATE
+    awk -v cutoff="$CUTOFF_DATE" -v target="$replace" -v fresh="$AGG_TMP" '
+        match($0, /"date"[[:space:]]*:[[:space:]]*"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]"/) {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/.*:[[:space:]]*"/, "", s); sub(/"$/, "", s)
+            if (s >= cutoff && (s != target || FILENAME == fresh)) print
+        }' "$@" > "$WORK/daily" || exit 1
+    # 先发布 daily。若替换 raw 失败，原始计数仍在，下一轮可以按日期幂等重算。
+    _stats_owned && _stats_file "$DAILY_FILE" && mv -f "$WORK/daily" "$DAILY_FILE" || exit 1
+fi
+_stats_owned && _stats_file "$RAW_FILE" && mv -f "$WORK/raw" "$RAW_FILE" || exit 1
 raw_after=$(wc -l < "$RAW_FILE" 2>/dev/null | tr -d ' ')
 log "raw pruned: $raw_after lines remain (> $RAW_RETAIN_HOURS h)"
-
-# ═══════════════════════════════════════════════════════════════
-# 5. 清理 daily: 保留最近 DAILY_RETAIN_DAYS 天
-# ═══════════════════════════════════════════════════════════════
-if [ -f "$DAILY_FILE" ]; then
-    DAILY_CUTOFF_TS=$(awk -v now="$NOW_TS" -v d="$DAILY_RETAIN_DAYS" 'BEGIN { printf "%.0f\n", (now + 0) - (d + 0) * 86400 }')
-    CUTOFF_DATE=$(date -d "@$DAILY_CUTOFF_TS" +%Y-%m-%d 2>/dev/null)
-    [ -n "$CUTOFF_DATE" ] || CUTOFF_DATE=$(epoch_to_ymd_posix "$DAILY_CUTOFF_TS" 2>/dev/null)
-    if [ -n "$CUTOFF_DATE" ]; then
-        DAILY_PRUNE_TMP="${DAILY_FILE}.prune.$$"
-        if awk -v cutoff="$CUTOFF_DATE" '
-        {
-            if (match($0, /"date"[[:space:]]*:[[:space:]]*"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]"/)) {
-                s = substr($0, RSTART, RLENGTH)
-                sub(/.*:[[:space:]]*"/, "", s); sub(/"$/, "", s)
-                if (s >= cutoff) print
-            }
-        }' "$DAILY_FILE" > "$DAILY_PRUNE_TMP" && mv "$DAILY_PRUNE_TMP" "$DAILY_FILE"; then
-            DAILY_PRUNE_TMP=""
-        fi
-    fi
 fi
 
-fi  # end: if [ -z "$SKIP_STATS" ]
+_rollup_cleanup || exit 1
+trap - EXIT INT TERM HUP
 
 # ═══════════════════════════════════════════════════════════════
 # v4.0 Patch 1.6 + P1-31: 日志备份(后台异步 + 独立超时, 关闭继承 stdio/fd,
