@@ -70,3 +70,48 @@ func TestDelay620RecoveryNeedsProof(t *testing.T) {
 		})
 	}
 }
+
+func TestDelay620MissingAndInconclusiveReceipt(t *testing.T) {
+	for _, tc := range []struct{ name, script string }{
+		{"no_verify", "echo DELAY_APPLY_MODE=full"},
+		{"unobservable", "echo DELAY_APPLY_MODE=full;echo DELAY_VERIFY=applied"},
+		{"bad_verify", "echo DELAY_APPLY_MODE=full;echo DELAY_VERIFY=unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := delayTestEnv(t, `"delay_enabled":true,"jitter_ms":15`, tc.script)
+			err := replayNativeDelay(dir, []string{"wlan2"}, delayTestMAC, "", 5)
+			if err == nil {
+				t.Errorf("无完整回读就确认了恢复 %s", tc.script)
+			} else if queueReplayNeedsRetry(err) != (tc.name != "unobservable") {
+				t.Errorf("恢复退避误判 %v", err)
+			}
+			res := actionDelaySet(dir, delayParams(delayTestMAC))
+			if tc.name == "unobservable" {
+				if !res.OK || res.Status != actionStatusApplied {
+					t.Errorf("未保留明确下发但尚未核实的结果 %+v", res)
+				}
+			} else if res.OK || strings.Contains(aqCalls(t, dir), "save ") {
+				t.Errorf("收据损坏却提交配置 %+v\n%s", res, aqCalls(t, dir))
+			}
+		})
+	}
+}
+
+func TestDelay620RollbackAck(t *testing.T) {
+	for _, tc := range []struct {
+		ack  string
+		want bool
+	}{
+		{"DELAY_ROLLBACK=ok", true},
+		{"log DELAY_ROLLBACK=ok", false},
+		{"DELAY_ROLLBACK=okay", false},
+		{"DELAY_ROLLBACK=ok\nDELAY_ROLLBACK=failed", false},
+		{"DELAY_ROLLBACK=ok\nDELAY_ROLLBACK=ok", false},
+	} {
+		dir := delayTestEnv(t, `"delay_enabled":true,"delay_ms":100`, "printf '%s\\n' '"+tc.ack+"'; exit 1")
+		res := actionDelaySet(dir, delayParams(delayTestMAC))
+		if res.OK || (res.stepState("rollback") == actionStepCompensated) != tc.want {
+			t.Errorf("%q 意外给出 %+v", tc.ack, res)
+		}
+	}
+}

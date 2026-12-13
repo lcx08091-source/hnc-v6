@@ -1359,6 +1359,18 @@ func syncNativeAppQoS(dir string) error {
 
 // 原生 HTB 更新只会保留现有 netem，不会在新接口上创建它。必须释放
 // tc_action.lock 后再交给与手动设置相同的脚本，并检查当前规则是否仍属于本设备。
+var (
+	errDelayReplayDownOnly     = errors.New("仅恢复下行，当前上行队列不可用")
+	errDelayReplayUnobservable = errors.New("已下发弱网模拟，内核未提供完整的抖动回读")
+	errSQMReplayDownOnly       = errors.New("设备低延迟仅恢复下行")
+)
+
+// 仅对明确已下发、能力受限的回执抑制整树重建。错误命令、未知回执或
+// 任何其他设备的独立故障仍保留恢复通知，能力变化由新一轮接口探测处理。
+func queueReplayNeedsRetry(err error) bool {
+	return err != nil && err != errDelayReplayDownOnly && err != errDelayReplayUnobservable && err != errSQMReplayDownOnly
+}
+
 func replayNativeDelay(hncDir string, ifaces []string, mac, ip string, mid int) error {
 	dm, ok, err := rulesStore.GetDeviceMap(hncDir, mac)
 	if err != nil || !ok || anyToRuleInt(dm["mark_id"]) != mid || mid < 1 || mid > 99 {
@@ -1388,6 +1400,7 @@ func replayNativeDelay(hncDir string, ifaces []string, mac, ip string, mid int) 
 	// 多个下游共用同一 IFB 类。任一接口缺重定向时需要把前面已下发的
 	// 半程 RTT 一并改成全程，避免后一个接口清空上行后前面只剩半程。
 	policy := "strict"
+	unverified := false
 	for i := 0; i < len(ifaces); i++ {
 		iface := ifaces[i]
 		rc, out := runDelayTC(hncDir, "set_delay", iface, strconv.Itoa(mid),
@@ -1395,7 +1408,8 @@ func replayNativeDelay(hncDir string, ifaces []string, mac, ip string, mid int) 
 		if rc != 0 {
 			return fmt.Errorf("%s: %s", iface, delayTCFailure("netem apply failed", rc, out).Detail)
 		}
-		mode, _ := delayReceipt(out)
+		mode, verified := delayReceipt(out)
+		unverified = unverified || !verified
 		switch mode {
 		case "full":
 			if policy != "strict" {
@@ -1414,7 +1428,10 @@ func replayNativeDelay(hncDir string, ifaces []string, mac, ip string, mid int) 
 	}
 	notifyOffloadLimit(hncDir, mac, true)
 	if policy == "strict_egress" {
-		return errors.New("仅恢复下行，当前上行队列不可用")
+		return errDelayReplayDownOnly
+	}
+	if unverified {
+		return errDelayReplayUnobservable
 	}
 	return nil
 }
@@ -1449,7 +1466,7 @@ func replayNativeSQM(dir string, ifaces []string, mac, ip string, mid int) error
 	}
 	notifyOffloadLimit(dir, mac, true)
 	if partial {
-		return errors.New("设备低延迟仅恢复下行")
+		return errSQMReplayDownOnly
 	}
 	return nil
 }
@@ -1923,6 +1940,7 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 	unlock()
 
 	var delayErr error
+	var retryQueue bool
 	if useNativeDataplane(s.hncDir) {
 		for _, ds := range devSpecs {
 			if failed[""] || failed[ds.mac] {
@@ -1936,6 +1954,7 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 				err = replayNativeSQM(s.hncDir, rep.DownstreamIfaces, ds.mac, ds.ipv4, ds.mid)
 			}
 			if err != nil {
+				retryQueue = retryQueue || queueReplayNeedsRetry(err)
 				failed[ds.mac] = true
 				msg := fmt.Sprintf("设备队列未完整恢复 (%s): %v", ds.mac, err)
 				rep.Warnings = append(rep.Warnings, msg)
@@ -1981,7 +2000,7 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 	} else if !fin.OK {
 		deviceFailure("", errors.New("restore finalize: "+fin.Detail))
 	}
-	if deviceErr != nil || delayErr != nil {
+	if deviceErr != nil || retryQueue {
 		if err := markLimitRepair(s.hncDir); err != nil {
 			deviceFailure("", fmt.Errorf("无法登记恢复重试: %w", err))
 		}

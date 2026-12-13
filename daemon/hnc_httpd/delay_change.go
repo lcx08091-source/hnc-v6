@@ -277,7 +277,7 @@ func (d *delayChange) failTC(kind string, rc int, out string) actionResp {
 	if rc == 14 || rc == 125 || rc < 0 {
 		return d.pending(r)
 	}
-	if strings.Contains(out, "DELAY_ROLLBACK=ok") {
+	if delayRollbackReceipt(out) && d.sameGeneration() {
 		r = r.withStep("rollback", actionStepCompensated)
 	}
 	if d.newMID && rc != 13 {

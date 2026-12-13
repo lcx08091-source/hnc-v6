@@ -68,7 +68,25 @@ func delayReceipt(out string) (mode string, verified bool) {
 			verified = line == "DELAY_VERIFY=verified"
 		}
 	}
-	return mode, verified && mode != ""
+	if !seenVerify || mode == "" {
+		return "", false
+	}
+	return mode, verified
+}
+
+func delayRollbackReceipt(out string) bool {
+	seen := false
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "DELAY_ROLLBACK=") {
+			continue
+		}
+		if seen || line != "DELAY_ROLLBACK=ok" {
+			return false
+		}
+		seen = true
+	}
+	return seen
 }
 
 // remove 只返回核验结果；共享叶子的速率重置还需确认双向操作已完成。

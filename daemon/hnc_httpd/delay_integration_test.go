@@ -156,7 +156,7 @@ func TestDelayHTTPPersistenceCompensation(t *testing.T) {
 
 func TestDelayUnrecoverableSave(t *testing.T) {
 	dir := delayTestEnv(t, `"limit_enabled":true,"delay_enabled":true,"delay_ms":50`, `[ "$4" != 50 ] || exit 1
-echo DELAY_APPLY_MODE=full`)
+echo DELAY_APPLY_MODE=full; echo DELAY_VERIFY=verified`)
 	writeStub(t, dir, "json_set_batch.sh", "exit 1\n")
 	r := actionDelaySet(dir, delayParams(delayTestMAC))
 	if r.OK || r.Status != actionStatusPartial || r.stepState("rollback") != actionStepFailed {
@@ -173,10 +173,11 @@ func TestDelayNativeReplayEvidence(t *testing.T) {
 	dir := delayTestEnv(t, `"delay_enabled":true,"jitter_ms":15`, `case "$2:$8" in
   wlan2:strict) echo DELAY_APPLY_MODE=full ;;
   *) echo DELAY_APPLY_MODE=egress_only ;;
-esac`)
+esac
+echo DELAY_VERIFY=verified`)
 	err := replayNativeDelay(dir, []string{"wlan2", "ap0"}, delayTestMAC, "", 5)
 	log := aqCalls(t, dir)
-	if err == nil || !strings.Contains(err.Error(), "仅恢复下行") || !strings.Contains(log, "set_delay wlan2 5 0 15 0  strict_egress") ||
+	if err == nil || queueReplayNeedsRetry(err) || !strings.Contains(err.Error(), "仅恢复下行") || !strings.Contains(log, "set_delay wlan2 5 0 15 0  strict_egress") ||
 		!strings.Contains(log, "set_delay ap0 5 0 15 0  strict_egress") {
 		t.Fatalf("multi interface: %v %q", err, log)
 	}

@@ -117,7 +117,7 @@ echo DELAY_VERIFY=verified`, "tc_busy", true},
 }
 
 func TestDelayNativeReplay(t *testing.T) {
-	dir := delayTestEnv(t, `"delay_enabled":true,"jitter_ms":20,"loss_pct":"0.25"`, "echo DELAY_APPLY_MODE=full")
+	dir := delayTestEnv(t, `"delay_enabled":true,"jitter_ms":20,"loss_pct":"0.25"`, "echo DELAY_APPLY_MODE=full; echo DELAY_VERIFY=verified")
 	if err := replayNativeDelay(dir, []string{"wlan2"}, delayTestMAC, "", 5); err != nil {
 		t.Fatal(err)
 	}
