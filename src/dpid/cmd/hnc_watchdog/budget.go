@@ -23,7 +23,11 @@
 //   - 规则不健康 / 刚恢复(recoveryRounds > 0)时照旧每轮执行。
 package main
 
-import "time"
+import (
+	"time"
+
+	"hnc.io/dpid/runfs"
+)
 
 // ── 可替换的外部调用点(测试用, 默认 = 生产行为) ──────────────────────────
 var (
@@ -154,8 +158,11 @@ func (ls *loopState) tick(state wdState) time.Duration {
 	// v5.25: 定时开关热点 / 只在充电时开热点(旧 Go 版从未调用, 该功能在 Go 版下不生效)
 	hsSched.runIfDue(now)
 
-	// Log rotation, cheap so always run.
+	// 沿用日志轮转节拍，热点关闭时也能回收超时中断留下的私有快照。
 	if now.Sub(ls.lastLogRotate) > logRotateInterval {
+		if _, err := runfs.PruneScratch(natRunDir, now); err != nil {
+			logf("清理过期快照: %v", err)
+		}
 		rotateLogIfBig()
 		_ = runActionFn("rotate_logs")
 		ls.lastLogRotate = now
