@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -42,7 +43,48 @@ type leashRuntime struct {
 	verifiedAt, retryAt         time.Time
 	kbps, requested             int
 	retryDelay                  time.Duration
-	v4, v6, detail              string
+	v4, v6, detail, selection   string
+}
+
+func canonicalLeashEndpoint(pair leashEndpoint) (leashEndpoint, bool) {
+	src, a := netip.ParseAddr(pair.src)
+	dst, b := netip.ParseAddr(pair.dst)
+	if a != nil || b != nil || src.Zone() != "" || dst.Zone() != "" {
+		return leashEndpoint{}, false
+	}
+	src, dst = src.Unmap(), dst.Unmap()
+	if src.Is4() != dst.Is4() || !src.IsGlobalUnicast() || !dst.IsGlobalUnicast() {
+		return leashEndpoint{}, false
+	}
+	return leashEndpoint{src.String(), dst.String()}, true
+}
+
+// 同一设备不同域名可能共用一个 CDN 地址。内核只能按实际端点匹配，
+// 一次放行仅排除该 MAC 对应的具体客户端地址和服务器地址，不扩大到整个 IP。
+type leashDeviceEndpoint struct {
+	mac      string
+	endpoint leashEndpoint
+}
+
+func (e *updateLeashEngine) bypassedLeashEndpoints() map[leashDeviceEndpoint]bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var bypassed map[leashDeviceEndpoint]bool
+	for key, enabled := range e.bypassedSet {
+		ss := e.sessions[key]
+		if !enabled || ss == nil {
+			continue
+		}
+		for _, pair := range ss.endpoints {
+			if id, valid := canonicalLeashEndpoint(pair); valid {
+				if bypassed == nil {
+					bypassed = map[leashDeviceEndpoint]bool{}
+				}
+				bypassed[leashDeviceEndpoint{ss.MAC, id}] = true
+			}
+		}
+	}
+	return bypassed
 }
 
 func (e *updateLeashEngine) leashCandidates(want []UpdateLeashSession) ([]UpdateLeashSession, map[string]bool, string) {
@@ -56,6 +98,8 @@ func (e *updateLeashEngine) leashCandidates(want []UpdateLeashSession) ([]Update
 		}
 	}
 	blocked := map[string]string{}
+	bypassed := e.bypassedLeashEndpoints()
+	ambiguous := 0
 	reason := ""
 	for _, s := range want {
 		if _, known := blocked[s.MAC]; !known {
@@ -75,17 +119,15 @@ func (e *updateLeashEngine) leashCandidates(want []UpdateLeashSession) ([]Update
 			continue
 		}
 		seen := map[leashEndpoint]bool{}
-		complete := true
-		for _, pair := range s.endpoints {
-			src, a := netip.ParseAddr(pair.src)
-			dst, b := netip.ParseAddr(pair.dst)
-			src, dst = src.Unmap(), dst.Unmap()
-			if a != nil || b != nil || src.Zone() != "" || dst.Zone() != "" || src.Is4() != dst.Is4() || !src.IsGlobalUnicast() || !dst.IsGlobalUnicast() {
+		complete, overlap := true, false
+		for _, raw := range s.endpoints {
+			pair, valid := canonicalLeashEndpoint(raw)
+			if !valid || live != nil && !slices.Contains(live[s.MAC], pair.src) {
 				complete = false
 				continue
 			}
-			if live != nil && !slices.Contains(live[s.MAC], src.String()) {
-				complete = false
+			if bypassed[leashDeviceEndpoint{s.MAC, pair}] {
+				complete, overlap = false, true
 				continue
 			}
 			if seen[pair] {
@@ -93,12 +135,21 @@ func (e *updateLeashEngine) leashCandidates(want []UpdateLeashSession) ([]Update
 			}
 			seen[pair] = true
 			target := s
-			target.SrcIP, target.DstIP = src.String(), dst.String()
+			target.SrcIP, target.DstIP = pair.src, pair.dst
 			endpoints = append(endpoints, target)
+		}
+		if overlap {
+			ambiguous++
 		}
 		if complete && len(seen) > 0 {
 			ready[s.SessionKey] = true
 		}
+	}
+	if ambiguous > 0 {
+		if reason != "" {
+			reason += "。"
+		}
+		reason += fmt.Sprintf("%d 个会话与已放行的下载共用同一地址对，无法按域名区分，已保留该地址对的放行状态", ambiguous)
 	}
 	return endpoints, ready, reason
 }
@@ -171,7 +222,7 @@ func (e *updateLeashEngine) syncLeashTargets(now time.Time, want []UpdateLeashSe
 	if !active {
 		kbps = 0
 	}
-	unchanged := !reload && len(want) == r.requested && r.generation.same(gen) && kbps == r.kbps && v4 == r.v4 && v6 == r.v6
+	unchanged := !reload && reason == r.selection && len(want) == r.requested && r.generation.same(gen) && kbps == r.kbps && v4 == r.v4 && v6 == r.v6
 	if unchanged && !off && now.Before(r.retryAt) && !now.Before(r.verifiedAt) {
 		if r.validTargets {
 			return verified, r.detail
@@ -204,7 +255,7 @@ func (e *updateLeashEngine) syncLeashTargets(now time.Time, want []UpdateLeashSe
 			detail = "更新限速清理未完成，等待重新核验"
 		}
 	}
-	r.requested = len(want)
+	r.requested, r.selection = len(want), reason
 	r.validTargets = active && detail == ""
 	r.dirty = active || detail != ""
 	if detail != "" {
@@ -261,7 +312,7 @@ func (e *updateLeashEngine) leashSnapshot(off, summary bool) map[string]any {
 			applied++
 		}
 	}
-	out := map[string]any{"enabled": cfg.Enabled, "grace_mb": cfg.GraceMB, "leash_kbps": cfg.LeashKbps, "leashed_count": cnt, "sessions": sessions, "applied_count": applied, "dataplane_status": status}
+	out := map[string]any{"enabled": cfg.Enabled, "grace_mb": cfg.GraceMB, "leash_kbps": cfg.LeashKbps, "leashed_count": cnt, "sessions": sessions, "applied_count": applied, "unapplied_count": max(0, int(cnt)-applied), "dataplane_status": status}
 	if detail != "" {
 		out["dataplane_error"] = detail
 	}
