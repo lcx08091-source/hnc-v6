@@ -6,6 +6,8 @@
 # tc_restore_plan.sh - --whitelist 仅读取配置，输出模式和可授权的非模拟 MAC。
 # tc_restore_plan.sh - --slots 仅取配置，不读取地址表，供离线保存使用。
 # tc_restore_plan.sh - --qos 仅取同一快照的顶层模式和校准百分比，未设置输出 -。
+# tc_restore_plan.sh - --app-limits [SNAPSHOT_DIR] 输出 MAC AppID Mbps。应用
+# 更新前的私有快照若同时含 JSON 和 flat，两者的活动集合必须一致。
 # tc_restore_plan.sh IFACE --repairs 输出每个已分配槽（含无激活策略的空槽）的
 # 最新事实。repair mac mid ipv4|- down up shared enabled pending target。
 # client mac ipv4|- online mid down enabled delay_or_sqm app_qos present
@@ -19,12 +21,17 @@ export LC_ALL=C
 data="$base/data"
 flat="$base/run/devices.flat"
 lookup=${2:-}
+compare_apps=0
 [ "$#" -gt 0 ] && [ "$#" -le 3 ] && [ -n "$1" ] || exit 1
 [ ! -L "$base" ] && [ -d "$base/run" ] && [ ! -L "$base/run" ] || exit 1
 if [ "$#" -gt 2 ]; then
-    case "$lookup" in --firewall|--clients) ;; *) exit 1 ;; esac
+    case "$lookup" in
+        --firewall|--clients) prefix=.iptables ;;
+        --app-limits) prefix=.al_input; compare_apps=1 ;;
+        *) exit 1 ;;
+    esac
     case "$3" in
-        "$base"/run/.iptables.[a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9]) ;;
+        "$base"/run/"$prefix".[a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9]) ;;
         *) exit 1 ;;
     esac
     data=$3
@@ -33,7 +40,7 @@ fi
 [ -d "$data" ] && [ ! -L "$data" ] || exit 1
 tmp=$(mktemp -d "$base/run/.tc-plan.XXXXXX")
 cleanup() {
-    rm -f "$tmp/rules" "$tmp/live" "$tmp/apps" "$tmp/flat"
+    rm -f "$tmp/rules" "$tmp/live" "$tmp/apps" "$tmp/flat" "$tmp/app_json"
     rmdir "$tmp"
 }
 trap cleanup EXIT
@@ -52,7 +59,7 @@ snapshot() {
         [ "$size" = "$(stat -c %s "$2")" ] || exit 1
 }
 now=$(date +%s)
-if { [ "$lookup" = --clients ] || [ "$lookup" = --slots ]; } && missing "$data/rules.json"; then
+if [ "$lookup" = --app-limits ] || { { [ "$lookup" = --clients ] || [ "$lookup" = --slots ]; } && missing "$data/rules.json"; }; then
     printf '{}\n' > "$tmp/rules"
 else
     snapshot "$data/rules.json" "$tmp/rules" 4194304
@@ -60,6 +67,9 @@ fi
 printf '{}\n' > "$tmp/live"
 : > "$tmp/flat"
 : > "$tmp/apps"
+: > "$tmp/app_json"
+app_json=0
+app_flat=0
 if [ -z "$lookup" ] || [ "$lookup" = --clients ] || [ "$lookup" = --repairs ]; then
     stamp=0
     if ! missing "$data/devices.json"; then
@@ -75,10 +85,18 @@ if [ -z "$lookup" ] || [ "$lookup" = --clients ] || [ "$lookup" = --repairs ]; t
 fi
 if [ "$lookup" != --clients ] && [ "$lookup" != --slots ] && [ "$lookup" != --whitelist ] && [ "$lookup" != --qos ] && ! missing "$data/app_limits.flat"; then
     snapshot "$data/app_limits.flat" "$tmp/apps" 1048576
+    app_flat=1
+fi
+if { [ "$lookup" = --repairs ] || [ "$lookup" = --app-limits ] || [ -z "$lookup" ]; } &&
+    ! missing "$data/app_limits.json"; then
+    snapshot "$data/app_limits.json" "$tmp/app_json" 1048576
+    sh "$base/bin/json_guard.sh" "$tmp/app_json" >/dev/null
+    app_json=1
 fi
 sh "$base/bin/json_guard.sh" "$tmp/rules" >/dev/null
 sh "$base/bin/json_guard.sh" "$tmp/live" >/dev/null
-awk -v now="$now" -v iface="$1" -v lookup="$lookup" '
+awk -v now="$now" -v iface="$1" -v lookup="$lookup" \
+    -v has_json="$app_json" -v has_flat="$app_flat" -v compare_apps="$compare_apps" '
 function skip() { while (substr(doc,pos,1) ~ /[ \t\r\n]/) pos++ }
 function ch() { return substr(doc,pos,1) }
 function bad() { exit 1 }
@@ -132,17 +150,62 @@ function blacklist(    m) {
     }
     pos++
 }
+# 与 readAppLimits 保持同一归属键。空白名单不授权，零值不占用父类。
+function app_record(src,m,id,rate,    key) {
+    gsub(/^[ \t]+|[ \t]+$/, "", m); gsub(/-/,":",m); m=tolower(m)
+    if (!macok(m) || length(id)>64 || id!~/^(user:)?[a-zA-Z0-9_.-]+$/ ||
+        rate!~/^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ || rate+0>10000 || (src=="flat" && rate+0<=0)) {
+        app_error=1; return
+    }
+    key=m SUBSEP id
+    if (app_seen[src,key]++) {app_error=1;return}
+    if (rate+0<=0) return
+    apps[m]=1
+    if (src=="json") {
+        json_rates[key]=rate+0
+        json_rows[++json_count]=m " " id " " rate
+    } else {
+        flat_rates[key]=rate+0
+        flat_rows[++flat_count]=m " " id " " rate
+    }
+}
+function read_apps(    i) {
+    if (ch()=="n" && value()=="null") return
+    if (ch()!="[") bad()
+    pos++; skip()
+    while (ch()!="]") {
+        i++
+        app_mac=app_id=""; app_rate="0"
+        object("appitem",i)
+        app_record("json",app_mac,app_id,app_rate)
+        skip(); if (ch()==",") { pos++; skip() }
+    }
+    pos++
+}
 function object(kind,m,    k,n,v,key) {
     if (ch()!="{") bad()
     pos++; skip()
     while (ch()!="}") {
         k=string()
         if (index(k,"\\") || index(k,SUBSEP)) bad()
+        if (kind=="appdoc" || kind=="appitem") k=tolower(k)
         skip(); if (ch()!=":") bad()
         pos++; skip()
         key=kind SUBSEP m SUBSEP k
         if (seen[key]++) bad()
-        if (lookup=="--qos") {
+        if (kind=="appdoc") {
+            if (k=="items") read_apps()
+            else if (k=="version") {
+                if (ch()=="\"" || value()!~/^[01]$/) bad()
+            } else value()
+        } else if (kind=="appitem") {
+            if (k=="mac") app_mac=string()
+            else if (k=="app_id") app_id=string()
+            else if (k=="down_mbps") {
+                if (ch()=="\"") bad()
+                app_rate=value()
+            } else value()
+        } else if (lookup=="--qos") {
             # 忽略内嵌设备字段，兼容早期字符串和此后 Go 保存的整数。
             v=value()
             if (k=="tc_qos_mode" || k=="tc_qos_scale") {
@@ -274,6 +337,7 @@ function device(m,    mid,d,u,rtt,jitter,loss,ip,pending,target,sqm,app) {
 }
 FILENAME==ARGV[1] { config=config $0 "\n"; next }
 FILENAME==ARGV[2] { current=current $0 "\n"; next }
+FILENAME==ARGV[5] { app_doc=app_doc $0 "\n"; next }
 FILENAME==ARGV[4] && NF && $1!~/^#/ {
     m=tolower($1)
     if ((NF!=2 && NF!=3) || !macok(m) || !ipok($2) || (m in clients)) flat_error=1
@@ -281,11 +345,23 @@ FILENAME==ARGV[4] && NF && $1!~/^#/ {
     next
 }
 FILENAME==ARGV[3] && NF && $1!~/^#/ {
-    if (macok(tolower($1)) && NF==3 && $3~/^[0-9]+([.][0-9]+)?$/ && $3+0>0 && $3+0<=10000)
-        apps[tolower($1)]=1
+    if (NF==3) app_record("flat",$1,$2,$3)
     else app_error=1
 }
 END {
+    if (has_json) parse(app_doc,"appdoc")
+    if (app_error && (lookup=="--app-limits" || lookup=="--repairs" || lookup=="")) bad()
+    if (lookup=="--app-limits") {
+        # 撤销和故障恢复取两份配置的并集保护父类。只有实际重建应用子树前，
+        # 才需要私有快照中两个来源的同一键指向同一目标。
+        if (compare_apps && has_json && has_flat) {
+            if (json_count+0 != flat_count+0) bad()
+            for (k in json_rates) if (!(k in flat_rates) || json_rates[k]!=flat_rates[k]) bad()
+        }
+        if (has_json) for (i=1;i<=json_count;i++) print json_rows[i]
+        else for (i=1;i<=flat_count;i++) print flat_rows[i]
+        exit 0
+    }
     parse(config,"root")
     if (lookup=="--qos") {
         print (qmode ? qmode : "-"), (qscale ? qscale : "-")
@@ -345,4 +421,4 @@ END {
     }
     for (m in denied) print "blacklist",m
     for (i=1;i<=count;i++) device(order[i])
-}' "$tmp/rules" "$tmp/live" "$tmp/apps" "$tmp/flat"
+}' "$tmp/rules" "$tmp/live" "$tmp/apps" "$tmp/flat" "$tmp/app_json"
