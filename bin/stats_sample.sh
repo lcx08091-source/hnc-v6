@@ -97,15 +97,14 @@ hnc_clock_note "$ts" || {
 # 已经提交的日表不能用裁剪过的原始数据重新计算。
 _previous_stats_day() {
     local end day start daily="$HNC_DIR/data/stats_daily.jsonl" rc
-    end=$(date -d "$1 00:00:00" +%s 2>/dev/null) || end=$(ymd_to_start_epoch_posix "$1") || return 1
-    day=$(date -d "@$((end-1))" +%Y-%m-%d 2>/dev/null) || day=$(epoch_to_ymd_posix "$((end-1))") || return 1
+    end=$(_stats_day_edge "$1" start) && day=$(_stats_local_date "$((end-1))") || return 1
     if [ -s "$daily" ]; then
         rc=0
         grep -Eq "\"date\"[[:space:]]*:[[:space:]]*\"$day\"" "$daily" || rc=$?
         [ "$rc" != 0 ] || return 0
         [ "$rc" = 1 ] || return 1
     fi
-    start=$(date -d "$day 00:00:00" +%s 2>/dev/null) || start=$(ymd_to_start_epoch_posix "$day") || return 1
+    start=$(_stats_day_edge "$day" start) || return 1
     LC_ALL=C awk -v first="$start" -v end="$end" -v day="$day" '
         length($0)>=65536 { exit 1 }
         match($0, /"ts"[[:space:]]*:[[:space:]]*[0-9]+/) {
@@ -126,12 +125,18 @@ _stats_commit_date() {
 _check_daily_rollup() {
     local today last_date="" current="" marker_value
     first_sample_date=
-    today=$(date -d "@$ts" +%Y-%m-%d 2>/dev/null) || today=$(date +%Y-%m-%d) || return 1
+    today=$(_stats_local_date "$ts") || {
+        log "ERROR: 无法确认本地采样日期，请检查 date 和时区设置"
+        return 1
+    }
     [ -n "$today" ] && _stats_owned && _stats_file "$MARKER" 32 || return 1
     if [ -f "$MARKER" ]; then last_date=$(cat "$MARKER") || return 1; fi
     marker_value=$last_date
     if [ -z "$last_date" ] && [ -s "$RAW_FILE" ]; then
-        last_date=$(_previous_stats_day "$today") || return 1
+        last_date=$(_previous_stats_day "$today") || {
+            log "ERROR: 无法核实上一日的记录和本地日界，保留原件和日期"
+            return 1
+        }
     fi
     if [ -n "$last_date" ]; then
         [ "$today" != "$last_date" ] || return 0

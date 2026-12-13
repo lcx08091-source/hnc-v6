@@ -557,7 +557,7 @@ for scenario in mirror conflict latest stale mixed scrambled large all-bad; do
 done
 
 # 固定 tzdata 中 2026 年的实际日界，各命令显式指定测试时区。
-# 故意不让 date 接受本地日期字符串，只保留按秒数查询当地日历的能力。
+# 第二轮故意不让 date 接受本地日期字符串，只保留按秒数查询当地日历的能力。
 stats620_epoch_only() {
     cat >> "$st/hooks" <<'DATE_SHIM'
 date() {
@@ -570,36 +570,40 @@ date() {
 DATE_SHIM
 }
 
-for edge in \
-    America/Santiago:2026-09-06:1788667200:1788750000 \
-    America/Havana:2026-03-08:1772946000:1773028800 \
-    Africa/Cairo:2026-04-24:1776981600:1777064400 \
-    America/Havana:2026-11-01:1793505600:1793595600 \
-    America/New_York:2026-11-01:1793505600:1793595600 \
-    Asia/Shanghai:2026-04-24:1776960000:1777046400; do
-    test_start "归档只统计本地自然日的两侧边界 ($edge)"
-    stats620_seed
-    stats620_epoch_only
-    STATS620_TZ=${edge%%:*}
-    span=${edge#*:}
-    day=${span%%:*}
-    span=${span#*:}
-    start=${span%:*}
-    end=${span#*:}
-    STATS620_AT=$((end+3600))
-    STATS620_RETAIN=300000
-    STATS620_DAYS=10950
-    stats620_add_row "$((start-3601))" 100 1
-    stats620_add_row "$((start-60))" 200 2
-    stats620_add_row "$start" 250 3
-    stats620_add_row "$((start+1800))" 350 4
-    stats620_add_row "$((end-1))" 400 7
-    stats620_add_row "$end" 600 8
-    stats620_add_row "$((end+1800))" 850 9
-    if stats620_call rollup "$day" && [ "$(wc -l < "$daily")" = 1 ] &&
-        grep -Fq "\"date\":\"$day\"" "$daily" &&
-        grep -Fq '"rx":200,"tx":5,"name":"phone"}' "$daily"; then test_pass
-    else test_fail "相邻日期重复计费或跳过了本日首尾"; fi
+for parser in native epoch; do
+    for edge in \
+        America/Santiago:2026-09-06:1788667200:1788750000 \
+        America/Havana:2026-03-08:1772946000:1773028800 \
+        Africa/Cairo:2026-04-24:1776981600:1777064400 \
+        America/Santiago:2026-04-04:1775271600:1775361600 \
+        Australia/Lord_Howe:2026-10-04:1791034200:1791118800 \
+        America/Havana:2026-11-01:1793505600:1793595600 \
+        America/New_York:2026-11-01:1793505600:1793595600 \
+        Asia/Shanghai:2026-04-24:1776960000:1777046400; do
+        test_start "归档只统计本地自然日的两侧边界 ($parser $edge)"
+        stats620_seed
+        [ "$parser" = native ] || stats620_epoch_only
+        STATS620_TZ=${edge%%:*}
+        span=${edge#*:}
+        day=${span%%:*}
+        span=${span#*:}
+        start=${span%:*}
+        end=${span#*:}
+        STATS620_AT=$((end+3600))
+        STATS620_RETAIN=300000
+        STATS620_DAYS=10950
+        stats620_add_row "$((start-3601))" 100 1
+        stats620_add_row "$((start-60))" 200 2
+        stats620_add_row "$start" 250 3
+        stats620_add_row "$((start+1800))" 350 4
+        stats620_add_row "$((end-1))" 400 7
+        stats620_add_row "$end" 600 8
+        stats620_add_row "$((end+1800))" 850 9
+        if stats620_call rollup "$day" && [ "$(wc -l < "$daily")" = 1 ] &&
+            grep -Fq "\"date\":\"$day\"" "$daily" &&
+            grep -Fq '"rx":200,"tx":5,"name":"phone"}' "$daily"; then test_pass
+        else test_fail "相邻日期重复计费或跳过了本日首尾"; fi
+    done
 done
 
 test_start "当地 00 点被跳过，重启后仍能找回上一日的最后半小时"
@@ -641,7 +645,9 @@ date() {
 DATE_SHIM
             ;;
     esac
-    if stats620_rejected rollup "$target" && cmp -s "$raw" "$st/original-raw" &&
+    if stats620_rejected rollup "$target" &&
+        { [ "$failure" = skipped ] || [ "$failure" = invalid ] || stats620_rejected sample; } &&
+        cmp -s "$raw" "$st/original-raw" &&
         cmp -s "$daily" "$st/original-daily" && [ ! -e "$marker" ]; then test_pass
     else test_fail "未证实的日期被当作已归档，或裁剪了原始数据"; fi
 done

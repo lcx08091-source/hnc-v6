@@ -250,18 +250,8 @@ _stats_devices() {
 }
 
 # 纯 POSIX awk 儒略日/格里高利历 <-> Unix 纪元秒换算(兼容 Android 15/16 one-true-awk)
-_tz_offset_str() {
-    date +%z 2>/dev/null || echo "+0000"
-}
-
-epoch_to_ymd_posix() {
-    awk -v ts="${1:-0}" -v tz="$(_tz_offset_str)" 'BEGIN {
-        off = 0
-        if (tz ~ /^[+-][0-9][0-9][0-9][0-9]$/) {
-            sgn = (substr(tz, 1, 1) == "-") ? -1 : 1
-            off = sgn * ((substr(tz, 2, 2) + 0) * 3600 + (substr(tz, 4, 2) + 0) * 60)
-        }
-        lt = (ts + 0) + off
+_stats_utc_key() {
+    awk -v lt="$1" 'BEGIN {
         z = int(lt >= 0 ? lt / 86400 : (lt - 86399) / 86400) + 719468
         era = int((z >= 0 ? z : z - 146096) / 146097)
         doe = z - era * 146097
@@ -272,12 +262,18 @@ epoch_to_ymd_posix() {
         d = doy - int((153 * mp + 2) / 5) + 1
         m = mp + (mp < 10 ? 3 : -9)
         if (m <= 2) y = y + 1
-        printf "%04d-%02d-%02d\n", y, m, d
+        printf "%04d%02d%02d\n", y, m, d
     }'
 }
 
-ymd_to_start_epoch_posix() {
-    awk -v ymd="$1" -v tz="$(_tz_offset_str)" 'BEGIN {
+_stats_day_guess() {
+    local wall=00:00:00 text tz=
+    [ "$2" != next ] || wall=23:59:59
+    text=$(date -d "$1 $wall" +%s 2>/dev/null) || text=
+    case "$text" in
+        ''|*[!0-9]*) text=; tz=$(date +%z 2>/dev/null) || tz= ;;
+    esac
+    awk -v ymd="$1" -v edge="$2" -v text="$text" -v tz="$tz" 'BEGIN {
         if (split(ymd, a, "-") != 3) exit 1
         y = a[1] + 0; m = a[2] + 0; d = a[3] + 0
         off = 0
@@ -292,8 +288,70 @@ ymd_to_start_epoch_posix() {
         doy = int((153 * mo + 2) / 5) + d - 1
         doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
         days = era * 146097 + doe - 719468
-        printf "%.0f\n", days * 86400 - off
+        if (text != "") guess = text + (edge == "next")
+        else guess = (days + (edge == "next")) * 86400 - off
+        # 为最远探测秒数留足空间，防止 mksh 有符号 32 位算术回绕。
+        if (guess < 172801 || guess > 2147310847) exit 1
+        printf "%.0f\n", guess
     }'
+}
+
+# 以本地时区读回日历和原始秒数，防止 date 不识参数时静默返回当前时间。
+# 旧版 Toybox / BusyBox 可改用 -D。仅在明确使用 UTC 时才允许纯公历换算。
+_stats_date_key() {
+    local stamp
+    stamp=$(date -d "@$1" '+%Y%m%d:%s' 2>/dev/null) ||
+        stamp=$(date -D '%s' -d "$1" '+%Y%m%d:%s' 2>/dev/null) || stamp=
+    case "$stamp" in
+        [1-9][0-9][0-9][0-9][01][0-9][0-3][0-9]:"$1")
+            echo "${stamp%:*}" ;;
+        *)
+            case "${TZ:-}" in
+                UTC|UTC0|GMT|GMT0|Etc/UTC|Etc/GMT) _stats_utc_key "$1" ;;
+                *) return 1 ;;
+            esac ;;
+    esac
+}
+
+_stats_local_date() {
+    local key ym
+    key=$(_stats_date_key "$1") || return 1
+    ym=${key%??}
+    printf '%s-%s-%s\n' "${ym%??}" "${ym#????}" "${key#??????}"
+}
+
+# 日首与下一日的日首分别核验，不能假定当地每天都有 24 小时或 00:00。
+# 当前偏移仅作初值。若候选秒和前一秒不能夹住边界，向一侧扩展两天，
+# 在本地日期单调的范围内二分，最多额外查 18 次。整日跳过时拒绝发布。
+_stats_day_edge() {
+    local md key split seed lo hi lk hk mid mk
+    md=${1#*-}
+    key=${1%%-*}${md%-*}${md#*-}
+    seed=$(_stats_day_guess "$1" "$2") || return 1
+    split=$key
+    [ "$2" != next ] || split=$((key+1))
+    hi=$seed
+    lo=$((hi-1))
+    lk=$(_stats_date_key "$lo") && hk=$(_stats_date_key "$hi") || return 1
+    if [ "$lk" -ge "$split" ]; then
+        hi=$lo; hk=$lk
+        lo=$((lo-172800))
+        lk=$(_stats_date_key "$lo") || return 1
+    elif [ "$hk" -lt "$split" ]; then
+        lo=$hi; lk=$hk
+        hi=$((hi+172800))
+        hk=$(_stats_date_key "$hi") || return 1
+    fi
+    [ "$lk" -lt "$split" ] && [ "$hk" -ge "$split" ] || return 1
+    while [ "$((hi-lo))" -gt 1 ]; do
+        mid=$((lo + (hi-lo)/2))
+        mk=$(_stats_date_key "$mid") || return 1
+        [ "$mk" -ge "$lk" ] && [ "$mk" -le "$hk" ] || return 1
+        if [ "$mk" -lt "$split" ]; then lo=$mid; lk=$mk; else hi=$mid; hk=$mk; fi
+    done
+    if [ "$2" = next ]; then [ "$lk" = "$key" ] || return 1
+    else [ "$hk" = "$key" ] || return 1; fi
+    echo "$hi"
 }
 
 if [ "${_stats_load_only:-}" = "$$" ]; then return 0; fi
@@ -340,16 +398,14 @@ if ! hnc_clock_sane; then
     exit 1
 fi
 
-TARGET_DATE=${1:-$(date -d 'yesterday' +%Y-%m-%d 2>/dev/null)}
+TARGET_DATE=${1:-}
 if [ -z "$TARGET_DATE" ]; then
-    now=$(date +%s 2>/dev/null || echo 0)
-    yesterday_ts=$(awk -v n="$now" 'BEGIN { printf "%.0f\n", (n + 0) - 86400 }')
-    TARGET_DATE=$(date -d "@$yesterday_ts" +%Y-%m-%d 2>/dev/null)
-    [ -n "$TARGET_DATE" ] || TARGET_DATE=$(epoch_to_ymd_posix "$yesterday_ts" 2>/dev/null)
-fi
-if [ -z "$TARGET_DATE" ]; then
-    log "ERROR: cannot compute yesterday date"
-    exit 1
+    now=$(hnc_clock_now) && today=$(_stats_local_date "$now") &&
+        first=$(_stats_day_edge "$today" start) &&
+        TARGET_DATE=$(_stats_local_date "$((first-1))") || {
+        log "ERROR: 无法验证本地昨日，请检查 date 和时区设置，原件已保留"
+        exit 1
+    }
 fi
 if [ "${#TARGET_DATE}" -ne 10 ] || ! printf '%s' "$TARGET_DATE" | grep -Eq '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$'; then
     log "ERROR: invalid TARGET_DATE '$TARGET_DATE' (expected YYYY-MM-DD)"
@@ -371,6 +427,11 @@ trap 'exit 143' TERM HUP
 # 从第一次读取 raw 起覆盖两个发布动作，防止并发日归档互相覆盖。
 _stats_lock || exit 11
 _stats_history_ok || exit 1
+DATE_START=$(_stats_day_edge "$TARGET_DATE" start) &&
+    DATE_NEXT=$(_stats_day_edge "$TARGET_DATE" next) && [ "$DATE_START" -lt "$DATE_NEXT" ] || {
+    log "ERROR: 无法验证 $TARGET_DATE 的本地日界，请检查 date 和时区设置，原件已保留"
+    exit 1
+}
 if [ ! -f "$RAW_FILE" ]; then
     log "raw file missing, skipping stats rollup (logs backup will still run)"
 else
@@ -393,32 +454,20 @@ fi
 # 2. awk 处理 raw: 筛 target_date,按 MAC 分组,算 delta
 # ═══════════════════════════════════════════════════════════════
 
-DATE_START=$(date -d "$TARGET_DATE 00:00:00" +%s 2>/dev/null)
-DATE_END=$(date -d "$TARGET_DATE 23:59:59" +%s 2>/dev/null)
-if [ -z "$DATE_START" ] || [ -z "$DATE_END" ]; then
-    DATE_START=$(ymd_to_start_epoch_posix "$TARGET_DATE" 2>/dev/null)
-    [ -n "$DATE_START" ] && DATE_END=$(awk -v ds="$DATE_START" 'BEGIN { printf "%.0f\n", (ds + 0) + 86399 }')
-fi
-
-if [ -z "$DATE_START" ] || [ "$DATE_START" = "0" ]; then
-    log "ERROR: cannot compute date range for $TARGET_DATE"
-    exit 1
-fi
-
 # 原始样本不一定按时序追加。把有效行转成按小写 MAC、定宽时间戳
 # 排序的记录。两份临时文件都在 data 下，打开后立即解除路径引用，
 # 即使被看门狗强制终止，最后一个进程退出时也会释放空间。
 AGG_TMP="$WORK/agg"
 exec 4>"$WORK/points" 5<"$WORK/points" 6>"$WORK/ordered" 7<"$WORK/ordered"
 rm -f "$WORK/points" "$WORK/ordered" || exit 1
-LC_ALL=C awk -v de="$DATE_END" -v report="$WORK/count" "$_stats_counts"'
+LC_ALL=C awk -v de="$DATE_NEXT" -v report="$WORK/count" "$_stats_counts"'
 function unpack(    s) {
     if ($0 !~ /^[[:space:]]*[{].*[}][[:space:]]*$/) return 0
     if (!match($0, /"ts"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*[,}]/)) return 0
     s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", s)
     ts = s + 0
     if (ts <= 0) return 0
-    if (ts > de) return 1
+    if (ts >= de) return 1
 
     if (!match($0, /"mac"[[:space:]]*:[[:space:]]*"[^"]*"/)) return 0
     s = substr($0, RSTART, RLENGTH); sub(/.*:[[:space:]]*"/, "", s); sub(/"$/, "", s)
@@ -551,9 +600,10 @@ _stats_file "$WORK/raw" "$_stats_raw_limit" || exit 1
 
 if [ -f "$DAILY_FILE" ] || [ -s "$AGG_TMP" ]; then
     DAILY_CUTOFF_TS=$(awk -v now="$NOW_TS" -v d="$DAILY_RETAIN_DAYS" 'BEGIN { printf "%.0f\n", now - d * 86400 }') || exit 1
-    CUTOFF_DATE=$(date -d "@$DAILY_CUTOFF_TS" +%Y-%m-%d 2>/dev/null)
-    [ -n "$CUTOFF_DATE" ] || CUTOFF_DATE=$(epoch_to_ymd_posix "$DAILY_CUTOFF_TS") || exit 1
-    [ -n "$CUTOFF_DATE" ] || exit 1
+    CUTOFF_DATE=$(_stats_local_date "$DAILY_CUTOFF_TS") || {
+        log "ERROR: 无法验证本地保留期日期，原件已保留"
+        exit 1
+    }
     set -- "$AGG_TMP"
     [ ! -f "$DAILY_FILE" ] || set -- "$DAILY_FILE" "$AGG_TMP"
     replace=""
