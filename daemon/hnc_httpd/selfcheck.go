@@ -1791,77 +1791,10 @@ func scHasActiveControlPolicy(c *scCtx) bool {
 	return false
 }
 
-func scGuardFallbackFailed(g map[string]interface{}) bool {
-	switch strings.ToLower(strings.TrimSpace(asString(g["slowpath"]))) {
-	case "unavailable", "error", "failed":
-		return true
-	}
-	if rc := strings.ToLower(strings.TrimSpace(asString(g["reason_code"]))); rc != "" && rc != "ok" {
-		return true
-	}
-	det := asString(g["detail"])
-	for _, kw := range []string{"不可达", "未能", "无法", "失败", "正在旁路限速"} {
-		if strings.Contains(det, kw) {
-			return true
-		}
-	}
-	return false
-}
-
 func scSectionOffload(c *scCtx) []scItem {
-	var items []scItem
-	g := c.readJSON(c.hnc("run", "offload_guard.json"))
-	git := scItem{ID: "offload_guard", Label: "offload 兜底"}
-	state := ""
-	if g == nil {
-		// 守护没跑: 退回一次 check_offload.sh(含 5s 采样, 在本分区 goroutine 里并发)
-		script := c.hnc("bin", "check_offload.sh")
-		if c.env.Exists(script) {
-			cctx, cancel := context.WithTimeout(c.ctx, 9*time.Second)
-			out, err := c.env.Run(cctx, "sh", script)
-			cancel()
-			if err != nil {
-				state = "UNKNOWN"
-			} else {
-				state = strings.TrimSpace(lastLine(out))
-			}
-		}
-		git.Status, git.Value = scInfo, "守护未运行"
-		if state != "" {
-			git.Value += ", 本次采样: " + state
-		}
-	} else {
-		state = asString(g["offload_state"])
-		fb, _ := g["fallback_active"].(bool)
-		mode := asString(g["mode"])
-		git.Value = fmt.Sprintf("模式 %s · 状态 %s · 兜底%s", mode, state, map[bool]string{true: "生效", false: "未生效"}[fb])
-		git.Detail = asString(g["detail"])
-		if lc, ok := toInt64(g["last_check"]); ok && lc > 0 {
-			git.Detail += fmt.Sprintf("; %s前采样", scDur(c.env.Now().Unix()-lc))
-		}
-		switch {
-		case state == "SKIPPED" || mode == "off" || state == "NOHOTSPOT":
-			git.Status = scInfo
-		case state == "UNKNOWN" || g["reason_code"] == "restore_failed" || g["reason_code"] == "tether_setting_failed":
-			git.Status = scWarn
-			git.Fix = "检查热点接口、权限和守护日志，重新检测实际状态"
-		case g["sample_available"] == false && scHasActiveControlPolicy(c):
-			git.Status = scWarn
-			git.Fix = "当前流量计数不可用，请结合设备传输和限速命中情况验证"
-		case state == "ACTIVE" && !fb && mode == "auto" && !scHasActiveControlPolicy(c) && !scGuardFallbackFailed(g):
-			git.Status = scOK
-		case state == "ACTIVE" && !fb:
-			git.Status = scWarn
-			git.Fix = "检测到 tether BPF 流量，请核对限速命中与兜底设置"
-		case state == "ACTIVE" && fb:
-			git.Status = scOK
-		case g["sample_available"] == false:
-			git.Status = scInfo
-		default:
-			git.Status = scOK
-		}
-	}
-	items = append(items, git)
+	hw := c.readJSON(c.hnc("run", "mtk_hwnat.json"))
+	guard, g, state := scOffloadGuardItem(c, hw)
+	items := []scItem{guard}
 
 	tb := scItem{ID: "tether_bpf", Label: "AOSP tether BPF"}
 	if names, err := c.env.ReadDir("/sys/fs/bpf/tethering"); err == nil {
@@ -1871,8 +1804,8 @@ func scSectionOffload(c *scCtx) []scItem {
 				n++
 			}
 		}
-		tb.Status, tb.Value = scInfo, fmt.Sprintf("存在(%d 个 map/prog)", n)
-		tb.Detail = "系统具备 BPF 热点转发加速; 是否旁路限速以上面 offload 兜底的实测状态为准"
+		tb.Status, tb.Value = scInfo, fmt.Sprintf("可枚举（%d 个 map/prog）", n)
+		tb.Detail = "目录和节点仅说明可见性。判断是否绕过限速还需对照实际流量与规则命中。"
 	} else {
 		tb.Status, tb.Value = scInfo, "未确认"
 		tb.Detail = "无法枚举 tether BPF 节点，可能缺少访问权限或系统未启用"
@@ -1917,45 +1850,39 @@ func scSectionOffload(c *scCtx) []scItem {
 		}
 	}
 	md = append(md, c.moduleMatching(scMtkModRE)...)
-	// bin/hnc_mtk_hwnat.sh 的检测/处置结果(有则复用, 不重复探测)
-	hw := c.readJSON(c.hnc("run", "mtk_hwnat.json"))
-	hwDetected, _ := hw["detected"].(bool)
-	guardHwnat := ""
-	if g != nil {
-		guardHwnat = asString(g["hwnat"])
+	// ./bin/hnc_mtk_hwnat.sh 的历史报告可说明节点能力，不能单独证明本次开关状态。
+	act := asString(g["hwnat"])
+	if act == "" && hw["action"] == "detected_no_knob" {
+		act = "detected_no_knob"
 	}
-	if len(md) > 0 || vendor == "mediatek" || hwDetected || guardHwnat == "detected_no_knob" {
-		it := scItem{ID: "mtk_hwnat", Label: "联发科 HWNAT/MDDP", Status: scInfo}
-		if len(md) > 0 || hwDetected || guardHwnat == "detected_no_knob" {
-			it.Value = "检测到"
-			it.Detail = strings.Join(md, ", ") + "; MDDP/HWNAT 会让热点数据绕过内核协议栈, 可能导致限速/统计失效"
-			it.Detail = strings.TrimPrefix(it.Detail, "; ")
+	detected := len(md) > 0 || hw["detected"] == true || act == "detected_no_knob" || act == "disabled" || act == "already_disabled"
+	if detected || vendor == "mediatek" {
+		it := scItem{ID: "mtk_hwnat", Label: "联发科 HWNAT/MDDP", Status: scInfo, Value: "未检测到"}
+		if detected {
+			it.Value = "检测到节点，开关状态待核实"
+			it.Detail = strings.TrimPrefix(strings.Join(md, ", ")+"。MDDP/HWNAT 可能绕过内核统计与限速。", "。")
 			if state == "ACTIVE" {
 				it.Status = scWarn
 			}
-		} else {
-			it.Value = "未检测到"
-		}
-		act := guardHwnat
-		if hw != nil {
-			if a := asString(hw["action"]); a != "" && act == "" {
-				act = a
-			}
-			it.Detail = strings.TrimPrefix(it.Detail+"; hnc_mtk_hwnat: "+act, "; ")
-			if d := asString(hw["detail"]); d != "" {
-				it.Detail += "(" + scShort(d, 100) + ")"
-			}
 		}
 		switch act {
-		case "disabled":
-			it.Status = scOK
-			it.Value = "检测到, 已由 HNC 关闭"
+		case "disabled", "already_disabled":
+			if guard.Status == scOK && state != "ACTIVE" && scHwnatConfirmed(g, hw, c.env.Now()) &&
+				(act == "already_disabled" || g["fallback_active"] == true) {
+				it.Status, it.Value = scOK, "可见开关原本已关闭"
+				if act == "disabled" {
+					it.Value = "可见开关已由 HNC 关闭"
+				}
+				if d := asString(hw["detail"]); d != "" {
+					it.Detail += scShort(d, 100)
+				}
+			}
 		case "detected_no_knob":
 			it.Status = scWarn
 			it.Value = "检测到节点，未找到可用开关"
-			it.Fix = mtkNoKnobHint(g["tether_offload_disabled"] == true)
+			it.Fix = mtkNoKnobHint(g["hwnat"] == act && g["tether_setting_known"] == true && g["tether_offload_disabled"] == true)
 		case "failed":
-			it.Status = scWarn
+			it.Status, it.Value = scWarn, "开关操作未完成"
 		}
 		items = append(items, it)
 	}

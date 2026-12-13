@@ -109,6 +109,11 @@ func offloadFresh(g map[string]any, iface string, down bool, maxAge time.Duratio
 }
 
 func offloadFreshAt(g map[string]any, iface string, down bool, maxAge time.Duration, now time.Time) bool {
+	return offloadFreshAtIndex(g, iface, down, maxAge, now, offloadIfindex)
+}
+
+// 自检的模拟环境提供自己的接口索引，避免读取宿主网络。
+func offloadFreshAtIndex(g map[string]any, iface string, down bool, maxAge time.Duration, now time.Time, index func(string) int) bool {
 	if g == nil {
 		return false
 	}
@@ -137,7 +142,7 @@ func offloadFreshAt(g map[string]any, iface string, down bool, maxAge time.Durat
 	if bound && iface != "" && (!valid || idx <= 0) {
 		return false
 	}
-	if idx > 0 && (!isValidHotspotIfaceName(iface) || int64(offloadIfindex(iface)) != idx) {
+	if idx > 0 && (!isValidHotspotIfaceName(iface) || int64(index(iface)) != idx) {
 		return false
 	}
 	switch state {
