@@ -34,6 +34,13 @@ func inspectOwnedHTBRoot(dir string, idx int, minor uint16, qs []rtnlQdiscBrief,
 	if err != nil {
 		return state, fmt.Errorf("tc: interface %d unavailable: %w", idx, err)
 	}
+	return inspectHTBRootForIface(dir, iface, idx, minor, qs, cs)
+}
+
+// 原生路径反查网卡名，受限路径在 tc 读取前后分别验证 ifindex。两者共用同一套根归属约束。
+func inspectHTBRootForIface(dir, iface string, idx int, minor uint16, qs []rtnlQdiscBrief, cs map[string]HTBClassStat) (ownedHTBState, error) {
+	var state ownedHTBState
+	var err error
 	state.iface = iface
 	have := false
 	for _, q := range qs {
