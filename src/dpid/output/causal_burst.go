@@ -74,7 +74,7 @@ func ipToCausalPrefix(ipStr string) netip.Prefix {
 
 // RecordAnchor 在客户端命中非底层 SDK/非隧道的真实应用规则时登记时间因果锚点
 func (e *CausalBurstEngine) RecordAnchor(clientKey string, tsMs int64, rule l3Rule, remoteIPStr, tlsfp, qtp string) {
-	if e == nil || clientKey == "" || rule.ID == "" || strings.HasPrefix(rule.ID, "_") || AppTier(rule.Category) == TierHidden {
+	if e == nil || clientKey == "" || !rule.appSignal() {
 		return
 	}
 	pfx := ipToCausalPrefix(remoteIPStr)

@@ -482,7 +482,9 @@ func (a *SelfAttribAggregator) ObserveSNI(uid int, sni string, now int64) {
 	a.RecordSNI(uid, sni, now)
 	rule, hit := classifyHost(sni)
 	if hit {
-		a.RecordRuleHit(uid, rule.ID, now)
+		if !rule.noApp {
+			a.RecordRuleHit(uid, rule.ID, now)
+		}
 		return
 	}
 	// Unmatched — candidate for auto-expansion.

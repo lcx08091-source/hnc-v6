@@ -88,7 +88,7 @@ func NewFlowLog() *FlowLog {
 		boot: time.Now().Unix(), session: time.Now().UnixNano(),
 		classify: func(host string) (string, string, string, bool) {
 			r, ok := classifyHost(host)
-			if !ok || r.ID == "" {
+			if !ok || !r.appSignal() {
 				return "", "", "", false
 			}
 			return r.ID, r.Name, r.Category, true

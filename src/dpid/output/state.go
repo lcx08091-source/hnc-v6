@@ -689,7 +689,7 @@ func (w *Writer) RecordDNS(clientMAC, clientIP, remoteIP, qname string, ts time.
 		// v5.9.7: 证据账本(DNS 源, log-odds=1.5)
 		// v5.13: 复用 bumpLabelLocked 的分类结果, 不再重复 classifyHost。
 		if w.evidence != nil && c.ClientMAC != "" {
-			if ok && r.ID != "" {
+			if ok && r.appSignal() {
 				w.evidence.Add(c.ClientMAC, r.ID, EvidenceEntry{
 					Ts: ts, Source: SrcDNS, RuleID: r.ID,
 					ParentEventID: host, Detail: host,
@@ -765,19 +765,19 @@ func (w *Writer) RecordTLS(clientMAC, clientIP, remoteIP, sni, ja4 string, ts ti
 		}
 		if (!ok || strings.HasPrefix(r.ID, "_")) && (ja4 != "" || qtp != "") {
 			if cr, cok := MatchCompiledEncrypted(ja4, alpn, qtp, "", net.ParseIP(remoteIP), "", 0); cok {
-				r = l3Rule{ID: cr.AppID, Name: cr.AppName, Category: cr.Category, Priority: PrioritySpecific, Verified: true}
+				r = l3Rule{ID: cr.AppID, Name: cr.AppName, Category: cr.Category, Priority: PrioritySpecific}
 				ok = true
 				fingerprintHit = true
 				evid := "fp:" + ja4
 				if ja4 == "" && qtp != "" {
 					evid = "qtp:" + qtp
 				}
-				bumpLabelWithBytes(c.Apps, r.ID, r.Name, r.Category, evid, now, 0, true, "", false)
-				bumpLabelWithBytes(w.globalApps, r.ID, r.Name, r.Category, evid, now, 0, true, "", false)
+				bumpLabelWithBytes(c.Apps, r.ID, r.Name, r.Category, evid, now, 0, false, "", false)
+				bumpLabelWithBytes(w.globalApps, r.ID, r.Name, r.Category, evid, now, 0, false, "", false)
 				if r.Category != "" {
 					catName := categoryLabel(r.Category)
-					bumpLabelWithBytes(c.Categories, r.Category, catName, "", evid, now, 0, true, "", false)
-					bumpLabelWithBytes(w.globalCategories, r.Category, catName, "", evid, now, 0, true, "", false)
+					bumpLabelWithBytes(c.Categories, r.Category, catName, "", evid, now, 0, false, "", false)
+					bumpLabelWithBytes(w.globalCategories, r.Category, catName, "", evid, now, 0, false, "", false)
 				}
 			}
 		}
@@ -795,7 +795,7 @@ func (w *Writer) RecordTLS(clientMAC, clientIP, remoteIP, sni, ja4 string, ts ti
 				IPNames:   w.ipNames.Load(),
 				Now:       ts,
 			}); vok && verd.AppID != "" {
-				r = l3Rule{ID: verd.AppID, Name: verd.AppName, Category: verd.Category, Priority: PrioritySpecific, Verified: verd.Confidence >= 0.75}
+				r = l3Rule{ID: verd.AppID, Name: verd.AppName, Category: verd.Category, Priority: PrioritySpecific}
 				ok = true
 				echBlindHit = true
 				evid := "ech:" + verd.AppID
@@ -811,48 +811,40 @@ func (w *Writer) RecordTLS(clientMAC, clientIP, remoteIP, sni, ja4 string, ts ti
 				}
 			}
 		}
-		if ok && r.ID != "" && r.Verified && !isBlindOrECH && ja4 != "" {
+		// 个人指纹、ECH 反推、时间传播只可展示候选，不能回流为直接证据。
+		directApp := ok && r.appSignal() && !isBlindOrECH && !fingerprintHit && !echBlindHit
+		if directApp && r.Verified && ja4 != "" {
 			DefaultECHBlindEngine.ObserveVerifiedFlow(r.ID, r.Name, r.Category, ja4, isQUIC, 443, nil, ts)
 		}
 		if !ok && host != "" && !isBlindOrECH {
 			w.bumpUnknownLocked(c, host, now)
 		}
-		discRule, discKnown = r, ok
+		discKnown = ok || isBlindOrECH
+		if directApp {
+			discRule = r
+		}
 		ck := c.ClientMAC
 		if ck == "" {
 			ck = clientIP
 		}
-		deterministicHit := ok && r.ID != "" && !strings.HasPrefix(r.ID, "_") && (!isBlindOrECH || (r.Verified && !echBlindHit))
+
 		// BUG-011 + P1-19: 仅当 r.Verified && !isBlindOrECH 时写入全局 IPAppMap,
 		// 严禁将 >=0.30 未验证 ECH 盲猜或公共 ECH Anycast 外层 IP 写入 IPAppMap 误限速共享 CDN。
-		if deterministicHit && w.causal != nil {
+		if directApp && w.causal != nil {
 			w.causal.RecordAnchor(ck, ts.UnixMilli(), r, remoteIP, ja4, qtp)
 		}
-		if ok && r.ID != "" && remoteIP != "" {
-			if r.Verified && !isBlindOrECH && w.IPAppMap != nil {
-				source := "tls"
-				if fingerprintHit {
-					source = "fingerprint"
-				}
-				w.IPAppMap.Record(remoteIP, r.ID, r.Name, r.Category, now, source, CaptureClientKey(c.ClientMAC, c.ClientIP))
+		if directApp && remoteIP != "" {
+			if r.Verified && w.IPAppMap != nil {
+				w.IPAppMap.Record(remoteIP, r.ID, r.Name, r.Category, now, "tls", CaptureClientKey(c.ClientMAC, c.ClientIP))
 			}
-			// v5.9.7: 证据账本(TLS 源, log-odds=2.0; 排除未验证 ECH 盲猜)
-			if (r.Verified || !isBlindOrECH) && w.evidence != nil && c.ClientMAC != "" {
-				evDetail := host
-				if evDetail == "" {
-					if ja4 != "" {
-						evDetail = "fp:" + ja4
-					} else {
-						evDetail = "qtp:" + qtp
-					}
-				}
+			if w.evidence != nil && c.ClientMAC != "" {
 				w.evidence.Add(c.ClientMAC, r.ID, EvidenceEntry{
 					Ts: ts, Source: SrcTLS, RuleID: r.ID,
-					ParentEventID: evDetail, Detail: evDetail,
+					ParentEventID: host, Detail: host,
 				})
 			}
 		}
-		if !deterministicHit && w.causal != nil {
+		if !ok && w.causal != nil {
 			// v6.1.0-rc.3: 盲态 QUIC Initial (UDP/17) 与 ECH TLS (TCP/6) 握手未命中确定性规则时,
 			// 走 120ms 门控时间因果突发传播; 命中后与 RecordFlow 一致记入应用归属及 ip_app_map,
 			// 且绝不将次级传播结果喂回 RecordAnchor 防止级联传染。
@@ -967,7 +959,7 @@ func (w *Writer) RecordFlow(clientMAC, clientIP, remoteIPRaw string, isUDP bool,
 	w.enforceGlobalFlowLimitLocked(now)
 
 	// v5.9.7: 证据账本(flow 源, log-odds=0.5; ParentEventID 用 flowKey 指纹)
-	if ok && w.evidence != nil && c.ClientMAC != "" && rule.ID != "" {
+	if ok && w.evidence != nil && c.ClientMAC != "" && rule.appSignal() {
 		w.evidence.Add(c.ClientMAC, rule.ID, EvidenceEntry{
 			Ts: ts, Source: SrcFlow, RuleID: rule.ID,
 			ParentEventID: flowKey, Detail: remoteIPRaw,
@@ -1003,7 +995,7 @@ func (w *Writer) RecordFlow(clientMAC, clientIP, remoteIPRaw string, isUDP bool,
 		// v5.37.0: ECH 隐藏 SNI / 纯 IP 游戏 UDP 流 / 未命中域名流走编译态个人指纹 + SPLT 序列融合识别
 		if !matchedFallback && (flowSPLTSig != 0 || flowSPLTPrefix != "") {
 			if cr, cok := MatchCompiledEncrypted("", "", "", "", remoteIP, flowSPLTPrefix, flowSPLTSig); cok {
-				spltRule := l3Rule{ID: cr.AppID, Name: cr.AppName, Category: cr.Category, Priority: PrioritySpecific, Verified: true}
+				spltRule := l3Rule{ID: cr.AppID, Name: cr.AppName, Category: cr.Category, Priority: PrioritySpecific}
 				w.applyRuleHitLocked(c, spltRule, "splt:"+cr.PrefixKey, remoteIP, remoteIPStr, proto, port, bytes, now, pps, txFromClient)
 				matchedFallback = true
 			}
@@ -1084,9 +1076,14 @@ func (w *Writer) enforceGlobalFlowLimitLocked(now int64) {
 // 避免在这把全局锁内再做一次 IP 格式化分配。
 func (w *Writer) applyRuleHitLocked(c *clientAgg, r l3Rule, remoteEvidence string, remoteIP net.IP, remoteIPStr string, proto matchProto, port uint16, bytes uint64, now int64, pps float64, txFromClient bool) {
 	subKey, subCat, subHit := classifySubCategory(r, remoteIP, proto, port, pps)
+	if remoteEvidence == "causal_burst" || strings.HasPrefix(remoteEvidence, "splt:") {
+		r.Verified = false
+	}
 
-	bumpLabelWithBytes(c.Apps, r.ID, r.Name, r.Category, remoteEvidence, now, bytes, r.Verified, subKey, txFromClient)
-	bumpLabelWithBytes(w.globalApps, r.ID, r.Name, r.Category, remoteEvidence, now, bytes, r.Verified, subKey, txFromClient)
+	if !r.noApp {
+		bumpLabelWithBytes(c.Apps, r.ID, r.Name, r.Category, remoteEvidence, now, bytes, r.Verified, subKey, txFromClient)
+		bumpLabelWithBytes(w.globalApps, r.ID, r.Name, r.Category, remoteEvidence, now, bytes, r.Verified, subKey, txFromClient)
+	}
 
 	cat := r.Category
 	if subHit && subCat != "" {
@@ -1099,7 +1096,7 @@ func (w *Writer) applyRuleHitLocked(c *clientAgg, r l3Rule, remoteEvidence strin
 	// rc30.6: record IP→app for downstream limiter. Only record real public
 	// remote IPs (not the client itself); we use remoteIP from EventFlow which
 	// is already the non-client side.
-	if remoteIP != nil && w.IPAppMap != nil && r.ID != "" {
+	if remoteIP != nil && w.IPAppMap != nil && r.ID != "" && !r.noApp {
 		src := "flow"
 		switch {
 		case remoteEvidence == "causal_burst":
@@ -1124,8 +1121,10 @@ func (w *Writer) bumpLabelLocked(c *clientAgg, host string, now int64, bytes uin
 	if !ok {
 		return l3Rule{}, false
 	}
-	bumpLabelWithBytes(c.Apps, r.ID, r.Name, r.Category, host, now, bytes, r.Verified, "", false)
-	bumpLabelWithBytes(w.globalApps, r.ID, r.Name, r.Category, host, now, bytes, r.Verified, "", false)
+	if !r.noApp {
+		bumpLabelWithBytes(c.Apps, r.ID, r.Name, r.Category, host, now, bytes, r.Verified, "", false)
+		bumpLabelWithBytes(w.globalApps, r.ID, r.Name, r.Category, host, now, bytes, r.Verified, "", false)
+	}
 	catName := categoryLabel(r.Category)
 	bumpLabelWithBytes(c.Categories, r.Category, catName, "", host, now, bytes, r.Verified, "", false)
 	bumpLabelWithBytes(w.globalCategories, r.Category, catName, "", host, now, bytes, r.Verified, "", false)
@@ -1810,7 +1809,7 @@ func (w *Writer) ObserveHandshakeSideChannel(clientMAC, clientIP, remoteIP, sni 
 		}
 	}
 	if effHost != "" {
-		if r, hit := classifyHost(effHost); hit && r.ID != "" {
+		if r, hit := classifyHost(effHost); hit && r.appSignal() {
 			if mb := c.getOrCreateBurst(r.ID); mb != nil {
 				mb.OnHandshake(nowMs, dtMs, firstConsume, isQUIC)
 			}
@@ -1883,7 +1882,7 @@ func (w *Writer) ObserveFlowSideChannel(clientMAC, clientIP, remoteIP string, is
 	if appID == "" && w.IPAppMap != nil && remoteIP != "" {
 		w.IPAppMap.mu.Lock()
 		if e := w.IPAppMap.entries[remoteIP]; e != nil && !e.Ambiguous && !e.Inferred &&
-			(e.Client == "" || e.Client == c.ClientMAC) && now >= e.LastSeen && now-e.LastSeen <= ipAppMapMaxAgeSec {
+			e.Client != "" && e.Client == CaptureClientKey(c.ClientMAC, c.ClientIP) && now >= e.LastSeen && now-e.LastSeen <= ipAppMapMaxAgeSec {
 			appID = e.AppID
 		}
 		w.IPAppMap.mu.Unlock()

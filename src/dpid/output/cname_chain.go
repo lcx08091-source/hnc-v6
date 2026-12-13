@@ -72,7 +72,7 @@ func BestClassifiedCNAMEHop(qname string, cn map[string]string, fallbackFinal st
 	if cur == "" {
 		return fallbackFinal
 	}
-	if r, ok := classifyHost(cur); ok && r.ID != "" && !strings.HasPrefix(r.ID, "_") {
+	if r, ok := classifyHost(cur); ok && r.appSignal() {
 		return fallbackFinal
 	}
 	visited := map[string]bool{cur: true}
@@ -86,7 +86,7 @@ func BestClassifiedCNAMEHop(qname string, cn map[string]string, fallbackFinal st
 		if isGenericMultiTenantCDN(cur) {
 			continue
 		}
-		if r, ok := classifyHost(cur); ok && r.ID != "" && !strings.HasPrefix(r.ID, "_") {
+		if r, ok := classifyHost(cur); ok && r.appSignal() {
 			return cur
 		}
 	}

@@ -233,8 +233,13 @@ func resolveHostAndCNAME(qname string, recs []DNSAnswer) (realHost, cnameHop, ru
 
 	// 1. 直接匹配原始 QName(若非公共 ECH 外层名且非泛多租户 CDN)
 	if !IsECHPublicName(qn) && !isGenericMultiTenantCDN(qn) {
-		if r, ok := classifyHost(qn); ok && r.ID != "" && !strings.HasPrefix(r.ID, "_") {
-			return qn, "", r.ID, r.Name, r.Category
+		if r, ok := classifyHost(qn); ok {
+			if r.noApp {
+				return qn, "", "", "", ""
+			}
+			if r.appSignal() {
+				return qn, "", r.ID, r.Name, r.Category
+			}
 		}
 	}
 
@@ -266,7 +271,7 @@ func resolveHostAndCNAME(qname string, recs []DNSAnswer) (realHost, cnameHop, ru
 		if hop != "" && hop != qn {
 			cnameHop = hop
 			if !isGenericMultiTenantCDN(hop) {
-				if r, ok := classifyHost(hop); ok && r.ID != "" && !strings.HasPrefix(r.ID, "_") {
+				if r, ok := classifyHost(hop); ok && r.appSignal() {
 					return qn, hop, r.ID, r.Name, r.Category
 				}
 			}
@@ -536,7 +541,7 @@ func (e *ECHBlindEngine) Infer(q ECHBlindQuery) (ECHBlindVerdict, bool) {
 
 	// 若并非盲态 ECH 外层名且自身明文 SNI 可直接命中专属规则, 直接返回明文规则结果。
 	if !IsECHBlindOrOuterSNI(q.OuterSNI, q.HasECHExt) {
-		if r, ok := classifyHost(q.OuterSNI); ok && r.ID != "" && !strings.HasPrefix(r.ID, "_") {
+		if r, ok := classifyHost(q.OuterSNI); ok && r.appSignal() {
 			comp := companyOfRule(r.ID)
 			v := ECHBlindVerdict{
 				AppID:           r.ID,
@@ -581,7 +586,7 @@ func (e *ECHBlindEngine) Infer(q ECHBlindQuery) (ECHBlindVerdict, bool) {
 				clientScoped = true
 			}
 		}
-		if svcbRec == nil {
+		if svcbRec == nil && cip == "" {
 			if r := e.byRemoteIP[rip]; r != nil && !r.ambiguous && r.expireUnix > nowSec && r.observedUnix <= nowSec {
 				svcbRec = r
 			}
@@ -685,12 +690,12 @@ func (e *ECHBlindEngine) Infer(q ECHBlindQuery) (ECHBlindVerdict, bool) {
 			if ent.App != "" && !strings.HasPrefix(ent.App, "_") {
 				appID, appName, category = ent.App, ent.AppName, ent.Category
 			} else if ent.Name != "" && !isGenericMultiTenantCDN(ent.Name) {
-				if r, ok := classifyHost(ent.Name); ok && r.ID != "" && !strings.HasPrefix(r.ID, "_") {
+				if r, ok := classifyHost(ent.Name); ok && r.appSignal() {
 					appID, appName, category = r.ID, r.Name, r.Category
 				}
 			}
 			if appID == "" && cnameHop != "" && !isGenericMultiTenantCDN(cnameHop) {
-				if r, ok := classifyHost(cnameHop); ok && r.ID != "" && !strings.HasPrefix(r.ID, "_") {
+				if r, ok := classifyHost(cnameHop); ok && r.appSignal() {
 					appID, appName, category = r.ID, r.Name, r.Category
 				}
 			}
@@ -716,14 +721,14 @@ func (e *ECHBlindEngine) Infer(q ECHBlindQuery) (ECHBlindVerdict, bool) {
 		}
 		if parsedIP != nil {
 			if parsedIP.To4() != nil {
-				if r, ok := classifyFlowIP(parsedIP, proto, q.DstPort); ok && r.ID != "" && !strings.HasPrefix(r.ID, "_") {
+				if r, ok := classifyFlowIP(parsedIP, proto, q.DstPort); ok && r.appSignal() {
 					appID, appName, category = r.ID, r.Name, r.Category
 					company = companyOfRule(appID)
 					score += 0.52
 					addSrc("ip_cidr")
 				}
 			} else {
-				if r, ok := classifyFlowIPv6(parsedIP, proto, q.DstPort); ok && r.ID != "" && !strings.HasPrefix(r.ID, "_") {
+				if r, ok := classifyFlowIPv6(parsedIP, proto, q.DstPort); ok && r.appSignal() {
 					appID, appName, category = r.ID, r.Name, r.Category
 					company = companyOfRule(appID)
 					score += 0.52

@@ -519,7 +519,7 @@ func (t *IPNameTable) flushWithRules(now time.Time, rules loadedRules) error {
 		if (!ok || r.ID == "") && e.CNAME != "" {
 			r, ok = rules.classifyHost(e.CNAME)
 		}
-		if ok && r.ID != "" {
+		if ok && r.ID != "" && !r.noApp {
 			e.App, e.AppName, e.Category = r.ID, r.Name, r.Category
 		}
 		e.Exp = it.expire
