@@ -591,6 +591,15 @@ function setVaultRowsHtml() {
     (SET_VAULT.lastWarning ? '<div class="note warn">' + esc(SET_VAULT.lastWarning) + '</div>' : '') +
     '<input id="set-vault-file" type="file" accept=".json,application/json" hidden>';
 }
+function slaCaptureRows(sla) {
+  var count = function (n) { return Number.isInteger(n) && n >= 0 ? String(n) : '未统计'; };
+  var marker = function (b) { return b === true ? '有' : b === false ? '无' : '未知'; };
+  var qos = sla.qos_fallback_active, uplink = sla.uplink_unsupported;
+  return sItem(['gray', 'refresh'], 'DPI 启动 / 保护记录', '累计启动 · 近 60 秒保护记录，含启动预记',
+    val(count(sla.dpid_restart_count) + ' / ' + count(sla.dpid_crash_recent))) +
+    sItem(['gray', 'flask'], '能力降级标记', 'QoS 回退 / 上行受限，仅表示标记文件存在',
+      val(marker(qos) + ' / ' + marker(uplink), qos === false && uplink === false ? '' : 'warn'));
+}
 function renderSettings(anim1) {
   var c = S.cfg || {}, ac = S.alertCfg || {}, mq = ac.monthly_quota || {}, an = ac.anomaly_traffic || {}, ud = ac.unknown_device || {}, sla = S.sla || {}, rs = S.runStatus || {};
   var guardView = offloadPresentation();
@@ -669,10 +678,9 @@ function renderSettings(anim1) {
         val(num(rs.watchdog) > 0 ? (num(rs.watchdog_hb_age) > 120 ? '可能卡住' : '正常') : '未运行', num(rs.watchdog) > 0 && !(num(rs.watchdog_hb_age) > 120) ? 'ok' : 'bad'))) + scStatusRows()]);
   var nz = function (v) { return v == null ? '未统计' : String(v); }, slaCls = function (v) { return v == null ? '' : num(v) ? 'warn' : 'ok'; };
   groups.push(['运行健康', statsHealthHtml() + (!S.sla ? sItem(['gray', 'heart'], '运行健康', '暂无数据', val('—')) :
-    sItem(['gray', 'refresh'], 'dpid 重启 / 近期崩溃', '累计重启 · 近期崩溃循环', val(nz(sla.dpid_restart_count) + ' / ' + nz(sla.dpid_crash_recent), num(sla.dpid_crash_recent) ? 'warn' : '')) +
+    slaCaptureRows(sla) +
     sItem(['gray', 'layers'], 'watchdog 全量重建', 'tc 树被整体重建的次数', val(nz(sla.watchdog_full_restore_count), slaCls(sla.watchdog_full_restore_count))) +
-    sItem(['gray', 'tool'], 'tc 修复失败 / 上行失败', '自修复熔断 · 上行 IFB/police 失败', val(nz(sla.tc_repair_fail_count) + ' / ' + nz(sla.uplink_fail_count), sla.tc_repair_fail_count == null && sla.uplink_fail_count == null ? '' : num(sla.tc_repair_fail_count) + num(sla.uplink_fail_count) ? 'warn' : 'ok')) +
-    sItem(['gray', 'flask'], '能力降级标记', 'qos_fallback / uplink_unsupported', val([sla.qos_fallback_active ? 'QoS 兼容链路' : '', sla.uplink_unsupported ? '上行不支持' : ''].filter(Boolean).join(' · ') || '无', sla.qos_fallback_active || sla.uplink_unsupported ? 'warn' : 'ok')))]);
+    sItem(['gray', 'tool'], 'tc 修复失败 / 上行失败', '自修复熔断 · 上行 IFB/police 失败', val(nz(sla.tc_repair_fail_count) + ' / ' + nz(sla.uplink_fail_count), sla.tc_repair_fail_count == null && sla.uplink_fail_count == null ? '' : num(sla.tc_repair_fail_count) + num(sla.uplink_fail_count) ? 'warn' : 'ok')))]);
   groups.push(['维护', setVaultRowsHtml() +
     (localControlAvailable() ? sBtn(['orange', 'bolt'], '暂停 HNC', '保留配置并停止网络管控，可从本机模块管理器恢复', 'svc-pause', '暂停', 'warn') : '') +
     sBtn(['blue', 'refresh'], '重启 HNC 服务', '重新启动所有后台管控与识别服务（已设好的规则不会丢失，耗时约几秒）', 'svc-restart', '重启', 'danger') +
