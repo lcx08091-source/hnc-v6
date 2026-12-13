@@ -721,24 +721,33 @@ function v6RecalcLeakWatermark(data) {
 }
 
 /* ── LeakGuard 数据归一化（对齐 v6_leakguard_api.go LeakEvent: 支持本机 host 与热点 hotspot 双来源） ── */
+// 连接记录的端口和身份必须来自原始快照，不能按常见值补全或四舍五入。
+function v6FlowNumber(value, max, fallback) {
+  if (typeof value === 'string' && /^\d+$/.test(value)) value = Number(value);
+  return typeof value === 'number' && value >= 0 && value <= max && Math.floor(value) === value ? value : fallback;
+}
+
+function v6FlowDevice(mac, ip) {
+  if (S.devicesStale || !Array.isArray(S.devices)) return null;
+  if (mac) return devBy(mac);
+  if (!ip) return null;
+  var candidates = S.devices.filter(function (d) { return d.online && d.ip === ip; });
+  return candidates.length === 1 ? candidates[0] : null;
+}
+
 function v6NormLeakEvent(raw, idx, batchCounts) {
   raw = raw || {};
   var ts = num(raw.ts != null ? raw.ts : (raw.timestamp != null ? raw.timestamp : raw.created_at), 0);
   var mac = String(raw.mac || raw.client_mac || raw.src_mac || '').toLowerCase();
   var srcIp = String(raw.src_ip || raw.client_ip || raw.ip || '');
-  var uid = raw.uid != null ? Math.round(num(raw.uid, 0)) : 0;
+  var uid = v6FlowNumber(raw.uid, 2147483647, 0);
   var rawPkgStr = String(raw.pkg || raw.package || '').trim();
   var pkg = v6CleanHostRealPkg(rawPkgStr);
   var appName = String(raw.app_name || '').trim();
   var originRaw = String(raw.origin || '').toLowerCase().trim();
   var origin = (originRaw === 'host' || (!originRaw && !mac && (uid > 0 || rawPkgStr))) ? 'host' : 'hotspot';
 
-  var d = (origin === 'hotspot' && mac) ? devBy(mac) : null;
-  if (origin === 'hotspot' && !d && srcIp && Array.isArray(S.devices)) {
-    for (var i = 0; i < S.devices.length; i++) {
-      if (S.devices[i].ip === srcIp) { d = S.devices[i]; if (!mac) mac = d.mac; break; }
-    }
-  }
+  var d = origin === 'hotspot' ? v6FlowDevice(mac, srcIp) : null;
   var dstHost = String(raw.dst_host || raw.host || raw.domain || raw.dst_ip || '—');
   var dstIp = String(raw.dst_ip || raw.server_ip || '');
   var lType = leakTypeBadgeCode(raw.leak_type || raw.type || raw.kind || 'PLAINTEXT');
@@ -751,8 +760,8 @@ function v6NormLeakEvent(raw, idx, batchCounts) {
   var ua = String(raw.user_agent || raw.ua || meta.ua || '（未携带客户端标识）');
   var id = String(raw.id || raw.event_id || (ts + '_' + origin + '_' + (uid || srcIp) + '_' + lType + '_' + dstHost + '_' + (idx || 0)));
   var hostLower = dstHost.toLowerCase();
-  var dstPortNum = num(raw.dst_port != null ? raw.dst_port : raw.dport, 80);
-  var protoStr = String(raw.proto || 'tcp').toLowerCase();
+  var dstPortNum = v6FlowNumber(raw.dst_port != null ? raw.dst_port : raw.dport, 65535, 0);
+  var protoStr = String(raw.proto || '').toLowerCase();
   var isBlocked = raw.is_blocked === true || raw.blocked === true ||
     (origin !== 'host' && !!V6.lg.blocked_set[hostLower]) ||
     (origin === 'host' && (
@@ -772,7 +781,7 @@ function v6NormLeakEvent(raw, idx, batchCounts) {
   var devLabel = origin === 'host'
     ? v6HostEventAppLabel(appName, pkg, uid)
     : (raw.device_name || (d ? d.name : '') || (srcIp || mac || '未知设备'));
-  var srcPort = Math.max(0, Math.round(num(raw.src_port != null ? raw.src_port : (raw.sport != null ? raw.sport : raw.client_port), 0)));
+  var srcPort = v6FlowNumber(raw.src_port != null ? raw.src_port : (raw.sport != null ? raw.sport : raw.client_port), 65535, 0);
 
   return {
     id: id,
@@ -781,12 +790,13 @@ function v6NormLeakEvent(raw, idx, batchCounts) {
     timeStr: raw.time_str || fmtClockTs(ts),
     origin: origin,
     scope: origin,
+    readOnly: !!originRaw && originRaw !== origin,
     uid: uid,
     pkg: pkg,
     app_name: appName,
     mac: mac,
     devName: devLabel,
-    src_ip: srcIp || (d && d.ip) || '',
+    src_ip: srcIp,
     src_port: srcPort,
     sport: srcPort,
     dst_ip: dstIp,
@@ -1338,42 +1348,42 @@ function v6HostFlowCount() {
 function v6NormScalpelFlowList(fl) {
   if (!Array.isArray(fl)) return [];
   var nowSec = Date.now() / 1000;
-  return fl.map(function (f, idx) {
+  var ids = Object.create(null);
+  var rows = fl.map(function (f, idx) {
+    if (!f || typeof f !== 'object') throw new Error('实时连接记录不完整');
     var mac = String(f.mac || '').toLowerCase();
     var srcIp = String(f.src_ip || '');
-    var uid = f.uid != null ? Math.round(num(f.uid, -1)) : -1;
+    var uid = v6FlowNumber(f.uid, 2147483647, -1);
     var rawPkg = String(f.package || f.pkg || '');
     var pkg = v6CleanHostRealPkg(rawPkg);
     var hostAppName = String(f.host_app_name || '');
     var scopeRaw = String(f.scope || '').toLowerCase();
     var flowScope = (scopeRaw === 'host' || (!scopeRaw && !mac && (uid >= 0 || rawPkg || hostAppName))) ? 'host' : 'hotspot';
 
-    var d = (flowScope === 'hotspot' && mac) ? devBy(mac) : null;
-    if (flowScope === 'hotspot' && !d && srcIp && Array.isArray(S.devices)) {
-      for (var i = 0; i < S.devices.length; i++) {
-        if (S.devices[i].ip === srcIp) { d = S.devices[i]; if (!mac) mac = d.mac; break; }
-      }
-    }
-    var rawProto = String(f.proto || 'tcp').toLowerCase();
-    var sport = Math.round(num(f.sport != null ? f.sport : f.src_port, 0));
-    var dport = Math.round(num(f.dport != null ? f.dport : f.dst_port, 0));
+    var d = flowScope === 'hotspot' ? v6FlowDevice(mac, srcIp) : null;
+    var rawProto = String(f.proto || '').toLowerCase();
+    var sport = v6FlowNumber(f.sport != null ? f.sport : f.src_port, 65535, 0);
+    var dport = v6FlowNumber(f.dport != null ? f.dport : f.dst_port, 65535, 0);
     var isQuic = rawProto === 'quic' || (rawProto === 'udp' && dport === 443);
     var frozenUntil = num(f.frozen_until, 0);
     var ownerLabel = flowScope === 'host'
       ? (uid === 0 && !hostAppName && !pkg ? 'Root / 内核系统' : v6HostEventAppLabel(hostAppName, pkg, uid))
       : (f.device_name || (d ? d.name : '') || srcIp || '未知设备');
 
+    var id = String(f.flow_key || f.id || (flowScope + '|' + rawProto + '|' + srcIp + ':' + sport + '|' + f.dst_ip + ':' + dport + '|' + idx));
+    ids[id] = (ids[id] || 0) + 1;
     return {
-      id: String(f.flow_key || f.id || (flowScope + '|' + rawProto + '|' + srcIp + ':' + sport + '|' + f.dst_ip + ':' + dport + '|' + idx)),
+      id: id,
       scope: flowScope,
+      readOnly: !!scopeRaw && scopeRaw !== flowScope,
       uid: uid,
       pkg: pkg,
       host_app_name: hostAppName,
       is_system: f.is_system === true,
       cleartext_risk: String(f.cleartext_risk || ''),
-      proto: rawProto === 'udp' || rawProto === 'quic' ? 'udp' : 'tcp',
-      protoBadge: isQuic ? 'QUIC' : (rawProto === 'udp' ? 'UDP' : 'TCP'),
-      state: String(f.state || 'ESTABLISHED').toUpperCase(),
+      proto: rawProto === 'quic' ? 'udp' : rawProto,
+      protoBadge: isQuic ? 'QUIC' : (rawProto || '协议未知').toUpperCase(),
+      state: String(f.state || '').toUpperCase(),
       frozen: frozenUntil > nowSec,
       frozen_until: frozenUntil,
       mac: mac,
@@ -1385,15 +1395,23 @@ function v6NormScalpelFlowList(fl) {
       dst_host: String(f.domain || f.dst_host || ''),
       app_name: String(f.app_name || hostAppName || ''),
       traffic_type: String(f.traffic_type || ''),
-      rx_bps: num(f.down_bps != null ? f.down_bps : f.rx_bps, 0),
-      tx_bps: num(f.up_bps != null ? f.up_bps : f.tx_bps, 0),
+      rx_bps: v6FlowNumber(f.down_bps != null ? f.down_bps : f.rx_bps, Number.MAX_SAFE_INTEGER, null),
+      tx_bps: v6FlowNumber(f.up_bps != null ? f.up_bps : f.tx_bps, Number.MAX_SAFE_INTEGER, null),
       bytes: num(f.down_bytes, 0) + num(f.up_bytes, 0)
     };
   });
+  rows.forEach(function (f) { if (ids[f.id] > 1) f.readOnly = true; });
+  return rows;
+}
+
+function v6ValidateFlowReply(r, scope) {
+  if (!r || r.ok === false || r.readable === false || !Array.isArray(r.flows)) throw new Error('实时连接表暂不可读');
+  if (r.scope && r.scope !== scope) throw new Error('读取的连接范围不匹配，请刷新');
 }
 
 function v6ApplyScalpelData(r, isDrawerScoped, fromDrawerFetch) {
   if (!r || typeof r !== 'object') return;
+  if (r.readable === false || r.ok === false) { V6.scalpel.readable = false; return; }
   if (typeof r.readable === 'boolean') V6.scalpel.readable = r.readable;
   if (!isDrawerScoped) {
     var rawHsCut = r.cut_total != null ? r.cut_total : r.total_cut_count;
@@ -1423,21 +1441,14 @@ function v6ApplyScalpelData(r, isDrawerScoped, fromDrawerFetch) {
   var parsed = Array.isArray(r.flows) ? v6NormScalpelFlowList(r.flows) : null;
   if (!parsed) return;
   var tot = Math.max(0, Math.round(num(r.total, parsed.length)));
-
-  if (isDrawerScoped) {
-    if (!V6.scalpel.paused || !Array.isArray(V6.scalpel.drawerFlows)) {
-      V6.scalpel.drawerFlows = parsed;
-      V6.scalpel.drawerTotal = tot;
-    }
-  } else {
+  if (!isDrawerScoped) {
     V6.scalpel.globalFlows = parsed;
     V6.scalpel.globalTotalFlows = tot;
-    if (!V6.scalpel.paused && V6.scalpel.open && !V6.scalpel.scopeMac && !V6.scalpel.scopeIp && V6.scalpel.scopeDomain === 'all') {
-      if (fromDrawerFetch || !Array.isArray(V6.scalpel.drawerFlows) || parsed.length >= V6.scalpel.drawerFlows.length) {
-        V6.scalpel.drawerFlows = parsed;
-        V6.scalpel.drawerTotal = tot;
-      }
-    }
+  }
+  // 独立抽屉有自己的刷新代次，后台汇总不可替换当前选择所在列表。
+  if (fromDrawerFetch && (!V6.scalpel.paused || !Array.isArray(V6.scalpel.drawerFlows))) {
+    V6.scalpel.drawerFlows = parsed;
+    V6.scalpel.drawerTotal = tot;
   }
 }
 
@@ -3051,7 +3062,8 @@ function v6HostAppFlowsInnerHtml() {
     return '<div class="lgd-summary-line"><span>当前该应用没有活跃网络套接字连接</span></div>';
   }
   return '<div class="v6-tuple-list" style="max-height:300px">' + st.flows.map(function (f) {
-    var rxB = bps(f.rx_bps), txB = bps(f.tx_bps);
+    var rxB = f.rx_bps == null ? { v: '—', u: '' } : bps(f.rx_bps);
+    var txB = f.tx_bps == null ? { v: '—', u: '' } : bps(f.tx_bps);
     var pCls = f.frozen ? 'b-bad' : (f.protoBadge === 'QUIC' ? 'b-pur' : (f.proto === 'udp' ? 'b-acc' : ''));
     var remMin = f.frozen ? Math.max(1, Math.ceil((f.frozen_until - Date.now() / 1000) / 60)) : 0;
     var riskBadge = f.cleartext_risk === 'http_cleartext'
@@ -3068,10 +3080,11 @@ function v6HostAppFlowsInnerHtml() {
         '<div class="ep">' + escapeHtml(v6FmtHostPort(f.src_ip, f.sport) + ' -> ' + v6FmtHostPort(f.dst_ip, f.dport)) + '</div>' +
       '</div>' +
       '<div class="v6-tuple-rate">↓ ' + rxB.v + ' ' + rxB.u + '<br>↑ ' + txB.v + ' ' + txB.u + '</div>' +
+      (v6BuildScalpelCutPayload(f, 'cut_once') ?
       '<div class="v6-tuple-acts">' +
         '<button type="button" class="lgd-act-btn warn press" data-v6-act="host-sheet-cut" data-freeze="0" data-fid="' + escapeHtml(f.id) + '">' + v6Svg('cut') + '<span>秒断</span></button>' +
         '<button type="button" class="lgd-act-btn dan press" data-v6-act="host-sheet-cut" data-freeze="1" data-fid="' + escapeHtml(f.id) + '">' + v6Svg('freeze') + '<span>冻结15分</span></button>' +
-      '</div>' +
+      '</div>' : '<span class="v6-mono-badge">信息不完整 · 只读</span>') +
     '</div>';
   }).join('') + '</div>';
 }
@@ -3085,9 +3098,17 @@ function v6FetchHostAppFlows() {
   st.loading = true;
   return api.get(V6_API.scalpelFlows, { scope: 'host', uid: reqUid, limit: 100 }, { timeout: 6000 }).then(function (r) {
     if (!st.open || reqUid !== V6.host.appSheet.uid || reqSeq !== st.reqSeq) return;
+    v6ValidateFlowReply(r, 'host');
+    var flows = v6NormScalpelFlowList(r.flows);
+    // Android 的主应用和同一用户的配对 SDK 沙盒可能共用详情页。
+    var appId = reqUid % 100000;
+    var paired = appId >= 10000 && appId < 30000 ? (appId < 20000 ? reqUid + 10000 : reqUid - 10000) : null;
+    if (flows.some(function (f) { return f.scope !== 'host' || (f.uid !== reqUid && f.uid !== paired); })) {
+      throw new Error('连接归属与当前应用不符，请刷新');
+    }
     st.loading = false;
     st.err = '';
-    st.flows = Array.isArray(r && r.flows) ? v6NormScalpelFlowList(r.flows) : [];
+    st.flows = flows;
     var box = document.getElementById('v6-host-sheet-flows');
     if (box) morph(box, v6HostAppFlowsInnerHtml());
     var cnt = document.getElementById('v6-host-sheet-cnt');
@@ -3096,6 +3117,7 @@ function v6FetchHostAppFlows() {
     if (!st.open || reqUid !== V6.host.appSheet.uid || reqSeq !== st.reqSeq) return;
     st.loading = false;
     st.err = errText(e);
+    st.flows = [];
     var box = document.getElementById('v6-host-sheet-flows');
     if (box) {
       var errHtml = v6HostAppFlowsInnerHtml();
@@ -4055,8 +4077,8 @@ function v6FilteredLeakEvents() {
 
 function v6RenderLeakForensicInnerHtml(ev) {
   var srcEnd = ev.src_ip ? v6FmtHostPort(ev.src_ip, ev.src_port || '') : '—';
-  var dstEnd = v6FmtHostPort(ev.dst_ip || ev.dst_host || '—', ev.dst_port || 80);
-  var tupleStr = srcEnd + ' -> ' + dstEnd + ' (' + ev.proto.toUpperCase() + ')';
+  var dstEnd = v6FmtHostPort(ev.dst_ip || ev.dst_host || '—', ev.dst_port);
+  var tupleStr = srcEnd + ' -> ' + dstEnd + ' (' + (ev.proto || '协议未知').toUpperCase() + ')';
   var hostAppLbl = v6HostEventAppLabel(ev.app_name, ev.pkg, ev.uid);
   var realPkg = v6CleanHostRealPkg(ev.pkg);
   var srcOwner = ev.origin === 'host'
@@ -4174,7 +4196,9 @@ function v6LeakStreamHtml() {
         '<div class="lgd-acts">' +
           '<button type="button" class="' + blkBtnCls + '"' + blkBtnExtra + blkBtnActAttr + '>' + blkBtnTxt + '</button>' +
           '<button type="button" class="lgd-act-btn press" data-v6-act="lgd-ignore-sheet" data-id="' + escapeHtml(ev.id) + '">忽略误报</button>' +
-          '<button type="button" class="lgd-act-btn dan press" data-v6-act="lgd-cut-conn" data-id="' + escapeHtml(ev.id) + '">断开连接</button>' +
+          (v6BuildScalpelCutPayload(ev, 'cut_once')
+            ? '<button type="button" class="lgd-act-btn dan press" data-v6-act="lgd-cut-conn" data-id="' + escapeHtml(ev.id) + '">断开连接</button>'
+            : '<button type="button" class="lgd-act-btn press" data-v6-act="lgd-cut-conn" data-id="' + escapeHtml(ev.id) + '">连接详情</button>') +
           '<button type="button" class="lgd-act-btn press" data-v6-act="lgd-toggle-btn" data-id="' + escapeHtml(ev.id) + '">' + (isOpen ? '收起原文' : '查看原文') + '</button>' +
         '</div>' +
       '</div>' +
@@ -4745,15 +4769,12 @@ var v6ScrollToLeakGuard = v6FocusPrivacyPanel;
 /* ═════════════════════ FlowScalpel 正交双域连接清理抽屉（支持全部 / 热点设备 / 本机应用切换） ═════════════════════ */
 function v6FilteredScalpelDrawerFlows() {
   var isDevScoped = !!(V6.scalpel.scopeMac || V6.scalpel.scopeIp);
-  var hasDrawerArr = Array.isArray(V6.scalpel.drawerFlows);
-  var src = (isDevScoped || V6.scalpel.scopeDomain !== 'all')
-    ? (hasDrawerArr ? V6.scalpel.drawerFlows : [])
-    : (hasDrawerArr ? V6.scalpel.drawerFlows : V6.scalpel.globalFlows);
+  var src = Array.isArray(V6.scalpel.drawerFlows) ? V6.scalpel.drawerFlows : [];
   var domScope = isDevScoped ? 'hotspot' : (V6.scalpel.scopeDomain || 'all');
   var pf = V6.scalpel.protoFilter || 'ALL';
   var q = String(V6.scalpel.q || '').trim().toLowerCase();
   return src.filter(function (f) {
-    if (!isDevScoped && domScope !== 'all' && f.scope !== domScope) return false;
+    if (domScope !== 'all' && f.scope !== domScope) return false;
     if (pf === 'TCP' && f.proto !== 'tcp') return false;
     if (pf === 'UDP' && f.proto !== 'udp') return false;
     if (pf === 'FROZEN' && !f.frozen) return false;
@@ -4765,6 +4786,23 @@ function v6FilteredScalpelDrawerFlows() {
   });
 }
 
+function v6CachedFlowNote() {
+  var sc = V6.scalpel, mac = sc.scopeMac;
+  var cached = mac && S.conn && S.conn[mac], d = mac && devBy(mac);
+  var age = cached && Date.now() - cached.at;
+  if (!cached || !(age >= 0 && age <= 15000) || !d || !d.online || S.devicesStale || S.rulesStale ||
+      !cached.ip || cached.ip !== d.ip || (sc.scopeIp && sc.scopeIp !== d.ip) || !!d.sim !== cached.sim) return '';
+  var r = cached.r;
+  if (!r || r.readable === false || !Array.isArray(r.conns) || !r.conns.length ||
+      (r.mac && String(r.mac).toLowerCase() !== mac)) return '';
+  return '<div class="note warn">上次读取的连接 · 仅供参考</div>' +
+    r.conns.slice(0, 8).map(function (c) {
+      if (!c || typeof c !== 'object') return '';
+      return '<div class="v6-tuple-row"><div class="ep">' + escapeHtml((c.name || c.app || '') + ' ' +
+        v6FmtHostPort(c.dst || c.dst_ip, v6FlowNumber(c.dport, 65535, 0))) + '</div></div>';
+    }).join('');
+}
+
 function v6ScalpelListHtml() {
   var hasDrawerArr = Array.isArray(V6.scalpel.drawerFlows);
   var list = v6FilteredScalpelDrawerFlows();
@@ -4772,13 +4810,14 @@ function v6ScalpelListHtml() {
     return '<div class="empty">正在读取实时活跃连接…</div>';
   }
   if (V6.scalpel.err) {
-    return '<div class="note err">' + escapeHtml(V6.scalpel.err) + '</div>';
+    return '<div class="note err">' + escapeHtml(V6.scalpel.err) + '</div>' + v6CachedFlowNote();
   }
   if (!list.length) {
     return '<div class="empty">' + (V6.scalpel.scopeDomain === 'hotspot' && !v6IsHotspotActive() ? '当前热点未开启，热点连接为 0' : '当前筛选范围内没有活跃连接') + '</div>';
   }
   return list.map(function (f) {
-    var rxB = bps(f.rx_bps), txB = bps(f.tx_bps);
+    var rxB = f.rx_bps == null ? { v: '—', u: '' } : bps(f.rx_bps);
+    var txB = f.tx_bps == null ? { v: '—', u: '' } : bps(f.tx_bps);
     var pCls = f.frozen ? 'b-bad' : (f.protoBadge === 'QUIC' ? 'b-pur' : (f.proto === 'udp' ? 'b-acc' : ''));
     var dstEp = v6FmtHostPort(f.dst_ip, f.dport);
     var srcEp = v6FmtHostPort(f.src_ip, f.sport);
@@ -4810,10 +4849,11 @@ function v6ScalpelListHtml() {
         '<div class="ep">' + escapeHtml(srcEp + ' -> ' + dstEp) + (f.state && f.state !== 'ESTABLISHED' && f.state !== 'ASSURED' ? (' · ' + escapeHtml(f.state)) : '') + '</div>' +
       '</div>' +
       '<div class="v6-tuple-rate">↓ ' + rxB.v + ' ' + rxB.u + '<br>↑ ' + txB.v + ' ' + txB.u + '</div>' +
+      (v6BuildScalpelCutPayload(f, 'cut_once') ?
       '<div class="v6-tuple-acts">' +
         '<button type="button" class="lgd-act-btn warn press" data-v6-act="scalpel-cut-once" data-fid="' + escapeHtml(f.id) + '">' + v6Svg('cut') + '<span>断开一次</span></button>' +
         '<button type="button" class="lgd-act-btn dan press" data-v6-act="scalpel-cut-freeze" data-fid="' + escapeHtml(f.id) + '">' + v6Svg('freeze') + '<span>冻结15分</span></button>' +
-      '</div>' +
+      '</div>' : '<span class="v6-mono-badge">信息不完整 · 只读</span>') +
     '</div>';
   }).join('');
 }
@@ -4832,13 +4872,13 @@ function v6ScalpelDrawerBodyHtml() {
     ? ('活跃连接 · ' + (sc.devName || sc.scopeIp || sc.scopeMac))
     : (sc.scopeDomain === 'hotspot' ? '热点设备活跃连接' : (sc.scopeDomain === 'host' ? '本机应用活跃连接' : '全网活跃连接手术刀'));
   var shownCount = v6FilteredScalpelDrawerFlows().length;
-  var cntPillTxt = (sc.loading && !Array.isArray(sc.drawerFlows) && !shownCount) ? '读取中…' : ('共 ' + shownCount + ' 条');
+  var cntPillTxt = sc.err ? '读取失败' : (sc.loading && !Array.isArray(sc.drawerFlows) && !shownCount) ? '读取中…' : ('共 ' + shownCount + ' 条');
   var pTabs = [['ALL', '全部'], ['TCP', 'TCP'], ['UDP', 'UDP / QUIC'], ['FROZEN', '冻结中']];
 
   return '<div class="v6-drawer-head">' +
       '<div style="min-width:0">' +
         '<div style="display:flex;align-items:center;gap:6px;font-size:15px;font-weight:750;color:var(--text-1)" id="v6-sc-title">' + v6Svg('scalpel') + '<span>' + escapeHtml(scopeTitle) + '</span></div>' +
-        '<div style="font-size:11.5px;color:var(--text-3);margin-top:2px">「断开一次」秒清卡死套接字；「冻结15分」阻止后台顽固重连</div>' +
+        '<div style="font-size:11.5px;color:var(--text-3);margin-top:2px">断开指定连接，或临时限制该目标的重新连接</div>' +
       '</div>' +
       '<button type="button" class="v6-mini-btn press" data-v6-act="scalpel-close">关闭</button>' +
     '</div>' +
@@ -4873,7 +4913,7 @@ function v6RefreshScalpelDrawerList() {
   var cntEl = document.getElementById('v6-sc-cnt-pill');
   if (cntEl) {
     var shownLen = v6FilteredScalpelDrawerFlows().length;
-    cntEl.textContent = (V6.scalpel.loading && !Array.isArray(V6.scalpel.drawerFlows) && !shownLen)
+    cntEl.textContent = V6.scalpel.err ? '读取失败' : (V6.scalpel.loading && !Array.isArray(V6.scalpel.drawerFlows) && !shownLen)
       ? '读取中…'
       : ('共 ' + shownLen + ' 条');
   }
@@ -4897,7 +4937,6 @@ function v6FetchScalpelFlows() {
   var isScopedReq = isDevScoped || domScope !== 'all';
   var reqMac = V6.scalpel.scopeMac;
   var reqIp = V6.scalpel.scopeIp;
-  var reqDevName = V6.scalpel.devName;
   var reqSeq = (V6.scalpel.reqSeq || 0) + 1;
   V6.scalpel.reqSeq = reqSeq;
   var params = { scope: domScope, limit: 200 };
@@ -4905,12 +4944,17 @@ function v6FetchScalpelFlows() {
   if (v6ValidIp(reqIp)) params.ip = reqIp;
 
   V6.scalpel.loading = true;
-  V6.scalpel.err = '';
   return api.get(V6_API.scalpelFlows, params, { timeout: 7000 }).then(function (r) {
     if (!V6.scalpel.open || reqSeq !== V6.scalpel.reqSeq) return;
     V6.scalpel.loading = false;
     if (V6.scalpel.paused && Array.isArray(V6.scalpel.drawerFlows)) return;
-    if (r && (r.hotspot_flows != null || r.host_flows != null)) {
+    v6ValidateFlowReply(r, domScope);
+    if (isDevScoped && r.flows.some(function (f) {
+      return !f || f.scope === 'host' || (reqMac && f.mac && String(f.mac).toLowerCase() !== reqMac) ||
+        (reqIp && f.src_ip !== reqIp && f.dst_ip !== reqIp);
+    })) throw new Error('连接归属与当前设备不符，请刷新');
+    V6.scalpel.err = '';
+    if (r.hotspot_flows != null || r.host_flows != null) {
       V6.scalpel.hasSplitCounts = true;
       V6.scalpel.hotspotFlows = (!v6IsHotspotActive() || v6OnlineClientCount() <= 0) ? 0 : Math.max(0, Math.round(num(r.hotspot_flows, 0)));
       V6.scalpel.hostFlows = Math.max(0, Math.round(num(r.host_flows, 0)));
@@ -4926,59 +4970,9 @@ function v6FetchScalpelFlows() {
     if (!V6.scalpel.open || reqSeq !== V6.scalpel.reqSeq) return;
     V6.scalpel.loading = false;
     if (V6.scalpel.paused && Array.isArray(V6.scalpel.drawerFlows)) return;
-    if (isDevScoped && reqMac && S.conn && S.conn[reqMac] && S.conn[reqMac].r) {
-      var cr = S.conn[reqMac].r;
-      V6.scalpel.drawerFlows = (cr.conns || []).map(function (c, idx) {
-        var dstStr = String(c.dst || c.dst_ip || '').trim().replace(/^\[|\]$/g, '');
-        var isDstV6 = dstStr.indexOf(':') >= 0;
-        var rawSrc = String(c.src || c.src_ip || '').trim().replace(/^\[|\]$/g, '');
-        var cleanReqIp = String(reqIp || '').trim().replace(/^\[|\]$/g, '');
-        var fbSrcIp = '';
-        if (v6ValidIp(rawSrc) && (!dstStr || (rawSrc.indexOf(':') >= 0) === isDstV6)) {
-          fbSrcIp = rawSrc;
-        } else if (v6ValidIp(cleanReqIp) && (!dstStr || (cleanReqIp.indexOf(':') >= 0) === isDstV6)) {
-          fbSrcIp = cleanReqIp;
-        }
-        var rxBps = c.down_bps != null
-          ? Math.max(0, Math.round(num(c.down_bps, 0)))
-          : (c.rx_bps != null ? Math.max(0, Math.round(num(c.rx_bps, 0))) : Math.round(num(c.bps, 0) * 0.7));
-        var txBps = c.up_bps != null
-          ? Math.max(0, Math.round(num(c.up_bps, 0)))
-          : (c.tx_bps != null ? Math.max(0, Math.round(num(c.tx_bps, 0))) : Math.round(num(c.bps, 0) * 0.3));
-        var totBytes = (c.down_bytes != null || c.up_bytes != null)
-          ? Math.max(0, num(c.down_bytes, 0) + num(c.up_bytes, 0))
-          : Math.max(0, num(c.bytes, 0));
-        return {
-          id: 'fb_' + idx,
-          scope: 'hotspot',
-          uid: -1,
-          pkg: '',
-          host_app_name: '',
-          is_system: false,
-          cleartext_risk: '',
-          proto: c.proto === 'udp' ? 'udp' : 'tcp',
-          protoBadge: c.proto === 'udp' && c.dport === 443 ? 'QUIC' : String(c.proto || 'tcp').toUpperCase(),
-          state: String(c.state || 'ESTABLISHED'),
-          frozen: false,
-          frozen_until: 0,
-          mac: reqMac,
-          devName: reqDevName || reqMac,
-          src_ip: fbSrcIp,
-          sport: num(c.sport, 0),
-          dst_ip: dstStr,
-          dport: num(c.dport, 0),
-          dst_host: String(c.name || ''),
-          app_name: String(c.app || ''),
-          traffic_type: '',
-          rx_bps: rxBps,
-          tx_bps: txBps,
-          bytes: totBytes
-        };
-      });
-      V6.scalpel.drawerTotal = V6.scalpel.drawerFlows.length;
-    } else {
-      V6.scalpel.err = errText(e);
-    }
+    V6.scalpel.drawerFlows = [];
+    V6.scalpel.drawerTotal = 0;
+    V6.scalpel.err = errText(e);
     v6RefreshScalpelDrawerList();
   });
 }
@@ -5686,54 +5680,68 @@ function v6BlockLeakDomain(evId, btn, opts) {
   });
 }
 
+function v6FlowAddress(raw) {
+  if (typeof raw !== 'string') return '';
+  var ip = raw.trim();
+  if (!v6ValidIp(ip)) return '';
+  if (ip.charAt(0) === '[' && ip.charAt(ip.length - 1) === ']') ip = ip.slice(1, -1);
+  if (ip.indexOf(':') < 0) return /(^|\.)0\d/.test(ip) ? '' : ip;
+  // 只用 URL 的本地解析器核验 IPv6 语法，不发起请求。
+  try { return new URL('http://[' + ip + ']/').hostname ? ip : ''; } catch (_) { return ''; }
+}
+
 function v6BuildScalpelCutPayload(flowObj, modeStr) {
-  var p = String(flowObj.proto || 'tcp').toLowerCase();
-  var normProto = (p === 'udp' || p === 'quic') ? 'udp' : 'tcp';
-  var fScope = (flowObj.scope === 'host' || flowObj.origin === 'host') ? 'host' : 'hotspot';
+  if (!flowObj || flowObj.readOnly || (modeStr !== 'cut_once' && modeStr !== 'cut_freeze_15m')) return null;
+  var p = String(flowObj.proto || '').toLowerCase();
+  var scope = flowObj.scope || flowObj.origin;
+  if (flowObj.origin && flowObj.origin !== scope || !/^(tcp|udp|quic)$/.test(p)) return null;
   var out = {
-    mode: modeStr === 'cut_freeze_15m' ? 'cut_freeze_15m' : 'cut_once',
-    scope: fScope,
-    proto: normProto,
-    src_ip: String(flowObj.src_ip || '').trim().replace(/^\[|\]$/g, ''),
-    sport: clamp(Math.round(num(flowObj.sport != null ? flowObj.sport : flowObj.src_port, 0)), 1, 65535),
-    dst_ip: String(flowObj.dst_ip || '').trim().replace(/^\[|\]$/g, ''),
-    dport: clamp(Math.round(num(flowObj.dport != null ? flowObj.dport : flowObj.dst_port, 80)), 1, 65535)
+    mode: modeStr, scope: scope, proto: p === 'quic' ? 'udp' : p,
+    src_ip: v6FlowAddress(flowObj.src_ip),
+    sport: v6FlowNumber(flowObj.sport != null ? flowObj.sport : flowObj.src_port, 65535, 0),
+    dst_ip: v6FlowAddress(flowObj.dst_ip),
+    dport: v6FlowNumber(flowObj.dport != null ? flowObj.dport : flowObj.dst_port, 65535, 0)
   };
-  var rawUid = flowObj.uid != null ? Math.round(num(flowObj.uid, -1)) : -1;
-  if (fScope === 'host' && (rawUid > 0 || (rawUid === 0 && !flowObj.leak_type))) {
-    out.uid = rawUid;
-  } else if (v6ValidMac(flowObj.mac)) {
-    out.mac = String(flowObj.mac).toLowerCase();
-  }
+  if (!out.src_ip || !out.dst_ip || !out.sport || !out.dport ||
+      (out.src_ip.indexOf(':') >= 0) !== (out.dst_ip.indexOf(':') >= 0)) return null;
+  if (scope === 'host') {
+    var uid = v6FlowNumber(flowObj.uid, 2147483647, -1);
+    if (uid < 0 || (uid === 0 && flowObj.leak_type) || flowObj.mac) return null;
+    out.uid = uid;
+  } else if (scope === 'hotspot') {
+    if (!v6ValidMac(flowObj.mac) || S.devicesStale) return null;
+    out.mac = String(flowObj.mac).trim().toLowerCase();
+    var d = devBy(out.mac);
+    if (!d || !d.online || (d.ip && out.src_ip.indexOf(':') < 0 && d.ip !== out.src_ip)) return null;
+    if (S.devices.some(function (x) { return x.online && x.ip === out.src_ip && x.mac !== out.mac; })) return null;
+  } else return null;
   return out;
 }
 
 function v6CutFlow(flowObj, freeze15m, btn) {
-  if (!flowObj) return;
-  if (!v6ValidIp(flowObj.src_ip) || !v6ValidIp(flowObj.dst_ip) || !(num(flowObj.sport, flowObj.src_port) >= 1)) {
-    toast('连接地址信息不完整，请刷新列表后重试', 'warn');
-    return;
-  }
   var mode = freeze15m ? 'cut_freeze_15m' : 'cut_once';
   var payload = v6BuildScalpelCutPayload(flowObj, mode);
-  if (api && typeof api.bumpWriteGen === 'function') api.bumpWriteGen();
-  busyWhile(btn, api.post(V6_API.scalpelCut, payload, { timeout: 8000 })).then(function () {
-    toast(freeze15m
-      ? ('已断开并冻结 15 分钟：' + (flowObj.dst_host || payload.dst_ip))
-      : ('已秒断连接：' + v6FmtHostPort(flowObj.dst_host || payload.dst_ip, payload.dport)));
+  if (!payload) {
+    toast('无法确认唯一的连接和归属，请刷新列表', 'warn');
+    return;
+  }
+  return busyWhile(btn, api.post(V6_API.scalpelCut, payload, { timeout: 8000 })).then(function (r) {
+    if (!r || r.ok !== true || (r.mode && r.mode !== mode)) throw new Error(r && r.error || '未收到有效的操作确认，请重新核验');
+    var untilSec = v6FlowNumber(r.frozen_until, Number.MAX_SAFE_INTEGER, 0);
+    var frozen = freeze15m && untilSec > Date.now() / 1000;
+    var cleared = r.conntrack_deleted === true;
+    var msg = cleared ? '已清理连接记录' : '已下发请求，连接清理待确认';
+    if (freeze15m) msg += frozen ? ' · 已下发冻结规则' : ' · 冻结状态待确认';
+    toast((r.sim ? '模拟 · ' : '') + msg, cleared && (!freeze15m || frozen) ? 'ok' : 'warn');
     if (V6.scalpel.open) {
       if (V6.scalpel.paused) {
         if (Array.isArray(V6.scalpel.drawerFlows)) {
-          if (freeze15m) {
-            var untilSec = Math.floor(Date.now() / 1000) + 900;
+          if (frozen) {
             V6.scalpel.drawerFlows.forEach(function (x) {
-              if (x && x.id === flowObj.id) {
-                x.frozen = true;
-                x.frozen_until = untilSec;
-              }
+              if (x === flowObj) { x.frozen = true; x.frozen_until = untilSec; }
             });
-          } else {
-            V6.scalpel.drawerFlows = V6.scalpel.drawerFlows.filter(function (x) { return !x || x.id !== flowObj.id; });
+          } else if (!freeze15m && cleared) {
+            V6.scalpel.drawerFlows = V6.scalpel.drawerFlows.filter(function (x) { return x !== flowObj; });
           }
         }
         v6RefreshScalpelDrawerList();
@@ -5748,62 +5756,21 @@ function v6CutFlow(flowObj, freeze15m, btn) {
 
 function v6CutLeakEventConn(ev, btn) {
   if (!ev) return;
-  var fastSport = Math.round(num(ev.src_port != null ? ev.src_port : ev.sport, 0));
-  if (v6ValidIp(ev.src_ip) && v6ValidIp(ev.dst_ip) && fastSport >= 1 && fastSport <= 65535) {
-    v6CutFlow(ev, false, btn);
-    return;
-  }
-  var isHostEv = ev.origin === 'host';
-  var evUid = Math.round(num(ev.uid, 0));
-  var qParams = { scope: isHostEv ? 'host' : 'hotspot', limit: 250 };
-  if (isHostEv && evUid > 0) qParams.uid = evUid;
-  if (!isHostEv && v6ValidMac(ev.mac)) qParams.mac = ev.mac;
-  if (!isHostEv && v6ValidIp(ev.src_ip)) qParams.ip = ev.src_ip;
+  if (v6BuildScalpelCutPayload(ev, 'cut_once')) return v6CutFlow(ev, false, btn);
+  // 历史事件可能只有域名、端口或一个 IP。这些信息不足以定位当前连接。
+  var src = v6FmtHostPort(ev.src_ip, ev.sport || ev.src_port);
+  var dst = v6FmtHostPort(ev.dst_ip || ev.dst_host, ev.dport || ev.dst_port);
+  sheet('<h3>连接详情 · 只读</h3><div class="sub">' + escapeHtml(ev.devName || ev.mac || '归属未确认') +
+    '</div><div class="note">' + escapeHtml(src + ' → ' + dst + ' · ' + (ev.proto || '协议未知')) +
+    '</div><div class="note warn">现有记录不足以确认唯一连接，未执行断开操作。请在实时连接列表中核对设备、应用和两端地址。</div>' +
+    '<button type="button" class="btn sec wide press" data-close>关闭</button>');
+}
 
-  busyWhile(btn, api.get(V6_API.scalpelFlows, qParams, { timeout: 7000 }).then(function (r) {
-    var flows = Array.isArray(r && r.flows) ? r.flows : [];
-    var hostLow = String(ev.dst_host || '').toLowerCase();
-    var matched = flows.filter(function (f) {
-      var sp = Math.round(num(f.sport, 0)), dp = Math.round(num(f.dport, 0));
-      if (!v6ValidIp(f.src_ip) || !v6ValidIp(f.dst_ip) || sp < 1 || dp < 1) return false;
-      if (fastSport >= 1 && sp === fastSport && (!ev.src_ip || f.src_ip === ev.src_ip)) return true;
-      if (ev.dst_ip && f.dst_ip === ev.dst_ip) return true;
-      var dom = String(f.domain || '').toLowerCase();
-      if (hostLow && hostLow !== '—' && (dom === hostLow || dom.slice(-(hostLow.length + 1)) === '.' + hostLow || f.dst_ip === hostLow)) return true;
-      return ev.dst_port && dp === ev.dst_port && (!ev.dst_ip && (!hostLow || hostLow === '—'));
-    });
-    if (!matched.length) return { cutN: 0, skipProt: 0, failN: 0, lastErr: null };
-    var chain = Promise.resolve(), cutN = 0, skipProt = 0, failN = 0, lastErr = null;
-    matched.slice(0, 6).forEach(function (mf) {
-      chain = chain.then(function () {
-        return api.post(V6_API.scalpelCut, v6BuildScalpelCutPayload(mf, 'cut_once'), { timeout: 6000 })
-          .then(function () { cutN++; })
-          .catch(function (err) {
-            if (err && err.status === 401) throw err;
-            if (err && err.status === 409) skipProt++;
-            else { failN++; lastErr = err; }
-          });
-      });
-    });
-    return chain.then(function () { return { cutN: cutN, skipProt: skipProt, failN: failN, lastErr: lastErr }; });
-  })).then(function (res) {
-    var appId = evUid > 0 ? (evUid % 100000) : -1;
-    if (res && res.cutN > 0) {
-      toast('已断开 ' + res.cutN + ' 条相关连接' + (res.skipProt > 0 ? ('（跳过 ' + res.skipProt + ' 条受保护连接）') : '') + '：' + (ev.dst_host || ev.dst_ip));
-    } else if (res && res.skipProt > 0) {
-      toast('匹配的 ' + res.skipProt + ' 条连接受系统保护，已跳过断开', 'warn');
-    } else if (res && res.failN > 0 && res.lastErr) {
-      toast(errText(res.lastErr), 'err');
-    } else if (isHostEv && evUid <= 0) {
-      toast('该本机未知连接已结束且未归属具体应用，暂无可断开的活跃连接', 'warn');
-    } else if (isHostEv && appId >= 10000 && appId < 90000) {
-      v6OpenHostAppSheet(evUid, ev.pkg, ev.app_name || ev.devName, false);
-      toast('该短连接已自然结束，已打开此应用的联网管控面板', 'warn');
-    } else {
-      openScalpelDrawer(isHostEv ? '' : ev.mac, isHostEv ? '' : ev.src_ip, isHostEv ? '' : ev.devName, isHostEv ? 'host' : 'hotspot');
-      toast('该短连接已自然结束，已打开实时活跃连接列表', 'warn');
-    }
-  }).catch(function (e) { toast(errText(e), 'err'); });
+function v6UniqueFlowById(rows, id) {
+  var matches = (rows || []).filter(function (x) { return x && x.id === id; });
+  if (matches.length === 1) return matches[0];
+  toast('所选记录已变化或存在重复，请刷新后重新选择', 'warn');
+  return null;
 }
 
 function v6PostExpress(payload, el, msg, opts) {
@@ -6352,12 +6319,8 @@ function v6BindEvents() {
       case 'scalpel-cut-once':
       case 'scalpel-cut-freeze':
         var fid = actEl.getAttribute('data-fid');
-        var hasDrFlows = Array.isArray(V6.scalpel.drawerFlows) && V6.scalpel.drawerFlows.length > 0;
-        var pool = (V6.scalpel.scopeMac || V6.scalpel.scopeIp || V6.scalpel.scopeDomain !== 'all' || hasDrFlows)
-          ? (Array.isArray(V6.scalpel.drawerFlows) ? V6.scalpel.drawerFlows : [])
-          : V6.scalpel.globalFlows;
-        var fl = pool.filter(function (x) { return x.id === fid; })[0];
-        v6CutFlow(fl, act === 'scalpel-cut-freeze', actEl);
+        var fl = v6UniqueFlowById(v6FilteredScalpelDrawerFlows(), fid);
+        if (fl) v6CutFlow(fl, act === 'scalpel-cut-freeze', actEl);
         break;
       case 'host-refresh-all':
         busyWhile(actEl, Promise.all([
@@ -6435,7 +6398,7 @@ function v6BindEvents() {
         break;
       case 'host-sheet-cut':
         var hfid = actEl.getAttribute('data-fid');
-        var hfl = (V6.host.appSheet.flows || []).filter(function (x) { return x.id === hfid; })[0];
+        var hfl = v6UniqueFlowById(V6.host.appSheet.flows, hfid);
         if (hfl) v6CutFlow(hfl, actEl.getAttribute('data-freeze') === '1', actEl);
         break;
       case 'lgd-refresh':
@@ -6529,7 +6492,7 @@ function v6BindEvents() {
         break;
       case 'lgd-cut-conn':
         var ceid = actEl.getAttribute('data-id');
-        var cev = V6.lg.events.filter(function (x) { return x.id === ceid; })[0];
+        var cev = v6UniqueFlowById(V6.lg.events, ceid);
         if (cev) v6CutLeakEventConn(cev, actEl);
         break;
       case 'express-dev':
