@@ -223,3 +223,93 @@ func TestNeighFallback620AddressOwnership(t *testing.T) {
 		t.Fatalf("older owner returned: %#v", got)
 	}
 }
+
+func TestNeighFallback620LegacyProbeAndRecovery(t *testing.T) {
+	l := newFallbackLab620(t)
+	row := fallbackRow620(7, "192.0.2.5", neigh.NUDReachable, 0)
+	row.HasCacheInfo = false
+	l.rows = []neigh.Entry{row}
+	first := l.now.Unix()
+	l.check("192.0.2.5", first)
+	for _, state := range []uint16{neigh.NUDStale, neigh.NUDDelay, neigh.NUDProbe} {
+		l.rows[0].State = state
+		l.now = l.now.Add(15 * time.Second)
+		l.check("192.0.2.5", first)
+	}
+	l.now = l.now.Add(90 * time.Second)
+	l.check("", 0)
+	l.rows[0].State = neigh.NUDReachable
+	l.now = l.now.Add(3 * time.Second)
+	l.check("192.0.2.5", l.now.Unix())
+}
+
+func TestNeighFallback620HistoryBound(t *testing.T) {
+	l := newFallbackLab620(t)
+	row := fallbackRow620(7, "192.0.2.5", neigh.NUDReachable, 0)
+	row.HasCacheInfo = false
+	l.rows = []neigh.Entry{row}
+	l.check("192.0.2.5", l.now.Unix())
+	l.now = l.now.Add(2 * time.Minute)
+	for i := 0; i < 1024; i++ {
+		l.rows = append(l.rows, fallbackRow620(7, fmt.Sprintf("2001:db8::%x", i+1), neigh.NUDReachable, 0))
+	}
+	l.check("", 0)
+	l.rows = []neigh.Entry{row}
+	l.now = l.now.Add(3 * time.Second)
+	l.check("", 0)
+	l.index = 8
+	l.rows[0].IfIndex = 8
+	l.check("192.0.2.5", l.now.Unix())
+}
+
+func TestNeighFallback620StableAddressChoice(t *testing.T) {
+	l := newFallbackLab620(t)
+	l.rows = []neigh.Entry{
+		fallbackRow620(7, "192.0.2.4", neigh.NUDReachable, 20*time.Second),
+		fallbackRow620(7, "192.0.2.6", neigh.NUDStale, 10*time.Second),
+		fallbackRow620(7, "192.0.2.5", neigh.NUDReachable, 10*time.Second),
+		fallbackRow620(7, "192.0.2.8", neigh.NUDReachable, 10*time.Second),
+	}
+	l.check("192.0.2.5", l.now.Unix()-10)
+	for i := 0; i < 2; i++ {
+		l.rows[i], l.rows[3-i] = l.rows[3-i], l.rows[i]
+	}
+	l.now = l.now.Add(3 * time.Second)
+	l.check("192.0.2.5", l.now.Unix()-10)
+	l.rows = []neigh.Entry{
+		fallbackRow620(7, "192.0.2.5", neigh.NUDReachable, 1*time.Second),
+		fallbackRow620(7, "192.0.2.5", neigh.NUDReachable, 1*time.Second),
+	}
+	l.rows[1].MAC = "aa:bb:cc:dd:ee:06"
+	l.now = l.now.Add(3 * time.Second)
+	l.check("", 0)
+}
+
+func TestNeighFallback620FreshDevicesNeedNoLookup(t *testing.T) {
+	l := newFallbackLab620(t)
+	path := filepath.Join(l.dir, "data", "devices.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, l.now, l.now); err != nil {
+		t.Fatal(err)
+	}
+	l.rows = []neigh.Entry{fallbackRow620(7, "192.0.2.5", neigh.NUDReachable, 0)}
+	indexFn := neighIfaceIndexFn
+	lookups := 0
+	neighIfaceReadyFn = func(string) bool { lookups++; return true }
+	neighIfaceIndexFn = func(name string) (int, error) { lookups++; return indexFn(name) }
+	l.now = l.now.Add(45 * time.Second)
+	l.check("", 0)
+	if lookups != 0 || l.dumps != 0 {
+		t.Fatalf("fresh table triggered %d lookups and %d dumps", lookups, l.dumps)
+	}
+	l.now = l.now.Add(time.Second)
+	l.check("192.0.2.5", l.now.Unix())
+	if l.dumps != 1 {
+		t.Fatalf("stale table did not trigger exactly one dump: %d", l.dumps)
+	}
+}
