@@ -373,8 +373,9 @@ func nativeCheckHealth(iface string) int {
 // 只对当前接口仍在线、且启用了下行限速的设备检查类。其他接口
 // 或已经离线的设备无需触发恢复。
 func checkOnlineDownlinkClasses(iface string) int {
-	data, err := readWDFile(filepath.Join(natDataDir, "rules.json"), 16<<20)
-	if os.IsNotExist(err) {
+	rulePath := filepath.Join(natDataDir, "rules.json")
+	data, rulesInfo, err := readWDTable(rulePath)
+	if rulesInfo == nil && os.IsNotExist(err) {
 		return natHealthOK
 	}
 	if err != nil {
@@ -393,11 +394,16 @@ func checkOnlineDownlinkClasses(iface string) int {
 	if len(rules.Devices) == 0 {
 		return natHealthOK
 	}
-	data, err = readWDFile(filepath.Join(natDataDir, "devices.json"), 16<<20)
+	devPath := filepath.Join(natDataDir, "devices.json")
+	data, devInfo, err := readWDTable(devPath)
 	if err != nil {
 		return natHealthUnknown
 	}
-	var devices map[string]devscan.Device
+	var devices map[string]struct {
+		devscan.Device
+		Online json.RawMessage `json:"online"`
+		Sim    bool            `json:"sim"`
+	}
 	if json.Unmarshal(data, &devices) != nil || devices == nil {
 		return natHealthUnknown
 	}
@@ -405,8 +411,20 @@ func checkOnlineDownlinkClasses(iface string) int {
 	var wanted []uint32
 	for mac, rule := range rules.Devices {
 		device, ok := devices[strings.ToLower(mac)]
-		if !ok || device.Iface != iface || device.Status == "blocked" || device.LastSeen <= 0 || device.LastSeen > now+5 ||
-			now-device.LastSeen > int64(devscan.OfflineThreshold/time.Second) {
+		if !ok || device.Iface != iface || device.MAC != "" && !strings.EqualFold(device.MAC, mac) {
+			continue
+		}
+		// 队列缺失会触发整表重放。保留原始类型检查和逐条时间要求，
+		// 同时尊重旧版明确的离线标志，包括字符串和显式 null。
+		row := map[string]any{"last_seen": device.LastSeen, "status": device.Status, "sim": device.Sim}
+		if device.Online != nil {
+			var flag any
+			if json.Unmarshal(device.Online, &flag) != nil {
+				return natHealthUnknown
+			}
+			row["online"] = flag
+		}
+		if on, _ := wdClientPresence(row, now, false); !on {
 			continue
 		}
 		enabled := string(rule.Enabled)
@@ -430,6 +448,9 @@ func checkOnlineDownlinkClasses(iface string) int {
 		return natHealthUnknown
 	}
 	if dataplan.MissingClass(wanted, observed) {
+		if !wdTableCurrent(rulePath, rulesInfo) || !wdTableCurrent(devPath, devInfo) {
+			return natHealthUnknown
+		}
 		return natHealthDeviceClassLost
 	}
 	return natHealthOK

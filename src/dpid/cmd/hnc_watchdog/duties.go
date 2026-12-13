@@ -45,6 +45,10 @@ func clockSaneNow(now time.Time) bool {
 // onlineMACs devices.json 里此刻在线且未被拉黑的设备(纯函数, 便于测试)。
 // 复用界面的时间窗，拒绝显式离线或异常时钟，不按大小写重复计费。
 func onlineMACs(b []byte, now int64) []string {
+	return onlineSnapshotMACs(b, now, true)
+}
+
+func onlineSnapshotMACs(b []byte, now int64, allowLegacy bool) []string {
 	var devs map[string]map[string]interface{}
 	if json.Unmarshal(b, &devs) != nil {
 		return nil
@@ -53,10 +57,10 @@ func onlineMACs(b []byte, now int64) []string {
 	seen := make(map[string]bool, len(devs))
 	for mac, d := range devs {
 		id := strings.ToLower(mac)
-		if !isValidClientMAC(id) || seen[id] || d["status"] == "blocked" || d["sim"] == true {
+		if !isValidClientMAC(id) || seen[id] {
 			continue
 		}
-		if on, _ := activity.ClientPresence(d, now, onlineWindowSec); on {
+		if on, _ := wdClientPresence(d, now, allowLegacy); on {
 			seen[id] = true
 			out = append(out, id)
 		}
