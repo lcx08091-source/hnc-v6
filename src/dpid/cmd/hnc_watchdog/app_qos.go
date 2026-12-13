@@ -28,14 +28,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-)
+	"time"
 
-const (
-	qosTierRealtime    = 1
-	qosTierInteractive = 2
-	qosTierBackground  = 3
-
-	appQosMaxIPs = 1000 // 计划里 IP 行上限(ip_app_map 本身封顶 2000)
+	"hnc.io/dpid/dataplan"
 )
 
 var (
@@ -43,20 +38,7 @@ var (
 )
 
 // appQosTier 识别类别 → 档位。
-func appQosTier(category string) int {
-	c := strings.ToLower(strings.TrimSpace(category))
-	switch {
-	case c == "":
-		return qosTierInteractive
-	case strings.HasPrefix(c, "game"), strings.Contains(c, "voip"), c == "call", strings.HasPrefix(c, "sdk-tencent-game"):
-		return qosTierRealtime
-	case c == "download", c == "cloud", c == "update", strings.HasPrefix(c, "p2p"),
-		c == "system", strings.HasPrefix(c, "system-"), strings.HasPrefix(c, "system_"),
-		strings.Contains(c, "telemetry"), c == "ads", c == "ad-sdk", strings.HasPrefix(c, "sdk"):
-		return qosTierBackground
-	}
-	return qosTierInteractive
-}
+func appQosTier(category string) int { return dataplan.AppQoSTier(category) }
 
 // boolish rules.json 里的布尔可能是 true / "true"。
 func boolish(v interface{}) bool {
@@ -83,9 +65,9 @@ func intish(v interface{}) int {
 	return 0
 }
 
-// buildAppQosPlan 纯函数: 三份输入 → 计划文本与开着的设备数。
+// buildAppQosPlan 三份输入 → 计划文本与开着的设备数。
 // 设备: app_qos 为真且 mark_id 在 1..99; IP 取 devices.json(没有就不写, 脚本
-// 只建 tc 不加 iptables 选择)。IP 行: 只列实时 / 后台档的 IPv4, 去重排序。
+// 只建 tc 不加 iptables 选择)。IP 行: 只列实时 / 后台档的 IPv4 和 IPv6, 去重排序。
 func buildAppQosPlan(rules, devices, ipmap []byte, iface string) (string, int) {
 	if iface == "" {
 		return "", 0
@@ -111,7 +93,7 @@ func buildAppQosPlan(rules, devices, ipmap []byte, iface string) (string, int) {
 	var ds []dl
 	seenMid := map[int]bool{}
 	for mac, d := range r.Devices {
-		if !boolish(d["app_qos"]) {
+		if !boolish(d["app_qos"]) || boolish(d["sqm_enabled"]) || dataplan.DelayActive(d) {
 			continue
 		}
 		mid := intish(d["mark_id"])
@@ -135,53 +117,7 @@ func buildAppQosPlan(rules, devices, ipmap []byte, iface string) (string, int) {
 			fmt.Fprintf(&b, "dev %d %s\n", d.mid, d.mac)
 		}
 	}
-	var m struct {
-		Entries []struct {
-			IP       string `json:"ip"`
-			Category string `json:"category"`
-		} `json:"entries"`
-	}
-	_ = json.Unmarshal(ipmap, &m)
-	type qosIPEntry struct {
-		ip   string
-		tier int
-	}
-	var v4List, v6List []qosIPEntry
-	seenIP := make(map[string]struct{})
-	for _, e := range m.Entries {
-		t := appQosTier(e.Category)
-		if t == qosTierInteractive {
-			continue
-		}
-		nip := net.ParseIP(strings.TrimSpace(e.IP))
-		if nip == nil || nip.IsLoopback() || nip.IsLinkLocalUnicast() || nip.IsMulticast() || nip.IsUnspecified() {
-			continue
-		}
-		canon := nip.String()
-		if _, dup := seenIP[canon]; dup {
-			continue
-		}
-		seenIP[canon] = struct{}{}
-		if nip.To4() != nil {
-			v4List = append(v4List, qosIPEntry{ip: canon, tier: t})
-		} else {
-			v6List = append(v6List, qosIPEntry{ip: canon, tier: t})
-		}
-	}
-	sort.Slice(v4List, func(i, j int) bool { return v4List[i].ip < v4List[j].ip })
-	sort.Slice(v6List, func(i, j int) bool { return v6List[i].ip < v6List[j].ip })
-	if len(v4List) > appQosMaxIPs {
-		v4List = v4List[:appQosMaxIPs]
-	}
-	if len(v6List) > appQosMaxIPs {
-		v6List = v6List[:appQosMaxIPs]
-	}
-	for _, item := range v4List {
-		fmt.Fprintf(&b, "ip %d %s\n", item.tier, item.ip)
-	}
-	for _, item := range v6List {
-		fmt.Fprintf(&b, "ip %d %s\n", item.tier, item.ip)
-	}
+	b.WriteString(dataplan.AppQoSIPLines(ipmap, time.Now().Unix()))
 	return b.String(), len(ds)
 }
 
@@ -190,7 +126,7 @@ func buildAppQosPlan(rules, devices, ipmap []byte, iface string) (string, int) {
 func appQosTick(iface string) {
 	rules, _ := os.ReadFile(filepath.Join(appQosDataDir, "rules.json"))
 	devs, _ := os.ReadFile(filepath.Join(appQosDataDir, "devices.json"))
-	ipmap, _ := os.ReadFile(filepath.Join(appQosRunDir, "ip_app_map.json"))
+	ipmap := dataplan.ReadAppMap(filepath.Join(appQosRunDir, "ip_app_map.json"))
 	plan, n := buildAppQosPlan(rules, devs, ipmap, iface)
 	planPath := filepath.Join(appQosRunDir, "app_qos.plan")
 	if n == 0 {

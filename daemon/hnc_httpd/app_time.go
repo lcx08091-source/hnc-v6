@@ -563,7 +563,7 @@ func appBlockItemsForDir(hncDir, mac, source, ref, label string, until int64, ap
 	}
 	extraSet := map[string]bool{}
 	for _, n := range names {
-		if n.App == "" || !match(n.App, strings.ToLower(n.Category)) {
+		if !dpiOwnerMatches(n.Client, mac, "") || n.App == "" || !match(n.App, strings.ToLower(n.Category)) {
 			continue
 		}
 		h := strings.TrimSuffix(strings.ToLower(n.Name), ".")
@@ -585,7 +585,7 @@ func appBlockItemsForDir(hncDir, mac, source, ref, label string, until int64, ap
 	}
 	var ips []string
 	for ip, a := range ipApps {
-		if a.ID == "" || !match(a.ID, strings.ToLower(a.Category)) || isPrivateIP(ip) || isNonExpandableBlockIP(ip) || net.ParseIP(ip) == nil {
+		if !dpiOwnerMatches(a.Client, mac, "") || a.ID == "" || !match(a.ID, strings.ToLower(a.Category)) || isPrivateIP(ip) || isNonExpandableBlockIP(ip) || net.ParseIP(ip) == nil {
 			continue
 		}
 		if nm, ok := names[ip]; ok {
@@ -748,7 +748,9 @@ func mergeUserRulesIntoBlockMaps(hncDir string, names map[string]ipName, ipApps 
 				domainRules[d] = r
 			}
 		case "ip":
-			ipRules = append(ipRules, r)
+			if r.Port == 0 {
+				ipRules = append(ipRules, r)
+			} // 用户仅纠正某一端口时，禁止扩大为全地址阻断
 		}
 	}
 	if len(domainRules) == 0 && len(ipRules) == 0 {

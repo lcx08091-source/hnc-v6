@@ -74,7 +74,7 @@ func TestAPIAppLimitsSharedIPStats(t *testing.T) {
 	writeFile(t, filepath.Join(dir, "data", "app_limits.json"),
 		`{"version":1,"items":[{"mac":"aa:bb:cc:dd:ee:01","app_id":"douyin","down_mbps":2},{"mac":"aa:bb:cc:dd:ee:01","app_id":"bilibili","down_mbps":1}]}`)
 	writeFile(t, filepath.Join(dir, "run", "ip_app_map.flat"),
-		"1.1.1.1 douyin\n2.2.2.2 douyin\n3.3.3.3 douyin\n1.1.1.1 douyin\n5.5.5.5 bilibili\n")
+		"1.1.1.1 douyin aa:bb:cc:dd:ee:01\n2.2.2.2 douyin aa:bb:cc:dd:ee:01\n3.3.3.3 douyin aa:bb:cc:dd:ee:01\n1.1.1.1 douyin aa:bb:cc:dd:ee:01\n5.5.5.5 bilibili aa:bb:cc:dd:ee:01\n")
 	writeFile(t, filepath.Join(dir, "run", "dpi_ipname.json"),
 		`{"schema":1,"generated_at":1,"entries":{"1.1.1.1":{"name":"v1.douyinvod.com","src":"sni","ts":1,"app":"douyin","app_name":"抖音","category":"video"},"2.2.2.2":{"name":"x.akamaized.net","src":"dns","ts":1,"app":"akamai_cdn","app_name":"Akamai CDN","category":"cdn"},"5.5.5.5":{"name":"a.weixin.qq.com","src":"dns","ts":1,"app":"weixin","category":"social"}}}`)
 	writeFile(t, filepath.Join(dir, "data", "rules.json"), `{"devices":{}}`)

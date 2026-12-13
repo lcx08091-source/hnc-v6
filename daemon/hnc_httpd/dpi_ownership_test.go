@@ -60,7 +60,7 @@ func TestDPIExpiredNameAndAppAreNotCurrent(t *testing.T) {
 func TestDPIAppLimitCandidatesAreNotApplied(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "run/ip_app_map.flat")
-	writeFile(t, path, "192.0.2.2 app_one\n")
+	writeFile(t, path, "192.0.2.2 app_one aa:bb:cc:dd:ee:01\n")
 	writeFile(t, filepath.Join(dir, "data/app_limits.json"), `{"items":[{"mac":"aa:bb:cc:dd:ee:01","app_id":"app_one","down_mbps":2}]}`)
 	srv := newServer(dir)
 	for _, tc := range []struct {

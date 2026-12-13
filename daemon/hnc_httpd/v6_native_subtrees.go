@@ -25,6 +25,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"hnc.io/dpid/dataplan"
 )
 
 const (
@@ -659,9 +661,8 @@ func (s *server) PlanAppLimitSlotAssignments(midByMAC map[string]int) []V6AppLim
 	if len(af.Items) == 0 {
 		return nil
 	}
-	appIPs := loadIPAppFlat(s.hncDir)
+	appIPs, nameApp := loadAppLimitMapsWithUserRules(s.hncDir, s.loadIPNames(), time.Now())
 	includeShared := appLimitIncludeShared(s.hncDir)
-	nameApp := ipNameAppMap(s.loadIPNames())
 
 	out := make([]V6AppLimitSlotAssignment, 0, len(af.Items))
 	slot := 1
@@ -701,7 +702,7 @@ func (s *server) PlanAppLimitSlotAssignments(midByMAC map[string]int) []V6AppLim
 		if err != nil || bps == 0 {
 			continue
 		}
-		kept, _ := appLimitSplitShared(it.AppID, appIPs[it.AppID], nameApp, includeShared)
+		kept, _ := appLimitSplitShared(it.AppID, appLimitIPs(appIPs, mac, it.AppID), nameApp, includeShared)
 		var v4s, v6s []string
 		for _, rawIP := range kept {
 			ip := net.ParseIP(strings.TrimSpace(rawIP))
@@ -1433,26 +1434,10 @@ func buildFirewallPayloadsWithIPv6(hncDir string, root map[string]any, liveIPv4 
 	return v4.Bytes(), v6.Bytes()
 }
 
-func classifyAppQoSTierForPlan(category string) int {
-	c := strings.ToLower(strings.TrimSpace(category))
-	switch {
-	case c == "":
-		return 2
-	case strings.HasPrefix(c, "game"), strings.Contains(c, "voip"), c == "call", strings.HasPrefix(c, "sdk-tencent-game"):
-		return 1
-	case c == "download", c == "cloud", c == "update", strings.HasPrefix(c, "p2p"),
-		c == "system", strings.HasPrefix(c, "system-"), strings.HasPrefix(c, "system_"),
-		strings.Contains(c, "telemetry"), c == "ads", c == "ad-sdk", strings.HasPrefix(c, "sdk"):
-		return 3
-	default:
-		return 2
-	}
-}
-
-func writeNativeRestoreAppQoSPlan(hncDir, iface string, root map[string]any, liveIPv4 map[string]string) {
+func writeNativeRestoreAppQoSPlan(hncDir, iface string, root map[string]any, liveIPv4 map[string]string) error {
 	iface = strings.TrimSpace(iface)
 	if hncDir == "" || iface == "" || !ifaceNameOK(iface) {
-		return
+		return errors.New("invalid QoS directory or interface")
 	}
 	type qosDev struct {
 		mid int
@@ -1465,7 +1450,7 @@ func writeNativeRestoreAppQoSPlan(hncDir, iface string, root map[string]any, liv
 		for rawMAC, rawObj := range devs {
 			mac := strings.ToLower(strings.TrimSpace(rawMAC))
 			dm, ok := rawObj.(map[string]any)
-			if !ok || !macRE.MatchString(mac) || !anyToRuleBool(dm["app_qos"]) || deviceHasDelayOwner(dm) {
+			if !ok || !macRE.MatchString(mac) || !anyToRuleBool(dm["app_qos"]) || anyToRuleBool(dm["sqm_enabled"]) || dataplan.DelayActive(dm) {
 				continue
 			}
 			mid := anyToRuleInt(dm["mark_id"])
@@ -1485,7 +1470,8 @@ func writeNativeRestoreAppQoSPlan(hncDir, iface string, root map[string]any, liv
 		}
 	}
 	if len(ds) == 0 {
-		return
+		// 防止无合法设备时恢复任务误重放旧计划。空计划由脚本清理已有子树。
+		return discoverWriteAtomic(filepath.Join(hncDir, "run", "app_qos.plan"), nil)
 	}
 	sort.Slice(ds, func(i, j int) bool { return ds[i].mid < ds[j].mid })
 
@@ -1499,57 +1485,9 @@ func writeNativeRestoreAppQoSPlan(hncDir, iface string, root map[string]any, liv
 		}
 	}
 
-	if ipMapRaw, err := os.ReadFile(filepath.Join(hncDir, "run", "ip_app_map.json")); err == nil {
-		var doc struct {
-			Entries []struct {
-				IP       string `json:"ip"`
-				Category string `json:"category"`
-			} `json:"entries"`
-		}
-		if json.Unmarshal(ipMapRaw, &doc) == nil {
-			type ipTier struct {
-				ip   string
-				tier int
-			}
-			var v4s, v6s []ipTier
-			seen := map[string]bool{}
-			for _, e := range doc.Entries {
-				tier := classifyAppQoSTierForPlan(e.Category)
-				if tier == 2 {
-					continue
-				}
-				nip := net.ParseIP(strings.TrimSpace(e.IP))
-				if nip == nil || nip.IsLoopback() || nip.IsLinkLocalUnicast() || nip.IsMulticast() || nip.IsUnspecified() {
-					continue
-				}
-				canon := nip.String()
-				if seen[canon] {
-					continue
-				}
-				seen[canon] = true
-				if nip.To4() != nil {
-					v4s = append(v4s, ipTier{ip: canon, tier: tier})
-				} else {
-					v6s = append(v6s, ipTier{ip: canon, tier: tier})
-				}
-			}
-			sort.Slice(v4s, func(i, j int) bool { return v4s[i].ip < v4s[j].ip })
-			sort.Slice(v6s, func(i, j int) bool { return v6s[i].ip < v6s[j].ip })
-			if len(v4s) > 1000 {
-				v4s = v4s[:1000]
-			}
-			if len(v6s) > 1000 {
-				v6s = v6s[:1000]
-			}
-			for _, it := range v4s {
-				fmt.Fprintf(&sb, "ip %d %s\n", it.tier, it.ip)
-			}
-			for _, it := range v6s {
-				fmt.Fprintf(&sb, "ip %d %s\n", it.tier, it.ip)
-			}
-		}
-	}
-	_ = discoverWriteAtomic(filepath.Join(hncDir, "run", "app_qos.plan"), []byte(sb.String()))
+	ipMapRaw := dataplan.ReadAppMap(filepath.Join(hncDir, "run", "ip_app_map.json"))
+	sb.WriteString(dataplan.AppQoSIPLines(ipMapRaw, time.Now().Unix()))
+	return discoverWriteAtomic(filepath.Join(hncDir, "run", "app_qos.plan"), []byte(sb.String()))
 }
 
 func defaultTriggerAppQoSScript(hncDir string) {
@@ -2174,8 +2112,11 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 	if rep.AppQoSDevices > 0 && useNativeDataplane(s.hncDir) && len(rep.DownstreamIfaces) > 0 {
 		_ = os.MkdirAll(filepath.Join(s.hncDir, "run"), 0o755)
 		_ = os.WriteFile(filepath.Join(s.hncDir, "run", "app_limit.dirty"), nil, 0o644)
-		writeNativeRestoreAppQoSPlan(s.hncDir, rep.DownstreamIfaces[0], root, liveIPv4)
-		v6TriggerAppQoSFn(s.hncDir)
+		if err := writeNativeRestoreAppQoSPlan(s.hncDir, rep.DownstreamIfaces[0], root, liveIPv4); err != nil {
+			rep.Warnings = append(rep.Warnings, "app QoS plan: "+err.Error())
+		} else {
+			v6TriggerAppQoSFn(s.hncDir)
+		}
 	}
 
 	rep.DurationMs = math.Round(float64(time.Since(t0).Microseconds())/10.0) / 100.0

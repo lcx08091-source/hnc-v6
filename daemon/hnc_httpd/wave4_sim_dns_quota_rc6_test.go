@@ -243,7 +243,7 @@ func TestWave4RC6SharedInfraMultiTenantAndAlipayGuard(t *testing.T) {
 		"203.0.113.40 github", // docs.github.io -> 多租户托管后缀, 跳过
 		"203.0.113.99 github", // 未在共享名单 -> 保留
 	}, "\n") + "\n"
-	if err := os.WriteFile(filepath.Join(dir, "run", "ip_app_map.flat"), []byte(ipAppFlat), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "run", "ip_app_map.flat"), []byte(strings.ReplaceAll(ipAppFlat,"\n"," "+mac+"\n")), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "data", "rules.json"), []byte(`{"devices":{}}`), 0o644); err != nil {
@@ -560,7 +560,7 @@ func TestRC7DualSimBillingDayMigrationDNSKeepaliveAndUserAppRules(t *testing.T) 
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "run", "dpi_ipname.json"), []byte(
-		`{"entries":{"198.51.100.78":{"name":"sso.erp.corp-rc7.example","src":"dns","ts":10}}}`), 0o644); err != nil {
+		`{"entries":{"198.51.100.78":{"name":"sso.erp.corp-rc7.example","src":"dns","ts":10,"client":"aa:bb:cc:11:22:33"}}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "data", "rules.json"), []byte(`{"devices":{}}`), 0o644); err != nil {

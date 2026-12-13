@@ -187,11 +187,14 @@ func (s *server) expandConnBlocks(f connBlockFile) []string {
 				continue
 			}
 			type ipCand struct {
-				ip string
-				ts int64
+				ip, client string
+				ts         int64
 			}
 			var cands []ipCand
 			for ip, nm := range names {
+				if len(macList) == 1 && !dpiOwnerMatches(nm.Client, macList[0], "") {
+					continue
+				}
 				h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(nm.Name)), ".")
 				if h != d && !strings.HasSuffix(h, "."+d) {
 					continue
@@ -208,7 +211,7 @@ func (s *server) expandConnBlocks(f connBlockFile) []string {
 					}
 				}
 				if parsed := net.ParseIP(ip); parsed != nil {
-					cands = append(cands, ipCand{ip: parsed.String(), ts: nm.Ts})
+					cands = append(cands, ipCand{ip: parsed.String(), client: nm.Client, ts: nm.Ts})
 				}
 			}
 			sort.Slice(cands, func(i, j int) bool {
@@ -222,7 +225,9 @@ func (s *server) expandConnBlocks(f connBlockFile) []string {
 			}
 			for _, c := range cands {
 				for _, m := range macList {
-					set[m+" "+c.ip] = true
+					if dpiOwnerMatches(c.client, m, "") {
+						set[m+" "+c.ip] = true
+					}
 				}
 			}
 		}

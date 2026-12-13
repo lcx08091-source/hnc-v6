@@ -1414,7 +1414,7 @@ func TestRC10IPv6DownlinkMarkAppLimitAutoMidAndTierRefresh(t *testing.T) {
 	appOnlyMAC := "aa:bb:cc:00:55:66"
 	_ = os.WriteFile(filepath.Join(dir, "data", "app_limits.json"),
 		[]byte(`{"version":1,"items":[{"mac":"`+appOnlyMAC+`","app_id":"douyin","down_mbps":6}]}`), 0o644)
-	_ = os.WriteFile(filepath.Join(dir, "run", "ip_app_map.flat"), []byte("203.0.113.88\tdouyin\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "run", "ip_app_map.flat"), []byte("203.0.113.88\tdouyin\t"+appOnlyMAC+"\n"), 0o644)
 	srv := &server{hncDir: dir}
 	midMap := map[string]int{}
 	asgs := srv.PlanAppLimitSlotAssignments(midMap)
