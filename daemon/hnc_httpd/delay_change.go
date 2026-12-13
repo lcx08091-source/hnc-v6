@@ -47,10 +47,6 @@ func startDelayChange(dir, mac string) (*delayChange, actionResp) {
 		}
 		d.mid = mid
 	}
-	d.ip = lookupCurrentDeviceIP(dir, mac)
-	if !validStrictIPv4(d.ip) {
-		d.ip = ""
-	}
 	return d, actionResp{}
 }
 
@@ -63,7 +59,12 @@ func (d *delayChange) detectIface() actionResp {
 	if !isValidHotspotIfaceName(d.iface) {
 		return actionResp{Error: "no hotspot iface", Detail: "热点接口不可用"}
 	}
+	d.refreshIP()
 	return actionResp{}
+}
+
+func (d *delayChange) refreshIP() {
+	d.ip = currentClientIPv4(d.dir, d.iface, d.mac)
 }
 
 func (d *delayChange) midString() string { return strconv.Itoa(d.mid) }
@@ -174,7 +175,7 @@ func (d *delayChange) releaseNew(r actionResp, removeClass bool) actionResp {
 		return d.pending(r)
 	}
 	if removeClass {
-		if rc, _ := runBin(d.dir, "tc_manager.sh", "remove", d.iface, d.midString()); rc != 0 {
+		if rc, out := runBin(d.dir, "tc_manager.sh", "remove", d.iface, d.midString()); rc != 0 || !delayRateCleared(out, false) {
 			return d.pending(r)
 		}
 	}
@@ -200,17 +201,18 @@ func (d *delayChange) compensate(r actionResp) actionResp {
 	if err != nil || !d.stillOwns(dm) {
 		return d.pending(r)
 	}
+	d.refreshIP()
 	if d.unmarked && d.iptables("mark") != nil {
 		return d.pending(r)
 	}
 	rc, out := d.apply(d.old)
-	mode, _ := delayReceipt(out)
+	mode, verified := delayReceipt(out)
 	if rc != 0 || (d.old.active() && mode != "full" && !(mode == "egress_only" && d.oldMode == "egress_only")) ||
-		(!d.old.active() && mode != "none") {
+		(!d.old.active() && (mode != "none" || !verified)) {
 		return d.pending(r)
 	}
 	if !d.old.active() && anyToRuleBool(dm["sqm_enabled"]) {
-		if rc, _ := runBin(d.dir, "tc_manager.sh", "set_sqm", d.iface, d.midString(), "on", d.ip); rc != 0 {
+		if sqm := d.applySQM(true); !sqm.OK || sqm.Status == actionStatusPartial {
 			return d.pending(r)
 		}
 	}

@@ -152,8 +152,8 @@ qos_root_fallback_active() {
     idx=$(tc_ifindex "$dev") || return 1
     current=$(cat "$QOS_FALLBACK_MARKER" 2>/dev/null)
     [ "$current" = "root_htb $dev $idx" ] && return 0
-    if [ "$current" = root_htb ] && [ "$(cat "$HNC_DIR/run/tc_ifindex_$dev" 2>/dev/null)" = "$idx" ] &&
-        [ "$(cat "$HNC_DIR/run/tc_root_owned_$dev" 2>/dev/null)" = "$dev" ]; then return 0; fi
+    if [ "$current" = root_htb ] && [ "$(tc_marker_value "$HNC_DIR/run/tc_ifindex_$dev")" = "$idx" ] &&
+        [ "$(tc_marker_value "$HNC_DIR/run/tc_root_owned_$dev")" = "$dev" ]; then return 0; fi
     return 1
 }
 qos_effective_mbps_for_downlink() {
@@ -266,7 +266,7 @@ tc_ifb_path_ready() {
     local dump
     tc_ifb_up || return 1
     dump=$(tc_dump_dev qdisc "$IFB_IFACE") || return 1
-    printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: root( |$)' &&
+    tc_htb_header "$dump" root &&
         class_exists "$IFB_IFACE" 1 && tc_has_ifb_redirect "$1"
 }
 
@@ -773,6 +773,7 @@ tc_snapshot_shared_classes() {
     local dev=$1 idx snapshot dump
     idx=$(tc_ifindex "$dev") || return 1
     snapshot="$HNC_DIR/run/tc_class_before_$dev.$idx"
+    tc_regular_or_missing "$snapshot" || return 1
     [ ! -f "$snapshot" ] || return 0
     dump=$(tc_dump_dev class "$dev") || return 1
     tc_save_marker "$snapshot" "$(printf '%s\n' "$dump" | awk '$1=="class" {print $3}')"

@@ -14,7 +14,7 @@ ve_read() {
     fi
     marker="$HNC_DIR/run/tc_class_owned_$dev.$idx.8010"
     if [ -e "$marker" ] || [ -L "$marker" ]; then
-        [ -f "$marker" ] && [ ! -L "$marker" ] && [ "$(cat "$marker")" = 8010 ] || return 1
+        [ "$(tc_marker_value "$marker")" = 8010 ] || return 1
         own=1
     fi
     if ! tc_root_marker "$dev" >/dev/null; then

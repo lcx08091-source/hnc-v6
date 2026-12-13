@@ -41,7 +41,8 @@ func delayTestEnv(t *testing.T, fields, tcBody string) string {
 }
 
 func TestDelayKeepsDeviceHTB(t *testing.T) {
-	dir := delayTestEnv(t, `"limit_enabled":true,"down_mbps":4,"up_mbps":1`, "echo DELAY_APPLY_MODE=full")
+	dir := delayTestEnv(t, `"limit_enabled":true,"down_mbps":4,"up_mbps":1`, `if [ "$4:$5:$6" = 0:0:0 ]; then echo DELAY_APPLY_MODE=none; else echo DELAY_APPLY_MODE=full; fi
+echo DELAY_VERIFY=verified`)
 	p := delayParams(delayTestMAC)
 	mustOK(t, actionDelaySet(dir, p), "启用抖动和丢包")
 	p["jitter_ms"], p["loss_pct"] = "0", "0"
@@ -89,7 +90,9 @@ func TestDelayFailureKeepsRules(t *testing.T) {
 		{"remove", `"loss_pct":1`, "exit 12", "tc_busy", true},
 		{"removeFail", `"loss_pct":1`, "exit 1", "netem clear failed", true},
 		{"clearLeaf", `"jitter_ms":2,"limit_enabled":true`, "exit 12", "tc_busy", true},
-		{"reset", `"loss_pct":1,"sqm_enabled":true`, `if [ "$1" = set_limit ]; then exit 12; fi`, "tc_busy", true},
+		{"reset", `"loss_pct":1,"sqm_enabled":true`, `if [ "$1" = set_limit ]; then exit 12; fi
+echo DELAY_APPLY_MODE=none
+echo DELAY_VERIFY=verified`, "tc_busy", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := delayTestEnv(t, tc.fields, tc.script)
