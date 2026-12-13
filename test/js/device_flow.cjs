@@ -186,11 +186,16 @@ async function check(page, preview) {
   assert.equal(tone, 'warn');
   console.log('PASS 弱网、撤销和离线限速按方向确认');
 
-  for (const mode of ['set', 'clear']) {
-    await setup({ dev: mode === 'clear' ? { hasDelay: true, delay: 25 } : {} });
-    await open(); await delayInputs();
-    if (mode === 'set') await field('delay').fill('150');
-    else await tap(card(0).locator('[data-seg="delay-pre"] button[data-v="0"]'));
+  for (const [control,mode] of [['delay','set'],['delay','clear'],['sqm','set'],['sqm','clear']]) {
+    const isSQM = control === 'sqm';
+    await setup({ dev: mode === 'clear' ? (isSQM ? { sqm: true } : { hasDelay: true, delay: 25 }) : {} });
+    await open();
+    if (!isSQM) {
+      await delayInputs();
+      if (mode === 'set') await field('delay').fill('150');
+      else await tap(card(0).locator('[data-seg="delay-pre"] button[data-v="0"]'));
+    }
+    const button = card(0).locator(isSQM ? '[data-cc-tog="sqm"]' : '[data-act="apply-delay"]');
     await page.evaluate(() => {
       window.savedLoadDevices = loadDevices;
       window.delayReads = 0;
@@ -199,25 +204,26 @@ async function check(page, preview) {
     let unblock,seen;
     const arrived = new Promise(res => { seen = res; });
     answer = () => new Promise(res => { unblock = res; seen(); });
-    await action('apply-delay');
+    await tap(button);
     await page.waitForFunction(() => api.syncBusy && api.writeInFlight === 1);
-    assert.equal(await card(0).locator('[data-act="apply-delay"]').isDisabled(), true);
-    assert.match(await page.evaluate(async () => {
-      try { await api.action('delay_set', { mac: testDevices[0].mac, delay_ms: 75 }); }
+    assert.equal(await button.isDisabled(), true);
+    assert.match(await page.evaluate(async sqm => {
+      try { await api.action(sqm ? 'rule_sqm' : 'delay_set', { mac: testDevices[0].mac, ...(sqm ? { enabled: 'true' } : { delay_ms: 75 }) }); }
       catch (e) { return e.message; }
-    }), /正在执行.*未提交/);
+    },isSQM), /正在执行.*未提交/);
     await arrived;
     unblock(mode === 'set' ? { http: 0 } : { http: 500, ok: false, status: 'partial', steps: { rollback: 'failed' }, detail: '上一组规则恢复未核实' });
     [msg, tone] = await finish();
     assert.equal(tone, 'err');
     assert.match(msg, mode === 'set' ? /回执.*未确认/ : /未完整执行.*恢复未核实/);
     assert.equal(posts.length, 1);
-    assert.equal(posts[0].action, 'delay_' + mode);
+    assert.equal(posts[0].action, isSQM ? 'rule_sqm' : 'delay_' + mode);
+    if (isSQM) assert.equal(posts[0].params.enabled, String(mode === 'set'));
     assert.equal(await page.evaluate(() => { window.loadDevices = savedLoadDevices; return delayReads; }), 1);
     assert.equal(await page.evaluate(() => api.syncBusy), '');
     assert.equal(await page.evaluate(() => !!testUndo), false);
   }
-  console.log('PASS 弱网下发和清理占用时拒绝重复提交，断开与回滚未核实只重读且不提供撤销');
+  console.log('PASS 弱网与 SQM 下发和清理占用时拒绝重复提交，断开与回滚未核实只重读且不提供撤销');
 
   await setup({ batch: true });
   answer = q => q.action === 'delay_set' ? partial : ok;

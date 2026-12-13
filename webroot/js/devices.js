@@ -403,7 +403,7 @@ function toggleQueue(d, button, kind, enable, undo) {
       var result = controlOutcome(r, enable, enable, true, d.sim);
       result.text = controlText(result, name, d.name);
       return result;
-    });
+    }, function (e) { throw queueWriteError(e, name); });
   };
   return devAct(d.mac, send, function (res) { return res.text; }, button, undo ? null : {
     undo: function () { return toggleQueue(d, null, kind, !enable, true); }
@@ -1323,6 +1323,13 @@ function delayControlIssue(d, delay, jitter, loss) {
   })) return '请先清除该设备的单应用限速';
   return '';
 }
+function queueWriteError(e, label) {
+  // 超时可能发生在队列已变更以后。保留回执的状态与步骤，交给原操作的刷新路径核对。
+  if (e.status === 0 || (e.status === 200 && !e.body)) {
+    e.message = label + '操作回执未确认，请核对刷新后的设备状态 · ' + errText(e);
+  }
+  return e;
+}
 function doLimit(d, down, up) {
   var issue = limitIssue(d, down, up);
   if (issue) return Promise.reject(new Error(issue));
@@ -1340,13 +1347,7 @@ function doDelay(d, delay, jitter, loss) {
   }) : api.action('delay_clear', { mac: d.mac });
   return req.then(function (r) {
     return controlOutcome(r, on, on, d.sim || cap('uplink_supported') !== false, d.sim);
-  }, function (e) {
-    // 超时可能发生在队列已变更以后。保留回执的状态与步骤，交给原操作的刷新路径核对。
-    if (e.status === 0 || (e.status === 200 && !e.body)) {
-      e.message = '弱网操作回执未确认，请核对刷新后的设备状态 · ' + errText(e);
-    }
-    throw e;
-  });
+  }, function (e) { throw queueWriteError(e, '弱网'); });
 }
 // 提交期间允许继续输入。只清掉后端接受的、提交后没有再次编辑的字段。
 function acknowledgeInputs(scope) {
