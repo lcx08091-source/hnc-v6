@@ -162,91 +162,22 @@ get_blocked_ip() {
 # ── helper: 读/分配 mark_id ──────────────────────────────────────
 # 1. 优先复用 rules.json 里 devices.<mac>.mark_id
 # 2. 没有就按 MAC 后两字节哈希算起点, 在 1-99 范围线性探测避开已用
-# v5.12: 只在 devices.<mac> 自己的 {...} 块里取 mark_id。
-rules_device_mid() {
-    local mac=$1
-    [ -f "$RULES" ] || return 0
-    tr -d '\n\r' < "$RULES" 2>/dev/null | awk -v m="$mac" '
-    {
-        s = $0; m = tolower(m)
-        if (!match(s, /"devices"[[:space:]]*:[[:space:]]*\{/)) exit
-        i = RSTART + RLENGTH; n = length(s); depth = 1
-        while (i <= n && depth > 0) {
-            c = substr(s, i, 1)
-            if (c == "\"") {
-                j = i + 1
-                while (j <= n) {
-                    d = substr(s, j, 1)
-                    if (d == "\\") { j += 2; continue }
-                    if (d == "\"") break
-                    j++
-                }
-                key = substr(s, i + 1, j - i - 1)
-                i = j + 1
-                if (depth == 1 && tolower(key) == m) {
-                    rest = substr(s, i)
-                    if (!match(rest, /^[[:space:]]*:[[:space:]]*\{/)) continue
-                    k = i + RLENGTH; bd = 1; ins = 0; st = k
-                    while (k <= n && bd > 0) {
-                        e = substr(s, k, 1)
-                        if (ins) { if (e == "\\") k++; else if (e == "\"") ins = 0 }
-                        else if (e == "\"") ins = 1
-                        else if (e == "{") bd++
-                        else if (e == "}") bd--
-                        k++
-                    }
-                    blk = substr(s, st, k - st)
-                    if (match(blk, /"mark_id"[[:space:]]*:[[:space:]]*[0-9]+/)) {
-                        seg = substr(blk, RSTART, RLENGTH)
-                        sub(/.*:[[:space:]]*/, "", seg)
-                        print seg
-                    }
-                    exit
-                }
-                continue
-            }
-            if (c == "{") depth++
-            else if (c == "}") depth--
-            i++
-        }
-    }'
-}
-
+# 持有 gate 后重读，否则输入快照可能早于另一台设备的分配。
+# hnc_json 在最终写锁内再次复核，竞争失败时不能占走其他设备的槽。
 get_or_assign_mid() {
-    local mac=$1
-    local existing
-    existing=$(rules_device_mid "$mac")
-    if [ -n "$existing" ] && [ "$existing" -ge 1 ] && [ "$existing" -le 99 ] 2>/dev/null; then
-        echo "$existing"
-        return
-    fi
-    # 没有: 收集所有 used mark_id
-    local used
-    used=$(awk '
-    {
-        s = $0
-        while (match(s, /"mark_id"[[:space:]]*:[[:space:]]*[0-9]+/)) {
-            seg = substr(s, RSTART, RLENGTH)
-            if (match(seg, /[0-9]+$/)) {
-                print substr(seg, RSTART, RLENGTH)
+    local mac=$1 plan last start
+    plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" - --slots) || return 1
+    last=${mac##*:}; start=$((0x$last % 99 + 1))
+    printf '%s\n' "$plan" | awk -v m="$mac" -v start="$start" '
+        $1=="client" && $5>0 { used[$5]=1; if ($2==m) found=$5 }
+        END {
+            if (found>0) { print found; exit }
+            for(i=0;i<99;i++) {
+                id=((start-1+i)%99)+1
+                if (!(id in used)) { print id; exit }
             }
-            s = substr(s, RSTART + RLENGTH)
-        }
-    }
-    ' "$RULES" 2>/dev/null | sort -u)
-    local lb=$(echo "$mac" | awk -F: '{print $6}')
-    local start=$((0x${lb:-1} % 99 + 1))
-    local k=0
-    while [ $k -lt 99 ]; do
-        local cand=$(((start - 1 + k) % 99 + 1))
-        if ! echo "$used" | grep -qx "$cand"; then
-            echo "$cand"
-            return 0
-        fi
-        k=$((k + 1))
-    done
-    log "ERROR: mark_id exhausted for mac=$mac (all 1..99 are used)"
-    return 1
+            exit 1
+        }'
 }
 
 JSON_FAILED=""
@@ -290,18 +221,18 @@ js_set_dev_flush() {
     return 0
 }
 
-. "$HNC_DIR/bin/hnc_lock.sh" 2>/dev/null || {
-    gate_lock()   { return 0; }
-    gate_unlock() { return 0; }
-}
+[ -f "$HNC_DIR/bin/hnc_lock.sh" ] && [ ! -L "$HNC_DIR/bin/hnc_lock.sh" ] || emit_err "missing gate lock"
+. "$HNC_DIR/bin/hnc_lock.sh" 2>/dev/null || emit_err "cannot load gate lock"
 
 valid_mac() {
+    case "$1" in *[!0-9A-Fa-f:]*) return 1 ;; esac
     printf '%s' "$1" | grep -Eq '^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$'
 }
 valid_ipv4() {
     printf '%s' "$1" | grep -Eq '^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$'
 }
 valid_nonneg_num() {
+    case "$1" in *[!0-9.]*) return 1 ;; esac
     printf '%s' "$1" | grep -Eq '^[0-9]+(\.[0-9]+)?$'
 }
 
@@ -315,23 +246,52 @@ if ! valid_mac "$MAC"; then
     emit_err "invalid mac: $MAC"
 fi
 
-has_device_or_v6_online() {
-    local _m _if="${2:-}" _n6
-    _m=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
-    if [ -f "$DEVICES" ] && tr -d '\r\n' < "$DEVICES" 2>/dev/null | tr 'A-Z' 'a-z' | grep -qF "\"$_m\""; then
-        return 0
-    fi
-    if [ -s "$HNC_DIR/run/devices.flat" ] && tr 'A-Z' 'a-z' < "$HNC_DIR/run/devices.flat" 2>/dev/null | grep -qF "$_m"; then
-        return 0
-    fi
-    if [ -n "$_if" ] && command -v ip >/dev/null 2>&1; then
-        _n6=$(ip -6 neigh show dev "$_if" 2>/dev/null)
-        [ -z "$_n6" ] && _n6=$(ip neigh show dev "$_if" 2>/dev/null)
-        if printf '%s\n' "$_n6" | awk -v m="$_m" 'tolower($0) ~ ("lladdr " m) && $1 ~ /:/ && $NF != "FAILED" && $NF != "INCOMPLETE" {found=1; exit} END{exit !found}'; then
+live_v6_neighbour() {
+    local _n6
+    [ -n "$IFACE" ] && command -v ip >/dev/null 2>&1 || return 1
+    _n6=$(ip -6 neigh show dev "$IFACE" 2>/dev/null) || _n6=$(ip neigh show dev "$IFACE" 2>/dev/null) || return 1
+    printf '%s\n' "$_n6" | awk -v m="$MAC" '
+        $1~/^[[:xdigit:]:]+$/ && $1~/:/ && tolower($1)!~/^(fe[89ab]|ff)/ &&
+        $1!="::" && $1!="::1" && $NF!~/^(FAILED|INCOMPLETE)$/ {
+            for(i=2;i<NF;i++) if ($i=="lladdr") {
+                addr=tolower($1); owner=tolower($(i+1))
+                if ((addr in seen) && seen[addr]!=owner) bad[addr]=1
+                seen[addr]=owner
+            }
+        }
+        END{for(ip in seen) if(seen[ip]==m && !bad[ip])exit 0; exit 1}'
+}
+
+# 设备表的离线、冲突和过期信息优先于缓存或 IPv6 邻居。不要从存档 IP 回填。
+load_limit_target() {
+    local plan rc=0 allow_v6=1 row
+    IP=""; MID=""; OFFLINE=true; PREV_LIMIT=false; LIMIT_SHARED=0
+    plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "${IFACE:--}" --clients) || rc=$?
+    case "$rc" in
+        0) ;;
+        3)
+            if [ -e "$DEVICES" ] || [ -e "$HNC_DIR/run/devices.flat" ]; then allow_v6=0; fi
+            plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" - --slots) || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    row=$(printf '%s\n' "$plan" | awk -v m="$MAC" '$1=="client" && $2==m { print; exit }') || return 1
+    if [ -n "$row" ]; then
+        set -- $row
+        [ "$#" = 10 ] || return 1
+        [ "$5" = 0 ] || MID=$5
+        [ "$7" != 1 ] || PREV_LIMIT=true
+        if [ "$8" = 1 ] || [ "$9" = 1 ]; then LIMIT_SHARED=1; fi
+        if [ "${10}" = 1 ]; then
+            if [ "$4" = 1 ]; then
+                [ "$3" = "-" ] || IP=$3
+                OFFLINE=false
+            fi
             return 0
         fi
     fi
-    return 1
+    if [ "$allow_v6" = 1 ] && live_v6_neighbour; then OFFLINE=false; fi
+    return 0
 }
 
 is_mac_blacklisted() {
@@ -344,18 +304,8 @@ is_mac_blacklisted() {
 
 # 整机限速与延迟、SQM 和应用子类共用设备标记与父类。
 has_other_tc_policy() {
-    local field value cid
-    for field in sqm_enabled app_qos delay_enabled; do
-        value=$(sh "$JSON_SET" device_get "$MAC" "$field" 2>/dev/null) || emit_err "cannot read $field"
-        [ "$value" = "true" ] && return 0
-    done
-    # 仅旧设备缺少显式开关时从数值推断。开关为 false 的缓存参数不占队列。
-    if [ -z "$value" ]; then
-        for field in delay_ms jitter_ms loss_pct; do
-            value=$(sh "$JSON_SET" device_get "$MAC" "$field" 2>/dev/null) || emit_err "cannot read $field"
-            num_gt0 "$value" && return 0
-        done
-    fi
+    local cid
+    [ "$LIMIT_SHARED" = 1 ] && return 0
     if [ -s "$HNC_DIR/data/app_limits.flat" ] &&
         awk -v mac="$MAC" 'tolower($1)==tolower(mac) && $3+0>0 { found=1; exit } END{exit !found}' "$HNC_DIR/data/app_limits.flat"; then
         return 0
@@ -370,8 +320,15 @@ valid_limit_rate() {
     valid_nonneg_num "$1" && awk -v v="$1" 'BEGIN{exit !(v+0==0 || (v+0>=0.064 && v+0<=10485.76))}'
 }
 
+limit_marker() {
+    local _file="$HNC_DIR/run/$1" _tmp
+    [ ! -L "$_file" ] && { [ ! -e "$_file" ] || [ -f "$_file" ]; } || return 1
+    _tmp=$(mktemp "$HNC_DIR/run/.$1.XXXXXX") || return 1
+    mv -f "$_tmp" "$_file" || { rm -f "$_tmp"; return 1; }
+}
+
 limit_pending_error() {
-    : > "$HNC_DIR/run/tc_restore_pending" || log "cannot set tc_restore_pending"
+    limit_marker tc_restore_pending || log "cannot set tc_restore_pending"
     emit_err "$1 limit_repair_pending=1"
 }
 
@@ -387,13 +344,14 @@ limit_target_check() {
 }
 
 # tc_manager 在成功或下行部分降级时单独报告核验结果。旧脚本仅退出 0 时不能伪造已验证。
-limit_tc_verified() { printf '%s\n' "$1" | grep -qx 'LIMIT_VERIFY=verified'; }
+limit_tc_verified() {
+    printf '%s\n' "$1" | awk '/^LIMIT_VERIFY=/{n++; if($0!="LIMIT_VERIFY=verified")bad=1} END{exit !(n==1 && !bad)}'
+}
 
 # 仅上行在执行时才发现不受支持。此时尚未提交限速配置，应恢复原有 TC 与标记。
 restore_after_uplink_rejection() {
-    local enabled old_dn old_up out rc
-    enabled=$(sh "$JSON_SET" device_get "$MAC" limit_enabled 2>/dev/null) || return 1
-    if [ "$enabled" = true ]; then
+    local old_dn old_up out rc
+    if [ "$PREV_LIMIT" = true ]; then
         old_dn=$(sh "$JSON_SET" device_get "$MAC" down_mbps 2>/dev/null) || return 1
         old_up=$(sh "$JSON_SET" device_get "$MAC" up_mbps 2>/dev/null) || return 1
         old_dn=${old_dn:-0}; old_up=${old_up:-0}
@@ -426,13 +384,10 @@ case "$CMD" in
             emit_err "zero limit needs clear"
         fi
         if num_gt0 "$UP_MBPS"; then PENDING_UP=0; else PENDING_UP=$TARGET_UP; fi
-        IP=$(get_ip "$MAC" check_online)
         IFACE=$(sh "$DETECT" iface 2>/dev/null)
         limit_target_check
-        OFFLINE=false
-        if [ "$IP" = offline ] || [ -z "$IFACE" ] ||
-            { [ "$IFACE" = wlan0 ] && ! is_authoritative_wlan0_ap; } ||
-            { [ -z "$IP" ] && ! has_device_or_v6_online "$MAC" "$IFACE"; }; then
+        load_limit_target || emit_err "invalid device or rule snapshot"
+        if [ -z "$IFACE" ] || { [ "$IFACE" = wlan0 ] && ! is_authoritative_wlan0_ap; }; then
             OFFLINE=true
         fi
         gate_lock || emit_err "TC_ACTION_BUSY=1 gate_lock timeout"
@@ -466,8 +421,6 @@ case "$CMD" in
         TC_RC=$?
         log "tc set_limit output rc=$TC_RC: $TC_OUT"
         if [ "$TC_RC" != 0 ] && [ "$TC_RC" != 8 ]; then
-            PREV_LIMIT=$(sh "$JSON_SET" device_get "$MAC" limit_enabled 2>/dev/null) ||
-                limit_pending_error "cannot read previous limit"
             if [ "$PREV_LIMIT" != true ] && ! has_other_tc_policy; then
                 sh "$IPT" unmark "$IP" "$MAC" "$MID" >> "$LOG" 2>&1 ||
                     limit_pending_error "iptables rollback failed (mid=$MID)"
@@ -487,6 +440,7 @@ case "$CMD" in
             UP_MBPS=0
             RESULT="ok partial_tc_fail=uplink"
         fi
+        limit_tc_verified "$TC_OUT" || limit_pending_error "tc set_limit: missing or ambiguous readback"
         [ -n "$IP" ] && js_set_dev ip "$IP"
         js_set_dev down_mbps "$DN_MBPS"
         js_set_dev up_mbps "$UP_MBPS"
@@ -496,22 +450,21 @@ case "$CMD" in
         js_set_dev last_seen_persist "$(now_ts)"
         js_set_dev_flush || limit_pending_error "partial_json_fail=$JSON_FAILED"
         notify_offload "$MAC" 1
-        [ -s "$HNC_DIR/data/app_limits.flat" ] && : > "$HNC_DIR/run/app_limit.dirty"
+        if [ -s "$HNC_DIR/data/app_limits.flat" ]; then
+            limit_marker app_limit.dirty || limit_pending_error "cannot notify app limits"
+        fi
         if [ -x "$HNC_DIR/bin/hnc_clsact_sync.sh" ]; then
             sh "$HNC_DIR/bin/hnc_clsact_sync.sh" >> "$LOG" 2>&1 || log "clsact map sync pending"
         fi
-        if limit_tc_verified "$TC_OUT"; then RESULT="$RESULT limit_verified=1"; else RESULT="$RESULT limit_verified=0"; fi
-        echo "$RESULT"
+        echo "$RESULT limit_verified=1"
         ;;
 
     alloc_mid)
-        IP=$(get_ip "$MAC")
-        if [ -z "$IP" ]; then
-            _am_if=$(sh "$DETECT" iface 2>/dev/null)
-            if ! has_device_or_v6_online "$MAC" "$_am_if"; then
-                emit_err "device not found in devices.json (mac=$MAC)"
-            fi
-        fi
+        MAC=$(printf '%s' "$MAC" | tr 'A-F' 'a-f')
+        IFACE=$(sh "$DETECT" iface 2>/dev/null)
+        limit_target_check
+        load_limit_target || emit_err "invalid device or rule snapshot"
+        [ "$OFFLINE" = false ] || emit_err "device not online (mac=$MAC)"
         gate_lock || emit_err "gate_lock timeout (5s)"
         if ! MID=$(get_or_assign_mid "$MAC"); then
             gate_unlock
@@ -531,14 +484,12 @@ case "$CMD" in
 
     clear)
         MAC=$(printf '%s' "$MAC" | tr 'A-F' 'a-f')
-        IP=$(get_ip "$MAC")
         IFACE=$(sh "$DETECT" iface 2>/dev/null)
         limit_target_check
-        MID=$(sh "$JSON_SET" device_get "$MAC" mark_id 2>/dev/null) || emit_err "cannot read mark_id"
+        load_limit_target || emit_err "invalid device or rule snapshot"
         RESULT="ok"
         RELEASE=false
         if [ -z "$MID" ]; then
-            PREV_LIMIT=$(sh "$JSON_SET" device_get "$MAC" limit_enabled 2>/dev/null) || emit_err "cannot read previous limit"
             [ "$PREV_LIMIT" != true ] || limit_pending_error "missing mark_id for active limit"
         elif ! printf '%s' "$MID" | grep -Eq '^[1-9][0-9]?$'; then
             limit_pending_error "invalid mark_id"
@@ -553,13 +504,13 @@ case "$CMD" in
             fi
             log "tc clear mid=$MID rc=$TC_RC: $TC_OUT"
             case "$TC_RC" in
-                0) if limit_tc_verified "$TC_OUT"; then RESULT="$RESULT limit_verified=1"; else RESULT="$RESULT limit_verified=0"; fi ;;
+                0)
+                    limit_tc_verified "$TC_OUT" || limit_pending_error "tc clear: missing or ambiguous readback"
+                    RESULT="$RESULT limit_verified=1" ;;
                 11|12|13|66) emit_err "tc clear failed (mid=$MID rc=$TC_RC)" ;;
                 *) limit_pending_error "tc clear failed (mid=$MID rc=$TC_RC)" ;;
             esac
             if [ "$RELEASE" = true ]; then
-                [ -n "$IP" ] || IP=$(get_rule_ip "$MAC")
-                valid_ipv4 "$IP" || IP=""
                 sh "$IPT" unmark "$IP" "$MAC" "$MID" >> "$LOG" 2>&1 ||
                     limit_pending_error "iptables unmark failed (mid=$MID)"
             fi
@@ -571,7 +522,7 @@ case "$CMD" in
         js_set_dev limit_target_up_mbps 0
         js_set_dev_flush || limit_pending_error "partial_json_fail=$JSON_FAILED"
         if [ "$RELEASE" = true ]; then is_mac_blacklisted "$MAC" || notify_offload "$MAC" 0; fi
-        : > "$HNC_DIR/run/app_limit.dirty"
+        limit_marker app_limit.dirty || limit_pending_error "cannot notify app limits"
         echo "$RESULT"
         ;;
 

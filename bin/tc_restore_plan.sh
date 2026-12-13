@@ -3,6 +3,7 @@
 # tc_restore_plan.sh IFACE [MID] 输出 TC 重放计划或指定槽的唯一 MAC。
 # tc_restore_plan.sh IFACE --firewall [SNAPSHOT_DIR] 仅列出需持有的 MARK 与黑名单。
 # tc_restore_plan.sh IFACE --clients [SNAPSHOT_DIR] 输出规则与当前设备并集
+# tc_restore_plan.sh - --slots 仅取配置，不读取地址表，供离线保存使用。
 # client mac ipv4|- online mid down enabled delay_or_sqm app_qos present
 # present=1 且 online=0 是明确拒绝，present=0 时仍可查实时 IPv6 邻居。
 # --clients 缺失或过期返回 3，非法表返回 1。不在失败时产生部分计划。
@@ -47,7 +48,7 @@ snapshot() {
         [ "$size" = "$(stat -c %s "$2")" ] || exit 1
 }
 now=$(date +%s)
-if [ "$lookup" = --clients ] && missing "$data/rules.json"; then
+if { [ "$lookup" = --clients ] || [ "$lookup" = --slots ]; } && missing "$data/rules.json"; then
     printf '{}\n' > "$tmp/rules"
 else
     snapshot "$data/rules.json" "$tmp/rules" 4194304
@@ -68,7 +69,7 @@ if [ -z "$lookup" ] || [ "$lookup" = --clients ]; then
         : > "$tmp/flat"
     fi
 fi
-if [ "$lookup" != --clients ] && ! missing "$data/app_limits.flat"; then
+if [ "$lookup" != --clients ] && [ "$lookup" != --slots ] && ! missing "$data/app_limits.flat"; then
     snapshot "$data/app_limits.flat" "$tmp/apps" 1048576
 fi
 sh "$base/bin/json_guard.sh" "$tmp/rules" >/dev/null
@@ -161,8 +162,8 @@ function parse(s,kind) {
 function flag(m,k,fallback,   v) {
     if (!((m,k) in rule)) return fallback
     v=rule[m,k]
-    if (v~/^(true|1)$/) return 1
-    if (v~/^(false|0)$/) return 0
+    if (v~/^(true|1|on|yes)$/) return 1
+    if (v~/^(false|0|off|no)$/) return 0
     invalid=k
     return 0
 }
@@ -187,10 +188,10 @@ function ip6ok(ip,    n,i,b) {
 function client(m,    mid,d,enabled,conflict,app,ip,online) {
     invalid=""
     mid=rule[m,"mark_id"]
-    if (mid!="" && mid!="0" && (mid!~/^[1-9][0-9]?$/ || owners[mid]!=1)) bad()
+    if (mid!="" && mid!~/^0$/ && (mid!~/^[1-9][0-9]?$/ || owners[mid]!=1)) bad()
     enabled=flag(m,"limit_enabled",1)
     d=enabled ? number(m,"down_mbps",10485.76,1,0) : 0
-    if (!((m,"limit_enabled") in rule)) enabled=(d+0>0)
+    if (!((m,"limit_enabled") in rule)) enabled=(mid+0>0 && d+number(m,"up_mbps",10485.76,1,0)>0)
     conflict=flag(m,"sqm_enabled",0)
     if (flag(m,"delay_enabled",1) && (number(m,"delay_ms",10000,0,1)+number(m,"jitter_ms",5000,0,1)+number(m,"loss_pct",100,0,0))>0) conflict=1
     app=flag(m,"app_qos",0)
@@ -264,7 +265,7 @@ END {
         }
         exit 0
     }
-    if (lookup!="" && lookup!="--clients") {
+    if (lookup!="" && lookup!="--clients" && lookup!="--slots") {
         if (owners[lookup]!=1) bad()
         print byid[lookup]
         exit 0
@@ -283,7 +284,7 @@ END {
         if (ipok(ip)) { refs[ip]++; address[m]=ip; active[m]=1 }
         else if ((m,"online") in live && (ip=="" || ip=="-" || ip6ok(ip))) active[m]=1
     }
-    if (lookup=="--clients") {
+    if (lookup=="--clients" || lookup=="--slots") {
         for (i=1;i<=count;i++) client(order[i])
         for (m in clients) if (!(m in result)) client(m)
         for (m in result) print result[m]

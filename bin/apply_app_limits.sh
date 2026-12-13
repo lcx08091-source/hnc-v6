@@ -399,43 +399,25 @@ file_fresh() {
     [ "$stamp" -le $((NOW+5)) ] && [ "$stamp" -ge $((NOW-$2)) ]
 }
 
-# devices.json 为权威表，flat 仅在权威表不存在时用于兼容旧模块。冲突 IP 不得回填。
-live_device_map() {
-    if [ -f "$DEVICES" ]; then
-        file_fresh "$DEVICES" 90 || return 0
-        tr -d '\r\n' < "$DEVICES" | tr 'A-Z' 'a-z' | awk -v now="$NOW" -v dev="$IFACE" '
-        {
-            s=$0
-            while(match(s,/"[0-9a-f:]+"[[:space:]]*:[[:space:]]*\{[^}]*\}/)) {
-                b=substr(s,RSTART,RLENGTH);s=substr(s,RSTART+RLENGTH)
-                if(b ~ /"online"[[:space:]]*:[[:space:]]*(false|0|"false")/)continue
-                if(match(b,/"last_seen"[[:space:]]*:[[:space:]]*[0-9]+/)) {
-                    stamp=substr(b,RSTART,RLENGTH);sub(/^.*:[[:space:]]*/,"",stamp)
-                    if(stamp+0<now-90 || stamp+0>now+5)continue
-                }
-                if(match(b,/"iface"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
-                    v=substr(b,RSTART,RLENGTH);sub(/^.*:[[:space:]]*"/,"",v);sub(/"$/,"",v)
-                    if(v!=dev)continue
-                }
-                if(!match(b,/"ip"[[:space:]]*:[[:space:]]*"[0-9.]+"/))continue
-                ip=substr(b,RSTART,RLENGTH);sub(/^.*:[[:space:]]*"/,"",ip);sub(/"$/,"",ip)
-                print substr(b,2,17),ip
-            }
-        }'
-    elif [ -s "$DEVICES_FLAT" ] && file_fresh "$DEVICES_FLAT" 90; then
-        awk -v dev="$IFACE" 'NF==2 || (NF==3 && $3==dev){print tolower($1),$2}' "$DEVICES_FLAT"
-    fi
+# 在 TC 串行区内只解析一次在线/规则并集。明确离线或地址冲突须同时屏蔽 IPv6；
+# 旧版无设备表可依靠新鲜邻居表，已有过期表则等待有效快照，并清旧地址规则。
+load_limit_clients() {
+    local rc=0
+    LIMIT_CLIENTS=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$IFACE" --clients) || rc=$?
+    case "$rc" in
+        0) ;;
+        3)
+            if [ -e "$DEVICES" ] || [ -e "$DEVICES_FLAT" ]; then V6_NEIGH_SORTED=""; fi
+            LIMIT_CLIENTS=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" - --slots) || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    DEV_MAC_IP_MAP=$(printf '%s\n' "$LIMIT_CLIENTS" | awk '$1=="client" && $3!="-" && $4==1 {print $2,$3}' | sort)
+    V6_NEIGH_SORTED=$({
+        printf '%s\n' "$LIMIT_CLIENTS"
+        printf '%s\n' "$V6_NEIGH_SORTED"
+    } | awk '$1=="client"{if($10==1 && $4!=1)skip[$2]=1;next} NF==2 && !($2 in skip){print $1,$2}') || return 1
 }
-
-DEV_MAC_IP_MAP=$(live_device_map | awk '
-    NF==2 && length($1)==17 && $1 ~ /^[[:xdigit:]:]+$/ && $2 !~ /^(0|127|169\.254)\./ {
-        if(split($2,a,".")!=4 || a[1]+0>=224)next
-        for(i=1;i<=4;i++)if(a[i]!~/^[0-9]+$/ || a[i]+0>255 || a[i]~/^0[0-9]/)next
-        if(($1 in dev)&&dev[$1]!=$2)bad[$1]=1
-        if(($2 in own)&&own[$2]!=$1)bad[$1]=bad[own[$2]]=1
-        own[$2]=$1;dev[$1]=$2
-    }
-    END{for(m in dev)if(!(m in bad))print m,dev[m]}' | sort)
 FLAT_FRESH=0
 [ -s "$IP_APP_FLAT" ] && file_fresh "$IP_APP_FLAT" 300 && FLAT_FRESH=1
 IPNAME_JSON="$RUN/dpi_ipname.json"
@@ -631,82 +613,14 @@ to_kbit() {
         k = int(k + 0.5); if (k < 1) k = 1; print k }'
 }
 
-# 解析 rules.json 中设备的已有 mark_id 和 down_mbps
+# 读取当前批次的、经过结构校验的设备字段，不从昵称或嵌套对象猜测配置。
 rules_dev_info() {
-    local mac=$1
-    [ -f "$RULES" ] || return 0
-    tr -d '\r\n' < "$RULES" 2>/dev/null | awk -v m="$mac" '
-    {
-        s = $0; m = tolower(m)
-        if (!match(s, /"devices"[[:space:]]*:[[:space:]]*\{/)) exit
-        i = RSTART + RLENGTH; n = length(s); depth = 1
-        while (i <= n && depth > 0) {
-            c = substr(s, i, 1)
-            if (c == "\"") {
-                j = i + 1
-                while (j <= n) {
-                    d = substr(s, j, 1)
-                    if (d == "\\") { j += 2; continue }
-                    if (d == "\"") break
-                    j++
-                }
-                key = substr(s, i + 1, j - i - 1)
-                i = j + 1
-                if (depth == 1 && tolower(key) == m) {
-                    rest = substr(s, i)
-                    if (!match(rest, /^[[:space:]]*:[[:space:]]*\{/)) continue
-                    k = i + RLENGTH; bd = 1; ins = 0; st = k
-                    while (k <= n && bd > 0) {
-                        e = substr(s, k, 1)
-                        if (ins) { if (e == "\\") k++; else if (e == "\"") ins = 0 }
-                        else if (e == "\"") ins = 1
-                        else if (e == "{") bd++
-                        else if (e == "}") bd--
-                        k++
-                    }
-                    blk = substr(s, st, k - st)
-                    mid = ""; dn = "0"; le = "false"
-                    if (match(blk, /"mark_id"[[:space:]]*:[[:space:]]*[0-9]+/)) {
-                        seg = substr(blk, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", seg); mid = seg
-                    }
-                    if (match(blk, /"down_mbps"[[:space:]]*:[[:space:]]*[0-9.]+/)) {
-                        seg = substr(blk, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", seg); dn = seg
-                    }
-                    if (match(blk, /"limit_enabled"[[:space:]]*:[[:space:]]*true/)) {
-                        le = "true"
-                    }
-                    if(mid=="")mid=0
-                    blocked=(blk ~ /"sqm_enabled"[[:space:]]*:[[:space:]]*"?(true|on|1)"?/)
-                    if(blk !~ /"delay_enabled"[[:space:]]*:[[:space:]]*"?(false|off|0)"?/) {
-                        rem=blk
-                        while(match(rem,/"(delay_ms|jitter_ms|loss_pct)"[[:space:]]*:[[:space:]]*"?[0-9.]+/)) {
-                            n=substr(rem,RSTART,RLENGTH); rem=substr(rem,RSTART+RLENGTH)
-                            sub(/^.*:[[:space:]]*"?/,"",n);if(n+0>0)blocked=1
-                        }
-                    }
-                    print mid, dn, le, blocked+0
-                    exit
-                }
-                continue
-            }
-            if (c == "{") depth++
-            else if (c == "}") depth--
-            i++
-        }
-    }'
+    printf '%s\n' "$LIMIT_CLIENTS" | awk -v m="$1" '$1=="client" && $2==m {print $5,$6,($7==1?"true":"false"),$8;exit}'
 }
 
 alloc_ephemeral_mid() {
-    local mac=$1 used_extra="$2" cur_le="${3:-false}" used lb start k cand _ts
-    used=$(awk '
-    {
-        s = $0
-        while (match(s, /"mark_id"[[:space:]]*:[[:space:]]*[0-9]+/)) {
-            seg = substr(s, RSTART, RLENGTH)
-            if (match(seg, /[0-9]+$/)) print substr(seg, RSTART, RLENGTH)
-            s = substr(s, RSTART + RLENGTH)
-        }
-    }' "$RULES" 2>/dev/null)
+    local mac=$1 used_extra="$2" used lb start k cand _ts
+    used=$(printf '%s\n' "$LIMIT_CLIENTS" | awk '$1=="client" && $5>0 {print $5}')
     used="$used
 $used_extra"
     lb=$(printf '%s' "$mac" | awk -F: '{print $6}')
@@ -715,19 +629,11 @@ $used_extra"
     while [ "$k" -lt 99 ]; do
         cand=$(((start - 1 + k) % 99 + 1))
         if ! printf '%s\n' "$used" | grep -qx "$cand"; then
-            # 若运行环境存在可执行的 json_set.sh, 将分配到的 mid 持久化至 rules.json(limit_enabled: false),
-            # 彻底避免后续 apply_device_rule.sh 为其它设备哈希探测分配时撞上同一 mid; 沙箱无 json_set.sh 时保持原回退。
-            if [ -x "$HNC_DIR/bin/json_set.sh" ]; then
-                _ts=$(date +%s 2>/dev/null || echo 0)
-                if [ "$cur_le" = "true" ]; then
-                    HNC="$HNC_DIR" HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/json_set.sh" device "$mac" mark_id "$cand" >/dev/null 2>&1 || return 1
-                elif [ -x "$HNC_DIR/bin/json_set_batch.sh" ]; then
-                    HNC="$HNC_DIR" HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/json_set_batch.sh" device "$mac" mark_id "$cand" limit_enabled false last_seen_persist "$_ts" >/dev/null 2>&1 || return 1
-                else
-                    HNC="$HNC_DIR" HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/json_set.sh" device "$mac" mark_id "$cand" >/dev/null 2>&1 || return 1
-                    HNC="$HNC_DIR" HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/json_set.sh" device "$mac" limit_enabled false >/dev/null 2>&1 || return 1
-                fi
-            fi
+            # hnc_json 在写锁内再次核对槽位。只写本次拥有的字段，避免关闭并发新增的整机限速。
+            _ts=$(date +%s) || return 1
+            HNC="$HNC_DIR" HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/json_set_batch.sh" device "$mac" \
+                mark_id "$cand" last_seen_persist "$_ts" >/dev/null 2>&1 || return 1
+            LIMIT_CLIENTS=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" - --slots) || return 1
             [ "$(rules_dev_info "$mac" | awk '{print $1}')" = "$cand" ] || return 1
             echo "$cand"
             return 0
@@ -941,8 +847,10 @@ AL_RESET
 }
 
 # 保存本轮规则输入；并发保存的新规则绝不能被误签名为已执行。
-if [ -e "$LIMITS_FLAT" ]; then
-    cat "$LIMITS_FLAT" > "$RUN/.al_limits.$$" || exit 14
+if [ -e "$LIMITS_FLAT" ] || [ -L "$LIMITS_FLAT" ]; then
+    [ ! -L "$LIMITS_FLAT" ] && [ -f "$LIMITS_FLAT" ] || exit 14
+    ( set -C; head -c 1048577 "$LIMITS_FLAT" > "$RUN/.al_limits.$$" ) || exit 14
+    [ "$(stat -c %s "$RUN/.al_limits.$$")" -le 1048576 ] || exit 14
     LIMITS_FLAT="$RUN/.al_limits.$$"
 fi
 if [ ! -s "$LIMITS_FLAT" ]; then
@@ -954,6 +862,7 @@ if [ ! -s "$LIMITS_FLAT" ]; then
     exit 0
 fi
 
+load_limit_clients || { log_error "invalid device or rule snapshot"; exit 14; }
 EFF_IP_APP_FLAT="$RUN/.eff_ip_app.flat.$$"
 : > "$EFF_IP_APP_FLAT.raw" || exit 14
 # 两列旧表无法证明客户端归属；任何输入文件中的 "*" 均不是合法客户端。
@@ -1464,7 +1373,7 @@ ensure_parent_device_ready() {
     fi
     case "$mid" in ''|*[!0-9]*) mid="" ;; esac
     if [ -z "$mid" ] || [ "$mid" -lt 1 ] || [ "$mid" -gt 99 ]; then
-        mid=$(alloc_ephemeral_mid "$mac" "$ALLOC_MIDS" "$le") || return 1
+        mid=$(alloc_ephemeral_mid "$mac" "$ALLOC_MIDS") || return 1
         ALLOC_MIDS="$ALLOC_MIDS
 $mid"
     fi

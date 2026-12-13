@@ -36,13 +36,20 @@ assert_contains "$(cat "$HNC_DIR/app-tc.classes")" 'class htb 1:9001 parent 1:5 
 test_pass
 mock_teardown
 
-for app_transition in legacy expired future offline duplicate; do
+for app_transition in legacy expired future offline duplicate expired-inventory stale-last-seen nested-only; do
     test_start "应用映射失效后精确清除旧标记与子树并保留父类 ($app_transition)"
     app_contract_seed
     app_contract_run
     app_first="$(cat "$HNC_DIR/app-tc.classes")"
     : > "$MOCK_LOG"
     case "$app_transition" in
+        offline|duplicate|expired-inventory|stale-last-seen|nested-only)
+            mock_set_stdout ip "2408:8000::55 dev wlan2 lladdr aa:bb:cc:dd:ee:05 REACHABLE" ;;
+    esac
+    case "$app_transition" in
+        expired-inventory) touch -t 202001010000 "$HNC_DIR/data/devices.json" ;;
+        stale-last-seen) echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","last_seen":1}}' > "$HNC_DIR/data/devices.json" ;;
+        nested-only) echo '{"aa:bb:cc:dd:ee:05":{"metadata":{"ip":"192.168.43.55","online":true}}}' > "$HNC_DIR/data/devices.json" ;;
         legacy) echo '203.0.113.5 douyin' > "$HNC_DIR/run/ip_app_map.flat" ;;
         expired) touch -t 202001010000 "$HNC_DIR/run/ip_app_map.flat" ;;
         future) touch -t 203701010000 "$HNC_DIR/run/ip_app_map.flat" ;;
