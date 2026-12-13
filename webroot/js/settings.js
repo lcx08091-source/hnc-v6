@@ -1325,17 +1325,34 @@ function clsactCheck(quiet) {
     show(null); if (!quiet) toast(errText(e), 'err');
   });
 }
+var hotspotStarting = false;
 function hsStart() {
+  if (hotspotStarting) { toast('正在等待热点开启，请稍后核对', 'warn'); return Promise.resolve(); }
+  hotspotStarting = true;
   return api.action('hotspot_start').then(function () {
     toast('已发出开热点命令，等待系统响应…');
-    var n = 0, t = setInterval(function () {
-      n++;
+    var deadline = Date.now() + 24000;
+    var next = function () {
+      if (!backgroundReadsAllowed()) { hotspotStarting = false; return; }
+      if (Date.now() >= deadline) {
+        hotspotStarting = false;
+        toast('尚未确认热点开启，请检查系统设置或 hotspot.log', 'warn');
+        return;
+      }
+      setTimeout(check, 2000);
+    };
+    var check = function () {
+      if (!backgroundReadsAllowed()) { hotspotStarting = false; return; }
       loadLive().then(function (l) {
-        if (l.hotspot_active) { clearInterval(t); toast('热点已开启 · ' + (l.hotspot_iface || '')); globalRefresh(); }
-        else if (n >= 12) { clearInterval(t); toast('约 24 秒还没开起来 · ColorOS 可能拦截了命令行开热点，详见日志 hotspot.log', 'warn'); }
-      }).catch(function () { if (n >= 12) clearInterval(t); });
-    }, 2000);
-  }).catch(function (e) { toast(errText(e), 'err'); });
+        if (!backgroundReadsAllowed()) { hotspotStarting = false; return; }
+        if (!l || !l.hotspot_active) { next(); return; }
+        hotspotStarting = false;
+        toast('热点已开启 · ' + (l.hotspot_iface || ''));
+        globalRefresh();
+      }, next);
+    };
+    next();
+  }).catch(function (e) { hotspotStarting = false; toast(errText(e), 'err'); });
 }
 function hsSave() {
   var ssid = $('#hs-ssid').value.trim(), pass = $('#hs-pass').value, delay = $('#hs-delay').value.trim();
@@ -1511,6 +1528,7 @@ function scTick() {
   clearInterval(SC.timer);
   SC.timer = setInterval(function () {
     if (!SC.running) { clearInterval(SC.timer); return; }
+    if (!backgroundReadsAllowed()) return;
     var s = (Date.now() - SC.t0) / 1000, e = $('#sc-el'), p = $('#sc-pb');
     if (e) e.textContent = Math.floor(s); if (p) p.style.width = Math.min(95, s / 18 * 100).toFixed(0) + '%';
   }, 500);
@@ -1521,12 +1539,17 @@ function scBusy(e) { return e && (e.status === 409 || (e.body && e.body.error ==
 function scWaitIdle() {
   if (SC.running) return;
   SC.running = true; SC.t0 = Date.now(); paintSc(); scTick();
-  var n = 0; clearInterval(SC.waitT);
-  SC.waitT = setInterval(function () {
-    n++;
+  var pending = false; clearInterval(SC.waitT);
+  var timer = SC.waitT = setInterval(function () {
+    if (!backgroundReadsAllowed() || Date.now() - SC.t0 >= 50000) {
+      clearInterval(timer); SC.waitT = 0; scDone(); return;
+    }
+    if (pending) return;
+    pending = true;
     api.getSafe('/api/selfcheck', null, null).then(function (r) {
-      if (r && !r.running) { clearInterval(SC.waitT); S.sc = r; scDone(); }
-      else if (n >= 25) { clearInterval(SC.waitT); scDone(); }
+      if (SC.waitT !== timer) return;
+      pending = false;
+      if (r && !r.running) { clearInterval(timer); SC.waitT = 0; S.sc = r; scDone(); }
     });
   }, 2000);
 }
@@ -2139,7 +2162,9 @@ function dpvNormalize(raw, leakOn) {
     var pending = code === 'pending_sync' || d.limit_pending_sync === true;
     var baseline = code === 'baseline';
     if (!rawVerdict && (pending || baseline)) rawVerdict = 'idle';
-    if (pending || baseline || rawVerdict === 'unavailable') downReady = upReady = false;
+    var upUnavailable = /^(uplink_pending|tc_up_read_failed|netem_down_only|sqm_down_only|police_counter_unavailable)$/.test(code);
+    if (upUnavailable) upReady = false;
+    if (pending || baseline || code === 'offline' || rawVerdict === 'unavailable' && !upUnavailable) downReady = upReady = false;
     if (pending) pendingCnt++;
     if (baseline) baselineCnt++;
     if (!rawVerdict) {
@@ -2190,6 +2215,7 @@ function dpvNormalize(raw, leakOn) {
       down_overlimits: dpvNum(d.down_overlimits, 0),
       down_observed_kbps: dpvNum(d.down_observed_kbps, 0),
       down_observed_ready: downReady,
+      up_unavailable: upUnavailable,
       down_kernel_ceil_kbps: dpvNum(d.down_kernel_ceil_kbps, 0),
       down_queue: d.down_queue || null,
       up_sent_bytes: dpvNum(d.up_sent_bytes, 0),
@@ -2412,6 +2438,9 @@ function dpvNormalize(raw, leakOn) {
 function dpvSummaryState(d) {
   if (!d || !d.sampled_ok) return { text: '待检验', sub: '检查限速队列与硬件加速旁路风险', cls: 'b-gray' };
   if (d.restore_issue) return { text: '未完整执行', sub: d.restore_issue.detail || d.restore_issue.error || '规则重下发未确认', cls: 'b-warn' };
+  if (d.is_unavailable && /^(uplink_pending|tc_up_read_failed|netem_down_only|sqm_down_only|police_counter_unavailable)$/.test(d.reason_code)) {
+    return { text: '上行待核验', sub: '上行观测不完整，请查看设备明细', cls: 'b-warn' };
+  }
   if (d.is_unavailable) return { text: '暂不可读', sub: d.unavailable_reason || '未能读取内核队列状态', cls: 'b-gray' };
   if (d.reason_code === 'pending_sync') return { text: '待同步', sub: d.summary.headline, cls: 'b-warn' };
   if (d.reason_code === 'baseline') return { text: '首次采样', sub: d.summary.headline, cls: 'b-gray' };
@@ -2716,8 +2745,10 @@ function dpvBlacklistHintHtml(dev) {
 }
 
 function dpvRenderDeviceItemHtml(dev, iface) {
-  var unavailable = dev.verdict === 'unavailable' || dev.reason_code === 'pending_sync' || dev.limit_pending_sync || dev.evidence === 'rule_ready';
-  var noDelta = unavailable || dev.reason_code === 'baseline';
+  var unavailable = dev.verdict === 'unavailable' || dev.reason_code === 'pending_sync' || dev.reason_code === 'offline' || dev.limit_pending_sync || dev.evidence === 'rule_ready';
+  var downUnavailable = unavailable && !(dev.up_unavailable && dev.down_observed_ready);
+  var upUnavailable = unavailable || dev.up_unavailable;
+  var noDelta = dev.reason_code === 'baseline';
   var subHtml = '';
   if (dev.app_classes && dev.app_classes.length > 0) {
     var rows = '';
@@ -2754,6 +2785,11 @@ function dpvRenderDeviceItemHtml(dev, iface) {
   var downObs = dev.down_observed_ready ? dpvObsRate(dev.down_observed_kbps) : '采样未就绪';
   var upObs = dev.up_observed_ready ? dpvObsRate(dev.up_observed_kbps) : '采样未就绪';
   if (dev.limit_pending_sync || dev.reason_code === 'pending_sync') upObs = downObs = '规则待同步';
+  else if (dev.reason_code === 'offline') upObs = downObs = '设备离线';
+  else if (dev.reason_code === 'police_counter_unavailable') upObs = '上行 police 规则已核对，计数不可读';
+  else if (dev.reason_code === 'netem_down_only') upObs = '弱网仅确认下行';
+  else if (dev.reason_code === 'sqm_down_only') upObs = '低延迟仅确认下行';
+  else if (dev.reason_code === 'uplink_pending') upObs = '上行目标已保留，待同步';
   else if (dev.reason_code === 'baseline') upObs = downObs = '首次采样，等待复测';
   else if (dev.limit_apply_mode === 'down_only') upObs = '仅下行，上行目标待同步';
   if (dev.delay_pending_sync) downObs += ' · 弱网待同步';
@@ -2782,18 +2818,18 @@ function dpvRenderDeviceItemHtml(dev, iface) {
     '    <div class="dpv-counter-box">' +
     '      <div class="dpv-counter-label">下行 HTB 队列 (' + dpvEsc(iface && iface !== '—' ? iface : '未绑定接口') + ' egress' + (downObs ? ' · ' + dpvEsc(downObs) : '') + ')</div>' +
     '      <div class="dpv-counter-bytes">' +
-    '        <strong>' + (unavailable ? '—' : dpvEsc(dpvBytes(dev.down_sent_bytes))) + '</strong>' +
-    '        <span class="dpv-delta">' + (noDelta ? '—' : dpvEsc(dpvDeltaBytes(dev.down_delta_bytes))) + '</span>' +
+    '        <strong>' + (downUnavailable ? '—' : dpvEsc(dpvBytes(dev.down_sent_bytes))) + '</strong>' +
+    '        <span class="dpv-delta">' + (noDelta || downUnavailable ? '—' : dpvEsc(dpvDeltaBytes(dev.down_delta_bytes))) + '</span>' +
     '      </div>' +
-    '      <div class="dpv-counter-sub">' + (unavailable ? '队列统计不可用' : 'overlimits ' + dpvInt(dev.down_overlimits) + ' · drops ' + dpvInt(dev.down_drops) + (dev.down_delta_drops > 0 ? ' (+' + dpvInt(dev.down_delta_drops) + ')' : '') + dpvEsc(dpvQueueText(dev.down_queue))) + '</div>' +
+    '      <div class="dpv-counter-sub">' + (downUnavailable ? '队列统计不可用' : 'overlimits ' + dpvInt(dev.down_overlimits) + ' · drops ' + dpvInt(dev.down_drops) + (dev.down_delta_drops > 0 ? ' (+' + dpvInt(dev.down_delta_drops) + ')' : '') + dpvEsc(dpvQueueText(dev.down_queue))) + '</div>' +
     '    </div>' +
     '    <div class="dpv-counter-box">' +
     '      <div class="dpv-counter-label">上行 HTB 队列 (ifb0 / clsact' + (upObs ? ' · ' + dpvEsc(upObs) : '') + ')</div>' +
     '      <div class="dpv-counter-bytes">' +
-    '        <strong>' + (unavailable ? '—' : dpvEsc(dpvBytes(dev.up_sent_bytes))) + '</strong>' +
-    '        <span class="dpv-delta">' + (noDelta ? '—' : dpvEsc(dpvDeltaBytes(dev.up_delta_bytes))) + '</span>' +
+    '        <strong>' + (upUnavailable ? '—' : dpvEsc(dpvBytes(dev.up_sent_bytes))) + '</strong>' +
+    '        <span class="dpv-delta">' + (noDelta || upUnavailable ? '—' : dpvEsc(dpvDeltaBytes(dev.up_delta_bytes))) + '</span>' +
     '      </div>' +
-    '      <div class="dpv-counter-sub">' + (unavailable ? '队列统计不可用' : 'overlimits ' + dpvInt(dev.up_overlimits) + ' · drops ' + dpvInt(dev.up_drops) + (dev.up_delta_drops > 0 ? ' (+' + dpvInt(dev.up_delta_drops) + ')' : '') + dpvEsc(dpvQueueText(dev.up_queue))) + '</div>' +
+    '      <div class="dpv-counter-sub">' + (upUnavailable ? '队列统计不可用' : 'overlimits ' + dpvInt(dev.up_overlimits) + ' · drops ' + dpvInt(dev.up_drops) + (dev.up_delta_drops > 0 ? ' (+' + dpvInt(dev.up_delta_drops) + ')' : '') + dpvEsc(dpvQueueText(dev.up_queue))) + '</div>' +
     '    </div>' +
     '  </div>' +
     (dev.reason ? '<div class="dpv-dev-reason">' + dpvEsc(dev.reason) + '</div>' : '') +

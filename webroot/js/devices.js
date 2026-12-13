@@ -548,8 +548,9 @@ function identSheet(d) {
 }
 /* ── 实时连接 ── */
 S.conn = {}; S.connCounts = {};
+var connReads = Object.create(null);
 function connCountText(d) {
-  var c = d.online && S.connCounts[d.mac];
+  var c = !S.devicesStale && !S.rulesStale && d.online && S.connCounts[d.mac];
   return c && num(c.n) ? ' · ' + num(c.n) + ' 条连接' : '';
 }
 function paintConnCounts() {
@@ -557,11 +558,37 @@ function paintConnCounts() {
   var lf = document.getElementById('list-hs-flows'); if (lf) lf.textContent = devHotspotFlows();
 }
 function loadConnCounts() {
-  return api.getSafe('/api/connections', null, null).then(function (r) { if (r && r.counts) { S.connCounts = r.counts; paintConnCounts(); } });
+  var accept = statusReader();
+  return api.getSafe('/api/connections', null, null).then(function (r) {
+    if (!accept('countsReadSeq')) return;
+    S.connCountsUnavailable = !r || r.readable === false || !r.counts;
+    S.connCounts = S.connCountsUnavailable ? {} : r.counts;
+    paintConnCounts();
+  });
 }
 function loadConns(mac) {
-  return api.get('/api/connections', { mac: mac }, { timeout: 8000 }).then(function (r) { S.conn[mac] = { at: Date.now(), r: r }; return r; })
-    .catch(function (e) { S.conn[mac] = { at: Date.now(), err: errText(e) }; });
+  var d = devBy(mac);
+  if (!d || S.devicesStale || S.rulesStale) return Promise.resolve();
+  var ip = d.ip, sim = !!d.sim, gen = api.writeGen;
+  var prev = connReads[mac];
+  if (prev && prev.gen === gen && prev.ip === ip && prev.sim === sim) return prev.promise;
+  var slot = connReads[mac] = { gen: gen, ip: ip, sim: sim };
+  var valid = function () {
+    var cur = devBy(mac);
+    return slot === connReads[mac] && gen === api.writeGen && !api.writeInFlight && !S.devicesStale && !S.rulesStale && cur &&
+      cur.ip === ip && !!cur.sim === sim && !(typeof hncControlBlocked === 'function' && hncControlBlocked());
+  };
+  var finish = function () { if (connReads[mac] === slot) delete connReads[mac]; };
+  slot.promise = api.get('/api/connections', { mac: mac }, { timeout: 8000 }).then(function (r) {
+    if (!valid()) return;
+    if (!r || (r.mac && String(r.mac).toLowerCase() !== mac) ||
+        (r.readable !== false && !Array.isArray(r.conns))) throw new Error('未收到该设备的完整连接列表');
+    S.conn[mac] = { at: Date.now(), ip: ip, sim: sim, r: r };
+    return r;
+  }).catch(function (e) {
+    if (valid()) S.conn[mac] = { at: Date.now(), ip: ip, sim: sim, err: errText(e) };
+  }).then(function (v) { finish(); return v; }, function (e) { finish(); throw e; });
+  return slot.promise;
 }
 function connLabel(c) { return c.name || c.svc || c.dst; }
 function connKey(c) { return c.proto + '|' + c.dst + '|' + c.dport + '|' + c.sport; }
@@ -572,12 +599,12 @@ function srcTag(c) {
   if (c.app_src === 'fp' || c.app_src === 'seed' || c.app_src === 'imported') return '<span class="ap src">指纹识别' + (c.app_conf ? ' ' + pct100(c.app_conf) + '%' : '') + '</span>';
   return '';
 }
-function connRow(c) {
+function connRow(c, accounting) {
   var act = num(c.down_bps) + num(c.up_bps) > 0, pc = c.local ? 'l' : c.proto === 'udp' ? 'u' : '';
   var sub = (c.v6 ? '[' + c.dst + ']' : c.dst) + ':' + c.dport + (c.svc && c.name ? ' · ' + c.svc : '') + (c.state && c.state !== 'ESTABLISHED' ? ' · ' + c.state : '') + (c.unreplied ? ' · 无应答' : '');
   return '<div class="cn press' + (act ? '' : ' idle') + '" data-cnk="' + esc(connKey(c)) + '" style="cursor:pointer"><span class="p ' + pc + '">' + esc(String(c.proto || '').toUpperCase().slice(0, 4)) + '</span>' +
     '<span class="m"><span class="n">' + esc(connLabel(c)) + '</span><span class="s">' + (c.app ? '<span class="ap">' + esc(c.app) + '</span>' : '') + srcTag(c) + (!c.app && c.owner && c.owner.name ? '<span class="ap own">' + esc(c.owner.name) + '</span>' : '') + (c.local ? '<span class="ap lan">局域网</span>' : '') + (c.blocked ? '<span class="ap" style="background:rgba(255,59,48,.14);color:var(--red)">已封锁</span>' : '') + esc(sub) + '</span></span>' +
-    '<span class="r">' + (act ? '↓ ' + bpsTxt(c.down_bps) + '<br>↑ ' + bpsTxt(c.up_bps) : '<small>空闲</small>') + (num(c.down_bytes) + num(c.up_bytes) ? '<small>' + bytes(num(c.down_bytes) + num(c.up_bytes)) + '</small>' : '') + '</span></div>';
+    '<span class="r">' + (accounting === false ? '<small>速率未知</small>' : act ? '↓ ' + bpsTxt(c.down_bps) + '<br>↑ ' + bpsTxt(c.up_bps) : '<small>空闲</small>') + (num(c.down_bytes) + num(c.up_bytes) ? '<small>' + bytes(num(c.down_bytes) + num(c.up_bytes)) + '</small>' : '') + '</span></div>';
 }
 /* 点一条连接 → 封锁域名 / 封锁 IP / 给应用限速 / 复制 */
 function connActSheet(mac, key) {
@@ -675,13 +702,15 @@ function connNotes(r) {
   return '';
 }
 function connMiniHtml(mac) {
+  if (S.devicesStale || S.rulesStale) return '<div class="note warn">设备暂不可核验，等待刷新</div>';
   var c = S.conn[mac];
   if (!c) return '<div class="note">加载中…</div>';
   if (c.err) return '<div class="note err">' + esc(c.err) + '</div>';
   var r = c.r || {}, list = r.conns || [];
+  if (r.readable === false) return connNotes(r);
   if (!list.length) return connNotes(r) + '<div class="note">当前没有连接</div>';
   var d0 = devBy(mac), cs = d0 ? catShare(d0) : '';
-  return '<div class="cn-sum"><span>共 <b>' + num(r.total) + '</b> 条</span><span>↓↑ <b>' + bpsTxt(r.bps) + '</b></span>' + (r.groups && r.groups[0] ? '<span>最多 <b>' + esc(r.groups[0].label) + '</b></span>' : '') + '</div>' + (cs ? '<div class="note" style="margin:-4px 0 6px">' + esc(cs) + '</div>' : '') + connNotes(r) + list.slice(0, 4).map(connRow).join('');
+  return '<div class="cn-sum"><span>共 <b>' + num(r.total) + '</b> 条</span><span>↓↑ <b>' + (r.acct === false ? '—' : bpsTxt(r.bps)) + '</b></span>' + (r.groups && r.groups[0] ? '<span>最多 <b>' + esc(r.groups[0].label) + '</b></span>' : '') + '</div>' + (cs ? '<div class="note" style="margin:-4px 0 6px">' + esc(cs) + '</div>' : '') + connNotes(r) + list.slice(0, 4).map(function (item) { return connRow(item, r.acct); }).join('');
 }
 function cssEscMac(m) {
   var s = String(m == null ? '' : m);
@@ -705,10 +734,15 @@ function connSheet(d) {
     '<div id="cn-body"><div class="note">加载中…</div></div><div class="note" style="margin-top:8px">数据来自内核连接表（conntrack），域名来自 DPI 抓到的 DNS / TLS，每 2 秒刷新</div>' +
     '<button class="btn sec wide press" data-close style="margin-top:12px">关闭</button>', { tall: true, kind: 'conns', onClose: function () { stopConnTimer(); if (connVisFn) { document.removeEventListener('visibilitychange', connVisFn); connVisFn = null; } S.connMac = null; } });
   S.connMac = d.mac;
-  var tick = function () { if (document.hidden || S.connMac !== d.mac) return; loadConns(d.mac).then(function () { paintConnSheet(); paintConnMini(d.mac); }); };
+  var tick = function () {
+    if (!backgroundReadsAllowed() || S.connMac !== d.mac) return;
+    loadConns(d.mac).then(function () {
+      if (backgroundReadsAllowed() && S.connMac === d.mac) { paintConnSheet(); paintConnMini(d.mac); }
+    });
+  };
   var startConnTimer = function () {
     stopConnTimer();
-    if (document.hidden || S.connMac !== d.mac) return;
+    if (!backgroundReadsAllowed() || S.connMac !== d.mac) return;
     connT = setInterval(tick, 2000);
   };
   connVisFn = function () {
@@ -721,7 +755,10 @@ function connSheet(d) {
 function paintConnSheet() {
   var sh = $('#sheet'), el = $('#cn-body'); if (!el || !S.connMac) return;
   if (sh && sh.classList.contains('is-dragging')) return;
-  var c = S.conn[S.connMac]; if (!c) return;
+  if (S.devicesStale || S.rulesStale || !devBy(S.connMac)) {
+    morph(el, '<div class="note warn">设备暂不可核验，等待刷新</div>'); return;
+  }
+  var c = S.conn[S.connMac]; if (!c) { morph(el, '<div class="note">正在重新读取连接…</div>'); return; }
   if (c.err) { morph(el, '<div class="note err">' + esc(c.err) + '</div>'); return; }
   var r = c.r || {}, list = r.conns || [];
   var bl = r.blocks || [];
@@ -731,14 +768,16 @@ function paintConnSheet() {
     var right = auto ? '<span class="badge ' + (b.source === 'category' ? 'b-red' : 'b-warn') + '" title="' + esc(b.source === 'category' ? '在设备卡「按类别封锁」里解除' : '次日 0 点自动恢复，或在「应用使用时长」里修改限时') + '">' + auto + (b.source === 'category' && b.ref ? ' · ' + esc(catLabel(b.ref)) : '') + (num(b.until) ? ' · 至 ' + pad2(new Date(num(b.until) * 1000).getHours()) + ':' + pad2(new Date(num(b.until) * 1000).getMinutes()) : '') + '</span>'
       : '<button class="linkish" data-cbdel="' + esc(b.kind + '|' + b.value) + '">解除</button>';
     return '<div class="row2" data-mkey="cb:' + esc(b.kind + '|' + b.value) + '"><span class="k" style="color:var(--text-1)">' + uiSvg('ban') + ' ' + esc(b.label ? b.label + ' · ' : '') + '<span class="mono">' + esc(b.value) + '</span>' + (b.kind === 'domain' ? '<span class="note"> 及子域名</span>' : '') + '</span>' + right + '</div>'; }).join('') + '</div>' : '';
-  var head = blocks + '<div class="cn-sum" data-mkey="cn-sum"><span>共 <b>' + num(r.total) + '</b> 条' + (num(r.total) > list.length ? '（显示前 ' + list.length + '）' : '') + '</span><span>↓↑ <b>' + bpsTxt(r.bps) + '</b></span><span>累计 <b>' + bytes(num(r.down_bytes) + num(r.up_bytes)) + '</b></span></div>' + connNotes(r);
+  if (r.readable === false) { morph(el, blocks + connNotes(r)); return; }
+  var head = blocks + '<div class="cn-sum" data-mkey="cn-sum"><span>共 <b>' + num(r.total) + '</b> 条' + (num(r.total) > list.length ? '（显示前 ' + list.length + '）' : '') + '</span><span>↓↑ <b>' + (r.acct === false ? '—' : bpsTxt(r.bps)) + '</b></span><span>累计 <b>' + (r.acct === false ? '—' : bytes(num(r.down_bytes) + num(r.up_bytes))) + '</b></span></div>' + connNotes(r);
+  if (r.acct === false && S.connView !== 'all') { morph(el, head + '<div class="note">缺少字节计数，请切到全部连接。</div>'); return; }
   if (S.connView === 'group') {
     var gs = r.groups || [], mx = Math.max.apply(null, gs.map(function (g) { return num(g.bps) || num(g.bytes) / 1e6; }).concat([1]));
     morph(el, head + (gs.length ? gs.map(function (g, i) { var v = num(g.bps) || num(g.bytes) / 1e6; return '<div class="hbar" data-mkey="cg:' + esc(g.label || i) + '"><span class="n">' + esc(g.label) + '</span><span><i class="b" style="display:block;width:' + Math.max(2, v / mx * 100).toFixed(1) + '%;background:' + HIST_COLORS[i % 8] + ';animation:none"></i></span><span class="v">' + num(g.n) + ' 条 · ' + (num(g.bps) ? bpsTxt(g.bps) : bytes(g.bytes)) + '</span></div>'; }).join('') : '<div class="note">当前没有连接</div>'));
     return;
   }
   if (S.connView === 'active') list = list.filter(function (x) { return num(x.down_bps) + num(x.up_bps) > 0; });
-  morph(el, head + (list.length ? list.map(connRow).join('') : '<div class="note">' + (S.connView === 'active' ? '这 2 秒内没有收发数据的连接' : '当前没有连接') + '</div>'));
+  morph(el, head + (list.length ? list.map(function (item) { return connRow(item, r.acct); }).join('') : '<div class="note">' + (S.connView === 'active' ? '这 2 秒内没有收发数据的连接' : '当前没有连接') + '</div>'));
 }
 function appLimitRows(d) {
   var items = S.appLimits.filter(function (x) { return String(x.mac || '').toLowerCase() === d.mac; });
@@ -854,6 +893,7 @@ function devHotspotFlows() {
   if (S.devicesStale || S.rulesStale || !S.devLoaded) return '—';
   var onCnt = S.devices.filter(function (d) { return d.online; }).length;
   if ((S.hotspot.active === false && !simOn()) || onCnt <= 0) return 0;
+  if (S.connCountsUnavailable) return '—';
   var l = S.live || {};
   if (l.hotspot_flows != null && (S.hotspot.active !== false || num(l.hotspot_flows, 0) > 0)) return Math.max(0, Math.round(num(l.hotspot_flows, 0)));
   var sumN = 0;
