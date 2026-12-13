@@ -15,6 +15,8 @@
 
 ## 诊断与恢复
 
+查询 /api/v6/multi_iface 时，已确认没有目标的 shape_targets 与 managed_downstreams 返回空数组，接口列表不可用时返回 null。primary_downstream 只展示本轮确认的整形接口，过去的 ACTIVE 记录不能证明该接口仍处于热点模式。
+
 - 当前启动的归属记录是 run/tun0_owned.json。丢失、损坏、优先级冲突、同名链被其他组件改写时，无法确认归属的对象会保留并告警。请保留运行目录，不要按优先级批量删规则或清空 mangle 表。
 - 运行中清理规则由 HTTPD 接手。停机时通过已安装的 daemon/hnc_httpd/hnc_httpd 的 -cleanup-tun0 维护入口执行。存在活跃 HTTPD 时该入口退出 75，不能绕过单实例锁。
 - run/tun0_cleanup.pending 表示清理需要复核。解除故障后可以重试原清理操作。运行中的策略循环也会低频复核，失败后的最短等待逐步增加到 5 分钟，实际执行时间依赖策略循环唤醒。手动全量恢复会先处理待清理状态。
@@ -46,4 +48,4 @@ sh test/run_all.sh unit/test_cleanup_readback
 sh test/run_all.sh unit/test_iptables_lifecycle
 ~~~
 
-上述命令使用替身和临时文件。真实内核回归入口是 daemon/hnc_httpd/dataplane_limit_guest_test.go 的 TestLimitIsolatedKernel，限专用虚拟机运行，需 hnc_kernel_vm 构建标签。使用独立 veth 和虚拟隧道核验规则，不能代替 Android VPN 服务、厂商内核和真实蜂窝网络验收。
+上述命令使用替身和临时文件。真实内核回归入口是 daemon/hnc_httpd/dataplane_limit_guest_test.go 的 TestLimitIsolatedKernel，限专用虚拟机运行，需 hnc_kernel_vm 构建标签。使用独立 veth 和虚拟隧道核验规则，不能代替 Android VPN 服务、厂商内核和真实蜂窝网络验收。\n\n在同一源码的 daemon/hnc_httpd 下，用 CGO_ENABLED=0 go test -c -tags hnc_kernel_vm 构建测试程序，并用 CGO_ENABLED=0 go build 构建维护程序。仅在网络完全隔离的专用来宾内加载 xt_TCPMSS，配置测试所需的 wlan2 与 ifb0 后，将 HNC_LIMIT_VM_MODE 设为 ifb，HNC_TUN0_CLI 指向来宾内的维护程序，HNC_TUN0_SCRIPTS 指向当前版 bin 脚本目录。运行 TestLimitIsolatedKernel 时会额外验证维护锁、手动清理交接和隧道退出。

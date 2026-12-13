@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // 测试只使用独立临时目录和有状态的命令替身，绝不访问宿主路由或防火墙。
@@ -668,5 +669,63 @@ func TestTun0LateObservationCannotReplaceNewerState(t *testing.T) {
 	publishV6Snapshot(older, false)
 	if globalV6MultiIface.lastSnap.UpdatedAt != 0 {
 		t.Fatal("outdated request replaced invalidation")
+	}
+}
+
+// 复用策略与硬件分级夹具，故意保留过期 ACTIVE:wlan2。
+// 设备表确认为空时，API 必须返回 []，WebUI 才能移除上一轮的整形目标。
+func TestV6MultiIfaceConfirmedEmptyAndUnknown(t *testing.T) {
+	dir := tierActivityFixture(t)
+	k := newTun0Fixture(t)
+	k.dir = dir
+	srv := &server{hncDir: dir}
+	probes := 0
+	withMockDPTierHooks(t, func(h *dpTierHooks) {
+		h.ifaceIndex = func(name string) (int, error) { return 11, nil }
+		h.probeKernel = func(int) (bool, bool, bool) { probes++; return true, true, true }
+		h.offloadValidUntil = func(string, string) time.Time { return time.Now().Add(offloadSampleTTL) }
+		h.clsactPinnedReady = func(string, string) bool { return true }
+	})
+	defer WaitDataplaneTierRefreshIdle()
+	actual := v6CollectProbeInputsFn
+	for _, tt := range []struct {
+		name   string
+		inputs []V6IfaceProbeInput
+		want   string
+	}{
+		{"empty", []V6IfaceProbeInput{}, "[]"},
+		{"down", []V6IfaceProbeInput{{Name: "wlan2", OperUp: false, IPv4CIDRs: []string{"192.168.43.1/24"}}}, "[]"},
+		{"sta", []V6IfaceProbeInput{{Name: "wlan2", IsDefaultWAN: true, OperUp: true, IPv4CIDRs: []string{"192.168.43.1/24"}}}, "[]"},
+		{"unavailable", nil, "null"},
+	} {
+		v6CollectProbeInputsFn = func(string) []V6IfaceProbeInput { return tt.inputs }
+		rec := httptest.NewRecorder()
+		srv.apiV6MultiIface(rec, httptest.NewRequest("GET", "/api/v6/multi_iface", nil))
+		var view struct{ Snapshot map[string]json.RawMessage }
+		if e := json.Unmarshal(rec.Body.Bytes(), &view); e != nil {
+			t.Fatal(e)
+		}
+		if string(view.Snapshot["shape_targets"]) != tt.want || string(view.Snapshot["managed_downstreams"]) != tt.want || string(view.Snapshot["primary_downstream"]) != "\"\"" {
+			t.Errorf("stale or ambiguous %s response: %s", tt.name, rec.Body.String())
+		}
+		snap, err := srv.ReconcileMultiDownstreamV6()
+		WaitDataplaneTierRefreshIdle()
+		if (err != nil) != (tt.inputs == nil) || snap.PrimaryDownstream != "" || probes != 0 {
+			t.Errorf("stale %s target used by tier probe: %q probes=%d err=%v", tt.name, snap.PrimaryDownstream, probes, err)
+		}
+	}
+	v6CollectProbeInputsFn = actual
+	snap, e := srv.ReconcileMultiDownstreamV6()
+	WaitDataplaneTierRefreshIdle()
+	if e != nil || snap.PrimaryDownstream != "wlan2" || !slices.Equal(snap.ShapeTargets, []string{"wlan2"}) || probes != 1 || CurrentDataplaneTierStatus().ProbeStale {
+		t.Fatalf("confirmed return did not refresh tier: %v %d %v", snap, probes, e)
+	}
+	v6CollectProbeInputsFn = func(string) []V6IfaceProbeInput { return []V6IfaceProbeInput{} }
+	if _, e := srv.ReconcileMultiDownstreamV6(); e != nil {
+		t.Fatal(e)
+	}
+	WaitDataplaneTierRefreshIdle()
+	if st := CurrentDataplaneTierStatus(); !st.ProbeStale || st.OffloadControlled || probes != 1 {
+		t.Fatalf("retained stale tier or reprobed retired target: %+v count=%d", st, probes)
 	}
 }
