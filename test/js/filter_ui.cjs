@@ -108,6 +108,23 @@ async function check(page,html) {
   await page.locator('#atm').fill('24');
   await action('verified',page.locator('#atm-ok'),/规则已核验/,'ok','app_time_limit_set');
   assert.equal(await page.evaluate(()=>devBy(targetMac).atl.find(x=>x.app_id==='douyin').minutes),24);
+  await page.evaluate(async()=>{
+    if(atBusy[targetMac])await atBusy[targetMac].promise;
+    const d=devBy(targetMac), x=d.atl.find(x=>x.app_id==='douyin');
+    Object.assign(x,{usage_available:false,used_sec:1830,exhausted:true});
+    d.appControlsPending=true;
+    S.appTime[targetMac]={at:Date.now(),day:new Date().toDateString(),r:{history_status:'unavailable',
+      history_reason:'read_failed',app_controls_available:true,app_controls_sync_pending:true,app_time_limits:[x]}};
+    appTimeSheet(d,'douyin','抖音');
+  });
+  await page.locator('#atm-del').waitFor({state:'visible'});
+  const stale=await page.locator('#sheet').innerText();
+  assert.match(stale,/时长待核实/);
+  assert.doesNotMatch(stale,/今天已用|已用完/);
+  const del=await action('verified',page.locator('#atm-del'),/规则已核验/,'ok','app_time_limit_del');
+  assert.equal(del.app_id,'douyin');
+  assert(!await page.evaluate(()=>devBy(targetMac).atl.some(x=>x.app_id==='douyin')));
+  console.log('PASS 历史损坏时不误报限时耗尽，防火墙待同步仍可显式删除已保存的限时');
   await action('app-fail',()=>page.evaluate(()=>categoryBlock(devBy(targetMac),'game',true,null)),/状态未确认/,'warn','category_block_set');
   assert.match(await page.evaluate(()=>catBlockInner(devBy(targetMac))),/类别封锁配置不可读/);
   console.log('PASS 应用限时拒绝小数分钟，真实配置回读与类别封锁不可读');

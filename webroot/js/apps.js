@@ -240,7 +240,7 @@ function renderApps(anim1) {
   if (S.appsSub !== 'active' && S.appsSub !== 'rules') S.appsSub = 'active';
   var rows = appRows(), active = rows.filter(function (r) { return num(r.a.active_conns) > 0; }).length;
   var au = S.appUsage && S.appUsage[1] && S.appUsage[1].d;
-  var hsAppCnt = au && au.readable !== false && Array.isArray(au.by_app) ? au.by_app.filter(function (a) { return a && typeof a.id === 'string' && a.id && a.id.charAt(0) !== '_'; }).length : '—';
+  var hsAppCnt = au && au.ok !== false && (au.history_status ? au.history_status === 'available' : au.readable !== false) && Array.isArray(au.by_app) ? au.by_app.filter(function (a) { return a && typeof a.id === 'string' && a.id && a.id.charAt(0) !== '_'; }).length : '—';
   var pend = rulesPendingCount();
   var attr = selfAttribution(), capNow = attr.complete;
   if (!attr.complete) active = '—';
@@ -320,7 +320,7 @@ function appsSub() {
   // ── 子页 1: 活跃应用 (热点客户端今日应用排行 + 本机运行应用归因 + 代理排除) ──
   if (S.appsSub !== 'rules') {
     var au = S.appUsage && S.appUsage[1] && S.appUsage[1].d;
-    var hsHtml = (au && typeof appUsageBars === 'function' && (num(au.total_up) + num(au.total_down) > 0))
+    var hsHtml = (au && typeof appUsageBars === 'function' && (num(au.total_up) + num(au.total_down) > 0 || (au.history_status && au.history_status !== 'available')))
       ? '<div class="sec" data-mkey="apps-hs-sec"><span>热点客户端活跃应用 <small>今日连接表可见字节</small></span><button class="linkish" data-act="go-dpi-studio">自训与覆盖率 ›</button></div>' +
         '<div class="glass" data-mkey="apps-hs-bars" style="padding:12px 14px">' + appUsageBars(au, 6) + '</div>'
       : '';

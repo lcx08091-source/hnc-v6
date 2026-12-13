@@ -809,7 +809,63 @@ cases['diagnostics-stale'] = async function () {
   assert(c.dpvSummaryState({ sampled_ok: true, restore_issue: { detail: '部分失败' } }).cls === 'b-warn', '仅获取新报告不证明重下发已完成');
 };
 
+cases['app-history-state'] = function () {
+  const limit={app_id:'test',name:'示例应用',minutes:1,usage_available:false,used_sec:73,used_min:1,exhausted:true,enforced:true};
+  const d={mac:'aa',atl:[limit],cblocks:[],appControlsPending:true};
+  const data={ok:true,history_status:'unavailable',history_reason:'aliases_unavailable',apps:[],total_active_sec:0,app_time_limits:[limit]};
+  const S={devices:[d],appTime:{aa:{r:data}},dpiDays:1,dpiUnk:{},appUsage:{},dpiHist:{}};
+  const els={}, plain=s=>s.replace(/<[^>]*>/g,'');
+  const env={S,num:x=>Number(x)||0,esc:String,fmtDur:n=>n+'秒',bytes:n=>n+'B',clamp:(v,l,h)=>Math.min(h,Math.max(l,v)),
+    dFold:(_k,_v,_t,label,body)=>label+' '+body,fgNowHtml:()=>'',atNeed:()=>{},sum:(arr,get)=>arr.reduce((s,x)=>s+get(x),0),
+    $:s=>s,morph:(key,html)=>{els[key]=plain(html);},activeHistColors:()=>Array(8).fill('blue'),appNmH:(_id,n)=>n,TUNNEL_ID:'tunnel'};
+  const stats=loadSafe(js('stats'),['appHistoryReading','appUsageBars','dpiHistoryReading','paintDpiHist','paintUnkTraffic'],env);
+  env.appHistoryReading=stats.appHistoryReading;
+  const dev=loadSafe(js('devices'),['appUsageKnown','appTimeInner','appTimeFold','policyBadges','appControlsMissing','appControlsWaiting','shapeOf'],env);
+  const html=()=>dev.appTimeFold(d)+dev.policyBadges(d);
+  const known=s=>/73秒|已用完|时长用完|class="pbar|今天共 0秒/.test(s);
+  const unavailable=html();
+  assert(!known(unavailable),'不可核验的时长仍显示已用或已耗尽');
+  assert(/时长待核实/.test(unavailable)&&/设备归属不可用/.test(unavailable)&&/防火墙待同步/.test(unavailable)&&/data-atl="test"/.test(unavailable),'账本不可读时仍须可改旧配置');
+  const shape=dev.shapeOf();
+  data.history_status='available';data.history_reason='';
+  data.app_time_limits=[{...limit,usage_available:true}];
+  assert(!known(html()),'设备列表时长不可用时不能以缓存覆盖');
+  limit.usage_available=true;
+  assert(/73秒.*已用完/.test(html())&&shape!==dev.shapeOf(),'证据恢复后应重绘已确认用量');
+  limit.enforced=false;
+  assert(/已用完.*重新计时.*拦截待核验/.test(html())&&!/时长待核实|未实际拦截/.test(html()),'时长已确认和拦截未核验应分别展示');
+  const okShape=dev.shapeOf(); limit.used_sec++;
+  assert(dev.shapeOf()!==okShape,'仅秒数变化也应刷新');
+  data.app_time_limits[0].usage_available=false;
+  assert(/时长待核实/.test(html())&&!known(html()),'详情读取失败不能沿用旧耗尽标记');
+  Object.assign(limit,{used_sec:0,exhausted:false});data.app_time_limits=[limit];data.history_status='empty';
+  assert(/0秒 \/ 60秒/.test(html())&&!/今天共 0秒|已用完/.test(html()),'新一天从零开始计时，空历史不能声称汇总为零');
+  Object.assign(data,{history_status:'partial',history_reason:'invalid_day',total_active_sec:45,apps:[{id:'x',active_sec:45}]});
+  assert(/部分记录/.test(html())&&/45秒/.test(html())&&!/今天共/.test(html()),'部分样本保留已读时长');
+  S.appTime.aa.day='previous';
+  assert(!/45秒/.test(html())&&/时长待核实/.test(html()),'跨日后不可沿用昨日时长和耗尽状态');
+  S.appTime.aa.day=new Date().toDateString();
+  delete limit.usage_available;delete data.history_status;delete data.history_reason;
+  assert(/今天共 45秒/.test(html())&&/0秒 \/ 60秒/.test(html()),'旧后端兼容');
+  const row={ok:true,readable:false,history_status:'unavailable',history_reason:'aliases_unavailable',
+    by_app:[{id:'id',name:'示例应用',up:7,down:8}],total_up:7,total_down:8,total_unknown_bytes:40,items:[]};
+  S.dpiHist[1]={d:{history_status:'empty'}};S.appUsage[1]={d:row};S.dpiUnk[1]={d:row};
+  const both=()=>{stats.paintDpiHist(); stats.paintUnkTraffic(); return [els['#dpi-hist'],els['#dpi-unk2']];};
+  assert(both().every(x=>/设备归属不可用/.test(x)&&!/合计|40B|15B|暂无未识别/.test(x)),'异常历史不展示旧总量或正常空态');
+  assert(/设备归属不可用/.test(stats.dpiHistoryReading(row).note),'DPI 历史提示别名不可用');
+  row.history_status='empty';row.history_reason='no_samples';
+  assert(both().every(x=>/暂无/.test(x)&&!/40B|15B|0B/.test(x)),'无记录');
+  row.history_status='partial';row.history_reason='read_failed';
+  const part=both();
+  assert(part.every(x=>/部分记录/.test(x))&&/15B/.test(part[0])&&/40B/.test(part[1])&&!/100%/.test(part[0]),'历史部分可用应保留已知数值，不能按完整比例展示');
+  row.history_status='available';row.history_reason='';
+  assert(/当前.*连接表/.test(both()[0])&&/15B/.test(both()[0]),'连接表暂不可读不应丢失已存历史');
+  delete row.history_status; row.readable=true;
+  assert(/15B.*100%/.test(both()[0]),'旧版统计页兼容');
+};
+
 cases['dpi-sample-health'] = function () {
+  cases['app-history-state']();
   const S = { dpiSpark: { packets: [], dns_events: [], tls_events: [], kernel_drops: [] } };
   const h = load(js('core'), ['dpiObservation', 'ingestDpiState'], { S });
   const status = (capture_status, extra = {}) => ({
@@ -889,9 +945,9 @@ cases['dpi-read-coalescing'] = async function () {
   const restored = h.loadDpiState(); reqs[3].resolve({ available: true, state: { capture_status: 'idle' } }); await restored;
   assert(h.dpiObservation().status === 'idle' && !S.dpiErr, '失败后可重新采集');
 
-  S.dpiHist={}; S.appUsage={};
-  const bHist=loadSafe(js('stats'),['loadUsageWindow','loadDpiHist','loadAppUsage'],{S,api,usageWindowReads:{},errText:e=>e.message});
-  for (const [method,layer] of [['loadDpiHist','dpiHist'],['loadAppUsage','appUsage']]) {
+  S.dpiHist={}; S.appUsage={}; S.dpiUnk={};
+  const bHist=loadSafe(js('stats'),['loadUsageWindow','loadDpiHist','loadAppUsage','loadDpiUnk'],{S,api,usageWindowReads:{},errText:e=>e.message});
+  for (const [method,layer] of [['loadDpiHist','dpiHist'],['loadAppUsage','appUsage'],['loadDpiUnk','dpiUnk']]) {
     reqs.length=0;
     const old=bHist[method](1,true), joined=bHist[method](1), next=bHist[method](1,true);
     assert(reqs.length===2,'普通读取可合并，显式刷新必须重新读取 '+method);
