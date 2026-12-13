@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -337,7 +338,13 @@ func TestReadonlyStatus620Events(t *testing.T) {
 		defer cancel()
 		// connect 刷出的瞬间开机状态完成，客户端仍应收到这次变化。
 		var once sync.Once
-		w := &readonlySSE620{ResponseRecorder: httptest.NewRecorder(), onFlush: func() {
+		// 只观察已经 Flush 的字节。Wait 等待本轮阻塞，不能阻止下一轮
+		// 心跳写同一缓冲，测试线程不得直接读取仍由处理器持有的 Body。
+		recorder := httptest.NewRecorder()
+		var published atomic.Value
+		published.Store("")
+		w := &readonlySSE620{ResponseRecorder: recorder, onFlush: func() {
+			published.Store(recorder.Body.String())
 			once.Do(func() {
 				if err := os.WriteFile(state, []byte("IDLE"), 0600); err != nil {
 					t.Error(err)
@@ -350,7 +357,7 @@ func TestReadonlyStatus620Events(t *testing.T) {
 			t.Helper()
 			time.Sleep(6 * time.Second)
 			synctest.Wait()
-			out := w.Body.String()
+			out := published.Load().(string)
 			if strings.Count(out, `"reason":"connect"`) != 1 || strings.Count(out, `"reason":"devices"`) != devices || strings.Count(out, `"reason":"state"`) != states {
 				t.Fatalf("预期设备变化 %d 次，状态 %d 次，实际 %s", devices, states, out)
 			}
