@@ -270,6 +270,7 @@ func TestV6VectorExpressSleepUnlimitAndDualTrackFallback(t *testing.T) {
 // 3. UpdateLeash 深度停表: HotspotOff 严格保留 pausedSet/conn_blocks 并移除动态会话, NoClients 一次性释放
 func TestV6UpdateLeashSleepPreservesPausedAndOneShotRelease(t *testing.T) {
 	s, mux, dir := newV6TestMux(t)
+	filterStubConn(t, dir)
 	leash := s.v6State().leash
 	leash.pollInterval = 25 * time.Millisecond
 	leash.idleExpire = 80 * time.Millisecond

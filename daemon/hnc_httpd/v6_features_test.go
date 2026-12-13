@@ -54,6 +54,7 @@ func doV6JSONReq(t *testing.T, mux *http.ServeMux, method, path, body string) *h
 
 func TestV6LeakGuardFullLifecycleAndInjectionGuard(t *testing.T) {
 	s, mux, dir := newV6TestMux(t)
+	filterStubConn(t, dir)
 
 	// 写入设备表与手动备注名, 验证 GET /api/leakguard/events 实时关联补齐 device_name
 	_ = os.WriteFile(filepath.Join(dir, "data", "devices.json"), []byte(`{
@@ -406,6 +407,7 @@ func TestV6UpdateLeash200MBStateMachineAndRules(t *testing.T) {
 	}
 
 	s, mux, dir := newV6TestMux(t)
+	filterStubConn(t, dir)
 	_ = os.WriteFile(filepath.Join(dir, "etc", "dpi_rules.d", "96-system-updates-v6.json"), rb, 0o644)
 	leash := s.v6State().leash
 	leash.mu.Lock()

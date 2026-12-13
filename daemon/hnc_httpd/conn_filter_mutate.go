@@ -98,7 +98,7 @@ func (s *server) editConnBlocks(edit connEdit) actionResp {
 		x.blockData = b
 	}
 	unlock()
-	force := changed || prev.State != actionStepVerified
+	force := changed || prev.State != "" && prev.State != actionStepVerified
 	r := s.syncConnFilters(x, prev, force)
 	if r.stepState("config") == actionStepVerified {
 		s.refreshDNSTKBlocklist(time.Now())
