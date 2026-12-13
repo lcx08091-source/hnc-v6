@@ -33,23 +33,36 @@ S.stats = { today: null, week: null, month: null };
 /* 统计基于可见的 iptables 计数器。应用用量读取 /api/app_usage 的连接表字节。 */
 var statsReads = {}, statsErrors = {};
 function loadStats(range) {
-  if (statsReads[range]) return statsReads[range];
-  var request = api.get('/api/stats', { source: 'legacy', range: range }, { timeout: 12000 }).then(function (r) {
-    if (!r || r.ok === false || (r.range && r.range !== range) || !Array.isArray(r.buckets) ||
-        !r.buckets.every(function (b) { return b && Number.isFinite(b.rx) && b.rx >= 0 && Number.isFinite(b.tx) && b.tx >= 0; })) {
-      throw new Error('热点流量统计不完整');
-    }
-    statsErrors[range] = '';
-    S.stats[range] = r.buckets;
+  var current = statsReads[range], day = today();
+  if (current && current.day === day && current.gen === api.writeGen) return current.promise;
+  current = statsReads[range] = { day: day, gen: api.writeGen };
+  var status = S.statsStatus || (S.statsStatus = {});
+  status[range] = 'loading';
+  statsErrors[range] = '';
+  S.stats[range] = null;
+  current.promise = api.get('/api/stats', { source: 'legacy', range: range }, { timeout: 12000 }).then(function (r) {
+    if (statsReads[range] !== current) return;
+    if (!r || r.ok === false || r.available === false ||
+        (r.data_status != null && ['ok', 'empty', 'partial'].indexOf(r.data_status) < 0)) throw new Error('热点流量统计不可用');
+    if ((r.range && r.range !== range) || !Array.isArray(r.buckets) || !r.buckets.every(function (b) {
+      return b && (b.sampled === false || ((b.sampled === undefined || b.sampled === true) &&
+        Number.isFinite(b.rx) && b.rx >= 0 && Number.isFinite(b.tx) && b.tx >= 0));
+    })) throw new Error('热点流量统计不完整');
+    status[range] = r.data_status || 'ok';
+    // 无采样的时段保留横轴位置，不能贡献总量或参与昨日比较。旧后端没有 sampled。
+    S.stats[range] = r.data_status === 'empty' ? [] : r.buckets.map(function (b) {
+      return b.sampled === false ? { label: b.label, sampled: false, rx: 0, tx: 0 } : b;
+    });
   }).catch(function (e) {
+    if (statsReads[range] !== current) return;
+    status[range] = 'unavailable';
     statsErrors[range] = errText(e);
     S.stats[range] = null;
   }).then(function () {
-    delete statsReads[range];
+    if (statsReads[range] === current) delete statsReads[range];
     return S.stats[range];
   });
-  statsReads[range] = request;
-  return request;
+  return current.promise;
 }
 function counts() {
   var known = S.connected && S.devLoaded && !S.devicesStale && !S.rulesStale;
@@ -368,7 +381,10 @@ function paintStatsApps() {
 var statsRefreshSeq = 0, puRefreshSeq = 0;
 function refreshStats() {
   var seq = ++statsRefreshSeq, wantRange = S.statsRange;
-  return Promise.all([loadStats('today'), wantRange === 'today' || wantRange === 'week' ? loadStats('week') : Promise.all([loadStats('week'), loadStats(wantRange)])])
+  var reads = [loadStats('today'), loadStats('week')];
+  if (wantRange !== 'today' && wantRange !== 'week') reads.push(loadStats(wantRange));
+  paintDay(); renderBars();
+  return Promise.all(reads)
     .then(function () {
       if (seq !== statsRefreshSeq) return;
       paintDay(); renderBars();
@@ -377,24 +393,32 @@ function refreshStats() {
     .catch(function (e) { if (seq !== statsRefreshSeq) return; var b = $('#bars'); if (b) morph(b, '<div class="empty" style="position:absolute;inset:0;display:grid;place-items:center">' + esc(errText(e)) + '</div>'); });
 }
 function paintDay() {
-  var t = S.stats.today || [], w = S.stats.week || [];
-  if (!t.length) {
+  var t = S.stats.today || [], w = S.stats.week || [], status = S.statsStatus || {};
+  if (!t.some(function (b) { return b.sampled !== false; })) {
     ['rx', 'tx'].forEach(function (dir) {
       var value = $('#day-' + dir), trend = $('#day-' + dir + '-tr');
       if (value) {
         if (value._twRaf) { cancelAnimationFrame(value._twRaf); value._twRaf = 0; }
         value.textContent = '—';
       }
-      if (trend) { trend.textContent = statsErrors.today ? '今日统计不可用' : '暂无采样'; trend.className = 'tr'; }
+      if (trend) {
+        trend.textContent = status.today === 'loading' ? '读取中…' : statsErrors.today ? '今日统计不可用' :
+          status.today === 'partial' ? '记录不完整' : '暂无采样';
+        trend.className = 'tr';
+      }
     });
     return;
   }
   var rx = sum(t, function (b) { return num(b.rx); }), tx = sum(t, function (b) { return num(b.tx); });
   tween($('#day-rx'), gb(rx), 2); tween($('#day-tx'), gb(tx), 2);
-  var y = w.length >= 2 ? w[w.length - 2] : null;
+  var y = w.length >= 2 && w[w.length - 2].sampled !== false ? w[w.length - 2] : null;
+  var partial = status.today === 'partial' ? '今日仅含部分记录' : status.week === 'partial' ? '近 7 天仅含部分记录' : '';
   [['#day-rx-tr', rx, y && num(y.rx)], ['#day-tx-tr', tx, y && num(y.tx)]].forEach(function (x) {
     var el = $(x[0]); if (!el) return;
-    if (!x[2]) { el.textContent = statsErrors.week ? '昨日统计不可用' : y ? '昨日未记录增量' : '昨日无数据'; el.className = 'tr'; el.style.color = 'var(--text-3)'; return; }
+    if (partial || !x[2]) {
+      el.textContent = partial || (statsErrors.week ? '昨日统计不可用' : y ? '昨日未记录增量' : '昨日无数据');
+      el.className = 'tr'; el.style.color = 'var(--text-3)'; return;
+    }
     var pct = Math.round((x[1] - x[2]) / x[2] * 100); el.style.color = '';
     el.className = 'tr' + (pct < 0 ? ' dn' : ''); el.textContent = (pct >= 0 ? '↑ ' : '↓ ') + Math.abs(pct) + '% 较昨日';
   });
@@ -402,11 +426,12 @@ function paintDay() {
 function niceTop(v) { if (!(v > 0)) return 1; var p = Math.pow(10, Math.floor(Math.log10(v))), n = v / p, st = [1, 2, 2.5, 5, 10]; for (var i = 0; i < st.length; i++) if (n <= st[i]) return st[i] * p; return 10 * p; }
 function renderBars() {
   var bars = $('#bars'); if (!bars) return;
-  var data = S.stats[S.statsRange] || [];
-  $('#chart-title').textContent = RANGE_T[S.statsRange];
+  var data = S.stats[S.statsRange] || [], status = (S.statsStatus || {})[S.statsRange];
+  $('#chart-title').textContent = RANGE_T[S.statsRange] + (status === 'partial' ? ' · 部分记录' : '');
   var tots = data.map(function (b) { return num(b.rx) + num(b.tx); }), mx = Math.max.apply(null, tots.concat([0]));
   if (!data.length || !mx) {
-    var note = esc(statsErrors[S.statsRange] || (data.length ? '该时段未记录到流量增量' : '暂无采样数据'));
+    var sampled = data.some(function (b) { return b.sampled !== false; });
+    var note = esc(statsErrors[S.statsRange] || (status === 'loading' ? '读取中…' : sampled ? '该时段未记录到流量增量' : '暂无采样数据'));
     morph(bars, '<div class="empty" style="position:absolute;inset:0;display:grid;place-items:center;padding-left:30px">' + note + '</div>');
     morph($('#axis'), ''); var tb0 = $('#tbl'); if (tb0) morph(tb0, '<div class="empty">' + note + '</div>'); return;
   }
@@ -430,7 +455,8 @@ function barTip(col) {
   var bars = $('#bars'), b = (S.stats[S.statsRange] || [])[+col.getAttribute('data-i')]; if (!b) return;
   bars.classList.add('picking'); col.classList.add('pk');
   var tip = document.createElement('div'); tip.className = 'btip';
-  tip.innerHTML = esc(b.label) + '<br><i style="background:var(--rx)"></i>下行 ' + bytes(b.rx) + '<br><i style="background:var(--tx)"></i>上行 ' + bytes(b.tx) + '<br>合计 ' + bytes(num(b.rx) + num(b.tx));
+  tip.innerHTML = b.sampled === false ? esc(b.label) + '<br>暂无采样' :
+    esc(b.label) + '<br><i style="background:var(--rx)"></i>下行 ' + bytes(b.rx) + '<br><i style="background:var(--tx)"></i>上行 ' + bytes(b.tx) + '<br>合计 ' + bytes(num(b.rx) + num(b.tx));
   var br = bars.getBoundingClientRect(), cr = col.getBoundingClientRect();
   tip.style.left = Math.min(Math.max(cr.left - br.left + cr.width / 2, 70), br.width - 70) + 'px';
   bars.appendChild(tip);
