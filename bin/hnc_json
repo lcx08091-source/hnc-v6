@@ -33,6 +33,7 @@ usage() {
   cat <<'USAGE'
 Usage:
   hnc_json validate <file>
+  hnc_json init <file>
   hnc_json get-top <file> <key>
   hnc_json set-top <file> <key> <value> [TYPE]
   hnc_json get-device <file> <mac> <key>
@@ -78,7 +79,8 @@ _lock_orphan() {
 }
 
 _lock_id() {
-  [ -d "$1" ] && [ ! -L "$1" ] && stat -c '%d:%i' "$1" 2>/dev/null
+  [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  stat -c '%d:%i' "$1" 2>/dev/null || ls -di "$1" 2>/dev/null
 }
 
 _remove_lock_owned() {
@@ -200,6 +202,11 @@ acquire_lock() {
   trap '_on_exit' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  # 整机恢复若被中断，先由 httpd 在同一把锁下回滚；不能在中间版本上继续写。
+  if [ -e "$HNC_BASE/data/.hnc-restore-v1/pending" ] || [ -L "$HNC_BASE/data/.hnc-restore-v1/pending" ]; then
+    echo "hnc_json: backup restore pending recovery" >&2
+    return 1
+  fi
 }
 
 
@@ -551,7 +558,7 @@ prune_bad_backups() {
 _FSYNC_METHOD=""
 fsync_file() {
   _ff="$1"
-  [ -f "$_ff" ] || return 0
+  [ -f "$_ff" ] || return 1
   if [ -z "$_FSYNC_METHOD" ]; then
     if command -v busybox >/dev/null 2>&1 && busybox fsync "$_ff" 2>/dev/null; then
       _FSYNC_METHOD="busybox_fsync"
@@ -569,15 +576,15 @@ fsync_file() {
     fi
   fi
   case "$_FSYNC_METHOD" in
-    busybox_fsync) busybox fsync "$_ff" 2>/dev/null || sync 2>/dev/null || true ;;
-    fsync) fsync "$_ff" 2>/dev/null || sync 2>/dev/null || true ;;
-    toybox_fsync) toybox fsync "$_ff" 2>/dev/null || sync 2>/dev/null || true ;;
+    busybox_fsync) busybox fsync "$_ff" 2>/dev/null || return 1 ;;
+    fsync) fsync "$_ff" 2>/dev/null || return 1 ;;
+    toybox_fsync) toybox fsync "$_ff" 2>/dev/null || return 1 ;;
     python3)
       python3 -c 'import os,sys; fd=os.open(sys.argv[1],os.O_RDONLY); os.fsync(fd); os.close(fd)' "$_ff" 2>/dev/null \
-        || sync 2>/dev/null || true
+        || return 1
       ;;
     *)
-      sync 2>/dev/null || true
+      sync 2>/dev/null || return 1
       ;;
   esac
   return 0
@@ -591,7 +598,12 @@ ensure_json_file_locked() {
   _ej_base="$(basename "$_ej_target")"
   _ej_tmp="$_ej_dir/.$_ej_base.hnc_json_init.$$"
   printf '%s\n' "$_ej_default" > "$_ej_tmp"
-  fsync_file "$_ej_tmp"
+  fsync_file "$_ej_tmp" || { rm -f "$_ej_tmp"; return 1; }
+  if [ -e "$_ej_target" ] || [ -L "$_ej_target" ]; then
+    rm -f "$_ej_tmp"
+    [ -f "$_ej_target" ] && [ ! -L "$_ej_target" ]
+    return
+  fi
   mv -f "$_ej_tmp" "$_ej_target" || { rm -f "$_ej_tmp" 2>/dev/null || true; return 1; }
 }
 
@@ -626,7 +638,7 @@ set_top() {
   fi
   validate_file "$tmp" || { rm -f "$tmp"; echo "hnc_json: candidate JSON failed validation" >&2; return 1; }
 
-  fsync_file "$tmp"
+  fsync_file "$tmp" || { echo "hnc_json: cannot sync $target" >&2; return 1; }
   mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
   prune_backups "$target_base"
 }
@@ -766,7 +778,7 @@ set_device() {
     return 1
   fi
   validate_file "$tmp" || { rm -f "$tmp"; echo "hnc_json: candidate JSON failed validation" >&2; return 1; }
-  fsync_file "$tmp"
+  fsync_file "$tmp" || { echo "hnc_json: cannot sync $target" >&2; return 1; }
   mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
   prune_backups "$target_base"
 }
@@ -896,7 +908,7 @@ del_object_key() {
     return 1
   fi
   validate_file "$tmp" || { rm -f "$tmp"; echo "hnc_json: candidate JSON failed validation" >&2; return 1; }
-  fsync_file "$tmp"
+  fsync_file "$tmp" || { echo "hnc_json: cannot sync $target" >&2; return 1; }
   mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
   prune_backups "$target_base"
 }
@@ -944,7 +956,7 @@ replace_file() {
     fi
   fi
   chmod 600 "$tmp" 2>/dev/null || true
-  fsync_file "$tmp"
+  fsync_file "$tmp" || { echo "hnc_json: cannot sync $target" >&2; return 1; }
   mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
   validate_file "$target" || {
     echo "hnc_json: live JSON failed validation after replace, rolling back" >&2
@@ -1090,7 +1102,7 @@ set_device_batch() {
   done
 
   validate_file "$tmp" || { rm -f "$tmp" "$tmp2"; echo "hnc_json: final batch candidate failed validation" >&2; return 1; }
-  fsync_file "$tmp"
+  fsync_file "$tmp" || { echo "hnc_json: cannot sync $target" >&2; return 1; }
   mv -f "$tmp" "$target" || { rm -f "$tmp" "$tmp2"; return 1; }
   prune_backups "$target_base"
 }
@@ -1099,6 +1111,15 @@ set_device_batch() {
 
 cmd="${1:-}"
 case "$cmd" in
+  init)
+    [ $# -eq 2 ] || { usage >&2; exit 2; }
+    mkdir -p "$(dirname "$2")" || exit 1
+    acquire_lock || exit 1
+    case "${2##*/}" in
+      rules.json) ensure_json_file_locked "$2" '{"version":1,"whitelist_mode":false,"devices":{},"blacklist":[],"whitelist":[]}' ;;
+      *) ensure_json_file_locked "$2" '{}' ;;
+    esac
+    ;;
   validate)
     [ $# -eq 2 ] || { usage >&2; exit 2; }
     validate_file "$2"

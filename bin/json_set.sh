@@ -37,34 +37,21 @@ hj() {
     sh "$HNC_JSON" "$@"
 }
 
-# 原子建档(零 0B 瞬态 + ln 防并发后到者覆盖先到者写入的内容)
+# 首次初始化也交给 hnc_json。硬链接不可用时，不能在锁外检查后再覆盖
+# 另一个进程刚写入的首份配置。已有配置无需再开子进程。
 atomic_init_json() {
-    _ai_dst="$1"; _ai_body="$2"
-    [ -f "$_ai_dst" ] && return 0
-    _ai_dir="${_ai_dst%/*}"
-    mkdir -p "$_ai_dir" 2>/dev/null || true
-    _ai_tmp="$_ai_dir/.${_ai_dst##*/}.init.$$"
-    if printf '%s\n' "$_ai_body" > "$_ai_tmp" 2>/dev/null && [ -s "$_ai_tmp" ]; then
-        if ln "$_ai_tmp" "$_ai_dst" 2>/dev/null; then
-            rm -f "$_ai_tmp" 2>/dev/null || true
-        elif [ ! -f "$_ai_dst" ]; then
-            mv -f "$_ai_tmp" "$_ai_dst" 2>/dev/null || rm -f "$_ai_tmp" 2>/dev/null || true
-        else
-            rm -f "$_ai_tmp" 2>/dev/null || true
-        fi
-    else
-        rm -f "$_ai_tmp" 2>/dev/null || true
-    fi
+    [ ! -L "$1" ] || return 1
+    [ -f "$1" ] || hj init "$1"
 }
 
-# 确保目录和文件存在(原子建档, 无 0B 瞬态)
-mkdir -p "$HNC/data" "$HNC/run" 2>/dev/null
-atomic_init_json "$RULES" '{"version":1,"whitelist_mode":false,"devices":{},"blacklist":[],"whitelist":[]}'
+umask 077
+mkdir -p "$HNC/data" "$HNC/run" 2>/dev/null || exit 1
+atomic_init_json "$RULES" || exit 1
 
 # v3.4.6: device_names.json 路径与初始化
 NAMES_FILE=$HNC/data/device_names.json
 ensure_names_file() {
-    atomic_init_json "$NAMES_FILE" '{}'
+    atomic_init_json "$NAMES_FILE"
 }
 
 # v5.11: 这些顶层字段是用户自由文本, 语义上永远是字符串, 不能按值猜类型。
@@ -198,7 +185,7 @@ name_set)
     MAC=$2; NAME=$3
     [ -z "$MAC" ] && { echo "name_set: mac required" >&2; exit 1; }
     [ -z "$NAME" ] && { echo "name_set: name required" >&2; exit 1; }
-    ensure_names_file
+    ensure_names_file || exit 1
     MAC=$(echo "$MAC" | tr 'A-Z' 'a-z')
     hj set-object-key "$NAMES_FILE" "$MAC" "$NAME" str
     ;;
@@ -218,7 +205,7 @@ name_del)
     ;;
 
 name_list)
-    ensure_names_file
+    ensure_names_file || exit 1
     cat "$NAMES_FILE"
     ;;
 
@@ -242,7 +229,7 @@ tpl_set)
         esac
     done
     TPL_FILE=$HNC/data/templates.json
-    atomic_init_json "$TPL_FILE" '{}'
+    atomic_init_json "$TPL_FILE" || exit 1
     hj set-object-key "$TPL_FILE" "$NAME" \
         "{\"down_mbps\":$DOWN,\"up_mbps\":$UP,\"delay_ms\":$DELAY,\"jitter_ms\":$JITTER,\"loss_pct\":$LOSS}" json
     ;;
