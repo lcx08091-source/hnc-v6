@@ -827,16 +827,16 @@ function syncWriteBudget(key, body) {
   if (!Object.prototype.hasOwnProperty.call(syncWriteLabels, key)) return null;
   if (key === '/api/v6/native_subtrees' && String(body && body.action || '').trim() !== 'full_restore') return null;
   var scope = String(body && body.target_scope || '').toLowerCase().trim();
+  // 离线清理含排队、复核与逐台撤销，沿用 90 秒 HTTP 写入操作的默认预算。
   var seconds = 95;
   if (key === '/api/backup' || key === '/api/restore' || key === 'device_merge' || key === 'device_unmerge') seconds = 425;
-  else if (key === 'cleanup_offline_confirmed') seconds = 37;
   else if (key === 'client_isolation_set' || key === 'rmac_policy_set') seconds = 52;
   else if (key === 'delay_set' || key === 'delay_clear' || key === 'rule_sqm') seconds = 125;
   else if (key === '/api/v6/native_subtrees') seconds = 175;
   else if ((key === '/api/leakguard/block-domain' && scope === 'both') ||
            (key === '/api/leakguard/undo-block' && (!scope || scope === 'both'))) seconds = 185;
   else if (/^(webui_access_set|whitelist_set|device_whitelist_set|dpi_rebind|hotspot_stop)$/.test(key)) seconds = 50;
-  var margin = seconds === 50 ? 2 : (seconds === 37 || seconds === 52 || seconds === 95) ? 3 : 5;
+  var margin = seconds === 50 ? 2 : (seconds === 52 || seconds === 95) ? 3 : 5;
   return { label: syncWriteLabels[key], maxTime: seconds, timeout: (seconds + margin) * 1000 };
 }
 function syncBusyError(label) {

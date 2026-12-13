@@ -18,6 +18,13 @@ import (
 	"time"
 )
 
+// 清理可能先撤销内核规则，再提交配置。每台都应预留完整的脚本时限，
+// 不用批次所剩的几秒启动下一次撤销。另给锁等待和 HTTP 回执留出余量。
+const (
+	offlineDeviceBudget = 30 * time.Second
+	offlineBatchBudget  = 2 * offlineDeviceBudget
+)
+
 // 确认值对应整份已显示的规则。重启即失效，不向网页返回可能含口令的配置的裸摘要。
 var offlineRevisionKey = []byte(rand.Text())
 
@@ -317,11 +324,18 @@ func (s *server) actionCleanupOfflineDevices(p map[string]string) actionResp {
 		}
 		parent, done := httpCommands.acquire()
 		defer done()
-		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+		ctx, cancel := context.WithTimeout(parent, offlineBatchBudget)
 		defer cancel()
+		deadline, _ := ctx.Deadline()
 		for _, mac := range clear {
-			if res.RulesRemoved >= 4 || ctx.Err() != nil {
+			if res.RulesRemoved >= 4 {
 				return res.incomplete("达到本批处理上限")
+			}
+			if ctx.Err() == context.Canceled {
+				return res.incomplete("操作已取消，未开始下一台")
+			}
+			if time.Until(deadline) < offlineDeviceBudget {
+				return res.incomplete("本批剩余时间不足，未开始下一台")
 			}
 			rc, out := runBinContext(ctx, s.hncDir, "cleanup_offline_devices.sh", "--confirmed-offline-v1", r.digest, mac)
 			rulesStore.Invalidate(s.hncDir)
@@ -330,7 +344,13 @@ func (s *server) actionCleanupOfflineDevices(p map[string]string) actionResp {
 			delete(r.devices, mac)
 			if rc != 0 || strings.TrimSpace(out) != "HNC_OFFLINE_REMOVED="+mac || !valid || !reflect.DeepEqual(r.root, after.root) {
 				log.Printf("offline cleanup not verified, rc=%d", rc)
-				return res.incomplete("设备、网络或配置已变化，未能确认本次撤销")
+				switch rc {
+				case 124:
+					return res.incomplete("单台撤销超时，可能已部分执行，请核对设备限速和健康页")
+				case 125:
+					return res.incomplete("撤销中途取消，可能已部分执行，请核对设备限速和健康页")
+				}
+				return res.incomplete("未能确认本次撤销，请核对设备、网络及配置")
 			}
 			r = after
 			res.Hidden = append(res.Hidden, mac)

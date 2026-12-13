@@ -290,7 +290,7 @@ func TestManualRepair620GuardReceipt(t *testing.T) {
 }
 
 func TestControlBudget620(t *testing.T) {
-	for _, action := range []string{"debug_bundle", "cleanup_rules", "encdns_set", "conn_block_add", "conn_block_del", "app_time_limit_set", "app_time_limit_del", "category_block_set", "device_merge", "device_unmerge", "delay_clear", "delay_set", "rule_sqm", "native"} {
+	for _, action := range []string{"debug_bundle", "cleanup_rules", "cleanup_offline_confirmed", "cleanup_offline_devices", "encdns_set", "conn_block_add", "conn_block_del", "app_time_limit_set", "app_time_limit_del", "category_block_set", "device_merge", "device_unmerge", "delay_clear", "delay_set", "rule_sqm", "native"} {
 		t.Run(action, func(t *testing.T) {
 			s := newServer(t.TempDir())
 			w := &repairResponse620{ResponseRecorder: httptest.NewRecorder(), err: errors.New("transport unavailable")}
@@ -298,6 +298,11 @@ func TestControlBudget620(t *testing.T) {
 				s.apiV6NativeSubtreesPost(w, repairReq620(`{"action":"full_restore"}`))
 			} else {
 				s.handleAction(w, repairReq620(fmt.Sprintf(`{"action":%q}`, action)))
+			}
+			if action == "cleanup_offline_confirmed" || action == "cleanup_offline_devices" {
+				if rem := time.Until(w.deadline); rem < 85*time.Second || rem > 91*time.Second {
+					t.Errorf("离线规则撤销响应时间 %v", rem)
+				}
 			}
 			if action == "delay_set" || action == "delay_clear" || action == "rule_sqm" {
 				if rem := time.Until(w.deadline); rem < 115*time.Second || rem > 121*time.Second {

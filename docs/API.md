@@ -257,7 +257,7 @@ Set-Cookie: hnc_token=<TokenID>.<Secret>; Path=/; Max-Age=2592000; HttpOnly; Sec
 
 仅在 `ok=true`、`status="verified"`、`steps.cleanup="verified"` 时解析 `detail`。其中 `removed` 为本次允许隐藏的设备数，等于 `hidden` 数组长度，`rules_removed` 为其中永久撤销的规则数。`kept_with_rules`、`skipped_online`、`protected` 分别表示按默认设置保留、已在线或因保护条件跳过的台数。后三项与 `removed` 相加应等于请求总数。刷新确认后才能改变显示。
 
-规则撤销每批至多 4 台，共用 30 秒脚本预算。返回 `partial` 时前几台可能已完成，先刷新和核对。遇到超时、错误回执或失联，禁止自动重发。确需继续时，重新确认剩余名单。
+规则撤销每批至多 4 台，单台脚本限时 30 秒，整批脚本共用 60 秒。剩余时间不足 30 秒时不再启动下一台。HTTP 写入限时 90 秒，页面等待 98 秒，管理器中的 curl 最长等待 95 秒。返回 `partial` 时只统计已核实的撤销数。超时的那台可能已经修改内核或提交配置，先刷新并核对实际限速和健康页。遇到超时、错误回执或失联，禁止自动重发。确需继续时，重新确认剩余名单。
 
 **速率单位小抄**:前端若以 MB/s 显示,提交前 `Mbps = MB/s × 8`;`≥1` 的整数 Mbps 发 `"<n>mbit"`,其余发 `"<round(Mbps×1000)>kbit"`(与旧 UI 的 `fmtRate` 一致)。
 两个方向都为 0 时请改调 `rule_clear`(`rule_set` 要求至少一个方向非空)。

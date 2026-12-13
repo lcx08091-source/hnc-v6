@@ -295,3 +295,29 @@ func TestManualCleanup620OnlySimple(t *testing.T) {
 		}
 	}
 }
+
+func TestManualCleanup620Timeout(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		t.Run(fmt.Sprint(committed), func(t *testing.T) {
+			f := newCleanupFixture(t)
+			rev, _ := f.get()
+			cmd := "#!/system/bin/sh\n# HNC-OFFLINE-V1\necho \"$3\" >> \"$HNC_DIR/entered\"\n"
+			if committed {
+				cmd += "sh \"$HNC_DIR/bin/cleanup_stale_rules.sh\" \"$@\" || exit $?\n"
+			}
+			f.write("bin/cleanup_offline_devices.sh", cmd+"exit 124\n")
+			res := f.post(rev, cleanC+","+cleanE, "1")
+			if res.OK || actionHTTPStatus(res) != 500 || res.Status != actionStatusPartial || res.Steps["cleanup"] != actionStepPartial ||
+				!strings.Contains(res.Detail, "超时") || !strings.Contains(res.Detail, "已核实撤销 0 条") {
+				t.Errorf("单台超时应停止且不把已提交但未收到回执的操作计为成功 %+v", res)
+			}
+			if got := f.read("entered"); got != cleanC+"\n" {
+				t.Fatalf("不可重放或继续下一台 %q", got)
+			}
+			after, rows := f.get()
+			if (rev != after) != committed || rows[cleanC]["cleanup_has_entry"] != !committed || rows[cleanE]["cleanup_has_entry"] != true {
+				t.Fatalf("读回与实际配置不符 %s %s %+v", rev, after, rows)
+			}
+		})
+	}
+}

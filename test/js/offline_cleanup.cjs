@@ -28,6 +28,18 @@ async function test(page) {
   const errors=[],writes=[],reads=[];
   page.setDefaultTimeout(8000);
   page.on('pageerror',e=>errors.push(e.message));
+  // 记录真实设置的请求定时器，故障用例主动触发回调，无需实等整个限时。
+  await page.addInitScript(()=>{
+    const schedule=window.setTimeout;
+    window.cleanupTimers=[];
+    window.setTimeout=function(fn,ms,...args){
+      if (ms>=30000 && window.api?.syncBusy==='清理离线设备') {
+        window.cleanupTimers.push(ms);
+        window.expireCleanup=()=>fn(...args);
+      }
+      return schedule(fn,ms,...args);
+    };
+  });
   await page.route('**/*',async route=>{
     const request=route.request(), url=new URL(request.url()),p=url.pathname;
     if (url.origin!==origin) { errors.push(url.origin);return route.abort(); }
@@ -100,8 +112,10 @@ async function test(page) {
   assert.equal(await card(outside).count(),1);
   assert.equal(await card(plain).count(),0);
   const refresh=()=>page.evaluate(async()=>{await window.loadDevices();window.renderDevList(false);});
-  assert.deepEqual(await page.evaluate(()=>window.syncWriteBudget('cleanup_offline_confirmed',{})),{
-    label:'清理离线设备',maxTime:37,timeout:40000});
+  const httpBudget=await page.evaluate(()=>({
+    budget:window.syncWriteBudget('cleanup_offline_confirmed',{}),timers:window.cleanupTimers
+  }));
+  console.log('浏览器预算',httpBudget);
   await refresh();
   assert.equal(await card(plain).count(),0,'无变化的下一次轮询维持隐藏');
   data.devices[0].online=true;
@@ -226,6 +240,10 @@ async function test(page) {
   await unexpected('提交时回退到旧后端',route=>route.fulfill({status:400,json:{ok:false,error:'unknown action'}}),{pattern:/本页未隐藏.*不支持安全清理/});
   assert.equal(writes.at(-1).action,'cleanup_offline_confirmed','禁止回退到会忽略目标的旧清理动作');
   await unexpected('网络断开',route=>route.abort('connectionreset'));
+  await unexpected('浏览器等待超时',async route=>{
+    await page.evaluate(()=>window.expireCleanup());
+    await route.abort('timedout');
+  },{checked:true,pattern:/清理结果未核实.*本页未隐藏.*请求超时/});
   await unexpected('读回不可用',route=>{failRead=true;return route.fulfill({json:receipt()});});
   await unexpected('确认后设备重新上线',route=>{data.devices[0].online=true;return route.fulfill({json:receipt()});});
   await unexpected('已添加保护策略',route=>{data.devices[0].status='blocked';return route.fulfill({json:receipt()});});
@@ -254,6 +272,51 @@ async function test(page) {
   await start(crowded);await clean();await notice(/最多清理 128 台/);
   assert.equal(writes.length,n,'超限不能静默截断');
   console.log('PASS 129 台拒绝截断');
+  // 从同一确认页走真实管理器桥接代码，只替换 Android 注入的 exec，绝不运行命令。
+  for(const timeout of [false,true]){
+    await start();
+    await opened();
+    await tap('#co-rules');
+    const count=writes.length;
+    await page.evaluate(({before,after,timeout})=>{
+      const trace=window.cleanupBridge={posts:[],readback:0};
+      window.ksu={exec(cmd,cb){
+        const done=(rc,out,err='')=>queueMicrotask(()=>window[cb](rc,out,err));
+        const respond=(data,status=200)=>done(0,JSON.stringify(data)+'\n__HNC_HTTP__'+status);
+        if (cmd.startsWith('printf ')) return done(0,'HNC_A\nHNC_B\n');
+        if (cmd.startsWith('cat ')) return done(0,'a'.repeat(64));
+        if (cmd.includes('/api/action')) {
+          trace.posts.push({
+            maxTime:Number(cmd.match(/--max-time (\d+)/)?.[1]),
+            confirmed:cmd.includes('"action":"cleanup_offline_confirmed"')&&cmd.includes('"include_rules":"1"')
+          });
+          if (timeout) return done(28,'','timeout');
+          return respond({ok:false,status:'partial',steps:{cleanup:'partial'},error:'cleanup incomplete',
+            detail:'已核实撤销 1 条规则，本批处理超时，请刷新核对'},500);
+        }
+        if (cmd.includes('/api/devices')) {
+          if (trace.posts.length) trace.readback++;
+          return respond(trace.posts.length && !timeout ? after : before);
+        }
+        return respond({});
+      }};
+      window.KSU=true;
+    },{before:data,after:{...data,cleanup_revision:changed,devices:data.devices.map((d,i)=>i===1?row(2):d)},timeout});
+    await ok();
+    const msg=await notice(timeout?/清理结果未核实.*本页未隐藏.*超时/:/部分操作.*本页未隐藏.*已核实撤销 1 条规则.*超时/);
+    const bridge=await page.evaluate(()=>({...window.cleanupBridge,timers:window.cleanupTimers,
+      limited:window.__hnc6.S.devices.find(d=>d.name==='目标2').limitOn}));
+    console.log('管理器预算',msg,JSON.stringify(bridge));
+    assert.equal(writes.length,count,'桥接不得回退重发 HTTP');
+    assert.equal(bridge.posts.length,1,'超时和部分完成均不得重放删除');
+    assert.ok(bridge.readback>0);
+    assert.equal(bridge.limited,timeout,'按提交后重新读取的设备配置展示');
+    assert.equal(await card(plain).count(),1);
+    assert.equal(await card(limited).count(),1);
+    assert.deepEqual(bridge.posts,[{maxTime:95,confirmed:true}]);
+    assert.deepEqual(bridge.timers,[100000]);
+  }
+  assert.deepEqual(httpBudget,{budget:{label:'清理离线设备',maxTime:95,timeout:98000},timers:[98000]});
   assert.deepEqual(errors,[]);
   console.log('PASS cleanup device view');
 }

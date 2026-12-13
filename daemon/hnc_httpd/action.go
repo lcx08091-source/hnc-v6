@@ -1304,7 +1304,7 @@ func scriptExecutionLimits(script string, args ...string) (int, int) {
 	case "cleanup.sh":
 		timeoutSec = 60
 	case "cleanup_offline_devices.sh":
-		timeoutSec = 20
+		timeoutSec = int(offlineDeviceBudget / time.Second)
 	case "hotspot_autostart.sh":
 		timeoutSec = 30
 	case "dpi_rebind.sh":
