@@ -344,10 +344,7 @@ func (a *SelfAttribAggregator) processCandidates(pending map[string]map[int]stru
 		}
 	}
 
-	autoPromoteOn := false
-	if _, err := os.Stat(filepath.Join(runDir, autoPromoteFlagFile)); err == nil {
-		autoPromoteOn = true
-	}
+	autoPromoteOn := ControlFlagEnabled(filepath.Join(runDir, autoPromoteFlagFile))
 
 	// User-approved apexes (manual "一键 promote" from the WebUI). Re-read each
 	// tick; force-promotion below works regardless of the auto_promote flag.

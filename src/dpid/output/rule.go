@@ -80,11 +80,16 @@ type l3Rule struct {
 	IPv6Matchers  []ipMatcher
 	SubCategories []subCategory
 	Verified      bool // ground_truth.verified
+	noApp         bool // 可以统计类别，但不得作为应用归属和下发依据
 	// parentID: v5.27 T1 「挂靠」—— 外部规则的 _parent_rule_id(规范化后)。
 	// 只在 compileExternalRules 内部用于把子规则并进父规则, 挂靠完成后
 	// 留在结果里的规则都是独立规则(父不存在 / 成环时保持原样)。
 	parentID   string
 	userCustom bool // 来自 99-user-custom.json 等 99-* 用户自定义规则文件
+}
+
+func (r l3Rule) appSignal() bool {
+	return !r.noApp && r.ID != "" && !strings.HasPrefix(r.ID, "_") && AppTier(r.Category) == TierApp
 }
 
 // ipMatcher is a compiled CIDR + (proto, ports) tuple. Used for both IPv4
@@ -199,6 +204,8 @@ type externalRule struct {
 	IPv6Matchers  []externalIPMatcher    `json:"ipv6_matchers"`
 	SubCategories map[string]externalSub `json:"sub_categories"`
 	GroundTruth   *externalGT            `json:"ground_truth"`
+	NoApp         bool                   `json:"do_not_attribute_to_app"`
+	NoUserApp     bool                   `json:"do_not_attribute_to_user_app"`
 	// v5.27 T1: 挂靠到另一条规则(规则 id = 应用 id)。自动扩展的子域名
 	// (_auto_expanded.json)、规则库扩充(<id>_v2fly)、导入的规则包(imp_*)
 	// 都用它把后缀并进已有应用, 而不是变成「名字相同、id 不同」的另一个应用。
@@ -261,6 +268,10 @@ func CheckRuleFile(path string) error {
 }
 
 func readRuleSubset(path string) ([]byte, error) {
+	return readBoundedRule(path, externalRulesSubsetMaxBytes)
+}
+
+func readBoundedRule(path string, limit int64) ([]byte, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
@@ -270,12 +281,12 @@ func readRuleSubset(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Size() > externalRulesSubsetMaxBytes {
-		return nil, errors.New("需要不超过 1 MiB 的普通规则文件")
+	if !info.Mode().IsRegular() || info.Size() > limit {
+		return nil, fmt.Errorf("需要不超过 %d 字节的普通规则文件", limit)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, externalRulesSubsetMaxBytes+1))
-	if len(data) > externalRulesSubsetMaxBytes {
-		return nil, errors.New("规则文件超过 1 MiB")
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("规则文件超过 %d 字节", limit)
 	}
 	return data, err
 }
@@ -538,6 +549,7 @@ func compileExternalRules(in []externalRule) []l3Rule {
 			IPv6Matchers:  ipv6ms,
 			SubCategories: subs,
 			Verified:      verified,
+			noApp:         r.NoApp || r.NoUserApp,
 			parentID:      normalizeRuleID(r.ParentRuleID),
 			userCustom:    r.userCustom,
 		}
@@ -666,6 +678,9 @@ func attachChildRules(in []l3Rule) []l3Rule {
 					return -1
 				}
 				return cur
+			}
+			if in[cur].noApp && !in[j].noApp {
+				return -1 // 挂靠不得将明确禁止归属的 SDK 升级为父应用。
 			}
 			if j == i {
 				return -1 // 成环

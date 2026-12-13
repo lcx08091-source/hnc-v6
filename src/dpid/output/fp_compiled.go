@@ -24,6 +24,7 @@ type CompiledSPLTRule struct {
 	Category   string  `json:"category"`
 	JA4        string  `json:"ja4,omitempty"`
 	ALPN       string  `json:"alpn,omitempty"`
+	Port       string  `json:"port,omitempty"`
 	UDPSig     string  `json:"udp_sig,omitempty"`
 	IPPrefix24 string  `json:"ip24,omitempty"`
 	PrefixKey  string  `json:"prefix_key,omitempty"`
@@ -65,6 +66,7 @@ func SetCompiledFPPath(runDir string) {
 	defaultCompiledFP.modNs = 0
 	defaultCompiledFP.size = 0
 	defaultCompiledFP.lastCheckUnix.Store(0)
+	defaultCompiledFP.snap.Store(nil)
 	defaultCompiledFP.mu.Unlock()
 	defaultCompiledFP.loadMu.Unlock()
 }
@@ -91,8 +93,9 @@ func (c *compiledFPCache) ensureLoaded() {
 	prevSize := c.size
 	c.mu.RUnlock()
 
-	st, err := os.Stat(path)
-	if err != nil {
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 4<<20 {
+		c.snap.Store(nil)
 		c.seenGen.Store(gen)
 		c.lastCheckUnix.Store(now)
 		return
@@ -101,14 +104,16 @@ func (c *compiledFPCache) ensureLoaded() {
 		c.lastCheckUnix.Store(now)
 		return
 	}
-	b, err := os.ReadFile(path)
-	if err != nil || len(b) > 4<<20 {
+	b, err := readBoundedRule(path, 4<<20)
+	if err != nil {
+		c.snap.Store(nil)
 		c.seenGen.Store(gen)
 		c.lastCheckUnix.Store(now)
 		return
 	}
 	var next CompiledFPBundle
-	if json.Unmarshal(b, &next) != nil {
+	if json.Unmarshal(b, &next) != nil || next.Version != 1 {
+		c.snap.Store(nil)
 		c.seenGen.Store(gen)
 		c.lastCheckUnix.Store(now)
 		return
@@ -153,6 +158,14 @@ func IsECHOuterHost(host string) bool {
 	return strings.HasPrefix(h, "ech.") || strings.Contains(h, "-ech.")
 }
 
+func (r CompiledSPLTRule) usable() bool {
+	return r.AppID != "" && !strings.HasPrefix(r.AppID, "_") && AppTier(r.Category) == TierApp && r.Conf > 0 && r.Conf <= 1
+}
+
+func (r CompiledSPLTRule) matchesTLS(ja4, alpn string) bool {
+	return r.usable() && (r.Port == "" || r.Port == "443") && (r.JA4 == "" || r.JA4 == ja4) && (r.ALPN == "" || r.ALPN == alpn)
+}
+
 func MatchCompiledEncrypted(ja4, alpn, qtp, udpSig string, remoteIP net.IP, spltPrefix string, spltSig64 uint64) (CompiledSPLTRule, bool) {
 	c := defaultCompiledFP
 	c.ensureLoaded()
@@ -163,24 +176,24 @@ func MatchCompiledEncrypted(ja4, alpn, qtp, udpSig string, remoteIP net.IP, splt
 
 	if ja4 != "" && len(bundle.ExactFP) > 0 {
 		if qtp != "" {
-			if r, ok := bundle.ExactFP[ja4+"|"+alpn+"|"+qtp]; ok && r.AppID != "" {
+			if r, ok := bundle.ExactFP[ja4+"|"+alpn+"|"+qtp]; ok && r.matchesTLS(ja4, alpn) {
 				return r, true
 			}
 			if alpn != "" {
-				if r, ok := bundle.ExactFP[ja4+"||"+qtp]; ok && r.AppID != "" {
+				if r, ok := bundle.ExactFP[ja4+"||"+qtp]; ok && r.matchesTLS(ja4, alpn) {
 					return r, true
 				}
 			}
 		}
-		if r, ok := bundle.ExactFP[ja4+"|"+alpn]; ok && r.AppID != "" {
+		if r, ok := bundle.ExactFP[ja4+"|"+alpn]; ok && r.matchesTLS(ja4, alpn) {
 			return r, true
 		}
 		if alpn != "" {
-			if r, ok := bundle.ExactFP[ja4+"|"]; ok && r.AppID != "" {
+			if r, ok := bundle.ExactFP[ja4+"|"]; ok && r.matchesTLS(ja4, alpn) {
 				return r, true
 			}
 		}
-		if r, ok := bundle.ExactFP[ja4]; ok && r.AppID != "" {
+		if r, ok := bundle.ExactFP[ja4]; ok && r.matchesTLS(ja4, alpn) {
 			return r, true
 		}
 	}
@@ -188,12 +201,12 @@ func MatchCompiledEncrypted(ja4, alpn, qtp, udpSig string, remoteIP net.IP, splt
 	ip24 := slash24Key(remoteIP)
 	if spltPrefix != "" && len(bundle.ExactSPLT) > 0 {
 		if ip24 != "" {
-			if r, ok := bundle.ExactSPLT[spltPrefix+"|"+ip24]; ok && r.AppID != "" {
+			if r, ok := bundle.ExactSPLT[spltPrefix+"|"+ip24]; ok && r.usable() {
 				return r, true
 			}
 		}
 		if ja4 != "" {
-			if r, ok := bundle.ExactSPLT[spltPrefix+"|"+ja4]; ok && r.AppID != "" {
+			if r, ok := bundle.ExactSPLT[spltPrefix+"|"+ja4]; ok && r.usable() {
 				return r, true
 			}
 		}
@@ -203,13 +216,13 @@ func MatchCompiledEncrypted(ja4, alpn, qtp, udpSig string, remoteIP net.IP, splt
 		var best CompiledSPLTRule
 		bestScore := 0.88
 		for _, cand := range bundle.SoftSPLT {
-			if cand.JA4 != "" && ja4 != "" && cand.JA4 != ja4 {
+			if !cand.usable() || cand.JA4 != "" && cand.JA4 != ja4 {
 				continue
 			}
-			if cand.UDPSig != "" && udpSig != "" && cand.UDPSig != udpSig {
+			if cand.UDPSig != "" && cand.UDPSig != udpSig {
 				continue
 			}
-			if cand.IPPrefix24 != "" && ip24 != "" && cand.IPPrefix24 != ip24 {
+			if cand.IPPrefix24 != "" && cand.IPPrefix24 != ip24 {
 				continue
 			}
 			sim := SPLTSoftSimilarity(spltSig64, cand.ProtoSig64) * cand.Conf
