@@ -44,8 +44,9 @@ const (
 
 	nlaTypeMask = 0x3FFF // ~(NLA_F_NESTED | NLA_F_NET_BYTEORDER)
 
-	tcaKind    = 1 // TCA_KIND
-	tcaOptions = 2 // TCA_OPTIONS
+	tcaKind    = 1  // TCA_KIND
+	tcaOptions = 2  // TCA_OPTIONS
+	tcaChain   = 11 // TCA_CHAIN
 
 	tcaActKind    = 1 // TCA_ACT_KIND
 	tcaActOptions = 2 // TCA_ACT_OPTIONS
@@ -93,6 +94,7 @@ type TFilter struct {
 	IfIndex       int    // tcmsg.tcm_ifindex
 	Parent        uint32 // tcmsg.tcm_parent
 	Handle        uint32 // tcmsg.tcm_handle
+	Chain         uint32 // TCA_CHAIN
 	Prio          uint16 // tcm_info >> 16
 	Proto         uint16 // ntohs(tcm_info & 0xFFFF)
 	Kind          string // TCA_KIND, 如 "matchall" / "u32" / "flower" / "bpf"
@@ -348,7 +350,7 @@ func ingressRedirectReady(fs []TFilter, target int) bool {
 	}
 	var ip, ip6 bool
 	for _, f := range fs {
-		if f.MirredIfIndex != target || f.MirredEAction != 1 {
+		if f.Chain != 0 || f.MirredIfIndex != target || f.MirredEAction != 1 {
 			continue
 		}
 		switch f.Parent {
@@ -408,7 +410,7 @@ func HasIngressMirred(ifindex, targetIfbIndex int) (bool, error) {
 
 // 与 hnc_clsact_ctl 的 RTM_NEWTFILTER 参数一致，不把其他模块安装的 BPF 算成 HNC。
 func hncClsactFilter(f TFilter, parent uint32) bool {
-	if f.Kind != "bpf" || !f.BPFDirect || f.Prio != 1 || f.Handle != 1 || f.Proto != 0x0003 || f.Parent != parent {
+	if f.Chain != 0 || f.Kind != "bpf" || !f.BPFDirect || f.Prio != 1 || f.Handle != 1 || f.Proto != 0x0003 || f.Parent != parent {
 		return false
 	}
 	return (parent == TC_H_CLSACT_INGRESS && f.BPFName == "hnc_clsact") ||
@@ -438,7 +440,7 @@ func CheckClsactBPF(ifindex int, mapPinPath string) (ClsactStatus, error) {
 		return ClsactStatus{}, qerr
 	}
 	for _, q := range qs {
-		if q.Kind == "clsact" {
+		if q.Kind == "clsact" && q.Parent == TC_H_INGRESS && q.Handle == TC_H_INGRESS_MAJ {
 			st.Qdisc = true
 			break
 		}
@@ -662,6 +664,11 @@ func parseFilterMsgsSeq(b []byte, wantSeq uint32) ([]TFilter, bool, error) {
 			switch attrType {
 			case tcaKind:
 				tf.Kind = cString(val)
+			case tcaChain:
+				if len(val) != 4 {
+					return nil, false, errors.New("nlroute: invalid TCA_CHAIN")
+				}
+				tf.Chain = native.Uint32(val)
 			case tcaOptions:
 				opts = val
 			}
