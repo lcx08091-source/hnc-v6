@@ -3816,6 +3816,9 @@ func nlApplyBatchWithFWFallbackOnSocket(fd int, msgs [][]byte) (int, error) {
 
 // nlProbeKernelCapabilities 通过只读 AF_NETLINK RTM_GETQDISC 实测内核 RTNetlink、clsact 与 sch_fq 可用性。
 func nlProbeKernelCapabilities(ifindex int) (hasRTNetlink bool, hasClsact bool, hasSchFQ bool) {
+	if ifindex <= 0 {
+		return false, false, false
+	}
 	fd, err := openRTNetlinkSocket()
 	if err != nil {
 		return false, false, false
@@ -3828,7 +3831,8 @@ func nlProbeKernelCapabilities(ifindex int) (hasRTNetlink bool, hasClsact bool, 
 	}
 	hasRTNetlink = true
 	for _, q := range qdiscs {
-		if q.kind == "clsact" || q.handle == rtnlTcHIngress {
+		// Plain ingress shares handle ffff: but has no clsact egress hook.
+		if q.kind == "clsact" {
 			hasClsact = true
 		}
 		if q.kind == "fq" {

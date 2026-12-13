@@ -340,23 +340,27 @@ func offloadControlCandidate(g map[string]any, iface string) bool {
 // Probe the active adapter's canonical pin only for plausible candidates.
 // A fresh settings value or a nonempty marker alone cannot establish that
 // quota suppression survived a map replacement or a hotspot restart.
-func verifyCurrentOffload(hncDir, iface string) bool {
+func verifiedOffloadUntil(hncDir, iface string) time.Time {
 	if hncDir == "" || !isValidHotspotIfaceName(iface) {
-		return false
+		return time.Time{}
 	}
 	g := readOffloadGuard(hncDir)
 	if !offloadControlCandidate(g, iface) {
-		return false
+		return time.Time{}
 	}
 	env := controllerProbeEnv(hncDir)
 	_, quota := readControllerProbe(env, iface, "--quota")
 	entries, ok := clsactCount(quota["tether_limit_entries"], 256)
 	nonzero, nok := clsactCount(quota["tether_limit_nonzero"], 256)
 	if quota["probe"] != "tether_quota" || !ok || !nok || entries == 0 || nonzero != 0 || quota["tether_limit_zeroed"] != true {
-		return false
+		return time.Time{}
 	}
 	after := readOffloadGuard(hncDir)
-	return after["last_check"] == g["last_check"] && after["ifindex"] == g["ifindex"] && offloadControlCandidate(after, iface)
+	if after["last_check"] != g["last_check"] || after["ifindex"] != g["ifindex"] || !offloadControlCandidate(after, iface) {
+		return time.Time{}
+	}
+	checked, _ := guardInteger(after["last_check"])
+	return time.Unix(checked, 0).Add(offloadSampleTTL)
 }
 
 // Consumers that display intervention require a bound, current sample.
