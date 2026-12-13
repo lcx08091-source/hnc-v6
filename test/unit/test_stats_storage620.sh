@@ -5,10 +5,28 @@ stats620_seed() {
     mkdir "$st/bin" "$st/run" "$st/data" "$st/logs" "$st/tools" || return 1
     cp "$HNC_TEST_DIR/bin"/stats_sample.sh "$HNC_TEST_DIR/bin"/stats_rollup.sh \
         "$HNC_TEST_DIR/bin"/hnc_clock.sh "$st/bin/" || return 1
-    for cmd in awk cat chmod cmp cp cut date dirname grep head ls mkdir mktemp mv printf rm rmdir sed sh sleep sort stat tail timeout tr wc; do
+    for cmd in awk cat chmod cmp cp cut date dirname grep head id ls mkdir mktemp mv printf rm rmdir sed sh sleep sort stat tail timeout tr wc; do
         path=$(command -v "$cmd") || return 1
         case "$path" in /*) ln -s "$path" "$st/tools/$cmd" || return 1 ;; esac
     done
+    # standalone BusyBox ash 的同名内置 applet 优先于 PATH。以命令函数装入同一组
+    # 测试替身；未注入的命令仍调用原 applet。本地脚本内容保持与生产源码一致。
+    cat > "$st/hooks" <<'HOOKS'
+awk() {
+    if [ -f "$HNC_DIR/fail-awk" ]; then command sh "$HNC_DIR/fail-awk" "$@"
+    else command awk "$@"; fi
+}
+mv() {
+    if [ -f "$HNC_DIR/fail-mv" ]; then command sh "$HNC_DIR/fail-mv" "$@"
+    else command mv "$@"; fi
+}
+sh() {
+    case "$1" in
+        */stats_rollup.sh) command sh -c '. "$HNC_DIR/hooks"; . "$0"' "$@" ;;
+        *) command sh "$@" ;;
+    esac
+}
+HOOKS
     # 刻意不暴露 flock，覆盖原生无此工具的调用环境。
     now=$(date +%s)
     mid=$(TZ=UTC0 date -d "@$((now - 86400))" +%Y-%m-%d)
@@ -44,7 +62,7 @@ stats620_call() {
     shift
     PATH="$st/tools" TZ=UTC0 HNC_TEST_MODE=1 HNC_DIR="$st" STATS_ALL_CMD="$STATS620_CMD" \
         RAW_RETAIN_HOURS="$STATS620_RETAIN" BACKUP_RETAIN_DAYS=1 \
-        timeout -s KILL 3 sh "$st/bin/stats_$which.sh" "$@" > "$st/$which.out" 2>&1
+        timeout -s KILL 3 "$HNC_TEST_SH" -c '. "$HNC_DIR/hooks"; . "$0"' "$st/bin/stats_$which.sh" "$@" > "$st/$which.out" 2>&1
 }
 
 stats620_rejected() {
@@ -124,15 +142,13 @@ stats620_seed
 stats620_raw
 STATS620_RETAIN=1
 real_awk=$(command -v awk)
-rm "$st/tools/awk"
-cat > "$st/tools/awk" <<AWK
+cat > "$st/fail-awk" <<AWK
 #!$HNC_TEST_SH
 for arg in "\$@"; do
     case "\$arg" in ds=*) echo '{"date":"$mid","rx":0}'; exit 7;; esac
 done
 exec "$real_awk" "\$@"
 AWK
-chmod +x "$st/tools/awk"
 if stats620_rejected rollup "$mid" && cmp -s "$raw" "$st/original-raw" && cmp -s "$daily" "$st/original-daily"; then test_pass
 else test_fail "不完整聚合被提交或已丢原始样本，rc=$sr"; fi
 
@@ -144,15 +160,13 @@ for name in stats_raw.jsonl stats_daily.jsonl; do
     echo "$mid" > "$marker"
     : > "$st/in"
     real_mv=$(command -v mv)
-    rm "$st/tools/mv"
-    cat > "$st/tools/mv" <<MV
+    cat > "$st/fail-mv" <<MV
 #!$HNC_TEST_SH
 for arg in "\$@"; do [ "\$arg" != "\$HNC_DIR/data/$name" ] || exit 5; done
 exec "$real_mv" "\$@"
 MV
-    chmod +x "$st/tools/mv"
     if stats620_rejected sample && grep -qx "$mid" "$marker" && cmp -s "$raw" "$st/original-raw" &&
-        grep -q '2098-01-01' "$daily" && rm "$st/tools/mv" && ln -s "$real_mv" "$st/tools/mv" &&
+        grep -q '2098-01-01' "$daily" && rm "$st/fail-mv" &&
         stats620_call sample && grep -qx "$today" "$marker" && [ ! -s "$raw" ] &&
         [ "$(grep -c "$mid" "$daily")" = 1 ] && grep -q '"rx":500,"tx":40' "$daily"; then test_pass
     else test_fail "失败未上报或恢复重复计数，rc=$sr"; fi
@@ -169,8 +183,7 @@ test_start "缺少 flock 时归档提交与采样追加互斥，重试后不遗�
 stats620_seed
 stats620_raw
 real_mv=$(command -v mv)
-rm "$st/tools/mv"
-cat > "$st/tools/mv" <<MV
+cat > "$st/fail-mv" <<MV
 #!$HNC_TEST_SH
 for arg in "\$@"; do
     if [ "\$arg" = "\$HNC_DIR/data/stats_raw.jsonl" ]; then
@@ -180,7 +193,6 @@ for arg in "\$@"; do
 done
 exec "$real_mv" "\$@"
 MV
-chmod +x "$st/tools/mv"
 stats620_call rollup "$mid" &
 roll_pid=$!
 sample_result=99
@@ -194,3 +206,76 @@ wait "$roll_pid" || roll_result=$?
 if [ "$roll_result" = 0 ] && { [ "$sample_result" = 0 ] || { [ "$sample_result" = 11 ] && stats620_call sample; }; } &&
     [ "$(wc -l < "$raw")" -eq 3 ] && [ "$(grep -c '"rx":41,"tx":14' "$raw")" = 1 ]; then test_pass
 else test_fail "两端报告成功但新增样本被旧快照覆盖，rollup=$roll_result sample=$sample_result"; fi
+
+test_start "活进程的旧锁不可抢占，持有者退出后可恢复"
+stats620_seed
+guard="$st/run/stats_raw.lock.d"
+mkdir -p "$guard/$$"
+touch -t 202101010000 "$guard"
+if stats620_rejected sample && [ "$sr" = 11 ] && [ -d "$guard/$$" ] && [ ! -e "$raw" ] &&
+    mv "$guard/$$" "$guard/99999999" && stats620_call sample &&
+    [ ! -e "$guard" ] && grep -q '"rx":41,"tx":14' "$raw"; then test_pass
+else test_fail "活锁被抢或死锁未回收，rc=$sr"; fi
+
+for bad in alternate owner offline iface duplicate identical nested; do
+    test_start "统计归属不允许旧地址表覆盖已确认的设备变更 ($bad)"
+    stats620_seed
+    case "$bad" in
+        alternate) echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.0.2.6"}}' > "$st/data/devices.json" ;;
+        owner) echo '{"aa:bb:cc:dd:ee:06":{"ip":"192.0.2.5"}}' > "$st/data/devices.json" ;;
+        offline) echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.0.2.5","online":false}}' > "$st/data/devices.json" ;;
+        iface) echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.0.2.5","iface":"wlan3"}}' > "$st/data/devices.json" ;;
+        duplicate) printf 'aa:bb:cc:dd:ee:06 192.0.2.5 wlan2\n' >> "$st/run/devices.flat" ;;
+        identical) echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.0.2.5","mac":"aa:bb:cc:dd:ee:06"}}' > "$st/data/devices.json" ;;
+        nested) echo '{"aa:bb:cc:dd:ee:05":{"extra":{"ip":"192.0.2.5"},"ip":"192.0.2.6"}}' > "$st/data/devices.json" ;;
+    esac
+    if stats620_rejected sample && [ ! -s "$raw" ] && [ ! -e "$marker" ]; then test_pass
+    else test_fail "冲突时仍采信了陈旧映射，rc=$sr"; fi
+done
+
+test_start "保留多接口计数、手工命名和旧版一 MAC 多地址累加"
+stats620_seed
+printf 'aa:bb:cc:dd:ee:06 192.0.2.6 wlan3\n' >> "$st/run/devices.flat"
+printf '192.0.2.6 19 11\n' >> "$st/in"
+echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.0.2.5","iface":"wlan2","extra":{"online":false}},"aa:bb:cc:dd:ee:06":{"ip":"192.0.2.6","iface":"wlan3"}}' > "$st/data/devices.json"
+if stats620_call sample && [ "$(wc -l < "$raw")" = 2 ] &&
+    grep -q '"mac":"aa:bb:cc:dd:ee:06","rx":19,"tx":11' "$raw" &&
+    rm "$st/data/devices.json" "$raw" && sed -i 's/ee:06/ee:05/' "$st/run/devices.flat" &&
+    stats620_call sample && [ "$(wc -l < "$raw")" = 1 ] &&
+    grep -q '"mac":"aa:bb:cc:dd:ee:05","rx":60,"tx":25' "$raw"; then test_pass
+else test_fail "多口或历史格式被误拒"; fi
+
+stats620_log_done() {
+    local n=0
+    while [ "$n" -lt 100 ]; do
+        grep -q 'logs backup created:\|logs backup skipped' "$st/logs/stats.log" 2>/dev/null && return 0
+        sleep 0.02 || return 1
+        n=$((n+1))
+    done
+    return 1
+}
+
+test_start "日志备份不得覆盖配置目录、删除历史备份或清掉未知同名文件"
+stats620_seed
+archive="$st/data/.hnc-stats-logs"
+old="$st/data/.backup-20210101"
+cfg="$st/data/.backup-$(TZ=UTC0 date +%Y%m%d)"
+mkdir -m 700 "$archive" "$old" "$cfg" "$archive/20210101"
+echo original > "$old/rules.json"
+echo config > "$cfg/.hnc-daily-v1"
+echo foreign > "$archive/20210101/logs.tar.gz"
+new="$archive/$(TZ=UTC0 date +%Y%m%d)/logs.tar.gz"
+if stats620_call rollup "$mid" && stats620_log_done &&
+    grep -qx original "$old/rules.json" && grep -qx config "$cfg/.hnc-daily-v1" &&
+    [ ! -e "$cfg/logs.tar.gz" ] && grep -qx foreign "$archive/20210101/logs.tar.gz" &&
+    [ -s "$new" ] && [ "$(stat -c '%a' "$new")" = 600 ]; then test_pass
+else test_fail "日志轮转破坏配置备份或发布目标不私有"; fi
+
+test_start "日志备份专属目录为软链接时不得越界写入"
+stats620_seed
+mkdir "$st/foreign"
+ln -s "$st/foreign" "$st/data/.hnc-stats-logs"
+if stats620_call rollup "$mid" && stats620_log_done &&
+    grep -q 'logs backup skipped' "$st/logs/stats.log" &&
+    [ -L "$st/data/.hnc-stats-logs" ] && [ -z "$(ls -A "$st/foreign")" ]; then test_pass
+else test_fail "归档未拦截链接或未记录原因"; fi
