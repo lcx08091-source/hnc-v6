@@ -549,7 +549,7 @@ do_migrate() {
     local old=$1 new=$2 new_ip=$3 plan="$RUN/app_qos.plan" tmp
     wd_active "$old" || return $?
     wd_valid_iface "$new" && [ "$new" != "$old" ] || return 64
-    wd_bind "$new" "" || return $?
+    wd_bind "$new" "$4" || return $?
     [ "$WD_STATE" = "ACTIVE:$old" ] || return 75
     log "STATE ACTIVE:$old -> ACTIVE:$new (ip=$new_ip index=$WD_IDX), migrating"
     wd_mark core || return $?
@@ -635,8 +635,8 @@ if [ "${1:-}" = "action" ]; then
             wd_valid_iface "$1" || exit 64
             [ "$(cat "$STATE_FILE" 2>/dev/null)" = PENDING ] || exit 75
             sh "$HNC_DIR/bin/tc_manager.sh" cleanup "$1" >> "$LOG" 2>&1; exit $? ;;
-        full_init)            do_full_init "$1" "$2"           ; exit $? ;;
-        migrate)              do_migrate "$1" "$2" "$3"        ; exit $? ;;
+        full_init)            do_full_init "$1" "$2" "$3"      ; exit $? ;;
+        migrate)              do_migrate "$1" "$2" "$3" "$4"   ; exit $? ;;
         cleanup_stale_rules)  cleanup_stale_rules_daily        ; exit $? ;;
         rotate_logs)          rotate_logs_periodic             ; exit $? ;;
         capability_probe)     run_capability_probe_active "$1" ; exit $? ;;

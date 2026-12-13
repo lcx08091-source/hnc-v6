@@ -246,3 +246,13 @@ assert_contains "$(cat "$rr/actions")" 'tc_manager.restore' &&
 assert_contains "$(cat "$rr/actions")" 'set_isolation wlan2 on' && test_pass
 mock_teardown
 
+
+test_start "watchdog：初始化与迁移在动作派发后接口换代，禁止清旧口或重放新口"
+repair_setup
+repair_action full_init wlan2 192.168.43.1 4
+init=$repair_rc
+repair_action migrate wlan2 ap0 192.168.43.1 8
+assert_eq 75 "$init" && assert_eq 75 "$repair_rc" &&
+assert_eq '' "$(cat "$rr/actions")" &&
+assert_eq ACTIVE:wlan2 "$(cat "$rr/hnc_state")" && test_pass
+mock_teardown
