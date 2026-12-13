@@ -5,6 +5,8 @@
 # tc_restore_plan.sh IFACE --clients [SNAPSHOT_DIR] 输出规则与当前设备并集
 # tc_restore_plan.sh - --whitelist 仅读取配置，输出模式和可授权的非模拟 MAC。
 # tc_restore_plan.sh - --slots 仅取配置，不读取地址表，供离线保存使用。
+# tc_restore_plan.sh IFACE --repairs 输出每个已分配槽（含无激活策略的空槽）的
+# 最新事实。repair mac mid ipv4|- down up shared enabled pending target。
 # client mac ipv4|- online mid down enabled delay_or_sqm app_qos present
 # present=1 且 online=0 是明确拒绝，present=0 时仍可查实时 IPv6 邻居。
 # --clients 缺失或过期返回 3，非法表返回 1。不在失败时产生部分计划。
@@ -57,7 +59,7 @@ fi
 printf '{}\n' > "$tmp/live"
 : > "$tmp/flat"
 : > "$tmp/apps"
-if [ -z "$lookup" ] || [ "$lookup" = --clients ]; then
+if [ -z "$lookup" ] || [ "$lookup" = --clients ] || [ "$lookup" = --repairs ]; then
     stamp=0
     if ! missing "$data/devices.json"; then
         snapshot "$data/devices.json" "$tmp/live" 4194304
@@ -227,10 +229,21 @@ function device(m,    mid,d,u,rtt,jitter,loss,ip,pending,target,sqm,app) {
     app=flag(m,"app_qos",0)||apps[m]
     if (app && (rtt+jitter+loss+sqm)>0) invalid="app_conflict"
     if (invalid!="") {
-        if (lookup=="--firewall") bad()
+        if (lookup=="--firewall" || lookup=="--repairs") bad()
         print "error",m,invalid; return
     }
     mid=rule[m,"mark_id"]
+    if (lookup=="--repairs") {
+        if (mid=="" || mid=="0") return
+        if (mid!~/^[1-9][0-9]?$/ || owners[mid]!=1) bad()
+        ip=address[m]
+        if (ip=="" || refs[ip]!=1) ip="-"
+        # pending 是尚未上线的用户意图，不能把上一次未提交的内核值当作它的实现。
+        enabled=flag(m,"limit_enabled",(d+u>0))
+        if (pending) d=u=0
+        print "repair",m,mid,ip,d,u,(rtt+jitter+loss+sqm+app>0),enabled,pending,target
+        return
+    }
     if (lookup=="--firewall") {
         if ((pending || d+u==0) && rtt+jitter+loss+sqm==0) {
             # 仅单应用限速的设备可由其管理器临时分配槽，不能自造持久槽。
@@ -283,7 +296,7 @@ END {
         }
         exit 0
     }
-    if (lookup!="" && lookup!="--clients" && lookup!="--slots") {
+    if (lookup!="" && lookup!="--clients" && lookup!="--slots" && lookup!="--repairs") {
         if (owners[lookup]!=1) bad()
         print byid[lookup]
         exit 0
@@ -306,6 +319,11 @@ END {
         for (i=1;i<=count;i++) client(order[i])
         for (m in clients) if (!(m in result)) client(m)
         for (m in result) print result[m]
+        exit 0
+    }
+    if (lookup=="--repairs") {
+        if (app_error) bad()
+        for (i=1;i<=count;i++) device(order[i])
         exit 0
     }
     for (m in denied) print "blacklist",m
