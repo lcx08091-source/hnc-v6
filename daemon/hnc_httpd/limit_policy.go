@@ -463,9 +463,11 @@ type ctlStateFile struct {
 
 // limitView 发布给 /api/devices 的每设备视图。
 type limitView struct {
-	Quota     map[string]interface{} `json:"quota,omitempty"`
-	Schedule  map[string]interface{} `json:"schedule,omitempty"`
-	Effective map[string]interface{} `json:"effective"`
+	goal        limitRule
+	observation limitObservation
+	Quota       map[string]interface{} `json:"quota,omitempty"`
+	Schedule    map[string]interface{} `json:"schedule,omitempty"`
+	Effective   map[string]interface{} `json:"effective"`
 }
 
 type devObs struct {
@@ -542,6 +544,10 @@ func (c *limitCtl) load() {
 		var sf ctlStateFile
 		if json.Unmarshal(b, &sf) == nil && sf.Devices != nil {
 			for _, s := range sf.Devices {
+				// 上一进程的成功回执不能证明当前内核仍然保有规则。
+				if s != nil && appliedStatus(s.LastApplyStatus) {
+					s.resetAttempt()
+				}
 				if s != nil && s.LastSeen == 0 && s.Usage.DayKey != "" {
 					if t, perr := time.ParseInLocation("2006-01-02", s.Usage.DayKey, time.Local); perr == nil {
 						s.LastSeen = t.Unix()
@@ -778,55 +784,38 @@ func (c *limitCtl) Loop(stop <-chan struct{}) {
 	}
 }
 
-// readDevices 读 devices.json: 在线(有 IP)+ 累计计数器。
-func (c *limitCtl) readDevices() (map[string]devObs, bool) {
-	return c.readDevicesWithCache(false)
-}
-
-func (c *limitCtl) readDevicesWithCache(useCache bool) (map[string]devObs, bool) {
+// 设备是否在线与设备页使用相同的活动窗口。热点关闭、明确离线或
+// 过期的地址均不能触发限速补挂。历史计数器仍可用于增量结算。
+func (c *limitCtl) readDevices(useCache bool, now time.Time) (map[string]devObs, bool) {
 	path := filepath.Join(c.hncDir, "data", "devices.json")
-	if useCache && c != nil && c.jsonCache != nil {
+	var root map[string]interface{}
+	if useCache && c.jsonCache != nil {
 		raw, err := c.jsonCache.read(path)
 		if err != nil {
-			return map[string]devObs{}, false
+			return nil, false
 		}
-		root, ok := raw.(map[string]interface{})
-		if !ok {
-			return map[string]devObs{}, false
+		root, _ = raw.(map[string]interface{})
+	} else {
+		b, err := os.ReadFile(path)
+		if err != nil || json.Unmarshal(b, &root) != nil {
+			return nil, false
 		}
-		out := make(map[string]devObs, len(root))
-		for mac, dv := range root {
-			d, _ := dv.(map[string]interface{})
-			if d == nil {
-				continue
-			}
-			o := devObs{online: asString(d["ip"]) != ""}
-			rx, ok1 := toInt64(d["rx_bytes"])
-			tx, ok2 := toInt64(d["tx_bytes"])
-			if ok1 && ok2 {
-				o.rx, o.tx, o.hasCnt = rx, tx, true
-			}
-			out[strings.ToLower(mac)] = o
-		}
-		return out, true
 	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return map[string]devObs{}, false
+	if root == nil {
+		return nil, false
 	}
-	var m map[string]map[string]interface{}
-	if json.Unmarshal(b, &m) != nil {
-		return map[string]devObs{}, false
-	}
-	out := make(map[string]devObs, len(m))
-	for mac, d := range m {
+	inactive := hotspotExplicitlyInactive(c.hncDir)
+	out := make(map[string]devObs, len(root))
+	for mac, raw := range root {
+		d, _ := raw.(map[string]interface{})
 		if d == nil {
 			continue
 		}
-		o := devObs{online: asString(d["ip"]) != ""}
+		ip := strings.TrimSpace(asString(d["ip"]))
+		o := devObs{online: !inactive && d["online"] != false && isDeviceEntryOnline(d, ip, now.Unix(), false)}
 		rx, ok1 := toInt64(d["rx_bytes"])
 		tx, ok2 := toInt64(d["tx_bytes"])
-		if ok1 && ok2 {
+		if ok1 && ok2 && rx >= 0 && tx >= 0 {
 			o.rx, o.tx, o.hasCnt = rx, tx, true
 		}
 		out[strings.ToLower(mac)] = o
@@ -1117,11 +1106,10 @@ func (c *limitCtl) tick(now time.Time) {
 		billingDay int
 		rulesOK    bool
 	)
+	devs, devsOK = c.readDevices(useIdleCache, now)
 	if useIdleCache {
-		devs, devsOK = c.readDevicesWithCache(true)
 		billingDay, _, rulesOK = readBillingDayCached(c.hncDir, c.jsonCache)
 	} else {
-		devs, devsOK = c.readDevices()
 		obs, billingDay, rulesOK = readPolicyRules(c.hncDir)
 	}
 
@@ -1266,36 +1254,19 @@ func (c *limitCtl) tick(now time.Time) {
 				s.resetAttempt()
 				c.dirty = true
 			}
-			if (eff.Rule != s.LastDesired || eff.Rule != s.LastObserved) && c.retryAllowed(s, eff.Rule, now) {
+			// 上行降级时，同一手动目标由统一补挂逻辑负责。若时段要求刚好与
+			// 现有下行规则相同，仍需撤掉旧上行目标，避免后续补挂覆盖时段。
+			needsAction := eff.Rule != s.LastDesired || eff.Rule != s.LastObserved
+			if o.TargetUpKbit > 0 {
+				needsAction = eff.Rule != o.manualRule()
+			}
+			if needsAction && c.retryAllowed(s, eff.Rule, now) {
 				o = c.reconcile(mac, s, eff.Rule, o, devs[mac].online, now)
 			}
 		}
 
-		// HNC-04: 触发(超额) ≠ 目标(eff) ≠ 下发(apply 结果) ≠ 核验(读回)。
+		v := limitView{goal: eff.Rule, Effective: effView(eff)}
 		triggered := exceeded && eff.Reason == "quota"
-		applyState := s.LastApplyStatus
-		if applyState == "" && s.LastErr != "" {
-			applyState = actionStatusFailed
-		}
-		// HNC-04: 配置里仍是「待同步预设」时, 即使配置值已等于目标也不能算已生效。
-		if o.Pending {
-			applyState = actionStatusPendingSync
-		}
-		satisfied := rulesOK && s.LastDesired == eff.Rule && s.LastObserved == eff.Rule &&
-			(applyState == "" || applyState == actionStatusApplied || applyState == actionStatusVerified)
-		verified := satisfied && applyState == actionStatusVerified
-		pendingSync := applyState == actionStatusPendingSync
-
-		v := limitView{Effective: effView(eff)}
-		v.Effective["apply_state"] = applyState
-		v.Effective["applied"] = satisfied
-		v.Effective["verified"] = verified
-		v.Effective["pending_sync"] = pendingSync
-		v.Effective["observed"] = map[string]interface{}{
-			"down_mbps": kbitToMbps(s.LastObserved.DownKbit),
-			"up_mbps":   kbitToMbps(s.LastObserved.UpKbit),
-			"blocked":   s.LastObserved.Blocked,
-		}
 		if q != nil {
 			v.Quota = map[string]interface{}{
 				"daily_gb":         q.DailyGB,
@@ -1307,14 +1278,9 @@ func (c *limitCtl) tick(now time.Time) {
 				"used_month":       usedMon,
 				"state":            qState,
 				"exceeded_period":  period,
-				// HNC-04: applied 只在目标已满足时为真; triggered 保留原「超额且策略来源」语义。
-				"triggered":    triggered,
-				"applied":      triggered && satisfied,
-				"apply_state":  applyState,
-				"verified":     verified,
-				"pending_sync": pendingSync,
-				"billing_day":  billingDay,
-				"month_start":  ms.Unix(),
+				"triggered":        triggered,
+				"billing_day":      billingDay,
+				"month_start":      ms.Unix(),
 			}
 		}
 		if len(ws) > 0 {
@@ -1323,10 +1289,16 @@ func (c *limitCtl) tick(now time.Time) {
 				"active_window_index": eff.WindowIndex,
 			}
 		}
-		if s.LastErr != "" {
-			v.Effective["apply_error"] = s.LastErr
-		}
-		if sim {
+		if !sim {
+			st := s.LastApplyStatus
+			if st == "" && s.LastErr != "" {
+				st = actionStatusFailed
+			}
+			if appliedStatus(st) && s.LastDesired != eff.Rule {
+				st = limitStateSaved
+			}
+			v.outcome(o, rulesOK && s.Applying == nil, devs[mac].online, st, s.LastErr, s.LastApplySteps)
+		} else {
 			// applied/reason 表示「真机上会怎样」; enforced=false 表示实际什么都没下发
 			v.Effective["sim"], v.Effective["enforced"] = true, false
 			v.Effective["apply_state"] = applyStateSimulated
@@ -1513,6 +1485,16 @@ func (c *limitCtl) reconcile(mac string, s *ctlDevState, desired limitRule, obs 
 			from.DownKbit, from.UpKbit = s.LastDesired.DownKbit, s.LastDesired.UpKbit
 		}
 	}
+	if offlinePending || (obs.Pending && cur.sameLimit(desired)) {
+		// 限速规则尚未落实时不要先撤掉上一时段的封锁。
+		if cur.Blocked && !desired.Blocked {
+			target.Blocked = true
+			from.Blocked = true
+		}
+	}
+	if online && obs.TargetUpKbit > 0 && cur.sameLimit(target) && obs.TargetUpKbit != target.UpKbit {
+		from.UpKbit = obs.TargetUpKbit
+	}
 	if target != from {
 		// 先持久化手动基线、变更前的真实配置与目标。即使进程死在两次
 		// 写入之间，重启时也能区分未完成的覆盖操作和用户手动编辑。
@@ -1668,8 +1650,21 @@ func (c *limitCtl) applyViaActions(mac string, from, to limitRule) applyResult {
 		}
 		_ = setLimit()
 	case !to.Blocked && from.Blocked:
-		if err := setLimit(); err != nil {
-			break // 改速没落地就先别解封
+		if err := setLimit(); err != nil || (!from.sameLimit(to) && !appliedStatus(out.Steps["limit"])) {
+			out.Steps["block"] = actionStepPending
+			break
+		}
+		if !from.sameLimit(to) {
+			// 只有动作回执与配置读回一致才可撤掉旧封锁。待补挂和策略
+			// 尚未满足时继续断网，并保留原因供用户处理。
+			obs, _, ok := readPolicyRules(c.hncDir)
+			o := obs[mac]
+			if !ok || !o.Rule.sameLimit(to) || o.Pending || o.TargetUpKbit > 0 {
+				out.Steps["block"] = actionStepPending
+				out.Steps["limit"] = actionStatusPartial
+				firstErr = fmt.Errorf("限速尚未完整写入，暂时保留原封锁")
+				break
+			}
 		}
 		_ = run("bl_del", "block", limitActBLDel, p)
 	default:
@@ -1690,6 +1685,11 @@ func (c *limitCtl) applyViaActions(mac string, from, to limitRule) applyResult {
 		out.Status = actionStatusApplied
 	default:
 		out.Status = worst
+	}
+	// 补挂完成后可能只执行了解封；即使解封已经核验，也不能顺便
+	// 把此前仅下发的限速说成已核验。
+	if out.Status == actionStatusVerified && !to.Blocked && (to.DownKbit != 0 || to.UpKbit != 0) && out.Steps["limit"] != actionStatusVerified {
+		out.Status = actionStatusApplied
 	}
 	return out
 }
@@ -1722,7 +1722,7 @@ func (c *limitCtl) maybeAlert(mac string, s *ctlDevState, q *quotaPolicy, period
 		Ts:     now.Unix(),
 		Kind:   "device_quota",
 		MAC:    mac,
-		Detail: fmt.Sprintf("%s %s流量 %.2f GB 已超出配额 %.2f GB, 已自动%s(下个周期自动恢复)", mac, label, float64(used)/bytesPerGB, limGB, act),
+		Detail: fmt.Sprintf("%s %s流量 %.2f GB 已超出配额 %.2f GB，策略目标为%s，执行结果见设备详情", mac, label, float64(used)/bytesPerGB, limGB, act),
 		Extra: map[string]interface{}{
 			"period":      period,
 			"period_key":  key,
@@ -1738,41 +1738,6 @@ func (c *limitCtl) maybeAlert(mac string, s *ctlDevState, q *quotaPolicy, period
 	return &quotaAsyncNotif{
 		title: "HNC · 设备配额",
 		body:  a.Detail,
-	}
-}
-
-// annotateDevices 把视图字段并入 /api/devices 的每行(nil 安全)。
-// 无策略的设备按行内 rules 字段给出 effective(reason=manual|block)。
-func (c *limitCtl) annotateDevices(rows []map[string]interface{}) {
-	if c == nil {
-		return
-	}
-	c.viewMu.RLock()
-	defer c.viewMu.RUnlock()
-	for _, row := range rows {
-		mac := strings.ToLower(asString(row["mac"]))
-		if v, ok := c.view[mac]; ok {
-			row["quota"] = v.Quota
-			row["schedule"] = v.Schedule
-			row["effective"] = v.Effective
-			continue
-		}
-		row["quota"] = nil
-		row["schedule"] = nil
-		blocked := asString(row["status"]) == "blocked"
-		var dn, up float64
-		if en, _ := row["limit_enabled"].(bool); en {
-			dn, up = numOf(row["down_mbps"]), numOf(row["up_mbps"])
-		}
-		reason := "manual"
-		if blocked {
-			reason = "block"
-		}
-		eff := map[string]interface{}{"down_mbps": dn, "up_mbps": up, "blocked": blocked, "reason": reason}
-		if row["sim"] == true {
-			eff["sim"], eff["enforced"] = true, false
-		}
-		row["effective"] = eff
 	}
 }
 

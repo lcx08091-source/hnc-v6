@@ -240,9 +240,10 @@ func TestHNC04ApplyViaActionsConsumesStructured(t *testing.T) {
 			return resp[name]
 		}
 	}
+	saveSet, saveClear, saveAdd, saveDel := limitActRuleSet, limitActRuleClear, limitActBLAdd, limitActBLDel
 	limitActRuleSet, limitActRuleClear, limitActBLAdd, limitActBLDel = mk("rule_set"), mk("rule_clear"), mk("bl_add"), mk("bl_del")
 	defer func() {
-		limitActRuleSet, limitActRuleClear, limitActBLAdd, limitActBLDel = actionRuleSet, actionRuleClear, actionBLAdd, actionBLDel
+		limitActRuleSet, limitActRuleClear, limitActBLAdd, limitActBLDel = saveSet, saveClear, saveAdd, saveDel
 	}()
 
 	// 1) ok=true 但只完成一部分 → partial + 错误, 不能当成功
@@ -298,7 +299,8 @@ func TestHNC04ApplyViaActionsConsumesStructured(t *testing.T) {
 		t.Fatalf("封锁失败后不得继续改速: %v", order)
 	}
 
-	// 6) 要解封: 先改速再解封
+	// 6) 要解封: 先改速再解封。成功替身也提供改速后的配置，供解封前读取。
+	writeFileT(t, filepath.Join(dir, "data", "rules.json"), `{"devices":{"`+tMAC+`":{"limit_enabled":true,"down_mbps":2}},"blacklist":["`+tMAC+`"]}`)
 	order = nil
 	resp["rule_set"] = actionResp{OK: true, Status: actionStatusApplied}
 	resp["bl_del"] = actionResp{OK: true, Status: actionStatusVerified}
