@@ -851,10 +851,20 @@ tc_v6_rows() {
 # 导出设备实际 police 规则。表头和哈希桶不计作规则。任一优先级混入
 # 未标记的普通 filter、不同协议、不同高位掩码或非源地址匹配即拒绝整组删除。
 tc_police_rows() {
-    local cid=$1 marker=$2 dump=$3 known=""
+    local cid=$1 marker=$2 dump=$3 dir=${2%/*} source=/dev/null bytes
     case "$cid" in [2-9]|[1-9][0-9]|100) ;; *) return 1 ;; esac
-    if [ -f "$marker" ]; then known=$(cat "$marker") || return 1; fi
-    printf '%s\n' "$dump" | awk -v cid="$cid" -v known="$known" '
+    # 厂商 awk 可能拒绝 -v 参数中的换行。单独读凭据文件，不能把文件中的
+    # 内容解析成内核输出。即使有 fw 陪伴，异常目录或不可信凭据也拒绝。
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ -x "$dir" ] && tc_regular_or_missing "$marker" || return 1
+    if [ -f "$marker" ]; then
+        [ -r "$marker" ] && bytes=$(stat -c %s "$marker" 2>/dev/null) && [ "$bytes" -le 4096 ] || return 1
+        # 部分 awk 读到 NUL 会截断余下内容，使损坏行伪装成有效凭据。
+        if [ "$bytes" -gt 0 ]; then
+            [ "$(LC_ALL=C tr -d '\000' < "$marker" | wc -c)" -eq "$bytes" ] || return 1
+        fi
+        source=$marker
+    fi
+    printf '%s\n' "$dump" | awk -v cid="$cid" '
         function slots(base) {
             group[base+cid]=base; group[base+5000+cid]=base
             group[base+6000+cid]=base; group[base+7000+cid]=base
@@ -874,11 +884,17 @@ tc_police_rows() {
             else {bad=1;return}
             row=p " " proto " " kind
             rows[++count]=row " " key " " rate
-            if(kind=="u32" && !index("\n" known "\n","\n" row "\n"))require[group[p]]=1
+            if(kind=="u32" && !(row in known))require[group[p]]=1
         }
         BEGIN {
             slots(300);slots(20000)
+            for(v in slot)allowed[v " " slot[v]]=1
             sig=sprintf("0x%x0000/0xff0000",128+(cid==100 ? 1 : cid))
+        }
+        FILENAME!="-"{
+            if(!($0 in allowed))bad=1
+            else known[$0]=1
+            next
         }
         $1=="filter" {
             finish()
@@ -914,7 +930,7 @@ tc_police_rows() {
             for(g in require)if(!fw[g])bad=1
             if(bad)exit 2
             for(i=1;i<=count;i++)print rows[i]
-        }'
+        }' "$source" -
 }
 
 tc_ingress_rules() {
