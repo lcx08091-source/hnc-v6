@@ -86,7 +86,7 @@ func TestCTFeedSubscription620(t *testing.T) {
 }
 
 func TestUsageDeviceViewsRotate620(t *testing.T) {
-	for _, kind := range []string{"reset", "replace", "stopped"} {
+	for _, kind := range []string{"reset", "replace", "stopped", "offline", "partial"} {
 		t.Run(kind, func(t *testing.T) {
 			dir, s, now, set := usageSessionFixture(t)
 			writeFileT(t, filepath.Join(dir, "data/rules.json"), `{"devices":{},"blacklist":[]}`)
@@ -105,12 +105,42 @@ func TestUsageDeviceViewsRotate620(t *testing.T) {
 				if code != 200 || !ok || len(items) != 1 {
 					t.Fatalf("devices %d %+v", code, items)
 				}
+				if items[0]["online"] == false {
+					for _, name := range []string{"live_call", "live_apps", "fg"} {
+						if _, ok := items[0][name]; ok {
+							t.Errorf("离线设备仍有实时字段 %s", name)
+						}
+					}
+				}
 				return items[0]["traffic_type"].(trafficType).Type
 			}
 			if got := read(); got != ttVoice {
 				t.Fatalf("应先观察到通话，实际 %q", got)
 			}
+			e := newVectorExpressEngine(s)
+			e.dpEnabledFn = func(string) bool { return false }
+			defer e.WaitDataplaneIdle()
+			hasVoice := func() bool {
+				for _, sig := range e.collectLiveSignals(time.Now()) {
+					if sig.MAC == period620Dev && sig.TrafficType == ttVoice {
+						return true
+					}
+				}
+				return false
+			}
+			if !hasVoice() {
+				t.Fatal("护航初始缺少语音类型")
+			}
 			switch kind {
+			case "offline":
+				writeFileT(t, filepath.Join(dir, "data/devices.json"), `{"`+period620Dev+`":{"ip":"`+usageIP+`","online":false,"live_apps":[{}],"live_call":{},"fg":{}}}`)
+				if got := read(); got != ttUnknown {
+					t.Errorf("离线设备仍展示实时语音 %q", got)
+				}
+				if hasVoice() {
+					t.Error("护航续用已离线设备的语音观测")
+				}
+				return
 			case "reset":
 				set(usageSessionB, "")
 			case "replace":
@@ -120,12 +150,18 @@ func TestUsageDeviceViewsRotate620(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if kind != "partial" && hasVoice() {
+				t.Error("热点切换后下一轮计量前，护航仍续用语音观测")
+			}
 			ctState.mu.Lock()
 			ctState.snap = &ctSnapshot{at: time.Now(), readable: true, partial: true, acct: true}
 			ctState.mu.Unlock()
 			s.appUsageTick(now.Add(10 * time.Second))
+			if hasVoice() {
+				t.Error("连接表失效时仍用历史流类型续期")
+			}
 			if got := read(); got != ttUnknown {
-				t.Errorf("采集换代且连接表不完整时仍展示旧信号 %q", got)
+				t.Errorf("连接表不完整时仍展示旧信号 %q", got)
 			}
 		})
 	}

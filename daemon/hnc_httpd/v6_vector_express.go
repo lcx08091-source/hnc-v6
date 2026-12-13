@@ -3,7 +3,7 @@
 //
 // 核心机制:
 //   1. 常态零干预: 所有设备（含未知设备与随机 MAC 设备）100% 满速无干预, 保持硬件加速/快路径。
-//   2. 自动识别 + 防 P2P 误判: 复用 flow_shape.go / fg_model.go / liveCallsByMAC 识别游戏或实时音视频会议,
+//   2. 自动识别 + 防 P2P 误判: 复用 flow_shape.go / fg_model.go / 通话观测 识别游戏或实时音视频会议,
 //      同时校验该设备当前外网并发目的 IP 数 <= max_concurrent_dst_ips (默认 48), 精准排除 BT/P2P 种子下载!
 //   3. 救护车通道: 激活跨设备 prio 0 浅驻留 fq_codel (target 2ms / interval 40ms), 背景总池上限温和收至 85%;
 //      对局或会议结束后保持 60s 防重开抖动, 随后自动恢复 100% 常规满速与硬件加速。
@@ -242,17 +242,16 @@ func (e *vectorExpressEngine) collectLiveSignals(now time.Time) []VectorExpressD
 	if e.srv == nil {
 		return nil
 	}
+	session := dpiSession(e.srv.hncDir)
 	ipsBy := e.srv.deviceIPsByMAC()
-	owner := make(map[string]string)
-	for mac, ips := range ipsBy {
-		for _, ip := range ips {
-			owner[ip] = mac
-		}
-	}
-
+	owner := liveAddressOwners(ipsBy)
+	var callNow map[string]liveCall
 	// 统计每台设备当前外网并发目的 IP 数（排除局域网通讯, 精准识别 P2P/BT 洪流）
 	dstSets := make(map[string]map[string]bool)
 	sn := conntrackSnapshot()
+	if needLiveCallScan(e.srv.hncDir, session, sn) {
+		callNow = make(map[string]liveCall)
+	}
 	if sn != nil && sn.readable {
 		for _, ent := range sn.entries {
 			mac := owner[ent.Src]
@@ -268,29 +267,33 @@ func (e *vectorExpressEngine) collectLiveSignals(now time.Time) []VectorExpressD
 				dstSets[mac] = s
 			}
 			s[ent.Dst] = true
+			// 不依赖设备页轮询。复用本轮已读取的连接表，不为护航加载应用和指纹文件。
+			if callNow != nil && ent.Acct && ent.Proto == "udp" && !callExcludedPorts[ent.Dport] {
+				k := ent.key()
+				addLiveCall(callNow, mac, ent, sn.upBps[k], sn.dnBps[k], nil, nil)
+			}
 		}
 	}
 
-	tts := trafficTypesByMAC()
-	fgs := fgViewsByMAC(now)
-	calls := liveCallsByMAC()
+	tts, fgs, _ := e.srv.currentUsageViews(now)
+	liveAppState.mu.Lock()
+	if session != dpiSession(e.srv.hncDir) {
+		session = ""
+		tts, fgs = nil, nil
+	}
+	var calls map[string]map[string]interface{}
+	if bindLiveSnapshotLocked(e.srv.hncDir, session, sn) {
+		// 定时器提供的是开始时间，新读出的快照可以比该时间晚。
+		if readAt := time.Now(); readAt.After(now) {
+			now = readAt
+		}
+		calls = observeLiveCallsLocked(sn, now, owner, callNow, false)
+	}
+	liveAppState.mu.Unlock()
 
-	macSet := make(map[string]bool)
-	for m := range ipsBy {
-		macSet[m] = true
-	}
-	for m := range tts {
-		macSet[m] = true
-	}
-	for m := range fgs {
-		macSet[m] = true
-	}
-	for m := range calls {
-		macSet[m] = true
-	}
-
-	out := make([]VectorExpressDeviceSignal, 0, len(macSet))
-	for mac := range macSet {
+	// 已离线或丢失地址归属的旧观测不构成新的在线证据。
+	out := make([]VectorExpressDeviceSignal, 0, len(ipsBy))
+	for mac := range ipsBy {
 		sig := VectorExpressDeviceSignal{
 			MAC:          mac,
 			ActiveDstIPs: len(dstSets[mac]),

@@ -309,6 +309,8 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 	sn := conntrackSnapshot()
 	// 缺页或无计数的非空表不能表示连接已消失，保留上次完整基线和事件。
 	if !sn.readable || sn.partial || sn.err != "" || len(sn.entries) != 0 && !sn.acct {
+		// 只撤销依赖本轮的实时展示和护航信号，完整基线仍可在恢复后继续差分。
+		publishedUsage.Store(nil)
 		return 0
 	}
 	owner := map[string]string{}

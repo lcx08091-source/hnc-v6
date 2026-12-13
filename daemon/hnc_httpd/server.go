@@ -601,8 +601,7 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 	// v5.13: dpid 被动设备识别(DHCP/mDNS/域名指纹) → 设备卡的系统/品牌/类型
 	dpiIdent := s.dpiIdentByMAC()
 	// v5.14: 「正在用」—— conntrack 实时速率按应用平滑后的结果
-	liveApps := s.liveAppsByMAC()
-	liveCalls := liveCallsByMAC() // v5.16: 通话检测(连接表)
+	liveApps, liveCalls := s.liveAppsAndCallsByMAC()
 	// 同一采样窗口的流形态、前台和 VPN 推断，失效时仍保留设备与历史用量。
 	trafficTypes, fgViews, vpnVerdicts := s.currentUsageViews(time.Now())
 
@@ -675,8 +674,12 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 		merged := map[string]interface{}{
 			"mac": mac,
 		}
-		// 复制 devices.json 所有字段
+		// 实时推断须由本轮采集提供，旧设备文件不能恢复已经撤下的标签。
 		for k, v := range dev {
+			switch k {
+			case "live_apps", "live_call", "dpi_apps", "fg":
+				continue
+			}
 			merged[k] = v
 		}
 		// v5.30 T1b: 存量 devices.json 里的 "null" 之类垃圾名当作没有名字
@@ -724,21 +727,21 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 		if apps := dpiApps[macKey]; len(apps) > 0 {
 			merged["dpi_apps"] = apps
 		}
-		if la := liveApps[macKey]; len(la) > 0 {
+		if la := liveApps[macKey]; online && len(la) > 0 {
 			merged["live_apps"] = la
 		}
-		if lc := liveCalls[macKey]; lc != nil {
+		if lc := liveCalls[macKey]; online && lc != nil {
 			merged["live_call"] = lc
 		}
-		if fv, ok := fgViews[macKey]; ok {
+		if fv, ok := fgViews[macKey]; online && ok {
 			merged["fg"] = fv
 		}
-		if v, ok := vpnVerdicts[macKey]; ok {
+		if v, ok := vpnVerdicts[macKey]; online && ok {
 			merged["vpn"] = v
 		} else {
 			merged["vpn"] = vpnVerdict{Level: "none", WindowSec: int(identVPNWindow / time.Second)}
 		}
-		if tt, ok := trafficTypes[macKey]; ok {
+		if tt, ok := trafficTypes[macKey]; online && ok {
 			merged["traffic_type"] = tt
 		} else {
 			merged["traffic_type"] = trafficType{Type: ttUnknown, Label: trafficTypeLabels[ttUnknown]}

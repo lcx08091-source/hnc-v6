@@ -505,7 +505,7 @@ func TestFgAPIShapes(t *testing.T) {
 		_ = os.MkdirAll(filepath.Join(dir, sub), 0o755)
 	}
 	t.Setenv("HNC_CONNTRACK_PATH", filepath.Join(dir, "no_conntrack"))
-	_ = os.WriteFile(filepath.Join(dir, "data", "devices.json"), []byte(`{"`+fgMAC+`":{"ip":"192.168.43.10","last_seen":1},"aa:bb:cc:00:00:32":{"ip":"192.168.43.11"}}`), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "data", "devices.json"), []byte(fmt.Sprintf(`{"%s":{"ip":"192.168.43.10","last_seen":%d,"online":true},"aa:bb:cc:00:00:32":{"ip":"192.168.43.11"}}`, fgMAC, time.Now().Unix())), 0o644)
 
 	now := time.Now()
 	b := newFgTB(t, now.Add(-2*time.Minute))
@@ -536,6 +536,9 @@ func TestFgAPIShapes(t *testing.T) {
 		fg, ok := dv["fg"].(map[string]interface{})
 		switch dv["mac"] {
 		case fgMAC:
+			if dv["online"] != true {
+				t.Fatalf("提供前台观测的设备必须在线: %v", dv)
+			}
 			if !ok {
 				t.Fatalf("fg missing: %v", dv)
 			}
