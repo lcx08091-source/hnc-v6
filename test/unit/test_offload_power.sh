@@ -180,3 +180,14 @@ rc=$?
 [ "$rc" != 0 ] && [ "$(cat "$D/setting")" = null ] && [ "$(cat "$node")" = unknown ] &&
     [ -s "$D/run/mtk_hwnat.state" ] && echo 0 > "$node" && og_run restore_stop &&
     [ "$(cat "$node")" = 1 ] && test_pass || test_fail "覆盖了非自有修改或恢复记录丢失"
+
+test_start "IPC 回报成功但配额记录仍存在时不得完成恢复"
+og_seed
+og_mock_ipc
+echo "模拟未归还的配额" > "$D/run/offload_quota.state"
+og_run restore_stop
+rc=$?
+[ "$rc" != 0 ] && [ -s "$D/run/offload_quota.state" ] && [ -f "$D/run/offload_guard.ipc" ] &&
+    mv "$D/run/offload_quota.state" "$D/recovered" &&
+    og_run restore_stop && [ ! -f "$D/run/offload_guard.ipc" ] &&
+    test_pass || test_fail "守卫忽略了未归还的配额"

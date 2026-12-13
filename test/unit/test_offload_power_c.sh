@@ -9,7 +9,7 @@ elif ! mkdir -p "$_power_c_tmp"; then
     test_fail "创建临时目录失败"
 elif ! _power_c_log=$(cc -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -pthread \
         "$_power_c_src/test/test_offload_power.c" "$_power_c_src/offload/adapter.c" \
-        "$_power_c_src/offload/adapter_null.c" -o "$_power_c_tmp/test" 2>&1); then
+        "$_power_c_src/offload/adapter_null.c" "$_power_c_src/offload/quota_journal.c" -o "$_power_c_tmp/test" 2>&1); then
     test_fail "$_power_c_log"
 elif _power_c_log=$(cd "$_power_c_tmp" && ./test 2>&1); then
     test_pass

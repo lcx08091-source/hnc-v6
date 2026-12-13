@@ -1167,11 +1167,24 @@ offload_err_t hnc_scheduler_force_disable_global(void)
     return e;
 }
 
+static int quota_recovery_pending(void)
+{
+    const char *root = getenv("HNC_DIR");
+    if (!root || !*root) root = "/data/local/hnc";
+    char path[512];
+    int n = snprintf(path, sizeof(path), "%s/run/offload_quota.state", root);
+    if (n < 0 || (size_t)n >= sizeof(path)) return 1;
+    return access(path, F_OK) == 0 || errno != ENOENT;
+}
+
 offload_err_t hnc_scheduler_force_restore_global(void)
 {
     if (!sched.initialized) return OFFLOAD_EINTERNAL;
 
+    /* 上一次进程可能在有未恢复配额时退出，关热点也需允许补探。 */
+    int pending = quota_recovery_pending();
     pthread_mutex_lock(&sched.lock);
+    if (pending) promote_adapter_locked();
     if (sched.adapter == NULL || sched.adapter->restore_global == NULL) {
         pthread_mutex_unlock(&sched.lock);
         return OFFLOAD_ENOTSUP;
@@ -1182,6 +1195,7 @@ offload_err_t hnc_scheduler_force_restore_global(void)
     sched.eempty_fast_credits   = 0;
     offload_err_t e = sched.adapter->restore_global();
     pthread_mutex_unlock(&sched.lock);
+    if ((e == OFFLOAD_OK || e == OFFLOAD_EEMPTY) && quota_recovery_pending()) return OFFLOAD_EAGAIN;
     return e;
 }
 
