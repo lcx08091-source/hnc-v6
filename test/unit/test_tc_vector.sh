@@ -183,3 +183,76 @@ for old in migrate allocated partial reject noop; do
     else test_fail '误删设备或残缺签名的同槽类'; fi
     mock_teardown
 done
+# 旧掩码忽略 0x00800000 设备有效位，导致已标记设备绕过后续 u32 限速。
+ve_seed_old8010() {
+    tc_vector_env
+    ve_run wlan2 on 85
+    for _vdev in wlan2 ifb0; do
+        sed -i 's@0x01000000/0x03800000@0x01000000/0x03000000@g' "$HNC_DIR/tc-$_vdev.filters"
+    done
+    : > "$MOCK_LOG"
+}
+ve_count_sig() {
+    [ "$(grep -c "handle 0x01000000/0x0$2 classid 1:8010$" "$HNC_DIR/tc-$1.filters")" = 2 ] &&
+        [ "$(grep -c 'classid 1:8010$' "$HNC_DIR/tc-$1.filters")" = 2 ]
+}
+for family in both v4 v6; do
+    test_start "Vector：$family 旧 1:8010 FW 仅迁移历史掩码，保留原类与其他设备"
+    ve_seed_old8010
+    if [ "$family" = v4 ]; then sed -i '/pref 5/s/03000000/03800000/' "$HNC_DIR/tc-wlan2.filters"; fi
+    if [ "$family" = v6 ]; then sed -i '/pref 4/s/03000000/03800000/' "$HNC_DIR/tc-wlan2.filters"; fi
+    echo 'filter protocol all pref 1 fw chain 0 handle 0x850000/0xff0000 classid 1:5' >> "$HNC_DIR/tc-wlan2.filters"
+    ve_run wlan2 on 85
+    if ve_result 0 full && ve_count_sig wlan2 3800000 && ve_count_sig ifb0 3800000 &&
+        grep -q 'classid 1:5$' "$HNC_DIR/tc-wlan2.filters" &&
+        ! grep -Eq 'tc\|(class|qdisc) (add|change|del|replace)' "$MOCK_LOG"; then
+        : > "$MOCK_LOG"
+        ve_run wlan2 on 85
+        if ve_result 0 full && ve_no_write; then test_pass; else test_fail '迁移后仍反复重写'; fi
+    else test_fail '旧掩码未精准替换'; fi
+    mock_teardown
+done
+
+for fault in add_reject add_ignored del_ignored; do
+    test_start "Vector：旧掩码迁移时 $fault，双向均恢复旧签名"
+    ve_seed_old8010
+    case "$fault" in
+        add_reject) echo 'filter add .*prio 5 handle 0x01000000/0x03800000' > "$HNC_DIR/tc-ifb0.reject" ;;
+        add_ignored) echo 'filter add .*prio 5 handle 0x01000000/0x03800000' > "$HNC_DIR/tc-ifb0.noop" ;;
+        del_ignored) echo 'filter del .*prio 4 handle 0x01000000/0x03000000' > "$HNC_DIR/tc-ifb0.noop" ;;
+    esac
+    ve_run wlan2 on 85
+    if [ "$ve_rc" = 14 ] && grep -qx 'VECTOR_ROLLBACK=verified' "$HNC_DIR/result" &&
+        ve_count_sig wlan2 3000000 && ve_count_sig ifb0 3000000; then test_pass
+    else test_fail '部分迁移后未回到原掩码或误报成功'; fi
+    mock_teardown
+done
+
+test_start "Vector：精确撤销 1:8010 旧掩码，不能先升级再清理"
+ve_seed_old8010
+ve_run wlan2 off
+if ve_result 0 off && ve_check_off wlan2 && ve_check_off ifb0 &&
+    ! grep -Eq 'tc\|filter add ' "$MOCK_LOG"; then test_pass
+else test_fail '撤销遗漏或误挂'; fi
+mock_teardown
+
+for fault in wrong_chain foreign_bpf another_first skip_sw no_redirect_action; do
+    test_start "Vector：$fault 不能确认 clsact 第一优先级及后续 IFB 导流，按下行降级"
+    tc_vector_env
+    cat > "$HNC_DIR/tc-wlan2.ingress" <<'TC'
+filter protocol all pref 1 bpf chain 0 handle 0x1 hnc_clsact direct-action not_in_hw id 1
+filter protocol all pref 2 matchall chain 0 handle 0x1
+   action order 1: mirred (Egress Redirect to device ifb0) stolen
+TC
+    case "$fault" in
+        wrong_chain) sed -i '/pref 2/s/chain 0/chain 1/' "$HNC_DIR/tc-wlan2.ingress" ;;
+        foreign_bpf) sed -i 's/hnc_clsact/not_hnc_clsact/' "$HNC_DIR/tc-wlan2.ingress" ;;
+        another_first) sed -i '1a\filter protocol all pref 1 matchall chain 0 handle 0x2' "$HNC_DIR/tc-wlan2.ingress" ;;
+        skip_sw) sed -i '/pref 2/s/$/ skip_sw/' "$HNC_DIR/tc-wlan2.ingress" ;;
+        no_redirect_action) sed -i 's/action order 1:/action order 2:/' "$HNC_DIR/tc-wlan2.ingress" ;;
+    esac
+    ve_run wlan2 on 85
+    if ve_result 8 down_only && ve_check_off ifb0; then test_pass
+    else test_fail "入口冲突仍号称双向"; fi
+    mock_teardown
+done

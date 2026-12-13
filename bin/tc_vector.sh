@@ -1,9 +1,13 @@
 #!/system/bin/sh
 # 仅由 tc_manager 在 tc_action.lock 内调用。对每个方向先读取完整状态，
 # 全部预检后再写；背景池最后收窄。读回不符按旧快照补偿，不删除整组 pref。
-VE_SIG=0x01000000/0x03000000
+# 只收没有设备有效位的 Tier 1 标记；0x00800000 置位时必须继续设备分类。
+# 仅改变 TC 的匹配掩码，mangle 和 clsact 的打标协议不变。
+VE_SIG=0x01000000/0x03800000
+VE_OLD_SIG=0x01000000/0x03000000
 
 # 输出 idx 根ceil 背景rate 背景ceil 背景prio 特快rate 特快ceil 叶子 协议4 协议6 旧协议4。
+# 旧掩码在相应协议前加 old.，确保两个方向、两族都能独立迁移或恢复。
 # 速率均为整数 kbit/s，缺少类/叶子/过滤器用 0 或 - 表示，绝不以默认 1G 推断根。
 ve_read() {
     local dev=$1 idx own=0 marker classes leaves filters out
@@ -75,17 +79,18 @@ ve_read() {
                 if($i=="classid"||$i=="flowid")flow=$(i+1)
             }
             gsub(/0x0+/,"0x",h)
-            hit=(h=="0x1000000/0x3000000")
-            if(flow=="1:10" && !hit)other10=1
+            previous=(h=="0x1000000/0x3000000")
+            hit=(previous || h=="0x1000000/0x3800000")
+            if(flow=="1:10" && !previous)other10=1
             if(pref!=4 && pref!=5 && flow!="1:8010" && !(pref==2 && hit))next
             slot=1
             if(!fw || chain!=0 || / (action|police|indev) /){bad=1; next}
             if(h=="" && flow=="")next
             if(!hit){bad=1; next}
-            if(pref==4 && pr~/^(ip|all)$/ && flow=="1:8010" && v4=="-")v4=pr
-            else if(pref==5 && pr=="ipv6" && flow=="1:8010" && v6=="-")v6=pr
-            else if(pref==2 && pr~/^(ip|all)$/ && flow=="1:10" && old=="-")old=pr
-            else if(pref==4 && pr=="ipv6" && flow=="1:10" && !old6)old6=1
+            if(pref==4 && pr~/^(ip|all)$/ && flow=="1:8010" && v4=="-")v4=(previous?"old.":"") pr
+            else if(pref==5 && pr=="ipv6" && flow=="1:8010" && v6=="-")v6=(previous?"old.":"") pr
+            else if(pref==2 && pr~/^(ip|all)$/ && flow=="1:10" && previous && old=="-")old=pr
+            else if(pref==4 && pr=="ipv6" && flow=="1:10" && previous && !old6)old6=1
             else bad=1
             next
         }
@@ -105,11 +110,42 @@ ve_guard() {
 }
 
 ve_fw() {
-    local op=$1 dev=$2 proto=$3 pref=$4 cid=$5
+    local op=$1 dev=$2 proto=$3 pref=$4 cid=$5 sig=$VE_SIG
+    case "$cid:$proto" in
+        10:*|8010:old.*) sig=$VE_OLD_SIG; proto=${proto#old.} ;;
+    esac
+    case "$proto" in ip|ipv6|all) ;; *) return 1 ;; esac
     if [ "$op" = add ]; then
-        tc filter add dev "$dev" parent 1: protocol "$proto" prio "$pref" handle "$VE_SIG" fw flowid "1:$cid"
+        tc filter add dev "$dev" parent 1: protocol "$proto" prio "$pref" handle "$sig" fw flowid "1:$cid"
     else
-        tc filter del dev "$dev" parent 1: protocol "$proto" prio "$pref" handle "$VE_SIG" fw
+        tc filter del dev "$dev" parent 1: protocol "$proto" prio "$pref" handle "$sig" fw
+    fi
+}
+
+# fw 在同一优先级不允许混用掩码。只在精确删除并确认该槽已空后安装新规则。
+# 回滚使用快照中的原协议及原掩码，绝不按 pref 清整个分类器。
+ve_fw_update() {
+    local dev=$1 idx=$2 pref=$3 from=$4 target=$5 now
+    if [ "$target" = either ]; then
+        case "$from" in
+            all|ip) return 0 ;;
+            old.all|old.ip) target=${from#old.} ;;
+        esac
+    fi
+    [ "$target" != "$from" ] || return 0
+    if [ "$from" != - ]; then
+        ve_guard "$dev" "$idx" && ve_fw del "$dev" "$from" "$pref" 8010 || return 1
+        [ "$target" != - ] || return 0
+        now=$(ve_read "$dev") || return 1
+        set -- $now
+        [ "$#" = 11 ] || return 1
+        case "$pref" in 4) [ "$9" = - ] || return 1 ;; 5) [ "${10}" = - ] || return 1 ;; esac
+    fi
+    ve_guard "$dev" "$idx" || return 1
+    if [ "$target" = either ]; then
+        ve_fw add "$dev" all "$pref" 8010 2>/dev/null || ve_fw add "$dev" ip "$pref" 8010
+    else
+        ve_fw add "$dev" "$target" "$pref" 8010
     fi
 }
 
@@ -191,7 +227,7 @@ ve_match() {
     set -- $got
     [ "$#" = 11 ] || return 1
     leaf=$8; proto=$9
-    [ "$leaf" != - ] && [ "$proto" != - ] &&
+    [ "$leaf" != - ] && { [ "$proto" = all ] || [ "$proto" = ip ]; } &&
         [ "$got" = "${want% best either ipv6 -} $leaf $proto ipv6 -" ]
 }
 
@@ -248,20 +284,8 @@ ve_apply() {
         fi
     fi
     if [ "$8" != - ] && [ "$leaf" = - ]; then ve_leaf "$dev" "$8" || return 1; fi
-    if [ "$9" = - ]; then
-        [ "$proto" = - ] || ve_fw del "$dev" "$proto" 4 8010 || return 1
-    elif [ "$proto" = - ]; then
-        if [ "$9" = either ]; then
-            ve_fw add "$dev" all 4 8010 2>/dev/null || ve_fw add "$dev" ip 4 8010 || return 1
-        else
-            ve_fw add "$dev" "$9" 4 8010 || return 1
-        fi
-    fi
-    if [ "${10}" = - ]; then
-        [ "$v6" = - ] || ve_fw del "$dev" ipv6 5 8010 || return 1
-    elif [ "$v6" = - ]; then
-        ve_fw add "$dev" ipv6 5 8010 || return 1
-    fi
+    ve_fw_update "$dev" "$idx" 4 "$proto" "$9" &&
+        ve_fw_update "$dev" "$idx" 5 "$v6" "${10}" || return 1
     if [ "$6" = 0 ] && [ "$rate" != 0 ]; then
         # 不先删叶子，class 删除失败时原叶子必须仍可使用。
         now=$(ve_read "$dev") && ve_guard "$dev" "$idx" || return 1
@@ -313,16 +337,40 @@ ve_uint() {
 # IFB 先于 PREROUTING/FORWARD，普通 iptables 打标赶不上这一方向。
 # 只有经核实的 clsact ingress 先对实时流量打标、随后再导流，fw 才可匹配。
 ve_up_ready() {
-    local dev=$1 dump first idx
-    idx=$(tc_ifindex "$dev") && tc_ifb_path_ready "$dev" || return 1
+    local dev=$1 dump first idx ifbidx last=2 guard="$HNC_DIR/bin/hnc_offload_guard.sh"
+    [ -s "$guard" ] && [ ! -L "$guard" ] || return 1
+    idx=$(tc_ifindex "$dev") && ifbidx=$(tc_ifindex "$IFB_IFACE") &&
+        tc_ifb_path_ready "$dev" || return 1
     dump=$(tc_ingress_dump "$dev") && first=$(tc_read_mirred "$dump" 2) || return 1
     case "$first" in
         'all matchall') ;;
-        'ip u32') [ "$(tc_read_mirred "$dump" 3)" = 'ipv6 u32' ] || return 1 ;;
+        'ip u32') [ "$(tc_read_mirred "$dump" 3)" = 'ipv6 u32' ] || return 1; last=3 ;;
         *) return 1 ;;
     esac
-    sh "$HNC_DIR/bin/hnc_offload_guard.sh" clsact_verify "$dev" >/dev/null &&
-        [ "$(tc_ifindex "$dev")" = "$idx" ]
+    # ctl 以 netlink 校验真实程序、map 和代次。文本读回额外排除导流前的
+    # 外部动作、非零链和 skip_sw；部分 Android tc 不显示 BPF 的扩展字段。
+    printf '%s\n' "$dump" | awk -v last="$last" '
+        $1=="filter"{
+            p=h=proto=kind=""; chain=0
+            for(i=2;i<=NF;i++){
+                if($i=="pref" || $i=="prio")p=$(i+1)
+                if($i=="protocol")proto=$(i+1)
+                if($i=="chain")chain=$(i+1)
+                if($i=="handle")h=tolower($(i+1))
+                if($i=="bpf")kind=$i
+            }
+            if(p!~/^[1-9][0-9]*$/)exit 1
+            if(p==1){
+                if(proto!="all" || kind!="bpf")exit 1
+                if(h!="" && (h!~/^(0x0*)?1$/ || ++bpf>1 ||
+                    (/ direct-action( |$)/ && !/ hnc_clsact direct-action( |$)/)))exit 1
+            }
+        }
+        p<=last && (chain!=0 || /(^|[[:space:]])skip_sw([[:space:]]|$)/){exit 1}
+        p<=last && /action order/ && (p==1 || !/action order 1: mirred/){exit 1}
+    ' || return 1
+    sh "$guard" clsact_verify "$dev" >/dev/null &&
+        [ "$(tc_ifindex "$dev")" = "$idx" ] && [ "$(tc_ifindex "$IFB_IFACE")" = "$ifbidx" ]
 }
 
 set_vector_express() {
