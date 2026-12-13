@@ -176,6 +176,42 @@ if stats620_rejected sample && grep -qx "$mid" "$marker" &&
     grep -Fq '"rx":41,"tx":14' "$raw"; then test_pass
 else test_fail "归档虽跳过仍推进了日期，或解除故障后未恢复"; fi
 
+for change in advance deferred unexpected; do
+    test_start "落盘前第二次读取时钟高水位的处理 ($change)"
+    stats620_seed
+    clock="$st/bin/hnc_clock.sh"
+    case "$change" in
+        advance)
+            # 保留真实的首轮和第二轮校验，在两者之间模拟另一个进程推进高水位。
+            cat >> "$clock" <<'ADVANCE'
+hnc_clock_jump() {
+    echo "$(($2+1800))" > "$HNC_DIR/data/clock_hwm"
+    return 1
+}
+ADVANCE
+            ;;
+        deferred) echo 'hnc_clock_note() { return 2; }' >> "$clock" ;;
+        unexpected) echo 'hnc_clock_note() { return 41; }' >> "$clock" ;;
+    esac
+    if [ "$change" = deferred ]; then
+        if stats620_call sample && grep -Fq '"rx":41,"tx":14' "$raw" &&
+            grep -qx "$today" "$marker" && grep -q 'clock_hwm' "$st/logs/stats.log"; then test_pass
+        else test_fail "高水位待写时没有日志或误拒了可信样本"; fi
+    elif stats620_rejected sample && [ ! -e "$marker" ] && [ ! -e "$raw" ] &&
+        { [ "$change" != advance ] || [ "$(cat "$st/data/clock_hwm")" -gt "$now" ]; }; then test_pass
+    else test_fail "第二次校验已失败却仍提交了日期或样本"; fi
+done
+
+test_start "旧 PID 临时文件不再参与时钟发布或阻塞采样"
+stats620_seed
+cat >> "$st/hooks" <<'OLD_FILE'
+mkdir "$HNC_DIR/data/clock_hwm.tmp.$$" || exit 1
+echo "$$" > "$HNC_DIR/old-pid"
+OLD_FILE
+if stats620_call sample && [ -d "$st/data/clock_hwm.tmp.$(cat "$st/old-pid")" ] &&
+    grep -Fq '"rx":41,"tx":14' "$raw" && grep -qx "$today" "$marker"; then test_pass
+else test_fail "废弃临时文件被接管或阻塞了新写入器"; fi
+
 for len in 64 65; do
     test_start "采样和归档与时钟辅助共用 64 字节高水位上限 ($len)"
     stats620_seed

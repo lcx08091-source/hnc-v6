@@ -68,8 +68,7 @@ trap _sample_cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' HUP TERM
 _stats_prepare && _stats_file "$MARKER" 32 && _stats_file "$DEVICES_FLAT" 4194304 &&
-    _stats_file "$HNC_DIR/run/clock.stats_sample" 64 &&
-    _stats_file "$HNC_DIR/data/clock_hwm.tmp.$$" 32 || exit 1
+    _stats_file "$HNC_DIR/run/clock.stats_sample" 64 || exit 1
 _stats_lock || exit 11
 _stats_history_ok || exit 1
 
@@ -87,7 +86,12 @@ if _jd=$(hnc_clock_jump stats_sample "$ts"); then
     CLOCK_JUMPED=$_jd
     log "clock jumped ${_jd}s vs uptime since last sample"
 fi
-hnc_clock_note "$ts"
+hnc_clock_note "$ts" || {
+    case "$?" in
+        2) log "WARN: clock_hwm 暂未写入，保留可信样本并等待下次同步" ;;
+        *) log "ERROR: clock_hwm 再次校验失败，暂停本轮采样"; exit 1 ;;
+    esac
+}
 
 # 重启会清空 run 下的日期标记，但 data 内仍可能有昨日样本。
 # 已经提交的日表不能用裁剪过的原始数据重新计算。
