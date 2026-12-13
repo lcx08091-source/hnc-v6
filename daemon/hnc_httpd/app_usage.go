@@ -12,7 +12,7 @@
 // 补上「两次采样之间开始又结束的短连接」和「连接结束前最后不到 10 秒」这两块。
 // 订阅失败(权限/内核)时退回纯轮询, 那两类误差仍在(通常 < 1%)。API 带 precise。
 //
-// 存储: run/app_usage.YYYYMMDD.json(本地日期), 每分钟落盘一次(有变化才写),
+// 存储: data/app_usage.YYYYMMDD.json(兼容旧 run/ 文件)(本地日期), 每分钟落盘一次(有变化才写),
 // 保留 32 天。
 //
 //   GET /api/app_usage?days=1|3|7|30&mac=<可选>
@@ -23,6 +23,8 @@ package main
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -32,18 +34,23 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"hnc.io/dpid/runfs"
 )
 
 const (
 	appUsageEvery    = 10 * time.Second
 	appUsageFlush    = 60 * time.Second
 	appUsageKeepDays = 32
+	appDayMaxBytes   = 32 << 20 // 与 runfs 单份 JSON 迁移预算一致
 	appUnknownID     = "_unknown"
 	appLocalID       = "_local"
 )
 
 // 一天的累计: hour(0-23) → "mac|app" → [up, down]
 type appUsageDay struct {
+	dir   string                          // 只用于进程内区分本机实例，不进 JSON
+	blank bool                            // 本次启动时没有日表，不能据此推翻已有同日封锁证据
 	Date  string                          `json:"date"` // YYYYMMDD(本地)
 	Hours map[string]map[string][2]uint64 `json:"hours"`
 	Apps  map[string]appUsageMeta         `json:"apps"`
@@ -68,13 +75,15 @@ type appUsageMeta struct {
 }
 
 var appUsage struct {
-	mu     sync.Mutex
-	day    *appUsageDay
-	dirty  bool
-	prev   map[string][2]uint64 // 连接 key → 上次看到的 [up, down] 累计
-	owners map[string]string    // 前一轮客户端地址归属，防止 DHCP 复用时跨设备累计
-	init   bool
-	guard  clockGuard // v5.20: 时钟不可信/跳变检测(clock_guard.go)
+	mu       sync.Mutex
+	day      *appUsageDay
+	pending  *appUsageDay // 日切时落盘失败的上一日，只保留一份待重试
+	aliasDir string       // 曾经读到有效合并关系的实例
+	dirty    bool
+	prev     map[string][2]uint64 // 连接 key → 上次看到的 [up, down] 累计
+	owners   map[string]string    // 前一轮客户端地址归属，防止 DHCP 复用时跨设备累计
+	init     bool
+	guard    clockGuard // v5.20: 时钟不可信/跳变检测(clock_guard.go)
 }
 
 func appUsagePath(hncDir, date string) string {
@@ -85,33 +94,100 @@ func appUsageLegacyPath(hncDir, date string) string {
 	return filepath.Join(hncDir, "run", "app_usage."+date+".json")
 }
 
-func resolveAppUsageReadPath(hncDir, date string) (string, bool) {
-	if hncDir == "" || date == "" {
-		return "", false
-	}
-	for _, p := range []string{appUsagePath(hncDir, date), appUsageLegacyPath(hncDir, date)} {
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p, true
-		}
-	}
-	return "", false
+var errAppDay = errors.New("invalid app usage day")
+
+func validAppDate(date string) bool {
+	_, err := time.Parse("20060102", date)
+	return err == nil
 }
 
-func loadAppUsageDay(hncDir, date string) *appUsageDay {
-	d := &appUsageDay{Date: date, Hours: map[string]map[string][2]uint64{}, Apps: map[string]appUsageMeta{}}
-	for _, p := range []string{appUsagePath(hncDir, date), appUsageLegacyPath(hncDir, date)} {
-		if b, err := os.ReadFile(p); err == nil {
-			var x appUsageDay
-			if json.Unmarshal(b, &x) == nil && x.Hours != nil {
-				if x.Apps == nil {
-					x.Apps = map[string]appUsageMeta{}
-				}
-				x.Date = date
-				return &x
+// 只有主文件确实缺失时才查看旧目录。已有文件损坏、读失败或日期不符，
+// 均不得用空白日表或旧副本覆盖。旧版只含 hours 的文件仍然可读。
+func readAppDay(path, date string) (*appUsageDay, error) {
+	st, err := statusFileInfo(path, appDayMaxBytes)
+	if err != nil {
+		return nil, err
+	}
+	b, err := runfs.ReadRegularTail(path, st, appDayMaxBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read app day: %w", err)
+	}
+	var d appUsageDay
+	if !jsontext.Value(b).IsValid() || json.Unmarshal(b, &d) != nil || d.Hours == nil || d.Date != "" && d.Date != date {
+		return nil, errAppDay
+	}
+	for h, cells := range d.Hours {
+		if i, err := strconv.Atoi(h); err != nil || i < 0 || i > 23 || cells == nil {
+			return nil, errAppDay
+		}
+	}
+	for h, cells := range d.Active {
+		if i, err := strconv.Atoi(h); err != nil || i < 0 || i > 23 || cells == nil {
+			return nil, errAppDay
+		}
+		for key, sec := range cells {
+			mac, app, ok := strings.Cut(key, "|")
+			if !ok || mac == "" || app == "" || sec > 86400 { // 包括重叠时段在内，单小时不可能超过整日。
+				return nil, errAppDay
 			}
 		}
 	}
+	for _, a := range d.Unknown {
+		if a == nil {
+			return nil, errAppDay
+		}
+	}
+	if d.Apps == nil {
+		d.Apps = map[string]appUsageMeta{}
+	}
+	d.Date = date
+	return &d, nil
+}
+
+func readAppUsageDay(dir, date string) (*appUsageDay, error) {
+	if dir == "" || !validAppDate(date) {
+		return nil, errAppDay
+	}
+	for _, path := range []string{appUsagePath(dir, date), appUsageLegacyPath(dir, date)} {
+		d, err := readAppDay(path, date)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err == nil {
+			d.dir = dir
+		}
+		return d, err
+	}
+	return nil, nil
+}
+
+func loadAppUsageDay(dir, date string) *appUsageDay {
+	d, err := readAppUsageDay(dir, date)
+	if d == nil && err == nil {
+		d = &appUsageDay{dir: dir, blank: true, Date: date, Hours: map[string]map[string][2]uint64{}, Apps: map[string]appUsageMeta{}}
+	}
 	return d
+}
+
+// 只有当前实例可消费内存表。旧版调用方直接构造的数据在第一次使用时绑定目录。
+// 调用者持 appUsage.mu。
+func (d *appUsageDay) belongsTo(dir string) bool {
+	if d == nil {
+		return false
+	}
+	if d.dir == "" {
+		d.dir = dir
+	}
+	return d.dir == dir
+}
+
+func currentAppDayLocked(dir, date string) *appUsageDay {
+	for _, d := range []*appUsageDay{appUsage.day, appUsage.pending} {
+		if d.belongsTo(dir) && d.Date == date {
+			return d
+		}
+	}
+	return nil
 }
 
 // appUsageTick 读一次连接表, 把新增字节记到当天。返回本轮记入的字节数(测试用)。
@@ -140,6 +216,12 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 	defer appUsage.mu.Unlock()
 	// v5.20: 时钟不可信 → 整轮跳过(不消费连接表差分, 不写错日文件);
 	// 跳变 → 重建基线(丢弃跨跳变的差分与积压事件), 不把一大坨字节记进一个桶/错的天。
+	if appUsage.day != nil && !appUsage.day.belongsTo(s.hncDir) {
+		// 同进程更换数据目录时，不得沿用另一个实例的计数器快照。
+		appUsage.guard, appTimeLastTick = clockGuard{}, time.Time{}
+		appUsage.prev, appUsage.owners, appUsage.init = nil, nil, false
+		appUsage.day, appUsage.dirty = nil, false
+	}
 	appUsage.guard.name = "app_usage"
 	switch appUsage.guard.step(s.hncDir, now) {
 	case clockInsane:
@@ -159,10 +241,24 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 	date := now.Format("20060102")
 	if appUsage.day == nil || appUsage.day.Date != date {
 		if appUsage.day != nil && appUsage.dirty {
-			_ = saveAppUsageDay(s.hncDir, appUsage.day)
+			if err := saveAppUsageDay(s.hncDir, appUsage.day); err != nil {
+				// 保留未提交数据，下一次 flush 重试；不能连续覆盖仍未落盘的旧表。
+				if appUsage.pending != nil {
+					return 0
+				}
+				appUsage.pending = appUsage.day
+			}
 		}
 		appUsage.day = loadAppUsageDay(s.hncDir, date)
+		if appUsage.day != nil && appUsage.day.blank && s.appDayExpected(now) {
+			// 热重启时已有当日达限凭据。禁止新建空表遮住正在恢复的日文件。
+			appUsage.day = nil
+		}
 		appUsage.dirty = false
+		if appUsage.day == nil {
+			// 已有日表暂不可读，下轮重新加载；禁止以空日表开始并覆盖原数据。
+			return 0
+		}
 	}
 	events, _, _ := ctEventsDrain()
 	keep := func(src string) bool { _, ok := owner[src]; return ok }
@@ -419,72 +515,87 @@ func appUsageAcctStep(prev *map[string][2]uint64, init *bool, entries []ctEntry,
 	return out
 }
 
-func saveAppUsageDay(hncDir string, d *appUsageDay) error {
-	if err := os.MkdirAll(filepath.Join(hncDir, "data"), 0o755); err != nil {
-		return err
+func saveAppUsageDay(dir string, d *appUsageDay) error {
+	if dir == "" || d == nil || d.dir != "" && d.dir != dir || !validAppDate(d.Date) || d.Hours == nil {
+		return errAppDay
 	}
 	b, err := json.Marshal(d)
 	if err != nil {
 		return err
 	}
-	return discoverWriteAtomic(appUsagePath(hncDir, d.Date), b)
+	return writeAppDay(dir, d.Date, b)
 }
 
-func migrateAndPruneAppUsageFiles(hncDir, cutDate string) {
-	if hncDir == "" {
+func writeAppDay(dir, date string, b []byte) error {
+	if !validAppDate(date) || len(b) == 0 || len(b) > appDayMaxBytes {
+		return errAppDay
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "data"), 0755); err != nil {
+		return err
+	}
+	path := appUsagePath(dir, date)
+	if _, err := readAppDay(path, date); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return writeFileAtomicWithPerm(path, b, 0600)
+}
+
+func migrateAndPruneAppUsageFiles(dir, cutDate string) {
+	if dir == "" || cutDate != "" && !validAppDate(cutDate) {
 		return
 	}
-	dataDir := filepath.Join(hncDir, "data")
-	runDir := filepath.Join(hncDir, "run")
-	_ = os.MkdirAll(dataDir, 0o755)
-	if ents, err := os.ReadDir(runDir); err == nil {
-		for _, e := range ents {
-			if e.IsDir() {
+	dataDir := filepath.Join(dir, "data")
+	if err := os.MkdirAll(dataDir, 0755); err != nil || backupDirCheck(dataDir, false) != nil {
+		return
+	}
+	for _, root := range []string{filepath.Join(dir, "run"), dataDir} {
+		if backupDirCheck(root, false) != nil {
+			continue
+		}
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if !strings.HasPrefix(name, "app_usage.") || !strings.HasSuffix(name, ".json") {
 				continue
 			}
-			n := e.Name()
-			if !strings.HasPrefix(n, "app_usage.") || !strings.HasSuffix(n, ".json") {
+			date := strings.TrimSuffix(strings.TrimPrefix(name, "app_usage."), ".json")
+			if !validAppDate(date) {
 				continue
 			}
-			date := strings.TrimSuffix(strings.TrimPrefix(n, "app_usage."), ".json")
-			if !puIsAllDigits8(date) {
+			src := filepath.Join(root, name)
+			st, err := os.Lstat(src)
+			if err != nil || !runfs.ValidRegular(st) {
 				continue
 			}
-			src := filepath.Join(runDir, n)
 			if cutDate != "" && date < cutDate {
-				_ = os.Remove(src)
+				if runfs.StillSource(src, st) {
+					_ = os.Remove(src)
+				}
 				continue
 			}
-			dst := filepath.Join(dataDir, n)
-			if dstBytes, err := os.ReadFile(dst); err == nil {
-				var existing appUsageDay
-				if json.Unmarshal(dstBytes, &existing) == nil && existing.Hours != nil {
-					_ = os.Remove(src)
+			if root == dataDir {
+				continue
+			}
+			if _, err := readAppDay(src, date); err != nil {
+				continue
+			}
+			dst := appUsagePath(dir, date)
+			if _, err = readAppDay(dst, date); os.IsNotExist(err) {
+				// 原样保留旧版本扩展字段，删除前复核来源仍然相同。
+				var raw []byte
+				if raw, err = runfs.ReadRegularTail(src, st, appDayMaxBytes); err == nil && runfs.StillSource(src, st) {
+					if err = writeAppDay(dir, date, raw); err == nil {
+						_, err = readAppDay(dst, date)
+					}
+				} else {
 					continue
 				}
 			}
-			srcBytes, err := os.ReadFile(src)
-			if err != nil {
-				continue
-			}
-			var parsed appUsageDay
-			if json.Unmarshal(srcBytes, &parsed) != nil || parsed.Hours == nil {
-				continue
-			}
-			if discoverWriteAtomic(dst, srcBytes) == nil {
+			if err == nil && runfs.StillSource(src, st) {
 				_ = os.Remove(src)
-			}
-		}
-	}
-	if cutDate != "" {
-		if ents, err := os.ReadDir(dataDir); err == nil {
-			for _, e := range ents {
-				n := e.Name()
-				if strings.HasPrefix(n, "app_usage.") && strings.HasSuffix(n, ".json") {
-					if date := strings.TrimSuffix(strings.TrimPrefix(n, "app_usage."), ".json"); puIsAllDigits8(date) && date < cutDate {
-						_ = os.Remove(filepath.Join(dataDir, n))
-					}
-				}
 			}
 		}
 	}
@@ -492,28 +603,36 @@ func migrateAndPruneAppUsageFiles(hncDir, cutDate string) {
 
 func (s *server) appUsageFlush(now time.Time) {
 	appUsage.mu.Lock()
-	var d *appUsageDay
-	if appUsage.dirty && appUsage.day != nil {
-		b, _ := json.Marshal(appUsage.day)
-		d = &appUsageDay{}
-		_ = json.Unmarshal(b, d)
-		appUsage.dirty = false
-	}
-	appUsage.mu.Unlock()
-	fgSt.flush(now) // DPI v2: 前台时间线落盘 + 清理(fg_model.go; 未 load 过时不写)
-	if d != nil {
-		if err := saveAppUsageDay(s.hncDir, d); err != nil {
-			appUsage.mu.Lock()
-			appUsage.dirty = true
-			appUsage.mu.Unlock()
+	var snapshot []byte
+	current := appUsage.day
+	if appUsage.dirty && current.belongsTo(s.hncDir) {
+		if b, err := json.Marshal(current); err == nil {
+			snapshot = b
+			appUsage.dirty = false
 		}
 	}
-	// 清理 32 天前的文件并平滑迁出旧 run/ 日文件(v5.20: 时钟不可信时不清, 防跑到未来的时钟把历史全删)
-	if !clockSane(s.hncDir, now) {
-		return
+	pending := appUsage.pending
+	appUsage.mu.Unlock()
+	fgSt.flush(now)
+	if pending != nil && pending.dir == s.hncDir && saveAppUsageDay(s.hncDir, pending) == nil {
+		appUsage.mu.Lock()
+		if pending == appUsage.pending {
+			appUsage.pending = nil
+		}
+		appUsage.mu.Unlock()
 	}
-	cut := now.AddDate(0, 0, -appUsageKeepDays).Format("20060102")
-	migrateAndPruneAppUsageFiles(s.hncDir, cut)
+	if snapshot != nil && writeAppDay(s.hncDir, current.Date, snapshot) != nil {
+		appUsage.mu.Lock()
+		if appUsage.day == current {
+			appUsage.dirty = true
+		} else if appUsage.pending == nil {
+			appUsage.pending = current
+		}
+		appUsage.mu.Unlock()
+	}
+	if clockSane(s.hncDir, now) {
+		migrateAndPruneAppUsageFiles(s.hncDir, now.AddDate(0, 0, -appUsageKeepDays).Format("20060102"))
+	}
 }
 
 // AppUsageLoop 后台采样(基准 10s, v5.22 按活动状态自适应, 见 power_sched.go)与落盘(60s)
@@ -549,6 +668,52 @@ func (s *server) AppUsageLoop(stop <-chan struct{}) {
 
 // ─── 查询 ─────────────────────────────────────────────────────────────
 
+// readable/acct 只描述当前连接表。历史查询另行报告日表与设备归属是否完整，
+// 即使实时采集不可用，也可查看已可靠保存的历史。
+type appHistoryStatus struct {
+	reason       string
+	found, byMAC bool
+}
+
+func (h *appHistoryStatus) resolver(dir string) func(string) string {
+	al, _, err := appUsageAliases(dir)
+	if err != nil {
+		h.reason = "aliases_unavailable"
+	}
+	return func(m string) string { return resolveMACAlias(al, m) }
+}
+
+func (h *appHistoryStatus) day(s *server, date string, now time.Time) *appUsageDay {
+	d, err := copyAppUsageDay(s.hncDir, date)
+	if d == nil && err == nil && date == now.Format("20060102") && s.appDayExpected(now) {
+		err = os.ErrNotExist
+	}
+	if err != nil && h.reason == "" {
+		h.reason = "read_failed"
+		if errors.Is(err, errAppDay) {
+			h.reason = "invalid_day"
+		}
+	}
+	d = s.simMergeAppUsageDay(d, date)
+	if d != nil && (len(d.Hours) > 0 || len(d.Active) > 0 || len(d.Unknown) > 0) {
+		h.found = true
+	}
+	return d
+}
+
+func (h appHistoryStatus) report(out map[string]interface{}) {
+	status := "available"
+	switch {
+	case h.reason != "" && (!h.found || h.byMAC && h.reason == "aliases_unavailable"):
+		status = "unavailable"
+	case h.reason != "":
+		status = "partial"
+	case !h.found:
+		status, h.reason = "empty", "no_samples"
+	}
+	out["history_status"], out["history_reason"] = status, h.reason
+}
+
 func (s *server) apiAppUsage(w http.ResponseWriter, r *http.Request) {
 	days, _ := strconv.Atoi(r.URL.Query().Get("days"))
 	if days <= 0 {
@@ -562,7 +727,8 @@ func (s *server) apiAppUsage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid mac"})
 		return
 	}
-	resolve := macAliasResolver(s.hncDir) // v5.21: 合并过的旧 MAC 历史归到新 MAC
+	hist := appHistoryStatus{byMAC: mac != ""}
+	resolve := hist.resolver(s.hncDir)
 	if mac != "" {
 		mac = resolve(mac)
 	}
@@ -579,20 +745,7 @@ func (s *server) apiAppUsage(w http.ResponseWriter, r *http.Request) {
 	since := ""
 	for i := days - 1; i >= 0; i-- {
 		date := now.AddDate(0, 0, -i).Format("20060102")
-		var d *appUsageDay
-		appUsage.mu.Lock()
-		if appUsage.day != nil && appUsage.day.Date == date {
-			b, _ := json.Marshal(appUsage.day)
-			d = &appUsageDay{}
-			_ = json.Unmarshal(b, d)
-		}
-		appUsage.mu.Unlock()
-		if d == nil {
-			if _, ok := resolveAppUsageReadPath(s.hncDir, date); ok {
-				d = loadAppUsageDay(s.hncDir, date)
-			}
-		}
-		d = s.simMergeAppUsageDay(d, date) // 模拟环境: 今天叠加模拟设备; 关闭时原样
+		d := hist.day(s, date, now)
 		if d == nil {
 			continue
 		}
@@ -605,7 +758,7 @@ func (s *server) apiAppUsage(w http.ResponseWriter, r *http.Request) {
 		srcAgg.addDay(d, mac, resolve)
 		for mk, v := range d.Inferred {
 			sep := strings.IndexByte(mk, '|')
-			if sep < 0 || (mac != "" && mk[:sep] != mac) {
+			if sep < 0 || (mac != "" && resolve(mk[:sep]) != mac) {
 				continue
 			}
 			inferredByApp[mk[sep+1:]] += v[0] + v[1]
@@ -681,7 +834,7 @@ func (s *server) apiAppUsage(w http.ResponseWriter, r *http.Request) {
 		hours[h] = map[string]interface{}{"h": h, "up": byHour[h].up, "down": byHour[h].dn}
 	}
 	sn := conntrackSnapshot()
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	resp := map[string]interface{}{
 		"ok": true, "days": days, "mac": mac, "since": since,
 		"total_up": totUp, "total_down": totDn,
 		// v5.21: inferred_bytes = 其中按共现推断归到应用的字节(界面标「推测」)
@@ -691,7 +844,9 @@ func (s *server) apiAppUsage(w http.ResponseWriter, r *http.Request) {
 		"fp_bytes": srcAgg.totFP, "user_bytes": srcAgg.totUser,
 		// v5.18: true = conntrack DESTROY 事件订阅在线(短连接/连接尾巴也计入)
 		"precise": sn.acct && ctEventsPrecise(),
-	})
+	}
+	hist.report(resp)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func ctKeyProtoDport(k string) (string, int) {

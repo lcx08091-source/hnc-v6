@@ -165,7 +165,7 @@ func (s *server) effectiveBlocks(x connSources, now time.Time) connBlockFile {
 		}
 	}
 	if len(x.apps.TimeLimits) > 0 || len(x.apps.CategoryBlocks) > 0 {
-		for _, it := range s.connBlockDerivedFrom(x.apps, aliasUsedKeys(s.hncDir, appTimeUsedToday(now)), now) {
+		for _, it := range s.connBlockDerivedFrom(x, now) {
 			if !dpiCtlSkipMAC(it.MAC) {
 				f.Items = append(f.Items, it)
 			}

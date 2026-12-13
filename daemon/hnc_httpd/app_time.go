@@ -38,6 +38,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/alert"
+	"hnc.io/dpid/runfs"
 )
 
 const (
@@ -214,29 +215,56 @@ func appUnknownPrune(m map[string]*appUnknownAgg, keep int) {
 	}
 }
 
-// appUsageDayCopy 某天的数据(今天取内存里的副本, 其余读文件); 没有返回 nil
-func appUsageDayCopy(hncDir, date string) *appUsageDay {
+// 查询者可能叠加模拟数据，禁止向外暴露可变内存表。
+func copyAppUsageDay(dir, date string) (*appUsageDay, error) {
 	appUsage.mu.Lock()
-	var d *appUsageDay
-	if appUsage.day != nil && appUsage.day.Date == date {
-		b, _ := json.Marshal(appUsage.day)
-		d = &appUsageDay{}
-		_ = json.Unmarshal(b, d)
+	d := currentAppDayLocked(dir, date)
+	if d == nil {
+		appUsage.mu.Unlock()
+		return readAppUsageDay(dir, date)
 	}
+	b, err := json.Marshal(d)
 	appUsage.mu.Unlock()
-	if d != nil {
-		return d
+	var snapshot appUsageDay
+	if err != nil || json.Unmarshal(b, &snapshot) != nil {
+		return nil, errAppDay
 	}
-	if _, ok := resolveAppUsageReadPath(hncDir, date); !ok {
-		return nil
-	}
-	return loadAppUsageDay(hncDir, date)
+	return &snapshot, nil
 }
 
-// aliasUsedKeys v5.21: 把 "mac|app" 键里合并过的旧 MAC 换成新 MAC 并累加 ——
-// 换了随机 MAC 的设备, 今天在旧 MAC 上用掉的时长也计入新 MAC 的时长上限。
-func aliasUsedKeys(hncDir string, used map[string]int) map[string]int {
-	al := loadMACAliases(hncDir)
+func appUsageDayCopy(dir, date string) *appUsageDay {
+	d, _ := copyAppUsageDay(dir, date)
+	return d
+}
+
+// 显式空表是合法拆分。确认有过别名之后，文件丢失不能解释为用户主动拆分。
+func appUsageAliases(dir string) (map[string]string, bool, error) {
+	al, present, err := cachedMACAliases(dir)
+	if err != nil {
+		return nil, false, err
+	}
+	appUsage.mu.Lock()
+	defer appUsage.mu.Unlock()
+	if len(al) > 0 {
+		appUsage.aliasDir = dir
+	} else if appUsage.aliasDir == dir {
+		if !present {
+			return nil, false, os.ErrNotExist
+		}
+		appUsage.aliasDir = ""
+	}
+	return al, present, nil
+}
+
+func aliasUsedKeys(dir string, used map[string]int) map[string]int {
+	al, _, err := appUsageAliases(dir)
+	if err != nil {
+		return nil
+	}
+	return mergeTimeKeys(al, used)
+}
+
+func mergeTimeKeys(al map[string]string, used map[string]int) map[string]int {
 	if len(al) == 0 {
 		return used
 	}
@@ -250,21 +278,92 @@ func aliasUsedKeys(hncDir string, used map[string]int) map[string]int {
 	return out
 }
 
-// appTimeUsedToday 今天各 "mac|app" 的活跃秒数(内存里的当天; 跨过 0 点尚未滚动时视为 0)
-func appTimeUsedToday(now time.Time) map[string]int {
-	out := map[string]int{}
+// 冷启动和连接表不可读时，后台采样尚未载入日表，仍应使用已保存的当天时长。
+func appTimeUsedToday(dir string, now time.Time) (map[string]int, bool, error) {
+	date := now.Format("20060102")
+	var d *appUsageDay
 	appUsage.mu.Lock()
-	defer appUsage.mu.Unlock()
-	d := appUsage.day
-	if d == nil || d.Date != now.Format("20060102") {
-		return out
-	}
-	for _, cells := range d.Active {
-		for mk, sec := range cells {
-			out[mk] += int(sec)
+	d = currentAppDayLocked(dir, date)
+	rolled := appUsage.day.belongsTo(dir) && appUsage.day.Date > date
+	if d != nil {
+		defer appUsage.mu.Unlock()
+	} else {
+		appUsage.mu.Unlock()
+		var err error
+		d, err = readAppUsageDay(dir, date)
+		if err != nil {
+			return nil, false, err
 		}
 	}
-	return out
+	out := map[string]int{}
+	if d == nil {
+		return out, rolled, nil
+	}
+	for _, cells := range d.Active {
+		for key, sec := range cells {
+			out[key] += int(sec)
+		}
+	}
+	return out, !d.blank, nil
+}
+
+// 上次回执只证明当日此设备、此应用已有真实派生规则，不用于生成新的限制。
+func confirmedAppTime(prev filterSync, l appTimeLimit, now time.Time) bool {
+	return prev.State == actionStepVerified && prev.HadApps && prev.At >= l.Ts &&
+		prev.At >= dayStart(now).Unix() && prev.At < nextLocalMidnight(now).Unix() &&
+		prev.ActiveApps[appEvidenceKey(l.MAC, connBlockSrcAppTime, l.AppID)]
+}
+
+// 旧版没有日文件是合法首装状态。只有当日同一限制已被实际展开并核验，
+// 才能在没有采样进程内存的情况下判定文件异常丢失。
+func (s *server) appDayExpected(now time.Time) bool {
+	prev := lastFilterSync(s.hncDir, connSyncFile)
+	if !prev.HadApps || len(prev.ActiveApps) == 0 {
+		return false
+	}
+	x, err := s.readConnSources(prev)
+	if err != nil {
+		return false
+	}
+	for _, l := range x.apps.TimeLimits {
+		if confirmedAppTime(prev, l, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *server) controlTimeUsage(x connSources, prev filterSync, now time.Time) (map[string]int, bool) {
+	if len(x.apps.TimeLimits) == 0 {
+		return map[string]int{}, true
+	}
+	used, found, err := appTimeUsedToday(s.hncDir, now)
+	if err != nil {
+		return nil, false
+	}
+	al, present, err := appUsageAliases(s.hncDir)
+	if err != nil {
+		return nil, false
+	}
+	used = mergeTimeKeys(al, used)
+	// 服务重启后仅有同步回执。对仍是同一份配置且明确达限的设备，
+	// 缺日表、或缺映射且同一应用只在其他 MAC 下有用量时，不作零用量处理。
+	for _, l := range x.apps.TimeLimits {
+		if !confirmedAppTime(prev, l, now) || used[l.MAC+"|"+l.AppID] >= l.Minutes*60 {
+			continue
+		}
+		if !found {
+			return nil, false
+		}
+		if !present && prev.Source == x.digest() {
+			for k := range used {
+				if strings.HasSuffix(k, "|"+l.AppID) && k != l.MAC+"|"+l.AppID {
+					return nil, false
+				}
+			}
+		}
+	}
+	return used, true
 }
 
 func nextLocalMidnight(now time.Time) time.Time {
@@ -304,7 +403,7 @@ func loadAppCatalog(hncDir string) *appCatalog {
 	files := dpiRuleFiles(hncDir) // 与 dpid 同源(hnc_paths.go)
 	var kb strings.Builder
 	for _, f := range files {
-		if st, err := os.Stat(f); err == nil {
+		if st, err := statusFileInfo(f, 2<<20); err == nil && runfs.ValidRegular(st) {
 			kb.WriteString(f + ":" + strconv.FormatInt(st.ModTime().UnixNano(), 10) + ":" + strconv.FormatInt(st.Size(), 10) + ";")
 		}
 	}
@@ -317,8 +416,11 @@ func loadAppCatalog(hncDir string) *appCatalog {
 	c := &appCatalog{apps: map[string]*catalogApp{}, byCat: map[string][]string{}}
 	parentOf := map[string]string{}
 	for _, f := range files {
-		b, err := os.ReadFile(f)
-		if err != nil || len(b) > 2<<20 {
+		if err := backupDirCheck(filepath.Dir(f), false); err != nil {
+			continue
+		}
+		b, err := runfs.ReadRegular(f, 2<<20)
+		if err != nil {
 			continue
 		}
 		var rules []catalogRawRule
@@ -635,11 +737,11 @@ func appTimeExhausted(ctl appControlsFile, used map[string]int) map[string]int {
 
 // connBlockDerived 当前生效的派生封锁项(时长用完 + 类别封锁)
 func (s *server) connBlockDerived(now time.Time) []connBlock {
-	ctl := loadAppControls(s.hncDir)
-	if len(ctl.TimeLimits) == 0 && len(ctl.CategoryBlocks) == 0 {
+	x, err := s.readConnSources(lastFilterSync(s.hncDir, connSyncFile))
+	if err != nil {
 		return nil
 	}
-	return s.connBlockDerivedFrom(ctl, aliasUsedKeys(s.hncDir, appTimeUsedToday(now)), now)
+	return s.connBlockDerivedFrom(x, now)
 }
 
 // loadAppCatalogWithUserRules 在不修改 loadAppCatalog 全局缓存副本的前提下(Copy-on-Write),
@@ -810,8 +912,18 @@ func mergeUserRulesIntoBlockMaps(hncDir string, names map[string]ipName, ipApps 
 	return outNames, outIPApps
 }
 
-func (s *server) connBlockDerivedFrom(ctl appControlsFile, used map[string]int, now time.Time) []connBlock {
+func (s *server) connBlockDerivedFrom(x connSources, now time.Time) []connBlock {
+	ctl := x.apps
+	prev := lastFilterSync(s.hncDir, connSyncFile)
+	used, available := s.controlTimeUsage(x, prev, now)
 	exh := appTimeExhausted(ctl, used)
+	if !available {
+		for _, l := range ctl.TimeLimits {
+			if confirmedAppTime(prev, l, now) {
+				exh[l.MAC+"|"+l.AppID] = 0
+			}
+		}
+	}
 	if len(exh) == 0 && len(ctl.CategoryBlocks) == 0 {
 		return nil
 	}
@@ -880,6 +992,7 @@ func (s *server) connBlocksForWithDerived(mac string, now time.Time) []connBlock
 var appTimeAlerts struct {
 	mu     sync.Mutex
 	loaded bool
+	dir    string
 	Date   string           `json:"date"`
 	Sent   map[string]int64 `json:"sent"`
 }
@@ -891,8 +1004,10 @@ func appTimeAlertStatePath(hncDir string) string {
 // appTimeEnforce 检查时长上限, 发预警/用完告警(每 (设备, 应用, 天, 种类) 一次)。
 // 封锁本身不在这里做: connBlockRefresh 展开时现算派生项。
 func (s *server) appTimeEnforce(now time.Time) {
-	ctl := loadAppControls(s.hncDir)
-	if len(ctl.TimeLimits) == 0 {
+	prev := lastFilterSync(s.hncDir, connSyncFile)
+	x, err := s.readConnSources(prev)
+	ctl := x.apps
+	if err != nil || len(ctl.TimeLimits) == 0 {
 		return
 	}
 	// v5.20: 时钟不可信时不判定/不写 app_time_alerts.json(日期会错成 1970 等,
@@ -900,22 +1015,34 @@ func (s *server) appTimeEnforce(now time.Time) {
 	if !clockSane(s.hncDir, now) {
 		return
 	}
-	used := aliasUsedKeys(s.hncDir, appTimeUsedToday(now))
+	used, available := s.controlTimeUsage(x, prev, now)
+	if !available {
+		return
+	}
 	date := now.Format("20060102")
 	cat := loadAppCatalogWithUserRules(s.hncDir, now)
 	appTimeAlerts.mu.Lock()
 	defer appTimeAlerts.mu.Unlock()
-	if !appTimeAlerts.loaded {
-		appTimeAlerts.loaded = true
-		if b, err := os.ReadFile(appTimeAlertStatePath(s.hncDir)); err == nil {
+	path := appTimeAlertStatePath(s.hncDir)
+	if backupDirCheck(filepath.Dir(path), false) != nil {
+		return
+	}
+	if !appTimeAlerts.loaded || appTimeAlerts.dir != s.hncDir {
+		appTimeAlerts.loaded = false
+		appTimeAlerts.Date, appTimeAlerts.Sent = "", nil
+		if b, err := runfs.ReadRegular(path, 1<<20); err == nil {
 			var st struct {
 				Date string           `json:"date"`
 				Sent map[string]int64 `json:"sent"`
 			}
-			if json.Unmarshal(b, &st) == nil {
-				appTimeAlerts.Date, appTimeAlerts.Sent = st.Date, st.Sent
+			if json.Unmarshal(b, &st) != nil {
+				return
 			}
+			appTimeAlerts.Date, appTimeAlerts.Sent = st.Date, st.Sent
+		} else if !os.IsNotExist(err) {
+			return
 		}
+		appTimeAlerts.dir, appTimeAlerts.loaded = s.hncDir, true
 	}
 	if appTimeAlerts.Date != date || appTimeAlerts.Sent == nil {
 		appTimeAlerts.Date, appTimeAlerts.Sent = date, map[string]int64{}
@@ -942,20 +1069,22 @@ func (s *server) appTimeEnforce(now time.Time) {
 		if _, sent := appTimeAlerts.Sent[sk]; sent {
 			continue
 		}
-		// 用完时若预警没发过, 就不补发预警了(直接标记)
-		if kind == "app_time_exhausted" {
-			appTimeAlerts.Sent[l.MAC+"|"+l.AppID+"|app_time_warn"] = now.Unix()
+		markSent := func() {
+			if kind == "app_time_exhausted" {
+				appTimeAlerts.Sent[l.MAC+"|"+l.AppID+"|app_time_warn"] = now.Unix()
+			}
+			appTimeAlerts.Sent[sk] = now.Unix()
+			changed = true
 		}
-		appTimeAlerts.Sent[sk] = now.Unix()
-		changed = true
 		if !enabled {
+			markSent()
 			continue
 		}
 		name := l.AppID
 		if a := cat.apps[l.AppID]; a != nil {
 			name = a.Name
 		}
-		detail := "「" + name + "」今天已用 " + strconv.Itoa(u/60) + " 分钟, 达到上限 " + strconv.Itoa(l.Minutes) + " 分钟, 已封锁到今晚 24:00"
+		detail := "「" + name + "」今天已用 " + strconv.Itoa(u/60) + " 分钟, 达到上限 " + strconv.Itoa(l.Minutes) + " 分钟，封锁目标到今日 24:00，执行结果见设备页"
 		if kind == "app_time_warn" {
 			detail = "「" + name + "」今天已用 " + strconv.Itoa(u/60) + " 分钟, 还剩约 " + strconv.Itoa((lim-u+59)/60) + " 分钟达到上限"
 		}
@@ -968,11 +1097,15 @@ func (s *server) appTimeEnforce(now time.Time) {
 			Extra: map[string]interface{}{"app_id": l.AppID, "app_name": name, "minutes": l.Minutes,
 				"used_sec": u, "until": nextLocalMidnight(now).Unix()},
 		}
-		_ = alert.Append(cfg.AlertsJSONLPath, a)
+		if alert.Append(cfg.AlertsJSONLPath, a) == nil {
+			markSent()
+		}
 	}
 	if changed {
 		b, _ := json.Marshal(map[string]interface{}{"date": appTimeAlerts.Date, "sent": appTimeAlerts.Sent})
-		_ = discoverWriteAtomic(appTimeAlertStatePath(s.hncDir), b)
+		if st, err := os.Lstat(path); os.IsNotExist(err) || err == nil && runfs.ValidRegular(st) {
+			_ = writeFileAtomicWithPerm(path, b, 0600)
+		}
 	}
 }
 
@@ -991,7 +1124,7 @@ func (s *server) appKnownUserApp(appID string) (string, bool) {
 	}
 	appUsage.mu.Lock()
 	defer appUsage.mu.Unlock()
-	if appUsage.day != nil {
+	if appUsage.day.belongsTo(s.hncDir) {
 		if m, ok := appUsage.day.Apps[appID]; ok && appID != appUnknownID && appID != appLocalID && appID != tunnelAppID {
 			return m.Name, appTier(m.Category) == tierApp
 		}
@@ -1221,7 +1354,11 @@ func (s *server) appControlsView(now time.Time) (map[string]map[string]interface
 		return should && current && matched
 	}
 	cat := loadAppCatalogWithUserRules(s.hncDir, now)
-	used := aliasUsedKeys(s.hncDir, appTimeUsedToday(now))
+	used, usageOK := s.controlTimeUsage(x, prev, now)
+	if !usageOK {
+		pending = true
+		used = map[string]int{}
+	}
 	s.simAddAppTimeUsed(used, now) // 模拟设备的已用量(只显示; 关闭时空操作)
 	until := nextLocalMidnight(now).Unix()
 	out := map[string]map[string]interface{}{}
@@ -1244,7 +1381,7 @@ func (s *server) appControlsView(now time.Time) (map[string]map[string]interface
 		}
 		exhausted := l.Minutes > 0 && u >= l.Minutes*60
 		it := map[string]interface{}{"app_id": l.AppID, "name": name, "category": category,
-			"minutes": l.Minutes, "used_sec": u, "used_min": u / 60, "exhausted": exhausted,
+			"minutes": l.Minutes, "usage_available": usageOK || dpiCtlSkipMAC(l.MAC), "used_sec": u, "used_min": u / 60, "exhausted": exhausted,
 			"enforced": enforced(l.MAC, connBlockSrcAppTime, l.AppID, exhausted)}
 		if dpiCtlSkipMAC(l.MAC) {
 			it["sim"] = true
@@ -1288,7 +1425,8 @@ func (s *server) apiAppTime(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid mac"})
 		return
 	}
-	resolve := macAliasResolver(s.hncDir) // v5.21: 合并过的旧 MAC 时长归到新 MAC
+	hist := appHistoryStatus{byMAC: mac != ""}
+	resolve := hist.resolver(s.hncDir)
 	if mac != "" {
 		mac = resolve(mac)
 	}
@@ -1306,7 +1444,7 @@ func (s *server) apiAppTime(w http.ResponseWriter, r *http.Request) {
 	simSec := map[string]uint64{} // 模拟设备贡献的秒数(sim_merge.go)
 	for i := days - 1; i >= 0; i-- {
 		date := now.AddDate(0, 0, -i).Format("20060102")
-		d := s.simMergeAppUsageDay(appUsageDayCopy(s.hncDir, date), date) // 模拟环境: 今天叠加; 关闭时原样
+		d := hist.day(s, date, now)
 		if d == nil {
 			continue
 		}
@@ -1419,6 +1557,7 @@ func (s *server) apiAppTime(w http.ResponseWriter, r *http.Request) {
 		}
 		resp["app_time_limits"], resp["category_blocks"] = c["app_time_limits"], c["category_blocks"]
 	}
+	hist.report(resp)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -1426,11 +1565,12 @@ func (s *server) apiAppTime(w http.ResponseWriter, r *http.Request) {
 func (s *server) apiDPIUnknown(w http.ResponseWriter, r *http.Request) {
 	days := parseDaysParam(r)
 	now := time.Now()
+	var hist appHistoryStatus
 	agg := map[string]*appUnknownAgg{}
 	var total, tunnelTotal, inferredTotal, orgTotal uint64
 	for i := days - 1; i >= 0; i-- {
 		date := now.AddDate(0, 0, -i).Format("20060102")
-		d := s.simMergeAppUsageDay(appUsageDayCopy(s.hncDir, date), date) // 模拟环境: 今天叠加; 关闭时原样
+		d := hist.day(s, date, now)
 		if d == nil {
 			continue
 		}
@@ -1519,5 +1659,6 @@ func (s *server) apiDPIUnknown(w http.ResponseWriter, r *http.Request) {
 	if simIncluded {
 		resp["sim_included"] = true
 	}
+	hist.report(resp)
 	writeJSON(w, http.StatusOK, resp)
 }
