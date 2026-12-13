@@ -558,8 +558,12 @@ func actionPairRevoke(s *server, p map[string]string) actionResp {
 	// v5.9.0 单写者化: 不再 runBin json_set.sh token_revoke(那会让 shell 改
 	// tokens.json,而 shell 侧现在也只写 marker 桥)——httpd 自己就是唯一写者,
 	// 直接走内存 Revoke + 原子落盘。token 不存在保持旧的静默 OK 语义。
-	found := s.tokens.Revoke(token)
-	log.Printf("pair_revoke: tid=%s found=%v", TokenIDLogPrefix(token), found)
+	changed, err := s.tokens.revoke([]string{token}, false)
+	if err != nil {
+		log.Printf("pair_revoke: save failed: %v", err)
+		return actionResp{OK: false, Error: "revoke_persist_failed", Detail: revokeFailureDetail}
+	}
+	log.Printf("pair_revoke: tid=%s changed=%d", TokenIDLogPrefix(token), changed)
 	return actionResp{OK: true}
 }
 

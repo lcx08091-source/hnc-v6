@@ -91,11 +91,11 @@ func rollbackConfig(hncDir, mode string) error {
 			return err
 		}
 		for name, raw := range files {
-			if err = writeBackupStage(filepath.Join(dir, name), raw, 0600); err != nil {
+			if err = writeFreshSyncedFile(filepath.Join(dir, name), raw, 0600); err != nil {
 				return err
 			}
 		}
-		if err = writeBackupStage(filepath.Join(dir, rollbackManifest), []byte(bundle.SHA256+"\n"), 0600); err != nil {
+		if err = writeFreshSyncedFile(filepath.Join(dir, rollbackManifest), []byte(bundle.SHA256+"\n"), 0600); err != nil {
 			return err
 		}
 		if err = syncBackupDir(dir); err != nil {

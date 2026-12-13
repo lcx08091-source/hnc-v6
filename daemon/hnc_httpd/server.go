@@ -1436,11 +1436,9 @@ var tokenRevokeIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{8,256}$`)
 // (json_set.sh token_revoke/_all)到 httpd 撤销的桥。v5.9.0 单写者化:
 // shell 只追加此文件,httpd 是 remote_tokens.json 唯一写者。
 //
-// 流程: 无锁快路径(两次 stat 都 ENOENT 即返)→ 取 revokeMu → 重新 stat →
-// 先处理上次崩溃遗留的 .working,再把 request rename 成 .working
-// (原子接管 —— 与 shell 的 O_APPEND 追加并发时最坏丢一条刚追加的行,
-// 撤销是稀有人工操作且幂等,重跑即可),逐行 ALL→RevokeAll、否则校验
-// TokenID 后 Revoke,处理完删除 .working。上限读 64KB 防异常膨胀。
+// 先处理崩溃或落盘失败留下的 .working。旧批次没有持久化前不能
+// 覆盖它；新批次也在内存停用，但请求文件留给下次完整重放。
+// 每个批次只保存一次，失败由 SaveLoop 重试。
 // v5.9.1: 慢路径全程持 revokeMu —— 否则并发消费者的 Remove(.working) 会
 // 删掉另一个 goroutine 刚 rename 出、尚未读取的 .working,该批撤销永久丢失。
 // 调用点: 启动时(startup)、middleware 每请求鉴权前(request,ENOENT
@@ -1453,59 +1451,76 @@ func (s *server) consumeTokenRevokeRequests(reason string) {
 	// 这是 middleware 每请求调用的常态(两次 stat,与下方 SyncIfChanged 同级
 	// 开销),不进临界区、不与任何请求排队。漏检不丢数据:此刻才被 shell
 	// 追加出来的 marker 完好留在盘上,由下一个请求或 60s poll 消费。
-	_, errWork := os.Stat(work)
-	_, errMarker := os.Stat(marker)
-	if errWork != nil && errMarker != nil {
+	_, errWork := os.Lstat(work)
+	_, errMarker := os.Lstat(marker)
+	if os.IsNotExist(errWork) && os.IsNotExist(errMarker) {
 		return
 	}
 
-	// 慢路径: 有活儿才取锁,全程持有到返回 —— .working 的 read/remove 与
-	// marker→.working 的 rename 从此严格串行,消除"未读先删"竞态。
 	s.revokeMu.Lock()
 	defer s.revokeMu.Unlock()
-
-	apply := func(path string) {
-		data, err := os.ReadFile(path)
+	apply := func(path string, consume bool) bool {
+		before, err := os.Lstat(path)
 		if err != nil {
-			log.Printf("token_revoke consume (%s): read %s: %v", reason, path, err)
-			return
+			return os.IsNotExist(err)
 		}
-		if len(data) > 64<<10 {
-			log.Printf("token_revoke consume (%s): %s oversized (%d bytes), truncating to 64KB", reason, path, len(data))
-			data = data[:64<<10]
+		data, _, err := readBackupRegular(path, 64<<10)
+		if err != nil {
+			log.Printf("token_revoke (%s): queue retained: %v", reason, err)
+			return false
 		}
+		var ids []string
+		all := false
 		for _, line := range strings.Split(string(data), "\n") {
 			line = strings.TrimSpace(line)
-			if line == "" {
-				continue
-			}
 			if line == "ALL" {
-				n := s.tokens.RevokeAll()
-				log.Printf("token_revoke consume (%s): ALL → revoked %d tokens", reason, n)
-				continue
+				all = true
+				break
 			}
-			if !tokenRevokeIDRe.MatchString(line) {
-				log.Printf("token_revoke consume (%s): skip malformed line (%d bytes)", reason, len(line))
-				continue
+			if tokenRevokeIDRe.MatchString(line) {
+				ids = append(ids, line)
 			}
-			found := s.tokens.Revoke(line)
-			log.Printf("token_revoke consume (%s): tid=%s… found=%v", reason, line[:4], found)
 		}
-		_ = os.Remove(path)
+		n, err := s.tokens.revoke(ids, all)
+		if err != nil {
+			log.Printf("token_revoke (%s): save failed; queue retained: %v", reason, err)
+			return false
+		}
+		if n > 0 {
+			log.Printf("token_revoke (%s): revoked %d", reason, n)
+		}
+		if !consume {
+			return true
+		}
+		after, err := os.Lstat(path)
+		if err != nil || !sameTokenFile(before, after) {
+			return false
+		}
+		if err := os.Remove(path); err != nil {
+			log.Printf("token_revoke (%s): cleanup failed: %v", reason, err)
+			return false
+		}
+		return true
 	}
 
-	// 持锁后重新 stat: 快路径与取锁之间,别的 goroutine 可能已把活儿干完。
-	// 崩溃恢复: 上次 rename 成功但处理中途死了 → .working 残留,先补处理。
-	if _, err := os.Stat(work); err == nil {
-		apply(work)
+	// 存储不可写时，已处理的队列不应每个 HTTP 请求都反复写盘。
+	// 新的撤销请求与定时补偿不受限制。
+	if reason == "request" && os.IsNotExist(errMarker) && s.tokens.pendingRevocation() {
+		return
 	}
-	if _, err := os.Stat(marker); err != nil {
-		return // 已被并发消费者处理完
+	if !apply(work, true) {
+		if _, err := os.Lstat(marker); err == nil {
+			apply(marker, false)
+		}
+		return
+	}
+	if st, err := os.Lstat(marker); err != nil || !st.Mode().IsRegular() {
+		return
 	}
 	if err := os.Rename(marker, work); err != nil {
-		return // 已被并发消费者接管
+		return
 	}
-	apply(work)
+	apply(work, true)
 }
 
 // pruneLoop Patch 2.b: 监视 $RUN/httpd_prune_request marker 触发 tokens.Prune()

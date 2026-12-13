@@ -75,7 +75,7 @@ func readBackupRegular(path string, maxBytes int64) ([]byte, os.FileMode, error)
 	return raw, st.Mode().Perm(), nil
 }
 
-func writeBackupStage(path string, raw []byte, mode os.FileMode) error {
+func writeFreshSyncedFile(path string, raw []byte, mode os.FileMode) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return err
@@ -85,7 +85,11 @@ func writeBackupStage(path string, raw []byte, mode os.FileMode) error {
 			err = f.Sync()
 		}
 	}
-	return errors.Join(err, f.Close())
+	err = errors.Join(err, f.Close())
+	if err != nil {
+		_ = os.Remove(path)
+	}
+	return err
 }
 
 func syncBackupDir(path string) error {
@@ -177,13 +181,13 @@ func stageBackupTransaction(dataDir string, files map[string][]byte) ([]backupTx
 		old, mode, err := readBackupRegular(path, v6BackupMaxBodyBytes)
 		if err == nil {
 			entry.Before = backupDigest(old)
-			if err = writeBackupStage(filepath.Join(dir, "old."+name), old, mode); err != nil {
+			if err = writeFreshSyncedFile(filepath.Join(dir, "old."+name), old, mode); err != nil {
 				return nil, err
 			}
 		} else if !os.IsNotExist(err) {
 			return nil, err
 		}
-		if err := writeBackupStage(filepath.Join(dir, "new."+name), files[name], 0600); err != nil {
+		if err := writeFreshSyncedFile(filepath.Join(dir, "new."+name), files[name], 0600); err != nil {
 			return nil, err
 		}
 		items = append(items, entry)
@@ -193,7 +197,7 @@ func stageBackupTransaction(dataDir string, files map[string][]byte) ([]backupTx
 		return nil, err
 	}
 	tmp := filepath.Join(dir, "manifest.tmp")
-	if err = writeBackupStage(tmp, payload, 0600); err != nil {
+	if err = writeFreshSyncedFile(tmp, payload, 0600); err != nil {
 		return nil, err
 	}
 	if err = syncBackupDir(dir); err != nil {

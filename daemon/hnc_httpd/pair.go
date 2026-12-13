@@ -466,7 +466,7 @@ func labelFromUA(ua string) string {
 // 设计选择: 仍保留 /api/logout 在 isPublicPath 而非走 auth middleware. 因为 logout
 // 应是 idempotent — cookie 过期/无效场景也应返回 200, 不应让用户在"我都要登出了"
 // 时还看到 401. 服务端自己读 cookie, 有效就 revoke, 无效就只清浏览器 cookie. 无论
-// 何种情况 status 200.
+// 何种情况都清浏览器 cookie，撤销未落盘时返回 503。
 func (s *server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -484,7 +484,12 @@ func (s *server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		if verr == nil && tokenID != "" {
 			// v5.9.0: 统一走 Revoke(单写者入口),取代 Get+Put 手工翻转
 			// (rc2 修 G5 的"单次 saveAtomic"性质不变)。
-			if s.tokens.Revoke(tokenID) {
+			if _, err := s.tokens.revoke([]string{tokenID}, false); err != nil {
+				log.Printf("logout: save failed: %v", err)
+				http.SetCookie(w, clearCookieForReq(r))
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "revoke_persist_failed", "detail": revokeFailureDetail})
+				return
+			} else {
 				log.Printf("logout: revoked tid=%s", TokenIDLogPrefix(tokenID))
 			}
 		} else if verr != nil {
