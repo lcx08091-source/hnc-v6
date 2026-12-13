@@ -54,6 +54,7 @@ type rulesStoreEngine struct {
 	lastBackupPath  string
 	lastBackupBytes []byte
 	backupSeq       uint64
+	cachedFile      os.FileInfo
 }
 
 // rulesStore 全局单例引擎。
@@ -131,12 +132,25 @@ func decodeRulesBytes(b []byte) (map[string]interface{}, error) {
 	if int(dec.InputOffset()) < len(trimmed) && len(bytes.TrimSpace(trimmed[dec.InputOffset():])) > 0 {
 		return nil, errors.New("trailing garbage after JSON root")
 	}
-	if root == nil {
-		return defaultRulesRoot(), nil
+	if !validRuleContainers(root) {
+		return nil, errors.New("rules.json 的根对象或设备与名单字段类型异常")
 	}
 	ensureRulesBaseContainers(root)
 	normalizeLegacyDeviceLimits(root)
 	return root, nil
+}
+
+// 缺字段兼容旧版，存在但损坏的字段不能在下一次无关写入中被改成空列表。
+func validRuleContainers(root map[string]any) bool {
+	if !ruleSnapshotAvailable(root) {
+		return false
+	}
+	if v, has := root["whitelist"]; has {
+		if _, ok := v.([]any); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func ensureRulesBaseContainers(root map[string]interface{}) {
@@ -283,73 +297,83 @@ func acquireCooperativeJSONLock(hncDir string) func() {
 	return unlock
 }
 
-func (rs *rulesStoreEngine) recoverCorruptRulesLocked(hncDir, path string, holdingCrossLock bool) (map[string]interface{}, error) {
-	if !holdingCrossLock {
-		unlock, err := acquireCrossProcJSONLock(hncDir)
-		if err != nil {
-			return nil, err
-		}
-		defer unlock()
+// 已持有跨进程锁。存在中断的导入事务时，只允许该事务自行恢复。
+func checkRulesWriteTarget(hncDir string) error {
+	dataDir := filepath.Join(hncDir, "data")
+	if err := backupDirCheck(dataDir, false); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if _, err := os.Lstat(filepath.Join(dataDir, backupTxnDir, backupTxnMarker)); !os.IsNotExist(err) {
+		return errors.New("存在未完成的配置恢复，暂时禁止修改规则")
+	}
+	if err := backupDirCheck(filepath.Join(dataDir, ".json_backups"), false); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// 此处总是在锁内重新读取并确认损坏。先保留原件，再原子替换，不能制造
+// 一个 rules.json 短暂缺失的窗口，也不能在保存失败时只留下归档文件。
+func (rs *rulesStoreEngine) recoverCorruptRulesLocked(hncDir, path string, broken []byte) (map[string]interface{}, error) {
+	if err := checkRulesWriteTarget(hncDir); err != nil {
+		return nil, err
 	}
 	backupDir := filepath.Join(hncDir, "data", ".json_backups")
-	type bakCand struct {
-		path    string
-		name    string
-		modNano int64
+	candidates, err := os.ReadDir(backupDir)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
 	}
-	var cands []bakCand
-	if ents, err := os.ReadDir(backupDir); err == nil {
-		for _, en := range ents {
-			if en.IsDir() {
-				continue
-			}
-			nm := en.Name()
-			if !strings.HasPrefix(nm, "rules.json") || !strings.HasSuffix(nm, ".bak") {
-				continue
-			}
-			full := filepath.Join(backupDir, nm)
-			st, serr := os.Stat(full)
-			if serr != nil || st.IsDir() || st.Size() <= 0 {
-				continue
-			}
-			cands = append(cands, bakCand{path: full, name: nm, modNano: st.ModTime().UnixNano()})
+	var backups []os.FileInfo
+	hadBackup := false
+	for _, entry := range candidates {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "rules.json.") || !strings.HasSuffix(name, ".bak") {
+			continue
+		}
+		hadBackup = true
+		if st, err := entry.Info(); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
+			backups = append(backups, st)
 		}
 	}
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].modNano != cands[j].modNano {
-			return cands[i].modNano > cands[j].modNano
+	sort.Slice(backups, func(i, j int) bool {
+		if backups[i].ModTime().Equal(backups[j].ModTime()) {
+			return backups[i].Name() > backups[j].Name()
 		}
-		return cands[i].name > cands[j].name
+		return backups[i].ModTime().After(backups[j].ModTime())
 	})
-
-	corruptArchive := fmt.Sprintf("%s.corrupt.%d", path, time.Now().Unix())
-	for _, c := range cands {
-		raw, rerr := os.ReadFile(c.path)
-		if rerr != nil || len(bytes.TrimSpace(raw)) == 0 {
+	var restored map[string]any
+	for _, bak := range backups {
+		raw, _, err := readBackupRegular(filepath.Join(backupDir, bak.Name()), bak.Size())
+		if err != nil {
 			continue
 		}
-		restored, derr := decodeRulesBytes(raw)
-		if derr != nil {
-			continue
+		if restored, err = decodeRulesBytes(raw); err == nil {
+			break
 		}
-		_ = os.Rename(path, corruptArchive)
-		if serr := rs.saveHoldingCrossLock(hncDir, restored); serr != nil {
-			return nil, serr
+	}
+	if restored == nil && rs.cachedPath == path && validRuleContainers(rs.cachedSnapshot) {
+		restored = deepCloneRulesMap(rs.cachedSnapshot)
+	}
+	if restored == nil {
+		if hadBackup || json.Valid(broken) {
+			return nil, errors.New("rules.json 结构或备份异常，已保留原件，请检查配置")
 		}
-		return deepCloneRulesMap(restored), nil
+		// 兼容首次安装从未保存过规则，且现有文件完全不可解析的旧版自愈路径。
+		restored = defaultRulesRoot()
 	}
-
-	_ = os.Rename(path, corruptArchive)
-	def := defaultRulesRoot()
-	if serr := rs.saveHoldingCrossLock(hncDir, def); serr != nil {
-		return nil, serr
+	archive := fmt.Sprintf("%s.corrupt.%d", path, time.Now().UnixNano())
+	if err := writeFreshSyncedFile(archive, broken, 0600); err != nil {
+		return nil, err
 	}
-	return deepCloneRulesMap(def), nil
+	if err := rs.saveHoldingCrossLock(hncDir, restored); err != nil {
+		return nil, err
+	}
+	return deepCloneRulesMap(restored), nil
 }
 
 func (rs *rulesStoreEngine) loadLocked(hncDir string) (map[string]interface{}, error) {
 	path := rulesFilePath(hncDir)
-	st, err := os.Stat(path)
+	st, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return defaultRulesRoot(), nil
@@ -358,6 +382,7 @@ func (rs *rulesStoreEngine) loadLocked(hncDir string) (map[string]interface{}, e
 	}
 	if rs.cachedSnapshot != nil &&
 		rs.cachedPath == path &&
+		os.SameFile(rs.cachedFile, st) &&
 		rs.cachedModNano == st.ModTime().UnixNano() &&
 		rs.cachedSize == st.Size() {
 		rs.readHits.Add(1)
@@ -365,7 +390,7 @@ func (rs *rulesStoreEngine) loadLocked(hncDir string) (map[string]interface{}, e
 	}
 
 	rs.readMisses.Add(1)
-	b, err := os.ReadFile(path)
+	b, _, err := readBackupRegular(path, st.Size())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return defaultRulesRoot(), nil
@@ -374,12 +399,20 @@ func (rs *rulesStoreEngine) loadLocked(hncDir string) (map[string]interface{}, e
 	}
 	root, err := decodeRulesBytes(b)
 	if err != nil {
-		return rs.recoverCorruptRulesLocked(hncDir, path, false)
+		// 其他进程可能正在修复。获得锁后必须从磁盘重新开始判断。
+		unlock, err := acquireCrossProcJSONLock(hncDir)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+		return rs.loadFreshHoldingCrossLock(hncDir)
 	}
-	if st2, err2 := os.Stat(path); err2 == nil &&
+	if st2, err2 := os.Lstat(path); err2 == nil &&
+		os.SameFile(st, st2) &&
 		st2.ModTime().UnixNano() == st.ModTime().UnixNano() &&
 		st2.Size() == st.Size() {
 		rs.cachedPath = path
+		rs.cachedFile = st
 		rs.cachedModNano = st.ModTime().UnixNano()
 		rs.cachedSize = st.Size()
 		rs.cachedSnapshot = deepCloneRulesMap(root)
@@ -390,8 +423,18 @@ func (rs *rulesStoreEngine) loadLocked(hncDir string) (map[string]interface{}, e
 // loadFreshHoldingCrossLock 在已持有跨进程排他锁的前提下直接读取磁盘最新 rules.json,
 // 彻底杜绝外部脚本同秒同长写入与进程内旧缓存碰撞回盖。
 func (rs *rulesStoreEngine) loadFreshHoldingCrossLock(hncDir string) (map[string]interface{}, error) {
+	if err := checkRulesWriteTarget(hncDir); err != nil {
+		return nil, err
+	}
 	path := rulesFilePath(hncDir)
-	b, err := os.ReadFile(path)
+	st, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return defaultRulesRoot(), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	b, _, err := readBackupRegular(path, st.Size())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return defaultRulesRoot(), nil
@@ -400,10 +443,11 @@ func (rs *rulesStoreEngine) loadFreshHoldingCrossLock(hncDir string) (map[string
 	}
 	root, err := decodeRulesBytes(b)
 	if err != nil {
-		return rs.recoverCorruptRulesLocked(hncDir, path, true)
+		return rs.recoverCorruptRulesLocked(hncDir, path, b)
 	}
 	if st, err2 := os.Stat(path); err2 == nil {
 		rs.cachedPath = path
+		rs.cachedFile = st
 		rs.cachedModNano = st.ModTime().UnixNano()
 		rs.cachedSize = st.Size()
 		rs.cachedSnapshot = deepCloneRulesMap(root)
@@ -416,12 +460,15 @@ func (rs *rulesStoreEngine) writeGoodBackupLocked(hncDir, path string, payload [
 		return
 	}
 	backupDir := filepath.Join(hncDir, "data", ".json_backups")
+	if err := backupDirCheck(backupDir, false); err != nil && !os.IsNotExist(err) {
+		return
+	}
 	if rs.lastBackupPath == path && bytes.Equal(rs.lastBackupBytes, payload) {
 		// 若已有至少一份 rules.json.*.bak 则有效内容未变, 跳过重复写盘
 		if ents, err := os.ReadDir(backupDir); err == nil {
 			for _, en := range ents {
 				nm := en.Name()
-				if !en.IsDir() && strings.HasPrefix(nm, "rules.json.") && strings.HasSuffix(nm, ".bak") {
+				if en.Type().IsRegular() && strings.HasPrefix(nm, "rules.json.") && strings.HasSuffix(nm, ".bak") {
 					return
 				}
 			}
@@ -444,8 +491,7 @@ func (rs *rulesStoreEngine) writeGoodBackupLocked(hncDir, path string, payload [
 		_ = os.Remove(stageName)
 		return
 	}
-	_ = stagef.Chmod(0o600)
-	if cerr := stagef.Close(); cerr != nil {
+	if cerr := errors.Join(stagef.Sync(), stagef.Close()); cerr != nil {
 		_ = os.Remove(stageName)
 		return
 	}
@@ -476,7 +522,7 @@ func (rs *rulesStoreEngine) writeGoodBackupLocked(hncDir, path string, payload [
 			continue
 		}
 		info, ierr := en.Info()
-		if ierr != nil {
+		if ierr != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		items = append(items, bakItem{
@@ -509,6 +555,12 @@ func (rs *rulesStoreEngine) saveLocked(hncDir string, root map[string]interface{
 }
 
 func (rs *rulesStoreEngine) saveHoldingCrossLock(hncDir string, root map[string]interface{}) error {
+	if !validRuleContainers(root) {
+		return errors.New("无法保存损坏的规则结构")
+	}
+	if err := checkRulesWriteTarget(hncDir); err != nil {
+		return err
+	}
 	ensureRulesBaseContainers(root)
 	path := rulesFilePath(hncDir)
 	dataDir := filepath.Dir(path)
@@ -541,7 +593,6 @@ func (rs *rulesStoreEngine) saveHoldingCrossLock(hncDir string, root map[string]
 		_ = f.Close()
 		return err
 	}
-	_ = f.Chmod(0o644)
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		return err
@@ -557,6 +608,7 @@ func (rs *rulesStoreEngine) saveHoldingCrossLock(hncDir string, root map[string]
 
 	if st, err := os.Stat(path); err == nil {
 		rs.cachedPath = path
+		rs.cachedFile = st
 		rs.cachedModNano = st.ModTime().UnixNano()
 		rs.cachedSize = st.Size()
 		rs.cachedSnapshot = deepCloneRulesMap(root)
@@ -566,7 +618,7 @@ func (rs *rulesStoreEngine) saveHoldingCrossLock(hncDir string, root map[string]
 	// 全局锁序尾环: rulesStore.mu -> flock -> json.lock -> jsonCache.mu
 	invalidateJSONCaches(path)
 	rs.writeGoodBackupLocked(hncDir, path, payload)
-	return nil
+	return syncBackupDir(dataDir)
 }
 
 // Invalidate 使指定 hncDir 的进程内 rulesStore 快照与 jsonFileCache 缓存立即失效(外部脚本写盘成功后调用)。

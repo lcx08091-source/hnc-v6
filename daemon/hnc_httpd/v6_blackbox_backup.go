@@ -1638,7 +1638,17 @@ func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error
 	}
 
 	switch name {
+	case billingPhone:
+		if _, _, err := decodePhoneConfig(canon); err != nil {
+			return fmt.Errorf("phone_usage_config.json: %w", err)
+		}
 	case "rules.json":
+		if !validRuleContainers(rootObj) {
+			return errors.New("rules.json: invalid devices or access lists")
+		}
+		if day, ok := rootObj["billing_day"]; ok && checkedBillingDay(day, 31) == 0 {
+			return errors.New("rules.json: invalid billing_day")
+		}
 		if devs, ok := rootObj["devices"]; ok && devs != nil {
 			dm, ok := devs.(map[string]any)
 			if !ok {

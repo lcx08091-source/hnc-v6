@@ -437,15 +437,15 @@ func puMigrateLegacyRunDays(hncDir, cutDate string) {
 // ─── 配置 ─────────────────────────────────────────────────────────
 
 type puConfig struct {
-	BillingDay   int                `json:"billing_day"`               // 1-28
-	PlanGB       map[string]float64 `json:"plan_gb"`                   // "1"/"2" -> GB(0 = 无套餐)
-	AnchorGB     map[string]float64 `json:"anchor_gb,omitempty"`       // v5.38.0: 运营商掌厅手动校准锚点 GB
-	AnchorBase   map[string]uint64  `json:"anchor_base,omitempty"`     // v5.38.0: 设置校准锚点时的 HNC 周期累计基准字节
-	AnchorNsBase map[string]uint64  `json:"anchor_ns_base,omitempty"`  // v6.1.0: 设置校准锚点时的系统 netstats 周期累计基准字节
-	AnchorAt     map[string]int64   `json:"anchor_at,omitempty"`       // v6.1.0: 设置校准锚点时的 Unix 秒时间戳
-	AnchorCycle  string             `json:"anchor_cycle,omitempty"`    // YYYYMMDD
-	WarnPercent  int                `json:"warn_percent"`              // 1-100
-	UseNetstats  string             `json:"use_netstats,omitempty"`    // v5.21: auto|prefer|off(stats_calibration.go)
+	BillingDay   int                `json:"billing_day"`              // 1-28
+	PlanGB       map[string]float64 `json:"plan_gb"`                  // "1"/"2" -> GB(0 = 无套餐)
+	AnchorGB     map[string]float64 `json:"anchor_gb,omitempty"`      // v5.38.0: 运营商掌厅手动校准锚点 GB
+	AnchorBase   map[string]uint64  `json:"anchor_base,omitempty"`    // v5.38.0: 设置校准锚点时的 HNC 周期累计基准字节
+	AnchorNsBase map[string]uint64  `json:"anchor_ns_base,omitempty"` // v6.1.0: 设置校准锚点时的系统 netstats 周期累计基准字节
+	AnchorAt     map[string]int64   `json:"anchor_at,omitempty"`      // v6.1.0: 设置校准锚点时的 Unix 秒时间戳
+	AnchorCycle  string             `json:"anchor_cycle,omitempty"`   // YYYYMMDD
+	WarnPercent  int                `json:"warn_percent"`             // 1-100
+	UseNetstats  string             `json:"use_netstats,omitempty"`   // v5.21: auto|prefer|off(stats_calibration.go)
 }
 
 func puConfigPath(hncDir string) string {
@@ -456,61 +456,102 @@ func puDefaultConfig() puConfig {
 	return puConfig{BillingDay: 1, PlanGB: map[string]float64{"1": 0, "2": 0}, WarnPercent: puDefaultWarn}
 }
 
-func puLoadConfig(hncDir string) puConfig {
-	c := puDefaultConfig()
-	b, err := os.ReadFile(puConfigPath(hncDir))
-	if err == nil {
-		var x puConfig
-		if json.Unmarshal(b, &x) == nil {
-			if x.BillingDay >= 1 && x.BillingDay <= 28 {
-				c.BillingDay = x.BillingDay
-			}
-			if x.WarnPercent >= 1 && x.WarnPercent <= 100 {
-				c.WarnPercent = x.WarnPercent
-			}
-			switch x.UseNetstats {
-			case "auto", "prefer", "off":
-				c.UseNetstats = x.UseNetstats
-			}
-			for k, v := range x.PlanGB {
-				if (k == "1" || k == "2") && v >= 0 && v <= puMaxPlanGB {
-					c.PlanGB[k] = v
-				}
-			}
-			if len(x.AnchorGB) > 0 {
-				c.AnchorGB = map[string]float64{}
-				for k, v := range x.AnchorGB {
-					if (k == "1" || k == "2") && v >= 0 && v <= puMaxPlanGB {
-						c.AnchorGB[k] = v
-					}
-				}
-			}
-			if len(x.AnchorBase) > 0 {
-				c.AnchorBase = map[string]uint64{}
-				for k, v := range x.AnchorBase {
-					if k == "1" || k == "2" {
-						c.AnchorBase[k] = v
-					}
-				}
-			}
-			if len(x.AnchorNsBase) > 0 {
-				c.AnchorNsBase = map[string]uint64{}
-				for k, v := range x.AnchorNsBase {
-					if k == "1" || k == "2" {
-						c.AnchorNsBase[k] = v
-					}
-				}
-			}
-			if len(x.AnchorAt) > 0 {
-				c.AnchorAt = map[string]int64{}
-				for k, v := range x.AnchorAt {
-					if (k == "1" || k == "2") && v > 0 {
-						c.AnchorAt[k] = v
-					}
-				}
-			}
-			c.AnchorCycle = x.AnchorCycle
+// 备份、读取和局部修改共用同一份定义，缺字段才使用默认值。
+// 字段损坏时返回错误，不能把一整份套餐和校准锚点都清空。
+func decodePhoneConfig(raw []byte) (puConfig, map[string]json.RawMessage, error) {
+	var fields map[string]json.RawMessage
+	bad := func(key string) (puConfig, map[string]json.RawMessage, error) {
+		return puConfig{}, nil, fmt.Errorf("本机流量配置字段无效 %s", key)
+	}
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return bad("root")
+	}
+	if day, exists := fields["billing_day"]; exists {
+		var v any
+		if json.Unmarshal(day, &v) != nil {
+			return bad("billing_day")
 		}
+		n := checkedBillingDay(v, 28)
+		if n == 0 {
+			return bad("billing_day")
+		}
+		// 旧文件可能使用数字字符串，按相同的整数口径读入。
+		if string(day) != strconv.Itoa(n) {
+			fields["billing_day"] = json.RawMessage(strconv.Itoa(n))
+			var err error
+			raw, err = json.Marshal(fields)
+			if err != nil {
+				return puConfig{}, nil, err
+			}
+		}
+	}
+	c := puDefaultConfig()
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return puConfig{}, nil, err
+	}
+	if c.WarnPercent < 1 || c.WarnPercent > 100 || string(fields["warn_percent"]) == "null" {
+		return bad("warn_percent")
+	}
+	switch c.UseNetstats {
+	case "", "auto", "prefer", "off":
+	default:
+		return bad("use_netstats")
+	}
+	if c.PlanGB == nil {
+		c.PlanGB = puDefaultConfig().PlanGB
+	}
+	for _, entry := range []struct {
+		key   string
+		slots map[string]float64
+	}{{"plan_gb", c.PlanGB}, {"anchor_gb", c.AnchorGB}} {
+		for _, v := range entry.slots {
+			if v < 0 || v > puMaxPlanGB {
+				return bad(entry.key)
+			}
+		}
+	}
+	return c, fields, nil
+}
+
+func readPhoneConfig(hncDir string) (puConfig, map[string]json.RawMessage, error) {
+	b, _, err := readBackupRegular(puConfigPath(hncDir), v6BackupMaxBodyBytes)
+	if os.IsNotExist(err) {
+		return puDefaultConfig(), nil, nil
+	}
+	if err != nil {
+		return puConfig{}, nil, err
+	}
+	return decodePhoneConfig(b)
+}
+
+// 旧字段没有自己的结算日时仍继承 rules.json。保存其他设置不能隐式
+// 改成每月 1 日，未知扩展字段必须留给原来的写者。
+func encodePhoneConfig(c puConfig, old map[string]json.RawMessage, explicitDay bool) ([]byte, error) {
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	if !explicitDay && old["billing_day"] == nil {
+		delete(fields, "billing_day")
+	}
+	for k, v := range old {
+		switch k {
+		case "billing_day", "plan_gb", "anchor_gb", "anchor_base", "anchor_ns_base", "anchor_at", "anchor_cycle", "warn_percent", "use_netstats":
+		default:
+			fields[k] = v
+		}
+	}
+	return json.MarshalIndent(fields, "", "  ")
+}
+
+func puLoadConfig(hncDir string) puConfig {
+	c, _, err := readPhoneConfig(hncDir)
+	if err != nil {
+		return puDefaultConfig()
 	}
 	return c
 }
@@ -649,7 +690,10 @@ func puMigrateCycleAnchors(hncDir string, c *puConfig, prevCycleStr string, newC
 }
 
 func actionPhoneUsageSetAt(hncDir string, p map[string]string, now time.Time) actionResp {
-	c := puLoadConfig(hncDir)
+	c, old, err := readPhoneConfig(hncDir)
+	if err != nil {
+		return actionResp{OK: false, Error: "config_unavailable", Detail: "本机流量配置损坏或不可读，已保留原件，请修复后重试"}
+	}
 	prevCycleStr := c.AnchorCycle
 	changed := 0
 	if v, ok := p["billing_day"]; ok && strings.TrimSpace(v) != "" {
@@ -770,8 +814,11 @@ func actionPhoneUsageSetAt(hncDir string, p map[string]string, now time.Time) ac
 	if changed == 0 {
 		return actionResp{OK: false, Error: "bad params", Detail: "nothing to set (billing_day / plan_sim1_gb / plan_sim2_gb / warn_percent / use_netstats)"}
 	}
-	b, _ := json.MarshalIndent(c, "", "  ")
-	if err := puWriteAtomic(puConfigPath(hncDir), b); err != nil {
+	b, err := encodePhoneConfig(c, old, strings.TrimSpace(p["billing_day"]) != "")
+	if err != nil {
+		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
+	}
+	if err := writeFileAtomicWithPerm(puConfigPath(hncDir), b, 0600); err != nil {
 		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
 	}
 	invalidateJSONCaches(puConfigPath(hncDir))
@@ -1792,7 +1839,10 @@ type puRxTx struct {
 func mkRxTx(v [2]uint64) puRxTx { return puRxTx{Rx: v[0], Tx: v[1], Total: v[0] + v[1]} }
 
 func (e *puEngine) report(period string, now time.Time) map[string]interface{} {
-	cfg := puLoadConfig(e.hncDir)
+	cfg, _, err := readPhoneConfig(e.hncDir)
+	if err != nil {
+		return map[string]any{"ok": false, "error": "config_unavailable", "detail": "本机流量配置损坏或不可读，请修复后重试"}
+	}
 	period, since := puPeriodStart(period, now, cfg.BillingDay)
 	days, simTot, simIncluded := e.daysWithSim(since, now, now)
 
@@ -2164,5 +2214,10 @@ func (s *server) apiPhoneUsage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "period must be cycle|month|today|7d|30d"})
 		return
 	}
-	writeJSON(w, http.StatusOK, s.phoneUsage().report(period, time.Now()))
+	out := s.phoneUsage().report(period, time.Now())
+	if out["ok"] == false {
+		writeJSON(w, http.StatusServiceUnavailable, out)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }

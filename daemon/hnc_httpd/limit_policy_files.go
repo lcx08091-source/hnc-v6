@@ -58,6 +58,9 @@ func decodePolicyState(raw []byte) (ctlStateFile, error) {
 	if sf.Version < 0 || sf.Version > 1 || sf.Devices == nil {
 		return sf, errors.New("unsupported version or missing devices")
 	}
+	if sf.BillingSource != "" && sf.BillingSource != billingPhone && sf.BillingSource != billingRules {
+		return sf, errors.New("unknown billing source")
+	}
 	for mac, s := range sf.Devices {
 		if s == nil || !macRE.MatchString(mac) {
 			return sf, fmt.Errorf("invalid device state %q", mac)
