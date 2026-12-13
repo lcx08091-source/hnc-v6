@@ -217,7 +217,7 @@ func TestTCBatchReadbackU32DistinctSelectors(t *testing.T) {
 		if _, err := parseTCFilterChunk(m, 0, 9, 0x10000, &rows); err != nil {
 			t.Fatal(err)
 		}
-		rows[i].handle = uint32(0x80000800 + i)
+		rows[i].handle = uint32(0x80000800) + uint32(i)
 	}
 	for _, test := range []struct {
 		name          string
