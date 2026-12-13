@@ -5,6 +5,7 @@
 # tc_restore_plan.sh IFACE --clients [SNAPSHOT_DIR] 输出规则与当前设备并集
 # tc_restore_plan.sh - --whitelist 仅读取配置，输出模式和可授权的非模拟 MAC。
 # tc_restore_plan.sh - --slots 仅取配置，不读取地址表，供离线保存使用。
+# tc_restore_plan.sh - --qos 仅取同一快照的顶层模式和校准百分比，未设置输出 -。
 # tc_restore_plan.sh IFACE --repairs 输出每个已分配槽（含无激活策略的空槽）的
 # 最新事实。repair mac mid ipv4|- down up shared enabled pending target。
 # client mac ipv4|- online mid down enabled delay_or_sqm app_qos present
@@ -72,7 +73,7 @@ if [ -z "$lookup" ] || [ "$lookup" = --clients ] || [ "$lookup" = --repairs ]; t
         : > "$tmp/flat"
     fi
 fi
-if [ "$lookup" != --clients ] && [ "$lookup" != --slots ] && [ "$lookup" != --whitelist ] && ! missing "$data/app_limits.flat"; then
+if [ "$lookup" != --clients ] && [ "$lookup" != --slots ] && [ "$lookup" != --whitelist ] && [ "$lookup" != --qos ] && ! missing "$data/app_limits.flat"; then
     snapshot "$data/app_limits.flat" "$tmp/apps" 1048576
 fi
 sh "$base/bin/json_guard.sh" "$tmp/rules" >/dev/null
@@ -141,7 +142,19 @@ function object(kind,m,    k,n,v,key) {
         pos++; skip()
         key=kind SUBSEP m SUBSEP k
         if (seen[key]++) bad()
-        if (kind=="root" && k=="devices") object("rules","")
+        if (lookup=="--qos") {
+            # 忽略内嵌设备字段，兼容早期字符串和此后 Go 保存的整数。
+            v=value()
+            if (k=="tc_qos_mode" || k=="tc_qos_scale") {
+                gsub(/^[ \t]+|[ \t]+$/, "", v)
+                if (k=="tc_qos_mode" && v~/^[a-zA-Z]+$/ && length(v)<=16) qmode=tolower(v)
+                if (k=="tc_qos_scale") {
+                    sub(/[ \t]*%$/, "", v)
+                    if (v~/^[0-9]+$/ && v+0>=50 && v+0<=120) qscale=v+0
+                }
+            }
+        }
+        else if (kind=="root" && k=="devices") object("rules","")
         else if (kind=="root" && k=="blacklist" && lookup!="--whitelist") blacklist()
         else if (lookup=="--whitelist" && kind=="root" && k=="whitelist_mode") {
             v=value()
@@ -274,6 +287,10 @@ FILENAME==ARGV[3] && NF && $1!~/^#/ {
 }
 END {
     parse(config,"root")
+    if (lookup=="--qos") {
+        print (qmode ? qmode : "-"), (qscale ? qscale : "-")
+        exit 0
+    }
     if (lookup=="--whitelist") {
         print wlmode ? "true" : "false"
         if (wlmode) for (i=1;i<=count;i++) {

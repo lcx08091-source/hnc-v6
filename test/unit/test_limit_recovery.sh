@@ -459,3 +459,59 @@ HOOK
     else test_fail "失去领取凭证后误删工作记录"; fi
 else test_fail "危险工作路径未被拒绝"; fi
 mock_teardown
+
+for lr_mode in compat precise; do
+    test_start "限速校准：$lr_mode 优先采用顶层数字比例，清空旧缓存后重放不改变上下行"
+    lr_env
+    printf '{"devices":{"%s":{"mark_id":5,"tc_qos_scale":"95"}},"tc_qos_mode":"%s","tc_qos_scale":75}\n' \
+        "$lr_mac" "$lr_mode" > "$lr_rules"
+    echo 'root_htb wlan2 5' > "$HNC_DIR/run/tc_qos_fallback"
+    echo 65 > "$HNC_DIR/run/tc_qos_scale"
+    if [ "$lr_mode" = compat ]; then echo precise; else echo compat; fi > "$HNC_DIR/run/tc_qos_mode"
+    if lr_act limit 10 2 && lr_done && lr_rates 7500kbit 2000kbit &&
+        tc_state_run calc_class_args 10 down | grep -q "scale=75 root_fallback=true qos_mode=$lr_mode" &&
+        rm "$HNC_DIR/run/tc_qos_scale" "$HNC_DIR/run/tc_qos_mode" && lr_ticket &&
+        tc_state_run restore wlan2 > "$HNC_DIR/reply" && lr_done && lr_rates 7500kbit 2000kbit &&
+        grep -q 'RESTORE_VERIFY=verified' "$HNC_DIR/reply"; then test_pass
+    else test_fail "持久化数字比例被运行缓存/嵌套字段覆盖，或恢复后改变了实际速率"; fi
+    mock_teardown
+done
+
+test_start "限速校准：旧格式比例和 root_htb 仅匹配同代接口，旧缓存按字段回退"
+lr_env
+printf '{"devices":{"%s":{"mark_id":5}},"tc_qos_mode":"STRICT","tc_qos_scale":"75%%"}\n' "$lr_mac" > "$lr_rules"
+echo root_htb > "$HNC_DIR/run/tc_qos_fallback"
+echo 80 > "$HNC_DIR/run/tc_qos_scale"
+if lr_act limit 10 2 && lr_done && lr_rates 7500kbit 2000kbit &&
+    echo 'root_htb wlan2 8' > "$HNC_DIR/run/tc_qos_fallback" &&
+    lr_act limit 10 2 && lr_done && lr_rates 10000kbit 2000kbit &&
+    echo 'root_htb wlan2 5' > "$HNC_DIR/run/tc_qos_fallback" &&
+    echo '{"tc_qos_mode":"strict","nested":{"tc_qos_scale":90}}' > "$lr_rules" &&
+    tc_state_run calc_class_args 10 down | grep -q 'rate=8000kbit .*scale=80 root_fallback=true qos_mode=precise' &&
+    rm "$HNC_DIR/run/tc_qos_scale" &&
+    tc_state_run calc_class_args 10 down | grep -q 'rate=8500kbit .*scale=85 root_fallback=true qos_mode=precise'; then test_pass
+else test_fail "旧规则或接口换代未按已保存策略生效"; fi
+mock_teardown
+
+test_start "限速校准：以六位 Mbps 作为舍入依据，半位进位、半位以下舍去、正值最低 1kbit"
+lr_env
+printf '{"devices":{"%s":{"mark_id":5}},"tc_qos_mode":"precise"}\n' "$lr_mac" > "$lr_rules"
+echo 'root_htb wlan2 5' > "$HNC_DIR/run/tc_qos_fallback"
+if lr_act limit 0.590 2 && lr_done && lr_rates 502kbit 2000kbit &&
+    tc_state_run calc_class_args 0.589999 down | grep -q 'effective_mbps=0.501499 rate=501kbit ceil=501kbit ' &&
+    tc_state_run calc_class_args 0.9995 up | grep -q 'effective_mbps=0.999500 rate=1000kbit ceil=1000kbit ' &&
+    tc_state_run calc_class_args 0.0001 down | grep -q 'rate=1kbit ceil=1kbit '; then test_pass
+else test_fail "kbit 舍入不一致"; fi
+mock_teardown
+
+test_start "限速校准：有效配置读取失败不能悄悄使用缓存、写入错误比例并返回成功"
+lr_env
+printf '{"devices":{"%s":{"mark_id":5}},"tc_qos_scale":75}\n' "$lr_mac" > "$lr_rules"
+echo 'root_htb wlan2 5' > "$HNC_DIR/run/tc_qos_fallback"
+echo 65 > "$HNC_DIR/run/tc_qos_scale"
+echo 'exit 1' > "$HNC_DIR/bin/tc_restore_plan.sh"
+if ! tc_state_run calc_class_args 10 down >/dev/null &&
+    ! tc_state_run set_limit wlan2 5 10 2 192.168.43.5 > "$HNC_DIR/reply" &&
+    ! grep -q 'LIMIT_VERIFY=verified' "$HNC_DIR/reply" && lr_done && lr_removed; then test_pass
+else test_fail "无法读取有效校准时错误下发或留下单向变更"; fi
+mock_teardown
