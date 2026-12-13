@@ -445,12 +445,12 @@ func (st *fpStore) evictEntriesLocked() {
 
 func (st *fpStore) pruneBindsLocked(now int64, force bool) {
 	for k, b := range st.binds {
-		if now-b.seen > fpBindIdleSec {
+		if now-b.seen > fpBindIdleSec || b.seen > now+5 {
 			delete(st.binds, k)
 		}
 	}
 	for k, b := range st.pairs {
-		if now-b.ts > fpPairSec {
+		if now-b.ts > fpPairSec || b.ts > now+5 {
 			delete(st.pairs, k)
 		}
 	}
@@ -467,6 +467,12 @@ func (st *fpStore) pruneBindsLocked(now int64, force bool) {
 	for k, b := range st.binds {
 		if b.seen <= cut {
 			delete(st.binds, k)
+		}
+	}
+	// 四元组索引和五元组共用绑定，必须一并驱逐，不能积压整个 30 分钟窗口。
+	for k, b := range st.pairs {
+		if b.seen <= cut {
+			delete(st.pairs, k)
 		}
 	}
 }
@@ -608,7 +614,7 @@ func fpLabel(r *fpFlowRec, names map[string]ipName) (id, name, cat string, w flo
 		} else {
 			return fpOtherApp, "", "", 1
 		}
-	} else if n, ok := names[r.DIP]; ok && n.App != "" {
+	} else if n, ok := names[r.DIP]; ok && n.App != "" && dpiOwnerMatches(n.Client, r.MAC, r.CIP) {
 		id, name, cat, w = n.App, n.AppName, n.Category, fpDNSWeight
 	}
 	if id == "" || appTier(cat) == tierHidden || strings.HasPrefix(id, "_") {
@@ -647,7 +653,7 @@ func splitCtKey(key string) (proto, src string, sport int, dst string, dport int
 // attribute 按完整优先级给一条连接(ct key)归属:
 // 用户 ip+port > appForIPSrc(用户 ip/domain > ip_app_map > 域名归类) > 用户 ja4 > 学习指纹 > 种子。
 // 返回的 flowAttr.JA4 即使未归属也可能非空(给界面「纠正」用)。
-func (st *fpStore) attribute(key string, apps map[string]ipApp, names map[string]ipName, now time.Time) (flowAttr, bool) {
+func (st *fpStore) attribute(key string, apps map[string]ipApp, names map[string]ipName, now time.Time, client ...string) (flowAttr, bool) {
 	proto, src, _, dst, dport, ok := splitCtKey(key)
 	if !ok {
 		return flowAttr{}, false
@@ -667,17 +673,17 @@ func (st *fpStore) attribute(key string, apps map[string]ipApp, names map[string
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	return st.fpAttrLocked(key, proto, src, dst, dport, names, now.Unix())
+	return st.fpAttrLocked(key, proto, src, dst, dport, names, now.Unix(), client)
 }
 
-func (st *fpStore) fpAttrLocked(key, proto, src, dst string, dport int, names map[string]ipName, now int64) (flowAttr, bool) {
+func (st *fpStore) fpAttrLocked(key, proto, src, dst string, dport int, names map[string]ipName, now int64, client []string) (flowAttr, bool) {
 	b := st.binds[key]
 	if b == nil {
 		if pb := st.pairs[proto+"|"+src+"|"+dst+"|"+strconv.Itoa(dport)]; pb != nil && now-pb.ts <= fpPairSec {
 			b = pb
 		}
 	}
-	if b == nil {
+	if b == nil || b.seen > now+5 || now-b.seen > fpBindIdleSec || (len(client) > 0 && !dpiOwnerMatches(b.mac, client[0], src)) {
 		return flowAttr{}, false
 	}
 	b.seen = now
@@ -832,7 +838,7 @@ func (cx *identCtx) fpClassify(dl appUsageDelta) (flowAttr, bool) {
 	if cx == nil || cx.fp == nil || dl.Key == "" || cx.sigKey[dl.Key] {
 		return flowAttr{}, false
 	}
-	fa, ok := cx.fp.attribute(dl.Key, cx.apps, cx.names, cx.now)
+	fa, ok := cx.fp.attribute(dl.Key, cx.apps, cx.names, cx.now, cx.owner[dl.Src])
 	if !ok || (fa.Src != "user" && fa.Src != "fp" && fa.Src != "seed" && fa.Src != "imported") {
 		return flowAttr{}, false
 	}

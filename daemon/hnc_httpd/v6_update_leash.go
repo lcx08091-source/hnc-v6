@@ -277,8 +277,8 @@ func (e *updateLeashEngine) ReloadFromDisk() {
 		return
 	}
 	var (
-		cbf        connBlockFile
-		hasHncDir  bool
+		cbf       connBlockFile
+		hasHncDir bool
 	)
 	if e.srv != nil && e.srv.hncDir != "" {
 		hasHncDir = true
@@ -489,6 +489,7 @@ func (e *updateLeashEngine) collectLiveFlows() []UpdateFlowInput {
 			continue
 		}
 		k := ent.key()
+		apps, names := dpiFlowEvidence(mac, ent.Src, ent.Dst, apps, names)
 		nm := names[ent.Dst]
 		ap := apps[ent.Dst]
 		appID := ap.ID

@@ -1718,6 +1718,7 @@ func (e *guardianHostEngine) collectUIDConnEnrichment() map[int]*guardianUIDConn
 		en.activeConns++
 
 		var dom string
+		apps, names := dpiFlowEvidence(selfDPIClient, "", sk.RemoteIP, apps, names)
 		if n, exists := names[sk.RemoteIP]; exists && n.Name != "" {
 			dom = n.Name
 		} else if a, exists := apps[sk.RemoteIP]; exists && a.Name != "" {
@@ -3946,6 +3947,7 @@ func (s *server) apiLocalAppsPrivacyAudit(w http.ResponseWriter, r *http.Request
 		meta := e.resolveAppMeta(sk.UID)
 
 		var domain, ipCat, ipAppLabel string
+		apps, names := dpiFlowEvidence(selfDPIClient, "", sk.RemoteIP, apps, names)
 		if n, ok := names[sk.RemoteIP]; ok {
 			domain = n.Name
 			ipCat = n.Category

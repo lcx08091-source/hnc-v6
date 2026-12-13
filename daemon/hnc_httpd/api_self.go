@@ -383,7 +383,7 @@ func (s *server) apiSelfAttrib(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if ip := net.ParseIP(host); ip != nil {
-				if n, ok := names[ip.String()]; ok {
+				if n, ok := names[ip.String()]; ok && dpiOwnerMatches(n.Client, selfDPIClient, "") {
 					m["name"] = n.Name
 					if n.AppName != "" {
 						m["app"] = n.AppName

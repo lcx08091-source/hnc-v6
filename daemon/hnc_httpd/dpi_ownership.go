@@ -152,3 +152,28 @@ func (s *server) currentDeviceIPs(now time.Time) map[string][]string {
 	}
 	return out
 }
+
+const selfDPIClient = output.SelfCaptureScope
+
+// 没有 scope 的旧文件仍按原语义读取。临时地址只能用于对应设备的会话，
+// 不可用作本机域名或按 MAC 生效的策略。
+func dpiOwnerMatches(owner, mac, clientIP string) bool {
+	return owner == "" || (mac != "" && strings.EqualFold(mac, owner)) ||
+		(mac != selfDPIClient && clientIP != "" && strings.HasPrefix(owner, "ip:") && owner[3:] == clientIP)
+}
+
+// 仅对指定远端使用。返回原只读表或 nil，免去每条连接复制数千条反查记录。
+// 单独的用户纠正与带五元组的证据仍可独立生效。
+func dpiFlowEvidence(mac, clientIP, remoteIP string, apps map[string]ipApp, names map[string]ipName) (map[string]ipApp, map[string]ipName) {
+	if !dpiOwnerMatches(apps[remoteIP].Client, mac, clientIP) {
+		apps = nil
+	}
+	if !dpiOwnerMatches(names[remoteIP].Client, mac, clientIP) {
+		names = nil
+	}
+	a, n := apps[remoteIP], names[remoteIP]
+	if a.ID != "" && n.App != "" && a.ID != n.App && appTier(a.Category) == tierApp && appTier(n.Category) == tierApp {
+		return nil, nil
+	}
+	return apps, names
+}

@@ -17,16 +17,16 @@
 // in main.go. Entries older than 5 minutes are pruned — by then the IP
 // likely belongs to a different CDN tenant and re-marking would mislead.
 //
-// CDN tenant collisions are unavoidable: one IP can serve multiple apps.
-// Last-writer-wins is the chosen policy — this is a pragmatic LIFO that
-// matches user mental model ("I just hit Douyin, the limit should kick in"),
-// at the cost of brief mis-marking when an IP is rapidly multiplexed.
+// 对同一 IP 的互斥应用证据保留最近一次观察，但在冲突过期前不下发。
+// 推断、SDK、私网、共享地址均不可作为已验证的应用限速目标。
 
 package output
 
 import (
+	"container/list"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -56,7 +56,12 @@ type IPAppObs struct {
 	Src      string `json:"src,omitempty"` // "flow", "tls", "dns"
 	// v5.14: 规则分类。下游(httpd「正在用」、apply_app_limits)据此区分真应用与
 	// 广告/统计 SDK/CDN 等共用基础设施。
-	Category string `json:"category,omitempty"`
+	Category       string `json:"category,omitempty"`
+	Client         string `json:"client,omitempty"`
+	Ambiguous      bool   `json:"ambiguous,omitempty"`
+	Inferred       bool   `json:"inferred,omitempty"`
+	ambiguousUntil int64
+	element        *list.Element
 }
 
 type ipAppMapFile struct {
@@ -67,9 +72,13 @@ type ipAppMapFile struct {
 // IPAppMap is a thread-safe in-memory store updated on the hot path
 // (every classified flow) and flushed periodically.
 type IPAppMap struct {
-	mu      sync.Mutex
-	entries map[string]*IPAppObs // ip → most recent observation
-	path    string
+	names      *IPNameTable
+	flushMu    sync.Mutex
+	recent     list.List
+	wroteEmpty bool
+	mu         sync.Mutex
+	entries    map[string]*IPAppObs // ip → most recent observation
+	path       string
 }
 
 func NewIPAppMap() *IPAppMap {
@@ -82,36 +91,70 @@ func NewIPAppMap() *IPAppMap {
 func (m *IPAppMap) SetPath(p string) {
 	m.mu.Lock()
 	m.path = p
+	m.wroteEmpty = false
 	m.mu.Unlock()
 }
 
-// Record updates the map. Called from EventFlow / applyRuleHitLocked
-// hot path; must be cheap. Last-writer-wins for the IP.
-// src indicates the attribution source: "flow", "tls", or "dns".
-func (m *IPAppMap) Record(ip, appID, name, category string, now int64, src string) {
-	if ip == "" || appID == "" {
+func (m *IPAppMap) removeLocked(e *IPAppObs) {
+	delete(m.entries, e.IP)
+	if e.element != nil {
+		m.recent.Remove(e.element)
+	}
+}
+
+// Record 只更新内存。有限的 LRU 在写入时就执行上限，不能等 30/120 秒落盘时再截断。
+func (m *IPAppMap) Record(ip, appID, name, category string, now int64, src string, client ...string) {
+	addr := net.ParseIP(ip)
+	if addr == nil || !addr.IsGlobalUnicast() || addr.IsPrivate() || isFakeIP(addr) ||
+		appID == "" || len(appID) > 64 || strings.ContainsAny(appID, " \t\r\n") || now <= 0 {
 		return
 	}
+	if strings.Contains(ip, ":") {
+		ip = addr.String()
+	}
+	inferred := src == "causal_burst" || src == "splt" || src == "udp_sig" || src == "ech_dns" || src == "fingerprint"
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e := m.entries[ip]
 	if e == nil {
+		if len(m.entries) >= ipAppMapMaxEntries {
+			if old := m.recent.Back(); old != nil {
+				m.removeLocked(old.Value.(*IPAppObs))
+			}
+		}
 		e = &IPAppObs{IP: ip}
+		e.element = m.recent.PushFront(e)
 		m.entries[ip] = e
+	} else {
+		if e.LastSeen > now {
+			return
+		}
+		age := now - e.LastSeen
+		if age < ipAppMapMaxAgeSec {
+			// 低置信度观察不得覆盖有效规则，或反过来给旧判断续期。
+			if inferred && !e.Inferred {
+				return
+			}
+			if e.AppID != appID && !e.Inferred && !inferred && AppTier(e.Category) == TierApp {
+				e.ambiguousUntil = e.LastSeen + ipAppMapMaxAgeSec
+				if AppTier(category) != TierApp && age < ipAppKeepRealSec {
+					e.Ambiguous = true
+					return
+				}
+			}
+		}
+		m.recent.MoveToFront(e.element)
 	}
-	// v5.14: 共用 IP 上的 SDK/广告命中不覆盖近期的真应用归属。旧的"后写者胜"
-	// 会让友盟/穿山甲这类几十个 App 共用的域名把抖音的 IP 抢走, 「正在用」
-	// 与应用级限速都跟着错。真应用条目 2 分钟内只被真应用覆盖。
-	if e.AppID != "" && e.AppID != appID && AppTier(e.Category) == TierApp &&
-		AppTier(category) != TierApp && now-e.LastSeen < ipAppKeepRealSec {
-		return
+	e.AppID, e.Name, e.Category, e.LastSeen, e.Src = appID, name, category, now, src
+	e.Ambiguous, e.Inferred = now < e.ambiguousUntil, inferred
+	e.Client = ""
+	if len(client) > 0 {
+		e.Client = client[0]
 	}
-	e.AppID = appID
-	e.Name = name
-	e.Category = category
-	e.LastSeen = now
-	e.Src = src
+	m.wroteEmpty = false
 }
+
+const ipAppMapMaxAgeSec = int64(ipAppMapMaxAge / time.Second)
 
 const ipAppKeepRealSec = 120
 
@@ -147,24 +190,43 @@ func AppTier(category string) int {
 // and a flat plain-text file (ip<space>app_id, one per line) that shell
 // scripts can read without a JSON parser — Android base doesn't ship jq.
 func (m *IPAppMap) Flush(now time.Time) error {
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
 	m.mu.Lock()
-	cutoff := now.Add(-ipAppMapMaxAge).Unix()
+	if len(m.entries) == 0 && m.wroteEmpty {
+		m.mu.Unlock()
+		return nil
+	}
+	n := now.Unix()
 	out := make([]IPAppObs, 0, len(m.entries))
-	for ip, e := range m.entries {
-		if e.LastSeen < cutoff {
-			delete(m.entries, ip)
+	for _, e := range m.entries {
+		if e.LastSeen < n-ipAppMapMaxAgeSec || e.LastSeen > n+5 {
+			m.removeLocked(e)
 			continue
 		}
+		e.Ambiguous = n < e.ambiguousUntil
 		out = append(out, *e)
 	}
-	path := m.path
+	path, names := m.path, m.names
 	m.mu.Unlock()
-
-	// Sort newest-first (clearer for shell reader debug).
-	sort.Slice(out, func(i, j int) bool { return out[i].LastSeen > out[j].LastSeen })
-	if len(out) > ipAppMapMaxEntries {
-		out = out[:ipAppMapMaxEntries]
+	if names != nil {
+		names.mu.Lock()
+		for i := range out {
+			if el := names.m[out[i].IP]; el != nil {
+				it := el.Value.(*ipNameItem)
+				if it.expire > n && it.e.Ambiguous {
+					out[i].Ambiguous = true
+				}
+			}
+		}
+		names.mu.Unlock()
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].LastSeen == out[j].LastSeen {
+			return out[i].IP < out[j].IP
+		}
+		return out[i].LastSeen > out[j].LastSeen
+	})
 
 	f := ipAppMapFile{
 		GeneratedTs: now.Unix(),
@@ -193,10 +255,18 @@ func (m *IPAppMap) Flush(now time.Time) error {
 	}
 	var flat []byte
 	for _, e := range out {
+		if e.Ambiguous || e.Inferred || AppTier(e.Category) != TierApp || strings.HasPrefix(e.AppID, "_") {
+			continue
+		}
 		flat = append(flat, []byte(e.IP+" "+e.AppID+"\n")...)
 	}
 	if err := atomicWrite(flatPath, flat, 0o644); err != nil {
-		return nil // best-effort, atomicWrite already cleaned up its temp file
+		return fmt.Errorf("写入应用限速地址失败: %w", err)
+	}
+	if len(out) == 0 {
+		m.mu.Lock()
+		m.wroteEmpty = len(m.entries) == 0 && m.path == path
+		m.mu.Unlock()
 	}
 	return nil
 }
@@ -207,6 +277,3 @@ func (m *IPAppMap) Size() int {
 	defer m.mu.Unlock()
 	return len(m.entries)
 }
-
-// Used to keep fmt import alive without exposing a debug helper.
-var _ = fmt.Sprintf

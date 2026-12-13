@@ -428,8 +428,8 @@ func fsPush(ss []fsSample, s fsSample) []fsSample {
 // observe 一轮采样(纯逻辑, 无 I/O; 单测直接喂)。
 //
 //	entries: 本轮 conntrack 快照; events: 自上轮以来的 DESTROY(带最终字节)
-//	owner:   客户端 IP → MAC; cat: 目的 IP → 规则类别("" = 不知道)
-func (st *fsState) observe(now time.Time, entries []ctEntry, events []ctDestroy, owner map[string]string, cat func(dst string) string) {
+//	owner:   客户端 IP → MAC; cat: 客户端、目的 IP → 规则类别("" = 不知道)
+func (st *fsState) observe(now time.Time, entries []ctEntry, events []ctDestroy, owner map[string]string, cat func(src, dst string) string) {
 	dt := 0.0
 	if !st.lastAt.IsZero() {
 		dt = now.Sub(st.lastAt).Seconds()
@@ -469,6 +469,10 @@ func (st *fsState) observe(now time.Time, entries []ctEntry, events []ctDestroy,
 			continue
 		}
 		fl := st.flows[ev.Key]
+		if fl != nil && fl.mac != owner[ev.Src] {
+			delete(st.flows, ev.Key)
+			continue
+		}
 		if fl == nil {
 			// 两次采样之间开始又结束、快照从没见过的短连接: 字节只进设备级序列;
 			// 记一条已结束的占位, 让快照里可能残留的旧读数被跳过
@@ -506,6 +510,11 @@ func (st *fsState) observe(now time.Time, entries []ctEntry, events []ctDestroy,
 		}
 		k := e.key()
 		fl := st.flows[k]
+		moved := fl != nil && fl.mac != mac
+		if moved {
+			delete(st.flows, k)
+			fl = nil
+		}
 		if fl != nil && fl.ended {
 			// 快照里是已结清连接的旧读数(或同五元组新连接): 已结清的按新连接重来
 			if fl.endedAt.Equal(now) {
@@ -520,10 +529,10 @@ func (st *fsState) observe(now time.Time, entries []ctEntry, events []ctDestroy,
 			}
 			fl = &fsFlow{mac: mac, dst: e.Dst, proto: e.Proto, dport: e.Dport, typ: ttUnknown}
 			if cat != nil {
-				fl.cat = cat(e.Dst)
+				fl.cat = cat(e.Src, e.Dst)
 			}
 			st.flows[k] = fl
-			if dt > 0 {
+			if dt > 0 && !moved {
 				// 两次采样之间新建: 全部字节都在这段里, 但起点未知 → 部分样本
 				s := fsSample{dt: dt, up: e.UpB, dn: e.DnB, upP: e.UpPkts, dnP: e.DnPkts, hasPkts: true, partial: true}
 				fl.samples = fsPush(fl.samples, s)
@@ -538,7 +547,7 @@ func (st *fsState) observe(now time.Time, entries []ctEntry, events []ctDestroy,
 		}
 		fl.up, fl.dn, fl.upP, fl.dnP, fl.lastAt, fl.seenTick = e.UpB, e.DnB, e.UpPkts, e.DnPkts, now, true
 		if cat != nil && fl.cat == "" {
-			fl.cat = cat(e.Dst)
+			fl.cat = cat(e.Src, e.Dst)
 		}
 	}
 	// 判类 + 清理
@@ -691,7 +700,8 @@ func flowShapeTick(now time.Time, sn *ctSnapshot, events []ctDestroy, owner map[
 		fsSt.publish()
 		return
 	}
-	cat := func(dst string) string {
+	cat := func(src, dst string) string {
+		apps, names := dpiFlowEvidence(owner[src], src, dst, apps, names)
 		if a, ok := appForIP(dst, apps, names); ok {
 			return a.Category
 		}

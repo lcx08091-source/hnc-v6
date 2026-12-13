@@ -596,6 +596,11 @@ func (w *Writer) SetDiscoverer(d *Discoverer) {
 // SetIPNameTable 接入 v5.18 IP→域名表(取代 nDPI 的 ip_to_host.json 兜底)。传 nil 断开。
 func (w *Writer) SetIPNameTable(t *IPNameTable) {
 	w.ipNames.Store(t)
+	if w.IPAppMap != nil {
+		w.IPAppMap.mu.Lock()
+		w.IPAppMap.names = t
+		w.IPAppMap.mu.Unlock()
+	}
 }
 
 // IPAppMapSize 返回 IP→app 反查表当前条目数。
@@ -743,7 +748,7 @@ func (w *Writer) RecordTLS(clientMAC, clientIP, remoteIP, sni, ja4 string, ts ti
 	if host != "" || ja4 != "" || qtp != "" {
 		var r l3Rule
 		var ok bool
-		var echBlindHit bool
+		var echBlindHit, fingerprintHit bool
 		isBlindOrECH := IsECHBlindOrOuterSNI(host, IsECHOuterHost(host))
 		if host != "" {
 			c.LastSNI = host
@@ -757,6 +762,7 @@ func (w *Writer) RecordTLS(clientMAC, clientIP, remoteIP, sni, ja4 string, ts ti
 			if cr, cok := MatchCompiledEncrypted(ja4, alpn, qtp, "", net.ParseIP(remoteIP), "", 0); cok {
 				r = l3Rule{ID: cr.AppID, Name: cr.AppName, Category: cr.Category, Priority: PrioritySpecific, Verified: true}
 				ok = true
+				fingerprintHit = true
 				evid := "fp:" + ja4
 				if ja4 == "" && qtp != "" {
 					evid = "qtp:" + qtp
@@ -772,6 +778,7 @@ func (w *Writer) RecordTLS(clientMAC, clientIP, remoteIP, sni, ja4 string, ts ti
 		}
 		if (!ok || strings.HasPrefix(r.ID, "_")) && isBlindOrECH {
 			if verd, vok := DefaultECHBlindEngine.Infer(ECHBlindQuery{
+				ClientKey: CaptureClientKey(clientMAC, clientIP),
 				ClientIP:  clientIP,
 				RemoteIP:  remoteIP,
 				DstPort:   443,
@@ -818,7 +825,11 @@ func (w *Writer) RecordTLS(clientMAC, clientIP, remoteIP, sni, ja4 string, ts ti
 		}
 		if ok && r.ID != "" && remoteIP != "" {
 			if r.Verified && !isBlindOrECH && w.IPAppMap != nil {
-				w.IPAppMap.Record(remoteIP, r.ID, r.Name, r.Category, now, "tls")
+				source := "tls"
+				if fingerprintHit {
+					source = "fingerprint"
+				}
+				w.IPAppMap.Record(remoteIP, r.ID, r.Name, r.Category, now, source, CaptureClientKey(c.ClientMAC, c.ClientIP))
 			}
 			// v5.9.7: 证据账本(TLS 源, log-odds=2.0; 排除未验证 ECH 盲猜)
 			if (r.Verified || !isBlindOrECH) && w.evidence != nil && c.ClientMAC != "" {
@@ -973,7 +984,7 @@ func (w *Writer) RecordFlow(clientMAC, clientIP, remoteIPRaw string, isUDP bool,
 	} else {
 		matchedFallback := false
 		if t := w.ipNames.Load(); t != nil {
-			if e, hostOK := t.Lookup(remoteIPStr, ts); hostOK {
+			if e, hostOK := t.LookupForClient(remoteIPStr, CaptureClientKey(clientMAC, clientIP), ts); hostOK {
 				hostRule, hostRuleOK := classifyHost(e.Name)
 				if !hostRuleOK && e.CNAME != "" {
 					hostRule, hostRuleOK = classifyHost(e.CNAME)
@@ -1084,7 +1095,16 @@ func (w *Writer) applyRuleHitLocked(c *clientAgg, r l3Rule, remoteEvidence strin
 	// remote IPs (not the client itself); we use remoteIP from EventFlow which
 	// is already the non-client side.
 	if remoteIP != nil && w.IPAppMap != nil && r.ID != "" {
-		w.IPAppMap.Record(remoteIPStr, r.ID, r.Name, r.Category, now, "flow")
+		src := "flow"
+		switch {
+		case remoteEvidence == "causal_burst":
+			src = "causal_burst"
+		case strings.HasPrefix(remoteEvidence, "splt:"):
+			src = "splt"
+		case strings.HasPrefix(remoteEvidence, "ipname:"):
+			src = "ipname"
+		}
+		w.IPAppMap.Record(remoteIPStr, r.ID, r.Name, r.Category, now, src, CaptureClientKey(c.ClientMAC, c.ClientIP))
 	}
 }
 
@@ -1741,8 +1761,9 @@ func (w *Writer) RecordDNSAnswersMeta(clientMAC, qname string, records []DNSAnsw
 		return
 	}
 	nowMs := ts.UnixMilli()
+	addresses, _ := chainAddresses(host, records)
 	w.mu.Lock()
-	for _, rr := range records {
+	for _, rr := range addresses {
 		if rr.Type == 1 || rr.Type == 28 || rr.Type == 64 || rr.Type == 65 {
 			if rr.Value != "" {
 				w.dnsRing.RecordResponse(clientMAC, rr.Value, host, nowMs)
@@ -1789,7 +1810,7 @@ func (w *Writer) ObserveHandshakeSideChannel(clientMAC, clientIP, remoteIP, sni 
 				mb.OnHandshake(nowMs, dtMs, firstConsume, isQUIC)
 			}
 			if recovered != "" && remoteIP != "" && w.IPAppMap != nil {
-				w.IPAppMap.Record(remoteIP, r.ID, r.Name, r.Category, ts.Unix(), "ech_dns")
+				w.IPAppMap.Record(remoteIP, r.ID, r.Name, r.Category, ts.Unix(), "ech_dns", c.ClientMAC)
 			}
 		}
 	}
@@ -1845,18 +1866,19 @@ func (w *Writer) ObserveFlowSideChannel(clientMAC, clientIP, remoteIP string, is
 		switch udpSig {
 		case "stun", "dtls_srtp":
 			appID = "webrtc_rtc"
-			w.IPAppMap.Record(remoteIP, appID, "实时音视频通话", "voip", now, "udp_sig")
+			w.IPAppMap.Record(remoteIP, appID, "实时音视频通话", "voip", now, "udp_sig", c.ClientMAC)
 		case "kcp_game":
 			appID = "realtime_game_udp"
-			w.IPAppMap.Record(remoteIP, appID, "实时竞技手游", "game", now, "udp_sig")
+			w.IPAppMap.Record(remoteIP, appID, "实时竞技手游", "game", now, "udp_sig", c.ClientMAC)
 		case "wireguard":
 			appID = "_tunnel"
-			w.IPAppMap.Record(remoteIP, appID, "WireGuard 隧道", "vpn", now, "udp_sig")
+			w.IPAppMap.Record(remoteIP, appID, "WireGuard 隧道", "vpn", now, "udp_sig", c.ClientMAC)
 		}
 	}
 	if appID == "" && w.IPAppMap != nil && remoteIP != "" {
 		w.IPAppMap.mu.Lock()
-		if e := w.IPAppMap.entries[remoteIP]; e != nil {
+		if e := w.IPAppMap.entries[remoteIP]; e != nil && !e.Ambiguous && !e.Inferred &&
+			(e.Client == "" || e.Client == c.ClientMAC) && now >= e.LastSeen && now-e.LastSeen <= ipAppMapMaxAgeSec {
 			appID = e.AppID
 		}
 		w.IPAppMap.mu.Unlock()

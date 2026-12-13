@@ -62,6 +62,7 @@ type PendingDNSSlot struct {
 	KeyHash    uint64
 	QName      string
 	Consumed   bool
+	Ambiguous  bool
 }
 
 // PendingDNSRing is an O(1) fixed-size 256-slot open-addressed table protected by Writer.mu.
@@ -83,11 +84,17 @@ func (r *PendingDNSRing) RecordResponse(mac, resolvedIP, qname string, nowMs int
 	}
 	kh := dnsPairHash(mac, resolvedIP)
 	idx := kh & 0xff
+	old := r.slots[idx]
+	if old.KeyHash == kh && old.RespMonoMs > nowMs {
+		return
+	}
+	conflict := old.KeyHash == kh && nowMs-old.RespMonoMs <= 15000 && (old.Ambiguous || old.QName != qname)
 	r.slots[idx] = PendingDNSSlot{
 		RespMonoMs: nowMs,
 		KeyHash:    kh,
 		QName:      qname,
 		Consumed:   false,
+		Ambiguous:  conflict,
 	}
 }
 
@@ -99,7 +106,7 @@ func (r *PendingDNSRing) MatchHandshake(mac, remoteIP string, nowMs int64) (int6
 	}
 	kh := dnsPairHash(mac, remoteIP)
 	slot := &r.slots[kh&0xff]
-	if slot.KeyHash != kh || slot.RespMonoMs <= 0 {
+	if slot.KeyHash != kh || slot.RespMonoMs <= 0 || slot.Ambiguous {
 		return 0, "", false
 	}
 	dt := nowMs - slot.RespMonoMs
