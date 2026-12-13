@@ -365,6 +365,11 @@ func TestClsactClassifierOwnership(t *testing.T) {
 		if err != nil || len(filters) != 1 || !hncClsactFilter(filters[0], p) {
 			t.Fatalf("owned hook lost: %+v err=%v", filters, err)
 		}
+		other := append(append([]byte{}, data...), buildRawAttr(11, []byte{7, 0, 0, 0})...)
+		fs, _, err := parseFilterMsgs(buildMsg(rtmNewTFilter, other))
+		if err != nil || len(fs) != 1 || hncClsactFilter(fs[0], p) {
+			t.Fatalf("inactive chain counted as HNC: %+v err=%v", fs, err)
+		}
 		for _, mutate := range []func(*TFilter){
 			func(f *TFilter) { f.BPFName += "_other" },
 			func(f *TFilter) { f.Handle++ },

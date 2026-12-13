@@ -29,6 +29,7 @@
 
 #include <arpa/inet.h>
 #include <net/if.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -104,6 +105,7 @@
 #define RC_NETLINK   3
 #define RC_USAGE     4
 #define RC_MAP       5
+#define RC_PARTIAL   8
 
 #define LOGE(...) do { fprintf(stderr, "clsact_ctl: "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } while (0)
 #define LOGI(...) do { fprintf(stderr, "clsact_ctl: "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } while (0)
@@ -171,61 +173,200 @@ static void addattr_nest_end(struct nlmsghdr *n, size_t nest_off)
 
 static uint32_t g_seq;
 
-static int rtnl_talk(int fd, struct nlmsghdr *req)
+/* 只认可完整 dump 中的精确匹配。0 为确认不存在，负数为无权限、响应中断或无法判定。 */
+struct tc_attr {
+    const uint8_t *ptr;
+    size_t len;
+};
+
+static int parse_attrs(const uint8_t *buf, size_t len, struct tc_attr *attrs, size_t count)
 {
-    uint8_t buf[8192] __attribute__((aligned(NLMSG_ALIGNTO)));
+    while (len) {
+        struct rtattr a;
+        if (len < sizeof(a))
+            return -EBADMSG;
+        memcpy(&a, buf, sizeof(a));
+        if (a.rta_len < RTA_LENGTH(0) || a.rta_len > len)
+            return -EBADMSG;
+        unsigned type = a.rta_type & NLA_TYPE_MASK;
+        if (type > 0 && type < count) {
+            attrs[type].ptr = buf + RTA_LENGTH(0);
+            attrs[type].len = a.rta_len - RTA_LENGTH(0);
+        }
+        size_t step = RTA_ALIGN(a.rta_len);
+        if (step > len)
+            return a.rta_len == len ? 0 : -EBADMSG;
+        buf += step;
+        len -= step;
+    }
+    return 0;
+}
+
+static int attr_name_eq(const struct tc_attr *attr, const char *name)
+{
+    return attr->len == strlen(name) + 1 && memcmp(attr->ptr, name, attr->len) == 0;
+}
+
+static int match_hnc_object(const struct nl_tc_req *req, const uint8_t *data, size_t len)
+{
+    struct tcmsg t;
+    if (len < NLMSG_ALIGN(sizeof(t)))
+        return -EBADMSG;
+    memcpy(&t, data, sizeof(t));
+    if (t.tcm_ifindex != req->t.tcm_ifindex || t.tcm_parent != req->t.tcm_parent)
+        return 0;
+    int qdisc = req->n.nlmsg_type == RTM_GETQDISC;
+    if (qdisc) {
+        if (t.tcm_handle != TC_H_CLSACT_HANDLE)
+            return 0;
+    } else if (t.tcm_handle != HNC_FILTER_HANDLE ||
+               t.tcm_info != (((uint32_t)HNC_FILTER_PREF << 16) | htons(ETH_P_ALL))) {
+        return 0;
+    }
+
+    struct tc_attr a[TCA_MAX + 1] = {{0}};
+    int rc = parse_attrs(data + NLMSG_ALIGN(sizeof(t)), len - NLMSG_ALIGN(sizeof(t)), a, TCA_MAX + 1);
+    if (rc < 0 || !a[TCA_KIND].ptr)
+        return -EBADMSG;
+    if (qdisc)
+        return attr_name_eq(&a[TCA_KIND], "clsact");
+    if (!attr_name_eq(&a[TCA_KIND], HNC_FILTER_KIND))
+        return 0;
+    if (a[TCA_CHAIN].ptr) {
+        uint32_t chain;
+        if (a[TCA_CHAIN].len != sizeof(chain))
+            return -EBADMSG;
+        memcpy(&chain, a[TCA_CHAIN].ptr, sizeof(chain));
+        if (chain != 0)
+            return 0;
+    }
+    struct tc_attr opt[TCA_BPF_MAX + 1] = {{0}};
+    rc = parse_attrs(a[TCA_OPTIONS].ptr, a[TCA_OPTIONS].len, opt, TCA_BPF_MAX + 1);
+    if (rc < 0)
+        return rc;
+    const char *name = t.tcm_parent == TC_H_INGRESS_PARENT ? HNC_PROG_NAME : HNC_EGRESS_NAME;
+    if (!opt[TCA_BPF_NAME].ptr)
+        return -ENODATA;
+    if (!attr_name_eq(&opt[TCA_BPF_NAME], name))
+        return 0;
+    uint32_t flags;
+    if (opt[TCA_BPF_FLAGS].len != sizeof(flags))
+        return -ENODATA;
+    memcpy(&flags, opt[TCA_BPF_FLAGS].ptr, sizeof(flags));
+    return (flags & TCA_BPF_FLAG_ACT_DIRECT) != 0;
+}
+
+static int rtnl_exchange(int fd, struct nl_tc_req *req)
+{
+    uint8_t buf[65536];
     struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
-    struct iovec iov = { .iov_base = req, .iov_len = req->nlmsg_len };
+    struct iovec iov = { .iov_base = req, .iov_len = req->n.nlmsg_len };
     struct msghdr msg = { .msg_name = &sa, .msg_namelen = sizeof(sa),
                           .msg_iov = &iov, .msg_iovlen = 1 };
+    struct timeval tv = { .tv_sec = 3 };
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0)
+        return -errno;
     ssize_t sent;
     do {
         sent = sendmsg(fd, &msg, MSG_NOSIGNAL);
     } while (sent < 0 && errno == EINTR);
     if (sent < 0)
         return -errno;
+    if ((size_t)sent != iov.iov_len)
+        return -EIO;
 
-    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-    for (int tries = 0; tries < 16; tries++) {
+    const int query = req->n.nlmsg_type == RTM_GETQDISC || req->n.nlmsg_type == RTM_GETTFILTER;
+    const int wanted = req->n.nlmsg_type == RTM_GETQDISC ? RTM_NEWQDISC : RTM_NEWTFILTER;
+    int found = 0;
+    for (int tries = 0; tries < 64; tries++) {
+        iov.iov_base = buf;
+        iov.iov_len = sizeof(buf);
+        msg.msg_namelen = sizeof(sa);
+        msg.msg_flags = 0;
         ssize_t n;
         do {
-            n = recv(fd, buf, sizeof(buf), 0);
+            n = recvmsg(fd, &msg, 0);
         } while (n < 0 && errno == EINTR);
         if (n < 0)
             return -errno;
         if (n == 0)
             return -ECONNRESET;
-
+        if ((msg.msg_flags & MSG_TRUNC) || (size_t)n > sizeof(buf))
+            return -EMSGSIZE;
+        if (msg.msg_namelen != sizeof(sa) || sa.nl_family != AF_NETLINK || sa.nl_pid != 0)
+            return -EPROTO;
         size_t rem = (size_t)n;
-        for (size_t off = 0; rem >= sizeof(struct nlmsghdr); ) {
+        for (size_t off = 0; rem; ) {
             struct nlmsghdr h;
+            if (rem < sizeof(h))
+                return -EBADMSG;
             memcpy(&h, buf + off, sizeof(h));
-            if (h.nlmsg_len < sizeof(struct nlmsghdr) || (size_t)h.nlmsg_len > rem)
-                break;
-            size_t msg_off = off;
+            if (h.nlmsg_len < NLMSG_HDRLEN || h.nlmsg_len > rem)
+                return -EBADMSG;
+            const uint8_t *data = buf + off + NLMSG_HDRLEN;
+            size_t len = h.nlmsg_len - NLMSG_HDRLEN;
             size_t step = NLMSG_ALIGN(h.nlmsg_len);
             if (step > rem)
                 step = rem;
             off += step;
             rem -= step;
-            if (h.nlmsg_seq != g_seq)
+            if (h.nlmsg_type == NLMSG_OVERRUN)
+                return -ENOBUFS;
+            if (h.nlmsg_seq != req->n.nlmsg_seq)
                 continue;
-            if (h.nlmsg_type == NLMSG_ERROR) {
-                if (h.nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr)))
+            if (h.nlmsg_flags & NLM_F_DUMP_INTR)
+                return -EINTR;
+            if (h.nlmsg_type == NLMSG_ERROR || h.nlmsg_type == NLMSG_DONE) {
+                int err = 0;
+                if ((h.nlmsg_type == NLMSG_ERROR && len < sizeof(struct nlmsgerr)) ||
+                    (len && len < sizeof(err)))
                     return -EBADMSG;
-                struct nlmsgerr e;
-                memcpy(&e, buf + msg_off + NLMSG_LENGTH(0), sizeof(e));
-                if (e.error == 0 || e.error == -EEXIST)
-                    return 0;
-                return e.error;
+                if (len)
+                    memcpy(&err, data, sizeof(err));
+                if (err)
+                    return err < 0 && err >= -4095 ? err : -EBADMSG;
+                if (query)
+                    return h.nlmsg_type == NLMSG_DONE ? found : -ENODATA;
+                return h.nlmsg_type == NLMSG_ERROR ? 0 : -EPROTO;
             }
-            if (h.nlmsg_type == NLMSG_DONE)
-                return 0;
+            if (query && h.nlmsg_type == wanted) {
+                int rc = match_hnc_object(req, data, len);
+                if (rc < 0)
+                    return rc;
+                if (rc == 1)
+                    found = 1;
+            }
         }
     }
-    return -EPROTO;
+    return -EOVERFLOW;
+}
+
+static int tc_object_exists(int fd, unsigned ifindex, uint32_t parent, uint16_t type)
+{
+    if (!ifindex)
+        return -ENODEV;
+    struct nl_tc_req req = {0};
+    req.n.nlmsg_len   = NLMSG_LENGTH(sizeof(req.t));
+    req.n.nlmsg_type  = type;
+    req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    req.n.nlmsg_seq   = ++g_seq;
+    req.t.tcm_family  = AF_UNSPEC;
+    req.t.tcm_ifindex = (int)ifindex;
+    req.t.tcm_parent  = parent;
+    return rtnl_exchange(fd, &req);
+}
+
+static int clsact_qdisc_exists(int nlfd, unsigned ifindex)
+{
+    return tc_object_exists(nlfd, ifindex, TC_H_CLSACT_PARENT, RTM_GETQDISC);
+}
+
+static int bpf_filter_exists_dir(int nlfd, unsigned ifindex, uint32_t parent)
+{
+    if (parent != TC_H_INGRESS_PARENT && parent != TC_H_EGRESS_PARENT)
+        return -EINVAL;
+    return tc_object_exists(nlfd, ifindex, parent, RTM_GETTFILTER);
 }
 
 static int rtnl_open(void)
@@ -246,6 +387,9 @@ static int rtnl_open(void)
 
 static int clsact_qdisc_ensure(int nlfd, unsigned ifindex)
 {
+    int existing = clsact_qdisc_exists(nlfd, ifindex);
+    if (existing)
+        return existing < 0 ? existing : 0;
     struct nl_tc_req req;
     memset(&req, 0, sizeof(req));
     req.n.nlmsg_len   = NLMSG_LENGTH(sizeof(req.t));
@@ -260,7 +404,11 @@ static int clsact_qdisc_ensure(int nlfd, unsigned ifindex)
     if (addattr_l(&req.n, sizeof(req), TCA_KIND, "clsact", strlen("clsact") + 1) < 0)
         return -EMSGSIZE;
 
-    int rc = rtnl_talk(nlfd, &req.n);
+    int rc = rtnl_exchange(nlfd, &req);
+    if (rc == 0 || rc == -EEXIST) {
+        int qd = clsact_qdisc_exists(nlfd, ifindex);
+        rc = qd == 1 ? 0 : qd < 0 ? qd : -EEXIST;
+    }
     if (rc == 0)
         LOGI("clsact qdisc present/added (ifindex=%u)", ifindex);
     else
@@ -277,9 +425,12 @@ static int bpf_filter_attach_dir(int nlfd, unsigned ifindex, uint32_t parent,
     memset(&req, 0, sizeof(req));
     req.n.nlmsg_len   = NLMSG_LENGTH(sizeof(req.t));
     req.n.nlmsg_type  = RTM_NEWTFILTER;
-    /* NLM_F_REPLACE is required so install/repair atomically swaps upgraded BPF
-     * programs on handle 1 instead of silently leaving stale programs behind. */
-    req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
+    /* 同一优先级可能已有其他模块的过滤器，仅替换已核验的 HNC 条目。 */
+    int owned = bpf_filter_exists_dir(nlfd, ifindex, parent);
+    if (owned < 0)
+        return owned;
+    req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK |
+                        (owned == 1 ? NLM_F_REPLACE : NLM_F_CREATE | NLM_F_EXCL);
     req.n.nlmsg_seq   = ++g_seq;
     req.t.tcm_family  = AF_UNSPEC;
     req.t.tcm_ifindex = (int)ifindex;
@@ -304,7 +455,11 @@ static int bpf_filter_attach_dir(int nlfd, unsigned ifindex, uint32_t parent,
         return -EMSGSIZE;
     addattr_nest_end(&req.n, opt_off);
 
-    int rc = rtnl_talk(nlfd, &req.n);
+    int rc = rtnl_exchange(nlfd, &req);
+    if (rc == 0) {
+        int fl = bpf_filter_exists_dir(nlfd, ifindex, parent);
+        rc = fl == 1 ? 0 : fl < 0 ? fl : -EIO;
+    }
     if (rc == 0)
         LOGI("bpf filter (%s) attached at parent=0x%x pref=%d (fd=%d)",
              prog_name, parent, HNC_FILTER_PREF, prog_fd);
@@ -313,137 +468,11 @@ static int bpf_filter_attach_dir(int nlfd, unsigned ifindex, uint32_t parent,
     return rc;
 }
 
-static int rtnl_query_hnc_filter(int fd, struct nlmsghdr *req)
-{
-    uint8_t buf[8192] __attribute__((aligned(NLMSG_ALIGNTO)));
-    struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
-    struct iovec iov = { .iov_base = req, .iov_len = req->nlmsg_len };
-    struct msghdr msg = { .msg_name = &sa, .msg_namelen = sizeof(sa),
-                          .msg_iov = &iov, .msg_iovlen = 1 };
-    ssize_t sent;
-    do {
-        sent = sendmsg(fd, &msg, MSG_NOSIGNAL);
-    } while (sent < 0 && errno == EINTR);
-    if (sent < 0)
-        return 0;
-
-    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-    int saw_tfilter = 0;
-    int saw_bpf_name = 0;
-    int name_matched = 0;
-
-    for (int tries = 0; tries < 16; tries++) {
-        ssize_t n;
-        do {
-            n = recv(fd, buf, sizeof(buf), 0);
-        } while (n < 0 && errno == EINTR);
-        if (n <= 0)
-            return 0;
-
-        size_t rem = (size_t)n;
-        for (size_t off = 0; rem >= sizeof(struct nlmsghdr); ) {
-            struct nlmsghdr h;
-            memcpy(&h, buf + off, sizeof(h));
-            if (h.nlmsg_len < sizeof(struct nlmsghdr) || (size_t)h.nlmsg_len > rem)
-                break;
-            size_t msg_off = off;
-            size_t step = NLMSG_ALIGN(h.nlmsg_len);
-            if (step > rem)
-                step = rem;
-            off += step;
-            rem -= step;
-            if (h.nlmsg_seq != g_seq)
-                continue;
-
-            if (h.nlmsg_type == RTM_NEWTFILTER &&
-                (size_t)h.nlmsg_len >= NLMSG_LENGTH(sizeof(struct tcmsg))) {
-                saw_tfilter = 1;
-                size_t attr_off = NLMSG_SPACE(sizeof(struct tcmsg));
-                if ((size_t)h.nlmsg_len > attr_off) {
-                    size_t attr_rem = (size_t)h.nlmsg_len - attr_off;
-                    const uint8_t *ap = buf + msg_off + attr_off;
-                    while (attr_rem >= sizeof(struct rtattr)) {
-                        struct rtattr rta;
-                        memcpy(&rta, ap, sizeof(rta));
-                        if (rta.rta_len < sizeof(struct rtattr) || (size_t)rta.rta_len > attr_rem)
-                            break;
-                        if ((rta.rta_type & 0x3fffU) == TCA_OPTIONS &&
-                            (size_t)rta.rta_len > RTA_LENGTH(0)) {
-                            size_t sub_rem = (size_t)rta.rta_len - RTA_LENGTH(0);
-                            const uint8_t *sp = ap + RTA_LENGTH(0);
-                            while (sub_rem >= sizeof(struct rtattr)) {
-                                struct rtattr srta;
-                                memcpy(&srta, sp, sizeof(srta));
-                                if (srta.rta_len < sizeof(struct rtattr) || (size_t)srta.rta_len > sub_rem)
-                                    break;
-                                if ((srta.rta_type & 0x3fffU) == TCA_BPF_NAME &&
-                                    (size_t)srta.rta_len > RTA_LENGTH(0)) {
-                                    size_t pay_len = (size_t)srta.rta_len - RTA_LENGTH(0);
-                                    char pname[64];
-                                    size_t cp = pay_len < (sizeof(pname) - 1U) ? pay_len : (sizeof(pname) - 1U);
-                                    memcpy(pname, sp + RTA_LENGTH(0), cp);
-                                    pname[cp] = '\0';
-                                    saw_bpf_name = 1;
-                                    if (strncmp(pname, HNC_PROG_NAME, strlen(HNC_PROG_NAME)) == 0)
-                                        name_matched = 1;
-                                }
-                                size_t sstep = RTA_ALIGN(srta.rta_len);
-                                if (sstep > sub_rem)
-                                    break;
-                                sp += sstep;
-                                sub_rem -= sstep;
-                            }
-                        }
-                        size_t astep = RTA_ALIGN(rta.rta_len);
-                        if (astep > attr_rem)
-                            break;
-                        ap += astep;
-                        attr_rem -= astep;
-                    }
-                }
-            } else if (h.nlmsg_type == NLMSG_ERROR) {
-                if (h.nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr)))
-                    return 0;
-                struct nlmsgerr e;
-                memcpy(&e, buf + msg_off + NLMSG_LENGTH(0), sizeof(e));
-                if (e.error != 0)
-                    return 0;
-                if (saw_bpf_name)
-                    return name_matched;
-                return saw_tfilter ? 1 : 1;
-            } else if (h.nlmsg_type == NLMSG_DONE) {
-                if (saw_bpf_name)
-                    return name_matched;
-                return saw_tfilter;
-            }
-        }
-    }
-    return 0;
-}
-
-static int bpf_filter_exists_dir(int nlfd, unsigned ifindex, uint32_t parent)
-{
-    struct nl_tc_req req;
-    memset(&req, 0, sizeof(req));
-    req.n.nlmsg_len   = NLMSG_LENGTH(sizeof(req.t));
-    req.n.nlmsg_type  = RTM_GETTFILTER;
-    req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
-    req.n.nlmsg_seq   = ++g_seq;
-    req.t.tcm_family  = AF_UNSPEC;
-    req.t.tcm_ifindex = (int)ifindex;
-    req.t.tcm_parent  = parent;
-    req.t.tcm_info    = ((uint32_t)HNC_FILTER_PREF << 16) | htons(ETH_P_ALL);
-    req.t.tcm_handle  = HNC_FILTER_HANDLE;
-    if (addattr_l(&req.n, sizeof(req), TCA_KIND, HNC_FILTER_KIND,
-                  strlen(HNC_FILTER_KIND) + 1) < 0)
-        return 0;
-    return rtnl_query_hnc_filter(nlfd, &req.n);
-}
-
 static int bpf_filter_detach_dir(int nlfd, unsigned ifindex, uint32_t parent)
 {
+    int owned = bpf_filter_exists_dir(nlfd, ifindex, parent);
+    if (owned != 1)
+        return owned;
     struct nl_tc_req req;
     memset(&req, 0, sizeof(req));
     req.n.nlmsg_len   = NLMSG_LENGTH(sizeof(req.t));
@@ -458,22 +487,11 @@ static int bpf_filter_detach_dir(int nlfd, unsigned ifindex, uint32_t parent)
     if (addattr_l(&req.n, sizeof(req), TCA_KIND, HNC_FILTER_KIND,
                   strlen(HNC_FILTER_KIND) + 1) < 0)
         return -EMSGSIZE;
-    return rtnl_talk(nlfd, &req.n);
-}
-
-static int clsact_qdisc_exists(int nlfd, unsigned ifindex)
-{
-    struct nl_tc_req req;
-    memset(&req, 0, sizeof(req));
-    req.n.nlmsg_len   = NLMSG_LENGTH(sizeof(req.t));
-    req.n.nlmsg_type  = RTM_GETQDISC;
-    req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
-    req.n.nlmsg_seq   = ++g_seq;
-    req.t.tcm_family  = AF_UNSPEC;
-    req.t.tcm_ifindex = (int)ifindex;
-    req.t.tcm_parent  = TC_H_CLSACT_PARENT;
-    req.t.tcm_handle  = TC_H_CLSACT_HANDLE;
-    return rtnl_talk(nlfd, &req.n) == 0;
+    int rc = rtnl_exchange(nlfd, &req);
+    if (rc < 0 && rc != -ENOENT)
+        return rc;
+    int present = bpf_filter_exists_dir(nlfd, ifindex, parent);
+    return present == 1 ? -EBUSY : present;
 }
 
 /* ── Mini ELF Loader (Overflow & Alignment Hardened) ─────────────────── */
@@ -815,7 +833,10 @@ static int load_prog_sec(struct elf_ctx *c, const char *sec_name,
 
 static int ensure_pin_dir(void)
 {
-    if (mkdir(PIN_DIR, 0755) == 0 || errno == EEXIST)
+    if (mkdir(PIN_DIR, 0700) == 0)
+        return 0;
+    struct stat st;
+    if (errno == EEXIST && lstat(PIN_DIR, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid())
         return 0;
     LOGE("mkdir %s: %s", PIN_DIR, strerror(errno));
     return -1;
@@ -832,6 +853,46 @@ static int bpf_map_get_info_by_fd(int fd, struct bpf_map_info *info)
     return sys_bpf(HNC_BPF_OBJ_GET_INFO_BY_FD, &a);
 }
 
+/* 仅把本模块的固定 pin 路径和匹配的 map ABI 视作可管理对象。
+ * 未获取 map 信息时不能按经验长度将内核键或值复制到栈。 */
+static int hnc_map_schema(const char *path, const struct bpf_map_info *i)
+{
+    if (!i->id)
+        return 0;
+    if (!strcmp(path, STATS_MAP_PIN))
+        return (i->type == BPF_MAP_TYPE_PERCPU_ARRAY || i->type == BPF_MAP_TYPE_ARRAY) &&
+               i->key_size == 4U && i->value_size == 24U && i->max_entries == 128U;
+    if (!strcmp(path, MAP_PIN) || !strcmp(path, MAC_MAP_PIN))
+        return i->type == BPF_MAP_TYPE_HASH && i->value_size == 4U && i->max_entries == 256U &&
+               i->key_size == (!strcmp(path, MAP_PIN) ? 4U : sizeof(struct mac_key));
+    return 0;
+}
+
+static int open_pinned_path(const char *pin_path, int quiet)
+{
+    union bpf_attr_pad a;
+    memset(&a, 0, sizeof(a));
+    a.attr.pathname = (uint64_t)(uintptr_t)pin_path;
+    int fd = sys_bpf(BPF_OBJ_GET, &a);
+    if (fd >= 0 && (!strcmp(pin_path, MAP_PIN) || !strcmp(pin_path, MAC_MAP_PIN) ||
+                    !strcmp(pin_path, STATS_MAP_PIN))) {
+        struct bpf_map_info info;
+        int rc = bpf_map_get_info_by_fd(fd, &info);
+        if (rc < 0 || !hnc_map_schema(pin_path, &info)) {
+            int e = rc < 0 ? errno : EPROTO;
+            close(fd);
+            errno = e;
+            fd = -1;
+        }
+    }
+    if (fd < 0 && !quiet) {
+        int e = errno;
+        LOGE("BPF_OBJ_GET %s: %s", pin_path, strerror(e));
+        errno = e;
+    }
+    return fd;
+}
+
 static int get_or_pin_map(int new_fd, const char *pin_path,
                           uint32_t want_type, uint32_t want_ksz, uint32_t want_vsz,
                           int *was_existing)
@@ -839,31 +900,27 @@ static int get_or_pin_map(int new_fd, const char *pin_path,
     *was_existing = 0;
     if (new_fd < 0)
         return -1;
-    union bpf_attr_pad a;
-    memset(&a, 0, sizeof(a));
-    a.attr.pathname = (uint64_t)(uintptr_t)pin_path;
-    int old = sys_bpf(BPF_OBJ_GET, &a);
+    int old = open_pinned_path(pin_path, 1);
     if (old >= 0) {
         struct bpf_map_info info;
+        close(new_fd);
         if (bpf_map_get_info_by_fd(old, &info) == 0 &&
-            info.type == want_type &&
-            info.key_size == want_ksz &&
-            info.value_size == want_vsz) {
-            close(new_fd);
+            info.type == want_type && info.key_size == want_ksz && info.value_size == want_vsz) {
             *was_existing = 1;
             return old;
         }
-        LOGI("pinned map %s schema mismatch (type=%u key=%u val=%u, expected type=%u key=%u val=%u); recreating",
-             pin_path, info.type, info.key_size, info.value_size,
-             want_type, want_ksz, want_vsz);
+        LOGE("unchanged incompatible pin %s", pin_path);
         close(old);
-        unlink(pin_path);
+        return -1;
     }
-    if (ensure_pin_dir() < 0) {
+    struct bpf_map_info fresh;
+    if (errno != ENOENT || bpf_map_get_info_by_fd(new_fd, &fresh) != 0 ||
+        !hnc_map_schema(pin_path, &fresh) || ensure_pin_dir() < 0) {
+        LOGE("cannot safely create pin %s", pin_path);
         close(new_fd);
         return -1;
     }
-    unlink(pin_path);
+    union bpf_attr_pad a;
     memset(&a, 0, sizeof(a));
     a.attr.pathname = (uint64_t)(uintptr_t)pin_path;
     a.attr.bpf_fd   = (uint32_t)new_fd;
@@ -875,19 +932,28 @@ static int get_or_pin_map(int new_fd, const char *pin_path,
     return new_fd;
 }
 
-static int open_pinned_path(const char *pin_path, int quiet)
+static int unpin_map(const char *path, int expected_fd)
 {
-    union bpf_attr_pad a;
-    memset(&a, 0, sizeof(a));
-    a.attr.pathname = (uint64_t)(uintptr_t)pin_path;
-    int fd = sys_bpf(BPF_OBJ_GET, &a);
-    if (fd < 0 && !quiet)
-        LOGE("BPF_OBJ_GET %s: %s", pin_path, strerror(errno));
-    return fd;
+    int fd = open_pinned_path(path, 1);
+    if (fd < 0)
+        return errno == ENOENT ? 0 : -1;
+    struct bpf_map_info current, old;
+    int valid = bpf_map_get_info_by_fd(fd, &current) == 0 && hnc_map_schema(path, &current);
+    if (expected_fd >= 0) {
+        valid = valid && bpf_map_get_info_by_fd(expected_fd, &old) == 0 && old.id == current.id;
+    }
+    int ok = valid && (unlink(path) == 0 || errno == ENOENT);
+    close(fd);
+    return ok ? 0 : -1;
 }
 
 static int parse_mac_key(const char *s, struct mac_key *out)
 {
+    if (!s || strlen(s) != 17)
+        return -1;
+    for (int i = 0; i < 17; i++)
+        if ((i % 3 == 2) ? s[i] != ':' : !isxdigit((unsigned char)s[i]))
+            return -1;
     unsigned int b[6];
     char tail = 0;
     if (sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x%c",
@@ -1006,19 +1072,21 @@ static int bpf_map_lookup_any(int fd, const void *key, void *val)
 /* Traverse a pinned kernel BPF map via BPF_MAP_GET_NEXT_KEY (or non-zero slot
  * scan for small ARRAY policy maps) to obtain real live entry counts.
  * Returns >= 0 entry count on success, or -1 if the map cannot be read. */
-static int count_pinned_map_entries(const char *pin_path, uint32_t fallback_ksz,
-                                    int *opened_out)
+static int count_pinned_map_entries(const char *pin_path, int *opened_out)
 {
     if (opened_out)
         *opened_out = 0;
     int fd = open_pinned_path(pin_path, 1);
-    if (fd < 0)
+    if (fd < 0) {
+        if (opened_out && errno != ENOENT)
+            *opened_out = -1;
         return -1;
+    }
     if (opened_out)
         *opened_out = 1;
 
     struct bpf_map_info info;
-    uint32_t ksz = fallback_ksz;
+    uint32_t ksz = 0;
     uint32_t max_iters = 4096U;
     if (bpf_map_get_info_by_fd(fd, &info) == 0) {
         if (info.type == BPF_MAP_TYPE_ARRAY) {
@@ -1031,8 +1099,10 @@ static int count_pinned_map_entries(const char *pin_path, uint32_t fallback_ksz,
             int nz = 0;
             for (uint32_t idx = 0U; idx < info.max_entries; idx++) {
                 memset(val_buf, 0, sizeof(val_buf));
-                if (bpf_map_lookup_any(fd, &idx, val_buf) != 0)
-                    continue;
+                if (bpf_map_lookup_any(fd, &idx, val_buf) != 0) {
+                    close(fd);
+                    return -1;
+                }
                 for (uint32_t b = 0U; b < info.value_size; b++) {
                     if (val_buf[b] != 0U) {
                         nz++;
@@ -1056,7 +1126,7 @@ static int count_pinned_map_entries(const char *pin_path, uint32_t fallback_ksz,
             max_iters = info.max_entries * 2U + 64U;
         else
             max_iters = HNC_CHECK_MAX_ITERS;
-    } else if (ksz == 0U || ksz > HNC_CHECK_MAX_KEY_SZ) {
+    } else {
         close(fd);
         return -1;
     }
@@ -1089,19 +1159,19 @@ static int count_pinned_map_entries(const char *pin_path, uint32_t fallback_ksz,
         memcpy(cur_key, next_key, ksz);
     }
     close(fd);
-    return count;
+    return rc == -ENOENT ? count : -1;
 }
 
 static int count_first_readable_map(const char *const *paths, size_t npaths,
-                                    uint32_t fallback_ksz, int *any_present_out)
+                                    int *any_present_out)
 {
     for (size_t i = 0U; i < npaths; i++) {
         struct stat st;
         if (any_present_out && stat(paths[i], &st) == 0)
             *any_present_out = 1;
         int opened = 0;
-        int cnt = count_pinned_map_entries(paths[i], fallback_ksz, &opened);
-        if (opened && any_present_out)
+        int cnt = count_pinned_map_entries(paths[i], &opened);
+        if (opened == 1 && any_present_out)
             *any_present_out = 1;
         if (cnt >= 0)
             return cnt;
@@ -1131,11 +1201,11 @@ static void probe_tether_limit_state(int *present_out, int *readable_out,
         *present_out = 1;
 
         struct bpf_map_info info;
-        if (bpf_map_get_info_by_fd(fd, &info) == 0) {
-            if (info.key_size != sizeof(uint32_t) || info.value_size != sizeof(uint64_t)) {
-                close(fd);
-                continue;
-            }
+        if (bpf_map_get_info_by_fd(fd, &info) != 0 ||
+            (info.type != BPF_MAP_TYPE_HASH && info.type != BPF_MAP_TYPE_LRU_HASH) ||
+            info.key_size != sizeof(uint32_t) || info.value_size != sizeof(uint64_t)) {
+            close(fd);
+            continue;
         }
 
         uint32_t cur_k = 0U, next_k = 0U;
@@ -1155,11 +1225,15 @@ static void probe_tether_limit_state(int *present_out, int *readable_out,
             int nrc = bpf_map_get_next_any(fd, &cur_k, &next_k);
             uint64_t quota = 0ULL;
             entries++;
-            if (bpf_map_lookup_any(fd, &cur_k, &quota) != 0 || quota != 0ULL)
+            if (bpf_map_lookup_any(fd, &cur_k, &quota) != 0) {
+                close(fd);
+                return;
+            }
+            if (quota != 0ULL)
                 nonzero++;
             if (nrc == -ENOENT)
                 break;
-            if (nrc < 0) {
+            if (nrc < 0 || guard == 255) {
                 close(fd);
                 return;
             }
@@ -1274,14 +1348,15 @@ static int egress_state_path(const char *iface, char *out, size_t cap)
             return -1;
     }
     const char *hnc_dir = getenv("HNC_DIR");
-    if (!hnc_dir || hnc_dir[0] == '\0' || strstr(hnc_dir, "..") != NULL)
+    if (!hnc_dir || hnc_dir[0] != '/' || strstr(hnc_dir, "..") != NULL)
         hnc_dir = "/data/local/hnc";
 
     char run_dir[512];
     int rn = snprintf(run_dir, sizeof(run_dir), "%s/run", hnc_dir);
     if (rn <= 0 || (size_t)rn >= sizeof(run_dir))
         return -1;
-    (void)mkdir(run_dir, 0755);
+    if (mkdir(run_dir, 0700) && errno != EEXIST)
+        return -1;
 
     int n = snprintf(out, cap, "%s/clsact_egress.%s", run_dir, iface);
     if (n <= 0 || (size_t)n >= cap)
@@ -1289,28 +1364,27 @@ static int egress_state_path(const char *iface, char *out, size_t cap)
     return 0;
 }
 
-static void write_egress_state(const char *iface, int expected, int degraded, int err_code)
+static int write_egress_state(const char *iface, unsigned ifindex, int expected, int degraded, int err_code)
 {
     char path[576];
     char tmp[600];
     if (egress_state_path(iface, path, sizeof(path)) < 0)
-        return;
-    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
+        return -EIO;
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", path);
     if (tn <= 0 || (size_t)tn >= sizeof(tmp))
-        return;
-    FILE *f = fopen(tmp, "we");
-    if (!f)
-        return;
-    fprintf(f, "expected=%d\ndegraded=%d\nerr=%d\n", expected, degraded, err_code);
-    if (fclose(f) == 0) {
-        if (rename(tmp, path) != 0)
-            unlink(tmp);
-    } else {
-        unlink(tmp);
-    }
+        return -ENAMETOOLONG;
+    int fd = mkstemp(tmp);
+    if (fd < 0)
+        return -errno;
+    int ok = dprintf(fd, "expected=%d\ndegraded=%d\nerr=%d\nifindex=%u\n",
+                     expected, degraded, err_code, ifindex) > 0;
+    if (close(fd) == 0 && ok && rename(tmp, path) == 0)
+        return 0;
+    unlink(tmp);
+    return -EIO;
 }
 
-static void read_egress_state(const char *iface, int *expected_out, int *degraded_out)
+static void read_egress_state(const char *iface, unsigned ifindex, int *expected_out, int *degraded_out)
 {
     *expected_out = 0;
     *degraded_out = 0;
@@ -1320,21 +1394,28 @@ static void read_egress_state(const char *iface, int *expected_out, int *degrade
     FILE *f = fopen(path, "re");
     if (!f)
         return;
-    char line[64];
+    char line[64], gen[64];
+    snprintf(gen, sizeof(gen), "ifindex=%u", ifindex);
     while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "expected=1", 10) == 0)
+        line[strcspn(line, "\r\n")] = '\0';
+        if (strcmp(line, "expected=1") == 0)
             *expected_out = 1;
-        else if (strncmp(line, "degraded=1", 10) == 0)
+        else if (strcmp(line, "degraded=1") == 0)
             *degraded_out = 1;
+        else if (strncmp(line, "ifindex=", 8) == 0 && strcmp(line, gen) != 0) {
+            *expected_out = 0;
+            *degraded_out = 1;
+            break;
+        }
     }
     fclose(f);
 }
 
-static void remove_egress_state(const char *iface)
+static int remove_egress_state(const char *iface)
 {
     char path[576];
-    if (egress_state_path(iface, path, sizeof(path)) == 0)
-        unlink(path);
+    return egress_state_path(iface, path, sizeof(path)) == 0 &&
+           (unlink(path) == 0 || errno == ENOENT) ? 0 : -EIO;
 }
 
 static int cmd_install(const char *iface, const char *obj)
@@ -1366,7 +1447,7 @@ static int cmd_install(const char *iface, const char *obj)
     int mac_map_fd = -1;
     if (raw_mac_fd == -1) {
         /* Map symbol existed in ELF but BPF_MAP_CREATE failed */
-        if (!ip_existed) unlink(MAP_PIN);
+        if (!ip_existed) (void)unpin_map(MAP_PIN, ip_map_fd);
         close(ip_map_fd);
         elf_free(&c);
         return RC_BPF;
@@ -1376,7 +1457,7 @@ static int cmd_install(const char *iface, const char *obj)
                                     mac_type, (uint32_t)sizeof(struct mac_key), 4U,
                                     &mac_existed);
         if (mac_map_fd < 0) {
-            if (!ip_existed) unlink(MAP_PIN);
+            if (!ip_existed) (void)unpin_map(MAP_PIN, ip_map_fd);
             close(ip_map_fd);
             elf_free(&c);
             return RC_BPF;
@@ -1389,8 +1470,8 @@ static int cmd_install(const char *iface, const char *obj)
     int stats_existed = 0;
     int stats_map_fd = -1;
     if (raw_stats_fd == -1) {
-        if (!ip_existed) unlink(MAP_PIN);
-        if (mac_map_fd >= 0 && !mac_existed) unlink(MAC_MAP_PIN);
+        if (!ip_existed) (void)unpin_map(MAP_PIN, ip_map_fd);
+        if (mac_map_fd >= 0 && !mac_existed) (void)unpin_map(MAC_MAP_PIN, mac_map_fd);
         close(ip_map_fd);
         if (mac_map_fd >= 0) close(mac_map_fd);
         elf_free(&c);
@@ -1400,8 +1481,8 @@ static int cmd_install(const char *iface, const char *obj)
         stats_map_fd = get_or_pin_map(raw_stats_fd, STATS_MAP_PIN,
                                       stats_type, 4U, 24U, &stats_existed);
         if (stats_map_fd < 0) {
-            if (!ip_existed) unlink(MAP_PIN);
-            if (mac_map_fd >= 0 && !mac_existed) unlink(MAC_MAP_PIN);
+            if (!ip_existed) (void)unpin_map(MAP_PIN, ip_map_fd);
+            if (mac_map_fd >= 0 && !mac_existed) (void)unpin_map(MAC_MAP_PIN, mac_map_fd);
             close(ip_map_fd);
             if (mac_map_fd >= 0) close(mac_map_fd);
             elf_free(&c);
@@ -1417,9 +1498,9 @@ static int cmd_install(const char *iface, const char *obj)
 
     if (prog_in < 0) {
         if (prog_eg >= 0) close(prog_eg);
-        if (!ip_existed) unlink(MAP_PIN);
-        if (mac_map_fd >= 0 && !mac_existed) unlink(MAC_MAP_PIN);
-        if (stats_map_fd >= 0 && !stats_existed) unlink(STATS_MAP_PIN);
+        if (!ip_existed) (void)unpin_map(MAP_PIN, ip_map_fd);
+        if (mac_map_fd >= 0 && !mac_existed) (void)unpin_map(MAC_MAP_PIN, mac_map_fd);
+        if (stats_map_fd >= 0 && !stats_existed) (void)unpin_map(STATS_MAP_PIN, stats_map_fd);
         close(ip_map_fd);
         if (mac_map_fd >= 0) close(mac_map_fd);
         if (stats_map_fd >= 0) close(stats_map_fd);
@@ -1430,45 +1511,37 @@ static int cmd_install(const char *iface, const char *obj)
     if (nlfd < 0) {
         close(prog_in);
         if (prog_eg >= 0) close(prog_eg);
-        if (!ip_existed) unlink(MAP_PIN);
-        if (mac_map_fd >= 0 && !mac_existed) unlink(MAC_MAP_PIN);
-        if (stats_map_fd >= 0 && !stats_existed) unlink(STATS_MAP_PIN);
+        if (!ip_existed) (void)unpin_map(MAP_PIN, ip_map_fd);
+        if (mac_map_fd >= 0 && !mac_existed) (void)unpin_map(MAC_MAP_PIN, mac_map_fd);
+        if (stats_map_fd >= 0 && !stats_existed) (void)unpin_map(STATS_MAP_PIN, stats_map_fd);
         close(ip_map_fd);
         if (mac_map_fd >= 0) close(mac_map_fd);
         if (stats_map_fd >= 0) close(stats_map_fd);
         return RC_NETLINK;
     }
-    int rc = clsact_qdisc_ensure(nlfd, ifindex);
+    int rc = if_nametoindex(iface) == ifindex ? clsact_qdisc_ensure(nlfd, ifindex) : -ENODEV;
+    int partial = 0;
+    if (rc == 0)
+        rc = bpf_filter_attach_dir(nlfd, ifindex, TC_H_INGRESS_PARENT, prog_in, HNC_PROG_NAME);
     if (rc == 0) {
-        int in_rc = bpf_filter_attach_dir(nlfd, ifindex, TC_H_INGRESS_PARENT, prog_in, HNC_PROG_NAME);
-        if (in_rc == 0) {
-            if (prog_eg >= 0) {
-                int eg_rc = bpf_filter_attach_dir(nlfd, ifindex, TC_H_EGRESS_PARENT, prog_eg, HNC_EGRESS_NAME);
-                if (eg_rc == 0) {
-                    write_egress_state(iface, 1, 0, 0);
-                } else {
-                    LOGI("WARN: tc_egress attach degraded on %s (%s); ingress active, downlink clsact accounting unavailable",
-                         iface, strerror(-eg_rc));
-                    write_egress_state(iface, 0, 1, -eg_rc);
-                }
-            } else if (has_eg_sec) {
-                LOGI("WARN: tc_egress BPF load degraded on %s (%s); ingress active, downlink clsact accounting unavailable",
-                     iface, strerror(eg_load_err ? eg_load_err : EINVAL));
-                write_egress_state(iface, 0, 1, eg_load_err ? eg_load_err : EINVAL);
-            } else {
-                remove_egress_state(iface);
-            }
+        int eg_rc = prog_eg >= 0 ? bpf_filter_attach_dir(nlfd, ifindex, TC_H_EGRESS_PARENT,
+                                                          prog_eg, HNC_EGRESS_NAME)
+                                 : -(eg_load_err ? eg_load_err : EOPNOTSUPP);
+        if (eg_rc != 0) {
+            partial = 1;
+            LOGI("tc_egress degraded on %s (%s); only ingress verified", iface, strerror(-eg_rc));
         }
-        rc = in_rc;
+        rc = write_egress_state(iface, ifindex, !partial, partial, -eg_rc);
+        if (if_nametoindex(iface) != ifindex)
+            rc = -ENODEV;
     }
-
     close(nlfd);
     close(prog_in);
     if (prog_eg >= 0) close(prog_eg);
     close(ip_map_fd);
     if (mac_map_fd >= 0) close(mac_map_fd);
     if (stats_map_fd >= 0) close(stats_map_fd);
-    return rc == 0 ? RC_OK : RC_NETLINK;
+    return rc != 0 ? RC_NETLINK : partial ? RC_PARTIAL : RC_OK;
 }
 
 static int cmd_check(const char *iface)
@@ -1501,32 +1574,45 @@ static int cmd_check(const char *iface)
     int qd = 0, fl = 0, eg = 0;
     if (nlfd >= 0 && ifindex != 0) {
         qd = clsact_qdisc_exists(nlfd, ifindex);
-        fl = qd ? bpf_filter_exists_dir(nlfd, ifindex, TC_H_INGRESS_PARENT) : 0;
-        eg = qd ? bpf_filter_exists_dir(nlfd, ifindex, TC_H_EGRESS_PARENT) : 0;
+        if (qd == 1) {
+            fl = bpf_filter_exists_dir(nlfd, ifindex, TC_H_INGRESS_PARENT);
+            eg = bpf_filter_exists_dir(nlfd, ifindex, TC_H_EGRESS_PARENT);
+        }
     }
     if (nlfd >= 0)
         close(nlfd);
 
     int mp = 0, mmp = 0, sp = 0, app_present = 0;
-    int ip_cnt  = count_pinned_map_entries(MAP_PIN, 4U, &mp);
-    int mac_cnt = count_pinned_map_entries(MAC_MAP_PIN, (uint32_t)sizeof(struct mac_key), &mmp);
+    int ip_cnt  = count_pinned_map_entries(MAP_PIN, &mp);
+    int mac_cnt = count_pinned_map_entries(MAC_MAP_PIN, &mmp);
     {
         int sfd = open_pinned_path(STATS_MAP_PIN, 1);
         if (sfd >= 0) {
             sp = 1;
             close(sfd);
+        } else if (errno != ENOENT) {
+            sp = -1;
         }
     }
     int app_cnt = count_first_readable_map(kAppPolicyPaths,
                                            sizeof(kAppPolicyPaths) / sizeof(kAppPolicyPaths[0]),
-                                           4U, &app_present);
+                                           &app_present);
     int bpf_readable = (ip_cnt >= 0 || mac_cnt >= 0 || app_cnt >= 0) ? 1 : 0;
 
     int eg_expected = 0, eg_degraded_saved = 0;
-    read_egress_state(iface, &eg_expected, &eg_degraded_saved);
-    int is_ok = (qd && fl && mp && (!eg_expected || eg)) ? 1 : 0;
-    int eg_degraded = (eg_degraded_saved || ((mmp || sp) && fl && !eg)) ? 1 : 0;
-    int downlink_stats_ok = (qd && eg && sp) ? 1 : 0;
+    read_egress_state(iface, ifindex, &eg_expected, &eg_degraded_saved);
+    int iface_ok = ifindex != 0 && if_nametoindex(iface) == ifindex;
+    int rtnl_ok = nlfd >= 0 && qd >= 0 && fl >= 0 && eg >= 0;
+    int maps_ok = mp >= 0 && mmp >= 0 && sp >= 0 &&
+                  (mp != 1 || ip_cnt >= 0) && (mmp != 1 || mac_cnt >= 0);
+    int available = iface_ok && rtnl_ok && maps_ok;
+    eg_expected = eg_expected || eg_degraded_saved || mmp == 1 || sp == 1 || eg == 1;
+    int eg_degraded = eg_degraded_saved || (eg_expected && (eg != 1 || sp != 1 || mmp != 1));
+    int is_ok = available && qd == 1 && fl == 1 && mp == 1 && !eg_degraded;
+    int downlink_stats_ok = available && qd == 1 && eg == 1 && sp == 1 && !eg_degraded;
+    const char *reason = !iface_ok ? "iface_unavailable" : !rtnl_ok ? "netlink_unavailable" :
+                         !maps_ok ? "map_unreadable" : !qd || !fl ? "not_attached" :
+                         !mp ? "map_missing" : eg_degraded ? "egress_degraded" : "ok";
 
     int tether_present = 0, tether_lim_readable = 0;
     int tether_lim_entries = 0, tether_lim_nonzero = 0;
@@ -1534,332 +1620,334 @@ static int cmd_check(const char *iface)
                              &tether_lim_entries, &tether_lim_nonzero);
 
     int down6_cnt = count_first_readable_map(kDown6Paths, sizeof(kDown6Paths) / sizeof(kDown6Paths[0]),
-                                             24U, &tether_present);
+                                             &tether_present);
     int down4_cnt = count_first_readable_map(kDown4Paths, sizeof(kDown4Paths) / sizeof(kDown4Paths[0]),
-                                             16U, &tether_present);
+                                             &tether_present);
     int up6_cnt   = count_first_readable_map(kUp6Paths, sizeof(kUp6Paths) / sizeof(kUp6Paths[0]),
-                                             24U, &tether_present);
+                                             &tether_present);
     int up4_cnt   = count_first_readable_map(kUp4Paths, sizeof(kUp4Paths) / sizeof(kUp4Paths[0]),
-                                             16U, &tether_present);
+                                             &tether_present);
 
     int flow_total = 0;
     if (down6_cnt > 0) flow_total += down6_cnt;
     if (down4_cnt > 0) flow_total += down4_cnt;
     if (up6_cnt > 0)   flow_total += up6_cnt;
     if (up4_cnt > 0)   flow_total += up4_cnt;
-    int tether_active = (flow_total > 0 && (!tether_lim_readable || tether_lim_nonzero > 0)) ? 1 : 0;
+    int flow_visible = down6_cnt >= 0 || down4_cnt >= 0 || up6_cnt >= 0 || up4_cnt >= 0;
 
     char safe_iface[IFNAMSIZ * 2];
     json_escape_str(iface, safe_iface, sizeof(safe_iface));
-    printf("{\"iface\":\"%s\",\"ok\":%s,\"qdisc\":%s,\"bpf_filter\":%s,\"map\":%s,\"mac_map\":%s,\"stats_map\":%s,\"egress_filter\":%s,\"egress_degraded\":%s,\"downlink_stats_ok\":%s,\"bpf_map_readable\":%s",
-           safe_iface,
-           is_ok ? "true" : "false",
-           qd ? "true" : "false",
-           fl ? "true" : "false",
-           mp ? "true" : "false",
-           mmp ? "true" : "false",
-           sp ? "true" : "false",
-           eg ? "true" : "false",
-           eg_degraded ? "true" : "false",
-           downlink_stats_ok ? "true" : "false",
-           bpf_readable ? "true" : "false");
+    printf("{\"iface\":\"%s\",\"ifindex\":%u,\"ok\":%s,\"check_available\":%s,\"reason_code\":\"%s\","
+           "\"qdisc\":%s,\"bpf_filter\":%s,\"map\":%s,\"mac_map\":%s,\"stats_map\":%s,"
+           "\"egress_filter\":%s,\"egress_expected\":%s,\"egress_degraded\":%s,"
+           "\"downlink_stats_ok\":%s,\"bpf_map_readable\":%s",
+           safe_iface, ifindex, is_ok ? "true" : "false", available ? "true" : "false", reason,
+           qd == 1 ? "true" : "false", fl == 1 ? "true" : "false", mp == 1 ? "true" : "false",
+           mmp == 1 ? "true" : "false", sp == 1 ? "true" : "false", eg == 1 ? "true" : "false",
+           eg_expected ? "true" : "false", eg_degraded ? "true" : "false",
+           downlink_stats_ok ? "true" : "false", bpf_readable ? "true" : "false");
     if (ip_cnt >= 0)
         printf(",\"ip_entries\":%d", ip_cnt);
     if (mac_cnt >= 0)
         printf(",\"mac_entries\":%d", mac_cnt);
-    printf(",\"app_policy_map\":%s,\"app_policy_entries\":%d,\"tether_bpf_present\":%s",
-           app_present ? "true" : "false",
-           app_cnt >= 0 ? app_cnt : 0,
-           tether_present ? "true" : "false");
+    printf(",\"app_policy_map\":%s,\"tether_bpf_present\":%s",
+           app_present ? "true" : "false", tether_present ? "true" : "false");
+    if (app_cnt >= 0)
+        printf(",\"app_policy_entries\":%d", app_cnt);
     if (tether_lim_readable) {
         printf(",\"tether_limit_zeroed\":%s,\"tether_limit_entries\":%d,\"tether_limit_nonzero\":%d",
-               (tether_lim_nonzero == 0) ? "true" : "false",
-               tether_lim_entries,
-               tether_lim_nonzero);
+               (tether_lim_entries > 0 && tether_lim_nonzero == 0) ? "true" : "false",
+               tether_lim_entries, tether_lim_nonzero);
     }
-    printf(",\"tether_downstream6_entries\":%d,\"tether_flow_entries\":%d,\"tether_offload_active\":%s}\n",
-           down6_cnt >= 0 ? down6_cnt : 0,
-           flow_total,
-           tether_active ? "true" : "false");
-    return RC_OK;
+    /* 映射中有条目只能证明建立过连接，活动流量由 check_offload.sh 的两次样本判定。 */
+    if (down6_cnt >= 0)
+        printf(",\"tether_downstream6_entries\":%d", down6_cnt);
+    if (flow_visible)
+        printf(",\"tether_flow_entries\":%d", flow_total);
+    printf(",\"tether_flow_visible\":%s,\"tether_offload_active\":null}\n", flow_visible ? "true" : "false");
+    return !iface_ok ? RC_IFACE : !rtnl_ok ? RC_NETLINK : !maps_ok ? RC_MAP : RC_OK;
 }
 
 static int cmd_update(const char *target, const char *markstr)
 {
-    uint32_t mark = 0;
-    if (parse_and_normalize_mark(markstr, 1, &mark) < 0) {
-        LOGE("invalid mark: %s", markstr);
-        return RC_MAP;
-    }
+    uint32_t mark = 0, ip_key = 0;
     struct mac_key mk;
-    if (parse_mac_key(target, &mk) == 0) {
-        int mfd = open_pinned_path(MAC_MAP_PIN, 0);
-        if (mfd < 0)
-            return RC_MAP;
-        int rc = (mark == 0) ? bpf_map_delete_any(mfd, &mk) : bpf_map_elem_update(mfd, &mk, mark);
-        close(mfd);
-        return (rc == 0 || rc == -ENOENT) ? RC_OK : RC_MAP;
-    }
-    uint32_t ip_key;
-    if (inet_pton(AF_INET, target, &ip_key) != 1) {
-        LOGE("invalid ip or mac: %s", target);
+    if (parse_and_normalize_mark(markstr, 1, &mark) < 0)
         return RC_MAP;
-    }
-    int fd = open_pinned_path(MAP_PIN, 0);
+    int mac = parse_mac_key(target, &mk) == 0;
+    if (!mac && inet_pton(AF_INET, target, &ip_key) != 1)
+        return RC_MAP;
+    const void *key = mac ? (const void *)&mk : (const void *)&ip_key;
+    int fd = open_pinned_path(mac ? MAC_MAP_PIN : MAP_PIN, 0);
     if (fd < 0)
         return RC_MAP;
-    int rc = (mark == 0) ? bpf_map_delete_any(fd, &ip_key) : bpf_map_elem_update(fd, &ip_key, mark);
+    int rc = mark == 0 ? bpf_map_delete_any(fd, key) : bpf_map_elem_update(fd, key, mark);
+    uint32_t actual = 0;
+    int readback = bpf_map_lookup_any(fd, key, &actual);
     close(fd);
-    return (rc == 0 || rc == -ENOENT) ? RC_OK : RC_MAP;
+    if (mark == 0)
+        return (rc == 0 || rc == -ENOENT) && readback == -ENOENT ? RC_OK : RC_MAP;
+    return rc == 0 && readback == 0 && actual == mark ? RC_OK : RC_MAP;
+}
+
+#define MARK_CAPACITY 256U
+struct mark_entry {
+    uint8_t key[sizeof(struct mac_key)];
+    uint32_t value;
+};
+
+struct mark_table {
+    size_t size;
+    struct mark_entry entries[MARK_CAPACITY];
+};
+
+struct mark_sync {
+    int fd;
+    size_t ksz;
+    struct mark_table before, desired;
+};
+
+static const struct mark_entry *mark_find(const struct mark_table *t, const void *key, size_t ksz)
+{
+    for (size_t i = 0; i < t->size; i++)
+        if (memcmp(t->entries[i].key, key, ksz) == 0)
+            return &t->entries[i];
+    return NULL;
+}
+
+static int mark_put(struct mark_table *t, const void *key, size_t ksz, uint32_t value)
+{
+    const struct mark_entry *e = mark_find(t, key, ksz);
+    if (e)
+        return e->value == value ? 0 : -EEXIST;
+    if (t->size >= MARK_CAPACITY)
+        return -E2BIG;
+    memcpy(t->entries[t->size].key, key, ksz);
+    t->entries[t->size++].value = value;
+    return 0;
+}
+
+static int read_marks(struct mark_sync *ip, struct mark_sync *mac)
+{
+    char line[256];
+    int has_v6 = 0;
+    while (fgets(line, sizeof(line), stdin)) {
+        char key[64], value[64], tail;
+        if (!strchr(line, '\n') && !feof(stdin))
+            return -EMSGSIZE;
+        int n = sscanf(line, "%63s %63s %c", key, value, &tail);
+        if (n <= 0 || key[0] == '#')
+            continue;
+        uint32_t mark;
+        if (n != 2 || parse_and_normalize_mark(value, 0, &mark) < 0)
+            return -EINVAL;
+        struct mac_key mk;
+        struct in_addr addr;
+        struct in6_addr v6;
+        int rc;
+        if (parse_mac_key(key, &mk) == 0)
+            rc = mark_put(&mac->desired, &mk, mac->ksz, mark);
+        else if (inet_pton(AF_INET, key, &addr) == 1)
+            rc = mark_put(&ip->desired, &addr.s_addr, ip->ksz, mark);
+        else if (inet_pton(AF_INET6, key, &v6) == 1) {
+            /* v6 由同批 MAC 项匹配，本版本没有独立 IPv6 地址表。 */
+            has_v6 = 1;
+            continue;
+        } else {
+            return -EINVAL;
+        }
+        if (rc != 0)
+            return rc;
+    }
+    return ferror(stdin) || (has_v6 && !mac->desired.size) ? -EINVAL : 0;
+}
+
+static int mark_snapshot(const struct mark_sync *s, struct mark_table *out)
+{
+    out->size = 0;
+    if (s->fd < 0)
+        return 0;
+    for (;;) {
+        uint8_t key[sizeof(struct mac_key)] = {0};
+        const void *prev = out->size ? out->entries[out->size - 1].key : NULL;
+        int rc = bpf_map_get_next_any(s->fd, prev, key);
+        if (rc == -ENOENT)
+            return 0;
+        uint32_t value = 0;
+        if (rc != 0 || out->size >= MARK_CAPACITY || mark_find(out, key, s->ksz) ||
+            bpf_map_lookup_any(s->fd, key, &value) != 0)
+            return -EIO;
+        memcpy(out->entries[out->size].key, key, s->ksz);
+        out->entries[out->size++].value = value;
+    }
+}
+
+static int mark_delta(const struct mark_sync *s, const struct mark_table *old, const struct mark_table *goal)
+{
+    /* 先回收失效键，满表也能切换设备，不重写未改变的标记。 */
+    for (size_t i = 0; i < old->size; i++) {
+        const struct mark_entry *e = &old->entries[i];
+        if (!mark_find(goal, e->key, s->ksz) && bpf_map_delete_any(s->fd, e->key) != 0)
+            return -EIO;
+    }
+    for (size_t i = 0; i < goal->size; i++) {
+        const struct mark_entry *e = &goal->entries[i];
+        const struct mark_entry *was = mark_find(old, e->key, s->ksz);
+        if ((!was || was->value != e->value) && bpf_map_elem_update(s->fd, e->key, e->value) != 0)
+            return -EIO;
+    }
+    return 0;
+}
+
+static int marks_match(const struct mark_sync *s, const struct mark_table *want)
+{
+    struct mark_table actual;
+    if (mark_snapshot(s, &actual) != 0 || actual.size != want->size)
+        return 0;
+    for (size_t i = 0; i < actual.size; i++) {
+        const struct mark_entry *got = &actual.entries[i];
+        const struct mark_entry *e = mark_find(want, got->key, s->ksz);
+        if (!e || e->value != got->value)
+            return 0;
+    }
+    return 1;
+}
+
+static int restore_marks(const struct mark_sync *s)
+{
+    struct mark_table partial;
+    return mark_snapshot(s, &partial) == 0 && mark_delta(s, &partial, &s->before) == 0 &&
+           marks_match(s, &s->before);
 }
 
 static int cmd_sync(void)
 {
-    int ip_fd  = open_pinned_path(MAP_PIN, 0);
-    if (ip_fd < 0)
+    struct mark_sync ip = { .fd = -1, .ksz = sizeof(uint32_t) };
+    struct mark_sync mac = { .fd = -1, .ksz = sizeof(struct mac_key) };
+    int rc = read_marks(&ip, &mac);
+    if (rc != 0) {
+        LOGE("sync: invalid or incomplete request (%s)", strerror(-rc));
         return RC_MAP;
-    int mac_fd = open_pinned_path(MAC_MAP_PIN, 1);
-
-    uint32_t active_ips[256];
-    uint32_t active_ip_marks[256];
-    size_t active_ip_cnt = 0;
-
-    struct mac_key active_macs[256];
-    uint32_t active_mac_marks[256];
-    size_t active_mac_cnt = 0;
-
-    char line[256];
-    while (fgets(line, sizeof(line), stdin)) {
-        char keystr[64], markstr[64];
-        if (sscanf(line, "%63s %63s", keystr, markstr) != 2 || keystr[0] == '#')
-            continue;
-        uint32_t mark = 0;
-        if (parse_and_normalize_mark(markstr, 0, &mark) < 0)
-            continue;
-
-        struct mac_key mk;
-        if (parse_mac_key(keystr, &mk) == 0) {
-            int dup = 0;
-            for (size_t i = 0; i < active_mac_cnt; i++) {
-                if (memcmp(&active_macs[i], &mk, sizeof(mk)) == 0) {
-                    active_mac_marks[i] = mark;
-                    dup = 1;
-                    break;
-                }
-            }
-            if (!dup && active_mac_cnt < 256) {
-                active_macs[active_mac_cnt] = mk;
-                active_mac_marks[active_mac_cnt] = mark;
-                active_mac_cnt++;
-            }
-            continue;
-        }
-        struct in_addr addr;
-        if (inet_pton(AF_INET, keystr, &addr) == 1) {
-            int dup = 0;
-            for (size_t i = 0; i < active_ip_cnt; i++) {
-                if (active_ips[i] == addr.s_addr) {
-                    active_ip_marks[i] = mark;
-                    dup = 1;
-                    break;
-                }
-            }
-            if (!dup && active_ip_cnt < 256) {
-                active_ips[active_ip_cnt] = addr.s_addr;
-                active_ip_marks[active_ip_cnt] = mark;
-                active_ip_cnt++;
-            }
-        }
     }
-
-    /* Prune stale entries BEFORE inserting new entries so full 256-entry maps
-     * never reject new clients with -E2BIG. */
-    int rem_ip = 0, rem_mac = 0;
-    uint32_t cur_ip = 0, next_ip = 0;
-    int irc = bpf_map_get_next_any(ip_fd, NULL, &cur_ip);
-    for (int guard = 0; irc == 0 && guard < 1024; guard++) {
-        int nrc = bpf_map_get_next_any(ip_fd, &cur_ip, &next_ip);
-        int keep = 0;
-        for (size_t i = 0; i < active_ip_cnt; i++) {
-            if (active_ips[i] == cur_ip) { keep = 1; break; }
-        }
-        if (!keep && bpf_map_delete_any(ip_fd, &cur_ip) == 0)
-            rem_ip++;
-        cur_ip = next_ip;
-        irc = nrc;
+    ip.fd = open_pinned_path(MAP_PIN, 0);
+    if (ip.fd < 0)
+        return RC_MAP;
+    mac.fd = open_pinned_path(MAC_MAP_PIN, 1);
+    if ((mac.fd < 0 && (errno != ENOENT || mac.desired.size)) ||
+        mark_snapshot(&ip, &ip.before) || mark_snapshot(&mac, &mac.before)) {
+        LOGE("sync: cannot read current mark tables");
+        rc = RC_MAP;
+    } else if (mark_delta(&ip, &ip.before, &ip.desired) ||
+               mark_delta(&mac, &mac.before, &mac.desired) ||
+               !marks_match(&ip, &ip.desired) || !marks_match(&mac, &mac.desired)) {
+        int ip_ok = restore_marks(&ip);
+        int mac_ok = restore_marks(&mac);
+        LOGE("sync failed; rollback verified: ip=%d mac=%d", ip_ok, mac_ok);
+        rc = RC_MAP;
     }
-
-    if (mac_fd >= 0) {
-        struct mac_key cur_m, next_m;
-        memset(&cur_m, 0, sizeof(cur_m));
-        memset(&next_m, 0, sizeof(next_m));
-        int mrc = bpf_map_get_next_any(mac_fd, NULL, &cur_m);
-        for (int guard = 0; mrc == 0 && guard < 1024; guard++) {
-            int nmrc = bpf_map_get_next_any(mac_fd, &cur_m, &next_m);
-            int keep = 0;
-            for (size_t i = 0; i < active_mac_cnt; i++) {
-                if (memcmp(&active_macs[i], &cur_m, sizeof(struct mac_key)) == 0) {
-                    keep = 1;
-                    break;
-                }
-            }
-            if (!keep && bpf_map_delete_any(mac_fd, &cur_m) == 0)
-                rem_mac++;
-            cur_m = next_m;
-            mrc = nmrc;
-        }
-    }
-
-    int n_ip = 0, n_mac = 0;
-    for (size_t i = 0; i < active_ip_cnt; i++) {
-        if (bpf_map_elem_update(ip_fd, &active_ips[i], active_ip_marks[i]) == 0)
-            n_ip++;
-    }
-    if (mac_fd >= 0) {
-        for (size_t i = 0; i < active_mac_cnt; i++) {
-            if (bpf_map_elem_update(mac_fd, &active_macs[i], active_mac_marks[i]) == 0)
-                n_mac++;
-        }
-        close(mac_fd);
-    }
-
-    close(ip_fd);
-    LOGI("sync: updated ip=%d mac=%d, removed stale ip=%d mac=%d",
-         n_ip, n_mac, rem_ip, rem_mac);
-    return RC_OK;
+    close(ip.fd);
+    if (mac.fd >= 0)
+        close(mac.fd);
+    if (!rc)
+        LOGI("sync: verified ip=%zu mac=%zu", ip.desired.size, mac.desired.size);
+    return rc;
 }
 
-static void detach_hnc_filters_on_ifindex(int nlfd, unsigned ifindex)
+static int detach_hnc_filters_on_ifindex(int nlfd, unsigned ifindex)
 {
-    if (ifindex == 0U || !clsact_qdisc_exists(nlfd, ifindex))
-        return;
-    if (bpf_filter_exists_dir(nlfd, ifindex, TC_H_INGRESS_PARENT))
-        (void)bpf_filter_detach_dir(nlfd, ifindex, TC_H_INGRESS_PARENT);
-    if (bpf_filter_exists_dir(nlfd, ifindex, TC_H_EGRESS_PARENT))
-        (void)bpf_filter_detach_dir(nlfd, ifindex, TC_H_EGRESS_PARENT);
+    int qd = clsact_qdisc_exists(nlfd, ifindex);
+    if (qd != 1)
+        return qd;
+    int in = bpf_filter_detach_dir(nlfd, ifindex, TC_H_INGRESS_PARENT);
+    int eg = bpf_filter_detach_dir(nlfd, ifindex, TC_H_EGRESS_PARENT);
+    return in < 0 ? in : eg;
 }
 
-static int any_other_iface_has_hnc_clsact(int nlfd, unsigned skip_ifindex,
-                                          const char *skip_iface,
-                                          char *active_out, size_t active_cap)
+/* 不论普通清理还是 --all，只有确认每个接口都不再引用 HNC 后才可以移除共享 pin。 */
+static int scan_hnc_filters(int nlfd, int detach)
 {
-    if (active_out && active_cap > 0U)
-        active_out[0] = '\0';
-
-    const char *sys_net = getenv("HNC_SYS_NET");
-    if (!sys_net || sys_net[0] == '\0')
-        sys_net = "/sys/class/net";
-
-    DIR *dir = opendir(sys_net);
+    DIR *dir = opendir("/sys/class/net");
     if (!dir)
         return -1;
-
-    struct dirent *de = NULL;
-    while ((de = readdir(dir)) != NULL) {
+    int rc = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(dir);
+        if (!de) {
+            if (errno != 0)
+                rc = -1;
+            break;
+        }
         const char *name = de->d_name;
-        if (name[0] == '\0' || name[0] == '.')
-            continue;
-        if (strcmp(name, "lo") == 0)
-            continue;
-        if (skip_iface && skip_iface[0] != '\0' && strcmp(name, skip_iface) == 0)
+        if (name[0] == '.' || strcmp(name, "lo") == 0)
             continue;
         unsigned idx = if_nametoindex(name);
-        if (idx == 0U || (skip_ifindex != 0U && idx == skip_ifindex))
+        if (idx == 0U) {
+            if (errno != ENXIO && errno != ENODEV)
+                rc = -1;
             continue;
-        if (!clsact_qdisc_exists(nlfd, idx))
+        }
+        if (detach) {
+            if (detach_hnc_filters_on_ifindex(nlfd, idx) != 0 ||
+                remove_egress_state(name) != 0)
+                rc = -1;
             continue;
-        if (bpf_filter_exists_dir(nlfd, idx, TC_H_INGRESS_PARENT) ||
-            bpf_filter_exists_dir(nlfd, idx, TC_H_EGRESS_PARENT)) {
-            if (active_out && active_cap > 0U)
-                snprintf(active_out, active_cap, "%.*s", (int)(active_cap - 1U), name);
-            closedir(dir);
-            return 1;
+        }
+        int qd = clsact_qdisc_exists(nlfd, idx);
+        if (qd == 0)
+            continue;
+        if (qd < 0) {
+            rc = -1;
+            break;
+        }
+        int in = bpf_filter_exists_dir(nlfd, idx, TC_H_INGRESS_PARENT);
+        int eg = bpf_filter_exists_dir(nlfd, idx, TC_H_EGRESS_PARENT);
+        if (in < 0 || eg < 0) {
+            rc = -1;
+            break;
+        }
+        if (in || eg) {
+            if (!rc)
+                rc = 1;
+            break;
         }
     }
     closedir(dir);
-    return 0;
-}
-
-static void detach_all_ifaces_hnc_clsact(int nlfd)
-{
-    const char *sys_net = getenv("HNC_SYS_NET");
-    if (!sys_net || sys_net[0] == '\0')
-        sys_net = "/sys/class/net";
-
-    DIR *dir = opendir(sys_net);
-    if (!dir)
-        return;
-
-    struct dirent *de = NULL;
-    while ((de = readdir(dir)) != NULL) {
-        const char *name = de->d_name;
-        if (name[0] == '\0' || name[0] == '.' || strcmp(name, "lo") == 0)
-            continue;
-        unsigned idx = if_nametoindex(name);
-        if (idx != 0U)
-            detach_hnc_filters_on_ifindex(nlfd, idx);
-        remove_egress_state(name);
-    }
-    closedir(dir);
+    return rc;
 }
 
 static int cmd_uninstall(const char *iface, int force_all)
 {
-    if (iface && strcmp(iface, "--all") == 0) {
-        force_all = 1;
-        iface = NULL;
-    }
-
-    int nlfd = rtnl_open();
-    if (force_all) {
-        int rc = RC_OK;
-        if (nlfd >= 0) {
-            if (iface && iface[0] != '\0') {
-                unsigned ifindex = if_nametoindex(iface);
-                if (ifindex != 0U)
-                    detach_hnc_filters_on_ifindex(nlfd, ifindex);
-                remove_egress_state(iface);
-            } else {
-                detach_all_ifaces_hnc_clsact(nlfd);
-            }
-            close(nlfd);
-        } else {
-            rc = RC_NETLINK;
-        }
-        unlink(MAP_PIN);
-        unlink(MAC_MAP_PIN);
-        unlink(STATS_MAP_PIN);
-        return rc;
-    }
-
-    if (!iface || iface[0] == '\0')
+    if (!iface || !iface[0])
         return RC_USAGE;
-
+    int all = strcmp(iface, "--all") == 0;
+    int nlfd = rtnl_open();
     if (nlfd < 0)
         return RC_NETLINK;
-
-    unsigned ifindex = if_nametoindex(iface);
-    if (ifindex != 0U)
-        detach_hnc_filters_on_ifindex(nlfd, ifindex);
-    remove_egress_state(iface);
-
-    char active_other[IFNAMSIZ];
-    int others = any_other_iface_has_hnc_clsact(nlfd, ifindex, iface,
-                                                active_other, sizeof(active_other));
-    close(nlfd);
-
-    if (others == 0) {
-        unlink(MAP_PIN);
-        unlink(MAC_MAP_PIN);
-        unlink(STATS_MAP_PIN);
-    } else if (others > 0) {
-        LOGI("uninstall %s: keeping global BPF pins (still active on %s)",
-             iface, active_other);
+    int rc = 0;
+    if (all) {
+        rc = scan_hnc_filters(nlfd, 1);
     } else {
-        LOGI("uninstall %s: keeping global BPF pins (unable to scan /sys/class/net)",
-             iface);
+        unsigned ifindex = if_nametoindex(iface);
+        if (ifindex != 0U)
+            rc = detach_hnc_filters_on_ifindex(nlfd, ifindex);
+        else if (errno != ENXIO && errno != ENODEV)
+            rc = -1;
+        if (rc == 0)
+            rc = remove_egress_state(iface);
     }
-    return RC_OK;
+    int others = rc == 0 ? scan_hnc_filters(nlfd, 0) : -1;
+    close(nlfd);
+    if (others < 0 || (others > 0 && (force_all || all))) {
+        LOGE("cannot verify cleanup of %s, retaining shared pins", iface);
+        return RC_NETLINK;
+    }
+    if (others > 0)
+        return RC_OK;
+    int ip = unpin_map(MAP_PIN, -1);
+    int mac = unpin_map(MAC_MAP_PIN, -1);
+    int stats = unpin_map(STATS_MAP_PIN, -1);
+    return ip || mac || stats ? RC_MAP : RC_OK;
 }
 
 static void usage(const char *prog)
@@ -1876,7 +1964,7 @@ static void usage(const char *prog)
         prog, prog, prog, prog, prog, prog, prog);
 }
 
-int main(int argc, char **argv)
+static int run_command(int argc, char **argv)
 {
     if (argc < 2) { usage(argv[0]); return RC_USAGE; }
     const char *cmd = argv[1];
@@ -1915,4 +2003,50 @@ int main(int argc, char **argv)
     }
     usage(argv[0]);
     return RC_USAGE;
+}
+
+/* guard、tc 恢复与独立同步可能同时触发，共享 pin 的写入由同一把进程锁串行化。 */
+static int writer_lock(void)
+{
+    const char *dir = getenv("HNC_DIR");
+    if (!dir || dir[0] != '/' || strstr(dir, ".."))
+        dir = "/data/local/hnc";
+    char path[576];
+    int n = snprintf(path, sizeof(path), "%s/run", dir);
+    if (n <= 0 || (size_t)n >= sizeof(path) || (mkdir(path, 0700) != 0 && errno != EEXIST))
+        return -1;
+    n = snprintf(path, sizeof(path), "%s/run/clsact_ctl.lock", dir);
+    if (n <= 0 || (size_t)n >= sizeof(path))
+        return -1;
+    int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return -1;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() && st.st_nlink == 1) {
+        for (int i = 0; i < 40; i++) {
+            if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+                return fd;
+            if (errno != EWOULDBLOCK && errno != EINTR)
+                break;
+            usleep(50000);
+        }
+    }
+    close(fd);
+    return -1;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2 || (strcmp(argv[1], "install") && strcmp(argv[1], "repair") &&
+                     strcmp(argv[1], "update") && strcmp(argv[1], "sync") &&
+                     strcmp(argv[1], "uninstall")))
+        return run_command(argc, argv);
+    int fd = writer_lock();
+    if (fd < 0) {
+        LOGE("cannot acquire clsact writer lock");
+        return RC_MAP;
+    }
+    int rc = run_command(argc, argv);
+    close(fd);
+    return rc;
 }
