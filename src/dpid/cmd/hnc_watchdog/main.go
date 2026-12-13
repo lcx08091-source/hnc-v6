@@ -980,8 +980,14 @@ func spawnDaemon(bin string, args []string, logPath, pidFile string) error {
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := withRuntimeLaunchGuard(func() error {
+		if !m5LaunchAllowed(filepath.Base(bin), filepath.Dir(pidFile)) {
+			return fmt.Errorf("daemon lease busy or unavailable: %s", filepath.Base(bin))
+		}
 		if err := cmd.Start(); err != nil {
 			return err
+		}
+		if workerOwnsPID(bin, pidFile) {
+			return nil
 		}
 		if err := publishWDNumber(pidFile, int64(cmd.Process.Pid)); err != nil {
 			_ = safeexec.KillGroup(cmd)

@@ -180,7 +180,9 @@ func reapDaemon(cmd *exec.Cmd, pidFile string) {
 	_ = cmd.Wait()
 	spawnedProcsMu.Lock()
 	if spawnedProcs[pidFile] == cmd.Process {
-		clearOwnedPID(pidFile, cmd.Process.Pid)
+		if !workerOwnsPID(cmd.Path, pidFile) {
+			clearOwnedPID(pidFile, cmd.Process.Pid)
+		}
 		delete(spawnedProcs, pidFile)
 	}
 	spawnedProcsMu.Unlock()

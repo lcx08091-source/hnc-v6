@@ -41,7 +41,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+
+	"hnc.io/dpid/runfs"
 )
 
 const (
@@ -141,7 +144,7 @@ func cmdlineHas(raw []byte, name string) bool {
 }
 
 func procCmdline(pid int) []byte {
-	b, err := os.ReadFile(filepath.Join(m5ProcRoot, strconv.Itoa(pid), "cmdline"))
+	b, err := readWDFile(filepath.Join(m5ProcRoot, strconv.Itoa(pid), "cmdline"), 64<<10)
 	if err != nil {
 		return nil
 	}
@@ -151,18 +154,28 @@ func procCmdline(pid int) []byte {
 // pidfileAlive pidfile 里的 pid 还活着且确实是 name(pid 被复用成别的进程 → 0)。
 // 当持有本看门狗拉起的 *os.Process 句柄时, 优先通过 pidfdProcessAlive 校验内核进程实例。
 func pidfileAlive(pidFile, name string) int {
-	b, err := os.ReadFile(pidFile)
+	b, err := runfs.ReadRegular(pidFile, 32)
 	if err != nil {
 		return 0
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
-	if err != nil || pid <= 0 {
+	text := strings.TrimSpace(string(b))
+	pid, err := strconv.Atoi(text)
+	if err != nil || pid <= 0 || text != strconv.Itoa(pid) {
 		return 0
 	}
-	if proc := lookupSpawnedProcess(pidFile, pid); proc != nil {
+	return m5AlivePID(pidFile, name, pid)
+}
+
+// A missing pidfile is normal before the child obtains its lease. Use the
+// process handle even in this window (pid == 0), without publishing a PID.
+func m5AlivePID(path, name string, pid int) int {
+	spawnedProcsMu.Lock()
+	proc := spawnedProcs[path]
+	spawnedProcsMu.Unlock()
+	if proc != nil && (pid == 0 || pid == proc.Pid) {
+		pid = proc.Pid
 		if alive, supported := pidfdProcessAlive(proc); supported {
 			if !alive {
-				untrackSpawnedProcess(pidFile, proc)
 				return 0
 			}
 			if m5ProcRoot == "/proc" {
@@ -170,7 +183,7 @@ func pidfileAlive(pidFile, name string) int {
 			}
 		}
 	}
-	if cmdlineHas(procCmdline(pid), name) {
+	if pid > 0 && cmdlineHas(procCmdline(pid), name) {
 		return pid
 	}
 	return 0
@@ -195,18 +208,62 @@ func procScan(name string) int {
 	return 0
 }
 
-// m5Alive 先认 pidfiles(按序), 都失效再扫 /proc; 扫到就修第一个 pidfile。
+// dpid.pid belongs exclusively to the dpid.lock holder. The launcher's
+// dpid_guard.pid is itself a flock inode, not a watchdog display file.
+func workerOwnsPID(bin, path string) bool {
+	return filepath.Base(bin) == m5NameDpid || filepath.Base(path) == "dpid.pid" || filepath.Base(path) == "dpid_guard.pid"
+}
+
+// m5Alive 只允许修复看门狗自有的 launcher.pid 展示缓存。
 func m5Alive(name string, pidFiles ...string) int {
 	for _, pf := range pidFiles {
 		if pid := pidfileAlive(pf, name); pid > 0 {
 			return pid
 		}
 	}
+	for _, pf := range pidFiles {
+		if pid := m5AlivePID(pf, name, 0); pid > 0 {
+			return pid
+		}
+	}
 	pid := procScan(name)
-	if pid > 0 && len(pidFiles) > 0 {
-		_ = wdWriteAtomic(pidFiles[0], []byte(strconv.Itoa(pid)), 0o644)
+	if pid > 0 && name == m5NameLauncher && len(pidFiles) > 0 && pidFiles[0] == m5Pid("launcher.pid") {
+		if st, err := os.Lstat(pidFiles[0]); os.IsNotExist(err) || (err == nil && runfs.ValidRegular(st)) {
+			_ = publishWDNumber(pidFiles[0], int64(pid))
+		}
 	}
 	return pid
+}
+
+// Probe only in the missing-process path. A lock with no readable PID can
+// be a concurrent startup or a /proc visibility limit. Do not create, replace
+// or carry this file across exec. Only the daemon can claim its exclusive lock.
+func m5LeaseFree(path string) bool {
+	st, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return true
+	}
+	if err != nil || !runfs.ValidRegular(st) {
+		return false
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	got, err := f.Stat()
+	if err != nil || !runfs.ValidRegular(got) || !os.SameFile(st, got) {
+		return false
+	}
+	return syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB) == nil && runfs.StillSource(path, st)
+}
+
+func m5LaunchAllowed(name, run string) bool {
+	if name != m5NameLauncher && name != m5NameDpid {
+		return true
+	}
+	return m5LeaseFree(filepath.Join(run, "dpid_guard.pid")) &&
+		(name != m5NameDpid || m5LeaseFree(filepath.Join(run, "dpid.lock")))
 }
 
 // ── 拉起闸门(冷却 + 连续失败退避) ──────────────────────────────────────
@@ -294,7 +351,7 @@ func superviseDpidM5(choice string, now time.Time) {
 	g := m5Gate(m5NameLauncher)
 	alive := m5Alive(m5NameLauncher, m5Pid("launcher.pid"), m5Pid("dpid_guard.pid")) > 0
 	g.observe(alive, now)
-	if alive {
+	if alive || !m5LaunchAllowed(m5NameLauncher, m5RunDir) {
 		return
 	}
 	if m5Rescue(now) {
@@ -323,7 +380,7 @@ func m5EnsureDpid(now time.Time) {
 
 func m5SpawnDpid(now time.Time, g *spawnGate) {
 	bin := filepath.Join(m5BinDir, m5NameDpid)
-	if _, err := os.Stat(bin); err != nil || !g.allow(now) {
+	if _, err := os.Stat(bin); err != nil || !g.allow(now) || !m5LaunchAllowed(m5NameDpid, m5RunDir) {
 		return
 	}
 	logf("M5: hnc_dpid gone (direct mode), launching (cooldown=%v fails=%d)", g.cooldown(), g.fails)
@@ -337,11 +394,11 @@ func m5SpawnDpid(now time.Time, g *spawnGate) {
 func launcherBroken(now time.Time) bool {
 	for _, f := range []string{"launcher.log", "dpid_guard.log", "dpid_launcher.log"} {
 		p := filepath.Join(m5LogDir, f)
-		st, err := os.Stat(p)
-		if err != nil || now.Sub(st.ModTime()) > rescueLogFresh {
+		st, err := os.Lstat(p)
+		if err != nil || !runfs.ValidRegular(st) || now.Sub(st.ModTime()) > rescueLogFresh {
 			continue
 		}
-		for _, ln := range tailLines(p, rescueTail) {
+		for _, ln := range tailLines(p, st, rescueTail) {
 			if rescueLineMatches(ln) {
 				return true
 			}
@@ -351,18 +408,14 @@ func launcherBroken(now time.Time) bool {
 }
 
 // tailLines 文件末 n 行(只读最后 64 KiB)。
-func tailLines(path string, n int) []string {
-	f, err := os.Open(path)
+func tailLines(path string, st os.FileInfo, n int) []string {
+	const maxTail = 64 << 10
+	b, err := runfs.ReadRegularTail(path, st, maxTail)
 	if err != nil {
 		return nil
 	}
-	defer f.Close()
-	const maxTail = 64 << 10
-	if st, err := f.Stat(); err == nil && st.Size() > maxTail {
-		_, _ = f.Seek(st.Size()-maxTail, 0)
-	}
 	var lines []string
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(bytes.NewReader(b))
 	sc.Buffer(make([]byte, 0, 4096), maxTail)
 	for sc.Scan() {
 		lines = append(lines, sc.Text())
