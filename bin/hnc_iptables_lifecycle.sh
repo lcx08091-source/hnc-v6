@@ -352,29 +352,81 @@ _hncip_verify() {
     done
 }
 
+# 快照与 tc_restore_plan 的大小、时间边界保持一致。拒绝链接、管道和拷贝中已被替换的文件。
+_hncip_snapshot() {
+    local src=$1 dst=$2 cap=$3 key size
+    [ -f "$src" ] && [ ! -L "$src" ] || return 1
+    key=$(stat -c '%d:%i:%s:%Y' "$src") || return 1
+    size=${key%:*}; size=${size##*:}
+    [ "$size" -ge 0 ] && [ "$size" -le "$cap" ] || return 1
+    head -c "$((cap+1))" "$src" > "$dst" || return 1
+    if [ "${4:-}" = keep_time ]; then touch -r "$src" "$dst" || return 1; fi
+    [ -f "$src" ] && [ ! -L "$src" ] &&
+        [ "$key" = "$(stat -c '%d:%i:%s:%Y' "$src")" ] && [ "$size" = "$(stat -c %s "$dst")" ]
+}
+
+_hncip_policy_files() {
+    local state="$HNC_DIR/data"
+    [ -s "$HNC_DIR/bin/tc_restore_plan.sh" ] && [ -s "$HNC_DIR/bin/json_guard.sh" ] ||
+        { log "firewall policy parser unavailable"; return 1; }
+    _hncip_snapshot "$state/rules.json" "$_HC_TMP/rules.json" 4194304 || return 1
+    if [ -e "$state/app_limits.flat" ] || [ -L "$state/app_limits.flat" ]; then
+        _hncip_snapshot "$state/app_limits.flat" "$_HC_TMP/app_limits.flat" 1048576 || return 1
+    fi
+    return 0
+}
+
+# 设备表归属由 TC 共用解析器判定。原样保留文件时间，不能将旧表复制成刚更新的数据。
+_hncip_clients() {
+    local file rc=0
+    _HC_IFACE="${HNC_IPT_IFACE:-}"
+    [ -n "$_HC_IFACE" ] || _HC_IFACE=$(sed -n 's/^ACTIVE://p' "$HNC_DIR/run/hnc_state" 2>/dev/null | head -n1)
+    case "$_HC_IFACE" in -*|*[!a-zA-Z0-9_.:-]*) return 1 ;; esac
+    _HC_SOURCE=""
+    : > "$_HC_TMP/live" || return 1
+    for file in "$HNC_DIR/data/devices.json" "$HNC_DIR/run/devices.flat"; do
+        if [ -e "$file" ] || [ -L "$file" ]; then
+            [ -f "$file" ] && [ ! -L "$file" ] || return 1
+            _HC_SOURCE=$file
+            break
+        fi
+    done
+    [ -n "$_HC_SOURCE" ] || return 0
+    [ -f "$_HC_TMP/rules.json" ] || _hncip_policy_files || return 1
+    _hncip_snapshot "$_HC_SOURCE" "$_HC_TMP/${_HC_SOURCE##*/}" 4194304 keep_time || return 1
+    # 没有接口证据时只允许旧版无接口字段的记录，不把其他接口视为当前热点。
+    sh "$HNC_DIR/bin/tc_restore_plan.sh" "${_HC_IFACE:--}" --clients "$_HC_TMP" > "$_HC_TMP/clients" || rc=$?
+    if [ "$rc" = 3 ]; then
+        log "client evidence expired, address rules unavailable"
+        return 0
+    fi
+    [ "$rc" = 0 ] || { log "invalid client evidence"; return 1; }
+    awk '
+        $1!="client" || NF<4 || $4!~/^[01]$/ {exit 1}
+        $4=="1" && $3!="-" {print tolower($2), $3}
+    ' "$_HC_TMP/clients" > "$_HC_TMP/live"
+}
+
+_hncip_same_clients() {
+    local file
+    for file in "$HNC_DIR/data/devices.json" "$HNC_DIR/run/devices.flat"; do
+        if [ -e "$file" ] || [ -L "$file" ]; then
+            [ -f "$file" ] && [ ! -L "$file" ] && [ "$file" = "$_HC_SOURCE" ] &&
+                cmp -s "$_HC_TMP/${file##*/}" "$file"
+            return $?
+        fi
+    done
+    [ -z "$_HC_SOURCE" ]
+}
+
 # 仅在恢复已有动态策略时加载权威配置。文件缺失或不合法时拒绝按空配置清表。
 _hncip_load_policy() {
-    local parser="$HNC_DIR/bin/tc_restore_plan.sh" state="$HNC_DIR/data" rc=0
+    local parser="$HNC_DIR/bin/tc_restore_plan.sh" rc=0
     grep -qE '^-A (HNC_MARK|HNC_CTRL) ' "$_HC_TMP"/v[46].mangle "$_HC_TMP"/v[46].filter 2>/dev/null || rc=$?
     [ "$rc" != 1 ] || return 0
-    [ "$rc" = 0 ] && [ -s "$parser" ] && [ -s "$HNC_DIR/bin/json_guard.sh" ] ||
-        { log "firewall policy parser unavailable"; return 1; }
-    [ -f "$state/rules.json" ] && [ ! -L "$state/rules.json" ] &&
-        cat "$state/rules.json" > "$_HC_TMP/rules.json" || return 1
-    if [ -e "$state/app_limits.flat" ]; then
-        [ -f "$state/app_limits.flat" ] && [ ! -L "$state/app_limits.flat" ] &&
-            cat "$state/app_limits.flat" > "$_HC_TMP/app_limits.flat" || return 1
-    fi
-    if [ -e "$HNC_DIR/run/devices.flat" ]; then
-        [ -f "$HNC_DIR/run/devices.flat" ] && [ ! -L "$HNC_DIR/run/devices.flat" ] &&
-            cat "$HNC_DIR/run/devices.flat" > "$_HC_TMP/live" || return 1
-    else
-        : > "$_HC_TMP/live" || return 1
-    fi
-    _HC_IFACE=$(sed -n 's/^ACTIVE://p' "$HNC_DIR/run/hnc_state" 2>/dev/null | head -n1)
-    case "$_HC_IFACE" in -*|*[!a-zA-Z0-9_.:-]*) _HC_IFACE="" ;; esac
+    [ "$rc" = 0 ] && _hncip_policy_files && _hncip_clients || return 1
     # 只读解析，不重入 tc_manager 的动作锁。必须完整成功后才能消费输出。
-    sh "$parser" "$_HC_IFACE" --firewall "$_HC_TMP" > "$_HC_TMP/policies" ||
+    sh "$parser" "${_HC_IFACE:--}" --firewall "$_HC_TMP" > "$_HC_TMP/policies" ||
         { log "invalid firewall policy snapshot"; return 1; }
     : > "$_HC_TMP/live6" || return 1
     if [ -n "$_HC_IFACE" ] && grep -qE '^-A HNC_MARK -d [0-9a-fA-F:]+:' "$_HC_TMP/v6.mangle" 2>/dev/null; then
@@ -489,9 +541,7 @@ _hncip_prune() {
     if [ -e "$_HC_TMP/app_limits.flat" ] || [ -e "$HNC_DIR/data/app_limits.flat" ]; then
         cmp -s "$_HC_TMP/app_limits.flat" "$HNC_DIR/data/app_limits.flat" || return 1
     fi
-    if [ -s "$_HC_TMP/live" ] || [ -e "$HNC_DIR/run/devices.flat" ]; then
-        cmp -s "$_HC_TMP/live" "$HNC_DIR/run/devices.flat" || return 1
-    fi
+    _hncip_same_clients || return 1
     while read -r kind mac ip slot; do
         _hncip_delete "$cmd" "$table" "$kind" "$mac" "$ip" "$slot" || return 1
     done < "$file.prune"
@@ -650,9 +700,23 @@ _hncip_device_plan() {
         }' "$_HC_TMP/live" "$_HC_TMP/items"
 }
 
-_hncip_remove_release() {
+# 旧设备的 MAC-only 重放没有地址证据。新设备已占用该槽时，不能回收它的下行规则。
+_hncip_slot_available() {
+    local mac=$1 slot cmd file="$_HC_TMP/slot"
+    slot=$(printf '0x%x' "$2") || return 1
+    for cmd in "$IPT" "$IP6T"; do
+        if [ "$cmd" = "$IP6T" ] && [ "$IPV6_OK" != 1 ]; then continue; fi
+        _hncip_run "$cmd" mangle -S HNC_MARK > "$file" || return 1
+        _hncip_dynamic_plan "$file" 1 > "$file.selectors" || return 1
+        awk -v mac="$mac" -v slot="$slot" '
+            $1~/^mark_/ && $2!="-" && $2!=mac && $4==slot {exit 1}
+        ' "$file.selectors" || { log "mark slot $slot is already owned"; return 1; }
+    done
+}
+
+_hncip_device_release() {
     [ -z "$_HC_TMP" ] || rm -rf "$_HC_TMP"
-    gate_unlock
+    if [ -n "$_HC_HELD_MAC" ]; then mac_unlock "$_HC_HELD_MAC"; else gate_unlock; fi
 }
 
 _hncip_apply_device_plan() {
@@ -668,6 +732,7 @@ hnc_ipt_device_update() {
     local action=$1 ip=$2 mac extra=$4 table slot=- ips="" previous plan mark pending retain=""
     mac=$(_mac_sanitize "$3") || return 1
     case "$action" in
+        mark) table=mangle ;;
         unmark)
             table=mangle
             mark=$(hnc_dev_mark_hex "$extra") || return 1
@@ -687,18 +752,27 @@ hnc_ipt_device_update() {
         *) return 1 ;;
     esac
     _ipt_resolve
-    gate_lock || return 11
+    _HC_HELD_MAC=""
+    if [ "$action" = mark ] && [ "$ip" != "-" ]; then
+        mac_lock "$mac" || return 11
+        _HC_HELD_MAC=$mac
+    else
+        gate_lock || return 11
+    fi
     _HC_TMP=""
-    trap '_hncip_remove_release' EXIT
+    trap '_hncip_device_release' EXIT
     trap 'exit 143' TERM
     trap 'exit 130' INT
     umask 077
     _HC_TMP=$(mktemp -d "$HNC_DIR/run/.iptables.XXXXXX") || return 1
     _HC_TIMEOUT=$(command -v timeout 2>/dev/null) || _HC_TIMEOUT=""
-    if [ -f "$HNC_DIR/run/devices.flat" ]; then
-        cat "$HNC_DIR/run/devices.flat" > "$_HC_TMP/live" || return 1
-    else
-        : > "$_HC_TMP/live" || return 1
+    case "$action:$ip" in
+        unmark:*|mark:-|blacklist_add:-|blacklist_add:) : > "$_HC_TMP/live" || return 1 ;;
+        *) _hncip_clients || return 1 ;;
+    esac
+    if [ "$action" = mark ]; then
+        mark_device "$ip" "$mac" "$extra"
+        return $?
     fi
     if [ "$action" = blacklist_add ]; then
         blacklist_add "$ip" "$mac" || return 1

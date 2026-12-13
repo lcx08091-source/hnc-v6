@@ -282,7 +282,7 @@ full_restore() {
 
     # 在第一次写入前记录未完成恢复，防火墙探测或挂链失败也必须由下一轮接续。
     : > "$RUN/tc_restore_pending" || return 1
-    sh "$HNC_DIR/bin/iptables_manager.sh" init >> "$LOG" 2>&1 || return $?
+    HNC_IPT_IFACE="$iface" sh "$HNC_DIR/bin/iptables_manager.sh" init >> "$LOG" 2>&1 || return $?
     sh "$HNC_DIR/bin/whitelist_sync.sh" >> "$LOG" 2>&1 || true
     sh "$HNC_DIR/bin/quic_block_sync.sh" >> "$LOG" 2>&1 || true
     sh "$HNC_DIR/bin/connblock_sync.sh" >> "$LOG" 2>&1 || true
@@ -291,7 +291,7 @@ full_restore() {
     # Go 主循环已按接口代次执行能力探测，不能在恢复时绕过退避再跑一遍。
     if ! watchdog_tc_core_supported; then
         watchdog_mark_tc_unsupported_once tc_htb
-        sh "$HNC_DIR/bin/tc_manager.sh" restore "$iface" >> "$LOG" 2>&1 || return $?
+        HNC_IPT_IFACE="$iface" sh "$HNC_DIR/bin/tc_manager.sh" restore "$iface" >> "$LOG" 2>&1 || return $?
         log "RESTORE tc skipped: tc_htb=false; iptables + blacklist restored only"
         return 0
     fi
@@ -301,7 +301,7 @@ full_restore() {
         log "full_restore: tc init rc=$tc_init_rc, continuing to restore anyway"
     fi
     # tc_manager.sh restore 内部末尾已执行 v6_sync.sh sync, 外层无需再重复跑第二遍
-    sh "$HNC_DIR/bin/tc_manager.sh" restore "$iface" >> "$LOG" 2>&1
+    HNC_IPT_IFACE="$iface" sh "$HNC_DIR/bin/tc_manager.sh" restore "$iface" >> "$LOG" 2>&1
     local tc_restore_rc=$?
     if [ "$tc_restore_rc" -eq 0 ] || [ "$tc_restore_rc" -eq 8 ]; then
         rm -f "$RUN/app_limits.full_state.sig" "$RUN/app_qos.sig" 2>/dev/null
@@ -345,7 +345,7 @@ wd_restore_rules() {
     # 即便获取 tc 动作锁时失败，下一轮也会继续恢复。tc_manager 在成功或部分
     # 降级时负责清除 pending，部分降级的详细信息另记在 tc_restore_partial。
     : > "$RUN/tc_restore_pending" || return 1
-    sh "$HNC_DIR/bin/tc_manager.sh" restore "$1" >> "$LOG" 2>&1
+    HNC_IPT_IFACE="$1" sh "$HNC_DIR/bin/tc_manager.sh" restore "$1" >> "$LOG" 2>&1
 }
 
 do_full_init() {
@@ -357,7 +357,7 @@ do_full_init() {
     # 允许初始化先走已知可用的路径，暂时失败由下一轮能力检查接续。
     run_capability_probe_active "$iface" || log "init: capability unavailable, retry deferred"
     [ "$idx" = "$(wd_ifindex "$iface")" ] && [ ! -e "$HNC_DIR/data/hnc.paused" ] || return 75
-    sh "$HNC_DIR/bin/iptables_manager.sh" init >> "$LOG" 2>&1 || return $?
+    HNC_IPT_IFACE="$iface" sh "$HNC_DIR/bin/iptables_manager.sh" init >> "$LOG" 2>&1 || return $?
     HNC_WL_IFACE="$iface" sh "$HNC_DIR/bin/whitelist_sync.sh" >> "$LOG" 2>&1 || true
     HNC_WL_IFACE="$iface" sh "$HNC_DIR/bin/quic_block_sync.sh" >> "$LOG" 2>&1 || true
     sh "$HNC_DIR/bin/connblock_sync.sh" >> "$LOG" 2>&1 || true
@@ -370,7 +370,7 @@ do_full_init() {
         watchdog_mark_tc_unsupported_once tc_htb
     fi
     # HTB 不支持时仍恢复黑名单。区分物理热点已激活与部分规则未恢复。
-    sh "$HNC_DIR/bin/tc_manager.sh" restore "$iface" >> "$LOG" 2>&1 || tc_restore_rc=$?
+    HNC_IPT_IFACE="$iface" sh "$HNC_DIR/bin/tc_manager.sh" restore "$iface" >> "$LOG" 2>&1 || tc_restore_rc=$?
     [ "$idx" = "$(wd_ifindex "$iface")" ] || return 75
     wd_set_state "ACTIVE:$iface" || return $?
     rc=$tc_init_rc

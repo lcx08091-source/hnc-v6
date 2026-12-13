@@ -233,3 +233,48 @@ _life_do init; _e=$?
 [ "$_a$_b$_c$_d$_e" = 00000 ] && ! grep -q '^-A HNC_MARK ' "$_v4" "$_v6" &&
     grep -q '^-A HNC_STATS -d 192.0.2.5 ' "$_v4" && test_pass || _life_fail
 mock_teardown
+
+_life_start "iptables 已有在线来源时禁止旧地址覆盖空表、过期设备、陈旧 flat 与不同接口"
+_life_do init; _a=$?
+_mac=aa:bb:cc:dd:ee:05
+printf '%s\t192.0.2.5\twlan2\n' "$_mac" > "$_life_run/devices.flat"
+echo '{}' > "$HNC_TEST_DIR/data/devices.json"
+_life_do mark 192.0.2.5 "$_mac" 5; _b=$?
+_life_do blacklist_add 192.0.2.5 "$_mac"; _c=$?
+echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.0.2.5","iface":"wlan2","online":true,"last_seen":1000}}' > "$HNC_TEST_DIR/data/devices.json"
+_life_do mark 192.0.2.5 "$_mac" 5; _d=$?
+echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.0.2.5","iface":"wlan9","online":true}}' > "$HNC_TEST_DIR/data/devices.json"
+_life_do mark 192.0.2.5 "$_mac" 5; _e=$?
+rm -f "$HNC_TEST_DIR/data/devices.json"
+touch -t 202001010000 "$_life_run/devices.flat"
+_life_do mark 192.0.2.5 "$_mac" 5; _f=$?
+[ "$_a" = 0 ] && [ "$_b" != 0 ] && [ "$_c" != 0 ] && [ "$_d" != 0 ] && [ "$_e" != 0 ] &&
+    [ "$_f" != 0 ] && ! grep -q '^-A HNC_MARK ' "$_v4" &&
+    ! grep -q '^-A HNC_CTRL ' "$_life_run/iptables.filter" && test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables 对首次在线设备使用权威 JSON；失效后仅清地址，保留 MAC 与活跃 TC 锁"
+_life_do init; _a=$?
+_mac=aa:bb:cc:dd:ee:05
+echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.0.2.5","iface":"wlan2","online":true}}' > "$HNC_TEST_DIR/data/devices.json"
+_life_do mark 192.0.2.5 "$_mac" 5; _b=$?
+echo '{"devices":{"aa:bb:cc:dd:ee:05":{"mark_id":5,"limit_enabled":true,"down_mbps":5}}}' > "$HNC_TEST_DIR/data/rules.json"
+mkdir -p "$_life_run/tc_action.lock"
+echo "$$ restore $(date +%s)" > "$_life_run/tc_action.lock/owner"
+_life_do init; _c=$?
+grep -q '^-A HNC_MARK -d 192.0.2.5 ' "$_v4"; _d=$?
+touch -t 202001010000 "$HNC_TEST_DIR/data/devices.json"
+_life_do init; _e=$?
+[ "$_a$_b$_c$_d$_e" = 00000 ] && ! grep -q '^-A HNC_MARK -d 192.0.2.5 ' "$_v4" &&
+    grep -q '^-A HNC_MARK -m mac --mac-source aa:bb:cc:dd:ee:05 ' "$_v4" &&
+    grep -q "^$$ restore " "$_life_run/tc_action.lock/owner" && test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables 离线 MAC-only 恢复不能占用新设备仍持有的 mark_id"
+_life_do init; _a=$?
+_life_do mark 192.0.2.5 aa:bb:cc:dd:ee:06 5; _b=$?
+_life_do mark - aa:bb:cc:dd:ee:05 5; _c=$?
+[ "$_a$_b" = 00 ] && [ "$_c" != 0 ] &&
+    grep -q '^-A HNC_MARK -d 192.0.2.5 ' "$_v4" &&
+    ! grep -q 'aa:bb:cc:dd:ee:05' "$_v4" "$_v6" && test_pass || _life_fail
+mock_teardown
