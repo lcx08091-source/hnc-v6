@@ -61,6 +61,31 @@ func TestLimitIsolatedKernel(t *testing.T) {
 		t.Logf("tc %s\n%s", args, b)
 		return string(b)
 	}
+	if mode == "ifb" {
+		// 只补缺失的类，保留业务限速。外部附着的默认叶必须阻止补写和 AQM 迁移。
+		show("class change dev wlan2 parent 1:1 classid 1:9999 htb rate 450Mbit ceil 450Mbit")
+		show("qdisc replace dev wlan2 parent 1:9999 handle 77aa: fq_codel")
+		oldQueue := show("qdisc show dev wlan2")
+		oldRates := show("class show dev wlan2")
+		if err := nlEnsureHTBRootWithDir(dir, idx, rtnlDefMinor, 1250000); err == nil ||
+			show("qdisc show dev wlan2") != oldQueue || show("class show dev wlan2") != oldRates {
+			t.Fatal("default class with external leaf was changed")
+		}
+		show("qdisc del dev wlan2 parent 1:9999 handle 77aa:")
+		if err := nlEnsureHTBRootWithDir(dir, idx, rtnlDefMinor, 1250000); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(show("class show dev wlan2"), "rate 450Mbit") {
+			t.Fatal("recovery reset existing default limit")
+		}
+		show("class del dev wlan2 parent 1:1 classid 1:9999")
+		if err := nlEnsureHTBRootWithDir(dir, idx, rtnlDefMinor, 1250000); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(show("class show dev wlan2"), "class htb 1:9999 parent 1:1") {
+			t.Fatal("missing default class not restored")
+		}
+	}
 	for _, pair := range [][2]string{{"10", "2"}, {"10", "0"}, {"0", "2"}, {"20", "5"}, {"0", "0"}} {
 		var result limitNativeResult
 		if pair[0] == "0" && pair[1] == "0" {

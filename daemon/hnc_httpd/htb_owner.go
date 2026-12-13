@@ -1,7 +1,6 @@
 package main
 
 import (
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -22,7 +21,7 @@ func matchesHTBMarker(hncDir, iface string, ifindex int, parent uint32) bool {
 		return false
 	}
 	marker := func(prefix string) string {
-		b, err := os.ReadFile(filepath.Join(hncDir, "run", prefix+iface))
+		b, _, err := readBackupRegular(filepath.Join(hncDir, "run", prefix+iface), 128)
 		if err != nil {
 			return ""
 		}

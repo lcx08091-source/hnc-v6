@@ -117,22 +117,16 @@ func inspectRootDevice(fd, idx int, dir string, minor uint16, mark, mask uint32,
 	if !ok || mask == 0 || mask&0xffff != 0 {
 		return res, errors.New("tc: invalid device mark")
 	}
-	link, err := net.InterfaceByIndex(idx)
-	if err != nil || dir == "" {
-		return res, errors.New("tc: interface missing")
+	root, err := inspectOwnedHTBRoot(dir, idx, rtnlDefMinor, qdiscs, classes)
+	if err != nil {
+		return res, err
 	}
-	rootOK := false
-	for _, q := range qdiscs {
-		if q.kind == "htb" && q.handle == rtnlHtbRootMaj && matchesHTBMarker(dir, link.Name, idx, q.parent) {
-			rootOK = true
-		}
-	}
-	if _, ok := classes["1:1"]; !ok || !rootOK {
-		return res, errors.New("tc: missing HNC parent")
+	if !root.haveRoot || !root.haveDef {
+		return res, errors.New("tc: missing HNC parent or default class")
 	}
 	res = rootDeviceTarget{
-		mid: mid, classID: rtnlHtbRootMaj | uint32(minor), mark: mark, mask: mask, uplink: link.Name == "ifb0",
-		marker: filepath.Join(dir, "run", fmt.Sprintf("tc_class_owned_%s.%d.%x", link.Name, idx, minor)),
+		mid: mid, classID: rtnlHtbRootMaj | uint32(minor), mark: mark, mask: mask, uplink: root.iface == "ifb0",
+		marker: filepath.Join(dir, "run", fmt.Sprintf("tc_class_owned_%s.%d.%x", root.iface, idx, minor)),
 	}
 	main, alt := deviceLeafHandles(res.classID, res.uplink)
 	if _, err := managedLeaf(qdiscs, res.classID, main, alt); err != nil {

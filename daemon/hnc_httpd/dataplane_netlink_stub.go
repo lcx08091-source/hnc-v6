@@ -533,6 +533,16 @@ func nlEnsureHTBRoot(_ int, _ uint16, _ uint64) error {
 	return errNetlinkUnsupportedOS
 }
 
+func nlEnsureHTBRootWithDir(_ string, _ int, _ uint16, _ uint64) error {
+	return errNetlinkUnsupportedOS
+}
+func nlVerifyOwnedHTBRootOnSocket(_ string, _, _ int) error {
+	return errNetlinkUnsupportedOS
+}
+func nlApplyOwnedBatchOnSocket(_ string, _ int, _ [][]byte) (int, error) {
+	return 0, errNetlinkUnsupportedOS
+}
+
 func nlUpsertDeviceHTB(_ int, _ uint16, _, _ uint64, _, _, _, _, _ uint32, _ string, _ bool) error {
 	return errNetlinkUnsupportedOS
 }

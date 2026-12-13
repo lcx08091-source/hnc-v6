@@ -437,13 +437,14 @@ func TestDataplaneRC2LegacyKernelEthPAllDualStackAndLeafFallback(t *testing.T) {
 		nlBatchEnsureHTBRootFn = origEnsure
 	})
 
+	htbDir := mockOwnedHTBLinks(t, 9)
 	nlBatchDumpQdiscsFn = func(_ int, ifidx int) ([]rtnlQdiscBrief, error) {
-		return []rtnlQdiscBrief{{ifIndex: ifidx, handle: rtnlHtbRootMaj, kind: "htb"}}, nil
+		return mockHTBRootQdiscs(ifidx), nil
 	}
 	nlBatchDumpClassesFn = func(_ int, _ int) (map[string]HTBClassStat, error) {
-		return map[string]HTBClassStat{"1:1": {ClassID: "1:1"}}, nil
+		return mockHTBRootClasses(), nil
 	}
-	nlBatchEnsureHTBRootFn = func(_ int, _ int, _ uint16, _ uint64) error { return nil }
+	nlBatchEnsureHTBRootFn = func(_ string, _ int, _ int, _ uint16, _ uint64) error { return nil }
 
 	var seenFilterProtos []string
 	var seenQdiscKinds []string
@@ -486,7 +487,7 @@ func TestDataplaneRC2LegacyKernelEthPAllDualStackAndLeafFallback(t *testing.T) {
 
 	// 1) 验证 nlApplyBatchWithFWFallbackOnSocket (UpdateLeash 批次)
 	leashMsgs := buildUpdateLeashUpsertBatch(9, false, 250_000, 0x03000000, 0x03000000, pschedDefaultTickUsec)
-	if _, err := nlApplyBatchWithFWFallbackOnSocket(77, leashMsgs); err != nil {
+	if _, err := nlApplyOwnedBatchOnSocket(htbDir, 77, leashMsgs); err != nil {
 		t.Fatalf("nlApplyBatchWithFWFallbackOnSocket failed on legacy kernel: %v", err)
 	}
 	joinedProtos1 := strings.Join(seenFilterProtos, ",")

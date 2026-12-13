@@ -1169,20 +1169,27 @@ func TestEnsureAppLimitTopHooksBeforeHNCSaveAndBatchMultiIfindex(t *testing.T) {
 		nlBatchEnsureHTBRootFn = origEnsure
 	}()
 
+	// 两个已登记接口分别缺少父类和默认类。完全缺根的情况必须拒绝，
+	// 见 TestHTBBatchFailedDiscoveryMustNotSend。
+	htbDir := mockOwnedHTBLinks(t, 9, 10)
 	var ensured []int
+	ready := map[int]bool{}
 	nlBatchDumpQdiscsFn = func(_ int, ifidx int) ([]rtnlQdiscBrief, error) {
-		if ifidx == 9 {
-			// ifidx=9 仅有空 htb 1: 但缺父类 1:1 -> 必须触发补齐
-			return []rtnlQdiscBrief{{ifIndex: 9, handle: rtnlHtbRootMaj, kind: "htb"}}, nil
+		return mockHTBRootQdiscs(ifidx), nil
+	}
+	nlBatchDumpClassesFn = func(_ int, idx int) (map[string]HTBClassStat, error) {
+		cs := mockHTBRootClasses()
+		if !ready[idx] {
+			delete(cs, "1:9999")
+			if idx == 9 {
+				delete(cs, "1:1")
+			}
 		}
-		// ifidx=10 无根 htb -> 必须触发补齐
-		return nil, nil
+		return cs, nil
 	}
-	nlBatchDumpClassesFn = func(_ int, _ int) (map[string]HTBClassStat, error) {
-		return map[string]HTBClassStat{}, nil
-	}
-	nlBatchEnsureHTBRootFn = func(_ int, ifidx int, _ uint16, _ uint64) error {
+	nlBatchEnsureHTBRootFn = func(_ string, _ int, ifidx int, _ uint16, _ uint64) error {
 		ensured = append(ensured, ifidx)
+		ready[ifidx] = true
 		return nil
 	}
 
@@ -1190,7 +1197,7 @@ func TestEnsureAppLimitTopHooksBeforeHNCSaveAndBatchMultiIfindex(t *testing.T) {
 	batch = append(batch, buildDelFilterMsg(1, 9, rtnlHtbRootMaj, 0x01000000, 2, rtnlEthPAll, "fw"))
 	batch = append(batch, buildVectorExpressUpsertBatch(9, false, DefaultHTBRootRateBps, 0, v6ExpressDefaultMark, DefaultAppQoSMarkMask, pschedDefaultTickUsec)...)
 	batch = append(batch, buildVectorExpressUpsertBatch(10, true, DefaultHTBRootRateBps, 0, v6ExpressDefaultMark, DefaultAppQoSMarkMask, pschedDefaultTickUsec)...)
-	_, _ = nlApplyBatchWithFWFallbackOnSocket(-1, batch)
+	_, _ = nlApplyOwnedBatchOnSocket(htbDir, -1, batch)
 	if len(ensured) != 2 || ensured[0] != 9 || ensured[1] != 10 {
 		t.Fatalf("expected HTB root+1:1 ensured on distinct ifindexes [9 10], got %v", ensured)
 	}
