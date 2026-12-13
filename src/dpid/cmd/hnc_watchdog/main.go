@@ -59,7 +59,6 @@ const (
 	stateFil = runDir + "/hnc_state"
 
 	hbFile      = runDir + "/watchdog.heartbeat"
-	wdPidFile   = runDir + "/watchdog.pid"
 	passiveMark = runDir + "/watchdog_passive.marker"
 
 	intervalNormal     = 60 * time.Second
@@ -70,7 +69,6 @@ const (
 	mainLoopHbMaxStale = 90 * time.Second
 	mainLoopStallFatal = 120 * time.Second
 	auxScriptTimeout   = 15 * time.Second
-	takeoverStaleSec   = 120
 	logRotateInterval  = 6 * time.Hour
 	logMaxBytes        = 1 << 20 // 1 MiB
 
@@ -109,7 +107,7 @@ func readWatchdogModuleProp(baseDir string) (modVer, verCode string) {
 			continue
 		}
 		seen[p] = struct{}{}
-		b, err := os.ReadFile(p)
+		b, err := readWDFile(p, 64<<10)
 		if err != nil {
 			continue
 		}
@@ -201,7 +199,7 @@ func watchdogShouldStop() bool {
 	if isWatchdogStopping() {
 		return true
 	}
-	if _, err := os.Stat(pausePath); err == nil {
+	if _, err := os.Lstat(pausePath); !os.IsNotExist(err) {
 		cancelWatchdog()
 		return true
 	}
@@ -256,7 +254,7 @@ func currentMainLoopStallAge(nowMono int64) time.Duration {
 
 func openLog() {
 	_ = os.MkdirAll(logDir, 0o755)
-	f, err := os.OpenFile(wdLog, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := openWDLog(wdLog, os.O_APPEND|os.O_CREATE|os.O_WRONLY)
 	if err == nil {
 		logFile = f
 	}
@@ -277,14 +275,19 @@ var wdLogPath = wdLog
 // rotateLogIfBig 采用 copytruncate 原地轮转日志(复制副本至 .1 后原地 Truncate(0)),
 // 保持原文件 inode 不变, 避免长驻句柄继续写向被重命名的旧 inode。
 func rotateLogIfBig() {
-	st, err := os.Stat(wdLogPath)
-	if err != nil || st.Size() < logMaxBytes {
+	st, err := os.Lstat(wdLogPath)
+	if err != nil || !st.Mode().IsRegular() || st.Size() < logMaxBytes {
 		return
 	}
 	logMu.Lock()
 	copied := copyLogBackup(wdLogPath, wdLogPath+".1")
 	if copied || st.Size() >= 4*logMaxBytes {
-		_ = os.Truncate(wdLogPath, 0)
+		if f, err := openWDLog(wdLogPath, os.O_WRONLY); err == nil {
+			if current, err := f.Stat(); err == nil && os.SameFile(st, current) {
+				_ = f.Truncate(0)
+			}
+			_ = f.Close()
+		}
 		if logFile != nil && wdLogPath == wdLog {
 			_ = logFile.Truncate(0)
 		}
@@ -296,16 +299,26 @@ func rotateLogIfBig() {
 }
 
 func copyLogBackup(srcPath, dstPath string) bool {
-	src, err := os.Open(srcPath)
+	src, err := openWDLog(srcPath, os.O_RDONLY)
 	if err != nil {
 		return false
 	}
 	defer src.Close()
-	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	dst, err := openWDLog(dstPath, os.O_WRONLY|os.O_CREATE)
 	if err != nil {
 		return false
 	}
-	_, copyErr := io.Copy(dst, src)
+	if err := dst.Truncate(0); err != nil {
+		_ = dst.Close()
+		return false
+	}
+	if st, err := src.Stat(); err == nil && st.Size() > 4*logMaxBytes {
+		if _, err = src.Seek(-4*logMaxBytes, io.SeekEnd); err != nil {
+			_ = dst.Close()
+			return false
+		}
+	}
+	_, copyErr := io.Copy(dst, io.LimitReader(src, 4*logMaxBytes))
 	closeErr := dst.Close()
 	return copyErr == nil && closeErr == nil
 }
@@ -332,7 +345,10 @@ func heartbeatTickOnce() bool {
 	}
 	stall := currentMainLoopStallAge(wdMonoNowFn())
 	if stall < mainLoopHbMaxStale {
-		writeHeartbeat()
+		if err := publishHeartbeat(); err != nil {
+			logf("cannot publish watchdog heartbeat: %v", err)
+			return false
+		}
 		return true
 	}
 	if stall >= mainLoopStallFatal {
@@ -345,62 +361,14 @@ func heartbeatTickOnce() bool {
 			Kind:   "watchdog_stall",
 			Detail: fmt.Sprintf("hnc_watchdog 主循环卡死 %v, 已主动退出由哨兵重拉恢复", stall.Round(time.Second)),
 		})
-		releaseLock()
+		// Keep the lease until process exit. Dropping it while the main loop
+		// is still executing would let another writer start prematurely.
 		wdStallExitFn(1)
 		return false
 	}
 	logf("WARN: mainLoop step stale (%v >= %v), withholding watchdog.heartbeat",
 		stall.Round(time.Second), mainLoopHbMaxStale)
 	return false
-}
-
-func writeHeartbeat() {
-	_ = os.WriteFile(wdHeartbeatPath, []byte(strconv.FormatInt(time.Now().Unix(), 10)), 0o644)
-}
-
-// ─── lock with heartbeat takeover ───────────────────────────────────────
-
-func acquireLock() bool {
-	if data, err := os.ReadFile(wdPidFile); err == nil {
-		oldPid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
-		if oldPid > 0 && oldPid != os.Getpid() && daemonPidAlive(oldPid, "hnc_watchdog", "watchdog.sh") {
-			age := readHeartbeatAge()
-			if age >= 0 && age < takeoverStaleSec {
-				logf("another watchdog already running pid=%d (heartbeat fresh, %ds)", oldPid, age)
-				return false
-			}
-			logf("watchdog pid=%d alive but heartbeat stale (age=%ds); taking over", oldPid, age)
-			_ = syscall.Kill(oldPid, syscall.SIGTERM)
-			time.Sleep(500 * time.Millisecond)
-			if daemonPidAlive(oldPid, "hnc_watchdog", "watchdog.sh") {
-				_ = syscall.Kill(oldPid, syscall.SIGKILL)
-				time.Sleep(300 * time.Millisecond)
-			}
-		}
-	}
-	_ = os.MkdirAll(runDir, 0o755)
-	return os.WriteFile(wdPidFile, []byte(strconv.Itoa(os.Getpid())), 0o644) == nil
-}
-
-func releaseLock() {
-	if data, err := os.ReadFile(wdPidFile); err == nil {
-		owner, _ := strconv.Atoi(strings.TrimSpace(string(data)))
-		if owner == os.Getpid() {
-			_ = os.Remove(wdPidFile)
-		}
-	}
-}
-
-func readHeartbeatAge() int64 {
-	data, err := os.ReadFile(wdHeartbeatPath)
-	if err != nil {
-		return -1
-	}
-	hb, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
-	if err != nil || hb <= 0 {
-		return -1
-	}
-	return time.Now().Unix() - hb
 }
 
 func processAlive(pid int) bool {
@@ -638,7 +606,7 @@ func parseLauncherChoice(raw string) string {
 }
 
 func readLauncherChoiceAt(path string) string {
-	b, err := os.ReadFile(path)
+	b, err := readWDFile(path, 128)
 	if err != nil {
 		return ""
 	}
@@ -903,7 +871,7 @@ func ensureDaemonRunning(d daemonSpec) {
 	alivePid := 0
 
 	// Is the watched pidfile alive? (Prefer kernel pidfd handle when spawned by us)
-	if data, err := os.ReadFile(watchPidFile); err == nil {
+	if data, err := readWDFile(watchPidFile, 32); err == nil {
 		if pid, _ := strconv.Atoi(strings.TrimSpace(string(data))); pid > 0 {
 			if proc := lookupSpawnedProcess(watchPidFile, pid); proc != nil {
 				if alive, supported := pidfdProcessAlive(proc); supported {
@@ -925,7 +893,10 @@ func ensureDaemonRunning(d daemonSpec) {
 	if alivePid <= 0 {
 		if live := findLiveByName(expectedName); live > 0 {
 			alivePid = live
-			_ = os.WriteFile(watchPidFile, []byte(strconv.Itoa(live)), 0o644)
+			if err := publishWDNumber(watchPidFile, int64(live)); err != nil {
+				logf("%s: cannot repair pidfile: %v", d.name, err)
+				return
+			}
 			logf("%s: live without pidfile, repaired (pid=%d)", d.name, live)
 		}
 	}
@@ -954,7 +925,7 @@ func ensureDaemonRunning(d daemonSpec) {
 			untrackSpawnedProcess(watchPidFile, proc)
 		}
 		forgetProtectedPID(alivePid)
-		_ = os.Remove(watchPidFile)
+		clearOwnedPID(watchPidFile, alivePid)
 		httpdUnresponsiveStreak = 0
 	}
 
@@ -982,40 +953,40 @@ func spawnDaemon(bin string, args []string, logPath, pidFile string) error {
 	if watchdogShouldStop() {
 		return context.Canceled
 	}
-	out, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		out = nil
+	if err := checkRuntimeTarget(pidFile); err != nil {
+		return err
 	}
 	cmd := exec.Command(bin, args...)
 	cmd.Env = os.Environ()
-	if out != nil {
-		cmd.Stdout = out
-		cmd.Stderr = out
+	if out, err := openWDLog(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY); err == nil {
+		defer out.Close()
+		cmd.Stdout, cmd.Stderr = out, out
 	} else {
-		cmd.Stdout = io.Discard
-		cmd.Stderr = io.Discard
+		// A nil output points to /dev/null; io.Discard creates a pipe that
+		// can keep Wait blocked after the launcher exits.
+		logf("daemon log %s unavailable: %v", filepath.Base(logPath), err)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := withRuntimeLaunchGuard(cmd.Start); err != nil {
-		if out != nil {
-			_ = out.Close()
+	if err := withRuntimeLaunchGuard(func() error {
+		if err := cmd.Start(); err != nil {
+			return err
 		}
+		if err := publishWDNumber(pidFile, int64(cmd.Process.Pid)); err != nil {
+			_ = safeexec.KillGroup(cmd)
+			_ = cmd.Wait()
+			return fmt.Errorf("publish daemon pid: %w", err)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
-	protectDaemonProcessFn(cmd.Process.Pid)
 	ensureDaemonProtectedOnce(cmd.Process.Pid)
 	if filepath.Base(bin) == "hnc_httpd" {
 		httpdLastSpawnAt = nowFn()
 		httpdUnresponsiveStreak = 0
 	}
 	trackSpawnedProcess(pidFile, cmd.Process)
-	go func() {
-		_ = cmd.Wait()
-		if out != nil {
-			_ = out.Close()
-		}
-	}()
-	_ = os.WriteFile(pidFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644)
+	go reapDaemon(cmd, pidFile)
 	return nil
 }
 
@@ -1220,19 +1191,27 @@ func (r *restoreThrottle) onRestoreDone() {
 
 // ─── signal handling ────────────────────────────────────────────────────
 
-func handleSignals() {
+func handleSignals() func() {
 	ch := make(chan os.Signal, 4)
 	signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	done := make(chan struct{})
+	stopped := make(chan struct{})
 	go func() {
-		sig := <-ch
-		logf("received signal %v, shutting down", sig)
-		cancelWatchdog()
-		go func() {
-			<-ch
-			logf("second signal, forced exit")
+		defer close(stopped)
+		select {
+		case sig := <-ch:
+			cancelWatchdog()
+			logf("received signal %v, shutting down", sig)
+		case <-done:
+			return
+		}
+		select {
+		case <-ch:
 			os.Exit(2)
-		}()
+		case <-done:
+		}
 	}()
+	return func() { signal.Stop(ch); close(done); <-stopped }
 }
 
 // ─── main loop ──────────────────────────────────────────────────────────
@@ -1576,36 +1555,38 @@ func main() {
 	time.Local = tzlocal.Location()
 
 	openLog()
+	stopSignals := handleSignals()
+	defer stopSignals()
 	hardenSelfProcess()
 	logf("hnc_watchdog %s starting, pid=%d", version, os.Getpid())
 
 	if !acquireLock() {
-		os.Exit(0)
+		return
 	}
 	defer releaseLock()
 	if watchdogShouldStop() {
 		return
 	}
 
-	if _, err := os.Stat(wdShell); err != nil {
+	if info, err := os.Lstat(wdShell); err != nil || !info.Mode().IsRegular() {
 		logf("FATAL: shell action driver missing at %s, cannot supervise", wdShell)
+		releaseLock()
 		os.Exit(3)
 	}
 
+	var workers sync.WaitGroup
+	touchMainLoopStep()
+	workers.Go(heartbeatLoop)
 	if err := wdActionsFlushFn(actionsFile, nowFn()); err != nil {
 		logf("action stats initial flush: %v", err)
 	}
 
-	touchMainLoopStep()
-	handleSignals()
-	go heartbeatLoop()
-	startLinkWatch()
-	startOffloadSched()
-
-	go alertScanLoop()
-	go appLimitApplyLoop()
-
+	startLinkWatch(&workers)
+	startOffloadSched(&workers)
+	workers.Go(alertScanLoop)
+	workers.Go(appLimitApplyLoop)
 	mainLoop()
+	stopWatchdogWorkers(&workers)
 	onExit()
 	logf("hnc_watchdog exiting normally")
 }
