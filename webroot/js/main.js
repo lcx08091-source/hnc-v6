@@ -2226,9 +2226,7 @@ document.addEventListener('click', function (e) {
     case 'aa-save': saveAlertSetting(a, 'aa', true); break;
     case 'gs-apply': gsApply(a); break;
     case 'sched-save': busyWhile(a, hsSaveSchedule()); break;
-    case 'ttl-save':
-      var td = Math.round(num($('#ttl-days').value, -1)); if (td < 0 || td > 3650) { toast('请填 0~3650 天', 'err'); break; }
-      busyWhile(a, api.action('stale_ttl_set', { days: String(td) })).then(function () { toast(td ? '离线 ' + td + ' 天后自动清理规则' : '已关闭离线规则自动清理'); return loadConfig(); }).then(function () { renderSettings(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
+    case 'ttl-save': busyWhile(a, saveStaleTTL()); break;
     case 'fw-add': var fwScope = a.closest('.set-body, .fold-in, .rows') || document, fwEl = $('input[data-fw-inp], #fw-pkg', fwScope), pkg = (fwEl ? fwEl.value : '').trim(); if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/.test(pkg)) { toast('包名格式不对', 'err'); break; }
       busyWhile(a, api.action('flywheel_exclude_set', { op: 'add', pkg: pkg })).then(function () {
         if (fwEl) fwEl.value = '';
