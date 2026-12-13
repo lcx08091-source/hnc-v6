@@ -1129,6 +1129,7 @@ function v6ExpressReading(ex) {
   var view = { text: '执行未核验', tone: 'warn', verified: false, detail: ex.dataplane_detail || '' };
   if (!ex.configKnown || !(ex.readAt > 0) || Date.now() - ex.readAt > 30000 || Date.now() < ex.readAt ||
       (typeof S !== 'undefined' && S.connected === false) || (ex.active && !v6IsHotspotActive())) {
+    view.stale = true;
     view.text = ex.readAt && !ex.configKnown ? '配置未读到' : '状态待刷新';
     view.detail = '请刷新后核对优先策略和规则状态';
   } else if (status === 'failed') {
@@ -1388,12 +1389,19 @@ function v6IsHotspotActive() {
   return !(typeof S !== 'undefined' && S.hotspot && S.hotspot.active === false);
 }
 
+// 设备或规则读取失败时主页面会保留上次列表供核对，不能用它判断此刻谁在线。
+// null 表示名册未知，[] 才表示已知没有设备。连接计数和规则回执由各自来源判断。
+function v6DeviceRoster() {
+  if (typeof S === 'undefined' || !S.devLoaded || S.connected === false ||
+      S.devicesStale || S.rulesStale || !Array.isArray(S.devices)) return null;
+  return S.devices;
+}
+
 function v6OnlineClientCount() {
+  var devs = v6DeviceRoster();
+  if (!devs) return null;
   if (!v6IsHotspotActive()) return 0;
-  var devs = (typeof S !== 'undefined' && Array.isArray(S.devices)) ? S.devices : [];
-  var byList = devs.filter(function (d) { return d && d.online; }).length;
-  if (typeof S !== 'undefined' && S.devLoaded) return byList;
-  return Math.max(0, Math.round(num(typeof S !== 'undefined' && S.live && S.live.online, byList)));
+  return devs.filter(function (d) { return d && d.online; }).length;
 }
 
 function v6HotspotFlowCount() {
@@ -1981,10 +1989,17 @@ function v6PaintHeaderBadges() {
   });
 }
 
+// 当前选中名单受两个来源约束。护航配置、常驻名单与执行回执仍可分别读取。
+function v6ExpressTargets(ex, view) {
+  if (!v6DeviceRoster() || ex.active == null || (view || v6ExpressReading(ex)).stale) return null;
+  return ex.enabled && ex.active && v6IsHotspotActive() ? ex.escorted_macs : [];
+}
+
 function v6IsDeviceEscorted(mac) {
-  if (!mac || !V6.express.enabled) return false;
-  var m = String(mac).toLowerCase();
-  return V6.express.escorted_macs.indexOf(m) >= 0 && v6ExpressReading(V6.express).verified;
+  var view = v6ExpressReading(V6.express), targets = v6ExpressTargets(V6.express, view);
+  if (!mac || !view.verified || !targets) return false;
+  var m = String(mac).toLowerCase(), d = devBy(m);
+  return !!(d && d.online && targets.indexOf(m) >= 0);
 }
 
 function v6IsDeviceLeashed(d) {
@@ -2000,7 +2015,7 @@ function v6DeviceShapeSig(d) {
   if (!d) return '';
   var m = String(d.mac || '').toLowerCase();
   var pin = V6.express.macsKnown && V6.express.forced_macs.indexOf(m) >= 0 ? 'P' : '';
-  var esc = V6.express.enabled && V6.express.escorted_macs.indexOf(m) >= 0 ? 'E' : '';
+  var esc = d.online && V6.express.escorted_macs.indexOf(m) >= 0 && v6ExpressTargets(V6.express) ? 'E' : '';
   var lsh = v6IsDeviceLeashed(d) ? 'L' : '';
   var usb = (typeof isUsbTetherIface === 'function' ? isUsbTetherIface(d.iface) : /(^|_)(rndis|ncm|usb)\d*$/i.test(String(d.iface || '').trim())) ? 'U' : '';
   return pin + esc + lsh + usb + (V6.express.macsKnown ? 'M' : '') + (pin || esc ? v6ExpressReading(V6.express).text : '');
@@ -2018,7 +2033,8 @@ function v6DeviceBadgesHtml(d, skipUsb) {
   var ex = V6.express, view = v6ExpressReading(ex);
   if (ex.configKnown && ex.enabled) {
     var isPin = ex.macsKnown && ex.forced_macs.indexOf(m) >= 0;
-    var selected = d.online === true && ex.escorted_macs.indexOf(m) >= 0;
+    var targets = v6ExpressTargets(ex, view);
+    var selected = targets && d.online === true && targets.indexOf(m) >= 0;
     if (selected) {
       var tone = view.tone === 'err' ? 'bad' : view.tone;
       out += '<span class="v6-mono-badge b-' + tone + '" title="' + escapeHtml(view.detail || view.text) + '"><span class="v6-dot ' + tone + '"></span>优先 · ' + escapeHtml(view.text) + '</span>';
@@ -2062,8 +2078,8 @@ function v6DevicesStripHtml() {
   } else if (!hsActive) {
     parts.push('热点待机中');
     dotCls = 'acc';
-  } else if (S.devicesStale || !S.devLoaded) {
-    parts.push('等待设备列表更新');
+  } else if (onlineCnt == null) {
+    parts.push('设备列表待刷新');
     dotCls = 'warn';
   } else if (onlineCnt <= 0) {
     parts.push('热点已就绪 · 暂无接入设备');
@@ -2146,19 +2162,18 @@ function v6SettingsSlotHtml() { return ''; }
 /* ═════════════════════ Layer 0: 顶部诚实三态总览 + 正交双连接胶囊 + 3格磁贴 + 4分区弹簧胶囊 ═════════════════════ */
 function v6UniqueEscortCount(ex) {
   ex = ex || V6.express || {};
-  var seen = {};
-  var a = Array.isArray(ex.escorted_macs) ? ex.escorted_macs : [];
-  var checkDevOnline = typeof S !== 'undefined' && S.devLoaded && Array.isArray(S.devices);
-  a.forEach(function (m) {
-    if (!m) return;
-    var ml = String(m).toLowerCase();
-    if (checkDevOnline) {
-      var d0 = typeof devBy === 'function' ? devBy(ml) : null;
-      if (d0 && d0.online === false) return;
+  var targets = v6ExpressTargets(ex);
+  if (!targets) return null;
+  if (!targets.length) return 0;
+  var wanted = Object.create(null), count = 0;
+  targets.forEach(function (mac) { wanted[mac] = true; });
+  S.devices.forEach(function (d) {
+    if (d && d.online && wanted[d.mac]) {
+      wanted[d.mac] = false;
+      count++;
     }
-    seen[ml] = 1;
   });
-  return Object.keys(seen).length;
+  return count;
 }
 
 window.v6DeviceEscortStripHtml = function (d) {
@@ -2166,11 +2181,13 @@ window.v6DeviceEscortStripHtml = function (d) {
   var ex = V6.express || {};
   var macL = String(d.mac).toLowerCase();
   var isForced = ex.macsKnown && ex.forced_macs.indexOf(macL) >= 0;
-  var selected = ex.enabled && d.online === true && ex.escorted_macs.indexOf(macL) >= 0;
-  var view = v6ExpressReading(ex);
+  var view = v6ExpressReading(ex), targets = v6ExpressTargets(ex, view);
+  var selected = targets && d.online === true && targets.indexOf(macL) >= 0;
   var ul = V6.leash || {};
   var leashHit = Array.isArray(ul.sessions) && ul.sessions.some(function (s) { return String(s.mac || '').toLowerCase() === macL; });
   var stTxt = selected ? (isForced ? '常驻目标' : '策略选中') + ' · ' + view.text :
+    !v6DeviceRoster() ? (isForced ? '已保存常驻优先 · ' : '') + '设备状态待刷新' :
+    view.stale ? (isForced ? '已保存常驻优先 · ' : '') + view.text :
     !ex.macsKnown ? '优先名单待核对' : isForced ?
       '已保存常驻优先 · ' + (!ex.enabled ? '策略已关闭' : d.online === false ? '设备离线' : '未选为当前目标') :
       (leashHit ? '后台更新策略有记录' : '可将此设备加入常驻优先名单');
@@ -2257,6 +2274,9 @@ function v6HeroHeadlineInfo() {
       title: '热点待机中 · 本机守护运行中',
       sub: '可在本机守护中查看应用联网、防火墙和明文安检状态'
     };
+  }
+  if (onlineCnt == null) {
+    return { dot: 'warn', title: '设备列表待刷新', sub: '暂时无法确认在线设备和优先目标数量' };
   }
   if (onlineCnt <= 0) {
     if (unreadLg > 0) {
@@ -2506,9 +2526,9 @@ function v6FriendlyDevLabel(d, fallbackMac) {
 }
 
 function v6BuildExpressDeviceList() {
-  var devs = Array.isArray(S.devices) ? S.devices : [];
+  var devs = v6DeviceRoster(), targets = v6ExpressTargets(V6.express) || [];
   var byMac = {};
-  devs.forEach(function (d) { if (d && d.mac) byMac[String(d.mac).toLowerCase()] = d; });
+  if (devs) devs.forEach(function (d) { if (d && d.mac) byMac[String(d.mac).toLowerCase()] = d; });
 
   var out = [];
   var seen = {};
@@ -2520,20 +2540,20 @@ function v6BuildExpressDeviceList() {
     out.push({
       mac: ml,
       name: v6FriendlyDevLabel(d, ml),
-      online: !!(d && d.online),
+      online: devs ? !!(d && d.online && v6IsHotspotActive()) : null,
       forced: true,
-      autoEscort: V6.express.escorted_macs.indexOf(ml) >= 0
+      autoEscort: !!(d && d.online && targets.indexOf(ml) >= 0)
     });
   });
 
-  if (v6IsHotspotActive()) {
+  if (devs && v6IsHotspotActive()) {
     var rest = devs.filter(function (d) {
       var ml = String((d && d.mac) || '').toLowerCase();
       return d && d.online && !d.blocked && ml && !seen[ml];
     });
     rest.sort(function (a, b) {
-      var ea = V6.express.escorted_macs.indexOf(String(a.mac).toLowerCase()) >= 0 ? 1 : 0;
-      var eb = V6.express.escorted_macs.indexOf(String(b.mac).toLowerCase()) >= 0 ? 1 : 0;
+      var ea = targets.indexOf(String(a.mac).toLowerCase()) >= 0 ? 1 : 0;
+      var eb = targets.indexOf(String(b.mac).toLowerCase()) >= 0 ? 1 : 0;
       return eb - ea;
     });
     rest.slice(0, 10).forEach(function (d) {
@@ -2544,7 +2564,7 @@ function v6BuildExpressDeviceList() {
         name: v6FriendlyDevLabel(d, ml),
         online: true,
         forced: false,
-        autoEscort: V6.express.escorted_macs.indexOf(ml) >= 0
+        autoEscort: targets.indexOf(ml) >= 0
       });
     });
   }
@@ -2554,15 +2574,16 @@ function v6BuildExpressDeviceList() {
 function v6RenderExpressCardHtml() {
   var ex = V6.express;
   var view = v6ExpressReading(ex), candDevs = v6BuildExpressDeviceList();
+  var rosterKnown = !!v6DeviceRoster(), selectedCount = v6UniqueEscortCount(ex);
   var ceiling = ex.active ? ex.bg_ceil_pct : ex.configured_bg_ceil_pct;
   var devPillsHtml = candDevs.length ? candDevs.map(function (it) {
     var cls = it.forced ? ' on' : (it.autoEscort && ex.enabled ? ' is-auto' : '');
     var dotCls = it.autoEscort && view.verified && view.tone === 'ok' ? 'ok' : it.forced ? 'acc' : '';
-    var suffix = it.forced ? (it.online ? ' · 已设常驻' : ' · 离线常驻') : (it.autoEscort && ex.enabled ? ' · 策略选中' : '');
+    var suffix = it.forced ? (it.online === false ? ' · 离线常驻' : ' · 已设常驻') : (it.autoEscort && ex.enabled ? ' · 策略选中' : '');
     return '<button type="button" class="v6-dev-pill press' + cls + '" data-mkey="expdev-' + escapeHtml(it.mac) + '" data-v6-act="express-dev" data-mac="' + escapeHtml(it.mac) + '" title="点按切换该设备的常驻优先状态">' +
       '<span class="v6-dot ' + dotCls + '"></span><span>' + escapeHtml(it.name) + suffix + '</span>' +
     '</button>';
-  }).join('') : '<div class="note" style="margin:0">当前暂无在线设备；设备连入热点后可点选固定为常驻优先</div>';
+  }).join('') : rosterKnown ? '<div class="note" style="margin:0">当前暂无在线设备；设备连入热点后可点选固定为常驻优先</div>' : '';
 
   var qdiscHuman = escapeHtml(ex.qdisc || '未上报');
   var tierHuman = v6DataplaneTierZh(ex.tier, ex.tierProbe);
@@ -2581,7 +2602,7 @@ function v6RenderExpressCardHtml() {
         (ex.configKnown ? toggle(ex.auto_detect, 'data-v6-tog="express-auto" aria-label="自动识别手游与音视频会议"' + (ex.enabled ? '' : ' disabled')) : '<small>未核验</small>') +
       '</div>' +
       '<div class="' + (ex.enabled ? '' : 'v6-dimmed') + '">' +
-        '<div class="note" style="margin:0 0 6px">' + (!ex.macsKnown ? '名单未读到，点选设备先刷新配置' : ex.enabled ? '点按设备可固定常驻优先，再次点按解除' : '策略已关闭，新增常驻设备时将重新开启') + '</div>' +
+        '<div class="note" style="margin:0 0 6px">' + (!rosterKnown ? '设备列表待刷新，暂时无法确认在线状态' : !ex.macsKnown ? '名单未读到，点选设备先刷新配置' : ex.enabled ? '点按设备可固定常驻优先，再次点按解除' : '策略已关闭，新增常驻设备时将重新开启') + '</div>' +
         '<div class="v6-dev-pills">' + devPillsHtml + '</div>' +
       '</div>' +
       v6RenderLatencyCompareHtml() +
@@ -2589,7 +2610,7 @@ function v6RenderExpressCardHtml() {
         '<summary><span>底层队列与调度详情</span><span class="v6-adv-r"><span>' + escapeHtml(view.text) + (tierHuman ? ' · 探测能力 ' + escapeHtml(tierHuman) : '') + '</span><span class="v6-adv-chev">' + v6Svg('chev') + '</span></span></summary>' +
         '<div class="v6-adv-body">' +
           '<div class="v6-kpi-row">' +
-            '<div class="v6-kpi"><span>策略选中</span><b>' + (ex.active == null ? '—' : v6UniqueEscortCount(ex)) + '<small>台</small></b></div>' +
+            '<div class="v6-kpi"><span>策略选中</span><b>' + (selectedCount == null ? '—' : selectedCount) + '<small>台</small></b></div>' +
             '<div class="v6-kpi is-acc"><span>后台上限目标</span><b>' + (ceiling > 0 ? ceiling : '—') + '<small>%</small></b></div>' +
             '<div class="v6-kpi"><span>策略切换</span><b>' + (ex.transitions == null ? '—' : ex.transitions) + '<small>次</small></b></div>' +
           '</div>' +
@@ -4445,12 +4466,13 @@ function v6RenderScalpelCardHtml() {
   var hsActive = v6IsHotspotActive();
   var hsConns = v6HotspotFlowCount();
   var hostConns = v6HostFlowCount();
-  var onlineDevs = hsActive ? (S.devices || []).filter(function (d) { return d && d.online; }).slice(0, 10) : [];
+  var roster = v6DeviceRoster();
+  var onlineDevs = hsActive && roster ? roster.filter(function (d) { return d && d.online; }).slice(0, 10) : [];
   var devJumpHtml = onlineDevs.length ? onlineDevs.map(function (d) {
     return '<button type="button" class="v6-dev-pill press" data-mkey="scdev-' + escapeHtml(d.mac) + '" data-v6-act="open-scalpel" data-scope="hotspot" data-mac="' + escapeHtml(d.mac) + '" data-ip="' + escapeHtml(d.ip || '') + '" data-name="' + escapeHtml(d.name) + '">' +
       v6Svg('scalpel') + '<span>' + escapeHtml(d.name) + '</span>' +
     '</button>';
-  }).join('') : '<span class="note">' + (hsActive ? '当前暂无在线热点设备' : '当前热点未开启（仍可清理本机应用活跃连接）') + '</span>';
+  }).join('') : '<span class="note">' + (!hsActive ? '当前热点未开启（仍可清理本机应用活跃连接）' : roster ? '当前暂无在线热点设备' : '设备列表待刷新') + '</span>';
 
   return '<div class="sgrp scard glass open" id="v6-card-scalpel">' +
     '<div class="sgrp-h scard-h scard-head">' +
