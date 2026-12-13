@@ -33,6 +33,7 @@ const (
 	seenAppControls
 	seenEncdns
 	encdnsOutOfSync
+	seenRMACPolicy
 )
 
 const (

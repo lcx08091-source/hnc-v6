@@ -1260,7 +1260,7 @@ func (s *server) apiMacMerge(w http.ResponseWriter, r *http.Request) {
 		configReadUnavailable(w, "设备合并建议或自动继承记录")
 		return
 	}
-	_, policyErr := checkedRMACPolicy(s.hncDir)
+	_, _, policyErr := s.readRMACPolicy()
 	aliases, aliasTs, readErr := checkedAliases(s.hncDir, nowU)
 	if readErr != nil {
 		configReadUnavailable(w, "设备别名")
