@@ -89,3 +89,72 @@ func TestOffloadProbeCommandFailureIsUnknown(t *testing.T) {
 		t.Fatalf("nonzero exit accepted: %+v", s.offloadCache)
 	}
 }
+
+func TestClsactActionReadback(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"run", "bin", "data"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "run", "hnc_state"), []byte("ACTIVE:wlan2"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeStub(t, dir, "hnc_offload_guard.sh", "echo installed\n")
+	for _, tc := range []struct {
+		name, json      string
+		exit            int
+		available, good bool
+	}{
+		{"denied", `{"check_available":false,"iface":"wlan2","qdisc":true,"map":true,"bpf_filter":true}`, 5, false, false},
+		{"malformed", `garbage "ok":true,"qdisc":true,"map":true,"bpf_filter":true`, 0, false, false},
+		{"stale", `{"check_available":true,"iface":"ap0","ok":true,"qdisc":true,"map":true,"bpf_filter":true}`, 0, false, false},
+		{"missing_egress", `{"check_available":true,"iface":"wlan2","ok":true,"qdisc":true,"map":true,"bpf_filter":true,"egress_expected":true,"egress_filter":false}`, 0, true, false},
+		{"degraded", `{"check_available":true,"iface":"wlan2","ok":false,"qdisc":true,"map":true,"bpf_filter":true,"egress_filter":true,"egress_degraded":true}`, 0, true, false},
+		{"full", `{"check_available":true,"iface":"wlan2","ok":true,"qdisc":true,"map":true,"bpf_filter":true,"egress_expected":true,"egress_filter":true,"egress_degraded":false,"mac_map":true,"stats_map":true}`, 0, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeStub(t, dir, "hnc_clsact_ctl", fmt.Sprintf("#!/bin/sh\necho '%s'\nexit %d\n", tc.json, tc.exit))
+			check := actionClsactCheck(dir)
+			var got clsactCheckResult
+			if check.OK != tc.available || (tc.available && (json.Unmarshal([]byte(check.Detail), &got) != nil || got.OK != tc.good)) {
+				t.Errorf("invalid check %+v", check)
+			}
+			repair := actionClsactRepair(dir)
+			if repair.OK != tc.good || (tc.good && repair.Status != actionStatusVerified) {
+				t.Errorf("repair unverified %+v", repair)
+			}
+		})
+	}
+	writeStub(t, dir, "hnc_offload_guard.sh", "echo not_wanted\n")
+	if r := actionClsactRepair(dir); r.OK {
+		t.Fatalf("skipped repair reported success: %+v", r)
+	}
+}
+
+func TestClsactModeSetFailurePropagation(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"run", "bin", "data"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := map[string]string{"mode": "on"}
+	writeStub(t, dir, "json_set.sh", "exit 0\n")
+	writeStub(t, dir, "hnc_offload_guard.sh", "exit 12\n")
+	if r := actionClsactModeSet(dir, p); r.OK {
+		t.Fatalf("empty write claimed success: %+v", r)
+	}
+	writeStub(t, dir, "json_set.sh", `echo '{"clsact_bpf_mode":"on"}' > "$HNC_DIR/data/rules.json"`+"\n")
+	if r := actionClsactModeSet(dir, p); r.Status != actionStatusPendingSync || r.OK {
+		t.Fatalf("lock busy not pending: %+v", r)
+	}
+	writeStub(t, dir, "hnc_offload_guard.sh", `echo '{"mode":"off","clsact":"off"}'`+"\n")
+	if r := actionClsactModeSet(dir, p); r.Status != actionStatusPendingSync || r.OK {
+		t.Fatalf("stale mode reply accepted: %+v", r)
+	}
+	writeStub(t, dir, "hnc_offload_guard.sh", `echo '{"mode":"on","iface":"wlan2","offload_state":"IDLE","clsact":"degraded","fallback_active":true}'`+"\n")
+	if r := actionClsactModeSet(dir, p); r.Status != actionStatusPartial || !r.OK {
+		t.Fatalf("degraded mode lost: %+v", r)
+	}
+}
