@@ -1,25 +1,15 @@
-// rc30.4: traffic history readout.
-//
-// dpid emits one JSONL row per (15-min tick, client, app) to:
-//
-//	$HNC_DIR/run/stats.YYYYMMDD.jsonl
-//
-// This handler reads the requested number of days (default: today only,
-// max: 7), aggregates rows server-side into two views the UI uses directly:
-//
-//  1. by_app:  pie-chart input { app_id -> {name, cat, tx, rx} }
-//  2. by_hour: 24-hour line-chart input [{hour, tx, rx}, ...] (hour-of-day,
-//     local time, summed across all clients)
-//  3. by_client_app: per-client breakdown { mac -> { app_id -> {name, tx, rx} } }
-//
-// The raw samples are NOT returned by default (would be ~5000 rows for a
-// week × small household). Pass `raw=1` to include them — useful for tools.
+// 设备应用历史优先读取 data/dpi_history 下按 UTC 日期保存的 JSONL。
+// 以本地自然日为窗口，按应用、小时和设备聚合。raw=1 同时流式返回原始行。
+// history_status 明确区分有效样本、空窗口、部分样本和读取失败。
 package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -27,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"hnc.io/dpid/output"
 )
 
 const (
@@ -38,24 +30,31 @@ const (
 	maxDays            = 7
 )
 
-// resolveStatsJSONLPath 优先查找 data/dpi_history/stats.YYYYMMDD.jsonl, 不存在时回退查找旧 run/stats.YYYYMMDD.jsonl。
-func resolveStatsJSONLPath(hncDir, dayKey string) (string, bool) {
-	if hncDir == "" || dayKey == "" {
-		return "", false
+// 现有文件无效不能回落到同日期的旧副本，只有主文件确实不存在时才查旧目录。
+func statsHistoryPath(hncDir, dayKey string) (string, error) {
+	if hncDir == "" {
+		return "", os.ErrInvalid
+	}
+	if _, err := time.Parse("20060102", dayKey); err != nil {
+		return "", os.ErrInvalid
 	}
 	name := statsFilePrefix + dayKey + statsFileSuffix
-	primary := filepath.Join(hncDir, "data", "dpi_history", name)
-	if st, err := os.Stat(primary); err == nil && !st.IsDir() {
-		return primary, true
+	for _, base := range []string{statsPrimaryDirRel, statsDirRel} {
+		path := filepath.Join(hncDir, base, name)
+		if _, err := output.HistoryFileInfo(path); err == nil {
+			return path, nil
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
 	}
-	legacy := filepath.Join(hncDir, statsDirRel, name)
-	if st, err := os.Stat(legacy); err == nil && !st.IsDir() {
-		return legacy, true
-	}
-	return "", false
+	return "", os.ErrNotExist
 }
 
-// histRow matches the on-disk JSONL schema written by dpid/output/history.go
+func resolveStatsJSONLPath(hncDir, dayKey string) (string, bool) {
+	path, err := statsHistoryPath(hncDir, dayKey)
+	return path, err == nil
+}
+
 type histRow struct {
 	Ts    int64  `json:"t"`
 	MAC   string `json:"mac"`
@@ -124,35 +123,31 @@ func (s *server) apiDPIHistoryAt(w http.ResponseWriter, r *http.Request, now tim
 	windowStart := localDayStart(now).AddDate(0, 0, -(days - 1))
 	fromTs, toTs := windowStart.Unix(), now.Unix()
 
-	// Collect rows across the requested window.
-	rows := make([]histRow, 0, 1024)
-	resolve := macAliasResolver(s.hncDir) // v5.21: 合并过的旧 MAC 历史归到新 MAC
+	// 每个日期只扫描一次。默认只保留聚合桶，显式 raw=1 也逐行输出。
+	resolve := macAliasResolver(s.hncDir)
 	if macFilter != "" {
 		macFilter = resolve(macFilter)
 	}
-	for _, dayKey := range dayFileKeys(windowStart, now) {
-		path, ok := resolveStatsJSONLPath(s.hncDir, dayKey)
-		if !ok {
-			continue
-		}
-		readRows := readHistJSONL(path)
-		for _, r := range readRows {
-			if r.Ts < fromTs || r.Ts > toTs {
-				continue
-			}
-			if r.MAC != "" {
-				r.MAC = resolve(r.MAC)
-			}
-			if macFilter != "" && r.MAC != macFilter {
-				continue
-			}
-			rows = append(rows, r)
+	raw := newHistoryStream(w, includeRaw)
+	count := 0
+	reason := historyWriterStatus(s.hncDir, fromTs, toTs)
+	note := func(s string) {
+		if reason == "" {
+			reason = s
 		}
 	}
+	// 只限制不同键的明细展开。遇到异常高基数时仍保留已验证的总量与原始行。
+	slots, keyBytes := 32768, 4<<20
+	reserve := func(n int) bool {
+		if slots == 0 || n > keyBytes {
+			note("truncated")
+			return false
+		}
+		slots--
+		keyBytes -= n
+		return true
+	}
 
-	rows = append(rows, s.simHistRows(fromTs, toTs, macFilter)...) // 模拟环境; 关闭时 nil
-
-	// Aggregation pass.
 	byApp := map[string]*appBucket{} // app_id -> bucket
 	byHour := make([]hourBucket, 24) // hour-of-day local time
 	for i := range byHour {
@@ -161,44 +156,93 @@ func (s *server) apiDPIHistoryAt(w http.ResponseWriter, r *http.Request, now tim
 	byClient := map[string]map[string]*appBucket{} // mac -> app_id -> bucket
 	var totalTx, totalRx uint64
 
-	for _, row := range rows {
-		// by_app
-		if row.AppID != "" {
-			b := byApp[row.AppID]
-			if b == nil {
-				b = &appBucket{Name: row.App, Cat: row.Cat}
-				byApp[row.AppID] = b
-			}
-			b.TX += row.TX
-			b.RX += row.RX
+	add := func(row histRow) bool {
+		if r.Context().Err() != nil {
+			return false
 		}
-		// by_hour: local-time hour of the row's timestamp
-		t := time.Unix(row.Ts, 0).In(now.Location())
-		h := t.Hour()
-		if h >= 0 && h < 24 {
-			byHour[h].TX += row.TX
-			byHour[h].RX += row.RX
+		if row.Ts <= 0 {
+			note("invalid_row")
+			return true
 		}
-		// by_client.app
-		if row.MAC != "" && row.AppID != "" {
-			perClient := byClient[row.MAC]
-			if perClient == nil {
-				perClient = map[string]*appBucket{}
-				byClient[row.MAC] = perClient
-			}
-			b := perClient[row.AppID]
-			if b == nil {
-				b = &appBucket{Name: row.App, Cat: row.Cat}
-				perClient[row.AppID] = b
-			}
-			b.TX += row.TX
-			b.RX += row.RX
+		if row.Ts < fromTs || row.Ts > toTs {
+			return true
 		}
+		if row.MAC != "" {
+			row.MAC = resolve(strings.ToLower(row.MAC))
+			if !macRE.MatchString(row.MAC) {
+				note("invalid_row")
+				return true
+			}
+		}
+		if macFilter != "" && row.MAC != macFilter {
+			return true
+		}
+		remaining := ^uint64(0) - totalTx - totalRx
+		if row.TX > remaining || row.RX > remaining-row.TX {
+			note("invalid_row")
+			return true
+		}
+		if !raw.add(row) {
+			return false
+		}
+		count++
 		totalTx += row.TX
 		totalRx += row.RX
+		h := time.Unix(row.Ts, 0).In(now.Location()).Hour()
+		byHour[h].TX += row.TX
+		byHour[h].RX += row.RX
+		if row.AppID == "" {
+			return true
+		}
+		cost := len(row.AppID) + len(row.App) + len(row.Cat)
+		update := func(buckets map[string]*appBucket) bool {
+			b := buckets[row.AppID]
+			if b == nil {
+				if !reserve(cost) {
+					return false
+				}
+				b = &appBucket{Name: row.App, Cat: row.Cat}
+				buckets[row.AppID] = b
+			}
+			b.TX += row.TX
+			b.RX += row.RX
+			return true
+		}
+		if !update(byApp) || row.MAC == "" {
+			return true
+		}
+		per := byClient[row.MAC]
+		if per == nil {
+			if !reserve(len(row.MAC)) {
+				return true
+			}
+			per = map[string]*appBucket{}
+			byClient[row.MAC] = per
+		}
+		update(per)
+		return true
+	}
+	for _, day := range dayFileKeys(windowStart, now) {
+		path, err := statsHistoryPath(s.hncDir, day)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			note("read_failed")
+			continue
+		}
+		if status := walkHistJSONL(path, add); status == "cancelled" {
+			return
+		} else {
+			note(status)
+		}
+	}
+	for _, row := range s.simHistRows(fromTs, toTs, macFilter) {
+		if !add(row) {
+			return
+		}
 	}
 
-	// Convert by_client to a sorted, capped slice for serialization.
 	clientList := make([]clientBucket, 0, len(byClient))
 	for mac, apps := range byClient {
 		cb := clientBucket{MAC: mac}
@@ -236,13 +280,24 @@ func (s *server) apiDPIHistoryAt(w http.ResponseWriter, r *http.Request, now tim
 		return (appList[i].TX + appList[i].RX) > (appList[j].TX + appList[j].RX)
 	})
 
+	status := "available"
+	switch {
+	case count == 0 && reason != "":
+		status = "unavailable"
+	case count == 0:
+		status, reason = "empty", "no_samples"
+	case reason != "":
+		status = "partial"
+	}
 	resp := map[string]interface{}{
+		"history_status": status,
+		"history_reason": reason,
 		"ok":             true,
 		"generated_at":   now.Unix(),
 		"days_requested": days,
 		"window_start":   windowStart.Format("2006-01-02"), // v5.11: 本地日期(旧为 UTC)
 		"window_end":     now.Format("2006-01-02"),
-		"sample_count":   len(rows),
+		"sample_count":   count,
 		"total_tx":       totalTx,
 		"total_rx":       totalRx,
 		"by_app":         appList,
@@ -250,38 +305,131 @@ func (s *server) apiDPIHistoryAt(w http.ResponseWriter, r *http.Request, now tim
 		"by_client":      clientList,
 	}
 	if includeRaw {
-		resp["raw"] = rows
+		if err := raw.finish(resp); err != nil && r.Context().Err() == nil {
+			log.Printf("DPI 历史响应未写完：%v", err)
+		}
+		return
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// readHistJSONL streams the JSONL file line-by-line, parsing each row.
-// Returns an empty slice on missing file / parse errors — never panics.
-// Bounded by file size, not row count: reads at most the first 10 MB
-// (typical is <500 KB/day). v6 review fix: 旧实现超过 10MB 时 return nil,
-// 整日数据被静默丢弃, 与"截断读"的注释矛盾 —— 改为 LimitedReader 真截断,
-// 保留前 10MB 行, 宁可少报不可缺天。
-func readHistJSONL(path string) []histRow {
-	f, err := os.Open(path)
+// 写失败标记保留原始采样时间，历史缺口只影响覆盖对应日期的查询。
+func historyWriterStatus(root string, from, to int64) string {
+	marker := filepath.Join(root, statsPrimaryDirRel, "stats.write_err")
+	f, n, err := output.OpenHistorySnapshot(marker)
+	if os.IsNotExist(err) {
+		return ""
+	}
 	if err != nil {
-		return nil
+		return "read_failed"
 	}
 	defer f.Close()
-	lr := io.LimitReader(f, 10*1024*1024)
-	out := make([]histRow, 0, 256)
-	sc := bufio.NewScanner(lr)
-	// Allow longer lines than the default 64 KB — paranoid; rows are ~100 B.
-	sc.Buffer(make([]byte, 0, 4096), 256*1024)
-	for sc.Scan() {
-		line := sc.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		var r histRow
-		if err := json.Unmarshal(line, &r); err != nil {
-			continue
-		}
-		out = append(out, r)
+	b, err := io.ReadAll(io.LimitReader(f, min(n, 4096)))
+	if err != nil {
+		return "read_failed"
 	}
+	text, _, _ := strings.Cut(string(b), ": ")
+	when, err := time.Parse(time.RFC3339, text)
+	if err != nil || when.Unix() >= from && when.Unix() <= to {
+		return "writer_failed"
+	}
+	return ""
+}
+
+// 请求 raw=1 时先写原始数组，再追加聚合字段。沿用 writeJSON 的响应头。
+type historyStream struct {
+	dst     *bufio.Writer
+	enc     *json.Encoder
+	started bool
+}
+
+func newHistoryStream(w http.ResponseWriter, on bool) *historyStream {
+	if !on {
+		return nil
+	}
+	setNoStore(w)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	dst := bufio.NewWriter(w)
+	_, _ = dst.WriteString("{\"raw\":[")
+	return &historyStream{dst: dst, enc: json.NewEncoder(dst)}
+}
+
+func (s *historyStream) add(row histRow) bool {
+	if s == nil {
+		return true
+	}
+	if s.started && s.dst.WriteByte(',') != nil {
+		return false
+	}
+	s.started = true
+	return s.enc.Encode(row) == nil
+}
+
+func (s *historyStream) finish(summary map[string]any) error {
+	b, err := json.Marshal(summary)
+	if err != nil {
+		return err
+	}
+	if _, err = s.dst.WriteString("],"); err != nil {
+		return err
+	}
+	if _, err = s.dst.Write(b[1:]); err != nil {
+		return err
+	}
+	return s.dst.Flush()
+}
+
+// 沿用每个日文件 10 MiB、每行 256 KiB 上限。截断及坏行保留先前完整样本并明示状态。
+func walkHistJSONL(path string, visit func(histRow) bool) string {
+	f, size, err := output.OpenHistorySnapshot(path)
+	if err != nil {
+		return "read_failed"
+	}
+	defer f.Close()
+	const limit = 10 << 20
+	n := min(size, int64(limit))
+	limited := &io.LimitedReader{R: f, N: n}
+	sc := bufio.NewScanner(limited)
+	sc.Buffer(make([]byte, 4096), 256<<10)
+	reason := ""
+	if size > limit {
+		reason = "truncated"
+		sc.Split(func(b []byte, atEOF bool) (int, []byte, error) {
+			if atEOF && len(b) > 0 && bytes.IndexByte(b, '\n') < 0 {
+				return len(b), nil, nil
+			}
+			return bufio.ScanLines(b, atEOF)
+		})
+	}
+	for sc.Scan() {
+		if len(sc.Bytes()) == 0 {
+			continue
+		}
+		var row histRow
+		if err := json.Unmarshal(sc.Bytes(), &row); err != nil {
+			if reason == "" {
+				reason = "invalid_row"
+			}
+			continue
+		}
+		if !visit(row) {
+			return "cancelled"
+		}
+	}
+	if errors.Is(sc.Err(), bufio.ErrTooLong) {
+		return "truncated"
+	}
+	if sc.Err() != nil || limited.N != 0 {
+		return "read_failed"
+	}
+	return reason
+}
+
+// 旧读者仍可获取有界文件内的完整记录，HTTP 请求使用上面的流式入口。
+func readHistJSONL(path string) []histRow {
+	var out []histRow
+	walkHistJSONL(path, func(r histRow) bool { out = append(out, r); return true })
 	return out
 }
