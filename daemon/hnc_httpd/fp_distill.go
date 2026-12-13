@@ -519,7 +519,10 @@ type distillSample struct {
 }
 
 func readDistillLabelSamples(hncDir string, days int, cur startupCursor, now time.Time) (all, incremental []distillSample, next startupCursor, err error) {
-	files := selfStudioLabelSampleFiles(hncDir)
+	files, err := selfStudioLabelSampleFiles(hncDir)
+	if err != nil {
+		return nil, nil, cur, err
+	}
 	cutoff := now.Local().AddDate(0, 0, -(days - 1)).Format("20060102")
 	today := now.Local().Format("20060102")
 	dates := make([]string, 0, len(files))

@@ -776,37 +776,37 @@ func (st *startupStore) modelLocked(now int64) *startupModel {
 
 // ─── 增量学习 ─────────────────────────────────────────────────────────
 
-func startupSampleFiles(runDir string) map[string]string {
-	ents, err := os.ReadDir(runDir)
-	if err != nil {
-		return nil
-	}
-	out := map[string]string{}
-	for _, e := range ents {
-		n := e.Name()
-		if e.IsDir() || !strings.HasPrefix(n, "label_samples.") || !strings.HasSuffix(n, ".jsonl") {
-			continue
-		}
-		d := strings.TrimSuffix(strings.TrimPrefix(n, "label_samples."), ".jsonl")
-		if validSampleDate(d) {
-			out[d] = filepath.Join(runDir, n)
-		}
-	}
-	return out
-}
-
-// selfStudioLabelSampleFiles 优先扫描 data/self_studio/ 下的 label_samples.YYYYMMDD.jsonl,
-// 同日期缺失时回退兼容旧版 run/ 目录。
-func selfStudioLabelSampleFiles(hncDir string) map[string]string {
+// 优先使用 data/self_studio/，同日期缺失时回退旧 run/。
+// 目录不存在是正常空状态，目录被替换或不可读不能冒充零样本。
+func selfStudioLabelSampleFiles(hncDir string) (map[string]string, error) {
 	out := map[string]string{}
 	for _, dir := range selfStudioScanDirs(hncDir) {
-		for d, p := range startupSampleFiles(dir) {
-			if _, exists := out[d]; !exists {
-				out[d] = p
+		st, err := os.Lstat(dir)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !st.IsDir() {
+			return nil, fmt.Errorf("样本目录异常: %s", filepath.Base(dir))
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			n := e.Name()
+			if !strings.HasPrefix(n, "label_samples.") || !strings.HasSuffix(n, ".jsonl") {
+				continue
+			}
+			d := strings.TrimSuffix(strings.TrimPrefix(n, "label_samples."), ".jsonl")
+			if validSampleDate(d) && out[d] == "" {
+				out[d] = filepath.Join(dir, n)
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 // startupReadFrom 从 off 开始读完整的行(最后一行没写完不算), 最多 maxLines 行。
@@ -873,7 +873,10 @@ func (st *startupStore) learnOnce(now time.Time) error {
 
 	pmap := pkgAppMap(st.hncDir)
 	names := ruleNameMap(st.hncDir)
-	files := selfStudioLabelSampleFiles(st.hncDir)
+	files, err := selfStudioLabelSampleFiles(st.hncDir)
+	if err != nil {
+		return err
+	}
 	dates := make([]string, 0, len(files))
 	for d := range files {
 		if d >= cur.Date && d <= now.Local().Format("20060102") {
@@ -1141,7 +1144,11 @@ type startupFGRec struct {
 
 // startupLoadDays 读全部(≤ 7 天)样本, 按本地日期分组、组内按时间排序。
 func startupLoadDays(hncDir string) map[string][]startupSample {
-	files := selfStudioLabelSampleFiles(hncDir)
+	files, err := selfStudioLabelSampleFiles(hncDir)
+	if err != nil {
+		log.Printf("startup eval: %v", err)
+		return nil
+	}
 	out := map[string][]startupSample{}
 	total := 0
 	dates := make([]string, 0, len(files))

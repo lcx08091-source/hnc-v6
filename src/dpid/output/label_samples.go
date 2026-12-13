@@ -104,7 +104,7 @@ type LabelSample struct {
 type LabelSamplesStats struct {
 	Written         int64 // 实际落盘条数
 	Deduped         int64 // 去重窗口内被合并的条数
-	Dropped         int64 // 队列满被丢弃的条数
+	Dropped         int64 // 队列满、写入失败或停机未及时落盘的条数
 	SkippedSystem   int64 // uid < 10000 被跳过的条数
 	SkippedEmpty    int64 // pkg 或 SNI 为空被跳过的条数
 	SkippedExcluded int64 // VPN / 代理导管应用被跳过的条数
@@ -113,9 +113,10 @@ type LabelSamplesStats struct {
 
 // LabelSamplesWriter 带缓冲的本机样本写入器。零值不可用, 用 NewLabelSamplesWriter。
 type LabelSamplesWriter struct {
-	dir     string
-	ch      chan LabelSample
-	flushCh chan chan struct{}
+	dir         string
+	ch          chan LabelSample
+	flushCh     chan chan bool
+	flushFailed bool // 消费协程上次同步以来是否有写入失败
 
 	// classify 可替换(单测); 默认用规则库后缀匹配, 在写入时就把命中结果记进样本,
 	// 这样 httpd 端不必再加载 dpid 的规则库。
@@ -153,7 +154,7 @@ func NewLabelSamplesWriter(dir string) *LabelSamplesWriter {
 	return &LabelSamplesWriter{
 		dir:        dir,
 		ch:         make(chan LabelSample, labelSamplesChanCap),
-		flushCh:    make(chan chan struct{}, 2),
+		flushCh:    make(chan chan bool, 2),
 		classify:   classifyHost,
 		now:        time.Now,
 		dedupWin:   labelSamplesDedupWindow,
@@ -230,34 +231,53 @@ func (w *LabelSamplesWriter) Run(ctx context.Context) {
 	w.swept[w.dayOf(now)] = true
 	tk := time.NewTicker(labelSamplesStatsEvery)
 	defer tk.Stop()
-	for {
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
-			w.closeFile()
-			w.writeStats()
-			return
 		case <-tk.C:
 			w.reopenIfRemoved()
 			w.writeStats()
 		case ack := <-w.flushCh:
-			for {
-				select {
-				case s := <-w.ch:
-					w.handle(s)
-				default:
-					goto drained
-				}
-			}
-		drained:
-			if w.f != nil {
-				_ = w.f.Sync()
-			}
-			w.writeStats()
-			close(ack)
+			// 快照本次要同步的队列长度，持续到达的新记录不应让同步永久等不到完成。
+			ok := w.drainPending(350 * time.Millisecond)
+			ack <- w.writeStats() && ok
 		case s := <-w.ch:
 			w.handle(s)
 		}
 	}
+	// 收尾时只处理已经收到的样本，单次锁争用最多额外等待 250ms。
+	// 入队方已停止，超时剩余计入丢弃统计。
+	w.drainPending(300 * time.Millisecond)
+	if left := len(w.ch); left > 0 {
+		w.bump(func(st *LabelSamplesStats) { st.Dropped += int64(left) })
+	}
+	w.closeFile()
+	w.writeStats()
+}
+
+func (w *LabelSamplesWriter) drainPending(budget time.Duration) bool {
+	deadline := time.Now().Add(budget)
+	for pending := len(w.ch); pending > 0; pending-- {
+		if time.Now().After(deadline) {
+			return false
+		}
+		w.handle(<-w.ch)
+	}
+	ok := !w.flushFailed
+	w.flushFailed = false
+	if w.f != nil {
+		if err := w.f.Sync(); err != nil {
+			log.Printf("label-samples: sync: %v", err)
+			w.closeFile()
+			return false
+		}
+	}
+	return ok
+}
+
+func (w *LabelSamplesWriter) directoryOK() bool {
+	st, err := os.Lstat(w.dir)
+	return err == nil && st.IsDir()
 }
 
 // reopenIfRemoved 当天文件被外部删掉(WebUI「清除样本」)时关掉旧句柄, 下一条样本重新建文件;
@@ -292,36 +312,44 @@ type labelSamplesStatsJSON struct {
 }
 
 // writeStats 把计数快照原子写到 run/label_samples.stats.json; 目录不在就算了。
-func (w *LabelSamplesWriter) writeStats() {
+func (w *LabelSamplesWriter) writeStats() bool {
+	if !w.directoryOK() {
+		return false
+	}
 	st := w.Stats()
 	b, err := json.Marshal(labelSamplesStatsJSON{Ts: w.now().Unix(), Since: w.started, Day: w.curDay,
 		Written: st.Written, Deduped: st.Deduped, Dropped: st.Dropped,
 		SkippedSystem: st.SkippedSystem, SkippedEmpty: st.SkippedEmpty, SkippedExcluded: st.SkippedExcluded, Capped: st.Capped})
 	if err != nil {
-		return
+		return false
 	}
-	if err := atomicWrite(filepath.Join(w.dir, labelSamplesStatsFile), b, labelSamplesFileMode); err != nil && !os.IsNotExist(err) {
+	if err := atomicWrite(filepath.Join(w.dir, labelSamplesStatsFile), b, labelSamplesFileMode); err != nil {
 		log.Printf("label-samples: write stats: %v", err)
+		return false
 	}
+	return true
 }
 
 // FlushNow 供本机自训练工作台「立即蒸馏」同步排空缓冲并刷新统计快照。
-func (w *LabelSamplesWriter) FlushNow() {
+func (w *LabelSamplesWriter) FlushNow() bool {
 	if w == nil || w.flushCh == nil {
-		return
+		return false
 	}
-	ack := make(chan struct{})
+	ack := make(chan bool, 1)
 	select {
 	case w.flushCh <- ack:
 		select {
-		case <-ack:
+		case ok := <-ack:
+			return ok
 		case <-time.After(600 * time.Millisecond):
+			return false
 		}
 	default:
+		return false
 	}
 }
 
-// Stats 返回计数快照(可在任意 goroutine 调用)。
+// Stats 返回启动以来累计计数。
 func (w *LabelSamplesWriter) Stats() LabelSamplesStats {
 	if w == nil {
 		return LabelSamplesStats{}
@@ -382,6 +410,7 @@ func (w *LabelSamplesWriter) handle(s LabelSample) bool {
 
 	if ok, err := w.appendLine(day, b); !ok {
 		if err != nil {
+			w.flushFailed = true
 			w.bump(func(st *LabelSamplesStats) { st.Dropped++ })
 			log.Printf("label-samples: append failed: %v", err)
 		}
@@ -396,6 +425,10 @@ func (w *LabelSamplesWriter) handle(s LabelSample) bool {
 // LockLabelSamples 与 httpd 的样本清洗共享短期文件锁。锁只覆盖追加/替换，
 // 等待有上限，不在抓包回调上阻塞。内核无锁支持时仅允许单写者追加，禁用原子替换。
 func LockLabelSamples(f *os.File, replacement bool) (func(), error) {
+	return lockStudioFile(f, !replacement)
+}
+
+func lockStudioFile(f *os.File, allowUnsupported bool) (func(), error) {
 	fd := int(f.Fd())
 	deadline := time.Now().Add(250 * time.Millisecond)
 	for {
@@ -403,7 +436,7 @@ func LockLabelSamples(f *os.File, replacement bool) (func(), error) {
 		if err == nil {
 			return func() { _ = syscall.Flock(fd, syscall.LOCK_UN) }, nil
 		}
-		if !replacement && (errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOTSUP)) {
+		if allowUnsupported && (errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOTSUP)) {
 			return func() {}, nil
 		}
 		if (!errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR)) || time.Now().After(deadline) {
@@ -414,6 +447,10 @@ func LockLabelSamples(f *os.File, replacement bool) (func(), error) {
 }
 
 func (w *LabelSamplesWriter) appendLine(day string, b []byte) (bool, error) {
+	if !w.directoryOK() {
+		w.closeFile()
+		return false, errors.New("样本目录不可写或已被替换")
+	}
 	path := w.path(day, labelSamplesJSONLEXT)
 	for attempt := 0; attempt < 2; attempt++ {
 		if w.f == nil {
@@ -499,6 +536,9 @@ func (w *LabelSamplesWriter) path(day, ext string) string {
 // sweepExpired 删除 retention 天前的样本文件(jsonl 与配套 capped)。
 // 目录读不到 / 删除失败只记日志, 不影响采集。
 func (w *LabelSamplesWriter) sweepExpired(now time.Time) {
+	if !w.directoryOK() {
+		return
+	}
 	loc := w.loc
 	if loc == nil {
 		loc = tzlocal.Location()

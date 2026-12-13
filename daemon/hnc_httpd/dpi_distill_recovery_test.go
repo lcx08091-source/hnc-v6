@@ -293,3 +293,13 @@ func TestDPIDistillConcurrentIdempotence(t *testing.T) {
 		t.Fatalf("并发重复学习: %d", fed)
 	}
 }
+
+func TestDPIDistillRejectsReplacedStudioDirectory(t *testing.T) {
+	s, now, _, _ := sampleFixture(t)
+	if err := os.Symlink(t.TempDir(), selfStudioDir(s.hncDir)); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := s.DistillPersonalNow(now, DistillOptions{}); err == nil || rep.OK {
+		t.Fatal("替换后的主目录被当成合法目录或静默回退")
+	}
+}
