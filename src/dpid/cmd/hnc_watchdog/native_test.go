@@ -47,6 +47,9 @@ func (e *natTestEnv) inject(t *testing.T, iface string, qdiscs []nlroute.Qdisc,
 	execFn func(name string, args ...string) (string, int, error)) {
 	t.Helper()
 	oldHint, oldByN, oldAddrs, oldQ, oldExec := ifaceHintReadFn, netInterfaceByNameFn, netIfAddrsFn, nlQdiscListFn, execCommandFn
+	oldClasses := nlHTBClassesFn
+	nlHTBClassesFn = func(int) (map[uint32]bool, error) { return map[uint32]bool{0x10001: true}, nil }
+	t.Cleanup(func() { nlHTBClassesFn = oldClasses })
 	oldMirred, oldTargets := nlIngressMirredFn, iptTargetsPath
 	ifaceHintReadFn = func() (string, string, bool) { return iface, "", iface != "" }
 	if iface == "wlan0" {
@@ -376,7 +379,7 @@ func TestUplinkAllGoodNoShell(t *testing.T) {
 	e.inject(t, "wlan2", htbRoot(), nil)
 	old := execCommandFn
 	execCommandFn = func(name string, args ...string) (string, int, error) {
-		return "filter parent ffff: protocol ip pref 1 flower action mirred egress redirect dev ifb0\n", 0, nil
+		return "filter parent ffff: protocol all pref 1 flower action mirred egress redirect dev ifb0\n", 0, nil
 	}
 	t.Cleanup(func() { execCommandFn = old })
 	if ok, unknown := nativeUplinkOK("wlan2"); !ok || unknown {
@@ -396,7 +399,7 @@ func TestUplinkTCIngressFallbackParentFFFF(t *testing.T) {
 				return "Bad syntax\n", 1, &fakeExitErr{code: 1}
 			}
 		}
-		return "filter parent ffff: flower action mirred egress redirect dev ifb0\n", 0, nil
+		return "filter parent ffff: protocol all flower action mirred egress redirect dev ifb0\n", 0, nil
 	}
 	t.Cleanup(func() { execCommandFn = old })
 	if ok, unknown := nativeUplinkOK("wlan2"); !ok || unknown {
@@ -416,7 +419,7 @@ func TestUplinkTCIngressEmptyStillTriesParentFFFF(t *testing.T) {
 				return "", 0, nil
 			}
 		}
-		return "filter parent ffff: flower action mirred egress redirect dev ifb0\n", 0, nil
+		return "filter parent ffff: protocol all flower action mirred egress redirect dev ifb0\n", 0, nil
 	}
 	t.Cleanup(func() { execCommandFn = old })
 	if ok, unknown := nativeUplinkOK("wlan2"); !ok || unknown {
@@ -677,7 +680,7 @@ func TestUplinkNativeNetlinkMirredFastPath(t *testing.T) {
 	forked := 0
 	e.inject(t, "wlan2", htbRoot(), func(name string, args ...string) (string, int, error) {
 		forked++
-		return "filter parent ffff: action mirred egress redirect dev ifb0\n", 0, nil
+		return "filter parent ffff: protocol all action mirred egress redirect dev ifb0\n", 0, nil
 	})
 
 	nlIngressMirredFn = func(devIdx, ifbIdx int) (bool, error) {
@@ -991,5 +994,50 @@ func TestHealthDetectsLostOnlineDeviceClass(t *testing.T) {
 	nlHTBClassesFn = func(int) (map[uint32]bool, error) { return nil, syscall.EINTR }
 	if got := nativeCheckHealth("wlan2"); got != natHealthUnknown {
 		t.Fatalf("interrupted class dump: got %d", got)
+	}
+}
+
+func TestUplinkRequiresExactDuplexRedirect(t *testing.T) {
+	for _, tc := range []struct {
+		dump string
+		ok   bool
+	}{
+		{"filter protocol ip action mirred egress redirect dev ifb0\n", false},
+		{"filter protocol all action mirred egress redirect dev ifb01\n", false},
+		{"filter protocol all action mirred egress mirror dev ifb0\n", false},
+		{"filter protocol all action mirred ingress redirect dev ifb0\n", false},
+		{"filter protocol ip\n mirred (Egress Redirect to device ifb0) stolen\nfilter protocol ipv6\n mirred (Egress Redirect to device ifb0) stolen\n", true},
+		{"filter protocol all\n mirred (Egress Redirect to device ifb0) stolen\n", true},
+	} {
+		if got := hasMirredIfb0(tc.dump); got != tc.ok {
+			t.Errorf("dump %q: got %v want %v", tc.dump, got, tc.ok)
+		}
+	}
+}
+
+func TestUplinkDownLinkOrMissingClassNeverHealthy(t *testing.T) {
+	e := newNatTestEnv(t)
+	e.inject(t, "wlan2", htbRoot(), nil)
+	nlIngressMirredFn = func(int, int) (bool, error) { return true, nil }
+	oldClass := nlHTBClassesFn
+	t.Cleanup(func() { nlHTBClassesFn = oldClass })
+	nlHTBClassesFn = func(int) (map[uint32]bool, error) { return map[uint32]bool{}, nil }
+	if ok, _ := nativeUplinkOK("wlan2"); ok {
+		t.Error("missing IFB main class should require recovery")
+	}
+	nlHTBClassesFn = func(int) (map[uint32]bool, error) { return map[uint32]bool{0x10001: true}, nil }
+	netInterfaceByNameFn = func(name string) (*net.Interface, error) { return &net.Interface{Name: name, Index: 7}, nil }
+	if ok, _ := nativeUplinkOK("wlan2"); ok {
+		t.Error("IFB down should require recovery")
+	}
+}
+
+func TestWatchdogProbePermissionNotAPDown(t *testing.T) {
+	e := newNatTestEnv(t)
+	e.inject(t, "ap0", nil, nil)
+	n := withDetect(t, nil)
+	netInterfaceByNameFn = func(string) (*net.Interface, error) { return nil, syscall.EACCES }
+	if r := probeHotspot(); r.exitCode != 2 || *n != 1 {
+		t.Fatalf("permission failure mistaken for AP down: %#v, %d", r, *n)
 	}
 }
