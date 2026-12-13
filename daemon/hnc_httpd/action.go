@@ -254,7 +254,7 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 
 	// v5.40.0 T2.9: 纯只读数据面自检(不带 resync/repair 参数时)在全局写锁 actionMu 外执行, 避免阻塞控制操作
 	if req.Action == "dataplane_verify_run" && !dpParamTruthy(req.Params["resync"]) && !dpParamTruthy(req.Params["repair"]) {
-		if resp, ok := dispatchDataplaneVerifyAction(s, req.Action, req.Params); ok {
+		if resp, ok := dispatchDPVerifyContext(r.Context(), s, req.Action, req.Params); ok {
 			st := http.StatusOK
 			if !resp.OK {
 				st = http.StatusInternalServerError

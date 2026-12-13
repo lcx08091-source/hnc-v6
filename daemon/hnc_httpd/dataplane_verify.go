@@ -63,7 +63,7 @@ const (
 	dpLeakMaxLinesPerStack  = 6
 	dpLeakMaxCharsPerStack  = 480
 
-	dpBypassDualPathAdvice = "检测到系统级热点硬件加速正在绕过流控队列（大流量走内核快路径直通，导致限速与分流不完全生效）。处理办法：1. 前往手机「系统设置 -> 连接与共享 -> 个人热点」关闭热点硬件加速/WLAN 共享加速；2. 或在本页将「硬件卸载守卫」切换为「始终兜底」模式。"
+	dpBypassDualPathAdvice = "本次窗口内设备计数明显高于对应的流控队列。请在持续传输时再采样，核对分类规则、计数刷新间隔和热点硬件加速。仅凭计数差无法确定芯片或绕过原因。"
 
 	// 32 位正交 skb->mark 掩码常量: 高 16 位归 HNC 流控/QoS, 低 16 位归 Android netd netId
 	dpMarkHighMask32  uint32 = uint32(0xffff0000)
@@ -82,21 +82,23 @@ type TCClassStats = tcstats.Class
 
 // DataplaneBPFMaps BPF Map 与 clsact / ifb0 挂载核验状态。
 type DataplaneBPFMaps struct {
-	BpfMapReadable    bool `json:"bpf_map_readable"`
-	MACMarkEntries    int  `json:"mac_mark_entries"`
-	IPMarkEntries     int  `json:"ip_mark_entries"`
-	AppPolicyEntries  int  `json:"app_policy_entries"`
-	TetherLimitZeroed bool `json:"tether_limit_zeroed"`
-	TetherBPFDetected bool `json:"tether_bpf_detected,omitempty"`
-	TetherFlowEntries int  `json:"tether_flow_entries,omitempty"`
-	ClsactAttached    bool `json:"clsact_attached"`
-	IFBRedirectPrio2  bool `json:"ifb_redirect_prio2"`
+	BpfMapReadable      bool `json:"bpf_map_readable"`
+	MACMarkEntries      int  `json:"mac_mark_entries"`
+	IPMarkEntries       int  `json:"ip_mark_entries"`
+	AppPolicyEntries    int  `json:"app_policy_entries"`
+	TetherLimitReadable bool `json:"tether_limit_readable"`
+	TetherLimitZeroed   bool `json:"tether_limit_zeroed"`
+	TetherBPFDetected   bool `json:"tether_bpf_detected,omitempty"`
+	TetherFlowEntries   int  `json:"tether_flow_entries,omitempty"`
+	ClsactAttached      bool `json:"clsact_attached"`
+	IFBRedirectPrio2    bool `json:"ifb_redirect_prio2"`
 }
 
 // DataplaneOffloadGuard 硬件卸载慢路径压制核验状态。
 type DataplaneOffloadGuard struct {
 	Mode                  string `json:"mode,omitempty"`
 	SlowpathActive        bool   `json:"slowpath_active"`
+	Stale                 bool   `json:"stale"`
 	TetherOffloadDisabled bool   `json:"tether_offload_disabled"`
 	HWNAT                 string `json:"hwnat"`
 }
@@ -104,6 +106,7 @@ type DataplaneOffloadGuard struct {
 // DataplaneSummary 数据面命中自检全局汇总。
 type DataplaneSummary struct {
 	ControlledDevices    int    `json:"controlled_devices"`
+	RuleReadyCount       int    `json:"rule_ready_count"`
 	HittingCount         int    `json:"hitting_count"`
 	IdleCount            int    `json:"idle_count"`
 	UnavailableCount     int    `json:"unavailable_count,omitempty"`
@@ -254,7 +257,10 @@ func (st *dpVerifySnapshotStore) observeAndDiff(key string, now time.Time, sentB
 	if exists && elapsed <= 0 {
 		return 0, 0, 0, false
 	}
-	if !exists || sentBytes < prev.sentBytes {
+	if !exists || sentBytes < prev.sentBytes || elapsed > dpSampleLifetime {
+		if !exists && len(st.snaps) >= dpSampleMax {
+			clear(st.snaps)
+		}
 		st.snaps[key] = dpCounterSnap{observedAt: now, sentBytes: sentBytes, drops: drops}
 		return 0, 0, 0, false
 	}
@@ -278,12 +284,16 @@ func (st *dpVerifySnapshotStore) observeDeviceBytes(iface, mac string, now time.
 	defer st.mu.Unlock()
 
 	prev, exists := st.devSnaps[key]
-	st.devSnaps[key] = dpDevByteSnap{
-		tsNano:     nowNs,
-		totalBytes: totalBytes,
+	elapsed := time.Duration(nowNs - prev.tsNano)
+	if exists && elapsed < 50*time.Millisecond {
+		return 0, false
 	}
-	if !exists || nowNs <= prev.tsNano || totalBytes < prev.totalBytes {
-		return 0, exists
+	if !exists && len(st.devSnaps) >= dpSampleMax {
+		clear(st.devSnaps)
+	}
+	st.devSnaps[key] = dpDevByteSnap{tsNano: nowNs, totalBytes: totalBytes}
+	if !exists || elapsed > dpSampleLifetime || totalBytes < prev.totalBytes {
+		return 0, false
 	}
 	return totalBytes - prev.totalBytes, true
 }
@@ -311,8 +321,9 @@ type dpVerifyEnv struct {
 	Ifindex            func(iface string) int
 	DumpHTBNetlink     func(ifindex int) (map[string]TCClassStats, error)
 	DumpIngressNetlink func(ifindex int) string
+	NativeFilters      func(dir, iface string, h *dpReadHealth) (string, bool)
 	RunCmd             func(ctx context.Context, name string, args ...string) (string, error)
-	LiveDeviceBps      func(mac string) int64
+	Context            context.Context
 	Snaps              *dpVerifySnapshotStore
 }
 
@@ -336,9 +347,9 @@ func realDPVerifyEnv(s *server) *dpVerifyEnv {
 			_, err := os.Stat(path)
 			return err == nil
 		},
-		Ifindex:            sysIfindex,
-		DumpHTBNetlink:     dpVerifyHTBDumpHook,
-		DumpIngressNetlink: nlDumpIngressFilterSummary,
+		Ifindex:        sysIfindex,
+		DumpHTBNetlink: dpVerifyHTBDumpHook,
+		NativeFilters:  dpNativeFilters,
 		RunCmd: func(ctx context.Context, name string, args ...string) (string, error) {
 			cmd := hardenCmd(exec.CommandContext(ctx, name, args...))
 			cmd.Env = []string{
@@ -347,18 +358,6 @@ func realDPVerifyEnv(s *server) *dpVerifyEnv {
 			}
 			out, err := cmd.CombinedOutput()
 			return string(out), err
-		},
-		LiveDeviceBps: func(mac string) int64 {
-			if s == nil {
-				return 0
-			}
-			s.rateMu.Lock()
-			ro, ok := s.rates[strings.ToLower(mac)]
-			if !ok {
-				ro = s.rates[strings.ToUpper(mac)]
-			}
-			s.rateMu.Unlock()
-			return ro.rxBps + ro.txBps
 		},
 		Snaps: globalDPVerifySnaps,
 	}
@@ -387,7 +386,14 @@ func (s *server) apiDataplaneVerify(w http.ResponseWriter, r *http.Request) {
 		LeakTrigger:        trigger,
 		ResetBaseline:      dpParamTruthy(q.Get("reset_baseline")),
 	}
-	rep := runDataplaneVerify(realDPVerifyEnv(s), opts)
+	if !s.dpVerifyMu.TryLock() {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "diagnostic busy"})
+		return
+	}
+	defer s.dpVerifyMu.Unlock()
+	env := realDPVerifyEnv(s)
+	env.Context = r.Context()
+	rep := runDataplaneVerify(env, opts)
 	writeJSON(w, http.StatusOK, rep)
 }
 
@@ -409,9 +415,18 @@ var dataplaneRequiredAPIMarkers = [...]string{
 // dispatchDataplaneVerifyAction 供 action.go 在锁外(handleAction)或锁内(dispatchAction)分发。
 // 支持 action: "dataplane_verify_run", 参数: check_goroutineleak="1", iface="<iface>", reset_baseline="1"。
 func dispatchDataplaneVerifyAction(s *server, action string, p map[string]string) (actionResp, bool) {
+	return dispatchDPVerifyContext(context.Background(), s, action, p)
+}
+func dispatchDPVerifyContext(ctx context.Context, s *server, action string, p map[string]string) (actionResp, bool) {
 	runtime.KeepAlive(&dataplaneRequiredAPIMarkers)
 	if action != dataplaneRequiredAPIMarkers[4] {
 		return actionResp{}, false
+	}
+	if s != nil {
+		if !s.dpVerifyMu.TryLock() {
+			return actionResp{Error: "diagnostic busy", Detail: "数据面自检进行中，请稍后重试。"}, true
+		}
+		defer s.dpVerifyMu.Unlock()
 	}
 	// HNC-07: 恢复收尾的结论(verified / applied / pending_sync), 随响应一起返回。
 	finalizeStatus := ""
@@ -450,7 +465,9 @@ func dispatchDataplaneVerifyAction(s *server, action string, p map[string]string
 		LeakTrigger:        trigger,
 		ResetBaseline:      dpParamTruthy(p["reset_baseline"]),
 	}
-	rep := runDataplaneVerify(realDPVerifyEnv(s), opts)
+	env := realDPVerifyEnv(s)
+	env.Context = ctx
+	rep := runDataplaneVerify(env, opts)
 	jb, err := json.Marshal(rep)
 	if err != nil {
 		return actionResp{OK: false, Error: "marshal failed", Detail: err.Error()}, true
@@ -781,20 +798,23 @@ func scGoroutineLeakItem(c *scCtx) (scItem, bool) {
 // ── 数据面全链路采集、快照差分与四态根因判定主引擎 ──────────────────────
 
 type dpControlledSpec struct {
-	mac           string
-	name          string
-	ip            string
-	online        bool
-	devTotalBytes uint64
-	blacklisted   bool
-	limitEnabled  bool
-	markID        int
-	downMbps      float64
-	upMbps        float64
-	appQoS        bool
-	sqmEnabled    bool
-	delayEnabled  bool
-	appLimits     []dpIndexedAppLimit
+	downBytes, upBytes                     uint64
+	delay                                  delayTarget
+	egressOnly, pendingSync, pendingUplink bool
+	mac                                    string
+	name                                   string
+	ip                                     string
+	online                                 bool
+
+	blacklisted  bool
+	limitEnabled bool
+	markID       int
+	downMbps     float64
+	upMbps       float64
+	appQoS       bool
+	sqmEnabled   bool
+	delayEnabled bool
+	appLimits    []dpIndexedAppLimit
 }
 
 type dpIndexedAppLimit struct {
@@ -803,6 +823,7 @@ type dpIndexedAppLimit struct {
 }
 
 type dpReadHealth struct {
+	dpInspection
 	downHTBReadOK   bool
 	upHTBUnreadable bool
 	tcFilterReadOK  bool
@@ -840,6 +861,16 @@ func dpIPv6Applicable(iface string) (bool, string) {
 
 // runDataplaneVerify 执行一次完整的数据面命中核验与根因判定。
 func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerifyReport {
+	// 独立查询有统一上限，不能让每个子命令的超时逐项累加。
+	parent := env.Context
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
+	defer cancel()
+	local := *env
+	local.Context = ctx
+	env = &local
 	now := env.Now()
 	snaps := env.Snaps
 	if snaps == nil {
@@ -857,7 +888,12 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 	}
 
 	// 1. 读取配置与在线设备元数据
-	specs, quicBlockCfg := dpLoadControlledSpecs(env)
+	var readHealth dpReadHealth
+	specs, quicBlockCfg := dpLoadSpecsWithHealth(env, &readHealth)
+	if hotspotActive && env.Ifindex != nil {
+		readHealth.downIndex = env.Ifindex(iface)
+		readHealth.upIndex = env.Ifindex(uplinkIface)
+	}
 
 	// 2. 读取下行热点口与上行 ifb0 的 HTB 队列统计(优先 Go 原生 Netlink, 失败自动回退 tc -s 文本)
 	downStats, downEngine, downHTBOK := dpCollectHTBStats(env, iface, hotspotActive)
@@ -875,23 +911,29 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 	iptMangleV6 := ""
 	iptFilterV4 := ""
 	iptFilterV6 := ""
-	readHealth := dpReadHealth{
-		downHTBReadOK:   downHTBOK,
-		upHTBUnreadable: !upHTBOK,
-		tcFilterReadOK:  true,
-		iptFilterV4OK:   true,
-		iptFilterV6OK:   true,
-	}
+	readHealth.downHTBReadOK = downHTBOK
+	readHealth.upHTBUnreadable = !upHTBOK
+	readHealth.tcFilterReadOK = true
+	readHealth.iptFilterV4OK = true
+	readHealth.iptFilterV6OK = true
 
 	if hotspotActive && iface != "" {
-		tcIngressFilters = dpCollectIngressFilters(env, iface)
+		native := false
+		if env.NativeFilters != nil && readHealth.downIndex > 0 {
+			tcIngressFilters, native = env.NativeFilters(env.HNCDir, iface, &readHealth)
+		}
+		if !native {
+			tcIngressFilters, readHealth.ingressUnreadable = dpCollectIngressStatus(env, iface)
+		}
+		readHealth.readLeaves(env, specs, iface, uplinkIface)
 		if env.RunCmd != nil {
 			var errTC, errV4, errV6 error
 			tcEgressFilters, errTC = dpRunQuickErr(env, "tc", "filter", "show", "dev", iface)
 			if errTC != nil {
 				readHealth.tcFilterReadOK = false
 			}
-			tcIFBFilters = dpRunQuick(env, "tc", "filter", "show", "dev", uplinkIface)
+			tcIFBFilters, errTC = dpRunQuickErr(env, "tc", "filter", "show", "dev", uplinkIface)
+			readHealth.upFilterUnreadable = errTC != nil
 			iptMangleV4 = dpRunIptablesQuick(env, "iptables", "-t", "mangle", "-S")
 			iptMangleV6 = dpRunIptablesQuick(env, "ip6tables", "-t", "mangle", "-S")
 			iptFilterV4, errV4 = dpRunIptablesQuickErr(env, "iptables", "-t", "filter", "-S")
@@ -904,35 +946,46 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 			}
 		} else {
 			readHealth.tcFilterReadOK = false
+			readHealth.upFilterUnreadable = true
 			readHealth.iptFilterV4OK = false
 			readHealth.iptFilterV6OK = false
 		}
 	}
 
 	// HNC-02: v6 侧是否需要核验(确认未启用 / 热点口无 IPv6 → 不适用, 未知按需要)
-	if hotspotActive && readHealth.iptFilterV6OK {
+	if hotspotActive {
 		readHealth.iptFilterV6Applicable, readHealth.iptFilterV6SkipWhy = dpIPv6Applicable(iface)
 	}
 
 	markLayout, low16Protected := checkNetdLow16Protection(iptMangleV4, iptMangleV6, tcEgressFilters)
-	offGuard, offloadRawState := dpInspectOffloadGuard(env)
+	offGuard, offloadRawState := dpGuardForWindow(env, iface, hotspotActive)
 	bpfMaps := dpInspectBPFMaps(env, iface, hotspotActive, tcIngressFilters, offGuard)
-	// 若 offload_guard 未显式记录 tether_offload_disabled, 结合 tether_limit_zeroed 与 slowpath 综合反映
-	if !offGuard.TetherOffloadDisabled && offGuard.SlowpathActive && bpfMaps.TetherLimitZeroed {
-		offGuard.TetherOffloadDisabled = true
-	}
 	ipv6QUICControlled := dpCheckIPv6QUICControlled(quicBlockCfg, iptFilterV6)
 
-	fwFlowMap := parseTCFWFilterHandles(tcEgressFilters)
-	u32ClassSet := parseTCFilterFlowIDs(tcEgressFilters)
-	upFilterClassSet := parseTCFilterFlowIDs(tcIFBFilters)
-	policeActive := strings.Contains(tcIngressFilters, "police")
-
+	downEvidence := dpParseRootEvidence(tcEgressFilters, false)
+	upEvidence := dpParseRootEvidence(tcIFBFilters, true)
+	if env.Ifindex != nil && hotspotActive && (readHealth.downIndex != env.Ifindex(iface) || readHealth.upIndex != env.Ifindex(uplinkIface)) {
+		readHealth.interfaceChanged = true
+	}
 	// 4. 逐台受控设备计算增量并输出根因判定
 	devicesOut := make([]DataplaneDeviceEntry, 0, len(specs))
 	var hitCnt, idleCnt, unavailCnt, errCnt int
 
 	for _, sp := range specs {
+		h := readHealth
+		downMatch, upMatch := downEvidence.matches(sp), upEvidence.matches(sp)
+		if h.rootMatches != nil {
+			if matched, known := h.rootMatches(sp, false); known {
+				downMatch = matched
+				h.tcFilterReadOK = true
+			}
+			if matched, known := h.rootMatches(sp, true); known {
+				upMatch = matched
+				h.upFilterUnreadable = false
+			}
+		}
+		cid := dpClassIDForMark(sp.markID)
+		police := sp.limitEnabled && sp.upMbps > 0 && h.policeMatches != nil && h.policeMatches(sp)
 		entry := dpEvaluateDevice(
 			env,
 			snaps,
@@ -940,14 +993,8 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 			iface,
 			uplinkIface,
 			hotspotActive,
-			sp,
-			readHealth,
-			downStats,
-			upStats,
-			fwFlowMap,
-			u32ClassSet,
-			upFilterClassSet,
-			policeActive,
+			sp, h, downStats, upStats,
+			nil, map[string]bool{cid: downMatch}, map[string]bool{cid: upMatch}, police,
 			iptFilterV4,
 			iptFilterV6,
 			bpfMaps,
@@ -968,10 +1015,13 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 	}
 
 	summary := dpBuildSummary(hotspotActive, readHealth, devicesOut, hitCnt, idleCnt, unavailCnt, errCnt)
+	if ctx.Err() != nil {
+		summary = DataplaneSummary{OverallStatus: "unavailable", ReasonCode: "diagnostic_incomplete", Headline: "本次检验已取消或超时，请稍后再次检验。", ControlledDevices: len(devicesOut)}
+	}
 
 	// 5. Go 1.27 goroutineleak 按需零闲置开销采样
 	var leakSum *GoroutineLeakSummary
-	if doLeak, leakTrig := shouldRunGoroutineLeakDiag(env, opts); doLeak {
+	if doLeak, leakTrig := shouldRunGoroutineLeakDiag(env, opts); doLeak && ctx.Err() == nil {
 		leakSum = sampleGoroutineLeakProfile(true)
 		if leakSum != nil && leakSum.Trigger == "" {
 			leakSum.Trigger = leakTrig
@@ -1064,12 +1114,23 @@ func dpEngineGoOrCompatDefault(env *dpVerifyEnv) string {
 	return dpEngineShellCompat
 }
 
+func (env *dpVerifyEnv) commandContext() (context.Context, context.CancelFunc) {
+	parent := env.Context
+	if parent == nil {
+		parent = context.Background()
+	}
+	return context.WithTimeout(parent, dpCmdTimeout)
+}
+
 func dpRunQuickErr(env *dpVerifyEnv, name string, args ...string) (string, error) {
 	if env == nil || env.RunCmd == nil {
 		return "", fmt.Errorf("%s: runner unavailable", name)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), dpCmdTimeout)
+	ctx, cancel := env.commandContext()
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	return env.RunCmd(ctx, name, args...)
 }
 
@@ -1083,8 +1144,11 @@ func dpRunIptablesQuickErr(env *dpVerifyEnv, bin string, args ...string) (string
 		return "", fmt.Errorf("%s: runner unavailable", bin)
 	}
 	tryArgs := func(a []string) (string, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), dpCmdTimeout)
+		ctx, cancel := env.commandContext()
 		defer cancel()
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		return env.RunCmd(ctx, bin, a...)
 	}
 	out1, err1 := tryArgs(append([]string{"-w", "2"}, args...))
@@ -1125,38 +1189,44 @@ func hasValidIngressFilterLines(s string) bool {
 // dpCollectIngressFilters 针对 ColorOS /system/bin/tc 对 `ingress` 关键字返回空串或报错的缺陷,
 // 优先支持原生 RTNetlink RTM_GETTFILTER 查询, 并在 shell 路径依次回退 `ingress` -> `parent ffff:` -> `parent ffff:fff2`。
 func dpCollectIngressFilters(env *dpVerifyEnv, iface string) string {
+	out, _ := dpCollectIngressStatus(env, iface)
+	return out
+}
+func dpCollectIngressStatus(env *dpVerifyEnv, iface string) (string, bool) {
 	if env == nil || iface == "" {
-		return ""
+		return "", true
 	}
 	if env.DumpIngressNetlink != nil && env.Ifindex != nil {
 		if idx := env.Ifindex(iface); idx > 0 {
-			if nlOut := env.DumpIngressNetlink(idx); hasValidIngressFilterLines(nlOut) {
-				return nlOut
+			if out := env.DumpIngressNetlink(idx); hasValidIngressFilterLines(out) {
+				return out, false
 			}
 		}
 	}
 	if env.RunCmd == nil {
-		return ""
+		return "", true
 	}
-	out := dpRunQuick(env, "tc", "filter", "show", "dev", iface, "ingress")
-	if hasValidIngressFilterLines(out) {
-		return out
+	unreadable := true
+	for _, tail := range [][]string{{"ingress"}, {"parent", "ffff:"}, {"parent", "ffff:fff2"}} {
+		out, err := dpRunQuickErr(env, "tc", append([]string{"filter", "show", "dev", iface}, tail...)...)
+		if err != nil {
+			continue
+		}
+		unreadable = false
+		if hasValidIngressFilterLines(out) {
+			return out, false
+		}
 	}
-	if fb1 := dpRunQuick(env, "tc", "filter", "show", "dev", iface, "parent", "ffff:"); hasValidIngressFilterLines(fb1) {
-		return fb1
-	}
-	if fb2 := dpRunQuick(env, "tc", "filter", "show", "dev", iface, "parent", "ffff:fff2"); hasValidIngressFilterLines(fb2) {
-		return fb2
-	}
-	return out
+	return "", unreadable
 }
 
 // dpLoadControlledSpecs 聚合 rules.json + app_limits.json + devices.json + device_names.json。
 func dpLoadControlledSpecs(env *dpVerifyEnv) ([]dpControlledSpec, bool) {
-	rulesMap := dpReadJSONMap(env, filepath.Join(env.HNCDir, "data", "rules.json"))
-	devsMap := dpReadJSONMap(env, filepath.Join(env.HNCDir, "data", "devices.json"))
+	return dpLoadSpecsWithHealth(env, &dpReadHealth{})
+}
+func dpLoadSpecsWithHealth(env *dpVerifyEnv, h *dpReadHealth) ([]dpControlledSpec, bool) {
+	rulesMap, devsMap, appLimits := dpReadRules(env, h)
 	namesMap := dpReadJSONMap(env, filepath.Join(env.HNCDir, "data", "device_names.json"))
-	appLimits := dpReadAppLimits(env)
 
 	quicBlock := dpJSONBool(rulesMap["quic_block"])
 
@@ -1222,13 +1292,24 @@ func dpLoadControlledSpecs(env *dpVerifyEnv) ([]dpControlledSpec, bool) {
 		upMbps := dpJSONFloat(ruleObj["up_mbps"])
 		appQoS := dpJSONBool(ruleObj["app_qos"])
 		sqmEnabled := dpJSONBool(ruleObj["sqm_enabled"])
-		delayEnabled := dpJSONBool(ruleObj["delay_enabled"])
+		delay, err := savedDelayTarget(ruleObj)
+		delayEnabled := delay.active()
+		if err != nil {
+			h.rulesUnavailable = true
+		}
+		partial := dpJSONFloat(ruleObj["limit_target_up_mbps"]) > 0 && limitEnabled
+		pending := dpJSONBool(ruleObj["limit_pending_sync"]) || dpJSONBool(ruleObj["delay_pending_sync"])
+		egressOnly := false
+		if delayEnabled && env.NativeFilters != nil {
+			mode, _ := delayDeviceStatus(env.HNCDir, mac, ruleObj)
+			egressOnly = mode == "egress_only"
+		}
 		markID := int(dpJSONFloat(ruleObj["mark_id"]))
 		blacklisted := blSet[mac]
 		apps := appByMAC[mac]
 
 		hasActiveRateLimit := limitEnabled && (downMbps > 0 || upMbps > 0)
-		isControlled := hasActiveRateLimit || appQoS || blacklisted || len(apps) > 0 || sqmEnabled || delayEnabled
+		isControlled := pending || partial || hasActiveRateLimit || appQoS || blacklisted || len(apps) > 0 || sqmEnabled || delayEnabled
 		if !isControlled {
 			continue
 		}
@@ -1238,28 +1319,24 @@ func dpLoadControlledSpecs(env *dpVerifyEnv) ([]dpControlledSpec, bool) {
 			ip = strings.TrimSpace(dpJSONString(ruleObj["ip"]))
 		}
 		online := dpInferDeviceOnline(devObj, nowUnix)
-		devBytes := dpJSONUint64(devObj["rx_bytes"]) + dpJSONUint64(devObj["tx_bytes"])
-		if devBytes == 0 {
-			devBytes = dpJSONUint64(devObj["bytes_total"])
-		}
-
 		name := dpLookupDeviceName(namesMap, devObj, mac)
 
 		specs = append(specs, dpControlledSpec{
-			mac:           mac,
-			name:          name,
-			ip:            ip,
-			online:        online,
-			devTotalBytes: devBytes,
-			blacklisted:   blacklisted,
-			limitEnabled:  hasActiveRateLimit,
-			markID:        markID,
-			downMbps:      downMbps,
-			upMbps:        upMbps,
-			appQoS:        appQoS,
-			sqmEnabled:    sqmEnabled,
-			delayEnabled:  delayEnabled,
-			appLimits:     apps,
+			mac: mac, downBytes: dpJSONUint64(devObj["rx_bytes"]), upBytes: dpJSONUint64(devObj["tx_bytes"]),
+			delay: delay, egressOnly: egressOnly, pendingSync: pending, pendingUplink: partial,
+			name:   name,
+			ip:     ip,
+			online: online,
+
+			blacklisted:  blacklisted,
+			limitEnabled: hasActiveRateLimit,
+			markID:       markID,
+			downMbps:     downMbps,
+			upMbps:       upMbps,
+			appQoS:       appQoS,
+			sqmEnabled:   sqmEnabled,
+			delayEnabled: delayEnabled,
+			appLimits:    apps,
 		})
 	}
 	return specs, quicBlock
@@ -1296,12 +1373,14 @@ func dpEvaluateDevice(
 	downSt, downClassPresent := dpLookupDeviceHTBStats(downStats, classID, sp.markID, sp.appQoS)
 	upSt, upClassPresent := dpLookupDeviceHTBStats(upStats, classID, sp.markID, false)
 
+	// 同名热点复用和 mark 重新分配都是新样本，避免把上一位客户端的流量记给下一位。
+	sensor := fmt.Sprintf("%s/%d/%s/%d/%s/%s/%s/%g/%g/%v/%t/%t/%t/%t", iface, readHealth.downIndex, uplinkIface, readHealth.upIndex, sp.mac, sp.ip, classID, sp.downMbps, sp.upMbps, sp.delay, sp.sqmEnabled, sp.appQoS, sp.online, sp.pendingSync)
 	var downDeltaBytes, downDeltaDrops uint64
 	var downObsKbps float64
 	var downObsReady bool
 	if downClassPresent && !downSt.BytesUnavailable && iface != "" {
 		downDeltaBytes, downDeltaDrops, downObsKbps, downObsReady = snaps.observeAndDiff(
-			iface+"|down|"+classID, now, downSt.SentBytes, downSt.Drops,
+			sensor+"|down", now, downSt.SentBytes, downSt.Drops,
 		)
 	}
 
@@ -1310,13 +1389,14 @@ func dpEvaluateDevice(
 	var upObsReady bool
 	if upClassPresent && !upSt.BytesUnavailable && uplinkIface != "" {
 		upDeltaBytes, upDeltaDrops, upObsKbps, upObsReady = snaps.observeAndDiff(
-			uplinkIface+"|up|"+classID, now, upSt.SentBytes, upSt.Drops,
+			sensor+"|up", now, upSt.SentBytes, upSt.Drops,
 		)
 	}
 
 	// 单应用限速子类核验
 	appEntries := make([]DataplaneAppClassEntry, 0, len(sp.appLimits))
 	var anyAppMissing, anyAppHit bool
+	appsReady := len(sp.appLimits) > 0
 	var appSentSum, appDeltaSum, appDropsSum, appOverlimitsSum uint64
 
 	for _, al := range sp.appLimits {
@@ -1328,9 +1408,10 @@ func dpEvaluateDevice(
 		var aReady bool
 		if present && !ast.BytesUnavailable && iface != "" {
 			aDeltaB, aDeltaD, aKbps, aReady = snaps.observeAndDiff(
-				iface+"|app|"+appCID, now, ast.SentBytes, ast.Drops,
+				sensor+"|app|"+appCID+"|"+al.item.AppID+"|"+strconv.FormatFloat(al.item.DownMbps, 'g', -1, 64), now, ast.SentBytes, ast.Drops,
 			)
 		}
+		appsReady = appsReady && aReady
 		aVerdict := "idle"
 		if !hotspotActive {
 			aVerdict = "idle"
@@ -1341,7 +1422,13 @@ func dpEvaluateDevice(
 				aVerdict = "missing_class"
 				anyAppMissing = true
 			}
-		} else if aDeltaB > 0 || ast.SentBytes > 0 {
+		} else if ast.BytesUnavailable || ast.CeilKbps == 0 {
+			aVerdict = "unavailable"
+			readHealth.appUnavailable = true
+		} else if !dpClassRateMatches(ast.CeilKbps, al.item.DownMbps) || (ast.ParentID != "" && ast.ParentID != classID && ast.ParentID != "1:1") {
+			aVerdict = "missing_rule"
+			readHealth.appMismatch = true
+		} else if aReady && aDeltaB > 0 {
 			aVerdict = "hit"
 			anyAppHit = true
 		}
@@ -1376,25 +1463,47 @@ func dpEvaluateDevice(
 		downSt.Overlimits = appOverlimitsSum
 	}
 
-	// 客户端活跃流量检测(结合 devices.json 增量与 RateLoop 实时速率)
-	devDeltaBytes, hadPrevDevSnap := snaps.observeDeviceBytes(iface, sp.mac, now, sp.devTotalBytes)
-	liveBps := int64(0)
-	if env.LiveDeviceBps != nil {
-		liveBps = env.LiveDeviceBps(sp.mac)
-	}
-
-	effDownDelta := downDeltaBytes
-	if appDeltaSum > effDownDelta {
-		effDownDelta = appDeltaSum
-	}
-	htbCapturedDelta := effDownDelta + upDeltaBytes
-	var captureRatio float64
-	if devDeltaBytes > 0 {
-		r := float64(htbCapturedDelta) / float64(devDeltaBytes)
-		if r > 1.0 {
-			r = 1.0
+	// 只比较启用的一侧。同窗口比较的前提是 TC 与设备计数器均有基线。
+	if sp.appQoS {
+		for tier := 1; tier <= 3; tier++ {
+			id := fmt.Sprintf("1:%x", dpAppQosMinorBase+sp.markID*4+tier)
+			if st, ok := downStats[id]; !ok || st.ParentID != classID {
+				readHealth.qosMissing = true
+			}
 		}
-		captureRatio = math.Round(r*1000) / 1000
+	}
+	wantDown := (sp.limitEnabled && sp.downMbps > 0) || sp.appQoS || sp.sqmEnabled || sp.delayEnabled
+	wantUp := sp.limitEnabled && sp.upMbps > 0 && !policeActive
+	measuredDown, measuredUp := uint64(0), uint64(0)
+	devDeltaBytes := uint64(0)
+	comparable := true
+	if wantDown {
+		measuredDown = downDeltaBytes
+		d, ok := snaps.observeDeviceBytes(sensor, "rx", now, sp.downBytes)
+		devDeltaBytes += d
+		comparable = comparable && ok && downObsReady
+	}
+	if wantUp {
+		measuredUp = upDeltaBytes
+		u, ok := snaps.observeDeviceBytes(sensor, "tx", now, sp.upBytes)
+		devDeltaBytes += u
+		comparable = comparable && ok && upObsReady
+	}
+	if !wantDown && !wantUp {
+		comparable = false
+	}
+	// 应用分类只覆盖目标流量。模拟丢包也会降低发送字节，两者都不能据此推断旁路。
+	if sp.delayEnabled || sp.appQoS || len(sp.appLimits) > 0 {
+		comparable = false
+	}
+	readHealth.windowReady = (!wantDown || downObsReady) && (!wantUp || upObsReady) && (wantDown || wantUp || appsReady)
+	readHealth.inWindow = true
+	if readHealth.redirectMatches != nil {
+		bpfMaps.IFBRedirectPrio2 = readHealth.redirectMatches(sp)
+	}
+	var captureRatio float64
+	if comparable && devDeltaBytes > 0 {
+		captureRatio = math.Round(min(1.0, float64(measuredDown+measuredUp)/float64(devDeltaBytes))*1000) / 1000
 	}
 
 	verdict, reasonCode, label, reason, advice, fix := dpComputeDeviceVerdictEx(
@@ -1406,11 +1515,7 @@ func dpEvaluateDevice(
 		upClassPresent,
 		downSt,
 		upSt,
-		effDownDelta,
-		upDeltaBytes,
-		devDeltaBytes,
-		hadPrevDevSnap,
-		liveBps,
+		measuredDown, measuredUp, devDeltaBytes, comparable, 0,
 		anyAppMissing,
 		anyAppHit,
 		fwFlowMap,
@@ -1561,10 +1666,16 @@ func dpComputeDeviceVerdictEx(
 		return "idle", "", "热点未开启", "热点当前处于关闭状态，待热点激活后自动挂载内核 HTB 队列", "", ""
 	}
 
+	if readHealth.interfaceChanged {
+		return "unavailable", "interface_changed", "接口已切换", "采样期间网络接口发生变化，请重新检验。", "", ""
+	}
+	if readHealth.rulesUnavailable {
+		return "unavailable", "rules_unavailable", "配置不可读", "无法确认目标规则。", "", ""
+	}
 	// 黑名单阻断最高优先级裁决: 无论是否同时配置了 HTB 限速/QoS/单应用限速,
 	// HNC_CTRL 在转发层直接丢弃/拒绝数据包(流量不会进入出口 HTB 队列), 优先核验双栈阻断规则!
 	if sp.blacklisted {
-		if !readHealth.iptFilterV4OK || !readHealth.iptFilterV6OK {
+		if !readHealth.iptFilterV4OK || (!readHealth.iptFilterV6OK && readHealth.iptFilterV6Applicable) {
 			return "unavailable", "iptables_read_failed", "防火墙不可读",
 				"无法读取内核 iptables/ip6tables 防火墙规则，暂无法核验黑名单阻断状态（严禁伪报空闲或生效）",
 				"请确认后台服务具备完整 Root 权限并点击重新检验",
@@ -1602,6 +1713,18 @@ func dpComputeDeviceVerdictEx(
 			"", ""
 	}
 
+	if readHealth.devicesUnavailable {
+		return "unavailable", "devices_unavailable", "设备表不可读", "暂时无法确认设备和地址归属。", "", ""
+	}
+	if sp.pendingSync || !sp.online {
+		if sp.pendingSync {
+			return "idle", "pending_sync", "等待同步", "规则已保存，等待客户端上线或队列恢复后同步。", "", ""
+		}
+		return "idle", "offline", "设备离线", "没有在线设备样本，重连后可重新核验。", "", ""
+	}
+	if sp.pendingUplink {
+		return "unavailable", "uplink_pending", "上行待同步", "已保留原上行目标，当前只能核对下行。", "", ""
+	}
 	// 若内核 tc HTB 类或过滤器读取失败, 严禁假报 idle 或误报 missing!
 	if !readHealth.downHTBReadOK || !readHealth.tcFilterReadOK {
 		return "unavailable", "tc_read_failed", "流控队列不可读",
@@ -1620,7 +1743,7 @@ func dpComputeDeviceVerdictEx(
 			"",
 			"点击「立即重下发修复」重建下行 HTB 队列与正交掩码分类器"
 	}
-	if needUpClass && !policeActive && readHealth.upHTBUnreadable {
+	if needUpClass && !policeActive && (readHealth.upHTBUnreadable || readHealth.upFilterUnreadable || readHealth.ingressUnreadable) {
 		return "unavailable", "tc_up_read_failed", "上行队列不可读",
 			"无法读取内核上行流控队列，暂无法确认规则是否命中",
 			"确认 IFB 接口和 tc 查询可用后再次检验", ""
@@ -1638,82 +1761,92 @@ func dpComputeDeviceVerdictEx(
 			"点击「立即重下发修复」重新同步单应用限速 HTB 子类与 IP 映射"
 	}
 
-	// 2. 检查 missing_rule: HTB 类存在但当已采集到 tc filter 输出时未发现任何指向该类的 fw / u32 过滤器
-	if needDownClass && len(fwFlowMap)+len(u32ClassSet) > 0 {
-		_, hasFW := fwFlowMap[classID]
-		hasU32 := u32ClassSet[classID]
-		if !hasFW && !hasU32 {
-			return "missing_rule", "tc_down_filter_missing", "掩码过滤器缺失",
-				"内核 HTB 队列存在，但缺少指向 " + classID + " 的 fw 高位掩码或 u32 过滤器，点击立即重下发修复",
-				"",
-				"点击「立即重下发修复」恢复 tc fw 0xffff0000 正交掩码过滤器"
+	if readHealth.qosMissing {
+		return "missing_class", "qos_child_missing", "优先级子类缺失", "已配置应用优先级，三档队列未完整关联到该设备。", "", "重新同步应用队列"
+	}
+	if readHealth.appMismatch {
+		return "missing_rule", "htb_app_mismatch", "应用限速不一致", "应用子类的父队列或带宽上限与配置不符。", "", "重新同步应用限速"
+	}
+	if readHealth.appUnavailable {
+		return "unavailable", "tc_app_unavailable", "应用限速不可核验", "未读到完整的应用队列计数与速率。", "", ""
+	}
+	hasFW := fwFlowMap[classID] != 0 && fwFlowMap[classID] == dpMarkForDevice(sp.markID, classID, nil)
+	if needDownClass && !hasFW && !u32ClassSet[classID] {
+		return "missing_rule", "tc_down_filter_missing", "下行过滤器缺失", "未找到当前设备到 " + classID + " 的有效下行分类规则。", "", "重新同步下行分类规则"
+	}
+	upFiltered := upFilterClassSet[classID]
+	if needUpClass && !policeActive && !upFiltered {
+		return "missing_rule", "tc_up_filter_missing", "上行过滤器缺失", "未找到当前设备的有效 IFB 分类规则。", "", "重新同步上行分类规则"
+	}
+	if needUpClass && !policeActive && !bpfMaps.IFBRedirectPrio2 {
+		return "missing_rule", "tc_up_redirect_missing", "上行重定向缺失", "当前热点没有指向 ifb0 的有效重定向。", "", "请核验上行链路"
+	}
+	if code, unknown := dpLeafVerdict(sp, readHealth, classID, bpfMaps.IFBRedirectPrio2, upClassPresent, upFiltered); code != "" {
+		if code == "netem_down_only" || code == "sqm_down_only" {
+			return "unavailable", code, "仅确认下行", "下行队列可核验，上行暂不可确认。", "", ""
+		}
+		if unknown {
+			return "unavailable", code, "叶子队列不可核验", "未读到核验弱网或低延迟参数所需的完整信息。", "", ""
+		}
+		return "missing_rule", code, "叶子队列与目标不符", "实际队列类型、方向或参数与所选弱网或低延迟配置不一致。", "", "重新同步设备队列"
+	}
+	if sp.limitEnabled {
+		if sp.downMbps > 0 && downSt.CeilKbps == 0 || sp.upMbps > 0 && !policeActive && upSt.CeilKbps == 0 {
+			return "unavailable", "tc_rate_unavailable", "速率不可读", "内核未返回完整的带宽上限，无法核验。", "", ""
+		}
+		if sp.downMbps > 0 && !dpClassRateMatches(downSt.CeilKbps, sp.downMbps) {
+			return "missing_rule", "htb_down_rate_mismatch", "下行速率不符", fmt.Sprintf("目标 %.3f Mbps，队列上限 %d kbit/s。", sp.downMbps, downSt.CeilKbps), "", "重新下发限速规则"
+		}
+		if sp.upMbps > 0 && !policeActive && !dpClassRateMatches(upSt.CeilKbps, sp.upMbps) {
+			return "missing_rule", "htb_up_rate_mismatch", "上行速率不符", fmt.Sprintf("目标 %.3f Mbps，队列上限 %d kbit/s。", sp.upMbps, upSt.CeilKbps), "", "重新下发限速规则"
 		}
 	}
-	if needUpClass && upClassPresent && len(upFilterClassSet) > 0 && !upFilterClassSet[classID] {
-		return "missing_rule", "tc_up_filter_missing", "上行过滤器缺失",
-			"ifb0 上行 HTB 类存在，但缺少指向 " + classID + " 的分类过滤器，点击立即重下发修复",
-			"",
-			"点击「立即重下发修复」同步上行 ifb0 过滤器与 IPv6 邻居规则"
+	if (needDownClass && downSt.BytesUnavailable) || (needUpClass && !policeActive && upSt.BytesUnavailable) {
+		return "unavailable", "tc_counter_unavailable", "计数不可读", "当前队列没有提供字节计数，无法确认命中。", "", ""
 	}
-
-	// 3. 高通/异构硬件加速截流比例检测:
-	//    (a) 采样窗口内客户端有明显实际收发增量(>= 64 KiB), 但 tc HTB 捕获字节不足实际流量的 30%
-	//        (即使有少量 TCP 握手包走软件栈使 htbDelta > 0, 大流量走 tether_limit_map / IPA / HNAT 快路径直通亦精准检出!);
-	//    (b) 或 htbDelta == 0 且客户端在当前窗口有真实活跃流量(或首帧累计活跃且存在硬件加速未压制信号)。
-	htbDelta := downDeltaBytes + upDeltaBytes
-	htbTotalSent := downSt.SentBytes + upSt.SentBytes
-	offloadSuspect := !bpfMaps.TetherLimitZeroed ||
-		bpfMaps.TetherFlowEntries > 0 ||
-		offloadRawState == "ACTIVE" ||
-		(!offGuard.SlowpathActive && !offGuard.TetherOffloadDisabled) ||
-		offGuard.HWNAT == "detected_no_knob" ||
-		offGuard.HWNAT == "failed"
-
-	ratioBypass := sp.online && devDeltaBytes >= dpBypassWindowMinBytes &&
-		float64(htbDelta) < float64(devDeltaBytes)*dpBypassCaptureMinRatio
-	zeroCaptureBypass := sp.online && htbDelta == 0 &&
-		((hadPrevDevSnap && devDeltaBytes >= dpActiveTrafficBytes) ||
-			liveBps >= 1024 ||
-			(!hadPrevDevSnap && htbTotalSent == 0 && sp.devTotalBytes >= dpBypassWindowMinBytes && offloadSuspect))
-
-	if ratioBypass || zeroCaptureBypass {
+	if policeActive && needUpClass {
+		return "unavailable", "police_counter_unavailable", "上行规则已核对", "已核对本设备的上行 police 地址和速率，无法从 HTB 获取上行命中计数。", "", ""
+	}
+	if readHealth.inWindow && !readHealth.windowReady {
+		return "idle", "baseline", "正在采样", "当前只有累计值或计数刚重置，请保持传输并再次检验。", "", ""
+	}
+	delta := downDeltaBytes + upDeltaBytes
+	if hadPrevDevSnap && devDeltaBytes >= dpBypassWindowMinBytes && float64(delta) < float64(devDeltaBytes)*dpBypassCaptureMinRatio {
 		rc := "hw_offload_bypass"
 		if bpfMaps.TetherBPFDetected {
-			rc = "qcom_tether_bpf_bypass"
+			rc = "tether_bpf_bypass"
 		}
-		var detailReason string
-		if devDeltaBytes >= dpBypassWindowMinBytes {
-			pct := float64(htbDelta) * 100.0 / float64(devDeltaBytes)
-			detailReason = fmt.Sprintf("采样窗口内客户端实际收发 %s，但流控队列仅捕获 %s（%.1f%% < 30%%）；%s",
-				formatDPBytesMB(devDeltaBytes), formatDPBytesMB(htbDelta), pct, dpBypassDualPathAdvice)
-		} else {
-			detailReason = dpBypassDualPathAdvice
+		return "bypass", rc, "队列计数偏低", fmt.Sprintf("本窗口设备 %s，队列 %s（%.1f%%）。%s", formatDPBytesMB(devDeltaBytes), formatDPBytesMB(delta), float64(delta)*100/float64(devDeltaBytes), dpBypassDualPathAdvice), dpBypassDualPathAdvice, ""
+	}
+	if delta > 0 || anyAppHit {
+		if anyAppHit && delta == 0 {
+			return "hit", "", "应用队列命中", "本次采样窗口有应用队列计数增长。", "", ""
 		}
-		return "bypass", rc, "硬件加速截流", detailReason, dpBypassDualPathAdvice, dpBypassDualPathAdvice
+		return "hit", "", "队列命中", fmt.Sprintf("本次采样窗口所核验方向的队列增长 %s。实际吞吐须实测。", formatDPBytesMB(delta)), "", ""
 	}
-
-	// 4. 检查 hit: HTB 队列存在且 delta_bytes > 0 或累计 sent_bytes > 0
-	if htbDelta > 0 || htbTotalSent > 0 || anyAppHit {
-		totalShapeEvents := downSt.Overlimits + downSt.Drops + upSt.Overlimits + upSt.Drops
-		return "hit", "", "队列真实命中",
-			fmt.Sprintf("内核 HTB 限速队列已真实命中（累计转发 %s，超限整形/丢包 %d 次）",
-				formatDPBytesMB(htbTotalSent), totalShapeEvents),
-			"", ""
-	}
-
-	// 5. idle: 链路完整就绪, 等待客户端产生流量
-	if !sp.online {
-		return "idle", "", "就绪（设备离线）", "规则链路完整就绪，当前设备离线，重连产生流量后将自动命中队列", "", ""
-	}
-	return "idle", "", "链路就绪（空闲）", "规则链路完整就绪，等待客户端产生流量", "", ""
+	return "idle", "", "本窗口空闲", "当前窗口未观察到目标队列的发送字节增长。", "", ""
 }
 
 func dpBuildSummary(hotspotActive bool, readHealth dpReadHealth, devs []DataplaneDeviceEntry, hitCnt, idleCnt, unavailCnt, errCnt int) DataplaneSummary {
 	total := len(devs)
+	if readHealth.rulesUnavailable || readHealth.appsUnavailable || readHealth.interfaceChanged {
+		code, msg := "rules_unavailable", "设备或应用规则无法读取，请核验配置。"
+		if readHealth.interfaceChanged {
+			code, msg = "interface_changed", "采样期间网络接口发生变化，请重新检验。"
+		}
+		return DataplaneSummary{OverallStatus: "unavailable", ReasonCode: code, Headline: msg, ControlledDevices: total}
+	}
+	readyCnt := 0
+	for _, d := range devs {
+		if d.Evidence == dpEvidenceRuleReady && d.Verdict == "hit" {
+			readyCnt++
+		}
+	}
+	hitCnt -= readyCnt
 	if !hotspotActive {
 		return DataplaneSummary{
-			ControlledDevices:    total,
-			HittingCount:         hitCnt,
+			ControlledDevices: total,
+			RuleReadyCount:    readyCnt, HittingCount: hitCnt,
 			IdleCount:            idleCnt,
 			UnavailableCount:     unavailCnt,
 			BypassOrMissingCount: errCnt,
@@ -1750,8 +1883,8 @@ func dpBuildSummary(hotspotActive bool, readHealth dpReadHealth, devs []Dataplan
 		}
 		if bypassCode != "" {
 			return DataplaneSummary{
-				ControlledDevices:    total,
-				HittingCount:         hitCnt,
+				ControlledDevices: total,
+				RuleReadyCount:    readyCnt, HittingCount: hitCnt,
 				IdleCount:            idleCnt,
 				UnavailableCount:     unavailCnt,
 				BypassOrMissingCount: errCnt,
@@ -1762,14 +1895,14 @@ func dpBuildSummary(hotspotActive bool, readHealth dpReadHealth, devs []Dataplan
 			}
 		}
 		return DataplaneSummary{
-			ControlledDevices:    total,
-			HittingCount:         hitCnt,
+			ControlledDevices: total,
+			RuleReadyCount:    readyCnt, HittingCount: hitCnt,
 			IdleCount:            idleCnt,
 			UnavailableCount:     unavailCnt,
 			BypassOrMissingCount: errCnt,
 			OverallStatus:        "warn",
 			ReasonCode:           "missing_rule_or_class",
-			Headline:             fmt.Sprintf("注意：%d 台受控设备缺少内核 HTB 队列或过滤器，请点击重下发修复", errCnt),
+			Headline:             fmt.Sprintf("%d 台受控设备的实际规则或队列参数与目标不一致，请查看明细", errCnt),
 		}
 	}
 	if unavailCnt > 0 {
@@ -1781,8 +1914,8 @@ func dpBuildSummary(hotspotActive bool, readHealth dpReadHealth, devs []Dataplan
 			}
 		}
 		return DataplaneSummary{
-			ControlledDevices:    total,
-			HittingCount:         hitCnt,
+			ControlledDevices: total,
+			RuleReadyCount:    readyCnt, HittingCount: hitCnt,
 			IdleCount:            idleCnt,
 			UnavailableCount:     unavailCnt,
 			BypassOrMissingCount: 0,
@@ -1791,23 +1924,23 @@ func dpBuildSummary(hotspotActive bool, readHealth dpReadHealth, devs []Dataplan
 			Headline:             fmt.Sprintf("无法读取 %d 台受控设备的内核流控或防火墙状态，暂不能确认限速生效情况", unavailCnt),
 		}
 	}
-	if hitCnt > 0 {
+	if hitCnt+readyCnt > 0 {
 		return DataplaneSummary{
-			ControlledDevices:    total,
-			HittingCount:         hitCnt,
+			ControlledDevices: total,
+			RuleReadyCount:    readyCnt, HittingCount: hitCnt,
 			IdleCount:            idleCnt,
 			BypassOrMissingCount: 0,
 			OverallStatus:        "ok",
-			Headline:             fmt.Sprintf("内核限速真实生效：%d/%d 台受控设备已命中 HTB 队列（其余 %d 台空闲就绪）", hitCnt, total, idleCnt),
+			Headline:             fmt.Sprintf("%d 台队列计数增长，%d 台黑名单规则已就绪，%d 台处于空闲或等待状态", hitCnt, readyCnt, idleCnt),
 		}
 	}
 	return DataplaneSummary{
-		ControlledDevices:    total,
-		HittingCount:         0,
+		ControlledDevices: total,
+		RuleReadyCount:    readyCnt, HittingCount: 0,
 		IdleCount:            idleCnt,
 		BypassOrMissingCount: 0,
 		OverallStatus:        "idle",
-		Headline:             fmt.Sprintf("全部 %d 台受控设备内核队列与正交掩码链路已就绪，等待客户端产生流量", total),
+		Headline:             fmt.Sprintf("%d 台受控设备处于空闲、离线或等待采样状态", total),
 	}
 }
 
@@ -1847,7 +1980,7 @@ func dpInspectBPFMaps(
 ) DataplaneBPFMaps {
 	out := DataplaneBPFMaps{
 		BpfMapReadable:    false,
-		TetherLimitZeroed: true,
+		TetherLimitZeroed: false,
 		TetherBPFDetected: dpDetectSystemTetherBPF(env),
 	}
 
@@ -1857,12 +1990,9 @@ func dpInspectBPFMaps(
 		if b, err := env.ReadFile(env.BPFTetherLimitPin); err == nil {
 			_, allZero, ok := parseTetherLimitMapZeroed(string(b))
 			if ok {
+				out.TetherLimitReadable = true
 				out.TetherLimitZeroed = allZero
-			} else {
-				out.TetherLimitZeroed = offGuard.SlowpathActive || offGuard.TetherOffloadDisabled
 			}
-		} else {
-			out.TetherLimitZeroed = offGuard.SlowpathActive || offGuard.TetherOffloadDisabled
 		}
 	}
 
@@ -1907,6 +2037,7 @@ func dpInspectBPFMaps(
 					}
 				}
 				if v, ok := cm["tether_limit_zeroed"].(bool); ok {
+					out.TetherLimitReadable = true
 					out.TetherLimitZeroed = v
 				}
 			}
@@ -1943,7 +2074,7 @@ func dpInspectBPFMaps(
 	}
 
 	if ctlReadableExplicit {
-		out.BpfMapReadable = ctlReadableVal || anyReadable
+		out.BpfMapReadable = ctlReadableVal
 	} else {
 		out.BpfMapReadable = anyReadable
 	}
@@ -1989,53 +2120,47 @@ func countBPFMapTextEntries(raw string) int {
 
 // parseTetherLimitMapZeroed 解析 /sys/fs/bpf/tethering/map_offload_tether_limit_map 文本转储。
 // 兼容 AOSP BTF pretty-print (`20: 0`, `20: {0}`, `20: 18446744073709551615`) 及 bpftool JSON 数组。
-func parseTetherLimitMapZeroed(raw string) (entries int, allZero bool, parsed bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return 0, true, true
+func parseTetherLimitMapZeroed(raw string) (entries int, allZero, parsed bool) {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return 0, false, false
 	}
-	if strings.HasPrefix(trimmed, "[") {
-		var arr []map[string]interface{}
-		if json.Unmarshal([]byte(trimmed), &arr) == nil {
-			for _, elem := range arr {
-				entries++
-				if !dpLimitValueIsZero(elem["value"]) {
-					return entries, false, true
-				}
+	if strings.HasPrefix(text, "[") {
+		var arr []map[string]any
+		if json.Unmarshal([]byte(text), &arr) != nil {
+			return 0, false, false
+		}
+		zero := true
+		for _, elem := range arr {
+			if elem["value"] == nil {
+				return 0, false, false
 			}
-			return entries, true, true
+			if !dpLimitValueIsZero(elem["value"]) {
+				zero = false
+			}
 		}
+		return len(arr), zero, true
 	}
-
 	allZero = true
-	for _, ln := range strings.Split(trimmed, "\n") {
-		ln = strings.TrimSpace(ln)
-		if ln == "" || strings.HasPrefix(ln, "#") {
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		colon := strings.IndexByte(ln, ':')
-		if colon <= 0 {
-			continue
+		key, value, ok := strings.Cut(line, ":")
+		if _, e := strconv.ParseUint(strings.TrimSpace(key), 10, 32); !ok || e != nil {
+			return 0, false, false
 		}
-		valPart := strings.TrimSpace(ln[colon+1:])
-		valPart = strings.Trim(valPart, "{}, \t")
-		if valPart == "" {
-			continue
-		}
-		fields := strings.Fields(valPart)
-		if len(fields) == 0 {
-			continue
-		}
-		v, err := strconv.ParseUint(fields[0], 0, 64)
-		if err != nil {
-			return entries, false, false
+		v, e := strconv.ParseUint(strings.TrimSpace(value), 0, 64)
+		if e != nil {
+			return 0, false, false
 		}
 		entries++
 		if v != 0 {
 			allZero = false
 		}
 	}
-	return entries, allZero, true
+	return entries, entries > 0 && allZero, entries > 0
 }
 
 func dpLimitValueIsZero(v interface{}) bool {
@@ -2046,6 +2171,9 @@ func dpLimitValueIsZero(v interface{}) bool {
 		u, err := strconv.ParseUint(strings.TrimSpace(tv), 0, 64)
 		return err == nil && u == 0
 	case []interface{}:
+		if len(tv) == 0 {
+			return false
+		}
 		for _, b := range tv {
 			if !dpLimitValueIsZero(b) {
 				return false
@@ -2060,24 +2188,22 @@ func dpLimitValueIsZero(v interface{}) bool {
 //   - prio/pref 1 挂载了 bpf 打标程序
 //   - prio/pref 2 挂载了 ifb0 mirred 重定向
 func parseIngressPrioLayout(out string) (hasBPFPrio1 bool, hasIFBPrio2 bool) {
-	curPrio := 0
-	for _, ln := range strings.Split(out, "\n") {
-		trimmed := strings.TrimSpace(ln)
-		if trimmed == "" {
+	for _, entry := range dpFilterStart.Split(strings.ToLower(out), -1) {
+		normalized := " filter " + strings.Join(strings.Fields(entry), " ") + " "
+		if strings.Contains(normalized, " chain ") && !strings.Contains(normalized, " chain 0 ") {
 			continue
 		}
-		if strings.HasPrefix(trimmed, "filter ") {
-			curPrio = extractTCPrio(trimmed)
-		}
-		lower := strings.ToLower(trimmed)
-		if curPrio == 1 && strings.Contains(lower, "bpf") {
+		p := extractTCPrio(normalized)
+		if p == 1 && strings.Contains(normalized, " bpf ") && strings.Contains(normalized, " hnc_clsact ") && strings.Contains(normalized, " direct-action ") {
 			hasBPFPrio1 = true
 		}
-		if curPrio == 2 && (strings.Contains(lower, "ifb") || strings.Contains(lower, "mirred")) {
+		if p == 2 && (strings.Contains(normalized, " protocol all ") || strings.Contains(normalized, " protocol ip ")) &&
+			(strings.Contains(normalized, " matchall ") || strings.Contains(normalized, " u32 ")) &&
+			(strings.Contains(normalized, " mirred (egress redirect to device ifb0)") || strings.Contains(normalized, " mirred egress redirect dev ifb0 ")) {
 			hasIFBPrio2 = true
 		}
 	}
-	return hasBPFPrio1, hasIFBPrio2
+	return
 }
 
 func extractTCPrio(line string) int {
@@ -2222,11 +2348,21 @@ func dpSlowpathActiveFromGuardMap(m map[string]interface{}) bool {
 			return dpJSONBool(rawSP)
 		}
 	}
-	return dpJSONBool(m["fallback_active"]) || dpJSONBool(m["fallback"])
+	return false
 }
 
 func dpInspectOffloadGuard(env *dpVerifyEnv) (DataplaneOffloadGuard, string) {
+	return dpParseOffloadGuard(env, dpReadJSONMap(env, filepath.Join(env.HNCDir, "run", "offload_guard.json")))
+}
+func dpGuardForWindow(env *dpVerifyEnv, iface string, active bool) (DataplaneOffloadGuard, string) {
 	m := dpReadJSONMap(env, filepath.Join(env.HNCDir, "run", "offload_guard.json"))
+	og, state := dpParseOffloadGuard(env, m)
+	if !active || !offloadFreshAt(m, iface, !active, offloadSampleTTL, env.Now()) {
+		return DataplaneOffloadGuard{Mode: og.Mode, HWNAT: "unknown", Stale: true}, "UNKNOWN"
+	}
+	return og, state
+}
+func dpParseOffloadGuard(env *dpVerifyEnv, m map[string]any) (DataplaneOffloadGuard, string) {
 	mode := strings.ToLower(strings.TrimSpace(dpJSONString(m["mode"])))
 	if mode == "" && env != nil && env.HNCDir != "" {
 		if rm := dpReadJSONMap(env, filepath.Join(env.HNCDir, "data", "rules.json")); len(rm) > 0 {
@@ -2328,11 +2464,6 @@ func dpLookupDeviceHTBStats(stats map[string]TCClassStats, classID string, mid i
 		return TCClassStats{}, false
 	}
 	st, ok := stats[classID]
-	if !ok && mid >= 10 {
-		// 兼容原生 Netlink 直接将十进制 mid 编入 uint16 minor 的情况(如 mid=12 -> 1:c)
-		hexCID := fmt.Sprintf("1:%x", mid)
-		st, ok = stats[hexCID]
-	}
 	if !ok {
 		return TCClassStats{}, false
 	}
@@ -2390,21 +2521,6 @@ func dpReadJSONMap(env *dpVerifyEnv, path string) map[string]interface{} {
 	return m
 }
 
-func dpReadAppLimits(env *dpVerifyEnv) []AppLimitItem {
-	if env == nil || env.ReadFile == nil {
-		return nil
-	}
-	b, err := env.ReadFile(filepath.Join(env.HNCDir, appLimitsJSONRelPath))
-	if err != nil || len(b) == 0 {
-		return nil
-	}
-	var f AppLimitFile
-	if json.Unmarshal(b, &f) != nil {
-		return nil
-	}
-	return f.Items
-}
-
 func dpLookupCaseInsensitiveObj(m map[string]interface{}, mac string) map[string]interface{} {
 	if len(m) == 0 {
 		return map[string]interface{}{}
@@ -2449,24 +2565,12 @@ func dpLookupDeviceName(namesMap, devObj map[string]interface{}, mac string) str
 }
 
 func dpInferDeviceOnline(devObj map[string]interface{}, nowUnix int64) bool {
-	if len(devObj) == 0 {
+	ip := strings.TrimSpace(dpJSONString(devObj["ip"]))
+	switch strings.ToUpper(strings.TrimSpace(dpJSONString(devObj["state"]))) {
+	case "FAILED", "OFFLINE", "INCOMPLETE":
 		return false
 	}
-	if v, ok := devObj["online"].(bool); ok {
-		return v
-	}
-	if st := strings.ToUpper(strings.TrimSpace(dpJSONString(devObj["state"]))); st != "" {
-		if st == "FAILED" || st == "OFFLINE" || st == "INCOMPLETE" {
-			return false
-		}
-		if st == "REACHABLE" || st == "STALE" || st == "DELAY" || st == "ONLINE" {
-			return true
-		}
-	}
-	if ls := int64(dpJSONFloat(devObj["last_seen"])); ls > 0 && nowUnix > 0 {
-		return (nowUnix - ls) <= 180
-	}
-	return strings.TrimSpace(dpJSONString(devObj["ip"])) != ""
+	return isDeviceEntryOnline(devObj, ip, nowUnix, false)
 }
 
 func dpJSONBool(v interface{}) bool {

@@ -70,6 +70,7 @@ type server struct {
 	// version; external writers (hotspotd/watchdog) never shared this lock
 	// anyway, so the old RLock never provided real read consistency — it only
 	// let one slow action (up to 60s: cleanup.sh) freeze every read endpoint.
+	dpVerifyMu      sync.Mutex
 	actionMu        sync.Mutex
 	backgroundLoops loops.Supervisor
 	staticAssets    webasset.Cache

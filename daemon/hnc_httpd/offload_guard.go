@@ -61,11 +61,14 @@ func offloadBinding(hncDir string) (iface string, down bool) {
 }
 
 func offloadFresh(g map[string]any, iface string, down bool, maxAge time.Duration) bool {
+	return offloadFreshAt(g, iface, down, maxAge, time.Now())
+}
+func offloadFreshAt(g map[string]any, iface string, down bool, maxAge time.Duration, now time.Time) bool {
 	if g == nil {
 		return false
 	}
 	lc, _ := toInt64(g["last_check"])
-	age := time.Since(time.Unix(lc, 0))
+	age := now.Sub(time.Unix(lc, 0))
 	if lc <= 0 || age > maxAge || age < -5*time.Second {
 		return false
 	}

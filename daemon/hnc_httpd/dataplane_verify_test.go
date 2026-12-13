@@ -160,6 +160,20 @@ func TestDataplaneVerifyFourVerdictsAndDelta(t *testing.T) {
 		"1:5":   {ClassID: "1:5", ParentID: "1:1", SentBytes: 0},
 	}
 
+	// 核验限速必须有速率上限，核验三档优先级必须有对应子类。
+	for id, rate := range map[string]uint64{"1:100": 20000, "1:2": 15000, "1:3": 10000, "1:5": 12000, "1:9001": 4000} {
+		q := downFrame[id]
+		q.CeilKbps = rate
+		downFrame[id] = q
+	}
+	for id, rate := range map[string]uint64{"1:100": 10000, "1:2": 5000, "1:3": 5000, "1:5": 6000} {
+		q := upFrame[id]
+		q.CeilKbps = rate
+		upFrame[id] = q
+	}
+	for _, id := range []string{"1:a005", "1:a006", "1:a007"} {
+		downFrame[id] = TCClassStats{ClassID: id, ParentID: "1:100", CeilKbps: 20000}
+	}
 	snaps := newDPVerifySnapshotStore()
 	env := &dpVerifyEnv{
 		HNCDir:            tmp,
@@ -225,8 +239,11 @@ func TestDataplaneVerifyFourVerdictsAndDelta(t *testing.T) {
 		Snaps: snaps,
 	}
 
-	// 第 1 帧采样: tether_limit_map 全 0 -> 设备 1 hit, 设备 2 idle, 设备 3 idle(快径已封堵), 设备 4 missing_class, 设备 5 missing_rule
+	// 第一帧只建立基线，已有累计值不能证明本窗口有流量。
 	rep1 := runDataplaneVerify(env, dpVerifyOptions{})
+	if len(rep1.Devices) != 5 || rep1.Devices[0].ReasonCode != "baseline" || rep1.Devices[0].AppClasses[0].Verdict != "idle" {
+		t.Fatalf("historical counters misreported: %+v", rep1.Devices)
+	}
 	if !rep1.OK || rep1.EngineMode != dpEngineNativeNetlink || !rep1.NetdLow16Protected || rep1.MarkLayout != dpMarkLayoutV540 {
 		t.Fatalf("unexpected top-level report1: %+v", rep1)
 	}
@@ -240,7 +257,10 @@ func TestDataplaneVerifyFourVerdictsAndDelta(t *testing.T) {
 	// 第 2 帧(+2 秒): 模拟 system_server 改写 tether_limit_map 为非 0(U64_MAX), 设备 1 HTB 增长 +250KB, 设备 3 有客户端流量但 HTB 仍为 0 -> bypass_offload!
 	curNow = curNow.Add(2 * time.Second)
 	mustWrite("bpf_tether_limit", "20: 18446744073709551615\n")
-	downFrame["1:100"] = TCClassStats{ClassID: "1:100", ParentID: "1:1", SentBytes: 2097152 + 250000, SentPkts: 1800, Drops: 15, Overlimits: 60}
+	app := downFrame["1:9001"]
+	app.SentBytes += 25000
+	downFrame["1:9001"] = app
+	downFrame["1:100"] = TCClassStats{ClassID: "1:100", ParentID: "1:1", CeilKbps: 20000, SentBytes: 2097152 + 250000, SentPkts: 1800, Drops: 15, Overlimits: 60}
 	mustWrite("data/devices.json", `{
 		"aa:bb:cc:dd:ee:01": {"ip": "192.168.43.101", "online": true, "rx_bytes": 5300000, "tx_bytes": 1000000},
 		"aa:bb:cc:dd:ee:02": {"ip": "192.168.43.102", "online": true, "rx_bytes": 0, "tx_bytes": 0},
@@ -273,9 +293,9 @@ func TestDataplaneVerifyFourVerdictsAndDelta(t *testing.T) {
 		t.Fatalf("expected device 2 verdict=idle, got %+v", d2)
 	}
 
-	// 校验 3: bypass + qcom_tether_bpf_bypass + 双路径修复指引
-	if d3 := byMAC["aa:bb:cc:dd:ee:03"]; d3.Verdict != "bypass" || d3.ReasonCode != "qcom_tether_bpf_bypass" || d3.Advice != dpBypassDualPathAdvice {
-		t.Fatalf("expected device 3 verdict=bypass reason_code=qcom_tether_bpf_bypass advice=dual-path, got %+v", d3)
+	// 校验 3: bypass + tether_bpf_bypass + 双路径修复指引
+	if d3 := byMAC["aa:bb:cc:dd:ee:03"]; d3.Verdict != "bypass" || d3.ReasonCode != "tether_bpf_bypass" || d3.Advice != dpBypassDualPathAdvice {
+		t.Fatalf("expected device 3 verdict=bypass reason_code=tether_bpf_bypass advice=dual-path, got %+v", d3)
 	}
 
 	// 校验 4: missing_class
@@ -660,17 +680,19 @@ func TestDataplaneVerifyRC4RatioBypassAndUnavailableAndHonestBPFMaps(t *testing.
 			if ifindex == 11 {
 				return map[string]TCClassStats{
 					"1:1":   {ClassID: "1:1", ParentID: "root", SentBytes: downSent},
-					"1:100": {ClassID: "1:100", ParentID: "1:1", SentBytes: downSent, SentPkts: 40},
+					"1:100": {ClassID: "1:100", ParentID: "1:1", CeilKbps: 20000, SentBytes: downSent, SentPkts: 40},
 				}, nil
 			}
 			return map[string]TCClassStats{
 				"1:1":   {ClassID: "1:1", ParentID: "root", SentBytes: 2048},
-				"1:100": {ClassID: "1:100", ParentID: "1:1", SentBytes: 2048, SentPkts: 10},
+				"1:100": {ClassID: "1:100", ParentID: "1:1", CeilKbps: 10000, SentBytes: 2048, SentPkts: 10},
 			}, nil
 		},
 		RunCmd: func(_ context.Context, name string, args ...string) (string, error) {
 			joined := name + " " + strings.Join(args, " ")
 			switch {
+			case strings.Contains(joined, "tc filter show dev wlan2 ingress"):
+				return "filter protocol all pref 2 matchall action mirred (Egress Redirect to device ifb0)", nil
 			case strings.Contains(joined, "tc filter show dev wlan2"):
 				return "filter parent 1: protocol all pref 50 fw chain 0 handle 0x00810000/0x00ff0000 fw classid 1:100\n", nil
 			case strings.Contains(joined, "tc filter show dev ifb0"):
@@ -688,7 +710,7 @@ func TestDataplaneVerifyRC4RatioBypassAndUnavailableAndHonestBPFMaps(t *testing.
 	}
 
 	// 2. 第二帧(+2s): 客户端实际收发暴涨 +512 KiB (524288 B >= 64 KiB), 但 HTB 仅有 +4 KiB TCP 握手小包经过 (< 30%)!
-	//    旧代码因 htbDelta=4096>0 会误判为 "hit", 新逻辑必须判为 Verdict="bypass", ReasonCode="qcom_tether_bpf_bypass"!
+	//    旧代码因 htbDelta=4096>0 会误判为 "hit", 新逻辑必须判为 Verdict="bypass", ReasonCode="tether_bpf_bypass"!
 	curNow = curNow.Add(2 * time.Second)
 	downSent += 4096
 	mustWrite("data/devices.json", `{
@@ -699,8 +721,8 @@ func TestDataplaneVerifyRC4RatioBypassAndUnavailableAndHonestBPFMaps(t *testing.
 		t.Fatalf("expected 1 device, got %d", len(rep2.Devices))
 	}
 	dev := rep2.Devices[0]
-	if dev.Verdict != "bypass" || dev.ReasonCode != "qcom_tether_bpf_bypass" {
-		t.Fatalf("expected Verdict='bypass' ReasonCode='qcom_tether_bpf_bypass' on 0.78%% HTB capture, got %+v", dev)
+	if dev.Verdict != "bypass" || dev.ReasonCode != "tether_bpf_bypass" {
+		t.Fatalf("expected Verdict='bypass' ReasonCode='tether_bpf_bypass' on 0.78%% HTB capture, got %+v", dev)
 	}
 	if dev.Advice != dpBypassDualPathAdvice || rep2.Summary.Advice != dpBypassDualPathAdvice || rep2.Advice != dpBypassDualPathAdvice {
 		t.Fatalf("expected dual-path bypass advice in device/summary/report, got dev=%q sum=%q rep=%q",
