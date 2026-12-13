@@ -241,6 +241,8 @@ func parseIngressFilterChunk(b []byte, seq uint32, ifidx int, filters *[]tcIngre
 
 // 不能把不支持某个 parent 的空结果当成“没有过滤器”。先确定真实挂点，
 // 仅接收完整的内核分片序列，失败时由上层决定是否改用脚本读取。
+var nlReadIngressFiltersFn = nlReadIngressFilters
+
 func nlReadIngressFilters(ifidx int) ([]tcIngressFilter, error) {
 	if ifidx <= 0 {
 		return nil, errors.New("tc filter: invalid ifindex")

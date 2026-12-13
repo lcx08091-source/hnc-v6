@@ -265,6 +265,7 @@ func TestNativeRC2NoIFBFullRestoreAndColorOSIngressBypass(t *testing.T) {
 	})
 
 	// 1. ColorOS /system/bin/tc 对裸 `ingress` 报错时自动回退 `parent ffff:fff2`
+	readbackTC := installCompatPoliceFixture(t, false)
 	nativeResolveSystemBinFn = func(_ string) string { return "/system/bin/tc" }
 	nativeTCQdiscShowFn = func(_, _ string) string { return "qdisc clsact ffff: parent ffff:fff1" }
 	nativeCollectDevIPv6Fn = func(_, _, _ string) []string { return nil }
@@ -278,7 +279,7 @@ func TestNativeRC2NoIFBFullRestoreAndColorOSIngressBypass(t *testing.T) {
 				return errors.New("ColorOS tc: unknown token ingress")
 			}
 		}
-		return nil
+		return readbackTC("", args...)
 	}
 	if err := applyNativeIngressPolice(dir, "wlan2", 2, "aa:bb:cc:dd:ee:11", "192.168.43.21", 1_000_000, 0x00820000, 0x00ff0000); err != nil {
 		t.Fatalf("ColorOS ingress fallback failed: %v", err)
@@ -289,6 +290,13 @@ func TestNativeRC2NoIFBFullRestoreAndColorOSIngressBypass(t *testing.T) {
 	}
 
 	// 1b. NativeFullRestoreV6 在无 ifb0 (GKI 6.1/6.6/6.12 无 CONFIG_IFB) 场景下自动补齐上行 ingress police
+	// 不向宿主执行假接口的设备整形或防火墙命令。
+	origUpsert, origResolveFW := v6UpsertDeviceHTBWithDirFn, v6ResolveRestoreBinFn
+	t.Cleanup(func() { v6UpsertDeviceHTBWithDirFn, v6ResolveRestoreBinFn = origUpsert, origResolveFW })
+	v6UpsertDeviceHTBWithDirFn = func(string, int, uint16, uint64, uint64, uint32, uint32, uint32, uint32, uint32, string, bool) error {
+		return nil
+	}
+	v6ResolveRestoreBinFn = func(string) string { return "" }
 	origCollectProbe := v6CollectProbeInputsFn
 	origResolveIdx := v6ResolveIfaceIndexFn
 	t.Cleanup(func() {

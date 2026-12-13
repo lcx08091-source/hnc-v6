@@ -1198,7 +1198,7 @@ var (
 	v6DumpHTBClassStatsOnSockFn = func(_, _ int) (map[string]HTBClassStat, error) {
 		return nil, nil
 	}
-	v6ClearIngressPoliceFn = func(_ string, _ int) error { return nil }
+	v6ClearIngressPoliceFn = func(_, _ string, _ int) error { return nil }
 )
 
 func subtreeDeviceNeedsMark(hncDir, mac string, mid int, dm map[string]any) bool {
@@ -1944,7 +1944,7 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 			if ifbIdx <= 0 {
 				for _, downName := range rep.DownstreamIfaces {
 					for _, mid := range upInactiveMids {
-						_ = v6ClearIngressPoliceFn(downName, mid)
+						_ = v6ClearIngressPoliceFn(s.hncDir, downName, mid)
 					}
 				}
 			}
@@ -1992,7 +1992,7 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 			} else {
 				for _, downName := range rep.DownstreamIfaces {
 					for _, mid := range upInactiveMids {
-						_ = v6ClearIngressPoliceFn(downName, mid)
+						_ = v6ClearIngressPoliceFn(s.hncDir, downName, mid)
 					}
 				}
 			}

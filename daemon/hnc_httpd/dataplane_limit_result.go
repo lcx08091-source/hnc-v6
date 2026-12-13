@@ -1,6 +1,12 @@
 package main
 
-import "strings"
+import (
+	"errors"
+	"strings"
+)
+
+// 只有此错误表示 police 尚未改变任何系统状态，调用者可安全切换兼容实现。
+var errLimitPolicePreflight = errors.New("ingress police preflight")
 
 // dataplane_limit_result.go — HNC-08: 单设备限速原生写入的步骤记录 / 补偿 / 核验。
 //

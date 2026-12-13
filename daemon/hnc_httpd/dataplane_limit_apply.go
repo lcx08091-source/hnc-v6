@@ -271,7 +271,7 @@ func tryNativeRuleSetEx(hncDir, mac, dnMbps, upMbps string) limitNativeResult {
 		res.mark(limitStepUp, actionStepApplied)
 	case upBps == 0 && upPolice:
 		res.UpTouched = true
-		if err := clearNativeIngressPoliceFn(iface, mid); err != nil {
+		if err := clearNativeIngressPoliceFn(hncDir, iface, mid); err != nil {
 			res.mark(limitStepUp, actionStepFailed)
 			return fail("上行 police 清除失败: "+err.Error(), true)
 		}
@@ -435,7 +435,7 @@ func tryNativeRuleClearEx(hncDir, mac string) limitNativeResult {
 					res.mark(limitStepUp, actionStepFailed)
 					return fail("上行队列删除失败: "+err.Error(), true)
 				}
-			} else if err := clearNativeIngressPoliceFn(iface, mid); err != nil {
+			} else if err := clearNativeIngressPoliceFn(hncDir, iface, mid); err != nil {
 				res.mark(limitStepUp, actionStepFailed)
 				return fail("上行 police 清除失败: "+err.Error(), true)
 			}
@@ -454,7 +454,7 @@ func tryNativeRuleClearEx(hncDir, mac string) limitNativeResult {
 					res.mark(limitStepUp, actionStepFailed)
 					return fail("上行队列删除失败: "+err.Error(), true)
 				}
-			} else if err := clearNativeIngressPoliceFn(iface, mid); err != nil {
+			} else if err := clearNativeIngressPoliceFn(hncDir, iface, mid); err != nil {
 				res.mark(limitStepUp, actionStepFailed)
 				return fail("上行 police 清除失败: "+err.Error(), true)
 			}
