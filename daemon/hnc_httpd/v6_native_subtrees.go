@@ -1445,7 +1445,7 @@ func writeNativeRestoreAppQoSPlan(hncDir, iface string, root map[string]any, liv
 		ip  string
 	}
 	var ds []qosDev
-	seenMid := map[int]bool{}
+	seenMid := map[int]int{}
 	if devs, ok := root["devices"].(map[string]any); ok {
 		for rawMAC, rawObj := range devs {
 			mac := strings.ToLower(strings.TrimSpace(rawMAC))
@@ -1454,21 +1454,24 @@ func writeNativeRestoreAppQoSPlan(hncDir, iface string, root map[string]any, liv
 				continue
 			}
 			mid := anyToRuleInt(dm["mark_id"])
-			if mid < 1 || mid > 99 || seenMid[mid] {
+			if mid < 1 || mid > 99 || !appLimitOwnerValid(mac) {
 				continue
 			}
-			seenMid[mid] = true
+			seenMid[mid]++
 			ip := strings.TrimSpace(liveIPv4[mac])
 			if !validStrictIPv4(ip) {
-				if sIP := strings.TrimSpace(anyToRuleString(dm["ip"])); validStrictIPv4(sIP) {
-					ip = sIP
-				} else {
-					ip = ""
-				}
+				ip = ""
 			}
 			ds = append(ds, qosDev{mid: mid, mac: mac, ip: ip})
 		}
 	}
+	unique := ds[:0]
+	for _, d := range ds {
+		if seenMid[d.mid] == 1 {
+			unique = append(unique, d)
+		}
+	}
+	ds = unique
 	if len(ds) == 0 {
 		// 防止无合法设备时恢复任务误重放旧计划。空计划由脚本清理已有子树。
 		return discoverWriteAtomic(filepath.Join(hncDir, "run", "app_qos.plan"), nil)
@@ -1490,21 +1493,53 @@ func writeNativeRestoreAppQoSPlan(hncDir, iface string, root map[string]any, liv
 	return discoverWriteAtomic(filepath.Join(hncDir, "run", "app_qos.plan"), []byte(sb.String()))
 }
 
+// 控制面只在可验证的当前设备上展开 IPv4，避免恢复存档的旧租约。
+func (s *server) currentAppQoSIPv4() map[string]string {
+	out := make(map[string]string)
+	for mac, ips := range s.currentDeviceIPs(time.Now()) {
+		for _, ip := range ips {
+			if validStrictIPv4(ip) {
+				out[mac] = ip
+				break
+			}
+		}
+	}
+	return out
+}
+
 func defaultTriggerAppQoSScript(hncDir string) {
 	if hncDir == "" {
 		return
 	}
-	scriptPath := filepath.Join(hncDir, "bin", "apply_app_qos.sh")
-	if st, err := os.Stat(scriptPath); err != nil || st.IsDir() {
-		return
-	}
 	if !v6AppQoSSyncInFlight.CompareAndSwap(false, true) {
+		// 在执行中到达的新计划仍要交给看门狗，避免旧脚本返回时覆盖新请求。
+		if err := triggerAppLimitApply(hncDir); err != nil {
+			auditLog(hncDir, "native", "app_qos_sync", nil, "error", err.Error())
+		}
 		return
 	}
-	go func(dir string) {
+	go func() {
 		defer v6AppQoSSyncInFlight.Store(false)
-		_, _ = runBin(dir, "apply_app_qos.sh")
-	}(hncDir)
+		if err := syncNativeAppQoS(hncDir); err != nil {
+			auditLog(hncDir, "native", "app_qos_sync", nil, "error", err.Error())
+		}
+	}()
+}
+
+func syncNativeAppQoS(dir string) error {
+	path := filepath.Join(dir, "bin", "apply_app_qos.sh")
+	st, err := os.Lstat(path)
+	if err == nil {
+		if !st.Mode().IsRegular() {
+			err = errors.New("invalid app QoS script")
+		} else if rc, _ := runBin(dir, "apply_app_qos.sh"); rc != 0 {
+			err = fmt.Errorf("apply_app_qos.sh exit %d", rc)
+		}
+	}
+	if err != nil {
+		return errors.Join(err, triggerAppLimitApply(dir))
+	}
+	return nil
 }
 
 func collectActiveAppLimitMACsForRestore(hncDir string) []string {
@@ -2110,9 +2145,10 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 	dropRestoreDoneMarker(s.hncDir)
 
 	if rep.AppQoSDevices > 0 && useNativeDataplane(s.hncDir) && len(rep.DownstreamIfaces) > 0 {
-		_ = os.MkdirAll(filepath.Join(s.hncDir, "run"), 0o755)
-		_ = os.WriteFile(filepath.Join(s.hncDir, "run", "app_limit.dirty"), nil, 0o644)
-		if err := writeNativeRestoreAppQoSPlan(s.hncDir, rep.DownstreamIfaces[0], root, liveIPv4); err != nil {
+		if err := triggerAppLimitApply(s.hncDir); err != nil {
+			rep.Warnings = append(rep.Warnings, "app QoS notification: "+err.Error())
+		}
+		if err := writeNativeRestoreAppQoSPlan(s.hncDir, rep.DownstreamIfaces[0], root, s.currentAppQoSIPv4()); err != nil {
 			rep.Warnings = append(rep.Warnings, "app QoS plan: "+err.Error())
 		} else {
 			v6TriggerAppQoSFn(s.hncDir)

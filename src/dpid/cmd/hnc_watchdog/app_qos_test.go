@@ -75,13 +75,13 @@ type qosWorld struct {
 func withQosWorld(t *testing.T) *qosWorld {
 	t.Helper()
 	w := &qosWorld{run: t.TempDir(), data: t.TempDir(), bin: t.TempDir(), state: wdState{kind: stateActive, iface: "wlan2"}}
-	oR, oD, oB, oS, oI, oSt := appQosRunDir, appQosDataDir, appQosBinDir, runScriptFn, hotspotIdleFn, appQosStateFn
+	oR, oD, oB, oS, oI, oSt := appQosRunDir, appQosDataDir, appQosBinDir, runAppScriptFn, hotspotIdleFn, appQosStateFn
 	appQosRunDir, appQosDataDir, appQosBinDir = w.run, w.data, w.bin
-	runScriptFn = func(p string, _ ...string) { w.scripts = append(w.scripts, filepath.Base(p)) }
+	runAppScriptFn = func(p string) error { w.scripts = append(w.scripts, filepath.Base(p)); return nil }
 	hotspotIdleFn = func() bool { return w.idle }
 	appQosStateFn = func() wdState { return w.state }
 	t.Cleanup(func() {
-		appQosRunDir, appQosDataDir, appQosBinDir, runScriptFn, hotspotIdleFn, appQosStateFn = oR, oD, oB, oS, oI, oSt
+		appQosRunDir, appQosDataDir, appQosBinDir, runAppScriptFn, hotspotIdleFn, appQosStateFn = oR, oD, oB, oS, oI, oSt
 	})
 	_ = os.WriteFile(filepath.Join(w.bin, "apply_app_limits.sh"), []byte("#!/bin/sh\n"), 0o755)
 	_ = os.WriteFile(filepath.Join(w.data, "devices.json"), []byte(qosDevices), 0o644)

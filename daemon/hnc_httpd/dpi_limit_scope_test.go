@@ -125,3 +125,31 @@ func TestDPINativeQoSRefreshOrFail(t *testing.T) {
 		t.Fatal("failure publishing QoS plan was ignored")
 	}
 }
+
+func TestDPINativeQoSFailurePreservesRetry(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "run/app_limit.dirty")
+	if err := syncNativeAppQoS(dir); err == nil {
+		t.Fatal("missing script reported success")
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal("missing script not queued", err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "bin"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeStub(t, dir, "apply_app_qos.sh", "exit 5\n")
+	if err := syncNativeAppQoS(dir); err == nil {
+		t.Fatal("failed script reported success")
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal("lost notification on failure", err)
+	}
+	writeStub(t, dir, "apply_app_qos.sh", "exit 0\n")
+	if err := syncNativeAppQoS(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("unnecessary retry after success")
+	}
+}

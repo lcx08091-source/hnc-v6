@@ -68,22 +68,46 @@ func intish(v interface{}) int {
 // buildAppQosPlan 三份输入 → 计划文本与开着的设备数。
 // 设备: app_qos 为真且 mark_id 在 1..99; IP 取 devices.json(没有就不写, 脚本
 // 只建 tc 不加 iptables 选择)。IP 行: 只列实时 / 后台档的 IPv4 和 IPv6, 去重排序。
+type appQosRules struct {
+	Devices map[string]map[string]interface{} `json:"devices"`
+}
+
 func buildAppQosPlan(rules, devices, ipmap []byte, iface string) (string, int) {
-	if iface == "" {
+	var r *appQosRules
+	if json.Unmarshal(rules, &r) != nil || r == nil {
 		return "", 0
 	}
-	var r struct {
-		Devices map[string]map[string]interface{} `json:"devices"`
-	}
-	if json.Unmarshal(rules, &r) != nil {
+	return r.plan(devices, ipmap, iface)
+}
+
+func (r *appQosRules) plan(devices, ipmap []byte, iface string) (string, int) {
+	if iface == "" || len(iface) > 15 || strings.ContainsAny(iface, "/\\:\x00 \t\n\r") {
 		return "", 0
 	}
 	var devs map[string]map[string]interface{}
 	_ = json.Unmarshal(devices, &devs)
 	devIP := map[string]string{}
+	ipOwners := make(map[string]string)
+	now := time.Now().Unix()
 	for mac, d := range devs {
+		if online, present := d["online"]; present && !boolish(online) {
+			continue
+		}
+		if seen, present := d["last_seen"]; present {
+			ts := int64(intish(seen))
+			if ts < now-90 || ts > now+5 {
+				continue
+			}
+		}
 		if ip, _ := d["ip"].(string); net.ParseIP(ip).To4() != nil {
-			devIP[strings.ToLower(mac)] = ip
+			m, addr := strings.ToLower(mac), net.ParseIP(ip).String()
+			if prev, exists := ipOwners[addr]; exists && prev != m {
+				delete(devIP, prev)
+				ipOwners[addr] = ""
+				continue
+			}
+			ipOwners[addr] = m
+			devIP[m] = addr
 		}
 	}
 	type dl struct {
@@ -91,19 +115,33 @@ func buildAppQosPlan(rules, devices, ipmap []byte, iface string) (string, int) {
 		mac, ip string
 	}
 	var ds []dl
-	seenMid := map[int]bool{}
+	seenMid := map[int]int{}
 	for mac, d := range r.Devices {
 		if !boolish(d["app_qos"]) || boolish(d["sqm_enabled"]) || dataplan.DelayActive(d) {
 			continue
 		}
 		mid := intish(d["mark_id"])
-		if mid < 1 || mid > 99 || seenMid[mid] {
+		if mid < 1 || mid > 99 {
 			continue
 		}
-		seenMid[mid] = true
-		m := strings.ToLower(mac)
+		addr, err := net.ParseMAC(mac)
+		if err != nil || len(addr) != 6 {
+			continue
+		}
+		m := addr.String()
+		if m == "00:00:00:00:00:00" || m == "ff:ff:ff:ff:ff:ff" || strings.HasPrefix(m, "02:5e:00:") {
+			continue
+		}
+		seenMid[mid]++
 		ds = append(ds, dl{mid, m, devIP[m]})
 	}
+	filtered := ds[:0]
+	for _, dev := range ds {
+		if seenMid[dev.mid] == 1 {
+			filtered = append(filtered, dev)
+		}
+	}
+	ds = filtered
 	if len(ds) == 0 {
 		return "", 0
 	}
@@ -123,20 +161,31 @@ func buildAppQosPlan(rules, devices, ipmap []byte, iface string) (string, int) {
 
 // appQosTick appLimitApplyLoop 每轮调: 关闭 → 什么都不做; 有设备开(或有残留
 // 状态要拆)→ 写计划、起 apply_app_qos.sh。
-func appQosTick(iface string) {
-	rules, _ := os.ReadFile(filepath.Join(appQosDataDir, "rules.json"))
+func appQosTick(iface string) error {
+	rules, err := os.ReadFile(filepath.Join(appQosDataDir, "rules.json"))
+	if err != nil {
+		return fmt.Errorf("read QoS config: %w", err)
+	}
+	var r *appQosRules
+	if json.Unmarshal(rules, &r) != nil || r == nil {
+		return fmt.Errorf("invalid QoS config")
+	}
 	devs, _ := os.ReadFile(filepath.Join(appQosDataDir, "devices.json"))
 	ipmap := dataplan.ReadAppMap(filepath.Join(appQosRunDir, "ip_app_map.json"))
-	plan, n := buildAppQosPlan(rules, devs, ipmap, iface)
+	plan, n := r.plan(devs, ipmap, iface)
 	planPath := filepath.Join(appQosRunDir, "app_qos.plan")
 	if n == 0 {
-		if _, err := os.Stat(filepath.Join(appQosRunDir, "app_qos.state")); err != nil {
-			_ = os.Remove(planPath)
-			return
+		if _, err := os.Stat(filepath.Join(appQosRunDir, "app_qos.state")); os.IsNotExist(err) {
+			if removeErr := os.Remove(planPath); removeErr != nil && !os.IsNotExist(removeErr) {
+				return removeErr
+			}
+			return nil
+		} else if err != nil {
+			return err
 		}
 	}
 	if err := wdWriteAtomic(planPath, []byte(plan), 0o644); err != nil {
-		return
+		return fmt.Errorf("write QoS plan: %w", err)
 	}
-	runScriptFn(filepath.Join(appQosBinDir, "apply_app_qos.sh"))
+	return runAppScriptFn(filepath.Join(appQosBinDir, "apply_app_qos.sh"))
 }

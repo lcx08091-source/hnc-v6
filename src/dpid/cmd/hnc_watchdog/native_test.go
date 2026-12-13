@@ -922,16 +922,17 @@ func TestCleanupRulesMarkerSuppressesRestoreAndAppLimitReplay(t *testing.T) {
 	_ = os.WriteFile(dirtyTmp, []byte("1"), 0o644)
 
 	appliedCount := 0
-	oldScriptFn := runScriptFn
-	runScriptFn = func(p string, _ ...string) {
+	oldScriptFn := runAppScriptFn
+	runAppScriptFn = func(p string) error {
 		if p == scriptTmp {
 			appliedCount++
 		}
+		return nil
 	}
-	t.Cleanup(func() { runScriptFn = oldScriptFn })
-
+	t.Cleanup(func() { runAppScriptFn = oldScriptFn })
+	var retry appLimitRetry
 	var lastApply time.Time
-	appLimitStep(scriptTmp, dirtyTmp, dataTmp, natRunDir, &lastApply)
+	retry.step(scriptTmp, dirtyTmp, dataTmp, natRunDir, &lastApply)
 	if appliedCount != 0 {
 		t.Fatalf("cleanup_rules.marker 有效期内不应重放 apply_app_limits.sh, applied=%d", appliedCount)
 	}
@@ -945,7 +946,7 @@ func TestCleanupRulesMarkerSuppressesRestoreAndAppLimitReplay(t *testing.T) {
 	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
 		t.Fatalf("过期的 cleanup_rules.marker 应被清理, stat err=%v", err)
 	}
-	appLimitStep(scriptTmp, dirtyTmp, dataTmp, natRunDir, &lastApply)
+	retry.step(scriptTmp, dirtyTmp, dataTmp, natRunDir, &lastApply)
 	if appliedCount != 1 {
 		t.Fatalf("marker 过期后应恢复执行 apply_app_limits.sh, applied=%d", appliedCount)
 	}
