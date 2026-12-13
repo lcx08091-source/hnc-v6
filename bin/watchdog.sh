@@ -70,9 +70,9 @@ watchdog_tc_core_supported() {
 watchdog_mark_tc_unsupported_once() {
     local kind=${1:-tc}
     local once="$RUN/${kind}_unsupported_logged"
-    if [ ! -f "$once" ]; then
+    if [ ! -e "$once" ] && [ ! -L "$once" ]; then
         log "$kind unsupported by capabilities; skip tc init/restore health repair"
-        echo 1 > "$once" 2>/dev/null || true
+        tc_save_marker "$once" 1 || log_error "cannot record $kind warning"
     fi
 }
 
@@ -81,10 +81,13 @@ watchdog_mark_uplink_unsupported_once() {
     now=$(date +%s 2>/dev/null || echo 0)
     marker="$RUN/uplink_unsupported"
     once="$RUN/uplink_unsupported_logged"
-    [ -f "$marker" ] || printf '%s\n' "{\"ifb_unsupported\":true,\"since\":$now,\"reason\":\"capability_probe uplink_supported=false\"}" > "$marker" 2>/dev/null || true
-    if [ ! -f "$once" ]; then
+    if [ ! -e "$marker" ] && [ ! -L "$marker" ]; then
+        tc_save_marker "$marker" "{\"ifb_unsupported\":true,\"since\":$now,\"reason\":\"capability_probe uplink_supported=false\"}" ||
+            log_error "cannot record uplink capability"
+    fi
+    if [ ! -e "$once" ] && [ ! -L "$once" ]; then
         log "ensure_tc_uplink: uplink_supported=false; skip IFB/mirred repair"
-        echo 1 > "$once" 2>/dev/null || true
+        tc_save_marker "$once" 1 || log_error "cannot record uplink warning"
     fi
 }
 
