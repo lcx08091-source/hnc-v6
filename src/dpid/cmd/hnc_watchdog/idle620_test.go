@@ -101,7 +101,7 @@ func TestIdleMaintenance620(t *testing.T) {
 			}
 			return nil
 		}))
-		return measure{len(fd), runtime.NumGoroutine(), mem.HeapAlloc, sz, u.Maxrss, (u.Utime.Nano() + u.Stime.Nano()) / 1e6}
+		return measure{len(fd), runtime.NumGoroutine(), mem.HeapAlloc, sz, int64(u.Maxrss), (u.Utime.Nano() + u.Stime.Nano()) / 1e6}
 	}
 	report := func(label string) {
 		t.Logf("step=%s utc=%s elapsed=%s probes=%d counts=%v measures=%+v", label, time.Now().UTC().Format(time.RFC3339), time.Since(start).Round(time.Millisecond), probes, counters, observe())

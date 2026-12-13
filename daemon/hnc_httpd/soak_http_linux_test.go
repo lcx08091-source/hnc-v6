@@ -49,7 +49,8 @@ func soakMeasure(dir string) (soakResource, error) {
 	if err = syscall.Getrusage(syscall.RUSAGE_SELF, &u); err != nil {
 		return soakResource{}, err
 	}
-	r := soakResource{len(fd), runtime.NumGoroutine(), int64(mem.HeapAlloc), 0, u.Maxrss, (u.Stime.Nano() + u.Utime.Nano()) / 1e6}
+	// Linux 的 rusage.maxrss 在 ARMv7 上为 32 位，统一用 int64 记录 KiB。
+	r := soakResource{len(fd), runtime.NumGoroutine(), int64(mem.HeapAlloc), 0, int64(u.Maxrss), (u.Stime.Nano() + u.Utime.Nano()) / 1e6}
 	err = filepath.Walk(dir, func(_ string, st os.FileInfo, e error) error {
 		if e != nil {
 			return e
