@@ -142,6 +142,7 @@ func TestLimitDefaultChildParticipatesInRollback(t *testing.T) {
 			wait := nativeSideEffectBarrier(t, dir)
 			mid, _ := midFromHTBClassMinor(minor)
 			child := v6AppLimitDefBase + uint16(mid)
+			mockLimitChild620(t, mid)
 			k.put(hnc08Down, child, hnc08Bps(t, "10"))
 			if err := os.WriteFile(filepath.Join(dir, "data", "app_limits.json"), []byte(`{"version":1,"items":[{"mac":"`+hnc08MAC+`","app_id":"bilibili","down_mbps":4}]}`), 0600); err != nil {
 				t.Fatal(err)

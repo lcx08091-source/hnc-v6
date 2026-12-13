@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -69,7 +70,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 	if !write.enabled {
 		op = "clear_limit"
 	}
-	unlock, err := acquireNativeDataplaneLock(dir, op)
+	lease, err := acquireNativeDataplaneLease(dir, op)
 	if err != nil {
 		res.Busy = true
 		res.Cause = err.Error()
@@ -86,11 +87,21 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 			}
 		}
 		locked = false
-		unlock()
+		lease.release()
 	}
 	defer finish()
 
 	iface := readHotspotIfaceName(dir)
+	current := func() error {
+		if !lease.current() {
+			return errors.New("流量控制锁已换代")
+		}
+		if readHotspotIfaceName(dir) != iface {
+			return errors.New("热点主接口已改变")
+		}
+		return nil
+	}
+	write.current = current
 	ip, online, liveErr := currentLimitClient(dir, iface, mac)
 	if liveErr != nil && !write.enabled {
 		// 尚未下发任何操作，不能误报回滚失败，也不应走脚本二次变更。
@@ -103,6 +114,9 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		if _, err := rulesStore.writeDeviceLimit(dir, mac, "", down, up, write); err != nil {
 			res.Cause = err.Error()
 			res.PendingRepair = errors.Is(err, errLimitChanged)
+			if current() != nil {
+				res.Precondition = res.Cause
+			}
 			return res
 		}
 		res.OK = true
@@ -151,6 +165,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		res.PendingRepair = true
 		return res
 	}
+	armed := false
 	mid := anyToRuleInt(dm["mark_id"])
 	if mid < 1 || mid > 99 {
 		if !write.enabled {
@@ -167,7 +182,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 			return res
 		}
 		defer func() {
-			if !res.OK && !res.PendingRepair {
+			if !res.OK && (!armed || !res.PendingRepair) && lease.current() {
 				if err := releaseLimitReservation(dir, mac, mid, old, existed); err != nil {
 					res.PendingRepair = true
 					res.CompensateErr = err.Error()
@@ -178,6 +193,22 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		if err != nil || anyToRuleInt(dm["mark_id"]) != mid {
 			return res
 		}
+	}
+	if err := current(); err != nil {
+		res.Precondition = err.Error()
+		return res
+	}
+	extra, err := hasAdditionalLimitLink(dir, iface, idx, ifb, mid)
+	if err != nil {
+		res.Precondition = "未能核对其它下游: " + err.Error()
+		return res
+	}
+	if extra {
+		// 上次多口写入未核验时先交给守护恢复，不能执行另一笔写入覆盖记录。
+		if _, e := os.Lstat(limitRepairPath(dir, mid)); !os.IsNotExist(e) {
+			res.Precondition = "旧限速涉及其他接口或代次，等待逐口恢复"
+		}
+		return res
 	}
 	write.expected = dm
 	// 无 IPv4 的在线设备只使用 MAC/IPv6；旧配置地址可能已被 DHCP 分给其他设备。
@@ -228,18 +259,50 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		}
 	}
 
-	ticket, err := beginLimitRepair(dir, mac, mid)
-	if err == nil {
-		err = ticket.canRetry(iface, idx, ifb, mid)
+	if err := current(); err != nil {
+		res.Precondition = err.Error()
+		return res
 	}
+	ticket, err := beginLimitRepair(dir, mac, mid)
 	if err != nil {
 		res.Precondition = "未更改限速，无法建立恢复记录: " + err.Error()
+		return res
+	}
+	armed = true
+	guard := func() error {
+		if err := current(); err != nil {
+			return err
+		}
+		if i, e := nlResolveIfaceIndexFn(iface); e != nil || i != idx {
+			return errors.New("热点 ifindex 已变化")
+		}
+		if i, _ := nlResolveIfaceIndexFn("ifb0"); i != ifb {
+			return errors.New("上行 ifindex 已变化")
+		}
+		return ticket.check()
+	}
+	write.current = guard
+	lost := func(err error) limitNativeResult {
+		res.OK = false
+		res.PendingRepair = true
+		if res.DownTouched || res.UpTouched {
+			res.CompensateErr = "停止后续写入与补偿: " + err.Error()
+		} else {
+			res.VerifyErr = err.Error()
+		}
+		res.mark("repair", actionStepFailed)
 		return res
 	}
 	fail := func(step string, cause error) limitNativeResult {
 		res.mark(step, actionStepFailed)
 		res.Cause = step + ": " + cause.Error()
+		if err := guard(); err != nil {
+			return lost(err)
+		}
 		limitCompensate(dir, prev, &res, sharedDn)
+		if err := guard(); err != nil {
+			return lost(err)
+		}
 		var fwErr error
 		if limitRootLive(dir, iface, idx) && readHotspotIfaceName(dir) == iface {
 			rMid, keep := deviceActiveMarkInStore(dir, mac)
@@ -255,17 +318,33 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		if errors.Is(cause, errLimitChanged) {
 			res.PendingRepair = true
 		}
+		if res.Compensated && res.Verified && !res.PendingRepair && limitBaselineDrift(prev, dm) {
+			res.PendingRepair = true
+			res.VerifyErr = "已恢复操作前的队列，但原速率与已保存的设置不符"
+		}
+		if err := guard(); err != nil {
+			return lost(err)
+		}
 		ticket.complete(&res)
 		return res
 	}
 
+	if err := guard(); err != nil {
+		return lost(err)
+	}
 	if err := pipeLimitFirewallOnly(dir, iface, mac, ip, mid, write.enabled || sharedDn, blocked); err != nil {
 		return fail(limitStepFirewall, err)
 	}
 	res.mark(limitStepFirewall, actionStepApplied)
+	if err := guard(); err != nil {
+		return lost(err)
+	}
 	res.DownTouched = true
 	if err := applyLimitClass(dir, iface, idx, minor, mark, mask, ip, dnBps, sharedDn, false); err != nil {
 		return fail(limitStepDown, err)
+	}
+	if err := guard(); err != nil {
+		return lost(err)
 	}
 	if prev.ChildBps > 0 {
 		ceil := dnBps
@@ -278,6 +357,9 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 	}
 	res.mark(limitStepDown, actionStepApplied)
 
+	if err := guard(); err != nil {
+		return lost(err)
+	}
 	if !limitRootLive(dir, iface, idx) || readHotspotIfaceName(dir) != iface {
 		return fail(limitStepUp, errors.New("热点接口身份已变化"))
 	}
@@ -286,6 +368,9 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		if err := applyLimitClass(dir, "ifb0", ifb, minor, mark, mask, ip, upBps, sharedUp, true); err != nil {
 			return fail(limitStepUp, err)
 		}
+	}
+	if err := guard(); err != nil {
+		return lost(err)
 	}
 	if prev.UpMode == limitUpModePolice {
 		res.UpTouched, res.PoliceTouched = true, true
@@ -308,12 +393,21 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 			return fail(limitStepUp, err)
 		}
 	}
+	if err := guard(); err != nil {
+		return lost(err)
+	}
 	if err := checkLimitQueues(dir, iface, mac, ip, mid, idx, ifb, dnBps, upBps, sharedDn, sharedUp); err != nil {
 		return fail(limitStepUp, err)
 	}
 	res.mark(limitStepUp, actionStepApplied)
+	if err := guard(); err != nil {
+		return lost(err)
+	}
 	if _, err := rulesStore.writeDeviceLimit(dir, mac, ip, down, up, write); err != nil {
 		return fail("config", err)
+	}
+	if err := guard(); err != nil {
+		return lost(err)
 	}
 	res.Verified, res.OK = true, true
 	res.Detail = nativeLimitAppliedDetail
@@ -332,6 +426,9 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		} else {
 			res.mark("app_limits", actionStepPending)
 		}
+	}
+	if err := guard(); err != nil {
+		return lost(err)
 	}
 	ticket.complete(&res)
 	finish()

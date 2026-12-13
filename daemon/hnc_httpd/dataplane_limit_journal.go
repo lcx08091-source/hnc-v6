@@ -66,15 +66,12 @@ func (t limitRepairTicket) check() error {
 	return nil
 }
 
-// 同设备可立即重试，前提是本次能覆盖旧操作涉及的所有接口。多口或
-// 换代只由能逐口核验现有归属的 tc_manager.sh 恢复。一般写入不扫描目录。
-func (t limitRepairTicket) canRetry(iface string, idx, ifb, mid int) error {
-	if !t.previous {
-		return nil
-	}
-	entries, err := os.ReadDir(filepath.Dir(t.path))
+// 多个下游可能复用同一个设备编号。只在手动或预设同步时检查，发现其他
+// 下游的归属记录时，写入前即交给能逐口核实的 tc_manager.sh。
+func hasAdditionalLimitLink(dir, iface string, idx, ifb, mid int) (bool, error) {
+	entries, err := os.ReadDir(filepath.Join(dir, "run"))
 	if err != nil {
-		return err
+		return false, err
 	}
 	cid := "." + classIDStringForMid(mid)
 	down := fmt.Sprintf("%s.%d%s", iface, idx, cid)
@@ -89,10 +86,10 @@ func (t limitRepairTicket) canRetry(iface string, idx, ifb, mid int) error {
 			if !ok || target == down || prefix == "tc_class_owned_" && ifb > 0 && target == up {
 				continue
 			}
-			return errors.New("旧限速涉及其他接口或代次，等待逐口恢复")
+			return true, nil
 		}
 	}
-	return nil
+	return false, nil
 }
 
 // 仅在期望状态与实际队列均已核验，或原状态已核验恢复后，回收本代记录。

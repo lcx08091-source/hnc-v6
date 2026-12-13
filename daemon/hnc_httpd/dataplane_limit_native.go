@@ -381,3 +381,24 @@ func checkClearedLimit(dir, mac string, t clearTarget, res limitNativeResult) ac
 	}
 	return r
 }
+
+// 回到操作前的实测速率，仍不代表符合用户设置。仅比较已能测量的类，
+// 离线预设、尚未建立的类以及未采样的 police 均不推断为已观测到的差异。
+func limitBaselineDrift(prev limitPrevKernel, dm map[string]any) bool {
+	if anyToRuleBool(dm["limit_pending_sync"]) {
+		return false
+	}
+	differs := func(field string, actual uint64) bool {
+		want, err := mbpsStrToBytesPerSec(anyToRuleString(dm[field]))
+		if err != nil {
+			return true
+		}
+		// 早期规则只有正速率，没有显式开关，与恢复规划器保持一致。
+		if enabled, present := dm["limit_enabled"]; present && !anyToRuleBool(enabled) || want == 0 {
+			want = DefaultHTBRootRateBps
+		}
+		return !limitRateMatch(actual, want)
+	}
+	return prev.DownKnown && prev.DownExisted && differs("down_mbps", prev.DownBps) ||
+		prev.UpKnown && prev.UpExisted && differs("up_mbps", prev.UpBps)
+}

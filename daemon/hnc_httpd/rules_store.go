@@ -1406,6 +1406,7 @@ type limitWrite struct {
 	enabled, pending bool
 	targetUp         string
 	expected         map[string]any
+	current          func() error
 }
 
 func (w limitWrite) matches(dm map[string]any) bool {
@@ -1450,6 +1451,11 @@ func (rs *rulesStoreEngine) writeDeviceLimit(hncDir, mac, ipv4, downMbps, upMbps
 		upMbps = "0"
 	}
 	if shouldDelegateJSONSetStub(hncDir) {
+		if w.current != nil {
+			if err := w.current(); err != nil {
+				return 0, err
+			}
+		}
 		var mid int
 		if limitEnabled {
 			m, err := rs.AllocMarkID(hncDir, mac)
@@ -1486,6 +1492,11 @@ func (rs *rulesStoreEngine) writeDeviceLimit(hncDir, mac, ipv4, downMbps, upMbps
 		dm, _ := getOrEnsureDeviceEntryLocked(root, mac, true)
 		if !w.matches(dm) {
 			return errLimitChanged
+		}
+		if w.current != nil {
+			if err := w.current(); err != nil {
+				return err
+			}
 		}
 		w.setSchedule(dm, false)
 		if limitEnabled {

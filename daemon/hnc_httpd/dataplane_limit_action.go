@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -75,33 +76,69 @@ func scriptLimitError(dir string, rc int, out string) actionResp {
 	return r
 }
 
+// 动作脚本回传的是本次实际写入的槽位。旧版本没有这项时，只有此前
+// 已经存在的槽位可供核对，不能让迟到的失败回执改写另一台设备的目标。
+type scriptLimitIntent struct {
+	down, up, target string
+	mid              int
+	enabled, pending bool
+}
+
+func scriptLimitSlot(out string, before map[string]any) int {
+	old := anyToRuleInt(before["mark_id"])
+	if !strings.Contains(out, "limit_mid=") {
+		return old
+	}
+	value, ok := limitReceiptValue(out, "limit_mid")
+	mid, err := strconv.Atoi(value)
+	if !ok || err != nil || mid < 1 || mid > 99 || strconv.Itoa(mid) != value || old > 0 && mid != old {
+		return -1
+	}
+	return mid
+}
+
+func (w scriptLimitIntent) mismatch(dm map[string]any) error {
+	if w.mid < 0 || w.mid > 0 && anyToRuleInt(dm["mark_id"]) != w.mid {
+		return errLimitChanged
+	}
+	if dm == nil || anyToRuleBool(dm["limit_enabled"]) != w.enabled || anyToRuleBool(dm["limit_pending_sync"]) != w.pending {
+		return fmt.Errorf("脚本限速保存状态与请求不一致")
+	}
+	for key, want := range map[string]string{"down_mbps": w.down, "up_mbps": w.up, "limit_target_up_mbps": w.target} {
+		got, e1 := mbpsStrToBytesPerSec(anyToRuleString(dm[key]))
+		expected, e2 := mbpsStrToBytesPerSec(want)
+		if e1 != nil || e2 != nil || got != expected {
+			return fmt.Errorf("脚本限速字段 %s 与请求不一致", key)
+		}
+	}
+	return nil
+}
+
 // 脚本持久化后读回出现分歧，仅撤销仍与该请求相符的限速字段。
 // 保留其它规则、后来写入的用户意图和 mark_id，供完整恢复定位残留。
-func repairScriptLimit(dir, mac string, before map[string]any, down, up string, enabled bool, r actionResp) actionResp {
-	unlock, err := acquireNativeDataplaneLock(dir, "limit_recheck")
+func repairScriptLimit(dir, mac string, before map[string]any, want scriptLimitIntent, r actionResp) actionResp {
+	lease, err := acquireNativeDataplaneLease(dir, "limit_recheck")
 	if err == nil {
-		defer unlock()
+		defer lease.release()
 		err = rulesStore.Mutate(dir, func(root map[string]any) error {
-			dm, found := getOrEnsureDeviceEntryLocked(root, mac, false)
-			if !found {
-				return nil
-			}
-			if anyToRuleBool(dm["limit_enabled"]) != enabled {
-				return nil
-			}
-			if anyToRuleInt(before["mark_id"]) > 0 && anyToRuleInt(dm["mark_id"]) != anyToRuleInt(before["mark_id"]) {
+			if !lease.current() {
 				return errLimitChanged
 			}
-			for field, v := range map[string]string{"down_mbps": down, "up_mbps": up} {
-				old, err := mbpsStrToBytesPerSec(anyToRuleString(dm[field]))
-				want, e := mbpsStrToBytesPerSec(v)
-				if err != nil || e != nil || old != want {
-					return nil
-				}
+			dm, _, e := inspectDeviceSlots(root, mac)
+			if e != nil {
+				return e
+			}
+			// 配置不再等于本次写入的完整结果时，只请求按最新意图恢复。
+			if want.mid <= 0 || want.mismatch(dm) != nil {
+				return errLimitChanged
 			}
 			// 先记录受影响的槽位，再回写原配置。规则未启用时普通重放不会清掉残留队列。
-			if _, err := beginLimitRepair(dir, mac, anyToRuleInt(dm["mark_id"])); err != nil {
+			ticket, err := beginLimitRepair(dir, mac, want.mid)
+			if err != nil {
 				return err
+			}
+			if !lease.current() || ticket.previous {
+				return errLimitChanged
 			}
 			for _, key := range []string{"limit_enabled", "down_mbps", "up_mbps", "limit_target_up_mbps", "limit_pending_sync"} {
 				if old, ok := before[key]; ok {
@@ -119,28 +156,34 @@ func repairScriptLimit(dir, mac string, before map[string]any, down, up string, 
 	}
 	if err := markLimitRepair(dir); err != nil {
 		r.Detail += "; 恢复标记失败: " + err.Error()
+		return r.withStep("repair", actionStepFailed)
 	}
 	return r.withStep("repair", actionStepPending)
 }
 
 // 只解析动作脚本独立的 ok 回执行；重复、冲突、子串或其他日志中的字段不能证明生效。
-func limitReceipt(out, key, value string) bool {
-	count := 0
+func limitReceiptValue(out, key string) (string, bool) {
+	var found string
+	count, receipts := 0, 0
 	for _, line := range strings.Split(out, "\n") {
 		fs := strings.Fields(line)
-		if len(fs) < 2 || fs[0] != "ok" {
+		if len(fs) == 0 || fs[0] != "ok" {
 			continue
 		}
+		receipts++
 		for _, f := range fs[1:] {
 			if k, v, ok := strings.Cut(f, "="); ok && k == key {
-				if v != value {
-					return false
-				}
+				found = v
 				count++
 			}
 		}
 	}
-	return count == 1
+	return found, receipts == 1 && count == 1
+}
+
+func limitReceipt(out, key, value string) bool {
+	got, ok := limitReceiptValue(out, key)
+	return ok && got == value
 }
 
 func scriptSetLimit(dir, mac, down, up, targetUp string, wantDown, wantUp, blocked bool, expected map[string]any) actionResp {
@@ -172,12 +215,12 @@ func scriptSetLimit(dir, mac, down, up, targetUp string, wantDown, wantUp, block
 	if blocked && !wantDown {
 		ok, why = false, "单上行请求未生效"
 	}
+	intent := scriptLimitIntent{mid: scriptLimitSlot(out, prev), down: down, up: up, enabled: true, pending: pending}
+	if blocked {
+		intent.target = targetUp
+	}
 	if ok {
-		wantTarget := "0"
-		if blocked {
-			wantTarget = targetUp
-		}
-		if err := checkScriptLimitStored(dir, mac, down, up, wantTarget, true, pending); err != nil {
+		if err := checkScriptLimitStored(dir, mac, intent); err != nil {
 			ok, why = false, err.Error()
 		}
 	}
@@ -185,7 +228,7 @@ func scriptSetLimit(dir, mac, down, up, targetUp string, wantDown, wantUp, block
 		r := actionResp{Error: "verify failed", Status: actionStatusPartial,
 			Detail: "shell apply reported success but kernel readback disagrees: " + why,
 			Steps:  map[string]string{"down": actionStepFailed, "up": actionStepFailed}}
-		return repairScriptLimit(dir, mac, prev, down, up, true, r)
+		return repairScriptLimit(dir, mac, prev, intent, r)
 	}
 	if pending {
 		return ruleSetOKResp(nativeLimitPresetDetail, wantDown, wantUp, blocked)
@@ -214,6 +257,7 @@ func scriptClearLimit(dir, mac string) actionResp {
 	if rc != 0 {
 		return scriptLimitError(dir, rc, out)
 	}
+	intent := scriptLimitIntent{mid: scriptLimitSlot(out, prev)}
 	r := checkClearedLimit(dir, mac, target, limitNativeResult{})
 	verified := limitReceipt(out, "limit_verified", "1")
 	if r.OK && !verified && (r.Steps[limitStepDown] == actionStepUnknown || r.Steps[limitStepUp] == actionStepUnknown) {
@@ -221,7 +265,7 @@ func scriptClearLimit(dir, mac string) actionResp {
 		r.Error, r.Status = "verify failed", actionStatusPartial
 	}
 	if r.OK && (verified || len(prev) > 0) {
-		if err := checkScriptLimitStored(dir, mac, "0", "0", "0", false, false); err != nil {
+		if err := checkScriptLimitStored(dir, mac, intent); err != nil {
 			r = actionResp{Error: "verify failed", Detail: err.Error(), Status: actionStatusPartial}
 		} else if !verified && (target.iface == "" || target.mid < 1 || target.mid > 99) {
 			r = r.withStep(limitStepDown, actionStepNotApplicable).withStep(limitStepUp, actionStepNotApplicable)
@@ -231,7 +275,7 @@ func scriptClearLimit(dir, mac string) actionResp {
 		}
 	}
 	if !r.OK {
-		return repairScriptLimit(dir, mac, prev, "0", "0", false, r)
+		return repairScriptLimit(dir, mac, prev, intent, r)
 	}
 	if limitReceipt(out, "app_limits_pending", "1") {
 		r = r.withStep("app_limits", actionStepPending)
@@ -239,20 +283,10 @@ func scriptClearLimit(dir, mac string) actionResp {
 	return r
 }
 
-func checkScriptLimitStored(dir, mac, down, up, target string, enabled, pending bool) error {
-	dm, found, err := rulesStore.limitDeviceAndSlot(dir, mac)
+func checkScriptLimitStored(dir, mac string, want scriptLimitIntent) error {
+	dm, _, err := rulesStore.limitDeviceAndSlot(dir, mac)
 	if err != nil {
 		return err
 	}
-	if !found || anyToRuleBool(dm["limit_enabled"]) != enabled || anyToRuleBool(dm["limit_pending_sync"]) != pending {
-		return fmt.Errorf("脚本限速保存状态与请求不一致")
-	}
-	for key, want := range map[string]string{"down_mbps": down, "up_mbps": up, "limit_target_up_mbps": target} {
-		got, e1 := mbpsStrToBytesPerSec(anyToRuleString(dm[key]))
-		expected, e2 := mbpsStrToBytesPerSec(want)
-		if e1 != nil || e2 != nil || got != expected {
-			return fmt.Errorf("脚本限速字段 %s 与请求不一致", key)
-		}
-	}
-	return nil
+	return want.mismatch(dm)
 }

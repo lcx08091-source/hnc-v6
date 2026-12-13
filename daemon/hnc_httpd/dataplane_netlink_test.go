@@ -1317,6 +1317,7 @@ func TestRC10NativeRuleSetPresetRollback19eXXAndBlacklistSync(t *testing.T) {
 	// 4. 当设备持有单应用限速且内核已存在 1:9eXX 默认兜底子类时, tryNativeRuleClear 同步将 1:9eXX ceil 恢复至 1000mbit 并写 app_limit.dirty
 	mid5 := anyToRuleInt(dmSynced["mark_id"])
 	defID := fmt.Sprintf("1:%x", v6AppLimitDefBase+uint16(mid5))
+	mockLimitChild620(t, mid5)
 	_ = os.WriteFile(filepath.Join(dir, "data", "app_limits.json"),
 		[]byte(`{"version":1,"items":[{"mac":"aa:bb:cc:dd:ee:05","app_id":"bilibili","down_mbps":4}]}`), 0o644)
 	nlUpsertDevHTBFn = k.upsert

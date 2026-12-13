@@ -2700,23 +2700,51 @@ func limitDefaultChildRate(dir, iface, mac string, idx int, minor uint16, mid in
 		stateFileHasDevClass(filepath.Join(dir, "run", "app_qos.state"), iface, classIDStringForMid(mid)) {
 		return 0, nil
 	}
+	return readLimitDefaultChild(idx, minor, mid)
+}
+
+// 1:9eXX 的编号和原速率不足以证明当前归属。写入、补偿和最终核验都要
+// 重新核对父类以及对应的兜底分类器，包括无需调整速率的情况。
+func readLimitDefaultChild(idx int, minor uint16, mid int) (uint64, error) {
 	classes, err := nlDumpClassesForRuleFn(idx)
 	if err != nil {
 		return 0, err
 	}
-	if len(classes) == 0 {
-		return 0, errors.New("default child: missing HTB tree")
+	if _, ok := classes["1:1"]; !ok {
+		return 0, errors.New("应用队列缺失 HTB 根类")
 	}
-	id := fmt.Sprintf("1:%x", v6AppLimitDefBase+uint16(mid))
+	childMinor := v6AppLimitDefBase + uint16(mid)
+	childID := rtnlHtbRootMaj | uint32(childMinor)
+	parent := rtnlHtbRootMaj | uint32(minor)
+	id := fmt.Sprintf("1:%x", childMinor)
 	child, ok := classes[id]
 	if !ok {
 		return 0, nil
 	}
-	if child.ParentRaw != 0 && child.ParentRaw != rtnlHtbRootMaj|uint32(minor) {
-		return 0, fmt.Errorf("%s: incorrect parent", id)
+	if child.HandleRaw != childID || child.ParentRaw != parent || child.CeilBps == 0 {
+		return 0, fmt.Errorf("%s: 应用兜底子类的句柄、父类或速率无效", id)
 	}
-	if child.CeilBps == 0 {
-		return 0, fmt.Errorf("%s: missing ceil", id)
+	fd, err := nlOpenRuleSocketFn()
+	if err != nil {
+		return 0, err
+	}
+	defer nlCloseSocket(fd)
+	filters, err := nlBatchDumpFiltersFn(fd, idx, parent)
+	if err != nil {
+		return 0, err
+	}
+	found := false
+	for _, f := range filters {
+		if f.classID != childID {
+			continue
+		}
+		if !matchesAppChild(mid, childMinor, f) {
+			return 0, fmt.Errorf("%s: 应用兜底分类器签名冲突", id)
+		}
+		found = true
+	}
+	if !found {
+		return 0, fmt.Errorf("%s: 无法核实应用兜底分类器", id)
 	}
 	return child.CeilBps, nil
 }
@@ -2727,11 +2755,11 @@ func syncLimitDefaultChild(idx int, minor uint16, mid int, ceil uint64) error {
 		return errors.New("default child: invalid parameters")
 	}
 	defMinor := v6AppLimitDefBase + uint16(mid)
-	rate, exists, err := nlReadDeviceClassRate(idx, defMinor)
+	rate, err := readLimitDefaultChild(idx, minor, mid)
 	if err != nil {
 		return err
 	}
-	if !exists {
+	if rate == 0 {
 		return fmt.Errorf("class 1:%x missing", defMinor)
 	}
 	if rate == ceil {
@@ -2748,7 +2776,14 @@ func syncLimitDefaultChild(idx int, minor uint16, mid int, ceil uint64) error {
 	if err := nlSendSingleRtnlAckFn(fd, msg, seq); err != nil {
 		return fmt.Errorf("class 1:%x: %w", defMinor, err)
 	}
-	return nlVerifyDeviceClass(idx, defMinor, true, ceil)
+	actual, err := readLimitDefaultChild(idx, minor, mid)
+	if err != nil {
+		return err
+	}
+	if !limitRateMatch(actual, ceil) {
+		return fmt.Errorf("class 1:%x: ceil=%d want=%d", defMinor, actual, ceil)
+	}
+	return nil
 }
 
 func isDeviceCurrentlyOnlineForLimit(hncDir, iface, mac string) (string, bool) {

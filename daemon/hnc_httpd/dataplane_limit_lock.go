@@ -249,8 +249,22 @@ func finishReclaimedTC(l pinnedDPLock, stale string) bool {
 // 原生变更与 tc_manager/app_qos/app_limits 共享 pid op epoch 协议。
 // 活进程不因执行耗时超过旧租期而丢锁；锁等待与同进程排队合计最多约 3 秒。
 func acquireNativeDataplaneLock(dir, op string) (func(), error) {
+	lease, err := acquireNativeDataplaneLease(dir, op)
+	if err != nil {
+		return nil, err
+	}
+	return lease.release, nil
+}
+
+// 多阶段写入核对目录代次和持有者。某个环节失去锁后，旧事务不能再改下一跳或回滚新写者。
+type nativeDPLease struct {
+	current func() bool
+	release func()
+}
+
+func acquireNativeDataplaneLease(dir, op string) (*nativeDPLease, error) {
 	if strings.TrimSpace(dir) == "" {
-		return func() {}, nil
+		return &nativeDPLease{current: func() bool { return true }, release: func() {}}, nil
 	}
 	if strings.TrimSpace(op) == "" {
 		op = "native_dp"
@@ -322,11 +336,17 @@ func acquireNativeDataplaneLock(dir, op string) (func(), error) {
 			continue
 		}
 		acquired = true
-		return sync.OnceFunc(func() {
-			l.release(line)
-			l.Close()
-			nativeDPLockMu.Unlock()
-		}), nil
+		return &nativeDPLease{
+			current: func() bool {
+				got, err := l.readOwner("owner")
+				return err == nil && got == line && l.current()
+			},
+			release: sync.OnceFunc(func() {
+				l.release(line)
+				l.Close()
+				nativeDPLockMu.Unlock()
+			}),
+		}, nil
 	}
 	return nil, busy
 }

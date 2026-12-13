@@ -169,7 +169,7 @@ func TestLimitRepair620Recheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	hnc08Seed(t, dir, "11", "3")
-	r := repairScriptLimit(dir, hnc08MAC, before, "11", "3", true, actionResp{Error: "verify failed", Status: actionStatusPartial})
+	r := repairScriptLimit(dir, hnc08MAC, before, scriptLimitIntent{mid: 9, down: "11", up: "3", enabled: true}, actionResp{Error: "verify failed", Status: actionStatusPartial})
 	if r.OK || r.Status != actionStatusPartial {
 		t.Fatal(r)
 	}
@@ -180,7 +180,7 @@ func TestLimitRepair620Recheck(t *testing.T) {
 		t.Fatalf("没有恢复记录 %q %v", raw, err)
 	}
 	hnc08Seed(t, dir, "32", "4")
-	repairScriptLimit(dir, hnc08MAC, before, "11", "3", true, actionResp{Error: "verify failed", Status: actionStatusPartial})
+	repairScriptLimit(dir, hnc08MAC, before, scriptLimitIntent{mid: 9, down: "11", up: "3", enabled: true}, actionResp{Error: "verify failed", Status: actionStatusPartial})
 	if d, u := hnc08Cfg(t, dir); d != "32" || u != "4" {
 		t.Fatal(d, u)
 	}
