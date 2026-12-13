@@ -337,3 +337,35 @@ func TestUsageSessionInference620(t *testing.T) {
 		t.Errorf("上个热点的推断仍影响新连接，旧应用 %d，未识别 %d", got, usageSum620(t, appUnknownID))
 	}
 }
+
+func TestUsageSessionChangedOwnerCounterGap620(t *testing.T) {
+	for _, c := range []struct {
+		dst           string
+		first, second uint64
+	}{
+		{"192.168.100.12", 13, 25}, // 新局域网连接直接计量。
+		{usageTarget, 0, 38},       // 新公网连接按原语义暂缓一轮，随后补记 13。
+	} {
+		t.Run(c.dst, func(t *testing.T) {
+			dir, s, now, _ := usageSessionFixture(t)
+			writeFileT(t, filepath.Join(dir, "data/devices.json"), fmt.Sprintf(`{"%s":{"ip":"%s","online":true,"last_seen":%d}}`, period620Old, usageIP, time.Now().Unix()))
+			for i := 1; i <= 2; i++ {
+				ctState.mu.Lock()
+				ctState.snap = &ctSnapshot{at: time.Now(), readable: true, acct: true, entries: []ctEntry{
+					{Src: usageIP, Dst: usageTarget, Proto: "tcp", Sport: 1000, Dport: 443},
+					{Src: usageIP, Dst: usageOther, Proto: "tcp", Sport: 1001, Dport: 443, Acct: true},
+				}}
+				ctState.mu.Unlock()
+				if got := s.appUsageTick(now.Add(time.Duration(i) * 10 * time.Second)); got != 0 {
+					t.Errorf("换主缺计数时提前记入 %d", got)
+				}
+			}
+			// 老连接只重建基线，不影响新端口的 13 字节。
+			got := usageFeed620(t, dir, s, now.Add(30*time.Second), usageCT620(usageTarget, 1000, 1050)+usageCT620(c.dst, 1002, 13))
+			next := usageFeed620(t, dir, s, now.Add(40*time.Second), usageCT620(usageTarget, 1000, 1070)+usageCT620(c.dst, 1002, 18))
+			if got != c.first || next != c.second {
+				t.Errorf("换主与缺计数重叠时不应全额重计，期望 %d/%d，实际 %d/%d", c.first, c.second, got, next)
+			}
+		})
+	}
+}
