@@ -571,12 +571,12 @@ func TestWave4ControlplaneRC6_ExportNoSymlinkOrphanTmpAndDeviceRename(t *testing
 
 	rebindArgLog := filepath.Join(dir, "run", "rebind_arg.txt")
 	rebindScript := filepath.Join(dir, "bin", "dpi_rebind.sh")
-	_ = os.WriteFile(rebindScript, []byte("#!/system/bin/sh\nprintf '%s' \"$1\" > \""+rebindArgLog+"\"\n"), 0o755)
+	_ = os.WriteFile(rebindScript, []byte("#!/system/bin/sh\nprintf '%s %s' \"$1\" \"$2\" > \""+rebindArgLog+"\"\n"), 0o755)
 	_ = os.WriteFile(filepath.Join(dir, "run", "hotspot_iface"), []byte("wlan2\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "run", "hnc_state"), []byte("IDLE\n"), 0o644)
 	triggerDPIRulesRebind(dir)
-	if gotArg, err := os.ReadFile(rebindArgLog); err != nil || string(gotArg) != "auto" {
-		t.Fatalf("triggerDPIRulesRebind in IDLE expected 'auto', got %q (err=%v)", string(gotArg), err)
+	if gotArg, err := os.ReadFile(rebindArgLog); err != nil || string(gotArg) != "--rules-reload auto" {
+		t.Fatalf("triggerDPIRulesRebind in IDLE expected '--rules-reload auto', got %q (err=%v)", string(gotArg), err)
 	}
 
 	// 3. C081: validDeviceName UTF-8 校验与缓存主动失效
@@ -719,7 +719,7 @@ func TestWave4ControlplaneRC7_JSONHealth512KBStandbyMergeBillingShaper(t *testin
 		t.Fatalf("GET /api/dpi_rules >1KB export failed: code=%d body=%s", expRec.Code, expRec.Body.String())
 	}
 
-	postBody := `{"rules":"{\"rules\":[{\"id\":\"u1\"}]}","merge":true}`
+	postBody := `{"rules":"{\"rules\":[{\"id\":\"u1\",\"domains\":[\"u1.example\"]}]}","merge":true}`
 	impReq := httptest.NewRequest(http.MethodPost, "/api/dpi_rules", strings.NewReader(postBody))
 	impReq.RemoteAddr = "127.0.0.1:42001"
 	impReq.Header.Set("Content-Type", "application/json")

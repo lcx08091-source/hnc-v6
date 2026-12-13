@@ -24,6 +24,9 @@ package output
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -31,6 +34,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 const (
@@ -226,6 +230,51 @@ type externalGT struct {
 	PacketsObserved int    `json:"packets_observed"`
 }
 
+// ValidateRuleSubset 与常驻进程共用解析器和编译器。元说明、行为观察等
+// 无匹配器的条目允许跟随正式规则，但不能拿空包替换现有规则。
+func ValidateRuleSubset(raw []byte) error {
+	if len(raw) == 0 || len(raw) > externalRulesSubsetMaxBytes {
+		return errors.New("规则文件必须非空且不超过 1 MiB")
+	}
+	var subset externalRuleFile
+	if err := json.Unmarshal(raw, &subset); err != nil {
+		return fmt.Errorf("规则格式无效: %w", err)
+	}
+	if len(subset.Rules) == 0 || len(compileExternalRules(subset.Rules)) == 0 {
+		return errors.New("没有可识别应用的有效规则")
+	}
+	return nil
+}
+
+// CheckRuleFile 给离线导入命令使用，与运行期加载共用大小、文件类型和编译约束。
+func CheckRuleFile(path string) error {
+	raw, err := readRuleSubset(path)
+	if err != nil {
+		return err
+	}
+	return ValidateRuleSubset(raw)
+}
+
+func readRuleSubset(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > externalRulesSubsetMaxBytes {
+		return nil, errors.New("需要不超过 1 MiB 的普通规则文件")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, externalRulesSubsetMaxBytes+1))
+	if len(data) > externalRulesSubsetMaxBytes {
+		return nil, errors.New("规则文件超过 1 MiB")
+	}
+	return data, err
+}
+
 // loadedRules is the compiled rule set + a version tag for telemetry.
 type loadedRules struct {
 	seq     uint64
@@ -372,7 +421,7 @@ func loadL3RulesFromDir() (loadedRules, bool) {
 		usableFiles  int
 	)
 	for _, f := range readable {
-		b, err := os.ReadFile(f)
+		b, err := readRuleSubset(f)
 		if err != nil || len(b) == 0 {
 			log.Printf("WARN dpi_rules.d: read %s err=%v (skipping subset)", f, err)
 			continue
@@ -450,6 +499,11 @@ func compileExternalRules(in []externalRule) []l3Rule {
 			name = strings.TrimSpace(r.App)
 		}
 		cat := normalizeCategory(r.Category)
+		// 早期用户导入和在线包支持仅指定 id、app、domains。
+		// 缺失类别时归入 other，已显式提供的非法类别仍然拒绝。
+		if r.Category == "" && cat == "" {
+			cat = "other"
+		}
 		if id == "" || cat == "" {
 			continue
 		}

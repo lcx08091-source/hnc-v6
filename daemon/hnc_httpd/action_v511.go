@@ -35,6 +35,7 @@ import (
 	"unicode/utf8"
 
 	"hnc.io/dpid/nlroute"
+	"hnc.io/dpid/output"
 	"hnc.io/dpid/procfind" // v5.26 T3: 进程检测唯一权威
 
 	"hnc.io/dpid/runfs"
@@ -302,37 +303,19 @@ func actionDPIRulesReset(hncDir string) actionResp {
 	return actionResp{OK: true, Detail: lastLine(out)}
 }
 
-// hasFakeDPIRulesUpdateStub 判断是否为特定脚本测试桩环境(如 simTestEnv 生成的探针脚本):
-// 生产脚本含特定签名注释, 一律走纯 Go 主路径; 仅当存在自定义假脚本桩时回退调用脚本。
-func hasFakeDPIRulesUpdateStub(hncDir string) bool {
-	p := filepath.Join(hncDir, "bin", "dpi_rules_update.sh")
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return false
-	}
-	return !bytes.Contains(b, []byte("dpi_rules_update.sh — DPI"))
+func actionDPIRulesUpdate(hncDir string, p map[string]string) actionResp {
+	return actionDPIRulesUpdateContext(context.Background(), hncDir, p)
 }
 
-func actionDPIRulesUpdate(hncDir string, p map[string]string) actionResp {
+func actionDPIRulesUpdateContext(ctx context.Context, hncDir string, p map[string]string) actionResp {
 	mode := p["mode"]
-	flag := map[string]string{"check": "--check", "install": "--install"}[mode]
-	if flag == "" {
+	if mode != "check" && mode != "install" {
 		return actionResp{OK: false, Error: "bad params", Detail: "mode must be check/install"}
 	}
-	if hasFakeDPIRulesUpdateStub(hncDir) {
-		rc, out := runBin(hncDir, "dpi_rules_update.sh", flag)
-		out = strings.TrimSpace(out)
-		if rc != 0 {
-			return actionResp{OK: false, Error: "update failed", Detail: lastLine(out)}
-		}
-		if flag == "--check" {
-			if i := strings.LastIndex(out, "{"); i >= 0 && json.Valid([]byte(out[i:])) {
-				out = out[i:]
-			}
-		}
-		return actionResp{OK: true, Detail: out}
+	out, err := dpiRulesUpdateNative(ctx, hncDir, mode)
+	if errors.Is(err, errDPIRulesBusy) {
+		return actionResp{Error: "conflict", Detail: err.Error()}
 	}
-	out, err := dpiRulesUpdateNative(hncDir, mode)
 	if err != nil {
 		dpiRulesUpdateLog(hncDir, "ERR: "+err.Error())
 		return actionResp{OK: false, Error: "update failed", Detail: lastLine(err.Error())}
@@ -412,11 +395,11 @@ func dpiRulesClient() *http.Client {
 	}
 }
 
-func dpiRulesFetchBytes(rawURL string, accept string, timeout time.Duration, maxBytes int64) ([]byte, error) {
+func dpiRulesFetchBytes(requestCtx context.Context, rawURL string, accept string, timeout time.Duration, maxBytes int64) ([]byte, error) {
 	if err := dpiRulesValidateURL(rawURL); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(requestCtx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -426,7 +409,9 @@ func dpiRulesFetchBytes(rawURL string, accept string, timeout time.Duration, max
 	if accept != "" {
 		req.Header.Set("Accept", accept)
 	}
-	resp, err := dpiRulesClient().Do(req)
+	client := dpiRulesClient()
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
@@ -455,18 +440,15 @@ type dpiReleaseMeta struct {
 	} `json:"assets"`
 }
 
-func dpiRulesCurrentVersion(hncDir string) string {
-	b, err := os.ReadFile(filepath.Join(hncDir, "etc", "dpi_rules_online.version"))
+func dpiRulesUpdateNative(requestCtx context.Context, hncDir, mode string) (string, error) {
+	// 下载、校验共用总时限，留出保存与响应时间，避免在 HTTP 写超时后继续提交。
+	ctx, cancel := context.WithTimeout(requestCtx, 50*time.Second)
+	defer cancel()
+	release, err := tryDPIRulesUpdateLock(hncDir)
 	if err != nil {
-		return "builtin"
+		return "", err
 	}
-	if v := strings.TrimSpace(string(b)); v != "" {
-		return v
-	}
-	return "builtin"
-}
-
-func dpiRulesUpdateNative(hncDir, mode string) (string, error) {
+	defer release()
 	apiURL := strings.TrimSpace(dpiRulesReleaseURL)
 	if apiURL == "" {
 		repo := strings.TrimSpace(os.Getenv("HNC_RULES_REPO"))
@@ -477,7 +459,7 @@ func dpiRulesUpdateNative(hncDir, mode string) (string, error) {
 	}
 
 	curVer := dpiRulesCurrentVersion(hncDir)
-	metaRaw, err := dpiRulesFetchBytes(apiURL, "application/vnd.github+json", 30*time.Second, dpiRulesMaxReleaseBytes)
+	metaRaw, err := dpiRulesFetchBytes(ctx, apiURL, "application/vnd.github+json", 30*time.Second, dpiRulesMaxReleaseBytes)
 	if err != nil {
 		return "", fmt.Errorf("cannot fetch release metadata: %w", err)
 	}
@@ -497,7 +479,7 @@ func dpiRulesUpdateNative(hncDir, mode string) (string, error) {
 
 	if mode == "check" {
 		avail := "no"
-		if !dpiRulesVersionMatches(curVer, remoteVer) {
+		if !dpiRulesVersionMatches(curVer, remoteVer) && !dpiRulesWouldDowngrade(hncDir, curVer, remoteVer) {
 			avail = "yes"
 		}
 		b, _ := json.Marshal(map[string]string{
@@ -508,7 +490,13 @@ func dpiRulesUpdateNative(hncDir, mode string) (string, error) {
 		return string(b), nil
 	}
 
+	if dpiRulesWouldDowngrade(hncDir, curVer, remoteVer) {
+		return "", fmt.Errorf("远端规则 %s 早于当前版本，已保留原规则", remoteVer)
+	}
 	if dpiRulesVersionMatches(curVer, remoteVer) {
+		if err := triggerDPIRulesRebind(hncDir); err != nil {
+			return "", err
+		}
 		return "ok: rules already at " + curVer, nil
 	}
 
@@ -529,7 +517,7 @@ func dpiRulesUpdateNative(hncDir, mode string) (string, error) {
 		return "", fmt.Errorf("release %s has no dpi-rules.zip.sha256 attachment", remoteVer)
 	}
 
-	shaRaw, err := dpiRulesFetchBytes(shaURL, "", 30*time.Second, dpiRulesMaxSHABytes)
+	shaRaw, err := dpiRulesFetchBytes(ctx, shaURL, "", 30*time.Second, dpiRulesMaxSHABytes)
 	if err != nil {
 		return "", fmt.Errorf("download sha256 failed: %w", err)
 	}
@@ -539,7 +527,7 @@ func dpiRulesUpdateNative(hncDir, mode string) (string, error) {
 	}
 	expectSHA := strings.ToLower(fields[0])
 
-	zipRaw, err := dpiRulesFetchBytes(dlURL, "", 90*time.Second, dpiRulesMaxZipBytes)
+	zipRaw, err := dpiRulesFetchBytes(ctx, dlURL, "", 90*time.Second, dpiRulesMaxZipBytes)
 	if err != nil {
 		return "", fmt.Errorf("download zip failed: %w", err)
 	}
@@ -553,21 +541,45 @@ func dpiRulesUpdateNative(hncDir, mode string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	newVer, err := validateOnlineDPIRulesJSON(ruleBytes, remoteVer)
+	newVer, err := validateOnlineDPIRulesJSON(ruleBytes, "")
 	if err != nil {
 		return "", err
 	}
+	// 保留早期独立日期版本。使用模块版本的正式包须与发布标签相符。
+	if (strings.HasPrefix(newVer, "rules-v") || strings.HasPrefix(newVer, "v")) &&
+		!dpiRulesVersionMatches(newVer, remoteVer) {
+		return "", fmt.Errorf("规则包版本 %s 与发布版本 %s 不符", newVer, remoteVer)
+	}
 
-	dstDir := filepath.Join(hncDir, "etc", "dpi_rules.d")
-	if err := os.MkdirAll(dstDir, 0o755); err != nil {
-		return "", fmt.Errorf("mkdir dpi_rules.d failed: %w", err)
+	// 早期规则没有内嵌版本，落盘时补上，避免只看版本标记误判为最新。
+	if newVer == "" {
+		newVer = remoteVer
+		var doc map[string]json.RawMessage
+		if err := json.Unmarshal(ruleBytes, &doc); err != nil {
+			return "", err
+		}
+		doc["rules_version"], err = json.Marshal(newVer)
+		if err != nil {
+			return "", err
+		}
+		ruleBytes, err = json.Marshal(doc)
+		if err != nil {
+			return "", err
+		}
+		if len(ruleBytes) > dpiRulesMaxJSONBytes {
+			return "", errors.New("规则补齐版本后超过 1 MiB")
+		}
 	}
-	if err := writeFileAtomic(filepath.Join(dstDir, "97-online-update.json"), ruleBytes); err != nil {
-		return "", fmt.Errorf("install rules failed: %w", err)
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
-	_ = writeFileAtomic(filepath.Join(hncDir, "etc", "dpi_rules_online.version"), []byte(newVer))
+	if err := installDPIRules(ctx, hncDir, ruleBytes, newVer); err != nil {
+		return "", err
+	}
 	dpiRulesUpdateLog(hncDir, "installed rules version "+newVer)
-	triggerDPIRulesRebind(hncDir)
+	if err := triggerDPIRulesRebind(hncDir); err != nil {
+		return "", err
+	}
 	return fmt.Sprintf("ok: rules updated to %s (installed as 97-online-update)", newVer), nil
 }
 
@@ -653,6 +665,9 @@ func validateOnlineDPIRulesJSON(raw []byte, fallbackVer string) (string, error) 
 	if err := json.Unmarshal(trimmed, &doc); err != nil || doc.Rules == nil {
 		return "", errors.New("downloaded rules missing top-level rules array")
 	}
+	if err := output.ValidateRuleSubset(trimmed); err != nil {
+		return "", err
+	}
 	if strings.ContainsAny(doc.RulesVersion, "\r\n") {
 		return "", errors.New("invalid rules_version in downloaded rules")
 	}
@@ -671,10 +686,14 @@ func validateOnlineDPIRulesJSON(raw []byte, fallbackVer string) (string, error) 
 	return ver, nil
 }
 
-func triggerDPIRulesRebind(hncDir string) {
+func triggerDPIRulesRebind(hncDir string) error {
 	rebindScript := filepath.Join(hncDir, "bin", "dpi_rebind.sh")
-	if st, err := os.Stat(rebindScript); err != nil || st.IsDir() {
-		return
+	if st, err := os.Lstat(rebindScript); err != nil || !st.Mode().IsRegular() {
+		// 工具不完整时仍可直接触发已有 inotify 通道。
+		if err := writeFileAtomic(filepath.Join(hncDir, "run", "dpi_rules.reload"), []byte(strconv.FormatInt(time.Now().UnixNano(), 10)+"\n")); err != nil {
+			return fmt.Errorf("规则已保存，热加载通知失败: %w", err)
+		}
+		return nil
 	}
 	explicitIdle := false
 	if sb, err := os.ReadFile(filepath.Join(hncDir, "run", "hnc_state")); err == nil {
@@ -698,7 +717,10 @@ func triggerDPIRulesRebind(hncDir string) {
 			}
 		}
 	}
-	_, _ = runBin(hncDir, "dpi_rebind.sh", iface)
+	if rc, out := runBin(hncDir, "dpi_rebind.sh", "--rules-reload", iface); rc != 0 {
+		return fmt.Errorf("规则已保存，热加载通知失败 (rc=%d): %s", rc, lastLine(out))
+	}
+	return nil
 }
 
 type dpiMergeBool bool
@@ -735,7 +757,7 @@ func (s *server) apiDPIRules(w http.ResponseWriter, r *http.Request) {
 		}
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil {
+		if err := dec.Decode(&req); err != nil || dec.Decode(new(json.RawMessage)) != io.EOF {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "bad json"})
 			return
 		}
@@ -749,6 +771,10 @@ func (s *server) apiDPIRules(w http.ResponseWriter, r *http.Request) {
 		}
 		if json.Unmarshal(body, &probe) != nil || probe.Rules == nil {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "missing top-level rules array"})
+			return
+		}
+		if err := output.ValidateRuleSubset(body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid rules", "detail": err.Error()})
 			return
 		}
 		runDir := filepath.Join(s.hncDir, "run")

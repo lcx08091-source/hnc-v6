@@ -611,8 +611,16 @@ func main() {
 
 	cfgPath := flag.String("config", defaultConfigPath, "path to dpi_config.json")
 	showVer := flag.Bool("version", false, "print version and exit")
+	checkRules := flag.String("check-rules", "", "仅校验规则文件并退出")
 	flag.Parse()
 
+	if *checkRules != "" {
+		if err := output.CheckRuleFile(*checkRules); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *showVer {
 		resolveDpidVersion(filepath.Dir(filepath.Dir(filepath.Clean(*cfgPath))))
 		fmt.Println("hnc_dpid", version)

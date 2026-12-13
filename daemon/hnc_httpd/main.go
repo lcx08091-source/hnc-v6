@@ -42,6 +42,7 @@ var (
 	flagHNCDir       = flag.String("hnc-dir", "/data/local/hnc", "HNC installation root")
 	flagNoTLS        = flag.Bool("no-tls", false, "disable TLS (for local development only)")
 	flagVersion      = flag.Bool("version", false, "print version and exit")
+	flagDPIRules     = flag.String("dpi-rules-update", "", "仅检查或更新 DPI 规则 (check | install)，执行后退出")
 
 	// rc11: when a remote listener is bound to 0.0.0.0 while rules.json still
 	// says auth_required=false, force remote cookie auth in-process instead of
@@ -162,6 +163,15 @@ func main() {
 
 	if *flagVersion {
 		fmt.Println("hnc_httpd", ServerVersion(*flagHNCDir))
+		return
+	}
+	if *flagDPIRules != "" {
+		resp := actionDPIRulesUpdate(*flagHNCDir, map[string]string{"mode": *flagDPIRules})
+		if !resp.OK {
+			fmt.Fprintln(os.Stderr, resp.Error, resp.Detail)
+			os.Exit(1)
+		}
+		fmt.Println(resp.Detail)
 		return
 	}
 
