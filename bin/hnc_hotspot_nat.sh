@@ -1,0 +1,253 @@
+#!/system/bin/sh
+# Only used after a local SoftAP request. Android owns forwarding and native tethering.
+# Record intent before mutation. A matching address or bare MASQUERADE is not proof of ownership.
+umask 077
+HNC_DIR=${HNC_DIR:-/data/local/hnc}
+run="$HNC_DIR/run"
+owner="$run/hotspot_nat.owner"
+lock="$run/hotspot_nat.lock"
+forward=/proc/sys/net/ipv4/ip_forward
+if [ "${HNC_TEST_MODE:-}" = 1 ]; then
+    forward=${HNC_HOTSPOT_FORWARD:-$forward}
+else
+    export PATH=/system/bin:/system/xbin:/vendor/bin:/data/local/hnc/bin:$PATH
+    unset HNC_SYS_NET
+fi
+export HNC_DIR
+log_error() { printf '[hotspot NAT] %s\n' "$*" >> "$HNC_DIR/logs/hotspot.log"; }
+[ ! -L "$run" ] && [ -d "$run" ] || exit 1
+[ -f "$HNC_DIR/bin/tc_ownership.sh" ] && [ ! -L "$HNC_DIR/bin/tc_ownership.sh" ] || exit 1
+. "$HNC_DIR/bin/tc_ownership.sh"
+
+hs_unlock() {
+    [ "$(tc_marker_value "$lock/owner")" = "$ticket" ] || return 1
+    rm -f "$lock/owner" && rmdir "$lock"
+}
+hs_lock() {
+    local now
+    now=$(date +%s) || return 1
+    ticket="$$ hotspot $now"
+    if ! mkdir "$lock" 2>/dev/null; then
+        [ -d "$lock" ] && [ ! -L "$lock" ] && tc_regular_or_missing "$lock/owner" || return 1
+        tc_lock_reclaim "$lock" "$now" "" v6 && mkdir "$lock" 2>/dev/null || return 1
+    fi
+    tc_save_marker "$lock/owner" "$ticket" || { rmdir "$lock"; return 1; }
+    trap 'hs_unlock' EXIT
+    trap 'exit 1' INT TERM HUP
+}
+
+# Resolve exactly one RFC 1918 / RFC 6598 prefix. Reject prefixes extending
+# beyond the private space, multiple addresses, malformed masks and host routes.
+hs_prefix() {
+    LC_ALL=C awk '
+    NF{n++;cidr=$1}
+    END{
+        if(n!=1 || split(cidr,s,"/")!=2 || split(s[1],o,".")!=4 || s[2]!~/^[1-9][0-9]?$/) exit 1
+        p=s[2]+0
+        for(i=1;i<=4;i++){
+            if(o[i]!~/^[0-9]+$/ || length(o[i])>3 || o[i]+0>255 || o[i]~/^0[0-9]/) exit 1
+            addr=addr*256+o[i]
+        }
+        if(p>30 || !((o[1]==10 && p>=8) || (o[1]==172 && o[2]>=16 && o[2]<=31 && p>=12) ||
+          (o[1]==192 && o[2]==168 && p>=16) || (o[1]==100 && o[2]>=64 && o[2]<=127 && p>=10))) exit 1
+        block=1; for(i=p;i<32;i++) block*=2
+        net=int(addr/block)*block
+        printf "%d.%d.%d.%d/%d\n",int(net/16777216),int(net/65536)%256,int(net/256)%256,net%256,p
+    }'
+}
+hs_address() {
+    local rows
+    rows=$(ip -4 -o addr show dev "$1" 2>/dev/null) || rows=$(ip -4 addr show dev "$1" 2>/dev/null) || return 1
+    printf '%s\n' "$rows" | awk '{for(i=1;i<NF;i++) if($i=="inet") print $(i+1)}' | hs_prefix
+}
+hs_iface() {
+    tc_valid_iface "$1" && [ "${#1}" -le 15 ] && [ "$1" != lo ]
+}
+hs_field() { sh "$HNC_DIR/bin/hnc_json" get-top "$run/iface_detect.json" "$1" 2>/dev/null; }
+hs_local_ap() {
+    local active method defaults locals file_tag iface detected vpn tether auth
+    active=$(sh "$HNC_DIR/bin/hnc_iface.sh" detect 2>/dev/null) || return $?
+    [ "$active" = "$ap" ] || return 1
+    file_tag=$(stat -c '%d:%i' "$run/iface_detect.json" 2>/dev/null) || return 75
+    iface=$(hs_field iface) && detected=$(hs_field local_upstream) &&
+        vpn=$(hs_field vpn_active) && tether=$(hs_field wifi_tether) &&
+        defaults=$(hs_field default_route_ifaces) && method=$(hs_field method) || return 75
+    case "$method" in
+        '"wifi_softap"'|'"override"') auth=$(hs_field authoritative) || return 75 ;;
+        '"tethering"') locals=$(hs_field local_only) || return 75 ;;
+    esac
+    [ "$file_tag" = "$(stat -c '%d:%i' "$run/iface_detect.json" 2>/dev/null)" ] && [ "$iface" = "\"$ap\"" ] || return 75
+    [ "$detected" = "\"$up\"" ] && [ "$vpn" = false ] && [ "$tether" = '[]' ] || return 1
+    case "$defaults" in *"\"$ap\""*) return 1 ;; esac
+    case "$method" in
+        '"wifi_softap"'|'"override"') [ "$auth" = true ] ;;
+        '"tethering"') case "$locals" in *"\"$ap\""*) return 0 ;; *) return 1 ;; esac ;;
+        '"scan"') case "$ap" in ap[0-9]*|swlan[0-9]*|softap[0-9]*|ap_br_*) return 0 ;; *) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+}
+hs_bound() {
+    [ ! -e "$HNC_DIR/data/hnc.paused" ] && [ ! -L "$HNC_DIR/data/hnc.paused" ] &&
+    [ "$ai" = "$(tc_ifindex "$ap")" ] && [ "$ui" = "$(tc_ifindex "$up")" ] &&
+    [ "$subnet" = "$(hs_address "$ap")" ] && [ "$(cat "$forward" 2>/dev/null)" = 1 ]
+}
+
+hs_save() {
+    tc_save_marker "$owner" "1 $boot $nonce $ap $ai $up $ui $subnet $mode $phase"
+}
+hs_load() {
+    local n version saved rest
+    [ -f "$owner" ] && [ ! -L "$owner" ] || return 1
+    n=$(stat -c %s "$owner" 2>/dev/null) && [ "$n" -gt 0 ] && [ "$n" -le 192 ] || return 1
+    IFS= read -r saved < "$owner" && [ "$n" -eq $((${#saved}+1)) ] || return 1
+    read -r version epoch nonce ap ai up ui subnet mode phase rest <<EOF
+$saved
+EOF
+    [ "$saved" = "1 $epoch $nonce $ap $ai $up $ui $subnet $mode $phase" ] || return 1
+    hs_iface "$ap" && hs_iface "$up" && [ "$ap" != "$up" ] || return 1
+    [ "${#epoch}" = 36 ] && [ "${#nonce}" = 32 ] || return 1
+    printf '%s\n' "$epoch" | grep -Eq '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$' || return 1
+    case "$nonce" in *[!a-f0-9]*) return 1 ;; esac
+    for n in "$ai" "$ui"; do case "$n" in ''|0*|*[!0-9]*) return 1 ;; esac; done
+    case "$mode" in conntrack|state) ;; *) return 1 ;; esac
+    case "$phase" in active|pending) ;; *) return 1 ;; esac
+    [ "$subnet" = "$(printf '%s\n' "$subnet" | hs_prefix)" ] && [ -n "$subnet" ]
+}
+
+hs_ipt() {
+    if command -v timeout >/dev/null 2>&1; then timeout 4 iptables -w 2 "$@"
+    else iptables -w 2 "$@"; fi
+}
+hs_rule() {
+    local op=$1 side=$2 tag="hnc-hs-$nonce-$2"
+    case "$side" in
+        nat) hs_ipt -t nat "$op" POSTROUTING -s "$subnet" -o "$up" -m comment --comment "$tag" -j MASQUERADE ;;
+        out) hs_ipt -t filter "$op" FORWARD -s "$subnet" -i "$ap" -o "$up" -m comment --comment "$tag" -j ACCEPT ;;
+        in)
+            if [ "$mode" = conntrack ]; then set -- -m conntrack --ctstate RELATED,ESTABLISHED
+            else set -- -m state --state RELATED,ESTABLISHED; fi
+            hs_ipt -t filter "$op" FORWARD -d "$subnet" -i "$up" -o "$ap" "$@" -m comment --comment "$tag" -j ACCEPT ;;
+        *) return 1 ;;
+    esac
+}
+
+# -C alone returns nonzero for both absence and malformed / denied commands.
+# 0 = exactly one tagged rule and full match, 1 = confirmed absent, 2 = unknown.
+hs_lookup() {
+    local table=filter chain=FORWARD dump count
+    [ "$1" != nat ] || { table=nat; chain=POSTROUTING; }
+    dump=$(hs_ipt -t "$table" -S "$chain" 2>/dev/null) || return 2
+    count=$(printf '%s\n' "$dump" | awk -v c="$chain" -v target="hnc-hs-$nonce-$1" '
+        $1=="-P" && $2==c && ($3=="ACCEPT"||$3=="DROP"){header++;next}
+        $1=="-A" && $2==c{
+            for(i=3;i<NF;i++)if($i=="--comment"){v=$(i+1);gsub(/"/,"",v);if(v==target)hits++}
+            next
+        }
+        {bad=1}
+        END{if(bad||header!=1||hits>1)exit 2;print 0+hits}') || return 2
+    if [ "$count" = 0 ]; then
+        hs_rule -C "$1" >/dev/null 2>&1 && return 2
+        return 1
+    fi
+    hs_rule -C "$1" >/dev/null 2>&1 || return 2
+}
+hs_remove() {
+    local side rc failed=0
+    # Never delete untagged pre-upgrade rules. A reboot is needed to retire those safely.
+    for side in out in nat; do
+        hs_lookup "$side"; rc=$?
+        case "$rc" in
+            0) hs_rule -D "$side" >/dev/null 2>&1 || failed=1
+               hs_lookup "$side"; [ "$?" = 1 ] || failed=1 ;;
+            1) ;;
+            *) failed=1 ;;
+        esac
+    done
+    [ "$failed" = 0 ] && rm -f "$owner"
+}
+hs_verified() {
+    hs_bound && hs_lookup nat && hs_lookup in && hs_lookup out && hs_bound
+}
+hs_add() {
+    local side
+    for side in nat in out; do
+        hs_bound || return 1
+        hs_lookup "$side"; [ "$?" = 1 ] || return 1
+        if ! hs_rule -A "$side" >/dev/null 2>&1; then
+            # The legacy state module is safe only after a verified empty return path.
+            [ "$side" = in ] || return 1
+            hs_lookup in; [ "$?" = 1 ] || return 1
+            mode=state
+            hs_save && hs_bound && hs_rule -A in >/dev/null 2>&1 || return 1
+        fi
+        hs_lookup "$side" || return 1
+    done
+    hs_local_ap && hs_verified || return 1
+    phase=active
+    hs_save
+}
+# A transient detector failure or unreadable rule is not a reason to tear down
+# a working path. A confirmed replacement must retire the original rule set.
+hs_keep() {
+    local side observed
+    [ "$phase" = active ] && [ "$ap" = "$2" ] || return 1
+    if [ "$1" = check ]; then [ "$ai" = "$3" ] || return 1
+    else [ "$up" = "$3" ] || return 1; fi
+    hs_local_ap || return $?
+    observed=$(tc_ifindex "$ap") || return 75
+    [ "$observed" = "$ai" ] || return 1
+    observed=$(tc_ifindex "$up") || return 75
+    [ "$observed" = "$ui" ] || return 1
+    observed=$(hs_address "$ap") || return 75
+    [ "$observed" = "$subnet" ] || return 1
+    observed=$(cat "$forward" 2>/dev/null) || return 75
+    [ "$observed" = 1 ] || return 1
+    for side in nat in out; do
+        hs_lookup "$side"
+        case $? in 0) ;; 1) return 1 ;; *) return 75 ;; esac
+    done
+    hs_bound || return 75
+}
+hs_main() {
+    case "$1" in
+        apply) hs_iface "$2" && hs_iface "$3" && [ "$2" != "$3" ] || return 64 ;;
+        check) hs_iface "$2" || return 64 ;;
+        cleanup) [ -z "${2:-}" ] || hs_iface "$2" || return 64 ;;
+        *) return 64 ;;
+    esac
+    hs_lock || return 75
+    boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || return 1
+    [ "${#boot}" = 36 ] || return 1
+    if [ -e "$owner" ] || [ -L "$owner" ]; then
+        hs_load || return 1
+        if [ "$epoch" != "$boot" ]; then
+            rm -f "$owner" || return 1
+        else
+            case "$1" in
+                cleanup) [ -z "${2:-}" ] || [ "$ap" = "$2" ] || return 0 ;;
+                check|apply)
+                    hs_keep "$@"
+                    case $? in 0) return 0 ;; 1) ;; *) return 75 ;; esac ;;
+            esac
+            hs_remove || return 1
+            [ "$1" != check ] || log_error "expired or incomplete manual sharing removed"
+        fi
+    fi
+    [ "$1" = apply ] || return 0
+    ap=$2; up=$3
+    ai=$(tc_ifindex "$ap") && ui=$(tc_ifindex "$up") && [ "$ai" != "$ui" ] || return 1
+    subnet=$(hs_address "$ap") && hs_bound && hs_local_ap && hs_bound || return 1
+    nonce=$(tr -d '-' < /proc/sys/kernel/random/uuid) || return 1
+    [ "${#nonce}" = 32 ] || return 1
+    mode=conntrack; phase=pending
+    hs_save || return 1
+    if ! hs_add; then
+        hs_remove || log_error "manual sharing rollback pending"
+        return 1
+    fi
+    log_error "manual IPv4 rules verified ($ap -> $up); reachability not tested"
+}
+hs_main "$@"
+rc=$?
+[ "$rc" = 0 ] || log_error "${1:-invalid} failed rc=$rc"
+exit "$rc"

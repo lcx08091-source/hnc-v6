@@ -188,6 +188,11 @@ if [ "$_proot" != "/proc" ] || { [ "${HNC_DIR:-/data/local/hnc}" = "/data/local/
         done
     fi
 fi
+# 只撤销本模块给本地热点加的规则。规则模式保留热点共享及其凭据。
+if [ -e "$RUN/hotspot_nat.owner" ] || [ -L "$RUN/hotspot_nat.owner" ]; then
+    HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hnc_hotspot_nat.sh" cleanup >> "$LOG" 2>&1 ||
+        cleanup_error "manual hotspot sharing cleanup failed"
+fi
 fi  # end MODE=all|restart 的进程清理分支
 
 # 停机后由独立维护入口依次获取 HTTPD 和 TC 锁。正在运行的 HTTPD 则通过

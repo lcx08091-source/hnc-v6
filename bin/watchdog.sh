@@ -501,9 +501,17 @@ wd_restore_rules() {
     wd_finish
 }
 
+# 仅已有手工共享凭据时调用。迁移或离线绝不猜测系统规则的归属。
+wd_hotspot_nat() {
+    [ -e "$RUN/hotspot_nat.owner" ] || [ -L "$RUN/hotspot_nat.owner" ] || return 0
+    HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hnc_hotspot_nat.sh" "$@" >> "$LOG" 2>&1 ||
+        { log_error "manual hotspot sharing $1 incomplete"; return 1; }
+}
+
 wd_full() {
     local activate=$1 rc=0
     wd_mark core && wd_tc_pending || return $?
+    wd_current && wd_hotspot_nat check "$WD_IF" "$WD_IDX" || return $?
     if [ "$activate" = 1 ]; then
         run_capability_probe_active "$WD_IF" || log "init: capability unavailable, retry deferred"
     fi
@@ -556,7 +564,7 @@ do_migrate() {
     wd_bind "$new" "$4" || return $?
     [ "$WD_STATE" = "ACTIVE:$old" ] || return 75
     log "STATE ACTIVE:$old -> ACTIVE:$new (ip=$new_ip index=$WD_IDX), migrating"
-    wd_mark core || return $?
+    wd_mark core && wd_hotspot_nat cleanup "$old" || return $?
     sh "$HNC_DIR/bin/tc_manager.sh" cleanup "$old" >> "$LOG" 2>&1 || return $?
     wd_current && wd_set_state PENDING || return $?
     # Go 会重新生成当前接口的计划。仅手工兼容入口迁移旧的、明确属于旧口的计划。
@@ -647,6 +655,7 @@ if [ "${1:-}" = "action" ]; then
         retire_iface)
             wd_valid_iface "$1" || exit 64
             [ "$(cat "$STATE_FILE" 2>/dev/null)" = PENDING ] || exit 75
+            wd_hotspot_nat cleanup "$1" || exit $?
             sh "$HNC_DIR/bin/tc_manager.sh" cleanup "$1" >> "$LOG" 2>&1; exit $? ;;
         full_init)            do_full_init "$1" "$2" "$3"      ; exit $? ;;
         migrate)              do_migrate "$1" "$2" "$3" "$4"   ; exit $? ;;

@@ -316,39 +316,39 @@ hnc_softap_record() {
     _hc_softap_write "$1" "$ok" "$(date +%s 2>/dev/null || echo 0)" "$3"
 }
 
-# hnc_softap_try <method> <ssid> <pass>: 跑一次; 成功 return 0 并设置 HNC_SOFTAP_SEC_USED
-# 输出(stdout)最后一次命令结果, 供日志
+# hnc_softap_try <method> <ssid> <pass>: 返回命令是否受理，不代表热点或共享已就绪。
+# 不输出原始响应：部分 ROM 会回显整个命令及密码。
 hnc_softap_try() {
-    local m="$1" ssid="$2" pass="$3" sec r
+    local m="$1" ssid="$2" pass="$3" sec r rc
     HNC_SOFTAP_SEC_USED=""
     case "$m" in
         softap_band|softap)
             for sec in $HNC_SOFTAP_SECS; do
+                case "$sec" in wpa2|wpa3|wpa3_transition) ;; *) continue ;; esac
+                [ -n "$pass" ] || return 1
                 if [ "$m" = softap_band ]; then
                     r=$(cmd wifi start-softap "$ssid" "$sec" "$pass" -b any 2>&1)
                 else
                     r=$(cmd wifi start-softap "$ssid" "$sec" "$pass" 2>&1)
                 fi
-                case "$r" in
-                    *[Ff]ailed*|*[Ee]rror*|*[Ii]nvalid*) ;;
-                    *[Ss]tarted*|*[Ss]uccess*) HNC_SOFTAP_SEC_USED="$sec"; echo "$r"; return 0 ;;
-                esac
+                rc=$?
+                [ "$rc" = 0 ] || continue
+                printf '%s\n' "$r" | grep -qiE 'failed|error|invalid|denied|not[[:space:]]|false|unknown|unsuccess|usage:' && continue
+                if printf '%s\n' "$r" | grep -qiE '(^|[[:space:]])(started|success(fully)?)([[:space:].!]|$)'; then
+                    HNC_SOFTAP_SEC_USED="$sec"
+                    return 0
+                fi
+                # 输出不明时不再串行重发多条开启命令，交由调用者核对接口。
+                return 75
             done
-            echo "$r"; return 1 ;;
-        tethering_cmd)
-            r=$(cmd tethering tether wifi 2>&1); local rc=$?
-            echo "$r"
-            [ $rc -eq 0 ] || return 1
-            case "$r" in *[Ee]rror*|*[Ff]ail*|*[Uu]nknown*|*"No shell"*) return 1 ;; esac
-            return 0 ;;
-        svc_hotspot)
-            r=$(svc wifi hotspot enable 2>&1); local rc2=$?
-            echo "$r"
-            [ $rc2 -eq 0 ] || return 1
-            case "$r" in *[Ee]rror*|*[Uu]sage*|*[Uu]nknown*) return 1 ;; esac
-            return 0 ;;
+            return 1 ;;
+        tethering_cmd) r=$(cmd tethering tether wifi 2>&1); rc=$? ;;
+        svc_hotspot) r=$(svc wifi hotspot enable 2>&1); rc=$? ;;
+        *) return 1 ;;
     esac
-    return 1
+    [ "$rc" = 0 ] || return 1
+    printf '%s\n' "$r" | grep -qiE 'error|fail|invalid|denied|unknown|not[[:space:]]|false|usage|no shell' && return 1
+    return 0
 }
 
 if [ "${HNC_COMPAT_LIB:-0}" != 1 ]; then
