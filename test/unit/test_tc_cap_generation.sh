@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Dependencies are simulated. Exercise the real TC decision and readback.
+# 模拟外部依赖，执行实际的 TC 决策和读回检查。
 . "$HNC_REPO_ROOT/test/fixtures/tc_env.sh"
 
 for fault in old_index old_iface old_time incomplete duplicate pending legacy old_marker; do

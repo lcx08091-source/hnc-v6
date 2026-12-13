@@ -1,6 +1,6 @@
 #!/system/bin/sh
-# Only used after a local SoftAP request. Android owns forwarding and native tethering.
-# Record intent before mutation. A matching address or bare MASQUERADE is not proof of ownership.
+# 仅在请求开启本地 SoftAP 后使用。转发与原生网络共享由 Android 管理。
+# 修改前先记录操作意图。仅凭地址匹配或无标记的 MASQUERADE 规则不能判定归属。
 umask 077
 HNC_DIR=${HNC_DIR:-/data/local/hnc}
 run="$HNC_DIR/run"
@@ -21,8 +21,8 @@ log_error() { printf '[hotspot NAT] %s\n' "$*" >> "$HNC_DIR/logs/hotspot.log"; }
 [ -f "$HNC_DIR/bin/hnc_compat.sh" ] && [ ! -L "$HNC_DIR/bin/hnc_compat.sh" ] || exit 1
 HNC_COMPAT_LIB=1 . "$HNC_DIR/bin/hnc_compat.sh"
 
-# Resolve exactly one RFC 1918 / RFC 6598 prefix. Reject prefixes extending
-# beyond the private space, multiple addresses, malformed masks and host routes.
+# 仅接受一个完全落在 RFC 1918 或 RFC 6598 指定范围内的网段。
+# 拒绝多个地址、非法掩码以及 /31 和 /32 前缀。
 hs_prefix() {
     LC_ALL=C awk '
     NF{n++;cidr=$1}
@@ -116,8 +116,8 @@ hs_rule() {
     esac
 }
 
-# -C alone returns nonzero for both absence and malformed / denied commands.
-# 0 = exactly one tagged rule and full match, 1 = confirmed absent, 2 = unknown, 3 = checker unsupported.
+# 规则缺失、参数错误或权限不足都会让 -C 返回非零。
+# 0 表示带标记的规则唯一且完全匹配，1 表示确认缺失，2 表示无法判断，3 表示不支持检查。
 hs_lookup() {
     local table=filter chain=FORWARD dump count why rc
     [ "$1" != nat ] || { table=nat; chain=POSTROUTING; }
@@ -132,9 +132,9 @@ hs_lookup() {
         END{if(bad||header!=1||hits>1)exit 2;print 0+hits}') || return 2
     if [ "$count" = 0 ]; then
         why=$(LC_ALL=C hs_rule -C "$1" 2>&1); rc=$?
-        # 1.8.11 legacy uses ENOENT even for an absent selector in a
-        # verified built-in chain. This is only evidence of absence here.
-        # Any successful insertion still needs both -S and -C readback.
+        # iptables 1.8.11 legacy 在内置链存在但没有匹配规则时也会返回 ENOENT。
+        # 只有在这里已核实链存在时，才能据此判定规则缺失。
+        # 插入规则成功后仍需用 -S 和 -C 分别读回核对。
         case "$rc/$why" in
             1/|1/"iptables: No chain/target/match by that name."|1/*"Bad rule (does a matching rule exist in that chain?)"*) return 1 ;;
             2/*|1/*"load match"*) return 3 ;;
@@ -145,7 +145,7 @@ hs_lookup() {
 }
 hs_remove() {
     local side rc failed=0
-    # Never delete untagged pre-upgrade rules. A reboot is needed to retire those safely.
+    # 升级前的无标记规则留待重启清除，避免误删。
     for side in out in nat; do
         hs_lookup "$side"; rc=$?
         case "$rc" in
@@ -160,8 +160,8 @@ hs_remove() {
 hs_verified() {
     hs_bound && hs_lookup nat && hs_lookup in && hs_lookup out && hs_bound
 }
-# A readable list does not imply the ROM can check exact selectors. Probe
-# every absent selector before the first mutation, leaving no partial route.
+# 有些 ROM 能列出规则，却不能精确检查匹配条件。写入前逐条确认
+# 所有目标规则均不存在，避免只装好部分转发规则。
 hs_preflight() {
     local side
     for side in nat in out; do
@@ -179,7 +179,7 @@ hs_add() {
     for side in nat in out; do
         hs_bound || return 1
         if ! hs_rule -A "$side" >/dev/null 2>&1; then
-            # The legacy state module is safe only after a verified empty return path.
+            # 只有确认回程规则不存在，才能改用旧版 state 模块。
             [ "$side" = in ] && [ "$mode" = conntrack ] || return 1
             hs_lookup in; [ "$?" = 1 ] || return 1
             mode=state
@@ -192,8 +192,8 @@ hs_add() {
     phase=active
     hs_save
 }
-# A transient detector failure or unreadable rule is not a reason to tear down
-# a working path. A confirmed replacement must retire the original rule set.
+# 探测暂时失败或规则不可读时，保留现有转发路径。
+# 确认要切换路径后，必须清理原来的规则。
 hs_keep() {
     local side observed
     [ "$phase" = active ] && [ "$ap" = "$2" ] || return 1

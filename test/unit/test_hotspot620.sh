@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Only execute service scheduling and credential readers. No radio, SELinux or network calls.
+# 只测试服务调度和凭据读取，不调用无线设备、SELinux 或网络接口。
 hs_fixture() {
     HNC_DIR="$HNC_TEST_DIR"; HNC="$HNC_DIR"; export HNC HNC_DIR
     RULES_JSON="$HNC_DIR/data/rules.json"; RUN="$HNC_DIR/run"

@@ -255,8 +255,8 @@ EOF
 #   - `svc wifi` 在 AOSP 只有 enable/disable(无 hotspot); 个别定制 ROM 有 → 同样先看 help。
 #   - `cmd wifi start-lohs`(本地热点, 无上网共享)仅上报, 不作为开热点方法。
 # 设置 HNC_SOFTAP_CHAIN HNC_SOFTAP_SECS 以及 _HC_P_* 探测结果
-# Radio and manual sharing have independent locks. No flock descriptor or
-# recursively shared lock flag is inherited by Android services or the watchdog.
+# 热点开关和手动网络共享分别加锁。Android 服务和看门狗
+# 都不会继承 flock 文件描述符或可重入锁标记。
 hnc_hotspot_unlock() {
     [ "$(tc_marker_value "$_HC_HS_LOCK/owner")" = "$_HC_HS_TICKET" ] || return 1
     rm -f "$_HC_HS_LOCK/owner" && rmdir "$_HC_HS_LOCK"

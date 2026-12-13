@@ -51,7 +51,7 @@ if [ "$MODE" = run ]; then
     hnc_hotspot_lock schedule || exit 75
 fi
 
-# Use only validated top-level keys from a single atomic replacement.
+# 只读取同一次原子替换后配置文件中已校验的顶层字段。
 get_top() {
     local value
     value=$(sh "$HNC_DIR/bin/hnc_json" get-top "$RULES" "$1" 2>/dev/null)
