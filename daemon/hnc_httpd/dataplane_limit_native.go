@@ -107,7 +107,8 @@ func nlRestoreDeviceClasses(hncDir string, prev limitPrevKernel, down, up, keepS
 				errs = append(errs, fmt.Sprintf("%s restore default: %v", dir, err))
 			}
 		case wantExist:
-			if err := nlUpsertDevHTBFn(hncDir, ifidx, prev.Minor, wantBps, wantBps, 0, 0, 0, prev.MarkVal, prev.MarkMask, prev.IP, isUplink); err != nil {
+			burst := prev.QoS.burst(wantBps)
+			if err := nlUpsertDevHTBFn(hncDir, ifidx, prev.Minor, wantBps, wantBps, burst, burst, 0, prev.MarkVal, prev.MarkMask, prev.IP, isUplink); err != nil {
 				errs = append(errs, fmt.Sprintf("%s restore rate: %v", dir, err))
 			}
 		default:
@@ -225,8 +226,8 @@ func verifyDeviceLimitApplied(dir, mac, down, up string) (bool, string) {
 	if iface == "" {
 		return false, "热点不可用"
 	}
-	dm, ok, err := rulesStore.GetDeviceMap(dir, mac)
-	if err != nil || !ok {
+	dm, qos, err := readLimitProfile(dir, mac)
+	if err != nil || dm == nil {
 		return false, "限速配置不可读"
 	}
 	if !checkLimitConfig(dm, down, up, true) {
@@ -244,6 +245,7 @@ func verifyDeviceLimitApplied(dir, mac, down, up string) (bool, string) {
 	if !online {
 		return false, "限速客户端已离线或地址归属未确认"
 	}
+	dnBps = scaledDownBps(dnBps, qos.downScale(dir, iface, idx, nil))
 	if err := checkLimitQueues(dir, iface, mac, ip, mid, idx, ifb, dnBps, upBps, deviceHasSecondaryQdiscOwner(dir, iface, mac, mid, dm), deviceHasUplinkQdiscOwner(dm)); err != nil {
 		return false, err.Error()
 	}
@@ -396,6 +398,8 @@ func limitBaselineDrift(prev limitPrevKernel, dm map[string]any) bool {
 		// 早期规则只有正速率，没有显式开关，与恢复规划器保持一致。
 		if enabled, present := dm["limit_enabled"]; present && !anyToRuleBool(enabled) || want == 0 {
 			want = DefaultHTBRootRateBps
+		} else if field == "down_mbps" {
+			want = scaledDownBps(want, prev.DownScale)
 		}
 		return !limitRateMatch(actual, want)
 	}

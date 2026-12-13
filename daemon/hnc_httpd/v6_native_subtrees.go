@@ -1687,6 +1687,11 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 
 	// 3. 若处于原生数据面环境且存在活跃下游口, 下发全部 HTB 设备类、二级子树与双栈防火墙, 并拆除已清空的旧类与旧链
 	if useNativeDataplane(s.hncDir) && len(downIfindexes) > 0 {
+		qos := resolveTCQoS(s.hncDir, root, nil)
+		scaleByIndex := make(map[int]int, len(downIfindexes))
+		for i, idx := range downIfindexes {
+			scaleByIndex[idx] = qos.downScale(s.hncDir, rep.DownstreamIfaces[i], idx, nil)
+		}
 		allowIfidx := make(map[int]bool, len(downIfindexes))
 		for _, idx := range downIfindexes {
 			if idx > 0 {
@@ -1817,14 +1822,15 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 					continue
 				}
 				markVal, markMask := readDeviceMarkSpec(s.hncDir, ds.mid)
-				effDn := ds.dnBps
-				if effDn == 0 {
-					effDn = DefaultHTBRootRateBps
-				}
 				needV6 := len(devIPv6ByMAC[ds.mac]) != 0
 				for i, idx := range downIfindexes {
 					name := rep.DownstreamIfaces[i]
-					if err := v6UpsertDeviceHTBWithDirFn(s.hncDir, idx, minor, effDn, effDn, 0, 0, 0, markVal, markMask, ds.ipv4, false); err != nil {
+					effDn := scaledDownBps(ds.dnBps, scaleByIndex[idx])
+					burst := qos.burst(effDn)
+					if effDn == 0 {
+						effDn = DefaultHTBRootRateBps
+					}
+					if err := v6UpsertDeviceHTBWithDirFn(s.hncDir, idx, minor, effDn, effDn, burst, burst, 0, markVal, markMask, ds.ipv4, false); err != nil {
 						deviceFailure(ds.mac, fmt.Errorf("%s 下行: %w", name, err))
 						continue
 					}
@@ -1862,7 +1868,8 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 					if failed[ds.mac] {
 						continue
 					}
-					deviceFailure(ds.mac, v6UpsertDeviceHTBWithDirFn(s.hncDir, ifbIdx, minor, effUp, effUp, 0, 0, 0, markVal, markMask, ds.ipv4, true))
+					burst := qos.burst(ds.upBps)
+					deviceFailure(ds.mac, v6UpsertDeviceHTBWithDirFn(s.hncDir, ifbIdx, minor, effUp, effUp, burst, burst, 0, markVal, markMask, ds.ipv4, true))
 					if !failed[ds.mac] && ds.upBps > 0 {
 						for _, name := range rep.DownstreamIfaces {
 							deviceFailure(ds.mac, clearPolice(name, ds.mid))
@@ -1900,7 +1907,7 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 				for _, ds := range devSpecs {
 					minor, _ := htbClassMinorForMid(ds.mid)
 					id := fmt.Sprintf("1:%x", minor)
-					rate := ds.dnBps
+					rate := scaledDownBps(ds.dnBps, scaleByIndex[idx])
 					if up {
 						rate = ds.upBps
 					}

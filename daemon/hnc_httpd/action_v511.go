@@ -57,37 +57,50 @@ func actionDeviceWhitelistSet(hncDir string, p map[string]string) actionResp {
 // ── QoS 策略(仅 root HTB 兼容链路时生效, 见 tc_manager.sh qos_*) ──
 
 func actionQosSet(hncDir string, p map[string]string) actionResp {
-	mode, hasMode := p["mode"]
-	scale, hasScale := p["scale"]
-	if !hasMode && !hasScale {
-		return actionResp{OK: false, Error: "bad params", Detail: "mode or scale required"}
-	}
-	run := filepath.Join(hncDir, "run")
-	if hasMode {
+	fields := map[string]any{}
+	if mode, ok := p["mode"]; ok {
 		if mode != "precise" && mode != "compat" {
-			return actionResp{OK: false, Error: "bad params", Detail: "mode must be precise/compat"}
+			return actionResp{Error: "bad params", Detail: "mode must be precise/compat"}
 		}
-		if err := writeFileAtomic(filepath.Join(run, "tc_qos_mode"), []byte(mode+"\n")); err != nil {
-			return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
+		fields["tc_qos_mode"] = mode
+	}
+	if scale, ok := p["scale"]; ok {
+		n, valid := parseQoSPercent(strings.TrimSpace(scale))
+		if !valid {
+			return actionResp{Error: "bad params", Detail: "scale must be 50-120"}
 		}
-		if err := rulesStore.SetTop(hncDir, "tc_qos_mode", mode); err != nil {
-			return actionResp{OK: false, Error: "write failed", Detail: strings.TrimSpace(err.Error())}
+		fields["tc_qos_scale"] = n
+	}
+	if len(fields) == 0 {
+		return actionResp{Error: "bad params", Detail: "mode or scale required"}
+	}
+	// 与设备限速及恢复共用锁。先提交已校验的整组字段，核对落盘结果后才更新兼容缓存。
+	lease, err := acquireNativeDataplaneLease(hncDir, "qos_set")
+	if err != nil {
+		return actionResp{Error: "tc_busy", Status: actionStatusFailed, Detail: err.Error()}
+	}
+	defer lease.release()
+	if err := rulesStore.SetTopBatch(hncDir, fields); err != nil {
+		return actionResp{Error: "write failed", Status: actionStatusFailed, Detail: err.Error()}.withStep("config", actionStepFailed)
+	}
+	root, err := readControlRules(hncDir, nil)
+	for key, v := range fields {
+		if err != nil || anyToRuleString(root[key]) != anyToRuleString(v) {
+			return actionResp{Error: "partial", Status: actionStatusPartial, Detail: "校准设置已写入，无法确认最终值，请刷新配置。"}.withStep("config", actionStepUnknown)
 		}
 	}
-	if hasScale {
-		n, err := strconv.Atoi(strings.TrimSpace(scale))
-		if err != nil || n < 50 || n > 120 {
-			return actionResp{OK: false, Error: "bad params", Detail: "scale must be 50-120"}
-		}
-		if err := writeFileAtomic(filepath.Join(run, "tc_qos_scale"), []byte(strconv.Itoa(n)+"\n")); err != nil {
-			return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
-		}
-		if err := rulesStore.SetTop(hncDir, "tc_qos_scale", n); err != nil {
-			return actionResp{OK: false, Error: "write failed", Detail: strings.TrimSpace(err.Error())}
+	result := actionResp{Status: actionStatusPartial, Steps: map[string]string{"config": actionStepVerified, "runtime": actionStepPending}}
+	for _, key := range []string{"tc_qos_mode", "tc_qos_scale"} {
+		if v, ok := fields[key]; ok {
+			if !lease.current() || writeFileAtomicWithPerm(filepath.Join(hncDir, "run", key), []byte(anyToRuleString(v)+"\n"), 0600) != nil {
+				result.Error = "partial"
+				result.Detail = "校准设置已保存，兼容缓存更新失败。请刷新后核对。"
+				return result.withStep("cache", actionStepFailed)
+			}
 		}
 	}
-	rulesStore.Invalidate(hncDir)
-	return actionResp{OK: true, Detail: "applies on next rule apply"}
+	result.OK, result.Status, result.Detail = true, actionStatusPendingSync, "校准设置已保存，将在下次应用设备限速时生效。"
+	return result.withStep("cache", actionStepApplied)
 }
 
 // ── 模板(templates.json; 旧前端 shell 调 json_set.sh tpl_set/tpl_del) ──

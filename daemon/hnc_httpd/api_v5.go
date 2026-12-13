@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -60,10 +59,11 @@ type configResp struct {
 	// v5.11: 旧前端一直在读但后端从没返回的字段(刷新后总显示 auto / 默认值)。
 	HotspotIface string `json:"hotspot_iface"`
 	// v5.22: WebUI 访问白名单 {mode, macs, port, firewall}(webui_access.go)
-	WebUIAccess webuiAccessView `json:"webui_access"`
-	TcQosMode   string          `json:"tc_qos_mode"`
-	TcQosScale  int             `json:"tc_qos_scale"`
-	QosFallback bool            `json:"qos_fallback"`
+	WebUIAccess        webuiAccessView `json:"webui_access"`
+	TcQosMode          string          `json:"tc_qos_mode"`
+	TcQosScale         int             `json:"tc_qos_scale"`
+	TcQosScaleExplicit bool            `json:"tc_qos_scale_explicit"`
+	QosFallback        bool            `json:"qos_fallback"`
 	// v5.12: 定时 / 充电热点 与 过期规则清理天数
 	HotspotTimeEnable   bool   `json:"hotspot_time_enable"`
 	HotspotTimeStart    string `json:"hotspot_time_start"`
@@ -132,33 +132,17 @@ func (s *server) apiConfig(w http.ResponseWriter, r *http.Request) {
 	if v, ok := m["hotspot_iface"].(string); ok {
 		resp.HotspotIface = v
 	}
-	if v, ok := m["tc_qos_mode"].(string); ok {
-		resp.TcQosMode = v
+	qos := resolveTCQoS(s.hncDir, m, nil)
+	resp.TcQosMode, resp.TcQosScale, resp.TcQosScaleExplicit = qos.mode, qos.scale, qos.explicit
+	if name := readHotspotIfaceName(s.hncDir); name != "" {
+		if idx, err := resolveIfaceIndexForRestore(name); err == nil {
+			resp.QosFallback = tcFallbackActive(s.hncDir, name, idx, nil)
+		}
 	}
-	resp.TcQosScale = anyToRuleInt(m["tc_qos_scale"])
 	// rc32: 全局带宽整形器状态
 	resp.GlobalShaperEnabled = boolField(m, "global_shaper_enabled")
 	resp.GlobalShaperDown = anyToRuleString(m["global_shaper_down"])
 	resp.GlobalShaperUp = anyToRuleString(m["global_shaper_up"])
-	if b, err := readDPIRulesFile(s.hncDir+"/run/tc_qos_mode", 64); err == nil {
-		if v := strings.TrimSpace(string(b)); v != "" {
-			resp.TcQosMode = v
-		}
-	}
-	if b, err := readDPIRulesFile(s.hncDir+"/run/tc_qos_scale", 64); err == nil {
-		if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
-			resp.TcQosScale = n
-		}
-	}
-	if resp.TcQosMode != "precise" {
-		resp.TcQosMode = "compat"
-	}
-	if resp.TcQosScale < 50 || resp.TcQosScale > 120 {
-		resp.TcQosScale = 100
-	}
-	if _, err := os.Stat(s.hncDir + "/run/tc_qos_fallback"); err == nil {
-		resp.QosFallback = true
-	}
 	// rc35: 用户维护的飞轮排除名单(VPN/代理),从 etc/flywheel_exclude.json 读。
 	resp.FlywheelExcludeUser = loadFlywheelExcludeUser(s.hncDir)
 	resp.SimEnabled = s.simOn()

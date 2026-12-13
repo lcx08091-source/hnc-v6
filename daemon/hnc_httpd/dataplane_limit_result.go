@@ -46,6 +46,8 @@ type limitPrevKernel struct {
 	MarkMask uint32
 	IP       string
 
+	QoS         tcQoSConfig
+	DownScale   int
 	ChildBps    uint64
 	SharedUp    bool
 	DownKnown   bool

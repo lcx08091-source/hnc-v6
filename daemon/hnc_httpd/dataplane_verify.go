@@ -139,6 +139,8 @@ type DataplaneAppClassEntry struct {
 
 // DataplaneDeviceEntry 单台受控设备的数据面核验结果。
 type DataplaneDeviceEntry struct {
+	DownCalibratedKbps    uint64                   `json:"down_calibrated_kbps,omitempty"`
+	DownScalePercent      int                      `json:"down_scale_percent,omitempty"`
 	DownKernelCeilKbps    uint64                   `json:"down_kernel_ceil_kbps,omitempty"`
 	UpKernelCeilKbps      uint64                   `json:"up_kernel_ceil_kbps,omitempty"`
 	DownQueue             *DPQueueStats            `json:"down_queue"`
@@ -344,7 +346,19 @@ func realDPVerifyEnv(s *server) *dpVerifyEnv {
 		BPFIPMapPin:       dpBPFIPMapPath,
 		BPFTetherLimitPin: dpBPFTetherLimitPath,
 		Now:               time.Now,
-		ReadFile:          os.ReadFile,
+		ReadFile: func(path string) ([]byte, error) {
+			switch filepath.Dir(path) {
+			case filepath.Join(hncDir, "run"):
+				name := filepath.Base(path)
+				if strings.HasPrefix(name, "tc_") || name == "hnc_state" || name == "iface.cache" {
+					return readStatusFile(path, 128)
+				}
+				return readStatusFile(path, statusJSONLimit(path))
+			case filepath.Join(hncDir, "data"):
+				return readStatusFile(path, statusJSONLimit(path))
+			}
+			return os.ReadFile(path)
+		},
 		Exists: func(path string) bool {
 			_, err := os.Stat(path)
 			return err == nil
@@ -811,6 +825,8 @@ type dpIndexedAppLimit struct {
 }
 
 type dpReadHealth struct {
+	qos       tcQoSConfig
+	downScale int
 	dpInspection
 	downHTBReadOK   bool
 	upHTBUnreadable bool
@@ -881,6 +897,7 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 	if hotspotActive && env.Ifindex != nil {
 		readHealth.downIndex = env.Ifindex(iface)
 		readHealth.upIndex = env.Ifindex(uplinkIface)
+		readHealth.downScale = readHealth.qos.downScale(env.HNCDir, iface, readHealth.downIndex, env.ReadFile)
 	}
 
 	// 2. 读取下行热点口与上行 ifb0 的 HTB 队列统计(优先 Go 原生 Netlink, 失败自动回退 tc -s 文本)
@@ -1037,6 +1054,14 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 		Devices:            devicesOut,
 		GoroutineLeak:      leakSum,
 	}
+}
+
+// 只在有下行目标且比例确实生效时返回诊断字段。单位是 kbit/s 和百分比。
+func (h *dpReadHealth) calibration(mbps float64) (uint64, int) {
+	if mbps <= 0 || h.downScale < 50 || h.downScale > 120 || h.downScale == 100 {
+		return 0, 0
+	}
+	return scaledDownBps(uint64(math.Round(mbps*125000)), h.downScale) / 125, h.downScale
 }
 
 func dpResolveHotspotIface(env *dpVerifyEnv, override string) (string, bool) {
@@ -1218,6 +1243,7 @@ func dpLoadControlledSpecs(env *dpVerifyEnv) ([]dpControlledSpec, bool) {
 }
 func dpLoadSpecsWithHealth(env *dpVerifyEnv, h *dpReadHealth) ([]dpControlledSpec, bool) {
 	rulesMap, devsMap, appLimits := dpReadRules(env, h)
+	h.qos = resolveTCQoS(env.HNCDir, rulesMap, env.ReadFile)
 	namesMap := dpReadJSONMap(env, filepath.Join(env.HNCDir, "data", "device_names.json"))
 
 	quicBlock := dpJSONBool(rulesMap["quic_block"])
@@ -1366,7 +1392,7 @@ func dpEvaluateDevice(
 	upSt, upClassPresent := dpLookupDeviceHTBStats(upStats, classID, sp.markID, false)
 
 	// 同名热点复用和 mark 重新分配都是新样本，避免把上一位客户端的流量记给下一位。
-	sensor := fmt.Sprintf("%s/%d/%s/%d/%s/%s/%s/%g/%g/%v/%t/%t/%t/%t", iface, readHealth.downIndex, uplinkIface, readHealth.upIndex, sp.mac, sp.ip, classID, sp.downMbps, sp.upMbps, sp.delay, sp.sqmEnabled, sp.appQoS, sp.online, sp.pendingSync)
+	sensor := fmt.Sprintf("%s/%d/%d/%s/%d/%s/%s/%s/%g/%g/%v/%t/%t/%t/%t", iface, readHealth.downIndex, readHealth.downScale, uplinkIface, readHealth.upIndex, sp.mac, sp.ip, classID, sp.downMbps, sp.upMbps, sp.delay, sp.sqmEnabled, sp.appQoS, sp.online, sp.pendingSync)
 	var downDeltaBytes, downDeltaDrops uint64
 	var downObsKbps float64
 	var downObsReady bool
@@ -1528,7 +1554,10 @@ func dpEvaluateDevice(
 		effUpMbps = sp.upMbps
 	}
 
+	calibrated, percent := readHealth.calibration(effDownMbps)
 	return DataplaneDeviceEntry{
+		DownCalibratedKbps:    calibrated,
+		DownScalePercent:      percent,
 		DownQueue:             downSt.Queue,
 		DownKernelCeilKbps:    downSt.CeilKbps,
 		UpKernelCeilKbps:      upSt.CeilKbps,
@@ -1786,8 +1815,19 @@ func dpComputeDeviceVerdictEx(
 		if sp.downMbps > 0 && downSt.CeilKbps == 0 || sp.upMbps > 0 && !policeActive && upSt.CeilKbps == 0 {
 			return "unavailable", "tc_rate_unavailable", "速率不可读", "内核未返回完整的带宽上限，无法核验。", "", ""
 		}
-		if sp.downMbps > 0 && !dpClassRateMatches(downSt.CeilKbps, sp.downMbps) {
-			return "missing_rule", "htb_down_rate_mismatch", "下行速率不符", fmt.Sprintf("目标 %.3f Mbps，队列上限 %d kbit/s。", sp.downMbps, downSt.CeilKbps), "", "重新下发限速规则"
+		if sp.downMbps > 0 {
+			want := sp.downMbps
+			calibrated, percent := readHealth.calibration(want)
+			if percent != 0 {
+				want = float64(calibrated) / 1000
+			}
+			if !dpClassRateMatches(downSt.CeilKbps, want) {
+				msg := fmt.Sprintf("目标 %.3f Mbps，队列上限 %d kbit/s。", sp.downMbps, downSt.CeilKbps)
+				if percent != 0 {
+					msg = fmt.Sprintf("目标 %.3f Mbps，按 %d%% 校准为 %d kbit/s，队列上限 %d kbit/s。", sp.downMbps, percent, calibrated, downSt.CeilKbps)
+				}
+				return "missing_rule", "htb_down_rate_mismatch", "下行速率不符", msg, "", "重新下发限速规则"
+			}
 		}
 		if sp.upMbps > 0 && !policeActive && !dpClassRateMatches(upSt.CeilKbps, sp.upMbps) {
 			return "missing_rule", "htb_up_rate_mismatch", "上行速率不符", fmt.Sprintf("目标 %.3f Mbps，队列上限 %d kbit/s。", sp.upMbps, upSt.CeilKbps), "", "重新下发限速规则"

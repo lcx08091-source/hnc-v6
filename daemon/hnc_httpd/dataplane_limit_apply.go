@@ -155,7 +155,8 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		}
 	}
 
-	dm, existed, err := rulesStore.limitDeviceAndSlot(dir, mac)
+	dm, qos, err := readLimitProfile(dir, mac)
+	existed := dm != nil
 	if err != nil {
 		res.Cause = err.Error()
 		return res
@@ -189,7 +190,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 				}
 			}
 		}()
-		dm, _, err = rulesStore.limitDeviceAndSlot(dir, mac)
+		dm, qos, err = readLimitProfile(dir, mac)
 		if err != nil || anyToRuleInt(dm["mark_id"]) != mid {
 			return res
 		}
@@ -224,6 +225,9 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 
 	// 读不回基线则禁止原生改动，以免失败后用配置猜测内核原值。
 	prev := limitPrevKernel{Iface: iface, Ifidx: idx, IfbIdx: ifb, Minor: minor, MarkVal: mark, MarkMask: mask, IP: ip, SharedUp: sharedUp, UpMode: limitUpModeNone}
+	prev.QoS = qos
+	prev.DownScale = qos.downScale(dir, iface, idx, nil)
+	dnBps = scaledDownBps(dnBps, prev.DownScale)
 	prev.DownBps, prev.DownExisted, err = nlReadDeviceClassRate(idx, minor)
 	if err == nil {
 		prev.ChildBps, err = limitDefaultChildRate(dir, iface, mac, idx, minor, mid, dm)
@@ -340,7 +344,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		return lost(err)
 	}
 	res.DownTouched = true
-	if err := applyLimitClass(dir, iface, idx, minor, mark, mask, ip, dnBps, sharedDn, false); err != nil {
+	if err := applyLimitClass(dir, iface, idx, minor, mark, mask, ip, dnBps, sharedDn, false, qos); err != nil {
 		return fail(limitStepDown, err)
 	}
 	if err := guard(); err != nil {
@@ -365,7 +369,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 	}
 	if ifb > 0 {
 		res.UpTouched = true
-		if err := applyLimitClass(dir, "ifb0", ifb, minor, mark, mask, ip, upBps, sharedUp, true); err != nil {
+		if err := applyLimitClass(dir, "ifb0", ifb, minor, mark, mask, ip, upBps, sharedUp, true, qos); err != nil {
 			return fail(limitStepUp, err)
 		}
 	}
@@ -442,7 +446,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 	return res
 }
 
-func applyLimitClass(dir, iface string, idx int, minor uint16, mark, mask uint32, ip string, rate uint64, shared, up bool) error {
+func applyLimitClass(dir, iface string, idx int, minor uint16, mark, mask uint32, ip string, rate uint64, shared, up bool, qos tcQoSConfig) error {
 	if !limitRootLive(dir, iface, idx) {
 		return errors.New("根队列归属已变化")
 	}
@@ -452,7 +456,8 @@ func applyLimitClass(dir, iface string, idx int, minor uint16, mark, mask uint32
 		}
 		return nlVerifyDeviceClass(idx, minor, false, 0)
 	}
-	var burst, quantum uint32
+	burst := qos.burst(rate)
+	var quantum uint32
 	if rate == 0 {
 		rate, burst, quantum = DefaultHTBRootRateBps, DefaultHTBRootBurstB, DefaultHTBRootQuantumB
 	}
