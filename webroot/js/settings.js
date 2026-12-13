@@ -2647,7 +2647,8 @@ function dpvDeltaBytes(val) {
 function dpvRateMbps(mbps) {
   var m = dpvNum(mbps, 0);
   if (m <= 0) return '不限速';
-  if (m >= 1) return (Math.abs(m - Math.round(m)) < 1e-6 ? Math.round(m) : Number(m.toFixed(1))) + ' Mbps';
+  // 目标按整数 Kbps 保存。保留三位避免 1.001 Mbps 在对照内核读回时变成 1 Mbps。
+  if (m >= 1) return Number(m.toFixed(3)) + ' Mbps';
   return Math.max(1, Math.round(m * 1000)) + ' Kbps';
 }
 
@@ -2851,6 +2852,11 @@ function dpvNormalize(raw, leakOn) {
       ? dpvNum(d.up_limit_mbps, 0)
       : dpvNum(d.rate_up_kbps, 0) / 1000;
 
+    // 只采用后端同一次核验给出的设备下行校准值，不从设备目标或内核读回反推。
+    var scale = d.down_scale_percent, adjusted = d.down_calibrated_kbps;
+    var calibrated = downLimitMbps > 0 && Number.isSafeInteger(adjusted) && adjusted > 0 &&
+      Number.isInteger(scale) && scale >= 50 && scale <= 120 && scale !== 100;
+
     var rawApps = Array.isArray(d.app_classes)
       ? d.app_classes
       : (Array.isArray(d.app_subclasses) ? d.app_subclasses : []);
@@ -2939,6 +2945,8 @@ function dpvNormalize(raw, leakOn) {
       mark_hex: markHex,
       class_id: classId,
       down_limit_mbps: downLimitMbps,
+      down_scale_percent: calibrated ? scale : null,
+      down_calibrated_kbps: calibrated ? adjusted : null,
       up_limit_mbps: upLimitMbps,
       app_qos: Boolean(d.app_qos),
       limit_apply_mode: dpvStr(d.limit_apply_mode, ''),
@@ -3574,6 +3582,8 @@ function dpvRenderDeviceItemHtml(dev, iface) {
     (dev.class_id && dev.class_id !== '—' ? '<span class="dpv-mono-tag">HTB ' + dpvEsc(dev.class_id) + ' (mid=' + dpvInt(dev.mark_id) + ')</span>' : '') +
     (dev.mark_hex && dev.mark_hex !== '—' ? '<span class="dpv-mono-tag">Mark ' + dpvEsc(dev.mark_hex) + '</span>' : '') +
     '    <span class="dpv-mono-tag">限速 ↓' + dpvEsc(dpvRateMbps(dev.down_limit_mbps)) + ' / ↑' + dpvEsc(dpvRateMbps(dev.up_limit_mbps)) + '</span>' +
+    (dev.down_calibrated_kbps ? '<span class="dpv-mono-tag">校准后下行 ' +
+      dpvEsc(dpvRateMbps(dev.down_calibrated_kbps / 1000)) + '（' + dpvInt(dev.down_scale_percent) + '%）</span>' : '') +
     (dev.down_kernel_ceil_kbps || dev.up_kernel_ceil_kbps ? '<span class="dpv-mono-tag">内核上限 ↓' +
       (dev.down_kernel_ceil_kbps ? dpvObsRate(dev.down_kernel_ceil_kbps) : '—') + ' / ↑' +
       (dev.up_kernel_ceil_kbps ? dpvObsRate(dev.up_kernel_ceil_kbps) : '—') + '</span>' : '') +
