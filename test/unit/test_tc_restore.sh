@@ -232,7 +232,7 @@ mock_teardown
 
 test_start "防火墙恢复：仅使用指定目录的规则和应用快照，排除失效目标和待上线设备"
 restore_env
-snap="$HNC_DIR/snapshot"
+snap="$HNC_DIR/run/.iptables.Ae01ER"
 mkdir -p "$snap"
 echo 'invalid' > "$rules"
 echo 'invalid' > "$clients"
