@@ -433,7 +433,7 @@ function morphAttrs(a, b) {
   if (isTextInp && keepDirty) {
     var baseVal = a.getAttribute('data-dirty-base');
     if (baseVal == null) baseVal = '';
-    var control = a.closest && a.closest('.bw-ctrl, [data-foldkey^="dly-"], [data-foldkey="gs"], [data-foldkey="autorate"]');
+    var control = a.closest && a.closest('.bw-ctrl, [data-foldkey^="dly-"], [data-foldkey="gs"], [data-foldkey="autorate"], #webacc-macs');
     if (bVal === a.value || (!control && bVal !== baseVal)) {
       keepDirty = false;
       a.removeAttribute('data-dirty');
