@@ -476,7 +476,7 @@ rb_pack_cfg_snapshot() (
     case "$_pc_rc" in
         0) [ -s "$_pc_dir/manifest.sha256" ] && { [ -s "$_pc_dir/rules.json" ] || [ ! -e "$1/data/rules.json" ]; } &&
                 printf '1\n' > "$1/.prev.tmp/config.version"; return $? ;;
-        # 已有稳定版快照时，禁止把不可读或未脱敏的当前配置当作新基准。
+        # 刷新已有回退快照时，禁止把不可读或未脱敏的当前配置当作新基准。
         127) [ "${3:-}" != refresh ] || return 74 ;;
         *) return "$_pc_rc" ;;
     esac
@@ -658,10 +658,25 @@ rb_recover_pending() {
     return 1
 }
 
-# 只有明确退回稳定版之后才能更新该底包的用户配置。单凭版本号相同
+# 正式版底包继续跨预发布版本保留。直接安装 RC 的设备可能只有一份 RC
+# 快照，退回后再次升级时，不能用混合运行树覆盖这份唯一的回退副本。
+# 只保护 HNC 创建、与当前同代的 RC。运行版本不同的 RC 仍按原规则轮换。
+rb_keep_snapshot() (
+    rb_runtime_ok "$_prev" || return 1
+    if rb_is_stable_vc "$_prev_ver"; then
+        [ -f "$_d/rollback.observing" ] || rb_is_prerelease_vc "$_old" ||
+            { [ -n "$_prev_norm" ] && [ "$_old_norm" = "$_prev_norm" ]; }
+        return $?
+    fi
+    rb_is_prerelease_vc "$_prev_ver" && [ "$_old_norm" = "$_prev_norm" ] &&
+        [ -f "$_prev/.hnc-snapshot" ] && [ "$(cat "$_prev/.hnc-snapshot")" = hnc-snapshot-v1 ] &&
+        [ "$(rb_mod_vc "$_prev")" = "$_prev_ver" ]
+)
+
+# 只有明确完成回退之后才能更新该底包的用户配置。单凭版本号相同
 # 不能区分回退、普通重启和上次同步中断。核对上次回执、钉住版本及核心
 # 文件。仅识别本脚本生成的两种成功回执，跳过配置恢复时仍保留旧快照。
-rb_confirmed_stable_rollback() (
+rb_confirmed_rollback() (
     [ "$_old_norm" = "$_prev_norm" ] && [ -n "$_new_norm" ] && [ "$_new_norm" != "$_old_norm" ] &&
         [ ! -e "$_d/rollback.observing" ] && rb_norm_vc "$_pin" && [ "$_rb_vc" -gt 0 ] &&
         [ "$_rb_vc" != "$_old_norm" ] && [ "$_rb_vc" != "$_new_norm" ] || return 1
@@ -731,22 +746,20 @@ rb_snapshot() {
         rb_norm_vc "$_old" && _old_norm=$_rb_vc || _old_norm=""
         rb_norm_vc "$_new" && _new_norm=$_rb_vc || _new_norm=""
         rb_norm_vc "$_prev_ver" && _prev_norm=$_rb_vc || _prev_norm=""
-        if rb_runtime_ok "$_prev" \
-           && rb_is_stable_vc "$_prev_ver" \
-           && { [ -f "$_d/rollback.observing" ] || rb_is_prerelease_vc "$_old" || { [ -n "$_prev_norm" ] && [ "$_old_norm" = "$_prev_norm" ]; }; }; then
-            if rb_confirmed_stable_rollback; then
-                # 用户可能在退回稳定版后改过限速与安全设置。复用稳定底包，
+        if rb_keep_snapshot; then
+            if rb_confirmed_rollback; then
+                # 用户可能在回退后改过限速与安全设置。复用先前底包，
                 # 只重采配置；整组换名之前保留旧快照、钉住状态和回滚回执。
                 rb_pack_snapshot refresh || {
                     _pack_rc=$?
-                    rb_log "snapshot: stable configuration refresh failed rc=$_pack_rc; keeping pin, defer upgrade"
+                    rb_log "snapshot: configuration refresh failed rc=$_pack_rc; keeping pin, defer upgrade"
                     rb_clear_snapshot "$_tmp" || return 74
                     [ "$_pack_rc" != 75 ] || return 75
                     return 74
                 }
                 rb_log "snapshot: refreshed configuration after rollback to v$_old"
             fi
-            rb_log "snapshot: preserve golden stable .prev (vc=$_prev_norm) across v$_old -> v$_new"
+            rb_log "snapshot: preserve verified .prev (vc=$_prev_norm) across v$_old -> v$_new"
             rm -f "$_d/rollback.pinned" "$_d/rollback.json" "$_d/rollback.ack" 2>/dev/null || true
             echo 0 > "$_d/rollback.failstreak" 2>/dev/null || true
             echo 0 > "$_d/rollback.restarts" 2>/dev/null || true

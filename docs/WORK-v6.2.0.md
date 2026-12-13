@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 已配对浏览器同时载入多个资源，单核竞态构建超过原请求时限 | `8fe4e67` 合并同会话的比对，逐请求复核。`TestSessionCheckSharing620` 覆盖成功、失败、过期和隔离 | 宿主临时会话，未实测手机功耗或管理器 WebView |
 | 撤销后仍可能使用旧鉴权结果，退出反馈和存储状态不一致 | `4f26089`、`1bcbf03` 复核会话，限定重试范围。`TestSessionChangesDuringVerification620`、`TestSessionRevokeReplay620`、`TestSessionIndependentRetry620`、`TestSessionQueueRecovery620` 和 `logout-revocation-feedback` | 临时目录、受控并发与本机接口。真机重启持久化和多浏览器复测见[真机指南](ANDROID-v6.2.0.md) |
-| 升级用户可能来自正式版或 Dev | `test/fixtures/upgrade620.py` 默认读取 6.1.1，`--from-rc1` 读取 RC1。均比对当前真实清单，保留原始回滚检查 | 仅执行宿主版离线助手和隔离的脚本，Android 安装器待验 |
+| 只有候选版回退副本时，混合运行目录或缺失的应用规则会被打包进唯一的备份 | `bin/hnc_rollback.sh` 保护 HNC 创建、同版且有明确标识的副本。确认回退后只刷新脱敏配置，刷新失败时保留原件和钉住状态。不同代的候选正常轮换，正式版备份仍优先保留 | `test/unit/test_rollback.sh` 新增混合目录与换代断言。`test/fixtures/upgrade620.py` 默认读取 6.1.1，`--from-rc1` 读取 RC1，`--via-rc1` 配合 RC1 版 Linux 助手核验连续升级。Android 安装器待验 |
 
 ## 基线和范围
 

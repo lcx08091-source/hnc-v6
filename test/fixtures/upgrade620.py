@@ -3,9 +3,10 @@
 
 可在 hnc_httpd 后追加 Linux BusyBox 可执行文件路径，以其 timeout 复测。
 默认从 v6.1.1 升级。加 --from-rc1 改用 RC1 的发布提交。
+加 --via-rc1 /路径/RC1版Linux助手，验证 v6.1.1 → RC1 → 当前候选的连续升级与回退。
 宿主 Linux 和 Python 3.12，需可读的原版提交和当前源码构建的 Linux hnc_httpd。
 在临时目录重放两版打包的相关文件、安装与引导脚本。老版及其他原生
-组件是不可工作的占位文件。只运行新版 httpd 离线命令。服务脚本只取
+组件是不可工作的占位文件。只运行指定的 Linux httpd 离线命令。服务脚本只取
 安装恢复和 DPI 配置段。SIGKILL 仅用于临时测试子进程组，不操作网络、
 真实服务或 Android 设置。
 """
@@ -28,6 +29,7 @@ import tempfile
 REPO = Path(__file__).resolve().parents[2]
 BASE = "ada83189ba92daf7b0e297136b14d531f15acb55"
 OLD, OLD_TAG = "6010001", "v6.1.1"
+RC1 = ("45e4613181c15aa838dc2e71ff3b1177098ac57d", "6019301", "v6.2.0-rc.1")
 HTTPD = Path("daemon/hnc_httpd/hnc_httpd")
 DEV = "https://raw.githubusercontent.com/lcx08091-source/hnc-v6/dev/update-dev.json"
 MAC = "02:00:00:00:00:11"
@@ -48,10 +50,10 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def package(root, binary):
+def package(root, binary, history=None):
     # 两版只取安装和服务实际读取的路径。排除 CI 工具，与打包清单一致。
     paths = ["bin", "data", "webroot", "customize.sh", "module.prop", "post-fs-data.sh", "service.sh"]
-    if binary:
+    if binary and history is None:
         for name in paths:
             src = REPO / name
             if src.is_dir():
@@ -59,9 +61,12 @@ def package(root, binary):
             else:
                 shutil.copy2(src, root / name)
     else:
-        raw = subprocess.check_output(["git", "archive", BASE, *paths], cwd=REPO)
+        rev, code, tag = history or (BASE, OLD, OLD_TAG)
+        raw = subprocess.check_output(["git", "archive", rev, *paths], cwd=REPO)
         with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
             archive.extractall(root, filter="data")
+        meta = (root / "module.prop").read_text()
+        assert f"version={tag}\n" in meta and f"versionCode={code}\n" in meta
     if any(item.is_symlink() for item in root.rglob("*")):
         raise RuntimeError("测试包不能包含符号链接")
     for path in (root / "bin").iterdir():
@@ -71,15 +76,15 @@ def package(root, binary):
                                    "inject_version_to_docs", "json_regression_test")):
             path.unlink()
     prop = root / "module.prop"
-    if binary:
+    if binary and history is None:
         # 必须由当前源码的真实版本触发升级，不在副本中改写版本号。
         target = read(REPO / "update-dev.json")
         assert f"version={target['version']}\n" in prop.read_text()
         assert f"versionCode={target['versionCode']}\n" in prop.read_text()
+    if binary:
         (root / HTTPD).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(binary, root / HTTPD)
     else:
-        assert f"version={OLD_TAG}\n" in prop.read_text() and f"versionCode={OLD}\n" in prop.read_text()
         write(root / HTTPD, "#!/bin/sh\nexit 2\n")
     version = re.search(r"^versionCode=(\d+)$", prop.read_text(), re.M)[1]
     write(root / "bin/hnc_pkg_abi", "arm64-v8a\n")
@@ -106,7 +111,7 @@ def verify_tree(root, expected):
     assert not mismatch, f"运行文件不一致 {mismatch}"
 
 
-def scenario(tmp, binary, busybox):
+def scenario(tmp, binary, busybox, via=None):
     adb = tmp / "data/adb"
     live = adb / "modules/hotspot_net_ctl"
     stage = adb / "modules_update/hotspot_net_ctl"
@@ -242,6 +247,74 @@ exec "$HNC_HELPER_TIMEOUT" "$@"
     baseline = snapshot(home)
     print(f"PASS {OLD_TAG} 老安装树 {len(baseline)} 项，官方 Dev、自定义设备、应用和 DPI 配置")
 
+    def observe_failure():
+        for attempt in range(1, 7):
+            assert not list(run.glob("*.pid"))
+            shell(live / "bin/hnc_rollback.sh", "observe", home, expect=9 if attempt == 6 else 0)
+            if attempt < 6:
+                version(new)
+                assert (data / "rollback.failstreak").read_text().strip() == str(attempt)
+        version(OLD)
+        verify_tree(home, baseline)
+        result = read(data / "rollback.json")
+        assert result["from"] == new and result["to"] == OLD and result["action"] == "rolled_back", result
+        assert (data / "rollback.pinned").read_text().strip() == new
+
+    if via is not None:
+        def advance(helper, source, saved):
+            target = package(stage, helper, source)
+            install(stage)
+            live.rename(tmp / saved)
+            stage.rename(live)
+            boot()
+            service()
+            version(target)
+            channel("status")
+            assert_user()
+            return target
+
+        assert advance(via, RC1, "stable") == RC1[1]
+        prev = home / ".prev"
+        verify_tree(prev, baseline)
+        assert (prev / "version").read_text().strip() == OLD
+        manifest = prev / "data_cfg/manifest.sha256"
+        saved_manifest = manifest.read_bytes()
+        # 已过观察期的状态。另有独立测试覆盖观察期内连续升级。
+        (data / "rollback.observing").unlink()
+        rules["devices"][MAC]["down_mbps"] = 4.75
+        apps["items"][0]["down_mbps"] = 0.75
+        app_flat = f"{APP_MAC} video 0.75\n"
+        tokens = {"token": "intermediate-fixture-only"}
+        put(data / "rules.json", rules)
+        put(data / "app_limits.json", apps)
+        write(data / "app_limits.flat", app_flat)
+        put(data / "remote_tokens.json", tokens)
+        new = advance(binary, None, "rc1")
+        assert int(new) > int(RC1[1]) > int(OLD)
+        verify_tree(prev, baseline)
+        assert (prev / "version").read_text().strip() == OLD
+        assert manifest.read_bytes() == saved_manifest
+        assert read(prev / "data_cfg/rules.json")["devices"][MAC]["down_mbps"] == 11.25
+        assert read(prev / "data_cfg/app_limits.json")["items"][0]["down_mbps"] == 1.75
+        assert not (prev / "data_cfg/remote_tokens.json").exists()
+        print(f"PASS {OLD} → {RC1[1]} → {new} 运行树保留 4.75/0.75，正式版底包及 11.25/1.75 未覆盖")
+        put(data / "rules.json", dict(rules, devices={}, hotspot_pass="changed-test-only"))
+        tokens = {"token": "current-fixture-only"}
+        put(data / "remote_tokens.json", tokens)
+        observe_failure()
+        rules["hotspot_pass"] = "changed-test-only"
+        rules["devices"][MAC]["down_mbps"] = 11.25
+        apps["items"][0]["down_mbps"] = 1.75
+        app_flat = f"{APP_MAC} video 1.75\n"
+        assert_user()
+        boot()
+        service()
+        version(OLD)
+        verify_tree(home, baseline)
+        assert_user()
+        print("PASS 连续升级失败退回原正式版程序与配置，保留最新配对、密码和 Dev 选择")
+        return
+
     new = package(stage, binary)
     assert int(new) > int(OLD)
     install(stage, expect=1, HNC_ABI_OVERRIDE="armeabi-v7a")
@@ -324,19 +397,6 @@ exec /bin/mv "$@"
     tokens = {"token": "updated-fixture-only"}
     put(data / "remote_tokens.json", tokens)
 
-    def observe_failure():
-        for attempt in range(1, 7):
-            assert not list(run.glob("*.pid"))
-            shell(live / "bin/hnc_rollback.sh", "observe", home, expect=9 if attempt == 6 else 0)
-            if attempt < 6:
-                version(new)
-                assert (data / "rollback.failstreak").read_text().strip() == str(attempt)
-        version(OLD)
-        verify_tree(home, baseline)
-        result = read(data / "rollback.json")
-        assert result["from"] == new and result["to"] == OLD and result["action"] == "rolled_back", result
-        assert (data / "rollback.pinned").read_text().strip() == new
-
     observe_failure()
     rules["hotspot_pass"] = "changed-test-only"
     assert_user()
@@ -392,15 +452,18 @@ exec /bin/mv "$@"
         else:
             write(clone / "bin/hnc_watchdog", "unexpected")
         shell(rollback, "snapshot", live, clone, HNC_RB_DEFER_VERSION="1")
+        verify_tree(clone / ".prev", baseline)
         assert (clone / ".prev/data_cfg/manifest.sha256").read_bytes() == original, state
         assert read(clone / ".prev/data_cfg/rules.json")["devices"][MAC]["down_mbps"] == 11.25, state
+        assert read(clone / ".prev/data_cfg/app_limits.json")["items"][0]["down_mbps"] == 1.75, state
         shutil.rmtree(clone)
-    print("PASS 未发布、观察期、回执不符、跳过恢复及混合运行树均不覆盖稳定底包配置")
+    print("PASS 未发布、观察期、回执不符、跳过恢复及混合运行树均不覆盖已有程序和配置")
 
     def prior_intact():
         version(OLD)
         verify_tree(prev, baseline)
         assert manifest.read_bytes() == original
+        assert read(prev / "data_cfg/app_limits.json")["items"][0]["down_mbps"] == 1.75
         assert not (home / ".prev.tmp").exists()
         assert (data / "rollback.pinned").read_text().strip() == read(data / "rollback.json")["from"]
         assert not (data / "rollback.observing").exists()
@@ -467,11 +530,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("httpd", type=Path)
     parser.add_argument("busybox", type=Path, nargs="?")
-    parser.add_argument("--from-rc1", action="store_true", help="从 v6.2.0-rc.1 的发布提交升级")
+    history = parser.add_mutually_exclusive_group()
+    history.add_argument("--from-rc1", action="store_true", help="从 v6.2.0-rc.1 的发布提交升级")
+    history.add_argument("--via-rc1", type=Path, help="使用指定的 RC1 版 Linux 助手，从正式版连续升级")
     args = parser.parse_args()
     if args.from_rc1:
-        BASE = "45e4613181c15aa838dc2e71ff3b1177098ac57d"
-        OLD, OLD_TAG = "6019301", "v6.2.0-rc.1"
+        BASE, OLD, OLD_TAG = RC1
     helper = args.httpd.resolve(strict=True)
     if not helper.is_file() or not os.access(helper, os.X_OK):
         raise SystemExit(__doc__)
@@ -481,7 +545,7 @@ if __name__ == "__main__":
         raise RuntimeError("不能接管测试子进程")
     try:
         with tempfile.TemporaryDirectory(prefix="hnc-upgrade620-") as scratch:
-            scenario(Path(scratch), helper, busybox)
+            scenario(Path(scratch), helper, busybox, args.via_rc1.resolve(strict=True) if args.via_rc1 else None)
     finally:
         if busybox:
             while True:

@@ -228,6 +228,42 @@ i=0; while [ $i -lt 6 ]; do rbrun observe "$HNC" >/dev/null 2>&1; i=$((i+1)); do
 [ -f "$HNC/data/rollback.json" ] && [ ! -f "$HNC/data/rollback.ack" ] \
   && test_pass || test_fail "ack 仍在: $(ls "$HNC/data")"
 
+test_start "rollback: 只有同代 RC 回退副本时，混合运行树不能替换原程序或配置"
+rbseed 6019302 6019301
+echo "versionCode=6019301" > "$HNC/module.prop"
+echo '{"items":[{"k":"old"}]}' > "$HNC/data/app_limits.json"
+rbrun snapshot "$MOD" "$HNC"; _rc_first=$?
+echo 6019301 > "$HNC/data/runtime_version"
+echo 6019302 > "$HNC/data/rollback.pinned"
+printf '{"from":"6019302","to":"6019301","reason":"failstreak=6 restarts=0","at":1796153520,"action":"rolled_back"}\n' > "$HNC/data/rollback.json"
+rm -f "$HNC/data/rollback.observing" "$HNC/data/app_limits.json"
+echo "INCOMPLETE" > "$HNC/bin/hnc_watchdog"
+echo "versionCode=6019303" > "$MOD/module.prop"
+rbrun snapshot "$MOD" "$HNC"; _rc_next=$?
+if [ "$_rc_first" = 0 ] && [ "$_rc_next" = 0 ] && [ "$(cat "$HNC/.prev/version")" = 6019301 ] &&
+  [ "$(cat "$HNC/.prev/bin/hnc_watchdog")" = OLD-BIN-v528 ] &&
+  grep -q '"k":"old"' "$HNC/.prev/data_cfg/app_limits.json"; then
+    test_pass
+else
+    test_fail "同代 RC 快照被混合目录替换 first=$_rc_first next=$_rc_next"
+fi
+
+test_start "rollback: 纯预发布连续升级时，运行版本变更后旧 RC 正常轮换"
+rbseed 6019302 6019301
+echo "versionCode=6019301" > "$HNC/module.prop"
+rbrun snapshot "$MOD" "$HNC"; _rc_first=$?
+rm -f "$HNC/data/rollback.observing"
+echo "versionCode=6019302" > "$HNC/module.prop"
+echo "RC2-BIN" > "$HNC/bin/hnc_watchdog"
+echo "versionCode=6019303" > "$MOD/module.prop"
+rbrun snapshot "$MOD" "$HNC"; _rc_next=$?
+if [ "$_rc_first" = 0 ] && [ "$_rc_next" = 0 ] && [ "$(cat "$HNC/.prev/version")" = 6019302 ] &&
+  [ "$(cat "$HNC/.prev/bin/hnc_watchdog")" = RC2-BIN ]; then
+    test_pass
+else
+    test_fail "上一代 RC 未更新 first=$_rc_first next=$_rc_next"
+fi
+
 test_start "rollback: 6000001 -> 6009202 -> 6009301 跨预发布连刷全程锁住 6000001 黄金 .prev 快照"
 rbseed 6009202 6000001
 printf 'id=hotspot_net_ctl\nversion=v6.1.0-beta.2\nversionCode=6009202\n' > "$MOD/module.prop"
