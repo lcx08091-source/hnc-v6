@@ -502,7 +502,7 @@ func dispatchSelfCaptureEvent(
 			dstIP = ev.DstIP.String()
 		}
 		if ipNames != nil && dstIP != "" {
-			ipNames.RecordConnName(dstIP, ev.TLS.SNI, output.IPNameSrcSNI, ev.Time)
+			ipNames.RecordConnName(dstIP, ev.TLS.SNI, output.IPNameSrcSNI, ev.Time, output.SelfCaptureScope)
 		}
 		if selfAttrib == nil {
 			return
@@ -541,10 +541,10 @@ func dispatchSelfCaptureEvent(
 
 		domainHost := ev.HTTP.Host
 		if domainHost != "" && ipNames != nil && dstIP != "" {
-			ipNames.RecordConnName(dstIP, domainHost, output.IPNameSrcHTTP, ev.Time)
+			ipNames.RecordConnName(dstIP, domainHost, output.IPNameSrcHTTP, ev.Time, output.SelfCaptureScope)
 		}
 		if domainHost == "" && ipNames != nil && dstIP != "" {
-			if e, ok := ipNames.Lookup(dstIP, ev.Time); ok && e.Name != "" {
+			if e, ok := ipNames.LookupForClient(dstIP, output.SelfCaptureScope, ev.Time); ok && e.Name != "" {
 				domainHost = e.Name
 			}
 		}
@@ -620,9 +620,9 @@ func dispatchSelfCaptureEvent(
 		}
 		if ipNames != nil && ev.DNS.IsResponse {
 			if len(ev.DNS.Records) > 0 {
-				ipNames.RecordDNSAnswers(ev.DNS.QName, ev.DNS.Records, ev.Time)
+				ipNames.RecordDNSAnswers(ev.DNS.QName, ev.DNS.Records, ev.Time, output.SelfCaptureScope)
 			} else if len(ev.DNS.Answers) > 0 {
-				ipNames.RecordDNS(ev.DNS.QName, ev.DNS.Answers, ev.DNS.TTL, ev.Time)
+				ipNames.RecordDNS(ev.DNS.QName, ev.DNS.Answers, ev.DNS.TTL, ev.Time, output.SelfCaptureScope)
 			}
 		}
 	}

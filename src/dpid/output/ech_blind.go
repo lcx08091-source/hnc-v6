@@ -55,6 +55,7 @@ type ECHBlindStats struct {
 
 // ECHSVCBHint 封装一条来自 DNS Type 65 HTTPS / Type 64 SVCB (及同包 CNAME/A/AAAA) 的观测记录。
 type ECHSVCBHint struct {
+	ClientKey    string
 	ClientIP     string
 	QName        string
 	Records      []DNSAnswer
@@ -68,6 +69,7 @@ type ECHSVCBHint struct {
 
 // ECHBlindQuery 表示一次待解盲的 TLS 1.3 / QUIC 连接查询输入。
 type ECHBlindQuery struct {
+	ClientKey   string
 	ClientIP    string
 	RemoteIP    string
 	DstPort     uint16
@@ -100,6 +102,7 @@ type ECHBlindVerdict struct {
 }
 
 type echSVCBRecord struct {
+	ambiguous    bool
 	qname        string
 	cnameHop     string
 	ruleID       string
@@ -292,12 +295,9 @@ func (e *ECHBlindEngine) RecordSVCB(hint ECHSVCBHint) {
 			ipSet[cip] = struct{}{}
 		}
 	}
-	for _, r := range hint.Records {
-		if r.Type == 1 || r.Type == 28 || r.Type == 64 || r.Type == 65 {
-			if cip := canonIP(r.Value); cip != "" {
-				ipSet[cip] = struct{}{}
-			}
-		}
+	addresses, _ := chainAddresses(qn, hint.Records)
+	for _, r := range addresses {
+		ipSet[r.Value] = struct{}{}
 	}
 	if len(ipSet) == 0 {
 		return
@@ -326,20 +326,32 @@ func (e *ECHBlindEngine) RecordSVCB(hint ECHSVCBHint) {
 		expireUnix:   expSec,
 	}
 
-	clientCanon := canonIP(hint.ClientIP)
+	clientCanon := hint.ClientKey
+	if clientCanon == "" {
+		clientCanon = CaptureClientKey("", hint.ClientIP)
+	}
 	e.mu.Lock()
 	e.pruneExpiredLocked(nowSec)
-	for rip := range ipSet {
-		if len(e.byRemoteIP) >= e.maxEntries {
-			e.evictOldestMapLocked(e.byRemoteIP)
+	store := func(table map[string]*echSVCBRecord, key string) {
+		prev := table[key]
+		if prev != nil && prev.observedUnix > nowSec {
+			return
 		}
-		e.byRemoteIP[rip] = rec
-		if clientCanon != "" {
-			ck := clientCanon + "|" + rip
-			if len(e.byClientIP) >= e.maxEntries {
-				e.evictOldestMapLocked(e.byClientIP)
-			}
-			e.byClientIP[ck] = rec
+		if prev != nil && prev.expireUnix > nowSec && (prev.ambiguous || prev.ruleID != rec.ruleID) {
+			// 同一租约下也可能复用 Anycast。冲突时不能用最后一条解释全部握手。
+			table[key] = &echSVCBRecord{ambiguous: true, observedUnix: nowSec, expireUnix: expSec}
+			return
+		}
+		if prev == nil && len(table) >= e.maxEntries {
+			e.evictOldestMapLocked(table)
+		}
+		table[key] = rec
+	}
+	for rip := range ipSet {
+		if clientCanon == "" {
+			store(e.byRemoteIP, rip)
+		} else {
+			store(e.byClientIP, clientCanon+"|"+rip)
 		}
 	}
 	e.mu.Unlock()
@@ -543,7 +555,10 @@ func (e *ECHBlindEngine) Infer(q ECHBlindQuery) (ECHBlindVerdict, bool) {
 	}
 
 	rip := canonIP(q.RemoteIP)
-	cip := canonIP(q.ClientIP)
+	cip := q.ClientKey
+	if cip == "" {
+		cip = CaptureClientKey("", q.ClientIP)
+	}
 
 	var shape SPLTShape
 	sig64 := q.SPLTSig64
@@ -561,13 +576,13 @@ func (e *ECHBlindEngine) Infer(q ECHBlindQuery) (ECHBlindVerdict, bool) {
 	clientScoped := false
 	if rip != "" {
 		if cip != "" {
-			if r := e.byClientIP[cip+"|"+rip]; r != nil && r.expireUnix >= nowSec {
+			if r := e.byClientIP[cip+"|"+rip]; r != nil && !r.ambiguous && r.expireUnix > nowSec && r.observedUnix <= nowSec {
 				svcbRec = r
 				clientScoped = true
 			}
 		}
 		if svcbRec == nil {
-			if r := e.byRemoteIP[rip]; r != nil && r.expireUnix >= nowSec {
+			if r := e.byRemoteIP[rip]; r != nil && !r.ambiguous && r.expireUnix > nowSec && r.observedUnix <= nowSec {
 				svcbRec = r
 			}
 		}
@@ -664,7 +679,7 @@ func (e *ECHBlindEngine) Infer(q ECHBlindQuery) (ECHBlindVerdict, bool) {
 		}
 	} else if q.IPNames != nil && rip != "" {
 		// 退回联合 IPNameTable 中的实时 DNS / CNAME 关联记录(兼容 Flush 前尚未计算 App 的内存条目)
-		if ent, ok := q.IPNames.Lookup(rip, now); ok {
+		if ent, ok := q.IPNames.LookupForClient(rip, cip, now); ok {
 			realHost = ent.Name
 			cnameHop = ent.CNAME
 			if ent.App != "" && !strings.HasPrefix(ent.App, "_") {

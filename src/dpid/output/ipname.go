@@ -74,9 +74,11 @@ func IsECHPublicName(name string) bool {
 
 // IPNameEntry 是 dpi_ipname.json 里的一条。
 type IPNameEntry struct {
-	Name string `json:"name"`
-	Src  string `json:"src"` // "dns" | "sni" | "http"
-	Ts   int64  `json:"ts"`
+	Client    string `json:"client,omitempty"`
+	Ambiguous bool   `json:"ambiguous,omitempty"`
+	Name      string `json:"name"`
+	Src       string `json:"src"` // "dns" | "sni" | "http"
+	Ts        int64  `json:"ts"`
 	// v5.18: DNS 条目的 CNAME 链末端规范名(与 name 不同时才有)。
 	CNAME string `json:"cname,omitempty"`
 	// v5.14: 域名按规则库归类的结果(Flush 时计算, 规则热更新后自动跟上)。
@@ -105,11 +107,12 @@ type ipNameFile struct {
 }
 
 type ipNameItem struct {
-	ip      string
-	e       IPNameEntry
-	expire  int64
-	seen    int64 // 最后一次 DNS/SNI 证据时间
-	fileExp int64 // 上次写盘时的 expire
+	ambiguousUntil int64
+	ip             string
+	e              IPNameEntry
+	expire         int64
+	seen           int64 // 最后一次 DNS/SNI 证据时间
+	fileExp        int64 // 上次写盘时的 expire
 }
 
 // IPNameTable 是并发安全的 IP → 域名 LRU 表。
@@ -180,7 +183,7 @@ func dnsKeepSec(ttl uint32) int64 {
 
 // RecordDNS 是旧接口: answers 形如 "1.2.3.4" / "CNAME:xxx", 全部地址映射到
 // qname, 统一使用 ttl; 最后一个 CNAME 目标作为 cname。
-func (t *IPNameTable) RecordDNS(qname string, answers []string, ttl uint32, ts time.Time) {
+func (t *IPNameTable) RecordDNS(qname string, answers []string, ttl uint32, ts time.Time, client ...string) {
 	var cname string
 	recs := make([]DNSAnswer, 0, len(answers))
 	for _, a := range answers {
@@ -190,29 +193,61 @@ func (t *IPNameTable) RecordDNS(qname string, answers []string, ttl uint32, ts t
 		}
 		recs = append(recs, DNSAnswer{Type: 1, TTL: ttl, Value: a})
 	}
-	t.recordDNS(normalizeName(qname), recs, cname, ts)
+	t.recordDNS(normalizeName(qname), recs, cname, ts, firstScope(client))
 }
 
 // RecordDNSAnswers 按记录 owner 名跟随 CNAME 链: 链上(qname 或其 CNAME
 // 目标)拥有的地址映射到原始 qname, cname 字段记链末端规范名。不在链上的
 // 地址记录(异常/附加数据)忽略。每条地址按自己的 TTL 计算保留期。
-func (t *IPNameTable) RecordDNSAnswers(qname string, recs []DNSAnswer, ts time.Time) {
+func (t *IPNameTable) RecordDNSAnswers(qname string, recs []DNSAnswer, ts time.Time, client ...string) {
 	qn := normalizeName(qname)
 	if qn == "" || len(recs) == 0 {
 		return
 	}
+	addrs, cname := chainAddresses(qn, recs)
+	if len(addrs) == 0 {
+		return
+	}
+	scope := firstScope(client)
 	var minTTL uint32
-	for _, r := range recs {
+	haveSVCB := false
+	for _, r := range addrs {
+		if r.Type == 64 || r.Type == 65 {
+			haveSVCB = true
+		}
 		if r.TTL > 0 && (minTTL == 0 || r.TTL < minTTL) {
 			minTTL = r.TTL
 		}
 	}
-	DefaultECHBlindEngine.RecordSVCB(ECHSVCBHint{
-		QName:      qn,
-		Records:    recs,
-		TTL:        minTTL,
-		ObservedAt: ts,
-	})
+	// 普通 A/AAAA 响应不伪装成 SVCB，避免虚增 HTTPS 证据。
+	if haveSVCB {
+		DefaultECHBlindEngine.RecordSVCB(ECHSVCBHint{ClientKey: scope, QName: qn, Records: recs, TTL: minTTL, ObservedAt: ts})
+	}
+	t.recordDNS(qn, addrs, cname, ts, scope)
+}
+
+const SelfCaptureScope = "self"
+
+func CaptureClientKey(mac, ip string) string {
+	if m := strings.ToLower(strings.TrimSpace(mac)); m != "" {
+		return m
+	}
+	if addr := clientAddress(ip); addr != "" {
+		return "ip:" + addr
+	}
+	return ""
+}
+
+func firstScope(client []string) string {
+	if len(client) == 0 {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(client[0]))
+}
+
+// 域名反查、SVCB 和握手时间关联使用同一条 CNAME 链。
+// 附加区无关地址不能进入任何一条证据路径。
+func chainAddresses(qn string, recs []DNSAnswer) ([]DNSAnswer, string) {
 	cn := map[string]string{}
 	for _, r := range recs {
 		if r.Type == 5 {
@@ -239,22 +274,28 @@ func (t *IPNameTable) RecordDNSAnswers(qname string, recs []DNSAnswer, ts time.T
 	}
 	addrs := make([]DNSAnswer, 0, len(recs))
 	for _, r := range recs {
-		if r.Type == 5 {
+		if r.Type != 1 && r.Type != 28 && r.Type != 64 && r.Type != 65 {
 			continue
 		}
 		owner := normalizeName(r.Name)
-		if owner == "" {
+		if r.Name == "" {
 			owner = qn
 		}
 		if !inChain[owner] {
 			continue
 		}
-		addrs = append(addrs, r)
+		addr := net.ParseIP(r.Value)
+		if addr == nil || r.Type == 1 && addr.To4() == nil || r.Type == 28 && addr.To4() != nil {
+			continue
+		}
+		if r.Value = canonIP(r.Value); r.Value != "" {
+			addrs = append(addrs, r)
+		}
 	}
-	t.recordDNS(qn, addrs, cname, ts)
+	return addrs, cname
 }
 
-func (t *IPNameTable) recordDNS(name string, addrs []DNSAnswer, cname string, ts time.Time) {
+func (t *IPNameTable) recordDNS(name string, addrs []DNSAnswer, cname string, ts time.Time, scope string) {
 	if name == "" || len(addrs) == 0 {
 		return
 	}
@@ -266,7 +307,7 @@ func (t *IPNameTable) recordDNS(name string, addrs []DNSAnswer, cname string, ts
 		if ip == "" {
 			continue
 		}
-		t.putLocked(ip, IPNameEntry{Name: name, Src: IPNameSrcDNS, Ts: now, CNAME: cname}, now+dnsKeepSec(a.TTL), now)
+		t.putLocked(ip, IPNameEntry{Client: scope, Name: name, Src: IPNameSrcDNS, Ts: now, CNAME: cname}, now+dnsKeepSec(a.TTL), now)
 	}
 }
 
@@ -278,7 +319,7 @@ func (t *IPNameTable) RecordSNI(remoteIP, sni string, ts time.Time) {
 // RecordConnName 记录一次连接声明的名字(src = "sni" | "http")。已知的 ECH
 // public_name(ECH 外层 SNI)不入表 —— Chrome 对所有连接都发 GREASE ECH 扩展,
 // "带 ECH 扩展"本身区分不了真假 ECH, 只能按外层名字判断。
-func (t *IPNameTable) RecordConnName(remoteIP, name, src string, ts time.Time) {
+func (t *IPNameTable) RecordConnName(remoteIP, name, src string, ts time.Time, client ...string) {
 	n := normalizeName(name)
 	ip := canonIP(remoteIP)
 	if n == "" || ip == "" || !ipNameStrongSrc(src) {
@@ -289,13 +330,28 @@ func (t *IPNameTable) RecordConnName(remoteIP, name, src string, ts time.Time) {
 	}
 	now := ts.Unix()
 	t.mu.Lock()
-	t.putLocked(ip, IPNameEntry{Name: n, Src: src, Ts: now}, now+ipNameSNITTL, now)
+	t.putLocked(ip, IPNameEntry{Client: firstScope(client), Name: n, Src: src, Ts: now}, now+ipNameSNITTL, now)
 	t.mu.Unlock()
 }
 
 func (t *IPNameTable) putLocked(ip string, e IPNameEntry, expire, now int64) {
 	if el, ok := t.m[ip]; ok {
 		it := el.Value.(*ipNameItem)
+		if now < it.seen {
+			return
+		}
+		if it.expire > now && it.e.Name != e.Name && (e.Client != "" || it.e.Client != "") {
+			// 同一应用的多个子域名共享地址是常态。不同应用或无法证明
+			// 一致时，暂停地址级推断，真实握手仍可按各自的主机名分类。
+			prev, prevOK := classifyHost(it.e.Name)
+			cur, curOK := classifyHost(e.Name)
+			if !prevOK || !curOK || prev.ID != cur.ID {
+				it.ambiguousUntil = now + ipAppMapMaxAgeSec
+				it.e.Ambiguous = true
+				t.dirty = true
+			}
+		}
+		e.Ambiguous = it.ambiguousUntil > now
 		// 未过期的连接名条目不被 DNS 覆盖(同名则只顺延, 不降级 src)。
 		if e.Src == IPNameSrcDNS && ipNameStrongSrc(it.e.Src) && it.expire > now {
 			if it.e.Name == e.Name {
@@ -304,7 +360,7 @@ func (t *IPNameTable) putLocked(ip string, e IPNameEntry, expire, now int64) {
 			}
 			return
 		}
-		changed := it.e.Name != e.Name || it.e.Src != e.Src || it.e.CNAME != e.CNAME ||
+		changed := it.e.Client != e.Client || it.e.Ambiguous != e.Ambiguous || it.e.Name != e.Name || it.e.Src != e.Src || it.e.CNAME != e.CNAME ||
 			e.Ts-it.e.Ts >= ipNameTsDirtySec
 		it.seen = maxI64(it.seen, now)
 		if !changed {
@@ -316,7 +372,7 @@ func (t *IPNameTable) putLocked(ip string, e IPNameEntry, expire, now int64) {
 		if e.CNAME == "" && it.e.CNAME != "" && it.e.Name == e.Name {
 			e.CNAME = it.e.CNAME // 保留前序 DNS 阶段捕获的 CDN CNAME 链铁证，不被后续 SNI 冲掉
 		}
-		if it.e.Name != e.Name || it.e.Src != e.Src {
+		if it.e.Client != e.Client || it.e.Name != e.Name || it.e.Src != e.Src {
 			it.expire = expire
 		} else {
 			it.expire = maxI64(it.expire, expire)
@@ -362,7 +418,7 @@ func (t *IPNameTable) KeepAlive(ips map[string]struct{}, ts time.Time) int {
 	defer t.mu.Unlock()
 	// 以小集合为外层循环。
 	visit := func(it *ipNameItem) {
-		if it.expire <= now || now-it.seen > ipNameMaxIdleSec {
+		if it.expire <= now || it.e.Ambiguous || now-it.seen > ipNameMaxIdleSec {
 			return
 		}
 		if exp := now + ipNameKeepAliveSec; exp > it.expire {
@@ -411,6 +467,15 @@ func (t *IPNameTable) Lookup(ip string, now time.Time) (IPNameEntry, bool) {
 	return e, true
 }
 
+// LookupForClient 只用本设备观测到的证据。无 scope 的旧条目按原接口兼容读取。
+func (t *IPNameTable) LookupForClient(ip, owner string, now time.Time) (IPNameEntry, bool) {
+	e, ok := t.Lookup(ip, now)
+	if !ok || e.Ambiguous || e.Client != "" && !strings.EqualFold(e.Client, owner) {
+		return IPNameEntry{}, false
+	}
+	return e, true
+}
+
 // Len 返回当前条目数(含尚未被 Flush 清理的过期条目)。
 func (t *IPNameTable) Len() int {
 	t.mu.Lock()
@@ -447,6 +512,9 @@ func (t *IPNameTable) flushWithRules(now time.Time, rules loadedRules) error {
 	for ip, el := range t.m {
 		it := el.Value.(*ipNameItem)
 		e := it.e
+		if e.Ambiguous {
+			continue
+		}
 		r, ok := rules.classifyHost(e.Name)
 		if (!ok || r.ID == "") && e.CNAME != "" {
 			r, ok = rules.classifyHost(e.CNAME)

@@ -1926,7 +1926,8 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 		return 0
 	}
 
-	enrichTarget := func(flowKey, proto, dstIP string, dport int) (domain, domainSrc, appID, appName, appSrc string, appConf float64, ja4, company string, ownerJSON map[string]interface{}, isSDK bool) {
+	enrichTarget := func(flowKey, proto, dstIP string, dport int, clientMAC, clientIP string) (domain, domainSrc, appID, appName, appSrc string, appConf float64, ja4, company string, ownerJSON map[string]interface{}, isSDK bool) {
+		apps, names := dpiFlowEvidence(clientMAC, clientIP, dstIP, apps, names)
 		if nm, ok := names[dstIP]; ok {
 			domain = nm.Name
 			domainSrc = nm.Src
@@ -1934,7 +1935,7 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 			appName = nm.AppName
 		}
 		if fpSt != nil {
-			if fa, ok := fpSt.attribute(flowKey, apps, names, now); ok {
+			if fa, ok := fpSt.attribute(flowKey, apps, names, now, clientMAC); ok {
 				appID = fa.App.ID
 				appName = fa.App.Name
 				appSrc = fa.Src
@@ -1994,7 +1995,7 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 		} else {
 			devName = clientIP
 		}
-		domain, domainSrc, appID, appName, appSrc, appConf, ja4, company, ownerJSON, isSDK := enrichTarget(k, ent.Proto, remoteIP, dport)
+		domain, domainSrc, appID, appName, appSrc, appConf, ja4, company, ownerJSON, isSDK := enrichTarget(k, ent.Proto, remoteIP, dport, clientMAC, clientIP)
 		tt, tconf, _ := flowTrafficType(k)
 
 		out.HotspotList = append(out.HotspotList, scalpelClassifiedFlow{
@@ -2150,7 +2151,7 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 
 			id := scalpelResolveHostUID(s.hncDir, sk.UID)
 			risk := scalpelDetectCleartextRiskForTarget(sk.Proto, sk.DstIP, sk.Dport, sk.UID)
-			domain, domainSrc, appID, appName, appSrc, appConf, ja4, company, ownerJSON, isSDK := enrichTarget(k, sk.Proto, sk.DstIP, sk.Dport)
+			domain, domainSrc, appID, appName, appSrc, appConf, ja4, company, ownerJSON, isSDK := enrichTarget(k, sk.Proto, sk.DstIP, sk.Dport, selfDPIClient, "")
 			if appName == "" {
 				appName = id.AppName
 			}
@@ -2272,7 +2273,7 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 		}
 		id := scalpelResolveHostUID(s.hncDir, -1)
 		risk := scalpelDetectCleartextRiskForTarget(ent.Proto, ent.Dst, ent.Dport, -1)
-		domain, domainSrc, appID, appName, appSrc, appConf, ja4, company, ownerJSON, isSDK := enrichTarget(k, ent.Proto, ent.Dst, ent.Dport)
+		domain, domainSrc, appID, appName, appSrc, appConf, ja4, company, ownerJSON, isSDK := enrichTarget(k, ent.Proto, ent.Dst, ent.Dport, selfDPIClient, "")
 		tt, tconf, _ := flowTrafficType(k)
 
 		out.HostList = append(out.HostList, scalpelClassifiedFlow{

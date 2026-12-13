@@ -763,9 +763,10 @@ func wellKnownSvc(proto string, port int) string {
 }
 
 type ipName struct {
-	Name string
-	Src  string
-	Ts   int64
+	Client string
+	Name   string
+	Src    string
+	Ts     int64
 	// v5.14: dpid 按规则库给域名归的类(DNS 关联: 看不到 SNI 的 QUIC 也能算给应用)
 	App, AppName, Category string
 }
@@ -790,7 +791,7 @@ func (s *server) loadIPNames() map[string]ipName {
 							src = "dns"
 						}
 						ts, _ := toInt64(m["ts"])
-						out[ip] = ipName{Name: name, Src: src, Ts: ts, App: asString(m["app"]),
+						out[ip] = ipName{Client: asString(m["client"]), Name: name, Src: src, Ts: ts, App: asString(m["app"]),
 							AppName: asString(m["app_name"]), Category: asString(m["category"])}
 					}
 				}
@@ -802,7 +803,7 @@ func (s *server) loadIPNames() map[string]ipName {
 	return out
 }
 
-type ipApp struct{ ID, Name, Category string }
+type ipApp struct{ ID, Name, Category, Client string }
 
 func (s *server) loadIPApps() map[string]ipApp {
 	out := map[string]ipApp{}
@@ -833,7 +834,7 @@ func (s *server) loadIPApps() map[string]ipApp {
 		if name == "" {
 			name = asString(m["app_id"])
 		}
-		out[ip] = ipApp{asString(m["app_id"]), name, asString(m["category"])}
+		out[ip] = ipApp{ID: asString(m["app_id"]), Name: name, Category: asString(m["category"]), Client: asString(m["client"])}
 	}
 	return out
 }
@@ -1184,15 +1185,16 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 		if e.Unrepl {
 			item["unreplied"] = true
 		}
+		flowApps, flowNames := dpiFlowEvidence(mac, e.Src, e.Dst, apps, names)
 		label := ""
-		if n, ok := names[e.Dst]; ok {
+		if n, ok := flowNames[e.Dst]; ok {
 			item["name"] = n.Name
 			item["name_src"] = n.Src
 			label = n.Name
 		}
 		// v6.x DPI v2(fp_learn.go): 用户纠正 > 规则库 > 学习指纹; app_src = user|rule|name|fp|seed,
 		// app_conf = 置信度(fp/seed/user), ja4 = 这条连接的 ClientHello 指纹(给「纠正」用)
-		fa, faOK := fpSt.attribute(k, apps, names, now)
+		fa, faOK := fpSt.attribute(k, flowApps, flowNames, now, mac)
 		if fa.JA4 != "" {
 			item["ja4"] = fa.JA4
 		}
@@ -1544,13 +1546,14 @@ func (s *server) liveAppsByMAC() map[string][]map[string]interface{} {
 			if bps <= 0 {
 				continue
 			}
-			if c, ok := callCandidate(e, sn.upBps[k], sn.dnBps[k], apps, names); ok && c.bps > callNow[mac].bps {
+			flowApps, flowNames := dpiFlowEvidence(mac, e.Src, e.Dst, apps, names)
+			if c, ok := callCandidate(e, sn.upBps[k], sn.dnBps[k], flowApps, flowNames); ok && c.bps > callNow[mac].bps {
 				callNow[mac] = c
 			}
-			a, ok := appForIP(e.Dst, apps, names)
+			a, ok := appForIP(e.Dst, flowApps, flowNames)
 			if !ok && !isPrivateIP(e.Dst) { // v6.x DPI v2: 无域名连接按指纹/用户纠正归属
 				var fa flowAttr
-				if fa, ok = fpFor(s.hncDir).attribute(k, apps, names, sn.at); ok {
+				if fa, ok = fpFor(s.hncDir).attribute(k, flowApps, flowNames, sn.at, mac); ok {
 					a = fa.App
 				}
 			}

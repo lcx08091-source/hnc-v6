@@ -122,7 +122,7 @@ func TestFlowShapeStateVideoAndHysteresis(t *testing.T) {
 	st := newFSState()
 	t0 := time.Unix(1_800_000_000, 0)
 	v := newSimFlow("tcp", "20.0.0.1", 40000, 443)
-	cat := func(string) string { return "" }
+	cat := func(string, string) string { return "" }
 	// 第 0 轮: 基线
 	st.observe(t0, []ctEntry{v.add(1000, 1000, 10, 10)}, nil, fsOwner, cat)
 	// 8 轮稳定 3 Mbps → 直播
@@ -223,7 +223,7 @@ func TestFlowShapeDestroyFreezesAndExpires(t *testing.T) {
 	st := newFSState()
 	t0 := time.Unix(1_800_000_000, 0)
 	g := newSimFlow("udp", "20.0.0.9", 50000, 10012)
-	st.observe(t0, []ctEntry{g.add(100, 100, 1, 1)}, nil, fsOwner, func(string) string { return "game" })
+	st.observe(t0, []ctEntry{g.add(100, 100, 1, 1)}, nil, fsOwner, func(string, string) string { return "game" })
 	at := t0
 	for i := 0; i < 5; i++ {
 		at = at.Add(10 * time.Second)

@@ -68,12 +68,13 @@ type appUsageMeta struct {
 }
 
 var appUsage struct {
-	mu    sync.Mutex
-	day   *appUsageDay
-	dirty bool
-	prev  map[string][2]uint64 // 连接 key → 上次看到的 [up, down] 累计
-	init  bool
-	guard clockGuard // v5.20: 时钟不可信/跳变检测(clock_guard.go)
+	mu     sync.Mutex
+	day    *appUsageDay
+	dirty  bool
+	prev   map[string][2]uint64 // 连接 key → 上次看到的 [up, down] 累计
+	owners map[string]string    // 前一轮客户端地址归属，防止 DHCP 复用时跨设备累计
+	init   bool
+	guard  clockGuard // v5.20: 时钟不可信/跳变检测(clock_guard.go)
 }
 
 func appUsagePath(hncDir, date string) string {
@@ -150,6 +151,7 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 		fgSt.reset(now)
 		flowShapeReset() // DPI v2: 流形态窗口按时间算, 跳变后重来(flow_shape.go)
 		appUsage.init = false
+		appUsage.owners = owner
 		appUsageAcctStep(&appUsage.prev, &appUsage.init, sn.entries, sn.at, nil, func(src string) bool { _, ok := owner[src]; return ok })
 		appTimeLastTick = time.Time{}
 		return 0
@@ -172,7 +174,10 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 			oldEv[ev.Key] = true
 		}
 	}
+	prevOwners := appUsage.owners
+	appUsage.owners = owner
 	deltas := appUsageAcctStep(&appUsage.prev, &appUsage.init, sn.entries, sn.at, events, keep)
+	deltas = stableOwnerDeltas(deltas, prevOwners, owner)
 	newStarts, _ := ctNewDrain()
 	isNew := func(k string) bool { _, ok := prevKeys[k]; return !ok && !oldEv[k] }
 	ix := identSt.observe(now, deltas, newStarts, isNew, owner, apps, names)
@@ -184,10 +189,24 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 	fgSt.setSidechan(microMap, devHints)
 	ix.dscpByMAC = dscpMap
 	added := appUsageRecordIdent(appUsage.day, deltas, owner, apps, names, now, appTimeTickSec(now), ix)
-	if len(deltas) > 0 {
+	if len(deltas) > 0 || added > 0 {
 		appUsage.dirty = true
 	}
 	return added
+}
+
+// 已切换归属的采样区间无法分摊，保留新基线，避免把前一台设备的流量计入新设备。
+func stableOwnerDeltas(ds []appUsageDelta, prev, cur map[string]string) []appUsageDelta {
+	if prev == nil {
+		return ds
+	}
+	out := ds[:0]
+	for _, d := range ds {
+		if old := prev[d.Src]; old == "" || old == cur[d.Src] {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // appUsageRecord 把一轮差分记到当天(调用方持 appUsage.mu; 无 I/O, 单测直接喂)。
@@ -213,16 +232,30 @@ func appUsageRecordIdent(d *appUsageDay, deltas []appUsageDelta, owner map[strin
 	}
 	for _, dl := range deltas {
 		mac := owner[dl.Src]
+		// 延迟裁决时发生换机/离线，仍归原设备，不读取新设备的域名或指纹。
+		moved := dl.heldOwner != "" && dl.heldOwner != mac
+		if moved {
+			mac = dl.heldOwner
+		}
+		apps, names := dpiFlowEvidence(mac, dl.Src, dl.Dst, apps, names)
+		flow := ix
+		if ix != nil && (apps == nil || names == nil) {
+			scoped := *ix
+			scoped.apps, scoped.names = apps, names
+			flow = &scoped
+		}
 		id, meta := appUnknownID, appUsageMeta{Name: "未识别"}
 		inferred := false
 		attrSrc, attrConf := "", 0.0 // v6.x DPI v2: "fp"/"seed"/"user" 单独计数
-		if dl.Dst != "" && (isPrivateIP(dl.Dst) || owner[dl.Dst] != "") {
+		if moved {
+			flow, names = nil, nil
+		} else if dl.Dst != "" && (isPrivateIP(dl.Dst) || owner[dl.Dst] != "") {
 			id, meta = appLocalID, appUsageMeta{Name: "局域网"}
-		} else if ix.hold(dl) {
+		} else if flow.hold(dl) {
 			continue // 新连接等共现窗口合上, 下一轮随 ix.released 补记
-		} else if fa, ok := ix.fpClassify(dl); ok { // 用户纠正 > 规则库 > 指纹 > 共现/隧道启发式(fp_learn.go)
+		} else if fa, ok := flow.fpClassify(dl); ok { // 用户纠正 > 规则库 > 指纹 > 共现/隧道启发式(fp_learn.go)
 			id, meta, attrSrc, attrConf = fa.App.ID, appUsageMeta{Name: fa.App.Name, Category: fa.App.Category}, fa.Src, fa.Conf
-		} else if xid, xm, xinf, ok := ix.classify(dl, mac); ok {
+		} else if xid, xm, xinf, ok := flow.classify(dl, mac); ok {
 			id, meta, inferred = xid, xm, xinf
 		} else if a, src, ok := appForIPSrc(dl.Dst, apps, names); ok {
 			id, meta = a.ID, appUsageMeta{Name: a.Name, Category: a.Category}
@@ -232,7 +265,7 @@ func appUsageRecordIdent(d *appUsageDay, deltas []appUsageDelta, owner map[strin
 		}
 		// DPI v2(ip_owner.go): 以上都没归上、且目的 IP 没有反查名 → 按 IP 归属库归到
 		// 「XX系(未细分)」伪应用(只限消费级应用运营方; 云/CDN/运营商仍记未识别)。优先级最低。
-		if id == appUnknownID && dl.Dst != "" && names[dl.Dst].Name == "" {
+		if !moved && id == appUnknownID && dl.Dst != "" && names[dl.Dst].Name == "" {
 			if a, ok := orgAppForIP(dl.Dst); ok {
 				id, meta = a.ID, appUsageMeta{Name: a.Name, Category: a.Category}
 			}
@@ -264,7 +297,7 @@ func appUsageRecordIdent(d *appUsageDay, deltas []appUsageDelta, owner map[strin
 		if id == appUnknownID && dl.Dst != "" {
 			appUnknownAdd(d, dl.Dst, names[dl.Dst].Name, mac, dl.Up+dl.Dn)
 		}
-		if ix != nil && mac != "" && id != appUnknownID && id != appLocalID {
+		if flow != nil && mac != "" && id != appUnknownID && id != appLocalID {
 			var dscpCls uint8
 			if ix.dscpByMAC != nil {
 				dscpCls = dscpClassForDelta(ix.dscpByMAC[mac], dl.Proto, dl.Dst, dl.Dport)
@@ -285,13 +318,14 @@ func appUsageRecordIdent(d *appUsageDay, deltas []appUsageDelta, owner map[strin
 
 // appUsageDelta 一条连接本轮新增的字节
 type appUsageDelta struct {
-	Src, Dst string
-	Up, Dn   uint64
-	Key      string // v5.21: 连接五元组 key(ctEntry.key() 格式), 给 VPN 识别/共现推断用; 单测可留空
-	Proto    string
-	Dport    int
-	IsIPv6   bool
-	Closing  bool
+	heldOwner string // 共现暂缓前的设备归属
+	Src, Dst  string
+	Up, Dn    uint64
+	Key       string // v5.21: 连接五元组 key(ctEntry.key() 格式), 给 VPN 识别/共现推断用; 单测可留空
+	Proto     string
+	Dport     int
+	IsIPv6    bool
+	Closing   bool
 }
 
 func isTCPClosingState(st string) bool {

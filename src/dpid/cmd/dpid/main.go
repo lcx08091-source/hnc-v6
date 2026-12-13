@@ -1639,36 +1639,34 @@ func runCapture(
 				sw.RecordDNS(clientMAC, clientIP, remoteIP, ev.DNS.QName, ev.Time)
 				shmTracker.observePacket(clientMAC, clientIP, remoteIP, ev.IsUDP, 53, ev.Bytes, !ev.DNS.IsResponse, nowUnix)
 				if ev.DNS.IsResponse && len(ev.DNS.Records) > 0 {
-					ipNames.RecordDNSAnswers(ev.DNS.QName, ev.DNS.Records, ev.Time)
+					ipNames.RecordDNSAnswers(ev.DNS.QName, ev.DNS.Records, ev.Time, output.CaptureClientKey(clientMAC, clientIP))
 					output.RecordDNSChainForInfra(ev.DNS.QName, ev.DNS.Records, nil, nowUnix)
 					sw.RecordDNSAnswersMeta(clientMAC, ev.DNS.QName, ev.DNS.Records, ev.Time)
 				}
 			case capture.EventTLSClientHello:
-				effSNI := ev.TLS.SNI
-				if recQName := sw.ObserveHandshakeSideChannel(clientMAC, clientIP, remoteIP, ev.TLS.SNI, ev.TLS.IsQUIC, ev.DSCP, ev.DstPort, ev.Time); recQName != "" {
-					effSNI = recQName
-				}
+				// DNS 关联仅作旁证，不得把推测的名称冒充为 TLS 明文 SNI。
+				sw.ObserveHandshakeSideChannel(clientMAC, clientIP, remoteIP, ev.TLS.SNI, ev.TLS.IsQUIC, ev.DSCP, ev.DstPort, ev.Time)
 				var firstALPN string
 				if len(ev.TLS.ALPN) > 0 && len(ev.TLS.ALPN[0]) <= 32 {
 					firstALPN = ev.TLS.ALPN[0]
 				}
-				sw.RecordTLS(clientMAC, clientIP, remoteIP, effSNI, ev.TLS.JA4, ev.Time, ev.TLS.QTP, firstALPN)
+				sw.RecordTLS(clientMAC, clientIP, remoteIP, ev.TLS.SNI, ev.TLS.JA4, ev.Time, ev.TLS.QTP, firstALPN)
 				shmTracker.observePacket(clientMAC, clientIP, remoteIP, ev.IsUDP, ev.DstPort, ev.Bytes, true, nowUnix)
 				recordFlowFP(ev, clientMAC, clientIP, remoteIP) // v6.x DPI v2
-				if effSNI != "" && !output.IsECHOuterHost(effSNI) {
-					ipNames.RecordConnName(remoteIP, effSNI, output.IPNameSrcSNI, ev.Time)
+				if ev.TLS.SNI != "" && !output.IsECHOuterHost(ev.TLS.SNI) {
+					ipNames.RecordConnName(remoteIP, ev.TLS.SNI, output.IPNameSrcSNI, ev.Time, output.CaptureClientKey(clientMAC, clientIP))
 				}
 			case capture.EventHTTP:
 				// v5.18: 域名 Host 头同步归因与反查表; v6.0.0: 全量前 4096B 明文请求非阻塞投递 LeakGuard。
 				if ev.TLS.SNI != "" {
 					sw.RecordTLS(clientMAC, clientIP, remoteIP, ev.TLS.SNI, "", ev.Time)
-					ipNames.RecordConnName(remoteIP, ev.TLS.SNI, output.IPNameSrcHTTP, ev.Time)
+					ipNames.RecordConnName(remoteIP, ev.TLS.SNI, output.IPNameSrcHTTP, ev.Time, output.CaptureClientKey(clientMAC, clientIP))
 				}
 				shmTracker.observePacket(clientMAC, clientIP, remoteIP, false, ev.DstPort, ev.Bytes, true, nowUnix)
 				if ev.HTTP != nil {
 					dstHost := ev.HTTP.Host
 					if dstHost == "" {
-						if e, ok := ipNames.Lookup(remoteIP, ev.Time); ok && e.Name != "" {
+						if e, ok := ipNames.LookupForClient(remoteIP, output.CaptureClientKey(clientMAC, clientIP), ev.Time); ok && e.Name != "" {
 							dstHost = e.Name
 						}
 					}

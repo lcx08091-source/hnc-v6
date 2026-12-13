@@ -315,6 +315,7 @@ func (st *identState) observe(now time.Time, deltas []appUsageDelta, newStarts m
 		if mac == "" || isLocalDst(p[3], owner) {
 			continue
 		}
+		apps, names := dpiFlowEvidence(mac, p[1], p[3], apps, names)
 		if a, ok := appForIP(p[3], apps, names); ok && appTier(a.Category) == tierApp {
 			st.addStart(mac, identStart{at: at, precise: true, app: a})
 		}
@@ -326,6 +327,7 @@ func (st *identState) observe(now time.Time, deltas []appUsageDelta, newStarts m
 			continue
 		}
 		proto, dport, _ := ctKeyParts(dl.Key)
+		apps, names := dpiFlowEvidence(mac, dl.Src, dl.Dst, apps, names)
 		nm := names[dl.Dst].Name
 		a, hasApp := appForIP(dl.Dst, apps, names)
 		sig := tunnelSignature(proto, dport, nm, a, hasApp)
@@ -649,9 +651,10 @@ func (cx *identCtx) hold(dl appUsageDelta) bool {
 		return false
 	}
 	p := cx.st.pending[dl.Key]
-	if p == nil {
+	if p == nil || p.mac != cx.owner[dl.Src] {
 		return false
 	}
+	dl.heldOwner = p.mac
 	p.held = append(p.held, dl)
 	return true
 }

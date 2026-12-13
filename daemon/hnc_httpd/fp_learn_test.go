@@ -495,9 +495,12 @@ func TestFPBindsBounded(t *testing.T) {
 	recs := make([]fpFlowRec, 0, fpMaxBinds+500)
 	for i := 0; i < fpMaxBinds+500; i++ {
 		recs = append(recs, fpFlowRec{Seq: int64(i + 1), Ts: now.Unix(), CIP: "192.168.43." + strconv.Itoa(i%250+1), Sport: 1024 + i,
-			DIP: "203.0.113.1", Dport: 443, Proto: "tcp", JA4: fptJA4A})
+			DIP: "203.0.113.1", Dport: 443 + i, Proto: "tcp", JA4: fptJA4A})
 	}
 	st.ingestLocked(1, recs, nil, now)
+	if len(st.pairs) > fpMaxBinds {
+		t.Fatalf("pairs not bounded: %d", len(st.pairs))
+	}
 	if len(st.binds) > fpMaxBinds {
 		t.Fatalf("binds not bounded: %d", len(st.binds))
 	}
