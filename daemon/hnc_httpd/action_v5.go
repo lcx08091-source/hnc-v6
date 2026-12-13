@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -26,22 +27,22 @@ import (
 var intRE = regexp.MustCompile(`^[0-9]+$`)
 var floatRE = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
 
+// 与设备限速使用同一份在线快照。无可信 IPv4 不代表撤销失败。
+// MAC 仍可用于撤销该设备的规则，不能用历史地址替代实时归属。
 func lookupCurrentDeviceIP(hncDir, mac string) string {
-	raw, err := readJSON(hncDir + "/data/devices.json")
+	return currentClientIPv4(hncDir, readHotspotIfaceName(hncDir), mac)
+}
+
+func currentClientIPv4(hncDir, iface, mac string) string {
+	devices, err := readLimitLiveDevices(hncDir, iface, time.Now())
 	if err != nil {
 		return ""
 	}
-	devices, _ := raw.(map[string]interface{})
-	dev, _ := devices[mac].(map[string]interface{})
-	if dev == nil {
+	d := devices[strings.ToLower(strings.TrimSpace(mac))]
+	if !d.Online {
 		return ""
 	}
-	ip, _ := dev["ip"].(string)
-	ip = strings.TrimSpace(ip)
-	if ip != "" && ipv4RE.MatchString(ip) {
-		return ip
-	}
-	return ""
+	return d.IP
 }
 
 func lookupRuleDeviceField(hncDir, mac, field string) string {
@@ -203,11 +204,6 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 	if r = d.detectIface(); r.Error != "" {
 		return r
 	}
-	if d.ip == "" {
-		if ip := strings.TrimSpace(anyToRuleString(d.before["ip"])); validStrictIPv4(ip) {
-			d.ip = ip
-		}
-	}
 	hasLimit := anyToRuleBool(d.before["limit_enabled"]) || deviceHasPositiveLimit(hncDir, d.mac)
 	hasSecondary := deviceHasNonDelaySecondaryOwner(hncDir, d.iface, d.mac, d.mid)
 	var sqm actionResp
@@ -216,9 +212,16 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 		if rc != 0 {
 			return d.failTC("netem clear failed", rc, out)
 		}
+		if mode, verified := delayReceipt(out); mode != "none" || !verified {
+			return d.compensate(actionResp{Error: "netem clear failed", Detail: "弱网清除未返回可核验的队列结果。"})
+		}
+		// 清除和重挂是两次独立的 TC 操作，旧地址可能已分配给另一台设备。
+		d.refreshIP()
 		if !hasLimit && !tryNativeResetDeviceRateToDefault(hncDir, d.iface, d.mac, d.ip, d.mid) {
 			if rc, out := runBin(hncDir, "tc_manager.sh", "set_limit", d.iface, d.midString(), "0", "0", d.ip); rc != 0 {
 				return d.compensate(delayTCFailure("rate reset failed", rc, out))
+			} else if !delayRateCleared(out, true) {
+				return d.compensate(actionResp{Error: "rate reset failed", Detail: "设备速率重置未经核验。"})
 			}
 		}
 		if anyToRuleBool(d.before["sqm_enabled"]) && delayLeafConflict(hncDir, d.iface, d.mac, d.mid).Error == "" {
@@ -235,6 +238,10 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 			}
 			return d.compensate(delayTCFailure("netem clear failed", rc, out))
 		}
+		if !delayRateCleared(out, false) {
+			return d.compensate(actionResp{Error: "netem clear failed", Detail: "移除弱网队列未经核验，已保留设备标记。"})
+		}
+		d.refreshIP()
 		if !rulesStore.IsBlacklisted(hncDir, d.mac) {
 			d.unmarked = true
 			if err := d.iptables("unmark"); err != nil {

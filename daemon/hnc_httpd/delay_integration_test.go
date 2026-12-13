@@ -193,7 +193,7 @@ esac`)
 }
 
 func TestDelayClearCompensatesMark(t *testing.T) {
-	dir := delayTestEnv(t, `"delay_enabled":true,"loss_pct":2`, `echo DELAY_APPLY_MODE=full`)
+	dir := delayTestEnv(t, `"delay_enabled":true,"loss_pct":2`, `if [ "$1" = remove ]; then echo LIMIT_VERIFY=verified; else echo DELAY_APPLY_MODE=full; fi`)
 	writeStub(t, dir, "json_set_batch.sh", "exit 1\n")
 	r := actionDelayClear(dir, delayParams(delayTestMAC))
 	log := aqCalls(t, dir)

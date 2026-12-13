@@ -2,7 +2,6 @@ package main
 
 import (
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -49,6 +48,7 @@ func savedDelayTarget(dm map[string]interface{}) (delayTarget, error) {
 // 脚本只有完成实际下发后才产生一次收据。拒绝缺失、重复或未知模式，
 // 避免把 0 退出码、旧脚本的日志或只恢复了下行误判为双向成功。
 func delayReceipt(out string) (mode string, verified bool) {
+	seenVerify := false
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
 		switch {
@@ -60,11 +60,36 @@ func delayReceipt(out string) (mode string, verified bool) {
 			if mode != "full" && mode != "egress_only" && mode != "none" {
 				return "", false
 			}
-		case line == "DELAY_VERIFY=verified":
-			verified = true
+		case strings.HasPrefix(line, "DELAY_VERIFY="):
+			if seenVerify || (line != "DELAY_VERIFY=verified" && line != "DELAY_VERIFY=applied") {
+				return "", false
+			}
+			seenVerify = true
+			verified = line == "DELAY_VERIFY=verified"
 		}
 	}
 	return mode, verified && mode != ""
+}
+
+// remove 只返回核验结果；共享叶子的速率重置还需确认双向操作已完成。
+func delayRateCleared(out string, reset bool) bool {
+	var mode, verified bool
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "LIMIT_VERIFY="):
+			if verified || line != "LIMIT_VERIFY=verified" {
+				return false
+			}
+			verified = true
+		case strings.HasPrefix(line, "LIMIT_APPLY_MODE="):
+			if mode || line != "LIMIT_APPLY_MODE=full" {
+				return false
+			}
+			mode = true
+		}
+	}
+	return verified && (!reset || mode)
 }
 
 // 设备列表仅做有界文件读取。脚本持有 tc_action.lock 时原子写入收据。
@@ -79,14 +104,9 @@ func delayDeviceStatus(hncDir, mac string, dm map[string]interface{}) (mode stri
 	if !valid || !macRE.MatchString(mac) {
 		return "none", pending || t.active()
 	}
-	f, err := os.Open(filepath.Join(hncDir, "run", "tc_delay_"+strconv.Itoa(mid)))
+	b, _, err := readBackupRegular(filepath.Join(hncDir, "run", "tc_delay_"+strconv.Itoa(mid)), 160)
 	if err != nil {
-		return "none", pending || t.active()
-	}
-	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, 161))
-	if err != nil || len(b) > 160 {
-		return "none", true
+		return "none", !os.IsNotExist(err) || pending || t.active()
 	}
 	fields := strings.Fields(string(b))
 	if len(fields) != 6 || !isValidHotspotIfaceName(fields[0]) || fields[5] == "pending" {
