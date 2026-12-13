@@ -5,7 +5,7 @@
 //     反复 fork sh + awk(hnc_json) 带来的百毫秒级开销与文件锁竞争。
 //  2. 100% 未知字段无损保留: 采用 json.NewDecoder + UseNumber 解码为动态树 map[string]interface{},
 //     任意顶层扩展配置或设备级自定义字段(如 delay_ms/sqm_enabled/quota/schedule 等)在更新时原样保留。
-//  3. 触发 dpid/watchdog inotify 联动: 写入同目录隐藏临时文件 (.rules.json.tmp.*) -> fsync -> chmod 0644
+//  3. 触发 dpid/watchdog inotify 联动: 写入同目录隐藏临时文件 (.rules.json.tmp.*) (0600) -> fsync
 //     -> os.Rename 原子覆盖 data/rules.json, 确保外部守护进程的 IN_MOVED_TO / mtime 监听即时触发,
 //     同时协同遵守 run/json.lock 目录锁(基于 /proc/<pid> 判活回收陈旧锁, 严禁调用 ps/pidof)。
 //  4. 单测桩零回归委托: 当 !useNativeDataplane(hncDir) 且存在假脚本 bin/json_set.sh 时, 自动委托
@@ -297,15 +297,11 @@ func acquireCooperativeJSONLock(hncDir string) func() {
 	return unlock
 }
 
-// 已持有跨进程锁。存在中断的导入事务时，只允许该事务自行恢复。
 func checkRulesWriteTarget(hncDir string) error {
-	dataDir := filepath.Join(hncDir, "data")
-	if err := backupDirCheck(dataDir, false); err != nil && !os.IsNotExist(err) {
+	if err := checkConfigWriteTarget(hncDir); err != nil {
 		return err
 	}
-	if _, err := os.Lstat(filepath.Join(dataDir, backupTxnDir, backupTxnMarker)); !os.IsNotExist(err) {
-		return errors.New("存在未完成的配置恢复，暂时禁止修改规则")
-	}
+	dataDir := filepath.Join(hncDir, "data")
 	if err := backupDirCheck(filepath.Join(dataDir, ".json_backups"), false); err != nil && !os.IsNotExist(err) {
 		return err
 	}

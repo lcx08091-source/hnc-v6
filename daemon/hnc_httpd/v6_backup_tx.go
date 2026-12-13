@@ -29,6 +29,29 @@ type backupTxnItem struct {
 	After  string
 }
 
+// 配置恢复会先替换部分文件。未撤销事务的 pending 标记还在时，不能
+// 让普通保存请求将任何一个恢复目标改成第三种内容，阻断下次回滚。
+func checkConfigWriteTarget(hncDir string) error {
+	dataDir := filepath.Join(hncDir, "data")
+	if err := backupDirCheck(dataDir, false); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	tx := filepath.Join(dataDir, backupTxnDir)
+	if err := backupDirCheck(tx, true); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if _, err := os.Lstat(filepath.Join(tx, backupTxnMarker)); !os.IsNotExist(err) {
+		return errors.New("存在未完成的配置恢复，暂时禁止修改配置")
+	}
+	return nil
+}
+
 func allowedRestoreTarget(name string) bool {
 	return isAllowedBackupConfigName(name) || name == backupTxnFlat || name == backupLocalCtlState
 }

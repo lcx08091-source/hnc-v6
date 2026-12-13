@@ -515,13 +515,22 @@ func decodePhoneConfig(raw []byte) (puConfig, map[string]json.RawMessage, error)
 
 func readPhoneConfig(hncDir string) (puConfig, map[string]json.RawMessage, error) {
 	b, _, err := readBackupRegular(puConfigPath(hncDir), v6BackupMaxBodyBytes)
-	if os.IsNotExist(err) {
-		return puDefaultConfig(), nil, nil
+	c := puDefaultConfig()
+	var fields map[string]json.RawMessage
+	if err == nil {
+		c, fields, err = decodePhoneConfig(b)
 	}
-	if err != nil {
+	if err != nil && !os.IsNotExist(err) {
 		return puConfig{}, nil, err
 	}
-	return decodePhoneConfig(b)
+	if fields["billing_day"] == nil {
+		// 仅兼容手机套餐也允许的 1 至 28 日。历史设备配额的 29 至 31 日
+		// 仍按自身的月末规则执行，不能用手机套餐的缺省值覆盖。
+		if day := readBillingSnapshot(hncDir, nil, "").day; day > 0 && day <= 28 {
+			c.BillingDay = day
+		}
+	}
+	return c, fields, nil
 }
 
 // 旧字段没有自己的结算日时仍继承 rules.json。保存其他设置不能隐式
@@ -690,9 +699,24 @@ func puMigrateCycleAnchors(hncDir string, c *puConfig, prevCycleStr string, newC
 }
 
 func actionPhoneUsageSetAt(hncDir string, p map[string]string, now time.Time) actionResp {
+	if err := checkConfigWriteTarget(hncDir); err != nil {
+		return actionResp{OK: false, Error: "config_unavailable", Detail: err.Error()}
+	}
 	c, old, err := readPhoneConfig(hncDir)
 	if err != nil {
 		return actionResp{OK: false, Error: "config_unavailable", Detail: "本机流量配置损坏或不可读，已保留原件，请修复后重试"}
+	}
+	explicitDay := strings.TrimSpace(p["billing_day"]) != ""
+	if old == nil && !explicitDay {
+		// 首次保存套餐可以不传结算日。之前使用过本机计费文件的设备若
+		// 暂时丢失该文件，禁止无关的预警修改把它重新建立为默认账期。
+		state, _, readErr := readBackupRegular(filepath.Join(hncDir, "data", backupLocalCtlState), v6BackupMaxBodyBytes)
+		var previous struct {
+			Source string `json:"billing_source"`
+		}
+		if !os.IsNotExist(readErr) && (readErr != nil || json.Unmarshal(state, &previous) != nil || previous.Source == billingPhone) {
+			return actionResp{OK: false, Error: "config_unavailable", Detail: "之前的计费配置不可读，请恢复原文件或明确设置新的结算日"}
+		}
 	}
 	prevCycleStr := c.AnchorCycle
 	changed := 0
@@ -814,7 +838,7 @@ func actionPhoneUsageSetAt(hncDir string, p map[string]string, now time.Time) ac
 	if changed == 0 {
 		return actionResp{OK: false, Error: "bad params", Detail: "nothing to set (billing_day / plan_sim1_gb / plan_sim2_gb / warn_percent / use_netstats)"}
 	}
-	b, err := encodePhoneConfig(c, old, strings.TrimSpace(p["billing_day"]) != "")
+	b, err := encodePhoneConfig(c, old, explicitDay)
 	if err != nil {
 		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
 	}
@@ -2213,6 +2237,12 @@ func (s *server) apiPhoneUsage(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "period must be cycle|month|today|7d|30d"})
 		return
+	}
+	if s.limitCtl.billingSource() == billingPhone {
+		if _, err := os.Lstat(puConfigPath(s.hncDir)); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "config_unavailable", "detail": "之前的本机流量配置不可读，请恢复后重试"})
+			return
+		}
 	}
 	out := s.phoneUsage().report(period, time.Now())
 	if out["ok"] == false {

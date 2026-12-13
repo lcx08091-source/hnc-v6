@@ -73,7 +73,7 @@ func TestBillingFirstInstallDefaultsAndLegacy(t *testing.T) {
 	if r := actionPhoneUsageSetAt(d, map[string]string{"warn_percent": "50"}, at(28, 21, 54)); !r.OK {
 		t.Fatal(r)
 	}
-	if c.readBillingDay() != 15 {
+	if c.readBillingDay() != 15 || puLoadConfig(d).BillingDay != 15 {
 		t.Fatal("只修改预警不应覆盖旧规则的结算日")
 	}
 }
@@ -132,5 +132,63 @@ func TestBillingConfigPatchPreservesStoredFields(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(p); !strings.Contains(string(b), "keep") {
 		t.Fatal("未知扩展丢失", string(b))
+	}
+}
+
+func TestBillingPatchMissingSourceDoesNotSettleQuota(t *testing.T) {
+	f := newFixture(t)
+	if r := f.c.actionQuotaSet(map[string]string{"mac": tMAC, "monthly_gb": "1", "action": "block"}); !r.OK {
+		t.Fatal(r)
+	}
+	path := puConfigPath(f.dir)
+	writeFileT(t, path, `{"billing_day":15,"plan_gb":{"1":9}}`)
+	gqFeed(f, tMAC, 0, 2*bytesPerGB, at(28, 21, 50))
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if r := actionPhoneUsageSetAt(f.dir, map[string]string{"warn_percent": "20"}, at(28, 21, 51)); r.OK {
+		t.Error("只修改预警不应覆盖消失的套餐和账期")
+	}
+	f.newCtl()
+	f.c.tick(at(28, 21, 52))
+	if !f.rules[tMAC].Blocked || f.c.readBillingDay() != 0 {
+		t.Fatal("误按新账期清零")
+	}
+	if r := actionPhoneUsageSetAt(f.dir, map[string]string{"billing_day": "1"}, at(28, 21, 53)); !r.OK {
+		t.Fatal(r)
+	}
+	f.c.tick(at(28, 21, 54))
+	if f.c.readBillingDay() != 1 || f.c.viewIssue != "" {
+		t.Fatal("用户明确建立新计费周期后没有恢复")
+	}
+}
+
+func TestBillingConfigReadUnavailable(t *testing.T) {
+	f := newFixture(t)
+	writeFileT(t, puConfigPath(f.dir), `{"billing_day":0}`)
+	engine := &puEngine{hncDir: f.dir}
+	out := engine.report("cycle", at(28, 21, 59))
+	if out["ok"] != false || out["error"] != "config_unavailable" || out["totals"] != nil {
+		t.Fatal("损坏配置被报告为有效统计", out)
+	}
+}
+
+func TestBillingConfigNoPendingWrite(t *testing.T) {
+	f := newFixture(t)
+	name := billingPhone
+	path := puConfigPath(f.dir)
+	old := `{"billing_day":15}`
+	writeFileT(t, path, old)
+	if _, err := stageBackupTransaction(filepath.Join(f.dir, "data"), map[string][]byte{name: []byte(`{"billing_day":16}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if r := actionPhoneUsageSetAt(f.dir, map[string]string{"billing_day": "1"}, at(28, 21, 54)); r.OK {
+		t.Fatal("待恢复事务中的账期被新操作覆盖")
+	}
+	if err := recoverInterruptedBackup(f.dir); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != old {
+		t.Fatal("中断的事务恢复后账期无法保留", string(b))
 	}
 }
