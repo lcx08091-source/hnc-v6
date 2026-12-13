@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -289,6 +290,70 @@ func TestLimitPoliceRefusesUnverifiedDelete(t *testing.T) {
 			}
 			if mode != "false-enoent" && len(k.calls) > 0 {
 				t.Fatalf("removed before proving ownership: %v", k.calls)
+			}
+		})
+	}
+}
+
+// Netlink 返回确实存在的 u32，但仅靠不可信的标记不能认领它。
+// 所有文件、命令、表和接口均隔离在测试目录或进程内。
+func TestLimitPolice620Marker(t *testing.T) {
+	for _, mode := range []string{"link", "dangling", "oversize", "run_link", "foreign_row", "fifo", "whitespace", "valid"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := setupNativeTierTestEnv(t, "wlan2")
+			k := newMockPoliceKernel(t)
+			k.filters = []tcIngressFilter{{priority: 302, kind: "u32", protocol: rtnlEthPIP, police: true, drop: true, source: "192.168.43.23", rate: 18000}}
+			marker := filepath.Join(dir, "run", "tc_police_wlan2.99.2")
+			target := filepath.Join(dir, "other")
+			const line = "302 ip u32\n"
+			switch mode {
+			case "link", "dangling":
+				if mode == "link" {
+					writeFileT(t, target, line)
+				}
+				if err := os.Symlink(target, marker); err != nil {
+					t.Fatal(err)
+				}
+			case "oversize":
+				writeFileT(t, marker, strings.Repeat(line, 4096/len(line)+1))
+			case "run_link":
+				if err := os.Rename(filepath.Dir(marker), target); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, filepath.Dir(marker)); err != nil {
+					t.Fatal(err)
+				}
+				writeFileT(t, filepath.Join(target, filepath.Base(marker)), line)
+			case "fifo":
+				if err := syscall.Mkfifo(marker, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "whitespace":
+				writeFileT(t, marker, " "+line)
+			case "foreign_row":
+				writeFileT(t, marker, line+"303 ip u32\n")
+			case "valid":
+				writeFileT(t, marker, line+"5302 ipv6 u32\n")
+			}
+			err := clearNativeIngressPolice(dir, "wlan2", 2)
+			if mode == "valid" {
+				if err != nil || len(k.filters) != 0 || len(k.calls) != 1 {
+					t.Errorf("有效多行标记未撤回自己的规则 %v %v", err, k.calls)
+				}
+				return
+			}
+			if err == nil || len(k.calls) != 0 || len(k.filters) != 1 {
+				t.Errorf("不可信标记改变了规则 %v %v", err, k.calls)
+			}
+			if _, e := os.Lstat(marker); e != nil {
+				t.Errorf("未保留现场 %v", e)
+			}
+			scope, e := devicePoliceScope(dir, "wlan2", 2, 0x820000, 0xff0000)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if scope.save(nil) == nil {
+				t.Error("清除标记前未复核路径和内容")
 			}
 		})
 	}

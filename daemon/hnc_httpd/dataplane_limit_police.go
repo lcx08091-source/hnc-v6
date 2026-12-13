@@ -74,15 +74,56 @@ func (s policeScope) filters() ([]tcIngressFilter, error) {
 	return nlReadIngressFiltersFn(s.idx)
 }
 
+// 标记决定可删除哪些入口过滤器。文件缺失可以走旧版 fw 配套核验，
+// 非普通文件、换代或混入其他设备记录必须中止，不能按缺失处理。
+func (s policeScope) markerRows() (map[policeSlot]bool, error) {
+	parent := filepath.Dir(s.marker)
+	dir, err := os.Lstat(parent)
+	if err != nil || !dir.IsDir() {
+		return nil, errors.New("invalid police state directory")
+	}
+	st, err := os.Lstat(s.marker)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	b, _, err := readRegularSnapshot(s.marker, st, 4096)
+	if err != nil {
+		return nil, err
+	}
+	current, e := os.Lstat(s.marker)
+	after, dirErr := os.Lstat(parent)
+	if e != nil || dirErr != nil || !os.SameFile(dir, after) || !sameStatusFile(st, current) {
+		return nil, errors.New("police marker changed")
+	}
+	if len(b) == 0 {
+		return nil, nil
+	}
+	allowed := make(map[string]policeSlot, len(s.slots))
+	for _, slot := range s.slots {
+		allowed[slot.line()] = slot
+	}
+	recorded := make(map[policeSlot]bool)
+	for row := range strings.SplitSeq(strings.TrimSuffix(string(b), "\n"), "\n") {
+		slot, ok := allowed[row]
+		if !ok {
+			return nil, errors.New("invalid police marker entry")
+		}
+		recorded[slot] = true
+	}
+	return recorded, nil
+}
+
 // 与 tc_manager.sh 共用标记。只认当前网卡代次与设备的精确三元组。
 // 旧版无标记时，仅匹配相同优先级基数下经 HNC 高位掩码确认的 fw 及配套 u32。
 // 按优先级删除会一并删除其中的其它规则，发现冲突就停止。
 func (s policeScope) owned(filters []tcIngressFilter) (map[policeSlot]bool, error) {
-	b, err := os.ReadFile(s.marker)
-	if err != nil && !os.IsNotExist(err) {
+	lines, err := s.markerRows()
+	if err != nil {
 		return nil, err
 	}
-	lines := "\n" + strings.TrimSpace(string(b)) + "\n"
 	validFW := func(f tcIngressFilter) bool {
 		return f.kind == "fw" && f.police && f.handle == s.mark && f.markMask == s.mask
 	}
@@ -106,7 +147,7 @@ func (s policeScope) owned(filters []tcIngressFilter) (map[policeSlot]bool, erro
 				if f.hash {
 					continue
 				}
-				recorded := strings.Contains(lines, "\n"+slot.line()+"\n")
+				recorded := lines[slot]
 				if validFW(f) || (f.kind == "u32" && f.police && f.source != "" && (recorded || companion[i/4])) {
 					owned[slot] = true
 					continue
@@ -119,6 +160,12 @@ func (s policeScope) owned(filters []tcIngressFilter) (map[policeSlot]bool, erro
 }
 
 func (s policeScope) save(owned map[policeSlot]bool) error {
+	if _, err := s.markerRows(); err != nil {
+		return err
+	}
+	if !s.sameLink() {
+		return errors.New("police interface changed")
+	}
 	var text strings.Builder
 	for _, slot := range s.slots {
 		if owned[slot] {
