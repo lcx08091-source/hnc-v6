@@ -24,6 +24,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"net"
 	"os"
@@ -388,7 +390,7 @@ func checkOnlineDownlinkClasses(iface string) int {
 			Enabled  json.RawMessage `json:"limit_enabled"`
 		} `json:"devices"`
 	}
-	if json.Unmarshal(data, &rules) != nil || string(bytes.TrimSpace(data)) == "null" {
+	if !jsontext.Value(data).IsValid() || json.Unmarshal(data, &rules) != nil || string(bytes.TrimSpace(data)) == "null" {
 		return natHealthUnknown
 	}
 	if len(rules.Devices) == 0 {
@@ -404,14 +406,14 @@ func checkOnlineDownlinkClasses(iface string) int {
 		Online json.RawMessage `json:"online"`
 		Sim    bool            `json:"sim"`
 	}
-	if json.Unmarshal(data, &devices) != nil || devices == nil {
+	if jsonv2.Unmarshal(data, &devices) != nil || devices == nil {
 		return natHealthUnknown
 	}
 	now := nowFn().Unix()
 	var wanted []uint32
 	for mac, rule := range rules.Devices {
 		device, ok := devices[strings.ToLower(mac)]
-		if !ok || device.Iface != iface || device.MAC != "" && !strings.EqualFold(device.MAC, mac) {
+		if !ok || !wdRealClient(mac) || device.Iface != iface || device.MAC != "" && !strings.EqualFold(device.MAC, mac) {
 			continue
 		}
 		// 队列缺失会触发整表重放。保留原始类型检查和逐条时间要求，

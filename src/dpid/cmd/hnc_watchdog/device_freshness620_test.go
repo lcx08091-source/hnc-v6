@@ -115,8 +115,13 @@ func TestWatchdogFresh620QoS(t *testing.T) {
 			if err := appQosTick("wlan2"); err != nil {
 				t.Fatal(err)
 			}
-			if raw, err := os.ReadFile(filepath.Join(w.run, "app_qos.plan")); err != nil || string(raw) != tc.want+remote {
-				t.Errorf("应保留两台队列并仅使用新鲜地址，得到 %q，期望 %q err=%v", raw, tc.want+remote, err)
+			want := tc.want + remote
+			if (tc.stamp < -90 || tc.stamp > 5) && tc.want == head+tail {
+				// 无任何本地地址证据的旧表只能按槽位撤回，不能混入远端分类。
+				want = tc.want + "\n"
+			}
+			if raw, err := os.ReadFile(filepath.Join(w.run, "app_qos.plan")); err != nil || string(raw) != want {
+				t.Errorf("应保留两台队列并仅使用新鲜地址，得到 %q，期望 %q err=%v", raw, want, err)
 			}
 		})
 	}
@@ -301,6 +306,145 @@ func TestWatchdogFresh620Input(t *testing.T) {
 					t.Fatalf("还原后未恢复 %v %v", err, w.scripts)
 				}
 			})
+		}
+	}
+}
+
+func TestWatchdogFresh620Ambiguous(t *testing.T) {
+	e := newNatTestEnv(t)
+	e.inject(t, "wlan2", htbRoot(), nil)
+	w := withQosWorld(t)
+	now := time.Now().Truncate(time.Second)
+	stamp := now.Unix()
+	const mac = "aa:bb:cc:00:00:05"
+	const simulated = "02:5e:00:00:00:01"
+	const head = `{"iface":"wlan2","ip":"192.168.43.5","last_seen":`
+	live := fmt.Sprintf(`%s%d,"online":true}`, head, stamp)
+	for _, tc := range []struct {
+		name, id, data string
+		want           int
+	}{
+		{"重复设备", mac, fmt.Sprintf(`{"%s":{"online":false},"%s":%s}`, mac, mac, live), natHealthUnknown},
+		{"重复在线", mac, fmt.Sprintf(`{"%s":%s%d,"online":false,"online":true}}`, mac, head, stamp), natHealthUnknown},
+		{"转义重名", mac, fmt.Sprintf(`{"%s":%s%d,"online":false,"on\u006cine":true}}`, mac, head, stamp), natHealthUnknown},
+		{"保留前缀", simulated, fmt.Sprintf(`{"%s":%s}`, simulated, live), natHealthOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			putWDTable620(t, filepath.Join(e.dataDir, "rules.json"), now, fmt.Sprintf(`{"devices":{"%s":{"mark_id":5,"down_mbps":3,"limit_enabled":true}}}`, tc.id))
+			putWDTable620(t, filepath.Join(e.dataDir, "devices.json"), now, tc.data)
+			if got := checkOnlineDownlinkClasses("wlan2"); got != tc.want {
+				t.Errorf("错误触发重放 %d", got)
+			}
+			if got := onlineMACs([]byte(tc.data), stamp); len(got) != 0 {
+				t.Errorf("错误累计时间 %v", got)
+			}
+			putWDTable620(t, filepath.Join(w.data, "rules.json"), now, qosRules)
+			putWDTable620(t, filepath.Join(w.data, "devices.json"), now, tc.data)
+			putWDTable620(t, filepath.Join(w.run, "app_qos.plan"), now, "保留上一份")
+			err := appQosTick("wlan2")
+			b, _ := os.ReadFile(filepath.Join(w.run, "app_qos.plan"))
+			if tc.id == mac && (err == nil || string(b) != "保留上一份") {
+				t.Errorf("二义性输入覆盖原计划 %v %s", err, b)
+			}
+			if tc.id == simulated && (err != nil || strings.Contains(string(b), "192.168.43.5")) {
+				t.Errorf("保留地址被误用 %v %s", err, b)
+			}
+		})
+	}
+}
+
+func TestWatchdogFresh620State(t *testing.T) {
+	w := withQosWorld(t)
+	now := time.Now().Truncate(time.Second)
+	rules := filepath.Join(w.data, "rules.json")
+	plan := filepath.Join(w.run, "app_qos.plan")
+	putWDTable620(t, rules, now, qosRules)
+	putWDTable620(t, filepath.Join(w.run, "app_qos.state"), now, "wlan2 5\n")
+	once := func() error { return appApplyOnce(filepath.Join(w.bin, "apply_app_limits.sh")) }
+	current := w.state
+	for _, tc := range []struct {
+		name          string
+		before, after wdState
+	}{
+		{"缺失", wdState{kind: stateUnavailable}, wdState{kind: stateUnavailable}},
+		{"重连", current, wdState{kind: stateActive, iface: "wlan1"}},
+		{"中断", current, wdState{kind: stateUnavailable}},
+	} {
+		putWDTable620(t, plan, now, "保留上一份")
+		w.scripts = nil
+		w.state = tc.before
+		runAppScriptFn = func(path string) error {
+			w.scripts = append(w.scripts, filepath.Base(path))
+			w.state = tc.after
+			return nil
+		}
+		err := once()
+		b, _ := os.ReadFile(plan)
+		if err == nil || string(b) != "保留上一份" || len(w.scripts) != 1 {
+			t.Errorf("%s不应清空或覆盖旧计划 err=%v plan=%q calls=%v", tc.name, err, b, w.scripts)
+		}
+	}
+	runAppScriptFn = func(path string) error { w.scripts = append(w.scripts, filepath.Base(path)); return nil }
+	w.state = current
+	w.scripts = nil
+	if err := once(); err != nil || len(w.scripts) != 2 {
+		t.Fatalf("恢复后未同步 err=%v calls=%v", err, w.scripts)
+	}
+	w.state = wdState{kind: stateUnavailable}
+	putWDTable620(t, rules, now, `{"devices":{}}`)
+	err := once()
+	b, readErr := os.ReadFile(plan)
+	if err != nil || readErr != nil || len(b) != 0 || len(w.scripts) != 4 {
+		t.Fatalf("显式关闭未撤销 err=%v read=%v plan=%q calls=%v", err, readErr, b, w.scripts)
+	}
+}
+
+func TestWatchdogFresh620EmptyConfig(t *testing.T) {
+	w := withQosWorld(t)
+	now := time.Now().Truncate(time.Second)
+	rules := filepath.Join(w.data, "rules.json")
+	plan := filepath.Join(w.run, "app_qos.plan")
+	putWDTable620(t, filepath.Join(w.run, "app_qos.state"), now, "wlan2 5\n")
+	for _, body := range []string{`{"devices":null}`, `{"devices":{"aa:bb:cc:00:00:05":null}}`, `{"devices":{},"devices":{}}`, `{"blacklist":null}`, `{"whitelist":{}}`} {
+		putWDTable620(t, rules, now, body)
+		putWDTable620(t, plan, now, "保留")
+		w.scripts = nil
+		err := appQosTick("wlan2")
+		b, _ := os.ReadFile(plan)
+		if err == nil || string(b) != "保留" || len(w.scripts) > 0 {
+			t.Errorf("损坏规则 %s 意外触发清理 err=%v plan=%q scripts=%v", body, err, b, w.scripts)
+		}
+	}
+	for _, body := range []string{`{}`, `{"blacklist":[],"whitelist":[]}`, `{"devices":{}}`, `{"devices":{"aa:bb:cc:00:00:05":{"app_qos":false}}}`} {
+		putWDTable620(t, rules, now, body)
+		putWDTable620(t, plan, now, "待撤回")
+		w.scripts = nil
+		err := appQosTick("wlan2")
+		b, readErr := os.ReadFile(plan)
+		if err != nil || readErr != nil || len(b) != 0 || len(w.scripts) != 1 {
+			t.Errorf("兼容关闭 %s err=%v readErr=%v plan=%q scripts=%v", body, err, readErr, b, w.scripts)
+		}
+	}
+}
+
+func TestWatchdogFresh620SlotPlan(t *testing.T) {
+	w := withQosWorld(t)
+	now := time.Now().Truncate(time.Second)
+	putWDTable620(t, filepath.Join(w.data, "rules.json"), now, qosRules)
+	path := filepath.Join(w.data, "devices.json")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	for _, ip := range []string{"", "0.0.0.0", "127.0.0.2", "224.0.0.1", "::ffff:192.168.43.5", "fe80::1"} {
+		if ip != "" {
+			putWDTable620(t, path, now.Add(-time.Hour), fmt.Sprintf(`{"aa:bb:cc:00:00:05":{"ip":"%s","last_seen":%d}}`, ip, now.Unix()))
+		}
+		if err := appQosTick("wlan2"); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(filepath.Join(w.run, "app_qos.plan"))
+		if err != nil || string(raw) != "iface wlan2\ndev 5 aa:bb:cc:00:00:05\ndev 7 aa:bb:cc:00:00:07\n" {
+			t.Errorf("无可下发 IPv4 时仍附带地址 %s plan=%q err=%v", ip, raw, err)
 		}
 	}
 }

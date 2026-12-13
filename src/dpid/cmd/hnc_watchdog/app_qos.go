@@ -21,6 +21,8 @@ package main
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"net"
 	"os"
@@ -68,33 +70,58 @@ func intish(v interface{}) int {
 // 设备: app_qos 为真且 mark_id 在 1..99; IP 取 devices.json(没有就不写, 脚本
 // 只建 tc 不加 iptables 选择)。IP 行: 只列实时 / 后台档的 IPv4 和 IPv6, 去重排序。
 type appQosRules struct {
-	Devices map[string]map[string]interface{} `json:"devices"`
+	Devices   map[string]map[string]interface{} `json:"devices"`
+	Blacklist []json.RawMessage                 `json:"blacklist"`
+	Whitelist []json.RawMessage                 `json:"whitelist"`
+}
+
+// 与 HTTP 控制面一致，旧空模板允许缺字段。显式 null、容器损坏
+// 或重复键不能解释成关闭全部设备并触发撤销。
+func decodeAppQosRules(raw []byte) *appQosRules {
+	r := &appQosRules{Devices: map[string]map[string]any{}, Blacklist: []json.RawMessage{}, Whitelist: []json.RawMessage{}}
+	if !jsontext.Value(raw).IsValid() || json.Unmarshal(raw, &r) != nil || r == nil ||
+		r.Devices == nil || r.Blacklist == nil || r.Whitelist == nil {
+		return nil
+	}
+	for _, row := range r.Devices {
+		if row == nil {
+			return nil
+		}
+	}
+	return r
 }
 
 func buildAppQosPlan(rules, devices, ipmap []byte, iface string) (string, int) {
-	var r *appQosRules
-	if json.Unmarshal(rules, &r) != nil || r == nil {
+	r := decodeAppQosRules(rules)
+	if r == nil {
 		return "", 0
 	}
 	now := nowFn().Unix()
 	var devs map[string]map[string]any
-	if json.Unmarshal(devices, &devs) != nil {
+	if jsonv2.Unmarshal(devices, &devs) != nil {
 		devs = nil
 	}
-	plan, n := r.plan(devs, iface, now, true)
+	if !validAppQosIface(iface) {
+		return "", 0
+	}
+	plan, n, _ := r.plan(devs, iface, now, true)
 	if n > 0 {
 		plan += dataplan.AppQoSIPLines(ipmap, now)
 	}
 	return plan, n
 }
 
-func (r *appQosRules) plan(devs map[string]map[string]any, iface string, now int64, allowLegacy bool) (string, int) {
-	if iface == "" || len(iface) > 15 || strings.ContainsAny(iface, "/\\:\x00 \t\n\r") {
-		return "", 0
-	}
+func validAppQosIface(iface string) bool {
+	return validWDInterface(iface) && iface[0] != '.' && !strings.Contains(iface, ":") && !strings.Contains(iface, "..")
+}
+
+func (r *appQosRules) plan(devs map[string]map[string]any, iface string, now int64, allowLegacy bool) (string, int, bool) {
 	devIP := map[string]string{}
 	ipOwners := make(map[string]string)
 	for mac, d := range devs {
+		if !wdRealClient(mac) {
+			continue
+		}
 		// 旧格式只有地址时仅使用本轮核实的新鲜文件。单台离线或过期
 		// 只撤回它的地址，不改变下面按 rules.json 建立的设备队列。
 		if on, known := wdClientPresence(d, now, allowLegacy); known && !on {
@@ -111,7 +138,8 @@ func (r *appQosRules) plan(devs map[string]map[string]any, iface string, now int
 			}
 		}
 		ip, _ := d["ip"].(string)
-		if parsed := net.ParseIP(ip).To4(); parsed != nil {
+		if parsed := net.ParseIP(ip).To4(); parsed != nil && parsed.String() == ip &&
+			parsed[0] != 0 && parsed[0] < 224 && parsed[0] != 127 {
 			m, addr := strings.ToLower(mac), parsed.String()
 			if prev, exists := ipOwners[addr]; exists && prev != m {
 				delete(devIP, prev)
@@ -141,7 +169,7 @@ func (r *appQosRules) plan(devs map[string]map[string]any, iface string, now int
 			continue
 		}
 		m := addr.String()
-		if m == "00:00:00:00:00:00" || m == "ff:ff:ff:ff:ff:ff" || strings.HasPrefix(m, "02:5e:00:") {
+		if !wdRealClient(m) {
 			continue
 		}
 		seenMid[mid]++
@@ -155,19 +183,21 @@ func (r *appQosRules) plan(devs map[string]map[string]any, iface string, now int
 	}
 	ds = filtered
 	if len(ds) == 0 {
-		return "", 0
+		return "", 0, false
 	}
 	sort.Slice(ds, func(i, j int) bool { return ds[i].mid < ds[j].mid })
+	hasLocalIP := false
 	var b strings.Builder
 	fmt.Fprintf(&b, "iface %s\n", iface)
 	for _, d := range ds {
 		if d.ip != "" {
+			hasLocalIP = true
 			fmt.Fprintf(&b, "dev %d %s %s\n", d.mid, d.mac, d.ip)
 		} else {
 			fmt.Fprintf(&b, "dev %d %s\n", d.mid, d.mac)
 		}
 	}
-	return b.String(), len(ds)
+	return b.String(), len(ds), hasLocalIP
 }
 
 // app_qos.pending 在操作前写入，app_qos.sig 和 app_qos.state 也可能
@@ -198,19 +228,27 @@ func appQosTick(iface string) error {
 	if err != nil {
 		return fmt.Errorf("read QoS config: %w", err)
 	}
-	var r *appQosRules
-	if json.Unmarshal(rules, &r) != nil || r == nil {
+	r := decodeAppQosRules(rules)
+	if r == nil {
 		return fmt.Errorf("invalid QoS config")
 	}
 	devPath := filepath.Join(appQosDataDir, "devices.json")
 	raw, source, devErr := readWDTable(devPath)
 	var devs map[string]map[string]any
-	if devErr == nil && (json.Unmarshal(raw, &devs) != nil || devs == nil) {
+	if devErr == nil && (jsonv2.Unmarshal(raw, &devs) != nil || devs == nil) {
 		devErr = fmt.Errorf("invalid QoS device table")
 		devs = nil
 	}
+	for _, row := range devs {
+		if row == nil {
+			devErr = fmt.Errorf("invalid QoS device row")
+			devs = nil
+			break
+		}
+	}
 	now := nowFn().Unix()
-	plan, n := r.plan(devs, iface, now, wdLegacyCurrent(source, now))
+	current := wdLegacyCurrent(source, now)
+	plan, n, hasLocalIP := r.plan(devs, iface, now, current)
 	planPath := filepath.Join(appQosRunDir, "app_qos.plan")
 	if n > 0 {
 		// 热点刚启动尚无设备表时允许只建立队列。读到损坏或换代
@@ -218,7 +256,15 @@ func appQosTick(iface string) error {
 		if devErr != nil && (source != nil || !os.IsNotExist(devErr)) {
 			return fmt.Errorf("read QoS devices: %w", devErr)
 		}
-		plan += dataplan.CurrentAppQoSIPLines(appQosRunDir, now)
+		// 设备表缺失或过期且没有可核实的本地地址时，生成纯槽位计划。
+		// 不能混入旧会话的 epoch 或任何远端 IP，脚本只核对配置并撤回地址。
+		if current || hasLocalIP {
+			plan += dataplan.CurrentAppQoSIPLines(appQosRunDir, now)
+		}
+		// 同轮限速脚本可能已执行了很久。接口未知或已切换不能解释为关闭。
+		if st := appQosStateFn(); !validAppQosIface(iface) || st.kind != stateActive || st.iface != iface {
+			return fmt.Errorf("QoS hotspot unavailable or changed during planning")
+		}
 	}
 	if !wdTableCurrent(rulePath, ruleSource) || n > 0 && !wdTableCurrent(devPath, source) {
 		return fmt.Errorf("QoS inputs changed during planning")
