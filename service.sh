@@ -889,8 +889,8 @@ if [ "$_dpid_choice" = "direct" ]; then
                 kill -9 "$_lp" 2>/dev/null || true
             fi
         done
-        rm -f "$DPID_GUARD_PID" "$RUN/launcher.pid" "$RUN/dpid.crashflag" "$RUN/dpid_crashflag" 2>/dev/null || true
-        log "dpid launcher: terminated residual hnc_launcher pids=[$_res_lps] in direct mode and cleared crashflag"
+        rm -f "$DPID_GUARD_PID" "$RUN/launcher.pid" "$RUN/dpid_crashflag" 2>/dev/null || true
+        log "dpid launcher: terminated residual hnc_launcher pids=[$_res_lps] in direct mode, preserving current crash guard"
     fi
     unset _res_lps _lpf _cand_lp _scan_lp _res_proot _rd _rp _lp
 fi
