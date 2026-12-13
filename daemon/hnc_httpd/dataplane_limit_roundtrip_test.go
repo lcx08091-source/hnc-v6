@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -138,6 +139,7 @@ func TestLimitDefaultChildParticipatesInRollback(t *testing.T) {
 	for _, mode := range []string{"ack-error", "ack-only", "later-error", "normal"} {
 		t.Run(mode, func(t *testing.T) {
 			k, dir, minor := hnc08Env(t)
+			wait := nativeSideEffectBarrier(t, dir)
 			mid, _ := midFromHTBClassMinor(minor)
 			child := v6AppLimitDefBase + uint16(mid)
 			k.put(hnc08Down, child, hnc08Bps(t, "10"))
@@ -169,6 +171,12 @@ func TestLimitDefaultChildParticipatesInRollback(t *testing.T) {
 				k.upsertErr[hnc08Up] = errors.New("uplink failed after child change")
 			}
 			r := tryNativeRuleSetEx(dir, hnc08MAC, "20", "5")
+			wait()
+			if mode == "normal" {
+				if f, err := os.Stat(filepath.Join(dir, "run", "app_limit.dirty")); err != nil || f.Mode().Perm() != 0600 {
+					t.Fatalf("child notification missing or unsafe: %v %v", f, err)
+				}
+			}
 			if r.OK != (mode == "normal") {
 				t.Fatalf("child result not propagated: %+v", r)
 			}
@@ -248,5 +256,36 @@ func TestDeviceQueueQoSFailureKeepsEarlierIntent(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLimitSideEffectsRespectHubDirectory(t *testing.T) {
+	dir := setupNativeTierTestEnv(t, "wlan2")
+	prev := defaultGlobalHub.Load()
+	foreign := NewCoreHub(&server{hncDir: t.TempDir()})
+	defaultGlobalHub.Store(foreign)
+	defer defaultGlobalHub.Store(prev)
+	defer foreign.Close()
+	blocker := make(chan struct{})
+	defer close(blocker)
+	started := make(chan struct{})
+	if err := foreign.DataplaneBulkhead.TrySubmit(func(context.Context) error {
+		close(started)
+		<-blocker
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if err := os.WriteFile(filepath.Join(dir, "data", "app_limits.json"), []byte("{\"version\":1,\"items\":[{\"mac\":\""+hnc08MAC+"\",\"app_id\":\"douyin\",\"down_mbps\":4}]}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	syncNativeDataplaneSideEffects(dir, hnc08MAC)
+	fi, err := os.Stat(filepath.Join(dir, "run", "app_limit.dirty"))
+	if err != nil {
+		t.Fatalf("任务错误地被派往另一个实例的队列: %v", err)
+	}
+	if fi.Mode().Perm() != 0600 {
+		t.Errorf("marker mode=%v", fi.Mode())
 	}
 }

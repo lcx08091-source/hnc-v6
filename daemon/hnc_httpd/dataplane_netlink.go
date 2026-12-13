@@ -2768,11 +2768,7 @@ func markAppLimitsDirtyIfNeeded(hncDir string) error {
 	if !hasActiveAppLimitsState(hncDir) {
 		return nil
 	}
-	runDir := filepath.Join(hncDir, "run")
-	if err := os.MkdirAll(runDir, 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(runDir, "app_limit.dirty"), []byte("1\n"), 0o644)
+	return triggerAppLimitApply(hncDir)
 }
 
 func syncNativeDataplaneSideEffects(hncDir, mac string) {
@@ -2789,7 +2785,9 @@ func syncNativeDataplaneSideEffects(hncDir, mac string) {
 		finish(err)
 		return err
 	}
-	if hub := defaultGlobalHub.Load(); hub != nil && hub.DataplaneBulkhead != nil {
+	// 只向本实例交付任务。借用别的实例的队列会使任务在当前目录销毁后仍写入。
+	if hub := defaultGlobalHub.Load(); hub != nil && !hub.closed.Load() && hub.srv != nil &&
+		filepath.Clean(hub.srv.hncDir) == filepath.Clean(hncDir) && hub.DataplaneBulkhead != nil {
 		if err := hub.DataplaneBulkhead.TrySubmit(func(context.Context) error {
 			return run()
 		}); err == nil {

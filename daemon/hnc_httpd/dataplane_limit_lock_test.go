@@ -100,13 +100,13 @@ func TestLimitLockConcurrentReclaimAndContention(t *testing.T) {
 				results <- err
 				return
 			}
-			defer done()
 			f, err := os.OpenFile(filepath.Join(dir, "in_section"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 			if err == nil {
 				_ = f.Close()
 				time.Sleep(time.Millisecond)
 				err = os.Remove(filepath.Join(dir, "in_section"))
 			}
+			done()
 			results <- err
 		}()
 	}
@@ -168,5 +168,54 @@ func TestLimitLockMultipleReapers(t *testing.T) {
 		if hits != 1 || err != nil || len(items) != 0 {
 			t.Fatalf("iteration=%d reclaimed=%d files=%v err=%v", iteration, hits, items, err)
 		}
+	}
+}
+
+// 可重复构造“隔离时已 pin 旧代，获胜者移走锁目录后，迟到者在旧 fd 上 mkdir”的时序。
+func TestLimitLockLateClaimAfterIsolation(t *testing.T) {
+	for _, foreign := range []bool{true, false} {
+		t.Run(fmt.Sprint(foreign), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "tc_action.lock")
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+			l, err := pinDPLock(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			stale := path + ".stale.1.2"
+			if err := os.Rename(path, stale); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(path, "owner"), []byte("new"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := l.Mkdir("reclaim", 0700); err != nil {
+				t.Fatal(err)
+			}
+			if foreign {
+				if err := os.WriteFile(filepath.Join(stale, "reclaim", "extra"), []byte("proof"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if ok := finishReclaimedTC(l, stale); ok == foreign {
+				t.Fatalf("cleanup=%v", ok)
+			}
+			if foreign {
+				if b, err := os.ReadFile(filepath.Join(stale, "reclaim", "extra")); err != nil || string(b) != "proof" {
+					t.Fatalf("unknown data removed: %q %v", b, err)
+				}
+			} else if _, err := os.Stat(stale); !os.IsNotExist(err) {
+				t.Fatalf("stale generation leaked: %v", err)
+			}
+			if b, err := os.ReadFile(filepath.Join(path, "owner")); err != nil || string(b) != "new" {
+				t.Fatalf("new owner was damaged: %q %v", b, err)
+			}
+		})
 	}
 }
