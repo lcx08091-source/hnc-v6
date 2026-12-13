@@ -662,7 +662,7 @@ _stats_archive_owned() {
 }
 
 _stats_archive() {
-    local base="$HNC_DIR/data/.hnc-stats-logs" today uid item size total=0 day ident
+    local base="$HNC_DIR/data/.hnc-stats-logs" today uid item size total=0 day ident help
     today=$(date +%Y%m%d) && uid=$(id -u) || return 1
     case "$today" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;; *) return 1 ;; esac
     [ ! -L "$HNC_DIR/logs" ] && [ ! -L "$HNC_DIR/data" ] && [ ! -L "$base" ] &&
@@ -686,14 +686,30 @@ _stats_archive() {
         _archive_stage=$(mktemp -d "$base/.stage.XXXXXX") || return 1
         _archive_dir="$_archive_stage/$today"
         mkdir "$_archive_dir" || return 1
-        set -- tar czf "$_archive_dir/logs.tar.gz" -C "$HNC_DIR" "$@"
-        if timeout 1 sh -c ':' >/dev/null 2>&1; then
-            set -- timeout 25 "$@"
-        elif timeout -t 1 sh -c ':' >/dev/null 2>&1; then
-            set -- timeout -t 25 "$@"
-        else
-            return 1
-        fi
+        # 部分 Toybox 的 tar czf 在压缩子进程写完之前返回。让管道末端
+        # 等到输出关闭，另记生产端退出状态。没有独立 gzip 时仍支持内建压缩。
+        # 参数按原样传给子进程，不把文件名拼入命令。
+        # shellcheck disable=SC2016
+        set -- sh -c '
+            status=$1
+            out=$2
+            shift 2
+            if command -v gzip >/dev/null 2>&1; then
+                { tar cf - "$@" && echo ok > "$status"; } | gzip -c > "$out" || exit 1
+            else
+                { tar czf - "$@" && echo ok > "$status"; } | cat > "$out" || exit 1
+            fi
+            [ -s "$status" ] && [ -s "$out" ] &&
+                tar tzf "$out" > "$status" && [ -s "$status" ]
+        ' stats-logs "$_archive_stage/.packed" "$_archive_dir/logs.tar.gz" "$@"
+        # Toybox 可能在探测用的空命令先退出时误报 127。只读选项说明，
+        # 兼容旧版 BusyBox 的 -t；执行失败时绝不改成无限时等待。
+        command -v timeout >/dev/null 2>&1 || return 1
+        help=$(LC_ALL=C timeout --help 2>&1) || :
+        case "$help" in
+            *"[-t "*|*" -t "*) set -- timeout -t 25 "$@" ;;
+            *) set -- timeout 25 "$@" ;;
+        esac
         # 文件数和源文件总量已限定；即使压缩过程中日志继续增长，也要限制子进程输出。
         (ulimit -f 32768 && "$@") || return 1
         ident=$(stat -c '%d:%i:%s:%a:%u' "$_archive_dir/logs.tar.gz") &&
@@ -720,6 +736,7 @@ _stats_archive_cleanup() {
             rm -f "$_archive_dir/logs.tar.gz" "$_archive_dir/.hnc-owner"
             rmdir "$_archive_dir"
         fi
+        rm -f "$_archive_stage/.packed"
         rmdir "$_archive_stage"
     fi
 }
