@@ -167,6 +167,12 @@ type signalMonitor struct {
 	forceNext atomic.Bool
 	closed    atomic.Bool
 
+	// 一次只允许一个采样。注册、关闭与注销共享锁，避免关闭后再创建 CoreHub。
+	lifecycle sync.Mutex
+	stopCtx   context.Context
+	cancel    context.CancelFunc
+	finished  chan struct{}
+
 	hncDir   string
 	sampleFn func(s *server) hostSignalStatus // 单测注入点(默认 sampleHostSignal)
 
@@ -194,6 +200,7 @@ func newSignalMonitor(hncDir string) *signalMonitor {
 			DiagnosisCN:     "等待后台异步信号采样",
 		},
 	}
+	m.stopCtx, m.cancel = context.WithCancel(context.Background())
 	m.sampleFn = m.sampleHostSignal
 	return m
 }
@@ -311,6 +318,34 @@ func (m *signalMonitor) PeekCached(s *server) hostSignalStatus {
 	return cp
 }
 
+// Close 停止接收新任务并取消在途系统查询。调用方在关闭 CoreHub 前执行。
+func (m *signalMonitor) Close(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	m.lifecycle.Lock()
+	m.closed.Store(true)
+	if m.cancel != nil {
+		m.cancel()
+	}
+	done := m.finished
+	m.lifecycle.Unlock()
+	if done == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	wait, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	select {
+	case <-done:
+		return nil
+	case <-wait.Done():
+		return wait.Err()
+	}
+}
+
 // TriggerRefresh 非阻塞触发单实例后台异步刷新(已在途时自动合并, 零排队、零常驻泄漏)。
 // 当 force==true 时启用 1500ms lastForceAt 最小防抖间隔保护 system_server。
 func (m *signalMonitor) TriggerRefresh(s *server, force bool) {
@@ -332,12 +367,30 @@ func (m *signalMonitor) TriggerRefresh(s *server, force bool) {
 		m.mu.Unlock()
 		m.forceNext.Store(true)
 	}
+	m.lifecycle.Lock()
+	if m.closed.Load() {
+		m.lifecycle.Unlock()
+		return
+	}
 	if !m.inFlight.CompareAndSwap(false, true) {
+		m.lifecycle.Unlock()
 		m.asyncCoalesced.Add(1)
 		return
 	}
+	done := make(chan struct{})
+	m.finished = done
+	m.lifecycle.Unlock()
 	go func(srv *server) {
-		defer m.inFlight.Store(false)
+		defer func() {
+			m.lifecycle.Lock()
+			m.inFlight.Store(false)
+			m.finished = nil
+			close(done)
+			m.lifecycle.Unlock()
+		}()
+		if m.closed.Load() {
+			return
+		}
 		forced := m.forceNext.Swap(false)
 		if !forced {
 			if m.shouldSuppressBackgroundRefresh() {
@@ -360,6 +413,9 @@ func (m *signalMonitor) TriggerRefresh(s *server, force bool) {
 
 // Refresh 执行单次真实采样并更新缓存与 60 点环形历史缓冲(仅供后台异步协程或显式单测内部调用)。
 func (m *signalMonitor) Refresh(s *server) hostSignalStatus {
+	if m == nil || m.closed.Load() {
+		return m.PeekCached(nil)
+	}
 	if s != nil && s.simActive() {
 		return simSignalSnapshot(s)
 	}
@@ -368,6 +424,9 @@ func (m *signalMonitor) Refresh(s *server) hostSignalStatus {
 		fn = m.sampleFn
 	}
 	st := fn(s)
+	if m.closed.Load() {
+		return m.PeekCached(nil)
+	}
 	now := time.Now()
 	if st.UpdatedAt == 0 {
 		st.UpdatedAt = now.Unix()
@@ -655,6 +714,13 @@ func sigCachedSlotSubIDs(s *server) map[int]int {
 }
 
 func (m *signalMonitor) sampleHostSignal(s *server) hostSignalStatus {
+	parent := m.stopCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		return m.PeekCached(nil)
+	}
 	now := time.Now()
 	det := readIfaceDetect(m.hncDir)
 	upIf := strings.TrimPrefix(strings.TrimSpace(det.TetherUpstream), "v4-")
@@ -671,7 +737,8 @@ func (m *signalMonitor) sampleHostSignal(s *server) hostSignalStatus {
 		var wifiCmdFn func() (string, error)
 		if bridge == nil || bridge.CircuitState() != "open" {
 			wifiCmdFn = func() (string, error) {
-				return runFastSystemCmd(1500*time.Millisecond, "cmd", "wifi", "status")
+				out, err := ExecIsolatedAndroidCmd(parent, 1500*time.Millisecond, "cmd", "wifi", "status")
+				return string(out), err
 			}
 		}
 		return sampleWifiSTASignal(
@@ -706,16 +773,25 @@ func (m *signalMonitor) sampleHostSignal(s *server) hostSignalStatus {
 	slotSubIDs := sigCachedSlotSubIDs(s)
 	var st hostSignalStatus
 	if bridge != nil {
-		var raw string
-		_ = bridge.Execute(context.Background(), 1800*time.Millisecond, func(ctx context.Context) error {
-			var derr error
-			raw, derr = dumpTelephonyRegistryHeadCtx(ctx, 1800*time.Millisecond)
-			return derr
+		// Execute 可能在取消时先返回，工作回调不能再写调用者持有的变量。
+		ready := make(chan string, 1)
+		err := bridge.Execute(parent, 1800*time.Millisecond, func(ctx context.Context) error {
+			raw, err := dumpTelephonyRegistryHeadCtx(ctx, 1800*time.Millisecond)
+			if err == nil {
+				ready <- raw
+			}
+			return err
 		})
-		if raw != "" {
-			st = parseTelephonyRegistryDumpWithSubMap(raw, upIf, now.Unix(), slotSubIDs)
+		if err == nil {
+			select {
+			case raw := <-ready:
+				if raw != "" {
+					st = parseTelephonyRegistryDumpWithSubMap(raw, upIf, now.Unix(), slotSubIDs)
+				}
+			default:
+			}
 		}
-	} else if raw, err := dumpTelephonyRegistryHead(1800 * time.Millisecond); err == nil && raw != "" {
+	} else if raw, err := dumpTelephonyRegistryHeadCtx(parent, 1800*time.Millisecond); err == nil && raw != "" {
 		st = parseTelephonyRegistryDumpWithSubMap(raw, upIf, now.Unix(), slotSubIDs)
 	}
 	if !st.Available {
@@ -1468,6 +1544,9 @@ func dumpTelephonyRegistryHeadCtx(parentCtx context.Context, timeout time.Durati
 	if err := cmd.Start(); err != nil {
 		return "", err
 	}
+	// 后代进程继承 stdout 时 WaitDelay 不能中断当前 Scan，取消时也关闭读端。
+	stopClose := context.AfterFunc(ctx, func() { _ = stdout.Close() })
+	defer stopClose()
 	var sb strings.Builder
 	sc := bufio.NewScanner(stdout)
 	// ColorOS 16 / HyperOS 2 / OneUI 7 单行 mServiceState 常超 64KB, 扩容至 512KB 防止 ErrTooLong 中断读取!
@@ -1476,7 +1555,7 @@ func dumpTelephonyRegistryHeadCtx(parentCtx context.Context, timeout time.Durati
 	truncated := false
 	for sc.Scan() {
 		line := sc.Text()
-		if puIsLocalLogsHeader(line) || lines >= 2500 {
+		if puIsLocalLogsHeader(line) || lines >= 2500 || sb.Len()+len(line)+1 > 8<<20 {
 			truncated = true
 			break
 		}
@@ -1484,13 +1563,24 @@ func dumpTelephonyRegistryHeadCtx(parentCtx context.Context, timeout time.Durati
 		sb.WriteByte('\n')
 		lines++
 	}
-	timedOut := ctx.Err() == context.DeadlineExceeded
-	cancel()
-	waitErr := cmd.Wait()
-	if !truncated && timedOut {
-		return sb.String(), context.DeadlineExceeded
+	if truncated || sc.Err() != nil {
+		cancel()
 	}
-	_ = waitErr
+	waitErr := cmd.Wait()
+	if !truncated {
+		if sc.Err() != nil && parentCtx.Err() == nil && ctx.Err() != context.DeadlineExceeded {
+			return "", sc.Err()
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if waitErr != nil {
+			return "", waitErr
+		}
+	}
+	if parentCtx.Err() != nil {
+		return "", parentCtx.Err()
+	}
 	return sb.String(), nil
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -466,6 +467,14 @@ func TestHostConnAndHotspotOrthogonalFlowSplitAcrossAPIs(t *testing.T) {
 	srv := newServer(dir)
 	hub := srv.CoreHub()
 	defer hub.Close()
+	// /api/live 会异步触发信号采样。连接夹具只使用合成信号，并在恢复
+	// 全局 /proc 测试路径、关闭 CoreHub 前等待采样任务退出。
+	srv.signalCtl.sampleFn = func(*server) hostSignalStatus { return hostSignalStatus{Mode: "unknown"} }
+	defer func() {
+		if err := srv.signalCtl.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}()
 	snapOff := hub.RefreshSnapshotNow()
 	if snapOff.Live.HotspotFlows != 0 || snapOff.Live.HostFlows != 2 {
 		t.Fatalf("when hotspot is INACTIVE, expected HotspotFlows=0 HostFlows=2, got %+v", snapOff.Live)
