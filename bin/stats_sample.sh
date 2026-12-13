@@ -93,24 +93,19 @@ hnc_clock_note "$ts" || {
     esac
 }
 
-# 重启会清空 run 下的日期标记，但 data 内仍可能有昨日样本。
-# 已经提交的日表不能用裁剪过的原始数据重新计算。
-_previous_stats_day() {
-    local end day start daily="$HNC_DIR/data/stats_daily.jsonl" rc
-    end=$(_stats_day_edge "$1" start) && day=$(_stats_local_date "$((end-1))") || return 1
-    if [ -s "$daily" ]; then
-        rc=0
-        grep -Eq "\"date\"[[:space:]]*:[[:space:]]*\"$day\"" "$daily" || rc=$?
-        [ "$rc" != 0 ] || return 0
-        [ "$rc" = 1 ] || return 1
-    fi
-    start=$(_stats_day_edge "$day" start) || return 1
-    LC_ALL=C awk -v first="$start" -v end="$end" -v day="$day" '
-        length($0)>=65536 { exit 1 }
-        match($0, /"ts"[[:space:]]*:[[:space:]]*[0-9]+/) {
-            t=substr($0,RSTART,RLENGTH); sub(/.*:[[:space:]]*/,"",t)
-            if (t+0>=first && t+0<end) { print day; exit }
-        }' "$RAW_FILE"
+# 重启会清空 run 标记。昨日可能没有采样，从保留期内最早的已结束日期
+# 开始补齐，每个日期和设备是否已有日表由持锁的归档器重新核验。
+_pending_stats_day() {
+    local end first days=${DAILY_RETAIN_DAYS:-90}
+    case "$days" in ''|*[!0-9]*) return 1 ;; esac
+    end=$(_stats_day_edge "$1" start) || return 1
+    first=$(LC_ALL=C awk -v end="$end" -v now="$ts" -v days="$days" "$_stats_rows"'
+        BEGIN { min=now-(days+2)*86400 }
+        {
+            if (read_row(0) && ts+0<end && ts+0>=min && (!first || ts+0<first)) first=ts+0
+        }
+        END { if (first) printf "%.0f\n", first }' "$RAW_FILE") || return 1
+    [ -z "$first" ] || _stats_local_date "$first"
 }
 
 # 仅在可信的首次落盘或上一日归档成功后原子推进标记。
@@ -133,8 +128,8 @@ _check_daily_rollup() {
     if [ -f "$MARKER" ]; then last_date=$(cat "$MARKER") || return 1; fi
     marker_value=$last_date
     if [ -z "$last_date" ] && [ -s "$RAW_FILE" ]; then
-        last_date=$(_previous_stats_day "$today") || {
-            log "ERROR: 无法核实上一日的记录和本地日界，保留原件和日期"
+        last_date=$(_pending_stats_day "$today") || {
+            log "ERROR: 无法核实待归档记录和本地日界，保留原件和日期"
             return 1
         }
     fi
