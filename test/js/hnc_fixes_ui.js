@@ -1101,6 +1101,35 @@ cases['network-sample-truth'] = async function () {
   assert(events.at(-1).tone === 'warn' && V6.blackbox.incidents.length === 1, '清空后又读到事件时必须保留');
 };
 
+cases['logout-revocation-feedback'] = async function () {
+  const S = {}, location = { pathname: '/', href: '/' }, warnings = [], timers = [];
+  let response = {}, onClose, stopped = 0;
+  const req = loadSafe(js('core'), ['fetchReq', 'HttpError', 'parseJSON', 'errText'], {
+    S, location, fetch: async () => ({ status: 401, text: async () => '{}' }),
+    setTimeout: (fn, delay) => { if (delay === 600) timers.push(fn); }, clearTimeout: () => {}
+  });
+  const h = loadSafe(js('main'), ['logoutCurrentSession', 'hncControlBlocked'], {
+    S, location, ...req, api: { post: async () => { if (response && response.message) throw response; return response; } },
+    pollT: 0, clearTimeout: () => {}, stopSSE: () => stopped++, stopSlowPolls: () => stopped++, v6OnVisibility: () => stopped++,
+    esc: msg => String(msg).replace(/</g, '&lt;'), controlBusy: false, controlPaused: false,
+    sheet: (msg, opt) => { warnings.push(msg); onClose = opt.onClose; }, toast: msg => warnings.push(msg)
+  });
+  for (response of [{}, { ok: false }, new Error('请求超时')]) {
+    assert(!await h.logoutCurrentSession() && location.href === '/' && !S.logoutPending && warnings.at(-1).includes('退出未确认'), '失效回执和超时不应直接跳转');
+  }
+  await req.fetchReq('GET', '/api/live').catch(() => {});
+  response = req.HttpError('未能写入', 503, { error: 'revoke_persist_failed', detail: '重启后可能恢复 <示例>' });
+  assert(!await h.logoutCurrentSession() && h.hncControlBlocked() && stopped === 3, '撤销写入失败应停止会话轮询');
+  timers.forEach(fn => fn());
+  assert(timers.length && location.href === '/' && warnings.at(-1).includes('重启后可能恢复 &lt;示例>'), '并发 401 不得掩盖撤销状态，详情须转义');
+  onClose();
+  assert(location.href === '/pair', '查看告警后前往配对');
+  S.logoutPending = S.logoutNotice = false;
+  location.href = '/';
+  response = { ok: true };
+  assert(await h.logoutCurrentSession() && location.href === '/pair', '正常退出沿用原流程');
+};
+
 async function main() {
   const names = Object.keys(cases);
   if (which === '--list') { console.log(names.join(' ')); return; }

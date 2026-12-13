@@ -746,7 +746,9 @@ function fetchReq(method, path, body, opt) {
     return resp.text().then(function (txt) {
       if (timedOut) throw HttpError('请求超时', 0);
       if (resp.status === 401) {
-        if (location.pathname.indexOf('/pair') !== 0) setTimeout(function () { location.href = '/pair'; }, 600);
+        if (location.pathname.indexOf('/pair') !== 0) setTimeout(function () {
+          if (typeof S === 'undefined' || !S.logoutPending) location.href = '/pair';
+        }, 600);
         throw HttpError('需要先配对这台设备', 401);
       }
       var obj = parseJSON(txt, resp.status);
