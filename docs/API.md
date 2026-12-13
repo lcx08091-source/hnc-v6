@@ -1,6 +1,6 @@
 # HNC hnc_httpd HTTP API 参考
 
-> v6.2.0 候选版已重新核对第 4 节、第 5.1 至 5.3 节和文末模块更新通道。完整工程证据见 [验收记录](WORK-v6.2.0.md)。
+> v6.2.0 候选版已重新核对第 2.1 节、手动清理与 DPI 重新绑定、第 4 节、第 5.1 至 5.3 节和文末模块更新通道。完整工程证据见 [验收记录](WORK-v6.2.0.md)。
 > 其他章节保留 `695a027`、v5.x 和 v6.1.1 的历史记录。旧页面源码、动作总数和示例响应可能已变动，请结合 `daemon/hnc_httpd/server.go`、`action.go` 及当前测试核对。
 >
 > 本文的 `$HNC` 指服务运行目录，默认 `/data/local/hnc`。模块目录为 `/data/adb/modules/hotspot_net_ctl`。命令入口、运行环境与超时按当前生产实现核对。
@@ -170,21 +170,13 @@ Set-Cookie: hnc_token=<TokenID>.<Secret>; Path=/; Max-Age=2592000; HttpOnly; Sec
 
 ### 2.1 GET `/api/devices` — 设备列表(合并视图)
 
-- 鉴权:需鉴权。无参数。永远 200。
-- 数据来源(每次请求读,经 mtime+size 缓存):`$HNC/data/devices.json`(v5.33 起只有 Go 看门狗的设备发现写者写;v5.31–v5.32 由开关 `data/m4_owner` 在 Go / hotspotd 之间选)、`$HNC/data/rules.json`(规则)、
-  `$HNC/data/device_names.json`(手动命名)、`$HNC/run/dpi_state.json`(`clients[*].top_apps`)、内存中的 RateLoop 速率快照。
-- 合并规则:
-  1. devices.json 每台设备 → 复制其全部字段,再用 `rules.json.devices[mac]`(大小写不敏感)覆盖
-     `mark_id, down_mbps, up_mbps, delay_ms, jitter_ms, loss_pct, limit_enabled, delay_enabled, sqm_enabled`;
-  2. `device_names.json[mac]` 非空 → `hostname=<手动名>`、`hostname_src="manual"`;
-  3. `status` 被**重写**为 `"blocked"`(MAC 在 `rules.json.blacklist`)或 `"allowed"`(devices.json 原 `status` 被覆盖);
-  4. `online = last_seen>0 && now-last_seen < 90s`;
-  5. `rx_bps/tx_bps` 来自后台 RateLoop(见 §3.1),单位 **Byte/s**;
-  6. `dpi_apps`:该 MAC 在 dpi_state `clients` 中的 top_apps 前 5 项,仅非空时出现。
-- **离线"虚行"**:`rules.json.devices` 里有规则、在黑名单里、或在 `device_names.json` 里有名字,但当前不在 devices.json 的 MAC,
-  也会以离线行出现:`ip:"-"`(若规则里存了 `ip` 则为该值)、`online:false`、`rx_bps:0`、`tx_bps:0`、`last_seen` = 规则的
-  `last_seen_persist`(无则 0),并复制 `ip, mark_id, down_mbps, up_mbps, delay_ms, jitter_ms, loss_pct, limit_enabled, delay_enabled`
-  (**注意:虚行不带 `sqm_enabled`**)。虚行 MAC 为小写。
+通过鉴权后，无参数请求返回 200。先检查 `devices_available` 和 `rules_available`。设备或规则暂不可用时保留上一次可用列表，暂停清理等写操作。响应中附带的部分数据仅用于诊断。应用控制分别看 `app_controls_available` 和 `app_controls_sync_pending`。
+
+- `data/devices.json` 是看门狗写入的观测表。`data/rules.json` 保存控制目标，`data/device_names.json` 中的手动名优先于自动识别。读缓存按文件身份、时间和大小复核。当前 DPI 共享内存和只读邻居补充数据可以参与合并，重复读取同一份证据不能使其续期。
+- `status` 表示通行状态。黑名单为 `blocked`，规则可用且未被封禁为 `allowed`。规则未知时以 `rules_available=false` 为准，观测行可显示 `unknown`。不要用 `status` 推导是否在线。
+- `online` 是结合热点状态和客户端证据的结论。正常观测窗口为 90 秒，兼容旧表缺少观察时间时的有效地址。热点明确关闭时真实设备不得在线。`rx_bps` 和 `tx_bps` 单位为字节每秒。
+- 规则、黑名单或手动名可独立形成离线行，保留速率、弱网、SQM 等目标。无 IP 时用 `-`，无速率时为 0。离线行的 `last_seen_source=observed` 表示有效的最近观察，`rule` 表示仅有规则记录时间。时间未知时 `last_seen=0`，省略来源。保护期和持久化节流余量不能作为最近在线时间。
+- `cleanup_has_entry` 表示 `rules.devices` 下存在记录，空对象也算。根字段 `cleanup_revision` 为本进程对当前规则快照生成的 64 位十六进制确认值。它不授予权限，不随实时速率变化。页面必须使用同一次响应中的清单和确认值。
 - 排序:按 IPv4 数值序(`-` 等非 IP 视为 0.0.0.0 排最前)。
 
 响应:
@@ -255,7 +247,17 @@ Set-Cookie: hnc_token=<TokenID>.<Secret>; Path=/; Max-Age=2592000; HttpOnly; Sec
 | `whitelist_set` | `enabled` | 仅 `"true"`/`"false"` | `json_set.sh top whitelist_mode <v>`(只写 JSON,生效依赖 watchdog/iptables 同步) | 无 detail |
 | `refresh` | — | — | `device_detect.sh scan` | 脚本 stdout |
 | `cleanup_rules` | — | — | `cleanup.sh rules`(60s 超时) | 无 detail |
-| `cleanup_offline_devices` | `include_rules`(`"1"`/`"true"` 时连带有规则的离线设备一起清) | — | `cleanup_offline_devices.sh [--include-with-rules]` | 脚本 JSON 字符串:`{"ok":true,"removed":N,"kept_with_rules":N,"skipped_online":N}`(前端需 `JSON.parse(detail)`) |
+| `cleanup_offline_confirmed` | 必传 `targets`、`revision`，可选 `include_rules` | 见下文 | 仅勾选撤销时逐台调用 `./bin/cleanup_offline_devices.sh` | 检查 `ok`、`status`、`steps.cleanup` 和 `detail` |
+
+**手动清理离线设备**
+
+新版页面只调用 `cleanup_offline_confirmed`。即使确认后服务降级到旧版，旧端也会拒绝未定义动作。兼容入口 `cleanup_offline_devices` 在当前版执行相同的完整校验。`targets` 是用户确认的 1 至 128 个真实 MAC，以逗号分隔，同一地址不得重复。`revision` 原样使用 `/api/devices` 的 `cleanup_revision`。服务重启、确认值过时、缺少范围或旧页面请求时，须刷新并重新确认。旧的无参脚本与 `--include-with-rules` 用法已停用。
+
+默认或 `include_rules="0"`、`"false"` 时，后端只确认本次页面能隐藏的无规则离线设备，保留所有持久化记录。重开 WebUI、设备重连或再有控制记录时恢复显示。`"1"` 或 `"true"` 请求撤销已确认的离线简单限速或空规则行。需要活动热点和可核验的接口。黑白名单、独立策略、应用控制、待同步、共享队列与无法安全判断的记录保留。两个模式都不删除设备名，不写观测表。
+
+仅在 `ok=true`、`status="verified"`、`steps.cleanup="verified"` 时解析 `detail`。其中 `removed` 为本次允许隐藏的设备数，等于 `hidden` 数组长度，`rules_removed` 为其中永久撤销的规则数。`kept_with_rules`、`skipped_online`、`protected` 分别表示按默认设置保留、已在线或因保护条件跳过的台数。后三项与 `removed` 相加应等于请求总数。刷新确认后才能改变显示。
+
+规则撤销每批至多 4 台，共用 30 秒脚本预算。返回 `partial` 时前几台可能已完成，先刷新和核对。遇到超时、错误回执或失联，禁止自动重发。确需继续时，重新确认剩余名单。
 
 **速率单位小抄**:前端若以 MB/s 显示,提交前 `Mbps = MB/s × 8`;`≥1` 的整数 Mbps 发 `"<n>mbit"`,其余发 `"<round(Mbps×1000)>kbit"`(与旧 UI 的 `fmtRate` 一致)。
 两个方向都为 0 时请改调 `rule_clear`(`rule_set` 要求至少一个方向非空)。
@@ -322,6 +324,8 @@ Set-Cookie: hnc_token=<TokenID>.<Secret>; Path=/; Max-Age=2592000; HttpOnly; Sec
 | 200 | 均为 true | `partial` | 只显示已读部分，避免当作完整账单或计算完整占比 |
 | 503 | 均为 false | `unavailable` | 读入、锁、文件代次或配置异常。保留原件，稍后重读 |
 
+`GET /api/stats_health` 中的 `stats_sample_status` 与历史接口的 `data_status` 分开。状态包括 `ok`、`pending`（尚无有效样本）、`busy`、`unavailable`、`invalid`、`partial`、`stale`（样本超过 1,200 秒）和 `clock_untrusted`。`stats_sample_reason` 返回具体原因。`last_stats_sample_age` 按最近有效采样的秒数计算，证据不足时为 `null`。整理或重写归档不等于采样。
+
 ### 4.1 GET `/api/stats`
 
 - `range` 缺省 `today`。另可选 `week`、`month`、`all`。其中 `week`、`month` 分别含今天在内的 7、30 个自然日。`all` 自留存的最早日表起至今天，最多 90 天。
@@ -350,6 +354,8 @@ HTTP 200 与 `ok=true` 表示响应已生成。数据质量另看 `history_statu
 `month` 表示当前自然月，`period_start` 与兼容字段 `since` 才是当前结算周期的实际开始秒数。`oldest_data` 表示可见历史起点。`devices[mac]` 中的 `rx` 与 `tx` 使用小写，旧客户端数据层读取历史响应时可兼容 `RX` 和 `TX`，禁止重复相加。
 
 每设备按防火墙累计与 DPI 历史下限中合计较高的来源整份选用，避免把同一传输算两次。`history_reason` 说明历史缺损。结算日配置不可读时返回 HTTP 503 和 `error="billing_unavailable"`。正常热读结果仅在相同目录、控制器、账期、别名及统计代次下缓存，最多 60 秒。
+
+控制器保留已结算时的自然日和账期起始秒。切换时区等导致日期标签仍相同而边界改变时，`history_reason="period_unverified"` 提醒当前历史不能作为可靠下限，保留已确认的计费值。
 
 旧账可能只有总量。若 DPI 历史合计不低于旧账且有方向，使用该份拆分。旧账总量更高时，接口在 `split_unavailable` 数组中列出无法核验方向的 MAC。对这些设备只允许使用 `rx + tx`，`rx` 内的兼容合计不能显示为实际下载量。总量可用时不降低整份账单的完整性级别。
 
@@ -388,6 +394,10 @@ GET 响应包含 `ok`、`items`、`include_shared_ips`。缺失配置可返回�
 
 `/api/app_usage`、`/api/app_time`、`/api/dpi_unknown` 的 `days` 为 1 至 31。历史按本地自然日读取，使用与 `/api/dpi_history` 一致的 `history_status` 和 `history_reason` 分类，损坏或同小时重复计量的日表报告 `invalid_day`。时长用量另查 `usage_available`，控制状态另查 `app_controls_available` 与 `app_controls_sync_pending`，不要把采样缺失解读为限制已解除。
 
+**DPI 自评与样本清理**
+
+`GET /api/dpi_eval?days=1` 也接受 `days=7`。顶层及 `fg_truth` 分别报告 `history_status` 和异常时的 `history_reason`。`available`、`empty`、`partial`、`unavailable` 区分可用样本、空窗口、部分数据和无法读取。仅在样本及时间窗可复用时使用热缓存。`dpi_eval_clear` 按 `steps.data`、`steps.run`、`steps.cache` 返回核验结果。读取中返回 `conflict`，无法确认清理时返回 `dpi_eval_clear_incomplete` 并区分 `partial` 和 `failed`。
+
 ### 5.4 本机流量归因(self-capture)
 
 | 方法 路径 | 说明 |
@@ -407,7 +417,7 @@ GET 响应包含 `ok`、`items`、`include_shared_ips`。缺失配置可返回�
 | `candidate_promote` | `apex`(域名,trim+小写后 3–253 字符、含点、`^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$`、无 `..`) | 追加到 `$HNC/etc/candidate_decisions.json` 的 `promote[]`(tmp+rename;文件损坏 → `read failed` 不覆盖)。detail `"approved <apex> — dpid promotes within 60s"` / `"<apex> already approved"` |
 | `candidate_reject` | `apex`(同上) | 追加到 `$HNC/etc/auto_expand_blocklist.json` 的 `blocked_apex[]`。detail `"blocklisted <apex> — …"` / `"<apex> already blocklisted"` |
 | `flywheel_exclude_set` | `op`=`add`\|`remove`,`pkg`=Android 包名(`^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$`,3–255) | 读改写 `$HNC/etc/flywheel_exclude.json` 的 `exclude_pkgs[]`。detail `"excluded <pkg> — dpid applies within ~5 min"` / `"un-excluded …"` / `"… already excluded"` / `"… was not in the user list"`。当前用户列表可从 `/api/config.flywheel_exclude_user` 读 |
-| `dpi_rebind` | `iface` 可选(`^[A-Za-z0-9_.:-]{1,32}$`) | `sh bin/dpi_rebind.sh [iface]`(30s 超时),detail = 脚本 stdout;失败 error `"dpi rebind failed"` |
+| `dpi_rebind` | 省略 `iface` 或传 `auto` 自动选择。显式指定 1 至 15 位 ASCII 字母、数字、下划线、点或短横线，不以点或短横线开头，禁止连续的点 | 分别核对 `steps.config` 和 `steps.binding`。只有新请求与当前守护进程和接口的绑定回执一致才为 `verified`。绑定成功不能证明有可见流量 |
 
 `/api/dpi_history`(应用维度历史)见 §4.3。
 
@@ -851,7 +861,7 @@ HTTP 状态码映射(`ok:false` 时):
 | 10 | `whitelist_set` | 设备/设置 | enabled | | ✓ | |
 | 11 | `refresh` | 设备 | — | | ✓ | |
 | 12 | `cleanup_rules` | 维护 §11.4 | — | | ✓ | |
-| 13 | `cleanup_offline_devices` | 设备 | include_rules? | | ✓ | |
+| 13 | `cleanup_offline_devices` | 设备 | targets, revision, include_rules? | | ✓ | |
 | 14 | `cleanup_all` | 维护 | — | | ✓ | |
 | 15 | `restart_service` | 维护 | — | | ✓ | |
 | 16 | `app_limit_set` | 应用 §5.3 | mac, app_id, down_mbps | | ✓ | ✓ |
@@ -881,7 +891,7 @@ HTTP 状态码映射(`ok:false` 时):
 | 38a | `clsact_mode_set` | 设置 §11.3 | mode | | ✓ | |
 
 布尔参数写法差异(照抄即可):`whitelist_set` / `auth_required_set` / `remote_enabled_set` / `clsact_bpf_enabled_set` / `alert_config_set.enabled` / `hotspot_save.autostart`
-**只认** `"true"`/`"false"`;`rule_sqm` / `global_shaper_set` 认 `true/1/on/yes/false/0/off/no/""`;`cleanup_offline_devices.include_rules` 认 `"1"`/`"true"`。
+**只认** `"true"`/`"false"`;`rule_sqm` / `global_shaper_set` 认 `true/1/on/yes/false/0/off/no/""`;离线清理的 `include_rules` 接受 `"0"`、`"false"`、`"1"`、`"true"`，省略时不撤销。
 
 MAC 参数写法差异:`rule_set/rule_clear/bl_add/bl_del/delay_set/delay_clear/rule_sqm/template_apply` **只收小写冒号**;
 `device_rename/app_limit_*/alert_mark_known` 收大小写、冒号或短横线。新前端统一发**小写冒号**最省事。
