@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"net"
@@ -305,66 +306,78 @@ func v6ReadDefaultWANIfacesFromProcRoute(content string) map[string]bool {
 	return out
 }
 
-// v6ReadIfaceDetectDefaultWANs 从 run/iface_detect.json 读取上游口及新增的 default_route_ifaces,
-// 确保 Dual-STA 双 Wi-Fi 加速场景下持有独立策略路由表默认路由的副 STA (如 wlan1) 被精准标为默认 WAN。
+// iface_detect.json 由探测脚本整体替换。旧版可能没有 ts，且
+// default_route_ifaces 是逗号或空格分隔的字符串。
+type liveRouteHints struct {
+	ifaceDetect
+	DefaultRouteIfaces []string
+	observedAt         time.Time
+}
+
+func readRouteHints(hncDir string, now time.Time, maxAge time.Duration) (liveRouteHints, bool) {
+	path := filepath.Join(hncDir, "run", "iface_detect.json")
+	const limit = 256 << 10
+	before, err := statusFileInfo(path, limit)
+	if err != nil {
+		return liveRouteHints{}, false
+	}
+	b, _, err := readRegularSnapshot(path, before, limit)
+	if err != nil {
+		return liveRouteHints{}, false
+	}
+	var raw *struct {
+		ifaceDetect
+		Routes json.RawMessage `json:"default_route_ifaces"`
+	}
+	if !jsontext.Value(b).IsValid() || json.Unmarshal(b, &raw) != nil || raw == nil || raw.Ts < 0 || raw.Iface != "" && !isValidHotspotIfaceName(raw.Iface) {
+		return liveRouteHints{}, false
+	}
+	d := liveRouteHints{ifaceDetect: raw.ifaceDetect, observedAt: before.ModTime()}
+	if d.Ts > 0 {
+		d.observedAt = time.Unix(d.Ts, 0)
+	}
+	if age := now.Sub(d.observedAt); age < -time.Minute || age > maxAge {
+		return liveRouteHints{}, false
+	}
+	if len(raw.Routes) > 0 && json.Unmarshal(raw.Routes, &d.DefaultRouteIfaces) != nil {
+		var old string
+		if json.Unmarshal(raw.Routes, &old) != nil {
+			return liveRouteHints{}, false
+		}
+		d.DefaultRouteIfaces = strings.FieldsFunc(old, func(r rune) bool { return r == ' ' || r == ',' || r == '\t' || r == '\n' })
+	}
+	after, err := statusFileInfo(path, limit)
+	if err != nil || !sameStatusFile(before, after) {
+		return liveRouteHints{}, false
+	}
+	return d, true
+}
+
+// 只把新鲜且与当前热点代次一致的探测结果视为权威 AP。
+// 上游证据包括 v4- 物理接口，不得因陈旧的 AP 提示而排除副 STA。
 func v6ReadIfaceDetectDefaultWANs(hncDir string) (map[string]bool, string) {
 	out := make(map[string]bool)
 	hncDir = strings.TrimSpace(hncDir)
 	if hncDir == "" {
 		return out, ""
 	}
-	b, err := os.ReadFile(filepath.Join(hncDir, "run", "iface_detect.json"))
-	if err != nil || len(b) == 0 {
+	d, ok := readRouteHints(hncDir, time.Now(), 5*time.Minute)
+	if !ok {
 		return out, ""
 	}
-	var raw map[string]any
-	if json.Unmarshal(b, &raw) != nil {
-		return out, ""
-	}
-	detIface, _ := raw["iface"].(string)
-	detIface = strings.TrimSpace(detIface)
-	if !ifaceNameOK(detIface) {
-		detIface = ""
-	}
-	authHotspot, _ := raw["authoritative"].(bool)
-
-	addWAN := func(s string) {
-		s = strings.TrimSpace(s)
-		if s == "" || !ifaceNameOK(s) || isVPNIface(s) {
-			return
+	for _, name := range append([]string{d.Upstream, d.TetherUpstream, d.LocalUpstream}, d.DefaultRouteIfaces...) {
+		name = strings.TrimSpace(name)
+		if !isValidHotspotIfaceName(name) || isVPNIface(name) {
+			continue
 		}
-		if authHotspot && detIface != "" && s == detIface {
-			return
-		}
-		out[s] = true
-		if phys := strings.TrimPrefix(s, "v4-"); phys != "" && phys != s && !isVPNIface(phys) {
-			if !(authHotspot && detIface != "" && phys == detIface) {
-				out[phys] = true
-			}
+		out[name] = true
+		if phys := strings.TrimPrefix(name, "v4-"); phys != name && isValidHotspotIfaceName(phys) && !isVPNIface(phys) {
+			out[phys] = true
 		}
 	}
-
-	for _, key := range []string{"upstream", "tether_upstream", "local_upstream"} {
-		if v, ok := raw[key].(string); ok {
-			addWAN(v)
-		}
-	}
-	switch dr := raw["default_route_ifaces"].(type) {
-	case []any:
-		for _, item := range dr {
-			if s, ok := item.(string); ok {
-				addWAN(s)
-			}
-		}
-	case string:
-		for _, tok := range strings.FieldsFunc(dr, func(r rune) bool {
-			return r == ' ' || r == ',' || r == '\t' || r == '\n'
-		}) {
-			addWAN(tok)
-		}
-	}
-	if authHotspot {
-		return out, detIface
+	state := readLiveHotspotState(hncDir)
+	if d.Authoritative && !out[d.Iface] && !state.invalid && state.off == "" && (state.iface == "" || state.iface == d.Iface) {
+		return out, d.Iface
 	}
 	return out, ""
 }

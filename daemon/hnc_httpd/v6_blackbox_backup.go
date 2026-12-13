@@ -1609,32 +1609,133 @@ func backupCollectionLen(v any) (int, bool) {
 
 var v6BackupSysNetRoot = "/sys/class/net"
 
+// 备份读校验与恢复提交分开。没有热点、未发布状态或内核不提供
+// address 延续原兼容策略；明确损坏、换代时不可据此写入自动限制。
+func backupHotspotMAC(hncDir string) (string, error) {
+	if strings.TrimSpace(hncDir) == "" || v6BackupSysNetRoot == "" {
+		return "", nil
+	}
+	state := readLiveHotspotState(hncDir)
+	if state.invalid {
+		return "", errors.New("invalid hotspot state")
+	}
+	if state.iface == "" {
+		return "", nil
+	}
+	path := filepath.Join(v6BackupSysNetRoot, state.iface, "address")
+	var raw []byte
+	var err error
+	if v6BackupSysNetRoot == "/sys/class/net" {
+		// 内核 /sys/class/net/<iface> 是设备目录的链接。只允许末级普通文件。
+		raw, _, err = readBackupRegular(path, 64<<10)
+	} else {
+		raw, err = readStatusFile(path, 64<<10)
+	}
+	if readLiveHotspotState(hncDir) != state {
+		return "", errors.New("hotspot changed during validation")
+	}
+	if os.IsNotExist(err) || os.IsPermission(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	mac := strings.ToLower(strings.TrimSpace(string(raw)))
+	if !macRE.MatchString(mac) {
+		return "", errors.New("invalid hotspot address")
+	}
+	return mac, nil
+}
+
 func isBackupProtectedHostMAC(hncDir, normMAC string) bool {
 	if protectedSpecialMACs[normMAC] {
 		return true
 	}
-	if strings.TrimSpace(hncDir) == "" {
-		return false
+	mac, _ := backupHotspotMAC(hncDir)
+	return mac != "" && strings.EqualFold(mac, normMAC)
+}
+
+// 在取得写锁之后重新检查宿主身份，防止等待期间热点已切换。
+// 与 validateBackupDevice 保持一致，仅拦截会启用限制的目标。
+func checkRestoreHostEvidence(hncDir string, files map[string][]byte) error {
+	if files["rules.json"] == nil && files["app_limits.json"] == nil && files["limit_policies.json"] == nil {
+		return nil
 	}
-	if isProtectedMAC(hncDir, normMAC) {
-		return true
+	state := readLiveHotspotState(hncDir)
+	host, issue := backupHotspotMAC(hncDir)
+	if issue == nil && state.iface != "" {
+		d, ok := readRouteHints(hncDir, time.Now(), 5*time.Minute)
+		if ok && d.Authoritative && d.Iface != "" && d.Iface != state.iface {
+			issue = errors.New("conflicting hotspot interfaces")
+		}
 	}
-	if v6BackupSysNetRoot != "" && v6BackupSysNetRoot != "/sys/class/net" {
-		if sb, err := os.ReadFile(filepath.Join(hncDir, "run", "hnc_state")); err == nil {
-			st := strings.TrimSpace(string(sb))
-			if strings.HasPrefix(st, "ACTIVE:") {
-				ifc := strings.TrimSpace(strings.TrimPrefix(st, "ACTIVE:"))
-				if isValidHotspotIfaceName(ifc) {
-					if mb, mErr := os.ReadFile(filepath.Join(v6BackupSysNetRoot, ifc, "address")); mErr == nil {
-						if strings.EqualFold(strings.TrimSpace(string(mb)), normMAC) {
-							return true
-						}
-					}
+	if state != readLiveHotspotState(hncDir) {
+		issue = errors.New("hotspot changed during validation")
+	}
+	if host == "" && issue == nil {
+		return nil
+	}
+	check := func(mac string) error {
+		if issue != nil {
+			return fmt.Errorf("cannot validate hotspot restrictions: %w", issue)
+		}
+		if strings.EqualFold(strings.TrimSpace(mac), host) {
+			return errors.New("protected hotspot address")
+		}
+		return nil
+	}
+	if raw := files["rules.json"]; raw != nil {
+		var doc struct {
+			Devices   map[string]map[string]any `json:"devices"`
+			Blacklist []string                  `json:"blacklist"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return err
+		}
+		for _, mac := range doc.Blacklist {
+			if err := check(mac); err != nil {
+				return err
+			}
+		}
+		for mac, d := range doc.Devices {
+			t, err := savedDelayTarget(d)
+			if err != nil {
+				return err
+			}
+			if anyToRuleBool(d["limit_enabled"]) || legacyDeviceLimit(d) || t.active() || anyToRuleBool(d["sqm_enabled"]) || anyToRuleBool(d["app_qos"]) {
+				if err := check(mac); err != nil {
+					return err
 				}
 			}
 		}
 	}
-	return false
+	if raw := files["app_limits.json"]; raw != nil {
+		var af AppLimitFile
+		if err := json.Unmarshal(raw, &af); err != nil {
+			return err
+		}
+		for _, item := range af.Items {
+			if item.DownMbps > 0 {
+				if err := check(item.MAC); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if raw := files["limit_policies.json"]; raw != nil {
+		policies, err := decodePolicyFile(raw)
+		if err != nil {
+			return err
+		}
+		for mac, policy := range policies {
+			if policy.Quota != nil || len(policy.Schedule) > 0 {
+				if err := check(mac); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // validateBackupFileSemantics 对各关键配置文件执行深层结构与业务红线校验。
@@ -2176,6 +2277,9 @@ func restoreBackupFiles(hncDir string, canonMap map[string][]byte, reload bool, 
 	}
 	sort.Strings(restored)
 	filters := planFilterRestore(hncDir, formatted)
+	if err := checkRestoreHostEvidence(hncDir, formatted); err != nil {
+		return nil, err
+	}
 	items, err := stageBackupTransaction(dataDir, formatted)
 	if err != nil {
 		return nil, fmt.Errorf("stage restore: %w", err)

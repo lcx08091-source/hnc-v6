@@ -425,7 +425,7 @@ func (e *selfFirewallEngine) resolveLocalAppMetadata(uid int, hintPkg, hintAppNa
 	}
 	if hncDir != "" {
 		// 读取 run/dpi_state.json 中 self.apps_by_uid（含 display_name / app_name / label）补充包名与应用名
-		if raw, err := os.ReadFile(filepath.Join(hncDir, "run", "dpi_state.json")); err == nil && len(raw) < 4<<20 {
+		if raw, err := readStatusFile(filepath.Join(hncDir, "run", "dpi_state.json"), (4<<20)-1); err == nil {
 			var doc struct {
 				Self *struct {
 					AppsByUID map[string]struct {
@@ -1054,13 +1054,12 @@ func selfFirewallDetectActiveHotspotIface(hncDir string) string {
 	if hncDir == "" {
 		return ""
 	}
-	if b, err := os.ReadFile(filepath.Join(hncDir, "run", "hnc_state")); err == nil {
-		st := strings.TrimSpace(string(b))
-		if strings.HasPrefix(st, "ACTIVE:") {
-			if ifc := strings.TrimSpace(strings.TrimPrefix(st, "ACTIVE:")); isValidHotspotIfaceName(ifc) {
-				return ifc
-			}
-		}
+	state := readLiveHotspotState(hncDir)
+	if state.off != "" || state.invalid {
+		return ""
+	}
+	if state.iface != "" {
+		return state.iface
 	}
 	_, authIfc := v6ReadIfaceDetectDefaultWANs(hncDir)
 	return authIfc
