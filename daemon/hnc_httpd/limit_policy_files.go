@@ -1,0 +1,128 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+	"time"
+)
+
+// 两个入口共用边界。小于一字节的正数经 uint64 转换会变成「未设置」。
+func validQuotaSize(day, month float64) bool {
+	valid := func(gb, max float64) bool {
+		return gb == 0 || gb*bytesPerGB >= 1 && gb <= max
+	}
+	return valid(day, 1e6) && valid(month, 1e7) && (day > 0 || month > 0)
+}
+
+func decodePolicyFile(raw []byte) (map[string]*devicePolicy, error) {
+	var pf policyFile
+	if err := json.Unmarshal(raw, &pf); err != nil {
+		return nil, err
+	}
+	if pf.Version < 0 || pf.Version > 1 || pf.Devices == nil {
+		return nil, errors.New("unsupported version or missing devices")
+	}
+	ret := make(map[string]*devicePolicy, len(pf.Devices))
+	for key, p := range pf.Devices {
+		mac := strings.ToLower(key)
+		if !macRE.MatchString(mac) || protectedSpecialMACs[mac] || p == nil || ret[mac] != nil {
+			return nil, fmt.Errorf("invalid or duplicate policy device %q", key)
+		}
+		if q := p.Quota; q != nil {
+			if !validQuotaSize(q.DailyGB, q.MonthlyGB) || q.Action != "block" && q.Action != "throttle" ||
+				!validRateMbps(q.ThrottleDownMbps) || !validRateMbps(q.ThrottleUpMbps) {
+				return nil, fmt.Errorf("invalid quota for %s", mac)
+			}
+		}
+		if len(p.Schedule) > 0 {
+			ws, err := validateWindows(p.Schedule)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", mac, err)
+			}
+			p.Schedule = ws
+		}
+		ret[mac] = p
+	}
+	return ret, nil
+}
+
+func decodePolicyState(raw []byte) (ctlStateFile, error) {
+	var sf ctlStateFile
+	if err := json.Unmarshal(raw, &sf); err != nil {
+		return sf, err
+	}
+	if sf.Version < 0 || sf.Version > 1 || sf.Devices == nil {
+		return sf, errors.New("unsupported version or missing devices")
+	}
+	for mac, s := range sf.Devices {
+		if s == nil || !macRE.MatchString(mac) {
+			return sf, fmt.Errorf("invalid device state %q", mac)
+		}
+		valid := func(k int) bool { return k == 0 || k >= minRateKbit && k <= maxRateKbit }
+		if !valid(s.Base.DownKbit) || !valid(s.Base.UpKbit) || !valid(s.LastTargetUpKbit) {
+			return sf, fmt.Errorf("invalid manual rates for %s", mac)
+		}
+	}
+	return sf, nil
+}
+
+// 同时持 mu 和 viewMu 修改 fileIssue，动作与只读视图可分别在自己的锁下读取。
+// 解析失败保留原文件和上次成功的内存状态，禁止空配置接管、解封或覆盖故障文件。
+func (c *limitCtl) setFileIssueLocked(issue string) {
+	if issue == c.fileIssue {
+		return
+	}
+	if issue != "" {
+		log.Printf("limitctl: %s", issue)
+	}
+	c.viewMu.Lock()
+	c.fileIssue = issue
+	c.view = map[string]limitView{}
+	c.viewMu.Unlock()
+}
+
+func (c *limitCtl) load() {
+	policies := map[string]*devicePolicy{}
+	b, err := os.ReadFile(c.policyPath())
+	if err == nil {
+		policies, err = decodePolicyFile(b)
+	}
+	if err != nil && !os.IsNotExist(err) {
+		c.setFileIssueLocked("limit_policies.json 读取失败，已暂停自动策略：" + err.Error())
+		return
+	}
+	// 热重载只更新策略定义，本机计数器和通知去重必须保留。
+	if !c.stateLoaded {
+		raw, err := os.ReadFile(c.statePath())
+		if err == nil {
+			var st ctlStateFile
+			st, err = decodePolicyState(raw)
+			if err == nil {
+				for _, s := range st.Devices {
+					// 上一进程的成功回执不能证明当前内核仍然保有规则。
+					if appliedStatus(s.LastApplyStatus) {
+						s.resetAttempt()
+					}
+					if s.LastSeen == 0 && s.Usage.DayKey != "" {
+						if t, parseErr := time.ParseInLocation("2006-01-02", s.Usage.DayKey, time.Local); parseErr == nil {
+							s.LastSeen = t.Unix()
+						}
+					}
+				}
+				c.st = st
+			}
+		}
+		if err != nil && !os.IsNotExist(err) {
+			c.setFileIssueLocked("limit_ctl_state.json 读取失败，已暂停自动策略：" + err.Error())
+			return
+		}
+		c.stateLoaded = true
+	}
+	c.policies = policies
+	c.histAt = time.Time{}
+	c.setFileIssueLocked("")
+}

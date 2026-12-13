@@ -344,13 +344,13 @@ func dispatchAction(s *server, action string, p map[string]string, isLoopback bo
 	case "sim_preset":
 		return actionSimPreset(s, p)
 	case "rule_set":
-		return actionRuleSet(hncDir, p)
+		return s.limitCtl.manualResult(action, p["mac"], actionRuleSet(hncDir, p))
 	case "rule_clear":
-		return actionRuleClear(hncDir, p)
+		return s.limitCtl.manualResult(action, p["mac"], actionRuleClear(hncDir, p))
 	case "bl_add":
-		return actionBLAdd(hncDir, p)
+		return s.limitCtl.manualResult(action, p["mac"], actionBLAdd(hncDir, p))
 	case "bl_del":
-		return actionBLDel(hncDir, p)
+		return s.limitCtl.manualResult(action, p["mac"], actionBLDel(hncDir, p))
 	// v5.0 新增 action (B 路线 · 取代前端 kexec shell 的 13 个 backend)
 	case "delay_set":
 		return actionDelaySet(hncDir, p)

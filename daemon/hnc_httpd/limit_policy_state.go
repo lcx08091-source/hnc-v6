@@ -1,0 +1,260 @@
+package main
+
+import (
+	"fmt"
+	"maps"
+	"strings"
+	"time"
+)
+
+// limitObservation 只描述 rules.json 里能读到的事实。上行降级时，配置里实际
+// 下发的上行为 0。用户希望恢复的上行另存，不能拿这个值证明已经下发。
+type limitObservation struct {
+	Rule         limitRule
+	Pending      bool
+	TargetUpKbit int
+}
+
+func (o limitObservation) manualRule() limitRule {
+	r := o.Rule
+	if o.TargetUpKbit > 0 {
+		r.UpKbit = o.TargetUpKbit
+	}
+	return r
+}
+
+// applied / verified 是执行结论，不能从配置值相同推导出来。用户重新编辑，
+// 或尚未执行的临时时段已经结束时，上一轮的错误、待同步及其退避一并失效。
+func (s *ctlDevState) resetAttempt() {
+	s.LastErr = ""
+	s.LastApplyStatus = ""
+	s.LastApplySteps = nil
+	s.LastApplyAt = 0
+	s.LastTried = limitRule{}
+	s.RetryCount = 0
+}
+
+// observeRule 只采纳用户改动的那部分。手动黑名单与速率独立，决不能把
+// 时段速率或配额封锁捎入另一项手动操作。API 主动操作即便与当前值相同
+// 也算新意图。外部文件改动没有动作名，只采纳和上轮不同的字段。
+func (s *ctlDevState) observeRule(o limitObservation, action string) bool {
+	old := s.LastObserved
+	interrupted := s.Applying
+	s.Applying = nil
+	if interrupted != nil {
+		// 覆盖前的手动基线已经落盘。若进程被杀或执行后的读回失败，
+		// 当前配置可能仅有某一个方向变更，还可能是上行降级写入的 0。
+		// 仅识别本次尝试能产生的变化，其他外部修改仍然要采纳。
+		if o.Rule.DownKbit == interrupted.DownKbit {
+			old.DownKbit = o.Rule.DownKbit
+		}
+		if o.Rule.UpKbit == interrupted.UpKbit ||
+			(interrupted.UpKbit > 0 && o.Rule.DownKbit == interrupted.DownKbit && o.Rule.UpKbit == 0) {
+			old.UpKbit = o.Rule.UpKbit
+			// 自动规则覆盖手动降级时会清掉补挂标记。断电后不能把
+			// 本次尝试主动清除标记理解为用户撤回了原有上行目标。
+			if o.Rule.DownKbit == interrupted.DownKbit && o.TargetUpKbit == 0 {
+				s.LastTargetUpKbit = 0
+			}
+		}
+		if o.Rule.Blocked == interrupted.Blocked {
+			old.Blocked = o.Rule.Blocked
+		}
+		s.LastObserved = old
+	}
+
+	forceRate := action == "rule_set" || action == "rule_clear"
+	forceBlock := action == "bl_add" || action == "bl_del"
+	down := !s.Adopted || forceRate || o.Rule.DownKbit != old.DownKbit
+	up := !s.Adopted || forceRate || o.Rule.UpKbit != old.UpKbit || o.TargetUpKbit != s.LastTargetUpKbit
+	block := !s.Adopted || forceBlock || o.Rule.Blocked != old.Blocked
+	if !down && !up && !block {
+		return interrupted != nil
+	}
+	if down {
+		s.Base.DownKbit = o.Rule.DownKbit
+		s.LastDesired.DownKbit = o.Rule.DownKbit
+	}
+	if up {
+		s.Base.UpKbit = o.manualRule().UpKbit
+		s.LastDesired.UpKbit = o.Rule.UpKbit
+	}
+	if block {
+		s.Base.Blocked = o.Rule.Blocked
+		s.LastDesired.Blocked = o.Rule.Blocked
+	}
+	s.Adopted = true
+	s.LastObserved = o.Rule
+	s.LastTargetUpKbit = o.TargetUpKbit
+	s.resetAttempt()
+	return true
+}
+
+// manualResult 只接收 dispatchAction 的手动动作。策略内部直接调执行器，
+// 不会进入这里。调用者仍持 actionMu，先记录手动意图再允许下一轮调度。
+func (c *limitCtl) manualResult(action, mac string, r actionResp) actionResp {
+	if c == nil || !r.OK {
+		return r
+	}
+	mac = strings.ToLower(mac)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.st.Devices[mac]
+	// 从未收到过自动覆盖的设备，下一轮以 rules.json 为初值即可。
+	if s == nil || !s.Adopted {
+		return r
+	}
+	failed := func(detail string) actionResp {
+		c.Poke()
+		return actionResp{Error: "partial", Status: actionStatusPartial, Detail: detail, Steps: r.Steps}.withStep("manual_base", actionStepFailed)
+	}
+	obs, _, ok := readPolicyRules(c.hncDir)
+	if !ok {
+		return failed("手动动作已执行，未能读回规则确认手动基线")
+	}
+	if s.observeRule(obs[mac], action) {
+		c.dirty = true
+		if err := c.saveStateLocked(time.Now(), false); err != nil {
+			return failed(fmt.Sprintf("手动动作已执行，手动基线写入失败：%v", err))
+		}
+	}
+	return r
+}
+
+const (
+	limitStateSaved       = "saved" // 只有配置值，本次运行未确认已下发
+	limitStateUnavailable = "unavailable"
+)
+
+func limitObservationFromRow(row map[string]any) limitObservation {
+	o := limitObservation{Pending: truthy(row["limit_pending_sync"])}
+	o.Rule.Blocked = asString(row["status"]) == "blocked"
+	if truthy(row["limit_enabled"]) {
+		o.Rule.DownKbit = mbpsToKbit(numOf(row["down_mbps"]))
+		o.Rule.UpKbit = mbpsToKbit(numOf(row["up_mbps"]))
+		o.TargetUpKbit = mbpsToKbit(numOf(row["limit_target_up_mbps"]))
+	}
+	return o
+}
+
+func appliedStatus(st string) bool {
+	return st == actionStatusApplied || st == actionStatusVerified
+}
+
+// outcome 统一手动、离线及自动策略视图。observed 仅为规则读回，内核核验
+// 必须有本轮操作的明确结论。不可读、过期或只写了预设均不能显示成功。
+func (v *limitView) outcome(o limitObservation, available, online bool, state, detail string, steps map[string]string) {
+	v.observation = o
+	e := v.Effective
+	pending := state == actionStatusPendingSync || o.Pending
+	release := available && o.Rule.Blocked && !v.goal.Blocked
+	if state == "" {
+		state = limitStateSaved
+	}
+	if appliedStatus(state) && (v.goal != o.Rule || !online && !v.goal.Blocked && (v.goal.DownKbit > 0 || v.goal.UpKbit > 0)) {
+		state = limitStateSaved
+	}
+	if available {
+		e["observed"] = map[string]any{"down_mbps": kbitToMbps(o.Rule.DownKbit), "up_mbps": kbitToMbps(o.Rule.UpKbit), "blocked": o.Rule.Blocked}
+		if applyStatusRank(state) < applyStatusRank(actionStatusPartial) {
+			switch {
+			case o.TargetUpKbit > 0:
+				state = actionStatusPartial
+				if steps == nil {
+					steps = map[string]string{"up": actionStepUnsupported}
+					if pending {
+						steps["down"] = actionStepPending
+					}
+				}
+			case pending:
+				state = actionStatusPendingSync
+			}
+		}
+	} else {
+		state = limitStateUnavailable
+		steps = nil
+		delete(e, "observed")
+	}
+	if release {
+		steps = maps.Clone(steps)
+		if steps == nil {
+			steps = map[string]string{}
+		}
+		steps["block"] = actionStepPending
+	}
+	if detail != "" {
+		e["apply_error"] = detail
+	} else {
+		delete(e, "apply_error")
+	}
+	if len(steps) > 0 {
+		e["steps"] = steps
+	} else {
+		delete(e, "steps")
+	}
+	e["observation_available"] = available
+	e["blocked_pending_release"] = release
+	e["apply_state"] = state
+	e["pending_sync"] = pending
+	e["applied"] = appliedStatus(state)
+	e["verified"] = state == actionStatusVerified
+	if q := v.Quota; q != nil {
+		q["apply_state"] = state
+		q["pending_sync"] = pending
+		q["applied"] = q["triggered"] == true && appliedStatus(state)
+		q["verified"] = q["triggered"] == true && state == actionStatusVerified
+	}
+}
+
+// annotateDevices 逐行合并快照。手动操作与下一轮策略计算之间，设备行
+// 可能更新得更早，此时不能再展示上轮成功。读请求不修改共享视图。
+func (c *limitCtl) annotateDevices(rows []map[string]interface{}, rulesOK ...bool) {
+	if c == nil {
+		return
+	}
+	available := len(rulesOK) == 0 || rulesOK[0]
+	c.viewMu.RLock()
+	defer c.viewMu.RUnlock()
+	for _, row := range rows {
+		mac := strings.ToLower(asString(row["mac"]))
+		online, hasOnline := row["online"].(bool)
+		o := limitObservationFromRow(row)
+		v, exists := c.view[mac]
+		if !exists {
+			reason := "manual"
+			if o.Rule.Blocked {
+				reason = "block"
+			}
+			v.goal = o.manualRule()
+			v.Effective = effView(effectiveResult{Rule: v.goal, Reason: reason})
+			if row["sim"] == true {
+				v.Effective["sim"], v.Effective["enforced"] = true, false
+				v.Effective["apply_state"] = applyStateSimulated
+			} else {
+				v.outcome(o, available, online, "", "", nil)
+			}
+		} else if row["sim"] != true && v.Effective["sim"] != true {
+			_, hasStatus := row["status"]
+			stale := hasStatus && o != v.observation
+			lostOnline := hasOnline && !online && v.Effective["applied"] == true && !v.goal.Blocked
+			if !available || stale || lostOnline {
+				v.Effective = maps.Clone(v.Effective)
+				v.Quota = maps.Clone(v.Quota)
+				v.outcome(o, available, online, "", "", nil)
+			}
+		}
+		if c.fileIssue != "" && row["sim"] != true {
+			v.Effective = maps.Clone(v.Effective)
+			v.Quota = maps.Clone(v.Quota)
+			v.outcome(o, false, online, "", c.fileIssue, nil)
+		}
+		row["quota"], row["schedule"] = nil, nil
+		if v.Quota != nil {
+			row["quota"] = v.Quota
+		}
+		if v.Schedule != nil {
+			row["schedule"] = v.Schedule
+		}
+		row["effective"] = v.Effective
+	}
+}
