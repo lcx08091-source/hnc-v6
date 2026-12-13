@@ -548,9 +548,9 @@ func runAction(name string, args ...string) actionResult {
 }
 
 // runBoundedShellScript 以独立进程组 + 硬超时(15s)执行辅助脚本, 超时瞬间连根 SIGKILL 整个进程组。
-func runBoundedShellScript(timeout time.Duration, scriptPath string, args ...string) {
+func runBoundedShellScript(timeout time.Duration, scriptPath string, args ...string) error {
 	if watchdogShouldStop() {
-		return
+		return context.Canceled
 	}
 	if timeout <= 0 {
 		timeout = auxScriptTimeout
@@ -564,10 +564,17 @@ func runBoundedShellScript(timeout time.Duration, scriptPath string, args ...str
 	// nil = /dev/null, 避免创建管道导致后台孙进程阻塞 Wait
 	cmd.Stdout, cmd.Stderr = nil, nil
 	safeexec.Harden(cmd, 2*time.Second)
-	_ = cmd.Run()
+	err := cmd.Run()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		logf("WARN: script %s timed out after %v (killed process group)", filepath.Base(scriptPath), timeout)
 	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("%s: %w", filepath.Base(scriptPath), ctx.Err())
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w", filepath.Base(scriptPath), err)
+	}
+	return nil
 }
 
 // ─── state machine ──────────────────────────────────────────────────────
@@ -1648,31 +1655,6 @@ func appLimitNextWait(idle, hasWork, quietOrNoClients bool, sinceLastApply time.
 	return rem
 }
 
-func appLimitStep(script, dirty, dataPath, runPath string, lastApply *time.Time) bool {
-	if hotspotIdleFn() {
-		return false
-	}
-	now := nowFn()
-	if cleanupRulesMarkerActive(runPath, now) {
-		return false
-	}
-	hasDirty := false
-	if _, err := os.Stat(dirty); err == nil {
-		hasDirty = true
-		_ = os.Remove(dirty)
-	}
-	hasWork := appLimitHasWork(dataPath, runPath)
-	if hasDirty || (hasWork && (lastApply == nil || lastApply.IsZero() || now.Sub(*lastApply) >= appLimitApplyEvery || now.Sub(*lastApply) < 0)) {
-		appApplyOnce(script)
-		appliedAt := nowFn()
-		if lastApply != nil {
-			*lastApply = appliedAt
-		}
-		hasWork = appLimitHasWork(dataPath, runPath)
-	}
-	return hasWork
-}
-
 func appLimitApplyLoop() {
 	script := binDir + "/apply_app_limits.sh"
 	dirty := runDir + "/app_limit.dirty"
@@ -1680,11 +1662,12 @@ func appLimitApplyLoop() {
 		return
 	}
 	var lastApply time.Time
+	var retry appLimitRetry
 	for {
 		idle := hotspotIdleFn()
 		hasWork := false
 		if !idle {
-			hasWork = appLimitStep(script, dirty, dataDir, runDir, &lastApply)
+			hasWork = retry.step(script, dirty, dataDir, runDir, &lastApply)
 		}
 		s := actSnapshotFn()
 		quietOrNoClients := s.OK && (s.Quiet || s.Level == activity.LevelNoClients)
@@ -1695,6 +1678,9 @@ func appLimitApplyLoop() {
 			}
 		}
 		wait := appLimitNextWait(idle, hasWork, quietOrNoClients, sinceLast)
+		if pause := retry.remaining(nowFn()); !idle && pause > 0 {
+			wait = pause
+		}
 		tmr := time.NewTimer(wait)
 		select {
 		case <-stopCh:
@@ -1705,20 +1691,6 @@ func appLimitApplyLoop() {
 		case <-tmr.C:
 		}
 	}
-}
-
-func appApplyOnce(script string) {
-	if hotspotIdleFn() {
-		return
-	}
-	if _, err := os.Stat(script); err == nil {
-		runScriptFn(script)
-	}
-	iface := ""
-	if st := appQosStateFn(); st.kind == stateActive {
-		iface = st.iface
-	}
-	appQosTick(iface)
 }
 
 var appQosStateFn = readState

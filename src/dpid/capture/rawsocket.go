@@ -202,8 +202,22 @@ func drainWakeFD(wakeR int) {
 	}
 }
 
+// ValidateOptions 在创建套接字和分配缓冲区前验证大小；零值沿用原默认值。
+func ValidateOptions(opts Options) error {
+	if opts.Snaplen < 0 || opts.Snaplen > 65535 || opts.RcvBufBytes < 0 || opts.RcvBufBytes > 64<<20 {
+		return errors.New("capture buffer size out of range")
+	}
+	if len(opts.Iface) >= syscall.IFNAMSIZ || opts.Iface == "." || opts.Iface == ".." || strings.ContainsAny(opts.Iface, "/\\:\x00 \t\n\r") {
+		return errors.New("invalid capture interface name")
+	}
+	return nil
+}
+
 // Open creates a raw AF_PACKET socket, attaches cBPF, and binds to iface.
 func Open(opts Options) (*Handle, error) {
+	if err := ValidateOptions(opts); err != nil {
+		return nil, err
+	}
 	if opts.Iface == "" {
 		return nil, fmt.Errorf("no iface")
 	}
@@ -319,6 +333,9 @@ func (h *Handle) CurrentIfindex() int {
 // a new raw socket, attaches the appropriate BPF filter, atomically swaps the
 // fd, and immediately wakes EpollWait via wakeW so Run returns ErrRebound in 0ms.
 func (h *Handle) Rebind(newIface string) error {
+	if err := ValidateOptions(Options{Iface: newIface}); err != nil {
+		return err
+	}
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
