@@ -43,6 +43,7 @@ queue_run620() {
         strict) set -- set_delay wlan2 "$queue_mid" 41 0 0 "$2" strict_egress ;;
         degrade) set -- set_delay wlan2 "$queue_mid" 41 0 0 "$2" strict ;;
         enable) set -- set_sqm wlan2 "$queue_mid" on "$2" ;;
+        rate) set -- set_limit wlan2 "$queue_mid" 3 3 "$2" ;;
     esac
     tc_state_run "$@" > "$HNC_DIR/out" || queue_rc=$?
 }
@@ -132,3 +133,103 @@ for action in delay sqm strict; do
     else test_fail "有效的新 IP 未同步或错误给旁路添加地址，rc=$queue_rc"; fi
     mock_teardown
 done
+
+for action in delay sqm; do
+    test_start "无设备类：$action 不可凭相同编号的旧过滤器认领并删除"
+    queue_env620
+    for dev in wlan2 ifb0; do rm "$HNC_DIR/tc-$dev.rate" "$HNC_DIR/tc-$dev.leaf"; done
+    queue_run620 "$action" -
+    if [ "$queue_rc" = 0 ] && ! grep -E '^tc[|]filter |^tc[|].* (add|replace|change|del) ' "$MOCK_LOG" &&
+        grep -q c0a82b05 "$HNC_DIR/tc-wlan2.filters" && grep -q c0a82b05 "$HNC_DIR/tc-ifb0.filters"; then test_pass
+    else test_fail "越过设备类归属清理或发生无关探测，rc=$queue_rc"; fi
+    mock_teardown
+
+    test_start "已有共享策略：$action 仅撤失效地址，不能因共享类暂不可改而保留误伤匹配"
+    queue_env620
+    if [ "$action" = delay ]; then
+        for dev in wlan2 ifb0; do echo 'fq_codel limit 1024' > "$HNC_DIR/tc-$dev.leaf"; done
+    fi
+    queue_run620 "$action" -
+    if queue_check_clear620 && ! grep -Eq '^tc[|]qdisc (del|replace|add|change)' "$MOCK_LOG"; then test_pass
+    else test_fail "动了其它策略或漏删旧地址，rc=$queue_rc"; fi
+    mock_teardown
+done
+
+queue_wrap620() {
+    mv "$MOCK_BIN_DIR/tc" "$MOCK_BIN_DIR/tc.real" || return 1
+    echo "$1" > "$HNC_DIR/fault"
+    { echo "#!$HNC_TEST_SH"; cat <<'WRAP'
+real=${0%/*}/tc.real
+read -r fault < "$HNC_DIR/fault"
+case "$1 $2 $4 $5 $6:$fault" in
+    'filter show wlan2 parent 1::switch')
+        "$real" "$@" || exit $?
+        echo 15 > "$HNC_SYS_NET/wlan2/ifindex"
+        echo 5 > "$HNC_DIR/run/tc_class_owned_wlan2.15.5"
+        : > "$HNC_DIR/fired"
+        exit 0 ;;
+    'filter show wlan2 parent 1::owner')
+        "$real" "$@" || exit $?
+        echo 9 > "$HNC_DIR/run/tc_class_owned_wlan2.5.5"
+        : > "$HNC_DIR/fired"
+        exit 0 ;;
+    'filter add wlan2 parent 1::changed')
+        sed -i '/c0a82b05/s/c0a82b05/c0a82b11/' "$HNC_DIR/tc-wlan2.filters"
+        : > "$HNC_DIR/fired"
+        exit 2 ;;
+    'filter add wlan2 parent 1::ack')
+        : > "$HNC_DIR/fired"
+        exit 0 ;;
+esac
+exec "$real" "$@"
+WRAP
+    } > "$MOCK_BIN_DIR/tc"
+    chmod +x "$MOCK_BIN_DIR/tc"
+}
+
+for fault in switch owner changed; do
+    test_start "地址操作时 $fault，换代、换主或新地址不能沿用旧凭据撤回"
+    queue_env620
+    queue_wrap620 "$fault"
+    addr=-
+    if [ "$fault" = changed ]; then addr=192.168.43.9; fi
+    HNC_CLIENT_MAC=aa:bb:cc:00:00:05 queue_run620 delay "$addr"
+    if [ "$queue_rc" = 14 ] && [ -e "$HNC_DIR/fired" ] && [ -e "$HNC_DIR/run/tc_restore_pending" ] &&
+        ! grep -E '^tc[|]filter del dev wlan2' "$MOCK_LOG" &&
+        grep -Eq 'c0a82b(05|11)/ffffffff' "$HNC_DIR/tc-wlan2.filters"; then test_pass
+    else test_fail "操作了不再属于本次事务的资源，rc=$queue_rc"; fi
+    mock_teardown
+done
+
+for action in delay strict degrade enable rate ack; do
+    test_start "换址失败：$action 旧地址仍可确认时精确撤旧，保留重试，不以 fw 假报成功"
+    queue_env620
+    target=wlan2
+    case "$action" in
+        degrade|rate) target=ifb0 ;;
+        enable) for dev in wlan2 ifb0; do echo 'netem delay 0ms limit 100' > "$HNC_DIR/tc-$dev.leaf"; done ;;
+    esac
+    if [ "$action" = ack ]; then
+        queue_wrap620 ack
+        HNC_CLIENT_MAC=aa:bb:cc:00:00:05 queue_run620 strict 192.168.43.9
+    else
+        touch "$HNC_DIR/tc-$target.no-add-u32"
+        HNC_CLIENT_MAC=aa:bb:cc:00:00:05 queue_run620 "$action" 192.168.43.9
+    fi
+    if [ "$queue_rc" = 14 ] && [ -e "$HNC_DIR/run/tc_restore_pending" ] &&
+        cmp -s "$HNC_DIR/keep-$target" "$HNC_DIR/tc-$target.filters" &&
+        ! grep -E '^(DELAY|SQM|LIMIT)_APPLY_MODE=' "$HNC_DIR/out" &&
+        grep -qx "tc|filter del dev $target parent 1: protocol ip pref 105 handle 800::805 u32" "$MOCK_LOG"; then test_pass
+    else test_fail "旧匹配仍在、未保留修复记录或清理失败被吞掉，rc=$queue_rc"; fi
+    mock_teardown
+done
+
+test_start "新增 IPv4 分类器受限且确无旧匹配时，下行仍可使用已核实的 fw"
+queue_env620
+cp "$HNC_DIR/keep-wlan2" "$HNC_DIR/tc-wlan2.filters"
+touch "$HNC_DIR/tc-wlan2.no-add-u32"
+HNC_CLIENT_MAC=aa:bb:cc:00:00:05 queue_run620 strict 192.168.43.9
+if [ "$queue_rc" = 0 ] && grep -qx 'DELAY_APPLY_MODE=egress_only' "$HNC_DIR/out" &&
+    cmp -s "$HNC_DIR/keep-wlan2" "$HNC_DIR/tc-wlan2.filters"; then test_pass
+else test_fail "误拒绝了没有旧地址的兼容模式，rc=$queue_rc"; fi
+mock_teardown
