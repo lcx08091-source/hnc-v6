@@ -825,6 +825,51 @@ func openRTNetlinkSocket() (int, error) {
 	return fd, nil
 }
 
+// recvfrom 不暴露 MSG_TRUNC。截断数据、非内核来源或中断的 dump 都不能作为删除和核验依据。
+func rtnlRecvKernel(fd int, buf []byte) (int, error) {
+	n, _, flags, from, err := syscall.Recvmsg(fd, buf, nil, 0)
+	if err != nil {
+		return 0, err
+	}
+	if flags&syscall.MSG_TRUNC != 0 || n > len(buf) {
+		return 0, syscall.EMSGSIZE
+	}
+	if src, ok := from.(*syscall.SockaddrNetlink); !ok || src.Pid != 0 {
+		return 0, errors.New("netlink: non-kernel reply")
+	}
+	return n, nil
+}
+
+// 仅在长度和序列号校验之后调用。老内核可发空 NLMSG_DONE，新内核可在 DONE 里带 errno。
+// NLMSG_ERROR 中的零只是 ACK，不能把它当作分片读完。
+func rtnlDumpFrameStatus(msg []byte, kind uint16) (bool, error) {
+	const dumpIntr = 0x10 // NLM_F_DUMP_INTR
+	if binary.LittleEndian.Uint16(msg[6:8])&dumpIntr != 0 {
+		return false, errors.New("netlink: dump interrupted")
+	}
+	switch kind {
+	case syscall.NLMSG_OVERRUN:
+		return false, syscall.ENOBUFS
+	case rtnlMsgDone, rtnlMsgError:
+		if kind == rtnlMsgDone && len(msg) == rtnlMsgHdrLen {
+			return true, nil
+		}
+		if len(msg) < rtnlMsgHdrLen+4 {
+			return false, errors.New("netlink: truncated dump status")
+		}
+		code := int32(binary.LittleEndian.Uint32(msg[rtnlMsgHdrLen:]))
+		if code != 0 {
+			errno := syscall.Errno(code)
+			if code < 0 {
+				errno = syscall.Errno(-int64(code))
+			}
+			return false, fmt.Errorf("netlink dump errno %d: %w", code, errno)
+		}
+		return kind == rtnlMsgDone, nil
+	}
+	return false, nil
+}
+
 func rtnlSendAndWaitAck(fd int, req []byte, wantSeq uint32) error {
 	dst := &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK}
 	for {
@@ -840,7 +885,7 @@ func rtnlSendAndWaitAck(fd int, req []byte, wantSeq uint32) error {
 
 	buf := make([]byte, 8192)
 	for tries := 0; tries < rtnlMaxAckTries; tries++ {
-		n, _, err := syscall.Recvfrom(fd, buf, 0)
+		n, err := rtnlRecvKernel(fd, buf)
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
@@ -925,7 +970,7 @@ func rtnlDumpQdiscsOnSocket(fd int, wantIfIndex int) ([]rtnlQdiscBrief, error) {
 	var out []rtnlQdiscBrief
 	buf := make([]byte, 65536)
 	for chunks := 0; chunks < 512; {
-		n, _, err := syscall.Recvfrom(fd, buf, 0)
+		n, err := rtnlRecvKernel(fd, buf)
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
@@ -974,24 +1019,8 @@ func parseQdiscBriefChunkWithSeq(b []byte, wantSeq uint32, wantIfIndex int, dst 
 			continue
 		}
 
-		switch msgType {
-		case rtnlMsgDone:
-			return true, nil
-		case rtnlMsgError:
-			if len(msg) < rtnlMsgHdrLen+4 {
-				return false, errors.New("rtnl: truncated qdisc nlmsgerr")
-			}
-			code := int32(binary.LittleEndian.Uint32(msg[rtnlMsgHdrLen : rtnlMsgHdrLen+4]))
-			if code == 0 {
-				continue
-			}
-			errno := syscall.Errno(-code)
-			if code > 0 {
-				errno = syscall.Errno(code)
-			}
-			return false, fmt.Errorf("rtnl qdisc dump error %d: %w", code, errno)
-		case rtnlMsgNoop:
-			continue
+		if done, err := rtnlDumpFrameStatus(msg, msgType); done || err != nil {
+			return done, err
 		}
 		if msgType != rtnlNewQdisc {
 			continue
@@ -1440,7 +1469,7 @@ func nlDumpHTBClassStatsOnSocket(fd int, ifindex int) (map[string]HTBClassStat, 
 	out := make(map[string]HTBClassStat, 16)
 	buf := make([]byte, 65536)
 	for chunks := 0; chunks < 1024; {
-		n, _, err := syscall.Recvfrom(fd, buf, 0)
+		n, err := rtnlRecvKernel(fd, buf)
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
@@ -1504,26 +1533,9 @@ func parseTCClassDumpChunkWithSeq(b []byte, wantSeq uint32, wantIfIndex int, dst
 			continue
 		}
 
-		switch msgType {
-		case rtnlMsgDone:
-			return true, nil
-		case rtnlMsgError:
-			if len(msg) < rtnlMsgHdrLen+4 {
-				return false, errors.New("rtnl class dump: truncated nlmsgerr")
-			}
-			code := int32(binary.LittleEndian.Uint32(msg[rtnlMsgHdrLen : rtnlMsgHdrLen+4]))
-			if code == 0 {
-				continue
-			}
-			errno := syscall.Errno(-code)
-			if code > 0 {
-				errno = syscall.Errno(code)
-			}
-			return false, fmt.Errorf("rtnl class dump error %d: %w", code, errno)
-		case rtnlMsgNoop:
-			continue
+		if done, err := rtnlDumpFrameStatus(msg, msgType); done || err != nil {
+			return done, err
 		}
-
 		if msgType != rtnlNewTClass {
 			continue
 		}
@@ -4337,7 +4349,7 @@ func nlDumpIngressFilterSummary(ifindex int) string {
 		}
 		cleanDone := false
 		for chunks := 0; chunks < 256; {
-			n, _, rErr := syscall.Recvfrom(fd, buf, 0)
+			n, rErr := rtnlRecvKernel(fd, buf)
 			if errors.Is(rErr, syscall.EINTR) {
 				continue
 			}
@@ -4355,6 +4367,7 @@ func nlDumpIngressFilterSummary(ifindex int) string {
 			}
 		}
 		if !cleanDone {
+			lines = nil
 			_ = syscall.Close(fd)
 			fd = -1
 		}
@@ -4392,11 +4405,14 @@ func parseIngressFilterSummaryChunkWithSeq(b []byte, wantSeq uint32, wantIfIndex
 		if wantSeq != 0 && msgSeq != wantSeq {
 			continue
 		}
-		if msgType == rtnlMsgDone || msgType == rtnlMsgError {
-			return true, false
+		if done, err := rtnlDumpFrameStatus(msg, msgType); done || err != nil {
+			return done, err != nil
 		}
-		if msgType != rtnlNewTFilter || len(msg) < rtnlMsgHdrLen+rtnlTcMsgLen {
+		if msgType != rtnlNewTFilter {
 			continue
+		}
+		if len(msg) < rtnlMsgHdrLen+rtnlTcMsgLen {
+			return false, true
 		}
 		ifidx := int(int32(binary.LittleEndian.Uint32(msg[20:24])))
 		if wantIfIndex > 0 && ifidx != wantIfIndex {
@@ -4416,12 +4432,12 @@ func parseIngressFilterSummaryChunkWithSeq(b []byte, wantSeq uint32, wantIfIndex
 		for aoff := 0; aoff < len(rawAttrs); {
 			arem := len(rawAttrs) - aoff
 			if arem < rtnlAttrHdr {
-				break
+				return false, true
 			}
 			alen := int(binary.LittleEndian.Uint16(rawAttrs[aoff : aoff+2]))
 			atype := binary.LittleEndian.Uint16(rawAttrs[aoff+2:aoff+4]) & nlaTypeMask
 			if alen < rtnlAttrHdr || alen > arem {
-				break
+				return false, true
 			}
 			if atype == rtnlTcaKind {
 				kind = rtnlCString(rawAttrs[aoff+4 : aoff+alen])
@@ -4446,8 +4462,15 @@ func parseIngressFilterSummaryChunkWithSeq(b []byte, wantSeq uint32, wantIfIndex
 		if bytes.Contains(rawAttrs, []byte("police")) || hasNestedPoliceAttr(rawAttrs, kind) {
 			extras = append(extras, "police")
 		}
-		*lines = append(*lines, fmt.Sprintf("filter parent ffff: protocol all pref %d %s handle 0x%x %s",
-			prio, kind, handle, strings.Join(extras, " ")))
+		proto := "all"
+		switch rtnlHtons(uint16(info)) {
+		case rtnlEthPIP:
+			proto = "ip"
+		case rtnlEthPIPv6:
+			proto = "ipv6"
+		}
+		*lines = append(*lines, fmt.Sprintf("filter parent ffff: protocol %s pref %d %s handle 0x%x %s",
+			proto, prio, kind, handle, strings.Join(extras, " ")))
 	}
 	return false, false
 }
@@ -4456,7 +4479,11 @@ func hasNestedPoliceAttr(rawAttrs []byte, kind string) bool {
 	if kind != "u32" && kind != "fw" {
 		return false
 	}
-	// linux/pkt_cls.h: TCA_U32_POLICE = 2, TCA_FW_POLICE = 2 (内部含 struct tc_police >= 20B)
+	// linux/pkt_cls.h 的两个分类器使用各自的属性编号。
+	policeAttr := uint16(2) // TCA_FW_POLICE
+	if kind == "u32" {
+		policeAttr = 6
+	} // TCA_U32_POLICE, 2 是 TCA_U32_HASH
 	for aoff := 0; aoff < len(rawAttrs); {
 		arem := len(rawAttrs) - aoff
 		if arem < rtnlAttrHdr {
@@ -4479,7 +4506,7 @@ func hasNestedPoliceAttr(rawAttrs []byte, kind string) bool {
 				if nlen < rtnlAttrHdr || nlen > nrem {
 					break
 				}
-				if ntype == 2 && nlen >= rtnlAttrHdr+20 {
+				if ntype == policeAttr && nlen >= rtnlAttrHdr+20 {
 					return true
 				}
 				nadv := rtnlAlign(nlen)
@@ -4529,7 +4556,7 @@ func dumpDefaultRouteIfindexesOS() (map[int]bool, error) {
 		}
 		cleanDone := false
 		for chunks := 0; chunks < 512; {
-			n, _, rErr := syscall.Recvfrom(fd, buf, 0)
+			n, rErr := rtnlRecvKernel(fd, buf)
 			if errors.Is(rErr, syscall.EINTR) {
 				continue
 			}
@@ -4585,7 +4612,7 @@ func sendConntrackDeleteNetlink(tuple ScalpelTuple, seq uint32) error {
 	}
 	buf := make([]byte, 8192)
 	for tries := 0; tries < rtnlMaxAckTries; {
-		n, _, rErr := syscall.Recvfrom(fd, buf, 0)
+		n, rErr := rtnlRecvKernel(fd, buf)
 		if errors.Is(rErr, syscall.EINTR) {
 			continue
 		}
@@ -4656,7 +4683,7 @@ func dumpNativeIPv6NeighborsOS(allowedIfindexes map[int]bool) (map[string][]net.
 	orderCounter := 0
 	buf := make([]byte, 65536)
 	for chunks := 0; chunks < 512; {
-		n, _, err := syscall.Recvfrom(fd, buf, 0)
+		n, err := rtnlRecvKernel(fd, buf)
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
@@ -4747,7 +4774,19 @@ func defaultRunNativeTC(tcBin string, args ...string) error {
 	defer cancel()
 	cmd := hardenCmd(exec.CommandContext(ctx, tcBin, args...))
 	cmd.Env = subprocEnvWithFallbackPath()
-	_, err := cmd.CombinedOutput()
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("tc: %w", ctx.Err())
+	}
+	if len(out) > 512 {
+		out = out[:512]
+	}
+	if detail := strings.TrimSpace(string(out)); detail != "" {
+		return fmt.Errorf("%w: %s", err, detail)
+	}
 	return err
 }
 
