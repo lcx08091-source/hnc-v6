@@ -13,6 +13,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,27 +22,48 @@ import (
 
 // deviceDelayOn rules.json 里该设备是否开着延迟 / 抖动 / 丢包。
 func deviceDelayOn(hncDir, mac string) bool {
-	b, err := os.ReadFile(filepath.Join(hncDir, "data", "rules.json"))
-	if err != nil {
-		return false
+	dm, _, err := rulesStore.GetDeviceMap(hncDir, mac)
+	return err == nil && deviceHasDelayOwner(dm)
+}
+
+// 关闭操作必须能解除旧冲突。仅在新建应用子树前检查实际持有者。
+func appSubtreeGuard(dm map[string]any) actionResp {
+	if anyToRuleBool(dm["sqm_enabled"]) {
+		return actionResp{Error: "conflict", Detail: "该设备已单独开启 SQM。请先关闭设备 SQM，再启用应用限速或应用优先级。"}
 	}
-	var r struct {
-		Devices map[string]map[string]interface{} `json:"devices"`
+	if deviceHasDelayOwner(dm) {
+		return appLimitDelayConflict()
 	}
-	if json.Unmarshal(b, &r) != nil {
-		return false
+	return actionResp{OK: true}
+}
+
+var appQoSFirewallFn = applyDeviceFirewallAtomic
+
+func appQoSQueued(dir, detail string) actionResp {
+	r := actionResp{OK: true, Status: actionStatusPendingSync, Detail: detail}.withStep("config", actionStepApplied)
+	if err := writeFileAtomicWithPerm(filepath.Join(dir, "run", "app_limit.dirty"), nil, 0600); err != nil {
+		r.OK, r.Error, r.Detail, r.Status = false, "watchdog notify failed", "已保存配置，未能通知看门狗："+err.Error(), actionStatusPartial
+		return r.withStep("watchdog", actionStepFailed)
 	}
-	for k, d := range r.Devices {
-		if !strings.EqualFold(k, mac) {
-			continue
+	return r.withStep("watchdog", actionStepPending)
+}
+
+func rollbackAppQoS(dir, mac string, mid int, prior map[string]any) error {
+	return rulesStore.Mutate(dir, func(root map[string]any) error {
+		current, ok := getOrEnsureDeviceEntryLocked(root, mac, false)
+		if !ok || anyToRuleInt(current["mark_id"]) != mid || !anyToRuleBool(current["app_qos"]) {
+			return errors.New("应用优先级已被并发修改")
 		}
-		for _, f := range []string{"delay_ms", "jitter_ms", "loss_pct"} {
-			if numFieldGT0(d[f]) {
-				return true
-			}
+		if original, found := prior["app_qos"]; found {
+			current["app_qos"] = original
+		} else {
+			delete(current, "app_qos")
 		}
-	}
-	return false
+		if anyToRuleInt(prior["mark_id"]) == 0 && !deviceNeedsMarkRule(current) {
+			delete(current, "mark_id")
+		}
+		return nil
+	})
 }
 
 // deviceAppQosOn rules.json 里该设备是否开着 app_qos。
@@ -96,12 +118,18 @@ func actionAppQosSet(hncDir string, p map[string]string) actionResp {
 	if !ok {
 		return actionResp{OK: false, Error: "bad params", Detail: "enabled must be true/false"}
 	}
+	var prior map[string]any
 	if enabled {
 		if supported, known := tcHTBSupported(hncDir); known && !supported {
 			return actionResp{OK: false, Error: "unsupported", Detail: "tc_htb=false; 按应用分优先级需要 HTB 子类"}
 		}
-		if deviceDelayOn(hncDir, mac) {
-			return actionResp{OK: false, Error: "conflict", Detail: "这台设备开着延迟模拟; 两者都要占用下行队列, 先关掉延迟模拟再开"}
+		var readErr error
+		prior, _, readErr = rulesStore.GetDeviceMap(hncDir, mac)
+		if readErr != nil {
+			return actionResp{Error: "rules.json read failed", Detail: readErr.Error()}
+		}
+		if r := appSubtreeGuard(prior); !r.OK {
+			return r
 		}
 	}
 	val := strconv.FormatBool(enabled)
@@ -112,12 +140,21 @@ func actionAppQosSet(hncDir string, p map[string]string) actionResp {
 		}
 		if enabled && mid >= 1 && mid <= 99 {
 			ip := lookupCurrentDeviceIP(hncDir, mac)
-			if err := applyDeviceFirewallAtomic(hncDir, readHotspotIfaceName(hncDir), mac, ip, mid, true, rulesStore.IsBlacklisted(hncDir, mac)); err != nil {
-				return actionResp{OK: false, Error: "mid assign failed", Detail: err.Error()}
+			if err := appQoSFirewallFn(hncDir, readHotspotIfaceName(hncDir), mac, ip, mid, true, rulesStore.IsBlacklisted(hncDir, mac)); err != nil {
+				res := actionResp{Error: "mid assign failed", Status: actionStatusFailed, Detail: err.Error()}.withStep("firewall", actionStepFailed)
+				if rollbackErr := rollbackAppQoS(hncDir, mac, mid, prior); rollbackErr != nil {
+					res = res.withStep("config", actionStepUnknown)
+					res.Detail += "，配置恢复失败：" + rollbackErr.Error()
+				} else {
+					res = res.withStep("config", actionStepCompensated)
+				}
+				if repairErr := markLimitRepair(hncDir); repairErr != nil {
+					res.Detail += "，无法登记防火墙恢复：" + repairErr.Error()
+				}
+				return res
 			}
 		}
-		_ = os.WriteFile(filepath.Join(hncDir, "run", "app_limit.dirty"), nil, 0o644)
-		return actionResp{OK: true, Detail: "app_qos=" + val + " mac=" + mac}
+		return appQoSQueued(hncDir, "app_qos="+val+" mac="+mac)
 	}
 	if enabled {
 		// 设备 class 挂在 mark_id 上; 没有就分配(只分配 mid + iptables mark, 不碰限速)
@@ -137,6 +174,5 @@ func actionAppQosSet(hncDir string, p map[string]string) actionResp {
 		return actionResp{OK: false, Error: "rules.json write failed", Detail: strings.TrimSpace(out)}
 	}
 	// 看门狗 appLimitApplyLoop 见到这个标记 3 秒内重新生成计划并下发
-	_ = os.WriteFile(filepath.Join(hncDir, "run", "app_limit.dirty"), nil, 0o644)
-	return actionResp{OK: true, Detail: "app_qos=" + val + " mac=" + mac}
+	return appQoSQueued(hncDir, "app_qos="+val+" mac="+mac)
 }

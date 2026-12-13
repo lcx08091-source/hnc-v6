@@ -80,8 +80,14 @@ func actionAppLimitSet(hncDir string, p map[string]string) actionResp {
 	}
 
 	// 同设备的弱网 netem 和单应用限速子类不能共占下行队列，清除操作始终放行。
-	if rate > 0 && deviceDelayOn(hncDir, mac) {
-		return appLimitDelayConflict()
+	if rate > 0 {
+		dm, _, err := rulesStore.GetDeviceMap(hncDir, mac)
+		if err != nil {
+			return actionResp{Error: "rules.json read failed", Detail: err.Error()}
+		}
+		if r := appSubtreeGuard(dm); !r.OK {
+			return r
+		}
 	}
 
 	appLimitMu.Lock()

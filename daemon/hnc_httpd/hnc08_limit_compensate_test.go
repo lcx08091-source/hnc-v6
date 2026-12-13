@@ -494,6 +494,9 @@ func TestHNC08SharedSubtreeRestoresDefaultRateWithoutDeleting(t *testing.T) {
 	hnc08Install(t, k)
 	hnc08Online(t, dir)
 	mid := hnc08Seed(t, dir, "10", "2")
+	if err := rulesStore.SetDeviceField(dir, hnc08MAC, "delay_ms", 1); err != nil {
+		t.Fatal(err)
+	}
 	if err := rulesStore.SetDeviceField(dir, hnc08MAC, "delay_enabled", true); err != nil {
 		t.Fatalf("SetDeviceField delay_enabled: %v", err)
 	}
