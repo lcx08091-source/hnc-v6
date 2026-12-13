@@ -370,7 +370,7 @@ fi
 rm -f "$RUN"/stats_map.* "$RUN"/rollup_names.* "$RUN"/rollup_agg.* "$RUN"/.s4.* "$RUN"/.s6.* "$RUN"/.sm.* \
       "$RUN"/.stats_* 2>/dev/null
 if [ "$cleanup_rc" = 0 ]; then
-    rm -f "$RUN/tc_restore_pending" "$RUN/tc_restore_partial" "$RUN/tc_restore_done" "$RUN/tc_cleanup_pending"
+    rm -f "$RUN/tc_restore_pending" "$RUN/tc_restore_partial" "$RUN/tc_restore_done" "$RUN/tc_restore_done.working" "$RUN/tc_cleanup_pending"
 fi
 if [ "$MODE" = "all" ] || [ "$MODE" = "restart" ]; then
     rm -f "$RUN"/*.pid "$RUN/hotspotd.sock" "$RUN/dpid.netlink.event" \

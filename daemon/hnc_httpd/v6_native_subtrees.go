@@ -1072,7 +1072,7 @@ func nativeSyncIPv6FiltersCore(hncDir string, downIfindexes []int, ifbIfindex in
 	if hncDir != "" {
 		primaryIface = readHotspotIfaceName(hncDir)
 		if primaryIface != "" {
-			primaryIdx, _ = nlIfaceIndexByName(primaryIface)
+			primaryIdx, _ = v6ResolveIfaceIndexFn(primaryIface)
 		}
 		if !allow[primaryIdx] {
 			ifi, err := net.InterfaceByIndex(downIfindexes[0])
@@ -2208,15 +2208,14 @@ func (s *server) NativeFullRestoreV6() (V6NativeRestoreReport, error) {
 		primaryIface = rep.DownstreamIfaces[0]
 	}
 	// HNC-07: 统一恢复收尾 —— 重放动态带宽仲裁结果 + 按依赖重放 Express + 读回核验, 传播每一步错误。
-	fin := finalizeDataplaneRestore(s, s.hncDir, primaryIface, 0)
-	recordRestoreFinalize(fin)
+	fin := finishRestoreNow(s, primaryIface, 0, false)
 	if !fin.OK {
 		deviceFailure("", errors.New("restore finalize: "+fin.Detail))
 	}
-	if deviceErr == nil && delayErr == nil {
-		dropRestoreDoneMarker(s.hncDir)
-	} else if err := markLimitRepair(s.hncDir); err != nil {
-		deviceFailure("", fmt.Errorf("无法登记恢复重试: %w", err))
+	if deviceErr != nil || delayErr != nil {
+		if err := markLimitRepair(s.hncDir); err != nil {
+			deviceFailure("", fmt.Errorf("无法登记恢复重试: %w", err))
+		}
 	}
 	for _, ds := range devSpecs {
 		if failed[""] || failed[ds.mac] || ds.pendingSync {

@@ -810,7 +810,7 @@ func (s *server) AutorateLoop(stopCh <-chan struct{}) {
 			ctl.mu.Unlock()
 			if reason == "hotspot_off" {
 				s.shaperArbiter().ResetForHotspotOff(time.Now())
-			} else if needIdleResetTune && resetIface != "" {
+			} else if needIdleResetTune && resetIface != "" && !cleanupRulesSuppressed(s.hncDir) {
 				if _, aErr := s.shaperArbiter().UpdateAutorate(time.Now(), resetIface, true, resetDown, resetUp, false); aErr == nil {
 					ctl.mu.Lock()
 					if ctl.cfg.Enabled && ctl.appliedIface == resetIface {
@@ -1046,7 +1046,7 @@ func (s *server) autorateStep(cfg autorateConfig) {
 	current := ctl.cfg.Enabled && ctl.revision == revision
 	prevIface, prevDown, prevUp := ctl.appliedIface, ctl.appliedDown, ctl.appliedUp
 	ctl.mu.RUnlock()
-	if !current || globalShaperIface(s.hncDir) != hotspotIface {
+	if !current || globalShaperIface(s.hncDir) != hotspotIface || cleanupRulesSuppressed(s.hncDir) {
 		return
 	}
 	needTune := prevIface != hotspotIface ||

@@ -436,21 +436,32 @@ func dispatchDPVerifyContext(ctx context.Context, s *server, action string, p ma
 			return actionResp{OK: false, Error: "restore unavailable", Detail: "no active hotspot interface"}, true
 		}
 		restoreIfidx, _ := resolveIfaceIndexForRestore(iface)
-		_, _ = runBin(s.hncDir, "hnc_offload_guard.sh", "apply")
+		guardRC, guardOut := runBin(s.hncDir, "hnc_offload_guard.sh", "apply")
 		rc, detail := runBin(s.hncDir, "tc_manager.sh", "restore", iface)
 		InvalidateDataplaneReconcileNative(s.hncDir, "")
-		if rc != 0 {
-			return actionResp{OK: false, Error: "restore failed", Detail: fmt.Sprintf("tc restore rc=%d: %s", rc, detail)}, true
+		var problems []string
+		if guardRC != 0 {
+			problems = append(problems, fmt.Sprintf("offload rc=%d: %.240s", guardRC, strings.TrimSpace(guardOut)))
 		}
-		// HNC-07: 脚本只从持久配置恢复静态上限 —— 必须走统一收尾把动态仲裁结果重放并读回核验。
-		fin := finalizeDataplaneRestore(s, s.hncDir, iface, restoreIfidx)
-		recordRestoreFinalize(fin)
-		// 本次已自行收尾: 清掉脚本写的完成标记, 避免低频轮询重复重放。
-		dropRestoreDoneMarker(s.hncDir)
-		// 只有真实错误(重放失败 / 读回不一致)才不能让一键修复报成功;
-		// 无热点(pending_sync)与读不回来(applied)保持旧行为, 由 status 区分。
-		if !fin.OK && fin.Status != actionStatusPendingSync {
-			return actionResp{OK: false, Error: "restore partial", Detail: fin.Detail, Status: actionStatusPartial}, true
+		if rc != 0 {
+			problems = append(problems, fmt.Sprintf("tc restore rc=%d: %.240s", rc, strings.TrimSpace(detail)))
+		}
+		if rc != 0 && rc != 8 {
+			if err := markLimitRepair(s.hncDir); err != nil {
+				problems = append(problems, "无法安排重试: "+err.Error())
+			}
+			return actionResp{Error: "restore failed", Status: actionStatusFailed, Detail: strings.Join(problems, " / ")}, true
+		}
+		// rc=8 可能已恢复静态根类。仍需恢复动态仲裁结果，整体不能报完整成功。
+		fin := finishRestoreNow(s, iface, restoreIfidx, true)
+		if !fin.OK {
+			problems = append(problems, fin.Detail)
+			if err := markLimitRepair(s.hncDir); err != nil {
+				problems = append(problems, "无法安排重试: "+err.Error())
+			}
+		}
+		if len(problems) > 0 {
+			return actionResp{Error: "restore partial", Status: actionStatusPartial, Detail: strings.Join(problems, " / "), Steps: map[string]string{"finalize": fin.Status}}, true
 		}
 		finalizeStatus = fin.Status
 	}

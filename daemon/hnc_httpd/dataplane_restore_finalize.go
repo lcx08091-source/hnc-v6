@@ -88,7 +88,13 @@ func finalizeDataplaneRestore(s *server, hncDir, iface string, restoreIfindex in
 	}
 
 	// 4) 按依赖重放活跃策略: VectorExpress 依赖根速率, 必须放在根速率之后。
-	expActive, eErr := replayVectorExpressIfActive(s, hncDir)
+	var expActive bool
+	var eErr error
+	if res.RootErr != "" {
+		eErr = errors.New("根整形未恢复，跳过依赖的特快策略")
+	} else {
+		expActive, eErr = replayVectorExpressIfActive(s, hncDir)
+	}
 	res.ExpressActive = expActive
 	if eErr != nil {
 		res.ExpressErr = eErr.Error()
@@ -109,6 +115,11 @@ func finalizeDataplaneRestore(s *server, hncDir, iface string, restoreIfindex in
 		}
 	}
 
+	if current, err := resolveIfaceIndexForRestore(res.Iface); err != nil || current != curIdx {
+		res.IfindexChanged = true
+		res.RootVerified, res.ExpressVerified = false, false
+		res.addErr("接口 %s 在恢复期间改变", res.Iface)
+	}
 	// 5) 汇总: 只有全部已下发且已核验才算「已核验」; 读不回来时只算「已下发」。
 	switch {
 	case len(res.Errors) == 0 && res.RootVerified && res.ExpressVerified:
@@ -129,7 +140,7 @@ func finalizeDataplaneRestore(s *server, hncDir, iface string, restoreIfindex in
 		res.Detail = "恢复收尾失败: " + strings.Join(res.Errors, "; ")
 	}
 	if res.IfindexChanged {
-		res.Detail += fmt.Sprintf(" (接口 ifindex 已变化 %d → %d, 已在当前接口上重放并核验)", restoreIfindex, curIdx)
+		res.Detail += fmt.Sprintf(" (接口 ifindex 已变化 %d → %d，以新接口的结果为准)", restoreIfindex, curIdx)
 	}
 	return res
 }
@@ -153,7 +164,7 @@ func verifyRootShaperReadback(iface string, ifidx int, snap ArbiterSnapshot) (er
 		}
 	} else if rate, existed, unavail := nlReadDeviceClassState(ifidx, 1); unavail {
 		unavailable = true
-	} else if existed && rate > 0 && rate*10 < DefaultHTBRootRateBps*9 {
+	} else if existed && rate < DefaultHTBRootRateBps && !limitRateMatch(rate, DefaultHTBRootRateBps) {
 		errs = append(errs, fmt.Sprintf("%s 下行 1:1 仍残留限速 %d B/s", iface, rate))
 	}
 	idx, uErr := resolveIfaceIndexForRestore("ifb0")
@@ -176,7 +187,7 @@ func verifyRootShaperReadback(iface string, ifidx int, snap ArbiterSnapshot) (er
 	} else if uErr == nil && idx > 0 {
 		if rate, existed, unavail := nlReadDeviceClassState(idx, 1); unavail {
 			unavailable = true
-		} else if existed && rate > 0 && rate*10 < DefaultHTBRootRateBps*9 {
+		} else if existed && rate < DefaultHTBRootRateBps && !limitRateMatch(rate, DefaultHTBRootRateBps) {
 			errs = append(errs, fmt.Sprintf("ifb0 上行 1:1 仍残留限速 %d B/s", rate))
 		}
 	}

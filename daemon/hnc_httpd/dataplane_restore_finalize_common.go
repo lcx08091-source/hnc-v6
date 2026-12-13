@@ -73,67 +73,110 @@ func restoreMarkerPath(hncDir, name string) string {
 
 // writeRestoreDoneMarker 原子落盘完成标记(脚本侧写入同格式; Go 侧用于重试重排与测试)。
 func writeRestoreDoneMarker(hncDir, iface string, ifindex, attempt int) error {
-	if strings.TrimSpace(hncDir) == "" {
-		return fmt.Errorf("writeRestoreDoneMarker: empty hncDir")
+	if strings.TrimSpace(hncDir) == "" || !isValidHotspotIfaceName(iface) || ifindex < 0 || attempt < 0 || attempt >= restoreMaxAttempts {
+		return fmt.Errorf("invalid restore marker")
 	}
 	if err := os.MkdirAll(filepath.Join(hncDir, "run"), 0o755); err != nil {
 		return err
 	}
 	body := fmt.Sprintf("iface=%s ifindex=%d attempt=%d epoch=%d\n",
 		strings.TrimSpace(iface), ifindex, attempt, time.Now().Unix())
-	tmp := restoreMarkerPath(hncDir, restoreDoneMarkerName+".tmp")
-	if err := os.WriteFile(tmp, []byte(body), 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, restoreMarkerPath(hncDir, restoreDoneMarkerName)); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return writeFileAtomicWithPerm(restoreMarkerPath(hncDir, restoreDoneMarkerName), []byte(body), 0600)
 }
 
 func parseRestoreMarker(b []byte) (iface string, ifindex, attempt int) {
+	seen := make(map[string]bool, 4)
 	for _, f := range strings.Fields(string(b)) {
-		kv := strings.SplitN(f, "=", 2)
-		if len(kv) != 2 {
-			continue
+		key, val, ok := strings.Cut(f, "=")
+		if !ok || seen[key] {
+			return "", 0, -1
 		}
-		switch kv[0] {
+		seen[key] = true
+		var err error
+		switch key {
 		case "iface":
-			iface = kv[1]
+			iface = val
 		case "ifindex":
-			ifindex, _ = strconv.Atoi(kv[1])
+			ifindex, err = strconv.Atoi(val)
 		case "attempt":
-			attempt, _ = strconv.Atoi(kv[1])
+			attempt, err = strconv.Atoi(val)
+		case "epoch":
+			_, err = strconv.ParseUint(val, 10, 64)
+		default:
+			return "", 0, -1
 		}
+		if err != nil {
+			return "", 0, -1
+		}
+	}
+	if !isValidHotspotIfaceName(iface) || !seen["ifindex"] || !seen["attempt"] || ifindex < 0 || attempt < 0 || attempt >= restoreMaxAttempts {
+		return "", 0, -1
 	}
 	return iface, ifindex, attempt
 }
 
-// consumeRestoreDoneMarker 原子消费标记(rename → .working); 已被并发消费者拿走时返回 false。
+// 持有 restoreFinalizeMu。恢复中断留下的 working，较新的完整重放可取代它。
+// 脚本在收尾期间发布的新 done 始终留给下一轮，不能盲删或覆盖。
 func consumeRestoreDoneMarker(hncDir string) bool {
-	return os.Rename(
-		restoreMarkerPath(hncDir, restoreDoneMarkerName),
-		restoreMarkerPath(hncDir, restoreWorkingName),
-	) == nil
+	work := restoreMarkerPath(hncDir, restoreWorkingName)
+	err := os.Rename(restoreMarkerPath(hncDir, restoreDoneMarkerName), work)
+	if err == nil {
+		return true
+	}
+	if !os.IsNotExist(err) {
+		log.Printf("restore claim: %v", err)
+		return false
+	}
+	_, err = os.Lstat(work)
+	return err == nil
 }
 
 func readRestoreWorking(hncDir string) (iface string, ifindex, attempt int, ok bool) {
-	b, err := os.ReadFile(restoreMarkerPath(hncDir, restoreWorkingName))
+	b, _, err := readBackupRegular(restoreMarkerPath(hncDir, restoreWorkingName), 512)
 	if err != nil {
 		return "", 0, 0, false
 	}
 	i, idx, att := parseRestoreMarker(b)
-	return i, idx, att, true
+	return i, idx, att, att >= 0
 }
 
-// dropRestoreDoneMarker 清理标记: 本次已由 HTTPD 自行收尾时调用, 避免轮询重复重放。
-func dropRestoreDoneMarker(hncDir string) {
-	if strings.TrimSpace(hncDir) == "" {
-		return
+func discardRestoreWorking(hncDir string) {
+	if err := os.Remove(restoreMarkerPath(hncDir, restoreWorkingName)); err != nil && !os.IsNotExist(err) {
+		log.Printf("restore release: %v", err)
 	}
-	_ = os.Remove(restoreMarkerPath(hncDir, restoreDoneMarkerName))
-	_ = os.Remove(restoreMarkerPath(hncDir, restoreWorkingName))
+}
+
+// 在原工作记录上原子增加已用次数。硬链接可用时无覆盖地重新排队，
+// 不支持链接时下一轮会继续消费 working，仍然执行相同的重试上限。
+func deferRestoreWorking(dir, iface string, idx, attempt int) error {
+	work := restoreMarkerPath(dir, restoreWorkingName)
+	body := fmt.Sprintf("iface=%s ifindex=%d attempt=%d epoch=%d\n", iface, idx, attempt, time.Now().Unix())
+	if err := writeFileAtomicWithPerm(work, []byte(body), 0600); err != nil {
+		return err
+	}
+	err := os.Link(work, restoreMarkerPath(dir, restoreDoneMarkerName))
+	if err == nil || os.IsExist(err) {
+		discardRestoreWorking(dir)
+	}
+	return nil
+}
+
+// 手动修复和原生全量恢复共享收尾。只消费本次脚本发布的同接口记录。
+// 失败时由调用方登记 pending，禁止后来的脚本完成记录被旧任务删除。
+func finishRestoreNow(s *server, iface string, idx int, script bool) restoreFinalizeResult {
+	restoreFinalizeMu.Lock()
+	defer restoreFinalizeMu.Unlock()
+	claimed := false
+	if script && consumeRestoreDoneMarker(s.hncDir) {
+		got, n, _, ok := readRestoreWorking(s.hncDir)
+		claimed = ok && got == iface && (idx <= 0 || n <= 0 || n == idx)
+	}
+	res := finalizeDataplaneRestore(s, s.hncDir, iface, idx)
+	recordRestoreFinalize(res)
+	if claimed && res.OK {
+		discardRestoreWorking(s.hncDir)
+	}
+	return res
 }
 
 // ── 收尾串行化与最近一次结果 ────────────────────────────────────────────────
@@ -180,27 +223,45 @@ func (s *server) restoreFinalizeLoop(stop <-chan struct{}) {
 
 // consumeRestoreDoneOnce 消费一次脚本恢复完成标记并执行统一收尾(重试有上限, 失败不静默)。
 func (s *server) consumeRestoreDoneOnce() {
+	if !s.actionMu.TryLock() {
+		return
+	}
+	defer s.actionMu.Unlock()
 	restoreFinalizeMu.Lock()
 	defer restoreFinalizeMu.Unlock()
-	if !consumeRestoreDoneMarker(s.hncDir) {
+	if cleanupRulesSuppressed(s.hncDir) || !consumeRestoreDoneMarker(s.hncDir) {
 		return
 	}
 	iface, ifidx, attempt, ok := readRestoreWorking(s.hncDir)
-	_ = os.Remove(restoreMarkerPath(s.hncDir, restoreWorkingName))
 	if !ok {
+		discardRestoreWorking(s.hncDir)
+		log.Printf("restore finalize: invalid or unreadable marker")
 		return
 	}
-	res := finalizeDataplaneRestore(s, s.hncDir, iface, ifidx)
+	active := readHotspotIfaceName(s.hncDir)
+	if active != "" && active != iface {
+		discardRestoreWorking(s.hncDir)
+		log.Printf("restore finalize: interface retired %s, current %s", iface, active)
+		return
+	}
+	res := restoreFinalizeResult{Status: actionStatusPendingSync, Retryable: true, Iface: iface, Ifindex: ifidx, Detail: "hotspot inactive"}
+	if active == iface {
+		res = finalizeDataplaneRestore(s, s.hncDir, iface, ifidx)
+	}
 	recordRestoreFinalize(res)
 	if res.OK {
-		log.Printf("restore finalize ok (iface=%s ifindex=%d changed=%v)", res.Iface, res.Ifindex, res.IfindexChanged)
+		discardRestoreWorking(s.hncDir)
+		log.Printf("restore finalize %s (iface=%s ifindex=%d changed=%v)", res.Status, res.Iface, res.Ifindex, res.IfindexChanged)
 		return
 	}
-	if res.Retryable && attempt+1 < restoreMaxAttempts {
-		if err := writeRestoreDoneMarker(s.hncDir, res.Iface, res.Ifindex, attempt+1); err == nil {
+	if attempt+1 < restoreMaxAttempts {
+		if err := deferRestoreWorking(s.hncDir, iface, ifidx, attempt+1); err == nil {
 			log.Printf("restore finalize deferred (attempt %d/%d): %s", attempt+1, restoreMaxAttempts, res.Detail)
 			return
+		} else {
+			log.Printf("restore finalize: failed to record retry: %v", err)
 		}
 	}
+	discardRestoreWorking(s.hncDir)
 	log.Printf("restore finalize failed (attempt %d): %s", attempt, res.Detail)
 }

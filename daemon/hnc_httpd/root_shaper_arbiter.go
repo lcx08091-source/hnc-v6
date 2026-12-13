@@ -927,7 +927,7 @@ func (s *server) retryDeferredRoot(now time.Time) {
 	a.mu.Lock()
 	pending := a.upDeferred
 	a.mu.Unlock()
-	if !pending {
+	if !pending || cleanupRulesSuppressed(s.hncDir) {
 		return
 	}
 	last := a.lastRecoveryUnix.Load()

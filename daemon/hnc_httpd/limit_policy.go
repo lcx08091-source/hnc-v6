@@ -1163,6 +1163,7 @@ func (c *limitCtl) tick(now time.Time) {
 	}
 
 	var pendingNotifs []quotaAsyncNotif
+	suppressed := len(keys) > 0 && cleanupRulesSuppressed(c.hncDir)
 	view := map[string]limitView{}
 	for _, mac := range keys {
 		pol := c.policies[mac]
@@ -1224,7 +1225,7 @@ func (c *limitCtl) tick(now time.Time) {
 			if o.TargetUpKbit > 0 {
 				needsAction = eff.Rule != o.manualRule()
 			}
-			if needsAction && c.retryAllowed(s, eff.Rule, now) {
+			if needsAction && !suppressed && c.retryAllowed(s, eff.Rule, now) {
 				o = c.reconcile(mac, s, eff.Rule, o, devs[mac].online, now)
 			}
 		}
