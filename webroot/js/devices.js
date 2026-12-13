@@ -361,7 +361,7 @@ function bwEq(v) {
 // 弱网可临时覆盖原有 SQM。单设备 SQM、应用子队列不能同时占用同一叶子。
 // 只在开启时拦截冲突，允许从历史上不一致的配置中逐项退出。
 function queueConflict(d, kind) {
-  if (d.hasDelay || d.delayPending) return '请先清除该设备的弱网设置';
+  if (kind !== 'sqm' && (d.hasDelay || d.delayPending)) return '请先清除该设备的弱网设置';
   if (kind !== 'sqm') return d.sqm ? '请先关闭该设备的低延迟模式' : '';
   if (d.appQos) return '请先关闭该设备的应用分流';
   if ((S.appLimits || []).some(function (x) {
@@ -410,7 +410,7 @@ function devBody(d) {
   h += '<div class="cc-bento-row">' +
     '<button type="button" class="cc-tile sqm-tile press' + (d.sqm ? ' on sqm-on' : '') + '" data-cc-tog="sqm"' + (!d.sqm && (noSqm || !canHtb) ? ' disabled' : '') + '>' +
       '<span class="cc-orb">' + bentoSvg('sqm') + '</span>' +
-      '<span class="cc-txt"><b>低延迟优先</b><small>' + (d.sqm ? d.hasDelay || d.delayPending ? '弱网优先' : '已配置 SQM' : noSqm ? '队列占用' : '游戏/语音稳帧') + '</small></span>' +
+      '<span class="cc-txt"><b>低延迟优先</b><small>' + (d.sqm ? d.hasDelay || d.delayPending ? '弱网优先' : '已配置 SQM' : noSqm ? '队列占用' : d.hasDelay || d.delayPending ? '可保存待同步' : '游戏/语音稳帧') + '</small></span>' +
     '</button>' +
     '<button type="button" class="cc-tile qos-tile press' + (d.appQos ? ' on qos-on' : '') + '" data-cc-tog="appqos"' + (!d.appQos && (noAppQos || !canHtb) ? ' disabled' : '') + '>' +
       '<span class="cc-orb">' + bentoSvg('appqos') + '</span>' +

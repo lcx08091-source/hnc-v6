@@ -1438,10 +1438,22 @@ function noteCoreSnap(r, nowMs) {
     prev.lastSeenAt = nowMs;
   }
 }
+// active_tier 是能力探测，shaper_backend 才是最近一次实际选择的下发方式。
+function applyShaperObservation(tier) {
+  if (!tier || typeof tier !== 'object') return;
+  S.shaper = {
+    tier: String(tier.active_tier || ''), backend: String(tier.shaper_backend || ''),
+    status: String(tier.shaper_status || ''),
+    down: Number.isFinite(tier.global_down_kbps) && tier.global_down_kbps >= 0 ? tier.global_down_kbps : null,
+    up: Number.isFinite(tier.global_up_kbps) && tier.global_up_kbps >= 0 ? tier.global_up_kbps : null
+  };
+  if (typeof paintShaperObservation === 'function') paintShaperObservation();
+}
 function applyVectorSyncPayload(r) {
   if (!r || typeof r !== 'object') return {};
   var got = { health: false, live: false, devices: false, cfg: false, caps: false, alerts: false, offload: false, appLimits: false, templates: false };
   if (noteCoreSnap(r, Date.now()) === false) return got;
+  if (r.extensions && r.extensions.dataplane_tier) applyShaperObservation(r.extensions.dataplane_tier);
 
   var hObj = (r.health && typeof r.health === 'object') ? r.health : null;
   if (hObj || r.rollback || typeof r.healthy === 'boolean') {

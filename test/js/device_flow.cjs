@@ -247,12 +247,78 @@ async function check(page, preview) {
   await delayInputs();
   await field('delay').fill('101'); await action('apply-delay'); await finish();
   assert.equal(posts[0].action, 'delay_set');
+  await setup({ dev: { hasDelay: true, loss: 2 } }); await open();
+  answer = () => ({ ok: true, status: 'pending_sync', steps: { sqm: 'pending' } });
+  await tap(sqm); [msg, tone] = await finish();
+  assert.deepEqual(posts.map(x => x.params.enabled), ['true']);
+  assert.match(msg, /待同步/); assert.equal(tone, 'warn');
   await setup({ dev: { sqm: true, appQos: true, hasDelay: true, loss: 2 }, caps: { tc_htb: false } });
   await open();
   assert.equal(await sqm.isEnabled(), true); assert.equal(await appqos.isEnabled(), true);
   await tap(sqm); await finish();
   assert.deepEqual(posts.map(x => x.params.enabled), ['false']);
   console.log('PASS 队列冲突只能阻止开启，弱网可以临时覆盖低延迟配置');
+
+  const settings = async ({ cfg = {}, caps = {} } = {}) => {
+    answer = () => ok;
+    posts.length = 0;
+    await page.evaluate(({ cfg, caps }) => {
+      clearTimeout(pollT); stopSlowPolls(); dismissUndo(true);
+      S.caps = { tc_htb: true, uplink_supported: true, ...caps };
+      S.page = 'settings'; S.setLv = 'all';
+      S.open = { 'scard-qos': true, gs: true, autorate: true };
+      S.cfg = { ...S.cfg, global_shaper_enabled: true, global_shaper_down: '1001kbit',
+        global_shaper_up: '8mbit', autorate: { enabled: false }, ...cfg };
+      S.shaper = null;
+      window.loadConfig = async () => S.cfg;
+      document.querySelector('#p-devices').classList.remove('on');
+      const pane = document.querySelector('#p-settings');
+      pane.classList.add('on'); pane.replaceChildren();
+      renderSettings(false);
+      testToasts.length = 0;
+    }, { cfg, caps });
+  };
+  const gApply = page.locator('[data-act="gs-apply"]');
+  const arToggle = page.locator('[data-set="autorate"]');
+  await settings();
+  answer = () => partial;
+  await tap(gApply); [msg, tone] = await finish();
+  assert.match(msg, /仅下行/); assert.equal(tone, 'warn');
+  assert.deepEqual(posts, [{ action: 'global_shaper_set', params: {
+    enabled: 'true', autorate_enabled: 'false', rate_down: '1001kbit', rate_up: '8mbit'
+  } }]);
+  await settings();
+  await page.locator('#gs-up').fill('-1'); await tap(gApply); await finish();
+  assert.deepEqual(posts, []);
+  await settings();
+  answer = () => ({ ok: false, status: 'partial', detail: '上行恢复失败', error: 'partial' });
+  await tap(gApply); [msg, tone] = await finish();
+  assert.match(msg, /上行恢复失败/); assert.equal(tone, 'err');
+  await settings({ caps: { tc_htb: false } });
+  const disableGs = page.locator('[data-set="gs"]');
+  assert.equal(await disableGs.isEnabled(), true);
+  await tap(disableGs); await finish();
+  assert.deepEqual(posts, [{ action: 'global_shaper_set', params: { enabled: 'false' } }]);
+  console.log('PASS 静态全局整形按方向反馈，能力丢失仍可关闭');
+
+  await settings();
+  await page.locator('#ar-delta').fill('251'); await tap(arToggle); await finish();
+  assert.deepEqual(posts, []);
+  await settings();
+  answer = () => pending;
+  await tap(arToggle); [msg, tone] = await finish();
+  assert.match(msg, /待同步/); assert.equal(tone, 'warn');
+  assert.deepEqual(posts.map(p => p.action), ['autorate_set'], '自适应开关不可先清除已有静态基准');
+  await settings();
+  await page.locator('#ar-dmin').fill('100');
+  await page.locator('#ar-dmax').fill('50');
+  await tap(page.locator('[data-act="ar-save"]')); await finish();
+  assert.deepEqual(posts, []);
+  await settings({ cfg: { autorate: { enabled: true } }, caps: { tc_htb: false } });
+  await page.locator('#ar-delta').fill('999');
+  await tap(arToggle); await finish();
+  assert.deepEqual(posts, [{ action: 'autorate_set', params: { autorate_enabled: 'false' } }]);
+  console.log('PASS 自适应开关保留静态基准，校验先于写入，关闭不会提交无关草稿');
 
 }
 

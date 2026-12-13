@@ -2188,10 +2188,7 @@ document.addEventListener('click', function (e) {
       var udSw = $('[data-set="ud"]'), udOn = udSw ? udSw.getAttribute('aria-checked') === 'true' : !(S.alertCfg && S.alertCfg.unknown_device && S.alertCfg.unknown_device.enabled === false);
       busyWhile(a, api.action('alert_config_set', udParams(udOn))).then(function () { toast('新设备提醒已保存'); return reloadAlertCfg(); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'aq-save': busyWhile(a, api.action('alert_config_set', { section: 'monthly_quota', enabled: 'true', limit_gb: String(num($('#aq-gb').value, 10)), warn_pct: String(clamp(Math.round(num($('#aq-pct').value, 80)), 1, 99)) })).then(function () { toast('月度配额已保存'); return api.getSafe('/api/alert_config', null, S.alertCfg); }).then(function (r3) { S.alertCfg = r3; paintUsage(); renderSettings(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
-    case 'ar-save':
-      var dMin = num($('#ar-dmin').value, 24), dMax = num($('#ar-dmax').value, 320), uMin = num($('#ar-umin').value, 8), uMax = num($('#ar-umax').value, 80), rDel = num($('#ar-delta').value, 25);
-      if (dMax < dMin || uMax < uMin) { toast('峰值带宽不能低于保底带宽', 'err'); break; }
-      busyWhile(a, api.action('autorate_set', { autorate_enabled: 'true', down_min_mbps: String(dMin), down_max_mbps: String(dMax), up_min_mbps: String(uMin), up_max_mbps: String(uMax), rtt_delta_ms: String(rDel) })).then(function () { toast('5G 自适应总带宽参数已保存并启用'); return loadConfig(); }).then(function () { renderSettings(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
+    case 'ar-save': applyBandwidth(a, true, true); break;
     case 'pu-sim-edit':
       var targetSlot = Math.round(num(a.getAttribute('data-slot'), 0));
       S.puEditSlot = (S.puEditSlot === targetSlot) ? 0 : targetSlot;

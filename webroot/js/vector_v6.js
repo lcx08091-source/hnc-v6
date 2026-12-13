@@ -1051,6 +1051,9 @@ function v6PushStreamEvent(evObj) {
 function v6DataplaneTierZh(tier) {
   var s = String(tier || '').trim();
   if (!s) return '';
+  if (s === 'tier1_ebpf_edt') return 'eBPF / EDT';
+  if (s === 'tier2_native_netlink') return '原生 Netlink';
+  if (s === 'tier3_atomic_batch') return 'tc 批处理';
   if (/tier[_-]?a|ebpf/i.test(s)) return 'Tier-A eBPF';
   if (/tier[_-]?b|native|netlink/i.test(s)) return 'Tier-B 原生队列';
   if (/tier[_-]?c|compat|shell/i.test(s)) return 'Tier-C 兼容队列';
@@ -2101,7 +2104,7 @@ function v6HeroHeadlineInfo() {
 function v6BulkheadHumanHtml(wantVerdict) {
   var dpTierTxt = v6DataplaneTierZh(V6.express && V6.express.tier);
   var map = [
-    ['dataplane', '流量限速引擎' + (dpTierTxt ? '（' + dpTierTxt + '）' : '')],
+    ['dataplane', '流量限速引擎' + (dpTierTxt ? '（探测能力 · ' + dpTierTxt + '）' : '')],
     ['dpi_shm', '应用识别引擎'],
     ['android_bridge', '系统热点桥接'],
     ['storage', '规则配置存储']
@@ -2392,14 +2395,14 @@ function v6RenderExpressCardHtml() {
       '</div>' +
       v6RenderLatencyCompareHtml() +
       '<details class="v6-adv-fold" data-v6-fold="exp"' + (V6.advOpen.exp ? ' open' : '') + '>' +
-        '<summary><span>底层队列与调度详情</span><span class="v6-adv-r"><span>' + (ex.active ? '护航生效中' : '闲时全速') + (tierHuman ? ' · ' + escapeHtml(tierHuman) : '') + '</span><span class="v6-adv-chev">' + v6Svg('chev') + '</span></span></summary>' +
+        '<summary><span>底层队列与调度详情</span><span class="v6-adv-r"><span>' + (ex.active ? '护航生效中' : '闲时全速') + (tierHuman ? ' · 探测能力 ' + escapeHtml(tierHuman) : '') + '</span><span class="v6-adv-chev">' + v6Svg('chev') + '</span></span></summary>' +
         '<div class="v6-adv-body">' +
           '<div class="v6-kpi-row">' +
             '<div class="v6-kpi is-ok"><span>优先设备数</span><b>' + v6UniqueEscortCount(ex) + '<small>台</small></b></div>' +
             '<div class="v6-kpi is-acc"><span>护航时后台上限</span><b>' + (ex.active ? ex.bg_ceil_pct : ex.configured_bg_ceil_pct) + '<small>%</small></b></div>' +
             '<div class="v6-kpi"><span>累计自动介入</span><b>' + num(ex.transitions) + '<small>次</small></b></div>' +
           '</div>' +
-          '<div class="note" style="margin:0">' + (tierHuman ? ('数据面档位：' + escapeHtml(tierHuman) + ' · ') : '') + '队列算法：' + qdiscHuman + (ex.cooldown_remaining_sec > 0 ? (' · 对局结束平稳过渡剩余 ' + ex.cooldown_remaining_sec + ' 秒') : ' · P2P 多节点下载自动排除防误判') + '</div>' +
+          '<div class="note" style="margin:0">' + (tierHuman ? ('探测能力 · ' + escapeHtml(tierHuman) + ' · ') : '') + '队列算法：' + qdiscHuman + (ex.cooldown_remaining_sec > 0 ? (' · 对局结束平稳过渡剩余 ' + ex.cooldown_remaining_sec + ' 秒') : ' · P2P 多节点下载自动排除防误判') + '</div>' +
         '</div>' +
       '</details>' +
     '</div>' +

@@ -424,24 +424,39 @@ function aqmRowHtml(c) {
     '<div style="margin-top:8px">' + seg('aqm-mode', [['auto', '自动'], ['on', '开'], ['off', '关']], mode, 'small') + '</div><div class="note" style="margin-top:6px">' + esc(desc) + '</div></span>' + val(eff ? '开 · ' + esc(ch ? QD_T[ch] || ch : sqmLabel()) : '关', eff ? 'ok' : '') + '</div>';
 }
 /* v5.38.0: 上游 5G 信号波动自适应总带宽 (CAKE/HTB Autorate) + 随机 MAC 全栈护栏 */
+function shaperObservationText(obs) {
+  if (!obs) return '暂无全局整形下发记录';
+  var capability = obs.tier && typeof v6DataplaneTierZh === 'function' ? '探测能力 ' + v6DataplaneTierZh(obs.tier) + ' · ' : '';
+  var backend = { netlink_htb: 'Netlink HTB', tc_batch: 'tc 批处理', tc_shell: 'tc 脚本' }[obs.backend];
+  var status = { applied: '指令已下发', verified: '规则已核验', partial: '仅部分完成', failed: '下发失败', pending_sync: '待同步' }[obs.status];
+  if (!status && !backend) return capability + '暂无全局整形下发记录';
+  var speed = function (v) { return Number.isFinite(v) && v >= 0 ? v === 0 ? '不限' : String(v / 1000) : '—'; };
+  var target = obs.down != null || obs.up != null ? ' · 目标 ↓' + speed(obs.down) + ' / ↑' + speed(obs.up) + ' Mbps' : '';
+  return capability + '最近整形 · ' + (backend ? backend + ' · ' : '') + (status || '结果待核验') + target;
+}
+function paintShaperObservation() {
+  if (S.page !== 'settings') return;
+  var note = $('#gs-observation');
+  if (note) note.textContent = shaperObservationText(S.shaper);
+}
 function autorateFoldHtml(c) {
   var ar = c.autorate || S.autorate || {};
   var on = ar.enabled === true;
-  var stMap = { active: '动态巡航中', backoff: '拥塞退避压制中', sleeping: '空闲零唤醒休眠', disabled: '未启用' };
-  var stTxt = stMap[ar.state] || (on ? '监控中' : '未启用');
+  var stMap = { active: '动态巡航中', backoff: '拥塞退避压制中', sleeping: '空闲待机', disabled: '未启用' };
+  var stTxt = stMap[ar.state] || (on ? '已配置，等待状态' : '未启用');
   var rttTxt = on && num(ar.rtt_ms) > 0
-    ? '当前上限 ↓' + num(ar.cur_down_mbps, 120) + ' / ↑' + num(ar.cur_up_mbps, 35) + ' Mbps · 蜂窝 RTT ' + num(ar.rtt_ms) + 'ms (基线 ' + num(ar.base_rtt_ms) + 'ms, Δ' + num(ar.delta_rtt_ms) + 'ms)'
-    : (on ? '等待热点活跃流量触发探测（无流量时自动休眠 0 耗电）' : '实时探测 5G/蜂窝基站排队延迟(Bufferbloat)，信号变弱时自动收紧 HTB/CAKE 总上限，空闲时退回峰值');
+    ? '自适应目标 ↓' + (num(ar.cur_down_mbps) || '—') + ' / ↑' + (num(ar.cur_up_mbps) || '—') + ' Mbps · 蜂窝 RTT ' + num(ar.rtt_ms) + 'ms (基线 ' + num(ar.base_rtt_ms) + 'ms, Δ' + num(ar.delta_rtt_ms) + 'ms)'
+    : (on ? '等待热点流量触发探测' : '通过蜂窝网络 RTT 变化调整热点整形目标');
   var body = '<div class="ar-pill"><span class="breathe' + (on && ar.state !== 'sleeping' ? '' : ' off') + '"></span><span><b>' + esc(stTxt) + '</b> · ' + esc(rttTxt) + '</span></div>' +
-    '<div class="grid2"><label class="field">下行保底' + inp('ar-dmin', num(ar.down_min_mbps, 24), 'Mbps', 'type="number" min="1" max="2000" step="1"') + '</label>' +
-    '<label class="field">下行峰值' + inp('ar-dmax', num(ar.down_max_mbps, 320), 'Mbps', 'type="number" min="2" max="2000" step="1"') + '</label></div>' +
-    '<div class="grid2"><label class="field">上行保底' + inp('ar-umin', num(ar.up_min_mbps, 8), 'Mbps', 'type="number" min="1" max="1000" step="1"') + '</label>' +
-    '<label class="field">上行峰值' + inp('ar-umax', num(ar.up_max_mbps, 80), 'Mbps', 'type="number" min="2" max="1000" step="1"') + '</label></div>' +
-    '<label class="field">拥塞退避 RTT 膨胀阈值 (ΔRTT)' + inp('ar-delta', num(ar.rtt_delta_ms, 25), 'ms', 'type="number" min="8" max="200" step="1"') + '</label>' +
-    '<div class="note">直绑上游 <span class="mono">rmnet_data* / ccmni*</span> 蜂窝口做轻量 TCP 握手测距：ΔRTT 超过阈值即刻乘性回退吸收基站排队抖动，无连接活跃时彻底挂起零耗电。</div>' +
+    '<div class="grid2"><label class="field">下行保底' + inp('ar-dmin', num(ar.down_min_mbps, 24), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label>' +
+    '<label class="field">下行峰值' + inp('ar-dmax', num(ar.down_max_mbps, 320), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label></div>' +
+    '<div class="grid2"><label class="field">上行保底' + inp('ar-umin', num(ar.up_min_mbps, 8), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label>' +
+    '<label class="field">上行峰值' + inp('ar-umax', num(ar.up_max_mbps, 80), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label></div>' +
+    '<label class="field">拥塞退避 RTT 膨胀阈值 (ΔRTT)' + inp('ar-delta', num(ar.rtt_delta_ms, 25), 'ms', 'type="number" min="5" max="250" step="any"') + '</label>' +
+    '<div class="note">开启后保留静态基准，按更严格的上限执行。自适应控制最低目标为下行 5、上行 2 Mbps。</div>' +
     '<button class="btn pri press" data-act="ar-save"' + (htbOk() ? '' : ' disabled') + '>保存自适应带宽策略</button>';
   return sFold('autorate', ['blue', 'gauge'], '上游 5G 信号自适应总带宽', on ? stTxt + (num(ar.cur_down_mbps) ? ' · ↓' + num(ar.cur_down_mbps) + '/↑' + num(ar.cur_up_mbps) + 'M' : '') : '随 5G 基站信号波动动态伸缩热点总带宽上限',
-    body, toggle(on, 'data-set="autorate" aria-label="5G 自适应总带宽"' + (htbOk() ? '' : ' disabled')));
+    body, toggle(on, 'data-set="autorate" aria-label="5G 自适应总带宽"' + (on || htbOk() ? '' : ' disabled')));
 }
 function rmacPolicyHtml(c) {
   var rp = (c && c.rmac_policy) || {};
@@ -563,10 +578,11 @@ function renderSettings(anim1) {
     sFold('aa', ['red', 'heart'], '异常流量检测', '当前小时超过 7 日同时段均值 × 阈值时提醒',
       '<div class="grid2"><label class="field">倍数阈值' + inp('aa-ratio', an.ratio_threshold || 3, '倍', 'type="number" min="1.1" step="0.1"') + '</label><label class="field">最低量' + inp('aa-mb', an.min_bytes ? Math.round(an.min_bytes / 1048576) : 50, 'MB') + '</label></div><button class="btn pri press" data-act="aa-save">保存</button>',
       toggle(an.enabled, 'data-set="aa" aria-label="异常流量检测"'))]);
-  groups.push(['全局带宽整形', autorateFoldHtml(c) + sFold('gs', ['purple', 'layers'], '固定总带宽整形（静态上限）', '适用于 Wi-Fi 中继或信号恒定场景；开启固定上限会自动停用 5G 自适应',
-    '<div class="grid2"><label class="field">下行上限' + inp('gs-down', rateToMbps(c.global_shaper_down), 'Mbps', 'type="number" min="0" step="0.1"') + '</label><label class="field">上行上限' + inp('gs-up', rateToMbps(c.global_shaper_up), 'Mbps', 'type="number" min="0" step="0.1"') + '</label></div>' +
-    '<div class="note">填宽带/流量套餐实测速度的 85~90%。当前队列：' + sqmLabel() + (htbOk() ? '' : ' · <b>内核不支持 HTB，无法启用</b>') + '</div><button class="btn pri press" data-act="gs-apply">应用</button>',
-    toggle(gsOn, 'data-set="gs" aria-label="全局带宽整形"' + (htbOk() ? '' : ' disabled'))) + aqmRowHtml(c)]);
+  groups.push(['全局带宽整形', autorateFoldHtml(c) + sFold('gs', ['purple', 'layers'], '固定总带宽整形（静态上限）', '点「应用」更新静态上限并停用 5G 自适应',
+    '<div class="grid2"><label class="field">下行上限' + inp('gs-down', rateToMbps(c.global_shaper_down), 'Mbps', 'type="number" min="0" max="10485.76" step="0.001"') + '</label><label class="field">上行上限' + inp('gs-up', rateToMbps(c.global_shaper_up), 'Mbps', 'type="number" min="0" max="10485.76" step="0.001"') + '</label></div>' +
+    '<div class="note" id="gs-observation">' + esc(shaperObservationText(S.shaper)) + '</div>' +
+    '<div class="note">留空或 0 表示该方向不限。目标与规则状态不代表实测吞吐。' + (htbOk() ? '' : ' · <b>内核不支持 HTB，无法启用</b>') + '</div><button class="btn pri press" data-act="gs-apply"' + (htbOk() ? '' : ' disabled') + '>应用</button>',
+    toggle(gsOn, 'data-set="gs" aria-label="全局带宽整形"' + (gsOn || htbOk() ? '' : ' disabled'))) + aqmRowHtml(c)]);
   var fx = c.flywheel_exclude_user || [];
   groups.push(['飞轮排除名单', sFold('fw', ['cyan', 'shield'], '不参与规则学习的应用', 'VPN / 代理会代理别的应用流量，排除后不污染规则 · ' + fx.length + ' 个',
     '<div class="chips">' + (fx.length ? fx.map(function (p) { return '<span class="chip">' + esc(p) + '<button class="linkish danger" data-fw-del="' + esc(p) + '" aria-label="移除">×</button></span>'; }).join('') : '<span class="note">还没有手动排除的应用（内置名单已包含常见 VPN / 代理）</span>') + '</div>' +
@@ -736,8 +752,8 @@ function renderSettings(anim1) {
       '<span class="badge b-pur">智能识别</span>',
       gMap['应用识别'] || ''),
     scard('scard-qos', ['cyan', 'layers'], '5G 自适应整形与全局队列',
-      ((c.autorate && c.autorate.enabled) ? '5G Autorate 动态巡航中' : gsOn ? '静态下行 ' + (rateToMbps(c.global_shaper_down) || '∞') + ' Mbps' : '未启用全局限速') + ' · 默认队列 AQM（' + sqmLabel() + '）',
-      '<span class="badge ' + ((gsOn || (c.autorate && c.autorate.enabled)) ? 'b-ok' : 'b-gray') + '">' + ((c.autorate && c.autorate.enabled) ? '5G 自适应' : gsOn ? '静态整形' : '按设备') + '</span>',
+      ((c.autorate && c.autorate.enabled) ? (gsOn ? '自适应与静态上限均已配置' : '已配置自适应控制') : gsOn ? '静态下行目标 ' + (rateToMbps(c.global_shaper_down) || '∞') + ' Mbps' : '未启用全局限速') + ' · 默认队列 AQM（' + sqmLabel() + '）',
+      '<span class="badge ' + ((gsOn || (c.autorate && c.autorate.enabled)) ? 'b-acc' : 'b-gray') + '">' + ((c.autorate && c.autorate.enabled) ? '5G 自适应' : gsOn ? '静态整形' : '按设备') + '</span>',
       gMap['全局带宽整形'] || ''),
     scard('scard-guard', ['orange', 'rocket'], '硬件加速兜底',
       esc(ogS),
@@ -1290,24 +1306,12 @@ function setToggleCfg(kind, el) {
     case 'ud': run(api.action('alert_config_set', udParams(on)).then(done()).then(reloadAlertCfg)); return;
     case 'aq': run(api.action('alert_config_set', { section: 'monthly_quota', enabled: String(on), limit_gb: String(num($('#aq-gb') && $('#aq-gb').value, 10)), warn_pct: String(Math.round(num($('#aq-pct') && $('#aq-pct').value, 80))) }).then(done()).then(reloadAlertCfg)); return;
     case 'aa': run(api.action('alert_config_set', { section: 'anomaly_traffic', enabled: String(on), ratio: String(num($('#aa-ratio') && $('#aa-ratio').value, 3)), min_mb: String(Math.round(num($('#aa-mb') && $('#aa-mb').value, 50))) }).then(done()).then(reloadAlertCfg)); return;
-    case 'autorate':
-      var hadStaticGs = !!(on && S.cfg && S.cfg.global_shaper_enabled === true);
-      var arPre = hadStaticGs ? api.action('global_shaper_set', { enabled: false }) : Promise.resolve();
-      run(arPre.then(function () {
-        return api.action('autorate_set', {
-          autorate_enabled: String(on),
-          down_min_mbps: String(num($('#ar-dmin') && $('#ar-dmin').value, 24)),
-          down_max_mbps: String(num($('#ar-dmax') && $('#ar-dmax').value, 320)),
-          up_min_mbps: String(num($('#ar-umin') && $('#ar-umin').value, 8)),
-          up_max_mbps: String(num($('#ar-umax') && $('#ar-umax').value, 80)),
-          rtt_delta_ms: String(num($('#ar-delta') && $('#ar-delta').value, 25))
-        });
-      }).then(done(on ? (hadStaticGs ? '5G 自适应总带宽已开启（已自动关闭旧静态总限速）' : '5G 自适应总带宽已开启') : '5G 自适应总带宽已关闭')).then(function () { if (S.page === 'settings') renderSettings(false); })); return;
+    case 'autorate': applyBandwidth(el, true, on); return;
     case 'client-iso':
       run(api.action('client_isolation_set', { enabled: String(on) }).then(done(on ? '热点客户端互访隔离已开启' : '热点客户端互访隔离已关闭')).then(function () { if (S.page === 'settings') renderSettings(false); })); return;
     case 'gs':
       if (on) { var gw = el.closest('[data-foldkey]'); if (gw && !gw.classList.contains('open')) foldToggle(gw, 'gs'); el.setAttribute('aria-checked', 'false'); toast('填好上限后点「应用」启用'); return; }
-      run(api.action('global_shaper_set', { enabled: false }).then(done('全局带宽整形已关闭')).then(function () { if (S.page === 'settings') renderSettings(false); })); return;
+      applyBandwidth(el, false, false); return;
     case 'remote': run(api.action('remote_enabled_set', { enabled: String(on) }).then(function (r) { toast(on ? '远程访问已开启 · 约 1 分钟内可访问' : '远程访问已关闭 · 约 1 分钟内 :8443 关闭'); return loadConfig(); })).then(function () { if (S.page === 'settings') renderSettings(false); }); return;
     case 'appshared': run(api.action('app_limit_shared_ips_set', { enabled: String(on) }).then(function () { S.appLimitShared = on; toast(on ? '已包含共享 IP · 共用同一云服务器的其他应用也可能一并被限速' : '已恢复默认：跳过与其他应用共用的服务器 IP，避免误伤'); return loadAppLimits(); })); return;
     case 'certprobe': run(api.action('discover_cert_probe_set', { enabled: String(on) }).then(done())); return;
@@ -1349,12 +1353,72 @@ function hsSave() {
   if (ssid) p.ssid = ssid; if (pass) p.password = pass; if (delay) p.delay_sec = String(Math.round(num(delay)));
   return api.action('hotspot_save', p).then(function () { $('#hs-pass').value = ''; toast('热点配置已保存'); return loadConfig(); }).catch(function (e) { toast(errText(e), 'err'); });
 }
-function gsApply(btn) {
-  var d = num($('#gs-down').value), u = num($('#gs-up').value);
-  if (!(d > 0) && !(u > 0)) { toast('至少填一个方向的上限', 'err'); return; }
-  var p = { enabled: 'true', autorate_enabled: 'false' }; if (d > 0) p.rate_down = fmtRate(d); if (u > 0) p.rate_up = fmtRate(u);
-  busyWhile(btn, api.action('global_shaper_set', p)).then(function (r) { toast('全局带宽整形已启用' + (r.detail ? ' · ' + String(r.detail).slice(0, 60) : '')); return loadConfig(); }).then(function () { if (S.page === 'settings') renderSettings(false); }).catch(function (e) { toast(errText(e), 'err'); });
+function bandwidthParams(auto, enabled) {
+  if (!enabled) return auto ? { autorate_enabled: 'false' } : { enabled: 'false' };
+  if (!htbOk()) throw new Error('当前内核不支持 HTB，无法开启整形');
+  var down, up, issue;
+  if (!auto) {
+    down = fieldNumber($('#gs-down')); up = fieldNumber($('#gs-up'));
+    issue = rateIssue(down, up, 'global');
+    if (issue) throw new Error(issue);
+    if (!down && !up) throw new Error('至少填一个方向的上限');
+    if (!down && up && cap('uplink_supported') === false) throw new Error('当前设备不支持仅上行全局整形');
+    var p = { enabled: 'true', autorate_enabled: 'false' };
+    if (down > 0) p.rate_down = fmtRate(down);
+    if (up > 0) p.rate_up = fmtRate(up);
+    return p;
+  }
+  down = fieldNumber($('#ar-dmin')); up = fieldNumber($('#ar-umin'));
+  var dMax = fieldNumber($('#ar-dmax')), uMax = fieldNumber($('#ar-umax')), delta = fieldNumber($('#ar-delta'));
+  if (![down, up, dMax, uMax].every(function (v) { return v >= 1 && v <= 10000; })) throw new Error('自适应带宽应为 1 到 10000 Mbps');
+  issue = rateIssue(down, up, 'global') || rateIssue(dMax, uMax, 'global');
+  if (issue) throw new Error(issue);
+  if (dMax < down || uMax < up) throw new Error('峰值带宽不能低于保底带宽');
+  if (!(delta >= 5 && delta <= 250)) throw new Error('RTT 阈值应为 5 到 250 ms');
+  // 自适应是仲裁器输入。保存与开关共用一条写请求，避免先关掉用户静态基准。
+  return { autorate_enabled: 'true', down_min_mbps: down, down_max_mbps: dMax, up_min_mbps: up, up_max_mbps: uMax, rtt_delta_ms: delta };
 }
+var bandwidthBusy = false;
+function applyBandwidth(btn, auto, enabled) {
+  var syncSwitch = function () {
+    if (btn.hasAttribute('aria-checked')) btn.setAttribute('aria-checked', String(auto ? !!(S.cfg.autorate && S.cfg.autorate.enabled) : !!S.cfg.global_shaper_enabled));
+  };
+  if (bandwidthBusy) { syncSwitch(); toast('带宽设置正在提交', 'warn'); return; }
+  var p;
+  try { p = bandwidthParams(auto, enabled); } catch (e) { syncSwitch(); toast(errText(e), 'err'); return; }
+  var label = auto ? '自适应整形' : '静态整形';
+  var acknowledge = enabled ? acknowledgeInputs(btn.closest('[data-foldkey]')) : null;
+  var msg, tone;
+  bandwidthBusy = true;
+  var pending = api.action(auto ? 'autorate_set' : 'global_shaper_set', p).then(function (r) {
+    var outcome = controlOutcome(r, !!(enabled && (auto || p.rate_down)), !!(enabled && (auto || p.rate_up)), cap('uplink_supported') !== false);
+    if (acknowledge) acknowledge(outcome);
+    msg = controlText(outcome, label);
+    tone = outcome.tone;
+    S.shaper = { tier: S.shaper && S.shaper.tier, status: r.status || '' };
+  }).catch(function (e) {
+    var partial = e.body && e.body.status === 'partial';
+    msg = label + (partial ? '未完整执行' : '提交失败') + ' · ' + errText(e);
+    tone = 'err';
+    S.shaper = { tier: S.shaper && S.shaper.tier, status: partial ? 'partial' : '' };
+  }).then(function () {
+    // 部分成功甚至返回错误时也可能已写入配置。读取真实值，不靠切回开关推测状态。
+    return loadConfig().catch(function () {
+      if (!tone) tone = 'warn';
+      msg += ' · 配置刷新失败，请核对开关状态';
+    });
+  });
+  return busyWhile(btn, pending).then(function () {
+    bandwidthBusy = false;
+    syncSwitch();
+    if (S.page === 'settings') renderSettings(false);
+    toast(msg, tone || undefined);
+  }, function (e) {
+    bandwidthBusy = false;
+    syncSwitch(); toast(errText(e), 'err');
+  });
+}
+function gsApply(btn) { return applyBandwidth(btn, false, true); }
 function exportRulesJson() {
   return api.get('/api/rules_export', null, { timeout: 10000 }).then(function (r) {
     var txt = JSON.stringify(r.rules || r, null, 2);

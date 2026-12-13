@@ -448,7 +448,7 @@ cases['policy-observation'] = function () {
   assert(c.effLine(d).includes('仍保持断网') && c.effLine(d).includes('规则读回 · 断网'), '阻断待解除必须明说');
   const saved = c.shapeOf(); d.eff.observed = { blocked: false, down_mbps: 0.125 };
   assert(saved !== c.shapeOf(), '规则观察变化需要重绘');
-  assert(c.queueConflict(d, 'sqm') && c.queueConflict(d, 'app'), '弱网互斥');
+  assert(!c.queueConflict(d, 'sqm') && c.queueConflict(d, 'app'), '弱网期间 SQM 可暂存，应用队列互斥');
   d.hasDelay = false; d.sqm = true;
   assert(c.queueConflict(d, 'appqos') && c.queueConflict(d, 'app'), '单设备低延迟与应用队列互斥');
   d.sqm = false; S.appLimits.push({ mac: 'A', down_mbps: 1 });
@@ -469,6 +469,21 @@ cases['restore-warnings'] = async function () {
   assert(!(await restore()) && rec[1][1] === 'err', '缺少实际恢复数不能宣称成功');
   result = { ok: true, restored_count: 2, dataplane_reloaded: true };
   assert(await restore() && !vault.lastWarning && rec[2][0].includes('2 项'), '按实际恢复数展示，成功后移除旧告警');
+};
+
+cases['shaper-capability-and-actual'] = function () {
+  const S = {};
+  const h = load(js('core'), ['applyShaperObservation'], { S });
+  const v = load(js('vector_v6'), ['v6DataplaneTierZh']);
+  const view = load(js('settings'), ['shaperObservationText'], v);
+  h.applyShaperObservation({ active_tier: 'tier1_ebpf_edt', shaper_backend: 'tc_shell', shaper_status: 'partial', global_down_kbps: 1001, global_up_kbps: 0 });
+  let text = view.shaperObservationText(S.shaper);
+  assert(text.includes('探测能力') && text.includes('tc 脚本') && text.includes('部分') && text.includes('1.001') && !text.includes('实测'), '能力与下发方式混淆 ' + text);
+  h.applyShaperObservation({ active_tier: 'tier3_atomic_batch', shaper_status: 'pending_sync' });
+  text = view.shaperObservationText(S.shaper);
+  assert(text.includes('批处理') && text.includes('待同步') && !text.includes('tc 脚本') && !text.includes('不限'), '不得保留旧执行器或虚构目标 ' + text);
+  h.applyShaperObservation({ active_tier: 'tier2_native_netlink' });
+  assert(view.shaperObservationText(S.shaper).includes('暂无'), '能力探测不能充当实际下发信息');
 };
 
 async function main() {
