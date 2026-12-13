@@ -1915,6 +1915,10 @@ document.addEventListener('click', function (e) {
     var ta = q.getAttribute('data-act');
     if (q.hasAttribute('data-set')) { setToggleCfg(q.getAttribute('data-set'), q); return; }
     if (q.hasAttribute('data-selftog')) { selfToggle(q, q.getAttribute('data-selftog')); return; }
+    if (q.getAttribute('data-local') === 'rmac-auto') {
+      var wasAuto = q.getAttribute('data-rmac-base') === 'true';
+      S.rmacAutoDraft = nv === wasAuto ? null : { value: nv, base: wasAuto };
+    }
     if (q.hasAttribute('data-local')) return;   // 表单内开关, 点「保存」才提交
     if (ta === 'wl-mode') { setWhitelistMode(nv, q); return; }
     if (!tc.d) return;
@@ -2195,13 +2199,7 @@ document.addEventListener('click', function (e) {
       S.appsSub = 'rules'; closeSheet(); go('apps'); renderApps(false); break;
     case 'go-dpi-studio':
       S.aseg = 'dpi'; closeSheet(); go('stats'); renderStats(false); break;
-    case 'rmac-save':
-      var rAuto = $('#rmac-auto') && $('#rmac-auto').getAttribute('aria-checked') === 'true';
-      busyWhile(a, api.action('rmac_policy_set', {
-        auto_inherit: String(rAuto),
-        auto_inherit_score: String(clamp(Math.round(num($('#rmac-score').value, 85)), 65, 100)),
-        ephemeral_gc_minutes: String(clamp(Math.round(num($('#rmac-gc').value, 30)), 5, 1440))
-      })).then(function () { toast('随机 MAC 无感继承策略已保存'); return Promise.all([loadConfig(), loadDevices().catch(function () {})]); }).then(function () { renderSettings(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
+    case 'rmac-save': saveRMACChange(a); break;
     case 'aa-save': saveAlertSetting(a, 'aa', true); break;
     case 'gs-apply': gsApply(a); break;
     case 'sched-save': busyWhile(a, hsSaveSchedule()); break;
