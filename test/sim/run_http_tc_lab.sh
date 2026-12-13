@@ -88,7 +88,23 @@ for cmd in iptables ip6tables; do
     "$cmd" -A FORWARD -j HNC_CTRL_FOREIGN
 done
 export HNC_HTTP_LAB=1
-/lab.test -test.v -test.run '^TestHTTPTCKernel$' -test.timeout 7m
+case "${HNC_EXPRESS_LAB:-}" in
+    '') /lab.test -test.v -test.run '^TestHTTPTCKernel$' -test.timeout 7m ;;
+    voice)
+        # 使用单独的干净来宾，等待真实采样窗口与完整的 60 秒冷却。
+        /lab.test -test.v -test.run '^TestExpressAutoKernel620$' -test.timeout 3m | tee /tmp/express-lab.log
+        grep -q '^--- PASS: TestExpressAutoKernel620 (' /tmp/express-lab.log
+        # 护航结束只撤回自己的打标。和完整 HTTP 场景不同，此处未调用 cleanup_rules。
+        # 验证基础转发规则仍在，再由它们原来的所有者清理。
+        for cmd in iptables ip6tables; do
+            [[ $("$cmd" -t mangle -S | grep -Fxc -- '-A FORWARD -j HNC_MARK') == 1 ]]
+            [[ $("$cmd" -S | grep -Fxc -- '-A FORWARD -j HNC_CTRL') == 1 ]]
+        done
+        sh "$HNC_DIR/bin/iptables_manager.sh" cleanup wlan2
+        sh "$HNC_DIR/bin/iptables_manager.sh" cleanup wlan2
+        ;;
+    *) echo 'Unknown HNC_EXPRESS_LAB mode' >&2; exit 64 ;;
+esac
 sh "$HNC_DIR/bin/tc_manager.sh" cleanup wlan2
 sh "$HNC_DIR/bin/tc_manager.sh" cleanup wlan2
 if tc qdisc show dev wlan2 | grep -q 'htb 1:'; then echo 'HTB root survived cleanup'; exit 1; fi

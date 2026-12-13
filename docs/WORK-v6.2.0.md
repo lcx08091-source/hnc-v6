@@ -17,6 +17,14 @@
 
 `daemon/hnc_httpd` 中按旧版发布提交分别构建 Linux 辅助程序。运行 `python3 -Bu test/fixtures/upgrade620.py /绝对路径/当前助手 --via-rc1 /绝对路径/RC1助手 --via-rc2 /绝对路径/RC2助手`，还可单用 `--from-rc2` 复测直接升级。测试从 Git 读取历史，需包含对应提交。候选阶段只切换 Dev，不改正式清单，也不扩大采集范围。
 
+### RC3 连接计量和自动护航复核
+
+- `4f9c0b9` 首轮完整的后端常规、竞态检查都发现 `TestIdentAPIShapes` 仍使用 1970 年的设备时间，且只注入了无采样身份的推断。`95f41ec` 保留原有在线及历史用量断言，并覆盖过期、换代、无采样后不泄露旧地址和计数。
+- 以下内核夹具只在不接外部网卡、无宿主目录挂载的专用 QEMU 来宾执行。内核启动参数须含 `rdinit=/init hnc_tc_lab=1`，准备独立的 `/data/local/hnc`、`/src/bin`、`/src/test/sim`，工具依赖同 [RC1 隔离试验](VALIDATION-v6.2.0-rc.1.md)。从 `daemon/hnc_httpd` 编译 `CGO_ENABLED=0 go test -tags hnc_kernel_vm -c -o /临时目录/lab.test .`，只将产物放到来宾的 `/lab.test`。脚本会在来宾内部另建网络命名空间。切勿在宿主或手机上执行。
+- 在独立来宾运行 `HNC_CONNTRACK_LAB=udp /bin/bash /src/test/sim/run_conntrack_lab.sh`。核对 6 条连接、所有可用来源、收发与字节、创建和销毁事件以及 `CONNTRACK_LAB_OK=1`。截断仅作用于接收后的内存副本。
+- 在新来宾运行 `HNC_EXPRESS_LAB=voice /bin/bash /src/test/sim/run_http_tc_lab.sh`。锁和熄屏活动标记由夹具提供。两个隔离终端双向收发 UDP，不轮询设备页。应观察到护航与冷却阶段背景队列上限为 85%，冷却结束后恢复 100%，手工检查 `VOICE_AUTOMATIC_VERIFIED` 与最后的 `HTTP_TC_LAB_OK=1`。上限来自内核队列读回，实际转发字节另计。默认不传 `HNC_EXPRESS_LAB` 时仍执行完整的双向整形、弱网和清理场景。
+- 新护航夹具初次通过了冷却及内核读回，但遗漏了全套 HTTP 测试末尾对基础防火墙的清理。已补查护航退出前后的双栈入口和基础规则仍在，再让原有脚本重复清理，保留外部同名前缀链检查。
+
 上一候选 [v6.2.0-rc.2](https://github.com/lcx08091-source/hnc-v6/releases/tag/v6.2.0-rc.2)，版本码 `6019302`。正式通道仍为 v6.1.1。见 [RC2 验收记录](VALIDATION-v6.2.0-rc.2.md)、[真机步骤](ANDROID-v6.2.0.md)、[待填写的验收表](HNC-v6.2.0-rc.2-Android.xlsx) 和 [RC1 基线](VALIDATION-v6.2.0-rc.1.md)。
 
 ## RC2 交付检查点
