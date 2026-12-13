@@ -5,7 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,14 +29,39 @@ func (a blackboxApp) covers(r rateOut, now time.Time) bool {
 	return min(a.down/8, rx)+min(a.up/8, tx) > (rx+tx)/2
 }
 
-// 200ms 飞行记录复用同一轮连接表的计算结果。任一输入文件被替换即失效。
-type blackboxAppSnapshot struct {
-	at                           time.Time
-	devices, dpi, flows, hotspot os.FileInfo
-	apps                         map[string]blackboxApp
+// 不同应用可以占用同一设备的两个方向。等到确定突刺原因后再选择应用。
+type blackboxLeaders struct{ up, down blackboxApp }
+
+func (in BlackboxTickInput) selectBlackboxApp(device *BlackboxDeviceSample, cause string) {
+	snap := in.appEvidence
+	if snap == nil {
+		return
+	}
+	at := in.rateSamples[device.MAC].ts
+	if at.Before(snap.start) || at.After(in.Now) {
+		return
+	}
+	leaders := snap.apps[device.MAC]
+	app, rate := leaders.down, rateOut{rxBps: device.RxBps}
+	if cause == BlackboxDimUplinkSaturated || cause != BlackboxDimDeviceHog && device.TxBps > device.RxBps {
+		app, rate = leaders.up, rateOut{txBps: device.TxBps}
+	}
+	if app.covers(rate, in.Now) {
+		device.ActiveAppID, device.ActiveAppName = app.id, app.name
+	}
 }
 
-func (s *server) blackboxCurrentApps(now time.Time, devices os.FileInfo) map[string]blackboxApp {
+// 200ms 飞行记录复用同一轮连接表的计算结果。单独按握手文件身份复用解码结果，
+// 包括格式错误的文件，避免在没有新握手时反复解析整个环形日志。
+type blackboxAppSnapshot struct {
+	start, at                    time.Time
+	ownersUntil                  int64
+	devices, dpi, flows, hotspot os.FileInfo
+	log                          *fpFlowFile
+	apps                         map[string]blackboxLeaders
+}
+
+func (s *server) blackboxCurrentApps(now time.Time, devices os.FileInfo, devs map[string]any) *blackboxAppSnapshot {
 	// 只借用其他消费者已经发布的只读快照。不能从采样线程触发
 	// conntrack 扫描、打开计数开关，或等待正在进行的内核读操作。
 	if !ctState.mu.TryLock() {
@@ -45,7 +70,7 @@ func (s *server) blackboxCurrentApps(now time.Time, devices os.FileInfo) map[str
 	sn := ctState.snap
 	ctState.mu.Unlock()
 	if sn == nil || !sn.readable || !sn.acct || sn.partial || sn.err != "" || len(sn.entries) == 0 ||
-		now.Before(sn.at) || now.Sub(sn.at) >= conntrackEffectiveTTL(monoNowNs()) {
+		sn.deltaStart.IsZero() || !sn.deltaStart.Before(sn.at) || now.Before(sn.at) || now.Sub(sn.at) >= conntrackEffectiveTTL(monoNowNs()) {
 		return nil
 	}
 	run := filepath.Join(s.hncDir, "run")
@@ -63,58 +88,117 @@ func (s *server) blackboxCurrentApps(now time.Time, devices os.FileInfo) map[str
 	if err != nil {
 		return nil
 	}
-	if old := globalJitterBlackbox.appSnapshot.Load(); old != nil && old.at.Equal(sn.at) &&
-		sameStatusFile(old.devices, devices) && sameStatusFile(old.dpi, dpi) &&
-		sameStatusFile(old.flows, flows) && sameStatusFile(old.hotspot, hotspot) {
-		return old.apps
+	old := globalJitterBlackbox.appSnapshot.Load()
+	sameLog := old != nil && sameStatusFile(old.flows, flows)
+	if sameLog && (old.ownersUntil == 0 || now.Unix() <= old.ownersUntil) && old.at.Equal(sn.at) && old.start.Equal(sn.deltaStart) &&
+		sameStatusFile(old.devices, devices) && sameStatusFile(old.dpi, dpi) && sameStatusFile(old.hotspot, hotspot) {
+		if len(old.apps) == 0 {
+			return nil
+		}
+		return old
 	}
-	state := readLiveHotspotState(s.hncDir)
-	if state.iface == "" || state.iface != root["interface"] {
-		return nil
+	next := &blackboxAppSnapshot{at: sn.at, start: sn.deltaStart, devices: devices, dpi: dpi, flows: flows, hotspot: hotspot}
+	if sameLog {
+		next.log = old.log
+	} else {
+		b, _, err := readRegularSnapshot(path, flows, fpFlowsMaxBytes)
+		if err != nil {
+			return nil
+		}
+		var file struct {
+			Schema int `json:"schema"`
+			fpFlowFile
+		}
+		if jsonv2.Unmarshal(b, &file, jsonv2.RejectUnknownMembers(true)) == nil && file.Schema == 1 && len(file.Flows) <= 1024 {
+			next.log = &file.fpFlowFile
+		}
 	}
-	b, _, err := readRegularSnapshot(path, flows, fpFlowsMaxBytes)
-	var log struct {
-		Schema int `json:"schema"`
-		fpFlowFile
-	}
-	// 必须使用原始 int64 纳秒代次，禁止通过 float64 截断或忽略未知来源标记。
-	if err != nil || jsonv2.Unmarshal(b, &log, jsonv2.RejectUnknownMembers(true)) != nil || log.Schema != 1 ||
-		log.Boot <= 0 || log.Session/1e9 < log.Boot || log.Session > sn.at.UnixNano() ||
-		log.GeneratedAt < log.Session/1e9 || log.GeneratedAt > now.Unix() || !validFlowSample(log.GeneratedAt, now.Unix()) {
-		return nil
-	}
-	// FlowLog 和 Writer 在同一进程连续创建，两处计时取整可相差一秒。
+	// 即使当前没有命中也保存此次读取结果，文件替换或连接采样更新立即重判。
+	defer globalJitterBlackbox.appSnapshot.Store(next)
+	log := next.log
 	generated, _ := evidenceInteger(root["generated_at"])
-	uptime, ok := evidenceInteger(root["uptime_s"])
-	if !ok || uptime < 0 || generated > now.Unix() || generated-uptime < log.Boot-1 || generated-uptime > log.Boot+1 {
+	// 使用字符串校验纳秒代次。休眠或校时会让 uptime 与墙钟发生偏移。
+	if log == nil || len(log.Flows) == 0 || log.Boot <= 0 || log.Session/1e9 < log.Boot ||
+		root["hotspot_session_ns"] != strconv.FormatInt(log.Session, 10) || log.Session > sn.deltaStart.UnixNano() ||
+		generated > now.Unix() || log.GeneratedAt < log.Session/1e9 || log.GeneratedAt > now.Unix() || !validFlowSample(log.GeneratedAt, now.Unix()) {
 		return nil
 	}
+	if state := readLiveHotspotState(s.hncDir); state.iface == "" || state.iface != root["interface"] {
+		return nil
+	}
+	clients, _ := root["clients"].(map[string]any)
+	owners := blackboxOwners(devs, clients, log.Session/1e9, generated, now.Unix())
+	next.apps = blackboxFlowApps(sn, *log, owners, now)
+	for mac := range next.apps {
+		row, _ := devs[mac].(map[string]any)
+		profile, _ := clients[mac].(map[string]any)
+		seen, _ := evidenceInteger(row["last_seen"])
+		dpiSeen, _ := evidenceInteger(profile["last_seen"])
+		until := min(seen+activityOnlineWindow, dpiSeen+output.ClientIPWindowSec)
+		if next.ownersUntil == 0 || next.ownersUntil > until {
+			next.ownersUntil = until
+		}
+	}
+	return next
+}
 
-	var apps map[string]blackboxApp
-	if len(log.Flows) > 0 {
-		owners := make(map[string]string)
-		clients, _ := root["clients"].(map[string]any)
-		for mac, ips := range s.currentDeviceIPs(now) {
-			// 空地址的累计画像不能由 devices.json 的旧租约补回。
-			profile, _ := clients[mac].(map[string]any)
-			seen, _ := evidenceInteger(profile["last_seen"])
-			if profile["client_mac"] != mac || seen < log.Session/1e9 || seen > generated || !freshDPIObservation(seen, now.Unix()) {
+// 只对比本帧已读取的设备目录和当前 DPI 地址，不在 200ms 采样线程访问 SHM 慢路径。
+// 任一表缺失、离线或多设备声明同一地址，都不用于应用归属。
+func blackboxOwners(devs, clients map[string]any, session, generated, now int64) map[string]string {
+	claims := func(rows map[string]any, isDPI bool) map[string]string {
+		out := make(map[string]string)
+		for k, v := range rows {
+			d, _ := v.(map[string]any)
+			mac := k
+			seen, _ := evidenceInteger(d["last_seen"])
+			if seen < session || !validMAC(mac) || isSimMAC(mac) {
 				continue
 			}
-			others, _ := profile["client_ips"].([]any)
-			for _, ip := range ips {
-				if profile["client_ip"] == ip || slices.Contains(others, any(ip)) {
-					owners[ip] = mac
+			keys := []string{"ip", "ipv6", "ip6", "ips", "client_ips"}
+			if isDPI {
+				if d["client_mac"] != mac || seen > generated || !freshDPIObservation(seen, now) {
+					continue
+				}
+				keys = []string{"client_ip", "client_ips"}
+			} else if d["sim"] == true || !isDeviceEntryOnline(d, asString(d["ip"]), now, false) || (d["mac"] != nil && !strings.EqualFold(asString(d["mac"]), mac)) {
+				continue
+			}
+			add := func(raw any) {
+				ip, err := netip.ParseAddr(asString(raw))
+				if err != nil || !ip.IsGlobalUnicast() || ip.Zone() != "" {
+					return
+				}
+				addr := ip.Unmap().String()
+				if old, ok := out[addr]; ok && old != mac {
+					out[addr] = ""
+				} else {
+					out[addr] = mac
+				}
+			}
+			for _, key := range keys {
+				switch value := d[key].(type) {
+				case string:
+					add(value)
+				case []any:
+					for _, item := range value {
+						add(item)
+					}
 				}
 			}
 		}
-		apps = blackboxFlowApps(sn, log.fpFlowFile, owners, now)
+		return out
 	}
-	globalJitterBlackbox.appSnapshot.Store(&blackboxAppSnapshot{at: sn.at, devices: devices, dpi: dpi, flows: flows, hotspot: hotspot, apps: apps})
-	return apps
+	owners := claims(devs, false)
+	dpi := claims(clients, true)
+	for ip, mac := range owners {
+		if mac == "" || mac != dpi[ip] {
+			delete(owners, ip)
+		}
+	}
+	return owners
 }
 
-func blackboxFlowApps(sn *ctSnapshot, log fpFlowFile, owners map[string]string, now time.Time) map[string]blackboxApp {
+func blackboxFlowApps(sn *ctSnapshot, log fpFlowFile, owners map[string]string, now time.Time) map[string]blackboxLeaders {
 	matches := make(map[string]blackboxApp, len(log.Flows))
 	for _, r := range log.Flows {
 		if owners[r.CIP] == "" {
@@ -127,7 +211,7 @@ func blackboxFlowApps(sn *ctSnapshot, log fpFlowFile, owners map[string]string, 
 		mac := strings.ToLower(r.MAC)
 		if duplicate || !validMAC(mac) || isSimMAC(mac) || owners[r.CIP] != mac ||
 			r.Seq <= 0 || r.Seq > log.Seq || r.Ts < log.Session/1e9 || r.Ts > sn.at.Unix() ||
-			r.Ts > log.GeneratedAt || !validFlowSample(r.Ts, now.Unix()) {
+			r.Ts <= sn.counters[k].after || r.Ts > log.GeneratedAt || !validFlowSample(r.Ts, now.Unix()) {
 			continue
 		}
 		if r.JA4 == "" || r.ECHOuter || output.IsECHBlindOrOuterSNI(r.SNI, false) || !validAppID(r.App) ||
@@ -143,7 +227,7 @@ func blackboxFlowApps(sn *ctSnapshot, log fpFlowFile, owners map[string]string, 
 	if len(matches) == 0 {
 		return nil
 	}
-	totals := make(map[string]float64)
+	totals := make(map[string]struct{ up, down float64 })
 	byMAC := make(map[string]map[string]blackboxApp)
 	for i := range sn.entries {
 		e := &sn.entries[i]
@@ -156,7 +240,10 @@ func blackboxFlowApps(sn *ctSnapshot, log fpFlowFile, owners map[string]string, 
 		if up+down <= 0 {
 			continue
 		}
-		totals[mac] += up + down
+		total := totals[mac]
+		total.up += up
+		total.down += down
+		totals[mac] = total
 		a := matches[k]
 		if a.id == "" || !e.Acct || e.Unrepl {
 			continue
@@ -174,12 +261,19 @@ func blackboxFlowApps(sn *ctSnapshot, log fpFlowFile, owners map[string]string, 
 		byMAC[mac][a.id] = a
 	}
 	// 未识别的连接也占分母。没有唯一占多数的应用就留空。
-	out := make(map[string]blackboxApp)
+	out := make(map[string]blackboxLeaders)
 	for mac, apps := range byMAC {
+		var leaders blackboxLeaders
 		for _, a := range apps {
-			if a.up+a.down > totals[mac]/2 {
-				out[mac] = a
+			if a.up > totals[mac].up/2 {
+				leaders.up = a
 			}
+			if a.down > totals[mac].down/2 {
+				leaders.down = a
+			}
+		}
+		if leaders.up.id != "" || leaders.down.id != "" {
+			out[mac] = leaders
 		}
 	}
 	return out
