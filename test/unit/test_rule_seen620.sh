@@ -40,3 +40,22 @@ seen_check "不可用秒数不会在 mksh 回绕" "${one}9999999999\n" 179000000
 seen_check "半写入缺少换行" "${one}1799990000" 1790000000 reject
 seen_check "悬空软链" link 1790000000 reject
 if command -v mkfifo >/dev/null 2>&1; then seen_check "管道读取立即拒绝" fifo 1790000000 reject; fi
+
+test_start "最近在线：一次批量筛选与单项合并同口径，后半段损坏不得输出半张表"
+seen_table() (
+    export HNC_DIR="$HNC_TEST_DIR"
+    . "$HNC_REPO_ROOT/bin/hnc_clock.sh"
+    . "$HNC_REPO_ROOT/bin/hnc_rule_seen.sh"
+    hnc_rule_seen_table 1800000000
+)
+p="$HNC_TEST_DIR/data/rule_seen.v1"
+if [ "$(seen_table)" = "- 0" ] &&
+   printf 'v1\t1791000000\t1799999900\t2\n%s\t1799999800\n02:00:00:00:00:18\t1799980000\n' "$seen_mac" > "$p" &&
+   table=$(seen_table) && [ "$table" = "- 1791000000
+$seen_mac 1800000000
+02:00:00:00:00:18 1799983600" ] &&
+   printf 'bad\n' >> "$p" && ! table=$(seen_table) && [ -z "$table" ]; then
+    test_pass
+else
+    test_fail "批量读取结果不一致，输出 $table"
+fi
