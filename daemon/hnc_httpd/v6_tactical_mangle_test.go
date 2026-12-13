@@ -8,7 +8,7 @@ import (
 )
 
 func TestTactical620ActualMarkHooksAndReconcile(t *testing.T) {
-	for _, mode := range []string{"ok", "foreign", "ambiguous", "lost-hook", "silent"} {
+	for _, mode := range []string{"ok", "foreign", "ambiguous", "lost-hook", "silent", "old-postrouting"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := setupNativeTierTestEnv(t, "wlan2")
 			w := installFWLab(t)
@@ -27,6 +27,9 @@ func TestTactical620ActualMarkHooksAndReconcile(t *testing.T) {
 			if mode == "ambiguous" {
 				w.tables["iptables mangle"] += "-N " + chain + "\n-N FOREIGN\n-A FOREIGN -j " + chain + "\n"
 			}
+			if mode == "old-postrouting" {
+				w.tables["iptables mangle"] += "-N " + chain + "\n-A POSTROUTING -j " + chain + "\n"
+			}
 			orig := w.tables["iptables mangle"]
 			apply := func(on bool) { e.syncExpressMangleDataplane(dir, on, []string{hnc01MAC}) }
 			apply(true)
@@ -43,10 +46,12 @@ func TestTactical620ActualMarkHooksAndReconcile(t *testing.T) {
 			apply(true)
 			for _, bin := range []string{"iptables", "ip6tables"} {
 				image := w.tables[bin+" mangle"]
-				for _, parent := range []string{"FORWARD", "POSTROUTING"} {
-					if strings.Count(image, "-A "+parent+" -j "+chain+"\n") != 1 {
-						t.Errorf("missing or duplicate %s %s hook: %s", bin, parent, image)
-					}
+				// 6.12 的 xt_mac 允许 FORWARD，挂到 POSTROUTING 会导致整个引用失败。
+				if strings.Count(image, "-A FORWARD -j "+chain+"\n") != 1 || strings.Contains(image, "-A POSTROUTING -j "+chain+"\n") {
+					t.Errorf("unexpected %s hooks: %s", bin, image)
+				}
+				if !strings.Contains(image, "-A "+chain+" -m mark --mark 0x01000000/0x03800000 -j MARK --set-xmark 0x0/0x03000000") || strings.Contains(image, "--restore-mark") {
+					t.Errorf("unscoped restoration can override the current device list: %s", image)
 				}
 				if !strings.Contains(image, "--mac-source "+hnc01MAC) {
 					t.Errorf("missing actual %s rule after retry", bin)

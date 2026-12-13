@@ -769,11 +769,10 @@ func BuildVectorExpressManglePayloads(active bool, escortedMACs []string, devIPs
 		xmark := fmt.Sprintf("0x%08x/0x%08x", markVal, markMask)
 		notLeash := fmt.Sprintf("! --mark 0x%08x/0x%08x", leashVal, markMask)
 
-		fmt.Fprintf(&b4, "-A %s -m connmark --mark %s -j CONNMARK --restore-mark --nfmask 0x%08x --ctmask 0x%08x\n",
-			expressMangleChainName, xmark, markMask, markMask)
-		fmt.Fprintf(&b6, "-A %s -m connmark --mark %s -j CONNMARK --restore-mark --nfmask 0x%08x --ctmask 0x%08x\n",
-			expressMangleChainName, xmark, markMask, markMask)
-
+		// 防止既有 conntrack 记录把已移除的目标带回护航。每包重新核对当前名单。
+		for _, b := range []*strings.Builder{&b4, &b6} {
+			fmt.Fprintf(b, "-A %s -m mark --mark 0x%08x/0x%08x -j MARK --set-xmark 0x0/0x%08x\n", expressMangleChainName, markVal, v6SpecialFilterMask, markMask)
+		}
 		sortedMACs := make([]string, 0, len(escortedMACs))
 		seenMAC := make(map[string]bool, len(escortedMACs))
 		for _, rawMAC := range escortedMACs {

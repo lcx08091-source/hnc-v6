@@ -28,6 +28,10 @@ func tacticalOwnedRow(chain string, row []string) bool {
 		return len(strings.Fields(norm)) == 6 && has("--nfmask="+m) && has("--ctmask="+m) && has("--mark="+value) &&
 			(has("-m=connmark") && has("--restore-mark") || has("-m=mark") && has("--save-mark"))
 	case "MARK":
+		// FORWARD 仅清理本策略的旧选择，保留带设备标志的 QoS 以及其他位域。
+		if has("--set-xmark=0/" + strconv.FormatUint(uint64(mask), 16)) {
+			return len(strings.Fields(norm)) == 4 && has("-m=mark") && has(fmt.Sprintf("--mark=%x/%x", mark&mask, v6SpecialFilterMask))
+		}
 		if !has("--set-xmark=" + value) {
 			return false
 		}
@@ -80,7 +84,8 @@ type tacticalHooks struct {
 var tacticalParents = [2]string{"FORWARD", "POSTROUTING"}
 
 // 对应 -S 列表的插入位置。已有引用不能带选择条件，不能由外部链调用。
-// 撤销仅删除两条明确引用，若顺序异常仍允许停止本策略。
+// POSTROUTING 是早期版本尝试的入口。xt_mac 不支持该 hook，新的双向
+// 客户端标记只在 FORWARD 执行。旧入口只用于精确识别并删除。
 func inspectTacticalHooks(img fwTableImage, chain string, active, first bool) (tacticalHooks, error) {
 	var h tacticalHooks
 	for _, row := range img.rows[chain] {
@@ -115,7 +120,7 @@ func inspectTacticalHooks(img fwTableImage, chain string, active, first bool) (t
 				after = pos
 			}
 		}
-		if active && (before <= after || at != 0 && (at <= after || at >= before)) {
+		if active && i == 0 && (before <= after || at != 0 && (at <= after || at >= before)) {
 			return h, fmt.Errorf("%s 在 %s 的执行顺序冲突", chain, parent)
 		}
 		h.present[i] = at != 0
@@ -141,6 +146,19 @@ func applyTacticalFamily(proto, chain string, payload []byte, active, first bool
 	if !active && !img.declared[chain] {
 		return nil
 	}
+	// 旧版可能在清空链后遗留 POSTROUTING 跳转。先摘除，否则内核
+	// 会拒绝把带 mac 的规则原子提交到该链。重复或条件跳转已在预检阻止。
+	if h.present[1] {
+		if _, err := runSubtreeIptCmd(bin, "-t", "mangle", "-D", "POSTROUTING", "-j", chain); err != nil {
+			return err
+		}
+		if img, h, err = read(); err != nil {
+			return err
+		}
+		if h.present[1] {
+			return fmt.Errorf("%s 旧入口撤销未确认", chain)
+		}
+	}
 	if img.verifyPayload(payload) != nil {
 		restore := v6ResolveRestoreBinFn(proto + "-restore")
 		if restore == "" {
@@ -156,27 +174,20 @@ func applyTacticalFamily(proto, chain string, payload []byte, active, first bool
 			return err
 		}
 	}
-	for i, parent := range tacticalParents {
-		if h.present[i] == active {
-			continue
-		}
-		args := []string{"-t", "mangle", "-D", parent}
+	if h.present[0] != active {
+		args := []string{"-t", "mangle", "-D", "FORWARD"}
 		if active {
-			args = []string{"-t", "mangle", "-I", parent, strconv.Itoa(h.before[i])}
+			args = []string{"-t", "mangle", "-I", "FORWARD", strconv.Itoa(h.before[0])}
 		}
 		if _, err := runSubtreeIptCmd(bin, append(args, "-j", chain)...); err != nil {
 			return err
 		}
-		// 每个命令后读回。若在中途发生接管，停止后续变更。
 		if img, h, err = read(); err != nil {
 			return err
 		}
-		if h.present[i] != active {
-			return fmt.Errorf("%s %s 入口变更未确认", parent, chain)
-		}
 	}
-	if h.present[0] != active || h.present[1] != active {
-		return fmt.Errorf("%s 两处入口未同时核验", chain)
+	if h.present[0] != active || h.present[1] {
+		return fmt.Errorf("%s FORWARD 入口或旧入口清理未确认", chain)
 	}
 	return img.verifyPayload(payload)
 }
