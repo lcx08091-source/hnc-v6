@@ -454,19 +454,8 @@ func labelFromUA(ua string) string {
 	return label
 }
 
-// handleLogout 处理 POST /api/logout
-//
-// rc30.12.30 (P0.1): 自己解 cookie + VerifyCookie + revoke, 不依赖 authMiddleware ctx.
-//
-// 之前的实现假设 authMiddleware 已 inject ctxKeyTokenID, 但 /api/logout 在 isPublicPath
-// 里, middleware 早期就 next.ServeHTTP 跳过验证不会 inject. 结果 tidVal 永远 nil,
-// revoke 那段死代码永不执行, 只清浏览器 cookie. cookie 被偷过的攻击者照样能用
-// server-side token 直到 60 天硬过期. 这是 GPT 三审 P0.
-//
-// 设计选择: 仍保留 /api/logout 在 isPublicPath 而非走 auth middleware. 因为 logout
-// 应是 idempotent — cookie 过期/无效场景也应返回 200, 不应让用户在"我都要登出了"
-// 时还看到 401. 服务端自己读 cookie, 有效就 revoke, 无效就只清浏览器 cookie. 无论
-// 何种情况都清浏览器 cookie，撤销未落盘时返回 503。
+// handleLogout 公开且幂等，独立核验会话。已失效时仍清 Cookie 并返回 200。
+// 无法核验时保留 Cookie 以便重试，已在内存撤销但未持久化时才提示重启风险。
 func (s *server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -482,21 +471,24 @@ func (s *server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if err == nil && cookie != nil && cookie.Value != "" {
 		tokenID, verified, verr := s.tokens.verifyCookie(r.Context(), cookie.Value, false, s.syncRemoteSessions)
 		if verr == errSessionUnavailable {
+			respondSessionUnavailable(w)
+			return
+		}
+		pending := verr == errRevokePending
+		if verr == nil && tokenID != "" {
+			if n, err := s.tokens.revokeMatching([]string{tokenID}, false, &verified); err != nil {
+				log.Printf("logout: save failed: %v", err)
+				pending = true
+			} else if n != 0 {
+				log.Printf("logout: revoked tid=%s", TokenIDLogPrefix(tokenID))
+			}
+		} else if verr != nil && !pending {
+			log.Printf("logout: cookie present but verify failed (%v), still clearing", verr)
+		}
+		if pending {
 			http.SetCookie(w, clearCookieForReq(r))
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "revoke_persist_failed", "detail": revokeFailureDetail})
 			return
-		}
-		if verr == nil && tokenID != "" {
-			if _, err := s.tokens.revokeMatching([]string{tokenID}, false, &verified); err != nil {
-				log.Printf("logout: save failed: %v", err)
-				http.SetCookie(w, clearCookieForReq(r))
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "revoke_persist_failed", "detail": revokeFailureDetail})
-				return
-			} else {
-				log.Printf("logout: revoked tid=%s", TokenIDLogPrefix(tokenID))
-			}
-		} else if verr != nil {
-			log.Printf("logout: cookie present but verify failed (%v), still clearing", verr)
 		}
 	}
 

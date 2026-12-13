@@ -1,6 +1,6 @@
 # HNC hnc_httpd HTTP API 参考
 
-> v6.2.0 候选版已重新核对第 2.1 节、手动清理与 DPI 重新绑定、第 4 节、第 5.1 至 5.3 节和文末模块更新通道。完整工程证据见 [验收记录](WORK-v6.2.0.md)。
+> v6.2.0 候选版已重新核对远程 Cookie 鉴权、第 2.1 节、手动清理与 DPI 重新绑定、第 4 节、第 5.1 至 5.3 节、第 10.6 节和文末模块更新通道。完整工程证据见 [验收记录](WORK-v6.2.0.md)。
 > 其他章节保留 `695a027`、v5.x 和 v6.1.1 的历史记录。旧页面源码、动作总数和示例响应可能已变动，请结合 `daemon/hnc_httpd/server.go`、`action.go` 及当前测试核对。
 >
 > 本文的 `$HNC` 指服务运行目录，默认 `/data/local/hnc`。模块目录为 `/data/adb/modules/hotspot_net_ctl`。命令入口、运行环境与超时按当前生产实现核对。
@@ -111,11 +111,11 @@ securityHeaders → accessLogMiddleware(含 panic recover)→ authMiddleware →
      - `local_admin.secret` 文件不存在 → 仅 `/api/health` 放行,其余 401(fail-closed);
      - 文件存在但头缺失/错误 → 401。
    - 有 `Origin` 或 `Referer`(浏览器发起,防 DNS rebinding)→ 继续走下面的 cookie 流程,secret 头被忽略。
-3. 消费 `$HNC/run/token_revoke.request`(shell CLI 撤销桥,见 §10.6),再按 mtime 同步 `remote_tokens.json`。
-4. 读 cookie `hnc_token`:
-   - 缺失/空 → 401(不下发清 cookie);
-   - 格式 `<TokenID 11 字符>.<Secret 32 字符>`(base64url 无 padding),`VerifyCookie`:TokenID 不存在/已撤销/`last_seen` 超过 **14 天**/bcrypt 不匹配 → 401 **并下发清除 cookie**;
-   - 通过 → 更新内存 `last_seen`(每 30s 落盘),把 TokenID 与 Token 放进 context,放行。
+3. 读取 `hnc_token`。缺失或为空时返回 401，保留浏览器状态。格式为 `<TokenID 11 字符>.<Secret 32 字符>`，base64url 无填充。
+4. 消费 `$HNC/run/token_revoke.request` 及未处理完的 `.working`，再按文件身份、修改时间和大小同步 `remote_tokens.json`。同一存储中相同凭据和散列可以合并 bcrypt 比对。成功比对缓存 5 分钟，缓存和在途比对各限 256 条。等待结束后重新同步，每次请求单独复核当前会话。
+   - 格式错误、找不到对应会话、已撤销、`last_seen` 超过 **14 天**或密码不匹配时返回 401，并清 Cookie。
+   - 无法核验会话时返回 503 `session_unavailable`，不清 Cookie，允许稍后重试。
+   - 核验通过后在同一临界区更新内存 `last_seen`，每 30 秒按需落盘。处理器收到核验时的 TokenID 和 Token。已经进入处理器的请求不受后续撤销追溯影响。
 
 > `rules.json.auth_required` 字段**已不影响鉴权**(rc30.12.18 起默认拒绝),只在日志里提示;`auth_required_set` action 仍可写它。
 
@@ -665,10 +665,12 @@ Query:
 
 | 方式 | 说明 |
 |---|---|
-| action `pair_revoke`,params `token`=TokenID(`^[A-Za-z0-9_-]{8,256}$`) | **仅本机 loopback**。内存撤销 + 原子落盘,立即生效。TokenID 不存在也返回 `{"ok":true}` |
-| POST `/api/logout` | 公开路径;仅 POST(否则 405 纯文本)。自己解析 cookie,有效就撤销该 token;无论如何都清 cookie 并返回 `200 {"ok":true}`。无需 CSRF 头 |
+| action `pair_revoke`,params `token`=TokenID(`^[A-Za-z0-9_-]{8,256}$`) | **仅本机 loopback**。按 ID 撤销并写盘。ID 不存在时保持幂等。写盘出错返回 `ok:false` 和 `revoke_persist_failed`。 |
+| POST `/api/logout` | 自行核验 Cookie，非 POST 返回 405，跨站表单返回 403。登出只撤销核验过的会话。撤销成功或会话已失效时清 Cookie 并返回 `200 {"ok":true}`。 |
 | shell CLI | `json_set.sh token_revoke <id>` / `token_revoke_all` 追加 `run/token_revoke.request`(每行一个 TokenID 或 `ALL`),httpd 在下一个请求鉴权前/60s 轮询/启动时消费 |
 | 过期 | `last_seen` 超 14 天拒绝鉴权;超 30 天(或撤销后 16 天)被 prune 物理删除(每日 + `run/httpd_prune_request` 标记触发) |
+
+登出有两种 503 回执，均返回 `ok:false`。`session_unavailable` 表示暂时无法核验，浏览器保留 Cookie 并允许重试。`revoke_persist_failed` 表示内存中已停用但未确认持久化，浏览器清 Cookie，暂停轮询并提示重启风险。请在本机检查存储、重试撤销并确认重启后仍生效。重试落盘时浏览器登出只匹配原 ID、签发时间及散列，管理员按 ID 撤销保持原有范围。
 
 ### 10.7 远程访问开关与 PIN 生成(action)
 
@@ -1506,7 +1508,7 @@ function startRemoteUpdates() {
 }
 ```
 
-**身份 /api/whoami 与登出 /api/logout** — `daemon/hnc_httpd/web/app.js` 第 1117–1146 行:
+**历史示例**　以下 `daemon/hnc_httpd/web/app.js` 片段来自旧版。当前 WebUI 在 `webroot/js/main.js` 的 `logoutCurrentSession` 中处理登出，须检查第 10.6 节所列回执，不能仅凭 fetch 完成跳转。
 
 ```js
 // v5.9.92: 走独立 /api/whoami 端点(鉴权) —— rc30.12.30 P0.4 把 session_label

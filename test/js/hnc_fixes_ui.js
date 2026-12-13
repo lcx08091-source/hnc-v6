@@ -1763,6 +1763,9 @@ cases['logout-revocation-feedback'] = async function () {
   for (response of [{}, { ok: false }, new Error('请求超时')]) {
     assert(!await h.logoutCurrentSession() && location.href === '/' && !S.logoutPending && warnings.at(-1).includes('退出未确认'), '失效回执和超时不应直接跳转');
   }
+  response = req.HttpError('会话状态暂时无法核实', 503, { error: 'session_unavailable', detail: '会话状态暂时无法核实' });
+  assert(!await h.logoutCurrentSession() && !h.hncControlBlocked() && !S.logoutPending && stopped === 0 &&
+    location.href === '/' && warnings.at(-1).includes('退出未确认') && !onClose, '会话无法核实时应允许重试，不能提示已停用');
   await req.fetchReq('GET', '/api/live').catch(() => {});
   response = req.HttpError('未能写入', 503, { error: 'revoke_persist_failed', detail: '重启后可能恢复 <示例>' });
   assert(!await h.logoutCurrentSession() && h.hncControlBlocked() && stopped === 3, '撤销写入失败应停止会话轮询');

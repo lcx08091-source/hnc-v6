@@ -36,6 +36,18 @@ type tokensFile struct {
 	Tokens  map[string]Token `json:"tokens"`
 }
 
+// 管理员按 ID 撤销（零值），浏览器登出只作用于核验过的那一代。
+// 单独跟踪尚未保存的撤销，不能把历史审计记录当成待重试操作。
+type revokeTarget struct {
+	exact   bool
+	created int64
+	hash    string
+}
+
+func (r revokeTarget) matches(t Token) bool {
+	return !r.exact || r.created == t.Created && r.hash == t.Hash
+}
+
 // TokensStore 是内存中的 tokens 状态。支持 stat/mtime 同步。
 //
 // v5.9.0 单写者模型: 本进程(httpd)是 remote_tokens.json 唯一的运行期写者。
@@ -54,7 +66,7 @@ type TokensStore struct {
 	dirty         bool        // v5.12: 内存有未落盘的变化; SaveLoop 只在 dirty 时写盘(此前每 30s 无条件全量重写, 闪存写放大)
 	lastFile      os.FileInfo // 同纳秒、同长度的原子替换也要识别
 	diskIssue     error       // 解析失败保留内存，不用旧快照覆盖损坏文件
-	revokePending bool        // 写盘失败的撤销先在内存生效，下次同步前不得被旧数据反转
+	revokePending map[string]revokeTarget
 }
 
 // NewTokensStore 创建 store。首次会尝试从磁盘 load;文件不存在视为空 store,不报错。
@@ -80,7 +92,7 @@ func (s *TokensStore) reloadLocked() error {
 		if os.IsNotExist(err) {
 			if s.lastFile != nil || s.diskIssue != nil {
 				s.tokens = make(map[string]Token)
-				s.dirty, s.revokePending = false, false
+				s.dirty, s.revokePending = false, nil
 				s.lastFile, s.diskIssue = nil, nil
 			}
 			return nil
@@ -108,14 +120,17 @@ func (s *TokensStore) reloadLocked() error {
 			s.diskIssue = errors.New("会话文件损坏，请先修复")
 			return s.diskIssue
 		}
-		if s.revokePending {
-			for id, old := range s.tokens {
-				if cur, ok := tf.Tokens[id]; ok && old.Revoked {
-					cur.Revoked = true
-					tf.Tokens[id] = cur
-				}
+		for id, target := range s.revokePending {
+			cur, ok := tf.Tokens[id]
+			if !ok || !target.matches(cur) {
+				delete(s.revokePending, id)
+				continue
 			}
+			cur.Revoked = true
+			tf.Tokens[id] = cur
 		}
+		// 整文件替换已覆盖旧快照的 last_seen 等变化，只重放仍适用的撤销。
+		s.dirty = len(s.revokePending) != 0
 		s.tokens, s.diskIssue = tf.Tokens, nil
 		return nil
 	}
@@ -161,6 +176,9 @@ func (s *TokensStore) currentSession(ctx context.Context, id string, expected *T
 		return Token{}, errors.New("unknown token")
 	}
 	if t.Revoked {
+		if _, pending := s.revokePending[id]; pending {
+			return Token{}, errRevokePending
+		}
 		return Token{}, errors.New("token revoked")
 	}
 	now := time.Now().Unix()
@@ -247,7 +265,7 @@ func (s *TokensStore) saveAtomicLocked() error {
 		s.dirty = true
 		return err
 	}
-	s.dirty, s.revokePending = false, false
+	s.dirty, s.revokePending = false, nil
 	return nil
 }
 
@@ -294,12 +312,26 @@ func (s *TokensStore) revokeMatching(ids []string, all bool, expected *Token) (i
 	n := 0
 	disable := func(id string) {
 		t, ok := s.tokens[id]
-		if !ok || t.Revoked || expected != nil && !sameSession(t, *expected) {
+		if !ok || expected != nil && !sameSession(t, *expected) {
 			return
 		}
+		if t.Revoked {
+			if _, pending := s.revokePending[id]; pending && expected == nil {
+				s.revokePending[id] = revokeTarget{}
+			}
+			return
+		}
+		if s.revokePending == nil {
+			s.revokePending = make(map[string]revokeTarget)
+		}
+		var target revokeTarget
+		if expected != nil {
+			target = revokeTarget{exact: true, created: t.Created, hash: t.Hash}
+		}
+		s.revokePending[id] = target
 		t.Revoked = true
 		s.tokens[id] = t
-		s.dirty, s.revokePending = true, true
+		s.dirty = true
 		n++
 	}
 	if all {
@@ -317,7 +349,7 @@ func (s *TokensStore) revokeMatching(ids []string, all bool, expected *Token) (i
 	if s.diskIssue != nil {
 		return n, s.diskIssue
 	}
-	if !s.revokePending {
+	if len(s.revokePending) == 0 {
 		return n, nil
 	}
 	return n, s.saveAtomicLocked()
@@ -326,7 +358,7 @@ func (s *TokensStore) revokeMatching(ids []string, all bool, expected *Token) (i
 func (s *TokensStore) pendingRevocation() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.revokePending
+	return len(s.revokePending) != 0
 }
 
 // UpdateLastSeen 更新某 TokenID 的 last_seen 到当前时间。仅内存,不立即持盘。

@@ -267,7 +267,7 @@ func (s *server) authMiddleware(next http.Handler) http.Handler {
 
 		tokenID, tok, err := s.tokens.verifyCookie(r.Context(), cookie.Value, true, s.syncRemoteSessions)
 		if err == errSessionUnavailable || r.Context().Err() != nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "session_unavailable", "detail": "会话状态暂时无法核实，请稍后重试"})
+			respondSessionUnavailable(w)
 			return
 		}
 		if err != nil {
@@ -458,6 +458,10 @@ func isSensitiveReadPath(p string) bool {
 	}
 	// 导出文件按名子路径: /api/exports/<name>.zip
 	return strings.HasPrefix(p, "/api/exports/")
+}
+
+func respondSessionUnavailable(w http.ResponseWriter) {
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "session_unavailable", "detail": "会话状态暂时无法核实，请稍后重试"})
 }
 
 // respondUnauthorized 拒绝无效/缺失 token 的请求

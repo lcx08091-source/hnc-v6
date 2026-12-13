@@ -104,6 +104,7 @@ func VerifyCookie(store *TokensStore, cookieValue string) (string, Token, error)
 var (
 	errSessionUnavailable = errors.New("session temporarily unavailable")
 	errSecretMismatch     = errors.New("secret mismatch")
+	errRevokePending      = errors.New("revoked session pending save")
 )
 
 // 共享的只有同一份凭据与同一散列的比对结果。每个请求在返回前分别检查会话，
@@ -121,8 +122,16 @@ func (s *TokensStore) verifyCookie(ctx context.Context, value string, renew bool
 		return "", Token{}, err
 	}
 	digest := sha256.Sum256([]byte(value))
-	cached, err := s.checks.verify(ctx, digest, id, tok.Hash, func() bool {
-		return bcrypt.CompareHashAndPassword([]byte(tok.Hash), []byte(secret)) == nil
+	cached, err := s.checks.verify(ctx, digest, id, tok.Hash, func() error {
+		switch bcrypt.CompareHashAndPassword([]byte(tok.Hash), []byte(secret)) {
+		case nil:
+			return nil
+		case bcrypt.ErrMismatchedHashAndPassword:
+			return errSecretMismatch
+		default:
+			// 记录本身无法解析，不能据此清除浏览器的凭据。
+			return errSessionUnavailable
+		}
 	})
 	if ctx.Err() != nil {
 		return "", Token{}, errSessionUnavailable
@@ -156,8 +165,8 @@ type comparisonKey struct {
 }
 
 type cookieComparison struct {
-	done  chan struct{}
-	valid bool
+	done chan struct{}
+	err  error
 }
 
 // 每个 TokensStore 独立持有，零值可用。缓存与正在计算的表均有上限。
@@ -188,8 +197,12 @@ func (c *cookieChecks) putLocked(key [32]byte, tokenID, hash string) {
 }
 
 // 返回值 cached 仅表示直接命中已完成的缓存。参加在途校验的所有人都需重新同步。
-func (c *cookieChecks) verify(ctx context.Context, key [32]byte, tokenID, hash string, compare func() bool) (cached bool, err error) {
+func (c *cookieChecks) verify(ctx context.Context, key [32]byte, tokenID, hash string, compare func() error) (cached bool, err error) {
 	c.mu.Lock()
+	if ctx.Err() != nil {
+		c.mu.Unlock()
+		return false, errSessionUnavailable
+	}
 	if c.hitLocked(key, tokenID, hash) {
 		c.mu.Unlock()
 		return true, nil
@@ -201,10 +214,7 @@ func (c *cookieChecks) verify(ctx context.Context, key [32]byte, tokenID, hash s
 		case <-ctx.Done():
 			return false, errSessionUnavailable
 		case <-f.done:
-			if !f.valid {
-				return false, errSecretMismatch
-			}
-			return false, nil
+			return false, f.err
 		}
 	}
 	if len(c.active) >= verifyCacheMax {
@@ -214,24 +224,21 @@ func (c *cookieChecks) verify(ctx context.Context, key [32]byte, tokenID, hash s
 	if c.active == nil {
 		c.active = make(map[comparisonKey]*cookieComparison)
 	}
-	f := &cookieComparison{done: make(chan struct{})}
+	f := &cookieComparison{done: make(chan struct{}), err: errSessionUnavailable}
 	c.active[k] = f
 	c.mu.Unlock()
 
 	defer func() {
 		c.mu.Lock()
-		if f.valid {
+		if f.err == nil {
 			c.putLocked(key, tokenID, hash)
 		}
 		delete(c.active, k)
 		close(f.done)
 		c.mu.Unlock()
 	}()
-	f.valid = compare()
-	if !f.valid {
-		return false, errSecretMismatch
-	}
-	return false, nil
+	f.err = compare()
+	return false, f.err
 }
 
 // parseCookie 把 "TokenID.Secret" 拆开并做格式校验。
