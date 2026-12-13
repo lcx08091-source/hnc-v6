@@ -1,44 +1,21 @@
-// Package output - history.go: per-client, per-app traffic byte counters
-// sampled and appended to daily JSONL files for trend visualization.
-//
-// Why JSONL (one JSON object per line) instead of a single growing JSON file:
-//   1. Append is one write() call, no read-modify-write race
-//   2. Reader can stream line-by-line, parse incrementally, no memory spike
-//   3. Trivial to rotate by date and trim old files (just delete the file)
-//   4. Resilient: a corrupt line (rare, ENOSPC mid-write) doesn't ruin the day
-//
-// Why deltas instead of cumulative counters:
-//   1. Sampler is restart-safe — fresh dpid skips first tick, no baseline issue
-//   2. Reader doesn't need to know dpid boot identity to compute reset gaps
-//   3. Aggregation is trivial: sum across rows for the time bucket
-//
-// Per-sample line format:
-//   {"t":1700000000,"mac":"aa:bb:cc:dd:ee:ff","app":"douyin","app_id":"douyin","cat":"video","tx":12345,"rx":98765}
-//
-// t   = sample wall-clock time in seconds since epoch
-// mac = client MAC (canonical lower-case)
-// app = display name of the app
-// app_id = stable rule ID (preferred for joins)
-// cat = category (video/im/game/...)
-// tx  = bytes the client transmitted during the past sample window
-// rx  = bytes the client received during the past sample window
-//
-// Sampler interval: 15 minutes (96 ticks/day). On a typical 5-client × 10-app
-// household this is ~4800 rows/day, ~400 KB. Seven-day retention ≈ 3 MB.
+// 以 UTC 日期分文件，按采样时刻、设备 MAC 与应用 ID 记录上下行增量。
+// 默认每 15 分钟采样，停机时补记最后一段。32 天保留期覆盖完整计费月。
+// 历史文件保持原 JSONL 字段 t、mac、app、app_id、cat、tx、rx。
 
 package output
 
 import (
 	"bufio"
 	"encoding/json"
-	"fmt"
-	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
+
+	"hnc.io/dpid/runfs"
 )
 
 // Tunables. Exported so the main entrypoint can override for tests, but the
@@ -74,27 +51,21 @@ type historySample struct {
 	RX    uint64 `json:"rx,omitempty"`
 }
 
-// HistorySampler walks Writer.clients on a fixed cadence and writes per-app
-// byte deltas to the current day's JSONL file.
-type HistorySampler struct {
-	w *Writer
+// 计数对象的生存期就是一次归属。设备淘汰后即使 MAC 和应用 ID 相同，
+// 新对象仍从零累计。只保留上次采样的对象及至多一批待补写的增量。
+type historyCounters struct{ tx, rx uint64 }
 
-	mu       sync.Mutex
-	lastSnap map[string]uint64 // composite key "mac\x00app_id" → last cumulative bytes (tx+rx)
-	lastTx   map[string]uint64 // separate trackers because we report tx/rx individually
-	lastRx   map[string]uint64
-	lastTick time.Time
-	enabled  bool
+type HistorySampler struct {
+	w         *Writer
+	mu        sync.Mutex
+	enabled   bool
+	last      map[*labelStat]historyCounters
+	pending   []historySample
+	pendingAt time.Time
 }
 
 func NewHistorySampler(w *Writer) *HistorySampler {
-	return &HistorySampler{
-		w:        w,
-		lastSnap: make(map[string]uint64),
-		lastTx:   make(map[string]uint64),
-		lastRx:   make(map[string]uint64),
-		enabled:  true,
-	}
+	return &HistorySampler{w: w, enabled: true}
 }
 
 func (h *HistorySampler) SetEnabled(v bool) {
@@ -103,47 +74,51 @@ func (h *HistorySampler) SetEnabled(v bool) {
 	h.mu.Unlock()
 }
 
-// Tick is called by the main ticker goroutine. On the FIRST tick after dpid
-// starts (or after this sampler was just created) we only snapshot, don't
-// write — we have no baseline to compute deltas against.
+// Tick 在当前周期只持有采样锁，文件操作不占用采集写锁。
+// 补写成功前不再推进游标，保留失败批次原来的时间和 UTC 日期。
 func (h *HistorySampler) Tick(now time.Time) {
 	h.mu.Lock()
-	enabled := h.enabled
-	firstTick := h.lastTick.IsZero()
-	h.mu.Unlock()
-
-	if !enabled {
+	defer h.mu.Unlock()
+	if !h.enabled {
 		return
 	}
-
-	samples := h.collect(now)
-
-	if firstTick {
-		// Establish baseline only.
-		h.mu.Lock()
-		h.lastTick = now
-		h.mu.Unlock()
-		return
-	}
-
-	if len(samples) > 0 {
-		if err := h.append(samples, now); err != nil {
-			// Log via the writer's path: write a tiny error breadcrumb
-			// to a side-channel file so a borked /data partition doesn't
-			// stop the sampler. Don't go through standard log.Print because
-			// that's already noisy.
-			_ = os.WriteFile(filepath.Join(HistoryDir, "stats.write_err"),
-				[]byte(now.Format(time.RFC3339)+": "+err.Error()+"\n"), 0o644)
+	if len(h.pending) > 0 {
+		if err := h.append(h.pending, h.pendingAt); err != nil {
+			h.warn(now, err)
+			return
+		}
+		h.pending = nil
+		marker := filepath.Join(HistoryDir, "stats.write_err")
+		if _, err := HistoryFileInfo(marker); err == nil {
+			if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+				log.Printf("DPI 历史恢复后移除提示失败：%v", err)
+			}
 		}
 	}
-
-	h.mu.Lock()
-	h.lastTick = now
-	h.mu.Unlock()
-
-	// Garbage-collect old files cheap: stat-only of recent expected paths,
-	// not a full readdir scan.
+	baseline := h.last == nil
+	samples := h.collect(now)
+	if baseline {
+		return
+	}
+	if len(samples) > 0 {
+		if err := h.append(samples, now); err != nil {
+			h.pending = samples
+			h.pendingAt = now
+			h.warn(now, err)
+		}
+	}
 	h.trimOldFiles(now)
+}
+
+func (h *HistorySampler) warn(now time.Time, err error) {
+	log.Printf("DPI 历史待补写：%v", err)
+	path := filepath.Join(HistoryDir, "stats.write_err")
+	if _, e := HistoryFileInfo(path); e != nil && !os.IsNotExist(e) {
+		return
+	}
+	if e := runfs.WriteAtomic(path, []byte(now.Format(time.RFC3339)+": "+err.Error()+"\n"), 0600, false); e != nil {
+		log.Printf("DPI 历史写入提示失败：%v", e)
+	}
 }
 
 const histStaleRandMACAgeSec = 24 * 3600
@@ -160,18 +135,11 @@ func isLocallyAdministeredHistMAC(mac string) bool {
 	}
 }
 
-// collect walks the Writer's per-client app aggregates, computes byte deltas
-// since the last tick, and returns the rows to append. Holds the writer's
-// mutex for as little time as possible.
 func (h *HistorySampler) collect(now time.Time) []historySample {
 	ts := now.Unix()
-
+	next := make(map[*labelStat]historyCounters, len(h.last))
+	var out []historySample
 	h.w.mu.Lock()
-	type snapRow struct {
-		mac, appID, app, cat string
-		tx, rx               uint64
-	}
-	rows := make([]snapRow, 0, 64)
 	for clientKey, c := range h.w.clients {
 		if c == nil {
 			continue
@@ -180,118 +148,48 @@ func (h *HistorySampler) collect(now time.Time) []historySample {
 		if mac == "" {
 			continue
 		}
-		// Evict expired randomized-MAC entries (idle > 24h) so neither Writer.clients
-		// nor HistorySampler.lastTx/lastRx grow unboundedly across daily MAC rotations.
 		if isLocallyAdministeredHistMAC(mac) && c.LastSeen > 0 && ts-c.LastSeen > histStaleRandMACAgeSec {
 			h.w.removeClientLocked(clientKey)
-			continue
-		}
-		if c.Apps == nil {
 			continue
 		}
 		for appID, ls := range c.Apps {
 			if ls == nil {
 				continue
 			}
-			rows = append(rows, snapRow{
-				mac:   mac,
-				appID: appID,
-				app:   ls.Name,
-				cat:   ls.Category,
-				tx:    ls.TxBytes,
-				rx:    ls.RxBytes,
-			})
+			old := h.last[ls]
+			next[ls] = historyCounters{ls.TxBytes, ls.RxBytes}
+			tx, rx := ls.TxBytes, ls.RxBytes
+			if tx >= old.tx {
+				tx -= old.tx
+			}
+			if rx >= old.rx {
+				rx -= old.rx
+			}
+			if tx != 0 || rx != 0 {
+				out = append(out, historySample{Ts: ts, MAC: mac, AppID: appID, App: ls.Name, Cat: ls.Category, TX: tx, RX: rx})
+			}
 		}
 	}
 	h.w.mu.Unlock()
-
-	out := make([]historySample, 0, len(rows))
-	liveKeys := make(map[string]struct{}, len(rows))
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for _, r := range rows {
-		key := r.mac + "\x00" + r.appID
-		liveKeys[key] = struct{}{}
-		prevTx := h.lastTx[key]
-		prevRx := h.lastRx[key]
-		var dTx, dRx uint64
-		switch {
-		case r.tx >= prevTx:
-			dTx = r.tx - prevTx
-		default:
-			// Counter went backwards — client gone and re-attached, or
-			// dpid's per-client struct was rebuilt. Treat as fresh:
-			// don't emit a backwards delta, just reset baseline.
-			dTx = 0
-		}
-		switch {
-		case r.rx >= prevRx:
-			dRx = r.rx - prevRx
-		default:
-			dRx = 0
-		}
-		h.lastTx[key] = r.tx
-		h.lastRx[key] = r.rx
-		if dTx == 0 && dRx == 0 {
-			// Skip rows with no activity in the window. Saves bytes.
-			continue
-		}
-		out = append(out, historySample{
-			Ts:    ts,
-			MAC:   r.mac,
-			App:   r.app,
-			AppID: r.appID,
-			Cat:   r.cat,
-			TX:    dTx,
-			RX:    dRx,
-		})
-	}
-	for k := range h.lastTx {
-		if _, ok := liveKeys[k]; !ok {
-			delete(h.lastTx, k)
-			delete(h.lastRx, k)
-			delete(h.lastSnap, k)
-		}
-	}
-	for k := range h.lastRx {
-		if _, ok := liveKeys[k]; !ok {
-			delete(h.lastRx, k)
-			delete(h.lastSnap, k)
-		}
-	}
+	h.last = next
 	return out
 }
 
-// append writes a batch of samples to today's JSONL file.
 func (h *HistorySampler) append(samples []historySample, now time.Time) error {
 	if len(samples) == 0 {
 		return nil
 	}
-	if err := os.MkdirAll(HistoryDir, 0o755); err != nil {
-		return err
-	}
-	path := h.pathFor(now)
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	bw := bufio.NewWriter(f)
-	for _, s := range samples {
-		b, err := json.Marshal(s)
-		if err != nil {
-			continue
+	return appendHistoryRows(h.pathFor(now), func(dst *bufio.Writer) error {
+		enc := json.NewEncoder(dst)
+		for _, s := range samples {
+			if err := enc.Encode(s); err != nil {
+				return err
+			}
 		}
-		bw.Write(b)
-		bw.WriteByte('\n')
-	}
-	return bw.Flush()
+		return nil
+	})
 }
 
-// pathFor returns the day's JSONL path. Day boundary is local-time midnight
-// (Asia/Shanghai for typical use). We use UTC to match other HNC files —
-// the visualization layer is timezone-aware.
 func (h *HistorySampler) pathFor(t time.Time) string {
 	day := t.UTC().Format("20060102")
 	return filepath.Join(HistoryDir, HistoryFilePrefix+day+HistoryFileSuffix)
@@ -311,6 +209,9 @@ func (h *HistorySampler) pathFor(t time.Time) string {
 //     比较(字典序即时间序), 且 cutoff 取本地/UTC 两个基的较小者, 混合命名
 //     基(history 用 UTC、self_attrib 用本地)都只晚删不早删。
 func trimDailyFiles(dir, prefix string, retainDays int, now time.Time) {
+	if ensureHistoryDir(dir, false) != nil {
+		return
+	}
 	cutoffLocal := now.AddDate(0, 0, -retainDays).Format("20060102")
 	cutoffUTC := now.UTC().AddDate(0, 0, -retainDays).Format("20060102")
 	cutoff := cutoffLocal
@@ -320,6 +221,10 @@ func trimDailyFiles(dir, prefix string, retainDays int, now time.Time) {
 	hardCap := now.AddDate(0, 0, -30) // 30 天硬上限(名字不标准时的 mtime 兜底)
 	files, _ := filepath.Glob(filepath.Join(dir, prefix+"*.jsonl"))
 	for _, f := range files {
+		fi, err := os.Lstat(f)
+		if err != nil || !regularHistoryFile(fi) {
+			continue
+		}
 		base := filepath.Base(f)
 		dateStr := strings.TrimSuffix(strings.TrimPrefix(base, prefix), ".jsonl")
 		if len(dateStr) == 8 && isDigits(dateStr) {
@@ -329,11 +234,7 @@ func trimDailyFiles(dir, prefix string, retainDays int, now time.Time) {
 			continue
 		}
 		// 名字不标准: 回退按 mtime 与 30 天硬上限比
-		info, err := os.Stat(f)
-		if err != nil {
-			continue
-		}
-		if info.ModTime().Before(hardCap) {
+		if fi.ModTime().Before(hardCap) {
 			_ = os.Remove(f)
 		}
 	}
@@ -365,138 +266,3 @@ func normalizeHistMAC(mac string) string {
 	}
 	return mac
 }
-
-// MigrateLegacyHistory creates targetDir and migrates any residual
-// stats.*.jsonl files from legacyDir (typically 32M tmpfs run/) into targetDir
-// (persistent data/dpi_history). Handles EXDEV cross-filesystem moves (tmpfs ->
-// f2fs/ext4) via copy+fsync+rename, and safely merges rows when the destination
-// daily file already exists.
-func MigrateLegacyHistory(legacyDir, targetDir string) error {
-	if targetDir == "" {
-		return nil
-	}
-	if err := os.MkdirAll(targetDir, 0o755); err != nil {
-		return err
-	}
-	if legacyDir == "" || filepath.Clean(legacyDir) == filepath.Clean(targetDir) {
-		return nil
-	}
-	pattern := filepath.Join(legacyDir, HistoryFilePrefix+"*"+HistoryFileSuffix)
-	files, err := filepath.Glob(pattern)
-	if err != nil || len(files) == 0 {
-		return nil
-	}
-	var firstErr error
-	for _, src := range files {
-		dst := filepath.Join(targetDir, filepath.Base(src))
-		if merr := migrateSingleHistoryFile(src, dst); merr != nil && firstErr == nil {
-			firstErr = merr
-		}
-	}
-	_ = os.Remove(filepath.Join(legacyDir, "stats.write_err"))
-	return firstErr
-}
-
-func migrateSingleHistoryFile(src, dst string) error {
-	if _, err := os.Stat(dst); os.IsNotExist(err) {
-		if rerr := os.Rename(src, dst); rerr == nil {
-			return nil
-		}
-		// Cross-device EXDEV (tmpfs -> /data): copy to temp in dst dir, fsync, rename, remove src.
-		in, err := os.Open(src)
-		if err != nil {
-			return err
-		}
-		tmp := fmt.Sprintf("%s.mig.%d.tmp", dst, os.Getpid())
-		out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-		if err != nil {
-			_ = in.Close()
-			return err
-		}
-		if _, err := io.Copy(out, in); err != nil {
-			_ = out.Close()
-			_ = in.Close()
-			_ = os.Remove(tmp)
-			return err
-		}
-		_ = in.Close()
-		if err := out.Sync(); err != nil {
-			_ = out.Close()
-			_ = os.Remove(tmp)
-			return err
-		}
-		if err := out.Close(); err != nil {
-			_ = os.Remove(tmp)
-			return err
-		}
-		if err := os.Rename(tmp, dst); err != nil {
-			_ = os.Remove(tmp)
-			return err
-		}
-		return os.Remove(src)
-	}
-
-	// Destination already exists: deduplicate identical lines and append new ones.
-	existing := make(map[string]struct{}, 128)
-	if df, err := os.Open(dst); err == nil {
-		sc := bufio.NewScanner(df)
-		sc.Buffer(make([]byte, 0, 8192), 256*1024)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line != "" {
-				existing[line] = struct{}{}
-			}
-		}
-		_ = df.Close()
-	}
-
-	sf, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	var toAppend []string
-	sc := bufio.NewScanner(sf)
-	sc.Buffer(make([]byte, 0, 8192), 256*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		if _, dup := existing[line]; !dup {
-			existing[line] = struct{}{}
-			toAppend = append(toAppend, line)
-		}
-	}
-	scanErr := sc.Err()
-	_ = sf.Close()
-	if scanErr != nil {
-		return scanErr
-	}
-
-	if len(toAppend) > 0 {
-		out, err := os.OpenFile(dst, os.O_APPEND|os.O_WRONLY, 0o644)
-		if err != nil {
-			return err
-		}
-		bw := bufio.NewWriter(out)
-		for _, l := range toAppend {
-			_, _ = bw.WriteString(l)
-			_ = bw.WriteByte('\n')
-		}
-		if err := bw.Flush(); err != nil {
-			_ = out.Close()
-			return err
-		}
-		if err := out.Sync(); err != nil {
-			_ = out.Close()
-			return err
-		}
-		if err := out.Close(); err != nil {
-			return err
-		}
-	}
-	return os.Remove(src)
-}
-
-// _unused silences "fmt imported but not used" once we drop debug helpers.
-var _ = fmt.Sprintf
