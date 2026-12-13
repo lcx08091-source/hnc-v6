@@ -1,0 +1,222 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var errExpressUnverified = errors.New("护航操作未通过原生安全核验")
+
+func (e *vectorExpressEngine) pendingLocked() {
+	e.dpCheckAfter = time.Time{}
+	e.dpStatus, e.dpMode, e.dpDetail = "pending_sync", "", "等待核验护航队列和流量标记"
+}
+
+func (e *vectorExpressEngine) recheckDueLocked(now time.Time) bool {
+	return !e.dpCheckAfter.IsZero() && !now.Before(e.dpCheckAfter)
+}
+
+func (e *vectorExpressEngine) resultLocked() (string, string, string) {
+	if e.configError != "" {
+		return "failed", "", e.configError
+	}
+	if e.dpStatus == "" {
+		return "unknown", "", "未确认护航执行结果"
+	}
+	return e.dpStatus, e.dpMode, e.dpDetail
+}
+
+type expressOutcome struct{ status, mode, detail string }
+
+func expressReceipt(active bool, rc int, raw string) (string, error) {
+	mode := "off"
+	if active {
+		mode = "on"
+	}
+	// 仅接受唯一、完整的最终三行，命令过程中曾出现的结果不可充当本次回执。
+	lines := strings.Split(strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n")), "\n")
+	if len(lines) < 3 {
+		return "", errors.New("兼容执行缺少完整回执")
+	}
+	for _, l := range lines[:len(lines)-3] {
+		if strings.HasPrefix(strings.TrimSpace(l), "VECTOR_") {
+			return "", errors.New("兼容执行出现冲突回执")
+		}
+	}
+	end := lines[len(lines)-3:]
+	if end[0] != "VECTOR_EXPRESS="+mode || end[2] != "VECTOR_VERIFY=verified" {
+		return "", errors.New("兼容执行未确认目标状态")
+	}
+	switch {
+	case active && rc == 8 && end[1] == "VECTOR_APPLY_MODE=down_only":
+		return "down_only", errExpressDownOnly
+	case active && rc == 0 && end[1] == "VECTOR_APPLY_MODE=full":
+		return "full", nil
+	case !active && rc == 0 && end[1] == "VECTOR_APPLY_MODE=off":
+		return "off", nil
+	}
+	return "", fmt.Errorf("兼容执行结果与退出码不一致 (%d)", rc)
+}
+
+func (e *vectorExpressEngine) applyExpressTC(dir string, j expressDataplaneJob) (string, error) {
+	mode := "off"
+	if j.active {
+		mode = "full"
+	}
+	var err error
+	if e.nativeApplyFn != nil {
+		err = e.nativeApplyFn(dir, j.active, v6ExpressDefaultMark, j.bgCeilKbps)
+	} else {
+		err = ApplyVectorExpressNative(dir, j.active, v6ExpressDefaultMark, j.bgCeilKbps, j.upBgCeilKbps)
+	}
+	if err == nil {
+		return mode, nil
+	}
+	if errors.Is(err, errExpressDownOnly) {
+		return "down_only", err
+	}
+	if errors.Is(err, errExpressUnverified) {
+		return "", err
+	}
+	iface := j.iface
+	if !j.active && iface == "" {
+		iface = j.lastActiveIface
+	}
+	if !isValidHotspotIfaceName(iface) || iface == "ifb0" {
+		return "", err
+	}
+	if j.active && readHotspotIfaceName(dir) != iface {
+		return "", errors.New("热点接口已经改变")
+	}
+	fallback := runBin
+	if e.fallbackCmdFn != nil {
+		fallback = e.fallbackCmdFn
+	}
+	args := []string{"vector_express", iface, "off", "100"}
+	if j.active {
+		// 脚本对两侧刚刚核实的实际根独立计算比例，未配置上行时保留根速率。
+		args = []string{"vector_express", iface, "on", strconv.Itoa(j.bgCeilPct)}
+	}
+	rc, out := fallback(dir, "tc_manager.sh", args...)
+	if j.active && readHotspotIfaceName(dir) != iface {
+		return "", errors.New("兼容执行期间热点接口改变")
+	}
+	return expressReceipt(j.active, rc, out)
+}
+
+func (e *vectorExpressEngine) runExpressJob(dir string, j expressDataplaneJob) expressOutcome {
+	if !e.isDataplaneEnabled(dir) {
+		return expressOutcome{"unknown", "", "当前环境无法确认护航规则"}
+	}
+	if j.hotspotOff {
+		invalidate := InvalidateDataplaneReconcileNative
+		if e.invalidateFn != nil {
+			invalidate = e.invalidateFn
+		}
+		defer invalidate(dir, "")
+	}
+	if j.active && dir != "" && useNativeDataplane(dir) &&
+		(j.iface == "" || readHotspotIfaceName(dir) != j.iface) {
+		return expressOutcome{"failed", "", "热点接口已变更，等待重新核验"}
+	}
+	markErr := e.syncExpressMangleDataplane(dir, j.active, j.escortedMACs)
+	if markErr != nil && j.active {
+		return expressOutcome{"failed", "", "未确认双栈流量标记，暂停下发新的护航队列"}
+	}
+	// 退出时仍需尝试归还队列，任一方向清理失败均不可对外报告为已完成。
+	mode, tcErr := e.applyExpressTC(dir, j)
+	if markErr != nil {
+		return expressOutcome{"partial", "", "双栈流量标记未完全清理"}
+	}
+	if errors.Is(tcErr, errExpressDownOnly) {
+		return expressOutcome{"partial", mode, errExpressDownOnly.Error()}
+	}
+	if tcErr != nil {
+		if errors.Is(tcErr, errExpressUnverified) {
+			return expressOutcome{"partial", "", "队列归属、接口或写入结果未确认，已停止覆盖"}
+		}
+		return expressOutcome{"failed", "", "未确认护航队列和速率，请检查热点与内核能力"}
+	}
+	if j.active {
+		return expressOutcome{"verified", mode, "已核实队列和标记，上行仅匹配可提前识别的实时流量"}
+	}
+	return expressOutcome{"verified", "off", "已核实护航规则清理"}
+}
+
+func (e *vectorExpressEngine) saveExpressResult(j expressDataplaneJob, out expressOutcome) error {
+	path := e.stateRunPath()
+	if !j.spec.Active || out.status != "verified" && out.mode != "down_only" {
+		// 未核实的旧激活文件不能在下一次恢复后重新开启护航。
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			return nil
+		}
+	}
+	saved := j.spec
+	if out.status != "verified" && out.mode != "down_only" {
+		saved.Active = false
+		saved.HwOffloadBypass = false
+		saved.BgPoolCeilPct = 100
+		saved.EscortedMACs = []string{}
+	}
+	data, err := json.MarshalIndent(saved, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err = backupDirCheck(filepath.Dir(path), false); err != nil {
+		return err
+	}
+	return writeFileAtomicWithPerm(path, data, 0600)
+}
+
+func (e *vectorExpressEngine) executeDataplaneJob(j expressDataplaneJob) {
+	dir := ""
+	if e.srv != nil {
+		dir = e.srv.hncDir
+	}
+	e.mu.Lock()
+	current := e.dpApplySeq == j.seq
+	e.mu.Unlock()
+	if !current {
+		return
+	}
+	out := e.runExpressJob(dir, j)
+	e.mu.Lock()
+	current = e.dpApplySeq == j.seq
+	e.mu.Unlock()
+	if !current {
+		return
+	}
+	if j.hook != nil {
+		if err := j.hook(j.spec); err != nil {
+			out = expressOutcome{"failed", "", "护航下发回调失败"}
+		}
+	}
+	if dir != "" && out.status != "unknown" {
+		if err := e.saveExpressResult(j, out); err != nil {
+			out = expressOutcome{"partial", out.mode, "护航状态保存失败，恢复时需重新核验"}
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.dpApplySeq != j.seq {
+		return
+	}
+	e.dpStatus, e.dpMode, e.dpDetail = out.status, out.mode, out.detail
+	e.dpCheckAfter = time.Time{}
+	switch out.status {
+	case "verified":
+		e.dpFailures = 0
+		if j.active {
+			e.dpCheckAfter = time.Now().Add(45 * time.Second)
+		}
+	case "partial", "failed":
+		e.dpFailures = min(e.dpFailures+1, 5)
+		e.dpCheckAfter = time.Now().Add(min(time.Minute, 5*time.Second<<(e.dpFailures-1)))
+	}
+}

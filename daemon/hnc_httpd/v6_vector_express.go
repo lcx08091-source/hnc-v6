@@ -16,7 +16,6 @@ import (
 	"fmt"
 	"math"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -106,6 +105,9 @@ type VectorExpressDataplaneSpec struct {
 }
 
 type expressDataplaneJob struct {
+	seq             uint64
+	spec            VectorExpressDataplaneSpec
+	hook            func(spec VectorExpressDataplaneSpec) error
 	active          bool
 	bgCeilPct       int
 	bgCeilKbps      int
@@ -126,18 +128,23 @@ type vectorExpressEngine struct {
 	wakeOnce sync.Once
 	wakeCh   chan struct{}
 
-	srv             *server
-	mu              sync.Mutex
-	cfg             VectorExpressConfig
-	state           string
-	escortedMACs    []string
-	escortReasons   map[string]string
-	p2pExcluded     []string
-	sinceAt         time.Time
-	lastRealtimeAt  time.Time
-	lastApplied     VectorExpressDataplaneSpec
-	lastActiveIface string
-	applyHook       func(spec VectorExpressDataplaneSpec) error
+	srv            *server
+	mu             sync.Mutex
+	cfg            VectorExpressConfig
+	state          string
+	escortedMACs   []string
+	escortReasons  map[string]string
+	p2pExcluded    []string
+	sinceAt        time.Time
+	lastRealtimeAt time.Time
+	// lastApplied 是最近交给调度器的目标，执行结果由同一代次的 dpStatus 表示。
+	lastApplied                VectorExpressDataplaneSpec
+	dpStatus, dpMode, dpDetail string
+	dpCheckAfter               time.Time
+	dpFailures                 int
+	configError                string
+	lastActiveIface            string
+	applyHook                  func(spec VectorExpressDataplaneSpec) error
 
 	// 单槽串行数据面下发协调器(杜绝并发 go runBin 乱序竞态)
 	dpMu               sync.Mutex
@@ -149,8 +156,6 @@ type vectorExpressEngine struct {
 	dpApplySeq         uint64
 	appliedDPSeq       uint64
 	cfgSaveMu          sync.Mutex
-	cfgSaveSeq         uint64
-	lastSavedCfgSeq    uint64
 	dpEnabledFn        func(hncDir string) bool
 	nativeApplyFn      func(hncDir string, enable bool, gameMark uint32, bgCeilKbps int) error
 	mangleApplyFn      func(isIPv6 bool, payload string) error
@@ -165,7 +170,8 @@ type vectorExpressEngine struct {
 
 func newVectorExpressEngine(s *server) *vectorExpressEngine {
 	eng := &vectorExpressEngine{
-		wakeCh:        make(chan struct{}, 1),
+		wakeCh:   make(chan struct{}, 1),
+		dpStatus: "idle", dpMode: "off",
 		srv:           s,
 		cfg:           defaultVectorExpressConfig(),
 		state:         expressStateIdle,
@@ -202,15 +208,14 @@ func (e *vectorExpressEngine) loadConfigLocked() {
 	if e.srv == nil || e.srv.hncDir == "" {
 		return
 	}
-	b, err := os.ReadFile(e.configPath())
+	cfg, err := e.readExpressConfig()
 	if err != nil {
+		e.configError = err.Error()
+		e.cfg.Enabled = false
 		return
 	}
-	var loaded VectorExpressConfig
-	if json.Unmarshal(b, &loaded) != nil {
-		return
-	}
-	e.cfg = normalizeExpressConfig(loaded)
+	e.configError = ""
+	e.cfg = cfg
 }
 
 // ReloadFromDisk 在整机配置恢复后从磁盘重新加载 Vector Express 配置。
@@ -218,10 +223,13 @@ func (e *vectorExpressEngine) ReloadFromDisk() {
 	if e == nil {
 		return
 	}
+	e.cfgSaveMu.Lock()
 	e.mu.Lock()
 	e.cfg = defaultVectorExpressConfig()
 	e.loadConfigLocked()
+	e.dpCheckAfter = time.Now()
 	e.mu.Unlock()
+	e.cfgSaveMu.Unlock()
 	e.dpMu.Lock()
 	e.lastMangleDigestV4 = ""
 	e.lastMangleDigestV6 = ""
@@ -229,46 +237,6 @@ func (e *vectorExpressEngine) ReloadFromDisk() {
 	if !e.isHotspotOffReadOnly() {
 		e.Wake()
 	}
-}
-
-func normalizeExpressConfig(c VectorExpressConfig) VectorExpressConfig {
-	if c.BgCeilPct < 50 || c.BgCeilPct > 98 {
-		c.BgCeilPct = expressDefaultBgCeilPct
-	}
-	if c.HoldAfterEndSec < 5 || c.HoldAfterEndSec > 600 {
-		c.HoldAfterEndSec = expressDefaultHoldAfterEndSec
-	}
-	if c.MaxConcurrentDstIPs < 8 || c.MaxConcurrentDstIPs > 2000 {
-		c.MaxConcurrentDstIPs = expressDefaultMaxDstIPs
-	}
-	seen := make(map[string]bool)
-	clean := make([]string, 0, len(c.ForcedMACs))
-	for _, m := range c.ForcedMACs {
-		cm := canonMAC(m)
-		if cm != "" && !seen[cm] {
-			seen[cm] = true
-			clean = append(clean, cm)
-		}
-	}
-	sort.Strings(clean)
-	c.ForcedMACs = clean
-	return c
-}
-
-func (e *vectorExpressEngine) persistConfigBytesUnlocked(seq uint64, b []byte) error {
-	if e.srv == nil || e.srv.hncDir == "" || len(b) == 0 {
-		return nil
-	}
-	e.cfgSaveMu.Lock()
-	defer e.cfgSaveMu.Unlock()
-	if seq < e.lastSavedCfgSeq {
-		return nil
-	}
-	if err := discoverWriteAtomic(e.configPath(), b); err != nil {
-		return err
-	}
-	e.lastSavedCfgSeq = seq
-	return nil
 }
 
 // collectLiveSignals 从现有 flow_shape / fg_model / liveCalls / conntrack 零侵入聚合各设备信号。
@@ -415,8 +383,11 @@ func (e *vectorExpressEngine) Step(now time.Time, signals []VectorExpressDeviceS
 		e.sinceAt = time.Time{}
 		e.lastRealtimeAt = time.Time{}
 		e.activeFlag.Store(0)
-		if prevState != expressStateIdle || e.lastApplied.Active || e.lastApplied.BgPoolCeilPct != 100 {
-			e.transitions.Add(1)
+		changed := prevState != expressStateIdle || e.lastApplied.Active || e.lastApplied.BgPoolCeilPct != 100
+		if changed || e.recheckDueLocked(now) {
+			if changed {
+				e.transitions.Add(1)
+			}
 			needApplyDP = true
 			dpSeq, dpSpec, dpHook = e.prepareDataplaneLocked(now, false, nil)
 		}
@@ -510,7 +481,7 @@ func (e *vectorExpressEngine) Step(now time.Time, signals []VectorExpressDeviceS
 	needActiveDP := e.state == expressStateActive || e.state == expressStateCooldown
 	macsChanged := !expressStringSliceEqual(e.escortedMACs, e.lastApplied.EscortedMACs)
 	pctChanged := needActiveDP && e.cfg.BgCeilPct != e.lastApplied.BgPoolCeilPct
-	if prevState != e.state || needActiveDP != e.lastApplied.Active || (needActiveDP && macsChanged) || pctChanged {
+	if prevState != e.state || needActiveDP != e.lastApplied.Active || (needActiveDP && macsChanged) || pctChanged || e.recheckDueLocked(now) {
 		if prevState != e.state || needActiveDP != e.lastApplied.Active {
 			e.transitions.Add(1)
 		}
@@ -774,27 +745,9 @@ func (e *vectorExpressEngine) OnRootRateChanged(_, _ int) {
 		e.mu.Unlock()
 		return
 	}
-	ceilPct := e.cfg.BgCeilPct
-	if ceilPct <= 0 || ceilPct >= 100 {
-		ceilPct = expressDefaultBgCeilPct
-	}
-	macs := append([]string(nil), e.escortedMACs...)
+	seq, spec, hook := e.prepareDataplaneLocked(time.Now(), true, e.escortedMACs)
 	e.mu.Unlock()
-
-	iface, lastIface := e.resolveCurrentIfaceAndLast()
-	bgKbps := e.computeBgCeilKbps(ceilPct)
-	upBgKbps := e.computeUpBgCeilKbps(ceilPct)
-
-	e.enqueueDataplaneJob(expressDataplaneJob{
-		active:          true,
-		bgCeilPct:       ceilPct,
-		bgCeilKbps:      bgKbps,
-		upBgCeilKbps:    upBgKbps,
-		escortedMACs:    macs,
-		iface:           iface,
-		lastActiveIface: lastIface,
-		hotspotOff:      false,
-	}, false)
+	e.commitDataplaneUnlocked(seq, spec, hook)
 }
 
 // BuildVectorExpressManglePayloads 构造双栈 *mangle 表 HNC_V6_EXPRESS 护航打标链载荷:
@@ -980,12 +933,9 @@ func (e *vectorExpressEngine) WaitDataplaneIdle() {
 	}
 }
 
-func (e *vectorExpressEngine) enqueueDataplaneJob(job expressDataplaneJob, syncWait bool) {
-	e.enqueueDataplaneJobWithSeq(0, job, syncWait)
-}
-
 func (e *vectorExpressEngine) enqueueDataplaneJobWithSeq(seq uint64, job expressDataplaneJob, syncWait bool) bool {
 	cp := job
+	cp.seq = seq
 	cp.escortedMACs = append([]string(nil), job.escortedMACs...)
 	e.dpMu.Lock()
 	if seq > 0 {
@@ -1029,71 +979,6 @@ func (e *vectorExpressEngine) drainDataplaneJobs() {
 	}
 }
 
-func (e *vectorExpressEngine) executeDataplaneJob(job expressDataplaneJob) {
-	hncDir := ""
-	if e.srv != nil {
-		hncDir = e.srv.hncDir
-	}
-	if hncDir == "" && e.nativeApplyFn == nil && e.fallbackCmdFn == nil && e.mangleApplyFn == nil {
-		return
-	}
-	if !e.isDataplaneEnabled(hncDir) {
-		return
-	}
-	callNative := func(enable bool, mark uint32, downBgKbps, upBgKbps int) error {
-		if e.nativeApplyFn != nil {
-			return e.nativeApplyFn(hncDir, enable, mark, downBgKbps)
-		}
-		return ApplyVectorExpressNative(hncDir, enable, mark, downBgKbps, upBgKbps)
-	}
-	invalidate := InvalidateDataplaneReconcileNative
-	if e.invalidateFn != nil {
-		invalidate = e.invalidateFn
-	}
-	fallbackCmd := runBin
-	if e.fallbackCmdFn != nil {
-		fallbackCmd = e.fallbackCmdFn
-	}
-
-	if job.hotspotOff {
-		e.syncExpressMangleDataplane(hncDir, false, nil)
-		err := callNative(false, v6ExpressDefaultMark, 0, 0)
-		invalidate(hncDir, "")
-		if err != nil {
-			targetIface := job.iface
-			if targetIface == "" {
-				targetIface = job.lastActiveIface
-			}
-			if isValidHotspotIfaceName(targetIface) {
-				_, _ = fallbackCmd(hncDir, "tc_manager.sh", "vector_express", targetIface, "off", "100")
-			}
-		}
-		return
-	}
-
-	e.syncExpressMangleDataplane(hncDir, job.active, job.escortedMACs)
-
-	mode := "off"
-	bgPct := 100
-	bgKbps := 0
-	upBgKbps := 0
-	if job.active {
-		mode = "on"
-		bgPct = job.bgCeilPct
-		bgKbps = job.bgCeilKbps
-		upBgKbps = job.upBgCeilKbps
-	}
-	if err := callNative(job.active, v6ExpressDefaultMark, bgKbps, upBgKbps); err != nil {
-		targetIface := job.iface
-		if !job.active && targetIface == "" {
-			targetIface = job.lastActiveIface
-		}
-		if isValidHotspotIfaceName(targetIface) {
-			_, _ = fallbackCmd(hncDir, "tc_manager.sh", "vector_express", targetIface, mode, strconv.Itoa(bgPct))
-		}
-	}
-}
-
 func (e *vectorExpressEngine) prepareDataplaneLocked(now time.Time, active bool, macs []string) (uint64, VectorExpressDataplaneSpec, func(spec VectorExpressDataplaneSpec) error) {
 	ceilPct := 100
 	if active {
@@ -1119,6 +1004,7 @@ func (e *vectorExpressEngine) prepareDataplaneLocked(now time.Time, active bool,
 	}
 	e.lastApplied = spec
 	e.dpApplySeq++
+	e.pendingLocked()
 	return e.dpApplySeq, spec, e.applyHook
 }
 
@@ -1130,7 +1016,8 @@ func (e *vectorExpressEngine) commitDataplaneUnlocked(seq uint64, spec VectorExp
 		bgKbps = e.computeBgCeilKbps(spec.BgPoolCeilPct)
 		upBgKbps = e.computeUpBgCeilKbps(spec.BgPoolCeilPct)
 	}
-	accepted := e.enqueueDataplaneJobWithSeq(seq, expressDataplaneJob{
+	e.enqueueDataplaneJobWithSeq(seq, expressDataplaneJob{
+		spec: spec, hook: hook,
 		active:          spec.Active,
 		bgCeilPct:       spec.BgPoolCeilPct,
 		bgCeilKbps:      bgKbps,
@@ -1140,17 +1027,6 @@ func (e *vectorExpressEngine) commitDataplaneUnlocked(seq uint64, spec VectorExp
 		lastActiveIface: lastIface,
 		hotspotOff:      false,
 	}, false)
-	if !accepted {
-		return
-	}
-	if e.srv != nil && e.srv.hncDir != "" {
-		if b, err := json.MarshalIndent(spec, "", "  "); err == nil {
-			_ = discoverWriteAtomic(e.stateRunPath(), b)
-		}
-	}
-	if hook != nil {
-		_ = hook(spec)
-	}
 }
 
 // resetForHotspotOff 在热点关闭时即刻清空动态护航态、复位满速并通过单槽串行通道解限清缓存。
@@ -1191,6 +1067,7 @@ func (e *vectorExpressEngine) resetForHotspotOff(now time.Time) {
 	}
 	e.lastApplied = spec
 	e.dpApplySeq++
+	e.pendingLocked()
 	seq := e.dpApplySeq
 	if prevState != expressStateIdle || prevActive {
 		e.transitions.Add(1)
@@ -1199,13 +1076,11 @@ func (e *vectorExpressEngine) resetForHotspotOff(now time.Time) {
 	hook := e.applyHook
 	e.mu.Unlock()
 
-	if (prevState != expressStateIdle || prevActive) && e.srv != nil && e.srv.hncDir != "" {
-		if b, err := json.MarshalIndent(spec, "", "  "); err == nil {
-			_ = discoverWriteAtomic(e.stateRunPath(), b)
-		}
+	if prevState == expressStateIdle && !prevActive {
+		hook = nil
 	}
-
 	e.enqueueDataplaneJobWithSeq(seq, expressDataplaneJob{
+		spec: spec, hook: hook,
 		active:          false,
 		bgCeilPct:       100,
 		bgCeilKbps:      0,
@@ -1215,10 +1090,6 @@ func (e *vectorExpressEngine) resetForHotspotOff(now time.Time) {
 		lastActiveIface: lastIface,
 		hotspotOff:      true,
 	}, true)
-
-	if (prevState != expressStateIdle || prevActive) && hook != nil {
-		_ = hook(spec)
-	}
 }
 
 func (e *vectorExpressEngine) needsHotspotOffCleanup() bool {
@@ -1247,6 +1118,10 @@ func (e *vectorExpressEngine) ReadOnlySnapshot(now time.Time) map[string]any {
 	}
 	e.mu.Lock()
 	cfg := e.cfg
+	status, mode, detail := e.resultLocked()
+	if status == "verified" && mode != "off" {
+		status, mode, detail = "pending_sync", "", "热点已关闭，待核实原有规则清理"
+	}
 	e.mu.Unlock()
 
 	spec := VectorExpressDataplaneSpec{
@@ -1264,8 +1139,9 @@ func (e *vectorExpressEngine) ReadOnlySnapshot(now time.Time) map[string]any {
 		UpdatedAt:       now.Unix(),
 	}
 	return map[string]any{
-		"ok":                        true,
-		"state":                     expressStateIdle,
+		"ok":               true,
+		"state":            expressStateIdle,
+		"dataplane_status": status, "dataplane_mode": mode, "dataplane_detail": detail,
 		"active":                    false,
 		"enabled":                   cfg.Enabled,
 		"auto_detect":               cfg.AutoDetect,
@@ -1301,7 +1177,9 @@ func (e *vectorExpressEngine) buildSnapshotLocked(now time.Time) map[string]any 
 	for k, v := range e.escortReasons {
 		reasons[k] = v
 	}
+	status, mode, detail := e.resultLocked()
 	return map[string]any{
+		"dataplane_status": status, "dataplane_mode": mode, "dataplane_detail": detail,
 		"ok":                        true,
 		"state":                     e.state,
 		"active":                    e.state == expressStateActive || e.state == expressStateCooldown,
@@ -1330,7 +1208,9 @@ func (e *vectorExpressEngine) isActive() bool {
 func (e *vectorExpressEngine) summary() map[string]any {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	status, mode, detail := e.resultLocked()
 	return map[string]any{
+		"dataplane_status": status, "dataplane_mode": mode, "dataplane_detail": detail,
 		"enabled":       e.cfg.Enabled,
 		"auto_detect":   e.cfg.AutoDetect,
 		"state":         e.state,
@@ -1506,134 +1386,4 @@ func (s *server) isVectorExpressActive() bool {
 		return false
 	}
 	return s.v6State().express.isActive()
-}
-
-// ── HTTP: GET & POST /api/v6/express ─────────────────────────────────────────
-
-func (s *server) apiVectorExpress(w http.ResponseWriter, r *http.Request) {
-	eng := s.v6State().express
-	isOffReadOnly := func() bool {
-		if eng.isHotspotOffReadOnly() {
-			return true
-		}
-		if act := activityNow(); act.Known && !act.HotspotActive && (s == nil || !s.simActive()) {
-			return true
-		}
-		return false
-	}
-	if r.Method == http.MethodGet {
-		now := time.Now()
-		if isOffReadOnly() {
-			writeJSON(w, http.StatusOK, eng.ReadOnlySnapshot(now))
-			return
-		}
-		snap := eng.Step(now, eng.sampleSignals(now))
-		writeJSON(w, http.StatusOK, snap)
-		return
-	}
-	s.requireMutation(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Enabled             *bool    `json:"enabled"`
-			AutoDetect          *bool    `json:"auto_detect"`
-			ForcedMACs          []string `json:"forced_macs"`
-			ManualMACs          []string `json:"manual_macs"`
-			BgCeilPct           *int     `json:"bg_ceil_pct"`
-			HoldAfterEndSec     *int     `json:"hold_after_end_sec"`
-			MaxConcurrentDstIPs *int     `json:"max_concurrent_dst_ips"`
-		}
-		dec := json.NewDecoder(r.Body)
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad json", "detail": err.Error()})
-			return
-		}
-
-		eng.mu.Lock()
-		next := eng.cfg
-		if req.Enabled != nil {
-			next.Enabled = *req.Enabled
-		}
-		if req.AutoDetect != nil {
-			next.AutoDetect = *req.AutoDetect
-		}
-		macInput := req.ForcedMACs
-		if macInput == nil && req.ManualMACs != nil {
-			macInput = req.ManualMACs
-		}
-		if macInput != nil {
-			cleaned := make([]string, 0, len(macInput))
-			seen := make(map[string]bool)
-			for _, raw := range macInput {
-				cm := canonMAC(raw)
-				if cm == "" {
-					eng.mu.Unlock()
-					writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "invalid mac in forced_macs: " + raw})
-					return
-				}
-				if !seen[cm] {
-					seen[cm] = true
-					cleaned = append(cleaned, cm)
-				}
-			}
-			sort.Strings(cleaned)
-			next.ForcedMACs = cleaned
-		}
-		if req.BgCeilPct != nil {
-			if *req.BgCeilPct < 50 || *req.BgCeilPct > 98 {
-				eng.mu.Unlock()
-				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "bg_ceil_pct must be 50..98"})
-				return
-			}
-			next.BgCeilPct = *req.BgCeilPct
-		}
-		if req.HoldAfterEndSec != nil {
-			if *req.HoldAfterEndSec < 5 || *req.HoldAfterEndSec > 600 {
-				eng.mu.Unlock()
-				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "hold_after_end_sec must be 5..600"})
-				return
-			}
-			next.HoldAfterEndSec = *req.HoldAfterEndSec
-		}
-		if req.MaxConcurrentDstIPs != nil {
-			if *req.MaxConcurrentDstIPs < 8 || *req.MaxConcurrentDstIPs > 2000 {
-				eng.mu.Unlock()
-				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "max_concurrent_dst_ips must be 8..2000"})
-				return
-			}
-			next.MaxConcurrentDstIPs = *req.MaxConcurrentDstIPs
-		}
-		prevCfg := eng.cfg
-		eng.cfg = normalizeExpressConfig(next)
-		eng.cfgSaveSeq++
-		saveSeq := eng.cfgSaveSeq
-		cfgBytes, mErr := json.MarshalIndent(eng.cfg, "", "  ")
-		eng.mu.Unlock()
-
-		if mErr != nil {
-			eng.mu.Lock()
-			if eng.cfgSaveSeq == saveSeq {
-				eng.cfg = prevCfg
-			}
-			eng.mu.Unlock()
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "write failed", "detail": mErr.Error()})
-			return
-		}
-		if err := eng.persistConfigBytesUnlocked(saveSeq, cfgBytes); err != nil {
-			eng.mu.Lock()
-			if eng.cfgSaveSeq == saveSeq {
-				eng.cfg = prevCfg
-			}
-			eng.mu.Unlock()
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "write failed", "detail": err.Error()})
-			return
-		}
-		now := time.Now()
-		if isOffReadOnly() {
-			writeJSON(w, http.StatusOK, eng.ReadOnlySnapshot(now))
-			return
-		}
-		snap := eng.Step(now, eng.sampleSignals(now))
-		eng.Wake()
-		writeJSON(w, http.StatusOK, snap)
-	})(w, r)
 }

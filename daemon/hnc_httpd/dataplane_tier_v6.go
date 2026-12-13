@@ -1304,9 +1304,9 @@ func applyVectorExpressOnActor(actor *DataplaneActor, hncDir string, enable bool
 		if applyErr != nil {
 			if !errors.Is(applyErr, errExpressDownOnly) {
 				if wrote {
-					return errors.Join(applyErr, markLimitRepair(hncDir))
+					return errors.Join(errExpressUnverified, applyErr, markLimitRepair(hncDir))
 				}
-				return applyErr
+				return errors.Join(errExpressUnverified, applyErr)
 			}
 			reqUpBgCeilKbps = 0
 		}
