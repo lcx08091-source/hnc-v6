@@ -12,8 +12,7 @@
 //     clients 早醒, 彻底根治「只要有 1 台设备在线就每 30 秒死循环重跑 sleep 5 巡检」!
 //   - clsact: plan / apply 写的状态 run/offload_guard.json 里 mode=on 且
 //     clsact=installed(闸门 clsact_wanted 是 shell 那一份, Go 不再照抄一遍)时,
-//     每 10 秒 Go 直接 exec `hnc_clsact_ctl check <口>`(不经 sh), 输出不含
-//     "ok":true 才调 `sh bin/hnc_offload_guard.sh clsact_repair <口>`。
+//     每 10 秒通过只读 netlink 核验双向挂钩，明确缺失时才调 `sh bin/hnc_offload_guard.sh clsact_repair <口>`。
 //     auto 模式由 plan 每轮顺带修复(与 v5.29 起的分工相同)。
 //
 // 可测性: 循环节拍抽成 offloadPlanner / clsactSched 两个纯状态机, 外部调用
@@ -335,26 +334,27 @@ func offloadLoop() {
 
 // clsactSched clsact 检查状态机。
 type clsactSched struct {
-	checks  int
-	repairs int // 修复调用次数(测试断言用)
+	checks, repairs int
+	target          string
+	retryAfter      time.Time
+	backoff         time.Duration
 }
 
-// clsactEgressExpected 严格对齐 daemon/clsact_ctl/main.c read_egress_state:
-// 当 <run>/clsact_egress.<iface> 含 expected=1 时, 要求 EgressBPF 同样在线才算 ok。
-func clsactEgressExpected(runPath, iface string) bool {
-	if runPath == "" || iface == "" || strings.Contains(iface, "..") || strings.ContainsRune(iface, '/') {
-		return false
+func (c *clsactSched) deferProbe(now time.Time) {
+	if c.backoff == 0 {
+		c.backoff = clsactEveryDur
+	} else {
+		c.backoff *= 2
 	}
-	b, err := os.ReadFile(filepath.Join(runPath, "clsact_egress."+iface))
-	if err != nil {
-		return false
+	if c.backoff > 5*time.Minute {
+		c.backoff = 5 * time.Minute
 	}
-	for _, raw := range strings.Split(string(b), "\n") {
-		if strings.HasPrefix(strings.TrimSpace(raw), "expected=1") {
-			return true
-		}
-	}
-	return false
+	c.retryAfter = now.Add(c.backoff)
+}
+
+func (c *clsactSched) resetProbe() {
+	c.backoff = 0
+	c.retryAfter = time.Time{}
 }
 
 // checkClsact 优先使用纯 Go netlink RTM_GETTFILTER + bpffs stat 检查 clsact 状态
@@ -366,9 +366,8 @@ func checkClsact(iface string) string {
 	}
 	if ni, err := netInterfaceByNameFn(iface); err == nil && ni != nil && ni.Index > 0 && nlClsactBPFCheckFn != nil {
 		if st, nlErr := nlClsactBPFCheckFn(ni.Index, clsactMapPinPath); nlErr == nil {
-			egExpected := clsactEgressExpected(offloadRunDir, iface)
-			if st.OK() && (!egExpected || st.EgressBPF) {
-				return `{"ok":true,"qdisc":true,"bpf_filter":true,"map":true}`
+			if st.OK() {
+				return `{"ok":true,"qdisc":true,"bpf_filter":true,"egress_filter":true,"map":true}`
 			}
 			return `{"ok":false}`
 		}
@@ -381,9 +380,9 @@ func checkClsact(iface string) string {
 func execClsactCheck(iface string) string {
 	ctx, cancel := context.WithTimeout(watchdogCtx, clsactCheckTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, binDir+"/hnc_clsact_ctl", "check", iface)
+	cmd := exec.CommandContext(ctx, binDir+"/hnc_clsact_ctl", "check", iface, "--hooks")
 	safeexec.Harden(cmd, time.Second)
-	b, err := cmd.CombinedOutput()
+	b, err := cmd.Output()
 	if err != nil {
 		return ""
 	}
@@ -399,39 +398,58 @@ func clsactTarget() string {
 		return ""
 	}
 	var st struct {
-		Mode   string `json:"mode"`
-		Clsact string `json:"clsact"`
-		Iface  string `json:"iface"`
+		Mode    string `json:"mode"`
+		Clsact  string `json:"clsact"`
+		Iface   string `json:"iface"`
+		Ifindex int    `json:"ifindex"`
 	}
-	if json.Unmarshal(b, &st) != nil {
+	if json.Unmarshal(b, &st) != nil || st.Mode != "on" || st.Clsact != "installed" || !validWDInterface(st.Iface) {
 		return ""
 	}
-	if st.Mode == "on" && st.Clsact == "installed" {
-		return st.Iface
+	current := offloadStateFn()
+	if current.kind != stateActive || current.iface != st.Iface {
+		return ""
 	}
-	return ""
+	if st.Ifindex > 0 {
+		ni, err := netInterfaceByNameFn(st.Iface)
+		if err != nil || ni == nil || ni.Index != st.Ifindex {
+			return ""
+		}
+	}
+	return st.Iface
 }
 
 // clsactLoop 活跃期每 10 秒一轮 clsactTick; 关热点 StateIdle 且无需清理时暂停定时器实现待机零唤醒。
 func clsactLoop() {
 	c := &clsactSched{}
 	for !watchdogShouldStop() {
-		if clsactTargetFn() == "" && offloadIdleShouldPause() {
+		target := clsactTargetFn()
+		if target == "" && offloadStateFn().kind == StateIdle {
 			select {
 			case <-stopCh:
 				return
 			case <-clsactWakeCh:
 			}
+			c.resetProbe()
 			clsactTick(c, nowFn())
 			continue
 		}
-		tmr := time.NewTimer(clsactEveryDur)
+		interval := clsactEveryDur
+		if target == "" {
+			interval = time.Minute
+		} else if target == c.target && !c.retryAfter.IsZero() {
+			if delay := c.retryAfter.Sub(nowFn()); delay > interval && delay <= 5*time.Minute {
+				interval = delay
+			}
+		}
+		tmr := time.NewTimer(interval)
 		select {
 		case <-stopCh:
 			tmr.Stop()
 			return
 		case <-clsactWakeCh:
 			tmr.Stop()
+			c.resetProbe()
 		case <-tmr.C:
 		}
 		clsactTick(c, nowFn())
@@ -445,13 +463,35 @@ func clsactTick(c *clsactSched, now time.Time) {
 		return
 	}
 	iface := clsactTargetFn()
-	if iface == "" {
+	if c.target != iface {
+		c.target = iface
+		c.resetProbe()
+	}
+	if iface == "" || (now.Before(c.retryAfter) && c.retryAfter.Sub(now) <= 5*time.Minute) {
 		return
 	}
 	c.checks++
-	out := clsactCheckFn(iface)
-	if !strings.Contains(out, `"ok":true`) && !watchdogShouldStop() {
-		logf("clsact check not ok on %s, repair", iface)
+	var p struct {
+		OK        *bool `json:"ok"`
+		Available *bool `json:"check_available"`
+		Qdisc     bool  `json:"qdisc"`
+		Filter    bool  `json:"bpf_filter"`
+		Map       bool  `json:"map"`
+		Egress    bool  `json:"egress_filter"`
+		Degraded  bool  `json:"egress_degraded"`
+	}
+	// 检查失败时无法判断归属，限频重读，不能盲目重装或卸载。
+	if json.Unmarshal([]byte(clsactCheckFn(iface)), &p) != nil || p.OK == nil || (p.Available != nil && !*p.Available) {
+		c.deferProbe(now)
+		return
+	}
+	if *p.OK && p.Qdisc && p.Filter && p.Map && p.Egress && !p.Degraded {
+		c.resetProbe()
+		return
+	}
+	c.deferProbe(now)
+	if !watchdogShouldStop() {
+		logf("clsact incomplete on %s, requesting verified repair", iface)
 		runScriptFn(binDir+"/hnc_offload_guard.sh", "clsact_repair", iface)
 		c.repairs++
 	}

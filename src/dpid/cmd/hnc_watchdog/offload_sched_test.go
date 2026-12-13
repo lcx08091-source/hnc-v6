@@ -143,8 +143,8 @@ func TestOffloadZeroToOneClientWakesOnceThenSleepsFull(t *testing.T) {
 // ── clsact 判定: check 输出含 "ok":true 才算好 ──────────────────────
 
 func TestClsactCheckOutputJudged(t *testing.T) {
-	okOut := `{"ok":true,"qdisc":"clsact","bpf_filter":true}`
-	badOut := `{"ok":false,"qdisc":"clsact"}`
+	okOut := `{"ok":true,"qdisc":true,"bpf_filter":true,"map":true,"egress_filter":true}`
+	badOut := `{"ok":false,"qdisc":true}`
 	if !strings.Contains(okOut, `"ok":true`) {
 		t.Fatal("ok 判定自检失败")
 	}
@@ -201,9 +201,9 @@ func withClsactFake(t *testing.T, target string, f *clsactFake) {
 	clsactCheckFn = func(string) string {
 		n++
 		if f.checkOK != nil && f.checkOK(n) {
-			return `{"ok":true,"qdisc":"clsact","bpf_filter":true}`
+			return `{"ok":true,"qdisc":true,"bpf_filter":true,"map":true,"egress_filter":true}`
 		}
-		return `{"ok":false,"qdisc":"clsact"}`
+		return `{"ok":false,"qdisc":true}`
 	}
 	runScriptFn = func(path string, args ...string) { f.scripts = append(f.scripts, append([]string{path}, args...)) }
 	t.Cleanup(func() { clsactTargetFn, clsactCheckFn, runScriptFn = oldT, oldC, oldS })
@@ -240,6 +240,9 @@ func TestClsactTickNoTargetNoExec(t *testing.T) {
 }
 
 func TestClsactTargetFromGuardStatus(t *testing.T) {
+	oldRead := offloadStateFn
+	offloadStateFn = func() wdState { return wdState{kind: stateActive, iface: "wlan2"} }
+	t.Cleanup(func() { offloadStateFn = oldRead })
 	old := offloadGuardStatusPath
 	offloadGuardStatusPath = t.TempDir() + "/offload_guard.json"
 	t.Cleanup(func() { offloadGuardStatusPath = old })
@@ -353,7 +356,7 @@ func TestClsactPureGoZeroForkCheck(t *testing.T) {
 		if ifindex != 7 {
 			t.Fatalf("unexpected ifindex=%d", ifindex)
 		}
-		return nlroute.ClsactStatus{Qdisc: true, IngressBPF: true, MapOK: true}, nil
+		return nlroute.ClsactStatus{Qdisc: true, IngressBPF: true, EgressBPF: true, MapOK: true}, nil
 	}
 	if out := checkClsact("wlan2"); !strings.Contains(out, `"ok":true`) {
 		t.Fatalf("pure Go healthy check want ok:true, got %q", out)
@@ -534,5 +537,59 @@ func TestPendingOffloadQuotaPreventsIdlePause(t *testing.T) {
 	}
 	if !offloadNeedsCleanup(dir) {
 		t.Fatal("已有未恢复配额，不能停止清理")
+	}
+}
+
+func TestClsactPersistentFailureBackoff(t *testing.T) {
+	f := &clsactFake{}
+	withClsactFake(t, "wlan2", f)
+	base := time.Unix(1700000000, 0)
+	c := &clsactSched{}
+	for off := 0; off < 3600; off += 10 {
+		clsactTick(c, base.Add(time.Duration(off)*time.Second))
+	}
+	if c.checks < 10 || c.checks > 19 || len(f.scripts) != c.checks {
+		t.Fatalf("persistent denial 1h checks=%d repairs=%d", c.checks, len(f.scripts))
+	}
+	before := c.checks
+	clsactTargetFn = func() string { return "ap0" }
+	clsactTick(c, base.Add(time.Hour))
+	if c.checks != before+1 {
+		t.Fatal("interface change did not wake repair")
+	}
+	clsactCheckFn = func(string) string {
+		return `{"ok":true,"qdisc":true,"bpf_filter":true,"map":true,"egress_filter":false,"egress_expected":true}`
+	}
+	clsactTick(c, base.Add(time.Hour+10*time.Second))
+	if c.repairs != before+2 {
+		t.Fatal("partial hook accepted as healthy")
+	}
+	before = c.repairs
+	clsactCheckFn = func(string) string { return "" }
+	clsactTick(c, base.Add(2*time.Hour))
+	if c.repairs != before {
+		t.Fatal("unreadable check started a blind reinstall")
+	}
+}
+
+func TestClsactTargetRejectsOldAP(t *testing.T) {
+	oldPath, oldState, oldByName := offloadGuardStatusPath, offloadStateFn, netInterfaceByNameFn
+	t.Cleanup(func() { offloadGuardStatusPath, offloadStateFn, netInterfaceByNameFn = oldPath, oldState, oldByName })
+	offloadGuardStatusPath = t.TempDir() + "/offload_guard.json"
+	if err := os.WriteFile(offloadGuardStatusPath, []byte(`{"mode":"on","clsact":"installed","iface":"wlan2","ifindex":7}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	offloadStateFn = func() wdState { return wdState{kind: statePending} }
+	if clsactTarget() != "" {
+		t.Error("stale AP target while idle")
+	}
+	offloadStateFn = func() wdState { return wdState{kind: stateActive, iface: "wlan2"} }
+	netInterfaceByNameFn = func(name string) (*net.Interface, error) { return &net.Interface{Name: name, Index: 8}, nil }
+	if clsactTarget() != "" {
+		t.Error("old generation accepted")
+	}
+	netInterfaceByNameFn = func(name string) (*net.Interface, error) { return &net.Interface{Name: name, Index: 7}, nil }
+	if clsactTarget() != "wlan2" {
+		t.Error("current AP rejected")
 	}
 }

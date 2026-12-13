@@ -291,7 +291,10 @@ func TestParseFilterMsgsTruncatedNeverPanics(t *testing.T) {
 }
 
 func TestClsactStatusOK(t *testing.T) {
-	if (ClsactStatus{Qdisc: true, IngressBPF: true, MapOK: true}).OK() != true {
+	if (ClsactStatus{Qdisc: true, IngressBPF: true, MapOK: true}).OK() {
+		t.Fatal("ingress-only status must report missing egress")
+	}
+	if !(ClsactStatus{Qdisc: true, IngressBPF: true, EgressBPF: true, MapOK: true}).OK() {
 		t.Fatal("三项齐备应 OK")
 	}
 	if (ClsactStatus{Qdisc: true, IngressBPF: true, MapOK: false}).OK() {

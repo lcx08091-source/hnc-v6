@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"syscall"
 )
 
@@ -112,9 +113,9 @@ type ClsactStatus struct {
 	MapOK      bool // /sys/fs/bpf/hnc/ip_mark_map 可访问
 }
 
-// OK 与 `hnc_clsact_ctl check` 的 `"ok":true` 口径一致: qdisc && ingress bpf && map 就绪。
+// OK 与 `hnc_clsact_ctl check` 的 `"ok":true` 口径一致: qdisc、双向挂钩及映射均就绪。
 func (s ClsactStatus) OK() bool {
-	return s.Qdisc && s.IngressBPF && s.MapOK
+	return s.Qdisc && s.IngressBPF && s.EgressBPF && s.MapOK
 }
 
 type netlinkErrno struct {
@@ -470,10 +471,17 @@ func CheckClsactBPF(ifindex int, mapPinPath string) (ClsactStatus, error) {
 		return ClsactStatus{}, eerr
 	}
 
-	if fi, serr := os.Lstat(mapPinPath); serr == nil {
-		st.MapOK = fi.Mode().IsRegular()
-	} else if !errors.Is(serr, os.ErrNotExist) {
-		return st, serr
+	dir := filepath.Dir(mapPinPath)
+	st.MapOK = true
+	for _, pin := range []string{mapPinPath, filepath.Join(dir, "mac_mark_map"), filepath.Join(dir, "dev_stats_map")} {
+		fi, err := os.Lstat(pin)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return st, err
+		}
+		if err != nil || !fi.Mode().IsRegular() {
+			st.MapOK = false
+			break
+		}
 	}
 	return st, nil
 }

@@ -1369,65 +1369,77 @@ func isValidHotspotIfaceName(iface string) bool {
 	return ifaceNameRE.MatchString(iface)
 }
 
-// clsactCheckResult is the JSON response for clsact_check action.
+// 控制器核验 qdisc、双向挂钩和映射，外层 ok 仅表示查询是否完成。
 type clsactCheckResult struct {
 	OK        bool   `json:"ok"`
 	Clsact    bool   `json:"clsact"`
 	BPFFilter bool   `json:"bpf_filter"`
 	Map       bool   `json:"map"`
+	Egress    bool   `json:"egress_filter"`
+	Degraded  bool   `json:"egress_degraded"`
+	Available bool   `json:"check_available"`
+	Reason    string `json:"reason_code,omitempty"`
 	Watchdog  bool   `json:"watchdog"`
 	Iface     string `json:"iface"`
 }
 
-// actionClsactCheck 查询 clsact qdisc / pref1 BPF filter / map pin 三态。
-// 与分叉版不同: 探测走 hnc_clsact_ctl check(netlink 直通, 不依赖
-// /system/bin/tc —— ColorOS 魔改 tc 会拒 ingress 关键字), 且多报 map 态。
+func clsactReadback(hncDir, iface string) (clsactCheckResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := hardenCmd(exec.CommandContext(ctx, filepath.Join(hncDir, "bin", "hnc_clsact_ctl"), "check", iface, "--hooks"))
+	cmd.Env = hubAppendAndroidEnv("PATH="+hncExecPATH, "HNC_DIR="+hncDir)
+	out, err := cmd.Output()
+	var probe struct {
+		clsactCheckResult
+		Qdisc   bool `json:"qdisc"`
+		MAC     bool `json:"mac_map"`
+		Stats   bool `json:"stats_map"`
+		Ifindex int  `json:"ifindex"`
+	}
+	if err != nil || json.Unmarshal(out, &probe) != nil || !probe.Available || probe.Iface != iface ||
+		(probe.Ifindex > 0 && sysIfindex(iface) != probe.Ifindex) || readHotspotIfaceName(hncDir) != iface {
+		return clsactCheckResult{}, fmt.Errorf("clsact check unavailable")
+	}
+	result := probe.clsactCheckResult
+	result.Clsact = probe.Qdisc
+	result.OK = result.OK && result.Clsact && result.BPFFilter && result.Map && result.Egress && !result.Degraded && probe.MAC && probe.Stats
+	return result, nil
+}
+
 func actionClsactCheck(hncDir string) actionResp {
 	iface := readHotspotIfaceName(hncDir)
 	if iface == "" {
 		return actionResp{OK: false, Error: "hotspot not active"}
 	}
-
-	// ctl check 输出 {"iface":..,"ok":..,"qdisc":..,"bpf_filter":..,"map":..}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	cmd := hardenCmd(exec.CommandContext(ctx, hncDir+"/bin/hnc_clsact_ctl", "check", iface)) // v5.11: WaitDelay
-	cmd.Env = hubAppendAndroidEnv("PATH=" + hncExecPATH)
-	out, _ := cmd.CombinedOutput()
-	s := string(out)
-	hasClsact := strings.Contains(s, `"qdisc":true`)
-	hasBPF := strings.Contains(s, `"bpf_filter":true`)
-	hasMap := strings.Contains(s, `"map":true`)
-
-	// 有没有人在管: v5.33 起 clsact 的 10 秒自愈在 Go 看门狗里(hnc_clsact_watchdog.sh
-	// 已删, 原来 pgrep 它的写法在 v5.29 之后恒为 false)。看门狗在 = 有人管。
-	fs := procfind.New()
-	watchdogRunning := fs.FindPID(procfind.Spec("watchdog"), hncDir, fs.Table()) > 0
-
-	result := clsactCheckResult{
-		OK:        hasClsact && hasBPF && hasMap,
-		Clsact:    hasClsact,
-		BPFFilter: hasBPF,
-		Map:       hasMap,
-		Watchdog:  watchdogRunning,
-		Iface:     iface,
+	result, err := clsactReadback(hncDir, iface)
+	if err != nil {
+		return actionResp{OK: false, Error: err.Error(), Status: actionStatusFailed}
 	}
-	jsonBytes, _ := json.Marshal(result)
-	return actionResp{OK: true, Detail: string(jsonBytes)}
+	fs := procfind.New()
+	result.Watchdog = fs.FindPID(procfind.Spec("watchdog"), hncDir, fs.Table()) > 0
+	data, _ := json.Marshal(result)
+	return actionResp{OK: true, Detail: string(data)}
 }
 
-// actionClsactRepair 单次修复: hnc_offload_guard.sh clsact_repair(过 shell 的唯一闸门;
-// v5.33 前是 hnc_clsact_watchdog.sh repair)。
+// 无操作、单侧降级和控制器返回成功但未读回均不能报告修复完成。
 func actionClsactRepair(hncDir string) actionResp {
 	iface := readHotspotIfaceName(hncDir)
 	if iface == "" {
 		return actionResp{OK: false, Error: "hotspot not active"}
 	}
 	rc, out := runBin(hncDir, "hnc_offload_guard.sh", "clsact_repair", iface)
-	if rc != 0 {
-		return actionResp{OK: false, Error: "repair failed", Detail: strings.TrimSpace(out)}
+	applied := strings.TrimSpace(lastLine(strings.TrimSpace(out)))
+	if rc == 8 || applied == "degraded" {
+		return actionResp{OK: false, Error: "clsact egress degraded", Status: actionStatusPartial, Detail: "入口已核验，出口仍需恢复"}
 	}
-	return actionResp{OK: true, Detail: "clsact repaired"}
+	if rc != 0 || (applied != "installed" && applied != "ok") {
+		return actionResp{OK: false, Error: "repair failed", Detail: applied, Status: actionStatusFailed}
+	}
+	result, err := clsactReadback(hncDir, iface)
+	if err != nil || !result.OK {
+		return actionResp{OK: false, Error: "repair not verified", Status: actionStatusFailed}
+	}
+	return actionResp{OK: true, Detail: "clsact repaired", Status: actionStatusVerified}
 }
 
 // actionClsactModeSet 写 rules.json 顶层 clsact_bpf_mode(v5.33 起不再同步写旧键
@@ -1444,13 +1456,36 @@ func actionClsactModeSet(hncDir string, p map[string]string) actionResp {
 	if rc, out := runBin(hncDir, "json_set.sh", "top", "clsact_bpf_mode", mode); rc != 0 {
 		return actionResp{OK: false, Error: "write failed", Detail: strings.TrimSpace(out)}
 	}
+	var stored struct {
+		Mode string `json:"clsact_bpf_mode"`
+	}
+	data, err := os.ReadFile(filepath.Join(hncDir, "data", "rules.json"))
+	if err != nil || json.Unmarshal(data, &stored) != nil || stored.Mode != mode {
+		return actionResp{OK: false, Error: "mode write not verified", Status: actionStatusFailed}
+	}
+
 	rc, out := runBin(hncDir, "hnc_offload_guard.sh", "apply")
 	st := strings.TrimSpace(lastLine(strings.TrimSpace(out)))
-	if rc != 0 || !strings.HasPrefix(st, "{") {
-		// 模式已写入; guard 守护进程下一轮(≤60s)会按新模式执行
-		return actionResp{OK: true, Detail: "mode=" + mode + " 已保存, 兜底将在 60 秒内按新模式执行"}
+	var guard struct {
+		Mode   string `json:"mode"`
+		State  string `json:"offload_state"`
+		Reason string `json:"reason_code"`
+		Clsact string `json:"clsact"`
+		Active bool   `json:"fallback_active"`
 	}
-	return actionResp{OK: true, Detail: st}
+	if rc != 0 || json.Unmarshal([]byte(st), &guard) != nil || guard.Mode != mode || guard.State == "" || guard.Clsact == "" {
+		return actionResp{OK: false, Error: "mode pending sync", Status: actionStatusPendingSync, Detail: "模式已保存，运行状态尚未核验"}.withStep("config", actionStepVerified).withStep("runtime", actionStepPending)
+	}
+	status := actionStatusApplied
+	step := actionStepApplied
+	if guard.Reason == "restore_failed" || guard.Reason == "tether_setting_failed" ||
+		(mode == "on" && (!guard.Active || guard.Clsact != "installed")) ||
+		(mode == "off" && (guard.Active || guard.Clsact != "off")) ||
+		(mode == "auto" && (guard.Clsact == "failed" || guard.Clsact == "degraded")) {
+		status = actionStatusPartial
+		step = actionStepPartial
+	}
+	return actionResp{OK: true, Detail: st, Status: status}.withStep("config", actionStepVerified).withStep("runtime", step)
 }
 
 // writeActionResp 响应 JSON

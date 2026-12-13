@@ -26,6 +26,7 @@ LOG_FILE="$HNC_DIR/logs/offload_guard.log"
 STATUS="$RUN/offload_guard.json"
 STATE="$RUN/offload_guard.state"
 CLSACT_FLAG="$RUN/offload_guard.clsact"
+CLSACT_RETRY="$CLSACT_FLAG.retry"
 IPC_FLAG="$RUN/offload_guard.ipc"
 QUOTA_STATE="$RUN/offload_quota.state"
 ORIG_TETHER_DATA="$DATA_DIR/orig_tether_offload_disabled"
@@ -405,60 +406,164 @@ pref1_held_by_mirred() {
 
 clsact_artifacts() { [ -f "$HNC_DIR/bin/hnc_clsact.o" ] && [ -x "$CTL" ]; }
 
-clsact_ours_present() {
-    "$CTL" check "$1" 2>/dev/null | grep -qE '"(bpf_filter|egress_filter)":true'
+# 过滤器仅在当前热点代际匹配、两侧均读回、映射同步成功时标记为已安装。
+clsact_current() {
+    guard_valid_iface "$1" && hotspot_iface >/dev/null &&
+        [ "$1" = "$HOTSPOT_IFACE" ] && [ "$HOTSPOT_IFINDEX" != 0 ] &&
+        { [ -z "${2:-}" ] || [ "$2" = "$HOTSPOT_IFINDEX" ]; }
+}
+
+clsact_read() {
+    local snapshot idx
+    snapshot=$("$CTL" check "$1" --hooks 2>/dev/null) || return 1
+    case "$snapshot" in
+        '{'*'}') ;;
+        *) return 1 ;;
+    esac
+    case "$snapshot" in *'"check_available":true'*) ;; *) return 1 ;; esac
+    case "$snapshot" in
+        *'"ifindex":'*)
+            idx=${snapshot#*'"ifindex":'}; idx=${idx%%[!0-9]*}
+            [ "$idx" = "$2" ] || return 1 ;;
+    esac
+    case "$snapshot" in *'"iface":'*) case "$snapshot" in *"\"iface\":\"$1\""*) ;; *) return 1 ;; esac ;; esac
+    CLSACT_CHECK=$snapshot
+}
+
+clsact_ingress() {
+    case "$CLSACT_CHECK" in *'"qdisc":true'*) ;; *) return 1 ;; esac
+    case "$CLSACT_CHECK" in *'"bpf_filter":true'*) ;; *) return 1 ;; esac
+    case "$CLSACT_CHECK" in *'"map":true'*) return 0 ;; *) return 1 ;; esac
+}
+
+clsact_complete() {
+    clsact_ingress || return 1
+    case "$CLSACT_CHECK" in *'"ok":true'*) ;; *) return 1 ;; esac
+    case "$CLSACT_CHECK" in *'"egress_filter":true'*) ;; *) return 1 ;; esac
+    case "$CLSACT_CHECK" in *'"egress_degraded":false'*) ;; *) return 1 ;; esac
+    case "$CLSACT_CHECK" in *'"mac_map":true'*) ;; *) return 1 ;; esac
+    case "$CLSACT_CHECK" in *'"stats_map":true'*) return 0 ;; *) return 1 ;; esac
+}
+
+clsact_marker() {
+    [ -f "$CLSACT_FLAG" ] && [ ! -L "$CLSACT_FLAG" ] || return 1
+    {
+        read -r CLSACT_SAVED || return 1
+        read -r CLSACT_SAVED_IDX || CLSACT_SAVED_IDX=""
+    } < "$CLSACT_FLAG"
+    guard_valid_iface "$CLSACT_SAVED" || return 1
+    # 兼容老版本只有第一行接口名的标记，ctl 仍对每个挂钩作完整归属检查。
+    case "$CLSACT_SAVED_IDX" in '' ) ;; 0*|*[!0-9]*|???????????*) return 1 ;; esac
+    return 0
+}
+
+clsact_claim() {
+    local tmp="$CLSACT_FLAG.tmp.$$"
+    if clsact_marker && [ "$CLSACT_SAVED" = "$1" ] && [ "$CLSACT_SAVED_IDX" = "$2" ]; then
+        return 0
+    fi
+    printf '%s\n%s\n' "$1" "$2" > "$tmp" && mv -f "$tmp" "$CLSACT_FLAG" && return 0
+    rm -f "$tmp"
+    return 1
+}
+
+clsact_remove() {
+    local old idx actual
+    [ -e "$CLSACT_FLAG" ] || return 0
+    clsact_marker && [ -x "$CTL" ] && [ -r "$SYS_NET" ] && [ -x "$SYS_NET" ] || return 1
+    old=$CLSACT_SAVED
+    idx=$CLSACT_SAVED_IDX
+    actual=$(guard_ifindex "$old")
+    [ ! -e "$SYS_NET/$old" ] || [ "$actual" != 0 ] || return 1
+    [ -n "$idx" ] || idx=$actual
+    if [ "$idx" != 0 ]; then
+        "$CTL" uninstall "$old" --ifindex "$idx" >> "$LOG_FILE" 2>&1 || return 1
+    else
+        "$CTL" uninstall "$old" >> "$LOG_FILE" 2>&1 || return 1
+    fi
+    if [ -e "$SYS_NET/$old" ] && [ "$(guard_ifindex "$old")" = "$idx" ]; then
+        clsact_read "$old" "$idx" || return 1
+        case "$CLSACT_CHECK" in *'"bpf_filter":false'*) ;; *) return 1 ;; esac
+        case "$CLSACT_CHECK" in *'"egress_filter":false'*) ;; *) return 1 ;; esac
+    fi
+    rm -f "$CLSACT_FLAG" "$CLSACT_RETRY"
+}
+
+clsact_retry_due() {
+    local prev old_idx at delay now
+    CLSACT_DELAY=60
+    [ -f "$CLSACT_RETRY" ] || return 0
+    read -r prev old_idx at delay < "$CLSACT_RETRY" || return 0
+    [ "$prev" = "$1" ] && [ "$old_idx" = "$2" ] || return 0
+    case "$at" in ''|0*|*[!0-9]*|???????????*) return 0 ;; esac
+    case "$delay" in 60|120|240|300) ;; *) return 0 ;; esac
+    now=$(now_s)
+    [ "$now" -lt "$at" ] && return 0
+    [ $((now - at)) -ge "$delay" ] || return 1
+    CLSACT_DELAY=$((delay * 2))
+    [ "$CLSACT_DELAY" -le 300 ] || CLSACT_DELAY=300
+    return 0
+}
+
+clsact_defer() {
+    printf '%s %s %s %s\n' "$1" "$2" "$(now_s)" "$CLSACT_DELAY" > "$CLSACT_RETRY"
 }
 
 clsact_apply() {
-    local ifc="$1"
-    clsact_artifacts || { echo unavailable; return; }
-    [ -n "$ifc" ] || { echo unavailable; return; }
-    if clsact_ours_present "$ifc"; then
-        printf '%s\n' "$ifc" > "$CLSACT_FLAG" 2>/dev/null
-        sh "$HNC_DIR/bin/hnc_clsact_sync.sh" >> "$LOG_FILE" 2>&1 || true
-        echo installed; return
+    local ifc="$1" idx rc=0 before=0
+    clsact_artifacts && clsact_current "$ifc" || { echo unavailable; return; }
+    idx=$HOTSPOT_IFINDEX
+    if [ -e "$CLSACT_FLAG" ]; then
+        clsact_marker || { echo failed; return; }
+        if [ "$CLSACT_SAVED" != "$ifc" ] ||
+           { [ -n "$CLSACT_SAVED_IDX" ] && [ "$CLSACT_SAVED_IDX" != "$idx" ]; }; then
+            clsact_remove "$CLSACT_SAVED" || { echo failed; return; }
+        fi
     fi
     if pref1_held_by_mirred "$ifc"; then
         echo skipped_pref1_mirred; return
     fi
-    if "$CTL" install "$ifc" >> "$LOG_FILE" 2>&1; then
-        printf '%s\n' "$ifc" > "$CLSACT_FLAG" 2>/dev/null
-        sh "$HNC_DIR/bin/hnc_clsact_sync.sh" >> "$LOG_FILE" 2>&1 || true
-        echo installed
-    else
-        echo failed
-    fi
-}
+    clsact_read "$ifc" "$idx" || { echo failed; return; }
+    if clsact_complete; then before=1; fi
 
-clsact_remove() {
-    local ifc="$1"
-    [ -f "$CLSACT_FLAG" ] || return 0
-    local saved check
-    saved=$(head -n1 "$CLSACT_FLAG")
-    [ -n "$saved" ] && ifc=$saved
-    case "$ifc" in ""|.|..|*[!a-zA-Z0-9_.:-]*) return 1 ;; esac
-    [ -d "$SYS_NET" ] && [ -x "$SYS_NET" ] || return 1
-    if [ -e "$SYS_NET/$ifc" ]; then
-        [ -x "$CTL" ] || return 1
-        check=$("$CTL" check "$ifc" 2>/dev/null)
-        case "$check" in
-            *'"bpf_filter":true'*|*'"egress_filter":true'*)
-                "$CTL" uninstall "$ifc" >> "$LOG_FILE" 2>&1 || return 1
-                check=$("$CTL" check "$ifc" 2>/dev/null) ;;
-        esac
-        case "$check" in *'"bpf_filter":false'*) ;; *) return 1 ;; esac
-        case "$check" in *'"egress_filter":false'*) ;; *) return 1 ;; esac
+    # 写前登记，进程中断或部分安装后仍保留可清理的接口与代际。
+    clsact_current "$ifc" "$idx" && clsact_claim "$ifc" "$idx" || { echo failed; return; }
+    if [ "$before" = 0 ] && clsact_retry_due "$ifc" "$idx"; then
+        "$CTL" install "$ifc" "$HNC_DIR/bin/hnc_clsact.o" --ifindex "$idx" >> "$LOG_FILE" 2>&1 || rc=$?
+        if ! clsact_current "$ifc" "$idx" || ! clsact_read "$ifc" "$idx"; then
+            clsact_defer "$ifc" "$idx"
+            echo failed; return
+        fi
+        if [ "$rc" != 0 ] && [ "$rc" != 8 ]; then
+            clsact_defer "$ifc" "$idx"
+            echo failed; return
+        fi
+        if ! clsact_complete; then
+            clsact_defer "$ifc" "$idx"
+        fi
     fi
-    rm -f "$CLSACT_FLAG"
+
+    clsact_ingress || { echo failed; return; }
+    if ! sh "$HNC_DIR/bin/hnc_clsact_sync.sh" "$ifc" >> "$LOG_FILE" 2>&1 ||
+       ! clsact_current "$ifc" "$idx"; then
+        echo failed; return
+    fi
+    if ! clsact_complete || [ "$rc" = 8 ]; then
+        echo degraded; return
+    fi
+    rm -f "$CLSACT_RETRY"
+    if [ "$before" = 1 ] && [ "${2:-}" = repair ]; then echo ok; else echo installed; fi
 }
 
 clsact_wanted() {
     local ifc="$1" m
-    clsact_artifacts || return 1
+    clsact_artifacts && clsact_current "$ifc" || return 1
     m=$(guard_mode)
     case "$m" in
         on) ;;
-        auto) [ -f "$CLSACT_FLAG" ] || [ "$(st_get fallback)" = 1 ] || return 1 ;;
+        auto)
+            [ -f "$CLSACT_FLAG" ] || [ "$(st_get fallback)" = 1 ] || return 1
+            has_active_policy "$ifc" UNKNOWN || return 1 ;;
         *) return 1 ;;
     esac
     [ -n "$ifc" ] && pref1_held_by_mirred "$ifc" && return 1
@@ -664,7 +769,11 @@ tick() {
         fi
         [ "$mode" = auto ] && [ "$state" = ACTIVE ] && detail="检测到 tether BPF 流量; $detail"
         [ "$mode" = auto ] && [ "$t0_preempt" = 1 ] && [ "$state" != NOMAP ] && detail="检测到已启用的控制策略; $detail"
-        [ "$cl" = skipped_pref1_mirred ] && detail="$detail; clsact 打标跳过(pref 1 为旧版 mirred)"
+        case "$cl" in
+            skipped_pref1_mirred) detail="$detail，旧版 mirred 占用优先级 1，跳过 clsact 打标" ;;
+            degraded) detail="$detail，仅核验了 clsact 入口，出口统计不可用" ;;
+            failed) detail="$detail，clsact 挂钩或映射同步未核验" ;;
+        esac
         case "$HWNAT_ST" in
             disabled) detail="$detail，已确认可见 MTK 开关关闭" ;;
             already_disabled) detail="$detail，可见 MTK 开关原本已关闭" ;;
@@ -751,18 +860,16 @@ guard_plan_sleep() {
 }
 
 clsact_repair() {
-    local ifc="$1"
-    clsact_wanted "$ifc" || { echo not_wanted; return 0; }
-    [ -n "$ifc" ] || { echo unavailable; return 0; }
-    case "$("$CTL" check "$ifc" 2>/dev/null)" in
-        *'"ok":true'*) echo ok; return 0 ;;
-    esac
-    log "clsact state incomplete on $ifc, repairing"
-    local r
-    r=$(clsact_apply "$ifc")
-    [ "$r" = installed ] && log "clsact repaired on $ifc" || log "ERROR: clsact repair on $ifc: $r"
+    local ifc="$1" r
+    clsact_wanted "$ifc" || { echo not_wanted; return 3; }
+    r=$(clsact_apply "$ifc" repair)
     echo "$r"
-    [ "$r" = installed ]
+    case "$r" in
+        ok) return 0 ;;
+        installed) log "clsact repaired on $ifc"; return 0 ;;
+        degraded) log "clsact egress degraded on $ifc"; return 8 ;;
+        *) log "ERROR: clsact repair on $ifc: $r"; return 1 ;;
+    esac
 }
 
 OG_LOCK="$RUN/offload_guard.lock"

@@ -40,7 +40,7 @@ IFACE=$(active_iface)
 case "$IFACE" in ''|.|..|*[!a-zA-Z0-9_.:-]*) inactive ;; esac
 [ -z "$EXPLICIT" ] || [ "$EXPLICIT" = "$IFACE" ] || exit 1
 [ -x "$CTL" ] || inactive
-_CHECK=$("$CTL" check "$IFACE" 2>/dev/null) || exit $?
+_CHECK=$("$CTL" check "$IFACE" --hooks 2>/dev/null) || exit $?
 case "$_CHECK" in
     *'"check_available":false'*) exit 1 ;;
     *'"map":true'*) ;;

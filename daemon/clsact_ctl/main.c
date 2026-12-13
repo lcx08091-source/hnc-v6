@@ -935,8 +935,13 @@ static int get_or_pin_map(int new_fd, const char *pin_path,
 static int unpin_map(const char *path, int expected_fd)
 {
     int fd = open_pinned_path(path, 1);
-    if (fd < 0)
-        return errno == ENOENT ? 0 : -1;
+    if (fd < 0) {
+        /* 没有 BPF 系统调用的机型也能幂等清理确认不存在的 pin。 */
+        if (errno == ENOENT)
+            return 0;
+        struct stat st;
+        return lstat(path, &st) < 0 && errno == ENOENT ? 0 : -1;
+    }
     struct bpf_map_info current, old;
     int valid = bpf_map_get_info_by_fd(fd, &current) == 0 && hnc_map_schema(path, &current);
     if (expected_fd >= 0) {
@@ -1418,14 +1423,14 @@ static int remove_egress_state(const char *iface)
            (unlink(path) == 0 || errno == ENOENT) ? 0 : -EIO;
 }
 
-static int cmd_install(const char *iface, const char *obj)
+static int cmd_install(const char *iface, const char *obj, unsigned expected_index)
 {
     unsigned ifindex = if_nametoindex(iface);
     if (ifindex == 0) {
         LOGE("iface %s not found", iface);
         return RC_IFACE;
     }
-    if (verify_ether_iface(iface) != 0)
+    if ((expected_index && ifindex != expected_index) || verify_ether_iface(iface) != 0)
         return RC_IFACE;
 
     struct elf_ctx c;
@@ -1544,7 +1549,7 @@ static int cmd_install(const char *iface, const char *obj)
     return rc != 0 ? RC_NETLINK : partial ? RC_PARTIAL : RC_OK;
 }
 
-static int cmd_check(const char *iface)
+static int cmd_check(const char *iface, int hooks_only)
 {
     static const char *const kAppPolicyPaths[] = {
         "/sys/fs/bpf/hnc_app_policy",
@@ -1594,7 +1599,7 @@ static int cmd_check(const char *iface)
             sp = -1;
         }
     }
-    int app_cnt = count_first_readable_map(kAppPolicyPaths,
+    int app_cnt = hooks_only ? -1 : count_first_readable_map(kAppPolicyPaths,
                                            sizeof(kAppPolicyPaths) / sizeof(kAppPolicyPaths[0]),
                                            &app_present);
     int bpf_readable = (ip_cnt >= 0 || mac_cnt >= 0 || app_cnt >= 0) ? 1 : 0;
@@ -1616,18 +1621,20 @@ static int cmd_check(const char *iface)
 
     int tether_present = 0, tether_lim_readable = 0;
     int tether_lim_entries = 0, tether_lim_nonzero = 0;
-    probe_tether_limit_state(&tether_present, &tether_lim_readable,
-                             &tether_lim_entries, &tether_lim_nonzero);
+    int down6_cnt = -1, down4_cnt = -1, up6_cnt = -1, up4_cnt = -1;
+    if (!hooks_only) {
+        probe_tether_limit_state(&tether_present, &tether_lim_readable,
+                                 &tether_lim_entries, &tether_lim_nonzero);
 
-    int down6_cnt = count_first_readable_map(kDown6Paths, sizeof(kDown6Paths) / sizeof(kDown6Paths[0]),
-                                             &tether_present);
-    int down4_cnt = count_first_readable_map(kDown4Paths, sizeof(kDown4Paths) / sizeof(kDown4Paths[0]),
-                                             &tether_present);
-    int up6_cnt   = count_first_readable_map(kUp6Paths, sizeof(kUp6Paths) / sizeof(kUp6Paths[0]),
-                                             &tether_present);
-    int up4_cnt   = count_first_readable_map(kUp4Paths, sizeof(kUp4Paths) / sizeof(kUp4Paths[0]),
-                                             &tether_present);
-
+        down6_cnt = count_first_readable_map(kDown6Paths, sizeof(kDown6Paths) / sizeof(kDown6Paths[0]),
+                                                 &tether_present);
+        down4_cnt = count_first_readable_map(kDown4Paths, sizeof(kDown4Paths) / sizeof(kDown4Paths[0]),
+                                                 &tether_present);
+        up6_cnt   = count_first_readable_map(kUp6Paths, sizeof(kUp6Paths) / sizeof(kUp6Paths[0]),
+                                                 &tether_present);
+        up4_cnt   = count_first_readable_map(kUp4Paths, sizeof(kUp4Paths) / sizeof(kUp4Paths[0]),
+                                                 &tether_present);
+    }
     int flow_total = 0;
     if (down6_cnt > 0) flow_total += down6_cnt;
     if (down4_cnt > 0) flow_total += down4_cnt;
@@ -1916,7 +1923,7 @@ static int scan_hnc_filters(int nlfd, int detach)
     return rc;
 }
 
-static int cmd_uninstall(const char *iface, int force_all)
+static int cmd_uninstall(const char *iface, int force_all, unsigned expected_index)
 {
     if (!iface || !iface[0])
         return RC_USAGE;
@@ -1929,11 +1936,13 @@ static int cmd_uninstall(const char *iface, int force_all)
         rc = scan_hnc_filters(nlfd, 1);
     } else {
         unsigned ifindex = if_nametoindex(iface);
-        if (ifindex != 0U)
+        /* 同名新代不是旧记录的卸载目标。仅检查共享 pin 是否还在使用。 */
+        int replaced = expected_index && ifindex && ifindex != expected_index;
+        if (ifindex && !replaced)
             rc = detach_hnc_filters_on_ifindex(nlfd, ifindex);
-        else if (errno != ENXIO && errno != ENODEV)
+        else if (!ifindex && errno != ENXIO && errno != ENODEV)
             rc = -1;
-        if (rc == 0)
+        if (rc == 0 && !replaced)
             rc = remove_egress_state(iface);
     }
     int others = rc == 0 ? scan_hnc_filters(nlfd, 0) : -1;
@@ -1954,12 +1963,12 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
         "usage:\n"
-        "  %s install   <iface> [obj_path]\n"
-        "  %s repair    <iface> [obj_path]\n"
-        "  %s check     <iface>\n"
+        "  %s install   <iface> [obj_path] [--ifindex N]\n"
+        "  %s repair    <iface> [obj_path] [--ifindex N]\n"
+        "  %s check     <iface> [--hooks]\n"
         "  %s update    <ip|mac> <mark>\n"
         "  %s sync                     (reads '<ip|mac> <mark>' lines from stdin)\n"
-        "  %s uninstall <iface|--all> [--all]\n"
+        "  %s uninstall <iface|--all> [--all|--ifindex N]\n"
         "  %s --version\n",
         prog, prog, prog, prog, prog, prog, prog);
 }
@@ -1968,6 +1977,18 @@ static int run_command(int argc, char **argv)
 {
     if (argc < 2) { usage(argv[0]); return RC_USAGE; }
     const char *cmd = argv[1];
+    unsigned expected_index = 0;
+    if (argc >= 5 && !strcmp(argv[argc-2], "--ifindex") &&
+        (!strcmp(cmd, "install") || !strcmp(cmd, "repair") || !strcmp(cmd, "uninstall"))) {
+        char *end = NULL;
+        errno = 0;
+        unsigned long n = strtoul(argv[argc-1], &end, 10);
+        if (errno || !n || n > INT32_MAX || *end || !isdigit((unsigned char)argv[argc-1][0]) ||
+            !strcmp(argv[2], "--all"))
+            return RC_USAGE;
+        expected_index = (unsigned)n;
+        argc -= 2;
+    }
     if (strcmp(cmd, "--version") == 0) {
         printf("hnc_clsact_ctl %s\n", HNC_VERSION);
         return RC_OK;
@@ -1984,11 +2005,13 @@ static int run_command(int argc, char **argv)
             else
                 obj = OBJ_PATH_DEFAULT;
         }
-        return cmd_install(argv[2], obj);
+        if (argc > 4 || !strcmp(obj, "--ifindex"))
+            return RC_USAGE;
+        return cmd_install(argv[2], obj, expected_index);
     }
     if (strcmp(cmd, "check") == 0) {
         if (argc < 3) { usage(argv[0]); return RC_USAGE; }
-        return cmd_check(argv[2]);
+        return cmd_check(argv[2], argc == 4 && !strcmp(argv[3], "--hooks"));
     }
     if (strcmp(cmd, "update") == 0) {
         if (argc < 4) { usage(argv[0]); return RC_USAGE; }
@@ -1999,7 +2022,9 @@ static int run_command(int argc, char **argv)
     if (strcmp(cmd, "uninstall") == 0) {
         if (argc < 3) { usage(argv[0]); return RC_USAGE; }
         int force_all = (argc >= 4 && strcmp(argv[3], "--all") == 0) ? 1 : 0;
-        return cmd_uninstall(argv[2], force_all);
+        if (argc != 3 && !(argc == 4 && force_all && !expected_index))
+            return RC_USAGE;
+        return cmd_uninstall(argv[2], force_all, expected_index);
     }
     usage(argv[0]);
     return RC_USAGE;

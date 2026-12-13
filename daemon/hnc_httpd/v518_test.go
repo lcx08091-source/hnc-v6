@@ -43,13 +43,13 @@ func TestClsactModeSetAction(t *testing.T) {
 	for _, d := range []string{"data", "run", "bin"} {
 		_ = os.MkdirAll(filepath.Join(dir, d), 0o755)
 	}
-	writeStub(t, dir, "json_set.sh", `echo "$*" >> "$HNC_DIR/run/json_set.log"`+"\n")
+	writeStub(t, dir, "json_set.sh", `echo "$*" >> "$HNC_DIR/run/json_set.log"; printf '{"clsact_bpf_mode":"%s"}\n' "$3" > "$HNC_DIR/data/rules.json"`+"\n")
 	writeStub(t, dir, "hnc_offload_guard.sh", `echo "guard $*" >> "$HNC_DIR/run/json_set.log"; echo '{"mode":"on","offload_state":"IDLE","fallback_active":true,"since":1,"detail":"x","last_check":2,"slowpath":"ok","clsact":"unavailable","iface":"wlan2"}'`+"\n")
 	if r := actionClsactModeSet(dir, map[string]string{"mode": "turbo"}); r.OK {
 		t.Fatal("bad mode accepted")
 	}
 	r := actionClsactModeSet(dir, map[string]string{"mode": "on"})
-	if !r.OK || !strings.HasPrefix(r.Detail, `{"mode":"on"`) {
+	if !r.OK || r.Status != actionStatusPartial || !strings.HasPrefix(r.Detail, `{"mode":"on"`) {
 		t.Fatalf("mode_set on = %+v", r)
 	}
 	log, _ := os.ReadFile(filepath.Join(dir, "run", "json_set.log"))

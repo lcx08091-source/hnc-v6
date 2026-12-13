@@ -8,6 +8,7 @@ gseed() {
              "$HNC_TEST_DIR/sysnet/wlan2" "$HNC_TEST_DIR/stub"
     rm -f "$HNC_TEST_DIR/run/offload_guard"* 2>/dev/null
     echo "ACTIVE:wlan2" > "$HNC_TEST_DIR/run/hnc_state"
+    echo 7 > "$HNC_TEST_DIR/sysnet/wlan2/ifindex"
     _rules=$1
     [ -n "$_rules" ] || _rules='{"devices":{"aa:bb:cc:00:00:01":{"limit_enabled":true}}}'
     printf '%s\n' "$_rules" > "$HNC_TEST_DIR/data/rules.json"
@@ -178,13 +179,30 @@ echo "$out" | grep -qE '^[0-9]+ (none|hotspot|clients)$' && [ -f "$HNC_TEST_DIR/
 
 # 假 hnc_clsact_ctl: check 的结果由 $HNC_DIR/ctl_check 决定, 记下每次调用
 mkctl() {
+    echo '{"check_available":true,"ok":true,"qdisc":true,"bpf_filter":true,"map":true,"egress_expected":true,"egress_filter":true,"egress_degraded":false,"mac_map":true,"stats_map":true}' > "$HNC_TEST_DIR/ctl_full"
+    echo '{"check_available":true,"ok":false,"qdisc":true,"bpf_filter":false,"map":false,"egress_filter":false}' > "$HNC_TEST_DIR/ctl_none"
+    cp "$HNC_TEST_DIR/ctl_none" "$HNC_TEST_DIR/ctl_check"
     : > "$HNC_TEST_DIR/bin/hnc_clsact.o"
     {
         printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
         cat <<'STUB'
 echo "$*" >> "$HNC_DIR/ctl.log"
 case "$1" in
-    check) cat "$HNC_DIR/ctl_check" 2>/dev/null ;;
+    check)
+        [ ! -e "$HNC_DIR/deny" ] || exit 3
+        cat "$HNC_DIR/ctl_check" ;;
+    install)
+        [ ! -e "$HNC_DIR/drop" ] || exit 0
+        if [ -e "$HNC_DIR/partial" ]; then
+            echo '{"check_available":true,"ok":false,"qdisc":true,"bpf_filter":true,"map":true,"egress_expected":true,"egress_filter":false,"egress_degraded":true}' > "$HNC_DIR/ctl_check"
+            exit 8
+        fi
+        cp "$HNC_DIR/ctl_full" "$HNC_DIR/ctl_check" ;;
+    uninstall)
+        [ ! -e "$HNC_DIR/fail_remove" ] || exit 3
+        [ ! -e "$HNC_DIR/drop_remove" ] || exit 0
+        cp "$HNC_DIR/ctl_none" "$HNC_DIR/ctl_check" ;;
+    sync) cat >/dev/null; [ ! -e "$HNC_DIR/fail_sync" ] || exit 5 ;;
 esac
 exit 0
 STUB
@@ -196,10 +214,10 @@ STUB
 test_start "offload guard: clsact_repair —— 状态全就不动, 不全就重装(on 模式)"
 gseed '{"clsact_bpf_mode":"on"}'
 mkctl
-echo '{"ok":true,"bpf_filter":true}' > "$HNC_TEST_DIR/ctl_check"
+cp "$HNC_TEST_DIR/ctl_full" "$HNC_TEST_DIR/ctl_check"
 r1=$(grun clsact_repair wlan2)
 n1=$(grep -c install "$HNC_TEST_DIR/ctl.log")
-echo '{"ok":false,"bpf_filter":false}' > "$HNC_TEST_DIR/ctl_check"
+cp "$HNC_TEST_DIR/ctl_none" "$HNC_TEST_DIR/ctl_check"
 r2=$(grun clsact_repair wlan2; echo "rc=$?")
 grep -q '^install wlan2' "$HNC_TEST_DIR/ctl.log" && n2=1 || n2=0
 [ "$r1" = ok ] && [ "$n1" = 0 ] && echo "$r2" | grep -q '^installed' && echo "$r2" | grep -q 'rc=0' && [ "$n2" = 1 ] \
@@ -208,11 +226,11 @@ grep -q '^install wlan2' "$HNC_TEST_DIR/ctl.log" && n2=1 || n2=0
 test_start "offload guard: clsact_repair 守同一道闸门(auto 未兜底 / pref1 被 mirred 占用 → 不装)"
 gseed '{"clsact_bpf_mode":"auto"}'
 mkctl
-echo '{"ok":false,"bpf_filter":false}' > "$HNC_TEST_DIR/ctl_check"
+cp "$HNC_TEST_DIR/ctl_none" "$HNC_TEST_DIR/ctl_check"
 r1=$(grun clsact_repair wlan2)
 gseed '{"clsact_bpf_mode":"on"}'
 mkctl
-echo '{"ok":false,"bpf_filter":false}' > "$HNC_TEST_DIR/ctl_check"
+cp "$HNC_TEST_DIR/ctl_none" "$HNC_TEST_DIR/ctl_check"
 echo "mirred (Egress Redirect to device ifb0) stolen" > "$HNC_TEST_DIR/tc_show"
 r2=$(grun clsact_repair wlan2)
 rm -f "$HNC_TEST_DIR/tc_show"
@@ -221,3 +239,77 @@ rm -f "$HNC_TEST_DIR/tc_show"
 
 test_start "clsact: hnc_clsact_watchdog.sh 已并进 offload guard(不再有第二份闸门 / 热点口探测)"
 [ ! -e "$HNC_REPO_ROOT/bin/hnc_clsact_watchdog.sh" ] && test_pass || test_fail "hnc_clsact_watchdog.sh 还在"
+
+test_start "clsact 仅剩出口、仅剩入口或声明 ok 但无 map 都必须补齐再读回"
+gseed '{"clsact_bpf_mode":"on"}'
+mkctl
+_bad=0
+for _c in '"bpf_filter":false,"egress_filter":true,"map":true' \
+    '"bpf_filter":true,"egress_filter":false,"map":true' \
+    '"bpf_filter":true,"egress_filter":true,"map":false'; do
+    printf '{"check_available":true,"ok":true,"qdisc":true,"egress_expected":true,%s}\n' "$_c" > "$HNC_TEST_DIR/ctl_check"
+    _r=$(grun clsact_repair wlan2)
+    [ "$_r" = installed ] && cmp -s "$HNC_TEST_DIR/ctl_full" "$HNC_TEST_DIR/ctl_check" || _bad=1
+done
+[ "$_bad" = 0 ] && [ "$(grep -c '^install ' "$HNC_TEST_DIR/ctl.log")" = 3 ] && test_pass || test_fail "$(cat "$HNC_TEST_DIR/ctl.log")"
+
+test_start "clsact 空返回成功、拒绝读取、同步失败均不得显示 repaired"
+gseed '{"clsact_bpf_mode":"on"}'
+mkctl
+: > "$HNC_TEST_DIR/drop"
+grun clsact_repair wlan2 >/dev/null; _a=$?
+: > "$HNC_TEST_DIR/deny"; : > "$HNC_TEST_DIR/ctl.log"
+grun clsact_repair wlan2 >/dev/null; _b=$?
+grep -q '^install ' "$HNC_TEST_DIR/ctl.log"; _wrong=$?
+rm -f "$HNC_TEST_DIR/drop" "$HNC_TEST_DIR/deny"
+cp "$HNC_TEST_DIR/ctl_full" "$HNC_TEST_DIR/ctl_check"
+: > "$HNC_TEST_DIR/fail_sync"
+grun clsact_repair wlan2 >/dev/null; _c=$?
+[ "$_a" != 0 ] && [ "$_b" != 0 ] && [ "$_c" != 0 ] && [ "$_wrong" != 0 ] && test_pass || test_fail "$_a $_b $_c wrong=$_wrong"
+
+test_start "clsact 降级时入口可用，持续失败限频并允许再次晋级"
+gseed '{"clsact_bpf_mode":"on"}'
+mkctl
+: > "$HNC_TEST_DIR/partial"
+_r1=$(grun clsact_repair wlan2); _a=$?
+_r2=$(grun clsact_repair wlan2); _b=$?
+_n=$(grep -c '^install ' "$HNC_TEST_DIR/ctl.log")
+rm -f "$HNC_TEST_DIR/partial" "$HNC_TEST_DIR/run/offload_guard.clsact.retry"
+_r3=$(grun clsact_repair wlan2); _c=$?
+[ "$_a" = 8 ] && [ "$_b" = 8 ] && [ "$_n" = 1 ] && [ "$_c" = 0 ] && [ "$_r3" = installed ] &&
+    test_pass || test_fail "$_r1 $_a $_r2 $_b n=$_n $_r3 $_c"
+
+test_start "clsact 切换接口先核验旧侧清理，失败保留原始记录再试"
+gseed '{"clsact_bpf_mode":"on"}'
+mkctl
+mkdir -p "$HNC_TEST_DIR/sysnet/ap0"
+echo 6 > "$HNC_TEST_DIR/sysnet/ap0/ifindex"
+printf 'ap0\n6\n' > "$HNC_TEST_DIR/run/offload_guard.clsact"
+cp "$HNC_TEST_DIR/ctl_full" "$HNC_TEST_DIR/ctl_check"
+: > "$HNC_TEST_DIR/fail_remove"
+grun clsact_repair wlan2 >/dev/null; _a=$?
+rm -f "$HNC_TEST_DIR/fail_remove"; : > "$HNC_TEST_DIR/drop_remove"
+grun clsact_repair wlan2 >/dev/null; _b=$?
+_old=$(head -1 "$HNC_TEST_DIR/run/offload_guard.clsact")
+grep -q '^install ' "$HNC_TEST_DIR/ctl.log"; _wrong=$?
+rm -f "$HNC_TEST_DIR/drop_remove"
+grun clsact_repair wlan2 >/dev/null; _c=$?
+[ "$_a" != 0 ] && [ "$_b" != 0 ] && [ "$_old" = ap0 ] && [ "$_wrong" != 0 ] &&
+    [ "$_c" = 0 ] && [ "$(head -1 "$HNC_TEST_DIR/run/offload_guard.clsact")" = wlan2 ] &&
+    grep -q '^uninstall ap0 --ifindex 6' "$HNC_TEST_DIR/ctl.log" &&
+    grep -q '^install wlan2' "$HNC_TEST_DIR/ctl.log" && test_pass || test_fail "rc=$_a $_b $_c old=$_old $(cat "$HNC_TEST_DIR/ctl.log")"
+
+test_start "clsact 不向非当前热点授权控制，同名重建时带旧 ifindex 清理"
+gseed '{"clsact_bpf_mode":"on"}'
+mkctl
+mkdir -p "$HNC_TEST_DIR/sysnet/ap0"
+echo 6 > "$HNC_TEST_DIR/sysnet/ap0/ifindex"
+grun clsact_wanted ap0 >/dev/null; _a=$?
+grun clsact_repair ap0 >/dev/null
+grep -q '^install ' "$HNC_TEST_DIR/ctl.log"; _wrong=$?
+printf 'wlan2\n6\n' > "$HNC_TEST_DIR/run/offload_guard.clsact"
+grun clsact_repair wlan2 >/dev/null; _b=$?
+[ "$_a" != 0 ] && [ "$_wrong" != 0 ] && [ "$_b" = 0 ] &&
+    grep -q '^uninstall wlan2 --ifindex 6' "$HNC_TEST_DIR/ctl.log" &&
+    [ "$(sed -n 2p "$HNC_TEST_DIR/run/offload_guard.clsact")" = 7 ] &&
+    test_pass || test_fail "$_a $_wrong $_b $(cat "$HNC_TEST_DIR/ctl.log")"
