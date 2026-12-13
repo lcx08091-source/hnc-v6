@@ -343,10 +343,12 @@ assert_contains "$up" "effective_mbps=10.000000 rate=10000kbit" && \
 mock_teardown
 
 # ─── C. 应用限速跳过共享 CDN IP ────────────────────────────────
+. "$HNC_REPO_ROOT/test/fixtures/tc_app_env.sh"
 seed_app_limits() {
+    tc_app_bind "$HNC_TEST_DIR"
     echo "wlan2" > "$HNC_TEST_DIR/run/active_iface"
     printf '%s\n%s\n' "aa:bb:cc:dd:ee:01 douyin 2" "aa:bb:cc:dd:ee:01 bilibili 1" > "$HNC_TEST_DIR/data/app_limits.flat"
-    printf '1.1.1.1 douyin\n2.2.2.2 douyin\n3.3.3.3 douyin\n1.1.1.1 douyin\n5.5.5.5 bilibili\n' > "$HNC_TEST_DIR/run/ip_app_map.flat"
+    printf '1.1.1.1 douyin aa:bb:cc:dd:ee:01\n2.2.2.2 douyin aa:bb:cc:dd:ee:01\n3.3.3.3 douyin aa:bb:cc:dd:ee:01\n1.1.1.1 douyin aa:bb:cc:dd:ee:01\n5.5.5.5 bilibili aa:bb:cc:dd:ee:01\n' > "$HNC_TEST_DIR/run/ip_app_map.flat"
     echo '{"aa:bb:cc:dd:ee:01":{"ip":"192.168.43.9","status":"allowed"}}' > "$HNC_TEST_DIR/data/devices.json"
     cat > "$HNC_TEST_DIR/run/dpi_ipname.json" <<'EOF'
 {"schema":1,"generated_at":1,"entries":{"1.1.1.1":{"name":"v1.douyinvod.com","src":"sni","ts":1,"app":"douyin","app_name":"抖音","category":"video"},"2.2.2.2":{"name":"x.akamaized.net","src":"dns","ts":1,"app":"akamai_cdn","app_name":"Akamai CDN","category":"cdn"},"5.5.5.5":{"name":"a.weixin.qq.com","src":"dns","ts":1,"app":"weixin","category":"social"}}}

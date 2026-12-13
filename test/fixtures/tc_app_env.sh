@@ -12,6 +12,10 @@ tc_app_bind() {
     : > "$dir/app-tc.filters.1:"
     { echo "#!$HNC_TEST_SH"; cat "$HNC_REPO_ROOT/test/fixtures/tc_app_state.sh"; } > "$MOCK_BIN_DIR/tc"
     chmod +x "$MOCK_BIN_DIR/tc"
+    { echo "#!$HNC_TEST_SH"; cat "$HNC_REPO_ROOT/test/fixtures/tc_app_xt.sh"; } > "$dir/app_restore_mock"
+    cp "$dir/app_restore_mock" "$MOCK_BIN_DIR/iptables"
+    cp "$dir/app_restore_mock" "$MOCK_BIN_DIR/ip6tables"
+    chmod +x "$MOCK_BIN_DIR/iptables" "$MOCK_BIN_DIR/ip6tables"
     [ -z "${2:-}" ] || tc_app_parent "$dir" "$2" "${3:-1000Mbit}"
 }
 tc_app_parent() {
