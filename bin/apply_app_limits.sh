@@ -55,6 +55,8 @@ AL_TREE_FILE="$RUN/app_limits.tree"
 AL_INPUT=""
 AL_READ_OK=0
 AL_MUTATING=0
+AL_CANDIDATE_MAC=""
+AL_NOTIFY_MAC=""
 HAD_DIRTY=0
 
 if [ -f "$HNC_DIR/bin/hnc_constants.sh" ]; then
@@ -280,7 +282,7 @@ al_lock() {
 }
 al_unlock() {
     [ "$AL_INODE" = "$(stat -c %i "$AL_LOCK" 2>/dev/null)" ] &&
-        [ "$(cat "$AL_LOCK/pid" 2>/dev/null)" = "$$" ] || return 1
+        [ "$(tc_marker_value "$AL_LOCK/pid")" = "$$" ] || return 1
     rm -f "$AL_LOCK/pid" "$AL_LOCK/ts" && rmdir "$AL_LOCK" 2>/dev/null
 }
 
@@ -302,6 +304,32 @@ al_tc_lock() {
         usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || { [ "$n" -lt 3 ] || return 1; sleep 1; }
     done
     return 1
+}
+
+# 这里只提示已提交的应用限速发生变化。调度器自行复核持久配置和上游。
+# 父进程仍持锁或已有下一轮事务时，交由常规守护复核，不在锁内等待 IPC。
+al_notify_limit() {
+    local ipc="$HNC_DIR/bin/hnc_ipc" rc=0 reply="" state="" reason=""
+    [ -z "${HNC_TEST_MODE:-}" ] || return 0
+    if [ -n "${HNC_TC_LOCK_HELD:-}" ] || [ -e "$RUN/tc_action.lock" ] || [ -e "$AL_LOCK" ] ||
+       [ -e "$GATE_LOCK_DIR" ] || [ -e "$DIRTY" ] || [ -e "$DIRTY.processing" ]; then
+        reason=busy
+    elif [ -e "$HNC_DIR/data/hnc.paused" ] || [ -e "$HNC_DIR/data/.hnc-restore-v1/pending" ] ||
+         ! state=$(tc_marker_value "$RUN/hnc_state") || [ "$state" != "ACTIVE:$AL_PRIMARY" ] ||
+         [ "$AL_PRIMARY_IDX" != "$(tc_ifindex "$AL_PRIMARY")" ]; then
+        reason=stale
+    elif [ ! -f "$ipc" ] || [ -L "$ipc" ] || [ ! -x "$ipc" ] || ! command -v timeout >/dev/null 2>&1; then
+        reason=unavailable
+    else
+        reply=$(HNC_IPC_TIMEOUT=1 timeout -k 1 2 "$ipc" OFFLOAD_NOTIFY_LIMIT "$AL_NOTIFY_MAC" 1 2>/dev/null) || rc=$?
+        case "$rc:$reply" in
+            0:OK) return 0 ;;
+            0:*) reason=bad_reply ;;
+            124:*|137:*|143:*) reason=timeout ;;
+            *) reason=exit_$rc ;;
+        esac
+    fi
+    log "WARN: OFFLOAD_NOTIFY_LIMIT 未确认送达 ($reason)，应用限速已提交，等待守护复核"
 }
 
 if ! al_lock; then
@@ -330,6 +358,7 @@ _al_cleanup() {
     fi
     al_unlock || rc=14
     trap - EXIT
+    if [ "$rc" = 0 ] && [ -n "$AL_NOTIFY_MAC" ]; then al_notify_limit; fi
     exit "$rc"
 }
 trap '_al_cleanup $?' EXIT
@@ -1740,7 +1769,11 @@ al_apply_target() {
 
         n_ips=$((n_v4 + n_v6))
         [ "$n_ips" -gt 0 ] || exit 14
-        [ "$IFACE" != "$AL_PRIMARY" ] || echo "$MAC $APP $n_total $n_shared $n_ips" >> "$AL_INPUT/ipstats"
+        if [ "$IFACE" = "$AL_PRIMARY" ]; then
+            echo "$MAC $APP $n_total $n_shared $n_ips" >> "$AL_INPUT/ipstats" || exit 14
+            # 只候选已通过 MAC、客户端、子类和过滤器核验且实际有目标的槽。
+            if [ -z "$AL_CANDIDATE_MAC" ]; then AL_CANDIDATE_MAC=$MAC; fi
+        fi
         APP_SIG="$APP_SIG$CUR_DEV_CID/$APP_LEAF_HEX=$EFF_RATE_KBIT:$EFF_CEIL_KBIT,"
         log "prepared $MAC (v4=${CLIENT_IP:-none}, parent=1:$CUR_DEV_CID) / $APP / ${EFF_RATE_KBIT}kbit(ceil=${EFF_CEIL_KBIT}kbit) / ips=${n_ips}(v4=$n_v4,v6=$n_v6,shared_skip=$n_shared) / mark=${MARK}/${APPLIM_MASK} class=$CID"
         applied=$((applied + 1))
@@ -1843,10 +1876,6 @@ if [ "$applied" -gt 0 ] && [ "$batch_top_inited" = 1 ]; then
     ensure_top_hooks || exit 14
     prune_stale_subchains "$used_slots"
     app_rules_digest verify || { log_error "iptables readback mismatch"; exit 14; }
-
-    if [ -z "${HNC_TEST_MODE:-}" ] && [ -x "$HNC_DIR/bin/hnc_ipc" ]; then
-        "$HNC_DIR/bin/hnc_ipc" OFFLOAD_DISABLE_GLOBAL >/dev/null 2>&1 || true
-    fi
 else
     if [ -s "$TREE_TMP" ]; then mv -f "$TREE_TMP" "$AL_TREE_FILE" || exit 14; fi
     al_reset_targets 1 || exit 14
@@ -1868,3 +1897,8 @@ fi
 log "summary: applied=$applied skipped=$skipped err=$had_err ipv6=$IPV6_OK"
 mv -f "$AL_INPUT/ipstats" "$IPSTATS_FLAT" || exit 14
 tc_snapshot_if_changed && al_finish_targets || exit 14
+if [ "$applied" -gt 0 ] && [ "$batch_top_inited" = 1 ]; then
+    # 快照和目标发布期间输入也可能换代。最后核对一次，再由退出路径在成功解锁后通知。
+    al_inputs_current && al_still_owned && [ -n "$AL_CANDIDATE_MAC" ] || exit 14
+    AL_NOTIFY_MAC=$AL_CANDIDATE_MAC
+fi
