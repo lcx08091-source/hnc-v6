@@ -29,7 +29,7 @@ service.sh 启动序:
     2. exec hnc_launcher               <- 长期运行, 守护 hnc_dpid
        └─ fork hnc_dpid
        └─ dpid 死了 -> 退避重启
-       └─ 60s 内挂 5 次 -> 写 run/dpid.crashflag, 120s 冷却自愈后清标志恢复
+       └─ 60s 内连续退出 5 次 -> 冷却 120s，复核保护记录后重新监督
 ```
 
 `fork_probe` 是一次性诊断工具,跑完就退。`hnc_launcher` 是长期 daemon。
@@ -37,7 +37,7 @@ service.sh 启动序:
 ## 文件清单
 
 - **`fork_probe.c`** (~150 行) — 探针。fork + execv + waitpid,完整报告每一步成功/失败
-- **`hnc_launcher.c`** (~380 行) — daemon。fork dpid + 信号处理 + crash loop 冷却自愈 + 单实例锁
+- **`hnc_launcher.c`** — daemon。fork dpid + 信号处理 + crash loop 冷却自愈 + 单实例锁
 - **`build.sh`** — NDK / host 编译脚本(自动从 `../../module.prop` 注入 `-DHNC_VERSION`)
 
 ## 编译
@@ -60,14 +60,15 @@ nohup /data/local/hnc/bin/hnc_launcher >> /data/local/hnc/logs/dpid_launcher.log
 
 启动后:
 1. 检查 `dpid_guard.pid`,如果有别的 launcher 在跑则直接退
-2. 检查 `run/dpid.crashflag` 中最近 60s 内有效崩溃时间戳行数,达到 5 次则先冷却 120s 并清除标志(单行 armed 标记不触发误罚站)
-3. fork 出 `hnc_dpid`,写 pid 文件,进入监督循环
+2. 检查 `run/dpid.crashflag` 最近 60 秒内的保护记录。启动器看到 5 条时先冷却 120 秒。单条启动预记不会触发冷却。
+3. 核实 `dpid.lock` 后启动 `hnc_dpid`，写 PID 并进入监督循环。
 
-### Crash loop 冷却自愈
+### 崩溃保护与恢复
 
-- 滑动窗口 60 秒(`CRASH_WINDOW_SEC`)
-- 窗口内累计 5 次崩溃或 `fork` 失败 -> 追加时间戳至 `run/dpid.crashflag` -> 进入 120 秒冷却自愈(`cooldown_sleep(120)`)
-- 冷却结束后自动 `unlink` 清除 `run/dpid.crashflag`、重置计数与退避并恢复拉起 `hnc_dpid`
+- 启动器在 60 秒内遇到 5 次意外退出或连续 5 次 fork 失败时会进入 120 秒冷却。意外退出包括未经停止请求的退出码 0。
+- DPID 启动时独立检查 60 秒内的 3 条保护记录。两个进程都识别 Unix 秒，允许最多 5 秒的时钟偏差。DPID 在尝试采集前写入预记，健康运行 5 分钟或正常停采时撤回自己的预记。保护记录条数不能直接当成真实崩溃次数。
+- 冷却结束后只清理不含近期保护记录的有效旧文件。遇到冲突、格式损坏、锁忙或无法核验的文件会保留原件，并记录原因。
+- 旧实例持有 `dpid.lock` 时，启动器核验可执行文件、进程启动时间及对应的内核写锁。PID 被复用或证据不足时等待锁释放。支持 pidfd 的内核使用稳定进程句柄，旧内核在重新核对身份后才发送信号。
 
 ### 信号
 
@@ -79,7 +80,7 @@ nohup /data/local/hnc/bin/hnc_launcher >> /data/local/hnc/logs/dpid_launcher.log
 
 | code | 含义 |
 |---|---|
-| 0 | 正常退出(dpid rc=0,或收到 SIGTERM) |
+| 0 | 启动器收到正常停止请求或完成帮助与版本查询 |
 | 1 | 单实例检测失败或致命初始化错误 |
 | 2 | 命令行参数错 |
 
@@ -113,12 +114,8 @@ target=/system/bin/true
 # 看 launcher 日志
 tail -f /data/local/hnc/logs/dpid_launcher.log
 
-# 查看近期崩溃计数标志
+# 检查启动保护记录，当前采集会话可能包含一行预记
 cat /data/local/hnc/run/dpid.crashflag
-
-# 手动清理标志并重启 launcher
-rm -f /data/local/hnc/run/dpid.crashflag
-killall hnc_launcher  # ./service.sh sentinel 会自动重启
 ```
 
 ## 编译要求
