@@ -90,9 +90,7 @@ UPLINK_LOG_ONCE="$HNC_DIR/run/uplink_unsupported_logged"
 # hotfix17.5: QoS profile for MIUI/root-HTB fallback.
 # compat   = safer bursts, better compatibility with Android Wi-Fi drivers.
 # precise  = smaller burst/cburst, closer speed cap, may increase CPU/latency.
-QOS_MODE_FILE="$HNC_DIR/run/tc_qos_mode"
 QOS_FALLBACK_MARKER="$HNC_DIR/run/tc_qos_fallback"
-QOS_SCALE_FILE="$HNC_DIR/run/tc_qos_scale"
 
 # v5.3 Smart Queue / SQM foundation. Default is off to keep v5.2.1 behavior.
 # When enabled, delay-free device classes use fq_codel/CAKE leaf qdisc instead of
@@ -110,67 +108,19 @@ json_top_string() {
         | sed 's/^[^:]*:[[:space:]]*"//; s/"$//'
 }
 
-# 一次 TC 操作只读一次校准设置。有效的持久配置优先于运行时缓存，
-# 两个字段分别兼容升级前仅保留在 run 下的设置。
-TC_QOS_PROFILE=compat
-TC_QOS_PERCENT=100
-TC_QOS_READY=0
-qos_normalize_mode() {
-    case "$1" in
-        precise|precision|strict|accurate) echo precise ;;
-        compat|compatible|safe|balance|balanced) echo compat ;;
-        *) return 1 ;;
-    esac
-}
-tc_load_qos() {
-    local saved="" profile="" scale="" n
-    TC_QOS_READY=0
-    if [ -e "$RULES_FILE" ] || [ -L "$RULES_FILE" ]; then
-        [ -f "$RULES_FILE" ] && [ ! -L "$RULES_FILE" ] &&
-            n=$(stat -c %s "$RULES_FILE" 2>/dev/null) && [ "$n" -le 4194304 ] || return 1
-        if grep -Eq '"tc_qos_(mode|scale)"' "$RULES_FILE" 2>/dev/null; then
-            saved=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" - --qos 2>/dev/null) || return 1
-            case "$saved" in ?*" "?*) ;; *) return 1 ;; esac
-            profile=${saved% *}
-            scale=${saved##* }
-        else
-            [ "$?" = 1 ] || return 1
-        fi
-    fi
-    if ! TC_QOS_PROFILE=$(qos_normalize_mode "$profile"); then
-        profile=$(tc_marker_value "$QOS_MODE_FILE" | tr -d '\r ' | tr 'A-Z' 'a-z')
-        TC_QOS_PROFILE=$(qos_normalize_mode "$profile") || TC_QOS_PROFILE=compat
-    fi
-    case "$scale" in
-        -|"") scale=$(tc_marker_value "$QOS_SCALE_FILE" | tr -d '\r %') ;;
-    esac
-    case "$scale" in
-        ""|*[!0-9]*|??????????*)
-            scale=100
-            [ "$TC_QOS_PROFILE" != precise ] || scale=85 ;;
-        *)
-            [ "$scale" -ge 50 ] || scale=50
-            [ "$scale" -le 120 ] || scale=120 ;;
-    esac
-    TC_QOS_PERCENT=$scale
-    TC_QOS_READY=1
-}
 qos_mode() { echo "$TC_QOS_PROFILE"; }
 
 qos_root_fallback_active() {
     local dev=${1:-} idx current
     if [ -z "$dev" ]; then
         # calc_class_args 的离线参数演算允许旧版单值文件；实际应用必须匹配接口代次。
-        [ -f "$QOS_FALLBACK_MARKER" ] && return 0
+        current=$(tc_marker_value "$QOS_FALLBACK_MARKER") || current=""
+        printf '%s\n' "$current" | grep -Eq '^root_htb( [a-zA-Z0-9_][a-zA-Z0-9_.-]* [1-9][0-9]*)?$' && return 0
         [ -f "$CAP_FILE" ] && grep -Eq '"downlink_mode"[[:space:]]*:[[:space:]]*"(root_htb|htb_root)"|"qos_fallback_required"[[:space:]]*:[[:space:]]*true' "$CAP_FILE" 2>/dev/null
         return $?
     fi
     idx=$(tc_ifindex "$dev") || return 1
-    current=$(tc_marker_value "$QOS_FALLBACK_MARKER") || return 1
-    [ "$current" = "root_htb $dev $idx" ] && return 0
-    if [ "$current" = root_htb ] && [ "$(tc_marker_value "$HNC_DIR/run/tc_ifindex_$dev")" = "$idx" ] &&
-        [ "$(tc_marker_value "$HNC_DIR/run/tc_root_owned_$dev")" = "$dev" ]; then return 0; fi
-    return 1
+    tc_qos_fallback_same "$HNC_DIR/run" "$dev" "$idx"
 }
 
 sqm_mode_raw() {
@@ -2597,7 +2547,7 @@ cleanup_tc() {
 
 tc_action_lock() {
     if tc_lock_enter "$1"; then
-        case "$1" in cleanup|ensure_ingress|set_uplink_police) ;; *) tc_load_qos || log_error "QoS settings unavailable" ;; esac
+        case "$1" in cleanup|ensure_ingress|set_uplink_police) ;; *) tc_load_qos "$HNC_DIR" || log_error "QoS settings unavailable" ;; esac
         return 0
     fi
     if [ "${2:-}" != quiet ]; then
@@ -2867,7 +2817,7 @@ case "$1" in
     calc_class_args)
         # v5.20 只读自检: 打印某个限速值实际会下发的 HTB 参数(不调用 tc)。
         # 用法: tc_manager.sh calc_class_args <mbps> [down|up]
-        tc_load_qos || exit 1
+        tc_load_qos "$HNC_DIR" || exit 1
         set -- $(class_args_for "${2:-0}" "${3:-down}")
         echo "effective_mbps=$1 rate=$2 ceil=$2 burst=$3 cburst=$3 quantum=$4 scale=$5 root_fallback=$6 qos_mode=$(qos_mode)"
         exit 0 ;;

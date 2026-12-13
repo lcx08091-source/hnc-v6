@@ -247,3 +247,67 @@ if ln "$p" "$p.old" && cap_run && [ -f "$p" ] &&
     test_pass
 else test_fail "本轮领取不能删除晋级后的重放请求";fi
 unset HNC_PROBE_IFACE HNC_SYS_NET MOCK_DMESG_FILE
+
+# 探测、快照、清理必须与实际设备限速采用相同的代次和旧版归属规则。
+cap_profile() {
+    HNC="$HNC_TEST_DIR" HNC_DIR="$HNC_TEST_DIR" HNC_TEST_MODE=1 HNC_SKIP_PATH_HARDENING=1 PATH="$CPM:$PATH" \
+        timeout 7 sh "$@" >/dev/null 2>&1
+}
+cap_profile_env() {
+    cap_mock_setup
+    cap_fake_qdisc
+    export MOCK_QC_MODE=sfq HNC_PROBE_IFACE=ap0 HNC_SYS_NET="$HNC_TEST_DIR/sys/net"
+    mkdir -p "$HNC_SYS_NET/ap0"
+    echo 81 > "$HNC_SYS_NET/ap0/ifindex"
+    p_run="$HNC_TEST_DIR/run"
+    p_owner="$HNC_TEST_DIR/bin/tc_ownership.sh"
+    p_snapshot="$HNC_TEST_DIR/bin/tc_state_snapshot.sh"
+    p_fallback="$p_run/tc_qos_fallback"
+    p_rules="$HNC_TEST_DIR/data/rules.json"
+    echo '{"tc_qos_mode":"precise"}' > "$p_rules"
+    echo 'root_htb ap0 81' > "$p_run/real"
+    echo 81 > "$p_run/tc_ifindex_ap0"
+}
+for cm in native old correct_legacy unowned_legacy symlink multiline oversized; do
+    test_start "QoS 代次：$cm 探测与运行快照不混用异口或伪造标记"
+    cap_profile_env
+    expected=false
+    rm -f "$p_fallback" "$p_run/tc_root_owned_ap0" "$p_run/tc_state.json" "$p_run/capabilities.json"
+    case "$cm" in
+        native) cp "$p_run/real" "$p_fallback";expected=true ;;
+        old) echo 'root_htb ap0 79' > "$p_fallback" ;;
+        correct_legacy) echo root_htb > "$p_fallback";echo ap0 > "$p_run/tc_root_owned_ap0";expected=true ;;
+        unowned_legacy) echo root_htb > "$p_fallback" ;;
+        symlink) ln -s "$p_run/real" "$p_fallback" ;;
+        multiline) printf 'root_htb ap0 81\nother\n' > "$p_fallback" ;;
+        oversized) printf 'root_htb ap0 81%150s\n' '' > "$p_fallback" ;;
+    esac
+    if cap_profile "$CAP" && cap_profile "$p_snapshot" ap0 &&
+        grep -Fq "\"qos_fallback_required\": $expected," "$p_run/capabilities.json" &&
+        grep -Fq '"tc_qos_mode": "precise"' "$p_run/capabilities.json" &&
+        grep -Fq "\"qos_fallback\": $expected," "$p_run/tc_state.json" &&
+        grep -Fq '"qos_scale": "85"' "$p_run/tc_state.json"; then test_pass
+    else test_fail "降级信息不同代或配置被错误覆盖"; fi
+done
+
+test_start "QoS 文件：读取器丢失时保留硬件探测，不能声称默认校准已生效"
+cap_profile_env
+rm "$HNC_TEST_DIR/bin/tc_restore_plan.sh"
+if cap_profile "$CAP" && cap_profile "$p_snapshot" ap0 &&
+    grep -Fq '"tc_qos_mode": "unknown"' "$p_run/capabilities.json" &&
+    grep -Fq '"qos_mode": "unknown"' "$p_run/tc_state.json" &&
+    grep -Fq '"ok": false' "$p_run/tc_state.json"; then test_pass
+else test_fail "配置读取器丢失时未报告未知"; fi
+
+test_start "QoS 文件：清理、探测和异步快照不能因 FIFO 阻塞"
+cap_profile_env
+p_list="tc_qos_fallback tc_qos_mode tc_qos_scale dpid_launcher.choice hnc_state qdisc_caps_timeout uplink_unsupported iface.cache"
+echo '{}' > "$p_rules"
+for name in $p_list; do rm -f "$p_run/$name";mkfifo "$p_run/$name";done
+echo 'echo ap0' > "$HNC_TEST_DIR/bin/device_detect.sh"
+if HNC_DIR="$HNC_TEST_DIR" timeout 5 sh -c '. "$1"; QOS_FALLBACK_MARKER="$HNC_DIR/run/tc_qos_fallback"; tc_forget_generation ap0 81' sh "$p_owner" &&
+    cap_profile "$CAP" && cap_profile "$p_snapshot" &&
+    [ -p "$p_fallback" ] && [ -p "$p_run/hnc_state" ] && [ -p "$p_run/tc_qos_mode" ] &&
+    grep -Fq '"qos_fallback": false' "$p_run/tc_state.json"; then test_pass
+else test_fail "异常运行标记阻塞读写或错误删除"; fi
+unset HNC_PROBE_IFACE HNC_SYS_NET MOCK_DMESG_FILE MOCK_QC_MODE

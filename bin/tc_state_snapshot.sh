@@ -3,6 +3,10 @@
 # Read-only. It never changes qdisc/class/filter state.
 
 HNC_DIR=${HNC_DIR:-/data/local/hnc}
+for _owner in "${0%/*}/tc_ownership.sh" "$HNC_DIR/bin/tc_ownership.sh"; do
+  if [ -f "$_owner" ] && [ ! -L "$_owner" ]; then . "$_owner" || exit 1; break; fi
+done
+command -v tc_marker_value >/dev/null 2>&1 || exit 1
 RUN="$HNC_DIR/run"
 LOG="$HNC_DIR/logs/tc_state.log"
 mkdir -p "$RUN" "$HNC_DIR/logs" 2>/dev/null || true
@@ -20,7 +24,7 @@ TC() { "$TC_BIN" "$@"; }
 IP() { "$IP_BIN" "$@"; }
 
 iface="$1"
-[ -n "$iface" ] || iface=$(cat "$RUN/iface.cache" 2>/dev/null | head -1 | tr -d '\r\n ')
+[ -n "$iface" ] || iface=$(tc_marker_value "$RUN/iface.cache" | tr -d '\r\n ')
 [ -n "$iface" ] || iface=$(sh "$HNC_DIR/bin/device_detect.sh" iface 2>/dev/null | head -1 | tr -d '\r\n ')
 
 qdisc_first=""
@@ -30,11 +34,16 @@ filter_count=0
 htb_ready=false
 netem_seen=false
 fallback="false"
-qos_mode=$(cat "$RUN/tc_qos_mode" 2>/dev/null | head -1 | tr -d '\r\n ')
-qos_scale=$(cat "$RUN/tc_qos_scale" 2>/dev/null | head -1 | tr -d '\r\n %')
-[ -n "$qos_mode" ] || qos_mode="compat"
-[ -n "$qos_scale" ] || qos_scale="100"
-[ -f "$RUN/tc_qos_fallback" ] && fallback="true"
+ok=true
+if tc_load_qos "$HNC_DIR"; then
+  qos_mode=$TC_QOS_PROFILE
+  qos_scale=$TC_QOS_PERCENT
+else
+  ok=false
+  qos_mode=unknown
+  qos_scale=""
+fi
+if idx=$(tc_ifindex "$iface") && tc_qos_fallback_same "$RUN" "$iface" "$idx"; then fallback=true; fi
 
 if [ -n "$iface" ] && IP link show dev "$iface" >/dev/null 2>&1; then
   rm -f "$RUN"/tc_state.*.txt 2>/dev/null || true
@@ -57,7 +66,7 @@ now=$(date +%s 2>/dev/null || echo 0)
 _tc_tmp="$RUN/tc_state.json.tmp.$$"
 cat > "$_tc_tmp" <<JSON
 {
-  "ok": true,
+  "ok": $ok,
   "ts": $now,
   "iface": "$(esc "$iface")",
   "tc_bin": "$(esc "$TC_BIN")",
