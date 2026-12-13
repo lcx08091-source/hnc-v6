@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"net"
 	"os"
 	"os/exec"
@@ -37,7 +38,7 @@ func runUpdateLeashGuest(t *testing.T, dir string, tc func(string) string) {
 			tc("qdisc add dev wlan2 parent 1:9990 handle 7788: fq_codel")
 			rates := tc("class show dev wlan2")
 			leaves := tc("qdisc show dev wlan2")
-			if err := apply(2000); err == nil || tc("class show dev wlan2") != rates || tc("qdisc show dev wlan2") != leaves {
+			if err := apply(2000); err == nil || guestStaticClasses(tc("class show dev wlan2")) != guestStaticClasses(rates) || tc("qdisc show dev wlan2") != leaves {
 				t.Fatalf("replaced unsigned class: %v", err)
 			}
 			tc("qdisc del dev wlan2 parent 1:9990 handle 7788:")
@@ -89,6 +90,7 @@ func runUpdateLeashGuest(t *testing.T, dir string, tc func(string) string) {
 			if tier == DataplaneTierAtomicBatch && actor.tier3Batches.Load() == 0 {
 				t.Fatal("tier3 fallback did not run")
 			}
+			runLeashInterruptedGuest(t, tier, apply, tc)
 			t.Log("UpdateLeash guest rejected foreign class, filter and repaired same-index drift")
 		})
 	}
@@ -352,5 +354,73 @@ func TestLeashGuestUDP(t *testing.T) {
 		if _, err := sock.WriteToUDP(make([]byte, 320), &net.UDPAddr{IP: net.ParseIP("192.168.43.5"), Port: 21111}); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// 在真实叶和类之间只中断一条写入，后续恢复仍走生产发送与读回路径。
+func runLeashInterruptedGuest(t *testing.T, tier string, apply func(int) error, tc func(string) string) {
+	t.Helper()
+	stopOnce := func(create bool, rate int) (bool, error) {
+		failed := false
+		switch tier {
+		case DataplaneTierNativeNetlink:
+			base := nlBatchSendAckFn
+			defer func() { nlBatchSendAckFn = base }()
+			nlBatchSendAckFn = func(fd int, m []byte, seq uint32) error {
+				kind := binary.LittleEndian.Uint16(m[4:])
+				if !failed && (create && kind == rtnlNewTFilter || !create && kind == rtnlDelTClass) {
+					failed = true
+					return syscall.EPERM
+				}
+				return base(fd, m, seq)
+			}
+		case DataplaneTierAtomicBatch:
+			h := getDPTierHooks()
+			dpTierHooksMu.Lock()
+			activeDPHooks.runTier3Cmd = func(bin string, args []string, stdin []byte) error {
+				lines := strings.Split(string(stdin), "\n")
+				for i, line := range lines {
+					if !failed && (create && strings.HasPrefix(line, "filter ") && !strings.HasPrefix(line, "filter del ") || !create && strings.HasPrefix(line, "class del ")) {
+						if i > 0 {
+							if err := h.runTier3Cmd(bin, args, []byte(strings.Join(lines[:i], "\n")+"\n")); err != nil {
+								return err
+							}
+						}
+						failed = true
+						return syscall.EPERM
+					}
+				}
+				return h.runTier3Cmd(bin, args, stdin)
+			}
+			dpTierHooksMu.Unlock()
+			defer func() { dpTierHooksMu.Lock(); activeDPHooks = h; dpTierHooksMu.Unlock() }()
+		}
+		err := apply(rate)
+		return failed, err
+	}
+	check := func(phase string, create bool, rate int) {
+		t.Helper()
+		if failed, e := stopOnce(create, rate); !failed || e == nil {
+			t.Fatalf("%s denial did not reach caller: failed=%t err=%v", phase, failed, e)
+		}
+		if strings.Contains(tc("class show dev wlan2"), "class htb 1:9990 ") {
+			// 测试隔离。当前来宾只允许本用例使用该槽，清理后让另一通道继续验证。
+			t.Errorf("%s left an unsigned class", phase)
+			tc("class del dev wlan2 parent 1:1 classid 1:9990")
+		}
+	}
+	check("first FW rejected", true, 2000)
+	if err := apply(2000); err != nil {
+		t.Fatalf("retry after creation failure: %v", err)
+	}
+	check("last class delete rejected", false, -1)
+	if err := apply(-1); err != nil {
+		t.Fatalf("retry after teardown failure: %v", err)
+	}
+	if strings.Contains(tc("class show dev ifb0"), "1:9990") || strings.Contains(tc("filter show dev wlan2 parent 1:"), "1:9990") {
+		t.Fatal("retry left class or FW residue")
+	}
+	if !t.Failed() {
+		t.Log("first FW / final class denial surfaced; verified no unsigned class and retried both directions")
 	}
 }

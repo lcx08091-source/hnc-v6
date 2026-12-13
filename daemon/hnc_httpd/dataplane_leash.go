@@ -100,10 +100,10 @@ func (a *DataplaneActor) reconcileLeash(h dpTierHooks, dir string, kbps int) (re
 	}
 	aqm := readTCLeafAQMMode(dir)
 	digest := fmt.Sprintf("%d:%d:%d:%d:%s", idx, ifb, kbps, sides[len(sides)-1].kbps, aqm)
+	generation := currentLeashGeneration(dir)
 	same := func() bool {
 		if active {
-			now, ok := tierSignature(h, dir, iface)
-			if !ok || !sig.same(now) {
+			if !sig.same(generation.sig) || !generation.same(currentLeashGeneration(dir)) {
 				return false
 			}
 		} else if readHotspotIfaceName(dir) != "" {
@@ -116,7 +116,8 @@ func (a *DataplaneActor) reconcileLeash(h dpTierHooks, dir string, kbps int) (re
 		}
 		return true
 	}
-	var write leashChange
+	writes := make([]leashChange, len(sides))
+	changed := false
 	for i := range sides {
 		s := &sides[i]
 		state, e := inspectV6SpecialClass(dir, s.dev, s.idx, fd, s.spec)
@@ -130,23 +131,29 @@ func (a *DataplaneActor) reconcileLeash(h dpTierHooks, dir string, kbps int) (re
 		if s.matches(s.prior, aqm) && (kbps < 0 || aqm == "off" || s.prior.leafKind == "fq_codel" || a.reconcileMap[key] == digest) {
 			continue
 		}
-		s.plan(dir, aqm, fd < 0, &write)
+		s.plan(dir, aqm, fd < 0, &writes[i])
+		changed = changed || !writes[i].empty()
 	}
 	if !same() {
 		return errors.New("UpdateLeash: interface changed during preflight")
 	}
-	if len(write.msgs) == 0 && len(write.lines) == 0 {
+	if !changed {
 		a.dedupHits.Add(1)
 		a.savedForks.Add(1)
 	} else {
 		start := time.Now()
-		if fd >= 0 {
-			_, err = sendLeashNativeBatch(fd, write.msgs)
-			a.nlOpsTotal.Add(1)
-			a.savedForks.Add(1)
-		} else {
-			err = write.tc(h)
-			a.tier3Batches.Add(1)
+		// 预检覆盖两个方向。按方向提交，独占 ADD 的回执不能借用上一侧的计数。
+		for i, s := range sides {
+			if writes[i].empty() {
+				continue
+			}
+			if !same() {
+				err = errors.New("UpdateLeash: interface changed before write")
+				break
+			}
+			if err = s.execute(a, h, dir, fd, writes[i], same); err != nil {
+				break
+			}
 		}
 		a.lastApplyUsec.Store(max(1, time.Since(start).Microseconds()))
 		for _, s := range sides {
@@ -185,6 +192,55 @@ type leashChange struct {
 	lines []string
 }
 
+func (c leashChange) empty() bool { return len(c.msgs) == 0 && len(c.lines) == 0 }
+
+func (t leashSide) execute(a *DataplaneActor, h dpTierHooks, dir string, fd int, c leashChange, same func() bool) error {
+	send := func(change leashChange) (int, error) {
+		if fd >= 0 {
+			a.nlOpsTotal.Add(1)
+			a.savedForks.Add(1)
+			return sendLeashNativeBatch(fd, change.msgs)
+		}
+		a.tier3Batches.Add(1)
+		return 0, change.tc(h)
+	}
+	fresh := t.kbps > 0 && t.prior.absent()
+	ack := false
+	if fresh && fd < 0 {
+		// tc -batch 没有每条命令的 ACK，必须先取得唯一一条 class add 的真实结果。
+		if len(c.lines) < 2 || !strings.HasPrefix(c.lines[0], "class add dev "+t.dev+" parent 1:1 classid 1:9990 htb ") {
+			return errors.New("UpdateLeash: expected exclusive class add")
+		}
+		if _, err := send(leashChange{lines: c.lines[:1]}); err != nil {
+			return err
+		}
+		if !same() {
+			return errors.New("UpdateLeash: interface changed after class add")
+		}
+		c.lines = c.lines[1:]
+		ack = true
+	}
+	n, err := send(c)
+	if err == nil {
+		return nil
+	}
+	proof := t.prior
+	switch {
+	case fresh && (ack || fd >= 0 && specialFirstAddAck(n, c.msgs, t.idx, t.spec.classID)):
+		rate := kbpsToBytesPerSec(t.kbps)
+		proof = v6SpecialSlot{class: HTBClassStat{HandleRaw: t.spec.classID, ParentRaw: rtnlHtbRootCls, Prio: 7, RateBps: rate, CeilBps: rate}}
+	case t.kbps < 0 && proof.hasFW():
+		// 删除前的独立快照已经证明本类和叶子的归属。
+	default:
+		return err
+	}
+	e := cleanupInterruptedSpecial(dir, t.dev, t.idx, fd, t.spec, proof, same, func(msgs [][]byte, lines []string) error {
+		_, e := send(leashChange{msgs: msgs, lines: lines})
+		return e
+	})
+	return errors.Join(err, e)
+}
+
 func (c *leashChange) tc(h dpTierHooks) error {
 	bin := h.resolveBin("tc")
 	if bin == "" {
@@ -208,31 +264,25 @@ func (t leashSide) plan(dir, mode string, script bool, c *leashChange) {
 	removeLeaf := func() {
 		add(buildDelQdiscMsg(rtnlNextSeq(), t.idx, spec.classID, spec.leafHandle), fmt.Sprintf("qdisc del dev %s parent 1:9990 handle %x:", t.dev, spec.leafHandle>>16))
 	}
-	if t.kbps < 0 || p.oldMask() {
+	removeFW := func(have bool, proto, prio uint16, name string) {
+		if !have {
+			return
+		}
+		add(buildDelFilterMsg(rtnlNextSeq(), t.idx, rtnlHtbRootMaj, spec.mark, prio, proto, "fw"),
+			fmt.Sprintf("filter del dev %s parent 1: protocol %s prio %d handle 0x%x fw", t.dev, name, prio, spec.mark))
+	}
+	if t.kbps < 0 {
 		if p.absent() {
 			return
 		}
-		removing := t.kbps < 0
-		for _, f := range []struct {
-			present     bool
-			proto, prio uint16
-			name        string
-		}{
-			{removing && p.all || p.oldAll, rtnlEthPAll, spec.prio4, "all"}, {removing && p.ipv4 || p.oldIPv4, rtnlEthPIP, spec.prio4, "ip"}, {removing && p.ipv6 || p.oldIPv6, rtnlEthPIPv6, spec.prio6, "ipv6"},
-		} {
-			if f.present {
-				add(buildDelFilterMsg(rtnlNextSeq(), t.idx, rtnlHtbRootMaj, spec.mark, f.prio, f.proto, "fw"),
-					fmt.Sprintf("filter del dev %s parent 1: protocol %s prio %d handle 0x%x fw", t.dev, f.name, f.prio, spec.mark))
-			}
+		removeFW(p.all, rtnlEthPAll, spec.prio4, "all")
+		removeFW(p.ipv4, rtnlEthPIP, spec.prio4, "ip")
+		removeFW(p.ipv6, rtnlEthPIPv6, spec.prio6, "ipv6")
+		if p.leafHandle != 0 {
+			removeLeaf()
 		}
-		if removing {
-			if p.leafHandle != 0 {
-				removeLeaf()
-			}
-			add(buildDelClassMsg(rtnlNextSeq(), t.idx, rtnlHtbRootCls, spec.classID), "class del dev "+t.dev+" parent 1:1 classid 1:9990")
-			return
-		}
-		p.all, p.ipv4, p.ipv6 = p.all && !p.oldAll, p.ipv4 && !p.oldIPv4, p.ipv6 && !p.oldIPv6
+		add(buildDelClassMsg(rtnlNextSeq(), t.idx, rtnlHtbRootCls, spec.classID), "class del dev "+t.dev+" parent 1:1 classid 1:9990")
+		return
 	}
 	rate := kbpsToBytesPerSec(t.kbps)
 	b := buildUpdateLeashUpsertBatch(t.idx, t.dev == "ifb0", rate, spec.mark, spec.mask, readPschedTickInUsec())
@@ -241,12 +291,35 @@ func (t leashSide) plan(dir, mode string, script bool, c *leashChange) {
 	if t.dev == "ifb0" {
 		lines[1] = strings.Replace(lines[1], "handle 9990:", "handle 9991:", 1)
 	}
+	if p.absent() {
+		b[0] = exclusiveSpecialAdd(b[0])
+		lines[0] = strings.Replace(lines[0], "class replace ", "class add ", 1)
+	}
 	add(b[0], lines[0])
-	if !p.all && !p.ipv4 {
+	// 迁移时先确保存留另一协议的签名，避免双向一起删除后一次失败就失去归属。
+	update4 := func() {
+		removeFW(p.oldAll, rtnlEthPAll, spec.prio4, "all")
+		removeFW(p.oldIPv4, rtnlEthPIP, spec.prio4, "ip")
+		if p.all && !p.oldAll || p.ipv4 && !p.oldIPv4 {
+			return
+		}
+		if p.ipv4 || p.oldIPv6 && !p.all {
+			b[2] = buildFwFilterMsg(rtnlNextSeq(), t.idx, rtnlHtbRootMaj, spec.prio4, rtnlEthPIP, spec.mark, spec.mask, spec.classID)
+		}
 		add(b[2], lines[2])
 	}
-	if !p.ipv6 {
-		add(b[3], lines[3])
+	update6 := func() {
+		removeFW(p.oldIPv6, rtnlEthPIPv6, spec.prio6, "ipv6")
+		if !p.ipv6 || p.oldIPv6 {
+			add(b[3], lines[3])
+		}
+	}
+	if p.oldAll || p.oldIPv4 {
+		update6()
+		update4()
+	} else {
+		update4()
+		update6()
 	}
 	kind := "fq_codel"
 	if mode == "off" {
