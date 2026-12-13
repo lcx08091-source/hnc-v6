@@ -1038,6 +1038,55 @@ cases['snapshot-read-order'] = async function () {
   assert(S.lastOk === seen && S.live.rx_bps === 100, '过期聚合数据不得覆盖实时读数');
 };
 
+cases['usage-month-contract'] = async function () {
+  const S = { devices: [{ mac: 'aa' }, { mac: 'bb' }], alertCfg: { monthly_quota: { enabled: true, limit_bytes: 100, warn_at_pct: 80 } } };
+  const slots = { 'mu-aa': { style: {} }, 'mu-bb': { style: {} } }, queue = [], el = slots['mu-aa'];
+  const api = { writeGen: 3, getSafe: path => new Promise(resolve => {
+    assert(path === '/api/usage_month', '设备卡月用量须使用本计费周期端点');
+    queue.push(resolve);
+  }) };
+  const bytes = n => n + ' B';
+  const h = loadSafe(js('core'), ['statusReader', 'num', 'loadUsage', 'usageOf', 'paintUsage'], {
+    S, api, statusReadSeq: 0, bytes, document: { getElementById: k => slots[k] }
+  });
+  const stats = loadSafe(js('stats'), ['hsMonthRankHtml'], {
+    S, bytes, esc: String, num: Number, devBy: () => null, activeHistColors: () => ['blue'],
+    sum: (a, f) => a.reduce((v, x) => v + f(x), 0)
+  });
+  const rank = () => plain(stats.hsMonthRankHtml());
+  const read = async r => { const p = h.loadUsage(); queue.shift()(r); await p; };
+  const full = { ok: true, available: true, data_status: 'ok', devices: { aa: { rx: 90, tx: 30 }, bb: { rx: 40, tx: 0 } } };
+  await read({ devices: { aa: { RX: 90, TX: 30 }, bb: { RX: 40, TX: 0 } } });
+  assert(h.usageOf('aa') === 120 && el.textContent.includes('120 B') && el.textContent.includes('120%') &&
+    el.style.color === 'var(--badge-red)' && /120 B · 75%/.test(rank()), '旧计费路径 RX/TX 应同时显示在卡片和排行');
+  await read({ devices: { AA: { rx: 0, RX: 0, tx: 81, TX: 81 } } });
+  assert(h.usageOf('aa') === 81 && el.style.color === 'var(--badge-warn)' && !rank().includes('162 B'), '重复大小写字段不得双计，明确零不能被忽略');
+  await read({ ...full, data_status: 'partial', history_reason: 'invalid_row' });
+  assert(/部分.*120 B/.test(el.textContent) && !/配额|%/.test(el.textContent) && !el.style.color &&
+    /部分.*120 B/.test(rank()) && !rank().includes('%'), '部分记录保留读数，撤下准确占比和超额颜色');
+  await read({ ...full, data_status: 'partial', devices: {} });
+  assert(/不完整|部分/.test(el.textContent) && /不完整|部分/.test(rank()) && !el.textContent.includes('0 B'), '缺损且无已读数不能伪装成实测零');
+  await read({ ...full, devices: { aa: { rx: 0, tx: 0 } } });
+  assert(h.usageOf('aa') === 0 && el.textContent.includes('0 B') && rank().includes('0 B') && !slots['mu-bb'].textContent.includes('0 B'), '真实零与无记录设备分开');
+  await read({ devices: { aa: { RX: 0, TX: 0 } } });
+  assert(!el.textContent && rank().includes('暂无'), '旧版零值缺少采样证明，保留原显示');
+  await read({ ...full, data_status: 'empty', devices: {} });
+  assert(!S.usageUnavailable && rank().includes('暂无') && !el.textContent.includes('0 B'), '合法空周期应明确无记录');
+  await read({ ...full, devices: { aa: { rx: 90, tx: null }, bb: { rx: 40, tx: 0 } } });
+  assert(/不完整|部分/.test(el.textContent) && !el.textContent.includes('90 B') && /部分.*40 B/.test(rank()), '单个损坏设备不得污染已知读数');
+  for (const bad of [{ ...full, available: false }, { ...full, data_status: 'unavailable' }, { ...full, ok: false }, null,
+    { devices: { aa: { RX: 90 } } }, { devices: { aa: { rx: -1, tx: 90 } } }, { devices: { aa: { rx: '90a', tx: 30 } } },
+    { devices: { aa: { rx: Number.MAX_SAFE_INTEGER, tx: 1 } } }]) {
+    await read(bad);
+    assert(!S.usage && el.textContent.includes('不可用') && !el.style.color && rank().includes('暂不可用'), '不可用和非法数值不得沿用旧配额或伪装零');
+  }
+  const stale = h.loadUsage(), current = h.loadUsage();
+  queue.pop()(full); await current;
+  queue.shift()(null); await stale;
+  assert(h.usageOf('aa') === 120 && el.textContent.includes('120%') && rank().includes('75%') &&
+    !rank().includes('部分'), '恢复后重新显示当前比例，迟到的失败不能覆盖');
+};
+
 cases['usage-period-unavailable'] = async function () {
   const S = { devices: [{ mac: 'a' }], usage: { devices: { a: { rx: 100 } } } };
   const el = { style: {} };

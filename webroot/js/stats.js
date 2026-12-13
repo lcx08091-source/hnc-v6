@@ -537,19 +537,24 @@ function hsMonthRankHtml() {
   if (S.usageUnavailable) return '<div class="note warn">本计费周期用量暂不可用，请检查结算日配置或稍后刷新。</div>';
   var um = S.usage && S.usage.devices;
   if (!um) return '<div class="note">加载设备月度用量中…</div>';
-  var all = Object.keys(um).map(function (mac) {
+  var partial = S.usage.data_status === 'partial', keys = Object.keys(um);
+  var note = partial ? '<div class="note warn">本期仅显示已读取的部分用量，暂不计算占比。</div>' : '';
+  var all = keys.map(function (mac) {
     var u = um[mac] || {}, d = devBy(mac);
     return { mac: mac, name: d ? d.name : mac, online: !!(d && d.online), v: num(u.rx) + num(u.tx), rx: num(u.rx), tx: num(u.tx) };
   }).filter(function (x) { return x.v > 0; }).sort(function (a, b) { return b.v - a.v; });
   var list = all.slice(0, 8);
-  if (!list.length) return '<div class="note">本计费周期暂无热点设备流量记录</div>';
+  if (!list.length) {
+    if (partial) return '<div class="note warn">本期记录不完整，暂无可列出的设备用量。</div>';
+    return '<div class="note">' + (keys.length && S.usage.data_status === 'ok' ? '本计费周期已记录设备用量合计 0 B' : '本计费周期暂无热点设备流量记录') + '</div>';
+  }
   var mx = list[0].v || 1, tot = sum(all, function (x) { return x.v; }) || 1, pal = activeHistColors();
-  return list.map(function (x, i) {
+  return note + list.map(function (x, i) {
     var rk = (i < 9 ? '0' : '') + (i + 1);
     return '<button type="button" class="hbar hbar-btn press' + (x.online ? '' : ' is-offline') + '" data-mkey="hmr:' + esc(x.mac) + '" data-jump-mac="' + esc(x.mac) + '" title="' + (x.online ? '当前在线 · 点击定位到该设备' : '当前离线 · 点击定位到历史记录') + '">' +
       '<span class="n"><em class="rk-idx">' + rk + '</em><i class="rk-dot ' + (x.online ? 'on' : 'off') + '" aria-hidden="true"></i><span class="rk-nm">' + esc(x.name) + '</span></span>' +
       '<span><i class="b" style="display:block;width:' + Math.max(2, x.v / mx * 100).toFixed(1) + '%;background:' + pal[i % 8] + '"></i></span>' +
-      '<span class="v">' + bytes(x.v) + ' · ' + Math.round(x.v / tot * 100) + '%</span>' +
+      '<span class="v">' + bytes(x.v) + (partial ? '' : ' · ' + Math.round(x.v / tot * 100) + '%') + '</span>' +
     '</button>';
   }).join('');
 }
