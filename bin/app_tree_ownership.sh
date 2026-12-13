@@ -1,0 +1,135 @@
+#!/system/bin/sh
+# 由已持有 tc_action.lock 的调用方加载，依赖 tc_ownership.sh。
+# 参数 cid、child 都不带 1:。设备 1 使用 cid=100，其余与 mark_id 一致。
+# 输出 C <child> 和 F <child> <pref> <protocol> <kind> <handle>。
+# 分类器全称含掩码、父类、目标类、协议和优先级，仅保留 HNC 应用子树的确证。
+tc_app_tree_snapshot() {
+    local dev=$1 cid=$2 allow_empty=${3:-} idx classes leaves filters
+    idx=$(tc_ifindex "$dev") || return 1
+    tc_device_class_owned "$dev" "$cid" || return 1
+    classes=$(tc class show dev "$dev" 2>/dev/null) || return 1
+    leaves=$(tc qdisc show dev "$dev" 2>/dev/null) || return 1
+    filters=$(tc filter show dev "$dev" parent "1:$cid" 2>/dev/null) || return 1
+    [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+    printf '%s\n' "$classes" "$leaves" "$filters" | awk -v cid="$cid" -v allow="$allow_empty" '
+    function hex(s,  n,i,c) {
+        s=tolower(s);sub(/^0x/,"",s)
+        if(s=="" || length(s)>8)return -1
+        n=0
+        for(i=1;i<=length(s);i++){
+            c=index("0123456789abcdef",substr(s,i,1))-1
+            if(c<0)return -1
+            n=n*16+c
+        }
+        return n
+    }
+    function family(pref,v6) {
+        return (p==pref && (proto=="ip" || proto=="all")) || (p==v6 && proto=="ipv6")
+    }
+    function finish(   a,slot,tier,good) {
+        if(!entry)return
+        entry=0
+        if(!children[child] || chain!=0 || !h){bad=1;return}
+        slot=hex(child)-36864
+        tier=hex(child)-40960-mid*4
+        good=0
+        if(kind=="fw"){
+            if(split(h,a,"/")!=2 || h !~ /^0x[[:xdigit:]]+\/0x[[:xdigit:]]+$/){bad=1;return}
+            if(slot>=1 && slot<=63 && family(1,3) && hex(a[1])==slot*67108864 && hex(a[2])==4227858432)good=1
+            if((tier==1||tier==3) && family(2,4) && hex(a[1])==tier*16777216 && hex(a[2])==50331648)good=1
+        } else if((hex(child)==40448+mid || tier==2) && family(9,10)) {
+            if(kind=="u32" && h~/^[[:xdigit:]]+::[[:xdigit:]]+$/ && matches==1 && zero)good=1
+            if(kind=="matchall" && h~/^(0x)?[[:xdigit:]]+$/)good=1
+        }
+        if(!good){bad=1;return}
+        bound[child]++
+        print "F",child,p,proto,kind,h
+    }
+    BEGIN {mid=cid==100?1:cid+0}
+    $1=="class" {
+        if($2=="htb" && $3=="1:"cid && $4=="parent" && $5=="1:1")parent=1
+        if($4=="parent" && $5=="1:"cid) {
+            if($2!="htb" || $3!~/^1:[[:xdigit:]]+$/){bad=1;next}
+            c=tolower(substr($3,3));children[c]=1
+            print "C",c
+        }
+        if($4=="parent" && $5~/^1:/)nested[tolower(substr($5,3))]=1
+        next
+    }
+    $1=="qdisc" {
+        if($4!="parent" || $5!~/^1:/)next
+        c=tolower(substr($5,3))
+        if(!(c in children) || $3=="0:")next
+        k=hex(c);leaf=hex(substr($3,1,length($3)-1));t=k-40960-mid*4
+        if($2!~/^(fq_codel|fq|sfq|pfifo|pfifo_fast|bfifo)$/)bad=1
+        if(leaf!=k && leaf!=k+12288 && !(t>=1 && t<=3 && (leaf==k+4096 || leaf==k+16384)))bad=1
+        next
+    }
+    $1=="filter" {
+        finish()
+        p=proto=kind=h=child="";matches=zero=chain=entry=0
+        for(i=2;i<=NF;i++){
+            if($i=="pref" || $i=="prio")p=$(i+1)
+            if($i=="protocol")proto=$(i+1)
+            if($i=="chain")chain=$(i+1)
+            if($i=="fw"||$i=="matchall"||$i=="u32")kind=$i
+            if($i=="handle" || ($i=="fh" && index($(i+1),"::"))) {h=tolower($(i+1));entry=1}
+            if($i=="flowid" || $i=="classid") {
+                if($(i+1)!~/^1:[[:xdigit:]]+$/)bad=1
+                child=tolower(substr($(i+1),3));entry=1
+            }
+        }
+        if(!kind || chain!=0)bad=1
+    }
+    entry && $1=="match" {
+        matches++
+        if($2~/^0+\/0+$/ && $3=="at" && $4=="0")zero=1
+    }
+    entry && /(^|[[:space:]])(action|police|mirred|link|indev)([[:space:]]|$)/ {bad=1}
+    END {
+        finish()
+        for(c in children)if(nested[c] || (!bound[c] && c!=allow))bad=1
+        if(!parent || bad)exit 1
+    }'
+}
+
+tc_app_tree_owned() {
+    tc_app_tree_snapshot "$1" "$2" >/dev/null
+}
+
+tc_app_child_owned() {
+    local snap
+    snap=$(tc_app_tree_snapshot "$1" "$2") || return 1
+    printf '%s\n' "$snap" | grep -Fxq "C $3"
+}
+
+# 单条删除前后均核验同代接口。读回时只有刚主动解绑定的这一个类可暂时没有过滤器。
+tc_remove_inner_target() {
+    local dev=$1 cid=$2 child=$3 remove_class=$4 idx snap line type target pref proto kind handle
+    case "$child" in ''|*[!0-9a-f]*) return 1 ;; esac
+    idx=$(tc_ifindex "$dev") || return 1
+    line=$(tc_class_line "$dev" "$child") || return 1
+    [ -n "$line" ] || return 0
+    case "$line " in "class htb 1:$child parent 1:$cid "*) ;; *) return 1 ;; esac
+    snap=$(tc_app_tree_snapshot "$dev" "$cid") || return 1
+    printf '%s\n' "$snap" | grep -Fxq "C $child" || return 1
+    while read -r type target pref proto kind handle; do
+        [ "$type" = F ] && [ "$target" = "$child" ] || continue
+        [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+        tc filter del dev "$dev" parent "1:$cid" protocol "$proto" pref "$pref" handle "$handle" "$kind" 2>/dev/null || return 1
+    done <<SNAPSHOT
+$snap
+SNAPSHOT
+    snap=$(tc_app_tree_snapshot "$dev" "$cid" "$child") || return 1
+    if printf '%s\n' "$snap" | grep -q "^F $child "; then return 1; fi
+    [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+    if [ "$remove_class" = 1 ]; then
+        tc class del dev "$dev" parent "1:$cid" classid "1:$child" 2>/dev/null || return 1
+        line=$(tc_class_line "$dev" "$child") || return 1
+        [ -z "$line" ] && [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+    fi
+    return 0
+}
+
+tc_remove_inner_filters() { tc_remove_inner_target "$1" "$2" "$3" 0; }
+tc_remove_inner_child() { tc_remove_inner_target "$1" "$2" "$3" 1; }
