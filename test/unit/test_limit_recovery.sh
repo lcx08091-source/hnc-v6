@@ -394,3 +394,68 @@ if ! lr_act limit 20 5 && [ -f "$lr_file" ] && [ -f "$lr_pending" ] &&
     lr_done && lr_removed && [ ! -f "$HNC_DIR/tc-wlan3.rate" ]; then test_pass
 else test_fail "首次动作绕过已有下游的读回 $lr_out"; fi
 mock_teardown
+
+# 旧的重放请求已经开始时，新写入者可能再次请求恢复。
+lr_race() {
+    cat > "$HNC_DIR/bin/v6_sync.sh" <<'HOOK'
+[ "$1" = sync ] || exit 0
+f="$HNC_DIR/run/tc_restore_pending"
+[ -f "$f.working" ] || exit 14
+echo limit > "$HNC_DIR/run/.new"
+mv "$HNC_DIR/run/.new" "$f" || exit 14
+stat -c '%d:%i' "$f" > "$HNC_DIR/new-ino"
+HOOK
+}
+
+for lr_initial in pending missing working both; do
+    test_start "恢复通知：新请求在重放中抵达，保留新 inode（初态 $lr_initial）"
+    lr_env
+    lr_record ',"limit_enabled":true,"down_mbps":4.5'
+    case "$lr_initial" in both|working) echo old > "$lr_pending.working" ;; esac
+    case "$lr_initial" in both|pending) echo old > "$lr_pending" ;; esac
+    lr_race
+    lr_rc=0; tc_state_run restore wlan2 > "$HNC_DIR/reply" || lr_rc=$?
+    if [ "$lr_rc" = 8 ] && [ ! -e "$lr_pending.working" ] &&
+        [ "$(stat -c '%d:%i' "$lr_pending")" = "$(cat "$HNC_DIR/new-ino")" ] &&
+        [ "$(cat "$lr_pending")" = limit ] &&
+        grep -Fxq 'RESTORE_PENDING=new_request' "$HNC_DIR/reply" &&
+        ! grep -q 'RESTORE_VERIFY=verified' "$HNC_DIR/reply" &&
+        echo 'exit 0' > "$HNC_DIR/bin/v6_sync.sh" &&
+        tc_state_run restore wlan2 > "$HNC_DIR/retry" && lr_done &&
+        [ ! -e "$lr_pending.working" ] && grep -q 'RESTORE_VERIFY=verified' "$HNC_DIR/retry"; then test_pass
+    else test_fail "旧重放错误消费新请求/未能确认本轮结果 rc=$lr_rc"; fi
+    mock_teardown
+done
+
+test_start "恢复通知：中断后仅剩 .working 时从看门狗重入，成功前仍保留新请求"
+lr_env
+lr_record ',"limit_enabled":true,"down_mbps":5'
+echo old > "$lr_pending.working"
+lr_race
+lr_rc=0; lr_wd || lr_rc=$?
+if [ "$lr_rc" = 8 ] && [ "$(cat "$lr_pending")" = limit ] &&
+    [ ! -e "$lr_pending.working" ] && [ ! -e "$HNC_DIR/run/watchdog_restore_pending" ] &&
+    [ "$(cat "$HNC_DIR/tc-wlan2.rate")" = 5000kbit ] &&
+    echo 'exit 0' > "$HNC_DIR/bin/v6_sync.sh" && lr_wd && lr_done && [ ! -e "$lr_pending.working" ]; then test_pass
+else test_fail "看门狗漏收遗留通知或二次移除新请求 rc=$lr_rc"; fi
+mock_teardown
+
+test_start "恢复通知：领取后被替换的 .working 与异常链接不能删除"
+lr_env
+lr_record ',"limit_enabled":true,"down_mbps":5'
+echo untouched > "$HNC_DIR/target"
+ln -s "$HNC_DIR/target" "$lr_pending.working"
+if ! tc_state_run restore wlan2 > /dev/null && [ -L "$lr_pending.working" ] &&
+    [ "$(cat "$HNC_DIR/target")" = untouched ]; then
+    rm "$lr_pending.working"
+    cat > "$HNC_DIR/bin/v6_sync.sh" <<'HOOK'
+if [ "$1" = sync ]; then
+    echo replaced > "$HNC_DIR/run/.new"
+    mv "$HNC_DIR/run/.new" "$HNC_DIR/run/tc_restore_pending.working"
+fi
+HOOK
+    if ! tc_state_run restore wlan2 > /dev/null && [ -f "$lr_pending" ] &&
+        [ "$(cat "$lr_pending.working")" = replaced ]; then test_pass
+    else test_fail "失去领取凭证后误删工作记录"; fi
+else test_fail "危险工作路径未被拒绝"; fi
+mock_teardown
