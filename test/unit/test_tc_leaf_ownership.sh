@@ -68,3 +68,22 @@ for scenario in unknown_slot no_filter wrong_mask wrong_mark foreign_action; do
     else test_fail "错误认领或移除了不满足签名的对象"; fi
     mock_teardown
 done
+
+test_start "限速预检：下行已有外部叶子时上行仍保留原 3Mbit"
+tc_state_env
+echo 7005 > "$HNC_DIR/tc-wlan2.handle"
+if ! tc_state_run set_limit wlan2 5 10 2 192.168.43.5 > "$HNC_DIR/out" &&
+    grep -qx 3Mbit "$HNC_DIR/tc-ifb0.rate" &&
+    ! grep -Eq 'tc\|(class|qdisc|filter) (add|change|replace|del) dev ifb0' "$MOCK_LOG"; then test_pass
+else test_fail "先写了上行，随后才发现下行不可写"; fi
+mock_teardown
+
+for invalid in 'set_limit wlan2 5 8 0 ::BAD:xyz' 'set_delay wlan2 5 20 1 1 10.1.1.1/8' 'set_sqm wlan2 5 on 10.256.0.1' 'ensure_class wlan2 5 1.2.3' 'set_delay ifb0 5 10 0 0 -'; do
+    test_start "设备参数预检：$invalid 无副作用"
+    tc_state_env
+    set -- $invalid
+    if ! tc_state_run "$@" > "$HNC_DIR/out" &&
+        ! grep -Eq 'tc\|(class|qdisc|filter) (add|change|replace|del)' "$MOCK_LOG"; then test_pass
+    else test_fail "非法接口或 IP 参数触发了写入"; fi
+    mock_teardown
+done
