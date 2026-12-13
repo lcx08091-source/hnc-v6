@@ -6,8 +6,8 @@
 package main
 
 import (
-	"bufio"
-	"encoding/json"
+	"context"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -105,6 +105,8 @@ type usageCacheT struct {
 	hncDir     string
 	billingDay int
 	periodUnix int64
+	revision   uint64
+	owner      *limitCtl
 	out        map[string]interface{}
 }
 
@@ -114,6 +116,7 @@ func invalidateUsageCache() {
 	usageCache.mu.Lock()
 	usageCache.out = nil
 	usageCache.at = time.Time{}
+	usageCache.owner = nil
 	usageCache.billingDay = 0
 	usageCache.periodUnix = 0
 	usageCache.mu.Unlock()
@@ -135,90 +138,101 @@ func (s *server) apiUsageMonth(w http.ResponseWriter, r *http.Request) {
 		billingDay = readBillingSnapshot(s.hncDir, nil, "").day
 	}
 	if billingDay == 0 {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{"ok": false, "error": "billing_unavailable", "detail": "结算日配置不可读，月用量暂不可用"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{"ok": false, "error": "billing_unavailable", "available": false, "data_status": "unavailable", "detail": "结算日配置不可读，月用量暂不可用"})
 		return
 	}
 	start := billingPeriodStart(now, billingDay)
 
-	usageCache.mu.Lock()
-	defer usageCache.mu.Unlock()
-	if usageCache.out != nil && (usageCache.hncDir != s.hncDir || usageCache.billingDay != billingDay || usageCache.periodUnix != start.Unix()) {
-		usageCache.out = nil
-		usageCache.at = time.Time{}
-		invalidateJSONCaches(puConfigPath(s.hncDir))
-		s.limitCtl.Poke()
-	}
-	if usageCache.out != nil && time.Since(usageCache.at) < 60*time.Second {
-		writeJSON(w, http.StatusOK, s.simMergeUsageMonth(usageCache.out)) // 模拟环境; 关闭时原样
+	out := s.usageMonthSnapshot(r.Context(), now, start, billingDay)
+	if out == nil {
+		statsUnavailable(w)
 		return
-	}
-
-	// 权威口径: limitCtl(计费月)
-	devices, periodStart, oldest, ok := s.limitCtl.MonthUsageSplit()
-	if ok && periodStart.Unix() == start.Unix() {
-		out := map[string]interface{}{
-			"month":        now.Format("2006-01"),
-			"since":        periodStart.Unix(),
-			"period_start": periodStart.Unix(),
-			"oldest_data":  oldest,
-			"devices":      devices,
-		}
-		usageCache.out, usageCache.at = out, now
-		usageCache.hncDir, usageCache.billingDay, usageCache.periodUnix = s.hncDir, billingDay, periodStart.Unix()
-		writeJSON(w, http.StatusOK, s.simMergeUsageMonth(out))
-		return
-	}
-	// 回退: limitCtl 本计费月的 DPI 下限还没算过(刚安装 / 刚改计费日), 直接扫 DPI 合计。
-	// 周期同样按最新计费日起算 —— 回退只换数据源, 不换口径(否则同一张卡忽而自然月忽而计费月)。
-	type acc struct {
-		RX uint64 `json:"rx"`
-		TX uint64 `json:"tx"`
-	}
-	per := map[string]*acc{}
-	oldest = int64(0)
-	resolve := macAliasResolver(s.hncDir) // v5.21: 合并过的旧 MAC 历史算到新 MAC 上
-	for _, dk := range dayFileKeys(start, now) {
-		statsPath, ok := resolveStatsJSONLPath(s.hncDir, dk)
-		if !ok || statsPath == "" {
-			continue
-		}
-		f, err := os.Open(statsPath)
-		if err != nil {
-			continue
-		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for sc.Scan() {
-			var row struct {
-				T   int64  `json:"t"`
-				MAC string `json:"mac"`
-				TX  uint64 `json:"tx"`
-				RX  uint64 `json:"rx"`
-			}
-			if json.Unmarshal(sc.Bytes(), &row) != nil || row.MAC == "" {
-				continue
-			}
-			if row.T < start.Unix() || row.T > now.Unix() {
-				continue
-			}
-			if oldest == 0 || row.T < oldest {
-				oldest = row.T
-			}
-			m := resolve(row.MAC)
-			if per[m] == nil {
-				per[m] = &acc{}
-			}
-			per[m].RX += row.RX
-			per[m].TX += row.TX
-		}
-		f.Close()
-	}
-	out := map[string]interface{}{
-		"month":        now.Format("2006-01"),
-		"since":        start.Unix(),
-		"period_start": start.Unix(), // v5.26 T4: 回退路径同为计费月起点
-		"oldest_data":  oldest,       // 若明显晚于 since, 说明月初的数据已被清理(前端据此提示"不完整")
-		"devices":      per,
 	}
 	writeJSON(w, http.StatusOK, s.simMergeUsageMonth(out))
+}
+
+// 缓存仅限同一控制器、结算周期、别名及历史代次的健康结果。
+// 读取中断或配置尚待重算时不缓存，HTTP 客户端的写阻塞也不会占用缓存锁。
+func (s *server) usageMonthSnapshot(ctx context.Context, now, start time.Time, billingDay int) map[string]interface{} {
+	usageCache.mu.Lock()
+	defer usageCache.mu.Unlock()
+	c := s.limitCtl
+	if usageCache.out != nil && (usageCache.hncDir != s.hncDir || usageCache.billingDay != billingDay || usageCache.periodUnix != start.Unix() || usageCache.owner != c) {
+		usageCache.out = nil
+		usageCache.owner = nil
+		invalidateJSONCaches(puConfigPath(s.hncDir))
+		c.Poke()
+	}
+	monKey := start.Format("2006-01-02")
+	aliases, present, err := cachedMACAliases(s.hncDir)
+	aliasFailed := err != nil
+	var devices map[string]rxTxPair
+	var oldest int64
+	var issue string
+	var revision uint64
+	if c != nil {
+		c.mu.Lock()
+		aliasFailed = aliasFailed || !present && c.needsAliasTableLocked()
+		if !aliasFailed && c.histMonKey == monKey && c.histIssue != "aliases_unavailable" && maps.Equal(aliases, c.histAliases) {
+			revision = c.histRevision
+			age := now.Sub(usageCache.at)
+			if usageCache.out != nil && revision == usageCache.revision && age >= 0 && age < time.Minute {
+				c.mu.Unlock()
+				return usageCache.out
+			}
+			devices = c.monthUsageSplitLocked(monKey, c.histMonSplit)
+			oldest, issue = c.histOldest, c.histIssue
+		}
+		c.mu.Unlock()
+	}
+	warm := devices != nil
+	if !warm {
+		// 刚安装、重启、重新绑定、刚改计费日均可能先于下一个 tick。
+		h := newPolicyHistory()
+		if aliasFailed {
+			h.note("aliases_unavailable", true)
+		} else {
+			h = readPolicyHistory(ctx, s.hncDir, start, localDayStart(now), now.Add(time.Second), aliases)
+		}
+		oldest, issue = h.oldest, h.issue
+		devices = h.month
+		if c != nil {
+			tags := historySources(aliases)
+			c.mu.Lock()
+			for mac, st := range c.st.Devices {
+				u := st.Usage
+				if u.MonthKey != monKey || !aliasFailed && (u.HistSources != tags[mac] || resolveMACAlias(aliases, mac) != mac) {
+					continue
+				}
+				if p := devices[mac]; u.HistMonthRx+u.HistMonthTx > p.RX+p.TX {
+					devices[mac] = rxTxPair{u.HistMonthRx, u.HistMonthTx}
+				}
+			}
+			devices = c.monthUsageSplitLocked(monKey, devices)
+			c.mu.Unlock()
+		}
+	}
+	sampled := oldest > 0
+	for _, p := range devices {
+		if p.RX > 0 || p.TX > 0 {
+			sampled = true
+			break
+		}
+	}
+	if !sampled && issue != "" {
+		return nil
+	}
+	if !sampled {
+		devices = map[string]rxTxPair{}
+	}
+	out := map[string]any{
+		"ok": true, "available": true, "data_status": statsDataStatus(issue != "", sampled), "history_reason": issue,
+		"month": now.Format("2006-01"), "since": start.Unix(), "period_start": start.Unix(), "oldest_data": oldest, "devices": devices,
+	}
+	if warm && issue == "" {
+		usageCache.out, usageCache.at = out, now
+		usageCache.owner, usageCache.revision = c, revision
+		usageCache.hncDir, usageCache.billingDay, usageCache.periodUnix = s.hncDir, billingDay, start.Unix()
+	}
+	return out
 }

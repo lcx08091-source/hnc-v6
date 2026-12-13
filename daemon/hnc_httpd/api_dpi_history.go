@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"log"
@@ -383,16 +384,23 @@ func (s *historyStream) finish(summary map[string]any) error {
 
 // 沿用每个日文件 10 MiB、每行 256 KiB 上限。截断及坏行保留先前完整样本并明示状态。
 func walkHistJSONL(path string, visit func(histRow) bool) string {
+	budget := int64(10 << 20)
+	return walkHistoryBudget(path, &budget, 256<<10, visit)
+}
+
+// 计费与应用统计共用快照读取和行校验。计费月跨多份文件，另设总预算。
+func walkHistoryBudget(path string, budget *int64, lineLimit int, visit func(histRow) bool) string {
 	f, size, err := output.OpenHistorySnapshot(path)
 	if err != nil {
 		return "read_failed"
 	}
 	defer f.Close()
-	const limit = 10 << 20
-	n := min(size, int64(limit))
+	limit := *budget
+	n := min(size, limit)
+	*budget -= n
 	limited := &io.LimitedReader{R: f, N: n}
 	sc := bufio.NewScanner(limited)
-	sc.Buffer(make([]byte, 4096), 256<<10)
+	sc.Buffer(make([]byte, 4096), lineLimit)
 	reason := ""
 	if size > limit {
 		reason = "truncated"
@@ -408,7 +416,7 @@ func walkHistJSONL(path string, visit func(histRow) bool) string {
 			continue
 		}
 		var row histRow
-		if err := json.Unmarshal(sc.Bytes(), &row); err != nil {
+		if err := jsonv2.Unmarshal(sc.Bytes(), &row); err != nil {
 			if reason == "" {
 				reason = "invalid_row"
 			}

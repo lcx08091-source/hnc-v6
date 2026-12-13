@@ -53,12 +53,16 @@ type statsSeries struct {
 
 func readLegacyStats(ctx context.Context, dir, span, mac string, now time.Time) ([]Bucket, bool, error) {
 	// 别名只用于选取记录。同一设备更换地址后，两个计数器仍需分别求差。
-	var resolve func(string) string
+	var aliases map[string]string
 	if mac != "" {
-		resolve = macAliasResolver(dir)
-		mac = resolve(mac)
+		var err error
+		aliases, _, err = cachedMACAliases(dir)
+		if err != nil {
+			return nil, false, err
+		}
+		mac = resolveMACAlias(aliases, mac)
 	}
-	match := func(m string) bool { return mac == "" || resolve(m) == mac }
+	match := func(m string) bool { return mac == "" || resolveMACAlias(aliases, m) == mac }
 	hourly, partial, err := readHourlyStats(ctx, filepath.Join(dir, "data", "stats_raw.jsonl"), match, now)
 	if err != nil || span == "today" {
 		return hourly, partial, err

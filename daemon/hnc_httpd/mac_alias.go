@@ -16,6 +16,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"os"
@@ -25,6 +26,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"hnc.io/dpid/runfs"
 )
 
 const (
@@ -56,23 +59,38 @@ func cloneAliasMap(src map[string]string) map[string]string {
 	return out
 }
 
-func loadMACAliasesLocked(hncDir string) map[string]string {
-	path := macAliasesPath(hncDir)
+// 缺失可表示从未合并。计费方若已有合并来源，须见到明确的新表才可解除。
+func cachedMACAliases(dir string) (map[string]string, bool, error) {
+	macAliasMu.Lock()
+	defer macAliasMu.Unlock()
+	path := macAliasesPath(dir)
 	st, err := os.Lstat(path)
-	if err != nil || !st.Mode().IsRegular() {
-		macAliasCache.path, macAliasCache.m = path, map[string]string{}
-		macAliasCache.mtime, macAliasCache.size = time.Time{}, -1
-		return macAliasCache.m
+	if os.IsNotExist(err) {
+		invalidateMACAliasCacheLocked()
+		return map[string]string{}, false, nil
 	}
-	if macAliasCache.path == path && macAliasCache.m != nil &&
+	if err != nil {
+		return nil, false, err
+	}
+	if !runfs.ValidRegular(st) {
+		return nil, false, os.ErrInvalid
+	}
+	if macAliasCache.path == path && macAliasCache.m != nil && macAliasCache.info != nil &&
 		os.SameFile(st, macAliasCache.info) && st.ModTime().Equal(macAliasCache.mtime) && st.Size() == macAliasCache.size {
-		return macAliasCache.m
+		return cloneAliasMap(macAliasCache.m), true, nil
 	}
-	m := readMACAliasesFile(path)
+	m, ts, err := readAliasTable(path)
+	if err != nil {
+		return nil, false, err
+	}
+	if !runfs.StillSource(path, st) {
+		return nil, false, os.ErrInvalid
+	}
+	pruneMACAliasesMap(m, ts, time.Now().Unix())
 	macAliasCache.path, macAliasCache.m = path, m
 	macAliasCache.mtime, macAliasCache.size = st.ModTime(), st.Size()
 	macAliasCache.info = st
-	return m
+	return cloneAliasMap(m), true, nil
 }
 
 func invalidateMACAliasCacheLocked() {
@@ -93,9 +111,11 @@ func invalidateMACAliasCache() {
 // loadMACAliases 读别名表(按 mtime+size 缓存)。返回独立副本, 并发安全。
 // 文件缺失/损坏 = 空表。
 func loadMACAliases(hncDir string) map[string]string {
-	macAliasMu.Lock()
-	defer macAliasMu.Unlock()
-	return cloneAliasMap(loadMACAliasesLocked(hncDir))
+	m, _, err := cachedMACAliases(hncDir)
+	if err != nil {
+		return map[string]string{}
+	}
+	return m
 }
 
 // loadMACAliasesWithTsSnapshot 在 macAliasMu 保护下一次性返回裁剪后的别名映射与时间戳表。
@@ -128,7 +148,7 @@ func readAliasTable(path string) (map[string]string, map[string]int64, error) {
 		return nil, nil, err
 	}
 	var raw map[string]string
-	if json.Unmarshal(b, &raw) != nil || raw == nil {
+	if !jsontext.Value(b).IsValid() || json.Unmarshal(b, &raw) != nil || raw == nil {
 		return nil, nil, errors.New("mac_aliases.json 格式损坏")
 	}
 	for k, v := range raw {
@@ -137,7 +157,7 @@ func readAliasTable(path string) (map[string]string, map[string]int64, error) {
 		if strings.HasPrefix(key, macAliasTsPrefix) {
 			mac := strings.TrimPrefix(key, macAliasTsPrefix)
 			ts, err := strconv.ParseInt(val, 10, 64)
-			if !validMAC(mac) || err != nil || ts < 0 || times[mac] != 0 {
+			if _, dup := times[mac]; !validMAC(mac) || err != nil || ts < 0 || dup {
 				return nil, nil, errors.New("mac_aliases.json 时间戳无效")
 			}
 			times[mac] = ts

@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"log"
 	"maps"
-	"sort"
-	"strings"
 	"sync"
 	"time"
 )
@@ -80,25 +78,42 @@ func quotaNotifyWorker() {
 func (c *limitCtl) refreshHistoryLocked(now, ds, ms time.Time, dayKey, monKey string, want bool) {
 	key := dayKey + "|" + monKey
 	var aliases map[string]string
+	aliasFailed := false
 	if want {
-		aliases = loadMACAliases(c.hncDir)
+		current, present, err := cachedMACAliases(c.hncDir)
+		aliasFailed = err != nil || !present && c.needsAliasTableLocked()
+		if aliasFailed {
+			aliases = c.histAliases
+		} else {
+			aliases = current
+		}
 	}
-	refresh := c.histKey != key || now.Sub(c.histAt) >= limitHistEvery || now.Before(c.histAt)
-	if !refresh && (!want || c.histMonKey == monKey && maps.Equal(aliases, c.histAliases)) {
+	every := limitHistEvery
+	if c.histIssue != "" {
+		every = time.Minute
+	}
+	refresh := c.histKey != key || now.Sub(c.histAt) >= every || now.Before(c.histAt)
+	if !refresh && (!want || c.histMonKey == monKey && maps.Equal(aliases, c.histAliases) && aliasFailed == (c.histIssue == "aliases_unavailable")) {
 		return
 	}
 	c.histKey, c.histAt, c.histAliases = key, now, aliases
+	c.histRevision++
 	if !want {
 		c.histDay, c.histMon, c.histMonSplit, c.histOldest, c.histMonKey = nil, nil, nil, 0, ""
+		c.histIssue, c.histDayIssue = "", false
 		return
 	}
-	c.histDay, c.histMonSplit, c.histOldest = scanPolicyHistory(c.hncDir, ms, ds, now.Add(time.Second), aliases)
-	c.histMonKey = monKey
-	sources := make(map[string][]string)
-	for old := range aliases {
-		mac := resolveMACAlias(aliases, old)
-		sources[mac] = append(sources[mac], old)
+	var history policyHistory
+	if aliasFailed {
+		history = newPolicyHistory()
+		history.note("aliases_unavailable", true)
+	} else {
+		history = readPolicyHistory(context.Background(), c.hncDir, ms, ds, now.Add(time.Second), aliases)
 	}
+	c.histDay, c.histMonSplit, c.histOldest = history.day, history.month, history.oldest
+	c.histIssue, c.histDayIssue = history.issue, history.dayIssue
+	c.histMonKey = monKey
+	tags := historySources(aliases)
 	for mac := range c.policies {
 		if !limitSkipMAC(mac) {
 			c.devState(mac)
@@ -111,9 +126,8 @@ func (c *limitCtl) refreshHistoryLocked(now, ds, ms time.Time, dayKey, monKey st
 		u := &s.Usage
 		prev := *u
 		u.rollover(dayKey, monKey)
-		sort.Strings(sources[mac])
-		tag := strings.Join(sources[mac], ",")
-		if u.HistSources != tag || resolveMACAlias(aliases, mac) != mac {
+		tag := tags[mac]
+		if !aliasFailed && (u.HistSources != tag || resolveMACAlias(aliases, mac) != mac) {
 			u.HistDay, u.HistMonthRx, u.HistMonthTx = 0, 0, 0
 			u.HistSources = tag
 		}

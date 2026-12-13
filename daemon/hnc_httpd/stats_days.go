@@ -81,7 +81,10 @@ func readOnlineMinutes(ctx context.Context, dir string, days int, now time.Time)
 	path := filepath.Join(dir, "run", "online_hours.jsonl")
 	cutoff := now.AddDate(0, 0, 1-days).Format("20060102")
 	today := now.Format("20060102")
-	resolve := macAliasResolver(dir)
+	aliases, _, aliasErr := cachedMACAliases(dir)
+	if aliasErr != nil {
+		return nil, false, aliasErr
+	}
 	partial, err := scanStatsRows(ctx, path, maxOnlineStatsBytes, 256<<10, func(line []byte) bool {
 		var row struct {
 			Day string         `json:"day"`
@@ -105,7 +108,7 @@ func readOnlineMinutes(ctx context.Context, dir string, days int, now time.Time)
 		if row.Day < cutoff {
 			return true
 		}
-		mac := resolve(strings.ToLower(row.MAC))
+		mac := resolveMACAlias(aliases, row.MAC)
 		if out[mac] == nil {
 			out[mac] = make(map[string]int)
 		}

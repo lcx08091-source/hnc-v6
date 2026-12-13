@@ -31,7 +31,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -484,6 +483,9 @@ type limitCtl struct {
 	histOldest   int64               // v5.26 T4: 本计费月 DPI 数据最老一行(oldest_data)
 	histMonKey   string              // 已计算 DPI 下限的计费月 key(空=没算过, usage_month 走回退)
 	histAliases  map[string]string
+	histIssue    string
+	histDayIssue bool
+	histRevision uint64
 	histAt       time.Time
 	histKey      string
 	lastRollDay  string
@@ -976,80 +978,6 @@ func policyObservations(root map[string]any) (map[string]limitObservation, bool)
 	return out, true
 }
 
-// sumStatsHistory 汇总 data/dpi_history/stats.YYYYMMDD.jsonl(回退 run/stats.YYYYMMDD.jsonl) 在 [from,to) 的每 MAC tx+rx。
-func sumStatsHistory(hncDir string, from, to time.Time) map[string]uint64 {
-	daily, _, _ := scanPolicyHistory(hncDir, from, from, to, loadMACAliases(hncDir))
-	return daily
-}
-
-func maxU(a, b uint64) uint64 {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-// rxTxPair v5.26 T4: 月度用量的 rx/tx 拆分(/api/usage_month 需要)。
-type rxTxPair struct {
-	RX, TX uint64
-}
-
-// sumStatsHistorySplit 使用同一过滤与归属口径并附带最早数据时间。
-func sumStatsHistorySplit(hncDir string, from, to time.Time) (map[string]rxTxPair, int64) {
-	_, monthly, oldest := scanPolicyHistory(hncDir, from, from, to, loadMACAliases(hncDir))
-	return monthly, oldest
-}
-
-// 扫描计费月一次，同时得到今日流量。两组数据共用同一份 MAC 归属快照。
-func scanPolicyHistory(hncDir string, from, day, to time.Time, aliases map[string]string) (map[string]uint64, map[string]rxTxPair, int64) {
-	daily := map[string]uint64{}
-	out := map[string]rxTxPair{}
-	var oldest int64
-	for _, dk := range dayFileKeys(from, to) {
-		path, ok := resolveStatsJSONLPath(hncDir, dk)
-		if !ok {
-			continue
-		}
-		f, err := os.Open(path)
-		if err != nil {
-			continue
-		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for sc.Scan() {
-			var row struct {
-				T   int64  `json:"t"`
-				MAC string `json:"mac"`
-				TX  uint64 `json:"tx"`
-				RX  uint64 `json:"rx"`
-			}
-			if json.Unmarshal(sc.Bytes(), &row) != nil {
-				continue
-			}
-			row.MAC = strings.ToLower(row.MAC)
-			if !macRE.MatchString(row.MAC) || limitSkipMAC(row.MAC) {
-				continue
-			}
-			if row.T < from.Unix() || row.T >= to.Unix() {
-				continue
-			}
-			if oldest == 0 || row.T < oldest {
-				oldest = row.T
-			}
-			mac := resolveMACAlias(aliases, row.MAC)
-			if row.T >= day.Unix() {
-				daily[mac] += row.RX + row.TX
-			}
-			p := out[mac]
-			p.RX += row.RX
-			p.TX += row.TX
-			out[mac] = p
-		}
-		f.Close()
-	}
-	return daily, out, oldest
-}
-
 func (c *limitCtl) devState(mac string) *ctlDevState {
 	s := c.st.Devices[mac]
 	if s == nil {
@@ -1247,8 +1175,8 @@ func (c *limitCtl) tick(now time.Time) {
 		if c.histMonKey == monKey {
 			histMonBytes = c.histMon[mac]
 		}
-		usedDay := maxU(s.Usage.DayBytes, histDayBytes)
-		usedMon := maxU(s.Usage.MonthBytes, histMonBytes)
+		usedDay := max(s.Usage.DayBytes, histDayBytes)
+		usedMon := max(s.Usage.MonthBytes, histMonBytes)
 		if s.Usage.DayKey != dayKey {
 			usedDay = histDayBytes
 		}

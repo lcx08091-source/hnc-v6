@@ -72,10 +72,10 @@ func (c *limitCtl) monthUsageLocked(ms time.Time) map[string]uint64 {
 	for mac, s := range c.st.Devices {
 		var own uint64
 		if s.Usage.MonthKey == monKey {
-			own = maxU(s.Usage.MonthBytes, s.Usage.HistMonthRx+s.Usage.HistMonthTx)
+			own = max(s.Usage.MonthBytes, s.Usage.HistMonthRx+s.Usage.HistMonthTx)
 		}
 		if useHist {
-			out[mac] = maxU(own, c.histMon[mac])
+			out[mac] = max(own, c.histMon[mac])
 		} else {
 			out[mac] = own
 		}
@@ -127,6 +127,11 @@ func (c *limitCtl) MonthUsageSplit() (devices map[string]rxTxPair, periodStart t
 	if c.histMonKey != monKey {
 		return nil, ms, 0, false
 	}
+	return c.monthUsageSplitLocked(monKey, c.histMonSplit), ms, c.histOldest, true
+}
+
+// 调用方持有 c.mu。冷启动和定时刷新采用相同的整份来源比较。
+func (c *limitCtl) monthUsageSplitLocked(monKey string, history map[string]rxTxPair) map[string]rxTxPair {
 	out := map[string]rxTxPair{}
 	for mac, s := range c.st.Devices {
 		var own rxTxPair
@@ -140,19 +145,19 @@ func (c *limitCtl) MonthUsageSplit() (devices map[string]rxTxPair, periodStart t
 				own = rxTxPair{ownSum, 0}
 			}
 		}
-		hs := c.histMonSplit[mac]
+		hs := history[mac]
 		if ownSum >= hs.RX+hs.TX {
 			out[mac] = own
 		} else {
 			out[mac] = hs
 		}
 	}
-	for mac, hs := range c.histMonSplit {
+	for mac, hs := range history {
 		if _, seen := out[mac]; !seen {
 			out[mac] = hs
 		}
 	}
-	return out, ms, c.histOldest, true
+	return out
 }
 
 // checkGlobalQuotaLocked 全局告警月度配额(从 dpid alert 包的
