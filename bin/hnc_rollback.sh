@@ -366,10 +366,13 @@ EOF
 }
 
 rb_run_helper() {
+    # 运行树互斥只由外层脚本持有。BusyBox timeout 会在助手退出后短暂
+    # 保留监控子进程，继承 fd 8 会让紧接着的运行树同步误判锁忙。
+    # 助手自行获取 httpd.lock 和配置锁，无需继承外层的描述符。
     if command -v timeout >/dev/null 2>&1; then
-        timeout 15 "$@" >> "$HNC_RB_LOG" 2>&1
+        timeout 15 "$@" 8>&- >> "$HNC_RB_LOG" 2>&1
     else
-        "$@" >> "$HNC_RB_LOG" 2>&1
+        "$@" 8>&- >> "$HNC_RB_LOG" 2>&1
     fi
 }
 

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """从仓库根运行 python3 -Bu ./test/fixtures/upgrade620.py /绝对路径/hnc_httpd。
 
+可在 hnc_httpd 后追加 Linux BusyBox 可执行文件路径，以其 timeout 复测。
 宿主 Linux 和 Python 3.12，需可读的 v6.1.1 提交和当前源码构建的 Linux hnc_httpd。
 在临时目录重放两版打包的相关文件、安装与引导脚本。老版及其他原生
 组件是不可工作的占位文件。只运行新版 httpd 离线命令。服务脚本只取
 安装恢复和 DPI 配置段。SIGKILL 仅用于临时测试子进程组，不操作网络、
 真实服务或 Android 设置。
 """
+import ctypes
 import fcntl
 import hashlib
 import io
@@ -103,7 +105,7 @@ def verify_tree(root, expected):
     assert not mismatch, f"运行文件不一致 {mismatch}"
 
 
-def scenario(tmp, binary):
+def scenario(tmp, binary, busybox):
     adb = tmp / "data/adb"
     live = adb / "modules/hotspot_net_ctl"
     stage = adb / "modules_update/hotspot_net_ctl"
@@ -118,9 +120,30 @@ def scenario(tmp, binary):
     for name in "pidof pkill killall mount umount ip iptables ip6tables tc settings dumpsys am cmd nohup".split():
         write(shims / name, '#!/bin/sh\necho "$0" >> "$HNC_DIR/unexpected"\nexit 124\n', 0o755)
     write(shims / "fallback", '#!/bin/sh\ncase "$1" in --list) echo "awk head tail" ;; ash) exit 0 ;; *) exit 1 ;; esac\n', 0o755)
+    # 锁应只属于父脚本。独立抢锁必须失败，超时器自身不应持有同一 inode。
+    tool = Path("/usr/bin/timeout")
+    if busybox:
+        tool = tmp / "timeout"
+        tool.symlink_to(busybox)
+    write(shims / "timeout", """#!/bin/sh
+if [ "$3" = -hnc-dir ] && [ "${5%=*}" = -rollback-config ]; then
+    lock="$4/run/.rollback-guard.fd"
+    if flock -n -x "$lock" /bin/true; then
+        echo "parent lock lost $5" >> "$HNC_DIR/unexpected"
+    elif [ "$?" != 1 ]; then
+        echo "lock inspection failed" >> "$HNC_DIR/unexpected"
+    fi
+    if [ ! -L "/proc/$$/fd/1" ]; then echo "fd inspection unavailable" >> "$HNC_DIR/unexpected"; fi
+    for fd in /proc/$$/fd/*; do
+        if [ "$fd" -ef "$lock" ]; then echo "inherited lock $fd $5" >> "$HNC_DIR/unexpected"; fi
+    done
+    echo "$5" >> "$HNC_DIR/timeouts"
+fi
+exec "$HNC_HELPER_TIMEOUT" "$@"
+""", 0o755)
     write(tmp / "down", "pidfile_pid_matches(){ return 1; }\nrb_port_listening(){ return 1; }\n")
     env = dict(PATH=f"{shims}:/usr/bin:/bin", HOME=str(tmp), HNC_TEST_MODE="1", HNC_PROC_ROOT=str(proc),
-               HNC_FALLBACK_BB=str(shims / "fallback"), HNC_DIR=str(home), HNC=str(home),
+               HNC_HELPER_TIMEOUT=str(tool), HNC_FALLBACK_BB=str(shims / "fallback"), HNC_DIR=str(home), HNC=str(home),
                HNC_ABI_OVERRIDE="arm64-v8a", HNC_MODULES_DIR=str(live.parent), HNC_ADB_DIR=str(adb),
                HNC_MODULES_UPDATE_ROOT=str(stage.parent), HNC_RB_LOG=str(logs / "rollback.log"),
                HNC_RB_STUB=str(tmp / "down"), LOG=str(logs / "service.log"), MODDIR=str(live),
@@ -432,13 +455,28 @@ exec /bin/mv "$@"
     observe_failure()
     assert_user()
     print("PASS 第二次回退保留上一轮用户修改，设备 4.75 Mbps，应用 0.75 Mbps")
+    calls = set((home / "timeouts").read_text().splitlines())
+    assert {"-rollback-config=snapshot", "-rollback-config=restore"} <= calls, calls
+    print("PASS 原生助手由父进程持锁保护，超时器未继承运行锁")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2 or not __debug__:
+    if len(sys.argv) not in (2, 3) or not __debug__:
         raise SystemExit(__doc__)
     helper = Path(sys.argv[1]).resolve(strict=True)
     if not helper.is_file() or not os.access(helper, os.X_OK):
         raise SystemExit(__doc__)
-    with tempfile.TemporaryDirectory(prefix="hnc-upgrade620-") as scratch:
-        scenario(Path(scratch), helper)
+    busybox = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) == 3 else None
+    # 收回 BusyBox timeout 结束后短暂存活的监控子进程，避免污染 CI。
+    if busybox and ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise RuntimeError("不能接管测试子进程")
+    try:
+        with tempfile.TemporaryDirectory(prefix="hnc-upgrade620-") as scratch:
+            scenario(Path(scratch), helper, busybox)
+    finally:
+        if busybox:
+            while True:
+                try:
+                    os.waitpid(-1, 0)
+                except ChildProcessError:
+                    break
