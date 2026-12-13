@@ -76,25 +76,18 @@ _stats_history_ok || exit 1
 # ═══════════════════════════════════════════════════════════════
 # 0a. 时钟可信闸门前置(不可信时严禁写采样或写 stats_last_date, 保 test_hnc_clock.sh:67)
 # ═══════════════════════════════════════════════════════════════
-ts=""
-CLOCK_JUMPED=""
-if [ -f "$HNC_DIR/bin/hnc_clock.sh" ]; then
-    . "$HNC_DIR/bin/hnc_clock.sh"
-    ts=$(hnc_clock_now)
-    [ -z "$ts" ] && { log "WARN: date +%s failed"; exit 1; }
-    if ! hnc_clock_sane "$ts"; then
-        log "WARN: clock not trustworthy (ts=$ts high_water=$(hnc_clock_hwm)), sample skipped"
-        exit 0
-    fi
-    if _jd=$(hnc_clock_jump stats_sample "$ts"); then
-        CLOCK_JUMPED=$_jd
-        log "clock jumped ${_jd}s vs uptime since last sample"
-    fi
-    hnc_clock_note "$ts"
-else
-    ts=$(date +%s 2>/dev/null)
-    [ -z "$ts" ] && { log "WARN: date +%s failed"; exit 1; }
+_stats_load_clock || { log "ERROR: 请检查 bin/hnc_clock.sh，未采样或归档"; exit 1; }
+ts=$(hnc_clock_now) && [ -n "$ts" ] || { log "WARN: date +%s failed"; exit 1; }
+if ! hnc_clock_sane "$ts"; then
+    log "WARN: clock not trustworthy (ts=$ts high_water=$(hnc_clock_hwm)), sample skipped"
+    exit 0
 fi
+CLOCK_JUMPED=""
+if _jd=$(hnc_clock_jump stats_sample "$ts"); then
+    CLOCK_JUMPED=$_jd
+    log "clock jumped ${_jd}s vs uptime since last sample"
+fi
+hnc_clock_note "$ts"
 
 # 重启会清空 run 下的日期标记，但 data 内仍可能有昨日样本。
 # 已经提交的日表不能用裁剪过的原始数据重新计算。

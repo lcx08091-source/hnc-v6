@@ -33,6 +33,16 @@ _stats_file() {
     [ "${#info}" -le "${#2}" ] && [ "$info" -le "$2" ]
 }
 
+# 缺包、升级中断或脚本不完整时不能退回裸系统时间，否则会按错误日期裁剪原件。
+_stats_load_clock() {
+    local helper="$HNC_DIR/bin/hnc_clock.sh" fn
+    [ ! -L "$HNC_DIR/bin" ] && _stats_file "$helper" && [ -s "$helper" ] || return 1
+    . "$helper" || return 1
+    for fn in hnc_clock_now hnc_clock_sane hnc_clock_hwm hnc_clock_jump hnc_clock_note; do
+        command -v "$fn" >/dev/null 2>&1 || return 1
+    done
+}
+
 # 与 HTTP 读取端的大小预算一致。超过上限时保留原件，避免继续写出不可读的数据。
 _stats_history_ok() {
     _stats_file "$RAW_FILE" "$_stats_raw_limit" &&
@@ -323,12 +333,11 @@ done
 
 # v5.20: 时钟不可信时整轮跳过 —— raw/daily 保留期清理用当前时间算截止点(跑到
 # 未来的时钟会把历史全删), .backup-YYYYMMDD 也会用错的日期。见 hnc_clock.sh。
-if [ -f "$HNC_DIR/bin/hnc_clock.sh" ]; then
-    . "$HNC_DIR/bin/hnc_clock.sh"
-    if ! hnc_clock_sane; then
-        log "clock not trustworthy (now=$(date +%s 2>/dev/null) high_water=$(hnc_clock_hwm)), rollup skipped"
-        exit 0
-    fi
+_stats_load_clock || { log "ERROR: 请检查 bin/hnc_clock.sh，未归档或裁剪记录"; exit 1; }
+if ! hnc_clock_sane; then
+    # 采样器以退出码确认日表已提交，时钟改变后跳过归档不能返回成功。
+    log "clock not trustworthy (now=$(date +%s 2>/dev/null) high_water=$(hnc_clock_hwm)), rollup skipped"
+    exit 1
 fi
 
 TARGET_DATE=${1:-$(date -d 'yesterday' +%Y-%m-%d 2>/dev/null)}
