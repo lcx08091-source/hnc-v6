@@ -71,7 +71,7 @@ _stats_prepare && _stats_file "$MARKER" 32 && _stats_file "$DEVICES_FLAT" 419430
     _stats_file "$HNC_DIR/run/clock.stats_sample" 64 &&
     _stats_file "$HNC_DIR/data/clock_hwm.tmp.$$" 32 || exit 1
 _stats_lock || exit 11
-
+_stats_history_ok || exit 1
 
 # ═══════════════════════════════════════════════════════════════
 # 0a. 时钟可信闸门前置(不可信时严禁写采样或写 stats_last_date, 保 test_hnc_clock.sh:67)
@@ -96,12 +96,46 @@ else
     [ -z "$ts" ] && { log "WARN: date +%s failed"; exit 1; }
 fi
 
+# 重启会清空 run 下的日期标记，但 data 内仍可能有昨日样本。
+# 已经提交的日表不能用裁剪过的原始数据重新计算。
+_previous_stats_day() {
+    local end day start daily="$HNC_DIR/data/stats_daily.jsonl" rc
+    end=$(date -d "$1 00:00:00" +%s 2>/dev/null) || end=$(ymd_to_start_epoch_posix "$1") || return 1
+    day=$(date -d "@$((end-1))" +%Y-%m-%d 2>/dev/null) || day=$(epoch_to_ymd_posix "$((end-1))") || return 1
+    if [ -s "$daily" ]; then
+        rc=0
+        grep -Eq "\"date\"[[:space:]]*:[[:space:]]*\"$day\"" "$daily" || rc=$?
+        [ "$rc" != 0 ] || return 0
+        [ "$rc" = 1 ] || return 1
+    fi
+    start=$(date -d "$day 00:00:00" +%s 2>/dev/null) || start=$(ymd_to_start_epoch_posix "$day") || return 1
+    LC_ALL=C awk -v first="$start" -v end="$end" -v day="$day" '
+        length($0)>=65536 { exit 1 }
+        match($0, /"ts"[[:space:]]*:[[:space:]]*[0-9]+/) {
+            t=substr($0,RSTART,RLENGTH); sub(/.*:[[:space:]]*/,"",t)
+            if (t+0>=first && t+0<end) { print day; exit }
+        }' "$RAW_FILE"
+}
+
 # 仅在可信的首次落盘或上一日归档成功后原子推进标记。
+_stats_commit_date() {
+    _stats_owned && _stats_file "$MARKER" 32 &&
+        MARKER_TMP=$(mktemp "$MARKER.tmp.XXXXXX") &&
+        printf '%s\n' "$1" > "$MARKER_TMP" &&
+        mv -f "$MARKER_TMP" "$MARKER" || return 1
+    MARKER_TMP=
+}
+
 _check_daily_rollup() {
-    local today last_date="" current=""
+    local today last_date="" current="" marker_value
+    first_sample_date=
     today=$(date -d "@$ts" +%Y-%m-%d 2>/dev/null) || today=$(date +%Y-%m-%d) || return 1
     [ -n "$today" ] && _stats_owned && _stats_file "$MARKER" 32 || return 1
     if [ -f "$MARKER" ]; then last_date=$(cat "$MARKER") || return 1; fi
+    marker_value=$last_date
+    if [ -z "$last_date" ] && [ -s "$RAW_FILE" ]; then
+        last_date=$(_previous_stats_day "$today") || return 1
+    fi
     if [ -n "$last_date" ]; then
         [ "$today" != "$last_date" ] || return 0
         [ -z "$CLOCK_JUMPED" ] || log "date change coincides with a clock jump (${CLOCK_JUMPED}s)"
@@ -115,14 +149,11 @@ _check_daily_rollup() {
         _stats_lock && _stats_file "$MARKER" 32 || return 1
         if [ -f "$MARKER" ]; then current=$(cat "$MARKER") || return 1; fi
         [ "$current" != "$today" ] || return 0
-        [ "$current" = "$last_date" ] || return 1
-    elif [ "$1" != 1 ]; then
-        return 0
+        [ "$current" = "$marker_value" ] || return 1
+        _stats_commit_date "$today" || return 1
+    else
+        first_sample_date=$today
     fi
-    MARKER_TMP=$(mktemp "$MARKER.tmp.XXXXXX") &&
-        printf '%s\n' "$today" > "$MARKER_TMP" && _stats_owned && _stats_file "$MARKER" 32 &&
-        mv -f "$MARKER_TMP" "$MARKER" || return 1
-    MARKER_TMP=
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -146,7 +177,7 @@ _stats_map_version() {
 map_version=$(_stats_map_version) || exit 1
 stats_out=$(exec 8>&-; _run_stats_all 2>/dev/null) || { log "ERROR: stats_all failed"; exit 1; }
 if [ -z "$stats_out" ]; then
-    _check_daily_rollup 0 || exit 1
+    _check_daily_rollup || exit 1
     exit 0
 fi
 
@@ -210,25 +241,31 @@ END {
 }
 ') || { log "ERROR: incomplete counters or ambiguous client mapping"; exit 1; }
 
+# 只在到期时归档。先提交旧日，失败则保留原件，下一轮继续；普通采样
+# 无须扫描历史。归档中会临时释放写锁，追加前须再核对设备和文件。
+_check_daily_rollup || exit 1
 map_after=$(_stats_map_version) && [ "$map_version" = "$map_after" ] || {
     log "WARN: client snapshot changed during collection"
     exit 1
 }
-if [ -z "$aggregated" ]; then
-    _check_daily_rollup 0 || exit 1
-    exit 0
-fi
+[ -n "$aggregated" ] || exit 0
 
-# 4. 之前写入可能中断。保留最后一行原文，并让下一条记录从独立行开始。
-# 复用私有映射暂存文件，只取一个字节；read 的退出码可区分换行和 EOF。
-_stats_owned && _stats_file "$RAW_FILE" || exit 1
+# 保留中断写入的末行原文，并让下一条记录从独立行开始。取末字节时
+# 复用映射暂存文件。采样行均为 ASCII，字符串长度就是写入字节数。
+_stats_owned && _stats_file "$RAW_FILE" "$_stats_raw_limit" || exit 1
+bytes=0
 separator=
 if [ -s "$RAW_FILE" ]; then
+    bytes=$(stat -c %s "$RAW_FILE") || exit 1
     tail -c 1 "$RAW_FILE" > "$MAP_TMP" && [ -s "$MAP_TMP" ] || exit 1
     if ! IFS= read -r _last < "$MAP_TMP"; then
         separator='
 '
     fi
+fi
+if [ "$((bytes + ${#separator} + ${#aggregated} + 1))" -gt "$_stats_raw_limit" ]; then
+    log "ERROR: stats_raw.jsonl 追加后会超过 32 MiB，已保留原件。请备份并检查归档记录和保留期"
+    exit 1
 fi
 if ! _stats_owned || ! _stats_file "$RAW_FILE" || ! printf '%s%s\n' "$separator" "$aggregated" >> "$RAW_FILE"; then
     log "ERROR: cannot append stats_raw.jsonl"
@@ -243,9 +280,5 @@ if [ "$hour" = "0" ]; then
     log "sampled $lines device(s) at $(date '+%H:%M')"
 fi
 
-# ═══════════════════════════════════════════════════════════════
-# 5. 检测日期变化 → 触发 rollup(昨日 raw → daily)
-# ═══════════════════════════════════════════════════════════════
-_check_daily_rollup 1 || exit 1
-
+if [ -n "$first_sample_date" ]; then _stats_commit_date "$first_sample_date" || exit 1; fi
 exit 0
