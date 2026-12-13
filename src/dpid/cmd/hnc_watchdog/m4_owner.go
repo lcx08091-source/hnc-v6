@@ -208,6 +208,17 @@ type m4GoRunner struct {
 	jsonSource, flatSource os.FileInfo // 两表均已提交的代次，由 m4WriteMu 保护
 }
 
+// 写盘和刷新回执分别退避，设备表成功时不重复采集来弥补回执故障。
+type m4Retry struct {
+	at    time.Time
+	delay time.Duration
+}
+
+func (b *m4Retry) fail() {
+	b.delay = min(max(2*b.delay, time.Second), 30*time.Second)
+	b.at = time.Now().Add(b.delay)
+}
+
 func m4NextTickMS(dirty, hasPending, resolving bool) time.Duration {
 	if dirty || hasPending || resolving {
 		return m4WriteHardRateMS * time.Millisecond
@@ -649,6 +660,7 @@ func (r *m4GoRunner) run() {
 			firstDirtyMs = lastEventMs
 		}
 	}
+	var writeRetry, ackRetry m4Retry
 	period := m4WriteHardRateMS * time.Millisecond
 	tick := time.NewTicker(period)
 	defer tick.Stop()
@@ -656,7 +668,7 @@ func (r *m4GoRunner) run() {
 		inFlightMu.Lock()
 		n := len(inFlight)
 		inFlightMu.Unlock()
-		want := m4NextTickMS(dirty || needResync, r.table.HasPending(), n > 0)
+		want := m4NextTickMS((dirty && writeRetry.at.IsZero()) || needResync, r.table.HasPending(), n > 0)
 		if want == period || (onlyFaster && want > period) {
 			return
 		}
@@ -671,7 +683,7 @@ func (r *m4GoRunner) run() {
 		lastRefreshTryNano  int64
 		lastRefreshTryNonce string
 	)
-	if fi, err := os.Stat(m4RefreshFile); err == nil {
+	if fi, err := os.Lstat(m4RefreshFile); err == nil && runfs.ValidRegular(fi) {
 		reqNonce := readNonce(m4RefreshFile)
 		ackNonce := readNonce(m4RefreshAckFile)
 		// 仅当该请求已被回执(或无 nonce 的旧 touch 残留)才记为已消费,
@@ -682,16 +694,34 @@ func (r *m4GoRunner) run() {
 			lastRefreshNonce = reqNonce
 		}
 	}
+	sendAck := func(nonce string, modNano int64) {
+		ackRetry.at = time.Time{}
+		if nonce != "" {
+			if err := r.ackRefresh(nonce, modNano); err != nil {
+				ackRetry.fail()
+				logf("m4_owner: 写刷新回执失败，%v 后重试: %v", ackRetry.delay, err)
+				return
+			}
+		}
+		ackRetry = m4Retry{}
+	}
 	refreshDue := func(now time.Time) (nonce string, modNano int64, due bool) {
-		fi, err := os.Stat(m4RefreshFile)
-		if err != nil {
+		if now.Before(writeRetry.at) {
+			return "", 0, false
+		}
+		fi, err := os.Lstat(m4RefreshFile)
+		if err != nil || !runfs.ValidRegular(fi) || fi.Size() > 128 {
 			return "", 0, false
 		}
 		modNano = fi.ModTime().UnixNano()
 		curNonce := readNonce(m4RefreshFile)
 		if hasInitRefresh && modNano == lastRefreshNano && curNonce == lastRefreshNonce {
+			if !ackRetry.at.IsZero() && !now.Before(ackRetry.at) {
+				sendAck(curNonce, modNano)
+			}
 			return "", 0, false
 		}
+		ackRetry = m4Retry{}
 		if modNano == lastRefreshTryNano && curNonce == lastRefreshTryNonce &&
 			!lastRefreshTryAt.IsZero() && now.Sub(lastRefreshTryAt) < time.Second {
 			return "", 0, false
@@ -771,7 +801,11 @@ func (r *m4GoRunner) run() {
 					needResync = false
 					lastSync = now
 					lastSyncAttempt = now
-					if writeErr == nil {
+					if writeErr != nil {
+						writeRetry.fail()
+						markDirty()
+					} else {
+						writeRetry = m4Retry{}
 						dirty = false
 						firstDirtyMs = 0
 						lastWriteMs = monoMs()
@@ -779,11 +813,7 @@ func (r *m4GoRunner) run() {
 						hasInitRefresh = true
 						lastRefreshNano = modNano
 						lastRefreshNonce = nonce
-						if nonce != "" {
-							if err := writeAtomic(m4RefreshAckFile, []byte(nonce+"\n")); err != nil {
-								logf("m4_owner: 写刷新回执失败: %v", err)
-							}
-						}
+						sendAck(nonce, modNano)
 					}
 				}
 			}
@@ -864,11 +894,14 @@ func (r *m4GoRunner) run() {
 					}
 				}
 			}
-			if dirty {
+			if dirty && !now.Before(writeRetry.at) {
 				if nowMs := monoMs(); m4ShouldWrite(firstDirtyMs, lastEventMs, lastWriteMs, nowMs) {
 					var writeErr error
 					lastWritten, writeErr = r.writeOutErr(lastWritten, &lastStatsAt, &lastStatsMap, false)
-					if writeErr == nil {
+					if writeErr != nil {
+						writeRetry.fail()
+					} else {
+						writeRetry = m4Retry{}
 						dirty = false
 						firstDirtyMs = 0
 						lastWriteMs = monoMs()
@@ -1695,7 +1728,7 @@ func appendLine(p, line string) error {
 }
 
 func readNonce(p string) string {
-	b, err := os.ReadFile(p)
+	b, err := runfs.ReadRegular(p, 128)
 	if err != nil {
 		return ""
 	}
@@ -1710,6 +1743,24 @@ func readNonce(p string) string {
 	return n
 }
 
-func writeAtomic(p string, b []byte) error {
-	return wdWriteAtomic(p, b, 0o644)
+func (r *m4GoRunner) ackRefresh(nonce string, modNano int64) error {
+	m4WriteMu.Lock()
+	defer m4WriteMu.Unlock()
+	if r.writeGen != 0 && r.writeGen < m4CurrentWriteGen {
+		return errM4StaleGen
+	}
+	info, err := os.Lstat(m4RefreshFile)
+	if err != nil || !runfs.ValidRegular(info) || info.ModTime().UnixNano() != modNano || readNonce(m4RefreshFile) != nonce {
+		return errors.New("刷新请求已换代")
+	}
+	if err := checkDeviceTarget(m4RefreshAckFile); err != nil {
+		return err
+	}
+	if err := wdWriteAtomic(m4RefreshAckFile, []byte(nonce+"\n"), 0644); err != nil {
+		return err
+	}
+	if readNonce(m4RefreshAckFile) != nonce {
+		return errors.New("刷新回执写后核对失败")
+	}
+	return nil
 }
