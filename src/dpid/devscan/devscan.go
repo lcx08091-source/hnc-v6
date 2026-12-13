@@ -1,7 +1,7 @@
 // Package devscan —— v5.31 T1(迁移 M4 方案 A): Go 版设备发现的核心表逻辑。
 //
-// 语义与 hotspotd(C)对齐: 在线语义(条目可用就刷新 last_seen)、90 秒离线、
-// devices.json 的字段与取值。同一 MAC 多个表项(换 IP 期间旧表项还在)挑 IP:
+// 沿用热点服务的 90 秒离线期限和 devices.json 的字段与取值。
+// 同一 MAC 多个表项(换 IP 期间旧表项还在)挑 IP:
 // 内核最近一次确认可达的那条(NDA_CACHEINFO 的 confirmed), 打平时才看状态
 // REACHABLE > DELAY > PROBE > STALE。v5.32 审查前是「状态优先」—— 模拟设备上
 // 换 IP 后网关还有流量去找旧 IP 时, 旧表项进 PROBE(排在 STALE 前)就把 IP 抢回去,
@@ -11,9 +11,7 @@
 //
 // 本包只做表逻辑(纯内存 + 可注入的解析钩子), 不碰 socket / 文件 / 时钟:
 //   - Apply: 一条邻居表事件(netlink 订阅)→ 表更新;
-//   - FullSync: 一次全量 dump → 补漏(事件丢了也能追上)。只把「新表项 /
-//     状态变了」当事件 —— 静默 STALE 不刷 last_seen, 否则设备永远不 offline,
-//     90 秒离线语义(hotspotd OFFLINE_THRESHOLD)就被破坏了;
+//   - FullSync: 全量快照补漏。相同状态只接受新确认，离线后不重复接纳静默条目;
 //   - EvictOffline: 每 30 秒一次的离线检查(90 秒未活跃 → 移出);
 //   - RenderJSON: 渲染 devices.json 内容(只含在线设备, 字段与 C 相同)。
 //
@@ -39,6 +37,8 @@ const (
 	OfflineThreshold = 90 * time.Second
 	// MaxDevices 设备表上限(hotspotd.c MAX_DEVICES); 满了淘汰最旧条目。
 	MaxDevices = 128
+	// 只保留仍在同一接口快照中的旧地址，给换地址留余量，防止长期占用持续增长。
+	maxExpiredNeighbors = MaxDevices * 8
 	// ReResolveWindow 已知设备重新解析名字的窗口(hnc_should_re_resolve: >= 60 秒)。
 	ReResolveWindow = 60 * time.Second
 	// PendingBreathingRoom pending 设备派发异步解析前的喘息
@@ -74,6 +74,7 @@ type Device struct {
 // device Device 加上不进 JSON 的记账字段。
 type device struct {
 	Device
+	lastSeenNsec    int    // JSON 只保留整数秒，离线判断保留亚秒精度
 	lastResolve     int64  // 上次发起解析(unix 秒)
 	pendingSince    int64  // 进入 pending 的时刻(unix 秒; >= PendingBreathingRoom 才派发)
 	reResolveForce  bool   // 手动名被删除后允许用新解析结果替换
@@ -88,6 +89,12 @@ type cand struct {
 	lastEvent time.Time // 同状态取最近一次确认的(内核 NDA_CACHEINFO 的 confirmed; 没有就是事件时刻)
 }
 
+type neighborKey struct{ mac, ip string }
+type expiredNeighbor struct {
+	state    uint16
+	observed time.Time
+}
+
 // Table 设备表: MAC(小写)→ 设备, 外加每个 MAC 的候选表项集合。
 type Table struct {
 	mu      sync.Mutex
@@ -95,6 +102,7 @@ type Table struct {
 	ifIndex int
 	devs    map[string]*device
 	cands   map[string]map[string]cand
+	expired map[neighborKey]expiredNeighbor // 仅记录被移出地址的状态和最后观测，绝不参与主地址选择
 
 	// Fast 新设备的快速解析(manual → MAC 兜底), 对齐 hnc_resolve_hostname_fast:
 	// 事件回调里同步调, 必须快(不许碰网络 / 子进程)。
@@ -120,6 +128,9 @@ func NewTable(iface string, ifIndex int) *Table {
 func (t *Table) SetIface(iface string, ifIndex int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if iface != t.iface || ifIndex != t.ifIndex {
+		t.expired = nil
+	}
 	t.iface, t.ifIndex = iface, ifIndex
 }
 
@@ -158,10 +169,24 @@ func isIPv6Entry(e neigh.Entry) bool {
 	return len(e.IP) > 0 && e.IP.To4() == nil && e.IP.To16() != nil && !e.IP.IsUnspecified() && !e.IP.IsMulticast()
 }
 
+func (d *device) lastSeenTime() time.Time {
+	return time.Unix(d.LastSeen, int64(d.lastSeenNsec))
+}
+
+// 同一设备可能同时有多个地址。较老的确认不能覆盖新值，墙钟回拨后的新证据可以纠正未来时间。
+func (d *device) observe(at, now time.Time) bool {
+	prev := d.lastSeenTime()
+	if !at.After(prev) && !prev.After(now) {
+		return false
+	}
+	d.LastSeen, d.lastSeenNsec = at.Unix(), at.Nanosecond()
+	return d.LastSeen != prev.Unix()
+}
+
 // refreshIPv6OnlineLocked 对同热点口可达(NUD_REACHABLE)IPv6 邻居刷新已有 IPv4 在线设备的 LastSeen;
 // 严禁为尚未获得 IPv4 的纯 IPv6 邻居新建空 IP 条目。
 func (t *Table) refreshIPv6OnlineLocked(mac string, e neigh.Entry, now time.Time) bool {
-	if mac == "" || e.State&nudReachable == 0 || e.ConfirmedAgo > OfflineThreshold {
+	if mac == "" || e.State&nudReachable == 0 || e.ConfirmedAgo < 0 || e.ConfirmedAgo > OfflineThreshold {
 		return false
 	}
 	d := t.devs[mac]
@@ -172,13 +197,8 @@ func (t *Table) refreshIPv6OnlineLocked(mac string, e neigh.Entry, now time.Time
 	if e.ConfirmedAgo > 0 {
 		seen = now.Add(-e.ConfirmedAgo)
 	}
-	seenUnix := seen.Unix()
-	if seenUnix <= d.LastSeen {
-		return false
-	}
-	d.LastSeen = seenUnix
 	d.Iface = t.iface
-	return true
+	return d.observe(seen, now)
 }
 
 func (d *device) syncMainIP(best string) bool {
@@ -257,8 +277,19 @@ func (t *Table) Apply(e neigh.Entry, now time.Time) bool {
 			}
 			return false
 		}
-		seen := t.candidateSeenTimeLocked(mac, ip, e, now)
-		return t.applyOnlineLocked(mac, ip, e.State, now, seen)
+		return t.observeIPv4Locked(mac, ip, e, now, false)
+	}
+	// 已看到旧表项消失。即使下次快照中该地址仍无内核时间，也能辨认出它是新建的。
+	if ip != "" && len(t.expired) > 0 && (e.Deleted || e.State&nudFailed != 0) {
+		if mac != "" {
+			delete(t.expired, neighborKey{mac, ip})
+		} else {
+			for key := range t.expired {
+				if key.ip == ip {
+					delete(t.expired, key)
+				}
+			}
+		}
 	}
 	// 下线路径: FAILED(网关去找它, 没人应答)移除候选并按需下线/切 IP。
 	if e.State&nudFailed != 0 {
@@ -325,14 +356,13 @@ func (t *Table) failIPLocked(mac, ip string) bool {
 	return changed
 }
 
-// applyOnlineLocked 上线或更新(调用方持锁)。seen = 内核最近一次确认该表项的时刻。
+// candidateSeenTime 返回用于比较同一设备多个地址的确认时刻。
 // v5.31 审查修复: 原来一律记成 now —— 全量扫(起写者 / 30 秒兜底)时新旧两条 STALE 表项
 // 「同状态同时刻」, 挑哪个 IP 看 map 遍历顺序, 换过 IP 的设备随机报旧 IP。
-// candidateSeenTimeLocked 解决免费 ARP 新表项 ndm_confirmed=-60s 惩罚与旧表项 DELAY/PROBE 时钟抖动反超问题:
+// candidateSeenTime 解决免费 ARP 新表项 ndm_confirmed=-60s 惩罚与旧表项 DELAY/PROBE 时钟抖动反超问题:
 // 1. 新建 NUD_STALE 表项(如设备换 IP 发的免费 ARP): 内核 neigh_alloc 把 confirmed 设在 60 秒前, 改用 UpdatedAgo 还原真实到包时刻;
 // 2. 已存在表项进入 STALE/DELAY/PROBE(老化或网关单向探测, 无对端应答): 严格冻结已有 lastEvent, 绝不因通道调度延迟推进时间戳。
-func (t *Table) candidateSeenTimeLocked(mac, ip string, e neigh.Entry, now time.Time) time.Time {
-	prev, exists := t.cands[mac][ip]
+func candidateSeenTime(prev cand, exists bool, e neigh.Entry, now time.Time) time.Time {
 	if e.State&nudReachable != 0 {
 		seen := now.Add(-e.ConfirmedAgo)
 		if exists && seen.Sub(prev.lastEvent) > 0 && seen.Sub(prev.lastEvent) < 250*time.Millisecond && prev.state&nudReachable != 0 {
@@ -347,6 +377,58 @@ func (t *Table) candidateSeenTimeLocked(mac, ip string, e neigh.Entry, now time.
 		return now.Add(-e.ConfirmedAgo)
 	}
 	return prev.lastEvent
+}
+
+// 没有内核时间时，持续不变的 /proc/net/arp 记录只算一次发现。
+// 过期记录已满时，等新确认、订阅事件或旧记录消失，不靠重扫刷新未记录的旧地址。
+func (t *Table) admitDumpLocked(key neighborKey, e neigh.Entry, seen, now time.Time) bool {
+	old, ok := t.expired[key]
+	if !ok {
+		return e.HasCacheInfo || len(t.expired) < maxExpiredNeighbors
+	}
+	if e.HasCacheInfo {
+		// 补到的确认可能早于淘汰动作，仍应与设备当时的最后观测比较。
+		// 旧表项被动转入 STALE 时仅 updated 变新，不能据此再接纳。
+		return old.observed.After(now) || (seen.After(old.observed) && now.Add(-e.ConfirmedAgo).After(old.observed))
+	}
+	if old.state != e.State {
+		if e.State&nudReachable != 0 {
+			return true
+		}
+		old.state = e.State
+		t.expired[key] = old
+	}
+	return false
+}
+
+// 订阅事件本身有时序。快照可能反复读到同一次确认，甚至在离线后仍保留相同的 ARP 表项。
+func (t *Table) observeIPv4Locked(mac, ip string, e neigh.Entry, now time.Time, dump bool) bool {
+	prev, known := t.cands[mac][ip]
+	same := dump && known && prev.state == e.State
+	if same && (!e.HasCacheInfo || e.State&nudReachable == 0) {
+		return false
+	}
+	if e.ConfirmedAgo < 0 || e.UpdatedAgo < 0 {
+		return false
+	}
+	seen := candidateSeenTime(prev, known, e, now)
+	observed := now
+	if e.HasCacheInfo {
+		// 表项更新可能只是网关发起探测，不以读取时刻代替对端最后一次确认。
+		if seen.After(now) || now.Sub(seen) > OfflineThreshold {
+			return false
+		}
+		if same && !seen.After(prev.lastEvent) && prev.lastEvent.Unix() <= now.Unix() {
+			return false
+		}
+		observed = seen
+	}
+	key := neighborKey{mac, ip}
+	if dump && !known && !t.admitDumpLocked(key, e, seen, now) {
+		return false
+	}
+	delete(t.expired, key)
+	return t.applyOnlineLocked(mac, ip, e.State, now, seen, observed)
 }
 
 // hostnameSrcRank 主机名来源优先级(数值越高越可信), 用于重解析防降级。
@@ -371,7 +453,7 @@ func (d *device) isPending() bool {
 	return d.HostnameSrc == "pending" || d.pendingSince > 0
 }
 
-func (t *Table) applyOnlineLocked(mac, ip string, state uint16, now, seen time.Time) bool {
+func (t *Table) applyOnlineLocked(mac, ip string, state uint16, now, seen, observed time.Time) bool {
 	nowUnix := now.Unix()
 	cs := t.cands[mac]
 	if cs == nil {
@@ -452,7 +534,7 @@ func (t *Table) applyOnlineLocked(mac, ip string, state uint16, now, seen time.T
 		}
 	}
 	d.Iface = t.iface
-	d.LastSeen = nowUnix
+	d.observe(observed, now)
 	return true
 }
 
@@ -466,16 +548,30 @@ func (t *Table) evictOldestLocked() {
 		}
 	}
 	if oldestMac != "" {
-		delete(t.devs, oldestMac)
-		delete(t.cands, oldestMac)
+		t.retireLocked(oldestMac)
 	}
+}
+
+// 离线和容量淘汰共用退表逻辑，下一轮快照不能把相同的旧地址作为新发现。
+func (t *Table) retireLocked(mac string) {
+	observed := t.devs[mac].lastSeenTime()
+	for ip, c := range t.cands[mac] {
+		if len(t.expired) >= maxExpiredNeighbors {
+			break
+		}
+		if t.expired == nil {
+			t.expired = make(map[neighborKey]expiredNeighbor)
+		}
+		t.expired[neighborKey{mac, ip}] = expiredNeighbor{state: c.state, observed: observed}
+	}
+	delete(t.devs, mac)
+	delete(t.cands, mac)
 }
 
 // FullSync 一次全量 dump 补漏(每 30 秒; 事件丢了也能追上)。
 //
-// 只有「新表项 / 状态变了」按事件处理; 已知且未变的表项完全跳过 —— 不刷
-// last_seen, 这样静默 STALE 的设备 90 秒后仍会离线(C 没有全量兜底, 这个
-// 行为与 C 一致)。dump 里的 FAILED 表项走下线路径(丢事件兜底); 快照中已消失的
+// 已知地址接受内核提供的新确认时间，不用扫表时间刷新静默设备。
+// 快照里的 FAILED 表项走下线路径(丢事件兜底); 快照中已消失的
 // 旧 IPv4 候选从 cands 剔除并重挑剩余有效主 IP。
 func (t *Table) FullSync(es []neigh.Entry, now time.Time) bool {
 	t.mu.Lock()
@@ -507,7 +603,8 @@ func (t *Table) FullSync(es []neigh.Entry, now time.Time) bool {
 			continue
 		}
 		if ip == "" {
-			if isIPv6Entry(e) && e.State&nudReachable != 0 && t.refreshIPv6OnlineLocked(mac, e, now) {
+			// NDP 只旁证已有 IPv4 设备。缺少确认时刻的重复快照不能充当新事件。
+			if isIPv6Entry(e) && e.HasCacheInfo && t.refreshIPv6OnlineLocked(mac, e, now) {
 				changed = true
 			}
 			continue
@@ -518,17 +615,18 @@ func (t *Table) FullSync(es []neigh.Entry, now time.Time) bool {
 			present[mac] = pm
 		}
 		pm[ip] = struct{}{}
-		if c, ok := t.cands[mac][ip]; ok && c.state == e.State {
-			continue // 已知且未变: 静默 STALE 不刷 last_seen
-		}
-		seen := t.candidateSeenTimeLocked(mac, ip, e, now)
-		if t.applyOnlineLocked(mac, ip, e.State, now, seen) {
+		if t.observeIPv4Locked(mac, ip, e, now, true) {
 			changed = true
 		}
 	}
 
 	// 剔除本次 IPv4 快照中已消失的候选 cands 并重挑剩余有效主 IP(纯 IPv6 单栈切片不误删 IPv4 候选)。
 	if !(sawIPv6 && !sawIPv4) {
+		for key := range t.expired {
+			if _, exists := present[key.mac][key.ip]; !exists {
+				delete(t.expired, key)
+			}
+		}
 		for m, cs := range t.cands {
 			pm := present[m]
 			removed := false
@@ -561,9 +659,8 @@ func (t *Table) EvictOffline(now time.Time) int {
 	defer t.mu.Unlock()
 	n := 0
 	for mac, d := range t.devs {
-		if now.Sub(time.Unix(d.LastSeen, 0)) > OfflineThreshold {
-			delete(t.devs, mac)
-			delete(t.cands, mac)
+		if now.Sub(d.lastSeenTime()) > OfflineThreshold {
+			t.retireLocked(mac)
 			n++
 		}
 	}
