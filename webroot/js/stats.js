@@ -637,7 +637,7 @@ function dpiBody() {
     '</button>' +
     '<div class="cols" style="margin-top:12px"><div>' +
       '<div class="sec"><span>热点按应用流量历史</span>' + seg('hist', [[1, '今日'], [3, '3 天'], [7, '7 天']], S.dpiDays, 'small') + '</div><div class="glass" style="padding:12px 14px" id="dpi-hist"></div>' +
-      '<div class="sec"><span>活跃客户端画像</span>' + seg('dflt', [['all', '全部'], ['active', '活跃'], ['high', '高置信']], S.dpiFilter, 'small') + '</div><div class="glass" id="dpi-clients"></div>' +
+      '<div class="sec"><span>客户端画像</span>' + seg('dflt', [['all', '全部'], ['active', '活跃'], ['high', '高置信']], S.dpiFilter, 'small') + '</div><div class="glass" id="dpi-clients"></div>' +
       '<div class="sec"><span>终端型号被动识别 <small>DHCP / mDNS / 指纹</small></span></div><div class="glass" id="dpi-ident"></div>' +
     '</div><div>' +
       '<div class="sec"><span>识别准确率自评与引擎健康</span><button class="linkish" data-act="dpi-refresh">刷新</button></div>' +
@@ -758,7 +758,7 @@ function paintDpi() {
     '<div class="top"><div class="dpihero-mode-wrap"><div class="mode">' + esc(st ? MODE_T[st.mode] || st.mode || '热点 DPI' : '热点流量观测') + '</div></div><div id="dpi-ring-slot" class="dpi-ring-slot">' + ringHtml + '</div></div>' +
     '<div class="note" style="margin-top:6px">' + esc(obs.reason) +
       (st ? ' · ' + esc(apIf) + (Number.isFinite(st.uptime_s) ? ' · 运行 ' + hms(st.uptime_s) : '') +
-        (Number.isFinite(st.client_count) ? ' · 客户端 ' + st.client_count : '') : '') + '</div>' +
+        (Number.isFinite(st.client_count) ? ' · 累计画像 ' + st.client_count : '') : '') + '</div>' +
     '<div class="grid">' + [['packets', '已抓包', 'var(--blue)'], ['dns_events', 'DNS 事件', 'var(--cyan)'], ['tls_events', 'TLS 事件', 'var(--purple)'], ['kernel_drops', '内核丢包', 'var(--red)']].map(function (x) {
       var sampled = obs.hasStats && Number.isFinite(s[x[0]]) && s[x[0]] >= 0;
       return '<div data-mkey="dpim:' + x[0] + '"><div class="n num">' + (sampled ? fmtN(s[x[0]]) : '—') + '</div><div class="l">' + x[1] + '</div>' + (sampled ? sparkSvg(S.dpiSpark[x[0]], x[2]) : '<svg class="spark-mini" width="100" height="26"></svg>') + '</div>'; }).join('') + '</div>' +
@@ -861,26 +861,83 @@ function paintDpiHist() {
     top.map(function (a, i) { return '<div class="hbar" data-mkey="dhb:' + esc(a.id || a.n || i) + '"><span class="n" style="color:var(--text-1);font-weight:600">' + appNmH(a.id, a.n) + '</span><span><i class="b" style="display:block;width:' + Math.max(2, a.v / mx * 100).toFixed(1) + '%;background:' + (a.gray ? 'var(--text-3)' : pal[i % 8]) + ';animation-delay:' + i * 40 + 'ms"></i></span><span class="v" style="color:var(--text-2)">' + bytes(a.v) + ' · ' + (a.v / tot * 100).toFixed(0) + '%</span></div>'; }).join('') +
     (hrs.length ? '<div class="note" style="margin-top:10px" data-mkey="dh-hr-lbl">按小时分布</div><div class="mini-bars" data-mkey="dh-hr-bars">' + hrs.map(function (h, i) { var v = num(h.rx) + num(h.tx); return '<i data-mkey="mb:' + i + '" title="' + i + ':00 · ' + bytes(v) + '" style="height:' + Math.max(1.5, v / hm * 100).toFixed(1) + '%;animation-delay:' + i * 15 + 'ms"></i>'; }).join('') + '</div><div class="mini-axis" data-mkey="dh-hr-ax"><span>0</span><span>6</span><span>12</span><span>18</span><span>23</span></div>' : ''));
 }
+// dpid 在接口重绑或 IP 换主时保留按 MAC 累计的画像，清空失效的地址。
+// 仅用本条记录中的合法地址判断活跃度，不能用设备列表或历史域名补回旧绑定。
+function dpiClientAddress(raw) {
+  if (typeof raw !== 'string') return '';
+  var ip = raw.trim();
+  if (!ip || ip.length > 45) return '';
+  if (ip.indexOf(':') >= 0) {
+    if (!/^[\da-f:.]{2,45}$/i.test(ip)) return '';
+    // 使用本机 URL 解析器校验 IPv6，拒绝回环、未指定和多播。映射地址按 IPv4 检查。
+    try { ip = new URL('http://[' + ip + ']/').hostname.slice(1, -1); } catch (_) { return ''; }
+    if (ip === '::' || ip === '::1' || /^ff[\da-f]{2}:/.test(ip)) return '';
+    var mapped = /^::ffff:([\da-f]+):([\da-f]+)$/.exec(ip);
+    if (!mapped) return ip;
+    var hi = parseInt(mapped[1], 16), lo = parseInt(mapped[2], 16);
+    ip = [hi >> 8, hi & 255, lo >> 8, lo & 255].join('.');
+  }
+  var parts = ip.split('.');
+  if (parts.length !== 4 || !parts.every(function (v) { return /^(0|[1-9]\d{0,2})$/.test(v) && +v <= 255; })) return '';
+  var first = +parts[0];
+  return first === 127 || (first >= 224 && first <= 239) || ip === '0.0.0.0' || ip === '255.255.255.255' ? '' : ip;
+}
+function dpiClientAddresses(c) {
+  var ips = [];
+  (Array.isArray(c.client_ips) ? c.client_ips : []).concat([c.client_ip]).forEach(function (x) {
+    var ip = dpiClientAddress(x);
+    if (ip && ips.indexOf(ip) < 0) ips.push(ip);
+  });
+  return ips;
+}
+function dpiClientAge(c, now) {
+  if (!c || !Number.isFinite(now) || now <= 0 || !Number.isFinite(c.last_seen) || c.last_seen <= 0 || c.last_seen > now + 5) return null;
+  return Math.max(0, now - c.last_seen);
+}
+function dpiClientRecent(c, now, ips) {
+  var age = dpiClientAge(c, now);
+  return age !== null && age < 120 && (ips || dpiClientAddresses(c)).length > 0;
+}
 function paintClients() {
   var el = $('#dpi-clients'); if (!el) return;
   var obs = dpiObservation();
-  if (!obs.active) { morph(el, '<div class="empty">' + esc(obs.reason) + '</div>'); return; }
-  var st = S.dpi && S.dpi.available && S.dpi.state, cl = st && st.clients ? Object.keys(st.clients).map(function (k) { return st.clients[k]; }) : [];
-  var now = Date.now() / 1000;
-  cl = cl.filter(function (c) {
-    if (S.dpiFilter === 'active') return now - num(c.last_seen) < 120;
+  if (!obs.active) { el.innerHTML = '<div class="empty">' + esc(obs.reason) + '</div>'; return; }
+  var clients = S.dpi.state.clients || {}, now = dpiServerNow();
+  var cl = Object.keys(clients).map(function (key) { return clients[key]; }).filter(function (c) {
+    if (!c || typeof c !== 'object') return false;
+    if (S.dpiFilter === 'active') return dpiClientRecent(c, now);
     if (S.dpiFilter === 'high') return (c.top_apps || []).some(function (a) { return a.confidence === 'high'; });
     return true;
   }).sort(function (a, b) { return num(b.last_seen) - num(a.last_seen); });
-  if (!cl.length) { morph(el, '<div class="empty">' + (st ? '没有符合条件的设备' : '等待 dpid 数据…') + '</div>'); return; }
-  morph(el, cl.slice(0, 30).map(function (c, idx) {
-    var d = c.client_mac ? devBy(c.client_mac) : null, ips = c.client_ips && c.client_ips.length ? c.client_ips : [c.client_ip];
-    return '<div class="client" data-mkey="cl:' + esc(c.client_mac || c.client_ip || idx) + '"><div class="top"><span class="nm">' + esc(d ? d.name : (c.last_hostname || c.client_mac || c.client_ip)) + (c.sim || (d && d.sim) ? ' <span class="badge b-sim">模拟</span>' : '') + '</span><span class="pill-count">' + ago(c.last_seen) + '</span></div>' +
-      (d && d.idText ? '<div class="sub">' + d.icon + ' ' + esc(d.idText) + '</div>' : '') +
-      '<div class="sub mono">' + esc(ips.slice(0, 2).join(' · ')) + (ips.length > 2 ? ' +' + (ips.length - 2) : '') + ' · DNS ' + num(c.dns_events) + ' · TLS ' + num(c.tls_events) + (c.rx_bytes || c.tx_bytes ? ' · ↓' + bytes(c.rx_bytes) + ' ↑' + bytes(c.tx_bytes) : '') + '</div>' +
-      (c.last_sni ? '<div class="sub mono">最近 ' + esc(c.last_sni) + '</div>' : '') +
-      ((c.top_apps || []).length ? '<div class="apps">' + c.top_apps.slice(0, 6).map(function (a) { return '<span class="badge ' + (a.id === TUNNEL_ID ? 'b-gray' : a.confidence === 'high' ? 'b-acc' : a.confidence === 'low' ? 'b-gray' : 'b-pur') + '">' + appNmH(a.id, a.name) + (a.confidence === 'low' ? '?' : '') + '</span>'; }).join('') + '</div>' : '') + '</div>';
-  }).join(''));
+  if (!cl.length) { el.innerHTML = '<div class="empty">没有符合条件的设备</div>'; return; }
+  el.innerHTML = cl.slice(0, 30).map(function (c) {
+    var d = c.client_mac ? devBy(c.client_mac) : null, ips = dpiClientAddresses(c);
+    var seen = dpiClientAge(c, now) === null ? '时间未知' : ago(c.last_seen, now);
+    var history = !dpiClientRecent(c, now, ips);
+    return '<div class="dpi-client-card">' +
+      '<span class="dpi-dev-av">' + (d ? d.icon : ico('dev')) + '</span>' +
+      '<div class="dpi-dev-main">' +
+        '<div class="dpi-dev-head">' +
+          '<span class="dpi-dev-nm">' + esc(d ? d.name : (c.last_hostname || c.client_mac || ips[0] || '未命名设备')) +
+            (c.sim || (d && d.sim) ? ' <span class="badge b-sim">模拟</span>' : '') +
+          '</span>' +
+          '<span class="pill-count">' + seen + '</span>' +
+        '</div>' +
+        (d && d.idText ? '<div class="dpi-dev-id">' + esc(d.idText) + '</div>' : '') +
+        '<div class="dpi-meta-pills">' +
+          (history ? '<span class="dpi-mpill">历史画像</span>' : '') +
+          '<span class="dpi-mpill">' + esc(ips[0] || '无当前地址') + (ips.length > 1 ? ' +' + (ips.length - 1) : '') + '</span>' +
+          '<span class="dpi-mpill">累计 DNS ' + num(c.dns_events) + ' · TLS ' + num(c.tls_events) + '</span>' +
+          (c.rx_bytes || c.tx_bytes ? '<span class="dpi-mpill">↓' + bytes(c.rx_bytes) + ' ↑' + bytes(c.tx_bytes) + '</span>' : '') +
+          (c.last_sni ? '<span class="dpi-mpill sni">' + esc(c.last_sni) + '</span>' : '') +
+        '</div>' +
+        ((c.top_apps || []).length ? '<div class="apps" style="display:flex;gap:4px;flex-wrap:wrap;margin-top:2px"><span class="badge b-gray">累计应用</span>' +
+          c.top_apps.slice(0, 6).map(function (a) {
+            return '<span class="badge ' + (a.id === TUNNEL_ID ? 'b-gray' : a.confidence === 'high' ? 'b-acc' : a.confidence === 'low' ? 'b-gray' : 'b-pur') + '">' +
+              appNmH(a.id, a.name) + (a.confidence === 'low' ? '?' : '') + '</span>';
+          }).join('') + '</div>' : '') +
+      '</div></div>';
+  }).join('');
 }
 function guessSuffix(host) {
   host = String(host || '').toLowerCase().replace(/^\*\.?/, '').replace(/:\d+$/, '').replace(/\.$/, '');
