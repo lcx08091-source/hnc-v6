@@ -778,7 +778,7 @@ cases['offload-and-lan'] = function () {
   guard.applyOffloadStatus({ active: true, detail: 'ACTIVE', sample_available: false, offload_guard: { fallback_active: true, stale: true } });
   assert(!S.offload.active && !guard.offloadPresentation().taken, '过期 guard 和未取得计数样本不能证明接管或活跃');
   const healthState = { hotspot: { active: true, iface: 'ap1' } };
-  const health = loadSafe(js('settings'), ['statsHealthHtml'], {
+  const health = loadSafe(js('settings'), ['statsHealthHtml', 'statsSampleReading'], {
     S: healthState, val: String, uiSvg: () => '', esc: String, sFold: (_id, _icon, _title, _sub, body) => body
   });
   for (const [fields, expected] of [
@@ -808,6 +808,53 @@ cases['offload-and-lan'] = function () {
   assert(sampled.includes('0.0%') && sampled.includes('100.0%'), '真实样本应保留上下边界');
   assert(d.evalCoverage({ samples: 0, coverage: 1 }) === '—' && d.evalCoverage({ samples: 2, coverage: 0 }) === '0%', '覆盖率仅使用有效样本');
   assert(d.evalAcc({ judged: 0, accuracy: 1 }) === '—' && d.evalAcc({}) === '—' && d.evalAcc({ judged: 1, accuracy: 0 }) === '0%', '准确率仅使用可判定样本');
+};
+
+cases['stats-health-sample'] = async function () {
+  const S = { hotspot: { active: true } }, replies = [];
+  const request = () => new Promise((resolve, reject) => replies.push({resolve, reject}));
+  const view = loadSafe(js('settings'), ['loadStatsHealth', 'statsHealthHtml', 'statsSampleReading'], {
+    S, api: { get: request, getSafe: () => request().catch(() => null) }, shReadSeq: 0,
+    SH_LV: { error: 'fail', warn: 'warn', info: 'info' },
+    sItem: (_ic,t,s,v) => [t,s,v].join(' '), sFold: (_k,_ic,_t,s,body,badge) => [s,body,badge].join(' '),
+    num: n => Number(n) || 0, uiSvg: () => '', val: String, esc: String
+  });
+  const sample = { issues: [], stats_sample_status: 'ok', last_stats_sample_age: 0, clock_sane: true };
+  const first = view.loadStatsHealth(), next = view.loadStatsHealth();
+  replies[1].resolve(sample); await next;
+  replies[0].resolve({ ...sample, last_stats_sample_age: 12 }); await first;
+  assert(S.sh.last_stats_sample_age === 0, '旧设置请求不能覆盖新的有效零秒样本');
+  const old = view.loadStatsHealth(), failed = view.loadStatsHealth();
+  replies[3].reject({status:503}); await failed;
+  replies[2].resolve(sample); await old;
+  const failure = plain(view.statsHealthHtml());
+  assert(/暂不可用|读取失败/.test(failure) && !/不支持|秒前|正常/.test(failure), '服务重启不能误报不支持或旧结果');
+  for (const status of [404,405,403,0]) {
+    const pending = view.loadStatsHealth(); replies.at(-1).reject({status}); await pending;
+    assert(/不支持/.test(plain(view.statsHealthHtml())) === (status === 404 || status === 405), '区分接口缺少和暂时故障 ' + status);
+  }
+  const bad = view.loadStatsHealth(); replies.at(-1).resolve({ok:true}); await bad;
+  assert(!/正常|不支持/.test(plain(view.statsHealthHtml())), '不完整响应不是正常或后端过旧');
+  const restored = view.loadStatsHealth(); replies.at(-1).resolve(sample); await restored;
+  assert(/设备流量采样 0 秒前 系统时钟 可信/.test(plain(view.statsHealthHtml())), '真实零秒可以正常显示');
+  S.sh = { ...sample, issues: [{level:'warn', id:'ct_events_off', text_cn:'连接事件未订阅'},
+    {level:'error', id:'clock_insane', text_cn:'时钟不可信'}] };
+  const alerted = view.statsHealthHtml();
+  assert(/data-shid="ct_events_off"/.test(alerted) && /data-shid="clock_insane"/.test(alerted) &&
+    /1 项错误/.test(alerted), '设置脚本拆分后出现警告或错误仍应可完整渲染');
+  for (const [status, reason, age, expect, timed] of [
+    ['stale','stale',1800,/30 分钟前.*过期/,true], ['partial','invalid_tail',35,/35 秒前.*不完整/,true],
+    ['pending','missing',null,/等待采样/], ['busy','locked',null,/正忙/], ['busy','changed',null,/变更/],
+    ['invalid','invalid_rows',null,/无效/], ['invalid','too_large',null,/过大/],
+    ['unavailable','read_error',0,/不可用/], ['clock_untrusted','future_ts',null,/未来/],
+    ['clock_untrusted','clock_insane',null,/时钟不可信/], ['ok','ok','0',/未知/],
+    [undefined,undefined,5,/旧版.*5 秒前/,true]
+  ]) {
+    S.sh = { ...sample, stats_sample_status:status, stats_sample_reason:reason, last_stats_sample_age:age, clock_sane:undefined };
+    const html = view.statsHealthHtml(), row = html.match(/<dt>设备流量采样<\/dt><dd>([^<]*)<\/dd>/);
+    assert(row && expect.test(row[1]) && (timed || !/秒前|分钟前/.test(row[1])), '采样状态与年龄 ' + status + '/' + reason);
+    assert(!/各统计口径正常/.test(html) && /系统时钟 未知/.test(plain(html)), '缺少时钟证据不应显示可信或全部正常');
+  }
 };
 
 cases['eval-history'] = async function () {

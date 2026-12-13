@@ -44,6 +44,7 @@ func TestWebUISettingsLazyContract(t *testing.T) {
 `;
 
 function apiFixture(f) {
+  if (f === '/api/stats_health') return {issues:[{id:'ct_events_off',level:'warn',text_cn:'连接事件未订阅'}]};
   if (f === '/api/devices') return {devices:[],devices_available:true,rules_available:true,hotspot_active:false};
   if (f === '/api/live') return {hotspot_active:false,online:0,total:0,rx_bps:0,tx_bps:0};
   return {};
@@ -287,6 +288,7 @@ const verify = async (page, _html, call) => {
     assert.equal(count,3);
     assert.equal(await page.evaluate(() => window.savedPanel === window.HNCSettingsPanel),true);
     assert.equal(calls.filter(x => x === '/api/selfcheck').length,1);
+    await page.locator('#p-settings [data-shid="ct_events_off"]').waitFor({state:'attached'});
     assert.equal(await retry.count(),0);
     await go('apps');
     await go('stats');

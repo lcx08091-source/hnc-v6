@@ -392,12 +392,43 @@ function encdnsSettingsHtml(c0) {
 }
 /* ═══ 统计健康(GET /api/stats_health) ═══ */
 S.sh = null;
-function loadStatsHealth() { return api.getSafe('/api/stats_health', null, null).then(function (r) { S.sh = r && Array.isArray(r.issues) ? r : null; return S.sh; }); }
+var shReadSeq = 0;
+function loadStatsHealth() {
+  var seq = ++shReadSeq;
+  S.sh = null;
+  return api.get('/api/stats_health').then(function (r) {
+    if (seq !== shReadSeq) return S.sh;
+    S.sh = r && r.ok !== false && Array.isArray(r.issues) &&
+      r.issues.every(function (x) { return x && typeof x.level === 'string'; }) ? r : { failed: true };
+    return S.sh;
+  }, function (e) {
+    if (seq === shReadSeq) S.sh = { failed: true, unsupported: !!e && (e.status === 404 || e.status === 405) };
+    return S.sh;
+  });
+}
+function statsSampleReading(r) {
+  var age = r.last_stats_sample_age, reason = r.stats_sample_reason;
+  var when = Number.isSafeInteger(age) && age >= 0 ? (age < 60 ? age + ' 秒前' : Math.round(age / 60) + ' 分钟前') : '';
+  switch (r.stats_sample_status) {
+    case 'ok': return { label: when || '未知', current: !!when };
+    case 'stale': return { label: when ? when + ' · 已过期' : '未知' };
+    case 'partial': return { label: when ? '上次有效 ' + when + ' · 记录不完整' : '记录不完整' };
+    case 'pending': return { label: '等待采样' };
+    case 'busy': return { label: reason === 'changed' ? '记录变更 · 待重读' : '记录正忙 · 待重读' };
+    case 'invalid': return { label: reason === 'too_large' ? '记录过大' : '记录无效' };
+    case 'unavailable': return { label: '记录不可用' };
+    case 'clock_untrusted': return { label: reason === 'future_ts' ? '样本时间在未来' : '时钟不可信' };
+    // 旧版只提供文件更新时间，即使数值为零也不能证明有新样本。
+    case undefined: return { label: when ? '旧版记录 · ' + when : '未上报' };
+    default: return { label: '未知' };
+  }
+}
 var SH_LV = { error: 'fail', warn: 'warn', info: 'info' }, OFFK_T = { hw: '硬件分流', bpf: '软件分流（BPF）', unknown: '分流', none: '' };
 function calFmtPct(p) { p = num(p); return (p > 0 ? '+' : p < 0 ? '−' : '±') + Math.abs(p).toFixed(1) + '%'; }
 function statsHealthHtml() {
   var r = S.sh;
-  if (!r) return sItem(['gray', 'heart'], '统计健康', '当前后端不支持（需要新版 hnc_httpd）', val('—'));
+  if (!r) return sItem(['gray', 'heart'], '统计健康', '正在读取统计状态', val('—'));
+  if (r.failed) return sItem(['gray', 'heart'], '统计健康', r.unsupported ? '当前后端不支持统计健康' : '统计状态暂不可用，请稍后重新进入设置', val('—'));
   var hsIdle = S.hotspot.active === false || r.hotspot_up === false;
   var rawIssues = Array.isArray(r.issues) ? r.issues : [];
   var is = hsIdle ? rawIssues.map(function (x) {
@@ -407,7 +438,8 @@ function statsHealthHtml() {
     return x;
   }) : rawIssues;
   var nE = is.filter(function (x) { return x.level === 'error'; }).length, nW = is.filter(function (x) { return x.level === 'warn'; }).length;
-  var lv = nE ? 'fail' : nW ? 'warn' : 'ok', gap = r.offload_gap_pct == null ? null : num(r.offload_gap_pct), age = r.last_stats_sample_age == null ? null : num(r.last_stats_sample_age, -1);
+  var sample = statsSampleReading(r), gap = r.offload_gap_pct == null ? null : num(r.offload_gap_pct);
+  var lv = nE ? 'fail' : nW ? 'warn' : sample.current && r.clock_sane === true ? 'ok' : 'pending';
   var calS = { ok: '一致', drift: '有偏差', unavailable: '不可用' }[r.calibration_status] || r.calibration_status || '—';
   // 守护程序记录了介入动作，转发效果仍须查看新样本。旧版没有 known 字段。
   var guardStatus = '状态不可用', known = r.offload_guard_known, mode = r.offload_guard_mode;
@@ -423,17 +455,23 @@ function statsHealthHtml() {
     ['连接销毁事件', r.ct_events_active ? Math.round(num(r.ct_destroy_events_per_min)) + ' 次/分' : (hsIdle ? '热点待机省电暂停' : '未订阅')],
     ['连接字节计数', r.ct_acct === 1 ? '已开启' : r.ct_acct === 0 ? (hsIdle ? '热点待机按需开启' : '未开启') : '未知'],
     ['iptables 计数', r.iptables_stats_ok ? '正常' : hsIdle ? '待机按需挂载' : r.iptables_stalled ? '停滞' : r.iptables_checked ? '异常' : '未检查'],
-    ['设备流量采样', age == null || age < 0 ? '无记录' : age < 60 ? age + ' 秒前' : Math.round(age / 60) + ' 分钟前'],
-    ['系统时钟', r.clock_sane === false ? '不可信' : '可信'],
+    ['设备流量采样', sample.label],
+    ['系统时钟', r.clock_sane === false ? '不可信' : r.clock_sane === true ? '可信' : '未知'],
     ['分流漏计', gap == null ? '—' : '≈ ' + Math.round(gap) + '%' + (OFFK_T[r.offload_kind] ? ' · ' + OFFK_T[r.offload_kind] : '')],
     ['分流兜底', guardStatus],
     ['系统统计对账', r.netstats_mode === 'off' ? '已关闭' : calS + (r.hnc_vs_netstats_pct != null ? ' · ' + calFmtPct(r.hnc_vs_netstats_pct) : '')]
   ];
-  var body = (is.length ? '<div class="sc-items">' + is.map(function (x) { var st = SH_LV[x.level] || 'info'; return '<div class="sc-it ' + st + '" data-shid="' + esc(x.id || '') + '"><span class="sc-i">' + SC_ST[st][0] + '</span><div style="min-width:0"><div class="s" style="margin:0;color:var(--text-2);font-size:13px">' + esc(x.text_cn || x.id) + '</div></div></div>'; }).join('') + '</div>' : '<div class="note">' + uiSvg('check') + ' 没有发现问题</div>') +
+  var body = (is.length ? '<div class="sc-items">' + is.map(function (x) {
+    var st = SH_LV[x.level] || 'info';
+    var icon = uiSvg(st === 'fail' ? 'cross' : st === 'warn' ? 'warn' : 'info');
+    return '<div class="sc-it ' + st + '" data-shid="' + esc(x.id || '') + '"><span class="sc-i">' + icon +
+      '</span><div style="min-width:0"><div class="s" style="margin:0;color:var(--text-2);font-size:13px">' + esc(x.text_cn || x.id) + '</div></div></div>';
+  }).join('') + '</div>' : '<div class="note">' + (lv === 'pending' ? '采样或时钟状态待核验' : uiSvg('check') + ' 没有发现问题') + '</div>') +
     '<dl class="kv sh-kv">' + rows.map(function (x) { return '<dt>' + x[0] + '</dt><dd>' + esc(x[1]) + '</dd>'; }).join('') + '</dl>' +
     '<div class="note" style="margin-top:6px">精确模式 = conntrack 连接销毁事件 + 字节计数都在线，按应用流量不漏短连接。' + (r.checked_at ? ' · ' + ago(r.checked_at) + '检测' : '') + '</div>';
-  var sub = (r.precise_mode ? '精确模式' : (hsIdle ? '待机省电模式' : '轮询模式')) + (gap != null && gap >= 10 ? ' · 分流漏计 ≈ ' + Math.round(gap) + '%' : '') + ' · ' + (lv === 'ok' ? '各统计口径正常' : [nE ? nE + ' 个错误' : '', nW ? nW + ' 个警告' : ''].filter(Boolean).join(' · '));
-  return sFold('sh', [lv === 'fail' ? 'red' : lv === 'warn' ? 'orange' : 'green', 'heart'], '统计健康', sub, body, val(lv === 'ok' ? '正常' : lv === 'fail' ? nE + ' 项错误' : nW + ' 项警告', lv === 'ok' ? 'ok' : lv === 'fail' ? 'bad' : 'warn'));
+  var sub = (r.precise_mode ? '精确模式' : (hsIdle ? '待机省电模式' : '轮询模式')) + (gap != null && gap >= 10 ? ' · 分流漏计 ≈ ' + Math.round(gap) + '%' : '') + ' · ' + (lv === 'ok' ? '各统计口径正常' : lv === 'pending' ? '采样或时钟待核验' : [nE ? nE + ' 个错误' : '', nW ? nW + ' 个警告' : ''].filter(Boolean).join(' · '));
+  var badge = lv === 'pending' ? val('待核验') : val(lv === 'ok' ? '正常' : lv === 'fail' ? nE + ' 项错误' : nW + ' 项警告', lv === 'ok' ? 'ok' : lv === 'fail' ? 'bad' : 'warn');
+  return sFold('sh', [lv === 'fail' ? 'red' : lv === 'warn' ? 'orange' : lv === 'pending' ? 'gray' : 'green', 'heart'], '统计健康', sub, body, badge);
 }
 
 /* ═════════════════════ 设置页(原版全部条目, 就地展开) ═════════════════════ */
