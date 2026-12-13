@@ -72,6 +72,9 @@ type autorateStatus struct {
 	LoadUp          float64  `json:"load_up"`
 	BaseRTTMs       float64  `json:"base_rtt_ms"`
 	RTTMs           float64  `json:"rtt_ms"`
+	RTTSampledAt    int64    `json:"rtt_sampled_at"`
+	RTTSampleOK     bool     `json:"rtt_sample_ok"`
+	LastRTTMs       float64  `json:"last_rtt_ms,omitempty"`
 	DeltaRTTMs      float64  `json:"delta_rtt_ms"`
 	ScaleEventsUp   uint64   `json:"scale_events_up"`
 	ScaleEventsDn   uint64   `json:"scale_events_down"`
@@ -223,6 +226,19 @@ func (c *autorateCtl) Snapshot() autorateStatus {
 	defer c.mu.RUnlock()
 	cp := c.st
 	cp.Reflectors = append([]string(nil), c.st.Reflectors...)
+	// 控制器保留最近一帧供滤波使用。API、黑匣子和健康诊断只能消费新鲜样本。
+	// UpdatedAt 也会在调速失败或探测失败时更新，不能替代 RTT 自己的采样时间。
+	age := time.Now().Unix() - cp.RTTSampledAt
+	if !cp.Enabled || (cp.State != "active" && cp.State != "backoff") || !cp.RTTSampleOK ||
+		cp.RTTSampledAt <= 0 || cp.RTTMs <= 0 || age < 0 || age > v6BlackboxAutorateMaxAgeSec {
+		if cp.RTTMs > 0 && cp.RTTSampledAt > 0 {
+			cp.LastRTTMs = cp.RTTMs
+		} else {
+			cp.RTTSampledAt = 0
+		}
+		cp.RTTSampleOK = false
+		cp.RTTMs, cp.DeltaRTTMs = 0, 0
+	}
 	return cp
 }
 
@@ -246,6 +262,7 @@ func (c *autorateCtl) resetDisabledStateLocked(sleepReason string) {
 	c.st.LoadDown = 0
 	c.st.LoadUp = 0
 	c.st.BaseRTTMs = 0
+	c.st.RTTSampledAt, c.st.RTTSampleOK = 0, false
 	c.st.RTTMs = 0
 	c.st.DeltaRTTMs = 0
 	c.st.DiagnosisCode = ""
@@ -731,6 +748,7 @@ func (s *server) AutorateLoop(stopCh <-chan struct{}) {
 			ctl.st.LoadUp = 0
 			ctl.st.ActualDownMbps = 0
 			ctl.st.ActualUpMbps = 0
+			ctl.st.RTTSampledAt, ctl.st.RTTSampleOK = 0, false
 			ctl.st.RTTMs = 0
 			ctl.st.DeltaRTTMs = 0
 			ctl.prevSampleAt = time.Time{}
@@ -1027,10 +1045,14 @@ func (s *server) autorateStep(cfg autorateConfig) {
 	ctl.st.LoadDown = round2(loadDown)
 	ctl.st.LoadUp = round2(loadUp)
 	ctl.st.BaseRTTMs = round2(baseRTT)
+	// 同一秒可被唤醒多次，需单独记下本轮是否成功。
+	ctl.st.RTTSampleOK = sampleRTT > 0
 	if sampleRTT > 0 {
+		ctl.st.RTTSampledAt = now.Unix()
 		ctl.st.RTTMs = round2(sampleRTT)
 		ctl.st.DeltaRTTMs = round2(deltaRTT)
 	} else if newState == "idle_traffic" {
+		ctl.st.RTTSampledAt = 0
 		ctl.st.RTTMs = 0
 		ctl.st.DeltaRTTMs = 0
 	}
