@@ -181,7 +181,8 @@ function v6Svg(name, cls) {
 }
 
 /* 全局 v6 状态仓 */
-var V6 = {
+// HTTP 脚本超时后浏览器仍可能执行原请求。相同资源再次执行时保留已打开的面板、任务和计时器。
+var V6 = (typeof window !== 'undefined' && window.HNCVectorV6 && window.HNCVectorV6.V6) || {
   subtab: LS.get('hnc6.v6_subtab', 'escort'), // 'escort' | 'host' | 'privacy' | 'troubleshoot'
   healthOpen: false,
   advOpen: { exp: false, leash: false, thermo: false, lgCfg: false, lgGuard: false, bbNet: false },
@@ -6877,7 +6878,7 @@ function v6OnVisibility(hidden) {
 }
 
 v6BindEvents();
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && !window.HNCVectorV6) {
   window.openV6Subtab = openV6Subtab;
   window.HNCVectorV6 = {
     V6: V6,

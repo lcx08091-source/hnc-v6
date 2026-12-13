@@ -409,6 +409,15 @@ function statsHealthHtml() {
   var nE = is.filter(function (x) { return x.level === 'error'; }).length, nW = is.filter(function (x) { return x.level === 'warn'; }).length;
   var lv = nE ? 'fail' : nW ? 'warn' : 'ok', gap = r.offload_gap_pct == null ? null : num(r.offload_gap_pct), age = r.last_stats_sample_age == null ? null : num(r.last_stats_sample_age, -1);
   var calS = { ok: '一致', drift: '有偏差', unavailable: '不可用' }[r.calibration_status] || r.calibration_status || '—';
+  // 守护程序记录了介入动作，转发效果仍须查看新样本。旧版没有 known 字段。
+  var guardStatus = '状态不可用', known = r.offload_guard_known, mode = r.offload_guard_mode;
+  var sameIface = !S.hotspot.iface || r.hotspot_iface === undefined || r.hotspot_iface === S.hotspot.iface;
+  if (hsIdle) guardStatus = '热点未开启 · 待命';
+  else if (sameIface && (known === true || known === undefined)) {
+    var label = mode === 'auto' ? '自动' : mode === 'on' ? '开启' : mode === 'off' ? '关闭' : '';
+    if (r.offload_guard_active === true) guardStatus = '已介入，效果待核验';
+    else if (r.offload_guard_active === false && (known || label)) guardStatus = '未介入' + (label ? ' · ' + label : '');
+  }
   var rows = [
     ['精确模式', r.precise_mode ? '开' : (hsIdle ? '待机按需唤醒' : '关' + (r.ct_poll_fallback ? ' · 10 秒轮询' : ''))],
     ['连接销毁事件', r.ct_events_active ? Math.round(num(r.ct_destroy_events_per_min)) + ' 次/分' : (hsIdle ? '热点待机省电暂停' : '未订阅')],
@@ -417,7 +426,7 @@ function statsHealthHtml() {
     ['设备流量采样', age == null || age < 0 ? '无记录' : age < 60 ? age + ' 秒前' : Math.round(age / 60) + ' 分钟前'],
     ['系统时钟', r.clock_sane === false ? '不可信' : '可信'],
     ['分流漏计', gap == null ? '—' : '≈ ' + Math.round(gap) + '%' + (OFFK_T[r.offload_kind] ? ' · ' + OFFK_T[r.offload_kind] : '')],
-    ['分流兜底', r.offload_guard_active ? '生效中' : (hsIdle ? '热点未开启 · 待命' : (r.offload_guard_mode || '—'))],
+    ['分流兜底', guardStatus],
     ['系统统计对账', r.netstats_mode === 'off' ? '已关闭' : calS + (r.hnc_vs_netstats_pct != null ? ' · ' + calFmtPct(r.hnc_vs_netstats_pct) : '')]
   ];
   var body = (is.length ? '<div class="sc-items">' + is.map(function (x) { var st = SH_LV[x.level] || 'info'; return '<div class="sc-it ' + st + '" data-shid="' + esc(x.id || '') + '"><span class="sc-i">' + SC_ST[st][0] + '</span><div style="min-width:0"><div class="s" style="margin:0;color:var(--text-2);font-size:13px">' + esc(x.text_cn || x.id) + '</div></div></div>'; }).join('') + '</div>' : '<div class="note">' + uiSvg('check') + ' 没有发现问题</div>') +
