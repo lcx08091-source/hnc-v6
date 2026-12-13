@@ -34,6 +34,7 @@ if [ -s "$HNC_DIR/ipt.fault" ]; then
                 drop) exit 0 ;;
                 drop_once) rm -f "$HNC_DIR/ipt.fault"; exit 0 ;;
                 deny_once) rm -f "$HNC_DIR/ipt.fault"; exit 4 ;;
+                gone) gone=1 ;;
                 missing) echo "Couldn't load target" >&2; exit 2 ;;
                 timeout) exit 124 ;;
             esac ;;
@@ -56,6 +57,7 @@ if [ "$act" = -I ]; then pos=$1; shift; fi
 row="-A $chain $*"
 if [ "$act" = -C ]; then grep -qxF -- "$row" "$db"; exit $?; fi
 awk -v act="$act" -v c="$chain" -v pos="$pos" -v row="$row" '
+    function rule(x) {gsub(/0x0+/,"0x",x); sub(/\/(32|128) /," ",x); return tolower(x)}
     ($1=="-N" || $1=="-P") && $2==c {
         exists=1
         if (act=="-X") next
@@ -64,7 +66,7 @@ awk -v act="$act" -v c="$chain" -v pos="$pos" -v row="$row" '
         idx++
         if (act=="-F") next
         if (act=="-I" && idx==pos) {print row;inserted=1}
-        if (act=="-D" && !removed && $0==row) {removed=1;next}
+        if (act=="-D" && !removed && rule($0)==rule(row)) {removed=1;next}
     }
     {print}
     END {
@@ -75,7 +77,8 @@ awk -v act="$act" -v c="$chain" -v pos="$pos" -v row="$row" '
         if (act=="-D" && !removed) exit 1
         if (act=="-A" || (act=="-I" && !inserted)) print row
     }
-' "$db" > "$db.tmp" && mv "$db.tmp" "$db"
+' "$db" > "$db.tmp" && mv "$db.tmp" "$db" || exit 1
+[ "$gone" != 1 ]
 MOCK
         } > "$target"
         chmod +x "$target"

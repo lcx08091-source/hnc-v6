@@ -478,101 +478,10 @@ _gc_stale_ips_for_mac() {
 }
 
 # ═══════════════════════════════════════════════════════════════
-# 移除设备 MARK
-# ═══════════════════════════════════════════════════════════════
-unmark_device() {
-    local ip=$1 mac=$2 mark_id=$3
-    local mark; mark=$(hnc_dev_mark_hex "$mark_id") || return 0
-    local mark_short _um_ips _um_ip _um_ip6s _um_ip6
-
-    log "Unmarking $ip ($mac) mark=${mark}/${DEV_MARK_MASK}"
-
-    # v4.0 Patch 4.b hotfix: unmark 是幂等清理操作 — 规则不存在 == 已清理成功
-    # 之前函数最后一条 $IPT -D 失败时 return 非 0,导致 WebUI clearLimit 上报失败给用户
-    # 实际场景:热点已关 / 链已被 cleanup / 这条规则之前根本没挂上 — 都不该是错误
-    # 所有 -D 命令都 2>/dev/null,失败也继续,最后强制 return 0
-
-    # v3.4.0：先清 v6 filter（trick：clear_one 从 $IPT 反查 mark_id，
-    # 必须在删 $IPT 规则之前调用，否则它找不到 mark）
-    sh "$HNC_DIR/bin/v6_sync.sh" clear "$mac" 2>/dev/null || true
-
-    mark_short=$(printf '0x%x' $(( 0x00800000 | (mark_id << 16) )))
-    _um_ips=$($IPT -t mangle -S HNC_MARK 2>/dev/null | awk -v m="$mac" -v mk="$mark" -v mks="$mark_short" '
-        function strip_cidr(a) { sub(/\/32$/, "", a); return a }
-        $1 == "-A" && $2 == "HNC_MARK" {
-            hm = 0; hk = 0; s = ""; d = ""
-            for (i = 3; i <= NF; i++) {
-                if ($i == "--mac-source" && tolower($(i+1)) == tolower(m)) hm = 1
-                if ($i == "--set-xmark" || $i == "--set-mark") {
-                    t = tolower($(i+1))
-                    if (index(t, tolower(mk)) == 1 || index(t, tolower(mks)) == 1) hk = 1
-                }
-                if ($i == "-s") s = strip_cidr($(i+1))
-                if ($i == "-d") d = strip_cidr($(i+1))
-            }
-            if (hm && s != "") print s
-            if (hk && d != "") print d
-        }
-    ' | sort -u)
-
-    for _um_ip in $ip $_um_ips; do
-        case "$_um_ip" in ''|*[!0-9.]*) continue ;; esac
-        ipt_del_all "$IPT" -t mangle -D HNC_MARK -s "$_um_ip" -m mac --mac-source "$mac" \
-            -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}"
-        ipt_del_all "$IPT" -t mangle -D HNC_MARK -d "$_um_ip" \
-            -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}"
-    done
-    if ipv6_mangle_ok; then
-        _um_ip6s=$($IP6T -t mangle -S HNC_MARK 2>/dev/null | awk -v mk="$mark" -v mks="$mark_short" '
-            $1 == "-A" && $2 == "HNC_MARK" {
-                hm = 0; hk = 0; d = ""
-                for (i = 3; i <= NF; i++) {
-                    if ($i == "--mac-source") hm = 1
-                    if ($i == "--set-xmark" || $i == "--set-mark") {
-                        t = tolower($(i+1))
-                        if (index(t, tolower(mk)) == 1 || index(t, tolower(mks)) == 1) hk = 1
-                    }
-                    if ($i == "-d") d = $(i+1)
-                }
-                if (!hm && hk && d != "") print d
-            }
-        ' | sort -u)
-        for _um_ip6 in $_um_ip6s; do
-            [ -n "$_um_ip6" ] || continue
-            ipt_del_all "$IP6T" -t mangle -D HNC_MARK -d "$_um_ip6" \
-                -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}"
-        done
-    fi
-    ipt_dual_del_all -t mangle -D HNC_MARK \
-        -m mac --mac-source "$mac" -m mark --mark "0x0/${DEV_MARK_MASK}" \
-        -j MARK --set-xmark "${mark}/${DEV_MARK_MASK}"
-
-    # v5.35.1: 取消限速(unmark)时设备往往仍在线, 绝不删 HNC_STATS 计数规则,
-    # 否则取消限速会清零累计字节并冻结统计直至下轮 ensure_stats_online;
-    # 真正离线清理由 ensure_stats_online 双栈同步回收。
-    return 0
-}
-
-# ═══════════════════════════════════════════════════════════════
 # 黑名单
 # v4: MAC + 源 IP(强制绑定 MAC 防 DHCP 复用误杀) + 目标 IP DROP + TCP REJECT 立即断连
 # v6: MAC DROP + TCP REJECT
 # ═══════════════════════════════════════════════════════════════
-_collect_ctrl_ips_for_mac() {
-    local _m="$1"
-    [ -n "$_m" ] || return 0
-    $IPT -t filter -S HNC_CTRL 2>/dev/null | awk -v m="$_m" '
-        $1 == "-A" && $2 == "HNC_CTRL" {
-            hm = 0; s = ""
-            for (i = 3; i <= NF; i++) {
-                if ($i == "--mac-source" && tolower($(i+1)) == tolower(m)) hm = 1
-                if ($i == "-s") { s = $(i+1); sub(/\/32$/, "", s) }
-            }
-            if (hm && s != "") print s
-        }
-    ' | sort -u
-}
-
 _ipt_blacklist_mac() {
     local cmd=$1 mac=$2
     _ipt_ensure "$cmd" filter HNC_CTRL -A -m mac --mac-source "$mac" -j DROP || return 1
@@ -583,56 +492,17 @@ _ipt_blacklist_mac() {
 }
 
 blacklist_add() {
-    local ip=${1:--} mac=$2 _old_ips _oip
+    local ip=${1:--} mac=$2
     _ipt_binding_ok "$ip" "$mac" || return 1
     ipv6_filter_ok || [ "$IPV6_FILTER_OK" = 0 ] || { log "cannot verify IPv6 filter"; return 1; }
     log "Blacklist add: $ip ($mac)"
     _ipt_blacklist_mac "$IPT" "$mac" || return 1
     if [ "$IPV6_FILTER_OK" = 1 ]; then _ipt_blacklist_mac "$IP6T" "$mac" || return 1; fi
 
-    # 恢复上游可能只持有 MAC，此时不能清空已经过 init 地址核验的有效规则。
     [ "$ip" != "-" ] || return 0
-    _old_ips=$(_collect_ctrl_ips_for_mac "$mac")
-    for _oip in $_old_ips; do
-        case "$_oip" in ''|*[!0-9.]*|"$ip") continue ;; esac
-        ipt_del_all "$IPT" -t filter -D HNC_CTRL -s "$_oip" -m mac --mac-source "$mac" -j DROP
-        ipt_del_all "$IPT" -t filter -D HNC_CTRL -s "$_oip" -j DROP
-        ipt_del_all "$IPT" -t filter -D HNC_CTRL -d "$_oip" -j DROP
-    done
     _ipt_binding_ok "$ip" "$mac" || return 1
     _ipt_ensure "$IPT" filter HNC_CTRL -A -s "$ip" -m mac --mac-source "$mac" -j DROP || return 1
     _ipt_ensure "$IPT" filter HNC_CTRL -A -d "$ip" -j DROP
-}
-
-blacklist_remove() {
-    local ip=$1 mac=$2 old_blocked_ip=${3:-} _ctrl_ips _rule_blk_ip _all_ips _bip _seen_ips=" "
-    log "Blacklist remove: $ip ($mac) old=${old_blocked_ip:-}"
-
-    _ctrl_ips=$(_collect_ctrl_ips_for_mac "$mac")
-    _rule_blk_ip=""
-    if [ -n "$mac" ] && [ -f "$HNC_DIR/data/rules.json" ]; then
-        _rule_blk_ip=$(tr -d '\r\n' < "$HNC_DIR/data/rules.json" 2>/dev/null \
-            | grep -oiE "\"$mac\"[[:space:]]*:[[:space:]]*\\{[^}]*\\}" | head -1 \
-            | grep -oE '"blocked_ip"[[:space:]]*:[[:space:]]*"[0-9.]+"' | head -1 \
-            | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+')
-    fi
-
-    ipt_dual_del_all -t filter -D HNC_CTRL -m mac --mac-source "$mac" -j DROP
-    ipt_dual_del_all -t filter -D HNC_CTRL -m mac --mac-source "$mac" \
-        -p tcp -j REJECT --reject-with tcp-reset
-    ipt_dual_del_all -t filter -D HNC_CTRL -m mac --mac-source "$mac" -p tcp -j DROP
-
-    _all_ips=$(printf '%s %s %s %s' "$ip" "$old_blocked_ip" "$_ctrl_ips" "$_rule_blk_ip" | tr ',' ' ')
-    for _bip in $_all_ips; do
-        case "$_bip" in ''|*[!0-9.]*) continue ;; esac
-        case "$_seen_ips" in *" $_bip "*) continue ;; esac
-        _seen_ips="$_seen_ips$_bip "
-        ipt_del_all "$IPT" -t filter -D HNC_CTRL -s "$_bip" -m mac --mac-source "$mac" -j DROP
-        ipt_del_all "$IPT" -t filter -D HNC_CTRL -s "$_bip" -j DROP
-        ipt_del_all "$IPT" -t filter -D HNC_CTRL -d "$_bip" -j DROP
-    done
-    # Patch 4.b: blacklist_remove 是幂等清理 — 同 unmark_device,强制 return 0
-    return 0
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -1185,8 +1055,8 @@ stats_all() {
 
 # ─── 命令分发 ────────────────────────────────────────────────
 # v3.9.2 Patch 0: 写操作加锁,协调并发写入
-#   - 单设备写(mark/unmark/blacklist/whitelist 操作): 按 MAC 加锁
-#   - 全局写(init/cleanup/whitelist_on/whitelist_off): gate 锁
+#   - 单设备写(mark/whitelist 操作): 按 MAC 加锁
+#   - 全局写(init/cleanup/whitelist_on/whitelist_off/unmark/blacklist_add/blacklist_remove): gate 锁
 #   - 读(stats/stats_all/ensure_stats/reset_counters): 不加锁
 # 锁失败(rc=11) 向上传递,调用方可选择重试或放弃。
 # 见 bin/hnc_lock.sh 门禁模式说明。
@@ -1203,13 +1073,16 @@ fi
 
 case "$1" in
     # ═══ 全局写 gate 锁 ══════════════════════════════════════
-    init|cleanup)
+    init|cleanup|unmark|blacklist_add|blacklist_remove|bl_del)
         [ -r "$HNC_DIR/bin/hnc_lock.sh" ] && [ -r "$HNC_DIR/bin/hnc_iptables_lifecycle.sh" ] || {
             log "$1: required lifecycle or lock helper missing"
             exit 1
         }
         . "$HNC_DIR/bin/hnc_iptables_lifecycle.sh" || exit 1
-        hnc_ipt_lifecycle "$1"
+        case "$1" in
+            init|cleanup) hnc_ipt_lifecycle "$1" ;;
+            *) hnc_ipt_device_update "$@" ;;
+        esac
         exit $? ;;
     whitelist_on)
         gate_lock || exit 11
@@ -1226,32 +1099,11 @@ case "$1" in
 
     # ═══ per-MAC 锁(参数 2 或 3 是 MAC) ══════════════════════
     # mark <ip> <mac> <mark_id>  → MAC 在 $3
-    # unmark <ip> <mac> <mark_id> → MAC 在 $3
-    # blacklist_add <ip> <mac>    → MAC 在 $3
-    # blacklist_remove <ip> <mac> → MAC 在 $3
     # whitelist_add <ip> <mac>    → MAC 在 $3
     # whitelist_remove <ip> <mac> → MAC 在 $3
     mark)
         mac_lock "$3" || exit 11
         mark_device "$2" "$3" "$4"
-        rc=$?
-        mac_unlock "$3"
-        exit $rc ;;
-    unmark)
-        mac_lock "$3" || exit 11
-        unmark_device "$2" "$3" "$4"
-        rc=$?
-        mac_unlock "$3"
-        exit $rc ;;
-    blacklist_add)
-        mac_lock "$3" || exit 11
-        blacklist_add "$2" "$3"
-        rc=$?
-        mac_unlock "$3"
-        exit $rc ;;
-    blacklist_remove|bl_del)
-        mac_lock "$3" || exit 11
-        blacklist_remove "$2" "$3" "$4"
         rc=$?
         mac_unlock "$3"
         exit $rc ;;

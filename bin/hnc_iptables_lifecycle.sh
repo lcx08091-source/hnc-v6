@@ -388,7 +388,10 @@ _hncip_load_policy() {
 # 从 -S 中只取 HNC 固定形状的选择器。保留仍属当前设备的 MAC 规则与计数器。
 # 没有当前代际的在线绑定，或者一个地址有多个归属时，不能保留单独的地址键。
 _hncip_dynamic_plan() {
-    awk -v root="$_HC_TMP" -v iface="$_HC_IFACE" "$_IPT_IP6_CANON_AWK"'
+    local selectors=${2:-0}
+    if [ "$selectors" = 1 ]; then set -- "$1"
+    else set -- "$_HC_TMP/devices" "$_HC_TMP/blacklist" "$_HC_TMP/live" "$_HC_TMP/live6" "$1"; fi
+    awk -v selectors="$selectors" -v root="$_HC_TMP" -v iface="$_HC_IFACE" "$_IPT_IP6_CANON_AWK"'
         function mac_ok(m, a,i) {
             if (split(m,a,":")!=6) return 0
             for (i=1;i<=6;i++) if (length(a[i])!=2 || a[i]!~/^[0-9a-f]+$/) return 0
@@ -476,8 +479,26 @@ _hncip_dynamic_plan() {
                     if (side=="-d" && mac=="") {kind="drop_dst";keep=(owner in denied)}
                 }
             }
-            if (kind!="" && (!keep || seen[$0]++)) print kind,(mac?mac:"-"),(ip?ip:"-"),(slot?slot:"-")
-        }' "$_HC_TMP/devices" "$_HC_TMP/blacklist" "$_HC_TMP/live" "$_HC_TMP/live6" "$1"
+            if (kind!="" && (selectors || !keep || seen[$0]++)) print kind,(mac?mac:"-"),(ip?ip:"-"),(slot?slot:"-")
+        }' "$@"
+}
+
+_hncip_delete() {
+    local cmd=$1 table=$2 kind=$3 mac=$4 ip=$5 slot=$6
+    if [ "$slot" != "-" ]; then slot=$(printf '0x%08x' "$slot") || return 1; fi
+    case "$kind" in
+        mark_mac) set -- HNC_MARK -m mac --mac-source "$mac" -m mark --mark "0x0/$DEV_MARK_MASK" -j MARK --set-xmark "$slot/$DEV_MARK_MASK" ;;
+        mark_src) set -- HNC_MARK -s "$ip" -m mac --mac-source "$mac" -j MARK --set-xmark "$slot/$DEV_MARK_MASK" ;;
+        mark_dst) set -- HNC_MARK -d "$ip" -j MARK --set-xmark "$slot/$DEV_MARK_MASK" ;;
+        drop_mac) set -- HNC_CTRL -m mac --mac-source "$mac" -j DROP ;;
+        drop_pair) set -- HNC_CTRL -s "$ip" -m mac --mac-source "$mac" -j DROP ;;
+        drop_src) set -- HNC_CTRL -s "$ip" -j DROP ;;
+        drop_dst) set -- HNC_CTRL -d "$ip" -j DROP ;;
+        drop_tcp) set -- HNC_CTRL -m mac --mac-source "$mac" -p tcp -j DROP ;;
+        reject_tcp) set -- HNC_CTRL -m mac --mac-source "$mac" -p tcp -j REJECT --reject-with tcp-reset ;;
+        *) return 1 ;;
+    esac
+    _hncip_run "$cmd" "$table" -D "$@"
 }
 
 _hncip_prune() {
@@ -488,19 +509,7 @@ _hncip_prune() {
     cmp -s "$_HC_TMP/rules" "$HNC_DIR/data/rules.json" || return 1
     if [ -e "$HNC_DIR/run/devices.flat" ]; then cmp -s "$_HC_TMP/live" "$HNC_DIR/run/devices.flat" || return 1; fi
     while read -r kind mac ip slot; do
-        case "$kind" in
-            mark_mac) set -- HNC_MARK -m mac --mac-source "$mac" -m mark --mark "0x0/$DEV_MARK_MASK" -j MARK --set-xmark "$slot/$DEV_MARK_MASK" ;;
-            mark_src) set -- HNC_MARK -s "$ip" -m mac --mac-source "$mac" -j MARK --set-xmark "$slot/$DEV_MARK_MASK" ;;
-            mark_dst) set -- HNC_MARK -d "$ip" -j MARK --set-xmark "$slot/$DEV_MARK_MASK" ;;
-            drop_mac) set -- HNC_CTRL -m mac --mac-source "$mac" -j DROP ;;
-            drop_pair) set -- HNC_CTRL -s "$ip" -m mac --mac-source "$mac" -j DROP ;;
-            drop_src) set -- HNC_CTRL -s "$ip" -j DROP ;;
-            drop_dst) set -- HNC_CTRL -d "$ip" -j DROP ;;
-            drop_tcp) set -- HNC_CTRL -m mac --mac-source "$mac" -p tcp -j DROP ;;
-            reject_tcp) set -- HNC_CTRL -m mac --mac-source "$mac" -p tcp -j REJECT --reject-with tcp-reset ;;
-            *) return 1 ;;
-        esac
-        _hncip_run "$cmd" "$table" -D "$@" || return 1
+        _hncip_delete "$cmd" "$table" "$kind" "$mac" "$ip" "$slot" || return 1
     done < "$file.prune"
     _hncip_read "$cmd" "$table" "$file.final" || return 1
     pending=$(_hncip_dynamic_plan "$file.final") || return 1
@@ -599,4 +608,141 @@ hnc_ipt_lifecycle() {
         log "$action failed or incomplete, retry required"
     fi
     return "$rc"
+}
+
+# 同 IP 或同 mark 已换设备时，目的地址只有同时核对另一台设备的 MAC 规则才能决定能否删除。
+# gate 序列化跨 MAC 的归属变更，避免快照到删除之间被另一个 HNC 设备操作抢先复用。
+_hncip_device_plan() {
+    local table=$1 mac=$2 slot=$3 ips=$4 retain=$5 stack cmd file rc
+    : > "$_HC_TMP/items" || return 1
+    for stack in v4 v6; do
+        cmd=$IPT; [ "$stack" = v4 ] || cmd=$IP6T
+        file="$_HC_TMP/$stack.$table"
+        if ! command -v "${cmd%% *}" >/dev/null 2>&1; then
+            if [ "$stack" = v6 ] && [ ! -d /proc/sys/net/ipv6 ]; then continue; fi
+            return 1
+        fi
+        rc=0
+        _hncip_read "$cmd" "$table" "$file" || rc=$?
+        if [ "$rc" = 3 ] && [ "$stack" = v6 ]; then continue; fi
+        [ "$rc" = 0 ] || return 1
+        _hncip_dynamic_plan "$file" 1 > "$file.selectors" || return 1
+        awk -v s="$stack" '{print s,$0}' "$file.selectors" >> "$_HC_TMP/items" || return 1
+    done
+    awk -v table="$table" -v mac="$mac" -v slot="$slot" -v ips="$ips" -v retain="$retain" -v root="$_HC_TMP" '
+        BEGIN {
+            n=split(ips,candidates,"[ ,]+")
+            for (i=1;i<=n;i++) if (candidates[i]~/^[0-9.]+$/) remove[candidates[i]]=1
+        }
+        FILENAME==root"/live" {
+            if (NF>=2 && tolower($1)!=mac) live[$2]=tolower($1)
+            next
+        }
+        table=="mangle" && $2~/^mark_/ {
+            if ($3==mac && $5!=slot) newer=1
+            if ($5!=slot) next
+            if ($3==mac) print
+            else if ($3!="-") reused=1
+            else dst[++count]=$0
+        }
+        table=="filter" && $2~/^(drop_|reject_)/ {
+            if ($3==mac) {
+                if (retain!="" && ($2!="drop_pair" || $4==retain)) next
+                print
+                if ($2=="drop_pair") remove[$4]=1
+            } else if ($3!="-") {
+                blocked[$3]=1
+                if ($2=="drop_pair") other[$4]=1
+            } else if ($2=="drop_src" || $2=="drop_dst") {
+                dst[++count]=$0; addr[count]=$4
+            }
+        }
+        END {
+            if (table=="mangle" && (reused || newer)) print "retain" > (root"/reused")
+            for (i=1;i<=count;i++) {
+                if (table=="mangle") { if (!reused) print dst[i] }
+                else if (remove[addr[i]] && !other[addr[i]] && !blocked[live[addr[i]]]) print dst[i]
+            }
+        }' "$_HC_TMP/live" "$_HC_TMP/items"
+}
+
+_hncip_remove_release() {
+    [ -z "$_HC_TMP" ] || rm -rf "$_HC_TMP"
+    gate_unlock
+}
+
+_hncip_apply_device_plan() {
+    local file=$1 table=$2 stack kind owner addr mark cmd
+    while read -r stack kind owner addr mark; do
+        cmd=$IPT; [ "$stack" = v4 ] || cmd=$IP6T
+        _hncip_delete "$cmd" "$table" "$kind" "$owner" "$addr" "$mark" 2>/dev/null ||
+            log "$table $kind failed or already removed, verifying"
+    done < "$file"
+}
+
+hnc_ipt_device_update() {
+    local action=$1 ip=$2 mac extra=$4 table slot=- ips="" previous plan mark pending retain=""
+    mac=$(_mac_sanitize "$3") || return 1
+    case "$action" in
+        unmark)
+            table=mangle
+            mark=$(hnc_dev_mark_hex "$extra") || return 1
+            slot=$(printf '0x%x' "$mark") || return 1 ;;
+        blacklist_add) table=filter; retain=$ip ;;
+        blacklist_remove|bl_del)
+            table=filter
+            previous=""
+            if [ -f "$HNC_DIR/data/rules.json" ]; then
+                previous=$(tr -d '\r\n' < "$HNC_DIR/data/rules.json" \
+                    | grep -oiE "\"$mac\"[[:space:]]*:[[:space:]]*\\{[^}]*\\}" | head -1 \
+                    | grep -oE '"blocked_ip"[[:space:]]*:[[:space:]]*"[0-9.]+"' | head -1 \
+                    | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+')
+            fi
+            ips="$ip $extra $previous"
+            case "$ips" in *[!0-9.,\ -]*) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+    _ipt_resolve
+    gate_lock || return 11
+    _HC_TMP=""
+    trap '_hncip_remove_release' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    umask 077
+    _HC_TMP=$(mktemp -d "$HNC_DIR/run/.iptables.XXXXXX") || return 1
+    _HC_TIMEOUT=$(command -v timeout 2>/dev/null) || _HC_TIMEOUT=""
+    if [ -f "$HNC_DIR/run/devices.flat" ]; then
+        cat "$HNC_DIR/run/devices.flat" > "$_HC_TMP/live" || return 1
+    else
+        : > "$_HC_TMP/live" || return 1
+    fi
+    if [ "$action" = blacklist_add ]; then
+        blacklist_add "$ip" "$mac" || return 1
+        # 只给 MAC 的恢复任务不能清空已经过 init 核验的有效地址。
+        case "$ip" in -|'') return 0 ;; esac
+    fi
+    log "$action $ip ($mac) slot=$slot"
+    plan="$_HC_TMP/remove"
+    _hncip_device_plan "$table" "$mac" "$slot" "$ips" "$retain" > "$plan" || return 1
+    # v6_sync 在删除标记之前仍需从 HNC_MARK 反查 TC 所属槽位。复用后只移除旧 MAC 项。
+    if [ "$action" = unmark ] && [ ! -e "$_HC_TMP/reused" ] &&
+        { [ -f "$HNC_DIR/run/v6/$mac" ] || grep -q '^v6 mark_' "$plan"; }; then
+        sh "$HNC_DIR/bin/v6_sync.sh" clear "$mac" || return $?
+    fi
+    [ -s "$plan" ] || return 0
+    # 先删除无 MAC 的地址，再复核。失败时保留源地址与 MAC 的对应关系，下一轮仍能重试。
+    if [ "$table" = filter ]; then
+        awk '$2=="drop_dst" || $2=="drop_src"' "$plan" > "$plan.address" || return 1
+        if [ -s "$plan.address" ]; then
+            _hncip_apply_device_plan "$plan.address" "$table"
+            _hncip_device_plan "$table" "$mac" "$slot" "$ips" "$retain" > "$plan" || return 1
+            if grep -qE ' (drop_dst|drop_src) ' "$plan"; then
+                log "$action incomplete: address still attached"
+                return 1
+            fi
+        fi
+    fi
+    _hncip_apply_device_plan "$plan" "$table"
+    pending=$(_hncip_device_plan "$table" "$mac" "$slot" "$ips" "$retain") || return 1
+    [ -z "$pending" ] || { log "$action incomplete for $mac"; return 1; }
 }
