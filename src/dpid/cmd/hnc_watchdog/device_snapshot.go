@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"hnc.io/dpid/activity"
 	"hnc.io/dpid/runfs"
@@ -53,4 +54,10 @@ func wdClientPresence(row map[string]any, now int64, allowLegacy bool) (online, 
 		return false, true
 	}
 	return activity.ClientPresence(row, now, onlineWindowSec)
+}
+
+// 仅对设备表应用真实用户约束。旧版模拟设备可能没有 sim 标记。
+func wdRealClient(mac string) bool {
+	id := strings.ToLower(mac)
+	return isValidClientMAC(id) && !strings.HasPrefix(id, "02:5e:00:")
 }

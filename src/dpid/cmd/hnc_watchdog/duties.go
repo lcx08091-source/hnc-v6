@@ -10,7 +10,7 @@
 package main
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"strings"
 	"time"
 
@@ -57,7 +57,7 @@ func onlineSnapshotMACs(b []byte, now int64, allowLegacy bool) []string {
 	seen := make(map[string]bool, len(devs))
 	for mac, d := range devs {
 		id := strings.ToLower(mac)
-		if !isValidClientMAC(id) || seen[id] {
+		if !wdRealClient(id) || seen[id] {
 			continue
 		}
 		if on, _ := wdClientPresence(d, now, allowLegacy); on {
