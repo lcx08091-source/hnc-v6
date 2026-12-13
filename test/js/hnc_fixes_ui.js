@@ -857,6 +857,41 @@ cases['stats-health-sample'] = async function () {
   }
 };
 
+cases['eval-clear-feedback'] = async function () {
+  const S = { evalDays: 7 }, pending = [], notices = [], reads = [];
+  let approve = false;
+  const ui = loadSafe(js('settings'), ['clearEvalSamples', 'evalClearResult'], {
+    S, evalReqSeq: 6, confirmSheet: () => Promise.resolve(approve),
+    api: { action: action => new Promise((resolve,reject) => pending.push({action,resolve,reject})) },
+    busyWhile: (_btn,p) => p, errText: e => e.message, toast: (text,kind) => notices.push([text,kind]),
+    loadEval: (days,refresh) => { reads.push([days,refresh]); return Promise.resolve(); }
+  });
+  await ui.clearEvalSamples({});
+  assert(!pending.length && !reads.length && !S.evalClearing, '取消不应清理或发起读写');
+  approve = true;
+  const verified = { data:'verified',run:'verified',cache:'verified' };
+  for (const [result, error, want] of [
+    [{status:'partial', detail:'已移除部分文件', steps:{...verified,run:'failed'}},true,/部分.*已移除/],
+    [{status:'failed', detail:'正在读取样本'},true,/未完成.*正在读取样本/],
+    [null,true,/未确认.*断线/],
+    [{ok:true},false,/未核验/],
+    [{ok:true,status:'verified',steps:{...verified,data:'partial'}},false,/未核验/],
+    [{ok:true,status:'verified',steps:verified},false,/已清理本批样本/]
+  ]) {
+    const count = pending.length;
+    const clear = ui.clearEvalSamples({});
+    await ui.clearEvalSamples({});
+    assert(pending.length===count+1 && pending[count].action==='dpi_eval_clear', '重复点击只能提交一次清理');
+    if (error) pending[count].reject({body:result,message:'断线'});
+    else pending[count].resolve(result);
+    await clear;
+    const [message,kind] = notices[count];
+    assert(want.test(message) && !S.evalClearing, '按清理回执反馈并释放忙状态 ' + message);
+    assert(kind ? S.evalClearNotice===message : !S.evalClearNotice, '只有完整回执可以清除上一次异常提示');
+    assert(reads.length===count+1 && reads[count][0]===7 && reads[count][1]===true, '清理后强制重读当前时间窗一次');
+  }
+};
+
 cases['eval-history'] = async function () {
   const S = { evalDays: 1 }, body = { setAttribute() {} }, sum = {}, replies = [];
   const ui = loadSafe(js('settings'), ['loadEval', 'paintEval', 'evalSumTxt', 'evalFootHtml',

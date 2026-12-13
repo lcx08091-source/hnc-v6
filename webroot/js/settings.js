@@ -1158,6 +1158,33 @@ function loadEval(days, refresh) {
   return api.get('/api/dpi_eval', q, { timeout: 12000 }).then(function (r) { if (seq === evalReqSeq) S.eval = r || { ok: false }; })
     .catch(function (e) { if (seq === evalReqSeq) S.eval = { ok: false, err: errText(e) }; }).then(function () { if (seq === evalReqSeq) paintEval(); });
 }
+// 一批文件清理的回执和重新采样后的读数互不替代。即使重读为空，部分失败仍保留提示。
+function evalClearResult(reply, err) {
+  var r = reply || (err && err.body) || {}, steps = r.steps || {};
+  if (!err && r.ok === true && r.status === 'verified' && steps.data === 'verified' && steps.run === 'verified' && steps.cache === 'verified') {
+    S.evalClearNotice = '';
+    toast('已清理本批样本，继续采集时可能产生新记录');
+  } else {
+    var msg = r.status === 'partial' ? '上次清理仅部分完成' : r.status === 'failed' ? '上次清理未完成' :
+      err ? '上次清理结果未确认' : '上次清理结果未核验';
+    if (err && typeof r.detail === 'string' && r.detail) msg += ' · ' + r.detail.slice(0, 120);
+    else if (err && !r.status) msg += ' · ' + errText(err).slice(0, 100);
+    S.evalClearNotice = msg;
+    toast(msg, err ? 'err' : 'warn');
+  }
+  return loadEval(S.evalDays, true);
+}
+function clearEvalSamples(btn) {
+  if (S.evalClearing) return Promise.resolve();
+  S.evalClearing = true;
+  return confirmSheet('清除识别自评的样本？', '清除本机标签样本、前台记录和自评结果。不影响识别和限速。若采集仍开启，之后会产生新记录。', '清除').then(function (ok) {
+    if (!ok) return;
+    ++evalReqSeq;
+    var result = api.action('dpi_eval_clear').then(function (r) { return evalClearResult(r); },
+      function (e) { return evalClearResult(null, e); });
+    return busyWhile(btn, result);
+  }).then(function () { S.evalClearing = false; }, function (e) { S.evalClearing = false; toast(errText(e), 'err'); });
+}
 /* 准确率: 没有可判对错的样本(全是系统应用等无标准答案的)时显示「—」而不是 0% */
 function evalAcc(m) {
   return m && !m.accuracy_na && m.judged > 0 && Number.isFinite(m.accuracy) && m.accuracy >= 0 && m.accuracy <= 1 ? pct100(m.accuracy) + '%' : '—';
@@ -1201,20 +1228,21 @@ function paintEval() {
   var el = $('#eval-body'), r = S.eval; if (!el || !r) return;
   el.setAttribute('data-keep', '');
   var sm = $('#eval-sum'); if (sm) sm.textContent = evalSumTxt();
+  var notice = S.evalClearNotice ? '<div class="note warn">' + esc(S.evalClearNotice) + '</div>' : '';
   var error = evalReadError(r);
   if (error) {
-    el.innerHTML = '<div class="note err">' + esc(error) + '</div><button class="btn sec press" data-act="eval-refresh">刷新</button>';
+    el.innerHTML = notice + '<div class="note err">' + esc(error) + '</div><button class="btn sec press" data-act="eval-refresh">刷新</button>';
     return;
   }
   if (!r.enabled) {
-    el.innerHTML = '<div class="note">「识别自评」用这台手机自己的联网记录做标准答案：系统一边记录每次联网实际是哪个本机 App 发起的，一边检验识别规则有没有猜对。</div>' +
+    el.innerHTML = notice + '<div class="note">「识别自评」用这台手机自己的联网记录做标准答案：系统一边记录每次联网实际是哪个本机 App 发起的，一边检验识别规则有没有猜对。</div>' +
       '<div class="note warn">当前尚未开启本机联网学习，因此还没有对比样本。</div>' +
       '<div class="btns"><button class="btn pri press" data-act="eval-enable">去开启</button></div>' +
       '<div class="note">只用这台手机自己的流量，样本仅在本地保存 7 天，绝不上传。</div>' + lanSelfConsistencyHtml(r);
     return;
   }
   var m = r.methods || {}, comb = m.combined || {};
-  var h = lanSelfConsistencyHtml(r) + '<div class="note" style="margin-bottom:-2px">自测统计时间范围</div>' + seg('eval-days', [[1, '24 小时'], [7, '7 天']], r.days || S.evalDays, 'small');
+  var h = notice + lanSelfConsistencyHtml(r) + '<div class="note" style="margin-bottom:-2px">自测统计时间范围</div>' + seg('eval-days', [[1, '24 小时'], [7, '7 天']], r.days || S.evalDays, 'small');
   var state = evalHistoryState(r, r.samples);
   if (r.capped) h += '<div class="note warn">记录达到单日上限，部分样本可能未采集。</div>';
   if (state === 'unavailable' || state === 'empty') {

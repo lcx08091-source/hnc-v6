@@ -2289,7 +2289,7 @@ document.addEventListener('click', function (e) {
     case 'rpack-export': rulepackExport(a); break;
     case 'rpack-import': rulepackImport(a); break;
     case 'rpack-clear': confirmSheet('清除已导入的规则包？', '删除从别人那里导入的全部域名规则、指纹和启动指纹。这台手机自己学到的和你自己加的不受影响。', '清除').then(function (ok) { if (ok) busyWhile(a, api.action('dpi_rulepack_clear')).then(function () { toast('已清除导入的规则'); S.rpackRep = null; return loadRulepack(); }).catch(function (e2) { toast(errText(e2), 'err'); }); }); break;
-    case 'eval-clear': confirmSheet('清除识别自评的样本？', '会删掉本机采集的标签样本、前台记录和自评结果，之后重新开始积累。不影响识别和限速。', '清除').then(function (ok) { if (ok) busyWhile(a, api.action('dpi_eval_clear')).then(function () { toast('已清除样本'); S.eval = null; return loadEval(S.evalDays, true); }).catch(function (e2) { toast(errText(e2), 'err'); }); }); break;
+    case 'eval-clear': clearEvalSamples(a); break;
     case 'rules-json': busyWhile(a, exportRulesJson()); break;
     case 'json-health': location.href = 'json-health.html'; break;
     case 'debug-bundle': debugBundle(a); break;
