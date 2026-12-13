@@ -1,0 +1,281 @@
+// 用 IANA 2026c 公布的 UTC 边界核验真实的本地日期。每个样本的第一秒
+// 与次日第一秒可由 zdump -v -c 2026,2027 独立核对。无须修改系统时间或时区。
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+)
+
+func calendarCases620(t *testing.T, check func(*testing.T, time.Time, time.Time)) {
+	t.Helper()
+	for _, c := range []struct{ zone, first, end string }{
+		{"America/Santiago", "2026-09-06T04:00:00Z", "2026-09-07T03:00:00Z"},
+		{"America/Havana", "2026-03-08T05:00:00Z", "2026-03-09T04:00:00Z"},
+		{"Africa/Cairo", "2026-04-23T22:00:00Z", "2026-04-24T21:00:00Z"},
+		{"America/Santiago", "2026-04-04T03:00:00Z", "2026-04-05T04:00:00Z"},
+		{"America/Havana", "2026-11-01T04:00:00Z", "2026-11-02T05:00:00Z"},
+		{"Africa/Cairo", "2026-10-28T21:00:00Z", "2026-10-29T22:00:00Z"},
+		{"Asia/Shanghai", "2026-09-05T16:00:00Z", "2026-09-06T16:00:00Z"},
+		{"UTC", "2026-02-16T00:00:00Z", "2026-02-17T00:00:00Z"},
+		{"Asia/Kolkata", "2026-02-15T18:30:00Z", "2026-02-16T18:30:00Z"},
+		{"America/St_Johns", "2026-02-16T03:30:00Z", "2026-02-17T03:30:00Z"},
+		{"Australia/Lord_Howe", "2026-10-03T13:30:00Z", "2026-10-04T13:00:00Z"},
+		{"Australia/Lord_Howe", "2026-04-04T13:00:00Z", "2026-04-05T13:30:00Z"},
+	} {
+
+		loc, err := time.LoadLocation(c.zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parse := func(s string) time.Time {
+			x, err := time.Parse(time.RFC3339, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return x.In(loc)
+		}
+		first, end := parse(c.first), parse(c.end)
+		t.Run(c.zone+"/"+first.Format("2006-01-02"), func(t *testing.T) {
+			for _, x := range []time.Time{first, end} {
+				if x.Add(-time.Second).Day() == x.Day() {
+					t.Fatalf("本地数据库日期边界与样本不符 %v", x)
+				}
+			}
+			check(t, first, end)
+		})
+	}
+}
+
+func TestCalendar620CivilWindow(t *testing.T) {
+	calendarCases620(t, func(t *testing.T, first, end time.Time) {
+		now := first.Add(11 * time.Hour)
+		for _, v := range []struct {
+			name string
+			got  time.Time
+		}{
+			{"stats", localDayStart(now)}, {"quota", dayStart(now)}, {"billing", billingPeriodStart(now, first.Day())},
+			{"phone", puMidnight(now)}, {"app-expiry", nextLocalMidnight(first.Add(-time.Minute))},
+		} {
+			if !v.got.Equal(first) {
+				t.Errorf("%s 得到 %s，预期 %s", v.name, v.got, first)
+			}
+		}
+		// 手机套餐只支持 1..28，超范围按 1 号回退，热点账日支持到 31。
+		cycle := first
+		if first.Day() > 28 {
+			cycle = time.Date(first.Year(), first.Month(), 1, 0, 0, 0, 0, first.Location())
+		}
+		if got := puCycleStart(now, first.Day()); !got.Equal(cycle) {
+			t.Errorf("手机账日 %v 预期 %v", got, cycle)
+		}
+		// 当地午间窗口与 UTC 同日，不应额外打开窗口之外的文件。
+		if got := dayFileKeys(now, now); !slices.Equal(got, []string{now.Format("20060102")}) {
+			t.Errorf("午间文件范围 %v", got)
+		}
+		// 跨日后半小时仍须包括新日文件，不能沿用上个跳时日的 01 点。
+		next := end.Add(30 * time.Minute)
+		if got := dayFileKeys(first, next); !slices.Contains(got, next.Format("20060102")) {
+			t.Errorf("跨日文件范围 %v 缺 %s", got, next.Format("20060102"))
+		}
+		if got := lastNDates(next, 2); !slices.Equal(got, []string{first.Format("2006-01-02"), next.Format("2006-01-02")}) {
+			t.Errorf("最近两日 %v", got)
+		}
+	})
+}
+
+func TestCalendar620DPIAndBilling(t *testing.T) {
+	calendarCases620(t, func(t *testing.T, first, end time.Time) {
+		s, dir, _ := historyAPIFixture620(t)
+		t.Cleanup(func() { simStores.Delete(s.hncDir) })
+		yesterday, now := first.Add(-10*time.Minute), first.Add(2*time.Hour)
+		// 各样本的前一天均为完整 24 小时。覆盖昨天 00 点的有效记录和前天 23 点的干扰记录。
+		previous := first.Add(-24 * time.Hour)
+		lines := map[string]string{}
+		for i, at := range []time.Time{previous.Add(-10 * time.Minute), previous.Add(10 * time.Minute), yesterday, first.Add(10 * time.Minute)} {
+			name := filepath.Join(dir, "stats."+at.UTC().Format("20060102")+".jsonl")
+			lines[name] += historyRow620(at, []uint64{1000, 17, 100, 3}[i], 0)
+		}
+		for name, line := range lines {
+			writeFileT(t, name, line)
+		}
+		rec := httptest.NewRecorder()
+		s.apiDPIHistoryAt(rec, httptest.NewRequest("GET", "/api/dpi_history?days=1", nil), now)
+		var body struct {
+			TX    uint64 `json:"total_tx"`
+			Start string `json:"window_start"`
+			Count int    `json:"sample_count"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != 200 {
+			t.Fatalf("DPI API %d %v", rec.Code, err)
+		}
+		if body.TX != 3 || body.Count != 1 || body.Start != first.Format("2006-01-02") {
+			t.Errorf("DPI 今日误含昨日或漏计 %+v", body)
+		}
+		rec = httptest.NewRecorder()
+		s.apiDPIHistoryAt(rec, httptest.NewRequest("GET", "/api/dpi_history?days=2", nil), now)
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != 200 {
+			t.Fatalf("DPI API %d %v", rec.Code, err)
+		}
+		if body.TX != 120 || body.Count != 3 || body.Start != previous.Format("2006-01-02") {
+			t.Errorf("DPI 近两日误收前天或漏计昨日首小时 %+v", body)
+		}
+		out := s.usageMonthSnapshot(context.Background(), now, billingPeriodStart(now, first.Day()), first.Day())
+		if out == nil {
+			t.Fatal("计费周期不可读")
+		}
+		p := out["devices"].(map[string]rxTxPair)["aa:bb:cc:dd:ee:02"]
+		if p.TX != 3 || out["since"] != first.Unix() {
+			t.Errorf("账期起点或总量错误 since=%v tx=%d，应为 %d 和 3", out["since"], p.TX, first.Unix())
+		}
+	})
+}
+
+func TestCalendar620QuotaControl(t *testing.T) {
+	calendarCases620(t, func(t *testing.T, first, end time.Time) {
+		// 所有通知和执行均由现有控制器测试夹具截断，只改临时 rules.json。
+		t.Cleanup(setQuotaNotifyExecFn(nil))
+		f := newFixture(t)
+		f.writeDevices(map[string][2]int64{tMAC: {0, 0}})
+		if resp := f.c.actionQuotaSet(map[string]string{"mac": tMAC, "daily_gb": "0.001", "action": "block"}); !resp.OK {
+			t.Fatal(resp)
+		}
+		path := filepath.Join(f.dir, "data", "dpi_history", "stats."+first.UTC().Format("20060102")+".jsonl")
+		before := first.Add(-10 * time.Minute)
+		prior := filepath.Join(f.dir, "data", "dpi_history", "stats."+before.UTC().Format("20060102")+".jsonl")
+		lines := map[string]string{prior: usageRow620(before, tMAC, 2<<20, 0)}
+		lines[path] += usageRow620(first.Add(10*time.Minute), tMAC, 3, 0)
+		for name, line := range lines {
+			writeFileT(t, name, line)
+		}
+		f.c.tick(first.Add(30 * time.Minute))
+		_, q := hnc04View(t, f.c, tMAC)
+		if f.rules[tMAC].Blocked || q["used_today"] != uint64(3) {
+			t.Errorf("昨日超额导致今日误控 blocked=%v used_today=%v，今日实际 3 B", f.rules[tMAC].Blocked, q["used_today"])
+		}
+	})
+}
+
+func TestCalendar620PhoneAndStats(t *testing.T) {
+	calendarCases620(t, func(t *testing.T, first, end time.Time) {
+		dir := clockTestDir(t)
+		now := first.Add(2 * time.Hour)
+		var raw string
+		for _, p := range []struct {
+			at    time.Time
+			value int
+		}{
+			{first.Add(-90 * time.Minute), 100}, {first.Add(-10 * time.Minute), 190}, {first.Add(10 * time.Minute), 193},
+		} {
+			raw += fmt.Sprintf("{\"mac\":%q,\"ts\":%d,\"rx\":%d,\"tx\":0}\n", tMAC, p.at.Unix(), p.value)
+		}
+		writeFileT(t, filepath.Join(dir, "data", "stats_raw.jsonl"), raw)
+		buckets, partial, err := readLegacyStats(context.Background(), dir, "today", tMAC, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var total int64
+		for _, b := range buckets {
+			total += b.RX
+		}
+		if total != 3 || partial {
+			t.Errorf("今日链路统计 rx=%d partial=%v，预期 3 B", total, partial)
+		}
+
+		for i, at := range []time.Time{first.Add(-time.Minute), first, end} {
+			d := newPuDay(at.Format("20060102"))
+			d.Wifi[0] = []uint64{100, 3, 7}[i]
+			if err := puSaveDay(dir, d); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e := &puEngine{hncDir: dir}
+		for _, v := range []struct {
+			period string
+			at     time.Time
+			want   uint64
+		}{{"today", now, 3}, {"7d", end.Add(30 * time.Minute), 110}} {
+			r := e.report(v.period, v.at)
+			totals, ok := r["totals"].(map[string]puRxTx)
+			if !ok {
+				t.Fatalf("账单异常 %v", r)
+			}
+			if got := totals["wifi"].Total; got != v.want {
+				t.Errorf("本机账单 %s 实际 %d，预期 %d，日期 %v", v.period, got, v.want, r["by_day"])
+			}
+		}
+	})
+}
+
+func TestCalendar620AppExpiration(t *testing.T) {
+	calendarCases620(t, func(t *testing.T, first, end time.Time) {
+		dir, s := period620Setup(t)
+		before := first.Add(-10 * time.Minute)
+		if err := saveAppUsageDay(dir, period620Day(before, period620Dev)); err != nil {
+			t.Fatal(err)
+		}
+		limit := appTimeLimit{MAC: period620Dev, AppID: "douyin", Minutes: 1, Ts: before.Add(-time.Hour).Unix()}
+		x := connSources{apps: appControlsFile{TimeLimits: []appTimeLimit{limit}}}
+		items := s.connBlockDerivedFrom(x, before)
+		if len(items) == 0 {
+			t.Fatal("前置时长未达限")
+		}
+		if items[0].Until != first.Unix() {
+			t.Errorf("封锁截止 %d，预期 %d，目标规则在上日最后一小时已提前失效", items[0].Until, first.Unix())
+		}
+		prev := filterSync{State: actionStepVerified, At: before.Unix(), HadApps: true, ActiveApps: map[string]bool{appEvidenceKey(limit.MAC, connBlockSrcAppTime, limit.AppID): true}}
+		if err := prev.store(dir, connSyncFile); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.connBlockDerivedFrom(x, first.Add(time.Minute)); len(got) > 0 {
+			t.Errorf("跨日后仍为昨天时长派生 %d 条限制", len(got))
+		}
+	})
+}
+
+func TestCalendar620OnlineCutoff(t *testing.T) {
+	calendarCases620(t, func(t *testing.T, first, end time.Time) {
+		dir := clockTestDir(t)
+		now := end.AddDate(0, 0, 5).Add(30 * time.Minute)
+		prev := first.Add(-time.Minute).Format("20060102")
+		cur := first.Format("20060102")
+		writeFileT(t, filepath.Join(dir, "run", "online_hours.jsonl"), fmt.Sprintf(`{"day":"%s","mac":"%s","m":15}
+{"day":"%s","mac":"%s","m":7}
+`, prev, tMAC, cur, tMAC))
+		m, partial, err := readOnlineMinutes(context.Background(), dir, 7, now)
+		if err != nil || partial || m[tMAC][prev] != 0 || m[tMAC][cur] != 7 {
+			t.Errorf("7 天在线时长边界 %v partial=%v err=%v，应仅取 %s", m[tMAC], partial, err, cur)
+		}
+	})
+}
+
+// 萨摩亚在 2011-12-29 后直接进入 31 日。UTC 流水仍可能以 30 日命名，
+// 手机本地日表则不应访问跳过的日期，更不能陷入循环。
+func TestCalendar620SkippedDay(t *testing.T) {
+	loc, err := time.LoadLocation("Pacific/Apia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	from, to := time.Date(2011, 12, 29, 23, 59, 0, 0, loc), time.Date(2011, 12, 31, 0, 1, 0, 0, loc)
+	if got := dayFileKeys(from, to); !slices.Equal(got, []string{"20111229", "20111230", "20111231"}) {
+		t.Fatalf("遗漏 UTC 文件 %v", got)
+	}
+	dir := clockTestDir(t)
+	for _, date := range []string{"20111229", "20111230", "20111231"} {
+		if err := puSaveDay(dir, newPuDay(date)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := &puEngine{hncDir: dir}
+	for _, days := range [][]*puDay{puReadDaysFromDisk(dir, from, to), e.days(from, to)} {
+		if len(days) != 2 || days[0].Date != "20111229" || days[1].Date != "20111231" {
+			t.Errorf("跨跳日读取本地账单 %v", days)
+		}
+	}
+}

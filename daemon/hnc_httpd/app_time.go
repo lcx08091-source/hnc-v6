@@ -39,6 +39,7 @@ import (
 
 	"hnc.io/dpid/alert"
 	"hnc.io/dpid/runfs"
+	"hnc.io/dpid/tzlocal"
 )
 
 const (
@@ -365,8 +366,7 @@ func (s *server) controlTimeUsage(x connSources, prev filterSync, now time.Time)
 }
 
 func nextLocalMidnight(now time.Time) time.Time {
-	y, m, d := now.Date()
-	return time.Date(y, m, d+1, 0, 0, 0, 0, now.Location())
+	return tzlocal.DayStart(now, 1)
 }
 
 // ─── 规则库(应用 → 域名后缀 / 类别)────────────────────────────────────

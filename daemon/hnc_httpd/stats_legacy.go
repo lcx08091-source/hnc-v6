@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/output"
+	"hnc.io/dpid/tzlocal"
 )
 
 // Bucket 保留旧版图表的时间槽。没有可用区间与测得零增量用 sampled 区分。
@@ -112,9 +113,9 @@ func aggregateLegacyStats(ctx context.Context, dir, span, mac string, now time.T
 	const layout = "2006-01-02"
 	today := now.Format(layout)
 	earliest := today
-	lower := now.AddDate(0, 0, -89).Format(layout)
-	weekStart := now.AddDate(0, 0, -6).Format(layout)
-	monthStart := now.AddDate(0, 0, -29).Format(layout)
+	lower := tzlocal.CivilDate(now, -89).Format(layout)
+	weekStart := tzlocal.CivilDate(now, -6).Format(layout)
+	monthStart := tzlocal.CivilDate(now, -29).Format(layout)
 	counts := map[string]*Bucket{}
 	var sumErr error
 	bad, err := scanStatsRows(ctx, filepath.Join(dir, "data", "stats_daily.jsonl"), maxDailyStatsBytes, 64<<10, func(line []byte) bool {
@@ -189,8 +190,7 @@ func aggregateLegacyStats(ctx context.Context, dir, span, mac string, now time.T
 // 只保留每个原始地址午夜前的最后基线和本地今日的样本。按本地钟点
 // 展示，夏令时回拨日重复的小时相加，23 点仍然可见。
 func readHourlyStats(ctx context.Context, path string, match func(string) bool, now time.Time) ([]Bucket, bool, error) {
-	start := localDayStart(now)
-	first, last := start.Unix(), start.AddDate(0, 0, 1).Unix()
+	first, last := localDayStart(now).Unix(), tzlocal.DayStart(now, 1).Unix()
 	cutoff := now.Unix() + 5
 	series := make(map[string]*statsSeries)
 	partial, err := scanStatsRows(ctx, path, maxRawStatsBytes, 64<<10, func(line []byte) bool {

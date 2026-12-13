@@ -45,6 +45,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/alert"
+	"hnc.io/dpid/tzlocal"
 )
 
 const (
@@ -322,8 +323,8 @@ func quotaVerdictOf(q *quotaPolicy, exceeded bool) quotaVerdict {
 	return v
 }
 
-func daysIn(y int, m time.Month, loc *time.Location) int {
-	return time.Date(y, m+1, 0, 0, 0, 0, 0, loc).Day()
+func daysIn(y int, m time.Month) int {
+	return time.Date(y, m+1, 0, 0, 0, 0, 0, time.UTC).Day()
 }
 
 // billingPeriodStart 当前计费月起点(本地零点)。billingDay 超出当月天数取月末。
@@ -334,26 +335,26 @@ func billingPeriodStart(now time.Time, billingDay int) time.Time {
 	loc := now.Location()
 	y, m := now.Year(), now.Month()
 	d := billingDay
-	if n := daysIn(y, m, loc); d > n {
+	if n := daysIn(y, m); d > n {
 		d = n
 	}
-	start := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	start := tzlocal.DateStart(y, m, d, loc)
 	if now.Before(start) {
 		py, pm := y, m-1
 		if pm < time.January {
 			py, pm = y-1, time.December
 		}
 		d = billingDay
-		if n := daysIn(py, pm, loc); d > n {
+		if n := daysIn(py, pm); d > n {
 			d = n
 		}
-		start = time.Date(py, pm, d, 0, 0, 0, 0, loc)
+		start = tzlocal.DateStart(py, pm, d, loc)
 	}
 	return start
 }
 
 func dayStart(now time.Time) time.Time {
-	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	return localDayStart(now)
 }
 
 func limitSkipMAC(mac string) bool { return strings.HasPrefix(strings.ToLower(mac), limitSimPrefix) }
