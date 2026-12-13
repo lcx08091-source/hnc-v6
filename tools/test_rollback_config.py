@@ -651,6 +651,67 @@ esac
         print("PASS fallback-ownership")
 
 
+def retire_scenario():
+    """Exercise the actual retirement plan with fake /proc files and a logging signal stub."""
+    with tempfile.TemporaryDirectory() as root:
+        home, procs, stage = (Path(root) / x for x in ("home", "proc", "stage"))
+        procs.mkdir()
+        stage.mkdir()
+        roles = ("bin/hnc_watchdog", "bin/hnc_launcher", "bin/hnc_dpid", "bin/hotspotd", "daemon/hnc_httpd/hnc_httpd")
+        plan = []
+
+        def identity(file):
+            info = file.stat()
+            return f"{info.st_dev}:{info.st_ino}"
+
+        for i, rel in enumerate(roles):
+            current = home / rel
+            old = home / (rel + " (deleted)")
+            current.parent.mkdir(exist_ok=True, parents=True)
+            old.write_text("previous")
+            current.write_text("current")
+            plan.append(f"{i+1} {rel} {identity(old)} {identity(current)} {identity(old)}\n")
+            # Fixtures use values above Linux pid_max. All signals go to the stub below.
+            pid = 900000001 + i
+            proc = procs / str(pid)
+            proc.mkdir()
+            (proc / "comm").write_text(current.name + "\n")
+            (proc / "cmdline").write_bytes((str(current) if i != 4 else "unknown").encode() + b"\0")
+            (proc / "exe").symlink_to(current if i == 3 else old)
+            prefix = f"{pid} ({current.name}) S " + "0 " * 18
+            (proc / "stat").write_text(prefix + "123 0\n")
+            (proc / "reused").write_text(prefix + "999 0\n")
+        (stage / "committed").write_text("".join(reversed(plan)))
+        actions = Path(root) / "signals"
+        stub = """
+sleep() { :; }
+kill() {
+    printf '%s\\n' "$*" >> "$SIGNALS"
+    case "$*" in
+        900000001) : ;;
+        900000002) cp "$FAKE/900000002/reused" "$FAKE/900000002/stat" ;;
+        900000003) mv "$FAKE/900000003" "$FAKE/exited" ;;
+        "-9 900000001") mv "$FAKE/900000001" "$FAKE/stopped" ;;
+        *) return 1 ;;
+    esac
+}
+"""
+        body = SYNC.read_text()
+        begin = body.index("_previous_matches() {")
+        end = body.index("_retire_previous() {", begin)
+        extracted = body[begin:end]
+        assert "/proc/" not in extracted
+        command = stub + extracted + '\n_retire_plan "$FAKE"\n'
+        env = dict(os.environ, HNC_TEST_MODE="1", HNC_DIR=str(home), FAKE=str(procs),
+                   STAGE=str(stage), SIGNALS=str(actions))
+        result = subprocess.run(["sh", "-c", command], env=env, capture_output=True, timeout=5)
+        assert result.returncode == 0, result
+        assert actions.read_text().splitlines() == ["900000001", "-9 900000001", "900000002", "900000003"]
+        assert b"identity changed" in result.stdout and b"no signal sent" in result.stdout
+        assert (procs / "900000004").exists() and (procs / "900000005").exists()
+        print("PASS retire-owned-generation")
+
+
 def main():
     if not __debug__ or len(sys.argv) != 2 or not SCRIPT.is_file():
         raise SystemExit("Run from the repository root with a Linux hnc_httpd binary and assertions enabled")
@@ -668,6 +729,7 @@ def main():
     for case in SYNC_CASES:
         runtime_scenario(case)
     fallback_scenario()
+    retire_scenario()
     print(f"elapsed_s {time.monotonic()-start:.3f}")
 
 
