@@ -3,6 +3,7 @@
 # tc_restore_plan.sh IFACE [MID] 输出 TC 重放计划或指定槽的唯一 MAC。
 # tc_restore_plan.sh IFACE --firewall [SNAPSHOT_DIR] 仅列出需持有的 MARK 与黑名单。
 # tc_restore_plan.sh IFACE --clients [SNAPSHOT_DIR] 输出规则与当前设备并集
+# tc_restore_plan.sh - --whitelist 仅读取配置，输出模式和可授权的非模拟 MAC。
 # tc_restore_plan.sh - --slots 仅取配置，不读取地址表，供离线保存使用。
 # client mac ipv4|- online mid down enabled delay_or_sqm app_qos present
 # present=1 且 online=0 是明确拒绝，present=0 时仍可查实时 IPv6 邻居。
@@ -69,7 +70,7 @@ if [ -z "$lookup" ] || [ "$lookup" = --clients ]; then
         : > "$tmp/flat"
     fi
 fi
-if [ "$lookup" != --clients ] && [ "$lookup" != --slots ] && ! missing "$data/app_limits.flat"; then
+if [ "$lookup" != --clients ] && [ "$lookup" != --slots ] && [ "$lookup" != --whitelist ] && ! missing "$data/app_limits.flat"; then
     snapshot "$data/app_limits.flat" "$tmp/apps" 1048576
 fi
 sh "$base/bin/json_guard.sh" "$tmp/rules" >/dev/null
@@ -139,7 +140,16 @@ function object(kind,m,    k,n,v,key) {
         key=kind SUBSEP m SUBSEP k
         if (seen[key]++) bad()
         if (kind=="root" && k=="devices") object("rules","")
-        else if (kind=="root" && k=="blacklist") blacklist()
+        else if (kind=="root" && k=="blacklist" && lookup!="--whitelist") blacklist()
+        else if (lookup=="--whitelist" && kind=="root" && k=="whitelist_mode") {
+            v=value()
+            if (v=="true" || v=="1") wlmode=1
+            else if (v!="false" && v!="0") bad()
+        } else if (lookup=="--whitelist" && kind=="rule" && k=="whitelist") {
+            # 只有直接的 JSON true 才能授予权限，字符串和嵌套字段不得生效。
+            if (ch()=="t") allow[m]=1
+            value()
+        }
         else if (kind=="rules" || kind=="live") {
             n=tolower(k)
             if (!macok(n) || used[kind,n]++) bad()
@@ -251,6 +261,14 @@ FILENAME==ARGV[3] && NF && $1!~/^#/ {
 }
 END {
     parse(config,"root")
+    if (lookup=="--whitelist") {
+        print wlmode ? "true" : "false"
+        if (wlmode) for (i=1;i<=count;i++) {
+            m=order[i]
+            if (allow[m] && m!~/^02:5e:00:/ && m!="00:00:00:00:00:00" && m!="ff:ff:ff:ff:ff:ff") print m
+        }
+        exit 0
+    }
     for (i=1;i<=count;i++) {
         m=order[i]; mid=rule[m,"mark_id"]
         if (mid~/^[1-9][0-9]?$/) { owners[mid]++; byid[mid]=m }
