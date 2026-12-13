@@ -233,83 +233,6 @@ sqm_preferred_leaf() {
 # Android 16 系统 tc 不接受 qdisc show ... parent，部分 ROM 也不接受
 # class show ... classid。完整读取后按字段精确匹配，避免把 1:50 认成 1:5。
 # 读取失败必须和「命令成功但设备没有该队列」分开。
-tc_valid_iface() {
-    case "$1" in ''|[-.]*|*..*|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
-    [ "${#1}" -le 32 ]
-}
-
-tc_ifindex() {
-    local dev=$1 idx
-    tc_valid_iface "$dev" || return 1
-    IFS= read -r idx 2>/dev/null < "${HNC_SYS_NET:-/sys/class/net}/$dev/ifindex" || return 1
-    case "$idx" in ''|0*|*[!0-9]*) return 1 ;; esac
-    printf '%s\n' "$idx"
-}
-
-tc_dump_dev() {
-    local kind=$1 dev=$2 dump
-    tc_valid_iface "$dev" || return 2
-    if ! dump=$(tc "$kind" show dev "$dev" 2>&1); then
-        case "$dump" in
-            *"Cannot find device"*|*"No such device"*|*"does not exist"*) return 0 ;;
-        esac
-        log_error "tc $kind show dev $dev failed"
-        return 2
-    fi
-    printf '%s\n' "$dump"
-}
-
-tc_leaf() {
-    local dump
-    dump=$(tc_dump_dev qdisc "$1") || return 2
-    printf '%s\n' "$dump" | awk -v p="1:$2" '
-        $1=="qdisc" {for(i=3;i<NF;i++) if($i=="parent" && $(i+1)==p){print;exit}}'
-}
-
-tc_class_line() {
-    local dump
-    dump=$(tc_dump_dev class "$1") || return 2
-    printf '%s\n' "$dump" | awk -v cid="1:$2" '$1=="class" && $2=="htb" && $3==cid {print;exit}'
-}
-
-tc_class_rate() {
-    local line
-    line=$(tc_class_line "$1" "$2") || return 2
-    printf '%s\n' "$line" | awk '{for(i=4;i<NF;i++) if($i=="rate"){print $(i+1);exit}}'
-}
-
-# 根队列可以由 ROM 预先安装。只允许同一代网卡上有创建记录的 HNC 根被重调或删除。
-tc_root_marker() {
-    local dev=$1 idx run="$HNC_DIR/run"
-    idx=$(tc_ifindex "$dev") || return 1
-    if [ "$dev" = "$IFB_IFACE" ]; then
-        [ "$(cat "$run/tc_ifb_root_$dev" 2>/dev/null)" = "$idx" ] || return 1
-        echo root
-    elif [ "$(cat "$run/tc_ifindex_$dev" 2>/dev/null)" = "$idx" ]; then
-        if [ "$(cat "$run/tc_root_owned_$dev" 2>/dev/null)" = "$dev" ]; then
-            echo root
-        else
-            case "$(cat "$run/tc_mq_child_$dev" 2>/dev/null)" in
-                "$dev parent=:1"|"$dev parent=0:1") echo mq ;;
-                *) return 1 ;;
-            esac
-        fi
-    else
-        return 1
-    fi
-}
-
-tc_htb_owned() {
-    local dev=$1 kind dump
-    kind=$(tc_root_marker "$dev") || return 1
-    dump=$(tc_dump_dev qdisc "$dev") || return 1
-    case "$kind" in
-        root) printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: root( |$)' || return 1 ;;
-        mq) printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: parent 0?:1( |$)' || return 1 ;;
-    esac
-    class_exists "$dev" 1
-}
-
 tc_ingress_dump() {
     local dev=$1 dump ok=0
     tc_valid_iface "$dev" || return 2
@@ -949,12 +872,6 @@ tc_filter_u32_src() {
 # ═══════════════════════════════════════════════════════════════
 
 # 查询 class 是否存在
-class_exists() {
-    local line
-    line=$(tc_class_line "$1" "$2") || return 2
-    [ -n "$line" ]
-}
-
 leaf_has_netem() {
     [ "$(leaf_qdisc_kind_exact "$1" "$2")" = netem ]
 }
