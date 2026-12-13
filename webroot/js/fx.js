@@ -753,8 +753,26 @@ function wrapHyaliteHandle(el, rawHandle) {
   };
 }
 
-var hyaliteRequested = false;
-function rebindHyaliteTargets(g, forceRefresh) {
+// HTTP 索引才有占位符。重试保留内容版本，独立地址避免再次等同一条挂起的请求。
+function loadOptionalAsset(stub, attempt, ready, done) {
+  var el = document.createElement('script'), timer;
+  function finish(reason) {
+    if (!el) return;
+    clearTimeout(timer);
+    el.onload = el.onerror = null;
+    if (reason) el.remove();
+    el = null;
+    done(reason);
+  }
+  el.src = stub.getAttribute('data-hnc-src') + (attempt ? '&retry=' + attempt : '');
+  el.onload = function () { finish(ready() ? '' : '加载不完整'); };
+  el.onerror = function () { finish('加载失败'); };
+  timer = setTimeout(function () { finish('加载超时'); }, 12000);
+  document.head.appendChild(el);
+}
+
+var hyaliteRequested = false, hyaliteAttempts = 0;
+function rebindHyaliteTargets(g, forceRefresh, retry) {
   pruneDisconnectedHyalite();
   var isLow = !!(S.lowfx || (typeof PERF !== 'undefined' && PERF.low));
   if (S.style !== 'liquid' || S.glassMode === 'frosted' || isLow) {
@@ -763,12 +781,13 @@ function rebindHyaliteTargets(g, forceRefresh) {
   }
   if (!window.Hyalite) {
     var placeholder = document.querySelector('script[data-hnc-src^="hyalite.js?"]');
-    if (placeholder && !hyaliteRequested) {
+    // 首次失败后只在重新连接、切页或主动切换外观时重试，重绘和动画帧不触发下载。
+    if (placeholder && !hyaliteRequested && (!hyaliteAttempts || retry)) {
       hyaliteRequested = true;
-      var script = document.createElement('script');
-      script.src = placeholder.getAttribute('data-hnc-src');
-      script.onload = function () { rebindHyaliteTargets(null, false); };
-      document.head.appendChild(script);
+      loadOptionalAsset(placeholder, hyaliteAttempts++, function () { return !!window.Hyalite; }, function (error) {
+        hyaliteRequested = false;
+        if (!error) rebindHyaliteTargets(null, false);
+      });
     }
     return;
   }
@@ -832,7 +851,7 @@ function rebindHyaliteTargets(g, forceRefresh) {
 function refreshHyaliteTargets() { rebindHyaliteTargets(null, true); }
 function syncHyaliteTint(g) { rebindHyaliteTargets(g, false); }
 function initLiquidGlass() { rebindHyaliteTargets(null, false); }
-function liquidGlass() { rebindHyaliteTargets(null, false); }
+function liquidGlass() { rebindHyaliteTargets(null, false, true); }
 
 /* 大标题滚动插值 —— --lt 大标题淡出缩小, --st 顶栏小标题浮现, --hp 顶栏毛玻璃出现 (严守 v530_frontend.js nav_solid 单测契约) */
 var NAV_T = { devices: '设备', apps: '应用', vector: '智能护航', stats: '分析', settings: '设置' }, navRaf = 0;

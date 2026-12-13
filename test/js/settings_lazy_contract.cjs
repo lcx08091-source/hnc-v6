@@ -43,6 +43,161 @@ func TestWebUISettingsLazyContract(t *testing.T) {
 }
 `;
 
+function apiFixture(f) {
+  if (f === '/api/devices') return {devices:[],devices_available:true,rules_available:true,hotspot_active:false};
+  if (f === '/api/live') return {hotspot_active:false,online:0,total:0,rx_bps:0,tx_bps:0};
+  return {};
+}
+
+// 玻璃与护航使用真实 Chromium 脚本节点和加载时序。静态文件仍经 Go handler，业务响应及断网受控。
+async function optionalAssets(page, root, call) {
+  const origin = 'http://optional.invalid', vector = '/js/vector_v6.js', glass = '/hyalite.js';
+  const gets = { [vector]:[], [glass]:[] }, errors = [];
+  let release, resumePreheat, offline = false;
+  const old = new Promise(resolve => { release = resolve; });
+  const hold = () => new Promise(resolve => { resumePreheat = resolve; });
+  let preheat = hold();
+  await page.goto('about:blank');
+  await page.unrouteAll({behavior:'wait'});
+  page.on('pageerror', e => errors.push(e.message));
+  await page.route('**/*', async route => {
+    const u = new URL(route.request().url()), f = u.pathname;
+    if (u.origin !== origin) { errors.push(u.origin); return route.abort(); }
+    if (f.startsWith('/api/')) return offline ? route.abort('internetdisconnected') : route.fulfill({json:apiFixture(f)});
+    if (f !== '/' && !/^\/(css\/|js\/|hyalite\.js)/.test(f)) return route.abort();
+    if (gets[f]) {
+      const attempt = gets[f].push(u.search);
+      if (f === glass && attempt === 1) return route.fulfill({status:503});
+      if ((f === glass && attempt === 2) || (f === vector && attempt === 1)) await old;
+      if (f === vector && attempt >= 3) await preheat;
+    }
+    const asset = await call(f + u.search, {root});
+    await route.fulfill({body:Buffer.from(asset.body, 'base64'), status:asset.code, contentType:asset.mime});
+  });
+  await page.addInitScript(() => {
+    if (location.hostname !== 'optional.invalid') return;
+    localStorage.setItem('hnc6.style','liquid');
+    localStorage.setItem('hnc6.lg_variant','prism');
+    localStorage.setItem('hnc6.glass_mode','liquid');
+  });
+  const go = name => page.evaluate(name => window.__hnc6.go(name), name);
+  const privacy = page.locator('#v6-nav-btn'), hero = page.locator('#p-vector #v6-hero-mount');
+  const retry = page.locator('#vector-script-retry');
+  const warm = () => page.waitForFunction(() => !!document.querySelector('script[src^="js/vector_v6.js?"]'));
+  try {
+    await page.goto(origin + '/', {waitUntil:'domcontentloaded'});
+    await warm();
+    await go('settings');
+    await page.locator('#p-settings [data-seg="set-lv"]').waitFor();
+    // remove() 不保证取消下载。等真实 load 事件确认旧 JS 最终也执行了。
+    await page.evaluate(() => {
+      window.lateAssets = [];
+      for (const src of ['js/vector_v6.js', 'hyalite.js']) {
+        const el = document.querySelector('script[src^="' + src + '?"]');
+        el.addEventListener('load', () => window.lateAssets.push(src), {once:true});
+      }
+    });
+    offline = true;
+    await page.evaluate(() => window.__hnc6.boot(true));
+    assert.equal(await page.evaluate(() => window.__hnc6.S.connected), false);
+    offline = false;
+    await page.evaluate(() => window.__hnc6.boot(true));
+    await page.waitForFunction(() => window.__hnc6.S.connected && window.__hnc6.S.booted);
+    await page.locator('#p-settings [data-seg="set-lv"]').waitFor();
+    await privacy.tap();
+    await retry.waitFor({timeout:17000});
+    assert.match(await page.locator('#p-vector').innerText(),/加载超时/);
+    assert.equal(gets[vector].length,1);
+    assert.equal(gets[glass].length,2);
+    await retry.tap();
+    await hero.waitFor();
+    await page.waitForFunction(() => window.HNCVectorV6.V6.subtab === 'privacy');
+    await page.evaluate(() => window.__hnc6.setLgVariant('prism'));
+    await page.waitForFunction(() => window.Hyalite && document.querySelector('#tabbar > .tabbar-bg').__lgSig);
+    const health = page.locator('#p-vector [data-v6-act="toggle-health"]');
+    await health.tap();
+    await page.waitForFunction(() => window.HNCVectorV6.V6.healthOpen);
+    await page.evaluate(() => {
+      window.savedVector = window.HNCVectorV6;
+      window.savedState = window.HNCVectorV6.V6;
+      window.savedGlass = window.Hyalite;
+    });
+    release();
+    await page.waitForFunction(() => window.lateAssets.length === 2);
+    assert(await page.evaluate(() => window.savedVector === window.HNCVectorV6 &&
+      window.savedState === window.HNCVectorV6.V6 && window.savedState.healthOpen && window.savedGlass === window.Hyalite));
+    await health.tap();
+    await page.waitForFunction(() => !window.HNCVectorV6.V6.healthOpen);
+    assert.equal(gets[vector].length,2);
+    assert.equal(gets[glass].length,3);
+    for (const attempts of Object.values(gets)) {
+      assert.match(attempts[0],/^\?v=[a-f0-9]{64}$/);
+      attempts.slice(1).forEach((value,i) => assert.equal(value,attempts[0] + '&retry=' + (i + 1)));
+    }
+    // 恢复到设备页，恰在首次触摸隐私入口时完成预热。不能留下空白页或跳到默认子页。
+    await go('devices');
+    await page.evaluate(() => localStorage.removeItem('hnc6.v6_subtab'));
+    await page.reload({waitUntil:'domcontentloaded'});
+    await warm();
+    await privacy.tap();
+    resumePreheat();
+    await hero.waitFor();
+    await page.waitForFunction(() => window.HNCVectorV6.V6.subtab === 'privacy');
+    assert.equal(gets[vector].length,3);
+    // 预热在离开之后完成，返回时必须替换旧占位，并且后点的本机守护优先。
+    await go('devices');
+    preheat = hold();
+    await page.reload({waitUntil:'domcontentloaded'});
+    await warm();
+    await privacy.tap();
+    await page.locator('#p-vector [data-vector-placeholder]').waitFor();
+    await go('apps');
+    resumePreheat();
+    await page.waitForFunction(() => !!window.HNCVectorV6);
+    await page.locator('#p-apps [data-apps-host-jump="live"]:visible').first().tap();
+    await hero.waitFor();
+    await page.locator('#p-vector #v6-host-list-card').waitFor();
+    assert(await page.evaluate(() => !window.__pendingV6Subtab && window.HNCVectorV6.V6.subtab === 'host'));
+    assert.equal(gets[vector].length,4);
+    assert.deepEqual(errors,[]);
+    console.log('通过 · 断开重连、动效 503、护航和动效挂起、真实超时、手动重试、旧脚本迟到、触控入口');
+  } finally { release(); resumePreheat(); }
+}
+
+async function localEntry(page, root) {
+  // 直接使用未重写的索引及相对路径，检查管理器入口的脚本顺序，不模拟 file: 权限或 KSU。
+  const origin = 'http://bundled.invalid';
+  const issues = [];
+  await page.goto('about:blank');
+  await page.unrouteAll({behavior:'wait'});
+  page.on('pageerror', e => issues.push(e.message));
+  await page.route('**/*', r => {
+    const url = new URL(r.request().url()), f = url.pathname;
+    if (url.origin !== origin) { issues.push(url.origin); return r.abort(); }
+    if (f.startsWith('/api/')) return r.fulfill({json:apiFixture(f)});
+    if (!/^\/(index\.html|hyalite\.js|js\/[\w.-]+\.js|css\/[\w.-]+\.css)$/.test(f)) return r.abort();
+    return r.fulfill({path:path.join(root,f)});
+  });
+  await page.addInitScript(() => {
+    document.addEventListener('load', e => {
+      if (e.target.tagName === 'SCRIPT' && e.target.src.endsWith('/js/main.js')) {
+        window.syncAssets = !!(window.HNCSettingsPanel && window.HNCVectorV6 && window.Hyalite);
+      }
+    }, true);
+  });
+  await page.goto(origin + '/index.html', {waitUntil:'domcontentloaded'});
+  assert.equal(await page.evaluate(() => window.syncAssets),true);
+  assert.equal(await page.locator('script[data-hnc-src]').count(),0);
+  await page.waitForFunction(() => window.__hnc6.S.booted);
+  await page.evaluate(() => window.__hnc6.go('settings'));
+  await page.locator('#p-settings [data-seg="set-lv"] [data-v="diag"]').tap();
+  await page.locator('#v6-nav-btn').tap();
+  await page.waitForFunction(() => window.HNCVectorV6.V6.subtab === 'privacy');
+  await page.locator('#p-vector #v6-hero-mount').waitFor();
+  assert.deepEqual(issues,[]);
+  console.log('通过 · 原始索引同步加载设置、护航、动效和切页（受控响应，未验证 file: 权限）');
+}
+
 const verify = async (page, _html, call) => {
   const origin = 'http://hnc.invalid', root = path.resolve(process.env.HNC_TEST_WEBROOT || path.join(__dirname, '../../webroot'));
   const issues = [], external = [], calls = [];
@@ -58,9 +213,7 @@ const verify = async (page, _html, call) => {
     const f = url.pathname;
     if (f.startsWith('/api/')) {
       calls.push(f);
-      if (f === '/api/devices') return route.fulfill({json:{devices:[],devices_available:true,rules_available:true,hotspot_active:false}});
-      if (f === '/api/live') return route.fulfill({json:{hotspot_active:false,online:0,total:0,rx_bps:0,tx_bps:0}});
-      return route.fulfill({json:{}});
+      return route.fulfill({json:apiFixture(f)});
     }
     if (f !== '/' && !/^\/(css\/|js\/|hyalite\.js)/.test(f)) return route.abort();
     const asset = await call(f + url.search,{root});
@@ -152,5 +305,7 @@ const verify = async (page, _html, call) => {
     assert.deepEqual(issues,[]);
     console.log('通过 · HTTP 索引、按需加载、传输中断、真实 12 秒超时、快速切页、重试、刷新恢复');
   } finally { late(); }
+  await optionalAssets(page, root, call);
+  await localEntry(page, root);
 };
 runContract('SettingsLazy', source, verify).catch(err => { console.error(err); process.exitCode = 1; });

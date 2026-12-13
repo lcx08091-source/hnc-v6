@@ -4,25 +4,28 @@
 /* ═════════════════════ 页面切换(方向感知 + 弹簧) ═════════════════════ */
 var ORDER = ['devices', 'apps', 'vector', 'stats', 'settings'];
 var vectorPlaceholder = document.querySelector('script[data-hnc-src^="js/vector_v6.js?"]');
-var vectorLoad = null;
-
+var vectorLoad = null, vectorAttempts = 0, vectorError = '', vectorReady = !vectorPlaceholder;
+function renderVectorPending() {
+  if (S.page !== 'vector' || hncControlBlocked()) return;
+  $('#p-vector').innerHTML = '<div class="wrap" data-vector-placeholder><div class="note" role="status">' +
+    (vectorError ? esc(vectorError) : '正在加载智能护航…') + '</div>' +
+    (vectorError ? '<button type="button" class="btn wide" id="vector-script-retry">重新加载护航</button>' : '') + '</div>';
+  var retry = $('#vector-script-retry');
+  if (retry) retry.onclick = function () { onEnter('vector'); };
+}
 function ensureVectorScript() {
-  if (!vectorPlaceholder || window.HNCVectorV6) return Promise.resolve();
+  if (vectorReady) return Promise.resolve();
   if (vectorLoad) return vectorLoad;
+  vectorError = '';
+  renderVectorPending();
   vectorLoad = new Promise(function (resolve, reject) {
-    var script = document.createElement('script');
-    script.src = vectorPlaceholder.getAttribute('data-hnc-src');
-    function failed() {
-      script.remove();
-      reject(new Error('智能护航资源加载失败，点标签重试'));
-    }
-    script.onerror = failed;
-    script.onload = function () {
-      if (!window.HNCVectorV6) { failed(); return; }
-      resolve();
-    };
-    document.head.appendChild(script);
+    if (window.HNCVectorV6) { resolve(); return; }
+    loadOptionalAsset(vectorPlaceholder, vectorAttempts++, function () { return !!window.HNCVectorV6; }, function (error) {
+      if (error) reject(new Error('智能护航资源' + error + '，请检查连接后重试。'));
+      else resolve();
+    });
   }).then(function () {
+    vectorReady = true;
     if (S.pendingVectorSync) {
       var snapshot = S.pendingVectorSync;
       delete S.pendingVectorSync;
@@ -30,9 +33,16 @@ function ensureVectorScript() {
     }
     if (S.booted) v6BootInit();
     if (S.page === 'devices') v6RefreshDevicesBannerDom();
-  }).catch(function (error) {
+    // 预热可能在切页后、延迟的 onEnter 之前完成。只从加载任务本身挂载一次。
+    if (S.page === 'vector' && !hncControlBlocked()) {
+      clearTimeout(enterT);
+      RENDER.vector(false);
+      onEnter('vector');
+    }
+  }, function (error) {
     vectorLoad = null;
-    throw error;
+    vectorError = errText(error);
+    renderVectorPending();
   });
   return vectorLoad;
 }
@@ -40,7 +50,10 @@ function ensureVectorScript() {
 var RENDER = {
   devices: renderDevices,
   apps: renderApps,
-  vector: function (anim1) { if (typeof renderVectorPage === 'function') renderVectorPage(anim1); },
+  vector: function (anim1) {
+    if (!vectorReady) renderVectorPending();
+    else if (typeof renderVectorPage === 'function') renderVectorPage(anim1);
+  },
   stats: renderStats,
   settings: renderSettings
 };
@@ -52,12 +65,7 @@ function onEnter(name) {
   if (name === 'devices') { paintHero(true); loadOnlineHours(); loadUsage(); if (typeof v6RefreshSummarySilent === 'function') v6RefreshSummarySilent(); syncPrismPage(); }
   if (name === 'apps') loadApps().then(function () { if (S.page === 'apps') { renderApps(false); syncPrismPage(); } });
   if (name === 'vector') {
-    if (vectorPlaceholder && !window.HNCVectorV6) {
-      ensureVectorScript().then(function () {
-        if (S.page === 'vector') { RENDER.vector(false); onEnter('vector'); }
-      }).catch(function (err) { if (S.page === 'vector') toast(errText(err), 'err'); });
-      return;
-    }
+    if (!vectorReady) { ensureVectorScript(); return; }
     if (typeof onEnterVectorPage === 'function') onEnterVectorPage();
     syncPrismPage();
   }
@@ -84,7 +92,7 @@ function go(name) {
   if (ORDER.indexOf(name) < 0) return;
   markTabBtn(name);
   if (name === S.page) {
-    if (name === 'vector' && vectorPlaceholder && !window.HNCVectorV6) onEnter(name);
+    if (name === 'vector' && !vectorReady) onEnter(name);
     if (name === 'settings' && !window.HNCSettingsPanel) requestSettingsPanel();
     $('#p-' + name).scrollTo({ top: 0, behavior: motionOn() ? 'smooth' : 'auto' });
     syncTab(name);
@@ -92,17 +100,20 @@ function go(name) {
     scheduleWpSceneSync();
     return;
   }
+  // 导航离开时取消尚未消费的深链，否则晚到的旧请求会抢回用户新选的子页。
+  if (S.page === 'vector' && window.__pendingV6Subtab) window.__pendingV6Subtab = null;
   var from = $('#p-' + S.page), to = $('#p-' + name);
   S.page = name; closeDD(); syncTab(name); LS.set('hnc6.page', name); navSync();
   to.classList.add('on'); from.classList.remove('on');
-  if (!to.firstElementChild || (name === 'settings' && to.querySelector('[data-settings-placeholder]'))) {
+  if (!to.firstElementChild || (name === 'settings' && to.querySelector('[data-settings-placeholder]')) ||
+      (name === 'vector' && to.querySelector('[data-vector-placeholder]'))) {
     RENDER[name](false);
   } else {
     placeSegs(to);
   }
   if (name === 'apps' && typeof paintAppsDot === 'function') paintAppsDot();
   if (S.style === 'liquid' && S.lgVariant === 'prism' && typeof rebindHyaliteTargets === 'function') {
-    rebindHyaliteTargets();
+    rebindHyaliteTargets(null, false, true);
   }
   scheduleWpSceneSync();
   // v5.35 升级: 严禁对 .page 本身施加位移或半透明组隔离(彻底保护子层 .glass backdrop-filter 采样根与零水平漂移)
@@ -1691,7 +1702,7 @@ function setLgVariant(rawVal) {
   if (vd && varDesc) vd.textContent = varDesc;
   syncLookCardSub();
   if (v !== 'prism' && _prismDirtyEls.length) clearPrismInlineVars();
-  if (typeof rebindHyaliteTargets === 'function') rebindHyaliteTargets();
+  if (typeof rebindHyaliteTargets === 'function') rebindHyaliteTargets(null, false, true);
   scheduleWpSceneSync();
   if (typeof haptic === 'function') haptic(6);
 }
@@ -1763,7 +1774,7 @@ function revealApply(fn, x, y) {
 function isDark() { var a = document.documentElement.getAttribute('data-theme'); return a === 'dark' || (a !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches); }
 $('#theme-btn').addEventListener('click', function (e) { setTheme(isDark() ? 'light' : 'dark', e.clientX, e.clientY); });
 $('#bell').addEventListener('click', openAlerts);
-var v6NavBtnEl = $('#v6-nav-btn'); if (v6NavBtnEl) v6NavBtnEl.addEventListener('click', function () { if (typeof closeSheet === 'function' && $('#sheet') && $('#sheet').classList.contains('show')) closeSheet(0); if (typeof closeScalpelDrawer === 'function') closeScalpelDrawer(); if (typeof v6FocusPrivacyPanel === 'function') v6FocusPrivacyPanel(); else if (S.page !== 'vector') go('vector'); });
+var v6NavBtnEl = $('#v6-nav-btn'); if (v6NavBtnEl) v6NavBtnEl.addEventListener('click', function () { if (typeof closeSheet === 'function' && $('#sheet') && $('#sheet').classList.contains('show')) closeSheet(0); if (typeof closeScalpelDrawer === 'function') closeScalpelDrawer(); if (typeof v6FocusPrivacyPanel === 'function') v6FocusPrivacyPanel(); else window.openV6Subtab('privacy'); });
 var sigPillEl = $('#sig-pill'); if (sigPillEl) sigPillEl.addEventListener('click', signalSheet);
 
 /* ═════════════════════ 事件委托 ═════════════════════ */
@@ -2752,6 +2763,7 @@ function boot(retry) {
     if (hncControlBlocked()) return;
     S.booted = true; S.bootErr = '';
     $('#mode-pill').hidden = false; $('#mode-pill').textContent = IS_LOCAL ? '本机' : '远程';
+    if (typeof rebindHyaliteTargets === 'function' && !window.Hyalite) rebindHyaliteTargets(null, false, true);
     RENDER[S.page](!retry); onEnter(S.page);
     setTimeout(function () {
       ORDER.forEach(function (pName, idx) {
@@ -2768,7 +2780,7 @@ function boot(retry) {
     if (typeof v6BootInit === 'function') v6BootInit();
     else if (vectorPlaceholder && S.page !== 'vector') {
       setTimeout(function () {
-        ensureVectorScript().catch(function () { /* 打开护航页时可再次加载。 */ });
+        if (!vectorError) ensureVectorScript();
       }, 1200);
     }
     loadEncdns().then(function (e) { if (e) S.devices.forEach(function (x) { if (S.open[x.mac] || S.sel === x.mac) refreshCard(x.mac); }); });   // 设备卡的按设备加密 DNS
