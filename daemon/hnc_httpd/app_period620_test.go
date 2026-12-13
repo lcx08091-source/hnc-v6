@@ -530,3 +530,137 @@ func TestAppPeriod620MalformedCells(t *testing.T) {
 		}
 	}
 }
+
+func TestAppPeriod620HourCollision(t *testing.T) {
+	for _, field := range []string{"hours", "active"} {
+		for _, alias := range []string{"+0", "00"} {
+			t.Run(field+"_"+alias, func(t *testing.T) {
+				dir, s := period620Setup(t)
+				period620Set(t, s)
+				now := time.Now()
+				d := newDay(now.Format("20060102"))
+				key := period620Dev + "|douyin"
+				d.Hours["0"] = map[string][2]uint64{key: {100, 200}}
+				d.Active = map[string]map[string]uint32{"0": {key: 35}}
+				if field == "hours" {
+					d.Hours[alias] = d.Hours["0"]
+				} else {
+					d.Active[alias] = d.Active["0"]
+				}
+				raw, err := json.Marshal(d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				path := appUsagePath(dir, d.Date)
+				writeFileT(t, path, string(raw))
+				s.connBlockRefresh()
+				u := period620Get(t, s, "app_usage")
+				a := period620Get(t, s, "app_time?mac="+period620Dev)
+				if u["history_reason"] != "invalid_day" || a["history_reason"] != "invalid_day" || period620Blocked(dir) {
+					t.Errorf("同一小时记账两次 up=%v active=%v，误封=%v", u["total_up"], a["total_active_sec"], period620Blocked(dir))
+				}
+				if saveAppUsageDay(dir, newDay(d.Date)) == nil || readFileStr(path) != string(raw) {
+					t.Error("原始冲突数据被覆盖")
+				}
+			})
+		}
+	}
+}
+
+func TestAppPeriod620LegacyHourAppend(t *testing.T) {
+	dir, s := period620Setup(t)
+	now := dayStart(time.Now())
+	key := period620Dev + "|douyin"
+	d := newDay(now.Format("20060102"))
+	d.Hours["00"] = map[string][2]uint64{key: {5, 6}}
+	d.Active = map[string]map[string]uint32{"00": {key: 35}}
+	if err := saveAppUsageDay(dir, d); err != nil {
+		t.Fatal(err)
+	}
+	d = loadAppUsageDay(dir, d.Date)
+	if d == nil {
+		t.Fatal("单个补零小时的旧日表被拒绝")
+	}
+	appUsageRecord(d, []appUsageDelta{{Src: "192.168.43.10", Dst: "1.1.1.1", Up: 1000, Dn: 20000}},
+		map[string]string{"192.168.43.10": period620Dev}, map[string]ipApp{},
+		map[string]ipName{"1.1.1.1": {Name: "v26.douyinvod.com", App: "douyin", AppName: "抖音", Category: "video"}}, now, 10)
+	if err := saveAppUsageDay(dir, d); err != nil {
+		t.Fatal(err)
+	}
+	d = loadAppUsageDay(dir, d.Date)
+	if d == nil || len(d.Hours) != 1 || len(d.Active) != 1 || d.Hours["00"][key] != [2]uint64{1005, 20006} || d.Active["00"][key] != 45 {
+		t.Fatalf("补零旧表被写成重复小时或格式变更 %+v", d)
+	}
+	r := period620Get(t, s, "app_time?mac="+period620Dev)
+	if r["history_status"] != "available" || r["total_active_sec"] != float64(45) {
+		t.Fatalf("旧小时记账错误 %v %v", r["history_status"], r["total_active_sec"])
+	}
+}
+
+func TestAppPeriod620InvalidWrite(t *testing.T) {
+	for _, action := range []string{"flush", "save"} {
+		t.Run(action, func(t *testing.T) {
+			dir, s := period620Setup(t)
+			now := time.Now()
+			d := period620Day(now, period620Dev)
+			path := appUsagePath(dir, d.Date)
+			if err := saveAppUsageDay(dir, d); err != nil {
+				t.Fatal(err)
+			}
+			before := readFileStr(path)
+			d.Active["8"][period620Dev+"|douyin"] = 86401
+			switch action {
+			case "save":
+				if saveAppUsageDay(dir, d) == nil {
+					t.Error("写入了无法读回的非法时长")
+				}
+			case "flush":
+				appUsage.mu.Lock()
+				appUsage.day, appUsage.dirty = d, true
+				appUsage.mu.Unlock()
+				s.appUsageFlush(now)
+				appUsage.mu.Lock()
+				retry := appUsage.dirty
+				appUsage.mu.Unlock()
+				if !retry {
+					t.Error("错误写入后未保留重试状态")
+				}
+				period620Set(t, s)
+				r := period620Get(t, s, "app_time?mac="+period620Dev)
+				if r["history_reason"] != "invalid_day" || r["app_controls_sync_pending"] != true || period620Blocked(dir) {
+					t.Error("无效内存时长不应继续作为有效读数或触发新封锁")
+				}
+			}
+			if readFileStr(path) != before {
+				t.Fatal("有效旧日表被不可读的内存快照替换")
+			}
+		})
+	}
+}
+
+func TestAppPeriod620WarmWriteRetry(t *testing.T) {
+	dir, s := period620Setup(t)
+	now := time.Now()
+	d := period620Day(now, period620Dev)
+	if err := saveAppUsageDay(dir, d); err != nil {
+		t.Fatal(err)
+	}
+	path := appUsagePath(dir, d.Date)
+	before := readFileStr(path)
+	d = loadAppUsageDay(dir, d.Date)
+	d.Active["8"][period620Dev+"|douyin"] += 10
+	appUsage.mu.Lock()
+	appUsage.day, appUsage.dirty = d, true
+	appUsage.mu.Unlock()
+	writeFileT(t, path, "{")
+	s.appUsageFlush(now)
+	if readFileStr(path) != "{" {
+		t.Fatal("正常运行中出现的损坏日表被静默覆盖")
+	}
+	writeFileT(t, path, before)
+	s.appUsageFlush(now)
+	d = loadAppUsageDay(dir, d.Date)
+	if d == nil || d.Active["8"][period620Dev+"|douyin"] != 130 {
+		t.Fatal("日表修复后未重试当天待写记录")
+	}
+}
