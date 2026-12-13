@@ -304,15 +304,33 @@ json_literal() {
   esac
 }
 
+# 只读单份文档的查询和删除共用。部分 awk 的 substr 按字符从串首扫描，
+# 两段固定大小的缓存支持前进、回退与跨块转义。索引单位仍由 awk 决定。
+_JSON_READ_CHAR='
+function piece(p, size) {
+    if (n<=1024 || size>16384) return substr(s,p,size)
+    if (!pgAt || p<pgAt || p+size>pgAt+16384) {
+        pgAt=p; pgText=substr(s,p,16384)
+    }
+    return substr(pgText,p-pgAt+1,size)
+}
+function ch(p) {
+    if (n<=1024) return substr(s,p,1)
+    if (!winAt || p<winAt || p>=winAt+256) {
+        winAt=p; winText=piece(p,256)
+    }
+    return substr(winText,p-winAt+1,1)
+}'
+
 get_top() {
   f="$1"; key="$2"
   validate_file "$f" || return $?
-  awk -v key="$(awk_v "$key")" '
-  function skip_ws(pos,   c){ while(pos<=n){c=substr(s,pos,1); if(c!~/[ \t\r\n]/) break; pos++} return pos }
+  awk -v key="$(awk_v "$key")" "$_JSON_READ_CHAR"'
+  function skip_ws(pos,   c){ while(pos<=n){c=ch(pos); if(c!~/[ \t\r\n]/) break; pos++} return pos }
   function parse_string(pos,   c,out){
     out=""; esc=0
     for(pos=pos+1; pos<=n; pos++){
-      c=substr(s,pos,1)
+      c=ch(pos)
       if(esc){out=out c; esc=0; continue}
       if(c=="\\"){esc=1; continue}
       if(c=="\""){str_end=pos; str_val=out; return pos+1}
@@ -323,7 +341,7 @@ get_top() {
   function value_end(pos,   c,d,ins,e,dep){
     ins=0; e=0; dep=0
     for(; pos<=n; pos++){
-      c=substr(s,pos,1)
+      c=ch(pos)
       if(ins){
         if(e){e=0; continue}
         if(c=="\\"){e=1; continue}
@@ -342,15 +360,15 @@ get_top() {
   BEGIN{ s="" }
   { s=s $0 "\n" }
   END{
-    n=length(s); i=skip_ws(1); if(substr(s,i,1)!="{") exit 2; i++
+    n=length(s); i=skip_ws(1); if(ch(i)!="{") exit 2; i++
     while(i<=n){
-      i=skip_ws(i); c=substr(s,i,1)
+      i=skip_ws(i); c=ch(i)
       if(c=="}") exit 3
       if(c==","){i++; continue}
       if(c!="\"") exit 2
       ni=parse_string(i); if(ni==0) exit 2
       k=str_val; i=skip_ws(ni)
-      if(substr(s,i,1)!=":") exit 2
+      if(ch(i)!=":") exit 2
       i=skip_ws(i+1); ve=value_end(i); v=substr(s,i,ve-i+1)
       if(k==key){ gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", v); print v; exit 0 }
       i=ve+1
@@ -838,8 +856,7 @@ set_device() {
 
 del_object_key_inner() {
   f="$1"; key="$2"; parent="${3:-}"
-  awk -v key="$(awk_v "$key")" -v parent="$(awk_v "$parent")" -v fold="${4:-0}" '
-  function ch(i){ return substr(s,i,1) }
+  awk -v key="$(awk_v "$key")" -v parent="$(awk_v "$parent")" -v fold="${4:-0}" "$_JSON_READ_CHAR"'
   function skip_ws(i){ while(i<=n && ch(i) ~ /[ \t\r\n]/) i++; return i }
   function prev_non_ws(i){ while(i>=1 && ch(i) ~ /[ \t\r\n]/) i--; return i }
   function parse_string(i,   j,c,out,esc){
