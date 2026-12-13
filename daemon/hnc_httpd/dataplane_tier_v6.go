@@ -182,14 +182,15 @@ var (
 
 func defaultDPTierHooks() dpTierHooks {
 	return dpTierHooks{
-		ownedRoot:         ownedHTBRoot,
-		ifbPathReady:      nativeIFBPathReady,
-		openSocket:        openRTNetlinkSocket,
-		closeSocket:       nlCloseSocket,
-		ifaceIndex:        nlIfaceIndexByName,
-		probeKernel:       nlProbeKernelCapabilities,
-		tuneShaperOnSock:  nlTuneGlobalShaperOnSocket,
-		applyBatchOnSock:  nlApplyBatchWithFWFallbackOnSocket,
+		ownedRoot:        ownedHTBRoot,
+		ifbPathReady:     nativeIFBPathReady,
+		openSocket:       openRTNetlinkSocket,
+		closeSocket:      nlCloseSocket,
+		ifaceIndex:       nlIfaceIndexByName,
+		probeKernel:      nlProbeKernelCapabilities,
+		tuneShaperOnSock: nlTuneGlobalShaperOnSocket,
+		// 专用队列入口已核验根归属，不得在探测与提交间抢建空根。
+		applyBatchOnSock:  func(fd int, msgs [][]byte) (int, error) { return nlSendVerifiedBatch(fd, msgs, false) },
 		runTier3Cmd:       defaultRunTier3PipeCmd,
 		resolveBin:        resolveDataplaneSystemBin,
 		acquireLock:       acquireNativeDataplaneLock,
@@ -1256,7 +1257,10 @@ func applyVectorExpressOnActor(actor *DataplaneActor, hncDir string, enable bool
 		gameMark = v6ExpressDefaultMark
 	}
 	gameMark &^= uint32(0x0000ffff)
-	gameMask := resolveOrthogonalFilterMask(gameMark, DefaultAppQoSMarkMask)
+	if gameMark != v6ExpressDefaultMark {
+		return errors.New("护航标记超出保留位")
+	}
+	gameMask := v6SpecialFilterMask
 	if !enable || bgCeilKbps < 0 {
 		bgCeilKbps = 0
 	}
@@ -1358,23 +1362,41 @@ func resolveActiveVectorExpressParamsFull(s *server, hncDir string) (active bool
 	bgPct := 0
 	if s != nil {
 		if v, ok := v6Registry.Load(s); ok {
-			if vs, ok := v.(*v6ServerState); ok && vs != nil && vs.express != nil && vs.express.isActive() {
-				active = true
+			if vs, ok := v.(*v6ServerState); ok && vs != nil && vs.express != nil {
 				vs.express.mu.Lock()
-				bgPct = vs.express.lastApplied.BgPoolCeilPct
-				if bgPct <= 0 || bgPct >= 100 {
-					bgPct = vs.express.cfg.BgCeilPct
+				if !vs.express.cfg.Enabled || vs.express.dpApplySeq != 0 && !vs.express.isActive() {
+					vs.express.mu.Unlock()
+					return false, gameMark, 0, 0
+				}
+				if vs.express.isActive() {
+					active = true
+					bgPct = vs.express.lastApplied.BgPoolCeilPct
+					if bgPct <= 0 || bgPct >= 100 {
+						bgPct = vs.express.cfg.BgCeilPct
+					}
 				}
 				vs.express.mu.Unlock()
 			}
 		}
 	}
 	if !active && hncDir != "" {
-		if b, err := os.ReadFile(filepath.Join(hncDir, "run", "vector_express_state.json")); err == nil && len(b) > 0 {
+		// 冷启动只承认同一短窗口内的已确认快照，已有状态机决定时以其为准。
+		path := filepath.Join(hncDir, "run", "vector_express_state.json")
+		now := time.Now()
+		if st, err := os.Lstat(path); err == nil && st.Mode().IsRegular() && now.Sub(st.ModTime()) >= -5*time.Second && now.Sub(st.ModTime()) <= 2*time.Minute {
+			b, _, e := readRegularSnapshot(path, st, expressConfigLimit)
 			var spec VectorExpressDataplaneSpec
-			if json.Unmarshal(b, &spec) == nil && spec.Active {
-				active = true
-				bgPct = spec.BgPoolCeilPct
+			if e == nil && json.Unmarshal(b, &spec) == nil && spec.Active && spec.BgPoolCeilPct >= 50 && spec.BgPoolCeilPct <= 98 && (spec.UpdatedAt == 0 || spec.UpdatedAt >= now.Unix()-120 && spec.UpdatedAt <= now.Unix()+5) {
+				cfg, _, err := readBackupRegular(filepath.Join(hncDir, "data", "vector_express.json"), expressConfigLimit)
+				enabled := os.IsNotExist(err)
+				if err == nil {
+					p, pe := parseExpressPatch(cfg, true)
+					enabled = pe == nil && p.apply(defaultVectorExpressConfig()).Enabled
+				}
+				if enabled {
+					active = true
+					bgPct = spec.BgPoolCeilPct
+				}
 			}
 		}
 	}

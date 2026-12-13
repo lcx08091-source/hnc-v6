@@ -19,7 +19,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -831,43 +830,6 @@ func BuildVectorExpressManglePayloads(active bool, escortedMACs []string, devIPs
 	b4.WriteString("COMMIT\n")
 	b6.WriteString("COMMIT\n")
 	return b4.String(), b6.String()
-}
-
-func ensureV6TacticalMangleHooksOnBin(iptBin, chainName string, insertTop bool) {
-	iptBin = strings.TrimSpace(iptBin)
-	if iptBin == "" {
-		return
-	}
-	if _, err := runSubtreeIptCmd(iptBin, "-t", "mangle", "-L", chainName, "-n"); err != nil {
-		_, _ = runSubtreeIptCmd(iptBin, "-t", "mangle", "-N", chainName)
-	}
-	if _, err := runSubtreeIptCmd(iptBin, "-t", "mangle", "-C", "FORWARD", "-j", chainName); err != nil {
-		if insertTop {
-			if _, iErr := runSubtreeIptCmd(iptBin, "-t", "mangle", "-I", "FORWARD", "1", "-j", chainName); iErr != nil {
-				_, _ = runSubtreeIptCmd(iptBin, "-t", "mangle", "-A", "FORWARD", "-j", chainName)
-			}
-		} else {
-			_, _ = runSubtreeIptCmd(iptBin, "-t", "mangle", "-A", "FORWARD", "-j", chainName)
-		}
-	}
-	// 挂载在 mangle/POSTROUTING 的 HNC_SAVE 之前, 防止尾部 HNC_EGRESS_FIX 还原覆盖高位标记!
-	if _, err := runSubtreeIptCmd(iptBin, "-t", "mangle", "-C", "POSTROUTING", "-j", chainName); err != nil {
-		lOut, _ := runSubtreeIptCmd(iptBin, "-t", "mangle", "-L", "POSTROUTING", "-n", "--line-numbers")
-		saveLn := findIptFirstChainRuleLine(lOut, "", "HNC_SAVE")
-		if saveLn == 0 {
-			sOut, _ := runSubtreeIptCmd(iptBin, "-t", "mangle", "-S", "POSTROUTING")
-			saveLn = findIptFirstChainRuleLine(lOut, sOut, "HNC_SAVE")
-		}
-		if saveLn > 0 {
-			if _, iErr := runSubtreeIptCmd(iptBin, "-t", "mangle", "-I", "POSTROUTING", strconv.Itoa(saveLn), "-j", chainName); iErr != nil {
-				_, _ = runSubtreeIptCmd(iptBin, "-t", "mangle", "-A", "POSTROUTING", "-j", chainName)
-			}
-		} else {
-			if _, iErr := runSubtreeIptCmd(iptBin, "-t", "mangle", "-I", "POSTROUTING", "1", "-j", chainName); iErr != nil {
-				_, _ = runSubtreeIptCmd(iptBin, "-t", "mangle", "-A", "POSTROUTING", "-j", chainName)
-			}
-		}
-	}
 }
 
 func (e *vectorExpressEngine) syncExpressMangleDataplane(hncDir string, active bool, escortedMACs []string) error {

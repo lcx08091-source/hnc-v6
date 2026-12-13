@@ -420,9 +420,9 @@ func TestTier3AtomicBatchCapAndTestCompatGuardrail(t *testing.T) {
 		"qdisc replace dev wlan2 parent 1:8010 handle 8010: fq_codel",
 		"class replace dev ifb0 parent 1:1 classid 1:8010 htb rate 20000kbit ceil 40000kbit prio 0",
 		"qdisc replace dev ifb0 parent 1:8010 handle 8110: fq_codel",
-		"prio 4 handle 0x1000000/0x3000000 fw flowid 1:8010",
-		"prio 5 handle 0x1000000/0x3000000 fw flowid 1:8010",
-		"filter del dev wlan2 parent 1: protocol ip prio 2 handle 0x1000000/0x3000000 fw",
+		"prio 4 handle 0x1000000/0x3800000 fw flowid 1:8010",
+		"prio 5 handle 0x1000000/0x3800000 fw flowid 1:8010",
+		"filter del dev wlan2 parent 1: protocol ip prio 2 handle 0x1000000 fw",
 	} {
 		if !strings.Contains(lastStdin, wantSub) {
 			t.Fatalf("missing expected tier3 line %q in:\n%s", wantSub, lastStdin)

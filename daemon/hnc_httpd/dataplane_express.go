@@ -96,13 +96,13 @@ func (side expressSide) satisfied(st v6SpecialState) bool {
 	}
 	s := st.target
 	rate := min(side.root, max(side.root/4, uint64(2500000)))
-	return s.class.HandleRaw == side.spec.classID && s.class.Prio == 0 && limitRateMatch(s.class.RateBps, rate) &&
+	return !s.oldMask() && s.class.HandleRaw == side.spec.classID && s.class.Prio == 0 && limitRateMatch(s.class.RateBps, rate) &&
 		limitRateMatch(s.class.CeilBps, side.root) && s.leafHandle == side.spec.leafHandle && s.leafKind != "" &&
 		(s.all || s.ipv4 && s.ipv6)
 }
 
 // 只生成实际出现、归属已核实的分类器删除。两个后端使用同一组选择器。
-func (side expressSide) teardown(legacy bool) (msgs [][]byte, lines []string) {
+func (side expressSide) teardown(legacy, oldOnly bool) (msgs [][]byte, lines []string) {
 	s, id, p4, p6 := side.before.target, side.spec.classID, side.spec.prio4, side.spec.prio6
 	if legacy {
 		s, id, p4, p6 = side.before.legacy, side.spec.legacyClassID, v6ExpressLegacyPrioV4, v6ExpressLegacyPrioV6
@@ -111,17 +111,21 @@ func (side expressSide) teardown(legacy bool) (msgs [][]byte, lines []string) {
 		return
 	}
 	for _, f := range []struct {
-		found       bool
+		found, old  bool
 		prio, proto uint16
 		name        string
 	}{
-		{s.all, p4, rtnlEthPAll, "all"}, {s.ipv4, p4, rtnlEthPIP, "ip"}, {s.ipv6, p6, rtnlEthPIPv6, "ipv6"},
+		{s.all, s.oldAll, p4, rtnlEthPAll, "all"}, {s.ipv4, s.oldIPv4, p4, rtnlEthPIP, "ip"}, {s.ipv6, s.oldIPv6, p6, rtnlEthPIPv6, "ipv6"},
 	} {
-		if !f.found {
+		if !f.found || oldOnly && !f.old {
 			continue
 		}
 		msgs = append(msgs, buildDelFilterMsg(rtnlNextSeq(), side.idx, rtnlHtbRootMaj, side.spec.mark, f.prio, f.proto, "fw"))
-		lines = append(lines, fmt.Sprintf("filter del dev %s parent 1: protocol %s prio %d handle 0x%x/0x%x fw", side.iface, f.name, f.prio, side.spec.mark, side.spec.mask))
+		// 删除 fw 时内核按已验证的协议、优先级和句柄查询，旧 tc 不接受带掩码的删除语法。
+		lines = append(lines, fmt.Sprintf("filter del dev %s parent 1: protocol %s prio %d handle 0x%x fw", side.iface, f.name, f.prio, side.spec.mark))
+	}
+	if oldOnly {
+		return
 	}
 	if s.leafHandle != 0 {
 		msgs = append(msgs, buildDelQdiscMsg(rtnlNextSeq(), side.idx, id, s.leafHandle))
@@ -136,9 +140,9 @@ func (side expressSide) plan(dir string, fd int, tick float64) ([][]byte, []stri
 	if side.satisfied(side.before) {
 		return nil, nil
 	}
-	msgs, lines := side.teardown(true)
+	msgs, lines := side.teardown(true, false)
 	if !side.enable {
-		m, l := side.teardown(false)
+		m, l := side.teardown(false, false)
 		msgs = append(msgs, m...)
 		lines = append(lines, l...)
 		// 仅复用默认类复位消息，禁止对未观察到的 pref 作推测删除。
@@ -147,24 +151,44 @@ func (side expressSide) plan(dir string, fd int, tick float64) ([][]byte, []stri
 		lines = append(lines, fmt.Sprintf("class replace dev %s parent 1:1 classid 1:9999 htb rate %dkbit ceil %dkbit prio 7", side.iface, side.bg/125, side.bg/125))
 		return msgs, lines
 	}
-	if fd >= 0 {
-		batch := buildVectorExpressUpsertBatch(side.idx, side.up, side.root, side.bg, side.spec.mark, side.spec.mask, tick)
-		return append(msgs, batch...), nil
+	p := side.before.target
+	if p.oldMask() {
+		m, l := side.teardown(false, true)
+		msgs, lines = append(msgs, m...), append(lines, l...)
+		p.all, p.ipv4, p.ipv6 = p.all && !p.oldAll, p.ipv4 && !p.oldIPv4, p.ipv6 && !p.oldIPv6
 	}
-	// 兼容路径仍只发一份写批次，上行沿用独立根速率和 8110: 叶子。
-	rate := int(side.root / 125)
-	bg := int(side.bg / 125)
+	b := buildVectorExpressUpsertBatch(side.idx, side.up, side.root, side.bg, side.spec.mark, side.spec.mask, tick)
+	rate, bg := int(side.root/125), int(side.bg/125)
 	next := buildTier3VectorExpressBatchLinesWithCaps(dir, side.iface, false, true, false, false, side.spec.mark, side.spec.mask, bg, rate, 0)
-	for _, line := range next {
-		if side.up {
-			line = strings.Replace(line, "handle 8010:", "handle 8110:", 1)
-		}
-		if side.before.target.all && strings.HasPrefix(line, "filter replace ") {
-			continue
-		}
-		lines = append(lines, line)
+	if side.up {
+		next[1] = strings.Replace(next[1], "handle 8010:", "handle 8110:", 1)
 	}
-	return nil, lines
+	add := func(i int) {
+		if fd >= 0 {
+			msgs = append(msgs, b[i])
+		} else {
+			lines = append(lines, next[i])
+		}
+	}
+	add(0)
+	// 保留匹配的协议，避免在同一 pref 强行将 IPv4 改为 all。仅换掉旧掩码。
+	if !p.all && !p.ipv4 {
+		add(2)
+	}
+	if !p.ipv6 {
+		add(3)
+	}
+	want := "fq_codel"
+	if fd < 0 {
+		want = strings.Fields(resolveTier3LeafQdiscSpec(dir, true, rate))[0]
+	}
+	if p.leafHandle != 0 && p.leafKind != want {
+		msgs = append(msgs, buildDelQdiscMsg(rtnlNextSeq(), side.idx, side.spec.classID, side.spec.leafHandle))
+		lines = append(lines, fmt.Sprintf("qdisc del dev %s parent 1:8010 handle %x:", side.iface, side.spec.leafHandle>>16))
+	}
+	add(1)
+	add(4)
+	return msgs, lines
 }
 
 func verifyExpressGeneration(h dpTierHooks, dir string, sides []expressSide) error {

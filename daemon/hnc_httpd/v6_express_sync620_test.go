@@ -166,3 +166,66 @@ func TestExpress620ReadbackAndBoundedRetry(t *testing.T) {
 		})
 	}
 }
+func TestExpress620RejectObsoleteJobAndState(t *testing.T) {
+	e, mux, dir := expressReady620(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var runs atomic.Int32
+	e.nativeApplyFn = func(_ string, active bool, _ uint32, _ int) error {
+		if runs.Add(1) == 1 {
+			close(entered)
+			<-release
+			return errors.New("late failure")
+		}
+		if active {
+			t.Error("旧任务越过了关闭请求")
+		}
+		return nil
+	}
+	e.Step(time.Now(), expressSignal620())
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("未收到首次写入")
+	}
+	w := doV6JSONReq(t, mux, "POST", "/api/v6/express", `{"enabled":false}`)
+	close(release)
+	e.WaitDataplaneIdle()
+	got := e.summary()
+	if w.Code != 200 || got["active"] != false || got["dataplane_status"] != "verified" || got["dataplane_mode"] != "off" || runs.Load() != 2 {
+		t.Fatalf("旧任务覆盖后一次写入 %d %v calls=%d", w.Code, got, runs.Load())
+	}
+	p := filepath.Join(dir, "run", "vector_express_state.json")
+	if err := os.WriteFile(p, []byte(`{"active":true,"bg_pool_ceil_pct":85}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if active, _, _, _ := resolveActiveVectorExpressParamsFull(e.srv, dir); active {
+		t.Fatal("禁用后重放了旧的磁盘护航状态")
+	}
+}
+
+func TestExpress620ConfigCorruptionAndReadback(t *testing.T) {
+	e, mux, dir := expressReady620(t)
+	path := filepath.Join(dir, "data", "vector_express.json")
+	for _, bad := range []string{`{"enabled":true,"enabled":false}`, `{"bg_ceil_pct":0}`, `{"forced_macs":["???"]}`, `null`, `{"enabled":`} {
+		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		e.ReloadFromDisk()
+		w := doV6JSONReq(t, mux, "POST", "/api/v6/express", `{"bg_ceil_pct":80}`)
+		file, _ := os.ReadFile(path)
+		if w.Code != 503 || string(file) != bad || e.summary()["dataplane_status"] != "failed" || e.summary()["enabled"] != false {
+			t.Errorf("保留损坏配置并拒绝覆盖 %d %q %+v", w.Code, file, e.summary())
+		}
+	}
+	if err := os.WriteFile(path, []byte(`{"enabled":true,"forced_macs":null}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	e.ReloadFromDisk()
+	w := doV6JSONReq(t, mux, "POST", "/api/v6/express", `{"expected_forced_macs":[],"forced_macs":[]}`)
+	if w.Code != 200 || e.summary()["enabled"] != true {
+		t.Fatalf("不兼容旧空名单 %d %s", w.Code, w.Body.String())
+	}
+	e.WaitDataplaneIdle()
+}

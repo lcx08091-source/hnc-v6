@@ -129,11 +129,36 @@ func installExpressReadbacks(t *testing.T, dir string, states ...expressReadback
 			v.legacy.class.HandleRaw = 0x10010
 			v.legacy.leafHandle, v.legacy.leafKind = spec.legacyLeaf, "fq_codel"
 			v.legacy.ipv4, v.legacy.ipv6 = true, true
+			v.legacy.oldIPv4, v.legacy.oldIPv6 = true, true
 		case "active":
 			v.target.class = HTBClassStat{HandleRaw: 0x18010, RateBps: uint64(min(root, max(20000, root/4))) * 125, CeilBps: uint64(root) * 125}
 			v.target.leafHandle, v.target.leafKind = spec.leafHandle, "fq_codel"
 			v.target.ipv4, v.target.ipv6 = true, true
 		}
 		return v, nil
+	}
+}
+
+func TestExpress620MigrateFWOnlyWhenMatched(t *testing.T) {
+	s := expressSide{iface: "wlan2", idx: 9, root: 12500000, bg: 10625000, enable: true,
+		spec: v6SpecialClassSpec{classID: 0x18010, leafHandle: v6ExpressLeafDown, mark: v6ExpressDefaultMark, mask: v6SpecialFilterMask, prio4: 4, prio6: 5}}
+	s.before.root.CeilBps = s.root
+	s.before.def.CeilBps, s.before.def.RateBps = s.bg, s.bg
+	p := &s.before.target
+	p.class = HTBClassStat{HandleRaw: 0x18010, RateBps: s.root / 4, CeilBps: s.root}
+	p.ipv4, p.ipv6 = true, true
+	p.leafHandle, p.leafKind = v6ExpressLeafDown, "fq_codel"
+	if !s.satisfied(s.before) {
+		t.Fatal("符合目标的双栈类未通过")
+	}
+	p.oldIPv6 = true
+	if s.satisfied(s.before) {
+		t.Fatal("未迁移的旧 IPv6 FW 被误判符合目标")
+	}
+	_, lines := s.plan(t.TempDir(), -1, 1)
+	got := strings.Join(lines, "\n")
+	if strings.Contains(got, "protocol ip ") || !strings.Contains(got, "filter del dev wlan2 parent 1: protocol ipv6 prio 5 handle 0x1000000 fw") ||
+		!strings.Contains(got, "filter replace dev wlan2 parent 1: protocol ipv6 prio 5 handle 0x1000000/0x3800000 fw flowid 1:8010") || strings.Contains(got, "class del") {
+		t.Fatal(got)
 	}
 }
