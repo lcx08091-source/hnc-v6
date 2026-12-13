@@ -1287,7 +1287,7 @@ func dpLoadSpecsWithHealth(env *dpVerifyEnv, h *dpReadHealth) ([]dpControlledSpe
 		ruleObj := dpLookupCaseInsensitiveObj(devRulesRaw, mac)
 		devObj := dpLookupCaseInsensitiveObj(devsMap, mac)
 
-		limitEnabled := dpJSONBool(ruleObj["limit_enabled"])
+		limitEnabled := dpJSONBool(ruleObj["limit_enabled"]) || legacyDeviceLimit(ruleObj)
 		downMbps := dpJSONFloat(ruleObj["down_mbps"])
 		upMbps := dpJSONFloat(ruleObj["up_mbps"])
 		appQoS := dpJSONBool(ruleObj["app_qos"])

@@ -232,7 +232,7 @@ func readRuleStates(hncDir string) (map[string]ruleState, error) {
 			continue
 		}
 		r := ruleState{exists: true}
-		if truthy(d["limit_enabled"]) {
+		if truthy(d["limit_enabled"]) || legacyDeviceLimit(d) {
 			r.down, r.up = mbpsToKbit(numOf(d["down_mbps"])), mbpsToKbit(numOf(d["up_mbps"]))
 			r.limit = r.down > 0 || r.up > 0
 		}

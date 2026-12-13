@@ -4,17 +4,8 @@
 //   tokens.json 是 Map by TokenID,不是数组
 //   Map 结构的好处: 并发撤销安全、O(1) 查找
 //
-// 同步策略(按设计文档 §8.1):
-//   httpd 内存保有 tokensMap 运行时副本
-//   每次 API 进入 middleware 时先 stat tokens.json
-//   如果 mtime 变 → 重载 tokens.json 到 tokensMap
-//   否则用内存副本
-//
-// 并发安全:
-//   内部用 sync.RWMutex 保护 tokensMap
-//   读操作(verify)持 RLock,写操作(update_last_seen / revoke)持 Lock
-//   tokens.json 的磁盘写是由 json_set.sh 做的,不由 httpd 做
-//   httpd 唯一会写磁盘的路径: issueToken / updateLastSeen, 详见对应函数注释
+// 运行中只有 httpd 写入。CLI 撤销通过 run/token_revoke.request
+// 转交，撤销必须先在内存生效，写入失败时保留请求并向调用方报错。
 
 package main
 
@@ -48,19 +39,20 @@ type tokensFile struct {
 //
 // v5.9.0 单写者模型: 本进程(httpd)是 remote_tokens.json 唯一的运行期写者。
 // shell 侧的撤销(json_set.sh token_revoke/_all)不再直改文件,而是追加
-// run/token_revoke.request,由 httpd 消费后经 Revoke/RevokeAll 落盘
+// run/token_revoke.request,由 httpd 消费后合并落盘
 // (见 server.go consumeTokenRevokeRequests)。因此 rc3.1.13.2/rc3.1.33
 // 时代的双向 merge + dirty 集合缝合被整体删除。
 // reload/SyncIfChanged 保留为防御:json_doctor.sh 可能从备份整文件恢复
 // tokens.json,用户也可能手工修复 —— 这些是"整文件替换"而非并发字段写,
 // mtime 同步足以吸收。
 type TokensStore struct {
-	path     string // tokens.json 的绝对路径
-	mu       sync.RWMutex
-	tokens   map[string]Token
-	dirty    bool  // v5.12: 内存有未落盘的变化; SaveLoop 只在 dirty 时写盘(此前每 30s 无条件全量重写, 闪存写放大)
-	lastRead int64 // 上次 reload 时的文件 mtime(Unix ns)
-	lastSize int64 // 上次 reload 时的文件大小(配合 mtime 防同秒写与坏文件重复解析风暴)
+	path          string // tokens.json 的绝对路径
+	mu            sync.RWMutex
+	tokens        map[string]Token
+	dirty         bool        // v5.12: 内存有未落盘的变化; SaveLoop 只在 dirty 时写盘(此前每 30s 无条件全量重写, 闪存写放大)
+	lastFile      os.FileInfo // 同纳秒、同长度的原子替换也要识别
+	diskIssue     error       // 解析失败保留内存，不用旧快照覆盖损坏文件
+	revokePending bool        // 写盘失败的撤销先在内存生效，下次同步前不得被旧数据反转
 }
 
 // NewTokensStore 创建 store。首次会尝试从磁盘 load;文件不存在视为空 store,不报错。
@@ -70,117 +62,76 @@ func NewTokensStore(path string) *TokensStore {
 		path:   path,
 		tokens: make(map[string]Token),
 	}
-	_ = s.reload() // 首次 load,失败则保持空
+	_ = s.SyncIfChanged() // 首次读取失败则保持空
 	return s
 }
 
-// reload 无条件从磁盘读 tokens.json 覆盖内存。调用者不需持锁。
-// v2.a hotfix (Gemini 2.2): 用 double-check 防惊群效应:
-// 多个并发协程同时 SyncIfChanged 发现 mtime 变了都进来 reload,
-// 实际只需要一个协程做。进入 Lock 后再 stat 一次,如果已经被别人 reload 过就直接返回。
-// rc3.1.13.2 修 P1 (review §鉴权-1):
-//
-//	原顺序 Read 然后 Stat 存在窄窗口竞态 — 如果在 ReadFile 之后 Stat 之前
-//	外部又写一次, 新 mtime 被记 lastRead, 内存里却是旧数据, 后续 Sync 跳过
-//	→ 新写入永远丢. 改 Stat-Read-Stat 三明治, 两次 Stat 不一致就重试.
-func (s *TokensStore) reload() error {
-	const maxRetry = 3
-	var data []byte
-	var newMtime int64
-	var newSize int64
-	for attempt := 0; attempt < maxRetry; attempt++ {
-		st1, err := os.Stat(s.path)
-		if err != nil {
-			if os.IsNotExist(err) {
-				s.mu.Lock()
-				s.tokens = make(map[string]Token)
-				s.lastRead = 0
-				s.lastSize = 0
-				s.mu.Unlock()
-				return nil
-			}
-			return fmt.Errorf("stat tokens.json: %w", err)
-		}
-		data, err = os.ReadFile(s.path)
-		if err != nil {
-			if os.IsNotExist(err) {
-				s.mu.Lock()
-				s.tokens = make(map[string]Token)
-				s.lastRead = 0
-				s.lastSize = 0
-				s.mu.Unlock()
-				return nil
-			}
-			return fmt.Errorf("read tokens.json: %w", err)
-		}
-		st2, err := os.Stat(s.path)
-		if err != nil {
-			return fmt.Errorf("stat2 tokens.json: %w", err)
-		}
-		if st1.ModTime().Equal(st2.ModTime()) && st1.Size() == st2.Size() {
-			newMtime = st2.ModTime().UnixNano()
-			newSize = st2.Size()
-			break
-		}
-		// 文件在 read 期间又被改, 重试. 最后一次仍不一致也用最新结果(稀少情况).
-		if attempt == maxRetry-1 {
-			newMtime = st2.ModTime().UnixNano()
-			newSize = st2.Size()
-		}
-	}
-
-	var tf tokensFile
-	if err := json.Unmarshal(data, &tf); err != nil {
-		// 记录坏文件当前的 mtime/size, 保留内存已有有效 tokens, 防止每次 API 请求都重复读盘解析坏 JSON
-		s.mu.Lock()
-		if newMtime > s.lastRead || (newMtime == s.lastRead && newSize != s.lastSize) {
-			s.lastRead = newMtime
-			s.lastSize = newSize
-		}
-		s.mu.Unlock()
-		return fmt.Errorf("parse tokens.json: %w", err)
-	}
-	if tf.Tokens == nil {
-		tf.Tokens = make(map[string]Token)
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	// Double-check: 并发场景下别的协程可能已经 reload 过
-	if s.lastRead > newMtime || (s.lastRead == newMtime && s.lastSize == newSize) {
-		return nil
-	}
-	s.tokens = tf.Tokens
-	s.lastRead = newMtime
-	s.lastSize = newSize
-	return nil
+func sameTokenFile(a, b os.FileInfo) bool {
+	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
-// SyncIfChanged 检查磁盘 mtime,变了才 reload。
-// 调用者应在每次 API 请求进入 middleware 时调一次。
-// 如果 stat 失败(文件被删),tokens 会被清空。
-func (s *TokensStore) SyncIfChanged() error {
-	st, err := os.Stat(s.path)
-	if err != nil {
+// 持写锁重新检查文件身份，避免并发签发或撤销之后将旧快照换回内存。
+// 同一份损坏内容只报一次解析错误，后续写入仍须检查 diskIssue。
+func (s *TokensStore) reloadLocked() error {
+	for attempt := 0; attempt < 3; attempt++ {
+		st, err := os.Lstat(s.path)
 		if os.IsNotExist(err) {
-			s.mu.Lock()
-			if len(s.tokens) > 0 {
+			if s.lastFile != nil || s.diskIssue != nil {
 				s.tokens = make(map[string]Token)
+				s.dirty, s.revokePending = false, false
+				s.lastFile, s.diskIssue = nil, nil
 			}
-			s.lastRead = 0
-			s.lastSize = 0
-			s.mu.Unlock()
 			return nil
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		if sameTokenFile(s.lastFile, st) {
+			return nil
+		}
+		if !st.Mode().IsRegular() {
+			return errors.New("会话文件类型异常")
+		}
+		data, _, err := readBackupRegular(s.path, st.Size())
+		if err != nil {
+			return err
+		}
+		after, err := os.Lstat(s.path)
+		if err != nil || !sameTokenFile(st, after) {
+			continue
+		}
+		var tf tokensFile
+		s.lastFile = after
+		if err := json.Unmarshal(data, &tf); err != nil || tf.Tokens == nil {
+			s.diskIssue = errors.New("会话文件损坏，请先修复")
+			return s.diskIssue
+		}
+		if s.revokePending {
+			for id, old := range s.tokens {
+				if cur, ok := tf.Tokens[id]; ok && old.Revoked {
+					cur.Revoked = true
+					tf.Tokens[id] = cur
+				}
+			}
+		}
+		s.tokens, s.diskIssue = tf.Tokens, nil
+		return nil
 	}
+	return errors.New("会话文件在读取时持续变化")
+}
+
+// SyncIfChanged 每次请求只检查文件元数据。整文件替换或删除需在锁内复核。
+func (s *TokensStore) SyncIfChanged() error {
+	st, err := os.Lstat(s.path)
 	s.mu.RLock()
-	need := st.ModTime().UnixNano() != s.lastRead || st.Size() != s.lastSize
+	stable := err == nil && sameTokenFile(s.lastFile, st) || os.IsNotExist(err) && s.lastFile == nil && s.diskIssue == nil
 	s.mu.RUnlock()
-	if need {
-		return s.reload()
+	if stable {
+		return nil
 	}
-	return nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reloadLocked()
 }
 
 // Get 按 TokenID 查 token。返回 (token, exists)。
@@ -215,7 +166,7 @@ const (
 // 不再需要 rc3.1.13.2 的正向 merge、rc3.1.33 的反向 merge 与 dirty 集合
 // —— 那套缝合历经 3 轮补丁仍只能"缩小窗口",单写者化后窗口本身不存在。
 // 磁盘被外部整文件替换(json_doctor 恢复/手工修复)由 reload/SyncIfChanged
-// 的 mtime 同步吸收,不属于并发字段写。
+// 的文件身份、修改时间与长度同步吸收,不属于并发字段写。
 //
 // 调用者持 Lock
 func (s *TokensStore) saveAtomicLocked() error {
@@ -227,30 +178,46 @@ func (s *TokensStore) saveAtomicLocked() error {
 	if err != nil {
 		return fmt.Errorf("marshal tokens: %w", err)
 	}
-	// 保证父目录存在
-	if err := os.MkdirAll(filepath.Dir(s.path), 0755); err != nil {
-		return fmt.Errorf("mkdir: %w", err)
+	if s.diskIssue != nil {
+		return s.diskIssue
 	}
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	if err := backupDirCheck(dir, false); err != nil {
+		return err
+	}
+	// 保留旧版的固定临时文件名。只清理上次中断留下的普通文件，
+	// 创建时排他打开，不能跟随链接或截断其他对象。
 	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("write tmp: %w", err)
+	if st, err := os.Lstat(tmp); err == nil {
+		if !st.Mode().IsRegular() {
+			return errors.New("会话临时文件类型异常")
+		}
+		if err := os.Remove(tmp); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
 	}
-	if err := os.Chmod(tmp, 0600); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("chmod: %w", err)
+	if err := writeFreshSyncedFile(tmp, data, 0600); err != nil {
+		return err
 	}
 	if err := os.Rename(tmp, s.path); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("rename: %w", err)
 	}
-	s.dirty = false
-	// 更新自己的 mtime/size cache,避免下次 SyncIfChanged 误重载
-	st, err := os.Stat(s.path)
-	if err == nil {
-		s.lastRead = st.ModTime().UnixNano()
-		s.lastSize = st.Size()
+	st, err := os.Lstat(s.path)
+	if err != nil {
+		return err
 	}
+	s.lastFile = st
+	if err := syncBackupDir(dir); err != nil {
+		s.dirty = true
+		return err
+	}
+	s.dirty, s.revokePending = false, false
 	return nil
 }
 
@@ -264,6 +231,12 @@ var ErrTokenIDCollision = errors.New("TokenID collision")
 func (s *TokensStore) PutIfAbsent(tokenID string, t Token) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return err
+	}
+	if s.diskIssue != nil {
+		return s.diskIssue
+	}
 	if _, exists := s.tokens[tokenID]; exists {
 		return ErrTokenIDCollision
 	}
@@ -275,50 +248,50 @@ func (s *TokensStore) PutIfAbsent(tokenID string, t Token) error {
 	return nil
 }
 
-// Revoke 把 id 标记 revoked=true 并立即持久化。id 不存在返回 false
-// (幂等语义,与旧 json_set.sh token_revoke 的静默行为一致)。
-// 写盘失败只记日志不回滚内存: middleware 鉴权走内存,内存已翻转即刻
-// 生效;SaveLoop 每 30s Flush 会重试落盘。
-// v5.9.0: shell CLI 与 /api/action pair_revoke 的撤销统一收敛到这里,
-// httpd 由此成为 remote_tokens.json 唯一写者。
-func (s *TokensStore) Revoke(id string) bool {
+const revokeFailureDetail = "会话撤销未能持久保存，重启后可能恢复。请在本机检查存储并重试撤销。"
+
+// 一次撤销批量落盘。不存在的 ID 保持幂等，已在内存撤销但上次保存失败时重试。
+// 内存先禁用，不能把磁盘错误当成持久撤销成功。
+func (s *TokensStore) revoke(ids []string, all bool) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t, ok := s.tokens[id]
-	if !ok {
-		return false
-	}
-	if !t.Revoked {
+	err := s.reloadLocked()
+	n := 0
+	disable := func(id string) {
+		t, ok := s.tokens[id]
+		if !ok || t.Revoked {
+			return
+		}
 		t.Revoked = true
 		s.tokens[id] = t
-		s.dirty = true
-		if err := s.saveAtomicLocked(); err != nil {
-			fmt.Fprintf(os.Stderr, "tokens: revoke %s persisted in memory, save failed (SaveLoop retries): %v\n", id, err)
+		s.dirty, s.revokePending = true, true
+		n++
+	}
+	if all {
+		for id := range s.tokens {
+			disable(id)
+		}
+	} else {
+		for _, id := range ids {
+			disable(id)
 		}
 	}
-	return true
+	if err != nil {
+		return n, err
+	}
+	if s.diskIssue != nil {
+		return n, s.diskIssue
+	}
+	if !s.revokePending {
+		return n, nil
+	}
+	return n, s.saveAtomicLocked()
 }
 
-// RevokeAll 把所有未撤销 token 置 revoked=true,返回翻转数量,立即持久化。
-// 失败语义同 Revoke。
-func (s *TokensStore) RevokeAll() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	n := 0
-	for id, t := range s.tokens {
-		if !t.Revoked {
-			t.Revoked = true
-			s.tokens[id] = t
-			n++
-		}
-	}
-	if n > 0 {
-		s.dirty = true
-		if err := s.saveAtomicLocked(); err != nil {
-			fmt.Fprintf(os.Stderr, "tokens: revoke_all (%d) persisted in memory, save failed (SaveLoop retries): %v\n", n, err)
-		}
-	}
-	return n
+func (s *TokensStore) pendingRevocation() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.revokePending
 }
 
 // UpdateLastSeen 更新某 TokenID 的 last_seen 到当前时间。仅内存,不立即持盘。
@@ -328,7 +301,7 @@ func (s *TokensStore) UpdateLastSeen(tokenID string) {
 	defer s.mu.Unlock()
 	if t, ok := s.tokens[tokenID]; ok {
 		now := time.Now().Unix()
-		// v5.12: last_seen 只用于 60 天硬过期与界面显示, 分钟级精度足够;
+		// v5.12: last_seen 只用于 14 天硬过期与界面显示, 分钟级精度足够;
 		// 1 分钟内的重复访问不再标脏, 远程页每秒轮询时不会每 30s 触发一次写盘。
 		if now-t.LastSeen < 60 {
 			return
@@ -346,22 +319,26 @@ func (s *TokensStore) FlushIfDirty() error {
 	if !s.dirty {
 		return nil
 	}
+	if err := s.reloadLocked(); err != nil {
+		return err
+	}
+	if !s.dirty {
+		return nil
+	}
 	return s.saveAtomicLocked()
 }
 
-// Flush 主动把内存写回磁盘。saveLoop 用,logout 用。
+// Flush 主动把内存写回磁盘。
 func (s *TokensStore) Flush() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return err
+	}
 	return s.saveAtomicLocked()
 }
 
-// SaveLoop 周期把内存 last_seen 变化同步回磁盘。
-// 每 30 秒 flush 一次,避免每请求都写盘(I/O 开销 + 跟 json_set.sh 冲突)。
-// 设计文档 §3.2 注释: 冲突窗口从每请求缩到 30 秒。
-// Prune 删除 tokens 中过期条目:
-//   - last_seen 超过 90 天 的条目直接删除
-//   - revoked=true 且 last_seen 超过 30 天 的条目删除(审计过期)
+// Prune 按 hardExpirePruneSec 与 revokedExpireSec 删除超过保留期的条目。
 //
 // 这是 json_set.sh token_prune 的实际实现(shell 那边只 touch marker,
 // 让 httpd 在 pruneLoop 里用 Go json 库可靠执行)。
@@ -370,6 +347,12 @@ func (s *TokensStore) Flush() error {
 func (s *TokensStore) Prune() (removed int, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return 0, err
+	}
+	if s.diskIssue != nil {
+		return 0, s.diskIssue
+	}
 	now := time.Now().Unix()
 	hardExpire := int64(hardExpirePruneSec)
 	revokedExpire := int64(revokedExpireSec)
@@ -413,7 +396,7 @@ func (s *TokensStore) SaveLoop(stop <-chan struct{}) {
 		select {
 		case <-stop:
 			// 最后一次 flush
-			if err := s.Flush(); err != nil {
+			if err := s.FlushIfDirty(); err != nil {
 				// 不能 log.Fatal,进程正在退出
 				fmt.Fprintf(os.Stderr, "final flush failed: %v\n", err)
 			}

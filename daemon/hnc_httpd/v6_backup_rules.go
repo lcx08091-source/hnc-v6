@@ -24,7 +24,7 @@ func backupLimitRate(d map[string]any, name string) (float64, error) {
 
 // 禁止导入永远无法补挂的组合。手动预设、已降级的下行和待恢复上行分开保留。
 func validateBackupDevice(hncDir, mac string, d map[string]any) error {
-	enabled := anyToRuleBool(d["limit_enabled"])
+	enabled := anyToRuleBool(d["limit_enabled"]) || legacyDeviceLimit(d)
 	down, err := backupLimitRate(d, "down_mbps")
 	if err != nil {
 		return err

@@ -92,6 +92,31 @@ func defaultRulesRoot() map[string]interface{} {
 	}
 }
 
+// 旧版没有独立启用开关。仅当存在有效的设备标记和完整的正速率时
+// 推断启用；显式 false、null、部分损坏和纯应用限速都不能反向启用。
+func legacyDeviceLimit(d map[string]any) bool {
+	if _, has := d["limit_enabled"]; has {
+		return false
+	}
+	mark, err := strconv.Atoi(strings.TrimSpace(anyToRuleString(d["mark_id"])))
+	if err != nil || mark < 1 || mark > 99 {
+		return false
+	}
+	down, okD := storedLimitRate(d["down_mbps"])
+	up, okU := storedLimitRate(d["up_mbps"])
+	return okD && okU && (down != "0" || up != "0")
+}
+
+// 只修改尚未发布的解码结果，不重写磁盘或清除离线待同步标志。
+func normalizeLegacyDeviceLimits(root map[string]any) {
+	devs, _ := root["devices"].(map[string]any)
+	for _, raw := range devs {
+		if d, ok := raw.(map[string]any); ok && legacyDeviceLimit(d) {
+			d["limit_enabled"] = true
+		}
+	}
+}
+
 func decodeRulesBytes(b []byte) (map[string]interface{}, error) {
 	trimmed := bytes.TrimSpace(b)
 	if len(trimmed) == 0 {
@@ -110,6 +135,7 @@ func decodeRulesBytes(b []byte) (map[string]interface{}, error) {
 		return defaultRulesRoot(), nil
 	}
 	ensureRulesBaseContainers(root)
+	normalizeLegacyDeviceLimits(root)
 	return root, nil
 }
 
