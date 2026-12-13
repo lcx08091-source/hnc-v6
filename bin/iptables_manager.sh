@@ -520,11 +520,36 @@ whitelist_remove() {
 # HNC_STATS 轻量互斥锁: 串行化 ensure_stats_online(结转 /128 退休字节 + 删内核规则)
 # 与 stats_all(汇总内核实时字节 + stats_v6_retired), 消除并发读写导致的 2x 翻倍毛刺与归零重扣费。
 STATS_LOCK_DIR="$HNC_DIR/run/stats_v6.lock"
+_ST_LOCK_ID=""
+_ST_WORK="$STATS_LOCK_DIR/dump"
+_stats_file() {
+    local size
+    [ ! -L "$1" ] || return 1
+    [ -e "$1" ] || return 0
+    [ -f "$1" ] && [ -r "$1" ] && size=$(stat -c %s "$1") &&
+        [ "$size" -le "${2:-1048576}" ]
+}
+_stats_pid() {
+    local p="" path="$STATS_LOCK_DIR/pid"
+    [ ! -L "$STATS_LOCK_DIR" ] && [ -d "$STATS_LOCK_DIR" ] &&
+        _stats_file "$path" 32 || return 1
+    [ -e "$path" ] || return 0
+    IFS= read -r p < "$path" || [ -n "$p" ] || [ ! -s "$path" ] || return 1
+    printf '%s\n' "$p"
+}
+_stats_remove_lock() {
+    local dir=$1
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ ! -L "$dir/dump" ] || return 1
+    if [ -d "$dir/dump" ]; then
+        rm -f "$dir/dump/"* && rmdir "$dir/dump" || return 1
+    fi
+    rm -f "$dir/pid" "$dir/ts" && rmdir "$dir"
+}
 stats_lock() {
-    mkdir -p "$HNC_DIR/run" 2>/dev/null
-    local _n=0 _lp _ts _now _stale _grave
+    [ ! -L "$HNC_DIR/run" ] && mkdir -p "$HNC_DIR/run" 2>/dev/null || return 1
+    local _n=0 _lp _ts _now _stale _grave _id
     while ! mkdir "$STATS_LOCK_DIR" 2>/dev/null; do
-        _lp=$(cat "$STATS_LOCK_DIR/pid" 2>/dev/null)
+        _id=$(stat -c '%d:%i' "$STATS_LOCK_DIR" 2>/dev/null) && _lp=$(_stats_pid) || return 1
         _stale=0
         case "$_lp" in
             ''|0*|*[!0-9]*|??????????*)
@@ -536,25 +561,37 @@ stats_lock() {
                 esac ;;
             *) [ ! -d "/proc/$_lp" ] && ! kill -0 "$_lp" 2>/dev/null && _stale=1 ;;
         esac
-        if [ "$_stale" = 1 ] && [ "$(cat "$STATS_LOCK_DIR/pid" 2>/dev/null)" = "$_lp" ]; then
-            _grave="$STATS_LOCK_DIR.stale.$$"
-            if mv "$STATS_LOCK_DIR" "$_grave" 2>/dev/null; then
-                rm -rf "$_grave"
+        if [ "$_stale" = 1 ] && mkdir "$STATS_LOCK_DIR/reclaim" 2>/dev/null; then
+            # 先占用回收权再重读，避免两个读者先后移走残留锁和新锁。
+            if [ "$_id" = "$(stat -c '%d:%i' "$STATS_LOCK_DIR")" ] &&
+                [ "$(_stats_pid)" = "$_lp" ] &&
+                _grave=$(mktemp -d "$HNC_DIR/run/.stats-old.XXXXXX") &&
+                mv "$STATS_LOCK_DIR" "$_grave/lock"; then
+                rmdir "$_grave/lock/reclaim" && _stats_remove_lock "$_grave/lock" && rmdir "$_grave" || return 1
                 continue
             fi
+            rmdir "$STATS_LOCK_DIR/reclaim" 2>/dev/null
+            return 1
         fi
         _n=$((_n + 1))
-        [ "$_n" -ge 30 ] && return 1
+        [ "$_n" -ge "${1:-30}" ] && return 1
         sleep 0.1 2>/dev/null || sleep 1
     done
-    echo "$$" > "$STATS_LOCK_DIR/pid" 2>/dev/null || { rmdir "$STATS_LOCK_DIR"; return 1; }
-    date +%s > "$STATS_LOCK_DIR/ts" 2>/dev/null
+    _ST_LOCK_ID=$(stat -c '%d:%i' "$STATS_LOCK_DIR") &&
+        (umask 077; set -C; echo "$$" > "$STATS_LOCK_DIR/pid") || { rmdir "$STATS_LOCK_DIR"; return 1; }
+    (umask 077; set -C; date +%s > "$STATS_LOCK_DIR/ts") 2>/dev/null ||
+        { stats_unlock; return 1; }
     return 0
 }
 
+_stats_owned() {
+    [ -n "$_ST_LOCK_ID" ] && [ "$(_stats_pid)" = "$$" ] &&
+        [ "$_ST_LOCK_ID" = "$(stat -c '%d:%i' "$STATS_LOCK_DIR")" ]
+}
 stats_unlock() {
-    [ "$(cat "$STATS_LOCK_DIR/pid" 2>/dev/null)" = "$$" ] && rm -rf "$STATS_LOCK_DIR" 2>/dev/null
-    return 0
+    _stats_owned || return 1
+    _ST_LOCK_ID=""
+    _stats_remove_lock "$STATS_LOCK_DIR"
 }
 
 # 幂等维护单 IP 的 v4 HNC_STATS 规则:
@@ -615,115 +652,180 @@ function canon_ip6(raw,    s, hal, nl, nr, L, R, z, out, i, h) {
 }
 '
 
-_ip6_stats_dump() {
-    _ipt_resolve
-    [ "$_IPV6_PROBED" = "1" ] && [ "$IPV6_OK" = "0" ] && return 0
-    command -v "${IP6T%% *}" >/dev/null 2>&1 || return 0
-    $IP6T -t mangle -L HNC_STATS -nvx 2>/dev/null | awk "$_IP6_CANON_AWK"'
-    $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 == "RETURN" {
-        b = $2 + 0
-        mac = ""
-        for (i = 4; i <= NF; i++) {
-            if ($i == "MAC" && i < NF) { mac = tolower($(i+1)); break }
-        }
-        if (mac != "") {
-            tx[mac] += b
-            next
-        }
-        for (i = 4; i < NF; i++) {
-            if ($i == "::/0" && $(i+1) != "::/0" && $(i+1) ~ /:/) {
-                raw_dst = tolower($(i+1))
-                sub(/\/128$/, "", raw_dst)
-                dst = canon_ip6(raw_dst)
-                rx[dst] += b
-                if (!(dst in raw_of)) raw_of[dst] = raw_dst
-                break
-            }
-        }
+# Shell 回退与 Go 的累计口径一致。awk 数值是 double，超过 2^53 后逐位相加，
+# 上限取 int64 最大值，不能把合法大计数打印成科学计数或负数。
+_STATS_AWK="$_IP6_CANON_AWK"'
+function stat_mac(s,    a,j) {
+    if (split(s,a,":")!=6) return 0
+    for(j=1;j<=6;j++) if(a[j]!~/^[0-9a-fA-F][0-9a-fA-F]$/) return 0
+    return 1
+}
+function stat_ip4(s,    a,j) {
+    if (split(s,a,"[.]")!=4) return 0
+    for(j=1;j<=4;j++) if(a[j]!~/^(0|[1-9][0-9]?[0-9]?)$/ || a[j]+0>255) return 0
+    return 1
+}
+function stat_ip6(s,    a,j,n,k) {
+    sub(/\/128$/,"",s)
+    if (s!~/:/ || s~/[^0-9a-fA-F:]/ || s~/:::/ || length(s)>39) return 0
+    if (gsub(/::/,"::",s)>1 || s~/^:[^:]/ || s~/[^:]:$/) return 0
+    n=split(s,a,":"); k=0
+    for(j=1;j<=n;j++) if(a[j]!=""){if(length(a[j])>4)return 0;k++}
+    return index(s,"::") ? (k>0 && k<8) : (k==8)
+}
+function count_ok(s) {return s~/^[0-9]+$/ && length(s)<=20}
+function valid_map(n,addr,mac,    key) {
+    if(n!=2 || !stat_ip6(addr) || !stat_mac(mac)) return 0
+    key=canon_ip6(addr)
+    if((key in checked_map) && checked_map[key]!=tolower(mac)) return 0
+    checked_map[key]=tolower(mac)
+    return 1
+}
+function valid_ret(n,mac,rx,tx) {
+    return (n==2 || n==3) && stat_mac(mac) && count_ok(rx) && (n==2 || count_ok(tx)) && !checked_ret[tolower(mac)]++
+}
+function add_count(a,b,    k,n,q,i,j) {
+    if (length(a)<15 && length(b)<15) return sprintf("%.0f",a+b)
+    q=0; k=""; i=length(a); j=length(b)
+    while(i || j || q) {
+        n=q
+        if(i) n+=substr(a,i--,1)+0
+        if(j) n+=substr(b,j--,1)+0
+        k=(n%10) k; q=int(n/10)
+    }
+    sub(/^0+/,"",k)
+    if (length(k)>19 || (length(k)==19 && ("x" k)>"x9223372036854775807")) return "9223372036854775807"
+    return k=="" ? "0" : k
+}
+'
+
+# 完整接收退出码及输出后才解析。正常热路径每族只查一次；仅在旧版 -w
+# 报参数不兼容时去掉 -w 2，绝不使用无限等待的裸 -w。
+_stats_xt() {
+    local cmd=$1 file=$2
+    shift 2
+    cmd=${cmd% -w}
+    (
+        ulimit -f 2048 2>/dev/null || exit 1
+        if command -v timeout >/dev/null 2>&1; then
+            timeout -k 1 2 $cmd -t mangle "$@"
+        else
+            $cmd -t mangle "$@"
+        fi
+    ) > "$file" 2> "$_ST_WORK/error"
+}
+
+# rc=8 仅供 stats_all 判断无 v6 能力。ensure 已确认 HNC_STATS 存在，
+# 因此重读时同样的 8 表示证据发生变化，不能继续回收旧地址。
+_stats_dump() {
+    local family=$1 cmd=$2 raw="$_ST_WORK/raw" rc=0 err
+    if ! command -v "${cmd%% *}" >/dev/null 2>&1; then
+        [ "$family" != 6 ] || return 8
+        return 1
+    fi
+    _stats_xt "$cmd" "$raw" -L HNC_STATS -nvx || rc=$?
+    if [ "$rc" = 2 ] && [ ! -s "$raw" ] && [ "$cmd" != "${cmd% -w 2}" ]; then
+        cmd=${cmd% -w 2}
+        rc=0
+        _stats_xt "$cmd" "$raw" -L HNC_STATS -nvx || rc=$?
+    fi
+    if [ "$rc" != 0 ]; then
+        [ "$family" = 6 ] && [ ! -s "$raw" ] || return 1
+        err=$(head -c 512 "$_ST_WORK/error") || return 1
+        case "$rc:$err" in
+            [13]:*"Table does not exist"*|[13]:*"table does not exist"*|[13]:*"Address family not supported"*) return 8 ;;
+            1:*"No chain/target/match"*|1:*"Chain 'HNC_STATS' does not exist"*|1:*"chain 'HNC_STATS' does not exist"*)
+                # 链不存在必须与可读的 mangle 全表一致。锁超时、无权限、
+                # 读回截断或链仍在均不可降级。
+                _stats_xt "$cmd" "$raw" -S && _stats_file "$raw" && awk '
+                    $1=="-P" && $2=="FORWARD" && $3~/^(ACCEPT|DROP)$/ {policy=1}
+                    $1!~/^-(P|A|N)$/ || NF<2 || ($1=="-N" && NF!=2) {bad=1}
+                    {for(i=2;i<=NF;i++) if($i=="HNC_STATS") bad=1}
+                    END {exit !(policy && !bad)}' "$raw" || return 1
+                return 8 ;;
+        esac
+        return 1
+    fi
+    [ -s "$raw" ] && _stats_file "$raw" || return 1
+    awk -v fam="$family" "$_STATS_AWK"'
+    !NF {next}
+    $1=="Chain" && $2=="HNC_STATS" && !chain && !rows {chain=1;next}
+    $1=="pkts" && $2=="bytes" && $3=="target" && chain && !rows && $NF=="destination" {columns=1;next}
+    {
+        # legacy 有 "--" 列，iptables-nft 省略该列。
+        first=($5=="--" ? 8 : 7)
+        if (!count_ok($1) || !count_ok($2) || $3!="RETURN" || NF<=first) exit 1
+        src=$first; dst=$(first+1); rows++
+        if (fam==4) {
+            sub(/\/32$/,"",src); sub(/\/32$/,"",dst)
+            if (NF!=first+1) exit 1
+            if (src=="0.0.0.0/0" && stat_ip4(dst)) rx[dst]=add_count(rx[dst],$2)
+            else if (dst=="0.0.0.0/0" && stat_ip4(src)) tx[src]=add_count(tx[src],$2)
+            else exit 1
+        } else if (NF==first+3 && src=="::/0" && dst=="::/0" && $(first+2)=="MAC" && stat_mac($NF)) {
+            mac=tolower($NF); tx[mac]=add_count(tx[mac],$2)
+        } else if (NF==first+1 && src=="::/0" && stat_ip6(dst)) {
+            dst=tolower(dst); sub(/\/128$/,"",dst)
+            key=canon_ip6(dst); rx[key]=add_count(rx[key],$2); raw_of[key]=dst
+        } else exit 1
     }
     END {
-        for (m in tx) printf "MAC %s %.0f\n", m, tx[m]
-        for (d in rx) printf "DST %s %.0f %s\n", d, rx[d], raw_of[d]
-    }'
+        if (!rows && !(chain && columns)) exit 1
+        for (m in tx) printf "%s %s %s\n",(fam==4?"TX":"MAC"),m,tx[m]
+        for (d in rx) printf "%s %s %s %s\n",(fam==4?"RX":"DST"),d,rx[d],raw_of[d]
+    }' "$raw"
+}
+_ip6_stats_dump() {
+    _stats_dump 6 "$IP6T"
 }
 
 ensure_stats_online() {
+    local rc=0
+    stats_lock || return 11
+    trap 'stats_unlock' EXIT
+    trap 'exit 143' HUP INT TERM
+    (umask 077; mkdir "$_ST_WORK") && _stats_inputs_safe && _stats_maintain || rc=1
+    stats_unlock || rc=1
+    trap - EXIT HUP INT TERM
+    return "$rc"
+}
+
+_stats_maintain() {
     _ipt_resolve
-    local devices_flat="$HNC_DIR/run/devices.flat"
-    local devices_file="$HNC_DIR/data/devices.json"
+    _stats_owners || return 1
     local v6_map="$HNC_DIR/run/stats_v6_map"
     local v6_ret="$HNC_DIR/run/stats_v6_retired"
 
-    stats_lock || return 11
     if ! $IPT -t mangle -L HNC_STATS -n >/dev/null 2>&1; then
-        $IPT -t mangle -N HNC_STATS 2>/dev/null
-        rm -f "$v6_map" "$v6_ret" 2>/dev/null
+        # v4 读失败或新建并不意味着 v6 字节归零。
+        $IPT -t mangle -N HNC_STATS 2>/dev/null &&
+            $IPT -t mangle -L HNC_STATS -n >/dev/null 2>&1 || return 1
     fi
     $IPT -t mangle -C FORWARD -j HNC_STATS 2>/dev/null \
         || $IPT -t mangle -I FORWARD 3 -j HNC_STATS 2>/dev/null \
-        || $IPT -t mangle -A FORWARD -j HNC_STATS 2>/dev/null
+        || $IPT -t mangle -A FORWARD -j HNC_STATS 2>/dev/null || return 1
     if ipv6_mangle_ok; then
         if ! $IP6T -t mangle -L HNC_STATS -n >/dev/null 2>&1; then
-            $IP6T -t mangle -N HNC_STATS 2>/dev/null
-            rm -f "$v6_map" "$v6_ret" 2>/dev/null
+            $IP6T -t mangle -N HNC_STATS 2>/dev/null &&
+                $IP6T -t mangle -L HNC_STATS -n >/dev/null 2>&1 || return 1
         fi
         $IP6T -t mangle -C FORWARD -j HNC_STATS 2>/dev/null \
             || $IP6T -t mangle -I FORWARD 3 -j HNC_STATS 2>/dev/null \
-            || $IP6T -t mangle -A FORWARD -j HNC_STATS 2>/dev/null
+            || $IP6T -t mangle -A FORWARD -j HNC_STATS 2>/dev/null || return 1
+    else
+        [ ! -e "$v6_map" ] && [ ! -e "$v6_ret" ] || return 1
+        [ "$IPV6_OK" = 0 ] || ! command -v "${IP6T%% *}" >/dev/null 2>&1 || return 1
     fi
 
-    local online_tmp="$HNC_DIR/run/.stats_online.$$"
-    local mac_tmp="$HNC_DIR/run/.stats_mac.$$"
-    local on_macs_tmp="$HNC_DIR/run/.stats_onmac.$$"
-    : > "$mac_tmp"
-    if [ -s "$devices_flat" ]; then
-        awk -F'[ \t|]+' '
-            /^[[:space:]]*#/ || NF < 2 { next }
-            {
-                m = ""; ip = ""
-                for (i = 1; i <= NF; i++) {
-                    if (m == "" && $i ~ /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/) m = tolower($i)
-                    else if (ip == "" && $i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) ip = $i
-                }
-                if (m != "" && ip != "") printf "%s %s\n", ip, m
-            }
-        ' "$devices_flat" 2>/dev/null > "$mac_tmp"
-    fi
-    if [ ! -s "$mac_tmp" ]; then
-        if [ ! -s "$devices_file" ]; then
-            rm -f "$online_tmp" "$mac_tmp" "$on_macs_tmp" 2>/dev/null
-            stats_unlock
-            return 0
-        fi
-        # 校验 devices.json 为完整闭合 JSON: 避免半写/截断瞬间误判全部设备离线;
-        # 若为合法空对象 "{}"(最后一台客户端已离线满 90s), 允许继续执行双栈离线清场!
-        local _trimmed_first _trimmed_last _json_valid=0
-        _trimmed_first=$(tr -d ' \t\r\n' < "$devices_file" 2>/dev/null | cut -c1)
-        _trimmed_last=$(tr -d ' \t\r\n' < "$devices_file" 2>/dev/null | awk '{print substr($0, length($0), 1)}')
-        [ "$_trimmed_first" = "{" ] && [ "$_trimmed_last" = "}" ] && _json_valid=1
-        if [ "$_json_valid" != "1" ]; then
-            rm -f "$online_tmp" "$mac_tmp" "$on_macs_tmp" 2>/dev/null
-            stats_unlock
-            return 0
-        fi
-        grep -oE '"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}"[[:space:]]*:[[:space:]]*\{[^}]*\}' "$devices_file" 2>/dev/null | \
-        while IFS= read -r blk; do
-            m=$(printf '%s' "$blk" | sed -nE 's/^"([0-9a-fA-F:]{17})".*/\1/p' | tr 'A-F' 'a-f')
-            ip=$(printf '%s' "$blk" | sed -nE 's/.*"ip"[[:space:]]*:[[:space:]]*"([0-9.]+)".*/\1/p')
-            [ -n "$m" ] && [ -n "$ip" ] && printf '%s %s\n' "$ip" "$m"
-        done > "$mac_tmp"
-    fi
-    awk '{print $2}' "$mac_tmp" | sort -u > "$on_macs_tmp"
-    if [ -s "$mac_tmp" ]; then
-        awk '{print $1}' "$mac_tmp" | sort -u > "$online_tmp"
-    else
-        grep -oE '"ip"[[:space:]]*:[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' "$devices_file" 2>/dev/null \
-            | sed -nE 's/.*"([0-9.]+)".*/\1/p' | sort -u > "$online_tmp"
-    fi
+    local online_tmp="$_ST_WORK/online" mac_tmp="$_ST_WORK/owners" on_macs_tmp="$_ST_WORK/onmac"
+    # 没有清单时不可清场。明确的空对象 {} 才允许清理最后一台离线设备。
+    [ -s "$mac_tmp" ] || [ -s "$_ST_WORK/devices" ] || return 0
+    awk '!seen[$2]++ {print $2}' "$mac_tmp" > "$on_macs_tmp" &&
+        awk '!seen[$1]++ {print $1}' "$mac_tmp" > "$online_tmp" || return 1
 
     while IFS= read -r ip; do
         [ -z "$ip" ] && continue
-        _ensure_v4_stats_ip "$ip"
+        _ensure_v4_stats_ip "$ip" || return 1
     done < "$online_tmp"
 
     # 合法数据源下(含 "{}" 全员离线): 清理已离线 IPv4 计数规则
@@ -743,6 +845,7 @@ ensure_stats_online() {
     #      保证 v4+v6 同步归零, 杜绝重连时 cur<prev 非对称残留引发 limit_policy 重复扣减配额!
     if ipv6_mangle_ok; then
         local iface neigh_tmp d6_now act_d6_tmp del_d6_tmp _cnt _extra _n6_raw
+        _stats_file "$HNC_DIR/run/iface.cache" 128 || return 1
         iface=$(cat "$HNC_DIR/run/iface.cache" 2>/dev/null | tr -d '\r\n ')
         [ -z "$iface" ] && iface=$(sh "$HNC_DIR/bin/device_detect.sh" iface 2>/dev/null | tr -d '\r\n ')
 
@@ -770,10 +873,10 @@ ensure_stats_online() {
         done
 
         # 2) 采集当前活跃的全局/ULA IPv6 邻居(仅限在线 MAC; ip -6 neigh 失败时回退 ip neigh)
-        neigh_tmp="$HNC_DIR/run/.stats_n6.$$"
-        act_d6_tmp="$HNC_DIR/run/.stats_act6.$$"
-        del_d6_tmp="$HNC_DIR/run/.stats_del6.$$"
-        d6_now="$HNC_DIR/run/.stats_d6now.$$"
+        neigh_tmp="$_ST_WORK/n6"
+        act_d6_tmp="$_ST_WORK/act6"
+        del_d6_tmp="$_ST_WORK/del6"
+        d6_now="$_ST_WORK/d6now"
         : > "$neigh_tmp"
         if [ -n "$iface" ] && [ -s "$on_macs_tmp" ]; then
             if ! _n6_raw=$(ip -6 neigh show dev "$iface" 2>/dev/null) || { [ -z "$_n6_raw" ] && [ -z "${HNC_TEST_MODE:-}" ]; }; then
@@ -806,19 +909,21 @@ ensure_stats_online() {
         done < "$neigh_tmp"
 
         # 3) 读取当前内核 IPv6 HNC_STATS 计数: 对已不在活跃邻居表中的 /128 规则执行结转或离线淘汰
-        _ip6_stats_dump > "$d6_now"
-        : > "${v6_map}.tmp"
-        : > "${v6_ret}.tmp"
-        : > "$del_d6_tmp"
+        # 空快照或错误不能当作旧地址已退役。读失败时完整保留原始映射。
+        _ip6_stats_dump > "$d6_now" && _stats_owned &&
+            _stats_file "$v6_map" && _stats_file "$v6_ret" || return 1
+        : > "$_ST_WORK/map" && : > "$_ST_WORK/ret" && : > "$del_d6_tmp" || return 1
         awk -v nf="$neigh_tmp" -v onf="$on_macs_tmp" -v d6="$d6_now" \
             -v v6m="$v6_map" -v v6r="$v6_ret" \
-            -v out_map="${v6_map}.tmp" -v out_ret="${v6_ret}.tmp" -v out_del="$del_d6_tmp" "$_IP6_CANON_AWK"'
+            -v out_map="$_ST_WORK/map" -v out_ret="$_ST_WORK/ret" -v out_del="$del_d6_tmp" "$_STATS_AWK"'
         BEGIN {
             while ((getline m < onf) > 0) if (m != "") on[m] = 1
             close(onf)
             while ((getline ln < v6m) > 0) {
-                split(ln, a, " ")
-                if (a[1] != "" && a[2] != "") owner[canon_ip6(a[1])] = tolower(a[2])
+                n=split(ln, a, " ")
+                if (!n) continue
+                if (!valid_map(n,a[1],a[2])) exit 1
+                owner[canon_ip6(a[1])] = tolower(a[2])
             }
             close(v6m)
             while ((getline ln < nf) > 0) {
@@ -830,22 +935,24 @@ ensure_stats_online() {
             }
             close(nf)
             while ((getline ln < v6r) > 0) {
-                split(ln, a, " ")
+                n=split(ln, a, " ")
+                if (!n) continue
+                if (!valid_ret(n,a[1],a[2],a[3])) exit 1
                 m = tolower(a[1])
                 if (m in on) {
-                    ret_rx[m] = a[2] + 0
-                    ret_tx[m] = a[3] + 0
+                    ret_rx[m] = add_count("",a[2])
+                    ret_tx[m] = add_count("",a[3])
                 }
             }
             close(v6r)
             while ((getline ln < d6) > 0) {
                 split(ln, a, " ")
                 if (a[1] != "DST") continue
-                ca = a[2]; b = a[3] + 0; raw_d = (a[4] != "" ? a[4] : a[2])
+                ca = a[2]; b = a[3]; raw_d = (a[4] != "" ? a[4] : a[2])
                 if (ca in active) continue
                 own = owner[ca]
                 if (own != "" && (own in on) && b > 0) {
-                    ret_rx[own] += b
+                    ret_rx[own] = add_count(ret_rx[own],b)
                 }
                 print raw_d > out_del
                 if (raw_d != ca) print ca > out_del
@@ -857,12 +964,23 @@ ensure_stats_online() {
             }
             for (m in ret_rx) {
                 if ((m in on) && (ret_rx[m] > 0 || ret_tx[m] > 0)) {
-                    printf "%s %.0f %.0f\n", m, ret_rx[m], ret_tx[m] > out_ret
+                    printf "%s %s %s\n", m, ret_rx[m], add_count("",ret_tx[m]) > out_ret
                 }
             }
-        }'
-        mv -f "${v6_map}.tmp" "$v6_map" 2>/dev/null || { rm -f "${v6_map}.tmp" 2>/dev/null; : > "$v6_map" 2>/dev/null || true; }
-        mv -f "${v6_ret}.tmp" "$v6_ret" 2>/dev/null || { rm -f "${v6_ret}.tmp" 2>/dev/null; : > "$v6_ret" 2>/dev/null || true; }
+        }' || return 1
+        _stats_owned && _stats_file "$v6_map" && _stats_file "$v6_ret" || return 1
+        # 两个文件共享统计锁。第二次改名失败必须还原第一份，否则重试时
+        # 无法确定旧 /128 归属；两份均提交前不删内核记录。
+        [ ! -f "$v6_map" ] || cp "$v6_map" "$_ST_WORK/previous" || return 1
+        mv -f "$_ST_WORK/map" "$v6_map" || return 1
+        if ! mv -f "$_ST_WORK/ret" "$v6_ret"; then
+            if [ -f "$_ST_WORK/previous" ]; then
+                mv -f "$_ST_WORK/previous" "$v6_map" || return 1
+            else
+                rm -f "$v6_map" || return 1
+            fi
+            return 1
+        fi
 
         # 4) 从内核链彻底删除已结转/已离线的 -d <ip6>/128 规则(含任何孤立 -d 规则)
         if [ -s "$del_d6_tmp" ]; then
@@ -892,95 +1010,102 @@ ensure_stats_online() {
     fi
 
     rm -f "$online_tmp" "$mac_tmp" "$on_macs_tmp" 2>/dev/null
-    stats_unlock
+    return 0
+}
+
+_stats_inputs_safe() {
+    [ ! -L "$HNC_DIR/data" ] && _stats_file "$HNC_DIR/run/devices.flat" 4194304 &&
+        _stats_file "$HNC_DIR/data/devices.json" 4194304 &&
+        _stats_file "$HNC_DIR/run/stats_v6_map" && _stats_file "$HNC_DIR/run/stats_v6_retired"
+}
+
+# 设备表只用于将 IPv6 计数归回 IPv4，保持旧版非空 flat 优先。不能用
+# 损坏的清单产生看似合理的单栈总数。同一 MAC 的 IPv6 计数只加入一个地址。
+_stats_owners() {
+    local flat="$HNC_DIR/run/devices.flat" json="$HNC_DIR/data/devices.json" owners="$_ST_WORK/owners" rc=0
+    : > "$owners" || return 1
+    if [ -s "$flat" ]; then
+        awk -F'[ \t|]+' "$_STATS_AWK"'
+            !NF || /^[[:space:]]*($|#)/ {next}
+            {
+                m="";ip=""
+                for(i=1;i<=NF;i++) {
+                    if (!m && stat_mac($i)) m=tolower($i)
+                    else if (!ip && stat_ip4($i)) ip=$i
+                }
+                if(!m) exit 1
+                if(ip) print ip,m
+            }' "$flat" > "$owners" || return 1
+    fi
+    if [ ! -s "$owners" ] && [ -f "$json" ]; then
+        [ -f "$HNC_DIR/bin/json_guard.sh" ] && [ ! -L "$HNC_DIR/bin/json_guard.sh" ] || return 1
+        tr '\r\n' '  ' < "$json" > "$_ST_WORK/devices" || return 1
+        sh "$HNC_DIR/bin/json_guard.sh" "$_ST_WORK/devices" >/dev/null || return 1
+        grep -Eq '^[[:space:]]*\{.*\}[[:space:]]*$' "$_ST_WORK/devices" || return 1
+        grep -oE '"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}"[[:space:]]*:[[:space:]]*\{[^}]*\}' \
+            "$_ST_WORK/devices" > "$_ST_WORK/blocks" || rc=$?
+        [ "$rc" -le 1 ] || return 1
+        awk -F'"' "$_STATS_AWK"'
+            {
+                for(i=4;i<NF;i+=2) if($i=="ip" && stat_ip4($(i+2))) {print $(i+2),tolower($2); break}
+            }' "$_ST_WORK/blocks" > "$owners" || return 1
+        [ -s "$owners" ] || grep -Eq '^[[:space:]]*\{[[:space:]]*\}[[:space:]]*$' "$_ST_WORK/devices" || return 1
+    fi
+    awk '($1 in owner) && owner[$1]!=$2 {exit 1} {owner[$1]=$2}' "$owners"
+}
+
+_stats_collect() {
+    local v6_map="$HNC_DIR/run/stats_v6_map" v6_ret="$HNC_DIR/run/stats_v6_retired" rc=0
+    local d4="$_ST_WORK/v4" d6="$_ST_WORK/v6"
+    _stats_dump 4 "$IPT" > "$d4" || return 1
+    _ip6_stats_dump > "$d6" || rc=$?
+    _stats_owned && _stats_inputs_safe || return 1
+    # 维护脚本只有成功读取 IPv6 链后才发布这些文件，即使文件当前为空，
+    # 也不能把后来丢失的 IPv6 工具或链当作一开始就不支持。
+    [ "$rc" = 0 ] || { [ "$rc" = 8 ] && [ ! -e "$v6_map" ] && [ ! -e "$v6_ret" ]; } || return 1
+    _stats_owners || return 1
+    [ -f "$v6_map" ] || v6_map=/dev/null
+    [ -f "$v6_ret" ] || v6_ret=/dev/null
+    awk "$_STATS_AWK"'
+        !NF {next}
+        FILENAME==ARGV[1] {
+            if(!($2 in mac_ip)) mac_ip[$2]=$1
+            next
+        }
+        FILENAME==ARGV[2] {
+            if(!valid_map(NF,$1,$2)) exit 1
+            next
+        }
+        FILENAME==ARGV[3] {
+            if(!valid_ret(NF,$1,$2,$3)) exit 1
+            m=tolower($1)
+            ip=mac_ip[m]
+            if(ip!=""){rx[ip]=add_count(rx[ip],$2); tx[ip]=add_count(tx[ip],$3); seen[ip]=1}
+            next
+        }
+        {
+            if(FILENAME==ARGV[4]) ip=$2
+            else ip=mac_ip[$1=="MAC" ? $2 : checked_map[$2]]
+            if(ip=="") next
+            if($1=="MAC" || $1=="TX") tx[ip]=add_count(tx[ip],$3)
+            else rx[ip]=add_count(rx[ip],$3)
+            seen[ip]=1
+        }
+        END {for(ip in seen) printf "%s %s %s\n",ip,(ip in rx ? rx[ip] : "0"),(ip in tx ? tx[ip] : "0")}
+    ' "$_ST_WORK/owners" "$v6_map" "$v6_ret" "$d4" "$d6"
 }
 
 stats_all() {
-    _ipt_resolve
-    local devices_flat="$HNC_DIR/run/devices.flat"
-    local devices_file="$HNC_DIR/data/devices.json"
-    local v6_map="$HNC_DIR/run/stats_v6_map"
-    local v6_ret="$HNC_DIR/run/stats_v6_retired"
-    local d4_tmp="$HNC_DIR/run/.s4.$$" d6_tmp="$HNC_DIR/run/.s6.$$" map_tmp="$HNC_DIR/run/.sm.$$"
-
-    stats_lock || return 11
-    $IPT -t mangle -L HNC_STATS -nvx 2>/dev/null > "$d4_tmp"
-    _ip6_stats_dump > "$d6_tmp"
-    : > "$map_tmp"
-    # 优先读取 run/devices.flat 快路径(避免每轮正则切片 JSON), 缺失或无记录时回退 devices.json
-    if [ -s "$devices_flat" ]; then
-        awk -F'[ \t|]+' '
-            /^[[:space:]]*#/ || NF < 2 { next }
-            {
-                m = ""; ip = ""
-                for (i = 1; i <= NF; i++) {
-                    if (m == "" && $i ~ /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/) m = tolower($i)
-                    else if (ip == "" && $i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) ip = $i
-                }
-                if (m != "" && ip != "") printf "%s %s\n", ip, m
-            }
-        ' "$devices_flat" 2>/dev/null > "$map_tmp"
-    fi
-    if [ ! -s "$map_tmp" ] && [ -f "$devices_file" ]; then
-        grep -oE '"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}"[[:space:]]*:[[:space:]]*\{[^}]*\}' "$devices_file" 2>/dev/null | \
-        while IFS= read -r blk; do
-            m=$(printf '%s' "$blk" | sed -nE 's/^"([0-9a-fA-F:]{17})".*/\1/p' | tr 'A-F' 'a-f')
-            ip=$(printf '%s' "$blk" | sed -nE 's/.*"ip"[[:space:]]*:[[:space:]]*"([0-9.]+)".*/\1/p')
-            [ -n "$m" ] && [ -n "$ip" ] && printf '%s %s\n' "$ip" "$m"
-        done > "$map_tmp"
-    fi
-
-    awk -v d4="$d4_tmp" -v d6="$d6_tmp" -v mp="$map_tmp" -v v6m="$v6_map" -v v6r="$v6_ret" "$_IP6_CANON_AWK"'
-    BEGIN {
-        while ((getline ln < mp) > 0) {
-            split(ln, a, " ")
-            if (a[1] != "" && a[2] != "" && !(a[2] in mac_ip)) mac_ip[a[2]] = a[1]
-        }
-        close(mp)
-        while ((getline ln < v6m) > 0) {
-            split(ln, a, " ")
-            if (a[1] != "" && a[2] != "") ip6_owner[canon_ip6(a[1])] = tolower(a[2])
-        }
-        close(v6m)
-        while ((getline ln < v6r) > 0) {
-            split(ln, a, " ")
-            if (a[1] != "") { ret_rx[tolower(a[1])] = a[2] + 0; ret_tx[tolower(a[1])] = a[3] + 0 }
-        }
-        close(v6r)
-        # 兼容 legacy xtables(含 "--" opt 列, NF>=9, src=f[8] dst=f[9]) 与
-        # Android 14-16 iptables-nft(空 opt 列, NF==8, src=f[7] dst=f[8]):
-        # HNC_STATS 的 IPv4 规则无扩展 match, 末尾两列恒为 <src> <dst>。
-        while ((getline ln < d4) > 0) {
-            n = split(ln, f, " ")
-            if (n >= 8 && f[1] ~ /^[0-9]+$/ && f[2] ~ /^[0-9]+$/ && f[3] == "RETURN") {
-                src = f[n - 1]; dst = f[n]
-                sub(/\/32$/, "", src); sub(/\/32$/, "", dst)
-                if (src != "0.0.0.0/0" && dst == "0.0.0.0/0") { tx[src] += f[2] + 0; seen[src] = 1 }
-                else if (src == "0.0.0.0/0" && dst != "0.0.0.0/0") { rx[dst] += f[2] + 0; seen[dst] = 1 }
-            }
-        }
-        close(d4)
-        while ((getline ln < d6) > 0) {
-            split(ln, a, " ")
-            if (a[1] == "MAC" && (a[2] in mac_ip)) {
-                ip4 = mac_ip[a[2]]; tx[ip4] += a[3] + 0; seen[ip4] = 1
-            } else if (a[1] == "DST") {
-                m = ip6_owner[canon_ip6(a[2])]
-                if (m != "" && (m in mac_ip)) {
-                    ip4 = mac_ip[m]; rx[ip4] += a[3] + 0; seen[ip4] = 1
-                }
-            }
-        }
-        close(d6)
-        for (m in ret_rx) {
-            if (m in mac_ip) {
-                ip4 = mac_ip[m]; rx[ip4] += ret_rx[m]; tx[ip4] += ret_tx[m]; seen[ip4] = 1
-            }
-        }
-        for (ip in seen) printf "%s %.0f %.0f\n", ip, rx[ip] + 0, tx[ip] + 0
-    }'
-    rm -f "$d4_tmp" "$d6_tmp" "$map_tmp" 2>/dev/null
-    stats_unlock
+    local rows rc=0
+    # Go 兜底预算 3 秒。读锁忙时返回 11，交由下一次采样处理。
+    stats_lock 10 || return 11
+    trap 'stats_unlock' EXIT
+    trap 'exit 143' HUP INT TERM
+    (umask 077; mkdir "$_ST_WORK") && rows=$(_stats_collect) || rc=1
+    stats_unlock || rc=1
+    trap - EXIT HUP INT TERM
+    [ "$rc" = 0 ] || return "$rc"
+    [ -z "$rows" ] || printf '%s\n' "$rows"
 }
 
 # ─── 命令分发 ────────────────────────────────────────────────
