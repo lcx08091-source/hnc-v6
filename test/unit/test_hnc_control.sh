@@ -291,6 +291,10 @@ case "$*" in
     'qdisc show dev wlan2') echo 'qdisc htb 1: root' ;;
     'class show dev wlan2') cat "$HNC_DIR/classes" ;;
     'filter show dev wlan2 parent 1:') cat "$HNC_DIR/filters" ;;
+    'filter show dev wlan2 parent 1:5') cat "$HNC_DIR/inner" ;;
+    'filter del dev wlan2 parent 1:5 protocol all pref 1 handle 0x14000000/0xfc000000 fw') : > "$HNC_DIR/inner" ;;
+    'class del dev wlan2 parent 1:5 classid 1:9005')
+        awk '$3!="1:9005"' "$HNC_DIR/classes" > "$HNC_DIR/classes.next" && mv "$HNC_DIR/classes.next" "$HNC_DIR/classes" ;;
     'class del dev wlan2 classid '*)
         awk -v id="$6" '$3!=id' "$HNC_DIR/classes" > "$HNC_DIR/classes.next" && mv "$HNC_DIR/classes.next" "$HNC_DIR/classes" ;;
     'filter del dev wlan2 parent 1: protocol '*)
@@ -298,16 +302,28 @@ case "$*" in
 esac
 EOF
 } > "$MOCK_BIN_DIR/tc"
-if control pause | grep -q '"state":"paused"' &&
+# 同一个类名不足以证明归属。先故意缺少父类上的应用签名，确保没有执行部分删除。
+: > "$HNC_DIR/inner"
+protected=0
+if ! control pause | grep -q '"state":"paused"' &&
+    ! grep -Eq '^tc\|(class|filter|qdisc) del dev wlan2 ' "$MOCK_LOG" &&
+    [ "$(cat "$HNC_DIR/data/hnc.paused")" = pausing ]; then
+    protected=1
+fi
+echo 'filter parent 1:5 protocol all pref 1 fw chain 0 handle 0x14000000/0xfc000000 classid 1:9005' > "$HNC_DIR/inner"
+if [ "$protected" = 1 ] && control pause | grep -q '"state":"paused"' &&
     grep -q 'pref 1 handle 0x850000/0xff0000 fw' "$MOCK_LOG" &&
     grep -q 'pref 105 handle 800::800 u32' "$MOCK_LOG" &&
-    grep -q 'class del dev wlan2 classid 1:9005' "$MOCK_LOG" &&
+    grep -q 'filter del dev wlan2 parent 1:5 protocol all pref 1 handle 0x14000000/0xfc000000 fw' "$MOCK_LOG" &&
+    grep -q 'class del dev wlan2 parent 1:5 classid 1:9005' "$MOCK_LOG" &&
+    ! grep -Eq '^class htb 1:(5|6|9005) ' "$HNC_DIR/classes" &&
+    grep -q '^class htb 1:9007 parent 1:7' "$HNC_DIR/classes" &&
     grep -q 'class del dev wlan2 classid 1:5' "$MOCK_LOG" &&
     grep -q 'class del dev wlan2 classid 1:6' "$MOCK_LOG" &&
     grep -q 'pref 1 handle 0x860000/0xff0000 fw' "$MOCK_LOG" &&
     ! grep -Eq 'qdisc del dev wlan2 root|0x870000|0x890000|classid 1:9$|classid 1:7|classid 1:9007|parent 1: pref 1$' "$MOCK_LOG"; then
     test_pass
 else
-    test_fail "共享队列误删或漏删"
+    test_fail "共享队列误删或漏删，缺少分类器时保护状态=$protected"
 fi
 mock_teardown
