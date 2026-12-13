@@ -86,11 +86,17 @@ class_exists() {
 }
 
 
+# 运行记录与锁共目录。拒绝目录、符号链接和同名临时文件，防止
+# Root 截断其他路径，也避免 mv 把记录移入目录后返回假成功。
+tc_marker_temp() {
+    [ ! -d "$1" ] && [ ! -L "$1" ] && (umask 077; mktemp "$1.tmp.XXXXXX")
+}
+
 tc_save_marker() {
-    local path=$1 value=$2
-    (umask 077; printf '%s\n' "$value" > "$path.tmp.$$") &&
-        mv -f "$path.tmp.$$" "$path" && return 0
-    rm -f "$path.tmp.$$" 2>/dev/null
+    local path=$1 value=$2 tmp
+    tmp=$(tc_marker_temp "$path") || return 1
+    printf '%s\n' "$value" > "$tmp" && mv -f "$tmp" "$path" && return 0
+    rm -f "$tmp" 2>/dev/null
     log_error "cannot update ownership marker: ${path##*/}"
     return 1
 }
@@ -250,19 +256,23 @@ tc_read_mirred() {
 }
 
 tc_own_filter() {
-    local marker=$1 row=$2
-    if [ -f "$marker" ] && grep -Fxq "$row" "$marker"; then return 0; fi
-    { if [ -f "$marker" ]; then cat "$marker" || return 1; fi; printf '%s\n' "$row"; } > "$marker.tmp.$$" &&
-        mv -f "$marker.tmp.$$" "$marker" && return 0
-    rm -f "$marker.tmp.$$" 2>/dev/null
-    return 1
+    local marker=$1 row=$2 old=""
+    [ ! -L "$marker" ] || return 1
+    if [ -f "$marker" ]; then
+        grep -Fxq "$row" "$marker" && return 0
+        old=$(cat "$marker") || return 1
+    fi
+    if [ -n "$old" ]; then row="$old
+$row"; fi
+    tc_save_marker "$marker" "$row"
 }
 
 tc_forget_filter() {
-    local marker=$1 row=$2
+    local marker=$1 row=$2 updated
+    [ ! -L "$marker" ] || return 1
     [ -f "$marker" ] || return 0
-    awk -v row="$row" '$0!=row' "$marker" > "$marker.tmp.$$" && mv -f "$marker.tmp.$$" "$marker" || return 1
-    if [ ! -s "$marker" ]; then rm -f "$marker"; fi
+    updated=$(awk -v row="$row" '$0!=row' "$marker") || return 1
+    if [ -z "$updated" ]; then rm -f "$marker"; else tc_save_marker "$marker" "$updated"; fi
 }
 
 tc_mirred_remove() {

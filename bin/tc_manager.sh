@@ -44,9 +44,7 @@ command -v hnc_dev_mark_hex >/dev/null 2>&1 || {
 ' $(( 0x00800000 | ($1 << 16) )); }
 }
 RULES_FILE=$HNC_DIR/data/rules.json
-# rc3.1.30 Bug B 修复 · restore 时用 devices.json 的实时 IP, rules.json 只作 fallback
-# devices.json 由 hotspotd C daemon 实时维护 (netlink RTGRP_NEIGH),
-# rules.json 里的 ip 字段可能是上次会话的旧值 · 手机热点 NAT 段每次随机.
+# IP 只从已校验的在线表读取，规则文件中的历史 IP 不能证明当前归属。
 DEVICES_FILE=$HNC_DIR/data/devices.json
 LOG=$HNC_DIR/logs/tc.log
 
@@ -283,10 +281,7 @@ netem_remember() {
         return $?
     fi
     idx=$(tc_ifindex "$dev") || idx=-
-    printf '%s %s %s %s\n' "$idx" "$delay" "$jitter" "$loss" > "$marker.tmp.$$" &&
-        mv -f "$marker.tmp.$$" "$marker" && return 0
-    rm -f "$marker.tmp.$$" 2>/dev/null
-    return 1
+    tc_save_marker "$marker" "$idx $delay $jitter $loss"
 }
 
 netem_remembered() {
@@ -670,9 +665,8 @@ _mark_for_class_id() {
 # class 1:N 下挂了 3 个子 class(实时 / 交互 / 后台), 它成了 HTB 内部节点, 叶子
 # qdisc 由子 class 各自持有 —— 设备级的叶子操作(延迟 netem / SQM / 低延迟叶子)
 # 对它一律跳过(内核对内部节点 graft 叶子会 EINVAL)。
-# run/app_qos.state 每行 "<dev> <class_id>"(apply_app_qos.sh 维护)。文件不存在
-# (默认 = 没有设备开)时只做一次文件判断, 不发任何 tc 命令 —— 关闭时命令序列
-# 与 v5.29 逐条一致(test/unit/test_v530_app_qos.sh 对照 golden)。
+# 状态文件可以表示正在构建中的子树，也可能在进程退出后丢失。
+# 修改设备叶子前还需检查真实的直接子类，读不到时保护现状。
 APP_QOS_STATE="$HNC_DIR/run/app_qos.state"
 APP_LIMITS_DEVS="$HNC_DIR/run/app_limits.devs"
 app_qos_owns_class() {
@@ -686,7 +680,11 @@ app_limits_owns_class() {
 subclasses_own_class() {
     app_qos_owns_class "$1" "$2" && return 0
     app_limits_owns_class "$1" "$2" && return 0
-    return 1
+    local classes
+    classes=$(tc_dump_dev class "$1") || return 0
+    printf '%s\n' "$classes" | awk -v p="1:$2" '
+        $1=="class" && $2=="htb" && $4=="parent" && $5==p{found=1}
+        END{exit !found}'
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -881,6 +879,20 @@ tc_u32_ip_rows() {
         END{finish(); if(bad)exit 2}'
 }
 
+# 地址已不再属于本设备时，先移除本设备旧 IPv4 分类器。不能因 fw
+# 标记仍存在而把 DHCP 重分配后的流量继续送入旧队列。
+tc_filter_u32_clear() {
+    local dev=$1 prio=$2 cid=$3 direction=$4 rows h key
+    rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") || return 1
+    [ -n "$rows" ] || return 0
+    while read -r h key; do
+        [ -n "$h" ] || continue
+        tc filter del dev "$dev" parent 1: protocol ip pref "$prio" handle "$h" u32 2>/dev/null || return 1
+    done <<EOF
+$rows
+EOF
+    rows=$(tc_u32_ip_rows "$dev" "$prio" "$cid" "$direction") && [ -z "$rows" ]
+}
 tc_filter_u32_set() {
     local dev=$1 prio=$2 ip=$3 cid=$4 direction=$5 key rows h addr kept=0 changed=0
     key=$(tc_ipv4_key "$ip") || return 2
@@ -1018,6 +1030,8 @@ ensure_device_class() {
         tc_filter_u32_set "$dev" "$prio" "$ip" "$class_id" "$direction" || rc=$?
         if [ "$rc" = 2 ]; then return 1; fi
         [ "$rc" != 0 ] || u32_ok=1
+    elif [ "$ip" = - ] || [ "${ip#*:}" != "$ip" ]; then
+        tc_filter_u32_clear "$dev" "$prio" "$class_id" "$direction" || return 1
     fi
     # IFB 的转发先于 PREROUTING，单独 fw 无法证明上传已进入该设备类。
     if [ "$dev" = "$IFB_IFACE" ] && [ "$u32_ok" != 1 ]; then
@@ -1344,24 +1358,7 @@ police_burst_bytes() {
 }
 
 _resolve_mac_by_mid() {
-    local _mid="$1"
-    [ -n "$_mid" ] && [ -f "$RULES_FILE" ] || return 0
-    tr -d '\r\n' < "$RULES_FILE" 2>/dev/null | awk -v want="$_mid" '
-    {
-        s = $0
-        while (match(s, /"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}"[[:space:]]*:[[:space:]]*\{[^{}]*\}/)) {
-            blk = substr(s, RSTART, RLENGTH)
-            s = substr(s, RSTART + RLENGTH)
-            if (match(blk, /"mark_id"[[:space:]]*:[[:space:]]*[0-9]+/)) {
-                seg = substr(blk, RSTART, RLENGTH)
-                sub(/.*:[[:space:]]*/, "", seg)
-                if (seg == want) {
-                    print tolower(substr(blk, 2, 17))
-                    exit
-                }
-            }
-        }
-    }'
+    _validate_mark_id "$1" && sh "$HNC_DIR/bin/tc_restore_plan.sh" - "$1"
 }
 
 # 为每个来源地址验证方向、分类器和速率。部分内核禁止 fw，已验证的
@@ -1604,7 +1601,7 @@ set_sqm() {
     netem_restore_leaf "$iface" "$class_id" "$down" || failed=1
     netem_restore_leaf "$IFB_IFACE" "$class_id" "$up" || failed=1
     if [ "$failed" != 0 ]; then
-        : > "$HNC_DIR/run/tc_restore_pending"
+        tc_save_marker "$HNC_DIR/run/tc_restore_pending" ""
         return 14
     fi
     return "$rc"
@@ -1944,17 +1941,10 @@ _hnc_install_clsact_bpf() {
 }
 
 _hnc_mark_restore_done() {
-    local _rd_iface=$1 _rd_idx _rd_epoch
-    [ -n "$_rd_iface" ] || return 0
-    [ -d "$HNC_DIR/run" ] || return 0
-    _rd_idx=$(cat "/sys/class/net/$_rd_iface/ifindex" 2>/dev/null)
-    case "$_rd_idx" in *[!0-9]*|'') _rd_idx=0 ;; esac
-    _rd_epoch=$(date +%s 2>/dev/null)
-    case "$_rd_epoch" in *[!0-9]*|'') _rd_epoch=0 ;; esac
-    printf 'iface=%s ifindex=%s attempt=0 epoch=%s\n' "$_rd_iface" "$_rd_idx" "$_rd_epoch" \
-        > "$HNC_DIR/run/tc_restore_done.tmp" 2>/dev/null || return 0
-    mv -f "$HNC_DIR/run/tc_restore_done.tmp" "$HNC_DIR/run/tc_restore_done" 2>/dev/null \
-        || rm -f "$HNC_DIR/run/tc_restore_done.tmp" 2>/dev/null
+    local idx now donefile="$HNC_DIR/run/tc_restore_done"
+    idx=$(tc_ifindex "$1") && [ "$idx" = "$2" ] || return 1
+    now=$(date +%s) || return 1
+    tc_save_marker "$donefile" "iface=$1 ifindex=$idx attempt=0 epoch=$now"
 }
 
 apply_global_shaper_if_enabled() {
@@ -2169,10 +2159,7 @@ delay_runtime_state() {
     local iface=$1 mid=$2 idx marker
     idx=$(tc_ifindex "$iface") || idx=-
     marker="$HNC_DIR/run/tc_delay_$mid"
-    printf '%s %s %s %s %s %s\n' "$iface" "$idx" "$3" "$4" "$5" "$6" > "$marker.tmp.$$" &&
-        mv -f "$marker.tmp.$$" "$marker" && return 0
-    rm -f "$marker.tmp.$$" 2>/dev/null
-    return 1
+    tc_save_marker "$marker" "$iface $idx $3 $4 $5 $6"
 }
 
 # 同一个 tc_action.lock 内先保存两侧，后写入并核验。只有确认旧上行
@@ -2260,7 +2247,7 @@ set_delay() {
     netem_restore_leaf "$IFB_IFACE" "$cid" "$up_before" || rollback=1
     if [ "$rollback" != 0 ]; then
         delay_runtime_state "$iface" "$mark_id" "$delay_ms" "$jitter_ms" "$loss" pending || true
-        : > "$HNC_DIR/run/tc_restore_pending"
+        tc_save_marker "$HNC_DIR/run/tc_restore_pending" ""
         log_error "set_delay: rollback unverified $iface 1:$cid"
         return 14
     fi
@@ -2268,47 +2255,30 @@ set_delay() {
     return 1
 }
 
-set_all() {
-    # hotfix16.4: set_limit / set_delay may return 8 for partial success
-    # (downlink/egress applied, IFB uplink unavailable). Do not abort restore/apply in that case.
-    local rc_limit rc_delay partial=0
-    set_limit "$1" "$2" "$3" "$4" "${8:-}"
-    rc_limit=$?
-    [ "$rc_limit" = "8" ] && partial=1
-    [ "$rc_limit" != "0" ] && [ "$rc_limit" != "8" ] && return "$rc_limit"
-
-    set_delay "$1" "$2" "$5" "${6:-0}" "${7:-0}" "${8:-}"
-    rc_delay=$?
-    [ "$rc_delay" = "8" ] && partial=1
-    [ "$rc_delay" != "0" ] && [ "$rc_delay" != "8" ] && return "$rc_delay"
-
-    [ "$partial" = "1" ] && return 8
-    return 0
-}
-
 # ─── 移除设备所有规则 ────────────────────────────────────────
 # 只有回读确认本设备类和过滤器已消失，才释放设备归属和二级队列记录。
 tc_forget_device_state() {
-    local iface=$1 cid=$2 file
+    local iface=$1 cid=$2 file temp
     for file in "$APP_QOS_STATE" "$APP_LIMITS_DEVS" "$HNC_DIR/run/app_limits.tree"; do
         [ -f "$file" ] || continue
+        temp=$(tc_marker_temp "$file") || return 1
         awk -v dev="$iface" -v c="$cid" '
             $1==dev && $2==c {next}
             $1=="DEV" && $2==dev && $3==c {next}
             ($1=="APP"||$1=="DEF") && $2==dev && $3=="1:" c {next}
-            {print}' "$file" > "$file.tmp.$$" || return 1
-        if cmp -s "$file.tmp.$$" "$file" 2>/dev/null; then
-            rm -f "$file.tmp.$$"
+            {print}' "$file" > "$temp" || return 1
+        if cmp -s "$temp" "$file" 2>/dev/null; then
+            rm -f "$temp"
             continue
         fi
         # 清设备时仅释放该设备的持有记录。让观察器随后同步应用链，
         # 避免此处在 tc_action.lock 内调用锁顺序相反的子脚本。
-        : > "$HNC_DIR/run/app_limit.dirty" || return 1
+        tc_save_marker "$HNC_DIR/run/app_limit.dirty" "" || return 1
         rm -f "$HNC_DIR/run/app_limits.full_state.sig" "$HNC_DIR/run/app_qos.sig" || return 1
-        if [ -s "$file.tmp.$$" ]; then
-            mv -f "$file.tmp.$$" "$file" || return 1
+        if [ -s "$temp" ]; then
+            mv -f "$temp" "$file" || return 1
         else
-            rm -f "$file.tmp.$$" "$file" || return 1
+            rm -f "$temp" "$file" || return 1
         fi
     done
 }
@@ -2338,366 +2308,132 @@ remove_device() {
     return 0
 }
 
-get_current_ip() {
-    local mac=$1
-    [ -f "$DEVICES_FILE" ] || { echo ""; return; }
-    tr -d '\r\n' < "$DEVICES_FILE" 2>/dev/null | awk -v m="$mac" '
-    {
-        s = tolower($0)
-        needle = "\"" tolower(m) "\""
-        pos = 1
-        while ((off = index(substr(s, pos), needle)) > 0) {
-            idx = pos + off - 1
-            tail = substr(s, idx + length(needle))
-            if (match(tail, /^[[:space:]]*:[[:space:]]*\{/)) {
-                rest = substr(tail, RSTART + RLENGTH)
-                depth = 1; ins = 0; endpos = 0; n = length(rest)
-                for (i = 1; i <= n && depth > 0; i++) {
-                    c = substr(rest, i, 1)
-                    if (ins) {
-                        if (c == "\\") { i++; continue }
-                        if (c == "\"") ins = 0
-                    } else {
-                        if (c == "\"") ins = 1
-                        else if (c == "{") depth++
-                        else if (c == "}") { depth--; if (depth == 0) { endpos = i - 1; break } }
-                    }
-                }
-                blk = (endpos > 0) ? substr(rest, 1, endpos) : ""
-                if (match(blk, /"ip"[[:space:]]*:[[:space:]]*"[0-9.]+"/)) {
-                    seg = substr(blk, RSTART, RLENGTH)
-                    if (match(seg, /[0-9.]+/)) {
-                        print substr(seg, RSTART, RLENGTH)
-                        exit
-                    }
-                }
-                exit
-            }
-            pos = idx + length(needle)
-        }
-    }
-    '
+# 仅能力不足或等待上线时返回 8，保留原因供能力/设备变化时重新同步。
+# 数据无效、命令失败或无法回读都应返回硬错误，保留恢复待办。
+restore_partial() {
+    RESTORE_PARTIAL="${RESTORE_PARTIAL}$1 $2 $3
+"
 }
 
-
-current_iface_prefix24() {
-    local iface=$1 ip
-    ip=$(ip -4 addr show "$iface" 2>/dev/null | awk '/inet /{split($2,a,"/"); print a[1]; exit}')
-    [ -n "$ip" ] || return 1
-    echo "$ip" | awk -F. 'NF==4{print $1"."$2"."$3"."}'
+restore_device() {
+    local iface=$1 mac=$2 mid=$3 ip=$4 down=$5 up=$6 delay=$7 jitter=$8 loss=$9
+    shift 9
+    local sqm=$1 pending=$2 target=$3 rc=0 active=0 out
+    local HNC_CLIENT_MAC="$mac" HNC_SKIP_INNER_V6_SYNC=1
+    if [ "$pending" = 1 ]; then
+        restore_partial "$iface" "$mid" pending_sync
+        down=0; up=0
+    elif [ "$target" = 1 ]; then
+        restore_partial "$iface" "$mid" down_only
+    fi
+    if [ "$delay" != 0 ] || [ "$jitter" != 0 ] || [ "$loss" != 0 ]; then active=1; fi
+    if [ "$down" = 0 ] && [ "$up" = 0 ] && [ "$active" = 0 ] && [ "$sqm" = 0 ]; then return 0; fi
+    if ! tc_limit_supported_runtime; then
+        restore_partial "$iface" "$mid" unsupported
+        return 0
+    fi
+    # MARK 是按 MAC/IPv6 分类的前提，失败不能继续写 TC 并向上层报成功。
+    sh "$HNC_DIR/bin/iptables_manager.sh" mark "$ip" "$mac" "$mid" || return 1
+    RESTORE_MARKED=1
+    if [ "$down" != 0 ] || [ "$up" != 0 ]; then
+        set_limit "$iface" "$mid" "$down" "$up" "$ip" || rc=$?
+        case "$rc" in
+            0) ;;
+            8) if uplink_supported_runtime && [ "$ip" != - ]; then RESTORE_RETRY=1; fi
+               if [ "$down" = 0 ]; then restore_partial "$iface" "$mid" unsupported
+               else restore_partial "$iface" "$mid" down_only; fi ;;
+            66) restore_partial "$iface" "$mid" unsupported ;;
+            *) return "$rc" ;;
+        esac
+    fi
+    if [ "$active" = 1 ] || [ "$sqm" = 1 ]; then
+        if uplink_supported_runtime && ! tc_ifb_path_ready "$iface"; then
+            ensure_ingress_mirred_v1 "$iface" || log "restore: IFB unavailable for $iface"
+        fi
+    fi
+    rc=0
+    set_delay "$iface" "$mid" "$delay" "$jitter" "$loss" "$ip" || rc=$?
+    case "$rc" in
+        0) if [ "$DELAY_MODE" = egress_only ]; then
+               restore_partial "$iface" "$mid" egress_only
+               if uplink_supported_runtime && [ "$ip" != - ]; then RESTORE_RETRY=1; fi
+           fi ;;
+        66) restore_partial "$iface" "$mid" unsupported ;;
+        *) return "$rc" ;;
+    esac
+    # 弱网优先，用户预设的 SQM 留在配置中，关闭弱网后自动挂回。
+    if [ "$sqm" = 1 ] && [ "$active" = 0 ]; then
+        rc=0
+        out=$(set_sqm "$iface" "$mid" on "$ip") || rc=$?
+        case "$rc:$out" in
+            0:SQM_APPLY_MODE=on*) ;;
+            0:SQM_APPLY_MODE=egress_only*)
+                restore_partial "$iface" "$mid" sqm_egress_only
+                if uplink_supported_runtime && [ "$ip" != - ]; then RESTORE_RETRY=1; fi ;;
+            66:*|67:*) restore_partial "$iface" "$mid" sqm_unsupported ;;
+            *) return 1 ;;
+        esac
+    fi
+    return 0
 }
 
-ip_prefix24() {
-    echo "$1" | awk -F. 'NF==4{print $1"."$2"."$3"."}'
-}
-
-# v3.4.1：彻底移除 python3 依赖。改用纯 awk 解析 rules.json，
-# 正确处理浮点数（v3.3.6 用 grep `[0-9]*` 会把 0.8 截断为 0 这种祖传 bug
-# 已经修复，但仍依赖 python3。某些精简 ROM 没有 python3，restore 直接静默
-# 失败，看起来"重启后规则丢了"。现在用 awk 一遍解析整个 MAC block，
-# 输出 mark_id|ip|down|up|delay|jitter 格式。）
 restore_rules() {
-    log "Restoring rules from $RULES_FILE"
-    [ -f "$RULES_FILE" ] || return 0
-    local iface=${1:-}
+    local iface=${1:-} plan idx type mac mid ip down up delay jitter loss sqm pending target rc
+    local failures=0 partial="$HNC_DIR/run/tc_restore_partial"
+    local RESTORE_PARTIAL="" RESTORE_MARKED=0
+    RESTORE_RETRY=0
+    RESTORE_NOTIFY=0
     [ -n "$iface" ] || iface=$(sh "$HNC_DIR/bin/device_detect.sh" iface)
-    # v5.9.91 修: 空 iface 提前退出(对齐 init_tc 的守卫)。启动早期 device_detect
-    # 可能探测失败,旧代码 iface="" 时整条恢复链空跑,末尾的 clsact 安装也拿到
-    # 空 iface 只打 WARN —— watchdog 以为恢复完成,实际什么都没恢复。
-    if [ -z "$iface" ] || ! ip link show "$iface" >/dev/null 2>&1; then
-        log_error "restore_rules: skipped, invalid iface='$iface'"
+    if ! tc_valid_iface "$iface" || [ "$iface" = "$IFB_IFACE" ] ||
+        ! idx=$(tc_ifindex "$iface") || ! ip link show dev "$iface" >/dev/null 2>&1; then
+        log_error "restore_rules: invalid iface=$iface"
         return 1
     fi
-    local cur_prefix; cur_prefix=$(current_iface_prefix24 "$iface" 2>/dev/null)
-    local limit_supported=1 delay_supported=1
-    tc_limit_supported_runtime || limit_supported=0
-    tc_delay_supported_runtime || delay_supported=0
-    [ "$limit_supported" = "0" ] && log_tc_unsupported_once "restore_rules" "tc_htb"
-    [ "$delay_supported" = "0" ] && log_tc_unsupported_once "restore_rules" "tc_netem"
-
-    # v5.0 alpha.2 hotfix2: 强制装 ingress mirred (保证重启后上行限速生效)
-    # watchdog 判定 "qdisc htb 1: 已存在" (oplus 装的) 时会跳过 init_tc, 导致
-    # install_ingress_mirred 从没被调用。restore_rules 开头强制调一次, 幂等,
-    # 保证 HNC 的 pref 1 matchall → ifb0 就位。
-    if [ -n "$iface" ] && ip link show "$iface" >/dev/null 2>&1; then
-        if uplink_supported_runtime; then
-            install_ingress_mirred "$iface"
-        else
-            log_uplink_unsupported_once "restore_rules"
+    plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface") || {
+        log_error "restore_rules: cannot validate configuration snapshots"
+        return 1
+    }
+    while read -r type mac mid ip down up delay jitter loss sqm pending target; do
+        [ -n "$type" ] || continue
+        tc_action_lock_renew || return 12
+        [ "$idx" = "$(tc_ifindex "$iface")" ] || return 1
+        rc=0
+        case "$type" in
+            blacklist) sh "$HNC_DIR/bin/iptables_manager.sh" blacklist_add "" "$mac" || rc=$? ;;
+            device) restore_device "$iface" "$mac" "$mid" "$ip" "$down" "$up" "$delay" "$jitter" "$loss" "$sqm" "$pending" "$target" || rc=$? ;;
+            *) rc=1 ;;
+        esac
+        if [ "$rc" != 0 ]; then
+            failures=$((failures+1))
+            log_error "restore_rules: $type $mac field/mark=$mid failed rc=$rc"
         fi
+    done <<EOF
+$plan
+EOF
+    tc_action_lock_renew || return 12
+    [ "$idx" = "$(tc_ifindex "$iface")" ] || return 1
+    if [ "$RESTORE_MARKED" = 1 ] && ! sh "$HNC_DIR/bin/v6_sync.sh" sync >> "$LOG" 2>&1; then
+        log_error "restore_rules: IPv6 sync failed"
+        failures=$((failures+1))
     fi
-
-    # 提取所有设备 MAC（只匹配 devices 对象里有 mark_id 的条目）
-    # rc3.1.34 修 #15: 之前 `grep -oE` 全文搜会把 blacklist 数组里的 MAC 也匹进来.
-    # 这些 MAC 在下面 awk 找 `"$mac": {` 模式时永远 fail, fields 空 → continue.
-    # 正确性 OK 但浪费 N 次全文件 awk 扫. 现在用 awk 锁定 devices section, 只在
-    # 那里抽 MAC. brace counting 跟 #11 一样识别字符串 (hostname 含 brace).
-    local macs; macs=$(awk '
-    BEGIN { in_devices = 0; depth = 0; in_string = 0 }
-    {
-        line = $0
-        i = 1
-        while (i <= length(line)) {
-            if (!in_devices) {
-                # 找 "devices": {
-                rest = substr(line, i)
-                if (match(rest, /"devices"[[:space:]]*:[[:space:]]*\{/)) {
-                    i += RSTART + RLENGTH - 1
-                    in_devices = 1
-                    depth = 1
-                    in_string = 0
-                    continue
-                }
-                i++
-            } else {
-                c = substr(line, i, 1)
-                if (in_string) {
-                    if (c == "\\") {
-                        i += 2
-                        continue
-                    } else if (c == "\"") {
-                        in_string = 0
-                    }
-                } else {
-                    if (c == "\"") {
-                        # 可能是 mac key, 试着抽 17 字符 mac
-                        rest = substr(line, i)
-                        if (match(rest, /^"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}"[[:space:]]*:/)) {
-                            mac = substr(rest, 2, 17)
-                            print tolower(mac)
-                        }
-                        in_string = 1
-                    } else if (c == "{") {
-                        depth++
-                    } else if (c == "}") {
-                        depth--
-                        if (depth == 0) {
-                            in_devices = 0  # devices section 结束
-                        }
-                    }
-                }
-                i++
-            }
-        }
-    }' "$RULES_FILE" | sort -u)
-    local restore_fail_streak=0
-    # v5.9.0: 侧信道失败计数(iptables mark / blacklist_add)。此前这些返回值被
-    # 静默丢弃 —— gate/mac 自阻塞时代每台设备的 mark 都超时失败且无人知晓。
-    # 失败不中断循环(尽力恢复其余设备),但计数>0 时 restore 最终 rc=1。
-    local restore_side_fail=0 restore_tc_fail=0
-    export HNC_SKIP_INNER_V6_SYNC=1
-    for mac in $macs; do
-        # v5.9.1 P1: 续租失败 = 锁已易主(被陈旧回收交给别人)。必须立即中止:
-        # 继续跑就是无锁写 tc 树,正是这把锁要防的双写者。rc 12 复用 dispatcher
-        # 既有的 busy 约定,watchdog 据此判为"竞争"而非"修复失败",不污染熔断。
-        if ! tc_action_lock_renew; then
-            unset HNC_SKIP_INNER_V6_SYNC
-            log_error "restore_rules: 锁已易主, 中止恢复 (mac=$mac)"
-            return 12
-        fi
-        # v3.4.1：纯 awk 解析。先在 rules.json 里定位 "mac": { ... } 块，
-        # 然后从块里逐字段抽 mark_id/ip/down_mbps/up_mbps/delay_ms/jitter_ms。
-        # 不依赖 python3，浮点数原样保留。
-        # rc3.1.34 修 #11: brace counting 必须跳过 JSON 字符串内的 `{` `}`.
-        # 之前 hostname 含 `{` `}` (DHCP option 12 / mDNS, 罕见但合法字符) 会
-        # 让 depth 计数错位 → block 边界错 → 后续 mark_id 字段抽不到 → 设备
-        # restore 失败 (限速规则丢失). 加 in_string 状态机, 见 `"` 翻转状态,
-        # 字符串内的 brace 不计入 depth. 同时识别 `\"` (转义引号不结束字符串)
-        # 和 `\\` (转义反斜杠).
-        local fields; fields=$(awk -v mac="$mac" '
-        { doc = doc $0 "\n" }
-        END {
-            pat = "\"" mac "\"[[:space:]]*:[[:space:]]*\\{"
-            if (match(doc, pat)) {
-                start = RSTART + RLENGTH
-                depth = 1
-                in_string = 0
-                i = start
-                while (i <= length(doc) && depth > 0) {
-                    c = substr(doc, i, 1)
-                    if (in_string) {
-                        if (c == "\\") {
-                            # 转义序列, 跳过下一字符 (\" \\ 都不算字符串边界)
-                            i++
-                        } else if (c == "\"") {
-                            in_string = 0
-                        }
-                    } else {
-                        if (c == "\"") in_string = 1
-                        else if (c == "{") depth++
-                        else if (c == "}") depth--
-                    }
-                    i++
-                }
-                block = substr(doc, start, i - start - 1)
-                mark_id = ""; ip = ""; down = "0"; up = "0"; delay = "0"; jitter = "0"; loss = "0"; sqm = "false"; limit_disabled = 0
-                n = split(block, parts, ",")
-                for (j = 1; j <= n; j++) {
-                    if (match(parts[j], /"mark_id"[[:space:]]*:[[:space:]]*[0-9]+/)) {
-                        s = substr(parts[j], RSTART, RLENGTH)
-                        sub(/.*:[[:space:]]*/, "", s); mark_id = s
-                    } else if (match(parts[j], /"ip"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
-                        s = substr(parts[j], RSTART, RLENGTH)
-                        sub(/.*:[[:space:]]*"/, "", s); sub(/"$/, "", s); ip = s
-                    } else if (match(parts[j], /"down_mbps"[[:space:]]*:[[:space:]]*[0-9.]+/)) {
-                        s = substr(parts[j], RSTART, RLENGTH)
-                        sub(/.*:[[:space:]]*/, "", s); down = s
-                    } else if (match(parts[j], /"up_mbps"[[:space:]]*:[[:space:]]*[0-9.]+/)) {
-                        s = substr(parts[j], RSTART, RLENGTH)
-                        sub(/.*:[[:space:]]*/, "", s); up = s
-                    } else if (match(parts[j], /"limit_enabled"[[:space:]]*:[[:space:]]*(false|"false")/)) {
-                        limit_disabled = 1
-                    } else if (match(parts[j], /"delay_ms"[[:space:]]*:[[:space:]]*[0-9.]+/)) {
-                        s = substr(parts[j], RSTART, RLENGTH)
-                        sub(/.*:[[:space:]]*/, "", s); delay = s
-                    } else if (match(parts[j], /"jitter_ms"[[:space:]]*:[[:space:]]*[0-9.]+/)) {
-                        s = substr(parts[j], RSTART, RLENGTH)
-                        sub(/.*:[[:space:]]*/, "", s); jitter = s
-                    } else if (match(parts[j], /"loss_pct"[[:space:]]*:[[:space:]]*[0-9.]+/)) {
-                        # rc5.1.1 修 S1: restore_rules 之前忽略了 loss_pct,
-                        # 导致用户设置的丢包率每次重启都被清零 (下面 set_all
-                        # 调用硬编码 "0"). 现在正确解析并传递.
-                        s = substr(parts[j], RSTART, RLENGTH)
-                        sub(/.*:[[:space:]]*/, "", s); loss = s
-                    } else if (match(parts[j], /"sqm_enabled"[[:space:]]*:[[:space:]]*true/)) {
-                        # rc20: 每设备低延迟标志, restore 时一并恢复 AQM 叶子
-                        sqm = "true"
-                    }
-                }
-                if (mark_id != "") {
-                    if (limit_disabled) { down = "0"; up = "0" }
-                    print mark_id "|" ip "|" down "|" up "|" delay "|" jitter "|" loss "|" sqm
-                    exit
-                }
-            }
-        }' "$RULES_FILE")
-        [ -z "$fields" ] && continue
-
-        local mark_id; mark_id=$(echo "$fields" | cut -d'|' -f1)
-        local ip;      ip=$(echo      "$fields" | cut -d'|' -f2)
-        local down;    down=$(echo    "$fields" | cut -d'|' -f3)
-        local up;      up=$(echo      "$fields" | cut -d'|' -f4)
-        local delay;   delay=$(echo   "$fields" | cut -d'|' -f5)
-        local jitter;  jitter=$(echo  "$fields" | cut -d'|' -f6)
-        local loss;    loss=$(echo    "$fields" | cut -d'|' -f7)
-        local sqm;     sqm=$(echo     "$fields" | cut -d'|' -f8)
-        [ -z "$mark_id" ] && continue
-
-        # rc3.1.30 Bug B: 优先用 devices.json 里的实时 IP.
-        # 手机热点 NAT 段每次随机 (Ling 实测从 10.41.31.x 漂到 10.206.148.x 漂到
-        # 10.231.141.x), rules.json 里的 IP 可能是上次会话旧值, restore 时
-        # tc u32 filter 装到旧 IP 新流量不 match, 限速/延迟全失效.
-        # 实时 IP 查不到 (设备还没上线) 时保留 rules.json 的 fallback.
-        # rc3.1.31: 补 else 分支打 stale log, 方便真机装机后 grep "no live IP" 计数
-        # 走 stale 路径的规则数量 · 配合 do_full_init 里 +15s 的 delayed restore,
-        # 期望第一次 restore 有若干 stale, 第二次 restore 全部收敛 (客户端已上线).
-        local live_ip; live_ip=$(get_current_ip "$mac")
-        if [ -n "$live_ip" ] && [ "$live_ip" != "$ip" ]; then
-            log "  IP updated from rules.json($ip) to live($live_ip) for $mac"
-            ip="$live_ip"
-        elif [ -z "$live_ip" ]; then
-            log "  no live IP for $mac in devices.json, using stale rules.json($ip)"
-            # hotfix17.3: skip TC restore for stale offline rules from an old
-            # hotspot subnet. Mi 10 changes NAT segments frequently; restoring
-            # old 192.168.x.y rules can hold locks and break current actions.
-            if [ -n "$ip" ] && [ -n "$cur_prefix" ]; then
-                stale_prefix=$(ip_prefix24 "$ip")
-                if [ -n "$stale_prefix" ] && [ "$stale_prefix" != "$cur_prefix" ]; then
-                    log "  restore skip stale-offline $mac: rule ip=$ip not in current hotspot prefix ${cur_prefix}x"
-                    continue
-                fi
-            fi
-        fi
-
-        local want_limit=0 want_delay=0 want_sqm=0
-        if gt0 "${down:-0}" || gt0 "${up:-0}"; then want_limit=1; fi
-        if gt0 "${delay:-0}" || gt0 "${jitter:-0}" || gt0 "${loss:-0}"; then want_delay=1; fi
-        if [ "$sqm" = "true" ]; then want_sqm=1; fi
-        if [ "$want_limit" = "1" ] && [ "$limit_supported" = "0" ]; then
-            log "  restore skip limit for $mac: tc_htb=false"
-            down=0; up=0; want_limit=0
-        fi
-        if [ "$want_delay" = "1" ] && [ "$delay_supported" = "0" ]; then
-            log "  restore skip delay for $mac: tc_netem/tc_htb unsupported"
-            delay=0; jitter=0; loss=0; want_delay=0
-        fi
-        # rc20: 低延迟需要 HTB 叶子类; tc_htb 不支持就别恢复
-        if [ "$want_sqm" = "1" ] && [ "$limit_supported" = "0" ]; then want_sqm=0; fi
-        if [ "$want_limit" = "0" ] && [ "$want_delay" = "0" ] && [ "$want_sqm" = "0" ]; then
-            log "  restore skip tc for $mac: all tc features unsupported or rule is zero"
-            continue
-        fi
-
-        log "Restoring: $mac mark=$mark_id ip=${ip:-(v6-only)} dn=${down}M up=${up}M delay=${delay}ms loss=${loss}%"
-        sh "$HNC_DIR/bin/iptables_manager.sh" mark "${ip:--}" "$mac" "$mark_id"
-        mark_rc=$?
-        if [ "$mark_rc" -ne 0 ]; then
-            restore_side_fail=$((restore_side_fail + 1))
-            log_error "restore_rules: iptables mark failed for $mac rc=$mark_rc (counted, continuing)"
-        fi
-        if HNC_CLIENT_MAC="$mac" set_all "$iface" "$mark_id" "${down:-0}" "${up:-0}" "${delay:-0}" "${jitter:-0}" "${loss:-0}" "$ip"; then
-            restore_fail_streak=0
-        else
-            restore_fail_streak=$((restore_fail_streak + 1))
-            restore_tc_fail=$((restore_tc_fail + 1))
-            log_error "restore_rules: failed for $mac mark=$mark_id streak=$restore_fail_streak"
-            if [ "$restore_fail_streak" -ge 2 ]; then
-                log_error "restore_rules: abort after 2 consecutive failures to avoid holding gate_lock/UI stall"
-                break
-            fi
-        fi
-        # rc20: 恢复每设备「低延迟」AQM 叶子(set_all 之后, 延迟未占叶子时才生效)
-        if [ "$want_sqm" = "1" ]; then
-            if ! set_sqm "$iface" "$mark_id" on "$ip" >/dev/null 2>&1; then
-                restore_tc_fail=$((restore_tc_fail + 1))
-                log_error "restore_rules: set_sqm on failed for $mac"
-            fi
-        fi
-    done
-    unset HNC_SKIP_INNER_V6_SYNC
-    if [ -f "$HNC_DIR/bin/v6_sync.sh" ]; then
-        sh "$HNC_DIR/bin/v6_sync.sh" sync >> "$LOG" 2>&1 || true
-    fi
-
-    # 恢复黑名单
-    # 修复:旧逐行 in_bl 循环假设 "blacklist": [...] 跨行,但 json_set.sh bl_add
-    # 写出的是单行格式 `"blacklist": ["aa:...","bb:..."]`,in_bl 在同一行先被
-    # 置 1 立刻又被 ']' 置 0,后面 if 分支永远进不去 → 重启后黑名单从不恢复。
-    # 改成:一次性抽整段 "blacklist":[...],再从段里抽所有 MAC,不依赖行边界。
-    # v5.9.0: 原 `grep | while read` 管道的 while 体在子 shell 里,失败计数
-    # 传不回父 shell;MAC 是无空白 token,word-splitting 安全,改 for 循环。
-    local bl_seg bl_macs bl_mac bl_rc
-    bl_seg=$(grep -oE '"blacklist"[[:space:]]*:[[:space:]]*\[[^]]*\]' "$RULES_FILE" 2>/dev/null)
-    if [ -n "$bl_seg" ]; then
-        # v5.9.1 P1: 同上 —— 锁易主即中止(见 per-MAC 循环处注释)
-        if ! tc_action_lock_renew; then
-            log_error "restore_rules: 锁已易主, 中止恢复 (blacklist 阶段)"
-            return 12
-        fi
-        bl_macs=$(echo "$bl_seg" | grep -oE '([0-9a-f]{2}:){5}[0-9a-f]{2}')
-        for bl_mac in $bl_macs; do
-            [ -n "$bl_mac" ] || continue
-            sh "$HNC_DIR/bin/iptables_manager.sh" blacklist_add "" "$bl_mac"
-            bl_rc=$?
-            if [ "$bl_rc" -ne 0 ]; then
-                restore_side_fail=$((restore_side_fail + 1))
-                log_error "restore_rules: blacklist_add failed for $bl_mac rc=$bl_rc (counted, continuing)"
-            fi
-        done
-    fi
-
-    # rc32/rc36: 恢复全局带宽整形器 (opt-in, 默认关)。抽成 apply_global_shaper_if_enabled,
-    # 与 init_tc 末尾共用同一逻辑(GS-1),避免两处各写一份导致行为漂移。
-    apply_global_shaper_if_enabled "$iface"
-
-    # T1 tier: ensure clsact BPF filter persists across restore
+    apply_global_shaper_if_enabled "$iface" || failures=$((failures+1))
     _hnc_install_clsact_bpf "$iface"
-
-    if [ "$restore_side_fail" -gt 0 ] || [ "$restore_tc_fail" -gt 0 ]; then
-        log_error "restore_rules: $restore_tc_fail tc failures, $restore_side_fail firewall failures"
-        return 1
+    [ "$failures" = 0 ] || return 1
+    tc_action_lock_renew || return 12
+    [ "$idx" = "$(tc_ifindex "$iface")" ] || return 1
+    if [ -n "$RESTORE_PARTIAL" ]; then
+        tc_save_marker "$partial" "${RESTORE_PARTIAL%?}" || return 1
+        if tc_htb_owned "$iface"; then RESTORE_NOTIFY=1; fi
+        rc=8
+    else
+        rm -f "$partial" || return 1
+        RESTORE_NOTIFY=1
+        rc=0
     fi
-    log "Restore complete"
+    RESTORE_IFACE=$iface
+    RESTORE_IDX=$idx
+    log "Restore complete: $iface rc=$rc"
+    return "$rc"
 }
 
 # ─── 清理 ────────────────────────────────────────────────────
@@ -2799,7 +2535,7 @@ case "$1" in
     restore)
         tc_action_lock restore || exit 12
         restore_pending="$HNC_DIR/run/tc_restore_pending"
-        gate_lock || { : > "$restore_pending"; tc_action_unlock; exit 11; }
+        gate_lock || { tc_save_marker "$restore_pending" ""; tc_action_unlock; exit 11; }
         # v5.9.0 gate 传递: restore 循环内 fork 的 iptables_manager(mark/
         # blacklist_add)要抢 mac_lock,而 mac_lock 见 gate 目录会等满 5s 退 11
         # (自阻塞,且失败此前被静默丢弃)。export 持有者 pid,hnc_lock.sh 校验
@@ -2808,22 +2544,26 @@ case "$1" in
         restore_rules "$2"
         rc=$?
         unset HNC_GATE_HELD
-        # 所有调用共用恢复状态，只有仍持有动作锁的一方更新。
         if tc_action_lock_renew; then
-            if [ "$rc" -eq 0 ]; then
-                rm -f "$restore_pending"
+            if [ "$rc" -eq 0 ] || { [ "$rc" -eq 8 ] && [ "$RESTORE_RETRY" = 0 ]; }; then
+                rm -f "$restore_pending" || rc=1
             else
-                : > "$restore_pending"
+                tc_save_marker "$restore_pending" "" || rc=1
             fi
+        else
+            rc=12
         fi
         gate_unlock
         tc_snapshot_async "${2:-$(head -n 1 "$HNC_DIR/run/iface.cache" 2>/dev/null)}"
         tc_action_unlock
-        # HNC-07: 必须在释放动作锁之后再写标记 —— 收尾会重放根带宽, 不能与本次恢复抢锁。
-        if [ "$rc" -eq 0 ]; then
-            _hnc_mark_restore_done "${2:-$(head -n 1 "$HNC_DIR/run/iface.cache" 2>/dev/null)}"
+        # HNC-07：释放锁后再通知重放根带宽，且新一代接口不能接收旧的完成凭证。
+        if [ "$RESTORE_NOTIFY" = 1 ] && { [ "$rc" -eq 0 ] || [ "$rc" -eq 8 ]; }; then
+            _hnc_mark_restore_done "$RESTORE_IFACE" "$RESTORE_IDX" || {
+                tc_save_marker "$restore_pending" ""
+                rc=1
+            }
         fi
-        exit $rc ;;
+        exit "$rc" ;;
     ensure_ingress)
         tc_action_lock ensure_ingress || exit 12
         ensure_ingress_mirred_v1 "$2"
