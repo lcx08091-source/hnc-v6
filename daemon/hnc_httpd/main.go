@@ -75,7 +75,7 @@ func readModulePropField(hncDir, key string) string {
 		filepath.Join(moduleDir(hncDir), "module.prop"),
 	}
 	for _, p := range candidates {
-		b, err := os.ReadFile(p)
+		b, err := readStatusFile(p, 256<<10)
 		if err != nil || len(b) == 0 {
 			continue
 		}

@@ -787,7 +787,7 @@ func (c *limitCtl) readDevices(useCache bool, now time.Time) (map[string]devObs,
 		}
 		root, _ = raw.(map[string]interface{})
 	} else {
-		b, err := os.ReadFile(path)
+		b, err := readStatusFile(path, statusDevicesMaxBytes)
 		if err != nil || json.Unmarshal(b, &root) != nil {
 			return nil, false
 		}

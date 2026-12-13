@@ -55,7 +55,7 @@ func selfcheckCached(hncDir string) *scReport {
 	defer selfcheckState.mu.Unlock()
 	if selfcheckState.last == nil && !selfcheckState.loaded {
 		selfcheckState.loaded = true
-		if b, err := os.ReadFile(selfcheckCachePath(hncDir)); err == nil {
+		if b, err := readStatusFile(selfcheckCachePath(hncDir), 4<<20); err == nil {
 			var r scReport
 			if json.Unmarshal(b, &r) == nil && r.GeneratedAt > 0 {
 				selfcheckState.last = &r
