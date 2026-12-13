@@ -575,6 +575,13 @@ async function checkSettings(page, preview) {
           if (p.quiet_start != null) Object.assign(part,{quiet_hour_start:Number(p.quiet_start),quiet_hour_end:Number(p.quiet_end),min_interval_sec:Number(p.min_interval_sec)});
         }
       }
+      else if (body.action === 'autorate_set') {
+        config.autorate = { enabled:body.params.autorate_enabled === 'true' };
+        for (const key of ['down_min_mbps','down_max_mbps','up_min_mbps','up_max_mbps','rtt_delta_ms']) {
+          if (body.params[key] != null) config.autorate[key] = Number(body.params[key]);
+        }
+        return route.fulfill({json:{ok:true,status:'verified',steps:{down:'verified',up:'verified'}}});
+      }
       else if (body.action === 'dns_takeover_set') {
         if (body.params.log_queries != null) {
           dns.log_queries = body.params.log_queries === 'true';
@@ -610,7 +617,7 @@ async function checkSettings(page, preview) {
     window.notices = [];
     window.toast = function (msg, tone) { notices.push([msg, tone]); return show(...arguments); };
     window.req = function (method, path, data, opt) {
-      if (path === '/api/action' && ['alert_config_set','remote_enabled_set','dns_takeover_set'].includes(data.action)) return fetchReq(method,path,data,opt);
+      if (path === '/api/action' && ['alert_config_set','remote_enabled_set','dns_takeover_set','autorate_set'].includes(data.action)) return fetchReq(method,path,data,opt);
       // 在聚合快照不提供配置的后端，设置页只会收到直接读取的那份配置。
       if (path.startsWith('/api/vector_sync')) return local(...arguments).then(r => {
         const live = {...r}; delete live.config; delete live.cfg; return live;
@@ -824,6 +831,55 @@ async function checkSettings(page, preview) {
   assert.equal(posts.length,12);
   assert.deepEqual(errors,[]);
   console.log('PASS 设置和健康页仅手动修复使用长预算，跨入口防重、占用即拒绝、断连只读');
+
+  config.global_shaper_enabled = false;
+  config.autorate = {enabled:false, down_min_mbps:1, up_min_mbps:1, down_max_mbps:10, up_max_mbps:9, rtt_delta_ms:5};
+  await page.evaluate(async () => {
+    closeSheet(0);
+    S.caps = {tc_htb:true, uplink_supported:true};
+    await loadConfig();
+    renderSettings(false);
+  });
+  await open('scard-qos');
+  const ar = await open('autorate');
+  const apply = ar.locator('[data-act="ar-save"]');
+  const edit = async (id, value) => {
+    await ar.locator('#ar-'+id).fill(value);
+    await ar.locator('#ar-'+id).blur();
+  };
+  await edit('dmax','4.999'); await apply.tap();
+  assert.match(await page.evaluate(() => notices.at(-1)[0]),/下行.*5/);
+  await edit('dmax','5'); await edit('umax','1.999'); await apply.tap();
+  assert.match(await page.evaluate(() => notices.at(-1)[0]),/上行.*2/);
+  assert.equal(posts.length,12);
+  await edit('umax','2');
+  const delayed = pauseRead('/api/config');
+  await apply.tap(); await delayed.entered;
+  assert.equal(config.autorate.enabled,true);
+  assert.equal(config.global_shaper_enabled,false);
+  config.autorate.down_max_mbps = 6; // 提交已核验，随后有更新的配置，手动刷新先返回。
+  await page.evaluate(() => loadConfig());
+  delayed.release();
+  await page.waitForFunction(() => !bandwidthBusy);
+  assert.equal(await page.evaluate(() => S.cfg.autorate.down_max_mbps),6);
+  assert.match(await page.evaluate(() => notices.at(-1)[0]),/回读.*不一致/);
+  assert.equal(await page.evaluate(() => notices.at(-1)[1]),'warn');
+  assert.equal(await ar.locator('#ar-dmax').inputValue(),'5', '冲突时保留正在编辑的草稿');
+  assert.equal(posts.length,13);
+  await apply.tap();
+  await page.waitForFunction(() => !bandwidthBusy && S.cfg.autorate.down_max_mbps === 5);
+  assert.equal(posts.length,14);
+  assert.match(await page.evaluate(() => notices.at(-1)[0]),/已核验/);
+  const baseline = await page.evaluate(async () => {
+    const post = (action,params) => previewReq('POST','/api/action',{action,params});
+    await post('global_shaper_set',{enabled:'false'});
+    await post('autorate_set',{autorate_enabled:'true',down_max_mbps:'8',up_max_mbps:'3'});
+    const cfg = await previewReq('GET','/api/config');
+    return [cfg.global_shaper_enabled,cfg.autorate.enabled];
+  });
+  assert.deepEqual(baseline,[false,true]);
+  assert.deepEqual(errors,[]);
+  console.log('PASS 自适应峰值下界、配置外部变更和同代旧回读、保留输入及静态基准');
 
 }
 

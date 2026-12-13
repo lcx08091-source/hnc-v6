@@ -1952,7 +1952,6 @@
       if (AUTORATE.enabled) {
         AUTORATE.cur_down_mbps = round((AUTORATE.down_min_mbps + AUTORATE.down_max_mbps) * 0.58);
         AUTORATE.cur_up_mbps = round((AUTORATE.up_min_mbps + AUTORATE.up_max_mbps) * 0.58);
-        CFG.global_shaper_enabled = true;
       }
       return '5G autorate ' + (AUTORATE.enabled ? 'on' : 'off');
     },

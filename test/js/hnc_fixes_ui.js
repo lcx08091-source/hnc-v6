@@ -1524,6 +1524,44 @@ cases['settings-read-recovery'] = async function () {
   h.applyVectorSyncPayload({config:{ ...c, remote_enabled:false }},h.statusReader());
   requests.shift().resolve(c); await oldCfg;
   assert(!S.cfg.remote_enabled, '旧设置页请求不得覆盖新聚合响应');
+
+  const values = {'#gs-down':1.001, '#gs-up':0, '#ar-dmin':1, '#ar-dmax':5, '#ar-umin':1, '#ar-umax':2, '#ar-delta':5.25};
+  const events = [], writes = [], reads = [];
+  let active, accepted = 0;
+  const btn = { hasAttribute:()=>true, setAttribute:(_,v)=>{active=v;}, closest:()=>null };
+  const ctl = load(js('core'), ['errText','trim0','controlOutcome','controlText','fieldNumber','fmtRate','rateIssue']);
+  const bw = load(js('settings'), ['bandwidthParams','applyBandwidth','bandwidthConfirmed','rateToMbps','readAfterSettingChange'], {
+    S, api, ...ctl, bandwidthBusy:false, $:id=>({value:String(values[id])}), htbOk:()=>true, cap:()=>true,
+    toast:(m,t)=>events.push([m,t]), busyWhile:(_,promise)=>promise, acknowledgeInputs:()=>()=>{accepted++;},
+    repairConflict:()=>new Error('限速修复中'), loadConfig:async()=>{
+      assert(reads.length,'不得无限重试带宽回读');
+      const row = reads.shift();
+      if (row) { S.cfg=row; S.cfgError=''; }
+      return row;
+    }
+  });
+  api.action = async (name,p)=>{ writes.push([name,p]); return {ok:true,status:'verified',steps:{down:'verified',up:'verified'}}; };
+  const fixed = {global_shaper_enabled:true, global_shaper_down:'1001kbit', global_shaper_up:'0', autorate:{enabled:false}};
+  const ar = {enabled:true,down_min_mbps:1,down_max_mbps:5,up_min_mbps:1,up_max_mbps:2,rtt_delta_ms:5.25};
+  reads.push(null,null);
+  await bw.applyBandwidth(btn,true,true);
+  assert(active==='mixed' && S.cfgError && events.at(-1)[1]==='warn' && !events.at(-1)[0].includes('已核验') && !accepted && !reads.length && writes.length===1,
+    '两次带宽复读均遭淘汰时不能显示旧开关或重发写请求');
+  reads.push(null,{...fixed,autorate:ar});
+  await bw.applyBandwidth(btn,true,true);
+  assert(active==='true' && !S.cfgError && events.at(-1)[0].includes('已核验') && accepted===1 && writes.length===2 && !reads.length, '新代次完整回读后才确认带宽');
+  reads.push({...fixed,autorate:ar},{...fixed,global_shaper_up:'64kbit'},fixed);
+  for (const reason of ['自适应仍开启','上行未清空']) {
+    await bw.applyBandwidth(btn,false,true);
+    assert(events.at(-1)[1]==='warn' && events.at(-1)[0].includes('不一致') && accepted===1, reason+' 不可清空静态带宽草稿');
+  }
+  await bw.applyBandwidth(btn,false,true);
+  assert(events.at(-1)[0].includes('已核验') && accepted===2 && !reads.length && writes.length===5, '完整静态读回接受 1001 kbit 和单向清除');
+  api.repairBusy = true;
+  S.shaper = {tier:'tier2_native_netlink',backend:'tc_shell',status:'applied'};
+  await bw.applyBandwidth(btn,false,false);
+  assert(active==='true' && writes.length===5 && S.shaper.backend==='tc_shell' && events.at(-1)[1]==='warn', '修复期间应立即拒绝并保留上次整形记录');
+
 };
 
 cases['dns-read-status'] = async function () {
