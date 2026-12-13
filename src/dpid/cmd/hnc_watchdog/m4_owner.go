@@ -116,11 +116,12 @@ type m4WriterMgr struct {
 }
 
 var (
-	m4Writer          = &m4WriterMgr{}
-	newM4RunnerFn     = newM4GoRunner
-	m4WriteMu         sync.Mutex
-	m4CurrentWriteGen uint64
-	errM4StaleGen     = errors.New("m4_owner: stale runner generation")
+	m4Writer             = &m4WriterMgr{}
+	newM4RunnerFn        = newM4GoRunner
+	m4WriteMu            sync.Mutex
+	m4CurrentWriteGen    uint64
+	errM4StaleGen        = errors.New("m4_owner: stale runner generation")
+	errM4SnapshotChanged = errors.New("刷新后设备表已变更")
 )
 
 func isWatchdogStopping() bool {
@@ -698,6 +699,13 @@ func (r *m4GoRunner) run() {
 		ackRetry.at = time.Time{}
 		if nonce != "" {
 			if err := r.ackRefresh(nonce, modNano); err != nil {
+				if errors.Is(err, errM4SnapshotChanged) {
+					// 已发布的表丢失或换代，不可只补发凭据。让原请求重新采集并发布。
+					hasInitRefresh = false
+					writeRetry.fail()
+					logf("m4_owner: %v，%v 后恢复设备表", err, writeRetry.delay)
+					return
+				}
 				ackRetry.fail()
 				logf("m4_owner: 写刷新回执失败，%v 后重试: %v", ackRetry.delay, err)
 				return
@@ -965,6 +973,11 @@ func (r *m4GoRunner) writeDevicesAtomic(b []byte) error {
 	return r.publishDevices(b, false)
 }
 
+func (r *m4GoRunner) currentFilesLocked() bool {
+	return r != nil && runfs.StillSource(m4DevicesJSON, r.jsonSource) &&
+		(m4DevicesFlat == "" || runfs.StillSource(m4DevicesFlat, r.flatSource))
+}
+
 // 代际写锁同时保护权威设备表和派生表。一份被替换、丢失或部分提交时都必须恢复。
 func (r *m4GoRunner) publishDevices(b []byte, unchanged bool) error {
 	m4WriteMu.Lock()
@@ -972,8 +985,7 @@ func (r *m4GoRunner) publishDevices(b []byte, unchanged bool) error {
 	if r != nil && r.writeGen != 0 && r.writeGen < m4CurrentWriteGen {
 		return errM4StaleGen
 	}
-	if unchanged && r != nil && runfs.StillSource(m4DevicesJSON, r.jsonSource) &&
-		(m4DevicesFlat == "" || runfs.StillSource(m4DevicesFlat, r.flatSource)) {
+	if unchanged && r.currentFilesLocked() {
 		return nil
 	}
 	var flat []byte
@@ -994,9 +1006,15 @@ func (r *m4GoRunner) publishDevices(b []byte, unchanged bool) error {
 		return err
 	}
 	if r != nil {
-		r.jsonSource, _ = os.Lstat(m4DevicesJSON)
-		if m4DevicesFlat != "" {
-			r.flatSource, _ = os.Lstat(m4DevicesFlat)
+		var err error
+		r.jsonSource, err = deviceFileInfo(m4DevicesJSON, len(b))
+		if err == nil && m4DevicesFlat != "" {
+			r.flatSource, err = deviceFileInfo(m4DevicesFlat, len(flat))
+		}
+		if err != nil {
+			m4GoWriteFails.Add(1)
+			logf("m4_owner: 设备表提交后核对失败: %v", err)
+			return err
 		}
 	}
 	// 仅确认设备表已写入后通知，避免反复刷新流量或名称也唤醒巡检。
@@ -1011,6 +1029,17 @@ func (r *m4GoRunner) publishDevices(b []byte, unchanged bool) error {
 		}
 	}
 	return nil
+}
+
+func deviceFileInfo(path string, size int) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !runfs.ValidRegular(info) || info.Size() != int64(size) {
+		return nil, errM4SnapshotChanged
+	}
+	return info, nil
 }
 
 func checkDeviceTarget(path string) error {
@@ -1752,6 +1781,9 @@ func (r *m4GoRunner) ackRefresh(nonce string, modNano int64) error {
 	info, err := os.Lstat(m4RefreshFile)
 	if err != nil || !runfs.ValidRegular(info) || info.ModTime().UnixNano() != modNano || readNonce(m4RefreshFile) != nonce {
 		return errors.New("刷新请求已换代")
+	}
+	if !r.currentFilesLocked() {
+		return errM4SnapshotChanged
 	}
 	if err := checkDeviceTarget(m4RefreshAckFile); err != nil {
 		return err
