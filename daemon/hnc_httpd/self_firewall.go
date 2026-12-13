@@ -975,23 +975,36 @@ func (e *selfFirewallEngine) loadFromDisk() (bool, error) {
 	return len(uids) > 0 || len(domains) > 0, nil
 }
 
-// 重读页面时检测外部替换和丢失。只允许刷新内存与待同步标志，
-// GET 不发防火墙命令，不抢占正在进行的重载或执行。
-func (e *selfFirewallEngine) refreshDiskStatus() {
+// 每次补偿与下发收尾都检查配置代次。旧命令结束不能抹掉并发写入
+// 所记录的新错误，备份等待期间替换的旧 UID 也不能再次下发。
+func (e *selfFirewallEngine) diskStatusLocked() error {
+	if e.loadErr != nil {
+		return e.loadErr
+	}
 	path := e.persistPath()
-	if path == "" || !e.applyMu.TryLock() {
+	if path == "" {
+		return nil
+	}
+	st, err := statusFileInfo(path, selfFirewallFileMaxBytes)
+	if err == nil && sameStatusFile(st, e.diskSource) || os.IsNotExist(err) && e.diskSource == nil {
+		return nil
+	}
+	return errors.New("本机防火墙配置已变化，等待重新读取")
+}
+
+// GET 只刷新内存与待同步标志，不发防火墙命令，不抢占正在进行的重载或执行。
+func (e *selfFirewallEngine) refreshDiskStatus() {
+	if e == nil || !e.applyMu.TryLock() {
 		return
 	}
 	defer e.applyMu.Unlock()
-	st, err := statusFileInfo(path, selfFirewallFileMaxBytes)
 	e.mu.Lock()
-	current := e.loadErr == nil && (err == nil && sameStatusFile(st, e.diskSource) || os.IsNotExist(err) && e.diskSource == nil)
+	current := e.diskStatusLocked() == nil
 	e.mu.Unlock()
-	if current {
-		return
-	}
-	if _, err := e.loadFromDisk(); err == nil {
-		e.syncDirty.Store(true)
+	if !current {
+		if _, err := e.loadFromDisk(); err == nil {
+			e.syncDirty.Store(true)
+		}
 	}
 }
 
@@ -1633,7 +1646,7 @@ func (e *selfFirewallEngine) syncDataplane() error {
 	e.applyMu.Lock()
 	defer e.applyMu.Unlock()
 	e.mu.Lock()
-	needsReload := e.loadErr != nil
+	needsReload := e.diskStatusLocked() != nil
 	e.mu.Unlock()
 	if needsReload {
 		if _, err := e.loadFromDisk(); err != nil {
@@ -1644,15 +1657,21 @@ func (e *selfFirewallEngine) syncDataplane() error {
 }
 
 func (e *selfFirewallEngine) syncDataplaneLocked() error {
-	if !e.shouldRunDataplane() {
+	enabled := e.shouldRunDataplane()
+	e.mu.Lock()
+	if err := e.diskStatusLocked(); err != nil {
+		e.loadFailedLocked(err)
+		e.mu.Unlock()
+		return err
+	}
+	if !enabled {
 		e.syncDirty.Store(false)
-		e.mu.Lock()
 		e.lastSyncErr = ""
+		e.lastSyncFailMono = 0
 		e.mu.Unlock()
 		return nil
 	}
-
-	e.mu.Lock()
+	source := e.diskSource
 	rules, domains, _ := e.sortedSnapshotLocked()
 	restoreFn := e.restoreExec
 	iptFn := e.iptExec
@@ -1735,17 +1754,23 @@ func (e *selfFirewallEngine) syncDataplaneLocked() error {
 		}
 	}
 
+	e.mu.Lock()
+	if err := e.diskStatusLocked(); err != nil {
+		e.loadFailedLocked(err)
+		e.mu.Unlock()
+		return err
+	}
+	if !sameStatusFile(source, e.diskSource) {
+		syncErr = errors.New("本机防火墙配置已更新，等待新一轮下发")
+	}
 	if syncErr != nil {
 		e.syncDirty.Store(true)
-		e.mu.Lock()
 		e.lastSyncErr = syncErr.Error()
 		e.lastSyncFailMono = monoNowNs()
 		e.mu.Unlock()
 		return syncErr
 	}
-
 	e.syncDirty.Store(false)
-	e.mu.Lock()
 	e.lastSyncErr = ""
 	e.lastSyncFailMono = 0
 	if hasUID && hasCellularRule {
@@ -2484,12 +2509,16 @@ func (s *server) selfFirewallBlockedDomainCount() int {
 func (e *selfFirewallEngine) snapshotPayload() map[string]any {
 	if e == nil {
 		return map[string]any{
-			"ok": false, "error": "configuration unavailable", "config_available": false, "snapshot_stale": false,
+			"ok":                 false,
+			"error":              "configuration unavailable",
+			"config_available":   false,
+			"snapshot_stale":     false,
+			"last_sync_error":    "本机防火墙引擎不可用",
 			"updated_at":         int64(0),
 			"uid_rules":          []SelfFirewallUIDRule{},
 			"blocked_domains":    []string{},
 			"protected_packages": append([]string(nil), selfFirewallProtectedPackages...),
-			"sync_dirty":         false,
+			"sync_dirty":         true,
 		}
 	}
 	e.mu.Lock()
@@ -2522,7 +2551,9 @@ func (e *selfFirewallEngine) snapshotPayload() map[string]any {
 		}
 	}
 	out := map[string]any{
-		"ok": available, "config_available": available, "snapshot_stale": stale,
+		"ok":                   available,
+		"config_available":     available,
+		"snapshot_stale":       stale,
 		"updated_at":           updatedAt,
 		"uid_rules":            rules,
 		"blocked_domains":      domains,
@@ -2576,8 +2607,10 @@ func (e *selfFirewallEngine) summary() map[string]any {
 		"ip_target_only_apps":  ipTargetOnlyCnt,
 		"apply_commits":        e.applyCommits.Load(),
 		"guard_rejects":        e.guardRejects.Load(),
-		"sync_dirty":           dirty, "config_available": available, "snapshot_stale": stale,
-		"updated_at": updatedAt,
+		"sync_dirty":           dirty,
+		"config_available":     available,
+		"snapshot_stale":       stale,
+		"updated_at":           updatedAt,
 	}
 	if lastErr != "" {
 		out["last_sync_error"] = lastErr

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http/httptest"
@@ -66,7 +67,7 @@ func firewallFixture620(t *testing.T) (*selfFirewallEngine, *int) {
 	blProcNetRoutePath = filepath.Join(dir, "proc_route")
 	writeFileT(t, blProcNetRoutePath, "Iface Destination Gateway\n")
 	calls := 0
-	srv := &server{hncDir: dir, jsonCache: newJSONFileCache()}
+	srv := &server{hncDir: dir, jsonCache: newJSONFileCache(), writeCounter: NewWriteCounter()}
 	e := &selfFirewallEngine{
 		srv: srv, forceDataplane: true, packagesListPath: filepath.Join(dir, "packages.list"),
 		uidRules: map[int]SelfFirewallUIDRule{}, blockedDomains: map[string]bool{},
@@ -254,5 +255,179 @@ func TestSelfFirewallStatus620Lock(t *testing.T) {
 	}
 	if err := e.SyncIfDirty(); err != nil || !e.IsDomainBlocked("new.test.example") {
 		t.Fatalf("备份写入后未成功恢复 %v", err)
+	}
+}
+
+func TestSelfFirewallStatus620Receipts(t *testing.T) {
+	e, calls := firewallFixture620(t)
+	req := func(verb, body string, code int) map[string]any {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(verb, "/api/v6/local_apps/firewall", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-HNC-CSRF", "1")
+		e.srv.apiSelfFirewall(w, r)
+		var out map[string]any
+		if w.Code != code || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+			t.Fatalf("响应异常 %d %s", w.Code, w.Body.String())
+		}
+		return out
+	}
+	old := e.restoreExec
+	e.restoreExec = func(bool, string) error { return errors.New("permission denied") }
+	post := req("POST", `{"action":"set","uid":10123,"mode":"block_cleartext","pkg":"test.alpha","app_name":"Alpha"}`, 500)
+	steps, _ := post["steps"].(map[string]any)
+	if post["ok"] != false || post["status"] != "partial" || steps["config"] != "applied" || steps["firewall"] != "failed" {
+		t.Fatalf("已保存却无执行失败回执 %v", post)
+	}
+	if got := req("GET", "", 200); got["config_available"] != true || got["snapshot_stale"] != false || got["sync_dirty"] != true || got["last_sync_error"] == nil {
+		t.Fatalf("执行失败不应混同配置故障 %v", got)
+	}
+	action := dispatchSelfFirewallAction(e.srv, "self_dns_block", map[string]string{"domain": "separate.test.example"})
+	if action.OK || action.Status != "partial" || action.Steps["config"] != "applied" {
+		t.Fatal(action)
+	}
+	e.restoreExec = old
+	if err := e.SyncIfDirty(); err != nil {
+		t.Fatal(err)
+	}
+	*calls = 0
+	writeFileT(t, e.persistPath(), "{")
+	if got := req("GET", "", 503); got["config_available"] != false || got["snapshot_stale"] != true || got["sync_dirty"] != true {
+		t.Fatalf("读取变化未失效 %v", got)
+	}
+	if got := e.summary(); got["config_available"] != false || got["snapshot_stale"] != true || got["sync_dirty"] != true {
+		t.Fatalf("摘要未同步 %v", got)
+	}
+	post = req("POST", `{"action":"clear","scope":"all"}`, 500)
+	steps, _ = post["steps"].(map[string]any)
+	if post["ok"] != false || post["status"] != "failed" || steps["config"] != "failed" || steps["firewall"] != "skipped" {
+		t.Fatalf("配置失败相位异常 %v", post)
+	}
+	writeFileT(t, e.persistPath(), firewallSeed620)
+	if got := req("GET", "", 200); got["config_available"] != true || got["snapshot_stale"] != false || got["sync_dirty"] != true || *calls != 0 {
+		t.Fatalf("只读恢复时意外下发 %v %d", got, *calls)
+	}
+	if err := e.SyncIfDirty(); err != nil || *calls == 0 {
+		t.Fatalf("补偿失败 %v", err)
+	}
+	if got := req("GET", "", 200); got["sync_dirty"] != false || got["last_sync_error"] != nil {
+		t.Fatalf("补偿后未清除错误 %v", got)
+	}
+}
+
+func TestSelfFirewallStatus620ColdAndLinkedSave(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "data", "self_firewall.json")
+	writeFileT(t, file, "{")
+	cold := newSelfFirewallEngine(&server{hncDir: dir})
+	if got := cold.snapshotPayload(); got["config_available"] != false || got["snapshot_stale"] != false || got["sync_dirty"] != true {
+		t.Fatalf("受损冷启动快照状态 %v", got)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := cold.SyncIfDirty(); err == nil {
+		t.Error("损坏后消失的文件被当作正常空配置")
+	}
+	writeFileT(t, file, `{"uid_rules":[],"blocked_domains":[]}`)
+	if err := cold.SyncIfDirty(); err != nil {
+		t.Error(err)
+	}
+
+	e, calls := firewallFixture620(t)
+	target := filepath.Join(dir, "sentinel")
+	writeFileT(t, target, "untouched")
+	tmp := fmt.Sprintf("%s.tmp.%d.%d", e.persistPath(), os.Getpid(), selfFirewallWriteSeq.Load()+1)
+	if err := os.Symlink(target, tmp); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := e.RemoveUIDRule(10123); err == nil || removed || *calls != 0 {
+		t.Fatalf("临时路径被占用时未中止 %v", err)
+	}
+	if b, err := os.ReadFile(target); err != nil || string(b) != "untouched" {
+		t.Fatalf("写穿软链 %v", err)
+	}
+}
+
+func TestSelfFirewallStatus620PackageTail(t *testing.T) {
+	e, calls := firewallFixture620(t)
+	// 老版本只读取前 4 MiB，丢失尾部的核心应用 UID 证据。
+	data := strings.Repeat("test.alpha 10123 "+strings.Repeat("x", 1024)+"\n", 4096) + "com.android.webview 10124 0\n"
+	writeFileT(t, e.packagesListPath, data)
+	_, _, err := e.SetUIDRule(20124, SelfFirewallModeBlockAll, "test.alias", "Alias", nil)
+	var guard *selfFirewallValidationError
+	if !errors.As(err, &guard) || guard.Code != "protected_package" || *calls != 0 {
+		t.Fatalf("截断尾部包名导致错误判断 %v", err)
+	}
+}
+
+func TestSelfFirewallStatus620BackupReceipt(t *testing.T) {
+	e, _ := firewallFixture620(t)
+	dir := e.srv.hncDir
+	writeFileT(t, filepath.Join(dir, "run", "hnc_state"), "PENDING")
+	t.Cleanup(func() {
+		rootShaperArbiterRegistry.Delete(e.srv)
+		dnsTKReg.Lock()
+		if ctrl := dnsTKReg.m[e.srv]; ctrl != nil {
+			ctrl.cancel()
+			delete(dnsTKReg.m, e.srv)
+		}
+		dnsTKReg.Unlock()
+	})
+	old := e.restoreExec
+	e.restoreExec = func(bool, string) error { return errors.New("permission denied") }
+	const body = `{"version":1,"uid_rules":[],"blocked_domains":[{"domain":"new.test.example"}]}`
+	if err := validateBackupFileSemanticsWithDir(dir, "self_firewall.json", []byte(body)); err != nil {
+		t.Fatal(err)
+	}
+	docs := map[string][]byte{"self_firewall.json": []byte(body)}
+	restored, err := restoreBackupFiles(dir, docs, true, e.srv)
+	if len(restored) != 1 || !restoreCommitted(err) || !strings.Contains(err.Error(), "本机防火墙") || !e.IsDomainBlocked("new.test.example") {
+		t.Fatalf("热恢复执行失败被误报 %v %v", restored, err)
+	}
+	e.restoreExec = old
+	if err := e.SyncIfDirty(); err != nil || e.IsSyncDirty() {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"null", "{}", `{"uid_rules":[],"blocked_domains":{}}`} {
+		if err := validateBackupFileSemanticsWithDir(dir, "self_firewall.json", []byte(bad)); err == nil {
+			t.Errorf("损坏备份会拆链 %s", bad)
+		}
+	}
+}
+
+func TestSelfFirewallStatus620RetryAfterSourceChanged(t *testing.T) {
+	e, calls := firewallFixture620(t)
+	previous := e.restoreExec
+	e.restoreExec = func(bool, string) error { return errors.New("permission denied") }
+	if _, _, err := e.SetUIDRule(10123, SelfFirewallModeBlockAll, "test.alpha", "Alpha", nil); err == nil || !e.IsSyncDirty() {
+		t.Fatal("缺少待补偿操作")
+	}
+	e.restoreExec = previous
+	*calls = 0
+	writeFileT(t, e.persistPath(), "null")
+	if err := e.SyncIfDirty(); err == nil || !e.IsSyncDirty() || *calls != 0 || e.summary()["config_available"] != false {
+		t.Fatalf("补偿越过失效配置，执行 %d 次 %v", *calls, e.summary())
+	}
+}
+
+func TestSelfFirewallStatus620ConcurrentApplyFailure(t *testing.T) {
+	e, _ := firewallFixture620(t)
+	e.syncDirty.Store(true)
+	previous := e.restoreExec
+	once := false
+	e.restoreExec = func(v6 bool, payload string) error {
+		if !once {
+			once = true
+			writeFileT(t, e.persistPath(), "{")
+			if _, err := e.RemoveUIDRule(10123); err == nil {
+				t.Error("不应覆盖未知配置")
+			}
+		}
+		return previous(v6, payload)
+	}
+	if err := e.SyncIfDirty(); err == nil || !e.IsSyncDirty() || e.summary()["last_sync_error"] == nil {
+		t.Fatalf("旧代执行完成抹去了新错误 %v", e.summary())
 	}
 }
