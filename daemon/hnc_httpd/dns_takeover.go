@@ -52,6 +52,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -59,6 +60,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -969,7 +971,8 @@ func fastFlagUpIfacesOnSocket(sysNetDir string, skip map[string]bool, fd int) ([
 			}
 		}
 		if sysNetDir != "" {
-			if b, rerr := os.ReadFile(filepath.Join(sysNetDir, name, "flags")); rerr == nil {
+			var flags [32]byte
+			if b := readSmallProcBytes(filepath.Join(sysNetDir, name, "flags"), flags[:]); len(b) > 0 && len(b) < len(flags) {
 				if v, perr := strconv.ParseUint(strings.TrimSpace(string(b)), 0, 32); perr == nil {
 					return v&uint64(syscall.IFF_UP) != 0 && v&uint64(syscall.IFF_LOOPBACK) == 0, true
 				}
@@ -1012,24 +1015,17 @@ func fastFlagUpIfacesOnSocket(sysNetDir string, skip map[string]bool, fd int) ([
 		}
 	}
 
-	// 补读 /sys/class/net: SIOCGIFCONF(AF_INET) 不会返回纯 IPv6 接口(如纯 IPv6 蜂窝口 rmnet_data*/ccmni*)
-	if sysNetDir != "" {
-		if df, derr := os.Open(sysNetDir); derr == nil {
-			names, nerr := df.Readdirnames(-1)
-			_ = df.Close()
-			if nerr == nil {
-				anyProbeOK = true
-				for _, name := range names {
-					if seen[name] || isIgnoredUpstreamIface(name, skip) {
-						continue
-					}
-					seen[name] = true
-					if up, _ := checkFlags(name); up {
-						out = append(out, name)
-					}
-				}
-			}
+	// SIOCGIFCONF 漏掉纯 IPv6 口。接口名已经复制，目录读取可复用本次临时缓冲区。
+	if sysNetDir != "" && dnsVisitNetNames(sysNetDir, raw[:], func(name string) {
+		if seen[name] || isIgnoredUpstreamIface(name, skip) {
+			return
 		}
+		seen[name] = true
+		if up, _ := checkFlags(name); up {
+			out = append(out, name)
+		}
+	}) {
+		anyProbeOK = true
 	}
 
 	sort.Strings(out)
@@ -1038,20 +1034,64 @@ func fastFlagUpIfacesOnSocket(sysNetDir string, skip map[string]bool, fd int) ([
 
 var procNetRoutePath = "/proc/net/route"
 
+// 这些内核快照每次重新打开，不持久保留描述符或上一次查询的结果。
+// 一次性读取无需注册 netpoll；非阻塞打开也避免异常管道卡住 DNS 请求。
+func dnsSnapshotFD(path string, extra int) (int, error) {
+	for {
+		fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NONBLOCK|extra, 0)
+		if err != syscall.EINTR {
+			return fd, err
+		}
+	}
+}
+
+func dnsVisitNetNames(dir string, buf []byte, visit func(string)) bool {
+	fd, err := dnsSnapshotFD(dir, syscall.O_DIRECTORY)
+	if err != nil {
+		return false
+	}
+	defer syscall.Close(fd)
+	var small [16]string
+	names := small[:0]
+	for {
+		n, err := syscall.ReadDirent(fd, buf)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return false
+		}
+		if n == 0 {
+			break
+		}
+		_, _, names = syscall.ParseDirent(buf[:n], -1, names)
+	}
+	// 不把中途读取失败的目录当成完整接口列表。
+	for _, name := range names {
+		visit(name)
+	}
+	return true
+}
+
 func readSmallProcBytes(path string, buf []byte) []byte {
 	if path == "" || len(buf) == 0 {
 		return nil
 	}
-	f, err := os.Open(path)
+	fd, err := dnsSnapshotFD(path, 0)
 	if err != nil {
 		return nil
 	}
-	n, _ := f.Read(buf)
-	_ = f.Close()
-	if n <= 0 {
-		return nil
+	defer syscall.Close(fd)
+	for {
+		n, err := syscall.Read(fd, buf)
+		if err == syscall.EINTR {
+			continue
+		}
+		if n <= 0 {
+			return nil
+		}
+		return buf[:n]
 	}
-	return buf[:n]
 }
 
 func nextProcField(line []byte, pos int) ([]byte, int) {
@@ -1105,30 +1145,22 @@ func parseDecIntFast(b []byte) (int, bool) {
 	return v, true
 }
 
-// parseDefaultGatewayFromProc 从 /proc/net/route 与 /proc/net/arp 零堆开销提取当前默认网关 IP 与网关 MAC。
-// 解决两个同网段 Wi-Fi（如均为 192.168.1.x 且网关均为 192.168.1.1）切换时源 IP 与接口名均不变的盲区。
-func parseDefaultGatewayFromProc(routeRaw, arpRaw []byte, skip map[string]bool) (gwIP, gwMAC string) {
+// 先确定最优默认路由。移动网络直连时无须读取邻居表；同网段 Wi-Fi 切换
+// 则必须在每次查询时重新读取对应接口的网关 MAC。
+func defaultRouteFromProc(routeRaw []byte, skip map[string]bool) (gwIP, gwIface string) {
 	bestMetric := int(^uint(0) >> 1)
-	hasBest := false
-	bestHasGW := false
-	var gwIface string
+	hasBest, bestHasGW := false, false
 	var gwBytes [4]byte
-
-	firstLine := true
-	for off := 0; off < len(routeRaw); {
-		end := off
-		for end < len(routeRaw) && routeRaw[end] != '\n' {
-			end++
-		}
-		line := routeRaw[off:end]
-		off = end + 1
-		if firstLine {
-			firstLine = false
-			continue
-		}
+	_, routeRaw, _ = bytes.Cut(routeRaw, []byte{'\n'})
+	for len(routeRaw) > 0 {
+		var line []byte
+		line, routeRaw, _ = bytes.Cut(routeRaw, []byte{'\n'})
 		p := 0
 		fIface, p := nextProcField(line, p)
 		fDst, p := nextProcField(line, p)
+		if dst, ok := parseHexU32Fast(fDst); !ok || dst != 0 {
+			continue
+		}
 		fGW, p := nextProcField(line, p)
 		fFlags, p := nextProcField(line, p)
 		_, p = nextProcField(line, p) // RefCnt
@@ -1138,10 +1170,9 @@ func parseDefaultGatewayFromProc(routeRaw, arpRaw []byte, skip map[string]bool) 
 		if len(fIface) == 0 || len(fMask) == 0 {
 			continue
 		}
-		dstVal, ok1 := parseHexU32Fast(fDst)
-		maskVal, ok2 := parseHexU32Fast(fMask)
-		flagsVal, ok3 := parseHexU32Fast(fFlags)
-		if !ok1 || !ok2 || !ok3 || dstVal != 0 || maskVal != 0 || flagsVal&0x1 == 0 {
+		maskVal, okMask := parseHexU32Fast(fMask)
+		flagsVal, okFlags := parseHexU32Fast(fFlags)
+		if !okMask || !okFlags || maskVal != 0 || flagsVal&0x1 == 0 {
 			continue
 		}
 		ifcName := string(fIface)
@@ -1169,33 +1200,28 @@ func parseDefaultGatewayFromProc(routeRaw, arpRaw []byte, skip map[string]bool) 
 	if !hasBest || !bestHasGW {
 		return "", ""
 	}
-	gwIP = strconv.Itoa(int(gwBytes[0])) + "." + strconv.Itoa(int(gwBytes[1])) + "." +
-		strconv.Itoa(int(gwBytes[2])) + "." + strconv.Itoa(int(gwBytes[3]))
+	return netip.AddrFrom4(gwBytes).String(), gwIface
+}
 
-	if len(arpRaw) == 0 {
-		return gwIP, ""
+func gatewayMACFromProc(arpRaw []byte, gwIP, gwIface string) string {
+	if gwIP == "" {
+		return ""
 	}
-	firstArp := true
 	var matchMAC string
-	for off := 0; off < len(arpRaw); {
-		end := off
-		for end < len(arpRaw) && arpRaw[end] != '\n' {
-			end++
-		}
-		line := arpRaw[off:end]
-		off = end + 1
-		if firstArp {
-			firstArp = false
+	_, arpRaw, _ = bytes.Cut(arpRaw, []byte{'\n'})
+	for len(arpRaw) > 0 {
+		var line []byte
+		line, arpRaw, _ = bytes.Cut(arpRaw, []byte{'\n'})
+		fIP, p := nextProcField(line, 0)
+		if string(fIP) != gwIP {
 			continue
 		}
-		p := 0
-		fIP, p := nextProcField(line, p)
 		_, p = nextProcField(line, p) // HW type
 		fFlags, p := nextProcField(line, p)
 		fMAC, p := nextProcField(line, p)
 		_, p = nextProcField(line, p) // Mask
 		fDev, _ := nextProcField(line, p)
-		if string(fIP) != gwIP || string(fDev) != gwIface || len(fMAC) != 17 {
+		if string(fDev) != gwIface || len(fMAC) != 17 {
 			continue
 		}
 		if len(fFlags) > 2 && fFlags[0] == '0' && (fFlags[1] == 'x' || fFlags[1] == 'X') {
@@ -1209,22 +1235,25 @@ func parseDefaultGatewayFromProc(routeRaw, arpRaw []byte, skip map[string]bool) 
 			continue
 		}
 		if matchMAC != "" && macLow != matchMAC {
-			return gwIP, ""
+			return ""
 		}
 		matchMAC = macLow
 	}
-	return gwIP, matchMAC
+	return matchMAC
+}
+
+func parseDefaultGatewayFromProc(routeRaw, arpRaw []byte, skip map[string]bool) (string, string) {
+	ip, iface := defaultRouteFromProc(routeRaw, skip)
+	return ip, gatewayMACFromProc(arpRaw, ip, iface)
 }
 
 func defaultGatewaySigFromProc(routePath, arpPath string, skip map[string]bool) (gwIP, gwMAC string) {
-	var rBuf [4096]byte
-	routeRaw := readSmallProcBytes(routePath, rBuf[:])
-	if len(routeRaw) == 0 {
+	var buf [4096]byte
+	ip, iface := defaultRouteFromProc(readSmallProcBytes(routePath, buf[:]), skip)
+	if ip == "" {
 		return "", ""
 	}
-	var aBuf [4096]byte
-	arpRaw := readSmallProcBytes(arpPath, aBuf[:])
-	return parseDefaultGatewayFromProc(routeRaw, arpRaw, skip)
+	return ip, gatewayMACFromProc(readSmallProcBytes(arpPath, buf[:]), ip, iface)
 }
 
 // 只让内核为 UDP 目的地址选择本地源地址，不发包、不启动读写协程。
