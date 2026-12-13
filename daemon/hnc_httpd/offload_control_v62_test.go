@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-// Only the interface generation and boot identity are read from the host.
-// Real tethering control is never run. The mock only accepts --quota.
+// 只从宿主读取接口代次和启动标识。
+// 模拟控制器只接受 --quota，不操作真实网络共享。
 func TestOffloadControlRequiresCurrentQuota(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0700); err != nil {

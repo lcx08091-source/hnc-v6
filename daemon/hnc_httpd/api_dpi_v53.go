@@ -2,7 +2,7 @@ package main
 
 // hnc_dpid (DPI passive capture daemon) exposes two state files in /data/local/hnc/run/:
 //   dpid.probe.json — one-shot capability snapshot written at daemon startup
-//   dpi_state.json  — live snapshot, sampled every 5s (30s when idle)
+//   dpi_state.json  — 采集时通常每 5 秒更新快照，无在线设备时改为 30 秒
 //
 // This file adds two read-only HTTP endpoints so the WebUI can render a DPI
 // page without needing direct filesystem access. Both endpoints are file-backed
@@ -77,8 +77,8 @@ func (s *server) apiDPIState(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, response)
 }
 
-// Static pin presence and a Settings write cannot confirm, or disprove,
-// forwarding. A current traffic sample takes precedence over both.
+// 仅凭 BPF 固定路径存在或 Settings 写入成功，无法判断流量是否走硬件转发。
+// 判断时优先采用当前流量样本。
 func normalizeDPIProbeOffloadHint(hncDir string, raw interface{}) interface{} {
 	src, ok := raw.(map[string]interface{})
 	if !ok || src == nil {

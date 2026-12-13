@@ -42,7 +42,7 @@ func TestHotspotSaveAtomic620(t *testing.T) {
 	p := filepath.Join(d, "data/rules.json")
 	writeFileT(t, p, `{"hotspot_ssid":"old","hotspot_pass":"old-secret","other":true}`)
 	writeFileT(t, filepath.Join(d, "run/native_dp.disabled"), "")
-	// Emulate a legacy per-key writer committing one field and then failing on the password.
+	// 模拟旧版逐项保存时，首个字段已写入，随后写入密码失败。
 	writeFileT(t, filepath.Join(d, "bin/json_set.sh"), `echo "$2" >> "$HNC_DIR/run/args"
  if [ "$2" = hotspot_ssid ]; then
    echo '{"hotspot_ssid":"12345","hotspot_pass":"old-secret","other":true}' > "$HNC_DIR/data/rules.json"

@@ -32,8 +32,8 @@ func offloadGuardPath(hncDir string) string {
 	return filepath.Join(hncDir, "run", "offload_guard.json")
 }
 
-// Runtime files are small atomic snapshots, not stream endpoints. Never
-// block on a FIFO or follow a replacement link while handling a status call.
+// 运行状态文件是原子更新的小型快照。
+// 查询状态时拒绝命名管道和符号链接，避免阻塞或误读替换后的文件。
 func readOffloadSnapshot(path string, limit int64) ([]byte, os.FileInfo) {
 	st, err := os.Lstat(path)
 	if err != nil {
@@ -55,8 +55,8 @@ func guardBootMatches(id any) bool {
 	return err == nil && strings.TrimSpace(string(b)) == boot
 }
 
-// Older status files can still describe a sample. Only new status files
-// with a confirmed boot and a current hotspot generation can prove control.
+// 旧版状态文件仍可展示采样值。要确认干预状态，
+// 必须核实新版文件中的启动标识和热点代次仍然有效。
 func readOffloadGuard(hncDir string) map[string]any {
 	if hncDir == "" {
 		return nil
@@ -123,8 +123,8 @@ func offloadFreshAt(g map[string]any, iface string, down bool, maxAge time.Durat
 	if g == nil {
 		return false
 	}
-	// Raw files read by the dataplane and the API's normalized copy must
-	// agree on the kernel generation. Do not disclose a boot UUID in API data.
+	// 数据面读取的原始文件和 API 整理后的副本，都要核对是否来自本次启动。
+	// API 仅返回核验结果，不暴露启动 UUID。
 	fresh, bound := g["generation_current"]
 	if id, raw := g["boot_id"]; raw {
 		fresh, bound = guardBootMatches(id), true
@@ -169,8 +169,8 @@ func offloadGuardFreshState(hncDir string, maxAge time.Duration) (string, bool) 
 	return asString(g["offload_state"]), true
 }
 
-// The controller emits one flat object. Reject duplicate keys (especially
-// identity), truncated output, imprecise integers and nested data.
+// 控制器只返回一个扁平对象。拒绝重复键、截断输出和嵌套数据，
+// 尤其要避免标识字段被覆盖。保留数字原文供后续精确校验整数。
 func flatProbeFields(raw string) map[string]any {
 	if len(raw) == 0 || len(raw) > 4096 {
 		return nil
@@ -214,8 +214,8 @@ func clsactCount(v any, limit int) (int, bool) {
 	return int(i), true
 }
 
-// Use the same resolution as the native ingress preflight. Some ROMs
-// grant RTNL read access but restrict the sysfs ifindex file.
+// 接口索引的查询方式与原生入站预检一致。
+// 部分 ROM 允许读取 RTNL，却限制访问 sysfs 中的 ifindex 文件。
 func offloadIfindex(iface string) int {
 	if !isValidHotspotIfaceName(iface) {
 		return 0
@@ -319,8 +319,8 @@ func clsactProbe(env *dpVerifyEnv, iface string, hooksOnly bool) (clsactCheckRes
 	return r, m
 }
 
-// Controls prove a recent verified intervention. Throughput and actual
-// enforcement still require live class counters, not just a quiet sample.
+// 近期干预记录只用于筛选待核实的状态。
+// 评估吞吐量和实际限速效果还需实时分类计数，单次空闲采样不足为据。
 func offloadControlCandidate(g map[string]any, iface string) bool {
 	if g["generation_current"] != true || !offloadFresh(g, iface, false, offloadSampleTTL) ||
 		(g["mode"] != "auto" && g["mode"] != "on") ||
@@ -337,9 +337,9 @@ func offloadControlCandidate(g map[string]any, iface string) bool {
 	return false
 }
 
-// Probe the active adapter's canonical pin only for plausible candidates.
-// A fresh settings value or a nonempty marker alone cannot establish that
-// quota suppression survived a map replacement or a hotspot restart.
+// 仅对通过初筛的状态，读取当前适配器固定路径下的配额表。
+// 映射替换或热点重启后，单凭最新设置值或非空标记，
+// 无法确认配额对硬件卸载的抑制仍然有效。
 func verifiedOffloadUntil(hncDir, iface string) time.Time {
 	if hncDir == "" || !isValidHotspotIfaceName(iface) {
 		return time.Time{}
@@ -363,8 +363,8 @@ func verifiedOffloadUntil(hncDir, iface string) time.Time {
 	return time.Unix(checked, 0).Add(offloadSampleTTL)
 }
 
-// Consumers that display intervention require a bound, current sample.
-// Keep this separate from raw, potentially historical config diagnostics.
+// 展示干预情况时，样本必须在有效期内且匹配当前接口代次。
+// 配置诊断可能保留历史记录，需单独处理。
 func currentOffloadGuard(dir string, now time.Time) map[string]any {
 	iface, down := offloadBinding(dir)
 	if iface == "" || down {
@@ -377,7 +377,7 @@ func currentOffloadGuard(dir string, now time.Time) map[string]any {
 	return g
 }
 
-// This describes the guard refresh cadence, not measured forwarding.
+// 该判断用于确定守护程序的刷新频率，无法反映实际转发情况。
 func offloadIntervening(g map[string]any) bool {
 	return (g["mode"] == "on" || g["mode"] == "auto") && g["fallback_active"] == true &&
 		(g["slowpath"] == "ok" || g["hwnat"] == "disabled")

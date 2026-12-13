@@ -8,9 +8,9 @@ import (
 	"testing"
 )
 
-// A private QEMU guest supplies a veth (w7), actual BPF programs and pins.
-// The Go verifier only reads live kernel state. Android's Settings, guard
-// sample and quota values are controlled fixtures, not device measurements.
+// 隔离的 QEMU 虚拟机提供 veth 接口 w7、真实 BPF 程序及其固定对象。
+// Go 验证器只读取内核状态。Android Settings、守护程序的样本
+// 和配额值均由测试设定，不代表真机测量结果。
 func TestOffloadControllerIsolatedKernel(t *testing.T) {
 	mode := os.Getenv("HNC_OFFLOAD_VM_MODE")
 	cmdline, err := os.ReadFile("/proc/cmdline")

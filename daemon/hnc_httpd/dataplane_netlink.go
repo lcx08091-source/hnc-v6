@@ -3414,7 +3414,7 @@ func nlProbeKernelCapabilities(ifindex int) (hasRTNetlink bool, hasClsact bool, 
 	}
 	hasRTNetlink = true
 	for _, q := range qdiscs {
-		// Plain ingress shares handle ffff: but has no clsact egress hook.
+		// 普通 ingress 也用句柄 ffff:，但它没有 clsact 的出站挂钩。
 		if q.kind == "clsact" {
 			hasClsact = true
 		}

@@ -101,7 +101,7 @@ func TestClsactActionReadback(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeStub(t, dir, "hnc_offload_guard.sh", "echo installed\n")
-	// Read only the loopback index. Every command is a local fixture.
+	// 只读取回环接口索引，所有命令均由本地测试程序模拟。
 	index := sysIfindex("lo")
 	full := clsactTestReport("lo", index)
 	missing := clsactTestReport("lo", index)

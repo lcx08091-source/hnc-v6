@@ -19,9 +19,9 @@ func dnsCostRoute620(name string, gw [4]byte, metric int) string {
 	return fmt.Sprintf("%s\t00000000\t%08X\t%04X\t0\t0\t%d\t00000000\t0\t0\t0\n", name, binary.NativeEndian.Uint32(gw[:]), flags, metric)
 }
 
-// With a direct mobile uplink the ARP table is never part of the signature.
-// Observing opens on this fixture checks actual I/O rather than a guessed
-// execution time. An immediately following Wi-Fi transition must see ARP.
+// 蜂窝网络直连时，ARP 表不参与计算上游签名。
+// 监听测试文件的打开事件，直接核对读取行为，无需依据耗时推测。
+// 随后切到 Wi-Fi 时，必须立即读取当前 ARP 表。
 func TestDNSUpstreamCost620NoARPForDirectRoute(t *testing.T) {
 	d := t.TempDir()
 	route, arp := filepath.Join(d, "route"), filepath.Join(d, "arp")
@@ -75,7 +75,7 @@ func TestDNSUpstreamCost620LiveInterfaceFlags(t *testing.T) {
 	}
 	check := func(skip map[string]bool, want ...string) {
 		t.Helper()
-		// No real interfaces. Force the sysfs fallback using an invalid socket.
+		// 用无效套接字触发 sysfs 回退，只读取临时目录中的模拟接口。
 		got, ok := fastFlagUpIfacesOnSocket(dir, skip, -1)
 		if !ok || !slices.Equal(got, want) {
 			t.Errorf("got %q available=%v want %q", got, ok, want)
@@ -107,8 +107,8 @@ func TestDNSUpstreamCost620DirSnapshots(t *testing.T) {
 		}
 		want = append(want, name)
 	}
-	// Force multiple getdents calls with reused scratch space. Names must
-	// survive overwritten batches, including after the inline list fills.
+	// 缩小缓冲区，让 getdents 分批读取时反复使用同一块内存。
+	// 即使内置列表已满，后续批次也不能覆盖已保存的接口名。
 	var buf [64]byte
 	var got []string
 	collect := func(name string) { got = append(got, name) }
@@ -119,8 +119,8 @@ func TestDNSUpstreamCost620DirSnapshots(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("incomplete snapshot: got %q want %q", got, want)
 	}
-	// A later record may fail to fit (EINVAL). Partial lists would make
-	// callers infer a switch to a different network.
+	// 后续记录可能因缓冲区过小而读取失败（EINVAL）。
+	// 此时返回不完整的列表，会让调用方误判网络已切换。
 	if err := os.Mkdir(filepath.Join(dir, strings.Repeat("a", 100)), 0700); err != nil {
 		t.Fatal(err)
 	}
