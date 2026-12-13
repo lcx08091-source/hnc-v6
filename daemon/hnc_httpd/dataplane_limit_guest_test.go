@@ -95,6 +95,7 @@ func TestLimitIsolatedKernel(t *testing.T) {
 			prev := nativeIptCmdRunner
 			nativeIptCmdRunner = ipt
 			defer func() { nativeIptCmdRunner = prev }()
+			runLeashFlowGuest(t, dir, idx)
 			runTun0Guest(t, dir, idx)
 		}()
 	}

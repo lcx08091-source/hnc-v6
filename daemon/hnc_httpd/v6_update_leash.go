@@ -718,10 +718,12 @@ func BuildUpdateLeashManglePayloads(leashed []UpdateLeashSession, devIPsByMAC ma
 
 	if len(leashed) > 0 && markVal != 0 {
 		xmark := fmt.Sprintf("0x%08x/0x%08x", markVal, markMask)
-		fmt.Fprintf(&b4, "-A %s -m connmark --mark %s -j CONNMARK --restore-mark --nfmask 0x%08x --ctmask 0x%08x\n",
-			leashMangleChainName, xmark, markMask, markMask)
-		fmt.Fprintf(&b6, "-A %s -m connmark --mark %s -j CONNMARK --restore-mark --nfmask 0x%08x --ctmask 0x%08x\n",
-			leashMangleChainName, xmark, markMask, markMask)
+		// PREROUTING 可能从旧连接恢复高位。若用户已放行某个更新，不能因为
+		// 仍有其他活跃目标就继续给它限速；设备子树的 Tier3 标志仍须保留。
+		for _, b := range []*strings.Builder{&b4, &b6} {
+			fmt.Fprintf(b, "-A %s -m mark --mark 0x%08x/0x%08x -j MARK --set-xmark 0x0/0x%08x\n",
+				leashMangleChainName, markVal, v6SpecialFilterMask, markMask)
+		}
 
 		sorted := make([]UpdateLeashSession, len(leashed))
 		copy(sorted, leashed)
