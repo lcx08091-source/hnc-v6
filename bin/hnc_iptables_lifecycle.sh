@@ -36,3 +36,567 @@ hnc_ipt_cleanup_plan() {
             for (c in defined) print "drop",c
         }'
 }
+
+# 以下函数由 iptables_manager.sh 持有 gate 和统计锁后调用。
+# 单次 xtables 调用也有限时。只接受有秒数的锁参数，避免旧版 -w 永久等待。
+_hncip_run() {
+    local cmd="$1" table="$2"
+    shift 2
+    cmd=${cmd% -w}
+    if [ -n "$_HC_TIMEOUT" ]; then
+        # shellcheck disable=SC2086
+        "$_HC_TIMEOUT" 5 $cmd -t "$table" "$@"
+    else
+        # shellcheck disable=SC2086
+        $cmd -t "$table" "$@"
+    fi
+}
+
+_hncip_read() {
+    local bin="$1" table="$2" file="$3" err rc=0
+    _hncip_run "$bin" "$table" -S > "$file" 2> "$_HC_TMP/stderr" || rc=$?
+    if [ "$rc" != 0 ]; then
+        err=$(head -c 240 "$_HC_TMP/stderr" 2>/dev/null)
+        log "$bin $table read rc=$rc $err"
+        case "$err" in
+            *"Table does not exist"*|*"table does not exist"*|*"Address family not supported"*) return 3 ;;
+        esac
+        return 1
+    fi
+    # -S 返回 0 但空输出、缺内建策略或出现截断记录，均不能当作无规则。
+    awk '
+        $1=="-P" && $2=="FORWARD" && $3~/^(ACCEPT|DROP)$/ {policy=1}
+        $1=="-A" && NF<2 {bad=1}
+        $1=="-N" && NF!=2 {bad=1}
+        END {exit !(policy && !bad)}
+    ' "$file" || { log "$bin $table invalid -S response"; return 1; }
+}
+
+_hncip_probe() {
+    local stack table bin file rc
+    for stack in v4 v6; do
+        bin=$IPT
+        [ "$stack" = v4 ] || bin=$IP6T
+        if ! command -v "${bin%% *}" >/dev/null 2>&1; then
+            if [ "$stack" = v6 ] && [ ! -d /proc/sys/net/ipv6 ]; then
+                log "ip6tables unavailable: kernel has no IPv6"
+                continue
+            fi
+            log "$stack missing firewall tool"
+            return 1
+        fi
+        for table in mangle filter; do
+            file="$_HC_TMP/$stack.$table"
+            rc=0
+            _hncip_read "$bin" "$table" "$file" || rc=$?
+            if [ "$rc" != 0 ]; then
+                if [ "$rc" = 3 ] && [ "$stack" = v6 ]; then
+                    rm -f "$file"
+                    log "$stack $table unsupported"
+                    continue
+                fi
+                return 1
+            fi
+            # 同一校验也阻止初始化时刷新仍被外部规则引用的链。
+            hnc_ipt_cleanup_plan "$table" managed < "$file" > "$file.cleanup" ||
+                { log "$stack $table ambiguous ownership"; return 1; }
+        done
+    done
+}
+
+_hncip_cleanup_table() {
+    local cmd=$1 table=$2 file=$3 op parent jump child after
+    [ -s "$file.cleanup" ] || return 0
+    while read -r op parent jump child; do
+        case "$op" in
+            unlink) set -- -D "$parent" "$jump" "$child" ;;
+            flush)  set -- -F "$parent" ;;
+            drop)   set -- -X "$parent" ;;
+            *) return 1 ;;
+        esac
+        _hncip_run "$cmd" "$table" "$@" >/dev/null 2>&1 ||
+            log "$cmd $table $op $parent failed, verifying remaining resources"
+    done < "$file.cleanup"
+    _hncip_read "$cmd" "$table" "$file.after" || return 1
+    after=$(hnc_ipt_cleanup_plan "$table" managed < "$file.after") || return 1
+    [ -z "$after" ] || { log "$cmd $table cleanup incomplete"; return 1; }
+}
+
+_hncip_chain() {
+    local bin=$1 table=$2 file=$3 chain=$4
+    grep -qx -- "-N $chain" "$file" && return 0
+    _hncip_run "$bin" "$table" -N "$chain" || return 1
+    printf '%s %s %s\n' "$_HC_STACK" "$table" "$chain" >> "$_HC_TMP/created" || return 1
+}
+
+# 失败时只重建本轮移动过的无条件入口。不重放外部规则、现有动态链或失效的 IP 策略。
+_hncip_restore_plan() {
+    local file=$1 current=$2
+    [ -s "$file.links" ] || return 0
+    awk -v changes="$file.links" -v prior="$file" '
+        FILENAME==changes {touched[$2,$3]=1; next}
+        $1=="-A" {
+            p=$2; index_in_chain=++pos[FILENAME,p]
+            if (NF!=4 || $3!="-j" || !((p,$4) in touched)) next
+            if (FILENAME==prior) {
+                before[++old]=p " " $4 " " index_in_chain
+                next
+            }
+            after[++now]=p " " $4 " " index_in_chain
+            remove[now]=p " " $4
+        }
+        END {
+            different=(old!=now)
+            for (i=1;i<=old;i++) if (before[i]!=after[i]) different=1
+            if (!different) exit
+            for (i=1;i<=now;i++) print "del",remove[i]
+            for (i=1;i<=old;i++) print "insert",before[i]
+        }' "$file.links" "$file" "$current"
+}
+
+_hncip_rollback_table() {
+    local cmd=$1 table=$2 file=$3 op parent chain pos pending
+    awk -v stack="$_HC_STACK" -v table="$table" '$1==stack && $2==table {print $3}' \
+        "$_HC_TMP/created" > "$file.created" || return 1
+    [ -s "$file.links" ] || [ -s "$file.created" ] || return 0
+    _hncip_read "$cmd" "$table" "$file.rollback" &&
+        hnc_ipt_cleanup_plan "$table" managed < "$file.rollback" >/dev/null &&
+        _hncip_restore_plan "$file" "$file.rollback" > "$file.restore" || return 1
+    while read -r op parent chain pos; do
+        case "$op" in
+            del) set -- -D "$parent" -j "$chain" ;;
+            insert) set -- -I "$parent" "$pos" -j "$chain" ;;
+            *) return 1 ;;
+        esac
+        _hncip_run "$cmd" "$table" "$@" >/dev/null 2>&1 ||
+            log "rollback $table $op $parent failed, verifying remaining links"
+    done < "$file.restore"
+    while read -r chain; do
+        _hncip_run "$cmd" "$table" -F "$chain" >/dev/null 2>&1 &&
+            _hncip_run "$cmd" "$table" -X "$chain" >/dev/null 2>&1 ||
+            log "rollback $table $chain failed, verifying remaining chains"
+    done < "$file.created"
+    _hncip_read "$cmd" "$table" "$file.rollback" || return 1
+    pending=$(_hncip_restore_plan "$file" "$file.rollback") || return 1
+    [ -z "$pending" ] || return 1
+    awk -v created="$file.created" '
+        FILENAME==created {newchain[$1]=1; next}
+        $1=="-N" && ($2 in newchain) {exit 1}
+    ' "$file.created" "$file.rollback"
+}
+
+_hncip_rollback() {
+    local cmd table file failed=0
+    for _HC_STACK in v4 v6; do
+        cmd=$IPT; [ "$_HC_STACK" = v4 ] || cmd=$IP6T
+        for table in mangle filter; do
+            file="$_HC_TMP/$_HC_STACK.$table"
+            [ ! -e "$file" ] || _hncip_rollback_table "$cmd" "$table" "$file" || failed=1
+        done
+    done
+    if [ "$failed" = 0 ]; then log "init rollback verified for new chains and moved links"
+    else log "init rollback incomplete, retry required"; fi
+}
+
+_hncip_static() {
+    local cmd=$1 chain=$2 op=$3 iface
+    case "$chain" in
+        HNC_PREROUTE_GUARD)
+            _hncip_run "$cmd" mangle "$op" "$chain" -m mark --mark 0x00800000/0x00800000 \
+                -j MARK --set-xmark 0x0/0xffff0000 ;;
+        HNC_RESTORE)
+            _hncip_run "$cmd" mangle "$op" "$chain" -m connmark ! --mark "0x0/$CONNMARK_MASK" \
+                -j CONNMARK --restore-mark --nfmask "$CONNMARK_MASK" --ctmask "$CONNMARK_MASK" ;;
+        HNC_SAVE)
+            _hncip_run "$cmd" mangle "$op" "$chain" -m mark ! --mark "0x0/$CONNMARK_MASK" \
+                -j CONNMARK --save-mark --nfmask "$CONNMARK_MASK" --ctmask "$CONNMARK_MASK" ;;
+        HNC_EGRESS_FIX)
+            for iface in ccmni+ sipa_eth+ seth_+ gti+ wwan+ v4-+ clat+ tun+ wg+ tailscale+ utun+ sing_tun+ Meta; do
+                _hncip_run "$cmd" mangle "$op" "$chain" -o "$iface" -j RETURN || return $?
+            done
+            _hncip_run "$cmd" mangle "$op" "$chain" ! -o rmnet+ -m connmark --mark 0x00800000/0x00800000 \
+                -j CONNMARK --restore-mark --nfmask "$CONNMARK_MASK" --ctmask "$CONNMARK_MASK" ;;
+        HNC_TCPMSS)
+            _hncip_run "$cmd" mangle "$op" "$chain" -p tcp --tcp-flags SYN,RST SYN \
+                -j TCPMSS --clamp-mss-to-pmtu ;;
+        *) return 1 ;;
+    esac
+}
+
+_hncip_static_ready() {
+    local file=$1 chain=$2
+    awk -v c="$chain" '
+        $1=="-A" && $2==c {n++; last=($3=="!" && $4=="-o" && $5=="rmnet+")}
+        END {exit !(c=="HNC_EGRESS_FIX" ? n==14 && last : n==1)}
+    ' "$file"
+}
+
+_hncip_prepare_mangle() {
+    local cmd=$1 file=$2 chain rc err
+    _HC_MSS=0
+    for chain in HNC_MARK HNC_STATS; do
+        _hncip_chain "$cmd" mangle "$file" "$chain" || return 1
+    done
+    for chain in HNC_PREROUTE_GUARD HNC_RESTORE HNC_SAVE HNC_EGRESS_FIX HNC_TCPMSS; do
+        _hncip_chain "$cmd" mangle "$file" "$chain" || return 1
+        if grep -q -- "^-A $chain " "$file"; then
+            rc=0
+            _hncip_static "$cmd" "$chain" -C 2>/dev/null || rc=$?
+            if [ "$rc" = 0 ] && _hncip_static_ready "$file" "$chain"; then
+                [ "$chain" != HNC_TCPMSS ] || _HC_MSS=1
+                continue
+            fi
+            # 参数/权限错误与缺少条目不同，不能因此清空旧规则。
+            [ "$rc" -le 1 ] || return 1
+            _hncip_run "$cmd" mangle -F "$chain" || return 1
+        fi
+        rc=0
+        _hncip_static "$cmd" "$chain" -A 2> "$_HC_TMP/stderr" || rc=$?
+        if [ "$rc" != 0 ]; then
+            err=$(head -c 240 "$_HC_TMP/stderr" 2>/dev/null)
+            log "$cmd $chain apply rc=$rc $err"
+            if [ "$chain" = HNC_TCPMSS ]; then
+                case "$err" in
+                    *"No chain/target/match"*|*"Couldn't load target"*|*"not supported"*|*"does not exist"*)
+                        # TCPMSS 非必需。保持空链供后续能力恢复，切断其入口。
+                        continue ;;
+                esac
+            fi
+            return 1
+        fi
+        _hncip_static "$cmd" "$chain" -C || return 1
+        [ "$chain" != HNC_TCPMSS ] || _HC_MSS=1
+    done
+}
+
+# 为每个内建链生成最小范围的改动。不使用行号删除，也不把带参数跳转当作 HNC 的无条件入口。
+_hncip_link_plan() {
+    awk -v table="$1" -v mss="$2" '
+        function remove_all(parent,c, n) {
+            n=seen[parent,c]
+            while (n-->0) print "del",parent,c
+        }
+        function insert(parent,c,pos) { print "insert",parent,c,pos }
+        $1=="-A" {
+            p=$2; idx[p]++
+            if (NF!=4 || $3!="-j") next
+            c=$4; seen[p,c]++; at[p,c]=idx[p]
+            if (p=="FORWARD" && c~/^(HNC_SCALPEL|HNC_ISOLATE)$/) pred=idx[p]-seen[p,"HNC_CTRL"]-seen[p,"HNC_WHITELIST"]
+            if (p=="POSTROUTING" && c~/^(HNC_APP_LIMIT_DOWN|HNC_APP_QOS)$/)
+                app=idx[p]-seen[p,"HNC_SAVE"]-seen[p,"HNC_EGRESS_FIX"]
+        }
+        END {
+            f="FORWARD"
+            if (table=="filter") {
+                ctrl="HNC_CTRL"; wl="HNC_WHITELIST"
+                if (seen[f,ctrl]!=1 || seen[f,wl]!=1 || at[f,ctrl]!=pred+1 || at[f,wl]!=pred+2) {
+                    remove_all(f,ctrl); remove_all(f,wl)
+                    insert(f,ctrl,pred+1); insert(f,wl,pred+2)
+                }
+                exit
+            }
+            p="PREROUTING"; g="HNC_PREROUTE_GUARD"
+            remove_all(p,"HNC_RESTORE")
+            if (seen[p,g]!=1 || at[p,g]!=1) { remove_all(p,g); insert(p,g,1) }
+
+            n=split("HNC_RESTORE HNC_MARK HNC_STATS HNC_TCPMSS",names," ")
+            need=mss ? 4 : 3
+            for (i=1;i<=n;i++) {
+                c=names[i]
+                if (i<=need && (seen[f,c]!=1 || at[f,c]!=i)) rebuild=1
+                if (i>need && seen[f,c]>0) rebuild=1
+            }
+            if (rebuild) {
+                for (i=1;i<=n;i++) remove_all(f,names[i])
+                for (i=1;i<=need;i++) insert(f,names[i],i)
+            }
+            p="POSTROUTING"; save="HNC_SAVE"; eg="HNC_EGRESS_FIX"
+            if (seen[p,save]!=1 || at[p,save]!=app+1 || seen[p,eg]!=1 || at[p,eg]!=idx[p]) {
+                remove_all(p,save); remove_all(p,eg)
+                insert(p,save,app+1); print "append",p,eg
+            }
+        }' "$3"
+}
+
+_hncip_links() {
+    local cmd=$1 table=$2 file=$3 op parent chain pos
+    _hncip_link_plan "$table" "$_HC_MSS" "$file" > "$file.links" || return 1
+    while read -r op parent chain pos; do
+        case "$op" in
+            del) set -- -D "$parent" -j "$chain" ;;
+            insert) set -- -I "$parent" "$pos" -j "$chain" ;;
+            append) set -- -A "$parent" -j "$chain" ;;
+            *) return 1 ;;
+        esac
+        _hncip_run "$cmd" "$table" "$@" || return 1
+    done < "$file.links"
+}
+
+_hncip_verify() {
+    local cmd=$1 table=$2 file=$3 chain names plan
+    _hncip_read "$cmd" "$table" "$file.after" || return 1
+    plan=$(_hncip_link_plan "$table" "$_HC_MSS" "$file.after") || return 1
+    [ -z "$plan" ] || { log "$cmd $table links not verified"; return 1; }
+    if [ "$table" = mangle ]; then
+        names="HNC_PREROUTE_GUARD HNC_RESTORE HNC_SAVE HNC_EGRESS_FIX"
+        [ "$_HC_MSS" != 1 ] || names="$names HNC_TCPMSS"
+        for chain in $names; do
+            _hncip_static_ready "$file.after" "$chain" || return 1
+        done
+        names="$names HNC_MARK HNC_STATS"
+    else
+        names="HNC_CTRL HNC_WHITELIST"
+    fi
+    for chain in $names; do
+        grep -qx -- "-N $chain" "$file.after" || return 1
+    done
+}
+
+# 仅在恢复已有动态策略时加载权威配置。文件缺失或不合法时拒绝按空配置清表。
+_hncip_load_policy() {
+    local json="$HNC_DIR/bin/hnc_json" key rc
+    grep -qE '^-A (HNC_MARK|HNC_CTRL) ' "$_HC_TMP"/v[46].mangle "$_HC_TMP"/v[46].filter 2>/dev/null || return 0
+    cat "$HNC_DIR/data/rules.json" > "$_HC_TMP/rules" || return 1
+    for key in devices blacklist; do
+        rc=0
+        sh "$json" get-top "$_HC_TMP/rules" "$key" > "$_HC_TMP/$key" || rc=$?
+        if [ "$rc" = 3 ]; then
+            case "$key" in
+                devices) echo '{}' > "$_HC_TMP/devices" ;;
+                blacklist) echo '[]' > "$_HC_TMP/blacklist" ;;
+            esac
+        elif [ "$rc" != 0 ]; then return 1; fi
+    done
+    grep -q '^[[:space:]]*{' "$_HC_TMP/devices" && grep -q '^[[:space:]]*\[' "$_HC_TMP/blacklist" || return 1
+    if [ -f "$HNC_DIR/run/devices.flat" ]; then
+        cat "$HNC_DIR/run/devices.flat" > "$_HC_TMP/live" || return 1
+    else
+        : > "$_HC_TMP/live" || return 1
+    fi
+    _HC_IFACE=$(sed -n 's/^ACTIVE://p' "$HNC_DIR/run/hnc_state" 2>/dev/null | head -n1)
+    case "$_HC_IFACE" in -*|*[!a-zA-Z0-9_.:-]*) _HC_IFACE="" ;; esac
+    : > "$_HC_TMP/live6" || return 1
+    if [ -n "$_HC_IFACE" ] && grep -qE '^-A HNC_MARK -d [0-9a-fA-F:]+:' "$_HC_TMP/v6.mangle" 2>/dev/null; then
+        ip -6 neigh show dev "$_HC_IFACE" > "$_HC_TMP/v6.neigh" 2>/dev/null || return 1
+        awk '$1 ~ /^[0-9a-fA-F:]+$/ && $NF !~ /^(FAILED|INCOMPLETE)$/ {
+            for (i=2;i<NF;i++) if ($i=="lladdr") print tolower($(i+1)), tolower($1)
+        }' "$_HC_TMP/v6.neigh" >> "$_HC_TMP/live6" || return 1
+    fi
+    return 0
+}
+
+# 从 -S 中只取 HNC 固定形状的选择器。保留仍属当前设备的 MAC 规则与计数器。
+# 没有当前代际的在线绑定，或者一个地址有多个归属时，不能保留单独的地址键。
+_hncip_dynamic_plan() {
+    awk -v root="$_HC_TMP" -v iface="$_HC_IFACE" "$_IPT_IP6_CANON_AWK"'
+        function mac_ok(m, a,i) {
+            if (split(m,a,":")!=6) return 0
+            for (i=1;i<=6;i++) if (length(a[i])!=2 || a[i]!~/^[0-9a-f]+$/) return 0
+            return 1
+        }
+        function ip_ok(ip, a,i) {
+            if (split(ip,a,"[.]")!=4) return 0
+            for (i=1;i<=4;i++) if (a[i]!~/^[0-9]+$/ || a[i]+0>255) return 0
+            return 1
+        }
+        function policies( s,block,m,id,slot) {
+            s=devices
+            while (match(s,/"[0-9A-Fa-f:]+"[[:space:]]*:[[:space:]]*\{[^{}]*\}/)) {
+                block=substr(s,RSTART,RLENGTH)
+                s=substr(s,RSTART+RLENGTH)
+                m=tolower(substr(block,2,17))
+                if (!mac_ok(m) || substr(block,19,1)!="\"") continue
+                known[m]=1
+                if (block ~ /"(limit_enabled|delay_enabled|sqm_enabled|app_qos)"[[:space:]]*:[[:space:]]*false/ &&
+                    block !~ /"(limit_enabled|delay_enabled|sqm_enabled|app_qos)"[[:space:]]*:[[:space:]]*true/) continue
+                if (!match(block,/"mark_id"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*[,}]/)) continue
+                id=substr(block,RSTART,RLENGTH-1)
+                sub(/.*:[[:space:]]*/,"",id)
+                if (id+0<1 || id+0>99) continue
+                slot=sprintf("0x%x0000",128+id)
+                mark[m]=slot
+                if (slot in bymark) ambiguous[slot]=1
+                bymark[slot]=m
+            }
+            s=blocked
+            while (match(s,/"[0-9A-Fa-f:]+"/)) {
+                m=tolower(substr(s,RSTART+1,RLENGTH-2))
+                s=substr(s,RSTART+RLENGTH)
+                if (mac_ok(m)) denied[m]=1
+            }
+        }
+        FILENAME==root"/devices" {devices=devices $0 " "; next}
+        FILENAME==root"/blacklist" {blocked=blocked $0 " "; next}
+        FILENAME==root"/live" || FILENAME==root"/live6" {
+            if (!NF || $1~/^#/) next
+            m=tolower($1)
+            if (!mac_ok(m) || (FILENAME==root"/live" && !ip_ok($2)) || NF>3) exit 1
+            if (!iface || (NF==3 && $3!=iface)) next
+            key=canon_ip6($2)
+            if ((key in holder) && holder[key]!=m) conflict[key]=1
+            holder[key]=m
+            next
+        }
+        $1=="-A" && ($2=="HNC_MARK" || $2=="HNC_CTRL") {
+            if (!loaded) {policies();loaded=1}
+            mac="";ip="";side="";slot="";target="";tcp=0;kind=""
+            for (i=3;i<NF;i++) {
+                if ($i=="--mac-source") mac=tolower($(i+1))
+                if ($i=="-s" || $i=="-d") {side=$i;ip=tolower($(i+1));sub(/\/(32|128)$/,"",ip)}
+                if ($i=="--set-xmark") {
+                    split(tolower($(i+1)),bits,"/")
+                    sub(/^0x0+/,"0x",bits[1]);sub(/^0x0+/,"0x",bits[2])
+                    if (bits[2]=="0xff0000") slot=bits[1]
+                }
+                if ($i=="-p" && $(i+1)=="tcp") tcp=1
+                if ($i=="-j") target=$(i+1)
+            }
+            if (mac!="" && !mac_ok(mac)) next
+            if (ip!="" && !ip_ok(ip) && !(ip~/^[0-9a-f:]+$/ && ip~/:/)) next
+            key=canon_ip6(ip)
+            owner=(key in conflict)?"":holder[key]
+            if ($2=="HNC_MARK" && target=="MARK" && slot~/^0x[89abcdef][0-9a-f]0000$/) {
+                if (mac!="" && !(mac in known) && index(tolower(devices),"\"" mac "\"")) {
+                    # 嵌套配置不能按未知 mark 清 MAC，但仍要移除已换绑的地址。
+                    if (!ip || owner==mac) next
+                }
+                if (mac!="" && !side) {kind="mark_mac";keep=(mark[mac]==slot)}
+                if (mac!="" && side=="-s") {kind="mark_src";keep=(mark[mac]==slot && mac==owner)}
+                if (mac=="" && side=="-d") {
+                    kind="mark_dst"
+                    keep=(owner!="" && bymark[slot]==owner && !(slot in ambiguous))
+                }
+            } else if ($2=="HNC_CTRL" && (target=="DROP" || target=="REJECT")) {
+                if (mac!="" && !side) {
+                    kind=tcp?(target=="DROP"?"drop_tcp":"reject_tcp"):"drop_mac"
+                    keep=(mac in denied)
+                } else if (ip!="" && target=="DROP" && !tcp) {
+                    if (side=="-s" && mac!="") {kind="drop_pair";keep=(mac in denied && owner==mac)}
+                    if (side=="-s" && mac=="") {kind="drop_src";keep=0}
+                    if (side=="-d" && mac=="") {kind="drop_dst";keep=(owner in denied)}
+                }
+            }
+            if (kind!="" && (!keep || seen[$0]++)) print kind,(mac?mac:"-"),(ip?ip:"-"),(slot?slot:"-")
+        }' "$_HC_TMP/devices" "$_HC_TMP/blacklist" "$_HC_TMP/live" "$_HC_TMP/live6" "$1"
+}
+
+_hncip_prune() {
+    local cmd=$1 table=$2 file=$3 kind mac ip slot pending
+    [ -f "$_HC_TMP/rules" ] || return 0
+    _hncip_dynamic_plan "$file.after" > "$file.prune" || return 1
+    [ -s "$file.prune" ] || return 0
+    cmp -s "$_HC_TMP/rules" "$HNC_DIR/data/rules.json" || return 1
+    if [ -e "$HNC_DIR/run/devices.flat" ]; then cmp -s "$_HC_TMP/live" "$HNC_DIR/run/devices.flat" || return 1; fi
+    while read -r kind mac ip slot; do
+        case "$kind" in
+            mark_mac) set -- HNC_MARK -m mac --mac-source "$mac" -m mark --mark "0x0/$DEV_MARK_MASK" -j MARK --set-xmark "$slot/$DEV_MARK_MASK" ;;
+            mark_src) set -- HNC_MARK -s "$ip" -m mac --mac-source "$mac" -j MARK --set-xmark "$slot/$DEV_MARK_MASK" ;;
+            mark_dst) set -- HNC_MARK -d "$ip" -j MARK --set-xmark "$slot/$DEV_MARK_MASK" ;;
+            drop_mac) set -- HNC_CTRL -m mac --mac-source "$mac" -j DROP ;;
+            drop_pair) set -- HNC_CTRL -s "$ip" -m mac --mac-source "$mac" -j DROP ;;
+            drop_src) set -- HNC_CTRL -s "$ip" -j DROP ;;
+            drop_dst) set -- HNC_CTRL -d "$ip" -j DROP ;;
+            drop_tcp) set -- HNC_CTRL -m mac --mac-source "$mac" -p tcp -j DROP ;;
+            reject_tcp) set -- HNC_CTRL -m mac --mac-source "$mac" -p tcp -j REJECT --reject-with tcp-reset ;;
+            *) return 1 ;;
+        esac
+        _hncip_run "$cmd" "$table" -D "$@" || return 1
+    done < "$file.prune"
+    _hncip_read "$cmd" "$table" "$file.final" || return 1
+    pending=$(_hncip_dynamic_plan "$file.final") || return 1
+    [ -z "$pending" ]
+}
+
+_hncip_init() {
+    local cmd table file
+    : > "$_HC_TMP/created" || return 1
+    _hncip_load_policy || return 1
+    # 在挂入口之前验证必要扩展、所有可用表和每个固定规则，防止半成品暴露到转发路径。
+    for _HC_STACK in v4 v6; do
+        cmd=$IPT; [ "$_HC_STACK" = v4 ] || cmd=$IP6T
+        file="$_HC_TMP/$_HC_STACK.mangle"
+        if [ -e "$file" ]; then
+            _hncip_prepare_mangle "$cmd" "$file" || return 1
+            echo "$_HC_MSS" > "$file.mss" || return 1
+        fi
+        file="$_HC_TMP/$_HC_STACK.filter"
+        if [ -e "$file" ]; then
+            _hncip_chain "$cmd" filter "$file" HNC_CTRL && _hncip_chain "$cmd" filter "$file" HNC_WHITELIST || return 1
+        fi
+    done
+    for _HC_STACK in v4 v6; do
+        cmd=$IPT; [ "$_HC_STACK" = v4 ] || cmd=$IP6T
+        for table in mangle filter; do
+            file="$_HC_TMP/$_HC_STACK.$table"
+            [ -e "$file" ] || continue
+            if [ "$table" = mangle ]; then read -r _HC_MSS < "$file.mss" || return 1; fi
+            _hncip_links "$cmd" "$table" "$file" && _hncip_verify "$cmd" "$table" "$file" || return 1
+        done
+    done
+    for _HC_STACK in v4 v6; do
+        cmd=$IPT; [ "$_HC_STACK" = v4 ] || cmd=$IP6T
+        for table in mangle filter; do
+            file="$_HC_TMP/$_HC_STACK.$table"
+            [ ! -e "$file" ] || _hncip_prune "$cmd" "$table" "$file" || return 1
+        done
+    done
+    if grep -q '^v6 mangle HNC_STATS$' "$_HC_TMP/created" 2>/dev/null; then
+        rm -f "$HNC_DIR/run/stats_v6_map" "$HNC_DIR/run/stats_v6_retired" || return 1
+    fi
+    return 0
+}
+
+_hncip_cleanup() {
+    local cmd table file rc=0
+    for _HC_STACK in v4 v6; do
+        cmd=$IPT; [ "$_HC_STACK" = v4 ] || cmd=$IP6T
+        for table in mangle filter; do
+            file="$_HC_TMP/$_HC_STACK.$table"
+            [ ! -e "$file" ] || _hncip_cleanup_table "$cmd" "$table" "$file" || rc=1
+        done
+    done
+    [ "$rc" = 0 ] || return 1
+    rm -f "$HNC_DIR/run/stats_v6_map" "$HNC_DIR/run/stats_v6_retired"
+}
+
+_hncip_release() {
+    [ -z "$_HC_TMP" ] || rm -rf "$_HC_TMP"
+    stats_unlock
+    gate_unlock
+}
+
+hnc_ipt_lifecycle() {
+    local action=$1 rc=0 v4 v6 mangle6 filter6
+    _ipt_resolve
+    gate_lock || return 11
+    stats_lock || { gate_unlock; return 11; }
+    _HC_TMP=""
+    trap '_hncip_release' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    umask 077
+    _HC_TMP=$(mktemp -d "$HNC_DIR/run/.iptables.XXXXXX") || return 1
+    _HC_TIMEOUT=$(command -v timeout 2>/dev/null) || _HC_TIMEOUT=""
+    _hncip_probe || { log "$action: cannot verify current tables"; return 1; }
+    if [ "$action" = init ]; then
+        # Android 拥有系统转发开关。记录依赖状态，不代替系统打开 IPv4 或 IPv6 转发。
+        v4=$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)
+        v6=$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null)
+        log "system forwarding v4=${v4:-unknown} v6=${v6:-unknown}"
+        if ! _hncip_init; then
+            _hncip_rollback
+            rc=1
+        fi
+    else
+        _hncip_cleanup || rc=1
+    fi
+    if [ "$rc" = 0 ]; then
+        mangle6=verified; filter6=verified
+        [ -f "$_HC_TMP/v6.mangle" ] || mangle6=unsupported
+        [ -f "$_HC_TMP/v6.filter" ] || filter6=unsupported
+        log "$action verified v4=mangle,filter ipv6_mangle=$mangle6 ipv6_filter=$filter6"
+    else
+        log "$action failed or incomplete, retry required"
+    fi
+    return "$rc"
+}

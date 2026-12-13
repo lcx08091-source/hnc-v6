@@ -69,7 +69,10 @@ assert_eq "" "$_bad" "发现违反正交掩码或硬件安全红线的脚本:$_b
 # ═══ 2. iptables_manager.sh 双栈 CONNMARK 0xffff0000 与陌生 MAC 保护 ══
 test_start "v5.40 T2-1: iptables_manager init 使用 0xffff0000 掩码且陌生/随机 MAC 默认不限速不拉黑"
 mock_setup
+. "$HNC_REPO_ROOT/test/helpers/iptables_mock.sh"
+install_iptables_mock "$MOCK_BIN_DIR"
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/iptables_manager.sh" init >/dev/null 2>&1
+assert_eq 0 "$?" "iptables 初始化应完整通过读回" && \
 assert_mock_called "HNC_RESTORE -m connmark ! --mark 0x0/0xffff0000 -j CONNMARK --restore-mark --nfmask 0xffff0000 --ctmask 0xffff0000" && \
 assert_mock_called "HNC_SAVE -m mark ! --mark 0x0/0xffff0000 -j CONNMARK --save-mark --nfmask 0xffff0000 --ctmask 0xffff0000" && \
 assert_mock_not_called "mangle -A HNC_MARK" "初始化不得给未知/随机 MAC 默认打限速标" && \
@@ -539,18 +542,9 @@ fi
 # ═══ 14. v5.40.1+ RMX5010 / VPN 共存护栏: HNC_PREROUTE_GUARD + HNC_TCPMSS + 多蜂窝/VPN HNC_EGRESS_FIX ═══
 test_start "v5.40.1+ RMX5010/VPN: HNC_PREROUTE_GUARD 清 [31:16] 0xffff0000, HNC_TCPMSS 钳制 MSS, HNC_EGRESS_FIX 多蜂窝/VPN RETURN"
 mock_setup
-for _b in iptables ip6tables; do
-    cat > "$MOCK_BIN_DIR/$_b" <<EOF
-#!${HNC_TEST_SH:-/system/bin/sh}
-echo "${_b}|\$*" >> "\$MOCK_LOG"
-case "\$*" in
-    *" -C "*) exit 1 ;;
-esac
-exit 0
-EOF
-    chmod +x "$MOCK_BIN_DIR/$_b"
-done
+install_iptables_mock "$MOCK_BIN_DIR"
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/iptables_manager.sh" init >/dev/null 2>&1
+assert_eq 0 "$?" "iptables 初始化应完整通过读回" && \
 assert_mock_called "HNC_PREROUTE_GUARD -m mark --mark 0x00800000/0x00800000 -j MARK --set-xmark 0x0/0xffff0000" && \
 assert_mock_called "mangle -I FORWARD 1 -j HNC_RESTORE" && \
 assert_mock_called "HNC_TCPMSS -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu" && \
