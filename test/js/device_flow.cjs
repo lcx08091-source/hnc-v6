@@ -1,0 +1,341 @@
+// 用法：NODE_PATH=... CHROMIUM_PATH=... node ./test/js/device_flow.cjs [预览 HTML]
+// 只连接拦截的预览页面。真实页面事件、表单、请求序列化和回显，设备与 HTTP 回包由测试提供。
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const { chromium } = require('playwright');
+
+async function check(page, preview) {
+  const base = 'http://hnc.invalid';
+  const issues = [], posts = [];
+  const ok = { ok: true, status: 'applied', steps: { down: 'applied', up: 'applied' } };
+  let answer = () => ok;
+  page.setDefaultTimeout(8000);
+  page.on('pageerror', e => issues.push(String(e)));
+  await page.route('**/*', async route => {
+    const req = route.request();
+    if (req.url() === base + '/') return route.fulfill({ path: preview, contentType: 'text/html; charset=utf-8' });
+    if (req.url() !== base + '/api/action') return route.abort();
+    const body = req.postDataJSON();
+    posts.push(body);
+    assert.equal(req.method(), 'POST');
+    assert.equal(req.headers()['x-hnc-csrf'], '1');
+    const { http = 200, ...json } = await answer(body, posts.length - 1);
+    return route.fulfill({ status: http, json });
+  });
+  await page.addInitScript(() => { window.testFetch = window.fetch.bind(window); });
+  await page.goto(base + '/');
+  await page.locator('#dev-list .dev').first().waitFor();
+  await page.waitForFunction(() => S.booted && !booting && tickN > 0 && !pollBusy);
+  const devs = await page.evaluate(async () => {
+    clearTimeout(pollT);
+    stopSlowPolls();
+    await api._q;
+    if (!window.__HNC_MOCK_PREVIEW__) throw Error('需要隔离的预览页面');
+    const local = req;
+    window.fetch = window.testFetch;
+    window.req = function (method, url, data, options) {
+      if (url === '/api/action') return fetchReq(method, url, data, options);
+      return local(...arguments);
+    };
+    // 保留点击前的设备快照，使后续读取独立于正在模拟的执行器状态。
+    window.loadDevices = async () => S.devices;
+    window.testToasts = [];
+    const show = toast, undo = undoToast;
+    window.toast = function (msg, tone) { testToasts.push([msg, tone]); return show(...arguments); };
+    window.undoToast = function (msg, fn, opt) {
+      testToasts.push([msg, opt && opt.kind]);
+      window.testUndo = fn;
+      return undo(...arguments);
+    };
+    window.testDevices = S.devices.filter(d => !d.sim && d.online && !d.blocked).slice(0, 2).map(d => ({
+      ...d, sqm: false, appQos: false, hasDelay: false, delay: 0, jitter: 0, loss: 0,
+      limitOn: false, down: 0, up: 0, limitMode: '', delayMode: '', eff: null
+    }));
+    return testDevices.map(d => ({ name: d.name, mac: d.mac }));
+  });
+  assert.equal(devs.length, 2);
+  const setup = async ({ caps = {}, dev = {}, tpl = {}, batch = false } = {}) => {
+    answer = () => ok;
+    posts.length = 0;
+    await page.evaluate(({ caps, dev, tpl, batch }) => {
+      clearTimeout(pollT); stopSlowPolls(); dismissUndo(true);
+      S.page = 'devices'; S.open = {}; S.batch = batch; S.devTab = {}; S.filter = 'all'; S.q = '';
+      S.caps = { tc_htb: true, tc_netem: true, uplink_supported: true, uplink_police_supported: true, ...caps };
+      S.devices = testDevices.map(d => ({ ...d, ...dev }));
+      S.picked = {}; S.appLimits = [];
+      if (batch) S.devices.forEach(d => { S.picked[d.mac] = true; });
+      S.templates = [{ name: '联测', down: 10, up: 4, delay: 101, jitter: 10, loss: 1.25, ...tpl }];
+      document.querySelector('#p-devices').replaceChildren();
+      renderDevices(false);
+      window.testUndo = null;
+      testToasts.length = 0;
+    }, { caps, dev, tpl, batch });
+  };
+  const card = i => page.locator('#dev-list [data-dev="' + devs[i].mac + '"]');
+  const field = f => card(0).locator('[data-f="' + f + '"]');
+  const tap = async elem => {
+    await elem.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
+    await elem.click();
+  };
+  const open = (i = 0) => tap(card(i).locator('.dev-h'));
+  const action = op => tap(card(0).locator('[data-act="' + op + '"]'));
+  const delayInputs = () => tap(card(0).locator('[data-key^="dly-"]'));
+  const template = async (batch = false) => {
+    if (batch) await tap(page.locator('[data-act="b-tpl"]'));
+    else await action('tpl');
+    await tap(page.locator('#sheet [data-tpl-i="0"]'));
+  };
+  const finish = async () => {
+    await page.waitForFunction(() => !api.writeInFlight && !Object.keys(S.busy).length && !_tplApplying && testToasts.length > 0);
+    await page.evaluate(() => api._q);
+    assert.deepEqual(issues, []);
+    return page.evaluate(() => testToasts[testToasts.length - 1]);
+  };
+  const noUp = { uplink_supported: false, uplink_police_supported: false };
+  await setup(); await open(); await open(1);
+  await template(); await finish();
+  assert.deepEqual(posts.map(p => [p.action, p.params.mac]), [
+    ['rule_set', devs[0].mac], ['delay_set', devs[0].mac]
+  ], '卡片模板不可覆盖其他展开设备');
+  console.log('PASS 手机卡片模板只操作当前设备');
+
+  for (const [down, expected] of [[0.064, '64kbit'], [0.1, '100kbit'], [1, '1mbit'], [1.001, '1001kbit']]) {
+    await setup({ dev: { limitOn: true, down } }); await open();
+    assert.equal(Number(await field('down').inputValue()), down / 8);
+    await field('up').fill('0.45'); await action('apply-limit'); await finish();
+    assert.deepEqual(posts, [{ action: 'rule_set', params: { mac: devs[0].mac, rate_down: expected, rate_up: '3600kbit' } }]);
+  }
+  console.log('PASS 修改上行保留下行千比特精度');
+  await setup({ caps: noUp, dev: { limitOn: true, up: 8 } }); await open();
+  assert.equal(await field('up').inputValue(), '1');
+  assert.equal(await card(0).locator('[data-lcc-preset="0"].on').count(), 0);
+  await action('apply-limit'); await finish();
+  assert.deepEqual(posts, [], '能力下降后未修改的上行目标不能触发清除');
+  await setup({ dev: { hasDelay: true, jitter: 25 } }); await open(); await delayInputs();
+  const off = card(0).locator('[data-seg="delay-pre"] button[data-v="0"]');
+  assert.equal(await off.evaluate(el => el.classList.contains('on')), false);
+  await field('jitter').fill('0'); await field('loss').fill('0.25');
+  assert.equal(await off.evaluate(el => el.classList.contains('on')), false);
+  await tap(off); await action('apply-delay'); await finish();
+  assert.deepEqual(posts.map(x => x.action), ['delay_clear']);
+  console.log('PASS 单上行、纯抖动、纯丢包的显示和清除');
+
+  for (const [f, value] of [['down', '-1'], ['up', '-1'], ['delay', '-1'], ['delay', '0.45'], ['jitter', '5001'], ['loss', '0.001'], ['loss', '101']]) {
+    const limit = f === 'down' || f === 'up';
+    await setup(); await open();
+    if (!limit) await delayInputs();
+    await field(f).fill(value);
+    await action(limit ? 'apply-limit' : 'apply-delay');
+    const [, tone] = await finish();
+    assert.deepEqual(posts, [], f + '=' + value + ' 不应发送清除或限速请求');
+    assert.ok(tone === 'err' || tone === 'warn');
+    assert.equal(await field(f).inputValue(), value, '输入有误时要保留原值');
+  }
+  console.log('PASS 非法参数不会变成清除请求');
+
+  const partial = { ok: true, status: 'partial', steps: { down: 'applied', up: 'unsupported' } };
+  const pending = { ok: true, status: 'partial', steps: { down: 'pending', up: 'unsupported' } };
+  const busy = { http: 409, ok: false, status: 'failed', error: 'tc_busy', detail: '队列正忙' };
+  await setup(); await open(); await delayInputs(); await field('jitter').fill('25');
+  answer = () => partial;
+  await action('apply-delay');
+  let [msg, tone] = await finish();
+  assert.match(msg, /仅下行/); assert.equal(tone, 'warn');
+  assert.ok(await page.locator('#undo-ic').evaluate(el => el.style.color.includes('--orange')));
+  answer = () => ({ ok: true, status: 'applied', steps: { down: 'unknown', up: 'unknown' } });
+  await tap(page.locator('#undo-btn'));
+  await page.waitForFunction(() => testToasts.length > 1);
+  [msg, tone] = await finish();
+  assert.equal(posts[1].action, 'delay_clear'); assert.match(msg, /未核验|待核验|无法核验/); assert.equal(tone, 'warn');
+  await setup({ caps: noUp, dev: { targetUp: 5, down: 10, up: 0, limitOn: true } }); await open();
+  assert.equal(await field('up').inputValue(), '0.625');
+  answer = () => pending;
+  await action('apply-limit');
+  [msg, tone] = await finish();
+  assert.equal(posts[0].params.rate_up, '5mbit');
+  assert.match(msg, /待同步/); assert.match(msg, /上行/); assert.doesNotMatch(msg, /已应用下行/);
+  assert.equal(tone, 'warn');
+  console.log('PASS 弱网、撤销和离线限速按方向确认');
+
+  await setup({ batch: true });
+  answer = q => q.action === 'delay_set' ? partial : ok;
+  await template(true);
+  [msg, tone] = await finish();
+  assert.equal(posts.length, 4); assert.match(msg, /已应用 0\/2/); assert.match(msg, /2 台.*仅下行/);
+  assert.equal(tone, 'warn');
+  await setup({ tpl: { delay: 0, jitter: 0, loss: 0 } }); await open();
+  answer = () => ({ ok: true, status: 'pending_sync', steps: { down: 'pending', up: 'pending' } });
+  await template();
+  [msg, tone] = await finish();
+  assert.match(msg, /待同步/); assert.equal(tone, 'warn');
+  await setup({ dev: { down: 4, up: 2, limitOn: true }, caps: { tc_netem: false }, tpl: { down: 0, up: 0 } });
+  await open(); await template();
+  [msg, tone] = await finish();
+  assert.deepEqual(posts, []); assert.match(msg, /未改动/); assert.equal(tone, 'warn');
+  console.log('PASS 模板全量预检、部分下发、待同步与批量统计');
+
+  for (const firstFails of [true, false]) {
+    await setup(); await open(); await field('down').fill('1.25');
+    answer = q => (q.action === 'delay_set' || firstFails) ? busy : ok;
+    await template();
+    [msg, tone] = await finish();
+    assert.equal(tone, 'warn');
+    assert.match(msg, /失败|未完成/);
+    assert.equal(await field('down').inputValue(), '1.25');
+    assert.equal(posts.length, firstFails ? 1 : 2);
+    if (!firstFails) { assert.match(msg, /限速/); assert.match(msg, /弱网/); }
+  }
+  console.log('PASS 模板失败保留输入并说明已执行步骤');
+
+  await setup({ batch: true });
+  answer = (_, index) => index === 0 ? partial : pending;
+  await tap(page.locator('[data-act="b-clear"]'));
+  await tap(page.locator('#cf-ok'));
+  [msg, tone] = await finish();
+  assert.equal(posts.length, 2);
+  assert.match(msg, /0\/2/); assert.match(msg, /部分/); assert.match(msg, /待同步/);
+  assert.equal(tone, 'warn');
+  console.log('PASS 批量清除逐项核对回包');
+
+  await setup(); await open(); await field('down').fill('0.3');
+  await tap(page.locator('[data-key="gops"]'));
+  await tap(page.locator('[data-act="clear-all"]'));
+  const warning = await page.locator('#sheet .sub').textContent();
+  assert.match(warning, /10 分钟/); assert.match(warning, /重启/);
+  await tap(page.locator('#cf-ok'));
+  [msg, tone] = await finish();
+  assert.equal(posts[0].action, 'cleanup_rules');
+  assert.match(msg, /暂时|临时/); assert.match(msg, /恢复/);
+  assert.equal(await field('down').inputValue(), '0.3');
+  console.log('PASS 暂时撤销不会被误认为永久清空或抹掉未提交内容');
+
+  await setup({ dev: {
+    eff: { reason: 'quota', blocked: true, apply_state: 'unavailable', observation_available: false },
+    quota: { state: 'exceeded', action: 'throttle', triggered: true, applied: true, daily_gb: 0.001,
+      monthly_gb: 1.234, throttle_mbps: 1.001, throttle_up_mbps: 0.125 }
+  } });
+  await open();
+  const limitPane = card(0).locator('[data-dev-pane="limit"]');
+  assert.doesNotMatch(await limitPane.innerText(), /当前生效/);
+  assert.match(await limitPane.innerText(), /无法读取|不可观测|无法核验/);
+  await tap(card(0).locator('[data-seg="dev-tab"] [data-v="quota"]'));
+  await tap(card(0).locator('[data-key^="q-"]'));
+  assert.equal(await field('q-daily').inputValue(), '0.001');
+  assert.equal(await field('q-month').inputValue(), '1.234');
+  assert.equal(Number(await field('q-thr-up').inputValue()), 0.125 / 8);
+  await field('q-month').fill('2.008');
+  await action('quota-save'); await finish();
+  assert.deepEqual(posts, [{ action: 'quota_set', params: {
+    mac: devs[0].mac, daily_gb: '0.001', monthly_gb: '2.008', action: 'throttle',
+    throttle_mbps: '1.001', throttle_up_mbps: '0.125'
+  } }]);
+  console.log('PASS 配额状态不虚报，修改月上限保留小配额和双向限速');
+
+  const sqm = card(0).locator('[data-cc-tog="sqm"]');
+  const appqos = card(0).locator('[data-cc-tog="appqos"]');
+  await setup(); await open();
+  answer = () => partial;
+  await tap(sqm); [msg, tone] = await finish();
+  assert.equal(tone, 'warn'); assert.match(msg, /仅下行/);
+  assert.equal(posts[0].action, 'rule_sqm');
+  await setup({ dev: { sqm: true } }); await open();
+  assert.equal(await appqos.isDisabled(), true);
+  await delayInputs();
+  await field('delay').fill('101'); await action('apply-delay'); await finish();
+  assert.equal(posts[0].action, 'delay_set');
+  await setup({ dev: { hasDelay: true, loss: 2 } }); await open();
+  answer = () => ({ ok: true, status: 'pending_sync', steps: { sqm: 'pending' } });
+  await tap(sqm); [msg, tone] = await finish();
+  assert.deepEqual(posts.map(x => x.params.enabled), ['true']);
+  assert.match(msg, /待同步/); assert.equal(tone, 'warn');
+  await setup({ dev: { sqm: true, appQos: true, hasDelay: true, loss: 2 }, caps: { tc_htb: false } });
+  await open();
+  assert.equal(await sqm.isEnabled(), true); assert.equal(await appqos.isEnabled(), true);
+  await tap(sqm); await finish();
+  assert.deepEqual(posts.map(x => x.params.enabled), ['false']);
+  console.log('PASS 队列冲突只能阻止开启，弱网可以临时覆盖低延迟配置');
+
+  const settings = async ({ cfg = {}, caps = {} } = {}) => {
+    answer = () => ok;
+    posts.length = 0;
+    await page.evaluate(({ cfg, caps }) => {
+      clearTimeout(pollT); stopSlowPolls(); dismissUndo(true);
+      S.caps = { tc_htb: true, uplink_supported: true, ...caps };
+      S.page = 'settings'; S.setLv = 'all';
+      S.open = { 'scard-qos': true, gs: true, autorate: true };
+      S.cfg = { ...S.cfg, global_shaper_enabled: true, global_shaper_down: '1001kbit',
+        global_shaper_up: '8mbit', autorate: { enabled: false }, ...cfg };
+      S.shaper = null;
+      window.loadConfig = async () => S.cfg;
+      document.querySelector('#p-devices').classList.remove('on');
+      const pane = document.querySelector('#p-settings');
+      pane.classList.add('on'); pane.replaceChildren();
+      renderSettings(false);
+      testToasts.length = 0;
+    }, { cfg, caps });
+  };
+  const gApply = page.locator('[data-act="gs-apply"]');
+  const arToggle = page.locator('[data-set="autorate"]');
+  await settings();
+  answer = () => partial;
+  await tap(gApply); [msg, tone] = await finish();
+  assert.match(msg, /仅下行/); assert.equal(tone, 'warn');
+  assert.deepEqual(posts, [{ action: 'global_shaper_set', params: {
+    enabled: 'true', autorate_enabled: 'false', rate_down: '1001kbit', rate_up: '8mbit'
+  } }]);
+  await settings();
+  await page.locator('#gs-up').fill('-1'); await tap(gApply); await finish();
+  assert.deepEqual(posts, []);
+  await settings();
+  answer = () => ({ ok: false, status: 'partial', detail: '上行恢复失败', error: 'partial' });
+  await tap(gApply); [msg, tone] = await finish();
+  assert.match(msg, /上行恢复失败/); assert.equal(tone, 'err');
+  await settings({ caps: { tc_htb: false } });
+  const disableGs = page.locator('[data-set="gs"]');
+  assert.equal(await disableGs.isEnabled(), true);
+  await tap(disableGs); await finish();
+  assert.deepEqual(posts, [{ action: 'global_shaper_set', params: { enabled: 'false' } }]);
+  console.log('PASS 静态全局整形按方向反馈，能力丢失仍可关闭');
+
+  await settings();
+  await page.locator('#ar-delta').fill('251'); await tap(arToggle); await finish();
+  assert.deepEqual(posts, []);
+  await settings();
+  answer = () => pending;
+  await tap(arToggle); [msg, tone] = await finish();
+  assert.match(msg, /待同步/); assert.equal(tone, 'warn');
+  assert.deepEqual(posts.map(p => p.action), ['autorate_set'], '自适应开关不可先清除已有静态基准');
+  await settings();
+  await page.locator('#ar-dmin').fill('100');
+  await page.locator('#ar-dmax').fill('50');
+  await tap(page.locator('[data-act="ar-save"]')); await finish();
+  assert.deepEqual(posts, []);
+  await settings({ cfg: { autorate: { enabled: true } }, caps: { tc_htb: false } });
+  await page.locator('#ar-delta').fill('999');
+  await tap(arToggle); await finish();
+  assert.deepEqual(posts, [{ action: 'autorate_set', params: { autorate_enabled: 'false' } }]);
+  console.log('PASS 自适应开关保留静态基准，校验先于写入，关闭不会提交无关草稿');
+
+}
+
+async function main() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hnc-ui-flow-'));
+  const html = process.argv[2] || path.join(dir, 'preview.html');
+  let browser;
+  try {
+    if (!process.argv[2]) execFileSync(process.execPath, [path.resolve(__dirname, '../../tools/ui_mock/build.js'), html]);
+    browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+    await check(await browser.newPage({
+      viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+      colorScheme: 'light', reducedMotion: 'reduce', locale: 'zh-CN'
+    }), html);
+  } finally {
+    if (browser) await browser.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+main().catch(e => { console.error(e); process.exitCode = 1; });

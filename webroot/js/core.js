@@ -78,8 +78,87 @@ function wide() { return wideMQ.matches; }
 var calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 /* 单位: 后端限速一律 Mbps, 界面一律 MB/s(= Mbps / 8); 速率 rx_bps/tx_bps 是字节/秒 */
-function mbpsToMBs(m) { m = num(m); return m > 0 ? trim0((m / 8).toFixed(2)) : ''; }
-function mbsToMbps(v) { v = num(v); return v > 0 ? v * 8 : 0; }
+// 后端最小步长为 1 kbit/s，即 0.000125 MB/s。回填保留全部六位小数。
+function mbpsToMBs(m) { m = num(m); return m > 0 ? trim0((m / 8).toFixed(6)) : ''; }
+function mbsToMbps(v) { return Number(v) * 8; }
+// 原生 number 输入框在只输入负号等中间状态下 value 也会为空，不能当作清除。
+function fieldNumber(el) {
+  if (!el || (el.validity && el.validity.badInput)) return NaN;
+  var v = Number(el.value);
+  return isFinite(v) && v >= 0 ? v : NaN;
+}
+// 单设备、时段和全局沿用后端 validateRate 的 64..10485760 kbit/s 边界。
+function rateIssue(down, up, kind) {
+  var max = kind === 'template' ? 10240 : (kind === 'app' || kind === 'policy') ? 10000 : 10485.76;
+  if (![down, up].every(function (v) { return typeof v === 'number' && isFinite(v) && v >= 0 && v <= max; })) {
+    return '速率应为 0 到 ' + (kind === 'global' ? max + ' Mbps' : trim0((max / 8).toFixed(6)) + ' MB/s');
+  }
+  if (kind !== 'app' && ((down > 0 && down < 0.064) || (up > 0 && up < 0.064))) {
+    return '最小限速为 ' + (kind === 'global' ? '0.064 Mbps' : '0.008 MB/s') + '（64 kbit/s）';
+  }
+  if ([down, up].some(function (v) { return (v > 0 && v < 0.001) || Math.abs(v * 1000 - Math.round(v * 1000)) > 1e-6; })) {
+    return '限速须精确到整数 kbit/s（每档 ' + (kind === 'global' ? '0.001 Mbps' : '0.000125 MB/s') + '）';
+  }
+  return '';
+}
+function delayIssue(delay, jitter, loss, sim) {
+  var max = sim ? 5000 : 10000;
+  if (!Number.isInteger(delay) || delay < 0 || delay > max) return '延迟应为 0 到 ' + max + ' 的整数毫秒';
+  if (!Number.isInteger(jitter) || jitter < 0 || jitter > 5000) return '抖动应为 0 到 5000 的整数毫秒';
+  if (typeof loss !== 'number' || !isFinite(loss) || loss < 0 || loss > 100 ||
+      (loss > 0 && loss < 0.01) || Math.abs(loss * 100 - Math.round(loss * 100)) > 1e-8) return '丢包率应为 0 到 100%，最多两位小数';
+  return '';
+}
+// status 是整体结果，steps 保留每个方向的细节。待同步可与上行不支持同时出现。
+// 旧服务只返回 ok 时只能确认请求已接收。已下发与核验成功分别展示。
+function controlOutcome(r, wantDown, wantUp, canUp, simulated) {
+  var st = r && r.status || '', steps = r && r.steps || {};
+  if (!r || r.ok !== true || st === 'failed' || st === 'unsupported') {
+    var error = new Error(r && (r.detail || r.error) || '未收到执行结果');
+    error.body = r;
+    throw error;
+  }
+  var down = steps.down, up = steps.up;
+  var accepted = function (v) { return v === 'applied' || v === 'verified'; };
+  if (wantUp && canUp === false && !accepted(up) && (!up || up === 'not_applicable')) up = 'unsupported';
+  var partial = st === 'partial', pending = st === 'pending_sync', unknown = false;
+  var states = Object.keys(steps).map(function (k) { return steps[k]; });
+  if (up && up !== steps.up) states.push(up);
+  states.forEach(function (v) {
+    if (v === 'pending' || v === 'pending_sync') pending = true;
+    else if (v === 'failed' || v === 'partial' || v === 'unsupported' || v === 'compensated') partial = true;
+    else if (v !== 'not_applicable' && !accepted(v)) unknown = true;
+  });
+  // 对请求过的方向，缺项和 not_applicable 都不能当作已完成。
+  var incomplete = function (v) { return v === 'not_applicable' || (!v && (down || up)); };
+  if ((wantDown && incomplete(down)) || (wantUp && incomplete(up))) unknown = true;
+  if (st && !accepted(st) && st !== 'partial' && st !== 'pending_sync') unknown = true;
+  if (!st && !simulated && !states.some(accepted)) unknown = true;
+  var verified = st === 'verified' && !states.some(function (v) { return v === 'applied'; });
+  var failed = states.some(function (v) { return v === 'failed' || v === 'compensated'; });
+  var mode = failed ? 'partial' : pending ? 'pending' : partial ? 'partial' : unknown ? 'unknown' : verified ? 'verified' : 'applied';
+  var complete = mode === 'verified' || mode === 'applied';
+  return {
+    mode: mode, complete: complete, tone: complete ? '' : 'warn', resp: r, simulated: !!simulated,
+    clearing: !wantDown && !wantUp, upDropped: up === 'unsupported',
+    down: accepted(down) || (!down && wantDown && complete),
+    up: accepted(up) || (!up && wantUp && complete)
+  };
+}
+function controlText(res, label, name) {
+  var suffix = name ? ' · ' + name : '';
+  var action = (res.clearing ? '清除' : '') + label;
+  if (res.mode === 'pending') return action + '已保存，待同步' + (res.upDropped ? ' · 上行暂不可用' : '') + suffix;
+  if (res.mode === 'partial') {
+    if (!res.clearing && res.down && !res.up) return label + '仅下行已下发 · 上行未生效' + suffix;
+    if (!res.clearing && res.up && !res.down) return label + '仅上行已下发 · 下行未生效' + suffix;
+    return action + '仅部分完成，请检查设备状态' + suffix;
+  }
+  if (res.mode === 'unknown') return action + '请求已提交，结果未核验' + suffix;
+  if (res.simulated) return '已更新模拟设备的' + label + '设置' + suffix;
+  if (res.mode === 'verified') return action + '已核验' + suffix;
+  return action + '指令已下发' + suffix;
+}
 function fmtRate(mbps) { return (mbps >= 1 && Math.abs(mbps - Math.round(mbps)) < 1e-9) ? Math.round(mbps) + 'mbit' : Math.max(1, Math.round(mbps * 1000)) + 'kbit'; }
 function bps(b) { b = num(b); if (b >= 1048576) return { v: (b / 1048576).toFixed(2), u: 'MB/s' }; if (b >= 1024) return { v: String(Math.round(b / 1024)), u: 'KB/s' }; return { v: String(Math.round(b)), u: 'B/s' }; }
 function bytes(b) { b = num(b); if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB'; if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB'; if (b >= 1024) return Math.round(b / 1024) + ' KB'; return Math.round(b) + ' B'; }
@@ -354,7 +433,8 @@ function morphAttrs(a, b) {
   if (isTextInp && keepDirty) {
     var baseVal = a.getAttribute('data-dirty-base');
     if (baseVal == null) baseVal = '';
-    if (bVal === a.value || bVal !== baseVal) {
+    var control = a.closest && a.closest('.bw-ctrl, [data-foldkey^="dly-"]');
+    if (bVal === a.value || (!control && bVal !== baseVal)) {
       keepDirty = false;
       a.removeAttribute('data-dirty');
       a.removeAttribute('data-dirty-base');
@@ -830,6 +910,13 @@ function undoToast(msg, undoFn, opt) {
   if (btn) btn.disabled = false;
   var btnTxt = document.getElementById('undo-btn-t');
   if (btnTxt) btnTxt.textContent = String(opt.label || '撤销');
+  var statusIcon = document.getElementById('undo-ic');
+  if (statusIcon) {
+    var warn = opt.kind === 'warn';
+    statusIcon.innerHTML = warn ? I.warn : I.check;
+    statusIcon.style.color = warn ? 'var(--orange)' : '';
+    statusIcon.style.background = warn ? 'var(--badge-warn-bg)' : '';
+  }
   msgEl.textContent = String(msg == null ? '' : msg);
   undoCur = { fn: undoFn, opt: opt };
   pill.hidden = false;
@@ -1044,11 +1131,18 @@ function mapDevice(d) {
     : (isMac(d.merged_from) ? [String(d.merged_from).toLowerCase()] : []);
   var mfPrimary = mfList[0] || autoFrom;
   var mfName = d.merged_from_name || (Array.isArray(d.merged_from) && d.merged_from[0] && d.merged_from[0].old_name) || d.auto_inherited_name || '';
+  var limitEnabled = d.limit_enabled !== false && d.limit_enabled !== 'false';
+  var delayEnabled = d.delay_enabled !== false && d.delay_enabled !== 'false';
   var o = {
     mac: mac, ip: d.ip || '', name: name, manual: d.hostname_src === 'manual', vendor: d.vendor || '', lastSeen: num(d.last_seen),
     blocked: d.status === 'blocked', online: (active || d.sim === true) && d.online === true,
-    down: num(d.down_mbps), up: num(d.up_mbps), limitOn: d.limit_enabled !== false && (num(d.down_mbps) > 0 || num(d.up_mbps) > 0),
-    delay: num(d.delay_ms), jitter: num(d.jitter_ms), loss: num(d.loss_pct),
+    down: limitEnabled ? num(d.down_mbps) : 0, up: limitEnabled ? num(d.up_mbps) : 0,
+    targetUp: limitEnabled ? num(d.limit_target_up_mbps) : 0,
+    limitOn: limitEnabled && (num(d.down_mbps) > 0 || num(d.up_mbps) > 0 || num(d.limit_target_up_mbps) > 0),
+    delay: delayEnabled ? num(d.delay_ms) : 0, jitter: delayEnabled ? num(d.jitter_ms) : 0,
+    loss: delayEnabled ? num(d.loss_pct) : 0,
+    limitPending: d.limit_pending_sync === true || d.limit_pending_sync === 'true',
+    delayPending: d.delay_pending_sync === true || d.delay_pending_sync === 'true',
     sqm: d.sqm_enabled === true || d.sqm_enabled === 'true', wl: d.whitelist === true || d.whitelist === 'true', appQos: appQosOf(d),
     rx: 0, tx: 0, apps: Array.isArray(d.dpi_apps) ? d.dpi_apps : [], live: Array.isArray(d.live_apps) ? d.live_apps : [], call: d.live_call && d.live_call.label ? d.live_call : null,
     limitMode: d.limit_apply_mode || '', delayMode: d.delay_apply_mode || '', applyError: d.apply_error || '',
@@ -1079,7 +1173,7 @@ function mapDevice(d) {
   o.idText = identText(o.ident); o.idShort = identText(o.ident, 2);
   if (o.online) { o.rx = num(d.rx_bps); o.tx = num(d.tx_bps); }
   o.hasDelay = o.delay > 0 || o.jitter > 0 || o.loss > 0;
-  o.hasRule = o.limitOn || o.hasDelay || o.blocked || o.sqm || o.wl || !!o.quota || !!o.sched;
+  o.hasRule = o.limitOn || o.limitPending || o.hasDelay || o.delayPending || o.blocked || o.sqm || o.wl || !!o.quota || !!o.sched;
   o.icon = devIcon(o);
   return o;
 }
@@ -1204,17 +1298,33 @@ function onlineMinMap(r) {
   return out;
 }
 function loadOnlineHours() { return api.getSafe('/api/online_hours', { days: 7 }, null).then(function (r) { var m = onlineMinMap(r); if (m) S.onlineMin = m; paintOnlineHours(); }); }
-function loadTemplates() {
-  var local = []; try { local = JSON.parse(LS.get('hnc.templates', '[]')) || []; } catch (_) {}
-  return api.getSafe('/api/templates', null, {}).then(function (r) {
-    var list = [], seen = {};
-    Object.keys(r || {}).forEach(function (n) {
-      var t = r[n] || {}; seen[n] = 1;
-      list.push({ name: n, down: num(t.down_mbps), up: num(t.up_mbps), delay: num(t.delay_ms), jitter: num(t.jitter_ms), loss: num(t.loss_pct) });
+// 统一处理启动聚合与独立读取。旧模板允许省略某个方向，损坏值不能被解释成解除限制。
+function parseTemplates(remote, local) {
+  var list = [], seen = Object.create(null);
+  function append(name, t, fromServer) {
+    if (!t || typeof t !== 'object' || typeof name !== 'string' || !name.trim() || seen[name]) return;
+    var fields = fromServer ? ['down_mbps', 'up_mbps', 'delay_ms', 'jitter_ms', 'loss_pct'] : ['down', 'up', 'delay', 'jitter', 'loss'];
+    if (!fields.some(function (key) { return t[key] !== undefined; })) return;
+    var values = fields.map(function (key) {
+      var v = t[key];
+      if (v === undefined) return 0;
+      if (typeof v === 'string' && /^\d+(?:\.\d+)?$/.test(v.trim())) return Number(v);
+      return typeof v === 'number' ? v : NaN;
     });
-    local.forEach(function (t) { if (t && t.name && !seen[t.name]) { seen[t.name] = 1; list.push(t); } });
-    S.templates = list.length ? list : DEFAULT_TEMPLATES.slice();
-  });
+    seen[name] = true;
+    list.push({ name: name, down: values[0], up: values[1], delay: values[2], jitter: values[3], loss: values[4] });
+  }
+  Object.keys(remote || {}).forEach(function (n) { append(n, remote[n], true); });
+  if (Array.isArray(local)) local.forEach(function (t) { if (t) append(t.name, t, false); });
+  return list.length ? list : DEFAULT_TEMPLATES.slice();
+}
+function applyTemplates(remote) {
+  var local = [];
+  try { local = JSON.parse(LS.get('hnc.templates', '[]')); } catch (_) {}
+  S.templates = parseTemplates(remote, local);
+}
+function loadTemplates() {
+  return api.getSafe('/api/templates', null, {}).then(applyTemplates);
 }
 /* 每台设备本自然月流量(与月度配额告警同源); 开了配额时显示占比 */
 S.usage = null;
@@ -1328,10 +1438,22 @@ function noteCoreSnap(r, nowMs) {
     prev.lastSeenAt = nowMs;
   }
 }
+// active_tier 是能力探测，shaper_backend 才是最近一次实际选择的下发方式。
+function applyShaperObservation(tier) {
+  if (!tier || typeof tier !== 'object') return;
+  S.shaper = {
+    tier: String(tier.active_tier || ''), backend: String(tier.shaper_backend || ''),
+    status: String(tier.shaper_status || ''),
+    down: Number.isFinite(tier.global_down_kbps) && tier.global_down_kbps >= 0 ? tier.global_down_kbps : null,
+    up: Number.isFinite(tier.global_up_kbps) && tier.global_up_kbps >= 0 ? tier.global_up_kbps : null
+  };
+  if (typeof paintShaperObservation === 'function') paintShaperObservation();
+}
 function applyVectorSyncPayload(r) {
   if (!r || typeof r !== 'object') return {};
   var got = { health: false, live: false, devices: false, cfg: false, caps: false, alerts: false, offload: false, appLimits: false, templates: false };
   if (noteCoreSnap(r, Date.now()) === false) return got;
+  if (r.extensions && r.extensions.dataplane_tier) applyShaperObservation(r.extensions.dataplane_tier);
 
   var hObj = (r.health && typeof r.health === 'object') ? r.health : null;
   if (hObj || r.rollback || typeof r.healthy === 'boolean') {
@@ -1410,12 +1532,7 @@ function applyVectorSyncPayload(r) {
     got.appLimits = true;
   }
   if (r.templates && typeof r.templates === 'object') {
-    var tList = [], tSeen = {};
-    Object.keys(r.templates).forEach(function (n) {
-      var t = r.templates[n] || {}; tSeen[n] = 1;
-      tList.push({ name: n, down: num(t.down_mbps), up: num(t.up_mbps), delay: num(t.delay_ms), jitter: num(t.jitter_ms), loss: num(t.loss_pct) });
-    });
-    if (tList.length) S.templates = tList;
+    applyTemplates(r.templates);
     got.templates = true;
   }
   if (typeof v6IngestVectorSync === 'function') {
