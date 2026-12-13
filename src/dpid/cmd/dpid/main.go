@@ -664,11 +664,11 @@ func main() {
 	log.Printf("hnc_dpid %s starting, pid=%d", version, os.Getpid())
 
 	// Write PID early so crash_loop, blind, disabled, and ok modes all have a pid file.
-	pidPath := filepath.Join(cfg.RunDir, pidFileName)
-	if err := atomicWriteString(pidPath, strconv.Itoa(os.Getpid())+"\n"); err != nil {
+	if retire, err := publishDpidPID(filepath.Join(cfg.RunDir, pidFileName), os.Getpid()); err != nil {
 		log.Printf("WARN: write pid: %v", err)
+	} else {
+		defer retire()
 	}
-	defer os.Remove(pidPath)
 
 	statePath := filepath.Join(cfg.RunDir, stateFileName)
 	sw := output.NewWriter(statePath, version)
@@ -2144,7 +2144,7 @@ func acquireLock(path string) (int, error) {
 		return -1, fmt.Errorf("open %s: %w", path, err)
 	}
 	var st syscall.Stat_t
-	if err := syscall.Fstat(fd, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+	if err := syscall.Fstat(fd, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 {
 		_ = syscall.Close(fd)
 		return -1, fmt.Errorf("invalid lock file: %s", path)
 	}
@@ -2155,7 +2155,40 @@ func acquireLock(path string) (int, error) {
 		}
 		return -1, fmt.Errorf("flock %s: %w", path, err)
 	}
+	var current syscall.Stat_t
+	if err := syscall.Lstat(path, &current); err != nil || current.Dev != st.Dev || current.Ino != st.Ino || current.Nlink != 1 {
+		releaseLock(fd)
+		return -1, fmt.Errorf("lock changed while acquiring: %s", path)
+	}
 	return fd, nil
+}
+
+func publishDpidPID(path string, pid int) (func(), error) {
+	if prior, err := os.Lstat(path); err == nil {
+		if !runfs.ValidRegular(prior) {
+			return nil, errors.New("invalid PID file")
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	value := strconv.Itoa(pid) + "\n"
+	if err := atomicWriteString(path, value); err != nil {
+		return nil, err
+	}
+	published, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if b, err := runfs.ReadRegularTail(path, published, 64); err != nil || published.Size() != int64(len(value)) || string(b) != value {
+		return nil, errors.New("PID file changed after write")
+	}
+	return func() {
+		if runfs.StillSource(path, published) {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				log.Printf("WARN: retire pid: %v", err)
+			}
+		}
+	}, nil
 }
 
 func releaseLock(fd int) {
