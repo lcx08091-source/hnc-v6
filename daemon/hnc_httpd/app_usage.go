@@ -27,6 +27,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -86,6 +87,9 @@ var appUsage struct {
 	owners   map[string]string    // 前一轮客户端地址归属，防止 DHCP 复用时跨设备累计
 	init     bool
 	guard    clockGuard // v5.20: 时钟不可信/跳变检测(clock_guard.go)
+
+	sessionDir, session string
+	since               time.Time // 本进程确认换代的时刻，旧连接表缓存不能作为新基线
 }
 
 func appUsagePath(hncDir, date string) string {
@@ -263,10 +267,48 @@ func currentAppDayLocked(dir, date string) *appUsageDay {
 	return nil
 }
 
+// 已采到的暂缓字节仍归原设备。切换后即使五元组和 MAC 都没变，也不能
+// 用新应用证据裁决旧流量，按未识别记入上一轮日表，不补算使用时长。
+func rotateUsageSession(dir, session string, now, started time.Time) uint64 {
+	var added uint64
+	if appUsage.day.belongsTo(dir) {
+		for _, pending := range identSt.pending {
+			at := appTimeLastTick
+			if at.IsZero() {
+				at = pending.start
+			}
+			added += appUsageRecord(appUsage.day, pending.held, nil, nil, nil, at, 0)
+		}
+		if added > 0 {
+			appUsage.dirty = true
+		}
+	}
+	identReset()
+	fgSt.reset(now)
+	fgSt.setSidechan(nil, nil)
+	flowShapeReset()
+	fcLiveMu.Lock()
+	fcLive = nil
+	fcLiveMu.Unlock()
+	appTimeLastTick = time.Time{}
+	_, _, _ = ctEventsDrain()
+	_, _ = ctNewDrain()
+	// 暂时无法核验 DPI 时，仍可按当前可信 MAC 记账，不把连接表全部重计。
+	if session != "" || dir != appUsage.sessionDir {
+		appUsage.prev, appUsage.owners, appUsage.init = nil, nil, false
+	}
+	appUsage.sessionDir, appUsage.session, appUsage.since = dir, session, started
+	return added
+}
+
 // appUsageTick 读一次连接表, 把新增字节记到当天。返回本轮记入的字节数(测试用)。
 func (s *server) appUsageTick(now time.Time) uint64 {
+	run := filepath.Join(s.hncDir, "run")
+	session := runfs.HotspotSession(run)
+	started := time.Now()
 	sn := conntrackSnapshot()
-	if !sn.readable {
+	// 缺页或无计数的非空表不能表示连接已消失，保留上次完整基线和事件。
+	if !sn.readable || sn.partial || sn.err != "" || len(sn.entries) != 0 && !sn.acct {
 		return 0
 	}
 	owner := map[string]string{}
@@ -275,10 +317,19 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 			owner[ip] = mac
 		}
 	}
-	names := s.loadIPNames()
-	apps := s.loadIPApps()
+	var names map[string]ipName
+	var apps map[string]ipApp
 	fpSt := fpFor(s.hncDir)
-	fresh := fpSt.tick(now, names) // v6.x DPI v2: 用户纠正规则 + 摄入 dpi_flows.json(指纹学习), 在 appUsage.mu 外做 I/O
+	var fresh []fpFlowRec
+	if session != "" {
+		names, apps = s.loadIPNames(), s.loadIPApps()
+		fresh = fpSt.tick(now, names)
+	} else {
+		dpiUserRulesRefresh(s.hncDir)
+	}
+	if session != runfs.HotspotSession(run) {
+		return 0
+	}
 	// v5.27 T3 启动指纹(影子运行, 只产出启动事件): 新的 ClientHello 交给识别; 学习最多 30 分钟一次,
 	// 只在本机抓包开着时做。都在 appUsage.mu / fpSt.mu 之外。
 	sfp := startupFor(s.hncDir)
@@ -296,10 +347,18 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 		appUsage.day, appUsage.dirty = nil, false
 	}
 	appUsage.guard.name = "app_usage"
-	switch appUsage.guard.step(s.hncDir, now) {
-	case clockInsane:
+	clock := appUsage.guard.step(s.hncDir, now)
+	if clock == clockInsane {
 		return 0
-	case clockJump:
+	}
+	var carried uint64
+	if appUsage.sessionDir != s.hncDir || appUsage.session != session {
+		carried = rotateUsageSession(s.hncDir, session, now, started)
+	}
+	if sn.at.Before(appUsage.since) {
+		return carried
+	}
+	if clock == clockJump {
 		_, _, _ = ctEventsDrain()
 		_, _ = ctNewDrain()
 		identReset() // v5.21: 窗口/暂缓/推测缓存都按时间算, 跳变后重来
@@ -309,7 +368,7 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 		appUsage.owners = owner
 		appUsageAcctStep(&appUsage.prev, &appUsage.init, sn.entries, sn.at, nil, func(src string) bool { _, ok := owner[src]; return ok })
 		appTimeLastTick = time.Time{}
-		return 0
+		return carried
 	}
 	date := now.Format("20060102")
 	if appUsage.day == nil || appUsage.day.Date != date {
@@ -317,7 +376,7 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 			if err := saveAppUsageDay(s.hncDir, appUsage.day); err != nil {
 				// 保留未提交数据，下一次 flush 重试；不能连续覆盖仍未落盘的旧表。
 				if appUsage.pending != nil {
-					return 0
+					return carried
 				}
 				appUsage.pending = appUsage.day
 			}
@@ -330,38 +389,97 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 		appUsage.dirty = false
 		if appUsage.day == nil {
 			// 已有日表暂不可读，下轮重新加载；禁止以空日表开始并覆盖原数据。
-			return 0
+			return carried
 		}
 	}
+	dscpMap, microMap, devHints := loadSidechanSnapshot(s.hncDir)
+	if session != runfs.HotspotSession(run) {
+		return carried
+	}
 	events, _, _ := ctEventsDrain()
+	newStarts, _ := ctNewDrain()
+	if !appUsage.init {
+		events, newStarts = nil, nil
+	}
 	keep := func(src string) bool { _, ok := owner[src]; return ok }
 	// v5.21: 上一轮快照的连接(判「本轮新出现」); acct step 会从旧 map 里删掉有销毁事件的 key, 先记下
 	prevKeys := appUsage.prev
 	oldEv := map[string]bool{}
+	// 接收时间在解码和入队之前。已读到的旧消息可能晚于换代清空才入队。
+	current := events[:0]
 	for _, ev := range events {
+		if ev.At.Before(appUsage.since) {
+			continue
+		}
+		current = append(current, ev)
 		if _, ok := prevKeys[ev.Key]; ok {
 			oldEv[ev.Key] = true
 		}
 	}
+	events = current
+	for key, at := range newStarts {
+		if at.Before(appUsage.since) {
+			delete(newStarts, key)
+		}
+	}
 	prevOwners := appUsage.owners
-	appUsage.owners = owner
 	deltas := appUsageAcctStep(&appUsage.prev, &appUsage.init, sn.entries, sn.at, events, keep)
+	appUsage.owners = retainUsageBaselines(sn.entries, prevKeys, appUsage.prev, prevOwners, owner, oldEv)
 	deltas = stableOwnerDeltas(deltas, prevOwners, owner)
-	newStarts, _ := ctNewDrain()
+	if session == "" {
+		// 连接表与显式 IP 纠正独立于抓包。此时禁用域名、指纹、共现和侧信道。
+		added := appUsageRecord(appUsage.day, deltas, owner, nil, nil, now, appTimeTickSec(now))
+		if added > 0 {
+			appUsage.dirty = true
+		}
+		return added + carried
+	}
 	isNew := func(k string) bool { _, ok := prevKeys[k]; return !ok && !oldEv[k] }
 	ix := identSt.observe(now, deltas, newStarts, isNew, owner, apps, names)
 	// v6.x DPI v2: 指纹/用户纠正归属(fp_learn.go)
 	ix.fp = fpSt
 	flowShapeTick(sn.at, sn, events, owner, apps, names) // DPI v2: 流形态分类(flow_shape.go)
 	flowClsTick(sn.at, s.hncDir)                         // v5.28 B3: 流量形状分类器收割/重训(flow_cls.go, 影子)
-	dscpMap, microMap, devHints := loadSidechanSnapshot(s.hncDir)
 	fgSt.setSidechan(microMap, devHints)
 	ix.dscpByMAC = dscpMap
 	added := appUsageRecordIdent(appUsage.day, deltas, owner, apps, names, now, appTimeTickSec(now), ix)
 	if len(deltas) > 0 || added > 0 {
 		appUsage.dirty = true
 	}
-	return added
+	return added + carried
+}
+
+// 已见五元组仍在，但该行缺计数或本轮没有设备归属。不能因一次缺失
+// 丢掉基线，恢复时重记连接全部字节。旧 MAC 只供下一轮比较，不参与本轮归属。
+func retainUsageBaselines(entries []ctEntry, prev, next map[string][2]uint64, previous, current map[string]string, ended map[string]bool) map[string]string {
+	if len(prev) == 0 {
+		return current
+	}
+	owners := current
+	cloned := false
+	for i := range entries {
+		e := &entries[i]
+		mac := current[e.Src]
+		if mac != "" && e.Acct {
+			continue
+		}
+		old := previous[e.Src]
+		if old == "" || mac != "" && mac != old {
+			continue
+		}
+		key := e.key()
+		if v, ok := prev[key]; ok && !ended[key] {
+			next[key] = v
+			if mac == "" {
+				if !cloned {
+					owners = maps.Clone(current)
+					cloned = true
+				}
+				owners[e.Src] = old
+			}
+		}
+	}
+	return owners
 }
 
 // 已切换归属的采样区间无法分摊，保留新基线，避免把前一台设备的流量计入新设备。
@@ -420,6 +538,10 @@ func appUsageRecordIdent(d *appUsageDay, deltas []appUsageDelta, owner map[strin
 			flow, names = nil, nil
 		} else if dl.Dst != "" && (isPrivateIP(dl.Dst) || owner[dl.Dst] != "") {
 			id, meta = appLocalID, appUsageMeta{Name: "局域网"}
+		} else if flow == nil && apps == nil && names == nil {
+			if a, ok := dpiUserMatchIP(dl.Dst, dl.Dport, now); ok {
+				id, meta, attrSrc = a.ID, appUsageMeta{Name: a.Name, Category: a.Category}, "user"
+			}
 		} else if flow.hold(dl) {
 			continue // 新连接等共现窗口合上, 下一轮随 ix.released 补记
 		} else if fa, ok := flow.fpClassify(dl); ok { // 用户纠正 > 规则库 > 指纹 > 共现/隧道启发式(fp_learn.go)

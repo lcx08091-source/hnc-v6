@@ -2,8 +2,7 @@
 package main
 
 import (
-	"bufio"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"math"
 	"net"
 	"os"
@@ -12,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"hnc.io/dpid/runfs"
 )
 
 // fgMicroFeat 单个 (MAC, AppID) 在本采样周期 dt 内的亚秒级触控因果与挥手特征
@@ -58,15 +59,66 @@ type dpiClientSideRaw struct {
 }
 
 type dpiSideState struct {
-	mu       sync.Mutex
-	mtimeKey string
-	byMAC    map[string]dpiClientSideRaw
-	prevMB   map[string]dpiBurstRaw // key: mac + "|" + appID
+	mu            sync.Mutex
+	path, session string
+	file          os.FileInfo
+	generated     int64
+	byMAC         map[string]dpiClientSideRaw
+	prevMB        map[string]dpiBurstRaw // key: mac + "|" + appID
 }
 
-var globalSideSt = &dpiSideState{
-	byMAC:  map[string]dpiClientSideRaw{},
-	prevMB: map[string]dpiBurstRaw{},
+var globalSideSt = &dpiSideState{}
+
+func (s *dpiSideState) clear() {
+	s.path, s.session, s.generated = "", "", 0
+	s.file, s.byMAC, s.prevMB = nil, nil, nil
+}
+
+// 文件身份、目录和热点代次都相同才能复用解码结果。失效时连同计数基线一起丢弃。
+func (s *dpiSideState) refresh(path, session string, now int64) bool {
+	fi, err := statusFileInfo(path, 8<<20)
+	if err != nil || !runfs.ValidRegular(fi) || fi.Size() == 0 || session == "" {
+		return false
+	}
+	sameSession := s.path == path && s.session == session
+	if !sameSession || !sameStatusFile(fi, s.file) || fi.Mode() != s.file.Mode() {
+		raw, err := runfs.ReadRegularTail(path, fi, fi.Size())
+		var doc struct {
+			Session   string                      `json:"hotspot_session_ns"`
+			Generated int64                       `json:"generated_at"`
+			Mode      string                      `json:"mode"`
+			Health    string                      `json:"health"`
+			Clients   map[string]dpiClientSideRaw `json:"clients"`
+		}
+		if err != nil || jsonv2.Unmarshal(raw, &doc) != nil || doc.Clients == nil ||
+			doc.Mode != "" && doc.Mode != "ok" || doc.Health == "degraded" {
+			return false
+		}
+		if session == runfs.LegacySession {
+			if doc.Session != "" {
+				return false
+			}
+			if doc.Generated == 0 {
+				doc.Generated = fi.ModTime().Unix()
+			}
+		} else if doc.Session != session {
+			return false
+		}
+		next := make(map[string]dpiClientSideRaw, len(doc.Clients))
+		for _, c := range doc.Clients {
+			if mac := canonMAC(c.ClientMAC); mac != "" {
+				if _, exists := next[mac]; exists {
+					return false
+				}
+				next[mac] = c
+			}
+		}
+		if !sameSession {
+			s.prevMB = map[string]dpiBurstRaw{}
+		}
+		s.file, s.session, s.path, s.generated, s.byMAC = fi, session, path, doc.Generated, next
+	}
+	return s.generated > 0 && s.generated >= now-activityOnlineWindow && s.generated <= now+5
 }
 
 func satSubU32(cur, prev uint32) int {
@@ -76,65 +128,38 @@ func satSubU32(cur, prev uint32) int {
 	return int(cur) // dpid 重启回零时取当前值
 }
 
-// loadSidechanSnapshot 按 mtime+size 轻量读取 run/dpi_state.json 与 data/app_limits.flat
+// 侧信道按会话核验，独立的限速配置只用作双栈对照。
 func loadSidechanSnapshot(hncDir string) (map[string]map[string]uint8, map[string]map[string]fgMicroFeat, map[string]fgDevSideHint) {
+	s := globalSideSt
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if hncDir == "" {
+		s.clear()
 		return nil, nil, nil
 	}
-	p := filepath.Join(hncDir, "run", "dpi_state.json")
-	fi, err := os.Stat(p)
-	if err != nil || fi.Size() <= 0 || fi.Size() > 8<<20 {
+	run := filepath.Join(hncDir, "run")
+	path := filepath.Join(run, "dpi_state.json")
+	session := runfs.HotspotSession(run)
+	if !s.refresh(path, session, time.Now().Unix()) {
+		s.clear()
 		return nil, nil, nil
 	}
-	mkey := strconv.FormatInt(fi.ModTime().UnixNano(), 10) + ":" + strconv.FormatInt(fi.Size(), 10)
-
-	globalSideSt.mu.Lock()
-	defer globalSideSt.mu.Unlock()
-
-	if globalSideSt.mtimeKey != mkey {
-		if b, err := os.ReadFile(p); err == nil {
-			var doc struct {
-				Clients map[string]dpiClientSideRaw `json:"clients"`
-			}
-			if json.Unmarshal(b, &doc) == nil && doc.Clients != nil {
-				next := make(map[string]dpiClientSideRaw, len(doc.Clients))
-				for _, c := range doc.Clients {
-					mac := strings.ToLower(strings.TrimSpace(c.ClientMAC))
-					if mac != "" {
-						next[mac] = c
-					}
-				}
-				globalSideSt.byMAC = next
-				globalSideSt.mtimeKey = mkey
-			}
-		}
-	}
-
-	// 读取应用限速配置以供双栈逃逸检测对照
 	limByMAC := map[string]map[string]float64{}
-	if lf, err := os.Open(filepath.Join(hncDir, "data", "app_limits.flat")); err == nil {
-		sc := bufio.NewScanner(lf)
-		for sc.Scan() {
-			fs := strings.Fields(sc.Text())
-			if len(fs) >= 3 && !strings.HasPrefix(fs[0], "#") {
-				mac := strings.ToLower(fs[0])
-				rate, err := strconv.ParseFloat(fs[2], 64)
-				if err == nil && rate > 0 {
-					if limByMAC[mac] == nil {
-						limByMAC[mac] = map[string]float64{}
-					}
-					limByMAC[mac][fs[1]] = rate
+	if raw, err := readStatusFile(filepath.Join(hncDir, appLimitsFlatRelPath), appLimitConfigMaxBytes); err == nil {
+		if cfg, err := parseAppLimitFlat(raw); err == nil {
+			for _, it := range cfg.Items {
+				if limByMAC[it.MAC] == nil {
+					limByMAC[it.MAC] = map[string]float64{}
 				}
+				limByMAC[it.MAC][it.AppID] = it.DownMbps
 			}
 		}
-		_ = lf.Close()
 	}
+	dscpByMAC := make(map[string]map[string]uint8, len(s.byMAC))
+	microByMAC := make(map[string]map[string]fgMicroFeat, len(s.byMAC))
+	hintsByMAC := make(map[string]fgDevSideHint, len(s.byMAC))
 
-	dscpByMAC := make(map[string]map[string]uint8, len(globalSideSt.byMAC))
-	microByMAC := make(map[string]map[string]fgMicroFeat, len(globalSideSt.byMAC))
-	hintsByMAC := make(map[string]fgDevSideHint, len(globalSideSt.byMAC))
-
-	for mac, c := range globalSideSt.byMAC {
+	for mac, c := range s.byMAC {
 		if len(c.FlowDSCPClass) > 0 {
 			dscpByMAC[mac] = c.FlowDSCPClass
 		}
@@ -148,8 +173,8 @@ func loadSidechanSnapshot(hncDir string) (map[string]map[string]uint8, map[strin
 			mm := make(map[string]fgMicroFeat, len(c.AppMicroBursts))
 			for appID, cur := range c.AppMicroBursts {
 				pk := mac + "|" + appID
-				prev, had := globalSideSt.prevMB[pk]
-				globalSideSt.prevMB[pk] = cur
+				prev, had := s.prevMB[pk]
+				s.prevMB[pk] = cur
 				mf := fgMicroFeat{
 					D2CImpulse:  cur.D2CImpulse,
 					IBTCV:       cur.IBTCV,
@@ -175,8 +200,12 @@ func loadSidechanSnapshot(hncDir string) (map[string]map[string]uint8, map[strin
 			microByMAC[mac] = mm
 		}
 	}
-	if len(globalSideSt.prevMB) > 4096 {
-		globalSideSt.prevMB = map[string]dpiBurstRaw{}
+	if len(s.prevMB) > 4096 {
+		s.prevMB = map[string]dpiBurstRaw{}
+	}
+	if !runfs.StillSource(path, s.file) || runfs.HotspotSession(run) != session {
+		s.clear()
+		return nil, nil, nil
 	}
 	return dscpByMAC, microByMAC, hintsByMAC
 }
@@ -214,7 +243,12 @@ func evalLANSelfConsistency(hncDir string, now time.Time) *dpiLANSelfConsistency
 	if hncDir == "" {
 		return nil
 	}
-	appPath := filepath.Join(hncDir, "run", "ip_app_map.json")
+	run := filepath.Join(hncDir, "run")
+	session := runfs.HotspotSession(run)
+	if session == "" {
+		return nil
+	}
+	appPath := filepath.Join(run, "ip_app_map.json")
 	namePath := filepath.Join(hncDir, "run", "dpi_ipname.json")
 	appRaw, appErr := readJSON(appPath)
 	namesRaw, nameErr := readJSON(namePath)
@@ -314,6 +348,9 @@ func evalLANSelfConsistency(hncDir string, now time.Time) *dpiLANSelfConsistency
 		return &v
 	}
 
+	if session != runfs.HotspotSession(run) {
+		return nil
+	}
 	escapes := fgSt.countActiveEscapes(now)
 	return &dpiLANSelfConsistency{
 		CheckedIPs:         checked,
