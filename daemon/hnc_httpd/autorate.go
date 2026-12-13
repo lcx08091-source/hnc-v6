@@ -73,6 +73,7 @@ type autorateStatus struct {
 	BaseRTTMs       float64  `json:"base_rtt_ms"`
 	RTTMs           float64  `json:"rtt_ms"`
 	RTTSampledAt    int64    `json:"rtt_sampled_at"`
+	rttSampledAtMs  int64    // 黑匣子按实际探测时刻去重，不能将同一秒的多次唤醒视为同一次采样。
 	RTTSampleOK     bool     `json:"rtt_sample_ok"`
 	LastRTTMs       float64  `json:"last_rtt_ms,omitempty"`
 	DeltaRTTMs      float64  `json:"delta_rtt_ms"`
@@ -237,6 +238,7 @@ func (c *autorateCtl) Snapshot() autorateStatus {
 			cp.RTTSampledAt = 0
 		}
 		cp.RTTSampleOK = false
+		cp.rttSampledAtMs = 0
 		cp.RTTMs, cp.DeltaRTTMs = 0, 0
 	}
 	return cp
@@ -1049,6 +1051,7 @@ func (s *server) autorateStep(cfg autorateConfig) {
 	ctl.st.RTTSampleOK = sampleRTT > 0
 	if sampleRTT > 0 {
 		ctl.st.RTTSampledAt = now.Unix()
+		ctl.st.rttSampledAtMs = now.UnixMilli()
 		ctl.st.RTTMs = round2(sampleRTT)
 		ctl.st.DeltaRTTMs = round2(deltaRTT)
 	} else if newState == "idle_traffic" {
