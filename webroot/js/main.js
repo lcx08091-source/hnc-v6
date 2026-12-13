@@ -1833,7 +1833,7 @@ document.addEventListener('click', function (e) {
     else if (k === 'pu-period') { S.puPeriod = v; refreshPU(); }
     else if (k === 'dflt') { S.dpiFilter = v; paintClients(); }
     else if (k === 'fxp') { if (v === 'off') { S.motion = false; LS.set('hnc6.motion', '0'); } else { S.motion = true; LS.set('hnc6.motion', '1'); FX = Object.assign({}, FX_PRESETS[v]); saveFx(); } fxRefresh(); toast('动画效果：' + FXP_T[v]); }
-    else if (k === 'guard-mode') { busyWhile(q, api.action('clsact_mode_set', { mode: v }, { timeout: 30000, maxTime: 28 })).then(function (r) { var g = detailJSON(r); S.cfg.clsact_bpf_mode = v; if (g && typeof g === 'object') S.cfg.offload_guard = g; S.clsact = null; toast('硬件加速兜底：' + q.textContent); if (S.page === 'settings') renderSettings(false); }).catch(function (e) { toast(errText(e), 'err'); if (S.page === 'settings') renderSettings(false); }); }
+    else if (k === 'guard-mode') { busyWhile(q, api.action('clsact_mode_set', { mode: v }, { timeout: 30000, maxTime: 28 })).then(function (r) { var g = detailJSON(r); S.cfg.clsact_bpf_mode = v; if (g && typeof g === 'object') { S.cfg.offload_guard = g; applyOffloadStatus({ offload_guard: g }); } S.clsact = null; toast('硬件加速兜底：' + q.textContent); if (S.page === 'settings') renderSettings(false); }).catch(function (e) { toast(errText(e), 'err'); if (S.page === 'settings') renderSettings(false); }); }
     else if (k === 'aqm-mode') { busyWhile(q, api.action('tc_leaf_aqm_set', { mode: v })).then(function () { S.aqmMode = v; LS.set('hnc6.aqm', v); toast('默认队列 AQM：' + q.textContent + ' · 之后新设 / 重设的限速生效'); if (S.page === 'settings') renderSettings(false); }).catch(function (e) { toast(errText(e), 'err'); if (S.page === 'settings') renderSettings(false); }); }
     else if (k === 'glass-mode') { if (typeof setGlassMode === 'function') setGlassMode(v); toast(v === 'frosted' ? '已切换：经典毛玻璃（均匀高斯柔雾）' : '已切换：iOS 27 液态玻璃（真光学边缘折射）'); }
     else if (k === 'fxspring') { FX.spring = v; saveFx(); fxRefresh(); }
@@ -2163,7 +2163,7 @@ document.addEventListener('click', function (e) {
     case 'sim-off': simSet(false).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'sim-add': simAddSheet(); break;
     case 'sim-clear': confirmSheet('清空模拟设备？', '删除全部模拟设备（不影响真实设备）。', '清空').then(function (ok) { if (ok) { if (typeof pruneSimPicked === 'function') pruneSimPicked(true); api.action('sim_clear', {}).then(simAfter('已清空模拟设备')).then(function () { if (typeof pruneSimPicked === 'function') pruneSimPicked(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); } }); break;
-    case 'offload-dismiss': SS.set('hnc.hw-dismiss', S.offload.detail); renderOffloadBanner(); break;
+    case 'offload-dismiss': SS.set('hnc.hw-dismiss', offloadPresentation().key); renderOffloadBanner(); break;
     case 'svc-pause': confirmPause(); break;
     case 'bridge-retry': boot(true); break;
     case 'bridge-start': runLocalControl('resume'); break;

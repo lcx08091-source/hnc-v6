@@ -471,7 +471,7 @@ function devBody(d) {
         }).join('') +
       '</div>' +
       (!canUp && upVal > 0 ? '<div class="note warn">上行暂不可用，原目标已保留。要删除双向限制请点「清除」。</div>' : '') +
-      (!d.sim && canUp && offloadRisk() ? '<div class="note warn">检测到系统 offload（' + esc(S.offload.detail) + '），应用限速时将自动通知 hotspotd 切慢路径</div>' : '') +
+      (!d.sim && offloadRisk() ? '<div class="note warn">' + esc(offloadPresentation().hint || '请核对实际限速') + '</div>' : '') +
       '<div class="btns"><button class="btn sec press" data-act="clear-limit"' + busy + '>清除</button><button class="btn pri press" data-act="apply-limit"' + busy + dis + '>应用限速</button></div>' +
     '</div>' +
     dFold('dly-' + d.mac, 'var(--purple)', '弱网延迟与丢包注入', d.hasDelay ? ('延迟 ' + (d.delay || 0) + 'ms' + (d.jitter ? ' · 抖动 ' + d.jitter + 'ms' : '') + ' · 丢包 ' + (d.loss || 0) + '%' + modeSuffix('delay', d)) : '默认关闭 · 测试用',
@@ -533,7 +533,7 @@ function identBlock(d) {
 /* 识别纠正 —— 自动识别错了可以手动改类型/系统/品牌型号 */
 function identSheet(d) {
   var id = d.ident || {}, ty = id.type || '';
-  sheet('<h3>纠正识别结果</h3><div class="sub">' + esc(d.name) + ' · 保存后以你填的为准（把握 100%）</div>' +
+  sheet('<h3>纠正识别结果</h3><div class="sub">' + esc(d.name) + ' · 保存后优先使用你的纠正记录</div>' +
     '<div class="note" style="margin-bottom:6px">类型</div><div class="dchips" id="idt">' + Object.keys(TYPE_T).map(function (k) { return '<button class="dchip cat' + (ty === k ? ' on' : '') + '" data-idt="' + k + '">' + TYPE_I[k] + ' ' + TYPE_T[k] + '</button>'; }).join('') + '</div>' +
     '<div class="grid2" style="margin-top:12px"><label class="field">系统' + inp('idf-os', id.os || '', '', 'maxlength="40" placeholder="Android / iOS / Windows"') + '</label><label class="field">版本' + inp('idf-ver', id.os_ver || '', '', 'maxlength="40" placeholder="14"') + '</label></div>' +
     '<div class="grid2"><label class="field">品牌' + inp('idf-brand', id.brand || '', '', 'maxlength="40" placeholder="小米"') + '</label><label class="field">型号' + inp('idf-model', id.model || '', '', 'maxlength="40" placeholder="Xiaomi 14"') + '</label></div>' +
@@ -947,15 +947,12 @@ function paintLimiterBar() {
 }
 function renderOffloadBanner() {
   var el = $('#offload-banner'); if (!el) return;
-  var show = S.hotspot.active !== false &&
-    (typeof hasActiveControlPolicy === 'function' ? hasActiveControlPolicy() : true) &&
-    S.offload.active &&
-    S.offload.detail &&
-    S.offload.detail !== 'PENDING' &&
-    S.offload.detail !== 'NOHOTSPOT' &&
-    !(typeof offloadGuardTakenOver === 'function' ? offloadGuardTakenOver() : (S.offload.guard && S.offload.guard.fallback_active)) &&
-    SS.get('hnc.hw-dismiss') !== S.offload.detail;
-  el.hidden = !show;
+  var status = offloadPresentation();
+  el.hidden = !(status.warning && hasActiveControlPolicy() && SS.get('hnc.hw-dismiss') !== status.key);
+  if (!el.hidden) {
+    $('.bt', el).textContent = status.label;
+    $('.bm', el).textContent = status.hint || '请核对实际限速状态';
+  }
 }
 function renderDevices(anim1) {
   var isSim = simOn();

@@ -450,42 +450,15 @@ function isNonApProbeIface(s) {
   var v = String(s || '').trim();
   return !v || /^(vgate\d*|veth\w*|tun\d*|Meta|lo|dummy\d*|sit\d*|ip6tnl\d*|rmnet\w*|ccmni\w*)$/i.test(v);
 }
-function dpiHasActiveControlPolicy() {
-  if (typeof hasActiveControlPolicy === 'function') return hasActiveControlPolicy();
-  var og = (S.offload && S.offload.guard) || (S.cfg && S.cfg.offload_guard) || null;
-  if (og && (og.policy_active === true || og.has_active_policy === true)) return true;
-  if (S.cfg && (S.cfg.global_shaper_enabled === true || (S.cfg.autorate && S.cfg.autorate.enabled === true) || S.cfg.quic_block === true || S.cfg.client_isolation_enabled === true || S.cfg.whitelist_mode === true || S.cfg.whitelist_enabled === true)) return true;
-  if (S.cfg && Array.isArray(S.cfg.blacklist) && S.cfg.blacklist.length > 0) return true;
-  if ((S.appLimits || []).length > 0) return true;
-  if ((S.devices || []).some(function (d) { return !d.sim && (d.limitOn || d.hasDelay || d.blocked || d.sqm || d.appQos || !!d.quota || !!d.sched || (d.atl && d.atl.length > 0) || (d.cblocks && d.cblocks.length > 0)); })) return true;
-  if (S.live && S.live.active_limiter_reason && S.live.active_limiter_reason !== 'none') return true;
-  return false;
-}
 function dpiL3ProbeRow(pr, hsStandby) {
-  var evArr = Array.isArray(pr.offload_evidence) ? pr.offload_evidence.filter(Boolean) : (pr.offload_evidence ? [String(pr.offload_evidence)] : []);
-  var evTxt = evArr.length ? evArr.join(' / ') : '';
-  var og = (S.offload && S.offload.guard) || (S.cfg && S.cfg.offload_guard) || null;
-  var gm = (S.cfg && S.cfg.clsact_bpf_mode) || (og && og.mode) || 'auto';
-  if (hsStandby || (S.offload && S.offload.detail === 'NOHOTSPOT') || (og && og.offload_state === 'NOHOTSPOT')) {
-    return stRow('L3 · eBPF clsact 二层直通观测', '热点待机中 · 按需就绪', '', '热点开启后自动协同硬件直通加速与 eBPF 二层限速接管' + (evTxt ? ' · 内核能力 ' + esc(evTxt) : ''));
+  var status = offloadPresentation(), title = 'L3 · 热点转发路径观测';
+  if (hsStandby || status.idle) return stRow(title, '热点待机', '', '热点开启后检查转发路径');
+  var diagnostic = typeof DPV_STATE === 'object' && DPV_STATE && DPV_STATE.lastData;
+  if (diagnostic && diagnostic.sampled_ok && diagnostic.is_bypass) {
+    return stRow(title, '存在旁路风险', 'warn', '最近核验发现异常，请在设置中复测');
   }
-  var hasPol = dpiHasActiveControlPolicy();
-  var guardTakenOver = !!(og && (
-    og.fallback_active === true ||
-    og.clsact === 'installed' || og.clsact_attached === true ||
-    og.slowpath === 'ok' || og.slowpath_active === true ||
-    og.tether_offload_disabled === true || og.tether_limit_zeroed === true
-  ));
-  var dpvBypass = !!(typeof DPV_STATE === 'object' && DPV_STATE && DPV_STATE.lastData && DPV_STATE.lastData.sampled_ok && DPV_STATE.lastData.is_bypass === true);
-  var rawOffloadActive = (S.offload && S.offload.detail === 'ACTIVE') || !!(og && og.offload_state === 'ACTIVE') || !!(og && og.bypass_detected === true) || dpvBypass;
-  var isBypass = hasPol && (dpvBypass || !!(og && og.bypass_detected === true) || (gm === 'off' && (rawOffloadActive || !!pr.offload_hint)) || (rawOffloadActive && !guardTakenOver));
-  if (isBypass) {
-    return stRow('L3 · eBPF clsact 二层直通观测', '硬件分流绕过预警', 'warn', '存在活跃限速策略但硬件分流尚未压制，可在「设置 → 硬件加速兜底」一键修复' + (evTxt ? ' · ' + esc(evTxt) : ''));
-  }
-  if (hasPol || guardTakenOver || gm === 'on') {
-    return stRow('L3 · eBPF clsact 二层直通观测', 'eBPF 二层加速接管中', 'ok', 'L2 MAC 精确记账与防逃逸压制生效中，限速与识别精准协同' + (evTxt ? ' · ' + esc(evTxt) : ''));
-  }
-  return stRow('L3 · eBPF clsact 二层直通观测', '硬件直通加速中 · 零损耗满速', 'ok', evTxt ? '内核快径（' + esc(evTxt) + '）满速直通 · 设限速时自动无缝切换 eBPF 接管' : '当前无活跃限速策略 · 零挂载满速直通，设限速时自动无缝接管');
+  var hint = status.hint || (pr && pr.offload_hint ? '采集端报告转发路径可能受限，请核验' : '');
+  return stRow(title, esc(status.label), status.warning || hint ? 'warn' : '', esc(hint));
 }
 function dpiL4ProbeState() {
   var stCap = (S.studio && S.studio.capture) || null;
