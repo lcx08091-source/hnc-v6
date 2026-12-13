@@ -21,6 +21,8 @@ elif [ -f "${0%/*}/hnc_env.sh" ]; then
     . "${0%/*}/hnc_env.sh"
 fi
 
+umask 077
+export LC_ALL=C
 SF_JSON="$HNC_DIR/data/self_firewall.json"
 SF_PKGS_LIST="${HNC_PACKAGES_LIST:-/data/system/packages.list}"
 SF_LOCK="$HNC_DIR/run/self_firewall.lock"
@@ -42,6 +44,7 @@ done
 unset _arg
 
 sf_log() {
+    [ ! -L "$HNC_DIR/logs" ] && [ ! -L "$LOG" ] && { [ ! -e "$LOG" ] || [ -f "$LOG" ]; } || return 0
     [ -d "$HNC_DIR/logs" ] || mkdir -p "$HNC_DIR/logs" 2>/dev/null || true
     echo "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null) [self_firewall] $*" >> "$LOG" 2>/dev/null || true
 }
@@ -124,42 +127,101 @@ elif command -v "${IP6T%% *}" >/dev/null 2>&1; then
     unset _sf_v6_probe
 fi
 
+# self_firewall.lock 是开机脚本私锁。沿用 Go 的目录身份与 5 秒
+# 初始化宽限，绝不清理 Go 和 hnc_json 共用的 run/json.lock。
+SF_LOCK_ID=""
+sf_dir_id() {
+    [ ! -L "$1" ] && [ -d "$1" ] || return 1
+    stat -c '%d:%i' "$1" 2>/dev/null
+}
+
+sf_owner() {
+    for _sfo_file in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        [ ! -L "$_sfo_file" ] || return 1
+        [ -e "$_sfo_file" ] || continue
+        case "$_sfo_file" in "$1/pid"|"$1/ts") ;; *) return 1 ;; esac
+        [ -f "$_sfo_file" ] && [ "$(stat -c %s "$_sfo_file")" -le 64 ] || return 1
+    done
+    [ -f "$1/pid" ] || return 0
+    head -c 64 "$1/pid" 2>/dev/null
+}
+
+sf_abandoned() {
+    if [ -z "$2" ]; then
+        _sfa_mt=$(stat -c %Y "$1") || return 1
+        _sfa_now=$(date +%s) || return 1
+        case "$_sfa_mt:$_sfa_now" in *[!0-9:]*|:*|*:) return 1 ;; esac
+        [ "$((_sfa_now - _sfa_mt))" -ge 5 ]
+        return
+    fi
+    case "$2" in 0*|*[!0-9]*) return 1 ;; esac
+    [ "$2" -le 2147483647 ] 2>/dev/null || return 1
+    if _sfa_status=$(kill -0 "$2" 2>&1); then return 1; fi
+    # 权限不足或 /proc 不可见，不是进程退出的证据。
+    case "$_sfa_status" in *"No such process"*|*"no such process"*) return 0 ;; esac
+    return 1
+}
+
+sf_remove_owned() {
+    [ -n "$1" ] && [ "$(sf_dir_id "$SF_LOCK")" = "$1" ] || return 1
+    # 进入已经验证的目录，在被替换时也不会越过目录边界删除新持有者文件。
+    (
+        cd "$SF_LOCK" || exit 1
+        [ "$(sf_dir_id .)" = "$1" ] || exit 1
+        _sfo_now=$(sf_owner .) && [ "$_sfo_now" = "$2" ] || exit 1
+        rm -f ./ts ./pid
+    ) || return 1
+    [ "$(sf_dir_id "$SF_LOCK")" = "$1" ] && rmdir "$SF_LOCK" 2>/dev/null
+}
+
+sf_reclaim() {
+    _sfr_id=$(sf_dir_id "$SF_LOCK") || return 1
+    _sfr_pid=$(sf_owner "$SF_LOCK") || return 1
+    sf_abandoned "$SF_LOCK" "$_sfr_pid" || return 1
+    _sfr_guard="$SF_LOCK.reclaim"
+    if ! mkdir "$_sfr_guard" 2>/dev/null; then
+        if [ ! -L "$_sfr_guard" ] && [ -d "$_sfr_guard" ] && sf_abandoned "$_sfr_guard" ""; then
+            rmdir "$_sfr_guard" 2>/dev/null || true
+        fi
+        return 1
+    fi
+    _sfr_rc=1
+    if sf_abandoned "$SF_LOCK" "$_sfr_pid" && sf_remove_owned "$_sfr_id" "$_sfr_pid"; then _sfr_rc=0; fi
+    rmdir "$_sfr_guard" 2>/dev/null || true
+    return "$_sfr_rc"
+}
+
+sf_held() {
+    [ "$SF_DRY" = 1 ] && return 0
+    [ "$(sf_dir_id "$SF_LOCK")" = "$SF_LOCK_ID" ] && [ "$(sf_owner "$SF_LOCK")" = "$$" ]
+}
+
 sf_lock() {
-    [ "$SF_DRY" = "1" ] && return 0
-    mkdir -p "$HNC_DIR/run" 2>/dev/null || true
+    [ "$SF_DRY" = 1 ] && return 0
+    [ ! -L "$HNC_DIR/run" ] && mkdir -p "$HNC_DIR/run" 2>/dev/null || return 1
     _sf_n=0
     while ! mkdir "$SF_LOCK" 2>/dev/null; do
-        _sf_lp=$(cat "$SF_LOCK/pid" 2>/dev/null)
-        _sf_ts=$(cat "$SF_LOCK/ts" 2>/dev/null)
-        _sf_now=$(date +%s 2>/dev/null || echo 0)
-        if [ -n "$_sf_lp" ] && ! kill -0 "$_sf_lp" 2>/dev/null; then
-            rm -rf "$SF_LOCK" 2>/dev/null || true
-            continue
-        fi
-        case "$_sf_ts:$_sf_now" in
-            *[!0-9:]*|:*) ;;
-            *)
-                if [ "$_sf_ts" -gt 0 ] && [ $((_sf_now - _sf_ts)) -ge 30 ]; then
-                    rm -rf "$SF_LOCK" 2>/dev/null || true
-                    continue
-                fi
-                ;;
-        esac
+        [ ! -L "$SF_LOCK" ] && [ -d "$SF_LOCK" ] || return 1
+        sf_reclaim && continue
         _sf_n=$((_sf_n + 1))
         [ "$_sf_n" -ge 30 ] && return 1
         sleep 0.1 2>/dev/null || sleep 1
     done
-    echo "$$" > "$SF_LOCK/pid" 2>/dev/null || true
-    date +%s > "$SF_LOCK/ts" 2>/dev/null || true
-    return 0
+    SF_LOCK_ID=$(sf_dir_id "$SF_LOCK") || return 1
+    if ! (set -C; echo "$$" > "$SF_LOCK/pid") 2>/dev/null; then
+        sf_remove_owned "$SF_LOCK_ID" "" || true
+        return 1
+    fi
+    if ! (set -C; date +%s > "$SF_LOCK/ts") 2>/dev/null; then
+        sf_remove_owned "$SF_LOCK_ID" "$$" || true
+        return 1
+    fi
+    sf_held
 }
 
 sf_unlock() {
-    [ "$SF_DRY" = "1" ] && return 0
-    if [ "$(cat "$SF_LOCK/pid" 2>/dev/null)" = "$$" ]; then
-        rm -rf "$SF_LOCK" 2>/dev/null || true
-    fi
-    return 0
+    [ "$SF_DRY" = 1 ] && return 0
+    sf_remove_owned "$SF_LOCK_ID" "$$" || true
 }
 
 if ! sf_lock; then
@@ -167,9 +229,18 @@ if ! sf_lock; then
     echo "SELF_FIREWALL=lock_timeout"
     exit 11
 fi
-trap 'sf_unlock' EXIT
-trap 'sf_unlock; trap - EXIT; exit 130' INT
-trap 'sf_unlock; trap - EXIT; exit 143' TERM
+SF_TMP=""
+sf_cleanup() {
+    if [ -n "$SF_TMP" ] && [ ! -L "$SF_TMP" ]; then
+        rm -f "$SF_TMP/config" "$SF_TMP/packages" "$SF_TMP/state"
+        rmdir "$SF_TMP" 2>/dev/null || true
+    fi
+    sf_unlock
+}
+trap sf_cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 SF_LAST_ERR=""
 
@@ -218,6 +289,7 @@ _sf_restore_with_wait_fallback() {
 }
 
 sf_pipe_restore() {
+    sf_check_sources
     _sfr_bin="$1"
     _sfr_payload="$2"
     if [ "$SF_DRY" = "1" ]; then
@@ -244,6 +316,8 @@ sf_pipe_restore() {
 }
 
 sf_detach_chain_one() {
+    # 前一族已返回时，后续清理不能撤销在此期间更新的配置。
+    [ "$SF_MODE" = flush ] || sf_still_current
     _sfd_ipt="$1"
     _sfd_ch="$2"
     [ -n "$_sfd_ipt" ] || return 0
@@ -261,6 +335,7 @@ sf_detach_chain_one() {
 }
 
 sf_ensure_link_one() {
+    sf_check_sources
     _sfl_ipt="$1"
     _sfl_ch="$2"
     [ -n "$_sfl_ipt" ] || { SF_LAST_ERR="empty iptables cmd"; return 1; }
@@ -306,14 +381,55 @@ if [ "$SF_MODE" = "flush" ]; then
     exit 0
 fi
 
-if [ ! -s "$SF_JSON" ]; then
-    sf_flush_all
-    echo "SELF_FIREWALL=off"
-    exit 0
-fi
+# apply 只能用完整、受限、同一代的普通文件。解析失败不能代替空规则；
+# 直接 flush 仍是独立的明确撤销入口。
+sf_invalid() {
+    echo "SELF_FIREWALL=error reason=$1"
+    exit 14
+}
+sf_check_locks() {
+    [ "$SF_DRY" = 1 ] && return 0
+    if ! sf_held || [ -e "$HNC_DIR/run/json.lock" ] || [ -L "$HNC_DIR/run/json.lock" ]; then
+        echo "SELF_FIREWALL=lock_timeout"
+        exit 11
+    fi
+}
+sf_check_locks
+sf_identity() {
+    [ ! -L "${1%/*}" ] && [ ! -L "$1" ] && [ -f "$1" ] && [ -r "$1" ] || return 1
+    stat -c '%d:%i:%s:%Y' "$1" 2>/dev/null
+}
+sf_snapshot() {
+    _sfs_id=$(sf_identity "$1") || return 1
+    _sfs_size=${_sfs_id%:*}
+    _sfs_size=${_sfs_size##*:}
+    [ "$_sfs_size" -gt 0 ] && [ "$_sfs_size" -le "$3" ] || return 1
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 5 head -c "$(($3 + 1))" "$1" > "$2" || return 1
+    else
+        head -c "$(($3 + 1))" "$1" > "$2" || return 1
+    fi
+    [ "$_sfs_id" = "$(sf_identity "$1")" ] && [ "$_sfs_size" = "$(stat -c %s "$2")" ] || return 1
+    printf '%s\n' "$_sfs_id"
+}
 
-_SF_PKGS_IN="/dev/null"
-[ -r "$SF_PKGS_LIST" ] && _SF_PKGS_IN="$SF_PKGS_LIST"
+[ ! -L "$HNC_DIR/run" ] && mkdir -p "$HNC_DIR/run" || sf_invalid directory
+SF_TMP=$(mktemp -d "$HNC_DIR/run/.self-firewall.XXXXXX") || sf_invalid temporary
+SF_CONFIG_ID=$(sf_snapshot "$SF_JSON" "$SF_TMP/config" 16777216) || sf_invalid config
+SF_GUARD="$HNC_DIR/bin/json_guard.sh"
+[ -f "$SF_GUARD" ] || SF_GUARD="${0%/*}/json_guard.sh"
+[ -f "$SF_GUARD" ] && [ ! -L "$SF_GUARD" ] &&
+    sh "$SF_GUARD" "$SF_TMP/config" >/dev/null 2>&1 || sf_invalid syntax
+
+_SF_PKGS_IN=/dev/null
+_SF_PKGS_ID=""
+_SF_SKIP_PACKAGES=0
+if [ "$SF_DRY" = 1 ] && [ -n "${HNC_TEST_MODE:-}" ] && [ -z "${HNC_PACKAGES_LIST:-}" ]; then
+    # 无 Android 系统包表的离线测试只输出预览，不准用于真实下发。
+    _SF_SKIP_PACKAGES=1
+elif _SF_PKGS_ID=$(sf_snapshot "$SF_PKGS_LIST" "$SF_TMP/packages" 16777216); then
+    _SF_PKGS_IN="$SF_TMP/packages"
+fi
 
 sf_detect_cell_only_vpn() {
     if [ "${HNC_SELF_FW_CELL_VPN:-}" = "1" ]; then
@@ -326,8 +442,8 @@ sf_detect_cell_only_vpn() {
         return 1
     fi
     _sfr_ap=""
-    if [ -r "$HNC_DIR/run/hnc_state" ]; then
-        _sfr_st=$(cat "$HNC_DIR/run/hnc_state" 2>/dev/null)
+    if sf_snapshot "$HNC_DIR/run/hnc_state" "$SF_TMP/state" 128 >/dev/null; then
+        _sfr_st=$(cat "$SF_TMP/state" 2>/dev/null)
         case "$_sfr_st" in
             ACTIVE:*) _sfr_ap=${_sfr_st#ACTIVE:} ;;
         esac
@@ -386,7 +502,7 @@ if sf_detect_cell_only_vpn; then
     _SF_CELL_VPN=1
 fi
 
-_SF_PARSED=$(awk -v pkgs_file="$_SF_PKGS_IN" -v cell_vpn="$_SF_CELL_VPN" '
+_SF_PARSED=$(awk -v pkgs_file="$_SF_PKGS_IN" -v skip_packages="$_SF_SKIP_PACKAGES" -v cell_vpn="$_SF_CELL_VPN" '
     function is_protected_pkg(p) {
         p = tolower(p)
         return (p == "me.weishu.kernelsu" || p == "com.rifsxd.ksunext" || p == "com.sukisu.ultra" || \
@@ -478,8 +594,104 @@ _SF_PARSED=$(awk -v pkgs_file="$_SF_PKGS_IN" -v cell_vpn="$_SF_CELL_VPN" '
         }
         return out "|00|"
     }
+    # 语法已经过 json_guard 校验。仅读取根对象的直接规则集合，
+    # 跳过不相关的嵌套记录，避免昵称、日志或旧元数据被识别为撤销意图。
+    function end_value(k,    d,t) {
+        if (tok_type[k] != "{" && tok_type[k] != "[") return k+1
+        d = 0
+        while (k <= nt) {
+            t=tok_type[k++]
+            if (t == "{" || t == "[") d++
+            if (t == "}" || t == "]") d--
+            if (d == 0) return k
+        }
+        exit 14
+    }
+    function read_uid(start,    k,j,key,val,kind,m,pkg,uid,tgts,n,t,valid,app_id) {
+        if (tok_type[start] != "{" || ++uid_items > 512) exit 14
+        for (k=start+1; k<=nt && tok_type[k]!="}"; ) {
+            key=tolower(tok_val[k])
+            if (escaped[k] || duplicate[start,key]++) exit 14
+            j=k+2; val=tok_val[j]; kind=tok_type[j]
+            if (key=="uid") {
+                if (val !~ /^[0-9]+$/ || val+0 < 1 || val+0 > 99999999) exit 14
+                uid=val+0
+            } else if (key=="mode" || key=="pkg") {
+                if (kind!="S" || escaped[j]) exit 14
+                if (key=="mode") m=tolower(val)
+                else pkg=tolower(val)
+            } else if (key=="block_targets" && !(kind=="L" && val=="null")) {
+                if (kind!="[") exit 14
+                for (t=j+1; t<=nt && tok_type[t]!="]"; t++) {
+                    if (tok_type[t]==",") continue
+                    if (tok_type[t]!="S" || escaped[t] || ++n>64) exit 14
+                    tgts=(tgts=="" ? tok_val[t] : tgts "," tok_val[t])
+                }
+            }
+            k=end_value(j)
+            if (tok_type[k]==",") k++
+        }
+        if (!uid || uid_seen[uid]++ || (m!="block_all" && m!="block_cellular" && m!="block_cleartext" && m!="allow")) exit 14
+        valid=filter_valid_targets(tgts)
+        if (n>0 && valid=="") exit 14
+        app_id=uid%100000
+        if (app_id>=10000 && app_id<90000 && !(uid in prot_uid) && !(app_id in prot_appid) &&
+            !is_protected_pkg(pkg) && (m!="allow" || valid!="")) {
+            r_uid[++rcnt]=uid
+            r_mode[rcnt]=m
+            r_tgts[rcnt]=valid
+            seen_uid[uid]=1
+        }
+        return k+1
+    }
+    function read_domain(start,    k,key,dom,hx) {
+        if (++domain_items>1000) exit 14
+        if (tok_type[start]=="S" && !escaped[start]) {
+            dom=tok_val[start]
+            k=start+1
+        } else if (tok_type[start]=="{") {
+            for (k=start+1; k<=nt && tok_type[k]!="}"; ) {
+                key=tolower(tok_val[k])
+                if (escaped[k] || duplicate[start,key]++) exit 14
+                if (key=="domain") {
+                    if (tok_type[k+2]!="S" || escaped[k+2]) exit 14
+                    dom=tok_val[k+2]
+                }
+                k=end_value(k+2)
+                if (tok_type[k]==",") k++
+            }
+            k++
+        } else exit 14
+        hx=build_dns_hex(dom)
+        if (hx=="") exit 14
+        if (!(hx in seen_hex)) { seen_hex[hx]=1; d_hex[++dcnt]=hx }
+        return k
+    }
+    function read_config(    k,key,lists) {
+        if (tok_type[1]!="{" || tok_type[nt]!="}") exit 14
+        for (k=2; k<nt; ) {
+            key=tolower(tok_val[k])
+            if (tok_type[k]!="S" || escaped[k] || repeated[key]++) exit 14
+            k+=2
+            if (key=="version" && (tok_type[k]!="L" || tok_val[k] !~ /^[01]$/)) exit 14
+            if ((key=="uid_rules" || key=="blocked_domains") && !(tok_type[k]=="L" && tok_val[k]=="null")) {
+                if (tok_type[k]!="[") exit 14
+                lists++; k++
+                while (k<=nt && tok_type[k]!="]") {
+                    if (key=="uid_rules") k=read_uid(k)
+                    else k=read_domain(k)
+                    if (tok_type[k]==",") k++
+                }
+                k++
+            } else k=end_value(k)
+            if (tok_type[k]==",") k++
+        }
+        if (!lists || (uid_items && !skip_packages && (bad_packages || !package_rows))) exit 14
+    }
     FILENAME == pkgs_file {
-        if (NF >= 2 && $2 ~ /^[0-9]+$/) {
+        if (!NF || $1 ~ /^#/) next
+        if (NF >= 2 && $2 ~ /^[0-9]+$/ && $2+0<=99999999) {
+            package_rows++
             u = $2 + 0
             pa = u % 100000
             if (is_protected_pkg($1)) {
@@ -489,7 +701,7 @@ _SF_PARSED=$(awk -v pkgs_file="$_SF_PKGS_IN" -v cell_vpn="$_SF_CELL_VPN" '
                     if (pa <= 19999) prot_appid[pa + 10000] = 1
                 }
             }
-        }
+        } else bad_packages=1
         next
     }
     {
@@ -515,6 +727,7 @@ _SF_PARSED=$(awk -v pkgs_file="$_SF_PKGS_IN" -v cell_vpn="$_SF_CELL_VPN" '
                 while (i <= len) {
                     ch = substr(json, i, 1)
                     if (ch == "\\") {
+                        escaped[nt+1]=1
                         s = s substr(json, i + 1, 1)
                         i += 2
                         continue
@@ -539,93 +752,9 @@ _SF_PARSED=$(awk -v pkgs_file="$_SF_PKGS_IN" -v cell_vpn="$_SF_CELL_VPN" '
             tok_val[nt] = s
         }
 
-        section = ""
-        in_rule = 0
-        in_targets = 0
         rcnt = 0
         dcnt = 0
-        cur_uid = 0; cur_pkg = ""; cur_mode = ""; cur_tgts = ""
-
-        for (k = 1; k <= nt; k++) {
-            tt = tok_type[k]; tv = tok_val[k]
-            if (section == "" && tt == "S" && tok_type[k+1] == ":" && tok_type[k+2] == "[") {
-                if (tv == "uid_rules" || tv == "blocked_domains") {
-                    section = tv
-                    k += 2
-                    continue
-                }
-            }
-            if (section == "uid_rules") {
-                if (!in_rule && tt == "]") { section = ""; continue }
-                if (!in_rule && tt == "{") {
-                    in_rule = 1; in_targets = 0
-                    cur_uid = 0; cur_pkg = ""; cur_mode = ""; cur_tgts = ""
-                    continue
-                }
-                if (in_rule) {
-                    if (in_targets) {
-                        if (tt == "]") { in_targets = 0; continue }
-                        if (tt == "S" && tv != "") {
-                            cur_tgts = (cur_tgts == "" ? tv : cur_tgts "," tv)
-                        }
-                        continue
-                    }
-                    if (tt == "}") {
-                        in_rule = 0
-                        m = tolower(cur_mode)
-                        if (cur_pkg ~ /^(uid:|isolated:)/) cur_pkg = ""
-                        valid_tgts = filter_valid_targets(cur_tgts)
-                        app_id = cur_uid % 100000
-                        # C064 + B026 + B007: 严格拒绝 appId < 10000 或 >= 90000 (隔离进程) 及受保护包; 允许 mode=="allow" 带合法 block_targets
-                        if (cur_uid >= 10000 && cur_uid <= 99999999 && app_id >= 10000 && app_id < 90000 && \
-                            !(cur_uid in prot_uid) && !(app_id in prot_appid) && !is_protected_pkg(cur_pkg) && \
-                            ((m == "allow" && valid_tgts != "") || m == "block_cleartext" || m == "block_cellular" || m == "block_all")) {
-                            rcnt++
-                            r_uid[rcnt] = cur_uid
-                            r_mode[rcnt] = m
-                            r_tgts[rcnt] = valid_tgts
-                            seen_uid[cur_uid] = 1
-                        }
-                        continue
-                    }
-                    if (tt == "S" && tok_type[k+1] == ":") {
-                        key = tv
-                        vt = tok_type[k+2]; vv = tok_val[k+2]
-                        if (key == "uid" && (vt == "L" || vt == "S") && vv ~ /^[0-9]+$/) {
-                            cur_uid = vv + 0; k += 2; continue
-                        }
-                        if (key == "pkg" && vt == "S") {
-                            cur_pkg = tolower(vv); k += 2; continue
-                        }
-                        if (key == "mode" && vt == "S") {
-                            cur_mode = tolower(vv); k += 2; continue
-                        }
-                        if (key == "block_targets" && vt == "[") {
-                            in_targets = 1; k += 2; continue
-                        }
-                    }
-                }
-                continue
-            }
-            if (section == "blocked_domains") {
-                if (tt == "]") { section = ""; continue }
-                if (tt == "S" && tok_type[k+1] != ":") {
-                    hx = build_dns_hex(tv)
-                    if (hx != "" && !(hx in seen_hex)) {
-                        seen_hex[hx] = 1
-                        d_hex[++dcnt] = hx
-                    }
-                } else if (tt == "S" && tv == "domain" && tok_type[k+1] == ":" && tok_type[k+2] == "S") {
-                    hx = build_dns_hex(tok_val[k+2])
-                    if (hx != "" && !(hx in seen_hex)) {
-                        seen_hex[hx] = 1
-                        d_hex[++dcnt] = hx
-                    }
-                    k += 2
-                }
-            }
-        }
-
+        read_config()
         printf "META %d %d\n", rcnt, dcnt
         if (rcnt > 0) {
             for (fam = 4; fam <= 6; fam += 2) {
@@ -707,17 +836,55 @@ _SF_PARSED=$(awk -v pkgs_file="$_SF_PKGS_IN" -v cell_vpn="$_SF_CELL_VPN" '
             }
             print "DNS COMMIT"
         }
+        printf "DONE %d %d\n", rcnt, dcnt
     }
-' "$_SF_PKGS_IN" "$SF_JSON" 2>/dev/null)
+' "$_SF_PKGS_IN" "$SF_TMP/config" 2>/dev/null) || sf_invalid parse
 
-_SF_META=$(printf '%s\n' "$_SF_PARSED" | sed -n 's/^META //p' | head -n 1)
+_SF_META=$(printf '%s\n' "$_SF_PARSED" | sed -n '1s/^META //p') || sf_invalid meta
+_SF_END=$(printf '%s\n' "$_SF_PARSED" | sed -n '$s/^DONE //p') || sf_invalid meta
+[ "$_SF_END" = "$_SF_META" ] || sf_invalid incomplete
 _SF_UCNT=${_SF_META%% *}
 _SF_DCNT=${_SF_META#* }
-case "$_SF_UCNT" in ''|*[!0-9]*) _SF_UCNT=0 ;; esac
-case "$_SF_DCNT" in ''|*[!0-9]*) _SF_DCNT=0 ;; esac
+case "$_SF_UCNT" in ''|*[!0-9]*) sf_invalid meta ;; esac
+case "$_SF_DCNT" in ''|*[!0-9]*) sf_invalid meta ;; esac
+[ "$_SF_META" = "$_SF_UCNT $_SF_DCNT" ] && [ "$_SF_UCNT" -le 512 ] &&
+    [ "$_SF_DCNT" -le 1000 ] || sf_invalid meta
+
+sf_payload_ok() {
+    case "$1" in
+        "*filter
+:$2 - [0:0]
+"*"
+COMMIT") return 0 ;;
+    esac
+    return 1
+}
+
+# 先准备好两族的所有载荷，再触碰任何已有链。
+if [ "$_SF_UCNT" -gt 0 ]; then
+    _SF_UID4=$(printf '%s\n' "$_SF_PARSED" | sed -n 's/^UID4 //p') || sf_invalid payload
+    _SF_UID6=$(printf '%s\n' "$_SF_PARSED" | sed -n 's/^UID6 //p') || sf_invalid payload
+    sf_payload_ok "$_SF_UID4" HNC_SELF_UID && sf_payload_ok "$_SF_UID6" HNC_SELF_UID || sf_invalid payload
+fi
+if [ "$_SF_DCNT" -gt 0 ]; then
+    _SF_DNS_BODY=$(printf '%s\n' "$_SF_PARSED" | sed -n 's/^DNS //p') || sf_invalid payload
+    sf_payload_ok "$_SF_DNS_BODY" HNC_SELF_DNS || sf_invalid payload
+fi
+sf_check_sources() {
+    [ "$SF_CONFIG_ID" = "$(sf_identity "$SF_JSON")" ] || sf_invalid changed
+    if [ -n "$_SF_PKGS_ID" ]; then
+        [ "$_SF_PKGS_ID" = "$(sf_identity "$SF_PKGS_LIST")" ] || sf_invalid packages_changed
+    fi
+}
+sf_still_current() {
+    sf_check_locks
+    sf_check_sources
+}
+sf_still_current
 
 if [ "$_SF_UCNT" -eq 0 ] && [ "$_SF_DCNT" -eq 0 ]; then
     sf_flush_all
+    sf_still_current
     echo "SELF_FIREWALL=off"
     exit 0
 fi
@@ -726,8 +893,6 @@ fi
 _SF_RC=0
 
 if [ "$_SF_UCNT" -gt 0 ]; then
-    _SF_UID4=$(printf '%s\n' "$_SF_PARSED" | sed -n 's/^UID4 //p')
-    _SF_UID6=$(printf '%s\n' "$_SF_PARSED" | sed -n 's/^UID6 //p')
     if sf_pipe_restore "$IPT_RESTORE" "${_SF_UID4}
 "; then
         if ! sf_ensure_link_one "$IPT" HNC_SELF_UID; then
@@ -762,7 +927,6 @@ else
 fi
 
 if [ "$_SF_DCNT" -gt 0 ]; then
-    _SF_DNS_BODY=$(printf '%s\n' "$_SF_PARSED" | sed -n 's/^DNS //p')
     if sf_pipe_restore "$IPT_RESTORE" "${_SF_DNS_BODY}
 "; then
         if ! sf_ensure_link_one "$IPT" HNC_SELF_DNS; then
@@ -800,6 +964,7 @@ else
     [ "$SF_V6_OK" = "1" ] && sf_detach_chain_one "$IP6T" HNC_SELF_DNS
 fi
 
+sf_still_current
 sf_log "applied uid_rules=$_SF_UCNT blocked_domains=$_SF_DCNT v6=$SF_V6_OK rc=$_SF_RC"
 if [ "$_SF_RC" -ne 0 ]; then
     echo "SELF_FIREWALL=error uid_rules=$_SF_UCNT blocked_domains=$_SF_DCNT"
