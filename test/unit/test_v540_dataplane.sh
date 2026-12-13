@@ -78,6 +78,7 @@ test_pass
 mock_teardown
 
 # ═══ 3. 单应用限速父子层级归位 + ceil 钳制 + 1:9eXX 兜底不逃逸 ═════════
+. "$HNC_REPO_ROOT/test/fixtures/tc_app_env.sh"
 v540_seed_al() {
     mkdir -p "$HNC_TEST_DIR/data" "$HNC_TEST_DIR/run" "$HNC_TEST_DIR/logs"
     echo "ACTIVE:wlan2" > "$HNC_TEST_DIR/run/hnc_state"
@@ -94,11 +95,9 @@ v540_seed_al
 cat > "$HNC_TEST_DIR/data/rules.json" <<'EOF'
 {"version":1,"devices":{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","mark_id":5,"down_mbps":5,"limit_enabled":true}}}
 EOF
-mock_set_stdout tc "qdisc htb 1: root refcnt 2 default 0x9999
-class htb 1:1 root rate 1000Mbit ceil 1000Mbit
-class htb 1:5 parent 1:1 leaf 1005: prio 0 rate 5000Kbit ceil 5000Kbit"
+tc_app_bind "$HNC_TEST_DIR" 5 5000kbit
 printf 'aa:bb:cc:dd:ee:05 douyin 8\naa:bb:cc:dd:ee:05 bilibili 1\n' > "$HNC_TEST_DIR/data/app_limits.flat"
-printf '203.0.113.10 douyin\n2408:8000::99 douyin\n198.51.100.20 bilibili\n' > "$HNC_TEST_DIR/run/ip_app_map.flat"
+printf '203.0.113.10 douyin aa:bb:cc:dd:ee:05\n2408:8000::99 douyin aa:bb:cc:dd:ee:05\n198.51.100.20 bilibili aa:bb:cc:dd:ee:05\n' > "$HNC_TEST_DIR/run/ip_app_map.flat"
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_limits.sh" >/dev/null 2>&1
 
 assert_mock_called "qdisc del dev wlan2 parent 1:5" "转为内部节点前先摘除 1:5 直接叶子" && \
@@ -118,9 +117,10 @@ mock_teardown
 test_start "v5.40 T2-2: 未开整机限速设备自动建 1:<cid>(1000mbit), 清空单应用限速后自动补回默认叶子"
 mock_setup
 v540_seed_al
+tc_app_bind "$HNC_TEST_DIR"
 echo '{"version":1,"devices":{}}' > "$HNC_TEST_DIR/data/rules.json"
 echo "aa:bb:cc:dd:ee:05 douyin 4" > "$HNC_TEST_DIR/data/app_limits.flat"
-echo "203.0.113.10 douyin" > "$HNC_TEST_DIR/run/ip_app_map.flat"
+echo "203.0.113.10 douyin aa:bb:cc:dd:ee:05" > "$HNC_TEST_DIR/run/ip_app_map.flat"
 # aa:bb:cc:dd:ee:05 -> 0x05 % 99 + 1 = 6 -> class 1:6, dev_mark 0x00860000
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_limits.sh" >/dev/null 2>&1
 assert_mock_called "class add dev wlan2 parent 1:1 classid 1:6 htb rate 1000000kbit ceil 1000000kbit" "自动建 1000mbit 父类 1:6" && \
@@ -130,16 +130,11 @@ assert_mock_called "parent 1:6 classid 1:9e06 htb rate 996000kbit ceil 1000000kb
 
 if [ -n "$MOCK_BIN_DIR" ]; then
     : > "$MOCK_LOG"
-    mock_set_stdout tc "qdisc htb 1: root refcnt 2 default 0x9999
-class htb 1:1 root rate 1000Mbit ceil 1000Mbit
-class htb 1:6 parent 1:1 prio 0 rate 1000Mbit ceil 1000Mbit
-class htb 1:9001 parent 1:6 prio 0 rate 4000Kbit ceil 4000Kbit
-class htb 1:9e06 parent 1:6 prio 2 rate 996000Kbit ceil 1000Mbit"
     : > "$HNC_TEST_DIR/data/app_limits.flat"
     HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_limits.sh" >/dev/null 2>&1
-    assert_mock_called "filter del dev wlan2 parent 1:6 prio 1" && \
-    assert_mock_called "class del dev wlan2 classid 1:9001" && \
-    assert_mock_called "class del dev wlan2 classid 1:9e06" && \
+    assert_mock_called "filter del dev wlan2 parent 1:6 protocol all pref 1 handle 0x04000000/0xfc000000 fw" && \
+    assert_mock_called "class del dev wlan2 parent 1:6 classid 1:9001" && \
+    assert_mock_called "class del dev wlan2 parent 1:6 classid 1:9e06" && \
     assert_mock_called "parent 1:6 handle 1006:" "清空后自动调用 tc_manager 为 1:6 补回默认叶子" && \
     assert_file_not_exists "$HNC_TEST_DIR/run/app_limits.devs" && \
     test_pass
@@ -308,21 +303,10 @@ fi
 test_start "v5.40 T2-7: apply_app_limits 维护双栈 filter/HNC_QUIC_APPLIM (icmp-port-unreachable & icmp6-port-unreachable)"
 mock_setup
 v540_seed_al
-# 模拟首次挂载: -C 返回 1 (尚未挂载), 其余命令返回 0
-for _b in iptables ip6tables; do
-    cat > "$MOCK_BIN_DIR/$_b" <<EOF
-#!${HNC_TEST_SH:-/system/bin/sh}
-echo "${_b}|\$*" >> "\$MOCK_LOG"
-case "\$*" in
-    *" -C "*) exit 1 ;;
-esac
-exit 0
-EOF
-    chmod +x "$MOCK_BIN_DIR/$_b"
-done
-echo '{"version":1,"devices":{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","mark_id":5}}}' > "$HNC_TEST_DIR/data/rules.json"
+tc_app_bind "$HNC_TEST_DIR"
+# 有状态 iptables 替身在首次挂载前 -C 返回 1，挂载后可完整读回。\necho '{"version":1,"devices":{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","mark_id":5}}}' > "$HNC_TEST_DIR/data/rules.json"
 echo "aa:bb:cc:dd:ee:05 douyin 3" > "$HNC_TEST_DIR/data/app_limits.flat"
-printf '203.0.113.10 douyin\n2408:8000::99 douyin\n' > "$HNC_TEST_DIR/run/ip_app_map.flat"
+printf '203.0.113.10 douyin aa:bb:cc:dd:ee:05\n2408:8000::99 douyin aa:bb:cc:dd:ee:05\n' > "$HNC_TEST_DIR/run/ip_app_map.flat"
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_limits.sh" >/dev/null 2>&1
 assert_mock_called "iptables|-w 2 -t filter -A HNC_QUIC_APPLIM -i wlan2 -m mac --mac-source aa:bb:cc:dd:ee:05 -d 203.0.113.10 -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable" && \
 assert_mock_called "ip6tables|-w 2 -t filter -A HNC_QUIC_APPLIM -i wlan2 -m mac --mac-source aa:bb:cc:dd:ee:05 -d 2408:8000::99 -p udp --dport 443 -j REJECT --reject-with icmp6-port-unreachable" && \

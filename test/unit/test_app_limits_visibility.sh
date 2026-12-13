@@ -15,7 +15,10 @@ AAL="$HNC_REPO_ROOT/bin/apply_app_limits.sh"
 CLEANUP="$HNC_REPO_ROOT/bin/cleanup.sh"
 
 # 造一份"配了应用限速 + 客户端在线"的环境
+. "$HNC_REPO_ROOT/test/fixtures/tc_app_env.sh"
 seed_app_env() {
+    tc_app_bind "$HNC_TEST_DIR"
+    echo '{"devices":{}}' > "$HNC_TEST_DIR/data/rules.json"
     mkdir -p "$HNC_TEST_DIR/data" "$HNC_TEST_DIR/run" "$HNC_TEST_DIR/logs"
     echo "wlan2" > "$HNC_TEST_DIR/run/active_iface"
     printf '%s\n' "aa:bb:cc:dd:ee:01 douyin 5" > "$HNC_TEST_DIR/data/app_limits.flat"
@@ -64,7 +67,7 @@ mock_setup
 seed_app_env
 run_aal
 assert_file_exists "$HNC_TEST_DIR/run/app_limits_inactive.marker" "先制造失效状态" || true
-printf '%s\n' "1.2.3.4 douyin" > "$HNC_TEST_DIR/run/ip_app_map.flat"
+printf '%s\n' "1.2.3.4 douyin aa:bb:cc:dd:ee:01" > "$HNC_TEST_DIR/run/ip_app_map.flat"
 run_aal
 assert_file_not_exists "$HNC_TEST_DIR/run/app_limits_inactive.marker" \
     "映射恢复后必须清掉 marker,否则会一直误报" && \
@@ -87,7 +90,7 @@ mock_teardown
 test_start "BUG-012: applying app tc rules refreshes the tc_state snapshot"
 mock_setup
 seed_app_env
-printf '%s\n' "1.2.3.4 douyin" > "$HNC_TEST_DIR/run/ip_app_map.flat"
+printf '%s\n' "1.2.3.4 douyin aa:bb:cc:dd:ee:01" > "$HNC_TEST_DIR/run/ip_app_map.flat"
 run_aal
 assert_file_exists "$HNC_TEST_DIR/run/tc_state.json" \
     "真下发了 tc class/filter 就必须刷快照(老实现完全绕过分发器)" && \
@@ -98,7 +101,7 @@ mock_teardown
 test_start "BUG-012: unchanged rule set must NOT refresh the snapshot again"
 mock_setup
 seed_app_env
-printf '%s\n' "1.2.3.4 douyin" > "$HNC_TEST_DIR/run/ip_app_map.flat"
+printf '%s\n' "1.2.3.4 douyin aa:bb:cc:dd:ee:01" > "$HNC_TEST_DIR/run/ip_app_map.flat"
 run_aal
 rm -f "$HNC_TEST_DIR/run/tc_state.json"
 run_aal    # 规则集一模一样 → 删了再原样加回去,tc 树最终状态一致
@@ -110,11 +113,11 @@ mock_teardown
 test_start "BUG-012: IP churn alone must NOT refresh the snapshot"
 mock_setup
 seed_app_env
-printf '%s\n' "1.2.3.4 douyin" > "$HNC_TEST_DIR/run/ip_app_map.flat"
+printf '%s\n' "1.2.3.4 douyin aa:bb:cc:dd:ee:01" > "$HNC_TEST_DIR/run/ip_app_map.flat"
 run_aal
 rm -f "$HNC_TEST_DIR/run/tc_state.json"
 # dpid 新观测到一个 IP:只改 iptables MARK,tc 的 class/qdisc/filter 一字节不变
-printf '%s\n%s\n' "1.2.3.4 douyin" "5.6.7.8 douyin" > "$HNC_TEST_DIR/run/ip_app_map.flat"
+printf '%s\n%s\n' "1.2.3.4 douyin aa:bb:cc:dd:ee:01" "5.6.7.8 douyin aa:bb:cc:dd:ee:01" > "$HNC_TEST_DIR/run/ip_app_map.flat"
 run_aal
 assert_file_not_exists "$HNC_TEST_DIR/run/tc_state.json" \
     "IP 数量变化不影响 tc 树,签名不能把它算进去" && \
@@ -124,7 +127,7 @@ mock_teardown
 test_start "BUG-012: changing the rate DOES refresh the snapshot"
 mock_setup
 seed_app_env
-printf '%s\n' "1.2.3.4 douyin" > "$HNC_TEST_DIR/run/ip_app_map.flat"
+printf '%s\n' "1.2.3.4 douyin aa:bb:cc:dd:ee:01" > "$HNC_TEST_DIR/run/ip_app_map.flat"
 run_aal
 rm -f "$HNC_TEST_DIR/run/tc_state.json"
 printf '%s\n' "aa:bb:cc:dd:ee:01 douyin 20" > "$HNC_TEST_DIR/data/app_limits.flat"
@@ -188,7 +191,7 @@ fi
 printf '%s\n' "AA:BB:CC:DD:EE:01 douyin 5" > "$HNC_TEST_DIR/data/app_limits.flat"
 printf '%s' '{"AA:BB:CC:DD:EE:01":{"ip":"192.168.43.50","name":"phone"}}' \
     > "$HNC_TEST_DIR/data/devices.json"
-printf '%s\n' "1.2.3.4 douyin" > "$HNC_TEST_DIR/run/ip_app_map.flat"
+printf '%s\n' "1.2.3.4 douyin aa:bb:cc:dd:ee:01" > "$HNC_TEST_DIR/run/ip_app_map.flat"
 run_aal
 assert_mock_called "192.168.43.50 -g HNC_AL_C1" \
     "标准 POSIX sed 下大写 MAC 必须匹配到 IPv4 192.168.43.50" && \

@@ -14,14 +14,16 @@ EOF
 EOF
 }
 
+. "$HNC_REPO_ROOT/test/fixtures/tc_app_env.sh"
 test_start "v5.37: apply_app_limits uses single iptables-restore/ip6tables-restore --noflush batch"
 v537_make_env
+tc_app_bind "$HNC_TEST_DIR"
 {
     printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
     cat <<'EOF'
 echo "iptables-restore|$*" >> "$MOCK_LOG"
 cat >> "$MOCK_LOG.v4batch"
-exit 0
+sh "$HNC_DIR/app_restore_mock" iptables < "$MOCK_LOG.v4batch"
 EOF
 } > "$MOCK_BIN_DIR/iptables-restore"
 {
@@ -29,15 +31,15 @@ EOF
     cat <<'EOF'
 echo "ip6tables-restore|$*" >> "$MOCK_LOG"
 cat >> "$MOCK_LOG.v6batch"
-exit 0
+sh "$HNC_DIR/app_restore_mock" ip6tables < "$MOCK_LOG.v6batch"
 EOF
 } > "$MOCK_BIN_DIR/ip6tables-restore"
 chmod +x "$MOCK_BIN_DIR/iptables-restore" "$MOCK_BIN_DIR/ip6tables-restore"
 echo "aa:bb:cc:dd:ee:01 bilibili 8" > "$HNC_DIR/data/app_limits.flat"
 cat > "$HNC_DIR/run/ip_app_map.flat" <<'EOF'
-203.0.113.10 bilibili
-203.0.113.11 bilibili
-2408:8000::10 bilibili
+203.0.113.10 bilibili aa:bb:cc:dd:ee:01
+203.0.113.11 bilibili aa:bb:cc:dd:ee:01
+2408:8000::10 bilibili aa:bb:cc:dd:ee:01
 EOF
 sh "$HNC_DIR/bin/apply_app_limits.sh"
 assert_eq "1" "$(grep -c '^iptables-restore|.*--noflush' "$MOCK_LOG")" "single v4 --noflush commit" &&
@@ -49,6 +51,7 @@ mock_teardown
 
 test_start "v5.37: apply_app_limits falls back cleanly when iptables-restore --noflush fails"
 v537_make_env
+tc_app_bind "$HNC_TEST_DIR"
 {
     printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
     cat <<'EOF'
@@ -57,7 +60,7 @@ EOF
 } > "$MOCK_BIN_DIR/iptables-restore"
 chmod +x "$MOCK_BIN_DIR/iptables-restore"
 echo "aa:bb:cc:dd:ee:01 bilibili 5" > "$HNC_DIR/data/app_limits.flat"
-echo "198.51.100.7 bilibili" > "$HNC_DIR/run/ip_app_map.flat"
+echo "198.51.100.7 bilibili aa:bb:cc:dd:ee:01" > "$HNC_DIR/run/ip_app_map.flat"
 sh "$HNC_DIR/bin/apply_app_limits.sh"
 assert_contains "$(cat "$MOCK_LOG")" "-A HNC_AL_C1 -s 198.51.100.7 -j MARK --set-xmark 0x04000000/0xfc000000" "per-rule fallback executed" &&
 test_pass
