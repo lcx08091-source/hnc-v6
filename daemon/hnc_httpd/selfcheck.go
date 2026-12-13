@@ -3202,28 +3202,37 @@ func scSectionIdent(c *scCtx) []scItem {
 	st := c.readJSON(c.hnc("run", "dpi_state.json"))
 	sit := scItem{ID: "dpi_state", Label: "识别状态"}
 	if st == nil {
-		sit.Status, sit.Value = scWarn, "无状态文件"
+		sit.Status, sit.Value = scWarn, "识别状态文件缺失或无效"
 	} else {
-		ga, _ := toInt64(st["generated_at"])
-		age := c.env.Now().Unix() - ga
-		sit.Value = fmt.Sprintf("模式 %s · %s前更新", asString(st["mode"]), scDur(age))
-		sit.Status = scOK
-		var det []string
-		if br := asString(st["blind_reason"]); br != "" {
+		now := c.env.Now()
+		state := normalizeDPIState(st, now)
+		sit.Value = asString(state["capture_reason"])
+		switch state["capture_status"] {
+		case "active":
+			sit.Status = scOK
+			if pid <= 0 {
+				sit.Status = scWarn
+				sit.Fix = "快照仍有近期事件，但采集进程未在运行，请检查守护日志"
+			}
+		case "disabled", "idle", "waiting", "unknown":
+			sit.Status = scInfo
+		default:
 			sit.Status = scWarn
-			det = append(det, "盲区原因: "+br)
 		}
-		if age > 180 {
-			sit.Status = scWarn
-			det = append(det, "状态文件长时间未更新, dpid 可能卡住")
+		var det []string
+		if ga, ok := evidenceInteger(st["generated_at"]); ok && ga > 0 && ga <= now.Unix() {
+			det = append(det, scDur(now.Unix()-ga)+"前更新")
+		}
+		if br := asString(st["blind_reason"]); br != "" {
+			det = append(det, "采集服务报告 "+br)
 		}
 		if v6, ok := st["ipv6_capture"].(bool); ok {
-			det = append(det, "IPv6 抓包: "+scYesNo(v6))
+			det = append(det, "IPv6 抓包 "+scYesNo(v6))
 		}
 		if ifc := asString(st["interface"]); ifc != "" {
-			det = append(det, "抓包接口: "+ifc)
+			det = append(det, "抓包接口 "+ifc)
 		}
-		sit.Detail = strings.Join(det, "; ")
+		sit.Detail = strings.Join(det, "，")
 	}
 	items = append(items, sit)
 

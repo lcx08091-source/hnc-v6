@@ -268,7 +268,7 @@ func fixtureColorOSQualcomm(hnc string) *fakeSys {
 	f.files["/proc/meminfo"] = "MemTotal:       15728640 kB\nMemAvailable:    6291456 kB\n"
 	f.files["/proc/loadavg"] = "3.12 2.80 2.55 2/2345 31337\n"
 
-	f.files[f.h("run", "dpi_state.json")] = fmt.Sprintf(`{"schema_version":"2.0","generated_at":%d,"mode":"af_packet","interface":"wlan2","ipv6_capture":true,
+	f.files[f.h("run", "dpi_state.json")] = fmt.Sprintf(`{"schema_version":"2.0","generated_at":%[1]d,"stats_sampled_at":%[1]d,"last_capture_event_at":%[1]d,"mode":"ok","interface":"wlan2","ipv6_capture":true,
 		"stats":{"packets":123456,"dns_events":5000,"tls_events":20000},
 		"clients":{"c1":{"client_ip":"10.117.193.52","client_mac":"e2:0d:4a:48:5d:40","tls_events":800,"dns_events":400},
 		           "c2":{"client_ip":"10.117.193.60","client_mac":"5a:11:22:33:44:55","tls_events":500,"dns_events":3}}}`, now.Add(-5*time.Second).Unix())
