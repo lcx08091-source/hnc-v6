@@ -204,26 +204,79 @@ _stage_tree() {
     return 0
 }
 
-# 只通知仍执行本轮旧 inode 的 HNC 进程。不能按名字或过时的 pid 文件批量终止。
-# 启动器的单实例检查负责接管新进程，保留新一代已更新的 pid 文件。
-_retire_previous() {
-    case "$1" in
-        bin/hnc_dpid) _rp_name=hnc_dpid ;;
-        daemon/hnc_httpd/hnc_httpd) _rp_name=hnc_httpd ; echo "runtime sync: refreshed hnc_httpd binary from module" ;;
-        *) return 0 ;;
-    esac
-    [ "$2" != - ] && [ "$HNC_DIR" = /data/local/hnc ] && [ -z "$HNC_TEST_MODE" ] || return 0
-    for _rp_dir in /proc/[0-9]*; do
-        [ -r "$_rp_dir/comm" ] && IFS= read -r _rp_comm < "$_rp_dir/comm" && [ "$_rp_comm" = "$_rp_name" ] || continue
-        case "$(readlink "$_rp_dir/exe" 2>/dev/null)" in "$HNC_DIR/$1"|"$HNC_DIR/$1 (deleted)") ;; *) continue ;; esac
-        [ "$(stat -Lc '%d:%i' "$_rp_dir/exe" 2>/dev/null)" = "$2" ] || continue
-        _rp_pid=${_rp_dir##*/}
-        kill "$_rp_pid" 2>/dev/null || continue
+# 0 为本轮旧代，1 为已退出或无关实例，2 为标识不明。只看进程名或 PID
+# 都不足以区分同名程序；发每个信号之前还需核对路径、inode 和启动时间。
+_previous_matches() {
+    _pm_name=${2##*/}; _pm_pid=${1##*/}
+    case "$_pm_pid" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+    [ "$_pm_pid" != "$$" ] && [ "$_pm_pid" != "${PPID:-}" ] || return 1
+    [ -r "$1/comm" ] && IFS= read -r _pm_comm < "$1/comm" && [ "$_pm_comm" = "$_pm_name" ] || return 1
+    _pm_path=$(readlink "$1/exe" 2>/dev/null) || { [ -d "$1" ] && return 2; return 1; }
+    case "$_pm_path" in "$HNC_DIR/$2"|"$HNC_DIR/$2 (deleted)") ;; *) return 1 ;; esac
+    _pm_id=$(stat -Lc '%d:%i' "$1/exe" 2>/dev/null) || return 2
+    [ "$_pm_id" != "$4" ] || return 1
+    [ "$_pm_id" = "$3" ] || return 2
+    _pm_arg=$(tr '\000' '\n' < "$1/cmdline" 2>/dev/null | head -n 1)
+    case "$_pm_arg" in "$HNC_DIR/$2"|"$_pm_name") ;; *) return 2 ;; esac
+    # 进程 stat 第 22 项为自开机起的启动时钟。上述固定的进程名均不含空格。
+    IFS=' ' read -r _pm_num _pm_prog _pm_state _x _x _x _x _x _x _x _x _x \
+        _x _x _x _x _x _x _x _x _x _pm_start _x < "$1/stat" || return 2
+    [ "$_pm_num" = "$_pm_pid" ] && [ "$_pm_prog" = "($_pm_name)" ] || return 2
+    case "$_pm_state" in Z|X) return 1 ;; esac
+    case "$_pm_start" in ''|*[!0-9]*) return 2 ;; esac
+    [ -z "${5:-}" ] || [ "$5" = "$_pm_start" ] || return 2
+    [ "$(stat -Lc '%d:%i' "$1/exe" 2>/dev/null)" = "$3" ] || return 2
+}
+
+_retire_process() {
+    _previous_matches "$@" || {
+        if [ "$?" = 2 ]; then
+            echo "runtime sync WARN: cannot verify prior $2 pid=${1##*/}, no signal sent"
+        fi
+        return 0
+    }
+    _rp_pid=${1##*/}; _rp_start=$_pm_start
+    kill "$_rp_pid" 2>/dev/null || { [ ! -d "$1" ] && return 0; echo "runtime sync WARN: TERM failed for $2 pid=$_rp_pid"; return 1; }
+    _rp_wait=0
+    while [ "$_rp_wait" -lt 5 ]; do
         sleep 0.2 2>/dev/null || sleep 1
-        if [ "$(stat -Lc '%d:%i' "$_rp_dir/exe" 2>/dev/null)" = "$2" ]; then kill -9 "$_rp_pid" 2>/dev/null || true; fi
-        echo "runtime sync: stopped old $_rp_name pid=$_rp_pid"
+        _previous_matches "$@" "$_rp_start" || {
+            if [ "$?" = 2 ]; then echo "runtime sync WARN: $2 pid=$_rp_pid identity changed, no further signal"; fi
+            return 0
+        }
+        _rp_wait=$((_rp_wait+1))
+    done
+    kill -9 "$_rp_pid" 2>/dev/null || { [ ! -d "$1" ] && return 0; echo "runtime sync WARN: stop failed for $2 pid=$_rp_pid"; return 1; }
+    sleep 0.2 2>/dev/null || sleep 1
+    if _previous_matches "$@" "$_rp_start"; then
+        echo "runtime sync WARN: previous $2 pid=$_rp_pid is still running"
+        return 1
+    fi
+    return 0
+}
+
+# 先退役旧监督进程，再处理由它们拉起的服务，保留新一代已更新的 pid 文件。
+_retire_plan() {
+    for _rp_rel in bin/hnc_watchdog bin/hnc_launcher bin/hnc_dpid bin/hotspotd daemon/hnc_httpd/hnc_httpd; do
+        while read -r _rp_no _rp_item _rp_old _rp_new _rp_saved; do
+            [ "$_rp_rel" = "$_rp_item" ] || continue
+            if [ "$_rp_rel" = daemon/hnc_httpd/hnc_httpd ]; then echo "runtime sync: refreshed hnc_httpd binary from module"; fi
+            [ "$_rp_old" != - ] && [ -n "$1" ] || break
+            for _rp_dir in "$1"/[0-9]*; do
+                _retire_process "$_rp_dir" "$_rp_rel" "$_rp_old" "$_rp_new" || return 1
+            done
+            break
+        done < "$STAGE/committed"
     done
     return 0
+}
+
+_retire_previous() {
+    if [ "$HNC_DIR" = /data/local/hnc ] && [ -z "$HNC_TEST_MODE" ]; then
+        _retire_plan /proc
+    else
+        _retire_plan ""
+    fi
 }
 
 # 旧文件有两种可接受的身份，原 inode 或无硬链接支持时恢复出来的备份 inode。
@@ -250,8 +303,7 @@ _walk_plan() {
                     _files_same "$MODDIR/$_wp_rel" "$_wp_dst" || return 1
                 fi ;;
             committed)
-                [ "$_wp_live" = "$_wp_new" ] || return 1
-                _retire_previous "$_wp_rel" "$_wp_orig" ;;
+                [ "$_wp_live" = "$_wp_new" ] || return 1 ;;
             restored)
                 [ "$_wp_live" = "$_wp_orig" ] || [ "$_wp_live" = "$_wp_saved" ] || return 1 ;;
             check|undo)
@@ -272,7 +324,7 @@ _recover() {
     _absent "$STAGE" && return 0
     _known_stage || return 1
     if [ -f "$STAGE/committed" ]; then
-        [ ! -e "$STAGE/pending" ] && _walk_plan committed "$STAGE/committed" || return 1
+        [ ! -e "$STAGE/pending" ] && _walk_plan committed "$STAGE/committed" && _retire_previous || return 1
     elif [ -f "$STAGE/pending" ]; then
         _walk_plan check "$STAGE/pending" && _walk_plan undo "$STAGE/pending" &&
             _walk_plan restored "$STAGE/pending" || return 1

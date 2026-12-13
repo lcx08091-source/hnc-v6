@@ -108,8 +108,28 @@ func TestRuntimeLaunchChecksExclusiveLockAndReleases(t *testing.T) {
 		t.Fatal(err)
 	}
 	started := false
-	if err = withRuntimeLaunchGuard(func() error { started = true; return nil }); err != nil || !started {
+	if err = withRuntimeLaunchGuard(func() error {
+		if err := os.Mkdir(lock, 0700); !os.IsExist(err) {
+			t.Fatalf("无 flock 的脚本仍能在 exec 窗口启动切换：%v", err)
+		}
+		started = true
+		return nil
+	}); err != nil || !started {
 		t.Fatal("锁已释放却无法恢复", err)
+	}
+	if _, err = os.Lstat(lock); !os.IsNotExist(err) {
+		t.Fatalf("遗留旧系统目录锁：%v", err)
+	}
+	if err = withRuntimeLaunchGuard(func() error {
+		if err := os.Rename(lock, lock+".previous"); err != nil {
+			return err
+		}
+		return os.Mkdir(lock, 0700)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Remove(lock); err != nil {
+		t.Fatalf("不应回收另一代同名目录锁：%v", err)
 	}
 	if err = os.Symlink(filepath.Join(dir, "unknown"), lock+".fd"); err != nil {
 		t.Fatal(err)
