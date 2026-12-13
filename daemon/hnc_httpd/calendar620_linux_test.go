@@ -1,5 +1,5 @@
-// 用 IANA 2026c 公布的 UTC 边界核验真实的本地日期。每个样本的第一秒
-// 与次日第一秒可由 zdump -v -c 2026,2027 独立核对。无须修改系统时间或时区。
+// 用独立的 UTC 样本核验真实的本地日期。可用 zdump -v -c 2020,2027 核对。
+// 哈瓦那 2025 年 11 月 2 日有两个午夜。2026 年 11 月是否回拨取决于时区库版本。
 package main
 
 import (
@@ -20,6 +20,7 @@ func calendarCases620(t *testing.T, check func(*testing.T, time.Time, time.Time)
 		{"America/Havana", "2026-03-08T05:00:00Z", "2026-03-09T04:00:00Z"},
 		{"Africa/Cairo", "2026-04-23T22:00:00Z", "2026-04-24T21:00:00Z"},
 		{"America/Santiago", "2026-04-04T03:00:00Z", "2026-04-05T04:00:00Z"},
+		{"America/Havana", "2025-11-02T04:00:00Z", "2025-11-03T05:00:00Z"},
 		{"America/Havana", "2026-11-01T04:00:00Z", "2026-11-02T05:00:00Z"},
 		{"Africa/Cairo", "2026-10-28T21:00:00Z", "2026-10-29T22:00:00Z"},
 		{"Asia/Shanghai", "2026-09-05T16:00:00Z", "2026-09-06T16:00:00Z"},
@@ -42,6 +43,12 @@ func calendarCases620(t *testing.T, check func(*testing.T, time.Time, time.Time)
 			return x.In(loc)
 		}
 		first, end := parse(c.first), parse(c.end)
+		if c.zone == "America/Havana" && c.first == "2026-11-01T04:00:00Z" {
+			// 2026c 在当日结束夏令时，2026f 全日保留 UTC−04。
+			if _, off := end.Zone(); off == -4*3600 {
+				end = parse("2026-11-02T04:00:00Z")
+			}
+		}
 		t.Run(c.zone+"/"+first.Format("2006-01-02"), func(t *testing.T) {
 			for _, x := range []time.Time{first, end} {
 				if x.Add(-time.Second).Day() == x.Day() {

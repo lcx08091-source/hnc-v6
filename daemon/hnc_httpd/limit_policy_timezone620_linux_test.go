@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -164,11 +165,24 @@ func TestPolicyTimezone620MissingThenZero(t *testing.T) {
 // 夏令时结束时，显示的小时和偏移会变，当天首秒和计费月首秒都不应变。
 func TestPolicyTimezone620DST(t *testing.T) {
 	t.Cleanup(setQuotaNotifyExecFn(nil))
-	loc, err := time.LoadLocation("America/Havana")
+	// 固定 2026c 的月首回拨。用只含一次转换的 TZif v1 样本，避免系统升级后
+	// 失去重复午夜和账单月首重合的覆盖。真实时区由 calendarCases620 另外验证。
+	zone := make([]byte, 44)
+	copy(zone, "TZif")
+	zone[35], zone[39], zone[43] = 1, 2, 8 // 转换次数、本地时间类型数、缩写字节数
+	utc := time.Date(2026, 11, 1, 4, 30, 0, 0, time.UTC)
+	zone = binary.BigEndian.AppendUint32(zone, uint32(utc.Add(30*time.Minute).Unix()))
+	zone = append(zone, 1) // 从 UTC−04 切换到 UTC−05
+	for i, offset := range []int32{-4 * 3600, -5 * 3600} {
+		zone = binary.BigEndian.AppendUint32(zone, uint32(offset))
+		zone = append(zone, byte(1-i), byte(4*i))
+	}
+	zone = append(zone, "CDT\x00CST\x00"...)
+	loc, err := time.LoadLocationFromTZData("Test/RepeatedMonthStart", zone)
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := time.Date(2026, 11, 1, 4, 30, 0, 0, time.UTC).In(loc)
+	first := utc.In(loc)
 	second := first.Add(time.Hour)
 	if first.Hour() != second.Hour() || first.Format("-0700") == second.Format("-0700") {
 		t.Fatalf("未覆盖重复午夜 %s %s", first, second)

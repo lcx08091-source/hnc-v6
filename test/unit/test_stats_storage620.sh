@@ -738,7 +738,9 @@ for scenario in mirror conflict latest stale mixed scrambled large all-bad; do
     else test_fail "同秒、乱序或跨日基线未按实际差分计算"; fi
 done
 
-# 固定 tzdata 中 2026 年的实际日界，各命令显式指定测试时区。
+# 核验实际日界。哈瓦那重复午夜用 2025 年，当地 2026 年是否回拨取决于时区库。
+havana_end=1793595600
+if [ "$(TZ=America/Havana date -d @1793595600 +%z)" = -0400 ]; then havana_end=1793592000; fi
 # 第二轮故意不让 date 接受本地日期字符串，只保留按秒数查询当地日历的能力。
 stats620_epoch_only() {
     cat >> "$st/hooks" <<'DATE_SHIM'
@@ -759,7 +761,8 @@ for parser in native epoch; do
         Africa/Cairo:2026-04-24:1776981600:1777064400 \
         America/Santiago:2026-04-04:1775271600:1775361600 \
         Australia/Lord_Howe:2026-10-04:1791034200:1791118800 \
-        America/Havana:2026-11-01:1793505600:1793595600 \
+        America/Havana:2025-11-02:1762056000:1762146000 \
+        America/Havana:2026-11-01:1793505600:$havana_end \
         America/New_York:2026-11-01:1793505600:1793595600 \
         Asia/Shanghai:2026-04-24:1776960000:1777046400; do
         test_start "归档只统计本地自然日的两侧边界 ($parser $edge)"
