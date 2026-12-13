@@ -126,20 +126,20 @@ type dnsForwarder struct {
 	netSigMu   sync.Mutex
 	lastNetSig string
 
-	mu       sync.Mutex
-	udp      []*net.UDPConn
-	tcp      []net.Listener
-	local    map[string]bool // 本机地址(自检来源, 不计统计/不限速/不封锁)
-	listen   []string
-	closed   bool
-	sem      chan struct{}
-	tcpSem   chan struct{}
-	bgSem    chan struct{}
-	tcpConns map[net.Conn]bool
-	latMu       sync.Mutex
-	lat         [dnsLatRing]float64
-	latN        int
-	latPos      int
+	mu             sync.Mutex
+	udp            []*net.UDPConn
+	tcp            []net.Listener
+	local          map[string]bool // 本机地址(自检来源, 不计统计/不限速/不封锁)
+	listen         []string
+	closed         bool
+	sem            chan struct{}
+	tcpSem         chan struct{}
+	bgSem          chan struct{}
+	tcpConns       map[net.Conn]bool
+	latMu          sync.Mutex
+	lat            [dnsLatRing]float64
+	latN           int
+	latPos         int
 	closeCtx       context.Context
 	closeCancel    context.CancelFunc
 	lastUpstream   string
@@ -949,6 +949,10 @@ func (f *dnsForwarder) Stats() dnsFwdStats {
 // dnsProbe 自检: 向 addr 发一个随机名字的 A 查询(.invalid, 不会被缓存命中),
 // 收到 ID 一致的任何应答(含 NXDOMAIN)即视为通。返回往返时间与 rcode。
 func dnsProbe(addr string, timeout time.Duration) (time.Duration, int, error) {
+	return dnsProbeCtx(context.Background(), addr, timeout)
+}
+
+func dnsProbeCtx(ctx context.Context, addr string, timeout time.Duration) (time.Duration, int, error) {
 	var rb [6]byte
 	_, _ = rand.Read(rb[:])
 	id := binary.BigEndian.Uint16(rb[:2])
@@ -956,7 +960,7 @@ func dnsProbe(addr string, timeout time.Duration) (time.Duration, int, error) {
 	query := dnsBuildQuery(id, name, dnsTypeA, 0, false)
 	q, _ := dnsParseQuery(query)
 	t0 := time.Now()
-	resp, err := dnsExchangeUDP(addr, query, q, timeout)
+	resp, err := dnsExchangeUDPCtx(ctx, addr, query, q, timeout)
 	if err != nil {
 		return 0, -1, err
 	}
@@ -1093,9 +1097,9 @@ var captivePortalExactDomains = map[string]bool{
 	"wifi.vivo.com.cn":              true,
 	"connectivitycheck.vivo.com.cn": true,
 	// ColorOS / OPPO / realme
-	"conn1.oppomobile.com":            true,
-	"conn2.oppomobile.com":            true,
-	"conn-service-cn.allawntech.com":  true,
+	"conn1.oppomobile.com":           true,
+	"conn2.oppomobile.com":           true,
+	"conn-service-cn.allawntech.com": true,
 	// 华为 / HarmonyOS
 	"connectivitycheck.platform.hicloud.com": true,
 	// Windows / Firefox / Linux / Cloudflare

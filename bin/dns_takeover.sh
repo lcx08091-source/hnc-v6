@@ -39,8 +39,43 @@ IPT=${HNC_IPT:-"iptables -w 2"}
 IP6T=${HNC_IP6T:-"ip6tables -w 2"}
 C_NAT=HNC_DNSTK
 C_IN=HNC_DNSTK_IN
+V6_MARK="$HNC_DIR/run/dns_takeover.v6"
+set -f
 
-log() { { echo "$(date '+%Y-%m-%d %H:%M:%S') [dns_takeover] $*" >> "$LOG"; } 2>/dev/null; }
+log() {
+    [ ! -L "$HNC_DIR/logs" ] && [ ! -L "$LOG" ] && { [ ! -e "$LOG" ] || [ -f "$LOG" ]; } || return 1
+    { echo "$(date '+%Y-%m-%d %H:%M:%S') [dns_takeover] $*" >> "$LOG"; } 2>/dev/null
+}
+
+# HTTPD、watchdog 与卸载清理共用一把非阻塞锁。无 flock 的 ROM 用原子 mkdir，
+# 只能回收本目录下已消失的旧持有者，不递归删除目录。
+dns_lock() {
+    local dir="$HNC_DIR/run" file="$HNC_DIR/run/dns_takeover.lock" old
+    [ ! -L "$dir" ] && [ -d "$dir" ] && [ ! -L "$file" ] || return 1
+    if command -v flock >/dev/null 2>&1; then
+        [ ! -e "$file" ] || [ -f "$file" ] || return 1
+        exec 8>>"$file"
+        flock -n -x 8 8>&8
+        return
+    fi
+    DNS_GUARD="$file.d"
+    if ! mkdir "$DNS_GUARD" 2>/dev/null; then
+        [ ! -L "$DNS_GUARD" ] && [ -d "$DNS_GUARD" ] && [ ! -L "$DNS_GUARD/pid" ] && [ -f "$DNS_GUARD/pid" ] || return 1
+        read -r old < "$DNS_GUARD/pid" || return 1
+        case "$old" in ""|0|*[!0-9]*) return 1 ;; esac
+        [ ! -d "/proc/$old" ] && ! kill -0 "$old" 2>/dev/null || return 1
+        # 竞争者只能移走同一旧 PID 对应的标志，不能误删刚接手的新实例。
+        rmdir "$DNS_GUARD/owner.$old" 2>/dev/null || return 1
+        rm -f "$DNS_GUARD/pid" && rmdir "$DNS_GUARD" && mkdir "$DNS_GUARD" || return 1
+    fi
+    mkdir "$DNS_GUARD/owner.$$" && (set -C; echo "$$" > "$DNS_GUARD/pid") || return 1
+    trap 'rmdir "$DNS_GUARD/owner.$$" 2>/dev/null && rm -f "$DNS_GUARD/pid" && rmdir "$DNS_GUARD" 2>/dev/null' EXIT
+}
+
+dns_error() {
+    echo "DNSTK=error $1"
+    exit 1
+}
 
 _IPT_RESOLVED=0
 _ipt_probe_wait_bin() {
@@ -48,13 +83,8 @@ _ipt_probe_wait_bin() {
     "$_b" -w 2 -t filter -L -n >/dev/null 2>&1
     _rc=$?
     if [ "$_rc" -eq 2 ]; then
-        "$_b" -w -t filter -L -n >/dev/null 2>&1
-        _rc=$?
-        if [ "$_rc" -eq 2 ]; then
-            printf '%s\n' "$_b"
-        else
-            printf '%s -w\n' "$_b"
-        fi
+        # 不支持 -w 秒数时立即失败并由下一轮重试，避免无界等待。
+        printf '%s\n' "$_b"
     else
         # rc=0 或 rc=4(短暂 xtables 锁竞争超时)等非语法错误: 保持 -w 2 绝不误剥!
         printf '%s -w 2\n' "$_b"
@@ -80,9 +110,90 @@ has_v6() {
     command -v ip6tables >/dev/null 2>&1 && $IP6T -t filter -L -n >/dev/null 2>&1
 }
 
+# 只接受 HNC 保留链及本脚本产生的规则形态。检测其他模块写入或外部引用时
+# 拒绝清空。必须看到两张表完整 -S 的结束标记，读取失败不能等同规则不存在。
+# 返回 0 匹配，1 自有规则缺失，2 无法安全确认，3 当前没有 IPv6 nat 支持。
+dns_scan() {
+    local cmd="$1" family="$2" mode="$3" expected="$4" marked=0
+    [ ! -e "$V6_MARK" ] && [ ! -L "$V6_MARK" ] || marked=1
+    {
+        $cmd -t nat -S 2>/dev/null && echo HNC_NAT_OK
+        echo HNC_FILTER_BEGIN
+        $cmd -t filter -S 2>/dev/null && echo HNC_FILTER_OK
+    } | awk -v fam="$family" -v mode="$mode" -v marked="$marked" \
+        -v iface="$iface" -v port="$port" -v listen="$listen4" -v expected="$expected" '
+        BEGIN { chain="HNC_DNSTK"; hook="PREROUTING" }
+        $1=="HNC_NAT_OK" { natOK=1; next }
+        $1=="HNC_FILTER_BEGIN" { filter=1; chain="HNC_DNSTK_IN"; hook="INPUT"; next }
+        $1=="HNC_FILTER_OK" { filterOK=1; next }
+        $1=="-P" && $2==hook { policy[hook]=1; next }
+        $1=="-N" && $2==chain { declared[hook]++; any=1; next }
+        $1=="-A" && $2==hook && $3=="-j" && $4==chain && NF==4 { linked[hook]++; any=1; next }
+        $1=="-A" && $2!=chain {
+            for(i=3;i<NF;i++) if (($i=="-j" || $i=="-g") && $(i+1)==chain) foreign=1
+            next
+        }
+        $1=="-A" && $2==chain {
+            any=1
+            dev=proto=dst=target=dp=to=rp=""
+            for(i=3;i<=NF;i+=2) {
+                opt=$i; arg=$(i+1)
+                if(opt=="-i") dev=arg
+                else if(opt=="-d" && !filter) {dst=arg; sub(/\/(32|128)$/, "", dst)}
+                else if(opt=="-p") proto=arg
+                else if(opt=="-m" && (arg=="udp" || arg=="tcp")) continue
+                else if(opt=="--dport") dp=arg
+                else if(opt=="-j") target=arg
+                else if(opt=="--to-destination" && !filter) to=arg
+                else if(opt=="--to-ports" && !filter) rp=arg
+                else foreign=1
+            }
+            if(dev=="" || (proto!="tcp" && proto!="udp")) foreign=1
+            if(filter) {
+                if(target!="ACCEPT" || dp !~ /^[0-9]+$/ || dp<1024 || dp>65535) foreign=1
+                p=dp
+                accept[proto]++
+            } else {
+                if(dp!="53" || dst=="") foreign=1
+                if(target=="DNAT" && to!="") {
+                    p=to; sub(/^.*:/,"",p)
+                    if(expected!="" && to!=(fam==6 ? "[" dst "]:" port : listen ":" port)) mismatch=1
+                } else if(target=="REDIRECT") p=rp
+                else foreign=1
+                if(p !~ /^[0-9]+$/ || p<1024 || p>65535) foreign=1
+                addr[dst]=1
+                redirect[dst,proto]++
+            }
+            if(dev0==""){dev0=dev; p0=p}
+            if(dev!=dev0 || p!=p0 || (expected!="" && (dev!=iface || p!=port))) mismatch=1
+        }
+        END {
+            if(!filterOK || !policy["INPUT"] || foreign) exit 2
+            if(!natOK || !policy["PREROUTING"]) exit (fam==6 && !marked && !any ? 3 : 2)
+            if(mode=="owned") exit 0
+            if(mode=="clean") exit (any ? 1 : 0)
+            if(declared["PREROUTING"]!=1 || declared["INPUT"]!=1 || linked["PREROUTING"]!=1 || linked["INPUT"]!=1 ||
+               accept["tcp"]!=1 || accept["udp"]!=1 || mismatch) exit 1
+            for(a in addr) {
+                if(redirect[a,"udp"]!=1 || redirect[a,"tcp"]!=1) exit 1
+                count++
+            }
+            if(!count) exit 1
+            if(expected!="") {
+                n=split(expected,items," ")
+                if(n!=count) exit 1
+                for(i=1;i<=n;i++) if(!(items[i] in addr)) exit 1
+            }
+            exit 0
+        }'
+}
+
 teardown_family() {
-    # $1 = iptables 命令
-    _T=$1
+    local _T="$1" family="$2" _i rc
+    dns_scan "$_T" "$family" owned
+    rc=$?
+    [ "$rc" = 3 ] && return 0
+    [ "$rc" = 0 ] || return 1
     _i=0
     while $_T -t nat -D PREROUTING -j "$C_NAT" 2>/dev/null; do _i=$((_i + 1)); [ "$_i" -ge 20 ] && break; done
     _i=0
@@ -91,14 +202,23 @@ teardown_family() {
     $_T -t nat -X "$C_NAT" 2>/dev/null
     $_T -t filter -F "$C_IN" 2>/dev/null
     $_T -t filter -X "$C_IN" 2>/dev/null
+    dns_scan "$_T" "$family" clean || return 1
+    if [ "$family" = 6 ]; then
+        [ ! -L "$V6_MARK" ] && { [ ! -e "$V6_MARK" ] || [ -f "$V6_MARK" ]; } && rm -f "$V6_MARK" || return 1
+    fi
     return 0
 }
 
 teardown_all() {
+    local failed=0
     _ipt_resolve
-    teardown_family "$IPT"
-    has_v6 && teardown_family "$IP6T"
-    return 0
+    teardown_family "$IPT" 4 || failed=1
+    if has_v6; then
+        teardown_family "$IP6T" 6 || failed=1
+    elif [ -e "$V6_MARK" ] || [ -L "$V6_MARK" ]; then
+        failed=1
+    fi
+    return "$failed"
 }
 
 _check_tproxy_table() {
@@ -177,32 +297,41 @@ valid_v6() {
 
 # 统计某族 HNC_DNSTK 里 DNAT/REDIRECT 规则的包数; 链不存在输出 "0 0"
 counters_family() {
-    _ipt_resolve
-    if ! $1 -t nat -nL "$C_NAT" >/dev/null 2>&1; then
-        echo "0 0"
-        return
-    fi
-    $1 -t nat -nvxL "$C_NAT" 2>/dev/null | awk '
-        BEGIN { p = 0 }
-        $1 ~ /^[0-9]+$/ && ($0 ~ /DNAT/ || $0 ~ /REDIRECT/) { p += $1 }
-        END { printf "1 %.0f\n", p }'
+    local cmd="$1" family="$2" rc
+    dns_scan "$cmd" "$family" live
+    rc=$?
+    case "$rc" in
+        1|3) echo "0 0"; return 0 ;;
+        0) ;;
+        *) return 1 ;;
+    esac
+    { $cmd -t nat -nvxL "$C_NAT" 2>/dev/null && echo HNC_COUNTERS_OK; } | awk '
+        $1 == "HNC_COUNTERS_OK" { ok=1 }
+        $1 ~ /^[0-9]+$/ && ($3=="DNAT" || $3=="REDIRECT") { p += $1; n++ }
+        END { if(!ok || !n) exit 1; printf "1 %.0f\n", p }'
 }
 
 case "$1" in
     remove)
-        teardown_all
+        dns_lock || dns_error lock_busy
+        teardown_all || dns_error remove_unverified
         log "removed"
         echo "DNSTK=off"
         exit 0
         ;;
     counters)
+        dns_lock || dns_error lock_busy
         _ipt_resolve
-        set -- $(counters_family "$IPT")
-        p4=${1:-0}; k4=${2:-0}
+        pair=$(counters_family "$IPT" 4) || dns_error counters_unavailable
+        set -- $pair
+        p4=$1; k4=$2
         p6=0; k6=0
         if has_v6; then
-            set -- $(counters_family "$IP6T")
-            p6=${1:-0}; k6=${2:-0}
+            pair=$(counters_family "$IP6T" 6) || dns_error counters_unavailable
+            set -- $pair
+            p6=$1; k6=$2
+        elif [ -e "$V6_MARK" ] || [ -L "$V6_MARK" ]; then
+            dns_error counters_unavailable
         fi
         pres=false; [ "$p4" = 1 ] && pres=true
         pres6=false; [ "$p6" = 1 ] && pres6=true
@@ -244,7 +373,8 @@ for a in $(echo "$dst6" | tr ',' ' '); do
 done
 
 # 先整体拆(幂等), 再检测透明代理礼让或重建
-teardown_all
+dns_lock || dns_error lock_busy
+teardown_all || dns_error remove_unverified
 
 if [ "$FORCE" != "1" ] && has_tproxy_dns; then
     log "yielded to transparent proxy (BOX_/CLASH/MIHOMO/SING/TPROXY on port 53); HNC_DNSTK kept clean"
@@ -254,8 +384,10 @@ fi
 
 nr=0
 fail=0
-$IPT -t nat -N "$C_NAT" 2>/dev/null
-$IPT -t filter -N "$C_IN" 2>/dev/null
+if ! $IPT -t nat -N "$C_NAT" 2>/dev/null || ! $IPT -t filter -N "$C_IN" 2>/dev/null; then
+    teardown_all || dns_error rollback_unverified
+    dns_error apply_failed
+fi
 for a in $d4; do
     for p in udp tcp; do
         if $IPT -t nat -A "$C_NAT" -i "$iface" -d "$a" -p "$p" --dport 53 -j DNAT --to-destination "$listen4:$port" 2>/dev/null \
@@ -274,8 +406,8 @@ $IPT -t filter -I INPUT 1 -j "$C_IN" 2>/dev/null || fail=1
 if [ "$fail" = 0 ] && [ "$nr" -gt 0 ]; then
     $IPT -t nat -I PREROUTING 1 -j "$C_NAT" 2>/dev/null || fail=1
 fi
-if [ "$fail" != 0 ] || [ "$nr" = 0 ]; then
-    teardown_all
+if [ "$fail" != 0 ] || [ "$nr" = 0 ] || ! dns_scan "$IPT" 4 live "$d4"; then
+    teardown_all || dns_error rollback_unverified
     log "apply FAILED iface=$iface listen=$listen4:$port (rules=$nr) — removed, DNS untouched"
     echo "DNSTK=error apply_failed"
     exit 1
@@ -285,6 +417,10 @@ v6=0
 if [ -n "$d6" ]; then
     if has_v6 && $IP6T -t nat -N "$C_NAT" 2>/dev/null; then
         n6=0; f6=0
+        if ! (set -C; echo pending > "$V6_MARK") 2>/dev/null; then
+            teardown_all || dns_error rollback_unverified
+            dns_error apply_failed
+        fi
         for a in $d6; do
             for p in udp tcp; do
                 if $IP6T -t nat -A "$C_NAT" -i "$iface" -d "$a" -p "$p" --dport 53 -j DNAT --to-destination "[$a]:$port" 2>/dev/null \
@@ -296,17 +432,23 @@ if [ -n "$d6" ]; then
             done
         done
         if [ "$f6" = 0 ] && [ "$n6" -gt 0 ]; then
-            $IP6T -t filter -N "$C_IN" 2>/dev/null
+            if ! $IP6T -t filter -N "$C_IN" 2>/dev/null; then
+                teardown_all || dns_error rollback_unverified
+                dns_error apply_failed
+            fi
             for p in udp tcp; do
                 $IP6T -t filter -A "$C_IN" -i "$iface" -p "$p" --dport "$port" -j ACCEPT 2>/dev/null || f6=1
             done
             $IP6T -t filter -I INPUT 1 -j "$C_IN" 2>/dev/null || f6=1
             [ "$f6" = 0 ] && { $IP6T -t nat -I PREROUTING 1 -j "$C_NAT" 2>/dev/null || f6=1; }
         fi
-        if [ "$f6" = 0 ] && [ "$n6" -gt 0 ]; then
+        if [ "$f6" = 0 ] && [ "$n6" -gt 0 ] && dns_scan "$IP6T" 6 live "$d6"; then
             v6=$n6
         else
-            teardown_family "$IP6T"
+            if ! teardown_family "$IP6T" 6; then
+                teardown_all || dns_error rollback_unverified
+                dns_error apply_failed
+            fi
             v6=unsupported
         fi
     else

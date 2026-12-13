@@ -676,41 +676,49 @@ type dnsTakeover struct {
 	s      *server
 	hncDir string
 
-	tickMu sync.Mutex // 串行化 tick / 动作 / 停机
-	mu     sync.Mutex // 保护下面的状态字段(API 读)
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stopping atomic.Bool
+	tickMu   sync.Mutex // 串行化 tick / 动作 / 停机
+	// 退出时先取消自检与安装，独立的清理上下文只在 tickMu 内使用。
+	shutdownCtx context.Context
+	mu          sync.Mutex // 保护下面的状态字段(API 读)
 
-	fwd          *dnsForwarder
-	listen       []string // 监听 IP
-	port         int
-	iface        string
-	dst4, dst6   []string
-	ruleSig      string
-	upstream     string
-	upstreamKind string
-	upCheckedAt  time.Time
-	active       bool
-	healthy      bool
-	state        string
-	lastErr      string
-	yieldTProxy  bool
-	yieldNote    string
-	yieldUntil   time.Time
-	v6Status     string
-	v6Reason     string
-	foCount      int
-	foLast       int64
-	foReason     string
-	retryAt      time.Time
-	backoff      time.Duration
-	healthySince time.Time
-	lastCheck    int64
-	selftestMS   float64
-	prevStats    dnsFwdStats
-	prevUpStats  dnsFwdStats
-	prevPkts     int64
-	havePrev     bool
-	cfg          dnsTKConf
-	booted       bool
+	fwd               *dnsForwarder
+	listen            []string // 监听 IP
+	port              int
+	iface             string
+	dst4, dst6        []string
+	ruleSig           string
+	upstream          string
+	upstreamKind      string
+	upCheckedAt       time.Time
+	active            bool
+	healthy           bool
+	rulesVerified     bool
+	cleanupPending    bool
+	pendingFailReason string
+	state             string
+	lastErr           string
+	yieldTProxy       bool
+	yieldNote         string
+	yieldUntil        time.Time
+	v6Status          string
+	v6Reason          string
+	foCount           int
+	foLast            int64
+	foReason          string
+	retryAt           time.Time
+	backoff           time.Duration
+	healthySince      time.Time
+	lastCheck         int64
+	selftestMS        float64
+	prevStats         dnsFwdStats
+	prevUpStats       dnsFwdStats
+	prevPkts          int64
+	havePrev          bool
+	cfg               dnsTKConf
+	booted            bool
 
 	blkMu sync.RWMutex
 	blk   *dnsBlockSet
@@ -776,11 +784,14 @@ func newDNSTakeover(s *server) *dnsTakeover {
 		names: newDNSIPNames(), ring: newDNSLogRing(dnsTKRingSize), top: &dnsTopDomains{},
 		backoff: dnsTKBackoffMin, now: time.Now, v6Status: "untouched",
 		wakeCh: make(chan struct{}, 1)}
-	t.runScript = func(args ...string) (int, string) { return runBin(s.hncDir, "dns_takeover.sh", args...) }
-	t.probe = dnsProbe
+	t.ctx, t.cancel = context.WithCancel(context.Background())
+	t.runScript = t.runDNSScript
+	t.probe = func(addr string, timeout time.Duration) (time.Duration, int, error) {
+		return dnsProbeCtx(t.ctx, addr, timeout)
+	}
 	t.ifaceAddrs = dnsIfaceAddrs
 	t.hotspotIface = func() string { return readHotspotIfaceName(s.hncDir) }
-	t.systemDNS = dnsSystemServers
+	t.systemDNS = func() []string { return dnsSystemServers(t.ctx) }
 	t.upstreamSig = func(iface string) string { return defaultUpstreamSig(iface) }
 	t.blockSources = func(now time.Time) *dnsBlockSet {
 		return buildDNSBlockSet(expandConnBlockDomains(s.connBlocksEffective(now)), loadEncdns(s.hncDir), dnsResolverHosts(s.hncDir))
@@ -792,6 +803,14 @@ func newDNSTakeover(s *server) *dnsTakeover {
 		}
 	}
 	return t
+}
+
+func (t *dnsTakeover) runDNSScript(args ...string) (int, string) {
+	ctx := t.ctx
+	if t.shutdownCtx != nil {
+		ctx = t.shutdownCtx
+	}
+	return runBinContext(ctx, t.hncDir, "dns_takeover.sh", args...)
 }
 
 func (t *dnsTakeover) wake() {
@@ -1225,7 +1244,7 @@ func parseDumpsysDNS(out string) []string {
 }
 
 // dnsSystemServers 默认网络的 DNS: 直接从 dumpsys connectivity 解析(Android 8+ net.dns1..4 已废弃, 不再白跑 4 次 getprop)
-func dnsSystemServers() []string {
+func dnsSystemServers(parent context.Context) []string {
 	var out []string
 	seen := map[string]bool{}
 	add := func(s string) {
@@ -1234,9 +1253,12 @@ func dnsSystemServers() []string {
 			out = append(out, ip.String())
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	b, _ := hardenCmd(exec.CommandContext(ctx, "dumpsys", "connectivity")).Output()
+	b, err := hardenCmd(exec.CommandContext(ctx, "dumpsys", "connectivity")).Output()
+	if err != nil {
+		return nil
+	}
 	for _, s := range parseDumpsysDNS(string(b)) {
 		add(s)
 		if len(out) >= 4 {
@@ -1352,29 +1374,46 @@ func (t *dnsTakeover) setState(st, errStr string) {
 }
 
 // removeRulesLocked 删 DNAT(幂等)。tickMu 已持有。
-func (t *dnsTakeover) removeRulesLocked() {
+func (t *dnsTakeover) removeRulesLocked() bool {
 	rc, out := t.runScript("remove")
-	if rc != 0 {
-		log.Printf("dns_takeover: remove rc=%d %s", rc, lastLine(strings.TrimSpace(out)))
-	}
+	last := lastLine(strings.TrimSpace(out))
 	t.mu.Lock()
-	t.active, t.ruleSig, t.havePrev = false, "", false
-	t.mu.Unlock()
+	defer t.mu.Unlock()
+	t.active, t.healthy, t.ruleSig, t.havePrev = false, false, "", false
+	t.rulesVerified = rc == 0 && last == "DNSTK=off"
+	t.cleanupPending = !t.rulesVerified
+	if t.cleanupPending {
+		t.state, t.lastErr = "error", "remove unverified rc="+strconv.Itoa(rc)+" "+last
+		t.v6Status, t.v6Reason = "unknown", t.lastErr
+		log.Printf("dns_takeover: %s", t.lastErr)
+		return false
+	}
+	t.v6Status, t.v6Reason = "untouched", ""
+	return true
 }
 
-// stopLocked 删规则 + 关转发器
-func (t *dnsTakeover) stopLocked(state, errStr string) {
+func (t *dnsTakeover) stopLocked(state, errStr string) bool {
 	t.mu.Lock()
-	wasActive, fwd := t.active, t.fwd
-	t.fwd, t.listen = nil, nil
+	needCleanup := t.active || t.cleanupPending
 	t.mu.Unlock()
-	if wasActive {
-		t.removeRulesLocked()
+	// 禁用时保留仍可能被 DNAT 命中的转发器，直到内核规则确认撤销。
+	if needCleanup && !t.removeRulesLocked() {
+		return false
 	}
+	t.closeForwarderLocked()
+	t.setState(state, errStr)
+	return true
+}
+
+func (t *dnsTakeover) closeForwarderLocked() {
+	t.mu.Lock()
+	fwd := t.fwd
+	t.fwd, t.listen = nil, nil
+	t.upstream, t.upstreamKind = "", ""
+	t.mu.Unlock()
 	if fwd != nil {
 		fwd.Close()
 	}
-	t.setState(state, errStr)
 }
 
 func (t *dnsTakeover) setLogging(cfg dnsTKConf) {
@@ -1413,6 +1452,9 @@ func dnsProbeHealthyRcode(rc int) bool {
 }
 
 func (t *dnsTakeover) probeHealthy(addr string, timeout time.Duration) (time.Duration, error) {
+	if t.stopped() {
+		return 0, context.Canceled
+	}
 	rtt, rc, err := t.probe(addr, timeout)
 	if err != nil {
 		return 0, err
@@ -1681,6 +1723,9 @@ func (t *dnsTakeover) chooseUpstream(cfg dnsTKConf, v4 []string) (string, string
 	for _, a := range v4 {
 		local[a] = true
 	}
+	if t.stopped() {
+		return "", ""
+	}
 	for _, s := range t.systemDNS() {
 		if local[s] {
 			continue
@@ -1707,19 +1752,34 @@ func (t *dnsTakeover) refreshBlocklist(now time.Time) {
 }
 
 // parseDNSTKCounters 解析 dns_takeover.sh counters 的 JSON
-func parseDNSTKCounters(out string) (present bool, pkts int64, ok bool) {
-	var c struct {
-		Present bool  `json:"present"`
-		Pkts    int64 `json:"pkts"`
-		PktsV6  int64 `json:"pkts_v6"`
-	}
-	if json.Unmarshal([]byte(lastLine(strings.TrimSpace(out))), &c) != nil {
-		return false, -1, false
-	}
-	return c.Present, c.Pkts + c.PktsV6, true
+type dnsTKCounters struct {
+	Present   *bool  `json:"present"`
+	Pkts      *int64 `json:"pkts"`
+	V6Present *bool  `json:"v6_present"`
+	PktsV6    int64  `json:"pkts_v6"`
 }
 
-// tick 一次对账 + 健康检查
+func readDNSTKCounters(out string) (dnsTKCounters, bool) {
+	var c dnsTKCounters
+	if json.Unmarshal([]byte(lastLine(strings.TrimSpace(out))), &c) != nil ||
+		c.Present == nil || c.Pkts == nil || *c.Pkts < 0 || c.PktsV6 < 0 || *c.Pkts+c.PktsV6 < 0 {
+		return c, false
+	}
+	return c, true
+}
+
+func parseDNSTKCounters(out string) (present bool, pkts int64, ok bool) {
+	c, ok := readDNSTKCounters(out)
+	if !ok {
+		return false, -1, false
+	}
+	return *c.Present, *c.Pkts + c.PktsV6, true
+}
+
+func (t *dnsTakeover) stopped() bool {
+	return t.stopping.Load() || (t.s != nil && t.s.draining.Load())
+}
+
 func (t *dnsTakeover) tick() {
 	t.tickMu.Lock()
 	defer t.tickMu.Unlock()
@@ -1727,19 +1787,32 @@ func (t *dnsTakeover) tick() {
 }
 
 func (t *dnsTakeover) tickLocked() {
+	if t.stopped() {
+		return
+	}
 	now := t.now()
 	cfg := loadDNSTKConf(t.hncDir)
 	t.setLogging(cfg)
 	t.mu.Lock()
-	first := !t.booted
+	// 初次对账也要为旧进程故障退出负责。成功 apply 会先清场，
+	// 监听或健康检查失败则必须主动移除旧规则。
+	retry := t.cleanupPending
+	if !t.booted {
+		t.cleanupPending = true
+	}
 	t.booted = true
 	t.lastCheck = now.Unix()
 	t.mu.Unlock()
-
-	if !cfg.Enabled {
-		if first {
-			t.removeRulesLocked() // 上一个 httpd 崩掉留下的规则
+	if retry {
+		if !t.removeRulesLocked() {
+			return
 		}
+		if reason := t.pendingFailReason; reason != "" {
+			t.pendingFailReason = ""
+			t.recordFailOpen(reason)
+		}
+	}
+	if !cfg.Enabled {
 		t.stopLocked("off", "")
 		return
 	}
@@ -1749,9 +1822,6 @@ func (t *dnsTakeover) tickLocked() {
 		v4, v6 = t.ifaceAddrs(iface)
 	}
 	if iface == "" || len(v4) == 0 {
-		if first {
-			t.removeRulesLocked()
-		}
 		t.stopLocked("waiting_hotspot", "")
 		return
 	}
@@ -1772,13 +1842,12 @@ func (t *dnsTakeover) tickLocked() {
 	needRestart := fwd == nil || !sameStrings(t.listen, listen)
 	t.mu.Unlock()
 	if needRestart {
-		if fwd != nil {
-			fwd.Close()
+		if fwd != nil && !t.stopLocked("waiting_hotspot", "") {
+			return
 		}
-		t.mu.Lock()
-		t.fwd, t.listen = nil, nil
-		t.upstream, t.upstreamKind = "", ""
-		t.mu.Unlock()
+		if t.stopped() {
+			return
+		}
 		nf, got, err := t.openForwarder(listen)
 		if err != nil {
 			t.failOpenLocked("listen: "+err.Error(), false)
@@ -1859,6 +1928,12 @@ func (t *dnsTakeover) tickLocked() {
 	}
 	if !active {
 		if perr != nil {
+			t.mu.Lock()
+			pending := t.cleanupPending
+			t.mu.Unlock()
+			if pending && !t.removeRulesLocked() {
+				return
+			}
 			t.setState("error", "selftest: "+perr.Error())
 			return
 		}
@@ -1872,16 +1947,36 @@ func (t *dnsTakeover) tickLocked() {
 	t.mu.Unlock()
 	if curSig != sig {
 		if perr != nil {
-			t.removeRulesLocked()
+			if !t.removeRulesLocked() {
+				return
+			}
 			t.setState("error", "rebind selftest: "+perr.Error())
 			return
 		}
 		t.applyLocked(iface, listen[0], v4, v6, sig, now)
 		return
 	}
+	if t.stopped() {
+		return
+	}
 	rc, out := t.runScript("counters")
-	present, pkts, cok := parseDNSTKCounters(out)
-	if rc == 0 && cok && !present {
+	if t.stopped() {
+		return
+	}
+	c, cok := readDNSTKCounters(out)
+	t.mu.Lock()
+	expect6 := t.v6Status == "active"
+	t.mu.Unlock()
+	cok = rc == 0 && cok && (!expect6 || c.V6Present != nil)
+	pkts := int64(-1)
+	if cok {
+		pkts = *c.Pkts + c.PktsV6
+	}
+	if cok && (!*c.Present || (expect6 && !*c.V6Present)) {
+		if perr != nil {
+			t.failOpenLocked("selftest", true)
+			return
+		}
 		log.Printf("dns_takeover: rules missing, re-applying")
 		t.applyLocked(iface, listen[0], v4, v6, sig, now)
 		return
@@ -1931,8 +2026,16 @@ func (t *dnsTakeover) tickLocked() {
 		t.failOpenLocked(reason, true)
 		return
 	}
+	if !cok {
+		t.mu.Lock()
+		t.rulesVerified = false
+		t.mu.Unlock()
+		t.setState("error", "counters unverified rc="+strconv.Itoa(rc))
+		return
+	}
 	t.mu.Lock()
 	t.healthy, t.state, t.lastErr = true, "active", ""
+	t.rulesVerified = true
 	t.yieldTProxy, t.yieldNote, t.yieldUntil = false, "", time.Time{}
 	if !t.healthySince.IsZero() && now.Sub(t.healthySince) > 10*time.Minute {
 		t.backoff = dnsTKBackoffMin
@@ -1999,13 +2102,23 @@ func (t *dnsTakeover) applyLocked(iface, listen4 string, v4, v6 []string, sig st
 	if len(v6) > 0 {
 		args = append(args, strings.Join(v6, ","))
 	}
+	if t.stopped() {
+		return
+	}
+	t.mu.Lock()
+	t.rulesVerified, t.cleanupPending = false, true
+	t.mu.Unlock()
 	rc, out := t.runScript(args...)
+	if t.stopped() {
+		return
+	}
 	last := lastLine(strings.TrimSpace(out))
-	if note, isYield := parseDNSTKYieldTProxy(last); isYield {
+	if note, isYield := parseDNSTKYieldTProxy(last); rc == 0 && isYield && !force {
 		t.mu.Lock()
 		fwd := t.fwd
 		t.fwd, t.listen = nil, nil
 		t.active, t.healthy = false, false
+		t.rulesVerified, t.cleanupPending = true, false
 		t.state, t.lastErr = "yield_tproxy", ""
 		t.yieldTProxy, t.yieldNote = true, note
 		t.yieldUntil = now.Add(dnsTKYieldRecheck)
@@ -2020,9 +2133,14 @@ func (t *dnsTakeover) applyLocked(iface, listen4 string, v4, v6 []string, sig st
 		log.Printf("dns_takeover: yield to transparent proxy iface=%s (%s)", iface, last)
 		return
 	}
-	if rc != 0 || !strings.HasPrefix(last, "DNSTK=on") {
-		t.removeRulesLocked()
-		t.setState("error", "apply failed: "+last)
+	// 仅接受脚本核验后给出的完整回执，不接受旧接口、错误端口或残缺输出。
+	want := "DNSTK=on iface=" + iface + " port=" + strconv.Itoa(t.port) + " rules=" + strconv.Itoa(2*len(v4)) + " v6="
+	v6count := strings.TrimPrefix(last, want)
+	if rc != 0 || !strings.HasPrefix(last, want) ||
+		(v6count != strconv.Itoa(2*len(v6)) && !(len(v6) > 0 && v6count == "unsupported")) {
+		if t.removeRulesLocked() {
+			t.setState("error", "apply failed: "+last)
+		}
 		return
 	}
 	v6st, v6r := "untouched", "热点口没有全局 IPv6 地址, IPv6 DNS 未接管"
@@ -2042,6 +2160,7 @@ func (t *dnsTakeover) applyLocked(iface, listen4 string, v4, v6 []string, sig st
 	}
 	t.mu.Lock()
 	t.active, t.healthy, t.state, t.lastErr = true, true, "active", ""
+	t.rulesVerified, t.cleanupPending = true, false
 	t.yieldTProxy, t.yieldNote, t.yieldUntil = false, "", time.Time{}
 	t.ruleSig, t.iface, t.dst4, t.dst6 = sig, iface, v4, v6
 	t.v6Status, t.v6Reason = v6st, v6r
@@ -2055,6 +2174,7 @@ func (t *dnsTakeover) applyLocked(iface, listen4 string, v4, v6 []string, sig st
 func (t *dnsTakeover) failOpenLocked(reason string, alertIt bool) {
 	t.mu.Lock()
 	wasActive := t.active
+	needCleanup := wasActive || t.cleanupPending
 	now := t.now()
 	t.retryAt = now.Add(t.backoff)
 	retry := t.retryAt
@@ -2066,24 +2186,35 @@ func (t *dnsTakeover) failOpenLocked(reason string, alertIt bool) {
 	}
 	t.healthySince = time.Time{}
 	t.mu.Unlock()
-	if wasActive {
-		t.removeRulesLocked()
+	if needCleanup && !t.removeRulesLocked() {
+		if wasActive && alertIt {
+			t.pendingFailReason = reason
+		}
+		return
 	}
-	t.mu.Lock()
-	if wasActive {
-		t.foCount++
-		t.foLast = now.Unix()
-		t.foReason = reason
-	}
-	t.mu.Unlock()
 	t.setState("failopen", reason)
 	log.Printf("dns_takeover: fail-open reason=%s was_active=%v retry_at=%s", reason, wasActive, retry.Format(time.RFC3339))
-	if wasActive && alertIt && t.emitAlert != nil {
+	if wasActive && alertIt {
+		t.recordFailOpen(reason)
+	}
+}
+
+// 如果撤销需要多次重试，只有得到确认时才记一次已恢复事件。
+func (t *dnsTakeover) recordFailOpen(reason string) {
+	now := t.now()
+	t.mu.Lock()
+	retry := t.retryAt
+	t.foCount++
+	t.foLast = now.Unix()
+	t.foReason = reason
+	t.mu.Unlock()
+	t.setState("failopen", reason)
+	if t.emitAlert != nil {
 		t.emitAlert(alert.Alert{
 			ID:     dnsTKAlertKind + "_" + strconv.FormatInt(now.Unix(), 10),
 			Ts:     now.Unix(),
 			Kind:   dnsTKAlertKind,
-			Detail: "HNC DNS 接管已自动撤销(" + dnsTKReasonText(reason) + "), 热点设备已回到系统 DNS, 上网不受影响; " + retry.Format("15:04") + " 后自动重试",
+			Detail: "HNC DNS 接管已自动撤销(" + dnsTKReasonText(reason) + ")，已移除 HNC 的 DNS 重定向规则，" + retry.Format("15:04") + " 后自动重试",
 			Extra:  map[string]interface{}{"reason": reason, "retry_at": retry.Unix()},
 		})
 	}
@@ -2091,9 +2222,24 @@ func (t *dnsTakeover) failOpenLocked(reason string, alertIt bool) {
 
 // Shutdown httpd 停机: 同步删规则、关转发器、落盘日志
 func (t *dnsTakeover) Shutdown() {
+	t.stopping.Store(true)
+	if t.cancel != nil {
+		t.cancel()
+	}
 	t.tickMu.Lock()
 	defer t.tickMu.Unlock()
-	t.stopLocked("stopped", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	t.shutdownCtx = ctx
+	defer func() { t.shutdownCtx = nil }()
+	if !t.stopLocked("stopped", "") {
+		// 临时锁冲突等情况在共享预算内补撤一次。永久失败保留待清理状态，
+		// 供重复 Shutdown、watchdog 或下一次启动继续处理。
+		if ctx.Err() != nil || !t.stopLocked("stopped", "") {
+			t.closeForwarderLocked()
+			log.Printf("dns_takeover: shutdown cleanup unverified")
+		}
+	}
 	t.mu.Lock()
 	w := t.logw
 	t.logw = nil
@@ -2126,14 +2272,22 @@ func (t *dnsTakeover) shouldStandbySleep(act Activity) bool {
 		return false
 	}
 	t.mu.Lock()
-	canSleep := t.booted && !t.cfg.Enabled && !t.active && t.fwd == nil
+	canSleep := t.booted && !t.cfg.Enabled && !t.active && !t.cleanupPending && t.fwd == nil
 	t.mu.Unlock()
 	return canSleep
 }
 
 // DNSTakeoverLoop 每 10 秒对账; 当 dns_takeover 未启用且处于 lvlHotspotOff 时释放 Ticker 零唤醒挂起等待活动或设置变更。
 func (s *server) DNSTakeoverLoop(stop <-chan struct{}) {
+	select {
+	case <-stop:
+		return
+	default:
+	}
 	t := s.dnsTK()
+	if t.stopped() {
+		return
+	}
 	t.tick()
 
 	var (
@@ -2216,6 +2370,9 @@ func actionDNSTakeoverSet(s *server, p map[string]string) actionResp {
 	t := s.dnsTK()
 	t.tickMu.Lock()
 	defer t.tickMu.Unlock()
+	if t.stopped() {
+		return actionResp{OK: false, Error: "shutting down", Status: actionStatusFailed}
+	}
 	c := loadDNSTKConf(s.hncDir)
 	touched := false
 	if v, ok := p["enabled"]; ok {
@@ -2291,8 +2448,19 @@ func actionDNSTakeoverSet(s *server, p map[string]string) actionResp {
 	if t.lastErr != "" {
 		detail += " error=" + t.lastErr
 	}
+	state, verified, pending := t.state, t.rulesVerified, t.cleanupPending
 	t.mu.Unlock()
-	return actionResp{OK: true, Detail: detail}
+	r := actionResp{Detail: detail}.withStep("config", actionStepVerified)
+	switch {
+	case !t.stopped() && verified && !pending && ((c.Enabled && state == "active") || (!c.Enabled && state == "off")):
+		r.OK, r.Status = true, actionStatusVerified
+		return r.withStep("runtime", actionStepVerified)
+	case !t.stopped() && verified && !pending && c.Enabled && (state == "waiting_hotspot" || state == "yield_tproxy"):
+		r.OK, r.Status = true, actionStatusPendingSync
+	default:
+		r.Status, r.Error = actionStatusPartial, "DNS runtime unverified"
+	}
+	return r.withStep("runtime", actionStepPending)
 }
 
 // ─── API ───────────────────────────────────────────────────────────────
@@ -2307,11 +2475,12 @@ func (s *server) apiDNS(w http.ResponseWriter, r *http.Request) {
 	t.mu.Lock()
 	fwd := t.fwd
 	listen := []string{}
-	for _, a := range t.listen {
-		listen = append(listen, net.JoinHostPort(a, strconv.Itoa(t.port)))
+	if fwd != nil {
+		listen = append(listen, fwd.ListenAddrs()...)
 	}
 	resp := map[string]interface{}{
-		"ok": true, "enabled": cfg.Enabled, "active": t.active, "healthy": t.active && t.healthy,
+		"ok": true, "enabled": cfg.Enabled, "active": t.active && t.rulesVerified, "healthy": t.active && t.healthy && t.rulesVerified,
+		"cleanup_pending": t.cleanupPending, "rules_verified": t.rulesVerified,
 		"state": t.state, "iface": t.iface, "listen": listen, "port": t.port,
 		"upstream": t.upstream, "upstream_kind": t.upstreamKind,
 		"v6":         map[string]interface{}{"status": t.v6Status, "reason": t.v6Reason},
