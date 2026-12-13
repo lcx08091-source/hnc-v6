@@ -107,23 +107,48 @@ type dnsTKConf struct {
 func dnsTKPath(hncDir string) string { return filepath.Join(hncDir, "data", "dns_takeover.json") }
 
 func loadDNSTKConf(hncDir string) dnsTKConf {
-	c := dnsTKConf{BlockMode: "nxdomain"}
-	b, err := os.ReadFile(dnsTKPath(hncDir))
+	cfg, _, _ := readDNSTKConf(hncDir)
+	return cfg
+}
+
+// 配置不存在时保留首次安装默认值。损坏、异常路径或类型错误时停用并保留原件，
+// 禁止一次只改日志开关的请求把已有的上游和接管策略覆盖成默认值。
+func readDNSTKConf(hncDir string) (dnsTKConf, map[string]json.RawMessage, error) {
+	fallback := dnsTKConf{BlockMode: "nxdomain"}
+	raw := map[string]json.RawMessage{}
+	path := dnsTKPath(hncDir)
+	if err := backupDirCheck(filepath.Dir(path), false); err != nil && !os.IsNotExist(err) {
+		return fallback, nil, err
+	}
+	b, _, err := readBackupRegular(path, 1<<20)
+	if os.IsNotExist(err) {
+		return fallback, raw, nil
+	}
 	if err != nil {
-		return c
+		return fallback, nil, err
 	}
-	var x dnsTKConf
-	if json.Unmarshal(b, &x) != nil {
-		return c
+	cfg := fallback
+	if json.Unmarshal(b, &raw) != nil || raw == nil || json.Unmarshal(b, &cfg) != nil {
+		return fallback, nil, errors.New("DNS config invalid")
 	}
-	c.Enabled, c.LogQueries, c.LogRedact, c.ForceTakeover, c.Ts = x.Enabled, x.LogQueries, x.LogRedact, x.ForceTakeover, x.Ts
-	if x.BlockMode == "zero" {
-		c.BlockMode = "zero"
+	for _, field := range []string{"enabled", "block_mode", "log_queries", "log_redact", "upstream", "force_takeover", "ts"} {
+		if string(raw[field]) == "null" {
+			return fallback, nil, errors.New("DNS config invalid: " + field)
+		}
 	}
-	if validDNSUpstream(x.Upstream) {
-		c.Upstream = x.Upstream
+	if cfg.BlockMode == "" {
+		cfg.BlockMode = "nxdomain"
 	}
-	return c
+	if cfg.BlockMode != "nxdomain" && cfg.BlockMode != "zero" {
+		return fallback, nil, errors.New("DNS block_mode invalid")
+	}
+	if strings.EqualFold(cfg.Upstream, "auto") {
+		cfg.Upstream = ""
+	}
+	if cfg.Upstream != "" && !validDNSUpstream(cfg.Upstream) {
+		return fallback, nil, errors.New("DNS upstream invalid")
+	}
+	return cfg, raw, nil
 }
 
 // validDNSUpstream "ip" 或 "ip:port" / "[v6]:port"
@@ -588,7 +613,7 @@ func dnsLogPrune(dir string, now time.Time, retainDays int) {
 			continue
 		}
 		d := strings.TrimSuffix(strings.TrimPrefix(n, "queries-"), ".jsonl")
-		if len(d) == 8 && d < cut {
+		if _, err := time.Parse("20060102", d); err == nil && d < cut && e.Type().IsRegular() {
 			_ = os.Remove(filepath.Join(dir, n))
 		}
 	}
@@ -645,17 +670,30 @@ func (w *dnsLogWriter) write(f **os.File, bw **bufio.Writer, day *string, size *
 		}
 		*f, *bw = nil, nil
 		*day = d
-		_ = os.MkdirAll(w.dir, 0o755)
+		if err := os.MkdirAll(filepath.Dir(w.dir), 0700); err != nil || backupDirCheck(filepath.Dir(w.dir), false) != nil {
+			return
+		}
+		if err := os.Mkdir(w.dir, 0700); err != nil && !os.IsExist(err) {
+			return
+		}
+		if backupDirCheck(w.dir, false) != nil {
+			return
+		}
 		dnsLogPrune(w.dir, t, dnsTKLogRetainDays)
-		nf, err := os.OpenFile(filepath.Join(w.dir, dnsLogFileName(t)), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		nf, err := openHTTPLog(filepath.Join(w.dir, dnsLogFileName(t)))
 		if err != nil {
 			return
 		}
-		st, _ := nf.Stat()
-		*size = 0
-		if st != nil {
-			*size = st.Size()
+		st, err := nf.Stat()
+		if err != nil {
+			nf.Close()
+			return
 		}
+		if x, ok := st.Sys().(*syscall.Stat_t); !ok || x.Nlink != 1 || nf.Chmod(0600) != nil {
+			nf.Close()
+			return
+		}
+		*size = st.Size()
 		*f, *bw = nf, bufio.NewWriterSize(nf, 32<<10)
 	}
 	if *size >= dnsTKLogMaxBytes {
@@ -666,6 +704,9 @@ func (w *dnsLogWriter) write(f **os.File, bw **bufio.Writer, day *string, size *
 		return
 	}
 	b = append(b, '\n')
+	if int64(len(b)) > dnsTKLogMaxBytes-*size {
+		return
+	}
 	n, _ := (*bw).Write(b)
 	*size += int64(n)
 }
@@ -1302,10 +1343,14 @@ func (t *dnsTakeover) blocked(mac, qname string) bool {
 }
 
 func (t *dnsTakeover) onLog(e dnsLogEntry) {
+	// 不在开关切换后重新写入之前读到的明细。
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	cfg := t.cfg
+	if !cfg.Enabled || t.stopped() {
+		return
+	}
 	w := t.logw
-	t.mu.Unlock()
 	if cfg.LogRedact {
 		e.QName = dnsRedactName(e.QName)
 		e.Answers = nil
@@ -1426,12 +1471,17 @@ func (t *dnsTakeover) setLogging(cfg dnsTKConf) {
 	} else if (!cfg.LogQueries || !cfg.Enabled) && t.logw != nil {
 		closeW, t.logw = t.logw, nil
 	}
+	if (prev.LogQueries && !cfg.LogQueries) || (prev.Enabled && !cfg.Enabled) || (!prev.LogRedact && cfg.LogRedact) {
+		t.ring.clear()
+	}
+	if (prev.Enabled && !cfg.Enabled) || (!prev.LogRedact && cfg.LogRedact) {
+		t.top.mu.Lock()
+		t.top.m = nil
+		t.top.mu.Unlock()
+	}
 	t.mu.Unlock()
 	if closeW != nil {
 		closeW.close()
-	}
-	if prev.LogQueries && !cfg.LogQueries {
-		t.ring.clear() // 关日志 = 内存里的明细也清掉
 	}
 }
 
@@ -1791,7 +1841,7 @@ func (t *dnsTakeover) tickLocked() {
 		return
 	}
 	now := t.now()
-	cfg := loadDNSTKConf(t.hncDir)
+	cfg, _, configErr := readDNSTKConf(t.hncDir)
 	t.setLogging(cfg)
 	t.mu.Lock()
 	// 初次对账也要为旧进程故障退出负责。成功 apply 会先清场，
@@ -1811,6 +1861,10 @@ func (t *dnsTakeover) tickLocked() {
 			t.pendingFailReason = ""
 			t.recordFailOpen(reason)
 		}
+	}
+	if configErr != nil {
+		t.stopLocked("error", "DNS config unreadable; preserved")
+		return
 	}
 	if !cfg.Enabled {
 		t.stopLocked("off", "")
@@ -2272,7 +2326,7 @@ func (t *dnsTakeover) shouldStandbySleep(act Activity) bool {
 		return false
 	}
 	t.mu.Lock()
-	canSleep := t.booted && !t.cfg.Enabled && !t.active && !t.cleanupPending && t.fwd == nil
+	canSleep := t.booted && t.state == "off" && !t.cfg.Enabled && !t.active && !t.cleanupPending && t.fwd == nil
 	t.mu.Unlock()
 	return canSleep
 }
@@ -2366,14 +2420,19 @@ func (s *server) dnsTakeoverShutdown() {
 // ─── 动作 ───────────────────────────────────────────────────────────────
 
 // (parseBoolParam 复用 app_time.go 的)
-func actionDNSTakeoverSet(s *server, p map[string]string) actionResp {
-	t := s.dnsTK()
-	t.tickMu.Lock()
-	defer t.tickMu.Unlock()
-	if t.stopped() {
-		return actionResp{OK: false, Error: "shutting down", Status: actionStatusFailed}
+func (t *dnsTakeover) saveDNSTKConfLocked(p map[string]string, written *dnsTKConf) actionResp {
+	release, err := acquireCrossProcJSONLock(t.hncDir)
+	if err != nil {
+		return actionResp{Error: "config busy", Status: actionStatusFailed}
 	}
-	c := loadDNSTKConf(s.hncDir)
+	defer release()
+	if err = checkConfigWriteTarget(t.hncDir); err != nil || t.stopped() {
+		return actionResp{Error: "config busy", Status: actionStatusFailed}
+	}
+	c, raw, err := readDNSTKConf(t.hncDir)
+	if err != nil {
+		return actionResp{Error: "read failed", Detail: "DNS 配置异常，已保留原文件", Status: actionStatusFailed}
+	}
 	touched := false
 	if v, ok := p["enabled"]; ok {
 		b, valid := parseBoolParam(v)
@@ -2426,9 +2485,35 @@ func actionDNSTakeoverSet(s *server, p map[string]string) actionResp {
 		return actionResp{OK: false, Error: "bad params", Detail: "nothing to set (enabled|block_mode|log_queries|log_redact|upstream|force_takeover)"}
 	}
 	c.Ts = time.Now().Unix()
-	b, _ := json.Marshal(c)
-	if err := discoverWriteAtomic(dnsTKPath(s.hncDir), b); err != nil {
-		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
+	known, err := json.Marshal(c)
+	delete(raw, "upstream")
+	if err != nil || json.Unmarshal(known, &raw) != nil {
+		return actionResp{Error: "encode failed", Status: actionStatusFailed}
+	}
+	b, err := json.Marshal(raw)
+	if err != nil || len(b) > 1<<20 || t.stopped() {
+		return actionResp{Error: "write rejected", Status: actionStatusFailed}
+	}
+	if err := writeFileAtomicWithPerm(dnsTKPath(t.hncDir), b, 0600); err != nil {
+		return actionResp{Error: "write failed", Detail: err.Error(), Status: actionStatusFailed}
+	}
+	if saved, _, err := readDNSTKConf(t.hncDir); err != nil || saved != c {
+		return actionResp{Error: "config unverified", Status: actionStatusPartial}.withStep("config", actionStepUnknown)
+	}
+	*written = c
+	return actionResp{OK: true}
+}
+
+func actionDNSTakeoverSet(s *server, p map[string]string) actionResp {
+	t := s.dnsTK()
+	t.tickMu.Lock()
+	defer t.tickMu.Unlock()
+	if t.stopped() {
+		return actionResp{OK: false, Error: "shutting down", Status: actionStatusFailed}
+	}
+	var c dnsTKConf
+	if r := t.saveDNSTKConfLocked(p, &c); !r.OK {
+		return r
 	}
 	// 用户主动操作: 清掉 fail-open 退避与礼让冷却, 立刻重试并唤醒休眠对账循环
 	t.mu.Lock()
@@ -2471,7 +2556,7 @@ func (s *server) apiDNS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t := s.dnsTK()
-	cfg := loadDNSTKConf(s.hncDir)
+	cfg, _, configErr := readDNSTKConf(s.hncDir)
 	t.mu.Lock()
 	fwd := t.fwd
 	listen := []string{}
@@ -2480,7 +2565,7 @@ func (s *server) apiDNS(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := map[string]interface{}{
 		"ok": true, "enabled": cfg.Enabled, "active": t.active && t.rulesVerified, "healthy": t.active && t.healthy && t.rulesVerified,
-		"cleanup_pending": t.cleanupPending, "rules_verified": t.rulesVerified,
+		"cleanup_pending": t.cleanupPending, "rules_verified": t.rulesVerified, "config_valid": configErr == nil,
 		"state": t.state, "iface": t.iface, "listen": listen, "port": t.port,
 		"upstream": t.upstream, "upstream_kind": t.upstreamKind,
 		"v6":         map[string]interface{}{"status": t.v6Status, "reason": t.v6Reason},
@@ -2492,6 +2577,12 @@ func (s *server) apiDNS(w http.ResponseWriter, r *http.Request) {
 		"last_error": t.lastErr, "last_check": t.lastCheck, "selftest_ms": t.selftestMS,
 	}
 	t.mu.Unlock()
+	if configErr != nil {
+		resp["state"], resp["healthy"] = "error", false
+		if resp["last_error"] == "" {
+			resp["last_error"] = "DNS config unreadable; preserved"
+		}
+	}
 	stats := map[string]interface{}{"queries": 0, "cached": 0, "blocked": 0, "errors": 0, "ratelimited": 0,
 		"dropped": 0, "upstream": 0, "upstream_errs": 0, "upstream_tcp": 0, "servfail": 0,
 		"stale": 0, "stale_flushes": 0,
@@ -2506,14 +2597,23 @@ func (s *server) apiDNS(w http.ResponseWriter, r *http.Request) {
 			"p50_ms": p50, "p95_ms": p95, "cache_entries": fwd.cache.Len()}
 	}
 	resp["stats"] = stats
-	resp["top_domains_today"] = t.top.top(time.Now().Format("20060102"), dnsTKTopN)
+	top := t.top.top(time.Now().Format("20060102"), dnsTKTopN)
+	if !cfg.Enabled {
+		top = []map[string]interface{}{}
+	}
+	if cfg.LogRedact {
+		for _, row := range top {
+			row["name"] = dnsRedactName(asString(row["name"]))
+		}
+	}
+	resp["top_domains_today"] = top
 	t.blkMu.RLock()
 	nd, ng := t.blk.counts()
 	t.blkMu.RUnlock()
 	resp["blocklist"] = map[string]int{"devices": nd, "global": ng}
 	resp["ip_names"] = t.names.size()
-	if cfg.LogQueries {
-		resp["recent"] = t.ring.latest("", dnsTKRecentN)
+	if cfg.Enabled && cfg.LogQueries {
+		resp["recent"] = t.recentLogs(cfg, "", dnsTKRecentN)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -2523,6 +2623,20 @@ func dnsUnixOrZero(t time.Time) int64 {
 		return 0
 	}
 	return t.Unix()
+}
+
+func (t *dnsTakeover) recentLogs(cfg dnsTKConf, mac string, limit int) []dnsLogEntry {
+	if !cfg.Enabled || !cfg.LogQueries {
+		return []dnsLogEntry{}
+	}
+	entries := t.ring.latest(mac, limit)
+	if cfg.LogRedact {
+		for i := range entries {
+			entries[i].QName = dnsRedactName(entries[i].QName)
+			entries[i].Answers = nil
+		}
+	}
+	return entries
 }
 
 func (s *server) apiDNSLog(w http.ResponseWriter, r *http.Request) {
@@ -2548,10 +2662,7 @@ func (s *server) apiDNSLog(w http.ResponseWriter, r *http.Request) {
 		limit = n
 	}
 	cfg := loadDNSTKConf(s.hncDir)
-	entries := []dnsLogEntry{}
-	if cfg.LogQueries {
-		entries = s.dnsTK().ring.latest(mac, limit)
-	}
+	entries := s.dnsTK().recentLogs(cfg, mac, limit)
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "log_queries": cfg.LogQueries,
 		"log_redact": cfg.LogRedact, "mac": mac, "entries": entries})
 }
