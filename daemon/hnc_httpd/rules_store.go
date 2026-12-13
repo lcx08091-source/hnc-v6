@@ -832,25 +832,55 @@ func getOrEnsureDeviceEntryLocked(root map[string]interface{}, mac string, creat
 	return dm, true
 }
 
-func allocMarkIDFromRootLocked(root map[string]interface{}, mac string) (int, error) {
-	dm, _ := getOrEnsureDeviceEntryLocked(root, mac, true)
-	if cur := anyToRuleInt(dm["mark_id"]); cur >= 1 && cur <= 99 {
-		return cur, nil
-	}
-
-	used := make(map[int]bool, 32)
-	if devs, ok := root["devices"].(map[string]interface{}); ok {
-		for k, v := range devs {
-			if strings.EqualFold(k, mac) {
-				continue
+// inspectDeviceSlots 既用于已持锁的分配，也用于任何 TC 改写前读取同一份设备及槽位快照。
+// 命中旧槽也必须走完整检查，避免误改另一台设备的 HTB 类。保留冲突数据供用户修复。
+func inspectDeviceSlots(root map[string]any, mac string) (map[string]any, [100]bool, error) {
+	var used [100]bool
+	var dm map[string]any
+	devs, _ := root["devices"].(map[string]any)
+	for k, raw := range devs {
+		other, _ := raw.(map[string]any)
+		if strings.EqualFold(k, mac) {
+			if other == nil || dm != nil {
+				return nil, used, fmt.Errorf("rulesStore: ambiguous MAC %s", mac)
 			}
-			if other, ok := v.(map[string]interface{}); ok {
-				if m := anyToRuleInt(other["mark_id"]); m >= 1 && m <= 99 {
-					used[m] = true
-				}
-			}
+			dm = other
+			continue
+		}
+		if id := anyToRuleInt(other["mark_id"]); id >= 1 && id <= 99 {
+			used[id] = true
 		}
 	}
+	if raw := strings.TrimSpace(anyToRuleString(dm["mark_id"])); raw != "" {
+		id, err := strconv.Atoi(raw)
+		if err != nil || id < 0 || id > 99 || strconv.Itoa(id) != raw {
+			return nil, used, fmt.Errorf("rulesStore: invalid mark_id for %s", mac)
+		}
+		if used[id] {
+			return nil, used, fmt.Errorf("rulesStore: mark_id %d has multiple holders", id)
+		}
+	}
+	return dm, used, nil
+}
+
+func (rs *rulesStoreEngine) limitDeviceAndSlot(hncDir, mac string) (map[string]any, bool, error) {
+	root, err := rs.ReadAll(hncDir)
+	if err != nil {
+		return nil, false, err
+	}
+	dm, _, err := inspectDeviceSlots(root, mac)
+	return dm, dm != nil, err
+}
+
+func allocMarkIDFromRootLocked(root map[string]interface{}, mac string) (int, error) {
+	dm, used, err := inspectDeviceSlots(root, mac)
+	if err != nil {
+		return 0, err
+	}
+	if cur := anyToRuleInt(dm["mark_id"]); cur > 0 {
+		return cur, nil
+	}
+	dm, _ = getOrEnsureDeviceEntryLocked(root, mac, true)
 
 	// 与 apply_device_rule.sh 完全一致: 以 MAC 末字节 hex % 99 + 1 为起点线性探测 [1..99]
 	start := 1
@@ -1189,6 +1219,13 @@ func (rs *rulesStoreEngine) AllocMarkID(hncDir, mac string) (int, error) {
 		rcM, outM := runBin(hncDir, "json_set.sh", "device_get", mac, "mark_id")
 		if rcM == 0 {
 			if existing, err := strconv.Atoi(strings.TrimSpace(outM)); err == nil && existing >= 1 && existing <= 99 {
+				dm, found, err := rs.limitDeviceAndSlot(hncDir, mac)
+				if err != nil {
+					return 0, err
+				}
+				if found && anyToRuleInt(dm["mark_id"]) != existing {
+					return 0, errLimitChanged
+				}
 				return existing, nil
 			}
 		}
@@ -1304,6 +1341,9 @@ func (rs *rulesStoreEngine) writeDeviceLimit(hncDir, mac, ipv4, downMbps, upMbps
 
 	var outMid int
 	err := rs.Mutate(hncDir, func(root map[string]interface{}) error {
+		if _, _, e := inspectDeviceSlots(root, mac); e != nil {
+			return e
+		}
 		dm, _ := getOrEnsureDeviceEntryLocked(root, mac, true)
 		if !w.matches(dm) {
 			return errLimitChanged

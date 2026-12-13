@@ -132,7 +132,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		}
 	}
 
-	dm, existed, err := rulesStore.GetDeviceMap(dir, mac)
+	dm, existed, err := rulesStore.limitDeviceAndSlot(dir, mac)
 	if err != nil {
 		res.Cause = err.Error()
 		return res
@@ -165,7 +165,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 				}
 			}
 		}()
-		dm, _, err = rulesStore.GetDeviceMap(dir, mac)
+		dm, _, err = rulesStore.limitDeviceAndSlot(dir, mac)
 		if err != nil || anyToRuleInt(dm["mark_id"]) != mid {
 			return res
 		}
