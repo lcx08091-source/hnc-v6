@@ -244,6 +244,30 @@ func TestHTTPTCKernel(t *testing.T) {
 		}
 		return a
 	}
+	refreshDevices := func(raw string) {
+		t.Helper()
+		writeFileT(t, filepath.Join(dir, "data", "devices.json"), raw)
+	}
+	const live = `{"02:5a:00:00:00:05":{"mac":"02:5a:00:00:00:05","ip":"192.168.43.5","iface":"wlan2","online":true}}`
+	restore := func(count int) {
+		t.Helper()
+		var res struct {
+			OK     bool                  `json:"ok"`
+			Report V6NativeRestoreReport `json:"report"`
+		}
+		request("/api/v6/native_subtrees", []byte(`{"action":"full_restore"}`), &res)
+		t.Logf("RESTORE %+v", res)
+		if !res.OK || !res.Report.Complete || !res.Report.FirewallUpdated || len(res.Report.Warnings) > 0 || res.Report.DevicesRestored != count {
+			t.Fatalf("unexpected full replay %+v", res)
+		}
+		var got struct {
+			Last V6NativeRestoreReport `json:"last_restore"`
+		}
+		request("/api/v6/native_subtrees", nil, &got)
+		if !got.Last.Complete || got.Last.RestoredAtMs != res.Report.RestoredAtMs || got.Last.DevicesRestored != count {
+			t.Fatalf("stale receipt %+v", got)
+		}
+	}
 	inspect := func(want string) DataplaneDeviceEntry {
 		t.Helper()
 		var r DataplaneVerifyReport
@@ -292,6 +316,9 @@ func TestHTTPTCKernel(t *testing.T) {
 		t.Fatalf("baseline insufficient %.3f/%.3f", freeDown, freeUp)
 	}
 	act("rule_set", "rate_down", "2mbit", "rate_up", "1mbit")
+	// 直接重放两次，覆盖 HTTP 互斥、持久化重建及跨栈重复提交。
+	restore(1)
+	restore(1)
 	d := inspect("idle")
 	if d.DownKernelCeilKbps != 2000 || d.UpKernelCeilKbps != 1000 || d.ReasonCode != "baseline" {
 		t.Fatalf("wrong rate or baseline %+v", d)
@@ -353,9 +380,20 @@ func TestHTTPTCKernel(t *testing.T) {
 	if !r.OK || len(r.Devices) != 0 || r.Summary.OverallStatus != "ok" {
 		t.Fatalf("still controlled: %+v", r)
 	}
+	refreshDevices(live)
 	if a := act("bl_add"); a.Steps["v4_block"] != "verified" || a.Steps["v6_block"] != "verified" {
 		t.Fatal("firewall did not verify both stacks", a)
 	}
+	forward(true)
+	// 设备清单在来宾内受控更新。旧租约由另一 MAC 接手时，不得沿用旧的按地址封禁。
+	refreshDevices(`{"02:5a:00:00:00:05":{"ip":"192.168.43.5","iface":"wlan2","online":false},"02:5a:00:00:00:06":{"ip":"192.168.43.5","iface":"wlan2","online":true}}`)
+	restore(0)
+	rows, e := exec.CommandContext(ctx, "iptables", "-t", "filter", "-S", "HNC_CTRL").CombinedOutput()
+	if e != nil || bytes.Contains(rows, []byte("192.168.43.5")) || !strings.Contains(strings.ToLower(string(rows)), labMAC) {
+		t.Fatalf("stale or missing MAC-only block: %s %v", rows, e)
+	}
+	refreshDevices(live)
+	restore(0)
 	forward(true)
 	act("bl_del")
 	forward(false)
