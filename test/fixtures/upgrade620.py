@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""从仓库根运行 python3 -Bu ./test/fixtures/upgrade620.py /绝对路径/hnc_httpd。
+
+宿主 Linux 和 Python 3.12，需可读的 v6.1.1 提交和当前源码构建的 Linux hnc_httpd。
+在临时目录重放两版打包的相关文件、安装与引导脚本。老版及其他原生
+组件是不可工作的占位文件。只运行新版 httpd 离线命令。服务脚本只取
+安装恢复和 DPI 配置段。SIGKILL 仅用于临时测试子进程组，不操作网络、
+真实服务或 Android 设置。
+"""
+import fcntl
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+
+REPO = Path(__file__).resolve().parents[2]
+BASE = "ada83189ba92daf7b0e297136b14d531f15acb55"
+OLD, NEXT = "6010001", "6019301"
+HTTPD = Path("daemon/hnc_httpd/hnc_httpd")
+DEV = "https://raw.githubusercontent.com/lcx08091-source/hnc-v6/dev/update-dev.json"
+MAC = "02:00:00:00:00:11"
+APP_MAC = "02:00:00:00:00:22"
+
+
+def write(path, text, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(mode)
+
+
+def put(path, obj):
+    write(path, json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def package(root, binary):
+    # 两版只取安装和服务实际读取的路径。排除 CI 工具，与打包清单一致。
+    paths = ["bin", "data", "webroot", "customize.sh", "module.prop", "post-fs-data.sh", "service.sh"]
+    if binary:
+        for name in paths:
+            src = REPO / name
+            if src.is_dir():
+                shutil.copytree(src, root / name, symlinks=True)
+            else:
+                shutil.copy2(src, root / name)
+    else:
+        raw = subprocess.check_output(["git", "archive", BASE, *paths], cwd=REPO)
+        with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+            archive.extractall(root, filter="data")
+    if any(item.is_symlink() for item in root.rglob("*")):
+        raise RuntimeError("测试包不能包含符号链接")
+    for path in (root / "bin").iterdir():
+        if path.name in ("arm64-v8a", "armeabi-v7a"):
+            shutil.rmtree(path)
+        elif path.name.startswith(("ci_preflight", "artifact_", "pitfall_lint", "version_consistency_check",
+                                   "inject_version_to_docs", "json_regression_test")):
+            path.unlink()
+    prop = root / "module.prop"
+    if binary:
+        # 开发树仍沿用旧版号时，仅在副本中设置候选号以触发跨版路径。
+        old = prop.read_text()
+        if f"versionCode={OLD}\n" in old:
+            write(prop, old.replace(f"versionCode={OLD}\n", f"versionCode={NEXT}\n")
+                  .replace("version=v6.1.1\n", "version=v6.2.0-rc.1\n"), 0o644)
+        (root / HTTPD).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(binary, root / HTTPD)
+    else:
+        assert "version=v6.1.1\n" in prop.read_text() and f"versionCode={OLD}\n" in prop.read_text()
+        write(root / HTTPD, "#!/bin/sh\nexit 2\n")
+    version = re.search(r"^versionCode=(\d+)$", prop.read_text(), re.M)[1]
+    write(root / "bin/hnc_pkg_abi", "arm64-v8a\n")
+    for name in "hotspotd hnc_ipc hnc_tc_ingress mdns_resolve hnc_dpid hnc_watchdog hnc_launcher fork_probe hnc_clsact_ctl".split():
+        write(root / "bin" / name, f"#!/bin/sh\n# {name} {version}\nexit 127\n")
+    return version
+
+
+def snapshot(root):
+    result = {}
+    for sub in ["bin", "webroot", "daemon", "module.prop"]:
+        path = root / sub
+        for item in [path] if path.is_file() else path.rglob("*"):
+            if item.is_symlink():
+                result[str(item.relative_to(root))] = ("link", os.readlink(item))
+            elif item.is_file():
+                result[str(item.relative_to(root))] = hashlib.sha256(item.read_bytes()).hexdigest()
+    return result
+
+
+def verify_tree(root, expected):
+    actual = snapshot(root)
+    mismatch = sorted(path for path in expected.keys() | actual.keys() if expected.get(path) != actual.get(path))
+    assert not mismatch, f"运行文件不一致 {mismatch}"
+
+
+def scenario(tmp, binary):
+    adb = tmp / "data/adb"
+    live = adb / "modules/hotspot_net_ctl"
+    stage = adb / "modules_update/hotspot_net_ctl"
+    home = tmp / "data/local/hnc"
+    data, run, etc, logs = [home / name for name in ("data", "run", "etc", "logs")]
+    shims = tmp / "commands"
+    proc = tmp / "proc"
+    for folder in [data, run, etc, logs, shims, proc]:
+        folder.mkdir(parents=True)
+    for name in ("chcon", "getprop"):
+        write(shims / name, "#!/bin/sh\nexit 0\n", 0o755)
+    for name in "pidof pkill killall mount umount ip iptables ip6tables tc settings dumpsys am cmd nohup".split():
+        write(shims / name, '#!/bin/sh\necho "$0" >> "$HNC_DIR/unexpected"\nexit 124\n', 0o755)
+    write(shims / "fallback", '#!/bin/sh\ncase "$1" in --list) echo "awk head tail" ;; ash) exit 0 ;; *) exit 1 ;; esac\n', 0o755)
+    write(tmp / "down", "pidfile_pid_matches(){ return 1; }\nrb_port_listening(){ return 1; }\n")
+    env = dict(PATH=f"{shims}:/usr/bin:/bin", HOME=str(tmp), HNC_TEST_MODE="1", HNC_PROC_ROOT=str(proc),
+               HNC_FALLBACK_BB=str(shims / "fallback"), HNC_DIR=str(home), HNC=str(home),
+               HNC_ABI_OVERRIDE="arm64-v8a", HNC_MODULES_DIR=str(live.parent), HNC_ADB_DIR=str(adb),
+               HNC_MODULES_UPDATE_ROOT=str(stage.parent), HNC_RB_LOG=str(logs / "rollback.log"),
+               HNC_RB_STUB=str(tmp / "down"), LOG=str(logs / "service.log"), MODDIR=str(live),
+               DATA_DIR=str(data), RUN=str(run), RUN_DIR=str(run))
+
+    def shell(*args, expect=0, **extra):
+        res = subprocess.run(["sh", *args], env=dict(env, **extra), cwd=tmp, timeout=45,
+                             capture_output=True, text=True)
+        assert not (home / "unexpected").exists(), (home / "unexpected").read_text()
+        if res.returncode != expect:
+            details = [file.read_text()[-700:] for file in sorted(logs.glob("*.log"))]
+            raise RuntimeError((str(args[-1]), expect, res.returncode, res.stdout, res.stderr, details))
+        return res.stdout
+
+    def install(path, **extra):
+        return shell(path / "customize.sh", MODPATH=str(path), **extra)
+
+    def channel(action):
+        result = json.loads(shell(live / "bin/hnc_update_channel.sh", action))
+        assert result["ok"] and result["available"] and result["channel"] == "dev", result
+
+    def boot(expect=0, **extra):
+        path = live / "post-fs-data.sh"
+        body = path.read_text()
+        assert body.count("HNC_DIR=/data/local/hnc\n") == 1
+        body = body.replace("HNC_DIR=/data/local/hnc\n", 'HNC_DIR="$HNC"\n')
+        body = body.replace("/data/adb/modules/hotspot_network_control", "$HNC_MODULES_DIR/hotspot_network_control")
+        assert not list(run.glob("*.pid"))
+        shell("-c", body, path, expect=expect, **extra)
+
+    def service(expect=0):
+        body = (live / "service.sh").read_text()
+        recovery = body.index('if [ -e "$HNC_DIR/.hnc-sync-v1"')
+        end = body.index("\nfi\n", body.index('snapshot "$MODDIR" "$HNC_DIR"', recovery)) + 4
+        sync = body.index('hnc_runtime_sync.sh" sync', end)
+        start = body.rindex('\nif [ "$_RB"', end, sync)
+        after = body.index('\nprune_stale_service_sentinels\n', sync)
+        migrate = body.index('migrate_remove_ndpi()')
+        migrated = body.index('if [ -f "$HNC_DIR/bin/capability_probe.sh"', migrate)
+        dpi = body.index('if [ ! -x "$DPID_BIN" ]; then', body.index("DPID_CONFIG="))
+        dpi_end = body.index('    if [ "$DPID_LAUNCHER" != "$DPID_BIN" ]; then', dpi)
+        assert not list(run.glob("*.pid"))
+        shell("-c", 'log(){ echo "$*" >> "$LOG"; }\n'
+              + body[body.index("check_pause()"):body.index("_he_loaded=0")]
+              + body[recovery:end] + body[start:after] + "\n" + body[migrate:migrated]
+              + '\nDPID_BIN="$HNC_DIR/bin/hnc_dpid"\nDPID_CONFIG="$HNC_DIR/etc/dpi_config.json"\n'
+              + body[dpi:dpi_end] + "\nfi\n", expect=expect)
+
+    def assert_user():
+        assert read(data / "rules.json") == rules, "设备及热点设置变了"
+        assert read(data / "app_limits.json") == apps, "应用限速变了"
+        assert (data / "app_limits.flat").read_text() == app_flat, "应用限速与执行文件不符"
+        assert read(etc / "dpi_config.json") == dpi, "DPI 采集开关或私有字段变了"
+        assert read(etc / "dpi_rules.d/99-user-custom.json") == custom, "DPI 自定义条目变了"
+        assert read(etc / "dpi_rules.d/_auto_expanded.json") == learned, "本机学习条目变了"
+        assert read(data / "remote_tokens.json") == tokens, "本机令牌变了"
+        assert (data / "rules.json").stat().st_mode & 0o777 == 0o600
+        assert f"updateJson={DEV}\n" in (live / "module.prop").read_text(), "管理器订阅地址变了"
+
+    def version(want):
+        assert (data / "runtime_version").read_text().strip() == want
+        assert f"versionCode={want}\n" in (home / "module.prop").read_text()
+        for name in (".hnc-sync-v1", ".rollback-runtime", "data/.hnc-restore-v1"):
+            assert not (home / name).exists(), f"遗留事务 {name}"
+
+    assert package(live, None) == OLD
+    install(live)
+    channel("dev")
+    boot()
+    version(OLD)
+    assert (home / "bin/awk").readlink() == Path(".hnc_mc")
+    rules = read(data / "rules.json")
+    rules.update({"hotspot_ssid": "fixture", "hotspot_pass": "private-test-only", "auth_required": True,
+                  "remote_enabled": False, "devices": {
+        MAC: {"limit_enabled": True, "mark_id": 3, "down_mbps": 11.25, "up_mbps": 1.5},
+        APP_MAC: {"limit_enabled": False, "mark_id": 4}
+    }})
+    apps = {"version": 1, "items": [{"mac": APP_MAC, "app_id": "video", "down_mbps": 1.75}]}
+    app_flat = f"{APP_MAC} video 1.75\n"
+    dpi = {"disable_capture": True, "snaplen": 2048, "future": {"iface": "nested"}}
+    custom = {"rules": [{"id": "custom", "category": "social", "suffixes": ["my.example"]}]}
+    learned = {"rules": [{"id": "learned", "category": "video", "suffixes": ["learned.example"]}]}
+    tokens = {"token": "fixture-only"}
+    put(data / "rules.json", rules)
+    put(data / "app_limits.json", apps)
+    write(data / "app_limits.flat", app_flat)
+    put(data / "remote_tokens.json", tokens)
+    put(etc / "dpi_config.json", dpi)
+    put(etc / "dpi_rules.d/99-user-custom.json", custom)
+    put(etc / "dpi_rules.d/_auto_expanded.json", learned)
+    shell(live / "bin/dpi_rules_sync.sh", live / "data/dpi_rules.d", etc / "dpi_rules.d", live / "module.prop")
+    put(etc / "dpi_rules.d/97-online-update.json", custom)
+    write(etc / "dpi_rules_online.version", "rules-v6.1.1\n")
+    assert_user()
+    baseline = snapshot(home)
+    print(f"PASS v6.1.1 老安装树 {len(baseline)} 项，官方 Dev、自定义设备、应用和 DPI 配置")
+
+    new = package(stage, binary)
+    assert new != OLD
+    install(stage, expect=1, HNC_ABI_OVERRIDE="armeabi-v7a")
+    verify_tree(home, baseline)
+    assert_user()
+    # 安装器先暂存，再在模拟重启时提升为当前模块。
+    install(stage)
+    assert f"updateJson={DEV}\n" in (stage / "module.prop").read_text()
+    (live / "update").touch()
+    shell(live / "bin/hnc_rollback.sh", "snapshot", live, home)
+    version(OLD)
+    assert not (data / "rollback.observing").exists()
+    assert_user()
+    (live / "update").unlink()
+    live.rename(tmp / "old")
+    stage.rename(live)
+    channel("status")
+    print(f"PASS ABI 错误中止，重新安装 {new} 沿用 Dev，重启前未发布")
+
+    with (run / "httpd.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        boot(75)
+        service(75)
+        assert os.fstat(lock.fileno()).st_ino == (run / "httpd.lock").stat().st_ino
+    version(OLD)
+    verify_tree(home, baseline)
+    assert_user()
+    print("PASS 活动实例锁阻止两个启动入口过早切换")
+
+    write(shims / "mv", """#!/bin/sh
+if [ "$1" = "-f" ] && [ "$3" = "$HNC_DIR/module.prop" ] && [ ! -e "$HNC_DIR/injected" ]; then
+    echo "$2" > "$HNC_DIR/injected"
+    exit 1
+fi
+exec /bin/mv "$@"
+""", 0o755)
+    boot(74)
+    assert ".hnc-sync-v1/n." in (home / "injected").read_text()
+    (shims / "mv").unlink()
+    version(OLD)
+    verify_tree(home, baseline)
+    assert_user()
+    assert (etc / "dpi_rules.d/97-online-update.json").exists()
+    print("PASS 发布 module.prop 时故障，撤回已替换文件，旧版和设置完整")
+
+    boot()
+    version(new)
+    prev = home / ".prev"
+    verify_tree(prev, baseline)
+    assert (prev / "version").read_text().strip() == OLD
+    assert (prev / "data_cfg/manifest.sha256").is_file()
+    assert not (prev / "data_cfg/remote_tokens.json").exists()
+    assert "private-test-only" not in (prev / "data_cfg/rules.json").read_text()
+    assert_user()
+    assert (data / "rollback.observing").exists()
+    print("PASS 重试升级，原生配置助手制作脱敏快照，实际目录和版本一致")
+
+    write(data / "hnc.paused", "1\n")
+    service()
+    assert (etc / "dpi_rules.d/97-online-update.json").exists()
+    (data / "hnc.paused").unlink()
+    service()
+    assert not (etc / "dpi_rules.d/97-online-update.json").exists()
+    assert not (etc / "dpi_rules_online.version").exists()
+    assert (etc / ".rules_sync_module_version").read_text().strip() == new
+    installed = snapshot(home)
+    assert installed != baseline
+    inode = (home / HTTPD).stat().st_ino
+    service()
+    verify_tree(home, installed)
+    assert inode == (home / HTTPD).stat().st_ino
+    version(new)
+    assert_user()
+    print("PASS 暂停、恢复和服务重入不覆盖自定义文件，旧版在线规则按约定失效")
+
+    # 候选版已保存不同规则。退回后应恢复原配置，保留凭据当下值。
+    put(data / "rules.json", dict(rules, devices={}, hotspot_pass="changed-test-only"))
+    put(data / "app_limits.json", {"version": 1, "items": []})
+    write(data / "app_limits.flat", "")
+    tokens = {"token": "updated-fixture-only"}
+    put(data / "remote_tokens.json", tokens)
+
+    def observe_failure():
+        for attempt in range(1, 7):
+            assert not list(run.glob("*.pid"))
+            shell(live / "bin/hnc_rollback.sh", "observe", home, expect=9 if attempt == 6 else 0)
+            if attempt < 6:
+                version(new)
+                assert (data / "rollback.failstreak").read_text().strip() == str(attempt)
+        version(OLD)
+        verify_tree(home, baseline)
+        result = read(data / "rollback.json")
+        assert result["from"] == new and result["to"] == OLD and result["action"] == "rolled_back", result
+        assert (data / "rollback.pinned").read_text().strip() == new
+
+    observe_failure()
+    rules["hotspot_pass"] = "changed-test-only"
+    assert_user()
+    print("PASS 模拟六轮启动失败，回滚运行树、设备与应用执行文件，保留当前密钥及令牌")
+
+    boot()
+    service()
+    version(OLD)
+    verify_tree(home, baseline)
+    assert_user()
+    channel("status")
+    assert "skip etc/ DPI rules sync" in (logs / "service.log").read_text()
+    print("PASS 钉住后再次引导与服务重入仍运行 v6.1.1，保留 Dev 和 DPI 开关")
+
+    # 钉住时继续使用旧版，用户在此期间收紧设备和应用限速。
+    rules["devices"][MAC]["down_mbps"] = 4.75
+    apps["items"][0]["down_mbps"] = 0.75
+    app_flat = f"{APP_MAC} video 0.75\n"
+    put(data / "rules.json", rules)
+    put(data / "app_limits.json", apps)
+    write(data / "app_limits.flat", app_flat)
+    assert_user()
+    service()
+    assert_user()
+    assert read(prev / "data_cfg/rules.json")["devices"][MAC]["down_mbps"] == 11.25
+    print("PASS 用户在钉住的旧版修改限速后，服务重入保留且未修改旧快照")
+    # 不改变本机真实版本，只在临时目录注入后续测试包。
+    assert package(stage, binary) == new
+    prop = stage / "module.prop"
+    write(prop, prop.read_text().replace(f"versionCode={new}\n", f"versionCode={int(new)+1}\n"), 0o644)
+    new = str(int(new) + 1)
+    install(stage)
+    live.rename(tmp / "bad")
+    stage.rename(live)
+
+    # 仅凭版号相同不能确认已退回稳定版。以下条件均不得用疑似新配置替换旧快照。
+    rollback = live / "bin/hnc_rollback.sh"
+    manifest = prev / "data_cfg/manifest.sha256"
+    original = manifest.read_bytes()
+    for state in ("unpublished", "observing", "mismatched", "skipped", "mixed"):
+        clone = tmp / state
+        shutil.copytree(home, clone, symlinks=True)
+        receipt = clone / "data/rollback.json"
+        if state == "unpublished":
+            (clone / "data/rollback.pinned").unlink()
+            receipt.unlink()
+        elif state == "observing":
+            write(clone / "data/rollback.observing", "100\n")
+        elif state == "mismatched":
+            write(receipt, receipt.read_text().replace(f'"to":"{OLD}"', '"to":"6010000"'))
+        elif state == "skipped":
+            write(receipt, receipt.read_text().replace('restarts=0', 'restarts=0 config_restore=skipped'))
+        else:
+            write(clone / "bin/hnc_watchdog", "unexpected")
+        shell(rollback, "snapshot", live, clone, HNC_RB_DEFER_VERSION="1")
+        assert (clone / ".prev/data_cfg/manifest.sha256").read_bytes() == original, state
+        assert read(clone / ".prev/data_cfg/rules.json")["devices"][MAC]["down_mbps"] == 11.25, state
+        shutil.rmtree(clone)
+    print("PASS 未发布、观察期、回执不符、跳过恢复及混合运行树均不覆盖稳定底包配置")
+
+    def prior_intact():
+        version(OLD)
+        verify_tree(prev, baseline)
+        assert manifest.read_bytes() == original
+        assert not (home / ".prev.tmp").exists()
+        assert (data / "rollback.pinned").read_text().strip() == read(data / "rollback.json")["from"]
+        assert not (data / "rollback.observing").exists()
+
+    write(data / "app_limits.json", '{"items":[')
+    boot(74)
+    prior_intact()
+    (data / "app_limits.json").unlink()
+    service(74)
+    prior_intact()
+    put(data / "app_limits.json", apps)
+    write(shims / "mv", """#!/bin/sh
+if [ "$2" = "$HNC_DIR/.prev.tmp" ] && [ "$3" = "$HNC_DIR/.prev" ]; then
+    touch "$HNC_DIR/failed-refresh"
+    exit 1
+fi
+exec /bin/mv "$@"
+""", 0o755)
+    boot(74)
+    assert (home / "failed-refresh").exists()
+    (shims / "mv").unlink()
+    prior_intact()
+    assert_user()
+    print("PASS 当前配置损坏、原文件丢失或刷新换名失败均保留旧快照、配置及钉住回执")
+
+    # 只中止隔离的换名子进程组，覆盖移走旧目录、恢复旧目录及发布新目录。
+    sys.path.insert(0, str(REPO / "tools"))
+    from test_rollback_config import interrupt_move
+    older = home / ".prev.old"
+    for destination, saved in ((older, older), (prev, prev), (prev, older)):
+        interrupt_move(home, env, destination, "snapshot", live, home, script=rollback, after=True)
+        assert (saved / "data_cfg/manifest.sha256").read_bytes() == original
+        verify_tree(saved, baseline)
+        version(OLD)
+        assert_user()
+    boot()
+    version(new)
+    service()
+    verify_tree(prev, baseline)
+    assert manifest.read_bytes() != original
+    assert read(prev / "data_cfg/rules.json")["devices"][MAC]["down_mbps"] == 4.75
+    assert read(prev / "data_cfg/app_limits.json") == apps
+    assert "changed-test-only" not in (prev / "data_cfg/rules.json").read_text()
+    assert not (home / ".prev.old").exists()
+    assert not (home / ".prev.tmp").exists()
+    assert_user()
+    print("PASS 刷新时三次中断可重试，快照保留已确认的旧运行树并更新脱敏配置")
+
+    # 令新版本写入不同的合法配置，防止未做实际恢复也被误认为保留了旧限速。
+    put(data / "rules.json", dict(rules, devices={}))
+    put(data / "app_limits.json", {"version": 1, "items": []})
+    write(data / "app_limits.flat", "")
+    observe_failure()
+    assert_user()
+    print("PASS 第二次回退保留上一轮用户修改，设备 4.75 Mbps，应用 0.75 Mbps")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or not __debug__:
+        raise SystemExit(__doc__)
+    helper = Path(sys.argv[1]).resolve(strict=True)
+    if not helper.is_file() or not os.access(helper, os.X_OK):
+        raise SystemExit(__doc__)
+    with tempfile.TemporaryDirectory(prefix="hnc-upgrade620-") as scratch:
+        scenario(Path(scratch), helper)

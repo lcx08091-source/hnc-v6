@@ -473,7 +473,8 @@ rb_pack_cfg_snapshot() (
     case "$_pc_rc" in
         0) [ -s "$_pc_dir/manifest.sha256" ] && { [ -s "$_pc_dir/rules.json" ] || [ ! -e "$1/data/rules.json" ]; } &&
                 printf '1\n' > "$1/.prev.tmp/config.version"; return $? ;;
-        127) ;;
+        # 已有稳定版快照时，禁止把不可读或未脱敏的当前配置当作新基准。
+        127) [ "${3:-}" != refresh ] || return 74 ;;
         *) return "$_pc_rc" ;;
     esac
     rb_log "snapshot: helper unavailable, using legacy configuration snapshot"
@@ -654,6 +655,24 @@ rb_recover_pending() {
     return 1
 }
 
+# 只有明确退回稳定版之后才能更新该底包的用户配置。单凭版本号相同
+# 不能区分回退、普通重启和上次同步中断。核对上次回执、钉住版本及核心
+# 文件。仅识别本脚本生成的两种成功回执，跳过配置恢复时仍保留旧快照。
+rb_confirmed_stable_rollback() (
+    [ "$_old_norm" = "$_prev_norm" ] && [ -n "$_new_norm" ] && [ "$_new_norm" != "$_old_norm" ] &&
+        [ ! -e "$_d/rollback.observing" ] && rb_norm_vc "$_pin" && [ "$_rb_vc" -gt 0 ] &&
+        [ "$_rb_vc" != "$_old_norm" ] && [ "$_rb_vc" != "$_new_norm" ] || return 1
+    awk -v prefix="{\"from\":\"$_pin\",\"to\":\"$_old\",\"reason\":\"" '
+        NR == 1 && index($0, prefix) == 1 &&
+        substr($0, length(prefix)+1) ~ /^(failstreak=[0-9]+ restarts=[0-9]+|interrupted config_restore=restored)","at":[0-9]+,"action":"rolled_back"[}]$/ { ok=1 }
+        END { exit !(ok && NR == 1) }
+    ' "$_d/rollback.json" 2>/dev/null || return 1
+    rb_runtime_ok "$_hnc" && [ "$(rb_mod_vc "$_hnc")" = "$_old" ] || return 1
+    for _rs_file in bin/hnc_watchdog daemon/hnc_httpd/hnc_httpd webroot/index.html module.prop; do
+        cmp -s "$_hnc/$_rs_file" "$_prev/$_rs_file" || return 1
+    done
+)
+
 rb_snapshot() {
     rb_safe_home "$2" && rb_readable_dir "$1" && rb_regular_or_absent "$1/module.prop" || { rb_log "snapshot: unsafe paths"; return 74; }
     rb_take_runtime_lock "$2" || { rb_log "snapshot: upgrade lock busy, defer startup"; return 75; }
@@ -712,6 +731,18 @@ rb_snapshot() {
         if rb_runtime_ok "$_prev" \
            && rb_is_stable_vc "$_prev_ver" \
            && { [ -f "$_d/rollback.observing" ] || rb_is_prerelease_vc "$_old" || { [ -n "$_prev_norm" ] && [ "$_old_norm" = "$_prev_norm" ]; }; }; then
+            if rb_confirmed_stable_rollback; then
+                # 用户可能在退回稳定版后改过限速与安全设置。复用稳定底包，
+                # 只重采配置；整组换名之前保留旧快照、钉住状态和回滚回执。
+                rb_pack_snapshot refresh || {
+                    _pack_rc=$?
+                    rb_log "snapshot: stable configuration refresh failed rc=$_pack_rc; keeping pin, defer upgrade"
+                    rb_clear_snapshot "$_tmp" || return 74
+                    [ "$_pack_rc" != 75 ] || return 75
+                    return 74
+                }
+                rb_log "snapshot: refreshed configuration after rollback to v$_old"
+            fi
             rb_log "snapshot: preserve golden stable .prev (vc=$_prev_norm) across v$_old -> v$_new"
             rm -f "$_d/rollback.pinned" "$_d/rollback.json" "$_d/rollback.ack" 2>/dev/null || true
             echo 0 > "$_d/rollback.failstreak" 2>/dev/null || true
@@ -945,8 +976,16 @@ rb_stage_runtime() {
 rb_pack_snapshot() (
     umask 077
     rb_clear_snapshot "$_bak" || return 74
-    rb_stage_runtime "$_hnc" "$_tmp" snapshot || return 1
-    rb_pack_cfg_snapshot "$_hnc" "$_moddir" || return $?
+    _ps_src=$_hnc
+    if [ "${1:-}" = refresh ]; then _ps_src=$_prev; fi
+    rb_stage_runtime "$_ps_src" "$_tmp" snapshot || return 1
+    rb_pack_cfg_snapshot "$_hnc" "$_moddir" "${1:-}" || return $?
+    if [ "${1:-}" = refresh ]; then
+        # 清空规则会留下有效的空列表。曾存在的文件消失不能当作用户清空。
+        for _ps_cfg in rules.json app_limits.json; do
+            [ ! -f "$_prev/data_cfg/$_ps_cfg" ] || [ -s "$_tmp/data_cfg/$_ps_cfg" ] || return 74
+        done
+    fi
     printf '%s\n' "$_old" > "$_tmp/version" || return 1
     if [ -d "$_prev" ]; then
         rb_move "$_prev" "$_bak" || return 1
