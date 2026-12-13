@@ -236,7 +236,7 @@ var specs = map[string]Def{
 	"hnc_httpd": {Self: true, Key: "httpd"},
 	"hotspotd":  {PIDFiles: []string{"hotspotd.pid"}, Key: "hotspotd", ScanKey: "bin/hotspotd"},
 	"hnc_dpid":  {PIDFiles: []string{"dpid.child.pid", "dpid.pid"}, Key: "dpid", ScanKey: "bin/hnc_dpid -config"},
-	// dpid 守护 = C hnc_launcher(v5.33 起唯一一种; 它和 service.sh 都写 dpid_guard.pid,
+	// dpid 守护 = C hnc_launcher(v5.33 起唯一一种; 由它持锁写 dpid_guard.pid,
 	// 看门狗拉起时写 launcher.pid)。原来按 shell guard 的名字认, C launcher 一直认不出。
 	"dpid_guard": {PIDFiles: []string{"dpid_guard.pid", "launcher.pid"}, Key: "hnc_launcher", ScanKey: "bin/hnc_launcher"},
 	"watchdog":   {PIDFiles: []string{"watchdog.pid"}, Key: "watchdog", ScanKey: "hnc_watchdog"},

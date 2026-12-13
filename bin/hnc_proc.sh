@@ -64,17 +64,19 @@ pid_matches() {
 # pidfile_pid_matches <pidfile> <关键字>: pidfile 里的 pid 活着且 cmdline 对得上。
 # pidfile 缺失 / 空 / pid 被复用成别的进程 → false。
 pidfile_pid_matches() {
-    local _hp_pf _hp_pid
-    _hp_pf="$1"
-    [ -n "$_hp_pf" ] && [ -f "$_hp_pf" ] || return 1
-    _hp_pid="$(cat "$_hp_pf" 2>/dev/null | tr -d ' \r\n')"
-    pid_matches "$_hp_pid" "$2"
+    pidfile_live_pid "$1" "$2" >/dev/null
 }
 
-# pidfile_live_pid <pidfile> <关键字>: pidfile_pid_matches 为真时打印该 pid(否则无输出、返回 1)。
+# 只返回本次核验的 PID。二次打开同名路径可能返回下一代的未检查记录。
 pidfile_live_pid() {
-    pidfile_pid_matches "$1" "$2" || return 1
-    cat "$1" 2>/dev/null | tr -d ' \r\n'
+    local _hp_file _hp_checked
+    _hp_file="$1"
+    [ -f "$_hp_file" ] && [ ! -L "$_hp_file" ] || return 1
+    _hp_checked=$(head -c 32 < "$_hp_file" 2>/dev/null) || return 1
+    _hp_checked="${_hp_checked%"${_HNC_PROC_CR:-}"}"
+    case "$_hp_checked" in ''|0*|*[!0-9]*) return 1 ;; esac
+    [ "${#_hp_checked}" -le 10 ] && pid_matches "$_hp_checked" "$2" || return 1
+    printf '%s\n' "$_hp_checked"
 }
 
 # hnc_protect_daemon <pid> [oom_score_adj]:
