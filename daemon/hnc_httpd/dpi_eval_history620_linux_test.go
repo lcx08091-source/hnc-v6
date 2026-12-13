@@ -205,3 +205,86 @@ func TestEvalHistory620Cache(t *testing.T) {
 	}
 	eval620Check(t, eval620Request(a, false), "empty", 0, "available", 1)
 }
+
+func TestEvalHistory620Generation(t *testing.T) {
+	dir := evalDir(t)
+	now := time.Now().Add(-time.Minute)
+	eval620Seed(t, dir, now)
+	label, _ := eval620Paths(dir, now)
+	var h evalHistory
+	present, ok := h.scan(label, maxLabelSampleBytes, func(line []byte) bool {
+		next := label + ".new"
+		if err := os.WriteFile(next, append(append([]byte(nil), line...), '\n'), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(next, label); err != nil {
+			t.Fatal(err)
+		}
+		return true
+	})
+	if !present || ok || h.reason != "changed" {
+		t.Fatalf("读取中同长度换代必须放弃旧条目 present=%t ok=%t reason=%s", present, ok, h.reason)
+	}
+	primary := filepath.Join(selfStudioDir(dir), filepath.Base(label))
+	if err := os.WriteFile(primary, []byte("{\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	eval620Check(t, eval620Request(dir, true), "unavailable", 0, "available", 1)
+	if err := os.Remove(primary); err != nil {
+		t.Fatal(err)
+	}
+	eval620Check(t, eval620Request(dir, false), "available", 1, "available", 1)
+}
+
+func TestEvalHistory620Busy(t *testing.T) {
+	dir := evalDir(t)
+	now := time.Now().Add(-time.Minute)
+	eval620Seed(t, dir, now)
+	eval620Check(t, eval620Request(dir, true), "available", 1, "available", 1)
+	path, _ := eval620Paths(dir, now)
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	eval620Check(t, eval620Request(dir, true), "unavailable", 0, "available", 1)
+	eval620Check(t, eval620Request(dir, false), "unavailable", 0, "available", 1)
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	eval620Check(t, eval620Request(dir, false), "available", 1, "available", 1)
+}
+
+func TestEvalHistory620Clock(t *testing.T) {
+	dir := evalDir(t)
+	at := time.Date(2026, 6, 1, 14, 30, 0, 0, time.Local)
+	eval620Seed(t, dir, at)
+	if r := evalCompute(dir, 1, at); r.HistoryStatus != "available" || r.Samples != 1 {
+		t.Fatal("首次评估未取得样本")
+	}
+	for _, disk := range []bool{false, true} {
+		if disk {
+			dpiEvalCache.Store(dpiEvalResult{})
+		}
+		r := evalGet(dir, 1, false, at.Add(time.Minute))
+		if r.GeneratedAt != at.Unix() || r.Samples != 1 {
+			t.Errorf("健康缓存未复用 disk=%t", disk)
+		}
+	}
+	later := at.Add(dpiEvalCacheTTL + time.Second)
+	if r := evalGet(dir, 1, false, later); r.GeneratedAt != later.Unix() {
+		t.Errorf("过期结果被复用 %d", r.GeneratedAt)
+	}
+	if r := evalGet(dir, 1, false, at.Add(-time.Minute)); r.Samples != 0 || r.HistoryStatus != "empty" {
+		t.Errorf("时钟回退后复用未来的结果 %d", r.Samples)
+	}
+	if err := os.Remove(filepath.Join(dir, "run", "self_capture.enabled")); err != nil {
+		t.Fatal(err)
+	}
+	if r := evalGet(dir, 1, false, later); r.Enabled || r.Samples != 0 {
+		t.Error("开关关闭后仍复用已开启的快照")
+	}
+}

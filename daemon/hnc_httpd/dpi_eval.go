@@ -912,6 +912,9 @@ func evalCompute(hncDir string, days int, now time.Time) dpiEvalResult {
 	tag := evalSourceTag(hncDir, days, now)
 	r := evalDPI(hncDir, days, now)
 	if tag == "" || !r.ready(days, now) || tag != evalSourceTag(hncDir, days, now) {
+		// 锁忙或临时权限失败并不一定改变文件身份。清除当前代次的可用标记，
+		// 下次应重试读取，不得立即回到出错前的同代磁盘缓存。
+		dpiEvalCache.Store(dpiEvalResult{source: tag})
 		return r
 	}
 	r.source = tag
@@ -930,8 +933,11 @@ func evalGet(hncDir string, days int, refresh bool, now time.Time) dpiEvalResult
 	if !refresh && selfFGEnabled(hncDir) {
 		if tag := evalSourceTag(hncDir, days, now); tag != "" {
 			cached, _ := dpiEvalCache.Load().(dpiEvalResult)
-			if cached.source == tag && cached.ready(days, now) {
-				return cached
+			if cached.source == tag {
+				if cached.ready(days, now) {
+					return cached
+				}
+				return evalCompute(hncDir, days, now)
 			}
 			for _, p := range []string{dpiEvalPath(hncDir), filepath.Join(hncDir, "run", "dpi_eval.json")} {
 				raw, err := readEvalFile(p, 4<<20)
