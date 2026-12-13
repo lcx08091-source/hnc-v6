@@ -410,6 +410,10 @@ func TestV6UpdateLeash200MBStateMachineAndRules(t *testing.T) {
 	filterStubConn(t, dir)
 	_ = os.WriteFile(filepath.Join(dir, "etc", "dpi_rules.d", "96-system-updates-v6.json"), rb, 0o644)
 	leash := s.v6State().leash
+	// 此用例验证阈值状态机。明确提供 TC 和双栈标记回执，另有失败与真内核回归。
+	leash.applyDataplaneFn = func(string, uint32, int) error { return nil }
+	leash.removeNativeFn = func(string, uint32) error { return nil }
+	leash.mangleApplyFn = func(bool, string) error { return nil }
 	leash.mu.Lock()
 	leash.reloadRuleSuffixesLocked()
 	leash.mu.Unlock()
