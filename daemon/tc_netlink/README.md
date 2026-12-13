@@ -1,152 +1,31 @@
-# hnc_tc_ingress — raw-rtnetlink tc ingress+mirred installer
+# hnc_tc_ingress
 
-Single-binary ARM64 Android tool that installs a `clsact` qdisc plus a
-`matchall` + `mirred egress redirect` filter on a given interface, **talking
-directly to the kernel rtnetlink socket**. It never execs `/system/bin/tc`.
+Android 热点入口的原生 rtnetlink 工具，支持 arm64 与 armeabi-v7a。默认将热点上行重定向到 IFB。仅在系统允许读取及创建对应过滤器时使用。WebUI 由网络控制器选择路径，用户无需手工执行。
 
-This is the HNC v5.0 "direction B" fix for the ColorOS-16 boot-time race in
-which the ROM's customised `/system/bin/tc` binary pre-rejects the `ingress`
-keyword for 30–45 s after `wlan2` comes UP. The kernel itself always accepts
-the message, so bypassing the ROM's `tc` gives us a clean install at T+0.
+## 操作和所有权
 
----
+- `<iface> <ifb_iface> [prio]` 添加 matchall 重定向，默认优先级 2，优先级 1 留给 HNC 的 clsact 程序。
+- `del <iface> [prio]` 只删除本工具标记的重定向。
+- `police <iface> <rate> [prio] [all|ip|ipv6|dual] [src_ip]` 添加限速。速率可用整数 kbit 或 mbit，范围 64 kbit/s 到 10 Gbit/s。无单位沿用字节每秒。dual 使用相邻两个优先级，不能同时指定单个来源地址。
+- `police-del <iface> <prio> [all|ip|ipv6|dual]` 只删除本工具标记的 police 动作。此 CLI 不接管脚本或 Go 安装的规则。
 
-## What it does
+控制器创建 clsact 时可复用已有队列。过滤器采用排他创建及 action cookie，核对网卡、链、协议、优先级、动作和目标。重复的相同目标幂等。外部过滤器、旧版无标记规则和其他目标都保留，返回冲突。删除前读取具体 handle，删除后再读一次。双栈第二步失败时仅补偿本次新建的 IPv4 规则。u32 的空哈希表可能由内核保留，工具不会为了删除表头而清空整层优先级。
 
-Equivalent to these two shell commands, but via raw netlink only:
+成功只表示读回了匹配的过滤器。是否有真实流量仍需另查计数器。内核拒绝 dump、返回中断或不回显 cookie 时会返回失败，调用方应重新读取线路状态。旧内核若在添加时忽略 cookie，未确认归属的规则须保留并人工核查。不要盲删优先级。
 
-```sh
-tc qdisc  add dev <iface> clsact
-tc filter add dev <iface> ingress prio <prio> protocol all matchall \
-    action mirred egress redirect dev <ifb_iface>
-```
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 验证成功或待移除的规则已不存在 |
+| 1 | 热点接口不存在 |
+| 2 | IFB 不存在 |
+| 3 | 冲突、命令失败或未能核验 |
+| 4 | 参数错误 |
 
-The tool is **idempotent**: running it a second time with the same arguments
-succeeds (kernel returns `EEXIST`, which the tool treats as success).
+## 构建和回归
 
-## Usage
+在本目录执行 `bash ./build.sh arm64` 或 `bash ./build.sh arm`，依赖 ANDROID_NDK。构建脚本同时更新仓库中的打包路径，建议在隔离的构建目录使用。
 
-```
-hnc_tc_ingress <iface> <ifb_iface> [prio]
-```
-
-| Arg         | Meaning                                               |
-|-------------|-------------------------------------------------------|
-| `iface`     | Upstream iface to attach clsact + ingress filter to (e.g. `wlan2`) |
-| `ifb_iface` | IFB redirect target (e.g. `ifb0`) — must already exist and be UP |
-| `prio`      | Filter priority, integer in `[1..65535]`. Default `1`. |
-
-**Preconditions the caller must satisfy:**
-
-- `iface` exists (the tool does not wait for it).
-- `ifb_iface` exists and is UP (`ip link add ifb0 type ifb; ip link set ifb0 up` upstream).
-- The caller runs as root (or has `CAP_NET_ADMIN`).
-
-Example:
-
-```sh
-hnc_tc_ingress wlan2 ifb0         # prio defaults to 1
-hnc_tc_ingress wlan2 ifb0 1
-hnc_tc_ingress wlan2 ifb0 49151   # explicit prio
-```
-
-## Return codes
-
-| RC | Meaning                                                       |
-|----|---------------------------------------------------------------|
-| 0  | Installed OK, or already present (idempotent `EEXIST`)        |
-| 1  | `iface` not found (`if_nametoindex` == 0)                     |
-| 2  | `ifb_iface` not found                                         |
-| 3  | Netlink error — kernel rejection (`EPERM`, `EINVAL`, `EOPNOTSUPP`, …) or I/O failure |
-| 4  | CLI / usage error (bad argc, bad prio value)                  |
-
-`stdout` is deliberately left empty so callers can capture it without noise.
-`stderr` carries a single log line per operation (prefixed `hnc_tc_ingress:`)
-and a kernel-error string on RC 3.
-
-## Build
-
-Requires Android NDK r25 or later (tested with r27c).
-
-```sh
-export ANDROID_NDK=/path/to/android-ndk-r27c
-bash build.sh              # → out/arm64/hnc_tc_ingress
-bash build.sh arm64        # same
-bash build.sh arm          # 32-bit ARM
-bash build.sh x86_64       # Android x86_64 emulator
-bash build.sh host         # Linux x86_64, for dev / debug
-```
-
-Expected output of the arm64 build:
-
-```
-out/arm64/hnc_tc_ingress: ELF 64-bit LSB pie executable, ARM aarch64, ...,
-                          dynamically linked, interpreter /system/bin/linker64, stripped
-```
-
-Size: roughly 8 KB stripped. The binary dynamically links against bionic
-(`libc.so`, `libdl.so`) via the Android linker — this is the blessed
-portability path on Android; fully-static linking against bionic is not
-supported.
-
-## Design notes
-
-**Wire-format fidelity.** The tool's outgoing netlink bytes are byte-for-byte
-identical to what iproute2's `tc` produces for the equivalent commands. This
-was verified with `strace -x -e sendto,sendmsg` by running both `tc` and this
-tool and diffing the payloads (only the random `nlmsg_seq` field differs).
-Because the wire format is identical, any kernel that accepts iproute2 `tc`
-will accept this tool.
-
-**Idempotency.** The request uses `NLM_F_CREATE | NLM_F_EXCL`, so the kernel
-returns `-EEXIST` if the qdisc or filter is already present at the given
-`(parent, prio)` tuple. The ACK path converts `-EEXIST` to success. We never
-issue a `DEL`; callers that need to replace a filter should `tc filter del`
-first (the existing HNC `tc_manager.sh` already does this).
-
-**Parent constant.** `tcm_parent = 0xFFFFFFF2` is `TC_H_CLSACT |
-TC_H_MIN_INGRESS` and is the exact value iproute2 emits for the
-`dev <iface> ingress` short-hand. Handle for the clsact qdisc itself is
-`0xFFFF0000` (major 0xFFFF, minor 0), matching iproute2.
-
-**`tcm_info` byte order.** The lower 16 bits hold the L2 protocol in
-**network byte order**, because the kernel compares this value directly
-against `htons(ETH_P_ALL)` when routing the filter to a classifier chain.
-The upper 16 bits are the priority as a plain integer. We build this as
-`TC_H_MAKE((uint32_t)prio << 16, htons(ETH_P_ALL))`.
-
-**No external dependencies.** Pure libc + Linux uapi headers. No libnl, no
-libmnl, no libbpf. Three tiny helpers (`addattr_l`, `addattr_nest`,
-`addattr_nest_end`) handle all the nlattr plumbing; they are patterned after
-iproute2's `lib/libnetlink.c` (GPL-2.0).
-
-## Limitations
-
-- **No hardware-offload flags.** `TCA_MATCHALL_FLAGS` (`skip_hw`, `skip_sw`)
-  is not emitted. For software-path redirect to IFB this is irrelevant; if
-  a future HNC use-case needs it, add one more `addattr_l` before the
-  `nest_end` calls.
-- **Single action.** Only one `mirred egress redirect` action is installed
-  (action index 1). Multi-action chains would need another `addattr_nest`
-  loop — not currently needed by HNC.
-- **No delete path.** Add-only. `tc filter del` remains the caller's job.
-- **No `NETLINK_EXT_ACK`.** We don't opt into extended ACK, so on modern
-  kernels we miss the "why exactly was this rejected" string. The numeric
-  errno and `strerror()` are usually enough for debugging.
-- **Kernel floor.** Requires kernel ≥ 4.5 (when `clsact` was introduced).
-  HNC's target device (Linux 6.6.102) is far above this. Older kernels
-  would need the legacy `ingress` qdisc path (`parent ffff:`), which is
-  intentionally not implemented here — `tc_manager.sh` already has that
-  fallback in its shell path.
-
-## Files
-
-| File               | Purpose                                        |
-|--------------------|------------------------------------------------|
-| `hnc_tc_ingress.c` | Single-file C source (~530 lines with docs)    |
-| `build.sh`         | NDK cross-compile driver (arm64/arm/x86_64/host) |
-| `README.md`        | This file                                      |
-| `test_cases.md`    | Manual test matrix + expected output          |
+在仓库根的隔离 Linux 来宾内执行 `bash ./test/sim/run_ingress_ownership.sh`。脚本使用独立网络命名空间，缺少工具时返回 77。需要 iproute2、unshare、C 编译器及创建虚拟网络的权限，内核需支持 clsact、IFB、dummy、u32、matchall、mirred、police 与 gact。也可将同源宿主编译的 Linux 二进制路径作为第一个参数。此测试不在手机运行。
 
 ## License
 

@@ -6,7 +6,7 @@
  * ---------------------
  * 1. Primary IFB steering path (decoupled from prio 1 clsact BPF):
  *        tc qdisc  add dev <iface> clsact
- *        tc filter replace dev <iface> ingress prio <prio> protocol all matchall \
+ *        tc filter add dev <iface> ingress prio <prio> protocol all matchall \
  *            action mirred egress redirect dev <ifb_iface>
  *    Default <prio> is 2 so prio 1 remains exclusively reserved for `hnc_clsact.o`
  *    (which marks packets in skb->mark[23:16] and returns TC_ACT_UNSPEC).
@@ -23,7 +23,7 @@
  *     hnc_tc_ingress <iface> <ifb_iface> [prio]
  *
  * Return codes:
- *     0   installed OK, or already present (idempotent EEXIST)
+ *     0   installed OK, or verified identical HNC rule
  *     1   iface not found           (if_nametoindex == 0)
  *     2   ifb_iface not found
  *     3   netlink error             (socket/send/recv/kernel errno)
@@ -168,7 +168,7 @@ static int parse_rate_bytes_per_sec(const char *s, uint64_t *out_Bps)
     char *endp = NULL;
     errno = 0;
     unsigned long long val = strtoull(s, &endp, 10);
-    if (errno != 0 || endp == s || val == 0ULL || val > 0xffffffffffffULL)
+    if (errno != 0 || endp == s || val == 0ULL || val > 1250000000ULL)
         return -1;
 
     uint64_t bps_bytes = 0;
@@ -190,8 +190,9 @@ static int parse_rate_bytes_per_sec(const char *s, uint64_t *out_Bps)
         return -1;
     }
 
-    if (bps_bytes == 0ULL)
-        bps_bytes = 1ULL;
+    /* 与 WebUI 的速率范围一致，乘法前先限制无单位的最大输入。 */
+    if (bps_bytes < 8000ULL || bps_bytes > 1250000000ULL)
+        return -1;
     *out_Bps = bps_bytes;
     return 0;
 }
@@ -297,7 +298,12 @@ static int rtnl_open(void)
     }
 
     struct timeval tv = { .tv_sec = RTNL_RECV_TIMEOUT_S, .tv_usec = 0 };
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) {
+        LOGE("netlink timeout: %s", strerror(errno));
+        close(fd);
+        return -1;
+    }
 
     if (g_seq == 0) {
         g_seq = (uint32_t)time(NULL) ^ ((uint32_t)getpid() << 16);
@@ -350,6 +356,9 @@ static int rtnl_send_ack(int fd, struct nlmsghdr *n, const char *what, int ignor
             return -EIO;
         }
 
+        if ((msg.msg_flags & MSG_TRUNC) || msg.msg_namelen != (socklen_t)sizeof(sa) ||
+            sa.nl_pid != 0 || sa.nl_family != AF_NETLINK)
+            return -EBADMSG;
         size_t rem = (size_t)len;
         for (size_t off = 0; rem >= sizeof(struct nlmsghdr); ) {
             struct nlmsghdr h;
@@ -372,9 +381,9 @@ static int rtnl_send_ack(int fd, struct nlmsghdr *n, const char *what, int ignor
                 }
                 struct nlmsgerr err;
                 memcpy(&err, buf + msg_off + NLMSG_LENGTH(0), sizeof(err));
-                if (err.error == 0 || err.error == -EEXIST)
+                if (err.error == 0 || (n->nlmsg_type == RTM_NEWQDISC && err.error == -EEXIST))
                     return 0;
-                if (ignore_enoent && (err.error == -ENOENT || err.error == -EINVAL))
+                if (ignore_enoent && err.error == -ENOENT)
                     return 0;
                 LOGE("%s: kernel rejected: %s (errno=%d)",
                      what, strerror(-err.error), -err.error);
@@ -388,6 +397,8 @@ static int rtnl_send_ack(int fd, struct nlmsghdr *n, const char *what, int ignor
     LOGE("%s: exceeded %d unmatched netlink replies", what, RTNL_MAX_RECV_TRIES);
     return -EPROTO;
 }
+
+#include "filter_owner.h"
 
 /* ── Build & send: RTM_NEWQDISC clsact ───────────────────────────────── */
 
@@ -426,7 +437,8 @@ static int append_mirred_action(union nl_tc_req *req, int ifb_ifindex)
     mirred.eaction = TCA_EGRESS_REDIR;
     mirred.ifindex = (uint32_t)ifb_ifindex;
 
-    if (req_addattr_l(req, TCA_ACT_KIND, "mirred", sizeof("mirred")) < 0)
+    if (req_addattr_l(req, TCA_ACT_KIND, "mirred", sizeof("mirred")) < 0 ||
+        req_addattr_l(req, HNC_ACT_COOKIE, redirect_cookie, sizeof(redirect_cookie)) < 0)
         return -errno;
 
     size_t act_opts = req_nest_begin(req, TCA_ACT_OPTIONS | NLA_F_NESTED);
@@ -444,12 +456,21 @@ static int install_matchall_filter(int fd,
                                    int prio,
                                    const char *iface, const char *ifb_iface)
 {
+    struct hnc_filter observed;
+    int rc = lookup_filter(fd, iface_ifindex, prio, ETH_P_ALL, 0, &observed);
+    if (rc < 0 || (observed.handle && observed.target != (uint32_t)ifb_ifindex)) {
+        LOGE("cannot claim ingress pref %d on %s (%d)", prio, iface, rc);
+        return rc < 0 ? rc : -EEXIST;
+    }
+    if (observed.handle)
+        return 0;
+
     union nl_tc_req req;
     memset(&req, 0, sizeof(req));
 
     req.m.n.nlmsg_len   = NLMSG_LENGTH(sizeof(struct tcmsg));
     req.m.n.nlmsg_type  = RTM_NEWTFILTER;
-    req.m.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_REPLACE | NLM_F_ACK;
+    req.m.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK;
 
     req.m.t.tcm_family  = AF_UNSPEC;
     req.m.t.tcm_ifindex = iface_ifindex;
@@ -468,7 +489,7 @@ static int install_matchall_filter(int fd,
     if (!options || !ma_act || !act_1)
         return -EMSGSIZE;
 
-    int rc = append_mirred_action(&req, ifb_ifindex);
+    rc = append_mirred_action(&req, ifb_ifindex);
     if (rc < 0) {
         LOGE("matchall: append_mirred_action: %s", strerror(-rc));
         return rc;
@@ -478,7 +499,14 @@ static int install_matchall_filter(int fd,
     req_nest_end(&req, ma_act);
     req_nest_end(&req, options);
 
-    rc = rtnl_send_ack(fd, &req.m.n, "matchall+mirred filter replace", 0);
+    rc = rtnl_send_ack(fd, &req.m.n, "matchall+mirred filter add", 0);
+    if (rc < 0)
+        return rc;
+    rc = lookup_filter(fd, iface_ifindex, prio, ETH_P_ALL, 0, &observed);
+    if (rc < 0 || !observed.handle || observed.target != (uint32_t)ifb_ifindex) {
+        LOGE("cannot verify mirred pref %d after install", prio);
+        return rc < 0 ? rc : -EIO;
+    }
     if (rc == 0)
         LOGI("matchall prio %d → %s (ifindex=%d) installed on %s",
              prio, ifb_iface, ifb_ifindex, iface);
@@ -513,7 +541,8 @@ static int append_police_action(union nl_tc_req *req, uint64_t rate_bytes_per_se
                             ? 0xffffffffU
                             : (uint32_t)rate_bytes_per_sec;
 
-    if (req_addattr_l(req, TCA_ACT_KIND, "police", sizeof("police")) < 0)
+    if (req_addattr_l(req, TCA_ACT_KIND, "police", sizeof("police")) < 0 ||
+        req_addattr_l(req, HNC_ACT_COOKIE, police_cookie, sizeof(police_cookie)) < 0)
         return -errno;
 
     size_t act_opts = req_nest_begin(req, TCA_ACT_OPTIONS | NLA_F_NESTED);
@@ -534,16 +563,35 @@ static int append_police_action(union nl_tc_req *req, uint64_t rate_bytes_per_se
     return 0;
 }
 
+static int police_matches(const struct hnc_filter *rule, uint64_t rate,
+                          uint16_t eth_proto, const char *src_ip)
+{
+    if (!rule->handle || rule->rate != rate)
+        return 0;
+    if (!src_ip || !*src_ip)
+        return rule->src_len == 0;
+    uint8_t ip[16];
+    int family = eth_proto == ETH_P_IP ? AF_INET : AF_INET6;
+    return rule->src_len == (family == AF_INET ? 4 : 16) &&
+        inet_pton(family, src_ip, ip) == 1 && memcmp(rule->src, ip, rule->src_len) == 0;
+}
+
 static int install_police_one_proto(int fd, int ifindex, int prio,
                                     uint16_t eth_proto, uint64_t rate_Bps,
-                                    const char *src_ip, const char *iface)
+                                    const char *src_ip, const char *iface, int *created)
 {
+    struct hnc_filter observed;
+    int result = lookup_filter(fd, ifindex, prio, eth_proto, 1, &observed);
+    if (result < 0)
+        return result;
+    if (observed.handle)
+        return police_matches(&observed, rate_Bps, eth_proto, src_ip) ? 0 : -EEXIST;
     union nl_tc_req req;
     memset(&req, 0, sizeof(req));
 
     req.m.n.nlmsg_len   = NLMSG_LENGTH(sizeof(struct tcmsg));
     req.m.n.nlmsg_type  = RTM_NEWTFILTER;
-    req.m.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_REPLACE | NLM_F_ACK;
+    req.m.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK;
 
     req.m.t.tcm_family  = AF_UNSPEC;
     req.m.t.tcm_ifindex = ifindex;
@@ -637,8 +685,15 @@ static int install_police_one_proto(int fd, int ifindex, int prio,
     if (eff_burst < HNC_POLICE_MIN_BURST)
         eff_burst = HNC_POLICE_MIN_BURST;
 
-    int rc = rtnl_send_ack(fd, &req.m.n, "ingress police filter replace", 0);
+    int rc = rtnl_send_ack(fd, &req.m.n, "ingress police filter add", 0);
     if (rc == 0) {
+        rc = lookup_filter(fd, ifindex, prio, eth_proto, 1, &observed);
+        if (rc < 0 || !police_matches(&observed, rate_Bps, eth_proto, src_ip)) {
+            LOGE("cannot verify police pref %d after install (%d)", prio, rc);
+            return rc < 0 ? rc : -EIO;
+        }
+        if (created)
+            *created = 1;
         LOGI("police prio %d proto=0x%04x rate=%lluB/s burst=%lluB mtu=%u installed on %s",
              prio, (unsigned)eth_proto,
              (unsigned long long)rate_Bps,
@@ -648,8 +703,12 @@ static int install_police_one_proto(int fd, int ifindex, int prio,
     return rc;
 }
 
-static int delete_ingress_filter_prio(int fd, int ifindex, int prio, uint16_t eth_proto)
+static int delete_owned_filter(int fd, int ifindex, int prio, uint16_t eth_proto, int police)
 {
+    struct hnc_filter observed;
+    int rc = lookup_filter(fd, ifindex, prio, eth_proto, police, &observed);
+    if (rc < 0 || !observed.handle)
+        return rc;
     union nl_tc_req req;
     memset(&req, 0, sizeof(req));
 
@@ -660,10 +719,19 @@ static int delete_ingress_filter_prio(int fd, int ifindex, int prio, uint16_t et
     req.m.t.tcm_family  = AF_UNSPEC;
     req.m.t.tcm_ifindex = ifindex;
     req.m.t.tcm_parent  = HNC_TC_H_INGRESS_PARENT;
-    req.m.t.tcm_handle  = 0;
+    req.m.t.tcm_handle  = observed.handle;
+    const char *kind = observed.src_len ? "u32" : "matchall";
+    if (req_addattr_l(&req, TCA_KIND, kind, strlen(kind)+1) < 0)
+        return -errno;
     req.m.t.tcm_info    = TC_H_MAKE((uint32_t)prio << 16, htons(eth_proto));
 
-    return rtnl_send_ack(fd, &req.m.n, "ingress filter delete", 1);
+    rc = rtnl_send_ack(fd, &req.m.n, "ingress filter delete", 1);
+    if (rc < 0)
+        return rc;
+    rc = lookup_filter(fd, ifindex, prio, eth_proto, police, &observed);
+    if (rc < 0)
+        return rc;
+    return observed.handle ? -EBUSY : 0;
 }
 
 /* ── CLI entry point ─────────────────────────────────────────────────── */
@@ -679,14 +747,14 @@ static void usage(const char *argv0)
         "\n"
         "Mirred mode (default prio = %d, yielding prio 1 to clsact BPF):\n"
         "  tc qdisc  add dev <iface> clsact\n"
-        "  tc filter replace dev <iface> ingress prio <prio> protocol all matchall \\\n"
+        "  tc filter add dev <iface> ingress prio <prio> protocol all matchall \\\n"
         "      action mirred egress redirect dev <ifb_iface>\n"
         "\n"
         "Police mode (GRO-safe burst = max(rate_Bps/8, 65536), mtu = 65535, dual-stack):\n"
         "  Installs clsact ingress police filter(s) for ETH_P_ALL or ETH_P_IP + ETH_P_IPV6.\n"
         "\n"
         "Return codes:\n"
-        "  0  OK (or EEXIST, idempotent)\n"
+        "  0  OK (or identical verified HNC rule)\n"
         "  1  iface not found\n"
         "  2  ifb_iface not found\n"
         "  3  netlink error\n"
@@ -723,6 +791,16 @@ static int cmd_police(int argc, char **argv)
         proto_mode = strchr(src_ip, ':') ? "ipv6" : "ip";
     }
 
+    /* 参数全部通过后才允许建 clsact，避免半次非法请求改变系统。 */
+    uint8_t source[16];
+    int dual = strcmp(proto_mode, "dual") == 0;
+    int ip4 = !strcmp(proto_mode, "ip") || !strcmp(proto_mode, "ipv4");
+    int ip6 = !strcmp(proto_mode, "ipv6") || !strcmp(proto_mode, "ip6");
+    if ((!dual && !ip4 && !ip6 && strcmp(proto_mode, "all")) ||
+        (dual && prio == 65535) || (src_ip && (!*src_ip || dual ||
+        inet_pton(ip4 ? AF_INET : AF_INET6, src_ip, source) != 1)))
+        return RC_USAGE;
+
     unsigned iface_idx = if_nametoindex(iface);
     if (iface_idx == 0) {
         LOGE("iface '%s' not found: %s", iface, strerror(errno));
@@ -739,32 +817,20 @@ static int cmd_police(int argc, char **argv)
         return RC_NETLINK_ERROR;
     }
 
-    if (strcmp(proto_mode, "all") == 0) {
-        rc = install_police_one_proto(fd, (int)iface_idx, prio, ETH_P_ALL, rate_Bps, NULL, iface);
-    } else if (strcmp(proto_mode, "ip") == 0 || strcmp(proto_mode, "ipv4") == 0) {
-        rc = install_police_one_proto(fd, (int)iface_idx, prio, ETH_P_IP, rate_Bps, src_ip, iface);
-    } else if (strcmp(proto_mode, "ipv6") == 0 || strcmp(proto_mode, "ip6") == 0) {
-        rc = install_police_one_proto(fd, (int)iface_idx, prio, ETH_P_IPV6, rate_Bps, src_ip, iface);
-    } else if (strcmp(proto_mode, "dual") == 0) {
-        if (src_ip && src_ip[0] != '\0') {
-            close(fd);
-            LOGE("'dual' protocol mode cannot combine with a single-family src_ip");
-            return RC_USAGE;
+    int created = 0;
+    uint16_t first = dual || ip4 ? ETH_P_IP : ip6 ? ETH_P_IPV6 : ETH_P_ALL;
+    rc = install_police_one_proto(fd, (int)iface_idx, prio, first, rate_Bps, src_ip, iface, &created);
+    if (dual && rc == 0) {
+        rc = install_police_one_proto(fd, (int)iface_idx, prio + 1, ETH_P_IPV6, rate_Bps, NULL, iface, NULL);
+        if (rc < 0 && created) {
+            int undo = delete_owned_filter(fd, (int)iface_idx, prio, ETH_P_IP, 1);
+            if (undo < 0)
+                LOGE("police: rollback incomplete (%d)", undo);
         }
-        rc = install_police_one_proto(fd, (int)iface_idx, prio, ETH_P_IP, rate_Bps, NULL, iface);
-        if (rc == 0) {
-            int prio6 = (prio < 65535) ? (prio + 1) : prio;
-            rc = install_police_one_proto(fd, (int)iface_idx, prio6, ETH_P_IPV6, rate_Bps, NULL, iface);
-        }
-    } else {
-        close(fd);
-        LOGE("unknown protocol mode '%s' (expected all|ip|ipv6|dual)", proto_mode);
-        return RC_USAGE;
     }
-
     close(fd);
-    if (rc == -EINVAL)
-        return RC_USAGE;
+    if (rc < 0)
+        LOGE("police: failed to install or verify (%d)", rc);
     return (rc < 0) ? RC_NETLINK_ERROR : RC_OK;
 }
 
@@ -781,6 +847,8 @@ static int cmd_police_del(int argc, char **argv)
         return RC_USAGE;
     }
     const char *proto_mode = (argc >= 5) ? argv[4] : "all";
+    if (!strcmp(proto_mode, "dual") && prio == 65535)
+        return RC_USAGE;
 
     unsigned iface_idx = if_nametoindex(iface);
     if (iface_idx == 0)
@@ -792,15 +860,15 @@ static int cmd_police_del(int argc, char **argv)
 
     int rc = 0;
     if (strcmp(proto_mode, "all") == 0) {
-        rc = delete_ingress_filter_prio(fd, (int)iface_idx, prio, ETH_P_ALL);
+        rc = delete_owned_filter(fd, (int)iface_idx, prio, ETH_P_ALL, 1);
     } else if (strcmp(proto_mode, "ip") == 0 || strcmp(proto_mode, "ipv4") == 0) {
-        rc = delete_ingress_filter_prio(fd, (int)iface_idx, prio, ETH_P_IP);
+        rc = delete_owned_filter(fd, (int)iface_idx, prio, ETH_P_IP, 1);
     } else if (strcmp(proto_mode, "ipv6") == 0 || strcmp(proto_mode, "ip6") == 0) {
-        rc = delete_ingress_filter_prio(fd, (int)iface_idx, prio, ETH_P_IPV6);
+        rc = delete_owned_filter(fd, (int)iface_idx, prio, ETH_P_IPV6, 1);
     } else if (strcmp(proto_mode, "dual") == 0) {
-        rc = delete_ingress_filter_prio(fd, (int)iface_idx, prio, ETH_P_IP);
+        rc = delete_owned_filter(fd, (int)iface_idx, prio, ETH_P_IP, 1);
         int prio6 = (prio < 65535) ? (prio + 1) : prio;
-        int rc6 = delete_ingress_filter_prio(fd, (int)iface_idx, prio6, ETH_P_IPV6);
+        int rc6 = delete_owned_filter(fd, (int)iface_idx, prio6, ETH_P_IPV6, 1);
         if (rc == 0) rc = rc6;
     } else {
         close(fd);
@@ -841,7 +909,7 @@ int main(int argc, char **argv)
         int fd = rtnl_open();
         if (fd < 0)
             return RC_NETLINK_ERROR;
-        int rc = delete_ingress_filter_prio(fd, (int)idx, dprio, ETH_P_ALL);
+        int rc = delete_owned_filter(fd, (int)idx, dprio, ETH_P_ALL, 0);
         close(fd);
         return (rc < 0) ? RC_NETLINK_ERROR : RC_OK;
     }

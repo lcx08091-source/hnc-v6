@@ -1,7 +1,6 @@
-# hnc_tc_ingress — test cases
+# 历史测试记录
 
-This document enumerates the test scenarios. All cases below were run during
-development; the `Status` column is what was observed on this checkout.
+下列输出来自早期开发版本，用于追溯旧行为。v6.2.0 已采用优先级 2、按归属排他创建、精确删除与内核读回。旧的字节比对和 EEXIST 预期不再适用。请使用 [当前隔离验证入口](README.md)，不要在生产设备或宿主网络执行下列历史命令。
 
 Legend:
 - **host** = Linux x86_64 dev box (gcc build, `out/host/hnc_tc_ingress`)
