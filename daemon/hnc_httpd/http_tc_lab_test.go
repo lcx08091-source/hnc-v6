@@ -554,7 +554,7 @@ func TestHTTPTCKernel(t *testing.T) {
 			t.Logf("SQM %s on %s: %s", phase, dev, out)
 			found := false
 			for _, line := range strings.Split(string(out), "\n") {
-				if strings.Contains(line, "parent 1:5 ") && (strings.HasPrefix(line, "qdisc fq_codel ") || strings.HasPrefix(line, "qdisc cake ")) {
+				if strings.Contains(line, "parent 1:5 ") && (strings.HasPrefix(line, "qdisc fq_codel ") || phase == "delay_clear" && strings.HasPrefix(line, "qdisc cake ")) {
 					found = true
 				}
 			}
@@ -593,6 +593,7 @@ func TestHTTPTCKernel(t *testing.T) {
 		}
 	}
 	refreshDevices(live)
+	// 先测 CAKE，再用探测文件模拟只能选择 fq_codel 的内核。
 	// 关闭普通叶子的默认 AQM，不应撤掉用户明确启用的 SQM。
 	aqmPath := filepath.Join(dir, "run", "tc_leaf_aqm")
 	was, readErr := os.ReadFile(aqmPath)
@@ -600,12 +601,27 @@ func TestHTTPTCKernel(t *testing.T) {
 		t.Fatal(readErr)
 	}
 	writeFileT(t, aqmPath, "off\n")
+	capsPath := filepath.Join(dir, "run", "qdisc_caps.json")
+	prevCaps, capsErr := os.ReadFile(capsPath)
+	if capsErr != nil && !os.IsNotExist(capsErr) {
+		t.Fatal(capsErr)
+	}
+	writeFileT(t, capsPath, `{"chosen":"fq_codel","available":["fq_codel"]}`)
+	if a := act("rule_sqm", "enabled", "true"); a.Status != actionStatusVerified || !strings.Contains(a.Detail, "qdisc=fq_codel uplink=fq_codel") {
+		t.Fatal("缺少双向 fq_codel 回执", a)
+	}
+	checkSQM("explicit")
 	act("rule_set", "rate_down", "2mbit", "rate_up", "0")
 	checkSQM("down_only")
 	act("rule_set", "rate_down", "2mbit", "rate_up", "1mbit")
 	checkSQM("limit_restored")
 	act("rule_clear")
 	checkSQM("limit_cleared")
+	if capsErr == nil {
+		writeFileT(t, capsPath, string(prevCaps))
+	} else if e := os.Remove(capsPath); e != nil {
+		t.Fatal(e)
+	}
 	if readErr == nil {
 		writeFileT(t, aqmPath, string(was))
 	} else if err := os.Remove(aqmPath); err != nil {
