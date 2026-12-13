@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,7 +47,9 @@ const (
 // DataplaneTierStatus 暴露给 /api/vector_sync 与 /api/dataplane_verify 的零阻塞实时层级快照。
 // 铁律锁序: arb.mu(先释放) -> DefaultDataplaneActor().Do -> nativeDPLockMu, 严禁持 nativeDPLockMu 调用 Actor.Do!
 type DataplaneTierStatus struct {
-	ActiveTier          string `json:"active_tier"`
+	ActiveTier          string `json:"active_tier"` // 探测能力，不能用作最近一次实际执行结果。
+	ShaperBackend       string `json:"shaper_backend,omitempty"`
+	ShaperStatus        string `json:"shaper_status,omitempty"`
 	SavedForks          uint64 `json:"saved_forks"`
 	LastNetlinkUsec     int64  `json:"last_netlink_usec"`
 	NetlinkOpsTotal     uint64 `json:"netlink_ops_total"`
@@ -78,11 +81,12 @@ type dataplaneProbeSnapshot struct {
 }
 
 type v6ShaperDesiredState struct {
-	iface    string
-	ifidx    int
-	ifbIdx   int
-	downKbps int
-	upKbps   int
+	backend, status string
+	iface           string
+	ifidx           int
+	ifbIdx          int
+	downKbps        int
+	upKbps          int
 }
 
 type v6ExpressDesiredState struct {
@@ -137,6 +141,8 @@ type DataplaneActor struct {
 
 // dpTierHooks 汇总底层探测与执行钩子, 生产环境直连原生 AF_NETLINK / 批处理管道, 单测可局部替换确定性桩。
 type dpTierHooks struct {
+	ownedRoot         func(hncDir, iface string, index int) bool
+	ifbPathReady      func(downIdx, ifbIdx int) bool
 	openSocket        func() (int, error)
 	closeSocket       func(fd int)
 	ifaceIndex        func(iface string) (int, error)
@@ -164,6 +170,8 @@ var (
 
 func defaultDPTierHooks() dpTierHooks {
 	return dpTierHooks{
+		ownedRoot:         ownedHTBRoot,
+		ifbPathReady:      nativeIFBPathReady,
 		openSocket:        openRTNetlinkSocket,
 		closeSocket:       nlCloseSocket,
 		ifaceIndex:        nlIfaceIndexByName,
@@ -562,6 +570,8 @@ func (a *DataplaneActor) publishSnapshotLocked() {
 		ExpressBgCeilKbps:   bgCeil,
 		ExpressUpBgCeilKbps: upBgCeil,
 		UpdateLeashKbps:     leashKbps,
+		ShaperBackend:       a.shaperSpec.backend,
+		ShaperStatus:        a.shaperSpec.status,
 		GlobalDownKbps:      a.shaperSpec.downKbps,
 		GlobalUpKbps:        a.shaperSpec.upKbps,
 		ProbedIface:         a.probeState.iface,
@@ -606,13 +616,13 @@ func (a *DataplaneActor) Status() DataplaneTierStatus {
 const dpTierActiveRecheckInterval = 15 * time.Second
 
 var (
-	dpTierRefreshMu       sync.Mutex
-	dpTierLastSigByDir    = make(map[string]string, 2)
-	dpTierLastProbeAt     = make(map[string]time.Time, 2)
-	dpTierRefreshRunning  bool
-	dpTierRefreshPendDir  string
-	dpTierRefreshPendIfc  string
-	dpTierRefreshWaiters  []chan struct{}
+	dpTierRefreshMu      sync.Mutex
+	dpTierLastSigByDir   = make(map[string]string, 2)
+	dpTierLastProbeAt    = make(map[string]time.Time, 2)
+	dpTierRefreshRunning bool
+	dpTierRefreshPendDir string
+	dpTierRefreshPendIfc string
+	dpTierRefreshWaiters []chan struct{}
 )
 
 func clearDataplaneTierCache(hncDir string) {
@@ -778,7 +788,7 @@ func probeDataplaneTierOnActor(actor *DataplaneActor, hncDir, iface string) stri
 	}
 	hasRTNL, qdiscHasClsact, qdiscHasFQ := h.probeKernel(ifidx)
 	offloadOK := h.offloadControlled(hncDir, iface)
-	clsactOK := qdiscHasClsact || h.clsactPinnedReady(hncDir)
+	clsactOK := qdiscHasClsact && h.clsactPinnedReady(hncDir)
 	schFQOK := qdiscHasFQ || h.schFQSysReady(hncDir)
 
 	selected := DataplaneTierAtomicBatch
@@ -792,6 +802,10 @@ func probeDataplaneTierOnActor(actor *DataplaneActor, hncDir, iface string) stri
 	}
 
 	_ = actor.Do("probe_tier", func(a *DataplaneActor) error {
+		if a.probeState.tier != selected || a.probeState.iface != iface {
+			// 网卡变化或内核能力恢复时，即使限速值不变也要允许重新下发。
+			delete(a.reconcileMap, "shaper:"+hncDir+":"+iface)
+		}
 		a.probeState = dataplaneProbeSnapshot{
 			tier:              selected,
 			iface:             iface,
@@ -845,44 +859,22 @@ func parseOffloadControlledStateContent(raw string) bool {
 	if hasKV {
 		return false
 	}
-	return s != "0" && s != "false"
+	return s == "1" || s == "true" || s == "active"
 }
 
-func defaultCheckOffloadControlled(hncDir, _ string) bool {
-	if hncDir != "" {
-		if og := readOffloadGuard(hncDir); og != nil {
-			if dpJSONBool(og["fallback_active"]) || dpJSONBool(og["fallback"]) {
-				return true
-			}
-			if strings.EqualFold(asString(og["hwnat"]), "detected_no_knob") {
-				return false
-			}
-			if strings.EqualFold(asString(og["offload_state"]), "ACTIVE") && strings.EqualFold(asString(og["mode"]), "off") {
-				return false
-			}
-		}
-		for _, rel := range []string{"run/offload_guard.state", "run/offload_slowpath.active"} {
-			if b, err := os.ReadFile(filepath.Join(hncDir, rel)); err == nil {
-				if parseOffloadControlledStateContent(string(b)) {
-					return true
-				}
-			}
-		}
-		if b, err := os.ReadFile(filepath.Join(hncDir, "run", "qdisc_caps.json")); err == nil && len(b) > 0 {
-			var m map[string]any
-			if json.Unmarshal(b, &m) == nil {
-				if v, ok := m["offload_controlled"].(bool); ok && v {
-					return true
-				}
-			}
-		}
+func defaultCheckOffloadControlled(hncDir, iface string) bool {
+	if hncDir == "" || !isValidHotspotIfaceName(iface) {
+		return false
 	}
-	// Android Tethering BPF 卸载上限 map 存在或软件转发路径未被硬件独占时判定可受控
-	if _, err := os.Stat(dpBPFTetherLimitPath); err == nil {
-		return true
+	if og := readOffloadGuard(hncDir); og != nil {
+		if dev := asString(og["iface"]); dev != "" && dev != iface {
+			return false
+		}
+		return dpJSONBool(og["fallback_active"]) && !strings.EqualFold(asString(og["mode"]), "off")
 	}
-	if b, err := os.ReadFile("/proc/sys/net/ipv4/ip_forward"); err == nil && strings.TrimSpace(string(b)) == "1" {
-		if _, hErr := os.Stat("/proc/mtketh"); hErr != nil {
+	// 仅兼容旧守护进程的明确活动标记。共享 BPF 表存在和 ip_forward 不能证明流量已进入软件队列。
+	for _, rel := range []string{"run/offload_guard.state", "run/offload_slowpath.active"} {
+		if b, err := os.ReadFile(filepath.Join(hncDir, rel)); err == nil && parseOffloadControlledStateContent(string(b)) {
 			return true
 		}
 	}
@@ -890,22 +882,37 @@ func defaultCheckOffloadControlled(hncDir, _ string) bool {
 }
 
 func defaultCheckClsactPinnedReady(hncDir string) bool {
-	if nativeBPFDirPath != "" {
-		for _, name := range []string{"mac_mark_map", "ip_mark_map", "dev_stats_map"} {
-			if _, err := os.Stat(filepath.Join(nativeBPFDirPath, name)); err == nil {
-				return true
-			}
-		}
-	}
 	if hncDir != "" {
 		if b, err := os.ReadFile(filepath.Join(hncDir, "run", "clsact.state")); err == nil {
-			s := strings.ToLower(strings.TrimSpace(string(b)))
-			if strings.Contains(s, "attached") || strings.Contains(s, "active") || s == "1" {
+			switch strings.ToLower(strings.TrimSpace(string(b))) {
+			case "attached", "active", "attached=1", "1":
 				return true
+			default:
+				return false
 			}
 		}
 	}
-	return false
+	if nativeBPFDirPath == "" {
+		return false
+	}
+	for _, name := range []string{"mac_mark_map", "ip_mark_map", "dev_stats_map"} {
+		if _, err := os.Stat(filepath.Join(nativeBPFDirPath, name)); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func nativeIFBPathReady(downIdx, ifbIdx int) bool {
+	if downIdx <= 0 || ifbIdx <= 0 {
+		return false
+	}
+	dev, err := net.InterfaceByIndex(ifbIdx)
+	if err != nil || dev.Name != "ifb0" || dev.Flags&net.FlagUp == 0 {
+		return false
+	}
+	_, redirect := parseIngressPrioLayout(nlDumpIngressFilterSummary(downIdx))
+	return redirect
 }
 
 func defaultCheckSchFQSysReady(hncDir string) bool {
@@ -945,11 +952,19 @@ func defaultCheckSchFQSysReady(hncDir string) bool {
 var errGlobalShaperNeedIFBInit = errors.New("TuneGlobalShaperNative: ifb0 not initialized while uplink shaping requested")
 
 func systemSupportsIFB(hncDir string) bool {
-	ifbSup, ifbKnown := readCapabilityBool(hncDir, "ifb_supported")
-	if ifbKnown {
-		return ifbSup
+	b, err := os.ReadFile(filepath.Join(hncDir, "run", "capabilities.json"))
+	if err != nil {
+		return true
 	}
-	return true
+	var caps struct {
+		IFB    *bool  `json:"ifb_supported"`
+		Uplink *bool  `json:"uplink_supported"`
+		Mode   string `json:"uplink_mode"`
+	}
+	if json.Unmarshal(b, &caps) != nil {
+		return true
+	}
+	return (caps.IFB == nil || *caps.IFB) && (caps.Uplink == nil || *caps.Uplink) && caps.Mode != "police"
 }
 
 // TuneGlobalShaperNative 通过长连接 AF_NETLINK RTM_NEWTCLASS 原地更新下行热点口与 ifb0 的根类 1:1 带宽 (< 0.2ms, 0 子进程)。
@@ -985,7 +1000,6 @@ func resetGlobalShaperOnActor(actor *DataplaneActor, hncDir string) error {
 		}
 		a.trackIfindexLocked(hncDir, iface, downIdx)
 		a.trackIfindexLocked(hncDir, "ifb0", ifbIdx)
-		prevUpHadShaper := a.shaperSpec.upKbps > 0
 
 		unlock, lockErr := h.acquireLock(hncDir, "reset_global_shaper")
 		if lockErr != nil {
@@ -994,6 +1008,15 @@ func resetGlobalShaperOnActor(actor *DataplaneActor, hncDir string) error {
 			return lockErr
 		}
 		defer unlock()
+		if !h.ownedRoot(hncDir, iface, downIdx) {
+			downIdx = 0
+		}
+		if !h.ownedRoot(hncDir, "ifb0", ifbIdx) {
+			ifbIdx = 0
+		}
+		if downIdx <= 0 && ifbIdx <= 0 {
+			return errors.New("无法确认可复位的 HNC 根队列")
+		}
 
 		if a.probeState.tier != DataplaneTierAtomicBatch {
 			nlErr := a.runWithPersistentSocket(h, func(fd int) error {
@@ -1003,7 +1026,7 @@ func resetGlobalShaperOnActor(actor *DataplaneActor, hncDir string) error {
 			if nlErr == nil {
 				delete(a.reconcileMap, "shaper:"+hncDir+":"+iface)
 				delete(a.reconcileMap, "express:"+hncDir+":"+iface)
-				a.shaperSpec = v6ShaperDesiredState{}
+				a.shaperSpec = v6ShaperDesiredState{backend: "netlink_htb", status: actionStatusApplied}
 				a.savedForks.Add(1)
 				a.publishSnapshotLocked()
 				return nil
@@ -1013,7 +1036,7 @@ func resetGlobalShaperOnActor(actor *DataplaneActor, hncDir string) error {
 			delete(a.reconcileMap, "leash:"+hncDir+":"+iface)
 		}
 
-		tcLines := buildTier3GlobalShaperBatchLinesWithReset(iface, 0, downIdx > 0, ifbIdx > 0, 0, prevUpHadShaper)
+		tcLines := buildTier3GlobalShaperBatchLinesWithReset(iface, 0, downIdx > 0, ifbIdx > 0, 0, ifbIdx > 0)
 		if len(tcLines) > 0 {
 			if bErr := execTier3AtomicBatch(h, tcLines, nil, nil); bErr != nil {
 				a.publishSnapshotLocked()
@@ -1023,7 +1046,7 @@ func resetGlobalShaperOnActor(actor *DataplaneActor, hncDir string) error {
 		}
 		delete(a.reconcileMap, "shaper:"+hncDir+":"+iface)
 		delete(a.reconcileMap, "express:"+hncDir+":"+iface)
-		a.shaperSpec = v6ShaperDesiredState{}
+		a.shaperSpec = v6ShaperDesiredState{backend: "tc_batch", status: actionStatusApplied}
 		a.publishSnapshotLocked()
 		return nil
 	})
@@ -1060,12 +1083,7 @@ func tuneGlobalShaperOnActor(actor *DataplaneActor, hncDir string, downKbps, upK
 		ifbIdx = idx
 	}
 	if upKbps > 0 && ifbIdx <= 0 {
-		if systemSupportsIFB(hncDir) {
-			return errGlobalShaperNeedIFBInit
-		}
-		if downKbps <= 0 {
-			return errors.New("TuneGlobalShaperNative: uplink-only requested without IFB")
-		}
+		return errGlobalShaperNeedIFBInit
 	}
 
 	downBps := kbpsToBytesPerSec(downKbps)
@@ -1096,6 +1114,21 @@ func tuneGlobalShaperOnActor(actor *DataplaneActor, hncDir string, downKbps, upK
 			return lockErr
 		}
 		defer unlock()
+		if !h.ownedRoot(hncDir, iface, downIdx) {
+			if downKbps > 0 || prevDownHadShaper {
+				return errors.New("热点根队列归属不明确")
+			}
+			downIdx = 0
+		}
+		if !h.ownedRoot(hncDir, "ifb0", ifbIdx) {
+			if upKbps > 0 || (ifbIdx > 0 && prevUpHadShaper) {
+				return errGlobalShaperNeedIFBInit
+			}
+			ifbIdx = 0
+		}
+		if upKbps > 0 && !h.ifbPathReady(downIdx, ifbIdx) {
+			return errGlobalShaperNeedIFBInit
+		}
 
 		if a.probeState.tier != DataplaneTierAtomicBatch {
 			nlErr := a.runWithPersistentSocket(h, func(fd int) error {
@@ -1108,6 +1141,7 @@ func tuneGlobalShaperOnActor(actor *DataplaneActor, hncDir string, downKbps, upK
 				}
 				a.reconcileMap[digestKey] = digestVal
 				a.shaperSpec = v6ShaperDesiredState{
+					backend: "netlink_htb", status: actionStatusApplied,
 					iface:    iface,
 					ifidx:    downIdx,
 					ifbIdx:   ifbIdx,
@@ -1124,7 +1158,7 @@ func tuneGlobalShaperOnActor(actor *DataplaneActor, hncDir string, downKbps, upK
 		}
 
 		// Tier 3 内存原子批处理兜底 (单次 `tc -force -batch -` 管道, <= 1 次子进程)
-		tcLines := buildTier3GlobalShaperBatchLinesWithReset(iface, downKbps, downIdx > 0 && prevDownHadShaper, ifbIdx > 0, upKbps, prevUpHadShaper)
+		tcLines := buildTier3GlobalShaperBatchLinesWithReset(iface, downKbps, downIdx > 0, ifbIdx > 0, upKbps, ifbIdx > 0)
 		if len(tcLines) > 0 {
 			if bErr := execTier3AtomicBatch(h, tcLines, nil, nil); bErr == nil {
 				a.tier3Batches.Add(1)
@@ -1133,6 +1167,7 @@ func tuneGlobalShaperOnActor(actor *DataplaneActor, hncDir string, downKbps, upK
 				}
 				a.reconcileMap[digestKey] = digestVal
 				a.shaperSpec = v6ShaperDesiredState{
+					backend: "tc_batch", status: actionStatusApplied,
 					iface:    iface,
 					ifidx:    downIdx,
 					ifbIdx:   ifbIdx,

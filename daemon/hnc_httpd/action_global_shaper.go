@@ -1,109 +1,208 @@
 package main
 
 import (
+	"errors"
+	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 )
 
-// actionGlobalShaperSet · 全局静态带宽整形器 (opt-in, 默认关)
-//
-// params:
-//
-//	enabled   required: true|1|on | false|0|off
-//	rate_down optional (enabled 时至少一个方向): "<n>mbit"/"<n>kbit" — WAN 下行带宽
-//	rate_up   optional: WAN 上行带宽
-//
-// 状态唯一持久化到 rules.json 顶层 global_shaper_enabled/down/up (作为用户静态基准);
-// 实际 1:1 根速率由 RootShaperArbiter 综合 static_shaper、5G Autorate 与 ThermoCruise 统一仲裁下发。
-func actionGlobalShaperSet(s *server, p map[string]string) actionResp {
-	hncDir := s.hncDir
-	disableAR := false
-	if rawAR, hasAR := p["autorate_enabled"]; hasAR && strings.TrimSpace(rawAR) != "" {
-		if arOn, ok := parseBoolStr(rawAR); ok {
-			if arOn {
-				return actionAutorateSet(s, p)
+// 静态基准只由用户修改。保留期望的上行值，实际下发值由仲裁器按能力裁剪。
+type shaperEdit struct {
+	before map[string]any
+	after  map[string]any
+}
+
+// 三项在同一次 rules.json 事务中提交。补偿只还原本次修改过且未被其他写者更新的字段。
+func (edit *shaperEdit) write(s *server, rollback bool) error {
+	err := rulesStore.Mutate(s.hncDir, func(m map[string]any) error {
+		for key, value := range edit.after {
+			if rollback {
+				if m[key] != value {
+					return fmt.Errorf("整形配置 %s 已被其他操作修改", key)
+				}
+				if old, exists := edit.before[key]; exists {
+					m[key] = old
+				} else {
+					delete(m, key)
+				}
+			} else {
+				if old, exists := m[key]; exists {
+					edit.before[key] = old
+				}
+				m[key] = value
 			}
-			disableAR = true
 		}
+		return nil
+	})
+	if err == nil {
+		s.jsonCache.Invalidate(filepath.Join(s.hncDir, "data", "rules.json"))
+	}
+	return err
+}
+
+func globalShaperIface(hncDir string) string {
+	if hotspotExplicitlyInactive(hncDir) {
+		return ""
+	}
+	if iface := readHotspotIfaceName(hncDir); iface != "" {
+		return iface
+	}
+	d := readIfaceDetect(hncDir)
+	if d.fresh() && isValidHotspotIfaceName(d.Iface) && (d.Iface != "wlan0" || d.Authoritative || d.Wlan0AP) {
+		return d.Iface
+	}
+	return ""
+}
+
+func actionGlobalShaperSet(s *server, p map[string]string) actionResp {
+	disableAR := false
+	if raw := strings.TrimSpace(p["autorate_enabled"]); raw != "" {
+		enabled, ok := parseBoolStr(raw)
+		if !ok {
+			return actionResp{Error: "bad params", Detail: "autorate_enabled must be true/false"}
+		}
+		if enabled {
+			return actionAutorateSet(s, p)
+		}
+		disableAR = true
 	}
 	enabled, ok := parseEnabledParam(p)
 	if !ok {
-		return actionResp{OK: false, Error: "bad params", Detail: "enabled must be true/false"}
+		return actionResp{Error: "bad params", Detail: "enabled must be true/false"}
 	}
-
-	resolveIface := func() string {
-		ifc := s.currentHotspotIface()
-		if ifc == "" {
-			_, out := runBin(hncDir, "device_detect.sh", "iface")
-			ifc = strings.TrimSpace(out)
+	edit := shaperEdit{before: make(map[string]any), after: map[string]any{"global_shaper_enabled": enabled}}
+	var down, up float64
+	if enabled {
+		if supported, known := tcHTBSupported(s.hncDir); known && !supported {
+			return actionResp{Error: "unsupported", Status: actionStatusUnsupported, Detail: "tc_htb=false; 全局整形需要 HTB"}
 		}
-		return ifc
-	}
-
-	if !enabled {
-		if rc, out := runBin(hncDir, "json_set.sh", "top", "global_shaper_enabled", "false"); rc != 0 {
-			return actionResp{OK: false, Error: "rules.json write failed", Detail: strings.TrimSpace(out)}
+		for _, suffix := range []string{"down", "up"} {
+			rate := strings.TrimSpace(p["rate_"+suffix])
+			if rate == "" || isZeroRateStr(rate) {
+				rate = "0"
+			}
+			if err := validateRate(rate); err != nil {
+				return actionResp{Error: "bad params", Detail: "rate_" + suffix + ": " + err.Error()}
+			}
+			edit.after["global_shaper_"+suffix] = rate
+			if suffix == "down" {
+				down = tcRateStrToMbps(rate)
+			} else {
+				up = tcRateStrToMbps(rate)
+			}
 		}
-		iface := resolveIface()
-		if err := s.shaperArbiter().SetStaticBaseline(time.Now(), iface, false, 0, 0, true); err != nil {
-			return actionResp{OK: false, Error: "shaper apply failed", Detail: err.Error()}
+		if down <= 0 && up <= 0 {
+			return actionResp{Error: "bad params", Detail: "启用时至少一个方向需要正带宽"}
 		}
-		if disableAR && s.autorate != nil {
-			s.autorate.bindServer(s)
-			s.autorate.DisableFromStaticShaper()
+		if up > 0 && down == 0 && !systemSupportsIFB(s.hncDir) {
+			return actionResp{Error: "unsupported", Status: actionStatusUnsupported, Detail: "当前不支持全局上传整形，原限速保持不变", Steps: map[string]string{"down": actionStepSkipped, "up": actionStepUnsupported}}
 		}
-		return actionResp{OK: true, Detail: "global shaper off"}
 	}
-
-	if supported, known := tcHTBSupported(hncDir); known && !supported {
-		return actionResp{OK: false, Error: "unsupported", Detail: "tc_htb=false; 全局整形需要 HTB"}
+	iface := globalShaperIface(s.hncDir)
+	if enabled && iface == "" {
+		return actionResp{Error: "no hotspot iface", Status: actionStatusFailed, Detail: "未确认热点接口，无法应用全局整形"}
 	}
-
-	rateDown := strings.TrimSpace(p["rate_down"])
-	rateUp := strings.TrimSpace(p["rate_up"])
-	if rateDown == "" {
-		rateDown = "0"
+	arb := s.shaperArbiter()
+	if err := edit.write(s, false); err != nil {
+		return actionResp{Error: "rules.json write failed", Status: actionStatusFailed, Detail: err.Error()}
 	}
-	if rateUp == "" {
-		rateUp = "0"
-	}
-	if err := validateRate(rateDown); err != nil {
-		return actionResp{OK: false, Error: "bad params", Detail: "rate_down: " + err.Error()}
-	}
-	if err := validateRate(rateUp); err != nil {
-		return actionResp{OK: false, Error: "bad params", Detail: "rate_up: " + err.Error()}
-	}
-	if rateDown == "0" && rateUp == "0" {
-		return actionResp{OK: false, Error: "bad params", Detail: "enabled 时至少一个方向带宽 > 0"}
-	}
-
-	iface := resolveIface()
-	if iface == "" {
-		return actionResp{OK: false, Error: "no hotspot iface", Detail: "热点未开启,无法应用全局整形"}
-	}
-
-	// 先持久化用户静态基准到 rules.json, 再交由 RootShaperArbiter 综合仲裁下发 1:1
-	if rc1, out1 := runBin(hncDir, "json_set.sh", "top", "global_shaper_down", rateDown); rc1 != 0 {
-		runBin(hncDir, "json_set.sh", "top", "global_shaper_enabled", "false")
-		return actionResp{OK: false, Error: "rules.json write failed", Detail: "down: " + strings.TrimSpace(out1)}
-	}
-	if rc2, out2 := runBin(hncDir, "json_set.sh", "top", "global_shaper_up", rateUp); rc2 != 0 {
-		runBin(hncDir, "json_set.sh", "top", "global_shaper_enabled", "false")
-		return actionResp{OK: false, Error: "rules.json write failed", Detail: "up: " + strings.TrimSpace(out2)}
-	}
-	if rcW, outW := runBin(hncDir, "json_set.sh", "top", "global_shaper_enabled", "true"); rcW != 0 {
-		return actionResp{OK: false, Error: "rules.json write failed", Detail: strings.TrimSpace(outW)}
-	}
-
-	downMbps := tcRateStrToMbps(rateDown)
-	upMbps := tcRateStrToMbps(rateUp)
-	if err := s.shaperArbiter().SetStaticBaseline(time.Now(), iface, true, downMbps, upMbps, true); err != nil {
-		runBin(hncDir, "json_set.sh", "top", "global_shaper_enabled", "false")
-		return actionResp{OK: false, Error: "shaper apply failed", Detail: err.Error()}
-	}
+	var prevAR autorateConfig
 	if disableAR && s.autorate != nil {
 		s.autorate.bindServer(s)
-		s.autorate.DisableFromStaticShaper()
+		prevAR = s.autorate.Config()
 	}
-	return actionResp{OK: true, Detail: "global shaper on down=" + rateDown + " up=" + rateUp}
+	// 热点已关闭时不触碰曾作为 AP 的接口。静态设置留待下次实际建树时同步。
+	if iface == "" {
+		arb.ResetForHotspotOff(time.Now())
+		if prevAR.Enabled {
+			if err := s.autorate.DisableFromStaticShaper(); err != nil {
+				return edit.rollback(s, iface, prevAR, err)
+			}
+		}
+		return actionResp{OK: true, Status: actionStatusPendingSync, Detail: "已保存关闭设置，下次开启热点时同步", Steps: map[string]string{"down": actionStepPending, "up": actionStepPending}}
+	}
+	if err := arb.SetStaticBaseline(time.Now(), iface, enabled, down, up, true); err != nil {
+		return edit.rollback(s, iface, prevAR, err)
+	}
+	if prevAR.Enabled {
+		if err := s.autorate.DisableFromStaticShaper(); err != nil {
+			return edit.rollback(s, iface, prevAR, err)
+		}
+	}
+	result, err := arb.inspectApplied(iface)
+	if err != nil {
+		return edit.rollback(s, iface, prevAR, err)
+	}
+	return result
+}
+
+// 读回时使用仲裁后的目标；只证明 1:1 配置，不把它当作真实吞吐量。
+func (a *RootShaperArbiter) inspectApplied(iface string) (actionResp, error) {
+	a.mu.Lock()
+	d, u, partial := a.appliedDownKbps, a.appliedUpKbps, a.upDeferred
+	a.mu.Unlock()
+	r := actionResp{OK: true, Status: actionStatusApplied, Detail: "全局整形已下发，暂时无法核验队列", Steps: map[string]string{"down": actionStepApplied, "up": actionStepApplied}}
+	if current := globalShaperIface(a.srv.hncDir); current != iface {
+		return r, errors.New("热点接口在执行时已变化")
+	}
+	if idx, e := resolveIfaceIndexForRestore(iface); e == nil && idx > 0 {
+		mismatch, unavailable := verifyRootShaperReadback(iface, idx, ArbiterSnapshot{EffectiveDownKbps: d, EffectiveUpKbps: u})
+		if mismatch != nil {
+			return r, mismatch
+		}
+		if !unavailable {
+			r.Status = actionStatusVerified
+			r.Detail = "已核对全局整形队列"
+			r.Steps["down"], r.Steps["up"] = actionStepVerified, actionStepVerified
+		}
+	}
+	if partial {
+		r.Status = actionStatusPartial
+		r.Steps["up"] = actionStepUnsupported
+		r.Detail = "仅下行已下发，上行目标已保留，等待上传整形能力恢复"
+	}
+	return r, nil
+}
+
+func (edit *shaperEdit) rollback(s *server, iface string, prevAR autorateConfig, cause error) actionResp {
+	r := actionResp{Error: "shaper apply failed", Status: actionStatusFailed, Detail: cause.Error(), Steps: map[string]string{"rollback": actionStepFailed}}
+	fail := func(err error) actionResp {
+		r.Status = actionStatusPartial
+		r.Detail += "。恢复未完成，" + err.Error()
+		return r
+	}
+	if err := edit.write(s, true); err != nil {
+		return fail(err)
+	}
+	if iface == "" || globalShaperIface(s.hncDir) != iface {
+		return fail(errors.New("原热点接口已不可用，已还原静态配置"))
+	}
+	if prevAR.Enabled && !s.autorate.Config().Enabled {
+		if rr := s.autorate.ApplyConfig(prevAR, iface); !rr.OK {
+			return fail(fmt.Errorf("恢复自适应整形失败 %s", rr.Detail))
+		}
+	}
+	InvalidateDataplaneReconcileNative(s.hncDir, iface)
+	down, up := extractStaticShaperFromRulesMap(edit.before)
+	// 关闭动作仅写 enabled，旧速率仍来自磁盘。
+	if _, ok := edit.after["global_shaper_down"]; !ok {
+		down, up = readStaticShaperDiskBps(s.hncDir)
+	}
+	arb := s.shaperArbiter()
+	if err := arb.SetStaticBaseline(time.Now(), iface, down > 0 || up > 0, bpsToMbpsFloat(down), bpsToMbpsFloat(up), true); err != nil {
+		return fail(err)
+	}
+	verified, err := arb.inspectApplied(iface)
+	if err != nil {
+		return fail(err)
+	}
+	if verified.Status != actionStatusVerified {
+		r.Steps["rollback"] = actionStepUnknown
+		return fail(errors.New("原配置已回写，无法确认队列已完整恢复"))
+	}
+	r.Steps["rollback"] = actionStepVerified
+	r.Detail += "。已恢复原整形并核对队列"
+	return r
 }

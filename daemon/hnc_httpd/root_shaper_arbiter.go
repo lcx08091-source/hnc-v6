@@ -79,14 +79,16 @@ type ArbiterSnapshot struct {
 // RootShaperArbiter 统一根类 1:1 速率仲裁器。
 // 严格遵守 32 位 ARM 对齐铁律: 所有 64 位原子字段位于 offset 0..39。
 type RootShaperArbiter struct {
-	evalTotal     atomic.Uint64
-	applyTotal    atomic.Uint64
-	floorClamps   atomic.Uint64
-	recoverySteps atomic.Uint64
-	lastApplyUnix atomic.Int64
+	evalTotal        atomic.Uint64
+	applyTotal       atomic.Uint64
+	floorClamps      atomic.Uint64
+	recoverySteps    atomic.Uint64
+	lastApplyUnix    atomic.Int64
+	lastRecoveryUnix atomic.Int64
 
-	srv *server
-	mu  sync.Mutex
+	srv       *server
+	mu        sync.Mutex
+	applySlot chan struct{}
 
 	// 输入 1: 用户静态基准 (唯一允许落盘 rules.json 的值)
 	staticLoaded  bool
@@ -111,6 +113,7 @@ type RootShaperArbiter struct {
 	// 最近一次计算与实际下发缓存
 	lastSnap        ArbiterSnapshot
 	appliedActive   bool
+	upDeferred      bool
 	appliedIface    string
 	appliedDownKbps int
 	appliedUpKbps   int
@@ -135,7 +138,8 @@ func init() {
 
 func newRootShaperArbiter(s *server) *RootShaperArbiter {
 	arb := &RootShaperArbiter{
-		srv: s,
+		srv:       s,
+		applySlot: make(chan struct{}, 1),
 		lastSnap: ArbiterSnapshot{
 			FloorDownMbps:   ArbiterAutoFloorDownMbps,
 			FloorUpMbps:     ArbiterAutoFloorUpMbps,
@@ -165,7 +169,7 @@ func bpsToMbpsFloat(bps int64) float64 {
 	if bps <= 0 {
 		return 0
 	}
-	return round2((float64(bps) * 8.0) / 1_000_000.0)
+	return float64(bps) / 125_000
 }
 
 func tcRateStrToMbps(rate string) float64 {
@@ -446,8 +450,8 @@ func (a *RootShaperArbiter) recomputeLocked(now time.Time, ifaceHint string) Arb
 		HotspotActive:       hotspotActive,
 		HotspotIface:        iface,
 		StaticEnabled:       a.staticEnabled,
-		StaticDownMbps:      round2(a.staticDown),
-		StaticUpMbps:        round2(a.staticUp),
+		StaticDownMbps:      a.staticDown,
+		StaticUpMbps:        a.staticUp,
 		AutorateActive:      hasAutorate,
 		AutorateRawDownMbps: round2(a.autorateDown),
 		AutorateRawUpMbps:   round2(a.autorateUp),
@@ -459,8 +463,8 @@ func (a *RootShaperArbiter) recomputeLocked(now time.Time, ifaceHint string) Arb
 		FloorClamped:        floorClamped,
 		FloorDownMbps:       ArbiterAutoFloorDownMbps,
 		FloorUpMbps:         ArbiterAutoFloorUpMbps,
-		EffectiveDownMbps:   round2(candDown),
-		EffectiveUpMbps:     round2(candUp),
+		EffectiveDownMbps:   candDown,
+		EffectiveUpMbps:     candUp,
 		EffectiveDownKbps:   effDownKbps,
 		EffectiveUpKbps:     effUpKbps,
 		WinningSource:       winningSource,
@@ -521,8 +525,8 @@ func (a *RootShaperArbiter) SetStaticBaseline(now time.Time, iface string, enabl
 	a.staticLoaded = true
 	a.staticEnabled = enabled && (downMbps > 0 || upMbps > 0)
 	if a.staticEnabled {
-		a.staticDown = round2(downMbps)
-		a.staticUp = round2(upMbps)
+		a.staticDown = downMbps
+		a.staticUp = upMbps
 	} else {
 		a.staticDown = 0
 		a.staticUp = 0
@@ -643,6 +647,7 @@ func (a *RootShaperArbiter) ResetForHotspotOff(now time.Time) {
 	a.autorateDown = 0
 	a.autorateUp = 0
 	a.appliedActive = false
+	a.upDeferred = false
 	a.appliedIface = ""
 	a.appliedDownKbps = 0
 	a.appliedUpKbps = 0
@@ -729,7 +734,26 @@ func (a *RootShaperArbiter) applyArbitratedState(snap ArbiterSnapshot, force boo
 	if a == nil {
 		return nil
 	}
+	// 令动态控制与用户操作遵守同一顺序，等待时不占用读侧状态锁。
+	if a.applySlot != nil {
+		a.applySlot <- struct{}{}
+		defer func() { <-a.applySlot }()
+		a.mu.Lock()
+		// 连续请求合并到最新一次计算值，避免较晚完成的旧下发覆盖新值。
+		if a.lastSnap.EvalTotal > snap.EvalTotal {
+			snap = a.lastSnap
+		}
+		a.mu.Unlock()
+	}
 	iface := strings.TrimSpace(snap.HotspotIface)
+	// police 只能限单设备，不能替代全局上传整形。保留静态和动态原始目标。
+	deferred := snap.EffectiveUpKbps > 0 && a.srv != nil && !systemSupportsIFB(a.srv.hncDir)
+	if deferred {
+		if snap.EffectiveDownKbps == 0 {
+			return errors.New("当前不支持全局上传整形")
+		}
+		snap.EffectiveUpKbps = 0
+	}
 	wantActive := snap.EffectiveDownKbps > 0 || snap.EffectiveUpKbps > 0
 
 	a.mu.Lock()
@@ -737,6 +761,7 @@ func (a *RootShaperArbiter) applyArbitratedState(snap ArbiterSnapshot, force boo
 	prevIface := a.appliedIface
 	prevDown := a.appliedDownKbps
 	prevUp := a.appliedUpKbps
+	prevDeferred := a.upDeferred
 	hook := a.applyHook
 	notifyFn := a.expressNotifyFn
 	a.mu.Unlock()
@@ -752,7 +777,7 @@ func (a *RootShaperArbiter) applyArbitratedState(snap ArbiterSnapshot, force boo
 	deadbandUp := int(math.Max(150, float64(prevUp)*arbiterTuneDeadbandRatio))
 	changed := force ||
 		strictInitial ||
-		wantActive != prevActive ||
+		wantActive != prevActive || prevDeferred != deferred || (prevUp > 0) != (snap.EffectiveUpKbps > 0) || (prevDown > 0) != (snap.EffectiveDownKbps > 0) ||
 		(wantActive && prevIface != iface) ||
 		absInt(snap.EffectiveDownKbps-prevDown) >= deadbandDown ||
 		absInt(snap.EffectiveUpKbps-prevUp) >= deadbandUp
@@ -770,7 +795,22 @@ func (a *RootShaperArbiter) applyArbitratedState(snap ArbiterSnapshot, force boo
 	if hook != nil {
 		applyErr = hook(iface, wantActive, snap.EffectiveDownKbps, snap.EffectiveUpKbps, prevActive)
 	} else if hncDir != "" {
-		applyErr = executeRootShaperDataplane(hncDir, iface, wantActive, snap.EffectiveDownKbps, snap.EffectiveUpKbps, prevActive, strictInitial)
+		applyErr = executeRootShaperDataplane(hncDir, iface, wantActive, snap.EffectiveDownKbps, snap.EffectiveUpKbps, prevActive, strictInitial || force)
+		if errors.Is(applyErr, errRootUploadDeferred) {
+			deferred = true
+			snap.EffectiveUpKbps = 0
+			applyErr = nil
+		}
+		if applyErr != nil || deferred || prevDeferred {
+			state := actionStatusApplied
+			if deferred {
+				state = actionStatusPartial
+			}
+			if applyErr != nil {
+				state = actionStatusFailed
+			}
+			noteShaperState(hncDir, iface, "", state, snap.EffectiveDownKbps, snap.EffectiveUpKbps)
+		}
 	}
 
 	if applyErr != nil {
@@ -783,6 +823,7 @@ func (a *RootShaperArbiter) applyArbitratedState(snap ArbiterSnapshot, force boo
 
 	a.mu.Lock()
 	a.appliedActive = wantActive
+	a.upDeferred = deferred
 	if wantActive {
 		a.appliedIface = iface
 		a.appliedDownKbps = snap.EffectiveDownKbps
@@ -804,65 +845,102 @@ func (a *RootShaperArbiter) applyArbitratedState(snap ArbiterSnapshot, force boo
 	return nil
 }
 
-func executeRootShaperDataplane(hncDir, iface string, active bool, downKbps, upKbps int, prevActive, preferFullSetup bool) error {
-	if !active {
-		InvalidateDataplaneReconcileNative(hncDir, "")
-		if useNativeDataplane(hncDir) {
-			// 原生模式将已建树口 1:1 复位回默认 1000Mbit 根速率并清零 shaperSpec, 严防 1000000 污染 Express 上行重放
-			if err := ResetGlobalShaperNative(hncDir); err == nil {
-				return nil
+var errRootUploadDeferred = errors.New("全局整形仅完成下行")
+
+// 兼容脚本与原生写入共享最后一次执行记录。不能将探测到的能力当作执行方式。
+func noteShaperState(hncDir, iface, backend, status string, downKbps, upKbps int) {
+	_ = DefaultDataplaneActor().Do("record_root_result", func(a *DataplaneActor) error {
+		if backend != "" || status == actionStatusFailed {
+			delete(a.reconcileMap, "shaper:"+hncDir+":"+iface)
+			delete(a.reconcileMap, "express:"+hncDir+":"+iface)
+			a.shaperSpec = v6ShaperDesiredState{backend: backend, iface: iface, downKbps: downKbps, upKbps: upKbps}
+			if status == actionStatusFailed {
+				a.shaperSpec = v6ShaperDesiredState{}
 			}
 		}
-		if _, err := os.Stat(filepath.Join(hncDir, "bin", "tc_manager.sh")); err == nil {
-			if rc, out := runBin(hncDir, "tc_manager.sh", "global_shaper", iface, "off", "0", "0"); rc != 0 {
-				return fmt.Errorf("%s", strings.TrimSpace(out))
-			}
-		}
+		a.shaperSpec.status = status
+		a.publishSnapshotLocked()
 		return nil
-	}
+	})
+}
 
-	downStr := "0"
-	if downKbps > 0 {
-		downStr = mbpsToTcRate(float64(downKbps) / 1000.0)
+func executeRootShaperDataplane(hncDir, iface string, active bool, downKbps, upKbps int, prevActive, preferFullSetup bool) error {
+	if !isValidHotspotIfaceName(iface) || globalShaperIface(hncDir) != iface {
+		return errors.New("热点已关闭或网卡已变化，跳过旧接口")
 	}
-	upStr := "0"
-	if upKbps > 0 {
-		upStr = mbpsToTcRate(float64(upKbps) / 1000.0)
+	if active && downKbps <= 0 && upKbps <= 0 {
+		return errors.New("整形目标为空")
 	}
-
-	// 若可走 Go 原生 Netlink 且 ifb0 已就绪(或无需初始化 IFB), 优先零子进程原地热更新 1:1
-	needIFBInit := false
+	needSetup := !prevActive || preferFullSetup || !active
+	if preferFullSetup || !active {
+		// 用户显式重新应用与恢复操作必须修复外部漂移，不能只按静态摘要跳过。
+		InvalidateDataplaneReconcileNative(hncDir, iface)
+	}
 	if useNativeDataplane(hncDir) {
-		nErr := TuneGlobalShaperNative(hncDir, downKbps, upKbps)
-		if nErr == nil {
+		var err error
+		if !active {
+			err = ResetGlobalShaperNative(hncDir)
+		} else {
+			err = TuneGlobalShaperNative(hncDir, downKbps, upKbps)
+		}
+		if err == nil {
 			return nil
 		}
-		if errors.Is(nErr, errGlobalShaperNeedIFBInit) {
-			needIFBInit = true
+		if errors.Is(err, errGlobalShaperNeedIFBInit) {
+			needSetup = true
 		}
 	}
-
-	scriptPath := filepath.Join(hncDir, "bin", "tc_manager.sh")
-	if _, err := os.Stat(scriptPath); err != nil {
-		return nil
+	if _, err := os.Stat(filepath.Join(hncDir, "bin", "tc_manager.sh")); err != nil {
+		return fmt.Errorf("原生整形未执行且缺少兼容脚本: %w", err)
 	}
-	subCmd := "global_shaper_tune"
-	if !prevActive || preferFullSetup || needIFBInit {
-		subCmd = "global_shaper"
+	if globalShaperIface(hncDir) != iface {
+		return errors.New("热点网卡已变化")
 	}
-	var rc int
-	var out string
-	if subCmd == "global_shaper" {
-		rc, out = runBin(hncDir, "tc_manager.sh", "global_shaper", iface, "on", downStr, upStr)
-		InvalidateDataplaneReconcileNative(hncDir, "")
-	} else {
-		rc, out = runBin(hncDir, "tc_manager.sh", "global_shaper_tune", iface, downStr, upStr)
+	down, up := mbpsToTcRate(float64(downKbps)/1000), mbpsToTcRate(float64(upKbps)/1000)
+	args := []string{"global_shaper_tune", iface, down, up}
+	if !active {
+		args = []string{"global_shaper", iface, "off", "0", "0"}
+	} else if needSetup {
+		args = []string{"global_shaper", iface, "on", down, up}
+	}
+	rc, out := runBin(hncDir, "tc_manager.sh", args...)
+	if rc == 8 && downKbps > 0 && upKbps > 0 && strings.Contains(out, "GLOBAL_SHAPER=down_only") {
+		noteShaperState(hncDir, iface, "tc_shell", actionStatusPartial, downKbps, 0)
+		return errRootUploadDeferred
 	}
 	if rc != 0 {
-		log.Printf("arbiter: %s failed on %s: %s", subCmd, iface, strings.TrimSpace(out))
-		return fmt.Errorf("%s", strings.TrimSpace(out))
+		return fmt.Errorf("%s rc=%d: %s", args[0], rc, strings.TrimSpace(out))
 	}
+	noteShaperState(hncDir, iface, "tc_shell", actionStatusApplied, downKbps, upKbps)
 	return nil
+}
+
+// 借用已有恢复轮询，只有确实欠一个上传目标时才读能力；无新进程和常驻定时器。
+func (s *server) retryDeferredRoot(now time.Time) {
+	v, ok := rootShaperArbiterRegistry.Load(s)
+	if !ok {
+		return
+	}
+	a := v.(*RootShaperArbiter)
+	a.mu.Lock()
+	pending := a.upDeferred
+	a.mu.Unlock()
+	if !pending {
+		return
+	}
+	last := a.lastRecoveryUnix.Load()
+	if (last > 0 && now.Unix() >= last && now.Unix()-last < 60) || !a.lastRecoveryUnix.CompareAndSwap(last, now.Unix()) {
+		return
+	}
+	if !systemSupportsIFB(s.hncDir) || !s.actionMu.TryLock() {
+		return
+	}
+	defer s.actionMu.Unlock()
+	if iface := globalShaperIface(s.hncDir); iface != "" {
+		if _, err := a.ReplayAfterRestoreErr(now, iface); err != nil {
+			log.Printf("全局上传恢复仍未完成: %v", err)
+		}
+	}
 }
 
 func (s *server) replayRootShaperArbiterAfterRestore(iface string) error {

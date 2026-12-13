@@ -37,6 +37,9 @@ func withMockDPTierHooks(t *testing.T, custom func(h *dpTierHooks)) {
 	dpTierHooksMu.Lock()
 	orig := activeDPHooks
 	mock := defaultDPTierHooks()
+	// 单写者测试只构造内存中的网卡，真实归属与重定向由独立分支覆盖。
+	mock.ownedRoot = func(_, _ string, idx int) bool { return idx > 0 }
+	mock.ifbPathReady = func(d, u int) bool { return d > 0 && u > 0 }
 	mock.acquireLock = func(_, _ string) (func(), error) { return func() {}, nil }
 	if custom != nil {
 		custom(&mock)
@@ -71,6 +74,7 @@ func TestProbeDataplaneTierSelectionMatrix(t *testing.T) {
 			return true, true, true
 		}
 		h.offloadControlled = func(_, _ string) bool { return true }
+		h.clsactPinnedReady = func(string) bool { return true }
 	})
 	if got := probeDataplaneTierOnActor(actor, dir, "wlan2"); got != DataplaneTierEDT {
 		t.Fatalf("expected %s, got %s", DataplaneTierEDT, got)

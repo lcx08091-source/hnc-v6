@@ -257,24 +257,28 @@ func (c *autorateCtl) resetDisabledStateLocked(sleepReason string) {
 	c.lastUpstreamIface = ""
 }
 
-func (c *autorateCtl) DisableFromStaticShaper() {
+func (c *autorateCtl) DisableFromStaticShaper() error {
+	cfg := c.Config()
+	if !cfg.Enabled {
+		return nil
+	}
+	cfg.Enabled = false
+	if err := c.saveConfigToDisk(cfg); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	srv := c.srv
-	if !c.cfg.Enabled {
-		c.mu.Unlock()
-		return
-	}
-	c.cfg.Enabled = false
-	c.syncStatusConfigLocked(c.cfg)
+	c.cfg = cfg
+	c.syncStatusConfigLocked(cfg)
 	c.resetDisabledStateLocked("")
 	c.st.UpdatedAt = time.Now().Unix()
-	cfgCopy := c.cfg
 	c.mu.Unlock()
-	_ = c.saveConfigToDisk(cfgCopy)
-	if srv != nil {
-		_, _ = srv.shaperArbiter().UpdateAutorate(time.Now(), "", false, 0, 0, false)
-	}
 	c.Poke()
+	if srv != nil && globalShaperIface(srv.hncDir) != "" {
+		_, err := srv.shaperArbiter().UpdateAutorate(time.Now(), globalShaperIface(srv.hncDir), false, 0, 0, true)
+		return err
+	}
+	return nil
 }
 
 func mbpsToTcRate(mbps float64) string {

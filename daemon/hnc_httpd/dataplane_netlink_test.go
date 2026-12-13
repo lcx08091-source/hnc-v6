@@ -1439,7 +1439,8 @@ func TestRC10IPv6DownlinkMarkAppLimitAutoMidAndTierRefresh(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "run", "offload_guard.state"), []byte("active=1\n"), 0o644)
 	withMockDPTierHooks(t, func(h *dpTierHooks) {
 		h.ifaceIndex = func(_ string) (int, error) { return 11, nil }
-		h.probeKernel = func(_ int) (bool, bool, bool) { return true, false, false }
+		// 本用例验证可晋级的正例。只有缓存标记、内核已无 clsact 的反例另测。
+		h.probeKernel = func(_ int) (bool, bool, bool) { return true, true, false }
 	})
 	t.Cleanup(func() {
 		WaitDataplaneTierRefreshIdle()

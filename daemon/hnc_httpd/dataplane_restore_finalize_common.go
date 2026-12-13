@@ -171,8 +171,9 @@ func (s *server) restoreFinalizeLoop(stop <-chan struct{}) {
 		select {
 		case <-stop:
 			return
-		case <-tk.C:
+		case now := <-tk.C:
 			s.consumeRestoreDoneOnce()
+			s.retryDeferredRoot(now)
 		}
 	}
 }
