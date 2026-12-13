@@ -211,20 +211,29 @@ rotate_logs_periodic() {
     fi
 }
 
+# 由 Go 看门狗在可取消的独立工作任务内调用。只有实际清理返回成功，
+# 且归属未变化、完成标记可读回时，才确认本日已处理。
 cleanup_stale_rules_daily() {
-    local day last_day
-    day=$(date +%Y%m%d 2>/dev/null) || day=unknown
-    case "$(cat "$STATE_FILE" 2>/dev/null || echo PENDING)" in
-        ACTIVE:*) ;;
-        *) return 0 ;;
-    esac
-    last_day=$(cat "$LAST_STALE_CLEANUP_FILE" 2>/dev/null | tr -d ' \t\r\n')
-    [ "$day" = "$last_day" ] && return 0
-    [ -x "$HNC_DIR/bin/cleanup_stale_rules.sh" ] || return 0
-    mkdir -p "$RUN" 2>/dev/null || true
-    echo "$day" > "$LAST_STALE_CLEANUP_FILE" 2>/dev/null || true
-    sh "$HNC_DIR/bin/cleanup_stale_rules.sh" >> "$HNC_DIR/logs/cleanup_stale.log" 2>&1 </dev/null >/dev/null &
-    log "stale rules cleanup scheduled for day=$day"
+    local day last_day state script="$HNC_DIR/bin/cleanup_stale_rules.sh" marker="$LAST_STALE_CLEANUP_FILE"
+    [ -d "$RUN" ] && [ ! -L "$RUN" ] || return 14
+    [ -f "$HNC_DIR/bin/tc_ownership.sh" ] && [ ! -L "$HNC_DIR/bin/tc_ownership.sh" ] || return 8
+    . "$HNC_DIR/bin/tc_ownership.sh" || return 8
+    day=$(date +%Y%m%d 2>/dev/null) || return 14
+    case "$day" in ????????) case "$day" in *[!0-9]*) return 14 ;; esac ;; *) return 14 ;; esac
+    state=$(tc_marker_value "$STATE_FILE") || return 14
+    case "$state" in ACTIVE:*) wd_valid_iface "${state#ACTIVE:}" || return 14 ;; *) return 14 ;; esac
+    tc_regular_or_missing "$marker" || return 14
+    if [ -f "$marker" ]; then
+        [ "$(stat -c %h "$marker" 2>/dev/null)" = 1 ] || return 14
+        last_day=$(tc_marker_value "$marker") || return 14
+        [ "$day" != "$last_day" ] || return 0
+    fi
+    [ -f "$script" ] && [ ! -L "$script" ] && [ -r "$script" ] || return 8
+    sh "$script" </dev/null >/dev/null || return $?
+    [ ! -e "$HNC_DIR/data/hnc.paused" ] && [ "$(tc_marker_value "$STATE_FILE")" = "$state" ] &&
+        tc_regular_or_missing "$marker" && tc_save_marker "$marker" "$day" &&
+        [ "$(tc_marker_value "$marker")" = "$day" ] || return 14
+    return 0
 }
 
 # 信号中止必须返回非零退出码(143/130), 绝不能伪 exit 0 误导 Go 看门狗以为 action 成功!

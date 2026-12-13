@@ -1242,9 +1242,10 @@ func handleSignals() func() {
 
 // ─── main loop ──────────────────────────────────────────────────────────
 
-func mainLoop() {
+func mainLoop(workers *sync.WaitGroup) {
 	httpdHealthProbeEnabled = true
 	ls := newLoopState()
+	cleanup := staleCleanupJob{next: ls.lastLogRotate.Add(logRotateInterval)}
 	touchMainLoopStep()
 
 	for !watchdogShouldStop() {
@@ -1272,7 +1273,9 @@ func mainLoop() {
 		ls.firstRound = false
 		touchMainLoopStep()
 
-		ls.tick(readState())
+		state := readState()
+		ls.tick(state)
+		cleanup.tick(watchdogCtx, workers, hncDir, state.kind == stateActive, nowFn())
 		if watchdogShouldStop() {
 			return
 		}
@@ -1620,7 +1623,7 @@ func main() {
 	startOffloadSched(&workers)
 	workers.Go(alertScanLoop)
 	workers.Go(appLimitApplyLoop)
-	mainLoop()
+	mainLoop(&workers)
 	stopWatchdogWorkers(&workers)
 	onExit()
 	logf("hnc_watchdog exiting normally")

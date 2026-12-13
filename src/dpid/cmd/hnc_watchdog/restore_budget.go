@@ -23,7 +23,7 @@ const restoreScriptTimeout = 80 * time.Second
 
 func watchdogActionTimeout(name string) time.Duration {
 	switch name {
-	case "full_init", "full_restore", "restore_rules", "restore_aux", "migrate":
+	case "full_init", "full_restore", "restore_rules", "restore_aux", "migrate", "cleanup_stale_rules":
 		return restoreScriptTimeout
 	default:
 		return actionTimeout

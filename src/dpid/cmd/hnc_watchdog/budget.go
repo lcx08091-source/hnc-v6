@@ -138,7 +138,7 @@ func newLoopState() *loopState {
 		currentInterval: intervalNormal,
 		firstRound:      true,
 		// 与 v5.28 之前一致: 启动后 logRotateInterval 才第一次轮转 / 清理(零值会让每次
-		// 看门狗启动的第一轮就跑 cleanup_stale_rules + rotate_logs)。
+		// 看门狗启动的第一轮就启动轮转和清理任务）。
 		lastLogRotate: nowFn(),
 	}
 }
@@ -157,7 +157,6 @@ func (ls *loopState) tick(state wdState) time.Duration {
 	// Log rotation, cheap so always run.
 	if now.Sub(ls.lastLogRotate) > logRotateInterval {
 		rotateLogIfBig()
-		_ = runActionFn("cleanup_stale_rules")
 		_ = runActionFn("rotate_logs")
 		ls.lastLogRotate = now
 	}
