@@ -65,7 +65,7 @@ log() { { echo "$(date '+%Y-%m-%d %H:%M:%S') [webui_guard] $*" >> "$LOG"; } 2>/d
 run() {
     if [ "$DRY" = "1" ]; then echo "DRY: $*"; return 0; fi
     local _err _rc
-    if command -v timeout >/dev/null 2>&1; then set -- timeout 5 "$@"; fi
+    if [ -n "${_HC_TIMEOUT:-}" ] || command -v timeout >/dev/null 2>&1; then set -- "${_HC_TIMEOUT:-timeout}" 5 "$@"; fi
     _err=$("$@" 2>&1 >/dev/null)
     _rc=$?
     if [ "$_rc" -ne 0 ] && [ -n "$_err" ]; then
@@ -437,6 +437,17 @@ wg_want() {
     for e in $PORTS; do echo "HOOK $e"; done
 }
 
+wg_reject() {
+    local cmd=$1 rc=0
+    shift
+    run $cmd -A "$CHAIN" "$@" -p tcp -j REJECT --reject-with tcp-reset || rc=$?
+    # 收不到命令结果时，不能在可能已写入的 REJECT 后面再追加 DROP。
+    case "$rc" in
+        1|2|3) run $cmd -A "$CHAIN" "$@" -j DROP ;;
+        *) return "$rc" ;;
+    esac
+}
+
 wg_write() {
     local cmd=$1 old=$2 new=$3 op arg hooks=" " have=" "
     [ "$new" != "$old" ] || return 0
@@ -465,13 +476,11 @@ EOF
         case "$op" in
             CHAIN) continue ;;
             LOCAL) run $cmd -A "$CHAIN" -i lo -j RETURN ;;
-            BLOCK) run $cmd -A "$CHAIN" -i "$arg" -p tcp -j REJECT --reject-with tcp-reset ||
-                   run $cmd -A "$CHAIN" -i "$arg" -j DROP ;;
+            BLOCK) wg_reject "$cmd" -i "$arg" ;;
             MAC) run $cmd -A "$CHAIN" -m mac --mac-source "$arg" -j RETURN ;;
             SRC) run $cmd -A "$CHAIN" -s "$arg" -j RETURN ;;
             PASS) run $cmd -A "$CHAIN" -j RETURN ;;
-            DENY) run $cmd -A "$CHAIN" -p tcp -j REJECT --reject-with tcp-reset ||
-                  run $cmd -A "$CHAIN" -j DROP ;;
+            DENY) wg_reject "$cmd" ;;
             HOOK) case "$have" in *" $arg "*) continue ;; esac
                   run $cmd -I INPUT 1 -p tcp --dport "$arg" -j "$CHAIN" ;;
             *) return 1 ;;

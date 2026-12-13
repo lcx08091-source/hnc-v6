@@ -100,7 +100,7 @@ EOF
 }
 
 hs_ipt() {
-    if command -v timeout >/dev/null 2>&1; then timeout 4 iptables -w 2 "$@"
+    if [ -n "$_HC_TIMEOUT" ]; then "$_HC_TIMEOUT" 4 iptables -w 2 "$@"
     else iptables -w 2 "$@"; fi
 }
 hs_rule() {
@@ -221,6 +221,11 @@ hs_main() {
         cleanup) [ -z "${2:-}" ] || hs_iface "$2" || return 64 ;;
         *) return 64 ;;
     esac
+    _HC_TIMEOUT=$(command -v timeout 2>/dev/null) || _HC_TIMEOUT=""
+    if [ -f "$HNC_DIR/bin/hnc_xt_timeout.sh" ] && [ ! -L "$HNC_DIR/bin/hnc_xt_timeout.sh" ] &&
+        [ -r "$HNC_DIR/bin/hnc_xt_timeout.sh" ]; then
+        . "$HNC_DIR/bin/hnc_xt_timeout.sh"
+    fi
     hnc_hotspot_lock nat || return 75
     boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || return 1
     [ "${#boot}" = 36 ] || return 1

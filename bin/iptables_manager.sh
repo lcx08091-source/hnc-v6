@@ -345,15 +345,15 @@ _ipt_ensure() {
     shift 4
     _hncip_run "$cmd" "$table" -C "$chain" "$@" >/dev/null 2>&1 || rc=$?
     [ "$rc" != 0 ] || return 0
-    [ "$rc" = 1 ] || return 1
+    [ "$rc" = 1 ] || return "$rc"
     [ "$table:$chain" != filter:HNC_CTRL ] || _HC_BLOCK_TOUCHED=1
     if [ "$op" = -I ]; then
-        _hncip_run "$cmd" "$table" -I "$chain" 1 "$@" || return 1
+        _hncip_run "$cmd" "$table" -I "$chain" 1 "$@" || return $?
     else
         _hncip_run "$cmd" "$table" -A "$chain" "$@" || return 1
     fi
     _hncip_run "$cmd" "$table" -C "$chain" "$@" >/dev/null 2>&1 ||
-        { log "$cmd $table $chain write not verified"; return 1; }
+        { log "$cmd $table $chain write not verified"; return 14; }
     [ "$table:$chain" != filter:HNC_CTRL ] || _HC_BLOCK_UPDATED=1
 }
 
@@ -417,8 +417,11 @@ _ipt_blacklist_mac() {
     _ipt_ensure "$cmd" filter HNC_CTRL -A -m mac --mac-source "$mac" -j DROP || return 1
     # REJECT 并非所有内核可用。降级到 TCP DROP 也要确认已写入。
     _ipt_ensure "$cmd" filter HNC_CTRL -I -m mac --mac-source "$mac" \
-        -p tcp -j REJECT --reject-with tcp-reset 2>/dev/null ||
+        -p tcp -j REJECT --reject-with tcp-reset 2>/dev/null || {
+        # 超时、锁忙或写后读回失败时，REJECT 可能已生效，不能再加一条 DROP。
+        case "$?" in 1|2|3) ;; *) return 1 ;; esac
         _ipt_ensure "$cmd" filter HNC_CTRL -I -m mac --mac-source "$mac" -p tcp -j DROP
+    }
 }
 
 blacklist_add() {
@@ -699,6 +702,15 @@ function add_count(a,b,    k,n,q,i,j) {
 }
 '
 
+# 独立复制脚本或升级中尚未同步助手时，保留原有超时方式。
+_ipt_timeout_init() {
+    _HC_TIMEOUT=$(command -v timeout 2>/dev/null) || _HC_TIMEOUT=""
+    if [ -f "$HNC_DIR/bin/hnc_xt_timeout.sh" ] && [ ! -L "$HNC_DIR/bin/hnc_xt_timeout.sh" ] &&
+        [ -r "$HNC_DIR/bin/hnc_xt_timeout.sh" ]; then
+        . "$HNC_DIR/bin/hnc_xt_timeout.sh"
+    fi
+}
+
 # 完整接收退出码及输出后才解析。正常热路径每族只查一次；仅在旧版 -w
 # 报参数不兼容时去掉 -w 2，绝不使用无限等待的裸 -w。
 _stats_xt() {
@@ -707,8 +719,8 @@ _stats_xt() {
     cmd=${cmd% -w}
     (
         ulimit -f 2048 2>/dev/null || exit 1
-        if command -v timeout >/dev/null 2>&1; then
-            timeout -k 1 2 $cmd -t mangle "$@"
+        if [ -n "$_HC_TIMEOUT" ]; then
+            "$_HC_TIMEOUT" -k 1 2 $cmd -t mangle "$@"
         else
             $cmd -t mangle "$@"
         fi
@@ -1133,6 +1145,7 @@ case "$1" in
             log "$1: required lifecycle or lock helper missing"
             exit 1
         }
+        _ipt_timeout_init
         . "$HNC_DIR/bin/hnc_iptables_lifecycle.sh" || exit 1
         case "$1" in
             init|cleanup) hnc_ipt_lifecycle "$1" ;;
@@ -1198,8 +1211,8 @@ case "$1" in
                echo "ISOLATION=unverified rc=$rc" ;;
         esac
         exit "$rc" ;;
-    ensure_stats_online) ensure_stats_online ;;
-    stats_all)         stats_all ;;
+    ensure_stats_online) _ipt_timeout_init; ensure_stats_online ;;
+    stats_all) _ipt_timeout_init; stats_all ;;
     *)
         echo "Usage: $0 {init|mark|unmark|blacklist_add|blacklist_remove|"
         echo "           whitelist_add|whitelist_remove|whitelist_on|whitelist_off|"

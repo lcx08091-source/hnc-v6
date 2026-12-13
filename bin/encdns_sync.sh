@@ -121,8 +121,8 @@ ed_count_fail() {
 
 ed_count_list() {
     local cmd=$1
-    if command -v timeout >/dev/null 2>&1; then
-        timeout 1 $cmd -t filter -nvxL "$2" 2>/dev/null
+    if [ -n "${_HC_TIMEOUT:-}" ] || command -v timeout >/dev/null 2>&1; then
+        "${_HC_TIMEOUT:-timeout}" 1 $cmd -t filter -nvxL "$2" 2>/dev/null
     else
         $cmd -t filter -nvxL "$2" 2>/dev/null
     fi
