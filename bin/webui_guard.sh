@@ -19,7 +19,7 @@
 #      local_only → 其余 REJECT --reject-with tcp-reset
 #   REJECT 不可用的内核退 DROP。放行用 RETURN 而不是 ACCEPT: 不越过 netd 自己的
 #   INPUT 策略(fw_INPUT / bw_INPUT 等)。
-# 幂等: 每次 apply 先 -F 链再重建; 跳转规则先 -C 再插, 重复跑不会叠加。
+# 幂等: 先核实双栈规则及入口。只修改有差异且归属可确认的链，读回后才报告成功。
 #
 # 端口: HNC_WEBUI_PORTS(缺省 "8443 8080 8444" = HTTPS / HTTP→HTTPS 跳转 / loopback)
 #
@@ -29,7 +29,7 @@
 # 用法: webui_guard.sh apply|remove|status [--dry-run]
 # 输出(最后一行): WEBUI_GUARD=applied mode=<m> entries=<n> v6=<0|1>
 #                 WEBUI_GUARD=removed  |  WEBUI_GUARD=failed <原因>
-# 退出码: 0 成功; 1 v4 规则落地失败; 2 用法错误
+# 退出码: 0 成功; 1 无法确认落地; 2 用法错误; 8 明确的 IPv6 能力降级
 # 测试钩子: HNC_IPT / HNC_IP6T(iptables 命令, 可为桩), HNC_WEBUI_PORTS
 
 [ -z "$HNC_SKIP_PATH_HARDENING" ] && [ -z "$HNC_TEST_MODE" ] && export PATH=/system/bin:/system/xbin:/vendor/bin:$PATH:/data/local/hnc/bin
@@ -65,6 +65,7 @@ log() { { echo "$(date '+%Y-%m-%d %H:%M:%S') [webui_guard] $*" >> "$LOG"; } 2>/d
 run() {
     if [ "$DRY" = "1" ]; then echo "DRY: $*"; return 0; fi
     local _err _rc
+    if command -v timeout >/dev/null 2>&1; then set -- timeout 5 "$@"; fi
     _err=$("$@" 2>&1 >/dev/null)
     _rc=$?
     if [ "$_rc" -ne 0 ] && [ -n "$_err" ]; then
@@ -270,112 +271,234 @@ upstream_lan_ifaces() {
 MODE=all
 ENTRIES=""
 CONF_ERR=""
-read_conf() {
-    MODE=all
-    ENTRIES=""
-    CONF_ERR=""
-    [ -e "$CONF" ] || return 0
-    if [ ! -r "$CONF" ]; then
-        log "WARN: $CONF permission denied, fail-closed to local_only"
-        MODE=local_only
-        CONF_ERR="permission_denied"
-        return 0
-    fi
-    if ! _c=$(tr -d '\r\n' < "$CONF" 2>/dev/null); then
-        log "WARN: $CONF read failed, fail-closed to local_only"
-        MODE=local_only
-        CONF_ERR="permission_denied"
-        return 0
-    fi
-    MODE=$(printf '%s' "$_c" | grep -oE '"mode"[[:space:]]*:[[:space:]]*"[a-z_]*"' | head -1 \
-           | sed 's/.*"\([a-z_]*\)"$/\1/')
-    case "$MODE" in
-        all|allowlist|local_only) ;;
-        *) log "WARN: bad/missing mode in $CONF ('$MODE'), fail-closed to local_only"; MODE=local_only ;;
-    esac
-    _l=$(printf '%s' "$_c" | grep -oE '"macs"[[:space:]]*:[[:space:]]*\[[^]]*\]' | head -1 \
-         | sed 's/^[^[]*\[//; s/\]$//' | tr ',' ' ' | tr -d '"')
-    for _e in $_l; do
-        _e=$(printf '%s' "$_e" | tr 'A-F' 'a-f')
-        if is_mac "$_e" || is_ipv4 "$_e" || is_ipv6 "$_e"; then
-            ENTRIES="$ENTRIES $_e"
-        else
-            log "WARN: skip invalid allowlist entry '$_e'"
-        fi
-    done
-    unset _c _l _e
+# 多次 get-top 可能读到不同版本，而且无法发现同一键出现两次。
+# 仅处理 HTTPD 生成的顶层字段，在单份有界快照上验证 JSON 与白名单语义。
+wg_parse_conf() {
+    sh "$HNC_DIR/bin/hnc_json" validate "$1" >/dev/null 2>&1 || return 1
+    LC_ALL=C awk '
+    function v4(ip, part, n, i) {
+        n=split(ip,part,/[.]/)
+        if(n!=4) return 0
+        for(i=1;i<=4;i++) if(part[i]!~/^(0|[1-9][0-9]?[0-9]?)$/ || part[i]+0>255) return 0
+        return ip!="0.0.0.0" && (part[1]<224 || part[1]>239)
+    }
+    function octet(h, n, i) {
+        n=0
+        for(i=1;i<=length(h);i++) n=n*16+index("0123456789abcdef",substr(h,i,1))-1
+        return n
+    }
+    function canon(ip, m,n,l,r,left,right,z,i,j,k,h,a,s,best,run,start,p,q,d,tail) {
+        ip=tolower(ip)
+        if(ip~/^[0-9a-f:-]+$/) {
+            m=ip;gsub(/-/,":",m)
+            n=split(m,a,":");for(i=1;i<=n && length(a[i])==2;i++){}
+            if(n==6 && i==7) return (m=="00:00:00:00:00:00" || m=="ff:ff:ff:ff:ff:ff")?"":m
+        }
+        if(ip !~ /:/) return v4(ip)?ip:""
+        if(ip~/[^0-9a-f:.]/ || ip~/:::/)return ""
+        if(ip~/[.]/){
+            tail=ip; sub(/^.*:/,"",tail)
+            if(!v4(tail))return ""
+            split(tail,d,/[.]/)
+            sub(/[^:]+$/,sprintf("%x:%x",d[1]*256+d[2],d[3]*256+d[4]),ip)
+        }
+        n=split(ip,h,"::")
+        if(n>2) return ""
+        l=h[1]==""?0:split(h[1],left,":")
+        r=h[2]==""?0:split(h[2],right,":")
+        z=8-l-r
+        if(n==2?z<1:z!=0) return ""
+        for(i=1;i<=8;i++){
+            k=i<=l?left[i]:(i<=l+z?"0":right[i-l-z])
+            if(k!~/^[0-9a-f]+$/ || length(k)>4) return ""
+            sub(/^0+/,"",k);a[i]=k==""?"0":k
+            if(a[i]=="0"){
+                run++
+                if(run>best){best=run;start=i-run+1}
+            }else run=0
+        }
+        if(best==8 || a[1]~/^ff..$/) return ""
+        if(start==1 && best==5 && a[6]=="ffff"){
+            p=octet(a[7]);q=octet(a[8]);s=sprintf("%d.%d.%d.%d",int(p/256),p%256,int(q/256),q%256)
+            return v4(s)?s:""
+        }
+        for(i=1;i<=8;i++){
+            if(best>1 && i==start){s=s "::";i+=best-1}
+            else s=s ((s=="" || s~/:$/)?"":":") a[i]
+        }
+        return s
+    }
+    {s=s $0 "\n"}
+    END{
+        # 没有任何合法的键、地址或枚举值需要转义。
+        if(s~/[\\]/) exit 1
+        total=split(s,quoted,/"/)
+        for(i=2;i<=total;i+=2)if(quoted[i]~/[[:space:]]/)exit 1
+        gsub(/[[:space:]]/,"",s)
+        if(s!~/^\{.*\}$/) exit 1
+        s=substr(s,2,length(s)-2)
+        while(length(s)){
+            if(!match(s,/^"(mode|macs|updated|allowed_macs)":/))exit 1
+            key=substr(s,2,RLENGTH-3)
+            if(keys[key]++)exit 1
+            s=substr(s,RLENGTH+1)
+            if(key=="mode"){
+                if(!match(s,/^"(all|allowlist|local_only)"/))exit 1
+                mode=substr(s,2,RLENGTH-2);s=substr(s,RLENGTH+1)
+            }else if(key=="updated"){
+                if(!match(s,/^[0-9]+/) || RLENGTH>19 || (RLENGTH==19 && "x" substr(s,1,19)>"x9223372036854775807"))exit 1
+                s=substr(s,RLENGTH+1)
+            }else{
+                if(!match(s,/^\[[^][]*\]/))exit 1
+                list=substr(s,2,RLENGTH-2);s=substr(s,RLENGTH+1)
+                if(key=="macs" && list!=""){
+                    count=split(list,arr,",")
+                    if(count>32) exit 1
+                    for(i=1;i<=count;i++){
+                        if(arr[i]!~/^"[a-fA-F0-9.:-]+"$/) exit 1
+                        entry=canon(substr(arr[i],2,length(arr[i])-2))
+                        if(!length(entry)) exit 1
+                        if(!seen[entry]++) out=out " " entry
+                    }
+                }
+            }
+            if(length(s) && !sub(/^,/,"",s))exit 1
+        }
+        if(!length(mode))exit 1
+        print mode out
+    }' "$1"
 }
 
-is_mac() {
-    printf '%s' "$1" | grep -qE '^[0-9a-f]{2}(:[0-9a-f]{2}){5}$'
-}
-is_ipv4() {
-    printf '%s' "$1" | grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'
-}
-is_ipv6() {
-    # 至少两个冒号, 只含 hex / 冒号 / 点(v4 尾); 排除 MAC
-    is_mac "$1" && return 1
-    printf '%s' "$1" | grep -qE '^[0-9a-f:.]+$' || return 1
-    case "$1" in *:*:*) return 0 ;; esac
-    return 1
+read_conf() {
+    local tmp data
+    MODE=all; ENTRIES=""; CONF_ERR=""
+    [ -e "$CONF" ] || [ -L "$CONF" ] || return 0
+    MODE=local_only; CONF_ERR=invalid_config
+    if [ ! -r "$CONF" ] || [ ! -f "$CONF" ] || [ -L "$CONF" ]; then
+        CONF_ERR=permission_denied
+        return 0
+    fi
+    tmp=$(mktemp "$HNC_DIR/run/.webui_guard.XXXXXX") || return 0
+    if head -c 16385 "$CONF" > "$tmp" &&
+       [ "$(wc -c < "$tmp")" -le 16384 ] &&
+       data=$(wg_parse_conf "$tmp"); then
+        set -- $data
+        MODE=$1; shift; ENTRIES="$*"; CONF_ERR=""
+    fi
+    rm -f "$tmp"
 }
 
 # ─── 规则 ────────────────────────────────────────────────────────
-reject_tail() {  # $1=iptables 命令
-    run $1 -A $CHAIN -p tcp -j REJECT --reject-with tcp-reset || run $1 -A $CHAIN -j DROP
+# 读回只接受我们会生成的指令。既不执行 -S 的原文，也不按链名前缀清理。
+# 显式的 REJECT 和不支持 REJECT 时的 DROP 等价。每个端口必须恰有一个入口。
+wg_profile() {
+    printf '%s\n' "$1" | awk -v ports="$PORTS" '
+    BEGIN{n=split(ports,p," ");for(i=1;i<=n;i++) valid[p[i]]=1}
+    $1=="-N" && $2=="HNC_WEBUI" {chains++;next}
+    $1=="-A" && $NF=="HNC_WEBUI" && $(NF-1)~/^-[jg]$/ {
+        sub(/ -m tcp /," ")
+        if($0!~/^-A INPUT -p tcp --dport [0-9]+ -j HNC_WEBUI$/ || !valid[$6] || ++hooks[$6]>32) bad=1
+        next
+    }
+    $1=="-A" && $2=="HNC_WEBUI" {
+        sub(/ -m tcp /," ")
+        if($0=="-A HNC_WEBUI -i lo -j RETURN") op="LOCAL"
+        else if($0~/^-A HNC_WEBUI -i [A-Za-z0-9_.][A-Za-z0-9_.+-]* (-j DROP|-p tcp -j REJECT --reject-with tcp-reset)$/ && $4!="lo") op="BLOCK " $4
+        else if($0~/^-A HNC_WEBUI -m mac --mac-source [a-fA-F0-9:]+ -j RETURN$/) op="MAC " tolower($6)
+        else if($0~/^-A HNC_WEBUI -s [a-fA-F0-9:.]+(\/(128|32))? -j RETURN$/){
+            sub(/\/(128|32)$/,"",$4);op="SRC " tolower($4)
+        }
+        else if($0=="-A HNC_WEBUI -j RETURN")op="PASS"
+        else if($0=="-A HNC_WEBUI -j DROP" || $0=="-A HNC_WEBUI -p tcp -j REJECT --reject-with tcp-reset") op="DENY"
+        else bad=1
+        body=body "\n" op
+    }
+    END{
+        for(i=1;i<=n;i++)for(j=0;j<hooks[p[i]];j++)body=body "\nHOOK " p[i]
+        if(bad || chains>1 || (body!="" && chains!=1))exit 1
+        if(chains==1)print "CHAIN" body
+    }'
 }
 
-teardown() {  # $1=iptables 命令
-    for _p in $PORTS; do
-        _i=0
-        while run $1 -D INPUT -p tcp --dport "$_p" -j $CHAIN; do
-            _i=$((_i + 1)); [ "$_i" -ge 20 ] && break; [ "$DRY" = 1 ] && break
+wg_want() {
+    local e
+    printf 'CHAIN\nLOCAL\n'
+    for e in $CELL_IFACES $wan_lan $UPSTREAM_TUN_IFACES; do echo "BLOCK $e"; done
+    if [ "$MODE" = allowlist ]; then
+        for e in $ENTRIES; do
+            case "$e" in
+                ??:??:??:??:??:??) echo "MAC $e" ;;
+                *:*) [ "$1" != 6 ] || echo "SRC $e" ;;
+                *) [ "$1" != 4 ] || echo "SRC $e" ;;
+            esac
         done
-    done
-    run $1 -F $CHAIN
-    run $1 -X $CHAIN
-    unset _p _i
+    fi
+    if [ "$MODE" = all ]; then echo PASS; else echo DENY; fi
+    for e in $PORTS; do echo "HOOK $e"; done
 }
 
-build() {  # $1=iptables 命令  $2=4|6
-    _T=$1
-    LAST_RUN_ERR=""
-    _wan_lan=$(upstream_lan_ifaces)
-    run $_T -N $CHAIN          # 已存在时失败, 无妨
-    run $_T -F $CHAIN || return 1
-    run $_T -A $CHAIN -i lo -j RETURN || return 1
-    for _c in $CELL_IFACES $_wan_lan $UPSTREAM_TUN_IFACES; do
-        run $_T -A $CHAIN -i "$_c" -p tcp -j REJECT --reject-with tcp-reset \
-            || run $_T -A $CHAIN -i "$_c" -j DROP
-    done
-    case "$MODE" in
-        all)
-            run $_T -A $CHAIN -j RETURN || return 1
-            ;;
-        allowlist)
-            for _e in $ENTRIES; do
-                if is_mac "$_e"; then
-                    run $_T -A $CHAIN -m mac --mac-source "$_e" -j RETURN \
-                        || log "WARN: v$2 mac match failed for $_e (xt_mac missing?)"
-                elif [ "$2" = 4 ] && is_ipv4 "$_e"; then
-                    run $_T -A $CHAIN -s "$_e" -j RETURN
-                elif [ "$2" = 6 ] && is_ipv6 "$_e"; then
-                    run $_T -A $CHAIN -s "$_e" -j RETURN
-                fi
-            done
-            reject_tail "$_T" || return 1
-            ;;
-        local_only)
-            reject_tail "$_T" || return 1
-            ;;
-    esac
-    for _p in $PORTS; do
-        if ! run $_T -C INPUT -p tcp --dport "$_p" -j $CHAIN || [ "$DRY" = 1 ]; then
-            run $_T -I INPUT 1 -p tcp --dport "$_p" -j $CHAIN || return 1
-        fi
-    done
-    unset _T _c _e _p _wan_lan
-    return 0
+wg_write() {
+    local cmd=$1 old=$2 new=$3 op arg hooks=" " have=" "
+    [ "$new" != "$old" ] || return 0
+    # 优先保留仍需要的入口。对完整匹配的重复项或已撤销的端口才执行 -D。
+    while read -r op arg; do
+        [ "$op" = HOOK ] || continue
+        case "$hooks" in *" $arg "*) ;; *)
+            hooks="$hooks$arg "
+            case "
+$new
+" in *"
+HOOK $arg
+"*) have="$have$arg "; continue ;; esac ;;
+        esac
+        run $cmd -D INPUT -p tcp --dport "$arg" -j "$CHAIN" || return 1
+    done <<EOF
+$old
+EOF
+    if [ -z "$new" ]; then
+        run $cmd -F "$CHAIN" && run $cmd -X "$CHAIN"
+        return $?
+    fi
+    if [ -n "$old" ]; then run $cmd -F "$CHAIN" || return 1
+    else run $cmd -N "$CHAIN" || return 1; fi
+    while read -r op arg; do
+        case "$op" in
+            CHAIN) continue ;;
+            LOCAL) run $cmd -A "$CHAIN" -i lo -j RETURN ;;
+            BLOCK) run $cmd -A "$CHAIN" -i "$arg" -p tcp -j REJECT --reject-with tcp-reset ||
+                   run $cmd -A "$CHAIN" -i "$arg" -j DROP ;;
+            MAC) run $cmd -A "$CHAIN" -m mac --mac-source "$arg" -j RETURN ;;
+            SRC) run $cmd -A "$CHAIN" -s "$arg" -j RETURN ;;
+            PASS) run $cmd -A "$CHAIN" -j RETURN ;;
+            DENY) run $cmd -A "$CHAIN" -p tcp -j REJECT --reject-with tcp-reset ||
+                  run $cmd -A "$CHAIN" -j DROP ;;
+            HOOK) case "$have" in *" $arg "*) continue ;; esac
+                  run $cmd -I INPUT 1 -p tcp --dport "$arg" -j "$CHAIN" ;;
+            *) return 1 ;;
+        esac || return 1
+    done <<EOF
+$new
+EOF
+}
+
+wg_read() {
+    local rows
+    rows=$(hncf_read "$1" "$2") && wg_profile "$rows"
+}
+wg_sync() {
+    local cmd=$1 family=$2 old=$3 new=$4 after
+    [ "$old" != "$new" ] || return 0
+    wg_write "$cmd" "$old" "$new" || return 1
+    [ "$DRY" = 1 ] || { after=$(wg_read "$cmd" "$family") && [ "$after" = "$new" ]; }
+}
+wg_undo() {
+    local after
+    [ "$CMD" = apply ] && [ -n "$3" ] || return 0
+    if after=$(wg_read "$1" "$2") && wg_sync "$1" "$2" "$after" "$3"; then
+        log "rolled back v$2 access after failed update"
+    else
+        log "ERROR: v$2 access rollback unverified"
+    fi
 }
 
 classify_ipt_err() {
@@ -397,7 +520,8 @@ classify_ipt_err() {
 write_state() {
     [ "$DRY" = 1 ] && return 0
     mkdir -p "$HNC_DIR/run" 2>/dev/null || true
-    local _stmp="$STATE.tmp.$$"
+    local _stmp
+    _stmp=$(mktemp "$STATE.XXXXXX") || return 1
     if printf '%s\n' "$1" > "$_stmp" 2>/dev/null && [ -s "$_stmp" ]; then
         mv -f "$_stmp" "$STATE" 2>/dev/null || rm -f "$_stmp" 2>/dev/null || true
     else
@@ -408,7 +532,8 @@ write_state() {
 write_json_state() {  # $1=state $2=mode $3=entries $4=v4 $5=v6 $6=reason_code $7=detail
     [ "$DRY" = 1 ] && return 0
     mkdir -p "$HNC_DIR/run" 2>/dev/null || true
-    local _jtmp="$JSON_STATE.tmp.$$" _ts _det
+    local _jtmp _ts _det
+    _jtmp=$(mktemp "$JSON_STATE.XXXXXX") || return 1
     _ts=$(date +%s 2>/dev/null || echo 0)
     _det=$(printf '%s' "$7" | tr -d '"\\\r\n')
     if printf '{"state":"%s","mode":"%s","entries":%s,"ap_iface":"%s","v4":"%s","v6":"%s","reason_code":"%s","detail":"%s","ts":%s}\n' \
@@ -421,45 +546,76 @@ write_json_state() {  # $1=state $2=mode $3=entries $4=v4 $5=v6 $6=reason_code $
 
 count_entries() { set -- $ENTRIES; echo $#; }
 
+wg_fail() {
+    local family=$1 code=$2 v4s=skip v6s=skip
+    if [ "$family" = 6 ]; then v6s=fail; else v4s=fail; fi
+    log "ERROR: v$family $CMD failed (mode=$MODE reason=$code)"
+    write_state "failed mode=$MODE v4=$v4s v6=$v6s reason_code=$code ts=$(date +%s 2>/dev/null || echo 0)"
+    write_json_state "failed" "$MODE" "$n" "$v4s" "$v6s" "$code" "iptables v$family $CMD unverified"
+    echo "WEBUI_GUARD=failed v$family"
+    exit 1
+}
+
 case "$CMD" in
-    apply)
-        read_conf
-        check_sta_ap_same || true
-        n=$(count_entries)
-        if ! build "$IPT" 4; then
-            _f_rc=$(classify_ipt_err "$IPT")
-            log "ERROR: v4 apply failed (mode=$MODE reason=$_f_rc)"
-            write_state "failed mode=$MODE v4=fail reason_code=$_f_rc ts=$(date +%s 2>/dev/null || echo 0)"
-            write_json_state "failed" "$MODE" "$n" "fail" "skip" "$_f_rc" "iptables v4 apply failed"
-            echo "WEBUI_GUARD=failed v4"
-            exit 1
+    apply|remove)
+        n=0
+        . "$HNC_DIR/bin/hnc_filter_verify.sh" || exit 1
+        if [ "$DRY" != 1 ]; then
+            hncf_lock webui_guard || { echo "WEBUI_GUARD=busy"; exit 12; }
+        fi
+        old4=""; old6=""; new4=""; new6=""; HNCF_PARTIAL=0
+        if [ "$CMD" = apply ]; then
+            read_conf
+            check_sta_ap_same || true
+            wan_lan=$(upstream_lan_ifaces)
+            n=$(count_entries)
+            new4=$(wg_want 4)
+            new6=$(wg_want 6)
+        fi
+        if [ "$DRY" != 1 ]; then
+            hncf_tables || wg_fail "$HNCF_FAILED" read_failed
+            old4=$(wg_profile "$HNCF4") || wg_fail 4 conflict
+            if [ "$v6" = 1 ]; then old6=$(wg_profile "$HNCF6") || wg_fail 6 conflict; fi
+        fi
+        if ! wg_sync "$IPT" 4 "$old4" "$new4"; then
+            wg_undo "$IPT" 4 "$old4"
+            wg_fail 4 "$(classify_ipt_err "$IPT")"
         fi
         v6s=skip
         if [ "$v6" = 1 ]; then
-            if build "$IP6T" 6; then v6s=ok; else v6s=fail; log "WARN: v6 apply failed (mode=$MODE)"; fi
+            if ! wg_sync "$IP6T" 6 "$old6" "$new6"; then
+                wg_undo "$IP6T" 6 "$old6"
+                wg_undo "$IPT" 4 "$old4"
+                wg_fail 6 "$(classify_ipt_err "$IP6T")"
+            fi
+            v6s=ok
         fi
+        if [ "$CMD" = remove ]; then
+            log "removed"
+            write_state "removed reason_code=ok ts=$(date +%s 2>/dev/null || echo 0)"
+            write_json_state "removed" "all" "0" "removed" "removed" "ok" "webui firewall guard removed"
+            echo "WEBUI_GUARD=removed"
+            exit 0
+        fi
+        result=applied
         _ok_rc="ok"
         _ok_det="webui firewall guard active"
-        if [ -n "$CONF_ERR" ]; then
+        if [ "$HNCF_PARTIAL" = 8 ]; then
+            result=partial
+            _ok_rc=ipv6_unsupported
+            _ok_det="IPv6 filter unavailable"
+        elif [ -n "$CONF_ERR" ]; then
             _ok_rc="$CONF_ERR"
-            _ok_det="config unreadable, fail-closed to local_only"
+            _ok_det="config invalid, fail-closed to local_only"
         elif [ "$STA_AP_SAME" = "1" ]; then
             _ok_rc="sta_ap_same_iface"
             _ok_det="single-iface AP detected (${AP_IFACE_CACHE}), preserved AP access on shared interface"
         fi
-        log "applied mode=$MODE entries=$n v6=$v6s reason_code=$_ok_rc ports=$PORTS"
-        write_state "applied mode=$MODE entries=$n v4=ok v6=$v6s reason_code=$_ok_rc ts=$(date +%s 2>/dev/null || echo 0)"
-        write_json_state "applied" "$MODE" "$n" "ok" "$v6s" "$_ok_rc" "$_ok_det"
-        echo "WEBUI_GUARD=applied mode=$MODE entries=$n v6=$v6"
-        ;;
-    remove)
-        AP_IFACE_CACHE=""
-        teardown "$IPT"
-        [ "$v6" = 1 ] && teardown "$IP6T"
-        log "removed"
-        write_state "removed reason_code=ok ts=$(date +%s 2>/dev/null || echo 0)"
-        write_json_state "removed" "all" "0" "removed" "removed" "ok" "webui firewall guard removed"
-        echo "WEBUI_GUARD=removed"
+        log "$result mode=$MODE entries=$n v6=$v6s reason_code=$_ok_rc ports=$PORTS"
+        write_state "$result mode=$MODE entries=$n v4=ok v6=$v6s reason_code=$_ok_rc ts=$(date +%s 2>/dev/null || echo 0)"
+        write_json_state "$result" "$MODE" "$n" "ok" "$v6s" "$_ok_rc" "$_ok_det"
+        echo "WEBUI_GUARD=$result mode=$MODE entries=$n v6=$v6"
+        exit "$HNCF_PARTIAL"
         ;;
     status)
         read_conf

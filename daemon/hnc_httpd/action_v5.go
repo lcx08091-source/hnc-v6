@@ -530,14 +530,16 @@ func actionPairRevoke(s *server, p map[string]string) actionResp {
 }
 
 func actionCleanupRules(hncDir string) actionResp {
-	rc, out := runBin(hncDir, "cleanup.sh", "rules")
+	rc, out := runBin(hncDir, "cleanup.sh", "rules", "--daemon")
 	// 部分执行也会改变实际状态，禁止继续沿用清理前缓存。
 	rulesStore.Invalidate(hncDir)
 	InvalidateDataplaneReconcileNative(hncDir, "")
-	if rc == 0 && strings.TrimSpace(out) == "HNC_CLEANUP=verified" {
-		return actionResp{OK: true, Status: actionStatusVerified}.withStep("cleanup", actionStepVerified)
-	}
 	detail := strings.TrimSpace(out)
+	if err := finishTun0ShellCleanup(hncDir, rc, detail); err == nil {
+		return actionResp{OK: true, Status: actionStatusVerified}.withStep("cleanup", actionStepVerified)
+	} else {
+		log.Printf("cleanup rules incomplete: %v", err)
+	}
 	if rc == 0 || detail == "" {
 		detail = "未能确认清理结果，请检查服务日志并重试"
 	}

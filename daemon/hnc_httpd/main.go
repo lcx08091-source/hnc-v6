@@ -53,6 +53,7 @@ var (
 
 // 升级快照和开机早恢复前使用同一套单实例锁与事务恢复逻辑，不启动服务。
 var flagRescueRun = flag.Bool("rescue-run", false, "verify and migrate legacy runtime snapshots, then exit")
+var flagCleanupTun0 = flag.Bool("cleanup-tun0", false, "release verified VPN coexistence rules and exit")
 var flagRecoverBackup = flag.Bool("recover-backup", false, "recover interrupted backup and exit")
 var flagRollbackConfig = flag.String("rollback-config", "", "snapshot or restore upgrade configuration and exit")
 
@@ -159,7 +160,15 @@ func (s *server) watchdogVersion() string {
 
 func main() {
 	flag.Parse()
-	if *flagRescueRun && (*flagDPIRules != "" || *flagVersion) {
+	// 所有离线维护入口互斥，参数错误不得绕过实例锁进入其他动作。
+	maintenanceCount := 0
+	for _, enabled := range []bool{*flagRescueRun, *flagCleanupTun0, *flagRecoverBackup, *flagRollbackConfig != ""} {
+		if enabled {
+			maintenanceCount++
+		}
+	}
+	maintenance := maintenanceCount > 0
+	if maintenance && (maintenanceCount != 1 || *flagDPIRules != "" || *flagVersion || flag.NArg() != 0) {
 		log.Print("conflicting maintenance modes")
 		os.Exit(65)
 	}
@@ -204,13 +213,8 @@ func main() {
 		}
 	}
 
-	if *flagRescueRun && (*flagRecoverBackup || *flagRollbackConfig != "") {
-		log.Print("conflicting maintenance modes")
-		os.Exit(65)
-	}
-	maintenance := *flagRecoverBackup || *flagRollbackConfig != "" || *flagRescueRun
 	if maintenance {
-		if *flagRollbackConfig != "" && (*flagRecoverBackup || *flagRollbackConfig != "snapshot" && *flagRollbackConfig != "restore") {
+		if *flagRollbackConfig != "" && *flagRollbackConfig != "snapshot" && *flagRollbackConfig != "restore" {
 			log.Print("invalid rollback mode")
 			os.Exit(65)
 		}
@@ -274,6 +278,14 @@ func main() {
 		if err := rescueOnce(*flagHNCDir); err != nil {
 			log.Fatalf("runtime rescue incomplete: %v", err)
 		}
+		return
+	}
+	// 卸载和停机仅依赖本次启动的归属台账，不读取或改写损坏的业务配置。
+	if *flagCleanupTun0 {
+		if err := cleanupTun0(*flagHNCDir); err != nil {
+			log.Fatalf("VPN 规则未能核验清理: %v", err)
+		}
+		fmt.Println("HNC_TUN0=verified")
 		return
 	}
 	// 持有单实例锁时优先恢复被中断的配置事务。在确认旧文件一致前不读取配置或启动后台写者。

@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -122,7 +123,7 @@ func offloadNeedsCleanup(runPath string) bool {
 			return true
 		}
 	}
-	if b, err := os.ReadFile(filepath.Join(runPath, "offload_guard.state")); err == nil {
+	if b, err := readWDFile(filepath.Join(runPath, "offload_guard.state"), 8192); err == nil {
 		for _, ln := range strings.Split(string(b), "\n") {
 			if strings.TrimSpace(ln) == "fallback=1" {
 				return true
@@ -255,9 +256,9 @@ func offloadEarlyWake(wake, level string, prevClients, curClients int) bool {
 }
 
 // startOffloadSched 常驻 goroutine: 20 秒后第一轮, 之后按 plan 睡; StateIdle 待机零唤醒。
-func startOffloadSched() {
-	go offloadLoop()
-	go clsactLoop()
+func startOffloadSched(workers *sync.WaitGroup) {
+	workers.Go(offloadLoop)
+	workers.Go(clsactLoop)
 }
 
 func sleepOffloadFirstDelay(d time.Duration) bool {

@@ -1,6 +1,35 @@
 #!/system/bin/sh
 # 由安全策略脚本加载。只读 filter 表，识别内核明确缺失的 IPv6 能力。
 # 锁忙、无权限、读空或 ip6tables 程序异常都不能作为「本机不支持」的证据。
+# 只串行化同一策略的重放和配置更新，避免占用 TC / 恢复主锁。
+hncf_unlock() {
+    local owner
+    [ -d "$HNCF_LOCK" ] && [ ! -L "$HNCF_LOCK" ] &&
+        [ -f "$HNCF_LOCK/owner" ] && [ ! -L "$HNCF_LOCK/owner" ] &&
+        IFS= read -r owner < "$HNCF_LOCK/owner" && [ "$owner" = "$HNCF_OWNER" ] &&
+        rm -f "$HNCF_LOCK/owner" && rmdir "$HNCF_LOCK" 2>/dev/null
+}
+hncf_lock() {
+    local now
+    case "$1" in webui_guard|whitelist_sync|quic_block_sync|connblock_sync|encdns_sync) ;; *) return 1 ;; esac
+    HNCF_LOCK="$HNC_DIR/run/$1.lock"
+    now=$(date +%s) || return 1
+    mkdir -p "$HNC_DIR/run" || return 1
+    if ! mkdir "$HNCF_LOCK" 2>/dev/null; then
+        [ -d "$HNCF_LOCK" ] && [ ! -L "$HNCF_LOCK" ] &&
+            [ -r "$HNC_DIR/bin/tc_ownership.sh" ] && . "$HNC_DIR/bin/tc_ownership.sh" &&
+            tc_regular_or_missing "$HNCF_LOCK/owner" &&
+            tc_lock_reclaim "$HNCF_LOCK" "$now" &&
+            mkdir "$HNCF_LOCK" 2>/dev/null || return 12
+    fi
+    HNCF_OWNER="$$ $1 $now"
+    if ! (set -C; printf '%s\n' "$HNCF_OWNER" > "$HNCF_LOCK/owner"); then
+        rmdir "$HNCF_LOCK" 2>/dev/null
+        return 1
+    fi
+    trap 'hncf_unlock' EXIT
+}
+
 hncf_read() {
     local cmd=$1 family=$2 out rc=0
     cmd=${cmd% -w}
@@ -29,7 +58,9 @@ hncf_read() {
 # 写前先探测所有可用栈，写后再独立读取。退出码 8 只用于明确的单栈降级。
 hncf_tables() {
     local rc=0
+    HNCF_FAILED=4
     HNCF4=$(hncf_read "$IPT" 4) || return 14
+    HNCF_FAILED=6
     HNCF6=$(hncf_read "$IP6T" 6) || rc=$?
     case "$rc" in
         0) v6=1; HNCF_PARTIAL=0 ;;
@@ -37,6 +68,7 @@ hncf_tables() {
         8) v6=0; HNCF_PARTIAL=8 ;;
         *) return 14 ;;
     esac
+    HNCF_FAILED=0
 }
 hncf_enabled() {
     local key=$1 f="$HNC_DIR/data/rules.json" value rc=0

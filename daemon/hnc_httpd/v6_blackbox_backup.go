@@ -22,6 +22,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -1556,6 +1557,9 @@ func canonicalCompactJSON(raw []byte) ([]byte, error) {
 	if len(trimmed) > v6BackupMaxSingleFile {
 		return nil, fmt.Errorf("json file exceeds %d bytes cap", v6BackupMaxSingleFile)
 	}
+	if !jsontext.Value(trimmed).IsValid() {
+		return nil, errors.New("invalid json or duplicate field in backup")
+	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
 	var val any
@@ -1752,14 +1756,8 @@ func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error
 			}
 		}
 	case "webui_access.json":
-		var wc webuiAccessCfg
-		if err := json.Unmarshal(canon, &wc); err != nil {
+		if _, err := decodeWebUIACL(canon); err != nil {
 			return fmt.Errorf("webui_access.json: %w", err)
-		}
-		switch wc.Mode {
-		case webuiModeAll, webuiModeAllowlist, webuiModeLocalOnly:
-		default:
-			return fmt.Errorf("webui_access.json: invalid mode %q", wc.Mode)
 		}
 	case "leakguard_config.json":
 		scopes := []map[string]any{rootObj}
@@ -2369,6 +2367,11 @@ func (s *server) apiBackupPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !s.lockActionForHTTP(w, r) {
+		return
+	}
+	// 连接封锁、WebUI 及加密 DNS 可能依次重放，另含原生策略和写后回读。
+	if !setActionWriteBudget(w, 240*time.Second) {
+		s.actionMu.Unlock()
 		return
 	}
 	restored, rErr := restoreValidatedBackupBundle(s.hncDir, canonMap, s)

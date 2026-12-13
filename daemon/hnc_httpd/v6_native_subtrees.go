@@ -2115,11 +2115,14 @@ func (s *server) apiV6NativeSubtreesPost(w http.ResponseWriter, r *http.Request)
 	}
 	switch strings.TrimSpace(req.Action) {
 	case "full_restore", "":
-		if !s.lockActionForHTTP(w, r) {
+		if !s.lockRepairForHTTP(w, r) {
 			return
 		}
-		rep, err := s.NativeFullRestoreV6()
-		s.actionMu.Unlock()
+		rep, err := func() (V6NativeRestoreReport, error) {
+			defer s.actionMu.Unlock()
+			defer s.manualRepair.Store(false)
+			return s.NativeFullRestoreV6()
+		}()
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error(), "report": rep, "dynamic_qos": rep.QoSRatios})
 			return

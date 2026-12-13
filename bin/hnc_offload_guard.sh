@@ -968,6 +968,31 @@ og_unlock() {
 }
 
 case "${1:-}" in
+    restore_tether)
+        # 卸载恰逢系统设置服务尚未就绪时，仅重试当时未归还的三态开关。
+        # 旧任务不能覆盖重装后的新代策略，也不能在此操作 IPC、BPF 或接口。
+        [ "$#" = 2 ] && [ -n "$2" ] || exit 2
+        [ "${HNC_TEST_MODE:-}" != 1 ] || [ -n "${HNC_SETTINGS_BIN:-}" ] || exit 74
+        [ ! -L "$OG_LOCK" ] && [ ! -L "$OG_LOCK/pid" ] &&
+            { [ ! -e "$OG_LOCK/pid" ] || [ -f "$OG_LOCK/pid" ]; } || exit 74
+        og_lock 20 || exit 75
+        trap 'og_unlock' EXIT
+        trap 'exit 1' HUP INT TERM
+        [ ! -L "$DATA_DIR/hnc.paused" ] && [ -f "$DATA_DIR/hnc.paused" ] || exit 74
+        for _rt_path in "$ORIG_TETHER_DATA" "$ORIG_TETHER_FILE" "$SUPPRESSED_FLAG_DATA"; do
+            [ ! -L "$_rt_path" ] && { [ ! -e "$_rt_path" ] || [ -f "$_rt_path" ]; } || exit 74
+        done
+        for _rt_role in httpd watchdog service sentinel hotspotd dpid; do
+            [ ! -e "$RUN/$_rt_role.pid" ] || exit 74
+        done
+        _rt_file="$ORIG_TETHER_DATA"
+        [ -f "$_rt_file" ] || _rt_file="$ORIG_TETHER_FILE"
+        [ -f "$_rt_file" ] && _rt_id=$(stat -c '%d:%i:%s:%Y:%Z' "$_rt_file" 2>/dev/null) &&
+            _rt_value=$(strip_ws < "$_rt_file") && [ "$_rt_id:$_rt_value" = "$2" ] || exit 74
+        tether_hal_restore || exit 1
+        if has_orig_tether_backup; then exit 1; fi
+        echo HNC_TETHER=verified
+        ;;
     plan)
         if ! og_lock; then
             log "WARN: offload_guard.lock busy on plan"

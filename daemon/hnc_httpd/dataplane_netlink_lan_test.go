@@ -186,7 +186,7 @@ func TestLANFastlaneReconcileLockBoundary(t *testing.T) {
 			if e != nil || !strings.Contains(string(b), " "+origin+" ") {
 				t.Fatalf("missing lock during reconciliation: %q %v", b, e)
 			}
-			return "", os.ErrNotExist
+			return "-P PREROUTING ACCEPT\n-P FORWARD ACCEPT", nil
 		}
 		if origin == "multi_iface" {
 			if _, err := s.ReconcileMultiDownstreamV6(); err != nil {
