@@ -246,6 +246,20 @@ assert_contains "$(cat "$rr/actions")" 'tc_manager.restore' &&
 assert_contains "$(cat "$rr/actions")" 'set_isolation wlan2 on' && test_pass
 mock_teardown
 
+test_start "watchdog：HTB 缺失且一次性日志为管道时继续补黑名单和隔离"
+repair_setup
+printf '{"schema":2,"probe_complete":true,"generated_at":%s,"probe_iface":"wlan2","probe_ifindex":5,"tc_htb":false,"uplink_supported":false}\n' "$(date +%s)" > "$rr/capabilities.json"
+echo 'aa:bb:cc:dd:ee:05 chat 2' > "$HNC_DIR/data/app_limits.flat"
+mkfifo "$rr/tc_htb_unsupported_logged"
+repair_rc=0
+HNC_WATCHDOG_GO=1 timeout 7 sh "$HNC_DIR/bin/watchdog.sh" action full_restore audit wlan2 5 >"$rr/out" 2>&1 || repair_rc=$?
+if [ "$repair_rc" = 8 ] && [ -p "$rr/tc_htb_unsupported_logged" ] &&
+    [ ! -e "$rpc" ] && [ ! -d "$rr/watchdog_restore.lock" ] && [ ! -e "$rr/app_limit.dirty" ] &&
+    ! grep -q '^tc_manager.init ' "$rr/actions" &&
+    grep -q '^tc_manager.restore restore wlan2 ' "$rr/actions" &&
+    grep -q 'set_isolation wlan2 on' "$rr/actions"; then test_pass
+else test_fail "诊断记录阻塞降级恢复，rc=$repair_rc"; fi
+mock_teardown
 
 test_start "watchdog：初始化与迁移在动作派发后接口换代，禁止清旧口或重放新口"
 repair_setup

@@ -85,7 +85,6 @@ log_error() {
 # from apply/init/restore/watchdog paths. Downlink HTB/netem stays usable.
 CAP_FILE="$HNC_DIR/run/capabilities.json"
 UPLINK_MARKER="$HNC_DIR/run/uplink_unsupported"
-UPLINK_LOG_ONCE="$HNC_DIR/run/uplink_unsupported_logged"
 
 # hotfix17.5: QoS profile for MIUI/root-HTB fallback.
 # compat   = safer bursts, better compatibility with Android Wi-Fi drivers.
@@ -125,7 +124,7 @@ qos_root_fallback_active() {
 
 sqm_mode_raw() {
     local v
-    v=$(cat "$SQM_MODE_FILE" 2>/dev/null | head -1 | tr -d '\r\n ' | tr 'A-Z' 'a-z')
+    v=$(tc_marker_value "$SQM_MODE_FILE" | tr -d '\r\n ' | tr 'A-Z' 'a-z')
     [ -n "$v" ] || v=$(json_top_string sqm_mode | tr -d '\r\n ' | tr 'A-Z' 'a-z')
     case "$v" in
         off|disable|disabled|0|false|no|"") echo off ;;
@@ -405,7 +404,7 @@ default_class_leaf_ensure() {
 # 用户配了真实延迟/抖动/丢包时叶子一律是 netem(ensure_device_class/set_netem_only 保证)。
 leaf_aqm_mode() {
     local v
-    v=$(cat "$LEAF_AQM_FILE" 2>/dev/null | head -1 | tr -d '\r\n ' | tr 'A-Z' 'a-z')
+    v=$(tc_marker_value "$LEAF_AQM_FILE" | tr -d '\r\n ' | tr 'A-Z' 'a-z')
     [ -n "$v" ] || v=$(json_top_string tc_leaf_aqm 2>/dev/null | tr -d '\r\n ' | tr 'A-Z' 'a-z')
     [ -n "$v" ] || v=$(tr -d '\n' 2>/dev/null < "$RULES_FILE" | sed -nE 's/.*"tc_leaf_aqm"[[:space:]]*:[[:space:]]*(true|false).*/\1/p' | head -1)
     case "$v" in
@@ -485,9 +484,10 @@ log_tc_unsupported_once() {
     local where=${1:-tc} kind=${2:-tc}
     mkdir -p "$HNC_DIR/run" 2>/dev/null || true
     local once="$HNC_DIR/run/${kind}_unsupported_logged"
-    if [ ! -f "$once" ]; then
+    # 诊断记录不参与是否支持的判定。不可在持锁时打开已有 FIFO 或链接。
+    if [ ! -e "$once" ] && [ ! -L "$once" ]; then
         log "$where: $kind unsupported by capabilities; skip tc operation and return fast"
-        echo 1 > "$once" 2>/dev/null || true
+        tc_save_marker "$once" 1 || log_error "cannot record $kind warning"
     fi
 }
 
@@ -500,20 +500,6 @@ cap_uplink_mode_value() {
     tc_runtime_caps
     [ "$TC_CAP_UP_MODE" != unknown ] || return 1
     printf '%s\n' "$TC_CAP_UP_MODE"
-}
-
-log_uplink_unsupported_once() {
-    local where=${1:-tc}
-    mkdir -p "$HNC_DIR/run" 2>/dev/null || true
-    if [ ! -f "$UPLINK_MARKER" ]; then
-        local now
-        now=$(date +%s 2>/dev/null || echo 0)
-        printf '%s\n' "{\"ifb_unsupported\":true,\"since\":$now,\"reason\":\"capability_probe uplink_supported=false\"}" > "$UPLINK_MARKER" 2>/dev/null || true
-    fi
-    if [ ! -f "$UPLINK_LOG_ONCE" ]; then
-        log "$where: uplink unsupported by capabilities; skip IFB/mirred and use downlink-only / egress-only mode"
-        echo 1 > "$UPLINK_LOG_ONCE" 2>/dev/null || true
-    fi
 }
 
 # ═══════════════════════════════════════════════════════════════
