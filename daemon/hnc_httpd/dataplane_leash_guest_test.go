@@ -332,6 +332,20 @@ func runLeashFlowGuest(t *testing.T, dir string, idx int) {
 		t.Fatalf("no prior connmark restored: %s", readback)
 	}
 	t.Logf("same forwarded UDP tuple, leashed=%d bypass delta=%d, HNC_RESTORE=%s", firstSent, bypassSent, readback)
+	// 另一个更新域名恰好共用相同的客户端 IP 和 CDN 端点，仍须尊重刚才的放行。
+	overlap := first
+	overlap.FlowKey = "shared"
+	overlap.DstHost = "au.download.windowsupdate.com"
+	e.ObserveFlows(now.Add(2*time.Second), []UpdateFlowInput{first, next, overlap})
+	if st := e.summary(); st["dataplane_status"] != "partial" || st["unapplied_count"] != 1 || st["applied_count"] != 1 || send() != 0 {
+		t.Fatalf("shared bypass not honored: %+v", st)
+	}
+	overlap.DstIP = "198.18.0.3"
+	e.ObserveFlows(now.Add(3*time.Second), []UpdateFlowInput{first, next, overlap})
+	if st := e.summary(); st["dataplane_status"] != "applied" || st["applied_count"] != 2 || send() != 0 {
+		t.Fatalf("distinct endpoints did not recover: %+v", st)
+	}
+	t.Log("shared endpoint preserved bypass, unrelated target stayed active, distinct endpoint recovered")
 	e.ObserveFlows(now.Add(time.Hour), nil)
 	if e.summary()["dataplane_status"] != "idle" {
 		t.Fatalf("flow cleanup: %+v", e.summary())

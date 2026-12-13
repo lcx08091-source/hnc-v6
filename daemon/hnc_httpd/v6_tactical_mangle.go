@@ -51,7 +51,34 @@ func tacticalOwnedRow(chain string, row []string) bool {
 			extra = 1
 		}
 		if chain == leashMangleChainName {
-			return dst && mac != src && (!mac || has("-m=mac")) && len(strings.Fields(norm)) == 4+extra
+			// 兼容旧版仅 MAC + 目的地址。新版上行必须同时证明源地址、MAC 和目标地址。
+			if !dst || !src && !mac || mac != has("-m=mac") {
+				return false
+			}
+			n := 4
+			if mac {
+				n = 5
+				if src {
+					n++
+				}
+			}
+			if len(strings.Fields(norm)) != n || len(row) != 2*n {
+				return false
+			}
+			var pair leashEndpoint
+			for _, f := range strings.Fields(norm) {
+				if value, ok := strings.CutPrefix(f, "-s="); ok {
+					pair.src = value
+				}
+				if value, ok := strings.CutPrefix(f, "-d="); ok {
+					pair.dst = value
+				}
+			}
+			if !src {
+				pair.src = pair.dst
+			}
+			_, valid := canonicalLeashEndpoint(pair)
+			return valid
 		}
 		return !src && mac != dst && (!mac || has("-m=mac")) && has("-m=mark") && has(fmt.Sprintf("!--mark=%x/%x", v6LeashDefaultMark&mask, mask)) && len(strings.Fields(norm)) == 5+extra
 	}

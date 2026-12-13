@@ -740,8 +740,8 @@ func BuildUpdateLeashManglePayloads(leashed []UpdateLeashSession, devIPsByMAC ma
 			return sorted[i].SessionKey < sorted[j].SessionKey
 		})
 
-		seenUp := make(map[string]bool)
-		seenDn := make(map[string]bool)
+		seenUp := make(map[leashDeviceEndpoint]bool)
+		seenDn := make(map[leashEndpoint]bool)
 		for _, sess := range sorted {
 			mac := canonMAC(sess.MAC)
 			dstIP := net.ParseIP(strings.TrimSpace(sess.DstIP))
@@ -770,36 +770,25 @@ func BuildUpdateLeashManglePayloads(leashed []UpdateLeashSession, devIPsByMAC ma
 			}
 			sort.Strings(cliIPs)
 
+			b, bits := &b6, 128
 			if isDstV4 {
-				d4 := dstIP.To4().String()
-				upKey := "4|" + mac + "|" + d4
-				if !seenUp[upKey] {
-					seenUp[upKey] = true
-					fmt.Fprintf(&b4, "-A %s -m mac --mac-source %s -d %s/32 -j MARK --set-xmark %s\n",
-						leashMangleChainName, mac, d4, xmark)
+				b, bits = &b4, 32
+			}
+			for _, cli := range cliIPs {
+				pair, valid := canonicalLeashEndpoint(leashEndpoint{cli, dstCanon})
+				if !valid {
+					continue
 				}
-				for _, c4 := range cliIPs {
-					dnKey := "4|" + d4 + "|" + c4
-					if !seenDn[dnKey] {
-						seenDn[dnKey] = true
-						fmt.Fprintf(&b4, "-A %s -s %s/32 -d %s/32 -j MARK --set-xmark %s\n",
-							leashMangleChainName, d4, c4, xmark)
-					}
+				id := leashDeviceEndpoint{mac, pair}
+				if !seenUp[id] {
+					seenUp[id] = true
+					fmt.Fprintf(b, "-A %s -s %s/%d -m mac --mac-source %s -d %s/%d -j MARK --set-xmark %s\n",
+						leashMangleChainName, pair.src, bits, mac, pair.dst, bits, xmark)
 				}
-			} else {
-				upKey := "6|" + mac + "|" + dstCanon
-				if !seenUp[upKey] {
-					seenUp[upKey] = true
-					fmt.Fprintf(&b6, "-A %s -m mac --mac-source %s -d %s/128 -j MARK --set-xmark %s\n",
-						leashMangleChainName, mac, dstCanon, xmark)
-				}
-				for _, c6 := range cliIPs {
-					dnKey := "6|" + dstCanon + "|" + c6
-					if !seenDn[dnKey] {
-						seenDn[dnKey] = true
-						fmt.Fprintf(&b6, "-A %s -s %s/128 -d %s/128 -j MARK --set-xmark %s\n",
-							leashMangleChainName, dstCanon, c6, xmark)
-					}
+				if !seenDn[pair] {
+					seenDn[pair] = true
+					fmt.Fprintf(b, "-A %s -s %s/%d -d %s/%d -j MARK --set-xmark %s\n",
+						leashMangleChainName, pair.dst, bits, pair.src, bits, xmark)
 				}
 			}
 		}
