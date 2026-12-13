@@ -1780,8 +1780,8 @@ cases['logout-revocation-feedback'] = async function () {
     setTimeout: (fn, delay) => { if (delay === 600) timers.push(fn); }, clearTimeout: () => {}
   });
   const _mh = {}, dialog = {dataset:{}};
-  const h = loadSafe([js('sheets'), js('main')], ['leaveModalPage', 'afterModalHistory', '_mhClearFlight', 'logoutCurrentSession', 'hncControlBlocked'], {
-    _mh, _mhModalFlags: () => ({target:0}),
+  const h = loadSafe([js('sheets'), js('main')], ['holdModalBack', 'leaveModalPage', 'afterModalHistory', '_mhClearFlight', 'logoutCurrentSession', 'hncControlBlocked'], {
+    _mh, _mhModalFlags: () => ({target:0}), syncModalHistory: () => {},
     S, location, ...req, api: { post: async () => { if (response && response.message) throw response; return response; } },
     pollT: 0, clearTimeout: () => {}, stopSSE: () => stopped++, stopSlowPolls: () => stopped++, v6OnVisibility: () => stopped++,
     esc: msg => String(msg).replace(/</g, '&lt;'), controlBusy: false, controlPaused: false,
@@ -1789,7 +1789,7 @@ cases['logout-revocation-feedback'] = async function () {
     sheet: (msg, opt) => { dialog.dataset.kind = opt.kind; warnings.push(msg); onClose = opt.onClose; }, toast: msg => warnings.push(msg)
   });
   for (response of [{}, { ok: false }, new Error('请求超时')]) {
-    assert(!await h.logoutCurrentSession() && location.href === '/' && !S.logoutPending && !dialog.dataset.kind && warnings.at(-1).includes('退出未确认'), '失效回执和超时不应直接跳转');
+    assert(!await h.logoutCurrentSession() && location.href === '/' && !S.logoutPending && !_mh.holdBack && !dialog.dataset.kind && warnings.at(-1).includes('退出未确认'), '失效回执和超时不应直接跳转');
   }
   response = req.HttpError('会话状态暂时无法核实', 503, { error: 'session_unavailable', detail: '会话状态暂时无法核实' });
   assert(!await h.logoutCurrentSession() && !h.hncControlBlocked() && !S.logoutPending && stopped === 0 &&

@@ -69,6 +69,15 @@ function leaveModalPage(url) {
   }
   afterModalHistory(function () { location.href = url; });
 }
+// 等待回执时允许手动收起进度框。暂缓主动回退，避免迟到的 popstate
+// 误关下一张告警。浏览器自身的返回操作仍由 popstate 正常处理。
+function holdModalBack() {
+  _mh.holdBack = true;
+  return function () {
+    _mh.holdBack = false;
+    syncModalHistory();
+  };
+}
 function _mhFlush() {
   _mh.scheduled = false;
   var f = _mhSyncRootClass();
@@ -91,6 +100,7 @@ function _mhFlush() {
       }
     } catch (_) {}
   } else if (delta < 0) {
+    if (_mh.holdBack) return;
     _mh.curDepth = f.target;
     _mh.inFlight = true;
     if (_mh.timer) clearTimeout(_mh.timer);

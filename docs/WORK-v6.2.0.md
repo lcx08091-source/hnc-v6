@@ -10,6 +10,7 @@
 | 撤销后仍可能使用旧鉴权结果，退出反馈和存储状态不一致 | `4f26089`、`1bcbf03` 复核会话，限定重试范围。`TestSessionChangesDuringVerification620`、`TestSessionRevokeReplay620`、`TestSessionIndependentRetry620`、`TestSessionQueueRecovery620` 和 `logout-revocation-feedback` | 临时目录、受控并发与本机接口。真机重启持久化和多浏览器复测见[真机指南](ANDROID-v6.2.0.md) |
 | 关闭退出告警时历史回退取消配对页导航，迟到的 DNS 日志替换告警并提前触发跳转 | `4e3fa1e` 丢弃退出时的旧日志响应，等待已发起的历史回退。复核发现回退比兜底定时器更慢时仍会取消导航，改为确认、等待与告警共用一层，离开时直接替换弹窗的历史条目 | `settings_lazy_contract.cjs` 核对告警保留和最终落点。回环 HTTP 与 HTTPS 另接临时 Go 服务，真实配对和退出，网络统计使用夹具 |
 | 写入历史记录被拒绝后关闭弹窗误退页面 | `sheets.js` 只累计成功的写入 | `modal-history-write-failure` 覆盖全部或部分拒绝、回退事件缺失。手机系统返回键待验 |
+| 在退出请求等待中收起弹窗，迟到的回退仍会关掉撤销失败提示 | `b22ebd9` 后又复现遮罩和 Esc 组合。`holdModalBack` 让用户照常收起进度框，等回执到达才同步程序主动回退 | `settings_lazy_contract.cjs` 挂起退出响应并点遮罩，验证回执、日志返回和最终落点。回环另测 Esc 及浏览器返回 |
 | 只有候选版回退副本时，混合运行目录或缺失的应用规则会被打包进唯一的备份 | `bin/hnc_rollback.sh` 保护 HNC 创建、同版且有明确标识的副本。确认回退后只刷新脱敏配置，刷新失败时保留原件和钉住状态。不同代的候选正常轮换，正式版备份仍优先保留 | `test/unit/test_rollback.sh` 新增混合目录与换代断言。`test/fixtures/upgrade620.py` 默认读取 6.1.1，`--from-rc1` 读取 RC1，`--via-rc1` 配合 RC1 版 Linux 助手核验连续升级。Android 安装器待验 |
 
 ## 基线和范围

@@ -2658,14 +2658,17 @@ function logoutCurrentSession() {
   S.logoutPending = true;
   // 在同一层历史记录里展示进度和结果，避免上一个弹窗迟到的 popstate 关闭告警。
   sheet('<h3 role="status">正在退出…</h3>', { kind: 'logout-pending' });
+  var releaseBack = holdModalBack();
   function closePending() { if ($('#sheet').dataset.kind === 'logout-pending') closeSheet(0); }
   function returnToPair() { leaveModalPage('/pair'); }
   return api.post('/api/logout', {}).then(function (r) {
     if (!r || r.ok !== true) throw HttpError(r && r.error || '未收到退出确认', 200, r);
+    releaseBack();
     closePending();
     returnToPair();
     return true;
   }).catch(function (e) {
+    releaseBack();
     var body = e && e.body;
     if (body && body.error === 'revoke_persist_failed') {
       // 服务端已清除本机 Cookie。暂停会话轮询，避免并发 401 抢在告警前跳转。

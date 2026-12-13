@@ -55,8 +55,9 @@ module.exports = async function runContract(name,source,verify) {
     execFileSync(process.execPath,[path.join(root,'tools/ui_mock/build.js'),html]);
     worker=bridge(dir,name,source);
     browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH});
-    await verify(await browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true,
-      locale:'zh-CN',reducedMotion:'reduce'}),html,worker.call);
+    const newMobilePage=()=>browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true,
+      locale:'zh-CN',reducedMotion:'reduce'});
+    await verify(await newMobilePage(),html,worker.call,newMobilePage);
   } finally {
     try {
       if(browser) await browser.close();

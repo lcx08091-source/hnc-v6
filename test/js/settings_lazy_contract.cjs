@@ -52,6 +52,10 @@ function apiFixture(f) {
   return {};
 }
 
+function eventFixture(route) {
+  return route.fulfill({contentType:'text/event-stream', body:': fixture\n\n'});
+}
+
 // 玻璃与护航使用真实 Chromium 脚本节点和加载时序。静态文件仍经 Go handler，业务响应及断网受控。
 async function optionalAssets(page, root, call) {
   const origin = 'http://optional.invalid', vector = '/js/vector_v6.js', glass = '/hyalite.js';
@@ -60,13 +64,16 @@ async function optionalAssets(page, root, call) {
   const old = new Promise(resolve => { release = resolve; });
   const hold = () => new Promise(resolve => { resumePreheat = resolve; });
   let preheat = hold();
-  await page.goto('about:blank');
-  await page.unrouteAll({behavior:'wait'});
+  page.setDefaultTimeout(8000);
   page.on('pageerror', e => errors.push(e.message));
   await page.route('**/*', async route => {
     const u = new URL(route.request().url()), f = u.pathname;
     if (u.origin !== origin) { errors.push(u.origin); return route.abort(); }
-    if (f.startsWith('/api/')) return offline ? route.abort('internetdisconnected') : route.fulfill({json:apiFixture(f)});
+    if (f.startsWith('/api/')) {
+      if (offline) return route.abort('internetdisconnected');
+      if (route.request().resourceType() === 'eventsource') return eventFixture(route);
+      return route.fulfill({json:apiFixture(f)});
+    }
     if (f !== '/' && !/^\/(css\/|js\/|hyalite\.js)/.test(f)) return route.abort();
     if (gets[f]) {
       const attempt = gets[f].push(u.search);
@@ -171,25 +178,31 @@ async function localEntry(page, root) {
   // 直接使用未重写的索引及相对路径，检查管理器入口的脚本顺序，不模拟 file: 权限或 KSU。
   const origin = 'http://bundled.invalid';
   const issues = [];
-  await page.goto('about:blank');
-  await page.unrouteAll({behavior:'wait'});
+  page.setDefaultTimeout(8000);
   page.on('pageerror', e => issues.push(e.message));
   await page.route('**/*', r => {
     const url = new URL(r.request().url()), f = url.pathname;
     if (url.origin !== origin) { issues.push(url.origin); return r.abort(); }
+    if (r.request().resourceType() === 'eventsource') return eventFixture(r);
     if (f.startsWith('/api/')) return r.fulfill({json:apiFixture(f)});
     if (!/^\/(index\.html|hyalite\.js|js\/[\w.-]+\.js|css\/[\w.-]+\.css)$/.test(f)) return r.abort();
     return r.fulfill({path:path.join(root,f)});
   });
   await page.addInitScript(() => {
+    window.loadedScripts = [];
     document.addEventListener('load', e => {
+      if (e.target.tagName === 'SCRIPT') window.loadedScripts.push(new URL(e.target.src).pathname);
       if (e.target.tagName === 'SCRIPT' && e.target.src.endsWith('/js/main.js')) {
         window.syncAssets = !!(window.HNCSettingsPanel && window.HNCVectorV6 && window.Hyalite);
       }
     }, true);
+    document.addEventListener('DOMContentLoaded', () => { window.syncAtReady = window.syncAssets; }, {once:true});
   });
   await page.goto(origin + '/index.html', {waitUntil:'domcontentloaded'});
-  assert.equal(await page.evaluate(() => window.syncAssets),true);
+  const loaded = await page.evaluate(() => ({main:window.syncAssets,ready:window.syncAtReady,
+    scripts:window.loadedScripts, state:document.readyState, path:location.pathname}));
+  assert.equal(loaded.main,true,JSON.stringify({loaded,issues}));
+  assert.equal(loaded.ready,true,JSON.stringify({loaded,issues}));
   assert.equal(await page.locator('script[data-hnc-src]').count(),0);
   await page.waitForFunction(() => window.__hnc6.S.booted);
   await page.evaluate(() => window.__hnc6.go('settings'));
@@ -201,12 +214,14 @@ async function localEntry(page, root) {
   console.log('通过 · 原始索引同步加载设置、护航、动效和切页（受控响应，未验证 file: 权限）');
 }
 
-const verify = async (page, _html, call) => {
+const verify = async (page, _html, call, newMobilePage) => {
   const origin = 'http://hnc.invalid', root = path.resolve(process.env.HNC_TEST_WEBROOT || path.join(__dirname, '../../webroot'));
   const issues = [], external = [], calls = [];
   let count = 0, initialBytes = 0, initial = true, index = '', slow, late;
   const ready = new Promise(resolve => { slow = resolve; });
   const release = new Promise(resolve => { late = resolve; });
+  let finishLogout;
+  const logoutReply = new Promise(resolve => { finishLogout = resolve; });
   const registered = [], lengths = {}, revisions = new Set(), attempts = [];
   page.setDefaultTimeout(8000);
   page.on('pageerror', e => issues.push(e.message));
@@ -219,8 +234,10 @@ const verify = async (page, _html, call) => {
     }
     if (f.startsWith('/api/')) {
       calls.push(f);
+      if (route.request().resourceType() === 'eventsource') return eventFixture(route);
       if (f === '/api/logout') {
         assert.equal(route.request().method(), 'POST');
+        await logoutReply;
         return route.fulfill({status:503, json:{ok:false,error:'revoke_persist_failed',detail:'撤销记录未能持久保存'}});
       }
       return route.fulfill({json:apiFixture(f)});
@@ -343,6 +360,10 @@ const verify = async (page, _html, call) => {
       };
     });
     await page.locator('#cf-ok').tap();
+    await page.locator('#sheet[data-kind="logout-pending"]').waitFor();
+    await page.locator('#scrim').tap({position:{x:30,y:30}});
+    await page.locator('#sheet.show').waitFor({state:'detached'});
+    finishLogout();
     await page.getByText('当前会话已停用', {exact:true}).waitFor();
     assert.equal(page.url(),origin+'/');
     assert.equal(calls.filter(x=>x==='/api/logout').length,1);
@@ -360,8 +381,12 @@ const verify = async (page, _html, call) => {
     assert.deepEqual(external,[]);
     assert.deepEqual(issues,[]);
     console.log('通过 · 退出告警关闭后进入配对页，弹窗回退不能取消跳转');
-  } finally { late(); }
-  await optionalAssets(page, root, call);
-  await localEntry(page, root);
+  } finally { finishLogout(); late(); }
+  // 不在旧页面仍可能请求资源时撤下拦截器，三个入口各用独立浏览器上下文。
+  await page.close();
+  const optional = await newMobilePage();
+  try { await optionalAssets(optional, root, call); } finally { await optional.close(); }
+  const bundled = await newMobilePage();
+  try { await localEntry(bundled, root); } finally { await bundled.close(); }
 };
 runContract('SettingsLazy', source, verify).catch(err => { console.error(err); process.exitCode = 1; });
