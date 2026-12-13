@@ -48,8 +48,11 @@ c=$(HNC_DIR="$HNC_TEST_DIR" sh -c '. "$1"; hnc_act_load "$2"; echo "$ACT_SCREEN_
 # ── offload guard: 空闲放慢(plan 子命令) ───────────────────────────
 gseed() {
     mkdir -p "$HNC_TEST_DIR/data" "$HNC_TEST_DIR/run" "$HNC_TEST_DIR/logs" "$HNC_TEST_DIR/bin" "$HNC_TEST_DIR/sysnet/wlan2"
+    echo 7 > "$HNC_TEST_DIR/sysnet/wlan2/ifindex"
     echo "ACTIVE:wlan2" > "$HNC_TEST_DIR/run/hnc_state"
-    printf '%s\n' "${1:-{\"devices\":{}}}" > "$HNC_TEST_DIR/data/rules.json"
+    _gseed_rules=$1
+    [ -n "$_gseed_rules" ] || _gseed_rules='{"devices":{}}'
+    printf '%s\n' "$_gseed_rules" > "$HNC_TEST_DIR/data/rules.json"
     echo IDLE > "$HNC_TEST_DIR/check_state"
     {
         printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
