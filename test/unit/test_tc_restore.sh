@@ -229,3 +229,39 @@ if [ "$rc" != 0 ] && [ "$rc" != 8 ] && [ -f "$pending" ] &&
     ! grep -Eq 'tc\|qdisc (del|add|replace).*parent 1:5' "$MOCK_LOG"; then test_pass
 else test_fail "应用内核子树因记录丢失被改写 rc=$rc"; fi
 mock_teardown
+
+test_start "防火墙恢复：仅使用指定目录的规则和应用快照，排除失效目标和待上线设备"
+restore_env
+snap="$HNC_DIR/snapshot"
+mkdir -p "$snap"
+echo 'invalid' > "$rules"
+echo 'invalid' > "$clients"
+cat > "$snap/rules.json" <<'SNAP'
+{"devices":{
+"AA:BB:CC:DD:EE:01":{"mark_id":1,"down_mbps":"10"},
+"AA:BB:CC:DD:EE:02":{"mark_id":2,"delay_enabled":true,"loss_pct":"1.25"},
+"AA:BB:CC:DD:EE:03":{"mark_id":3,"sqm_enabled":true},
+"AA:BB:CC:DD:EE:04":{"mark_id":4,"app_qos":true},
+"AA:BB:CC:DD:EE:05":{"mark_id":5},
+"AA:BB:CC:DD:EE:06":{"mark_id":6,"limit_enabled":false,"down_mbps":2},
+"AA:BB:CC:DD:EE:07":{"mark_id":7,"limit_pending_sync":true,"up_mbps":4},
+"AA:BB:CC:DD:EE:08":{"mark_id":8,"delay_enabled":false,"delay_ms":200}},
+"blacklist":["AA:BB:CC:DD:EE:09"]}
+SNAP
+echo "$mac douyin 2" > "$snap/app_limits.flat"
+cp "$snap/rules.json" "$HNC_DIR/saved"
+if sh "$HNC_DIR/bin/tc_restore_plan.sh" wlan2 --firewall "$snap" > "$HNC_DIR/result" &&
+    grep -qx 'blacklist aa:bb:cc:dd:ee:09' "$HNC_DIR/result" &&
+    [ "$(grep -c '^mark aa:bb:cc:dd:ee:0[1-5] [1-5]$' "$HNC_DIR/result")" = 5 ] &&
+    [ "$(wc -l < "$HNC_DIR/result")" = 6 ] && cmp -s "$snap/rules.json" "$HNC_DIR/saved" &&
+    restore_no_writes; then test_pass
+else test_fail "规则归属或快照选择有误"; fi
+mock_teardown
+
+test_start "防火墙恢复：槽号冲突拒绝整个快照，不产生可被误消费的部分计划"
+restore_env
+echo "{\"devices\":{\"$mac\":{\"mark_id\":5,\"app_qos\":true},\"aa:bb:cc:dd:ee:06\":{\"mark_id\":5,\"down_mbps\":2}},\"blacklist\":[\"aa:bb:cc:dd:ee:09\"]}" > "$rules"
+if ! sh "$HNC_DIR/bin/tc_restore_plan.sh" wlan2 --firewall > "$HNC_DIR/result" &&
+    [ ! -s "$HNC_DIR/result" ] && restore_no_writes; then test_pass
+else test_fail "复用 MARK 冲突未阻断"; fi
+mock_teardown

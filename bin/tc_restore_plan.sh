@@ -1,9 +1,13 @@
 #!/system/bin/sh
-# 限于 tc_manager 持锁调用。校验同一批只读快照，再一次提取顶层白名单字段。
+# 校验同一批只读快照，再一次提取顶层白名单字段。
+# tc_restore_plan.sh IFACE [MID] 输出 TC 重放计划或指定槽的唯一 MAC。
+# tc_restore_plan.sh IFACE --firewall [SNAPSHOT_DIR] 仅列出需持有的 MARK 与黑名单。
 # 禁止把历史规则的 ip 用作设备的现地址。没有唯一实时地址时仅使用 MAC。
 set -eu
 umask 077
 base=${HNC_DIR:-/data/local/hnc}
+data="$base/data"
+if [ "${2:-}" = --firewall ]; then data=${3:-$data}; fi
 tmp=$(mktemp -d "$base/run/.tc-plan.XXXXXX")
 cleanup() {
     rm -f "$tmp/rules" "$tmp/live" "$tmp/apps"
@@ -11,14 +15,14 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-cat "$base/data/rules.json" > "$tmp/rules"
-if [ -f "$base/data/devices.json" ]; then
+cat "$data/rules.json" > "$tmp/rules"
+if [ -z "${2:-}" ] && [ -f "$base/data/devices.json" ]; then
     cat "$base/data/devices.json" > "$tmp/live"
 else
     printf '{}\n' > "$tmp/live"
 fi
-if [ -f "$base/data/app_limits.flat" ]; then
-    cat "$base/data/app_limits.flat" > "$tmp/apps"
+if [ -f "$data/app_limits.flat" ]; then
+    cat "$data/app_limits.flat" > "$tmp/apps"
 else
     : > "$tmp/apps"
 fi
@@ -142,9 +146,21 @@ function device(m,    mid,d,u,rtt,jitter,loss,ip,pending,target,sqm,app) {
     sqm=flag(m,"sqm_enabled",0)
     app=flag(m,"app_qos",0)||apps[m]
     if (app && (rtt+jitter+loss+sqm)>0) invalid="app_conflict"
-    if (invalid!="") { print "error",m,invalid; return }
-    if (d+u+rtt+jitter+loss+sqm+pending+target==0) return
+    if (invalid!="") {
+        if (lookup=="--firewall") bad()
+        print "error",m,invalid; return
+    }
     mid=rule[m,"mark_id"]
+    if (lookup=="--firewall") {
+        if ((pending || d+u==0) && rtt+jitter+loss+sqm==0) {
+            # 仅单应用限速的设备可由其管理器临时分配槽，不能自造持久槽。
+            if (!app || mid=="" || mid==0) return
+        }
+        if (mid!~/^[1-9][0-9]?$/ || owners[mid]!=1) bad()
+        held[m]=mid
+        return
+    }
+    if (d+u+rtt+jitter+loss+sqm+pending+target==0) return
     if (mid!~/^[1-9][0-9]?$/ || owners[mid]!=1) { print "error",m,"mark_id"; return }
     ip=address[m]
     if (ip=="" || refs[ip]!=1 || (live[m,"iface"]!="" && live[m,"iface"]!=iface)) ip="-"
@@ -152,12 +168,26 @@ function device(m,    mid,d,u,rtt,jitter,loss,ip,pending,target,sqm,app) {
 }
 FILENAME==ARGV[1] { config=config $0 "\n"; next }
 FILENAME==ARGV[2] { current=current $0 "\n"; next }
-FILENAME==ARGV[3] && macok(tolower($1)) && NF>=2 { apps[tolower($1)]=1 }
+FILENAME==ARGV[3] && NF && $1!~/^#/ {
+    if (macok(tolower($1)) && NF==3 && $3~/^[0-9]+([.][0-9]+)?$/ && $3+0>0 && $3+0<=10000)
+        apps[tolower($1)]=1
+    else app_error=1
+}
 END {
     parse(config,"root")
     for (i=1;i<=count;i++) {
         m=order[i]; mid=rule[m,"mark_id"]
         if (mid~/^[1-9][0-9]?$/) { owners[mid]++; byid[mid]=m }
+    }
+    if (lookup=="--firewall") {
+        if (app_error) bad()
+        for (i=1;i<=count;i++) device(order[i])
+        for (m in denied) print "blacklist",m
+        for (i=1;i<=count;i++) {
+            m=order[i]
+            if (m in held) print "mark",m,held[m]
+        }
+        exit 0
     }
     if (lookup!="") {
         if (owners[lookup]!=1) bad()
