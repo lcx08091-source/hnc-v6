@@ -251,7 +251,7 @@ run_restore_noflush() {
 # 锁和设备树归属与 tc_manager/Go 控制面一致。未安装依赖不得降级成无锁修改。
 IFB_IFACE=ifb0
 log_error() { log "ERROR: $*"; }
-for _lib in tc_ownership.sh app_tree_ownership.sh; do
+for _lib in tc_ownership.sh app_tree_ownership.sh app_limits_targets.sh; do
     [ -f "$HNC_DIR/bin/$_lib" ] || { log_error "$_lib missing"; exit 14; }
     . "$HNC_DIR/bin/$_lib" || exit 14
 done
@@ -365,9 +365,13 @@ tc_snapshot_if_changed() {
 }
 
 IFACE=""
+AL_PRIMARY=""
+AL_INITIAL_STATE=""
 if [ -f "$RUN/hnc_state" ]; then
-    case "$(cat "$RUN/hnc_state" 2>/dev/null)" in
-        ACTIVE:*) IFACE=$(sed -n 's/^ACTIVE://p' "$RUN/hnc_state" 2>/dev/null | tr -d '\r\n ') ;;
+    [ ! -L "$RUN/hnc_state" ] || exit 14
+    AL_INITIAL_STATE=$(cat "$RUN/hnc_state") || exit 14
+    case "$AL_INITIAL_STATE" in
+        ACTIVE:*) IFACE=$(printf '%s' "${AL_INITIAL_STATE#ACTIVE:}" | tr -d '\r\n ') ;;
     esac
 fi
 [ -z "$IFACE" ] && [ -f "$RUN/active_iface" ] && IFACE=$(head -n 1 "$RUN/active_iface" 2>/dev/null | tr -d '\r\n ')
@@ -382,15 +386,27 @@ fi
 
 tc_valid_iface "$IFACE" || exit 14
 IFACE_IDX=$(tc_ifindex "$IFACE") || exit 14
-al_still_owned() { tc_lock_verify && [ "$IFACE_IDX" = "$(tc_ifindex "$IFACE")" ]; }
+al_still_owned() {
+    local current=""
+    tc_lock_verify && [ "$IFACE_IDX" = "$(tc_ifindex "$IFACE")" ] || return 1
+    # 热点可换主口而两块网卡的 ifindex 均保持不变。
+    if [ -n "$AL_INITIAL_STATE" ] || [ -e "$RUN/hnc_state" ]; then
+        [ -f "$RUN/hnc_state" ] && [ ! -L "$RUN/hnc_state" ] || return 1
+        IFS= read -r current < "$RUN/hnc_state" || [ -n "$current" ] || return 1
+        [ "$current" = "$AL_INITIAL_STATE" ] || return 1
+    fi
+    [ -z "${AL_PRIMARY:-}" ] || [ "$IFACE" = "$AL_PRIMARY" ] || [ "$AL_PRIMARY_IDX" = "$(tc_ifindex "$AL_PRIMARY")" ]
+}
 
-if ! V6_NEIGH_RAW=$(ip -6 neigh show dev "$IFACE" 2>/dev/null) || { [ -z "$V6_NEIGH_RAW" ] && [ -z "${HNC_TEST_MODE:-}" ]; }; then
-    V6_NEIGH_RAW=$(ip neigh show dev "$IFACE" 2>/dev/null)
-fi
-V6_NEIGH_SORTED=$(printf '%s\n' "$V6_NEIGH_RAW" | awk '
-    $1 ~ /^[[:xdigit:]:]+$/ && $1 ~ /:/ && tolower($1) !~ /^(fe80:|ff)/ && $1 != "::1" && $1 != "::" && $NF != "FAILED" && $NF != "INCOMPLETE" {
-        for (i = 2; i < NF; i++) if ($i == "lladdr") print tolower($1), tolower($(i+1))
-    }' | sort -u | awk '{if(seen[$1]++)bad[$1]++;else addr[$1]=$2}END{for(ip in addr)if(!bad[ip])print ip,addr[ip]}' | sort)
+al_read_neighbours() {
+    if ! V6_NEIGH_RAW=$(ip -6 neigh show dev "$IFACE" 2>/dev/null) || { [ -z "$V6_NEIGH_RAW" ] && [ -z "${HNC_TEST_MODE:-}" ]; }; then
+        V6_NEIGH_RAW=$(ip neigh show dev "$IFACE" 2>/dev/null)
+    fi
+    V6_NEIGH_SORTED=$(printf '%s\n' "$V6_NEIGH_RAW" | awk '
+        $1 ~ /^[[:xdigit:]:]+$/ && $1 ~ /:/ && tolower($1) !~ /^(fe80:|ff)/ && $1 != "::1" && $1 != "::" && $NF != "FAILED" && $NF != "INCOMPLETE" {
+            for (i = 2; i < NF; i++) if ($i == "lladdr") print tolower($1), tolower($(i+1))
+        }' | sort -u | awk '{if(seen[$1]++)bad[$1]++;else addr[$1]=$2}END{for(ip in addr)if(!bad[ip])print ip,addr[ip]}' | sort)
+}
 
 _al_hash_stream() {
     if command -v cksum >/dev/null 2>&1; then
@@ -443,6 +459,7 @@ compute_full_sig() {
         printf 'iface=%s|v6=%s|rules=%s\n' "$IFACE" "$IPV6_OK" "$APP_FW_SIG"
         cat "$LIMITS_FLAT" 2>/dev/null
         printf 'generation=%s|flat=%s|names=%s\n%s\n' "$IFACE_IDX" "$FLAT_FRESH" "$NAMES_FRESH" "$DEV_MAC_IP_MAP"
+        printf 'targets=%s\n' "$AL_LIVE"
         sort "$EFF_IP_APP_FLAT"
         sort "$IPNAME_APP_FLAT"
         cat "$RULES" 2>/dev/null
@@ -454,11 +471,13 @@ compute_full_sig() {
 # 签名须与当前 ifindex、内核 class 的 parent/rate/ceil、叶子及有效过滤器共同吻合。
 # 同一父类只读一轮过滤器，避免按目的 IP 数量启动 tc。
 app_classes_alive() {
-    local sig="${1:-}" classes leaves parents cid snap
-    [ -n "$sig" ] || sig=$(cat "$APP_SIG_FILE" 2>/dev/null) || return 1
+    local sig="${1:-}" classes leaves parents cid snap candidates
     [ -n "$sig" ] && al_still_owned || return 1
     classes=$(tc class show dev "$IFACE" 2>/dev/null) || return 1
     leaves=$(tc qdisc show dev "$IFACE" 2>/dev/null) || return 1
+    candidates=$(printf '%s\n' "$classes" | al_candidates) || return 1
+    printf '%s\n' "$candidates" | awk -v sig=",$sig" '
+        NF==2 && !index(sig,","$1"/"$2"="){exit 1}' || return 1
     parents=$(printf '%s' "$sig" | tr ',' '\n' | cut -d/ -f1 | sort -u)
     [ -n "$parents" ] || return 1
     for cid in $parents; do
@@ -472,9 +491,13 @@ app_classes_alive() {
                 n=split(sig,a,",")
                 for(i=1;i<=n;i++){
                     if(!a[i])continue
-                    if(split(a[i],b,"[/=:]")!=4 || b[1]!~/^[0-9]+$/ || b[2]!~/^[0-9a-f]+$/ || b[3]+0<=0 || b[4]+0<=0){bad=1;continue}
+                    if(split(a[i],b,"[/=:]")!=4 || b[1]!~/^[0-9]+$/ || b[2]!~/^([0-9a-f]+|parent)$/ || b[3]+0<=0 || b[4]+0<=0){bad=1;continue}
+                    if(b[2]=="parent"){if(b[1]==cid)expected=b[4]+0;continue}
                     if(b[1]==cid){rate[b[2]]=b[3]+0;ceil[b[2]]=b[4]+0;any=1}
                 }
+            }
+            $1=="class" && $2=="htb" && $3=="1:"cid && $5=="1:1" {
+                for(i=6;i<NF;i++)if($i=="ceil")actual=kbit($(i+1))
             }
             $1=="class" && $2=="htb" && $5=="1:"cid {
                 c=substr($3,3)
@@ -484,12 +507,15 @@ app_classes_alive() {
                 }
             }
             $1=="qdisc" && $4=="parent" && $3!="0:" {leaf[substr($5,3)]=1}
+            $1=="C" && $2~/^9/ && !($2 in rate) {bad=1}
             $1=="C"&&$2~/^a/ {tiers++}
             $1=="F"{if($4=="all"||$4=="ip")v4ok[$2]=1;if($4=="all"||$4=="ipv6")v6ok[$2]=1}
             END{
                 for(c in rate)if(!leaf[c] || !v4ok[c] || (v6==1&&!v6ok[c]) || r[c]!=rate[c] || k[c]!=ceil[c])bad=1
                 d=sprintf("9e%02x",cid==100?1:cid)
                 if((d in rate) ? tiers!=0 : tiers!=3)bad=1
+                if(d in rate)expected=ceil[d]
+                if(actual<=0||expected!=actual)bad=1
                 exit (!any || bad)
             }' || return 1
     done
@@ -827,20 +853,27 @@ restore_device_leaf() {
     [ -n "$line" ] && tc_device_class_owned "$IFACE" "$cid" && al_still_owned
 }
 
-reset_tc_app_limits() {
-    local restore_leaves=$1 shown candidates cid child parents
-    al_still_owned || return 1
-    shown=$(tc class show dev "$IFACE" 2>/dev/null) || return 1
-    candidates=$(printf '%s\n' "$shown" | awk '
+al_candidates() {
+    awk '
         $1=="class" && $2=="htb" && $4=="parent" &&
         ($3~/^1:90(0[1-9a-f]|[1-3][0-9a-f])$/ || $3~/^1:9e(0[1-9a-f]|[1-5][0-9a-f]|6[0-3])$/){
             if($5!~/^1:([2-9]|[1-9][0-9]|100)$/)exit 1
             print substr($5,3),substr($3,3)
-        }') || return 1
+        }'
+}
+
+reset_tc_app_limits() {
+    local restore_leaves=$1 shown candidates cid child parents saved
+    al_still_owned || return 1
+    shown=$(tc class show dev "$IFACE" 2>/dev/null) || return 1
+    candidates=$(printf '%s\n' "$shown" | al_candidates) || return 1
     parents=$(printf '%s\n' "$candidates" | awk 'NF==2{print $1}' | sort -u)
     for cid in $parents; do
         tc_app_tree_owned "$IFACE" "$cid" || { log_error "foreign class/filter at $IFACE 1:$cid"; return 1; }
     done
+    if [ "$restore_leaves" = check ]; then al_still_owned; return $?; fi
+    saved=$(al_saved_parents "$IFACE") || return 1
+    al_remember_parents "$parents" "$saved" || return 1
     while read -r cid child; do
         [ -n "$cid" ] || continue
         al_still_owned && tc_remove_inner_child "$IFACE" "$cid" "$child" || return 1
@@ -848,17 +881,14 @@ reset_tc_app_limits() {
 $candidates
 AL_RESET
     # 补回上一轮已删除子树但尚未来得及补叶子的设备。状态文件本身不提供写权限。
-    LAST_RESET_DEVS=$({
-        printf '%s\n' "$parents"
-        [ ! -s "$AL_TREE_FILE" ] || awk -v d="$IFACE" '$1=="DEV" && $2==d && $3~/^([2-9]|[1-9][0-9]|100)$/{print $3}' "$AL_TREE_FILE"
-    } | sort -u)
-    rm -f "$AL_DEVS_FILE" || return 1
+    LAST_RESET_DEVS=$(printf '%s\n%s\n' "$parents" "$saved" | sort -u)
     if [ "$restore_leaves" = 1 ]; then
         for cid in $LAST_RESET_DEVS; do restore_device_leaf "$cid" || return 1; done
-        rm -f "$AL_TREE_FILE" || return 1
     fi
     al_still_owned
 }
+
+al_load_targets || { log_error "invalid or unavailable application targets"; exit 14; }
 
 # 保存本轮规则输入；并发保存的新规则绝不能被误签名为已执行。
 if [ -e "$LIMITS_FLAT" ] || [ -L "$LIMITS_FLAT" ]; then
@@ -868,15 +898,14 @@ if [ -e "$LIMITS_FLAT" ] || [ -L "$LIMITS_FLAT" ]; then
     LIMITS_FLAT="$RUN/.al_limits.$$"
 fi
 if [ ! -s "$LIMITS_FLAT" ]; then
-    cleanup_ipt_app_limits || exit 14
-    reset_tc_app_limits 1 || exit 14
+    al_preflight_targets && cleanup_ipt_app_limits && al_reset_targets 1 || exit 14
     rm -f "$INACTIVE_MARKER" "$FULL_SIG_FILE" "$IPSTATS_FLAT" "${DIRTY}.processing" 2>/dev/null
     log "no app_limits configured (cleaned old dual-stack rules and restored device leaves)"
-    tc_snapshot_if_changed || exit 14
+    tc_snapshot_if_changed && al_finish_targets || exit 14
     exit 0
 fi
 
-load_limit_clients || { log_error "invalid device or rule snapshot"; exit 14; }
+al_load_clients || { log_error "invalid device or rule snapshot"; exit 14; }
 EFF_IP_APP_FLAT="$RUN/.eff_ip_app.flat.$$"
 : > "$EFF_IP_APP_FLAT.raw" || exit 14
 # 两列旧表无法证明客户端归属；任何输入文件中的 "*" 均不是合法客户端。
@@ -1001,8 +1030,7 @@ END{
     }
 }' "$EFF_IP_APP_FLAT.raw" > "$EFF_IP_APP_FLAT" || exit 14
 if [ ! -s "$EFF_IP_APP_FLAT" ]; then
-    cleanup_ipt_app_limits || exit 14
-    reset_tc_app_limits 1 || exit 14
+    al_preflight_targets && cleanup_ipt_app_limits && al_reset_targets 1 || exit 14
     rm -f "$IPSTATS_FLAT"
     n_cfg=$(grep -c . "$LIMITS_FLAT" 2>/dev/null)
     case "$n_cfg" in *[!0-9]*|'') n_cfg=0 ;; esac
@@ -1014,7 +1042,7 @@ if [ ! -s "$EFF_IP_APP_FLAT" ]; then
     printf '%s\n%s\n' "$since" "$streak" > "$INACTIVE_MARKER" 2>/dev/null
     rm -f "$FULL_SIG_FILE" "${DIRTY}.processing" 2>/dev/null
     log "HNC_APP_LIMIT_INACTIVE: ip_app_map.flat empty/missing (configured=$n_cfg, streak=$streak)"
-    tc_snapshot_if_changed || exit 14
+    tc_snapshot_if_changed && al_finish_targets || exit 14
     exit 0
 fi
 rm -f "$INACTIVE_MARKER" 2>/dev/null
@@ -1281,7 +1309,7 @@ if [ "$HAD_DIRTY" = 0 ] && [ -s "$LIMITS_FLAT" ] && { [ -s "$IP_APP_FLAT" ] || [
        && $IPT -t mangle -C POSTROUTING -j "$CHAIN_DOWN" 2>/dev/null \
        && $IPT -t filter -C FORWARD -j "$CHAIN_QUIC" 2>/dev/null \
        && { [ "$IPV6_OK" = 0 ] || { $IP6T -t mangle -C FORWARD -j "$CHAIN_UP" 2>/dev/null && $IP6T -t mangle -C POSTROUTING -j "$CHAIN_DOWN" 2>/dev/null && $IP6T -t filter -C FORWARD -j "$CHAIN_QUIC" 2>/dev/null; }; } \
-       && app_classes_alive; then
+       && al_all_classes_alive; then
         heal_postrouting_before_save "$IPT" "$CHAIN_DOWN" || exit 14
         ensure_quic_fwd_hook "$IPT" || exit 14
         if [ "$IPV6_OK" = 1 ]; then
@@ -1295,10 +1323,9 @@ fi
 # 避免重用槽位时旧的地址标记在新设备/应用子类上短暂生效。
 # 校验失败可能由同名接口换代或锁失效引起，不得先摘除新一代的入口。
 al_still_owned || exit 14
+al_preflight_targets || exit 14
 AL_MUTATING=1
-detach_app_hooks || exit 14
-reset_tc_app_limits 0 || exit 14
-PREV_DEVS_SNAPSHOT="$LAST_RESET_DEVS"
+detach_app_hooks && al_reset_targets 0 || exit 14
 
 : > "$IPSTATS_FLAT.tmp" || exit 14
 : > "$DEV_META_MAP" 2>/dev/null
@@ -1323,13 +1350,13 @@ init_batch_top() {
         echo ":$CHAIN_UP - [0:0]"
         echo ":$CHAIN_DOWN - [0:0]"
     } >> "$V4_HDR"
-    echo "-A $CHAIN_DOWN ! -o $IFACE -j RETURN" >> "$V4_RULES"
+    [ "$AL_MULTI" = 1 ] || echo "-A $CHAIN_DOWN ! -o $IFACE -j RETURN" >> "$V4_RULES"
     if [ "$IPV6_OK" = 1 ]; then
         {
             echo ":$CHAIN_UP - [0:0]"
             echo ":$CHAIN_DOWN - [0:0]"
         } >> "$V6_HDR"
-        echo "-A $CHAIN_DOWN ! -o $IFACE -j RETURN" >> "$V6_RULES"
+        [ "$AL_MULTI" = 1 ] || echo "-A $CHAIN_DOWN ! -o $IFACE -j RETURN" >> "$V6_RULES"
     fi
     batch_top_inited=1
 }
@@ -1379,6 +1406,13 @@ ensure_parent_device_ready() {
     fi
     [ "$next_client_idx" -gt 99 ] && return 1
 
+    local route="" filter_ip=$v4
+    if [ "$AL_MULTI" = 1 ]; then
+        route="-o $IFACE "
+        v4=$(al_device_address "$DEV_MAC_IP_MAP" "$mac" 1) || return 1
+        v6s=$(al_device_address "$V6_NEIGH_SORTED" "$mac" 2) || return 1
+        filter_ip=${v4:--}
+    fi
     info=$(rules_dev_info "$mac")
     mid=""; dn="0"; le="false"
     if [ -n "$info" ]; then
@@ -1388,9 +1422,16 @@ ensure_parent_device_ready() {
     fi
     case "$mid" in ''|*[!0-9]*) mid="" ;; esac
     if [ -z "$mid" ] || [ "$mid" -lt 1 ] || [ "$mid" -gt 99 ]; then
-        mid=$(alloc_ephemeral_mid "$mac" "$ALLOC_MIDS") || return 1
-        ALLOC_MIDS="$ALLOC_MIDS
+        if [ "$IFACE" = "$AL_PRIMARY" ]; then
+            mid=$(alloc_ephemeral_mid "$mac" "$ALLOC_MIDS") || return 1
+            ALLOC_MIDS="$ALLOC_MIDS
 $mid"
+            AL_ALLOC_MAP="$AL_ALLOC_MAP$mac $mid
+"
+        else
+            mid=$(printf '%s' "$AL_ALLOC_MAP" | awk -v m="$mac" '$1==m{print $2;exit}')
+            [ -n "$mid" ] || return 1
+        fi
     fi
     dev_cid=$(class_for_mid "$mid")
     dmark=$(hnc_dev_mark_hex "$mid") || return 1
@@ -1434,7 +1475,7 @@ $mid"
         tc_save_marker "$RUN/tc_class_owned_$IFACE.$IFACE_IDX.$dev_cid" "$dev_cid" || return 1
     fi
     # 设备级 fw/u32 的签名、优先级冲突和回读仅由 tc_manager 处理。
-    al_still_owned && sh "$TCM" ensure_class "$IFACE" "$mid" "$v4" >/dev/null 2>&1 || return 1
+    al_still_owned && sh "$TCM" ensure_class "$IFACE" "$mid" "$filter_ip" >/dev/null 2>&1 || return 1
     al_still_owned && tc_device_class_owned "$IFACE" "$dev_cid" || return 1
     shown=$(tc_class_line "$IFACE" "$dev_cid") || return 1
     c_tok=$(printf '%s\n' "$shown" | awk '{for(i=4;i<NF;i++)if($i=="ceil"){print $(i+1);exit}}')
@@ -1447,23 +1488,23 @@ $mid"
     sub="HNC_AL_C$cslot"
 
     # 使用 [23:16] 0x00ff0000 正交设备段锚定连接与方向(与 HNC_SAVE/HNC_RESTORE 0xffff0000 天然统一, 绝不侵占 [31:26] 应用槽位段!)
-    echo ":$sub - [0:0]" >> "$V4_HDR"
+    [ "$IFACE" != "$AL_PRIMARY" ] || echo ":$sub - [0:0]" >> "$V4_HDR"
     {
         echo "-A $CHAIN_UP -i $IFACE -m mac --mac-source $mac -m mark --mark 0x0/$DEV_MASK -j MARK --set-xmark ${dmark}/${DEV_MASK}"
-        echo "-A $CHAIN_DOWN -m mark --mark ${dmark}/${DEV_MASK} -g $sub"
-        [ -n "$v4" ] && echo "-A $CHAIN_DOWN -d $v4 -g $sub"
-        echo "-A $sub -m mark --mark 0x0/$DEV_MASK -j MARK --set-xmark ${dmark}/${DEV_MASK}"
+        echo "-A $CHAIN_DOWN ${route}-m mark --mark ${dmark}/${DEV_MASK} -g $sub"
+        [ -n "$v4" ] && echo "-A $CHAIN_DOWN ${route}-d $v4 -g $sub"
+        [ "$IFACE" != "$AL_PRIMARY" ] || echo "-A $sub -m mark --mark 0x0/$DEV_MASK -j MARK --set-xmark ${dmark}/${DEV_MASK}"
     } >> "$V4_RULES"
 
     if [ "$IPV6_OK" = 1 ]; then
-        echo ":$sub - [0:0]" >> "$V6_HDR"
+        [ "$IFACE" != "$AL_PRIMARY" ] || echo ":$sub - [0:0]" >> "$V6_HDR"
         {
             echo "-A $CHAIN_UP -i $IFACE -m mac --mac-source $mac -m mark --mark 0x0/$DEV_MASK -j MARK --set-xmark ${dmark}/${DEV_MASK}"
-            echo "-A $CHAIN_DOWN -m mark --mark ${dmark}/${DEV_MASK} -g $sub"
+            echo "-A $CHAIN_DOWN ${route}-m mark --mark ${dmark}/${DEV_MASK} -g $sub"
             for v6 in $v6s; do
-                echo "-A $CHAIN_DOWN -d $v6 -g $sub"
+                echo "-A $CHAIN_DOWN ${route}-d $v6 -g $sub"
             done
-            echo "-A $sub -m mark --mark 0x0/$DEV_MASK -j MARK --set-xmark ${dmark}/${DEV_MASK}"
+            [ "$IFACE" != "$AL_PRIMARY" ] || echo "-A $sub -m mark --mark 0x0/$DEV_MASK -j MARK --set-xmark ${dmark}/${DEV_MASK}"
         } >> "$V6_RULES"
     fi
 
@@ -1538,178 +1579,203 @@ add_default_filters() {
     [ "$IPV6_OK" != 1 ] || add_default_filter "$1" "$2" ipv6 "$INNER_PRIO_DEF_V6"
 }
 
-i=0
-app_slot=0
-applied=0
-skipped=0
-had_err=0
-while IFS=' ' read -r MAC APP RATE _; do
-    [ -z "$MAC" ] && continue
-    case "$MAC" in '#'*) continue ;; esac
-    MAC=$(printf '%s' "$MAC" | tr 'A-Z' 'a-z')
-    case "$MAC" in
-        [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
-        *) had_err=1; skipped=$((skipped + 1)); continue ;;
-    esac
-    case "$RATE" in
-        ''|*[!0-9.]*|.*|*.*.*) had_err=1; skipped=$((skipped + 1)); continue ;;
-    esac
-
-    awk -v d="$RATE" 'BEGIN{exit !(d+0>0 && d+0<=10000)}' || { had_err=1; continue; }
-    CLIENT_IP=$(resolve_mac_ip "$MAC")
-    CLIENT_IP6S=$(resolve_mac_ip6s "$MAC")
-    if ! client_online_any "$MAC" "$CLIENT_IP" "$CLIENT_IP6S"; then
-        log "skip $MAC/$APP: client not online (v4/v6)"
-        skipped=$((skipped + 1))
-        i=$((i + 1))
-        continue
-    fi
-
-    SPLIT=$(split_app_ips "$APP" "$MAC") || exit 14
-    set -- $(printf '%s\n' "$SPLIT" | awk '
-        $1 == "K" { k++ }
-        $1 == "S" { s++ }
-        END { printf "%d %d\n", k + s, s + 0 }')
-    n_total=${1:-0}
-    n_shared=${2:-0}
-    APP_IPS=$(printf '%s\n' "$SPLIT" | awk '$1 == "K" { print $2 }' | sort -u)
-    if [ -z "$APP_IPS" ]; then
-        echo "$MAC $APP $n_total $n_shared 0" >> "$IPSTATS_FLAT.tmp"
-        if [ "$n_total" -gt 0 ]; then
-            log "skip $MAC/$APP: all $n_total IP(s) are shared with other apps"
-        else
-            log "skip $MAC/$APP: no v4/v6 IPs observed for app yet"
-        fi
-        skipped=$((skipped + 1))
-        i=$((i + 1))
-        continue
-    fi
-
-    next_slot_cand=$((app_slot + 1))
-    if [ "$next_slot_cand" -gt 63 ]; then
-        had_err=1
-        log "skip $MAC/$APP: orthogonal [31:26] app_limits slot exhausted (>63)"
-        skipped=$((skipped + 1))
-        i=$((i + 1))
-        continue
-    fi
-    CID=$(classid_for_index "$app_slot")
-    if [ -z "$CID" ]; then
-        log "skip $MAC/$APP: classid space exhausted"
-        skipped=$((skipped + 1))
-        i=$((i + 1))
-        continue
-    fi
-    if ! ensure_parent_device_ready "$MAC" "$CLIENT_IP" "$CLIENT_IP6S" || [ -z "$SUB_CHAIN" ]; then
-        log "skip $MAC/$APP: parent device class setup failed"
-        had_err=1
-        skipped=$((skipped + 1))
-        i=$((i + 1))
-        continue
-    fi
-
-    app_slot=$next_slot_cand
-    MARK=$(hnc_applim_mark_hex "$app_slot")
-
-    RATE_KBIT=$(awk -v v="$RATE" 'BEGIN{k=int(v*1000+0.5); if(k<1)k=1; print k}')
-    # 铁律: 应用类 ceil 绝不允许超过父设备总 ceil!
-    EFF_CEIL_KBIT=$RATE_KBIT
-    if [ "$EFF_CEIL_KBIT" -gt "$CUR_DEV_CEIL_KBIT" ]; then
-        EFF_CEIL_KBIT=$CUR_DEV_CEIL_KBIT
-    fi
-    EFF_RATE_KBIT=$EFF_CEIL_KBIT
-    EFF_MBPS=$(awk -v k="$EFF_RATE_KBIT" 'BEGIN{printf "%.2f", k/1000.0}')
-    APP_BURST=$(hnc_burst_k "$EFF_MBPS" compat)
-    APP_QUANTUM=$(hnc_quantum "$EFF_MBPS")
-    APP_LEAF_HEX=${CID#1:}
-
-    al_still_owned || exit 14
-    _cls_ok=0
-    if [ -n "$APP_QUANTUM" ] && tc class add dev "$IFACE" parent "1:$CUR_DEV_CID" classid "$CID" htb \
-        rate "${EFF_RATE_KBIT}kbit" ceil "${EFF_CEIL_KBIT}kbit" prio 0 \
-        burst "$APP_BURST" cburst "$APP_BURST" quantum "$APP_QUANTUM" 2>/dev/null; then
-        _cls_ok=1
-    elif tc class add dev "$IFACE" parent "1:$CUR_DEV_CID" classid "$CID" htb \
-        rate "${EFF_RATE_KBIT}kbit" ceil "${EFF_CEIL_KBIT}kbit" prio 0 \
-        burst "$APP_BURST" cburst "$APP_BURST" 2>/dev/null; then
-        _cls_ok=1
-    fi
-    if [ "$_cls_ok" != 1 ] || ! app_child_leaf "$APP_LEAF_HEX" ||
-        ! add_inner_app_fw "$CUR_DEV_CID" "$MARK" "$CID" || ! tc_app_child_owned "$IFACE" "$CUR_DEV_CID" "$APP_LEAF_HEX"; then
-        log_error "tc class/filter setup failed for $MAC/$APP (parent=1:$CUR_DEV_CID cid=$CID mark=$MARK)"
-        if [ "$_cls_ok" = 1 ]; then rollback_app_tc "$CUR_DEV_CID" "$APP_LEAF_HEX" || exit 14; fi
-        had_err=1
-        skipped=$((skipped + 1))
-        i=$((i + 1))
-        continue
-    fi
-
-    add_dev_app_sum "$MAC" "$EFF_RATE_KBIT" || exit 14
-    echo "APP $IFACE 1:$CUR_DEV_CID $CID" >> "$TREE_TMP" || exit 14
-
-    n_v4=0
-    n_v6=0
-    for IP in $APP_IPS; do
-        case "$IP" in
-            *[!0-9a-fA-F:.]*|'') continue ;;
-            *:*)
-                if [ "$IPV6_OK" = 1 ]; then
-                    echo "-A $SUB_CHAIN -s $IP -j MARK --set-xmark ${MARK}/${APPLIM_MASK}" >> "$V6_RULES"
-                    echo "-A $CHAIN_QUIC -i $IFACE -m mac --mac-source $MAC -d $IP -p udp --dport 443 -j REJECT --reject-with icmp6-port-unreachable" >> "$QUIC_V6_RULES"
-                    n_v6=$((n_v6 + 1))
-                fi
-                ;;
-            *)
-                echo "-A $SUB_CHAIN -s $IP -j MARK --set-xmark ${MARK}/${APPLIM_MASK}" >> "$V4_RULES"
-                echo "-A $CHAIN_QUIC -i $IFACE -m mac --mac-source $MAC -d $IP -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable" >> "$QUIC_V4_RULES"
-                n_v4=$((n_v4 + 1))
-                ;;
+# 多口使用同一份已校验配置和客户端集合。槽位、应用优先级相同，
+# 只有父级实测速率、设备地址与是否需要 9eXX 兜底按接口单独判断。
+al_apply_target() {
+    local IFACE=$1 IFACE_IDX=$2 APP_SIG=""
+    al_still_owned || return 1
+    : > "$DEV_META_MAP" || return 1
+    next_client_idx=1
+    i=0
+    app_slot=0
+    applied=0
+    skipped=0
+    had_err=0
+    while IFS=' ' read -r MAC APP RATE _; do
+        [ -z "$MAC" ] && continue
+        case "$MAC" in '#'*) continue ;; esac
+        MAC=$(printf '%s' "$MAC" | tr 'A-Z' 'a-z')
+        case "$MAC" in
+            [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
+            *) had_err=1; skipped=$((skipped + 1)); continue ;;
         esac
-    done
+        case "$RATE" in
+            ''|*[!0-9.]*|.*|*.*.*) had_err=1; skipped=$((skipped + 1)); continue ;;
+        esac
 
-    n_ips=$((n_v4 + n_v6))
-    [ "$n_ips" -gt 0 ] || exit 14
-    echo "$MAC $APP $n_total $n_shared $n_ips" >> "$IPSTATS_FLAT.tmp"
-    APP_SIG="$APP_SIG$CUR_DEV_CID/$APP_LEAF_HEX=$EFF_RATE_KBIT:$EFF_CEIL_KBIT,"
-    log "prepared $MAC (v4=${CLIENT_IP:-none}, parent=1:$CUR_DEV_CID) / $APP / ${EFF_RATE_KBIT}kbit(ceil=${EFF_CEIL_KBIT}kbit) / ips=${n_ips}(v4=$n_v4,v6=$n_v6,shared_skip=$n_shared) / mark=${MARK}/${APPLIM_MASK} class=$CID"
-    applied=$((applied + 1))
-    i=$((i + 1))
-done < "$LIMITS_FLAT"
-
-# 为每台开启了单应用限速但【未开启 app_qos】的设备建立默认兜底子类 1:9eXX + prio 9 u32 兜底过滤器!
-if [ "$applied" -gt 0 ] && [ -s "$DEV_META_MAP" ]; then
-    while read -r d_mac d_slot d_mid d_cid d_ceil d_sum d_ip; do
-        [ -n "$d_cid" ] || continue
-        _qrc=0
-        has_app_qos_on_dev "$IFACE" "$d_cid" || _qrc=$?
-        [ "$_qrc" != 2 ] || exit 14
-        if [ "$_qrc" = 0 ]; then
-            log "device $d_mac (1:$d_cid) has active app_qos; non-limited apps fall through to prio 2/9 1:a0XX tiers"
+        awk -v d="$RATE" 'BEGIN{exit !(d+0>0 && d+0<=10000)}' || { had_err=1; continue; }
+        CLIENT_IP=$(resolve_mac_ip "$MAC")
+        CLIENT_IP6S=$(resolve_mac_ip6s "$MAC")
+        if ! client_online_any "$MAC" "$CLIENT_IP" "$CLIENT_IP6S"; then
+            log "skip $MAC/$APP: client not online (v4/v6)"
+            skipped=$((skipped + 1))
+            i=$((i + 1))
             continue
         fi
-        def_hex=$(def_minor_for_mid "$d_mid")
-        rem_kbit=$((d_ceil - d_sum))
-        [ "$rem_kbit" -lt 1000 ] && rem_kbit=1000
-        [ "$rem_kbit" -gt "$d_ceil" ] && rem_kbit=$d_ceil
-        al_still_owned && tc class add dev "$IFACE" parent "1:$d_cid" classid "1:$def_hex" htb \
-            rate "${rem_kbit}kbit" ceil "${d_ceil}kbit" prio 2 2>/dev/null || exit 14
-        if ! app_child_leaf "$def_hex" || ! add_default_filters "$d_cid" "$def_hex" ||
-            ! tc_app_child_owned "$IFACE" "$d_cid" "$def_hex"; then
-            rollback_app_tc "$d_cid" "$def_hex" || log_error "cannot roll back default class 1:$def_hex"
-            exit 14
-        fi
-        APP_SIG="$APP_SIG$d_cid/$def_hex=$rem_kbit:$d_ceil,"
-        echo "DEF $IFACE 1:$d_cid 1:$def_hex" >> "$TREE_TMP" || exit 14
-    done < "$DEV_META_MAP"
-fi
 
-# 如果上次有设备在 app_limits.devs 中、而本轮不再有任何激活的单应用限速规则, 为其补回默认叶子!
-for p_cid in $PREV_DEVS_SNAPSHOT; do
-    if ! grep -Fxq "$IFACE $p_cid" "$DEVS_TMP"; then restore_device_leaf "$p_cid" || exit 14; fi
-done
+        SPLIT=$(split_app_ips "$APP" "$MAC") || exit 14
+        set -- $(printf '%s\n' "$SPLIT" | awk '
+            $1 == "K" { k++ }
+            $1 == "S" { s++ }
+            END { printf "%d %d\n", k + s, s + 0 }')
+        n_total=${1:-0}
+        n_shared=${2:-0}
+        APP_IPS=$(printf '%s\n' "$SPLIT" | awk '$1 == "K" { print $2 }' | sort -u)
+        if [ -z "$APP_IPS" ]; then
+            [ "$IFACE" != "$AL_PRIMARY" ] || echo "$MAC $APP $n_total $n_shared 0" >> "$IPSTATS_FLAT.tmp"
+            if [ "$n_total" -gt 0 ]; then
+                log "skip $MAC/$APP: all $n_total IP(s) are shared with other apps"
+            else
+                log "skip $MAC/$APP: no v4/v6 IPs observed for app yet"
+            fi
+            skipped=$((skipped + 1))
+            i=$((i + 1))
+            continue
+        fi
+
+        next_slot_cand=$((app_slot + 1))
+        if [ "$next_slot_cand" -gt 63 ]; then
+            had_err=1
+            log "skip $MAC/$APP: orthogonal [31:26] app_limits slot exhausted (>63)"
+            skipped=$((skipped + 1))
+            i=$((i + 1))
+            continue
+        fi
+        CID=$(classid_for_index "$app_slot")
+        if [ -z "$CID" ]; then
+            log "skip $MAC/$APP: classid space exhausted"
+            skipped=$((skipped + 1))
+            i=$((i + 1))
+            continue
+        fi
+        if ! ensure_parent_device_ready "$MAC" "$CLIENT_IP" "$CLIENT_IP6S" || [ -z "$SUB_CHAIN" ]; then
+            log "skip $MAC/$APP: parent device class setup failed"
+            had_err=1
+            skipped=$((skipped + 1))
+            i=$((i + 1))
+            continue
+        fi
+
+        app_slot=$next_slot_cand
+        MARK=$(hnc_applim_mark_hex "$app_slot")
+
+        RATE_KBIT=$(awk -v v="$RATE" 'BEGIN{k=int(v*1000+0.5); if(k<1)k=1; print k}')
+        # 铁律: 应用类 ceil 绝不允许超过父设备总 ceil!
+        EFF_CEIL_KBIT=$RATE_KBIT
+        if [ "$EFF_CEIL_KBIT" -gt "$CUR_DEV_CEIL_KBIT" ]; then
+            EFF_CEIL_KBIT=$CUR_DEV_CEIL_KBIT
+        fi
+        EFF_RATE_KBIT=$EFF_CEIL_KBIT
+        EFF_MBPS=$(awk -v k="$EFF_RATE_KBIT" 'BEGIN{printf "%.2f", k/1000.0}')
+        APP_BURST=$(hnc_burst_k "$EFF_MBPS" compat)
+        APP_QUANTUM=$(hnc_quantum "$EFF_MBPS")
+        APP_LEAF_HEX=${CID#1:}
+
+        al_still_owned || exit 14
+        _cls_ok=0
+        if [ -n "$APP_QUANTUM" ] && tc class add dev "$IFACE" parent "1:$CUR_DEV_CID" classid "$CID" htb \
+            rate "${EFF_RATE_KBIT}kbit" ceil "${EFF_CEIL_KBIT}kbit" prio 0 \
+            burst "$APP_BURST" cburst "$APP_BURST" quantum "$APP_QUANTUM" 2>/dev/null; then
+            _cls_ok=1
+        elif tc class add dev "$IFACE" parent "1:$CUR_DEV_CID" classid "$CID" htb \
+            rate "${EFF_RATE_KBIT}kbit" ceil "${EFF_CEIL_KBIT}kbit" prio 0 \
+            burst "$APP_BURST" cburst "$APP_BURST" 2>/dev/null; then
+            _cls_ok=1
+        fi
+        if [ "$_cls_ok" != 1 ] || ! app_child_leaf "$APP_LEAF_HEX" ||
+            ! add_inner_app_fw "$CUR_DEV_CID" "$MARK" "$CID" || ! tc_app_child_owned "$IFACE" "$CUR_DEV_CID" "$APP_LEAF_HEX"; then
+            log_error "tc class/filter setup failed for $MAC/$APP (parent=1:$CUR_DEV_CID cid=$CID mark=$MARK)"
+            if [ "$_cls_ok" = 1 ]; then rollback_app_tc "$CUR_DEV_CID" "$APP_LEAF_HEX" || exit 14; fi
+            had_err=1
+            skipped=$((skipped + 1))
+            i=$((i + 1))
+            continue
+        fi
+
+        add_dev_app_sum "$MAC" "$EFF_RATE_KBIT" || exit 14
+        echo "APP $IFACE 1:$CUR_DEV_CID $CID" >> "$TREE_TMP" || exit 14
+
+        n_v4=0
+        n_v6=0
+        for IP in $APP_IPS; do
+            case "$IP" in
+                *[!0-9a-fA-F:.]*|'') continue ;;
+                *:*)
+                    if [ "$IPV6_OK" = 1 ]; then
+                        [ "$IFACE" != "$AL_PRIMARY" ] || echo "-A $SUB_CHAIN -s $IP -j MARK --set-xmark ${MARK}/${APPLIM_MASK}" >> "$V6_RULES"
+                        echo "-A $CHAIN_QUIC -i $IFACE -m mac --mac-source $MAC -d $IP -p udp --dport 443 -j REJECT --reject-with icmp6-port-unreachable" >> "$QUIC_V6_RULES"
+                        n_v6=$((n_v6 + 1))
+                    fi
+                    ;;
+                *)
+                    [ "$IFACE" != "$AL_PRIMARY" ] || echo "-A $SUB_CHAIN -s $IP -j MARK --set-xmark ${MARK}/${APPLIM_MASK}" >> "$V4_RULES"
+                    echo "-A $CHAIN_QUIC -i $IFACE -m mac --mac-source $MAC -d $IP -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable" >> "$QUIC_V4_RULES"
+                    n_v4=$((n_v4 + 1))
+                    ;;
+            esac
+        done
+
+        n_ips=$((n_v4 + n_v6))
+        [ "$n_ips" -gt 0 ] || exit 14
+        [ "$IFACE" != "$AL_PRIMARY" ] || echo "$MAC $APP $n_total $n_shared $n_ips" >> "$IPSTATS_FLAT.tmp"
+        APP_SIG="$APP_SIG$CUR_DEV_CID/$APP_LEAF_HEX=$EFF_RATE_KBIT:$EFF_CEIL_KBIT,"
+        log "prepared $MAC (v4=${CLIENT_IP:-none}, parent=1:$CUR_DEV_CID) / $APP / ${EFF_RATE_KBIT}kbit(ceil=${EFF_CEIL_KBIT}kbit) / ips=${n_ips}(v4=$n_v4,v6=$n_v6,shared_skip=$n_shared) / mark=${MARK}/${APPLIM_MASK} class=$CID"
+        applied=$((applied + 1))
+        i=$((i + 1))
+    done < "$LIMITS_FLAT"
+
+    # 为每台开启了单应用限速但【未开启 app_qos】的设备建立默认兜底子类 1:9eXX + prio 9 u32 兜底过滤器!
+    if [ "$applied" -gt 0 ] && [ -s "$DEV_META_MAP" ]; then
+        while read -r d_mac d_slot d_mid d_cid d_ceil d_sum d_ip; do
+            [ -n "$d_cid" ] || continue
+            _qrc=0
+            has_app_qos_on_dev "$IFACE" "$d_cid" || _qrc=$?
+            [ "$_qrc" != 2 ] || exit 14
+            if [ "$_qrc" = 0 ]; then
+                log "device $d_mac (1:$d_cid) has active app_qos; non-limited apps fall through to prio 2/9 1:a0XX tiers"
+                # 三档 QoS 不建 9eXX，所以需单独记住计算应用上限时的父级 ceil。
+                APP_SIG="$APP_SIG$d_cid/parent=$d_ceil:$d_ceil,"
+                continue
+            fi
+            def_hex=$(def_minor_for_mid "$d_mid")
+            rem_kbit=$((d_ceil - d_sum))
+            [ "$rem_kbit" -lt 1000 ] && rem_kbit=1000
+            [ "$rem_kbit" -gt "$d_ceil" ] && rem_kbit=$d_ceil
+            al_still_owned && tc class add dev "$IFACE" parent "1:$d_cid" classid "1:$def_hex" htb \
+                rate "${rem_kbit}kbit" ceil "${d_ceil}kbit" prio 2 2>/dev/null || exit 14
+            if ! app_child_leaf "$def_hex" || ! add_default_filters "$d_cid" "$def_hex" ||
+                ! tc_app_child_owned "$IFACE" "$d_cid" "$def_hex"; then
+                rollback_app_tc "$d_cid" "$def_hex" || log_error "cannot roll back default class 1:$def_hex"
+                exit 14
+            fi
+            APP_SIG="$APP_SIG$d_cid/$def_hex=$rem_kbit:$d_ceil,"
+            echo "DEF $IFACE 1:$d_cid 1:$def_hex" >> "$TREE_TMP" || exit 14
+        done < "$DEV_META_MAP"
+    fi
+    [ "$had_err" = 0 ] && al_still_owned || return 1
+    if [ "$applied" -gt 0 ]; then
+        if [ "$AL_MULTI" = 1 ]; then
+            AL_SIGNATURES="$AL_SIGNATURES$IFACE $IFACE_IDX $APP_SIG
+"
+        else
+            AL_SIGNATURES=$APP_SIG
+        fi
+    fi
+}
+
+AL_SIGNATURES=""
+AL_ALLOC_MAP=""
+while read -r al_iface al_idx al_mode; do
+    al_apply_target "$al_iface" "$al_idx" || exit 14
+done <<AL_APPLY
+$AL_ACTIVE
+AL_APPLY
+APP_SIG=${AL_SIGNATURES%"
+"}
+al_restore_unused_leaves || exit 14
 
 if [ "$applied" -gt 0 ] && [ "$batch_top_inited" = 1 ]; then
-    app_classes_alive "$APP_SIG" || exit 14
+    al_all_classes_alive "$APP_SIG" || exit 14
     sort -u "$DEVS_TMP" > "$AL_DEVS_FILE.tmp.$$" && mv -f "$AL_DEVS_FILE.tmp.$$" "$AL_DEVS_FILE" || exit 14
     mv -f "$TREE_TMP" "$AL_TREE_FILE" || exit 14
     used_slots=$((next_client_idx - 1))
@@ -1759,7 +1825,7 @@ if [ "$applied" -gt 0 ] && [ "$batch_top_inited" = 1 ]; then
     fi
 else
     if [ -s "$TREE_TMP" ]; then mv -f "$TREE_TMP" "$AL_TREE_FILE" || exit 14; fi
-    reset_tc_app_limits 1 || exit 14
+    al_reset_targets 1 || exit 14
     rm -f "$AL_DEVS_FILE" "$AL_TREE_FILE" 2>/dev/null
     cleanup_ipt_app_limits || exit 14
 fi
@@ -1779,4 +1845,4 @@ fi
 log "summary: applied=$applied skipped=$skipped err=$had_err ipv6=$IPV6_OK"
 mv -f "$IPSTATS_FLAT.tmp" "$IPSTATS_FLAT" || exit 14
 rm -f "${DIRTY}.processing" 2>/dev/null
-tc_snapshot_if_changed
+tc_snapshot_if_changed && al_finish_targets || exit 14

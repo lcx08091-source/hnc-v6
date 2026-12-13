@@ -59,7 +59,7 @@ func TestAppLimitIdleAfterLastRelease(t *testing.T) {
 
 // 除了旧版空签名，任何已应用、待清理或未写完的状态都不能被当作空闲。
 func TestAppLimitIdleRetainsRecoveryEvidence(t *testing.T) {
-	for _, marker := range []string{"app_limits.devs", "app_limits.tree", "app_limits.full_state.sig", "app_limits_inactive.marker", "app_qos.state", "app_limit.dirty.processing", "app_limits.applied.sig"} {
+	for _, marker := range []string{"app_limits.targets", "app_limits.devs", "app_limits.tree", "app_limits.full_state.sig", "app_limits_inactive.marker", "app_qos.state", "app_limit.dirty.processing", "app_limits.applied.sig"} {
 		t.Run(marker, func(t *testing.T) {
 			data, run := t.TempDir(), t.TempDir()
 			if err := os.WriteFile(filepath.Join(run, "app_limits.applied.sig"), []byte("\n"), 0600); err != nil {
