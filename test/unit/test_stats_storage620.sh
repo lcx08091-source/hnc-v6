@@ -472,7 +472,7 @@ if stats620_call rollup "$mid" && grep -Fq '"rx":110,"tx":1,' "$daily" &&
     grep -Fq '"date":"2098-01-01"' "$daily" && grep -Fq '"extra":[' "$raw"; then test_pass
 else test_fail "嵌套字段冒充顶层或旧版有效行被误删"; fi
 
-for problem in duplicate alias escaped syntax nested badtype overflow unseen daily daycount; do
+for problem in duplicate alias escaped syntax nested nesteddup nestedescape surrogate badtype overflow unseen daily daycount; do
     test_start "完整对象有歧义或损坏时保留两表和跨日日期，修复后再归档 ($problem)"
     stats620_seed
     stats620_raw
@@ -483,6 +483,9 @@ for problem in duplicate alias escaped syntax nested badtype overflow unseen dai
         escaped) extra='"r\u0078":9000000,' ;;
         syntax) extra='"bad":,' ;;
         nested) extra='"child":[1,{"x":1,}],' ;;
+        nesteddup) extra='"child":{"tag":1,"tag":2},' ;;
+        nestedescape) extra='"child":{"tag":1,"t\u0061g":2},' ;;
+        surrogate) extra='"name":"\uD835",' ;;
         badtype) extra='"partial":"false",' ;;
         unseen) extra='"sampled":false,' ;;
         overflow) extra='' ;;
@@ -556,6 +559,51 @@ for scenario in lost retained; do
         rm "$marker" && stats620_call sample && cmp -s "$st/committed" "$daily"; then test_pass
     else test_fail "空窗前的记录丢失，或另一台设备的已提交日表被替换"; fi
 done
+
+for target in raw daily; do
+    test_start "账本包含零字节时不能把截断前缀当作有效记录 ($target)"
+    stats620_seed
+    stats620_raw
+    echo "$mid" > "$marker"
+    if [ "$target" = raw ]; then
+        printf '{"ts":%s,"mac":"aa:bb:cc:dd:ee:05","rx":800,"tx":140}\000bad\n' "$((now-86400+2))" >> "$raw"
+    else
+        printf '{"date":"2099-01-01","mac":"aa:bb:cc:dd:ee:05","rx":11,"tx":22}\000bad\n' >> "$daily"
+    fi
+    cp "$raw" "$st/bad-raw"
+    cp "$daily" "$st/bad-daily"
+    if stats620_rejected sample && grep -qx "$mid" "$marker" &&
+        cmp -s "$raw" "$st/bad-raw" && cmp -s "$daily" "$st/bad-daily"; then test_pass
+    else test_fail "NUL 截断导致数据损失或日期误推进"; fi
+done
+
+test_start "嵌套扩展各自独立，合法转义与多字节名称可重复归档"
+stats620_seed
+stats620_raw
+echo "$mid" > "$marker"
+printf '%s\n' '{"date":"2098-02-01","mac":"aa:bb:cc:dd:ee:05","rx":0,"tx":0,"sampled":false,"name":"测速\uD83D\uDE00","x":[{"a":1},{"a":2}]}' >> "$daily"
+if stats620_call sample && grep -Fq '测速\uD83D\uDE00' "$daily" &&
+    grep -Fq '"rx":500,"tx":40' "$daily"; then test_pass
+else test_fail "不同对象的同名字段冲突或中文和转义被错误改动"; fi
+
+test_start "一次补齐跨缺失午夜的多个本地日期，按真实边界承接前值"
+stats620_seed
+STATS620_TZ=America/Santiago
+STATS620_AT=1788840000
+STATS620_DAYS=1800
+: > "$st/in"
+echo '2026-09-05' > "$marker"
+stats620_add_row 1788667100 110 2
+stats620_add_row 1788667199 120 3
+stats620_add_row 1788667200 150 4
+stats620_add_row 1788749999 190 6
+stats620_add_row 1788750000 260 9
+stats620_add_row 1788836400 300 10
+if stats620_call sample && grep -qx 2026-09-08 "$marker" && [ "$(wc -l < "$daily")" = 3 ] &&
+    grep -Fq '"date":"2026-09-05","mac":"aa:bb:cc:dd:ee:05","rx":10,"tx":1,' "$daily" &&
+    grep -Fq '"date":"2026-09-06","mac":"aa:bb:cc:dd:ee:05","rx":70,"tx":3,' "$daily" &&
+    grep -Fq '"date":"2026-09-07","mac":"aa:bb:cc:dd:ee:05","rx":70,"tx":3,' "$daily"; then test_pass
+else test_fail "跨日界的恢复重复或漏掉差值"; fi
 
 test_start "跨午夜先取高位基线，精确计算仅相差单字节的日增量"
 stats620_seed
