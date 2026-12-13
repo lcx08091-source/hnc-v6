@@ -153,7 +153,7 @@ type dpTierHooks struct {
 	resolveBin        func(name string) string
 	acquireLock       func(hncDir, op string) (func(), error)
 	offloadControlled func(hncDir, iface string) bool
-	clsactPinnedReady func(hncDir string) bool
+	clsactPinnedReady func(hncDir, iface string) bool
 	schFQSysReady     func(hncDir string) bool
 }
 
@@ -783,7 +783,7 @@ func probeDataplaneTierOnActor(actor *DataplaneActor, hncDir, iface string) stri
 	}
 	hasRTNL, qdiscHasClsact, qdiscHasFQ := h.probeKernel(ifidx)
 	offloadOK := h.offloadControlled(hncDir, iface)
-	clsactOK := qdiscHasClsact && h.clsactPinnedReady(hncDir)
+	clsactOK := qdiscHasClsact && h.clsactPinnedReady(hncDir, iface)
 	schFQOK := qdiscHasFQ || h.schFQSysReady(hncDir)
 
 	selected := DataplaneTierAtomicBatch
@@ -876,26 +876,11 @@ func defaultCheckOffloadControlled(hncDir, iface string) bool {
 	return false
 }
 
-func defaultCheckClsactPinnedReady(hncDir string) bool {
-	if hncDir != "" {
-		if b, err := os.ReadFile(filepath.Join(hncDir, "run", "clsact.state")); err == nil {
-			switch strings.ToLower(strings.TrimSpace(string(b))) {
-			case "attached", "active", "attached=1", "1":
-				return true
-			default:
-				return false
-			}
-		}
-	}
-	if nativeBPFDirPath == "" {
-		return false
-	}
-	for _, name := range []string{"mac_mark_map", "ip_mark_map", "dev_stats_map"} {
-		if _, err := os.Stat(filepath.Join(nativeBPFDirPath, name)); err != nil {
-			return false
-		}
-	}
-	return true
+// A pin or marker may outlive either hook. Confirm that the two live programs
+// still reference these maps on the requested hotspot generation.
+func defaultCheckClsactPinnedReady(hncDir, iface string) bool {
+	result, err := clsactReadback(hncDir, iface)
+	return err == nil && result.OK
 }
 
 func nativeIFBPathReady(downIdx, ifbIdx int) bool {

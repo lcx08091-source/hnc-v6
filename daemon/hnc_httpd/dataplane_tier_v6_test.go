@@ -74,7 +74,7 @@ func TestProbeDataplaneTierSelectionMatrix(t *testing.T) {
 			return true, true, true
 		}
 		h.offloadControlled = func(_, _ string) bool { return true }
-		h.clsactPinnedReady = func(string) bool { return true }
+		h.clsactPinnedReady = func(string, string) bool { return true }
 	})
 	if got := probeDataplaneTierOnActor(actor, dir, "wlan2"); got != DataplaneTierEDT {
 		t.Fatalf("expected %s, got %s", DataplaneTierEDT, got)

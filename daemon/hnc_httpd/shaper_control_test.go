@@ -172,7 +172,7 @@ func TestShaperActorBackendAndOwnership(t *testing.T) {
 			return 0, errors.New("missing")
 		}
 		h.probeKernel = func(int) (bool, bool, bool) { return hasRT, hasCls, true }
-		h.clsactPinnedReady = func(string) bool { return pinned }
+		h.clsactPinnedReady = func(string, string) bool { return pinned }
 		h.offloadControlled = func(string, string) bool { return true }
 		h.ownedRoot = func(string, string, int) bool { return owned }
 		h.ifbPathReady = func(int, int) bool { return redirect }
@@ -242,7 +242,7 @@ func TestTierUntrustedHints(t *testing.T) {
 	dir := setupNativeTierTestEnv(t, "wlan2")
 	for _, v := range []string{"inactive", "attached=0", "not_attached", "unavailable"} {
 		writeFileT(t, filepath.Join(dir, "run", "clsact.state"), v)
-		if defaultCheckClsactPinnedReady(dir) {
+		if defaultCheckClsactPinnedReady(dir, "wlan2") {
 			t.Errorf("错误状态被认作有效 %q", v)
 		}
 	}

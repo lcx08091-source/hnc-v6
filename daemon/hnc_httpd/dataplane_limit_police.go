@@ -279,7 +279,7 @@ func planNativePolice(dir, iface string, mid int, mac, ip string, mark, mask uin
 				bpf = true
 			}
 		}
-		if !clsact || !bpf || !defaultCheckClsactPinnedReady(dir) {
+		if !clsact || !bpf || !defaultCheckClsactPinnedReady(dir, iface) {
 			return nil, errors.New("IPv6 u32 requires tc_manager.sh without active HNC clsact")
 		}
 	}
