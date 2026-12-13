@@ -118,6 +118,9 @@ func ReadDetectState(runDir string, now time.Time, window time.Duration) (string
 	return d.Iface, true
 }
 
+// 报告的墙钟与本次开机秒必须配套。分离系统调用以便在刚开机的机器上固定这对读数。
+var detectSysinfo = syscall.Sysinfo
+
 func readCurrentDetect(runDir string, now time.Time, window time.Duration) (detectJSON, bool) {
 	var d, empty detectJSON
 	b, ok := readHint(filepath.Join(runDir, "iface_detect.json"), 64<<10)
@@ -162,7 +165,7 @@ func readCurrentDetect(runDir string, now time.Time, window time.Duration) (dete
 		return empty, false
 	}
 	var info syscall.Sysinfo_t
-	if syscall.Sysinfo(&info) != nil || now.Unix()-d.Ts > int64(info.Uptime) {
+	if detectSysinfo(&info) != nil || now.Unix()-d.Ts > int64(info.Uptime) {
 		return empty, false
 	}
 	if d.Iface == "" {
