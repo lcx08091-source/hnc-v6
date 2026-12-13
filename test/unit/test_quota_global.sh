@@ -20,9 +20,15 @@ grep -Fq 'globalOn := c.globalQuotaOnCached(sameDay && !hasPol)' "$HNC_REPO_ROOT
   && grep -q 'func (c \*limitCtl) NoteUsageMonthRequest' "$HNC_REPO_ROOT/daemon/hnc_httpd/quota_global.go" \
   && grep -q 'NoteUsageMonthRequest()' "$HNC_REPO_ROOT/daemon/hnc_httpd/action_v512.go" && test_pass || test_fail "tick 条件未扩展"
 
-test_start "quota_global: usage_month 新增 period_start 并走权威口径"
+# 控制器与 HTTP 都在取快照时持有 mu，不能重复获取公开方法的非重入锁。
+# 冷读、热读及公开方法必须使用同一个有锁合计函数，数值由真实 HTTP 用例校验。
+test_start "quota_global: usage_month 的冷读和热读与计费月权威拆分同源"
 grep -q 'period_start' "$HNC_REPO_ROOT/daemon/hnc_httpd/action_v512.go" \
-  && grep -q 'MonthUsageSplit()' "$HNC_REPO_ROOT/daemon/hnc_httpd/action_v512.go" && test_pass || test_fail "usage_month 未改口径"
+  && grep -Fq 'c.monthUsageSplitLocked(monKey, c.histMonSplit)' "$HNC_REPO_ROOT/daemon/hnc_httpd/quota_global.go" \
+  && grep -Fq 'c.monthUsageSplitLocked(monKey, c.histMonSplit)' "$HNC_REPO_ROOT/daemon/hnc_httpd/action_v512.go" \
+  && grep -Fq 'c.monthUsageSplitLocked(monKey, devices)' "$HNC_REPO_ROOT/daemon/hnc_httpd/action_v512.go" \
+  && grep -Fq 'TestPolicyHistory620ColdAndWarmContract' "$HNC_REPO_ROOT/daemon/hnc_httpd/limit_policy_history620_linux_test.go" \
+  && test_pass || test_fail "usage_month 未复用权威合计"
 
 test_start "quota_global: 设置页文案改为计费月口径"
 grep -q '按计费日起算' "$HNC_REPO_ROOT/webroot/js/settings.js" && test_pass || test_fail "settings.js 文案未改"
