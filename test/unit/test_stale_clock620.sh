@@ -449,3 +449,60 @@ assert_eq 75 "$ttl_first" && [ "$ttl_left" -gt 0 ] && [ "$ttl_left" -lt 5 ] &&
     assert_eq 0 "$ttl_rc" && assert_file_not_exists "$ttl_work" &&
     assert_contains "$(cat "$ttl_rules")" '"devices":{}' && test_pass
 mock_teardown
+
+# 首次校验设备清单时应允许其它配置操作进入。用同一秒、等长度的原地修改
+# 复现单凭 inode/mtime 无法区分的旧配置，核验后必须保留最新用户选择。
+for ttl_case in stable ttl down live app seen; do
+    ttl_start "清理前置初筛不占门禁，上锁后复核各项证据 $ttl_case"
+    ttl_seed 30 "$ttl_old"
+    mv "$ttl_dir/bin/tc_restore_plan.sh" "$ttl_dir/bin/real_plan"
+    cat > "$ttl_dir/bin/tc_restore_plan.sh" <<'PLAN'
+sh "$HNC_DIR/bin/real_plan" "$@" || exit $?
+[ "$2" = --stale ] && [ ! -e "$HNC_DIR/probed" ] || exit 0
+if [ -d "$HNC_DIR/run/tc_action.lock" ] || [ -d "$HNC_DIR/run/lock/gate" ]; then
+    echo busy > "$HNC_DIR/probed"
+else
+    echo idle > "$HNC_DIR/probed"
+fi
+file="$HNC_DIR/data/rules.json"
+case "$TTL_ACTION" in
+    ttl|down)
+        cp -p "$file" "$HNC_DIR/orig" || exit 71
+        change='s/"stale_rule_ttl_days":30/"stale_rule_ttl_days":90/'
+        [ "$TTL_ACTION" != down ] || change='s/"down_mbps":5/"down_mbps":8/'
+        sed "$change" "$HNC_DIR/orig" > "$file" && touch -r "$HNC_DIR/orig" "$file" &&
+            cp "$file" "$HNC_DIR/seed" || exit 71 ;;
+    live) echo '{"cc:cc:cc:cc:cc:08":{"online":true}}' > "$HNC_DIR/data/devices.json" ;;
+    app) echo 'cc:cc:cc:cc:cc:07 user:video 8' > "$HNC_DIR/data/app_limits.flat" ;;
+    seen) : > "$HNC_DIR/run/rule_seen.pending" ;;
+esac
+PLAN
+    ttl_run "$ttl_case"
+    if assert_eq idle "$(cat "$ttl_dir/probed")" && assert_file_not_exists "$ttl_work" &&
+        assert_file_not_exists "$ttl_dir/run/tc_action.lock" && assert_file_not_exists "$ttl_dir/run/lock/gate" &&
+        assert_eq "" "$(find "$ttl_dir/run" -name '.stale.*' -print)"; then
+        case "$ttl_case" in
+            stable|live) assert_eq 0 "$ttl_rc" && assert_contains "$(cat "$ttl_rules")" '"devices":{}' &&
+                assert_eq "remove wlan2 7" "$(cat "$ttl_dir/attempt")" && test_pass ;;
+            *) ttl_preserved 14 && test_pass ;;
+        esac
+    fi
+    mock_teardown
+done
+
+ttl_start "分批过程中保留期调长，不按首轮快照继续删第二条"
+printf '{"stale_rule_ttl_days":30,"devices":{"cc:cc:cc:cc:cc:07":{"last_seen_persist":%s},"cc:cc:cc:cc:cc:08":{"last_seen_persist":%s}}}\n' "$ttl_old" "$ttl_old" > "$ttl_rules"
+mv "$ttl_dir/bin/hnc_json" "$ttl_dir/bin/real_json"
+cat > "$ttl_dir/bin/hnc_json" <<'JSON'
+sh "$HNC_DIR/bin/real_json" "$@" || exit $?
+if [ "$1" = del-device ]; then
+    echo "$3" >> "$HNC_DIR/deleted"
+    sed 's/"stale_rule_ttl_days":30/"stale_rule_ttl_days":90/' "$2" > "$2.new" && mv "$2.new" "$2"
+fi
+JSON
+HNC_CLOCK_UPTIME=10 ttl_run
+assert_eq 14 "$ttl_rc" "$(cat "$ttl_dir/logs/cleanup_stale.log")" &&
+    assert_eq 1 "$(awk 'END{print NR}' "$ttl_dir/deleted")" &&
+    assert_contains "$(cat "$ttl_rules")" '"stale_rule_ttl_days":90' &&
+    assert_contains "$(cat "$ttl_rules")" '"last_seen_persist":' && test_pass
+mock_teardown

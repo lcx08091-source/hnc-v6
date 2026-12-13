@@ -59,6 +59,30 @@ csr_identity() {
     case "$size" in ''|*[!0-9]*|????????*) return 1 ;; esac
     [ "$size" -le 4194304 ] && printf '%s\n' "$id"
 }
+# 初筛不占门禁，配置可能在同秒原地更新。比较内容和元数据，避免用旧
+# TTL 删除新规则。单个设备的最终提交仍由 hnc_json 在写锁内再次核对。
+csr_digest() {
+    local id sum
+    id=$(csr_identity "$1") && sum=$(sha256sum < "$1") &&
+        [ "$id" = "$(csr_identity "$1")" ] || return 1
+    sum=${sum%% *}
+    case "$sum" in *[!a-f0-9]*) return 1 ;; esac
+    [ "${#sum}" = 64 ] && printf '%s:%s\n' "$sum" "$id"
+}
+# 只包含影响初筛结果的附加输入。运行中的父类凭据、队列与双栈规则
+# 不在此处推断，仍等 TC 锁和门禁都取得后读回。
+csr_policy_id() {
+    local file id sig=""
+    [ ! -e "$HNC_DIR/run/rule_seen.pending" ] && [ ! -L "$HNC_DIR/run/rule_seen.pending" ] || return 1
+    for file in "$HNC_DIR/data/app_limits.flat" "$HNC_DIR/data/app_limits.json" "$HNC_DIR/data/rule_seen.v1"; do
+        id=-
+        if [ -e "$file" ] || [ -L "$file" ]; then
+            id=$(csr_digest "$file") || return 1
+        fi
+        sig="$sig $id"
+    done
+    printf '%s\n' "$sig"
+}
 csr_time_ok() {
     local high
     hnc_clock_sane "$1" && high=$(hnc_clock_hwm) || return 1
@@ -76,10 +100,15 @@ csr_ttl() {
     [ "$days" -le 3650 ] && printf '%s\n' "$days"
 }
 csr_live_id() {
-    local id flat=-
-    id=$(csr_identity "$DEVICES") && _hnc_clock_seconds "${id##*:}" || return 1
-    if [ -e "$FLAT" ] || [ -L "$FLAT" ]; then flat=$(csr_identity "$FLAT") || return 1; fi
-    printf '%s %s\n' "$id" "$flat"
+    local id flat=- wall stamp
+    # 周期刷新可能只替换了文件。复核每份新表的内容与新鲜度，字节完全
+    # 一致时不必重跑整份解析。实际撤销时 device-generation 仍绑定 inode。
+    id=$(csr_digest "$DEVICES") && wall=$(date +%s) || return 1
+    stamp=${id##*:}
+    _hnc_clock_seconds "$stamp" && _hnc_clock_seconds "$wall" &&
+        [ "$stamp" -ge "$((wall-90))" ] && [ "$stamp" -le "$((wall+5))" ] || return 1
+    if [ -e "$FLAT" ] || [ -L "$FLAT" ]; then flat=$(csr_digest "$FLAT") || return 1; fi
+    printf '%s %s\n' "${id%%:*}" "${flat%%:*}"
 }
 csr_clients() {
     local id
@@ -92,14 +121,14 @@ csr_clients() {
             NF && $1!~/^#/ && ((NF!=2 && NF!=3) || !(tolower($1) in live)) {exit 1}
         ' "$_HC_TMP/clients" "$FLAT" || return 1
     fi
-    [ "$id" = "$(csr_live_id)" ] || return 1
+    [ "$id" = "$(csr_live_id)" ] || return 3
     live_id=$id
 }
 # 0 可继续，1 已有在线证据，2 状态不确定。可见但无地址的客户端也受保护；
 # JSON 未收录的 IPv6 邻居不能当作离线。清理和提交前各自核实。
 csr_offline() {
     local neighbors rc=0
-    [ "$live_id" = "$(csr_live_id)" ] || csr_clients || return 2
+    [ "$live_id" = "$(csr_live_id)" ] || return 2
     # 表内其它记录把这个 MAC 作为自身字段，不容许按错误键删除。
     grep -Fiq "\"$mac\"" "$DEVICES" || rc=$?
     [ "$rc" = 1 ] || return 2
@@ -114,10 +143,10 @@ csr_offline() {
 # 0 可回收，1 仍有独立策略或待补挂意图，2 归属不明。
 csr_unshared() {
     local rc cid
-    # 首轮过滤后再次用同一解析器核实当前记录和应用配置。上一台成功提交后，
-    # 配置已换代，不能沿用初始清单覆盖另一台设备的新设置。
-    csr_clients && awk -v m="$mac" -v n="$mid" -v saved="$saved" '
-        $2==m && $5==n && $8==0 && $9==0 && $10==0 && $11==saved && $12==0 {found++}
+    # 只用已经比对过内容与代次的快照。上一台成功提交后会刷新清单，
+    # 不会将旧设备号和应用配置沿用到下一台。
+    [ "$live_id" = "$(csr_live_id)" ] && awk -v expected="client $mac $ip $online $mid $down $enabled $shared $qos $present $saved $protected" '
+        $0==expected {found++}
         END {exit found!=1}
     ' "$_HC_TMP/clients" || return 2
     [ "$mid" != 0 ] || return 0
@@ -146,7 +175,8 @@ csr_hotspot() {
 }
 csr_current() {
     tc_lock_verify && _gate_held_by_caller && [ ! -e "$HNC_DIR/data/hnc.paused" ] &&
-        [ "$hotspot" = "$(csr_hotspot)" ] && [ "$rules_id" = "$(csr_identity "$RULES")" ]
+        [ ! -L "$HNC_DIR/data/hnc.paused" ] && [ "$hotspot" = "$(csr_hotspot)" ] &&
+        [ "$rules_id" = "$(csr_digest "$RULES")" ] && [ "$policy_id" = "$(csr_policy_id)" ]
 }
 # 重放者也持有 tc_action.lock。只占用空闲的 .working，绝不删除之前已有的
 # 记录或后来到达的 pending。故障、进程退出或重启时，原配置仍可用于恢复。
@@ -162,13 +192,16 @@ csr_disarm() {
     tc_lock_verify && [ "$work_owner" = "$(stat -c '%d:%i' "$work")" ] &&
         [ "stale $$" = "$(tc_marker_value "$work")" ] && rm -f "$work"
 }
+csr_unlock() {
+    if [ "$held_gate" = 1 ]; then gate_unlock || return 1; held_gate=0; fi
+    if [ "$held_tc" = 1 ]; then tc_lock_release || return 1; held_tc=0; fi
+}
 csr_release() {
+    csr_unlock || log "cleanup lock release failed"
     if [ -n "$_HC_TMP" ]; then
         rm -f "$_HC_TMP/clients" "$_HC_TMP/scan" "$_HC_TMP/seen" "$_HC_TMP/v4" "$_HC_TMP/v6" "$_HC_TMP/stderr" "$_HC_TMP/plan"
         rmdir "$_HC_TMP"
     fi
-    [ "$held_gate" != 1 ] || gate_unlock
-    tc_lock_release || log "TC lock release failed"
 }
 csr_remove() {
     local receipt rc=0
@@ -335,34 +368,71 @@ csr_delete_orphans() {
     csr_read_marks && after=$(csr_orphans) && [ -z "$after" ]
 }
 
-rules_id=$(csr_identity "$RULES") || stop_cleanup 8 unsafe_rules
+csr_prescan() {
+    local rc=0
+    csr_clients || rc=$?
+    case "$rc" in
+        0) ;;
+        3) return 3 ;;
+        *)
+            # 正常路径中 --stale 已经严格校验 devices，不再重复解析整份配置。
+            sh "$JSON" get-top "$RULES" devices >/dev/null || stop_cleanup 8 missing_devices
+            stop_cleanup 14 device_snapshot ;;
+    esac
+    # 旧配置很多但近期刚使用过的热点，只需读一遍最近在线表。这里仅能保留，
+    # 真正回收还要在核验代次后逐个读取，不能凭初筛结论删除。
+    if [ -e "$HNC_DIR/data/rule_seen.v1" ] || [ -L "$HNC_DIR/data/rule_seen.v1" ]; then
+        hnc_rule_seen_table "$now" > "$_HC_TMP/seen" || stop_cleanup 14 last_seen_unknown
+        awk -v t="$threshold" '
+            FILENAME==ARGV[1] {
+                if ($1=="-") start=$2
+                else seen[$1]=$2
+                next
+            }
+            start+0>=t || seen[$2]+0>=t {$12=1}
+            {print}
+        ' "$_HC_TMP/seen" "$_HC_TMP/clients" > "$_HC_TMP/scan" || stop_cleanup 14 snapshot_failed
+    else
+        cp "$_HC_TMP/clients" "$_HC_TMP/scan" || stop_cleanup 14 snapshot_failed
+    fi
+    [ "$rules_id" = "$(csr_digest "$RULES")" ] && [ "$policy_id" = "$(csr_policy_id)" ] ||
+        stop_cleanup 14 rules_changed
+    # 与 init / restore 一致，先取 TC 锁再取全局门禁，子进程复用两把锁。
+    started=$(hnc_clock_uptime) && _hnc_clock_seconds "$started" || stop_cleanup 14 uptime
+    tc_lock_enter stale_cleanup || stop_cleanup 11 tc_busy
+    held_tc=1
+    gate_lock || stop_cleanup 11 lock_busy
+    held_gate=1
+    csr_current && current=$(hnc_clock_now) && csr_time_ok "$current" || stop_cleanup 14 snapshot_changed
+    [ "$current" -ge "$now" ] || threshold=$((current - ttl_days * 86400))
+    [ "$live_id" = "$(csr_live_id)" ] || return 3
+}
+
+rules_id=$(csr_digest "$RULES") || stop_cleanup 8 unsafe_rules
 ttl_days=$(csr_ttl) || stop_cleanup 8 invalid_ttl
 [ "$ttl_days" != 0 ] || stop_cleanup 0 disabled
-sh "$JSON" get-top "$RULES" devices >/dev/null || stop_cleanup 8 missing_devices
 now=$(hnc_clock_now) && csr_time_ok "$now" || stop_cleanup 14 "clock not trustworthy"
 threshold=$((now - ttl_days * 86400))
 state="$HNC_DIR/run/hnc_state"
 work="$HNC_DIR/run/tc_restore_pending.working"
-# 与 init / restore 一致，先取 TC 锁再取全局门禁，子进程复用两把锁。
 _HC_TMP=""
+held_tc=0
 held_gate=0
-tc_lock_enter stale_cleanup || stop_cleanup 11 tc_busy
 trap 'csr_release' EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
-gate_lock || stop_cleanup 11 lock_busy
-held_gate=1
 hotspot=$(csr_hotspot) || stop_cleanup 14 hotspot_unavailable
 read -r active iface idx <<HOTSPOT
 $hotspot
 HOTSPOT
-csr_current || stop_cleanup 14 snapshot_changed
-started=$(hnc_clock_uptime) && _hnc_clock_seconds "$started" || stop_cleanup 14 uptime
 _HC_TMP=$(umask 077; mktemp -d "$HNC_DIR/run/.stale.XXXXXX") || stop_cleanup 14 snapshot_directory
-csr_clients || stop_cleanup 14 device_snapshot
-[ ! -e "$HNC_DIR/run/rule_seen.pending" ] && [ ! -L "$HNC_DIR/run/rule_seen.pending" ] ||
-    stop_cleanup 14 last_seen_pending
-[ "$rules_id" = "$(csr_identity "$RULES")" ] || stop_cleanup 14 rules_changed
+policy_id=$(csr_policy_id) || stop_cleanup 14 snapshot_changed
+# 短暂的上线刷新遇到慢速解析器时，先让出两把锁，再读取一次最新设备。
+# 持续换代交给看门狗的有界重试，不在门禁里循环。
+if ! csr_prescan; then
+    csr_unlock || stop_cleanup 14 unlock_failed
+    csr_prescan || stop_cleanup 14 devices_changed
+fi
 command -v timeout >/dev/null 2>&1 || stop_cleanup 8 missing_timeout
 foreground=""
 if timeout --help 2>&1 | grep -q -- --foreground; then foreground=--foreground; fi
@@ -376,22 +446,6 @@ scanned=0
 skipped_online=0
 skipped_no_seen=0
 skipped_protected=0
-# 旧配置很多但近期刚使用过的热点，只需读一遍最近在线表。这里仅能保留，
-# 真正回收还要在核验代次后逐个读取，不能凭初筛结论删除。
-if [ -e "$HNC_DIR/data/rule_seen.v1" ] || [ -L "$HNC_DIR/data/rule_seen.v1" ]; then
-    hnc_rule_seen_table "$now" > "$_HC_TMP/seen" || stop_cleanup 14 last_seen_unknown
-    awk -v t="$threshold" '
-        FILENAME==ARGV[1] {
-            if ($1=="-") start=$2
-            else seen[$1]=$2
-            next
-        }
-        start+0>=t || seen[$2]+0>=t {$12=1}
-        {print}
-    ' "$_HC_TMP/seen" "$_HC_TMP/clients" > "$_HC_TMP/scan" || stop_cleanup 14 snapshot_failed
-else
-    cp "$_HC_TMP/clients" "$_HC_TMP/scan" || stop_cleanup 14 snapshot_failed
-fi
 while read -r kind mac ip online mid down enabled shared qos present saved protected; do
     [ "$kind" = client ] || continue
     scanned=$((scanned + 1))
@@ -412,6 +466,8 @@ while read -r kind mac ip online mid down enabled shared qos present saved prote
         if [ "$removed" -ge 4 ] || [ "$((elapsed - started))" -ge 2 ]; then
             stop_cleanup 75 "batch_yield removed=$removed"
         fi
+        # 上一条已落盘，另一写者可能在我们重新取快照前调整了保留期。
+        [ "$ttl_days" = "$(csr_ttl)" ] || csr_defer ttl_changed
     fi
     generation=$(csr_generation) || csr_defer rules_changed
     last_seen=$(hnc_rule_seen "$mac" "$now" "$last_seen") && _hnc_clock_wall "$last_seen" ||
@@ -431,17 +487,18 @@ while read -r kind mac ip online mid down enabled shared qos present saved prote
     csr_current && csr_unshared && csr_offline && current=$(hnc_clock_now) && csr_time_ok "$current" &&
         [ "$last_seen" -lt "$((current - ttl_days * 86400))" ] || csr_defer changed_after_clear
     sh "$JSON" del-device "$RULES" "$mac" "$generation" >> "$LOG" 2>&1 || csr_defer delete_failed
-    rules_id=$(csr_identity "$RULES") || csr_defer lost_rules
-    rc=0
-    sh "$JSON" get-device "$RULES" "$mac" last_seen_persist >/dev/null || rc=$?
-    [ "$rc" = 3 ] || csr_defer still_present
+    rules_id=$(csr_digest "$RULES") || csr_defer lost_rules
+    # 复用下一台设备及末尾孤儿检查需要的新清单做读回，不能把解析失败
+    # 解释为对象消失。审核期间设备重新加入时仍留重放凭据。
+    csr_clients && csr_current && awk -v m="$mac" '$2==m {exit 1}' "$_HC_TMP/clients" ||
+        csr_defer still_present
     csr_disarm || csr_defer pending_changed
     removed=$((removed + 1))
     log "removed stale device=$mac age=$(((now - last_seen) / 86400))d ttl=${ttl_days}d"
 done < "$_HC_TMP/scan"
 
 if [ "$removed" -gt 0 ]; then
-    csr_clients && csr_read_marks || stop_cleanup 14 refresh_failed
+    csr_read_marks || stop_cleanup 14 refresh_failed
 fi
 orphan_deleted=0
 csr_current && [ "$live_id" = "$(csr_live_id)" ] && csr_delete_orphans || stop_cleanup 14 orphan_unverified
