@@ -1,6 +1,6 @@
 // node test/js/stats_contract.cjs [后端仓库根目录]
 // 默认复用归档套件的标准输入输出。显式 HNC_STATS_LOOPBACK=1 使用随机回环端口。
-// 仅为两条统计 GET 建立临时 JSONL 样例，其他界面数据沿用隔离预览。
+// 仅为三条统计 GET 建立临时 JSONL 样例，其他界面数据沿用隔离预览。
 'use strict';
 const assert = require('node:assert/strict');
 const runContract = require('./ui_contract.cjs');
@@ -22,16 +22,20 @@ import (
 func TestWebUIStatsContract(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", filepath.Join(dir, "empty"))
-	for _, name := range []string{"data", "run"} {
+	for _, name := range []string{"data", "run", "data/dpi_history"} {
 		if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	s := &server{hncDir: dir}
+	s.limitCtl = newLimitCtl(dir, &s.actionMu)
+	stamp := time.Now()
+	monthFile := filepath.Join(dir, "data", "dpi_history", "stats."+stamp.UTC().Format("20060102")+".jsonl")
 	defer simStores.Delete(dir)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/online_hours", s.apiOnlineHours)
 	mux.HandleFunc("GET /api/stats", s.apiStats)
+	mux.HandleFunc("GET /api/usage_month", s.apiUsageMonth)
 	base := ""
 	if os.Getenv("HNC_STATS_LOOPBACK") == "1" {
 		ts := httptest.NewServer(mux)
@@ -40,7 +44,7 @@ func TestWebUIStatsContract(t *testing.T) {
 	}
 	input, output := bufio.NewScanner(os.Stdin), json.NewEncoder(os.Stdout)
 	for input.Scan() {
-		var in struct{ Op, Path, Raw, Daily, Online string }
+		var in struct{ Op, Path, Raw, Daily, Online, Month string }
 		if err := json.Unmarshal(input.Bytes(), &in); err != nil {
 			t.Fatal(err)
 		}
@@ -48,6 +52,7 @@ func TestWebUIStatsContract(t *testing.T) {
 		switch in.Op {
 		case "start":
 			now := time.Now()
+			out["stamp"] = stamp.Unix()
 			out["origin"], out["day"] = base, now.Format("2006-01-02")
 			out["start"], out["yesterday"] = localDayStart(now).Unix(), now.AddDate(0, 0, -1).Format("2006-01-02")
 		case "samples":
@@ -62,6 +67,10 @@ func TestWebUIStatsContract(t *testing.T) {
 				} else if err := os.WriteFile(file, []byte(rows), 0600); err != nil {
 					t.Fatal(err)
 				}
+			}
+		case "month":
+			if err := os.WriteFile(monthFile, []byte(in.Month), 0600); err != nil {
+				t.Fatal(err)
 			}
 		case "request":
 			if base != "" {
@@ -85,7 +94,7 @@ func TestWebUIStatsContract(t *testing.T) {
 runContract('Stats', source, verify).catch(error => { console.error(error); process.exitCode = 1; });
 
 async function verify(page, html, call) {
-  const { origin, start, day, yesterday } = await call('start');
+  const { origin, start, day, yesterday, stamp } = await call('start');
   if (process.env.HNC_STATS_LOOPBACK === '1') assert.match(origin, /^http:\/\/(127\.0\.0\.1|\[::1\]):\d+$/);
   else assert.equal(origin, '');
   const base = origin || 'http://localhost', errors = [], replies = [];
@@ -94,7 +103,7 @@ async function verify(page, html, call) {
   page.on('response', response => {
     const url = new URL(response.url());
     if (url.pathname === '/') return;
-    const name = url.pathname === '/api/online_hours' ? 'online' : url.searchParams.get('range');
+    const name = url.pathname === '/api/online_hours' ? 'online' : url.pathname === '/api/usage_month' ? 'month' : url.searchParams.get('range');
     replies.push(response.json().then(data => [name, { status: response.status(), data }]));
   });
   await page.route('**/*', async route => {
@@ -103,7 +112,7 @@ async function verify(page, html, call) {
     const stats = url.pathname === '/api/stats' && url.searchParams.get('source') === 'legacy' &&
       ['today', 'week'].includes(url.searchParams.get('range'));
     const online = url.pathname === '/api/online_hours' && url.searchParams.get('days') === '7';
-    if (req.method() !== 'GET' || url.origin !== base || (!stats && !online)) {
+    if (req.method() !== 'GET' || url.origin !== base || (!stats && !online && url.pathname !== '/api/usage_month')) {
       errors.push('未允许的请求 ' + req.url());
       return route.abort();
     }
@@ -121,25 +130,42 @@ async function verify(page, html, call) {
     const local = req;
     window.fetch = rawFetch;
     window.req = function (method, path, body, opts) {
-      if (/^\/api\/(online_hours|stats)\?/.test(path)) return fetchReq(method, path, body, opts);
+      if (path === '/api/usage_month' || /^\/api\/(online_hours|stats)\?/.test(path)) return fetchReq(method, path, body, opts);
       return local(...arguments);
     };
     const el = document.querySelector('.dev[data-dev] [id^="oh-"]');
     const card = el.closest('.dev[data-dev]');
     if (!card.classList.contains('open')) card.querySelector('[data-act="toggle-dev"]').click();
+    function show(name) {
+      S.page = name;
+      for (const id of ['devices', 'stats']) $('#p-' + id).classList.toggle('on', name === id);
+    }
+    // 翻页时子元素在过渡结束前仍可能隐藏。只验收已可见的文字。
+    async function waitVisible(...nodes) {
+      const end = performance.now() + 4000;
+      while (!nodes.every(n => n.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true }))) {
+        if (performance.now() > end) throw Error('统计元素未变为可见');
+        await new Promise(requestAnimationFrame);
+      }
+    }
+    window.monthFixture = async () => {
+      S.alertCfgError = false;
+      S.alertCfg = { monthly_quota: { enabled: true, limit_bytes: 1073741824, warn_at_pct: 80 } };
+      show('devices');
+      await loadUsage();
+      const usage = document.getElementById(el.id.replace(/^oh-/, 'mu-'));
+      usage.parentElement.scrollIntoView({ block: 'center' });
+      await waitVisible(usage.textContent ? usage : usage.parentElement);
+      const result = { label: usage.innerText, color: usage.style.color };
+      show('stats');
+      const rank = $('#pu-dev-rank');
+      morph(rank, hsMonthRankHtml());
+      rank.scrollIntoView({ block: 'center' });
+      await waitVisible(rank.firstElementChild, ...rank.querySelectorAll('.v'));
+      result.rank = rank.innerText;
+      return result;
+    };
     window.statsFixture = async () => {
-      function show(name) {
-        S.page = name;
-        for (const id of ['devices', 'stats']) $('#p-' + id).classList.toggle('on', name === id);
-      }
-      // 翻页时子元素在过渡结束前仍可能隐藏。只验收已可见的文字。
-      async function waitVisible(...nodes) {
-        const end = performance.now() + 4000;
-        while (!nodes.every(n => n.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true }))) {
-          if (performance.now() > end) throw Error('统计元素未变为可见');
-          await new Promise(requestAnimationFrame);
-        }
-      }
       show('devices');
       await loadOnlineHours();
       const minutes = document.getElementById(el.id);
@@ -250,6 +276,33 @@ async function verify(page, html, call) {
   await check('同页重读恢复', { ...good, online: online(95) }, {
     online: ['ok', 95], label: /今日在线 1\.6 小时/, today: ['ok', hour], week: ['ok', week], total, trend: /100% 较昨日/
   });
+  async function checkMonth(name, rows, status, rx, tx, label, rank, color = '') {
+    if (rows !== null) await call('month', { month: rows });
+    const ui = await page.evaluate(() => monthFixture());
+    const entries = await Promise.all(replies.splice(0));
+    assert.deepEqual(entries.map(x => x[0]), ['month']);
+    const { status: code, data } = entries[0][1], available = status !== 'unavailable';
+    assert.equal(code, available ? 200 : 503);
+    assert.equal(data.available, available);
+    assert.equal(data.ok, available);
+    assert.equal(data.data_status, status);
+    if (!available) assert.equal(data.devices, undefined);
+    else if (status === 'empty') assert.deepEqual(data.devices, {});
+    else assert.deepEqual(data.devices[mac], { rx, tx });
+    assert.match(ui.label, label);
+    assert.match(ui.rank, rank);
+    assert.equal(ui.color, color);
+    if (status !== 'ok') assert.doesNotMatch(ui.label + ui.rank, /%/);
+    if (status === 'partial') assert.ok(data.history_reason);
+    console.log('PASS', name, code, data.available, data.data_status, data.history_reason || '', ui.label, ui.color, ui.rank.replace(/\s+/g, ' '));
+  }
+  const month = row({ t: stamp, rx: g, tx: g / 2 });
+  await checkMonth('本期空记录', null, 'empty', null, null, /^$/, /暂无/);
+  await checkMonth('本期零用量', row({ t: stamp, rx: 0, tx: 0 }), 'ok', 0, 0, /0 B/, /0 B/);
+  await checkMonth('本期完整', month, 'ok', g, g / 2, /1\.50 GB.*150%/, /1\.50 GB.*100%/, 'var(--badge-red)');
+  await checkMonth('本期部分', month + broken, 'partial', g, g / 2, /部分.*1\.50 GB/, /部分[\s\S]*1\.50 GB/);
+  await checkMonth('本期损坏', broken, 'unavailable', null, null, /不可用/, /不可用/);
+  await checkMonth('本期恢复', row({ t: stamp, rx: g / 2, tx: g / 4 }), 'ok', g / 2, g / 4, /768\.0 MB.*75%/, /768\.0 MB.*100%/);
   assert.deepEqual(errors, []);
-  console.log('PASS 8 组真实统计读取，共 24 个 GET，无额外网络请求或页面异常');
+  console.log('PASS 14 组真实统计读取，共 30 个 GET，无额外网络请求或页面异常');
 }

@@ -1686,18 +1686,49 @@ function loadUsage() {
   var accept = statusReader();
   return api.getSafe('/api/usage_month', null, null).then(function (r) {
     if (!accept('usageReadSeq')) return;
-    S.usage = r && r.ok !== false && r.devices && typeof r.devices === 'object' && !Array.isArray(r.devices) ? r : null;
+    S.usage = null;
+    if (r && r.ok !== false && r.available !== false && r.devices && typeof r.devices === 'object' &&
+        !Array.isArray(r.devices) && (r.data_status == null || ['ok', 'empty', 'partial'].indexOf(r.data_status) >= 0)) {
+      // 旧版常规路径使用 RX/TX，冷启动读取使用 rx/tx。只选一次，卡片和排行共用。
+      var devices = Object.create(null), malformed = false;
+      function count(value) {
+        if (typeof value === 'string' && /^\d+$/.test(value)) value = Number(value);
+        return Number.isSafeInteger(value) && value >= 0 ? value : null;
+      }
+      if (r.data_status !== 'empty') Object.keys(r.devices).forEach(function (key) {
+        var mac = key.toLowerCase(), u = r.devices[key] || {};
+        var rx = count(u.rx === undefined ? u.RX : u.rx), tx = count(u.tx === undefined ? u.TX : u.tx);
+        if (!mac || rx == null || tx == null || !Number.isSafeInteger(rx + tx)) { malformed = true; return; }
+        if (devices[mac]) {
+          if (devices[mac].rx !== rx || devices[mac].tx !== tx) malformed = true;
+          return;
+        }
+        if ((u.RX !== undefined && count(u.RX) !== rx) || (u.TX !== undefined && count(u.TX) !== tx)) malformed = true;
+        devices[mac] = { rx: rx, tx: tx };
+        if (u.sim === true) devices[mac].sim = true;
+      });
+      if (!malformed || Object.keys(devices).length) {
+        S.usage = Object.assign({}, r, { devices: devices, data_status: malformed ? 'partial' : r.data_status });
+      }
+    }
     S.usageUnavailable = !S.usage;
     paintUsage();
   });
 }
-function usageOf(mac) { var u = S.usage && S.usage.devices && S.usage.devices[mac]; return u ? num(u.rx) + num(u.tx) : 0; }
+function usageOf(mac) {
+  var u = S.usage && S.usage.devices && S.usage.devices[mac.toLowerCase()];
+  return u ? u.rx + u.tx : null;
+}
 function paintUsage() {
-  var q = !S.alertCfgError && S.alertCfg && S.alertCfg.enabled !== false && S.alertCfg.monthly_quota, lim = q && q.enabled ? num(q.limit_bytes) : 0;
+  var partial = S.usage && S.usage.data_status === 'partial';
+  var q = !partial && !S.usageUnavailable && !S.alertCfgError && S.alertCfg && S.alertCfg.enabled !== false && S.alertCfg.monthly_quota;
+  var lim = q && q.enabled ? num(q.limit_bytes) : 0;
   S.devices.forEach(function (d) {
     var el = document.getElementById('mu-' + d.mac.replace(/:/g, '')); if (!el) return;
     var v = usageOf(d.mac);
-    el.textContent = S.usageUnavailable ? ' · 本期用量不可用' : v ? ' · 本期 ' + bytes(v) + (lim ? '（配额 ' + Math.round(v / lim * 100) + '%）' : '') : '';
+    if (S.usageUnavailable) el.textContent = ' · 本期用量不可用';
+    else if (partial) el.textContent = v == null ? ' · 本期记录不完整' : ' · 本期（部分）' + bytes(v);
+    else el.textContent = v == null || (v === 0 && S.usage.data_status !== 'ok') ? '' : ' · 本期 ' + bytes(v) + (lim ? '（配额 ' + Math.round(v / lim * 100) + '%）' : '');
     var od = S.usage && num(S.usage.oldest_data), since = S.usage && num(S.usage.since);
     el.title = od && od - since > 2 * 86400 ? '本月数据从 ' + new Date(od * 1000).toLocaleDateString() + ' 起（更早的已被清理）' : '';
     el.style.color = lim && v >= lim ? 'var(--badge-red)' : lim && v >= lim * num(q.warn_at_pct, 80) / 100 ? 'var(--badge-warn)' : '';
