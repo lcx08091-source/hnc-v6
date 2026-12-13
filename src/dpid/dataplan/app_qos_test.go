@@ -48,3 +48,32 @@ func TestQoSInputFileBoundary(t *testing.T) {
 		t.Fatal("oversized file accepted")
 	}
 }
+
+func TestQoSRejectsAliasedApplicationMap(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ip_app_map.json")
+	alias := filepath.Join(dir, "other")
+	raw := []byte(`{"generated_ts":1000,"entries":[{"ip":"192.0.2.8","category":"game","last_seen":999}]}`)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want string) {
+		t.Helper()
+		if got := CurrentAppQoSIPLines(dir, 1000); got != want {
+			t.Errorf("plan IP lines=%q, want %q", got, want)
+		}
+	}
+	const valid = "ip 1 192.0.2.8\n"
+	check(valid)
+	if err := os.Link(path, alias); err != nil {
+		t.Fatal(err)
+	}
+	if ReadAppMap(path) != nil || ReadAppMap(alias) != nil {
+		t.Error("hard-linked application map accepted")
+	}
+	check("")
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	check(valid)
+}

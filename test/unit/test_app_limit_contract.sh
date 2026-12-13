@@ -319,3 +319,29 @@ MOCK
 else
     test_skip "本环境没有用于创建同 PID 持锁夹具的 flock --no-fork"
 fi
+
+for alias_kind in hard soft; do
+    test_start "应用限速：旧档拒绝链接的地址表和未到期的域名表，不影响手工 IP ($alias_kind)"
+    app_contract_seed
+    echo '{"rules":[{"kind":"domain","value":"example.org","app_id":"douyin"},{"kind":"ip","value":"203.0.113.7","app_id":"douyin","port":0}]}' > "$HNC_DIR/data/dpi_user_rules.json"
+    echo '{"entries":{"203.0.113.10":{"name":"a.example.org","client":"aa:bb:cc:dd:ee:05","exp":2111111111}}}' > "$HNC_DIR/run/dpi_ipname.json"
+    app_contract_run
+    first=$app_rc
+    xt4="$HNC_DIR/app-xt.iptables.mangle"
+    installed=$(cat "$xt4")
+    for data in "$HNC_DIR/run/ip_app_map.flat" "$HNC_DIR/run/dpi_ipname.json"; do
+        if [ "$alias_kind" = hard ]; then ln "$data" "$data.alias" || exit 1
+        else mv "$data" "$data.alias" && ln -s "$data.alias" "$data" || exit 1; fi
+    done
+    app_contract_run
+    corrected=$(cat "$xt4")
+    assert_eq 0 "$first" &&
+    assert_contains "$installed" 'HNC_AL_C1 -s 203.0.113.5 ' &&
+    assert_contains "$installed" 'HNC_AL_C1 -s 203.0.113.10 ' &&
+    assert_eq 0 "$app_rc" &&
+    assert_contains "$corrected" 'HNC_AL_C1 -s 203.0.113.7 ' &&
+    assert_not_contains "$corrected" 'HNC_AL_C1 -s 203.0.113.5 ' &&
+    assert_not_contains "$corrected" 'HNC_AL_C1 -s 203.0.113.10 ' &&
+    test_pass
+    mock_teardown
+done
