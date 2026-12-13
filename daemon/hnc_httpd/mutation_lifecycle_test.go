@@ -39,10 +39,18 @@ func TestMutationEnvelope620(t *testing.T) {
 				t.Fatal(err)
 			}
 			s := newServer(d)
+			if err := os.MkdirAll(filepath.Join(d, "data"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeStudioPolicy(d, selfStudioPolicy{Mode: "off", PrevMode: "off"}); err != nil {
+				t.Fatal(err)
+			}
 			w := httptest.NewRecorder()
 			s.requireMutation(s.apiAutoExpandToggle)(w, localMutationReq620("/api/self/auto_expand/toggle", `{"enabled":true}`+spec.suffix, spec.media))
 			_, err := os.Stat(s.autoExpandFlagPath())
-			if w.Code != spec.status || (err == nil) != (spec.status == 200) {
+			// 授权仍关闭。合法请求只能修改偏好，不能凭此创建运行授权。
+			p := loadStudioPolicy(d)
+			if w.Code != spec.status || !os.IsNotExist(err) || p.Mode != "off" || p.AutoExpand != (spec.status == 200) {
 				t.Errorf("toggle %d: %s, flag err=%v", w.Code, w.Body.String(), err)
 			}
 			w = httptest.NewRecorder()

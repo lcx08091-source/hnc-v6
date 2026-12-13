@@ -124,13 +124,6 @@ func TestValidateRateOverflowAndBounds(t *testing.T) {
 	}
 }
 
-// withLocal 临时把 time.Local 换成 UTC+8(真机时区), 测完恢复。
-func withLocal(t *testing.T, loc *time.Location) {
-	old := time.Local
-	time.Local = loc
-	t.Cleanup(func() { time.Local = old })
-}
-
 func writeStatsRow(t *testing.T, runDir string, ts time.Time, mac string, rx, tx uint64) {
 	t.Helper()
 	// 与 dpid output/history.go pathFor 一致: 按 UTC 日期命名
@@ -160,13 +153,12 @@ func TestDayFileKeysUnionLocalAndUTC(t *testing.T) {
 }
 
 func TestDPIHistoryTodayWindow(t *testing.T) {
-	withLocal(t, time.FixedZone("CST", 8*3600))
+	now := time.Date(2026, 9, 23, 7, 59, 59, 0, time.FixedZone("CST", 8*3600))
 	dir := t.TempDir()
 	runDir := filepath.Join(dir, "run")
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now()
 	todayStart := localDayStart(now)
 	off := now.Sub(todayStart) / 2
 	if off > time.Hour {
@@ -177,7 +169,7 @@ func TestDPIHistoryTodayWindow(t *testing.T) {
 
 	s := newServer(dir)
 	rec := httptest.NewRecorder()
-	s.apiDPIHistory(rec, httptest.NewRequest(http.MethodGet, "/api/dpi_history?days=1", nil))
+	s.apiDPIHistoryAt(rec, httptest.NewRequest(http.MethodGet, "/api/dpi_history?days=1", nil), now)
 	body := rec.Body.String()
 	if !strings.Contains(body, `"total_rx":100`) || !strings.Contains(body, `"sample_count":1`) {
 		t.Fatalf("dpi_history days=1 body = %s", body)

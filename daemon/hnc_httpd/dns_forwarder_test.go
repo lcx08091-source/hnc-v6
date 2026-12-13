@@ -856,6 +856,7 @@ func startControllableUpstream(t *testing.T) *controllableUpstream {
 func TestDNSForwarderServeStale800msFallbackAndRedlines(t *testing.T) {
 	u := startControllableUpstream(t)
 	f := newDNSForwarder() // 默认 timeout=2500ms, staleWait=800ms
+	t.Cleanup(f.Close)
 	f.SetUpstream(u.addr)
 
 	var answerCalls atomic.Int64
