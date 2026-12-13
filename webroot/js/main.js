@@ -2334,7 +2334,10 @@ document.addEventListener('click', function (e) {
         sheet('<h3>最近 DNS 查询日志</h3><div class="sub">来自 /api/dns/log（最多显示最近 60 条）</div><div class="rows">' + rows + '</div><div class="btns" style="margin-top:12px"><button class="btn sec wide press" data-close>关闭</button></div>', { tall: true });
       }).catch(function (e) { if (!S.logoutPending && !S.logoutNotice) toast('读取 DNS 日志失败：' + errText(e), 'err'); });
       break;
-    case 'logout': confirmSheet('退出登录？', '这台设备需要重新配对才能访问。', '退出').then(function (ok) { if (ok) logoutCurrentSession(); }); break;
+    case 'logout':
+      if (!S.logoutPending) confirmSheet('退出登录？', '这台设备需要重新配对才能访问。', '退出', { keepOpen: true })
+        .then(function (ok) { if (ok) logoutCurrentSession(); });
+      break;
   }
 });
 document.addEventListener('change', function (e) {
@@ -2653,9 +2656,13 @@ function hncControlBlocked() { return controlBusy || controlPaused || !!S.logout
 function logoutCurrentSession() {
   if (S.logoutPending) return Promise.resolve(false);
   S.logoutPending = true;
-  function returnToPair() { afterModalHistory(function () { location.href = '/pair'; }); }
+  // 在同一层历史记录里展示进度和结果，避免上一个弹窗迟到的 popstate 关闭告警。
+  sheet('<h3 role="status">正在退出…</h3>', { kind: 'logout-pending' });
+  function closePending() { if ($('#sheet').dataset.kind === 'logout-pending') closeSheet(0); }
+  function returnToPair() { leaveModalPage('/pair'); }
   return api.post('/api/logout', {}).then(function (r) {
     if (!r || r.ok !== true) throw HttpError(r && r.error || '未收到退出确认', 200, r);
+    closePending();
     returnToPair();
     return true;
   }).catch(function (e) {
@@ -2671,6 +2678,7 @@ function logoutCurrentSession() {
         { kind: 'logout-warning', onClose: returnToPair });
     } else {
       S.logoutPending = false;
+      closePending();
       toast('退出未确认，请重试 · ' + errText(e), 'err');
     }
     return false;

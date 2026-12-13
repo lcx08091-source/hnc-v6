@@ -1747,6 +1747,31 @@ cases['network-sample-truth'] = async function () {
   assert(events.at(-1).tone === 'warn' && V6.blackbox.incidents.length === 1, '清空后又读到事件时必须保留');
 };
 
+cases['modal-history-write-failure'] = async function () {
+  const _mh = {curDepth:0}, moves = [], timers = [];
+  let target = 1, navigations = 0;
+  const history = {state:null, pushState: () => { throw Error('不允许写入'); }, go: n => moves.push(n)};
+  const h = loadSafe(js('sheets'), ['_mhFlush', 'afterModalHistory', '_mhClearFlight'], {
+    _mh, window:{history}, _mhSyncRootClass: () => ({target}),
+    setTimeout: fn => timers.push(fn), clearTimeout: () => {}
+  });
+  h._mhFlush();
+  target = 0;
+  h._mhFlush();
+  assert(!moves.length && !_mh.inFlight && !_mh.curDepth, '写入历史失败，关闭弹窗不得退出页面');
+  // 两层弹窗仅第一层成功时，只能回退一层。模拟 WebView 丢失 popstate。
+  history.pushState = state => { if (state.hncModalDepth > 1) throw Error('拒绝第二层'); };
+  target = 2;
+  h._mhFlush();
+  target = 0;
+  h._mhFlush();
+  h.afterModalHistory(() => navigations++);
+  assert(moves.length === 1 && moves[0] === -1 && !navigations && timers.length === 1, '不得回退未写入的历史记录');
+  timers[0]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert(navigations === 1 && !_mh.inFlight && !_mh.settled, '丢失回退事件时应兜底放行并清理等待者');
+};
+
 cases['logout-revocation-feedback'] = async function () {
   const S = {}, location = { pathname: '/', href: '/' }, warnings = [], timers = [];
   let response = {}, onClose, stopped = 0;
@@ -1754,16 +1779,17 @@ cases['logout-revocation-feedback'] = async function () {
     S, location, fetch: async () => ({ status: 401, text: async () => '{}' }),
     setTimeout: (fn, delay) => { if (delay === 600) timers.push(fn); }, clearTimeout: () => {}
   });
-  const _mh = {};
-  const h = loadSafe([js('sheets'), js('main')], ['afterModalHistory', '_mhClearFlight', 'logoutCurrentSession', 'hncControlBlocked'], {
-    _mh,
+  const _mh = {}, dialog = {dataset:{}};
+  const h = loadSafe([js('sheets'), js('main')], ['leaveModalPage', 'afterModalHistory', '_mhClearFlight', 'logoutCurrentSession', 'hncControlBlocked'], {
+    _mh, _mhModalFlags: () => ({target:0}),
     S, location, ...req, api: { post: async () => { if (response && response.message) throw response; return response; } },
     pollT: 0, clearTimeout: () => {}, stopSSE: () => stopped++, stopSlowPolls: () => stopped++, v6OnVisibility: () => stopped++,
     esc: msg => String(msg).replace(/</g, '&lt;'), controlBusy: false, controlPaused: false,
-    sheet: (msg, opt) => { warnings.push(msg); onClose = opt.onClose; }, toast: msg => warnings.push(msg)
+    $: () => dialog, closeSheet: () => { dialog.dataset.kind = ''; },
+    sheet: (msg, opt) => { dialog.dataset.kind = opt.kind; warnings.push(msg); onClose = opt.onClose; }, toast: msg => warnings.push(msg)
   });
   for (response of [{}, { ok: false }, new Error('请求超时')]) {
-    assert(!await h.logoutCurrentSession() && location.href === '/' && !S.logoutPending && warnings.at(-1).includes('退出未确认'), '失效回执和超时不应直接跳转');
+    assert(!await h.logoutCurrentSession() && location.href === '/' && !S.logoutPending && !dialog.dataset.kind && warnings.at(-1).includes('退出未确认'), '失效回执和超时不应直接跳转');
   }
   response = req.HttpError('会话状态暂时无法核实', 503, { error: 'session_unavailable', detail: '会话状态暂时无法核实' });
   assert(!await h.logoutCurrentSession() && !h.hncControlBlocked() && !S.logoutPending && stopped === 0 &&
@@ -1786,6 +1812,11 @@ cases['logout-revocation-feedback'] = async function () {
   h._mhClearFlight();
   await new Promise(resolve => setImmediate(resolve));
   assert(location.href === '/pair' && !_mh.settle && !_mh.settled, '回退结束后继续跳转并释放等待回调');
+  S.logoutPending = false;
+  location.href = '/';
+  _mh.curDepth = 1;
+  location.replace = url => { location.replaced = url; };
+  assert(await h.logoutCurrentSession() && location.replaced === '/pair' && location.href === '/' && !_mh.curDepth, '离开时直接替换退出弹窗的历史条目');
 };
 
 cases['studio-write-and-privacy-sync'] = async function () {

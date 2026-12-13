@@ -56,6 +56,19 @@ function afterModalHistory(fn) {
     fn();
   }
 }
+// 关闭弹窗后要离开应用时，直接用目标页替换刚关闭的那一层。部分
+// WebView 在兜底定时器到期之后才执行 history.go，会取消已经发起的导航。
+function leaveModalPage(url) {
+  if (!_mh.inFlight && _mh.curDepth > 0 && typeof location.replace === 'function') {
+    var target = _mhModalFlags().target;
+    if (_mh.curDepth === target + 1) {
+      _mh.curDepth = target;
+      location.replace(url);
+      return;
+    }
+  }
+  afterModalHistory(function () { location.href = url; });
+}
 function _mhFlush() {
   _mh.scheduled = false;
   var f = _mhSyncRootClass();
@@ -73,8 +86,8 @@ function _mhFlush() {
   if (delta > 0) {
     try {
       while (_mh.curDepth < f.target) {
+        window.history.pushState({ hncModalDepth: _mh.curDepth + 1 }, '');
         _mh.curDepth++;
-        window.history.pushState({ hncModalDepth: _mh.curDepth }, '');
       }
     } catch (_) {}
   } else if (delta < 0) {
@@ -391,7 +404,12 @@ function confirmSheet(title, desc, okText, opt) {
     sheet('<h3>' + esc(title) + '</h3><div class="sub">' + desc + '</div>' + (opt.extra || '') +
       '<div class="btns"><button class="btn sec press" data-close>取消</button><button class="btn ' + (opt.safe ? 'pri' : 'dan') + ' press" id="cf-ok">' + esc(okText || '确定') + '</button></div>',
       { onClose: function () { if (!settled) { settled = true; resolve(false); } } });
-    $('#cf-ok').onclick = function () { var extra = opt.read ? opt.read() : true; settled = true; closeSheet(0); resolve(extra); };
+    $('#cf-ok').onclick = function () {
+      var extra = opt.read ? opt.read() : true;
+      settled = true;
+      if (!opt.keepOpen) closeSheet(0);
+      resolve(extra);
+    };
   });
 }
 function copyText(t) {

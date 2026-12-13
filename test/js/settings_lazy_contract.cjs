@@ -333,10 +333,20 @@ const verify = async (page, _html, call) => {
     await page.locator('#p-settings [data-act="dns-log-open"]').tap();
     await page.locator('#p-settings [data-key="scard-about"]').tap();
     await page.locator('#p-settings [data-act="logout"]').tap();
+    await page.evaluate(() => {
+      window.backRequests = [];
+      const go = history.go.bind(history);
+      history.go = n => {
+        window.backRequests.push(n);
+        sessionStorage.setItem('test-go', String(n));
+        go(n);
+      };
+    });
     await page.locator('#cf-ok').tap();
     await page.getByText('当前会话已停用', {exact:true}).waitFor();
     assert.equal(page.url(),origin+'/');
     assert.equal(calls.filter(x=>x==='/api/logout').length,1);
+    assert.deepEqual(await page.evaluate(() => window.backRequests), [], '确认和告警复用同一层历史，避免迟到的回退事件关闭告警');
     assert.equal(calls.filter(x=>x==='/api/dns/log').length,1);
     assert.equal(await page.evaluate(async () => {
       window.deliverLog();
@@ -346,6 +356,7 @@ const verify = async (page, _html, call) => {
     await page.getByText('前往配对', {exact:true}).tap();
     await page.waitForURL(origin+'/pair');
     await page.locator('#lab-pair-pin').waitFor();
+    assert.equal(await page.evaluate(() => sessionStorage.getItem('test-go')), null, '前往配对无需与程序回退竞争');
     assert.deepEqual(external,[]);
     assert.deepEqual(issues,[]);
     console.log('通过 · 退出告警关闭后进入配对页，弹窗回退不能取消跳转');
