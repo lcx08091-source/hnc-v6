@@ -1,10 +1,14 @@
 /* Test only. The runner also rewrites all data and process paths before compilation. */
 #include <assert.h>
 #include <sys/resource.h>
+#include <sys/types.h>
+static pid_t fixture_fork(void) { return 93842; }
+#define fork fixture_fork
 #define main isolated_launcher_main
 #define kill fixture_kill
 #define syscall fixture_syscall
 #include "isolated_launcher.c"
+#undef fork
 #undef main
 #undef kill
 #undef syscall
@@ -166,6 +170,12 @@ static void check_alias(void)
 
 static void check_pid(void)
 {
+    /* The process that owns dpid.lock may have raced this fork. */
+    save(PID_DPID,"83412\n");
+    assert(spawn_dpid()==93842);
+    expect(PID_DPID,"83412\n");
+    expect("./run/dpid.child.pid","93842\n");
+    assert(g_child_pid==93842);
     save(PID_DPID,"123garbage\n");
     assert(read_pid_file(PID_DPID) == 0);
     assert(write_pid_file(PID_DPID, 1234) == 0);

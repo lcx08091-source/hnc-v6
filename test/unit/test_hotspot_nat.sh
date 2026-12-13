@@ -71,7 +71,13 @@ case "$op" in
         echo "-P $chain ACCEPT"
         [ ! -e "$HNC_DIR/header-only" ] || exit 0
         sed 's/^/-A /' "$db" ;;
-    -C) grep -Fxq -- "$*" "$db" ;;
+    -C)
+        [ ! -e "$HNC_DIR/no-check" ] || exit 2
+        [ ! -e "$HNC_DIR/deny-check" ] || { echo "Permission denied" >&2; exit 1; }
+        case "$*" in *"-m conntrack "*) [ ! -e "$HNC_DIR/no-ct-check" ] || exit 2 ;; esac
+        grep -Fxq -- "$*" "$db" && exit 0
+        if [ -e "$HNC_DIR/legacy-check" ]; then echo "iptables: No chain/target/match by that name." >&2; fi
+        exit 1 ;;
     -D)
         [ ! -e "$HNC_DIR/del-fail" ] || exit 1
         [ ! -e "$HNC_DIR/del-noop" ] || exit 0
@@ -240,3 +246,29 @@ touch "$HNC_DIR/list-denied"
 hn_nat apply ap0 rmnet0; denied=$?
 assert_eq "0 75 75" "$rc $unavailable $denied" &&
     assert_eq "$before" "$(cat "$HNC_DIR"/rules.*)" && assert_file_exists "$hn_owner" && test_pass
+
+for failure in no-check deny-check; do
+    test_start "hotspot NAT: readable -S but $failure for -C cannot leave a partial installation"
+    hn_rules
+    touch "$HNC_DIR/$failure"
+    hn_nat apply ap0 rmnet0; rc=$?
+    assert_ne 0 "$rc" && assert_eq 0 "$(hn_count -A)" && assert_eq 0 "$(hn_own)" &&
+        assert_eq "" "$(cat "$hn_owner" 2>/dev/null)" && test_pass
+done
+
+test_start "hotspot NAT: unsupported conntrack checker falls back before adding a return rule"
+hn_rules
+touch "$HNC_DIR/no-ct-check"
+hn_nat apply ap0 rmnet0; rc=$?
+rules=$(cat "$HNC_DIR/rules.FORWARD")
+hn_nat cleanup; cleared=$?
+assert_eq "0 0 0" "$rc $cleared $(hn_own)" &&
+    assert_contains "$rules" "-m state --state RELATED,ESTABLISHED" && test_pass
+
+test_start "hotspot NAT: legacy iptables 1.8.11 missing selector requires valid chain and exact check after add"
+hn_rules
+touch "$HNC_DIR/legacy-check"
+hn_nat apply ap0 rmnet0; rc=$?
+count=$(hn_own)
+hn_nat cleanup; cleared=$?
+assert_eq "0 3 0 0" "$rc $count $cleared $(hn_own)" && test_pass

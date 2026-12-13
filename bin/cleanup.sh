@@ -81,10 +81,13 @@ _cleanup_stop_group() {
 PIDS_TO_WAIT=""
 # v5.33 / RC2: 只列现在还有人写的 pidfile, 强制纯数字正整数校验 + 排除 $$/$PPID + pid_matches 精确身份核验!
 for pidfile in "$@"; do
-    [ -f "$RUN/$pidfile.pid" ] || continue
-    PID=$(tr -d ' \t\r\n' < "$RUN/${pidfile}.pid" 2>/dev/null)
-    rm -f "$RUN/${pidfile}.pid"
-    case "$PID" in ''|*[!0-9]*|0|1) continue ;; esac
+    [ -f "$RUN/$pidfile.pid" ] && [ ! -L "$RUN/$pidfile.pid" ] || continue
+    PID=$(head -c 32 < "$RUN/$pidfile.pid" 2>/dev/null) || continue
+    PID=${PID%"${_HNC_PROC_CR:-}"}
+    # dpid_guard.pid 是 C 启动器持有的单实例锁，不能早于该进程退出而删除。
+    [ "$pidfile" = dpid_guard ] || rm -f "$RUN/$pidfile.pid"
+    case "$PID" in ''|*[!0-9]*|0*|1) continue ;; esac
+    [ "${#PID}" -le 10 ] || continue
     [ "$PID" = "$$" ] && continue
     [ -n "${PPID:-}" ] && [ "$PID" = "$PPID" ] && continue
     if hnc_pid_for_role "$PID" "$pidfile" && kill -0 "$PID" 2>/dev/null; then
@@ -133,7 +136,7 @@ if [ -f "$HNC_DIR/bin/hotspot_autostart.sh" ]; then
     HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hotspot_autostart.sh" cancel-pending >> "$LOG" 2>&1 ||
         cleanup_error "cannot cancel queued hotspot worker"
 fi
-_cleanup_stop_group service sentinel watchdog dpid_guard launcher dpid hotspot httpd
+_cleanup_stop_group service sentinel watchdog dpid_guard launcher dpid dpid.child hotspot httpd
 _guard="${0%/*}/hnc_offload_guard.sh"
 [ -f "$_guard" ] || _guard="$HNC_DIR/bin/hnc_offload_guard.sh"
 if [ -f "$_guard" ]; then
@@ -402,7 +405,15 @@ rm -f "$RUN"/app_limits.*.sig "$RUN/app_limits_ipstats.flat" "$RUN/app_limits_in
       "$RUN/app_qos.state" "$RUN/app_qos.sig" "$RUN/app_qos.plan" \
       "$RUN/stats_v6_map" "$RUN/stats_v6_retired" 2>/dev/null
 if [ "$cleanup_rc" = 0 ] && [ "$MODE" != rules ]; then
-    rm -f "$RUN/app_limit.dirty" "$RUN/app_limit.dirty.processing"
+    # 当前所有 TC 归属均已回读消失。先检查整组路径，失败时保留恢复信息。
+    for _file in app_limits.devs app_limits.tree app_limits.targets app_limit.dirty.processing app_limit.dirty.applying app_limit.dirty; do
+        tc_regular_or_missing "$RUN/$_file" || cleanup_error "invalid application cleanup state: $_file"
+    done
+    if [ "$cleanup_rc" = 0 ]; then
+        rm -f "$RUN/app_limits.devs" "$RUN/app_limits.tree" "$RUN/app_limits.targets" &&
+            rm -f "$RUN/app_limit.dirty.processing" "$RUN/app_limit.dirty.applying" "$RUN/app_limit.dirty" ||
+            cleanup_error "cannot retire application shaping state"
+    fi
 fi
 
 # ── 4. 清理临时文件（保留 data/ 目录，用户配置不删）────────
@@ -425,7 +436,8 @@ if [ "$cleanup_rc" = 0 ]; then
     rm -f "$RUN/tc_restore_pending" "$RUN/tc_restore_partial" "$RUN/tc_restore_done" "$RUN/tc_restore_done.working" "$RUN/tc_cleanup_pending"
 fi
 if [ "$MODE" = "all" ] || [ "$MODE" = "restart" ]; then
-    rm -f "$RUN"/*.pid "$RUN/hotspotd.sock" "$RUN/dpid.netlink.event" \
+    # 各进程记录已在对应停机阶段处理，禁止扫删锁、其他模块或后到实例的 PID。
+    rm -f "$RUN/hotspotd.sock" "$RUN/dpid.netlink.event" \
           "$RUN/stats_last_date" "$RUN/watchdog_passive.marker" \
           "$RUN/cleanup_rules.marker" "$RUN/hnc_state" 2>/dev/null
 fi

@@ -77,6 +77,8 @@ func setActionWriteBudget(w http.ResponseWriter, budget time.Duration) bool {
 
 func prepareControlResponse(w http.ResponseWriter, name string) bool {
 	switch name {
+	case "rmac_policy_set", "client_isolation_set":
+		return setActionWriteBudget(w, 50*time.Second)
 	case "debug_bundle":
 		return setActionWriteBudget(w, 100*time.Second)
 	case "cleanup_rules", "encdns_set", "conn_block_add", "conn_block_del", "app_time_limit_set", "app_time_limit_del", "category_block_set":

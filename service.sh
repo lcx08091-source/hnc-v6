@@ -889,7 +889,9 @@ if [ "$_dpid_choice" = "direct" ]; then
                 kill -9 "$_lp" 2>/dev/null || true
             fi
         done
-        rm -f "$DPID_GUARD_PID" "$RUN/launcher.pid" "$RUN/dpid_crashflag" 2>/dev/null || true
+        # dpid_guard.pid 是 C 启动器 flock 的同一 inode。即使刚才查到的进程
+        # 已退出，也不能摘掉同名路径。下一实例拿到锁后自行更新内容。
+        rm -f "$RUN/launcher.pid" "$RUN/dpid_crashflag" 2>/dev/null || true
         log "dpid launcher: terminated residual hnc_launcher pids=[$_res_lps] in direct mode, preserving current crash guard"
     fi
     unset _res_lps _lpf _cand_lp _scan_lp _res_proot _rd _rp _lp
@@ -1112,20 +1114,18 @@ else
         else
             live_gp=$(find_live_dpid_guard_pid)
             if [ -n "$live_gp" ] && kill -0 "$live_gp" 2>/dev/null; then
-                echo "$live_gp" > "$DPID_GUARD_PID" 2>/dev/null || true
                 gp="$live_gp"
-                log "hnc_dpid launcher live without pidfile (PID=$live_gp, choice=$LAUNCHER_CHOICE), repaired pidfile and skipped duplicate launch"
+                log "hnc_dpid launcher live without pidfile (PID=$live_gp, choice=$LAUNCHER_CHOICE), skipped duplicate launch"
             else
-                rm -f "$DPID_GUARD_PID" 2>/dev/null || true
+                # M5 在 /proc 扫描结束后仍可启动另一实例。只让拿到锁的启动器登记 PID。
                 log "starting hnc_dpid launcher: $DPID_LAUNCHER (choice=$LAUNCHER_CHOICE)"
                 check_pause
                 nohup "$DPID_LAUNCHER" >> "$HNC_DIR/logs/dpid_guard.log" 2>&1 &
                 gp="$!"
-                echo "$gp" > "$DPID_GUARD_PID"
-                log "hnc_dpid launcher started (PID: $(cat "$DPID_GUARD_PID"))"
+                log "hnc_dpid launcher requested (PID=$gp)"
             fi
         fi
-        [ -n "$gp" ] && command -v hnc_protect_daemon >/dev/null 2>&1 && hnc_protect_daemon "$gp" -850 2>/dev/null || true
+        [ -n "$gp" ] && command -v hnc_protect_daemon >/dev/null 2>&1 && pid_matches "$gp" hnc_launcher && hnc_protect_daemon "$gp" -850 2>/dev/null || true
         _dp_child=$(pidfile_live_pid "$DPID_PID" hnc_dpid 2>/dev/null)
         [ -n "$_dp_child" ] && command -v hnc_protect_daemon >/dev/null 2>&1 && hnc_protect_daemon "$_dp_child" -700 2>/dev/null || true
     else
@@ -1137,10 +1137,10 @@ else
             check_pause
             nohup "$DPID_BIN" -config "$DPID_CONFIG" >> "$HNC_DIR/logs/dpid.log" 2>&1 &
             dp="$!"
-            echo "$dp" > "$DPID_PID"
-            log "hnc_dpid started (PID: $(cat "$DPID_PID"))"
+            # 直接模式由获得 dpid.lock 的 Go 实例登记，避免后到的启动请求覆盖它。
+            log "hnc_dpid requested (PID=$dp)"
         fi
-        [ -n "$dp" ] && command -v hnc_protect_daemon >/dev/null 2>&1 && hnc_protect_daemon "$dp" -700 2>/dev/null || true
+        [ -n "$dp" ] && command -v hnc_protect_daemon >/dev/null 2>&1 && pid_matches "$dp" hnc_dpid && hnc_protect_daemon "$dp" -700 2>/dev/null || true
     fi
 fi
 
