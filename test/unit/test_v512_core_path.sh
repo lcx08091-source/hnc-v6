@@ -242,7 +242,7 @@ test_start "watchdog full_restore: tc_htb=false 时仍恢复黑名单"
 _wd_ipt_setup
 date +%s > "$HNC_TEST_DIR/run/capability_probe_last"
 mock_set_stdout ip "    inet 192.168.43.1/24 scope global wlan2"
-echo '{"tc_htb": false, "tc_netem": false, "uplink_supported": false}' > "$HNC_TEST_DIR/run/capabilities.json"
+printf '{"schema":2,"probe_complete":true,"generated_at":%s,"probe_iface":"wlan2","probe_ifindex":5,"tc_htb":false,"tc_netem":false,"uplink_supported":false}\n' "$(date +%s)" > "$HNC_TEST_DIR/run/capabilities.json"
 echo '{"version":1,"devices":{},"blacklist":["dd:dd:dd:dd:dd:08"],"whitelist":[]}' > "$HNC_TEST_DIR/data/rules.json"
 HNC_SYS_NET="$HNC_TEST_DIR/net" HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/watchdog.sh" action full_restore test >/dev/null 2>&1
 assert_mock_called "HNC_CTRL -m mac --mac-source dd:dd:dd:dd:dd:08 -j DROP" "黑名单 DROP 必须恢复" &&

@@ -42,7 +42,7 @@ for mode in denied invalid_root blocked_up proposed_only mixed_priority missing_
         mixed_priority)
             printf 'filter protocol all pref 2 bpf chain 0 handle 0x1 external\n' > "$HNC_DIR/tc-wlan2.ingress" ;;
         missing_ipv6) touch "$HNC_DIR/tc-wlan2.no-redirect" "$HNC_DIR/tc-wlan2.no-matchall" "$HNC_DIR/tc-wlan2.no-ipv6" ;;
-        disabled) echo '{"uplink_supported":false}' > "$HNC_DIR/run/capabilities.json" ;;
+        disabled) tc_state_caps false ;;
         sfq_owner) echo 'qdisc sfq 17: root' > "$HNC_DIR/tc-ifb0.root" ;;
     esac
     if ! tc_state_run ensure_ingress wlan2 > "$HNC_DIR/out" &&

@@ -3,7 +3,7 @@
 test_rate() { tc_state_run set_limit wlan2 5 "$1" "$2" 192.168.43.5 > "$HNC_DIR/out"; }
 police_env() {
     tc_state_env
-    echo '{"uplink_supported":false,"uplink_mode":"police"}' > "$HNC_DIR/run/capabilities.json"
+    tc_state_caps false police
     echo '{"aa:bb:cc:00:00:05":{"ip":"192.168.43.5","online":true}}' > "$HNC_DIR/data/devices.json"
     echo "2408:8000::55 dev wlan2 lladdr aa:bb:cc:00:00:05 REACHABLE" > "$HNC_DIR/tc-neigh6"
     touch "$HNC_DIR/tc-wlan2.no-redirect"
@@ -91,7 +91,7 @@ if test_rate 10 2 &&
     grep -qx LIMIT_VERIFY=verified "$HNC_DIR/out" &&
     grep -qx '305 ip u32' "$HNC_DIR/run/tc_police_wlan2.5.5" &&
     grep -qx '5305 ipv6 u32' "$HNC_DIR/run/tc_police_wlan2.5.5" &&
-    echo '{"uplink_supported":true,"uplink_mode":"ifb_htb"}' > "$HNC_DIR/run/capabilities.json" &&
+    tc_state_caps true ifb_htb &&
     test_rate 10 1 && grep -qx 1000kbit "$HNC_DIR/tc-ifb0.rate" &&
     ! grep -q police "$HNC_DIR/tc-wlan2.ingress" &&
     [ ! -f "$HNC_DIR/run/tc_police_wlan2.5.5" ]; then test_pass

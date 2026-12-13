@@ -131,13 +131,13 @@ done
 
 test_start "恢复：限速与弱网仅下行降级不形成失败循环，能力恢复再升回双向"
 restore_env
-echo '{"tc_htb":true,"tc_netem":true,"uplink_supported":false,"uplink_mode":"none"}' > "$HNC_DIR/run/capabilities.json"
+tc_state_caps false none true true
 echo "{\"devices\":{\"$mac\":{\"mark_id\":5,\"down_mbps\":10,\"up_mbps\":2,\"delay_ms\":31}}}" > "$rules"
 restore_call
 if [ "$rc" = 8 ] && [ ! -f "$pending" ] && [ -s "$partial" ] &&
     grep -q 'egress_only' "$partial" && grep -q 'down_only' "$partial" &&
     grep -q 'delay 31ms' "$HNC_DIR/tc-wlan2.leaf"; then
-    echo '{"tc_htb":true,"tc_netem":true,"uplink_supported":true,"uplink_mode":"ifb_htb"}' > "$HNC_DIR/run/capabilities.json"
+    tc_state_caps true ifb_htb true true
     restore_call
     if [ "$rc" = 0 ] && [ ! -e "$partial" ] && [ ! -e "$pending" ] &&
         grep -q 'delay 16ms' "$HNC_DIR/tc-wlan2.leaf" && grep -q 'delay 15ms' "$HNC_DIR/tc-ifb0.leaf" &&
@@ -168,7 +168,7 @@ mock_teardown
 
 test_start "恢复：已知 IFB 可用但写入暂时失败，保留部分效果和重试要求"
 restore_env
-echo '{"tc_htb":true,"tc_netem":true,"uplink_supported":true,"uplink_mode":"ifb_htb"}' > "$HNC_DIR/run/capabilities.json"
+tc_state_caps true ifb_htb true true
 echo "{\"devices\":{\"$mac\":{\"mark_id\":5,\"delay_ms\":31}}}" > "$rules"
 echo 'netem limit 100' > "$HNC_DIR/tc-ifb0.leaf"
 touch "$HNC_DIR/tc-ifb0.qdisc-reject"
@@ -183,7 +183,7 @@ mock_teardown
 
 test_start "恢复：连续多台缺 HTB 仍恢复黑名单，不给无根接口发送动态重算通知"
 restore_env
-echo '{"tc_htb":false,"tc_netem":false,"uplink_supported":false}' > "$HNC_DIR/run/capabilities.json"
+tc_state_caps false unsupported false false
 echo 'qdisc noqueue 0: root' > "$HNC_DIR/tc-wlan2.root"
 echo "{\"devices\":{
     \"$mac\":{\"mark_id\":5,\"down_mbps\":5},
