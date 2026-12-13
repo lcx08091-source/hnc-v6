@@ -876,20 +876,71 @@ function paintPower() {
   if (p.sampled_at) note += ' 最近采样 ' + ago(p.sampled_at) + '。';
   el.innerHTML = '<div class="note">' + esc(note) + '</div>' + rows + tips + refresh;
 }
-function dnsSumTxt() {
-  var r = S.dns; if (!r) return '默认关闭 · 由本机代答热点设备的域名解析，应用识别更早、网站封锁更彻底';
-  if (!r.enabled) return '未开启 · 由本机代答热点设备的域名解析，应用识别更早、网站封锁更彻底';
-  if (r.active && r.healthy) return '运行中 · 今天已解析 ' + num((r.stats || {}).queries) + ' 次';
-  if (r.state === 'waiting_hotspot' || (r.state !== 'failopen' && !r.active && S.hotspot.active === false)) return '已开启 · 热点未开启（开启热点后自动接管）';
-  if (r.state === 'yield_tproxy' || r.yield_tproxy) return '已开启 · 检测到透明代理（TPROXY），已自动让位协同';
-  return '已开启 · 暂未生效（已自动放行直连）';
+// 设置值、转发器健康和链条读回是三条证据，关闭配置也可能仍有待撤销的规则。
+function dnsObservation(r) {
+  if (!r || r.ok === false || typeof r.enabled !== 'boolean') return { text: 'DNS 配置未确认', unknown: true };
+  var configured = r.enabled ? '已配置开启' : '已配置关闭';
+  var detail = r.last_error || (r.failopen && r.failopen.reason) || '';
+  var suffix = detail ? ' · ' + (DNS_ST[detail] || detail) : '';
+  if (r.cleanup_pending === true) return { text: configured + ' · 旧规则撤销待核验' + suffix };
+  if (r.state === 'error' || r.state === 'failopen') return { text: configured + ' · 运行异常' + suffix };
+  if (!r.enabled) {
+    if (r.state === 'off' && r.active === false && r.rules_verified === true && r.cleanup_pending === false) {
+      return { text: '已关闭 · 撤销已核验', verified: true };
+    }
+    return { text: configured + ' · 规则待核验' + suffix };
+  }
+  if (r.state === 'yield_tproxy' || r.yield_tproxy) return { text: configured + ' · 已给透明代理让位', pending: true };
+  if (r.state === 'waiting_hotspot') return { text: configured + ' · 等待热点开启', pending: true };
+  if (r.state === 'active' && r.active === true && r.healthy === true && r.rules_verified === true) {
+    return { text: '运行中 · 转发规则已核验', verified: true, active: true };
+  }
+  return { text: configured + ' · 规则待核验' + suffix };
+}
+function dnsSumTxt() { return dnsObservation(S.dns).text; }
+function dnsToggleHtml() {
+  return dnsObservation(S.dns).unknown ? val('待核验', 'warn') :
+    toggle(S.dns.enabled === true, 'data-set="dnst" aria-label="DNS 解析接管"');
 }
 function dnsTakeoverFold() {
   return sFold('dnst', ['blue', 'shield'], 'DNS 解析接管', '<span id="dns-sum">' + esc(dnsSumTxt()) + '</span>', '<div id="dns-body"><div class="note">展开后加载</div></div>',
-    toggle(!!(S.dns && S.dns.enabled), 'data-set="dnst" aria-label="DNS 解析接管"' + (S.dns ? '' : ' disabled')));
+    '<span id="dns-toggle">' + dnsToggleHtml() + '</span>');
 }
 function loadDNS() {
-  return api.get('/api/dns', null, { timeout: 8000 }).then(function (r) { S.dns = r; }).catch(function (e) { S.dns = { ok: false, err: errText(e) }; }).then(paintDNS);
+  var accept = statusReader();
+  return api.get('/api/dns', null, { timeout: 8000 }).then(function (r) {
+    if (!r || typeof r.enabled !== 'boolean') throw Error('DNS 设置回包不完整');
+    return r;
+  }).catch(function (e) { return { ok: false, err: errText(e) }; }).then(function (r) {
+    if (!accept('dnsReadSeq')) return null;
+    S.dns = r;
+    paintDNS();
+    return r;
+  });
+}
+function saveDNS(el, params, label) {
+  var result, failure;
+  var task = api.action('dns_takeover_set', params).then(function (r) { result = r; }, function (e) {
+    failure = e; result = e.body || {};
+  }).then(function () { return api._q; }).then(loadDNS);
+  return busyWhile(el, task).then(function (r) {
+    paintDNS();
+    var state = dnsObservation(r);
+    var saved = result.ok === true || (result.steps && result.steps.config === 'verified');
+    var matches = !state.unknown && Object.keys(params).every(function (key) { return String(r[key]) === String(params[key]); });
+    if (!saved) {
+      toast(label + '提交未确认 · ' + errText(failure), 'err');
+    } else if (!matches) {
+      toast(label + '配置已保存 · ' + (state.unknown ? '回读失败，请重新读取' : '回读不一致，请核对设置'), 'warn');
+    } else if (failure || result.status === 'partial') {
+      var reason = state.verified ? (failure ? errText(failure) : '操作未完整执行') : state.text;
+      toast(label + '配置已保存 · 运行未确认 · ' + reason, 'warn');
+    } else if (result.status === 'pending_sync' || state.pending) {
+      toast(label + '配置已保存 · 待同步' + (state.pending ? ' · ' + state.text : ''), 'warn');
+    } else {
+      toast(label + '配置已保存 · ' + state.text, state.verified ? 'ok' : 'warn');
+    }
+  });
 }
 var DNS_ST = {
   selftest: '自检没通过',
@@ -905,36 +956,35 @@ function paintDNS() {
   var el = $('#dns-body'), r = S.dns; if (!el || !r) return;
   el.setAttribute('data-keep', '');
   var sm = $('#dns-sum'); if (sm) sm.textContent = dnsSumTxt();
-  var tg = $('[data-set="dnst"]'); if (tg) { tg.removeAttribute('disabled'); if (!tg.closest('.pending')) tg.setAttribute('aria-checked', String(!!r.enabled)); }
-  if (r.err) { el.innerHTML = '<div class="note err">' + esc(r.err) + '（后端可能还不支持 DNS 解析接管）</div>'; return; }
-  var st = r.stats || {}, fo = r.failopen || {}, h = '';
-  if (r.enabled) {
-    var isFailopen = r.state === 'failopen';
-    var isWaiting = r.state === 'waiting_hotspot' || (!isFailopen && !r.active && S.hotspot.active === false);
-    var isYield = r.state === 'yield_tproxy' || !!r.yield_tproxy;
-    var stColor = (r.active && r.healthy) || isYield ? 'var(--badge-ok)' : (isWaiting ? 'var(--text-2)' : (isFailopen || r.last_error ? 'var(--orange)' : 'var(--text-2)'));
-    var stText = (r.active && r.healthy)
-      ? '运行中'
-      : isWaiting
-        ? DNS_ST.waiting_hotspot
-        : isYield
-          ? DNS_ST.yield_tproxy + (r.yield_reason ? '（' + esc(r.yield_reason) + '）' : '')
-          : isFailopen
-            ? '未生效 · ' + esc(DNS_ST[fo.reason] || fo.reason || r.last_error || '已自动放行直连')
-            : '未生效 · ' + esc(DNS_ST[r.state] || r.last_error || r.state || '检测中');
-    h += '<dl class="kv"><dt>状态</dt><dd style="color:' + stColor + '">' + stText + '</dd>' +
-      '<dt>上游</dt><dd class="mono">' + esc(r.upstream || '自动') + (r.upstream_kind ? ' · ' + esc(r.upstream_kind) : '') + '</dd>' +
-      '<dt>今天</dt><dd>' + num(st.queries) + ' 次 · 缓存 ' + num(st.cached) + ' · 拦截 ' + num(st.blocked) + '</dd>' +
-      '<dt>耗时</dt><dd class="num">平均约 ' + num(st.p50_ms) + 'ms · 慢查询 ' + num(st.p95_ms) + 'ms</dd>' +
-      (num(fo.count) ? '<dt>自动放行</dt><dd>' + num(fo.count) + ' 次' + (fo.last_ts ? ' · 最近 ' + ago(fo.last_ts) : '') + '</dd>' : '') + '</dl>';
-    var td = Array.isArray(r.top_domains_today) ? r.top_domains_today.slice(0, 5) : [];
-    if (td.length) h += '<div class="note">今天查询最多：' + td.map(function (x) { return esc(x.name) + ' ×' + num(x.count); }).join('、') + '</div>';
+  var slot = $('#dns-toggle'), tg = $('[data-set="dnst"]');
+  if (slot && !(tg && tg.classList.contains('pending'))) slot.innerHTML = dnsToggleHtml();
+  var state = dnsObservation(r);
+  var retry = '<button class="btn sec wide press" data-act="dns-read">重新读取 DNS 状态</button>';
+  if (state.unknown) { el.innerHTML = '<div class="note err">' + esc(r.err || state.text) + '</div>' + retry; return; }
+  var st = r.stats || {}, fo = r.failopen || {};
+  var stColor = state.verified ? 'var(--badge-ok)' : state.pending ? 'var(--text-2)' : 'var(--badge-warn)';
+  var h = '<dl class="kv"><dt>状态</dt><dd style="color:' + stColor + '">' + esc(state.text) +
+    (state.pending && r.yield_reason ? ' · ' + esc(r.yield_reason) : '') + '</dd>';
+  if (state.active) {
+    h += '<dt>上游</dt><dd class="mono">' + esc(r.upstream || '未上报') + (r.upstream_kind ? ' · ' + esc(r.upstream_kind) : '') + '</dd>';
+    if (typeof st.queries === 'number') {
+      h += '<dt>本次运行</dt><dd>' + num(st.queries) + ' 次查询' +
+        (typeof st.cached === 'number' ? ' · 缓存 ' + num(st.cached) : '') +
+        (typeof st.blocked === 'number' ? ' · 拦截 ' + num(st.blocked) : '') + '</dd>';
+      if (st.queries > 0 && typeof st.p50_ms === 'number' && typeof st.p95_ms === 'number') {
+        h += '<dt>耗时</dt><dd class="num">P50 ' + num(st.p50_ms) + ' ms · P95 ' + num(st.p95_ms) + ' ms</dd>';
+      }
+    }
   }
+  if (num(fo.count)) h += '<dt>异常回退</dt><dd>' + num(fo.count) + ' 次' + (fo.last_ts ? ' · 最近 ' + ago(fo.last_ts) : '') + '</dd>';
+  h += '</dl>' + retry;
+  var td = Array.isArray(r.top_domains_today) ? r.top_domains_today.slice(0, 5) : [];
+  if (td.length) h += '<div class="note">今天查询最多：' + td.map(function (x) { return esc(x.name) + ' ×' + num(x.count); }).join('、') + '</div>';
   h += '<div class="note" style="margin:8px 0 -2px">封锁域名的返回方式</div>' + seg('dns-bm', [['nxdomain', '提示域名不存在（推荐）'], ['zero', '返回空地址 0.0.0.0']], r.block_mode || 'nxdomain', 'small') +
     '<div class="note" style="margin-top:4px">默认选「提示域名不存在」可让应用立即停止转圈重试；个别老软件若反复报错可改选「返回空地址 0.0.0.0」。</div>' +
     '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t">记录查询日志</div><div class="s">记下每台设备查了哪些域名（只存本机，约 2000 条滚动）</div></span>' + toggle(!!r.log_queries, 'data-set="dnslog" aria-label="记录查询日志"') + '</div>' +
     (r.log_queries ? '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t">日志隐私脱敏</div><div class="s">开启后只记主域名、不记录完整子域与解析应答 IP</div></span>' + toggle(!!r.log_redact, 'data-set="dnsredact" aria-label="日志隐私脱敏"') + '</div><button class="btn sec wide press" style="margin:6px 0" data-act="dns-log-open">查看最近 DNS 查询明细</button>' : '') +
-    '<div class="note">作用：设备刚查域名时系统就能提前认出应用，按域名封锁也能在第一步直接拦住。<br>安全兜底：万一本机解析服务异常，约 10 秒内会自动放行设备直连（不会断网）；设备若自己开启了私人 DNS 或内置加密 DNS 则不会被接管。只作用于接入热点的设备，不影响本机上网。</div>';
+    '<div class="note">作用：设备刚查域名时系统就能提前认出应用，按域名封锁也能在第一步直接拦住。<br>接管仅面向热点设备的普通 DNS 请求，私人 DNS 或应用内加密 DNS 可能不可见。服务异常时系统会尝试撤销接管，若仍显示待核验，请检查运行日志。</div>';
   el.innerHTML = h; placeSegs(el);
 }
 /* ── 识别纠正记录 + 指纹学习 ── */
@@ -1368,14 +1418,15 @@ function setToggleCfg(kind, el) {
     case 'certprobe': return saveSetting(el, 'discover_cert_probe_set', { enabled: String(on) }, '证书探测');
     case 'sim': run(simSet(on)); return;
     case 'dnst':
-      if (!on) { run(api.action('dns_takeover_set', { enabled: 'false' }).then(function () { toast('DNS 解析接管已关闭 · 设备恢复直连'); return loadDNS(); })); return; }
+      if (!on) return saveDNS(el, { enabled: 'false' }, 'DNS 接管');
       el.setAttribute('aria-checked', 'false');
-      confirmSheet('开启 DNS 解析接管？', '热点设备的域名查询改由本机代答，应用识别更早、按域名封锁更彻底。<br>若本机解析服务出现异常，约 10 秒内会自动放行设备直连；设备自己开启了私人 DNS 或内置加密 DNS 时不受影响。随时可以关闭。', '开启', { safe: true }).then(function (ok) {
-        if (!ok) return; el.setAttribute('aria-checked', 'true');
-        run(api.action('dns_takeover_set', { enabled: 'true' }).then(function () { toast('DNS 解析接管已开启 · 约 10 秒内生效'); return loadDNS(); }));
+      confirmSheet('开启 DNS 解析接管？', '热点设备的普通域名查询将由本机代答，便于识别应用和封锁域名。<br>若本机解析服务异常，系统会尝试撤销接管，请留意规则核验状态。', '开启', { safe: true }).then(function (ok) {
+        if (!ok) return;
+        el.setAttribute('aria-checked', 'true');
+        return saveDNS(el, { enabled: 'true' }, 'DNS 接管');
       }); return;
-    case 'dnslog': run(api.action('dns_takeover_set', { log_queries: String(on) }).then(function () { toast(on ? '已开始记录查询日志' : '已停止记录查询日志'); return loadDNS(); })); return;
-    case 'dnsredact': run(api.action('dns_takeover_set', { log_redact: String(on) }).then(function () { toast(on ? '已开启 DNS 日志脱敏' : '已关闭 DNS 日志脱敏'); return loadDNS(); })); return;
+    case 'dnslog': return saveDNS(el, { log_queries: String(on) }, '查询日志');
+    case 'dnsredact': return saveDNS(el, { log_redact: String(on) }, '日志脱敏');
     case 'authreq': run(api.action('auth_required_set', { enabled: String(on) }).then(function () { if (S.cfg) { S.cfg.auth_required = on; S.cfg.remote_auth_required = on; } toast('已同步远程鉴权配置'); })); return;
     case 'quic': return saveSetting(el, 'quic_block_set', { enabled: String(on) }, '强制 QUIC 回落');
   }

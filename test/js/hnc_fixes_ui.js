@@ -1498,6 +1498,38 @@ cases['settings-read-recovery'] = async function () {
   assert(!S.cfg.remote_enabled, '旧设置页请求不得覆盖新聚合响应');
 };
 
+cases['dns-read-status'] = async function () {
+  const S = { hotspot: {active:false} }, requests = [];
+  const api = { writeGen:0, writeInFlight:0, get:path=>new Promise((resolve,reject)=>requests.push({resolve,reject})) };
+  const h = loadSafe(js('settings'), ['dnsObservation','dnsSumTxt','paintDNS','loadDNS'], {
+    S, api, ...load(js('core'),['num','errText','statusReader'],{S,api,statusReadSeq:0}),
+    $:()=>null, DNS_ST:{}, esc:String
+  });
+  const active = { enabled:true, active:true, healthy:true, state:'active', rules_verified:true };
+  for (const [input, expect] of [
+    [{...active, enabled:false, cleanup_pending:true},'撤销待核验'],
+    [{...active, state:'error', last_error:'计数不可读'},'计数不可读'],
+    [{...active, state:'failopen'},'异常'],
+    [{...active, rules_verified:undefined},'规则待核验'],
+    [{...active, rules_verified:false},'规则待核验'],
+    [{enabled:true,state:'yield_tproxy'},'让位'],
+    [{enabled:true,state:'waiting_hotspot'},'等待热点'],
+    [{ok:false,err:'读失败'},'未确认'],
+    [null,'未确认']
+  ]) {
+    S.dns = input;
+    const text = h.dnsSumTxt();
+    assert(text.includes(expect) && !/已自动放行|运行中|未开启|默认关闭/.test(text),'DNS 核验信息被错误状态覆盖 ' + JSON.stringify(input) + ' ' + text);
+  }
+  S.dns = active;
+  assert(h.dnsSumTxt().includes('运行中') && !h.dnsSumTxt().includes('今天'), '查询计数未上报不能显示为今日零次');
+  const previous=h.loadDNS(), next=h.loadDNS();
+  requests[1].resolve(active); await next; requests[0].reject(new Error('旧失败')); await previous;
+  assert(S.dns.active && S.dns.rules_verified, '迟到的读取错误不应覆盖新状态');
+  const lost=h.loadDNS(); requests[2].resolve({}); await lost;
+  assert(h.dnsSumTxt().includes('未确认'), '空正文不能当成停用');
+};
+
 async function main() {
   const names = Object.keys(cases);
   if (which === '--list') { console.log(names.join(' ')); return; }

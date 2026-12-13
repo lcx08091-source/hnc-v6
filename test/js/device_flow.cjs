@@ -537,6 +537,9 @@ async function check(page, preview) {
 async function checkSettings(page, preview) {
   const base = 'http://localhost', errors = [], posts = [];
   let config, alerts, unavailable = true, dropPost = false, hold;
+  let dnsError = false;
+  const dns = {ok:true, enabled:true, active:true, healthy:true, state:'active', cleanup_pending:false, rules_verified:true,
+    block_mode:'nxdomain', log_queries:false, log_redact:true, stats:{queries:0,cached:0,blocked:0,p50_ms:0,p95_ms:0}};
   function pauseRead(path) {
     let start, release;
     const entered = new Promise((resolve, reject) => {
@@ -562,10 +565,19 @@ async function checkSettings(page, preview) {
       const on = body.params.enabled === 'true';
       if (body.action === 'remote_enabled_set') config.remote_enabled = on;
       else if (body.action === 'alert_config_set' && body.params.section === 'master') alerts.enabled = on;
-      else throw Error('未预期的测试写入 ' + body.action);
+      else if (body.action === 'dns_takeover_set') {
+        if (body.params.log_queries != null) {
+          dns.log_queries = body.params.log_queries === 'true';
+          return route.fulfill({json:{ok:true,status:'verified'}});
+        }
+        Object.assign(dns, { enabled:on, active:false, healthy:false, cleanup_pending:!on, rules_verified:false,
+          state:on ? 'waiting_hotspot' : 'error', last_error:on ? '' : '未确认旧规则撤销' });
+        return route.fulfill({json:{ok:on,status:on?'pending_sync':'partial',steps:{config:'verified',runtime:'pending'}}});
+      } else throw Error('未预期的测试写入 ' + body.action);
       if (dropPost) { dropPost = false; return route.abort('failed'); }
       return route.fulfill({ json: {ok:true} });
     }
+    if (path === '/api/dns') return dnsError ? route.fulfill({status:503,json:{ok:false,error:'dns_unavailable'}}) : route.fulfill({json:dns});
     if (!['/api/config','/api/alert_config'].includes(path)) return route.abort();
     assert.equal(req.method(),'GET');
     if (unavailable) return route.fulfill({ status:503, json:{ok:false,error:'config_unavailable',detail:'本机配置暂不可读'} });
@@ -587,11 +599,12 @@ async function checkSettings(page, preview) {
     window.notices = [];
     window.toast = function (msg, tone) { notices.push([msg, tone]); return show(...arguments); };
     window.req = function (method, path, data, opt) {
-      if (path === '/api/action' && ['alert_config_set','remote_enabled_set'].includes(data.action)) return fetchReq(method,path,data,opt);
+      if (path === '/api/action' && ['alert_config_set','remote_enabled_set','dns_takeover_set'].includes(data.action)) return fetchReq(method,path,data,opt);
       // 在聚合快照不提供配置的后端，设置页只会收到直接读取的那份配置。
       if (path.startsWith('/api/vector_sync')) return local(...arguments).then(r => {
         const live = {...r}; delete live.config; delete live.cfg; return live;
       });
+      if (path === '/api/dns') return fetchReq(method,path,data,opt);
       if (path === '/api/config' || path === '/api/alert_config') {
         return fetchReq(method,path,data,window.shortRead ? {timeout:120} : opt);
       }
@@ -601,7 +614,7 @@ async function checkSettings(page, preview) {
   });
   const open = async key => {
     const card = page.locator('[data-foldkey="' + key + '"]');
-    const button = card.locator('[data-key="' + key + '"]');
+    const button = card.locator('[data-key="' + key + '"]').first();
     await button.scrollIntoViewIfNeeded();
     if (!await card.evaluate(el => el.classList.contains('open'))) await button.tap();
     return card;
@@ -666,6 +679,37 @@ async function checkSettings(page, preview) {
   assert.equal(posts.length,3);
   assert.deepEqual(errors,[]);
   console.log('PASS 同一写入代次后台重启或外部变更，旧配置回包不覆盖新结果');
+
+  await open('scard-dpi');
+  const dnsCard = await open('dnst');
+  const dnsButton = dnsCard.locator('[data-set="dnst"]'), dnsRetry = dnsCard.locator('[data-act="dns-read"]');
+  await dnsRetry.waitFor();
+  assert.match(await dnsCard.innerText(),/转发规则已核验/);
+  assert.doesNotMatch(await dnsCard.innerText(),/P50|今天已解析/);
+  await dnsButton.tap();
+  await page.waitForFunction(() => S.dns.cleanup_pending && notices.at(-1)[0].includes('撤销待核验'));
+  assert.equal(await dnsButton.getAttribute('aria-checked'),'false');
+  assert.match(await dnsCard.innerText(),/旧规则撤销待核验/);
+  assert.equal(await page.evaluate(() => notices.at(-1)[1]),'warn');
+  await dnsButton.tap();
+  await page.locator('#cf-ok').tap();
+  await page.waitForFunction(() => S.dns.state === 'waiting_hotspot' && notices.at(-1)[0].includes('待同步'));
+  assert.equal(await dnsButton.getAttribute('aria-checked'),'true');
+  assert.match(await dnsCard.innerText(),/等待热点/);
+  dnsError = true;
+  await dnsRetry.tap();
+  await page.waitForFunction(() => S.dns.err);
+  assert.equal(await dnsButton.count(),0);
+  assert.match(await dnsCard.innerText(),/配置未确认/);
+  dnsError = false;
+  Object.assign(dns, { active:true, healthy:true, state:'active', rules_verified:true });
+  await dnsRetry.tap(); await dnsButton.waitFor();
+  await dnsCard.locator('[data-set="dnslog"]').tap();
+  await page.waitForFunction(() => S.dns.log_queries && notices.at(-1)[0].includes('规则已核验'));
+  assert.equal(await dnsCard.locator('[data-set="dnslog"]').getAttribute('aria-checked'),'true');
+  assert.equal(posts.length,6);
+  assert.deepEqual(errors,[]);
+  console.log('PASS DNS 撤销未核验、待热点、读取失败、恢复与查询日志实际保存状态');
 }
 
 async function main() {

@@ -1869,7 +1869,7 @@ document.addEventListener('click', function (e) {
       }).then(function () { if (S.page === 'apps') renderApps(false); if (S.page === 'stats' && S.aseg === 'dpi') paintDpi(); }).catch(function (e2) { toast(errText(e2), 'err'); if (S.page === 'apps') renderApps(false); if (S.page === 'stats' && S.aseg === 'dpi') paintDpi(); });
     }
     else if (k === 'fgdays') { var fgd = devBy(S.fgMac); if (fgd) loadFgTl(fgd, +v); }
-    else if (k === 'dns-bm') { busyWhile(sg, api.action('dns_takeover_set', { block_mode: v })).then(function () { toast('拦截方式：' + q.textContent); return loadDNS(); }).catch(function (e) { toast(errText(e), 'err'); loadDNS(); }); }
+    else if (k === 'dns-bm') { saveDNS(sg, { block_mode: v }, 'DNS 拦截方式'); }
     else if (k === 'eval-days') { S.evalDays = +v; loadEval(S.evalDays); }
     else if (k === 'fg-engine') { busyWhile(sg, api.action('dpi_fg_engine', { engine: v })).then(function () { toast('前台应用判断已切换为「' + (v === 'classic' ? '灵敏实时' : '智能防抖') + '」· 时间线从此刻起生效'); return loadFgEngine(); }).catch(function (e) { toast(errText(e), 'err'); loadFgEngine(); }); }
     else if (k === 'set-lv') {
@@ -2312,6 +2312,7 @@ document.addEventListener('click', function (e) {
     case 'module-update': showModuleUpdate(); break;
     case 'changelog': showChangelog(); break;
     case 'pwr-refresh': loadPower(true).then(function () { toast('已刷新守护进程功耗采样'); }); break;
+    case 'dns-read': busyWhile(a, loadDNS()); break;
     case 'dns-log-open':
       api.get('/api/dns/log', { limit: 60 }).then(function (r) {
         var es = Array.isArray(r.entries) ? r.entries : [];
