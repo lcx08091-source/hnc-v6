@@ -23,6 +23,8 @@ if [ -f "$HNC_DIR/bin/hnc_env.sh" ]; then
 elif [ -f "${0%/*}/hnc_env.sh" ]; then
     . "${0%/*}/hnc_env.sh"
 fi
+# 私有快照内生成的文件随后会原子发布到 run，不能继承调用者的宽松权限。
+umask 077
 RUN="$HNC_DIR/run"
 IP_APP_FLAT="$HNC_DIR/run/ip_app_map.flat"
 USER_RULES_JSON="$HNC_DIR/data/dpi_user_rules.json"

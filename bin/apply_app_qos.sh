@@ -19,6 +19,8 @@ if [ -f "$HNC_DIR/bin/hnc_env.sh" ]; then
 elif [ -f "${0%/*}/hnc_env.sh" ]; then
     . "${0%/*}/hnc_env.sh"
 fi
+# 私有快照内生成的文件随后会原子发布到 run，不能继承调用者的宽松权限。
+umask 077
 RUN="$HNC_DIR/run"
 PLAN="$RUN/app_qos.plan"
 STATE="$RUN/app_qos.state"
@@ -886,7 +888,7 @@ aq_validate_plan() {
         }
         !NF {next}
         $1=="iface" {
-            if(++ifaces!=1||NF!=2||$2!~/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/||length($2)>15||$2=="ifb0")exit 1
+            if(++ifaces!=1||NF!=2||$2!~/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/||length($2)>15||$2=="ifb0"||$2=="lo")exit 1
             next
         }
         $1=="dev" {
@@ -932,15 +934,15 @@ aq_cleanup() {
     aq_unlock
 }
 
-# 只处理本轮已完整读到的设备。状态文件丢失不证明内核已清理，
-# 未知格式也不能通过扫描其中几行推导要删除的设备。
+# tc_app_prepare_inputs 已校验全部行。回收阶段只接受可实际操作的热点接口，
+# 其余保留原文件，避免在部分拆树后才发现后续设备无法处理。
 aq_saved_rows() {
     [ -f "$1" ] || return 0
     LC_ALL=C awk '
+        {gsub(/[\r\v\f]/," ")}
         !NF {next}
-        NF!=2 || $1!~/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/ || length($1)>15 || $1=="ifb0" ||
-            $2!~/^([2-9]|[1-9][0-9]|100)$/ {exit 1}
-        {print $1,$2}' "$1"
+        $1~/[^a-zA-Z0-9_.-]/ || length($1)>15 || $1=="ifb0" || $1=="lo" {exit 1}
+        !seen[$1,$2]++ {print $1,$2}' "$1"
 }
 
 aq_inputs_current() {
@@ -948,6 +950,8 @@ aq_inputs_current() {
         { [ -z "$SOURCE" ] || tc_app_snapshot_current "$SOURCE" "$PLAN"; } &&
         tc_app_snapshot_current "$HNC_DIR/data/app_limits.json" "$AQ_TMP/app_limits.json" &&
         tc_app_snapshot_current "$HNC_DIR/data/app_limits.flat" "$AQ_TMP/app_limits.flat" &&
+        tc_app_snapshot_current "$RUN/app_limits.devs" "$AQ_TMP/app_limits.devs" &&
+        tc_app_snapshot_current "$RUN/app_limits.tree" "$AQ_TMP/app_limits.tree" &&
         tc_app_snapshot_current "$STATE" "$AQ_TMP/app_qos.state" &&
         tc_app_snapshot_current "$PENDING" "$AQ_TMP/app_qos.pending"
 }
@@ -975,7 +979,7 @@ aq_teardown() {
 
 aq_retire() {
     local dev=$1 mid=$2 cid line snap
-    tc_valid_iface "$dev" && [ "$dev" != ifb0 ] || return 1
+    tc_valid_iface "$dev" && [ "$dev" != ifb0 ] && [ "$dev" != lo ] || return 1
     case "$mid" in [1-9]|[1-9][0-9]) ;; *) return 1 ;; esac
     cid=$(class_for_mid "$mid")
     teardown_dev "$dev" "$mid" || return 1

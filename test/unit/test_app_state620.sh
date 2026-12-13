@@ -290,3 +290,13 @@ if ! app620_run qos && app620_untouched && grep -qx 'wlan2 5' "$ar/app_limits.de
     grep -qx 'wlan2 5' "$ar/app_qos.state"; then test_pass
 else test_fail "未识别并发写入的持有者，rc=$app620_rc"; fi
 mock_teardown
+
+test_start "三档调度：旧状态含非热点对象时不先拆第一台正常设备"
+app620_seed
+printf 'wlan2 5\nlo 6\n' > "$ar/app_qos.state"
+cp "$ar/app_qos.state" "$HNC_DIR/old"
+: > "$ar/app_qos.plan"
+if ! app620_run qos && app620_untouched && cmp -s "$ar/app_qos.state" "$HNC_DIR/old" &&
+    [ ! -e "$ar/app_qos.pending" ] && ! app620_run qos teardown lo 6 && app620_untouched; then test_pass
+else test_fail "回收对象越界或未处理完就清场，rc=$app620_rc"; fi
+mock_teardown
