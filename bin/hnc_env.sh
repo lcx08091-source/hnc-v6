@@ -170,61 +170,109 @@ hnc_fwd_insert_pos() {
     return 0
 }
 
+# 兼容开机早期还没有 cmp applet 的系统，使用源工具自带的 cmp 校验副本。
+_hnc_fallback_same() {
+    if command -v cmp >/dev/null 2>&1; then
+        cmp -s "$1" "$2"
+    elif command -v sha256sum >/dev/null 2>&1; then
+        _hfs_a=$(sha256sum "$1") && _hfs_b=$(sha256sum "$2") &&
+            [ -n "${_hfs_a%% *}" ] && [ "${_hfs_a%% *}" = "${_hfs_b%% *}" ]
+    else
+        [ -n "$_hp_mc" ] && "$_hp_mc" cmp -s "$1" "$2"
+    fi
+}
+
+# 只替换自有副本，先核实临时文件。尤其不能让 cp/chmod/chcon 跟随现有
+# sh -> .hnc_mc 软链，导致切换到 mksh 时连带改写其他 applet 的可执行文件。
+_hnc_fallback_copy() (
+    _hfc_dst="$_hp_bbdir/$2"
+    [ -f "$1" ] && [ -x "$1" ] || return 1
+    if [ -L "$_hfc_dst" ]; then
+        [ "$2" = sh ] && [ "$(readlink "$_hfc_dst")" = .hnc_mc ] || return 1
+    elif [ -e "$_hfc_dst" ]; then
+        [ "$2" = .hnc_mc ] && [ -f "$_hfc_dst" ] || return 1
+        if [ -x "$_hfc_dst" ] && _hnc_fallback_same "$1" "$_hfc_dst"; then return 0; fi
+    fi
+    _hfc_tmp="$_hp_bbdir/.hnc-provision-$$"
+    mkdir -m 700 "$_hfc_tmp" || return 1
+    trap 'rm -f "$_hfc_tmp/new"; rmdir "$_hfc_tmp" 2>/dev/null || true' EXIT
+    cp -L "$1" "$_hfc_tmp/new" && [ -s "$_hfc_tmp/new" ] &&
+        _hnc_fallback_same "$1" "$_hfc_tmp/new" && chmod 755 "$_hfc_tmp/new" || return 1
+    chcon u:object_r:system_file:s0 "$_hfc_tmp/new" 2>/dev/null || true
+    [ ! -d "$_hfc_dst" ] && mv -f "$_hfc_tmp/new" "$_hfc_dst" &&
+        [ ! -e "$_hfc_tmp/new" ] && [ ! -L "$_hfc_dst" ] && [ -x "$_hfc_dst" ] &&
+        _hnc_fallback_same "$1" "$_hfc_dst"
+)
+
+_hnc_fallback_link() {
+    # 安装目录可能已有独立工具、其他模块的链接或者同名目录。只补缺失项。
+    [ ! -L "$_hp_bbdir/$1" ] && [ ! -e "$_hp_bbdir/$1" ] || return 0
+    ln -s .hnc_mc "$_hp_bbdir/$1"
+}
+
 # hnc_provision_fallback_tools [hnc_dir] [mod_dir]
 # 在 <hnc_dir>/bin 预置静态 multicall 副本 .hnc_mc 及白名单 applet 软链。
 # 严禁将 ip / tc / iptables / ip6tables 放入软链白名单!
-hnc_provision_fallback_tools() {
+hnc_provision_fallback_tools() (
     _hp_hnc="${1:-${HNC_DIR:-${HNC:-/data/local/hnc}}}"
     _hp_mod="${2:-${MODDIR:-}}"
     _hp_bbdir="$_hp_hnc/bin"
-    mkdir -p "$_hp_bbdir" 2>/dev/null || true
-    # 防御性移除任何历史误建的危险网络命令软链(保留真实独立二进制如 hnc_tc)
+    [ ! -L "$_hp_hnc" ] && [ ! -L "$_hp_bbdir" ] && mkdir -p "$_hp_bbdir" || return 1
+    # 只移除历史 HNC 自己指向 multicall 的网络命令软链。
     for _hp_forbid in ip tc iptables ip6tables iptables-restore ip6tables-restore; do
-        [ -L "$_hp_bbdir/$_hp_forbid" ] && rm -f "$_hp_bbdir/$_hp_forbid" 2>/dev/null || true
+        if [ -L "$_hp_bbdir/$_hp_forbid" ]; then
+            case "$(readlink "$_hp_bbdir/$_hp_forbid")" in
+                .hnc_mc|./.hnc_mc|"$_hp_bbdir/.hnc_mc") rm -f "$_hp_bbdir/$_hp_forbid" || return 1 ;;
+            esac
+        fi
     done
+    [ ! -L "$_hp_bbdir/.hnc_mc" ] && { [ ! -e "$_hp_bbdir/.hnc_mc" ] || [ -f "$_hp_bbdir/.hnc_mc" ]; } || return 1
     _hp_adb="${HNC_ADB_DIR:-/data/adb}"
     _hp_ramdisk="${HNC_RAMDISK_DIR:-/debug_ramdisk}"
     _hp_mc=""
     _hp_bbl="$_hp_adb/ksu/bin/busybox $_hp_adb/ap/bin/busybox $_hp_adb/magisk/busybox $_hp_ramdisk/.magisk/busybox /debug_ramdisk/.magisk/busybox /system/xbin/busybox /system/bin/busybox"
     for _hp_cl in "${_hp_mod:+$_hp_mod/bin/hnc_compat.sh}" "$_hp_hnc/bin/hnc_compat.sh"; do
-        [ -n "$_hp_cl" ] && [ -f "$_hp_cl" ] || continue
+        [ -n "$_hp_cl" ] && [ ! -L "$_hp_cl" ] && [ ! -L "${_hp_cl%/*}" ] && [ -f "$_hp_cl" ] || continue
         _hp_bbx=$(HNC_COMPAT_LIB=1 . "$_hp_cl" && hnc_busybox_candidates 2>/dev/null | tr '\n' ' ')
         [ -n "$_hp_bbx" ] && _hp_bbl="$_hp_bbx $_hp_ramdisk/.magisk/busybox /debug_ramdisk/.magisk/busybox"
         break
     done
-    if [ -n "${HNC_FALLBACK_BB:-}" ] && [ -x "${HNC_FALLBACK_BB}" ]; then
+    if [ -n "${HNC_FALLBACK_BB:-}" ] && [ -f "${HNC_FALLBACK_BB}" ] && [ -x "${HNC_FALLBACK_BB}" ]; then
         _hp_mc="${HNC_FALLBACK_BB}"
     else
         for _hp_c in $_hp_bbl /system/bin/toybox; do
-            [ -x "$_hp_c" ] && { _hp_mc="$_hp_c"; break; }
+            [ -f "$_hp_c" ] && [ -x "$_hp_c" ] && { _hp_mc="$_hp_c"; break; }
         done
     fi
-    if [ -n "$_hp_mc" ] && cp -f "$_hp_mc" "$_hp_bbdir/.hnc_mc" 2>/dev/null; then
-        chmod 755 "$_hp_bbdir/.hnc_mc" 2>/dev/null || true
-        chcon u:object_r:system_file:s0 "$_hp_bbdir/.hnc_mc" 2>/dev/null || true
-        _hp_al=" $("$_hp_bbdir/.hnc_mc" --list 2>/dev/null | tr '\n' ' ') "
-        [ "$_hp_al" = "  " ] && _hp_al=" $("$_hp_bbdir/.hnc_mc" 2>/dev/null | tr '\n' ' ') "
+    if [ -n "$_hp_mc" ]; then
+        _hnc_fallback_copy "$_hp_mc" .hnc_mc || return 1
+        # BusyBox 按 argv[0] 选择 applet，直接执行改名后的 .hnc_mc 无法列出能力。
+        _hp_al=" $("$_hp_mc" --list 2>/dev/null | tr '\n' ' ') "
+        [ "$_hp_al" = "  " ] && _hp_al=" $("$_hp_mc" 2>/dev/null | tr '\n' ' ') "
         _hp_core="sleep head tail cat printf date grep sed cut tr wc"
         _hp_extra="awk rm mkdir mv touch dirname basename stat readlink sort uniq find ln chmod chown id seq pidof ps xargs nohup cp cmp ls rmdir pkill usleep od timeout base64 strings paste"
         for _hp_ap in $_hp_core $_hp_extra; do
             if [ "$_hp_al" != "  " ]; then
-                case "$_hp_al" in *" $_hp_ap "*) ln -sf .hnc_mc "$_hp_bbdir/$_hp_ap" 2>/dev/null ;; esac
+                case "$_hp_al" in *" $_hp_ap "*) _hnc_fallback_link "$_hp_ap" || return 1 ;; esac
             else
-                case " $_hp_core " in *" $_hp_ap "*) ln -sf .hnc_mc "$_hp_bbdir/$_hp_ap" 2>/dev/null ;; esac
+                case " $_hp_core " in *" $_hp_ap "*) _hnc_fallback_link "$_hp_ap" || return 1 ;; esac
             fi
         done
         command -v log >/dev/null 2>&1 && log "provisioned fallback applets from $_hp_mc -> $_hp_bbdir"
     fi
-    if [ -x "$_hp_bbdir/.hnc_mc" ] && "$_hp_bbdir/.hnc_mc" ash -c 'exit 0' 2>/dev/null; then
-        ln -sf .hnc_mc "$_hp_bbdir/sh" 2>/dev/null || true
-    elif [ -e /system/bin/mksh ] && cp -fL /system/bin/mksh "$_hp_bbdir/sh" 2>/dev/null; then
-        chmod 755 "$_hp_bbdir/sh" 2>/dev/null || true
-    elif [ -e /system/bin/sh ] && cp -fL /system/bin/sh "$_hp_bbdir/sh" 2>/dev/null; then
-        chmod 755 "$_hp_bbdir/sh" 2>/dev/null || true
+    if [ -L "$_hp_bbdir/sh" ]; then
+        [ "$(readlink "$_hp_bbdir/sh")" = .hnc_mc ] || return 0
+    elif [ -e "$_hp_bbdir/sh" ]; then
+        return 0
     fi
-    [ -e "$_hp_bbdir/sh" ] && chcon u:object_r:system_file:s0 "$_hp_bbdir/sh" 2>/dev/null || true
-    unset _hp_hnc _hp_mod _hp_bbdir _hp_forbid _hp_adb _hp_ramdisk _hp_mc _hp_bbl _hp_cl _hp_bbx _hp_c _hp_al _hp_core _hp_extra _hp_ap
+    if [ -n "$_hp_mc" ] && "$_hp_mc" ash -c 'exit 0' 2>/dev/null; then
+        _hnc_fallback_link sh || return 1
+    elif [ -x /system/bin/mksh ]; then
+        _hnc_fallback_copy /system/bin/mksh sh || return 1
+    elif [ -x /system/bin/sh ]; then
+        _hnc_fallback_copy /system/bin/sh sh || return 1
+    fi
     return 0
-}
+)
 
 :
