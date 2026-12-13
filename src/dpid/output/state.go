@@ -279,6 +279,7 @@ type CandidateSample struct {
 type State struct {
 	SchemaVersion      string `json:"schema_version"`
 	GeneratedAt        int64  `json:"generated_at"`
+	HotspotSessionNS   string `json:"hotspot_session_ns,omitempty"`
 	Version            string `json:"version"`
 	ModuleVersion      string `json:"module_version,omitempty"`
 	VersionCode        string `json:"version_code,omitempty"`

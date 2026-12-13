@@ -11,7 +11,15 @@ import (
 	"hnc.io/dpid/probe"
 )
 
-func resetHotspotSession(sw *output.Writer, tracker *shmRuntimeTracker) {
+func (g *hotspotLease) resetHotspotSession(sw *output.Writer, tracker *shmRuntimeTracker) {
+	if g != nil {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if g.stopped {
+			return
+		}
+		g.begin()
+	}
 	now := time.Now()
 	// 与独立 SHM/conntrack 更新同步，禁止上一轮扫描在清空后反向覆盖。
 	conntrackScanMu.Lock()
@@ -23,6 +31,14 @@ func resetHotspotSession(sw *output.Writer, tracker *shmRuntimeTracker) {
 	conntrackScanMu.Unlock()
 	if flowLog != nil {
 		err = errors.Join(err, flowLog.ResetSession(now))
+		session := sw.BindFlowSession(flowLog)
+		if g != nil {
+			g.session = session
+			if err == nil {
+				err = g.commit()
+			}
+			g.notify()
+		}
 	}
 	if err != nil {
 		log.Printf("WARN: reset previous hotspot evidence: %v", err)

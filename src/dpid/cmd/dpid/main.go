@@ -569,6 +569,7 @@ func resolveAppLabelDex() string {
 type Config struct {
 	invalidConfig  bool
 	manual         *manualRebind
+	lease          *hotspotLease
 	Iface          string `json:"iface,omitempty"`
 	Snaplen        int    `json:"snaplen,omitempty"`
 	RcvBufBytes    int    `json:"rcv_buf_bytes,omitempty"`
@@ -655,6 +656,9 @@ func main() {
 		log.Fatalf("lock: %v", err)
 	}
 	defer releaseLock(lockFD)
+	cfg.lease = &hotspotLease{fd: lockFD, run: cfg.RunDir}
+	cfg.lease.begin()
+	defer cfg.lease.stop()
 
 	// v6.1.0-rc.4: Before writing run/dpid.pid, perform cross-filesystem (EXDEV-safe)
 	// emergency rescue of 32MB tmpfs run/ (migrate/cap legacy JSONL & caches to data/, purge stale .tmp).
@@ -677,7 +681,7 @@ func main() {
 	sw.SetIPNameTable(ipNames)
 	flowLog = output.NewFlowLog()
 	flowLog.SetPath(filepath.Join(cfg.RunDir, flowLogFileName))
-	resetHotspotSession(sw, nil)
+	cfg.lease.resetHotspotSession(sw, nil)
 
 	if reason := checkCrashLoop(cfg.RunDir); reason != "" {
 		log.Printf("ERROR: %s", reason)
@@ -1113,7 +1117,9 @@ func main() {
 	sw.SetDeviceIdentifier(devID)
 	go flushEvery(ctx, 15*time.Second, "dpi_devid", devID.Flush)
 	// v6.x DPI v2: 每连接 ClientHello 指纹(五元组 → JA4/ALPN/SNI 归类)
-	go flushEvery(ctx, 10*time.Second, "dpi_flows", flowLog.Flush)
+	go flushEvery(ctx, 10*time.Second, "dpi_flows", func(t time.Time) error {
+		return cfg.lease.flush(sw, flowLog, t)
+	})
 
 	// v5.15: 未知应用发现器
 	disc := output.NewDiscoverer()
@@ -1762,7 +1768,7 @@ func runCapture(
 		rebindWG.Wait()
 		attemptWG.Wait()
 		h.Close()
-		resetHotspotSession(sw, shmTracker)
+		cfg.lease.resetHotspotSession(sw, shmTracker)
 		if ctx.Err() != nil {
 			return nil
 		}
