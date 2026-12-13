@@ -35,17 +35,6 @@ DIRTY="$HNC_DIR/run/app_limit.dirty"
 LOG="$HNC_DIR/logs/app_limits.log"
 TCM="$HNC_DIR/bin/tc_manager.sh"
 
-TC_BIN=${TC_BIN:-}
-if [ -z "$TC_BIN" ]; then
-    if [ -z "${HNC_TEST_MODE:-}" ]; then
-        for _tc in "$HNC_DIR/bin/hnc_tc" "$HNC_DIR/bin/tc" /system/bin/tc /vendor/bin/tc /system/xbin/tc; do
-            [ -x "$_tc" ] && { TC_BIN="$_tc"; break; }
-        done
-    fi
-    [ -z "$TC_BIN" ] && TC_BIN=$(command -v tc 2>/dev/null || echo tc)
-fi
-tc() { "$TC_BIN" "$@"; }
-
 APP_SIG_FILE="$RUN/app_limits.applied.sig"
 FULL_SIG_FILE="$RUN/app_limits.full_state.sig"
 INACTIVE_MARKER="$RUN/app_limits_inactive.marker"
@@ -263,6 +252,8 @@ for _lib in tc_ownership.sh app_tree_ownership.sh app_limits_targets.sh; do
     [ -f "$HNC_DIR/bin/$_lib" ] || { log_error "$_lib missing"; exit 14; }
     . "$HNC_DIR/bin/$_lib" || exit 14
 done
+
+tc_bind_iproute "$HNC_DIR" || exit 14
 
 AL_LOCK="$RUN/app_limits.lock"
 al_lock() {

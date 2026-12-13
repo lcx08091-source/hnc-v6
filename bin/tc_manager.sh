@@ -48,26 +48,6 @@ RULES_FILE=$HNC_DIR/data/rules.json
 DEVICES_FILE=$HNC_DIR/data/devices.json
 LOG=$HNC_DIR/logs/tc.log
 
-# hotfix17.3: force stable system iproute2 binaries.
-# KSU/SukiSU shells may resolve `tc` to a busybox/toybox implementation; probes
-# showed /system/bin/tc accepts root HTB/netem on MIUI14 while the runtime path did not.
-TC_BIN=${TC_BIN:-}
-IP_BIN=${IP_BIN:-}
-if [ -z "$TC_BIN" ]; then
-    for _tc in "$HNC_DIR/bin/hnc_tc" "$HNC_DIR/bin/tc" /system/bin/tc /vendor/bin/tc /system/xbin/tc; do
-        [ -x "$_tc" ] && { TC_BIN="$_tc"; break; }
-    done
-    [ -z "$TC_BIN" ] && TC_BIN=$(command -v tc 2>/dev/null || echo tc)
-fi
-if [ -z "$IP_BIN" ]; then
-    for _ip in "$HNC_DIR/bin/hnc_ip" /system/bin/ip /vendor/bin/ip /system/xbin/ip; do
-        [ -x "$_ip" ] && { IP_BIN="$_ip"; break; }
-    done
-    [ -z "$IP_BIN" ] && IP_BIN=$(command -v ip 2>/dev/null || echo ip)
-fi
-tc() { "$TC_BIN" "$@"; }
-ip() { "$IP_BIN" "$@"; }
-
 log() {
     # v3.5.0 P2-1: 路径不存在时不让 redirect 失败导致整个脚本退出
     [ -d "$(dirname "$LOG")" ] || mkdir -p "$(dirname "$LOG")" 2>/dev/null
@@ -1839,6 +1819,8 @@ else
     log_error "missing tc_ownership.sh"
     exit 1
 fi
+
+tc_bind_iproute "$HNC_DIR" || exit 1
 
 # 仅当发现应用子树时清理路径才要求本库存在。
 if [ -f "${0%/*}/app_tree_ownership.sh" ]; then

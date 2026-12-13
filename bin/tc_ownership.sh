@@ -2,6 +2,30 @@
 # ./bin/tc_manager.sh 持有 tc_action.lock 时调用。这里不启动后台任务、不取第二把锁。
 # IFB 为多个热点接口共享，设备名只用于定位；所有权还需核对 ifindex 和实际对象。
 
+# standalone ash 可绕过 PATH 调用内置的 tc/ip。只在要操作数据面的入口显式绑定，
+# 避免仅加载锁或标记函数的脚本也改变命令解析。工具一经选定，执行失败不得换用
+# 另一套实现继续修改。没有绝对路径时用 command，避免同名函数递归。
+tc_bind_iproute() {
+    local base="$1" candidate
+    if [ -z "${HNC_TEST_MODE:-}" ]; then
+        if [ -z "${TC_BIN:-}" ]; then
+            for candidate in "$base/bin/hnc_tc" "$base/bin/tc" /system/bin/tc /vendor/bin/tc /system/xbin/tc; do
+                [ -f "$candidate" ] && [ -x "$candidate" ] && { TC_BIN=$candidate; break; }
+            done
+        fi
+        if [ -z "${IP_BIN:-}" ]; then
+            for candidate in "$base/bin/hnc_ip" /system/bin/ip /vendor/bin/ip /system/xbin/ip; do
+                [ -f "$candidate" ] && [ -x "$candidate" ] && { IP_BIN=$candidate; break; }
+            done
+        fi
+    fi
+    [ -n "${TC_BIN:-}" ] || TC_BIN=$(command -v tc 2>/dev/null || echo tc)
+    [ -n "${IP_BIN:-}" ] || IP_BIN=$(command -v ip 2>/dev/null || echo ip)
+    case "$TC_BIN:$IP_BIN" in -*|*:-*) return 1 ;; esac
+    tc() { command "$TC_BIN" "$@"; }
+    ip() { command "$IP_BIN" "$@"; }
+}
+
 tc_valid_iface() {
     case "$1" in ''|[-.]*|*..*|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
     [ "${#1}" -le 32 ]

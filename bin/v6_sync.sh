@@ -21,6 +21,7 @@ if [ -f "${0%/*}/tc_ownership.sh" ]; then
 else
     . "$HNC_DIR/bin/tc_ownership.sh"
 fi
+tc_bind_iproute "$HNC_DIR" || exit 1
 log_error() { log "ERROR: $*"; }
 PRIO_BASE=200    # v6 u32 filter 优先级 = 200 + mark_id（占 201-299 段）
 if [ -f "$HNC_DIR/bin/hnc_constants.sh" ]; then

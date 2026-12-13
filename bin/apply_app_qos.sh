@@ -29,21 +29,13 @@ SIG="$RUN/app_qos.sig"
 LOG="$HNC_DIR/logs/app_qos.log"
 TCM="$HNC_DIR/bin/tc_manager.sh"
 
-TC_BIN=${TC_BIN:-}
-if [ -z "$TC_BIN" ]; then
-    if [ -z "${HNC_TEST_MODE:-}" ]; then
-        for _tc in "$HNC_DIR/bin/hnc_tc" "$HNC_DIR/bin/tc" /system/bin/tc /vendor/bin/tc /system/xbin/tc; do
-            [ -x "$_tc" ] && { TC_BIN="$_tc"; break; }
-        done
-    fi
-    [ -z "$TC_BIN" ] && TC_BIN=$(command -v tc 2>/dev/null || echo tc)
-fi
-tc() { "$TC_BIN" "$@"; }
 if [ -f "${0%/*}/tc_ownership.sh" ]; then
     . "${0%/*}/tc_ownership.sh"
 else
     . "$HNC_DIR/bin/tc_ownership.sh"
 fi
+
+tc_bind_iproute "$HNC_DIR" || exit 14
 
 if [ -f "${0%/*}/app_tree_ownership.sh" ]; then
     . "${0%/*}/app_tree_ownership.sh"

@@ -208,3 +208,42 @@ if [ -n "$MOCK_BIN_DIR" ]; then
     assert_mock_called "prio 205 u32 match ip6 dst 2408:1::5/128 flowid 1:5" "旧 0x800005 兼容解析为 mid=5" && test_pass
     mock_teardown
 fi
+
+# 在显式工具之外布置同名的残缺实现，模拟 standalone ash 抢先执行内置 applet。
+# 真实 applet 选择另由无网卡 GKI 来宾核对。这里仅检查工具选择和失败时的持久化边界。
+for shadow in tc ip; do
+    test_start "v6_sync: $shadow 同名命令不可用时仍用指定工具完成同步和清除"
+    mock_setup
+    seed
+    neigh_lines 2408:1::5 > "$HNC_DIR/tc-neigh6"
+    mkdir -p "$HNC_DIR/other"
+    printf '#!%s\nexit 72\n' "$HNC_TEST_SH" > "$HNC_DIR/other/$shadow"
+    chmod 0755 "$HNC_DIR/other/$shadow"
+    rc=0
+    PATH="$HNC_DIR/other:$PATH" HNC_V6_NOW=1000 v6 sync_target "$MAC5" wlan2 5 || rc=$?
+    assert_eq 0 "$rc" "同步失败" &&
+        assert_contains "$(snap5)" "2408:1::5 1000" "地址未持久化" &&
+        assert_mock_called "match ip6 dst 2408:1::5/128" "未向设备类添加地址" && {
+            rc=0
+            PATH="$HNC_DIR/other:$PATH" v6 clear "$MAC5" || rc=$?
+            assert_eq 0 "$rc" "撤销失败" &&
+                assert_mock_called "filter del dev wlan2" "未撤销设备过滤器" &&
+                assert_file_not_exists "$HNC_DIR/run/v6/$MAC5" && test_pass
+        }
+    mock_teardown
+done
+
+test_start "v6_sync: 指定的 tc 读回失败不能换用 PATH 中的工具或丢失恢复快照"
+mock_setup
+seed
+v6_state_filter wlan2 805 5
+printf '%s\n%s\n' "$HDR5" "2408:1::5 1000" > "$HNC_DIR/run/v6/$MAC5"
+before=$(snap5)
+printf '#!%s\nexit 72\n' "$HNC_TEST_SH" > "$HNC_DIR/denied-tc"
+chmod 0755 "$HNC_DIR/denied-tc"
+rc=0
+TC_BIN="$HNC_DIR/denied-tc" v6 clear "$MAC5" || rc=$?
+assert_ne 0 "$rc" "读取失败被当成清除成功" &&
+    assert_eq "$before" "$(snap5)" "清除失败后丢失快照" &&
+    assert_mock_not_called "filter del dev wlan2" "失败后不应切换程序继续删除" && test_pass
+mock_teardown
