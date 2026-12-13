@@ -180,7 +180,21 @@ func TestManualCleanup620Preserve(t *testing.T) {
 				f.write("data/rules.json", "{")
 			case "duplicatekey":
 				f.write("data/rules.json", `{"devices":{"`+cleanC+`":{},"`+cleanC+`":{}}}`)
-				rev, _ = f.get()
+				// 重名键现在在展示层就被拒绝，页面不能再得到确认凭据。
+				w := httptest.NewRecorder()
+				f.s.apiDevices(w, httptest.NewRequest("GET", "/api/devices", nil))
+				var view map[string]any
+				if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &view) != nil || view["rules_available"] != false || view["cleanup_revision"] != "" {
+					t.Fatal("损坏配置仍向页面授权清除", w.Body.String())
+				}
+				if old := f.post(rev, target, flag); old.OK || f.read("calls") != "" {
+					t.Fatal("旧页面凭据不应可用", old)
+				}
+				// 即使提供与损坏原文匹配的 64 位十六进制凭据，后端也必须独立拒绝。
+				rev = offlineRevision([]byte(f.read("data/rules.json")))
+				if len(rev) != 64 {
+					t.Fatal("未覆盖有效长度的凭据")
+				}
 			case "missing":
 				os.Remove(filepath.Join(f.dir, "data/devices.json"))
 			case "oldhelper":

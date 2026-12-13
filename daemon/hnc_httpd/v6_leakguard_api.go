@@ -42,9 +42,10 @@ import (
 
 type v6ServerState struct {
 	// 64 位原子计数严格置于 offset 0, 保证 32 位 ARM (armeabi-v7a) 8 字节对齐
-	summaryCalls     atomic.Uint64
-	featureLoopsOnce sync.Once
+	summaryCalls atomic.Uint64
+	// WaitGroup 内含 64 位原子计数，紧跟在 Uint64 后，避免依赖编译器填充。
 	featureLoopsWG   sync.WaitGroup
+	featureLoopsOnce sync.Once
 
 	leakGuard    *leakGuardEngine
 	express      *vectorExpressEngine
