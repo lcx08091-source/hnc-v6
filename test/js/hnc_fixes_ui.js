@@ -458,9 +458,11 @@ cases['policy-observation'] = function () {
 
 cases['restore-warnings'] = async function () {
   const rec = [], S = { page: 'devices' }, vault = {};
+  let gets = 0, writes = 0;
   let result = { ok: true, restored_count: 3, policy_warning: '请核对原手动速度', dataplane_reloaded: false, warnings: ['部分未同步'] };
-  const h = loadSafe(js('settings'), ['backupWarnings', 'setVaultConfirmAndRestore', 'setVaultSyncMeta'], {
-    api: { post: async () => result }, confirmSheet: async () => true, toast: (msg, tone) => rec.push([msg, tone]),
+  const h = loadSafe(js('settings'), ['backupWarnings', 'setVaultConfirmAndRestore', 'setVaultSyncMeta', 'setVaultRefresh'], {
+    api: { post: async () => { writes++; if(result instanceof Error) throw result; return result; } },
+    loadSettingsData: async () => { gets++; }, confirmSheet: async () => true, toast: (msg, tone) => rec.push([msg, tone]),
     SET_VAULT: vault, S, num: Number, esc: String, errText: e => e.message
   });
   const restore = () => h.setVaultConfirmAndRestore({ files: {}, file_count: 3, sha256: 'abcd' }, '快照');
@@ -470,6 +472,38 @@ cases['restore-warnings'] = async function () {
   assert(!(await restore()) && rec[1][1] === 'err', '缺少实际恢复数不能宣称成功');
   result = { ok: true, restored_count: 2, dataplane_reloaded: true };
   assert(await restore() && !vault.lastWarning && rec[2][0].includes('2 项'), '按实际恢复数展示，成功后移除旧告警');
+  result = Object.assign(new Error('超时'),{status:0});
+  assert(!(await restore()) && /未确认.*已重新读取/.test(vault.lastWarning) && gets===4 && writes===4, '恢复回执丢失只回读配置');
+  result = Object.assign(new Error('同步占用'),{status:409});
+  assert(!(await restore()) && /拒绝/.test(rec.at(-1)[0]) && gets===4, '明确拒绝时不声称已经恢复');
+  const actions=[], observed=[], V6={};
+  let attempt, read;
+  const rep = {complete:true,restored_at_ms:42};
+  const r = loadSafe(js('vector_v6'), ['v6RestoreSubtrees'], {
+    api:{
+      post:async (url,p)=>{actions.push(p.action);if (attempt instanceof Error) throw attempt; return attempt;},
+      get:async ()=>{actions.push('get');if (read instanceof Error) throw read; return read;}
+    }, V6_API:{nativeSubtrees:'/api/v6/native_subtrees'}, V6,
+    busyWhile:(_,p)=>p, num:v=>Number(v)||0, statusReader:()=>()=>true,
+    v6ApplyScreenshotPackSummary:p=>observed.push(p.native_subtrees.full_restores), v6RefreshActiveSubviewDom:()=>{},
+    toast:(msg,tone)=>rec.push([msg,tone]),errText:e=>e.message
+  });
+  for (const [post,get,text,ok] of [
+    [rep,rep,/已核对本次报告/,true],
+    [rep,{...rep,restored_at_ms:45},/未完整核验/],
+    [rep,{...rep,complete:false},/未完整核验/],
+    [rep,{...rep,app_limit_pending:2},/2 项应用限速待同步/],
+    [rep,{...rep,warnings:['接口有变化']},/接口有变化/],
+    [new Error('断开'),rep,/未确认/],
+    [rep,new Error('读取失败'),/回读失败/]
+  ]) {
+    actions.length=0;
+    attempt=post instanceof Error ? post : {ok:true,report:post};
+    read=get instanceof Error ? get : {ok:true,last_restore:get,counters:{full_restores:3}};
+    assert((await r.v6RestoreSubtrees())===!!ok && text.test(rec.at(-1)[0]),'重放与实际报告核对 '+text);
+    assert(!V6.restoringSubtrees && actions.join(',')==='full_restore,get','释放忙态且仅回读一次');
+  }
+  assert(observed.length===6 && observed.every(n=>n===3),'回读真实 counters.full_restores');
 };
 
 cases['shaper-capability-and-actual'] = function () {

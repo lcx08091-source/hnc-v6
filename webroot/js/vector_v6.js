@@ -5845,6 +5845,52 @@ function v6PostThermo(payload, el, msg, fromUndo) {
   });
 }
 
+// 重放回执和最近一次报告必须指向同一次操作。断连时允许刷新状态，但不再触发重放。
+function v6RestoreSubtrees(btn) {
+  if (api.repairBusy || api.syncBusy) { toast(errText(repairConflict()), 'warn'); return Promise.resolve(false); }
+  if (V6.restoringSubtrees) { toast('分流规则重放正在核验', 'warn'); return Promise.resolve(false); }
+  V6.restoringSubtrees = true;
+  var result, error, observed;
+  var task = api.post(V6_API.nativeSubtrees, { action: 'full_restore' })
+    .then(function (r) { result = r; }, function (e) { error = e; })
+    .then(function () {
+      if (error && error.status >= 400 && error.status < 500) return;
+      var accept = statusReader();
+      return api.get(V6_API.nativeSubtrees).then(function (r) {
+        if (!accept('subtreeRestoreSeq') || !r || r.ok !== true) return;
+        observed = r;
+        var ratios = r.qos_ratios || r.dynamic_qos;
+        v6ApplyScreenshotPackSummary({ native_subtrees: {
+          full_restores: r.counters ? r.counters.full_restores : r.full_restores,
+          dynamic_qos: ratios && ratios.mode && ratios.tier1_pct != null && ratios.tier2_pct != null && ratios.tier3_pct != null ? ratios : null
+        } });
+        v6RefreshActiveSubviewDom();
+      });
+    });
+  return busyWhile(btn, task).then(function () {
+    V6.restoringSubtrees = false;
+    var report = result && result.report, latest = observed && observed.last_restore;
+    if (error) {
+      toast((error.status >= 400 && error.status < 500 ? '分流规则重放被拒绝' : '分流规则重放未确认') + ' · ' + errText(error), 'err');
+    } else if (!result || result.ok !== true || !report || !(report.restored_at_ms > 0) || !latest ||
+        latest.restored_at_ms !== report.restored_at_ms || latest.complete !== true || report.complete !== true) {
+      toast('分流规则重放未完整核验，请核对最近一次报告', 'warn');
+    } else {
+      var pending = num(latest.app_limit_pending), warning = Array.isArray(latest.warnings) && latest.warnings[0] || latest.ipv6_skipped;
+      if (pending || warning) {
+        toast('分流规则已重放' + (pending ? ' · ' + pending + ' 项应用限速待同步' : '') + (warning ? ' · ' + warning : ''), 'warn');
+      } else {
+        toast('分流规则重放完成，已核对本次报告');
+        return true;
+      }
+    }
+    return false;
+  }, function (e) {
+    V6.restoringSubtrees = false;
+    toast('分流规则重放回读失败 · ' + errText(e), 'err');
+    return false;
+  });
+}
 function v6CleanBackupVer(v) {
   var s = String(v == null ? '' : v).trim();
   if (!s || /^(dev|unknown|none|-|null|undefined)$/i.test(s)) return '';
@@ -5963,34 +6009,6 @@ function v6BindEvents() {
       }
     }
   }, true);
-
-  document.addEventListener('change', function (e) {
-    var t = e.target;
-    if (t && t.id === 'v6-backup-file' && t.files && t.files[0]) {
-      var file = t.files[0];
-      var reader = new FileReader();
-      reader.onload = function () {
-        var rawText = String(reader.result || '');
-        t.value = '';
-        var parsed = null;
-        try { parsed = JSON.parse(rawText); } catch (_) {
-          toast('所选文件不是有效的备份文件', 'err');
-          return;
-        }
-        confirmSheet('确认恢复整机配置？', '将校验完整性摘要并恢复全部设备备注、限速规则与智能护航参数（当前登录状态不受影响）。', '立即恢复').then(function (ok) {
-          if (!ok) return;
-          if (api && typeof api.bumpWriteGen === 'function') api.bumpWriteGen();
-          api.post(V6_API.backup, parsed, { timeout: 12000 }).then(function (res) {
-            V6.vault.last_restored = Math.round(num(res && res.restored_count, 0));
-            if (res && res.sha256) V6.vault.last_sha256 = String(res.sha256);
-            v6LoadCockpitAll();
-            toast('已成功恢复 ' + V6.vault.last_restored + ' 项配置');
-          }).catch(function (err) { toast(errText(err), 'err'); });
-        });
-      };
-      reader.readAsText(file);
-    }
-  });
 
   document.addEventListener('input', function (e) {
     var t = e.target;
@@ -6490,21 +6508,7 @@ function v6BindEvents() {
       case 'bb-clear':
         v6BlackboxAction(act === 'bb-clear', actEl);
         break;
-      case 'subtrees-sync':
-        if (api && typeof api.bumpWriteGen === 'function') api.bumpWriteGen();
-        busyWhile(actEl, api.post(V6_API.nativeSubtrees, { action: 'full_restore' })).then(function (r) {
-          var dqos = r && (r.dynamic_qos || (r.report && r.report.qos_ratios));
-          if (dqos && typeof dqos === 'object') {
-            var nsObj = Object.assign({}, r, { dynamic_qos: dqos });
-            if (nsObj.full_restores == null && r.report && r.report.full_restores != null) nsObj.full_restores = r.report.full_restores;
-            v6ApplyScreenshotPackSummary({ native_subtrees: nsObj });
-          } else if (r && r.full_restores != null) {
-            v6ApplyScreenshotPackSummary({ native_subtrees: r });
-          }
-          v6RefreshActiveSubviewDom();
-          toast('底层分流规则已重新同步');
-        }).catch(function (e) { toast(errText(e), 'err'); });
-        break;
+      case 'subtrees-sync': v6RestoreSubtrees(actEl); break;
       case 'backup-export':
         v6ExportBackupBundle(actEl);
         break;

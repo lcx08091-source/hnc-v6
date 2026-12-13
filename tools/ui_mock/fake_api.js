@@ -3677,11 +3677,13 @@
   }
 
   var V6_SUBTREES_RESTORES = 2;
+  var mockRestoreReport = null;
   function v6SubtreesPayload() {
     var exOn = v6ExpressPayload().active;
     return {
       ok: true,
       full_restores: V6_SUBTREES_RESTORES,
+      last_restore: mockRestoreReport,
       dynamic_qos: exOn
         ? { mode: 'gaming_60_30_10', tier1_pct: 60, tier2_pct: 30, tier3_pct: 10 }
         : { mode: 'balanced_50_35_15', tier1_pct: 50, tier2_pct: 35, tier3_pct: 15 }
@@ -4447,7 +4449,8 @@
   };
   POST['/api/v6/native_subtrees'] = function () {
     V6_SUBTREES_RESTORES += 1;
-    return v6SubtreesPayload();
+    mockRestoreReport = { complete: true, restored_at_ms: Date.now(), app_limit_pending: 0 };
+    return Object.assign({ report: mockRestoreReport }, v6SubtreesPayload());
   };
   POST['/api/backup'] = function (b) {
     if (!b || typeof b !== 'object' || Array.isArray(b)) {

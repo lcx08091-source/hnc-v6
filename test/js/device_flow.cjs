@@ -647,7 +647,23 @@ async function checkSettings(page, preview) {
     const card = page.locator('[data-foldkey="' + key + '"]');
     const button = card.locator('[data-key="' + key + '"]').first();
     await button.scrollIntoViewIfNeeded();
-    if (!await card.evaluate(el => el.classList.contains('open'))) await button.tap();
+    if (!await card.evaluate(el => el.classList.contains('open'))) {
+      await button.tap();
+      // ensureAboveTabbar 在折叠动画后调整滚动位置，最大移动 320px。等卡片真正停稳后再触控。
+      await card.evaluate(el=>new Promise((resolve,reject)=>{
+        const start=performance.now(), delay=motionOn() ? themePhys().foldMs : 30;
+        let last, stable=0;
+        function frame(now) {
+          const rect=el.getBoundingClientRect(), key=rect.top+'|'+rect.bottom;
+          stable=key===last && now-start>delay ? stable+1 : 0;
+          if (stable>=3 && el.classList.contains('open')) return resolve();
+          if (now-start>4000) return reject(Error('折叠卡片尚未稳定'));
+          last=key;
+          requestAnimationFrame(frame);
+        }
+        requestAnimationFrame(frame);
+      }));
+    }
     return card;
   };
   await page.evaluate(() => go('settings'));
@@ -971,6 +987,50 @@ async function checkSettings(page, preview) {
   assert.equal(await page.evaluate(()=>S.cfg.webui_access.mode),'local_only');
   assert.deepEqual(errors,[]);
   console.log('PASS WebUI 访问模式、名单规范化、分层核验、409 分流、旧版本、断连、编辑冲突、配置损坏重建');
+
+  const bundle = JSON.stringify({files:{'rules.json':'{}'},file_count:1,sha256:'a'.repeat(64)});
+  await page.evaluate(()=>{
+    const prior = req;
+    window.restores=[];
+    window.req = function(method,path,body,opt) {
+      if (path==='/api/backup' && method==='POST') {
+        restores.push({body,seconds:opt.maxTime,ms:opt.timeout});
+        return Promise.resolve({ok:true,status:'partial',restored_count:1,warnings:['防火墙待核验'],dataplane_reloaded:false});
+      }
+      return prior(...arguments);
+    };
+  });
+  const vault = await open('scard-maint');
+  await vault.locator('[data-set-vault="import"]').tap();
+  await page.locator('#sv-paste-txt').fill(bundle);
+  await page.locator('#sv-apply-btn').tap();
+  const confirmRestore = async n=>{
+    await page.locator('#cf-ok').waitFor();
+    assert.match(await page.locator('#sheet').innerText(),/SHA256/);
+    const prior = await page.evaluate(()=>notices.length);
+    await page.locator('#cf-ok').tap();
+    await page.waitForFunction(([count,prior])=>restores.length===count && notices.length>prior && notices.at(-1)[0].includes('防火墙待核验') && !api.syncBusy,[n,prior]);
+    assert.equal((await notice())[1],'warn');
+    assert.match(await vault.innerText(),/防火墙待核验/);
+  };
+  await confirmRestore(1);
+  const cockpit = await open('scard-v6');
+  const pick = cockpit.locator('[data-v6-act="backup-import-pick"]');
+  const choose = async content=>{
+    const picker = page.waitForEvent('filechooser');
+    await pick.tap();
+    await (await picker).setFiles({name:'hnc-test.json',mimeType:'application/json',buffer:Buffer.from(content)});
+  };
+  await choose('{"files":{}}');
+  await page.waitForFunction(()=>notices.at(-1)[0].includes('缺少 SHA256'));
+  assert.equal(await page.evaluate(()=>restores.length),1);
+  await choose(bundle); await confirmRestore(2);
+  const saved = await page.evaluate(()=>restores);
+  assert.equal(saved.length,2);
+  assert.deepEqual(saved[0],{body:JSON.parse(bundle),seconds:245,ms:250000});
+  assert.deepEqual(saved[0],saved[1]);
+  assert.deepEqual(errors,[]);
+  console.log('PASS 设置与护航导入共用摘要校验、手动确认、恢复回读及部分警告');
 }
 
 async function main() {
