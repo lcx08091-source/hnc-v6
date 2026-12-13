@@ -460,10 +460,7 @@ func pokeDPIDStudio(hncDir string, waitMax time.Duration) bool {
 	}
 	defer studioPokeMu.Unlock()
 	poke := filepath.Join(hncDir, "run", "self_studio.poke")
-	if _, err := studioFlagExists(poke); err != nil {
-		return false
-	}
-	if err := discoverWriteAtomic(poke, []byte("1\n")); err != nil {
+	if err := output.UpdateStudioPoke(poke, nil, func() error { return discoverWriteAtomic(poke, []byte("1\n")) }); err != nil {
 		return false
 	}
 	if !output.ControlFlagEnabled(filepath.Join(hncDir, "run", "dpid.pid")) {
@@ -1023,7 +1020,11 @@ func purgeDynamicVPNConduitSamplesChecked(hncDir string) (int, error) {
 		return 0, nil
 	}
 	removed := 0
-	for _, path := range selfStudioLabelSampleFiles(hncDir) {
+	files, err := selfStudioLabelSampleFiles(hncDir)
+	if err != nil {
+		return 0, err
+	}
+	for _, path := range files {
 		n, err := purgeLabelFile(path, uids, pkgs)
 		if err != nil {
 			return removed, fmt.Errorf("清洗样本 %s: %w", filepath.Base(path), err)
