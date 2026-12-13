@@ -682,6 +682,9 @@ func (c *limitCtl) savePoliciesLocked() error {
 	if c.fileIssue != "" {
 		return fmt.Errorf("%s", c.fileIssue)
 	}
+	if err := checkConfigWriteTarget(c.hncDir); err != nil {
+		return err
+	}
 	return writeJSONAtomic(c.policyPath(), policyFile{Version: 1, Devices: c.policies})
 }
 
@@ -691,6 +694,9 @@ func (c *limitCtl) saveStateLocked(now time.Time, force bool) error {
 	}
 	if !force && !c.dirty && !(c.usageDirty && now.Sub(c.savedAt) >= limitStatePersist) {
 		return nil
+	}
+	if err := checkConfigWriteTarget(c.hncDir); err != nil {
+		return err
 	}
 	persistedDevs := make(map[string]*ctlDevState, len(c.st.Devices))
 	for mac, s := range c.st.Devices {
@@ -875,11 +881,17 @@ func readBillingSnapshot(hncDir string, cache *jsonFileCache, previous string) b
 	return b
 }
 
-func (c *limitCtl) readBillingDay() int {
+func (c *limitCtl) billingSource() string {
+	if c == nil {
+		return ""
+	}
 	c.mu.Lock()
-	previous := c.st.BillingSource
-	c.mu.Unlock()
-	return readBillingSnapshot(c.hncDir, c.jsonCache, previous).day
+	defer c.mu.Unlock()
+	return c.st.BillingSource
+}
+
+func (c *limitCtl) readBillingDay() int {
+	return readBillingSnapshot(c.hncDir, c.jsonCache, c.billingSource()).day
 }
 
 func (c *limitCtl) hasActivePolicyOrOverrideLocked() bool {
