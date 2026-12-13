@@ -14,7 +14,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -39,6 +42,7 @@ var macAliasMu sync.Mutex
 
 var macAliasCache struct {
 	path  string
+	info  os.FileInfo
 	mtime time.Time
 	size  int64
 	m     map[string]string
@@ -54,24 +58,26 @@ func cloneAliasMap(src map[string]string) map[string]string {
 
 func loadMACAliasesLocked(hncDir string) map[string]string {
 	path := macAliasesPath(hncDir)
-	st, err := os.Stat(path)
-	if err != nil {
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() {
 		macAliasCache.path, macAliasCache.m = path, map[string]string{}
 		macAliasCache.mtime, macAliasCache.size = time.Time{}, -1
 		return macAliasCache.m
 	}
 	if macAliasCache.path == path && macAliasCache.m != nil &&
-		st.ModTime().Equal(macAliasCache.mtime) && st.Size() == macAliasCache.size {
+		os.SameFile(st, macAliasCache.info) && st.ModTime().Equal(macAliasCache.mtime) && st.Size() == macAliasCache.size {
 		return macAliasCache.m
 	}
 	m := readMACAliasesFile(path)
 	macAliasCache.path, macAliasCache.m = path, m
 	macAliasCache.mtime, macAliasCache.size = st.ModTime(), st.Size()
+	macAliasCache.info = st
 	return m
 }
 
 func invalidateMACAliasCacheLocked() {
 	macAliasCache.path = ""
+	macAliasCache.info = nil
 	macAliasCache.mtime = time.Time{}
 	macAliasCache.size = 0
 	macAliasCache.m = nil
@@ -102,34 +108,66 @@ func loadMACAliasesWithTsSnapshot(hncDir string) (map[string]string, map[string]
 }
 
 func readMACAliasesWithTs(path string) (map[string]string, map[string]int64) {
-	out := map[string]string{}
-	tsMap := map[string]int64{}
-	b, err := os.ReadFile(path)
+	m, ts, err := readAliasTable(path)
 	if err != nil {
-		return out, tsMap
+		return map[string]string{}, map[string]int64{}
+	}
+	return m, ts
+}
+
+// 合并、拆分和自动裁剪必须区分旧版无时间戳的合法记录、文件不存在及损坏。
+// 只读统计保留原有空表降级；任何变更或管理界面都不能凭空表改写历史。
+func readAliasTable(path string) (map[string]string, map[string]int64, error) {
+	m := map[string]string{}
+	times := map[string]int64{}
+	b, _, err := readBackupRegular(path, v6BackupMaxSingleFile)
+	if os.IsNotExist(err) {
+		return m, times, nil
+	}
+	if err != nil {
+		return nil, nil, err
 	}
 	var raw map[string]string
-	if json.Unmarshal(b, &raw) != nil {
-		return out, tsMap
+	if json.Unmarshal(b, &raw) != nil || raw == nil {
+		return nil, nil, errors.New("mac_aliases.json 格式损坏")
 	}
 	for k, v := range raw {
-		ks := strings.ToLower(strings.TrimSpace(k))
-		vs := strings.TrimSpace(v)
-		if strings.HasPrefix(ks, macAliasTsPrefix) {
-			mac := strings.TrimPrefix(ks, macAliasTsPrefix)
-			if validMAC(mac) {
-				if ts, err := strconv.ParseInt(vs, 10, 64); err == nil && ts > 0 {
-					tsMap[mac] = ts
-				}
+		key := strings.ToLower(strings.TrimSpace(k))
+		val := strings.ToLower(strings.TrimSpace(v))
+		if strings.HasPrefix(key, macAliasTsPrefix) {
+			mac := strings.TrimPrefix(key, macAliasTsPrefix)
+			ts, err := strconv.ParseInt(val, 10, 64)
+			if !validMAC(mac) || err != nil || ts < 0 || times[mac] != 0 {
+				return nil, nil, errors.New("mac_aliases.json 时间戳无效")
 			}
+			times[mac] = ts
 			continue
 		}
-		vs = strings.ToLower(vs)
-		if validMAC(ks) && validMAC(vs) && ks != vs {
-			out[ks] = vs
+		if !validMAC(key) || !validMAC(val) || key == val || m[key] != "" {
+			return nil, nil, errors.New("mac_aliases.json 设备映射无效")
+		}
+		m[key] = val
+	}
+	for from := range m {
+		k := from
+		for i := 0; m[k] != ""; i++ {
+			if i >= 8 {
+				return nil, nil, errors.New("mac_aliases.json 设备映射循环或超长")
+			}
+			k = m[k]
 		}
 	}
-	return out, tsMap
+	return m, times, nil
+}
+
+func checkedAliases(dir string, now int64) (map[string]string, map[string]int64, error) {
+	macAliasMu.Lock()
+	defer macAliasMu.Unlock()
+	aliases, ts, err := readAliasTable(macAliasesPath(dir))
+	if err == nil {
+		pruneMACAliasesMap(aliases, ts, now)
+	}
+	return aliases, ts, err
 }
 
 // pruneMACAliasesMap 按 90 天 TTL 与 1024 条容量上限裁剪别名表(原地修改 m 与 tsMap), 返回是否有变动。
@@ -195,7 +233,10 @@ func saveMACAliasesAt(hncDir string, m map[string]string, now int64, customTs ma
 
 func saveMACAliasesAtLocked(hncDir string, m map[string]string, now int64, customTs map[string]int64) error {
 	path := macAliasesPath(hncDir)
-	prevM, prevTs := readMACAliasesWithTs(path)
+	prevM, prevTs, err := readAliasTable(path)
+	if err != nil {
+		return err
+	}
 	clean := map[string]string{}
 	tsOut := map[string]int64{}
 	for k, v := range m {
@@ -224,9 +265,19 @@ func saveMACAliasesAtLocked(hncDir string, m map[string]string, now int64, custo
 	if err != nil {
 		return err
 	}
-	err = discoverWriteAtomic(path, b)
+	err = writeFileAtomicWithPerm(path, b, 0600)
 	invalidateMACAliasCacheLocked()
-	return err
+	if err != nil {
+		return err
+	}
+	got, _, err := readBackupRegular(path, v6BackupMaxSingleFile)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(got, b) {
+		return errors.New("mac_aliases.json 写入后不一致")
+	}
+	return nil
 }
 
 // commitMACAliasStep 在叶子锁 macAliasMu 内原子完成快照采集、别名链压平登记与写盘提交。
@@ -234,30 +285,50 @@ func commitMACAliasStep(hncDir, from, to string, now int64) (fileSnap, error) {
 	macAliasMu.Lock()
 	defer macAliasMu.Unlock()
 	path := macAliasesPath(hncDir)
-	snap := snapFile(path)
-	m := cloneAliasMap(loadMACAliasesLocked(hncDir))
+	m, ts, err := readAliasTable(path)
+	if err != nil {
+		return fileSnap{}, err
+	}
+	pruneMACAliasesMap(m, ts, now)
+	if m[from] != "" || m[to] != "" {
+		return fileSnap{}, fmt.Errorf("设备 %s 或 %s 已处于合并状态", from, to)
+	}
+	snap, err := mergeSnapshot(path)
+	if err != nil {
+		return fileSnap{}, err
+	}
 	addMACAlias(m, from, to)
 	if err := saveMACAliasesAtLocked(hncDir, m, now, nil); err != nil {
 		return snap, err
+	}
+	current, _, err := readAliasTable(path)
+	if err != nil || current[from] != to {
+		return snap, errors.New("合并后的别名未保留")
 	}
 	return snap, nil
 }
 
 // undoMACAliasStep 在叶子锁 macAliasMu 内原子恢复快照并使缓存失效。
-func undoMACAliasStep(snap fileSnap) {
+func undoMACAliasStep(snap fileSnap) error {
 	macAliasMu.Lock()
 	defer macAliasMu.Unlock()
 	if snap.path != "" {
-		_ = snap.restore()
+		err := snap.restore()
 		invalidateMACAliasCacheLocked()
+		return err
 	}
+	return nil
 }
 
 // removeMACAliasFrom 在叶子锁 macAliasMu 内原子删除指定旧 MAC 别名绑定并写盘。
 func removeMACAliasFrom(hncDir, from string, now int64) error {
 	macAliasMu.Lock()
 	defer macAliasMu.Unlock()
-	m := cloneAliasMap(loadMACAliasesLocked(hncDir))
+	m, ts, err := readAliasTable(macAliasesPath(hncDir))
+	if err != nil {
+		return err
+	}
+	pruneMACAliasesMap(m, ts, now)
 	delete(m, from)
 	return saveMACAliasesAtLocked(hncDir, m, now, nil)
 }
@@ -326,4 +397,27 @@ func macAliasResolver(hncDir string) func(string) string {
 		return strings.ToLower
 	}
 	return func(m string) string { return resolveMACAlias(al, m) }
+}
+
+// 恢复这一次压平的入边。迁移之后被单独解绑或更改的记录保持原状。
+func releaseMergedAlias(dir, from, to string, arch *macMergeArchive, now int64) error {
+	macAliasMu.Lock()
+	defer macAliasMu.Unlock()
+	m, ts, err := readAliasTable(macAliasesPath(dir))
+	if err != nil {
+		return err
+	}
+	pruneMACAliasesMap(m, ts, now)
+	if resolveMACAlias(m, from) != to {
+		return errors.New("设备绑定已发生变化")
+	}
+	delete(m, from)
+	if arch != nil {
+		for _, old := range arch.RedirectedAliases {
+			if m[old] == to {
+				m[old] = from
+			}
+		}
+	}
+	return saveMACAliasesAtLocked(dir, m, now, ts)
 }
