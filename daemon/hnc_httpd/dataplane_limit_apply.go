@@ -76,22 +76,25 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		return res
 	}
 	locked := true
-	defer func() {
+	finish := func() {
+		if !locked {
+			return
+		}
 		if res.PendingRepair {
 			if err := markLimitRepair(dir); err != nil {
 				res.CompensateErr += fmt.Sprintf(" 写入恢复标记失败: %v", err)
 			}
 		}
-		if locked {
-			unlock()
-		}
-	}()
+		locked = false
+		unlock()
+	}
+	defer finish()
 
 	iface := readHotspotIfaceName(dir)
 	ip, online, liveErr := currentLimitClient(dir, iface, mac)
 	if liveErr != nil && !write.enabled {
 		// 尚未下发任何操作，不能误报回滚失败，也不应走脚本二次变更。
-		res.SnapshotUnavailable = true
+		res.Precondition = limitSnapshotConflict().Detail
 		res.Cause = liveErr.Error()
 		return res
 	}
@@ -224,6 +227,14 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		}
 	}
 
+	ticket, err := beginLimitRepair(dir, mac, mid)
+	if err == nil {
+		err = ticket.canRetry(iface, idx, ifb, mid)
+	}
+	if err != nil {
+		res.Precondition = "未更改限速，无法建立恢复记录: " + err.Error()
+		return res
+	}
 	fail := func(step string, cause error) limitNativeResult {
 		res.mark(step, actionStepFailed)
 		res.Cause = step + ": " + cause.Error()
@@ -243,6 +254,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		if errors.Is(cause, errLimitChanged) {
 			res.PendingRepair = true
 		}
+		ticket.complete(&res)
 		return res
 	}
 
@@ -307,8 +319,8 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 	if !write.enabled {
 		res.Detail = "limit cleared"
 	}
-	locked = false
-	unlock()
+	ticket.complete(&res)
+	finish()
 	if write.enabled && validStrictIPv4(ip) {
 		ensureNativeIPv4StatsRule(resolveIptablesRestoreBin("iptables"), ip)
 	}

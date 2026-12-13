@@ -874,7 +874,7 @@ func actionSetLimit(hncDir string, p map[string]string, policy bool, expected ma
 		switch {
 		case res.OK:
 			return ruleSetOKResp(res.Detail, wantDown, wantUp, upBlocked)
-		case res.PendingRepair || res.Busy || res.SnapshotUnavailable:
+		case res.PendingRepair || res.Busy || res.Precondition != "":
 			return nativeLimitFailure(res)
 		}
 	}
@@ -929,7 +929,7 @@ func actionRuleClear(hncDir string, p map[string]string) actionResp {
 				res.mark(limitStepUp, actionStepVerified)
 			}
 			return actionResp{OK: true, Status: actionStatusApplied, Detail: res.Detail, Steps: res.Steps}
-		case res.PendingRepair || res.Busy || res.SnapshotUnavailable:
+		case res.PendingRepair || res.Busy || res.Precondition != "":
 			return nativeLimitFailure(res)
 		}
 	}
