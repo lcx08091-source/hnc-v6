@@ -507,6 +507,27 @@ cases['restore-warnings'] = async function () {
 };
 
 cases['shaper-capability-and-actual'] = function () {
+  const ifaceState={multiIface:{}};
+  let clock=100;
+  const iface=loadSafe(js('vector_v6'),['v6ApplyMultiIfaceData','v6MultiIfaceReading'],{
+    V6:ifaceState,freshNetworkSample:t=>t>0 && clock>=t && clock-t<=15,fmtClockTs:t=>'T'+t
+  });
+  const report={shape_targets:['ap0'],managed_downstreams:[{iface:'ap0'}],primary_downstream:'ap0',updated_at:100,
+    tun0_guard:{vpn_active:true,ip_rules_known:true,loop_risk_detected:false,low16_mark_safe:true}};
+  const read=(r,cache=false)=>{
+    iface.v6ApplyMultiIfaceData(r,cache);
+    return iface.v6MultiIfaceReading(ifaceState.multiIface);
+  };
+  assert(/上次探测 T100/.test(read(report,true).targets) && !ifaceState.multiIface.probed,'聚合结果只能当作历史');
+  assert(read({ok:true,snapshot:report}).cls==='b-ok','本轮有证据时才给出明确的检查结果');
+  assert(read({...report,tun0_guard:{...report.tun0_guard,ip_rules_known:false}}).cls==='b-warn','VPN 与下游同时活动而无法读策略时不宣称安全');
+  assert(read({...report,tun0_guard:{...report.tun0_guard,loop_risk_detected:true}}).cls==='b-bad','明确的防环风险不能被默认值掩盖');
+  assert(/暂无整形目标/.test(read({...report,shape_targets:[],managed_downstreams:[]}).targets) && !ifaceState.multiIface.primary_downstream,'确认无目标时清空旧接口');
+  assert(!read({...report,shape_targets:null,managed_downstreams:null}).current && !ifaceState.multiIface.primary_downstream,'未知时不沿用旧整形目标');
+  assert(!read(report,true).current && ifaceState.multiIface.shape_targets===null,'聚合缓存不得覆盖失败结果');
+  read(report);clock+=16;
+  assert(!iface.v6MultiIfaceReading(ifaceState.multiIface).current,'探测结果过期后不继续展示正常');
+  assert(!read(null).current && !read({...report,updated_at:118},true).current,'读取失败后不能用缓存替代现场探测');
   const S = {};
   const h = load(js('core'), ['applyShaperObservation'], { S });
   let now = 100;

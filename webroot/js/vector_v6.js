@@ -413,17 +413,7 @@ var V6 = {
     up_mbps: 0,
     sources: []
   },
-  multiIface: {
-    primary_downstream: '',
-    shape_targets: [],
-    dual_band_or_mlo: false,
-    usb_tether_active: false,
-    lan_fastlane_class: '1:fffe',
-    lan_fastlane_gbps: 2.5,
-    tun0_vpn_active: false,
-    tun0_loop_risk: false,
-    low16_mark_safe: true
-  },
+  multiIface: { shape_targets: null, primary_downstream: '', updated_at: 0, probed: false },
   subtrees: {
     qos_mode: 'balanced_50_35_15',
     tier1_pct: 50,
@@ -1619,28 +1609,58 @@ function v6ActiveLimiterInfo() {
 }
 window.v6ActiveLimiterInfo = v6ActiveLimiterInfo;
 
-function v6ApplyMultiIfaceData(r) {
-  if (!r || typeof r !== 'object') return;
-  var src = (r.snapshot && typeof r.snapshot === 'object') ? r.snapshot : r;
-  if (src.primary_downstream != null) V6.multiIface.primary_downstream = String(src.primary_downstream || '');
-  if (Array.isArray(src.shape_targets)) V6.multiIface.shape_targets = src.shape_targets.map(String);
-  if (typeof src.dual_band_or_mlo === 'boolean') V6.multiIface.dual_band_or_mlo = src.dual_band_or_mlo;
-  if (typeof src.usb_tether_active === 'boolean') V6.multiIface.usb_tether_active = src.usb_tether_active;
-  if (src.lan_fastlane_class != null) V6.multiIface.lan_fastlane_class = String(src.lan_fastlane_class);
-  if (src.lan_fastlane_gbps != null) V6.multiIface.lan_fastlane_gbps = num(src.lan_fastlane_gbps, 2.5);
-  var tg = (src.tun0_guard && typeof src.tun0_guard === 'object') ? src.tun0_guard : ((r.tun0_guard && typeof r.tun0_guard === 'object') ? r.tun0_guard : src);
-  var vpnActive = typeof tg.vpn_active === 'boolean' ? tg.vpn_active : (typeof src.tun0_vpn_active === 'boolean' ? src.tun0_vpn_active : (typeof r.tun0_vpn_active === 'boolean' ? r.tun0_vpn_active : null));
-  if (vpnActive !== null) V6.multiIface.tun0_vpn_active = vpnActive;
-  var loopRisk = typeof tg.loop_risk_detected === 'boolean' ? tg.loop_risk_detected : (typeof src.tun0_loop_risk === 'boolean' ? src.tun0_loop_risk : (typeof r.tun0_loop_risk === 'boolean' ? r.tun0_loop_risk : null));
-  if (loopRisk !== null) V6.multiIface.tun0_loop_risk = loopRisk;
-  var low16Safe = typeof tg.low16_mark_safe === 'boolean' ? tg.low16_mark_safe : (typeof src.low16_mark_safe === 'boolean' ? src.low16_mark_safe : null);
-  if (low16Safe !== null) V6.multiIface.low16_mark_safe = low16Safe;
+function v6ApplyMultiIfaceData(r, historical) {
+  var prev = V6.multiIface || {};
+  var src = r && r.ok !== false && typeof r === 'object' ? (r.snapshot || r) : {};
+  var at = Number.isFinite(src.updated_at) && src.updated_at > 0 ? src.updated_at : 0;
+  // 聚合状态使用缓存，只有进页首次直接探测前才可用作上次记录。
+  if (historical && (prev.probed || (prev.updated_at && at && at < prev.updated_at))) return;
+  var targets = Array.isArray(src.shape_targets) && src.managed_downstreams !== null &&
+    src.shape_targets.every(function (n) { return typeof n === 'string' && !!n; }) ? src.shape_targets.slice() : null;
+  var tg = src.tun0_guard || (r && r.tun0_guard) || {};
+  var flag = function (a, b) { return typeof a === 'boolean' ? a : typeof b === 'boolean' ? b : null; };
+  V6.multiIface = {
+    probed: !historical, updated_at: at,
+    shape_targets: targets,
+    primary_downstream: targets && targets[0] || '',
+    dual_band_or_mlo: !!(targets && targets.length && src.dual_band_or_mlo),
+    usb_tether_active: !!(targets && targets.length && src.usb_tether_active),
+    lan_fastlane_gbps: Number.isFinite(src.lan_fastlane_gbps) && src.lan_fastlane_gbps > 0 ? src.lan_fastlane_gbps : null,
+    tun0_vpn_active: flag(tg.vpn_active, src.tun0_vpn_active),
+    tun0_loop_risk: flag(tg.loop_risk_detected, src.tun0_loop_risk),
+    low16_mark_safe: flag(tg.low16_mark_safe, src.low16_mark_safe),
+    ip_rules_known: tg.ip_rules_known === true
+  };
+}
+function v6MultiIfaceReading(mi) {
+  var targets = mi.shape_targets;
+  var view = { current: false, targets: '整形接口未核验', summary: '接口待核验', vpn: '未核验', cls: 'b-warn' };
+  if (!Array.isArray(targets)) return view;
+  var text = targets.length ? '整形目标 · ' + targets.join(' + ') : '暂无整形目标';
+  if (!mi.probed || !freshNetworkSample(mi.updated_at)) {
+    view.targets = '上次探测' + (mi.updated_at ? ' ' + fmtClockTs(mi.updated_at) : '') + ' · ' + text;
+    return view;
+  }
+  view.current = true;
+  view.targets = text;
+  if (mi.tun0_loop_risk === true || mi.low16_mark_safe === false) {
+    view.summary = '存在环路风险'; view.vpn = '检测到风险'; view.cls = 'b-bad';
+  } else if (!targets.length) {
+    view.summary = '暂无整形目标'; view.vpn = '待接入下游';
+  } else if (mi.tun0_vpn_active === false) {
+    view.summary = '接口已探测'; view.vpn = '未检测到 VPN'; view.cls = 'b-acc';
+  } else if (mi.tun0_vpn_active === true && mi.ip_rules_known && mi.low16_mark_safe === true && mi.tun0_loop_risk === false) {
+    view.summary = '接口已探测'; view.vpn = '本次未发现环路风险'; view.cls = 'b-ok';
+  } else {
+    view.summary = '防环待核验';
+  }
+  return view;
 }
 
 function v6ApplyScreenshotPackSummary(pk) {
   if (!pk || typeof pk !== 'object') return;
   if (pk.blackbox) v6ApplyBlackboxData(pk.blackbox);
-  if (pk.multi_iface) v6ApplyMultiIfaceData(pk.multi_iface);
+  if (Object.prototype.hasOwnProperty.call(pk, 'multi_iface')) v6ApplyMultiIfaceData(pk.multi_iface, true);
   if (pk.native_subtrees && typeof pk.native_subtrees === 'object') {
     var ns = pk.native_subtrees;
     if (ns.full_restores != null) V6.subtrees.full_restores = Math.max(0, Math.round(num(ns.full_restores)));
@@ -1775,7 +1795,7 @@ function v6LoadCockpitAll() {
     api.get(V6_API.thermo, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; V6.apiSupported.v6 = true; v6ApplyThermoData(r, false); }).catch(function () {}),
     api.get(V6_API.scalpelFlows, { scope: 'all', limit: 120 }, { timeout: 7000 }).then(function (r) { if (isStale()) return; v6ApplyScalpelData(r, false); }).catch(function () { if (!isStale() && V6.scalpel) V6.scalpel.readable = false; }),
     api.get(V6_API.blackbox, { limit: 12, incidents_only: '1' }, { timeout: 7000 }).then(function (r) { if (isStale()) return; v6ApplyBlackboxData(r); }).catch(function () {}),
-    api.get(V6_API.multiIface, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; v6ApplyMultiIfaceData(r); }).catch(function () {})
+    api.get(V6_API.multiIface, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; v6ApplyMultiIfaceData(r); }, function () { if (!isStale()) v6ApplyMultiIfaceData(null); })
   ]).then(function () {
     if (isStale()) return;
     V6.loaded = true;
@@ -4455,7 +4475,7 @@ function v6RenderBlackboxCardHtml() {
     '</div>';
   }).join('') + '</div>') : '<div class="lgd-summary-line"><span style="display:inline-flex;align-items:center;gap:7px"><span class="v6-dot ok"></span><span>当前列表没有卡顿记录，采样不足时也可能为空</span></span></div>';
 
-  var ifacesTxt = mi.shape_targets && mi.shape_targets.length ? mi.shape_targets.join(' + ') : (mi.primary_downstream || '自动跟随热点接口');
+  var interfaces = v6MultiIfaceReading(mi);
   var jitter = v6CurrentJitter(bb);
   var rttKpiHtml = jitter == null
     ? '<div class="v6-kpi"><span>上游抖动</span><b style="font-size:13px;color:var(--text-3);font-weight:650">等待连续样本</b></div>'
@@ -4479,14 +4499,14 @@ function v6RenderBlackboxCardHtml() {
       latestVerdictBoxHtml +
       incHtml +
       '<details class="v6-adv-fold" data-v6-fold="bbNet"' + (V6.advOpen.bbNet ? ' open' : '') + '>' +
-        '<summary><span>多网接口与代理防环详情</span><span class="v6-adv-r"><span>' + (mi.tun0_loop_risk ? '存在环路风险' : '接口正常') + '</span><span class="v6-adv-chev">' + v6Svg('chev') + '</span></span></summary>' +
+        '<summary><span>多网接口与代理防环详情</span><span class="v6-adv-r"><span>' + interfaces.summary + '</span><span class="v6-adv-chev">' + v6Svg('chev') + '</span></span></summary>' +
         '<div class="v6-adv-body">' +
           '<div class="v6-thermo-flags">' +
-            '<span class="v6-mono-badge b-ok"><span class="v6-dot ok"></span>接管接口：' + escapeHtml(ifacesTxt) + '</span>' +
-            '<span class="v6-mono-badge b-acc">局域网互传直通 ' + num(mi.lan_fastlane_gbps, 2.5) + ' Gbps</span>' +
-            '<span class="v6-mono-badge ' + (mi.tun0_loop_risk ? 'b-bad' : 'b-ok') + '">本机 VPN 防环：' + (mi.tun0_loop_risk ? '检测到冲突' : '安全隔离') + '</span>' +
-            (mi.dual_band_or_mlo ? '<span class="v6-mono-badge b-ok">双频 / Wi-Fi 7 协同</span>' : '') +
-            (mi.usb_tether_active ? '<span class="v6-mono-badge b-acc">USB 共享已并入</span>' : '') +
+            '<span class="v6-mono-badge ' + (interfaces.current ? 'b-acc' : 'b-warn') + '">' + escapeHtml(interfaces.targets) + '</span>' +
+            (interfaces.current && mi.primary_downstream && mi.lan_fastlane_gbps ? '<span class="v6-mono-badge b-acc">局域网互传目标 ' + mi.lan_fastlane_gbps + ' Gbps</span>' : '') +
+            '<span class="v6-mono-badge ' + interfaces.cls + '">本机 VPN 防环 · ' + interfaces.vpn + '</span>' +
+            (interfaces.current && mi.dual_band_or_mlo ? '<span class="v6-mono-badge b-acc">双频或多链路</span>' : '') +
+            (interfaces.current && mi.usb_tether_active ? '<span class="v6-mono-badge b-acc">检测到 USB 共享</span>' : '') +
           '</div>' +
           '<div style="display:flex;justify-content:flex-end">' +
             '<button type="button" class="v6-mini-btn press" data-v6-act="subtrees-sync">重新同步底层分流规则</button>' +
