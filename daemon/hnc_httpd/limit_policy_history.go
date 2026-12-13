@@ -154,15 +154,15 @@ func historySources(aliases map[string]string) map[string]string {
 	return tags
 }
 
-// 老版本可能没有持久化历史下限。仅在同周期有超额回执、当前规则仍与
+// 老版本可能没有持久化历史下限，切换时区后也可能暂时无法核实同名日期的用量。仅在同周期有超额回执、当前规则仍与
 // 那次配额目标完全相同，且有历史读取故障时，暂保留已执行的约束。
 // 不由坏行新建封锁，不重发告警，不影响清除、跨期和明确的手动变更。
-func keepConfirmedQuota(s *ctlDevState, q *quotaPolicy, dayKey, monthKey string, dayIssue bool, now time.Time) bool {
+func keepConfirmedQuota(s *ctlDevState, q *quotaPolicy, dayKey, monthKey string, dayMissing, monthMissing bool, now time.Time) bool {
 	if !s.Adopted || s.Applying != nil || s.LastDesired != s.LastObserved || s.LastObserved == s.Base {
 		return false
 	}
-	daily := dayIssue && q.DailyGB > 0 && s.AlertedDay == dayKey && s.Usage.HistDay == 0
-	monthly := q.MonthlyGB > 0 && s.AlertedMonth == monthKey && s.Usage.HistMonthRx == 0 && s.Usage.HistMonthTx == 0
+	daily := dayMissing && q.DailyGB > 0 && s.AlertedDay == dayKey
+	monthly := monthMissing && q.MonthlyGB > 0 && s.AlertedMonth == monthKey
 	if !daily && !monthly {
 		return false
 	}

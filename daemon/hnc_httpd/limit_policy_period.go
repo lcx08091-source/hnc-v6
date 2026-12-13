@@ -76,7 +76,6 @@ func quotaNotifyWorker() {
 // 使已用配额回退。撤销设备合并时必须重新按归属计算，不能沿用原合计。
 // 调用方持有 mu。
 func (c *limitCtl) refreshHistoryLocked(now, ds, ms time.Time, dayKey, monKey string, want bool) {
-	key := dayKey + "|" + monKey
 	var aliases map[string]string
 	aliasFailed := false
 	if want {
@@ -89,14 +88,17 @@ func (c *limitCtl) refreshHistoryLocked(now, ds, ms time.Time, dayKey, monKey st
 		}
 	}
 	every := limitHistEvery
-	if c.histIssue != "" {
+	// 窗口变短后可能长期没有新流量，不因此加速全月扫描。
+	if c.histIssue != "" && c.histIssue != unverifiedPeriod {
 		every = time.Minute
 	}
-	refresh := c.histKey != key || now.Sub(c.histAt) >= every || now.Before(c.histAt)
+	refresh := c.histDayStart != ds.Unix() || c.histMonStart != ms.Unix() ||
+		now.Sub(c.histAt) >= every || now.Before(c.histAt)
 	if !refresh && (!want || c.histMonKey == monKey && maps.Equal(aliases, c.histAliases) && aliasFailed == (c.histIssue == "aliases_unavailable")) {
 		return
 	}
-	c.histKey, c.histAt, c.histAliases = key, now, aliases
+	c.histDayStart, c.histMonStart = ds.Unix(), ms.Unix()
+	c.histAt, c.histAliases = now, aliases
 	c.histRevision++
 	if !want {
 		c.histDay, c.histMon, c.histMonSplit, c.histOldest, c.histMonKey = nil, nil, nil, 0, ""
@@ -129,18 +131,12 @@ func (c *limitCtl) refreshHistoryLocked(now, ds, ms time.Time, dayKey, monKey st
 		tag := tags[mac]
 		if !aliasFailed && (u.HistSources != tag || resolveMACAlias(aliases, mac) != mac) {
 			u.HistDay, u.HistMonthRx, u.HistMonthTx = 0, 0, 0
+			u.HistDayStart, u.HistMonthStart = 0, 0
 			u.HistSources = tag
 		}
-		if total := c.histDay[mac]; total > u.HistDay {
-			u.HistDay = total
-		} else if total < u.HistDay {
-			c.histDay[mac] = u.HistDay
-		}
-		split := c.histMonSplit[mac]
-		if split.RX+split.TX > u.HistMonthRx+u.HistMonthTx {
-			u.HistMonthRx, u.HistMonthTx = split.RX, split.TX
-		} else if split.RX+split.TX < u.HistMonthRx+u.HistMonthTx {
-			c.histMonSplit[mac] = rxTxPair{u.HistMonthRx, u.HistMonthTx}
+		u.mergePeriodHistory(history, mac, c.histDayStart, c.histMonStart)
+		if u.monthFloorOutside(c.histMonStart) && c.histIssue == "" {
+			c.histIssue = unverifiedPeriod
 		}
 		if prev != *u {
 			c.usageDirty = true
@@ -150,4 +146,58 @@ func (c *limitCtl) refreshHistoryLocked(now, ds, ms time.Time, dayKey, monKey st
 	for mac, v := range c.histMonSplit {
 		c.histMon[mac] = v.RX + v.TX
 	}
+}
+
+// 旧状态只保留日期标签，无法追溯当时的时区。首次见到同名日期时保留
+// 已确认的下限，并从本次起使用本地账期的真实起点核实来源。
+func (u *usageAcc) bindHistoryStarts(day, month int64) {
+	if u.HistDay != 0 && u.HistDayStart == 0 {
+		u.HistDayStart = day
+	}
+	if (u.HistMonthRx != 0 || u.HistMonthTx != 0) && u.HistMonthStart == 0 {
+		u.HistMonthStart = month
+	}
+}
+
+const unverifiedPeriod = "period_unverified"
+
+// 起点提前时，新窗口包含旧窗口。已核实的旧量仍是可信下限；
+// 只有起点推后才可能带入本期以外的记录。调用前已核对日期标签。
+func (u *usageAcc) dayFloorOutside(day int64) bool {
+	return u.HistDayStart != 0 && u.HistDayStart < day && u.HistDay != 0
+}
+
+func (u *usageAcc) monthFloorOutside(month int64) bool {
+	return u.HistMonthStart != 0 && u.HistMonthStart < month && (u.HistMonthRx != 0 || u.HistMonthTx != 0)
+}
+
+func (c *limitCtl) historyMonthCurrent(key string, start time.Time) bool {
+	return c.histMonKey == key && c.histMonStart == start.Unix()
+}
+
+// 跨时区后日期标签可能相同，实际覆盖时段却不同。已读到新时段完整记录
+// （包括实测零）时按新记录重建。缺失或损坏时保留旧凭据供重试和确认
+// 既有限制，不把旧量写进本期的月账、配额判定或告警。
+func (u *usageAcc) mergePeriodHistory(h policyHistory, mac string, day, month int64) {
+	total, hasDay := h.day[mac]
+	if u.dayFloorOutside(day) {
+		if hasDay && !h.dayIssue {
+			u.HistDay, u.HistDayStart = total, day
+		}
+	} else if total > u.HistDay {
+		u.HistDay, u.HistDayStart = total, day
+	} else if total < u.HistDay {
+		h.day[mac] = u.HistDay
+	}
+	split, hasMonth := h.month[mac]
+	if u.monthFloorOutside(month) {
+		if hasMonth && h.issue == "" {
+			u.HistMonthRx, u.HistMonthTx, u.HistMonthStart = split.RX, split.TX, month
+		}
+	} else if split.RX+split.TX > u.HistMonthRx+u.HistMonthTx {
+		u.HistMonthRx, u.HistMonthTx, u.HistMonthStart = split.RX, split.TX, month
+	} else if split.RX+split.TX < u.HistMonthRx+u.HistMonthTx {
+		h.month[mac] = rxTxPair{u.HistMonthRx, u.HistMonthTx}
+	}
+	u.bindHistoryStarts(day, month)
 }
