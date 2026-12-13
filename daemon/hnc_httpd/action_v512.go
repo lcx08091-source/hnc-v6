@@ -144,8 +144,9 @@ func (s *server) apiUsageMonth(w http.ResponseWriter, r *http.Request) {
 	start := billingPeriodStart(now, billingDay)
 
 	out := s.usageMonthSnapshot(r.Context(), now, start, billingDay)
-	if out == nil {
-		statsUnavailable(w)
+	if out["available"] != true {
+		setNoStore(w)
+		writeJSON(w, http.StatusServiceUnavailable, out)
 		return
 	}
 	writeJSON(w, http.StatusOK, s.simMergeUsageMonth(out, now, start))
@@ -174,7 +175,7 @@ func (s *server) usageMonthSnapshot(ctx context.Context, now, start time.Time, b
 	if c != nil {
 		c.mu.Lock()
 		aliasFailed = aliasFailed || !present && c.needsAliasTableLocked()
-		if !aliasFailed && c.histMonKey == monKey && c.histIssue != "aliases_unavailable" && maps.Equal(aliases, c.histAliases) {
+		if !aliasFailed && c.historyMonthCurrent(monKey, start) && c.histIssue != "aliases_unavailable" && maps.Equal(aliases, c.histAliases) {
 			revision = c.histRevision
 			age := now.Sub(usageCache.at)
 			if usageCache.out != nil && revision == usageCache.revision && age >= 0 && age < time.Minute {
@@ -205,7 +206,14 @@ func (s *server) usageMonthSnapshot(ctx context.Context, now, start time.Time, b
 				if u.MonthKey != monKey || !aliasFailed && (u.HistSources != tags[mac] || resolveMACAlias(aliases, mac) != mac) {
 					continue
 				}
-				if p := devices[mac]; u.HistMonthRx+u.HistMonthTx > p.RX+p.TX {
+				p, seen := devices[mac]
+				if u.monthFloorOutside(start.Unix()) {
+					if !seen && issue == "" {
+						issue = unverifiedPeriod
+					}
+					continue
+				}
+				if u.HistMonthRx+u.HistMonthTx > p.RX+p.TX {
 					devices[mac] = rxTxPair{u.HistMonthRx, u.HistMonthTx}
 				}
 			}
@@ -224,7 +232,10 @@ func (s *server) usageMonthSnapshot(ctx context.Context, now, start time.Time, b
 		}
 	}
 	if !sampled && issue != "" {
-		return nil
+		return map[string]any{
+			"ok": false, "available": false, "data_status": "unavailable", "history_reason": issue,
+			"error": "统计记录暂时不可用，请检查数据文件或稍后重试。",
+		}
 	}
 
 	out := map[string]any{
