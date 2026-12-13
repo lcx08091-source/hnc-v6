@@ -11,9 +11,9 @@
 //     彻底防止 ColorOS 通知服务卡顿冻结整个 WebUI 10 秒!
 //   - 手动基线(base): 控制器不改 rules.json 以外的"真相"。每轮读 rules.json 的
 //     当前规则(obs); 若 obs 与"控制器上次施加后观测到的"(LastObserved)不同,
-//     说明有外部修改(用户 rule_set / 模板 / 清理脚本), 采纳 obs 为新的 base。
+//     按字段采纳外部修改。显式手动操作另经 manualResult 保存，覆盖中断后按预写记录恢复。
 //     覆盖(配额/时段)结束时恢复到 base。
-//   - 幂等: 只有 desired(=effectiveRule(...)) 与 LastDesired 不同才调 apply。
+//   - 幂等: 目标或规则发生变化、上次执行未完成时才按需重试。
 //   - 优先级: block(任何来源的封锁) > quota > schedule > manual base。
 //     · 手动黑名单 reason=block; 配额 action=block reason=quota; 时段 block reason=schedule
 //     · 配额 throttle: 在下层(时段/手动)结果上取更严(非 0 的较小值), 不会放宽
@@ -435,11 +435,14 @@ type ctlDevState struct {
 	Base         limitRule `json:"base"`
 	LastDesired  limitRule `json:"last_desired"`
 	LastObserved limitRule `json:"last_observed"`
-	Usage        usageAcc  `json:"usage"`
-	LastSeen     int64     `json:"last_seen,omitempty"`
-	AlertedDay   string    `json:"alerted_day,omitempty"`
-	AlertedMonth string    `json:"alerted_month,omitempty"`
-	LastErr      string    `json:"last_err,omitempty"`
+	// 仅在执行中或执行后未能读回时保留，重启后仍可识别半写入的临时规则。
+	Applying         *limitRule `json:"applying,omitempty"`
+	LastTargetUpKbit int        `json:"last_target_up_kbit,omitempty"`
+	Usage            usageAcc   `json:"usage"`
+	LastSeen         int64      `json:"last_seen,omitempty"`
+	AlertedDay       string     `json:"alerted_day,omitempty"`
+	AlertedMonth     string     `json:"alerted_month,omitempty"`
+	LastErr          string     `json:"last_err,omitempty"`
 	// HNC-04: 触发 ≠ 目标 ≠ 下发 ≠ 核验。记录最近一次落地的结构化结论, 供视图区分
 	// 「已下发 / 已核验 / 部分生效 / 待同步 / 失败」, 并驱动有上限的退避重试。
 	LastApplyStatus string            `json:"last_apply_status,omitempty"`
@@ -712,9 +715,9 @@ func (c *limitCtl) savePoliciesLocked() error {
 	return writeJSONAtomic(c.policyPath(), policyFile{Version: 1, Devices: c.policies})
 }
 
-func (c *limitCtl) saveStateLocked(now time.Time, force bool) {
+func (c *limitCtl) saveStateLocked(now time.Time, force bool) error {
 	if !force && !c.dirty && !(c.usageDirty && now.Sub(c.savedAt) >= limitStatePersist) {
-		return
+		return nil
 	}
 	persistedDevs := make(map[string]*ctlDevState, len(c.st.Devices))
 	for mac, s := range c.st.Devices {
@@ -734,9 +737,10 @@ func (c *limitCtl) saveStateLocked(now time.Time, force bool) {
 	}
 	if err := writeJSONAtomic(c.statePath(), snap); err != nil {
 		log.Printf("limitctl: save state: %v", err)
-		return
+		return err
 	}
 	c.dirty, c.usageDirty, c.savedAt = false, false, now
+	return nil
 }
 
 // Poke 让控制器尽快跑一轮(非阻塞)。nil 安全。
@@ -899,7 +903,7 @@ func (c *limitCtl) hasActivePolicyOrOverrideLocked() bool {
 		return true
 	}
 	for _, s := range c.st.Devices {
-		if s != nil && s.Adopted && (s.LastDesired != s.Base || s.LastObserved != s.Base) {
+		if s != nil && s.Adopted && (s.LastDesired != s.Base || s.LastObserved != s.Base || s.Applying != nil) {
 			return true
 		}
 	}
@@ -909,52 +913,55 @@ func (c *limitCtl) hasActivePolicyOrOverrideLocked() bool {
 // readObserved 读 rules.json 当前规则 + billing_day。读/解析失败返回 ok=false
 // (调用方必须跳过 reconcile, 否则会把"读不到"误当"外部清空")。
 func readObserved(hncDir string) (map[string]limitRule, int, bool) {
-	return readObservedWithCache(hncDir, nil)
+	obs, bd, ok := readPolicyRules(hncDir)
+	if !ok {
+		return nil, bd, false
+	}
+	out := make(map[string]limitRule, len(obs))
+	for mac, o := range obs {
+		out[mac] = o.Rule
+	}
+	return out, bd, true
 }
 
-func readObservedWithCache(hncDir string, cache *jsonFileCache) (map[string]limitRule, int, bool) {
-	obs, _, bd, ok := readObservedEx(hncDir, cache)
-	return obs, bd, ok
-}
-
-// readObservedEx 额外返回每台设备的「限速预设待同步」标记(limit_pending_sync=true:
-// 配置已写入但内核还没挂接, 等设备上线后由 syncPendingOnlineDeviceLimits 补挂)。
-// HNC-04: 只看配置值会把「已存预设」误判成「已生效」, 必须带上这个标记。
-func readObservedEx(hncDir string, cache *jsonFileCache) (map[string]limitRule, map[string]bool, int, bool) {
-	bd, root, ok := readBillingDayCached(hncDir, cache)
+// readPolicyRules 一次读取速率、待同步标记和黑名单，不混用两次读取的快照。
+func readPolicyRules(hncDir string) (map[string]limitObservation, int, bool) {
+	bd, root, ok := readBillingDayCached(hncDir, nil)
 	if !ok || root == nil {
-		return nil, nil, 1, false
+		return nil, bd, false
 	}
-	out := map[string]limitRule{}
-	pending := map[string]bool{}
-	if devs, ok := root["devices"].(map[string]interface{}); ok {
-		for mac, raw := range devs {
-			d, _ := raw.(map[string]interface{})
-			if d == nil {
-				continue
-			}
-			r := limitRule{}
-			if en, _ := d["limit_enabled"].(bool); en || asString(d["limit_enabled"]) == "true" {
-				r.DownKbit = mbpsToKbit(numOf(d["down_mbps"]))
-				r.UpKbit = mbpsToKbit(numOf(d["up_mbps"]))
-			}
-			key := strings.ToLower(mac)
-			out[key] = r
-			if p, _ := d["limit_pending_sync"].(bool); p || asString(d["limit_pending_sync"]) == "true" {
-				pending[key] = true
-			}
+	out := map[string]limitObservation{}
+	devs, isMap := root["devices"].(map[string]interface{})
+	if _, has := root["devices"]; has && !isMap {
+		return nil, bd, false
+	}
+	for mac, raw := range devs {
+		d, _ := raw.(map[string]interface{})
+		if d == nil {
+			return nil, bd, false
 		}
-	}
-	if bl, ok := root["blacklist"].([]interface{}); ok {
-		for _, v := range bl {
-			if s := strings.ToLower(strings.TrimSpace(asString(v))); s != "" {
-				r := out[s]
-				r.Blocked = true
-				out[s] = r
-			}
+		o := limitObservation{Pending: truthy(d["limit_pending_sync"])}
+		if truthy(d["limit_enabled"]) {
+			o.Rule.DownKbit = mbpsToKbit(numOf(d["down_mbps"]))
+			o.Rule.UpKbit = mbpsToKbit(numOf(d["up_mbps"]))
+			o.TargetUpKbit = mbpsToKbit(numOf(d["limit_target_up_mbps"]))
 		}
+		out[strings.ToLower(mac)] = o
 	}
-	return out, pending, bd, true
+	bl, isArray := root["blacklist"].([]interface{})
+	if _, has := root["blacklist"]; has && !isArray {
+		return nil, bd, false
+	}
+	for _, raw := range bl {
+		mac := strings.ToLower(strings.TrimSpace(asString(raw)))
+		if mac == "" {
+			return nil, bd, false
+		}
+		o := out[mac]
+		o.Rule.Blocked = true
+		out[mac] = o
+	}
+	return out, bd, true
 }
 
 // sumStatsHistory 汇总 data/dpi_history/stats.YYYYMMDD.jsonl(回退 run/stats.YYYYMMDD.jsonl) 在 [from,to) 的每 MAC tx+rx。
@@ -1106,8 +1113,7 @@ func (c *limitCtl) tick(now time.Time) {
 	var (
 		devs       map[string]devObs
 		devsOK     bool
-		obs        map[string]limitRule
-		pendingCfg map[string]bool
+		obs        map[string]limitObservation
 		billingDay int
 		rulesOK    bool
 	)
@@ -1116,7 +1122,7 @@ func (c *limitCtl) tick(now time.Time) {
 		billingDay, _, rulesOK = readBillingDayCached(c.hncDir, c.jsonCache)
 	} else {
 		devs, devsOK = c.readDevices()
-		obs, pendingCfg, billingDay, rulesOK = readObservedEx(c.hncDir, nil)
+		obs, billingDay, rulesOK = readPolicyRules(c.hncDir)
 	}
 
 	ms := billingPeriodStart(now, billingDay)
@@ -1185,7 +1191,7 @@ func (c *limitCtl) tick(now time.Time) {
 		macs[m] = true
 	}
 	for m, s := range c.st.Devices {
-		if s.Adopted && (s.LastDesired != s.Base || s.LastObserved != s.Base) {
+		if s.Adopted && (s.LastDesired != s.Base || s.LastObserved != s.Base || s.Applying != nil) {
 			macs[m] = true
 		}
 	}
@@ -1221,15 +1227,9 @@ func (c *limitCtl) tick(now time.Time) {
 		} else {
 			s = c.devState(mac)
 		}
-		if rulesOK && !sim {
-			o := obs[mac]
-			if !s.Adopted || o != s.LastObserved {
-				// 首次 / 外部修改(用户 rule_set、bl_add、模板、清理): 采纳为新基线
-				s.Adopted, s.Base, s.LastDesired, s.LastObserved = true, o, o, o
-				// HNC-04: 外部改动后允许立即重新尝试(清零失败退避); 上次结论与错误保留到真正成功
-				s.RetryCount = 0
-				c.dirty = true
-			}
+		o := obs[mac]
+		if rulesOK && !sim && s.observeRule(o, "") {
+			c.dirty = true
 		}
 		var q *quotaPolicy
 		var ws []schedWindow
@@ -1260,8 +1260,15 @@ func (c *limitCtl) tick(now time.Time) {
 			}
 		}
 
-		if !sim && rulesOK && s.Adopted && (eff.Rule != s.LastDesired || eff.Rule != s.LastObserved) && c.retryAllowed(s, eff.Rule, now) {
-			c.reconcile(mac, s, eff.Rule, devs[mac].online, now)
+		if !sim && rulesOK && s.Adopted {
+			if eff.Rule == s.LastDesired && eff.Rule == s.LastObserved && s.LastTried != eff.Rule && s.LastApplyStatus != "" {
+				// 还没执行的临时策略到期，原配置未变，不再等待或重试旧目标。
+				s.resetAttempt()
+				c.dirty = true
+			}
+			if (eff.Rule != s.LastDesired || eff.Rule != s.LastObserved) && c.retryAllowed(s, eff.Rule, now) {
+				o = c.reconcile(mac, s, eff.Rule, o, devs[mac].online, now)
+			}
 		}
 
 		// HNC-04: 触发(超额) ≠ 目标(eff) ≠ 下发(apply 结果) ≠ 核验(读回)。
@@ -1271,10 +1278,10 @@ func (c *limitCtl) tick(now time.Time) {
 			applyState = actionStatusFailed
 		}
 		// HNC-04: 配置里仍是「待同步预设」时, 即使配置值已等于目标也不能算已生效。
-		if pendingCfg[mac] {
+		if o.Pending {
 			applyState = actionStatusPendingSync
 		}
-		satisfied := s.LastDesired == eff.Rule &&
+		satisfied := rulesOK && s.LastDesired == eff.Rule && s.LastObserved == eff.Rule &&
 			(applyState == "" || applyState == actionStatusApplied || applyState == actionStatusVerified)
 		verified := satisfied && applyState == actionStatusVerified
 		pendingSync := applyState == actionStatusPendingSync
@@ -1475,7 +1482,7 @@ func (c *limitCtl) retryAllowed(s *ctlDevState, desired limitRule, now time.Time
 //
 // HNC-04: 记录结构化结论; 未满足目标(失败 / 部分生效 / 待同步)时不刷新 LastDesired,
 // 由 tick 的 retryAllowed 决定何时重试, 视图据此区分「策略触发了」和「目标真的生效了」。
-func (c *limitCtl) reconcile(mac string, s *ctlDevState, desired limitRule, online bool, now time.Time) {
+func (c *limitCtl) reconcile(mac string, s *ctlDevState, desired limitRule, obs limitObservation, online bool, now time.Time) limitObservation {
 	cur := s.LastObserved
 	target := desired
 	offlinePending := false
@@ -1507,25 +1514,30 @@ func (c *limitCtl) reconcile(mac string, s *ctlDevState, desired limitRule, onli
 		}
 	}
 	if target != from {
-		// 预写目标状态防 apply 改写 rules.json 后进程崩溃把临时限速误认作手动 Base
-		prevObs := s.LastObserved
-		s.LastObserved = target
+		// 先持久化手动基线、变更前的真实配置与目标。即使进程死在两次
+		// 写入之间，重启时也能区分未完成的覆盖操作和用户手动编辑。
+		s.Applying = &target
 		s.LastTried, s.LastApplyStatus, s.LastApplySteps = desired, actionStatusPartial, nil
 		s.LastApplyAt = now.Unix()
 		c.dirty = true
-		c.saveStateLocked(now, true)
-		res = c.apply(mac, from, target)
-		attempted = true
-		if res.Err != nil {
-			s.LastObserved = prevObs
+		if err := c.saveStateLocked(now, true); err != nil {
+			s.Applying = nil
+			res = applyResult{Status: actionStatusFailed, Steps: map[string]string{"checkpoint": actionStepFailed}, Err: fmt.Errorf("未能保存手动基线，已暂停自动覆盖：%w", err)}
+		} else {
+			res = c.apply(mac, from, target)
+			if fresh, _, ok := readPolicyRules(c.hncDir); ok {
+				obs = fresh[mac]
+				s.LastObserved = obs.Rule
+				s.LastTargetUpKbit = obs.TargetUpKbit
+				s.Applying = nil
+				if res.Err == nil && res.Status != actionStatusPendingSync && res.Status != actionStatusPartial && obs.Rule != target {
+					res.Status, res.Err = actionStatusPartial, fmt.Errorf("动作执行后规则与目标不一致")
+				}
+			} else {
+				res.Status, res.Err = actionStatusPartial, fmt.Errorf("动作执行后未能读回设备规则")
+			}
 		}
-	}
-	pendingCfg := false
-	if o, pend, _, ok := readObservedEx(c.hncDir, nil); ok {
-		s.LastObserved = o[mac]
-		pendingCfg = pend[mac]
-	} else if attempted && res.Err == nil {
-		s.LastObserved = target
+		attempted = true
 	}
 	if res.Status == "" {
 		res.Status = actionStatusApplied
@@ -1536,7 +1548,7 @@ func (c *limitCtl) reconcile(mac string, s *ctlDevState, desired limitRule, onli
 	if res.Err != nil && (res.Status == actionStatusApplied || res.Status == actionStatusVerified) {
 		res.Status = actionStatusFailed
 	}
-	if (offlinePending || pendingCfg) && res.Err == nil {
+	if (offlinePending || obs.Pending) && res.Err == nil {
 		// 限速部分等上线后补挂, 或配置里仍是待同步预设: 目标没有完全落地, 不能当成功。
 		res.Status = actionStatusPendingSync
 		if res.Steps == nil {
@@ -1552,12 +1564,12 @@ func (c *limitCtl) reconcile(mac string, s *ctlDevState, desired limitRule, onli
 		s.LastApplyStatus, s.LastApplySteps, s.LastApplyAt = res.Status, res.Steps, now.Unix()
 		s.LastTried = desired
 	case res.Status == actionStatusPendingSync:
-		// 本轮无需下发但目标仍待同步: 保持待同步, 不刷新 LastDesired, 也不写 LastApplyAt
-		// (待同步本来就是「等上线」, 不该被 30s 节流挡住上线后的补挂)。
-		s.LastApplyStatus = actionStatusPendingSync
-		if res.Steps != nil {
-			s.LastApplySteps = res.Steps
+		if s.LastApplyStatus == actionStatusPendingSync && s.LastTried == desired && s.LastErr == "" && s.LastApplySteps["retry_limit"] == res.Steps["retry_limit"] {
+			return obs
 		}
+		// 纯离线等待不更新时间戳。上线后可立即执行，等待期间不重复落盘。
+		s.LastTried, s.LastApplyAt = desired, 0
+		s.LastApplyStatus, s.LastApplySteps = actionStatusPendingSync, res.Steps
 	default:
 		// 本轮无需下发: 配置已等于目标, 按已下发处理(不把已核验降级)。
 		if s.LastApplyStatus != actionStatusVerified {
@@ -1585,7 +1597,8 @@ func (c *limitCtl) reconcile(mac string, s *ctlDevState, desired limitRule, onli
 		log.Printf("limitctl: %s applied down=%dkbit up=%dkbit blocked=%v status=%s", mac, desired.DownKbit, desired.UpKbit, desired.Blocked, res.Status)
 	}
 	c.dirty = true
-	c.saveStateLocked(now, true)
+	// 本轮末统一保存结果，下个实际动作的预写也会包含之前的结果。
+	return obs
 }
 
 func kbitRateStr(k int) string {
