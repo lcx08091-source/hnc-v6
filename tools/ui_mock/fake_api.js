@@ -4731,8 +4731,7 @@
   st.textContent = '#mode-pill.sample{display:inline-block!important;color:var(--orange,#FF9500);background:color-mix(in srgb,var(--orange,#FF9500) 14%,transparent);' +
     'box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--orange,#FF9500) 35%,transparent);position:relative;z-index:1;transition:opacity .15s ease}' +
     '[data-style="apple"] .header #mode-pill.sample{opacity:calc(1 - var(--st,0))}' +
-    '.header.hs-on #mode-pill.sample{opacity:0!important;pointer-events:none!important}' +
-    '@media (max-width:600px){.header{padding-left:60px!important}}';
+    '.header.hs-on #mode-pill.sample{opacity:0!important;pointer-events:none!important}';
   (document.head || document.documentElement).appendChild(st);
   function demoPill() {
     var p = document.getElementById('mode-pill'); if (!p) return;
