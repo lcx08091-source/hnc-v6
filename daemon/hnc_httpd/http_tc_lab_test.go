@@ -724,6 +724,69 @@ func TestHTTPTCKernel(t *testing.T) {
 	act("bl_del")
 	forward(false)
 	act("rule_set", "rate_down", "3mbit", "rate_up", "2mbit")
+	// 用真实规则验证手动清理。此前该设备曾开关过弱网、SQM 与黑名单。
+	// 先尝试清理在线机，再停止发流并清空来宾专属 veth 的邻居记录，模拟离开。
+	checkOffline := func(wantOnline bool) {
+		t.Helper()
+		var page struct {
+			Revision string           `json:"cleanup_revision"`
+			Devices  []map[string]any `json:"devices"`
+		}
+		request("/api/devices", nil, &page)
+		found := false
+		for _, row := range page.Devices {
+			if row["mac"] == labMAC && row["online"] == wantOnline && row["cleanup_has_entry"] == true {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("清理前的设备证据不符 online=%t %+v", wantOnline, page.Devices)
+		}
+		a := act("cleanup_offline_confirmed", "targets", labMAC, "revision", page.Revision, "include_rules", "1")
+		var d offlineCleanupResult
+		if a.Status != "verified" || json.Unmarshal([]byte(a.Detail), &d) != nil || !d.OK {
+			t.Fatal(a)
+		}
+		if wantOnline && (d.Online != 1 || d.RulesRemoved != 0 || d.Removed != 0) ||
+			!wantOnline && (d.RulesRemoved != 1 || d.Removed != 1 || len(d.Hidden) != 1 || d.Hidden[0] != labMAC) {
+			t.Fatal("任务范围不符", a)
+		}
+		raw, ok := readOfflineRules(dir)
+		if !ok || (raw.keys[labMAC] != "") != wantOnline {
+			t.Fatal("规则读回不符")
+		}
+		for _, dev := range []string{"wlan2", "ifb0"} {
+			idx, err := nlIfaceIndexByName(dev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, present, err := nlReadDeviceClassRate(idx, 5)
+			if err != nil || present != wantOnline {
+				t.Fatalf("清理后类核实 %s present=%t err=%v", dev, present, err)
+			}
+		}
+	}
+	refreshDevices(live)
+	checkOffline(true)
+	for _, family := range []string{"-4", "-6"} {
+		if out, err := exec.CommandContext(ctx, "ip", family, "neigh", "flush", "dev", "wlan2").CombinedOutput(); err != nil {
+			t.Fatalf("清理隔离邻居 %s %v", out, err)
+		}
+	}
+	refreshDevices("{}")
+	time.Sleep(2100 * time.Millisecond)
+	checkOffline(false)
+	for _, cmd := range []string{"iptables", "ip6tables"} {
+		lines, err := exec.CommandContext(ctx, cmd, "-t", "mangle", "-S", "HNC_MARK").CombinedOutput()
+		if err != nil || bytes.Contains(bytes.ToLower(lines), []byte(labMAC)) || bytes.Contains(lines, []byte("0x850000/")) {
+			t.Fatalf("遗留标记 %s %v", lines, err)
+		}
+	}
+	t.Log("OFFLINE_CLEANUP_KERNEL_OK")
+	// 重新连接、重建规则，再走原有的两次清理和外部归属检查。
+	refreshDevices(live)
+	forward(false)
+	act("rule_set", "rate_down", "3mbit", "rate_up", "2mbit")
 	for i := 0; i < 2; i++ {
 		if a := act("cleanup_rules"); a.Status != "verified" {
 			t.Fatal("cleanup not verified", a)
