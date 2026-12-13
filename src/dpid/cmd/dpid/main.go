@@ -43,6 +43,7 @@ import (
 	"hnc.io/dpid/leakguard"
 	"hnc.io/dpid/output"
 	"hnc.io/dpid/probe"
+	"hnc.io/dpid/rebind"
 	"hnc.io/dpid/shm"
 	"hnc.io/dpid/tzlocal"
 
@@ -569,6 +570,7 @@ func resolveAppLabelDex() string {
 
 type Config struct {
 	invalidConfig  bool
+	manual         *manualRebind
 	Iface          string `json:"iface,omitempty"`
 	Snaplen        int    `json:"snaplen,omitempty"`
 	RcvBufBytes    int    `json:"rcv_buf_bytes,omitempty"`
@@ -602,8 +604,24 @@ func main() {
 	cfgPath := flag.String("config", defaultConfigPath, "path to dpi_config.json")
 	showVer := flag.Bool("version", false, "print version and exit")
 	checkRules := flag.String("check-rules", "", "仅校验规则文件并退出")
+	manualTarget := flag.String("manual-rebind", "", "请求当前采集器重绑，仅接受热点接口名或 auto")
+	requestID := flag.String("rebind-id", "", "手动重绑请求标识")
 	flag.Parse()
 
+	manualCLI := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "manual-rebind" || f.Name == "rebind-id" {
+			manualCLI = true
+		}
+	})
+	if manualCLI {
+		result := requestManualRebind(*cfgPath, *manualTarget, *requestID)
+		fmt.Println("DPI_REBIND=" + result)
+		if result != rebind.Bound {
+			os.Exit(1)
+		}
+		return
+	}
 	if *checkRules != "" {
 		if err := output.CheckRuleFile(*checkRules); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -751,7 +769,11 @@ func main() {
 			}
 		}
 	}
-	startHotspotHintInotifyFull(ctx, cfg.RunDir, wakeStandbyLoops, shmTracker.notifyPoke, wakeSelfAndAppMeta)
+	manual := newManualRebind(cfg.RunDir, *cfgPath)
+	if startHotspotHintInotifyFull(ctx, cfg.RunDir, wakeStandbyLoops, shmTracker.notifyPoke, wakeSelfAndAppMeta, manual.notify) && !cfg.DisableCapture && manual.announce() {
+		cfg.manual = manual
+		defer manual.retire()
+	}
 
 	sigCh := make(chan os.Signal, 4)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
@@ -1428,6 +1450,9 @@ func runCapture(
 	// main() already armed crashflag once when pr.APIface != ""; skip duplicate
 	// immediate arm on first open and on normal ErrRebound hot-swaps.
 	skipNextArmCrash := iface != ""
+	if cfg.manual != nil {
+		defer cfg.manual.discard()
+	}
 	attempt := 0
 	var rebindCount atomic.Int64
 	// v5.22 + RC2: 接口暂时不在(开机热点未开/热点关了)时重试间隔 2s 起翻倍,
@@ -1435,6 +1460,9 @@ func runCapture(
 	var retry time.Duration
 	for {
 		if ctx.Err() != nil {
+			return nil
+		}
+		if cfg.manual != nil && !cfg.manual.prepare(ctx, cfg, sw) {
 			return nil
 		}
 		if cur := resolveCurrentIface(cfg); cur != "" {
@@ -1450,6 +1478,7 @@ func runCapture(
 		}
 
 		if iface == "" {
+			cfg.manual.finish(rebind.Idle, nil)
 			refreshHotspotContext("")
 			sw.SetMode(string(ModeBlind), "no hotspot iface detected", "", pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
 			_ = sw.Flush()
@@ -1470,7 +1499,11 @@ func runCapture(
 
 		attempt++
 		refreshHotspotContext(iface)
-		h, err := openCaptureFn(capture.Options{Iface: iface, Snaplen: cfg.Snaplen, RcvBufBytes: cfg.RcvBufBytes})
+		h := cfg.manual.candidate(iface)
+		var err error
+		if h == nil {
+			h, err = openCaptureFn(capture.Options{Iface: iface, Snaplen: cfg.Snaplen, RcvBufBytes: cfg.RcvBufBytes})
+		}
 		if err != nil {
 			if isRecoverableCaptureError(err) {
 				reason := "interface down/rebind retry: " + err.Error()
@@ -1504,7 +1537,11 @@ func runCapture(
 		attemptCtx, attemptCancel := context.WithCancel(ctx)
 		var attemptWG sync.WaitGroup
 		epoch := sw.SetMode(string(ModeOK), "", iface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
-		_ = sw.Flush()
+		if err := sw.Flush(); err != nil {
+			cfg.manual.finish("state_failed", nil)
+		} else {
+			cfg.manual.finish(rebind.Bound, h)
+		}
 
 		// Launch rebind-check goroutine for this capture attempt.
 		// It monitors iface/ifindex/subnet changes, zero-packet conditions,
@@ -1966,18 +2003,18 @@ func startHotspotHintInotifyWithShm(ctx context.Context, runDir string, onWake f
 	startHotspotHintInotifyFull(ctx, runDir, onWake, onShmWake, nil)
 }
 
-func startHotspotHintInotifyFull(ctx context.Context, runDir string, onWake func(), onShmWake func(), onSelfWake func()) {
+func startHotspotHintInotifyFull(ctx context.Context, runDir string, onWake func(), onShmWake func(), onSelfWake func(), manual ...func()) bool {
 	if runDir == "" || onWake == nil {
-		return
+		return false
 	}
 	fd, err := syscall.InotifyInit1(syscall.IN_CLOEXEC | syscall.IN_NONBLOCK)
 	if err != nil {
-		return
+		return false
 	}
 	const mask = syscall.IN_MOVED_TO | syscall.IN_CLOSE_WRITE | syscall.IN_CREATE
 	if _, err := syscall.InotifyAddWatch(fd, runDir, mask); err != nil {
 		_ = syscall.Close(fd)
-		return
+		return false
 	}
 	f := os.NewFile(uintptr(fd), "dpid-hotspot-inotify")
 	go func() {
@@ -2015,6 +2052,11 @@ func startHotspotHintInotifyFull(ctx context.Context, runDir string, onWake func
 					end++
 				}
 				switch string(raw[:end]) {
+				case rebind.RequestFile:
+					if evMask&syscall.IN_MOVED_TO != 0 && len(manual) > 0 && manual[0] != nil {
+						manual[0]()
+						woke = true
+					}
 				case "iface_detect.json", "hotspot_iface":
 					woke = true
 				case "self_capture.enabled", "self_attrib.enabled":
@@ -2045,6 +2087,7 @@ func startHotspotHintInotifyFull(ctx context.Context, runDir string, onWake func
 			}
 		}
 	}()
+	return true
 }
 
 func loadConfig(path string) Config {
@@ -2687,6 +2730,14 @@ func rebindCheckLoop(ctx context.Context, h captureRunner, cfg Config, pr probe.
 		select {
 		case <-ctx.Done():
 			return
+		case <-cfg.manual.events():
+			if cfg.manual.begin(cfg) {
+				if rebindCount != nil && cfg.manual.next != nil {
+					sw.SetRebindCount(int(rebindCount.Add(1)))
+				}
+				evict("manual capture rebind")
+				return
+			}
 		case <-ticker.C:
 			if !isHotspotActiveOrUnknown(cfg.RunDir) && evict("hotspot inactive") {
 				return
