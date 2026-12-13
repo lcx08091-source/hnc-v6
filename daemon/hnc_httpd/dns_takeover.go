@@ -436,6 +436,22 @@ func (t *dnsIPNames) evictLocked(now int64) {
 	}
 }
 
+func (e *dnsIPName) visible(now int64) bool {
+	return e.expire > now && e.ambiguousUntil <= now && e.ts <= now+5
+}
+
+func (t *dnsIPNames) visibleCount(now int64) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := 0
+	for _, e := range t.m {
+		if e.visible(now) {
+			n++
+		}
+	}
+	return n
+}
+
 func (t *dnsIPNames) snapshot(now int64) map[string]dnsIPName {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -445,7 +461,7 @@ func (t *dnsIPNames) snapshot(now int64) map[string]dnsIPName {
 			delete(t.m, k)
 			continue
 		}
-		if e.expire > now && e.ambiguousUntil <= now && e.ts <= now+5 {
+		if e.visible(now) {
 			out[k] = *e
 		}
 	}
@@ -756,6 +772,8 @@ type dnsTakeover struct {
 	healthy           bool
 	rulesVerified     bool
 	cleanupPending    bool
+	cleanupAfter      time.Time
+	cleanupBackoff    time.Duration
 	pendingFailReason string
 	state             string
 	lastErr           string
@@ -1539,11 +1557,18 @@ func (t *dnsTakeover) removeRulesLocked() bool {
 	t.rulesVerified = rc == 0 && last == "DNSTK=off"
 	t.cleanupPending = !t.rulesVerified
 	if t.cleanupPending {
+		// 首次错误允许立即补撤一次。后续按 10s、20s … 5min 退避，
+		// 限制活动广播风暴下的外部脚本频率；用户操作和停机仍可主动清理。
+		if t.cleanupBackoff > 0 {
+			t.cleanupAfter = t.now().Add(t.cleanupBackoff)
+		}
+		t.cleanupBackoff = min(5*time.Minute, max(dnsTKTick, 2*t.cleanupBackoff))
 		t.state, t.lastErr = "error", "remove unverified rc="+strconv.Itoa(rc)+" "+last
 		t.v6Status, t.v6Reason = "unknown", t.lastErr
 		log.Printf("dns_takeover: %s", t.lastErr)
 		return false
 	}
+	t.cleanupAfter, t.cleanupBackoff = time.Time{}, 0
 	t.v6Status, t.v6Reason = "untouched", ""
 	return true
 }
@@ -1980,7 +2005,7 @@ func (t *dnsTakeover) tickLocked() {
 	t.mu.Lock()
 	// 初次对账也要为旧进程故障退出负责。成功 apply 会先清场，
 	// 监听或健康检查失败则必须主动移除旧规则。
-	retry := t.cleanupPending
+	retry, nextCleanup := t.cleanupPending, t.cleanupAfter
 	if !t.booted {
 		t.cleanupPending = true
 	}
@@ -1988,6 +2013,9 @@ func (t *dnsTakeover) tickLocked() {
 	t.lastCheck = now.Unix()
 	t.mu.Unlock()
 	if retry {
+		if now.Before(nextCleanup) {
+			return
+		}
 		if !t.removeRulesLocked() {
 			return
 		}
@@ -2451,8 +2479,18 @@ func (t *dnsTakeover) Shutdown() {
 }
 
 func (t *dnsTakeover) effectiveTickInterval() time.Duration {
-	if t != nil && t.tickInterval > 0 {
+	if t == nil {
+		return dnsTKTick
+	}
+	if t.tickInterval > 0 {
 		return t.tickInterval
+	}
+	t.mu.Lock()
+	at := t.cleanupAfter
+	idle := !t.cfg.Enabled && t.cleanupPending
+	t.mu.Unlock()
+	if idle && !at.IsZero() {
+		return max(dnsTKTick, at.Sub(t.now()))
 	}
 	return dnsTKTick
 }
@@ -2672,6 +2710,7 @@ func actionDNSTakeoverSet(s *server, p map[string]string) actionResp {
 	// 用户主动操作: 清掉 fail-open 退避与礼让冷却, 立刻重试并唤醒休眠对账循环
 	t.mu.Lock()
 	t.retryAt, t.yieldUntil, t.backoff = time.Time{}, time.Time{}, dnsTKBackoffMin
+	t.cleanupAfter, t.cleanupBackoff = time.Time{}, 0
 	t.badFakeIPUntil = nil
 	t.mu.Unlock()
 	t.tickLocked()
@@ -2719,7 +2758,7 @@ func (s *server) apiDNS(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := map[string]interface{}{
 		"ok": true, "enabled": cfg.Enabled, "active": t.active && t.rulesVerified, "healthy": t.active && t.healthy && t.rulesVerified,
-		"cleanup_pending": t.cleanupPending, "rules_verified": t.rulesVerified, "config_valid": configErr == nil,
+		"cleanup_pending": t.cleanupPending, "cleanup_retry_at": dnsUnixOrZero(t.cleanupAfter), "rules_verified": t.rulesVerified, "config_valid": configErr == nil,
 		"state": t.state, "iface": t.iface, "listen": listen, "port": t.port,
 		"upstream": t.upstream, "upstream_kind": t.upstreamKind,
 		"v6":         map[string]interface{}{"status": t.v6Status, "reason": t.v6Reason},
@@ -2765,7 +2804,7 @@ func (s *server) apiDNS(w http.ResponseWriter, r *http.Request) {
 	nd, ng := t.blk.counts()
 	t.blkMu.RUnlock()
 	resp["blocklist"] = map[string]int{"devices": nd, "global": ng}
-	resp["ip_names"] = t.names.size()
+	resp["ip_names"] = t.names.visibleCount(t.now().Unix())
 	if cfg.Enabled && cfg.LogQueries {
 		resp["recent"] = t.recentLogs(cfg, "", dnsTKRecentN)
 	}

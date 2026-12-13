@@ -247,3 +247,42 @@ esac
 		t.Errorf("state=%s active=%v", st, on)
 	}
 }
+
+func TestDNSTKCleanupBackoff620(t *testing.T) {
+	h := dnsActive620(t)
+	orig := h.tk.runScript
+	n := 0
+	h.tk.runScript = func(args ...string) (int, string) {
+		if args[0] == "remove" {
+			n++
+			return 1, "temporarily blocked"
+		}
+		return orig(args...)
+	}
+	h.conf(`{"enabled":false}`)
+	for i := 0; i < 100; i++ {
+		h.tk.tick()
+	}
+	if n != 2 {
+		t.Errorf("expected one immediate retry, got %d attempts for the same instant", n)
+	}
+	h.advance(dnsTKTick)
+	h.tk.tick()
+	if n != 3 {
+		t.Errorf("missed retry after first interval: %d", n)
+	}
+	if wait := h.tk.effectiveTickInterval(); wait != 2*dnsTKTick {
+		t.Errorf("idle timer not backed off: %s", wait)
+	}
+	h.advance(dnsTKTick)
+	h.tk.tick()
+	if n != 3 {
+		t.Errorf("backoff did not increase: %d", n)
+	}
+	h.tk.runScript = orig
+	h.advance(dnsTKTick)
+	h.tk.tick()
+	if st, on := h.state(); on || st != "off" || h.present || h.tk.fwd != nil {
+		t.Fatalf("did not recover: state=%s on=%v", st, on)
+	}
+}
