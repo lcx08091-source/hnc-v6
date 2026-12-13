@@ -116,14 +116,8 @@ func (g *seenGuard) update(now, boot int64, online map[string]int64, maintenance
 		}
 	}
 
-	// 用包含休眠的开机秒数比对墙钟，正常息屏不视为跳时。
-	delta := (now - g.lastWall) - (boot - g.lastBoot)
-	jump := g.lastWall != 0 && (boot < g.lastBoot || delta > clockhwm.BackTolerance || delta < -clockhwm.BackTolerance)
 	if !clockhwm.Sane(now, 0) {
 		return errors.New("当前时间不可信")
-	}
-	if g.lastWall == 0 || jump || maintenance {
-		g.lastWall, g.lastBoot = now, boot
 	}
 	record := filepath.Join(g.data, ruleseen.Name)
 	before, e := os.Lstat(record)
@@ -135,6 +129,29 @@ func (g *seenGuard) update(now, boot int64, online map[string]int64, maintenance
 	}
 	if before == nil && len(g.owned) == 0 && !g.uncertain {
 		return nil
+	}
+	jump, err := g.checkClock(now, boot)
+	if err != nil {
+		return err
+	}
+	if g.lastWall == 0 || jump || maintenance {
+		defer func() {
+			if err == nil {
+				err = g.commitClock(now, boot)
+			}
+		}()
+	}
+	if g.source == nil && len(g.owned) != 0 {
+		prev, readErr := g.previousOnline(now)
+		if readErr != nil {
+			return readErr
+		}
+		if len(prev) != 0 {
+			for key, ts := range online {
+				prev[key] = max(ts, prev[key])
+			}
+			online = prev
+		}
 	}
 	refresh := maintenance || g.uncertain || !seenFileEqual(g.source, before)
 	dirty := g.uncertain || jump

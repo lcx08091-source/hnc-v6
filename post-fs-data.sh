@@ -70,7 +70,8 @@ if [ "$_hnc_hot" = 0 ]; then
 # 18:30 重启后 watchdog.log 无任何 do_full_init 输出, 谎报 alive=ok).
 # 清掉 → watchdog 进 PENDING → 配合 rc3.1.30 watchdog.sh 的"首轮立刻 probe"
 # 改动, ~100ms 内跑完 iptables init + tc init + tc restore.
-rm -f "$HNC_DIR/run/hnc_state" 2>/dev/null
+# 同次开机看门狗重启仍需用上次的开机秒和墙钟核实清理期限。
+rm -f "$HNC_DIR/run/hnc_state" "$HNC_DIR/run/rule_seen.clock" 2>/dev/null
 if [ -n "$_hnc_boot" ]; then
     # 只在冷启动回收自己的旧 PID；同代重入必须保留现有守护进程登记。
     for _hnc_role in httpd watchdog hotspotd dpid dpid.child dpid_guard launcher sentinel service hotspot; do

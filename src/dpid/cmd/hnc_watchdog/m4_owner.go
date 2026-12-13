@@ -43,11 +43,12 @@ import (
 	"hnc.io/dpid/devname"
 	"hnc.io/dpid/devscan"
 	"hnc.io/dpid/neigh"
-
+	"hnc.io/dpid/runfs"
 	"hnc.io/dpid/safeexec"
 )
 
 const (
+	m4DevicesLimit       = 4 << 20
 	m4WriteHardRateMS    = 200              // 距上次写 <200ms 永不写(rc30.9 硬限速)
 	m4IdleTickMS         = 500              // v5.32 T4: 空闲(无 dirty/待解析名字/在途解析)时主循环 500ms 醒一次(REFRESH 要在 1 秒内响应)
 	m4WriteIdleMS        = 500              // 空闲后首事件立即写(rc30.9)
@@ -198,12 +199,13 @@ type m4GoRunner struct {
 	lastArpFallback  string
 
 	// 新增字段一律置于结构体尾部(无 64 位原子字段, 严守 32 位 ARMv7 8 字节原子对齐铁律)
-	atomicIfIdx atomic.Int32
-	clearOnStop atomic.Bool
-	stopMu      sync.Mutex
-	writeGen    uint64
-	resyncCh    chan struct{}
-	hadClients  bool // 上一次成功落盘的在线状态，由 m4WriteMu 保护
+	atomicIfIdx            atomic.Int32
+	clearOnStop            atomic.Bool
+	stopMu                 sync.Mutex
+	writeGen               uint64
+	resyncCh               chan struct{}
+	hadClients             bool        // 上一次成功落盘的在线状态，由 m4WriteMu 保护
+	jsonSource, flatSource os.FileInfo // 两表均已提交的代次，由 m4WriteMu 保护
 }
 
 func m4NextTickMS(dirty, hasPending, resolving bool) time.Duration {
@@ -919,26 +921,27 @@ func (r *m4GoRunner) writeOutErr(lastWritten []byte, lastStatsAt *time.Time, las
 		}
 	}
 	b := r.table.RenderJSON(*lastStatsMap, r.blacklistFn())
-	if !force && string(b) == string(lastWritten) {
-		if m4DevicesFlat != "" {
-			if _, err := os.Stat(m4DevicesFlat); err != nil {
-				r.writeDevicesFlatAtomic()
-			}
-		}
-		return lastWritten, nil
-	}
-	if err := r.writeDevicesAtomic(b); err != nil {
-		return lastWritten, err
+	if err := r.publishDevices(b, !force && bytes.Equal(b, lastWritten)); err != nil {
+		// 失败有可能发生在权威表提交后。不能用新旧任一份缓存跳过下一次恢复。
+		return nil, err
 	}
 	return b, nil
 }
 
-// writeDevicesAtomic 在代际写锁保护下原子写出唯一权威设备表 data/devices.json, 随后同步原子写出 run/devices.flat。
 func (r *m4GoRunner) writeDevicesAtomic(b []byte) error {
+	return r.publishDevices(b, false)
+}
+
+// 代际写锁同时保护权威设备表和派生表。一份被替换、丢失或部分提交时都必须恢复。
+func (r *m4GoRunner) publishDevices(b []byte, unchanged bool) error {
 	m4WriteMu.Lock()
 	defer m4WriteMu.Unlock()
 	if r != nil && r.writeGen != 0 && r.writeGen < m4CurrentWriteGen {
 		return errM4StaleGen
+	}
+	if unchanged && r != nil && runfs.StillSource(m4DevicesJSON, r.jsonSource) &&
+		(m4DevicesFlat == "" || runfs.StillSource(m4DevicesFlat, r.flatSource)) {
+		return nil
 	}
 	var flat []byte
 	if m4DevicesFlat != "" && r != nil && r.table != nil {
@@ -947,6 +950,9 @@ func (r *m4GoRunner) writeDevicesAtomic(b []byte) error {
 	track := r != nil && r.table != nil
 	if track {
 		m4Seen.paths(filepath.Dir(m4DevicesJSON), filepath.Dir(m4RefreshAckFile))
+		// 先保护已观测的设备。即使在发布两表之间退出，重启也不会丢失这次观测。
+		// 派生记录故障由 update 暂停清理，不能因此阻断在线状态更新。
+		_ = m4Seen.update(time.Now().Unix(), seenBootSec(), r.table.SnapshotLastSeen(), false)
 	}
 	if err := writeDevicesPayloadLocked(b, flat); err != nil {
 		if track {
@@ -954,9 +960,11 @@ func (r *m4GoRunner) writeDevicesAtomic(b []byte) error {
 		}
 		return err
 	}
-	if track {
-		// 维护用的派生记录失败只暂停自动清理。权威在线表仍可供页面和控制操作读取。
-		m4Seen.update(time.Now().Unix(), seenBootSec(), r.table.SnapshotLastSeen(), false)
+	if r != nil {
+		r.jsonSource, _ = os.Lstat(m4DevicesJSON)
+		if m4DevicesFlat != "" {
+			r.flatSource, _ = os.Lstat(m4DevicesFlat)
+		}
 	}
 	// 仅确认设备表已写入后通知，避免反复刷新流量或名称也唤醒巡检。
 	if r != nil && r.table != nil && (r.stopCtx == nil || r.stopCtx.Err() == nil) {
@@ -972,10 +980,33 @@ func (r *m4GoRunner) writeDevicesAtomic(b []byte) error {
 	return nil
 }
 
+func checkDeviceTarget(path string) error {
+	fi, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !runfs.ValidRegular(fi) {
+		return fmt.Errorf("设备文件类型异常 %s", path)
+	}
+	return nil
+}
+
 func writeDevicesPayloadLocked(b, flat []byte) error {
 	out := m4DevicesJSON
+	if len(b) > m4DevicesLimit || len(flat) > m4DevicesLimit {
+		m4GoWriteFails.Add(1)
+		return errors.New("设备表超出读取上限")
+	}
+	if err := checkDeviceTarget(out); err != nil {
+		m4GoWriteFails.Add(1)
+		logf("m4_owner: %v", err)
+		return err
+	}
 	tmp := fmt.Sprintf("%s.%d.%d", m4DevicesTmpGo, os.Getpid(), wdAtomicSeq.Add(1))
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		m4GoWriteFails.Add(1)
 		logf("m4_owner: 打开 %s 失败: %v", tmp, err)
@@ -1010,26 +1041,21 @@ func writeDevicesPayloadLocked(b, flat []byte) error {
 	}
 	m4GoWrites.Add(1)
 	if m4DevicesFlat != "" {
-		if err := wdWriteAtomic(m4DevicesFlat, flat, 0o644); err != nil {
-			logf("m4_owner: 写 %s 失败: %v", m4DevicesFlat, err)
-		}
+		return publishDevicesFlatLocked(flat)
 	}
 	return nil
 }
 
-func (r *m4GoRunner) writeDevicesFlatAtomic() {
-	if m4DevicesFlat == "" || r == nil || r.table == nil {
-		return
+func publishDevicesFlatLocked(flat []byte) error {
+	err := checkDeviceTarget(m4DevicesFlat)
+	if err == nil {
+		err = wdWriteAtomic(m4DevicesFlat, flat, 0644)
 	}
-	m4WriteMu.Lock()
-	defer m4WriteMu.Unlock()
-	if r.writeGen != 0 && r.writeGen < m4CurrentWriteGen {
-		return
-	}
-	flat := r.table.RenderFlat()
-	if err := wdWriteAtomic(m4DevicesFlat, flat, 0o644); err != nil {
+	if err != nil {
+		m4GoWriteFails.Add(1)
 		logf("m4_owner: 写 %s 失败: %v", m4DevicesFlat, err)
 	}
+	return err
 }
 
 func isDevicesJSONAlreadyEmpty(b []byte) bool {
@@ -1051,32 +1077,40 @@ func clearOnlineDevicesIfNonEmpty() {
 	defer m4WriteMu.Unlock()
 	m4CurrentWriteGen++
 
-	needWriteJSON := false
+	if err := clearDeviceFilesLocked(); err != nil {
+		m4Seen.paths(filepath.Dir(m4DevicesJSON), filepath.Dir(m4RefreshAckFile))
+		m4Seen.suspend(seenBootSec(), err)
+	}
+}
+
+func clearDeviceFilesLocked() error {
 	if m4DevicesJSON != "" {
-		if b, err := os.ReadFile(m4DevicesJSON); err == nil {
-			if !isDevicesJSONAlreadyEmpty(b) {
-				needWriteJSON = true
-			}
+		b, err := runfs.ReadRegular(m4DevicesJSON, m4DevicesLimit)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err == nil && !isDevicesJSONAlreadyEmpty(b) {
+			m4Seen.paths(filepath.Dir(m4DevicesJSON), filepath.Dir(m4RefreshAckFile))
+			_ = m4Seen.update(time.Now().Unix(), seenBootSec(), nil, false)
+			return writeDevicesPayloadLocked([]byte("{}"), nil)
 		}
 	}
-	needClearFlat := false
 	if m4DevicesFlat != "" {
-		if fi, err := os.Stat(m4DevicesFlat); err == nil && fi.Size() > 0 {
-			needClearFlat = true
+		fi, err := os.Lstat(m4DevicesFlat)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !runfs.ValidRegular(fi) {
+			return errors.New("设备派生表类型异常")
+		}
+		if fi.Size() != 0 {
+			return publishDevicesFlatLocked(nil)
 		}
 	}
-	if !needWriteJSON && !needClearFlat {
-		return
-	}
-	if needWriteJSON {
-		_ = writeDevicesPayloadLocked([]byte("{}"), nil)
-		return
-	}
-	if needClearFlat {
-		if err := wdWriteAtomic(m4DevicesFlat, nil, 0o644); err != nil {
-			logf("m4_owner: 归零 %s 失败: %v", m4DevicesFlat, err)
-		}
-	}
+	return nil
 }
 
 var m4LogWarnAt time.Time // 同 m4Log 由 m4WriteMu 保护
@@ -1377,7 +1411,7 @@ func collectStatsWithTable(parentCtx context.Context, table *devscan.Table) (map
 		macIP = table.SnapshotMACIP()
 	}
 	if m4DevicesJSON != "" {
-		if b, err := os.ReadFile(m4DevicesJSON); err == nil && len(b) > 0 && len(b) <= 4<<20 {
+		if b, err := runfs.ReadRegular(m4DevicesJSON, m4DevicesLimit); err == nil && len(b) > 0 {
 			var diskDevs map[string]struct {
 				IP string `json:"ip"`
 			}
@@ -1396,10 +1430,10 @@ func collectStatsWithTable(parentCtx context.Context, table *devscan.Table) (map
 
 	var v6MapBytes, v6RetBytes []byte
 	if m4StatsV6Map != "" {
-		v6MapBytes, _ = os.ReadFile(m4StatsV6Map)
+		v6MapBytes, _ = runfs.ReadRegular(m4StatsV6Map, m4DevicesLimit)
 	}
 	if m4StatsV6Retired != "" {
-		v6RetBytes, _ = os.ReadFile(m4StatsV6Retired)
+		v6RetBytes, _ = runfs.ReadRegular(m4StatsV6Retired, m4DevicesLimit)
 	}
 
 	return aggregateDualStackStats(v4Out, v6Out, macIP, string(v6MapBytes), string(v6RetBytes)), nil
