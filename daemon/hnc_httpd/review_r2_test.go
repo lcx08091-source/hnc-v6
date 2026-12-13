@@ -270,6 +270,9 @@ func TestR2ClearQueueOwnership(t *testing.T) {
 		t.Run(map[bool]string{false: "exclusive", true: "shared"}[shared], func(t *testing.T) {
 			k, dir, minor := hnc08Env(t)
 			if shared {
+				if err := rulesStore.SetDeviceField(dir, hnc08MAC, "delay_ms", 1); err != nil {
+					t.Fatal(err)
+				}
 				if err := rulesStore.SetDeviceField(dir, hnc08MAC, "delay_enabled", true); err != nil {
 					t.Fatal(err)
 				}

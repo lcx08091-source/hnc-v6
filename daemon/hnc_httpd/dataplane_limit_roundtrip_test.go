@@ -198,3 +198,55 @@ func TestLimitExplicitOfflineWinsOverStaleFlat(t *testing.T) {
 		t.Fatalf("stale snapshot applied: %+v", r)
 	}
 }
+
+func TestDeviceQueueQoSFailureKeepsEarlierIntent(t *testing.T) {
+	for _, mode := range []string{"failed", "concurrent", "pending", "notification_failed"} {
+		t.Run(mode, func(t *testing.T) {
+			_, dir, _ := hnc08Env(t)
+			prior := appQoSFirewallFn
+			t.Cleanup(func() { appQoSFirewallFn = prior })
+			appQoSFirewallFn = func(string, string, string, string, int, bool, bool) error {
+				if mode == "pending" || mode == "notification_failed" {
+					return nil
+				}
+				if mode == "concurrent" {
+					if err := rulesStore.SetDeviceField(dir, hnc08MAC, "mark_id", 88); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return errors.New("simulated firewall failure")
+			}
+			if mode == "notification_failed" {
+				if err := os.Mkdir(filepath.Join(dir, "run", "app_limit.dirty"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := actionAppQosSet(dir, map[string]string{"mac": hnc08MAC, "enabled": "true"})
+			dm, _, err := rulesStore.GetDeviceMap(dir, hnc08MAC)
+			if err != nil || !anyToRuleBool(dm["limit_enabled"]) {
+				t.Fatalf("limit lost %+v %v", dm, err)
+			}
+			switch mode {
+			case "failed":
+				if r.OK || r.Steps["config"] != actionStepCompensated || anyToRuleBool(dm["app_qos"]) {
+					t.Fatalf("false commit %+v %+v", r, dm)
+				}
+				if _, err := os.Stat(filepath.Join(dir, "run", "tc_restore_pending")); err != nil {
+					t.Fatal(err)
+				}
+			case "concurrent":
+				if r.OK || r.Steps["config"] != actionStepUnknown || anyToRuleInt(dm["mark_id"]) != 88 || !anyToRuleBool(dm["app_qos"]) {
+					t.Fatalf("concurrent edit lost %+v %+v", r, dm)
+				}
+			case "pending":
+				if !r.OK || r.Status != actionStatusPendingSync || r.Steps["watchdog"] != actionStepPending {
+					t.Fatalf("premature success: %+v", r)
+				}
+			case "notification_failed":
+				if r.OK || r.Status != actionStatusPartial || r.Steps["watchdog"] != actionStepFailed || !anyToRuleBool(dm["app_qos"]) {
+					t.Fatalf("watchdog failure hidden %+v %+v", r, dm)
+				}
+			}
+		})
+	}
+}

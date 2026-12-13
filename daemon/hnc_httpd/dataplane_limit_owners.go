@@ -3,20 +3,13 @@ package main
 import (
 	"path/filepath"
 	"strings"
+
+	"hnc.io/dpid/dataplan"
 )
 
-// 已保存关闭时，保留在输入框中的上次延迟/抖动/丢包参数不代表仍占用队列。
-// 仅旧版没有显式开关的规则才从数值推断。
+// 与规则生成器共用活动判定，关闭或参数全零时不占用叶子。
 func deviceHasDelayOwner(dm map[string]interface{}) bool {
-	if enabled, present := dm["delay_enabled"]; present {
-		return anyToRuleBool(enabled)
-	}
-	for _, f := range []string{"delay_ms", "jitter_ms", "loss_pct"} {
-		if numFieldGT0(dm[f]) {
-			return true
-		}
-	}
-	return false
+	return dataplan.DelayActive(dm)
 }
 
 // 清限速时保护其它仍然存在的叶子与应用子树，包括尚未写回设备配置的运行时状态。
