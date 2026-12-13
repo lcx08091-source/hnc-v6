@@ -3803,7 +3803,9 @@ function setVaultExport(btn) {
 function setVaultParseBundle(txt) {
   var s = String(txt || '').trim();
   if (!s) throw new Error('请先选择备份 JSON 文件或粘贴快照内容');
-  if (s.length > 4 * 1024 * 1024) throw new Error('备份文件超过 4 MB 上限');
+  if (s.length > 4 * 1024 * 1024 || (typeof Blob !== 'undefined' && new Blob([s]).size > 4 * 1024 * 1024)) {
+    throw new Error('备份文件超过 4 MiB 上限');
+  }
   var parsed;
   try { parsed = JSON.parse(s); } catch (e) { throw new Error('备份 JSON 语法错误：' + e.message); }
   if (!parsed || typeof parsed !== 'object' || !parsed.files || typeof parsed.files !== 'object') {
@@ -3826,6 +3828,15 @@ function backupWarnings(res) {
   if (res.dataplane_reloaded !== true) append('网络规则重载未确认，请核对设备状态');
   return notes.join(' · ');
 }
+function setVaultRefresh() {
+  return Promise.all([
+    typeof loadSettingsData === 'function' ? loadSettingsData().catch(function () { return false; }) : null,
+    typeof globalRefresh === 'function' ? globalRefresh().catch(function () { return false; }) : null,
+    typeof v6LoadCockpitAll === 'function' ? v6LoadCockpitAll().catch(function () { return false; }) : null
+  ]).then(function (results) {
+    return results.indexOf(false) < 0 && !S.cfgError && !S.alertCfgError;
+  });
+}
 function setVaultConfirmAndRestore(parsed, srcLabel) {
   var cnt = num(parsed.file_count, Object.keys(parsed.files || {}).length);
   var sha = String(parsed.sha256 || '');
@@ -3847,11 +3858,8 @@ function setVaultConfirmAndRestore(parsed, srcLabel) {
       var restoredCnt = res.restored_count, warning = backupWarnings(res);
       setVaultSyncMeta(res.sha256 || sha, cnt, restoredCnt);
       SET_VAULT.lastWarning = warning;
-      return Promise.all([
-        typeof loadSettingsData === 'function' ? loadSettingsData().catch(function () { return false; }) : null,
-        typeof globalRefresh === 'function' ? globalRefresh().catch(function () { return false; }) : null
-      ]).then(function (results) {
-        if (results.indexOf(false) >= 0) SET_VAULT.lastWarning = [warning, '状态刷新失败，请重试'].filter(Boolean).join(' · ');
+      return setVaultRefresh().then(function (fresh) {
+        if (!fresh) SET_VAULT.lastWarning = [warning, '状态刷新失败，请重试'].filter(Boolean).join(' · ');
         if (S.page === 'settings') renderSettings(false);
         var msg = '已恢复 ' + restoredCnt + ' 项配置';
         if (SET_VAULT.lastWarning) toast(msg + ' · ' + SET_VAULT.lastWarning, 'warn');
@@ -3859,8 +3867,17 @@ function setVaultConfirmAndRestore(parsed, srcLabel) {
         return true;
       });
     }).catch(function (e) {
-      toast('恢复整机配置失败：' + errText(e), 'err');
-      return false;
+      if (e.status >= 400 && e.status < 500) {
+        toast('恢复请求被拒绝 · ' + errText(e), 'err');
+        return false;
+      }
+      // 写入可能早于断连或超时完成。只读取状态，不重复覆盖整机配置。
+      return setVaultRefresh().then(function (fresh) {
+        SET_VAULT.lastWarning = '配置恢复结果未确认 · ' + (fresh ? '已重新读取，请核对当前配置' : '状态刷新失败，请重新读取');
+        if (S.page === 'settings') renderSettings(false);
+        toast(SET_VAULT.lastWarning + ' · ' + errText(e), 'err');
+        return false;
+      });
     });
   });
 }
@@ -3903,11 +3920,11 @@ function setVaultBindGlobalDelegate() {
   });
   document.addEventListener('change', function (ev) {
     var fi = ev.target;
-    if (!fi || fi.id !== 'set-vault-file') return;
+    if (!fi || (fi.id !== 'set-vault-file' && fi.id !== 'v6-backup-file')) return;
     var file = fi.files && fi.files[0];
     if (!file) return;
     if (file.size > 4 * 1024 * 1024) {
-      toast('备份文件超过 4 MB 上限', 'err');
+      toast('备份文件超过 4 MiB 上限', 'err');
       fi.value = '';
       return;
     }
