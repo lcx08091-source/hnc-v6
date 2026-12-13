@@ -128,6 +128,11 @@ done
 }
 
 # 热点转发恢复需要 IPC，hotspotd 放在第二批。先终止启动脚本及所有重拉入口。
+# 待启动的后台任务可能还没有 PID。使清理前排队的热点开启请求全部过期。
+if [ -f "$HNC_DIR/bin/hotspot_autostart.sh" ]; then
+    HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hotspot_autostart.sh" cancel-pending >> "$LOG" 2>&1 ||
+        cleanup_error "cannot cancel queued hotspot worker"
+fi
 _cleanup_stop_group service sentinel watchdog dpid_guard launcher dpid hotspot httpd
 _guard="${0%/*}/hnc_offload_guard.sh"
 [ -f "$_guard" ] || _guard="$HNC_DIR/bin/hnc_offload_guard.sh"

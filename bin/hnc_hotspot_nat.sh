@@ -5,7 +5,6 @@ umask 077
 HNC_DIR=${HNC_DIR:-/data/local/hnc}
 run="$HNC_DIR/run"
 owner="$run/hotspot_nat.owner"
-lock="$run/hotspot_nat.lock"
 forward=/proc/sys/net/ipv4/ip_forward
 if [ "${HNC_TEST_MODE:-}" = 1 ]; then
     forward=${HNC_HOTSPOT_FORWARD:-$forward}
@@ -19,22 +18,8 @@ log_error() { printf '[hotspot NAT] %s\n' "$*" >> "$HNC_DIR/logs/hotspot.log"; }
 [ -f "$HNC_DIR/bin/tc_ownership.sh" ] && [ ! -L "$HNC_DIR/bin/tc_ownership.sh" ] || exit 1
 . "$HNC_DIR/bin/tc_ownership.sh"
 
-hs_unlock() {
-    [ "$(tc_marker_value "$lock/owner")" = "$ticket" ] || return 1
-    rm -f "$lock/owner" && rmdir "$lock"
-}
-hs_lock() {
-    local now
-    now=$(date +%s) || return 1
-    ticket="$$ hotspot $now"
-    if ! mkdir "$lock" 2>/dev/null; then
-        [ -d "$lock" ] && [ ! -L "$lock" ] && tc_regular_or_missing "$lock/owner" || return 1
-        tc_lock_reclaim "$lock" "$now" "" v6 && mkdir "$lock" 2>/dev/null || return 1
-    fi
-    tc_save_marker "$lock/owner" "$ticket" || { rmdir "$lock"; return 1; }
-    trap 'hs_unlock' EXIT
-    trap 'exit 1' INT TERM HUP
-}
+[ -f "$HNC_DIR/bin/hnc_compat.sh" ] && [ ! -L "$HNC_DIR/bin/hnc_compat.sh" ] || exit 1
+HNC_COMPAT_LIB=1 . "$HNC_DIR/bin/hnc_compat.sh"
 
 # Resolve exactly one RFC 1918 / RFC 6598 prefix. Reject prefixes extending
 # beyond the private space, multiple addresses, malformed masks and host routes.
@@ -215,7 +200,7 @@ hs_main() {
         cleanup) [ -z "${2:-}" ] || hs_iface "$2" || return 64 ;;
         *) return 64 ;;
     esac
-    hs_lock || return 75
+    hnc_hotspot_lock nat || return 75
     boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || return 1
     [ "${#boot}" = 36 ] || return 1
     if [ -e "$owner" ] || [ -L "$owner" ]; then

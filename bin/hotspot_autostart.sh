@@ -94,7 +94,7 @@ get_rule_str() {
 
 get_setting() {
     local val
-    val=$(settings get global "$1" 2>/dev/null) || return 1
+    val=$(_hc_radio settings get global "$1" 2>/dev/null) || return 1
     [ "$val" = "null" ] || printf '%s\n' "$val"
 }
 
@@ -143,7 +143,7 @@ teardown_nat() {
 }
 request_stop() {
     local result
-    result=$("$@" 2>&1) || return 1
+    result=$(_hc_radio "$@" 2>&1) || return 1
     printf '%s\n' "$result" | grep -qiE 'error|fail|invalid|denied|unknown|not[[:space:]]|false|usage|no shell' && return 1
     return 0
 }
@@ -151,8 +151,35 @@ request_stop() {
 CMD=${1:-start}
 
 case "$CMD" in
+    start|start-now|stop|generation|cancel-pending)
+        log_error() { log "$*"; }
+        for lib in tc_ownership hnc_compat; do
+            [ -f "$HNC_DIR/bin/$lib.sh" ] && [ ! -L "$HNC_DIR/bin/$lib.sh" ] || {
+                log "hotspot helper unavailable, use system settings"
+                exit 1
+            }
+        done
+        . "$HNC_DIR/bin/tc_ownership.sh"
+        HNC_COMPAT_LIB=1 . "$HNC_DIR/bin/hnc_compat.sh"
+        _HC_HS_EXPECTED=""
+        ;;
+esac
+
+hotspot_require_current() {
+    hnc_hotspot_current && return 0
+    log "cancelled stale hotspot request"
+    exit 75
+}
+
+case "$CMD" in
+
+generation) hnc_hotspot_generation; exit $? ;;
+cancel-pending) hnc_hotspot_cancel; exit $? ;;
 
 start|start-now)
+    _HC_HS_EXPECTED=${4:-}
+    if [ -z "$_HC_HS_EXPECTED" ]; then _HC_HS_EXPECTED=$(hnc_hotspot_generation) || exit 75; fi
+    hotspot_require_current
     log "=== Hotspot autostart begin (cmd=$CMD) ==="
     # v5.12: 开机自启(start)先问定时/充电规则; 手动"立即开启"(start-now)不受限。
     if [ "$CMD" = "start" ] && [ -f "$HNC_DIR/bin/hotspot_schedule.sh" ] \
@@ -187,17 +214,15 @@ start|start-now)
         fi
     fi
 
-    # 保留系统 SELinux 边界。只使用当前 ROM 提供并授权的接口。
-    [ -f "$HNC_DIR/bin/hnc_compat.sh" ] && [ ! -L "$HNC_DIR/bin/hnc_compat.sh" ] || {
-        log "hotspot method probe unavailable, use system settings"
-        exit 1
-    }
-    HNC_COMPAT_LIB=1 . "$HNC_DIR/bin/hnc_compat.sh"
+    # 不在开机延迟期间持锁。停止请求先换代，再等当前命令结束。
+    hnc_hotspot_lock radio || { log "hotspot worker busy"; exit 75; }
+    hotspot_require_current
 
     # softap 不要求开启 STA。等待 WifiService 就绪，兼容仅有 svc 的旧设备。
     i=0
     while command -v cmd >/dev/null 2>&1 && [ "$i" -lt 15 ]; do
-        [ -n "$(cmd wifi status 2>/dev/null)" ] && break
+        hotspot_require_current
+        [ -n "$(_hc_radio cmd wifi status 2>/dev/null)" ] && break
         sleep 1; i=$((i+1))
     done
 
@@ -213,14 +238,17 @@ start|start-now)
     [ -z "$AP_SSID" ] && AP_SSID="MyHotspot"
 
     # 只按帮助列出的安全类型尝试。未知回执必须先读回，不能继续重发。
+    hotspot_require_current
     hnc_softap_probe
     CHAIN="$HNC_SOFTAP_CHAIN"
     USED=""; START_METHOD=""
     try_hotspot_method() {
         local method=$1 rc
+        hotspot_require_current
         case "$method" in softap*) [ -n "$AP_PASS" ] || return 1 ;; esac
         hnc_softap_try "$method" "$AP_SSID" "$AP_PASS" >/dev/null 2>&1
         rc=$?
+        hotspot_require_current
         case "$rc" in 0|75) ;; *) log "method $method failed"; return 1 ;; esac
         USED=$method
         case "$method" in softap*) START_METHOD=softap_local ;; *) START_METHOD=system ;; esac
@@ -244,6 +272,7 @@ start|start-now)
     [ -f "$HNC_DIR/bin/hnc_iface.sh" ] && HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hnc_iface.sh" invalidate 2>/dev/null
     ap=""; i=0
     while [ "$i" -lt 8 ]; do
+        hotspot_require_current
         ap=$(detect_ap_iface "") && [ -n "$ap" ] && break
         ap=""; i=$((i+1)); sleep 1
     done
@@ -252,6 +281,7 @@ start|start-now)
         log "hotspot start requested via $USED, interface unverified"
         exit 75
     fi
+    hotspot_require_current
     hnc_softap_record "$USED" 1 "ap=$ap sec=$HNC_SOFTAP_SEC_USED"
     log "started via $USED (ap=$ap)"
     rm -f "$HNC_DIR/run/uplink_unsupported" "$HNC_DIR/run/uplink_fail_count" "$HNC_DIR/run/uplink_unsupported_logged" 2>/dev/null || true
@@ -265,6 +295,13 @@ start|start-now)
 
 stop)
     rc=0
+    hnc_hotspot_cancel || { log "cannot cancel outstanding requests"; rc=1; }
+    i=0
+    while ! hnc_hotspot_lock radio; do
+        [ "$i" -lt 24 ] || { log "cannot stop: radio worker still busy"; exit 75; }
+        sleep 0.25 2>/dev/null || sleep 1
+        i=$((i+1))
+    done
     teardown_nat || { log "NAT cleanup incomplete"; rc=1; }
     if request_stop cmd wifi stop-softap || request_stop cmd tethering untether wifi || request_stop svc wifi hotspot disable; then
         log "Stop command sent; waiting for system state"

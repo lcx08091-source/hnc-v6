@@ -952,12 +952,13 @@ if [ ! -L "$RULES_JSON" ] && [ -f "$RULES_JSON" ]; then
 fi
 
 # 用户仅要求恢复 HNC 时，保持系统热点原有开关状态。
-if [ "$HOTSPOT_AUTO" = "true" ] && [ "$_HNC_MANUAL_RESUME" != 1 ]; then
+if [ "$HOTSPOT_AUTO" = "true" ] && [ "$_HNC_MANUAL_RESUME" != 1 ] &&
+    _hs_epoch=$(sh "$HNC_DIR/bin/hotspot_autostart.sh" generation) && [ -n "$_hs_epoch" ]; then
     log "hotspot_auto=true, launching hotspot_autostart.sh in background..."
     (
         sleep 5 || exit 1
         check_pause
-        sh "$HNC_DIR/bin/hotspot_autostart.sh" start
+        sh "$HNC_DIR/bin/hotspot_autostart.sh" start "" "" "$_hs_epoch"
         _hs_rc=$?
         case "$_hs_rc" in
             0) ;;
@@ -966,8 +967,12 @@ if [ "$HOTSPOT_AUTO" = "true" ] && [ "$_HNC_MANUAL_RESUME" != 1 ]; then
         esac
         exit "$_hs_rc"
     ) >> "$HNC_DIR/logs/hotspot.log" 2>&1 &
-    echo $! > "$RUN/hotspot.pid"
-    log "Hotspot autostart scheduled (PID: $(cat "$RUN/hotspot.pid" 2>/dev/null))"
+    _hs_pid=$!
+    _hs_tmp=$(mktemp "$RUN/.hotspot.pid.XXXXXX") &&
+        [ ! -L "$RUN/hotspot.pid" ] && [ ! -d "$RUN/hotspot.pid" ] &&
+        printf '%s\n' "$_hs_pid" > "$_hs_tmp" && mv -f "$_hs_tmp" "$RUN/hotspot.pid" ||
+        { rm -f "$_hs_tmp" 2>/dev/null; log "cannot record hotspot worker PID"; }
+    log "Hotspot autostart scheduled (PID: $_hs_pid)"
 else
     log "skipping hotspot autostart"
 fi

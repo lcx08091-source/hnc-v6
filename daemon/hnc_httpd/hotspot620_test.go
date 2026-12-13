@@ -118,3 +118,37 @@ func TestHotspotRequestAcknowledgement620(t *testing.T) {
 		t.Error("started while paused")
 	}
 }
+
+func TestHotspotQueuedGeneration620(t *testing.T) {
+	d := t.TempDir()
+	writeFileT(t, filepath.Join(d, "data/rules.json"), "{}")
+	cancel := filepath.Join(d, "run/hotspot.cancel")
+	const token = "1234567890123456abcdef0123456789"
+	writeFileT(t, cancel, token+"\n")
+	writeFileT(t, filepath.Join(d, "bin/hotspot_autostart.sh"), `echo "${4:-missing}" > "$HNC_DIR/request"`)
+	if got := actionHotspotStart(d); !got.OK || got.Status != "queued" {
+		t.Fatal("valid generation was not queued")
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		if b, _ := os.ReadFile(filepath.Join(d, "request")); len(b) > 0 {
+			if string(b) != token+"\n" {
+				t.Error("queued worker has no generation")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("worker did not run")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := os.Remove(cancel); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(d, "data/rules.json"), cancel); err != nil {
+		t.Fatal(err)
+	}
+	if actionHotspotStart(d).OK {
+		t.Error("queued with invalid marker")
+	}
+}
