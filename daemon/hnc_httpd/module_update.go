@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"io"
 	"net/http"
@@ -19,7 +19,7 @@ const hncUpdateRaw = "https://raw.githubusercontent.com/" + hncUpdateRepo + "/"
 const hncReleases = "https://github.com/" + hncUpdateRepo + "/releases/"
 const hncManifestMax = 8192
 
-var hncReleaseVersion = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.?[0-9]+(\.[0-9]+){0,3})?(-(hotfix|hf)[0-9]+(\.[0-9]+)?)?$`)
+var hncReleaseVersion = regexp.MustCompile(`^v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-(alpha|beta|rc)\.?([0-9]+)((?:\.[0-9]+){0,3}))?(-(?:hotfix|hf)[0-9]+(?:\.[0-9]+)?)?$`)
 
 type moduleManifest struct {
 	Version   string `json:"version"`
@@ -49,16 +49,52 @@ func (m moduleManifest) packageURL(arch string) string {
 	return hncReleases + "download/" + m.Version + "/HNC-" + strings.ReplaceAll(m.Version, ".", "_") + "-" + suffix + ".zip"
 }
 
-func (m moduleManifest) valid(channel string) bool {
+// v6 正式版的末四位是补丁号，下一小版本的预发布占用当前系列的保留区。
+// 例如 v6.1.1 = 6010001，v6.2.0-rc.1 = 6019301，v6.2.0 = 6020000。
+// 先核对系列和区间，避免把带错 versionCode 的旧版提示成更新。
+func (m moduleManifest) validVersion(channel string) bool {
+	if len(m.Version) > 64 || m.Code < 1000000 || m.Code > 999999999 || moduleManifestURL(channel) == "" {
+		return false
+	}
 	match := hncReleaseVersion.FindStringSubmatch(m.Version)
-	if match == nil || len(m.Version) > 64 || m.Code < 1000000 || m.Code > 999999999 || moduleManifestURL(channel) == "" {
+	if match == nil {
 		return false
 	}
-	pre := match[1] != ""
-	if pre && channel == "stable" || pre != (m.Code%10000 >= 9101) || m.Code%10000 == 9100 {
+	major, err1 := strconv.Atoi(match[1])
+	minor, err2 := strconv.Atoi(match[2])
+	patch, err3 := strconv.Atoi(match[3])
+	if err1 != nil || err2 != nil || err3 != nil || major > 999 || minor > 99 || patch >= 9100 {
 		return false
 	}
-	return m.Zip == m.packageURL("arm64") && m.Changelog == hncUpdateRaw+m.Version+"/CHANGELOG.md"
+	series, tail := major*100+minor, m.Code%10000
+	stage, hotfix := match[4], match[7] != ""
+	if stage == "" {
+		// 旧版曾把补丁号乘以 100，hotfix 也可能单独递增版本码。
+		return m.Code/10000 == series && tail < 9100 && (major < 6 || hotfix || tail == patch)
+	}
+	if channel != "dev" || m.Code/10000 != series-1 {
+		return false
+	}
+	base, end := 9300, 9999
+	switch stage {
+	case "alpha":
+		base, end = 9100, 9199
+	case "beta":
+		base, end = 9200, 9299
+	}
+	if tail <= base || tail > end {
+		return false
+	}
+	if match[6] != "" || hotfix {
+		// 旧式多段候选号及热修订没有唯一的序号换算方式。
+		return true
+	}
+	n, err := strconv.Atoi(match[5])
+	return err == nil && n == tail-base
+}
+
+func (m moduleManifest) valid(channel string) bool {
+	return m.validVersion(channel) && m.Zip == m.packageURL("arm64") && m.Changelog == hncUpdateRaw+m.Version+"/CHANGELOG.md"
 }
 
 func fetchModuleManifest(ctx context.Context, channel string, transport http.RoundTripper) (moduleManifest, error) {
@@ -80,6 +116,7 @@ func fetchModuleManifest(ctx context.Context, channel string, transport http.Rou
 	if resp.StatusCode != http.StatusOK {
 		return m, errors.New("无法获取更新清单")
 	}
+	// json/v2 默认拒绝重复字段，避免不同客户端选择不同的版本码或资产。
 	b, err := io.ReadAll(io.LimitReader(resp.Body, hncManifestMax+1))
 	if err != nil || len(b) > hncManifestMax || json.Unmarshal(b, &m) != nil || !m.valid(channel) {
 		return moduleManifest{}, errors.New("更新清单校验失败")
