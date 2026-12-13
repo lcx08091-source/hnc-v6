@@ -239,20 +239,34 @@ func TestHNC06UnwiredIdleAndOverloadAreDistinguishable(t *testing.T) {
 		}
 	}
 
-	// 真实过载: 塞满隔离队列后, 副作用投递必须被拒绝且可见。
-	for i := 0; i < 256; i++ {
-		err := hub.DataplaneBulkhead.TrySubmit(func(ctx context.Context) error {
-			time.Sleep(150 * time.Millisecond)
+	// 等待唯一消费者明确就位后再填满队列。旧用例在消费者首次取走元素前
+	// 可能观测到一次队满，随后空出一格，导致被测请求正常入列。
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	bh := hub.DataplaneBulkhead
+	if err := bh.TrySubmit(func(ctx context.Context) error {
+		close(entered)
+		select {
+		case <-release:
 			return nil
-		})
-		if err != nil {
-			break
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("等待消费者启动超时")
+	}
+	for i := 0; i < cap(bh.queue); i++ {
+		if err := bh.TrySubmit(func(context.Context) error { return nil }); err != nil {
+			t.Fatalf("queue slot %d: %v", i, err)
 		}
 	}
-	// 副作用投递走全局 hub(生产环境只有一个 server); 本用例显式把全局 hub 指向本 server 的 hub。
-	prevHub := defaultGlobalHub.Load()
-	defaultGlobalHub.Store(hub)
-	t.Cleanup(func() { defaultGlobalHub.Store(prevHub) })
+	prevHub := defaultGlobalHub.Swap(hub)
+	defer defaultGlobalHub.Store(prevHub)
 	syncNativeDataplaneSideEffects(dir, "aa:bb:cc:dd:ee:06")
 
 	snap2 := hub.RefreshSnapshotNow()

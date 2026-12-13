@@ -300,6 +300,9 @@ type Bulkhead struct {
 
 	name             string
 	queue            chan *bulkheadTask
+	publishMu        sync.RWMutex
+	lifetime         context.Context
+	stopTasks        context.CancelFunc
 	runawaySem       chan struct{}
 	stopCh           chan struct{}
 	nowNs            func() int64
@@ -335,7 +338,9 @@ func newBulkheadWithClock(cfg BulkheadConfig, nowNs func() int64) *Bulkhead {
 	if cfg.MaxStaleAge <= 0 {
 		cfg.MaxStaleAge = bulkheadHealthyMaxAge
 	}
+	lifetime, cancel := context.WithCancel(context.Background())
 	b := &Bulkhead{
+		lifetime: lifetime, stopTasks: cancel,
 		nowNs:            nowNs,
 		name:             cfg.Name,
 		queue:            make(chan *bulkheadTask, cfg.QueueSize),
@@ -424,9 +429,22 @@ func (b *Bulkhead) Close() {
 	if b == nil {
 		return
 	}
-	b.closed.Store(true)
 	b.stopOnce.Do(func() {
+		// 与入队互斥，确保关闭后没有请求被留在无人消费的队列里。
+		b.publishMu.Lock()
+		defer b.publishMu.Unlock()
+		b.closed.Store(true)
 		close(b.stopCh)
+		b.stopTasks()
+		for {
+			select {
+			case t := <-b.queue:
+				t.canceled.Store(true)
+				t.releaseProbe(b)
+			default:
+				return
+			}
+		}
 	})
 }
 
@@ -463,23 +481,19 @@ func (b *Bulkhead) allowSubmission(nowMono int64) (isHalfOpenProbe bool, err err
 	return true, nil
 }
 
-// TrySubmit 非阻塞异步投递任务到舱壁队列(队列满或熔断打开时立即返回错误, 绝不阻塞调用方)。
-func (b *Bulkhead) TrySubmit(fn func(ctx context.Context) error) error {
-	if b == nil || fn == nil {
-		return nil
+// enqueue 只在发布时持读锁，绝不在等工作完成、调用业务代码时持锁。
+func (b *Bulkhead) enqueue(task *bulkheadTask) error {
+	b.publishMu.RLock()
+	defer b.publishMu.RUnlock()
+	if b.closed.Load() {
+		task.releaseProbe(b)
+		return ErrBulkheadClosed
 	}
-	isProbe, err := b.allowSubmission(b.nowNs())
-	if err != nil {
+	if err := task.ctx.Err(); err != nil {
+		task.releaseProbe(b)
 		return err
 	}
 	b.StartActor()
-	task := &bulkheadTask{
-		ctx:     context.Background(),
-		timeout: b.defaultTimeout,
-		fn:      fn,
-		isProbe: isProbe,
-	}
-	// 空闲休眠后首次入队先刷新心跳锚点, 避免入队到 actorLoop 取出间的微秒窗口出现伪老化
 	if !b.inFlight.Load() && len(b.queue) == 0 {
 		b.actorBeatMonoNs.Store(b.nowNs())
 	}
@@ -492,6 +506,24 @@ func (b *Bulkhead) TrySubmit(fn func(ctx context.Context) error) error {
 		b.totalRejected.Add(1)
 		return ErrBulkheadQueueFull
 	}
+}
+
+// TrySubmit 非阻塞异步投递任务到舱壁队列(队列满或熔断打开时立即返回错误, 绝不阻塞调用方)。
+func (b *Bulkhead) TrySubmit(fn func(ctx context.Context) error) error {
+	if b == nil || fn == nil {
+		return nil
+	}
+	isProbe, err := b.allowSubmission(b.nowNs())
+	if err != nil {
+		return err
+	}
+	task := &bulkheadTask{
+		ctx:     context.Background(),
+		timeout: b.defaultTimeout,
+		fn:      fn,
+		isProbe: isProbe,
+	}
+	return b.enqueue(task)
 }
 
 // Execute 在隔离舱壁内同步等待结果(受 timeout、队列容量、异常隔离罩及半开熔断器多重保护)。
@@ -509,7 +541,6 @@ func (b *Bulkhead) Execute(parentCtx context.Context, timeout time.Duration, fn 
 	if err != nil {
 		return err
 	}
-	b.StartActor()
 	doneCh := make(chan error, 1)
 	task := &bulkheadTask{
 		ctx:     parentCtx,
@@ -518,16 +549,8 @@ func (b *Bulkhead) Execute(parentCtx context.Context, timeout time.Duration, fn 
 		doneCh:  doneCh,
 		isProbe: isProbe,
 	}
-	if !b.inFlight.Load() && len(b.queue) == 0 {
-		b.actorBeatMonoNs.Store(b.nowNs())
-	}
-	select {
-	case b.queue <- task:
-		b.totalSubmitted.Add(1)
-	default:
-		task.releaseProbe(b)
-		b.totalRejected.Add(1)
-		return ErrBulkheadQueueFull
+	if err := b.enqueue(task); err != nil {
+		return err
 	}
 
 	waitTimer := time.NewTimer(timeout + 250*time.Millisecond)
@@ -636,6 +659,7 @@ func (b *Bulkhead) executeInlineWithRetry(fn func() (retrySlow bool, err error))
 }
 
 func (b *Bulkhead) actorLoop() {
+	defer b.actorRunning.Store(false)
 	b.Beat()
 	for {
 		select {
@@ -645,7 +669,7 @@ func (b *Bulkhead) actorLoop() {
 			if task == nil {
 				continue
 			}
-			if task.canceled.Load() {
+			if b.closed.Load() || task.canceled.Load() {
 				task.releaseProbe(b)
 				b.Beat()
 				continue
@@ -684,6 +708,15 @@ func (b *Bulkhead) executeTaskIsolated(task *bulkheadTask) error {
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
+	unlink := context.AfterFunc(b.lifetime, cancel)
+	defer unlink()
+	if b.closed.Load() || task.canceled.Load() || ctx.Err() != nil {
+		task.releaseProbe(b)
+		if err := parent.Err(); err != nil {
+			return err
+		}
+		return ErrBulkheadClosed
+	}
 
 	// 若此前遗留的卡死任务已占满逃逸槽位, 直接按超时快速拒绝, 杜绝无界 goroutine 泄漏。
 	select {
@@ -717,6 +750,14 @@ func (b *Bulkhead) executeTaskIsolated(task *bulkheadTask) error {
 				}
 			}
 		}()
+		if b.closed.Load() || ctx.Err() != nil || task.canceled.Load() {
+			err := ctx.Err()
+			if err == nil {
+				err = ErrBulkheadClosed
+			}
+			resCh <- taskOutcome{err: err}
+			return
+		}
 		err := task.fn(ctx)
 		resCh <- taskOutcome{err: err}
 	}()
@@ -1011,33 +1052,43 @@ func NewCoreHub(s *server) *CoreHub {
 	}
 	_ = h.ensureShmLockCh()
 	h.RefreshSnapshotNow()
-	defaultGlobalHub.CompareAndSwap(nil, h)
 	return h
 }
 
 // CoreHub 获取或惰性绑定当前 *server 的四舱壁中枢实例(并发安全, 快路径 sync.Map Load)。
 func (s *server) CoreHub() *CoreHub {
 	if s == nil {
-		if gh := defaultGlobalHub.Load(); gh != nil {
-			return gh
+		for {
+			if gh := defaultGlobalHub.Load(); gh != nil {
+				return gh
+			}
+			nh := NewCoreHub(nil)
+			if defaultGlobalHub.CompareAndSwap(nil, nh) {
+				return nh
+			}
+			nh.Close()
 		}
-		nh := NewCoreHub(nil)
-		if defaultGlobalHub.CompareAndSwap(nil, nh) {
-			return nh
-		}
-		nh.Close()
-		return defaultGlobalHub.Load()
+	}
+	// 只有实际绑定的实例能作为全局回退。退出期间迟到的读取仍用最后一帧，
+	// 禁止 Close 删除映射后又从另一个后台任务拉起新实例。
+	if stopped := s.finalHub.Load(); stopped != nil {
+		return stopped
 	}
 	if v, ok := serverHubMap.Load(s); ok {
 		return v.(*CoreHub)
 	}
-	nh := NewCoreHub(s)
-	actual, loaded := serverHubMap.LoadOrStore(s, nh)
-	if loaded {
-		nh.Close()
-		return actual.(*CoreHub)
+	s.hubInit.Lock()
+	defer s.hubInit.Unlock()
+	if stopped := s.finalHub.Load(); stopped != nil {
+		return stopped
 	}
-	return nh
+	if v, ok := serverHubMap.Load(s); ok {
+		return v.(*CoreHub)
+	}
+	h := NewCoreHub(s)
+	serverHubMap.Store(s, h)
+	defaultGlobalHub.CompareAndSwap(nil, h)
+	return h
 }
 
 // coreHubRefreshInterval 根据全局活动档位计算 CoreHub 快照刷新间隔; 返回 0 表示彻底休眠(0 唤醒)。
@@ -1130,18 +1181,28 @@ func (h *CoreHub) refreshLoop(extStop <-chan struct{}) {
 	}
 }
 
-// CoreHubLoop 供 main.go 以 `go srv.CoreHubLoop(stopCh)` 方式挂载。
+// CoreHubLoop 用于独立运行。主服务按 HTTP 和采集器的退出顺序管理生存期。
 func (s *server) CoreHubLoop(stop <-chan struct{}) {
 	if s == nil {
 		return
 	}
 	h := s.CoreHub()
-	h.Start(stop)
+	h.Start(nil)
 	select {
 	case <-stop:
-		h.Close()
+		s.closeCoreHub(h)
 	case <-h.stopCh:
 	}
+}
+
+func (s *server) closeCoreHub(h *CoreHub) {
+	if s == nil || h == nil {
+		return
+	}
+	s.hubInit.Lock()
+	s.finalHub.Store(h)
+	s.hubInit.Unlock()
+	h.Close()
 }
 
 // Close 停止后台刷新协程与全部四个隔离舱壁。
@@ -1212,6 +1273,9 @@ func (h *CoreHub) triggerAsyncRefreshIfStale() {
 func (h *CoreHub) RefreshSnapshotNow() *WorldSnapshot {
 	if h == nil {
 		return nil
+	}
+	if h.closed.Load() {
+		return h.Snapshot()
 	}
 	now := time.Now()
 	nowMono := monoNowNs()

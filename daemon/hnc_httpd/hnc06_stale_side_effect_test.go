@@ -19,7 +19,7 @@ func TestHNC06QueuedSideEffectReReadsCurrentState(t *testing.T) {
 	defer hub.Close()
 	prev := defaultGlobalHub.Load()
 	defaultGlobalHub.Store(hub)
-	t.Cleanup(func() { defaultGlobalHub.Store(prev) })
+	defer defaultGlobalHub.Store(prev)
 
 	const mac = "aa:bb:cc:dd:ee:06"
 	appLimits := filepath.Join(dir, "data", "app_limits.json")
