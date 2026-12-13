@@ -177,7 +177,7 @@ async function test() {
     await ctx.api.action(action, {repair:' YES '});
     await ctx.api.action(action, {repair:'0', resync:'false'});
     await ctx.api.action('rule_set', {resync:'1'});
-    assert.deepEqual(calls.requests.map(c=>Number(c.match(/--max-time (\d+)/)[1])), [175,175,30,10],
+    assert.deepEqual(calls.requests.map(c=>Number(c.match(/--max-time (\d+)/)[1])), [175,175,30,37],
       '只有核验动作的显式修复使用长超时');
   }
   {
@@ -206,7 +206,7 @@ async function test() {
     assert.equal(requests.length,1);
     const device=ctx.api.action('rule_set',{});
     await settleCallbacks();
-    assert.equal(timer,12000);
+    assert.equal(timer,40000);
     const busy=await rejected(ctx.api.action('dataplane_verify_run',{resync:1}));
     assert.equal(busy.status,409);
     finish('{"ok":true}'); await device;
@@ -229,16 +229,18 @@ async function test() {
       ['delay_set',125,130000], ['delay_clear',125,130000], ['rule_sqm',125,130000],
       ['device_merge',425,430000], ['device_unmerge',425,430000],
       ['/api/backup',425,430000], ['/api/restore',425,430000], ['/api/v6/native_subtrees',175,180000,{action:'full_restore'}],
-      ['/api/v6/native_subtrees',6,9000,{action:'tune_qos'}], ['debug_bundle',105,110000], ['rule_set',10,12000]
+      ['/api/v6/native_subtrees',6,9000,{action:'tune_qos'}], ['debug_bundle',105,110000], ['rule_set',37,40000], ['rule_clear',37,40000], ['device_rename',10,12000]
     ];
     const submit=(ctx,name,body)=>name.startsWith('/') ? ctx.api.post(name,body||{}) : ctx.api.action(name,body||{});
     const {ctx,calls}=bridge('next0',tests.map(()=>good));
-    const browser=bridge('browser').ctx, timers=[];
+    const browser=bridge('browser').ctx, timers=[], bridgeTimers=[];
+    ctx.setTimeout=(fn,ms)=>{bridgeTimers.push(ms);return setTimeout(fn,ms);};
     browser.setTimeout=(fn,ms)=>{if (ms>=6000) timers.push(ms); return setTimeout(fn,ms);};
     browser.fetch=async()=>({ok:true,status:200,text:async()=>'{"ok":true}'});
     for (const [name,sec,ms,body] of tests) {
       await submit(ctx,name,body);
       assert.equal(Number(calls.requests.at(-1).match(/--max-time (\d+)/)[1]),sec,'管理器预算 '+name);
+      if (name==='rule_set'||name==='rule_clear') assert.equal(bridgeTimers.at(-1),42000,'管理器回调另留两秒 '+name);
       await submit(browser,name,body);
       assert.equal(timers.at(-1),ms,'浏览器预算 '+name);
     }
