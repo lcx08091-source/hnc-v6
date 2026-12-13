@@ -250,10 +250,12 @@ func saveAppLimits(hncDir string, file AppLimitFile) error {
 //
 // rc30.12.14: 从 os.Create 改成 WriteFile, 不留 FD 悬挂.
 // (老代码 _, _ = os.Create(marker) 返回 *os.File 但没 Close, 长期运行积累 FD 泄漏)
-func triggerAppLimitApply(hncDir string) {
+func triggerAppLimitApply(hncDir string) error {
 	marker := filepath.Join(hncDir, "run", "app_limit.dirty")
-	_ = os.MkdirAll(filepath.Dir(marker), 0o755)
-	_ = os.WriteFile(marker, []byte{}, 0o644)
+	if err := os.MkdirAll(filepath.Dir(marker), 0755); err != nil {
+		return err
+	}
+	return writeFileAtomicWithPerm(marker, nil, 0644)
 }
 
 // loadAppLimitMapsWithUserRules 将 data/dpi_user_rules.json 用户纠正规则(含 user:xxx 自定义应用)
