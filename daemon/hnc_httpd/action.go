@@ -509,7 +509,7 @@ func dispatchAction(s *server, action string, p map[string]string, isLoopback bo
 		return actionCleanupRules(hncDir)
 	case "cleanup_all":
 		return actionCleanupAll(hncDir)
-	case "cleanup_offline_devices":
+	case "cleanup_offline_confirmed", "cleanup_offline_devices":
 		return s.actionCleanupOfflineDevices(p)
 	case "restart_service":
 		return actionRestartService(hncDir)
