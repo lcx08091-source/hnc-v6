@@ -102,6 +102,11 @@ const fsMAC = "aa:bb:cc:dd:ee:01"
 
 var fsOwner = map[string]string{"192.168.43.10": fsMAC}
 
+// 独立形态测试没有外部计量基线，由序列本身判定连接是否新建。
+func (st *fsState) observe(now time.Time, entries []ctEntry, events []ctDestroy, owner map[string]string, cat func(src, dst string) string) {
+	st.observeUsage(now, entries, events, owner, cat, nil)
+}
+
 type fsFlowSim struct {
 	e ctEntry
 }
@@ -318,11 +323,11 @@ func TestFlowShapeRobustness(t *testing.T) {
 	st = newFSState()
 	var ents []ctEntry
 	for i := 0; i < fsMaxFlows+50; i++ {
-		ents = append(ents, ctEntry{Proto: "udp", Src: "192.168.43.10", Dst: fmt.Sprintf("20.%d.%d.%d", i>>16&255, i>>8&255, i&255), Sport: 1, Dport: 9})
+		ents = append(ents, ctEntry{Proto: "udp", Src: "192.168.43.10", Dst: fmt.Sprintf("20.%d.%d.%d", i>>16&255, i>>8&255, i&255), Sport: 1, Dport: 9, Acct: true})
 	}
 	st.observe(t0, ents, nil, fsOwner, nil)
-	if len(st.flows) > fsMaxFlows {
-		t.Fatalf("flows %d > cap", len(st.flows))
+	if len(st.flows) != fsMaxFlows {
+		t.Fatalf("flows %d, want cap %d", len(st.flows), fsMaxFlows)
 	}
 }
 
@@ -336,7 +341,7 @@ func TestFlowShapePublish(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		e := v.add(75_000, 3_750_000, 1300, 2680)
 		flowShapeTick(at, &ctSnapshot{at: at, readable: true, acct: true, entries: []ctEntry{e}}, nil, fsOwner,
-			map[string]ipApp{"20.0.0.1": {ID: "douyin", Name: "抖音", Category: "video"}}, nil)
+			map[string]ipApp{"20.0.0.1": {ID: "douyin", Name: "抖音", Category: "video"}}, nil, nil)
 		at = at.Add(10 * time.Second)
 	}
 	tts := trafficTypesByMAC()
@@ -348,7 +353,7 @@ func TestFlowShapePublish(t *testing.T) {
 		t.Fatalf("flow pub %s %.2f %v", typ, conf, ok)
 	}
 	// acct 关掉 → 清空
-	flowShapeTick(at, &ctSnapshot{at: at, readable: true, acct: false}, nil, fsOwner, nil, nil)
+	flowShapeTick(at, &ctSnapshot{at: at, readable: true, acct: false}, nil, fsOwner, nil, nil, nil)
 	if len(trafficTypesByMAC()) != 0 {
 		t.Fatal("no acct → nothing published")
 	}

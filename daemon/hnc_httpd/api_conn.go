@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/netip"
@@ -657,8 +658,12 @@ func dumpConntrackNetlinkOS() ([]ctEntry, bool, error) {
 		}
 		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, ctnlDumpRcvBuf)
 		tv := syscall.Timeval{Sec: 2}
-		_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
-		_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_SNDTIMEO, &tv)
+		if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv); err != nil {
+			return false, fmt.Errorf("conntrack receive timeout setup: %w", err)
+		}
+		if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_SNDTIMEO, &tv); err != nil {
+			return false, fmt.Errorf("conntrack send timeout setup: %w", err)
+		}
 
 		req := buildCtNetlinkGetDumpReq(family, seq)
 		for {
@@ -1292,6 +1297,7 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 	}
 	names, apps := s.currentAppEvidence()
 	fpSt, now := fpForCurrentSession(s.hncDir), time.Now() // v6.x DPI v2
+	liveFlows := s.currentUsageFlows(now)
 	blocked := map[string]bool{}
 	devBlocks, blocksOK, blocksPending := s.blocksForAPI(mac, now) // v6.x: 含时长用完 / 类别封锁的派生项(带 source)
 	for _, l := range s.expandConnBlocks(connBlockFile{Items: devBlocks}) {
@@ -1369,13 +1375,14 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 		}
 		// DPI v2: 流形态(flow_shape.go): video_stream / live_stream / voice_call / video_call /
 		// gaming / download / upload / browsing / background / unknown
-		if tt, conf, ok := flowTrafficType(k); ok {
+		tt, conf, shapeOK := liveFlows.lookup(k, mac)
+		if shapeOK {
 			item["traffic_type"] = tt
 			item["traffic_conf"] = conf
 		}
 		// v5.28 B3: 流量形状猜类别(影子, flow_cls.go): 只给规则库/指纹没认出
 		// 应用的行加 cls_category / cls_conf, 不改归属与显示名。
-		if _, hasApp := item["app"]; !hasApp {
+		if _, hasApp := item["app"]; !hasApp && shapeOK {
 			if cat, conf, ok := flowClsPredict(k); ok {
 				item["cls_category"] = cat
 				item["cls_conf"] = round2(conf)

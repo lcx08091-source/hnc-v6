@@ -405,6 +405,7 @@ type trafficType struct {
 }
 
 type fsFlowPub struct {
+	mac  string
 	typ  string
 	conf float64
 }
@@ -429,7 +430,8 @@ func fsPush(ss []fsSample, s fsSample) []fsSample {
 //
 //	entries: 本轮 conntrack 快照; events: 自上轮以来的 DESTROY(带最终字节)
 //	owner:   客户端 IP → MAC; cat: 客户端、目的 IP → 规则类别("" = 不知道)
-func (st *fsState) observe(now time.Time, entries []ctEntry, events []ctDestroy, owner map[string]string, cat func(src, dst string) string) {
+func (st *fsState) observeUsage(now time.Time, entries []ctEntry, events []ctDestroy, owner map[string]string,
+	cat func(src, dst string) string, isNew func(string) bool) {
 	dt := 0.0
 	if !st.lastAt.IsZero() {
 		dt = now.Sub(st.lastAt).Seconds()
@@ -474,6 +476,9 @@ func (st *fsState) observe(now time.Time, entries []ctEntry, events []ctDestroy,
 			continue
 		}
 		if fl == nil {
+			if isNew != nil && !isNew(ev.Key) {
+				continue // 已见过但缺少可信基线，不能把整条连接当成短流
+			}
 			// 两次采样之间开始又结束、快照从没见过的短连接: 字节只进设备级序列;
 			// 记一条已结束的占位, 让快照里可能残留的旧读数被跳过
 			mac := owner[ev.Src]
@@ -505,7 +510,12 @@ func (st *fsState) observe(now time.Time, entries []ctEntry, events []ctDestroy,
 	for i := range entries {
 		e := &entries[i]
 		mac := owner[e.Src]
-		if mac == "" || isLocalDst(e.Dst, owner) {
+		if mac == "" || !e.Acct || isLocalDst(e.Dst, owner) {
+			// 归属或计数缺失时丢弃未确认的形态，不当成正常终止的训练样本。
+			// appUsage 的已见连接仍在，恢复时只用首读重建形态基线。
+			if len(st.flows) > 0 {
+				delete(st.flows, e.key())
+			}
 			continue
 		}
 		k := e.key()
@@ -532,7 +542,7 @@ func (st *fsState) observe(now time.Time, entries []ctEntry, events []ctDestroy,
 				fl.cat = cat(e.Src, e.Dst)
 			}
 			st.flows[k] = fl
-			if dt > 0 && !moved {
+			if dt > 0 && !moved && (isNew == nil || isNew(k)) {
 				// 两次采样之间新建: 全部字节都在这段里, 但起点未知 → 部分样本
 				s := fsSample{dt: dt, up: e.UpB, dn: e.DnB, upP: e.UpPkts, dnP: e.DnPkts, hasPkts: true, partial: true}
 				fl.samples = fsPush(fl.samples, s)
@@ -672,8 +682,8 @@ func (st *fsState) devStep(d *fsDev, cand string, conf float64, now time.Time) {
 func (st *fsState) publish() {
 	flows := make(map[string]fsFlowPub, len(st.flows))
 	for k, fl := range st.flows {
-		if fl.typ != "" {
-			flows[k] = fsFlowPub{typ: fl.typ, conf: fl.conf}
+		if fl.typ != "" && !fl.ended {
+			flows[k] = fsFlowPub{mac: fl.mac, typ: fl.typ, conf: fl.conf}
 		}
 	}
 	devs := make(map[string]trafficType, len(st.devs))
@@ -694,7 +704,7 @@ func (st *fsState) publish() {
 
 // flowShapeTick app_usage 每轮调用(调用方持 appUsage.mu)
 func flowShapeTick(now time.Time, sn *ctSnapshot, events []ctDestroy, owner map[string]string,
-	apps map[string]ipApp, names map[string]ipName) {
+	apps map[string]ipApp, names map[string]ipName, isNew func(string) bool) {
 	if sn == nil || !sn.readable || !sn.acct {
 		fsSt = newFSState()
 		fsSt.publish()
@@ -707,7 +717,7 @@ func flowShapeTick(now time.Time, sn *ctSnapshot, events []ctDestroy, owner map[
 		}
 		return ""
 	}
-	fsSt.observe(now, sn.entries, events, owner, cat)
+	fsSt.observeUsage(now, sn.entries, events, owner, cat, isNew)
 	fsSt.publish()
 }
 

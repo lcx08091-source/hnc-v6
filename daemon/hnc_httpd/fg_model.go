@@ -1566,16 +1566,17 @@ func (m *fgModel) dayCopy(date string) (*fgDay, map[string]bool) {
 
 // ─── 发布给 /api/devices ─────────────────────────────────────────────
 
+func fgValidity(interval time.Duration) time.Duration {
+	return max(3*interval, fgStaleMinSeconds*time.Second)
+}
+
 // fgApplyStale 读取时按活动档/更新时间修正(纯函数)。interval = app_usage 当前间隔。
 func fgApplyStale(v fgView, now time.Time, level string, interval time.Duration) fgView {
 	if level == lvlHotspotOff || level == lvlNoClients {
 		return fgView{State: "unknown", Reasons: []string{"热点未开或无在线设备, 不判断前台"}, Background: []fgBg{},
 			TickSec: v.TickSec, Stale: true, Updated: v.Updated}
 	}
-	lim := 3 * interval
-	if lim < fgStaleMinSeconds*time.Second {
-		lim = fgStaleMinSeconds * time.Second
-	}
+	lim := fgValidity(interval)
 	if age := now.Sub(time.Unix(v.Updated, 0)); v.Updated > 0 && age > lim {
 		v.State, v.Stale = "stale", true
 		v.Confidence /= 2
@@ -1657,6 +1658,7 @@ func (s *server) fgTimelinePayload(m *fgModel, mac string, days int, now time.Ti
 	if resolve == nil {
 		resolve = func(x string) string { return x }
 	}
+	sample := s.usageObservation(now)
 	sessions := []fgOutSess{}
 	byApp := map[string]*fgOutApp{}
 	since := ""
@@ -1755,11 +1757,20 @@ func (s *server) fgTimelinePayload(m *fgModel, mac string, days int, now time.Ti
 		},
 	}
 	if mac != "" {
-		views := m.views(now, activityNow().Level, powerCurrent("app_usage"))
-		if v, ok := views[mac]; ok {
-			out["current"] = v
-		} else {
+		out["current"] = nil
+		if sample != nil {
+			if v, ok := m.views(now, activityNow().Level, powerCurrent("app_usage"))[mac]; ok {
+				out["current"] = v
+			}
+		}
+	}
+	if !sample.current() {
+		// 换代或过期只撤回实时标识，历史区间与已记秒数保持原值。
+		if mac != "" {
 			out["current"] = nil
+		}
+		for i := range sessions {
+			sessions[i].Open = false
 		}
 	}
 	return out

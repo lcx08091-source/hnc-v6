@@ -515,6 +515,9 @@ func TestFgAPIShapes(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		b.tick(tk, b.video(tk), b.music(tk))
 	}
+	// 此测试直接驱动前台模型，手动发布同一轮采样的身份和时间。
+	oldUsage := publishedUsage.Swap(&usageObservation{dir: dir, session: dpiSession(dir), at: b.now})
+	t.Cleanup(func() { publishedUsage.Store(oldUsage) })
 	// app_time 口径对照
 	d := newDay(now.Format("20060102"))
 	d.Active = map[string]map[string]uint32{"14": {fgMAC + "|bilibili": 90, fgMAC + "|qqmusic": 80}}
@@ -606,6 +609,19 @@ func TestFgAPIShapes(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &all)
 	if all["days"].(float64) != 8 || len(all["sessions"].([]interface{})) != 1 {
 		t.Fatalf("all: %s", rec.Body.String())
+	}
+	for _, stale := range []*usageObservation{
+		{dir: dir, session: dpiSession(dir), at: now.Add(-time.Hour)},
+		{dir: dir, session: "1767225600000000101", at: now},
+		{dir: dir + "/different", session: dpiSession(dir), at: now},
+		nil,
+	} {
+		publishedUsage.Store(stale)
+		view := s.fgTimelinePayload(fgSt, fgMAC, 1, now, nil)
+		rows := view["sessions"].([]fgOutSess)
+		if view["current"] != nil || len(rows) != 1 || rows[0].Open || float64(rows[0].Sec) != resp.Total {
+			t.Errorf("旧采样仅保留历史，不能显示仍在前台，采样=%+v，结果=%+v", stale, view)
+		}
 	}
 	if _, ok := all["current"]; ok {
 		t.Fatal("current only with mac")

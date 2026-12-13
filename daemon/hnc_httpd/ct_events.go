@@ -62,6 +62,7 @@ type netlinkSubConn struct {
 	f       *os.File
 	once    sync.Once
 	onClose func()
+	feed    ctFeed // 未设置时不受热点计量会话换代影响
 }
 
 func newNetlinkSubConnFromFile(f *os.File) *netlinkSubConn {
@@ -129,6 +130,9 @@ func (s *server) watchNetlinkSession(stop <-chan struct{}, sessDone <-chan struc
 		}
 		select {
 		case <-stop:
+			_ = c.Close()
+			return
+		case <-c.feed:
 			_ = c.Close()
 			return
 		case <-sessDone:
@@ -301,6 +305,7 @@ func (s *server) CtEventLoop(stop <-chan struct{}) {
 			}
 		}
 
+		feed := currentCTFeed()
 		conn, err := ctOpenDestroySubFn()
 		if err != nil {
 			ctEventsSetState(false, err.Error())
@@ -321,6 +326,7 @@ func (s *server) CtEventLoop(stop <-chan struct{}) {
 				onClose()
 			}
 		}
+		conn.feed = feed
 		ctEventsSetState(true, "")
 		lastErr = ""
 		sessDone := make(chan struct{})
@@ -366,7 +372,7 @@ func (s *server) CtEventLoop(stop <-chan struct{}) {
 			}
 			for _, m := range msgs {
 				if ev, ok := parseCtDestroy(m.Header.Type, m.Data, now); ok {
-					ctEventsPush(ev)
+					feed.pushDestroy(ev)
 				}
 			}
 		}

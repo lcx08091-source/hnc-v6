@@ -603,11 +603,8 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 	// v5.14: 「正在用」—— conntrack 实时速率按应用平滑后的结果
 	liveApps := s.liveAppsByMAC()
 	liveCalls := liveCallsByMAC() // v5.16: 通话检测(连接表)
-	// v5.21: 客户端 VPN/代理检测(traffic_ident.go)
-	vpnVerdicts := identVPNVerdicts()
-	// DPI v2: 流形态分类「此刻在: 看视频/通话/游戏/下载/浏览」(flow_shape.go)
-	trafficTypes := trafficTypesByMAC()
-	fgViews := fgViewsByMAC(time.Now()) // DPI v2: 前台应用模型(fg_model.go)
+	// 同一采样窗口的流形态、前台和 VPN 推断，失效时仍保留设备与历史用量。
+	trafficTypes, fgViews, vpnVerdicts := s.currentUsageViews(time.Now())
 
 	deviceRules, _ := rulesMap["devices"].(map[string]interface{})
 	blacklist, _ := rulesMap["blacklist"].([]interface{})

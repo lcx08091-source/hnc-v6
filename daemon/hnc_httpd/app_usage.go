@@ -283,6 +283,7 @@ func rotateUsageSession(dir, session string, now, started time.Time) uint64 {
 			appUsage.dirty = true
 		}
 	}
+	publishedUsage.Store(nil)
 	identReset()
 	fgSt.reset(now)
 	fgSt.setSidechan(nil, nil)
@@ -291,8 +292,7 @@ func rotateUsageSession(dir, session string, now, started time.Time) uint64 {
 	fcLive = nil
 	fcLiveMu.Unlock()
 	appTimeLastTick = time.Time{}
-	_, _, _ = ctEventsDrain()
-	_, _ = ctNewDrain()
+	rotateCTFeed()
 	// 暂时无法核验 DPI 时，仍可按当前可信 MAC 记账，不把连接表全部重计。
 	if session != "" || dir != appUsage.sessionDir {
 		appUsage.prev, appUsage.owners, appUsage.init = nil, nil, false
@@ -352,22 +352,20 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 		return 0
 	}
 	var carried uint64
-	if appUsage.sessionDir != s.hncDir || appUsage.session != session {
+	if appUsage.sessionDir != s.hncDir || appUsage.session != session || clock == clockJump {
 		carried = rotateUsageSession(s.hncDir, session, now, started)
+		if clock == clockJump {
+			// 单调时钟仍在缓存期限内时，缓存可能来自深睡或校时之前。
+			// 跳变在本轮已消费，必须在任何快退之前使旧基线失效。
+			appUsage.init, appUsage.prev, appUsage.owners = false, nil, nil
+		}
 	}
 	if sn.at.Before(appUsage.since) {
 		return carried
 	}
 	if clock == clockJump {
-		_, _, _ = ctEventsDrain()
-		_, _ = ctNewDrain()
-		identReset() // v5.21: 窗口/暂缓/推测缓存都按时间算, 跳变后重来
-		fgSt.reset(now)
-		flowShapeReset() // DPI v2: 流形态窗口按时间算, 跳变后重来(flow_shape.go)
-		appUsage.init = false
-		appUsage.owners = owner
 		appUsageAcctStep(&appUsage.prev, &appUsage.init, sn.entries, sn.at, nil, func(src string) bool { _, ok := owner[src]; return ok })
-		appTimeLastTick = time.Time{}
+		appUsage.owners = retainUsageBaselines(sn.entries, nil, appUsage.prev, nil, owner, nil)
 		return carried
 	}
 	date := now.Format("20060102")
@@ -408,7 +406,7 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 	// 接收时间在解码和入队之前。已读到的旧消息可能晚于换代清空才入队。
 	current := events[:0]
 	for _, ev := range events {
-		if ev.At.Before(appUsage.since) {
+		if !ev.HasCnt || ev.At.Before(appUsage.since) {
 			continue
 		}
 		current = append(current, ev)
@@ -438,11 +436,12 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 	ix := identSt.observe(now, deltas, newStarts, isNew, owner, apps, names)
 	// v6.x DPI v2: 指纹/用户纠正归属(fp_learn.go)
 	ix.fp = fpSt
-	flowShapeTick(sn.at, sn, events, owner, apps, names) // DPI v2: 流形态分类(flow_shape.go)
-	flowClsTick(sn.at, s.hncDir)                         // v5.28 B3: 流量形状分类器收割/重训(flow_cls.go, 影子)
+	flowShapeTick(sn.at, sn, events, owner, apps, names, isNew) // DPI v2: 流形态分类(flow_shape.go)
+	flowClsTick(sn.at, s.hncDir)                                // v5.28 B3: 流量形状分类器收割/重训(flow_cls.go, 影子)
 	fgSt.setSidechan(microMap, devHints)
 	ix.dscpByMAC = dscpMap
 	added := appUsageRecordIdent(appUsage.day, deltas, owner, apps, names, now, appTimeTickSec(now), ix)
+	publishedUsage.Store(&usageObservation{dir: s.hncDir, session: session, at: sn.at})
 	if len(deltas) > 0 || added > 0 {
 		appUsage.dirty = true
 	}
@@ -452,9 +451,6 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 // 已见五元组仍在，但该行缺计数或本轮没有设备归属。不能因一次缺失
 // 丢掉基线，恢复时重记连接全部字节。旧 MAC 只供下一轮比较，不参与本轮归属。
 func retainUsageBaselines(entries []ctEntry, prev, next map[string][2]uint64, previous, current map[string]string, ended map[string]bool) map[string]string {
-	if len(prev) == 0 {
-		return current
-	}
 	owners := current
 	cloned := false
 	for i := range entries {
@@ -463,26 +459,22 @@ func retainUsageBaselines(entries []ctEntry, prev, next map[string][2]uint64, pr
 		if mac != "" && e.Acct {
 			continue
 		}
-		old := previous[e.Src]
-		if old == "" {
+		old, key := previous[e.Src], e.key()
+		v, seen := prev[key]
+		if !seen || ended[key] || old == "" || mac != "" && mac != old {
+			// 首次看到连接时也可能没有归属或缺计数。用饱和差分上界标记
+			// 这条已存在的连接，下次可信读数只建基线。其他新连接照常入账。
+			const upper = ^uint64(0)
+			next[key] = [2]uint64{upper, upper}
 			continue
 		}
-		key := e.key()
-		if v, ok := prev[key]; ok && !ended[key] {
-			if mac != "" && mac != old {
-				// 换主时恰好缺计数。仅这条旧连接用饱和差分的上界占位，
-				// 恢复计数后的第一次读数只重建基线，不把历史字节记给新主。
-				const upper = ^uint64(0)
-				v = [2]uint64{upper, upper}
+		next[key] = v
+		if mac == "" {
+			if !cloned {
+				owners = maps.Clone(current)
+				cloned = true
 			}
-			next[key] = v
-			if mac == "" {
-				if !cloned {
-					owners = maps.Clone(current)
-					cloned = true
-				}
-				owners[e.Src] = old
-			}
+			owners[e.Src] = old
 		}
 	}
 	return owners
