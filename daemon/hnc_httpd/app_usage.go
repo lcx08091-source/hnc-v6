@@ -464,11 +464,17 @@ func retainUsageBaselines(entries []ctEntry, prev, next map[string][2]uint64, pr
 			continue
 		}
 		old := previous[e.Src]
-		if old == "" || mac != "" && mac != old {
+		if old == "" {
 			continue
 		}
 		key := e.key()
 		if v, ok := prev[key]; ok && !ended[key] {
+			if mac != "" && mac != old {
+				// 换主时恰好缺计数。仅这条旧连接用饱和差分的上界占位，
+				// 恢复计数后的第一次读数只重建基线，不把历史字节记给新主。
+				const upper = ^uint64(0)
+				v = [2]uint64{upper, upper}
+			}
 			next[key] = v
 			if mac == "" {
 				if !cloned {
