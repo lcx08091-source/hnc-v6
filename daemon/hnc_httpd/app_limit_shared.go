@@ -183,8 +183,40 @@ func appLimitIncludeShared(hncDir string) bool {
 	return false
 }
 
-// loadIPAppFlat 读 dpid 写的 run/ip_app_map.flat("<ip> <app_id>" 每行一条),
-// 返回 app_id → IP 列表(去重, 保持文件顺序)。与 shell 读的是同一个文件。
+// 仅显式、无端口的 IP 纠正适用于全部设备。空 MAC 属于历史缓存，只计入待确认数。
+func appLimitOwnerKey(mac, app string) string { return mac + "|" + app }
+
+func appLimitOwnerValid(mac string) bool {
+	return validMAC(mac) && mac != "00:00:00:00:00:00" && mac != "ff:ff:ff:ff:ff:ff" && !isSimMAC(mac)
+}
+
+func appLimitIPs(m map[string][]string, mac, app string) []string {
+	mac = canonMAC(mac)
+	if !appLimitOwnerValid(mac) {
+		return nil
+	}
+	own, explicit := m[appLimitOwnerKey(mac, app)], m[appLimitOwnerKey("*", app)]
+	if len(explicit) == 0 {
+		return own
+	}
+	if len(own) == 0 {
+		return explicit
+	}
+	seen := make(map[string]bool, len(own)+len(explicit))
+	out := make([]string, 0, len(own)+len(explicit))
+	for _, list := range [][]string{own, explicit} {
+		for _, ip := range list {
+			if !seen[ip] {
+				seen[ip] = true
+				out = append(out, ip)
+			}
+		}
+	}
+	return out
+}
+
+// loadIPAppFlat 读取 dpid 写的 "<ip> <app_id> <mac>"，按 MAC 和应用索引。
+// 兼容旧两列以显示降级原因，不用无归属记录下发策略。与 shell 读同一份文件。
 func loadIPAppFlat(hncDir string) map[string][]string {
 	noteAppLimitDir(hncDir)
 	out := map[string][]string{}
@@ -201,20 +233,28 @@ func loadIPAppFlat(hncDir string) map[string][]string {
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		fs := strings.Fields(sc.Text())
-		if len(fs) != 2 || strings.HasPrefix(fs[0], "#") || !validAppID(fs[1]) {
+		if (len(fs) != 2 && len(fs) != 3) || strings.HasPrefix(fs[0], "#") || !validAppID(fs[1]) {
 			continue
+		}
+		mac := ""
+		if len(fs) == 3 {
+			mac = strings.ToLower(fs[2])
+			if !appLimitOwnerValid(mac) {
+				continue
+			}
 		}
 		addr, err := netip.ParseAddr(fs[0])
 		if err != nil || addr.Zone() != "" || !addr.IsGlobalUnicast() || addr.IsPrivate() {
 			continue
 		}
 		fs[0] = addr.Unmap().String()
-		k := fs[1] + " " + fs[0]
+		key := appLimitOwnerKey(mac, fs[1])
+		k := key + " " + fs[0]
 		if seen[k] {
 			continue
 		}
 		seen[k] = true
-		out[fs[1]] = append(out[fs[1]], fs[0])
+		out[key] = append(out[key], fs[0])
 	}
 	if sc.Err() != nil {
 		return map[string][]string{}
@@ -268,6 +308,7 @@ type appLimitView struct {
 	IPsTotal         int    `json:"ips_total"`
 	IPsSharedSkipped int    `json:"ips_shared_skipped"`
 	IPsLimited       int    `json:"ips_limited"` // 旧接口的候选数别名，非内核回读。
+	IPsUnscoped      int    `json:"ips_unscoped"`
 	IPsCandidates    int    `json:"ips_candidates"`
 	IPEffectVerified bool   `json:"ip_effect_verified"`
 	IPStatsSource    string `json:"ip_stats_source"` // computed | sim
@@ -283,7 +324,8 @@ func appLimitViews(items []AppLimitItem, realN int, appIPs map[string][]string, 
 			out = append(out, v)
 			continue
 		}
-		ips := appIPs[it.AppID]
+		v.IPsUnscoped = len(appIPs[appLimitOwnerKey("", it.AppID)])
+		ips := appLimitIPs(appIPs, it.MAC, it.AppID)
 		kept, shared := appLimitSplitShared(it.AppID, ips, nameApp, includeShared)
 		v.IPsTotal = len(ips)
 		v.IPsSharedSkipped = len(shared)

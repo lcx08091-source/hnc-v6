@@ -11,19 +11,20 @@ import (
 )
 
 func TestAppMapConflictsAndWeakEvidenceCannotDriveLimits(t *testing.T) {
+	const mac = "aa:bb:cc:dd:ee:01"
 	dir := t.TempDir()
 	m := NewIPAppMap()
 	m.SetPath(filepath.Join(dir, "ip_app_map.json"))
 	now := time.Now()
 	ts := now.Unix()
-	m.Record("192.0.2.1", "first", "First", "video", ts-10, "tls")
-	m.Record("192.0.2.1", "second", "Second", "video", ts, "tls")
-	m.Record("192.0.2.2", "shared_sdk", "SDK", "third_party_telemetry", ts, "tls")
-	m.Record("192.0.2.3", "guess", "Guess", "game", ts, "causal_burst")
-	m.Record("192.0.2.4", "observed", "Observed", "social", ts, "tls")
-	m.Record("192.0.2.4", "older", "Late", "social", ts-5, "tls")
-	m.Record("192.168.43.1", "private", "Private", "social", ts, "tls")
-	m.Record("198.18.0.1", "fake", "Fake", "social", ts, "tls")
+	m.Record("192.0.2.1", "first", "First", "video", ts-10, "tls", mac)
+	m.Record("192.0.2.1", "second", "Second", "video", ts, "tls", mac)
+	m.Record("192.0.2.2", "shared_sdk", "SDK", "third_party_telemetry", ts, "tls", mac)
+	m.Record("192.0.2.3", "guess", "Guess", "game", ts, "causal_burst", mac)
+	m.Record("192.0.2.4", "observed", "Observed", "social", ts, "tls", mac)
+	m.Record("192.0.2.4", "older", "Late", "social", ts-5, "tls", mac)
+	m.Record("192.168.43.1", "private", "Private", "social", ts, "tls", mac)
+	m.Record("198.18.0.1", "fake", "Fake", "social", ts, "tls", mac)
 	if err := m.Flush(now); err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +32,7 @@ func TestAppMapConflictsAndWeakEvidenceCannotDriveLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(b) != "192.0.2.4 observed\n" {
+	if string(b) != "192.0.2.4\tobserved\t"+mac+"\n" {
 		t.Errorf("限速输入包含非确定、陈旧或非公网证据 %q", b)
 	}
 	now = now.Add(295 * time.Second)
@@ -42,7 +43,7 @@ func TestAppMapConflictsAndWeakEvidenceCannotDriveLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(b), "192.0.2.1 second\n") {
+	if !strings.Contains(string(b), "192.0.2.1\tsecond\t"+mac+"\n") {
 		t.Error("旧应用冲突过期后没有恢复")
 	}
 }

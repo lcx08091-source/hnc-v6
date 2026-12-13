@@ -66,6 +66,7 @@ type IPAppObs struct {
 
 type ipAppMapFile struct {
 	GeneratedTs int64      `json:"generated_ts"`
+	Suppressed  int        `json:"suppressed,omitempty"`
 	Entries     []IPAppObs `json:"entries"`
 }
 
@@ -187,7 +188,7 @@ func AppTier(category string) int {
 
 // Flush writes the current map to disk atomically. Prunes stale entries
 // and caps total size. Writes both the JSON file (for tools / future use)
-// and a flat plain-text file (ip<space>app_id, one per line) that shell
+// and a flat plain-text file (ip<tab>app_id<tab>mac, one per line) that shell
 // scripts can read without a JSON parser — Android base doesn't ship jq.
 func (m *IPAppMap) Flush(now time.Time) error {
 	m.flushMu.Lock()
@@ -221,6 +222,15 @@ func (m *IPAppMap) Flush(now time.Time) error {
 		}
 		names.mu.Unlock()
 	}
+	// 旧版消费方不认识 inferred/ambiguous 标记，不向地址级规则导出此类记录。
+	snapshotSize := len(out)
+	trusted := out[:0]
+	for _, entry := range out {
+		if !entry.Inferred && !entry.Ambiguous {
+			trusted = append(trusted, entry)
+		}
+	}
+	out = trusted
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].LastSeen == out[j].LastSeen {
 			return out[i].IP < out[j].IP
@@ -230,6 +240,7 @@ func (m *IPAppMap) Flush(now time.Time) error {
 
 	f := ipAppMapFile{
 		GeneratedTs: now.Unix(),
+		Suppressed:  snapshotSize - len(out),
 		Entries:     out,
 	}
 	b, err := json.MarshalIndent(f, "", " ")
@@ -243,7 +254,7 @@ func (m *IPAppMap) Flush(now time.Time) error {
 		return err
 	}
 
-	// Flat companion file (ip app_id, one per line). Used by
+	// Flat companion file (ip app_id mac, one per line). Used by
 	// apply_app_limits.sh — no JSON parser dependency.
 	// Path: same dir, ".flat" replacing ".json" suffix
 	// (e.g. /run/ip_app_map.json -> /run/ip_app_map.flat).
@@ -255,15 +266,20 @@ func (m *IPAppMap) Flush(now time.Time) error {
 	}
 	var flat []byte
 	for _, e := range out {
-		if e.Ambiguous || e.Inferred || AppTier(e.Category) != TierApp || strings.HasPrefix(e.AppID, "_") {
+		if AppTier(e.Category) != TierApp || strings.HasPrefix(e.AppID, "_") {
 			continue
 		}
-		flat = append(flat, []byte(e.IP+" "+e.AppID+"\n")...)
+		// 旧两列全局 IP 无法证明设备归属。未知地址、本机与模拟记录只供诊断。
+		mac := normalizeMAC(e.Client)
+		if mac == "" || strings.HasPrefix(mac, "02:5e:00:") {
+			continue
+		}
+		flat = append(flat, e.IP+"\t"+e.AppID+"\t"+mac+"\n"...)
 	}
 	if err := atomicWrite(flatPath, flat, 0o644); err != nil {
 		return fmt.Errorf("写入应用限速地址失败: %w", err)
 	}
-	if len(out) == 0 {
+	if snapshotSize == 0 {
 		m.mu.Lock()
 		m.wroteEmpty = len(m.entries) == 0 && m.path == path
 		m.mu.Unlock()

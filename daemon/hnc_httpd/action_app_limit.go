@@ -280,11 +280,14 @@ func loadAppLimitMapsWithUserRules(hncDir string, names map[string]ipName, now t
 				domainOwner[d] = r.AppID
 			}
 		case "ip":
-			ipRules = append(ipRules, r)
+			if r.Port == 0 {
+				ipRules = append(ipRules, r)
+			} // 不能把单端口规则扩大为整 IP
 		}
 	}
 
-	appendUniqueIP := func(appID, ip string) {
+	appendUniqueIP := func(owner, appID, ip string) {
+		appID = appLimitOwnerKey(owner, appID)
 		for _, ex := range appIPs[appID] {
 			if ex == ip {
 				return
@@ -310,7 +313,7 @@ func loadAppLimitMapsWithUserRules(hncDir string, names map[string]ipName, now t
 
 	if len(domainOwner) > 0 {
 		for ip, n := range names {
-			if n.Name == "" || isPrivateIP(ip) || net.ParseIP(ip) == nil {
+			if !appLimitOwnerValid(n.Client) || n.Name == "" || isPrivateIP(ip) || net.ParseIP(ip) == nil {
 				continue
 			}
 			uApp := matchUserDomain(n.Name)
@@ -318,7 +321,7 @@ func loadAppLimitMapsWithUserRules(hncDir string, names map[string]ipName, now t
 				continue
 			}
 			ipCanon := net.ParseIP(ip).String()
-			appendUniqueIP(uApp, ipCanon)
+			appendUniqueIP(n.Client, uApp, ipCanon)
 			if isAppCtlSharedOrMultiTenantDomain(hncDir, n.Name) || builtinAppLimitOnlySharedInfra().Match(n.Name) {
 				nameApp[ipCanon] = appLimitSharedInfraSentinel
 				continue
@@ -340,7 +343,7 @@ func loadAppLimitMapsWithUserRules(hncDir string, names map[string]ipName, now t
 		if isPrivateIP(ipCanon) {
 			continue
 		}
-		appendUniqueIP(r.AppID, ipCanon)
+		appendUniqueIP("*", r.AppID, ipCanon)
 		if nm, ok := names[ipCanon]; ok && nm.Name != "" {
 			if isAppCtlSharedOrMultiTenantDomain(hncDir, nm.Name) || builtinAppLimitOnlySharedInfra().Match(nm.Name) {
 				nameApp[ipCanon] = appLimitSharedInfraSentinel

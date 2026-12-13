@@ -354,7 +354,7 @@ func (t *IPNameTable) putLocked(ip string, e IPNameEntry, expire, now int64) {
 		e.Ambiguous = it.ambiguousUntil > now
 		// 未过期的连接名条目不被 DNS 覆盖(同名则只顺延, 不降级 src)。
 		if e.Src == IPNameSrcDNS && ipNameStrongSrc(it.e.Src) && it.expire > now {
-			if it.e.Name == e.Name {
+			if it.e.Name == e.Name && it.e.Client == e.Client {
 				it.seen = maxI64(it.seen, now)
 				t.extendLocked(it, expire)
 			}
@@ -369,7 +369,7 @@ func (t *IPNameTable) putLocked(ip string, e IPNameEntry, expire, now int64) {
 			t.ll.MoveToFront(el)
 			return
 		}
-		if e.CNAME == "" && it.e.CNAME != "" && it.e.Name == e.Name {
+		if e.CNAME == "" && it.e.CNAME != "" && it.e.Name == e.Name && it.e.Client == e.Client {
 			e.CNAME = it.e.CNAME // 保留前序 DNS 阶段捕获的 CDN CNAME 链铁证，不被后续 SNI 冲掉
 		}
 		if it.e.Client != e.Client || it.e.Name != e.Name || it.e.Src != e.Src {

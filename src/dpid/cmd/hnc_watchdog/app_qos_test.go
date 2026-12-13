@@ -7,8 +7,10 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAppQosTierMapping(t *testing.T) {
@@ -32,13 +34,14 @@ const qosRules = `{"devices":{
  "aa:bb:cc:00:00:0a":{"mark_id":10},
  "aa:bb:cc:00:00:0b":{"mark_id":0,"app_qos":true}}}`
 const qosDevices = `{"aa:bb:cc:00:00:05":{"ip":"192.168.43.5"},"aa:bb:cc:00:00:09":{"ip":"192.168.43.9"}}`
-const qosIPMap = `{"generated_ts":1,"entries":[
- {"ip":"1.1.1.1","app_id":"wzry","category":"game"},
- {"ip":"2.2.2.2","app_id":"bili","category":"video"},
- {"ip":"3.3.3.3","app_id":"cloud189","category":"cloud"},
- {"ip":"240e::1","app_id":"wzry","category":"game"},
- {"ip":"4.4.4.4","app_id":"x"},
- {"ip":"1.1.1.1","app_id":"wzry","category":"game"}]}`
+
+var qosIPMap = strings.ReplaceAll(`{"generated_ts":@,"entries":[
+ {"last_seen":@,"ip":"1.1.1.1","app_id":"wzry","category":"game"},
+ {"last_seen":@,"ip":"2.2.2.2","app_id":"bili","category":"video"},
+ {"last_seen":@,"ip":"3.3.3.3","app_id":"cloud189","category":"cloud"},
+ {"last_seen":@,"ip":"240e::1","app_id":"wzry","category":"game"},
+ {"last_seen":@,"ip":"4.4.4.4","app_id":"x"},
+ {"last_seen":@,"ip":"1.1.1.1","app_id":"wzry","category":"game"}]}`, "@", strconv.FormatInt(time.Now().Unix(), 10))
 
 func TestBuildAppQosPlan(t *testing.T) {
 	plan, n := buildAppQosPlan([]byte(qosRules), []byte(qosDevices), []byte(qosIPMap), "wlan2")
@@ -133,5 +136,19 @@ func TestAppApplyOnceHotspotIdle(t *testing.T) {
 	w.once()
 	if len(w.scripts) != 0 {
 		t.Fatalf("热点没开不起任何脚本: %v", w.scripts)
+	}
+}
+
+func TestBuildAppQosPlanSkipsOwnedQueues(t *testing.T) {
+	const rules = `{"devices":{
+		"aa:bb:cc:00:00:01":{"mark_id":1,"app_qos":true,"delay_enabled":true,"loss_pct":"0.5"},
+		"aa:bb:cc:00:00:02":{"mark_id":2,"app_qos":true,"sqm_enabled":"true"},
+		"aa:bb:cc:00:00:03":{"mark_id":3,"app_qos":true,"delay_enabled":false,"delay_ms":123},
+		"aa:bb:cc:00:00:04":{"mark_id":4,"app_qos":true,"jitter_ms":456},
+		"aa:bb:cc:00:00:05":{"mark_id":5,"app_qos":true,"delay_enabled":true,"delay_ms":0}
+	}}`
+	plan, n := buildAppQosPlan([]byte(rules), nil, []byte(`{"generated_ts":1,"entries":[{"ip":"192.0.2.1","category":"game","last_seen":1}]}`), "wlan2")
+	if n != 2 || plan != "iface wlan2\ndev 3 aa:bb:cc:00:00:03\ndev 5 aa:bb:cc:00:00:05\n" {
+		t.Fatalf("unexpected QoS plan %s", plan)
 	}
 }
