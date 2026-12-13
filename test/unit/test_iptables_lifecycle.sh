@@ -51,8 +51,6 @@ echo '-A HNC_CTRL -m mac --mac-source aa:bb:cc:dd:ee:05 -j DROP' >> "$_life_run/
 echo '-A HNC_CTRL -d 192.0.2.5 -j DROP' >> "$_life_run/iptables.filter"
 _life_do init; _b=$?
 grep -q '^-A HNC_MARK -d 192.0.2.5' "$_v4"; _c=$?
-# 测试桩仅支持原样文本。实际 xtables 可读回短十六进制与 /32 并按等价参数删除。
-sed -i 's/HNC_MARK -d 192.0.2.5\/32/HNC_MARK -d 192.0.2.5/;s/0x850000\/0xff0000/0x850000\/0x00ff0000/' "$_v4"
 printf 'aa:bb:cc:dd:ee:06\t192.0.2.5\twlan2\n' > "$_life_run/devices.flat"
 _life_do init; _d=$?
 [ "$_a$_b$_c$_d" = 0000 ] && [ "$(grep -c '^-A FORWARD -j HNC_MARK$' "$_v4")" = 1 ] &&
@@ -137,4 +135,69 @@ _life_do blacklist_add 192.0.2.5 aa:bb:cc:dd:ee:05; _c=$?
     _life_do mark - aa:bb:cc:dd:ee:05 5 &&
     _life_do blacklist_add "" aa:bb:cc:dd:ee:05 &&
     grep -q '^-A HNC_MARK -m mac ' "$_v6" && test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables unmark/blacklist_remove 读回失败时不可报告删除成功，恢复后可重复执行"
+_life_do init; _a=$?
+_mac=aa:bb:cc:dd:ee:05
+_life_do mark 192.0.2.5 "$_mac" 5; _b=$?
+_life_do blacklist_add 192.0.2.5 "$_mac"; _c=$?
+echo 'deny iptables mangle -S' > "$_fault"
+_life_do unmark 192.0.2.5 "$_mac" 5; _d=$?
+grep -q '^-A HNC_MARK -d 192.0.2.5 ' "$_v4"; _e=$?
+echo 'drop iptables mangle -D HNC_MARK -d 192.0.2.5' > "$_fault"
+_life_do unmark 192.0.2.5 "$_mac" 5; _f=$?
+echo 'drop ip6tables filter -D HNC_CTRL -m mac' > "$_fault"
+_life_do blacklist_remove 192.0.2.5 "$_mac"; _g=$?
+rm -f "$_fault"
+[ "$_a$_b$_c$_e" = 0000 ] && [ "$_d" != 0 ] && [ "$_f" != 0 ] && [ "$_g" != 0 ] &&
+    _life_do unmark 192.0.2.5 "$_mac" 5 && _life_do unmark 192.0.2.5 "$_mac" 5 &&
+    _life_do blacklist_remove 192.0.2.5 "$_mac" && _life_do blacklist_remove 192.0.2.5 "$_mac" &&
+    ! grep -q '^-A HNC_MARK ' "$_v4" "$_v6" &&
+    ! grep -q '^-A HNC_CTRL ' "$_life_run/iptables.filter" "$_life_run/ip6tables.filter" &&
+    grep -q '^-A HNC_STATS -d 192.0.2.5 ' "$_v4" && test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables 旧设备的清理不能触碰已复用的标记、地址和新 MAC 的黑名单"
+_life_do init; _a=$?
+_old=aa:bb:cc:dd:ee:05
+_new=aa:bb:cc:dd:ee:06
+printf '%s\t192.0.2.5\twlan2\n' "$_new" > "$_life_run/devices.flat"
+_life_do mark 192.0.2.5 "$_new" 5; _b=$?
+_life_do blacklist_add 192.0.2.5 "$_new"; _c=$?
+echo "-A HNC_MARK -m mac --mac-source $_old -m mark --mark 0x0/0x00ff0000 -j MARK --set-xmark 0x00850000/0x00ff0000" >> "$_v4"
+echo "-A HNC_CTRL -s 192.0.2.5 -m mac --mac-source $_old -j DROP" >> "$_life_run/iptables.filter"
+_life_do unmark 192.0.2.5 "$_old" 5; _d=$?
+_life_do blacklist_remove 192.0.2.5 "$_old"; _e=$?
+[ "$_a$_b$_c$_d$_e" = 00000 ] && ! grep -q "$_old" "$_v4" "$_life_run/iptables.filter" &&
+    grep -q "HNC_MARK -m mac --mac-source $_new " "$_v4" &&
+    grep -q '^-A HNC_MARK -d 192.0.2.5 ' "$_v4" &&
+    grep -q "HNC_CTRL -s 192.0.2.5 -m mac --mac-source $_new " "$_life_run/iptables.filter" &&
+    grep -q '^-A HNC_CTRL -d 192.0.2.5 ' "$_life_run/iptables.filter" && test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables 只给 MAC 的解封若下行漏删，必须保留归属线索供下一轮恢复"
+_life_do init; _a=$?
+_life_do blacklist_add 192.0.2.5 aa:bb:cc:dd:ee:05; _b=$?
+echo 'drop iptables filter -D HNC_CTRL -d 192.0.2.5' > "$_fault"
+_life_do blacklist_remove "" aa:bb:cc:dd:ee:05; _c=$?
+rm -f "$_fault"
+[ "$_a$_b" = 00 ] && [ "$_c" != 0 ] &&
+    grep -q '^-A HNC_CTRL -s 192.0.2.5 -m mac --mac-source aa:bb:cc:dd:ee:05 ' "$_life_run/iptables.filter" &&
+    _life_do blacklist_remove "" aa:bb:cc:dd:ee:05 &&
+    ! grep -q '^-A HNC_CTRL ' "$_life_run/iptables.filter" && test_pass || _life_fail
+mock_teardown
+
+_life_start "iptables 封禁设备更换地址时保留接手旧地址的新黑名单设备"
+_life_do init; _a=$?
+printf 'aa:bb:cc:dd:ee:05\t192.0.2.5\twlan2\n' > "$_life_run/devices.flat"
+_life_do blacklist_add 192.0.2.5 aa:bb:cc:dd:ee:05; _b=$?
+printf 'aa:bb:cc:dd:ee:05\t192.0.2.7\twlan2\naa:bb:cc:dd:ee:06\t192.0.2.5\twlan2\n' > "$_life_run/devices.flat"
+_life_do blacklist_add 192.0.2.5 aa:bb:cc:dd:ee:06; _c=$?
+_life_do blacklist_add 192.0.2.7 aa:bb:cc:dd:ee:05; _d=$?
+[ "$_a$_b$_c$_d" = 0000 ] &&
+    grep -q '^-A HNC_CTRL -d 192.0.2.5 -j DROP' "$_life_run/iptables.filter" &&
+    grep -q '^-A HNC_CTRL -d 192.0.2.7 -j DROP' "$_life_run/iptables.filter" &&
+    ! grep -q '^-A HNC_CTRL -s 192.0.2.5 -m mac --mac-source aa:bb:cc:dd:ee:05 ' "$_life_run/iptables.filter" &&
+    test_pass || _life_fail
 mock_teardown

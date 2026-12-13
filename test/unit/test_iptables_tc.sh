@@ -66,29 +66,45 @@ assert_mock_called "192.168.43.5" "should reference old IP for cleanup" && test_
 mock_teardown
 
 # ═══ unmark_device ═══════════════════════════════════════
+. "$HNC_REPO_ROOT/test/helpers/iptables_mock.sh"
+_ipt_prepare_old_mark() {
+    install_iptables_mock "$MOCK_BIN_DIR"
+    cat > "$HNC_TEST_DIR/run/iptables.mangle" <<'RULES'
+-P FORWARD ACCEPT
+-N HNC_MARK
+-A HNC_MARK -d 192.168.43.5/32 -j MARK --set-xmark 0x810000/0xff0000
+RULES
+}
 test_start "unmark_device deletes mark rules"
 mock_setup
+_ipt_prepare_old_mark
 ipt unmark 192.168.43.5 aa:bb:cc:dd:ee:ff 1 >/dev/null 2>&1
-assert_mock_called "HNC_MARK" && test_pass
+assert_exit_zero "$?" && assert_mock_called "mangle -D HNC_MARK" &&
+    ! grep -q '^-A HNC_MARK ' "$HNC_TEST_DIR/run/iptables.mangle" && test_pass
 mock_teardown
 
-# Patch 4.b hotfix: 幂等清理操作即使所有 iptables -D 失败也必须 return 0
-# 真机场景:热点关闭 → 链已 cleanup → iptables -D 一条不存在的规则全部失败
-# 修复前:函数最后一条 iptables 命令的 exit code 泄露 → unmark 返回 1 → WebUI clearLimit 报"失败"
+# 模拟“读完快照之后规则被其他任务清理”的竞态。-D 返回非零，-S 可验证规则已经不存在。
 test_start "unmark_device returns 0 even when all iptables -D fail (idempotent cleanup)"
 mock_setup
-mock_set_exit iptables 1
-mock_set_exit ip6tables 1
+_ipt_prepare_old_mark
+echo 'gone mangle -D ' > "$HNC_TEST_DIR/ipt.fault"
 ipt unmark 192.168.43.5 aa:bb:cc:dd:ee:ff 1 >/dev/null 2>&1
-assert_exit_zero "$?" "unmark_device must return 0 when iptables fails (idempotent)" && test_pass
+assert_exit_zero "$?" "unmark_device must return 0 when iptables fails (idempotent)" &&
+    assert_mock_called "mangle -D HNC_MARK" && ! grep -q '^-A HNC_MARK ' "$HNC_TEST_DIR/run/iptables.mangle" && test_pass
 mock_teardown
 
 test_start "blacklist_remove returns 0 even when all iptables -D fail (idempotent cleanup)"
 mock_setup
-mock_set_exit iptables 1
-mock_set_exit ip6tables 1
+install_iptables_mock "$MOCK_BIN_DIR"
+cat > "$HNC_TEST_DIR/run/iptables.filter" <<'RULES'
+-P FORWARD ACCEPT
+-N HNC_CTRL
+-A HNC_CTRL -m mac --mac-source aa:bb:cc:dd:ee:ff -j DROP
+RULES
+echo 'gone filter -D ' > "$HNC_TEST_DIR/ipt.fault"
 ipt blacklist_remove 192.168.43.5 aa:bb:cc:dd:ee:ff >/dev/null 2>&1
-assert_exit_zero "$?" "blacklist_remove must return 0 when iptables fails (idempotent)" && test_pass
+assert_exit_zero "$?" "blacklist_remove must return 0 when iptables fails (idempotent)" &&
+    assert_mock_called "filter -D HNC_CTRL" && ! grep -q '^-A HNC_CTRL ' "$HNC_TEST_DIR/run/iptables.filter" && test_pass
 mock_teardown
 
 test_start "whitelist_remove returns 0 even when all iptables -D fail (idempotent cleanup)"
