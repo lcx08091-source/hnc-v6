@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -44,7 +45,19 @@ func TestLeashConfigRejectsCorruptionAndRecoversExplicitly(t *testing.T) {
 	orig := "{damaged"
 	writeFileT(t, path, orig)
 	e.ReloadFromDisk()
-	req := doV6JSONReq(t, mux, "POST", testLeashPath, testLeashRepair)
+	// 即便三个字段完整，也必须先核对这份受损原件。正常配置的局部更新仍兼容。
+	unbound := doV6JSONReq(t, mux, "POST", testLeashPath, testLeashRepair)
+	if raw, err := os.ReadFile(path); unbound.Code != 409 || err != nil || string(raw) != orig {
+		t.Fatalf("unbound repair replaced original: %d %q %v", unbound.Code, raw, err)
+	}
+	status := doV6JSONReq(t, mux, "GET", testLeashPath, "")
+	var view map[string]any
+	want := fmt.Sprintf("%x", sha256.Sum256([]byte(orig)))
+	if json.Unmarshal(status.Body.Bytes(), &view) != nil || view["config_repairable"] != true || view["repair_sha256"] != want {
+		t.Fatalf("missing damaged revision: %v", view)
+	}
+	payload := strings.TrimSuffix(testLeashRepair, "}") + ",\"repair_sha256\":\"" + want + "\"}"
+	req := doV6JSONReq(t, mux, "POST", testLeashPath, payload)
 	saved, err := os.ReadFile(path)
 	if req.Code != 200 || err != nil || e.summary()["enabled"] != false || e.summary()["config_available"] != true || !strings.Contains(string(saved), "4567") {
 		t.Fatalf("explicit repair failed: %d %v %s", req.Code, err, saved)
@@ -99,6 +112,11 @@ func TestLeashConfigInputAndSymlink(t *testing.T) {
 		}
 		st, _ := os.Lstat(path)
 		e.ReloadFromDisk()
+		r := doV6JSONReq(t, mux, "GET", testLeashPath, "")
+		var view map[string]any
+		if json.Unmarshal(r.Body.Bytes(), &view) != nil || view["config_repairable"] == true || view["repair_sha256"] != nil {
+			t.Errorf("offered repair for %s", mode)
+		}
 		req := doV6JSONReq(t, mux, "POST", testLeashPath, testLeashRepair)
 		after, e2 := os.Lstat(path)
 		if req.Code < 400 || e2 != nil || !os.SameFile(st, after) || e.summary()["config_available"] != false {
@@ -161,5 +179,99 @@ func TestLeashConfigDisabledRetainsFailedCleanup(t *testing.T) {
 	marker, _ = os.ReadFile(path)
 	if n != 2 || e.summary()["dataplane_status"] != "idle" || !strings.Contains(string(marker), `"pending_cleanup": false`) {
 		t.Fatalf("unconfirmed or repeated cleanup: %d %s", n, marker)
+	}
+}
+
+func TestLeashConfigRepairBoundToBrokenFile(t *testing.T) {
+	s, mux, dir := newV6TestMux(t)
+	e := s.v6State().leash
+	e.activityHook = func() (<-chan struct{}, Activity) { return nil, Activity{Known: true, HotspotActive: false} }
+	path := e.configPath()
+	orig := "{\ninvalid"
+	second := "{\ninvalid2"
+	writeFileT(t, path, orig)
+	e.ReloadFromDisk()
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(orig)))
+	payload := strings.TrimSuffix(testLeashRepair, "}") + ",\"repair_sha256\":\"" + digest + "\"}"
+	if e.summary()["repair_sha256"] != nil {
+		t.Fatal("leaked damaged digest in aggregate")
+	}
+	for _, req := range []string{
+		strings.Replace(payload, digest, "", 1),
+		strings.Replace(payload, digest, strings.Repeat("z", 64), 1),
+		strings.Replace(payload, "\""+digest+"\"", "null", 1),
+		strings.Replace(payload, "\"action\":\"config\",", "", 1),
+		strings.Replace(payload, "\"enabled\":false,", "", 1),
+		strings.Replace(payload, "config", "bypass_once", 1),
+	} {
+		r := doV6JSONReq(t, mux, "POST", testLeashPath, req)
+		if raw, err := os.ReadFile(path); r.Code != 400 || err != nil || string(raw) != orig {
+			t.Errorf("invalid repair accepted: %d %q %v", r.Code, raw, err)
+		}
+	}
+	writeFileT(t, path, second)
+	if r := doV6JSONReq(t, mux, "POST", testLeashPath, payload); r.Code != 409 {
+		t.Fatalf("replaced another damaged file: %d", r.Code)
+	}
+	if archives, _ := filepath.Glob(path + ".corrupt.*"); len(archives) != 0 {
+		t.Fatal("archived on conflict")
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != second {
+		t.Fatalf("modified damaged bytes %q", raw)
+	}
+
+	// 整机恢复未完成时不可引导用户另行重建。
+	tx := filepath.Join(dir, "data", backupTxnDir)
+	if err := os.MkdirAll(tx, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(tx, backupTxnMarker)
+	writeFileT(t, marker, "pending")
+	blocked := doV6JSONReq(t, mux, "GET", testLeashPath, "")
+	var state map[string]any
+	if json.Unmarshal(blocked.Body.Bytes(), &state) != nil || state["config_repairable"] != false || state["repair_sha256"] != nil {
+		t.Fatal("offered competing repair")
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+
+	// 两个终端核对同一份损坏文件后同时确认。只有一份提交成功，失败方不能再覆盖正常文件。
+	want := fmt.Sprintf("%x", sha256.Sum256([]byte(second)))
+	r := doV6JSONReq(t, mux, "GET", testLeashPath, "")
+	var view map[string]any
+	if json.Unmarshal(r.Body.Bytes(), &view) != nil || view["repair_sha256"] != want {
+		t.Fatalf("stale digest: %+v", view)
+	}
+	next := strings.Replace(payload, digest, want, 1)
+	start := make(chan struct{})
+	code := make(chan int, 2)
+	for _, req := range []string{next, strings.Replace(next, "321", "654", 1)} {
+		go func() { <-start; code <- doV6JSONReq(t, mux, "POST", testLeashPath, req).Code }()
+	}
+	close(start)
+	first, last := <-code, <-code
+	if !(first == 200 && last == 409 || first == 409 && last == 200) {
+		t.Fatalf("repair race: %d %d", first, last)
+	}
+	archives, _ := filepath.Glob(path + ".corrupt.*")
+	if len(archives) != 1 {
+		t.Fatalf("expected one backup, got %v", archives)
+	}
+	if raw, err := os.ReadFile(archives[0]); err != nil || string(raw) != second {
+		t.Fatal("lost original")
+	}
+	winner, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := doV6JSONReq(t, mux, "POST", testLeashPath, next); r.Code != 409 {
+		t.Fatalf("replayed a repair: %d", r.Code)
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != string(winner) {
+		t.Fatal("overwrote repaired file")
+	}
+	if r := doV6JSONReq(t, mux, "GET", testLeashPath, ""); strings.Contains(r.Body.String(), "repair_sha256") {
+		t.Fatal("healthy config exposed digest")
 	}
 }
