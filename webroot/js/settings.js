@@ -429,15 +429,35 @@ function paintShaperObservation() {
   var note = $('#gs-observation');
   if (note) note.textContent = shaperObservationText(S.shaper);
 }
+function autorateStateLabel(ar) {
+  var stMap = { apply_failed: '最近下发失败', active: '动态巡航中', backoff: '拥塞退避中', idle_traffic: '低流量待机', sleeping: '空闲待机', disabled: '未启用' };
+  return stMap[ar.state] || (ar.enabled === true ? '已配置，等待状态' : '未启用');
+}
+function autorateObservationHtml(ar) {
+  var rtt = autorateRttReading(ar);
+  var text = ar.enabled !== true ? '通过上游 RTT 变化调整热点整形目标' :
+    rtt.current ? '上游 RTT ' + rtt.current + ' ms' + (rtt.base ? ' · 基线 ' + rtt.base + ' ms' : '') +
+      (rtt.delta != null ? ' · 平滑增量 ' + rtt.delta + ' ms' : '') :
+    rtt.last ? '上次读数 ' + rtt.last + ' ms · 等待新样本' : '等待热点流量触发探测';
+  if (ar.enabled === true && (num(ar.cur_down_mbps) || num(ar.cur_up_mbps))) {
+    text = '目标 ↓' + (num(ar.cur_down_mbps) || '—') + ' / ↑' + (num(ar.cur_up_mbps) || '—') + ' Mbps · ' + text;
+  }
+  return (ar.apply_error ? '<div class="note err">' + esc(ar.apply_error) + '</div>' : '') +
+    '<div class="ar-pill"><span class="breathe' + (rtt.current ? '' : ' off') + '"></span><span><b>' +
+    esc(autorateStateLabel(ar)) + '</b> · ' + esc(text) + '</span></div>';
+}
+function paintAutorateObservation() {
+  if (S.page !== 'settings') return;
+  var el = $('#ar-observation');
+  if (!el) return;
+  var html = autorateObservationHtml(S.autorate || (S.cfg && S.cfg.autorate) || {});
+  if (el.innerHTML !== html) el.innerHTML = html;
+}
 function autorateFoldHtml(c) {
   var ar = c.autorate || S.autorate || {};
   var on = ar.enabled === true;
-  var stMap = { apply_failed: '最近下发失败', active: '动态巡航中', backoff: '拥塞退避压制中', sleeping: '空闲待机', disabled: '未启用' };
-  var stTxt = stMap[ar.state] || (on ? '已配置，等待状态' : '未启用');
-  var rttTxt = on && num(ar.rtt_ms) > 0
-    ? '自适应目标 ↓' + (num(ar.cur_down_mbps) || '—') + ' / ↑' + (num(ar.cur_up_mbps) || '—') + ' Mbps · 蜂窝 RTT ' + num(ar.rtt_ms) + 'ms (基线 ' + num(ar.base_rtt_ms) + 'ms, Δ' + num(ar.delta_rtt_ms) + 'ms)'
-    : (on ? '等待热点流量触发探测' : '通过蜂窝网络 RTT 变化调整热点整形目标');
-  var body = (ar.apply_error ? '<div class="note err">' + esc(ar.apply_error) + '</div>' : '') + '<div class="ar-pill"><span class="breathe' + (on && ar.state !== 'sleeping' ? '' : ' off') + '"></span><span><b>' + esc(stTxt) + '</b> · ' + esc(rttTxt) + '</span></div>' +
+  var stTxt = autorateStateLabel(ar);
+  var body = '<div id="ar-observation">' + autorateObservationHtml(ar) + '</div>' +
     '<div class="grid2"><label class="field">下行保底' + inp('ar-dmin', num(ar.down_min_mbps, 24), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label>' +
     '<label class="field">下行峰值' + inp('ar-dmax', num(ar.down_max_mbps, 320), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label></div>' +
     '<div class="grid2"><label class="field">上行保底' + inp('ar-umin', num(ar.up_min_mbps, 8), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label>' +

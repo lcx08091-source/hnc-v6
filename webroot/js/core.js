@@ -1210,6 +1210,23 @@ function mapDevice(d) {
   return o;
 }
 function devBy(mac) { mac = String(mac || '').toLowerCase(); for (var i = 0; i < S.devices.length; i++) if (S.devices[i].mac === mac) return S.devices[i]; return null; }
+// 与黑匣子的 15 秒上限一致。旧后端只有控制器更新时间，不能当作本轮探测成功。
+function freshNetworkSample(sampledAt) {
+  var age = Math.floor(Date.now() / 1000) - sampledAt;
+  return Number.isFinite(sampledAt) && sampledAt > 0 && age >= 0 && age <= 15;
+}
+function autorateRttReading(ar) {
+  ar = ar || {};
+  var raw = Number.isFinite(ar.rtt_ms) && ar.rtt_ms > 0 ? ar.rtt_ms : 0;
+  var live = ar.enabled === true && (ar.state === 'active' || ar.state === 'backoff') &&
+    ar.rtt_sample_ok === true && freshNetworkSample(ar.rtt_sampled_at) && raw > 0;
+  return {
+    current: live ? raw : 0,
+    base: live && Number.isFinite(ar.base_rtt_ms) && ar.base_rtt_ms > 0 ? ar.base_rtt_ms : 0,
+    delta: live && Number.isFinite(ar.delta_rtt_ms) && ar.delta_rtt_ms >= 0 ? ar.delta_rtt_ms : null,
+    last: live || ar.enabled !== true ? 0 : (Number.isFinite(ar.last_rtt_ms) && ar.last_rtt_ms > 0 ? ar.last_rtt_ms : raw)
+  };
+}
 function backgroundReadsAllowed() {
   return S.booted && S.connected && !document.hidden && !(typeof hncControlBlocked === 'function' && hncControlBlocked());
 }
@@ -1255,6 +1272,7 @@ function applyLive(l) {
       S.cfg.autorate = Object.assign({}, S.cfg.autorate, (l && l.autorate && typeof l.autorate === 'object') ? l.autorate : {}, { enabled: false, state: 'disabled', rtt_ms: 0, base_rtt_ms: 0, delta_rtt_ms: 0, cur_down_mbps: 0, cur_up_mbps: 0 });
     }
   }
+  if (typeof paintAutorateObservation === 'function') paintAutorateObservation();
   if (l && l.signal && typeof l.signal === 'object') {
     S.signal = l.signal;
     if (typeof ingestSignalSample === 'function') { try { ingestSignalSample(l.signal); } catch (_) {} }

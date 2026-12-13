@@ -1051,6 +1051,56 @@ cases['quick-health-feedback'] = async function () {
   assert(await q.execQuickHealthFix('dataplane_verify_run') && shown.subline.includes('已核验'), '有确认并复测时才报告完成');
 };
 
+cases['network-sample-truth'] = async function () {
+  const S = { autorate: {} }, V6 = { blackbox: {} }, now = Math.floor(Date.now() / 1000);
+  const events = [];
+  let post = { ok: true }, refreshed = { incidents: [] };
+  const api = { post: async () => post, get: async () => refreshed };
+  const common = loadSafe(js('core'), ['autorateRttReading', 'freshNetworkSample', 'num'], { S });
+  const settings = loadSafe(js('settings'), ['autorateStateLabel', 'autorateObservationHtml'], { S, ...common, esc: String });
+  const v = loadSafe(js('vector_v6'), ['v6RenderLatencyCompareHtml', 'v6CurrentJitter', 'v6ApplyBlackboxData', 'v6BlackboxAction'], {
+    S, V6, api, V6_API: {}, ...common, escapeHtml: String, v6IsHotspotActive: () => true,
+    busyWhile: (_, promise) => promise, errText: e => e.message, v6RefreshActiveSubviewDom: () => {},
+    toast: (text, tone) => events.push({ text, tone })
+  });
+  const base = { enabled: true, state: 'active', rtt_sample_ok: true, rtt_sampled_at: now, rtt_ms: 48.5,
+    base_rtt_ms: 23, delta_rtt_ms: 9, updated_at: now };
+  const valid = { incidents: [], rtt_probe_active: true, jitter_sample_ok: true, jitter_sampled_at: now, latest_jitter_ms: 0 };
+  const blank = v.v6RenderLatencyCompareHtml();
+  assert(blank.includes('尚无有效') && !blank.includes('通畅'), '空样本必须展示未知');
+  for (const invalid of [{ rtt_sample_ok: false }, { rtt_sampled_at: now - 17 }, { state: 'apply_failed' },
+    { rtt_sampled_at: now + 60 }, { rtt_ms: 0, last_rtt_ms: 45 }, { rtt_sample_ok: undefined, rtt_sampled_at: undefined }]) {
+    S.autorate = { ...base, ...invalid };
+    const reading = common.autorateRttReading(S.autorate);
+    assert(!reading.current && reading.delta === null && reading.last > 0, '未确认读数不得参与排队诊断');
+    for (const html of [settings.autorateObservationHtml(S.autorate), v.v6RenderLatencyCompareHtml()]) {
+      assert(html.includes('上次读数') && !html.includes('平滑增量'), '上次读数必须有明确标识 ' + JSON.stringify(invalid));
+    }
+  }
+  S.autorate = base;
+  v.v6ApplyBlackboxData(valid);
+  const body = v.v6RenderLatencyCompareHtml();
+  assert(body.includes('上游 RTT 48.5 ms') && body.includes('平滑增量 +9 ms') && body.includes('抖动 0.0 ms'), '新鲜 RTT 应按后端平滑增量展示，真实零抖动可见');
+  for (const invalid of [{ rtt_probe_active: false }, { jitter_sample_ok: false }, { jitter_sampled_at: now - 17 },
+    { latest_jitter_ms: undefined }, { latest_jitter_ms: null }, { latest_jitter_ms: -1 }]) {
+    v.v6ApplyBlackboxData({ ...valid, ...invalid });
+    assert(v.v6CurrentJitter(V6.blackbox) === null && !v.v6RenderLatencyCompareHtml().includes('抖动'), '断样或无效值不得变成零抖动');
+  }
+  post = { ok: true, idle_skipped: true, frame: { seq: 3, rtt_ms: 55 } };
+  await v.v6BlackboxAction(false);
+  assert(events.at(-1).tone === 'warn' && events.at(-1).text.includes('未采样'), '手动采样被待机跳过不能报告成功');
+  post = { ok: false };
+  await v.v6BlackboxAction(true);
+  assert(events.at(-1).tone === 'err', '清空响应无效不可宣称成功');
+  post = { ok: true, frame: { seq: 4, rtt_ms: 55, jitter_sample_ok: true } };
+  refreshed = valid;
+  await v.v6BlackboxAction(false);
+  assert(events.at(-1).text.includes('已读取最近'), '有效采样应正常展示');
+  refreshed = { ...valid, incidents: [{ id: 2 }] };
+  await v.v6BlackboxAction(true);
+  assert(events.at(-1).tone === 'warn' && V6.blackbox.incidents.length === 1, '清空后又读到事件时必须保留');
+};
+
 async function main() {
   const names = Object.keys(cases);
   if (which === '--list') { console.log(names.join(' ')); return; }

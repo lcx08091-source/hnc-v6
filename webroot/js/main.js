@@ -429,7 +429,7 @@ function ingestSignalSample(sig) {
   if (!sig || typeof sig !== 'object' || !sig.available) return _sigClientHist;
   var arRaw = S.autorate || (S.cfg && S.cfg.autorate);
   var ar = (arRaw && arRaw.enabled === true) ? arRaw : {};
-  var rttFb = num(ar.rtt_ms, 0);
+  var rttFb = autorateRttReading(ar).current;
   var isWifi = sig.mode === 'wifi_sta';
   var map = {};
   var i, p, np;
@@ -1010,7 +1010,7 @@ function signalSheetHtml() {
   var hasSinr = _sigHasSinr(sig, isWifi);
   var hasRsrq = _sigHasRsrq(sig, isWifi);
   var sinr = Math.round(num(sig.sinr_db, 0)), rsrq = Math.round(num(sig.rsrq_db, 0));
-  var rtt = num(ar.rtt_ms), dRtt = num(ar.delta_rtt_ms);
+  var reading = autorateRttReading(ar), rtt = reading.current, dRtt = reading.delta;
   var wGen = isWifi && sig.wifi_gen ? String(sig.wifi_gen) : '';
   var dRat = sig.display_rat || (sig.is_5ga ? '5G-A' : (isWifi ? ((wGen || 'Wi-Fi 中继') + (isMlo && String(wGen).indexOf('MLO') < 0 ? ' MLO' : '')) : (sig.rat || '5G')));
   var combo = sig.band_combo || sig.band || '';
@@ -1170,7 +1170,9 @@ function signalSheetHtml() {
           '<div class="row2"><span class="k">近 5 分钟' + (isWifi ? '频段/漫游切换' : '基站切换') + '次数</span><span class="v mono">' + waveRes.handoverCount + ' 次</span></div>' +
           (lteSegs.length ? '<div class="row2"><span class="k">4G 锚点信号 (NSA/LTE)</span><span class="v mono">' + esc(lteSegs.join(' · ')) + '</span></div>' : '') +
           (hasSp ? '<div class="row2"><span class="k">Autorate 射频上限系数</span><span class="v mono">' + Math.round(num(sig.rf_ceiling_factor, 1) * 100) + '%</span></div>' : '') +
-          (rtt > 0 ? '<div class="row2"><span class="k">实测链路延迟 / 排队增量</span><span class="v mono">' + rtt.toFixed(1) + ' ms (Δ ' + dRtt.toFixed(1) + ' ms)</span></div>' : '') +
+          (rtt > 0 ? '<div class="row2"><span class="k">链路延迟 / 平滑增量</span><span class="v mono">' + rtt.toFixed(1) + ' ms' +
+            (dRtt == null ? '' : ' (Δ ' + dRtt.toFixed(1) + ' ms)') + '</span></div>' :
+            reading.last ? '<div class="row2"><span class="k">链路延迟 · 上次读数</span><span class="v mono">' + reading.last.toFixed(1) + ' ms</span></div>' : '') +
         '</div>' +
       '</div>' +
     '</details>' +
