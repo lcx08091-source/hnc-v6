@@ -538,7 +538,9 @@ jobs:
 
       # ─── Shell & integration unit test suite ──────────────
       - name: Run shell unit test suite (test/run_all.sh)
-        run: sh ./test/run_all.sh
+        run: |
+          PREFIX="$(dirname "$(dirname "$(command -v node)")")" sh ./test/run_all.sh
+          python3 -m unittest discover -s tools -p 'test_*.py'
 
       # ─── v5.9.3 · BUG-015 B: 文档版本占位符注入 ────────────
       # bin/inject_version_to_docs.sh 从 rc30.12.34 就写好了, 但从来没被任何
@@ -565,6 +567,7 @@ jobs:
         run: |
           npm ci --prefix tools/webui --ignore-scripts --no-audit --no-fund
           node tools/webui/minify.cjs webroot
+          node test/js/ksu_bridge.js webroot/js/core.js
           for script in webroot/hyalite.js webroot/js/*.js; do node --check "$script"; done
 
       # ─── Package zip ──────────────────────────────────────
