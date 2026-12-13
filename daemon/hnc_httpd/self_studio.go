@@ -435,15 +435,13 @@ func todaySampleFileSize(hncDir string) int64 {
 }
 
 func readLabelSamplesStatsRaw(hncDir string) ([]byte, error) {
-	var lastErr error
 	for _, dir := range selfStudioScanDirs(hncDir) {
-		b, err := os.ReadFile(filepath.Join(dir, "label_samples.stats.json"))
-		if err == nil {
-			return b, nil
+		raw, err := readEvalFile(filepath.Join(dir, "label_samples.stats.json"), 64<<10)
+		if !os.IsNotExist(err) {
+			return raw, err
 		}
-		lastErr = err
 	}
-	return nil, lastErr
+	return nil, os.ErrNotExist
 }
 
 func hasNewLabelSamplesLocked(hncDir string) bool {
