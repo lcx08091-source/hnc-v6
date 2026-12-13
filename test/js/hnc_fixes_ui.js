@@ -1813,6 +1813,36 @@ cases['alert-readback-precision'] = function () {
   }
 };
 
+cases['hotspot-autostart-isolation'] = async function () {
+  // 旧版强制回填缓存的自启值。自启在另一端被修改后，应按 API 的“未传字段保留”约定处理。
+  for (const active of [false,true]) {
+    const live={hotspot_autostart:active,hotspot_ssid:'ap',hotspot_delay_sec:60};
+    const S={page:'settings',cfg:{...live,hotspot_autostart:!active}};
+    const input=(initial,value=initial)=>({value,isConnected:true,getAttribute:k=>k==='value'?initial:null,hasAttribute:()=>false});
+    const data={'#hs-delay':input('60','0'),'#hs-ssid':input('ap'),'#hs-pass':input('')},writes=[];
+    const api={writeGen:0,action:async(name,params)=>{
+      writes.push({name,params});
+      if('delay_sec' in params)live.hotspot_delay_sec=Number(params.delay_sec);
+      if('autostart' in params)live.hotspot_autostart=params.autostart==='true';
+      return {ok:true,status:'saved'};
+    }};
+    const config=loadSafe(js('settings'),['hsSave','saveHotspotConfig','hotspotBytes','setToggleCfg','saveSetting','readAfterSettingChange'],{
+      S,api,hotspotSettingsBusy:false,$:id=>data[id],backgroundReadsAllowed:()=>true,configSnapshotValid:()=>true,
+      renderSettings:()=>{},toast:()=>{},clearDirtyInputs:()=>{},loadConfig:async()=>S.cfg={...live},busyWhile:(_,p)=>p
+    });
+    assert(await config.hsSave(),'保存延迟应能完成');
+    assert(writes.length===1 && writes[0].name==='hotspot_save' && Object.keys(writes[0].params).join()==='delay_sec','未修改的自启与 SSID 不得提交');
+    assert(live.hotspot_autostart===active && live.hotspot_delay_sec===0,'修改延迟不能恢复另一端已修改的自启值');
+    const sw={getAttribute:()=>String(!active),hasAttribute:()=>true,setAttribute:()=>{},closest:()=>null};
+    config.setToggleCfg('hs-auto',sw);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert(writes.length===2 && writes[1].name==='hotspot_save' && Object.keys(writes[1].params).join()==='autostart','自启开关单独提交');
+    assert(live.hotspot_autostart===!active && live.hotspot_delay_sec===0,'自启开启和关闭均不改变延迟');
+    S.cfgError='读取失败';
+    assert(!(await config.hsSave()) && writes.length===2,'来源缺失时不能以默认值覆盖已有设置');
+  }
+};
+
 async function main() {
   const names = Object.keys(cases);
   if (which === '--list') { console.log(names.join(' ')); return; }

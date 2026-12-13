@@ -1765,8 +1765,8 @@
     template_del: function (p) { delete TPL[p.name]; return ''; },
     hotspot_save: function (p) {
       if (p.ssid) CFG.hotspot_ssid = p.ssid;
-      if (p.pass || p.hotspot_pass) MOCK_SENSITIVE_RULES.hotspot_pass = String(p.pass || p.hotspot_pass);
-      if (p.delay_sec) CFG.hotspot_delay_sec = +p.delay_sec;
+      if (p.password) MOCK_SENSITIVE_RULES.hotspot_pass = String(p.password);
+      if (p.delay_sec != null) CFG.hotspot_delay_sec = +p.delay_sec;
       if (p.autostart != null) CFG.hotspot_autostart = bool(p.autostart);
       return 'config saved';
     },
@@ -2032,6 +2032,9 @@
       return { ok: true, status: waitForHotspot ? 'pending_sync' : 'verified', detail: det || '',
         steps: { config: 'verified', firewall: waitForHotspot ? 'pending' : 'verified' } };
     }
+    if (name === 'hotspot_start') return { ok: true, status: 'queued', detail: '演示 · 热点启动请求已提交' };
+    if (name === 'hotspot_stop') return { ok: true, status: 'requested', detail: '演示 · 热点关闭请求已提交' };
+    if (/^hotspot_(save|iface_set|schedule_set)$/.test(name)) return { ok: true, status: 'saved', steps: { config: 'verified' } };
     if (name === 'dpi_rebind') return MOCK_HS_ACTIVE ?
       { ok: true, status: 'verified', steps: { binding: 'verified' }, detail: '演示 · 已核验采集接口，流量可见性以新采样为准' } :
       { ok: false, status: 'pending_sync', steps: { binding: 'pending' }, detail: '演示 · 等待热点开启' };

@@ -233,7 +233,7 @@ async function hotspotWaitTest() {
   let requests = 0, open = true, refreshed = 0, now = 0;
   const ctx = load(file('settings'), ['hsStart'], {
     hotspotStarting: false, backgroundReadsAllowed: () => open, Date: { now: () => now },
-    setTimeout: fn => timers.push(fn), loadLive: () => new Promise(resolve => reads.push(resolve)),
+    setTimeout: fn => timers.push(fn), loadLive: (_,strict) => { assert.equal(strict,true); return new Promise(resolve => reads.push(resolve)); },
     api: { action: async () => requests++ }, globalRefresh: () => refreshed++, toast: msg => messages.push(msg)
   });
   await ctx.hsStart();
@@ -256,6 +256,26 @@ async function hotspotWaitTest() {
   timers.shift()();
   reads.shift()({ hotspot_active: true }); await settle();
   assert.equal(refreshed, 1);
+  assert.match(messages.at(-1),/接口已开启/);
+  await ctx.hsStart(true);
+  timers.shift()();
+  reads.shift()({}); await settle();
+  assert.equal(timers.length,1,'缺字段不代表已停止');
+  timers.shift()();
+  reads.shift()({hotspot_active:false}); await settle();
+  assert.equal(refreshed,2);
+  assert.match(messages.at(-1),/已确认热点关闭/);
+  const prior=requests;
+  ctx.api.action=async()=>{requests++;throw Object.assign(Error('断开'),{status:0});};
+  const lost=ctx.hsStart();
+  await settle();
+  reads.shift()({hotspot_active:true});await lost;
+  assert.equal(requests,prior+1,'丢失回执只读，不重新启动热点');
+  assert.match(messages.at(-1),/未确认.*接口当前开启/);
+  const stale=load(file('core'),['loadLive'],{
+    api:{get:async()=>({hotspot_active:false})},S:{live:{hotspot_active:true}},statusReader:()=>()=>false
+  });
+  assert.equal(await stale.loadLive(undefined,true),null,'代次失效不能回退到缓存活动状态');
 }
 pollTest().then(recoveryTest).then(eventStreamTest).then(recordTest).then(vectorPollTest).then(expressWatchTest).then(hotspotWaitTest).then(() => console.log('OK: 省电刷新、后台切换、断线与聚合回退、事件源回收、服务暂停、录制状态轮询、热点待机、优先规则有限复查、慢查询与强制回收'))
   .catch(err => { console.error(err); process.exitCode = 1; });
