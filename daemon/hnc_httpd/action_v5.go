@@ -246,7 +246,6 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 		}
 		d.refreshIP()
 		if !rulesStore.IsBlacklisted(hncDir, d.mac) {
-			d.unmarked = true
 			if err := d.iptables("unmark"); err != nil {
 				return d.compensate(actionResp{Error: "unmark failed", Detail: err.Error()})
 			}

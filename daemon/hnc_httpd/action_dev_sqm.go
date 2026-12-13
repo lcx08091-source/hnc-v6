@@ -74,7 +74,6 @@ func actionDeviceSQMSet(hncDir string, p map[string]string) actionResp {
 		} else if !delayRateCleared(out, false) {
 			return d.compensateSQM(actionResp{Error: "sqm clear failed", Detail: "设备队列移除结果未经核实，保留设备标记。"})
 		}
-		d.unmarked = true
 		if err := d.iptables("unmark"); err != nil {
 			return d.compensateSQM(actionResp{Error: "unmark failed", Detail: err.Error()})
 		}

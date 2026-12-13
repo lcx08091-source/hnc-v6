@@ -122,3 +122,58 @@ func TestSQM620DirectionalFallback(t *testing.T) {
 		t.Fatalf("下行 CAKE 与上行 fq_codel 的双向回执不符 %+v", res)
 	}
 }
+
+func TestDelayUnmarkRechecks620(t *testing.T) {
+	for _, tc := range []struct{ name, rules string }{
+		{"same_owner", `{"devices":{"aa:bb:cc:00:00:05":{"mark_id":5}}}`},
+		{"blocked", `{"devices":{"aa:bb:cc:00:00:05":{"mark_id":5}},"blacklist":["AA:BB:CC:00:00:05"]}`},
+		{"new_qos", `{"devices":{"aa:bb:cc:00:00:05":{"mark_id":5,"app_qos":true}}}`},
+		{"new_owner", `{"devices":{"aa:bb:cc:00:00:06":{"mark_id":5}}}`},
+		{"corrupt", `{"devices":`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := delayTestEnv(t, `"limit_enabled":false`, "exit 1")
+			d, res := startDelayChange(dir, delayTestMAC)
+			if d == nil || d.detectIface().Error != "" {
+				t.Fatalf("初始化失败 %+v", res)
+			}
+			d.ip = "192.168.43.5"
+			writeFileT(t, filepath.Join(dir, "data", "rules.json"), tc.rules)
+			writeFileT(t, filepath.Join(dir, "data", "devices.json"), `{"aa:bb:cc:00:00:06":{"ip":"192.168.43.5","iface":"wlan2","online":true}}`)
+			err := d.iptables("unmark")
+			log := aqCalls(t, dir)
+			if tc.name == "same_owner" {
+				if err != nil || !strings.Contains(log, "iptables unmark - "+delayTestMAC+" 5") || strings.Contains(log, "192.168.43.5") {
+					t.Fatalf("使用已换主的旧租约 %v %q", err, log)
+				}
+			} else if err == nil || strings.Contains(log, "iptables ") || d.unmarked {
+				t.Fatalf("标记归属不可证，仍然发出变更 %v %q", err, log)
+			}
+		})
+	}
+}
+
+func TestDelayNewBlacklistDuringRemove620(t *testing.T) {
+	for _, action := range []string{"rule_sqm", "delay_clear"} {
+		t.Run(action, func(t *testing.T) {
+			fields := `"sqm_enabled":true`
+			if action == "delay_clear" {
+				fields = `"delay_enabled":true,"delay_ms":20`
+			}
+			dir := delayTestEnv(t, fields, `case "$1" in
+    remove)
+        mv "$HNC_DIR/data/next" "$HNC_DIR/data/rules.json" || exit 1
+        echo LIMIT_VERIFY=verified ;;
+    set_sqm) echo SQM_APPLY_MODE="$4"; if [ "$4" = on ]; then echo SQM_QDISC=fq; echo SQM_QDISC_UP=fq; fi ;;
+    set_delay) echo DELAY_APPLY_MODE=full; echo DELAY_VERIFY=verified ;;
+    *) exit 1 ;;
+esac`)
+			writeFileT(t, filepath.Join(dir, "data", "next"), `{"devices":{"`+delayTestMAC+`":{"mark_id":5,`+fields+`}},"blacklist":["`+delayTestMAC+`"]}`)
+			res := dispatchAction(newServer(dir), action, map[string]string{"mac": delayTestMAC, "enabled": "false"}, false)
+			log := aqCalls(t, dir)
+			if !strings.Contains(log, "tc remove ") || strings.Contains(log, "iptables unmark") || strings.Contains(log, "mark_id 0") {
+				t.Fatalf("操作中新增黑名单却释放标记 %+v log=%q", res, log)
+			}
+		})
+	}
+}

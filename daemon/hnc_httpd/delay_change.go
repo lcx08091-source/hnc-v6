@@ -98,6 +98,17 @@ func (d *delayChange) refreshIP() {
 func (d *delayChange) midString() string { return strconv.Itoa(d.mid) }
 
 func (d *delayChange) iptables(action string) error {
+	if action != "mark" && action != "unmark" {
+		return errors.New("设备打标操作无效")
+	}
+	if !d.ownsMark(action == "unmark") {
+		return errors.New("设备编号、黑名单或接口已变化")
+	}
+	d.refreshIP()
+	if action == "unmark" {
+		// 发出写入后即使回执丢失，也可能需要按旧归属补回。
+		d.unmarked = true
+	}
 	ip := d.ip
 	if ip == "" {
 		ip = "-"
@@ -172,8 +183,12 @@ func (d *delayChange) stillOwns(dm map[string]interface{}) bool {
 // 不能先持有 TC 锁再进入配置自动修复。只读最新普通文件，拒绝重复
 // MAC、共享编号、清单损坏及在途策略变更，避免对接管设备执行清除。
 func (d *delayChange) ownerCurrent() bool {
+	return d.ownsMark(false)
+}
+
+func (d *delayChange) ownsMark(unmark bool) bool {
 	root, err := readControlRules(d.dir, nil)
-	if err != nil || !ruleSnapshotAvailable(root) {
+	if err != nil || !ruleSnapshotAvailable(root) || (unmark && rmacBlacklistedMACSet(root)[d.mac]) {
 		return false
 	}
 	dm, _, err := inspectDeviceSlots(root, d.mac)
@@ -190,7 +205,7 @@ func (d *delayChange) writeFields(fields map[string]interface{}) error {
 		if err != nil {
 			return err
 		}
-		if !d.stillOwns(dm) {
+		if !d.stillOwns(dm) || d.unmarked && !d.ownsMark(true) {
 			return errors.New("设备配置已变化")
 		}
 		return rulesStore.SetDeviceBatch(d.dir, d.mac, fields)
