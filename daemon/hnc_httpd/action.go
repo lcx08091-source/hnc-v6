@@ -779,16 +779,18 @@ func isProtectedTargetForBlacklist(hncDir, mac string) (bool, string) {
 	return false, ""
 }
 
-// actionRuleSet · 设置限速
-// params: mac(必需), rate_down(可选, 如"10mbit"/"5120kbit"), rate_up(可选)
-// 行为: exec apply_device_rule.sh limit, 一次完成 iptables mark + tc set_limit + rules.json 更新
-//
-// v4.0 Patch 3.b.1 hotfix: 之前(3.a/3.b)只写 rules.json 没调 tc/iptables,
-// 错误假设 watchdog 60s 内会 sync. 实际 watchdog check_health 不读 rules.json,
-// 只验证 HTB qdisc + iptables 链存在,不应用具体限速规则. 真机症状:Toast 显示
-// "限速已设置" 但实际网速没变. 修法:封装 apply_device_rule.sh 完成完整链路.
+// 用户和自动策略共用限速事务，但只有用户意图可保存额外的待补挂上行。
+// 请求参数不能选择操作来源。
 func actionRuleSet(hncDir string, p map[string]string) actionResp {
-	mac := p["mac"]
+	return actionSetLimit(hncDir, p, false, nil)
+}
+
+func actionRuleSetForPolicy(hncDir string, p map[string]string) actionResp {
+	return actionSetLimit(hncDir, p, true, nil)
+}
+
+func actionSetLimit(hncDir string, p map[string]string, policy bool, expected map[string]any) actionResp {
+	mac := strings.ToLower(p["mac"])
 	if !macRE.MatchString(mac) {
 		return actionResp{OK: false, Error: "bad params", Detail: "invalid mac"}
 	}
@@ -855,80 +857,28 @@ func actionRuleSet(hncDir string, p map[string]string) actionResp {
 			Status: actionStatusUnsupported,
 			Steps:  map[string]string{"up": actionStepUnsupported}}
 	}
+	targetUp := "0"
+	if !policy && wantUp {
+		targetUp = upMbps
+	}
+	write := limitWrite{enabled: true, expected: expected}
 	if upBlocked {
+		write.targetUp = targetUp
 		upMbps = "0"
-		log.Printf("rule_set: uplink unsupported; applying downlink-only mac=%s down=%s", mac, dnMbps)
 	}
-
-	// v5.40.0 T3: 真机优先走 Go 原生 RTNetlink + 双栈 iptables-restore --noflush 快速通道; 任何失败无缝回退脚本
 	if useNativeDataplane(hncDir) {
-		res := tryNativeRuleSetEx(hncDir, mac, dnMbps, upMbps)
-		if res.OK {
+		res := tryNativeLimit(hncDir, mac, dnMbps, upMbps, write)
+		switch {
+		case res.OK:
 			return ruleSetOKResp(res.Detail, wantDown, wantUp, upBlocked)
-		}
-		if res.PendingRepair {
-			// HNC-08: 补偿或读回核验没能回到上一次有效状态 → 明确标为部分失效 + 可重试,
-			// 不再叠加脚本回退(避免在不确定的内核状态上二次写入)。
-			detail := "limit partially applied and not restored: " + res.Cause
-			if res.CompensateErr != "" {
-				detail += "; compensate: " + res.CompensateErr
-			}
-			if res.VerifyErr != "" {
-				detail += "; verify: " + res.VerifyErr
-			}
-			return actionResp{OK: false, Error: "partial", Detail: detail, Status: actionStatusPartial, Steps: res.Steps}
+		case res.PendingRepair || res.Busy:
+			return nativeLimitFailure(res)
 		}
 	}
-
-	// 一次 exec 完成完整链路 · 传字符串(整数或小数)
-	rc, out := runBin(hncDir, "apply_device_rule.sh", "limit", mac, dnMbps, upMbps)
-	detail := strings.TrimSpace(out)
-	if rc != 0 {
-		return limitScriptFailure(rc, detail, nil)
-	}
-	rulesStore.Invalidate(hncDir)
-	// HNC-08: 脚本回退成功后读回核验最终值 —— 配置回写成功不能证明内核已恢复。
-	if okV, why := verifyDeviceLimitApplied(hncDir, mac, dnMbps, upMbps); !okV {
-		return actionResp{OK: false, Error: "verify failed",
-			Detail: "shell apply reported success but kernel readback disagrees: " + why,
-			Status: actionStatusPartial,
-			Steps:  map[string]string{"down": actionStepFailed, "up": actionStepFailed}}
-	}
-	if strings.Contains(detail, "partial_tc_fail=uplink") || strings.Contains(detail, "limit_apply_mode=down_only") {
-		return actionResp{OK: true, Detail: "download limit applied; uplink unsupported/disabled on this ROM, kept up=0",
-			Status: actionStatusPartial,
-			Steps:  map[string]string{"down": actionStepApplied, "up": actionStepUnsupported}}
-	}
-	if upBlocked {
-		return actionResp{OK: true, Detail: "download limit applied; uplink unsupported on this ROM, kept up=0",
-			Status: actionStatusPartial,
-			Steps:  map[string]string{"down": actionStepApplied, "up": actionStepUnsupported}}
-	}
-	return actionResp{OK: true, Detail: "limit applied",
-		Status: actionStatusApplied,
-		Steps:  map[string]string{"down": stepStateOf(wantDown), "up": stepStateOf(wantUp)}}
+	// 仅预检未触碰或已完成补偿的事务允许进入兼容脚本。
+	return scriptSetLimit(hncDir, mac, dnMbps, upMbps, targetUp, wantDown, wantUp, upBlocked, expected)
 }
 
-// apply_device_rule.sh 可能将 tc 的退出码包装进错误文本后以 1 退出。
-func limitScriptFailure(rc int, out string, steps map[string]string) actionResp {
-	result := actionResp{Error: "apply failed", Detail: strings.TrimSpace(out), Status: actionStatusFailed, Steps: steps}
-	if rc == 12 || strings.Contains(out, "TC_ACTION_BUSY=1") || (strings.Contains(out, "tc ") && strings.Contains(out, "rc=12)")) {
-		result.Error = "tc_busy"
-		result.Detail = "流量控制队列正在更新，限速操作未完成。请稍后重试。"
-	}
-	return result
-}
-
-// stepStateOf 把「本次是否请求了该方向」映射成结构化步骤状态。
-func stepStateOf(wanted bool) string {
-	if wanted {
-		return actionStepApplied
-	}
-	return actionStepNotApplicable
-}
-
-// ruleSetOKResp 组装 rule_set 成功响应: 区分 已下发 / 待同步(离线预设) / 部分生效(上行不支持)。
-// detail 文案保持与旧版一致, 新增 status/steps 供新客户端按方向展示。
 func ruleSetOKResp(natDetail string, wantDown, wantUp, upBlocked bool) actionResp {
 	pending := natDetail == nativeLimitPresetDetail
 	resp := actionResp{OK: true, Detail: natDetail}
@@ -960,27 +910,27 @@ func ruleSetOKResp(natDetail string, wantDown, wantUp, upBlocked bool) actionRes
 // actionRuleClear · 清除限速
 // params: mac
 func actionRuleClear(hncDir string, p map[string]string) actionResp {
-	mac := p["mac"]
+	mac := strings.ToLower(p["mac"])
 	if !macRE.MatchString(mac) {
 		return actionResp{OK: false, Error: "bad params", Detail: "invalid mac"}
 	}
-	// 脚本可能移除 mark_id，必须在写入前记录旧队列的身份。
-	before := captureClearTarget(hncDir, mac)
-	var res limitNativeResult
+	if isProtectedMAC(hncDir, mac) {
+		return actionResp{Error: "protected mac", Detail: "cannot modify host/broadcast/null mac"}
+	}
 	if useNativeDataplane(hncDir) {
-		res = tryNativeRuleClearEx(hncDir, mac)
-		if res.PendingRepair {
-			return actionResp{Error: "partial", Status: actionStatusPartial, Steps: res.Steps, Detail: strings.TrimSpace(res.Cause + " " + res.CompensateErr + " " + res.VerifyErr)}
+		res := tryNativeRuleClearEx(hncDir, mac)
+		switch {
+		case res.OK:
+			if res.Verified {
+				res.mark(limitStepDown, actionStepVerified)
+				res.mark(limitStepUp, actionStepVerified)
+			}
+			return actionResp{OK: true, Status: actionStatusApplied, Detail: res.Detail, Steps: res.Steps}
+		case res.PendingRepair || res.Busy:
+			return nativeLimitFailure(res)
 		}
 	}
-	if !res.OK {
-		rc, out := runBin(hncDir, "apply_device_rule.sh", "clear", mac)
-		rulesStore.Invalidate(hncDir)
-		if rc != 0 {
-			return limitScriptFailure(rc, out, res.Steps)
-		}
-	}
-	return checkClearedLimit(hncDir, mac, before, res)
+	return scriptClearLimit(hncDir, mac)
 }
 
 // rateToMbpsStr · v5.1 P2-8: 保留小数精度把速率转 mbps 字符串.

@@ -732,10 +732,13 @@ func (c *limitCtl) Poke() {
 
 // Loop 启动即跑一轮(重启后按持久状态重算), 之后对齐到每分钟 +1s。
 func (c *limitCtl) Loop(stop <-chan struct{}) {
-	if c == nil {
+	if c == nil || limitSyncStopped(stop) {
 		return
 	}
+	// 复用策略时钟，补挂不依赖 WebUI 请求，不另起后台协程或高频轮询。
+	var pending pendingLimitQueue
 	c.tick(time.Now())
+	c.syncPendingLimits(stop, &pending, time.Now())
 	for {
 		now := time.Now()
 		next := now.Truncate(time.Minute).Add(time.Minute + time.Second)
@@ -747,10 +750,20 @@ func (c *limitCtl) Loop(stop <-chan struct{}) {
 		case <-t.C:
 		case <-c.poke:
 			t.Stop()
-			time.Sleep(300 * time.Millisecond) // 合并连发 poke
+			debounce := time.NewTimer(300 * time.Millisecond)
+			select {
+			case <-stop:
+				debounce.Stop()
+				return
+			case <-debounce.C:
+			}
+		}
+		if limitSyncStopped(stop) {
+			return
 		}
 		c.tick(time.Now())
-		powerRecord("limit_policy", time.Minute, "执法: 每分钟对齐, 不随状态变化", time.Now()) // v5.22: 仅供 /api/power 展示
+		c.syncPendingLimits(stop, &pending, time.Now())
+		powerRecord("limit_policy", time.Minute, "执法: 每分钟对齐, 不随状态变化", time.Now())
 	}
 }
 
@@ -1341,7 +1354,7 @@ func effView(e effectiveResult) map[string]interface{} {
 
 // 自动策略走与 WebUI 同一条动作链路; 抽成变量便于单测替换(生产路径不变)。
 var (
-	limitActRuleSet   = actionRuleSet
+	limitActRuleSet   = actionRuleSetForPolicy
 	limitActRuleClear = actionRuleClear
 	limitActBLAdd     = actionBLAdd
 	limitActBLDel     = actionBLDel
