@@ -1528,7 +1528,7 @@ device_sqm_leaf() {
         # v5.20: 按 run/qdisc_caps.json 的 chosen 起走兜底链 cake → fq_codel → fq → sfq
         # (rc24 起 sfq 兜底;v5.20 在 fq_codel 与 sfq 之间加 fq, 并由 qdisc_caps.sh 先
         # 尝试加载 sch_cake/sch_fq_codel/sch_fq 模块)。连 sfq 都装不上才算真没 AQM。
-        lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$(lowlat_chain)" && return 0
+        lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$(lowlat_chain)" && [ -n "$LOWLAT_APPLIED" ] && return 0
         return 1
     fi
     # off: tc_leaf_aqm 开着时默认叶子本就是 AQM → 保持/换回默认链; 否则换回 netem 占位
@@ -1573,6 +1573,7 @@ set_sqm() {
                 ensure_device_class "$IFB_IFACE" "$class_id" "$ip" keep_rate "$iface" &&
                 device_sqm_leaf "$IFB_IFACE" "$class_id" on; then
                 echo "SQM_APPLY_MODE=on"
+                echo "SQM_QDISC_UP=$LOWLAT_APPLIED"
             else
                 echo "SQM_APPLY_MODE=egress_only"
             fi

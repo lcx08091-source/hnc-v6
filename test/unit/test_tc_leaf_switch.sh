@@ -14,6 +14,7 @@ for kind in cake fq_codel fq sfq; do
     printf '{"chosen":"%s"}\n' "$kind" > "$HNC_DIR/run/qdisc_caps.json"
     if tc_state_run set_sqm wlan2 5 on 192.168.43.5 > "$HNC_DIR/sqm.out" &&
         grep -qx "SQM_QDISC=$kind" "$HNC_DIR/sqm.out" &&
+        grep -qx "SQM_QDISC_UP=$kind" "$HNC_DIR/sqm.out" &&
         grep -q "^$kind" "$HNC_DIR/tc-wlan2.leaf" && grep -q "^$kind" "$HNC_DIR/tc-ifb0.leaf" &&
         tc_state_run set_delay wlan2 5 80 3 0 192.168.43.5 strict >/dev/null &&
         grep -q '^netem delay 40ms 3ms' "$HNC_DIR/tc-ifb0.leaf" &&
@@ -25,6 +26,18 @@ for kind in cake fq_codel fq sfq; do
     else test_fail "队列类型切换失败、读回不符或使用破坏性删除"; fi
     mock_teardown
 done
+
+test_start "SQM：上行无法装载 CAKE 时，分别报告下行 CAKE 和上行 fq_codel"
+tc_state_env
+sqm_zero_leaves
+echo '{"chosen":"cake"}' > "$HNC_DIR/run/qdisc_caps.json"
+touch "$HNC_DIR/tc-ifb0.reject-cake"
+if tc_state_run set_sqm wlan2 5 on 192.168.43.5 > "$HNC_DIR/sqm.out" &&
+    grep -qx SQM_APPLY_MODE=on "$HNC_DIR/sqm.out" &&
+    grep -qx SQM_QDISC=cake "$HNC_DIR/sqm.out" && grep -q '^cake' "$HNC_DIR/tc-wlan2.leaf" &&
+    grep -qx SQM_QDISC_UP=fq_codel "$HNC_DIR/sqm.out" && grep -q '^fq_codel' "$HNC_DIR/tc-ifb0.leaf"; then test_pass
+else test_fail "上行独立降级后的回执与实际队列不符"; fi
+mock_teardown
 
 test_start "SQM：下行写入返回 0 但读回没有改变时不能算启用"
 tc_state_env

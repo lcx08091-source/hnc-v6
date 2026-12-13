@@ -185,6 +185,7 @@ case "$1 $2" in
         esac
         case "$*" in *' netem '*) [ ! -f "$HNC_DIR/fail_netem" ] || exit 2 ;; esac
         case "$*" in *' delay 101ms '*) [ ! -f "$base.reject-101" ] || exit 2 ;; esac
+        case " $* " in *' cake '*) [ ! -f "$base.reject-cake" ] || exit 2 ;; esac
         args=$*
         args=${args#* handle }
         new_handle=${args%%:*}

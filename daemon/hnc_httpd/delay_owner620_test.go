@@ -23,7 +23,7 @@ func TestDelaySQM620Ownership(t *testing.T) {
 			t.Run(action+"/"+tc.name, func(t *testing.T) {
 				dir := delayTestEnv(t, `"limit_enabled":false`, `case "$1" in
         set_delay) echo DELAY_APPLY_MODE=full;echo DELAY_VERIFY=verified ;;
-        set_sqm) echo SQM_APPLY_MODE=on;echo SQM_QDISC=cake ;;
+        set_sqm) echo SQM_APPLY_MODE=on;echo SQM_QDISC=cake;echo SQM_QDISC_UP=cake ;;
         remove) echo LIMIT_VERIFY=verified ;;
         esac`)
 				path := filepath.Join(dir, "data", "rules.json")
@@ -61,7 +61,7 @@ func TestSQM620VerifiedDisable(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := delayTestEnv(t, `"sqm_enabled":true`, `case "$1:$4" in
 set_sqm:off) echo SQM_APPLY_MODE=off ;;
-set_sqm:on) echo SQM_APPLY_MODE=on;echo SQM_QDISC=cake ;;
+set_sqm:on) echo SQM_APPLY_MODE=on;echo SQM_QDISC=cake;echo SQM_QDISC_UP=cake ;;
 remove:*) `+tc.remove+` ;;
 esac`)
 			res := actionDeviceSQMSet(dir, map[string]string{"mac": delayTestMAC, "enabled": "false"})
@@ -77,8 +77,8 @@ func TestSQM620MissingFinalProof(t *testing.T) {
 	for _, tc := range []struct{ name, enable string }{
 		{"timeout", "exit 124"},
 		{"no_mode", "echo SQM_QDISC=cake"},
-		{"duplicate_queue", "echo SQM_APPLY_MODE=on; echo SQM_QDISC=cake; echo SQM_QDISC=fq"},
-		{"duplicate_mode", "echo SQM_APPLY_MODE=; echo SQM_APPLY_MODE=on;echo SQM_QDISC=cake"},
+		{"duplicate_queue", "echo SQM_APPLY_MODE=on; echo SQM_QDISC=cake; echo SQM_QDISC=fq; echo SQM_QDISC_UP=fq"},
+		{"duplicate_mode", "echo SQM_APPLY_MODE=; echo SQM_APPLY_MODE=on;echo SQM_QDISC=cake; echo SQM_QDISC_UP=cake"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := delayTestEnv(t, `"limit_enabled":true`, `if [ "$4" = off ]; then echo SQM_APPLY_MODE=off;exit 0; fi
@@ -89,5 +89,36 @@ func TestSQM620MissingFinalProof(t *testing.T) {
 				t.Errorf("首次回执缺失或冲突时未恢复原配置 %+v %q", res, log)
 			}
 		})
+	}
+}
+
+func TestSQM620DirectionalReceipt(t *testing.T) {
+	for _, tc := range []struct{ name, mode, reply string }{
+		{"missing_up", "on", "echo SQM_QDISC=cake"},
+		{"duplicate_up", "on", "echo SQM_QDISC=cake; echo SQM_QDISC_UP=fq; echo SQM_QDISC_UP=sfq"},
+		{"unknown_up", "on", "echo SQM_QDISC=cake; echo SQM_QDISC_UP=unknown"},
+		{"conflicting_up", "egress_only", "echo SQM_QDISC=cake; echo SQM_QDISC_UP=sfq"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := delayTestEnv(t, `"limit_enabled":true`, `if [ "$4" = off ]; then echo SQM_APPLY_MODE=off; exit 0; fi
+echo SQM_APPLY_MODE=`+tc.mode+"\n"+tc.reply)
+			res := actionDeviceSQMSet(dir, map[string]string{"mac": delayTestMAC, "enabled": "true"})
+			if res.OK || res.stepState("rollback") != actionStepCompensated || strings.Contains(aqCalls(t, dir), "save ") {
+				t.Fatalf("未得到明确的上下行回执，错误接受 SQM %+v", res)
+			}
+		})
+	}
+}
+
+func TestSQM620DirectionalFallback(t *testing.T) {
+	dir := delayHTTPEnv(t)
+	p := map[string]string{"mac": delayTestMAC, "enabled": "true"}
+	mustOK(t, actionDelayClear(dir, p), "清除初始弱网")
+	writeFileT(t, filepath.Join(dir, "tc-ifb0.reject-cake"), "")
+	res := actionDeviceSQMSet(dir, p)
+	if !res.OK || res.Status != actionStatusVerified || res.stepState("up") != actionStepVerified ||
+		!strings.Contains(res.Detail, "qdisc=cake") || !strings.Contains(res.Detail, "uplink=fq_codel") ||
+		!strings.HasPrefix(delayRead(t, dir, "tc-wlan2.leaf"), "cake") || !strings.HasPrefix(delayRead(t, dir, "tc-ifb0.leaf"), "fq_codel") {
+		t.Fatalf("下行 CAKE 与上行 fq_codel 的双向回执不符 %+v", res)
 	}
 }

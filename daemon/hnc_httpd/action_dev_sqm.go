@@ -111,19 +111,19 @@ func (d *delayChange) applySQM(enabled bool) actionResp {
 		return actionResp{Error: "sqm apply failed", Status: status, Detail: "设备低延迟队列更新失败。" + strings.TrimSpace(out)}
 	}
 	mode, _ := singleQueueValue(out, "SQM_APPLY_MODE=")
-	if strings.Contains(out, "SQM_QDISC=") && !enabled {
-		mode = ""
-	}
-	if !enabled && mode == "off" {
+	// 关闭及仅下行模式也必须拒绝多余的上行回执，不能把歧义视为“未报告”。
+	hasDown := strings.Contains(out, "SQM_QDISC=")
+	hasUp := strings.Contains(out, "SQM_QDISC_UP=")
+	if !enabled && mode == "off" && !hasDown && !hasUp {
 		return actionResp{OK: true, Status: actionStatusVerified, Detail: "sqm=false", Steps: map[string]string{"sqm": actionStepVerified}}
 	}
 	q := sqmQdiscFromOutput(out)
-	switch q {
-	case "cake", "fq_codel", "fq", "sfq":
-		if enabled && mode == "on" {
-			return actionResp{OK: true, Status: actionStatusVerified, Detail: "sqm=true qdisc=" + q, Steps: map[string]string{"down": actionStepVerified, "up": actionStepVerified}}
+	up, _ := singleQueueValue(out, "SQM_QDISC_UP=")
+	if enabled && validSQMQueue(q) {
+		if mode == "on" && validSQMQueue(up) {
+			return actionResp{OK: true, Status: actionStatusVerified, Detail: "sqm=true qdisc=" + q + " uplink=" + up, Steps: map[string]string{"down": actionStepVerified, "up": actionStepVerified}}
 		}
-		if enabled && mode == "egress_only" {
+		if mode == "egress_only" && !hasUp {
 			return actionResp{OK: true, Status: actionStatusPartial, Detail: "低延迟仅应用于下行，qdisc=" + q, Steps: map[string]string{"down": actionStepApplied, "up": actionStepUnsupported}}
 		}
 	}
@@ -164,6 +164,15 @@ func singleQueueValue(out, key string) (string, bool) {
 	}
 	return value, found
 }
+
+func validSQMQueue(q string) bool {
+	switch q {
+	case "cake", "fq_codel", "fq", "sfq":
+		return true
+	}
+	return false
+}
+
 func sqmQdiscFromOutput(out string) string {
 	q, _ := singleQueueValue(out, "SQM_QDISC=")
 	return q

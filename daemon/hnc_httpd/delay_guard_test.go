@@ -35,7 +35,7 @@ func TestDelayClearUsesCurrentOwner(t *testing.T) {
         if [ -f "$HNC_DIR/data/next" ]; then mv "$HNC_DIR/data/next" "$HNC_DIR/data/devices.json" || exit 1; fi
         echo DELAY_APPLY_MODE=none
         echo DELAY_VERIFY=verified ;;
-    set_sqm) echo SQM_APPLY_MODE=on; echo SQM_QDISC=fq_codel ;;
+    set_sqm) echo SQM_APPLY_MODE=on; echo SQM_QDISC=fq_codel; echo SQM_QDISC_UP=fq_codel ;;
     *) exit 1 ;;
 esac`)
 			writeFileT(t, filepath.Join(d, "run", "hnc_state"), "ACTIVE:wlan2\n")
@@ -73,7 +73,7 @@ func TestDelayClearRequiresReceipt(t *testing.T) {
 		{"no_verify", `"limit_enabled":true`, "echo DELAY_APPLY_MODE=none"},
 		{"duplicate", `"limit_enabled":true`, "echo DELAY_APPLY_MODE=none; echo DELAY_VERIFY=verified; echo DELAY_VERIFY=applied"},
 		{"reset_no_verify", `"sqm_enabled":true`, `if [ "$1" = set_limit ]; then exit 0; fi
-echo DELAY_APPLY_MODE=none; echo DELAY_VERIFY=verified; echo SQM_APPLY_MODE=on; echo SQM_QDISC=cake`},
+echo DELAY_APPLY_MODE=none; echo DELAY_VERIFY=verified; echo SQM_APPLY_MODE=on; echo SQM_QDISC=cake; echo SQM_QDISC_UP=cake`},
 		{"remove_unverified", `"limit_enabled":false`, "exit 0"},
 		{"remove_conflict", `"limit_enabled":false`, "echo LIMIT_VERIFY=verified; echo LIMIT_VERIFY=unknown"},
 	} {

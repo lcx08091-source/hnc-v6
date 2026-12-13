@@ -86,7 +86,7 @@ func TestSQMConflictAndBadInputs(t *testing.T) {
 
 func TestSQMCompensation(t *testing.T) {
 	dir := delayTestEnv(t, `"limit_enabled":true`, `echo SQM_APPLY_MODE=$4
-if [ "$4" = on ]; then echo SQM_QDISC=fq_codel; fi`)
+if [ "$4" = on ]; then echo SQM_QDISC=fq_codel; echo SQM_QDISC_UP=fq_codel; fi`)
 	writeStub(t, dir, "json_set_batch.sh", "exit 1")
 	p := map[string]string{"mac": delayTestMAC, "enabled": "true"}
 	r := actionDeviceSQMSet(dir, p)
@@ -96,12 +96,12 @@ if [ "$4" = on ]; then echo SQM_QDISC=fq_codel; fi`)
 }
 
 func TestSQMNativeReplay(t *testing.T) {
-	dir := delayTestEnv(t, `"sqm_enabled":true`, "echo SQM_APPLY_MODE=on; echo SQM_QDISC=cake")
+	dir := delayTestEnv(t, `"sqm_enabled":true`, "echo SQM_APPLY_MODE=on; echo SQM_QDISC=cake; echo SQM_QDISC_UP=cake")
 	writeFileT(t, filepath.Join(dir, "data", "devices.json"), `{"`+delayTestMAC+`":{"online":true,"ip":"192.168.43.5","iface":"wlan2"}}`)
 	if err := replayNativeSQM(dir, []string{"wlan2"}, delayTestMAC, "192.168.43.5", 5); err != nil || !strings.Contains(aqCalls(t, dir), "tc set_sqm wlan2 5 on 192.168.43.5") {
 		t.Fatalf("full: %v %q", err, aqCalls(t, dir))
 	}
-	for _, output := range []string{"exit 0", "echo SQM_APPLY_MODE=on; echo SQM_QDISC=netem_kept", "echo SQM_APPLY_MODE=egress_only; echo SQM_QDISC=cake", "exit 12"} {
+	for _, output := range []string{"exit 0", "echo SQM_APPLY_MODE=on; echo SQM_QDISC=netem_kept; echo SQM_QDISC_UP=cake", "echo SQM_APPLY_MODE=on; echo SQM_QDISC=cake", "echo SQM_APPLY_MODE=egress_only; echo SQM_QDISC=cake", "exit 12"} {
 		writeStub(t, dir, "tc_manager.sh", output)
 		if err := replayNativeSQM(dir, []string{"wlan2"}, delayTestMAC, "", 5); err == nil {
 			t.Fatalf("misreported %s", output)
