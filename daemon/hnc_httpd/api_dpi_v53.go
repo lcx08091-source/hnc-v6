@@ -37,6 +37,8 @@ func normalizeDPIState(raw interface{}, now time.Time) map[string]interface{} {
 		state.StatsSampledAt = 0
 	}
 	status, reason := state.CaptureObservation(now)
+	// 核验时间只写到响应副本。复读同一份采集快照不应给客户端新的 45 秒。
+	out["capture_checked_at"] = now.Unix()
 	out["capture_available"] = status == "active"
 	out["capture_status"] = status
 	out["capture_reason"] = reason

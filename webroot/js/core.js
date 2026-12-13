@@ -169,9 +169,9 @@ function fmtRate(mbps) { return (mbps >= 1 && Math.abs(mbps - Math.round(mbps)) 
 function bps(b) { b = num(b); if (b >= 1048576) return { v: (b / 1048576).toFixed(2), u: 'MB/s' }; if (b >= 1024) return { v: String(Math.round(b / 1024)), u: 'KB/s' }; return { v: String(Math.round(b)), u: 'B/s' }; }
 function bytes(b) { b = num(b); if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB'; if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB'; if (b >= 1024) return Math.round(b / 1024) + ' KB'; return Math.round(b) + ' B'; }
 function gb(b) { return num(b) / 1073741824; }
-function ago(ts) {
+function ago(ts, now) {
   ts = num(ts); if (!ts) return '—';
-  var s = Math.max(0, Math.round(Date.now() / 1000 - ts));
+  var s = Math.max(0, Math.round((Number.isFinite(now) ? now : Date.now() / 1000) - ts));
   if (s < 60) return s + ' 秒前'; if (s < 3600) return Math.round(s / 60) + ' 分钟前';
   if (s < 86400) return Math.round(s / 3600) + ' 小时前'; return Math.round(s / 86400) + ' 天前';
 }
@@ -1548,8 +1548,17 @@ function loadAlerts() {
   });
 }
 // 应用、分析与慢轮询共用快照。可读、采集可见、统计有样本分别判断。
-// 使用服务端采样和生成时刻的差，再加本地缓存时长，兼容远程浏览器与手机时钟不同步。
+// 用手机的读时核验时间加上本地经过的秒数。老版本退回到快照生成时间。
 var dpiRead = null;
+function dpiClockAnchor(st) {
+  var stamp = st.capture_checked_at == null ? (st.generated_at || st.timestamp || st.stats_sampled_at) : st.capture_checked_at;
+  return Number.isSafeInteger(stamp) && stamp > 0 ? stamp : 0;
+}
+function dpiServerNow() {
+  var base = dpiClockAnchor(S.dpi && S.dpi.state || {});
+  var elapsed = S.dpiReadAt ? (Date.now() - S.dpiReadAt) / 1000 : 0;
+  return base && elapsed >= -5 ? base + Math.floor(Math.max(0, elapsed)) : 0;
+}
 function dpiObservation() {
   var r = S.dpi || {}, st = r.state || {}, stats = st.stats || {};
   var state = r.capture_status || st.capture_status || 'unknown';
@@ -1558,12 +1567,13 @@ function dpiObservation() {
   var available = !S.dpiErr && r.available === true && !!r.state;
   var elapsed = S.dpiReadAt ? (Date.now() - S.dpiReadAt) / 1000 : 0;
   var stamp = st.stats_sampled_at, generated = st.generated_at || st.timestamp || stamp;
-  var timed = Number.isFinite(stamp) && stamp > 0 && Number.isFinite(generated);
-  var age = timed ? generated - stamp + elapsed : null;
+  var now = dpiServerNow(), eventAt = st.last_capture_event_at;
+  var timed = Number.isSafeInteger(stamp) && stamp > 0 && Number.isSafeInteger(generated) && generated > 0 && now > 0;
   var labels = { active: '采集中', waiting: '等待样本', idle: '热点待机', disabled: '已关闭', blind: '采集受限', stale: '快照已过期', unknown: '状态未知' };
   if (!Object.prototype.hasOwnProperty.call(labels, state) || S.dpiErr || !available && state === 'active') state = 'unknown';
   if (available && (r.stale || st.stale || elapsed < -5 || elapsed > 90 ||
-      ((state === 'active' || state === 'waiting') && timed && (age > 45 || age < -5)))) {
+      (now && Number.isFinite(generated) && (now - generated > 90 || generated > now + 5)) ||
+      ((state === 'active' || state === 'waiting') && timed && (now - stamp > 45 || stamp > generated + 5)))) {
     if (state !== 'stale') reason = 'DPI 采样已过期，等待新数据';
     state = 'stale';
   } else if (state === 'active' && (reported !== true || r.alive === false || st.alive === false ||
@@ -1571,6 +1581,9 @@ function dpiObservation() {
     state = 'unknown'; reason = '采集状态不一致，请刷新核验';
   } else if (state === 'active' && (!timed || !Number.isFinite(stats.packets) || stats.packets <= 0)) {
     state = 'waiting'; reason = '等待当前采集接口的有效样本';
+  } else if (state === 'active' && (eventAt != null || st.capture_checked_at != null) &&
+      (!Number.isSafeInteger(eventAt) || eventAt <= 0 || now - eventAt > 45 || eventAt > stamp + 5)) {
+    state = 'waiting'; reason = '近期没有可解析的热点事件';
   }
   var hasStats = available && timed && (state === 'active' || state === 'waiting') &&
     Number.isFinite(stats.packets) && stats.packets >= 0;
@@ -1582,12 +1595,15 @@ function dpiObservation() {
     hasStats: hasStats, stats: hasStats ? stats : {}, stamp: hasStats ? stamp : 0
   };
 }
-function ingestDpiState(r, error) {
+function ingestDpiState(r, error, startedAt) {
   if (r && r.dpi_state && !r.state) r = { available: true, state: r.dpi_state };
+  var old = S.dpi && S.dpi.state, st = r && r.state || {};
+  var sameClock = old && dpiClockAnchor(old) && dpiClockAnchor(old) === dpiClockAnchor(st);
+  // 考虑传输等待，重复的原响应不能使过期样本重新变成可用。
+  if (!sameClock || !S.dpiReadAt) S.dpiReadAt = startedAt || Date.now();
   S.dpi = r || null;
   S.dpiErr = error || '';
-  S.dpiReadAt = Date.now();
-  var obs = dpiObservation(), st = r && r.state || {};
+  var obs = dpiObservation();
   S.self = obs.usable ? st.self || null : null;
   // 重绑、休眠或计数器归零时开始新的趋势，重复读取同一快照不能制造零流量段。
   var reset = !obs.hasStats || S.dpiIface !== st.interface || obs.stamp < S.dpiSampleAt || obs.stats.packets < S.dpiPackets;
@@ -1609,7 +1625,7 @@ function ingestDpiState(r, error) {
 function loadDpiState() {
   var gen = api.writeGen;
   if (dpiRead && dpiRead.gen === gen) return dpiRead.promise;
-  var current = dpiRead = { gen: gen };
+  var current = dpiRead = { gen: gen, startedAt: Date.now() };
   var valid = function () { return current === dpiRead && gen === api.writeGen && !api.writeInFlight; };
   var finish = function () { if (current === dpiRead) dpiRead = null; };
   current.promise = api.get('/api/dpi_state', null, { timeout: 9000 }).then(function (r) {
@@ -1617,7 +1633,7 @@ function loadDpiState() {
     if (!r || typeof r.available !== 'boolean' || (r.available && (!r.state || typeof r.state !== 'object'))) {
       ingestDpiState(null, 'DPI 状态格式无效'); return false;
     }
-    ingestDpiState(r);
+    ingestDpiState(r, '', current.startedAt);
     return r.available === true;
   }, function (e) {
     if (valid()) ingestDpiState(null, errText(e));

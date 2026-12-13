@@ -26,6 +26,7 @@ func TestDPIStateObservationContract(t *testing.T) {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, "/api/dpi_state", nil)
 		rec := httptest.NewRecorder()
+		started := time.Now().Unix()
 		srv.apiDPIState(rec, req)
 		var resp map[string]interface{}
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || rec.Code != 200 {
@@ -36,6 +37,9 @@ func TestDPIStateObservationContract(t *testing.T) {
 			t.Fatalf("期望 available=%v status=%s，收到 %v", available, status, resp)
 		}
 		state, _ := resp["state"].(map[string]interface{})
+		if stamp, ok := toInt64(state["capture_checked_at"]); available && (!ok || stamp < started || stamp > time.Now().Unix()) {
+			t.Fatalf("缺少服务端本次核验时间 %v", state)
+		}
 		if available && (state["capture_available"] != active || state["capture_status"] != status || state["capture_reason"] != resp["capture_reason"]) {
 			t.Fatalf("内外层不一致 %v", resp)
 		}
@@ -114,6 +118,25 @@ func TestDPIStateAgesEvenIfFileIsReadable(t *testing.T) {
 		}
 		if got := normalizeDPIState(raw, now); got["capture_status"] != tc.want || got["capture_available"] != (tc.want == "active") {
 			t.Errorf("时间状态 %+v 得到 %+v", tc, got)
+		}
+	}
+}
+
+func TestDPIObservationServerClock620(t *testing.T) {
+	// 同一份缓存由不同请求读取。磁盘自带的核验时间必须忽略，且不能在响应中回写缓存。
+	const first int64 = 198663
+	raw := map[string]any{
+		"capture_checked_at": int64(2), "mode": "ok", "generated_at": first - 30,
+		"stats_sampled_at": first - 31, "last_capture_event_at": first - 45, "stats": map[string]any{"packets": 7},
+	}
+	for _, tc := range []struct {
+		after int64
+		want  string
+	}{{0, "active"}, {1, "waiting"}, {15, "stale"}} {
+		now := time.Unix(first+tc.after, 0)
+		got := normalizeDPIState(raw, now)
+		if got["capture_status"] != tc.want || got["capture_checked_at"] != now.Unix() || raw["capture_checked_at"] != int64(2) {
+			t.Fatalf("复读时间 %d，需要 %s，得到 %+v，缓存 %+v", now.Unix(), tc.want, got, raw)
 		}
 	}
 }

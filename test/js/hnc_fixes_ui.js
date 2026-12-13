@@ -1035,7 +1035,7 @@ cases['app-history-state'] = function () {
 cases['dpi-sample-health'] = function () {
   cases['app-history-state']();
   const S = { dpiSpark: { packets: [], dns_events: [], tls_events: [], kernel_drops: [] } };
-  const h = load(js('core'), ['dpiObservation', 'ingestDpiState'], { S });
+  const h = load(js('core'), ['dpiClockAnchor', 'dpiServerNow', 'dpiObservation', 'ingestDpiState'], { S });
   const status = (capture_status, extra = {}) => ({
     available: true, capture_status, capture_available: capture_status === 'active',
     state: { mode: 'ok', generated_at: 101, stats_sampled_at: 100, stats: { packets: 9, dns_events: 1 },
@@ -1063,6 +1063,22 @@ cases['dpi-sample-health'] = function () {
   assert(h.dpiObservation().status === 'stale', '离开页面期间缓存也要过期');
   h.ingestDpiState(status('active'), '超时');
   assert(!h.dpiObservation().active && !h.dpiObservation().hasStats && !S.self, '读失败不能沿用旧实时状态');
+  const cached = status('active', { capture_checked_at: 130, last_capture_event_at: 85 });
+  h.ingestDpiState(cached);
+  assert(h.dpiObservation().active, '服务端核验时事件尚在第 45 秒');
+  S.dpiReadAt -= 1100;
+  assert(h.dpiObservation().status === 'waiting' && h.dpiObservation().hasStats, '事件先于包计数到期，当前采样仍有效');
+  h.ingestDpiState(cached);
+  assert(h.dpiObservation().status === 'waiting', '缓存命中不能续期相同的事件');
+  h.ingestDpiState(status('active', { capture_checked_at: 146, last_capture_event_at: 100 }));
+  assert(h.dpiObservation().status === 'stale', '读到已过期的采样，不能从读取时重新计时');
+  h.ingestDpiState(status('active', { capture_checked_at: 100, last_capture_event_at: 106 }));
+  assert(!h.dpiObservation().active, '将来的事件不能当成现在');
+  h.ingestDpiState(status('active', { last_capture_event_at: 50 }));
+  assert(!h.dpiObservation().active, '旧服务端有事件时间时也要核验');
+  const legacy = status('active', { generated_at: 211, stats_sampled_at: 210 });
+  h.ingestDpiState(legacy); S.dpiReadAt -= 47000; h.ingestDpiState(legacy);
+  assert(h.dpiObservation().status === 'stale', '复读同一旧版本快照不能将过期样本改为实时');
   for (let i = 1; i < 90; i++) {
     h.ingestDpiState(status('active', { generated_at: i + 100, stats_sampled_at: i + 100, stats: { packets: i } }));
   }
@@ -1179,7 +1195,7 @@ cases['dpi-probe-recovery'] = async function () {
 cases['dpi-read-coalescing'] = async function () {
   const S = { dpiSpark: {} }, reqs = [];
   const api = { writeGen: 0, get: () => new Promise((resolve, reject) => reqs.push({resolve, reject})) };
-  const h = load(js('core'), ['dpiObservation', 'ingestDpiState', 'loadDpiState'], { S, api, errText: e => e.message, dpiRead: null });
+  const h = load(js('core'), ['dpiClockAnchor', 'dpiServerNow', 'dpiObservation', 'ingestDpiState', 'loadDpiState'], { S, api, errText: e => e.message, dpiRead: null });
   const a = h.loadDpiState(), b = h.loadDpiState();
   assert(reqs.length === 1, '应用页和分析页同时读取应合并请求');
   api.writeGen++;
