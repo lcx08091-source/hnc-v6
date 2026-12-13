@@ -117,9 +117,9 @@ hs_rule() {
 }
 
 # -C alone returns nonzero for both absence and malformed / denied commands.
-# 0 = exactly one tagged rule and full match, 1 = confirmed absent, 2 = unknown.
+# 0 = exactly one tagged rule and full match, 1 = confirmed absent, 2 = unknown, 3 = checker unsupported.
 hs_lookup() {
-    local table=filter chain=FORWARD dump count
+    local table=filter chain=FORWARD dump count why rc
     [ "$1" != nat ] || { table=nat; chain=POSTROUTING; }
     dump=$(hs_ipt -t "$table" -S "$chain" 2>/dev/null) || return 2
     count=$(printf '%s\n' "$dump" | awk -v c="$chain" -v target="hnc-hs-$nonce-$1" '
@@ -131,8 +131,12 @@ hs_lookup() {
         {bad=1}
         END{if(bad||header!=1||hits>1)exit 2;print 0+hits}') || return 2
     if [ "$count" = 0 ]; then
-        hs_rule -C "$1" >/dev/null 2>&1 && return 2
-        return 1
+        why=$(LC_ALL=C hs_rule -C "$1" 2>&1); rc=$?
+        case "$rc/$why" in
+            1/|1/*"Bad rule (does a matching rule exist in that chain?)"*) return 1 ;;
+            2/*|1/*"load match"*) return 3 ;;
+            *) return 2 ;;
+        esac
     fi
     hs_rule -C "$1" >/dev/null 2>&1 || return 2
 }
@@ -153,16 +157,30 @@ hs_remove() {
 hs_verified() {
     hs_bound && hs_lookup nat && hs_lookup in && hs_lookup out && hs_bound
 }
+# A readable list does not imply the ROM can check exact selectors. Probe
+# every absent selector before the first mutation, leaving no partial route.
+hs_preflight() {
+    local side
+    for side in nat in out; do
+        hs_lookup "$side"
+        case "$side:$?" in
+            *:1) ;;
+            in:3) mode=state; hs_lookup in; [ "$?" = 1 ] || return 1 ;;
+            *) return 1 ;;
+        esac
+    done
+}
+
 hs_add() {
     local side
     for side in nat in out; do
         hs_bound || return 1
-        hs_lookup "$side"; [ "$?" = 1 ] || return 1
         if ! hs_rule -A "$side" >/dev/null 2>&1; then
             # The legacy state module is safe only after a verified empty return path.
-            [ "$side" = in ] || return 1
+            [ "$side" = in ] && [ "$mode" = conntrack ] || return 1
             hs_lookup in; [ "$?" = 1 ] || return 1
             mode=state
+            hs_lookup in; [ "$?" = 1 ] || return 1
             hs_save && hs_bound && hs_rule -A in >/dev/null 2>&1 || return 1
         fi
         hs_lookup "$side" || return 1
@@ -225,7 +243,7 @@ hs_main() {
     nonce=$(tr -d '-' < /proc/sys/kernel/random/uuid) || return 1
     [ "${#nonce}" = 32 ] || return 1
     mode=conntrack; phase=pending
-    hs_save || return 1
+    hs_preflight && hs_save || return 1
     if ! hs_add; then
         hs_remove || log_error "manual sharing rollback pending"
         return 1
