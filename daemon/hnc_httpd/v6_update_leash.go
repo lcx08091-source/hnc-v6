@@ -913,9 +913,14 @@ func (e *updateLeashEngine) needsHotspotOffCleanup() bool {
 	return hasNonPaused
 }
 
-func (e *updateLeashEngine) persistActiveLeash(leashed []UpdateLeashSession) {
-	if e.srv == nil || e.srv.hncDir == "" {
-		return
+func (e *updateLeashEngine) saveLeashReceipt(leashed []UpdateLeashSession, pending bool) error {
+	path := e.activeRunPath()
+	st, err := os.Lstat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if st != nil && !st.Mode().IsRegular() {
+		return errors.New("UpdateLeash: invalid recovery record")
 	}
 	sorted := make([]UpdateLeashSession, len(leashed))
 	copy(sorted, leashed)
@@ -949,30 +954,40 @@ func (e *updateLeashEngine) persistActiveLeash(leashed []UpdateLeashSession) {
 	}
 	digestBytes, err := json.Marshal(digestList)
 	if err != nil {
-		return
+		return err
 	}
-	pending := e.dp.dirty && len(leashed) == 0
 	digestKey := fmt.Sprintf("%t|%s", pending, digestBytes)
 	e.mu.Lock()
-	if e.hasPersistedState && e.lastPersistedKey == digestKey {
-		e.mu.Unlock()
-		return
-	}
+	same := e.hasPersistedState && e.lastPersistedKey == digestKey
 	e.mu.Unlock()
-
-	payload := map[string]any{
-		"updated_at":      time.Now().Unix(),
-		"leashed":         sorted,
-		"pending_cleanup": pending,
+	if same && sameLeashReceipt(st, e.dp.receipt) {
+		return nil
 	}
-	if b, err := json.MarshalIndent(payload, "", "  "); err == nil {
-		if discoverWriteAtomic(e.activeRunPath(), b) == nil {
-			e.mu.Lock()
-			e.lastPersistedKey = digestKey
-			e.hasPersistedState = true
-			e.mu.Unlock()
-		}
+	b, err := json.MarshalIndent(map[string]any{
+		"updated_at": time.Now().Unix(), "leashed": sorted, "pending_cleanup": pending,
+	}, "", "  ")
+	if err != nil {
+		return err
 	}
+	if len(b) > leashMaxReceiptBytes {
+		return errors.New("UpdateLeash: recovery record too large")
+	}
+	if err := writeFileAtomicWithPerm(path, b, 0600); err != nil {
+		return err
+	}
+	st, err = os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Size() != int64(len(b)) {
+		return errors.New("UpdateLeash: receipt changed during save")
+	}
+	e.dp.receipt = st
+	e.mu.Lock()
+	e.lastPersistedKey = digestKey
+	e.hasPersistedState = true
+	e.mu.Unlock()
+	return nil
 }
 
 func (e *updateLeashEngine) snapshot(refreshLive bool) map[string]any {
@@ -1050,6 +1065,7 @@ func (e *updateLeashEngine) evalNoClientsRelease(now time.Time) (time.Duration, 
 		return 50 * time.Millisecond, true
 	}
 	if !found {
+		e.resumeIdleLeashOnce(now)
 		return 0, false
 	}
 	return minRem + 15*time.Millisecond, true
@@ -1199,7 +1215,8 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, eng.ReadOnlySnapshot())
 			return
 		}
-		writeJSON(w, http.StatusOK, eng.snapshot(true))
+		// 采样和恢复由后台循环驱动，网页轮询不触发 conntrack 或内核写入。
+		writeJSON(w, http.StatusOK, eng.leashSnapshot(false, false))
 		return
 	}
 	s.requireMutation(func(w http.ResponseWriter, r *http.Request) {
