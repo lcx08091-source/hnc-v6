@@ -111,6 +111,10 @@ func requestDPIRebind620(dir, iface string, rt rebind.Runtime) actionResp {
 		detail = "无法确认正在运行的采集器，请检查模块和服务状态并重启 HNC。"
 	case rebind.WrongIface, "link_down":
 		detail = "热点接口或 ifindex 与目标不符，请检查热点后重试。"
+	case "expired_response":
+		detail = "重绑回执时间超出本次请求范围，请核对系统时间后重试。"
+	case "unverified_response":
+		detail = "重绑回执缺失、内容冲突或与本次请求不匹配，请刷新状态后重试。"
 	case rebind.Timeout:
 		detail = "DPI 重绑回执超时，请刷新状态后重试。"
 	case "open_failed":

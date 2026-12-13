@@ -1,10 +1,12 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"hnc.io/dpid/rebind"
 )
@@ -29,6 +31,15 @@ func rebindWebFixture(t *testing.T) (string, rebind.Runtime) {
 		}
 	}
 	writeFileT(t, filepath.Join(dir, "etc/dpi_config.json"), `{"iface":"ap0","disable_capture":false,"snaplen":1400,"future":{"iface":"ap8"}}`)
+	// 真实 dpid 以 Go 的 UnixMilli 生成回执。独立测试进程也使用这个时钟，
+	// 避免要求 sh 的 date 支持非标准的毫秒位宽或混用两套取整规则。
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(exe, filepath.Join(dir, "bin", "fixture-clock")); err != nil {
+		t.Fatal(err)
+	}
 	stub := `#!/bin/sh
 run="$HNC_DIR/run"
 test "$3" = "-manual-rebind" && test "$5" = "-rebind-id" || exit 3
@@ -49,14 +60,18 @@ esac
 epoch=11223344556677889900aabbccddeeff
 echo "90000000" > "$run/dpid.pid"
 printf '{"PID":90000000,"Epoch":"%s"}\n' "$epoch" > "$run/dpi_rebind.ready"
-now=$(date +%s%3N)
+clock=$(HNC_TEST_RECEIPT_CLOCK=1 GORACE=atexit_sleep_ms=0 "$HNC_DIR/bin/fixture-clock" -test.run '^TestDPIRebind620RealShellAndReadback$') || exit 4
+now=${clock%%[!0-9]*}
+[ "${#now}" = 13 ] || exit 4
+[ "$mode" != expired ] || now=$((now-30000))
+[ "$mode" != future ] || now=$((now+30000))
 id=$6
 [ "$mode" != stale ] || id=ffeeddccbbaa00998877665544332211
 [ "$mode" != restarted ] || epoch=ffeeddccbbaa00998877665544332211
 printf '{"PID":90000000,"Epoch":"%s","ID":"%s","Target":"%s","Created":%s,"Result":"bound","Iface":"ap1","IfIndex":22}\n' "$epoch" "$id" "$4" "$now" > "$run/dpi_rebind.ack"
 iface=ap1
 [ "$mode" != bad_state ] || iface=ap0
-printf '{"mode":"ok","interface":"%s","generated_at":%s}\n' "$iface" "$(date +%s)" > "$run/dpi_state.json"
+printf '{"mode":"ok","interface":"%s","generated_at":%s}\n' "$iface" "$((now/1000))" > "$run/dpi_state.json"
 [ "$mode" != dead ] || rm "$run/dpid.pid"
 echo 'DPI_REBIND=bound'
 [ "$mode" != nonzero ]
@@ -77,6 +92,10 @@ echo 'DPI_REBIND=bound'
 }
 
 func TestDPIRebind620RealShellAndReadback(t *testing.T) {
+	if os.Getenv("HNC_TEST_RECEIPT_CLOCK") == "1" {
+		fmt.Println(time.Now().UnixMilli())
+		return
+	}
 	for _, c := range []struct{ mode, iface, status, binding, config string }{
 		{"ok", "ap1", "verified", "verified", "verified"},
 		{"ok", "", "verified", "verified", "skipped"},
@@ -91,6 +110,8 @@ func TestDPIRebind620RealShellAndReadback(t *testing.T) {
 		{"success", "", "failed", "failed", "skipped"},
 		{"false_ok", "ap1", "partial", "failed", "verified"},
 		{"nonzero", "ap1", "partial", "failed", "verified"},
+		{"expired", "", "failed", "failed", "skipped"},
+		{"future", "", "failed", "failed", "skipped"},
 		{"stale", "", "failed", "failed", "skipped"},
 		{"restarted", "", "failed", "failed", "skipped"},
 		{"dead", "", "failed", "failed", "skipped"},
@@ -99,8 +120,14 @@ func TestDPIRebind620RealShellAndReadback(t *testing.T) {
 		t.Run(c.mode+"-"+c.iface, func(t *testing.T) {
 			dir, rt := rebindWebFixture(t)
 			writeFileT(t, filepath.Join(dir, "run/fixture.mode"), c.mode)
+			start := time.Now()
 			got := requestDPIRebind620(dir, c.iface, rt)
 			if got.OK != (c.status == "verified") || got.Status != c.status || got.Steps["config"] != c.config || got.Steps["binding"] != c.binding || got.Detail == "" {
+				// 仅记录临时桩的输入，不从用户目录读取诊断数据。
+				for _, name := range []string{"dpi_rebind.ack", "dpi_state.json"} {
+					b, e := os.ReadFile(filepath.Join(dir, "run", name))
+					t.Logf("时钟范围 %d..%d，测试 %s=%q (%v)", start.UnixMilli(), time.Now().UnixMilli(), name, b, e)
+				}
 				t.Fatalf("mode=%s got %+v", c.mode, got)
 			}
 			if got.OK && (!strings.Contains(got.Detail, "ap1") || !strings.Contains(got.Detail, "22")) {
