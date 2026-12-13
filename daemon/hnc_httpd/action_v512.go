@@ -34,20 +34,55 @@ func actionHotspotScheduleSet(hncDir string, p map[string]string) actionResp {
 	if p["time_enable"] == "true" && (p["start"] == "" || p["end"] == "") {
 		return actionResp{OK: false, Error: "bad params", Detail: "start and end required when time_enable=true"}
 	}
-	for _, kv := range [][2]string{{"start", "hotspot_time_start"}, {"end", "hotspot_time_end"},
+	fields := make(map[string]any)
+	for _, pair := range [][2]string{{"start", "hotspot_time_start"}, {"end", "hotspot_time_end"},
 		{"time_enable", "hotspot_time_enable"}, {"charging_only", "hotspot_charging_only"}} {
-		v, ok := p[kv[0]]
-		if !ok {
-			continue
-		}
-		if err := rulesStore.SetTop(hncDir, kv[1], v); err != nil {
-			return actionResp{OK: false, Error: "write failed", Detail: strings.TrimSpace(err.Error())}
+		if v, ok := p[pair[0]]; ok {
+			if pair[0] == "start" || pair[0] == "end" {
+				fields[pair[1]] = v
+			} else {
+				fields[pair[1]] = v == "true"
+			}
 		}
 	}
-	rulesStore.Invalidate(hncDir)
-	// 规则变了: 清掉边沿状态, 下一轮 watchdog 按新规则重新记录(不会立刻开/关热点)
-	_ = os.Remove(filepath.Join(hncDir, "run", "hotspot_schedule.last"))
-	return actionResp{OK: true}
+	result := saveHotspotFields(hncDir, fields)
+	if !result.OK {
+		return result
+	}
+	// 只重置边沿状态。下一轮 watchdog 才会记录新规则，不立刻开关热点。
+	if !resetHotspotScheduleEdge(hncDir) {
+		return actionResp{
+			Error: "schedule reset failed", Detail: "定时配置已保存，上次判定记录未重置，请检查运行目录",
+			Status: actionStatusPartial,
+		}.withStep("config", actionStepVerified).withStep("schedule", actionStepFailed)
+	}
+	return result.withStep("schedule", actionStepVerified)
+}
+
+// 固定本次打开的目录，避免路径切换或不规则文件导致误删其他资源。
+func resetHotspotScheduleEdge(dir string) bool {
+	path := filepath.Join(dir, "run")
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	if !sameV6LockDir(root, path) {
+		return false
+	}
+	const name = "hotspot_schedule.last"
+	st, err := root.Lstat(name)
+	if os.IsNotExist(err) {
+		return true
+	}
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	if err := root.Remove(name); err != nil && !os.IsNotExist(err) {
+		return false
+	}
+	_, err = root.Lstat(name)
+	return os.IsNotExist(err) && sameV6LockDir(root, path)
 }
 
 func actionStaleTTLSet(hncDir string, p map[string]string) actionResp {
