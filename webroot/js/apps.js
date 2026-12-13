@@ -66,7 +66,7 @@ function loadSelfStudio() {
       S.selfIfaces = {
         enabled: cap.enabled === true,
         ap_iface: hsAct ? S.hotspot.iface : '',
-        ifaces: cap.active_ifaces.map(function (x) { return { name: x.name, rx_bytes: num(x.rx_bytes), eligible: true }; })
+        ifaces: cap.active_ifaces.map(function (x) { return { name: x.name, rx_bytes: num(x.rx_bytes), eligible: true, capture_open: x.capture_open === true }; })
       };
     }
   }).then(finish, function (e) { finish(); throw e; });
@@ -97,6 +97,7 @@ function selfStudioCardHtml() {
   var leaseOn = mode === 'lease_15m' && remSec > 0;
   var remMin = leaseOn ? Math.max(1, Math.ceil(remSec / 60)) : 0;
   var report = studioStatus(), capNow = report.cls === 'ok';
+  var attr = selfAttribution();
   var smp = num(cnt.samples_written, st.samples_today);
   var appCnt = num(cnt.user_apps, st.samples_apps);
   var fpUse = num(cnt.usable_fps, st.usable_fp);
@@ -140,6 +141,7 @@ function selfStudioCardHtml() {
     '<div class="studio-mode-bar">' +
       seg('studio-mode', [['smart_screen', '亮屏智能常驻'], ['lease_15m', '15m 集中快训'], ['off', '关闭']], mode, 'small') +
     '</div>' +
+    (mode && mode !== 'off' && attr.note ? '<div class="note">' + esc(attr.note) + '</div>' : '') +
     (st.counters ? '<div class="studio-metrics">' +
       '<div class="studio-m"><span class="l">累计真值样本</span><b class="num">' + smp + '</b><small>' + (appCnt ? appCnt + ' 个本机应用' : '按可见 UID 归属') + '</small></div>' +
       '<div class="studio-m"><span class="l">实验训练原型</span><b class="num">' + protoApps + '</b><small>未用于在线识别 · 可用指纹 ' + fpUse + ' 个</small></div>' +
@@ -193,22 +195,56 @@ function paintAppsDot() {
   $$('.tab[data-tab="apps"] .dot').forEach(function (d) { d.hidden = !on; });
 }
 
+// 接口已打开不等于可识别应用。UID 表的失效窗口与采集端两个 5 秒周期一致。
+function selfAttribution() {
+  var self = S.self || {}, status = self.attribution_status || '', legacy = !status;
+  var usable = dpiObservation().usable && self.enabled === true;
+  var age = (S.dpiReadAt ? (Date.now() - S.dpiReadAt) / 1000 : 0);
+  var generated = S.dpi && S.dpi.state && S.dpi.state.generated_at;
+  var observed = Math.max(num(generated), num(self.observed_at));
+  var tick = num(self.last_attrib_tick);
+  if (!usable) status = self.enabled === false ? 'disabled' : 'unknown';
+  else if (legacy) status = self.apps_by_uid ? 'legacy' : 'waiting';
+  else if (status === 'active' || status === 'partial') {
+    if (self.attribution_sources === 0) status = 'unavailable';
+    else if (!tick || !observed || age < -1 || observed - tick < -1 || observed - tick + age > 10) status = 'stale';
+    else if (self.package_map_available === false || self.attribution_sources < self.attribution_expected) status = 'partial';
+  }
+  var labels = { disabled: '已暂停', waiting: '待采样', unavailable: '不可用', partial: '部分可见', active: '归属可用', stale: '已过期', legacy: '旧版快照' };
+  var text = {
+    unavailable: '无法读取本机套接字表，暂不能按 UID 统计',
+    partial: '仅能读取部分应用归属', waiting: '等待本机应用归属采样',
+    stale: '本机应用归属样本已过期，等待刷新', disabled: '本机应用归属已暂停',
+    legacy: '旧版采集端未报告应用归属的可见范围'
+  };
+  var note = Object.prototype.hasOwnProperty.call(text, status) ? text[status] : status === 'active' ? '' : '应用归属状态待确认';
+  if (status === 'partial' && self.attribution_expected > 0) note += ' · 连接表 ' + num(self.attribution_sources) + '/' + num(self.attribution_expected);
+  if (status === 'partial' && self.package_map_available === false) note += ' · 无包名映射，仅按 UID 显示';
+  return {
+    status: status, label: Object.prototype.hasOwnProperty.call(labels, status) ? labels[status] : '待确认',
+    note: note, visible: usable && (status === 'active' || status === 'partial' || status === 'legacy'),
+    complete: usable && status === 'active'
+  };
+}
+
 function appRows() {
-  var m = (dpiObservation().usable && S.self && S.self.enabled === true && S.self.apps_by_uid) || {};
-  return Object.keys(m).map(function (u) { var a = m[u]; return { uid: u, a: a, name: appName(a, u), bytes: num(a.rx_bytes) + num(a.tx_bytes) }; })
-    .sort(function (x, y) { return (num(y.a.active_conns) - num(x.a.active_conns)) || (y.bytes - x.bytes) || (num(y.a.last_seen) - num(x.a.last_seen)); });
+  var m = (selfAttribution().visible && S.self && S.self.apps_by_uid) || {};
+  return Object.keys(m).filter(function (u) { return m[u] && typeof m[u] === 'object'; }).map(function (u) {
+    var a = m[u];
+    if (S.self.package_map_available === false) a = Object.assign({}, a, { pkg: '', display_name: '' });
+    return { uid: u, a: a, name: appName(a, u), bytes: num(a.rx_bytes) + num(a.tx_bytes) };
+  }).sort(function (x, y) { return (num(y.a.active_conns) - num(x.a.active_conns)) || (y.bytes - x.bytes) || (num(y.a.last_seen) - num(x.a.last_seen)); });
 }
 
 function renderApps(anim1) {
   if (S.appsSub !== 'active' && S.appsSub !== 'rules') S.appsSub = 'active';
-  var self = S.self, rows = appRows(), active = rows.filter(function (r) { return num(r.a.active_conns) > 0; }).length;
+  var rows = appRows(), active = rows.filter(function (r) { return num(r.a.active_conns) > 0; }).length;
   var au = S.appUsage && S.appUsage[1] && S.appUsage[1].d;
-  var hsAppCnt = au && Array.isArray(au.by_app) ? au.by_app.filter(function (a) { return a.id && a.id.charAt(0) !== '_'; }).length : '—';
+  var hsAppCnt = au && au.readable !== false && Array.isArray(au.by_app) ? au.by_app.filter(function (a) { return a && typeof a.id === 'string' && a.id && a.id.charAt(0) !== '_'; }).length : '—';
   var pend = rulesPendingCount();
-  var dpiAlive = dpiObservation().usable;
-  var report = studioStatus(), capNow = report.cls === 'ok';
-  if (!dpiAlive || !self || self.enabled !== true) active = '—';
-  var st = [report.v, capNow ? 'var(--badge-ok)' : 'var(--text-3)'];
+  var attr = selfAttribution(), capNow = attr.complete;
+  if (!attr.complete) active = '—';
+  var st = [attr.label, capNow ? 'var(--badge-ok)' : 'var(--text-3)'];
   var foot = '热点 DPI · ' + dpiObservation().label + ' · 自训工作台位于「分析 → DPI 与自训」';
 
   var h = '<div class="wrap">' +
@@ -236,32 +272,38 @@ function ifaceChips() {
   var out = [];
   var hsAct = S.hotspot && S.hotspot.active === true;
   if (hsAct && d.ap_iface && !/^(vgate|veth|tun|ppp|dummy|lo)/i.test(d.ap_iface)) {
-    out.push('<span class="chip" title="热点接口 · HNC 主路径已在抓">' + esc(d.ap_iface) + ' · 热点</span>');
+    out.push('<span class="chip" title="当前热点接口">' + esc(d.ap_iface) + ' · 热点</span>');
   }
   d.ifaces.filter(function (x) { return x.eligible; }).slice(0, 6).forEach(function (x) {
     var k = /^(rmnet|ccmni)/.test(x.name) ? ' · 移动网络' : /^wlan/.test(x.name) ? ' · WiFi' : /^eth/.test(x.name) ? ' · 以太网' : '';
-    out.push('<span class="chip on" title="已抓取 ' + bytes(x.rx_bytes) + '">' + esc(x.name) + k + '</span>');
+    out.push('<span class="chip' + (x.capture_open === true ? ' on' : '') + '" title="' +
+      (x.capture_open === true ? '接口已打开' : '候选接口') + ' · 接收计数 ' + bytes(x.rx_bytes) + '">' + esc(x.name) + k + '</span>');
   });
   return out.length ? '<div class="chips">' + out.join('') + '</div>' : '';
 }
 
+var selfConnSeq = 0;
 function selfConnSheet() {
-  sheet('<h3>本机连接明细</h3><div class="sub">这台手机自己此刻的连接 · 按 App 分组</div><div id="sc-body"><div class="note">加载中…</div></div><button class="btn sec wide press" data-close style="margin-top:12px">关闭</button>', { tall: true });
+  var seq = ++selfConnSeq;
+  sheet('<h3>本机连接明细</h3><div class="sub">最近一次保存的本机连接样本 · 按应用或 UID 分组</div><div id="sc-body"><div class="note">加载中…</div></div><button class="btn sec wide press" data-close style="margin-top:12px">关闭</button>', { tall: true });
   api.get('/api/self/attrib', { latest: 1, limit: 1 }, { timeout: 9000 }).then(function (r) {
-    var el = $('#sc-body'); if (!el) return;
-    var conns = r.conns || [], names = {}, by = {};
-    var au = (S.self && S.self.apps_by_uid) || {};
+    var el = $('#sc-body'); if (!el || seq !== selfConnSeq) return;
+    if (!r || r.error || r.ok === false || (!r.note && !Array.isArray(r.conns))) {
+      throw new Error(r && r.error || '本机连接样本暂不可读');
+    }
+    var conns = r.conns || [], names = Object.create(null), by = Object.create(null);
+    var au = (selfAttribution().visible && S.self && S.self.package_map_available !== false && S.self.apps_by_uid) || {};
     Object.keys(au).forEach(function (k) { var a = au[k]; if (a && a.pkg) names[a.pkg] = a.display_name || a.pkg; });
     conns.forEach(function (c) { var k = c.pkg || ('uid ' + c.uid); (by[k] = by[k] || []).push(c); });
     var keys = Object.keys(by).sort(function (a, b) { return by[b].length - by[a].length; });
-    if (!keys.length) { el.innerHTML = '<div class="note" style="text-align:center;padding:16px 0">' + (r.note ? '本机流量追踪还没有数据（可在「分析 → DPI 与自训」开启常驻采样）' : '此刻没有连接') + '</div>'; return; }
-    el.innerHTML = '<div class="note" style="margin-bottom:6px">' + conns.length + ' 条连接 · ' + keys.length + ' 个 App' + (r.t ? ' · ' + ago(r.t) : '') + '</div>' + keys.map(function (k) {
+    if (!keys.length) { el.innerHTML = '<div class="note">暂无可见的本机连接样本</div>'; return; }
+    el.innerHTML = '<div class="note" style="margin-bottom:6px">' + conns.length + ' 条连接 · ' + keys.length + ' 个分组' + (r.t ? ' · ' + ago(r.t) : ' · 采样时间未知') + '</div>' + keys.map(function (k) {
       var list = by[k];
       return '<div class="dsec">' + esc(names[k] || k) + ' · ' + list.length + '</div><div class="dbox">' + list.slice(0, 12).map(function (c) {
         return '<div class="row2"><span class="k" style="color:var(--text-1);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(c.name || c.remote) + (c.app ? ' <span class="note">' + esc(c.app) + '</span>' : '') + '</span><span class="v mono" style="font-size:11px;font-weight:500">' + esc(String(c.proto || '').toUpperCase()) + (c.state ? ' ' + esc(c.state) : '') + '</span></div>';
       }).join('') + (list.length > 12 ? '<div class="note">还有 ' + (list.length - 12) + ' 条</div>' : '') + '</div>';
     }).join('');
-  }).catch(function (e) { var el = $('#sc-body'); if (el) el.innerHTML = '<div class="note err">' + esc(errText(e)) + '</div>'; });
+  }).catch(function (e) { var el = $('#sc-body'); if (el && seq === selfConnSeq) el.innerHTML = '<div class="note err">' + esc(errText(e)) + '</div>'; });
 }
 
 function appMatchQuery(text) {
@@ -299,16 +341,17 @@ function appsSub() {
       '<span class="hint-a" style="display:inline-flex;align-items:center;gap:2px">前往' + ico('right', 'chev') + '</span></button>';
 
     var dpiAlive2 = dpiObservation().usable;
-    var studio = studioStatus();
+    var studio = studioStatus(), attr = selfAttribution();
     var emptyMsg = qStr && allRows.length
       ? '未找到匹配「' + esc(qStr) + '」的本机应用'
       : !dpiAlive2
         ? (S.hotspot && S.hotspot.active === false ? '热点未开启 · DPI 引擎待机，可前往 <button class="linkish" data-act="go-dpi-studio">DPI 与自训</button> 开启本机采样' : '本机采样状态暂不可用 · 可前往 <button class="linkish" data-act="go-dpi-studio">DPI 与自训</button> 查看状态')
         : studioCurMode() === 'off'
           ? '本机自训采样已关闭 · 可前往 <button class="linkish" data-act="go-dpi-studio">DPI 与自训</button> 开启'
-          : studio.cls === 'ok' ? '采样器已就绪 · 等待首批连接…' : studio.v + ' · ' + studio.s;
-    var hostHtml = '<div class="sec"><span>热点手机本机应用 <small>UID 级真实套接字归因 · 点开可排除代理</small></span><button class="linkish" data-act="self-conns">此刻连接明细</button></div>' +
+          : attr.note ? esc(attr.note) : studio.cls === 'ok' ? '当前样本中未观测到可归属连接' : studio.v + ' · ' + studio.s;
+    var hostHtml = '<div class="sec"><span>热点手机本机应用 <small>按可见套接字归属 · 点开可排除代理</small></span><button class="linkish" data-act="self-conns">此刻连接明细</button></div>' +
       hostGuardEntryHtml +
+      (rows.length && attr.note ? '<div class="note">' + esc(attr.note) + '</div>' : '') +
       (!rows.length
         ? '<div class="glass empty">' + emptyMsg + '</div>'
         : '<div class="glass rows">' + usr.slice(0, 50).map(function (r) { return appRow(r, mx); }).join('') + '</div>' +

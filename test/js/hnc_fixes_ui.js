@@ -494,7 +494,7 @@ cases['diagnostics-observations'] = function () {
     'dpvHasBadToken', 'dpvStr', 'dpvEsc', 'dpvNum', 'dpvInt', 'dpvBytes', 'dpvDeltaBytes',
     'dpvRateMbps', 'dpvQueueText', 'dpvObsRate', 'dpvFormatMarkHex', 'dpvFormatCheckedTime',
     'dpvVerdictMeta', 'dpvAppLabel', 'dpvExtractGuidancePaths', 'dpvDefaultData', 'dpvNormalize', 'dpvSummaryState',
-    'dpvBlacklistHintHtml', 'dpvRenderDeviceItemHtml', 'dpvRenderBypassOrUnavailBoxHtml', 'dpvRenderCardHtml', 'dpvRenderSheetContentHtml', 'dpvIsLeakToggleOn'
+    'dpvBlacklistHintHtml', 'dpvRenderDeviceItemHtml', 'dpvRenderBypassOrUnavailBoxHtml', 'dpvClsactState', 'dpvRenderSelfCheckSummaryHtml', 'dpvRenderCardHtml', 'dpvRenderSheetContentHtml', 'dpvIsLeakToggleOn'
   ], { S, ...h, DPV_APP_NAMES: {}, DPV_STATE: {}, DPV_ICONS: {}, setHasActiveControlPolicy: () => true });
   const raw = {
     ok: true, hotspot_active: true, engine: { label: '报告引擎' },
@@ -546,6 +546,26 @@ cases['diagnostics-observations'] = function () {
     assert(body.includes('已观察到清零') === (ready === true), '两种映射独立核验，未读取的值不能证明清零');
     if (ready === false) assert(body.includes('tether_limit 不可读') && !body.includes('未清零'), '读取失败并非未清零');
   }
+  for (const [check, attached, reason, label] of [
+    [true, true, 'ok', '双向挂载已核验'], [true, false, 'not_attached', '未挂载'],
+    [true, false, 'egress_degraded', '出口分流降级'], [true, false, 'binding_mismatch', '映射绑定不符'],
+    [true, false, 'map_missing', '缺少分流映射'], [false, false, 'iface_changed', '接口已切换'],
+    [false, false, 'map_unreadable', '映射不可读'], [false, false, 'binding_unavailable', '映射绑定待核验'],
+    [false, false, 'check_unavailable', '挂载待核验'], [false, true, 'ok', '挂载待核验'],
+    [true, true, 'unknown', '挂载待核验'], [undefined, true, undefined, '挂载待核验']
+  ]) {
+    const report = d.dpvNormalize({ ...raw, bpf_maps: {
+      bpf_map_readable: true, mac_mark_entries: 7, clsact_attached: attached,
+      clsact_check_available: check, clsact_reason: reason
+    } });
+    const verified = check === true && attached && reason === 'ok';
+    for (const html of [d.dpvRenderCardHtml(report, false), d.dpvRenderSelfCheckSummaryHtml(report), d.dpvRenderSheetContentHtml(report, false)]) {
+      assert(html.includes(label) && html.includes('双向挂载已核验') === verified, '同一核验状态应展示相同证据 ' + label);
+      assert(html.includes('未挂载') === (reason === 'not_attached'), '不可读、旧接口或单侧挂载不能显示未挂载 ' + reason);
+    }
+  }
+  const policyHint = d.dpvRenderSheetContentHtml({ ...raw, ipv6_quic_controlled: true }, false);
+  assert(policyHint.includes('IPv6 QUIC 策略') && !/已闭环管控|BPF mac_mark 0 项/.test(policyHint), '策略不代表实际效果，映射不可读时不能以零代替');
   for (const summary of [{ hitting_count: 2 }, { hitting_count: 1, rule_ready_count: 1 }]) {
     const report = d.dpvNormalize({ ...raw, summary, devices: [
       { mac: 'a', verdict: 'hit', blacklisted: true, reason_code: 'blacklist_rules_ready', evidence: 'rule_ready' },
@@ -687,7 +707,7 @@ cases['dpi-read-coalescing'] = async function () {
 cases['studio-sampler-status'] = function () {
   const S = { studio: null, self: null };
   let usable = false;
-  const h = load(js('apps'), ['studioCurMode', 'studioStatus', 'appRows'], { S, num: x => Number(x) || 0, dpiObservation: () => ({ usable }) });
+  const h = load(js('apps'), ['studioCurMode', 'studioStatus', 'selfAttribution', 'appRows'], { S, appName: a => a.pkg || 'uid', num: x => Number(x) || 0, dpiObservation: () => ({ usable }) });
   assert(h.studioStatus().cls === 'warn' && h.studioCurMode() === '', '尚未读取配置不可展示为开启或已关闭');
   S.studio = { capture: { mode: 'smart_screen', enabled: true, capturing_now: true } };
   assert(h.studioStatus().cls !== 'ok', '允许采集不代表实际正在采集');
@@ -695,6 +715,18 @@ cases['studio-sampler-status'] = function () {
   assert(!h.appRows().length && h.studioStatus().cls !== 'ok', '历史快照不能作为实时归因');
   usable = true;
   assert(h.studioStatus().cls === 'ok', '策略与采集端一致后显示已开启');
+  S.self.attribution_status = 'unavailable';
+  assert(!h.appRows().length, '采集接口可用但无法读取 UID 时不可使用旧应用列表');
+  const now = Math.floor(Date.now() / 1000);
+  Object.assign(S.self, { attribution_status: 'partial', attribution_sources: 2, attribution_expected: 4,
+    package_map_available: false, last_attrib_tick: now, observed_at: now });
+  S.self.apps_by_uid.app.pkg = 'old.app';
+  assert(h.selfAttribution().note.includes('2/4') && h.selfAttribution().note.includes('无包名') &&
+    h.appRows()[0].name === 'uid' && S.self.apps_by_uid.app.pkg === 'old.app', '部分可见只显示 UID，不能污染缓存');
+  Object.assign(S.self, { attribution_status: 'active', package_map_available: true, attribution_sources: 4 });
+  assert(h.selfAttribution().complete && h.appRows()[0].name === 'old.app', '归属恢复重新显示应用');
+  S.self.last_attrib_tick = now - 11;
+  assert(!h.appRows().length && h.selfAttribution().status === 'stale', '过期应用归属不得展示为实时');
   S.studio.capture.capturing_now = false;
   S.studio.capture.screen_known = false;
   assert(h.studioStatus().v === '暂停采集', '无法确认屏幕状态不能当成已熄屏');
