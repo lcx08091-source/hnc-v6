@@ -2,8 +2,7 @@
  *
  * 职责:
  *   1) 启动时选举 + 初始化 adapter，失败回落 null 后按需重新探测
- *   2) 维护"受限设备 mac 集合", 计数从 0→>0 时触发 adapter->disable_*,
- *      从 >0→0 时触发 adapter->restore_*
+ *   2) 对照已保存策略和热点代次，决定何时申请或归还本模块持有的配额
  *   3) 探测当前热点上游 ifindex (v5.0 alpha.1: 默认路由 oif)
  *   4) 启动 offload_worker pthread, 周期 (60s) 或显式触发 refresh_active
  *   5) 提供 summary 接口给 control socket / Go API
@@ -23,11 +22,8 @@
  *       "OFFLOAD_RESTORE_GLOBAL"             → 强制全局 restore
  *   - SIGTERM/退出前调 hnc_scheduler_shutdown()
  *
- * 与 apply_device_rule.sh 的接口:
- *   - tc HTB 规则添加成功后:
- *       echo "OFFLOAD_NOTIFY_LIMIT $MAC 1" | socat - UNIX-CONNECT:/data/local/hnc/run/api.sock
- *   - tc HTB 规则删除成功后:
- *       echo "OFFLOAD_NOTIFY_LIMIT $MAC 0" | ...
+ * 变更提示由 hnc_ipc 通过 hotspotd.sock 发送。策略以持久配置为准，
+ * 接到提示后重新核验；丢失提示时由 worker 和 guard 的下一轮检查补偿。
  *
  * SPDX-License-Identifier: GPL-2.0
  */
@@ -75,7 +71,9 @@ typedef struct {
     int      disabled_upstream_ifindex[32];
 
     /* Scheduler 内部状态 */
-    int      limited_device_count;
+    int      limited_device_count; /* 配置意图数，不表示配额已生效 */
+    char     last_quota_op[16];    /* none / disable_global / disable_primary / restore */
+    offload_err_t last_quota_error;
     int      primary_upstream_ifindex;
     char     primary_upstream_ifname[HNC_SCHED_IFNAME_LEN];
 
@@ -109,12 +107,11 @@ void hnc_scheduler_shutdown(void);
  *   is_limited=1: tc 规则刚添加 / 已存在
  *   is_limited=0: tc 规则刚删除 / 不存在
  *
- * scheduler 维护 mac 集合 (添加/删除幂等), 集合规模从 0→>0 触发
- * adapter->disable_*, 从 >0→0 触发 adapter->restore_*
+ * 重新读取并复核当前配置。清除限速时仍有其它生效策略的，保留共享配额。
  *
  * mac 大小写不敏感, 内部统一小写存储
  *
- * 不阻塞 (adapter 操作 < 1ms 完成)
+ * IPC 的 OK 仅表示已收到变更提示，配额操作结果由 OFFLOAD_STATUS 单独提供。
  */
 void hnc_scheduler_notify_device_limit_changed(const char *mac, int is_limited);
 
@@ -125,7 +122,7 @@ void hnc_scheduler_request_refresh(void);
 
 /* ── 强制操作 (control 命令直接驱动) ── */
 
-/* 强制全局 disable, 不管 limited_count 状态 */
+/* guard 在独立核实当前策略后显式申请全局压制，不依赖 limited_count。 */
 offload_err_t hnc_scheduler_force_disable_global(void);
 /* 强制全局 restore, 同时清空 scheduler 内部 limited 集合 */
 offload_err_t hnc_scheduler_force_restore_global(void);

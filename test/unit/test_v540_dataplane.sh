@@ -311,6 +311,7 @@ mock_teardown
 test_start "v5.40 T2-6: hnc_offload_guard T+0 压制与 tether_offload_disabled (null/0/1) 三态无损备份还原"
 mock_setup
 mkdir -p "$HNC_TEST_DIR/sysnet/wlan2"
+echo 7 > "$HNC_TEST_DIR/sysnet/wlan2/ifindex"
 echo "ACTIVE:wlan2" > "$HNC_TEST_DIR/run/hnc_state"
 echo "CAPABLE" > "$HNC_TEST_DIR/check_state"
 echo "aa:bb:cc:dd:ee:05 douyin 3" > "$HNC_TEST_DIR/data/app_limits.flat"
@@ -470,6 +471,7 @@ mock_teardown
 test_start "v5.40 W4-RISK: offload_guard.lock 死 PID 回收、cleanup_tc 清理 5301..7400 及 gate_lock 重入不误删父锁"
 mock_setup
 mkdir -p "$HNC_TEST_DIR/sysnet/wlan2" "$HNC_TEST_DIR/run/offload_guard.lock"
+echo 7 > "$HNC_TEST_DIR/sysnet/wlan2/ifindex"
 echo "99999999" > "$HNC_TEST_DIR/run/offload_guard.lock/pid"
 echo "1000" > "$HNC_TEST_DIR/run/offload_guard.lock/ts"
 echo "ACTIVE:wlan2" > "$HNC_TEST_DIR/run/hnc_state"
@@ -629,8 +631,9 @@ _hw_json=$(cat "$HNC_TEST_DIR/run/mtk_hwnat.json" 2>/dev/null)
 _hnat_val=$(cat "$HNC_TEST_DIR/fake_hw/proc/sys/net/nf_conntrack_hnat_offload" 2>/dev/null)
 # 显式网卡名不是策略授权，构造当前真实活动口与启用的限速策略。
 mkdir -p "$HNC_TEST_DIR/sysnet/wlan2"
+echo 7 > "$HNC_TEST_DIR/sysnet/wlan2/ifindex"
 echo ACTIVE:wlan2 > "$HNC_TEST_DIR/run/hnc_state"
-echo '{"devices":{"aa:bb:cc:dd:ee:55":{"limit_enabled":true}}}' > "$HNC_TEST_DIR/data/rules.json"
+echo '{"devices":{"aa:bb:cc:dd:ee:55":{"mark_id":1,"limit_enabled":true,"down_mbps":5}}}' > "$HNC_TEST_DIR/data/rules.json"
 HNC_DIR="$HNC_TEST_DIR" HNC_SYS_NET="$HNC_TEST_DIR/sysnet" HNC_SOC="mtk" HNC_HWNAT_ROOT="$HNC_TEST_DIR/fake_hw" sh "$HNC_TEST_DIR/bin/hnc_offload_guard.sh" apply wlan2 >/dev/null 2>&1
 _og_json=$(cat "$HNC_TEST_DIR/run/offload_guard.json" 2>/dev/null)
 assert_eq "0" "$_hnat_val" "nf_conntrack_hnat_offload 应被置 0" && \

@@ -271,6 +271,7 @@ test_start "offload guard on-mode calls hwnat; auto-mode restores it"
 cx_init
 cp "$HNC_REPO_ROOT/bin/hnc_mtk_hwnat.sh" "$HNC_TEST_DIR/bin/"
 mkdir -p "$HNC_TEST_DIR/sysnet/wlan2" "$HNC_TEST_DIR/data"
+echo 7 > "$HNC_TEST_DIR/sysnet/wlan2/ifindex"
 echo "ACTIVE:wlan2" > "$HNC_TEST_DIR/run/hnc_state"
 echo '{"clsact_bpf_mode":"on","devices":{}}' > "$HNC_TEST_DIR/data/rules.json"
 echo IDLE > "$CX/check_state"

@@ -3,10 +3,11 @@
 og_seed() {
     D="$HNC_TEST_DIR"
     mkdir -p "$D/net/mock0" "$D/hw/sys/kernel/mddp"
+    echo 7 > "$D/net/mock0/ifindex"
     echo ACTIVE:mock0 > "$D/run/hnc_state"
     echo NOMAP > "$D/check"
     echo 0 > "$D/setting"
-    echo '{"devices":{"aa:bb:cc:00:00:01":{"app_qos":true}}}' > "$D/data/rules.json"
+    echo '{"devices":{"aa:bb:cc:00:00:01":{"mark_id":1,"app_qos":true}}}' > "$D/data/rules.json"
     {
         printf '#!%s\n' "$HNC_TEST_SH"
         cat <<'STUB'
@@ -38,6 +39,8 @@ og_mock_ipc() {
 echo "$*" >> "$HNC_DIR/ipc.log"
 if [ "$1" = OFFLOAD_RESTORE_GLOBAL ] && [ -f "$HNC_DIR/ipc_fail" ]; then
     echo ERR:failed
+elif [ -f "$HNC_DIR/receipt_only" ]; then
+    echo OK
 else
     echo OK:OK
 fi
@@ -61,7 +64,7 @@ og_run plan >/dev/null
 v=$(cat "$D/setting")
 og_run restore_stop
 og_idle 1
-echo '{"devices":{"aa:bb:cc:00:00:01":{"app_qos":true}}}' > "$D/data/rules.json"
+echo '{"devices":{"aa:bb:cc:00:00:01":{"mark_id":1,"app_qos":true}}}' > "$D/data/rules.json"
 og_run plan >/dev/null
 [ "$v" = 1 ] && [ "$(cat "$D/setting")" = 1 ] && test_pass || test_fail "防旁路策略被错误暂缓"
 
@@ -135,7 +138,7 @@ mv "$D/ipc_fail" "$D/ipc_ok"
 test_start "有设备转为零客户端后释放压制，不重新派发离线设备的限速通知"
 og_seed
 og_mock_ipc
-echo '{"devices":{"aa:bb:cc:00:00:01":{"limit_enabled":true}}}' > "$D/data/rules.json"
+echo '{"devices":{"aa:bb:cc:00:00:01":{"mark_id":1,"limit_enabled":true,"down_mbps":5}}}' > "$D/data/rules.json"
 og_run apply >/dev/null
 og_idle
 [ "$(og_run plan)" = "300 clients" ] && [ "$(cat "$D/setting")" = 0 ] &&
@@ -250,7 +253,7 @@ test_start "守卫: 旧口退出 NOMAP 迟滞后不再反复重发策略"
 og_seed
 og_mock_ipc
 mv "$D/hw/sys/kernel/mddp" "$D/hw/sys/kernel/no-mddp"
-echo '{"devices":{"aa:bb:cc:00:00:01":{"limit_enabled":true}}}' > "$D/data/rules.json"
+echo '{"devices":{"aa:bb:cc:00:00:01":{"mark_id":1,"limit_enabled":true,"down_mbps":5}}}' > "$D/data/rules.json"
 og_qcom() {
     HNC_TEST_MODE=1 HNC_DIR="$D" HNC_SYS_NET="$D/net" HNC_SOC=qcom HNC_HWNAT_ROOT="$D/hw" \
         HNC_SETTINGS_BIN="$D/bin/settings" HNC_GUARD_CHECK_CMD="cat $D/check" \
@@ -309,3 +312,153 @@ assert_contains "$r" '"hwnat":"already_disabled"' &&
     assert_contains "$r" '"fallback_active":false' &&
     assert_file_not_exists "$D/run/mtk_hwnat.state" && assert_file_not_exists "$D/data/orig_tether_offload_disabled" &&
     assert_eq 0 "$(grep -c '^put ' "$D/settings.log")" && test_pass
+
+test_start "守卫：无法确认 ifindex 时不得写 Settings、切换硬件或改配额"
+og_seed
+og_mock_ipc
+echo 1 > "$D/hw/sys/kernel/mddp/enable"
+mv "$D/net/mock0/ifindex" "$D/hidden-index"
+og_run apply >/dev/null
+rc=$?
+[ "$rc" = 75 ] && [ ! -s "$D/ipc.log" ] && [ ! -s "$D/settings.log" ] &&
+    [ "$(cat "$D/hw/sys/kernel/mddp/enable")" = 1 ] && test_pass || test_fail "未知代次写入 rc=$rc"
+
+test_start "守卫：只有待上线限速或历史嵌套属性时不压制，SQM 和弱网可独立持有"
+og_seed
+og_mock_ipc
+echo '{"archive":{"clsact_bpf_mode":"on","limit_enabled":true},"devices":{"aa:bb:cc:00:00:01":{"mark_id":1,"limit_enabled":true,"down_mbps":6,"limit_pending_sync":true}}}' > "$D/data/rules.json"
+og_run apply >/dev/null
+before=$(cat "$D/setting")
+echo '{"devices":{"aa:bb:cc:00:00:01":{"mark_id":1,"limit_enabled":false,"sqm_enabled":true}}}' > "$D/data/rules.json"
+og_run apply >/dev/null
+sqm=$(cat "$D/setting")
+echo '{"devices":{"aa:bb:cc:00:00:01":{"mark_id":1,"delay_enabled":true,"loss_pct":1}}}' > "$D/data/rules.json"
+og_run apply >/dev/null
+loss=$(cat "$D/setting")
+echo '{"devices":{"aa:bb:cc:00:00:01":{"mark_id":1,"delay_enabled":true,"loss_pct":0}}}' > "$D/data/rules.json"
+og_run apply >/dev/null
+[ "$before:$sqm:$loss:$(cat "$D/setting")" = 0:1:1:0 ] &&
+    [ "$(grep -c OFFLOAD_DISABLE_GLOBAL "$D/ipc.log")" = 2 ] &&
+    [ "$(grep -c OFFLOAD_RESTORE_GLOBAL "$D/ipc.log")" = 1 ] &&
+    test_pass || test_fail "错误复用已清除策略或漏掉 SQM/弱网"
+
+test_start "守卫：仅有应用 JSON 时介入，删除后空 JSON 优先于旧 flat"
+og_seed
+og_mock_ipc
+echo '{"devices":{}}' > "$D/data/rules.json"
+echo '{"version":1,"items":[{"mac":"aa:bb:cc:00:00:01","app_id":"douyin","down_mbps":5}]}' > "$D/data/app_limits.json"
+og_run apply >/dev/null
+apps=$(cat "$D/setting")
+echo 'aa:bb:cc:00:00:01 douyin 5' > "$D/data/app_limits.flat"
+echo '{"version":1,"items":[]}' > "$D/data/app_limits.json"
+og_run apply >/dev/null
+[ "$apps:$(cat "$D/setting")" = 1:0 ] && [ "$(grep -c RESTORE "$D/ipc.log")" = 1 ] &&
+    test_pass || test_fail "应用配置或旧副本误判"
+
+test_start "守卫：截断、缺失解析器或应用快照损坏只报无法核验，明确关热点仍归还"
+og_seed
+og_mock_ipc
+echo '{"devices":{"aa:bb:cc:00:00:01":{"limit_enabled":true}}' > "$D/data/rules.json"
+og_run apply >/dev/null
+first=$?
+echo '{"devices":{"aa:bb:cc:00:00:01":{"mark_id":1,"sqm_enabled":true}}}' > "$D/data/rules.json"
+mv "$D/bin/tc_restore_plan.sh" "$D/plan"
+og_run apply >/dev/null
+second=$?
+mv "$D/plan" "$D/bin/tc_restore_plan.sh"
+before=$(cat "$D/setting")
+og_run apply >/dev/null
+echo '{"version":1,"items":[{"mac":"bad"}]}' > "$D/data/app_limits.json"
+og_run apply >/dev/null
+third=$?
+active=$(cat "$D/setting")
+reason=$(grep -c '"reason_code":"policy_unavailable"' "$D/run/offload_guard.json")
+echo PENDING > "$D/run/hnc_state"
+og_run plan >/dev/null
+[ "$first:$second:$third:$before:$active:$reason:$(cat "$D/setting")" = 75:75:75:0:1:1:0 ] &&
+    [ "$(grep -c OFFLOAD_DISABLE_GLOBAL "$D/ipc.log")" = 1 ] && [ "$(grep -c OFFLOAD_RESTORE_GLOBAL "$D/ipc.log")" = 1 ] &&
+    test_pass || test_fail "未知配置尝试写入，或阻止已有压制归还"
+
+test_start "守卫：采样过程中关闭模式不继续按旧授权写入"
+og_seed
+og_mock_ipc
+cat > "$D/mode-race" <<'RACE'
+echo '{"clsact_bpf_mode":"off"}' > "$HNC_DIR/data/replacement"
+mv "$HNC_DIR/data/replacement" "$HNC_DIR/data/rules.json"
+echo CAPABLE
+RACE
+HNC_TEST_MODE=1 HNC_DIR="$D" HNC_SYS_NET="$D/net" HNC_SOC=mtk HNC_HWNAT_ROOT="$D/hw" \
+HNC_SETTINGS_BIN="$D/bin/settings" HNC_GUARD_CHECK_CMD="sh $D/mode-race" \
+    sh "$D/bin/hnc_offload_guard.sh" apply >/dev/null
+rc=$?
+[ "$rc" = 75 ] && [ ! -s "$D/ipc.log" ] && [ ! -s "$D/settings.log" ] &&
+    test_pass || test_fail "采样过期后仍有写入"
+
+test_start "守卫：只收到请求回执时不能确认压制和恢复，保留待恢复标志"
+og_seed
+og_mock_ipc
+echo CAPABLE > "$D/check"
+touch "$D/receipt_only"
+r=$(og_run apply)
+og_run restore_stop
+rc=$?
+assert_contains "$r" '"fallback_active":false' &&
+    assert_contains "$r" '"slowpath":"accepted"' &&
+    [ "$rc" != 0 ] && [ -f "$D/run/offload_guard.ipc" ] &&
+    mv "$D/receipt_only" "$D/received" && og_run restore_stop &&
+    assert_file_not_exists "$D/run/offload_guard.ipc" && test_pass
+
+test_start "守卫：旧 IPC 标记为链接或管道时不跟随、不覆盖、不启动新压制"
+og_seed
+og_mock_ipc
+echo CAPABLE > "$D/check"
+echo preserve > "$D/foreign"
+ln -s "$D/foreign" "$D/run/offload_guard.ipc"
+og_run apply >/dev/null
+first=$?
+mv "$D/run/offload_guard.ipc" "$D/link"
+mkfifo "$D/run/offload_guard.ipc"
+og_run apply >/dev/null
+second=$?
+[ "$first:$second" = 75:75 ] && [ ! -s "$D/ipc.log" ] && [ ! -s "$D/settings.log" ] &&
+    [ "$(cat "$D/foreign")" = preserve ] && [ -p "$D/run/offload_guard.ipc" ] &&
+    test_pass || test_fail "IPC 标记覆盖或错误继续"
+
+test_start "守卫：旧版有效槽和整数 kbit 仍可恢复，孤立开关、零值和待同步不介入"
+og_seed
+og_mock_ipc
+og_rule() {
+    printf '{"devices":{"aa:bb:cc:00:00:01":{%s}}}\n' "$1" > "$D/data/rules.json"
+    og_run apply >/dev/null
+    [ "$(cat "$D/setting")" = "$2" ]
+}
+og_rule '"mark_id":"7","up_mbps":"0.064"' 1 &&
+    og_rule '"mark_id":7,"up_mbps":1,"limit_enabled":false' 0 &&
+    og_rule '"mark_id":7,"down_mbps":4,"limit_pending_sync":true' 0 &&
+    og_rule '"mark_id":7,"delay_ms":13' 1 &&
+    og_rule '"mark_id":7,"delay_ms":13,"delay_pending_sync":true' 0 &&
+    og_rule '"mark_id":7,"limit_enabled":true' 0 &&
+    og_rule '"down_mbps":1,"limit_enabled":true' 0 &&
+    og_rule '"sqm_enabled":true,"app_qos":true,"delay_enabled":true' 0 &&
+    og_rule '"mark_id":1,"down_mbps":0.001' 0 &&
+    og_rule '"mark_id":1,"down_mbps":0.1001' 0 &&
+    [ "$(grep -c DISABLE_GLOBAL "$D/ipc.log")" = 2 ] && [ "$(grep -c RESTORE_GLOBAL "$D/ipc.log")" = 2 ] &&
+    test_pass || test_fail "旧版速率、孤立标志或弱网授权错误"
+
+test_start "守卫：全局整形的两个方向都为零时不介入，显式手动开启不依赖整形"
+og_seed
+og_mock_ipc
+echo '{"global_shaper_enabled":true,"global_shaper_up":"0kbit"}' > "$D/data/rules.json"
+og_run apply >/dev/null
+empty_rate=$(cat "$D/setting")
+echo '{"global_shaper_enabled":true,"global_shaper_down":"10mbit"}' > "$D/data/rules.json"
+og_run apply >/dev/null
+full_rate=$(cat "$D/setting")
+echo '{"global_shaper_enabled":false,"global_shaper_down":"10mbit"}' > "$D/data/rules.json"
+og_run apply >/dev/null
+off_rate=$(cat "$D/setting")
+echo '{"clsact_bpf_mode":"on","devices":{}}' > "$D/data/rules.json"
+og_run apply >/dev/null
+[ "$empty_rate:$full_rate:$off_rate:$(cat "$D/setting")" = 0:1:0:1 ] &&
+    [ "$(grep -c DISABLE_GLOBAL "$D/ipc.log")" = 2 ] &&
+    test_pass || test_fail "误用全局空速率或手动模式被拦截"

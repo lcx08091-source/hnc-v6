@@ -6,6 +6,8 @@
 # tc_restore_plan.sh - --whitelist 仅读取配置，输出模式和可授权的非模拟 MAC。
 # tc_restore_plan.sh - --slots 仅取配置，不读取地址表，供离线保存使用。
 # tc_restore_plan.sh - --qos 仅取同一快照的顶层模式和校准百分比，未设置输出 -。
+# tc_restore_plan.sh - --offload 输出 mode security qos apps。只读已提交配置，
+# 设备队列待同步时不能据此压制新上游；显式零速率和空应用表也不占用。
 # tc_restore_plan.sh - --app-limits [SNAPSHOT_DIR] 输出 MAC AppID Mbps。应用
 # 更新前的私有快照若同时含 JSON 和 flat，两者的活动集合必须一致。
 # tc_restore_plan.sh IFACE --repairs 输出每个已分配槽（含无激活策略的空槽）的
@@ -90,7 +92,7 @@ if [ "$lookup" != --clients ] && [ "$lookup" != --slots ] && [ "$lookup" != --wh
     snapshot "$data/app_limits.flat" "$tmp/apps" 1048576
     app_flat=1
 fi
-if { [ "$lookup" = --repairs ] || [ "$lookup" = --app-limits ] || [ -z "$lookup" ]; } &&
+if { [ "$lookup" = --repairs ] || [ "$lookup" = --offload ] || [ "$lookup" = --app-limits ] || [ -z "$lookup" ]; } &&
     ! missing "$data/app_limits.json"; then
     snapshot "$data/app_limits.json" "$tmp/app_json" 1048576
     sh "$base/bin/json_guard.sh" "$tmp/app_json" >/dev/null
@@ -208,6 +210,17 @@ function object(kind,m,    k,n,v,key) {
                 if (ch()=="\"") bad()
                 app_rate=value()
             } else value()
+        } else if (lookup=="--offload" && kind=="root" && k=="clsact_bpf_mode") {
+            mode=string()
+            if (mode!~/^(auto|on|off)$/) bad()
+        } else if (lookup=="--offload" && kind=="root" && k~/^global_shaper_(down|up)$/) {
+            global_rate[k]=value()
+        } else if (lookup=="--offload" && kind=="root" && k~/^(global_shaper_enabled|quic_block|client_isolation_enabled|whitelist_mode)$/) {
+            v=value()
+            if (v=="true" || v=="1") {
+                if (k=="global_shaper_enabled") global_on=1
+                else security=1
+            } else if (v!="false" && v!="0") bad()
         } else if (lookup=="--qos") {
             # 忽略内嵌设备字段，兼容早期字符串和此后 Go 保存的整数。
             v=value()
@@ -238,7 +251,7 @@ function object(kind,m,    k,n,v,key) {
             else { clients[n]=1; object("client",n) }
         } else {
             v=value()
-            if (kind=="rule" && k~/^(mark_id|limit_enabled|limit_pending_sync|limit_target_up_mbps|down_mbps|up_mbps|delay_enabled|delay_ms|jitter_ms|loss_pct|sqm_enabled|app_qos)$/) rule[m,k]=v
+            if (kind=="rule" && k~/^(delay_pending_sync|mark_id|limit_enabled|limit_pending_sync|limit_target_up_mbps|down_mbps|up_mbps|delay_enabled|delay_ms|jitter_ms|loss_pct|sqm_enabled|app_qos)$/) rule[m,k]=v
             if (kind=="client" && k~/^(mac|ip|iface|online|last_seen)$/) live[m,k]=v
         }
         skip()
@@ -265,6 +278,39 @@ function number(m,k,maxv,rate,integer,    n) {
         (integer && n!~/^[0-9]+$/) || (rate && n+0>0 && n+0<0.001)) invalid=k
     if (integer) return n+0
     return (n+0==0 ? 0 : n)
+}
+# 与全局整形的 validateRate 共用单位。单独开启的空配置不构成压制依据。
+function offload_global_rate(v,    rate) {
+    if (v=="" || v~/^0([kmg]bit)?$/) return 0
+    if (v!~/^[0-9]+[km]bit$/) bad()
+    rate=substr(v,1,length(v)-4)+0
+    if (v~/mbit$/) rate*=1000
+    if (rate<64 || rate>10485760) bad()
+    return rate
+}
+# 与 legacyDeviceLimit 和正常 TC 重放对齐。旧版没有 enabled 开关时，
+# 只有属于该设备的有效槽位以及可精确转换为整数 kbit 的速率才能推断启用。
+function offload_rate(m,k,    v,kbit,delta) {
+    v=number(m,k,10485.76,1,0)+0
+    kbit=int(v*1000+0.5)
+    delta=v*1000-kbit
+    if ((v>0 && kbit<64) || delta>0.000001 || delta< -0.000001) invalid=k
+    return v
+}
+function offload_device(m,    mid,limit,delay,sqm,app,rates,netem,pending,delay_pending) {
+    invalid=""
+    mid=rule[m,"mark_id"]
+    if (mid!="" && mid!="0" && (mid!~/^[1-9][0-9]?$/ || offload_owners[mid]++)) bad()
+    limit=flag(m,"limit_enabled",1)
+    pending=flag(m,"limit_pending_sync",0)
+    rates=offload_rate(m,"down_mbps")+offload_rate(m,"up_mbps")
+    delay=flag(m,"delay_enabled",1)
+    delay_pending=flag(m,"delay_pending_sync",0)
+    netem=number(m,"delay_ms",10000,0,1)+number(m,"jitter_ms",5000,0,1)+number(m,"loss_pct",100,0,0)
+    sqm=flag(m,"sqm_enabled",0)
+    app=flag(m,"app_qos",0)
+    if (invalid!="") bad()
+    return mid+0>0 && ((limit && !pending && rates>0) || (delay && !delay_pending && netem>0) || sqm || app)
 }
 # 仅识别可路由 IPv6 形式，地址本身仍由实时邻居表取得。
 function ip6ok(ip,    n,i,b) {
@@ -354,7 +400,7 @@ FILENAME==ARGV[3] && NF && $1!~/^#/ {
 }
 END {
     if (has_json) parse(app_doc,"appdoc")
-    if (app_error && (lookup=="--app-limits" || lookup=="--repairs" || lookup=="")) bad()
+    if (app_error && (lookup=="--offload" || lookup=="--app-limits" || lookup=="--repairs" || lookup=="")) bad()
     if (lookup=="--app-limits") {
         # 撤销和故障恢复取两份配置的并集保护父类。只有实际重建应用子树前，
         # 才需要私有快照中两个来源的同一键指向同一目标。
@@ -367,6 +413,13 @@ END {
         exit 0
     }
     parse(config,"root")
+    if (lookup=="--offload") {
+        if (global_on && offload_global_rate(global_rate["global_shaper_down"])+offload_global_rate(global_rate["global_shaper_up"])>0) security=1
+        for (m in denied) security=1
+        for (i=1;i<=count;i++) if (offload_device(order[i])) qos=1
+        print (mode ? mode : "auto"), (security+0), (qos+0), ((has_json ? json_count : flat_count)>0 ? 1 : 0)
+        exit 0
+    }
     if (lookup=="--qos") {
         print (qmode ? qmode : "-"), (qscale ? qscale : "-")
         exit 0

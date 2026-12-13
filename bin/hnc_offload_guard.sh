@@ -96,26 +96,58 @@ is_mtk_platform() {
         [ -e "$_r/sys/kernel/debug/hnat" ] || [ -e "$_r/proc/hnat" ] || [ -e "$_r/proc/sys/net/nf_conntrack_hnat_offload" ]
 }
 
-guard_mode() {
-    local v=""
-    if [ -f "$HNC_DIR/bin/hnc_json" ]; then
-        v=$(sh "$HNC_DIR/bin/hnc_json" get-top "$RULES" clsact_bpf_mode 2>/dev/null | tr -d '"[:space:]')
-    fi
-    if [ -z "$v" ]; then
-        v=$(grep -o '"clsact_bpf_mode"[[:space:]]*:[[:space:]]*"[a-z]*"' "$RULES" 2>/dev/null | head -n1 | sed 's/.*"\([a-z]*\)"$/\1/')
-    fi
-    case "$v" in
-        auto|on|off) echo "$v" ;;
-        *) echo auto ;;
+# 读取与 TC 恢复共用的快照解析结果。mode 是用户选择，security、qos、apps
+# 仅说明存在对应策略，不表示已写入配额或流量已经过受控路径。
+guard_policy_stamp() {
+    local path
+    set -- "$RULES"
+    for path in "$DATA_DIR/app_limits.json" "$APP_LIMITS_FLAT" "$DATA_DIR/encdns.json" \
+                "$DATA_DIR/conn_blocks.json" "$RUN/conn_blocks.flat" "$RUN/conn_blocks.dns"; do
+        [ ! -L "$path" ] || return 1
+        [ -e "$path" ] || continue
+        [ -f "$path" ] && [ -r "$path" ] || return 1
+        set -- "$@" "$path"
+    done
+    [ ! -L "$RULES" ] && [ -f "$RULES" ] && [ -r "$RULES" ] || return 1
+    stat -c '%d:%i:%s:%y:%z' "$@" 2>/dev/null
+}
+
+guard_policy_current() {
+    local current
+    [ ! -e "$DATA_DIR/hnc.paused" ] && [ ! -e "$DATA_DIR/.hnc-restore-v1/pending" ] &&
+        current=$(guard_policy_stamp) && [ -n "$current" ] && [ "$current" = "$GUARD_POLICY_STAMP" ]
+}
+
+guard_load_policy() {
+    local facts plan="$HNC_DIR/bin/tc_restore_plan.sh"
+    GUARD_POLICY_STAMP=$(guard_policy_stamp) || return 1
+    [ -f "$plan" ] && [ ! -L "$plan" ] || return 1
+    facts=$(HNC_DIR="$HNC_DIR" sh "$plan" - --offload 2>/dev/null) || return 1
+    case "$facts" in
+        auto\ [01]\ [01]\ [01]|on\ [01]\ [01]\ [01]|off\ [01]\ [01]\ [01]) ;;
+        *) return 1 ;;
     esac
+    read -r GUARD_MODE GUARD_SECURITY GUARD_QOS GUARD_APPS <<POLICY
+$facts
+POLICY
+    guard_policy_current
+}
+
+# mode 命令兼容老版本的缺省值，仅供读取。写入必须通过完整快照。
+guard_mode() {
+    local v size
+    if [ ! -L "$RULES" ] && [ -f "$RULES" ] && [ -f "$HNC_DIR/bin/hnc_json" ] &&
+       size=$(stat -c %s "$RULES" 2>/dev/null) && [ "$size" -le 4194304 ] 2>/dev/null &&
+       v=$(sh "$HNC_DIR/bin/hnc_json" get-top "$RULES" clsact_bpf_mode 2>/dev/null); then
+        case "$v" in '"off"') echo off; return ;; '"on"') echo on; return ;; esac
+    fi
+    echo auto
 }
 
 # 检测当前是否存在任何激活的数据面管控策略 (用于 T+0 主动慢路径压制)
 has_active_policy() {
     QOS_ONLY=0
-    if [ -s "$APP_LIMITS_FLAT" ] && grep -v '^[[:space:]]*#' "$APP_LIMITS_FLAT" 2>/dev/null | grep -q '[^[:space:]]'; then
-        return 0
-    fi
+    [ "$GUARD_APPS" = 1 ] && return 0
     if [ -s "$RUN/conn_blocks.flat" ] && grep -v '^[[:space:]]*#' "$RUN/conn_blocks.flat" 2>/dev/null | grep -q '[^[:space:]]'; then
         return 0
     fi
@@ -133,15 +165,10 @@ has_active_policy() {
         _edf=$(tr -d '\r\n' < "$DATA_DIR/encdns.json" 2>/dev/null)
         printf '%s' "$_edf" | grep -qE ':[[:space:]]*"(dot|strict)"' && return 0
     fi
-    [ -f "$RULES" ] || return 1
-    local flat
-    flat=$(tr -d '\r\n' < "$RULES" 2>/dev/null)
-    # 安全策略和全局整形不能因在线统计滞后而放行，任何时候均保持优先。
-    printf '%s' "$flat" | grep -qE '"(global_shaper_enabled|quic_block|client_isolation_enabled|whitelist_mode)"[[:space:]]*:[[:space:]]*true' && return 0
-    printf '%s' "$flat" | grep -qE '"blacklist"[[:space:]]*:[[:space:]]*\[[^]]*"[0-9a-fA-F:]{17}"' && return 0
-    printf '%s' "$flat" | grep -qE '"(limit_enabled|delay_enabled|sqm_enabled|app_qos)"[[:space:]]*:[[:space:]]*true' || return 1
+    [ "$GUARD_SECURITY" = 1 ] && return 0
+    [ "$GUARD_QOS" = 1 ] || return 1
     # 记录旧压制仅由普通 QoS 触发，避免 hotspotd 重启时按全局安全规则重放。
-    [ "$mode" = auto ] && QOS_ONLY=1
+    [ "$GUARD_MODE" = auto ] && QOS_ONLY=1
     # 仅在同接口新鲜快照明确显示零客户端时，允许普通设备 QoS 等待首次接入。
     # 看门狗首台设备事件早于 activity.json 更新，必须直接接管。
     if [ "${HNC_FIRST_CLIENT:-0}" != 1 ] && [ ! -s "$RUN/devices.flat" ] && [ -n "$1" ] && [ "$2" != ACTIVE ] &&
@@ -177,7 +204,7 @@ hotspot_iface() {
         SYS_NET_ERR="permission_denied"
         return 1
     fi
-    if [ -e "$RUN/hnc_state" ] && [ ! -r "$RUN/hnc_state" ]; then
+    if [ -L "$RUN/hnc_state" ] || { [ -e "$RUN/hnc_state" ] && { [ ! -f "$RUN/hnc_state" ] || [ ! -r "$RUN/hnc_state" ]; }; }; then
         SYS_NET_ERR="permission_denied"
         return 1
     fi
@@ -210,7 +237,7 @@ is_sta_ap_same_iface() {
     return 1
 }
 
-st_get() { [ -r "$STATE" ] || return 0; sed -n "s/^$1=//p" "$STATE" 2>/dev/null | head -n1; }
+st_get() { [ ! -L "$STATE" ] && [ -f "$STATE" ] && [ -r "$STATE" ] || return 0; sed -n "s/^$1=//p" "$STATE" 2>/dev/null | head -n1; }
 st_save() {
     local _stmp="$STATE.tmp.$$"
     if { echo "fallback=$1"; echo "since=$2"; echo "calm=$3"; echo "qos_only=${QOS_ONLY:-0}"; } > "$_stmp" 2>/dev/null && [ -s "$_stmp" ]; then
@@ -341,6 +368,7 @@ tether_hal_restore() {
 }
 
 vendor_fastpath_probe() {
+    [ "${HNC_TEST_MODE:-0}" = 1 ] && return 0
     local fp
     for fp in /sys/sfe_ipv4/debug_dev /sys/module/shortcut_fe/parameters /sys/module/fast_classifier /sys/devices/platform/dit /sys/module/dit; do
         if [ -e "$fp" ]; then
@@ -349,6 +377,15 @@ vendor_fastpath_probe() {
     done
 }
 
+# C 配额日志也会创建此空标记。禁止重定向到既有路径，避免截断或阻塞。
+ipc_marker_valid() {
+    [ ! -L "$IPC_FLAG" ] && { [ ! -e "$IPC_FLAG" ] || [ -f "$IPC_FLAG" ]; }
+}
+ipc_mark() {
+    ipc_marker_valid || return 1
+    [ -f "$IPC_FLAG" ] || ( umask 077; set -C; : > "$IPC_FLAG" ) 2>/dev/null ||
+        { [ ! -L "$IPC_FLAG" ] && [ -f "$IPC_FLAG" ]; }
+}
 slowpath_disable() {
     vendor_fastpath_probe
     [ -x "$IPC" ] || { echo unavailable; return; }
@@ -357,7 +394,8 @@ slowpath_disable() {
     [ "$rc" = 0 ] || { echo unavailable; return; }
     case "$out" in
         OK:EMPTY) echo empty ;;
-        OK|OK:OK) echo ok ;;
+        OK:OK) echo ok ;;
+        OK) echo accepted ;;
         ERR:ENOTSUP) echo unsupported ;;
         *) echo error ;;
     esac
@@ -366,9 +404,10 @@ slowpath_disable() {
 slowpath_restore_ipc_only() {
     local out required=0
     # 没有热点进程或不支持 BPF 的机型，只有已确认压制过才要求 IPC 恢复成功。
-    if [ -f "$IPC_FLAG" ] || [ -e "$QUOTA_STATE" ] || grep -qE '"slowpath":"(ok|empty)"' "$STATUS" 2>/dev/null; then
+    ipc_marker_valid || return 1
+    if [ -f "$IPC_FLAG" ] || [ -e "$QUOTA_STATE" ] || { [ ! -L "$STATUS" ] && [ -f "$STATUS" ] && grep -qE '"slowpath":"(ok|empty|accepted)"' "$STATUS" 2>/dev/null; }; then
         required=1
-        [ -f "$IPC_FLAG" ] || : > "$IPC_FLAG"
+        ipc_mark || return 1
     fi
     [ "$required" = 1 ] || return 0
     if [ ! -x "$IPC" ] || ! out=$("$IPC" OFFLOAD_RESTORE_GLOBAL 2>/dev/null); then
@@ -376,9 +415,9 @@ slowpath_restore_ipc_only() {
         return $?
     fi
     case "$out" in
-        OK|OK:OK|OK:EMPTY) ;;
+        OK:OK|OK:EMPTY) ;;
         ERR:ENOTSUP) [ "$required" = 0 ]; return $? ;;
-        *) : > "$IPC_FLAG"; return 1 ;;
+        *) return 1 ;;
     esac
     [ ! -e "$QUOTA_STATE" ] || return 1
     rm -f "$IPC_FLAG" || return 1
@@ -591,7 +630,8 @@ clsact_apply() {
 clsact_wanted() {
     local ifc="$1" m
     clsact_artifacts && clsact_current "$ifc" || return 1
-    m=$(guard_mode)
+    guard_load_policy || return 1
+    m=$GUARD_MODE
     case "$m" in
         on) ;;
         auto)
@@ -626,7 +666,7 @@ hwnat_restore() {
 }
 
 needs_restore() {
-    [ -f "$CLSACT_FLAG" ] || [ -f "$IPC_FLAG" ] || [ -e "$QUOTA_STATE" ] || has_orig_tether_backup || hwnat_pending
+    [ -f "$CLSACT_FLAG" ] || [ -e "$IPC_FLAG" ] || [ -L "$IPC_FLAG" ] || [ -e "$QUOTA_STATE" ] || has_orig_tether_backup || hwnat_pending
 }
 
 do_restore() {
@@ -670,7 +710,6 @@ sample_offload() {
 tick() {
     local mode ifc="${1:-}" state fb since calm sp="n/a" cl="off" detail policy_on=0 mtk_plat=0 rcode="ok" _co_rc="" _hw_rc=""
     local restore_failed=0 restore_kind=restore idx
-    mode=$(guard_mode)
     hotspot_iface >/dev/null || true
     if [ -n "$ifc" ]; then
         guard_valid_iface "$ifc" || return 64
@@ -681,6 +720,19 @@ tick() {
     fb=$(st_get fallback); [ "$fb" = 1 ] || fb=0
     since=$(st_get since); case "$since" in ''|*[!0-9]*) since=0 ;; esac
     calm=$(st_get calm);   case "$calm" in ''|*[!0-9]*) calm=0 ;; esac
+
+    if guard_load_policy; then
+        mode=$GUARD_MODE
+    elif [ "$(guard_mode)" = off ]; then
+        # 即使应用配置不可读，用户明确关闭的指令仍优先归还旧值。
+        mode=off
+    elif [ -z "$ifc" ] && [ -f "$RUN/hnc_state" ] && [ ! -L "$RUN/hnc_state" ] && grep -qx PENDING "$RUN/hnc_state" 2>/dev/null; then
+        # 关热点的归还操作不依赖设备策略可用。
+        mode=auto; GUARD_APPS=0; GUARD_QOS=0; GUARD_SECURITY=0
+    else
+        write_status auto UNKNOWN 0 0 "当前策略不可核验，保留原始记录待重试" n/a off "$ifc" policy_unavailable || return 1
+        return 75
+    fi
 
     if [ "$mode" = off ]; then
         detail="已关闭: 不检测、不干预 offload"
@@ -710,7 +762,15 @@ tick() {
         [ "$ifc" = "$HOTSPOT_IFACE" ] && [ "$idx" = "$HOTSPOT_IFINDEX" ] || return 75
     fi
 
-    has_active_policy "$ifc" "$state" && policy_on=1
+    if [ -n "$ifc" ]; then
+        guard_policy_current || return 75
+        has_active_policy "$ifc" "$state" && policy_on=1
+        if [ "$mode" = auto ] && [ "$state" = UNKNOWN ] && [ "$policy_on" = 1 ]; then
+            write_status "$mode" UNKNOWN 0 0 "探测不可用，保留当前状态待重试" n/a off "$ifc" probe_failed || return 1
+            GUARD_LAST_FB=1
+            return 0
+        fi
+    fi
     is_mtk_platform && mtk_plat=1
     local want=0 t0_preempt=0
     if [ "$mode" = on ]; then
@@ -737,7 +797,7 @@ tick() {
             # 明确没有生效策略时，无需等待探测成功或重新压制三轮，避免离线设备重新触发限速。
             restore_kind=restore_idle
             want=0
-        elif [ "$state" = NOHOTSPOT ] && grep -q '^PENDING$' "$RUN/hnc_state" 2>/dev/null; then
+        elif [ "$state" = NOHOTSPOT ] && [ -f "$RUN/hnc_state" ] && [ ! -L "$RUN/hnc_state" ] && grep -q '^PENDING$' "$RUN/hnc_state" 2>/dev/null; then
             # 明确收到关热点事件后立即归还原值，接口迁移期间则沿用原有迟滞。
             want=0
         elif [ "$fb" = 1 ]; then
@@ -764,11 +824,17 @@ tick() {
         st_save "$fb" "$since" "$calm" || return 1
         detail="热点接口暂时消失，等待确认后恢复"
     elif [ "$want" = 1 ]; then
+        guard_policy_current && clsact_current "$ifc" "$idx" || return 75
+        ipc_marker_valid || return 75
         tether_hal_suppress || TETHER_ERROR=1
+        # Settings 可能被系统服务阻塞。之后不能按旧代次继续操作其他组件。
+        guard_policy_current && clsact_current "$ifc" "$idx" || return 75
         sp=$(slowpath_disable)
-        case "$sp" in ok|empty) : > "$IPC_FLAG" ;; esac
+        case "$sp" in ok|empty|accepted) ipc_mark || return 1 ;; esac
+        guard_policy_current && clsact_current "$ifc" "$idx" || return 75
         cl=$(clsact_apply "$ifc")
         if [ "$mtk_plat" = 1 ]; then
+            guard_policy_current && clsact_current "$ifc" "$idx" || return 75
             HWNAT_ST=$(hwnat_disable)
         else
             HWNAT_ST=skipped_not_mtk
@@ -788,6 +854,7 @@ tick() {
         fi
         case "$sp" in
             ok)          detail="已核验 tether 配额为 0，实际限速需结合命中统计" ;;
+            accepted)    detail="hotspotd 已接收请求，配额写入未核验" ;;
             empty)       detail="offload map 暂无条目, 下一轮重试" ;;
             unavailable) detail="hotspotd 未运行或无 hnc_ipc, 无法强制慢路径" ;;
             unsupported) detail="设备不支持 BPF 慢路径压制" ;;
@@ -855,6 +922,8 @@ tick() {
         rcode="permission_denied"
     elif [ "$HWNAT_ST" = detected_no_knob ]; then
         rcode=node_missing
+    elif [ "$want" = 1 ] && [ "$fb" = 0 ] && [ "$sp" != "n/a" ]; then
+        rcode="slowpath_$sp"
     elif [ "$state" = "ACTIVE" ] && [ "$want" = "1" ]; then
         rcode="tether_bpf_active"
     elif [ "$HWNAT_ST" = "skipped_not_mtk" ] && [ "$state" = "NOMAP" ]; then
