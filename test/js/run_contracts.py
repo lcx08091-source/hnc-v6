@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""从可信 git archive 验收 WebUI 和 Go 处理函数，保留独立进程、临时数据和每组日志。
+
+python3 test/js/run_contracts.py --ref HEAD --out /tmp/hnc-accept
+python3 test/js/run_contracts.py --archive src.tar.gz --out /tmp/hnc-accept2
+
+需要含 tarfile.data_filter 的 Python 3.11+、Go（支持 -race）、Node、Playwright 和 Chromium。
+用 NODE_PATH 指定已安装的 Playwright，用 CHROMIUM_PATH 指定浏览器。不会启动网络监听。
+"""
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shlex
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import time
+
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def run(args, work, out):
+    arch = work / "source.tar"
+    if args.ref is not None:
+        rev = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "--end-of-options", args.ref + "^{commit}"],
+            cwd=REPO, text=True).strip()
+        subprocess.run(["git", "archive", "-o", arch, rev], cwd=REPO, check=True)
+    else:
+        # 绑定同一份输入的校验值和解压结果，避免外部文件在长测试期间被替换。
+        shutil.copyfile(args.archive, arch)
+    dest = work / "src"
+    with tarfile.open(arch, "r:*") as tar:
+        tar.extractall(dest, filter="data")
+        revision = tar.pax_headers.get("comment", "归档未提供提交号")
+    roots = [f.parents[2] for f in dest.rglob("test/js/ui_contract.cjs")]
+    if len(roots) != 1:
+        raise SystemExit("归档应包含唯一的 test/js/ui_contract.cjs")
+    root, js = roots[0], roots[0] / "test/js"
+    cases = sorted(f.name for f in js.glob("*_contract.cjs") if f.name != "ui_contract.cjs")
+    if not cases:
+        raise SystemExit("归档中没有前后端联动用例")
+    env = os.environ.copy()
+    env["GOWORK"] = "off"
+    env["NODE_PATH"] = os.pathsep.join(filter(None, [env.get("NODE_PATH"), str(REPO / "node_modules")]))
+    env.setdefault("GOMAXPROCS", "1")
+
+    def output(*cmd):
+        return subprocess.check_output(cmd, cwd=root, env=env, text=True).strip()
+
+    with arch.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    browser = env.get("CHROMIUM_PATH") or output("node", "-p", "require('playwright').chromium.executablePath()")
+    playwright = output("node", "-p", "require('playwright/package.json').version")
+    started = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    index = out / "index.md"
+    index.write_text("\n".join([
+        "# HNC 移动页面与 Go 联动验收", "",
+        "Chromium 拦截页面请求，经标准输入送入独立的 Go 测试进程。使用临时配置和脚本回执，未验证 Android、内核限速或防火墙效果。", "",
+        f"- 开始时间 {started}", f"- 源码提交 {revision}", f"- 归档 SHA-256 {digest}",
+        f"- {platform.system()} {platform.machine()} · {output('go', 'version')} · GOMAXPROCS={env['GOMAXPROCS']}",
+        f"- Node {output('node', '-v')} · Playwright {playwright} · {output(browser, '--version')}",
+        "", "| 阶段 | 结果 | 用时 | 日志 |", "|---|---|---:|---|", ""]), encoding="utf-8")
+
+    def step(name, cmd, cwd=root):
+        start = time.monotonic()
+        log = out / (name + ".log")
+        with log.open("w", encoding="utf-8") as f:
+            print("$", shlex.join(map(str, cmd)), file=f, flush=True)
+            rc = subprocess.run(cmd, cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
+        row = f"| {name} | {'通过' if rc == 0 else '失败'} | {time.monotonic()-start:.2f} s | [{log.name}]({log.name}) |"
+        with index.open("a", encoding="utf-8") as report:
+            print(row, file=report)
+        print(row, flush=True)
+        return rc == 0
+
+    # 不替换归档里的测试或网页。新版只编译一次，历史版本沿用各自的编译入口。
+    extra = []
+    if "--emit-contract-go" in (js / "ui_contract.cjs").read_text(encoding="utf-8"):
+        go = root / "daemon/hnc_httpd"
+        overlay, binary = work / "overlay.json", work / "httpd.test"
+        files = {}
+        for case in cases:
+            name = "webui_" + Path(case).stem + "_test.go"
+            fixture = work / name
+            fixture.write_text(output("node", js / case, "--emit-contract-go") + "\n", encoding="utf-8")
+            files[str(go / name)] = str(fixture)
+        overlay.write_text(json.dumps({"Replace": files}), encoding="utf-8")
+        if not step("build", ["go", "test", "-c", "-race", "-overlay=" + str(overlay), "-o", binary, "."], go):
+            with index.open("a", encoding="utf-8") as report:
+                print("\n构建失败，未执行 " + "、".join(cases), file=report)
+            return 1
+        extra = ["--contract-bin", binary]
+    results = [step(Path(case).stem, ["node", js / case, *extra]) for case in cases]
+    with index.open("a", encoding="utf-8") as report:
+        print(f"\n已执行归档内的 {len(results)} 组，{sum(results)} 组通过，{results.count(False)} 组失败。", file=report)
+        print("\n结束时间 " + dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), file=report)
+    return int(not all(results))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--ref", help="本地 git 提交或分支")
+    source.add_argument("--archive", type=Path, help="可信 git archive 生成的 tar 或 tar.gz 文件")
+    parser.add_argument("--out", type=Path, required=True, help="新的或空的日志目录")
+    options = parser.parse_args()
+    os.umask(0o077)
+    logs = options.out.resolve()
+    logs.mkdir(parents=True, exist_ok=True)
+    if any(logs.iterdir()):
+        parser.error("日志目录非空，请另选目录以保留前次证据")
+    with tempfile.TemporaryDirectory(prefix="hnc-contracts-") as tmp:
+        raise SystemExit(run(options, Path(tmp), logs))

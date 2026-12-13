@@ -13,10 +13,14 @@ const serverDir = path.resolve(process.argv[2] || root, 'daemon/hnc_httpd');
 
 function bridge(dir, name, source) {
   const overlay = path.join(dir,'overlay.json'), extra = path.join(dir,'contract_test.go');
-  const bin = path.join(dir,'hnc-httpd-contract-test');
-  fs.writeFileSync(extra,source);
-  fs.writeFileSync(overlay, JSON.stringify({Replace:{[path.join(serverDir,'webui_'+name.toLowerCase()+'_contract_test.go')]:extra}}));
-  execFileSync('go',['test','-c','-race','-overlay='+overlay,'-o',bin,'.'],{cwd:serverDir,stdio:'inherit'});
+  // 单独运行时使用本用例的 overlay。归档验收共用同一份 -race 构建，每个测试仍启动新进程。
+  const compiled = process.argv[2] === '--contract-bin';
+  const bin = compiled ? path.resolve(process.argv[3]) : path.join(dir,'hnc-httpd-contract-test');
+  if (!compiled) {
+    fs.writeFileSync(extra,source);
+    fs.writeFileSync(overlay, JSON.stringify({Replace:{[path.join(serverDir,'webui_'+name.toLowerCase()+'_contract_test.go')]:extra}}));
+    execFileSync('go',['test','-c','-race','-overlay='+overlay,'-o',bin,'.'],{cwd:serverDir,stdio:'inherit'});
+  }
   const proc = spawn(bin,['-test.run=^TestWebUI'+name+'Contract$', '-test.timeout=90s'],{cwd:dir,stdio:['pipe','pipe','inherit']});
   const done = new Promise((resolve,reject) => {proc.once('error',reject);proc.once('exit',resolve);});
   const lines = readline.createInterface({input:proc.stdout})[Symbol.asyncIterator]();
@@ -40,6 +44,10 @@ function bridge(dir, name, source) {
 }
 
 module.exports = async function runContract(name,source,verify) {
+  if (process.argv[2] === '--emit-contract-go') {
+    process.stdout.write(source);
+    return;
+  }
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hnc-'+name.toLowerCase()+'-contract-'));
   const html=path.join(dir,'preview.html');
   let worker,browser;
