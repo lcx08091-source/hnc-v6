@@ -28,8 +28,9 @@ mkdir -p "$RUN" "$LOGDIR" 2>/dev/null || true
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [CAP] $*"; }
 json_escape() {
+    # Android Toybox 的 tr 不展开八进制范围，会误删接口名中的连字符。
     # v5.20.1: 顺带去掉 TAB/换行/其它控制字符(JSON 字符串里裸控制字符非法, Go 解析直接失败)
-    printf '%s' "$1" | tr '\r\n	' '   ' | tr -d '\000-\010\013\014\016-\037' | sed 's/\\/\\\\/g; s/"/\\"/g; s/	/ /g'
+    printf '%s' "$1" | tr '\r\n	' '   ' | LC_ALL=C tr -d '[:cntrl:]' | sed 's/\\/\\\\/g; s/"/\\"/g; s/	/ /g'
 }
 # v5.20.1: 只保留纯数字(给 JSON 数值字段兜底; 空/多行/非数字 → $2 或 0)
 json_int() {

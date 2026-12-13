@@ -93,6 +93,22 @@ cap_run
 assert_json_valid "$HNC_TEST_DIR/run/capabilities.json" && test_pass
 unset MOCK_DMESG_FILE
 
+test_start "capability_probe: 桥接口与版本的连字符必须保留，输出去除 C0 控制字符"
+cap_mock_setup
+{
+    printf '#!%s\n' "$HNC_TEST_SH"
+    cat <<'EOF'
+[ "$1" != "-V" ] || printf 'iproute2-\001\005\020\036ss171113\n'
+exit 0
+EOF
+} > "$HNC_TEST_DIR/bin/hnc_tc"
+chmod +x "$HNC_TEST_DIR/bin/hnc_tc"
+HNC_PROBE_IFACE=ap-br0 cap_run
+assert_json_valid "$HNC_TEST_DIR/run/capabilities.json" &&
+    assert_contains "$(cap_json)" '"probe_iface": "ap-br0"' &&
+    assert_contains "$(cap_json)" 'iproute2-ss171113' && test_pass
+unset MOCK_DMESG_FILE
+
 test_start "capability_probe: qdisc_caps 卡住 → 先写基础能力(pending), 总超时后补写 timeout 并记标记"
 cap_mock_setup
 cap_fake_qdisc

@@ -20,7 +20,7 @@ LOG="$LOGS/stats.log"
 MODE="${1:-json}"
 
 json_escape() {
-  printf '%s' "$1" | tr '\r\n	' '   ' | tr -d '\000-\010\013\014\016-\037' | sed 's/\\/\\\\/g; s/"/\\"/g; s/	/ /g'
+  printf '%s' "$1" | tr '\r\n	' '   ' | LC_ALL=C tr -d '[:cntrl:]' | sed 's/\\/\\\\/g; s/"/\\"/g; s/	/ /g'
 }
 
 num_or_zero() {

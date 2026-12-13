@@ -37,6 +37,12 @@ hj() {
     sh "$HNC_JSON" "$@"
 }
 
+# Android 16 的 tr 会把八进制范围中的 '-' 当成待删字符。键名仍只去掉
+# U+0000..U+001F，不能连 DEL 也去掉，否则既有模板可能与另一个键合并。
+template_name() {
+    printf '%s' "$1" | LC_ALL=C tr -d '\000\001\002\003\004\005\006\007\010\011\012\013\014\015\016\017\020\021\022\023\024\025\026\027\030\031\032\033\034\035\036\037'
+}
+
 # 首次初始化也交给 hnc_json。硬链接不可用时，不能在锁外检查后再覆盖
 # 另一个进程刚写入的首份配置。已有配置无需再开子进程。
 atomic_init_json() {
@@ -217,7 +223,7 @@ name_list)
 
 tpl_set)
     # v5.11: 模板名先去控制字符, 写 / 删用同一个键
-    NAME=$(printf '%s' "$2" | tr -d '\000-\037')
+    NAME=$(template_name "$2") || exit 1
     DOWN=${3:-0}; UP=${4:-0}; DELAY=${5:-0}; JITTER=${6:-0}; LOSS=${7:-0}
     [ -z "$NAME" ] && { echo "tpl_set: name required" >&2; exit 1; }
     # 数字参数白名单:非负整数或浮点
@@ -235,7 +241,7 @@ tpl_set)
     ;;
 
 tpl_del)
-    NAME=$(printf '%s' "$2" | tr -d '\000-\037')
+    NAME=$(template_name "$2") || exit 1
     [ -z "$NAME" ] && exit 0
     TPL_FILE=$HNC/data/templates.json
     [ -f "$TPL_FILE" ] || exit 0

@@ -389,6 +389,22 @@ t_tpl_special() {
 test_start "tpl_set/tpl_del handle special template names"
 t_tpl_special && test_pass
 
+t_tpl_distinct() {
+    local file="$HNC_TEST_DIR/data/templates.json" name
+    name=$(printf 'A-设备\001\005\011\012\013\015\020\036\037Z')
+    js tpl_set "$name" 5 4 3 2 1 || { test_fail "清理控制字符后未能保存模板"; return 1; }
+    js tpl_set 'A设备Z' 1 1 1 1 1 || { test_fail "未能保存第二份模板"; return 1; }
+    assert_json_valid "$file" &&
+        assert_contains "$(cat "$file")" '"A-设备Z"' &&
+        assert_contains "$(cat "$file")" '"A设备Z"' || return 1
+    js tpl_del "$name" || { test_fail "未能删除第一份模板"; return 1; }
+    assert_not_contains "$(cat "$file")" '"A-设备Z"' &&
+        assert_contains "$(cat "$file")" '"A设备Z"' || return 1
+    js tpl_del 'A设备Z' || { test_fail "未能删除第二份模板"; return 1; }
+}
+test_start "模板名只清除控制字符，连字符不同的两份模板可独立修改和删除"
+t_tpl_distinct && test_pass
+
 # v5.11 回归: 模板名含字面量 `\n`(反斜杠+n)。旧 hnc_json 经 awk -v 把它变成真换行:
 # tpl_set 被 guard 拒写后回落 legacy 写入成功, tpl_del 却在 hnc_json 里匹配不到 → rc=0 但删不掉。
 t_tpl_backslash_n() {
