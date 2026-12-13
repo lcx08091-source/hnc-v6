@@ -2843,6 +2843,20 @@ function v6HostRead(kind, force, params, request, apply) {
     var rows = kind === 'privacy' ? r.findings : kind === 'fw' ? r.uid_rules : r.apps;
     if (!Array.isArray(rows) || rows.some(function (x) { return !x || typeof x !== 'object'; }) ||
         (kind === 'fw' && !Array.isArray(r.blocked_domains))) throw new Error('返回的数据不完整');
+    if (kind === 'fw') {
+      var uids = Object.create(null);
+      var invalid = rows.some(function (x) {
+        if (!Number.isInteger(x.uid) || x.uid <= 0 || uids[x.uid] ||
+            !/^(allow|block_cleartext|block_cellular|block_all)$/.test(x.mode)) return true;
+        uids[x.uid] = true;
+        return x.block_targets != null && (!Array.isArray(x.block_targets) ||
+          x.block_targets.some(function (target) { return typeof target !== 'string' || !target.trim(); }));
+      });
+      if (invalid || r.blocked_domains.some(function (d) {
+        var domain = typeof d === 'string' ? d : d && (d.domain || d.host || d.value);
+        return typeof domain !== 'string' || !domain.trim();
+      })) throw new Error('本机规则的目标或模式无效，请核对配置');
+    }
     apply(r);
     host[kind + 'LoadedAt'] = Date.now();
     host[err] = '';
@@ -3118,11 +3132,14 @@ function v6FetchHostAppFlows() {
 }
 
 function v6HostAppSheetIpTargetsInnerHtml(uid, pkg, appName) {
+  var note = v6HostReadNote('fw');
+  if (note) return note;
+  var pending = V6.host.firewall.sync_dirty ? '<div class="note warn">已保存的规则仍待防火墙同步</div>' : '';
   var targets = v6HostUidBlockTargets(uid);
-  if (!targets.length) return '';
+  if (!targets.length) return pending;
   var cleanPkg = v6CleanHostRealPkg(pkg);
   var disp = v6HostEventAppLabel(appName, cleanPkg, uid);
-  return '<div style="margin:12px 0 4px">' +
+  return pending + '<div style="margin:12px 0 4px">' +
     '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">' +
       '<b style="font-size:12.5px;color:var(--text-2)">该应用已封目标 IP（' + targets.length + ' 项）</b>' +
       (targets.length > 1 ? '<button type="button" class="v6-mini-btn ok press" data-v6-act="host-uid-ip-clear" data-uid="' + uid + '" data-pkg="' + escapeHtml(cleanPkg) + '" data-name="' + escapeHtml(disp) + '">全部解封</button>' : '') +
@@ -3139,7 +3156,7 @@ function v6HostAppSheetIpTargetsInnerHtml(uid, pkg, appName) {
 function v6PaintHostAppSheetFwButtons() {
   var st = V6.host.appSheet;
   if (!st.open) return;
-  var curMode = v6HostUidMode(st.uid);
+  var curMode = V6.host.fwErr || !V6.host.fwLoadedAt ? '' : v6HostUidMode(st.uid);
   $$('#v6-host-fw-picker [data-fw-mode]').forEach(function (b) {
     var m = b.getAttribute('data-fw-mode');
     b.classList.toggle('on', m === curMode);
@@ -3157,13 +3174,13 @@ function v6OpenHostAppSheet(uid, pkg, appName, isSystem) {
   appName = v6HostEventAppLabel(appName, pkg, uid);
   v6PauseHostAppSheetTimer();
 
-  var curMode = v6HostUidMode(uid);
+  var curMode = V6.host.fwErr || !V6.host.fwLoadedAt ? '' : v6HostUidMode(uid);
   var isProt = v6IsHostAppProtected(uid, pkg);
   var disAttr = isProt ? ' disabled' : '';
 
   var html = '<h3>' + escapeHtml(appName) + '</h3>' +
     '<div class="sub mono">' + escapeHtml((pkg ? pkg + ' · ' : '') + 'UID ' + uid + (isSystem ? ' · 系统组件' : '')) + '</div>' +
-    '<div style="margin:10px 0 6px;font-size:12.5px;font-weight:700;color:var(--text-2)">本机联网四档管控（内核 UID 级即时生效）</div>' +
+    '<div style="margin:10px 0 6px;font-size:12.5px;font-weight:700;color:var(--text-2)">本机应用联网规则（按 UID）</div>' +
     (isProt ? '<div class="note warn" style="margin:0 0 8px">该组件属于 Android 核心系统、隔离沙盒或 Root / WebView 保护白名单，已锁定防断网自锁，仅支持查看连接</div>' : '') +
     '<div class="v6-fw-grid' + (isProt ? ' v6-dimmed' : '') + '" id="v6-host-fw-picker">' +
       '<button type="button" class="v6-fw-btn m-allow press' + (curMode === 'allow' ? ' on' : '') + '" data-v6-act="host-fw-set" data-fw-mode="allow" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(appName) + '"><b><span>正常放行</span></b><small>允许全部网络通信</small></button>' +
@@ -3189,333 +3206,234 @@ function v6OpenHostAppSheet(uid, pkg, appName, isSystem) {
   V6.host.appSheet.flows = [];
   V6.host.appSheet.loading = true;
   V6.host.appSheet.err = '';
-  if (!V6.host.fwLoadedAt && !V6.host.fwLoading) v6LoadHostFirewall(false);
+  if ((!V6.host.fwLoadedAt || V6.host.fwErr) && !V6.host.fwLoading) v6LoadHostFirewall(false);
   v6FetchHostAppFlows();
   v6StartHostAppSheetTimer();
 }
 
 /* ── 本机防火墙与自抓包写操作封装 ── */
-function v6SetHostUidFirewall(uid, rawMode, pkg, appName, triggerEl, fromUndo) {
-  uid = Math.round(num(uid, -1));
-  if (uid < 0) return Promise.resolve();
-  pkg = v6CleanHostRealPkg(pkg);
-  var wireMode = v6NormFwMode(rawMode);
-  if (wireMode !== 'allow' && v6IsHostAppProtected(uid, pkg)) {
-    toast('核心系统、隔离沙盒或管理器组件受安全保护，禁止拦截', 'warn');
-    return Promise.resolve();
-  }
-  var prevRule = V6.host.firewall.uid_map[String(uid)] || null;
-  var prevMode = prevRule ? v6NormFwMode(prevRule.mode) : v6HostUidMode(uid);
-  var existingTargets = (prevRule && Array.isArray(prevRule.block_targets)) ? prevRule.block_targets.slice() : [];
-  var hasBlockTargets = existingTargets.length > 0;
-  if (api && typeof api.bumpWriteGen === 'function') api.bumpWriteGen();
-  V6.mutUntil.hostFw = Date.now() + 1500;
-
-  if (wireMode === 'allow' && !hasBlockTargets) {
-    delete V6.host.firewall.uid_map[String(uid)];
-    V6.host.firewall.uid_rules = V6.host.firewall.uid_rules.filter(function (x) { return x.uid !== uid; });
-  } else {
-    var nextRule = {
-      uid: uid,
-      sdk_sandbox_uid: prevRule ? Math.round(num(prevRule.sdk_sandbox_uid, 0)) : 0,
-      pkg: pkg || (prevRule && prevRule.pkg) || '',
-      app_name: appName || (prevRule && prevRule.app_name) || '',
-      mode: wireMode,
-      block_targets: existingTargets,
-      updated_at: Math.round(Date.now() / 1000)
-    };
-    V6.host.firewall.uid_map[String(uid)] = nextRule;
-    var rest = V6.host.firewall.uid_rules.filter(function (x) { return x.uid !== uid; });
-    rest.unshift(nextRule);
-    V6.host.firewall.uid_rules = rest;
-  }
-  V6.host.firewall.uid_rule_count = V6.host.firewall.uid_rules.length;
-  v6SyncHostLeakEventsBlocked();
-  v6PaintHostAppSheetFwButtons();
-  v6RefreshNavBadges();
-  if (S.page === 'vector') {
-    if (V6.subtab === 'host') {
-      if (v6IsSheetShowing()) V6.host._deferTrafficPaint = true;
-      else v6RefreshActiveSubviewDom();
-    } else if (V6.subtab === 'privacy') {
-      v6RefreshActiveSubviewDom();
-    }
-  }
-
-  var keepIpRule = wireMode === 'allow' && hasBlockTargets;
-  var actName = (wireMode === 'allow' && !keepIpRule) ? 'self_firewall_remove' : 'self_firewall_set';
-  var actParams = (wireMode === 'allow' && !keepIpRule)
-    ? { uid: String(uid) }
-    : { uid: String(uid), mode: wireMode, pkg: pkg, app_name: appName || '' };
-  var dispApp = appName || pkg || ('UID ' + uid);
-
-  return busyWhile(triggerEl, api.action(actName, actParams)).then(function () {
-    v6LoadHostFirewall(true);
-    if (V6.host.mode === 'firewall') v6LoadHostPrivacy();
-    var okMsg = wireMode === 'allow'
-      ? ('已恢复放行：' + dispApp + (keepIpRule ? ('（保留 ' + existingTargets.length + ' 项单 IP 封禁）') : ''))
-      : ('已对「' + dispApp + '」设为' + v6FwModeZh(wireMode));
-    if (!fromUndo && prevMode !== wireMode && typeof undoToast === 'function') {
-      undoToast(okMsg, function () {
-        return v6SetHostUidFirewall(uid, prevMode, pkg, appName, null, true);
-      });
-    } else {
-      toast(okMsg);
-    }
-  }).catch(function (e) {
+// 本机规则先读当前配置，再提交最小改动并重新核对。失败时保留上次快照，避免把乐观值当成系统状态。
+function v6CommitHostFirewall(triggerEl, prepare, onError) {
+  var host = V6.host;
+  if (host.fwSaving) { toast('上一条本机规则仍在处理，请稍候', 'warn'); return Promise.resolve(false); }
+  host.fwSaving = true;
+  var op;
+  var done = function () {
+    host.fwSaving = false;
     V6.mutUntil.hostFw = 0;
-    v6LoadHostFirewall(true);
+    if (op && op.leak) v6LoadLeakGuard(true);
+    if (op && host.mode === 'firewall') v6LoadHostPrivacy();
+  };
+  var run = v6LoadHostFirewall(true).then(function (r) {
+    if (!r) throw new Error('无法核对当前本机规则，请刷新后重试');
+    op = prepare(host.firewall);
+    if (!op) return false;
+    V6.mutUntil.hostFw = Date.now() + 15000;
+    return op.send().then(function (result) {
+      if (!result || result.ok !== true || result.error) throw new Error(result && result.error || '规则提交未确认');
+      return v6LoadHostFirewall(true).then(function (actual) {
+        if (!actual || !op.matches(host.firewall)) {
+          toast('已提交请求，规则读回未确认，请刷新核对', 'warn');
+          return false;
+        }
+        if (actual.sync_dirty || (result.status && !/^(ok|applied|verified)$/.test(result.status))) {
+          toast('规则已保存，防火墙同步尚未确认', 'warn');
+          return false;
+        }
+        if (op.applied) op.applied();
+        if (op.undo && typeof undoToast === 'function') undoToast(op.message, op.undo);
+        else toast(op.message);
+        return true;
+      });
+    });
+  }).catch(function (e) {
+    // 超时或脚本失败时，落盘状态可能已改变。重新查询，绝不假设自动回滚。
+    return (op ? v6LoadHostFirewall(true) : Promise.resolve()).then(function () { throw e; });
+  });
+  return busyWhile(triggerEl, run).then(function (ok) { done(); return ok; }, function (e) {
+    done();
+    if (onError && onError(e)) return false;
     toast(errText(e), 'err');
+    return false;
+  });
+}
+
+function v6SetHostUidFirewall(uid, rawMode, pkg, appName, triggerEl, fromUndo) {
+  uid = Number(uid);
+  if (!Number.isInteger(uid) || uid < 0 || !/^(allow|block_cleartext|block_cellular|block_all)$/.test(rawMode)) {
+    toast('应用或联网模式无效', 'err'); return Promise.resolve(false);
+  }
+  pkg = v6CleanHostRealPkg(pkg);
+  if (rawMode !== 'allow' && v6IsHostAppProtected(uid, pkg)) {
+    toast('该系统或管理组件受保护', 'warn'); return Promise.resolve(false);
+  }
+  return v6CommitHostFirewall(triggerEl, function (fw) {
+    var previous = fw.uid_map[String(uid)];
+    if (previous && previous.pkg && pkg && previous.pkg !== pkg) throw new Error('应用归属已变化，请重新选择');
+    var prevMode = previous ? previous.mode : 'allow';
+    var targets = previous && previous.block_targets || [];
+    var params = { uid: String(uid), mode: rawMode, pkg: pkg, app_name: appName || '' };
+    return {
+      // 即使切回放行，也由后端保留其他入口写入的单 IP 限制。
+      send: function () { return api.action('self_firewall_set', params); },
+      matches: function (current) {
+        var rule = current.uid_map[String(uid)];
+        return (rule ? rule.mode : 'allow') === rawMode &&
+          targets.every(function (target) { return rule && rule.block_targets.indexOf(target) !== -1; });
+      },
+      message: '已保存「' + (appName || pkg || 'UID ' + uid) + '」' + v6FwModeZh(rawMode) +
+        (targets.length && rawMode === 'allow' ? ' · 保留单独的 IP 限制' : ''),
+      undo: !fromUndo && prevMode !== rawMode ? function () {
+        return v6SetHostUidFirewall(uid, prevMode, pkg, appName, null, true);
+      } : null
+    };
   });
 }
 
 function v6UnblockHostUidIp(uid, targetRaw, pkg, appName, triggerEl, fromUndo) {
-  uid = Math.round(num(uid, -1));
-  var tgt = String(targetRaw || '').trim();
-  if (uid <= 0 || !tgt) return Promise.resolve();
+  uid = Number(uid);
+  var target = String(targetRaw || '').trim();
+  if (!Number.isInteger(uid) || uid <= 0 || !target) return Promise.resolve(false);
   var cleanPkg = v6CleanHostRealPkg(pkg);
   var dispApp = v6HostEventAppLabel(appName, cleanPkg, uid);
-  var tgtLow = tgt.toLowerCase();
-  var pureIp = v6ExtractPureIp(tgt);
-  var pureLow = pureIp ? pureIp.toLowerCase() : '';
-  var curRule = V6.host.firewall.uid_map[String(uid)] || null;
-  var curMode = curRule ? v6NormFwMode(curRule.mode) : 'allow';
-  var prevTargets = (curRule && Array.isArray(curRule.block_targets)) ? curRule.block_targets.slice() : [];
-  var keptTargets = prevTargets.filter(function (x) {
-    return String(x || '').trim().toLowerCase() !== tgtLow;
-  });
-
-  if (api && typeof api.bumpWriteGen === 'function') api.bumpWriteGen();
-  V6.mutUntil.hostFw = Date.now() + 1500;
-  V6.mutUntil.lg = Date.now() + 1500;
-
-  if (V6.lg && V6.lg.blocked_set) {
-    delete V6.lg.blocked_set['uid:' + uid + '|' + tgtLow];
-    if (pureLow && keptTargets.every(function (x) { return v6ExtractPureIp(x).toLowerCase() !== pureLow; })) {
-      delete V6.lg.blocked_set['uid:' + uid + '|' + pureLow];
+  var isIp = v6ValidIp(target);
+  var changeIp = function (block) {
+    return api.post(V6_API.lgBlockDomain, {
+      action: block ? 'block' : 'unblock', target_scope: 'host', uid: uid, dst_host: target, mac: '',
+      pkg: cleanPkg, app_name: appName || '', force: false
+    }, { timeout: 9000 });
+  };
+  return v6CommitHostFirewall(triggerEl, function (fw) {
+    var rule = fw.uid_map[String(uid)];
+    if (!rule || rule.block_targets.indexOf(target) < 0 || (rule.pkg && cleanPkg && rule.pkg !== cleanPkg)) {
+      throw new Error('当前应用的 IP 规则已变化，请重新选择');
     }
-  }
-  if (curRule) {
-    curRule.block_targets = keptTargets;
-    if (curMode === 'allow' && keptTargets.length === 0) {
-      delete V6.host.firewall.uid_map[String(uid)];
-      V6.host.firewall.uid_rules = V6.host.firewall.uid_rules.filter(function (x) { return x.uid !== uid; });
-    }
-    V6.host.firewall.uid_rule_count = V6.host.firewall.uid_rules.length;
-  }
-  v6SyncHostLeakEventsBlocked();
-  v6PaintHostAppSheetFwButtons();
-  v6RefreshNavBadges();
-  if (S.page === 'vector') {
-    if (V6.subtab === 'host' && v6IsSheetShowing()) V6.host._deferTrafficPaint = true;
-    else v6RefreshActiveSubviewDom();
-  }
-
-  var reqPromise = v6ValidIp(tgt)
-    ? api.post(V6_API.lgBlockDomain, {
-        action: 'unblock',
-        target_scope: 'host',
-        uid: uid,
-        dst_host: tgt,
-        mac: '',
-        pkg: cleanPkg,
-        app_name: appName || '',
-        force: false
-      }, { timeout: 9000 })
-    : api.action('self_firewall_set', {
-        uid: String(uid),
-        mode: curMode,
-        pkg: cleanPkg,
-        app_name: appName || '',
-        block_targets: JSON.stringify(keptTargets)
-      });
-
-  return busyWhile(triggerEl, reqPromise).then(function () {
-    v6LoadHostFirewall(true);
-    v6LoadLeakGuard(true);
-    var msg = '已解除「' + dispApp + '」目标 IP 封禁：' + tgt;
-    if (!fromUndo && v6ValidIp(tgt) && typeof undoToast === 'function') {
-      undoToast(msg, function () {
-        return api.post(V6_API.lgBlockDomain, {
-          action: 'block',
-          target_scope: 'host',
-          uid: uid,
-          dst_host: tgt,
-          mac: '',
-          pkg: cleanPkg,
-          app_name: appName || '',
-          force: true
-        }, { timeout: 9000 }).then(function () {
-          v6LoadHostFirewall(true);
-          v6LoadLeakGuard(true);
-          toast('已恢复封禁「' + dispApp + '」目标 IP：' + tgt);
-        }).catch(function (err) { toast(errText(err), 'err'); });
-      });
-    } else {
-      toast(msg);
-    }
-  }).catch(function (e) {
-    V6.mutUntil.hostFw = 0;
-    V6.mutUntil.lg = 0;
-    v6LoadHostFirewall(true);
-    v6LoadLeakGuard(true);
-    toast(errText(e), 'err');
+    var kept = rule.block_targets.filter(function (x) { return x !== target; });
+    return {
+      send: function () {
+        return isIp ? changeIp(false) : api.action('self_firewall_set', {
+          uid: String(uid), mode: rule.mode, pkg: cleanPkg, app_name: appName || '', block_targets: JSON.stringify(kept)
+        });
+      },
+      matches: function (current) {
+        var next = current.uid_map[String(uid)];
+        var targets = next && next.block_targets || [];
+        return (next ? next.mode : 'allow') === rule.mode && targets.indexOf(target) < 0 &&
+          kept.every(function (t) { return targets.indexOf(t) >= 0; });
+      },
+      message: '已移除「' + dispApp + '」的 IP 规则 · ' + target,
+      leak: true,
+      undo: !fromUndo && isIp ? function () {
+        return v6CommitHostFirewall(null, function (current) {
+          var prev = current.uid_map[String(uid)];
+          if (prev && prev.pkg && cleanPkg && prev.pkg !== cleanPkg) throw new Error('应用归属已变化，请重新选择');
+          return {
+            send: function () { return changeIp(true); },
+            matches: function (active) {
+              var next = active.uid_map[String(uid)];
+              return next && next.block_targets.indexOf(target) >= 0;
+            },
+            message: '已恢复「' + dispApp + '」的 IP 规则 · ' + target,
+            leak: true
+          };
+        });
+      } : null
+    };
   });
 }
 
 function v6ClearHostUidIps(uid, pkg, appName, triggerEl) {
-  uid = Math.round(num(uid, -1));
-  if (uid <= 0) return Promise.resolve();
+  uid = Number(uid);
+  if (!Number.isInteger(uid) || uid <= 0) return Promise.resolve(false);
   var cleanPkg = v6CleanHostRealPkg(pkg);
-  var dispApp = v6HostEventAppLabel(appName, cleanPkg, uid);
-  var curRule = V6.host.firewall.uid_map[String(uid)] || null;
-  var curMode = curRule ? v6NormFwMode(curRule.mode) : 'allow';
-  var prevTargets = (curRule && Array.isArray(curRule.block_targets)) ? curRule.block_targets.slice() : [];
-  if (!prevTargets.length) return Promise.resolve();
-
-  if (api && typeof api.bumpWriteGen === 'function') api.bumpWriteGen();
-  V6.mutUntil.hostFw = Date.now() + 1500;
-
-  if (V6.lg && V6.lg.blocked_set) {
-    Object.keys(V6.lg.blocked_set).forEach(function (k) {
-      if (k.indexOf('uid:' + uid + '|') === 0) delete V6.lg.blocked_set[k];
-    });
-  }
-  if (curMode === 'allow') {
-    delete V6.host.firewall.uid_map[String(uid)];
-    V6.host.firewall.uid_rules = V6.host.firewall.uid_rules.filter(function (x) { return x.uid !== uid; });
-  } else if (curRule) {
-    curRule.block_targets = [];
-  }
-  V6.host.firewall.uid_rule_count = V6.host.firewall.uid_rules.length;
-  v6SyncHostLeakEventsBlocked();
-  v6PaintHostAppSheetFwButtons();
-  v6RefreshNavBadges();
-  if (S.page === 'vector') {
-    if (V6.subtab === 'host' && v6IsSheetShowing()) V6.host._deferTrafficPaint = true;
-    else v6RefreshActiveSubviewDom();
-  }
-
-  var actPromise = curMode === 'allow'
-    ? api.action('self_firewall_remove', { uid: String(uid) })
-    : api.action('self_firewall_set', { uid: String(uid), mode: curMode, pkg: cleanPkg, app_name: appName || '', block_targets: '[]' });
-
-  return busyWhile(triggerEl, actPromise).then(function () {
-    v6LoadHostFirewall(true);
-    v6LoadLeakGuard(true);
-    toast('已清空「' + dispApp + '」全部 ' + prevTargets.length + ' 项单 IP 封禁');
-  }).catch(function (e) {
-    V6.mutUntil.hostFw = 0;
-    v6LoadHostFirewall(true);
-    toast(errText(e), 'err');
+  var previous = (V6.host.firewall.uid_map[String(uid)] || {}).block_targets || [];
+  return v6CommitHostFirewall(triggerEl, function (fw) {
+    var rule = fw.uid_map[String(uid)];
+    if (!rule || !previous.length || rule.block_targets.length !== previous.length ||
+        previous.some(function (t) { return rule.block_targets.indexOf(t) < 0; }) ||
+        (rule.pkg && cleanPkg && rule.pkg !== cleanPkg)) throw new Error('该应用的 IP 规则已变化，请重新核对');
+    return {
+      send: function () {
+        return api.action('self_firewall_set', { uid: String(uid), mode: rule.mode, pkg: cleanPkg,
+          app_name: appName || '', block_targets: '[]' });
+      },
+      matches: function (current) {
+        var next = current.uid_map[String(uid)];
+        return (next ? next.mode : 'allow') === rule.mode && (!next || !next.block_targets.length);
+      },
+      message: '已清除「' + v6HostEventAppLabel(appName, cleanPkg, uid) + '」的 ' + previous.length + ' 项 IP 规则',
+      leak: true
+    };
   });
 }
 
 function v6BlockHostDomain(domainRaw, triggerEl, opts) {
   opts = opts || {};
-  var dom = String(domainRaw || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  var dom = String(domainRaw || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/\.$/, '');
   if (!dom || dom.indexOf('.') < 0) {
     toast('请输入有效的目标域名', 'warn');
-    return Promise.resolve();
+    return Promise.resolve(false);
   }
   var params = { domain: dom };
   if (opts.force) params.force = 'true';
-  if (api && typeof api.bumpWriteGen === 'function') api.bumpWriteGen();
-  V6.mutUntil.hostFw = Date.now() + 1500;
-
-  return busyWhile(triggerEl, api.action('self_dns_block', params)).then(function () {
-    if (!V6.host.firewall.blocked_set[dom]) {
-      V6.host.firewall.blocked_set[dom] = 1;
-      V6.host.firewall.blocked_domains.unshift(dom);
-      V6.host.firewall.blocked_domain_count = V6.host.firewall.blocked_domains.length;
+  return v6CommitHostFirewall(triggerEl, function (fw) {
+    if (fw.blocked_set[dom]) { toast('该域名已有规则'); return null; }
+    return {
+      send: function () { return api.action('self_dns_block', params); },
+      matches: function (current) { return !!current.blocked_set[dom]; },
+      message: '已保存本机域名规则 · ' + dom,
+      applied: function () {
+        var inp = document.getElementById('v6-host-dom-inp');
+        if (inp && inp.value === domainRaw) inp.value = '';
+      },
+      undo: opts.fromUndo ? null : function () { return v6UnblockHostDomain(dom, null, true); }
+    };
+  }, function (e) {
+    var msg = errText(e);
+    if (/hard_block|核心公共|禁止封禁/i.test(msg)) {
+      toast('该域名属于系统联网检测核心域，禁止拦截以免断网', 'warn');
+      return true;
     }
-    v6SyncHostLeakEventsBlocked();
-    var inp = document.getElementById('v6-host-dom-inp');
-    if (inp) inp.value = '';
-    v6RefreshNavBadges();
-    v6LoadHostFirewall(true);
-    if (V6.host.mode === 'firewall') v6LoadHostPrivacy();
-    var msg = '已在本机拦截域名：' + dom;
-    if (!opts.fromUndo && typeof undoToast === 'function') {
-      undoToast(msg, function () { return v6UnblockHostDomain(dom, null, true); });
-    } else {
-      toast(msg);
-    }
-  }).catch(function (e) {
-    V6.mutUntil.hostFw = 0;
-    var errMsg = errText(e);
-    if ((e && e.status === 409) || /guard_warn_confirm|共享|公共/i.test(errMsg)) {
-      if (/hard_block|核心公共|禁止封禁/i.test(errMsg)) {
-        toast('该域名属于系统联网检测核心域，禁止拦截以免断网', 'warn');
-        return;
-      }
-      confirmSheet(
-        '确认强制拦截共享底座域名？',
-        '<b class="mono">' + escapeHtml(dom) + '</b> 涉及多款应用共用的公共 CDN 或云底座，拦截后可能影响同节点正常服务，确定继续吗？',
-        '强制拦截'
-      ).then(function (ok) {
+    if (opts.force || !(/guard_warn_confirm|共享|公共/i.test(msg) || e.status === 409)) return false;
+    confirmSheet('确认拦截共享域名？', '<b class="mono">' + escapeHtml(dom) +
+      '</b> 可能被多款应用共用，拦截后可能影响其他应用联网。', '确认拦截').then(function (ok) {
         if (ok) v6BlockHostDomain(dom, triggerEl, { force: true, fromUndo: opts.fromUndo });
       });
-      return;
-    }
-    toast(errMsg, 'err');
+    return true;
   });
 }
 
 function v6UnblockHostDomain(domainRaw, triggerEl, fromUndo) {
   var dom = String(domainRaw || '').trim().toLowerCase();
-  if (!dom) return Promise.resolve();
-  if (api && typeof api.bumpWriteGen === 'function') api.bumpWriteGen();
-  V6.mutUntil.hostFw = Date.now() + 1500;
-  delete V6.host.firewall.blocked_set[dom];
-  V6.host.firewall.blocked_domains = V6.host.firewall.blocked_domains.filter(function (x) { return x !== dom; });
-  V6.host.firewall.blocked_domain_count = V6.host.firewall.blocked_domains.length;
-  v6SyncHostLeakEventsBlocked();
-  v6RefreshNavBadges();
-  if (S.page === 'vector' && (V6.subtab === 'host' || V6.subtab === 'privacy')) v6RefreshActiveSubviewDom();
-
-  return busyWhile(triggerEl, api.action('self_dns_unblock', { domain: dom })).then(function () {
-    v6LoadHostFirewall(true);
-    var msg = '已解除本机域名拦截：' + dom;
-    if (!fromUndo && typeof undoToast === 'function') {
-      undoToast(msg, function () { return v6BlockHostDomain(dom, null, { force: true, fromUndo: true }); });
-    } else {
-      toast(msg);
-    }
-  }).catch(function (e) {
-    V6.mutUntil.hostFw = 0;
-    v6LoadHostFirewall(true);
-    toast(errText(e), 'err');
+  if (!dom) return Promise.resolve(false);
+  return v6CommitHostFirewall(triggerEl, function (fw) {
+    if (!fw.blocked_set[dom]) throw new Error('域名规则已变化，请刷新后核对');
+    return {
+      send: function () { return api.action('self_dns_unblock', { domain: dom }); },
+      matches: function (current) { return !current.blocked_set[dom]; },
+      message: '已移除本机域名规则 · ' + dom,
+      undo: fromUndo ? null : function () { return v6BlockHostDomain(dom, null, { fromUndo: true }); }
+    };
   });
 }
 
 function v6ClearHostFirewall(btn) {
-  var tot = num(V6.host.firewall.uid_rule_count, 0) + num(V6.host.firewall.blocked_domain_count, 0);
-  if (tot <= 0) { toast('当前没有生效中的本机管控规则'); return; }
-  confirmSheet('清空全部本机管控规则？', '将立即解除全部 ' + tot + ' 条本机应用禁网规则与本机域名黑名单，恢复所有应用正常联网。', '全部清空').then(function (ok) {
-    if (!ok) return;
-    if (api && typeof api.bumpWriteGen === 'function') api.bumpWriteGen();
-    V6.mutUntil.hostFw = Date.now() + 1500;
-    busyWhile(btn, api.action('self_firewall_clear', {})).then(function () {
-      V6.host.firewall.uid_rules = [];
-      V6.host.firewall.uid_map = {};
-      V6.host.firewall.blocked_domains = [];
-      V6.host.firewall.blocked_set = {};
-      V6.host.firewall.uid_rule_count = 0;
-      V6.host.firewall.blocked_domain_count = 0;
-      if (V6.lg && V6.lg.blocked_set) {
-        Object.keys(V6.lg.blocked_set).forEach(function (k) {
-          if (k.indexOf('uid:') === 0) delete V6.lg.blocked_set[k];
-        });
+  var fw = V6.host.firewall;
+  var tot = fw.uid_rules.length + fw.blocked_domains.length;
+  if (!tot || V6.host.fwErr || !V6.host.fwLoadedAt) { toast('请先刷新并核对本机规则', 'warn'); return; }
+  var before = JSON.stringify([fw.uid_rules, fw.blocked_domains]);
+  return confirmSheet('清空全部本机管控规则？', '将删除 ' + tot + ' 条本机应用和域名规则，保留热点设备规则。', '清空规则').then(function (ok) {
+    if (!ok) return false;
+    return v6CommitHostFirewall(btn, function (current) {
+      if (JSON.stringify([current.uid_rules, current.blocked_domains]) !== before) {
+        throw new Error('规则列表已变化，未清空，请重新核对');
       }
-      v6SyncHostLeakEventsBlocked();
-      v6RefreshNavBadges();
-      v6RefreshActiveSubviewDom();
-      toast('已清空全部本机防火墙与域名规则');
-    }).catch(function (e) {
-      V6.mutUntil.hostFw = 0;
-      v6LoadHostFirewall(true);
-      toast(errText(e), 'err');
+      return {
+        send: function () { return api.action('self_firewall_clear', {}); },
+        matches: function (next) { return !next.uid_rules.length && !next.blocked_domains.length; },
+        message: '已清空本机应用与域名规则',
+        leak: true
+      };
     });
   });
 }
@@ -3767,7 +3685,7 @@ function v6RenderHostFirewallModeHtml() {
       var rPort = f.remote_port != null ? f.remote_port : (f.dport != null ? f.dport : '');
       var targetStr = f.domain ? v6FmtHostPort(f.domain, rPort) : v6FmtHostPort(rIp, rPort);
       var isProt = v6IsHostAppProtected(uid, pkg);
-      var curMode = v6HostUidMode(uid);
+      var curMode = V6.host.fwErr || !V6.host.fwLoadedAt ? '' : v6HostUidMode(uid);
       var domBlocked = !!(f.domain && fw.blocked_set[String(f.domain).toLowerCase()]);
       var isBgState = (f.app_state === 'background' || f.app_state === 'bg' || f.current_state === 'background');
       var pvfKey = uid + '|' + rType + '|' + targetStr;
@@ -3780,12 +3698,12 @@ function v6RenderHostFirewallModeHtml() {
           '<div class="v6-flow-s">' + escapeHtml(targetStr + (f.detail ? (' · ' + f.detail) : '')) + '</div>' +
         '</div>' +
         '<div style="display:inline-flex;gap:6px;flex-wrap:wrap">' +
-          (!isProt && isHttpClear && curMode !== 'block_cleartext' && curMode !== 'block_all'
+          (!fwNote && !isProt && isHttpClear && curMode !== 'block_cleartext' && curMode !== 'block_all'
             ? '<button type="button" class="v6-mini-btn pri press" data-v6-act="host-fw-set" data-fw-mode="block_cleartext" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(appNm) + '">仅禁明文</button>'
             : '') +
-          (f.domain
+          (!fwNote && f.domain
             ? (domBlocked
-              ? '<span class="v6-mono-badge b-ok">域名已拦截</span>'
+              ? '<span class="v6-mono-badge b-acc">已有域名规则</span>'
               : '<button type="button" class="v6-mini-btn warn press" data-v6-act="host-dns-block" data-domain="' + escapeHtml(f.domain) + '">拦截域名</button>')
             : '') +
           '<button type="button" class="v6-mini-btn press" data-v6-act="host-app-open" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(appNm) + '" data-sys="' + (f.is_system ? '1' : '0') + '">管控</button>' +
@@ -6336,7 +6254,7 @@ function v6BindEvents() {
       case 'host-fw-set':
         v6SetHostUidFirewall(
           num(actEl.getAttribute('data-uid'), -1),
-          actEl.getAttribute('data-fw-mode') || 'allow',
+          actEl.getAttribute('data-fw-mode'),
           actEl.getAttribute('data-pkg') || '',
           actEl.getAttribute('data-name') || '',
           actEl,
