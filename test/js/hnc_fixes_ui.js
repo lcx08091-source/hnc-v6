@@ -760,7 +760,7 @@ cases['snapshot-read-order'] = async function () {
   const api = { writeGen: 0, writeInFlight: 0, get: path => new Promise((resolve, reject) => requests.push({ path, resolve, reject })) };
   const h = loadSafe(js('core'), [
     'statusReader', 'deviceSnapshotError', 'num', 'isMac', 'applyDevices', 'loadDevices', 'applyLive', 'loadLive', 'loadLiveAndDevices',
-    'patchVectorDevicesInPlace', 'computeVecDevSig', 'noteCoreSnap', 'applyVectorSyncPayload', 'loadVectorSync'
+    'patchVectorDevicesInPlace', 'computeVecDevSig', 'noteCoreSnap', 'configSnapshotValid', 'applyVectorSyncPayload', 'loadVectorSync'
   ], {
     S, api, statusReadSeq: 0, deviceRead: null, V6_SYNC_PATH: '/api/vector_sync',
     cleanVer: x => x || '', mapDevice: d => ({ ...d, name: '终端', down: d.down_mbps || 0, blocked: d.status === 'blocked' })
@@ -1459,6 +1459,43 @@ cases['host-firewall-owned-changes'] = async function () {
   confirm = () => { blocked.push('late.example'); return true; };
   await h.v6ClearHostFirewall(null);
   assert(posts.length === n && messages.at(-1)[0].includes('已变化'), '清空确认后若规则已变，不得清空新增项');
+};
+
+cases['settings-read-recovery'] = async function () {
+  const S = { devices: [], hotspot: {}, spark: [], cfg: {} }, requests = [];
+  const api = { writeGen: 0, writeInFlight: 0, get: path => new Promise((resolve, reject) => requests.push({ path, resolve, reject })) };
+  const h = loadSafe(js('core'), [
+    'statusReader', 'errText', 'configSnapshotValid', 'readSettingsSnapshot', 'loadConfig', 'loadAlertConfig', 'num', 'applyLive', 'noteCoreSnap', 'applyVectorSyncPayload'
+  ], { S, api, statusReadSeq: 0, cleanVer: x => x || '' });
+  const c = { remote_enabled: true, hotspot_autostart: false, whitelist_mode: false, global_shaper_enabled: false };
+  const a = { enabled:true, unknown_device:{enabled:false}, anomaly_traffic:{enabled:false}, monthly_quota:{enabled:true} };
+  for (const [load, key, good, field] of [[h.loadConfig,'cfg',c,'remote_enabled'],[h.loadAlertConfig,'alertCfg',a,'enabled']]) {
+    const old = { ...good, [field]:false };
+    let first = load(), next = load();
+    let [r1, r2] = requests.splice(0);
+    r2.resolve(good); await next; r1.resolve(old); await first;
+    assert(S[key][field] && !S[key+'Error'], '重叠刷新必须保留最新已接收值 ' + key);
+    first = load(); api.writeGen+=2; next = load();
+    [r1, r2] = requests.splice(0);
+    r2.resolve(good); await next; r1.reject(new Error('旧错误')); await first;
+    assert(S[key][field] && !S[key+'Error'], '跨写入的旧失败不能覆盖新状态 ' + key);
+    first = load(); next = load();
+    [r1, r2] = requests.splice(0);
+    r2.reject(new Error('配置不可读')); await next.catch(()=>{}); r1.resolve(old); await first;
+    assert(S[key][field] && S[key+'Error'].includes('配置不可读'), '读取不可用保留缓存和错误，旧成功不能消除提示 ' + key);
+    first = load(); requests.shift().resolve({}); await first.catch(()=>{});
+    assert(S[key][field] && S[key+'Error'].includes('不完整'), '空正文不代表全部关闭 ' + key);
+    next = load(); requests.shift().resolve(old); await next;
+    assert(S[key][field] === false && !S[key+'Error'], '有效复读恢复控制 ' + key);
+  }
+  const oldSync = h.statusReader(), fresh = h.loadConfig();
+  requests.shift().resolve(c); await fresh;
+  h.applyVectorSyncPayload({config:{ ...c, remote_enabled:false }},oldSync);
+  assert(S.cfg.remote_enabled, '旧聚合请求不得覆盖设置页复读');
+  const oldCfg = h.loadConfig();
+  h.applyVectorSyncPayload({config:{ ...c, remote_enabled:false }},h.statusReader());
+  requests.shift().resolve(c); await oldCfg;
+  assert(!S.cfg.remote_enabled, '旧设置页请求不得覆盖新聚合响应');
 };
 
 async function main() {

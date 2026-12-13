@@ -1035,7 +1035,7 @@ function renderDevices(anim1) {
     '<div class="glass gops' + (S.open.gops ? ' open' : '') + '" id="gops"><button class="card-h" data-act="fold" data-key="gops">' + gi('orange', 'bolt') +
       '<span class="tx"><div class="t">全局操作</div><div class="s">白名单 · 刷新 · 暂时撤销 · 清理 · 释放</div></span>' + ico('chev', 'chev') + '</button>' +
       '<div class="fold"><div><div class="fold-in rows">' +
-        '<div class="row">' + gi('green', 'home') + '<span class="tx"><div class="t">白名单模式</div><div class="s">仅允许白名单内的设备联网（在设备卡里把设备加入白名单）</div></span>' + toggle(S.cfg.whitelist_mode === true, 'data-act="wl-mode" aria-label="白名单模式"') + '</div>' +
+        '<div class="row">' + gi('green', 'home') + '<span class="tx"><div class="t">白名单模式</div><div class="s">仅允许白名单内的设备联网（在设备卡里把设备加入白名单）</div></span>' + (S.cfgError || typeof S.cfg.whitelist_mode !== 'boolean' ? '<button class="linkish" data-act="cfg-retry">状态未确认 · 重读</button>' : toggle(S.cfg.whitelist_mode === true, 'data-act="wl-mode" aria-label="白名单模式"')) + '</div>' +
         '<button class="row" data-act="refresh">' + gi('blue', 'refresh') + '<span class="tx"><div class="t">刷新设备列表</div><div class="s">重新扫描热点连接设备</div></span><span class="hint-a">刷新</span></button>' +
         '<button class="row" data-act="clear-all">' + gi('orange', 'trash') + '<span class="tx"><div class="t">暂时撤销运行中的规则</div><div class="s">保留配置，10 分钟后可自动恢复</div></span><span class="hint-a warn">撤销</span></button>' +
         '<button class="row" data-act="clean-offline">' + gi('orange', 'trash') + '<span class="tx"><div class="t">清理离线设备</div><div class="s">移除 devices.json 中所有离线设备</div></span><span class="hint-a warn">清理</span></button>' +

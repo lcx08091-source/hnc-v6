@@ -11,7 +11,7 @@ const origin = 'http://localhost';
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
   try {
-    const page = await browser.newPage({ viewport: {width: 390, height: 844}, reducedMotion: 'reduce' });
+    const page = await browser.newPage({ viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true, reducedMotion: 'reduce' });
     const errors = [];
     page.setDefaultTimeout(10000);
     page.on('pageerror', err => errors.push(err.message));
@@ -44,6 +44,20 @@ async function main() {
           out = JSON.stringify({state, ok: !code, paused: state !== 'running', error: code ? '暂停未完成' : ''});
         } else if (cmd.includes('/bin/hnc_update_channel.sh')) {
           const action = cmd.split(' ').pop();
+          if (action !== 'status' && window.delayChannel) {
+            window.completeChannel = () => {
+              localStorage.managerChannel = action;
+              window[callback](0, JSON.stringify({ok:true, available:true, channel:action}), '');
+            };
+            window.delayChannel = false;
+            return;
+          }
+          if (action !== 'status' && window.lostChannelReply) {
+            window.lostChannelReply = false;
+            localStorage.managerChannel = action;
+            window[callback](-1, '', 'timeout');
+            return;
+          }
           if (action !== 'status') localStorage.managerChannel = action;
           out = JSON.stringify({ok:true, available:true, channel:localStorage.managerChannel || 'stable'});
         } else if (cmd.includes('/api/module_update')) {
@@ -111,12 +125,27 @@ async function main() {
     await page.click('#upd-check');
     await page.locator('#upd-result').filter({hasText:'预发布'}).waitFor();
     assert.equal(await page.evaluate(() => localStorage.managerChannel),undefined);
-    await page.click('#upd-apply');
+    await page.evaluate(() => { window.delayChannel = true; });
+    await page.tap('#upd-apply');
+    await page.waitForFunction(() => !!window.completeChannel);
+    await page.locator('#sheet [data-close]').first().tap();
+    await page.locator('#sheet.show').waitFor({state:'hidden'});
+    await updates.tap();
+    await page.locator('#upd-manager').filter({hasText:'正在更新'}).waitFor();
+    assert.equal(await page.locator('#upd-apply').isVisible(),false);
+    await page.evaluate(() => window.completeChannel());
     await page.locator('#upd-manager').filter({hasText:'Dev'}).waitFor();
+    assert.equal(await page.locator('#upd-apply').isVisible(),false);
     assert.equal(await page.evaluate(() => localStorage.managerChannel),'dev');
-    await page.click('#upd-stable');
-    await page.click('#upd-apply');
+    await page.tap('#upd-stable');
+    await page.evaluate(() => { window.lostChannelReply = true; });
+    await page.tap('#upd-apply');
+    await page.locator('#upd-manager').filter({hasText:'未确认'}).waitFor();
+    assert.match(await page.locator('#upd-apply').textContent(),/重新读取/);
+    await page.tap('#upd-apply');
     await page.locator('#upd-manager').filter({hasText:'稳定版'}).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.commands.filter(s => s.includes('/bin/hnc_update_channel.sh')).map(s => s.split(' ').pop())),
+      ['status','dev','status','stable','status']);
     assert.equal(await page.evaluate(() => localStorage.managerChannel),'stable');
     await page.goto(origin + '/index.html?browser');
     await openSettings();
