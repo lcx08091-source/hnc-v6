@@ -1893,17 +1893,16 @@ func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error
 			}
 		}
 	case "self_firewall.json":
-		var sfDoc struct {
-			Version        int                   `json:"version"`
-			UpdatedAt      int64                 `json:"updated_at"`
-			UIDRules       []SelfFirewallUIDRule `json:"uid_rules"`
-			BlockedDomains json.RawMessage       `json:"blocked_domains"`
-		}
-		if err := json.Unmarshal(canon, &sfDoc); err != nil {
+		sfDoc, err := decodeSelfFirewallConfig(canon)
+		if err != nil {
 			return fmt.Errorf("self_firewall.json: %w", err)
 		}
-		if len(sfDoc.UIDRules) > selfFirewallMaxUIDRules {
-			return fmt.Errorf("self_firewall.json: uid_rules exceeds %d max items", selfFirewallMaxUIDRules)
+		var pkgs selfFirewallPackages
+		if len(sfDoc.UIDRules) > 0 {
+			pkgs, err = readSelfFirewallPackages("", hncDir)
+			if err != nil {
+				return fmt.Errorf("self_firewall.json: %w", err)
+			}
 		}
 		for _, r := range sfDoc.UIDRules {
 			if r.UID < selfFirewallMinAppUID || r.UID > selfFirewallMaxAppUID || isProtectedSelfFirewallSystemUID(r.UID) {
@@ -1916,7 +1915,7 @@ func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error
 			if isProtectedSelfFirewallPkg(pkg) {
 				return fmt.Errorf("self_firewall.json: protected package %q cannot be blocked", r.Pkg)
 			}
-			for _, resolvedPkg := range lookupPackagesByUIDFromPath("", r.UID) {
+			for _, resolvedPkg := range pkgs.byUID(r.UID) {
 				if isProtectedSelfFirewallPkg(resolvedPkg) {
 					return fmt.Errorf("self_firewall.json: uid %d belongs to protected package %q", r.UID, resolvedPkg)
 				}
@@ -1931,31 +1930,10 @@ func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error
 				}
 			}
 		}
-		if trimmedBD := bytes.TrimSpace(sfDoc.BlockedDomains); len(trimmedBD) > 0 && !bytes.Equal(trimmedBD, []byte("null")) {
-			var domList []string
-			if err := json.Unmarshal(trimmedBD, &domList); err != nil {
-				var objList []struct {
-					Domain string `json:"domain"`
-				}
-				if err2 := json.Unmarshal(trimmedBD, &objList); err2 != nil {
-					return fmt.Errorf("self_firewall.json: invalid blocked_domains: %w", err)
-				}
-				domList = make([]string, 0, len(objList))
-				for _, item := range objList {
-					domList = append(domList, item.Domain)
-				}
-			}
-			if len(domList) > selfFirewallMaxDomains {
-				return fmt.Errorf("self_firewall.json: blocked_domains exceeds %d max items", selfFirewallMaxDomains)
-			}
-			for _, rawDom := range domList {
-				nd, err := normalizeSelfDNSBlockDomain(rawDom)
-				if err != nil {
-					return fmt.Errorf("self_firewall.json: invalid blocked domain %q: %w", rawDom, err)
-				}
-				if dec := evaluateLeakBlockDomainGuard("", nd); dec.Level == leakGuardLevelHardBlock {
-					return fmt.Errorf("self_firewall.json: core public domain %q cannot be blocked (%s)", nd, dec.Vendor)
-				}
+		for _, rawDom := range sfDoc.BlockedDomains {
+			nd, _ := normalizeSelfDNSBlockDomain(rawDom)
+			if dec := evaluateLeakBlockDomainGuard("", nd); dec.Level == leakGuardLevelHardBlock {
+				return fmt.Errorf("self_firewall.json: core public domain %q cannot be blocked (%s)", nd, dec.Vendor)
 			}
 		}
 	}
@@ -2311,7 +2289,18 @@ func restoreBackupFiles(hncDir string, canonMap map[string][]byte, reload bool, 
 	if notifyErr != nil {
 		notifyErr = fmt.Errorf("%w: %w", errBackupWatchdog, notifyErr)
 	}
-	return restored, errors.Join(notifyErr, filters.apply(primary))
+	filterErr := filters.apply(primary)
+	if effectiveMap["self_firewall.json"] != nil && primary != nil {
+		if v, ok := v6Registry.Load(primary); ok {
+			if st, ok := v.(*v6ServerState); ok && st != nil && st.selfFirewall.IsSyncDirty() {
+				var prior filterRestoreWarnings
+				if filterErr == nil || errors.As(filterErr, &prior) {
+					filterErr = append(prior, "本机防火墙配置已恢复，重载或执行失败，请核对同步状态")
+				}
+			}
+		}
+	}
+	return restored, errors.Join(notifyErr, filterErr)
 }
 
 func isEmptyBackupSensitiveValue(v any) bool {
