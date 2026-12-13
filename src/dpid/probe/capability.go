@@ -55,16 +55,18 @@ type Options struct {
 
 func Run(opt Options) Result {
 	r := Result{
-		Timestamp:     time.Now().Unix(),
-		Kernel:        readKernel(),
-		TLSReassembly: false,
+		Timestamp: time.Now().Unix(),
+		Kernel:    readKernel(),
+		// capture.parseTCP 在 443 端口调用 tlsAsm.handleSegment。
+		// 此字段表示已编入的解析能力，不代表本次采样实际发生过重组。
+		TLSReassembly: true,
 	}
 
 	// BUG-013: 真实 IPv6 捕获探测(不再硬编码 false)
 	// 先做系统级探测,后面 AP iface 确定后再做接口级确认
 	r.IPv6Capture = detectIPv6Capture()
 
-	if err := probeAFPacket(); err == nil {
+	if err := CheckAFPacket(); err == nil {
 		r.AFPacketAvailable = true
 	} else {
 		r.AFPacketError = err.Error()
@@ -126,7 +128,8 @@ func Run(opt Options) Result {
 	return r
 }
 
-func probeAFPacket() error {
+// CheckAFPacket 仅以协议 0 检查建套接字能力，不绑定接口、不接收数据。
+func CheckAFPacket() error {
 	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return err
