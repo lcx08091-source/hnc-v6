@@ -10,13 +10,32 @@ STAGE="$HNC_DIR/.hnc-sync-v1"
 NATIVE_BINS="hotspotd hnc_ipc hnc_tc_ingress mdns_resolve hnc_dpid hnc_watchdog hnc_launcher fork_probe hnc_clsact_ctl"
 COUNT=0
 
-case "$MODE" in sync|perms|recover) ;; *) echo "usage: $0 sync|perms|recover <MODDIR> <HNC_DIR>" >&2; exit 2 ;; esac
+case "$MODE" in sync|perms|recover|boot-check) ;; *) echo "usage: $0 sync|perms|recover|boot-check <MODDIR> <HNC_DIR>" >&2; exit 2 ;; esac
 case "$MODDIR:$HNC_DIR" in /*:/*) ;; *) exit 2 ;; esac
 [ "$MODDIR" != / ] && [ "$HNC_DIR" != / ] && [ "$MODDIR" != "$HNC_DIR" ] || exit 2
 
 _dir() { [ ! -L "$1" ] && [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ]; }
 _regular() { [ ! -L "$1" ] && [ -f "$1" ] && [ -r "$1" ]; }
 _absent() { [ ! -L "$1" ] && [ ! -e "$1" ]; }
+# 两个启动器在首次 mkdir/chmod、追加日志和读取配置之前检查。损坏的
+# 目录、悬空链接与管道均不能交给 shell 重定向或阻塞式 cat/grep。
+if [ "$MODE" = boot-check ]; then
+    for _bd in "$HNC_DIR" "$HNC_DIR/data" "$RUN" "$HNC_DIR/logs" "$HNC_DIR/bin" "$HNC_DIR/etc" \
+               "$HNC_DIR/data/self_studio" "$HNC_DIR/data/.json_backups" "$HNC_DIR/etc/dpi_rules.d"; do
+        _absent "$_bd" || _dir "$_bd" || { echo "boot: unsafe directory $_bd" >&2; exit 74; }
+    done
+    for _bf in "$HNC_DIR/data/rules.json" "$HNC_DIR/data/config.json" "$HNC_DIR/data/hnc.boot_id" \
+               "$HNC_DIR/data/orig_tether_offload_disabled" "$HNC_DIR/data/self_firewall.json" \
+               "$HNC_DIR/etc/dpi_config.json" "$HNC_DIR/etc/entity_db.json" "$HNC_DIR/etc/auto_expand_blocklist.json" \
+               "$HNC_DIR/etc/dpi_ja4_fingerprints.json" "$HNC_DIR"/etc/*.json.bak-* \
+               "$RUN"/orig_tether_offload_disabled "$RUN"/config_json_mtime "$RUN"/local_admin.secret \
+               "$RUN"/hnc_state "$RUN"/tmpfs_unavailable "$RUN"/dpid_launcher.choice "$RUN"/dpid_launcher.choice.tmp \
+               "$RUN"/root_env.json "$RUN"/webui_url "$RUN"/httpd.lock "$RUN"/.json_fd "$RUN"/*.pid \
+               "$HNC_DIR"/logs/*.log; do
+        _absent "$_bf" || _regular "$_bf" || { echo "boot: unsafe file $_bf" >&2; exit 74; }
+    done
+    exit 0
+fi
 _ensure_dir() {
     _absent "$1" && mkdir -m "$2" "$1" 2>/dev/null
     _dir "$1"

@@ -20,6 +20,7 @@ check_pause() {
 }
 check_pause
 
+sh "$MODDIR/bin/hnc_runtime_sync.sh" boot-check "$MODDIR" "$HNC_DIR" || exit 74
 _he_loaded=0
 for _he in "${MODDIR:-}/bin/hnc_env.sh" "$HNC_DIR/bin/hnc_env.sh" "${0%/*}/hnc_env.sh"; do
     case "$_he" in /bin/hnc_env.sh) continue ;; esac
@@ -73,55 +74,51 @@ if [ -f "$MODDIR/bin/hnc_rollback.sh" ]; then
     fi
 fi
 
-# v6.1.0-rc.4: 开机与热重启 32M tmpfs 急救清扫。
-# 将历史遗留在 run/ 下的自训练样本与字典缓存安全迁往持久化 data/(或 data/self_studio/),
-# 大文件(>=4MB)仅保留尾部 2MB, 随后立即删除 run/ 下原文件及全部 *.tmp* 孤儿文件。
-_hnc_rescue_run_tmpfs() {
-    _rr_dir="${1:-$RUN_DIR}"
-    [ -d "$_rr_dir" ] || return 0
-    mkdir -p "$HNC_DIR/data/self_studio" 2>/dev/null || true
-    chmod 0755 "$HNC_DIR/data/self_studio" 2>/dev/null || true
-    for _rf in "$_rr_dir"/self_attrib.* "$_rr_dir"/label_samples.* "$_rr_dir"/self_fg.* \
-               "$_rr_dir"/fg_timeline.* "$_rr_dir"/apk_domains.json "$_rr_dir"/app_labels_live.json; do
-        [ -f "$_rf" ] || continue
-        _bn=${_rf##*/}
-        case "$_bn" in
-            *.enabled|*.poke|*.pid|*.lock) continue ;;
-            *.tmp*) rm -f "$_rf" 2>/dev/null || true; continue ;;
+# 复用原生急救逻辑，避免 shell 另行截断 JSON 或清掉在途写入。
+# 新挂载的空目录不需要再起一个进程。旧包没有维护命令时保留原文件。
+_hnc_rescue_run_tmpfs() (
+    _rr_dir="$1"
+    _rr_pending() {
+        for _rf in "$_rr_dir"/self_attrib.*.jsonl "$_rr_dir"/label_samples.*.jsonl "$_rr_dir"/self_fg.*.jsonl \
+                   "$_rr_dir"/fg_timeline.*.json "$_rr_dir"/apk_domains.json "$_rr_dir"/app_labels_live.json \
+                   "$_rr_dir"/label_samples.stats.json "$_rr_dir"/label_samples.*.capped \
+                   "$_rr_dir"/*.tmp.* "$_rr_dir"/.*.tmp.* "$_rr_dir"/.*.hnc_json.* "$_rr_dir"/hnc_json_literal.*; do
+            if [ -e "$_rf" ] || [ -L "$_rf" ]; then return 0; fi
+        done
+        return 1
+    }
+    _rr_pending || exit 0
+    for _rr_root in "$MODDIR" "$HNC_DIR"; do
+        _rr_bin="$_rr_root/daemon/hnc_httpd/hnc_httpd"
+        [ ! -L "$_rr_root" ] && [ ! -L "$_rr_root/daemon" ] && [ ! -L "$_rr_root/daemon/hnc_httpd" ] &&
+            [ ! -L "$_rr_bin" ] && [ -f "$_rr_bin" ] && [ -x "$_rr_bin" ] || continue
+        _rr_reply=$("$_rr_bin" -hnc-dir "$HNC_DIR" -rescue-run 2>> "$LOG")
+        _rr_rc=$?
+        case "$_rr_rc" in
+            0)
+                _rr_count=${_rr_reply#HNC_RESCUE=verified files=}
+                case "$_rr_count" in ''|*[!0-9]*) continue ;; esac
+                [ "$_rr_count" != "$_rr_reply" ] || continue
+                if ! _rr_pending; then echo "tmpfs rescue: $_rr_reply" >> "$LOG"; exit 0; fi
+                echo "tmpfs rescue: pending source or active writer retained" >> "$LOG" ;;
+            2|126|127) continue ;;
+            75) echo "tmpfs rescue: instance busy, skipped" >> "$LOG" ;;
+            *) echo "tmpfs rescue: not completed rc=$_rr_rc, inspect retained files" >> "$LOG" ;;
         esac
-        case "$_bn" in
-            self_attrib.*|label_samples.*|self_fg.*)
-                _dst="$HNC_DIR/data/self_studio/$_bn"
-                ;;
-            *)
-                _dst="$HNC_DIR/data/$_bn"
-                ;;
-        esac
-        if [ ! -e "$HNC_DIR/data/self_studio/$_bn" ] && [ ! -e "$HNC_DIR/data/$_bn" ] && [ -s "$_rf" ]; then
-            _sz=$(stat -c %s "$_rf" 2>/dev/null | tr -dc '0-9')
-            [ -n "$_sz" ] || _sz=$(wc -c < "$_rf" 2>/dev/null | tr -dc '0-9')
-            _sz=${_sz:-0}
-            _dtmp="${_dst}.tmp.$$"
-            if awk 'BEGIN { exit !((ARGV[1] + 0) < 4194304) }' "$_sz" 2>/dev/null; then
-                if cp -f "$_rf" "$_dtmp" 2>/dev/null && [ -s "$_dtmp" ]; then
-                    mv -f "$_dtmp" "$_dst" 2>/dev/null || rm -f "$_dtmp" 2>/dev/null || true
-                else
-                    rm -f "$_dtmp" 2>/dev/null || true
-                fi
-            else
-                if tail -c 2097152 "$_rf" > "$_dtmp" 2>/dev/null && [ -s "$_dtmp" ]; then
-                    mv -f "$_dtmp" "$_dst" 2>/dev/null || rm -f "$_dtmp" 2>/dev/null || true
-                else
-                    rm -f "$_dtmp" 2>/dev/null || true
-                fi
-            fi
-            [ -f "$_dst" ] && chmod 0644 "$_dst" 2>/dev/null || true
-        fi
-        rm -f "$_rf" 2>/dev/null || true
+        exit 1
     done
-    rm -f "$_rr_dir"/*.tmp* "$_rr_dir"/.*.tmp* "$_rr_dir"/.*.hnc_json* "$_rr_dir"/hnc_json_literal.* 2>/dev/null || true
-    unset _rr_dir _rf _bn _dst _sz _dtmp
-}
+    echo "tmpfs rescue: native helper unavailable, preserving files" >> "$LOG"
+    exit 1
+)
+
+# 挂载前处理普通目录的遗留数据。错误或写入尚未结束时，保留该目录可见。
+_hnc_can_mount=1
+if ! _hnc_rescue_run_tmpfs "$RUN_DIR"; then
+    _hnc_can_mount=0
+    if ! grep -q " $RUN tmpfs " /proc/mounts 2>/dev/null; then
+        printf '%s\n' "tmpfs deferred: runtime rescue pending" > "$RUN/tmpfs_unavailable" 2>/dev/null || true
+    fi
+fi
 
 # v6.0.0 Vector: 将 /data/local/hnc/run 挂载为 32M 内存 tmpfs (mode=0700),
 # 令 shm_vector.bin 双槽 seqlock 共享内存与高频运行态快照 100% 驻留 RAM, 实现手机 UFS 闪存零擦写寿命损耗。
@@ -129,7 +126,6 @@ if { [ -z "$HNC_TEST_MODE" ] && [ "$RUN" = "/data/local/hnc/run" ]; } || [ "${HN
     if grep -q " $RUN tmpfs " /proc/mounts 2>/dev/null; then
         rm -f "$RUN/tmpfs_unavailable" 2>/dev/null || true
     else
-        _hnc_rescue_run_tmpfs "$RUN_DIR"
         _live_daemon=0
         if command -v pidfile_pid_matches >/dev/null 2>&1; then
             for _pair in "httpd.pid:hnc_httpd" "watchdog.pid:hnc_watchdog" \
@@ -162,7 +158,7 @@ if { [ -z "$HNC_TEST_MODE" ] && [ "$RUN" = "/data/local/hnc/run" ]; } || [ "${HN
             unset _early_proot _ed _ep _ekw
         fi
         # 同代普通目录可能已有写者和归属记录。禁止重试挂载时遮住它们。
-        if [ "$_live_daemon" -eq 0 ] && [ ! -f "$RUN/tmpfs_unavailable" ]; then
+        if [ "${_hnc_can_mount:-1}" = 1 ] && [ "$_live_daemon" -eq 0 ] && [ ! -f "$RUN/tmpfs_unavailable" ]; then
             if [ "${HNC_TEST_TMPFS_FALLBACK:-0}" != "1" ]; then
                 mount -t tmpfs -o size=32M,mode=0700,nosuid,nodev tmpfs "$RUN" 2>/dev/null || true
             fi
@@ -179,13 +175,17 @@ if { [ -z "$HNC_TEST_MODE" ] && [ "$RUN" = "/data/local/hnc/run" ]; } || [ "${HN
     fi
 fi
 # 紧跟 mount -t tmpfs 之后(无论本次新挂载还是热重启已挂载), 确保 data/self_studio 就绪且 32M tmpfs 干净宽裕
-_hnc_rescue_run_tmpfs "$RUN_DIR"
+sh "$MODDIR/bin/hnc_runtime_sync.sh" boot-check "$MODDIR" "$HNC_DIR" || exit 74
+unset _hnc_can_mount
 # P0-01: 若持久化 data/orig_tether_offload_disabled 存在(上次压制态重启), 镜像回新 tmpfs 的 run/orig_tether_offload_disabled,
 # 使 hnc_watchdog (offload_sched.go:95) 即使在关热点 StateIdle 下也能感知待还原标记并立即恢复用户原设置!
 if [ -s "$DATA_DIR/orig_tether_offload_disabled" ] && [ ! -f "$RUN/orig_tether_offload_disabled" ]; then
-    cp -f "$DATA_DIR/orig_tether_offload_disabled" "$RUN/orig_tether_offload_disabled.tmp.$$" 2>/dev/null \
-        && mv -f "$RUN/orig_tether_offload_disabled.tmp.$$" "$RUN/orig_tether_offload_disabled" 2>/dev/null \
-        || rm -f "$RUN/orig_tether_offload_disabled.tmp.$$" 2>/dev/null || true
+    _off_tmp=$(mktemp "$RUN/orig_tether_offload_disabled.tmp.$$.XXXXXX" 2>/dev/null)
+    if [ -n "$_off_tmp" ]; then
+        cp -f "$DATA_DIR/orig_tether_offload_disabled" "$_off_tmp" 2>/dev/null &&
+            mv -f "$_off_tmp" "$RUN/orig_tether_offload_disabled" 2>/dev/null || rm -f "$_off_tmp"
+    fi
+    unset _off_tmp
 fi
 
 # v5.9.3 BUG-009:run/ 下有 local_admin.secret(middleware 认它就给 root 级
@@ -589,6 +589,10 @@ log "defer-init: iface detection + tc/iptables init delegated to watchdog"
 
 # ─── auth_required 自动迁移到默认拒绝 ────────────────
 RULES_JSON="$HNC_DIR/data/rules.json"
+if [ ! -f "$RULES_JSON" ]; then
+    HNC="$HNC_DIR" sh "$MODDIR/bin/hnc_json" init "$RULES_JSON" >> "$LOG" 2>&1 || exit 74
+fi
+[ ! -L "$RULES_JSON" ] && [ -f "$RULES_JSON" ] || exit 74
 if [ -f "$RULES_JSON" ]; then
     CUR_AUTH=$(grep -o '"auth_required"[[:space:]]*:[[:space:]]*[a-z]*' \
         "$RULES_JSON" 2>/dev/null | awk -F: '{print $2}' | tr -d ' ')
@@ -618,9 +622,17 @@ fi
 
 # ─── 生成本机管理员密钥 (loopback 鉴权加固) ───────────
 LOCAL_ADMIN_SECRET="$RUN/local_admin.secret"
-if [ ! -s "$LOCAL_ADMIN_SECRET" ]; then
+valid_admin_secret() {
+    [ ! -L "$1" ] && [ -f "$1" ] && [ -s "$1" ] &&
+        [ "$(wc -c < "$1" 2>/dev/null)" -le 65 ] 2>/dev/null &&
+        grep -Eq '^[0-9a-fA-F]{64}$' "$1" 2>/dev/null
+}
+[ ! -L "$LOCAL_ADMIN_SECRET" ] && { [ ! -e "$LOCAL_ADMIN_SECRET" ] || [ -f "$LOCAL_ADMIN_SECRET" ]; } || exit 74
+if ! valid_admin_secret "$LOCAL_ADMIN_SECRET"; then
+    SECRET_VAL=""
     if [ -r /dev/urandom ]; then
         SECRET_VAL=$(head -c 32 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n' 2>/dev/null)
+        [ "${#SECRET_VAL}" -eq 64 ] || SECRET_VAL=""
     fi
     if [ -z "$SECRET_VAL" ] && [ -r /proc/sys/kernel/random/uuid ]; then
         SECRET_VAL=$( { cat /proc/sys/kernel/random/uuid /proc/sys/kernel/random/uuid \
@@ -628,13 +640,22 @@ if [ ! -s "$LOCAL_ADMIN_SECRET" ]; then
         [ "${#SECRET_VAL}" -eq 64 ] || SECRET_VAL=""
     fi
     if [ -n "$SECRET_VAL" ]; then
-        ( umask 077; printf "%s" "$SECRET_VAL" > "$LOCAL_ADMIN_SECRET" )
-        chmod 600 "$LOCAL_ADMIN_SECRET" 2>/dev/null
-        chown root:root "$LOCAL_ADMIN_SECRET" 2>/dev/null
-        log "generated local admin secret ($LOCAL_ADMIN_SECRET, mode 0600)"
+        _sec_tmp=$(umask 077; mktemp "$RUN/.local_admin.secret.tmp.$$.XXXXXX" 2>/dev/null)
+        if [ -n "$_sec_tmp" ] && printf "%s" "$SECRET_VAL" > "$_sec_tmp" &&
+            chmod 600 "$_sec_tmp" && valid_admin_secret "$_sec_tmp" &&
+            mv -f "$_sec_tmp" "$LOCAL_ADMIN_SECRET" && [ ! -e "$_sec_tmp" ] && valid_admin_secret "$LOCAL_ADMIN_SECRET"; then
+            log "generated local admin secret ($LOCAL_ADMIN_SECRET, mode 0600)"
+        else
+            [ -z "$_sec_tmp" ] || rm -f "$_sec_tmp"
+            log "WARN: local admin secret publication failed, loopback access remains restricted"
+        fi
+        unset _sec_tmp
     else
         log "WARN: no CSPRNG available, NOT generating local_admin.secret — loopback write/sensitive paths stay fail-closed (cookie required), no weak-entropy fallback"
     fi
+    unset SECRET_VAL
+else
+    chmod 600 "$LOCAL_ADMIN_SECRET" || exit 74
 fi
 
 # ─── 拉起 hotspotd(硬件加速兜底 + 控制接口)───────────────────
@@ -664,11 +685,13 @@ _hp_keep=$(pidfile_live_pid "$RUN/hotspotd.pid" hotspotd 2>/dev/null)
 [ -n "$_hp_keep" ] && command -v hnc_protect_daemon >/dev/null 2>&1 && hnc_protect_daemon "$_hp_keep" -800 2>/dev/null || true
 
 # ─── WebUI 访问白名单落防火墙与 PENDING 初始状态(必须在 httpd 开监听之前) ────────
-if [ ! -e "$RUN/hnc_state" ]; then
-    printf 'PENDING\n' > "$RUN/hnc_state.tmp.$$" 2>/dev/null \
-        && mv -f "$RUN/hnc_state.tmp.$$" "$RUN/hnc_state" 2>/dev/null \
-        || printf 'PENDING\n' > "$RUN/hnc_state" 2>/dev/null || true
-    rm -f "$RUN/hnc_state.tmp.$$" 2>/dev/null || true
+if [ ! -L "$RUN/hnc_state" ] && [ ! -e "$RUN/hnc_state" ]; then
+    _state_tmp=$(mktemp "$RUN/hnc_state.tmp.$$.XXXXXX" 2>/dev/null)
+    if [ -n "$_state_tmp" ]; then
+        printf 'PENDING\n' > "$_state_tmp" && [ ! -e "$RUN/hnc_state" ] &&
+            mv -f "$_state_tmp" "$RUN/hnc_state" || rm -f "$_state_tmp"
+    fi
+    unset _state_tmp
 fi
 if [ -f "$HNC_DIR/bin/webui_guard.sh" ]; then
     sh "$HNC_DIR/bin/webui_guard.sh" apply >> "$HNC_DIR/logs/service.log" 2>&1 \
@@ -825,9 +848,9 @@ case "$LAUNCHER_CHOICE" in
     c_launcher)     _dpid_choice="launcher" ;;
     *)              _dpid_choice="direct" ;;
 esac
-_dlc_tmp="$RUN/dpid_launcher.choice.tmp.$$"
+_dlc_tmp=$(mktemp "$RUN/dpid_launcher.choice.tmp.$$.XXXXXX" 2>/dev/null)
 _dlc_file="$RUN/dpid_launcher.choice"
-if [ ! -d "$_dlc_file" ] && (umask 077; set -C; printf '%s\n' "$_dpid_choice" > "$_dlc_tmp") 2>/dev/null &&
+if [ -n "$_dlc_tmp" ] && [ ! -L "$_dlc_file" ] && [ ! -d "$_dlc_file" ] && printf '%s\n' "$_dpid_choice" > "$_dlc_tmp" &&
     mv -f "$_dlc_tmp" "$_dlc_file" 2>/dev/null &&
     [ -f "$_dlc_file" ] && [ "$(cat "$_dlc_file" 2>/dev/null)" = "$_dpid_choice" ]; then
     log "dpid launcher choice persisted: $_dpid_choice (raw=$LAUNCHER_CHOICE)"
@@ -913,8 +936,11 @@ log "All services started. WebUI: open KernelSU manager -> modules -> HNC"
 # 否则离线规则会重新压制硬件转发，且可能在暂停清理之后写入。
 
 # ─── 热点自动启动 ────────────────────────────────────────────
-HOTSPOT_AUTO=$(sh "$HNC_DIR/bin/hnc_json" get-top "$HNC_DIR/data/rules.json" hotspot_auto 2>/dev/null \
-    || grep -o '"hotspot_auto"[[:space:]]*:[[:space:]]*[a-z]*' "$HNC_DIR/data/rules.json" 2>/dev/null | awk -F: '{print $2}' | tr -d ' ')
+HOTSPOT_AUTO=
+if [ ! -L "$RULES_JSON" ] && [ -f "$RULES_JSON" ]; then
+    HOTSPOT_AUTO=$(sh "$HNC_DIR/bin/hnc_json" get-top "$RULES_JSON" hotspot_auto 2>/dev/null \
+        || grep -o '"hotspot_auto"[[:space:]]*:[[:space:]]*[a-z]*' "$RULES_JSON" 2>/dev/null | awk -F: '{print $2}' | tr -d ' ')
+fi
 
 # 用户仅要求恢复 HNC 时，保持系统热点原有开关状态。
 if [ "$HOTSPOT_AUTO" = "true" ] && [ "$_HNC_MANUAL_RESUME" != 1 ]; then
@@ -964,8 +990,8 @@ else
             chmod 644 "$DPID_BLOCKLIST" 2>/dev/null
             log "dpid: installed default auto_expand_blocklist.json to $DPID_BLOCKLIST"
         elif [ -f "$DPID_BLOCKLIST" ] && [ -f "$MODDIR/data/auto_expand_blocklist.json" ]; then
-            _BLK_TMP="$DPID_BLOCKLIST.merge.$$"
-            if awk '
+            _BLK_TMP=$(mktemp "$DPID_BLOCKLIST.merge.$$.XXXXXX" 2>/dev/null)
+            if [ -n "$_BLK_TMP" ] && awk '
                 FNR == NR {
                     if (match($0, /"[A-Za-z0-9._-]+\.[A-Za-z0-9._-]+"/)) {
                         d = substr($0, RSTART + 1, RLENGTH - 2)
@@ -1044,11 +1070,12 @@ else
             if [ -n "$MOD_JV" ] && [ "$MOD_JV" != "$ETC_JV" ]; then
                 JA4_BAK="$DPID_JA4.bak-$(date +%s 2>/dev/null || echo prev)"
                 cp -f "$DPID_JA4" "$JA4_BAK" 2>/dev/null || true
-                if cp -f "$MOD_JA4" "$DPID_JA4.tmp.$$" 2>/dev/null && mv -f "$DPID_JA4.tmp.$$" "$DPID_JA4" 2>/dev/null; then
+                _ja4_tmp=$(mktemp "$DPID_JA4.tmp.$$.XXXXXX" 2>/dev/null)
+                if [ -n "$_ja4_tmp" ] && cp -f "$MOD_JA4" "$_ja4_tmp" 2>/dev/null && mv -f "$_ja4_tmp" "$DPID_JA4" 2>/dev/null; then
                     chmod 644 "$DPID_JA4" 2>/dev/null
                     log "dpid: upgraded dpi_ja4_fingerprints.json: was [$ETC_JV] -> now [$MOD_JV]; backup at $JA4_BAK"
                 else
-                    rm -f "$DPID_JA4.tmp.$$" 2>/dev/null || true
+                    rm -f "$_ja4_tmp" 2>/dev/null || true
                 fi
             fi
         fi

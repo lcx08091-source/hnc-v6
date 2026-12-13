@@ -712,6 +712,171 @@ kill() {
         print("PASS retire-owned-generation")
 
 
+def startup_source_scenario(binary):
+    """Run isolated launcher fragments only. Never mount, signal services or change host settings."""
+    with tempfile.TemporaryDirectory(prefix="hnc boot ") as tmp:
+        base = Path(tmp)
+        home, mod = base / "runtime", base / "module"
+        data, run, logs = (home / x for x in ("data", "run", "logs"))
+        native = Path("daemon/hnc_httpd/hnc_httpd")
+        for folder in (data, run, logs, home / "etc", mod / "bin", (mod / native).parent):
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        shutil.copy2(binary, mod / native)
+        for name in ("hnc_json", "hnc_runtime_sync.sh", "hnc_rollback.sh"):
+            shutil.copy2(ROOT / "bin" / name, mod / "bin" / name)
+        (mod / "module.prop").write_text("versionCode=6019301\n")
+        (data / "runtime_version").write_text("6019301\n")
+        pfd = (ROOT / "post-fs-data.sh").read_text()
+        service = (ROOT / "service.sh").read_text()
+        env = dict(os.environ, HNC_TEST_MODE="1", HNC_DIR=str(home), HNC=str(home), MODDIR=str(mod),
+                   RUN=str(run), RUN_DIR=str(run), LOG=str(logs / "service.log"), HNC_RB_LOG=str(logs / "rollback.log"))
+
+        def fragment(body, expected=0, **overrides):
+            res = subprocess.run(["sh", "-c", body], env=dict(env, **overrides), timeout=8, capture_output=True)
+            assert res.returncode == expected, (res.returncode, expected, res.stderr)
+
+        for launcher in (pfd, service):
+            assert launcher.index('" boot-check "') < launcher.index("\nmkdir -p")
+        check = 'sh "$MODDIR/bin/hnc_runtime_sync.sh" boot-check "$MODDIR" "$HNC_DIR"'
+        fragment(check)
+        for rel in ("data/rules.json", "data/config.json", "data/hnc.boot_id", "run/local_admin.secret",
+                    "run/httpd.pid", "run/.json_fd", "etc/dpi_config.json", "logs/boot.log"):
+            path = home / rel
+            path.symlink_to(base / "external")
+            fragment(check, 74)
+            assert not (base / "external").exists()
+            path.unlink()
+            os.mkfifo(path)
+            fragment(check, 74)
+            path.unlink()
+        (data / "self_studio").symlink_to(base)
+        fragment(check, 74)
+        (data / "self_studio").unlink()
+        print("PASS boot-special-files")
+
+        init = pfd[pfd.index("# 初始化规则文件"):pfd.index("# v5.33: 旧开关键")]
+        snapshot = 'sh "$MODDIR/bin/hnc_rollback.sh" snapshot "$MODDIR" "$HNC_DIR"'
+        rules = data / "rules.json"
+        fragment(snapshot)
+        fragment(init)
+        assert read(rules)["auth_required"] and not read(rules)["devices"]
+        rules.unlink()
+        backup = data / ".json_backups"
+        backup.mkdir(exist_ok=True)
+        entry = backup / "rules.json.1.bak"
+        entry.write_text('{"devices":false}')
+        fragment(init, 74)
+        fragment(snapshot, 74)
+        assert not rules.exists()
+        put(entry, {"devices": {MAC: {"limit_enabled": True, "limit_pending_sync": True, "down_mbps": 2}},
+                    "blacklist": [MAC], "auth_required": True})
+        with (run / "httpd.lock").open("a") as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fragment(snapshot, 75)
+            assert not rules.exists()
+        # 旧助手即使声称已完成恢复，也要核实规则实际落盘。
+        (mod / native).write_text("#!/bin/sh\nexit 0\n")
+        fragment(snapshot, 74)
+        assert not rules.exists()
+        shutil.copy2(binary, mod / native)
+        fragment(snapshot)
+        fragment(init)
+        assert read(rules)["devices"] == read(entry)["devices"] and read(rules)["blacklist"] == [MAC]
+        print("PASS boot-rules-missing")
+
+        secret = service[service.index('LOCAL_ADMIN_SECRET="$RUN/local_admin.secret"'):service.index("# ─── 拉起 hotspotd")]
+        secret = 'log() { echo "$*" >> "$LOG"; }\n' + secret
+        key = run / "local_admin.secret"
+        key.write_text("truncated")
+        fragment(secret)
+        previous = key.read_text()
+        assert len(previous) == 64 and int(previous, 16) >= 0 and key.stat().st_mode & 0o777 == 0o600
+        fragment(secret)
+        assert key.read_text() == previous and previous not in (logs / "service.log").read_text()
+        key.unlink()
+        key.symlink_to(base / "external")
+        fragment(secret, 74)
+        assert not (base / "external").exists()
+        key.unlink()
+        os.mkfifo(key)
+        fragment(secret, 74)
+        key.unlink()
+        print("PASS boot-local-secret")
+
+        # 隔离执行挂载前的原生命令。mount 行不进入测试，回落标志固定指向临时目录。
+        rescue = service[service.index("_hnc_rescue_run_tmpfs()"):service.index("# v6.0.0 Vector:")]
+        assert "mount -t" not in rescue and "_hnc_can_mount" in service[service.index("# v6.0.0 Vector:"):service.index("# 紧跟 mount -t")]
+        rescue = 'grep() { return 1; }\n' + rescue + '\n[ "$_hnc_can_mount" = 1 ]\n'
+        source = run / "apk_domains.json"
+        marker = run / "tmpfs_unavailable"
+        put(source, {"app": "sample"})
+        with (run / "httpd.lock").open("a") as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fragment(rescue, 1)
+            assert marker.exists() and source.exists()
+        marker.unlink()
+        # 缺少新命令、伪造已核实结果但残留源，均不得遮住源数据。
+        for script in ("exit 2", "exit 0", "echo 'HNC_RESCUE=verified files=1'"):
+            (mod / native).write_text("#!/bin/sh\n" + script + "\n")
+            fragment(rescue, 1)
+            assert marker.exists() and source.exists()
+            marker.unlink()
+        shutil.copy2(binary, mod / native)
+        fragment(rescue)
+        assert not source.exists() and read(data / source.name) == {"app": "sample"}
+        put(source, {"app": "other"})
+        fragment(rescue, 1)
+        assert marker.exists() and read(source)["app"] == "other" and read(data / source.name)["app"] == "sample"
+        source.unlink()
+        marker.unlink()
+        active = run / f"active.tmp.{os.getpid()}.10"
+        active.write_text("active")
+        os.utime(active, (1, 1))
+        fragment(rescue, 1)
+        assert marker.exists() and active.read_text() == "active"
+        active.unlink()
+        print("PASS boot-native-rescue")
+
+        daily = pfd[pfd.index("_hnc_daily_backup()"):pfd.index('if [ ! -f "$HNC_DIR/bin/portal_manager.sh" ]')]
+        boot = pfd[pfd.index("# rc3.1.30 Bug A"):pfd.index("# 运行目录里从没用过")]
+        boot = 'kill() { exit 98; }\n' + boot.replace("/proc/sys/kernel/random/boot_id", '"$HNC_DIR/test_boot_id"')
+        for same in (False, True):
+            (home / "test_boot_id").write_text("2f94567d-329d-4293-ab5b-000000000002\n")
+            (data / "hnc.boot_id").write_text("2f94567d-329d-4293-ab5b-000000000001\n")
+            if same:
+                shutil.copy2(home / "test_boot_id", data / "hnc.boot_id")
+            for role in ("httpd", "watchdog", "sentinel", "unowned"):
+                (run / (role + ".pid")).write_text("900000001")
+            fragment(boot + daily, TODAY="")
+            for role in ("httpd", "watchdog", "sentinel", "unowned"):
+                assert (run / (role + ".pid")).exists() == (same or role == "unowned")
+        print("PASS boot-pid-ownership")
+
+        foreign = data / ".backup-20230101"
+        foreign.mkdir()
+        (foreign / "rules.json").write_text("unowned")
+        spaced = data / ".backup-00000000 user directory"
+        spaced.mkdir()
+        link = data / ".backup-20230102"
+        link.symlink_to(foreign)
+        for day in range(1, 10):
+            fragment(daily, TODAY=f"202612{day:02d}")
+            current = data / f".backup-202612{day:02d}"
+            assert read(current / "rules.json") == read(rules)
+            if day == 1:
+                (current / "user.json").write_text("user")
+        assert not (data / ".backup-20261202").exists()
+        assert (data / ".backup-20261201/user.json").read_text() == "user"
+        assert len(list(data.glob(".backup-202612*"))) == 8
+        assert spaced.exists() and link.is_symlink() and (foreign / "rules.json").read_text() == "unowned"
+        fragment("cp() { return 1; }\n" + daily, TODAY="20261210")
+        assert not (data / ".backup-20261210").exists() and (data / ".backup-20261203").exists()
+        (data / "bad.json").symlink_to(foreign / "rules.json")
+        fragment(daily, TODAY="20261210")
+        assert not (data / ".backup-20261210").exists() and not list(data.glob(".hnc-backup.*"))
+        print("PASS boot-daily-ownership")
+
+
 def main():
     if not __debug__ or len(sys.argv) != 2 or not SCRIPT.is_file():
         raise SystemExit("Run from the repository root with a Linux hnc_httpd binary and assertions enabled")
@@ -730,6 +895,7 @@ def main():
         runtime_scenario(case)
     fallback_scenario()
     retire_scenario()
+    startup_source_scenario(binary)
     print(f"elapsed_s {time.monotonic()-start:.3f}")
 
 

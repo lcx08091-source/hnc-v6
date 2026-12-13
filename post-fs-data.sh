@@ -9,6 +9,7 @@ umask 022
 
 MODDIR=${0%/*}
 HNC_DIR=/data/local/hnc
+sh "$MODDIR/bin/hnc_runtime_sync.sh" boot-check "$MODDIR" "$HNC_DIR" || exit 74
 
 _he_loaded=0
 for _he in "${MODDIR:-}/bin/hnc_env.sh" "${HNC_DIR:-/data/local/hnc}/bin/hnc_env.sh" "${0%/*}/hnc_env.sh"; do
@@ -22,9 +23,14 @@ unset _he _he_loaded
 
 # v5.40.1: 若当前运行在 hotspot_net_ctl, 立即停用并标记移除残留的旧版 hotspot_network_control,
 # 防止紧随其后的 late_start 阶段被旧模块拉起第二份 service.sh 覆盖运行目录。
-if [ "$MODDIR" != "/data/adb/modules/hotspot_network_control" ] && [ -d "/data/adb/modules/hotspot_network_control" ]; then
-    : > "/data/adb/modules/hotspot_network_control/disable" 2>/dev/null || true
-    : > "/data/adb/modules/hotspot_network_control/remove" 2>/dev/null || true
+if [ "$MODDIR" != "/data/adb/modules/hotspot_network_control" ] && [ ! -L "/data/adb/modules/hotspot_network_control" ] &&
+    [ -d "/data/adb/modules/hotspot_network_control" ]; then
+    for _legacy in /data/adb/modules/hotspot_network_control/disable /data/adb/modules/hotspot_network_control/remove; do
+        if [ ! -L "$_legacy" ] && [ ! -e "$_legacy" ]; then
+            (set -C; : > "$_legacy") 2>/dev/null || true
+        fi
+    done
+    unset _legacy
 fi
 
 # 创建持久化数据目录
@@ -66,6 +72,11 @@ if [ "$_hnc_hot" = 0 ]; then
 # 改动, ~100ms 内跑完 iptables init + tc init + tc restore.
 rm -f "$HNC_DIR/run/hnc_state" 2>/dev/null
 if [ -n "$_hnc_boot" ]; then
+    # 只在冷启动回收自己的旧 PID；同代重入必须保留现有守护进程登记。
+    for _hnc_role in httpd watchdog hotspotd dpid dpid.child dpid_guard launcher sentinel service hotspot; do
+        rm -f "$HNC_DIR/run/$_hnc_role.pid" 2>/dev/null
+    done
+    unset _hnc_role
 rm -rf "$HNC_DIR/run/hnc_json.lock" "$HNC_DIR/run/json.lock" "$HNC_DIR/run/.rollback-guard" 2>/dev/null
 # v5.12: 同理清掉其它"只对本次开机有效"的运行期状态(内核 tc/iptables 已全空):
 #   - run/lock(gate / per-MAC 锁)、tc_action.lock: 上次关机时若正持锁,目录连同
@@ -118,7 +129,8 @@ rm -f "$HNC_DIR/data/m4_owner" "$HNC_DIR/run/m4_owner.current" "$HNC_DIR/run/wd_
       "$HNC_DIR/etc/dpi_rules.json" 2>/dev/null
 if [ -n "$_hnc_boot" ]; then
     _hnc_tmp="$HNC_DIR/data/.hnc.boot.$$"
-    if (set -C; printf '%s\n' "$_hnc_boot" > "$_hnc_tmp") 2>/dev/null && chmod 600 "$_hnc_tmp"; then
+    if [ ! -L "$_hnc_tmp" ] && [ ! -e "$_hnc_tmp" ] &&
+        (set -C; printf '%s\n' "$_hnc_boot" > "$_hnc_tmp") 2>/dev/null && chmod 600 "$_hnc_tmp"; then
         mv -f "$_hnc_tmp" "$HNC_DIR/data/hnc.boot_id" || rm -f "$_hnc_tmp"
     fi
 fi
@@ -190,17 +202,11 @@ else
     HNC_RB_DEFER_VERSION=1 sh "$MODDIR/bin/hnc_runtime_sync.sh" sync "$MODDIR" "$HNC_DIR" >> "$HNC_DIR/logs/boot.log" 2>&1 || exit $?
 fi
 
-# 初始化规则文件 · rc3.1.13 起 auth_required 也在这
-[ ! -f "$HNC_DIR/data/rules.json" ] && cat > "$HNC_DIR/data/rules.json" << 'EOF'
-{
-  "version": 1,
-  "whitelist_mode": false,
-  "auth_required": true,
-  "devices": {},
-  "blacklist": [],
-  "whitelist": []
-}
-EOF
+# 初始化规则文件。首装也使用共享写锁；有恢复痕迹时禁止预写空设备列表。
+if [ ! -f "$HNC_DIR/data/rules.json" ]; then
+    HNC="$HNC_DIR" sh "$MODDIR/bin/hnc_json" init "$HNC_DIR/data/rules.json" >> "$HNC_DIR/logs/boot.log" 2>&1 || exit 74
+fi
+[ ! -L "$HNC_DIR/data/rules.json" ] && [ -f "$HNC_DIR/data/rules.json" ] || exit 74
 
 # v5.33: 旧开关键 clsact_bpf_enabled(v5.9.7)一次性迁成 clsact_bpf_mode 后删除。之前
 # httpd / offload guard / 设置页各自「缺 mode 时看旧键」, 切模式时还要同步写旧键。
@@ -260,8 +266,8 @@ if [ -f "$HNC_DIR/data/config.json" ] && [ -f "$HNC_DIR/data/rules.json" ]; then
         echo "[HNC] WARN: config.json was modified after rules.json — config.json is DEPRECATED and edits to it are IGNORED. Edit rules.json instead." >> "$HNC_DIR/logs/boot.log"
     fi
 fi
-chmod 644 "$HNC_DIR/data/rules.json" 2>/dev/null
-[ -f "$HNC_DIR/data/config.json" ] && chmod 644 "$HNC_DIR/data/config.json"
+chmod 600 "$HNC_DIR/data/rules.json" 2>/dev/null
+[ -f "$HNC_DIR/data/config.json" ] && chmod 600 "$HNC_DIR/data/config.json"
 
 # 自动备份用户数据 — 每天首次开机时备份 data/ 目录, 保留最近 7 天。
 TODAY=$(date +%Y%m%d 2>/dev/null)
@@ -271,31 +277,65 @@ if [ -n "$TODAY" ] && [ -f "$HNC_DIR/bin/hnc_clock.sh" ] && \
     echo "[HNC] backup: skipped, clock not trustworthy ($(date +%s 2>/dev/null))" >> "$HNC_DIR/logs/boot.log"
     TODAY=""
 fi
-if [ -n "$TODAY" ]; then
-    BACKUP_DIR="$HNC_DIR/data/.backup-$TODAY"
-    if [ ! -d "$BACKUP_DIR" ]; then
-        mkdir -p "$BACKUP_DIR" 2>/dev/null
-        chmod 700 "$BACKUP_DIR" 2>/dev/null
-        for f in "$HNC_DIR"/data/*.json; do
-            [ -f "$f" ] && cp "$f" "$BACKUP_DIR/" 2>/dev/null
+# 旧目录无归属证据，一律保留。新目录先在同盘暂存并核对各文件，
+# 只回收标记和文件名清单都吻合的完整备份。路径全程不做空白拆分。
+_hnc_daily_backup() (
+    LC_ALL=C
+    export LC_ALL
+    case "$TODAY" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;; *) exit 0 ;; esac
+    _data="$HNC_DIR/data"
+    _day=".backup-$TODAY"
+    _manifest() (
+        [ ! -L "$1" ] && [ -d "$1" ] && [ -f "$1/rules.json" ] || exit 1
+        printf 'hnc-daily-v1 %s\n' "${1##*/}"
+        for _item in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+            [ ! -L "$_item" ] || exit 1
+            [ -e "$_item" ] || continue
+            [ -f "$_item" ] || exit 1
+            _name=${_item##*/}
+            case "$_name" in
+                .hnc-daily-v1) continue ;;
+                .*|*[!a-zA-Z0-9_.-]*) exit 1 ;;
+                *.json) printf '%s\n' "$_name" ;;
+                *) exit 1 ;;
+            esac
         done
-        echo "[HNC] backup: created $BACKUP_DIR" >> "$HNC_DIR/logs/boot.log"
+    )
+    _owned() {
+        [ ! -L "$1" ] && [ ! -L "$1/.hnc-daily-v1" ] && [ -f "$1/.hnc-daily-v1" ] &&
+            _list=$(_manifest "$1") && [ "$_list" = "$(cat "$1/.hnc-daily-v1")" ]
+    }
+    if [ ! -L "$_data/$_day" ] && [ ! -e "$_data/$_day" ]; then
+        _temp=$(mktemp -d "$_data/.hnc-backup.XXXXXX") || exit 1
+        trap 'rm -rf "$_temp"' EXIT
+        mkdir -m 700 "$_temp/$_day" || exit 1
+        for _src in "$_data"/*.json; do
+            [ ! -L "$_src" ] && [ -f "$_src" ] &&
+                cp "$_src" "$_temp/$_day/" && chmod 600 "$_temp/$_day/${_src##*/}" &&
+                cmp -s "$_src" "$_temp/$_day/${_src##*/}" || exit 1
+        done
+        _manifest "$_temp/$_day" > "$_temp/$_day/.hnc-daily-v1" &&
+            [ ! -e "$_data/$_day" ] && [ ! -L "$_data/$_day" ] &&
+            mv "$_temp/$_day" "$_data/" && [ ! -e "$_temp/$_day" ] &&
+            _owned "$_data/$_day" || exit 1
+        echo "[HNC] backup: created $_day"
     fi
-
-    BACKUP_LIST=$(ls -d "$HNC_DIR"/data/.backup-* 2>/dev/null | sort -r)
-    KEEP=7
-    n=0
-    for dir in $BACKUP_LIST; do
-        n=$((n+1))
-        if [ "$n" -gt "$KEEP" ]; then
-            rm -rf "$dir" 2>/dev/null
-            echo "[HNC] backup: pruned $dir" >> "$HNC_DIR/logs/boot.log"
-        fi
+    _owned "$_data/$_day" || exit 0
+    set --
+    for _dir in "$_data"/.backup-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]; do
+        if _owned "$_dir"; then set -- "$@" "$_dir"; fi
     done
+    while [ "$#" -gt 7 ]; do
+        if [ "$1" != "$_data/$_day" ] && _owned "$1" && rm -rf "$1"; then
+            echo "[HNC] backup: pruned ${1##*/}"
+        fi
+        shift
+    done
+    exit 0
+)
+if ! _hnc_daily_backup >> "$HNC_DIR/logs/boot.log" 2>&1; then
+    echo "[HNC] backup: incomplete, kept previous snapshots" >> "$HNC_DIR/logs/boot.log"
 fi
-
-# PID文件清理（防上次未正常退出）
-rm -f "$HNC_DIR"/run/*.pid
 
 if [ ! -f "$HNC_DIR/bin/portal_manager.sh" ]; then
     rm -f "$HNC_DIR/run/portal_pending.json" "$HNC_DIR/run/portal_sessions.json" 2>/dev/null

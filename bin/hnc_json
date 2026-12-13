@@ -593,18 +593,35 @@ fsync_file() {
 ensure_json_file_locked() {
   _ej_target="$1"; _ej_default="$2"
   [ ! -L "$_ej_target" ] && { [ ! -e "$_ej_target" ] || [ -f "$_ej_target" ]; } || return 1
-  [ -f "$_ej_target" ] && return 0
   _ej_dir="$(dirname "$_ej_target")"
+  [ ! -L "$_ej_dir" ] && [ -d "$_ej_dir" ] || return 1
+  [ -f "$_ej_target" ] && return 0
   _ej_base="$(basename "$_ej_target")"
+  if [ "$_ej_base" = rules.json ]; then
+    # 丢失的规则必须由原生助手选择有效快照。旧版命令或普通配置写入
+    # 不能以首次初始化绕过恢复，也不能沿备份目录链接进行访问。
+    for _ej_bdir in "$_ej_dir/.json_backups" "$BACKUP_DIR"; do
+      [ ! -L "$_ej_bdir" ] || return 1
+      [ -e "$_ej_bdir" ] || continue
+      [ -d "$_ej_bdir" ] && [ -r "$_ej_bdir" ] && [ -x "$_ej_bdir" ] || return 1
+      for _ej_history in "$_ej_bdir"/rules.json.*.bak; do
+        [ -e "$_ej_history" ] || [ -L "$_ej_history" ] || continue
+        echo "hnc_json: missing rules.json needs backup recovery" >&2
+        return 1
+      done
+    done
+  fi
   _ej_tmp="$_ej_dir/.$_ej_base.hnc_json_init.$$"
-  printf '%s\n' "$_ej_default" > "$_ej_tmp"
+  [ ! -L "$_ej_tmp" ] && [ ! -e "$_ej_tmp" ] || return 1
+  (set -C; printf '%s\n' "$_ej_default" > "$_ej_tmp") || return 1
   fsync_file "$_ej_tmp" || { rm -f "$_ej_tmp"; return 1; }
   if [ -e "$_ej_target" ] || [ -L "$_ej_target" ]; then
     rm -f "$_ej_tmp"
     [ -f "$_ej_target" ] && [ ! -L "$_ej_target" ]
     return
   fi
-  mv -f "$_ej_tmp" "$_ej_target" || { rm -f "$_ej_tmp" 2>/dev/null || true; return 1; }
+  mv -f "$_ej_tmp" "$_ej_target" && [ ! -e "$_ej_tmp" ] &&
+    [ -f "$_ej_target" ] && [ ! -L "$_ej_target" ] || { rm -f "$_ej_tmp" 2>/dev/null || true; return 1; }
 }
 
 set_top() {
@@ -1150,7 +1167,7 @@ case "$cmd" in
     mkdir -p "$(dirname "$2")" || exit 1
     acquire_lock || exit 1
     case "${2##*/}" in
-      rules.json) ensure_json_file_locked "$2" '{"version":1,"whitelist_mode":false,"devices":{},"blacklist":[],"whitelist":[]}' ;;
+      rules.json) ensure_json_file_locked "$2" '{"version":1,"whitelist_mode":false,"auth_required":true,"devices":{},"blacklist":[],"whitelist":[]}' ;;
       *) ensure_json_file_locked "$2" '{}' ;;
     esac
     ;;
