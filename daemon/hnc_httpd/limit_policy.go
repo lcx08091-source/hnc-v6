@@ -497,6 +497,8 @@ type limitCtl struct {
 	usageDirty   bool
 	savedAt      time.Time
 	logged       map[string]string
+	stateLoaded  bool
+	fileIssue    string
 
 	viewMu sync.RWMutex
 	view   map[string]limitView
@@ -527,57 +529,13 @@ func newLimitCtl(hncDir string, actionMu sync.Locker) *limitCtl {
 func (c *limitCtl) policyPath() string { return filepath.Join(c.hncDir, "data", "limit_policies.json") }
 func (c *limitCtl) statePath() string  { return filepath.Join(c.hncDir, "data", "limit_ctl_state.json") }
 
-func (c *limitCtl) load() {
-	if b, err := os.ReadFile(c.policyPath()); err == nil {
-		var pf policyFile
-		if json.Unmarshal(b, &pf) == nil && pf.Devices != nil {
-			for k, v := range pf.Devices {
-				if v != nil {
-					c.policies[strings.ToLower(k)] = v
-				}
-			}
-		} else {
-			log.Printf("limitctl: %s malformed, ignoring", c.policyPath())
-		}
-	}
-	if b, err := os.ReadFile(c.statePath()); err == nil {
-		var sf ctlStateFile
-		if json.Unmarshal(b, &sf) == nil && sf.Devices != nil {
-			for _, s := range sf.Devices {
-				// 上一进程的成功回执不能证明当前内核仍然保有规则。
-				if s != nil && appliedStatus(s.LastApplyStatus) {
-					s.resetAttempt()
-				}
-				if s != nil && s.LastSeen == 0 && s.Usage.DayKey != "" {
-					if t, perr := time.ParseInLocation("2006-01-02", s.Usage.DayKey, time.Local); perr == nil {
-						s.LastSeen = t.Unix()
-					}
-				}
-			}
-			c.st = sf
-		}
-	}
-}
-
 // ReloadPoliciesFromDisk 在整机备份恢复后从磁盘重新加载配额与分时段策略并尽快重算。
 func (c *limitCtl) ReloadPoliciesFromDisk() {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
-	next := map[string]*devicePolicy{}
-	if b, err := os.ReadFile(c.policyPath()); err == nil {
-		var pf policyFile
-		if json.Unmarshal(b, &pf) == nil && pf.Devices != nil {
-			for k, v := range pf.Devices {
-				if v != nil {
-					next[strings.ToLower(k)] = v
-				}
-			}
-		}
-	}
-	c.policies = next
-	c.histAt = time.Time{}
+	c.load()
 	c.mu.Unlock()
 	c.Poke()
 }
@@ -718,10 +676,16 @@ func (c *limitCtl) enforceDeviceCapLocked(devs map[string]devObs, devsOK bool) {
 }
 
 func (c *limitCtl) savePoliciesLocked() error {
+	if c.fileIssue != "" {
+		return fmt.Errorf("%s", c.fileIssue)
+	}
 	return writeJSONAtomic(c.policyPath(), policyFile{Version: 1, Devices: c.policies})
 }
 
 func (c *limitCtl) saveStateLocked(now time.Time, force bool) error {
+	if c.fileIssue != "" {
+		return fmt.Errorf("%s", c.fileIssue)
+	}
 	if !force && !c.dirty && !(c.usageDirty && now.Sub(c.savedAt) >= limitStatePersist) {
 		return nil
 	}
@@ -1082,6 +1046,12 @@ func (c *limitCtl) tick(now time.Time) {
 		}
 	}
 	defer unlockAll()
+	if c.fileIssue != "" {
+		c.load()
+		if c.fileIssue != "" {
+			return
+		}
+	}
 
 	// v5.20: 时钟不可信(开机未对时 1970/2000、RTC 过期落后高水位)→ 整轮跳过:
 	// dayKey/monthKey 会错 → rollover 把当日/当月配额用量清零并落盘; 分时段窗口
@@ -1788,8 +1758,8 @@ func (c *limitCtl) actionQuotaSet(p map[string]string) actionResp {
 	if err != nil {
 		return actionResp{OK: false, Error: "bad params", Detail: "monthly_gb " + err.Error()}
 	}
-	if daily == 0 && monthly == 0 {
-		return actionResp{OK: false, Error: "bad params", Detail: "at least one of daily_gb/monthly_gb must be > 0"}
+	if !validQuotaSize(daily, monthly) {
+		return actionResp{OK: false, Error: "bad params", Detail: "at least one quota must be enabled and any positive quota must be >= 1 byte"}
 	}
 	act := strings.TrimSpace(p["action"])
 	if act == "" {
@@ -1813,7 +1783,9 @@ func (c *limitCtl) actionQuotaSet(p map[string]string) actionResp {
 		}
 	}
 	if tup == 0 {
-		tup = math.Max(tdn/2, float64(minRateKbit)/1000)
+		// 先换算为整数 kbit/s，再按一半向最近整数取整，避免 1.001
+		// 的二进制浮点值把 500.5 kbit/s 错误舍为 500。
+		tup = kbitToMbps(max((mbpsToKbit(tdn)+1)/2, minRateKbit))
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1821,7 +1793,7 @@ func (c *limitCtl) actionQuotaSet(p map[string]string) actionResp {
 	if pol == nil {
 		pol = &devicePolicy{}
 	}
-	nq := &quotaPolicy{DailyGB: daily, MonthlyGB: monthly, Action: act, ThrottleDownMbps: tdn, ThrottleUpMbps: tup}
+	nq := &quotaPolicy{DailyGB: daily, MonthlyGB: monthly, Action: act, ThrottleDownMbps: kbitToMbps(mbpsToKbit(tdn)), ThrottleUpMbps: kbitToMbps(mbpsToKbit(tup))}
 	old := pol.Quota
 	pol.Quota = nq
 	c.policies[mac] = pol
@@ -1854,6 +1826,9 @@ func (c *limitCtl) clearPolicy(p map[string]string, f func(*devicePolicy)) actio
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.fileIssue != "" {
+		return actionResp{OK: false, Error: "unavailable", Detail: c.fileIssue}
+	}
 	pol := c.policies[mac]
 	if pol == nil {
 		return actionResp{OK: true, Detail: "nothing to clear"}
@@ -1874,12 +1849,19 @@ func (c *limitCtl) clearPolicy(p map[string]string, f func(*devicePolicy)) actio
 
 // parseWindows 校验 schedule_set 的 windows JSON。
 func parseWindows(raw string) ([]schedWindow, error) {
+	if !json.Valid([]byte(raw)) {
+		return nil, fmt.Errorf("windows must be one JSON array")
+	}
 	var ws []schedWindow
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&ws); err != nil {
 		return nil, fmt.Errorf("windows must be a JSON array: %v", err)
 	}
+	return validateWindows(ws)
+}
+
+func validateWindows(ws []schedWindow) ([]schedWindow, error) {
 	if len(ws) == 0 {
 		return nil, fmt.Errorf("windows empty (use schedule_clear)")
 	}
@@ -1907,6 +1889,8 @@ func parseWindows(raw string) ([]schedWindow, error) {
 		if !validRateMbps(w.DownMbps) || !validRateMbps(w.UpMbps) || w.DownMbps < 0 || w.UpMbps < 0 {
 			return nil, fmt.Errorf("window %d: down_mbps/up_mbps must be 0 or 0.064-10000", i)
 		}
+		w.DownMbps = kbitToMbps(mbpsToKbit(w.DownMbps))
+		w.UpMbps = kbitToMbps(mbpsToKbit(w.UpMbps))
 	}
 	return ws, nil
 }

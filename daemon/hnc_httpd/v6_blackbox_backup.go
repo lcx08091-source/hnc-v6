@@ -1615,6 +1615,16 @@ func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error
 				}
 			}
 		}
+	case "limit_policies.json":
+		policies, err := decodePolicyFile(canon)
+		if err != nil {
+			return fmt.Errorf("limit_policies.json: %w", err)
+		}
+		for mac := range policies {
+			if isBackupProtectedHostMAC(hncDir, mac) {
+				return fmt.Errorf("limit_policies.json: protected host mac %q", mac)
+			}
+		}
 	case "device_names.json":
 		for mac, val := range rootObj {
 			if !macRE.MatchString(strings.ToLower(strings.TrimSpace(mac))) {

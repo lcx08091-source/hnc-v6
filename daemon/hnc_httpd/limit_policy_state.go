@@ -243,6 +243,11 @@ func (c *limitCtl) annotateDevices(rows []map[string]interface{}, rulesOK ...boo
 				v.outcome(o, available, online, "", "", nil)
 			}
 		}
+		if c.fileIssue != "" && row["sim"] != true {
+			v.Effective = maps.Clone(v.Effective)
+			v.Quota = maps.Clone(v.Quota)
+			v.outcome(o, false, online, "", c.fileIssue, nil)
+		}
 		row["quota"], row["schedule"] = nil, nil
 		if v.Quota != nil {
 			row["quota"] = v.Quota
