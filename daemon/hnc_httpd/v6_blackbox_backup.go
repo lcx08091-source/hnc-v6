@@ -2523,6 +2523,8 @@ func (s *server) apiBackupPost(w http.ResponseWriter, r *http.Request) {
 	if useNativeDataplane(s.hncDir) {
 		rep, nErr := s.NativeFullRestoreV6()
 		switch {
+		case nErr == errNativeIPv6Partial:
+			warnings = append(warnings, "配置已保存，"+nErr.Error())
 		case nErr != nil:
 			log.Printf("backup restore: NativeFullRestoreV6 failed: %v", nErr)
 			warnings = append(warnings, "配置已保存，网络规则重载失败，请核对设备控制状态")

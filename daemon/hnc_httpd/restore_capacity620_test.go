@@ -113,3 +113,78 @@ func TestManualRepairPartial620Capacity(t *testing.T) {
 		t.Fatal(card)
 	}
 }
+
+func TestQuickHealthPartial620NativeSync(t *testing.T) {
+	const other = "ap0 0 ipv6_capacity\nwlan2 9 down_only\n"
+	const row = "wlan2 0 ipv6_capacity\n"
+	partial := map[string]V6NativeIPv6Partial{"02:00:00:00:00:12": {OverCapacity: 1}}
+	for _, tc := range []struct {
+		name, old, want string
+		over, fail      bool
+	}{
+		{"overflow", other, other + row, true, false},
+		{"recovered", other + row, other, false, false},
+		{"last", row, "", false, false},
+		{"unchanged", row, row, true, false},
+		{"changed_index", other, other, true, true},
+		{"hotspot_switch", row, row, false, true},
+		{"lost_lease", other, other, true, true},
+		{"concurrent_marker", other, "wlan2 7 unsupported\n", true, true},
+		{"losing_deletion", row, "ap1 0 ipv6_capacity\n", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := setupQuickHealthTestDir(t)
+			path := filepath.Join(dir, "run", "tc_restore_partial")
+			writeFileT(t, path, tc.old)
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			active := "ACTIVE:wlan2"
+			if tc.name == "hotspot_switch" {
+				active = "ACTIVE:ap0"
+			}
+			writeFileT(t, filepath.Join(dir, "run", "hnc_state"), active)
+			resolve := v6ResolveIfaceIndexFn
+			t.Cleanup(func() { v6ResolveIfaceIndexFn = resolve })
+			lost := false
+			v6ResolveIfaceIndexFn = func(name string) (int, error) {
+				if name != "wlan2" {
+					t.Fatal(name)
+				}
+				switch tc.name {
+				case "changed_index":
+					return 51, nil
+				case "lost_lease":
+					lost = true
+				case "concurrent_marker", "losing_deletion":
+					writeFileT(t, path, tc.want)
+				}
+				return 50, nil
+			}
+			var issues map[string]V6NativeIPv6Partial
+			if tc.over {
+				issues = partial
+			}
+			err = syncNativeIPv6Capacity(dir, "wlan2", 50, issues, func() bool { return !lost })
+			if (err != nil) != tc.fail {
+				t.Errorf("err=%v expected failure=%v", err, tc.fail)
+			}
+			b, err := os.ReadFile(path)
+			if tc.want == "" && !os.IsNotExist(err) || tc.want != "" && err != nil || string(b) != tc.want {
+				t.Errorf("content %q err=%v", b, err)
+			}
+			if tc.name == "unchanged" {
+				if now, e := os.Stat(path); e != nil || !os.SameFile(before, now) {
+					t.Fatalf("rewrote identical status: %v", e)
+				}
+			}
+			if !tc.fail {
+				card := (&server{}).evalShapingOffloadCard(dir, true)
+				if card.Metrics["ipv6_capacity"] != tc.over || card.Metrics["restore_pending"] != false {
+					t.Fatal(card)
+				}
+			}
+		})
+	}
+}

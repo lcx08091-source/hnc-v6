@@ -86,6 +86,15 @@ type V6AppLimitSlotAssignment struct {
 	IPv6Targets []string `json:"ipv6_targets,omitempty"`
 }
 
+var errNativeIPv6Partial = errors.New("部分设备的 IPv6 地址归属冲突或超过上限，仅恢复了可确认的地址")
+
+type V6NativeIPv6Partial struct {
+	MarkID       int `json:"mark_id"`
+	Selected     int `json:"selected"`
+	Conflicts    int `json:"conflicts"`
+	OverCapacity int `json:"over_capacity"`
+}
+
 // V6NativeRestoreReport 汇总一次 NativeFullRestoreV6 全量原生恢复的执行明细。
 type V6NativeRestoreReport struct {
 	RestoredAtMs     int64            `json:"restored_at_ms"`
@@ -102,6 +111,8 @@ type V6NativeRestoreReport struct {
 	Complete         bool             `json:"complete"`
 	IPv6Skipped      string           `json:"ipv6_skipped,omitempty"`
 	Warnings         []string         `json:"warnings,omitempty"`
+
+	IPv6Partial map[string]V6NativeIPv6Partial `json:"ipv6_partial,omitempty"`
 }
 
 // v6SubtreeController 维护 M8 二级子树与动态 QoS 平滑调节状态。
@@ -972,6 +983,10 @@ func parseIPv6NeighDumpChunkCandidatesWithSeq(
 }
 
 func rankAndCapIPv6Neighbors(byMAC map[string]map[string]ipv6NeighCandidate, maxPerMAC int) map[string][]net.IP {
+	return selectIPv6Neighbors(byMAC, maxPerMAC, nil)
+}
+
+func selectIPv6Neighbors(byMAC map[string]map[string]ipv6NeighCandidate, maxPerMAC int, partial map[string]V6NativeIPv6Partial) map[string][]net.IP {
 	out := make(map[string][]net.IP, len(byMAC))
 	// 先排除跨接口重复归属，再为每个设备截断到上限，避免较低优先级的证据被隐藏。
 	owner := make(map[string]string)
@@ -994,16 +1009,21 @@ func rankAndCapIPv6Neighbors(byMAC map[string]map[string]ipv6NeighCandidate, max
 				cands = append(cands, c)
 			}
 		}
-		if len(cands) == 0 {
+		limit := len(cands)
+		if maxPerMAC > 0 && limit > maxPerMAC {
+			limit = maxPerMAC
+		}
+		if partial != nil && limit < len(mMap) {
+			partial[mac] = V6NativeIPv6Partial{
+				Selected: limit, Conflicts: len(mMap) - len(cands), OverCapacity: len(cands) - limit,
+			}
+		}
+		if limit == 0 {
 			continue
 		}
 		sort.Slice(cands, func(i, j int) bool {
 			return ipv6NeighCandidateBetter(cands[i], cands[j])
 		})
-		limit := len(cands)
-		if maxPerMAC > 0 && limit > maxPerMAC {
-			limit = maxPerMAC
-		}
 		ips := make([]net.IP, 0, limit)
 		for i := 0; i < limit; i++ {
 			ips = append(ips, cands[i].ip)
@@ -1024,6 +1044,45 @@ func parseIPv6NeighDumpMsgs(b []byte, allowedIfindexes map[int]bool) (map[string
 
 func DumpNativeIPv6Neighbors(allowedIfindexes map[int]bool) (map[string][]net.IP, error) {
 	return dumpNativeIPv6NeighborsOS(allowedIfindexes)
+}
+
+func v6NeighborsForSelectors(allowed map[int]bool) (map[string][]net.IP, error) {
+	if v6DumpIPv6NeighborsFn != nil {
+		return v6DumpIPv6NeighborsFn(allowed)
+	}
+	return DumpNativeIPv6Neighbors(allowed)
+}
+
+// 恢复必须在去重和裁剪前看到所有候选。兼容已有的有序地址清单注入点，
+// 同一设备的等价地址只计一次，不能把重复行算作超额地址。
+func restoreIPv6Candidates(allowed map[int]bool) (map[string]map[string]ipv6NeighCandidate, error) {
+	if v6DumpIPv6NeighborsFn == nil {
+		return v6RestoreCandidatesFn(allowed)
+	}
+	rows, err := v6DumpIPv6NeighborsFn(allowed)
+	if err != nil {
+		return nil, err
+	}
+	all := make(map[string]map[string]ipv6NeighCandidate, len(rows))
+	for raw, ips := range rows {
+		mac := strings.ToLower(strings.TrimSpace(raw))
+		if !macRE.MatchString(mac) {
+			continue
+		}
+		if all[mac] == nil {
+			all[mac] = make(map[string]ipv6NeighCandidate)
+		}
+		for _, ip := range ips {
+			if !isSubtreeGlobalOrULAIPv6(ip) {
+				continue
+			}
+			key := ip.String()
+			if _, ok := all[mac][key]; !ok {
+				all[mac][key] = ipv6NeighCandidate{ip: ip, ipStr: key, orderIdx: len(all[mac])}
+			}
+		}
+	}
+	return all, nil
 }
 
 // NativeSyncIPv6FiltersWithDirV6 在持有 run/v6_sync.lock 互斥锁保护下同步受控设备的 128-bit IPv6 u32 过滤器,
@@ -1100,11 +1159,7 @@ func nativeSyncIPv6FiltersCore(hncDir string, downIfindexes []int, ifbIfindex in
 	}
 	defer unlock()
 	if addresses == nil {
-		dumpFn := v6DumpIPv6NeighborsFn
-		if dumpFn == nil {
-			dumpFn = DumpNativeIPv6Neighbors
-		}
-		rows, err := dumpFn(allow)
+		rows, err := v6NeighborsForSelectors(allow)
 		if err != nil {
 			return 0, err
 		}
@@ -1201,7 +1256,8 @@ func (s *server) CurrentDynamicQoSRatios() QoSDynamicRatios {
 
 var (
 	v6ResolveIfaceIndexFn      = nlIfaceIndexByName
-	v6DumpIPv6NeighborsFn      = DumpNativeIPv6Neighbors
+	v6DumpIPv6NeighborsFn      func(map[int]bool) (map[string][]net.IP, error)
+	v6RestoreCandidatesFn      = dumpIPv6Candidates
 	v6SyncOwnedDeviceFn        = syncOwnedDeviceV6
 	v6ResolveRestoreBinFn      = resolveIptablesRestoreBin
 	v6RestoreAppQoSFn          = syncNativeAppQoS
@@ -1240,10 +1296,10 @@ func buildFirewallPayloadsWithIPv6(hncDir string, root map[string]any, liveIPv4 
 	if err != nil {
 		return nil, nil
 	}
-	if liveIPv6 == nil && (len(marked) > 0 || len(blocked) > 0) && v6DumpIPv6NeighborsFn != nil {
+	if liveIPv6 == nil && (len(marked) > 0 || len(blocked) > 0) {
 		if iface := readHotspotIfaceName(hncDir); iface != "" {
 			if idx, err := v6ResolveIfaceIndexFn(iface); err == nil && idx > 0 {
-				if nm, err := v6DumpIPv6NeighborsFn(map[int]bool{idx: true}); err == nil {
+				if nm, err := v6NeighborsForSelectors(map[int]bool{idx: true}); err == nil {
 					liveIPv6 = firewallIPv6FromNeighbors(nm)
 				}
 			}
@@ -1373,7 +1429,13 @@ func queueReplayNeedsRetry(err error) bool {
 	return err != nil && err != errDelayReplayDownOnly && err != errDelayReplayUnobservable && err != errSQMReplayDownOnly
 }
 
-func replayNativeDelay(hncDir string, ifaces []string, mac, ip string, mid int) error {
+// 单口、双向分类器已核验，且本次只能覆盖部分实时地址。保留原始接口
+// 代次，避免 TC 锁交接期间沿用另一个热点的快照。
+type nativeIPv6Leaf struct {
+	ap, ifb, limit int
+}
+
+func replayNativeDelay(hncDir string, ifaces []string, mac, ip string, mid int, leaf ...*nativeIPv6Leaf) error {
 	dm, ok, err := rulesStore.GetDeviceMap(hncDir, mac)
 	if err != nil || !ok || anyToRuleInt(dm["mark_id"]) != mid || mid < 1 || mid > 99 {
 		return errors.New("设备标记已变化，请重试")
@@ -1389,6 +1451,9 @@ func replayNativeDelay(hncDir string, ifaces []string, mac, ip string, mid int) 
 		return errors.New("热点未开启，弱网模拟待恢复")
 	}
 	change := &delayChange{dir: hncDir, mac: mac, mid: mid, before: dm, old: target, iface: ifaces[0]}
+	if len(leaf) == 1 {
+		change.restoreIPv6 = leaf[0]
+	}
 	if res := change.pinState(ifaces[0]); res.Error != "" {
 		return errors.New(res.Detail)
 	}
@@ -1444,7 +1509,7 @@ func replayNativeDelay(hncDir string, ifaces []string, mac, ip string, mid int) 
 
 // 复用手动设备 SQM 的实际下发与收据校验。旧版同时配置了弱网时由
 // replayNativeDelay 接管叶子，直到 delay_clear 才恢复低延迟配置。
-func replayNativeSQM(dir string, ifaces []string, mac, ip string, mid int) error {
+func replayNativeSQM(dir string, ifaces []string, mac, ip string, mid int, leaf ...*nativeIPv6Leaf) error {
 	d, r := startDelayChange(dir, mac)
 	if d == nil {
 		return errors.New(r.Detail)
@@ -1456,6 +1521,9 @@ func replayNativeSQM(dir string, ifaces []string, mac, ip string, mid int) error
 		return errors.New("热点未开启，设备低延迟待恢复")
 	}
 	d.iface = ifaces[0]
+	if len(leaf) == 1 {
+		d.restoreIPv6 = leaf[0]
+	}
 	if res := d.pinState(ifaces[0]); res.Error != "" {
 		return errors.New(res.Detail)
 	}
@@ -1500,6 +1568,10 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 
 	// 包括锁冲突与输入缺失的早退也必须替换上一次「成功」摘要。
 	defer func() {
+		// 这是最后执行的收尾。只在不存在其它错误时报告无需整树重试的覆盖缺口。
+		if retErr == nil && len(rep.IPv6Partial) != 0 {
+			retErr = errNativeIPv6Partial
+		}
 		rep.Complete = retErr == nil
 		if retErr != nil {
 			// VPN 警告可能已经存在，仍要保留其后发生的独立错误。
@@ -1524,10 +1596,11 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 	}()
 
 	// 持 TC 锁时不调用 actor。动态策略在所有设备的根恢复后统一核验和重放。
-	unlock, lockErr := acquireNativeDataplaneLock(s.hncDir, "v6_full_restore")
+	lease, lockErr := acquireNativeDataplaneLease(s.hncDir, "v6_full_restore")
 	if lockErr != nil {
 		return rep, lockErr
 	}
+	unlock := lease.release
 	locked := true
 	defer func() {
 		if locked {
@@ -1647,6 +1720,16 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 	if deviceErr != nil {
 		return rep, errors.Join(deviceErr, markLimitRepair(s.hncDir))
 	}
+	// 配置错误在拓扑变更前拒绝。原生匹配和防火墙最多共同保证 16 个，
+	// 更小的显式上限必须同时约束原生过滤器和随后交给脚本的已确认子集。
+	v6Limit := v6IPv6MaxAddrs
+	if raw := os.Getenv("HNC_V6_MAX_ADDRS"); raw != "" && ipv6StackStateFn() != fwStackDisabled {
+		n, err := strconv.ParseUint(raw, 10, 16)
+		if err != nil || n < 1 || n > 256 {
+			return rep, errors.New("IPv6 地址上限无效")
+		}
+		v6Limit = min(int(n), v6Limit)
+	}
 	// 2. 独立的 VPN 失败不应阻断限速恢复，但整轮仍须报告部分失败。
 	miSnap, miErr := v6ReconcileRestoreFn(s)
 	if miErr != nil {
@@ -1701,16 +1784,40 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 			}
 		}
 		var neighByMAC map[string][]net.IP
+		var partial map[string]V6NativeIPv6Partial
 		needV6, whyV6 := restoreRequiresIPv6(rep.DownstreamIfaces)
 		rep.IPv6Skipped = whyV6
 		if needV6 {
-			var nErr error
-			neighByMAC, nErr = v6DumpIPv6NeighborsFn(allowIfidx)
+			candidates, nErr := restoreIPv6Candidates(allowIfidx)
 			if nErr != nil {
 				return rep, errors.Join(fmt.Errorf("IPv6 邻居清单不可用: %w", nErr), markLimitRepair(s.hncDir))
 			}
+			partial = make(map[string]V6NativeIPv6Partial)
+			neighByMAC = selectIPv6Neighbors(candidates, v6IPv6MaxAddrs, partial)
 		}
 		devIPv6ByMAC := firewallIPv6FromNeighbors(neighByMAC)
+		// HNC_V6_MAX_ADDRS 只约束设备 TC 分类器。黑名单和防火墙继续
+		// 使用原来的地址范围，并与 TC 共享同一份归属和优先级证据。
+		tcIPv6 := make(map[string][]string, len(devSpecs))
+		for _, ds := range devSpecs {
+			ips := devIPv6ByMAC[ds.mac]
+			reason := partial[ds.mac]
+			if len(ips) > v6Limit {
+				reason.OverCapacity += len(ips) - v6Limit
+				ips = ips[:v6Limit]
+			}
+			tcIPv6[ds.mac] = ips
+			if reason.Conflicts == 0 && reason.OverCapacity == 0 {
+				continue
+			}
+			if rep.IPv6Partial == nil {
+				rep.IPv6Partial = make(map[string]V6NativeIPv6Partial)
+			}
+			reason.MarkID, reason.Selected = ds.mid, len(ips)
+			rep.IPv6Partial[ds.mac] = reason
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("设备 %s IPv6 已选 %d 个地址，归属冲突 %d 个，超过上限 %d 个",
+				ds.mac, reason.Selected, reason.Conflicts, reason.OverCapacity))
+		}
 
 		// 先完成两族预检，再提交设备和应用链。每次提交都要满足 mangle 和 filter，
 		// 清理、重挂和统计挂点操作结束后再次整表读回。
@@ -1824,7 +1931,7 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 					continue
 				}
 				markVal, markMask := readDeviceMarkSpec(s.hncDir, ds.mid)
-				needV6 := len(devIPv6ByMAC[ds.mac]) != 0
+				needV6 := len(tcIPv6[ds.mac]) != 0
 				for i, idx := range downIfindexes {
 					name := rep.DownstreamIfaces[i]
 					effDn := scaledDownBps(ds.dnBps, scaleByIndex[idx])
@@ -1953,9 +2060,12 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 			for mac := range failed {
 				delete(midByMAC, mac)
 			}
-			synced, nErr := nativeSyncIPv6FiltersCore(s.hncDir, downIfindexes, ifbIdx, midByMAC, upLimitedMAC, devIPv6ByMAC)
+			synced, nErr := nativeSyncIPv6FiltersCore(s.hncDir, downIfindexes, ifbIdx, midByMAC, upLimitedMAC, tcIPv6)
 			rep.IPv6AddrsSynced = synced
 			deviceFailure("", nErr)
+			if deviceErr == nil && len(downIfindexes) == 1 {
+				deviceFailure("", syncNativeIPv6Capacity(s.hncDir, rep.DownstreamIfaces[0], downIfindexes[0], rep.IPv6Partial, lease.current))
+			}
 		}
 	} else {
 		deviceFailure("", errors.New("无可用的原生下游整形接口"))
@@ -1971,12 +2081,17 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 			if failed[""] || failed[ds.mac] {
 				continue
 			}
+			var leaf *nativeIPv6Leaf
+			if coverage, ok := rep.IPv6Partial[ds.mac]; ok && len(downIfindexes) == 1 && ifbIdx > 0 &&
+				(coverage.Selected > 0 || validStrictIPv4(ds.ipv4)) {
+				leaf = &nativeIPv6Leaf{ap: downIfindexes[0], ifb: ifbIdx, limit: v6Limit}
+			}
 			var err error
 			switch {
 			case ds.hasDelay:
-				err = replayNativeDelay(s.hncDir, rep.DownstreamIfaces, ds.mac, ds.ipv4, ds.mid)
+				err = replayNativeDelay(s.hncDir, rep.DownstreamIfaces, ds.mac, ds.ipv4, ds.mid, leaf)
 			case ds.hasSQM:
-				err = replayNativeSQM(s.hncDir, rep.DownstreamIfaces, ds.mac, ds.ipv4, ds.mid)
+				err = replayNativeSQM(s.hncDir, rep.DownstreamIfaces, ds.mac, ds.ipv4, ds.mid, leaf)
 			}
 			if err != nil {
 				retryQueue = retryQueue || queueReplayNeedsRetry(err)
@@ -2034,7 +2149,9 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 		if failed[""] || failed[ds.mac] || ds.pendingSync {
 			continue
 		}
-		rep.DevicesRestored++
+		if _, partial := rep.IPv6Partial[ds.mac]; !partial {
+			rep.DevicesRestored++
+		}
 		rep.AppLimitClasses += len(byDevAsg[ds.mid])
 		if ds.appQoSOn {
 			rep.AppQoSDevices++
@@ -2162,6 +2279,10 @@ func (s *server) apiV6NativeSubtreesPost(w http.ResponseWriter, r *http.Request)
 			defer s.manualRepair.Store(false)
 			return s.NativeFullRestoreV6()
 		}()
+		if err == errNativeIPv6Partial {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "status": actionStatusPartial, "detail": err.Error(), "error": err.Error(), "report": rep, "dynamic_qos": rep.QoSRatios})
+			return
+		}
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error(), "report": rep, "dynamic_qos": rep.QoSRatios})
 			return

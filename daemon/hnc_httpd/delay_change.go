@@ -28,6 +28,7 @@ type delayChange struct {
 	stateIface, plannedIP string
 	ifindex               int
 	commandDeadline       time.Time
+	restoreIPv6           *nativeIPv6Leaf
 }
 
 // 交互请求从取得 actionMu 开始预算。120 秒响应中，锁等待至多 12 秒，

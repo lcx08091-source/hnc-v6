@@ -1780,6 +1780,10 @@ func dumpNativeIPv6NeighborsOS(_ map[int]bool) (map[string][]net.IP, error) {
 	return nil, errNetlinkUnsupportedOS
 }
 
+func dumpIPv6Candidates(_ map[int]bool) (map[string]map[string]ipv6NeighCandidate, error) {
+	return nil, errNetlinkUnsupportedOS
+}
+
 func cancelFirewallCompensation(_, _ string) {}
 func storedBlacklistIntent(dir, mac string) (bool, error) {
 	return rulesStore.IsBlacklisted(dir, mac), nil

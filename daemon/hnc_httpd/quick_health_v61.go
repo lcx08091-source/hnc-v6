@@ -521,7 +521,7 @@ func shapingRestorePartial(dir string) (partial, capacity, readable bool) {
 	if dir == "" {
 		return false, false, true
 	}
-	b, err := readStatusFile(filepath.Join(dir, "run", "tc_restore_partial"), 256<<10)
+	b, err := readStatusFile(filepath.Join(dir, "run", "tc_restore_partial"), restorePartialLimit)
 	if err != nil {
 		return false, false, os.IsNotExist(err)
 	}

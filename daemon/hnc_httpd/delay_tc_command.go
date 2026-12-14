@@ -39,11 +39,27 @@ func (d *delayChange) runTCWithin(budget int, action string, values ...string) (
 	if !d.canStartCommand(budget) {
 		return 12, delayBudgetExhausted
 	}
-	release, err := acquireNativeDataplaneLock(dir, action)
+	op := action
+	leaf := d.restoreIPv6
+	if leaf != nil {
+		if action != "set_delay" && action != "set_sqm" || leaf.limit < 1 || leaf.limit > v6IPv6MaxAddrs {
+			return 14, "IPv6 恢复参数无效"
+		}
+		op = "restore_v6_leaf"
+	}
+	lease, err := acquireNativeDataplaneLease(dir, op)
 	if err != nil {
 		return 12, "TC_ACTION_BUSY=1"
 	}
-	defer release()
+	defer lease.release()
+	// 只允许原生恢复借用本轮已经核验的地址子集。脚本还会独立检查
+	// 持锁者、同代快照、实时地址归属和两侧的实际过滤器。
+	current := func() bool {
+		if leaf == nil {
+			return true
+		}
+		return limitRootLive(dir, d.iface, leaf.ap) && limitRootLive(dir, "ifb0", leaf.ifb) && lease.current()
+	}
 	if !d.ownerCurrent() {
 		return 14, "设备编号、队列策略或接口已变化"
 	}
@@ -95,9 +111,15 @@ func (d *delayChange) runTCWithin(budget int, action string, values ...string) (
 	if action == "set_delay" || action == "set_sqm" {
 		cmd.Env = append(cmd.Env, "HNC_CLIENT_MAC="+mac)
 	}
+	if leaf != nil {
+		if !current() {
+			return 14, "IPv6 恢复期间接口或锁已改变"
+		}
+		cmd.Env = append(cmd.Env, "HNC_V6_MAX_ADDRS="+strconv.Itoa(leaf.limit))
+	}
 	finish := laneShellExec.begin()
 	rc, out := captureHelper(ctx, cmd, budget, 4096)
-	if !d.ownerCurrent() {
+	if !current() || !d.ownerCurrent() {
 		rc, out = 14, "操作期间设备编号、队列策略或接口已变化"
 	}
 	if rc != 0 {
