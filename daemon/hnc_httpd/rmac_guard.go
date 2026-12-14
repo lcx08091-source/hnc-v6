@@ -21,6 +21,7 @@ import (
 const (
 	rmacAutoInheritedMax = 1024
 	rmacAutoInheritedTTL = int64(90 * 86400)
+	rmacLiveSeconds      = 120
 )
 
 type rmacPolicy struct {
@@ -227,10 +228,33 @@ func rmacLiveIP(raw any, now int64) string {
 	dm, _ := raw.(map[string]any)
 	ip := strings.TrimSpace(asString(dm["ip"]))
 	ls, _ := toInt64(dm["last_seen"])
-	if !rmacValidCleanIP(ip) || dm["online"] == false || ls != 0 && (ls < now-120 || ls > now+5) {
+	if !rmacValidCleanIP(ip) || dm["online"] == false || ls != 0 && (ls < now-rmacLiveSeconds || ls > now+5) {
 		return ""
 	}
 	return ip
+}
+
+// 旧 MAC 只有在设备表中缺席、明确离线或活动记录确实过期时才允许自动继承。
+// 等锁期间的重连可能晚于本轮时间，地址换主也会保留暂时无 IP 的活跃行。
+// 这两种情况都拿不到 rmacLiveIP，不能据此认定离线。
+func rmacSourceOffline(devices map[string]any, mac string, now int64) bool {
+	if devices == nil {
+		return false
+	}
+	for key, raw := range devices {
+		if !strings.EqualFold(strings.TrimSpace(key), mac) {
+			continue
+		}
+		d, _ := raw.(map[string]any)
+		if d["online"] == false {
+			continue
+		}
+		ls, valid := toInt64(d["last_seen"])
+		if !valid || ls <= 0 || ls >= now-rmacLiveSeconds {
+			return false
+		}
+	}
+	return true
 }
 
 // 旧版只保存模式和时间，无法证明当前规则仍是旧版加的。仅在确认
@@ -449,7 +473,7 @@ func (s *server) rmacReconcile(now time.Time) {
 				continue
 			}
 			best := cands[0]
-			if best.Score < pol.AutoInheritScore || best.Score > 100 || onlineIP[best.OldMAC] != "" || !st0.canAutoMigrate(newMAC, best.OldMAC) {
+			if best.Score < pol.AutoInheritScore || best.Score > 100 || !rmacSourceOffline(devsRaw, best.OldMAC, nowU) || !st0.canAutoMigrate(newMAC, best.OldMAC) {
 				continue
 			}
 			if _, gone := aliases[newMAC]; gone {
@@ -495,7 +519,7 @@ func (s *server) rmacReconcile(now time.Time) {
 
 			latest := mfLatest.Suggestions[newMAC]
 			stale := s.draining.Load() || !stLatest.canAutoMigrate(newMAC, best.OldMAC) ||
-				(rulesErr != nil && !os.IsNotExist(rulesErr)) || rmacLiveIP(devLatest[newMAC], nowU) == "" || rmacLiveIP(devLatest[best.OldMAC], nowU) != "" ||
+				(rulesErr != nil && !os.IsNotExist(rulesErr)) || rmacLiveIP(devLatest[newMAC], nowU) == "" || !rmacSourceOffline(devLatest, best.OldMAC, nowU) ||
 				len(latest) == 0 || latest[0].OldMAC != best.OldMAC || latest[0].Score != best.Score
 			var err error
 			partial := false
