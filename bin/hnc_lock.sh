@@ -22,7 +22,7 @@
 # 失败策略:
 #   - 5 秒超时 → 返回 11(调用方可选择重试或放弃)
 #   - gate 超时等 per-MAC 时保守让步(rmdir gate 并返回 11,不强拆 per-MAC)
-#   - stale 锁(PID 已死)在 20 轮检查后自动回收
+#   - stale 锁(PID 已死)在等待约 2 秒后自动回收
 #
 # gate 传递(v5.9.0):
 #   gate 持有者(如 tc_manager restore)fork 出的子进程(iptables_manager
@@ -52,23 +52,59 @@ LOCK_ROOT="$HNC_DIR/run/lock"
 MAC_LOCK_DIR="$LOCK_ROOT/mac"
 GATE_LOCK="$LOCK_ROOT/gate"
 
-# 超时常数(和 json_set.sh 一致, 50 轮 × 100ms = 5 秒)
-_LOCK_TIMEOUT_ROUNDS=50
-_LOCK_STALE_CHECK_ROUND=20  # 第 20 轮开始检查 stale
-
 mkdir -p "$MAC_LOCK_DIR" 2>/dev/null
 
 # ═══ 内部工具 ═══════════════════════════════════════════════════
 
-# 短睡眠(100ms),兼容多种环境
-# Android toybox / busybox 通常有 usleep 微秒
-# Debian/Alpine CI 容器 sleep 支持小数
-# 老 POSIX 严格 shell 只支持整秒 sleep
-# 按精度优先级依次尝试: usleep(us) > sleep 0.1 > sleep 1
-_short_sleep() {
-    usleep 100000 2>/dev/null && return 0
-    sleep 0.1 2>/dev/null && return 0
-    sleep 1
+# 竞争等待按阶段计时。使用 shell 内建读 CLOCK_BOOTTIME，避免调整墙钟或
+# 每轮 fork 影响截止时间。变量由 mac_lock/gate_lock 局部声明，两阶段单独重置。
+_lock_clock() {
+    local sec frac rest
+    { IFS='. ' read -r sec frac rest < /proc/uptime; } 2>/dev/null || return 1
+    case "$sec" in ''|0?*|*[!0-9]*|??????????*) return 1 ;; esac
+    case "$frac" in [0-9][0-9]) ;; *) return 1 ;; esac
+    _hl_sec=$sec
+    _hl_cs=$((1$frac - 100))  # 08、09 也按十进制解析
+}
+
+_lock_begin() {
+    _hl_used=0
+    _hl_next=200
+    _hl_start=
+    if _lock_clock; then
+        _hl_start=$_hl_sec
+        _hl_initial=$_hl_cs
+    fi
+}
+
+_lock_pending() {
+    [ "$_hl_used" -lt 500 ] || return 1
+    if [ -n "$_hl_start" ] && _lock_clock; then
+        local delta=$((_hl_sec - _hl_start))
+        [ "$delta" -le 5 ] || return 1
+        # 只把秒差换算成厘秒，避免长 uptime 在 32 位 shell 上溢出。
+        delta=$((delta * 100 + _hl_cs - _hl_initial))
+        if [ "$delta" -gt "$_hl_used" ]; then _hl_used=$delta; fi
+    fi
+    [ "$_hl_used" -lt 500 ]
+}
+
+# 休眠前也检查预算。读不到 uptime 时仍累计已花的睡眠时间，最多 50 轮。
+_lock_pause() {
+    _lock_pending || return 1
+    if usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null; then
+        _hl_used=$((_hl_used + 10))
+    elif [ "$_hl_used" -le 400 ] && sleep 1; then
+        _hl_used=$((_hl_used + 100))
+    else
+        return 1
+    fi
+}
+
+_lock_reclaim_due() {
+    [ "$_hl_used" -ge "$_hl_next" ] || return 1
+    _hl_next=$(((_hl_used / 100 + 1) * 100))
+    _try_reclaim_stale "$1" && [ ! -e "$1" ] && [ ! -L "$1" ]
 }
 
 # 测试 hook 点。生产模式 HNC_LOCK_HOOK 未设置 → 立即返回(零开销分支)
@@ -114,7 +150,7 @@ _mac_sanitize() {
 # rc3.1.34 修 #27/#22: 之前空 PID 文件场景永远 return 1, 如果某进程 mkdir
 # lockdir 成功但在 `echo $$ > pid` 之前崩了 (kill -9 / OOM 杀子进程 / 父进程
 # trap 异常退出绕过 EXIT trap), pid 文件永远不会出现, 锁永久卡住. 之前其他
-# 进程要等到 _LOCK_TIMEOUT_ROUNDS (默认 50 轮 = 5s) 才超时返 11, 但**下次**
+# 进程要等到 5s 才超时返 11, 但**下次**
 # 调用还是同样卡 5s, 模块整体被一个被遗忘的 lockdir 永久拖累.
 #
 # 修法: 用 lockdir mtime 判断空 PID 持续多久. 正常进程 mkdir → echo 之间是
@@ -171,11 +207,14 @@ _try_reclaim_stale() {
 # v5.9.0 gate 传递: 调用链上游是否持有 gate(见文件头"gate 传递"一节)。
 # 仅当 env 声称的持有者与 gate/pid 文件内容一致时才算数,
 # 防止 stale/伪造 env 在别人持 gate 时冒领豁免。
+_gate_owner_is() {
+    [ -n "$1" ] && [ -d "$GATE_LOCK" ] && [ ! -L "$GATE_LOCK" ] &&
+        [ -f "$GATE_LOCK/pid" ] && [ ! -L "$GATE_LOCK/pid" ] &&
+        [ "$(cat "$GATE_LOCK/pid" 2>/dev/null)" = "$1" ]
+}
+
 _gate_held_by_caller() {
-    [ -n "${HNC_GATE_HELD:-}" ] || return 1
-    [ -d "$GATE_LOCK" ] || return 1
-    [ "$(cat "$GATE_LOCK/pid" 2>/dev/null)" = "$HNC_GATE_HELD" ] || return 1
-    return 0
+    _gate_owner_is "${HNC_GATE_HELD:-}"
 }
 
 # mac_lock <mac>
@@ -186,16 +225,14 @@ mac_lock() {
     mac=$(_mac_sanitize "$1") || return 1
 
     local lockdir="$MAC_LOCK_DIR/$mac"
-    local i=0
+    local _hl_sec _hl_cs _hl_start _hl_initial _hl_used _hl_next
 
-    while [ $i -lt $_LOCK_TIMEOUT_ROUNDS ]; do
+    _lock_begin
+    while _lock_pending; do
         # 1. 门禁检查: gate 被占 → 等(v5.9.0: 上游调用链自己持 gate 则豁免)
         if [ -d "$GATE_LOCK" ] && ! _gate_held_by_caller; then
-            if [ "$i" -ge 20 ] && [ $(( (i - 20) % 10 )) -eq 0 ]; then
-                _try_reclaim_stale "$GATE_LOCK"
-            fi
-            _short_sleep
-            i=$((i+1))
+            _lock_reclaim_due "$GATE_LOCK" && continue
+            _lock_pause || break
             continue
         fi
 
@@ -211,8 +248,7 @@ mac_lock() {
             if [ -d "$GATE_LOCK" ] && ! _gate_held_by_caller; then
                 rm -f "$lockdir/pid"
                 rmdir "$lockdir" 2>/dev/null
-                _short_sleep
-                i=$((i+1))
+                _lock_pause || break
                 continue
             fi
 
@@ -222,15 +258,12 @@ mac_lock() {
             return 0
         fi
 
-        # 抢锁失败(别人占着): 第 20 轮起检查 stale,之后每 10 轮重查
+        # 抢锁失败(别人占着): 等待约 2 秒后检查 stale，之后每秒重查
         # (回移自 5.9.91 分叉线: 原来只在第 20 轮查一次,长等待期间持锁者
         # 恰好崩溃会白等到底)
-        if [ "$i" -ge 20 ] && [ $(( (i - 20) % 10 )) -eq 0 ]; then
-            _try_reclaim_stale "$lockdir"
-        fi
+        _lock_reclaim_due "$lockdir" && continue
 
-        _short_sleep
-        i=$((i+1))
+        _lock_pause || break
     done
 
     return 11  # 超时
@@ -263,7 +296,7 @@ _HNC_LOCK_CLI=0
 _HNC_GATE_AUTO_HELD=0
 
 gate_lock() {
-    local i=0
+    local _hl_sec _hl_cs _hl_start _hl_initial _hl_used _hl_next
     local acquired=0  # 明确标记是否真的通过 mkdir 抢到锁
     local _cur_holder="${HNC_LOCK_HOLDER_PID:-$$}"
 
@@ -278,7 +311,8 @@ gate_lock() {
     fi
 
     # 阶段 1: 抢 gate/
-    while [ $i -lt $_LOCK_TIMEOUT_ROUNDS ]; do
+    _lock_begin
+    while _lock_pending; do
         if _gate_held_by_caller; then
             local _d2
             _d2=$(cat "$GATE_LOCK/depth" 2>/dev/null)
@@ -296,13 +330,10 @@ gate_lock() {
             break
         fi
 
-        # stale 检查(同上,第 20 轮起每 10 轮重查)
-        if [ "$i" -ge 20 ] && [ $(( (i - 20) % 10 )) -eq 0 ]; then
-            _try_reclaim_stale "$GATE_LOCK"
-        fi
+        # stale 检查(同上，首次约 2 秒)
+        _lock_reclaim_due "$GATE_LOCK" && continue
 
-        _short_sleep
-        i=$((i+1))
+        _lock_pause || break
     done
 
     if [ $acquired -ne 1 ]; then
@@ -314,12 +345,14 @@ gate_lock() {
     # 阶段 2: 等所有 per-MAC 释放
     # 注意: 此时已经抢到 gate,新的 mac_lock 会被挡住(步骤 1 检查 gate)
     # 只需要等已经在执行的 per-MAC 自然结束
-    local j=0
-    while [ $j -lt $_LOCK_TIMEOUT_ROUNDS ]; do
+    local reclaimed=0 dir
+    _lock_begin
+    while _lock_pending; do
         # ls -A: list 非隐藏文件(包括目录)
         # 2>/dev/null: MAC_LOCK_DIR 不存在时静默
         local active
-        active=$(ls -A "$MAC_LOCK_DIR" 2>/dev/null)
+        active=$(ls -A "$MAC_LOCK_DIR" 2>/dev/null) || break
+        _gate_owner_is "$_cur_holder" || return 11
         if [ -z "$active" ]; then
             # 全部释放: source 模式下自动导出 HNC_GATE_HELD, 使同进程嵌套或子脚本调用天然重入安全
             if [ "${_HNC_LOCK_CLI:-0}" != "1" ] && [ -z "${HNC_GATE_HELD:-}" ]; then
@@ -332,17 +365,23 @@ gate_lock() {
 
         # 对每个卡住的 mac 锁检查 stale(持有者死了就拆)
         # 这样 gate 不被一个崩溃的 per-MAC 持有者无限卡住
+        reclaimed=0
         for dir in "$MAC_LOCK_DIR"/*; do
             [ -d "$dir" ] || continue
-            _try_reclaim_stale "$dir"
+            _lock_pending || break 2
+            if _try_reclaim_stale "$dir" && [ ! -e "$dir" ]; then reclaimed=1; fi
         done
+        # 刚回收最后一把锁时，立即复查列表，避免整秒等待跨过截止时间。
+        if [ "$reclaimed" = 1 ]; then
+            active=$(ls -A "$MAC_LOCK_DIR" 2>/dev/null) || break
+            [ -z "$active" ] && continue
+        fi
 
-        _short_sleep
-        j=$((j+1))
+        _lock_pause || break
     done
 
-    # 阶段 2 超时: per-MAC 有活进程还在跑,保守让步
-    # 不强拆 per-MAC(那会破坏并发安全)
+    # 等待超时或无法列举时，只能让出本次持有的门锁。
+    _gate_owner_is "$_cur_holder" || return 11
     rm -f "$GATE_LOCK/depth" "$GATE_LOCK/pid" 2>/dev/null
     rmdir "$GATE_LOCK" 2>/dev/null
     return 11
