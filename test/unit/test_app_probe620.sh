@@ -172,3 +172,120 @@ if ap620_seed dual &&
     cmp -s "$ap6" "$HNC_DIR/other" && [ ! -e "$ap_run/app_limits.ip6" ]; then test_pass
 else test_fail "撤销读回或重试错误，rc=$ap_rc"; fi
 mock_teardown
+
+# 只允许处理本模块的精确入口。先读全需要处理的两族，遇到外部引用时不动另一族。
+ap620_foreign() {
+    ap620_seed dual || return 1
+    ap_stage=外部引用
+    echo '-A OTHER -j HNC_APP_LIMIT_UP' >> "$ap6"
+    cp "$ap6" "$HNC_DIR/ext" || return 1
+    : > "$MOCK_LOG"
+    ! ap620_apply && [ "$ap_rc" = 14 ] && ap620_unlocked &&
+        [ -e "$ap_run/app_limit.dirty" ] && cmp -s "$ap4" "$HNC_DIR/before" &&
+        cmp -s "$ap6" "$HNC_DIR/ext" &&
+        ! grep -Eq 'tables\|.* -[AIFDXN] |tables-restore\|' "$MOCK_LOG" || return 1
+    ap_stage=重建不覆盖被引用链
+    echo '{"devices":{"aa:bb:cc:dd:ee:05":{"mark_id":5,"limit_enabled":true,"down_mbps":5}}}' > "$HNC_DIR/data/rules.json"
+    echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","online":true}}' > "$HNC_DIR/data/devices.json"
+    echo 'aa:bb:cc:dd:ee:05 douyin 2' > "$HNC_DIR/data/app_limits.flat"
+    echo '203.0.113.5 douyin aa:bb:cc:dd:ee:05' > "$ap_run/ip_app_map.flat"
+    ! ap620_apply && [ "$ap_rc" = 14 ] && ap620_unlocked &&
+        cmp -s "$ap4" "$HNC_DIR/before" && cmp -s "$ap6" "$HNC_DIR/ext" &&
+        ! grep -Eq 'tables\|.* -[AIFDXN] |tables-restore\|' "$MOCK_LOG" || return 1
+    : > "$HNC_DIR/data/app_limits.flat"
+    ap_stage=条件入口
+    cp "$HNC_DIR/before" "$ap6"
+    echo '-A FORWARD -i elsewhere -j HNC_APP_LIMIT_UP' >> "$ap4"
+    cp "$ap4" "$HNC_DIR/ext" || return 1
+    ! ap620_apply && [ "$ap_rc" = 14 ] && ap620_unlocked &&
+        cmp -s "$ap6" "$HNC_DIR/before" && cmp -s "$ap4" "$HNC_DIR/ext" &&
+        ! grep -Eq 'tables\|.* -[AIFDXN] |tables-restore\|' "$MOCK_LOG" || return 1
+    ap_stage=旧入口与重复入口
+    cp "$HNC_DIR/before" "$ap4"
+    printf '%s\n' '-N HNC_APP_LIMIT' '-A POSTROUTING -j HNC_APP_LIMIT' '-A FORWARD -j HNC_APP_LIMIT_UP' >> "$ap4"
+    ap620_apply && ap620_clean && cmp -s "$ap6" "$HNC_DIR/other" &&
+        [ ! -e "$ap_run/app_limits.ip6" ] || return 1
+    ap_stage=再次撤销无需删除空链
+    : > "$MOCK_LOG"
+    ap620_apply && ap620_clean && cmp -s "$ap6" "$HNC_DIR/other" &&
+        ! grep -Eq 'tables\|.* -[AIFDXN] |tables-restore\|' "$MOCK_LOG"
+}
+test_start "单应用限速：外部引用和条件入口中止双栈清理，空表不发删除命令"
+if ap620_foreign; then test_pass
+else test_fail "$ap_stage 未达预期，rc=$ap_rc"; fi
+mock_teardown
+
+ap620_batch() {
+    ap620_seed dual || return 1
+    # restore 返回失败且没有提交时允许兼容旧工具。部分提交时不能盲目补发。
+    cat > "$MOCK_BIN_DIR/iptables-restore" <<'AP_RESTORE'
+#!/system/bin/sh
+echo "restore|$*" >> "$MOCK_LOG"
+cat > "$HNC_DIR/submitted" || exit 1
+case "$AP_BATCH" in
+    failed) exit 1 ;;
+    partial) sed -i '/^-A FORWARD -j HNC_APP_LIMIT_UP$/d' "$HNC_DIR/app-xt.iptables.mangle"; exit 1 ;;
+    noop) exit 0 ;;
+    *) exit 1 ;;
+esac
+AP_RESTORE
+    sed -i "1c#!$HNC_TEST_SH" "$MOCK_BIN_DIR/iptables-restore" &&
+        chmod +x "$MOCK_BIN_DIR/iptables-restore" || return 1
+    : > "$MOCK_LOG"
+    ap_stage=部分提交
+    export AP_BATCH=partial
+    ! ap620_apply && [ "$ap_rc" = 14 ] && ap620_unlocked && grep -qx 1 "$ap_run/app_limits.ip6" &&
+        cmp -s "$ap6" "$HNC_DIR/before" && grep -qx -e '-N HNC_APP_LIMIT_UP' "$ap4" &&
+        grep -qx -e '-D FORWARD -j HNC_APP_LIMIT_UP' "$HNC_DIR/submitted" &&
+        ! grep -Eq 'tables\|.* -[AIFDXN] ' "$MOCK_LOG" || return 1
+    ap_stage=批次假成功
+    export AP_BATCH=noop
+    ! ap620_apply && [ "$ap_rc" = 14 ] && [ -f "$ap_run/app_limit.dirty" ] &&
+        grep -qx 1 "$ap_run/app_limits.ip6" && grep -qx -e '-N HNC_APP_LIMIT_UP' "$ap4" || return 1
+    ap_stage=原计划不变允许逐项降级
+    export AP_BATCH=failed
+    ap620_apply && ap620_clean && cmp -s "$ap6" "$HNC_DIR/other" &&
+        grep -q '^iptables|.* -X HNC_APP_LIMIT_UP$' "$MOCK_LOG" && [ ! -e "$ap_run/app_limits.ip6" ]
+}
+test_start "单应用限速：撤销批次部分提交保留待办，未提交时才可逐项降级"
+if ap620_batch; then test_pass
+else test_fail "$ap_stage 未达预期，rc=$ap_rc"; fi
+unset AP_BATCH
+mock_teardown
+
+ap620_incomplete() {
+    ap620_seed dual || return 1
+    {
+        echo "#!$HNC_TEST_SH"
+        cat <<'AP_IMAGE'
+case "$AP_IMAGE:$*" in
+    empty:*" -t mangle -S") exit 0 ;;
+    partial:*" -t mangle -S") echo '-P FORWARD ACCEPT'; exit 0 ;;
+    conflict:*" -t mangle -S") echo '-P FORWARD DROP' ;;
+    exit4:*" -t filter -S") exit 4 ;;
+    lock:*" -t mangle -D FORWARD -j HNC_APP_LIMIT_UP")
+        echo '1 foreign 1' > "$HNC_DIR/run/tc_action.lock/owner" ;;
+esac
+AP_IMAGE
+        cat "$HNC_REPO_ROOT/test/fixtures/tc_app_xt.sh"
+    } > "$MOCK_BIN_DIR/ip6tables" || return 1
+    for ap_stage in empty partial conflict exit4; do
+        : > "$MOCK_LOG"
+        export AP_IMAGE=$ap_stage
+        ! ap620_apply && [ "$ap_rc" = 14 ] && [ -e "$ap_run/app_limit.dirty" ] && ap620_unlocked &&
+            cmp -s "$ap4" "$HNC_DIR/before" && cmp -s "$ap6" "$HNC_DIR/before" &&
+            ! grep -Eq 'tables\|.* -[AIFDXN] ' "$MOCK_LOG" || return 1
+    done
+    ap_stage=删除后失锁
+    export AP_IMAGE=lock
+    : > "$MOCK_LOG"
+    ! ap620_apply && [ "$ap_rc" = 14 ] && [ -e "$ap_run/app_limit.dirty" ] &&
+        grep -qx '1 foreign 1' "$ap_run/tc_action.lock/owner" &&
+        grep -qx 1 "$ap_run/app_limits.ip6" && grep -qx -e '-N HNC_APP_LIMIT_UP' "$ap6" &&
+        ! grep -Eq '^ip6tables\|.* -[FX] ' "$MOCK_LOG"
+}
+test_start "单应用限速：清理预检拒绝空表、缺策略、重复策略和读失败，失锁后不再写"
+if ap620_incomplete; then test_pass
+else test_fail "$ap_stage 未达预期，rc=$ap_rc"; fi
+unset AP_IMAGE
+mock_teardown

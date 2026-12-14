@@ -34,7 +34,15 @@ op=$1; shift
 c=${1:-}; if [ "$#" -gt 0 ]; then shift; fi
 case "$op" in
     -L) exit 0 ;;
-    -S) awk -v c="$c" '!c||$2==c' "$f" ;;
+    -S)
+        # 像实际 xtables 一样，即使用户链为空，完整列表仍包含内置策略。
+        if [ -z "$c" ]; then
+            case "$table" in mangle|filter)
+                printf '%s\n' '-P INPUT ACCEPT' '-P FORWARD ACCEPT' '-P OUTPUT ACCEPT'
+                if [ "$table" = mangle ]; then printf '%s\n' '-P PREROUTING ACCEPT' '-P POSTROUTING ACCEPT'; fi ;;
+            esac
+        fi
+        awk -v c="$c" '!c||$2==c' "$f" ;;
     -C) grep -Fxq -e "-A $c $*" "$f" ;;
     -A) echo "-A $c $*" >> "$f" ;;
     -I)

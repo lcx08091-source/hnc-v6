@@ -774,69 +774,100 @@ $used_extra"
     return 1
 }
 
-cleanup_quic_applim() {
-    local T _k
-    for T in "$IPT" "$([ "$IPV6_OK" = 1 ] && echo "$IP6T")"; do
-        [ -z "$T" ] && continue
-        for _k in 1 2 3 4; do $T -t filter -D FORWARD -j "$CHAIN_QUIC" 2>/dev/null || break; done
-        $T -t filter -F "$CHAIN_QUIC" 2>/dev/null || true
-        $T -t filter -X "$CHAIN_QUIC" 2>/dev/null || true
+# 按实际存在的规则生成撤销计划。外部链或有条件入口引用 HNC 链时，
+# 不能先清空被引用的链再靠 -X 报错。两族全部预检后才开始写入。
+al_clean_plan() {
+    local T=$1 tab=$2 file=$3
+    $T -t "$tab" -S > "$file.raw" 2>/dev/null || return 1
+    awk -v tab="$tab" '
+        function own(c) {
+            return tab=="filter" ? c=="HNC_QUIC_APPLIM" : c~/^HNC_(APP_LIMIT(_UP|_DOWN)?|AL_C[1-9][0-9]?)$/
+        }
+        function hook(p,c) {
+            return (p=="FORWARD" && (c=="HNC_APP_LIMIT_UP" || c=="HNC_QUIC_APPLIM" || c=="HNC_APP_LIMIT")) ||
+                   (p=="POSTROUTING" && (c=="HNC_APP_LIMIT_DOWN" || c=="HNC_APP_LIMIT"))
+        }
+        NF==0 || $1~/^#/ {next}
+        $1=="-P" {
+            if(NF!=3 || $3!~/^(ACCEPT|DROP)$/ || $2!~/^(INPUT|OUTPUT|FORWARD|PREROUTING|POSTROUTING)$/ ||
+               (tab=="filter" && $2~/^(PRE|POST)ROUTING$/) || seen[$2]++) bad=1
+            policy[$2]=1
+            next
+        }
+        $1=="-N" {
+            if(NF!=2 || seen[$2]++) bad=1
+            if(own($2)) { declared[$2]=1;names[++n]=$2 }
+            next
+        }
+        $1=="-A" && NF>=2 {
+            if(own($2)) required[$2]=1
+            for(i=3;i<=NF;i++) {
+                if($i!~/^(-j|-g|--jump|--goto)$/) continue
+                if(i==NF) {bad=1;break}
+                target=$(i+1)
+                if(!own(target)) continue
+                required[target]=1
+                if(own($2)) continue
+                if(NF!=4 || $3!="-j" || !hook($2,target)) bad=1
+                else del[++d]="-D " $2 " -j " target
+            }
+            next
+        }
+        {bad=1}
+        END {
+            if(bad || !policy["FORWARD"] || (tab=="mangle" && !policy["POSTROUTING"])) exit 1
+            for(c in required) if(!declared[c]) exit 1
+            for(i=1;i<=d;i++) print del[i]
+            for(i=1;i<=n;i++) print "-F",names[i]
+            for(i=1;i<=n;i++) print "-X",names[i]
+        }' "$file.raw" > "$file"
+}
+
+al_clean_submit() {
+    local T=$1 rbin=$2 tab=$3 file=$4 op name jump target
+    [ -s "$file" ] || return 0
+    al_still_owned && al_inputs_current || return 1
+    if [ -n "$rbin" ]; then
+        { echo "*$tab" && cat "$file" && echo COMMIT; } > "$file.batch" || return 1
+        tc_lock_verify || return 1
+        if run_restore_noflush "$rbin" "$file.batch"; then return 0; fi
+        # 旧版 restore 可能不支持删除指令。部分提交或引用变化时禁止盲目重放。
+        al_clean_plan "$T" "$tab" "$file.again" && cmp -s "$file" "$file.again" || return 1
+    fi
+    while read -r op name jump target; do
+        tc_lock_verify || return 1
+        case "$op" in
+            -D) $T -t "$tab" -D "$name" -j "$target" 2>/dev/null || return 1 ;;
+            -F|-X) $T -t "$tab" "$op" "$name" 2>/dev/null || return 1 ;;
+            *) return 1 ;;
+        esac
+    done < "$file"
+}
+
+al_clean_read() {
+    local tab family T file
+    for family in v4 v6; do
+        if [ "$family" = v4 ]; then T=$IPT
+        else [ "$IPV6_OK" = 1 ] || continue; T=$IP6T; fi
+        for tab in filter mangle; do
+            file="$AL_INPUT/clean.$family.$tab"
+            al_clean_plan "$T" "$tab" "$file" || return 1
+            [ "$1" != verify ] || [ ! -s "$file" ] || return 1
+        done
     done
+    return 0
 }
 
 cleanup_ipt_app_limits() {
-    local rows
-    cleanup_ipt_attempt
-    rows=$(app_family_rows "$IPT") && [ -z "$rows" ] || return 1
-    if [ "$IPV6_OK" = 1 ]; then
-        rows=$(app_family_rows "$IP6T") && [ -z "$rows" ] || return 1
-    fi
-    tc_app_ipv6_clear "$AL_V6_RECORD"
-}
-
-cleanup_ipt_attempt() {
-    local T rbin sub c _k _batch _fam _subs
-    cleanup_quic_applim
-    for _fam in v4 v6; do
-        if [ "$_fam" = "v4" ]; then
-            T="$IPT"; rbin="$IPT_RESTORE_BIN"
-        else
-            [ "$IPV6_OK" = 1 ] || continue
-            T="$IP6T"; rbin="$IP6T_RESTORE_BIN"
+    local tab
+    al_clean_read prepare || return 1
+    for tab in filter mangle; do
+        al_clean_submit "$IPT" "$IPT_RESTORE_BIN" "$tab" "$AL_INPUT/clean.v4.$tab" || return 1
+        if [ "$IPV6_OK" = 1 ]; then
+            al_clean_submit "$IP6T" "$IP6T_RESTORE_BIN" "$tab" "$AL_INPUT/clean.v6.$tab" || return 1
         fi
-        for _k in 1 2 3 4; do $T -t mangle -D FORWARD -j "$LEGACY_CHAIN" 2>/dev/null || break; done
-        for _k in 1 2 3 4; do $T -t mangle -D FORWARD -j "$CHAIN_UP" 2>/dev/null || break; done
-        for _k in 1 2 3 4; do $T -t mangle -D POSTROUTING -j "$CHAIN_DOWN" 2>/dev/null || break; done
-        _subs=$($T -t mangle -S 2>/dev/null | awk '/^-N HNC_AL_C[1-9][0-9]?$/{print $2}')
-        if [ -n "$rbin" ]; then
-            _batch="$AL_INPUT/clean_${_fam}"
-            {
-                echo "*mangle"
-                for sub in "$LEGACY_CHAIN" "$CHAIN_UP" "$CHAIN_DOWN" $_subs; do
-                    [ -n "$sub" ] && echo ":$sub - [0:0]"
-                done
-                for sub in $_subs "$LEGACY_CHAIN" "$CHAIN_UP" "$CHAIN_DOWN"; do
-                    [ -n "$sub" ] && echo "-X $sub"
-                done
-                echo "COMMIT"
-            } > "$_batch"
-            if run_restore_noflush "$rbin" "$_batch"; then
-                rm -f "$_batch" 2>/dev/null
-                continue
-            fi
-            rm -f "$_batch" 2>/dev/null
-        fi
-        for sub in "$LEGACY_CHAIN" "$CHAIN_UP" "$CHAIN_DOWN"; do
-            $T -t mangle -F "$sub" 2>/dev/null || true
-        done
-        for c in $_subs; do
-            $T -t mangle -F "$c" 2>/dev/null || true
-            $T -t mangle -X "$c" 2>/dev/null || true
-        done
-        for sub in "$LEGACY_CHAIN" "$CHAIN_UP" "$CHAIN_DOWN"; do
-            $T -t mangle -X "$sub" 2>/dev/null || true
-        done
     done
+    al_clean_read verify && al_still_owned && tc_app_ipv6_clear "$AL_V6_RECORD"
 }
 
 prune_stale_subchains() {
@@ -1414,7 +1445,8 @@ fi
 # 避免重用槽位时旧的地址标记在新设备/应用子类上短暂生效。
 # 校验失败可能由同名接口换代或锁失效引起，不得先摘除新一代的入口。
 al_still_owned || exit 14
-al_preflight_targets && al_before_write || exit 14
+# 重建时也会覆盖整组链。与撤销共享引用检查，避免外部入口在重建后被重新分类。
+al_preflight_targets && al_clean_read prepare && al_before_write || exit 14
 AL_MUTATING=1
 detach_app_hooks && al_reset_targets 0 || exit 14
 
