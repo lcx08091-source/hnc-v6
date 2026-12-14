@@ -22,6 +22,7 @@ type delayChange struct {
 	mid                                 int
 	newMID, repairedMID, unmarked       bool
 	releaseByReadback, releaseUncertain bool
+	releaseStarted                      bool
 	before                              map[string]interface{}
 	owners                              appOwners
 	old                                 delayTarget
@@ -200,10 +201,19 @@ func (d *delayChange) iptablesBefore(action string, nextSeconds int) error {
 	if d.markBudget(delayMarkSeconds, nextSeconds) == 0 {
 		return errors.New("剩余时间不足，未执行打标变更")
 	}
+	d.refreshIP()
+	// remove 可能等待数十秒。应用分流可在此期间单独发布持有记录，
+	// 不改变 rules.json。设备标记跨下游共用，撤标前检查所有接口。
+	if action == "unmark" && deviceHasApplicationOwner(d.dir, "", d.mac, d.mid, d.before) {
+		d.releaseUncertain = true
+		return errors.New("撤标前应用归属已变化或无法核实，已保留设备标记。")
+	}
 	if !d.ownsMark(action == "unmark") {
+		if action == "unmark" {
+			d.releaseUncertain = true
+		}
 		return errors.New("设备编号、黑名单或接口已变化")
 	}
-	d.refreshIP()
 	parent, done := httpCommands.acquire()
 	defer done()
 	seconds := d.markBudget(delayMarkSeconds, nextSeconds)
@@ -445,6 +455,9 @@ func (d *delayChange) runBatch(args []string) (int, string) {
 	if seconds == 0 || parent.Err() != nil {
 		return 125, "提交前操作已取消或超时"
 	}
+	if d.unmarked {
+		d.releaseStarted = true
+	}
 	return runBinWithLimits(parent, d.dir, script, args, seconds, limit)
 }
 
@@ -469,7 +482,7 @@ func (d *delayChange) confirmRelease(before, fields map[string]any, timedOut boo
 		return errors.New("设备编号归属不明确")
 	}
 	owners, err := readAppOwners(d.dir)
-	if err != nil || owners.holds(d.iface, d.mac, d.mid, dm) || !d.sameGeneration() {
+	if err != nil || owners.holds("", d.mac, d.mid, dm) || !d.sameGeneration() {
 		d.releaseUncertain = true
 		return errors.New("设备编号释放时应用或接口归属已变化")
 	}
@@ -518,7 +531,7 @@ func (d *delayChange) releaseScriptFields(fields map[string]any) error {
 	if err != nil || !d.ownsMarkIn(root, true) || anyToRuleString(fields["mark_id"]) != "0" {
 		return errors.New("设备标记已变化")
 	}
-	if deviceHasApplicationOwner(d.dir, d.iface, d.mac, d.mid, d.before) {
+	if deviceHasApplicationOwner(d.dir, "", d.mac, d.mid, d.before) {
 		d.releaseUncertain = true
 		return errors.New("设备应用策略已变化，保留编号")
 	}
@@ -574,13 +587,16 @@ func (d *delayChange) writeFields(fields map[string]interface{}) error {
 		if err != nil || !d.stillOwns(dm) || d.unmarked && rmacBlacklistedMACSet(root)[d.mac] {
 			return errors.New("设备配置已变化")
 		}
-		if d.unmarked && deviceHasApplicationOwner(d.dir, d.iface, d.mac, d.mid, dm) {
+		if d.unmarked && deviceHasApplicationOwner(d.dir, "", d.mac, d.mid, dm) {
 			d.releaseUncertain = true
 			return errors.New("设备应用策略已变化，保留编号")
 		}
 		dm, _ = getOrEnsureDeviceEntryLocked(root, d.mac, true)
 		if dm == nil {
 			return errors.New("设备配置已变化")
+		}
+		if d.unmarked {
+			d.releaseStarted = true
 		}
 		for key, v := range fields {
 			dm[key] = v
@@ -600,17 +616,26 @@ func (d *delayChange) save(t delayTarget, mode string) error {
 	return d.writeFields(fields)
 }
 
+// 编号可能已经换主。只通知全局恢复，不能覆盖接管者的 tc_delay_<mid>。
+func (d *delayChange) releasePending(r actionResp) actionResp {
+	r.OK = false
+	r = r.withStatus(actionStatusPartial).withStep("rollback", actionStepFailed)
+	if err := markLimitRepair(d.dir); err != nil {
+		log.Printf("无法标记设备策略待同步: %v", err)
+		r.Detail += " 无法记录待同步状态，请手动核验队列。"
+		return r.withStep("repair", actionStepFailed)
+	}
+	return r.withStep("repair", actionStepPending)
+}
+
 func (d *delayChange) pending(r actionResp) actionResp {
 	if d.releaseUncertain {
 		// 释放方仍可能提交，不能以旧编号写本地标志、重打标或恢复队列。
-		r.OK = false
 		r.Detail += " 编号归属尚未确认，未按旧编号回放。"
-		r = r.withStatus(actionStatusPartial).withStep("rollback", actionStepFailed)
-		if err := markLimitRepair(d.dir); err != nil {
-			log.Printf("无法标记设备策略待同步: %v", err)
-			return r.withStep("repair", actionStepFailed)
+		if !d.unmarked {
+			r = r.withStep("unmark", actionStepSkipped)
 		}
-		return r.withStep("repair", actionStepPending)
+		return d.releasePending(r)
 	}
 	if d.mid > 0 {
 		dm, ok, err := rulesStore.limitDeviceAndSlot(d.dir, d.mac)
@@ -640,19 +665,33 @@ func (d *delayChange) releaseNew(r actionResp, removeClass bool) actionResp {
 	if !d.newMID {
 		return r
 	}
+	incomplete := func(step, label string, started bool) actionResp {
+		state, reason := actionStepSkipped, "未启动"
+		if started {
+			state, reason = actionStepFailed, "结果未核实"
+		}
+		r.Detail += " 补偿时" + label + reason + "，请核对设备状态。"
+		return d.releasePending(r.withStep(step, state))
+	}
 	dm, ok, err := rulesStore.limitDeviceAndSlot(d.dir, d.mac)
 	if err != nil || !ok || !d.stillOwns(dm) ||
-		anyToRuleBool(dm["limit_enabled"]) || deviceHasSecondaryQdiscOwner(d.dir, d.iface, d.mac, d.mid, dm) ||
+		anyToRuleBool(dm["limit_enabled"]) || deviceHasSecondaryQdiscOwner(d.dir, "", d.mac, d.mid, dm) ||
 		rulesStore.IsBlacklisted(d.dir, d.mac) {
-		return d.pending(r)
+		if removeClass {
+			return incomplete("remove", "移除设备队列", false)
+		}
+		return incomplete("unmark", "撤销设备标记", false)
 	}
 	if removeClass {
 		if rc, out := d.runTC("remove"); rc != 0 || !delayRateCleared(out, false) {
-			return d.pending(r)
+			return incomplete("remove", "移除设备队列", rc != 11 && rc != 12)
 		}
 	}
-	if d.iptables("unmark") != nil || d.writeFields(map[string]interface{}{"mark_id": 0}) != nil {
-		return d.pending(r)
+	if err := d.iptables("unmark"); err != nil {
+		return incomplete("unmark", "撤销设备标记", d.unmarked)
+	}
+	if err := d.writeFields(map[string]interface{}{"mark_id": 0}); err != nil {
+		return incomplete("release", "写回设备编号", d.releaseStarted)
 	}
 	return r.withStep("rollback", actionStepCompensated)
 }
