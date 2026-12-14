@@ -22,7 +22,8 @@ func limitRepairPath(dir string, mid int) string {
 	return filepath.Join(dir, "run", fmt.Sprintf("tc_limit_repair_%d", mid))
 }
 
-func beginLimitRepair(dir, mac string, mid int) (limitRepairTicket, error) {
+// 只读检查原有记录，离线预设和无热点清除也要核对，不创建新票。
+func inspectLimitRepair(dir, mac string, mid int) (limitRepairTicket, error) {
 	var ticket limitRepairTicket
 	mac = strings.ToLower(mac)
 	if mid < 1 || mid > 99 || !macRE.MatchString(mac) {
@@ -36,6 +37,28 @@ func beginLimitRepair(dir, mac string, mid int) (limitRepairTicket, error) {
 		}
 		ticket.file, ticket.previous = info, true
 		return ticket, ticket.check()
+	}
+	return ticket, nil
+}
+
+// 弱网和 SQM 首次操作失败也会留下同格式的记录。仅已生效的设备限速
+// 可以原号重试，读回新速率不能证明无策略编号上的旧叶子已撤销。
+func canRetryDeviceLimit(dm map[string]any) bool {
+	if anyToRuleBool(dm["limit_pending_sync"]) {
+		return false
+	}
+	if !anyToRuleBool(dm["limit_enabled"]) {
+		return legacyDeviceLimit(dm)
+	}
+	down, okD := storedLimitRate(dm["down_mbps"])
+	up, okU := storedLimitRate(dm["up_mbps"])
+	return okD && okU && (down != "0" || up != "0")
+}
+
+func beginLimitRepair(dir, mac string, mid int) (limitRepairTicket, error) {
+	ticket, err := inspectLimitRepair(dir, mac, mid)
+	if err != nil || ticket.previous {
+		return ticket, err
 	}
 	if err := writeFileAtomicWithPerm(ticket.path, []byte(ticket.owner), 0600); err != nil {
 		return ticket, err

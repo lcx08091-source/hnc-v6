@@ -1440,6 +1440,14 @@ func (w limitWrite) matches(dm map[string]any) bool {
 		return true
 	}
 	for _, field := range []string{"mark_id", "limit_enabled", "down_mbps", "up_mbps", "limit_target_up_mbps", "limit_pending_sync", "delay_enabled", "sqm_enabled", "app_qos"} {
+		// 旧版未存开关时，写后缓存可能仍缺字段，重新解码则推断为 true。
+		// 只接受与该推断完全相同的布尔值，显式关闭或损坏仍视为冲突。
+		if field == "limit_enabled" && legacyDeviceLimit(dm) != legacyDeviceLimit(w.expected) {
+			if dm[field] == true || w.expected[field] == true {
+				continue
+			}
+			return false
+		}
 		if anyToRuleString(dm[field]) != anyToRuleString(w.expected[field]) {
 			return false
 		}

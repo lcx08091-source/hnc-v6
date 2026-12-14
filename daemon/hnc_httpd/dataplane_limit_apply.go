@@ -118,12 +118,49 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		res.Cause = liveErr.Error()
 		return res
 	}
+	dm, qos, err := readLimitProfile(dir, mac)
+	existed := dm != nil
+	if err != nil {
+		res.Cause = err.Error()
+		return res
+	}
+	if !write.matches(dm) {
+		res.Cause = errLimitChanged.Error()
+		res.PendingRepair = true
+		return res
+	}
+	armed := false
+	mid := anyToRuleInt(dm["mark_id"])
+	var ticket limitRepairTicket
+	if mid > 0 {
+		ticket, err = inspectLimitRepair(dir, mac, mid)
+		if err != nil {
+			res.Precondition = "未更改限速，无法核对恢复记录: " + err.Error()
+			return res
+		}
+		if ticket.previous && !canRetryDeviceLimit(dm) {
+			res.Busy = true
+			res.Cause = "该设备队列仍待逐槽恢复"
+			res.mark("slot_repair", actionStepPending)
+			return res
+		}
+	}
 	if iface == "" || write.enabled && !online {
+		if ticket.previous {
+			// 不消费离线旧票，写入前再次核验同一份活动意图和同代记录。
+			write.expected = dm
+			write.current = func() error {
+				if err := current(); err != nil {
+					return err
+				}
+				return ticket.check()
+			}
+		}
 		write.pending = write.enabled
 		if _, err := rulesStore.writeDeviceLimit(dir, mac, "", down, up, write); err != nil {
 			res.Cause = err.Error()
 			res.PendingRepair = errors.Is(err, errLimitChanged)
-			if current() != nil {
+			if write.current() != nil {
 				res.Precondition = res.Cause
 			}
 			return res
@@ -163,19 +200,6 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		}
 	}
 
-	dm, qos, err := readLimitProfile(dir, mac)
-	existed := dm != nil
-	if err != nil {
-		res.Cause = err.Error()
-		return res
-	}
-	if !write.matches(dm) {
-		res.Cause = errLimitChanged.Error()
-		res.PendingRepair = true
-		return res
-	}
-	armed := false
-	mid := anyToRuleInt(dm["mark_id"])
 	if mid < 1 || mid > 99 {
 		if !write.enabled {
 			if !existed || (!anyToRuleBool(dm["limit_enabled"]) && !anyToRuleBool(dm["limit_pending_sync"])) {
@@ -281,10 +305,16 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		res.Precondition = err.Error()
 		return res
 	}
-	ticket, err := beginLimitRepair(dir, mac, mid)
-	if err != nil {
-		res.Precondition = "未更改限速，无法建立恢复记录: " + err.Error()
-		return res
+	if !ticket.previous {
+		ticket, err = beginLimitRepair(dir, mac, mid)
+		if err != nil {
+			res.Precondition = "未更改限速，无法建立恢复记录: " + err.Error()
+			return res
+		}
+		if ticket.previous {
+			res.Precondition = "未更改限速，预检后出现新的恢复记录"
+			return res
+		}
 	}
 	armed = true
 	guard := func() error {
