@@ -67,11 +67,9 @@ tc|filter show dev wlan2 ingress
 tc|qdisc show dev wlan2
 tc|filter show dev wlan2 ingress
 ip|link show wlan2
-ip|link show wlan2
 tc|qdisc show dev wlan2
 tc|class show dev wlan2
 tc|class show dev wlan2
-ip|link show wlan2
 ip|link show wlan2
 tc|qdisc show dev wlan2
 tc|class show dev wlan2
@@ -104,7 +102,6 @@ tc|class show dev wlan2
 tc|qdisc show dev wlan2
 tc|class show dev ifb0
 tc|qdisc show dev ifb0
-ip|link show wlan2
 ip|link show wlan2
 tc|qdisc show dev wlan2
 tc|class show dev wlan2
@@ -148,9 +145,6 @@ tc|class show dev wlan2
 tc|qdisc show dev wlan2
 tc|class show dev ifb0
 tc|qdisc show dev ifb0
-tc|class show dev wlan2
-tc|class show dev ifb0
-ip|link show wlan2
 ip|link show wlan2
 tc|qdisc show dev wlan2
 tc|class show dev wlan2
@@ -179,11 +173,9 @@ tc|qdisc show dev wlan2
 tc|filter show dev wlan2 ingress
 tc|class show dev ifb0
 ip|link show wlan2
-ip|link show wlan2
 tc|qdisc show dev wlan2
 tc|class show dev wlan2
 tc|class show dev wlan2
-ip|link show wlan2
 ip|link show wlan2
 tc|qdisc show dev wlan2
 tc|class show dev wlan2
@@ -215,9 +207,7 @@ tc|qdisc show dev wlan2
 tc|class show dev ifb0
 tc|qdisc show dev ifb0
 tc|class show dev wlan2
-tc|class show dev wlan2
 tc|qdisc show dev wlan2
-tc|class show dev ifb0
 tc|class show dev ifb0
 tc|qdisc show dev ifb0
 tc|qdisc show dev wlan2
@@ -229,7 +219,6 @@ tc|filter del dev wlan2 parent 1: protocol ip pref 105 handle 800::800 u32
 tc|filter del dev wlan2 parent 1: protocol all pref 1 handle 0x00850000/0x00ff0000 fw
 tc|class del dev wlan2 classid 1:5
 tc|class show dev wlan2
-tc|class show dev wlan2
 tc|filter show dev wlan2 parent 1:
 tc|class show dev wlan2
 tc|qdisc show dev ifb0
@@ -238,7 +227,6 @@ tc|filter show dev ifb0 parent 1:
 tc|filter del dev ifb0 parent 1: protocol ip pref 105 handle 800::800 u32
 tc|filter del dev ifb0 parent 1: protocol all pref 1 handle 0x00850000/0x00ff0000 fw
 tc|class del dev ifb0 classid 1:5
-tc|class show dev ifb0
 tc|class show dev ifb0
 tc|filter show dev ifb0 parent 1:
 tc|class show dev ifb0
