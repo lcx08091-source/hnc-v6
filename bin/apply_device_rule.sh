@@ -631,11 +631,19 @@ case "$CMD" in
             fi
             emit_err "mark_id exhausted; too many devices with persistent rules"
         }
-        if ! sh "$JSON_SET" device "$MAC" mark_id "$MID" >> "$LOG" 2>&1; then
-            gate_unlock
-            emit_err "failed to write mark_id=$MID to rules.json (mid alloc race risk)"
+        if [ "$fresh" = 1 ]; then
+            # 交互式首次分配只提交一次。失败时不得再拆成两次单字段写入。
+            if ! sh "$BATCH_HELPER" device "$MAC" mark_id "$MID" last_seen_persist "$(now_ts)" >> "$LOG" 2>&1; then
+                gate_unlock
+                emit_err "failed to commit new mark_id=$MID and last_seen_persist"
+            fi
+        else
+            if ! sh "$JSON_SET" device "$MAC" mark_id "$MID" >> "$LOG" 2>&1; then
+                gate_unlock
+                emit_err "failed to write mark_id=$MID to rules.json (mid alloc race risk)"
+            fi
+            sh "$JSON_SET" device "$MAC" last_seen_persist "$(now_ts)" >> "$LOG" 2>&1 || log "WARN: failed to update last_seen_persist for $MAC"
         fi
-        sh "$JSON_SET" device "$MAC" last_seen_persist "$(now_ts)" >> "$LOG" 2>&1 || log "WARN: failed to update last_seen_persist for $MAC"
         gate_unlock
         log "alloc_mid mac=$MAC ip=${IP:-(v6-only)} mid=$MID"
         if ! sh "$IPT" mark "${IP:--}" "$MAC" "$MID" >> "$LOG" 2>&1; then

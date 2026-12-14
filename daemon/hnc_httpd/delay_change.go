@@ -164,17 +164,49 @@ func (d *delayChange) refreshIP() {
 
 func (d *delayChange) midString() string { return strconv.Itoa(d.mid) }
 
+// 首次分配还包含接口探测、配置提交和双栈打标。只有交互式设备策略
+// 使用这些上限，不能扩大普通脚本、后台同步或整个 HTTP 请求的预算。
+const (
+	delayAllocateSeconds = 30
+	delayMarkSeconds     = 24
+)
+
+// 计入脚本回收时间。如果后面仍需发队列命令，也保留该命令及其回收时间。
+func (d *delayChange) markBudget(maxSeconds, nextSeconds int) int {
+	if d.commandDeadline.IsZero() {
+		return execTimeoutSec
+	}
+	available := int(time.Until(d.commandDeadline)/time.Second) - 2
+	if nextSeconds > 0 {
+		available -= nextSeconds + 2
+	}
+	if available < execTimeoutSec {
+		return 0
+	}
+	return min(maxSeconds, available)
+}
+
 func (d *delayChange) iptables(action string) error {
+	return d.iptablesBefore(action, 0)
+}
+
+func (d *delayChange) iptablesBefore(action string, nextSeconds int) error {
 	if action != "mark" && action != "unmark" {
 		return errors.New("设备打标操作无效")
 	}
-	if !d.canStartCommand(execTimeoutSec) {
+	if d.markBudget(delayMarkSeconds, nextSeconds) == 0 {
 		return errors.New("剩余时间不足，未执行打标变更")
 	}
 	if !d.ownsMark(action == "unmark") {
 		return errors.New("设备编号、黑名单或接口已变化")
 	}
 	d.refreshIP()
+	parent, done := httpCommands.acquire()
+	defer done()
+	seconds := d.markBudget(delayMarkSeconds, nextSeconds)
+	if seconds == 0 || parent.Err() != nil {
+		return errors.New("命令已取消或剩余时间不足，未执行打标变更")
+	}
 	if action == "unmark" {
 		// 发出写入后即使回执丢失，也可能需要按旧归属补回。
 		d.unmarked = true
@@ -183,7 +215,9 @@ func (d *delayChange) iptables(action string) error {
 	if ip == "" {
 		ip = "-"
 	}
-	if rc, out := runBin(d.dir, "iptables_manager.sh", action, ip, d.mac, d.midString()); rc != 0 {
+	args := []string{action, ip, d.mac, d.midString()}
+	_, limit := scriptExecutionLimits("iptables_manager.sh", args...)
+	if rc, out := runBinWithLimits(parent, d.dir, "iptables_manager.sh", args, seconds, limit); rc != 0 {
 		return fmt.Errorf("%s failed (rc=%d) %s", action, rc, strings.TrimSpace(out))
 	}
 	return nil
@@ -213,9 +247,45 @@ func (d *delayChange) claimFirstMark() (int, error) {
 	return mid, nil
 }
 
+// 编号写盘后若进程被中断，队列计划尚未生成。仅有编号不能证明已打标。
+// 对未被策略使用的旧编号先幂等恢复，并保持 newMID=false，后续失败不能释放旧编号。
+func (d *delayChange) repairUnusedMark(nextSeconds int) actionResp {
+	if useNativeDataplane(d.dir) || d.old.active() || d.owners.needsMark(d.mac, d.mid, d.before) ||
+		d.owners.holds(d.iface, d.mac, d.mid, d.before) || anyToRuleBool(d.before["limit_enabled"]) ||
+		anyToRuleBool(d.before["sqm_enabled"]) || anyToRuleBool(d.before["limit_pending_sync"]) {
+		return actionResp{}
+	}
+	// 复用旧编号走完整的 set_delay 窗口，首次新建才使用较短的窗口。
+	if nextSeconds == delayClearSeconds {
+		nextSeconds = delaySetSeconds
+	}
+	if r := d.preflightQueue(execTimeoutSec + 2 + nextSeconds); r.Error != "" {
+		return r
+	}
+	available := func() bool {
+		owners, err := readAppOwners(d.dir)
+		return err == nil && !owners.holds(d.iface, d.mac, d.mid, d.before) && d.ownerCurrent()
+	}
+	if !available() {
+		return actionResp{Error: "conflict", Status: actionStatusFailed, Detail: "设备编号、队列策略或接口已变化，请刷新后重试。"}
+	}
+	err := d.iptablesBefore("mark", nextSeconds)
+	if err == nil && available() {
+		return actionResp{}
+	}
+	r := actionResp{Error: "mid assign failed", Status: actionStatusPartial, Detail: "旧设备编号的打标结果或归属尚未确认，未更新队列。"}
+	if err != nil {
+		r.Detail += " " + err.Error()
+	}
+	if err := markLimitRepair(d.dir); err != nil {
+		r.Detail += " 无法记录待同步状态，请手动核验队列。"
+	}
+	return r.withStep("firewall", actionStepFailed)
+}
+
 func (d *delayChange) allocate(nextSeconds int) actionResp {
 	if d.mid > 0 {
-		return actionResp{}
+		return d.repairUnusedMark(nextSeconds)
 	}
 	// 探测期间可能有新写者。分配首个标记前为打标和首条队列命令预留时间。
 	if r := d.preflightQueue(execTimeoutSec + 2 + nextSeconds); r.Error != "" {
@@ -227,7 +297,15 @@ func (d *delayChange) allocate(nextSeconds int) actionResp {
 		if err != nil || !d.stillOwns(dm) {
 			return changed
 		}
-		rc, out := runBin(d.dir, "apply_device_rule.sh", "alloc_mid", d.mac, "--new-only")
+		parent, done := httpCommands.acquire()
+		defer done()
+		seconds := d.markBudget(delayAllocateSeconds, nextSeconds)
+		if seconds == 0 || parent.Err() != nil {
+			return actionResp{Error: "tc_busy", Status: actionStatusFailed, Detail: delayBudgetExhausted}
+		}
+		args := []string{"alloc_mid", d.mac, "--new-only"}
+		_, limit := scriptExecutionLimits("apply_device_rule.sh", args...)
+		rc, out := runBinWithLimits(parent, d.dir, "apply_device_rule.sh", args, seconds, limit)
 		if rc == 14 {
 			return changed
 		}

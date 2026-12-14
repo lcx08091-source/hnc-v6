@@ -35,6 +35,26 @@ out=$(adr alloc_mid bb:bb:bb:bb:bb:02 2>/dev/null | tail -1)
 assert_eq "5" "$out" "bb:02 应复用自己的 5" && test_pass
 mock_teardown
 
+test_start "alloc_mid --new-only: 编号与最近在线时间必须同批成功"
+mock_setup
+cat > "$HNC_TEST_DIR/data/rules.json" <<'EOF'
+{"version":1,"devices":{"aa:aa:aa:aa:aa:01":{"whitelist":true}},"blacklist":[],"whitelist":[]}
+EOF
+cat > "$HNC_TEST_DIR/data/devices.json" <<'EOF'
+{"aa:aa:aa:aa:aa:01":{"ip":"192.168.43.9","status":"allowed"}}
+EOF
+cp "$HNC_TEST_DIR/data/rules.json" "$HNC_TEST_DIR/run/before"
+cat > "$HNC_TEST_DIR/bin/json_set_batch.sh" <<'EOF'
+printf '%s\n' "$*" >> "$HNC_DIR/run/rejected"
+exit 75
+EOF
+alloc_rc=0
+out=$(adr alloc_mid aa:aa:aa:aa:aa:01 --new-only 2>/dev/null) || alloc_rc=$?
+assert_ne "0" "$alloc_rc" "批量写入失败必须中止" && \
+    assert_contains "$(cat "$HNC_TEST_DIR/run/rejected" 2>/dev/null)" "device aa:aa:aa:aa:aa:01 mark_id 2 last_seen_persist " "应在同一事务内提交两个字段" && \
+    assert_eq "$(cat "$HNC_TEST_DIR/run/before")" "$(cat "$HNC_TEST_DIR/data/rules.json")" "不能单独留下编号" && test_pass
+mock_teardown
+
 test_start "alloc_mid --new-only: 首次成功分配后允许普通入口复用"
 mock_setup
 cat > "$HNC_TEST_DIR/data/rules.json" <<'EOF'
