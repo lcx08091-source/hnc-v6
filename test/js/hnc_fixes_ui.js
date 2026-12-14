@@ -522,16 +522,16 @@ cases['restore-warnings'] = async function () {
   result = Object.assign(new Error('同步占用'),{status:409});
   assert(!(await restore()) && /拒绝/.test(rec.at(-1)[0]) && gets===4, '明确拒绝时不声称已经恢复');
   const actions=[], observed=[], V6={};
-  let attempt, read;
+  let attempt, read, current = true;
   const rep = {complete:true,restored_at_ms:42};
-  const r = loadSafe(js('vector_v6'), ['v6RestoreSubtrees'], {
+  const r = loadSafe([js('core'),js('vector_v6')], ['HttpError','errText','v6ValidMac','v6ConfirmedIPv6Partial','v6RestoreSubtrees'], {
     api:{
-      post:async (url,p)=>{actions.push(p.action);if (attempt instanceof Error) throw attempt; return attempt;},
+      post:async (url,p)=>{actions.push(p.action);if (Object.prototype.toString.call(attempt)==='[object Error]') throw attempt; return attempt;},
       get:async ()=>{actions.push('get');if (read instanceof Error) throw read; return read;}
     }, V6_API:{nativeSubtrees:'/api/v6/native_subtrees'}, V6,
-    busyWhile:(_,p)=>p, num:v=>Number(v)||0, statusReader:()=>()=>true,
+    busyWhile:(_,p)=>p, num:v=>Number(v)||0, statusReader:()=>()=>current,
     v6ApplyScreenshotPackSummary:p=>observed.push(p.native_subtrees.full_restores), v6RefreshActiveSubviewDom:()=>{},
-    toast:(msg,tone)=>rec.push([msg,tone]),errText:e=>e.message
+    toast:(msg,tone)=>rec.push([msg,tone])
   });
   for (const [post,get,text,ok] of [
     [rep,rep,/已核对本次报告/,true],
@@ -549,6 +549,56 @@ cases['restore-warnings'] = async function () {
     assert(!V6.restoringSubtrees && actions.join(',')==='full_restore,get','释放忙态且仅回读一次');
   }
   assert(observed.length===6 && observed.every(n=>n===3),'回读真实 counters.full_restores');
+
+  // 同一套 HTTP 500 可能携带已核实的 IPv6 覆盖缺口，也可能是真正的写入失败。
+  const mac = '02:5a:00:00:00:05', detail = '部分设备的 IPv6 地址归属冲突或超过上限，仅恢复了可确认的地址';
+  const row = {mark_id:5,selected:16,conflicts:0,over_capacity:1};
+  const limited = {restored_at_ms:1797225822820,complete:false,firewall_updated:true,downstream_ifaces:['wlan2'],
+    devices_restored:0,ipv6_addrs_synced:16,warnings:['设备 '+mac+' IPv6 已选 16 个地址，归属冲突 0 个，超过上限 1 个',detail],
+    ipv6_partial:{[mac]:row}};
+  const failure = {ok:false,status:'partial',error:detail,detail,report:limited};
+  const conflict = {...limited,ipv6_addrs_synced:0,warnings:['设备 '+mac+' IPv6 已选 0 个地址，归属冲突 1 个，超过上限 0 个',detail],
+    ipv6_partial:{[mac]:{...row,selected:0,conflicts:1,over_capacity:0}}};
+  for (const [name,body,expected,latest=body.report,code=500] of [
+    ['地址超限',failure,'warn'],
+    ['归属冲突',{...failure,report:conflict},'warn'],
+    ['其他 HTTP 错误',failure,'err',limited,503],
+    ['后端无部分状态',{...failure,status:undefined},'err'],
+    ['硬失败同时带有覆盖缺口',{ok:false,error:'IFB 读回失败',report:limited},'err'],
+    ['其它资源部分失败',{...failure,error:'应用未恢复',detail:'应用未恢复',report:{...limited,warnings:['应用未恢复']}},'err'],
+    ['其他部分结果',{...failure,report:{...limited,ipv6_partial:undefined}},'err'],
+    ['缺少逐设备证据',{...failure,report:{...limited,ipv6_partial:{}}},'err'],
+    ['没有下游接口',{...failure,report:{...limited,downstream_ifaces:[]}},'err'],
+    ['未完成分类器同步',{...failure,report:{...limited,ipv6_addrs_synced:15}},'err'],
+    ['错误槽位',{...failure,report:{...limited,ipv6_partial:{[mac]:{...row,mark_id:0}}}},'err'],
+    ['存在无效设备',{...failure,report:{...limited,ipv6_partial:{[mac]:row,bad:row}}},'err'],
+    ['没有缺口',{...failure,report:{...limited,ipv6_partial:{[mac]:{...row,over_capacity:0}}}},'err'],
+    ['未提交防火墙',{...failure,report:{...limited,firewall_updated:false}},'err'],
+    ['无有效时间',{...failure,report:{...limited,restored_at_ms:0}},'err'],
+    ['回读越代',failure,'err',{...limited,restored_at_ms:limited.restored_at_ms+1}],
+    ['回读完成状态相反',failure,'err',{...limited,complete:true}],
+    ['同时间但地址缺口不同',failure,'err',conflict],
+    ['回读被新请求取代',failure,'err'],
+    ['无回读报告',failure,'err',null],
+    ['回读断开',failure,'err',new Error('断开')]
+  ]) {
+    current = name!=='回读被新请求取代';
+    actions.length = rec.length = 0;
+    attempt = r.HttpError(body.error+(body.detail?' · '+body.detail:''),code,body);
+    read = latest instanceof Error ? latest : {ok:true,last_restore:JSON.parse(JSON.stringify(latest))};
+    assert(await r.v6RestoreSubtrees()===false && !V6.restoringSubtrees && actions.join(',')==='full_restore,get',name+' 未成功且不重复提交');
+    assert(rec.length===1 && rec[0][1]===expected,name+' 提示级别错误 '+JSON.stringify(rec));
+    const msg = rec[0][0];
+    assert(msg.split(detail).length<=2 && !msg.includes('重放完成'),name+' 重复原因或误报成功 '+msg);
+    if (expected==='warn') assert(/部分覆盖|部分恢复/.test(msg) && msg.includes(detail) && !msg.includes('未确认'),name+' 显示已核验缺口');
+    if (!body.detail) assert(msg.includes(body.error),name+' 必须保留硬失败原因');
+  }
+  current = true;
+  for (const bad of [{...limited,complete:true}, {...rep,restored_at_ms:'42'}]) {
+    attempt = {ok:true,report:bad};
+    read = {ok:true,last_restore:bad};
+    assert(await r.v6RestoreSubtrees()===false && !rec.at(-1)[0].includes('重放完成'),'矛盾或无效的成功回执');
+  }
 };
 
 cases['shaper-capability-and-actual'] = function () {

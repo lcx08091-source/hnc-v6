@@ -6205,6 +6205,30 @@ function v6PostThermo(payload, el, msg, fromUndo) {
   });
 }
 
+// 其它错误也可能带有 ipv6_partial。只有后端明确归类、且同一份恢复报告
+// 已经回读时，才把失败原因显示为已确认的覆盖缺口。
+function v6ConfirmedIPv6Partial(error, latest) {
+  var body = error.status === 500 && error.body, report = body && body.report;
+  if (!report || !latest || body.ok !== false || body.status !== 'partial' ||
+      typeof body.detail !== 'string' || body.detail.indexOf('IPv6') < 0 || body.error !== body.detail ||
+      report.complete !== false || report.firewall_updated !== true || report.ipv6_skipped ||
+      !Array.isArray(report.downstream_ifaces) || !report.downstream_ifaces.length ||
+      !Number.isSafeInteger(report.restored_at_ms) || report.restored_at_ms <= 0 ||
+      !Array.isArray(report.warnings) || report.warnings.indexOf(body.detail) < 0 ||
+      JSON.stringify(report) !== JSON.stringify(latest)) return false;
+  var rows = report.ipv6_partial;
+  if (!rows || typeof rows !== 'object' || Array.isArray(rows)) return false;
+  var macs = Object.keys(rows), selected = 0;
+  return macs.length > 0 && macs.every(function (mac) {
+    var row = rows[mac];
+    if (!v6ValidMac(mac) || !row || !Number.isInteger(row.mark_id) || row.mark_id < 1 || row.mark_id > 99 ||
+        !Number.isInteger(row.selected) || row.selected < 0 || row.selected > 16 ||
+        !Number.isSafeInteger(row.conflicts) || row.conflicts < 0 ||
+        !Number.isSafeInteger(row.over_capacity) || row.over_capacity < 0) return false;
+    selected += row.selected;
+    return row.over_capacity > 0 ? row.selected > 0 : row.conflicts > 0;
+  }) && Number.isSafeInteger(report.ipv6_addrs_synced) && report.ipv6_addrs_synced >= selected;
+}
 // 重放回执和最近一次报告必须指向同一次操作。断连时允许刷新状态，但不再触发重放。
 function v6RestoreSubtrees(btn) {
   if (api.repairBusy || api.syncBusy) { toast(errText(repairConflict()), 'warn'); return Promise.resolve(false); }
@@ -6231,8 +6255,15 @@ function v6RestoreSubtrees(btn) {
     V6.restoringSubtrees = false;
     var report = result && result.report, latest = observed && observed.last_restore;
     if (error) {
-      toast((error.status >= 400 && error.status < 500 ? '分流规则重放被拒绝' : '分流规则重放未确认') + ' · ' + errText(error), 'err');
-    } else if (!result || result.ok !== true || !report || !(report.restored_at_ms > 0) || !latest ||
+      if (v6ConfirmedIPv6Partial(error, latest)) {
+        toast('分流规则仅部分覆盖 · ' + error.body.detail, 'warn');
+      } else {
+        var body = error.body, message = errText(error);
+        if (body && body.detail && body.detail === body.error && message === body.error + ' · ' + body.detail) message = body.detail;
+        toast((error.status >= 400 && error.status < 500 ? '分流规则重放被拒绝' : '分流规则重放未确认') + ' · ' + message, 'err');
+      }
+    } else if (!result || result.ok !== true || result.status === 'partial' || !report || !latest ||
+        !Number.isSafeInteger(report.restored_at_ms) || report.restored_at_ms <= 0 || report.ipv6_partial || latest.ipv6_partial ||
         latest.restored_at_ms !== report.restored_at_ms || latest.complete !== true || report.complete !== true) {
       toast('分流规则重放未完整核验，请核对最近一次报告', 'warn');
     } else {
