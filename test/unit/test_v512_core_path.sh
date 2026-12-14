@@ -35,6 +35,37 @@ out=$(adr alloc_mid bb:bb:bb:bb:bb:02 2>/dev/null | tail -1)
 assert_eq "5" "$out" "bb:02 应复用自己的 5" && test_pass
 mock_teardown
 
+test_start "alloc_mid --new-only: 首次成功分配后允许普通入口复用"
+mock_setup
+cat > "$HNC_TEST_DIR/data/rules.json" <<'EOF'
+{"version":1,"devices":{"aa:aa:aa:aa:aa:01":{"whitelist":true},"bb:bb:bb:bb:bb:02":{"mark_id":5}},"blacklist":[],"whitelist":[]}
+EOF
+cat > "$HNC_TEST_DIR/data/devices.json" <<'EOF'
+{"aa:aa:aa:aa:aa:01":{"ip":"192.168.43.9","status":"allowed"}}
+EOF
+alloc_rc=0
+out=$(adr alloc_mid aa:aa:aa:aa:aa:01 --new-only 2>/dev/null) || alloc_rc=$?
+assert_eq "0" "$alloc_rc" "应能新建标记" && \
+    assert_eq "2" "$out" "应按 MAC 末段分配首个可用编号" && \
+    assert_eq "$out" "$(adr alloc_mid aa:aa:aa:aa:aa:01 2>/dev/null)" "普通调用应复用编号" && test_pass
+mock_teardown
+
+test_start "alloc_mid --new-only: 拒绝探测期间由其他操作创建的设备标记"
+mock_setup
+cat > "$HNC_TEST_DIR/data/rules.json" <<'EOF'
+{"version":1,"devices":{"bb:bb:bb:bb:bb:02":{"mark_id":5}},"blacklist":[],"whitelist":[]}
+EOF
+cat > "$HNC_TEST_DIR/data/devices.json" <<'EOF'
+{"bb:bb:bb:bb:bb:02":{"ip":"192.168.43.2","status":"allowed"}}
+EOF
+rules_before=$(cat "$HNC_TEST_DIR/data/rules.json")
+alloc_rc=0
+adr alloc_mid bb:bb:bb:bb:bb:02 --new-only >/dev/null 2>&1 || alloc_rc=$?
+assert_eq "14" "$alloc_rc" "不能把已有标记当作本次新建" && \
+    assert_eq "$rules_before" "$(cat "$HNC_TEST_DIR/data/rules.json")" "不得改变规则或时间戳" && \
+    { if [ -e "$HNC_TEST_DIR/run/lock/gate" ]; then test_fail "冲突后仍占用 gate"; else test_pass; fi; }
+mock_teardown
+
 # ═══ mark_id=1 不得落到 HTB 父类 1:1 ══════════════════════════
 TCM="$HNC_REPO_ROOT/bin/tc_manager.sh"
 tcm() {

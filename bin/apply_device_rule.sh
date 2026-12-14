@@ -7,6 +7,7 @@
 # 用法:
 #   apply_device_rule.sh limit  <mac> <down_mbps> <up_mbps> [manual_target_up_mbps]
 #   apply_device_rule.sh clear  <mac>
+#   apply_device_rule.sh alloc_mid <mac> [--new-only]
 #   apply_device_rule.sh bl_add <mac>
 #   apply_device_rule.sh bl_del <mac>
 #
@@ -96,11 +97,15 @@ get_or_assign_mid() {
         reserved="$reserved ${file##*_}"
     done
     last=${mac##*:}; start=$((0x$last % 99 + 1))
-    printf '%s\n' "$plan" | awk -v m="$mac" -v start="$start" -v reserved="$reserved" '
+    printf '%s\n' "$plan" | awk -v m="$mac" -v start="$start" -v reserved="$reserved" -v fresh="${2:-0}" '
         BEGIN { n=split(reserved,a," "); for(i=1;i<=n;i++) used[a[i]]=1 }
         $1=="client" && $5>0 { used[$5]=1; if ($2==m) found=$5 }
         END {
-            if (found>0) { print found; exit }
+            if (found>0) {
+                if (fresh==1) exit 14
+                print found
+                exit
+            }
             for(i=0;i<99;i++) {
                 id=((start-1+i)%99)+1
                 if (!(id in used)) { print id; exit }
@@ -614,10 +619,18 @@ case "$CMD" in
         load_limit_target || emit_err "invalid device or rule snapshot"
         [ "$OFFLINE" = false ] || emit_err "device not online (mac=$MAC)"
         gate_lock || emit_err "gate_lock timeout (5s)"
-        if ! MID=$(get_or_assign_mid "$MAC"); then
+        # 弱网和 SQM 只允许回收自己新建的标记，其他入口保留原有幂等语义。
+        fresh=0
+        [ "${1:-}" != "--new-only" ] || fresh=1
+        MID=$(get_or_assign_mid "$MAC" "$fresh") || {
+            mid_rc=$?
             gate_unlock
+            if [ "$fresh" = 1 ] && [ "$mid_rc" = 14 ]; then
+                echo "error: mark_id already assigned"
+                exit 14
+            fi
             emit_err "mark_id exhausted; too many devices with persistent rules"
-        fi
+        }
         if ! sh "$JSON_SET" device "$MAC" mark_id "$MID" >> "$LOG" 2>&1; then
             gate_unlock
             emit_err "failed to write mark_id=$MID to rules.json (mid alloc race risk)"

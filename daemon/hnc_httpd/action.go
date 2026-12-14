@@ -1258,26 +1258,20 @@ func runBin(hncDir, script string, args ...string) (int, string) {
 
 // runBinContext 保留统一脚本超时，允许调用方取消自己的任务。
 func runBinContext(parent context.Context, hncDir, script string, args ...string) (int, string) {
+	timeoutSec, limit := scriptExecutionLimits(script, args...)
+	return runBinWithLimits(parent, hncDir, script, args, timeoutSec, limit)
+}
+
+func runBinWithLimits(parent context.Context, hncDir, script string, args []string, timeoutSec, limit int) (int, string) {
 	// HNC-06: 真实外部命令执行观测(rc != 0 记为失败, 空闲不算故障)。
 	finish := laneShellExec.begin()
-	rc, out := runBinInnerContext(parent, hncDir, script, args...)
+	rc, out := execHelper(parent, hncDir, script, args, true, timeoutSec, limit)
 	if rc != 0 {
 		finish(fmt.Errorf("%s rc=%d", script, rc))
 	} else {
 		finish(nil)
 	}
 	return rc, out
-}
-
-func runBinInner(hncDir, script string, args ...string) (int, string) {
-	parent, done := httpCommands.acquire()
-	defer done()
-	return runBinInnerContext(parent, hncDir, script, args...)
-}
-
-func runBinInnerContext(parent context.Context, hncDir, script string, args ...string) (int, string) {
-	timeoutSec, limit := scriptExecutionLimits(script, args...)
-	return execHelper(parent, hncDir, script, args, true, timeoutSec, limit)
 }
 
 func scriptExecutionLimits(script string, args ...string) (int, int) {

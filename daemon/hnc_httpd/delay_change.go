@@ -76,8 +76,25 @@ func startDelayChange(dir, mac string) (*delayChange, actionResp) {
 	return d, actionResp{}
 }
 
+// 首次探测可能依次等待 tethering、旧版 connectivity 和 wifi（5+5+8 秒）。
+// 给交互操作留出解析时间，沿用同一个 96 秒截止点。查询和后台任务维持原时限。
+const delayProbeSeconds = 22
+
 func (d *delayChange) detectIface() actionResp {
-	rc, out := runBin(d.dir, "device_detect.sh", "iface")
+	parent, done := httpCommands.acquire()
+	defer done()
+	const script = "device_detect.sh"
+	seconds, limit := scriptExecutionLimits(script, "iface")
+	if !d.commandDeadline.IsZero() {
+		seconds = delayProbeSeconds
+		if parent.Err() != nil {
+			return actionResp{Error: "iface detect failed", Detail: "command canceled"}
+		}
+		if r := d.preflightQueue(seconds); r.Error != "" {
+			return r
+		}
+	}
+	rc, out := runBinWithLimits(parent, d.dir, script, []string{"iface"}, seconds, limit)
 	if rc != 0 {
 		return actionResp{Error: "iface detect failed", Detail: strings.TrimSpace(out)}
 	}
@@ -86,6 +103,31 @@ func (d *delayChange) detectIface() actionResp {
 		return actionResp{Error: "no hotspot iface", Detail: "热点接口不可用"}
 	}
 	return d.pinState(d.iface)
+}
+
+// 没有竞争时只读目录状态。已有占用时沿用实际写入的等待和过期回收协议，
+// 成功即释放，避免跨探测、配置和打标持锁。写入前 runTCWithin 必须重新
+// 取锁并复核队列、地址及接口归属，不能依赖这里的瞬时检查。
+func (d *delayChange) preflightQueue(seconds int) actionResp {
+	exhausted := actionResp{Error: "tc_busy", Status: actionStatusFailed, Detail: delayBudgetExhausted}
+	if !d.canStartCommand(seconds) {
+		return exhausted
+	}
+	run := filepath.Join(d.dir, "run")
+	if _, err := os.Lstat(filepath.Join(run, "tc_action.lock")); os.IsNotExist(err) {
+		if _, err := os.Lstat(filepath.Join(run, "lock", "gate")); os.IsNotExist(err) {
+			return actionResp{}
+		}
+	}
+	release, err := acquireNativeDataplaneLock(d.dir, "queue_probe")
+	if err != nil {
+		return actionResp{Error: "tc_busy", Status: actionStatusFailed, Detail: "流量控制队列正在更新，请稍后重试。"}
+	}
+	release()
+	if !d.canStartCommand(seconds) {
+		return exhausted
+	}
+	return actionResp{}
 }
 
 // 多个下游共用主热点的生命周期。操作每个端口时单独记录端口代次。
@@ -145,12 +187,48 @@ func (d *delayChange) iptables(action string) error {
 	return nil
 }
 
-func (d *delayChange) allocate() actionResp {
+// 通用 AllocMarkID 允许复用已有编号。这里在同一次规则事务内确认
+// 目标仍未分配，防止把探测期间由别人创建的编号当成自己的补偿对象。
+func (d *delayChange) claimFirstMark() (int, error) {
+	if d.mid != 0 {
+		return 0, errLimitChanged
+	}
+	var mid int
+	err := rulesStore.Mutate(d.dir, func(root map[string]any) error {
+		dm, _, err := inspectDeviceSlots(root, d.mac)
+		if err != nil {
+			return err
+		}
+		if !d.stillOwns(dm) {
+			return errLimitChanged
+		}
+		mid, err = allocMarkIDFromRootLocked(d.dir, root, d.mac)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return mid, nil
+}
+
+func (d *delayChange) allocate(nextSeconds int) actionResp {
 	if d.mid > 0 {
 		return actionResp{}
 	}
+	// 探测期间可能有新写者。分配首个标记前为打标和首条队列命令预留时间。
+	if r := d.preflightQueue(execTimeoutSec + 2 + nextSeconds); r.Error != "" {
+		return r
+	}
+	changed := actionResp{Error: "conflict", Status: actionStatusFailed, Detail: "设备标记、队列策略或热点接口已变化，请刷新后重试。"}
 	if !useNativeDataplane(d.dir) {
-		rc, out := runBin(d.dir, "apply_device_rule.sh", "alloc_mid", d.mac)
+		dm, _, err := rulesStore.limitDeviceAndSlot(d.dir, d.mac)
+		if err != nil || !d.stillOwns(dm) {
+			return changed
+		}
+		rc, out := runBin(d.dir, "apply_device_rule.sh", "alloc_mid", d.mac, "--new-only")
+		if rc == 14 {
+			return changed
+		}
 		mid, valid := atoiClamp(strings.TrimSpace(out), 1, 99)
 		if rc != 0 || !valid {
 			return actionResp{Error: "mid assign failed", Detail: strings.TrimSpace(out)}
@@ -158,11 +236,15 @@ func (d *delayChange) allocate() actionResp {
 		d.mid, d.newMID = mid, true
 		return actionResp{}
 	}
-	mid, err := rulesStore.AllocMarkID(d.dir, d.mac)
+	mid, err := d.claimFirstMark()
+	if errors.Is(err, errLimitChanged) {
+		return changed
+	}
 	if err != nil {
 		return actionResp{Error: "mid assign failed", Detail: err.Error()}
 	}
 	d.mid, d.newMID = mid, true
+	d.refreshIP()
 	err = applyDeviceFirewallAtomic(d.dir, d.iface, d.mac, d.ip, mid, true, rulesStore.IsBlacklisted(d.dir, d.mac))
 	if err != nil {
 		r := actionResp{Error: "mid assign failed", Detail: err.Error()}

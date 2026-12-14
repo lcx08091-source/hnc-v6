@@ -51,7 +51,7 @@ func actionDeviceSQMSet(hncDir string, p map[string]string) actionResp {
 		return r
 	}
 	if enabled {
-		if r = d.allocate(); r.Error != "" {
+		if r = d.allocate(delayCommandSeconds); r.Error != "" {
 			return r
 		}
 	}

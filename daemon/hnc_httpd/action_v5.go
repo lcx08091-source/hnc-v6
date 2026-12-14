@@ -178,7 +178,7 @@ func actionDelaySet(hncDir string, p map[string]string) actionResp {
 	if r = d.detectIface(); r.Error != "" {
 		return r
 	}
-	if r = d.allocate(); r.Error != "" {
+	if r = d.allocate(delayClearSeconds); r.Error != "" {
 		return r
 	}
 	// 双向 netem 要读回两侧队列，纯 IPv6 还需同步过滤器。
