@@ -187,7 +187,17 @@ func TestLimitIPv6Upload620(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wlan, err := net.InterfaceByName("wlan2")
+	if err != nil {
+		t.Fatal(err)
+	}
 	read := func(idx int, clear bool) (uint64, int) {
+		wantSrc, wantDst := ipv6LabClient, ""
+		wantRate := uint64(1000)
+		if idx == wlan.Index {
+			wantSrc, wantDst = "", ipv6LabClient
+			wantRate = 2000
+		}
 		t.Helper()
 		filters, err := readDeviceRootFilters(idx)
 		if err != nil {
@@ -201,7 +211,7 @@ func TestLimitIPv6Upload620(t *testing.T) {
 			if clear {
 				t.Fatalf("device filter survived clear: %+v", f)
 			}
-			if f.Kind == "u32" && f.Protocol == rtnlEthPIPv6 && f.Priority == 205 && f.Source == ipv6LabClient && f.Destination == "" && !f.Hash && !f.HasActions {
+			if f.Kind == "u32" && f.Protocol == rtnlEthPIPv6 && f.Priority == 205 && f.Source == wantSrc && f.Destination == wantDst && f.Handle != 0 && !f.Hash && !f.HasActions {
 				matches++
 			}
 		}
@@ -217,27 +227,29 @@ func TestLimitIPv6Upload620(t *testing.T) {
 			if ok {
 				t.Fatal("device class survived clear", st)
 			}
-		} else if !ok || !st.ByteStatsPresent || st.Parent != "1:1" || st.CeilKbit != 1000 {
-			t.Fatal("unverified upload class", st)
+		} else if !ok || !st.ByteStatsPresent || st.Parent != "1:1" || uint64(st.CeilKbit) != wantRate {
+			t.Fatal("unverified device class", idx, st)
 		}
 		return st.SentBytes, matches
 	}
 	for _, phase := range []string{"first", "repeat"} {
 		apply("rule_set")
 		before, initial := read(ifb.Index, false)
+		_, dnStart := read(wlan.Index, false)
 		rate := transfer(phase)
+		_, dnEnd := read(wlan.Index, false)
+		t.Logf("IPV6_AP %s matches=%d/%d", phase, dnStart, dnEnd)
 		after, final := read(ifb.Index, false)
 		t.Logf("IPV6_IFB %s matches=%d/%d bytes=%d/%d", phase, initial, final, before, after)
+		if dnStart != 1 || dnEnd != 1 {
+			t.Fatalf("%s: IPv6 download classifier was deferred or duplicated", phase)
+		}
 		if initial != 1 || final != 1 || after < before+ipv6LabSize || rate < 0.7 || rate > 1.15 {
 			t.Fatalf("%s: IPv6 upload disagrees with accepted rule", phase)
 		}
 	}
 	apply("rule_clear")
 	read(ifb.Index, true)
-	wlan, err := net.InterfaceByName("wlan2")
-	if err != nil {
-		t.Fatal(err)
-	}
 	read(wlan.Index, true)
 	if transfer("cleared") <= 2.5 {
 		t.Fatal("upload still throttled after clear")
