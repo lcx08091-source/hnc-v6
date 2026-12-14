@@ -505,8 +505,14 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		ensureNativeIPv4StatsRule(resolveIptablesRestoreBin("iptables"), ip)
 	}
 	queueNativeSideEffects(dir, mac, false)
-	if write.enabled || (!sharedMark && !blocked) {
-		notifyOffloadLimit(dir, mac, write.enabled)
+	if write.enabled {
+		notifyOffloadLimit(dir, mac, true)
+	} else if !sharedMark && !blocked {
+		// 解锁后的副作用期间，其它下游可能已发布应用占用。仅在原设备
+		// 仍持有同一编号且所有下游均不再需要打标时，才发解除通知。
+		if id, keep := deviceActiveMarkInStore(dir, mac); id == mid && !keep && !rulesStore.IsBlacklisted(dir, mac) {
+			notifyOffloadLimit(dir, mac, false)
+		}
 	}
 	return res
 }
