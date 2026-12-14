@@ -645,6 +645,7 @@ subclasses_own_class() {
     # 仅此路径按实际子类决定；其它时刻 pending 和子树记录也保护父类。
     if [ "$TC_VERIFY_CHILDREN" != 1 ]; then
         tc_app_recorded_parent "$HNC_DIR/run" "$1" "$2" || status=$?
+        [ "$status" != 2 ] || TC_CHILDREN_UNKNOWN=1
         [ "$status" = 1 ] || return 0
     fi
     if [ "$#" = 3 ]; then
@@ -1045,7 +1046,13 @@ ensure_device_class() {
     classes=$(tc_dump_dev class "$dev") || return 1
     class_line=$(tc_class_line_from_dump "$classes" "$class_id") || return 1
     if [ -z "$class_line" ]; then
-        if [ "$dev" != "$IFB_IFACE" ]; then ensure_egress_htb_ready "$dev" ensure_device_class || return 1; fi
+        # 弱网和 SQM 已先核验出口能力。仅在同代且没有写入时借用刚读到的
+        # class 表，仍复查根队列。若树不完整，继续走原有重建与读回。
+        if [ "$dev" != "$IFB_IFACE" ]; then
+            if [ "${4:-}" != keep_rate ] || [ "$#" != 6 ] || ! egress_htb_shape_ready "$dev" "$classes"; then
+                ensure_egress_htb_ready "$dev" ensure_device_class || return 1
+            fi
+        fi
         tc_ifindex "$dev" "$idx" || return 1
         tc_write_device_class add "$dev" "$idx" "$class_id" "$DEFAULT_RATE" 200k 60000 || return 1
         tc_ifindex "$dev" "$idx" || return 1
@@ -1280,7 +1287,8 @@ tc_netem_values() {
 netem_snapshot() {
     local dev=$1 cid=$2 cls leaf values delay jitter loss old kind idx classes leaves
     idx=$(tc_ifindex "$dev") || idx=""
-    classes=$(tc_dump_dev class "$dev") || return 2
+    if [ "$#" = 3 ]; then classes=$3
+    else classes=$(tc_dump_dev class "$dev") || return 2; fi
     cls=$(tc_class_line_from_dump "$classes" "$cid") || return 2
     leaves=$(tc_dump_dev qdisc "$dev") || return 2
     leaf=$(tc_leaf_from_dump "$leaves" "$cid" strict) || return 2
@@ -1736,13 +1744,24 @@ device_sqm_leaf() {
         lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$(lowlat_chain)" replace "$idx" && [ -n "$LOWLAT_APPLIED" ] && return 0
         return 1
     fi
-    # off: tc_leaf_aqm 开着时默认叶子本就是 AQM → 保持/换回默认链; 否则换回 netem 占位
+    # off：地址同步之后，不能把不可读或已换主的同名叶子当成默认 AQM。
+    # 只读一次当前队列；若需要实际替换，仍由 lowlat_leaf_set 逐次复核。
+    local classes leaves chain line first TC_CHILDREN_UNKNOWN=0
+    classes=$(tc_dump_dev class "$dev") || return 14
+    if subclasses_own_class "$dev" "$class_id" "$classes"; then
+        [ "$TC_CHILDREN_UNKNOWN" = 0 ] || return 14
+        return 0
+    fi
     if default_leaf_aqm_enabled "$dev"; then
-        if leaf_is_lowlat "$dev" "$class_id" && [ "$(leaf_qdisc_kind_exact "$dev" "$class_id")" = "$(lowlat_chain_default | awk '{print $1}')" ]; then
-            LOWLAT_APPLIED=$(leaf_qdisc_kind_exact "$dev" "$class_id")
-            return 0
-        fi
-        lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$(lowlat_chain_default)" replace "$idx" && return 0
+        leaves=$(tc_dump_dev qdisc "$dev") || return 14
+        tc_device_class_owned_from_dump "$dev" "$class_id" "$idx" "$classes" "$leaves" || return 14
+        line=$(tc_leaf_from_dump "$leaves" "$class_id" strict) || return 14
+        chain=$(lowlat_chain_default) || return 14
+        first=${chain%% *}
+        case "$line" in
+            "qdisc $first "*) LOWLAT_APPLIED=$first; return 0 ;;
+        esac
+        lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$chain" replace "$idx" && return 0
     fi
     netem_leaf_replace_zero "$dev" "$class_id" "$leaf_handle" "$idx" || return 1
     local _mbps; _mbps=$(rate_to_mbps_num "$(tc_class_rate "$dev" "$class_id")")
@@ -1765,12 +1784,17 @@ set_sqm() {
     # 纯 IPv4 也可能在兼容重试或补偿期间重新创建同名热点。
     down_idx=$(tc_ifindex "$iface") || return 14
     up_idx=$(tc_ifindex "$IFB_IFACE") || up_idx=-
-    down=$(netem_snapshot "$iface" "$class_id") || return 14
-    up=$(netem_snapshot "$IFB_IFACE" "$class_id") || return 14
+    # 快照与初次子类检查之间没有写入。复用两份类表，实际写叶子前仍取新读数。
+    local down_classes up_classes
+    down_classes=$(tc_dump_dev class "$iface") || return 14
+    down=$(netem_snapshot "$iface" "$class_id" "$down_classes") || return 14
+    up_classes=$(tc_dump_dev class "$IFB_IFACE") || return 14
+    up=$(netem_snapshot "$IFB_IFACE" "$class_id" "$up_classes") || return 14
     netem_same_port "$iface" "$down_idx" && netem_same_port "$IFB_IFACE" "$up_idx" || return 14
     if [ "$want" = on ]; then
         if netem_active "$down" || netem_active "$up" ||
-            subclasses_own_class "$iface" "$class_id" || subclasses_own_class "$IFB_IFACE" "$class_id"; then
+            subclasses_own_class "$iface" "$class_id" "$down_classes" ||
+            subclasses_own_class "$IFB_IFACE" "$class_id" "$up_classes"; then
             echo "SQM_APPLY_MODE=conflict"
             return 13
         fi
@@ -1819,11 +1843,15 @@ set_sqm() {
         tc_refresh_remaining_v6 "$iface" "$mark_id" "$ip" "$down" "$up" &&
         netem_same_port "$iface" "$down_idx" && netem_same_port "$IFB_IFACE" "$up_idx"; then
         # 关闭脏状态时，仅还原没有被弱网或单应用策略占用的叶子。
-        if [ "$down" != absent ] && ! netem_active "$down" && ! subclasses_own_class "$iface" "$class_id"; then
-            netem_same_port "$iface" "$down_idx" && device_sqm_leaf "$iface" "$class_id" off "$down_idx" || rc=1
+        if [ "$down" != absent ] && ! netem_active "$down"; then
+            if netem_same_port "$iface" "$down_idx"; then
+                device_sqm_leaf "$iface" "$class_id" off "$down_idx" || rc=$?
+            else rc=14; fi
         fi
-        if [ "$rc" = 0 ] && [ "$up" != absent ] && ! netem_active "$up" && ! subclasses_own_class "$IFB_IFACE" "$class_id"; then
-            netem_same_port "$IFB_IFACE" "$up_idx" && device_sqm_leaf "$IFB_IFACE" "$class_id" off "$up_idx" || rc=1
+        if [ "$rc" = 0 ] && [ "$up" != absent ] && ! netem_active "$up"; then
+            if netem_same_port "$IFB_IFACE" "$up_idx"; then
+                device_sqm_leaf "$IFB_IFACE" "$class_id" off "$up_idx" || rc=$?
+            else rc=14; fi
         fi
         netem_same_port "$iface" "$down_idx" && netem_same_port "$IFB_IFACE" "$up_idx" || rc=14
         if [ "$rc" = 0 ]; then echo "SQM_APPLY_MODE=off"; return 0; fi
@@ -2137,7 +2165,11 @@ egress_htb_shape_ready() {
     local iface=$1 dump
     dump=$(tc_dump_dev qdisc "$iface") || return 1
     printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: (root|parent 0?:1)( |$)' || return 1
-    class_exists "$iface" 1
+    if [ "$#" = 2 ]; then
+        [ -n "$(tc_class_line_from_dump "$2" 1)" ]
+    else
+        class_exists "$iface" 1
+    fi
 }
 
 egress_root_summary() {

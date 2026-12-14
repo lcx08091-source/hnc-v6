@@ -171,3 +171,81 @@ if [ "$rc" = 14 ] && ! grep -q 'LIMIT_VERIFY=verified' "$HNC_DIR/out" &&
     [ ! -e "$HNC_DIR/run/tc_class_owned_wlan2.5.5" ] && [ ! -e "$HNC_DIR/tc-ifb0.rate" ]; then test_pass
 else test_fail "清理漏报残留或无法重入，rc=$rc"; fi
 mock_teardown
+
+# 无 CAKE 时两侧可以分别回退。每次换写法或继续降级都必须再次核对
+# 归属，读数预算只排除无写入的重复检查，不能靠省略写后确认通过。
+for variant in both single neither; do
+    test_start "双栈首次 SQM：CAKE 可用方向 $variant，核对实际叶子和读表次数"
+    queue_env620
+    rm -f "$HNC_DIR"/tc-*.rate "$HNC_DIR"/tc-*.leaf "$HNC_DIR"/run/tc_class_owned_*
+    down=cake up=cake max=38
+    case "$variant" in
+        single) touch "$HNC_DIR/tc-ifb0.reject-cake"; up=fq_codel max=42 ;;
+        neither) touch "$HNC_DIR/tc-ifb0.reject-cake" "$HNC_DIR/tc-wlan2.reject-cake"
+            down=fq_codel up=fq_codel max=46 ;;
+    esac
+    HNC_CLIENT_MAC="$mac" tc_state_run set_sqm wlan2 5 on 192.168.43.5 > "$HNC_DIR/out" || rc=$?
+    if [ "$rc" = 0 ] && grep -qx SQM_APPLY_MODE=on "$HNC_DIR/out" &&
+        grep -qx "SQM_QDISC=$down" "$HNC_DIR/out" && grep -qx "SQM_QDISC_UP=$up" "$HNC_DIR/out" &&
+        grep -q "^$down" "$HNC_DIR/tc-wlan2.leaf" && grep -q "^$up" "$HNC_DIR/tc-ifb0.leaf" &&
+        grep -q 'mark=5 ing=1 ifindex=5 ifbindex=6' "$snap" &&
+        grep -q 'match 00000005/ffffffff at 36$' "$HNC_DIR/tc-wlan2.filters" &&
+        grep -q 'match 00000005/ffffffff at 20$' "$HNC_DIR/tc-ifb0.filters" &&
+        awk -v max="$max" '
+            /^tc[|]/ {
+                key=$1"/"$4
+                if($2=="show") {n++;readback[key]=NR} else {if(!(key in writes))changed++;writes[key]=NR}
+            }
+            END {
+                print "sqm tc show", n, "max", max
+                if(n>max || changed<6) exit 1
+                for(key in writes) if(readback[key] <= writes[key]) exit 1
+            }' "$MOCK_LOG"; then test_pass
+    else test_fail "双栈 SQM 回执或写后核对不符，rc=$rc"; fi
+    mock_teardown
+done
+
+# 从分类器同步完成开始注入。关闭 SQM 时已有 fq_codel 可能正是系统
+# 默认叶子。只有读回原持有者的正确叶子才能无写入确认关闭。
+for fault in normal foreign unreadable app_unknown; do
+    test_start "SQM 还原默认叶子：同步后的状态 $fault"
+    queue_env620
+    rm -f "$HNC_DIR"/tc-*.rate "$HNC_DIR"/tc-*.leaf "$HNC_DIR"/run/tc_class_owned_*
+    echo on > "$HNC_DIR/run/tc_leaf_aqm"
+    echo '{"chosen":"fq_codel"}' > "$HNC_DIR/run/qdisc_caps.json"
+    HNC_CLIENT_MAC="$mac" tc_state_run set_sqm wlan2 5 on 192.168.43.5 >"$HNC_DIR/out" || rc=$?
+    mv "$MOCK_BIN_DIR/ip6tables" "$MOCK_BIN_DIR/ip6tables.real"
+    echo "$fault" > "$HNC_DIR/fault"
+    { echo "#!$HNC_TEST_SH"; cat <<'INJECT'
+"${0%/*}/ip6tables.real" "$@" || exit $?
+case "$*" in
+    *" -S HNC_MARK")
+        if [ ! -e "$HNC_DIR/fired" ]; then
+            read -r fault < "$HNC_DIR/fault"
+            case "$fault" in
+                foreign) echo 7005 > "$HNC_DIR/tc-wlan2.handle" ;;
+                unreadable) : > "$HNC_DIR/tc-wlan2.class-unreadable" ;;
+                app_unknown) echo 'wlan2 ?' > "$HNC_DIR/run/app_qos.pending" ;;
+            esac
+            : > "$HNC_DIR/fired"
+        fi ;;
+esac
+exit 0
+INJECT
+    } > "$MOCK_BIN_DIR/ip6tables"
+    chmod +x "$MOCK_BIN_DIR/ip6tables"
+    : > "$MOCK_LOG"
+    off=0
+    HNC_CLIENT_MAC="$mac" tc_state_run set_sqm wlan2 5 off 192.168.43.5 > "$HNC_DIR/off" || off=$?
+    count=$(grep -c '^tc|qdisc show dev ' "$MOCK_LOG")
+    if [ "$rc" != 0 ] || [ ! -e "$HNC_DIR/fired" ]; then
+        test_fail "启动或故障注入没有完成"
+    elif [ "$fault" = normal ]; then
+        if [ "$off" = 0 ] && grep -qx 'SQM_APPLY_MODE=off' "$HNC_DIR/off" &&
+            [ "$count" -le 6 ] && ! grep -Eq '^tc\|qdisc (replace|add|del)' "$MOCK_LOG"; then test_pass
+        else test_fail "已存在的默认 AQM 重复读写或读回失败，qdisc show=$count"; fi
+    elif [ "$off" != 0 ] && ! grep -qx 'SQM_APPLY_MODE=off' "$HNC_DIR/off" &&
+        ! grep -Eq '^tc\|qdisc (replace|add|del).*dev wlan2' "$MOCK_LOG"; then test_pass
+    else test_fail "未知或外部叶子不能确认关闭，rc=$off"; fi
+    mock_teardown
+done
