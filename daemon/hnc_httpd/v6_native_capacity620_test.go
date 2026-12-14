@@ -337,3 +337,54 @@ esac
 		})
 	}
 }
+
+// 由同一热点从双栈切换到纯 IPv4。只有确认不再需要 IPv6 且设备恢复
+// 成功时，才允许移除本接口的容量行。未知和失败不能冒充恢复。
+func TestNativeIPv6Capacity620Expiry(t *testing.T) {
+	const own = "ap0 0 ipv6_capacity\n"
+	const other = "ap1 0 ipv6_capacity\n"
+	for _, scenario := range []string{"stack-disabled", "v4-only", "address-unknown", "restore-failed"} {
+		t.Run(scenario, func(t *testing.T) {
+			s, k, _ := nativeCapacityTestEnv(t)
+			dir := s.hncDir
+			writeFileT(t, filepath.Join(dir, "data", "rules.json"), `{"devices":{"aa:bb:cc:dd:ee:11":{"mark_id":2,"limit_enabled":true,"down_mbps":20}}}`)
+			writeFileT(t, filepath.Join(dir, "data", "devices.json"), `{"aa:bb:cc:dd:ee:11":{"ip":"192.168.43.21","online":true}}`)
+			path := filepath.Join(dir, "run", "tc_restore_partial")
+			writeFileT(t, path, own+other)
+			if card := s.evalShapingOffloadCard(dir, true); card.ReasonCode != "tc_ipv6_capacity" {
+				t.Fatalf("missing initial warning: %+v", card)
+			}
+			ipv6 := scenario == "address-unknown"
+			if scenario == "stack-disabled" {
+				ipv6StackStateFn = func() string { return fwStackDisabled }
+			} else {
+				ifaceHasIPv6AddrFn = func(string) (bool, bool) { return false, !ipv6 }
+			}
+			if scenario == "restore-failed" {
+				k.upsertErr[99] = errors.New("no device class")
+			}
+			dumps := 0
+			v6DumpIPv6NeighborsFn = func(map[int]bool) (map[string][]net.IP, error) {
+				dumps++
+				return nil, errors.New("IPv6 dump unavailable")
+			}
+			report, err := s.NativeFullRestoreV6()
+			keep := ipv6 || scenario == "restore-failed"
+			if (err != nil) != keep || report.Complete == keep || (dumps > 0) != ipv6 {
+				t.Fatalf("unexpected restore: %+v err=%v dumps=%d", report, err, dumps)
+			}
+			want := other
+			if keep {
+				want = own + other
+			} else if report.IPv6Skipped == "" || report.DevicesRestored != 1 {
+				t.Fatalf("unconfirmed IPv4-only restore: %+v", report)
+			}
+			if data, readErr := os.ReadFile(path); readErr != nil || string(data) != want {
+				t.Errorf("capacity rows got %q want %q err=%v", data, want, readErr)
+			}
+			if card := s.evalShapingOffloadCard(dir, true); card.Metrics["ipv6_capacity"] != keep {
+				t.Errorf("capacity state out of sync with restore: %+v", card)
+			}
+		})
+	}
+}

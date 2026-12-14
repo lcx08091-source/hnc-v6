@@ -2063,9 +2063,11 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 			synced, nErr := nativeSyncIPv6FiltersCore(s.hncDir, downIfindexes, ifbIdx, midByMAC, upLimitedMAC, tcIPv6)
 			rep.IPv6AddrsSynced = synced
 			deviceFailure("", nErr)
-			if deviceErr == nil && len(downIfindexes) == 1 {
-				deviceFailure("", syncNativeIPv6Capacity(s.hncDir, rep.DownstreamIfaces[0], downIfindexes[0], rep.IPv6Partial, lease.current))
-			}
+		}
+		// 同一热点切回纯 IPv4 时不再同步 IPv6 分类器，但仍要清除旧的容量告警。
+		// 探测未知时仍走邻居核验，读取或恢复失败时保留原记录。
+		if deviceErr == nil && len(downIfindexes) == 1 {
+			deviceFailure("", syncNativeIPv6Capacity(s.hncDir, rep.DownstreamIfaces[0], downIfindexes[0], rep.IPv6Partial, lease.current))
 		}
 	} else {
 		deviceFailure("", errors.New("无可用的原生下游整形接口"))
