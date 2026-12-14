@@ -215,6 +215,7 @@ V6_GRACE=${HNC_V6_GRACE:-300}
 V6_MAX_ADDRS=${HNC_V6_MAX_ADDRS:-16}
 V6_LOCK="$HNC_DIR/run/v6_sync.lock"
 V6_NEIGH_IFACE=""
+V6_PARTIAL=0
 
 # 单调秒: /proc/uptime(CLOCK_BOOTTIME, 不受墙钟跳变影响)。run/v6 开机即清
 # (post-fs-data.sh), 快照里的时间戳不需要跨重启可比。测试可用 HNC_V6_NOW 注入。
@@ -244,6 +245,8 @@ v6_lock() {
             tc_lock_publish "$V6_LOCK" pid "$$"
             return $?
         fi
+        # 若目标队列在取邻居后等待过，持锁后应重新读取。
+        V6_NEIGH_IFACE=""
         i=$((i+1))
         _v6_sleep
     done
@@ -359,10 +362,32 @@ v6_read_neighbors() {
     local iface=$1
     tc_valid_iface "$iface" || return 1
     if [ "${V6_NEIGH_IFACE:-}" != "$iface" ]; then
-        V6_NEIGH=$(ip -6 neigh show dev "$iface" 2>/dev/null) ||
-            V6_NEIGH=$(ip neigh show dev "$iface" 2>/dev/null) || return 1
+        # 邻居与接口代次绑定。缓存跨设备复用时也要重新核对，不能在
+        # 热点重建后将上一代的邻居表当成新接口的实时数据。
+        V6_NEIGH_INDEX=$(tc_ifindex "$iface") || V6_NEIGH_INDEX=0
+        V6_NEIGH=$(tc_read_neighbours6 "$iface") || return 1
         V6_NEIGH_IFACE=$iface
     fi
+    [ "$V6_NEIGH_INDEX" = 0 ] || tc_ifindex "$iface" "$V6_NEIGH_INDEX"
+}
+
+# 弱网/SQM 只有 IPv4 时不应等待 IPv6 锁和防火墙。仍在 tc_action.lock 内
+# 排除该 MAC 的当前地址、宽限地址及中断后未提交快照的任一方向分类器。
+v6_queue_ipv4_only() {
+    local mac cid=$3 current rows prev_iface prev_mark prev_idx prev_ifb prev_ap prev_list
+    mac=$(printf '%s' "$1" | tr 'A-F' 'a-f') || return 1
+    current=$(printf '%s\n' "$V6_NEIGH" | awk -v m="$mac" "$TC_IPV6_AWK"'
+        $1~/:/ && v6key($1)!="" && toupper($NF)!~/^(FAILED|INCOMPLETE)$/ {
+            for(i=2;i<NF;i++)if($i=="lladdr" && tolower($(i+1))==m){print 1;exit}
+        }') || return 1
+    [ -z "$current" ] || return 1
+    if [ -e "$SNAP_DIR/$mac" ]; then
+        v6_read_snapshot "$SNAP_DIR/$mac" && [ -z "$prev_list" ] &&
+            [ "$prev_iface:$prev_mark" = "$2:$3" ] || return 1
+    fi
+    [ "$cid" != 1 ] || cid=100
+    rows=$(tc_v6_rows "$2" "$cid") && [ -z "$rows" ] &&
+        rows=$(tc_v6_rows "$IFB_IFACE" "$cid") && [ -z "$rows" ]
 }
 
 # 已转给另一 MAC 的地址立即撤销，不套用离线宽限。抓取失败时不调用
@@ -377,7 +402,8 @@ v6_merge() {
                 key=v6key(a[1])
                 if(key=="")continue
                 k="/" key
-                ts=(a[2]!~/^[0-9]+$/||a[2]+0>now+0)?now:a[2]
+                if(a[2]~/^[0-9]+$/ && a[2]+0>now+0)continue
+                ts=(a[2]!~/^[0-9]+$/)?now:a[2]
                 if(now-ts<grace && (!(k in seen)||seen[k]<ts)){
                     seen[k]=ts;addr[k]=a[1];tier[k]=0
                 }
@@ -399,9 +425,14 @@ v6_merge() {
         END{
             for(k in seen)if(!other[k])printf "%d %d %s %s\n",tier[k],seen[k],addr[k],substr(k,2)
         }' | sort -k1,1nr -k2,2nr -k3,3) || return 1
-    count=$(printf '%s\n' "$ranked" | awk 'NF{n++} END{print n+0}')
-    if [ "$count" -gt "$V6_MAX_ADDRS" ]; then log "$mac: $count v6 addresses, capping to newest $V6_MAX_ADDRS"; fi
-    printf '%s\n' "$ranked" | awk -v max="$V6_MAX_ADDRS" 'NF==4 && ++n<=max{print}'
+    count=$(printf '%s\n' "$ranked" | awk 'NF{n++} END{print n+0}') || return 1
+    if [ "$count" -gt "$V6_MAX_ADDRS" ]; then
+        log "$mac: $count v6 addresses, capping to newest $V6_MAX_ADDRS"
+    fi
+    # 只有被裁掉的实时地址才代表当前覆盖不完整，宽限项可让位。
+    printf '%s\n' "$ranked" | awk -v max="$V6_MAX_ADDRS" '
+        NF==4 {if(++n<=max)print; else if($1>0)overflow=1}
+        END{if(overflow)exit 8}'
 }
 
 get_v6_addrs() {
@@ -418,24 +449,24 @@ _v6_valid_mac() {
 
 v6_read_snapshot() {
     local snap=$1 raw header
-    prev_iface="";prev_mark="";prev_idx="";prev_ifb="";prev_list=""
+    prev_iface="";prev_mark="";prev_idx="";prev_ifb="";prev_ap="";prev_list=""
     [ -f "$snap" ] || return 0
     raw=$(cat "$snap") || return 1
     header=$(printf '%s\n' "$raw" | awk '
         $1=="#hnc_v6" {
             for(i=2;i<=NF;i++){
                 split($i,p,"=")
-                if(p[1]~/^(iface|mark|ifindex|ifbindex)$/)a[p[1]]=p[2]
+                if(p[1]~/^(iface|mark|ifindex|ifbindex|apindex)$/)a[p[1]]=p[2]
             }
-            print a["iface"] "|" a["mark"] "|" a["ifindex"] "|" a["ifbindex"]
+            print a["iface"] "|" a["mark"] "|" a["ifindex"] "|" a["ifbindex"] "|" a["apindex"]
             exit
         }') || return 1
-    IFS='|' read -r prev_iface prev_mark prev_idx prev_ifb <<EOF
+    IFS='|' read -r prev_iface prev_mark prev_idx prev_ifb prev_ap <<EOF
 $header
 EOF
     [ -z "$prev_iface" ] || tc_valid_iface "$prev_iface" || return 1
     case "$prev_mark" in ''|[1-9]|[1-9][0-9]) ;; *) return 1 ;; esac
-    case "$prev_idx$prev_ifb" in *[!0-9]*) return 1 ;; esac
+    case "$prev_idx$prev_ifb$prev_ap" in *[!0-9]*) return 1 ;; esac
     prev_list=$(printf '%s\n' "$raw" | awk 'NF && $1!~/^#/ && $1~/^[[:xdigit:]:]+$/ {print $1,$2}')
 }
 
@@ -476,7 +507,7 @@ v6_retire() {
 }
 
 clear_one() {
-    local mac=$1 iface=$2 snap mid prev_mark prev_idx prev_ifb prev_iface prev_list
+    local mac=$1 iface=$2 snap mid prev_mark prev_idx prev_ifb prev_ap prev_iface prev_list
     _v6_valid_mac "$mac" || return 1
     mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
     snap="$SNAP_DIR/$mac"
@@ -493,7 +524,7 @@ clear_one() {
 
 sync_one() {
     local mac=$1 iface=$2 expect=${3:-} require=${4:-} snap mid cid idx ifb ing=0
-    local prev_mark prev_idx prev_ifb prev_iface prev_list now merged targets header
+    local prev_mark prev_idx prev_ifb prev_ap prev_iface prev_list now merged targets header apidx ifb_now merge_rc=0
     _v6_valid_mac "$mac" && tc_valid_iface "$iface" || return 1
     mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
     snap="$SNAP_DIR/$mac"
@@ -509,16 +540,43 @@ sync_one() {
     idx=$(v6_class_index "$iface" "$cid") || return 1
     ifb=$(v6_class_index "$IFB_IFACE" "$cid") || return 1
     [ "$ifb" = 0 ] || ing=1
+    # queue 仅用于双向队列。常规限速仍允许任一方向无设备类。
+    if [ "$require" = queue ]; then [ "$idx" != 0 ] && [ "$ing" = 1 ] || return 1; fi
+    # ifindex 表示下行设备类归属，纯上行时其值必须仍为 0。额外记下
+    # 热点本身的代次，避免仅因 IFB 没换就沿用上一轮热点的地址。
+    apidx=$V6_NEIGH_INDEX
+    [ "$idx" = 0 ] || [ "$idx" = "$apidx" ] || return 1
+    if [ "$prev_idx" != 0 ]; then prev_ap=$prev_idx; fi
+    # 没有此设备的上传类不代表 IFB 换代。只有旧快照确有代次才需补查。
+    ifb_now=$ifb
+    if [ "$ifb" = 0 ] && [ -n "$prev_ifb" ] && [ "$prev_ifb" != 0 ]; then
+        ifb_now=$(tc_ifindex "$IFB_IFACE") || ifb_now=0
+    fi
     if { [ -n "$prev_iface" ] && [ "$prev_iface" != "$iface" ]; } ||
-        { [ -n "$prev_idx" ] && [ "$prev_idx" != "$idx" ]; }; then
+        { [ -n "$prev_mark" ] && [ "$prev_mark" != "$mid" ]; } ||
+        { [ -n "$prev_ap" ] && [ "$prev_ap" != "$apidx" ]; } ||
+        { [ "$prev_idx" = 0 ] && [ -z "$prev_ap" ]; } ||
+        { [ "$idx" = 0 ] && { [ "$apidx" = 0 ] || [ -z "$prev_ap" ]; }; } ||
+        { [ -n "$prev_ifb" ] && [ "$prev_ifb" != 0 ] && [ "$prev_ifb" != "$ifb_now" ]; }; then
         prev_list=""
     fi
     now=$(v6_now) || return 1
-    merged=$(v6_merge "$mac" "$prev_list" "$now") || return 1
+    merged=$(v6_merge "$mac" "$prev_list" "$now") || merge_rc=$?
+    case "$merge_rc" in
+        0) ;;
+        8)
+            # 交互设置不得先写半套再宣称成功。周期与恢复按上限维护，
+            # 恢复在所有方向读回后另行报告部分生效。
+            log_error "$mac: active v6 addresses exceed $V6_MAX_ADDRS"
+            [ "$_cmd" != sync_target ] || return 1
+            V6_PARTIAL=1 ;;
+        *) return 1 ;;
+    esac
     targets=$(printf '%s\n' "$merged" | awk 'NF==4 {print $4,$3}') || return 1
     if [ "$require" = up ]; then
         [ "$ing" = 1 ] && printf '%s\n' "$merged" | grep -Eq '^[12] ' || return 1
     fi
+    [ "$apidx" = 0 ] || tc_ifindex "$iface" "$apidx" || return 1
     if [ -n "$prev_mark" ] && [ "$prev_mark" != "$mid" ]; then
         v6_retire "$mac" "${prev_iface:-$iface}" "$prev_mark" "$prev_idx" "$prev_ifb" || return 1
     elif [ -n "$prev_iface" ] && [ "$prev_iface" != "$iface" ]; then
@@ -527,9 +585,10 @@ sync_one() {
     v6_commit_filters "$iface" "$idx" "$cid" "$targets" &&
         v6_commit_filters "$IFB_IFACE" "$ifb" "$cid" "$targets" &&
         v6_commit_marks "$mid" "$targets" && tc_lock_verify || return 1
-    [ "$idx" = 0 ] || [ "$idx" = "$(tc_ifindex "$iface")" ] || return 1
+    [ "$apidx" = 0 ] || tc_ifindex "$iface" "$apidx" || return 1
     [ "$ifb" = 0 ] || [ "$ifb" = "$(tc_ifindex "$IFB_IFACE")" ] || return 1
     header="#hnc_v6 iface=$iface mark=$mid ing=$ing ifindex=$idx ifbindex=$ifb"
+    if [ "$idx" = 0 ] && [ "$ing" = 1 ] && [ "$apidx" != 0 ]; then header="$header apindex=$apidx"; fi
     v6_save_snapshot "$snap" "$header" "$merged"
 }
 
@@ -617,7 +676,7 @@ _cmd=${1:-sync}
 case "$_cmd" in
     status) show_status; exit $? ;;
     sync|sync_all|sync_one|sync_macs|sync_target|clear) ;;
-    *) echo "Usage: v6_sync.sh {sync|sync_one MAC|sync_macs MAC...|sync_target MAC IFACE MID [up]|clear MAC|status}"; exit 1 ;;
+    *) echo "Usage: v6_sync.sh {sync|sync_one MAC|sync_macs MAC...|sync_target MAC IFACE MID [up|queue]|clear MAC|status}"; exit 1 ;;
 esac
 case "$V6_GRACE:$V6_MAX_ADDRS" in *[!0-9:]*|:*|*:) exit 1 ;; esac
 [ "$V6_MAX_ADDRS" -gt 0 ] && [ "$V6_MAX_ADDRS" -le 256 ] || exit 1
@@ -626,6 +685,11 @@ mkdir -p "$SNAP_DIR" || exit 1
 tc_lock_enter v6_sync || exit 12
 trap 'v6_unlock' EXIT
 trap 'exit 130' INT TERM
+if [ "$_cmd" = sync_target ] && [ "${5:-}" = queue ]; then
+    _v6_valid_mac "$2" && v6_read_neighbors "$3" || exit 1
+    case "$4" in [1-9]|[1-9][0-9]) ;; *) exit 1 ;; esac
+    if v6_queue_ipv4_only "$2" "$3" "$4"; then tc_lock_verify; exit $?; fi
+fi
 v6_lock || { log "WARN: v6_sync.lock busy"; exit 11; }
 v6_load_devices || { log_error "HNC_MARK missing or ambiguous"; exit 1; }
 if [ "$_cmd" = sync_target ]; then
@@ -634,7 +698,9 @@ if [ "$_cmd" = sync_target ]; then
 fi
 active_iface=$(sh "$HNC_DIR/bin/device_detect.sh" iface 2>/dev/null)
 case "$_cmd" in
-    sync|sync_all) sync_all "$active_iface" ;;
+    sync|sync_all)
+        sync_all "$active_iface" || exit 1
+        if [ "${2:-}" = restore ] && [ "$V6_PARTIAL" = 1 ]; then exit 8; fi ;;
     sync_one) sync_one "$2" "$active_iface" ;;
     sync_macs) shift;sync_macs "$active_iface" "$@" ;;
     clear) clear_one "$2" "$active_iface" ;;

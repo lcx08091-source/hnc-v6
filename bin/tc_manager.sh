@@ -1074,6 +1074,10 @@ ensure_device_class() {
         tc_valid_iface "$ap" && [ -n "$client" ] || return 1
         sh "$HNC_DIR/bin/v6_sync.sh" sync_target "$client" "$ap" "$_mid" up >> "$LOG" 2>&1 || return 1
         u32_ok=1
+    elif [ "$dev" = "$IFB_IFACE" ] && [ "${4:-}" = keep_rate ]; then
+        # 弱网、SQM 共用限速类。IPv4 已命中不等于双栈均命中，必须在同锁内
+        # 核实本设备的 IPv6 分类器。同步中途失败交给调用方还原叶子并标记重放。
+        _maybe_sync_target_v6 "${5:-}" "$_mid" queue || return 14
     fi
     rc=0
     tc_filter_fw_set "$dev" "$mark" "$class_id" || rc=$?
@@ -1674,7 +1678,7 @@ set_sqm() {
         echo "SQM_APPLY_MODE=unsupported"
         return 66
     fi
-    local down_idx="" up_idx="" up_kind=""
+    local down_idx="" up_idx="" up_kind="" up_ready=0 candidate
     if tc_queue_address_needed "$ip"; then
         down_idx=$(tc_ifindex "$iface") || return 14
         up_idx=$(tc_ifindex "$IFB_IFACE") || up_idx=-
@@ -1691,18 +1695,29 @@ set_sqm() {
         ensure_egress_htb_ready "$iface" set_sqm || return 1
         netem_same_port "$iface" "$down_idx" || return 14
         ensure_device_class "$iface" "$class_id" "$ip" keep_rate || return $?
+        # 新建设备类时没有原叶子可供还原。先核实双向分类器，再打开任一
+        # AQM，避免上行地址同步失败后仍留下活动的下行队列。
+        if uplink_supported_runtime && tc_ifb_path_ready "$iface" &&
+            { [ "$up" = absent ] || netem_same_port "$IFB_IFACE" "$up_idx"; } &&
+            candidate=$(tc_ifindex "$IFB_IFACE") &&
+            ensure_device_class "$IFB_IFACE" "$class_id" "$ip" keep_rate "$iface" "$candidate"; then
+            up_idx=$candidate
+            up_ready=1
+        elif [ "$?" = 14 ]; then
+            tc_save_marker "$HNC_DIR/run/tc_restore_pending" ""
+            return 14
+        fi
+        netem_same_port "$iface" "$down_idx" || return 14
         if device_sqm_leaf "$iface" "$class_id" on; then
             kind=$LOWLAT_APPLIED
-            if uplink_supported_runtime && tc_ifb_path_ready "$iface" &&
-                { [ "$up" = absent ] || netem_same_port "$IFB_IFACE" "$up_idx"; } &&
-                ensure_device_class "$IFB_IFACE" "$class_id" "$ip" keep_rate "$iface" &&
+            if [ "$up_ready" = 1 ] && netem_same_port "$IFB_IFACE" "$up_idx" &&
                 device_sqm_leaf "$IFB_IFACE" "$class_id" on; then
                 up_kind=$LOWLAT_APPLIED
             elif [ "$?" = 14 ] || ! tc_queue_address_sync "$IFB_IFACE" "$mark_id" "$class_id" "$ip" "$up" "$up_idx"; then
                 rc=14
             fi
             if [ "$rc" = 0 ] && netem_same_port "$iface" "$down_idx" &&
-                { [ "$up" = absent ] || netem_same_port "$IFB_IFACE" "$up_idx"; }; then
+                { [ "$up_ready:$up" = 0:absent ] || netem_same_port "$IFB_IFACE" "$up_idx"; }; then
                 if [ -n "$up_kind" ]; then
                     echo "SQM_APPLY_MODE=on"
                     echo "SQM_QDISC_UP=$up_kind"
@@ -2112,12 +2127,40 @@ init_tc() {
     log "=== TC init OK ==="
 }
 
-_maybe_v6_sync_in_set_limit() {
+_maybe_sync_target_v6() {
     [ "${HNC_SKIP_INNER_V6_SYNC:-0}" = "1" ] && return 0
     # 常规调用已携带 MAC。只同步本次目标，避免一台设备故障劫持
-    # 其他设备的限速设置。批量恢复仍在末尾集中核验。
+    # 其他设备的队列设置。批量恢复仍在末尾集中核验。
     [ -n "${HNC_CLIENT_MAC:-}" ] || return 0
-    sh "$HNC_DIR/bin/v6_sync.sh" sync_target "$HNC_CLIENT_MAC" "$1" "$2" >> "$LOG" 2>&1
+    sh "$HNC_DIR/bin/v6_sync.sh" sync_target "$HNC_CLIENT_MAC" "$@" >> "$LOG" 2>&1
+}
+
+# 清限速时弱网和 SQM 仍使用原设备类。只刷新已有类，不为缺失的
+# 方向建树，不改变叶子。下行允许继续靠 fw，IFB 上行必须核实源地址。
+tc_refresh_shared_addresses() {
+    local iface=$1 mid=$2 cid=$3 ip=$4 down=$5 up idx mode=queue
+    [ -n "$ip" ] && [ -n "${HNC_CLIENT_MAC:-}" ] || return 0
+    tc_queue_address_needed "$ip" || return 1
+    if [ -n "$down" ]; then
+        idx=$(tc_ifindex "$iface") &&
+            tc_queue_address_sync "$iface" "$mid" "$cid" "$ip" "$down" "$idx" || return 1
+    else
+        mode=""
+    fi
+    up=$(tc_class_line "$IFB_IFACE" "$cid") || return 1
+    [ -n "$up" ] || return 0
+    idx=$(tc_ifindex "$IFB_IFACE") && tc_device_class_owned "$IFB_IFACE" "$cid" || return 1
+    if ! uplink_supported_runtime || ! tc_ifb_path_ready "$iface"; then
+        tc_queue_address_sync "$IFB_IFACE" "$mid" "$cid" "$ip" "$up" "$idx"
+        return $?
+    fi
+    if [ "$ip" = - ]; then
+        tc_filter_u32_clear "$IFB_IFACE" "$((FILTER_PRIO_BASE+mid))" "$cid" src "$idx" || return 1
+        mode=up
+    else
+        tc_filter_u32_set "$IFB_IFACE" "$((FILTER_PRIO_BASE+mid))" "$ip" "$cid" src "$idx" || return 1
+    fi
+    _maybe_sync_target_v6 "$iface" "$mid" "$mode" && tc_ifindex "$IFB_IFACE" "$idx"
 }
 
 tc_apply_device_rate() {
@@ -2156,6 +2199,9 @@ set_limit() {
     if gt0 "$down" || gt0 "$up"; then tc_ifindex "$iface" >/dev/null || return 14; fi
     line=$(tc_class_line "$iface" "$cid") || return 14
     [ -z "$line" ] || tc_device_class_owned "$iface" "$cid" || return 14
+    if [ "${6:-}" = 1 ] && ! gt0 "$down" && ! gt0 "$up"; then
+        tc_refresh_shared_addresses "$iface" "$mark_id" "$cid" "$ip" "$line" || return 14
+    fi
 
     # 上传先行。仅限上传的请求若动态探测失败，不得先把原下行复位。
     # 下发/移除时均需检查另一条链路，避免旧 IFB 与 police 双重限速。
@@ -2189,7 +2235,7 @@ set_limit() {
         clear_uplink_police "$iface" "$cid" && tc_reset_rate "$IFB_IFACE" "$cid" || return 14
     fi
     tc_apply_device_rate "$iface" "$cid" "$down" "$ip" || return 14
-    if gt0 "$down" || gt0 "$up"; then _maybe_v6_sync_in_set_limit "$iface" "$mark_id" || return 14; fi
+    if gt0 "$down" || gt0 "$up"; then _maybe_sync_target_v6 "$iface" "$mark_id" || return 14; fi
     if [ "${6:-}" = 1 ]; then
         [ "$rc" = 0 ] || up=0
         tc_repair_extra "$iface" "$cid" "$down" "$up" 1 || return 14
@@ -2697,9 +2743,14 @@ $plan
 EOF
     tc_action_lock_renew || return 12
     [ "$idx" = "$(tc_ifindex "$iface")" ] || return 1
-    if [ "$RESTORE_MARKED" = 1 ] && ! sh "$HNC_DIR/bin/v6_sync.sh" sync >> "$LOG" 2>&1; then
-        log_error "restore_rules: IPv6 sync failed"
-        failures=$((failures+1))
+    if [ "$RESTORE_MARKED" = 1 ]; then
+        rc=0
+        sh "$HNC_DIR/bin/v6_sync.sh" sync restore >> "$LOG" 2>&1 || rc=$?
+        case "$rc" in
+            0) ;;
+            8) restore_partial "$iface" 0 ipv6_capacity ;;
+            *) log_error "restore_rules: IPv6 sync failed"; failures=$((failures+1)) ;;
+        esac
     fi
     rc=0
     apply_global_shaper_if_enabled "$iface" || rc=$?
@@ -2902,6 +2953,8 @@ case "$1" in
             printf 'RESTORE_VERIFY=verified iface=%s ifindex=%s\n' "$RESTORE_IFACE" "$RESTORE_IDX"
         elif [ "$rc" = 8 ] && [ "$RESTORE_NEW" = 1 ]; then
             echo RESTORE_PENDING=new_request
+        elif [ "$rc" = 8 ]; then
+            printf 'RESTORE_VERIFY=partial iface=%s ifindex=%s\n' "$RESTORE_IFACE" "$RESTORE_IDX"
         fi
         exit "$rc" ;;
     ensure_ingress)

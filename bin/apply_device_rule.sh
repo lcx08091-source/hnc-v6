@@ -182,8 +182,13 @@ fi
 
 live_v6_neighbour() {
     local _n6
-    [ -n "$IFACE" ] && command -v ip >/dev/null 2>&1 || return 1
-    _n6=$(ip -6 neigh show dev "$IFACE" 2>/dev/null) || _n6=$(ip neigh show dev "$IFACE" 2>/dev/null) || return 1
+    [ -n "$IFACE" ] || return 1
+    if command -v tc_read_neighbours6 >/dev/null 2>&1; then
+        _n6=$(tc_bind_iproute "$HNC_DIR" && tc_read_neighbours6 "$IFACE") || return 1
+    else
+        # alloc_mid 等旧入口未进入限速事务，也未加载 TC 公共函数。
+        _n6=$(ip -6 neigh show dev "$IFACE" 2>/dev/null) || _n6=$(ip neigh show dev "$IFACE" 2>/dev/null) || return 1
+    fi
     printf '%s\n' "$_n6" | awk -v m="$MAC" '
         $1~/^[[:xdigit:]:]+$/ && $1~/:/ && tolower($1)!~/^(fe[89ab]|ff)/ &&
         $1!="::" && $1!="::1" && $NF!~/^(FAILED|INCOMPLETE)$/ {
@@ -673,7 +678,11 @@ case "$CMD" in
         elif [ -n "$IFACE" ] && { [ "$IFACE" != wlan0 ] || is_authoritative_wlan0_ap; }; then
             limit_arm
             if has_other_tc_policy; then
-                TC_OUT=$(limit_tc set_limit "$IFACE" "$MID" 0 0 "$IP" 2>&1)
+                # 空地址不代表在线。仅在设备在线且有实时 IPv6 证据时
+                # 才显式撤旧 IPv4，TC 侧在同锁内再次核实上传源地址。
+                shared_ip=$IP
+                if [ -z "$shared_ip" ] && [ "$OFFLINE" = false ] && live_v6_neighbour; then shared_ip=-; fi
+                TC_OUT=$(limit_tc set_limit "$IFACE" "$MID" 0 0 "$shared_ip" 2>&1)
                 TC_RC=$?
             else
                 TC_OUT=$(limit_tc remove "$IFACE" "$MID" 2>&1)
