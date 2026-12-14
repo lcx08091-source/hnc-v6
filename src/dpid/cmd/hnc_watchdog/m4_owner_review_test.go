@@ -121,6 +121,15 @@ func TestRunnerInitialFullSync(t *testing.T) {
 	}
 }
 
+// 初始全量快照是空的。必须先发布它，再模拟新设备到达，否则后到的空快照
+// 代表邻居已被回收，此时不应继续向无归属的地址派发查询。
+func waitInitialEmptySnapshot(t *testing.T) {
+	t.Helper()
+	if got, ok := waitDevices(t, 2*time.Second, func(s string) bool { return strings.TrimSpace(s) == "{}" }); !ok {
+		t.Fatalf("写者未发布初始空快照 %q", got)
+	}
+}
+
 // 审查修复 5: 异步名字解析的结果要写出去(原来只改表不置 dirty, 一直停在 pending)。
 func TestResolvedNameIsWritten(t *testing.T) {
 	m4TestEnv(t)
@@ -129,6 +138,7 @@ func TestResolvedNameIsWritten(t *testing.T) {
 		func() (int, error) { return 7, nil },
 		func(mac, ip string) (string, string) { return "Redmi-TV", "dhcp" })
 	defer stopRunner(t, r)
+	waitInitialEmptySnapshot(t)
 	src.ch <- []neigh.Entry{{IfIndex: 7, IP: net.ParseIP("192.168.43.101"), MAC: "02:5a:00:00:00:01", State: neigh.NUDReachable}}
 	if got, ok := waitDevices(t, 4*time.Second, func(s string) bool { return strings.Contains(s, `"hostname":"Redmi-TV","hostname_src":"dhcp"`) }); !ok {
 		t.Fatalf("4 秒内解析出的名字应写进 devices.json, 得 %q", got)
@@ -150,14 +160,29 @@ func TestStopWaitsForInflightResolve(t *testing.T) {
 			finished.Store(true)
 			return "pixel", "dhcp"
 		})
+	defer func() {
+		// 断言失败也必须先释放阻塞钩子并回收写者，再恢复测试路径。
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		r.Stop()
+		select {
+		case <-r.doneCh:
+		case <-time.After(5 * time.Second):
+			t.Error("清理写者超时")
+		}
+	}()
+	waitInitialEmptySnapshot(t)
 	src.ch <- []neigh.Entry{{IfIndex: 7, IP: net.ParseIP("192.168.43.101"), MAC: "02:5a:00:00:00:01", State: neigh.NUDReachable}}
 	select {
 	case <-started:
 	case <-time.After(4 * time.Second):
 		t.Fatal("4 秒内没派发名字解析")
 	}
-	stopped := make(chan struct{})
-	go func() { close(r.stopCh); <-r.doneCh; close(stopped) }()
+	r.Stop()
+	stopped := r.doneCh
 	select {
 	case <-stopped:
 		t.Fatal("名字解析还在跑, 写者就算停了(之后它还会写名字缓存)")
@@ -855,4 +880,3 @@ func TestM4SameIfaceRebuildUpdatesAtomicIfIdxWithout30sBlindness(t *testing.T) {
 	}
 	mgr.runner = nil
 }
-

@@ -74,13 +74,14 @@ type Device struct {
 // device Device 加上不进 JSON 的记账字段。
 type device struct {
 	Device
-	lastSeenNsec    int    // JSON 只保留整数秒，离线判断保留亚秒精度
-	lastResolve     int64  // 上次发起解析(unix 秒)
-	pendingSince    int64  // 进入 pending 的时刻(unix 秒; >= PendingBreathingRoom 才派发)
-	reResolveForce  bool   // 手动名被删除后允许用新解析结果替换
-	resolveRetryIP  string // 当前异步重查计数绑定的主 IP
-	resolveRetries  int    // 同 IP 下已消耗的后台异步重试次数(<= MaxAsyncResolveRetries)
-	initialResolved bool   // 是否已完成首次全链解析(区分新设备首次解析与非首次后台重查)
+	lastSeenNsec    int       // JSON 只保留整数秒，离线判断保留亚秒精度
+	lastResolve     time.Time // 保留亚秒和单调时钟，避免跨整秒提前重查
+	pendingSince    time.Time // 进入 pending 的时刻，零值表示未排队
+	bindingEpoch    uint64    // 网卡重建或主地址切换时使在途结果失效（包括 A → B → A）
+	reResolveForce  bool      // 手动名被删除后允许用新解析结果替换
+	resolveRetryIP  string    // 当前异步重查计数绑定的主 IP
+	resolveRetries  int       // 同 IP 下已消耗的后台异步重试次数(<= MaxAsyncResolveRetries)
+	initialResolved bool      // 是否已完成首次全链解析(区分新设备首次解析与非首次后台重查)
 }
 
 // cand 一个 (MAC, IP) 表项的候选状态(换 IP 期间旧表项还在)。
@@ -130,6 +131,13 @@ func (t *Table) SetIface(iface string, ifIndex int) {
 	defer t.mu.Unlock()
 	if iface != t.iface || ifIndex != t.ifIndex {
 		t.expired = nil
+		if t.iface != iface || t.ifIndex != 0 {
+			// 真正换口时，旧口的候选不能作为新口的解析依据。保留展示行，等待新观测。
+			clear(t.cands)
+		}
+		for _, d := range t.devs {
+			d.bindingEpoch++
+		}
 	}
 	t.iface, t.ifIndex = iface, ifIndex
 }
@@ -201,7 +209,7 @@ func (t *Table) refreshIPv6OnlineLocked(mac string, e neigh.Entry, now time.Time
 	return d.observe(seen, now)
 }
 
-func (d *device) syncMainIP(best string) bool {
+func (d *device) syncMainIP(best string, now time.Time) bool {
 	if best == "" || best == d.IP {
 		if d.resolveRetryIP == "" && best != "" {
 			d.resolveRetryIP = best
@@ -210,6 +218,10 @@ func (d *device) syncMainIP(best string) bool {
 	}
 	prev := d.IP
 	d.IP = best
+	d.bindingEpoch++
+	if d.isPending() {
+		d.pendingSince = now // 新地址也要留足获取租约的时间
+	}
 	if prev != "" {
 		d.resolveRetryIP = best
 		d.resolveRetries = 0
@@ -293,7 +305,7 @@ func (t *Table) Apply(e neigh.Entry, now time.Time) bool {
 	}
 	// 下线路径: FAILED(网关去找它, 没人应答)移除候选并按需下线/切 IP。
 	if e.State&nudFailed != 0 {
-		return t.failIPLocked(mac, ip)
+		return t.failIPLocked(mac, ip, now)
 	}
 	// 表项被回收(RTM_DELNEIGH, 内核常不带 NDA_LLADDR 即 mac==""): 按 IP 清理所有候选并重挑主 IP。
 	if e.Deleted && ip != "" {
@@ -305,7 +317,7 @@ func (t *Table) Apply(e neigh.Entry, now time.Time) bool {
 			if _, ok := cs[ip]; ok {
 				delete(cs, ip)
 				if d := t.devs[m]; d != nil && len(cs) > 0 {
-					if best := pickIP(cs); d.syncMainIP(best) {
+					if best := pickIP(cs); d.syncMainIP(best, now) {
 						changed = true
 					}
 				}
@@ -322,7 +334,7 @@ func (t *Table) Apply(e neigh.Entry, now time.Time) bool {
 // MAC 时按 IP 找: 当前 IP 或候选里有这个 IP 的设备都去掉这条候选; 一条不剩就下线,
 // 否则重挑(典型: 刚换了 IP, 旧 IP 失效 → 用新 IP)。与 hotspotd 的 mark_ip_failed +
 // 核实扫描同一语义。
-func (t *Table) failIPLocked(mac, ip string) bool {
+func (t *Table) failIPLocked(mac, ip string, now time.Time) bool {
 	if ip == "" {
 		return false
 	}
@@ -349,7 +361,7 @@ func (t *Table) failIPLocked(mac, ip string) bool {
 			continue
 		}
 		// 还有别的表项(典型: 刚换了 IP, 旧表项 FAILED): 重挑, 不下线。
-		if best := pickIP(cs); d.syncMainIP(best) {
+		if best := pickIP(cs); d.syncMainIP(best, now) {
 			changed = true
 		}
 	}
@@ -427,8 +439,49 @@ func (t *Table) observeIPv4Locked(mac, ip string, e neigh.Entry, now time.Time, 
 	if dump && !known && !t.admitDumpLocked(key, e, seen, now) {
 		return false
 	}
+	if !known && !t.claimIPLocked(mac, ip, e, seen, now, dump) {
+		return false
+	}
 	delete(t.expired, key)
 	return t.applyOnlineLocked(mac, ip, e.State, now, seen, observed)
+}
+
+// 同一热点接口上的一个 IPv4 地址只能有一个归属。仅新候选需要检查其他行。
+// 旧邻居转为 DELAY / PROBE 不是新确认，不能据此把地址从现任设备抢回。
+func (t *Table) claimIPLocked(mac, ip string, e neigh.Entry, seen, now time.Time, dump bool) bool {
+	for m, d := range t.devs {
+		if m == mac {
+			continue
+		}
+		cs := t.cands[m]
+		prev, exists := cs[ip]
+		if !exists && d.IP != ip {
+			continue
+		}
+		if exists && !prev.lastEvent.After(now) {
+			if !seen.After(prev.lastEvent) || e.State&(nudDelay|nudProbe) != 0 {
+				return false
+			}
+			if e.HasCacheInfo && !now.Add(-e.ConfirmedAgo).After(prev.lastEvent) {
+				return false
+			}
+			if !dump && !e.HasCacheInfo && e.State&nudReachable == 0 {
+				return false
+			}
+		}
+		delete(cs, ip)
+		if len(cs) > 0 {
+			d.syncMainIP(pickIP(cs), now)
+		} else {
+			// 保留 MAC 和最后活动时间直到自然离线，但不能重复计算新设备的流量。
+			delete(t.cands, m)
+			d.IP = ""
+			d.bindingEpoch++
+			d.resolveRetryIP = ""
+			d.resolveRetries = 0
+		}
+	}
+	return true
 }
 
 // hostnameSrcRank 主机名来源优先级(数值越高越可信), 用于重解析防降级。
@@ -450,16 +503,16 @@ func hostnameSrcRank(src string) int {
 }
 
 func (d *device) isPending() bool {
-	return d.HostnameSrc == "pending" || d.pendingSince > 0
+	return d.HostnameSrc == "pending" || !d.pendingSince.IsZero()
 }
 
 func (t *Table) applyOnlineLocked(mac, ip string, state uint16, now, seen, observed time.Time) bool {
-	nowUnix := now.Unix()
 	cs := t.cands[mac]
 	if cs == nil {
 		cs = map[string]cand{}
 		t.cands[mac] = cs
 	}
+	returning := len(cs) == 0
 	cs[ip] = cand{state: state, lastEvent: seen}
 	best := pickIP(cs)
 
@@ -479,19 +532,26 @@ func (t *Table) applyOnlineLocked(mac, ip string, state uint16, now, seen, obser
 		}
 		if src == "mac" {
 			src = "pending" // 对齐 C: mac 兜底 → 挂 pending, 等首次异步解析
-			d.pendingSince = nowUnix
+			d.pendingSince = now
 			d.initialResolved = false
 		} else {
 			d.initialResolved = true
 		}
 		d.Hostname, d.HostnameSrc = hn, src
-		d.lastResolve = nowUnix
+		d.lastResolve = now
 		t.devs[mac] = d
 	} else {
-		if best != "" {
-			d.syncMainIP(best)
+		if returning {
+			// 最后一个候选被回收过。同地址重连也不能沿用原来的统计和在途查询。
+			d.bindingEpoch++
+			if d.isPending() {
+				d.pendingSince = now
+			}
 		}
-		if now.Sub(time.Unix(d.lastResolve, 0)) >= ReResolveWindow {
+		if best != "" {
+			d.syncMainIP(best, now)
+		}
+		if now.Sub(d.lastResolve) >= ReResolveWindow {
 			quiet := t.Quiet != nil && t.Quiet()
 			// 严格遵守 60s ReResolveWindow 冷却; 已有有效主机名时不降级为 MAC 兜底/pending。
 			hn, src := "00000000", "mac"
@@ -500,23 +560,23 @@ func (t *Table) applyOnlineLocked(mac, ip string, state uint16, now, seen, obser
 			}
 			if src != "mac" {
 				d.Hostname, d.HostnameSrc = hn, src
-				d.pendingSince = 0
+				d.pendingSince = time.Time{}
 				d.reResolveForce = false
 				d.initialResolved = true
 				d.resolveRetries = 0
 				d.resolveRetryIP = d.IP
 			} else if d.HostnameSrc == "" || d.HostnameSrc == "pending" {
 				d.Hostname, d.HostnameSrc = hn, "pending"
-				if d.pendingSince == 0 {
-					d.pendingSince = nowUnix
+				if d.pendingSince.IsZero() {
+					d.pendingSince = now
 				}
 			} else if d.HostnameSrc == "manual" {
 				// 用户已删除手动名: 重置同 IP 重试计数, 保留当前展示名不闪烁 MAC, 异步重解析后允许替换
 				d.reResolveForce = true
 				d.resolveRetries = 0
 				d.resolveRetryIP = d.IP
-				if d.pendingSince == 0 {
-					d.pendingSince = nowUnix
+				if d.pendingSince.IsZero() {
+					d.pendingSince = now
 				}
 			} else if d.HostnameSrc == "mac" || hostnameSrcRank(d.HostnameSrc) < 4 {
 				// mac / oui / cache-* 后台重查: 同 IP 最多重试 MaxAsyncResolveRetries(2) 次, 息屏静默期暂停非首次重查
@@ -525,12 +585,12 @@ func (t *Table) applyOnlineLocked(mac, ip string, state uint16, now, seen, obser
 					d.resolveRetries = 0
 				}
 				if !quiet && d.resolveRetries < MaxAsyncResolveRetries {
-					if d.pendingSince == 0 {
-						d.pendingSince = nowUnix
+					if d.pendingSince.IsZero() {
+						d.pendingSince = now
 					}
 				}
 			}
-			d.lastResolve = nowUnix
+			d.lastResolve = now
 		}
 	}
 	d.Iface = t.iface
@@ -577,6 +637,23 @@ func (t *Table) FullSync(es []neigh.Entry, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	changed := false
+	// 同一份快照若把同一个 IP 同时给了两台设备，两条都不能作为确认。
+	// 先做一次只读归并，避免按遍历顺序认领，下一份无歧义的观测会恢复。
+	owners := make(map[string]string)
+	for _, e := range es {
+		if e.Deleted || !e.Usable() || (t.ifIndex != 0 && e.IfIndex != 0 && e.IfIndex != t.ifIndex) {
+			continue
+		}
+		ip, mac := entryIP(e), normMAC(e.MAC)
+		if ip == "" || mac == "" {
+			continue
+		}
+		if prior, ok := owners[ip]; ok && prior != mac {
+			owners[ip] = ""
+		} else {
+			owners[ip] = mac
+		}
+	}
 	present := make(map[string]map[string]struct{})
 	sawIPv4 := false
 	sawIPv6 := false
@@ -594,7 +671,7 @@ func (t *Table) FullSync(es []neigh.Entry, now time.Time) bool {
 		if e.Deleted || !e.Usable() {
 			// FAILED 且还有设备认这个 IP → 补一次 FAILED(事件丢了也能追上; FAILED
 			// 表项不带 MAC, 按 IP 找, 见 failIPLocked)。已处理过的再遇到是空操作。
-			if e.State&nudFailed != 0 && t.failIPLocked(mac, ip) {
+			if e.State&nudFailed != 0 && t.failIPLocked(mac, ip, now) {
 				changed = true
 			}
 			continue
@@ -607,6 +684,9 @@ func (t *Table) FullSync(es []neigh.Entry, now time.Time) bool {
 			if isIPv6Entry(e) && e.HasCacheInfo && t.refreshIPv6OnlineLocked(mac, e, now) {
 				changed = true
 			}
+			continue
+		}
+		if owners[ip] != mac {
 			continue
 		}
 		pm := present[mac]
@@ -642,7 +722,7 @@ func (t *Table) FullSync(es []neigh.Entry, now time.Time) bool {
 			}
 			if removed {
 				if d := t.devs[m]; d != nil {
-					if best := pickIP(cs); d.syncMainIP(best) {
+					if best := pickIP(cs); d.syncMainIP(best, now) {
 						changed = true
 					}
 				}
@@ -670,28 +750,42 @@ func (t *Table) EvictOffline(now time.Time) int {
 // PendingDue 找一个该派发异步解析的 pending 设备(对齐 process_pending_mdns:
 // 挂 pending >= 1 秒、取最老的; 一次只派一个)。返回 (mac, ip, ok)。
 func (t *Table) PendingDue(now time.Time) (string, string, bool) {
+	job, ok := t.PendingResolution(now)
+	return job.MAC, job.IP, ok
+}
+
+// Resolution 是一次派发的快照。持有设备实例以识别同一 MAC、同一 IP 断开后的重连。
+// 异步使用者应将完整快照交给 CommitResolution，不在锁外读取设备字段。
+type Resolution struct {
+	MAC, IP string
+	entry   *device
+	epoch   uint64
+	since   time.Time
+}
+
+// PendingResolution 返回已等待足够久的最老请求。挑选与读取代次在同一把锁内。
+func (t *Table) PendingResolution(now time.Time) (Resolution, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	quiet := t.Quiet != nil && t.Quiet()
-	mac, ip := "", ""
-	var oldest int64 = -1
+	var job Resolution
 	for m, d := range t.devs {
-		if !d.isPending() {
+		if _, present := t.cands[m][d.IP]; !present || !d.isPending() {
 			continue
 		}
 		if quiet && d.initialResolved && !d.reResolveForce {
 			// 息屏静默期停非首次重查, 撤销排队恢复慢拍且不消耗重试配额
-			d.pendingSince = 0
+			d.pendingSince = time.Time{}
 			continue
 		}
-		if now.Sub(time.Unix(d.pendingSince, 0)) < PendingBreathingRoom {
+		if now.Sub(d.pendingSince) < PendingBreathingRoom {
 			continue
 		}
-		if oldest == -1 || d.pendingSince < oldest {
-			oldest, mac, ip = d.pendingSince, m, d.IP
+		if job.entry == nil || d.pendingSince.Before(job.since) {
+			job = Resolution{MAC: m, IP: d.IP, entry: d, epoch: d.bindingEpoch, since: d.pendingSince}
 		}
 	}
-	return mac, ip, mac != ""
+	return job, job.entry != nil
 }
 
 // HasPending 表里是否还有 pending 设备(还没解析出名字的)。
@@ -700,8 +794,8 @@ func (t *Table) HasPending() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	quiet := t.Quiet != nil && t.Quiet()
-	for _, d := range t.devs {
-		if !d.isPending() {
+	for m, d := range t.devs {
+		if _, present := t.cands[m][d.IP]; !present || !d.isPending() {
 			continue
 		}
 		if quiet && d.initialResolved && !d.reResolveForce {
@@ -712,7 +806,21 @@ func (t *Table) HasPending() bool {
 	return false
 }
 
-// ApplyResolution 异步解析完成回填(一次一条)。名字级别 / 取值由调用方
+// CommitResolution 校验归属后再回填，返回展示是否有变化和结果是否被接纳。
+// 旧请求不得动新请求的计时、重试额度或缓存。相同的合法结果仍可刷新缓存。
+func (t *Table) CommitResolution(job Resolution, hostname, src string, now time.Time) (changed, accepted bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	d := t.devs[job.MAC]
+	_, present := t.cands[job.MAC][job.IP]
+	if !present || d == nil || d != job.entry || d.IP != job.IP || d.bindingEpoch != job.epoch ||
+		!d.isPending() || d.pendingSince != job.since {
+		return false, false
+	}
+	return d.applyResolutionLocked(hostname, src, now)
+}
+
+// ApplyResolution 仅同步回填。异步回填必须用 CommitResolution。名字级别 / 取值由调用方
 // (devname)保证与本表语义一致(manual/dhcp/mdns/cache-*/oui/mac)。
 func (t *Table) ApplyResolution(mac, hostname, src string, now time.Time) bool {
 	t.mu.Lock()
@@ -722,20 +830,25 @@ func (t *Table) ApplyResolution(mac, hostname, src string, now time.Time) bool {
 	if d == nil {
 		return false
 	}
+	changed, _ := d.applyResolutionLocked(hostname, src, now)
+	return changed
+}
+
+func (d *device) applyResolutionLocked(hostname, src string, now time.Time) (bool, bool) {
 	wasInitial := !d.initialResolved
 	wasForce := d.reResolveForce
 	if hostname == "" || src == "" {
 		if !wasInitial {
-			d.pendingSince = 0
-			d.lastResolve = now.Unix()
+			d.pendingSince = time.Time{}
+			d.lastResolve = now
 			if !wasForce && d.resolveRetryIP == d.IP && d.resolveRetries < MaxAsyncResolveRetries {
 				d.resolveRetries++
 			}
 		}
-		return false // 设备已走 / 结果为空: 丢弃
+		return false, false // 结果为空
 	}
-	d.pendingSince = 0
-	d.lastResolve = now.Unix()
+	d.pendingSince = time.Time{}
+	d.lastResolve = now
 	d.initialResolved = true
 	if d.resolveRetryIP == "" {
 		d.resolveRetryIP = d.IP
@@ -751,12 +864,32 @@ func (t *Table) ApplyResolution(mac, hostname, src string, now time.Time) bool {
 		d.resolveRetryIP = d.IP
 	}
 	if !d.reResolveForce && hostnameSrcRank(d.HostnameSrc) >= 2 && hostnameSrcRank(src) < hostnameSrcRank(d.HostnameSrc) {
-		return false // 重解析不降级已有有效主机名
+		return false, false // 重解析不降级已有有效主机名
 	}
 	d.reResolveForce = false
 	changed := d.Hostname != hostname || d.HostnameSrc != src
 	d.Hostname, d.HostnameSrc = hostname, src
-	return changed
+	return changed, true
+}
+
+// StatsOwners 保存一次流量采样时的地址归属，不序列化。引用只保留到下一次成功采样。
+type StatsOwners map[string]statsOwner
+type statsOwner struct {
+	entry *device
+	epoch uint64
+}
+
+// SnapshotStatsOwners 在开始采样前记录实例和地址代次，防止缓存期内换址串账。
+func (t *Table) SnapshotStatsOwners() StatsOwners {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	owners := make(StatsOwners, len(t.devs))
+	for mac, d := range t.devs {
+		if _, ok := t.cands[mac][d.IP]; ok {
+			owners[d.IP] = statsOwner{entry: d, epoch: d.bindingEpoch}
+		}
+	}
+	return owners
 }
 
 // RenderJSON 渲染 devices.json 内容(只含在线设备; 字段与 hotspotd.c write_json
@@ -764,12 +897,19 @@ func (t *Table) ApplyResolution(mac, hostname, src string, now time.Time) bool {
 // 影响, 排序是为了「内容没变不写」的去抖比对确定)。stats 按 IP 填 rx/tx
 // (对齐 C 的 update_traffic_stats 匹配方式), blacklist 命中 → status=blocked。
 func (t *Table) RenderJSON(stats map[string][2]int64, blacklist map[string]bool) []byte {
+	return t.RenderBoundJSON(stats, blacklist, nil)
+}
+
+// RenderBoundJSON 仅在归属未变时回放缓存。同步调用者传 nil 时直接使用给定统计。
+func (t *Table) RenderBoundJSON(stats map[string][2]int64, blacklist map[string]bool, owners StatsOwners) []byte {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	out := make(map[string]Device, len(t.devs))
 	for mac, d := range t.devs {
 		c := d.Device
-		if s, ok := stats[c.IP]; ok {
+		_, present := t.cands[mac][c.IP]
+		sameOwner := present && owners[c.IP] == (statsOwner{entry: d, epoch: d.bindingEpoch})
+		if s, ok := stats[c.IP]; ok && c.IP != "" && (owners == nil || sameOwner) {
 			c.RXBytes, c.TXBytes = s[0], s[1]
 		}
 		if blacklist[mac] {

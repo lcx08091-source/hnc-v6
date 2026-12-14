@@ -192,6 +192,21 @@ func (r *Resolver) Resolve(mac, ip string) (string, string) {
 // ResolveContext 带上下文取消的完整解析链; ctx 取消后立即中止在途外部子进程
 // 或 UDP 查询, 不阻塞看门狗停机。
 func (r *Resolver) ResolveContext(ctx context.Context, mac, ip string) (string, string) {
+	hn, src := r.LookupContext(ctx, mac, ip)
+	r.Remember(mac, hn, src)
+	return hn, src
+}
+
+// Remember 只保存设备上报或实际查询到的名字。手动名、缓存回放和兜底名不写回。
+func (r *Resolver) Remember(mac, hn, src string) {
+	switch src {
+	case "dhcp", "dhcpv6", "mdns", "nbns":
+		r.CacheUpdate(strings.ToLower(strings.TrimSpace(mac)), hn, src)
+	}
+}
+
+// LookupContext 只读查询，供异步写者确认设备仍是原实例、原地址后再调用 Remember。
+func (r *Resolver) LookupContext(ctx context.Context, mac, ip string) (string, string) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -203,21 +218,18 @@ func (r *Resolver) ResolveContext(ctx context.Context, mac, ip string) (string, 
 	// 1.5 hnc_dpid 被动嗅探主机名(run/dpi_devid.json: DHCP Opt12 / DHCPv6 / mDNS / NBNS)
 	if ctx.Err() == nil {
 		if hn, src, ok := LookupDevID(mac, r.DevIDPath); ok {
-			r.CacheUpdate(mac, hn, src)
 			return hn, src
 		}
 	}
 	// 2. DHCP(dumpsys network_stack, 超时 1000ms)
 	if ctx.Err() == nil {
 		if hn, ok := r.tryDHCP(ctx, mac); ok {
-			r.CacheUpdate(mac, hn, "dhcp")
 			return hn, "dhcp"
 		}
 	}
 	// 3. mDNS(只在有 IP 时; 纯 Go UDP 5353 PTR 单播+组播, 异常回退 mdns_resolve)
 	if ip != "" && ctx.Err() == nil {
 		if hn, ok := r.tryMDNS(ctx, ip); ok {
-			r.CacheUpdate(mac, hn, "mdns")
 			return hn, "mdns"
 		}
 	}

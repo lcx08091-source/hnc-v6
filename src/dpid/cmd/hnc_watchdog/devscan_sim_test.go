@@ -104,6 +104,16 @@ func TestDevscanSim(t *testing.T) {
 	if iface == "" || simnet == "" || repo == "" || os.Getenv("HNC_SIM_DEVSCAN") != "1" {
 		t.Skip("只在 test/sim/run_devscan_sim.sh 里跑(需要模拟设备)")
 	}
+	// 只记录隔离实验中的模拟租约，便于区分读取不到、命令失败和没有命中。
+	trace := filepath.Join(t.TempDir(), "dhcp-read.log")
+	t.Setenv("HNC_SIM_DHCP_TRACE", trace)
+	t.Cleanup(func() {
+		if b, err := os.ReadFile(trace); err == nil {
+			t.Logf("模拟 DHCP 读取记录 %s", b)
+		} else if t.Failed() {
+			t.Logf("没有 DHCP 读取记录 %v", err)
+		}
+	})
 	sim := func(args ...string) {
 		t.Helper()
 		if out, err := exec.Command("bash", append([]string{simnet}, args...)...).CombinedOutput(); err != nil {
@@ -280,9 +290,13 @@ func TestDevscanSim(t *testing.T) {
 		}
 		return strings.Join(parts, " ")
 	}
+	// 开始换址前单独唤醒旧地址。设备不参与保活，前两步耗时可能已使它自然老化。
+	t.Logf("3. 准备前 pad 邻居 = %s", neighOf(pad))
+	sim("poke", "pad")
 	if !waitFor(15*time.Second, func() bool { return strings.Contains(neighOf(pad), "102:REACHABLE") }) {
 		t.Fatalf("3. 网关 15 秒内没确认 .102 可达: %s", neighOf(pad))
 	}
+	t.Logf("3. 换址前 pad 邻居 = %s", neighOf(pad))
 	const oldIP, newIP = "192.168.43.102", "192.168.43.112"
 	t0 := time.Now()
 	adopted := time.Duration(-1)

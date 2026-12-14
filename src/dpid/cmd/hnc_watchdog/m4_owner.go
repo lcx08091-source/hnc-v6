@@ -191,6 +191,7 @@ type m4GoRunner struct {
 	subscribeFn func() (m4NeighSource, error)
 	dumpIfFn    func(int) ([]neigh.Entry, error)
 	ifIndexFn   func(string) (int, error)
+	statsOwners devscan.StatsOwners // 仅写者使用，与 lastStatsMap 同时更新
 	statsCmdFn  func() (map[string][2]int64, error)
 	statsFn     func() (map[string][2]int64, error) // 单测可选覆写钩子别名
 	blacklistFn func() map[string]bool
@@ -285,7 +286,7 @@ func (r *m4GoRunner) applyHooks() {
 			ctx = context.Background()
 		}
 		full = func(mac, ip string) (string, string) {
-			return res.ResolveContext(ctx, mac, ip)
+			return res.LookupContext(ctx, mac, ip)
 		}
 	}
 	if fast == nil {
@@ -867,7 +868,8 @@ func (r *m4GoRunner) run() {
 				if r.atomicIfIdx.Load() == 0 {
 					r.syncIfaceIndex()
 				}
-				if mac, ip, ok := r.table.PendingDue(now); ok {
+				if job, ok := r.table.PendingResolution(now); ok {
+					mac := job.MAC
 					inFlightMu.Lock()
 					busy := inFlight[mac]
 					if !busy {
@@ -876,7 +878,8 @@ func (r *m4GoRunner) run() {
 					inFlightMu.Unlock()
 					if !busy {
 						resolveWG.Add(1)
-						go func(mac, ip string) {
+						go func(job devscan.Resolution) {
+							mac, ip := job.MAC, job.IP
 							defer resolveWG.Done()
 							defer func() {
 								inFlightMu.Lock()
@@ -887,18 +890,23 @@ func (r *m4GoRunner) run() {
 							if r.stopCtx != nil && r.stopCtx.Err() != nil && r.hooks.Full == nil {
 								return
 							}
-							if r.table.ApplyResolution(mac, hn, src, time.Now()) {
+							changed, accepted := r.table.CommitResolution(job, hn, src, time.Now())
+							if !accepted {
+								return
+							}
+							if changed {
 								select {
 								case resolved <- struct{}{}:
 								default:
 								}
 							}
-							if r.resolver != nil {
+							if r.resolver != nil && r.hooks.Full == nil {
+								r.resolver.Remember(mac, hn, src)
 								if err := r.resolver.CacheSave(); err != nil {
 									logf("m4_owner: hostname_cache 落盘失败: %v", err)
 								}
 							}
-						}(mac, ip)
+						}(job)
 					}
 				}
 			}
@@ -956,12 +964,13 @@ func (r *m4GoRunner) writeOutErr(lastWritten []byte, lastStatsAt *time.Time, las
 			statsFn = r.statsCmdFn
 		}
 		if statsFn != nil {
+			owners := r.table.SnapshotStatsOwners()
 			if s, err := statsFn(); err == nil {
-				*lastStatsMap, *lastStatsAt = s, now
+				*lastStatsMap, *lastStatsAt, r.statsOwners = s, now, owners
 			}
 		}
 	}
-	b := r.table.RenderJSON(*lastStatsMap, r.blacklistFn())
+	b := r.table.RenderBoundJSON(*lastStatsMap, r.blacklistFn(), r.statsOwners)
 	if err := r.publishDevices(b, !force && bytes.Equal(b, lastWritten)); err != nil {
 		// 失败有可能发生在权威表提交后。不能用新旧任一份缓存跳过下一次恢复。
 		return nil, err
@@ -1471,8 +1480,8 @@ func collectStatsWithTable(parentCtx context.Context, table *devscan.Table) (map
 	macIP := map[string]string{}
 	if table != nil {
 		macIP = table.SnapshotMACIP()
-	}
-	if m4DevicesJSON != "" {
+	} else if m4DevicesJSON != "" {
+		// 仅无在线表的兼容入口读磁盘。写者的旧文件可能仍将刚转让的 IP 分给前一设备。
 		if b, err := runfs.ReadRegular(m4DevicesJSON, m4DevicesLimit); err == nil && len(b) > 0 {
 			var diskDevs map[string]struct {
 				IP string `json:"ip"`
