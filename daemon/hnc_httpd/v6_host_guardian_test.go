@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -189,6 +190,50 @@ func TestHostGuardianVectorSyncZeroSideEffect(t *testing.T) {
 
 // 3. 验证引擎一: 首帧基线 warming_up 防伪网速、2s 帧差分、netstats+BPF 前后台融合、翻转防回退与 8s 租约到期零协程泄漏
 func TestLocalAppsTrafficLeaseWarmupHybridAndZeroGoroutineLeak(t *testing.T) {
+	// 全局执行器的生命周期属于整个进程，不能让它在测试时钟内首次初始化。
+	DefaultDataplaneActor()
+	synctest.Test(t, func(t *testing.T) {
+		// 虚拟时间从 2000 年开始，先越过包初始化时的时钟锚点。
+		// 测试只控制 Tick 顺序，不修改全局锚点或生产租约。
+		synctest.Sleep(time.Until(coreBootEpoch.Add(time.Second)))
+		checkGuardianTrafficLease(t)
+	})
+}
+
+// 另用真实时钟检查停止与再访问，首帧不能借用上次租约的实时速率。
+func TestLocalAppsTrafficLeaseReopen620(t *testing.T) {
+	s, _, _ := newGuardianTestEnv(t)
+	e := s.guardianEngine()
+	e.leaseTTL, e.tickInterval = 140*time.Millisecond, 25*time.Millisecond
+	frames := []*fakeGuardianBPFSampler{{}, {}}
+	opens := 0
+	e.bpfSamplerFactory = func() (guardianBPFSampler, error) {
+		if opens >= len(frames) {
+			return nil, errors.New("重复创建采样器")
+		}
+		opens++
+		return frames[opens-1], nil
+	}
+	for i, f := range frames {
+		snap, rates, warm, err := e.touchAndSampleTrafficLease()
+		if err != nil || snap == nil || !warm || len(rates) != 0 || opens != i+1 {
+			t.Fatalf("第 %d 次启动 warm=%v rates=%v opens=%d err=%v", i+1, warm, rates, opens, err)
+		}
+		e.trafficMu.Lock()
+		done := e.leaseDoneCh
+		e.trafficMu.Unlock()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("采样协程未随租约结束")
+		}
+		if f.closeCalls.Load() != 1 || e.leaseRunning.Load() || e.rateWarmingUp.Load() {
+			t.Fatalf("第 %d 次退出后仍有租约状态，关闭次数 %d", i+1, f.closeCalls.Load())
+		}
+	}
+}
+
+func checkGuardianTrafficLease(t *testing.T) {
 	s, h, dir := newGuardianTestEnv(t)
 	e := s.guardianEngine()
 
@@ -331,9 +376,10 @@ func TestLocalAppsTrafficLeaseWarmupHybridAndZeroGoroutineLeak(t *testing.T) {
 	}
 	fakeBPF.setSnap(snap1)
 
-	waitEngineCond(t, time.Second, "second BPF frame sampled", func() bool {
-		return !e.rateWarmingUp.Load()
-	})
+	synctest.Sleep(e.tickInterval)
+	if !e.leaseRunning.Load() || e.rateWarmingUp.Load() || fakeBPF.sampleCalls.Load() != 2 {
+		t.Fatalf("应在同一租约内收到第二帧，已采样 %d 次", fakeBPF.sampleCalls.Load())
+	}
 
 	// 测 /api/v6/local_apps/traffic 路由别名 + 实时差分速率 + stats_map_A/B 未归档增量合并
 	code2, resp2 := doGuardianGET(t, h, dir, "/api/v6/local_apps/traffic?sort=rate")
@@ -373,11 +419,10 @@ func TestLocalAppsTrafficLeaseWarmupHybridAndZeroGoroutineLeak(t *testing.T) {
 		},
 	}
 	fakeBPF.setSnap(snapRotated)
-	waitEngineCond(t, time.Second, "rotated BPF frame sampled", func() bool {
-		e.trafficMu.Lock()
-		defer e.trafficMu.Unlock()
-		return e.latestBPFSnap != nil && e.latestBPFSnap.StatsABTotalBytes == 1_000
-	})
+	synctest.Sleep(e.tickInterval)
+	if e.latestBPFSnap == nil || e.latestBPFSnap.StatsABTotalBytes != 1_000 || fakeBPF.sampleCalls.Load() != 3 {
+		t.Fatal("翻转后未在下一帧采样")
+	}
 	_, respRot := doGuardianGET(t, h, dir, "/api/local_apps/traffic?sort=bg_bytes")
 	if netstatsCalls.Load() <= beforeNsCalls {
 		t.Fatalf("expected stats_map_A/B rotation to trigger immediate netstats refresh")
@@ -394,10 +439,19 @@ func TestLocalAppsTrafficLeaseWarmupHybridAndZeroGoroutineLeak(t *testing.T) {
 	}
 
 	// (D) 停止请求, 等待 140ms 租约过期: 验证自动停止 Ticker、关闭 BPF fd、协程完全退出零泄漏!
-	waitEngineCond(t, 2*time.Second, "8s short lease auto-stop and BPF fd close", func() bool {
-		return !e.leaseRunning.Load() && fakeBPF.closeCalls.Load() >= 1
-	})
-	time.Sleep(25 * time.Millisecond)
+	synctest.Sleep(e.leaseTTL)
+	if !e.leaseRunning.Load() || fakeBPF.closeCalls.Load() != 0 {
+		t.Fatal("采样租约提前结束")
+	}
+	synctest.Sleep(e.tickInterval)
+	if e.leaseRunning.Load() || fakeBPF.closeCalls.Load() != 1 || openCalls.Load() != 1 {
+		t.Fatalf("到期后采样器未正常关闭 opens=%d closes=%d", openCalls.Load(), fakeBPF.closeCalls.Load())
+	}
+	select {
+	case <-e.leaseDoneCh:
+	default:
+		t.Fatal("租约协程未退出")
+	}
 	afterGoroutines := runtime.NumGoroutine()
 	if afterGoroutines > baseGoroutines+2 {
 		t.Fatalf("goroutine leak after lease expiry: before=%d after=%d", baseGoroutines, afterGoroutines)
