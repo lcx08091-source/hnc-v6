@@ -84,6 +84,7 @@ echo x >> "$HNC_DIR/run/iso.calls"
 }
 func TestRMAC620IsolationWithoutHotspot(t *testing.T) {
 	dir, s := filterEnv(t)
+	cleanupRMAC620(t, s)
 	writeStub(t, dir, "iptables_manager.sh", `echo "$*" >> "$HNC_DIR/run/iso.calls"
 echo ISOLATION=off
 `)
@@ -104,6 +105,7 @@ echo ISOLATION=off
 
 func TestRMAC620ConcurrentConfigNeverSeesTransientIsolation(t *testing.T) {
 	dir, s := filterEnv(t)
+	cleanupRMAC620(t, s)
 	filterWrite(t, rmacPolicyPath(dir), `{"auto_inherit":false,"auto_inherit_score":75,"client_isolation":false}`)
 	filterWrite(t, rulesFilePath(dir), `{"client_isolation_enabled":false,"devices":{},"extra":77}`)
 	filterWrite(t, filepath.Join(dir, "run", "hnc_state"), "ACTIVE:wlan2\n")

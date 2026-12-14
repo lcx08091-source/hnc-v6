@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"hnc.io/dpid/alert"
@@ -54,44 +53,50 @@ type rmacStateFile struct {
 // 严格锁序: rmacReconcileMu -> s.actionMu -> 子模块锁 -> macArchiveMu -> rmacMu -> macMergeMu -> macAliasMu。
 // 持 s.actionMu 时严禁反拿 rmacReconcileMu(统一经 triggerRMACReconcileAsync 单缓冲 channel 非阻塞唤醒串行后台协程)。
 var (
-	rmacReconcileMu  sync.Mutex
-	rmacMu           sync.Mutex
-	rmacFlushedLS    = map[string]map[string]int64{} // hncDir -> (offline random mac -> flushed last_seen 水位)
-	rmacAsyncRunners sync.Map                        // *server -> *rmacAsyncRunner
+	rmacReconcileMu sync.Mutex
+	rmacMu          sync.Mutex
+	rmacFlushedLS   = map[string]map[string]int64{} // hncDir -> (offline random mac -> flushed last_seen 水位)
 )
 
+// 仅在入场、消费单槽和退出时持 mu，不在锁内对账，避免与 actionMu 反序。
+// wakeCh == nil 表示空闲。最后一次检查与新唤醒互斥，避免退出时丢信号。
 type rmacAsyncRunner struct {
-	wakeCh  chan struct{}
-	running atomic.Bool
+	mu     sync.Mutex
+	wakeCh chan struct{}
 }
 
 func (s *server) triggerRMACReconcileAsync() {
 	if s == nil {
 		return
 	}
-	actual, _ := rmacAsyncRunners.LoadOrStore(s, &rmacAsyncRunner{
-		wakeCh: make(chan struct{}, 1),
-	})
-	r := actual.(*rmacAsyncRunner)
+	r := &s.rmacAsync
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s.draining.Load() {
+		return
+	}
+	if r.wakeCh == nil {
+		r.wakeCh = make(chan struct{}, 1)
+		s.shutdownWG.Go(s.runRMACReconcile)
+	}
 	select {
 	case r.wakeCh <- struct{}{}:
 	default:
 	}
-	if r.running.CompareAndSwap(false, true) {
-		go func() {
-			for {
-				select {
-				case <-r.wakeCh:
-					s.rmacReconcile(time.Now())
-				default:
-					r.running.Store(false)
-					if len(r.wakeCh) > 0 && r.running.CompareAndSwap(false, true) {
-						continue
-					}
-					return
-				}
-			}
-		}()
+}
+
+func (s *server) runRMACReconcile() {
+	r := &s.rmacAsync
+	for {
+		r.mu.Lock()
+		if s.draining.Load() || len(r.wakeCh) == 0 {
+			r.wakeCh = nil
+			r.mu.Unlock()
+			return
+		}
+		<-r.wakeCh
+		r.mu.Unlock()
+		s.rmacReconcile(time.Now())
 	}
 }
 

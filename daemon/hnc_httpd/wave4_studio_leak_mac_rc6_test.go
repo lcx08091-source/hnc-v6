@@ -469,6 +469,7 @@ func TestWave4RC6_RMACPolicyClientIsolationErrorAndSerialAsyncWake(t *testing.T)
 	// 2) C017: 严守锁序 rmacReconcileMu -> s.actionMu, 单缓冲 channel 异步串行唤醒 + s.actionMu 内写 AutoInherited
 	t.Run("lock_order_no_inversion_and_serial_wake", func(t *testing.T) {
 		dir, s, _ := mmFixture(t)
+		cleanupRMAC620(t, s)
 		now := time.Now()
 		mmWrite(t, dir, "data/devices.json", map[string]any{
 			mmNew: map[string]any{"ip": "192.168.43.31", "mac": mmNew, "last_seen": now.Unix()},

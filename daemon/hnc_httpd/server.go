@@ -75,6 +75,8 @@ type server struct {
 	actionMu        sync.Mutex
 	hubInit         sync.Mutex
 	finalHub        atomic.Pointer[CoreHub]
+	shutdownWG      sync.WaitGroup
+	rmacAsync       rmacAsyncRunner
 	backgroundLoops loops.Supervisor
 	staticAssets    webasset.Cache
 	// 速率差分. 由单一后台 RateLoop 每 2s 更新, /api/devices 与 /api/live 都只读

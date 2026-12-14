@@ -27,7 +27,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 )
@@ -375,14 +374,13 @@ func main() {
 
 	// Track the workers that must finish writing persistent state on shutdown.
 	stopCh := make(chan struct{})
-	var shutdownWG sync.WaitGroup
 	startLoop := func(name string, run func(<-chan struct{}), tracked bool) {
 		if tracked {
-			shutdownWG.Add(1)
+			srv.shutdownWG.Add(1)
 		}
 		go func() {
 			if tracked {
-				defer shutdownWG.Done()
+				defer srv.shutdownWG.Done()
 			}
 			srv.backgroundLoops.Run(name, stopCh, func() { run(stopCh) })
 		}()
@@ -403,7 +401,7 @@ func main() {
 	startLoop("phone_usage", srv.PhoneUsageLoop, true)
 	startLoop("stats_calibration", srv.StatsCalibrationLoop, false)
 	startLoop("ipv6_neighbours", srv.V6NeighLoop, false)
-	startLoop("mac_merge", srv.MacMergeLoop, false)
+	startLoop("mac_merge", srv.MacMergeLoop, true)
 	startLoop("activity", srv.ActivityLoop, false)
 	startLoop("power_sampler", srv.PowerSamplerLoop, false)
 	startLoop("dns_takeover", srv.DNSTakeoverLoop, false)
@@ -432,7 +430,7 @@ func main() {
 	log.Printf("received signal %v, shutting down", sig)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	srv.draining.Store(true)
+	srv.beginShutdown()
 	httpCommands.stop()
 	stopLocal()
 	close(stopCh) // 通知所有 goroutine 停止(SaveLoop/PhoneUsageLoop/AppUsageLoop 做最后一次 Flush; remoteListener 关远程端口)
@@ -451,20 +449,36 @@ func main() {
 		log.Printf("signal monitor shutdown: %v", err)
 	}
 	srv.closeCoreHub(hub)
+	if !srv.waitShutdownWorkers(ctx) {
+		log.Printf("WARN: timed out waiting for helpers, persistence or feature loops on shutdown")
+	}
+	srv.flushCriticalStateOnShutdown(time.Now())
+	log.Printf("shutdown complete")
+}
+
+// 周期任务均已在启动期登记。与按需任务的入场串行化，保证开始 Wait
+// 后不会再从零新增任务；不能在此持 actionMu 或等待正在执行的对账。
+func (srv *server) beginShutdown() {
+	srv.rmacAsync.mu.Lock()
+	srv.draining.Store(true)
+	srv.rmacAsync.mu.Unlock()
+}
+
+// 共用通知停机时创建的截止时间，不为各组任务重置超时。
+func (srv *server) waitShutdownWorkers(ctx context.Context) bool {
 	waitDone := make(chan struct{})
 	go func() {
 		httpCommands.wait()
-		shutdownWG.Wait()
+		srv.shutdownWG.Wait()
 		srv.waitV6FeatureLoops()
 		close(waitDone)
 	}()
 	select {
 	case <-waitDone:
+		return true
 	case <-ctx.Done():
-		log.Printf("WARN: timed out waiting for helpers, persistence or feature loops on shutdown")
+		return false
 	}
-	srv.flushCriticalStateOnShutdown(time.Now())
-	log.Printf("shutdown complete")
 }
 
 func (s *server) flushCriticalStateOnShutdown(now time.Time) {
