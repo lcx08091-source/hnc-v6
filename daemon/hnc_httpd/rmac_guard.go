@@ -337,10 +337,10 @@ func (s *server) rmacReconcile(now time.Time) {
 		return
 	}
 
-	devsRaw := readJSONMap(filepath.Join(s.hncDir, "data", "devices.json"))
+	devsRaw := s.rmacRows(nowU)
 	onlineIP := map[string]string{}
 	gcAge := time.Duration(pol.EphemeralGCMinutes) * time.Minute
-	hasExpired := false
+	trackNeighbors := len(s.rmacGC.observed) > 0 || len(s.rmacGC.cleared) > 0
 	byMAC := map[string]any{}
 	for m, v := range devsRaw {
 		dm, _ := v.(map[string]interface{})
@@ -348,9 +348,8 @@ func (s *server) rmacReconcile(now time.Time) {
 			continue
 		}
 		mac := strings.ToLower(strings.TrimSpace(m))
-		ls, _ := toInt64(dm["last_seen"])
-		if ls > 0 && nowU-ls >= int64(gcAge/time.Second) {
-			hasExpired = true
+		if isRandomizedMAC(mac) && !simulatedListingRow(mac, dm) {
+			trackNeighbors = true
 		}
 		byMAC[mac] = dm
 		ip := strings.TrimSpace(asString(dm["ip"]))
@@ -393,7 +392,7 @@ func (s *server) rmacReconcile(now time.Time) {
 				s.actionMu.Lock()
 				// 等待其他动作期间，用户可能已经改绑、拆分或重新合并，设备也可能再次离线。
 				latest := findMacMergeArchive(s.hncDir, oldMAC, toMAC, nowU)
-				devLatest := readJSONMap(filepath.Join(s.hncDir, "data", "devices.json"))
+				devLatest := s.rmacRows(nowU)
 				if s.draining.Load() || latest == nil || latest.MergedAt != arch.MergedAt || !rmacReconnected(latest, devLatest[oldMAC], nowU) {
 					s.actionMu.Unlock()
 					continue
@@ -492,7 +491,7 @@ func (s *server) rmacReconcile(now time.Time) {
 			polLatest, _, _ := s.readRMACPolicy()
 			latestRules, rulesErr := readControlRules(s.hncDir, nil)
 			blLatest := rmacBlacklistedMACSet(latestRules)
-			devLatest := readJSONMap(filepath.Join(s.hncDir, "data", "devices.json"))
+			devLatest := s.rmacRows(nowU)
 			rmacMu.Lock()
 			stLatest := loadRMACState(s.hncDir)
 			rmacMu.Unlock()
@@ -556,8 +555,8 @@ func (s *server) rmacReconcile(now time.Time) {
 		}
 	}
 
-	// 只在确有过期记录时核查邻居。失败、接口换代和停机均不提前写完成水位。
-	if hasExpired {
+	// 跟踪当前地址，只有达到回收时间才读取内核邻居。
+	if trackNeighbors {
 		s.rmacCleanupNeighbors(nowU, gcAge, devsRaw)
 	} else {
 		s.rmacGC = rmacCleanupState{}

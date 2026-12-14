@@ -126,7 +126,7 @@ func TestRMAC620ExpiredCleanup(t *testing.T) {
 // 旧设备即使仍有离线记录，也不能删除新持有者、永久项或刚刚活跃的邻居。
 // 没有读到真实撤销时，下一轮须仍能回收。
 func TestRMAC620NeighborReadback(t *testing.T) {
-	for _, mode := range []string{"reassigned", "recent", "active", "permanent", "incomplete", "multiple", "index", "read_error", "failed", "not_removed", "unreadable_after", "done", "blocked", "policy_changed", "timeout"} {
+	for _, mode := range []string{"reassigned", "new_owner_during_checks", "stop_during_final_read", "recent", "active", "permanent", "incomplete", "multiple", "index", "read_error", "failed", "not_removed", "unreadable_after", "done", "blocked", "policy_changed", "timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			dir, s, _ := mmFixture(t)
 			now := time.Now()
@@ -147,6 +147,15 @@ func TestRMAC620NeighborReadback(t *testing.T) {
 				e := neigh.Entry{IfIndex: 7, Family: family, MAC: mac, IP: net.ParseIP(addr), HasCacheInfo: true, State: neigh.NUDStale, ConfirmedAgo: time.Hour, UpdatedAgo: time.Hour}
 				if !next {
 					switch mode {
+					case "new_owner_during_checks":
+						if reads > 1 {
+							e.MAC = mmNew
+						}
+					case "stop_during_final_read":
+						if calls > 0 {
+							s.beginShutdown()
+							return nil, nil
+						}
 					case "reassigned":
 						e.MAC = mmNew
 					case "recent":
@@ -164,7 +173,7 @@ func TestRMAC620NeighborReadback(t *testing.T) {
 					case "read_error":
 						return nil, syscall.EIO
 					case "unreadable_after":
-						if reads > 1 {
+						if calls > 0 {
 							return nil, syscall.EIO
 						}
 					case "done":
@@ -202,6 +211,10 @@ func TestRMAC620NeighborReadback(t *testing.T) {
 			}
 			s.rmacReconcile(now)
 			switch mode {
+			case "stop_during_final_read":
+				if calls != 1 || !s.draining.Load() || len(s.rmacGC.cleared) > 0 {
+					t.Fatalf("interrupted read marked complete: calls=%d draining=%t cleared=%d", calls, s.draining.Load(), len(s.rmacGC.cleared))
+				}
 			case "failed", "timeout", "not_removed", "unreadable_after", "done":
 				if calls != 1 {
 					t.Fatalf("first cleanup calls %d", calls)

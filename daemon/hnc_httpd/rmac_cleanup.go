@@ -17,14 +17,16 @@ import (
 // 只尝试删除同一热点上仍归属于原设备的过期动态邻居。
 // 从上一次检测到执行期间，地址、接口和规则都可能已经换主。
 type rmacNeighbor struct {
+	evicted          bool
 	mac, addr, iface string
 	index            int
 	seen             int64
 }
 
 type rmacCleanupState struct {
-	cleared map[rmacNeighbor]bool
-	cursor  string
+	observed map[string]rmacNeighbor
+	cleared  map[rmacNeighbor]bool
+	cursor   string
 }
 
 func rmacNeighborIP(raw any) string {
@@ -38,22 +40,17 @@ func rmacNeighborIP(raw any) string {
 // 多条记录声明同一地址时不猜测所有者。IPv6 的简写和全写是同一个地址。
 func rmacIdleTargets(rows map[string]any, ap string, index int, before int64) map[string]rmacNeighbor {
 	targets := make(map[string]rmacNeighbor)
-	claimed := make(map[string]bool)
+	macs, ips := rmacClaims(rows)
 	for key, row := range rows {
 		d, _ := row.(map[string]any)
 		mac := strings.ToLower(strings.TrimSpace(key))
 		seen, _ := toInt64(d["last_seen"])
 		for _, field := range []string{"ip", "ipv6"} {
 			addr := rmacNeighborIP(d[field])
-			if addr == "" {
+			if addr == "" || ips[addr] != 1 || macs[mac] != 1 {
 				continue
 			}
-			if claimed[addr] {
-				delete(targets, addr)
-				continue
-			}
-			claimed[addr] = true
-			if seen <= 0 || seen > before || !validMAC(mac) || !isRandomizedMAC(mac) || d["iface"] != ap ||
+			if seen <= 0 || seen > before || !validMAC(mac) || !isRandomizedMAC(mac) || simulatedListingRow(mac, d) || d["iface"] != ap ||
 				!strings.EqualFold(asString(d["mac"]), mac) || (d["online"] != nil && d["online"] != false) {
 				continue
 			}
@@ -90,8 +87,7 @@ func (s *server) rmacCanRemove(n rmacNeighbor, now int64, age time.Duration) boo
 			return false
 		}
 	}
-	rows := readJSONMap(filepath.Join(s.hncDir, "data/devices.json"))
-	return rmacIdleTargets(rows, n.iface, n.index, now-int64(age/time.Second))[n.addr] == n
+	return s.rmacStillUnclaimed(n, now, age)
 }
 
 var rmacDumpNeighbors = neigh.Dump
@@ -120,10 +116,18 @@ func (s *server) rmacCleanupNeighbors(now int64, age time.Duration, rows map[str
 		return
 	}
 	ap, index := s.rmacActiveInterface()
-	if ap == "" {
+	if ap == "" || rows == nil || age < 5*time.Minute || age > 24*time.Hour {
+		s.rmacGC = rmacCleanupState{}
 		return
 	}
-	targets := rmacIdleTargets(rows, ap, index, now-int64(age/time.Second))
+	before := now - int64(age/time.Second)
+	targets := rmacIdleTargets(rows, ap, index, before)
+	s.rmacTrackRows(rows, targets, ap, index, now, before)
+	if len(targets) == 0 {
+		s.rmacGC.cleared = nil
+		s.rmacGC.cursor = ""
+		return
+	}
 	// 每轮只保留本实例上仍指向同一设备、地址、时间和接口代次的完成记录。
 	var addrs []string
 	done := make(map[rmacNeighbor]bool)
@@ -157,27 +161,27 @@ func (s *server) rmacCleanupNeighbors(now int64, age time.Duration, rows map[str
 		if net.ParseIP(addr).To4() == nil {
 			family = syscall.AF_INET6
 		}
-		entries, err := rmacDumpNeighbors(family)
-		if err != nil {
+		exists, eligible, err := n.inspect(family, age)
+		if err != nil || ctx.Err() != nil || s.draining.Load() {
 			return
 		}
-		count, stale := 0, false
-		for _, e := range entries {
-			if e.IfIndex != index || e.IP.String() != addr {
-				continue
-			}
-			count++
-			stale = !e.Deleted && e.State == neigh.NUDStale && e.MAC == n.mac && e.HasCacheInfo && e.ConfirmedAgo >= age && e.UpdatedAgo >= age
-		}
-		if count == 0 {
+		if !exists {
 			done[n] = true
 			continue
 		}
-		if count != 1 || !stale || !s.rmacCanRemove(n, now, age) {
+		if !eligible || !s.rmacCanRemove(n, now, age) {
 			continue
 		}
 		if name, id := s.rmacActiveInterface(); name != ap || id != index || ctx.Err() != nil || s.draining.Load() {
 			return
+		}
+		// 上面读取多份配置期间，同一接口的地址仍可能换主。
+		_, eligible, err = n.inspect(family, age)
+		if err != nil || ctx.Err() != nil || s.draining.Load() {
+			return
+		}
+		if !eligible {
+			continue
 		}
 		if rmacExecNeighDel(ctx, addr, ap) != nil {
 			continue
@@ -185,19 +189,31 @@ func (s *server) rmacCleanupNeighbors(now int64, age time.Duration, rows map[str
 		if s.draining.Load() || ctx.Err() != nil {
 			return
 		}
-		entries, err = rmacDumpNeighbors(family)
-		if err != nil {
+		exists, _, err = n.inspect(family, age)
+		if err != nil || ctx.Err() != nil || s.draining.Load() {
 			return
 		}
-		cleared := true
-		for _, e := range entries {
-			if e.IfIndex == index && e.IP.String() == addr {
-				cleared = false
-				break
-			}
-		}
-		if cleared {
+		if !exists {
 			done[n] = true
 		}
 	}
+}
+
+// 快照失败、目标缺席、归属不明和确认可回收是不同结果。
+func (n rmacNeighbor) inspect(family int, age time.Duration) (exists, eligible bool, err error) {
+	entries, err := rmacDumpNeighbors(family)
+	if err != nil {
+		return false, false, err
+	}
+	for _, e := range entries {
+		if e.IfIndex != n.index || e.IP.String() != n.addr {
+			continue
+		}
+		if exists {
+			return true, false, nil
+		}
+		exists = true
+		eligible = !e.Deleted && e.State == neigh.NUDStale && e.MAC == n.mac && e.HasCacheInfo && e.ConfirmedAgo >= age && e.UpdatedAgo >= age
+	}
+	return exists, eligible, nil
 }
