@@ -757,7 +757,7 @@ async function checkSettings(page, preview) {
     let start, release;
     const entered = new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(Error('未收到请求 ' + path)), 9000);
-      start = () => { clearTimeout(timer); resolve(); };
+      start = snapshot => { clearTimeout(timer); resolve(snapshot); };
     });
     const wait = new Promise(resolve => { release = resolve; });
     hold = { path, start, wait };
@@ -824,10 +824,11 @@ async function checkSettings(page, preview) {
     assert.equal(req.method(),'GET');
     if (unavailable) return route.fulfill({ status:503, json:{ok:false,error:'config_unavailable',detail:'本机配置暂不可读'} });
     if (aclScenario && path === '/api/config') accessReads++;
-    const json = { ...(path === '/api/config' ? config : alerts) };
+    // 捕获当时的完整响应，避免后续写入通过共享嵌套对象篡改已挂起的旧响应。
+    const json = JSON.parse(JSON.stringify(path === '/api/config' ? config : alerts));
     if (hold && hold.path === path) {
       const paused = hold; hold = null;
-      paused.start(); await paused.wait;
+      paused.start(json); await paused.wait;
     }
     return route.fulfill({ json });
   });
@@ -1107,11 +1108,36 @@ async function checkSettings(page, preview) {
   assert.equal(posts.length,12);
   await edit('umax','2');
   const delayed = pauseRead('/api/config');
-  await apply.tap(); await delayed.entered;
+  await apply.tap();
+  const previous = await delayed.entered;
   assert.equal(config.autorate.enabled,true);
   assert.equal(config.global_shaper_enabled,false);
   config.autorate.down_max_mbps = 6; // 提交已核验，随后有更新的配置，手动刷新先返回。
   await page.evaluate(() => loadConfig());
+  assert.equal(previous.autorate.down_max_mbps,5, '在途旧回执必须仍是保存时的 5 Mbps');
+  const observed = await page.evaluate(() => {
+    const current = { ...S.cfg.autorate, cur_down_mbps:5, cur_up_mbps:2, state:'active' };
+    const stale = { ...current, down_max_mbps:320, cur_down_mbps:120 };
+    function observe(autorate) {
+      applyLive({ ...S.live, autorate });
+      return [
+        S.cfg.autorate.down_max_mbps, S.cfg.autorate.enabled,
+        document.querySelector('[data-foldkey="autorate"] .row-h .s').textContent,
+        document.querySelector('#ar-observation').textContent,
+        document.querySelector('#ar-dmax').value
+      ];
+    }
+    return [observe(current), observe(stale), observe(current), observe(undefined)];
+  });
+  for (const [index, [max,enabled,summary,detail,draft]] of observed.entries()) {
+    assert.deepEqual([max,enabled,draft], [6,true,'5'], '轮询不能改写已确认的上限、开关或草稿');
+    if (index % 2 === 0) {
+      assert.match(summary,/↓5/); assert.match(detail,/目标 ↓5/);
+    } else {
+      assert.doesNotMatch(summary+detail,/↓|动态巡航/);
+      assert.match(summary,/等待状态/);
+    }
+  }
   delayed.release();
   await page.waitForFunction(() => !bandwidthBusy);
   assert.equal(await page.evaluate(() => S.cfg.autorate.down_max_mbps),6);

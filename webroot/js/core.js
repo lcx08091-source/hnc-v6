@@ -1407,21 +1407,27 @@ function applyLive(l) {
   var act = l.hotspot_active; S.hotspot.active = typeof act === 'boolean' ? act : S.hotspot.active;
   S.hotspot.iface = l.hotspot_iface || l.iface || (S.hotspot.active === false ? '' : S.hotspot.iface);
   S.hotspot.ip = S.hotspot.active === false ? '' : (l.hotspot_ip || (oldIface !== S.hotspot.iface ? '' : oldIP));
-  if (hotspotChanged(oldActive, oldIface, oldIP)) {
+  var changed = hotspotChanged(oldActive, oldIface, oldIP);
+  if (changed) {
     deviceRead = null;
     S.devicesStale = true;
     resetConnectionReads();
     (S.devices || []).forEach(function (d) { if (!d.sim) clearDeviceActivity(d); });
     S.devRefreshPending = (S.devRefreshPending || 0) + 1;
   }
-  if (l && l.autorate && typeof l.autorate === 'object' && l.autorate.enabled !== false) {
-    S.autorate = l.autorate;
-    if (S.cfg) S.cfg.autorate = l.autorate;
-  } else {
-    S.autorate = null;
-    if (S.cfg && S.cfg.autorate) {
-      S.cfg.autorate = Object.assign({}, S.cfg.autorate, (l && l.autorate && typeof l.autorate === 'object') ? l.autorate : {}, { enabled: false, state: 'disabled', rtt_ms: 0, base_rtt_ms: 0, delta_rtt_ms: 0, cur_down_mbps: 0, cur_up_mbps: 0 });
-    }
+  // 实时汇总可能来自写入前的缓存。它只能更新观测，不能改写已读回的开关或带宽边界。
+  var cfg = S.cfg && S.cfg.autorate, ar = l.autorate;
+  var matches = ar && typeof ar === 'object' && !Array.isArray(ar) && ar.enabled === true &&
+    (!cfg || (cfg.enabled === true &&
+      (!(cfg.updated_at > 0) || (Number.isFinite(ar.updated_at) && ar.updated_at >= cfg.updated_at)) &&
+      ['down_min_mbps', 'down_max_mbps', 'up_min_mbps', 'up_max_mbps', 'rtt_delta_ms'].every(function (k) {
+        return cfg[k] == null || ar[k] === cfg[k];
+      })));
+  // 未返回匹配的观测时撤下旧目标。相同热点、同一策略的聚合缓存也可能落后于单独的实时读。
+  if (!matches) {
+    S.autorate = cfg && cfg.enabled === true ? { enabled: true } : null;
+  } else if (changed || !S.autorate || !(S.autorate.updated_at > 0) || ar.updated_at >= S.autorate.updated_at) {
+    S.autorate = ar;
   }
   if (typeof paintAutorateObservation === 'function') paintAutorateObservation();
   if (S.shaper && typeof paintShaperObservation === 'function') paintShaperObservation();
@@ -1562,6 +1568,7 @@ function readSettingsSnapshot(alerts, guardGen) {
     S[key] = c;
     if (!alerts) {
       S.autorate = c.autorate && c.autorate.enabled === true ? c.autorate : null;
+      if (typeof paintAutorateObservation === 'function') paintAutorateObservation();
       if (typeof renderOffloadBanner === 'function') renderOffloadBanner();
     }
     return c;
@@ -2022,7 +2029,8 @@ function applyVectorSyncPayload(r, accept) {
     S.cfgError = '';
     S.cfg = cfgObj;
     if (S.cfg.autorate && S.cfg.autorate.enabled === true) S.autorate = S.cfg.autorate;
-    else if (!got.live) S.autorate = null;
+    else if (S.cfg.autorate || !got.live) S.autorate = null;
+    if (typeof paintAutorateObservation === 'function') paintAutorateObservation();
     got.cfg = true;
   }
   var capObj = r.capabilities || r.caps;

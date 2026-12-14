@@ -1351,7 +1351,7 @@ cases['snapshot-read-order'] = async function () {
   const api = { writeGen: 0, writeInFlight: 0, get: path => new Promise((resolve, reject) => requests.push({ path, resolve, reject })) };
   const h = loadSafe(js('core'), [
     'statusReader', 'clearDeviceActivity', 'resetConnectionReads', 'hotspotChanged', 'deviceSnapshotError', 'num', 'isMac', 'applyDevices', 'loadDevices', 'applyLive', 'loadLive', 'loadLiveAndDevices',
-    'patchVectorDevicesInPlace', 'computeVecDevSig', 'noteCoreSnap', 'configSnapshotValid', 'applyVectorSyncPayload', 'loadVectorSync'
+    'patchVectorDevicesInPlace', 'computeVecDevSig', 'noteCoreSnap', 'configSnapshotValid', 'readSettingsSnapshot', 'loadConfig', 'applyVectorSyncPayload', 'loadVectorSync'
   ], {
     S, api, statusReadSeq: 0, deviceRead: null, V6_SYNC_PATH: '/api/vector_sync',
     cleanVer: x => x || '', mapDevice: d => ({ ...d, name: '终端', down: d.down_mbps || 0, blocked: d.status === 'blocked' })
@@ -1444,6 +1444,47 @@ cases['snapshot-read-order'] = async function () {
   requests[base].resolve(summary);
   await lateSummary;
   assert(requests.length === base + 2 && S.devices[0].down === 2, '新列表已生效，旧汇总不应再发起回退查询');
+
+  // 晚到的实时读与后发但仍命中旧缓存的聚合读都不能取代完整配置。
+  const prior = h.loadLive(), read = h.loadConfig();
+  const cfg = { remote_enabled:false, hotspot_autostart:false, whitelist_mode:false, global_shaper_enabled:false,
+    autorate:{ enabled:true, down_max_mbps:6, up_max_mbps:2, updated_at:12 } };
+  requests.at(-1).resolve(cfg);
+  await read;
+  const saved = JSON.stringify(cfg);
+  const staleRate = { enabled:true, down_max_mbps:320, up_max_mbps:80, cur_down_mbps:180, state:'active' };
+  requests.at(-2).resolve({ ...summary, autorate:staleRate });
+  await prior;
+  assert(JSON.stringify(S.cfg) === saved, '迟到的实时读不能改写自适应配置');
+  let seq = recent.seq;
+  for (const autorate of [
+    staleRate, undefined, { enabled:false }, [], { enabled:true, up_max_mbps:80 },
+    { ...cfg.autorate, updated_at:11, cur_down_mbps:5 },
+    { ...cfg.autorate, updated_at:undefined, cur_down_mbps:5 },
+    { ...cfg.autorate, up_max_mbps:undefined, cur_down_mbps:5 },
+    { ...cfg.autorate, up_max_mbps:80, cur_down_mbps:5 }
+  ]) {
+    h.applyVectorSyncPayload({ healthy:true, seq:++seq, live:{ ...summary, autorate } }, h.statusReader());
+    assert(JSON.stringify(S.cfg) === saved, '缺少配置的聚合读不能改写开关和上下限');
+    assert(!S.autorate || !S.autorate.cur_down_mbps, '不能把旧策略的目标显示成当前目标');
+  }
+  const currentRate = { ...cfg.autorate, state:'active', cur_down_mbps:5, rtt_ms:28 };
+  h.applyVectorSyncPayload({ healthy:true, seq:++seq, live:{ ...summary, autorate:currentRate } }, h.statusReader());
+  assert(S.autorate.cur_down_mbps === 5 && S.autorate.rtt_ms === 28, '匹配策略的观测继续更新');
+  assert(JSON.stringify(S.cfg) === saved, '实时目标不能写回配置');
+  h.applyLive({ ...summary, autorate:{ ...currentRate, updated_at:16, cur_down_mbps:4 } });
+  h.applyVectorSyncPayload({ healthy:true, seq:++seq, live:{ ...summary, autorate:{ ...currentRate, updated_at:14 } } }, h.statusReader());
+  assert(S.autorate.cur_down_mbps === 4, '缓存观测不能覆盖同策略下更新的目标');
+  h.applyLive(summary);
+  assert(S.autorate.enabled && !S.autorate.cur_down_mbps && !S.autorate.rtt_ms, '无新观测时保留已配置状态并清除旧目标');
+  const disabled = { ...cfg, autorate:{...cfg.autorate, enabled:false} };
+  h.applyVectorSyncPayload({ healthy:true, seq:++seq, config:disabled, live:{ ...summary, autorate:currentRate } }, h.statusReader());
+  assert(!S.cfg.autorate.enabled && !S.autorate, '完整配置关闭时不能再展示旧策略');
+  const disabledRead = h.loadConfig();
+  requests.at(-1).resolve(disabled);
+  await disabledRead;
+  h.applyLive({ ...summary, autorate:currentRate });
+  assert(!S.cfg.autorate.enabled && !S.autorate, '旧实时目标不得重新启用已关闭的配置');
 };
 
 cases['quota-history-state'] = function () {

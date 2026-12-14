@@ -677,18 +677,24 @@ function autorateObservationHtml(ar) {
     '<div class="ar-pill"><span class="breathe' + (rtt.current ? '' : ' off') + '"></span><span><b>' +
     esc(autorateStateLabel(ar)) + '</b> · ' + esc(text) + '</span></div>';
 }
+function autorateSummary(ar) {
+  if (ar.enabled !== true) return '随 5G 基站信号波动动态伸缩热点总带宽上限';
+  return autorateStateLabel(ar) + (num(ar.cur_down_mbps) ? ' · ↓' + num(ar.cur_down_mbps) + '/↑' + num(ar.cur_up_mbps) + 'M' : '');
+}
 function paintAutorateObservation() {
   if (S.page !== 'settings') return;
   var el = $('#ar-observation');
   if (!el) return;
-  var html = autorateObservationHtml(S.autorate || (S.cfg && S.cfg.autorate) || {});
+  var observation = S.autorate || (S.cfg && S.cfg.autorate) || {};
+  var summary = $('[data-foldkey="autorate"] .row-h .s'), text = autorateSummary(observation);
+  if (summary && summary.textContent !== text) summary.textContent = text;
+  var html = autorateObservationHtml(observation);
   if (el.innerHTML !== html) el.innerHTML = html;
 }
 function autorateFoldHtml(c) {
-  var ar = c.autorate || S.autorate || {};
-  var on = ar.enabled === true;
-  var stTxt = autorateStateLabel(ar);
-  var body = '<div id="ar-observation">' + autorateObservationHtml(ar) + '</div>' +
+  var ar = c.autorate || {};
+  var on = ar.enabled === true, observation = S.autorate || ar;
+  var body = '<div id="ar-observation">' + autorateObservationHtml(observation) + '</div>' +
     '<div class="grid2"><label class="field">下行保底' + inp('ar-dmin', num(ar.down_min_mbps, 24), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label>' +
     '<label class="field">下行峰值' + inp('ar-dmax', num(ar.down_max_mbps, 320), 'Mbps', 'type="number" min="5" max="10000" step="0.001"') + '</label></div>' +
     '<div class="grid2"><label class="field">上行保底' + inp('ar-umin', num(ar.up_min_mbps, 8), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label>' +
@@ -696,7 +702,7 @@ function autorateFoldHtml(c) {
     '<label class="field">拥塞退避 RTT 膨胀阈值 (ΔRTT)' + inp('ar-delta', num(ar.rtt_delta_ms, 25), 'ms', 'type="number" min="5" max="250" step="any"') + '</label>' +
     '<div class="note">开启后保留静态基准，按更严格的上限执行。自适应控制最低目标为下行 5、上行 2 Mbps。</div>' +
     '<button class="btn pri press" data-act="ar-save"' + (htbOk() ? '' : ' disabled') + '>保存自适应带宽策略</button>';
-  return sFold('autorate', ['blue', 'gauge'], '上游 5G 信号自适应总带宽', on ? stTxt + (num(ar.cur_down_mbps) ? ' · ↓' + num(ar.cur_down_mbps) + '/↑' + num(ar.cur_up_mbps) + 'M' : '') : '随 5G 基站信号波动动态伸缩热点总带宽上限',
+  return sFold('autorate', ['blue', 'gauge'], '上游 5G 信号自适应总带宽', autorateSummary(observation),
     body, toggle(on, 'data-set="autorate" aria-label="5G 自适应总带宽"' + (on || htbOk() ? '' : ' disabled')));
 }
 function rmacPolicyValue(c) {
