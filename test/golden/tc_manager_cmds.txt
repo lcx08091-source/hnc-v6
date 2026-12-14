@@ -59,8 +59,6 @@ tc|class change dev ifb0 parent 1:1 classid 1:5 htb rate 2000kbit ceil 2000kbit 
 tc|class show dev ifb0
 tc|class show dev ifb0
 tc|qdisc show dev ifb0
-tc|qdisc show dev ifb0
-tc|qdisc show dev ifb0
 tc|qdisc change dev ifb0 parent 1:5 handle 2005: netem delay 0ms limit 100
 ip|link show dev ifb0
 tc|qdisc show dev ifb0
@@ -98,8 +96,6 @@ tc|filter show dev wlan2 parent 1:
 tc|class change dev wlan2 parent 1:1 classid 1:5 htb rate 10000kbit ceil 10000kbit burst 25k cburst 25k quantum 60000 prio 3
 tc|class show dev wlan2
 tc|class show dev wlan2
-tc|qdisc show dev wlan2
-tc|qdisc show dev wlan2
 tc|qdisc show dev wlan2
 tc|qdisc change dev wlan2 parent 1:5 handle 1005: netem delay 0ms limit 100
 tc|class show dev wlan2
@@ -212,8 +208,6 @@ tc|filter show dev wlan2 parent 1:
 tc|class change dev wlan2 parent 1:1 classid 1:100 htb rate 3000kbit ceil 3000kbit burst 16k cburst 16k quantum 37500 prio 3
 tc|class show dev wlan2
 tc|class show dev wlan2
-tc|qdisc show dev wlan2
-tc|qdisc show dev wlan2
 tc|qdisc show dev wlan2
 tc|qdisc change dev wlan2 parent 1:100 handle 1100: netem delay 0ms limit 100
 tc|class show dev wlan2

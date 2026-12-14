@@ -584,3 +584,35 @@ for lr_source in json_only pending tree_app tree_def retired; do
     else test_fail "调速或撤销失败 $lr_out"; fi
     mock_teardown
 done
+
+test_start "限速恢复：上传写后短暂不可读，真实事务保留 5/2 和双向配置"
+lr_env
+echo off > "$HNC_DIR/run/tc_leaf_aqm"
+lr_fault_prepare() {
+    mv "$MOCK_BIN_DIR/tc" "$MOCK_BIN_DIR/tc.real" || return 1
+    { echo "#!$HNC_TEST_SH"; cat <<'FAULT'
+real=${0%/*}/tc.real
+case "$*" in
+    'class change dev ifb0 '*' rate 8000kbit '*)
+        "$real" "$@" || exit 2
+        cp "$HNC_DIR/tc-ifb0.rate" "$HNC_DIR/changed"
+        exit $? ;;
+    'qdisc show dev ifb0')
+        if [ -s "$HNC_DIR/changed" ] && [ ! -f "$HNC_DIR/missed" ]; then
+            : > "$HNC_DIR/missed"
+            exit 2
+        fi ;;
+esac
+exec "$real" "$@"
+FAULT
+    } > "$MOCK_BIN_DIR/tc"
+    chmod +x "$MOCK_BIN_DIR/tc"
+}
+if lr_act limit 5 2 && lr_done && lr_rates 5000kbit 2000kbit &&
+    cp "$lr_rules" "$HNC_DIR/before.rules" && lr_fault_prepare &&
+    ! lr_act limit 8 8 && [ -f "$HNC_DIR/missed" ] && grep -qx 8000kbit "$HNC_DIR/changed" &&
+    printf '%s\n' "$lr_out" | grep -q 'limit_rollback=verified' &&
+    lr_done && lr_rates 5000kbit 2000kbit && cmp -s "$HNC_DIR/before.rules" "$lr_rules" &&
+    [ "$(cat "$HNC_DIR/marked")" = "$lr_mac 5" ]; then test_pass
+else test_fail "短暂读取失败后没有核实旧速率、原配置和 MARK，$lr_out"; fi
+mock_teardown
