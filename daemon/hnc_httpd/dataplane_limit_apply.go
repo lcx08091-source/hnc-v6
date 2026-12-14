@@ -253,6 +253,9 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 	mark, mask := readDeviceMarkSpec(dir, mid)
 	apps, sharedUp := owners.holds(iface, mac, mid, dm), deviceHasUplinkQdiscOwner(dm)
 	sharedDn := apps || sharedUp
+	// 本口设备类与应用重算按接口判断。设备打标和 offload 通知是全局的，
+	// 其它下游仅有应用待下发记录时，也不能提前释放这台设备。
+	sharedMark := sharedUp || owners.holds("", mac, mid, dm)
 	blocked := rulesStore.IsBlacklisted(dir, mac)
 
 	// 读不回基线则禁止原生改动，以免失败后用配置猜测内核原值。
@@ -392,7 +395,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 	if err := guard(); err != nil {
 		return lost(err)
 	}
-	if err := pipeLimitFirewallOnly(dir, iface, mac, ip, mid, write.enabled || sharedDn, blocked); err != nil {
+	if err := pipeLimitFirewallOnly(dir, iface, mac, ip, mid, write.enabled || sharedMark, blocked); err != nil {
 		return fail(limitStepFirewall, err)
 	}
 	res.mark(limitStepFirewall, actionStepApplied)
@@ -502,7 +505,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		ensureNativeIPv4StatsRule(resolveIptablesRestoreBin("iptables"), ip)
 	}
 	queueNativeSideEffects(dir, mac, false)
-	if write.enabled || (!sharedDn && !blocked) {
+	if write.enabled || (!sharedMark && !blocked) {
 		notifyOffloadLimit(dir, mac, write.enabled)
 	}
 	return res
