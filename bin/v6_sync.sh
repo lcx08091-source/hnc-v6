@@ -425,6 +425,7 @@ v6_merge() {
         END{
             for(k in seen)if(!other[k])printf "%d %d %s %s\n",tier[k],seen[k],addr[k],substr(k,2)
         }' | sort -k1,1nr -k2,2nr -k3,3) || return 1
+    if [ "${4:-}" = all_live ]; then printf '%s\n' "$ranked"; return 0; fi
     count=$(printf '%s\n' "$ranked" | awk 'NF{n++} END{print n+0}') || return 1
     if [ "$count" -gt "$V6_MAX_ADDRS" ]; then
         log "$mac: $count v6 addresses, capping to newest $V6_MAX_ADDRS"
@@ -522,6 +523,31 @@ clear_one() {
     rm -f "$snap"
 }
 
+# HTTPD 在原生整树恢复中已经选取并安装了地址。只读复核上一阶段
+# 的完整子集，不能以 Shell 的同级字典序换掉 Go 按邻居确认时间选出的地址。
+v6_native_leaf() {
+    local mac=$1 iface=$2 mid=$3 cid=$4 idx=$5 ifb=$6 require=$7
+    local snap="$SNAP_DIR/$1" live targets rows plan dev size
+    [ "$idx" != 0 ] && [ "$idx" = "$V6_NEIGH_INDEX" ] && [ "$ifb" != 0 ] &&
+        [ -f "$snap" ] && [ ! -L "$snap" ] && size=$(stat -c %s "$snap") && [ "$size" -le 4096 ] || return 1
+    live=$(v6_merge "$mac" "" 0 all_live) || return 1
+    targets=$(printf '%s\n' "$live" | awk -v max="$V6_MAX_ADDRS" \
+        -v header="#hnc_v6 iface=$iface mark=$mid ing=1 ifindex=$idx ifbindex=$ifb" "$TC_IPV6_AWK"'
+        FILENAME==ARGV[1] {if(NF==4){live["/" $4]=1; n++} next}
+        FNR==1 {ok=($0==header); next}
+        {
+            key=v6key($1)
+            if(NF!=2 || $2!~/^[0-9]+$/ || key=="" || !live["/" key] || seen["/" key]++) exit 1
+            print key,$1; selected++
+        }
+        END {if(!ok || selected+0!=(n>max?max:n+0))exit 1}' - "$snap") || return 1
+    [ "$require" != native_up ] || [ -n "$targets" ] || return 1
+    for dev in "$iface" "$IFB_IFACE"; do
+        rows=$(tc_v6_rows "$dev" "$cid") && plan=$(v6_diff "$rows" "$targets") && [ -z "$plan" ] || return 1
+    done
+    tc_ifindex "$iface" "$idx" && tc_ifindex "$IFB_IFACE" "$ifb" && tc_lock_verify
+}
+
 sync_one() {
     local mac=$1 iface=$2 expect=${3:-} require=${4:-} snap mid cid idx ifb ing=0
     local prev_mark prev_idx prev_ifb prev_ap prev_iface prev_list now merged targets header apidx ifb_now merge_rc=0
@@ -536,9 +562,15 @@ sync_one() {
         return $?
     fi
     cid=$mid; [ "$mid" != 1 ] || cid=100
-    v6_read_neighbors "$iface" && v6_read_snapshot "$snap" || return 1
+    v6_read_neighbors "$iface" || return 1
     idx=$(v6_class_index "$iface" "$cid") || return 1
     ifb=$(v6_class_index "$IFB_IFACE" "$cid") || return 1
+    case "$require" in
+        native_up|native_queue)
+            v6_native_leaf "$mac" "$iface" "$mid" "$cid" "$idx" "$ifb" "$require"
+            return $? ;;
+    esac
+    v6_read_snapshot "$snap" || return 1
     [ "$ifb" = 0 ] || ing=1
     # queue 仅用于双向队列。常规限速仍允许任一方向无设备类。
     if [ "$require" = queue ]; then [ "$idx" != 0 ] && [ "$ing" = 1 ] || return 1; fi
@@ -547,6 +579,11 @@ sync_one() {
     apidx=$V6_NEIGH_INDEX
     [ "$idx" = 0 ] || [ "$idx" = "$apidx" ] || return 1
     if [ "$prev_idx" != 0 ]; then prev_ap=$prev_idx; fi
+    # 第一次安装与全量收尾之间可能换代或丢失设备类。纯 IPv6 上行
+    # 没有 IPv4 兜底，最终回读必须仍归属于刚刚核实的设备和接口。
+    if [ "$require" = recheck_up ]; then
+        [ "$prev_iface:$prev_mark:$prev_ap:$prev_ifb" = "$iface:$mid:$apidx:$ifb" ] || return 1
+    fi
     # 没有此设备的上传类不代表 IFB 换代。只有旧快照确有代次才需补查。
     ifb_now=$ifb
     if [ "$ifb" = 0 ] && [ -n "$prev_ifb" ] && [ "$prev_ifb" != 0 ]; then
@@ -568,14 +605,21 @@ sync_one() {
             # 交互设置不得先写半套再宣称成功。周期与恢复按上限维护，
             # 恢复在所有方向读回后另行报告部分生效。
             log_error "$mac: active v6 addresses exceed $V6_MAX_ADDRS"
-            [ "$_cmd" != sync_target ] || return 1
+            [ "$_cmd" != sync_target ] || [ "$require" = restore_up ] || return 1
             V6_PARTIAL=1 ;;
         *) return 1 ;;
     esac
     targets=$(printf '%s\n' "$merged" | awk 'NF==4 {print $4,$3}') || return 1
-    if [ "$require" = up ]; then
-        [ "$ing" = 1 ] && printf '%s\n' "$merged" | grep -Eq '^[12] ' || return 1
-    fi
+    case "$require" in
+        up|restore_up|recheck_up)
+            [ "$ing" = 1 ] && [ "$apidx" != 0 ] || return 1
+            if ! printf '%s\n' "$merged" | grep -Eq '^[12] '; then
+                # 仅首次重放可以和原来一样等待设备上线。收尾时丢了
+                # 实时源则重放结果无效，不能把宽限项当成在线证明。
+                [ "$require" != restore_up ] || return 9
+                return 1
+            fi ;;
+    esac
     [ "$apidx" = 0 ] || tc_ifindex "$iface" "$apidx" || return 1
     if [ -n "$prev_mark" ] && [ "$prev_mark" != "$mid" ]; then
         v6_retire "$mac" "${prev_iface:-$iface}" "$prev_mark" "$prev_idx" "$prev_ifb" || return 1
@@ -604,11 +648,17 @@ sync_macs() {
 }
 
 sync_all() {
-    local iface=$1 mac mid f rc=0
+    local iface=$1 needed=${2:-} mac mid f require rc=0
     tc_valid_iface "$iface" || return 1
+    if [ -n "$needed" ]; then
+        printf '%s\n' "$V6_DEVICES" | awk -v needed="$needed" '
+            NF==2 {present[$1 "/" $2]=1}
+            END {n=split(needed,a," "); for(i=1;i<=n;i++)if(!present[a[i]])exit 1}' || return 1
+    fi
     while read -r mac mid; do
         [ -n "$mac" ] || continue
-        sync_one "$mac" "$iface" "$mid" || { log_error "failed to sync $mac on $iface"; rc=1; }
+        case " $needed " in *" $mac/$mid "*) require=recheck_up ;; *) require="" ;; esac
+        sync_one "$mac" "$iface" "$mid" "$require" || { log_error "failed to sync $mac on $iface"; rc=1; }
     done <<EOF
 $V6_DEVICES
 EOF
@@ -620,6 +670,36 @@ EOF
         clear_one "$mac" "$iface" || { log_error "failed to clear $mac on $iface"; rc=1; }
     done
     return "$rc"
+}
+
+# 只有同代全量同步成功才能改变本接口的容量状态。保持 tc_action.lock
+# 到原子提交结束，保留其它接口和其它原因，状态未变化时不写盘。
+v6_capacity_status() {
+    local iface=$1 idx=$2 file="$HNC_DIR/run/tc_restore_partial"
+    local old="" next key="$1 0 ipv6_capacity" size="" latest
+    tc_regular_or_missing "$file" || return 1
+    if [ -f "$file" ]; then
+        size=$(stat -c %s "$file") && [ "$size" -le 65536 ] && old=$(cat "$file") || return 1
+    elif [ "$V6_PARTIAL" = 0 ]; then
+        return 0
+    fi
+    next=$(printf '%s\n' "$old" | awk -v key="$key" -v partial="$V6_PARTIAL" '
+        $0==key {if(partial && !seen++)print;next}
+        NF {print}
+        END {if(partial && !seen)print key}') || return 1
+    [ "$old" != "$next" ] || return 0
+    # 与 HTTPD 共用 64 KiB 上限。热点切换或服务清理可能在 TC 锁外
+    # 接管这份文件，不能用本轮旧值覆盖另一位写入者的降级信息。
+    [ "${#next}" -lt 65536 ] && [ "$idx" != 0 ] &&
+        [ "$(sh "$HNC_DIR/bin/device_detect.sh" iface 2>/dev/null)" = "$iface" ] &&
+        tc_ifindex "$iface" "$idx" && tc_regular_or_missing "$file" || return 1
+    if [ -n "$size" ]; then
+        [ "$size" = "$(stat -c %s "$file")" ] && latest=$(cat "$file") && [ "$latest" = "$old" ] || return 1
+    else
+        [ ! -e "$file" ] || return 1
+    fi
+    tc_lock_verify || return 1
+    if [ -n "$next" ]; then tc_save_marker "$file" "$next"; else rm -f "$file"; fi
 }
 
 show_status() {
@@ -693,14 +773,25 @@ fi
 v6_lock || { log "WARN: v6_sync.lock busy"; exit 11; }
 v6_load_devices || { log_error "HNC_MARK missing or ambiguous"; exit 1; }
 if [ "$_cmd" = sync_target ]; then
+    case "${5:-}" in
+        restore_up) case "${_HNC_TC_PARENT:-}:$_HNC_TC_OWNER" in 1:*" restore "*) ;; *) exit 1 ;; esac ;;
+        native_up|native_queue)
+            case "${_HNC_TC_PARENT:-}:$_HNC_TC_OWNER" in 1:*" restore_v6_leaf "*) ;; *) exit 1 ;; esac ;;
+    esac
     sync_one "$2" "$3" "$4" "${5:-}"
     exit $?
 fi
 active_iface=$(sh "$HNC_DIR/bin/device_detect.sh" iface 2>/dev/null)
 case "$_cmd" in
     sync|sync_all)
-        sync_all "$active_iface" || exit 1
-        if [ "${2:-}" = restore ] && [ "$V6_PARTIAL" = 1 ]; then exit 8; fi ;;
+        if [ "${2:-}" = restore ]; then
+            [ -z "${3:-}" ] || [ "$active_iface" = "$3" ] || exit 1
+            sync_all "$active_iface" "${4:-}" || exit 1
+            [ "$V6_PARTIAL" = 0 ] || exit 8
+        else
+            active_idx=$(tc_ifindex "$active_iface") || active_idx=0
+            sync_all "$active_iface" && v6_capacity_status "$active_iface" "$active_idx" || exit 1
+        fi ;;
     sync_one) sync_one "$2" "$active_iface" ;;
     sync_macs) shift;sync_macs "$active_iface" "$@" ;;
     clear) clear_one "$2" "$active_iface" ;;

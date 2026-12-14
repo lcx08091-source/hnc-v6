@@ -1070,15 +1070,38 @@ ensure_device_class() {
         fi
         return 1
     fi
+    # 原生恢复已在两个方向安装了选中的地址。只在持有该操作的父锁时
+    # 采用专用读回，避免叶子重放时又按脚本的排序改写原生选集。
+    local native_proof=""
+    if [ "$dev" = "$IFB_IFACE" ] && [ "${4:-}" = keep_rate ]; then
+        case "${_HNC_TC_PARENT:-}:$_HNC_TC_OWNER" in
+            1:*" restore_v6_leaf "*) native_proof=native_queue ;;
+        esac
+    fi
+    if [ -n "$native_proof" ]; then
+        if [ "$u32_ok" != 1 ]; then
+            case "$ip" in ''|-|*:*) native_proof=native_up ;; *) return 14 ;; esac
+        fi
+        sh "$HNC_DIR/bin/v6_sync.sh" sync_target "${HNC_CLIENT_MAC:-}" "${5:-}" "$_mid" "$native_proof" >> "$LOG" 2>&1 || return 14
+        u32_ok=1
     # IFB 的转发先于 PREROUTING，单独 fw 无法证明上传已进入该设备类。
-    if [ "$dev" = "$IFB_IFACE" ] && [ "$u32_ok" != 1 ]; then
+    elif [ "$dev" = "$IFB_IFACE" ] && [ "$u32_ok" != 1 ]; then
         # IFB 在常规 mangle 打标之前接收上行包。纯 IPv6 设备必须有
         # 同代、当前邻居的源地址 filter；单独 fw 或旧快照均不能替代。
         case "$ip" in ''|-|*:*) ;; *) return 1 ;; esac
-        local ap=${5:-} client=${HNC_CLIENT_MAC:-}
+        local ap=${5:-} client=${HNC_CLIENT_MAC:-} proof=up
         [ -n "$client" ] || client=$(_resolve_mac_by_mid "$_mid")
         tc_valid_iface "$ap" && [ -n "$client" ] || return 1
-        sh "$HNC_DIR/bin/v6_sync.sh" sync_target "$client" "$ap" "$_mid" up >> "$LOG" 2>&1 || return 1
+        # 仅全量重放可先核实有界集合，随后 sync restore 统一报告覆盖缺口。
+        # 设置和单槽回滚仍须覆盖全部实时源，不能靠环境中的跳过标志绕过。
+        case "$_HNC_TC_OWNER" in *" restore "*) proof=restore_up ;; esac
+        sh "$HNC_DIR/bin/v6_sync.sh" sync_target "$client" "$ap" "$_mid" "$proof" >> "$LOG" 2>&1 || rc=$?
+        case "$proof:$rc" in
+            *:0) ;;
+            restore_up:9) return 1 ;; # 无实时源，保留原有单向降级语义
+            restore_up:*) return 14 ;; # 未能读取或写回，不能冒充容量降级
+            *) return 1 ;;
+        esac
         u32_ok=1
     elif [ "$dev" = "$IFB_IFACE" ] && [ "${4:-}" = keep_rate ]; then
         # 弱网、SQM 共用限速类。IPv4 已命中不等于双栈均命中，必须在同锁内
@@ -2225,6 +2248,7 @@ set_limit() {
         if uplink_supported_runtime && { tc_ifb_path_ready "$iface" || ensure_ingress_mirred_v1 "$iface"; } &&
             tc_apply_device_rate "$IFB_IFACE" "$cid" "$up" "$ip" "$iface" && tc_ifb_path_ready "$iface"; then
             clear_uplink_police "$iface" "$cid" || return 14
+            if [ "$ip" = - ] && [ "${restore_v6_up:-}" = 0 ]; then restore_v6_up=1; fi
         elif [ "$?" = 14 ]; then
             # 旧地址撤销或换址失败不是上行能力不足，不能以降级掩盖待恢复。
             return 14
@@ -2631,7 +2655,7 @@ restore_device() {
     local iface=$1 mac=$2 mid=$3 ip=$4 down=$5 up=$6 delay=$7 jitter=$8 loss=$9
     shift 9
     local sqm=$1 pending=$2 target=$3 rc=0 active=0 out
-    local HNC_CLIENT_MAC="$mac" HNC_SKIP_INNER_V6_SYNC=1
+    local HNC_CLIENT_MAC="$mac" HNC_SKIP_INNER_V6_SYNC=1 restore_v6_up=0
     if [ "$pending" = 1 ]; then
         restore_partial "$iface" "$mid" pending_sync
         down=0; up=0
@@ -2666,7 +2690,9 @@ restore_device() {
     rc=0
     set_delay "$iface" "$mid" "$delay" "$jitter" "$loss" "$ip" || rc=$?
     case "$rc" in
-        0) if [ "$DELAY_MODE" = egress_only ]; then
+        0) if [ "$DELAY_MODE" = full ]; then
+               restore_v6_up=1
+           elif [ "$DELAY_MODE" = egress_only ]; then
                restore_partial "$iface" "$mid" egress_only
                if uplink_supported_runtime && [ "$ip" != - ]; then RESTORE_RETRY=1; fi
            fi ;;
@@ -2678,13 +2704,16 @@ restore_device() {
         rc=0
         out=$(set_sqm "$iface" "$mid" on "$ip") || rc=$?
         case "$rc:$out" in
-            0:SQM_APPLY_MODE=on*) ;;
+            0:SQM_APPLY_MODE=on*) restore_v6_up=1 ;;
             0:SQM_APPLY_MODE=egress_only*)
                 restore_partial "$iface" "$mid" sqm_egress_only
                 if uplink_supported_runtime && [ "$ip" != - ]; then RESTORE_RETRY=1; fi ;;
             66:*|67:*) restore_partial "$iface" "$mid" sqm_unsupported ;;
             *) return 1 ;;
         esac
+    fi
+    if [ "$ip" = - ] && [ "$restore_v6_up" = 1 ]; then
+        RESTORE_V6_SOURCES="$RESTORE_V6_SOURCES $mac/$mid"
     fi
     return 0
 }
@@ -2728,7 +2757,7 @@ tc_restore_finish() {
 restore_rules() {
     local iface=${1:-} plan idx type mac mid ip down up delay jitter loss sqm pending target rc
     local failures=0 partial="$HNC_DIR/run/tc_restore_partial"
-    local RESTORE_PARTIAL="" RESTORE_MARKED=0
+    local RESTORE_PARTIAL="" RESTORE_MARKED=0 RESTORE_V6_SOURCES=""
     RESTORE_RETRY=0
     RESTORE_NOTIFY=0
     [ -n "$iface" ] || iface=$(sh "$HNC_DIR/bin/device_detect.sh" iface)
@@ -2762,12 +2791,13 @@ EOF
     [ "$idx" = "$(tc_ifindex "$iface")" ] || return 1
     if [ "$RESTORE_MARKED" = 1 ]; then
         rc=0
-        sh "$HNC_DIR/bin/v6_sync.sh" sync restore >> "$LOG" 2>&1 || rc=$?
+        sh "$HNC_DIR/bin/v6_sync.sh" sync restore "$iface" "$RESTORE_V6_SOURCES" >> "$LOG" 2>&1 || rc=$?
         case "$rc" in
             0) ;;
             8) restore_partial "$iface" 0 ipv6_capacity ;;
             *) log_error "restore_rules: IPv6 sync failed"; failures=$((failures+1)) ;;
         esac
+        if [ -n "$RESTORE_V6_SOURCES" ]; then tc_ifb_path_ready "$iface" || return 1; fi
     fi
     rc=0
     apply_global_shaper_if_enabled "$iface" || rc=$?
