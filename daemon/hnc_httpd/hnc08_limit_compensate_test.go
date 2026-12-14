@@ -38,6 +38,8 @@ type hnc08Call struct {
 type hnc08Kernel struct {
 	mu         sync.Mutex
 	rates      map[int]map[uint16]uint64
+	uplinkV4   map[uint16]string
+	uplinkV6   map[uint16][]string
 	idx        map[string]int
 	upsertErr  map[int]error
 	delErr     map[int]error
@@ -50,6 +52,7 @@ type hnc08Kernel struct {
 
 func newHNC08Kernel() *hnc08Kernel {
 	return &hnc08Kernel{
+		uplinkV4: map[uint16]string{}, uplinkV6: map[uint16][]string{},
 		rates: map[int]map[uint16]uint64{
 			hnc08Down: {1: DefaultHTBRootRateBps},
 			hnc08Up:   {1: DefaultHTBRootRateBps},
@@ -100,7 +103,7 @@ func (k *hnc08Kernel) dump(ifidx int) (map[string]HTBClassStat, error) {
 	return out, nil
 }
 
-func (k *hnc08Kernel) upsert(_ string, ifidx int, minor uint16, rateBps, _ uint64, _, _, _, _, _ uint32, _ string, isUplink bool) error {
+func (k *hnc08Kernel) upsert(_ string, ifidx int, minor uint16, rateBps, _ uint64, _, _, _, _, _ uint32, ip string, isUplink bool) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	dir := "down"
@@ -121,6 +124,9 @@ func (k *hnc08Kernel) upsert(_ string, ifidx int, minor uint16, rateBps, _ uint6
 		k.rates[ifidx] = map[uint16]uint64{}
 	}
 	k.rates[ifidx][minor] = rateBps
+	if isUplink {
+		k.uplinkV4[minor] = ip
+	}
 	return nil
 }
 
@@ -138,6 +144,10 @@ func (k *hnc08Kernel) del(_ string, ifidx int, minor uint16, _, _ uint32) error 
 		return err
 	}
 	delete(k.rates[ifidx], minor)
+	if ifidx == k.idx["ifb0"] {
+		delete(k.uplinkV4, minor)
+		delete(k.uplinkV6, minor)
+	}
 	return nil
 }
 
@@ -200,6 +210,7 @@ func mockLimitLink(t *testing.T, idx, ifb int) {
 func hnc08Install(t *testing.T, k *hnc08Kernel) {
 	t.Helper()
 	mockLimitLink(t, hnc08Down, k.idx["ifb0"])
+	k.installUplinkFilters(t)
 	t.Setenv("HNC_TEST_MODE", "1")
 	origResolve := nlResolveIfaceIndexFn
 	origDump := nlDumpClassesForRuleFn
@@ -308,6 +319,7 @@ func hnc08Env(t *testing.T) (*hnc08Kernel, string, uint16) {
 	minor := hnc08Minor(t, mid)
 	k.put(hnc08Down, minor, hnc08Bps(t, "10"))
 	k.put(hnc08Up, minor, hnc08Bps(t, "2"))
+	k.uplinkV4[minor] = hnc08IP
 	return k, dir, minor
 }
 

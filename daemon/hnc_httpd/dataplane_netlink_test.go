@@ -1267,6 +1267,7 @@ func TestRC10NativeRuleSetPresetRollback19eXXAndBlacklistSync(t *testing.T) {
 	mockLimitLink(t, 11, 12)
 	// ACK 与读回分开。原命令记录保留，另向假内核提交确认成功的更新。
 	k := newHNC08Kernel()
+	k.installUplinkFilters(t)
 	k.put(11, 1, DefaultHTBRootRateBps)
 	k.put(12, 1, DefaultHTBRootRateBps)
 	nlEnsureFWBaseHooksFn = func() bool { return true }
@@ -1285,6 +1286,9 @@ func TestRC10NativeRuleSetPresetRollback19eXXAndBlacklistSync(t *testing.T) {
 	nlUpsertDevHTBFn = func(_ string, idx int, minor uint16, rateBps, _ uint64, _, _, _, _, _ uint32, _ string, _ bool) error {
 		upsertedRates = append(upsertedRates, rateBps)
 		k.put(idx, minor, rateBps)
+		if idx == 12 {
+			k.uplinkV4[minor] = "192.168.43.55"
+		}
 		return nil
 	}
 	nlDeleteDevHTBFn = k.del

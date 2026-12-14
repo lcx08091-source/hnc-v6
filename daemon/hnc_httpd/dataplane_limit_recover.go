@@ -295,6 +295,10 @@ func cleanupOwnedHTB(dir, iface string, fd, idx int, up bool, active map[uint16]
 // IPv6 邻居变化时只按精确句柄撤掉本设备已失效的 /128，保留无需改动的条目。
 // 不签发仅由下发成功推测出来的地址快照。
 func syncOwnedDeviceV6(dir string, fd, idx, mid int, ips []net.IP, up bool) (int, error) {
+	return syncOwnedDeviceV6Guarded(dir, fd, idx, mid, ips, up, nil)
+}
+
+func syncOwnedDeviceV6Guarded(dir string, fd, idx, mid int, ips []net.IP, up bool, guard func() error) (int, error) {
 	minor, err := htbClassMinorForMid(mid)
 	if err != nil {
 		return 0, err
@@ -338,6 +342,11 @@ func syncOwnedDeviceV6(dir string, fd, idx, mid int, ips []net.IP, up bool) (int
 			seen[key] = true
 			continue
 		}
+		if guard != nil {
+			if err := guard(); err != nil {
+				return 0, err
+			}
+		}
 		if err := deleteRootFilter(fd, idx, f); err != nil {
 			return 0, err
 		}
@@ -351,6 +360,11 @@ func syncOwnedDeviceV6(dir string, fd, idx, mid int, ips []net.IP, up bool) (int
 		msg, err := BuildU32IPv6FilterMsg(seq, idx, rtnlHtbRootMaj, uint16(200+mid), ip, up, target.classID)
 		if err != nil {
 			return 0, err
+		}
+		if guard != nil {
+			if err := guard(); err != nil {
+				return 0, err
+			}
 		}
 		if err := nlBatchSendAckFn(fd, msg, seq); err != nil {
 			return 0, err

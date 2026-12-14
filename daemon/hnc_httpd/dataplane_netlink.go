@@ -1284,9 +1284,9 @@ func nlUpsertDeviceHTBWithDir(
 		}
 		if err := rtnlSendAndWaitAck(fd, msg, seqU32); err == nil {
 			u32OK = true
-		} else if !fwOK {
+		} else if !fwOK || isUplink {
 			dpStats.nlErrors.Add(1)
-			return fmt.Errorf("nlUpsertDeviceHTB: both fw and u32 filters failed on ifindex=%d: %w", ifindex, err)
+			return fmt.Errorf("nlUpsertDeviceHTB: required IPv4 u32 filter failed on ifindex=%d: %w", ifindex, err)
 		}
 	}
 

@@ -154,13 +154,6 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		if !limitRootLive(dir, "ifb0", ifb) {
 			return res
 		}
-		if upBps > 0 {
-			needV6 := len(collectDeviceIPv6Addrs(dir, iface, mac)) > 0
-			if err := limitIFBReady(idx, ifb, needV6); err != nil {
-				res.Cause = err.Error()
-				return res
-			}
-		}
 	} else if upBps > 0 {
 		// IFB 可能尚未初始化。兼容路径负责首次建树及降级决策。
 		ifbSup, known := readCapabilityBool(dir, "ifb_supported")
@@ -268,6 +261,11 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		prev.UpMode = limitUpModePolice
 	}
 
+	sources := limitIFBV6Plan{dir: dir, iface: iface, mac: mac, idx: idx, ifb: ifb, mid: mid}
+	if err := sources.prepare(ip, upBps > 0 || sharedUp, prev.UpExisted); err != nil {
+		res.Cause = "上行分类基线不可读: " + err.Error()
+		return res
+	}
 	var plan *policePlan
 	if prev.UpMode == limitUpModePolice && applyNativeIngressPoliceFn == nil {
 		// 例如双栈设备无 clsact：在动配置、防火墙和队列之前让脚本接管。
@@ -321,6 +319,15 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		limitCompensate(dir, prev, &res, sharedDn)
 		if err := guard(); err != nil {
 			return lost(err)
+		}
+		if res.UpTouched && res.Verified {
+			if err := sources.apply(true, guard); err != nil {
+				res.CompensateErr += " 上行分类恢复失败: " + err.Error()
+				res.Compensated, res.Verified, res.PendingRepair = false, false, true
+			}
+			if err := guard(); err != nil {
+				return lost(err)
+			}
 		}
 		var fwErr error
 		if limitRootLive(dir, iface, idx) && readHotspotIfaceName(dir) == iface {
@@ -414,6 +421,9 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 	}
 	if err := guard(); err != nil {
 		return lost(err)
+	}
+	if err := sources.apply(false, guard); err != nil {
+		return fail(limitStepUp, fmt.Errorf("IPv6 上行分类: %w", err))
 	}
 	if err := checkLimitQueues(dir, iface, mac, ip, mid, idx, ifb, dnBps, upBps, sharedDn, sharedUp); err != nil {
 		return fail(limitStepUp, err)

@@ -215,6 +215,10 @@ func (t *rootDeviceTarget) readBack(fd, idx int, ipv4 string, present bool) erro
 			ip = true
 		}
 	}
+	// IFB 重定向早于防火墙打标，单独的 fw 不能保证 IPv4 上传命中。
+	if t.uplink && ipv4 != "" && !ip {
+		return fmt.Errorf("tc: no IPv4 source filter for uplink %d", t.mid)
+	}
 	if !fw && !ip {
 		return fmt.Errorf("tc: no active device filter for %d", t.mid)
 	}

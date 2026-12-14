@@ -127,10 +127,9 @@ func checkLimitQueues(dir, iface, mac, ip string, mid, idx, ifb int, dn, up uint
 	}
 	policeRate := up
 	if ifb > 0 {
-		if up > 0 {
-			needV6 := len(collectDeviceIPv6Addrs(dir, iface, mac)) > 0
-			if err := limitIFBReady(idx, ifb, needV6); err != nil {
-				return err
+		if up > 0 || sharedUp {
+			if err := verifyLimitIFBSources(dir, iface, mac, ip, idx, ifb, mid); err != nil {
+				return fmt.Errorf("上行分类读回不一致: %w", err)
 			}
 		}
 		if err := limitClassReadback(ifb, minor, up, sharedUp); err != nil {
