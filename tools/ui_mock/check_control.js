@@ -62,8 +62,8 @@ async function main() {
           out = JSON.stringify({ok:true, available:true, channel:localStorage.managerChannel || 'stable'});
         } else if (cmd.includes('/api/module_update')) {
           const dev = cmd.includes('channel=dev');
-          out = JSON.stringify({channel: dev?'dev':'stable', version: dev?'v6.2.0-rc.4':'v6.1.1',
-            version_code: dev?6019304:6010001, current_code:6010001, preview:dev,
+          out = JSON.stringify({channel: dev?'dev':'stable', version: dev?'v6.2.0-rc.5':'v6.1.1',
+            version_code: dev?6019305:6010001, current_code:6010001, preview:dev,
             download_url:'https://github.com/lcx08091-source/hnc-v6/releases/download/v6.1.1/HNC-v6_1_1-arm64.zip'}) + '\n__HNC_HTTP__200';
         } else if (cmd.startsWith('cat ')) out = 'a'.repeat(64);
         else if (cmd.includes('/api/live')) out = JSON.stringify({hotspot_active:false, online:0, total:0, rx_bps:0, tx_bps:0}) + '\n__HNC_HTTP__200';

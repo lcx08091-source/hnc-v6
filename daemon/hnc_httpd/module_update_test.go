@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -104,6 +105,7 @@ func TestModuleUpdateVersionPairs(t *testing.T) {
 		{"v6.2.0-rc.2", 6019302, false, true},
 		{"v6.2.0-rc.3", 6019303, false, true},
 		{"v6.2.0-rc.4", 6019304, false, true},
+		{"v6.2.0-rc.5", 6019305, false, true},
 		{"v6.2.0", 6020000, true, true},
 		{"v6.2.0-rc.1", 6009301, false, false},
 		{"v6.2.0-rc.1", 6019101, false, false},
@@ -115,6 +117,7 @@ func TestModuleUpdateVersionPairs(t *testing.T) {
 		{"v6.2.0-rc.2", 6019301, false, false},
 		{"v6.2.0-rc.3", 6019302, false, false},
 		{"v6.2.0-rc.4", 6019303, false, false},
+		{"v6.2.0-rc.5", 6019304, false, false},
 		{"v6.2.0-rc.699", 6019999, false, true},
 		{"v6.2.0-rc.700", 6020000, false, false},
 		{"v6.1.1-hf1", 6010002, true, true},
@@ -152,10 +155,13 @@ func TestModuleUpdateReadback(t *testing.T) {
 	rc2 := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(dev, "v6.2.0-rc.1", "v6.2.0-rc.2"), "6019301", "6019302"), "v6_2_0-rc_1", "v6_2_0-rc_2")
 	rc3 := strings.NewReplacer("v6.2.0-rc.1", "v6.2.0-rc.3", "6019301", "6019303", "v6_2_0-rc_1", "v6_2_0-rc_3").Replace(dev)
 	rc4 := strings.NewReplacer("v6.2.0-rc.1", "v6.2.0-rc.4", "6019301", "6019304", "v6_2_0-rc_1", "v6_2_0-rc_4").Replace(dev)
-	for arch, suffix := range map[string]string{"arm": "armv7", "arm64": "arm64"} {
-		got := (moduleManifest{Version: "v6.2.0-rc.4"}).packageURL(arch)
-		if got != hncReleases+"download/v6.2.0-rc.4/HNC-v6_2_0-rc_4-"+suffix+".zip" {
-			t.Fatalf("RC4 %s 安装包路径错误 %q", arch, got)
+	rc5 := strings.NewReplacer("v6.2.0-rc.1", "v6.2.0-rc.5", "6019301", "6019305", "v6_2_0-rc_1", "v6_2_0-rc_5").Replace(dev)
+	for tag, filename := range map[string]string{"v6.2.0-rc.4": "HNC-v6_2_0-rc_4", "v6.2.0-rc.5": "HNC-v6_2_0-rc_5"} {
+		for arch, suffix := range map[string]string{"arm": "armv7", "arm64": "arm64"} {
+			got := (moduleManifest{Version: tag}).packageURL(arch)
+			if got != hncReleases+"download/"+tag+"/"+filename+"-"+suffix+".zip" {
+				t.Fatalf("%s %s 安装包路径错误 %q", tag, arch, got)
+			}
 		}
 	}
 	for _, tc := range []struct {
@@ -184,6 +190,16 @@ func TestModuleUpdateReadback(t *testing.T) {
 		{"stable", stable, 200, "v6.2.0-rc.4", "v6.1.1", 6019304, 6010001},
 		{"stable", rc4, 502, "", "", 0, 0},
 		{"dev", strings.Replace(rc4, "6019304", "6019303", 1), 502, "", "", 0, 0},
+		{"dev", rc5, 200, "v6.1.1", "v6.2.0-rc.5", 6010001, 6019305},
+		{"dev", rc5, 200, "v6.2.0-rc.1", "v6.2.0-rc.5", 6019301, 6019305},
+		{"dev", rc5, 200, "v6.2.0-rc.2", "v6.2.0-rc.5", 6019302, 6019305},
+		{"dev", rc5, 200, "v6.2.0-rc.3", "v6.2.0-rc.5", 6019303, 6019305},
+		{"dev", rc5, 200, "v6.2.0-rc.4", "v6.2.0-rc.5", 6019304, 6019305},
+		{"dev", rc5, 200, "v6.2.0-rc.5", "v6.2.0-rc.5", 6019305, 6019305},
+		{"stable", stable, 200, "v6.2.0-rc.5", "v6.1.1", 6019305, 6010001},
+		{"stable", rc5, 502, "", "", 0, 0},
+		{"dev", strings.Replace(rc5, "6019305", "6019304", 1), 502, "", "", 0, 0},
+		{"dev", strings.Replace(rc5, "v6_2_0-rc_5", "v6_2_0-rc_4", 1), 502, "", "", 0, 0},
 		{"stable", stable, 200, "v6.2.0-rc.1", "v6.1.1", 6019301, 6010001},
 		{"dev", stable, 200, "v6.2.0-rc.1", "v6.1.1", 6019301, 6010001},
 		{"stable", dev, 502, "", "", 0, 0},
@@ -200,6 +216,8 @@ func TestModuleUpdateReadback(t *testing.T) {
 			version, versionCode = "v6.2.0-rc.3", "6019303"
 		} else if tc.code == 6019304 {
 			version, versionCode = "v6.2.0-rc.4", "6019304"
+		} else if tc.code == 6019305 {
+			version, versionCode = "v6.2.0-rc.5", "6019305"
 		}
 		source := hncUpdateRaw + "main/update.json"
 		if tc.channel == "dev" {
@@ -224,9 +242,14 @@ func TestModuleUpdateReadback(t *testing.T) {
 			CurrentCode      int `json:"current_code"`
 			Code             int `json:"version_code"`
 			Preview          bool
+			Download         string `json:"download_url"`
+			Release          string `json:"release_url"`
 		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || got.Current != tc.current || got.CurrentCode != tc.code || got.Version != tc.tag || got.Code != tc.remote || got.Preview != strings.HasPrefix(tc.tag, "v6.2.0-rc.") {
 			t.Errorf("unexpected response %s (err %v)", rec.Body.String(), err)
+		}
+		if tc.status == http.StatusOK && (got.Download != (moduleManifest{Version: tc.tag}).packageURL(runtime.GOARCH) || got.Release != hncReleases+"tag/"+tc.tag) {
+			t.Errorf("%s 更新链接错误 %q %q", tc.tag, got.Download, got.Release)
 		}
 	}
 }
