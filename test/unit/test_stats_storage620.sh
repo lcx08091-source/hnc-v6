@@ -129,6 +129,16 @@ for item in sample:data/stats_raw.jsonl sample:run/stats_last_date sample:run/st
     done
 done
 
+# 失败时保留第一处失败的步骤与底层退出码，特别区分拒绝异常时钟和恢复超时。
+stats620_clock_step() {
+    clock_step=$1
+    shift
+    "$@" && return 0
+    clock_rc=$?
+    if [ "$1" = stats620_rejected ]; then clock_rc=$sr; fi
+    return 1
+}
+
 for issue in missing fifo symlink hardlink empty incomplete; do
     test_start "缺失或异常的时钟脚本不得绕过采样与归档闸门 ($issue)"
     stats620_seed
@@ -147,13 +157,19 @@ for issue in missing fifo symlink hardlink empty incomplete; do
         empty) : > "$clock" ;;
         incomplete) echo 'hnc_clock_now() { date +%s; }' > "$clock" ;;
     esac
-    if stats620_rejected sample && stats620_rejected rollup "$mid" &&
-        [ ! -e "$st/loaded-clock" ] && grep -qx "$mid" "$marker" &&
-        cmp -s "$raw" "$st/original-raw" && cmp -s "$daily" "$st/original-daily" &&
-        rm -f "$clock" "$st/data/clock_hwm" && mv "$st/original-clock" "$clock" &&
-        stats620_call sample && grep -qx "$today" "$marker" &&
-        grep -Fq '"rx":500,"tx":40' "$daily" && grep -Fq '"rx":41,"tx":14' "$raw"; then test_pass
-    else test_fail "时钟异常时仍执行了脚本、更新了账目或修复后不能恢复"; fi
+    if stats620_clock_step reject-sample stats620_rejected sample &&
+        stats620_clock_step reject-rollup stats620_rejected rollup "$mid" &&
+        stats620_clock_step no-load [ ! -e "$st/loaded-clock" ] &&
+        stats620_clock_step keep-date grep -qx "$mid" "$marker" &&
+        stats620_clock_step keep-raw cmp -s "$raw" "$st/original-raw" &&
+        stats620_clock_step keep-daily cmp -s "$daily" "$st/original-daily" &&
+        stats620_clock_step remove rm -f "$clock" "$st/data/clock_hwm" &&
+        stats620_clock_step restore mv "$st/original-clock" "$clock" &&
+        stats620_clock_step recover-sample stats620_call sample &&
+        stats620_clock_step new-date grep -qx "$today" "$marker" &&
+        stats620_clock_step new-daily grep -Fq '"rx":500,"tx":40' "$daily" &&
+        stats620_clock_step new-raw grep -Fq '"rx":41,"tx":14' "$raw"; then test_pass
+    else test_fail "时钟异常或恢复失败，步骤 $clock_step，退出码 $clock_rc"; fi
 done
 
 test_start "采样到跨日归档之间时钟变为不可信，保留原件和日期供恢复"
