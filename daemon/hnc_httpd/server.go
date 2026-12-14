@@ -77,6 +77,7 @@ type server struct {
 	finalHub        atomic.Pointer[CoreHub]
 	shutdownWG      sync.WaitGroup
 	rmacAsync       rmacAsyncRunner
+	rmacGC          rmacCleanupState // 只在 rmacReconcileMu 内使用
 	backgroundLoops loops.Supervisor
 	staticAssets    webasset.Cache
 	// 速率差分. 由单一后台 RateLoop 每 2s 更新, /api/devices 与 /api/live 都只读
