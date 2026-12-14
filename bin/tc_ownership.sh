@@ -213,7 +213,8 @@ tc_app_states_safe() {
 
 # 返回 0 为存在，1 为确定没有，2 为未知。待补挂与现有子树共同保留父类。
 # DEV 行可能仅是已退役的父级记录，只有 APP / DEF 表示子类仍在。
-# 省略设备和 cid 时仅核验全部行格式，对齐 HTTPD readAppOwners。可读旧接口名
+# 指定 cid、留空设备只供跨口修复查同号。两者皆空仅核验全部行格式，
+# 对齐 HTTPD readAppOwners。可读旧接口名
 # 不代表能写入它，修改前仍需 tc_valid_iface、代次和内核对象归属。
 tc_app_recorded_parent() {
     local run=$1 dev=${2:-} cid=${3:-} path
@@ -234,11 +235,11 @@ tc_app_recorded_parent() {
         FILENAME~/\/app_limits[.]tree$/ {
             if ($1=="DEV" && NF==5 && valid($2,$3) && $4~/^[+]?[0-9]+$/ && $4+0==($3==100 ? 1 : $3+0)) next
             if (NF!=4 || ($1!="APP" && $1!="DEF") || $3!~/^1:/ || !valid($2,substr($3,3))) exit 2
-            if ($2==d && $3=="1:" c) found=1
+            if ((d=="" || $2==d) && $3=="1:" c) found=1
             next
         }
         NF!=2 || !valid($1,$2) {exit 2}
-        $1==d && $2==c {found=1}
+        (d=="" || $1==d) && $2==c {found=1}
         END {print found+0}' "$@") || return 2
     [ -z "$dev$cid" ] || [ "$status" = 1 ]
 }
@@ -961,8 +962,10 @@ clear_uplink_police() {
         [ -n "$kind" ] || continue
         case "$seen" in *" $pref "*) continue ;; esac
         seen="$seen $pref "
+        [ "${3:-}" != repair ] || tc_repair_guard || return 1
         tc_ifindex "$iface" "$idx" || return 1
         if ! tc filter del dev "$iface" ingress protocol "$proto" prio "$pref" "$kind" 2>/dev/null; then
+            [ "${3:-}" != repair ] || tc_repair_guard || return 1
             tc_ifindex "$iface" "$idx" || return 1
             tc filter del dev "$iface" parent ffff: protocol "$proto" prio "$pref" "$kind" 2>/dev/null || return 1
         fi
@@ -974,6 +977,7 @@ EOF
         plan=$(tc_police_rows "$cid" "$marker" "$dump") || return 1
         [ -z "$plan" ] || return 1
     fi
+    [ "${3:-}" != repair ] || tc_repair_guard || return 1
     tc_ifindex "$iface" "$idx" && [ ! -L "$HNC_DIR/run" ] && tc_regular_or_missing "$marker" || return 1
     rm -f "$marker"
 }
@@ -1243,6 +1247,19 @@ tc_cleanup_htb() {
         if class_exists "$dev" "$want"; then return 1; else [ "$?" = 1 ] || return 1; fi
     fi
     [ -n "$plan" ] || return 0
+    # 裸槽修复不获授权清除后到的应用子树，不能仅凭计划合法就执行。
+    if [ "${4:-}" = repair ]; then
+        tc_repair_guard || return 1
+        while read -r op a b c d; do
+            case "$op" in
+                filter) ;;
+                class) [ "$a" = "1:$want" ] || return 1 ;;
+                *) return 1 ;;
+            esac
+        done <<EOF
+$plan
+EOF
+    fi
     # 删除 filter 会抹掉旧版本唯一的 fw 证明。若随后删类失败，重试还需要
     # 能识别同代设备类，故先为已核验归属的原生类补齐创建记录。
     while read -r op a b c d; do
@@ -1254,6 +1271,7 @@ tc_cleanup_htb() {
 $plan
 EOF
     while read -r op a b c d; do
+        [ "${4:-}" != repair ] || tc_repair_guard || return 1
         tc_ifindex "$dev" "$idx" || return 1
         case "$op" in
             filter)

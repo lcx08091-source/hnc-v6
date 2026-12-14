@@ -2531,8 +2531,32 @@ tc_forget_device_state() {
     done
 }
 
+# 仅供持 tc_action.lock + gate 的裸槽修复。配置、应用登记和票据均按原子替换
+# 发布；将缺失文件也纳入比较，不能让刚发布的 pending 或新一代同文票据被旧任务消费。
+# 批量 stat 只作持锁期间的变化检测；意图、黑名单和应用归属另用原解析器判定。
+tc_repair_generation() {
+    local run="$HNC_DIR/run" data="$HNC_DIR/data" file
+    [ ! -L "$run" ] && [ ! -L "$data" ] && [ ! -e "$data/hnc.paused" ] && [ ! -L "$data/hnc.paused" ] || return 1
+    set -- "$TC_REPAIR_PATH" "$data/rules.json" "$run/tc_action.lock/owner" "$GATE_LOCK/pid"
+    for file in "$run/hnc_state" "$run/tc_delay_${TC_REPAIR_PATH##*_}" "$data/app_limits.flat" "$data/app_limits.json" \
+        "$run/app_qos.state" "$run/app_qos.pending" "$run/app_limits.devs" "$run/app_limits.tree"; do
+        tc_regular_or_missing "$file" || return 1
+        [ ! -e "$file" ] || set -- "$@" "$file"
+    done
+    stat -c '%n:%d:%i:%s:%y:%z' "$@"
+}
+
+tc_repair_guard() {
+    local generation port
+    generation=$(tc_repair_generation) && [ -n "$generation" ] && [ "$generation" = "$TC_REPAIR_GENERATION" ] || return 1
+    tc_ifindex "$TC_REPAIR_IFACE" "$TC_REPAIR_IDX" && netem_same_port "$IFB_IFACE" "$TC_REPAIR_IFB" || return 1
+    for port in $TC_REPAIR_PORTS; do
+        tc_ifindex "${port%/*}" "${port##*/}" || return 1
+    done
+}
+
 remove_device() {
-    local iface=$1 mark_id=$2 cid dev idx line classes leaves
+    local iface=$1 mark_id=$2 cid dev idx line classes leaves repair=${3:-}
     _validate_mark_id "$mark_id" && tc_valid_iface "$iface" && [ "$iface" != "$IFB_IFACE" ] || return 1
     cid=$(_class_id_for_mark "$mark_id")
     # 先核对两侧，任一侧归属不明时保留另一侧。
@@ -2546,16 +2570,23 @@ remove_device() {
             tc_device_class_owned_from_dump "$dev" "$cid" "$idx" "$classes" "$leaves" || return 14
         fi
     done
-    clear_uplink_police "$iface" "$cid" || return 14
+    if [ "$repair" = repair ]; then
+        tc_repair_extra "$iface" "$cid" 0 0 0 check && tc_repair_guard || return 14
+    fi
+    clear_uplink_police "$iface" "$cid" "$repair" || return 14
     for dev in "$iface" "$IFB_IFACE"; do
         if ! idx=$(tc_ifindex "$dev"); then tc_missing_dev "$dev" && continue; return 14; fi
-        tc_cleanup_htb "$dev" "$idx" "$cid" || return 14
+        tc_cleanup_htb "$dev" "$idx" "$cid" "$repair" || return 14
         line=$(tc_class_line "$dev" "$cid") || return 14
         [ -z "$line" ] && [ "$idx" = "$(tc_ifindex "$dev")" ] || return 14
+        [ "$repair" != repair ] || tc_repair_guard || return 14
         tc_class_owner "$dev" "$cid" del && netem_remember "$dev" "$cid" 0 0 0 || return 14
     done
-    tc_forget_device_state "$iface" "$cid" || return 14
-    rm -f "$HNC_DIR/run/tc_delay_$mark_id" || return 14
+    # 修复票无权改写应用管理器发布的记录；弱网回执也须等到最终核验再释放。
+    if [ "$repair" != repair ]; then
+        tc_forget_device_state "$iface" "$cid" || return 14
+        rm -f "$HNC_DIR/run/tc_delay_$mark_id" || return 14
+    fi
     log "Removed TC rules: mark_id=$mark_id"
     echo "LIMIT_VERIFY=verified"
     return 0
@@ -2566,7 +2597,7 @@ remove_device() {
 # 归属或读回不明必须保留待办；共享 IFB 和主口由下方一次性核验。
 tc_repair_extra() {
     local primary=$1 cid=$2 down=$3 up=$4 shared=$5 path dev idx cur line args eff rate burst quantum rest
-    local plan row mid
+    local plan row mid repair=${6:-}
     TC_EXTRA_APPS=0
     for path in "$HNC_DIR/run/tc_class_owned_"*."$cid" "$HNC_DIR/run/tc_police_"*."$cid"; do
         [ -e "$path" ] || [ -L "$path" ] || continue
@@ -2582,6 +2613,9 @@ tc_repair_extra() {
         case "$idx" in ''|0*|*[!0-9]*) return 1 ;; esac
         if ! cur=$(tc_ifindex "$dev"); then tc_missing_dev "$dev" && continue; return 1; fi
         [ "$cur" = "$idx" ] || continue
+        # 裸槽修复已核验其它出口，主口预检或撤标前再出现同号持有者时只能中止。
+        [ "$repair" != check ] || return 1
+        if [ "$repair" = repair ]; then TC_REPAIR_PORTS="$TC_REPAIR_PORTS $dev/$idx"; fi
         case "$path" in
             */tc_police_*)
                 # 不能凭主口的 MAC / 地址或上传降级回执推断另一条 police 已生效。
@@ -2594,15 +2628,19 @@ tc_repair_extra() {
                         [ "$idx" = "$(tc_ifindex "$dev")" ] &&
                         set_uplink_police "$dev" "$cid" "$4" "$(mbps_to_rate "$up")" "$2" || return 1
                 else
-                    clear_uplink_police "$dev" "$cid" || return 1
+                    clear_uplink_police "$dev" "$cid" "$repair" || return 1
                 fi ;;
             *)
                 [ "$(tc_marker_value "$path")" = "$cid" ] || return 1
                 line=$(tc_class_line "$dev" "$cid") || return 1
                 if [ -n "$line" ]; then
                     tc_htb_owned "$dev" && tc_device_class_owned "$dev" "$cid" || return 1
-                    if subclasses_own_class "$dev" "$cid"; then TC_EXTRA_APPS=1; fi
+                    if subclasses_own_class "$dev" "$cid"; then
+                        [ "$repair" != repair ] || [ "$TC_CHILDREN_UNKNOWN" = 0 ] || return 1
+                        TC_EXTRA_APPS=1
+                    fi
                 fi
+                [ "$repair" != repair ] || tc_repair_guard || return 1
                 if gt0 "$down"; then
                     [ -n "$line" ] || return 1
                     args=$(class_args_for "$down" down "$dev") || return 1
@@ -2615,8 +2653,9 @@ EOF
                 elif [ "$shared" = 1 ] || gt0 "$up" || [ "$TC_EXTRA_APPS" = 1 ]; then
                     tc_reset_rate "$dev" "$cid" || return 1
                 else
-                    tc_cleanup_htb "$dev" "$idx" "$cid" || return 1
+                    tc_cleanup_htb "$dev" "$idx" "$cid" "$repair" || return 1
                     line=$(tc_class_line "$dev" "$cid") || return 1
+                    [ "$repair" != repair ] || tc_repair_guard || return 1
                     [ -z "$line" ] && [ "$idx" = "$(tc_ifindex "$dev")" ] &&
                         tc_class_owner "$dev" "$cid" del && netem_remember "$dev" "$cid" 0 0 0 || return 1
                 fi ;;
@@ -2629,12 +2668,36 @@ tc_repair_limit_row() {
     local iface=$1 mid=$2 mac=$3 ip=$4 down=$5 up=$6 shared=$7 replay=$8 cid apps=$9
     local HNC_CLIENT_MAC="$mac" HNC_SKIP_INNER_V6_SYNC=0
     cid=$(_class_id_for_mark "$mid")
+    local repair="" status=0 firewall current TC_CHILDREN_UNKNOWN=0
     # 应用子树可能正在撤销，除配置外仍检查现存子类。不能据修复记录删共享队列。
-    if subclasses_own_class "$iface" "$cid"; then shared=1; apps=1; fi
-    tc_repair_extra "$iface" "$cid" "$down" "$up" "$shared" || return 1
+    if subclasses_own_class "$iface" "$cid"; then
+        [ "$TC_CHILDREN_UNKNOWN" = 0 ] || return 1
+        shared=1; apps=1
+    fi
+    if [ "$shared" = 0 ] && [ "$down" = 0 ] && [ "$up" = 0 ]; then
+        # MARK 与 IFB 跨出口共享，另一口即使尚未挂上父类也可能已登记持有。
+        tc_app_recorded_parent "$HNC_DIR/run" "" "$cid" || status=$?
+        case "$status" in
+            0) shared=1; apps=1 ;;
+            1)
+                # --repairs-app 不含黑名单，不能由空速率推断可撤 MARK。
+                firewall=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --firewall) || return 1
+                printf '%s\n' "$firewall" | awk -v m="$mac" '$1=="blacklist" && $2==m {exit 1}' || return 1
+                repair=repair ;;
+            *) return 1 ;;
+        esac
+    fi
+    tc_repair_guard || return 1
+    tc_repair_extra "$iface" "$cid" "$down" "$up" "$shared" "$repair" || return 1
     if [ "$TC_EXTRA_APPS" = 1 ]; then shared=1; apps=1; fi
     if [ "$shared" = 0 ] && [ "$down" = 0 ] && [ "$up" = 0 ]; then
-        remove_device "$iface" "$mid" >> "$LOG" 2>&1 &&
+        [ "$repair" = repair ] || return 1
+        TC_REPAIR_BARE=1
+        remove_device "$iface" "$mid" repair >> "$LOG" 2>&1 || return 1
+        # 设备地址由在线表提供，不依赖队列清理前的旧租约。
+        current=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --repairs-app) || return 1
+        [ "$TC_REPAIR_ROW" = "$(tc_repair_row_for "$current" "$mid")" ] &&
+            tc_repair_extra "$iface" "$cid" 0 0 0 check && tc_lock_verify && tc_repair_guard &&
             sh "$HNC_DIR/bin/iptables_manager.sh" unmark "$ip" "$mac" "$mid" >> "$LOG" 2>&1 || return 1
     elif [ -n "$replay" ] && { gt0 "$down" || gt0 "$up"; }; then
         # 完整恢复本轮已执行且核实了这条限速。仅在当前用户意图、实际地址仍
@@ -2672,12 +2735,15 @@ tc_repair_state() {
 tc_repair_one() {
     local iface=$1 idx=$2 requested=$3 expected=$4 replay=$5 path=$6 state=$7
     local ticket mac mid row plan current inode
+    local TC_REPAIR_IFACE=$iface TC_REPAIR_IDX=$idx TC_REPAIR_PATH=$path TC_REPAIR_PORTS=""
+    local TC_REPAIR_GENERATION TC_REPAIR_IFB="" TC_REPAIR_ROW TC_REPAIR_BARE=0
     mid=${path##*_}
     inode=$(stat -c '%d:%i' "$path") || return 1
     ticket=$(tc_marker_value "$path") || return 1
     mac=${ticket% *}
     [ "$ticket" = "$mac $mid" ] && printf '%s\n' "$mac" | grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || return 1
     [ -z "$expected" ] || [ "$expected" = "$mac" ] || return 1
+    TC_REPAIR_GENERATION=$(tc_repair_generation) || return 1
     plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --repairs-app) || return 1
     row=$(tc_repair_row_for "$plan" "$mid") || return 1
     tc_lock_verify && [ "$idx" = "$(tc_ifindex "$iface")" ] && [ "$state" = "$(tc_repair_state "$iface")" ] &&
@@ -2690,13 +2756,23 @@ tc_repair_one() {
             $1=="device" && $2==m && $3==i && !$11 && $5+$6+$7+$8+$9+$10>0 {ok=1}
             END{exit !ok}' || return 1
     fi
+    TC_REPAIR_ROW=$row
+    if [ "$5" = 0 ] && [ "$6" = 0 ] && [ "$7" = 0 ] && ! TC_REPAIR_IFB=$(tc_ifindex "$IFB_IFACE"); then
+        tc_missing_dev "$IFB_IFACE" || return 1
+        TC_REPAIR_IFB=-
+    fi
     tc_repair_limit_row "$iface" "$mid" "$2" "$4" "$5" "$6" "$7" "$replay" "${11}" || return 1
     tc_app_states_safe "$HNC_DIR" || return 1
     current=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --repairs-app) || return 1
     [ "$row" = "$(tc_repair_row_for "$current" "$mid")" ] &&
         tc_lock_verify && [ "$idx" = "$(tc_ifindex "$iface")" ] && [ "$state" = "$(tc_repair_state "$iface")" ] &&
         [ "$inode" = "$(stat -c '%d:%i' "$path")" ] &&
-        [ "$ticket" = "$(tc_marker_value "$path")" ] && rm -f "$path"
+        [ "$ticket" = "$(tc_marker_value "$path")" ] || return 1
+    if [ "$TC_REPAIR_BARE" = 1 ]; then
+        tc_repair_extra "$iface" "$(_class_id_for_mark "$mid")" 0 0 0 check && tc_repair_guard &&
+            rm -f "$HNC_DIR/run/tc_delay_$mid" || return 1
+    fi
+    rm -f "$path"
 }
 
 # 记录仅指向待核验的槽，不能证明当前规则、地址或内核对象归属。
