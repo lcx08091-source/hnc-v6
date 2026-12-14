@@ -93,10 +93,15 @@ func repairCurrentDataplane(s *server, override string) actionResp {
 	}
 	// rc=8 可能已恢复静态根类。仍要重放动态仲裁结果，但整体不能报完整成功。
 	if rc == 8 {
-		problems = append(problems, fmt.Sprintf("tc restore rc=8: %.240s", strings.TrimSpace(detail)))
+		if _, capacity, _ := shapingRestorePartial(dir); capacity {
+			problems = append(problems, "tc restore rc=8: 活跃 IPv6 地址数超过上限，规则只能部分覆盖")
+		} else {
+			problems = append(problems, fmt.Sprintf("tc restore rc=8: %.240s", strings.TrimSpace(detail)))
+		}
 	}
 	fin := finishRestoreNow(s, iface, idx, true)
-	if fin.onlyExpressDownstream() && current() && rc == 0 {
+	// 静态规则返回部分生效并不改变护航只支持下行的事实。仅真正的收尾失败需要重试。
+	if fin.onlyExpressDownstream() && current() {
 		problems = append(problems, fin.Detail)
 	} else if !fin.OK || fin.IfindexChanged || !current() {
 		if !fin.OK {

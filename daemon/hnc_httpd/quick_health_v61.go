@@ -515,6 +515,38 @@ func (s *server) evalZeroWakeupPowerCard(hncDir string, hotspotActive bool, now 
 
 // ─── 卡片 3: 限速与加速规则一致性 ─────────────────────────────────────
 
+// tc_restore_partial 只记录一次重放中无法覆盖的能力，不是看门狗的工作队列。
+// 只展示当前热点的标记，切换网卡后保留旧记录供其所属接口处理。
+func shapingRestorePartial(dir string) (partial, capacity, readable bool) {
+	if dir == "" {
+		return false, false, true
+	}
+	b, err := readStatusFile(filepath.Join(dir, "run", "tc_restore_partial"), 256<<10)
+	if err != nil {
+		return false, false, os.IsNotExist(err)
+	}
+	iface := readHotspotIfaceName(dir)
+	seen := false
+	for _, row := range strings.Split(string(b), "\n") {
+		f := strings.Fields(row)
+		if len(f) == 0 {
+			continue
+		}
+		if len(f) != 3 || !isValidHotspotIfaceName(f[0]) {
+			return false, false, false
+		}
+		if _, err := strconv.ParseUint(f[1], 10, 16); err != nil || f[2] == "ipv6_capacity" && f[1] != "0" {
+			return false, false, false
+		}
+		seen = true
+		if f[0] == iface {
+			partial = true
+			capacity = capacity || f[2] == "ipv6_capacity"
+		}
+	}
+	return partial, capacity, seen
+}
+
 func (s *server) evalShapingOffloadCard(hncDir string, hotspotActive bool) QuickHealthCheckItem {
 	return s.evalShapingOffloadCardAt(hncDir, hotspotActive, time.Now())
 }
@@ -645,9 +677,8 @@ func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now
 		}
 	}
 	restorePending = restorePending || pending
-	if _, err := os.Stat(filepath.Join(hncDir, "run", "tc_restore_partial")); err == nil {
-		restorePending = true
-	}
+	restorePartial, v6Capacity, partialReady := shapingRestorePartial(hncDir)
+	rulesReady = rulesReady && partialReady
 	item.Metrics = map[string]any{
 		"controlled_devices":    controlledDevices,
 		"blacklisted_count":     blacklistedCount,
@@ -663,6 +694,8 @@ func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now
 		"tc_repair_fails":  tcRepairFails,
 		"qos_fallback":     qosFallback,
 		"restore_pending":  restorePending,
+		"restore_partial":  restorePartial,
+		"ipv6_capacity":    v6Capacity,
 	}
 
 	switch {
@@ -717,6 +750,18 @@ func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now
 		item.FixLabel = "一键校准规则"
 		item.FixAction = "dataplane_verify_run"
 		item.FixParams = map[string]string{"resync": "1"}
+	case hotspotActive && v6Capacity:
+		item.Status = qhStatusWarn
+		item.ReasonCode = "tc_ipv6_capacity"
+		item.Badge = "部分覆盖"
+		item.Verdict = "有设备的活跃 IPv6 地址数超过上限，部分流量可能未受规则控制。"
+		item.Detail = "地址数回落后，下次完整同步会重新核对。请同时检查是否有其他方向受限。"
+	case hotspotActive && restorePartial:
+		item.Status = qhStatusWarn
+		item.ReasonCode = "tc_restore_partial"
+		item.Badge = "部分恢复"
+		item.Verdict = "部分设备规则或传输方向尚未恢复。"
+		item.Detail = "请检查设备在线状态和内核支持，并分别核对上行和下行的实际流量。"
 	case hotspotActive && appPending:
 		item.Status = qhStatusWarn
 		item.ReasonCode = "app_limits_pending"
