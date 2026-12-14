@@ -51,18 +51,24 @@ module.exports = async function runContract(name,source,verify) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hnc-'+name.toLowerCase()+'-contract-'));
   const html=path.join(dir,'preview.html');
   let worker,browser;
+  const finishGo = async () => {
+    if (!worker) return;
+    const current = worker;
+    worker = null;
+    await current.close();
+  };
   try {
     execFileSync(process.execPath,[path.join(root,'tools/ui_mock/build.js'),html]);
     worker=bridge(dir,name,source);
     browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH});
     const newMobilePage=()=>browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true,
       locale:'zh-CN',reducedMotion:'reduce'});
-    await verify(await newMobilePage(),html,worker.call,newMobilePage);
+    await verify(await newMobilePage(),html,worker.call,newMobilePage,finishGo);
   } finally {
     try {
       if(browser) await browser.close();
     } finally {
-      try { if(worker) await worker.close(); }
+      try { await finishGo(); }
       finally { fs.rmSync(dir,{recursive:true,force:true}); }
     }
   }

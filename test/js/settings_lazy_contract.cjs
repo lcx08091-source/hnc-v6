@@ -214,7 +214,7 @@ async function localEntry(page, root) {
   console.log('通过 · 原始索引同步加载设置、护航、动效和切页（受控响应，未验证 file: 权限）');
 }
 
-const verify = async (page, _html, call, newMobilePage) => {
+const verify = async (page, _html, call, newMobilePage, finishGo) => {
   const origin = 'http://hnc.invalid', root = path.resolve(process.env.HNC_TEST_WEBROOT || path.join(__dirname, '../../webroot'));
   const issues = [], external = [], calls = [];
   let count = 0, initialBytes = 0, initial = true, index = '', slow, late;
@@ -386,6 +386,8 @@ const verify = async (page, _html, call, newMobilePage) => {
   await page.close();
   const optional = await newMobilePage();
   try { await optionalAssets(optional, root, call); } finally { await optional.close(); }
+  // 两个依赖 Go 的页面已关闭。先验证测试进程正常退出，本地入口不再占用其 90 秒预算。
+  await finishGo();
   const bundled = await newMobilePage();
   try { await localEntry(bundled, root); } finally { await bundled.close(); }
 };

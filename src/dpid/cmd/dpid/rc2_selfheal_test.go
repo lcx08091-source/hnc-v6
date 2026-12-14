@@ -91,6 +91,21 @@ func TestCanCaptureDecouplesColdStartStandbyFromTrueBlind(t *testing.T) {
 }
 
 func TestRunCapture_ColdStartStandbyMillisecondWakeAndBandSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		watch, signal bool
+	}{
+		{"combined", true, true},
+		{"inotify", true, false},
+		{"explicit", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkColdBandSwitch(t, tc.watch, tc.signal)
+		})
+	}
+}
+
+func checkColdBandSwitch(t *testing.T, useWatch, sendSignal bool) {
 	oldOpen := openCaptureFn
 	oldNets := ifaceNetsFn
 	oldByName := ifaceByNameFn
@@ -133,17 +148,28 @@ func TestRunCapture_ColdStartStandbyMillisecondWakeAndBandSwitch(t *testing.T) {
 		return nil
 	}
 
+	start := time.Now()
+	var triedOld atomic.Bool
+	var openedAt atomic.Int64
 	openedCh := make(chan string, 4)
 	openCaptureFn = func(opts capture.Options) (captureRunner, error) {
 		if opts.Iface != "ap0" {
+			if opts.Iface == "wlan2" {
+				triedOld.Store(true)
+			}
 			return nil, fmt.Errorf("lookup iface %s: %w", opts.Iface, syscall.ENODEV)
 		}
+		openedAt.Store(time.Since(start).Nanoseconds())
 		openedCh <- opts.Iface
 		return &fakeCaptureHandle{iface: "ap0", ifindex: 12}, nil
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	var watchers sync.WaitGroup
+	defer func() {
+		cancel()
+		watchers.Wait()
+	}()
 
 	wakeCaptureCh := make(chan struct{}, 1)
 	wakeAll := func() {
@@ -152,12 +178,17 @@ func TestRunCapture_ColdStartStandbyMillisecondWakeAndBandSwitch(t *testing.T) {
 		default:
 		}
 	}
-	startHotspotHintInotify(ctx, runDir, wakeAll)
+	watch := runDirWatch{dir: runDir, reader: actReader, onWake: wakeAll}
+	registered := useWatch && watch.start(ctx, &watchers)
+	if useWatch && !registered {
+		t.Fatal("未注册真实目录监听，不能验证接口切换")
+	}
 
 	// Start with APIface == "" (cold boot hotspot off) and stale cfg.Iface = "wlan2".
 	cfg := Config{RunDir: runDir, Iface: "wlan2", Snaplen: 1024}
 	pr := probe.Result{AFPacketAvailable: true, APIface: ""}
-	sw := output.NewWriter(filepath.Join(runDir, "dpi_state.json"), "test")
+	statePath := filepath.Join(runDir, "dpi_state.json")
+	sw := output.NewWriter(statePath, "test")
 	devID := output.NewDeviceIdentifier()
 	ipNames := output.NewIPNameTable()
 	lg := leakguard.NewEngine(runDir)
@@ -169,7 +200,27 @@ func TestRunCapture_ColdStartStandbyMillisecondWakeAndBandSwitch(t *testing.T) {
 		doneCh <- runCapture(ctx, cfg, pr, sw, devID, ipNames, lg, shmTr, wakeCaptureCh, wakeAll)
 	}()
 
-	// Let runCapture enter backoff sleep on dead wlan2 (retry would normally be 2s+).
+	// 即使后面的断言失败，也先等待采集退出，再关闭依赖、恢复全局替身。
+	defer func() {
+		cancel()
+		select {
+		case err := <-doneCh:
+			if err != nil {
+				t.Errorf("runCapture returned unexpected error: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Error("runCapture did not exit cleanly on cancel")
+		}
+	}()
+
+	// 先确认真实尝试过旧接口并发布了首次状态，避免机器忙时只走首次打开新接口的路径。
+	waitWatchCondition(t, func() bool {
+		if !triedOld.Load() {
+			return false
+		}
+		st, err := os.Stat(statePath)
+		return err == nil && st.Size() > 0
+	})
 	time.Sleep(60 * time.Millisecond)
 
 	// Hotspot turns on at 5GHz band with new interface "ap0": write fresh iface_detect.json and wake.
@@ -178,28 +229,26 @@ func TestRunCapture_ColdStartStandbyMillisecondWakeAndBandSwitch(t *testing.T) {
 	if err := atomicWriteString(filepath.Join(runDir, "iface_detect.json"), detectBody); err != nil {
 		t.Fatal(err)
 	}
-	wakeAll()
+	written := time.Since(wakeStart)
+	if sendSignal {
+		wakeAll()
+	}
+	signaled := time.Since(wakeStart)
 
 	select {
 	case gotIface := <-openedCh:
 		if gotIface != "ap0" {
 			t.Fatalf("expected self-healed open on ap0, got %q", gotIface)
 		}
-		if elapsed := time.Since(wakeStart); elapsed > 600*time.Millisecond {
+		elapsed := time.Since(wakeStart)
+		// 原子改名可先触发 inotify，所有时刻都相对写入前记录，不假定通知顺序。
+		t.Logf("watch=%t explicit=%t written=%v afterSignalStep=%v opened=%v received=%v", registered,
+			sendSignal, written, signaled, time.Duration(openedAt.Load())-wakeStart.Sub(start), elapsed)
+		if elapsed > 600*time.Millisecond {
 			t.Fatalf("expected millisecond wakeup, took %v", elapsed)
 		}
 	case <-time.After(1500 * time.Millisecond):
 		t.Fatal("runCapture failed to wake up and switch from dead wlan2 to ap0")
-	}
-
-	cancel()
-	select {
-	case err := <-doneCh:
-		if err != nil {
-			t.Fatalf("runCapture returned unexpected error: %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("runCapture did not exit cleanly on cancel")
 	}
 }
 
