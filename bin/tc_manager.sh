@@ -392,7 +392,7 @@ default_class_leaf_ensure() {
 
 # tc_leaf_aqm: 设备 class 默认叶子用 AQM(fq_codel/cake…)代替 netem-0ms 占位。
 # 取值 auto(默认)| on | off; run/tc_leaf_aqm 优先, 其次 rules.json 顶层 tc_leaf_aqm。
-#   auto: 仅当 qdisc_caps chosen ∈ {cake, fq_codel} 时开(sfq/fq 不做默认叶子)
+#   auto: 采用 qdisc_caps 的 cake/fq_codel；无缓存时只认同接口受管默认类的实际能力
 #   on  : 链上任一可用即开; off: 保持旧 netem 占位
 # 用户配了真实延迟/抖动/丢包时叶子一律是 netem(ensure_device_class/set_netem_only 保证)。
 leaf_aqm_mode() {
@@ -407,12 +407,18 @@ leaf_aqm_mode() {
     esac
 }
 default_leaf_aqm_enabled() {
+    local nic=${1:-} line
     case "$(leaf_aqm_mode)" in
         off) return 1 ;;
         on) return 0 ;;
     esac
     case "$(lowlat_chosen)" in cake|fq_codel) return 0 ;; esac
-    return 1
+    # 探测尚未落盘时，原生限速可能已用上 fq_codel。仅在本代受管根的
+    # 默认类有明确证据时恢复 AQM；不采信其他端口、外部叶子或失效缓存。
+    [ ! -e "$QDISC_CAPS_FILE" ] && [ ! -L "$QDISC_CAPS_FILE" ] &&
+        tc_valid_iface "$nic" && tc_root_marker "$nic" >/dev/null || return 1
+    line=$(tc_leaf "$nic" 9999 strict) || return 1
+    tc_leaf_line_matches "$line" 9999 fq_codel || tc_leaf_line_matches "$line" 9999 cake
 }
 
 leaf_qdisc_kind_exact() {
@@ -1033,7 +1039,7 @@ ensure_device_class() {
                 return 1
             fi
         fi
-    elif default_leaf_aqm_enabled && ! leaf_is_lowlat "$dev" "$class_id" && \
+    elif default_leaf_aqm_enabled "$dev" && ! leaf_is_lowlat "$dev" "$class_id" && \
         lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$(lowlat_chain_default)"; then
         # v5.20 tc_leaf_aqm: 无真实延迟时, 默认叶子用 AQM 替代 netem-0ms 占位(抗 bufferbloat)。
         # 已是 AQM 叶子则不重复 replace(避免清空队列); 链全失败落到下面的 netem 占位。
@@ -1381,7 +1387,7 @@ apply_netem_leaf() {
             sqm_leaf_replace "$dev" "$class_id" "$leaf_handle" "$leaf_kind" && return 0
         fi
         # v5.20 tc_leaf_aqm: 清延迟后回到 AQM 默认叶子(而不是 netem-0ms 占位)
-        if default_leaf_aqm_enabled; then
+        if default_leaf_aqm_enabled "$dev"; then
             leaf_is_lowlat "$dev" "$class_id" && return 0
             lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$(lowlat_chain_default)" && return 0
         fi
@@ -1653,7 +1659,7 @@ device_sqm_leaf() {
         return 1
     fi
     # off: tc_leaf_aqm 开着时默认叶子本就是 AQM → 保持/换回默认链; 否则换回 netem 占位
-    if default_leaf_aqm_enabled; then
+    if default_leaf_aqm_enabled "$dev"; then
         if leaf_is_lowlat "$dev" "$class_id" && [ "$(leaf_qdisc_kind_exact "$dev" "$class_id")" = "$(lowlat_chain_default | awk '{print $1}')" ]; then
             LOWLAT_APPLIED=$(leaf_qdisc_kind_exact "$dev" "$class_id")
             return 0
