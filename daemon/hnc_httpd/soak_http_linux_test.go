@@ -263,7 +263,9 @@ func TestSoakHTTP(t *testing.T) {
 	next := start.Add(interval)
 	tick := time.NewTicker(350 * time.Millisecond)
 	defer tick.Stop()
-	for batch := 0; time.Since(start) < d; batch++ {
+	// 如果预算在故障批次中耗尽，仍执行紧随其后的恢复批次并读回正确分钟数。
+	// 不再注入新故障，最多多跑一个批次，保留实际运行时长。
+	for batch := 0; time.Since(start) < d || batch%30 == 1; batch++ {
 		if batch%5 == 0 {
 			if e := rotate(batch / 5); e != nil {
 				t.Fatal(e)
@@ -337,7 +339,7 @@ func TestSoakHTTP(t *testing.T) {
 	if confirmations == 0 {
 		t.Fatal("未完成清理确认回读")
 	}
-	if stats.outages.Load() == 0 || stats.recoveries.Load() == 0 || stats.outages.Load()-stats.recoveries.Load() > 1 || stats.events.Load() == 0 || stats.denied.Load() == 0 || sseConns.Load() != 0 || baseline.FDs == 0 ||
+	if stats.outages.Load() == 0 || stats.outages.Load() != stats.recoveries.Load() || stats.events.Load() == 0 || stats.denied.Load() == 0 || sseConns.Load() != 0 || baseline.FDs == 0 ||
 		end.FDs > baseline.FDs+4 || end.Goroutines > baseline.Goroutines+6 || end.Heap > baseline.Heap+(8<<20) || end.Disk > baseline.Disk+(2<<20) {
 		t.Fatalf("resource or request budget exceeded warm=%+v closed=%+v", baseline, end)
 	}

@@ -633,7 +633,8 @@ async function check(page, preview) {
       renderDevList(false); paintHero(false); paintFresh();
     });
   };
-  const observed = { mac: devs[0].mac, ip: '192.168.1.5', online: true, hostname: devs[0].name, down_mbps: 16, up_mbps: 4, limit_enabled: true };
+  const observed = { mac: devs[0].mac, ip: '192.168.1.5', online: true, hostname: devs[0].name,
+    down_mbps: 16, up_mbps: 4, limit_enabled: true, rx_bps: 2000000, tx_bps: 500000 };
   await refresh({ devices: [], devices_available: false, rules_available: true });
   assert.match(await page.locator('#fresh').innerText(), /设备暂不可读.*缓存/);
   assert.equal(await page.locator('#h-on').innerText(), '—');
@@ -647,6 +648,8 @@ async function check(page, preview) {
   assert.match(await page.locator('#fresh').innerText(), /已更新/);
   assert.equal(await page.locator('#h-on').innerText(), '1');
   assert.equal(await page.locator('#h-dn').innerText(), '0.00');
+  assert.equal(await card(0).locator('.dev-rate .d').textContent(), '↓ 2.00 MB/s');
+  assert.equal(await card(0).locator('.dev-rate .u').textContent(), '↑ 500 KB/s');
   assert.equal(await field('down').inputValue(), '1.125');
   assert.equal(await field('up').inputValue(), '0.5');
   assert.deepEqual(issues, []);

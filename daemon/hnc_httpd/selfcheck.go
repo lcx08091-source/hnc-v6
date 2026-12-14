@@ -134,9 +134,10 @@ type scCtx struct {
 	modsOnce sync.Once
 	mods     map[string]bool
 
-	capOnce sync.Once
-	caps    map[string]interface{}
-	capNote string
+	capOnce          sync.Once
+	caps             map[string]interface{}
+	capNote          string
+	capRefreshFailed bool
 	// v5.20.1: capabilities.json 存在但解析失败
 	capCorrupt bool
 }
@@ -296,15 +297,22 @@ func (c *scCtx) capabilities() map[string]interface{} {
 				cctx, cancel := context.WithTimeout(c.ctx, selfcheckCapTimeout)
 				_, err := c.env.Run(cctx, "sh", script)
 				cancel()
-				if err != nil {
-					c.capNote = "capability_probe.sh 执行失败: " + scShort(err.Error(), 120)
-				} else {
-					c.capNote = "本次自检已重新探测"
-				}
-				if m2 := c.readJSON(path); m2 != nil {
+				m2 := c.readJSON(path)
+				if m2 != nil {
 					m = m2
 				}
-			} else if m == nil {
+				switch {
+				case err != nil:
+					c.capRefreshFailed = true
+					c.capNote = "capability_probe.sh 执行失败: " + scShort(err.Error(), 120)
+				case m2 == nil:
+					c.capRefreshFailed = true
+					c.capNote = "未读到有效的新探测结果"
+				default:
+					c.capNote = "本次自检已重新探测"
+				}
+			} else {
+				c.capRefreshFailed = true
 				c.capNote = "capability_probe.sh 不存在"
 			}
 		}
@@ -1029,7 +1037,7 @@ type scFeature struct {
 
 var scTCFeatures = []scFeature{
 	{"tc_htb", "HTB 分层限速", []string{"tc_htb"}, []string{"NET_SCH_HTB"}, []string{"sch_htb"}, "required", "下行限速核心, 不支持则无法按设备限速", ""},
-	{"tc_ifb", "IFB 虚拟口", []string{"tc_ifb_create", "ifb_supported"}, []string{"IFB"}, []string{"ifb"}, "recommended", "上行精确限速需要 IFB, 缺失时退化为 police 丢包限速", ""},
+	{"tc_ifb", "IFB 虚拟口", []string{"tc_ifb_create", "ifb_supported"}, []string{"IFB"}, []string{"ifb"}, "recommended", "上行精确限速需要 IFB，能否降级取决于 police 探测结果", ""},
 	{"tc_mirred", "mirred 重定向", []string{"tc_mirred"}, []string{"NET_ACT_MIRRED"}, []string{"act_mirred"}, "recommended", "上行流量无法重定向到 IFB", ""},
 	{"tc_police", "police 限速动作", []string{"tc_police_supported"}, []string{"NET_ACT_POLICE"}, []string{"act_police"}, "optional", "IFB 不可用时的上行兜底也不可用", ""},
 	{"tc_netem", "netem 延迟模拟", []string{"tc_netem"}, []string{"NET_SCH_NETEM"}, []string{"sch_netem"}, "recommended", "设备延迟/丢包模拟不可用", ""},
@@ -1045,15 +1053,9 @@ var scTCFeatures = []scFeature{
 
 // scResolveFeature → (state: yes|no|maybe|unknown, source)
 func scResolveFeature(f scFeature, caps map[string]interface{}, qd map[string]bool, kcfg map[string]string, mods map[string]bool) (string, string) {
-	if f.Qdisc != "" {
-		if v, ok := qd[f.Qdisc]; ok {
-			if v {
-				return "yes", "实测(低延迟兜底链)"
-			}
-			if len(f.CapKeys) == 0 {
-				return "no", "实测失败(低延迟兜底链)"
-			}
-		}
+	qdiscOK, qdiscTested := qd[f.Qdisc]
+	if qdiscOK {
+		return "yes", "实测(低延迟兜底链)"
 	}
 	for _, k := range f.CapKeys {
 		if caps == nil {
@@ -1066,6 +1068,9 @@ func scResolveFeature(f scFeature, caps map[string]interface{}, qd map[string]bo
 			// 实测失败但内核配置明确编进了(=y), 仍以实测为准(可能是 iproute2 太旧)
 			return "no", "实测失败"
 		}
+	}
+	if qdiscTested {
+		return "no", "实测失败(低延迟兜底链)"
 	}
 	for _, m := range f.Mods {
 		if mods[m] {
@@ -1099,8 +1104,12 @@ func scParseQdiscCaps(m map[string]interface{}) (map[string]bool, string) {
 	if tried, ok := m["tried"].([]interface{}); ok {
 		for _, t := range tried {
 			tm, _ := t.(map[string]interface{})
-			if n := asString(tm["name"]); n != "" {
-				ok, _ := tm["ok"].(bool)
+			// proc_modules 只记录模块是否已加载，不能覆盖队列实测失败。
+			if asString(tm["method"]) == "proc_modules" {
+				continue
+			}
+			n := asString(tm["name"])
+			if ok, known := tm["ok"].(bool); n != "" && known {
 				res[n] = res[n] || ok
 			}
 		}
@@ -1170,9 +1179,18 @@ func scFeatureStatus(state, importance string) string {
 	return scInfo
 }
 
+func scUnknownShapingMode(it *scItem) {
+	it.Status, it.Detail = scInfo, "本次探测未能确认该模式"
+	if it.Value == "" {
+		it.Detail = "探针未报告该模式"
+	}
+	it.Value, it.Fix = "unknown", "稍后在自检中选择「重新探测」"
+}
+
 func scSectionShaping(c *scCtx) []scItem {
 	var items []scItem
 	caps := c.capabilities()
+	qdiscProbe := asString(caps["qdisc_probe"])
 	cit := scItem{ID: "cap_probe", Label: "能力探测结果", Status: scOK}
 	if caps == nil {
 		cit.Status, cit.Value = scFail, "缺失"
@@ -1189,16 +1207,37 @@ func scSectionShaping(c *scCtx) []scItem {
 			cit.Value = "时间未知"
 		}
 		cit.Detail = "probe=" + asString(caps["probe"])
-		switch asString(caps["qdisc_probe"]) {
+		switch qdiscProbe {
 		case "pending":
 			cit.Detail += "; 低延迟队列探测进行中(基础能力已写出)"
 		case "timeout":
 			cit.Detail += "; 低延迟队列探测超时(本次开机不再尝试加载内核模块)"
+		case "failed":
+			cit.Detail += " · 低延迟队列探测失败"
 		}
 		if c.capNote != "" {
 			cit.Detail += "; " + c.capNote
 		}
-		if age > 7*86400 {
+		// 临时冲突和权限不足时探针仍会写出部分结果，已确认的各项仍可单独展示。
+		if complete, known := c.capBool("probe_complete"); known && !complete {
+			cit.Status = scWarn
+			cit.Detail += " · 能力探测未完成"
+			switch c.capStr("probe_reason") {
+			case "permissions":
+				cit.Detail += "（权限不足）"
+			case "temporary_error":
+				cit.Detail += "（临时错误）"
+			case "sandbox_unavailable":
+				cit.Detail += "（探测环境不可用）"
+			case "tc_unavailable":
+				cit.Detail += "（tc 命令不可用）"
+			}
+			cit.Fix = "检查权限与探测环境后，在自检中选择「重新探测」"
+		} else if c.capRefreshFailed {
+			cit.Status = scWarn
+			cit.Detail += " · 本次未能确认更新，以下为已保存的探测结果"
+			cit.Fix = "检查探针后重新探测"
+		} else if age > 7*86400 {
 			cit.Status = scInfo
 			cit.Fix = "结果较旧, 系统更新后建议重新探测"
 		}
@@ -1209,9 +1248,11 @@ func scSectionShaping(c *scCtx) []scItem {
 	if caps != nil {
 		tit.Value = asString(caps["tc_binary"])
 		tit.Detail = asString(caps["tc_version"]) + " · 来源 " + asString(caps["tc_binary_source"])
-		if ok, _ := caps["tc_binary_ok"].(bool); !ok {
+		if ok, known := c.capBool("tc_binary_ok"); !known {
+			tit.Status, tit.Detail = scInfo, "探针未报告 tc 命令是否可用"
+		} else if !ok {
 			tit.Status = scFail
-			tit.Fix = "系统 tc 不可用, 无法限速; 请反馈机型"
+			tit.Fix = "本次 tc 检查失败，请检查命令路径和执行权限后重新探测"
 		}
 	} else if out, ok := c.run("tc", "-V"); ok {
 		tit.Value = "tc"
@@ -1251,10 +1292,24 @@ func scSectionShaping(c *scCtx) []scItem {
 	mods := c.modules()
 	qcRaw := c.readJSON(c.hnc("run", "qdisc_caps.json"))
 	qd, chosen := scParseQdiscCaps(qcRaw)
+	if qdiscProbe == "pending" || qdiscProbe == "failed" || qdiscProbe == "timeout" {
+		// qdisc_caps.sh 探测未完成时会保留上次的文件，不能当作本次实测。
+		qd = nil
+	}
 	supported := map[string]bool{}
+	queueUnknown := false
 	for _, f := range scTCFeatures {
 		state, src := scResolveFeature(f, caps, qd, kc, mods)
-		supported[f.ID] = state == "yes"
+		if f.Qdisc != "" {
+			// 模块和内核配置用于标注各特性，队列总览只采信实测结果。
+			_, tried := qd[f.Qdisc]
+			_, reported := caps[f.ID].(bool)
+			if tried || reported {
+				supported[f.ID] = state == "yes"
+			} else {
+				queueUnknown = true
+			}
+		}
 		st := scFeatureStatus(state, f.Importance)
 		val := map[string]string{"yes": "支持", "no": "不支持", "maybe": "可能支持", "unknown": "未知"}[state]
 		it := scItem{ID: f.ID, Label: f.Label, Status: st, Value: val, Detail: src}
@@ -1277,6 +1332,12 @@ func scSectionShaping(c *scCtx) []scItem {
 		chosen = c.capStr("qdisc_lowlat_chosen")
 	}
 	switch {
+	case qdiscProbe == "pending":
+		sqm.Status, sqm.Value = scInfo, "探测中"
+		sqm.Detail = "等待本次队列探测完成"
+	case qdiscProbe == "timeout" || qdiscProbe == "failed":
+		sqm.Status, sqm.Value = scWarn, "未确认"
+		sqm.Detail = "本次队列探测未成功，旧记录仅供参考"
 	case chosen == "cake" || chosen == "fq_codel" || chosen == "fq":
 		sqm.Value = chosen
 		sqm.Detail = "由低延迟兜底链选定"
@@ -1290,12 +1351,17 @@ func scSectionShaping(c *scCtx) []scItem {
 		sqm.Value = "cake"
 	case supported["tc_fq_codel"]:
 		sqm.Value = "fq_codel"
+	case supported["tc_fq"]:
+		sqm.Value = "fq"
 	case supported["tc_sfq"]:
 		sqm.Value = "sfq(无 cake/fq_codel)"
 		sqm.Status = scInfo
+	case queueUnknown:
+		sqm.Status, sqm.Value = scInfo, "未知"
+		sqm.Detail = "尚未确认可用的低延迟队列"
 	default:
 		sqm.Status, sqm.Value = scWarn, "不可用"
-		sqm.Detail = "cake / fq_codel / sfq 均未检测到, 设备「低延迟」开关不起作用"
+		sqm.Detail = "本次未检测到可用的 cake / fq_codel / fq / sfq"
 	}
 	if tried := scQdiscTriedSummary(qcRaw); tried != "" {
 		if sqm.Detail != "" {
@@ -1314,13 +1380,13 @@ func scSectionShaping(c *scCtx) []scItem {
 			uit.Detail = "IFB + HTB 精确整形"
 		case "police":
 			uit.Status = scWarn
-			uit.Detail = "只能用 police 丢包式限速, 精度与体验较差"
-			uit.Fix = "内核缺 IFB 或 mirred; 属机型限制"
-		default:
+			uit.Detail = "探测到 police 丢包式限速，尚未确认 IFB + HTB 精确整形可用"
+		case "unsupported":
 			uit.Status = scFail
-			uit.Value = "unsupported"
-			uit.Detail = "上行限速不可用"
-			uit.Fix = "内核缺 IFB/mirred/police; 属机型限制, 只能限下行"
+			uit.Detail = "本次探测未找到可用的上行限速模式"
+			uit.Fix = "检查 IFB、mirred、HTB 和 police 的探测结果"
+		default:
+			scUnknownShapingMode(&uit)
 		}
 		items = append(items, uit)
 
@@ -1329,15 +1395,17 @@ func scSectionShaping(c *scCtx) []scItem {
 		switch down {
 		case "htb":
 			dit.Status = scOK
-		case "root_htb":
+		case "root_htb", "htb_root":
 			dit.Status = scInfo
 			dit.Detail = "根 HTB 兼容模式(ROM 的 mq 子队列不接受 HTB)"
 		case "tbf_global":
 			dit.Status = scWarn
-			dit.Detail = "只能整体限速(tbf), 无法按设备区分"
-		default:
+			dit.Detail = "探测到 TBF。HNC 的按设备和全局下行限速均需 HTB，当前不会改用 TBF"
+		case "unsupported":
 			dit.Status = scFail
-			dit.Detail = "下行限速不可用"
+			dit.Detail = "本次探测未找到可用的下行限速模式"
+		default:
+			scUnknownShapingMode(&dit)
 		}
 		if q := asString(caps["probe_iface_qdisc"]); q != "" {
 			if dit.Detail != "" {

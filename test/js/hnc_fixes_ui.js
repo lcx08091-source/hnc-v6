@@ -360,6 +360,34 @@ cases['hnc03-template-delay-batch-undo'] = async function () {
 
 cases['control-fields'] = function () {
   const h = load(js('core'), ['num', 'trim0', 'mbpsToMBs', 'mbsToMbps', 'fmtRate', 'fieldNumber', 'rateIssue', 'delayIssue']);
+  // 限速输入、设备卡片与首页的实时速率采用同一十进制口径。累计字节和配额维持原有换算。
+  const S = { connected: true, hotspot: { active: true }, devices: [], live: { rx_bps: 2000000, tx_bps: 500000 } };
+  const els = { '#h-dn': {}, '#h-up': {} }, frames = [];
+  const rates = loadSafe([js('core'), js('devices'), js('fx')], ['num', 'liveRateMBs', 'bps', 'bytes', 'gb', 'paintHero', 'tween'], {
+    S, $: id => els[id], simOn: () => false, paintLimiterBar: () => {}, _scrollBusyUntil: 0,
+    performance: { now: () => 0 }, themePhys: () => ({ mode: 'liquid', numDur: 250 }), motionOn: () => true,
+    requestAnimationFrame: fn => frames.push(fn)
+  });
+  for (const tw of [false, true]) {
+    els['#h-dn'].textContent = els['#h-up'].textContent = '0.00';
+    rates.paintHero(tw);
+    assert(frames.length === (tw ? 2 : 0), '首页速率动画路径错误');
+    frames.splice(0).forEach(fn => fn(250));
+    const dn = els['#h-dn'].textContent, up = els['#h-up'].textContent;
+    assert(dn === '2.00' && up === '0.50', '首页 16/4 Mbps 应显示 2.00/0.50 MB/s，实际 ' + dn + '/' + up);
+  }
+  for (const [raw, text] of [[0, '0 B/s'], [999, '999 B/s'], [1000, '1 KB/s'], [500000, '500 KB/s'],
+                             [1000000, '1.00 MB/s'], [1048576, '1.05 MB/s'], [2000000, '2.00 MB/s']]) {
+    const rate = rates.bps(raw);
+    assert(rate.v + ' ' + rate.u === text, raw + ' B/s 应显示 ' + text + '，实际 ' + rate.v + ' ' + rate.u);
+  }
+  S.live = { rx_bps: 0, tx_bps: null };
+  rates.paintHero(false);
+  assert(els['#h-dn'].textContent === '0.00' && els['#h-up'].textContent === '—', '零流量与不可用必须区分');
+  S.devicesStale = true;
+  rates.paintHero(true);
+  assert(els['#h-dn'].textContent === '—' && !frames.length, '过期数据不得显示速率动画');
+  assert(rates.bytes(1048576) === '1.0 MB' && rates.gb(1073741824) === 1, '实时速率换算不能影响累计流量与配额');
   // 固定整数序列，覆盖小速率、最大允许值和各类非整数 Mbps 的往返。
   for (const kbit of [64, 65, 100, 999, 1000, 1001, 10240000, 10485760, ...Array.from({ length: 2048 }, (_, i) => 64 + (i * 8011) % 10485697)]) {
     const input = h.mbpsToMBs(kbit / 1000);

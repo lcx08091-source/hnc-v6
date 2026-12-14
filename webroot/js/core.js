@@ -81,6 +81,8 @@ var calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 // 后端最小步长为 1 kbit/s，即 0.000125 MB/s。回填保留全部六位小数。
 function mbpsToMBs(m) { m = num(m); return m > 0 ? trim0((m / 8).toFixed(6)) : ''; }
 function mbsToMbps(v) { return Number(v) * 8; }
+// 实时速率由 B/s 转成十进制 MB/s，与限速输入一致。累计流量和配额另行换算。
+function liveRateMBs(b) { return b / 1000000; }
 // 原生 number 输入框在只输入负号等中间状态下 value 也会为空，不能当作清除。
 function fieldNumber(el) {
   if (!el || (el.validity && el.validity.badInput)) return NaN;
@@ -166,7 +168,12 @@ function controlText(res, label, name) {
   return action + '指令已下发' + suffix;
 }
 function fmtRate(mbps) { return (mbps >= 1 && Math.abs(mbps - Math.round(mbps)) < 1e-9) ? Math.round(mbps) + 'mbit' : Math.max(1, Math.round(mbps * 1000)) + 'kbit'; }
-function bps(b) { b = num(b); if (b >= 1048576) return { v: (b / 1048576).toFixed(2), u: 'MB/s' }; if (b >= 1024) return { v: String(Math.round(b / 1024)), u: 'KB/s' }; return { v: String(Math.round(b)), u: 'B/s' }; }
+function bps(b) {
+  b = num(b);
+  if (b >= 1000000) return { v: liveRateMBs(b).toFixed(2), u: 'MB/s' };
+  if (b >= 1000) return { v: String(Math.round(b / 1000)), u: 'KB/s' };
+  return { v: String(Math.round(b)), u: 'B/s' };
+}
 function bytes(b) { b = num(b); if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB'; if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB'; if (b >= 1024) return Math.round(b / 1024) + ' KB'; return Math.round(b) + ' B'; }
 function gb(b) { return num(b) / 1073741824; }
 function ago(ts, now) {

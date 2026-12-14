@@ -1271,9 +1271,10 @@ function paintHero(tw) {
     var el = $(sel);
     if (!el) return;
     if (el._twRaf) { cancelAnimationFrame(el._twRaf); el._twRaf = 0; }
-    if (unknown || !Number.isFinite(value) || value < 0) el.textContent = '—';
-    else if (tw) tween(el, value / 1048576, 2);
-    else el.textContent = (value / 1048576).toFixed(2);
+    if (unknown || !Number.isFinite(value) || value < 0) { el.textContent = '—'; return; }
+    var rate = liveRateMBs(value);
+    if (tw) tween(el, rate, 2);
+    else el.textContent = rate.toFixed(2);
   };
   speed('#h-dn', l.rx_bps); speed('#h-up', l.tx_bps);
   var pending = unknown || S.rulesStale || !S.devLoaded;

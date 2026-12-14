@@ -674,6 +674,93 @@ func TestSelfcheckReprobe(t *testing.T) {
 	if n != 1 {
 		t.Errorf("capability_probe ran %d times, want exactly 1 (shared across sections)", n)
 	}
+
+	// 只读探针写出的 JSON，能力未知、缺失和明确不支持应有不同的自检结果。
+	shaping := func(raw string) *scReport {
+		sys := newFakeSys("/data/local/hnc")
+		sys.now = time.Unix(1700000010, 0)
+		sys.files["/proc/modules"] = "sch_cake 32768 1 - Live 0x0000000000000000\n"
+		sys.files[sys.h("run", "capabilities.json")] = raw
+		return runSelfcheckDefs(sys.scEnv(), scOptions{}, []scSectionDef{{"shaping", "限速能力", scSectionShaping}})
+	}
+	t.Run("temporaryConflict", func(t *testing.T) {
+		// 与 test_v5201_capability_probe.sh 的临时网卡重名场景对应。
+		r := shaping(`{"schema":2,"generated_at":1700000000,"probe_complete":false,"probe_reason":"temporary_error",
+			"tc_binary_ok":true,"dummy_create":false,"tc_htb":null,"uplink_supported":null,
+			"uplink_mode":"unknown","downlink_mode":"unknown","tc_cake":null,"tc_fq_codel":null}`)
+		cp := expectStatus(t, r, "shaping", "cap_probe", scWarn)
+		mustContain(t, "partial", cp.Detail, "未完成")
+		mustContain(t, "retry", cp.Fix, "重新探测")
+		expectStatus(t, r, "shaping", "tc_binary", scOK)
+		for _, id := range []string{"uplink_mode", "downlink_mode"} {
+			it := expectStatus(t, r, "shaping", id, scInfo)
+			if it.Value != "unknown" || strings.Contains(it.Fix, "机型限制") {
+				t.Errorf("%s must remain unknown: %+v", id, it)
+			}
+		}
+		// 能看到模块，不能据此认定该队列已通过 tc 验证。
+		mustContain(t, "module", expectStatus(t, r, "shaping", "tc_cake", scOK).Detail, "模块已加载")
+		mustContain(t, "queue", expectStatus(t, r, "shaping", "low_latency", scInfo).Value, "未知")
+	})
+	t.Run("oldQueueSelection", func(t *testing.T) {
+		for _, state := range []string{"pending", "timeout", "failed"} {
+			r := shaping(fmt.Sprintf(`{"generated_at":1700000000,"qdisc_probe":%q,"qdisc_lowlat_chosen":"cake"}`, state))
+			it := findItem(t, r, "shaping", "low_latency")
+			if it.Status == scOK || it.Value == "cake" {
+				t.Errorf("old queue reused during %s: %+v", state, it)
+			}
+		}
+	})
+	t.Run("missingFields", func(t *testing.T) {
+		r := shaping(`{"generated_at":1700000000}`)
+		for _, id := range []string{"uplink_mode", "downlink_mode", "tc_binary"} {
+			it := expectStatus(t, r, "shaping", id, scInfo)
+			mustContain(t, id, it.Detail, "未报告")
+		}
+	})
+	t.Run("failedRefreshKeepsCache", func(t *testing.T) {
+		sys := newFakeSys("/data/local/hnc")
+		sys.now = time.Unix(1700000010, 0)
+		sys.files[sys.h("run", "capabilities.json")] = `{"generated_at":1700000000,"tc_htb":true,"downlink_mode":"htb"}`
+		sys.files[sys.h("bin", "capability_probe.sh")] = "#!/system/bin/sh"
+		// 假系统没有对应的命令输出，执行返回错误且缓存不变。
+		r := runSelfcheckDefs(sys.scEnv(), scOptions{Reprobe: true}, []scSectionDef{{"shaping", "限速能力", scSectionShaping}})
+		cp := expectStatus(t, r, "shaping", "cap_probe", scWarn)
+		mustContain(t, "cache", cp.Detail, "已保存")
+		expectStatus(t, r, "shaping", "downlink_mode", scOK)
+	})
+	t.Run("partialProbeRetainsEvidence", func(t *testing.T) {
+		r := shaping(`{"generated_at":1700000000,"probe_complete":false,"probe_reason":"permissions",
+			"tc_binary_ok":true,"tc_htb":true,"uplink_supported":null,"uplink_police_supported":true,
+			"uplink_mode":"police","downlink_mode":"htb"}`)
+		mustContain(t, "permission", expectStatus(t, r, "shaping", "cap_probe", scWarn).Detail, "权限")
+		expectStatus(t, r, "shaping", "downlink_mode", scOK)
+		up := expectStatus(t, r, "shaping", "uplink_mode", scWarn)
+		if up.Value != "police" || strings.Contains(up.Fix, "机型限制") {
+			t.Errorf("police fallback is not proof of missing IFB: %+v", up)
+		}
+	})
+	t.Run("unsupported", func(t *testing.T) {
+		r := shaping(`{"generated_at":1700000000,"probe_complete":true,"tc_binary_ok":true,
+			"tc_htb":false,"tc_tbf_supported":false,"uplink_mode":"unsupported","downlink_mode":"unsupported"}`)
+		for _, id := range []string{"uplink_mode", "downlink_mode"} {
+			it := expectStatus(t, r, "shaping", id, scFail)
+			if it.Value != "unsupported" || strings.Contains(it.Fix, "只能限下行") {
+				t.Errorf("unsupported in both directions: %+v", it)
+			}
+		}
+	})
+	t.Run("tbfIsNotAnInstalledShaper", func(t *testing.T) {
+		r := shaping(`{"generated_at":1700000000,"probe_complete":true,"tc_binary_ok":true,
+			"tc_htb":false,"tc_tbf_supported":true,"downlink_mode":"tbf_global","probe_iface_qdisc":"mq"}`)
+		expectStatus(t, r, "shaping", "tc_htb", scFail)
+		down := expectStatus(t, r, "shaping", "downlink_mode", scWarn)
+		mustContain(t, "global shaper", down.Detail, "HTB")
+		mustContain(t, "current queue", down.Detail, "mq")
+		if down.Value != "tbf_global" || strings.Contains(down.Detail, "只能整体限速") {
+			t.Errorf("TBF probe must not promise global shaping: %+v", down)
+		}
+	})
 }
 
 func TestSelfcheckBadClock(t *testing.T) {
@@ -719,6 +806,20 @@ func TestSelfcheckStatusClassification(t *testing.T) {
 	}
 	if st, _ := scResolveFeature(f, nil, nil, nil, nil); st != "unknown" {
 		t.Errorf("no info → unknown, got %s", st)
+	}
+	// qdisc_caps.sh 会先记已加载的模块，再记录真正的 tc 操作结果。
+	qd, _ := scParseQdiscCaps(map[string]any{"tried": []any{
+		map[string]any{"name": "cake", "method": "proc_modules", "ok": true},
+		map[string]any{"name": "cake", "method": "tc_probe", "ok": false},
+		map[string]any{"name": "sfq", "method": "tc_probe", "ok": false},
+		map[string]any{"name": "sfq", "method": "modprobe", "ok": true},
+	}})
+	if ok, tried := qd["cake"]; !tried || ok || !qd["sfq"] {
+		t.Errorf("loaded module cannot override the actual probe: %+v", qd)
+	}
+	cake := scFeature{CapKeys: []string{"tc_cake"}, Mods: []string{"sch_cake"}, Qdisc: "cake"}
+	if st, _ := scResolveFeature(cake, nil, qd, nil, map[string]bool{"sch_cake": true}); st != "no" {
+		t.Errorf("failed cake probe masked by module presence: %s", st)
 	}
 	r := &scReport{Sections: []scSection{{Items: []scItem{{Status: scOK}, {Status: scWarn}, {Status: scFail}, {Status: scInfo}, {Status: scOK}}}}}
 	if s := scSummarize(r.Sections); s != (scSummary{OK: 2, Warn: 1, Fail: 1, Info: 1}) {
