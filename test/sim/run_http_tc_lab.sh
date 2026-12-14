@@ -90,6 +90,36 @@ done
 export HNC_HTTP_LAB=1
 case "${HNC_EXPRESS_LAB:-}" in
     '') /lab.test -test.v -test.run '^TestHTTPTCKernel$' -test.timeout 7m ;;
+    ipv6)
+        # 仅修改本次来宾 tmpfs 的副本。首次异步补装与独立写者争用，不能依赖它完成上行。
+        ip -6 neigh replace 2001:db8:1::5 lladdr 02:5a:00:00:00:05 nud permanent dev wlan2
+        mv "$HNC_DIR/bin/v6_sync.sh" "$HNC_DIR/bin/v6_sync.real"
+        cat >"$HNC_DIR/bin/v6_sync.sh" <<'BUSY'
+#!/bin/sh
+real=$HNC_DIR/bin/v6_sync.real
+if [ "$1" = sync_macs ] && [ "$2" = 02:5a:00:00:00:05 ] && mkdir "$HNC_DIR/run/ipv6_busy" 2>/dev/null; then
+    . "$HNC_DIR/bin/tc_ownership.sh"
+    tc_lock_enter ipv6_lab || exit 81
+    trap 'tc_lock_release' EXIT
+    ( unset HNC_TC_LOCK_HELD; exec sh "$real" "$@" )
+    rc=$?
+    tc_lock_verify && tc_lock_release || exit 82
+    trap - EXIT
+    echo "$rc" >"$HNC_DIR/run/ipv6_busy/rc"
+    exit "$rc"
+fi
+exec sh "$real" "$@"
+BUSY
+        chmod 0755 "$HNC_DIR/bin/v6_sync.sh"
+        /lab.test -test.v -test.run '^TestLimitIPv6Upload620$' -test.timeout 4m | tee /tmp/ipv6-lab.log
+        grep -q '^--- PASS: TestLimitIPv6Upload620 (' /tmp/ipv6-lab.log
+        if [[ -d $HNC_DIR/run/ipv6_busy ]]; then
+            grep -qx 12 "$HNC_DIR/run/ipv6_busy/rc"
+            echo 'IPV6_ASYNC_CONTENTION=12'
+        fi
+        sh "$HNC_DIR/bin/iptables_manager.sh" cleanup wlan2
+        sh "$HNC_DIR/bin/iptables_manager.sh" cleanup wlan2
+        ;;
     voice)
         # 使用单独的干净来宾，等待真实采样窗口与完整的 60 秒冷却。
         /lab.test -test.v -test.run '^TestExpressAutoKernel620$' -test.timeout 3m | tee /tmp/express-lab.log
