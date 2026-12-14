@@ -216,3 +216,123 @@ func TestDelayProbeFirstMarkBudget620(t *testing.T) {
 		t.Fatal("不足以执行队列命令时不应先建标记", r)
 	}
 }
+
+// 真正的分配脚本、编号槽和 JSON 写入。仅防火墙拒绝、地址和内核由夹具提供。
+// 回滚前即使打标失败也要重读设备状态，不能把后来接管的编号一起清空。
+func TestDelayScriptFirstMark620(t *testing.T) {
+	for _, kind := range []string{"undo", "unmark-failed", "handoff", "receipt-lost"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := delayHTTPEnv(t)
+			writeFileT(t, filepath.Join(dir, "run", "native_dp.disabled"), "1")
+			writeFileT(t, filepath.Join(dir, "data", "rules.json"), `{"version":1,"devices":{"`+delayTestMAC+`":{"ip":"192.168.43.5"}},"blacklist":[],"whitelist":[]}`)
+			for _, name := range []string{"apply_device_rule.sh", "tc_restore_plan.sh", "hnc_json", "json_set.sh", "json_set_batch.sh"} {
+				b, err := os.ReadFile(filepath.Join("..", "..", "bin", name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeStub(t, dir, name, string(b))
+			}
+			writeStub(t, dir, "iptables_manager.sh", `
+echo "$1 $3 $4" >> "$HNC_DIR/run/calls.log"
+case "$1" in
+    mark)
+        if [ "`+kind+`" = handoff ]; then
+            sh "$HNC_DIR/bin/json_set.sh" device "$3" app_qos true || exit 44
+        fi
+        exit 1;;
+    unmark) [ "`+kind+`" != unmark-failed ];;
+    *) exit 2;;
+esac
+`)
+			if kind == "receipt-lost" {
+				script := filepath.Join(dir, "bin", "apply_device_rule.sh")
+				if err := os.Rename(script, script+".inner"); err != nil {
+					t.Fatal(err)
+				}
+				writeStub(t, dir, "apply_device_rule.sh", `sh "$HNC_DIR/bin/apply_device_rule.sh.inner" "$@" >/dev/null
+exit 124
+`)
+			}
+			r := actionDelaySet(dir, delayParams(delayTestMAC))
+			calls := aqCalls(t, dir)
+			dm, ok, err := rulesStore.limitDeviceAndSlot(dir, delayTestMAC)
+			if r.OK || r.Error != "mid assign failed" || err != nil || !ok || !strings.HasPrefix(calls, "mark "+delayTestMAC+" 6\n") {
+				t.Fatalf("未复现脚本首次打标失败 %+v, slot=%v err=%v calls=%q", r, dm, err, calls)
+			}
+			mid := anyToRuleInt(dm["mark_id"])
+			_, pendingErr := os.Lstat(filepath.Join(dir, "run", "tc_restore_pending"))
+			undo := strings.Count(calls, "\nunmark "+delayTestMAC+" 6\n")
+			if kind == "undo" {
+				if undo != 1 || mid != 0 || r.Steps["rollback"] != actionStepCompensated || !os.IsNotExist(pendingErr) {
+					t.Fatalf("失败应回收本次编号 %+v slot=%v calls=%q pending=%v", r, dm, calls, pendingErr)
+				}
+			} else if mid != 6 || pendingErr != nil || r.Status != actionStatusPartial ||
+				r.Steps["rollback"] != actionStepFailed || (undo == 1) != (kind == "unmark-failed") ||
+				(kind == "handoff" && !anyToRuleBool(dm["app_qos"])) {
+				t.Fatalf("归属或回收未核实，应保留编号并提示待恢复 %+v slot=%v calls=%q pending=%v", r, dm, calls, pendingErr)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "run", "tc.log")); !os.IsNotExist(err) {
+				t.Fatal("打标失败不应更改队列", err)
+			}
+		})
+	}
+}
+
+// 撤销最后一条设备策略时，脚本通道必须把策略和编号一起写盘。
+// 防火墙与队列为临时替身，批量提交和配置读回使用实际脚本。
+func TestDelayScriptClearLastPolicy620(t *testing.T) {
+	for _, action := range []string{"delay_clear", "rule_sqm"} {
+		for _, step := range []string{"commit", "no-write", "concurrent-write"} {
+			t.Run(action+"/"+step, func(t *testing.T) {
+				fields, key := `"delay_enabled":true,"delay_ms":20`, "delay_enabled"
+				if action == "rule_sqm" {
+					fields, key = `"sqm_enabled":true`, "sqm_enabled"
+				}
+				dir := delayTestEnv(t, fields, `case "$1" in
+    remove) echo LIMIT_VERIFY=verified ;;
+    set_sqm) echo SQM_APPLY_MODE="$4"; if [ "$4" = on ]; then echo SQM_QDISC=fq; echo SQM_QDISC_UP=fq; fi ;;
+    set_delay) echo DELAY_APPLY_MODE=full; echo DELAY_VERIFY=verified ;;
+    *) exit 1 ;;
+esac`)
+				for _, name := range []string{"hnc_json", "json_guard.sh", "json_set.sh", "json_set_batch.sh"} {
+					b, err := os.ReadFile(filepath.Join("..", "..", "bin", name))
+					if err != nil {
+						t.Fatal(err)
+					}
+					writeStub(t, dir, name, string(b))
+				}
+				if step == "no-write" {
+					writeStub(t, dir, "json_set_batch.sh", "exit 0\n")
+				} else if step == "concurrent-write" {
+					file := filepath.Join(dir, "bin", "json_set_batch.sh")
+					if err := os.Rename(file, file+".inner"); err != nil {
+						t.Fatal(err)
+					}
+					writeStub(t, dir, "json_set_batch.sh", `
+sh "$HNC_DIR/bin/json_set.sh" device "$2" app_qos true || exit 44
+exec sh "$HNC_DIR/bin/json_set_batch.sh.inner" "$@"
+`)
+				}
+				var r actionResp
+				if action == "rule_sqm" {
+					r = actionDeviceSQMSet(dir, map[string]string{"mac": delayTestMAC, "enabled": "false"})
+				} else {
+					r = actionDelayClear(dir, map[string]string{"mac": delayTestMAC})
+				}
+				root, err := readControlRules(dir, nil)
+				dm, _, slotErr := inspectDeviceSlots(root, delayTestMAC)
+				if err != nil || slotErr != nil || dm == nil || !strings.Contains(aqCalls(t, dir), "iptables unmark") {
+					t.Fatalf("未执行末次撤销 err=%v slot=%v %+v calls=%q", err, slotErr, r, aqCalls(t, dir))
+				}
+				if step == "commit" {
+					if !r.OK || anyToRuleString(dm["mark_id"]) != "0" || anyToRuleString(dm[key]) != "false" {
+						t.Fatalf("编号和策略必须同时释放 %+v %+v", r, dm)
+					}
+				} else if r.OK || !anyToRuleBool(dm[key]) || anyToRuleInt(dm["mark_id"]) != 5 ||
+					step == "concurrent-write" && !anyToRuleBool(dm["app_qos"]) {
+					t.Fatalf("未写入或发生争用时不能误报成功或覆盖状态 %+v %+v", r, dm)
+				}
+			})
+		}
+	}
+}

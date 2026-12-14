@@ -162,6 +162,14 @@ func isRulesBackup(name string) bool {
 // 访问策略与设置页读取同一版本且绝不触发自动修复。读取请求不能
 // 把损坏的现状悄悄替换成旧缓存，尤其是曾经关闭鉴权的配置。
 func readControlRules(dir string, before os.FileInfo) (map[string]any, error) {
+	b, err := readControlRulesBytes(dir, before)
+	if err != nil {
+		return nil, err
+	}
+	return decodeControlRules(b)
+}
+
+func readControlRulesBytes(dir string, before os.FileInfo) ([]byte, error) {
 	if err := checkConfigWriteTarget(dir); err != nil {
 		return nil, err
 	}
@@ -186,7 +194,7 @@ func readControlRules(dir string, before os.FileInfo) (map[string]any, error) {
 		}
 		return nil, err
 	}
-	return decodeControlRules(b)
+	return b, nil
 }
 
 func decodeControlRules(b []byte) (map[string]any, error) {

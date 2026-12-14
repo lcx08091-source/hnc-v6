@@ -1,12 +1,14 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -229,9 +231,28 @@ func (d *delayChange) allocate(nextSeconds int) actionResp {
 		if rc == 14 {
 			return changed
 		}
-		mid, valid := atoiClamp(strings.TrimSpace(out), 1, 99)
+		out = strings.TrimSpace(out)
+		mid, valid := atoiClamp(out, 1, 99)
 		if rc != 0 || !valid {
-			return actionResp{Error: "mid assign failed", Detail: strings.TrimSpace(out)}
+			r := actionResp{Error: "mid assign failed", Detail: out}
+			// 只有脚本确认本次创建且打标失败，才可尝试撤回；releaseNew
+			// 仍会核验接口、规则和其他使用者。普通错误正文不能证明归属。
+			if n, ok := atoiClamp(strings.TrimPrefix(out, "new_mark_failed="), 1, 99); rc == 15 && ok && out == "new_mark_failed="+strconv.Itoa(n) {
+				d.mid, d.newMID = n, true
+				r.Detail = "首次分配设备编号后打标失败。"
+				return d.releaseNew(r, false)
+			}
+			// 命令可能在写盘后被中断。未知的编号只能留给后续恢复。
+			dm, _, err := rulesStore.limitDeviceAndSlot(d.dir, d.mac)
+			if err != nil || anyToRuleInt(dm["mark_id"]) != 0 {
+				r.Detail += " 设备编号归属未核实，未尝试删除。"
+				if err := markLimitRepair(d.dir); err != nil {
+					log.Printf("打标恢复标志写入失败: %v", err)
+					r.Detail += " 无法记录待同步状态，请手动核验队列。"
+				}
+				return r.withStatus(actionStatusPartial).withStep("rollback", actionStepFailed)
+			}
+			return r
 		}
 		d.mid, d.newMID = mid, true
 		return actionResp{}
@@ -296,11 +317,58 @@ func (d *delayChange) ownerCurrent() bool {
 
 func (d *delayChange) ownsMark(unmark bool) bool {
 	root, err := readControlRules(d.dir, nil)
-	if err != nil || !ruleSnapshotAvailable(root) || (unmark && rmacBlacklistedMACSet(root)[d.mac]) {
+	return err == nil && d.ownsMarkIn(root, unmark)
+}
+
+func (d *delayChange) ownsMarkIn(root map[string]any, unmark bool) bool {
+	if !ruleSnapshotAvailable(root) || (unmark && rmacBlacklistedMACSet(root)[d.mac]) {
 		return false
 	}
 	dm, _, err := inspectDeviceSlots(root, d.mac)
 	return err == nil && dm != nil && d.mid > 0 && d.stillOwns(dm)
+}
+
+// 普通脚本写入只接受 1..99。撤销最后一个策略需要同时清零编号，
+// 在脚本持有 JSON 锁后再核对原始文件摘要和唯一持有者，防止检查与写入之间换主。
+func (d *delayChange) releaseScriptFields(fields map[string]any) error {
+	b, err := readControlRulesBytes(d.dir, nil)
+	if err != nil {
+		return err
+	}
+	root, err := decodeControlRules(b)
+	if err != nil || !d.ownsMarkIn(root, true) || anyToRuleString(fields["mark_id"]) != "0" {
+		return errors.New("设备标记已变化")
+	}
+	args := []string{"release-device", d.mac, d.midString(), fmt.Sprintf("%x", sha256.Sum256(b)), "mark_id", "0"}
+	var keys []string
+	for k := range fields {
+		if k != "mark_id" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		args = append(args, k, anyToRuleString(fields[k]))
+	}
+	rc, out := runBin(d.dir, "json_set_batch.sh", args...)
+	rulesStore.Invalidate(d.dir)
+	if rc != 0 {
+		return fmt.Errorf("设备编号释放失败 (rc=%d): %s", rc, strings.TrimSpace(out))
+	}
+	after, err := readControlRules(d.dir, nil)
+	if err != nil || !ruleSnapshotAvailable(after) || !d.sameGeneration() {
+		return errors.New("无法核实设备编号释放")
+	}
+	dm, _, err := inspectDeviceSlots(after, d.mac)
+	if err != nil || dm == nil {
+		return errors.New("设备编号归属不明确")
+	}
+	for k, v := range fields {
+		if anyToRuleString(dm[k]) != anyToRuleString(v) {
+			return fmt.Errorf("设备字段 %s 写后核验失败", k)
+		}
+	}
+	return nil
 }
 
 func (d *delayChange) writeFields(fields map[string]interface{}) error {
@@ -309,11 +377,14 @@ func (d *delayChange) writeFields(fields map[string]interface{}) error {
 		if _, err := os.Stat(filepath.Join(d.dir, "bin", "json_set_batch.sh")); err != nil {
 			return err
 		}
+		if d.unmarked {
+			return d.releaseScriptFields(fields)
+		}
 		dm, _, err := rulesStore.limitDeviceAndSlot(d.dir, d.mac)
 		if err != nil {
 			return err
 		}
-		if !d.stillOwns(dm) || d.unmarked && !d.ownsMark(true) {
+		if !d.stillOwns(dm) {
 			return errors.New("设备配置已变化")
 		}
 		return rulesStore.SetDeviceBatch(d.dir, d.mac, fields)

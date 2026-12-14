@@ -35,5 +35,45 @@ NOTE2=$(sh "$DIR/bin/hnc_json" get-device "$RULES" "$MAC" note)
 DN2=$(sh "$DIR/bin/hnc_json" get-device "$RULES" "$MAC" down_mbps)
 [ "$NOTE2" = '"x\ny"' ] || { echo "[FAIL] newline value not stored as JSON \\n: $NOTE2" >&2; exit 1; }
 [ "$DN2" = "2" ] || { echo "[FAIL] down_mbps misaligned: $DN2" >&2; exit 1; }
+# 普通分配不能清零。释放要求 MAC、旧编号、目标文档摘要三者一致。
+release_snapshot() {
+    sum=$(sha256sum "$RULES") || exit 1
+    printf '%s\n' "$sum" | cut -d' ' -f1
+}
+reject_release() {
+    cp "$RULES" "$DIR/before"
+    if sh "$DIR/bin/json_set_batch.sh" "$@" >"$DIR/reject" 2>&1; then
+        echo "[FAIL] unexpected successful release: $1" >&2
+        exit 1
+    fi
+    cmp "$RULES" "$DIR/before" || exit 1
+}
+other=aa:bb:cc:dd:ee:02
+cat > "$RULES" <<'JSON'
+{"devices":{"AA:BB:CC:DD:EE:FF":{"mark_id":6,"delay_ms":25,"custom":{"mark_id":6}},"aa:bb:cc:dd:ee:02":{"mark_id":9}}}
+JSON
+rev=$(release_snapshot)
+reject_release device "$MAC" delay_ms 0 mark_id 0
+reject_release release-device "$MAC" 7 "$rev" mark_id 0
+reject_release release-device "$other" 6 "$rev" mark_id 0
+reject_release release-device "$MAC" 6 "$rev" mark_id 0 mark_id 8
+reject_release release-device "$MAC" 6 "$rev" mark_id 9
+reject_release release-device "$MAC" 6 "$rev" delay_ms 0
+reject_release release-device aa:bb:cc:dd:ee:99 6 "$rev" mark_id 0
+sh "$DIR/bin/json_set_batch.sh" device "$MAC" delay_ms 33
+reject_release release-device "$MAC" 6 "$rev" mark_id 0 delay_ms 0
+rev=$(release_snapshot)
+sh "$DIR/bin/json_set_batch.sh" release-device "$MAC" 6 "$rev" mark_id 0 delay_ms 0
+[ "$(sh "$HNC_JSON" get-device "$RULES" "$MAC" mark_id)" = 0 ]
+[ "$(sh "$HNC_JSON" get-device "$RULES" "$MAC" delay_ms)" = 0 ]
+[ "$(sh "$HNC_JSON" get-device "$RULES" "$other" mark_id)" = 9 ]
+grep -Fq '"custom":{"mark_id":6}' "$RULES"
+reject_release release-device "$MAC" 6 "$(release_snapshot)" mark_id 0
+cat > "$RULES" <<'JSON'
+{"devices":{"aa:bb:cc:dd:ee:ff":{"mark_id":6},"aa:bb:cc:dd:ee:02":{"mark_id":6}}}
+JSON
+reject_release release-device "$MAC" 6 "$(release_snapshot)" mark_id 0
+[ ! -e "$DIR/run/json.lock" ]
+echo "guarded release: OK"
 rm -rf "$DIR"
 echo "test_json_set_batch_atomic_hnc_json: OK"

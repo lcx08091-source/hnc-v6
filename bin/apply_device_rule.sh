@@ -638,8 +638,15 @@ case "$CMD" in
         sh "$JSON_SET" device "$MAC" last_seen_persist "$(now_ts)" >> "$LOG" 2>&1 || log "WARN: failed to update last_seen_persist for $MAC"
         gate_unlock
         log "alloc_mid mac=$MAC ip=${IP:-(v6-only)} mid=$MID"
-        sh "$IPT" mark "${IP:--}" "$MAC" "$MID" >> "$LOG" 2>&1 \
-            || emit_err "iptables mark failed (mid=$MID)"
+        if ! sh "$IPT" mark "${IP:--}" "$MAC" "$MID" >> "$LOG" 2>&1; then
+            if [ "$fresh" = 1 ]; then
+                # 只向首次分配的调用方报告已写入的编号。回收前仍须复核归属。
+                log "ERROR: iptables mark failed (new mid=$MID)"
+                echo "new_mark_failed=$MID"
+                exit 15
+            fi
+            emit_err "iptables mark failed (mid=$MID)"
+        fi
         echo "$MID"
         ;;
 
