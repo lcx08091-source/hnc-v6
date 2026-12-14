@@ -105,6 +105,19 @@ func TestRunCapture_ColdStartStandbyMillisecondWakeAndBandSwitch(t *testing.T) {
 	}
 }
 
+// 超时必须报错，但超时本身不代表采集已退出。收到退出结果后才能关闭依赖、恢复全局替身。
+// 真正卡死时由 go test 的包级超时保留所有协程的调用栈。
+func waitCaptureExit(t *testing.T, done <-chan error, limit time.Duration, message string) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(limit):
+		t.Error(message)
+		return <-done
+	}
+}
+
 func checkColdBandSwitch(t *testing.T, useWatch, sendSignal bool) {
 	oldOpen := openCaptureFn
 	oldNets := ifaceNetsFn
@@ -203,13 +216,8 @@ func checkColdBandSwitch(t *testing.T, useWatch, sendSignal bool) {
 	// 即使后面的断言失败，也先等待采集退出，再关闭依赖、恢复全局替身。
 	defer func() {
 		cancel()
-		select {
-		case err := <-doneCh:
-			if err != nil {
-				t.Errorf("runCapture returned unexpected error: %v", err)
-			}
-		case <-time.After(time.Second):
-			t.Error("runCapture did not exit cleanly on cancel")
+		if err := waitCaptureExit(t, doneCh, time.Second, "runCapture did not exit cleanly on cancel"); err != nil {
+			t.Errorf("runCapture returned unexpected error: %v", err)
 		}
 	}()
 

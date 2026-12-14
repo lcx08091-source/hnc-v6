@@ -144,13 +144,8 @@ func startManualAP(t *testing.T, active bool) *manualAP {
 	}()
 	t.Cleanup(func() {
 		cancel()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Error(err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Error("capture shutdown timeout")
+		if err := waitCaptureExit(t, done, 2*time.Second, "capture shutdown timeout"); err != nil {
+			t.Error(err)
 		}
 		m.retire()
 		if a.opens.Load() != a.closed.Load() || a.readers.Load() != 0 || a.maxReaders.Load() > 1 {
