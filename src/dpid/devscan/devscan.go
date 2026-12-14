@@ -458,11 +458,16 @@ func (t *Table) claimIPLocked(mac, ip string, e neigh.Entry, seen, now time.Time
 		if !exists && d.IP != ip {
 			continue
 		}
-		if exists && !prev.lastEvent.After(now) {
-			if !seen.After(prev.lastEvent) || e.State&(nudDelay|nudProbe) != 0 {
+		confirmed := prev.lastEvent
+		if !exists {
+			// 空快照会回收候选，但在展示行自然离线前，重复的旧快照仍然不是转让证据。
+			confirmed = d.lastSeenTime()
+		}
+		if !confirmed.After(now) {
+			if !seen.After(confirmed) || e.State&(nudDelay|nudProbe) != 0 {
 				return false
 			}
-			if e.HasCacheInfo && !now.Add(-e.ConfirmedAgo).After(prev.lastEvent) {
+			if e.HasCacheInfo && !now.Add(-e.ConfirmedAgo).After(confirmed) {
 				return false
 			}
 			if !dump && !e.HasCacheInfo && e.State&nudReachable == 0 {
@@ -475,13 +480,17 @@ func (t *Table) claimIPLocked(mac, ip string, e neigh.Entry, seen, now time.Time
 		} else {
 			// 保留 MAC 和最后活动时间直到自然离线，但不能重复计算新设备的流量。
 			delete(t.cands, m)
-			d.IP = ""
-			d.bindingEpoch++
-			d.resolveRetryIP = ""
-			d.resolveRetries = 0
+			d.clearAddress()
 		}
 	}
 	return true
+}
+
+func (d *device) clearAddress() {
+	d.IP = ""
+	d.bindingEpoch++
+	d.resolveRetryIP = ""
+	d.resolveRetries = 0
 }
 
 // hostnameSrcRank 主机名来源优先级(数值越高越可信), 用于重解析防降级。
@@ -728,6 +737,14 @@ func (t *Table) FullSync(es []neigh.Entry, now time.Time) bool {
 				}
 			}
 		}
+		// 有多个持有者与单纯未出现不同。备用地址已在上面重选，剩余冲突
+		// 地址不得继续发布到 devices.json / devices.flat，也不能用于归属统计。
+		for _, d := range t.devs {
+			if owner, ok := owners[d.IP]; ok && owner == "" {
+				d.clearAddress()
+				changed = true
+			}
+		}
 	}
 	return changed
 }
@@ -770,7 +787,7 @@ func (t *Table) PendingResolution(now time.Time) (Resolution, bool) {
 	quiet := t.Quiet != nil && t.Quiet()
 	var job Resolution
 	for m, d := range t.devs {
-		if _, present := t.cands[m][d.IP]; !present || !d.isPending() {
+		if _, present := t.cands[m][d.IP]; !present || !d.isPending() || now.Sub(d.lastSeenTime()) > OfflineThreshold {
 			continue
 		}
 		if quiet && d.initialResolved && !d.reResolveForce {
@@ -791,11 +808,17 @@ func (t *Table) PendingResolution(now time.Time) (Resolution, bool) {
 // HasPending 表里是否还有 pending 设备(还没解析出名字的)。
 // v5.32 T4: 写者主循环用它判断「有待解析的名字」→ 保持 200ms 快拍。
 func (t *Table) HasPending() bool {
+	return t.HasPendingAt(time.Time{})
+}
+
+// HasPendingAt 与派发使用相同的离线阈值，等待下一次清扫时不必维持快拍。
+// 零值时间仅查询是否挂起，保留 HasPending 的语义。
+func (t *Table) HasPendingAt(now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	quiet := t.Quiet != nil && t.Quiet()
 	for m, d := range t.devs {
-		if _, present := t.cands[m][d.IP]; !present || !d.isPending() {
+		if _, present := t.cands[m][d.IP]; !present || !d.isPending() || now.Sub(d.lastSeenTime()) > OfflineThreshold {
 			continue
 		}
 		if quiet && d.initialResolved && !d.reResolveForce {
@@ -814,7 +837,7 @@ func (t *Table) CommitResolution(job Resolution, hostname, src string, now time.
 	d := t.devs[job.MAC]
 	_, present := t.cands[job.MAC][job.IP]
 	if !present || d == nil || d != job.entry || d.IP != job.IP || d.bindingEpoch != job.epoch ||
-		!d.isPending() || d.pendingSince != job.since {
+		!d.isPending() || d.pendingSince != job.since || now.Sub(d.lastSeenTime()) > OfflineThreshold {
 		return false, false
 	}
 	return d.applyResolutionLocked(hostname, src, now)

@@ -287,3 +287,67 @@ func TestResolution620ConflictingSnapshot(t *testing.T) {
 		}
 	}
 }
+
+func TestResolution620PreviouslyKnownAddress(t *testing.T) {
+	const ip = "192.168.43.101"
+	a := ev(7, macA, ip, nudReachable, false)
+	b := ev(7, macB, ip, nudReachable, false)
+	for _, recycled := range []bool{false, true} {
+		tb := newTestTable()
+		tb.Apply(a, t0)
+		if recycled {
+			tb.FullSync(nil, t0.Add(time.Second))
+		}
+		changed := tb.FullSync([]neigh.Entry{b, a}, t0.Add(2*time.Second))
+		if !changed || tb.Count() != 1 || tb.HasPending() || len(tb.SnapshotMACIP()) != 0 || len(tb.RenderFlat()) != 0 || jsonRender(t, tb)[macA].IP != "" {
+			t.Errorf("已有行遇到歧义应保留设备、撤销地址并触发重新发布 recycled=%v changed=%v addresses=%v", recycled, changed, tb.SnapshotMACIP())
+		}
+		if !tb.FullSync([]neigh.Entry{b}, t0.Add(3*time.Second)) || tb.SnapshotMACIP()[macB] != ip {
+			t.Fatal("后续有效快照没有恢复")
+		}
+	}
+	for _, state := range []uint16{nudProbe, nudDelay, nudStale, nudReachable} {
+		tb := newTestTable()
+		tb.Apply(a, t0)
+		old := b
+		old.State = state
+		old.HasCacheInfo = true
+		for i := 1; i <= 3; i++ {
+			at := time.Duration(i) * time.Second
+			old.ConfirmedAgo = at + time.Second
+			tb.FullSync([]neigh.Entry{old}, t0.Add(at))
+			if tb.SnapshotMACIP()[macB] != "" {
+				t.Errorf("旧快照重复 %d 次后抢回地址 state=%d", i, state)
+				break
+			}
+		}
+		if !tb.FullSync([]neigh.Entry{b}, t0.Add(4*time.Second)) || tb.SnapshotMACIP()[macB] != ip {
+			t.Fatal("确认的地址转让没有生效")
+		}
+	}
+}
+
+func TestResolution620ExpiresWhileWaiting(t *testing.T) {
+	tb := newTestTable()
+	e := ev(7, macA, "192.168.43.111", nudReachable, false)
+	e.HasCacheInfo = true
+	e.ConfirmedAgo = OfflineThreshold - time.Second
+	e.UpdatedAgo = e.ConfirmedAgo
+	if !tb.Apply(e, t0) {
+		t.Fatal("有效的旧确认被拒绝")
+	}
+	job, ok := tb.PendingResolution(t0.Add(time.Second))
+	if !ok {
+		t.Fatal("离线阈值边界应仍可派发")
+	}
+	late := t0.Add(2 * time.Second)
+	if !tb.HasPendingAt(t0.Add(time.Second)) || tb.HasPendingAt(late) {
+		t.Error("快拍判断和离线窗口不一致")
+	}
+	if _, ok := tb.PendingResolution(late); ok {
+		t.Error("下一次清扫前仍向离线设备派发查询")
+	}
+	if changed, accepted := tb.CommitResolution(job, "Old-Tablet", "mdns", late); changed || accepted {
+		t.Error("已离线设备接收了迟到的名字")
+	}
+}

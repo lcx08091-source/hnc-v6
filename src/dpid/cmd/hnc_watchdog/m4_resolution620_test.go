@@ -84,3 +84,37 @@ func TestM4Resolution620SwitchWhileWaiting(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestM4Resolution620ManualWinsDuringLookup(t *testing.T) {
+	m4TestEnv(t)
+	const mac, ip = "02:5a:00:00:01:02", "192.168.43.102"
+	const user, auto = "主人的平板", "Slow-Tablet"
+	r := newStubM4Runner("wlan2")
+	r.table.Quiet = func() bool { return false }
+	r.hooks.Fast, r.hooks.Full = nil, nil
+	// 模拟用户在慢速 DHCP 查询进行中保存备注名。
+	r.resolver.RunDumpsys = func() ([]byte, error) {
+		if err := os.WriteFile(m4NamesPath, []byte(`{"`+mac+`":"`+user+`"}`), 0600); err != nil {
+			t.Error(err)
+		}
+		return []byte("x " + mac + " hostname: " + auto + "\n"), nil
+	}
+	r.resolver.RunMDNS = func(string) ([]byte, error) { return nil, nil }
+	r.applyHooks()
+	r.start()
+	defer stopRunner(t, r)
+	if !r.table.Apply(neigh.Entry{MAC: mac, IP: net.ParseIP(ip), IfIndex: 7, State: 2}, time.Now()) {
+		t.Fatal("未添加设备")
+	}
+	until := time.Now().Add(8 * time.Second)
+	for r.table.HasPending() && time.Now().Before(until) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	table := r.table.RenderJSON(nil, nil)
+	if r.table.HasPending() || !bytes.Contains(table, []byte(user)) || bytes.Contains(table, []byte(auto)) {
+		t.Errorf("延迟结果覆盖手动命名 %s", table)
+	}
+	if b, err := os.ReadFile(m4CachePath); !os.IsNotExist(err) && (err != nil || bytes.Contains(b, []byte(auto))) {
+		t.Errorf("过时的名字写入缓存 %s %v", b, err)
+	}
+}

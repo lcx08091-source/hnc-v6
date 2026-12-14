@@ -670,7 +670,7 @@ func (r *m4GoRunner) run() {
 		inFlightMu.Lock()
 		n := len(inFlight)
 		inFlightMu.Unlock()
-		want := m4NextTickMS((dirty && writeRetry.at.IsZero()) || needResync, r.table.HasPending(), n > 0)
+		want := m4NextTickMS((dirty && writeRetry.at.IsZero()) || needResync, r.table.HasPendingAt(time.Now()), n > 0)
 		if want == period || (onlyFaster && want > period) {
 			return
 		}
@@ -889,6 +889,12 @@ func (r *m4GoRunner) run() {
 							hn, src := r.table.Full(mac, ip)
 							if r.stopCtx != nil && r.stopCtx.Err() != nil && r.hooks.Full == nil {
 								return
+							}
+							// 慢查询期间用户可能刚保存了备注，不要用旧结果改回去或写入缓存。
+							if r.hooks.Full == nil && r.resolver != nil && src != "manual" {
+								if name, ok := devname.LookupManual(mac, r.resolver.NamesPath); ok {
+									hn, src = name, "manual"
+								}
 							}
 							changed, accepted := r.table.CommitResolution(job, hn, src, time.Now())
 							if !accepted {
