@@ -19,6 +19,27 @@ const (
 	delayBudgetExhausted = "本次操作剩余时间不足，未启动下一步队列变更。请刷新核对。"
 )
 
+// 仅供交互式主命令使用。额外时间由本轮剩余预算提供，不能挤占锁等待、
+// 回收及至少一次补偿的窗口。后台重放、嵌套恢复和补偿仍用各自固定上限。
+func (d *delayChange) queueActionBudget(base, ceiling int, unmark bool) int {
+	if d.commandDeadline.IsZero() {
+		return base
+	}
+	const pollSeconds = int((dpTCLockMaxRounds*dpLockPollInterval + time.Second - 1) / time.Second)
+	reserve := delayCommandSeconds + 2 // 恢复旧叶或移除新类及脚本回收
+	if unmark {
+		reserve += execTimeoutSec + 2 // 还需撤销防火墙标记
+	}
+	left := int(time.Until(d.commandDeadline)/time.Second) - pollSeconds - 2 - reserve
+	// 不降低既有单步下限，runTCWithin 在取锁前后均检查是否仍可启动。
+	return min(ceiling, max(base, left))
+}
+
+// 最后一个策略的清除需要核验两侧类、队列和过滤器均已撤销。
+func (d *delayChange) removeLastQueue() (int, string) {
+	return d.runTCWithin(d.queueActionBudget(delayCommandSeconds, delayClearSeconds, true), "remove")
+}
+
 // 交互式双向 netem 涉及多次队列、过滤器和归属回读。让 HTTPD 持有同一把
 // 跨进程锁并只借给本次受控子进程。命令超时或被取消时，先终止进程组并
 // 等待回收，再按原目录与 owner 释放。不会缩短其他 TC 写入者的回收宽限。

@@ -184,7 +184,13 @@ func actionDelaySet(hncDir string, p map[string]string) actionResp {
 	// 双向 netem 要读回两侧队列，纯 IPv6 还需同步过滤器。
 	// 新标记和预设 SQM 涉及额外的恢复步骤，缩短首次命令，预留后续时间。
 	budget := delaySetSeconds
-	if d.newMID || (!d.old.active() && anyToRuleBool(d.before["sqm_enabled"])) {
+	switch {
+	case d.repairedMID:
+		// 中断遗留的裸编号可能要首次建双向类、IPv4 和 IPv6 过滤器。
+		budget = d.queueActionBudget(delaySetSeconds, 60, false)
+	case d.newMID:
+		budget = d.queueActionBudget(delayClearSeconds, delaySetSeconds, true)
+	case !d.old.active() && anyToRuleBool(d.before["sqm_enabled"]):
 		budget = delayClearSeconds
 	}
 	rc, out := d.apply(t, budget)
@@ -259,7 +265,7 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 			}
 		}
 	} else {
-		rc, out := d.runTC("remove")
+		rc, out := d.removeLastQueue()
 		if rc != 0 {
 			if rc == 11 || rc == 12 || rc == 13 {
 				return d.failTC("netem clear failed", rc, out)
@@ -295,7 +301,7 @@ func actionDelayClear(hncDir string, p map[string]string) actionResp {
 		sqm.Detail = "弱网模拟已清除。" + sqm.Detail
 		return sqm
 	}
-	return actionResp{OK: true, Status: actionStatusApplied, Detail: "delay cleared"}
+	return d.releaseResult(actionResp{OK: true, Status: actionStatusApplied, Detail: "delay cleared"})
 }
 
 // ────────────────────────────────────────────────────────────────

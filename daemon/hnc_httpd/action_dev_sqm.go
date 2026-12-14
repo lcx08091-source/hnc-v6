@@ -55,7 +55,9 @@ func actionDeviceSQMSet(hncDir string, p map[string]string) actionResp {
 			return r
 		}
 	}
-	r = d.applySQM(enabled)
+	// 先按本次是否可能需要移除队列、撤销编号，保留对应恢复时间。
+	last := !enabled && anyToRuleBool(d.before["sqm_enabled"]) && !anyToRuleBool(d.before["limit_enabled"])
+	r = d.applySQMWithin(enabled, d.queueActionBudget(delayCommandSeconds, 40, last || d.newMID))
 	if !r.OK {
 		if r.Status == actionStatusPartial {
 			return d.compensateSQM(r)
@@ -67,9 +69,8 @@ func actionDeviceSQMSet(hncDir string, p map[string]string) actionResp {
 	}
 
 	// 最后一个设备策略撤销时同时撤销 HTB 和 MARK。已设限速或黑名单时必须保留。
-	if !enabled && anyToRuleBool(d.before["sqm_enabled"]) && !anyToRuleBool(d.before["limit_enabled"]) &&
-		!rulesStore.IsBlacklisted(hncDir, d.mac) {
-		if rc, out := d.runTC("remove"); rc != 0 {
+	if last && !rulesStore.IsBlacklisted(hncDir, d.mac) {
+		if rc, out := d.removeLastQueue(); rc != 0 {
 			return d.compensateSQM(delayTCFailure("sqm clear failed", rc, out))
 		} else if !delayRateCleared(out, false) {
 			return d.compensateSQM(actionResp{Error: "sqm clear failed", Detail: "设备队列移除结果未经核实，保留设备标记。"})
@@ -85,15 +86,19 @@ func actionDeviceSQMSet(hncDir string, p map[string]string) actionResp {
 	if enabled || d.unmarked {
 		notifyOffloadLimit(hncDir, d.mac, enabled)
 	}
-	return r
+	return d.releaseResult(r)
 }
 
 func (d *delayChange) applySQM(enabled bool) actionResp {
+	return d.applySQMWithin(enabled, delayCommandSeconds)
+}
+
+func (d *delayChange) applySQMWithin(enabled bool, budget int) actionResp {
 	want := "off"
 	if enabled {
 		want = "on"
 	}
-	rc, out := d.runTC("set_sqm", want)
+	rc, out := d.runTCWithin(budget, "set_sqm", want)
 	switch rc {
 	case 0:
 	case 11, 12:
@@ -133,6 +138,9 @@ func (d *delayChange) applySQM(enabled bool) actionResp {
 }
 
 func (d *delayChange) compensateSQM(r actionResp) actionResp {
+	if d.releaseUncertain {
+		return d.pending(r)
+	}
 	if d.newMID {
 		return d.releaseNew(r, true)
 	}

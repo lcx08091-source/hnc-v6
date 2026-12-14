@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,18 +18,19 @@ import (
 // HTTP 写操作已在 actionMu 内串行化。执行命令时另持 tc_action.lock。
 // 应用成功到持久化之间不长持文件锁，所以提交和补偿前均复核设备归属。
 type delayChange struct {
-	dir, iface, mac, ip   string
-	mid                   int
-	newMID, unmarked      bool
-	before                map[string]interface{}
-	owners                appOwners
-	old                   delayTarget
-	oldMode               string
-	stateFile             os.FileInfo
-	stateIface, plannedIP string
-	ifindex               int
-	commandDeadline       time.Time
-	restoreIPv6           *nativeIPv6Leaf
+	dir, iface, mac, ip                 string
+	mid                                 int
+	newMID, repairedMID, unmarked       bool
+	releaseByReadback, releaseUncertain bool
+	before                              map[string]interface{}
+	owners                              appOwners
+	old                                 delayTarget
+	oldMode                             string
+	stateFile                           os.FileInfo
+	stateIface, plannedIP               string
+	ifindex                             int
+	commandDeadline                     time.Time
+	restoreIPv6                         *nativeIPv6Leaf
 }
 
 // 交互请求从取得 actionMu 开始预算。120 秒响应中，锁等待至多 12 秒，
@@ -287,6 +289,7 @@ func (d *delayChange) repairUnusedMark(nextSeconds int) actionResp {
 		err = d.iptablesBefore("mark", nextSeconds)
 	}
 	if err == nil && available() {
+		d.repairedMID = true
 		return actionResp{}
 	}
 	r := actionResp{Error: "mid assign failed", Status: actionStatusPartial, Detail: "旧设备编号的打标结果或归属尚未确认，未更新队列。"}
@@ -420,6 +423,90 @@ func (d *delayChange) ownsMarkIn(root map[string]any, unmark bool) bool {
 	return err == nil && dm != nil && d.mid > 0 && d.stillOwns(dm)
 }
 
+// 交互式批量提交可能包含 7 个字段、同步文件和清理备份。96 秒以内
+// 留 1 秒处理结果，末尾 12 秒供进程回收、锁内读回和 IPC 通知（2+3+5+2）。
+func (d *delayChange) batchSeconds(base int) int {
+	if d.commandDeadline.IsZero() {
+		return base
+	}
+	available := int(time.Until(d.commandDeadline)/time.Second) - 1
+	if available < base {
+		return 0
+	}
+	return min(24, available)
+}
+
+func (d *delayChange) runBatch(args []string) (int, string) {
+	const script = "json_set_batch.sh"
+	parent, done := httpCommands.acquire()
+	defer done()
+	seconds, limit := scriptExecutionLimits(script, args...)
+	seconds = d.batchSeconds(seconds)
+	if seconds == 0 || parent.Err() != nil {
+		return 125, "提交前操作已取消或超时"
+	}
+	return runBinWithLimits(parent, d.dir, script, args, seconds, limit)
+}
+
+// release-device 在原子替换后仍须清理，期间丢失回执不能再发一次删除。
+// 只在取得跨进程写锁后比对完整快照。锁内不调用会修复配置的规则存储。
+func (d *delayChange) confirmRelease(before, fields map[string]any, timedOut bool) error {
+	if timedOut {
+		// 不能据可能尚未提交的快照重放旧策略，先取得与写入端相同的锁。
+		d.releaseUncertain = true
+		unlock, err := acquireCrossProcJSONLock(d.dir)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+	after, err := readControlRules(d.dir, nil)
+	if err != nil || !ruleSnapshotAvailable(after) || !d.sameGeneration() {
+		return errors.New("无法核实设备编号释放")
+	}
+	dm, used, err := inspectDeviceSlots(after, d.mac)
+	if err != nil || dm == nil || rmacBlacklistedMACSet(after)[d.mac] {
+		return errors.New("设备编号归属不明确")
+	}
+	owners, err := readAppOwners(d.dir)
+	if err != nil || owners.holds(d.iface, d.mac, d.mid, dm) || !d.sameGeneration() {
+		d.releaseUncertain = true
+		return errors.New("设备编号释放时应用或接口归属已变化")
+	}
+	if timedOut && reflect.DeepEqual(before, after) && d.stillOwns(dm) {
+		// 原样未提交，调用方可以按原策略走补偿。
+		d.releaseUncertain = false
+		return errors.New("释放命令未提交")
+	}
+	if used[d.mid] || owners.needsMark(d.mac, d.mid, dm) {
+		return errors.New("设备编号归属不明确")
+	}
+	// before 由本次读取的字节单独解码，未与缓存共享。
+	expected, _, err := inspectDeviceSlots(before, d.mac)
+	if err != nil || expected == nil {
+		return errors.New("原设备编号归属不明确")
+	}
+	for k, v := range fields {
+		expected[k] = coerceAutoString(anyToRuleString(v))
+		if !reflect.DeepEqual(dm[k], expected[k]) {
+			return fmt.Errorf("设备字段 %s 写后核验失败", k)
+		}
+	}
+	if timedOut && (!reflect.DeepEqual(before, after) || !d.sameGeneration()) {
+		return errors.New("设备编号释放后规则或归属已变化")
+	}
+	d.releaseUncertain = false
+	return nil
+}
+
+func (d *delayChange) releaseResult(r actionResp) actionResp {
+	if d.releaseByReadback && r.OK {
+		r.Detail = "写入命令超时，已核实设备编号和策略均已释放。"
+		return r.withStep("readback", actionStepVerified)
+	}
+	return r
+}
+
 // 普通脚本写入只接受 1..99。撤销最后一个策略需要同时清零编号，
 // 在脚本持有 JSON 锁后再核对原始文件摘要和唯一持有者，防止检查与写入之间换主。
 func (d *delayChange) releaseScriptFields(fields map[string]any) error {
@@ -430,6 +517,10 @@ func (d *delayChange) releaseScriptFields(fields map[string]any) error {
 	root, err := decodeControlRules(b)
 	if err != nil || !d.ownsMarkIn(root, true) || anyToRuleString(fields["mark_id"]) != "0" {
 		return errors.New("设备标记已变化")
+	}
+	if deviceHasApplicationOwner(d.dir, d.iface, d.mac, d.mid, d.before) {
+		d.releaseUncertain = true
+		return errors.New("设备应用策略已变化，保留编号")
 	}
 	args := []string{"release-device", d.mac, d.midString(), fmt.Sprintf("%x", sha256.Sum256(b)), "mark_id", "0"}
 	var keys []string
@@ -442,23 +533,20 @@ func (d *delayChange) releaseScriptFields(fields map[string]any) error {
 	for _, k := range keys {
 		args = append(args, k, anyToRuleString(fields[k]))
 	}
-	rc, out := runBin(d.dir, "json_set_batch.sh", args...)
+	rc, out := d.runBatch(args)
 	rulesStore.Invalidate(d.dir)
-	if rc != 0 {
+	if rc != 0 && rc != 124 {
 		return fmt.Errorf("设备编号释放失败 (rc=%d): %s", rc, strings.TrimSpace(out))
 	}
-	after, err := readControlRules(d.dir, nil)
-	if err != nil || !ruleSnapshotAvailable(after) || !d.sameGeneration() {
-		return errors.New("无法核实设备编号释放")
-	}
-	dm, _, err := inspectDeviceSlots(after, d.mac)
-	if err != nil || dm == nil {
-		return errors.New("设备编号归属不明确")
-	}
-	for k, v := range fields {
-		if anyToRuleString(dm[k]) != anyToRuleString(v) {
-			return fmt.Errorf("设备字段 %s 写后核验失败", k)
+	if err := d.confirmRelease(root, fields, rc == 124); err != nil {
+		if rc == 124 {
+			return fmt.Errorf("设备编号释放超时，读回失败: %w", err)
 		}
+		return err
+	}
+	if rc == 124 {
+		d.releaseByReadback = true
+		log.Printf("设备编号释放命令超时，完整配置读回已确认")
 	}
 	return nil
 }
@@ -479,12 +567,16 @@ func (d *delayChange) writeFields(fields map[string]interface{}) error {
 		if !d.stillOwns(dm) {
 			return errors.New("设备配置已变化")
 		}
-		return rulesStore.SetDeviceBatch(d.dir, d.mac, fields)
+		return rulesStore.setDeviceBatch(d.dir, d.mac, fields, d.runBatch)
 	}
 	return rulesStore.Mutate(d.dir, func(root map[string]interface{}) error {
 		dm, _, err := inspectDeviceSlots(root, d.mac)
 		if err != nil || !d.stillOwns(dm) || d.unmarked && rmacBlacklistedMACSet(root)[d.mac] {
 			return errors.New("设备配置已变化")
+		}
+		if d.unmarked && deviceHasApplicationOwner(d.dir, d.iface, d.mac, d.mid, dm) {
+			d.releaseUncertain = true
+			return errors.New("设备应用策略已变化，保留编号")
 		}
 		dm, _ = getOrEnsureDeviceEntryLocked(root, d.mac, true)
 		if dm == nil {
@@ -509,6 +601,17 @@ func (d *delayChange) save(t delayTarget, mode string) error {
 }
 
 func (d *delayChange) pending(r actionResp) actionResp {
+	if d.releaseUncertain {
+		// 释放方仍可能提交，不能以旧编号写本地标志、重打标或恢复队列。
+		r.OK = false
+		r.Detail += " 编号归属尚未确认，未按旧编号回放。"
+		r = r.withStatus(actionStatusPartial).withStep("rollback", actionStepFailed)
+		if err := markLimitRepair(d.dir); err != nil {
+			log.Printf("无法标记设备策略待同步: %v", err)
+			return r.withStep("repair", actionStepFailed)
+		}
+		return r.withStep("repair", actionStepPending)
+	}
 	if d.mid > 0 {
 		dm, ok, err := rulesStore.limitDeviceAndSlot(d.dir, d.mac)
 		if err != nil || !ok || !d.stillOwns(dm) {
@@ -580,6 +683,9 @@ func (d *delayChange) restoreBudget(needSQM bool) int {
 // 旧目标仍归本 MAC 时才回放。部分恢复和收据丢失保留待同步标志，
 // 无法证明写入前状态已复原时不向客户端宣称回滚成功。
 func (d *delayChange) compensate(r actionResp) actionResp {
+	if d.releaseUncertain {
+		return d.pending(r)
+	}
 	r.Status = actionStatusFailed
 	if d.newMID && !d.old.active() {
 		return d.releaseNew(r, true)

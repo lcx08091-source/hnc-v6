@@ -1290,6 +1290,11 @@ func (rs *rulesStoreEngine) SetDeviceField(hncDir, mac, field string, value inte
 
 // SetDeviceBatch 在一次原子落盘内更新指定设备的多个字段, 未知字段 100% 保留。
 func (rs *rulesStoreEngine) SetDeviceBatch(hncDir, mac string, fields map[string]interface{}) error {
+	return rs.setDeviceBatch(hncDir, mac, fields, nil)
+}
+
+// 交互设备动作可为自身的一次批量命令传入剩余预算，禁止退到逐字段写。
+func (rs *rulesStoreEngine) setDeviceBatch(hncDir, mac string, fields map[string]interface{}, batch func([]string) (int, string)) error {
 	mac = strings.ToLower(strings.TrimSpace(mac))
 	if !macRE.MatchString(mac) {
 		return fmt.Errorf("rulesStore.SetDeviceBatch: invalid mac %q", mac)
@@ -1303,17 +1308,21 @@ func (rs *rulesStoreEngine) SetDeviceBatch(hncDir, mac string, fields map[string
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		if _, err := os.Stat(filepath.Join(hncDir, "bin", "json_set_batch.sh")); err == nil {
+		if _, err := os.Stat(filepath.Join(hncDir, "bin", "json_set_batch.sh")); err == nil || batch != nil {
 			rs.stubDelegates.Add(1)
 			args := make([]string, 0, 2+len(keys)*2)
 			args = append(args, "device", mac)
 			for _, k := range keys {
 				args = append(args, k, anyToRuleString(fields[k]))
 			}
-			if rc, out := runBin(hncDir, "json_set_batch.sh", args...); rc != 0 {
+			if batch == nil {
+				batch = func(args []string) (int, string) { return runBin(hncDir, "json_set_batch.sh", args...) }
+			}
+			rc, out := batch(args)
+			rs.Invalidate(hncDir)
+			if rc != 0 {
 				return fmt.Errorf("json_set_batch.sh device %s rc=%d: %s", mac, rc, strings.TrimSpace(out))
 			}
-			rs.Invalidate(hncDir)
 			return nil
 		}
 		for _, k := range keys {
