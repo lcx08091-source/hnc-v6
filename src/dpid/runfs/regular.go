@@ -28,10 +28,42 @@ func ReadRegular(path string, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return readFull(path, st, limit)
+}
+
+func readFull(path string, st os.FileInfo, limit int64) ([]byte, error) {
 	if st.Size() > limit {
 		return nil, fmt.Errorf("regular file exceeds %d byte budget", limit)
 	}
 	return ReadRegularTail(path, st, limit)
+}
+
+var (
+	errChangedBefore = errors.New("regular file changed before read")
+	errChangedDuring = errors.New("regular file changed during read")
+)
+
+// ReadPublished 只供需要最新一版的读者使用。若写者在读取过程中原子发布了
+// 另一份独占普通文件，丢弃旧内容并完整核验新文件一次。认领、删除或恢复
+// 指定快照的调用方仍须使用 ReadRegular 或 ReadRegularTail。
+func ReadPublished(path string, limit int64) ([]byte, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	return readPublished(path, st, limit)
+}
+
+func readPublished(path string, st os.FileInfo, limit int64) ([]byte, error) {
+	b, err := readFull(path, st, limit)
+	if err != errChangedBefore && err != errChangedDuring {
+		return b, err
+	}
+	next, statErr := os.Lstat(path)
+	if statErr != nil || !ValidRegular(next) || os.SameFile(st, next) {
+		return nil, err
+	}
+	return readFull(path, next, limit)
 }
 
 // ReadRegularTail 读取已确认文件的末尾，调用方负责校验首行的边界。
@@ -49,15 +81,22 @@ func ReadRegularTail(path string, st os.FileInfo, limit int64) ([]byte, error) {
 	}
 	defer f.Close()
 	got, err := f.Stat()
-	if err != nil || !sameFile(st, got) {
-		return nil, errors.New("regular file changed before read")
+	if err != nil {
+		return nil, err
+	}
+	if !sameFile(st, got) {
+		return nil, errChangedBefore
 	}
 	b := make([]byte, n)
 	if _, err := f.ReadAt(b, st.Size()-n); err != nil {
 		return nil, err
 	}
-	if !StillSource(path, st) {
-		return nil, errors.New("regular file changed during read")
+	now, err := os.Lstat(path)
+	if err != nil {
+		return nil, fmt.Errorf("checking regular file after read: %w", err)
+	}
+	if !sameFile(st, now) {
+		return nil, errChangedDuring
 	}
 	return b, nil
 }

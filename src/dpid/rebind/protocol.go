@@ -116,7 +116,13 @@ func (r Runtime) read(name string, limit int64) ([]byte, error) {
 	if !r.dirOK() {
 		return nil, os.ErrInvalid
 	}
-	return runfs.ReadRegular(filepath.Join(r.RunDir, name), limit)
+	path := filepath.Join(r.RunDir, name)
+	// 上一次回执可能恰好被新回执替换，状态也会随采样更新。
+	// 只读取稳定的新快照，请求、进程和会话文件仍按单一快照处理。
+	if name == ackFile || name == "dpi_state.json" {
+		return runfs.ReadPublished(path, limit)
+	}
+	return runfs.ReadRegular(path, limit)
 }
 
 func (r Runtime) readJSON(name string, v any) error {
