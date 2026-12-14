@@ -200,11 +200,11 @@ func (r *appQosRules) plan(devs map[string]map[string]any, iface string, now int
 	return b.String(), len(ds), hasLocalIP
 }
 
-// app_qos.pending 在操作前写入，app_qos.sig 和 app_qos.state 也可能
-// 在中断后只剩一份。调度与空计划收尾必须依据同一组证据。
+// 中断后可能只剩一份记录。ip6 只提示仍需核验残留，不能决定是否关闭策略。
+// 调度与空计划收尾必须依据同一组证据。
 func appQosNeedsCleanup(runPath string) (bool, error) {
 	pending := false
-	for _, name := range []string{"app_qos.state", "app_qos.pending", "app_qos.sig"} {
+	for _, name := range []string{"app_qos.state", "app_qos.pending", "app_qos.sig", "app_qos.ip6"} {
 		st, err := os.Lstat(filepath.Join(runPath, name))
 		if os.IsNotExist(err) {
 			continue

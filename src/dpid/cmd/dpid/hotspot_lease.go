@@ -91,7 +91,11 @@ func (g *hotspotLease) notify() {
 	// 没有动态规则、目标或上次下发痕迹时，无需唤醒整个应用限速脚本。
 	if st, err := os.Lstat(filepath.Join(filepath.Dir(g.run), "data", "app_limits.flat")); os.IsNotExist(err) || err == nil && st.Size() == 0 {
 		needed := false
-		for _, name := range []string{"app_limits.targets", "app_limits.devs", "app_limits.tree", "app_limits.full_state.sig", "app_limits.applied.sig", "app_qos.plan", "app_qos.state", "app_qos.pending", "app_qos.sig"} {
+		for _, name := range []string{
+			"app_limits.targets", "app_limits.devs", "app_limits.tree",
+			"app_limits.full_state.sig", "app_limits.applied.sig", "app_limits.ip6",
+			"app_qos.plan", "app_qos.state", "app_qos.pending", "app_qos.sig", "app_qos.ip6",
+		} {
 			if _, err := os.Lstat(filepath.Join(g.run, name)); !os.IsNotExist(err) {
 				needed = true
 				break

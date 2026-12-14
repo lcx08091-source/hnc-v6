@@ -1656,6 +1656,7 @@ func appLimitHasWork(dataPath, runPath string) bool {
 		"app_limits.devs",
 		"app_limits.tree",
 		"app_limits.full_state.sig",
+		"app_limits.ip6",
 		"app_limits_inactive.marker",
 		"app_limit.dirty.processing",
 		"app_limit.dirty.applying",

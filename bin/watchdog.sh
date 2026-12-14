@@ -404,8 +404,8 @@ wd_has_apps() {
     local item
     [ -s "$HNC_DIR/data/app_limits.flat" ] && return 0
     for item in app_limit.dirty app_limit.dirty.processing app_limit.dirty.applying app_limits.devs app_limits.tree app_limits.targets \
-            app_limits.applied.sig app_limits.full_state.sig app_limits_inactive.marker \
-            app_qos.state app_qos.pending app_qos.sig; do
+            app_limits.applied.sig app_limits.full_state.sig app_limits_inactive.marker app_limits.ip6 \
+            app_qos.state app_qos.pending app_qos.sig app_qos.ip6; do
         [ ! -e "$RUN/$item" ] || return 0
     done
     [ -f "$HNC_DIR/data/rules.json" ] && [ ! -L "$HNC_DIR/data/rules.json" ] &&

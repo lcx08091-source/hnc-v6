@@ -34,6 +34,28 @@ EOF
 }
 run_cleanup() { sh "$HNC_DIR/bin/cleanup.sh" rules > "$HNC_DIR/answer" 2>&1; }
 
+test_start "清除规则：仅在双栈读回成功后撤下应用 IPv6 凭据"
+clean_fixture
+cl6="$HNC_DIR/run/app_limits.ip6"
+cq6="$HNC_DIR/run/app_qos.ip6"
+if (umask 077; echo 1 > "$cl6" && echo 1 > "$cq6") &&
+    touch "$HNC_DIR/deny" && ! run_cleanup &&
+    grep -qx 1 "$cl6" && grep -qx 1 "$cq6" &&
+    rm "$HNC_DIR/deny" && run_cleanup && grep -Fxq HNC_CLEANUP=verified "$HNC_DIR/answer" &&
+    [ ! -e "$cl6" ] && [ ! -e "$cq6" ]; then test_pass
+else test_fail "未完整读回前丢失凭据或完整清场后未退役"; fi
+mock_teardown
+
+test_start "清除规则：异常的应用 IPv6 凭据不能导致另一份凭据被提前丢弃"
+clean_fixture
+cl6="$HNC_DIR/run/app_limits.ip6"
+cq6="$HNC_DIR/run/app_qos.ip6"
+if (umask 077; echo 1 > "$cl6") && ln -s "$cl6" "$cq6" &&
+    ! run_cleanup && [ -L "$cq6" ] && grep -qx 1 "$cl6" &&
+    ! grep -q HNC_CLEANUP=verified "$HNC_DIR/answer"; then test_pass
+else test_fail "异常凭据被接受或清理误报"; fi
+mock_teardown
+
 test_start "清除规则拒绝把权限不足和删除后仍存在的跳转当成成功"
 clean_fixture
 touch "$HNC_DIR/deny" "$HNC_DIR/run/tc_limit_repair_1" "$HNC_DIR/run/tc_limit_repair_99" "$HNC_DIR/run/tc_limit_repair_02" "$HNC_DIR/run/tc_restore_pending.working"

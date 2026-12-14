@@ -390,7 +390,9 @@ EOF
 }
 for _cmd in iptables ip6tables; do
     if ! command -v "$_cmd" >/dev/null 2>&1; then
-        if [ "$_cmd" = ip6tables ] && [ ! -d /proc/sys/net/ipv6 ]; then continue; fi
+        if [ "$_cmd" = ip6tables ] && [ ! -d /proc/sys/net/ipv6 ] &&
+            [ ! -e "$RUN/app_limits.ip6" ] && [ ! -L "$RUN/app_limits.ip6" ] &&
+            [ ! -e "$RUN/app_qos.ip6" ] && [ ! -L "$RUN/app_qos.ip6" ]; then continue; fi
         cleanup_error "missing $_cmd"
         continue
     fi
@@ -400,6 +402,16 @@ for _cmd in iptables ip6tables; do
         _cleanup_ipt_table "$_cmd" "$_table" "$_wait"
     done
 done
+# 仅完整读回两族防火墙、仍持原锁时，才可撤下本次开机的应用 IPv6 凭据。
+# 部分失败时保留两份，不能因其它缓存签名已失效就跳过下一次核验。
+if [ "$cleanup_rc" = 0 ] && { [ -e "$RUN/app_limits.ip6" ] || [ -L "$RUN/app_limits.ip6" ] ||
+    [ -e "$RUN/app_qos.ip6" ] || [ -L "$RUN/app_qos.ip6" ]; }; then
+    [ -f "$HNC_DIR/bin/app_tree_ownership.sh" ] && [ ! -L "$HNC_DIR/bin/app_tree_ownership.sh" ] &&
+        . "$HNC_DIR/bin/app_tree_ownership.sh" &&
+        tc_app_ipv6_record_safe "$RUN/app_limits.ip6" && tc_app_ipv6_record_safe "$RUN/app_qos.ip6" &&
+        tc_lock_verify && rm -f "$RUN/app_limits.ip6" "$RUN/app_qos.ip6" ||
+        cleanup_error "cannot retire application IPv6 records"
+fi
 # 即使部分失败，原缓存签名也不能代表实际状态。
 rm -f "$RUN"/app_limits.*.sig "$RUN/app_limits_ipstats.flat" "$RUN/app_limits_inactive.marker" \
       "$RUN/app_qos.state" "$RUN/app_qos.sig" "$RUN/app_qos.plan" \

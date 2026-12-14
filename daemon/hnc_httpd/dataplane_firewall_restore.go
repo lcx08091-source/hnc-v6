@@ -15,6 +15,7 @@ type fwTableImage struct {
 	table    string
 	declared map[string]bool
 	rows     map[string][][]string
+	policies map[string]bool
 }
 
 func fwReadImage(bin, table string) (fwTableImage, error) {
@@ -28,7 +29,7 @@ func fwReadImage(bin, table string) (fwTableImage, error) {
 	return fwParseImage(table, raw)
 }
 func fwParseImage(table, raw string) (fwTableImage, error) {
-	t := fwTableImage{table, make(map[string]bool), make(map[string][][]string)}
+	t := fwTableImage{table: table, declared: make(map[string]bool), rows: make(map[string][][]string), policies: make(map[string]bool)}
 	if len(raw) > 16<<20 || strings.TrimSpace(raw) == "" {
 		return t, fmt.Errorf("%s 表为空或超限", table)
 	}
@@ -43,11 +44,12 @@ func fwParseImage(table, raw string) (fwTableImage, error) {
 		}
 		switch f[0] {
 		case "-P":
-			if len(f) != 3 {
-				return t, fmt.Errorf("%s 默认策略无效", table)
+			if len(f) != 3 || (f[2] != "ACCEPT" && f[2] != "DROP") || t.policies[f[1]] || t.declared[f[1]] {
+				return t, fmt.Errorf("%s 默认策略重复或无效", table)
 			}
+			t.policies[f[1]] = true
 		case "-N":
-			if len(f) != 2 || t.declared[f[1]] {
+			if len(f) != 2 || t.declared[f[1]] || t.policies[f[1]] {
 				return t, fmt.Errorf("%s 链重复或无效", table)
 			}
 			t.declared[f[1]] = true
@@ -327,6 +329,9 @@ func fwActiveAppParent(target string) string {
 }
 func (t fwTableImage) checkAppReferences() error {
 	for parent, rows := range t.rows {
+		if fwOwnedAppChain(t.table, parent) && !t.declared[parent] {
+			return fmt.Errorf("应用链 %s 缺失声明", parent)
+		}
 		for _, row := range rows {
 			name := fwJumpTarget(row)
 			if !fwOwnedAppChain(t.table, name) {
@@ -347,7 +352,7 @@ func (t fwTableImage) checkAppReferences() error {
 }
 
 // 只删除完整的、原本就由 HNC 创建的顶层挂点；遇到其他引用时在任何清理前退出。
-func (t fwTableImage) pruneAppChains(bin string, active bool) error {
+func (t fwTableImage) pruneAppChains(bin string, active bool, current func() bool) error {
 	if err := t.checkAppReferences(); err != nil {
 		return err
 	}
@@ -362,6 +367,9 @@ func (t fwTableImage) pruneAppChains(bin string, active bool) error {
 		for _, parent := range []string{"FORWARD", "POSTROUTING"} {
 			for _, row := range t.rows[parent] {
 				if fwExactHook(row, name) {
+					if current != nil && !current() {
+						return errAppFirewallChanged
+					}
 					if _, e := runIptWithWaitFallback(bin, "-t", t.table, "-D", parent, "-j", name); e != nil {
 						return fmt.Errorf("摘除 %s: %w", name, e)
 					}
@@ -371,6 +379,9 @@ func (t fwTableImage) pruneAppChains(bin string, active bool) error {
 	}
 	for _, op := range []string{"-F", "-X"} {
 		for _, name := range chains {
+			if current != nil && !current() {
+				return errAppFirewallChanged
+			}
 			if _, e := runIptWithWaitFallback(bin, "-t", t.table, op, name); e != nil {
 				return fmt.Errorf("%s %s: %w", op, name, e)
 			}
@@ -448,6 +459,10 @@ func (t fwTableImage) checkAppHooks(active bool) error {
 }
 
 func ensureAppLimitTopHooksOnBin(bin string) error {
+	return ensureAppLimitHooksLocked(bin, nil)
+}
+
+func ensureAppLimitHooksLocked(bin string, current func() bool) error {
 	for _, table := range []string{"mangle", "filter"} {
 		img, e := fwReadImage(bin, table)
 		if e != nil {
@@ -464,9 +479,15 @@ func ensureAppLimitTopHooksOnBin(bin string) error {
 				continue
 			}
 			for i := 0; i < p.count; i++ {
+				if current != nil && !current() {
+					return errAppFirewallChanged
+				}
 				if _, e := runIptWithWaitFallback(bin, "-t", table, "-D", p.parent, "-j", p.name); e != nil {
 					return e
 				}
+			}
+			if current != nil && !current() {
+				return errAppFirewallChanged
 			}
 			if _, e := runIptWithWaitFallback(bin, "-t", table, "-I", p.parent, strconv.Itoa(p.desired), "-j", p.name); e != nil {
 				return e
@@ -479,6 +500,8 @@ func ensureAppLimitTopHooksOnBin(bin string) error {
 type fwRestoreFamily struct {
 	bin, restore string
 	device, app  []byte
+	hadApp       bool
+	current      func() bool
 }
 
 func prepareFirewallFamilies(v4, v6, app4, app6 []byte, needV6 bool) ([]fwRestoreFamily, error) {
@@ -487,7 +510,7 @@ func prepareFirewallFamilies(v4, v6, app4, app6 []byte, needV6 bool) ([]fwRestor
 		if proto == "ip6tables" && !needV6 {
 			continue
 		}
-		f := fwRestoreFamily{v6ResolveRestoreBinFn(proto), v6ResolveRestoreBinFn(proto + "-restore"), v4, app4}
+		f := fwRestoreFamily{bin: v6ResolveRestoreBinFn(proto), restore: v6ResolveRestoreBinFn(proto + "-restore"), device: v4, app: app4}
 		if proto == "ip6tables" {
 			f.device, f.app = v6, app6
 		}
@@ -505,12 +528,23 @@ func prepareFirewallFamilies(v4, v6, app4, app6 []byte, needV6 bool) ([]fwRestor
 			if e != nil {
 				return nil, fmt.Errorf("%s 预检: %w", proto, e)
 			}
+			if proto == "ip6tables" {
+				for name := range img.declared {
+					if fwOwnedAppChain(table, name) {
+						f.hadApp = true
+						break
+					}
+				}
+			}
 		}
 		families = append(families, f)
 	}
 	return families, nil
 }
 func (f fwRestoreFamily) submit(p []byte) error {
+	if f.current != nil && !f.current() {
+		return errAppFirewallChanged
+	}
 	m, filter, _, e := pipeRestoreTablesIsolated(f.restore, p)
 	if e != nil || !m || !filter {
 		return fmt.Errorf("%s 提交不完整 (mangle=%t filter=%t): %v", f.restore, m, filter, e)
@@ -540,14 +574,14 @@ func (f fwRestoreFamily) apply() error {
 			e = img.verifyPayload(f.app)
 		}
 		if e == nil {
-			e = img.pruneAppChains(f.bin, active)
+			e = img.pruneAppChains(f.bin, active, f.current)
 		}
 		if e != nil {
 			return fmt.Errorf("%s %s: %w", f.bin, table, e)
 		}
 	}
 	if active {
-		if e := ensureAppLimitTopHooksOnBin(f.bin); e != nil {
+		if e := ensureAppLimitHooksLocked(f.bin, f.current); e != nil {
 			return e
 		}
 	}

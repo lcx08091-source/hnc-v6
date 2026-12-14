@@ -117,9 +117,7 @@ if [ -z "${HNC_IP6T:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && command -v ip6tables
     IP6T=$(_al_probe_wait_bin ip6tables)
 fi
 IPV6_OK=0
-if command -v "${IP6T%% *}" >/dev/null 2>&1 && $IP6T -t mangle -L -n >/dev/null 2>&1; then
-    IPV6_OK=1
-fi
+AL_V6_RECORD="$RUN/app_limits.ip6"
 
 command -v hnc_fwd_insert_pos >/dev/null 2>&1 || {
     hnc_fwd_insert_pos() {
@@ -216,7 +214,6 @@ resolve_restore_bin() {
 
 IPT_RESTORE_BIN=$(resolve_restore_bin "$IPT" "iptables-restore" "${HNC_IPT_RESTORE:-}" "${HNC_IPT:-}")
 IP6T_RESTORE_BIN=""
-[ "$IPV6_OK" = 1 ] && IP6T_RESTORE_BIN=$(resolve_restore_bin "$IP6T" "ip6tables-restore" "${HNC_IP6T_RESTORE:-}" "${HNC_IP6T:-}")
 
 run_restore_noflush() {
     local rbin=$1 batch=$2 _drop="${2}.drop" _rc=1 _rrc
@@ -701,7 +698,12 @@ al_before_write() {
         tc_app_snapshot_current "$AL_DEVS_FILE" "$AL_INPUT/app_limits.devs" &&
         tc_app_snapshot_current "$AL_TREE_FILE" "$AL_INPUT/app_limits.tree" &&
         tc_app_snapshot_current "$RUN/app_qos.state" "$AL_INPUT/app_qos.state" &&
-        tc_app_snapshot_current "$RUN/app_qos.pending" "$AL_INPUT/app_qos.pending"
+        tc_app_snapshot_current "$RUN/app_qos.pending" "$AL_INPUT/app_qos.pending" || return 1
+    if [ "$IPV6_OK" = 1 ]; then
+        tc_app_ipv6_note "$AL_V6_RECORD" || { AL_READ_OK=0; return 1; }
+        al_still_owned && al_session_current || return 1
+    fi
+    return 0
 }
 AL_INPUT=$(mktemp -d "$RUN/.al_input.XXXXXX") || exit 14
 tc_app_prepare_inputs "$AL_INPUT" &&
@@ -713,6 +715,16 @@ tc_app_prepare_inputs "$AL_INPUT" &&
     exit 14
 }
 LIMITS_FLAT="$AL_INPUT/limits"
+
+# 在读取邻居、重用签名或撤销任何一族之前，先确认本轮应处理的地址族。
+# 探测无法确认时仍走原错误收尾，保留旧签名并登记重试。
+if tc_app_ipv6_probe "$IP6T" "$AL_INPUT" "$AL_V6_RECORD" limits; then
+    IPV6_OK=1
+    IP6T_RESTORE_BIN=$(resolve_restore_bin "$IP6T" "ip6tables-restore" "${HNC_IP6T_RESTORE:-}" "${HNC_IP6T:-}")
+elif [ "$?" != 8 ]; then
+    log_error "IPv6 application firewall unavailable; preserving previous rules"
+    exit 14
+fi
 
 class_for_mid() { if [ "$1" = "1" ]; then echo 100; else printf '%d' "$1"; fi; }
 def_minor_for_mid() { printf '%x' $((0x9e00 + $1)); }
@@ -779,7 +791,7 @@ cleanup_ipt_app_limits() {
     if [ "$IPV6_OK" = 1 ]; then
         rows=$(app_family_rows "$IP6T") && [ -z "$rows" ] || return 1
     fi
-    return 0
+    tc_app_ipv6_clear "$AL_V6_RECORD"
 }
 
 cleanup_ipt_attempt() {

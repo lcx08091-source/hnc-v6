@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // 目标清单是跨入口的候选索引。它不提供修改内核的权限，操作前仍要核实
@@ -151,6 +152,167 @@ func updateAppRecord(dir, name string, data []byte) error {
 		return nil
 	}
 	return writeFileAtomicWithPerm(path, data, 0600)
+}
+
+// app_limits.ip6 与 Shell 共用，只表示本次开机可能留下了 IPv6 应用链。
+// 凭据不授予任何写权限，原有的锁、链名及引用检查仍然独立生效。
+const appLimitIPv6File = "app_limits.ip6"
+
+var errAppFirewallChanged = errors.New("应用限速恢复锁或 IPv6 清理凭据已变化")
+
+func readAppLimitIPv6(path string) (os.FileInfo, error) {
+	if err := backupDirCheck(filepath.Dir(path), false); err != nil {
+		return nil, err
+	}
+	st, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	valid := func(info os.FileInfo) bool {
+		sys, ok := info.Sys().(*syscall.Stat_t)
+		return ok && sys.Nlink == 1 && info.Mode() == 0600 && info.Size() == 2
+	}
+	if !valid(st) {
+		return nil, errors.New("应用限速 IPv6 清理凭据无效")
+	}
+	b, mode, err := readRegularSnapshot(path, st, 2)
+	if err != nil {
+		return nil, err
+	}
+	now, err := os.Lstat(path)
+	if err != nil || !os.SameFile(st, now) || !valid(now) || mode != 0600 || string(b) != "1\n" {
+		return nil, errAppFirewallChanged
+	}
+	return now, nil
+}
+
+type nativeAppIPv6 struct {
+	path, cleanupBin string
+	marker           os.FileInfo
+	keep             bool
+	locked           func() bool
+}
+
+func (a nativeAppIPv6) current() bool {
+	if !a.locked() {
+		return false
+	}
+	st, err := readAppLimitIPv6(a.path)
+	return err == nil && st != nil && os.SameFile(a.marker, st)
+}
+
+// 栈已关闭时不要求设备链存在，也不安装任何规则。没有有效的内置链策略行
+// 不能证明读到了整表，尤其不能把截断输出当成已经清空。
+func inactiveAppIPv6Image(bin, table string) (fwTableImage, error) {
+	img, err := fwReadImage(bin, table)
+	if err != nil {
+		return img, err
+	}
+	if !img.policies["FORWARD"] || (table == "mangle" && !img.policies["POSTROUTING"]) {
+		return img, fmt.Errorf("IPv6 应用限速 %s 表不完整", table)
+	}
+	for name := range img.policies {
+		if name != "FORWARD" && name != "INPUT" && name != "OUTPUT" && !(table == "mangle" && (name == "PREROUTING" || name == "POSTROUTING")) {
+			return img, fmt.Errorf("IPv6 应用限速 %s 内置链无效", table)
+		}
+	}
+	for name := range img.rows {
+		if !img.policies[name] && !img.declared[name] {
+			return img, fmt.Errorf("IPv6 应用限速 %s 链声明缺失", table)
+		}
+	}
+	return img, img.checkAppReferences()
+}
+
+// 全量恢复的协议族顺序是 IPv4、可选 IPv6。即使没有新应用策略，预检发现的
+// 旧版应用链也要在首次修改前登记，避免部分摘除后恰遇热点切回纯 IPv4。
+func beginNativeAppIPv6(dir string, families []fwRestoreFamily, locked func() bool) (nativeAppIPv6, error) {
+	a := nativeAppIPv6{path: filepath.Join(dir, "run", appLimitIPv6File), locked: locked}
+	if !locked() {
+		return a, errAppFirewallChanged
+	}
+	var err error
+	a.marker, err = readAppLimitIPv6(a.path)
+	if err != nil {
+		return a, err
+	}
+	switch len(families) {
+	case 2:
+		v6 := &families[1]
+		a.keep = len(v6.app) > 0
+		if a.marker == nil && (a.keep || v6.hadApp) {
+			if !locked() {
+				return a, errAppFirewallChanged
+			}
+			if err := writeFileAtomicWithPerm(a.path, []byte("1\n"), 0600); err != nil {
+				return a, err
+			}
+			a.marker, err = readAppLimitIPv6(a.path)
+			if err != nil {
+				return a, err
+			}
+			if a.marker == nil {
+				return a, errAppFirewallChanged
+			}
+		}
+		if a.marker != nil {
+			v6.current = a.current
+		}
+	case 1:
+		if a.marker == nil {
+			return a, nil
+		}
+		a.cleanupBin = v6ResolveRestoreBinFn("ip6tables")
+		if a.cleanupBin == "" {
+			return a, errors.New("IPv6 应用限速清理待核验，缺少 ip6tables")
+		}
+		// 先核对两表，再摘除确属 HNC 的应用入口和子链。绝不提交设备 payload。
+		var images []fwTableImage
+		for _, table := range []string{"mangle", "filter"} {
+			img, err := inactiveAppIPv6Image(a.cleanupBin, table)
+			if err != nil {
+				return a, err
+			}
+			images = append(images, img)
+		}
+		for _, img := range images {
+			if err := img.pruneAppChains(a.cleanupBin, false, a.current); err != nil {
+				return a, err
+			}
+		}
+	default:
+		return a, errors.New("应用限速恢复协议族不完整")
+	}
+	return a, nil
+}
+
+// 只在所有活动协议族 verify 之后调用。已停用协议族没有普通的 verify，
+// 仍须重新读取两表，证明应用链和挂点全部消失才能清除本次凭据。
+func (a nativeAppIPv6) finish() error {
+	if a.marker == nil {
+		return nil
+	}
+	if a.cleanupBin != "" {
+		for _, table := range []string{"mangle", "filter"} {
+			img, err := inactiveAppIPv6Image(a.cleanupBin, table)
+			if err != nil {
+				return err
+			}
+			if err := img.checkAppHooks(false); err != nil {
+				return err
+			}
+		}
+	}
+	if !a.current() {
+		return errAppFirewallChanged
+	}
+	if a.keep {
+		return nil
+	}
+	return os.Remove(a.path)
 }
 
 // 旧版原生恢复既可能没有 .devs，也可能早已切换了主口。仅在尚无目标清单

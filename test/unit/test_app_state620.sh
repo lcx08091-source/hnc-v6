@@ -26,14 +26,16 @@ app620_run() {
     shift
     app620_rc=0
     timeout 6 sh "$cmd" "$@" > "$HNC_DIR/app620.out" 2>&1 || app620_rc=$?
-    [ "$app620_rc" = 0 ]
+    # 子 shell 不能把变量传回调用方，退出状态也要保留原值。
+    return "$app620_rc"
 }
 
-app620_dualstack_fail() {
-    # 保留限速命令的实际退出码，避免误报后续 grep、cp 或 cmp 的结果。
+app620_limits_fail() {
+    # 仅当命令按预期返回时才报告随后的状态核对失败。
     case "$app620_rc" in
         124) test_fail "$1，限速命令超时（6 秒，rc=124）" ;;
-        *) test_fail "$1，限速命令 rc=$app620_rc" ;;
+        "$2") test_fail "$1，限速命令 rc=$app620_rc，$3" ;;
+        *) test_fail "$1，限速命令 rc=$app620_rc（预期 rc=$2）" ;;
     esac
 }
 
@@ -71,12 +73,12 @@ DENIED_IP
             grep -q 'class htb 1:9001 parent 1:5 ' "$ac" && [ ! -e "$ar/app_limit.dirty" ]; then
             mock_set_stdout ip "$v6row"
             if app620_run limits && grep -q '2408:8000::55' "$v6chain"; then test_pass
-            else app620_dualstack_fail "邻居恢复后未补回 IPv6 映射"; fi
-        else app620_dualstack_fail "空表未移除 IPv6 映射或误伤 IPv4 子树"; fi
+            else app620_limits_fail "双栈邻居恢复" 0 "未补回 IPv6 映射"; fi
+        else app620_limits_fail "双栈邻居空表" 0 "IPv6 映射、IPv4 子树或待恢复标记不符合预期"; fi
     else
-        app620_dualstack_fail "读取失败后未完整保留状态"
+        app620_limits_fail "双栈邻居读取失败的拒绝阶段" 14 "邻居查询记录或原状态核对失败"
     fi
-else app620_dualstack_fail "双栈应用限速初始化或基线备份失败"; fi
+else app620_limits_fail "双栈初始建树" 0 "未找到 IPv6 映射或基线备份失败"; fi
 mock_teardown
 
 # 先建立一棵真正可见的替身树，保留原叶子与规则签名。错配时不得按空配置拆树。
@@ -97,11 +99,14 @@ for fault in missing empty rate app owner corrupt; do
         esac
         if ! app620_run limits && app620_untouched && cmp -s "$ac" "$HNC_DIR/before" &&
             [ -s "$ar/app_limits.applied.sig" ] && [ -s "$ar/app_limits.tree" ] &&
-            [ -s "$ar/app_limits.devs" ] && [ -f "$ar/app_limit.dirty" ] &&
-            app620_rules && app620_run limits && [ ! -e "$ar/app_limit.dirty" ] &&
-            grep -q 'class htb 1:9001 parent 1:5 .*ceil 2000kbit' "$ac"; then test_pass
-        else test_fail "未保护旧限速或修复后未生效，rc=$app620_rc"; fi
-    else test_fail "未能建立初始单应用子树，rc=$app620_rc"; fi
+            [ -s "$ar/app_limits.devs" ] && [ -f "$ar/app_limit.dirty" ]; then
+            if ! app620_rules; then
+                test_fail "补齐测试输入失败，尚未执行恢复命令"
+            elif app620_run limits && [ ! -e "$ar/app_limit.dirty" ] &&
+                grep -q 'class htb 1:9001 parent 1:5 .*ceil 2000kbit' "$ac"; then test_pass
+            else app620_limits_fail "补齐输入后恢复" 0 "仍有待恢复标记或未恢复 2000kbit 限速"; fi
+        else app620_limits_fail "拒绝异常输入" 14 "旧策略或待恢复标记核对失败"; fi
+    else app620_limits_fail "单应用初始建树" 0 "未找到 1:5 下的 1:9001 子类"; fi
     mock_teardown
 done
 
@@ -298,21 +303,33 @@ printf '#' >> "$af"
 head -c "$((1048576 - n - 2))" /dev/zero | tr '\000' 'x' >> "$af"
 printf '\n' >> "$af"
 echo '203.0.113.5 user:test aa:bb:cc:dd:ee:05' > "$ar/ip_app_map.flat"
-if [ "$(stat -c %s "$af")" = 1048576 ] && app620_run limits &&
+if [ "$(stat -c %s "$af")" != 1048576 ]; then
+    test_fail "历史表大小不符，尚未执行限速命令"
+elif app620_run limits &&
     grep -q 'class htb 1:9001 parent 1:5 .*ceil 1kbit' "$ac" &&
     [ ! -e "$ar/app_limit.dirty" ]; then test_pass
-else test_fail "合法上界被误拒或设备槽未生效，rc=$app620_rc"; fi
+else app620_limits_fail "读取 1 MiB 历史表并建树" 0 "未找到 1kbit 子类或仍有待恢复标记"; fi
 mock_teardown
 
 test_start "应用状态发布不继承过宽的调用方文件权限"
 app620_seed
 app620_rules
-if (umask 000; app620_run limits) &&
-    [ "$(stat -c '%a' "$ar/app_limits.devs")" = 600 ] &&
-    [ "$(stat -c '%a' "$ar/app_limits.tree")" = 600 ] &&
-    [ "$(stat -c '%a' "$ar/app_limits_ipstats.flat")" = 600 ] &&
-    [ "$(stat -c '%a' "$ar/app_limits.applied.sig")" = 600 ]; then test_pass
-else test_fail "包含 IP 或 MAC 的文件授予了额外权限：$(stat -c '%a' "$ar/app_limits.devs" "$ar/app_limits.tree" "$ar/app_limits_ipstats.flat" "$ar/app_limits.applied.sig" | tr '\n' ' ')"; fi
+app620_rc=0
+(umask 000; app620_run limits) || app620_rc=$?
+app620_mode_error=
+if [ "$app620_rc" = 0 ]; then
+    for app620_file in app_limits.devs app_limits.tree app_limits_ipstats.flat app_limits.applied.sig; do
+        if app620_perm=$(stat -c '%a' "$ar/$app620_file" 2>/dev/null); then
+            [ "$app620_perm" = 600 ] && continue
+            app620_mode_error="$app620_file 权限为 $app620_perm，预期 600"
+        else
+            app620_mode_error="无法读取 $app620_file 的权限（stat rc=$?）"
+        fi
+        break
+    done
+fi
+if [ "$app620_rc" = 0 ] && [ -z "$app620_mode_error" ]; then test_pass
+else app620_limits_fail "umask 000 下发布应用状态" 0 "$app620_mode_error"; fi
 mock_teardown
 
 test_start "三档调度：计划读完前应用归属表被替换，不得按旧表撤销"
@@ -350,7 +367,7 @@ for fault in unreadable foreign leaf; do
     app620_seed
     app620_rules
     if ! app620_run limits || ! grep -q 'class htb 1:9001 parent 1:5 ' "$ac"; then
-        test_fail "未建立初始应用子树"
+        app620_limits_fail "单口撤销前初始建树" 0 "未找到 1:5 下的 1:9001 子类"
         mock_teardown
         continue
     fi
@@ -364,12 +381,12 @@ for fault in unreadable foreign leaf; do
     esac
     if app620_run limits || [ "$app620_rc" != 14 ] || ! cmp -s "$ar/app_limits.devs" "$HNC_DIR/old" ||
         [ ! -f "$ar/app_limit.dirty" ] || [ -e "$ar/tc_action.lock" ]; then
-        test_fail "异常被吞掉或丢失唯一设备凭据，rc=$app620_rc"
+        app620_limits_fail "单口撤销拒绝阶段" 14 "设备表、待恢复标记或操作锁核对失败"
         mock_teardown
         continue
     fi
     if [ "$fault" != leaf ] && ! app620_untouched; then
-        test_fail "内核类读取失败或归属不明时已改动流量入口"
+        app620_limits_fail "单口撤销拒绝阶段" 14 "内核写入记录、锁或临时目录核对失败"
         mock_teardown
         continue
     fi
@@ -383,11 +400,15 @@ for fault in unreadable foreign leaf; do
             sed -i '/1:9012 /d' "$ac" ;;
         leaf)
             ! grep -q 'class htb 1:9001 ' "$ac" && grep -qx 'DEV wlan2 5 5 -' "$ar/app_limits.tree" ;;
-    esac && rm -f "$HNC_DIR/app-tc.reject" &&
+    esac && rm -f "$HNC_DIR/app-tc.reject" || {
+        app620_limits_fail "单口撤销恢复前" 14 "未命中预设故障或未能解除故障"
+        mock_teardown
+        continue
+    }
     app620_run limits &&
     ! grep -Eq 'class htb 1:(9001|9e05) ' "$ac" && grep -q ' parent 1:5$' "$HNC_DIR/app-tc.leaves" &&
     [ ! -e "$ar/app_limits.devs" ] && [ ! -e "$ar/app_limits.tree" ] &&
     [ ! -e "$ar/app_limit.dirty" ] && [ ! -e "$ar/app_limits.applied.sig" ] &&
-    test_pass || test_fail "未命中预设故障或恢复后未完整撤销，rc=$app620_rc"
+    test_pass || app620_limits_fail "单口恢复后撤销" 0 "叶队列或应用状态清理结果不符合预期"
     mock_teardown
 done

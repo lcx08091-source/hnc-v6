@@ -513,8 +513,7 @@ build_dev() {
 
 IPT=${HNC_IPT:-"iptables -w 2"}
 IP6T=${HNC_IP6T:-"ip6tables -w 2"}
-IPV6_OK=0
-_IPV6_PROBED=0
+IPV6_OK=""
 IPT_RESTORE_BIN=""
 IP6T_RESTORE_BIN=""
 
@@ -559,8 +558,8 @@ _aq_probe_wait_bin() {
 }
 
 probe_ipv6() {
-    [ "$_IPV6_PROBED" = 1 ] && return 0
-    _IPV6_PROBED=1
+    local rc=0
+    tc_lock_verify || return 1
     if [ -z "${HNC_IPT:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && command -v iptables >/dev/null 2>&1; then
         IPT=$(_aq_probe_wait_bin iptables)
     fi
@@ -568,11 +567,14 @@ probe_ipv6() {
         IP6T=$(_aq_probe_wait_bin ip6tables)
     fi
     IPT_RESTORE_BIN=$(resolve_restore_bin "$IPT" "iptables-restore" "${HNC_IPT_RESTORE:-}" "${HNC_IPT:-}")
-    if command -v "${IP6T%% *}" >/dev/null 2>&1; then
-        $IP6T -t mangle -L -n >/dev/null 2>&1 || return 1
-        IPV6_OK=1
-        IP6T_RESTORE_BIN=$(resolve_restore_bin "$IP6T" "ip6tables-restore" "${HNC_IP6T_RESTORE:-}" "${HNC_IP6T:-}")
-    fi
+    tc_app_ipv6_probe "$IP6T" "$AQ_TMP" "$RUN/app_qos.ip6" mangle || rc=$?
+    case "$rc" in
+        0)
+            IPV6_OK=1
+            IP6T_RESTORE_BIN=$(resolve_restore_bin "$IP6T" "ip6tables-restore" "${HNC_IP6T_RESTORE:-}" "${HNC_IP6T:-}") ;;
+        8) IPV6_OK=0 ;;
+        *) log_error "IPv6 mangle state unavailable; preserving previous queues"; return 1 ;;
+    esac
     return 0
 }
 
@@ -698,8 +700,9 @@ aq_family_remove() {
 }
 
 ipt_remove() {
-    probe_ipv6 && aq_family_remove "$IPT" || return 1
-    [ "$IPV6_OK" != 1 ] || aq_family_remove "$IP6T"
+    [ -n "$IPV6_OK" ] && aq_family_remove "$IPT" || return 1
+    if [ "$IPV6_OK" = 1 ]; then aq_family_remove "$IP6T" || return 1; fi
+    tc_app_ipv6_clear "$RUN/app_qos.ip6"
 }
 
 # 只计数完整的无条件跳转。-L 显示同名 target 的规则可能还带接口或地址限制，
@@ -755,7 +758,7 @@ aq_reconcile_hooks() {
 }
 
 ipt_build() {
-    probe_ipv6 || return 1
+    [ -n "$IPV6_OK" ] || return 1
     local v4_batch="$AQ_TMP/v4" v6_batch="$AQ_TMP/v6" v6_neigh="" _n6_raw="" T batch rbin rows
     # 纯槽位计划不重建历史邻居地址，保留两族 MAC 与队列归属。
     if [ "$IPV6_OK" = 1 ] && [ -z "$AQ_SLOT_GEN" ]; then
@@ -1016,7 +1019,13 @@ aq_teardown() {
     cid=$(class_for_mid "$mid") || return 1
     rest=$(printf '%s\n' "$AQ_SAVED" | awk -v d="$dev" -v c="$cid" 'NF&&($1!=d||$2!=c)') || return 1
     pending=$(printf '%s\n' "$AQ_PENDING" | awk -v d="$dev" -v c="$cid" 'NF&&($1!=d||$2!=c)') || return 1
+    # 仅最后一个已登记设备需要全局退役。孤立的 IPv6 凭据不能授权清链。
+    if [ -n "$AQ_SAVED$AQ_PENDING" ] && [ -z "$rest$pending" ]; then
+        probe_ipv6 || return 1
+        [ "$IPV6_OK" != 1 ] || tc_app_ipv6_note "$RUN/app_qos.ip6" || return 1
+    fi
     aq_inputs_current && aq_retire "$dev" "$mid" && aq_inputs_current || return 1
+    if [ "$rest" = "$AQ_SAVED" ] && [ "$pending" = "$AQ_PENDING" ]; then return 0; fi
     if [ -z "$rest$pending" ]; then ipt_remove || return 1; fi
     aq_inputs_current && aq_save_rows "$STATE" "$rest" && aq_save_rows "$PENDING" "$pending" &&
         rm -f "$SIG"
@@ -1051,6 +1060,13 @@ $AQ_PENDING"
     if [ -f "$AQ_TMP/sig" ]; then oldsig=$(cat "$AQ_TMP/sig") || return 1; fi
     if [ -n "$desired" ]; then aq_check_clients || return 1; fi
     aq_inputs_current || return 1
+    if [ -n "$combined" ] && [ "$IPV6_OK" = 1 ]; then
+        # 在首个队列或状态变更前记录可能残留。记录失败不能走部分写入的失效逻辑。
+        tc_app_ipv6_note "$RUN/app_qos.ip6" || {
+            log_error "cannot save IPv6 recovery marker; preserving previous queues"
+            exit 14
+        }
+    fi
     if [ -n "$combined" ] && { [ "$AQ_SAVED" != "$desired" ] || [ -n "$AQ_PENDING" ]; }; then
         aq_save_rows "$PENDING" "$combined" &&
             printf '%s\n' "$combined" > "$AQ_TMP/app_qos.pending" && aq_inputs_current || return 1
@@ -1099,7 +1115,8 @@ case "${1:-}" in
     "")
         tc_regular_or_missing "$PLAN" || exit 14
         [ -s "$PLAN" ] || [ -e "$STATE" ] || [ -L "$STATE" ] || [ -e "$PENDING" ] ||
-            [ -L "$PENDING" ] || [ -e "$SIG" ] || [ -L "$SIG" ] || exit 0 ;;
+            [ -L "$PENDING" ] || [ -e "$SIG" ] || [ -L "$SIG" ] ||
+            [ -e "$RUN/app_qos.ip6" ] || [ -L "$RUN/app_qos.ip6" ] || exit 0 ;;
     *) exit 1 ;;
 esac
 
@@ -1141,6 +1158,8 @@ IFACE=$(awk '$1=="iface"{print $2;exit}' "$PLAN")
 if [ -n "$IFACE" ]; then
     tc_valid_iface "$IFACE" && AQ_IDX=$(tc_ifindex "$IFACE") || exit 14
 fi
+# 仅在持锁、计划有效时探测一次。结果不明时保留原签名、队列和待恢复记录。
+probe_ipv6 || exit 14
 aq_session_current || aq_drop_ips || exit 14
 if ! aq_sync; then
     # 双栈写入期间换代，仍持有原锁时立即重建默认档。只退一次，不带旧 IP 重试。

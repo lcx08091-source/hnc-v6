@@ -1,5 +1,71 @@
 #!/system/bin/sh
 # 由已持有 tc_action.lock 的调用方加载，依赖 tc_ownership.sh。
+# 同一次开机内，已发往 IPv6 的应用规则可能仍在。此标记只要求复核，
+# 不提供链、设备或队列的写权限。原生和脚本两条路径均持有 tc_action.lock。
+tc_app_ipv6_record_safe() {
+    local path=$1 value
+    case "$path" in "$HNC_DIR/run/app_limits.ip6"|"$HNC_DIR/run/app_qos.ip6") ;; *) return 1 ;; esac
+    tc_regular_or_missing "$path" || return 1
+    [ -e "$path" ] || return 0
+    [ "$(stat -c '%a:%h:%s' "$path" 2>/dev/null)" = 600:1:2 ] &&
+        IFS= read -r value < "$path" && [ "$value" = 1 ]
+}
+
+tc_app_ipv6_note() {
+    tc_lock_verify && tc_app_ipv6_record_safe "$1" || return 1
+    [ -e "$1" ] || { tc_save_marker "$1" 1 && tc_app_ipv6_record_safe "$1" && [ -f "$1" ]; }
+}
+
+# 仅在该模块涉及的所有表都已读回为空后调用。
+tc_app_ipv6_clear() {
+    tc_lock_verify && tc_app_ipv6_record_safe "$1" || return 1
+    [ ! -e "$1" ] || { [ "$IPV6_OK" = 1 ] && rm -f "$1"; }
+}
+
+# 0 可用；8 明确无此能力且没有旧规则凭据；其他状态一律保留现场。
+# 旧内核可能只缺一张表。限速需要 mangle 和 filter，三档调度只用 mangle。
+tc_app_ipv6_probe() {
+    local cmd=$1 dir=$2 marker=$3 need=$4 tabs table rc err
+    local _HC_TIMEOUT="" _HC_TOYBOX_TIMEOUT=""
+    tc_lock_verify && tc_app_ipv6_record_safe "$marker" || return 1
+    case "$need" in
+        limits) tabs="mangle filter" ;;
+        mangle) tabs=mangle ;;
+        *) return 1 ;;
+    esac
+    if ! command -v "${cmd%% *}" >/dev/null 2>&1; then
+        [ ! -e "$marker" ] || return 1
+        return 8
+    fi
+    _HC_TIMEOUT=$(command -v timeout 2>/dev/null) || _HC_TIMEOUT=""
+    if [ -f "$HNC_DIR/bin/hnc_xt_timeout.sh" ] && [ ! -L "$HNC_DIR/bin/hnc_xt_timeout.sh" ]; then
+        . "$HNC_DIR/bin/hnc_xt_timeout.sh" || return 1
+    fi
+    for table in $tabs; do
+        rc=0
+        (
+            ulimit -f 2048 2>/dev/null || exit 1
+            if [ -n "$_HC_TIMEOUT" ]; then
+                "$_HC_TIMEOUT" -k 1 3 $cmd -t "$table" -L FORWARD -n
+            else
+                $cmd -t "$table" -L FORWARD -n
+            fi
+        ) > "$dir/ip6.out" 2> "$dir/ip6.err" || rc=$?
+        [ "$rc" != 0 ] || continue
+        # 锁忙、权限错误、部分输出或工具中途消失均不能证明只需 IPv4。
+        [ ! -e "$marker" ] && [ ! -s "$dir/ip6.out" ] || return 1
+        err=$(head -c 512 "$dir/ip6.err") || return 1
+        case "$err" in
+            *"Permission denied"*|*"Operation not permitted"*|*"xtables lock"*|*"timed out"*) return 1 ;;
+        esac
+        case "$rc:$err" in
+            [13]:*"Table does not exist"*|[13]:*"table does not exist"*|[13]:*"Address family not supported"*) return 8 ;;
+        esac
+        return 1
+    done
+    return 0
+}
+
 # 参数 cid、child 都不带 1:。设备 1 使用 cid=100，其余与 mark_id 一致。
 # 输出 C <child> 和 F <child> <pref> <protocol> <kind> <handle>。
 # 分类器全称含掩码、父类、目标类、协议和优先级，仅保留 HNC 应用子树的确证。

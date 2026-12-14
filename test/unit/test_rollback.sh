@@ -201,6 +201,23 @@ pfd_seed() {
 }
 pfd_run() { HNC_TEST_MODE=1 sh "$MOD/post-fs-data.sh" >/dev/null 2>&1; }
 
+test_start "rollback: 应用 IPv6 凭据在同代重入时保留，冷启动时失效"
+pfd_seed 5290001 5280001
+# 只替换临时模块的启动代次输入，不依赖宿主是否公开 boot_id。
+pfd_boot=12345678-1234-1234-1234-000000000001
+pfd_old=12345678-1234-1234-1234-000000000002
+pfd_l="$HNC/run/app_limits.ip6"
+pfd_q="$HNC/run/app_qos.ip6"
+if sed "s|^_hnc_boot=\\\$(cat /proc/sys/kernel/random/boot_id.*|_hnc_boot=$pfd_boot|" "$MOD/post-fs-data.sh" > "$MOD/boot" &&
+    grep -qx "_hnc_boot=$pfd_boot" "$MOD/boot" && mv "$MOD/boot" "$MOD/post-fs-data.sh" &&
+    mkdir -p "$HNC/run" "$HNC/data" &&
+    (umask 077; echo 1 > "$pfd_l" && echo 1 > "$pfd_q") &&
+    echo "$pfd_boot" > "$HNC/data/hnc.boot_id" && pfd_run &&
+    grep -qx 1 "$pfd_l" && grep -qx 1 "$pfd_q" &&
+    echo "$pfd_old" > "$HNC/data/hnc.boot_id" && pfd_run &&
+    [ ! -e "$pfd_l" ] && [ ! -e "$pfd_q" ]; then test_pass
+else test_fail "启动代次与 IPv6 应用凭据不一致"; fi
+
 test_start "rollback: post-fs-data 升级开机 → .prev 是旧版, 运行目录换成新版"
 pfd_seed 5290001 5280001
 pfd_run &&

@@ -1842,7 +1842,23 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 		if err != nil {
 			return rep, errors.Join(err, markLimitRepair(s.hncDir))
 		}
+		appIPv6, err := beginNativeAppIPv6(s.hncDir, families, lease.current)
+		if err != nil {
+			return rep, errors.Join(err, markLimitRepair(s.hncDir), triggerAppLimitApply(s.hncDir))
+		}
+		if appIPv6.marker != nil {
+			// 设备重放和应用专项清理是两个独立入口。即使没有设备规则，
+			// 应用脚本仍须在恢复失败时获得可消费的重试通知。
+			defer func() {
+				if !rep.FirewallUpdated {
+					retErr = errors.Join(retErr, triggerAppLimitApply(s.hncDir))
+				}
+			}()
+		}
 		for _, f := range families {
+			if f.current == nil {
+				f.current = lease.current
+			}
 			if err := f.apply(); err != nil {
 				return rep, errors.Join(err, markLimitRepair(s.hncDir))
 			}
@@ -1856,6 +1872,9 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 			if err := f.verify(); err != nil {
 				return rep, errors.Join(err, markLimitRepair(s.hncDir))
 			}
+		}
+		if err := appIPv6.finish(); err != nil {
+			return rep, errors.Join(err, markLimitRepair(s.hncDir))
 		}
 		rep.FirewallUpdated = true
 

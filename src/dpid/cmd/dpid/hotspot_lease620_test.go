@@ -13,6 +13,29 @@ import (
 	"hnc.io/dpid/runfs"
 )
 
+func TestSessionIPv6OnlyNotification620(t *testing.T) {
+	for _, name := range []string{"app_limits.ip6", "app_qos.ip6"} {
+		t.Run(name, func(t *testing.T) {
+			g := hotspotLease{run: t.TempDir()}
+			dirty := filepath.Join(g.run, "app_limit.dirty")
+			if err := os.WriteFile(filepath.Join(g.run, name), []byte("1\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			g.notify()
+			if err := os.Remove(dirty); err != nil {
+				t.Fatal("missing cleanup notification", err)
+			}
+			if err := os.WriteFile(dirty, []byte("new"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			g.notify()
+			if b, err := os.ReadFile(dirty); err != nil || string(b) != "new" {
+				t.Fatal("replaced concurrent notification")
+			}
+		})
+	}
+}
+
 func TestSessionSnapshotGeneration620(t *testing.T) {
 	dir := t.TempDir()
 	lock := filepath.Join(dir, "dpid.lock")
