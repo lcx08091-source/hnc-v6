@@ -98,12 +98,13 @@ type expiredNeighbor struct {
 
 // Table 设备表: MAC(小写)→ 设备, 外加每个 MAC 的候选表项集合。
 type Table struct {
-	mu      sync.Mutex
-	iface   string
-	ifIndex int
-	devs    map[string]*device
-	cands   map[string]map[string]cand
-	expired map[neighborKey]expiredNeighbor // 仅记录被移出地址的状态和最后观测，绝不参与主地址选择
+	mu        sync.Mutex
+	iface     string
+	ifIndex   int
+	devs      map[string]*device
+	cands     map[string]map[string]cand
+	withdrawn map[string]withdrawnIPv4
+	expired   map[neighborKey]expiredNeighbor // 仅记录被移出地址的状态和最后观测，绝不参与主地址选择
 
 	// Fast 新设备的快速解析(manual → MAC 兜底), 对齐 hnc_resolve_hostname_fast:
 	// 事件回调里同步调, 必须快(不许碰网络 / 子进程)。
@@ -131,6 +132,7 @@ func (t *Table) SetIface(iface string, ifIndex int) {
 	defer t.mu.Unlock()
 	if iface != t.iface || ifIndex != t.ifIndex {
 		t.expired = nil
+		t.withdrawn = nil
 		if t.iface != iface || t.ifIndex != 0 {
 			// 真正换口时，旧口的候选不能作为新口的解析依据。保留展示行，等待新观测。
 			clear(t.cands)
@@ -314,7 +316,8 @@ func (t *Table) Apply(e neigh.Entry, now time.Time) bool {
 			if mac != "" && m != mac {
 				continue
 			}
-			if _, ok := cs[ip]; ok {
+			if c, ok := cs[ip]; ok {
+				t.withdrawIPv4Locked(m, ip, c, now)
 				delete(cs, ip)
 				if d := t.devs[m]; d != nil && len(cs) > 0 {
 					if best := pickIP(cs); d.syncMainIP(best, now) {
@@ -443,12 +446,57 @@ func (t *Table) observeIPv4Locked(mac, ip string, e neigh.Entry, now time.Time, 
 		return false
 	}
 	delete(t.expired, key)
+	delete(t.withdrawn, ip)
 	return t.applyOnlineLocked(mac, ip, e.State, now, seen, observed)
+}
+
+// 移除候选后只保留该 IPv4 地址的确认时间，不能用其他 IPv4 或 IPv6
+// 活动刷新的 LastSeen 判断地址转让。记录不参与显示、选址和流量统计。
+type withdrawnIPv4 struct {
+	mac       string
+	confirmed time.Time
+}
+
+func (t *Table) withdrawIPv4Locked(mac, ip string, c cand, now time.Time) {
+	if c.lastEvent.After(now) || now.Sub(c.lastEvent) > OfflineThreshold {
+		return
+	}
+	if t.withdrawn == nil {
+		t.withdrawn = make(map[string]withdrawnIPv4)
+	}
+	if len(t.withdrawn) >= maxExpiredNeighbors {
+		// 删除通知可能先于下一次全量同步到来。地址持续轮换时仍然有硬上限。
+		var oldest string
+		for key, prior := range t.withdrawn {
+			if oldest == "" || prior.confirmed.Before(t.withdrawn[oldest].confirmed) {
+				oldest = key
+			}
+		}
+		delete(t.withdrawn, oldest)
+	}
+	t.withdrawn[ip] = withdrawnIPv4{mac, c.lastEvent}
+}
+
+func confirmsTransfer(e neigh.Entry, confirmed, seen, now time.Time, dump bool) bool {
+	if confirmed.After(now) {
+		return true
+	}
+	if !seen.After(confirmed) || e.State&(nudDelay|nudProbe) != 0 {
+		return false
+	}
+	if e.HasCacheInfo {
+		return now.Add(-e.ConfirmedAgo).After(confirmed)
+	}
+	return dump || e.State&nudReachable != 0
 }
 
 // 同一热点接口上的一个 IPv4 地址只能有一个归属。仅新候选需要检查其他行。
 // 旧邻居转为 DELAY / PROBE 不是新确认，不能据此把地址从现任设备抢回。
 func (t *Table) claimIPLocked(mac, ip string, e neigh.Entry, seen, now time.Time, dump bool) bool {
+	if prior, ok := t.withdrawn[ip]; ok && prior.mac != mac && now.Sub(prior.confirmed) <= OfflineThreshold &&
+		!confirmsTransfer(e, prior.confirmed, seen, now, dump) {
+		return false
+	}
 	for m, d := range t.devs {
 		if m == mac {
 			continue
@@ -458,21 +506,8 @@ func (t *Table) claimIPLocked(mac, ip string, e neigh.Entry, seen, now time.Time
 		if !exists && d.IP != ip {
 			continue
 		}
-		confirmed := prev.lastEvent
-		if !exists {
-			// 空快照会回收候选，但在展示行自然离线前，重复的旧快照仍然不是转让证据。
-			confirmed = d.lastSeenTime()
-		}
-		if !confirmed.After(now) {
-			if !seen.After(confirmed) || e.State&(nudDelay|nudProbe) != 0 {
-				return false
-			}
-			if e.HasCacheInfo && !now.Add(-e.ConfirmedAgo).After(confirmed) {
-				return false
-			}
-			if !dump && !e.HasCacheInfo && e.State&nudReachable == 0 {
-				return false
-			}
+		if exists && !confirmsTransfer(e, prev.lastEvent, seen, now, dump) {
+			return false
 		}
 		delete(cs, ip)
 		if len(cs) > 0 {
@@ -646,6 +681,11 @@ func (t *Table) FullSync(es []neigh.Entry, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	changed := false
+	for ip, prior := range t.withdrawn {
+		if prior.confirmed.After(now) || now.Sub(prior.confirmed) > OfflineThreshold {
+			delete(t.withdrawn, ip)
+		}
+	}
 	// 同一份快照若把同一个 IP 同时给了两台设备，两条都不能作为确认。
 	// 先做一次只读归并，避免按遍历顺序认领，下一份无歧义的观测会恢复。
 	owners := make(map[string]string)
@@ -719,8 +759,9 @@ func (t *Table) FullSync(es []neigh.Entry, now time.Time) bool {
 		for m, cs := range t.cands {
 			pm := present[m]
 			removed := false
-			for cip := range cs {
+			for cip, c := range cs {
 				if _, ok := pm[cip]; !ok {
+					t.withdrawIPv4Locked(m, cip, c, now)
 					delete(cs, cip)
 					removed = true
 				}
@@ -735,6 +776,13 @@ func (t *Table) FullSync(es []neigh.Entry, now time.Time) bool {
 						changed = true
 					}
 				}
+			}
+		}
+		// 冲突中原持有者也需新的确认。清空来源，不删除该 IPv4 的确认时间。
+		for ip, prior := range t.withdrawn {
+			if owner, ok := owners[ip]; ok && owner == "" && prior.mac != "" {
+				prior.mac = ""
+				t.withdrawn[ip] = prior
 			}
 		}
 		// 有多个持有者与单纯未出现不同。备用地址已在上面重选，剩余冲突

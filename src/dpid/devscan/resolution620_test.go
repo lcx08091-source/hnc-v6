@@ -2,6 +2,7 @@ package devscan
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -349,5 +350,97 @@ func TestResolution620ExpiresWhileWaiting(t *testing.T) {
 	}
 	if changed, accepted := tb.CommitResolution(job, "Old-Tablet", "mdns", late); changed || accepted {
 		t.Error("已离线设备接收了迟到的名字")
+	}
+}
+
+func TestResolution620DualStackTransfer(t *testing.T) {
+	const ip = "192.168.43.101"
+	a := ev(7, macA, ip, nudReachable, false)
+	b := ev(7, macB, ip, nudReachable, false)
+	b.HasCacheInfo = true
+	b.ConfirmedAgo = 2 * time.Second
+	a6 := ev(7, macA, "2001:db8::1", nudReachable, false)
+	a6.HasCacheInfo = true
+	a6.ConfirmedAgo = time.Second
+	for _, rows := range [][]neigh.Entry{{a6, b}, {b, a6}} {
+		tb := newTestTable()
+		tb.Apply(a, t0)
+		tb.FullSync(nil, t0.Add(time.Second))
+		tb.FullSync(rows, t0.Add(4*time.Second))
+		if got := tb.SnapshotMACIP(); got[macB] != ip || got[macA] != "" {
+			t.Errorf("IPv6 活动不能改变 IPv4 的归属判断，首个地址 %s，实际 %v", rows[0].IP, got)
+		}
+	}
+}
+
+func TestResolution620ConflictThenProbe(t *testing.T) {
+	const ip = "192.168.43.101"
+	a := ev(7, macA, ip, nudReachable, false)
+	b := ev(7, macB, ip, nudReachable, false)
+	for _, state := range []uint16{nudProbe, nudDelay, nudStale, nudReachable} {
+		for _, old := range []neigh.Entry{a, b} {
+			tb := newTestTable()
+			tb.Apply(a, t0)
+			tb.FullSync([]neigh.Entry{a, b}, t0.Add(time.Second))
+			old.State = state
+			old.HasCacheInfo = true
+			old.ConfirmedAgo = 3 * time.Second
+			tb.FullSync([]neigh.Entry{old}, t0.Add(2*time.Second))
+			if got := tb.SnapshotMACIP(); len(got) != 0 {
+				t.Errorf("冲突消失后使用了更旧的确认 state=%d got=%v", state, got)
+			}
+			tb.FullSync([]neigh.Entry{b}, t0.Add(3*time.Second))
+			if got := tb.SnapshotMACIP(); got[macB] != ip || got[macA] != "" {
+				t.Errorf("没有接纳后续确认 %v", got)
+			}
+		}
+	}
+}
+
+func TestResolution620WithdrawnLifetime(t *testing.T) {
+	const ip = "192.168.43.101"
+	for _, mode := range []string{"event", "expiry", "rebuild", "clock"} {
+		t.Run(mode, func(t *testing.T) {
+			tb := newTestTable()
+			tb.Apply(ev(7, macA, ip, nudReachable, false), t0)
+			tb.Apply(ev(7, macA, ip, 0, true), t0.Add(time.Second))
+			addr := ev(7, macB, ip, nudProbe, false)
+			addr.HasCacheInfo = true
+			at := t0.Add(2 * time.Second)
+			switch mode {
+			case "event":
+				addr.ConfirmedAgo = 3 * time.Second
+				if tb.Apply(addr, at) || tb.SnapshotMACIP()[macA] != ip {
+					t.Fatal("回收候选后旧事件抢回地址")
+				}
+				addr.State = nudReachable
+				addr.ConfirmedAgo = time.Second
+			case "expiry":
+				at = t0.Add(OfflineThreshold + time.Second)
+				tb.EvictOffline(at)
+			case "rebuild":
+				tb.SetIface("wlan2", 9)
+				addr.IfIndex = 9
+			case "clock":
+				at = t0.Add(-time.Minute)
+			}
+			if !tb.Apply(addr, at) || tb.SnapshotMACIP()[macB] != ip || tb.SnapshotMACIP()[macA] != "" {
+				t.Fatalf("短期历史阻止了重新发现 %v", tb.SnapshotMACIP())
+			}
+		})
+	}
+	tb := newTestTable()
+	for i := 0; i < maxExpiredNeighbors+20; i++ {
+		addr := fmt.Sprintf("192.168.%d.%d", i/250, i%250+1)
+		at := t0.Add(time.Duration(i) * time.Millisecond)
+		tb.Apply(ev(7, macA, addr, nudReachable, false), at)
+		tb.Apply(ev(7, macA, addr, 0, true), at)
+	}
+	if len(tb.withdrawn) > maxExpiredNeighbors || tb.Count() != 1 || tb.HasPending() {
+		t.Fatalf("连续换址后历史或查询失控 %d", len(tb.withdrawn))
+	}
+	tb.FullSync(nil, t0.Add(2*OfflineThreshold))
+	if len(tb.withdrawn) != 0 {
+		t.Fatal("过期归属未回收")
 	}
 }
