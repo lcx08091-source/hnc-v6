@@ -174,3 +174,30 @@ if dual_run delay && dual_ready && dual_run stop_delay && dual_unchanged; then
     else test_fail "地址交接后仍命中旧设备或丢失共享速率，rc=$dual_rc"; fi
 else test_fail "无法建立双栈弱网后关闭，rc=$dual_rc"; fi
 mock_teardown
+
+# 关闭时仍有共享限速。即使后续再也不调用弱网/SQM，也不能让换主的地址继续命中。
+for action in delay sqm; do
+    for fault in none failed-write; do
+        test_start "双栈 $action 撤销时重新确认地址，保留共享限速（$fault）"
+        dual_env
+        if dual_run "$action" && dual_ready; then
+            printf '%s\n' '2408:1::5 dev wlan2 lladdr aa:bb:cc:00:00:06 REACHABLE' \
+                "2408:1::7 dev wlan2 lladdr $mac REACHABLE" > "$HNC_DIR/tc-neigh6"
+            if [ "$fault" = failed-write ]; then
+                touch "$HNC_DIR/tc-ifb0.no-add-ipv6"
+                if dual_run "stop_$action" || [ "$dual_rc" != 14 ] || [ ! -e "$HNC_DIR/run/tc_restore_pending" ]; then
+                    test_fail "换址失败却仍声称已关闭或未记录修复，rc=$dual_rc"
+                    mock_teardown
+                    continue
+                fi
+                rm -f "$HNC_DIR/tc-ifb0.no-add-ipv6"
+            fi
+            if dual_run "stop_$action" && dual_unchanged &&
+                ! grep -Eq 'match 00000005/ffffffff at (20|36)$' "$HNC_DIR"/tc-*.filters &&
+                grep -q 'match 00000007/ffffffff at 20$' "$HNC_DIR/tc-ifb0.filters" &&
+                grep -q 'match 00000007/ffffffff at 36$' "$HNC_DIR/tc-wlan2.filters"; then test_pass
+            else test_fail "关闭后旧地址仍命中、缺新地址或共享速率不符，rc=$dual_rc"; fi
+        else test_fail "未建立双栈基线，rc=$dual_rc"; fi
+        mock_teardown
+    done
+done

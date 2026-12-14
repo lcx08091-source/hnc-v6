@@ -1740,6 +1740,7 @@ set_sqm() {
         fi
     elif tc_queue_address_sync "$iface" "$mark_id" "$class_id" "$ip" "$down" "$down_idx" &&
         tc_queue_address_sync "$IFB_IFACE" "$mark_id" "$class_id" "$ip" "$up" "$up_idx" &&
+        tc_refresh_remaining_v6 "$iface" "$mark_id" "$ip" "$down" "$up" &&
         netem_same_port "$iface" "$down_idx" && netem_same_port "$IFB_IFACE" "$up_idx"; then
         # 关闭脏状态时，仅还原没有被弱网或单应用策略占用的叶子。
         if [ "$down" != absent ] && ! netem_active "$down" && ! subclasses_own_class "$iface" "$class_id"; then
@@ -2141,6 +2142,15 @@ _maybe_sync_target_v6() {
     sh "$HNC_DIR/bin/v6_sync.sh" sync_target "$HNC_CLIENT_MAC" "$@" >> "$LOG" 2>&1
 }
 
+# 撤销弱网或 SQM 后可能仍有限速。IPv4 换址和 IPv6 换主在同一次操作内确认。
+# 只有快照两侧均有设备类时才要求双向，避免给没有 IFB 的设备新增依赖。
+tc_refresh_remaining_v6() {
+    local mode=""
+    [ "$4:$5" != absent:absent ] && tc_queue_address_needed "$3" || return 0
+    if [ "$4" != absent ] && [ "$5" != absent ]; then mode=queue; fi
+    _maybe_sync_target_v6 "$1" "$2" "$mode"
+}
+
 # 清限速时弱网和 SQM 仍使用原设备类。只刷新已有类，不为缺失的
 # 方向建树，不改变叶子。下行允许继续靠 fw，IFB 上行必须核实源地址。
 tc_refresh_shared_addresses() {
@@ -2292,7 +2302,8 @@ delay_apply_leaves() {
     local half eg ig ifb_ok=0 down_idx=${10} mid=${11} fresh
     if ! gt0 "$delay" && ! gt0 "$jitter" && ! gt0 "$loss"; then
         tc_queue_address_sync "$iface" "$mid" "$cid" "$ip" "$down_before" "$down_idx" &&
-            tc_queue_address_sync "$IFB_IFACE" "$mid" "$cid" "$ip" "$up_before" "$DELAY_UP_IDX" || return 14
+            tc_queue_address_sync "$IFB_IFACE" "$mid" "$cid" "$ip" "$up_before" "$DELAY_UP_IDX" &&
+            tc_refresh_remaining_v6 "$iface" "$mid" "$ip" "$down_before" "$up_before" || return 14
         if netem_active "$down_before"; then
             set_netem_only "$iface" "$cid" 0 0 0 "$down_idx" || return 1
         fi
