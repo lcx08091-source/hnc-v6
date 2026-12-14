@@ -901,7 +901,7 @@ tc_filter_u32_set() {
         tc_device_class_owned "$dev" "$cid" || return 2
     fi
     # 例如 644002e2 与 64400200 会被 awk 当成相同数字。加前缀强制按原串比较。
-    if ! printf '%s\n' "$rows" | awk -v k="$key" '("ip/" $2)==("ip/" k){ok=1} END{exit !ok}'; then
+    if [ -z "$rows" ] || ! printf '%s\n' "$rows" | awk -v k="$key" '("ip/" $2)==("ip/" k){ok=1} END{exit !ok}'; then
         before=$rows
         tc_ifindex "$dev" "$idx" || return 2
         if ! tc filter add dev "$dev" parent 1: protocol ip prio "$prio" u32 \
@@ -2127,9 +2127,14 @@ elif [ -f "$HNC_DIR/bin/app_tree_ownership.sh" ]; then
 fi
 
 egress_htb_tree_ready() {
-    local iface=$1 dump
+    local iface=$1
     tc_valid_iface "$iface" || return 1
     ip link show "$iface" >/dev/null 2>&1 || return 1
+    egress_htb_shape_ready "$iface"
+}
+
+egress_htb_shape_ready() {
+    local iface=$1 dump
     dump=$(tc_dump_dev qdisc "$iface") || return 1
     printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: (root|parent 0?:1)( |$)' || return 1
     class_exists "$iface" 1
@@ -2151,7 +2156,9 @@ ensure_egress_htb_ready() {
         log_tc_unsupported_once "$where" "tc_htb"
         return 66
     fi
-    if egress_htb_tree_ready "$iface"; then
+    # 上方已直接读取此接口，期间只核对能力；重建后必须重新查接口和树。
+    tc_valid_iface "$iface" || return 1
+    if egress_htb_shape_ready "$iface"; then
         return 0
     fi
 
@@ -2525,14 +2532,19 @@ tc_forget_device_state() {
 }
 
 remove_device() {
-    local iface=$1 mark_id=$2 cid dev idx line
+    local iface=$1 mark_id=$2 cid dev idx line classes leaves
     _validate_mark_id "$mark_id" && tc_valid_iface "$iface" && [ "$iface" != "$IFB_IFACE" ] || return 1
     cid=$(_class_id_for_mark "$mark_id")
     # 先核对两侧，任一侧归属不明时保留另一侧。
     for dev in "$iface" "$IFB_IFACE"; do
-        if ! tc_ifindex "$dev" >/dev/null; then tc_missing_dev "$dev" && continue; return 14; fi
-        line=$(tc_class_line "$dev" "$cid") || return 14
-        [ -z "$line" ] || tc_device_class_owned "$dev" "$cid" || return 14
+        if ! idx=$(tc_ifindex "$dev"); then tc_missing_dev "$dev" && continue; return 14; fi
+        classes=$(tc_dump_dev class "$dev") || return 14
+        line=$(tc_class_line_from_dump "$classes" "$cid") || return 14
+        tc_ifindex "$dev" "$idx" || return 14
+        if [ -n "$line" ]; then
+            leaves=$(tc_dump_dev qdisc "$dev") || return 14
+            tc_device_class_owned_from_dump "$dev" "$cid" "$idx" "$classes" "$leaves" || return 14
+        fi
     done
     clear_uplink_police "$iface" "$cid" || return 14
     for dev in "$iface" "$IFB_IFACE"; do

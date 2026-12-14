@@ -1035,7 +1035,13 @@ tc_cleanup_ingress() {
 # 可凭正交 fw 身份确认的设备类。HNC 根出现不认识的对象时不能整根删除。
 tc_htb_cleanup_plan() {
     local dev=$1 idx=$2 scope=$3 want=$4 run="$HNC_DIR/run" f cid classes filters marker markers="" existing="" lan
-    classes=$(tc_dump_dev class "$dev") || return 1
+    if [ "$#" = 5 ]; then
+        # 只接收 tc_cleanup_htb 在最后一次删除之后刚刚读回的 class 表。
+        tc_ifindex "$dev" "$idx" || return 1
+        classes=$5
+    else
+        classes=$(tc_dump_dev class "$dev") || return 1
+    fi
     filters=$(tc filter show dev "$dev" parent 1: 2>/dev/null) || return 1
     if [ "$want" = all ] && [ "$scope" != shared ]; then
         lan=$(printf '%s\n' "$classes" | awk '$1=="class" && $3=="1:fffe"') || return 1
@@ -1248,7 +1254,7 @@ tc_cleanup_htb() {
 $plan
 EOF
     while read -r op a b c d; do
-        [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+        tc_ifindex "$dev" "$idx" || return 1
         case "$op" in
             filter)
                 tc filter del dev "$dev" parent 1: protocol "$b" pref "$a" handle "$c" "$d" 2>/dev/null || return 1 ;;
@@ -1265,8 +1271,8 @@ EOF
     # 不只重算计划：即便删除了唯一的 fw 签名，也要确认类不是还在。
     dump=$(tc_dump_dev class "$dev") || return 1
     printf '%s\n' "$dump" | awk -v ids="$pending" '$1=="class" && index(ids," " $3 " "){exit 1}' || return 1
-    plan=$(tc_htb_cleanup_plan "$dev" "$idx" "$scope" "$want") || return 1
-    [ -z "$plan" ] && [ "$idx" = "$(tc_ifindex "$dev")" ]
+    plan=$(tc_htb_cleanup_plan "$dev" "$idx" "$scope" "$want" "$dump") || return 1
+    [ -z "$plan" ] && tc_ifindex "$dev" "$idx"
 }
 
 tc_missing_dev() {

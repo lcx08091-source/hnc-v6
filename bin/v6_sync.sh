@@ -150,17 +150,21 @@ EOF
 # 只有同代、有归属的设备类才允许写入。没有这一方向的设备类
 # 时仅跳过该方向（例如纯下行限速），不能捏造一个 IFB 类。
 v6_class_index() {
-    local dev=$1 cid=$2 idx line
+    local dev=$1 cid=$2 idx line classes leaves
     if ! idx=$(tc_ifindex "$dev"); then
         tc_missing_dev "$dev" || return 1
         echo 0
         return 0
     fi
-    line=$(tc_class_line "$dev" "$cid") || return 1
+    classes=$(tc_dump_dev class "$dev") || return 1
+    line=$(tc_class_line_from_dump "$classes" "$cid") || return 1
+    tc_ifindex "$dev" "$idx" || return 1
     if [ -z "$line" ]; then
         echo 0
     else
-        tc_device_class_owned "$dev" "$cid" && [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+        leaves=$(tc_dump_dev qdisc "$dev") || return 1
+        tc_device_class_owned_from_dump "$dev" "$cid" "$idx" "$classes" "$leaves" &&
+            tc_ifindex "$dev" "$idx" || return 1
         echo "$idx"
     fi
 }
@@ -170,7 +174,7 @@ v6_commit_filters() {
     [ "$idx" != 0 ] || return 0
     [ "$dev" != "$IFB_IFACE" ] || direction=src
     if [ "$cid" = 100 ]; then prio=$((PRIO_BASE+1)); else prio=$((PRIO_BASE+cid)); fi
-    [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+    tc_ifindex "$dev" "$idx" || return 1
     rows=$(tc_v6_rows "$dev" "$cid") || return 1
     plan=$(v6_diff "$rows" "$targets") || return 1
     [ -n "$plan" ] || return 0
@@ -178,7 +182,7 @@ v6_commit_filters() {
     # 下一轮根据内核实态重算，不会因为只写了一侧而重复添加。
     while read -r op arg; do
         [ "$op" = add ] || continue
-        [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+        tc_ifindex "$dev" "$idx" || return 1
         tc filter add dev "$dev" parent 1: protocol ipv6 prio "$prio" u32 \
             match ip6 "$direction" "$arg/128" flowid "1:$cid" 2>/dev/null || return 1
         changed=1
@@ -191,7 +195,7 @@ EOF
     fi
     if [ -n "$plan" ]; then
         while read -r op arg; do
-            [ "$op" = del ] && [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+            [ "$op" = del ] && tc_ifindex "$dev" "$idx" || return 1
             tc filter del dev "$dev" parent 1: protocol ipv6 pref "$prio" handle "$arg" u32 2>/dev/null || return 1
         done <<EOF
 $plan
@@ -199,7 +203,7 @@ EOF
         rows=$(tc_v6_rows "$dev" "$cid") || return 1
         plan=$(v6_diff "$rows" "$targets") || return 1
     fi
-    [ -z "$plan" ] && [ "$idx" = "$(tc_ifindex "$dev")" ]
+    [ -z "$plan" ] && tc_ifindex "$dev" "$idx"
 }
 
 log() { echo "[$(date '+%H:%M:%S')] [V6] $*" >> "$LOG" 2>/dev/null; }
@@ -375,7 +379,8 @@ v6_read_neighbors() {
 # 排除该 MAC 的当前地址、宽限地址及中断后未提交快照的任一方向分类器。
 v6_queue_ipv4_only() {
     local mac cid=$3 current rows prev_iface prev_mark prev_idx prev_ifb prev_ap prev_list
-    mac=$(printf '%s' "$1" | tr 'A-F' 'a-f') || return 1
+    mac=$1
+    case "$mac" in *[A-F]*) mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f') || return 1 ;; esac
     current=$(printf '%s\n' "$V6_NEIGH" | awk -v m="$mac" "$TC_IPV6_AWK"'
         $1~/:/ && v6key($1)!="" && toupper($NF)!~/^(FAILED|INCOMPLETE)$/ {
             for(i=2;i<NF;i++)if($i=="lladdr" && tolower($(i+1))==m){print 1;exit}
@@ -510,7 +515,7 @@ v6_retire() {
 clear_one() {
     local mac=$1 iface=$2 snap mid prev_mark prev_idx prev_ifb prev_ap prev_iface prev_list
     _v6_valid_mac "$mac" || return 1
-    mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
+    case "$mac" in *[A-F]*) mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f') || return 1 ;; esac
     snap="$SNAP_DIR/$mac"
     v6_read_snapshot "$snap" || return 1
     mid=$(v6_current_mid "$mac")
@@ -552,7 +557,7 @@ sync_one() {
     local mac=$1 iface=$2 expect=${3:-} require=${4:-} snap mid cid idx ifb ing=0
     local prev_mark prev_idx prev_ifb prev_ap prev_iface prev_list now merged targets header apidx ifb_now merge_rc=0
     _v6_valid_mac "$mac" && tc_valid_iface "$iface" || return 1
-    mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
+    case "$mac" in *[A-F]*) mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f') || return 1 ;; esac
     snap="$SNAP_DIR/$mac"
     mid=$(v6_current_mid "$mac")
     [ -z "$expect" ] || [ "$expect" = "$mid" ] || return 1
@@ -630,7 +635,7 @@ sync_one() {
         v6_commit_filters "$IFB_IFACE" "$ifb" "$cid" "$targets" &&
         v6_commit_marks "$mid" "$targets" && tc_lock_verify || return 1
     [ "$apidx" = 0 ] || tc_ifindex "$iface" "$apidx" || return 1
-    [ "$ifb" = 0 ] || [ "$ifb" = "$(tc_ifindex "$IFB_IFACE")" ] || return 1
+    [ "$ifb" = 0 ] || tc_ifindex "$IFB_IFACE" "$ifb" || return 1
     header="#hnc_v6 iface=$iface mark=$mid ing=$ing ifindex=$idx ifbindex=$ifb"
     if [ "$idx" = 0 ] && [ "$ing" = 1 ] && [ "$apidx" != 0 ]; then header="$header apindex=$apidx"; fi
     v6_save_snapshot "$snap" "$header" "$merged"
