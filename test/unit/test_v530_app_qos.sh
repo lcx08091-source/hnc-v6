@@ -4,7 +4,8 @@
 #  1. 关闭(默认)时核对 ./bin/tc_manager.sh 完整命令序列。Android 16 的 tc 不接受
 #     qdisc show ... parent，因此 v6.2 改为完整读取后按设备匹配。保留原有写操作断言。
 #     (init / set_limit / set_delay / set_sqm / remove …)的 tc / ip 调用记录, 与
-#     test/golden/tc_manager_cmds.txt 比对。197593a 合并同一代的重复只读查询，
+#     test/golden/tc_manager_cmds*.txt 比对。保留显式 off 的 netem 路径，
+#     并核对 auto 从同代受管默认类确认 fq_codel 后的切换与恢复。
 #     清空单向弱网时额外核实 IFB 叶子。仍逐行比对所有命令，并要求每步成功。
 #     golden 只在 UPDATE_TESTDATA=1 时从工作树重新生成, 平时只读;
 #     并有底线断言(必须含建 class / netem / filter 等关键命令), 防止把空输出锁进去。
@@ -19,6 +20,7 @@
 . "$HNC_REPO_ROOT/test/fixtures/tc_env.sh"
 . "$HNC_REPO_ROOT/test/fixtures/tc_app_env.sh"
 AQ_GOLDEN="$HNC_REPO_ROOT/test/golden/tc_manager_cmds.txt"
+AQ_AUTO="$HNC_REPO_ROOT/test/golden/tc_manager_cmds_auto.txt"
 AQ_TD="${HNC_TEST_DIR}-aq"
 
 # mock 的 tc 输出: HNC 的 HTB 树已在(否则 set_limit 走自愈分支就返回了, 覆盖不到
@@ -33,6 +35,7 @@ aq_tc_scenario() {
     cp "$1" "$AQ_TD/bin/tc_manager.sh"
     # 使用有记忆的队列：启用弱网后要先关闭，才能让 SQM 接管叶子。
     tc_state_bind "$AQ_TD"
+    if [ "$2" = off ]; then echo off > "$AQ_TD/run/tc_leaf_aqm"; fi
     rm -f "$AQ_TD"/tc-*.rate "$AQ_TD"/tc-*.leaf
     for _c in "init wlan2" "set_limit wlan2 5 10 2 192.168.43.5" "set_delay wlan2 5 50 10 1 192.168.43.5" \
               "set_delay wlan2 5 0 0 0 192.168.43.5" "set_sqm wlan2 5 on 192.168.43.5" "set_limit wlan2 1 3 0 192.168.43.6" \
@@ -42,53 +45,80 @@ aq_tc_scenario() {
             printf 'tc_manager: rc=%s step=%s\n' "$?" "$_c" >&2
             return 1
         }
+        # 独立观察两台设备，不能让 1:100 的设置改写 1:5 上已生效的 SQM。
+        case "$_c" in
+            "set_delay wlan2 1 "*)
+                view=$(MOCK_LOG=/dev/null "$MOCK_BIN_DIR/tc" qdisc show dev wlan2) || return 1
+                kind=fq_codel
+                [ "$2" != off ] || kind=netem
+                printf '%s\n' "$view" | grep -q "^qdisc $kind 1100: parent 1:100 " &&
+                    printf '%s\n' "$view" | grep -q '^qdisc cake 3005: parent 1:5 ' ||
+                    { echo "设备 1:100 / 1:5 叶子未同时生效 ($2)" >&2; return 1; }
+                ;;
+        esac
     done
     cat "$MOCK_LOG"
 }
 
 if [ "${UPDATE_TESTDATA:-0}" = "1" ]; then
     mock_setup
-    aq_tc_scenario "$HNC_REPO_ROOT/bin/tc_manager.sh" > "$AQ_GOLDEN" && echo "  [UPDATE_TESTDATA] regenerated $AQ_GOLDEN"
+    aq_tc_scenario "$HNC_REPO_ROOT/bin/tc_manager.sh" off > "$AQ_GOLDEN" && echo "  [UPDATE_TESTDATA] regenerated $AQ_GOLDEN"
+    mock_teardown
+    mock_setup
+    aq_tc_scenario "$HNC_REPO_ROOT/bin/tc_manager.sh" auto > "$AQ_AUTO" && echo "  [UPDATE_TESTDATA] regenerated $AQ_AUTO"
     mock_teardown
 fi
 
 # 仅设备类使用与 Go 一致的 prio 3。隔离 Linux 来宾验证初建和调速后
 # 的实际优先级、速率与 quantum；防止默认值和较低的上行速率混用。
 test_start "app_qos: golden(设备规则命令序列)不是空壳"
-if [ -f "$AQ_GOLDEN" ] && [ "$(wc -l < "$AQ_GOLDEN")" -ge 100 ] \
-   && ! grep -q '^tc|qdisc show dev .* parent ' "$AQ_GOLDEN" \
-   && grep -q '^tc|class add dev wlan2 parent 1:1 classid 1:5 htb' "$AQ_GOLDEN" \
-   && grep -q '^tc|class change dev wlan2 parent 1:1 classid 1:5 htb rate 10000kbit' "$AQ_GOLDEN" \
-   && grep -q '^tc|class add dev ifb0 parent 1:1 classid 1:5 htb .* quantum 60000 prio 3$' "$AQ_GOLDEN" \
-   && grep -q '^tc|class change dev ifb0 parent 1:1 classid 1:5 htb rate 2000kbit .* quantum 25000 prio 3$' "$AQ_GOLDEN" \
-   && grep -q '^tc|class add dev wlan2 parent 1:1 classid 1:5 htb .* quantum 60000 prio 3$' "$AQ_GOLDEN" \
-   && grep -q '^tc|class change dev wlan2 parent 1:1 classid 1:5 htb rate 10000kbit .* quantum 60000 prio 3$' "$AQ_GOLDEN" \
-   && grep -q '^tc|class add dev wlan2 parent 1:1 classid 1:100 htb .* quantum 60000 prio 3$' "$AQ_GOLDEN" \
-   && grep -q '^tc|class change dev wlan2 parent 1:1 classid 1:100 htb rate 3000kbit .* quantum 37500 prio 3$' "$AQ_GOLDEN" \
+aq_check_sequence() {
+    [ -f "$1" ] && [ "$(wc -l < "$1")" -ge 100 ] \
+   && ! grep -q '^tc|qdisc show dev .* parent ' "$1" \
+   && grep -q '^tc|class add dev wlan2 parent 1:1 classid 1:5 htb' "$1" \
+   && grep -q '^tc|class change dev wlan2 parent 1:1 classid 1:5 htb rate 10000kbit' "$1" \
+   && grep -q '^tc|class add dev ifb0 parent 1:1 classid 1:5 htb .* quantum 60000 prio 3$' "$1" \
+   && grep -q '^tc|class change dev ifb0 parent 1:1 classid 1:5 htb rate 2000kbit .* quantum 25000 prio 3$' "$1" \
+   && grep -q '^tc|class add dev wlan2 parent 1:1 classid 1:5 htb .* quantum 60000 prio 3$' "$1" \
+   && grep -q '^tc|class change dev wlan2 parent 1:1 classid 1:5 htb rate 10000kbit .* quantum 60000 prio 3$' "$1" \
+   && grep -q '^tc|class add dev wlan2 parent 1:1 classid 1:100 htb .* quantum 60000 prio 3$' "$1" \
+   && grep -q '^tc|class change dev wlan2 parent 1:1 classid 1:100 htb rate 3000kbit .* quantum 37500 prio 3$' "$1" \
+   && grep -q '^tc|qdisc replace dev wlan2 parent 1:5 handle 3005: cake' "$1" \
+   && grep -q '^tc|qdisc replace dev ifb0 parent 1:5 handle 4005: cake' "$1" \
+   && grep -q '^tc|filter add dev wlan2 parent 1: protocol all pref 1 handle 0x00850000/0x00ff0000 fw flowid 1:5' "$1" \
+   && grep -q '^tc|class add dev wlan2 parent 1:1 classid 1:100 htb' "$1" \
+   && grep -q '^tc|class del dev wlan2 classid 1:5' "$1"
+}
+if aq_check_sequence "$AQ_GOLDEN" && aq_check_sequence "$AQ_AUTO" \
    && grep -q '^tc|qdisc replace dev wlan2 parent 1:5 handle 1005: netem delay 25ms 10ms' "$AQ_GOLDEN" \
    && grep -q '^tc|qdisc replace dev ifb0 parent 1:5 handle 2005: netem delay 25ms 10ms' "$AQ_GOLDEN" \
-   && grep -q '^tc|qdisc replace dev wlan2 parent 1:5 handle 3005: cake' "$AQ_GOLDEN" \
-   && grep -q '^tc|qdisc replace dev ifb0 parent 1:5 handle 4005: cake' "$AQ_GOLDEN" \
-   && grep -q '^tc|filter add dev wlan2 parent 1: protocol all pref 1 handle 0x00850000/0x00ff0000 fw flowid 1:5' "$AQ_GOLDEN" \
-   && grep -q '^tc|class add dev wlan2 parent 1:1 classid 1:100 htb' "$AQ_GOLDEN" \
-   && grep -q '^tc|class del dev wlan2 classid 1:5' "$AQ_GOLDEN"; then
+   && grep -q '^tc|qdisc replace dev wlan2 parent 1:5 handle 3005: netem delay 25ms 10ms' "$AQ_AUTO" \
+   && grep -q '^tc|qdisc replace dev ifb0 parent 1:5 handle 4005: netem delay 25ms 10ms' "$AQ_AUTO" \
+   && [ "$(grep -c '^tc|qdisc replace dev wlan2 parent 1:5 handle 1005: fq_codel ' "$AQ_AUTO")" = 2 ] \
+   && [ "$(grep -c '^tc|qdisc replace dev ifb0 parent 1:5 handle 2005: fq_codel ' "$AQ_AUTO")" = 2 ]; then
     test_pass
 else
-    test_fail "golden 缺关键命令或太短: $(wc -l < "$AQ_GOLDEN" 2>/dev/null) 行"
+    test_fail "golden 缺少关键命令或队列未按预期切换"
 fi
 
-test_start "app_qos: 关闭时 tc_manager 命令序列与已审核样本逐条一致"
-mock_setup
-if ! aq_tc_scenario "$HNC_REPO_ROOT/bin/tc_manager.sh" > "$AQ_TD.now" 2> "$AQ_TD.err"; then
-    test_fail "tc_manager 未完成场景 $(tail -1 "$AQ_TD.err")"
-elif diff "$AQ_GOLDEN" "$AQ_TD.now" > "$AQ_TD.diff" 2>&1; then
-    test_pass
-else
-    test_fail "与已审核样本不一致:
+aq_compare_sequence() {
+    mock_setup
+    if ! aq_tc_scenario "$HNC_REPO_ROOT/bin/tc_manager.sh" "$1" > "$AQ_TD.now" 2> "$AQ_TD.err"; then
+        test_fail "tc_manager 未完成场景 ($1) $(tail -1 "$AQ_TD.err")"
+    elif diff "$2" "$AQ_TD.now" > "$AQ_TD.diff" 2>&1; then
+        test_pass
+    else
+        test_fail "与已审核样本不一致 ($1):
 $(head -60 "$AQ_TD.diff")"
-fi
-mock_teardown
-rm -f "$AQ_TD.now" "$AQ_TD.diff" "$AQ_TD.err"
+    fi
+    mock_teardown
+    rm -f "$AQ_TD.now" "$AQ_TD.diff" "$AQ_TD.err"
+}
+
+test_start "app_qos: 关闭时 tc_manager 命令序列与已审核样本逐条一致"
+aq_compare_sequence auto "$AQ_AUTO"
+test_start "app_qos: 禁用默认 AQM 时保留 netem 兼容序列和另一设备的 SQM"
+aq_compare_sequence off "$AQ_GOLDEN"
 
 # ── apply_app_qos.sh ───────────────────────────────────────────────────
 aq_env() {

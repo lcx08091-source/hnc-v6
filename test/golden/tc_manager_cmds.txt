@@ -162,10 +162,6 @@ tc|class show dev wlan2
 tc|qdisc show dev wlan2
 tc|filter show dev wlan2 parent 1:
 tc|filter show dev wlan2 parent 1:
-tc|class show dev wlan2
-tc|qdisc show dev wlan2
-tc|qdisc replace dev wlan2 parent 1:5 handle 3005: cake besteffort
-tc|qdisc show dev wlan2
 ip|link show dev ifb0
 tc|qdisc show dev ifb0
 tc|class show dev ifb0
@@ -174,6 +170,10 @@ tc|class show dev ifb0
 tc|qdisc show dev ifb0
 tc|filter show dev ifb0 parent 1:
 tc|filter show dev ifb0 parent 1:
+tc|class show dev wlan2
+tc|qdisc show dev wlan2
+tc|qdisc replace dev wlan2 parent 1:5 handle 3005: cake besteffort
+tc|qdisc show dev wlan2
 tc|class show dev ifb0
 tc|qdisc show dev ifb0
 tc|qdisc replace dev ifb0 parent 1:5 handle 4005: cake besteffort
@@ -202,6 +202,7 @@ tc|class show dev wlan2
 tc|qdisc show dev wlan2
 tc|qdisc replace dev wlan2 parent 1:100 handle 1100: netem delay 0ms limit 4167
 tc|qdisc show dev wlan2
+tc|qdisc show dev wlan2
 tc|filter show dev wlan2 parent 1:
 tc|filter add dev wlan2 parent 1: protocol ip prio 101 u32 match ip dst 192.168.43.6/32 flowid 1:100
 tc|filter show dev wlan2 parent 1:
@@ -212,6 +213,9 @@ tc|class change dev wlan2 parent 1:1 classid 1:100 htb rate 3000kbit ceil 3000kb
 tc|class show dev wlan2
 tc|class show dev wlan2
 tc|qdisc show dev wlan2
+tc|qdisc show dev wlan2
+tc|qdisc show dev wlan2
+tc|qdisc change dev wlan2 parent 1:100 handle 1100: netem delay 0ms limit 100
 tc|class show dev wlan2
 tc|qdisc show dev wlan2
 tc|class show dev ifb0

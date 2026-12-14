@@ -37,12 +37,18 @@ if [ "$2" = show ]; then
             [ ! -f "$base.ingress-qdisc" ] || echo 'qdisc ingress ffff: parent ffff:fff1'
             [ ! -f "$base.default-leaf" ] || cat "$base.default-leaf"
             [ ! -f "$base.sibling" ] || echo 'qdisc netem 1050: parent 1:50 limit 100 delay 85ms'
-            if [ -s "$base.leaf" ]; then
-                leaf=$(cat "$base.leaf")
+            # 与 rate100 对应，设备标记 1 使用 1:100，不能覆盖同口 1:5 的队列。
+            show_test_leaf() {
+                [ -s "$1.leaf" ] || return 0
+                leaf=$(cat "$1.leaf")
                 if [ ! -f "$base.visible" ]; then
                     leaf=$(echo "$leaf" | sed -E 's/^netem delay 0ms ([0-9.]+ms 25% )?/netem /')
                 fi
-                echo "qdisc ${leaf%% *} $handle: parent 1:$cid ${leaf#* }"
+                echo "qdisc ${leaf%% *} $3: parent 1:$2 ${leaf#* }"
+            }
+            show_test_leaf "$base" "$cid" "$handle"
+            if [ "$cid" != 100 ] && [ -s "$base.100.handle" ]; then
+                show_test_leaf "$base.100" 100 "$(cat "$base.100.handle")"
             fi
             ;;
         filter)
@@ -181,7 +187,8 @@ case "$1 $2" in
         case "$*" in
             *'classid 1:9999') rm -f "$base.default" "$base.default-leaf" ;;
             *'classid 1:1') touch "$base.no-main" ;;
-            *"classid 1:$cid") rm -f "$base.rate" "$base.leaf" ;; esac ;;
+            *"classid 1:$cid") rm -f "$base.rate" "$base.leaf" ;;
+            *"classid 1:100") rm -f "$base.rate100" "$base.100.leaf" "$base.100.handle" ;; esac ;;
     'qdisc add'|'qdisc replace'|'qdisc change')
         case "$*" in
             *' root handle 1: htb '*) echo "qdisc htb 1: root refcnt 2 default 0x9999" > "$base.root"; exit 0 ;;
@@ -194,6 +201,7 @@ case "$1 $2" in
                 echo "qdisc ${kind%% *} ${args%% *} parent 1:9999" > "$base.default-leaf"
                 exit 0 ;;
             *"parent 1:$cid "*) ;;
+            *"parent 1:100 "*) [ -s "$base.rate100" ] || exit 2 ;;
             *) exit 0 ;;
         esac
         case "$*" in
@@ -206,6 +214,10 @@ case "$1 $2" in
         args=${args#* handle }
         new_handle=${args%%:*}
         new_leaf=${args#* }
+        if [ "$cid" != 100 ] && [ "$6" = 1:100 ]; then
+            base=$base.100
+            handle=$(cat "$base.handle" 2>/dev/null)
+        fi
         if [ -s "$base.leaf" ] && [ "$handle" = "$new_handle" ]; then
             old_leaf=$(cat "$base.leaf")
             if [ "${old_leaf%% *}" != "${new_leaf%% *}" ]; then
@@ -219,10 +231,12 @@ case "$1 $2" in
         case "$*" in
             *' root') echo "qdisc noqueue 0: root refcnt 2" > "$base.root"
                 rm -f "$base.rate" "$base.leaf" "$base.default" "$base.default-leaf" "$base.filters"
+                rm -f "$base.rate100" "$base.100.leaf" "$base.100.handle"
                 touch "$base.no-main" ;;
             *' clsact') rm -f "$base.clsact" ;;
             *' ingress') rm -f "$base.ingress-qdisc" ;;
             *"parent 1:$cid") rm -f "$base.leaf" ;;
+            *"parent 1:100") rm -f "$base.100.leaf" "$base.100.handle" ;;
         esac ;;
     'filter add'|'filter replace')
         case "$*" in *' mirred egress redirect dev ifb0'*)

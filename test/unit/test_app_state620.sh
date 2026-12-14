@@ -29,6 +29,14 @@ app620_run() {
     [ "$app620_rc" = 0 ]
 }
 
+app620_dualstack_fail() {
+    # 保留限速命令的实际退出码，避免误报后续 grep、cp 或 cmp 的结果。
+    case "$app620_rc" in
+        124) test_fail "$1，限速命令超时（6 秒，rc=124）" ;;
+        *) test_fail "$1，限速命令 rc=$app620_rc" ;;
+    esac
+}
+
 app620_untouched() {
     [ "$app620_rc" = 14 ] &&
     [ ! -e "$ar/app_limits.lock" ] && [ ! -e "$ar/app_qos.lock" ] && [ ! -e "$ar/tc_action.lock" ] &&
@@ -63,12 +71,12 @@ DENIED_IP
             grep -q 'class htb 1:9001 parent 1:5 ' "$ac" && [ ! -e "$ar/app_limit.dirty" ]; then
             mock_set_stdout ip "$v6row"
             if app620_run limits && grep -q '2408:8000::55' "$v6chain"; then test_pass
-            else test_fail "邻居恢复后未补回 IPv6 映射"; fi
-        else test_fail "空表未移除 IPv6 映射或误伤 IPv4 子树，rc=$app620_rc"; fi
+            else app620_dualstack_fail "邻居恢复后未补回 IPv6 映射"; fi
+        else app620_dualstack_fail "空表未移除 IPv6 映射或误伤 IPv4 子树"; fi
     else
-        test_fail "读取失败后未完整保留状态，rc=$app620_rc"
+        app620_dualstack_fail "读取失败后未完整保留状态"
     fi
-else test_fail "未建立双栈应用限速"; fi
+else app620_dualstack_fail "双栈应用限速初始化或基线备份失败"; fi
 mock_teardown
 
 # 先建立一棵真正可见的替身树，保留原叶子与规则签名。错配时不得按空配置拆树。

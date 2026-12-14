@@ -263,11 +263,19 @@ mock_set_stdout ip "    inet 192.168.43.1/24 scope global wlan2"
 echo '{"version":1,"devices":{},"blacklist":[],"whitelist":[]}' > "$HNC_TEST_DIR/data/rules.json"
 t0=$(date +%s)
 _out=$(HNC_SYS_NET="$HNC_TEST_DIR/net" HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/watchdog.sh" action full_init wlan2 192.168.43.1 2>&1)
+init_rc=$?
 t1=$(date +%s)
-# 结束后把状态改掉,让残留的后台子 shell 醒来后什么都不做
+# ACTIVE 只代表已识别热点。无状态 tc 替身可能无法读回新建的根，此时必须登记补偿。
+init_pending=$(cat "$HNC_TEST_DIR/run/watchdog_restore_pending" 2>/dev/null)
 echo "PENDING" > "$HNC_TEST_DIR/run/hnc_state"
 el=$((t1 - t0))
-if [ "$el" -lt 12 ] && printf '%s\n' "$_out" | grep -q '^ACTIVE:wlan2$'; then test_pass; else test_fail "full_init 捕获输出耗时 ${el}s(后台子 shell 持有管道)"; fi
+if [ "$el" -ge 12 ] || ! printf '%s\n' "$_out" | grep -q '^ACTIVE:wlan2$'; then
+    test_fail "full_init 耗时 ${el}s，rc=$init_rc，补偿=$init_pending，输出=$_out"
+elif [ "$init_rc" != 0 ] && [ "$init_rc" != 8 ] && [ "$init_pending" != "wlan2 5 tc_init" ]; then
+    test_fail "full_init 未核验 TC 根却未登记初始化补偿，rc=$init_rc，补偿=$init_pending"
+else
+    test_pass
+fi
 mock_teardown
 
 # v5.33: 「mq 子队列下的 HNC htb 视为健康」与「pending 时判不健康」两条规则健康
