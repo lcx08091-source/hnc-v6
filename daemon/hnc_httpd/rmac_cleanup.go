@@ -149,12 +149,23 @@ func (s *server) rmacCleanupNeighbors(now int64, age time.Duration, rows map[str
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	// 整批最多检查 16 个地址，子命令共用截止时间。轮转可避免故障地址始终排在前面。
+	// 后续地址若只拿到剩余预算，下一轮让它先试一次。首项本身耗尽预算时
+	// 仍跳过它继续轮转，避免长期卡住后面的地址。只保留位置，不沿用删除授权。
+	var retryAfter string
+	defer func() {
+		if retryAfter != "" && ctx.Err() == context.DeadlineExceeded {
+			s.rmacGC.cursor = retryAfter
+		}
+	}()
 	start := sort.Search(len(addrs), func(i int) bool { return addrs[i] > s.rmacGC.cursor })
 	for i := 0; i < min(len(addrs), 16); i++ {
 		if ctx.Err() != nil || s.draining.Load() {
 			return
 		}
 		addr := addrs[(start+i)%len(addrs)]
+		if i > 0 {
+			retryAfter = s.rmacGC.cursor
+		}
 		s.rmacGC.cursor = addr
 		n := targets[addr]
 		family := syscall.AF_INET
