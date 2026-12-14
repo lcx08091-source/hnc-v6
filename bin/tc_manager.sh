@@ -249,9 +249,11 @@ tc_leaf_handle() {
         1[0-9][0-9][0-9]|2[0-9][0-9][0-9]) alt=$((primary+2000)) ;;
         *) return 1 ;;
     esac
-    dump=$(tc_dump_dev qdisc "$dev") || return 1
+    # 弱网可传入同一端口本次写前的读数，空结果也必须接受完整归属核验。
+    if [ "$#" = 8 ]; then dump=$8
+    else dump=$(tc_dump_dev qdisc "$dev") || return 1; fi
     # 弱网在即将写入时复核父类归属，使用本次选取句柄的同一份队列数据。
-    if [ "$#" = 7 ]; then
+    if [ "$#" -ge 7 ]; then
         tc_device_class_owned_from_dump "$dev" "$cid" "$6" "$7" "$dump" || return 1
     fi
     printf '%s\n' "$dump" | awk -v p="1:$cid" -v a="$primary:" -v b="$alt:" -v k="$wanted" -v force="$force" \
@@ -417,7 +419,8 @@ default_leaf_aqm_enabled() {
     # 默认类有明确证据时恢复 AQM；不采信其他端口、外部叶子或失效缓存。
     [ ! -e "$QDISC_CAPS_FILE" ] && [ ! -L "$QDISC_CAPS_FILE" ] &&
         tc_valid_iface "$nic" && tc_root_marker "$nic" >/dev/null || return 1
-    line=$(tc_leaf "$nic" 9999 strict) || return 1
+    if [ "$#" = 2 ]; then line=$(tc_leaf_from_dump "$2" 9999 strict) || return 1
+    else line=$(tc_leaf "$nic" 9999 strict) || return 1; fi
     tc_leaf_line_matches "$line" 9999 fq_codel || tc_leaf_line_matches "$line" 9999 cake
 }
 
@@ -425,8 +428,13 @@ leaf_qdisc_kind_exact() {
     tc_leaf "$1" "$2" | awk '$1=="qdisc"{print $2; exit}'
 }
 leaf_is_lowlat() {
-    local kind
-    kind=$(leaf_qdisc_kind_exact "$1" "$2")
+    local kind line
+    if [ "$#" = 3 ]; then
+        line=$(tc_leaf_from_dump "$3" "$2" strict) || return 1
+        kind=$(printf '%s\n' "$line" | awk '{print $2}')
+    else
+        kind=$(leaf_qdisc_kind_exact "$1" "$2")
+    fi
     case "$kind" in cake|fq_codel|fq|sfq) return 0 ;; esac
     return 1
 }
@@ -1402,23 +1410,27 @@ apply_netem_leaf() {
     args="$args limit $(netem_limit_pkts "$_rate_bps" "$delay_ms" "$jitter_ms")"
 
     # v5.3: clearing delay can safely return to SQM leaf if the user enabled it.
-    local _zero_netem=0
+    local _zero_netem=0 leaves
     if ! gt0 "$delay_ms" && ! gt0 "$jitter_ms" && ! gt0 "$loss"; then
         _zero_netem=1
         local leaf_kind; leaf_kind=$(sqm_preferred_leaf)
         if [ "$leaf_kind" != "off" ]; then
             sqm_leaf_replace "$dev" "$class_id" "$leaf_handle" "$leaf_kind" && return 0
         fi
-        # v5.20 tc_leaf_aqm: 清延迟后回到 AQM 默认叶子(而不是 netem-0ms 占位)
-        if default_leaf_aqm_enabled "$dev"; then
-            leaf_is_lowlat "$dev" "$class_id" && return 0
-            lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$(lowlat_chain_default)" && return 0
-        fi
+    fi
+    # 默认类能力与设备句柄共用本次写前快照，不能沿用入口处的补偿快照。
+    leaves=$(tc_dump_dev qdisc "$dev") || return 1
+    if [ "$_zero_netem" = 1 ] && default_leaf_aqm_enabled "$dev" "$leaves"; then
+        netem_same_port "$dev" "$idx" || return 1
+        leaf_is_lowlat "$dev" "$class_id" "$leaves" && return 0
+        lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$(lowlat_chain_default)" && return 0
+        # AQM 写入失败也可能改变现场，回退前重新读取。
+        leaves=$(tc_dump_dev qdisc "$dev") || return 1
     fi
 
     # 幂等：优先 replace，兼容当前 leaf 不是 netem 的 v5.3 SQM 情况。
     local primary=$leaf_handle
-    leaf_handle=$(tc_leaf_handle "$dev" "$class_id" "$primary" netem "${6:-}" "$idx" "$classes") || return 1
+    leaf_handle=$(tc_leaf_handle "$dev" "$class_id" "$primary" netem "${6:-}" "$idx" "$classes" "$leaves") || return 1
     netem_same_port "$dev" "$idx" || return 1
     NETEM_WRITTEN_HANDLE=$leaf_handle
     # shellcheck disable=SC2086
