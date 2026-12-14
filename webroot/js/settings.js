@@ -734,7 +734,7 @@ function rmacPolicyHtml(c) {
     toggle(draft ? draft.value : rp.auto_inherit, 'id="rmac-auto" data-local="rmac-auto" data-rmac-base="' + rp.auto_inherit + '" aria-label="随机 MAC 自动无感继承"') + '</div>' +
     '<div class="grid2"><label class="field">无感继承置信阈值' + inp('rmac-score', rp.auto_inherit_score, '分', 'type="number" min="65" max="100" step="1"') + '</label>' +
     '<label class="field">短期随机 MAC 离线回收' + inp('rmac-gc', rp.ephemeral_gc_minutes, '分钟', 'type="number" min="5" max="1440" step="1"') + '</label></div>' +
-    '<div class="note">离线达到回收时间后，后台会尝试清理无手动规则的短期随机 MAC。此处的开关和数值需保存后才会提交。</div>' +
+    '<div class="note">离线达到设定时间后，只尝试清理归属明确、无备注和手动规则的过期邻居缓存，保留设备记录。保存后设置才会生效。</div>' +
     '<button class="btn pri press" data-act="rmac-save">保存随机 MAC 策略</button>';
   var summary = rp.auto_inherit ? '已设自动继承 · 匹配阈值 ' + rp.auto_inherit_score + ' 分' : '已设手动合并';
   return sFold('rmacpol', ['green', 'rmac'], title, summary, body, val(rp.auto_inherit ? '自动' : '手动')) + iso;
