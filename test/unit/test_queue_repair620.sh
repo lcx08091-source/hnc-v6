@@ -349,3 +349,103 @@ for QC_CASE in ordinary other_slot primary secondary secondary_live secondary_tr
     mock_teardown
 done
 unset QC_CASE
+
+# 不经过 limit_arm 的离线配置也不能在未完成裸槽修复时覆盖意图。
+qo_check() {
+    local mode=$1 ticket rules mac inode op=limit rc=0
+    case "$mode" in
+        active_*|legacy_*|foreign_active|ticket_replaced)
+            QC_CASE=ordinary
+            qc_start || return 1
+            ticket=$qc_ticket
+            mac=$qc_mac
+            echo "$mac 5" > "$ticket"
+            : > "$qc_pending" ;;
+        *)
+            QR_CASE=offline
+            qr_start || return 1
+            ticket=$qr_ticket
+            mac=$qr_mac ;;
+    esac
+    rules="$HNC_DIR/data/rules.json"
+    case "$mode" in
+        device_offline)
+            echo 'echo wlan2' > "$HNC_DIR/bin/device_detect.sh"
+            printf '{"%s":{"ip":"192.168.43.5","iface":"wlan2","online":false}}\n' "$mac" > "$HNC_DIR/data/devices.json" ;;
+        wlan0_*) echo 'echo wlan0' > "$HNC_DIR/bin/device_detect.sh" ;;
+        *) echo 'exit 0' > "$HNC_DIR/bin/device_detect.sh" ;;
+    esac
+    case "$mode" in
+        disabled) printf '{"devices":{"%s":{"mark_id":5,"limit_enabled":false,"down_mbps":10}}}\n' "$mac" > "$rules" ;;
+        zero) printf '{"devices":{"%s":{"mark_id":5,"limit_enabled":true,"down_mbps":0}}}\n' "$mac" > "$rules" ;;
+        preset) printf '{"devices":{"%s":{"mark_id":5,"limit_enabled":true,"up_mbps":2,"limit_pending_sync":true}}}\n' "$mac" > "$rules" ;;
+        legacy_limit) printf '{"devices":{"%s":{"mark_id":5,"down_mbps":10,"up_mbps":2}}}\n' "$mac" > "$rules" ;;
+        foreign_active) echo 'aa:bb:cc:00:00:09 5' > "$ticket" ;;
+        unsafe) rm -f "$ticket" && ln -s "$rules" "$ticket" || return 1 ;;
+        ticket_replaced)
+            mv "$HNC_DIR/bin/tc_restore_plan.sh" "$HNC_DIR/bin/plan.real" || return 1
+            cat > "$HNC_DIR/bin/tc_restore_plan.sh" <<'HOOK'
+sh "$HNC_DIR/bin/plan.real" "$@" || exit $?
+if [ "${2:-}" = --repairs-app ]; then
+    p="$HNC_DIR/run/tc_limit_repair_5"
+    cp "$p" "$p.new" && mv "$p.new" "$p" || exit 72
+    : > "$HNC_DIR/injected"
+fi
+HOOK
+            ;;
+    esac
+    inode=$(stat -c '%d:%i' "$ticket") && cp "$rules" "$HNC_DIR/before" || return 1
+    : > "$MOCK_LOG"
+    case "$mode" in *_clear) op=clear; set -- ;; *) set -- 9 3 ;; esac
+    sh "$HNC_DIR/bin/apply_device_rule.sh" "$op" "$mac" "$@" > "$HNC_DIR/out" 2>&1 || rc=$?
+    [ ! -e "$HNC_DIR/run/tc_action.lock" ] && [ ! -e "$HNC_DIR/run/lock/gate" ] &&
+        [ -f "$HNC_DIR/run/tc_restore_pending" ] && ! grep -Eq '^tc\||^ipt\|' "$MOCK_LOG" || return 1
+    if [ "$mode" = ticket_replaced ]; then
+        [ -f "$HNC_DIR/injected" ] && [ "$inode" != "$(stat -c '%d:%i' "$ticket")" ] || return 1
+    else
+        [ "$inode" = "$(stat -c '%d:%i' "$ticket")" ] || return 1
+    fi
+    case "$mode" in
+        active_limit|legacy_limit|active_clear)
+            [ "$rc" = 0 ] && grep -qx "$mac 5" "$ticket" && [ -f "$HNC_DIR/marked" ] &&
+                grep -qx 10000kbit "$HNC_DIR/tc-wlan2.rate" && grep -qx 2000kbit "$HNC_DIR/tc-ifb0.rate" || return 1
+            if [ "$op" = clear ]; then
+                grep -qx 'ok limit_mid=5' "$HNC_DIR/out" &&
+                    [ "$(sh "$HNC_DIR/bin/hnc_json" get-device "$rules" "$mac" limit_enabled)" = false ]
+            else
+                grep -qx 'ok limit_pending_sync=1 limit_mid=5' "$HNC_DIR/out" &&
+                    [ "$(sh "$HNC_DIR/bin/hnc_json" get-device "$rules" "$mac" down_mbps)" = 9 ] &&
+                    [ "$(sh "$HNC_DIR/bin/hnc_json" get-device "$rules" "$mac" up_mbps)" = 3 ]
+            fi
+            return $? ;;
+    esac
+    [ "$rc" != 0 ] && grep -q '^error: TC_ACTION_BUSY=1' "$HNC_DIR/out" &&
+        ! grep -Eq 'limit_repair_pending=|limit_verified=|limit_pending_sync=' "$HNC_DIR/out" &&
+        cmp -s "$rules" "$HNC_DIR/before" || return 1
+    case "$mode" in
+        foreign_active) grep -qx 'aa:bb:cc:00:00:09 5' "$ticket" ;;
+        ticket_replaced) grep -qx "$mac 5" "$ticket" ;;
+        unsafe) [ -L "$ticket" ] && qr_intact ;;
+        *)
+            grep -qx "$mac 5" "$ticket" && qr_intact || return 1
+            if [ "$mode" = device_offline ] || [ "$mode" = no_ap_clear ]; then
+                # 退回普通重放时裸槽仍为原意图，双向残留才能被真实清理。
+                tc_state_run restore wlan2 > "$HNC_DIR/restored" &&
+                    grep -q '^RESTORE_VERIFY=verified' "$HNC_DIR/restored" && [ ! -e "$ticket" ] &&
+                    [ ! -s "$HNC_DIR/tc-wlan2.leaf" ] && [ ! -s "$HNC_DIR/tc-ifb0.leaf" ] &&
+                    [ ! -f "$HNC_DIR/marked" ] && [ ! -e "$HNC_DIR/run/tc_restore_pending" ]
+            fi ;;
+    esac
+}
+
+for qo_case in device_offline no_ap_limit no_ap_clear wlan0_limit wlan0_clear disabled zero preset unsafe \
+    foreign_active ticket_replaced active_limit legacy_limit active_clear; do
+    test_start "离线限速：已有待修复槽 $qo_case"
+    if qo_check "$qo_case"; then test_pass
+    else
+        [ ! -f "$HNC_DIR/out" ] || cat "$HNC_DIR/out"
+        test_fail "离线改写、同号重试或修复回执不符"
+    fi
+    mock_teardown
+done
+unset QR_CASE QC_CASE

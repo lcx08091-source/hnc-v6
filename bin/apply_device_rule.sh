@@ -307,6 +307,19 @@ limit_row() {
         END {exit found!=1}'
 }
 
+# 离线预设和无热点撤限不执行 limit_arm，不能靠写配置代替裸槽的内核恢复。
+# 仅同一设备已有真实限速的重试沿用旧语义，不在此消费或替换原修复票。
+limit_offline_ready() {
+    local path="$HNC_DIR/run/tc_limit_repair_$MID" generation current row gate=""
+    [ -e "$path" ] || [ -L "$path" ] || return 0
+    [ "$CMD" != limit ] || gate=$GATE_LOCK
+    generation=$(tc_limit_generation "$path" "$gate") && [ -n "$generation" ] &&
+        [ "$(tc_marker_value "$path")" = "$MAC $MID" ] && row=$(IFACE="${IFACE:--}" limit_row) || return 1
+    set -- $row
+    [ "$8" = 1 ] && [ "$9" = 0 ] && { num_gt0 "$5" || num_gt0 "$6"; } &&
+        tc_lock_verify && current=$(tc_limit_generation "$path" "$gate") && [ "$generation" = "$current" ]
+}
+
 limit_hotspot() {
     local p="$HNC_DIR/run/hnc_state"
     if [ ! -e "$p" ] && [ ! -L "$p" ]; then echo absent; return 0; fi
@@ -603,6 +616,10 @@ case "$CMD" in
             js_set_dev limit_pending_sync true
             js_set_dev limit_target_up_mbps "$PENDING_UP"
             js_set_dev last_seen_persist "$(now_ts)"
+            if ! limit_offline_ready; then
+                gate_unlock
+                emit_err "TC_ACTION_BUSY=1 limit repair"
+            fi
             js_set_dev_flush
             gate_unlock
             [ -z "$JSON_FAILED" ] || emit_err "offline preset write failed"
@@ -756,6 +773,8 @@ case "$CMD" in
         if [ "${LIMIT_ARMED:-0}" = 1 ]; then
             LIMIT_CLEAR_RECEIPT=$(tc_limit_generation "$LIMIT_FILE" "" stored) &&
                 limit_current && limit_clear_current || limit_clear_conflict
+        elif [ -n "$MID" ] && ! limit_offline_ready; then
+            emit_err "TC_ACTION_BUSY=1 limit repair"
         fi
         if ! js_set_dev_flush; then
             [ "${LIMIT_ARMED:-0}" != 1 ] || limit_clear_current stored || limit_clear_conflict
