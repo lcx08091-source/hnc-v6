@@ -978,6 +978,9 @@ func rulesAndNamesMACs(hncDir string) map[string]int64 {
 
 // macMergeTick 一轮: 观测 → 更新画像 → 为新随机 MAC 重算建议 → 告警。
 func (s *server) macMergeTick(now time.Time) {
+	if s.draining.Load() {
+		return
+	}
 	if !clockSane(s.hncDir, now) {
 		return // 时钟不可信: 时间接近信号与画像时间戳都会错
 	}
@@ -999,6 +1002,9 @@ func (s *server) macMergeTick(now time.Time) {
 	}
 	appUsage.mu.Unlock()
 	obs := collectMacObs(s.hncDir, day)
+	if s.draining.Load() {
+		return
+	}
 	s.macMergeStep(now, obs)
 	s.rmacReconcile(now)
 }

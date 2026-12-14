@@ -55,7 +55,6 @@ type rmacStateFile struct {
 var (
 	rmacReconcileMu sync.Mutex
 	rmacMu          sync.Mutex
-	rmacFlushedLS   = map[string]map[string]int64{} // hncDir -> (offline random mac -> flushed last_seen 水位)
 )
 
 // 仅在入场、消费单槽和退出时持 mu，不在锁内对账，避免与 actionMu 反序。
@@ -316,9 +315,8 @@ func (s *server) rmacReconcile(now time.Time) {
 
 	devsRaw := readJSONMap(filepath.Join(s.hncDir, "data", "devices.json"))
 	onlineIP := map[string]string{}
-	onlineIPSet := map[string]bool{}
-	offlineIPs := map[string][]string{}
-	lastSeenMap := map[string]int64{}
+	gcAge := time.Duration(pol.EphemeralGCMinutes) * time.Minute
+	hasExpired := false
 	byMAC := map[string]any{}
 	for m, v := range devsRaw {
 		dm, _ := v.(map[string]interface{})
@@ -327,19 +325,13 @@ func (s *server) rmacReconcile(now time.Time) {
 		}
 		mac := strings.ToLower(strings.TrimSpace(m))
 		ls, _ := toInt64(dm["last_seen"])
-		lastSeenMap[mac] = ls
+		if ls > 0 && nowU-ls >= int64(gcAge/time.Second) {
+			hasExpired = true
+		}
 		byMAC[mac] = dm
 		ip := strings.TrimSpace(asString(dm["ip"]))
 		if rmacLiveIP(v, nowU) != "" {
 			onlineIP[mac] = ip
-			onlineIPSet[ip] = true
-		} else {
-			if ip != "" && ip != "-" {
-				offlineIPs[mac] = append(offlineIPs[mac], ip)
-			}
-			if ip6 := strings.TrimSpace(asString(dm["ipv6"])); ip6 != "" && ip6 != "-" && ip6 != ip {
-				offlineIPs[mac] = append(offlineIPs[mac], ip6)
-			}
 		}
 	}
 
@@ -540,71 +532,12 @@ func (s *server) rmacReconcile(now time.Time) {
 		}
 	}
 
-	// 2. 离线短命无规则随机 MAC 邻居清理(仅按离线随机 MAC 曾绑定的具体空闲 IP 单条删除, 严禁整口 flush 误伤在线设备 IPv6 邻居)
-	ruleDevs, _ := rulesSnap["devices"].(map[string]interface{})
-	gcSec := int64(pol.EphemeralGCMinutes) * 60
-	toFlush := map[string]int64{}
-	rmacMu.Lock()
-	flushed := rmacFlushedLS[s.hncDir]
-	if flushed != nil {
-		for mac := range flushed {
-			if _, exists := lastSeenMap[mac]; !exists || onlineIP[mac] != "" {
-				delete(flushed, mac)
-			}
-		}
+	// 只在确有过期记录时核查邻居。失败、接口换代和停机均不提前写完成水位。
+	if hasExpired {
+		s.rmacCleanupNeighbors(nowU, gcAge, devsRaw)
+	} else {
+		s.rmacGC = rmacCleanupState{}
 	}
-	for mac, ls := range lastSeenMap {
-		if onlineIP[mac] != "" || !isRandomizedMAC(mac) || isSimMACPrefix(mac) {
-			continue
-		}
-		if names[mac] != "" || blSet[mac] || (ruleDevs != nil && ruleDevs[mac] != nil) {
-			continue
-		}
-		if ls > 0 && nowU-ls >= gcSec {
-			if flushed == nil || flushed[mac] != ls {
-				toFlush[mac] = ls
-			}
-		}
-	}
-	rmacMu.Unlock()
-	if len(toFlush) > 0 {
-		if ap := s.currentHotspotIface(); ap != "" {
-			gwIP := ifaceIPv4(ap)
-			delIPSet := map[string]bool{}
-			var delIPs []string
-			for mac := range toFlush {
-				for _, candIP := range offlineIPs[mac] {
-					if candIP == "" || candIP == gwIP || onlineIPSet[candIP] || delIPSet[candIP] {
-						continue
-					}
-					if !rmacValidCleanIP(candIP) {
-						continue
-					}
-					delIPSet[candIP] = true
-					delIPs = append(delIPs, candIP)
-				}
-			}
-			sort.Strings(delIPs)
-			if len(delIPs) > 16 {
-				delIPs = delIPs[:16]
-			}
-			for _, targetIP := range delIPs {
-				rmacExecNeighDel(targetIP, ap)
-			}
-			rmacMu.Lock()
-			if rmacFlushedLS[s.hncDir] == nil {
-				rmacFlushedLS[s.hncDir] = map[string]int64{}
-			}
-			for mac, ls := range toFlush {
-				rmacFlushedLS[s.hncDir][mac] = ls
-			}
-			rmacMu.Unlock()
-		}
-	}
-}
-
-var rmacExecNeighDel = func(ipStr, iface string) {
-	_, _ = calRunCmd(2*time.Second, "ip", "neigh", "del", ipStr, "dev", iface)
 }
 
 func actionRMACPolicySet(s *server, p map[string]string) actionResp {

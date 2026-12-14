@@ -1,0 +1,203 @@
+package main
+
+import (
+	"context"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+
+	"hnc.io/dpid/neigh"
+)
+
+// 只尝试删除同一热点上仍归属于原设备的过期动态邻居。
+// 从上一次检测到执行期间，地址、接口和规则都可能已经换主。
+type rmacNeighbor struct {
+	mac, addr, iface string
+	index            int
+	seen             int64
+}
+
+type rmacCleanupState struct {
+	cleared map[rmacNeighbor]bool
+	cursor  string
+}
+
+func rmacNeighborIP(raw any) string {
+	text := strings.TrimSpace(asString(raw))
+	if !rmacValidCleanIP(text) {
+		return ""
+	}
+	return net.ParseIP(text).String()
+}
+
+// 多条记录声明同一地址时不猜测所有者。IPv6 的简写和全写是同一个地址。
+func rmacIdleTargets(rows map[string]any, ap string, index int, before int64) map[string]rmacNeighbor {
+	targets := make(map[string]rmacNeighbor)
+	claimed := make(map[string]bool)
+	for key, row := range rows {
+		d, _ := row.(map[string]any)
+		mac := strings.ToLower(strings.TrimSpace(key))
+		seen, _ := toInt64(d["last_seen"])
+		for _, field := range []string{"ip", "ipv6"} {
+			addr := rmacNeighborIP(d[field])
+			if addr == "" {
+				continue
+			}
+			if claimed[addr] {
+				delete(targets, addr)
+				continue
+			}
+			claimed[addr] = true
+			if seen <= 0 || seen > before || !validMAC(mac) || !isRandomizedMAC(mac) || d["iface"] != ap ||
+				!strings.EqualFold(asString(d["mac"]), mac) || (d["online"] != nil && d["online"] != false) {
+				continue
+			}
+			targets[addr] = rmacNeighbor{mac: mac, addr: addr, iface: ap, index: index, seen: seen}
+		}
+	}
+	return targets
+}
+
+func (s *server) rmacCanRemove(n rmacNeighbor, now int64, age time.Duration) bool {
+	if s.draining.Load() {
+		return false
+	}
+	// 配置和设备表必须重新读。特别是旧行仍在，地址已经交给另一台设备的情形。
+	rules, policy, policyErr, err := s.readRMACConfig()
+	if policyErr != nil || (err != nil && !os.IsNotExist(err)) || time.Duration(policy.EphemeralGCMinutes)*time.Minute != age {
+		return false
+	}
+	names, err := loadDeviceNames(filepath.Join(s.hncDir, deviceNamesRelPath))
+	if err != nil || rmacBlacklistedMACSet(rules)[n.mac] || n.addr == ifaceIPv4(n.iface) {
+		return false
+	}
+	for m := range names {
+		if strings.EqualFold(strings.TrimSpace(m), n.mac) {
+			return false
+		}
+	}
+	devices, valid := rules["devices"].(map[string]any)
+	if !valid && rules["devices"] != nil {
+		return false
+	}
+	for m := range devices {
+		if strings.EqualFold(strings.TrimSpace(m), n.mac) {
+			return false
+		}
+	}
+	rows := readJSONMap(filepath.Join(s.hncDir, "data/devices.json"))
+	return rmacIdleTargets(rows, n.iface, n.index, now-int64(age/time.Second))[n.addr] == n
+}
+
+var rmacDumpNeighbors = neigh.Dump
+var rmacExecNeighDel = func(ctx context.Context, ip, iface string) error {
+	path, ok := puLookupSysBin("ip")
+	if !ok {
+		return exec.ErrNotFound
+	}
+	return puPrepareExecCmd(exec.CommandContext(ctx, path, "neigh", "del", ip, "dev", iface)).Run()
+}
+
+func (s *server) rmacActiveInterface() (string, int) {
+	ap, ok := hotspotRuntimeHint(s.hncDir, readLiveHotspotState(s.hncDir))
+	if !ok || ap == "" || !isValidHotspotIfaceName(ap) || ap == "lo" || ap == "ifb0" || isCellIface(ap) || isVPNIface(ap) {
+		return "", 0
+	}
+	index, err := neighIfaceIndexFn(ap)
+	if err != nil || index <= 0 {
+		return "", 0
+	}
+	return ap, index
+}
+
+func (s *server) rmacCleanupNeighbors(now int64, age time.Duration, rows map[string]any) {
+	if s.draining.Load() {
+		return
+	}
+	ap, index := s.rmacActiveInterface()
+	if ap == "" {
+		return
+	}
+	targets := rmacIdleTargets(rows, ap, index, now-int64(age/time.Second))
+	// 每轮只保留本实例上仍指向同一设备、地址、时间和接口代次的完成记录。
+	var addrs []string
+	done := make(map[rmacNeighbor]bool)
+	for addr, n := range targets {
+		if s.rmacGC.cleared[n] {
+			done[n] = true
+			continue
+		}
+		addrs = append(addrs, addr)
+	}
+	s.rmacGC.cleared = done
+	if len(addrs) == 0 {
+		s.rmacGC.cursor = ""
+		return
+	}
+	sort.Strings(addrs)
+	parent, finish := httpCommands.acquire()
+	defer finish()
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	defer cancel()
+	// 整批最多检查 16 个地址，子命令共用截止时间。轮转可避免故障地址始终排在前面。
+	start := sort.Search(len(addrs), func(i int) bool { return addrs[i] > s.rmacGC.cursor })
+	for i := 0; i < min(len(addrs), 16); i++ {
+		if ctx.Err() != nil || s.draining.Load() {
+			return
+		}
+		addr := addrs[(start+i)%len(addrs)]
+		s.rmacGC.cursor = addr
+		n := targets[addr]
+		family := syscall.AF_INET
+		if net.ParseIP(addr).To4() == nil {
+			family = syscall.AF_INET6
+		}
+		entries, err := rmacDumpNeighbors(family)
+		if err != nil {
+			return
+		}
+		count, stale := 0, false
+		for _, e := range entries {
+			if e.IfIndex != index || e.IP.String() != addr {
+				continue
+			}
+			count++
+			stale = !e.Deleted && e.State == neigh.NUDStale && e.MAC == n.mac && e.HasCacheInfo && e.ConfirmedAgo >= age && e.UpdatedAgo >= age
+		}
+		if count == 0 {
+			done[n] = true
+			continue
+		}
+		if count != 1 || !stale || !s.rmacCanRemove(n, now, age) {
+			continue
+		}
+		if name, id := s.rmacActiveInterface(); name != ap || id != index || ctx.Err() != nil || s.draining.Load() {
+			return
+		}
+		if rmacExecNeighDel(ctx, addr, ap) != nil {
+			continue
+		}
+		if s.draining.Load() || ctx.Err() != nil {
+			return
+		}
+		entries, err = rmacDumpNeighbors(family)
+		if err != nil {
+			return
+		}
+		cleared := true
+		for _, e := range entries {
+			if e.IfIndex == index && e.IP.String() == addr {
+				cleared = false
+				break
+			}
+		}
+		if cleared {
+			done[n] = true
+		}
+	}
+}

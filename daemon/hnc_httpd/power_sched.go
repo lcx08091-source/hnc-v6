@@ -281,6 +281,12 @@ func powerCurrent(name string) time.Duration {
 // stop 关闭返回 false。flags 可为 nil。
 func powerWait(stop <-chan struct{}, name string, last time.Time, flags func() loopFlags) bool {
 	for {
+		// 过期任务可以立即补做，但不能在已收到停机信号时再排一轮。
+		select {
+		case <-stop:
+			return false
+		default:
+		}
 		ch := activityChanged() // 先取通道再算间隔, 防止中间发生的变化被漏掉
 		var f loopFlags
 		if flags != nil {
