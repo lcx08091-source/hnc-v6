@@ -220,6 +220,8 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 从设置 HTTP 响应截止点之前起算，排队和脚本共用同一个时钟。
+	responseStart := time.Now()
 	if !prepareControlResponse(w, req.Action) {
 		return
 	}
@@ -314,7 +316,7 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 		if manualRepair {
 			defer s.manualRepair.Store(false)
 		}
-		return dispatchAction(s, req.Action, req.Params, tid == "loopback" || isLoopbackRequest(r))
+		return dispatchActionAt(s, req.Action, req.Params, tid == "loopback" || isLoopbackRequest(r), queueWindow{started: responseStart})
 	}()
 	if resp.OK {
 		// 手动规则/策略变更后让配额/时段控制器尽快重算(外部修改会被采纳为新基线)
@@ -341,6 +343,10 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 // v5.9.0: 增加 *server 参数 —— pair_revoke 需要直达 s.tokens(单写者化,
 // 不再绕 shell);其余 handler 继续只用 hncDir。
 func dispatchAction(s *server, action string, p map[string]string, isLoopback bool) actionResp {
+	return dispatchActionAt(s, action, p, isLoopback, queueWindow{})
+}
+
+func dispatchActionAt(s *server, action string, p map[string]string, isLoopback bool, window queueWindow) actionResp {
 	hncDir := s.hncDir
 	// rc2 修 G1: loopback-only guard 合并为单 switch (rc5.1.1 只合了注释没合代码)
 	switch action {
@@ -379,11 +385,11 @@ func dispatchAction(s *server, action string, p map[string]string, isLoopback bo
 		return s.limitCtl.manualResult(action, p, actionBLDel(hncDir, p))
 	// v5.0 新增 action (B 路线 · 取代前端 kexec shell 的 13 个 backend)
 	case "delay_set":
-		return actionDelaySet(hncDir, p)
+		return window.setDelay(hncDir, p)
 	case "delay_clear":
-		return actionDelayClear(hncDir, p)
+		return window.clearDelay(hncDir, p)
 	case "rule_sqm": // rc20: per-device low-latency (smart queue) toggle
-		return actionDeviceSQMSet(hncDir, p)
+		return window.setSQM(hncDir, p)
 	case "global_shaper_set": // rc32: opt-in global bandwidth shaper (off by default)
 		return actionGlobalShaperSet(s, p)
 	case "autorate_set": // v5.37.0: upstream 5G adaptive total bandwidth controller

@@ -35,6 +35,12 @@ func (d *delayChange) queueActionBudget(base, ceiling int, unmark bool) int {
 	return min(ceiling, max(base, left))
 }
 
+// 首次 SQM 与弱网都要建立双向类与双栈过滤器。用同一上限，按本次
+// 实际排队时间留出回收空间。撤标前还会独立检查编号写回所需的时间。
+func (d *delayChange) firstQueueBudget(base int) int {
+	return d.queueActionBudget(base, delaySetSeconds, true)
+}
+
 // 最后一个策略的清除需要核验两侧类、队列和过滤器均已撤销。
 func (d *delayChange) removeLastQueue() (int, string) {
 	return d.runTCWithin(d.queueActionBudget(delayCommandSeconds, delayClearSeconds, true), "remove")

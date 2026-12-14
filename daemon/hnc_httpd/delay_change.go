@@ -34,10 +34,22 @@ type delayChange struct {
 	restoreIPv6                         *nativeIPv6Leaf
 }
 
-// 交互请求从取得 actionMu 开始预算。120 秒响应中，锁等待至多 12 秒，
-// 给最后的持久化、通知和回执另留 12 秒。后台逐口重放沿用独立时限。
+const queueResponseBudget = 120 * time.Second
+
+// HTTP 从准备响应开始计时。锁仍最多等待 12 秒，没用完的等待时间可用于
+// 首次建类。截止点不随探测、重试或清除延后，始终留出最后 12 秒收尾。
+// 非 HTTP 直接调用沿用 96 秒，后台逐口重放仍有各自独立的时限。
+type queueWindow struct{ started time.Time }
+
 func startInteractiveDelayChange(dir, mac string) (*delayChange, actionResp) {
+	return queueWindow{}.start(dir, mac)
+}
+
+func (window queueWindow) start(dir, mac string) (*delayChange, actionResp) {
 	deadline := time.Now().Add(96 * time.Second)
+	if !window.started.IsZero() {
+		deadline = window.started.Add(queueResponseBudget - 12*time.Second)
+	}
 	d, resp := startDelayChange(dir, mac)
 	if d != nil {
 		d.commandDeadline = deadline
@@ -83,7 +95,7 @@ func startDelayChange(dir, mac string) (*delayChange, actionResp) {
 }
 
 // 首次探测可能依次等待 tethering、旧版 connectivity 和 wifi（5+5+8 秒）。
-// 给交互操作留出解析时间，沿用同一个 96 秒截止点。查询和后台任务维持原时限。
+// 给交互操作留出解析时间，沿用本次操作的截止点。查询和后台任务维持原时限。
 const delayProbeSeconds = 22
 
 func (d *delayChange) detectIface() actionResp {
@@ -98,6 +110,9 @@ func (d *delayChange) detectIface() actionResp {
 		}
 		if r := d.preflightQueue(seconds); r.Error != "" {
 			return r
+		}
+		if _, err := d.batchDependency(); err != nil {
+			return actionResp{Error: "rules.json write failed", Status: actionStatusFailed, Detail: "批量写入脚本不可用，未修改设备队列。"}
 		}
 	}
 	rc, out := runBinWithLimits(parent, d.dir, script, []string{"iface"}, seconds, limit)
@@ -198,7 +213,7 @@ func (d *delayChange) iptablesBefore(action string, nextSeconds int) error {
 	if action != "mark" && action != "unmark" {
 		return errors.New("设备打标操作无效")
 	}
-	if d.markBudget(delayMarkSeconds, nextSeconds) == 0 {
+	if action == "mark" && d.markBudget(delayMarkSeconds, nextSeconds) == 0 {
 		return errors.New("剩余时间不足，未执行打标变更")
 	}
 	d.refreshIP()
@@ -213,6 +228,18 @@ func (d *delayChange) iptablesBefore(action string, nextSeconds int) error {
 			d.releaseUncertain = true
 		}
 		return errors.New("设备编号、黑名单或接口已变化")
+	}
+	if action == "unmark" {
+		// 归属检查必须先于预算拒绝，以免按已被接管的编号执行补偿。
+		// 撤标不能消耗释放编号所需的最小提交窗口。
+		delegated, err := d.batchDependency()
+		if err != nil {
+			return err
+		}
+		if delegated {
+			base, _ := scriptExecutionLimits("json_set_batch.sh", "release-device")
+			nextSeconds = max(nextSeconds, base)
+		}
 	}
 	parent, done := httpCommands.acquire()
 	defer done()
@@ -433,7 +460,23 @@ func (d *delayChange) ownsMarkIn(root map[string]any, unmark bool) bool {
 	return err == nil && dm != nil && d.mid > 0 && d.stillOwns(dm)
 }
 
-// 交互式批量提交可能包含 7 个字段、同步文件和清理备份。96 秒以内
+// 兼容脚本必须一次批量提交，不能回落到逐字段写。分别在探测前、
+// 撤标前和实际提交前核验，避免已知无法持久化时仍修改内核状态。
+func (d *delayChange) batchDependency() (bool, error) {
+	if !shouldDelegateJSONSetStub(d.dir) {
+		return false, nil
+	}
+	st, err := os.Lstat(filepath.Join(d.dir, "bin", "json_set_batch.sh"))
+	if err != nil {
+		return true, err
+	}
+	if !st.Mode().IsRegular() || st.Size() == 0 {
+		return true, errors.New("批量写入脚本不可用")
+	}
+	return true, nil
+}
+
+// 交互式批量提交可能包含 7 个字段、同步文件和清理备份。命令窗口内
 // 留 1 秒处理结果，末尾 12 秒供进程回收、锁内读回和 IPC 通知（2+3+5+2）。
 func (d *delayChange) batchSeconds(base int) int {
 	if d.commandDeadline.IsZero() {
@@ -565,11 +608,11 @@ func (d *delayChange) releaseScriptFields(fields map[string]any) error {
 }
 
 func (d *delayChange) writeFields(fields map[string]interface{}) error {
-	if shouldDelegateJSONSetStub(d.dir) {
-		// 明确禁用原生通道时也必须一次批量提交，禁止回落到逐字段写。
-		if _, err := os.Stat(filepath.Join(d.dir, "bin", "json_set_batch.sh")); err != nil {
-			return err
-		}
+	delegated, err := d.batchDependency()
+	if err != nil {
+		return err
+	}
+	if delegated {
 		if d.unmarked {
 			return d.releaseScriptFields(fields)
 		}

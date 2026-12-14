@@ -155,14 +155,18 @@ func appLimitDelayConflict() actionResp {
 
 // actionDelaySet 对零目标执行清除，其他请求必须拿到脚本下发收据后才能保存。
 func actionDelaySet(hncDir string, p map[string]string) actionResp {
+	return queueWindow{}.setDelay(hncDir, p)
+}
+
+func (window queueWindow) setDelay(hncDir string, p map[string]string) actionResp {
 	t, err := parseDelayTarget(p["delay_ms"], p["jitter_ms"], p["loss_pct"])
 	if err != nil {
 		return actionResp{Error: "bad params", Detail: err.Error()}
 	}
 	if !t.active() {
-		return actionDelayClear(hncDir, p)
+		return window.clearDelay(hncDir, p)
 	}
-	d, r := startInteractiveDelayChange(hncDir, p["mac"])
+	d, r := window.start(hncDir, p["mac"])
 	if d == nil {
 		return r
 	}
@@ -189,7 +193,7 @@ func actionDelaySet(hncDir string, p map[string]string) actionResp {
 		// 中断遗留的裸编号可能要首次建双向类、IPv4 和 IPv6 过滤器。
 		budget = d.queueActionBudget(delaySetSeconds, 60, false)
 	case d.newMID:
-		budget = d.queueActionBudget(delayClearSeconds, delaySetSeconds, true)
+		budget = d.firstQueueBudget(delayClearSeconds)
 	case !d.old.active() && anyToRuleBool(d.before["sqm_enabled"]):
 		budget = delayClearSeconds
 	}
@@ -219,7 +223,11 @@ func actionDelaySet(hncDir string, p map[string]string) actionResp {
 // actionDelayClear 有其他持有者时只清 netem，否则清类、过滤器和标记。
 // 清除导致的配置变更一次性落盘；任一步失败均不得提前通知 offload 已解除。
 func actionDelayClear(hncDir string, p map[string]string) actionResp {
-	d, r := startInteractiveDelayChange(hncDir, p["mac"])
+	return queueWindow{}.clearDelay(hncDir, p)
+}
+
+func (window queueWindow) clearDelay(hncDir string, p map[string]string) actionResp {
+	d, r := window.start(hncDir, p["mac"])
 	if d == nil {
 		return r
 	}

@@ -19,11 +19,15 @@ func parseEnabledParam(p map[string]string) (value, ok bool) {
 // actionDeviceSQMSet 和弱网共用同一设备叶。弱网打开时允许预设或取消 SQM，
 // 不抢占 netem；单应用需要把该类变成内部节点，因此拒绝同时启用。
 func actionDeviceSQMSet(hncDir string, p map[string]string) actionResp {
+	return queueWindow{}.setSQM(hncDir, p)
+}
+
+func (window queueWindow) setSQM(hncDir string, p map[string]string) actionResp {
 	enabled, ok := parseEnabledParam(p)
 	if !ok || strings.TrimSpace(p["enabled"]) == "" {
 		return actionResp{Error: "bad params", Detail: "enabled must be true/false"}
 	}
-	d, r := startInteractiveDelayChange(hncDir, p["mac"])
+	d, r := window.start(hncDir, p["mac"])
 	if d == nil {
 		return r
 	}
@@ -57,7 +61,11 @@ func actionDeviceSQMSet(hncDir string, p map[string]string) actionResp {
 	}
 	// 先按本次是否可能需要移除队列、撤销编号，保留对应恢复时间。
 	last := !enabled && anyToRuleBool(d.before["sqm_enabled"]) && !anyToRuleBool(d.before["limit_enabled"])
-	r = d.applySQMWithin(enabled, d.queueActionBudget(delayCommandSeconds, 40, last || d.newMID))
+	budget := d.queueActionBudget(delayCommandSeconds, 40, last)
+	if d.newMID {
+		budget = d.firstQueueBudget(delayCommandSeconds)
+	}
+	r = d.applySQMWithin(enabled, budget)
 	if !r.OK {
 		if r.Status == actionStatusPartial {
 			return d.compensateSQM(r)
