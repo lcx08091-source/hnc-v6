@@ -247,10 +247,20 @@ func (d *delayChange) claimFirstMark() (int, error) {
 	return mid, nil
 }
 
+// 取得编号不代表内核已生效。首次与恢复都重新确认同一份规则中的归属和封禁状态。
+func (d *delayChange) applyNativeMark() error {
+	root, err := readControlRules(d.dir, nil)
+	if err != nil || !d.ownsMarkIn(root, false) {
+		return errors.New("无法确认打标前的设备编号或接口归属")
+	}
+	d.refreshIP()
+	return applyDeviceFirewallAtomic(d.dir, d.iface, d.mac, d.ip, d.mid, true, rmacBlacklistedMACSet(root)[d.mac])
+}
+
 // 编号写盘后若进程被中断，队列计划尚未生成。仅有编号不能证明已打标。
 // 对未被策略使用的旧编号先幂等恢复，并保持 newMID=false，后续失败不能释放旧编号。
 func (d *delayChange) repairUnusedMark(nextSeconds int) actionResp {
-	if useNativeDataplane(d.dir) || d.old.active() || d.owners.needsMark(d.mac, d.mid, d.before) ||
+	if d.old.active() || d.owners.needsMark(d.mac, d.mid, d.before) ||
 		d.owners.holds(d.iface, d.mac, d.mid, d.before) || anyToRuleBool(d.before["limit_enabled"]) ||
 		anyToRuleBool(d.before["sqm_enabled"]) || anyToRuleBool(d.before["limit_pending_sync"]) {
 		return actionResp{}
@@ -269,7 +279,12 @@ func (d *delayChange) repairUnusedMark(nextSeconds int) actionResp {
 	if !available() {
 		return actionResp{Error: "conflict", Status: actionStatusFailed, Detail: "设备编号、队列策略或接口已变化，请刷新后重试。"}
 	}
-	err := d.iptablesBefore("mark", nextSeconds)
+	var err error
+	if useNativeDataplane(d.dir) {
+		err = d.applyNativeMark()
+	} else {
+		err = d.iptablesBefore("mark", nextSeconds)
+	}
 	if err == nil && available() {
 		return actionResp{}
 	}
@@ -343,9 +358,7 @@ func (d *delayChange) allocate(nextSeconds int) actionResp {
 		return actionResp{Error: "mid assign failed", Detail: err.Error()}
 	}
 	d.mid, d.newMID = mid, true
-	d.refreshIP()
-	err = applyDeviceFirewallAtomic(d.dir, d.iface, d.mac, d.ip, mid, true, rulesStore.IsBlacklisted(d.dir, d.mac))
-	if err != nil {
+	if err = d.applyNativeMark(); err != nil {
 		r := actionResp{Error: "mid assign failed", Detail: err.Error()}
 		return d.releaseNew(r, false)
 	}
