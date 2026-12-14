@@ -11,10 +11,10 @@ import (
 )
 
 // IFB 入口先于防火墙打标。设备类、fw 和 IPv4 分类器都存在，也不能证明
-// IPv6 上传会进入该类。只处理本设备的上行 /128，不改双向周期同步快照。
+// IPv6 上传会进入该类。双向限速同时核实 AP 的目的地址，不改周期同步快照。
 var (
-	limitIFBFiltersFn = readDeviceRootFilters
-	limitSyncIFBV6Fn  = syncLimitIFBV6
+	limitRootFiltersFn = readDeviceRootFilters
+	limitSyncV6Fn      = syncLimitDeviceV6
 )
 
 // 先从完整邻居清单确定唯一归属和占用，再合入可验证的短期宽限地址。
@@ -59,22 +59,26 @@ func limitLiveV6(dir, iface, mac string, idx, ifb, mid int) ([]string, bool, err
 	return merged, len(live) > 0, err
 }
 
-// 同源地址落到其他类时，不能凭一个同名条目确认命中，也不允许跨设备删除。
-func ifbV6Snapshot(filters []deviceRootFilter, mid int, want []string) ([]string, error) {
+// 同地址落到其他类时，不能凭一个同名条目确认命中，也不允许跨设备删除。
+func deviceV6Snapshot(filters []deviceRootFilter, mid int, want []string, up bool) ([]string, error) {
 	var current []string
 	for _, f := range filters {
 		if f.Hash || f.Kind != "u32" || f.Protocol != rtnlEthPIPv6 {
 			continue
 		}
-		if !f.deviceSignature(mid, 0, 0, true) || f.Handle == 0 {
-			if slices.Contains(want, f.Source) {
-				return nil, fmt.Errorf("IFB IPv6 源地址 %s 分类归属冲突", f.Source)
+		key := f.Destination
+		if up {
+			key = f.Source
+		}
+		if !f.deviceSignature(mid, 0, 0, up) || f.Handle == 0 {
+			if slices.Contains(want, key) {
+				return nil, fmt.Errorf("IPv6 地址 %s 分类归属冲突", key)
 			}
 			continue
 		}
-		ip := net.ParseIP(f.Source)
+		ip := net.ParseIP(key)
 		if !isSubtreeGlobalOrULAIPv6(ip) {
-			return nil, errors.New("IFB 设备分类地址无效")
+			return nil, errors.New("IPv6 设备分类地址无效")
 		}
 		current = append(current, ip.String())
 	}
@@ -82,15 +86,15 @@ func ifbV6Snapshot(filters []deviceRootFilter, mid int, want []string) ([]string
 	return current, nil
 }
 
-func readLimitIFBV6(ifb, mid int, want []string) ([]string, error) {
-	dump, err := limitIFBFiltersFn(ifb)
+func readLimitDeviceV6(idx, mid int, want []string, up bool) ([]string, error) {
+	dump, err := limitRootFiltersFn(idx)
 	if err != nil {
 		return nil, err
 	}
-	return ifbV6Snapshot(dump, mid, want)
+	return deviceV6Snapshot(dump, mid, want, up)
 }
 
-func syncLimitIFBV6(dir string, ifb, mid int, want []string, guard func() error) error {
+func syncLimitDeviceV6(dir string, idx, mid int, want []string, up bool, guard func() error) error {
 	fd, err := openRTNetlinkSocket()
 	if err != nil {
 		return err
@@ -100,15 +104,16 @@ func syncLimitIFBV6(dir string, ifb, mid int, want []string, guard func() error)
 	for _, addr := range want {
 		ips = append(ips, net.ParseIP(addr))
 	}
-	_, err = syncOwnedDeviceV6Guarded(dir, fd, ifb, mid, ips, true, guard)
+	_, err = syncOwnedDeviceV6Guarded(dir, fd, idx, mid, ips, up, guard)
 	return err
 }
 
 type limitIFBV6Plan struct {
-	dir, iface, mac string
-	idx, ifb, mid   int
-	before, want    []string
-	needed, restore bool
+	dir, iface, mac                    string
+	idx, ifb, mid                      int
+	before, want                       []string
+	needed, restore                    bool
+	down, previousDown, hasDownFilters bool
 }
 
 func (p *limitIFBV6Plan) prepare(ip string, needed, existed bool) error {
@@ -131,7 +136,7 @@ func (p *limitIFBV6Plan) prepare(ip string, needed, existed bool) error {
 		}
 	}
 	if existed || len(p.want) > 0 {
-		before, err := readLimitIFBV6(p.ifb, p.mid, p.want)
+		before, err := readLimitDeviceV6(p.ifb, p.mid, p.want, true)
 		if err != nil {
 			return err
 		}
@@ -140,20 +145,30 @@ func (p *limitIFBV6Plan) prepare(ip string, needed, existed bool) error {
 		}
 		p.before = before
 	}
+	if (needed && p.down) || (existed && p.previousDown) {
+		dn, err := readLimitDeviceV6(p.idx, p.mid, p.want, false)
+		if err != nil {
+			return err
+		}
+		if !p.previousDown && len(dn) > 0 {
+			return errors.New("未确认旧 IPv6 下行分类器的设备类")
+		}
+		p.hasDownFilters = len(dn) > 0
+	}
 	return nil
 }
 
 func (p limitIFBV6Plan) apply(undo bool, guard func() error) error {
-	target := p.want
+	target, down := p.want, p.down
 	if undo {
 		if !p.restore {
 			return nil
 		}
-		target = p.before
+		target, down = p.before, p.previousDown
 	} else if !p.needed {
 		return nil
 	}
-	if len(p.before) == 0 && len(p.want) == 0 {
+	if len(p.before) == 0 && len(p.want) == 0 && !p.hasDownFilters {
 		return nil
 	}
 
@@ -185,18 +200,32 @@ func (p limitIFBV6Plan) apply(undo bool, guard func() error) error {
 	if err := limitIFBReady(p.idx, p.ifb, len(target) > 0); err != nil {
 		return err
 	}
-	if err := limitSyncIFBV6Fn(p.dir, p.ifb, p.mid, target, check); err != nil {
+	// 同一把锁内完成两个方向，不能让更新一个方向的回执早于另一个方向。
+	// 仅有上行类时无需假造下行类。
+	sync := func(idx int, up bool) error {
+		if err := check(); err != nil {
+			return err
+		}
+		if err := limitSyncV6Fn(p.dir, idx, p.mid, target, up, check); err != nil {
+			return err
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		got, err := readLimitDeviceV6(idx, p.mid, target, up)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(got, target) {
+			return fmt.Errorf("ifindex=%d 的 IPv6 分类读回不一致", idx)
+		}
+		return nil
+	}
+	if err := sync(p.ifb, true); err != nil {
 		return err
 	}
-	if err := check(); err != nil {
-		return err
-	}
-	got, err := readLimitIFBV6(p.ifb, p.mid, target)
-	if err != nil {
-		return err
-	}
-	if !slices.Equal(got, target) {
-		return errors.New("设备 IPv6 上行分类读回不一致")
+	if down {
+		return sync(p.idx, false)
 	}
 	return nil
 }
@@ -217,11 +246,11 @@ func verifyLimitIFBSources(dir, iface, mac, ipv4 string, idx, ifb, mid int) erro
 	if err := limitIFBReady(idx, ifb, len(ips) > 0); err != nil {
 		return err
 	}
-	dump, err := limitIFBFiltersFn(ifb)
+	dump, err := limitRootFiltersFn(ifb)
 	if err != nil {
 		return err
 	}
-	got, err := ifbV6Snapshot(dump, mid, ips)
+	got, err := deviceV6Snapshot(dump, mid, ips, true)
 	if err != nil {
 		return err
 	}

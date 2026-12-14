@@ -40,6 +40,7 @@ type hnc08Kernel struct {
 	rates      map[int]map[uint16]uint64
 	uplinkV4   map[uint16]string
 	uplinkV6   map[uint16][]string
+	downlinkV6 map[uint16][]string
 	idx        map[string]int
 	upsertErr  map[int]error
 	delErr     map[int]error
@@ -52,7 +53,7 @@ type hnc08Kernel struct {
 
 func newHNC08Kernel() *hnc08Kernel {
 	return &hnc08Kernel{
-		uplinkV4: map[uint16]string{}, uplinkV6: map[uint16][]string{},
+		uplinkV4: map[uint16]string{}, uplinkV6: map[uint16][]string{}, downlinkV6: map[uint16][]string{},
 		rates: map[int]map[uint16]uint64{
 			hnc08Down: {1: DefaultHTBRootRateBps},
 			hnc08Up:   {1: DefaultHTBRootRateBps},
@@ -147,6 +148,8 @@ func (k *hnc08Kernel) del(_ string, ifidx int, minor uint16, _, _ uint32) error 
 	if ifidx == k.idx["ifb0"] {
 		delete(k.uplinkV4, minor)
 		delete(k.uplinkV6, minor)
+	} else if ifidx == k.idx[hnc08Iface] {
+		delete(k.downlinkV6, minor)
 	}
 	return nil
 }

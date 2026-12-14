@@ -261,7 +261,8 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		prev.UpMode = limitUpModePolice
 	}
 
-	sources := limitIFBV6Plan{dir: dir, iface: iface, mac: mac, idx: idx, ifb: ifb, mid: mid}
+	sources := limitIFBV6Plan{dir: dir, iface: iface, mac: mac, idx: idx, ifb: ifb, mid: mid,
+		down: dnBps > 0 || sharedDn, previousDown: prev.DownExisted}
 	if err := sources.prepare(ip, upBps > 0 || sharedUp, prev.UpExisted); err != nil {
 		res.Cause = "上行分类基线不可读: " + err.Error()
 		return res
@@ -323,7 +324,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		if err := guard(); err != nil {
 			return lost(err)
 		}
-		if res.UpTouched && res.Verified {
+		if res.Verified && (res.UpTouched || res.DownTouched && prev.UpExisted && prev.DownExisted) {
 			if err := sources.verifyRollback(prev, guard); err != nil {
 				res.CompensateErr += " 上行分类恢复失败: " + err.Error()
 				res.Compensated, res.Verified, res.PendingRepair = false, false, true
@@ -429,7 +430,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		return lost(err)
 	}
 	if err := sources.apply(false, guard); err != nil {
-		return fail(limitStepUp, fmt.Errorf("IPv6 上行分类: %w", err))
+		return fail(limitStepUp, fmt.Errorf("IPv6 设备分类: %w", err))
 	}
 	if err := checkLimitQueues(dir, iface, mac, ip, mid, idx, ifb, dnBps, upBps, sharedDn, sharedUp); err != nil {
 		return fail(limitStepUp, err)

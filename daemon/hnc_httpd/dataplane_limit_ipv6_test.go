@@ -38,15 +38,27 @@ func (k *hnc08Kernel) installUplinkFilters(t *testing.T) {
 		}
 		return all, nil
 	}
-	read, sync := limitIFBFiltersFn, limitSyncIFBV6Fn
-	t.Cleanup(func() { limitIFBFiltersFn, limitSyncIFBV6Fn = read, sync })
-	limitIFBFiltersFn = func(idx int) ([]deviceRootFilter, error) {
+	read, sync := limitRootFiltersFn, limitSyncV6Fn
+	t.Cleanup(func() { limitRootFiltersFn, limitSyncV6Fn = read, sync })
+	limitRootFiltersFn = func(idx int) ([]deviceRootFilter, error) {
 		k.mu.Lock()
 		defer k.mu.Unlock()
+		var out []deviceRootFilter
+		if idx == k.idx[hnc08Iface] {
+			for minor, ips := range k.downlinkV6 {
+				mid, ok := midFromHTBClassMinor(minor)
+				if !ok {
+					continue
+				}
+				for _, ip := range ips {
+					out = append(out, deviceRootFilter{ClassID: rtnlHtbRootMaj | uint32(minor), Kind: "u32", Handle: uint32(len(out) + 1), Protocol: rtnlEthPIPv6, Priority: uint16(200 + mid), Destination: ip})
+				}
+			}
+			return out, nil
+		}
 		if idx != k.idx["ifb0"] {
 			return nil, errors.New("wrong IFB")
 		}
-		var out []deviceRootFilter
 		push := func(minor uint16, ip string, proto, prio uint16) {
 			out = append(out, deviceRootFilter{ClassID: rtnlHtbRootMaj | uint32(minor), Kind: "u32", Handle: uint32(len(out) + 1), Protocol: proto, Priority: prio, Source: ip})
 		}
@@ -64,14 +76,18 @@ func (k *hnc08Kernel) installUplinkFilters(t *testing.T) {
 		}
 		return out, nil
 	}
-	limitSyncIFBV6Fn = func(_ string, idx, mid int, ips []string, guard func() error) error {
+	limitSyncV6Fn = func(_ string, idx, mid int, ips []string, up bool, guard func() error) error {
 		if err := guard(); err != nil {
 			return err
 		}
 		k.mu.Lock()
 		defer k.mu.Unlock()
 		minor := hnc08Minor(t, mid)
-		if idx != k.idx["ifb0"] || k.rates[idx][minor] == 0 {
+		if !up && idx == k.idx[hnc08Iface] && k.rates[idx][minor] > 0 {
+			k.downlinkV6[minor] = slices.Clone(ips)
+			return nil
+		}
+		if !up || idx != k.idx["ifb0"] || k.rates[idx][minor] == 0 {
 			return errors.New("device class not found")
 		}
 		k.uplinkV6[minor] = slices.Clone(ips)

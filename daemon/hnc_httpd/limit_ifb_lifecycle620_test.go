@@ -25,19 +25,23 @@ func TestLimitIFB620UnderLease(t *testing.T) {
 				}
 			}
 			nativeCollectDevIPv6Fn = func(string, string, string) []string { return []string{limitTestIPv6, limitTestIPv6, "fe80::1"} }
-			sync := limitSyncIFBV6Fn
+			sync := limitSyncV6Fn
 			var calls int
-			limitSyncIFBV6Fn = func(d string, idx, m int, ips []string, guard func() error) error {
-				calls++
+			limitSyncV6Fn = func(d string, idx, m int, ips []string, up bool, guard func() error) error {
+				if up {
+					calls++
+				} else if idx != hnc08Down || mode == "pure-up" {
+					t.Fatalf("unexpected AP class %d", idx)
+				}
 				for _, path := range []string{filepath.Join(dir, "run", "tc_action.lock"), filepath.Join(dir, "run", "v6_sync.lock"), limitRepairPath(dir, mid)} {
 					if _, err := os.Stat(path); err != nil {
 						t.Fatalf("not under lease: %v", err)
 					}
 				}
-				if d != dir || m != mid || idx != hnc08Up || !slices.Equal(ips, []string{limitTestIPv6}) {
+				if d != dir || m != mid || up && idx != hnc08Up || !slices.Equal(ips, []string{limitTestIPv6}) {
 					t.Fatalf("unexpected scope %d %d %v", idx, m, ips)
 				}
-				return sync(d, idx, m, ips, guard)
+				return sync(d, idx, m, ips, up, guard)
 			}
 			var r limitNativeResult
 			if mode == "shared-clear" {
@@ -51,6 +55,9 @@ func TestLimitIFB620UnderLease(t *testing.T) {
 			}
 			if !r.OK || !r.Verified || r.PendingRepair || calls != 1 || !slices.Equal(k.uplinkV6[minor], []string{limitTestIPv6}) {
 				t.Fatalf("not applied under lock: %+v calls=%d", r, calls)
+			}
+			if mode != "pure-up" && !slices.Equal(k.downlinkV6[minor], []string{limitTestIPv6}) {
+				t.Fatalf("deferred download selector %v", k.downlinkV6)
 			}
 			if mode == "shared-clear" && k.rates[hnc08Up][minor] != DefaultHTBRootRateBps {
 				t.Fatal("shared IFB still limited")
@@ -144,12 +151,12 @@ func TestLimitIFB620GraceAndReassignment(t *testing.T) {
 }
 
 func TestLimitIFB620IncompleteReadback(t *testing.T) {
-	for _, mode := range []string{"ack-only", "duplicate", "foreign", "read-failed", "no-ingress", "unreadable-neighbours", "new-interface", "changed-owner", "new-repair-ticket", "lost-v4"} {
+	for _, mode := range []string{"ack-only", "ack-only-down", "duplicate", "foreign", "read-failed", "no-ingress", "unreadable-neighbours", "new-interface", "changed-owner", "new-repair-ticket", "lost-v4"} {
 		t.Run(mode, func(t *testing.T) {
 			k, dir, minor := hnc08Env(t)
 			mid, _ := midFromHTBClassMinor(minor)
 			nativeCollectDevIPv6Fn = func(string, string, string) []string { return []string{limitTestIPv6} }
-			read, sync := limitIFBFiltersFn, limitSyncIFBV6Fn
+			read, sync := limitRootFiltersFn, limitSyncV6Fn
 			did := false
 			switch mode {
 			case "unreadable-neighbours":
@@ -166,14 +173,20 @@ func TestLimitIFB620IncompleteReadback(t *testing.T) {
 			case "foreign":
 				k.uplinkV6[hnc08Minor(t, mid%99+1)] = []string{limitTestIPv6}
 			case "read-failed":
-				limitIFBFiltersFn = func(idx int) ([]deviceRootFilter, error) {
+				limitRootFiltersFn = func(idx int) ([]deviceRootFilter, error) {
 					if did {
 						return nil, errors.New("truncated filter dump")
 					}
 					return read(idx)
 				}
 			}
-			limitSyncIFBV6Fn = func(d string, idx, m int, ips []string, guard func() error) error {
+			limitSyncV6Fn = func(d string, idx, m int, ips []string, up bool, guard func() error) error {
+				if !up {
+					if mode == "ack-only-down" {
+						return nil
+					}
+					return sync(d, idx, m, ips, up, guard)
+				}
 				did = true
 				switch mode {
 				case "ack-only":
@@ -191,7 +204,7 @@ func TestLimitIFB620IncompleteReadback(t *testing.T) {
 				case "lost-v4":
 					delete(k.uplinkV4, minor)
 				}
-				return sync(d, idx, m, ips, guard)
+				return sync(d, idx, m, ips, up, guard)
 			}
 			r := tryNativeRuleSetEx(dir, hnc08MAC, "20", "5")
 			if r.OK {
@@ -258,7 +271,7 @@ func TestLimitIFB620UndoClear(t *testing.T) {
 				t.Fatal(err)
 			}
 			if mode == "same-device" {
-				if !r.Verified || !r.Compensated || !slices.Equal(k.uplinkV6[minor], []string{limitTestIPv6}) || k.uplinkV4[minor] != hnc08IP || k.rates[hnc08Up][minor] != hnc08Bps(t, "2") {
+				if !r.Verified || !r.Compensated || !slices.Equal(k.downlinkV6[minor], []string{limitTestIPv6}) || !slices.Equal(k.uplinkV6[minor], []string{limitTestIPv6}) || k.uplinkV4[minor] != hnc08IP || k.rates[hnc08Up][minor] != hnc08Bps(t, "2") {
 					t.Fatalf("selectors not restored %+v", r)
 				}
 			} else if r.Verified || len(k.uplinkV6[minor]) != 0 || (mode == "new-v4-owner" && k.uplinkV4[minor] != "") {
