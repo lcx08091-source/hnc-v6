@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -171,10 +172,12 @@ type Resolver struct {
 	mdnsMulticastTarget *net.UDPAddr
 	mdnsQueryOnceFn     func(ctx context.Context, qname string, dst *net.UDPAddr, multicast bool, timeout time.Duration) (string, bool, error)
 
-	cacheMu    sync.Mutex
-	cacheLoad  bool
-	cacheTab   map[string]cacheEntry
-	cacheDirty bool
+	// 整个解析器生命周期内只允许一次额外的冷启动超时恢复，连接风暴不能放大查询。
+	dhcpTimeoutRetried atomic.Bool
+	cacheMu            sync.Mutex
+	cacheLoad          bool
+	cacheTab           map[string]cacheEntry
+	cacheDirty         bool
 }
 
 type cacheEntry struct {
@@ -439,19 +442,34 @@ func (r *Resolver) dhcpOut(ctx context.Context) []byte {
 	if ctx.Err() != nil {
 		return nil
 	}
+	b, err := r.readDHCP(ctx)
+	// 冷启动时首个进程可能在读取租约前已被取消。只补一次子命令超时，
+	// 权限、缺依赖、空结果、正常未命中、上层停止都不触发。保持每次 1 秒上限。
+	if err == context.DeadlineExceeded && ctx.Err() == nil && r.dhcpTimeoutRetried.CompareAndSwap(false, true) {
+		b, err = r.readDHCP(ctx)
+	}
+	if err != nil || ctx.Err() != nil {
+		return nil
+	}
+	return b
+}
+
+func (r *Resolver) readDHCP(ctx context.Context) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if r.RunDumpsys != nil {
-		b, _ := r.RunDumpsys()
-		return b
+		return r.RunDumpsys()
 	}
 	subCtx, cancel := context.WithTimeout(ctx, dumpsysTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(subCtx, "dumpsys", "network_stack")
 	safeexec.Harden(cmd, time.Second)
 	b, err := cmd.Output()
-	if err != nil {
-		return nil
+	if err != nil && subCtx.Err() != nil {
+		return nil, subCtx.Err()
 	}
-	return b
+	return b, err
 }
 
 // tryMDNS 优先走 RunMDNS 测试钩子; 生产默认路径用纯 Go net.UDPConn 执行
