@@ -20,10 +20,11 @@
   </defs>
 </svg>
 <div class="cl-section" id="release-v6-2-0-rc-4" data-version="v6.2.0-rc.4" data-version-code="6019304">
-  <div class="cl-title">v6.2.0-rc.4 候选版 · 设备上线后的采集恢复</div>
+  <div class="cl-title">v6.2.0-rc.4 候选版 · 采集恢复与弱网设置</div>
   <ul>
     <li>修复设备已重新上线，DPI 页面仍要等到空闲周期结束才显示首份样本的问题。</li>
-    <li>保留空闲时的采样间隔，重复通知不增加写盘次数。保留 RC3 对限速、弱网恢复和设备归属的修复。</li>
+    <li>保留空闲时的采样间隔，重复通知不增加写盘次数。</li>
+    <li>修复弱网和单设备低延迟设置过早超时。队列持续占用时提示稍后重试，首次分配标记前复核已有策略。</li>
     <li>Dev 候选，待 Android Root 真机验收。备份配置和旧包，关闭热点后安装并重启。稳定版仍为 v6.1.1。</li>
   </ul>
 </div>
