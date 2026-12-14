@@ -29,7 +29,7 @@ func (s State) CaptureObservation(now time.Time) (status, reason string) {
 			return "idle", "等待可用的热点接口"
 		case "opening capture", "capture rebinding":
 			return "waiting", "正在连接热点采集接口"
-		case "invalid capture configuration":
+		case "invalid capture configuration", "invalid_config":
 			return "blind", "采集配置损坏，已暂停采集"
 		case "capture stopped":
 			return "blind", "热点采集已停止"

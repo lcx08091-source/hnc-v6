@@ -5,7 +5,9 @@ import (
 	"log"
 	"path/filepath"
 	"sync/atomic"
+	"time"
 
+	"hnc.io/dpid/activity"
 	"hnc.io/dpid/capture"
 	"hnc.io/dpid/output"
 	"hnc.io/dpid/rebind"
@@ -195,14 +197,42 @@ func (m *manualRebind) prepare(ctx context.Context, cfg Config, sw *output.Write
 			mode = ModeBlind
 		}
 		sw.SetMode(string(mode), m.blocked, "", false, false, false)
-		_ = sw.Flush()
-		clearCrashFlag(cfg.RunDir)
-		m.finish(m.blocked, nil)
+		if !m.waitBlocked(ctx, cfg, sw) {
+			return false
+		}
+	}
+}
+
+// 手动停用后采样任务已经退出。沿用启动时禁用采集的心跳，仅更新快照，
+// 不重置统计、不开启采集。无效通知不能推迟心跳，只有新请求能触发交接。
+func (m *manualRebind) waitBlocked(ctx context.Context, cfg Config, sw *output.Writer) bool {
+	warned := false
+	flush := func() {
+		err := sw.Flush()
+		if err != nil && !warned {
+			log.Printf("WARN: publish blocked capture state: %v", err)
+		}
+		warned = err != nil
+	}
+	flush()
+	clearCrashFlag(cfg.RunDir)
+	m.finish(m.blocked, nil)
+	next := time.NewTimer(activity.BlindFlushEvery(actReader.Get()))
+	defer next.Stop()
+	for {
 		select {
 		case <-ctx.Done():
 			return false
 		case <-m.wake:
-			m.begin(cfg)
+			if ctx.Err() == nil && m.begin(cfg) {
+				return true
+			}
+		case <-next.C:
+			if ctx.Err() != nil {
+				return false
+			}
+			flush()
+			next.Reset(activity.BlindFlushEvery(actReader.Get()))
 		}
 	}
 }

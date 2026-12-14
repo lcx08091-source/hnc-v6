@@ -81,6 +81,9 @@ func TestDPIStateObservationContract(t *testing.T) {
 	}
 	for _, tc := range []struct{ mode, reason, want string }{
 		{"disabled", "disable_capture=true", "disabled"},
+		{"disabled", "disabled", "disabled"},
+		{"blind", "invalid_config", "blind"},
+		{"blind", "invalid capture configuration", "blind"},
 		{"blind", "no hotspot iface detected", "idle"},
 		{"blind", "AF_PACKET unavailable: EPERM", "blind"},
 		{"crash_loop", "err", "blind"},
@@ -91,6 +94,17 @@ func TestDPIStateObservationContract(t *testing.T) {
 		writer.ObserveCaptureStats(epoch, output.Stats{Packets: 7, FlowEvents: 6}, true, now)
 		flush()
 		state = get(true, tc.want)
+		if tc.reason == "invalid_config" || tc.reason == "invalid capture configuration" {
+			if state["capture_reason"] != "采集配置损坏，已暂停采集" || state["blind_reason"] != tc.reason {
+				t.Errorf("配置错误提示与原始原因不符 %v", state)
+			}
+		}
+		if tc.want == "disabled" || tc.want == "blind" {
+			later := normalizeDPIState(state, time.Now().Add(91*time.Second))
+			if later["capture_status"] != "stale" || later["capture_available"] != false {
+				t.Errorf("停止刷新后仍信任旧的 %s 快照", tc.want)
+			}
+		}
 		if _, ok := state["stats_sampled_at"]; ok {
 			t.Fatal("绑定变更后接受了旧样本")
 		}

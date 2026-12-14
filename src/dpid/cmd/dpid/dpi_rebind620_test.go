@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"hnc.io/dpid/activity"
@@ -153,15 +154,21 @@ func startManualAP(t *testing.T, active bool) *manualAP {
 		}
 	})
 	if active {
-		until := time.Now().Add(2 * time.Second)
-		for a.readers.Load() != 1 && time.Now().Before(until) {
-			time.Sleep(time.Millisecond)
-		}
-		if a.readers.Load() != 1 {
-			t.Fatal("initial capture did not start")
-		}
+		a.waitForReader(t)
 	}
 	return a
+}
+
+// 先发布绑定回执，再进入 Run。与首次启动使用相同的时间上限。
+func (a *manualAP) waitForReader(t *testing.T) {
+	t.Helper()
+	until := time.Now().Add(2 * time.Second)
+	for a.readers.Load() == 0 && time.Now().Before(until) {
+		time.Sleep(time.Millisecond)
+	}
+	if a.readers.Load() != 1 || a.maxReaders.Load() != 1 || a.opens.Load()-a.closed.Load() != 1 {
+		t.Fatalf("expected one reader, opened=%d closed=%d readers=%d max=%d", a.opens.Load(), a.closed.Load(), a.readers.Load(), a.maxReaders.Load())
+	}
 }
 
 func (a *manualAP) check(t *testing.T, target, want string) {
@@ -197,14 +204,142 @@ func TestManualRebindPrivacyRevocationAndRecovery(t *testing.T) {
 	a.check(t, "auto", rebind.Disabled)
 	a.write(t, a.configPath, "{")
 	a.check(t, "auto", "invalid_config")
+	state := blockedCaptureState(t, a.cfg.RunDir)
+	if state.BlindReason != "invalid_config" || state.CaptureStatus != "blind" || state.CaptureReason != "采集配置损坏，已暂停采集" {
+		t.Fatalf("配置损坏未准确报告: %q, %q, %q", state.BlindReason, state.CaptureStatus, state.CaptureReason)
+	}
 	if a.readers.Load() != 0 || a.opens.Load() != a.closed.Load() {
 		t.Fatal("capture still running after user revocation")
 	}
 	a.enable(t, true)
 	a.check(t, "auto", rebind.Bound)
-	if a.readers.Load() != 1 {
-		t.Fatal("valid config did not recover")
+	a.waitForReader(t)
+}
+
+func blockedCaptureState(t *testing.T, dir string) output.State {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, stateFileName))
+	if err != nil {
+		t.Fatal(err)
 	}
+	var state output.State
+	if err := json.Unmarshal(b, &state); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+// 模拟时间跨过多次 90 秒快照期限，读取实际发布的文件。状态心跳不应
+// 重新启用采集，进程停止后也不能让已过期的快照看起来仍有效。
+func TestManualRebindBlockedHeartbeat(t *testing.T) {
+	for _, tc := range []struct {
+		blocked, status string
+		idle            bool
+		every           time.Duration
+	}{
+		{rebind.Disabled, "disabled", false, 10 * time.Second},
+		{rebind.Disabled, "disabled", true, 30 * time.Second},
+		{"invalid_config", "blind", false, 10 * time.Second},
+	} {
+		t.Run(tc.blocked+"-"+tc.every.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				dir := t.TempDir()
+				old := actReader
+				actReader = activity.NewReader(dir)
+				defer func() { actReader = old }()
+				if tc.idle {
+					putIdleActivity(t, dir, false)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				sw := output.NewWriter(filepath.Join(dir, stateFileName), "test")
+				m := newManualRebind(dir, "")
+				m.blocked = tc.blocked
+				done := make(chan bool, 1)
+				go func() { done <- m.prepare(ctx, Config{RunDir: dir}, sw) }()
+				synctest.Wait()
+				first := blockedCaptureState(t, dir)
+				time.Sleep(tc.every - time.Second)
+				// 无关联请求的重复目录通知既不能立刻写盘，也不能重置等待。
+				m.notify()
+				synctest.Wait()
+				if got := blockedCaptureState(t, dir); got.GeneratedAt != first.GeneratedAt {
+					t.Fatal("心跳早于约定间隔")
+				}
+				time.Sleep(time.Second)
+				for elapsed := tc.every; elapsed <= 240*time.Second; elapsed += tc.every {
+					synctest.Wait()
+					state := blockedCaptureState(t, dir)
+					got, _ := state.CaptureObservation(time.Now())
+					if got != tc.status || state.CaptureStatus != got || state.GeneratedAt != time.Now().Unix() ||
+						state.CaptureAvailable || state.StatsSampledAt != 0 || state.LastCaptureEventAt != 0 || state.Stats.Packets != 0 {
+						t.Fatalf("阻塞 %s 后状态=%s, 快照年龄=%ds, 可采集=%t", elapsed, got, time.Now().Unix()-state.GeneratedAt, state.CaptureAvailable)
+					}
+					if tc.idle && elapsed%time.Minute == 0 {
+						putIdleActivity(t, dir, false)
+					}
+					time.Sleep(tc.every)
+				}
+				synctest.Wait()
+				cancel()
+				if <-done {
+					t.Fatal("已取消的等待恢复了采集")
+				}
+				time.Sleep(91 * time.Second)
+				if got, _ := blockedCaptureState(t, dir).CaptureObservation(time.Now()); got != "stale" {
+					t.Fatalf("停止后旧快照应过期，得到 %s", got)
+				}
+			})
+		})
+	}
+}
+
+func TestManualRebindBlockedWriteRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, stateFileName)
+		// 令初次发布与第一次心跳都无法替换快照。
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		old := actReader
+		actReader = activity.NewReader(dir)
+		defer func() { actReader = old }()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		m := newManualRebind(dir, "")
+		m.blocked = rebind.Disabled
+		sw := output.NewWriter(path, "test")
+		done := make(chan bool, 1)
+		go func() { done <- m.prepare(ctx, Config{RunDir: dir}, sw) }()
+		synctest.Wait()
+		time.Sleep(11 * time.Second)
+		synctest.Wait()
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		putIdleActivity(t, dir, false)
+		time.Sleep(9 * time.Second)
+		synctest.Wait()
+		recovered := blockedCaptureState(t, dir)
+		if recovered.CaptureStatus != "disabled" || recovered.GeneratedAt != time.Now().Unix() {
+			t.Fatal("写入恢复后未发布关闭状态")
+		}
+		time.Sleep(29 * time.Second)
+		synctest.Wait()
+		if blockedCaptureState(t, dir).GeneratedAt != recovered.GeneratedAt {
+			t.Fatal("未随热点空闲切换到低频心跳")
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if blockedCaptureState(t, dir).GeneratedAt != time.Now().Unix() {
+			t.Fatal("空闲时未按时发布心跳")
+		}
+		cancel()
+		if <-done {
+			t.Fatal("恢复状态文件写入不应重启采集")
+		}
+	})
 }
 
 func TestManualRebindIdleDoesNotFabricateTraffic(t *testing.T) {
