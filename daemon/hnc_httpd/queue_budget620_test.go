@@ -172,3 +172,27 @@ func TestQueueBudget620TakeoverFirst(t *testing.T) {
 		})
 	}
 }
+
+// 双栈撤标还会核验 IPv6 历史地址及防火墙读回。旧实现共享普通打标
+// 的 24 秒时限，即使总预算足够也会杀掉尚在核验的脚本。
+func TestQueueBudget620SlowUnmark(t *testing.T) {
+	dir := delayTestEnv(t, `"delay_enabled":true,"delay_ms":30`, "exit 77")
+	writeStub(t, dir, "iptables_manager.sh", `[ "$1" = unmark ] || exit 77
+echo "started $*" >> "$HNC_DIR/run/calls.log"
+sleep 25 || exit 78
+echo finished >> "$HNC_DIR/run/calls.log"`)
+	d, r := startInteractiveDelayChange(dir, delayTestMAC)
+	if d == nil {
+		t.Fatal(r)
+	}
+	d.iface = "wlan2"
+	start := time.Now()
+	d.commandDeadline = start.Add(57 * time.Second)
+	err := d.iptables("unmark")
+	elapsed := time.Since(start)
+	log := aqCalls(t, dir)
+	t.Logf("elapsed=%v writes=%q err=%v", elapsed, log, err)
+	if err != nil || elapsed < 25*time.Second || elapsed > 38*time.Second || !d.unmarked || !strings.HasSuffix(log, "finished\n") || d.batchSeconds(execTimeoutSec) < execTimeoutSec {
+		t.Fatalf("撤标应核验完整回执并为写回留时间 elapsed=%v err=%v calls=%q", elapsed, err, log)
+	}
+}

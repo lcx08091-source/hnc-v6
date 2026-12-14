@@ -53,6 +53,9 @@ func (window queueWindow) start(dir, mac string) (*delayChange, actionResp) {
 	d, resp := startDelayChange(dir, mac)
 	if d != nil {
 		d.commandDeadline = deadline
+		if d.queueRepairOpen() {
+			return nil, actionResp{Error: "tc_busy", Status: actionStatusFailed, Detail: "该设备上次操作仍待恢复，请在队列核验完成后重试。"}.withStep("slot_repair", actionStepPending)
+		}
 	}
 	return d, resp
 }
@@ -188,6 +191,8 @@ func (d *delayChange) midString() string { return strconv.Itoa(d.mid) }
 const (
 	delayAllocateSeconds = 30
 	delayMarkSeconds     = 24
+	// 双栈撤标包含地址同步与删除后读回；仍从本次剩余时间扣除批量写回和回收。
+	delayUnmarkSeconds = 36
 )
 
 // 计入脚本回收时间。如果后面仍需发队列命令，也保留该命令及其回收时间。
@@ -243,7 +248,11 @@ func (d *delayChange) iptablesBefore(action string, nextSeconds int) error {
 	}
 	parent, done := httpCommands.acquire()
 	defer done()
-	seconds := d.markBudget(delayMarkSeconds, nextSeconds)
+	ceiling := delayMarkSeconds
+	if action == "unmark" {
+		ceiling = delayUnmarkSeconds
+	}
+	seconds := d.markBudget(ceiling, nextSeconds)
 	if seconds == 0 || parent.Err() != nil {
 		return errors.New("命令已取消或剩余时间不足，未执行打标变更")
 	}
@@ -453,7 +462,7 @@ func (d *delayChange) ownsMark(unmark bool) bool {
 }
 
 func (d *delayChange) ownsMarkIn(root map[string]any, unmark bool) bool {
-	if !ruleSnapshotAvailable(root) || (unmark && rmacBlacklistedMACSet(root)[d.mac]) {
+	if d.queueRepairOpen() || !ruleSnapshotAvailable(root) || (unmark && rmacBlacklistedMACSet(root)[d.mac]) {
 		return false
 	}
 	dm, _, err := inspectDeviceSlots(root, d.mac)
@@ -608,6 +617,12 @@ func (d *delayChange) releaseScriptFields(fields map[string]any) error {
 }
 
 func (d *delayChange) writeFields(fields map[string]interface{}) error {
+	if d.queueRepairOpen() {
+		if d.unmarked {
+			d.releaseUncertain = true
+		}
+		return errors.New("该设备有尚未完成的队列恢复记录")
+	}
 	delegated, err := d.batchDependency()
 	if err != nil {
 		return err
@@ -627,7 +642,7 @@ func (d *delayChange) writeFields(fields map[string]interface{}) error {
 	}
 	return rulesStore.Mutate(d.dir, func(root map[string]interface{}) error {
 		dm, _, err := inspectDeviceSlots(root, d.mac)
-		if err != nil || !d.stillOwns(dm) || d.unmarked && rmacBlacklistedMACSet(root)[d.mac] {
+		if err != nil || d.queueRepairOpen() || !d.stillOwns(dm) || d.unmarked && rmacBlacklistedMACSet(root)[d.mac] {
 			return errors.New("设备配置已变化")
 		}
 		if d.unmarked && deviceHasApplicationOwner(d.dir, "", d.mac, d.mid, dm) {
@@ -678,29 +693,26 @@ func (d *delayChange) pending(r actionResp) actionResp {
 		if !d.unmarked {
 			r = r.withStep("unmark", actionStepSkipped)
 		}
-		return d.releasePending(r)
+		return d.queueRepairResult(r, false)
 	}
-	if d.mid > 0 {
-		dm, ok, err := rulesStore.limitDeviceAndSlot(d.dir, d.mac)
-		if err != nil || !ok || !d.stillOwns(dm) {
-			// 不把旧代次的状态写回已转交其他设备的编号。
-			if err := markLimitRepair(d.dir); err != nil {
-				log.Printf("弱网同步标志写入失败: %v", err)
-			}
-			r.OK = false
-			r.Detail += " 设备或接口已变化，保留新状态并等待同步。"
-			return r.withStatus(actionStatusPartial).withStep("rollback", actionStepFailed)
-		}
-		record := fmt.Sprintf("%s - %d %d %s pending\n", d.iface, d.old.delay, d.old.jitter, d.old.lossString())
-		for path, value := range map[string]string{"tc_delay_" + d.midString(): record, "tc_restore_pending": ""} {
-			if err := writeFileAtomicWithPerm(filepath.Join(d.dir, "run", path), []byte(value), 0600); err != nil {
-				log.Printf("弱网恢复标志写入失败 %s: %v", path, err)
+	if d.mid > 0 && d.old.active() && !d.newMID && !d.repairedMID {
+		// 只有仍受本次操作管理的旧弱网目标才有本地回执。写前取得
+		// 与队列共用的锁，不能从旧配置推断应用没有接管。
+		lease, err := acquireNativeDataplaneLease(d.dir, "delay_pending")
+		if err == nil {
+			defer lease.release()
+			if d.ownsMark(true) && !deviceHasApplicationOwner(d.dir, "", d.mac, d.mid, d.before) && lease.current() {
+				record := fmt.Sprintf("%s - %d %d %s pending\n", d.iface, d.old.delay, d.old.jitter, d.old.lossString())
+				path := filepath.Join(d.dir, "run", "tc_delay_"+d.midString())
+				if e := writeFileAtomicWithPerm(path, []byte(record), 0600); e != nil {
+					log.Printf("弱网恢复标志写入失败: %v", e)
+					r.Detail += " 无法记录设备弱网状态，请手动核验。"
+				}
 			}
 		}
 	}
-	r.OK = false
-	r.Detail += " 旧规则未能完整恢复，请重试。"
-	return r.withStatus(actionStatusPartial).withStep("rollback", actionStepFailed)
+	r.Detail += " 队列结果尚未确认，请核验设备状态。"
+	return d.queueRepairResult(r, true)
 }
 
 // 只回收本次新建且无人共用的标记。不删除已被其他策略接管的类。
@@ -714,7 +726,7 @@ func (d *delayChange) releaseNew(r actionResp, removeClass bool) actionResp {
 			state, reason = actionStepFailed, "结果未核实"
 		}
 		r.Detail += " 补偿时" + label + reason + "，请核对设备状态。"
-		return d.releasePending(r.withStep(step, state))
+		return d.queueRepairResult(r.withStep(step, state), step != "release")
 	}
 	dm, ok, err := rulesStore.limitDeviceAndSlot(d.dir, d.mac)
 	if err != nil || !ok || !d.stillOwns(dm) ||

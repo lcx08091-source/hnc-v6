@@ -90,6 +90,12 @@ func (d *delayChange) runTCWithin(budget int, action string, values ...string) (
 	if !d.ownerCurrent() {
 		return 14, "设备编号、队列策略或接口已变化"
 	}
+	// remove 取得跨进程锁之前，应用策略可能刚在另一个下游发布。
+	// 同一编号的标记是共享的，不能靠原来的 rules.json 快照排除接管。
+	if action == "remove" && !d.commandDeadline.IsZero() && deviceHasApplicationOwner(d.dir, "", d.mac, d.mid, d.before) {
+		d.releaseUncertain = true
+		return 13, "设备应用策略已接管，未移除队列"
+	}
 	args := []string{action, d.iface, d.midString()}
 	// 排队期间 DHCP 租约可能易主。只把此刻仍可核实的地址交给 TC。
 	live, liveErr := readLimitLiveDevices(dir, d.iface, time.Now())
