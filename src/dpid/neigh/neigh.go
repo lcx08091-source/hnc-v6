@@ -39,8 +39,9 @@ const (
 	rtmDelNeigh = 29
 	rtmGetNeigh = 30
 
-	nlmFRequest = 0x001
-	nlmFDump    = 0x300 // NLM_F_ROOT | NLM_F_MATCH
+	nlmFRequest  = 0x001
+	nlmFDumpIntr = 0x010 // NLM_F_DUMP_INTR，快照在传输中发生变化
+	nlmFDump     = 0x300 // NLM_F_ROOT | NLM_F_MATCH
 
 	sizeofNdMsg = 12 // family(1) pad1(1) pad2(2) ifindex(4) state(2) flags(1) type(1)
 
@@ -93,7 +94,8 @@ func (e Entry) Usable() bool {
 // ParseMsgs 解析一段 netlink 报文(可能含多条消息)。
 // 返回 (表项, 是否见到 NLMSG_DONE, error)。规则同 nlroute.parseQdiscMsgs:
 //   - 每条消息按 NLMSG_ALIGN 对齐前进; nlmsg_len 必须 ≥ 头长且不超过剩余字节;
-//   - NLMSG_ERROR → err(code 0 = 意外 ACK); NLMSG_DONE → done=true 并停止;
+//   - 转储中断、溢出、NLMSG_ERROR (含意外 ACK) 或异常的 DONE 均丢弃本批；
+//   - 仅在成功的 NLMSG_DONE 处返回 done=true 并停止；
 //   - RTM_NEWNEIGH / RTM_DELNEIGH 数据 < sizeof(ndmsg) → 截断报错;
 //   - 属性 TLV: len 含头 4 字节、按 4 对齐前进, len < 4 或越界 → 报错;
 //   - 其他消息类型跳过。
@@ -113,8 +115,25 @@ func ParseMsgs(b []byte) ([]Entry, bool, error) {
 		msg := b[off : off+msgLen]
 		off += alignUp(msgLen)
 
+		// 中断标志既可能出现在中间表项，也可能只出现在结束消息。
+		// 不能把已经收到的前缀当成可据以清理设备的完整邻居表。
+		if le.Uint16(msg[6:8])&nlmFDumpIntr != 0 {
+			return nil, false, errors.New("neigh: dump interrupted")
+		}
 		switch msgType {
+		case syscall.NLMSG_OVERRUN:
+			return nil, false, fmt.Errorf("neigh: netlink overrun: %w", syscall.ENOBUFS)
 		case nlMsgDone:
+			// 兼容仅含头部的 DONE。本包未启用 NETLINK_EXT_ACK，
+			// 带载荷时应恰为一个有符号的 32 位转储结果。
+			if msgLen != nlMsgHdrLen {
+				if msgLen != nlMsgHdrLen+4 {
+					return nil, false, fmt.Errorf("neigh: bad DONE length %d", msgLen)
+				}
+				if code := int32(le.Uint32(msg[nlMsgHdrLen:])); code != 0 {
+					return nil, false, fmt.Errorf("neigh: dump error %d", code)
+				}
+			}
 			return out, true, nil
 		case nlMsgError:
 			if len(msg) < nlMsgHdrLen+4 {
