@@ -31,10 +31,8 @@ hncf_lock() {
             mkdir "$HNCF_LOCK" 2>/dev/null || return 12
     fi
     HNCF_OWNER="$$ $1 $now"
-    if ! (set -C; printf '%s\n' "$HNCF_OWNER" > "$HNCF_LOCK/owner"); then
-        rmdir "$HNCF_LOCK" 2>/dev/null
-        return 1
-    fi
+    # 正常路径不需要加载 TC 库。排他登记失败时不可清理其他代的目录。
+    (set -C; printf '%s\n' "$HNCF_OWNER" > "$HNCF_LOCK/owner") || return 1
     trap 'hncf_unlock' EXIT
 }
 

@@ -156,51 +156,52 @@ _mac_sanitize() {
 # 修法: 用 lockdir mtime 判断空 PID 持续多久. 正常进程 mkdir → echo 之间是
 # μs 级, 5 秒以上仍然空 PID 必然是异常退出. 用 stat -c %Y (busybox / coreutils
 # 都支持). Android 普遍 toybox/busybox 都 OK.
-_try_reclaim_stale() {
-    local lockdir=$1
-    local holder holder2
-    [ ! -L "$lockdir" ] && [ ! -L "$lockdir/pid" ] || return 1
-    [ ! -e "$lockdir/pid" ] || [ -f "$lockdir/pid" ] || return 1
-    holder=$(cat "$lockdir/pid" 2>/dev/null || true)
-    local broken=0
+_try_reclaim_stale() (
+    local lockdir=$1 holder="" holder2 broken=0 missing=0 rc=1 mtime now
+    case "$lockdir" in '') return 1 ;; /*) ;; *) lockdir="$PWD/$lockdir" ;; esac
+    # 工作目录固定初次观察到的锁，外层仍与 Go 共用同名 .reclaim。
+    [ ! -L "$lockdir" ] && CDPATH= cd -P "$lockdir" 2>/dev/null || return 1
+    [ . -ef "$lockdir" ] && [ ! -L "$lockdir" ] && [ ! -L ./pid ] || return 1
+    if [ -e ./pid ]; then
+        [ -f ./pid ] && holder=$(cat ./pid 2>/dev/null) || return 1
+    else
+        missing=1
+    fi
     case "$holder" in ''|0|*[!0-9]*) broken=1 ;; esac
     if [ "$broken" = 1 ]; then
-        # 空 PID 文件: 检查 lockdir 创建多久了
-        local mtime now age
-        mtime=$(stat -c %Y "$lockdir" 2>/dev/null) || mtime=0
-        now=$(date +%s)
-        age=$((now - mtime))
-        if [ "$mtime" -gt 0 ] && [ "$age" -gt 5 ]; then
-            if mkdir "${lockdir}.reclaim" 2>/dev/null; then
-                if [ -d "$lockdir" ] && [ "$(cat "$lockdir/pid" 2>/dev/null)" = "$holder" ]; then
-                    rm -f "$lockdir/pid" "$lockdir/depth" 2>/dev/null
-                    rmdir "$lockdir" 2>/dev/null
-                    rmdir "${lockdir}.reclaim" 2>/dev/null
-                    return 0
-                fi
-                rmdir "${lockdir}.reclaim" 2>/dev/null
-            fi
-        fi
+        mtime=$(stat -c %Y . 2>/dev/null) && now=$(date +%s) || return 1
+        case "$mtime" in ''|0*|*[!0-9]*) return 1 ;; esac
+        [ $((now-mtime)) -gt 5 ] || return 1
+    elif kill -0 "$holder" 2>/dev/null || [ -d "/proc/$holder" ]; then
         return 1
     fi
-    # PID 还活着: 不拆
-    if kill -0 "$holder" 2>/dev/null || [ -d "/proc/$holder" ]; then
-        return 1
-    fi
-    # PID 已死: 持 .reclaim 互斥并二次复读确认 pid 未切换给新进程后再拆锁(防 TOCTOU 竞态)
-    mkdir "${lockdir}.reclaim" 2>/dev/null || return 1
-    holder2=$(cat "$lockdir/pid" 2>/dev/null)
-    if [ -n "$holder2" ] && [ "$holder2" = "$holder" ] && ! kill -0 "$holder2" 2>/dev/null; then
-        if [ "$(cat "$lockdir/pid" 2>/dev/null)" = "$holder2" ]; then
-            rm -f "$lockdir/pid" "$lockdir/depth" 2>/dev/null
-            rmdir "$lockdir" 2>/dev/null
-            rmdir "${lockdir}.reclaim" 2>/dev/null
-            return 0
+    # 回收者也可能中断。记录它的 PID，旧版空 guard 沿用五秒写入宽限。
+    # 最多再处理一层；不为 guard 自身反复创建下一层回收目录。
+    local guard="${lockdir}.reclaim"
+    if [ "${2:-}" != guard ]; then
+        if ! mkdir "$guard" 2>/dev/null; then
+            _try_reclaim_stale "$guard" guard && mkdir "$guard" 2>/dev/null || return 1
         fi
+        [ ! -L "$guard" ] && [ ! -e "$guard/pid" ] && [ ! -L "$guard/pid" ] &&
+            (set -C; echo "$$" > "$guard/pid") 2>/dev/null || return 1
     fi
-    rmdir "${lockdir}.reclaim" 2>/dev/null
-    return 1
-}
+    # mkdir 后中断的锁需要与迟到的 set -C 登记竞争。仅当初次确实缺少 pid
+    # 时占位，已有持有者、代次变化或未读到原值都必须让步。
+    if [ . -ef "$lockdir" ] && [ ! -L "$lockdir" ] && [ ! -L ./pid ] &&
+        { [ "$missing" = 0 ] || (set -C; : > ./pid) 2>/dev/null; } &&
+        [ -f ./pid ] && holder2=$(cat ./pid 2>/dev/null) && [ "$holder2" = "$holder" ] &&
+        { [ "$broken" = 1 ] || { ! kill -0 "$holder" 2>/dev/null && [ ! -d "/proc/$holder" ]; }; } &&
+        [ ! -L ./depth ] && { [ ! -e ./depth ] || [ -f ./depth ]; } &&
+        rm -f ./depth ./pid 2>/dev/null && [ . -ef "$lockdir" ] && rmdir "$lockdir" 2>/dev/null; then
+        rc=0
+    fi
+    if [ "${2:-}" != guard ]; then
+        [ ! -L "$guard" ] && [ -f "$guard/pid" ] && [ ! -L "$guard/pid" ] &&
+            [ "$(cat "$guard/pid" 2>/dev/null)" = "$$" ] &&
+            rm -f "$guard/pid" && rmdir "$guard" 2>/dev/null || return 1
+    fi
+    return "$rc"
+)
 
 # ═══ per-MAC 锁 ═════════════════════════════════════════════════
 

@@ -271,10 +271,11 @@ hnc_hotspot_lock() {
     if ! mkdir "$_HC_HS_LOCK" 2>/dev/null; then
         [ -d "$_HC_HS_LOCK" ] && [ ! -L "$_HC_HS_LOCK" ] &&
             tc_regular_or_missing "$_HC_HS_LOCK/owner" || return 1
-        if [ -e "$_HC_HS_LOCK/owner" ]; then tc_marker_value "$_HC_HS_LOCK/owner" >/dev/null || return 1; fi
+        # 零字节可能是登记时退出，交给下面的 5 秒写入宽限处理。
+        if [ -s "$_HC_HS_LOCK/owner" ]; then tc_marker_value "$_HC_HS_LOCK/owner" >/dev/null || return 1; fi
         tc_lock_reclaim "$_HC_HS_LOCK" "$now" "" v6 && mkdir "$_HC_HS_LOCK" 2>/dev/null || return 1
     fi
-    tc_save_marker "$_HC_HS_LOCK/owner" "$_HC_HS_TICKET" || { rmdir "$_HC_HS_LOCK"; return 1; }
+    tc_lock_publish "$_HC_HS_LOCK" owner "$_HC_HS_TICKET" || return 1
     trap 'hnc_hotspot_unlock' EXIT
     trap 'exit 1' INT TERM HUP
 }

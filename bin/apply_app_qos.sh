@@ -250,12 +250,9 @@ aq_lock() {
         now=$(date +%s 2>/dev/null) || return 1
         if mkdir "$AQ_LOCK" 2>/dev/null || { tc_lock_reclaim "$AQ_LOCK" "$now" legacy && mkdir "$AQ_LOCK" 2>/dev/null; }; then
             _AQ_LOCK_OWNER="$$ app_qos $now"
-            if ! printf '%s\n' "$_AQ_LOCK_OWNER" > "$AQ_LOCK/owner"; then
-                rm -f "$AQ_LOCK/owner"
-                rmdir "$AQ_LOCK" 2>/dev/null
-                return 1
-            fi
-            return 0
+            tc_lock_publish "$AQ_LOCK" owner "$_AQ_LOCK_OWNER" && return 0
+            unset _AQ_LOCK_OWNER
+            return 1
         fi
         attempt=$((attempt+1))
         usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || { [ "$attempt" -ge 5 ] && break; sleep 1; }

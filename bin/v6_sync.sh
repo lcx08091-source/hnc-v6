@@ -240,13 +240,9 @@ v6_lock() {
     local i=0 now
     while [ "$i" -lt 100 ]; do
         now=$(date +%s) || return 1
-        if mkdir "$V6_LOCK" 2>/dev/null || { tc_lock_reclaim "$V6_LOCK" "$now" legacy v6 && mkdir "$V6_LOCK" 2>/dev/null; }; then
-            if ! echo "$$" > "$V6_LOCK/pid"; then
-                rm -f "$V6_LOCK/pid"
-                rmdir "$V6_LOCK" 2>/dev/null
-                return 1
-            fi
-            return 0
+        if mkdir "$V6_LOCK" 2>/dev/null || { tc_lock_reclaim "$V6_LOCK" "$now" pid v6 && mkdir "$V6_LOCK" 2>/dev/null; }; then
+            tc_lock_publish "$V6_LOCK" pid "$$"
+            return $?
         fi
         i=$((i+1))
         _v6_sleep

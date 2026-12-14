@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -51,39 +52,117 @@ func (l pinnedDPLock) current() bool {
 	return err == nil && os.SameFile(l.id, info)
 }
 
-func (l pinnedDPLock) readOwner(name string) (string, error) {
+// 缺少登记文件（mkdir 后中断）和已有的零长度文件必须分开处理。
+// 记录文件身份，避免内容相同的替换被误认成初读到的那份登记。
+type dpLockRecord struct {
+	info os.FileInfo
+	line string
+}
+
+func (l pinnedDPLock) record(name string) (dpLockRecord, error) {
+	var out dpLockRecord
 	info, err := l.Lstat(name)
 	if os.IsNotExist(err) {
-		return "", nil
+		return out, nil
 	}
 	if err != nil {
-		return "", err
+		return out, err
 	}
 	if !info.Mode().IsRegular() || info.Size() > 512 {
-		return "", errors.New("invalid dataplane owner file")
+		return out, errors.New("invalid dataplane owner file")
 	}
-	b, err := l.ReadFile(name)
-	return string(b), err
-}
-
-func (l pinnedDPLock) storeOwner(line string) error {
-	f, err := l.OpenFile("owner", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	f, err := l.Open(name)
 	if err != nil {
-		return err
+		return out, err
 	}
-	_, err = f.WriteString(line)
-	return errors.Join(err, f.Close())
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return out, errors.New("dataplane owner changed")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 513))
+	if err != nil || int64(len(b)) != info.Size() {
+		return out, errors.New("dataplane owner read incomplete")
+	}
+	return dpLockRecord{info, string(b)}, nil
 }
 
-func (l pinnedDPLock) release(line string) bool {
-	got, err := l.readOwner("owner")
-	if err != nil || got != line || !l.current() {
-		return false
+func (l pinnedDPLock) matches(name string, expected dpLockRecord) bool {
+	got, err := l.record(name)
+	return err == nil && got.info != nil && expected.info != nil && os.SameFile(got.info, expected.info) && got.line == expected.line
+}
+
+// 正常申请者与接管空锁的回收者用相同的排他创建协议。不覆盖已登记的同名持有者。
+func (l pinnedDPLock) publish(name, line string) (dpLockRecord, error) {
+	var out dpLockRecord
+	if !l.current() {
+		return out, errors.New("dataplane lock generation changed")
 	}
-	if err = l.Remove("owner"); err != nil {
+	f, err := l.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return out, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return out, errors.Join(err, f.Close())
+	}
+	_, writeErr := f.WriteString(line)
+	return l.finishPublication(name, dpLockRecord{info, line}, errors.Join(writeErr, f.Close()))
+}
+
+// 文件可能已写入完整 PID，直到关闭或复读才失败。只撤销本次同一文件的完整登记，
+// 避免留下长期存活的 daemon PID。空占位仍由正常宽限处理。
+func (l pinnedDPLock) finishPublication(name string, r dpLockRecord, err error) (dpLockRecord, error) {
+	if err == nil {
+		if l.matches(name, r) && l.current() {
+			return r, nil
+		}
+		err = errors.New("dataplane lock owner changed")
+	}
+	if r.line != "" && !l.releaseRecord(name, r) {
+		err = errors.Join(err, errors.New("dataplane lock registration cleanup unconfirmed"))
+	}
+	return dpLockRecord{}, err
+}
+
+func (l pinnedDPLock) releaseRecord(name string, r dpLockRecord) bool {
+	if !l.current() || !l.matches(name, r) || l.Remove(name) != nil {
 		return false
 	}
 	return l.current() && os.Remove(l.Name()) == nil
+}
+
+// 占位仍为零字节，进程中断后沿用原有宽限。绝不把长期运行的守护进程 PID
+// 写入主锁占位，否则清理失败时，即使没有持有者后续请求也无法接管。
+func (l pinnedDPLock) seal(name string, before dpLockRecord) (dpLockRecord, bool) {
+	if before.info == nil {
+		r, err := l.publish(name, "")
+		return r, err == nil
+	}
+	return before, l.current() && l.matches(name, before)
+}
+
+// 遇到协议以外的内容时保留现场。不递归遍历或删除目录。
+func (l pinnedDPLock) knownEntries(member string, allowClaim bool) bool {
+	d, err := l.Open(".")
+	if err != nil {
+		return false
+	}
+	defer d.Close()
+	names, err := d.ReadDir(3)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false
+	}
+	for _, item := range names {
+		if item.Name() == member && item.Type().IsRegular() {
+			continue
+		}
+		if allowClaim && item.Name() == "reclaim" && item.IsDir() {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func dpHolderAlive(owner string) bool {
@@ -101,79 +180,103 @@ func tryReclaimStaleGateDir(path string) {
 		return
 	}
 	defer l.Close()
-	before, err := l.readOwner("pid")
-	if err != nil || dpHolderAlive(before) || (strings.TrimSpace(before) == "" && time.Since(l.id.ModTime()) < 5*time.Second) {
+	before, err := l.record("pid")
+	if err != nil || dpHolderAlive(before.line) || (strings.TrimSpace(before.line) == "" && time.Since(l.id.ModTime()) < 5*time.Second) {
 		return
 	}
-	guard := path + ".reclaim" // 与 hnc_lock.sh 使用同一互斥目录。
-	if os.Mkdir(guard, 0700) != nil {
-		return
+	guard := path + ".reclaim" // 与 hnc_lock.sh 使用同一互斥目录，旧版可能只留下空目录。
+	if err := os.Mkdir(guard, 0700); err != nil {
+		if !os.IsExist(err) || !reapOldClaim(guard, "pid") || os.Mkdir(guard, 0700) != nil {
+			return
+		}
 	}
-	defer os.Remove(guard)
-	after, err := l.readOwner("pid")
-	if err != nil || after != before || !l.current() || dpHolderAlive(after) {
-		return
-	}
-	_ = l.Remove("depth")
-	_ = l.Remove("pid")
-	if l.current() {
-		_ = os.Remove(path)
-	}
-}
-
-func reapOldClaim(path string) {
-	claim, err := pinDPLock(path)
+	reaper, err := pinDPLock(guard)
 	if err != nil {
 		return
 	}
+	defer reaper.Close()
+	ticket, err := reaper.publish("pid", strconv.Itoa(os.Getpid())+"\n")
+	if err != nil {
+		return
+	}
+	defer reaper.releaseRecord("pid", ticket)
+	sealed, ok := l.seal("pid", before)
+	if !ok || dpHolderAlive(sealed.line) {
+		return
+	}
+	if depth, err := l.Lstat("depth"); err == nil {
+		if !depth.Mode().IsRegular() || l.Remove("depth") != nil {
+			return
+		}
+	} else if !os.IsNotExist(err) {
+		return
+	}
+	l.releaseRecord("pid", sealed)
+}
+
+func reapOldClaim(path, member string) bool {
+	claim, err := pinDPLock(path)
+	if err != nil {
+		return false
+	}
 	defer claim.Close()
-	if time.Since(claim.id.ModTime()) < dpTCLockStaleSec*time.Second {
-		return
+	before, err := claim.record(member)
+	if err != nil || !claim.knownEntries(member, false) || dpHolderAlive(before.line) {
+		return false
 	}
-	before, err := claim.readOwner("owner")
-	if err != nil || dpHolderAlive(before) || !claim.current() {
-		return
+	// TC 回收记录固定 25 秒宽限，gate 的 pid 沿用 5 秒写入窗口。
+	if member == "pid" {
+		if !staleDPLock(member, before.line, claim.id.ModTime()) {
+			return false
+		}
+	} else if time.Since(claim.id.ModTime()) < dpTCLockStaleSec*time.Second {
+		return false
 	}
-	after, err := claim.readOwner("owner")
-	if err != nil || after != before || dpHolderAlive(after) {
-		return
-	}
-	_ = claim.Remove("owner")
-	if claim.current() {
-		_ = os.Remove(path)
-	}
+	sealed, ok := claim.seal(member, before)
+	return ok && claim.releaseRecord(member, sealed)
 }
 
 func tryReclaimTCActionLock(path string) bool {
+	return reclaimDPLock(path, "owner")
+}
+
+func staleDPLock(member, owner string, created time.Time) bool {
+	if dpHolderAlive(owner) {
+		return false
+	}
+	if member == "pid" {
+		// v6_sync.lock 的死 PID 立即接管。未登记或不完整时保留五秒写入窗口。
+		p, err := strconv.Atoi(strings.TrimSpace(owner))
+		return (err == nil && p > 0) || time.Since(created) >= 5*time.Second
+	}
+	since := created.Unix()
+	if fields := strings.Fields(owner); len(fields) >= 3 {
+		if ts, e := strconv.ParseInt(fields[2], 10, 64); e == nil && ts > 0 {
+			since = ts
+		}
+	}
+	return time.Now().Unix()-since >= dpTCLockStaleSec
+}
+
+// tc_action.lock 与 v6_sync.lock 共用回收事务。登记文件和写入宽限分别兼容各自脚本。
+func reclaimDPLock(path, member string) bool {
 	l, err := pinDPLock(path)
 	if err != nil {
 		return false
 	}
 	defer l.Close()
-	before, err := l.readOwner("owner")
-	if err != nil || dpHolderAlive(before) {
+	before, err := l.record(member)
+	if err != nil || !staleDPLock(member, before.line, l.id.ModTime()) || !l.current() || !l.knownEntries(member, true) {
 		return false
 	}
-	since := l.id.ModTime().Unix()
-	if fields := strings.Fields(before); len(fields) >= 3 {
-		if ts, e := strconv.ParseInt(fields[2], 10, 64); e == nil && ts > 0 {
-			since = ts
-		}
-	}
-	if time.Now().Unix()-since < dpTCLockStaleSec {
-		return false
-	}
-
-	// mkdir 会改变父目录的 mtime，故使用先前保存的时间并重新检查 inode、owner 和存活性。
 	claimPath := filepath.Join(path, "reclaim")
-	if !l.current() {
-		return false
-	}
 	if err := l.Mkdir("reclaim", 0700); err != nil {
-		if os.IsExist(err) && l.current() {
-			reapOldClaim(claimPath)
+		// 删除过期 claim 会改动父目录 mtime。同代内直接继续一次，
+		// 避免重新给早已过期的空锁计算 5/25 秒宽限。
+		if !os.IsExist(err) || !l.current() || !reapOldClaim(claimPath, "owner") ||
+			!l.current() || l.Mkdir("reclaim", 0700) != nil {
+			return false
 		}
-		return false
 	}
 	if !l.current() {
 		_ = l.Remove("reclaim")
@@ -184,28 +287,30 @@ func tryReclaimTCActionLock(path string) bool {
 		return false
 	}
 	defer claim.Close()
-	line := strconv.Itoa(os.Getpid()) + "\n"
-	if err := claim.storeOwner(line); err != nil {
-		_ = l.Remove("reclaim")
+	if !l.current() {
 		return false
 	}
-	after, err := l.readOwner("owner")
-	if err != nil || after != before || dpHolderAlive(after) || !l.current() {
-		claim.release(line)
+	token, err := claim.publish("owner", strconv.Itoa(os.Getpid())+"\n")
+	if err != nil {
 		return false
 	}
-	// 持 reclaim 时先隔离整代死锁。若先删除 reclaim，另一个等待者可能在
-	// rmdir 之前再次创建它，留下空 owner 目录并阻塞全部请求 25 秒。
+	// 独占 claim 后先封住迟到登记，再核对锁目录、登记及回收者。
+	// 失败只释放本次登记，绝不删除替换后的同名文件。
+	frozenRecord, ok := l.seal(member, before)
 	stale := fmt.Sprintf("%s.stale.%d.%d", path, os.Getpid(), time.Now().UnixNano())
-	if _, err := os.Lstat(stale); !os.IsNotExist(err) || !claim.current() || !l.current() || os.Rename(path, stale) != nil {
-		claim.release(line)
+	_, targetErr := os.Lstat(stale)
+	if !ok || !os.IsNotExist(targetErr) || !l.knownEntries(member, true) ||
+		!l.matches(member, frozenRecord) || dpHolderAlive(frozenRecord.line) ||
+		!claim.matches("owner", token) || !claim.current() || !l.current() || os.Rename(path, stale) != nil {
+		claim.releaseRecord("owner", token)
 		return false
 	}
 	frozen, err := os.Lstat(stale)
-	if err != nil || !os.SameFile(l.id, frozen) {
+	if err != nil || !os.SameFile(l.id, frozen) || !l.matches(member, frozenRecord) ||
+		!claim.matches("owner", token) {
 		return false
 	}
-	if claim.Remove("owner") != nil || l.Remove("reclaim") != nil || l.Remove("owner") != nil {
+	if claim.Remove("owner") != nil || l.Remove("reclaim") != nil || l.Remove(member) != nil {
 		return false
 	}
 	return finishReclaimedTC(l, stale)
@@ -318,16 +423,14 @@ func acquireNativeDataplaneLease(dir, op string) (*nativeDPLease, error) {
 			return nil, err
 		}
 		line := fmt.Sprintf("%d %s %d\n", os.Getpid(), op, time.Now().Unix())
-		if err := l.storeOwner(line); err != nil {
-			if l.current() {
-				_ = os.Remove(lock)
-			}
+		ticket, err := l.publish("owner", line)
+		if err != nil {
 			l.Close()
 			return nil, err
 		}
 		// mkdir 与写入 owner 之间 gate 可能已经切换，再检查一次。
 		if _, err := os.Lstat(gate); !os.IsNotExist(err) || !l.current() {
-			l.release(line)
+			l.releaseRecord("owner", ticket)
 			l.Close()
 			if err != nil && !os.IsNotExist(err) {
 				return nil, err
@@ -338,11 +441,10 @@ func acquireNativeDataplaneLease(dir, op string) (*nativeDPLease, error) {
 		acquired = true
 		return &nativeDPLease{
 			current: func() bool {
-				got, err := l.readOwner("owner")
-				return err == nil && got == line && l.current()
+				return l.matches("owner", ticket) && l.current()
 			},
 			release: sync.OnceFunc(func() {
-				l.release(line)
+				l.releaseRecord("owner", ticket)
 				l.Close()
 				nativeDPLockMu.Unlock()
 			}),

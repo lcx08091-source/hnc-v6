@@ -261,15 +261,17 @@ al_lock() {
     local n=0 now
     while ! mkdir "$AL_LOCK" 2>/dev/null; do
         now=$(date +%s) || return 1
-        tc_lock_reclaim "$AL_LOCK" "$now" legacy && continue
+        tc_lock_reclaim "$AL_LOCK" "$now" pid && continue
         n=$((n+1))
         [ "$n" -lt 30 ] || return 1
         usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || { [ "$n" -lt 3 ] || return 1; sleep 1; }
     done
-    AL_INODE=$(stat -c %i "$AL_LOCK" 2>/dev/null) &&
-        echo "$$" > "$AL_LOCK/pid" && date +%s > "$AL_LOCK/ts" && return 0
-    rm -f "$AL_LOCK/pid" "$AL_LOCK/ts"
-    rmdir "$AL_LOCK" 2>/dev/null
+    AL_INODE=$(stat -c %i "$AL_LOCK" 2>/dev/null) || return 1
+    now=$(date +%s) || return 1
+    tc_lock_publish "$AL_LOCK" pid "$$" || return 1
+    [ "$AL_INODE" = "$(stat -c %i "$AL_LOCK" 2>/dev/null)" ] &&
+        (set -C; printf '%s\n' "$now" > "$AL_LOCK/ts") && return 0
+    [ "$(tc_marker_value "$AL_LOCK/pid")" = "$$" ] && rm -f "$AL_LOCK/pid"
     return 1
 }
 al_unlock() {

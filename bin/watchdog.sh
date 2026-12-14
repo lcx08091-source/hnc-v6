@@ -284,10 +284,7 @@ wd_lock() {
             tc_lock_reclaim "$WD_LOCK" "$now" && mkdir "$WD_LOCK" 2>/dev/null || return 12
     fi
     WD_OWNER="$$ restore $now"
-    if ! printf '%s\n' "$WD_OWNER" > "$WD_LOCK/owner"; then
-        rmdir "$WD_LOCK" 2>/dev/null
-        return 1
-    fi
+    tc_lock_publish "$WD_LOCK" owner "$WD_OWNER" || return 1
     trap 'wd_unlock' EXIT
 }
 wd_owned() {

@@ -1365,21 +1365,80 @@ tc_pid_live() {
     kill -0 "$1" 2>/dev/null || [ -d "/proc/$1" ]
 }
 
-tc_lock_reclaim() {
-    local dir=$1 now=$2 stamp owner pid op ts extra inode claim="$1/reclaim" holder legacy=0 grave grace=25
-    inode=$(stat -c %i "$dir" 2>/dev/null) || return 1
-    owner=""
-    if [ -f "$dir/owner" ]; then owner=$(cat "$dir/owner" 2>/dev/null) || return 1; fi
+# 同一协议既有 owner 也有 pid。即使 mkdir 返回后被挂起直至超出宽限，
+# 也只允许排他登记，不能覆盖或在失败时删掉已经登记的其他进程。
+tc_lock_publish() (
+    local dir=$1 field=$2 value=$3 got
+    case "$field" in owner|pid) ;; *) return 1 ;; esac
+    case "$dir" in '') return 1 ;; /*) ;; *) dir="$PWD/$dir" ;; esac
+    # 对 ./reclaim 直接从已固定的父目录进入，不经可能已换代的绝对路径。
+    [ ! -L "$1" ] && CDPATH= cd -P "$1" 2>/dev/null || return 1
+    [ . -ef "$dir" ] && [ ! -L "$dir" ] || return 1
+    [ ! -e "./$field" ] && [ ! -L "./$field" ] || return 1
+    umask 077
+    set -C
+    printf '%s\n' "$value" > "./$field" || return 1
+    [ ! -L "./$field" ] && [ -f "./$field" ] && IFS= read -r got < "./$field" &&
+        [ "$got" = "$value" ] && [ . -ef "$dir" ] && [ ! -L "$dir" ]
+)
+
+# 初读时没有登记文件，持有 reclaim 后必须与迟到的写者竞争排他创建。
+# 用零字节文件封住最终核验至改名的窗口，若中断仍按原有写入宽限恢复。
+tc_lock_seal() (
+    [ ! -e "$1" ] && [ ! -L "$1" ] || return 1
+    set -C
+    : > "$1"
+)
+
+# 缺少文件是 mkdir 后进程中断的一种合法状态。其他读取失败、软链和特殊文件拒绝接管。
+tc_lock_read_member() {
+    [ ! -L "$1" ] || return 1
+    [ -e "$1" ] || return 0
+    [ -f "$1" ] && cat "$1" 2>/dev/null
+}
+
+# 同样钉住已中断的回收者。不能沿着一条换代后的路径删除新 reclaim 的 owner。
+tc_reap_dead_claim() (
+    local now=$1 stamp holder current missing=0
+    [ ! -L ./reclaim ] && CDPATH= cd -P ./reclaim 2>/dev/null || return 1
+    stamp=$(stat -c %Y . 2>/dev/null) || return 1
+    case "$stamp" in ''|0*|*[!0-9]*) return 1 ;; esac
+    [ $((now-stamp)) -ge 25 ] || return 1
+    [ -e ./owner ] || missing=1
+    holder=$(tc_lock_read_member ./owner) || return 1
+    tc_pid_live "$holder" && return 1
+    [ . -ef ../reclaim ] && [ ! -L ../reclaim ] &&
+        [ "$stamp" = "$(stat -c %Y . 2>/dev/null)" ] &&
+        { [ "$missing" = 0 ] || tc_lock_seal ./owner; } &&
+        current=$(tc_lock_read_member ./owner) && [ "$holder" = "$current" ] || return 1
+    rm -f ./owner && [ . -ef ../reclaim ] && rmdir ../reclaim 2>/dev/null
+)
+
+# 子 shell 的工作目录固定初次读取的那一代。旧目录改名后，迟到的 mkdir
+# 只能落在旧目录里，不能卡住同路径新锁的 rmdir。调用者的工作目录不变。
+tc_lock_reclaim() (
+    local dir=$1 now=$2 current round owner pid op ts extra inode claim=./reclaim legacy=0 grave grace=25
+    local field=owner missing=0
+    # legacy 兼读早期 pid/ts，当前写 owner；pid 指仍写 pid 的 IPv6/应用限速。
+    [ "${3:-}" != pid ] || field=pid
+    case "$dir" in '') return 1 ;; /*) ;; *) dir="$PWD/$dir" ;; esac
+    [ ! -L "$dir" ] && CDPATH= cd -P "$dir" 2>/dev/null || return 1
+    [ . -ef "$dir" ] && [ ! -L "$dir" ] || return 1
+    [ -e "./$field" ] || missing=1
+    owner=$(tc_lock_read_member ./owner) || return 1
     read -r pid op ts extra <<EOF
 $owner
 EOF
-    if [ "${3:-}" = legacy ] && [ -z "$owner" ] && [ -f "$dir/pid" ]; then
-        pid=$(cat "$dir/pid" 2>/dev/null) || return 1
-        ts=$(cat "$dir/ts" 2>/dev/null)
-        legacy=1
+    if { [ "${3:-}" = legacy ] || [ "$field" = pid ]; } && [ -z "$owner" ]; then
+        [ ! -L ./pid ] || return 1
+        if [ -e ./pid ]; then
+            pid=$(tc_lock_read_member ./pid) || return 1
+            ts=$(tc_lock_read_member ./ts) || return 1
+            legacy=1
+        fi
     fi
     tc_pid_live "$pid" && return 1
-    case "$ts" in ''|0*|*[!0-9]*) ts=$(stat -c %Y "$dir" 2>/dev/null) || return 1 ;; esac
+    case "$ts" in ''|0*|*[!0-9]*) ts=$(stat -c %Y . 2>/dev/null) || return 1 ;; esac
     case "$ts" in ''|0*|*[!0-9]*) return 1 ;; esac
     if [ "${4:-}" = v6 ]; then
         # 兼容原生 v6_sync.lock/pid，已死 PID 可立即回收；缺 PID
@@ -1388,37 +1447,40 @@ EOF
     fi
     [ "${#ts}" -le 11 ] && [ $((now-ts)) -ge "$grace" ] || return 1
 
-    # 先在旧目录内排他登记，再次读取目录代次与 owner。一旦另一个候选
-    # 已经接管，绝不把它刚建的同名锁重命名或递归删除。
+    inode=$(stat -c %i . 2>/dev/null) || return 1
+    [ . -ef "$dir" ] && [ ! -L "$dir" ] || return 1
     if ! mkdir "$claim" 2>/dev/null; then
-        stamp=$(stat -c %Y "$claim" 2>/dev/null) || return 1
-        case "$stamp" in ''|0*|*[!0-9]*) return 1 ;; esac
-        [ $((now-stamp)) -ge 25 ] || return 1
-        holder=$(cat "$claim/owner" 2>/dev/null)
-        tc_pid_live "$holder" && return 1
-        [ "$inode" = "$(stat -c %i "$dir" 2>/dev/null)" ] &&
-            [ "$holder" = "$(cat "$claim/owner" 2>/dev/null)" ] &&
-            [ "$stamp" = "$(stat -c %Y "$claim" 2>/dev/null)" ] || return 1
-        rm -f "$claim/owner" && rmdir "$claim" 2>/dev/null && mkdir "$claim" 2>/dev/null || return 1
+        [ . -ef "$dir" ] && tc_reap_dead_claim "$now" && mkdir "$claim" 2>/dev/null || return 1
     fi
-    if ! printf '%s\n' "$$" > "$claim/owner"; then rmdir "$claim" 2>/dev/null; return 1; fi
-    # 先移走包含 reclaim 的旧目录。若先释放 reclaim，再执行 rmdir，
-    # 第二个已读到旧 owner 的进程可能在两次 rmdir 间抢进，留下空锁。
+    if [ ! . -ef "$dir" ] || [ -L "$dir" ] || [ -L "$claim" ] ||
+        ! tc_lock_publish "$claim" owner "$$"; then
+        rmdir "$claim" 2>/dev/null
+        return 1
+    fi
+    # 先移走包含 reclaim 的旧目录，释放原名。后续文件操作全部相对于旧代。
     grave="$dir.stale.$$.$now.$inode"
-    if [ "$inode" = "$(stat -c %i "$dir" 2>/dev/null)" ] && ! tc_pid_live "$pid" &&
-        [ "$owner" = "$(cat "$dir/owner" 2>/dev/null)" ] &&
-        { [ "$legacy" = 0 ] || [ "$pid" = "$(cat "$dir/pid" 2>/dev/null)" ]; } &&
-        [ "$$" = "$(cat "$claim/owner" 2>/dev/null)" ] && [ ! -e "$grave" ] &&
-        mv "$dir" "$grave" 2>/dev/null; then
-        if [ "$legacy" = 1 ]; then rm -f "$grave/pid" "$grave/ts"; else rm -f "$grave/owner"; fi
-        rm -f "$grave/reclaim/owner" && rmdir "$grave/reclaim" "$grave" 2>/dev/null
-        return 0
+    if { [ "$missing" = 0 ] || tc_lock_seal "./$field"; } && ! tc_pid_live "$pid" &&
+        current=$(tc_lock_read_member ./owner) && [ "$owner" = "$current" ] &&
+        { [ "$legacy" = 0 ] || { current=$(tc_lock_read_member ./pid) && [ "$pid" = "$current" ]; }; } &&
+        [ "$$" = "$(cat "$claim/owner" 2>/dev/null)" ] && [ ! -e "$grave" ] && [ ! -L "$grave" ] &&
+        [ . -ef "$dir" ] && [ ! -L "$dir" ] && mv "$dir" "$grave" 2>/dev/null; then
+        [ . -ef "$grave" ] && [ ! -L "$grave" ] || return 1
+        if [ "$legacy" = 1 ]; then rm -f ./pid ./ts || return 1; else rm -f ./owner || return 1; fi
+        if [ "$missing" = 1 ]; then rm -f "./$field" || return 1; fi
+        rm -f "$claim/owner" && rmdir "$claim" 2>/dev/null || return 1
+        # 另一候选可能刚向已隔离的目录登记。只可清理空 claim，保留未知内容。
+        for round in 1 2 3 4; do
+            [ . -ef "$grave" ] || return 1
+            rmdir "$grave" 2>/dev/null && return 0
+            rmdir "$claim" 2>/dev/null || [ ! -e "$claim" ] || return 1
+        done
+        return 1
     fi
     if [ "$$" = "$(cat "$claim/owner" 2>/dev/null)" ]; then
         rm -f "$claim/owner" && rmdir "$claim" 2>/dev/null
     fi
     return 1
-}
+)
 
 tc_lock_verify() {
     local dir="$HNC_DIR/run/tc_action.lock" owner
@@ -1450,11 +1512,7 @@ tc_lock_enter() {
         tc_lock_reclaim "$dir" "$now" && mkdir "$dir" 2>/dev/null || return 1
     fi
     owner="$$ $op $now"
-    if ! printf '%s\n' "$owner" > "$dir/owner"; then
-        rm -f "$dir/owner" 2>/dev/null
-        rmdir "$dir" 2>/dev/null
-        return 1
-    fi
+    tc_lock_publish "$dir" owner "$owner" || return 1
     _HNC_TC_OWNER=$owner
     _HNC_TC_DEPTH=1
     _HNC_TC_PARENT=0
