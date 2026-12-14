@@ -1363,6 +1363,37 @@ cases['snapshot-read-order'] = async function () {
   requests[9].resolve({ ...recent, live: { ...live, rx_bps: 999 } });
   await expired.then(() => fail('重复收到过期快照应回退到实时接口'), () => {});
   assert(S.lastOk === seen && S.live.rx_bps === 100, '过期聚合数据不得覆盖实时读数');
+
+  // 旧后端只给汇总。列表在途时先收到汇总，回退应复用该列表，且严格读取可确认它。
+  const summary = { hotspot_active: true, online: 1, rx_bps: 200, tx_bps: 0 };
+  const next = { ...full, devices: [{ ...device, down_mbps: 9 }] };
+  const offset = requests.length;
+  const confirm = h.loadDevices(api.writeGen, true), fallback = h.loadLiveAndDevices();
+  requests[offset + 1].resolve(summary);
+  await Promise.resolve();
+  assert(S.live.rx_bps === 200 && requests.length === offset + 2, '汇总先返回时应合并已有列表请求');
+  requests[offset].resolve(next);
+  const [accepted] = await Promise.all([confirm, fallback]);
+  assert(accepted === next && S.devices[0].down === 9 && S.devices[0].online, '汇总缺少设备数组不能抢占在途列表的序号');
+
+  // 有明确失败或可信空列表时，迟到的读取必须仍然作废。
+  for (const payload of [{ rules_available: false }, { devices_available: false }, { devices: [] }]) {
+    const slot = requests.length;
+    const before = h.loadDevices(api.writeGen, true), compound = h.loadLiveAndDevices();
+    requests[slot + 1].resolve({ ...summary, ...payload });
+    await compound;
+    requests[slot].resolve(full);
+    assert(await before === null, '明确失败或空快照后不能再将旧列表用作清理确认');
+    assert(payload.devices ? !S.devices.length : S.devices[0].down === 9 && (S.devicesStale || S.rulesStale),
+      '迟到的旧列表不能覆盖不可读或空快照');
+  }
+  const base = requests.length;
+  const lateSummary = h.loadLiveAndDevices(), current = h.loadDevices();
+  requests[base + 1].resolve(full);
+  await current;
+  requests[base].resolve(summary);
+  await lateSummary;
+  assert(requests.length === base + 2 && S.devices[0].down === 2, '新列表已生效，旧汇总不应再发起回退查询');
 };
 
 cases['quota-history-state'] = function () {

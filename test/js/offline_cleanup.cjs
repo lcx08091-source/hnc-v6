@@ -54,8 +54,15 @@ async function test(page) {
       if (failRead) return route.fulfill({status:503,json:{ok:false,error:'devices unavailable'}});
       return route.fulfill({json:data});
     }
-    if (p==='/api/live') return route.fulfill({json:{hotspot_active:data.hotspot_active,online:data.devices.filter(x=>x.online).length,
-      total:data.devices.length,rx_bps:0,tx_bps:0}});
+    if (p==='/api/live') {
+      const summary={hotspot_active:data.hotspot_active,online:data.devices.filter(x=>x.online).length,
+        total:data.devices.length,rx_bps:0,tx_bps:0};
+      if (url.searchParams.get('devices')==='1') {
+        if (failRead) return route.fulfill({status:503,json:{ok:false,error:'devices unavailable'}});
+        Object.assign(summary,{devices:data.devices,devices_available:data.devices_available,rules_available:data.rules_available});
+      }
+      return route.fulfill({json:summary});
+    }
     if (p.startsWith('/api/')) return route.fulfill({json:{}});
     const file=path.resolve(root,p==='/'?'index.html':'.'+p);
     return file.startsWith(root+path.sep)&&fs.existsSync(file)&&fs.statSync(file).isFile()?route.fulfill({path:file}):route.abort();
@@ -111,7 +118,12 @@ async function test(page) {
   await page.locator('#q').fill('');
   assert.equal(await card(outside).count(),1);
   assert.equal(await card(plain).count(),0);
-  const refresh=()=>page.evaluate(async()=>{await window.loadDevices();window.renderDevList(false);});
+  const refresh=()=>page.evaluate(async()=>{
+    // 注入新状态前可能已有一次读取拿走旧快照。先等它完成，再触发本轮读取。
+    if (window.deviceRead) await window.deviceRead.promise;
+    await window.loadDevices();
+    window.renderDevList(false);
+  });
   const httpBudget=await page.evaluate(()=>({
     budget:window.syncWriteBudget('cleanup_offline_confirmed',{}),timers:window.cleanupTimers
   }));
@@ -119,7 +131,12 @@ async function test(page) {
   await refresh();
   assert.equal(await card(plain).count(),0,'无变化的下一次轮询维持隐藏');
   data.devices[0].online=true;
-  await refresh();assert.equal(await card(plain).count(),1,'重连后恢复');
+  await refresh();
+  assert.deepEqual(await page.evaluate(mac=>{
+    const state=window.__hnc6.S;
+    return [state.devices.find(d=>d.mac===mac)?.online,!!state.hiddenOffline?.[mac]];
+  },plain),[true,false],'采纳新的在线快照并撤销隐藏标记');
+  assert.equal(await card(plain).count(),1,'重连后恢复');
   data.devices[0].online=false;
   await refresh();assert.equal(await card(plain).count(),1,'重连后再次离线不能复用标记');
   async function hide() {

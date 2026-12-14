@@ -1374,11 +1374,11 @@ function backgroundReadsAllowed() {
 var statusReadSeq = 0, deviceRead;
 function statusReader(guardGen) {
   var id = ++statusReadSeq, gen = guardGen == null ? api.writeGen : guardGen, session = S.dpiSession || 0;
-  return function (area) {
+  return function (area, checkOnly) {
     if (session !== (S.dpiSession || 0)) return false;
     if (gen !== api.writeGen || api.writeInFlight > 0 || (typeof hncControlBlocked === 'function' && hncControlBlocked())) return false;
     if (id < (S[area] || 0)) return false;
-    S[area] = id;
+    if (!checkOnly) S[area] = id;
     return true;
   };
 }
@@ -1535,8 +1535,11 @@ function loadLiveAndDevices(guardGen) {
   return api.get('/api/live', { devices: 1 }, { timeout: 8000 }).then(function (l) {
     if (!accept('liveReadSeq')) return S.live || l;
     applyLive(l);
-    if (!accept('devicesReadSeq')) return l;
-    if (Array.isArray(l.devices) || l.devices_available === false || l.rules_available === false) applyDevices(l);
+    // 旧后端可能只返回汇总。此时仍要检查代次和顺序，但不能抢占回退时
+    // 复用的在途列表序号。明确不可用和可信空列表都应使旧读取失效。
+    var hasSnapshot = Array.isArray(l.devices) || l.devices_available === false || l.rules_available === false;
+    if (!accept('devicesReadSeq', !hasSnapshot)) return l;
+    if (hasSnapshot) applyDevices(l);
     else return loadDevices(gen).then(function () { return l; });
     return l;
   });
