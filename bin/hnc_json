@@ -1233,6 +1233,12 @@ EOF_ITEMS
 # 新建和复用仍只接受 1..99。释放仅允许命中同一设备、旧编号及同一份规则。
 release_mid=""
 release_hash=""
+_release_source_matches() {
+  [ -f "$target" ] && [ ! -L "$target" ] && [ ! -L "$target_dir" ] || return 1
+  current_sum=$(sha256sum "$target") || return 1
+  [ "${current_sum%% *}" = "$release_hash" ]
+}
+
 set_device_batch() {
   target="$1"; mac="$2"; shift 2
   [ -n "$mac" ] || { echo "hnc_json: empty mac" >&2; return 2; }
@@ -1244,9 +1250,8 @@ set_device_batch() {
   mkdir -p "$target_dir" "$BACKUP_DIR" 2>/dev/null || true
   acquire_lock || return 1
   if [ -n "$release_mid" ]; then
-    [ -f "$target" ] && [ ! -L "$target" ] && [ ! -L "$target_dir" ] || return 1
-    current_sum=$(sha256sum "$target") || return 1
-    [ "${current_sum%% *}" = "$release_hash" ] || return 1
+    release_dir_id=$(_lock_id "$target_dir") || return 1
+    _release_source_matches || return 1
   fi
   ensure_json_file_locked "$target" '{"version":1,"whitelist_mode":false,"devices":{},"blacklist":[],"whitelist":[]}' || return 1
   validate_file "$target" || { echo "hnc_json: refusing to write invalid input file: $target" >&2; return 1; }
@@ -1275,6 +1280,21 @@ set_device_batch() {
 
   validate_file "$tmp" || { rm -f "$tmp" "$tmp2"; echo "hnc_json: final batch candidate failed validation" >&2; return 1; }
   fsync_file "$tmp" || { echo "hnc_json: cannot sync $target" >&2; return 1; }
+  if [ -n "$release_mid" ]; then
+    # 逐字段生成与同步期间可能已换主。只复核，不重新认领锁或改用新摘要。
+    if [ "$(_lock_id "$target_dir")" != "$release_dir_id" ]; then
+      # 目录已被替换，退出清理也不得经旧路径删掉接管者的文件。
+      tmp=""; tmp2=""; return 1
+    fi
+    tmp2=""
+    [ -f "$tmp" ] && [ ! -L "$tmp" ] || { tmp=""; return 1; }
+    _release_source_matches || return 1
+    [ "$_LOCK_HELD" = 1 ] && [ "$(_lock_id "$LOCKDIR")" = "$_LOCK_ID" ] &&
+      [ -f "$LOCKDIR/pid" ] && [ ! -L "$LOCKDIR/pid" ] &&
+      [ "$(cat "$LOCKDIR/pid")" = "$$" ] || return 1
+    pending="$target_dir/.hnc-restore-v1/pending"
+    [ ! -e "$pending" ] && [ ! -L "$pending" ] || return 1
+  fi
   mv -f "$tmp" "$target" || { rm -f "$tmp" "$tmp2"; return 1; }
   prune_backups "$target_base"
 }
