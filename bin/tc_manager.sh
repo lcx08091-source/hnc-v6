@@ -2563,24 +2563,11 @@ tc_forget_device_state() {
     done
 }
 
-# 仅供持 tc_action.lock + gate 的裸槽修复。配置、应用登记和票据均按原子替换
-# 发布；将缺失文件也纳入比较，不能让刚发布的 pending 或新一代同文票据被旧任务消费。
-# 批量 stat 只作持锁期间的变化检测；意图、黑名单和应用归属另用原解析器判定。
-tc_repair_generation() {
-    local run="$HNC_DIR/run" data="$HNC_DIR/data" file
-    [ ! -L "$run" ] && [ ! -L "$data" ] && [ ! -e "$data/hnc.paused" ] && [ ! -L "$data/hnc.paused" ] || return 1
-    set -- "$TC_REPAIR_PATH" "$data/rules.json" "$run/tc_action.lock/owner" "$GATE_LOCK/pid"
-    for file in "$run/hnc_state" "$run/tc_delay_${TC_REPAIR_PATH##*_}" "$data/app_limits.flat" "$data/app_limits.json" \
-        "$run/app_qos.state" "$run/app_qos.pending" "$run/app_limits.devs" "$run/app_limits.tree"; do
-        tc_regular_or_missing "$file" || return 1
-        [ ! -e "$file" ] || set -- "$@" "$file"
-    done
-    stat -c '%n:%d:%i:%s:%y:%z' "$@"
-}
-
 tc_repair_guard() {
     local generation port
-    generation=$(tc_repair_generation) && [ -n "$generation" ] && [ "$generation" = "$TC_REPAIR_GENERATION" ] || return 1
+    tc_pid_live "${_HNC_TC_OWNER%% *}" || return 1
+    generation=$(tc_limit_generation "$TC_REPAIR_PATH" "$TC_REPAIR_GATE") &&
+        [ -n "$generation" ] && [ "$generation" = "$TC_REPAIR_GENERATION" ] || return 1
     tc_ifindex "$TC_REPAIR_IFACE" "$TC_REPAIR_IDX" && netem_same_port "$IFB_IFACE" "$TC_REPAIR_IFB" || return 1
     for port in $TC_REPAIR_PORTS; do
         tc_ifindex "${port%/*}" "${port##*/}" || return 1
@@ -2696,6 +2683,35 @@ EOF
     done
 }
 
+# 交互撤限由父脚本持票并决定是否撤标。仅复用修复的逐次删除保护，
+# 不消费票据，不改写应用记录，也不在这里取得 gate。
+tc_clear_limit() {
+    local iface=$1 mid=$2 cid shared=0 TC_CHILDREN_UNKNOWN=0
+    local TC_REPAIR_IFACE=$iface TC_REPAIR_IDX=$HNC_LIMIT_IFINDEX TC_REPAIR_PORTS=""
+    local TC_REPAIR_PATH="$HNC_DIR/run/tc_limit_repair_$mid" TC_REPAIR_GENERATION=$HNC_LIMIT_CLEAR_GENERATION
+    local TC_REPAIR_IFB TC_REPAIR_GATE=""
+    [ "${_HNC_TC_PARENT:-}" = 1 ] && [ -n "$TC_REPAIR_GENERATION" ] &&
+        [ "$(tc_marker_value "$TC_REPAIR_PATH")" = "$HNC_CLIENT_MAC $mid" ] || return 14
+    case "$_HNC_TC_OWNER" in *" limit "*) ;; *) return 14 ;; esac
+    if ! TC_REPAIR_IFB=$(tc_ifindex "$IFB_IFACE"); then
+        tc_missing_dev "$IFB_IFACE" || return 14
+        TC_REPAIR_IFB=-
+    fi
+    cid=$(_class_id_for_mark "$mid")
+    if subclasses_own_class "$iface" "$cid"; then
+        [ "$TC_CHILDREN_UNKNOWN" = 0 ] || return 14
+        shared=1
+    fi
+    tc_repair_guard && tc_repair_extra "$iface" "$cid" 0 0 "$shared" repair || return 14
+    if [ "$shared" = 1 ] || [ "$TC_EXTRA_APPS" = 1 ]; then
+        set_limit "$iface" "$mid" 0 0 || return 14
+        echo LIMIT_PARENT=shared
+    else
+        remove_device "$iface" "$mid" repair || return 14
+    fi
+    tc_repair_guard || return 14
+}
+
 tc_repair_limit_row() {
     local iface=$1 mid=$2 mac=$3 ip=$4 down=$5 up=$6 shared=$7 replay=$8 cid apps=$9
     local HNC_CLIENT_MAC="$mac" HNC_SKIP_INNER_V6_SYNC=0
@@ -2768,14 +2784,14 @@ tc_repair_one() {
     local iface=$1 idx=$2 requested=$3 expected=$4 replay=$5 path=$6 state=$7
     local ticket mac mid row plan current inode
     local TC_REPAIR_IFACE=$iface TC_REPAIR_IDX=$idx TC_REPAIR_PATH=$path TC_REPAIR_PORTS=""
-    local TC_REPAIR_GENERATION TC_REPAIR_IFB="" TC_REPAIR_ROW TC_REPAIR_BARE=0
+    local TC_REPAIR_GENERATION TC_REPAIR_IFB="" TC_REPAIR_ROW TC_REPAIR_BARE=0 TC_REPAIR_GATE="$GATE_LOCK"
     mid=${path##*_}
     inode=$(stat -c '%d:%i' "$path") || return 1
     ticket=$(tc_marker_value "$path") || return 1
     mac=${ticket% *}
     [ "$ticket" = "$mac $mid" ] && printf '%s\n' "$mac" | grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || return 1
     [ -z "$expected" ] || [ "$expected" = "$mac" ] || return 1
-    TC_REPAIR_GENERATION=$(tc_repair_generation) || return 1
+    [ -n "$TC_REPAIR_GATE" ] && TC_REPAIR_GENERATION=$(tc_limit_generation "$path" "$TC_REPAIR_GATE") || return 1
     plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --repairs-app) || return 1
     row=$(tc_repair_row_for "$plan" "$mid") || return 1
     tc_lock_verify && [ "$idx" = "$(tc_ifindex "$iface")" ] && [ "$state" = "$(tc_repair_state "$iface")" ] &&
@@ -3285,7 +3301,10 @@ case "$1" in
         tc_interactive_lock remove || exit 12
         # 配置或状态文件缺失时，内核中仍可能有其它管理器持有的应用子类。
         # 仅撤设备限速与完整拆除设备分开处理，不能凭空状态摘掉真实的子树。
-        if [ "${HNC_LIMIT_TXN:-}" = 1 ] && tc_valid_iface "$2" && _validate_mark_id "$3"; then
+        if [ "${HNC_LIMIT_TXN:-}" = 1 ] && [ -n "${HNC_LIMIT_CLEAR_GENERATION:-}" ]; then
+            tc_valid_iface "$2" && _validate_mark_id "$3" && tc_clear_limit "$2" "$3"
+            rc=$?
+        elif [ "${HNC_LIMIT_TXN:-}" = 1 ] && tc_valid_iface "$2" && _validate_mark_id "$3"; then
             cid=$(_class_id_for_mark "$3")
             if ! tc_repair_extra "$2" "$cid" 0 0 0; then
                 rc=14

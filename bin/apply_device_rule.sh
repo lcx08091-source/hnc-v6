@@ -258,7 +258,13 @@ has_other_tc_policy() {
     fi
     cid="$MID"; [ "$MID" = "1" ] && cid=100
     [ -n "$IFACE" ] || return 1
-    tc_app_recorded_parent "$HNC_DIR/run" "$IFACE" "$cid" || status=$?
+    if [ "$CMD" = clear ]; then
+        # MARK 和 IFB 是同号共用资源。次出口在发布 pending 后可能还未创建父类。
+        tc_app_recorded_parent "$HNC_DIR/run" "" "$cid" || status=$?
+        case "$status" in 0) LIMIT_CLEAR_APPS=1 ;; 1) ;; *) limit_clear_conflict ;; esac
+    else
+        tc_app_recorded_parent "$HNC_DIR/run" "$IFACE" "$cid" || status=$?
+    fi
     [ "$status" != 1 ]
 }
 
@@ -318,7 +324,32 @@ limit_current() {
 limit_tc() {
     limit_current || return 14
     HNC_LIMIT_TXN=1 HNC_CLIENT_MAC="$MAC" HNC_LIMIT_IFINDEX="$LIMIT_IDX" \
-        HNC_LIMIT_STATE="$LIMIT_STATE" sh "$TC" "$@"
+        HNC_LIMIT_STATE="$LIMIT_STATE" HNC_LIMIT_CLEAR_GENERATION="${LIMIT_CLEAR_GENERATION:-}" sh "$TC" "$@"
+}
+
+# 新持有者出现时不能立即以旧意图发起补偿。保留同一张票和全局待办，
+# 由下一次持锁重放按最新策略恢复。
+limit_clear_conflict() {
+    limit_marker tc_restore_pending || log "cannot set tc_restore_pending"
+    emit_err "tc clear: owner or interface changed limit_repair_pending=1"
+}
+
+# 立票本身会改变票据，前后先只比较生成用户意图的三个文件。
+limit_clear_intent() {
+    local file
+    set -- "$RULES"
+    for file in "$HNC_DIR/data/app_limits.flat" "$HNC_DIR/data/app_limits.json"; do
+        tc_regular_or_missing "$file" || return 1
+        [ ! -e "$file" ] || set -- "$@" "$file"
+    done
+    stat -c '%n:%d:%i:%s:%y:%z' "$@"
+}
+
+limit_clear_current() {
+    local now expected="$LIMIT_CLEAR_GENERATION"
+    [ "${1:-}" != stored ] || expected=$LIMIT_CLEAR_RECEIPT
+    now=$(tc_limit_generation "$LIMIT_FILE" "" "${1:-}") && [ -n "$now" ] && [ "$now" = "$expected" ] &&
+        tc_ifindex "$IFACE" "$LIMIT_IDX"
 }
 
 limit_arm() {
@@ -353,7 +384,8 @@ limit_finish() {
         NF==11 && $5+0==dn+0 && $6+0==up+0 && $8==enabled && $9==0 && $10+0==target+0 {ok=1}
         END {exit !ok}' || return 1
     set -- $row
-    if [ "${11}" = 1 ] || printf '%s\n' "$TC_OUT" | grep -Fxq 'LIMIT_PARENT=shared'; then
+    if [ "${11}" = 1 ] || { [ "$CMD" = clear ] && [ "$LIMIT_CLEAR_APPS" = 1 ]; } ||
+        printf '%s\n' "$TC_OUT" | grep -Fxq 'LIMIT_PARENT=shared'; then
         # 仅父级已经核实。子树按其独立锁重算，在通知落地前不能清除修复记录。
         if ! limit_marker app_limit.dirty; then
             limit_marker tc_restore_pending || log "cannot set tc_restore_pending"
@@ -361,7 +393,12 @@ limit_finish() {
         fi
         RESULT="$RESULT app_limits_pending=1"
     fi
-    limit_current && rm -f "$LIMIT_FILE" || return 1
+    limit_current || return 1
+    if [ "$CMD" = clear ]; then
+        limit_clear_current stored || limit_clear_conflict
+        [ "$RELEASE" != true ] || rm -f "$HNC_DIR/run/tc_delay_$MID" || return 1
+    fi
+    rm -f "$LIMIT_FILE" || return 1
     LIMIT_ARMED=0
 }
 
@@ -671,12 +708,17 @@ case "$CMD" in
         load_limit_target || emit_err "invalid device or rule snapshot"
         RESULT="ok"
         RELEASE=false
+        LIMIT_CLEAR_APPS=0
+        LIMIT_CLEAR_GENERATION=""
         if [ -z "$MID" ]; then
             [ "$PREV_LIMIT" != true ] || limit_pending_error "missing mark_id for active limit"
         elif ! printf '%s' "$MID" | grep -Eq '^[1-9][0-9]?$'; then
             limit_pending_error "invalid mark_id"
         elif [ -n "$IFACE" ] && { [ "$IFACE" != wlan0 ] || is_authoritative_wlan0_ap; }; then
+            clear_intent=$(limit_clear_intent) || emit_err "cannot identify clear inputs"
             limit_arm
+            LIMIT_CLEAR_GENERATION=$(tc_limit_generation "$LIMIT_FILE") &&
+                [ -n "$clear_intent" ] && [ "$clear_intent" = "$(limit_clear_intent)" ] || limit_clear_conflict
             if has_other_tc_policy; then
                 # 空地址不代表在线。仅在设备在线且有实时 IPv6 证据时
                 # 才显式撤旧 IPv4，TC 侧在同锁内再次核实上传源地址。
@@ -690,6 +732,7 @@ case "$CMD" in
                 if ! printf '%s\n' "$TC_OUT" | grep -Fxq 'LIMIT_PARENT=shared'; then RELEASE=true; fi
             fi
             log "tc clear mid=$MID rc=$TC_RC: $TC_OUT"
+            limit_clear_current || limit_clear_conflict
             case "$TC_RC" in
                 0)
                     limit_tc_verified "$TC_OUT" || limit_pending_error "tc clear: missing or ambiguous readback"
@@ -698,8 +741,11 @@ case "$CMD" in
                 *) limit_pending_error "tc clear failed (mid=$MID rc=$TC_RC)" ;;
             esac
             if [ "$RELEASE" = true ]; then
-                sh "$IPT" unmark "$IP" "$MAC" "$MID" >> "$LOG" 2>&1 ||
-                    limit_pending_error "iptables unmark failed (mid=$MID)"
+                limit_clear_current || limit_clear_conflict
+                unmark_rc=0
+                sh "$IPT" unmark "$IP" "$MAC" "$MID" >> "$LOG" 2>&1 || unmark_rc=$?
+                limit_clear_current || limit_clear_conflict
+                [ "$unmark_rc" = 0 ] || limit_pending_error "iptables unmark failed (mid=$MID)"
             fi
         fi
         js_set_dev down_mbps 0
@@ -707,8 +753,14 @@ case "$CMD" in
         js_set_dev limit_enabled false
         js_set_dev limit_pending_sync false
         js_set_dev limit_target_up_mbps 0
-        [ "${LIMIT_ARMED:-0}" != 1 ] || limit_current || limit_pending_error "clear interface or owner changed"
-        js_set_dev_flush || limit_pending_error "partial_json_fail=$JSON_FAILED"
+        if [ "${LIMIT_ARMED:-0}" = 1 ]; then
+            LIMIT_CLEAR_RECEIPT=$(tc_limit_generation "$LIMIT_FILE" "" stored) &&
+                limit_current && limit_clear_current || limit_clear_conflict
+        fi
+        if ! js_set_dev_flush; then
+            [ "${LIMIT_ARMED:-0}" != 1 ] || limit_clear_current stored || limit_clear_conflict
+            limit_pending_error "partial_json_fail=$JSON_FAILED"
+        fi
         [ "${LIMIT_ARMED:-0}" != 1 ] || limit_finish 0 0 0 0 || limit_pending_error "unverified clear commit"
         if [ "$RELEASE" = true ]; then is_mac_blacklisted "$MAC" || notify_offload "$MAC" 0; fi
         if [ -n "$MID" ]; then RESULT="$RESULT limit_mid=$MID"; fi

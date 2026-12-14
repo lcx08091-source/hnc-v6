@@ -187,3 +187,165 @@ for QR_CASE in clean other_slot no_ticket shared extra_shared pending tree same_
     mock_teardown
 done
 unset QR_CASE
+
+# 交互撤限也复用同一修复票。先通过真实限速事务写入 10/2，再模拟应用接手。
+qc_start() {
+    tc_state_env
+    for cmd in tc ip iptables ip6tables; do
+        [ "$(command -v "$cmd")" = "$MOCK_BIN_DIR/$cmd" ] || return 1
+    done
+    qc_mac=aa:bb:cc:00:00:05
+    qc_app="$HNC_DIR/run/app_qos.pending"
+    qc_ticket="$HNC_DIR/run/tc_limit_repair_5"
+    qc_pending="$HNC_DIR/run/tc_restore_pending"
+    echo ACTIVE:wlan2 > "$HNC_DIR/run/hnc_state"
+    echo '{"aa:bb:cc:00:00:05":{"ip":"192.168.43.5","iface":"wlan2","online":true}}' > "$HNC_DIR/data/devices.json"
+    for dev in wlan2 ifb0; do
+        rm -f "$HNC_DIR/tc-$dev.rate" "$HNC_DIR/tc-$dev.leaf" "$HNC_DIR/run/tc_class_owned_$dev."*.5
+        : > "$HNC_DIR/tc-$dev.default"
+    done
+    echo 'echo wlan2' > "$HNC_DIR/bin/device_detect.sh"
+    cat > "$HNC_DIR/bin/iptables_manager.sh" <<'IPT'
+echo "ipt|$*" >> "$MOCK_LOG"
+case "$1" in
+    mark) : > "$HNC_DIR/marked" ;;
+    unmark)
+        rm -f "$HNC_DIR/marked"
+        if [ "$QC_CASE" = unmark ]; then
+            echo 'wlan3 5' > "$HNC_DIR/run/app_qos.pending"
+            : > "$HNC_DIR/injected"
+        fi ;;
+esac
+IPT
+    sh "$HNC_DIR/bin/apply_device_rule.sh" limit "$qc_mac" 10 2 > "$HNC_DIR/limit" || return 1
+    [ ! -e "$qc_ticket" ] && [ ! -e "$qc_pending" ] && [ -f "$HNC_DIR/marked" ] &&
+        grep -qx 10000kbit "$HNC_DIR/tc-wlan2.rate" && grep -qx 2000kbit "$HNC_DIR/tc-ifb0.rate" || return 1
+    cp "$HNC_DIR/data/rules.json" "$HNC_DIR/saved" || return 1
+    : > "$MOCK_LOG"
+    case "$QC_CASE" in
+        ordinary|unmark) ;;
+        other_slot) echo 'wlan2 6' > "$qc_app" ;;
+        primary) echo 'wlan2 5' > "$qc_app" ;;
+        secondary) echo 'wlan3 5' > "$qc_app" ;;
+        secondary_live)
+            mkdir "$HNC_SYS_NET/wlan3" && echo 15 > "$HNC_SYS_NET/wlan3/ifindex" || return 1
+            echo 'wlan3 5' > "$qc_app" ;;
+        secondary_tree) echo 'DEF wlan3 1:5 1:9e05' > "$HNC_DIR/run/app_limits.tree" ;;
+        plan_owner)
+            mv "$HNC_DIR/bin/tc_restore_plan.sh" "$HNC_DIR/bin/plan.real" || return 1
+            cat > "$HNC_DIR/bin/tc_restore_plan.sh" <<'HOOK'
+sh "$HNC_DIR/bin/plan.real" "$@" || exit $?
+if [ "${2:-}" = --repairs-app ] && [ ! -e "$HNC_DIR/injected" ]; then
+    echo '{"devices":{"aa:bb:cc:00:00:09":{"mark_id":5}}}' > "$HNC_DIR/data/rules.next"
+    mv "$HNC_DIR/data/rules.next" "$HNC_DIR/data/rules.json" || exit 73
+    : > "$HNC_DIR/injected"
+fi
+HOOK
+            ;;
+        committed)
+            mv "$HNC_DIR/bin/json_set_batch.sh" "$HNC_DIR/bin/set.real" || return 1
+            cat > "$HNC_DIR/bin/json_set_batch.sh" <<'HOOK'
+sh "$HNC_DIR/bin/set.real" "$@" || exit $?
+echo 'wlan3 5' > "$HNC_DIR/run/app_qos.pending"
+: > "$HNC_DIR/injected"
+HOOK
+            ;;
+        before_unmark)
+            mv "$HNC_DIR/bin/tc_manager.sh" "$HNC_DIR/bin/tc.real" || return 1
+            cat > "$HNC_DIR/bin/tc_manager.sh" <<'HOOK'
+sh "$HNC_DIR/bin/tc.real" "$@" || exit $?
+if [ "$1" = remove ]; then
+    echo 'wlan3 5' > "$HNC_DIR/run/app_qos.pending"
+    : > "$HNC_DIR/injected"
+fi
+HOOK
+            ;;
+        *)
+            mv "$MOCK_BIN_DIR/tc" "$MOCK_BIN_DIR/tc.real" || return 1
+            { echo "#!$HNC_TEST_SH"; cat <<'HOOK'
+if [ "$*" = 'class show dev ifb0' ] && [ ! -e "$HNC_DIR/injected" ]; then
+    target=run/app_qos.pending
+    value='wlan2 5'
+    case "$QC_CASE" in
+        late_secondary) value='wlan3 5' ;;
+        new_owner) target=data/rules.json; value='{"devices":{"aa:bb:cc:00:00:09":{"mark_id":5}}}' ;;
+        new_ticket) target=run/tc_limit_repair_5; value='aa:bb:cc:00:00:05 5' ;;
+        bad_tree) target=run/app_limits.tree; value=invalid ;;
+    esac
+    echo "$value" > "$HNC_DIR/$target.next" && mv "$HNC_DIR/$target.next" "$HNC_DIR/$target" || exit 73
+    : > "$HNC_DIR/injected"
+fi
+exec "${0%/*}/tc.real" "$@"
+HOOK
+            } > "$MOCK_BIN_DIR/tc"
+            chmod +x "$MOCK_BIN_DIR/tc" ;;
+    esac
+}
+
+qc_check() {
+    qc_rc=0
+    sh "$HNC_DIR/bin/apply_device_rule.sh" clear "$qc_mac" > "$HNC_DIR/out" 2>&1 || qc_rc=$?
+    [ ! -e "$HNC_DIR/run/tc_action.lock" ] || return 1
+    case "$QC_CASE" in
+        ordinary|other_slot|primary|secondary|secondary_live|secondary_tree)
+            [ "$qc_rc" = 0 ] && grep -q '^ok .*limit_verified=1' "$HNC_DIR/out" &&
+                [ ! -e "$qc_ticket" ] && [ ! -e "$qc_pending" ] || return 1
+            case "$QC_CASE" in
+                ordinary|other_slot)
+                    [ "$QC_CASE" != other_slot ] || grep -qx 'wlan2 6' "$qc_app" || return 1
+                    [ ! -f "$HNC_DIR/marked" ] && [ ! -s "$HNC_DIR/tc-wlan2.rate" ] &&
+                        [ ! -s "$HNC_DIR/tc-ifb0.rate" ] && [ "$(grep -c '^ipt|unmark ' "$MOCK_LOG")" = 1 ] ;;
+                *)
+                    case "$QC_CASE" in
+                        primary) grep -qx 'wlan2 5' "$qc_app" ;;
+                        secondary_tree) grep -qx 'DEF wlan3 1:5 1:9e05' "$HNC_DIR/run/app_limits.tree" ;;
+                        *) grep -qx 'wlan3 5' "$qc_app" ;;
+                    esac || return 1
+                    [ -f "$HNC_DIR/marked" ] && [ -f "$HNC_DIR/run/app_limit.dirty" ] &&
+                        grep -qx 1000mbit "$HNC_DIR/tc-wlan2.rate" && grep -qx 1000mbit "$HNC_DIR/tc-ifb0.rate" &&
+                        grep -q 'app_limits_pending=1' "$HNC_DIR/out" &&
+                        ! grep -Eq '^ipt\|unmark |^tc\|class del ' "$MOCK_LOG" ;;
+            esac
+            return $? ;;
+    esac
+    [ -f "$HNC_DIR/injected" ] && [ "$qc_rc" != 0 ] && [ -f "$qc_pending" ] &&
+        grep -qx "$qc_mac 5" "$qc_ticket" && grep -q 'limit_repair_pending=1' "$HNC_DIR/out" &&
+        ! grep -Eq 'limit_verified=1|limit_(rollback|reconciled)=verified' "$HNC_DIR/out" || return 1
+    if [ "$QC_CASE" = committed ]; then
+        # 配置已持久化，但接手者需要看到未决状态，不能确认本轮已完成。
+        grep -qx 'wlan3 5' "$qc_app" &&
+            sh "$HNC_DIR/bin/tc_restore_plan.sh" wlan2 --repairs-app |
+                awk -v mac="$qc_mac" '$2==mac && $3==5 && $5==0 && $6==0 && $8==0 {ok=1} END {exit !ok}'
+        return $?
+    fi
+    if [ "$QC_CASE" != unmark ]; then
+        [ -f "$HNC_DIR/marked" ] && ! grep -q '^ipt|unmark ' "$MOCK_LOG" || return 1
+    fi
+    if [ "$QC_CASE" = new_owner ] || [ "$QC_CASE" = plan_owner ]; then
+        grep -q 'aa:bb:cc:00:00:09' "$HNC_DIR/data/rules.json" || return 1
+    else
+        cmp -s "$HNC_DIR/saved" "$HNC_DIR/data/rules.json" || return 1
+    fi
+    case "$QC_CASE" in
+        unmark|before_unmark) grep -qx 'wlan3 5' "$qc_app"; return $? ;;
+        during) grep -qx 'wlan2 5' "$qc_app" || return 1 ;;
+        late_secondary) grep -qx 'wlan3 5' "$qc_app" || return 1 ;;
+        bad_tree) grep -qx invalid "$HNC_DIR/run/app_limits.tree" || return 1 ;;
+    esac
+    grep -qx 10000kbit "$HNC_DIR/tc-wlan2.rate" && grep -qx 2000kbit "$HNC_DIR/tc-ifb0.rate" &&
+        ! grep -Eq '^tc\|(filter|class) del ' "$MOCK_LOG"
+}
+
+for QC_CASE in ordinary other_slot primary secondary secondary_live secondary_tree during late_secondary \
+    new_owner new_ticket bad_tree before_unmark unmark plan_owner committed; do
+    export QC_CASE
+    test_start "交互撤限：跨口持有与交接 $QC_CASE"
+    if qc_start && qc_check; then test_pass
+    else
+        [ ! -f "$HNC_DIR/out" ] || cat "$HNC_DIR/out"
+        grep -E '^tc\|(class|filter) del |^ipt\|' "$MOCK_LOG"
+        test_fail "交互撤限的队列、票据或归属错误"
+    fi
+    mock_teardown
+done
+unset QC_CASE

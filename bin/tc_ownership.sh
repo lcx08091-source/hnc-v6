@@ -211,6 +211,32 @@ tc_app_states_safe() {
     tc_app_recorded_parent "$base/run"
 }
 
+# 交互撤限和普通修复都持 tc_action.lock，只有普通修复还持 gate。
+# 配置、应用登记和票据均按原子替换发布；缺失文件也须纳入变化检测。
+# 只用于识别同一批输入，是否拥有队列仍由各自的策略与内核读回判定。
+tc_limit_generation() {
+    local ticket=$1 gate=${2:-} run="$HNC_DIR/run" data="$HNC_DIR/data" file
+    [ ! -L "$run" ] && [ ! -L "$data" ] && [ ! -e "$data/hnc.paused" ] && [ ! -L "$data/hnc.paused" ] || return 1
+    # 写入成功时只有 rules.json 按计划换代，规则本身由 limit_finish 另行核对。
+    case "${3:-}" in
+        stored) set -- "$ticket" "$run/tc_action.lock/owner" ;;
+        "") set -- "$ticket" "$data/rules.json" "$run/tc_action.lock/owner" ;;
+        *) return 1 ;;
+    esac
+    if [ -n "$gate" ]; then
+        set -- "$@" "$gate/pid"
+    elif [ -d "${HNC_SYS_NET:-/sys/class/net}/ifb0" ]; then
+        # 交互调用还要把共享 IFB 的代次带回父脚本，避免子进程返回后误撤标。
+        tc_ifindex ifb0 || return 1
+    fi
+    for file in "$run/hnc_state" "$run/tc_delay_${ticket##*_}" "$data/app_limits.flat" "$data/app_limits.json" \
+        "$run/app_qos.state" "$run/app_qos.pending" "$run/app_limits.devs" "$run/app_limits.tree"; do
+        tc_regular_or_missing "$file" || return 1
+        [ ! -e "$file" ] || set -- "$@" "$file"
+    done
+    stat -c '%n:%d:%i:%s:%y:%z' "$@"
+}
+
 # 返回 0 为存在，1 为确定没有，2 为未知。待补挂与现有子树共同保留父类。
 # DEV 行可能仅是已退役的父级记录，只有 APP / DEF 表示子类仍在。
 # 指定 cid、留空设备只供跨口修复查同号。两者皆空仅核验全部行格式，
