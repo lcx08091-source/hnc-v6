@@ -377,12 +377,15 @@ func acquireCrossProcJSONLock(hncDir string) (func(), error) {
 			releaseFlock()
 			return nil, merr
 		}
-		reclaimStaleJSONLockDir(lockDir)
+		reclaimed := reclaimStaleJSONLockDir(lockDir)
 		if time.Now().After(deadline) {
 			releaseFlock()
 			return nil, fmt.Errorf("%w: mkdir %s", errRulesLockTimeout, lockDir)
 		}
-		time.Sleep(10 * time.Millisecond)
+		// 已确认清理成功就立即尝试 mkdir。未拿到锁仍使用原截止时间和退避。
+		if !reclaimed {
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 }
 

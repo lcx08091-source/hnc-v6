@@ -89,7 +89,11 @@ _remove_lock_owned() {
   _ro_path="$1"; _ro_id="$2"; _ro_pid="$3"
   [ -n "$_ro_id" ] && [ "$(_lock_id "$_ro_path")" = "$_ro_id" ] || return 1
   [ ! -L "$_ro_path/pid" ] && [ ! -L "$_ro_path/ts" ] || return 1
-  [ "$(cat "$_ro_path/pid" 2>/dev/null || true)" = "$_ro_pid" ] || return 1
+  if [ -e "$_ro_path/pid" ]; then
+    [ -f "$_ro_path/pid" ] && _ro_got="$(cat "$_ro_path/pid" 2>/dev/null)" && [ "$_ro_got" = "$_ro_pid" ] || return 1
+  else
+    [ -z "$_ro_pid" ] && (set -C; : > "$_ro_path/pid") 2>/dev/null || return 1
+  fi
   [ "$(_lock_id "$_ro_path")" = "$_ro_id" ] || return 1
   rm -f "$_ro_path/ts" "$_ro_path/pid" 2>/dev/null || return 1
   [ "$(_lock_id "$_ro_path")" = "$_ro_id" ] && rmdir "$_ro_path" 2>/dev/null
@@ -101,16 +105,24 @@ reclaim_stale_lock_dir() {
   [ ! -L "$_rd/pid" ] && { [ ! -e "$_rd/pid" ] || [ -f "$_rd/pid" ]; } || return 1
   lp="$(cat "$_rd/pid" 2>/dev/null || true)"
   _lock_orphan "$_rd" "$lp" || return 1
-  if ! mkdir "${_rd}.reclaim" 2>/dev/null; then
-    if [ ! -L "${_rd}.reclaim" ] && _lock_orphan "${_rd}.reclaim" ""; then
-      rmdir "${_rd}.reclaim" 2>/dev/null || true
-    fi
-    return 1
+  # 回收中断时老版本可能只留下空 guard。确认过期且仍是同一代时，
+  # 在本轮重试一次，避免无竞争也被迫等两个轮询周期。
+  _rd_guard="${_rd}.reclaim"
+  if ! mkdir "$_rd_guard" 2>/dev/null; then
+    _rd_old="$(_lock_id "$_rd_guard")" || return 1
+    _lock_orphan "$_rd_guard" "" &&
+      [ "$(_lock_id "$_rd_guard")" = "$_rd_old" ] &&
+      rmdir "$_rd_guard" 2>/dev/null && mkdir "$_rd_guard" 2>/dev/null || return 1
   fi
-  if _lock_orphan "$_rd" "$lp" && _remove_lock_owned "$_rd" "$_rd_id" "$lp"; then
+  _rd_guard_id="$(_lock_id "$_rd_guard")" || return 1
+  _rd_done=1
+  if [ "$(_lock_id "$_rd_guard")" = "$_rd_guard_id" ] && _lock_orphan "$_rd" "$lp" &&
+     _remove_lock_owned "$_rd" "$_rd_id" "$lp"; then
+    _rd_done=0
     log_lock_stale "abandoned pid=${lp:-unknown} path=$_rd"
   fi
-  rmdir "${_rd}.reclaim" 2>/dev/null || true
+  [ "$(_lock_id "$_rd_guard")" = "$_rd_guard_id" ] && rmdir "$_rd_guard" 2>/dev/null || return 1
+  return "$_rd_done"
 }
 
 _lock_pause() {
@@ -123,13 +135,14 @@ _acquire_lock_dir() {
   while ! mkdir "$_ld" 2>/dev/null; do
     [ ! -L "$_ld" ] && { [ ! -e "$_ld" ] || [ -d "$_ld" ]; } || return 1
     i=$((i+1))
-    reclaim_stale_lock_dir "$_ld" >/dev/null 2>&1 || true
     [ "$i" -gt 150 ] && { echo "hnc_json: lock timeout: $_ld" >&2; return 1; }
+    if reclaim_stale_lock_dir "$_ld" >/dev/null 2>&1; then continue; fi
     _lock_pause
   done
   _LOCK_ID="$(_lock_id "$_ld")" || { rmdir "$_ld" 2>/dev/null || true; return 1; }
   if ! (set -C; echo "$$" > "$_ld/pid") 2>/dev/null; then
-    _remove_lock_owned "$_ld" "$_LOCK_ID" "" || true
+    # 登记失败时无法证明 pid 归属，留给目录写入宽限处理。
+    [ "$(_lock_id "$_ld")" = "$_LOCK_ID" ] && rmdir "$_ld" 2>/dev/null || true
     return 1
   fi
   if ! (set -C; date +%s > "$_ld/ts") 2>/dev/null; then

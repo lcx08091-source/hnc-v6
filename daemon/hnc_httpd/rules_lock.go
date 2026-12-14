@@ -48,39 +48,49 @@ func sameLockDir(path string, owned os.FileInfo) bool {
 
 // 绝不 RemoveAll 锁目录。即使释放闭包重复执行、文件系统被外部整理，
 // 或同一进程已经拿到下一把锁，也只能清理当初创建的目录及协议文件。
-func removeJSONLock(dir string, owned os.FileInfo, pid string) {
+func removeJSONLock(dir string, owned os.FileInfo, pid string) bool {
 	if !sameLockDir(dir, owned) {
-		return
+		return false
 	}
 	r, err := os.OpenRoot(dir)
 	if err != nil {
-		return
+		return false
 	}
 	defer r.Close()
 	if st, err := r.Stat("."); err != nil || !os.SameFile(st, owned) {
-		return
+		return false
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return
+		return false
 	}
+	hasPID := false
 	for _, e := range entries {
+		hasPID = hasPID || e.Name() == "pid"
 		if (e.Name() != "pid" && e.Name() != "ts") || !e.Type().IsRegular() {
-			return
+			return false
 		}
 	}
 	if current, ok := jsonLockOwner(dir); !ok || pid != current || !sameLockDir(dir, owned) {
-		return
+		return false
+	}
+	// 缺少 pid 时先封住迟到的排他写入，再删除 ts，避免误删此时刚登记的持有者。
+	if !hasPID {
+		if pid != "" {
+			return false
+		}
+		f, err := r.OpenFile("pid", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil || f.Close() != nil {
+			return false
+		}
 	}
 	if err := r.Remove("ts"); err != nil && !os.IsNotExist(err) {
-		return
+		return false
 	}
 	if err := r.Remove("pid"); err != nil && !os.IsNotExist(err) {
-		return
+		return false
 	}
-	if sameLockDir(dir, owned) {
-		_ = os.Remove(dir)
-	}
+	return sameLockDir(dir, owned) && syscall.Rmdir(dir) == nil
 }
 
 func initJSONLock(dir, pid string) (os.FileInfo, error) {
@@ -97,7 +107,9 @@ func initJSONLock(dir, pid string) (os.FileInfo, error) {
 		return errors.Join(err, f.Close())
 	}
 	if err := write("pid", pid); err != nil {
-		removeJSONLock(dir, st, "")
+		if !os.IsExist(err) {
+			removeJSONLock(dir, st, "")
+		}
 		return nil, err
 	}
 	if err := write("ts", strconv.FormatInt(time.Now().Unix(), 10)); err != nil {
@@ -110,26 +122,35 @@ func initJSONLock(dir, pid string) (os.FileInfo, error) {
 	return st, nil
 }
 
-func reclaimStaleJSONLockDir(dir string) {
+func reclaimStaleJSONLockDir(dir string) bool {
 	st, err := os.Lstat(dir)
 	if err != nil || !st.IsDir() {
-		return
+		return false
 	}
 	pid, ok := jsonLockOwner(dir)
 	if !ok || !jsonLockAbandoned(st, pid) {
-		return
+		return false
 	}
 	guard := dir + ".reclaim"
 	if err := os.Mkdir(guard, 0700); err != nil {
-		// 兼容旧版回收进程在 mkdir 后被杀留下的空目录。
-		if g, err := os.Lstat(guard); err == nil && g.IsDir() && time.Since(g.ModTime()) >= jsonOrphanGrace {
-			_ = os.Remove(guard)
+		if !os.IsExist(err) {
+			return false
 		}
-		return
+		// 旧回收进程可能在 mkdir 后退出。只移除同代的过期空目录，
+		// 随即尝试一次排他登记。新持有者抢先时仍走原来的有界等待。
+		g, err := os.Lstat(guard)
+		if err != nil || !g.IsDir() || time.Since(g.ModTime()) < jsonOrphanGrace ||
+			!sameLockDir(guard, g) || syscall.Rmdir(guard) != nil || os.Mkdir(guard, 0700) != nil {
+			return false
+		}
 	}
-	defer os.Remove(guard)
+	owned, err := os.Lstat(guard)
+	if err != nil || !owned.IsDir() {
+		return false
+	}
 	again, ok := jsonLockOwner(dir)
-	if ok && again == pid && sameLockDir(dir, st) && jsonLockAbandoned(st, pid) {
-		removeJSONLock(dir, st, pid)
-	}
+	fresh, err := os.Lstat(dir)
+	removed := ok && again == pid && err == nil && fresh.IsDir() && os.SameFile(fresh, st) &&
+		jsonLockAbandoned(fresh, pid) && sameLockDir(guard, owned) && removeJSONLock(dir, st, pid)
+	return sameLockDir(guard, owned) && syscall.Rmdir(guard) == nil && removed
 }

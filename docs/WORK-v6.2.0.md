@@ -2,6 +2,12 @@
 
 当前候选 **v6.2.0-rc.4**，版本码 `6019304`。由 `codex/v6.2.0-rc.4` 保存源码，版本号只标识候选内容。Dev 是否已经切换以远端 `dev/update-dev.json` 为准。正式通道仍为 v6.1.1，真机要求见 [Android 验收](ANDROID-v6.2.0.md)。
 
+## RC4 配置写入中断后的接管
+
+- **现场。** `4e97eb5` 的 Linux 全量竞态测试中，`TestRulesLockReclaimsAbandonedDirectories/stale_guard` 超过原用例的 100 毫秒时限。普通模式通过，没有收到 Go 数据竞态报告。旧逻辑清除过期的 `json.lock.reclaim` 后要等下一轮才能回收主锁，清除主锁后还要再等一轮。可复现两次额外等待，无法从原日志拆分调度耗时。
+- **修复。** `rules_lock.go`、`rules_store.go` 和 `bin/hnc_json` 只对同一代过期空目录尝试一次重新登记，确认已回收主锁和回收标记才立即重试。缺少 PID 时用排他创建防止迟到的登记被当作旧文件删除。保留原有 5 秒登记宽限、活进程保护、争用退避和获取上限。未改变配置格式。
+- **验证。** 在 `daemon/hnc_httpd` 执行 `go test -race -shuffle=620490 -count=12 -timeout=180s -run '^TestRulesLock' .`。新增单次回收用例在修复前有 3 个子场景失败，修复后 12 轮全部通过。仓库根执行 `sh test/run_all.sh unit/test_json_lock_guard620`，使用临时目录、真实配置写入和记录调用次数的休眠替身。修复前死进程路径等待 1 次，另有过期回收目录时等待 2 次。修复后 dash、mksh、BusyBox ash 均为 0 次，并读回预期值。真机强杀后保存、断电及存储故障另行验收。
+
 ## RC4 进程中断与并发接管
 
 - **现场。** `5a4bac4` 的全量 Shell 在 `test_tc_lock.sh` 失败。16 个写者中只有一个进入临界区，该进程释放失败，另 15 个耗尽重试，最后只剩空锁目录。没有证据表明发生了双写。这是云端回归定位的问题，尚未证明它是某款手机的耗电原因。
