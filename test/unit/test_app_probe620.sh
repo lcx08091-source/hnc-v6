@@ -215,7 +215,7 @@ if ap620_foreign; then test_pass
 else test_fail "$ap_stage 未达预期，rc=$ap_rc"; fi
 mock_teardown
 
-ap620_batch() {
+ap620_batch_seed() {
     ap620_seed dual || return 1
     # restore 返回失败且没有提交时允许兼容旧工具。部分提交时不能盲目补发。
     cat > "$MOCK_BIN_DIR/iptables-restore" <<'AP_RESTORE'
@@ -226,12 +226,17 @@ case "$AP_BATCH" in
     failed) exit 1 ;;
     partial) sed -i '/^-A FORWARD -j HNC_APP_LIMIT_UP$/d' "$HNC_DIR/app-xt.iptables.mangle"; exit 1 ;;
     noop) exit 0 ;;
+    lost) echo '1 foreign 1' > "$HNC_DIR/run/tc_action.lock/owner" || exit 1; exit 2 ;;
     *) exit 1 ;;
 esac
 AP_RESTORE
     sed -i "1c#!$HNC_TEST_SH" "$MOCK_BIN_DIR/iptables-restore" &&
         chmod +x "$MOCK_BIN_DIR/iptables-restore" || return 1
     : > "$MOCK_LOG"
+}
+
+ap620_batch() {
+    ap620_batch_seed || return 1
     ap_stage=部分提交
     export AP_BATCH=partial
     ! ap620_apply && [ "$ap_rc" = 14 ] && ap620_unlocked && grep -qx 1 "$ap_run/app_limits.ip6" &&
@@ -251,6 +256,69 @@ test_start "单应用限速：撤销批次部分提交保留待办，未提交�
 if ap620_batch; then test_pass
 else test_fail "$ap_stage 未达预期，rc=$ap_rc"; fi
 unset AP_BATCH
+mock_teardown
+
+ap620_batch_lost() {
+    ap620_batch_seed || return 1
+    # 旧版 restore 拒绝带秒数的 -w。失锁后不可换参数重试，也不可逐条补发。
+    export AP_BATCH=lost
+    ! ap620_apply && [ "$ap_rc" = 14 ] && [ -e "$ap_run/app_limit.dirty" ] &&
+        grep -qx '1 foreign 1' "$ap_run/tc_action.lock/owner" &&
+        grep -qx 1 "$ap_run/app_limits.ip6" &&
+        grep -qx 'restore|-w 2 --noflush' "$MOCK_LOG" && [ "$(grep -c '^restore|' "$MOCK_LOG")" = 1 ] &&
+        grep -qx -e '-D FORWARD -j HNC_APP_LIMIT_UP' "$HNC_DIR/submitted" &&
+        cmp -s "$ap4" "$HNC_DIR/before" && cmp -s "$ap6" "$HNC_DIR/before" &&
+        ! grep -Eq '^tc\|[a-z]+ (add|del|change|replace) |tables\|.* -[AIFDXN] ' "$MOCK_LOG"
+}
+test_start "单应用限速：旧版 restore 返回 2 时已失锁，不再重发批次或逐项写入"
+if ap620_batch_lost; then test_pass
+else test_fail "失锁后仍重试或未保留现场，rc=$ap_rc"; fi
+unset AP_BATCH
+mock_teardown
+
+ap620_filter_prefix() {
+    local filter
+    ap620_seed dual || return 1
+    filter="$HNC_DIR/app-xt.ip6tables.filter"
+    printf '%s\n' '-N HNC_QUIC_APPLIM' '-A FORWARD -j HNC_QUIC_APPLIM' > "$filter" &&
+        cp "$filter" "$HNC_DIR/filter.before" && (umask 077; echo 1 > "$ap_run/app_limits.ip6") || return 1
+    {
+        echo "#!$HNC_TEST_SH"
+        cat <<'AP_PREFIX'
+case "$*" in
+    *" -t filter -S")
+        # 返回成功但在 OUTPUT 和用户链之前中断。复检故障只在真正删除链之后触发。
+        if [ "$AP_PREFIX" = pre ] || { [ "$AP_PREFIX" = post ] && [ ! -s "$HNC_DIR/app-xt.ip6tables.filter" ]; }; then
+            printf '%s\n' '-P INPUT ACCEPT' '-P FORWARD ACCEPT'
+            echo "prefix|$AP_PREFIX" >> "$MOCK_LOG"
+            exit 0
+        fi ;;
+esac
+AP_PREFIX
+        cat "$HNC_REPO_ROOT/test/fixtures/tc_app_xt.sh"
+    } > "$MOCK_BIN_DIR/ip6tables" || return 1
+    ap_stage=filter预检截断
+    export AP_PREFIX=pre
+    : > "$MOCK_LOG"
+    ! ap620_apply && [ "$ap_rc" = 14 ] && ap620_unlocked && [ -e "$ap_run/app_limit.dirty" ] &&
+        grep -qx 1 "$ap_run/app_limits.ip6" && grep -qx 'prefix|pre' "$MOCK_LOG" &&
+        cmp -s "$filter" "$HNC_DIR/filter.before" &&
+        cmp -s "$ap4" "$HNC_DIR/before" && cmp -s "$ap6" "$HNC_DIR/before" &&
+        ! grep -Eq '^tc\|[a-z]+ (add|del|change|replace) |tables\|.* -[AIFDXN] |tables-restore\|' "$MOCK_LOG" || return 1
+    ap_stage=filter收尾截断
+    export AP_PREFIX=post
+    : > "$MOCK_LOG"
+    ! ap620_apply && [ "$ap_rc" = 14 ] && ap620_unlocked && [ -e "$ap_run/app_limit.dirty" ] &&
+        grep -qx 1 "$ap_run/app_limits.ip6" && grep -qx 'prefix|post' "$MOCK_LOG" &&
+        grep -q '^ip6tables|.* -X HNC_QUIC_APPLIM$' "$MOCK_LOG" && [ ! -s "$filter" ] || return 1
+    ap_stage=filter完整读回
+    export AP_PREFIX=full
+    ap620_apply && ap620_clean && cmp -s "$ap6" "$HNC_DIR/other" && [ ! -e "$ap_run/app_limits.ip6" ]
+}
+test_start "单应用限速：filter 只读到 INPUT 和 FORWARD 时，预检不写、收尾保留待办"
+if ap620_filter_prefix; then test_pass
+else test_fail "$ap_stage 未达预期，rc=$ap_rc"; fi
+unset AP_PREFIX
 mock_teardown
 
 ap620_incomplete() {

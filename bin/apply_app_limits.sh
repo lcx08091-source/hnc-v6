@@ -142,6 +142,11 @@ command -v hnc_fwd_insert_pos >/dev/null 2>&1 || {
     }
 }
 
+# 入口位置依赖多次查询，不能只在查询前验锁。
+al_write_hook() {
+    tc_lock_verify && "$@"
+}
+
 ensure_quic_fwd_hook() {
     local _T="$1" _st _qpos _k
     [ -n "$_T" ] || return 0
@@ -175,17 +180,17 @@ ensure_quic_fwd_hook() {
         probe_check)
             if ! $_T -t filter -C FORWARD -j "$CHAIN_QUIC" 2>/dev/null; then
                 _qpos=$(hnc_fwd_insert_pos "$_T" "$CHAIN_QUIC")
-                $_T -t filter -I FORWARD "$_qpos" -j "$CHAIN_QUIC" 2>/dev/null
+                al_write_hook $_T -t filter -I FORWARD "$_qpos" -j "$CHAIN_QUIC" 2>/dev/null
             fi
             ;;
         misordered)
-            for _k in 1 2 3 4; do $_T -t filter -D FORWARD -j "$CHAIN_QUIC" 2>/dev/null || break; done
+            for _k in 1 2 3 4; do al_write_hook $_T -t filter -D FORWARD -j "$CHAIN_QUIC" 2>/dev/null || break; done
             _qpos=$(hnc_fwd_insert_pos "$_T" "$CHAIN_QUIC")
-            $_T -t filter -I FORWARD "$_qpos" -j "$CHAIN_QUIC" 2>/dev/null
+            al_write_hook $_T -t filter -I FORWARD "$_qpos" -j "$CHAIN_QUIC" 2>/dev/null
             ;;
         *)
             _qpos=$(hnc_fwd_insert_pos "$_T" "$CHAIN_QUIC")
-            $_T -t filter -I FORWARD "$_qpos" -j "$CHAIN_QUIC" 2>/dev/null
+            al_write_hook $_T -t filter -I FORWARD "$_qpos" -j "$CHAIN_QUIC" 2>/dev/null
             ;;
     esac
 }
@@ -215,32 +220,33 @@ resolve_restore_bin() {
 IPT_RESTORE_BIN=$(resolve_restore_bin "$IPT" "iptables-restore" "${HNC_IPT_RESTORE:-}" "${HNC_IPT:-}")
 IP6T_RESTORE_BIN=""
 
-run_restore_noflush() {
-    local rbin=$1 batch=$2 _drop="${2}.drop" _rc=1 _rrc
-    [ -n "$rbin" ] && [ -s "$batch" ] || return 1
+# 旧版 restore 可能不认识带秒数的 -w。只有参数错误才切换写法；
+# 一次调用结束后锁和热点代次都可能已经变化。
+al_restore_variants() {
+    local rbin=$1 batch=$2 rc
+    al_still_owned && al_session_current || return 1
     $rbin -w 2 --noflush < "$batch" 2>/dev/null
-    _rrc=$?
-    if [ "$_rrc" -eq 0 ]; then
-        return 0
-    elif [ "$_rrc" -eq 2 ]; then
-        $rbin -w --noflush < "$batch" 2>/dev/null && return 0
-        $rbin --noflush < "$batch" 2>/dev/null && return 0
-    fi
+    rc=$?
+    [ "$rc" = 2 ] || return "$rc"
+    al_still_owned && al_session_current || return 1
+    $rbin -w --noflush < "$batch" 2>/dev/null
+    rc=$?
+    [ "$rc" = 2 ] || return "$rc"
+    al_still_owned && al_session_current || return 1
+    $rbin --noflush < "$batch" 2>/dev/null
+}
+
+run_restore_noflush() {
+    local rbin=$1 batch=$2 drop="$2.drop" rc=1
+    [ -n "$rbin" ] && [ -s "$batch" ] || return 1
+    al_restore_variants "$rbin" "$batch" && return 0
     if grep -q -- '-j REJECT' "$batch" 2>/dev/null; then
-        if sed -e 's/-j REJECT --reject-with [^ ]*/-j DROP/g' -e 's/-j REJECT$/-j DROP/g' "$batch" > "$_drop" 2>/dev/null; then
-            $rbin -w 2 --noflush < "$_drop" 2>/dev/null
-            _rrc=$?
-            if [ "$_rrc" -eq 0 ]; then
-                _rc=0
-            elif [ "$_rrc" -eq 2 ]; then
-                if $rbin -w --noflush < "$_drop" 2>/dev/null || $rbin --noflush < "$_drop" 2>/dev/null; then
-                    _rc=0
-                fi
-            fi
+        if sed -e 's/-j REJECT --reject-with [^ ]*/-j DROP/g' -e 's/-j REJECT$/-j DROP/g' "$batch" > "$drop" 2>/dev/null; then
+            al_restore_variants "$rbin" "$drop" && rc=0
         fi
-        rm -f "$_drop" 2>/dev/null
+        rm -f "$drop" 2>/dev/null
     fi
-    return $_rc
+    return "$rc"
 }
 
 # 锁和设备树归属与 tc_manager/Go 控制面一致。未安装依赖不得降级成无锁修改。
@@ -591,15 +597,15 @@ heal_postrouting_before_save() {
     [ -n "$_del_n" ] || return 0
     _k=0
     while [ "$_k" -lt "$_del_n" ]; do
-        $_cmd -t mangle -D POSTROUTING -j "$_ch" 2>/dev/null || break
+        al_write_hook $_cmd -t mangle -D POSTROUTING -j "$_ch" 2>/dev/null || break
         _k=$((_k + 1))
     done
     _save_ln=$($_cmd -t mangle -L POSTROUTING -n --line-numbers 2>/dev/null | awk '$1 ~ /^[0-9]+$/ && $2 == "HNC_SAVE" {print $1; exit}')
     if [ -n "$_save_ln" ]; then
-        $_cmd -t mangle -I POSTROUTING "$_save_ln" -j "$_ch" 2>/dev/null \
-            || $_cmd -t mangle -A POSTROUTING -j "$_ch" 2>/dev/null
+        al_write_hook $_cmd -t mangle -I POSTROUTING "$_save_ln" -j "$_ch" 2>/dev/null \
+            || al_write_hook $_cmd -t mangle -A POSTROUTING -j "$_ch" 2>/dev/null
     else
-        $_cmd -t mangle -A POSTROUTING -j "$_ch" 2>/dev/null
+        al_write_hook $_cmd -t mangle -A POSTROUTING -j "$_ch" 2>/dev/null
     fi
 }
 
@@ -644,8 +650,10 @@ app_family_matches() {
         }
         FILENAME==ARGV[1] {
             if($1=="-A"){expected[key()]++;cnt++}
+            if(substr($1,1,1)==":"){chains[substr($1,2)]++;nc++}
             next
         }
+        $1=="-N" {if(--chains[$2]<0)bad=1; nc--; next}
         $1=="-A" {
             if($2=="FORWARD" && $3=="-j" && $4=="HNC_APP_LIMIT_UP" && NF==4){up++;next}
             if($2=="POSTROUTING" && $3=="-j" && $4=="HNC_APP_LIMIT_DOWN" && NF==4){down++;next}
@@ -653,7 +661,7 @@ app_family_matches() {
             if(--expected[key()]<0)bad=1
             cnt--
         }
-        END{exit bad || cnt!=0 || up!=1 || down!=1 || quic!=1}
+        END{exit bad || nc!=0 || cnt!=0 || up!=1 || down!=1 || quic!=1}
     ' "$batch" -
 }
 
@@ -678,7 +686,7 @@ detach_app_hooks() {
                 # legacy 未建目标链时 -C 也会返回 2，只有 -S 成功且无跳转才能证明已拆除。
                 rows=$($T -t "$tab" -S "$chain" 2>/dev/null) || return 1
                 printf '%s\n' "$rows" | grep -Fxq -e "-A $chain -j $target" || break
-                [ "$n" -lt 5 ] &&
+                [ "$n" -lt 5 ] && tc_lock_verify &&
                     $T -t "$tab" -D "$chain" -j "$target" 2>/dev/null || return 1
             done
         done
@@ -779,7 +787,7 @@ $used_extra"
 al_clean_plan() {
     local T=$1 tab=$2 file=$3
     $T -t "$tab" -S > "$file.raw" 2>/dev/null || return 1
-    awk -v tab="$tab" '
+    awk -v tab="$tab" -v legacy="$LEGACY_CHAIN" -v check="${4:-}" -v keep="${5:-0}" '
         function own(c) {
             return tab=="filter" ? c=="HNC_QUIC_APPLIM" : c~/^HNC_(APP_LIMIT(_UP|_DOWN)?|AL_C[1-9][0-9]?)$/
         }
@@ -807,6 +815,7 @@ al_clean_plan() {
                 target=$(i+1)
                 if(!own(target)) continue
                 required[target]=1
+                linked[target]=1
                 if(own($2)) continue
                 if(NF!=4 || $3!="-j" || !hook($2,target)) bad=1
                 else del[++d]="-D " $2 " -j " target
@@ -815,7 +824,12 @@ al_clean_plan() {
         }
         {bad=1}
         END {
-            if(bad || !policy["FORWARD"] || (tab=="mangle" && !policy["POSTROUTING"])) exit 1
+            if(bad || !policy["INPUT"] || !policy["FORWARD"] || !policy["OUTPUT"] ||
+                (tab=="mangle" && (!policy["PREROUTING"] || !policy["POSTROUTING"]))) exit 1
+            if(check=="detached" && (!declared[legacy] || linked[legacy])) exit 1
+            if(check=="removed" && declared[legacy]) exit 1
+            if(check=="prune") for(c in linked)
+                if(c~/^HNC_AL_C/ && substr(c,9)+0>keep) exit 1
             for(c in required) if(!declared[c]) exit 1
             for(i=1;i<=d;i++) print del[i]
             for(i=1;i<=n;i++) print "-F",names[i]
@@ -830,9 +844,10 @@ al_clean_submit() {
     if [ -n "$rbin" ]; then
         { echo "*$tab" && cat "$file" && echo COMMIT; } > "$file.batch" || return 1
         tc_lock_verify || return 1
-        if run_restore_noflush "$rbin" "$file.batch"; then return 0; fi
-        # 旧版 restore 可能不支持删除指令。部分提交或引用变化时禁止盲目重放。
-        al_clean_plan "$T" "$tab" "$file.again" && cmp -s "$file" "$file.again" || return 1
+        # 撤销不是幂等操作。旧版不认识 -w 2 或删除指令时也不换参数重发批次。
+        if $rbin -w 2 --noflush < "$file.batch" 2>/dev/null; then return 0; fi
+        al_still_owned && al_inputs_current && al_clean_plan "$T" "$tab" "$file.again" &&
+            cmp -s "$file" "$file.again" || return 1
     fi
     while read -r op name jump target; do
         tc_lock_verify || return 1
@@ -870,23 +885,42 @@ cleanup_ipt_app_limits() {
     al_clean_read verify && al_still_owned && tc_app_ipv6_clear "$AL_V6_RECORD"
 }
 
+# 活动重建不能像撤销一样删除整组现行链。只按预检清单退役旧入口，
+# 确认所有引用已断开后才清空旧链，读回确认链已移除才可重用 tc 槽位。
+al_retire_legacy() {
+    local T=$1 file=$2 op name jump target
+    while read -r op name jump target; do
+        case "$op" in
+            -D)
+                [ "$target" = "$LEGACY_CHAIN" ] || continue
+                al_still_owned && $T -t mangle -D "$name" -j "$target" 2>/dev/null || return 1 ;;
+            -F)
+                [ "$name" = "$LEGACY_CHAIN" ] || continue
+                al_clean_plan "$T" mangle "$file.check" detached &&
+                    al_still_owned && $T -t mangle -F "$name" 2>/dev/null || return 1 ;;
+            -X)
+                [ "$name" = "$LEGACY_CHAIN" ] || continue
+                al_still_owned && $T -t mangle -X "$name" 2>/dev/null &&
+                    al_clean_plan "$T" mangle "$file.check" removed || return 1 ;;
+            *) return 1 ;;
+        esac
+    done < "$file" || return 1
+    return 0
+}
+
 prune_stale_subchains() {
-    local T max_slot=$1 c n _k
+    local T max_slot=$1 file="$AL_INPUT/stale" op name n _rest
     for T in "$IPT" "$([ "$IPV6_OK" = 1 ] && echo "$IP6T")"; do
-        [ -z "$T" ] && continue
-        for _k in 1 2 3 4; do $T -t mangle -D FORWARD -j "$LEGACY_CHAIN" 2>/dev/null || break; done
-        $T -t mangle -F "$LEGACY_CHAIN" 2>/dev/null || true
-        $T -t mangle -X "$LEGACY_CHAIN" 2>/dev/null || true
-        $T -t mangle -S 2>/dev/null | awk '/^-N HNC_AL_C[1-9][0-9]?$/{print $2}' | while IFS= read -r c; do
-            [ -n "$c" ] || continue
-            n=${c#HNC_AL_C}
-            case "$n" in ''|*[!0-9]*) continue ;; esac
-            if [ "$n" -gt "$max_slot" ]; then
-                $T -t mangle -F "$c" 2>/dev/null || true
-                $T -t mangle -X "$c" 2>/dev/null || true
-            fi
-        done
+        [ -n "$T" ] || continue
+        al_clean_plan "$T" mangle "$file" prune "$max_slot" || return 1
+        while read -r op name _rest; do
+            case "$op:$name" in -F:HNC_AL_C*|-X:HNC_AL_C*) ;; *) continue ;; esac
+            n=${name#HNC_AL_C}
+            [ "$n" -gt "$max_slot" ] || continue
+            al_still_owned && $T -t mangle "$op" "$name" 2>/dev/null || return 1
+        done < "$file" || return 1
     done
+    return 0
 }
 
 ensure_top_hooks() {
@@ -898,10 +932,10 @@ ensure_top_hooks() {
         if [ "$_rc" -eq 1 ]; then
             _anchor_ln=$($T -t mangle -L FORWARD -n --line-numbers 2>/dev/null | awk '$2 == "HNC_STATS" || $2 == "HNC_MARK" {ln=$1} END{if(ln) print ln}')
             if [ -n "$_anchor_ln" ]; then
-                $T -t mangle -I FORWARD $((_anchor_ln + 1)) -j "$CHAIN_UP" 2>/dev/null \
-                    || $T -t mangle -A FORWARD -j "$CHAIN_UP" 2>/dev/null
+                al_write_hook $T -t mangle -I FORWARD $((_anchor_ln + 1)) -j "$CHAIN_UP" 2>/dev/null \
+                    || al_write_hook $T -t mangle -A FORWARD -j "$CHAIN_UP" 2>/dev/null
             else
-                $T -t mangle -A FORWARD -j "$CHAIN_UP" 2>/dev/null
+                al_write_hook $T -t mangle -A FORWARD -j "$CHAIN_UP" 2>/dev/null
             fi
         fi
         $T -t mangle -C POSTROUTING -j "$CHAIN_DOWN" 2>/dev/null
@@ -910,10 +944,10 @@ ensure_top_hooks() {
             # v5.40.2: 插入到 HNC_SAVE 之前, 使 [31:24] 单应用标记同步写入 CONNMARK, 防止尾部 HNC_EGRESS_FIX 还原时清零 [31:24]
             _save_ln=$($T -t mangle -L POSTROUTING -n --line-numbers 2>/dev/null | awk '$1 ~ /^[0-9]+$/ && $2 == "HNC_SAVE" {print $1; exit}')
             if [ -n "$_save_ln" ]; then
-                $T -t mangle -I POSTROUTING "$_save_ln" -j "$CHAIN_DOWN" 2>/dev/null \
-                    || $T -t mangle -A POSTROUTING -j "$CHAIN_DOWN" 2>/dev/null
+                al_write_hook $T -t mangle -I POSTROUTING "$_save_ln" -j "$CHAIN_DOWN" 2>/dev/null \
+                    || al_write_hook $T -t mangle -A POSTROUTING -j "$CHAIN_DOWN" 2>/dev/null
             else
-                $T -t mangle -A POSTROUTING -j "$CHAIN_DOWN" 2>/dev/null
+                al_write_hook $T -t mangle -A POSTROUTING -j "$CHAIN_DOWN" 2>/dev/null
             fi
         elif [ "$_rc" -eq 0 ]; then
             heal_postrouting_before_save "$T" "$CHAIN_DOWN"
@@ -924,6 +958,7 @@ ensure_top_hooks() {
 replay_al_batch_fallback() {
     local T=$1 batch=$2 tbl=${3:-mangle} line _ch _dline
     [ -s "$batch" ] || return 0
+    al_still_owned && al_session_current || return 1
     while IFS= read -r line; do
         case "$line" in
             '*mangle') tbl=mangle; continue ;;
@@ -932,13 +967,16 @@ replay_al_batch_fallback() {
             :*' - [0:0]')
                 _ch=${line#:}
                 _ch=${_ch%% *}
-                $T -t "$tbl" -N "$_ch" 2>/dev/null || $T -t "$tbl" -F "$_ch" 2>/dev/null || return 1
+                tc_lock_verify || return 1
+                $T -t "$tbl" -N "$_ch" 2>/dev/null ||
+                    { tc_lock_verify && $T -t "$tbl" -F "$_ch" 2>/dev/null; } || return 1
                 ;;
             -A\ *)
                 set -f
                 # shellcheck disable=SC2086
                 set -- $line
                 set +f
+                tc_lock_verify || return 1
                 if ! $T -t "$tbl" "$@" 2>/dev/null; then
                     case "$line" in
                         *" -j REJECT"*)
@@ -947,7 +985,7 @@ replay_al_batch_fallback() {
                             # shellcheck disable=SC2086
                             set -- $_dline
                             set +f
-                            $T -t "$tbl" "$@" 2>/dev/null || return 1
+                            tc_lock_verify && $T -t "$tbl" "$@" 2>/dev/null || return 1
                             ;;
                         *) return 1 ;;
                     esac
@@ -1437,7 +1475,7 @@ if [ "$HAD_DIRTY" = 0 ] && [ -s "$LIMITS_FLAT" ] && { [ -s "$IP_APP_FLAT" ] || [
             heal_postrouting_before_save "$IP6T" "$CHAIN_DOWN" || exit 14
             ensure_quic_fwd_hook "$IP6T" || exit 14
         fi
-        al_inputs_current || exit 14
+        al_still_owned && al_inputs_current || exit 14
         exit 0
     fi
 fi
@@ -1447,6 +1485,8 @@ fi
 al_still_owned || exit 14
 # 重建时也会覆盖整组链。与撤销共享引用检查，避免外部入口在重建后被重新分类。
 al_preflight_targets && al_clean_read prepare && al_before_write || exit 14
+al_retire_legacy "$IPT" "$AL_INPUT/clean.v4.mangle" || exit 14
+if [ "$IPV6_OK" = 1 ]; then al_retire_legacy "$IP6T" "$AL_INPUT/clean.v6.mangle" || exit 14; fi
 AL_MUTATING=1
 detach_app_hooks && al_reset_targets 0 || exit 14
 
@@ -1922,7 +1962,7 @@ if [ "$applied" -gt 0 ] && [ "$batch_top_inited" = 1 ]; then
     if ! run_restore_noflush "$IPT_RESTORE_BIN" "$V4_BATCH"; then
         replay_al_batch_fallback "$IPT" "$V4_BATCH" mangle || exit 14
     fi
-    al_session_current && ensure_quic_fwd_hook "$IPT" || exit 14
+    al_still_owned && al_session_current && ensure_quic_fwd_hook "$IPT" || exit 14
 
     if [ "$IPV6_OK" = 1 ]; then
         {
@@ -1940,11 +1980,11 @@ if [ "$applied" -gt 0 ] && [ "$batch_top_inited" = 1 ]; then
         if ! run_restore_noflush "$IP6T_RESTORE_BIN" "$V6_BATCH"; then
             replay_al_batch_fallback "$IP6T" "$V6_BATCH" mangle || exit 14
         fi
-        al_session_current && ensure_quic_fwd_hook "$IP6T" || exit 14
+        al_still_owned && al_session_current && ensure_quic_fwd_hook "$IP6T" || exit 14
     fi
 
-    ensure_top_hooks || exit 14
-    prune_stale_subchains "$used_slots"
+    al_still_owned && ensure_top_hooks || exit 14
+    al_still_owned && prune_stale_subchains "$used_slots" || exit 14
     app_rules_digest verify || { log_error "iptables readback mismatch"; exit 14; }
 else
     if [ -s "$TREE_TMP" ]; then mv -f "$TREE_TMP" "$AL_TREE_FILE" || exit 14; fi

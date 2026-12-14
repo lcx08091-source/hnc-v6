@@ -581,33 +581,38 @@ probe_ipv6() {
 run_restore_noflush() {
     local rbin=$1 batch=$2 _rc
     [ -n "$rbin" ] && [ -s "$batch" ] || return 1
+    # 仅参数错误允许换写法。等待 xtables 期间锁和热点代次都可能改变。
+    tc_lock_verify && aq_session_current || return 1
     $rbin -w 2 --noflush < "$batch" 2>/dev/null
     _rc=$?
-    [ "$_rc" -eq 0 ] && return 0
-    if [ "$_rc" -eq 2 ]; then
-        $rbin -w --noflush < "$batch" 2>/dev/null && return 0
-        $rbin --noflush < "$batch" 2>/dev/null && return 0
-    fi
-    return 1
+    [ "$_rc" = 2 ] || return "$_rc"
+    tc_lock_verify && aq_session_current || return 1
+    $rbin -w --noflush < "$batch" 2>/dev/null
+    _rc=$?
+    [ "$_rc" = 2 ] || return "$_rc"
+    tc_lock_verify && aq_session_current || return 1
+    $rbin --noflush < "$batch" 2>/dev/null
 }
 
 replay_qos_batch_fallback() {
     local T=$1 batch=$2 line _ch
-    [ -s "$batch" ] || return 1
+    [ -s "$batch" ] && aq_session_current || return 1
     while IFS= read -r line; do
         case "$line" in
             ''|'# '*'*'|'*mangle'|'COMMIT') continue ;;
             :*' - [0:0]')
                 _ch=${line#:}
                 _ch=${_ch%% *}
-                $T -t mangle -N "$_ch" 2>/dev/null || $T -t mangle -F "$_ch" 2>/dev/null || return 1
+                tc_lock_verify || return 1
+                $T -t mangle -N "$_ch" 2>/dev/null ||
+                    { tc_lock_verify && $T -t mangle -F "$_ch" 2>/dev/null; } || return 1
                 ;;
             -A\ *)
                 set -f
                 # shellcheck disable=SC2086
                 set -- $line
                 set +f
-                $T -t mangle "$@" 2>/dev/null || return 1
+                tc_lock_verify && $T -t mangle "$@" 2>/dev/null || return 1
                 ;;
         esac
     done < "$batch"
@@ -728,6 +733,7 @@ aq_insert_hook() {
             if(a=="POSTROUTING" && $NF=="HNC_SAVE" && !pos)pos=n
         }
         END{print pos+0}') || return 1
+    tc_lock_verify || return 1
     if [ "$pos" = 0 ]; then
         $T -t mangle -A "$anchor" -j "$chain" 2>/dev/null
     else
@@ -741,12 +747,12 @@ aq_reconcile_hooks() {
     set -- $counts
     f=$1; p=$2; late=$3
     while [ "$f" -gt 1 ]; do
-        $T -t mangle -D FORWARD -j "$CHAIN_MARK" 2>/dev/null || return 1
+        tc_lock_verify && $T -t mangle -D FORWARD -j "$CHAIN_MARK" 2>/dev/null || return 1
         f=$((f-1)); changed=1
     done
     # -D 按顺序删第一条。最后一条落在 HNC_SAVE 之后时必须重新插到其前面。
     while [ "$p" -gt "$((1-late))" ]; do
-        $T -t mangle -D POSTROUTING -j "$CHAIN" 2>/dev/null || return 1
+        tc_lock_verify && $T -t mangle -D POSTROUTING -j "$CHAIN" 2>/dev/null || return 1
         p=$((p-1)); changed=1
     done
     if [ "$changed" = 1 ]; then
@@ -1162,13 +1168,14 @@ fi
 probe_ipv6 || exit 14
 aq_session_current || aq_drop_ips || exit 14
 if ! aq_sync; then
+    tc_lock_verify || { log_error "lost TC lock; preserving application QoS state"; exit 14; }
     # 双栈写入期间换代，仍持有原锁时立即重建默认档。只退一次，不带旧 IP 重试。
     if [ -n "$AQ_SESSION" ] && ! aq_session_current &&
         [ "$AQ_IDX" = "$(tc_ifindex "$IFACE")" ] && aq_drop_ips && aq_sync; then
         exit 0
     fi
     log_error "incomplete application QoS sync; retry required"
-    tc_app_snapshot_current "$SIG" "$AQ_TMP/sig" && rm -f "$SIG"
+    tc_app_snapshot_current "$SIG" "$AQ_TMP/sig" && tc_lock_verify && rm -f "$SIG"
     exit 14
 fi
 exit 0

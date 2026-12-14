@@ -176,17 +176,70 @@ aqp_legacy() {
     aqp_run 0 && [ ! -e "$aqp_marker" ] && ! grep -q HNC_APP_QOS "$aqp_v6"
 }
 
-for aqp_case in preserve fresh missing unsupported residual legacy; do
+aqp_batch() {
+    aqp_step=双栈活动计划缺少一条分类和入口
+    aqp_dual && sed -i '/^-A HNC_APP_QOS_IP /d; /^-A POSTROUTING -j HNC_APP_QOS$/d' "$aqp_v4" &&
+        cp "$aqp_v4" "$aqp_v4.before" && cp "$aqp_v6" "$aqp_v6.before" &&
+        cp "$aqp_run_dir/app_qos.sig" "$aqp_run_dir/sig.before" || return 1
+    export AQP_FAULT=$aqp_case HNC_IPT_RESTORE="$MOCK_BIN_DIR/iptables-restore"
+    {
+        echo "#!$HNC_TEST_SH"
+        cat <<'AQP_BATCH'
+echo "restore|$*" >> "$MOCK_LOG"
+cat > "$HNC_DIR/submitted" || exit 1
+case "$AQP_FAULT:$*" in
+    lost:*|applied:*)
+        if [ "$AQP_FAULT" = applied ]; then
+            sh "$HNC_DIR/app_restore_mock" iptables < "$HNC_DIR/submitted" || exit 1
+        fi
+        echo '1 foreign 1' > "$HNC_DIR/run/tc_action.lock/owner" || exit 1
+        [ "$AQP_FAULT" = applied ] && exit 0 ;;
+    busy:-w\ --noflush) exit 4 ;;
+    compat:--noflush) exec sh "$HNC_DIR/app_restore_mock" iptables < "$HNC_DIR/submitted" ;;
+esac
+exit 2
+AQP_BATCH
+    } > "$HNC_IPT_RESTORE" && chmod +x "$HNC_IPT_RESTORE" || return 1
+    aqp_step=重建分类时核对每次批处理及入口写入
+    case "$aqp_case" in
+        busy|compat)
+            aqp_run 0 && grep -qx -e 'restore|-w 2 --noflush' "$MOCK_LOG" &&
+                grep -qx -e 'restore|-w --noflush' "$MOCK_LOG" &&
+                grep -q '^-A HNC_APP_QOS_IP -s 203.0.113.5 ' "$aqp_v4" &&
+                grep -qx -e '-A POSTROUTING -j HNC_APP_QOS' "$aqp_v4" || return 1
+            if [ "$aqp_case" = busy ]; then
+                [ "$(grep -c '^restore|' "$MOCK_LOG")" = 2 ] && grep -q '^iptables|.* -F HNC_APP_QOS' "$MOCK_LOG"
+            else
+                [ "$(grep -c '^restore|' "$MOCK_LOG")" = 3 ] && grep -qx 'restore|--noflush' "$MOCK_LOG"
+            fi ;;
+        *)
+            : > "$MOCK_LOG"
+            aqp_rc=0
+            timeout 6 sh "$HNC_DIR/bin/apply_app_qos.sh" > "$HNC_DIR/out" 2>&1 || aqp_rc=$?
+            [ "$aqp_rc" = 14 ] && [ ! -e "$aqp_run_dir/app_qos.lock" ] &&
+                grep -qx '1 foreign 1' "$aqp_run_dir/tc_action.lock/owner" &&
+                grep -qx 'restore|-w 2 --noflush' "$MOCK_LOG" && [ "$(grep -c '^restore|' "$MOCK_LOG")" = 1 ] &&
+                grep -q '^-A HNC_APP_QOS_IP -s 203.0.113.5 ' "$HNC_DIR/submitted" &&
+                ! grep -Eq 'tables\|.* -[AIFDXN] |^tc\|[a-z]+ (add|del|change|replace) ' "$MOCK_LOG" &&
+                cmp -s "$aqp_run_dir/sig.before" "$aqp_run_dir/app_qos.sig" &&
+                cmp -s "$aqp_v6.before" "$aqp_v6" && grep -qx 1 "$aqp_marker" || return 1
+            if [ "$aqp_case" = lost ]; then cmp -s "$aqp_v4.before" "$aqp_v4"
+            else grep -q '^-A HNC_APP_QOS_IP -s 203.0.113.5 ' "$aqp_v4" && ! grep -q '^-A POSTROUTING ' "$aqp_v4"; fi ;;
+    esac
+}
+
+for aqp_case in preserve fresh missing unsupported residual legacy lost applied busy compat; do
     test_start "应用调度 IPv6 持锁预检与恢复 ($aqp_case)"
     aqp_step=隔离替身
     aqp_rc=未运行
     if aqp_setup && {
         case "$aqp_case" in
             missing|unsupported) aqp_ipv4 ;;
+            lost|applied|busy|compat) aqp_batch ;;
             *) "aqp_$aqp_case" ;;
         esac
     }; then test_pass
     else test_fail "$aqp_step 失败，rc=$aqp_rc"; fi
-    unset HNC_IPT HNC_IP6T AQP_FAULT
+    unset HNC_IPT HNC_IP6T HNC_IPT_RESTORE AQP_FAULT
     mock_teardown
 done
