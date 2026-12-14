@@ -362,6 +362,17 @@ func checkClearedLimit(dir, mac string, t clearTarget, res limitNativeResult) ac
 		fail(limitStepUp, "上行接口已变化，需重新核验")
 	case ifb > 0:
 		check(limitStepUp, ifb, t.sharedUp)
+		// 共享队列仍会影响流量，清限速也要确认本次在线设备的实际分流。
+		if t.sharedUp && r.OK && r.Steps[limitStepUp] == actionStepVerified {
+			ip, online, err := currentLimitClient(dir, t.iface, mac)
+			if err != nil {
+				fail(limitStepUp, "上行地址归属不可读: "+err.Error())
+			} else if online {
+				if err := verifyLimitIFBSources(dir, t.iface, mac, ip, idx, ifb, t.mid); err != nil {
+					fail(limitStepUp, "共享队列分类未恢复: "+err.Error())
+				}
+			}
+		}
 	default:
 		r.Steps[limitStepUp] = actionStepVerified
 	}

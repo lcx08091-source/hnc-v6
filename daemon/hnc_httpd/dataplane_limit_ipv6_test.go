@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"net"
 	"slices"
 	"testing"
 )
@@ -11,6 +12,32 @@ import (
 // 假内核将 ACK 和真实读回分开，删除设备类时同时移除其所有地址。
 func (k *hnc08Kernel) installUplinkFilters(t *testing.T) {
 	t.Helper()
+	orig := limitV6CandidatesFn
+	t.Cleanup(func() { limitV6CandidatesFn = orig })
+	limitV6CandidatesFn = func(allowed map[int]bool) (map[string]map[string]ipv6NeighCandidate, error) {
+		devices := map[string][]net.IP{}
+		if nativeCollectDevIPv6Fn != nil {
+			for _, s := range nativeCollectDevIPv6Fn("", hnc08Iface, hnc08MAC) {
+				devices[hnc08MAC] = append(devices[hnc08MAC], net.ParseIP(s))
+			}
+		} else {
+			var err error
+			devices, err = nativeDumpIPv6NeighFn(allowed)
+			if err != nil {
+				return nil, err
+			}
+		}
+		all := make(map[string]map[string]ipv6NeighCandidate)
+		for owner, ips := range devices {
+			all[owner] = make(map[string]ipv6NeighCandidate)
+			for _, ip := range ips {
+				if isSubtreeGlobalOrULAIPv6(ip) {
+					all[owner][ip.String()] = ipv6NeighCandidate{ip: ip}
+				}
+			}
+		}
+		return all, nil
+	}
 	read, sync := limitIFBFiltersFn, limitSyncIFBV6Fn
 	t.Cleanup(func() { limitIFBFiltersFn, limitSyncIFBV6Fn = read, sync })
 	limitIFBFiltersFn = func(idx int) ([]deviceRootFilter, error) {

@@ -316,12 +316,15 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 		if err := guard(); err != nil {
 			return lost(err)
 		}
+		if err := limitAddressCurrent(dir, iface, mac, ip); err != nil {
+			return lost(err)
+		}
 		limitCompensate(dir, prev, &res, sharedDn)
 		if err := guard(); err != nil {
 			return lost(err)
 		}
 		if res.UpTouched && res.Verified {
-			if err := sources.apply(true, guard); err != nil {
+			if err := sources.verifyRollback(prev, guard); err != nil {
 				res.CompensateErr += " 上行分类恢复失败: " + err.Error()
 				res.Compensated, res.Verified, res.PendingRepair = false, false, true
 			}
@@ -388,6 +391,9 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 	}
 	if !limitRootLive(dir, iface, idx) || readHotspotIfaceName(dir) != iface {
 		return fail(limitStepUp, errors.New("热点接口身份已变化"))
+	}
+	if err := limitAddressCurrent(dir, iface, mac, ip); err != nil {
+		return lost(err)
 	}
 	if ifb > 0 {
 		res.UpTouched = true

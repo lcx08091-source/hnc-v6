@@ -3580,6 +3580,15 @@ func parseConntrackAckMsgs(b []byte, wantSeq uint32) (matched bool, ackErr error
 }
 
 func dumpNativeIPv6NeighborsOS(allowedIfindexes map[int]bool) (map[string][]net.IP, error) {
+	candidates, err := dumpIPv6Candidates(allowedIfindexes)
+	if err != nil {
+		return nil, err
+	}
+	return rankAndCapIPv6Neighbors(candidates, v6IPv6MaxAddrs), nil
+}
+
+// 限速宽限判断需要看到其他设备已被去重或排名截掉的地址，避免补回旧设备。
+func dumpIPv6Candidates(allowedIfindexes map[int]bool) (map[string]map[string]ipv6NeighCandidate, error) {
 	fd, err := openRTNetlinkSocket()
 	if err != nil {
 		return nil, err
@@ -3612,8 +3621,7 @@ func dumpNativeIPv6NeighborsOS(allowedIfindexes map[int]bool) (map[string][]net.
 			return nil, pErr
 		}
 		if done {
-			// 收齐全量分片后按状态优先级(REACHABLE > DELAY/PROBE/PERMANENT > STALE)与确认时间统一排序再截断前 16 条
-			return rankAndCapIPv6Neighbors(allCands, v6IPv6MaxAddrs), nil
+			return allCands, nil
 		}
 	}
 	return nil, errors.New("rtnl neigh dump: exceeded max chunks without NLMSG_DONE")
