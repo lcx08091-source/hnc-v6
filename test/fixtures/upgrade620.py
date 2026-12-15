@@ -36,6 +36,7 @@ RC3 = ("9be65cfa8f960f2f0e045e74831a4184dfffeb93", "6019303", "v6.2.0-rc.3")
 RC4 = ("7c704a7d7fc4f39124396db951ca5be822986e0b", "6019304", "v6.2.0-rc.4")
 # RC5 仅作过手动构建，按最后的双架构审查包固定源码。
 RC5 = ("993a6aeb045cd1da916e338212d4c2e148bee802", "6019305", "v6.2.0-rc.5")
+STABLE620 = ("48e59e381abac5f8234538349f3f20a93a3b2ced", "6020000", "v6.2.0")
 HTTPD = Path("daemon/hnc_httpd/hnc_httpd")
 DEV = "https://raw.githubusercontent.com/lcx08091-source/hnc-v6/dev/update-dev.json"
 MAC = "02:00:00:00:00:11"
@@ -548,7 +549,7 @@ if __name__ == "__main__":
     parser.add_argument("httpd", type=Path)
     parser.add_argument("busybox", type=Path, nargs="?")
     history = parser.add_mutually_exclusive_group()
-    candidates = {"rc1": RC1, "rc2": RC2, "rc3": RC3, "rc4": RC4, "rc5": RC5}
+    candidates = {"rc1": RC1, "rc2": RC2, "rc3": RC3, "rc4": RC4, "rc5": RC5, "stable620": STABLE620}
     for name, rev in candidates.items():
         history.add_argument(f"--from-{name}", dest="source", action="store_const", const=rev,
                              help=f"从 {rev[2]} 的发布提交升级")

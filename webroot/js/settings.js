@@ -1,8 +1,8 @@
 /* HNC WebUI · settings.js —— 设置页: VPN 检测 / 随机 MAC 合并、加密 DNS、统计健康、全部设置条目、模拟环境、外观与动效、自检报告、更新日志 */
 'use strict';
 
-var HNC_UI_VER = 'v6.2.0';
-var HNC_UI_VC = '6020000';
+var HNC_UI_VER = 'v6.3.0-alpha.1';
+var HNC_UI_VC = '6029101';
 var HNC_UI_CODE = HNC_UI_VC;
 var LG_VARIANT_FALLBACK_LABELS = { pure: '纯透无框', prism: '棱镜色散', dew: '凝脂水滴' };
 var LG_VARIANT_FALLBACK_DESCS = {
@@ -565,7 +565,7 @@ function tetherNote(l) {
   var what = [u.length ? 'USB 共享' : '', b.length ? '蓝牙共享' : ''].filter(Boolean).join(' + ');
   return sItem(['orange', 'warn'], '检测到' + what + '接口',
     '<span style="overflow-wrap:anywhere">' + esc(u.concat(b).join(' · ')) + '</span>。仅凭接口无法确认设备限速、封锁或统计是否生效。' +
-    (u.length ? '请在系统设置中切换 USB 共享，HNC 不会自动切换。' : ''));
+    (u.length ? '当前共享由系统管理，插线自动共享可在「USB 共享与热点性能」中设置。' : ''));
 }
 // 只有当前接口确实使用根 HTB 的配置回读才允许校准。旧能力探测和浏览器偏好均不能代替它。
 function qosConfigKey(c) {

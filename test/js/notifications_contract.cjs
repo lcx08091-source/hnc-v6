@@ -152,7 +152,7 @@ async function verify(page, html, call) {
     renderSettings(false);
   });
   const tether=page.locator('[data-foldkey="scard-hs"] .row').filter({hasText:'检测到USB 共享'});
-  assert.match(await tether.textContent(),/rndis0.*ncm0.*<img>.*bt-pan.*无法确认.*不会自动切换/);
+  assert.match(await tether.textContent(),/rndis0.*ncm0.*<img>.*bt-pan.*无法确认.*当前共享由系统管理.*USB 共享与热点性能/);
   const open=page.locator('#p-settings [data-act="notifications-open"]');
   const card=page.locator('[data-foldkey="scard-alert"]');
   if (!await card.evaluate(el=>el.classList.contains('open'))) await card.locator('[data-key="scard-alert"]').tap();

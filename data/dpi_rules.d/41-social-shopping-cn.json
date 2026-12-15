@@ -1,7 +1,7 @@
 {
   "schema_version": "2.0",
   "subset": "41-social-shopping-cn",
-  "rules_version": "hnc-curated-v6.2.0#41-social-shopping-cn",
+  "rules_version": "hnc-curated-v6.3.0-alpha.1#41-social-shopping-cn",
   "rules": [
     {
       "id": "didi",

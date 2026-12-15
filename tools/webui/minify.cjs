@@ -7,7 +7,7 @@ async function main() {
   const root = path.resolve(process.argv[2] || 'webroot');
   const index = await fs.readFile(path.join(root, 'index.html'), 'utf8');
   const scripts = Array.from(index.matchAll(/<script src="([^"]+\.js)">/g), match => match[1]);
-  const deferred = new Set(['hyalite.js', 'js/vector_v6.js', 'js/settings_panel.js']);
+  const deferred = new Set(['hyalite.js', 'js/vector_v6.js', 'js/settings_panel.js', 'js/radio.js']);
   const sources = new Map();
   for (const name of scripts) sources.set(name, await fs.readFile(path.join(root, name), 'utf8'));
   checkGlobals(sources);

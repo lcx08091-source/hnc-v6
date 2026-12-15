@@ -3,6 +3,149 @@
 'use strict';
 if (window.HNCSettingsPanel || (document.currentScript && document.currentScript.hasAttribute('data-hnc-cancelled'))) return;
 
+/* 只在打开、手动刷新或提交后读状态。开关表示已保存的偏好，实际效果另看设备回读。 */
+(function () {
+  var path = '/api/hotspot_features', pending = null;
+  var names = { usb: 'USB 自动共享', perf: '热点性能模式' };
+  var opts = { maxTime: 16, timeout: 20000 };
+  function valid(d) {
+    return d && d.ok === true && typeof d.local === 'boolean' && typeof d.revision === 'string' &&
+      d.revision.trim() && Object.keys(names).every(function (k) {
+        var v = d[k];
+        return v && typeof v.enabled === 'boolean' && typeof v.active === 'boolean' &&
+          typeof v.available === 'boolean' && typeof v.state === 'string' && v.state.trim() && typeof v.detail === 'string';
+      });
+  }
+  function blocked(d, k) {
+    return !d.local || (!d[k].enabled && !d[k].available);
+  }
+  function item(d, k) {
+    var v = d[k], usb = k === 'usb';
+    var info = usb ? '系统支持时，从下次插线起每次仅尝试一次。需已解锁且处于充电或调试模式。保留文件传输（MTP）等模式，关闭开关不会中断当前共享。' :
+      '仅调整热点接收队列的 CPU 分配（RPS），高温时回退。可能增加耗电和发热，实际效果因机型而异。';
+    var label = '尚未生效', badge = 'b-warn';
+    if (v.active) {
+      label = usb ? '已检测到共享' : '已应用';
+      badge = 'b-ok';
+    } else if (v.state === 'restore_pending') label = '等待恢复';
+    else if (v.state === 'failed' || v.state === 'error') label = '操作失败';
+    else if (!v.available) label = '暂不可用';
+    else if (!v.enabled) {
+      label = '已关闭';
+      badge = 'b-gray';
+    } else if (v.state === 'thermal' || v.state === 'changed') label = usb ? '状态已变' : '已暂停';
+    else if (v.state === 'armed') label = '等待插线';
+    else if (v.state === 'skipped') label = '本次跳过';
+    return '<section style="padding:12px 0;border-top:1px solid var(--divider)">' +
+      '<div class="row" style="padding:0;min-height:44px">' +
+      (usb ? gi('blue', 'bolt') : gi('orange', 'rocket')) +
+      '<span class="tx"><span class="t">' + names[k] + '</span></span>' +
+      toggle(v.enabled, 'data-hotspot-feature="' + k + '" aria-label="' + names[k] + '" aria-describedby="hf-' + k + '-info"') +
+      '</div><div class="note" id="hf-' + k + '-info">' + info + '</div>' +
+      '<div style="margin-top:8px;overflow-wrap:anywhere" id="hf-' + k + '-state">' +
+      '<span class="badge ' + badge + '">' + label + '</span>' +
+      (v.detail ? ' <span class="note">' + esc(v.detail) + '</span>' : '') + '</div></section>';
+  }
+  function open() {
+    sheet('<h3>USB 共享与热点性能</h3><div class="sub">开关表示保存的设置。连接设备或切换热点后，可刷新查看实际状态。</div>' +
+      '<div id="hf-panel"><div id="hf-fields"></div>' +
+      '<div id="hf-status" class="note" role="status" style="margin:4px 0 12px"></div>' +
+      '<div class="btns"><button class="btn sec press" data-close>关闭</button>' +
+      '<button class="btn sec press" id="hf-read">' + ico('refresh') + '刷新状态</button></div></div>',
+      { kind: 'hotspot-features', tall: true });
+    var panel = $('#hf-panel'), fields = $('#hf-fields', panel), refresh = $('#hf-read', panel), state = null;
+    function active() { return $('#hf-panel') === panel && $('#sheet').dataset.kind === 'hotspot-features'; }
+    function status(text, warn) {
+      var el = $('#hf-status', panel);
+      el.className = warn ? 'note warn' : 'note';
+      el.textContent = text;
+    }
+    function busy(val) {
+      panel.setAttribute('aria-busy', String(val));
+      refresh.disabled = val;
+      $$('[data-hotspot-feature]', fields).forEach(function (button) {
+        button.disabled = val || !state || blocked(state, button.getAttribute('data-hotspot-feature'));
+      });
+    }
+    function read(write, ack, warning) {
+      if (!active()) return;
+      busy(true);
+      status(write ? '正在核对设置…' : '正在读取状态…');
+      return api.get(path, null, opts).then(function (d) {
+        if (!active()) return;
+        if (!valid(d)) throw Error('invalid hotspot features');
+        state = d;
+        fields.innerHTML = (d.local ? '' : '<div class="note warn">远程只读，请在热点手机上修改。</div>') + item(d, 'usb') + item(d, 'perf');
+        busy(false);
+        if (!write) return status('');
+        if (valid(ack) && ack.local && d.local && d.revision === ack.revision &&
+            ack[write.feature].enabled === write.enabled && d[write.feature].enabled === write.enabled) {
+          return status('设置已保存并核对。实际状态见上方。');
+        }
+        status((warning || '保存结果与预期不符') + '，已重新读取当前设置。', true);
+      }).catch(function (e) {
+        if (!active()) return;
+        state = null;
+        fields.innerHTML = '';
+        busy(false);
+        var reason = e.status === 401 || e.status === 403 ? '授权失效，请重新登录。' :
+          e.status === 404 ? '当前版本不支持此功能。' : '无法读取状态，请检查连接后刷新。';
+        status((write ? (warning || '保存结果待确认') + '。' : '') + reason, true);
+      });
+    }
+    function save(k) {
+      if (!active() || !state || blocked(state, k) || refresh.disabled || pending) return;
+      var write = { revision: state.revision, feature: k, enabled: !state[k].enabled };
+      busy(true);
+      status(k === 'usb' && write.enabled ? '正在检查 USB 共享支持…' : '正在保存…');
+      pending = api.post(path, write, opts).then(function (ack) { return read(write, ack); }, function (err) {
+        var msg = err.status === 409 ? '设置已变化或正在操作' :
+          err.status === 403 || err.status === 401 ? '无权修改' : '保存结果待确认';
+        return read(write, null, msg);
+      }).then(function () { pending = null; });
+    }
+    function confirmUSB(button) {
+      var section = button.closest('section');
+      if ($('#hf-confirm', section)) return;
+      section.insertAdjacentHTML('beforeend',
+        '<div id="hf-confirm" style="margin-top:12px"><div class="note warn">下次插线可能会与连接的电脑共享手机流量。请只连接可信设备。</div>' +
+        '<div class="btns"><button class="btn sec press" id="hf-cancel">取消</button>' +
+        '<button class="btn pri press" id="hf-enable">确认开启</button></div></div>');
+      $$('[data-hotspot-feature]', fields).forEach(function (el) { el.disabled = true; });
+      refresh.disabled = true;
+      status('');
+    }
+    fields.onclick = function (e) {
+      var target = evEl(e), button = target && target.closest && target.closest('button');
+      if (!button) return;
+      // 禁止全局 .toggle 处理器先行翻转开关，写入和读回都成功后才更新。
+      e.stopPropagation();
+      if (button.disabled || !state || !active() || pending) return;
+      if (button.id === 'hf-cancel' || button.id === 'hf-enable') {
+        $('#hf-confirm', fields).remove();
+        busy(false);
+        if (button.id === 'hf-enable') save('usb');
+        return;
+      }
+      var key = button.getAttribute('data-hotspot-feature');
+      if (key === 'usb' && !state.usb.enabled) confirmUSB(button);
+      else if (key === 'usb' || key === 'perf') save(key);
+    };
+    refresh.onclick = function () { if (!refresh.disabled && !pending) read(); };
+    if (pending) {
+      busy(true);
+      status('等待上次保存完成…');
+      pending.then(function () { read(); });
+    } else read();
+  }
+  document.addEventListener('click', function (e) {
+    var target = evEl(e);
+    if (!target || !target.closest) return;
+    if (target.closest('[data-act="hotspot-features-open"]')) open();
+    if (target.closest('[data-act="radio-open"]')) openRadioPanel();
+  });
+})();
+
 function renderSettingsPanel(anim1) {
   var c = S.cfg || {}, ac = S.alertCfg || {}, mq = ac.monthly_quota || {}, an = ac.anomaly_traffic || {}, ud = ac.unknown_device || {}, sla = S.sla || {}, rs = S.runStatus || {};
   var guardView = offloadPresentation();
@@ -10,6 +153,8 @@ function renderSettingsPanel(anim1) {
   var alertIssue = S.alertCfgError || (!S.alertCfg ? '告警配置尚未读取' : '');
   var retryConfig = cfgIssue ? sBtn(['orange', 'refresh'], '配置状态未确认', esc(cfgIssue), 'cfg-retry', '重新读取') : '';
   var retryAlerts = alertIssue ? sBtn(['orange', 'refresh'], '告警设置未确认', esc(alertIssue), 'alert-retry', '重新读取') : '';
+  var features = sBtn(['cyan', 'rocket'], 'USB 共享与热点性能', '插线自动共享 · 接收队列调度（RPS）', 'hotspot-features-open') +
+    sBtn(['blue', 'wifi'], '蜂窝网络', '评估小区 · 查看 5G 偏好 · 对比时延', 'radio-open');
   var notifications = sBtn(['blue', 'gear'], '系统通知', 'Android 通知栏 · 提醒类型与免打扰', 'notifications-open');
   var gsOn = c.global_shaper_enabled === true, hsAuto = c.hotspot_autostart === true, lv = S.live || {};
   var flowSt = setDualFlowStats(lv, rs), tempSt = setDualTempStats(lv, rs);
@@ -30,7 +175,7 @@ function renderSettingsPanel(anim1) {
       '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t">只在充电时开热点</div><div class="s">拔掉充电器后自动关热点，插上后自动开（同时受时段限制）</div></span>' + toggle(c.hotspot_charging_only, 'data-local="sched-charge" aria-label="只在充电时开热点"') + '</div>' +
       '<div class="note">只在状态切换的那一刻动作：时段外你手动开的热点不会被反复关掉。开机自启也遵守这里的规则。</div>' +
       '<button class="btn pri press" data-act="sched-save">保存</button>') +
-    sItem(['blue', 'wifi'], '热点接口', '当前热点使用的接口（实时）' + (lv.iface_method ? ' · 识别方式：' + esc(IFM_T[lv.iface_method] || lv.iface_method) : ''), val(esc(S.hotspot.iface || '—') + (S.hotspot.active === false ? ' · 未开启' : ''))) + tetherNote(lv) +
+    features + sItem(['blue', 'wifi'], '热点接口', '当前热点使用的接口（实时）' + (lv.iface_method ? ' · 识别方式：' + esc(IFM_T[lv.iface_method] || lv.iface_method) : ''), val(esc(S.hotspot.iface || '—') + (S.hotspot.active === false ? ' · 未开启' : ''))) + tetherNote(lv) +
     sFold('iface', ['cyan', 'wifi'], '热点接口偏好', '默认自动识别；ColorOS 常见 wlan2', '<div style="display:flex;gap:8px">' + inp('iface-pref', c.hotspot_iface || 'auto', '', 'maxlength="15" placeholder="auto" style="font-family:var(--mono)"') + '<button class="btn pri press" data-act="iface-save">保存</button></div><div class="note">填 auto 让 HNC 自动识别；手动填接口名（如 wlan2 / ap0）用于识别不准的机型。</div>', val(esc(c.hotspot_iface || 'auto'))) +
     sItem(['orange', 'rocket'], '硬件 offload', '热点转发路径采样', val(esc(guardView.label), guardView.warning ? 'warn' : '')) +
     sItem(['red', 'shield'], '网站封锁 · DNS 层', '封锁网站时顺带拦掉该设备对这个域名的 DNS 查询，第一次连接就拦住', val({ available: '可用', unavailable: '内核不支持（只按 IP 拦）', unknown: '首次封锁时检测' }[c.conn_block_dns_layer] || '—', c.conn_block_dns_layer === 'unavailable' ? 'warn' : 'ok'))]);
@@ -177,7 +322,7 @@ function renderSettingsPanel(anim1) {
     if ((alerts && alertIssue) || (cfgIssue && /^scard-(hs|rem|qos|guard|devm)$/.test(key))) {
       sub = alerts ? '告警设置未确认' : '配置状态未确认';
       badgeHtml = '<span class="badge b-warn">待核验</span>';
-      rowsHtml = alerts ? retryAlerts + notifications : retryConfig + (key === 'scard-rem' ? tokenRows : key === 'scard-devm' ? mergeSettingsHtml() : '');
+      rowsHtml = alerts ? retryAlerts + notifications : retryConfig + (key === 'scard-hs' ? features : key === 'scard-rem' ? tokenRows : key === 'scard-devm' ? mergeSettingsHtml() : '');
     }
     var isOpen = !!S.open[key];
     return '<div class="sgrp scard glass' + (isOpen ? ' open' : '') + '" data-foldkey="' + key + '" data-ic-color="' + ic[0] + '">' +

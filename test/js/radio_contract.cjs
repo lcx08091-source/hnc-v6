@@ -1,0 +1,307 @@
+// node test/js/radio_contract.cjs [后端仓库根目录]
+// Chromium 触控 → Go 蜂窝 API。评估缓存、建连、系统设置与临时偏好均由设备替身提供。
+// 所有请求经标准输入传给 httptest，绝不外连、切网或触碰实际电话服务。
+'use strict';
+const assert = require('node:assert/strict');
+const pausePreview = require('./preview_idle.cjs');
+const runContract = require('./ui_contract.cjs');
+
+const source = String.raw`package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestWebUIRadioContract(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"etc", "data", "logs", "run"} {
+		if err := os.Mkdir(filepath.Join(dir, sub), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type request struct {
+		Op, Method, Path, Body, CSRF, ContentType, Mode string
+		Remote                                          bool
+	}
+	var in request
+	nr, trial, before, changes := true, false, false, 0
+	start := func() *http.ServeMux {
+		s := newServer(dir)
+		s.radioAPI.assessHook = func(context.Context) (radioAssessment, error) {
+			if in.Mode == "empty" {
+				return radioEmpty("ambiguous", "cellular"), nil
+			}
+			a := radioEmpty("ok", "cellular")
+			a.Available, a.Slot, a.Detail, a.Advice = true, 1, "当前记录 <img>", "不要仅凭强度切换制式"
+			dbm, age := -83, 2
+			level := radioLevel{RAT: "NR", RSRP: &dbm}
+			a.Levels = []radioLevel{level}
+			a.Serving = []radioCell{{radioLevel: level, Band: "n78", ARFCN: 625000, PCI: 321, Role: "serving", Age: &age, Samples: 1}}
+			return a, nil
+		}
+		s.radioAPI.qualityHook = func(context.Context) (radioQualityResult, error) {
+			if in.Mode == "empty" {
+				return radioQualityResult{Detail: "成功样本不足，无法估计延迟", Attempts: 10, Failed: 8}, nil
+			}
+			return radioQualityResult{Available: true, Slot: 1, TS: time.Now().Unix(), Attempts: 10, Failed: 1,
+				P50MS: 32.5, P90MS: 88.5, Detail: "连接失败不代表丢包", Comparison: "同卡上轮比较 <img>"}, nil
+		}
+		s.radioAPI.preferenceHook = func(_ context.Context, op, token string) (radioPreferenceStatus, error) {
+			p := radioPreferenceStatus{State: "readonly", Detail: "仅可查看用户偏好", Known: true, Slot: 1, NRAllowed: nr, CanSettings: true}
+			if op == "settings" {
+				p.State, p.Detail = "settings", "已请求打开系统网络设置"
+				return p, nil
+			}
+			if op != "state" {
+				valid := (!trial && token == "TEST_OFFER" && ((op == "disable_nr" && nr) || (op == "allow_nr" && !nr))) ||
+					(trial && token == "TEST_TRIAL" && (op == "keep" || op == "restore"))
+				if !valid || in.Mode == "conflict" {
+					return radioPreferenceStatus{State: "conflict", Detail: "条件已变化，请重读"}, errors.New("unconfirmed")
+				}
+				changes++
+				if trial {
+					trial = false
+					p.State, p.Detail = "kept", "已保留临时偏好"
+					if op == "restore" {
+						nr, p.State, p.Detail = before, "restored", "已恢复原偏好"
+					}
+					p.NRAllowed = nr
+					return p, nil
+				}
+				trial, before, nr = true, nr, !nr
+			}
+			if trial {
+				p.State, p.Detail, p.NRAllowed, p.Seconds = "trial", "临时偏好已回读", nr, 60
+				p.CanSettings, p.CanRestore, p.CanKeep, p.Token = false, true, true, "TEST_TRIAL"
+			} else if in.Mode == "ready" {
+				p.State, p.Detail, p.CanTrial, p.Token = "ready", "只切换是否允许 5G", true, "TEST_OFFER"
+			}
+			return p, nil
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/radio/preference", s.apiRadioPreference)
+		mux.HandleFunc("/api/radio/assess", s.apiRadioAssess)
+		mux.HandleFunc("/api/radio/quality", s.apiRadioQuality)
+		return mux
+	}
+	mux := start()
+	input, output := bufio.NewScanner(os.Stdin), json.NewEncoder(os.Stdout)
+	for input.Scan() {
+		in = request{}
+		if err := json.Unmarshal(input.Bytes(), &in); err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]any{"contract": true}
+		switch in.Op {
+		case "restart":
+			mux = start()
+		case "request":
+			r := httptest.NewRequest(in.Method, in.Path, strings.NewReader(in.Body))
+			r.RemoteAddr = "127.0.0.1:4100"
+			if in.Remote {
+				r.RemoteAddr = "192.0.2.9:4100"
+			}
+			r.Header.Set("X-HNC-CSRF", in.CSRF)
+			r.Header.Set("Content-Type", in.ContentType)
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, r)
+			out["status"], out["body"] = w.Code, w.Body.String()
+		default:
+			t.Fatal("unexpected operation")
+		}
+		out["changes"], out["nr"], out["trial"] = changes, nr, trial
+		if err := output.Encode(out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := input.Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+`;
+
+async function verify(page, html, call) {
+  const base='http://localhost', prefix='/api/radio/', errors=[], events=[];
+  let mode='', remote=false, hold, drop=false;
+  page.setDefaultTimeout(8000);
+  page.on('pageerror',e=>errors.push(String(e)));
+  await page.route('**/*',async route=>{
+    const req=route.request(), url=req.url();
+    if (url===base+'/') return route.fulfill({path:html,contentType:'text/html;charset=utf-8'});
+    if (!url.startsWith(base+prefix)) {
+      errors.push('unexpected request '+url);
+      return route.abort();
+    }
+    const method=req.method(), headers=req.headers(), path=url.slice(base.length);
+    const body=req.postData()||'';
+    const data=await call('request',{method,path,body,remote,mode,
+      csrf:headers['x-hnc-csrf'],contentType:headers['content-type']});
+    const event={...data,method,path,input:JSON.parse(body)};
+    event.op=event.input.op || path.slice(prefix.length);
+    events.push(event);
+    if (hold && event.op===hold.op) await hold.until;
+    if (drop && event.op==='disable_nr') {
+      drop=false;
+      return route.abort();
+    }
+    return route.fulfill({status:data.status,body:data.body,contentType:'application/json'});
+  });
+  await page.addInitScript(()=>{window.testFetch=window.fetch.bind(window);});
+  await page.goto(base+'/');
+  await pausePreview(page);
+  await page.evaluate(async()=>{
+    if (!window.__HNC_MOCK_PREVIEW__) throw Error('仅允许隔离预览');
+    await api._q;
+    const mock=req;
+    window.fetch=window.testFetch;
+    window.req=function(method,url,body,opt) {
+      if (url.startsWith('/api/radio/')) return fetchReq(method,url,body,opt);
+      if (url.startsWith('/api/signal') && window.noSignal) return Promise.resolve({available:false});
+      return mock(...arguments);
+    };
+  });
+  const panel=page.locator('#radio-panel'), pref=page.locator('#radio-pref');
+  const latency=page.locator('#radio-latency'), observation=page.locator('#radio-observation');
+  const status=page.locator('#radio-status'), entry=page.locator('#sig-radio');
+  const button=op=>page.locator('#radio-'+op);
+  const idle=()=>page.locator('#radio-panel[aria-busy="false"]').waitFor();
+  const tap=async op=>{await button(op).tap();await idle();};
+  const open=async noSignal=>{
+    await page.evaluate(empty=>{
+      window.noSignal=empty;
+      if (empty) S.signal={available:false};
+      signalSheet();
+    },noSignal);
+    await entry.tap();
+    await idle();
+  };
+  const ops=n=>events.slice(n).map(e=>e.op);
+  const latest=()=>events[events.length-1];
+  const unavailable=async op=>!await button(op).isVisible() || await button(op).isDisabled();
+  const confirm=async op=>{
+    const n=events.length;
+    await button(op).tap();
+    await button('confirm').waitFor();
+    assert.equal(events.length,n);
+    await tap('confirm');
+    assert.equal(events[n].op,op);
+    assert.equal(ops(n).filter(x=>x!=='state').length,1);
+    assert.doesNotMatch(await panel.textContent(),/TEST_OFFER|TEST_TRIAL/);
+    return events[n];
+  };
+  await page.evaluate(async()=>{S.signal=await api.get('/api/signal');});
+  assert(await page.evaluate(()=>S.signal.available));
+  await open(false);
+  assert.deepEqual(ops(0),['state']);
+  assert.match(await pref.textContent(),/卡 1.*允许 5G.*仅可查看用户偏好/);
+  for (const op of ['disable_nr','allow_nr','keep','restore']) assert(await unavailable(op));
+  await tap('assess');
+  assert.match(await observation.textContent(),/不要仅凭强度切换制式/);
+  assert.match(await observation.textContent(),/625000/);
+  assert.match(await observation.textContent(),/321/);
+  assert.match(await observation.textContent(),/卡 1/);
+  await tap('quality');
+  assert.deepEqual(ops(0),['state','assess','quality']);
+  assert.match(await latency.textContent(),/32\.5.*88\.5/);
+  assert.match(await latency.textContent(),/连接失败不代表丢包/);
+  assert.match(await latency.textContent(),/同卡上轮比较/);
+  assert.equal(await panel.locator('img').count(),0);
+  assert.deepEqual(events.map(e=>e.input),[{op:'state'},{},{}]);
+  await page.setViewportSize({width:320,height:640});
+  assert(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth));
+  await tap('quality');
+  assert.equal(latest().status,429);
+  assert.doesNotMatch(await latency.textContent(),/32\.5|88\.5/);
+  assert.match(await status.textContent(),/15 秒/);
+  await call('restart');
+  mode='empty';
+  await tap('quality');
+  assert.match(await latency.textContent(),/成功样本不足/);
+  assert.doesNotMatch(await latency.textContent(),/32\.5|88\.5|\b0\s*ms/);
+  await tap('assess');
+  assert.match(await observation.textContent(),/上网卡/);
+  assert.doesNotMatch(await observation.textContent(),/625000/);
+  await tap('settings');
+  assert.equal(latest().op,'settings');
+  assert.match(await panel.textContent(),/已请求打开系统网络设置/);
+  console.log('PASS 手动入口、只读、暂缺数据、时延与小区区分、系统设置请求');
+
+  mode='ready';
+  await tap('state');
+  let n=events.length;
+  await button('disable_nr').tap();
+  await button('cancel').tap();
+  assert.equal(events.length,n);
+  mode='conflict';
+  assert.equal((await confirm('disable_nr')).status,409);
+  assert.equal(latest().changes,0);
+  assert.doesNotMatch(await panel.textContent(),/临时偏好已回读/);
+  mode='ready';
+  await tap('state');
+  assert.equal((await confirm('disable_nr')).nr,false);
+  assert.match(await pref.textContent(),/临时偏好已回读/);
+  assert.equal((await confirm('restore')).nr,true);
+  await tap('state');
+  drop=true;
+  const lost=await confirm('disable_nr');
+  assert.equal(lost.trial,true);
+  assert.equal(lost.changes,3);
+  await tap('state');
+  assert.equal(latest().changes,3);
+  assert.equal((await confirm('keep')).trial,false);
+  await tap('state');
+  assert.equal((await confirm('allow_nr')).nr,true);
+  assert.equal((await confirm('restore')).nr,false);
+  console.log('PASS 试用、保留、恢复、取消、冲突、回执中断只重读，电话服务为替身');
+
+  // 旧会话的敏感回执不得污染下一张面板。重新打开时模拟远程请求。
+  await call('restart');
+  let release;
+  hold={op:'assess',until:new Promise(r=>{release=r;})};
+  n=events.length;
+  const waiting=page.waitForRequest(base+prefix+'assess');
+  await button('assess').tap();
+  await waiting;
+  assert.equal(await button('assess').isDisabled(),true);
+  await button('assess').evaluate(el=>el.click());
+  remote=true;
+  await open(true);
+  release(); hold=null;
+  await page.waitForFunction(()=>!api.writeInFlight);
+  assert.deepEqual(ops(n),['assess','state']);
+  assert.equal(latest().status,403);
+  assert.match(await status.textContent(),/本机/);
+  assert.doesNotMatch(await panel.textContent(),/625000|临时偏好已回读/);
+  assert(await unavailable('allow_nr'));
+  await page.setViewportSize({width:320,height:640});
+  assert(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth));
+  remote=false;
+  await page.evaluate(()=>{
+    closeSheet(0);
+    S.signal={available:false};
+    paintSignalPill();
+    S.open['scard-hs']=true;
+    go('settings');
+  });
+  await page.waitForFunction(()=>S.cfg && S.alertCfg && document.querySelector('#sig-pill').hidden);
+  n=events.length;
+  await page.locator('#p-settings [data-act="radio-open"]').tap();
+  await idle();
+  assert.deepEqual(ops(n),['state']);
+  assert(await button('assess').isVisible());
+  assert(events.every(e=>e.method==='POST'));
+  assert.deepEqual(errors,[]);
+  console.log('PASS 无信号入口、远程拒绝、旧评估回执隔离、窄屏');
+}
+
+runContract('Radio',source,verify).catch(e=>{console.error(e);process.exitCode=1;});

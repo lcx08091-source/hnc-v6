@@ -17,7 +17,7 @@
   }
 
   var META = window.__HNC_MOCK_META || {};
-  var VER = (META.version && !/^(dev|unknown)$/i.test(String(META.version).trim())) ? META.version : 'v6.2.0', VCODE = String(META.versionCode || '6020000');
+  var VER = (META.version && !/^(dev|unknown)$/i.test(String(META.version).trim())) ? META.version : 'v6.3.0-alpha.1', VCODE = String(META.versionCode || '6029101');
   var GB = 1073741824, MB = 1048576, KB = 1024;
   var IFACE = 'wlan2', GW = '192.168.43.1', MOCK_HS_ACTIVE = true;
 
@@ -323,6 +323,11 @@
     anomaly_traffic: { enabled: true, ratio_threshold: 3, min_bytes: 50 * MB },
     monthly_quota: { enabled: true, limit_bytes: 15 * GB, warn_at_pct: 80 }
   };
+  var HOTSPOT_FEATURES = {
+    ok: true, local: true, revision: 'preview-0',
+    usb: { enabled: false, available: true, active: false, state: 'disabled', detail: '演示 · 自动共享关闭' },
+    perf: { enabled: false, available: true, active: false, state: 'disabled', detail: '演示 · 使用系统调度' }
+  };
   var NOTIFICATIONS = {
     ok: true, local: true, revision: 'preview', last: null,
     config: { enabled: true, mode: 'auto', unknown: true, anomaly: true, quota: true, online: false, offline: false, network: false, security: true, quiet_start: 23, quiet_end: 7 }
@@ -357,10 +362,10 @@
     rsrp_dbm: -84, rsrq_db: -8, sinr_db: 21, has_sinr: true, has_rsrq: true,
     rssi_dbm: -56, pci: 384, has_pci: true,
     lte_pci: 0, has_lte_pci: false, lte_rsrp_dbm: 0, lte_rsrq_db: 0, lte_sinr_db: 0, has_lte_sinr: false,
-    rsrp_label: '极强', sinr_label: '极纯净', rsrq_label: '基站空闲',
+    rsrp_label: '极强', sinr_label: '极纯净', rsrq_label: '质量好',
     speed_potential_pct: 100, speed_potential_text: '可跑满套餐峰值',
     bars: 4, quality: 'excellent', quality_cn: '5G-A 极佳', rf_ceiling_factor: 1.0,
-    diagnosis: 'ok', diagnosis_cn: '双卡 5G SA 独立组网在线，主卡 5G-A 多载波通道（n41 100MHz + n28 30MHz）信号纯净、基站空闲，热点可跑满高速带宽',
+    diagnosis: 'ok', diagnosis_cn: '双卡 5G SA 独立组网在线，主卡 5G-A 多载波通道（n41 100MHz + n28 30MHz）信号质量较好，实际速率需另行测量',
     carriers: [
       { is_primary: true, role: 'PCC', net_type: 'NR', band: 'n41', bw_mhz: 100, bandwidth_mhz: 100, arfcn: 504990, freq_mhz: 2600, pci: 384, has_pci: true, rsrp_dbm: -84, rsrq_db: -8, sinr_db: 21, has_sinr: true },
       { is_primary: false, role: 'SCC1', net_type: 'NR', band: 'n28', bw_mhz: 30, bandwidth_mhz: 30, arfcn: 145600, freq_mhz: 700, pci: 192, has_pci: true, rsrp_dbm: -79, rsrq_db: -7, sinr_db: 23, has_sinr: true }
@@ -825,26 +830,26 @@
     });
     var idb = 0.89;
     var MOCK_L3_SUBS = [
-      'hnc-curated-v6.2.0-dedup#00-core-meta',
-      'hnc-curated-v6.2.0#01-short-video', 'hnc-curated-v6.2.0#02-video-live', 'hnc-curated-v6.2.0#03-social-im',
-      'hnc-curated-v6.2.0#04-games-cn', 'hnc-curated-v6.2.0#05-games-global', 'hnc-curated-v6.2.0#06-shopping-life',
-      'hnc-curated-v6.2.0#07-music-audio', 'hnc-curated-v6.2.0#08-reading-news', 'hnc-curated-v6.2.0#09-office-edu',
-      'hnc-curated-v6.2.0#10-cloud-drive', 'hnc-curated-v6.2.0#11-finance-bank', 'hnc-curated-v6.2.0#12-travel-map',
-      'hnc-curated-v6.2.0#13-ai-tools', 'hnc-curated-v6.2.0#14-dev-tech', 'hnc-curated-v6.2.0#15-app-stores',
-      'hnc-curated-v6.2.0#16-oem-vendors', 'hnc-curated-v6.2.0#17-iot-smart', 'hnc-curated-v6.2.0#18-tv-ott',
-      'hnc-curated-v6.2.0#19-carrier-isp', 'hnc-curated-v6.2.0#20-gov-public', 'hnc-curated-v6.2.0#21-auto-ev',
-      'hnc-curated-v6.2.0#22-health-sport', 'hnc-curated-v6.2.0#23-food-retail', 'hnc-curated-v6.2.0#24-social-global',
-      'hnc-curated-v6.2.0#25-stream-global', 'hnc-curated-v6.2.0#26-browser-search', 'hnc-curated-v6.2.0#27-mail-collab',
-      'hnc-curated-v6.2.0#28-security-dns', 'hnc-curated-v6.2.0#29-ad-telemetry', 'hnc-curated-v6.2.0#30-cdn-infra',
-      'v2fly-2c892a618f4e#46-v2fly-a', 'hnc-curated-v6.2.0#47-v2fly-b',
-      'hnc-curated-v6.2.0#95-system-updates', 'hnc-curated-v6.2.0#96-system-updates-v6'
+      'hnc-curated-v6.3.0-alpha.1-dedup#00-core-meta',
+      'hnc-curated-v6.3.0-alpha.1#01-short-video', 'hnc-curated-v6.3.0-alpha.1#02-video-live', 'hnc-curated-v6.3.0-alpha.1#03-social-im',
+      'hnc-curated-v6.3.0-alpha.1#04-games-cn', 'hnc-curated-v6.3.0-alpha.1#05-games-global', 'hnc-curated-v6.3.0-alpha.1#06-shopping-life',
+      'hnc-curated-v6.3.0-alpha.1#07-music-audio', 'hnc-curated-v6.3.0-alpha.1#08-reading-news', 'hnc-curated-v6.3.0-alpha.1#09-office-edu',
+      'hnc-curated-v6.3.0-alpha.1#10-cloud-drive', 'hnc-curated-v6.3.0-alpha.1#11-finance-bank', 'hnc-curated-v6.3.0-alpha.1#12-travel-map',
+      'hnc-curated-v6.3.0-alpha.1#13-ai-tools', 'hnc-curated-v6.3.0-alpha.1#14-dev-tech', 'hnc-curated-v6.3.0-alpha.1#15-app-stores',
+      'hnc-curated-v6.3.0-alpha.1#16-oem-vendors', 'hnc-curated-v6.3.0-alpha.1#17-iot-smart', 'hnc-curated-v6.3.0-alpha.1#18-tv-ott',
+      'hnc-curated-v6.3.0-alpha.1#19-carrier-isp', 'hnc-curated-v6.3.0-alpha.1#20-gov-public', 'hnc-curated-v6.3.0-alpha.1#21-auto-ev',
+      'hnc-curated-v6.3.0-alpha.1#22-health-sport', 'hnc-curated-v6.3.0-alpha.1#23-food-retail', 'hnc-curated-v6.3.0-alpha.1#24-social-global',
+      'hnc-curated-v6.3.0-alpha.1#25-stream-global', 'hnc-curated-v6.3.0-alpha.1#26-browser-search', 'hnc-curated-v6.3.0-alpha.1#27-mail-collab',
+      'hnc-curated-v6.3.0-alpha.1#28-security-dns', 'hnc-curated-v6.3.0-alpha.1#29-ad-telemetry', 'hnc-curated-v6.3.0-alpha.1#30-cdn-infra',
+      'v2fly-2c892a618f4e#46-v2fly-a', 'hnc-curated-v6.3.0-alpha.1#47-v2fly-b',
+      'hnc-curated-v6.3.0-alpha.1#95-system-updates', 'hnc-curated-v6.3.0-alpha.1#96-system-updates-v6'
     ];
     return {
       available: true,
       state: {
         schema_version: '2.0', generated_at: t - 2, version: VER, mode: 'af_packet', interface: MOCK_HS_ACTIVE ? IFACE : ((SIM && SIM.enabled) ? 'sim' : ''), tls_reassembly: true, ipv6_capture: true, offload_hint: false,
         uptime_s: round(up), stats: stats, clients: clients, client_count: Object.keys(clients).length, health: 'ok', rebind_count: 1,
-        unique_hostnames: 2610 + round(up / 300), unique_sni: 1843 + round(up / 400), unique_ja4: 96, l3_enabled: true, l3_rule_version: 'external-d:' + MOCK_L3_SUBS.join(','), dfp_enabled: true, dfp_rule_version: 'hnc-dfp-v6.2.0',
+        unique_hostnames: 2610 + round(up / 300), unique_sni: 1843 + round(up / 400), unique_ja4: 96, l3_enabled: true, l3_rule_version: 'external-d:' + MOCK_L3_SUBS.join(','), dfp_enabled: true, dfp_rule_version: 'hnc-dfp-v6.3.0-alpha.1',
         conntrack_available: true, conntrack_readable: true, conntrack_path: '/proc/net/nf_conntrack', conntrack_flows: 412,
         unidentified_ratio: { total_bytes: round(sumDays(1)), identified_bytes: round(sumDays(1) * idb), ratio: 1 - idb },
         evidence_summary: { total: 48211 + round(up / 10), by_source: { sni: 31022, dns: 12840, ja4: 2210, ip_owner: 2139 } },
@@ -1330,6 +1335,7 @@
     '/api/app_limits': function () { return { ok: true, items: APP_LIMITS, include_shared_ips: APP_LIMIT_SHARED }; },
     '/api/alerts': function () { return { ok: true, alerts: ALERTS.slice().sort(function (a, b) { return b.ts - a.ts; }), unread: ALERTS.filter(function (a) { return !a.seen; }).length, total: ALERTS.length }; },
     '/api/alert_config': function () { return clone(ALERT_CFG); },
+    '/api/hotspot_features': function () { return clone(HOTSPOT_FEATURES); },
     '/api/notifications': function () { return clone(NOTIFICATIONS); },
     '/api/offload_status': function () { return { active: false, detail: CFG.offload_guard.offload_state, offload_guard: CFG.offload_guard }; },
     '/api/online_hours': function (q) {
@@ -2096,6 +2102,26 @@
   }
   var POST = {
     '/api/action': doAction,
+    '/api/radio/assess': function () {
+      return {ok:true, assessment:{available:false, state:'unavailable', detail:'演示环境不读取电话服务。', advice:'请在热点手机本机评估。'}};
+    },
+    '/api/radio/quality': function () {
+      return {ok:true, quality:{available:false, detail:'演示环境不会发起网络测量。'}};
+    },
+    '/api/radio/preference': function (b) {
+      if (b.op !== 'state') throw HttpError('演示环境无法切换网络', 403);
+      return {ok:true, preference:{known:false, slot:0, state:'readonly', detail:'演示环境不读取或更改手机偏好。'}};
+    },
+    '/api/hotspot_features': function (b) {
+      if (b.revision !== HOTSPOT_FEATURES.revision) throw HttpError('演示设置已更改', 409);
+      if ((b.feature !== 'usb' && b.feature !== 'perf') || typeof b.enabled !== 'boolean') throw HttpError('无效参数', 400);
+      var v = HOTSPOT_FEATURES[b.feature];
+      v.enabled = b.enabled;
+      v.state = v.enabled ? 'pending' : 'disabled';
+      v.detail = v.enabled ? '演示 · 未操作设备' : '演示 · 已关闭';
+      HOTSPOT_FEATURES.revision = 'preview-' + Number(HOTSPOT_FEATURES.usb.enabled) + Number(HOTSPOT_FEATURES.perf.enabled);
+      return clone(HOTSPOT_FEATURES);
+    },
     '/api/notifications': function (b) {
       if (b.revision !== NOTIFICATIONS.revision) throw HttpError('演示设置已更改', 409);
       NOTIFICATIONS.config = clone(b.config);
@@ -2122,7 +2148,7 @@
   };
 
 
-  /* ═════════════ HNC v6.2.0 · 本机+热点双栈守护、防火墙与 LeakGuard 仿真层 ═════════════ */
+  /* ═════════════ HNC v6.3.0-alpha.1 · 本机+热点双栈守护、防火墙与 LeakGuard 仿真层 ═════════════ */
   function v6MockInfraGuard(host) {
     var h = String(host || '').trim().toLowerCase();
     if (!h) return null;

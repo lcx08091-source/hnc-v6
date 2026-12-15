@@ -622,7 +622,7 @@ function paintSignalPill() {
   var dbm = isWifi ? sig.wifi_rssi_dbm : sig.rsrp_dbm;
   var q = _sigEffectiveQuality(sig, isWifi, dbm);
   var isMlo = _sigIsWifiMlo(sig, isWifi);
-  var dRat = sig.display_rat || (sig.is_5ga ? '5G-A' : (isWifi ? ((sig.wifi_gen || 'Wi-Fi') + (isMlo && String(sig.wifi_gen || '').indexOf('MLO') < 0 ? ' MLO' : '')) : (sig.rat || '5G')));
+  var dRat = sig.display_rat || (sig.is_5ga ? '5G-A' : (isWifi ? ((sig.wifi_gen || 'Wi-Fi') + (isMlo && String(sig.wifi_gen || '').indexOf('MLO') < 0 ? ' MLO' : '')) : (sig.rat || '制式未知')));
   var cShort = isWifi ? '' : sigShortCarrier(sig);
   var bandVal = sig.band_combo && (sig.is_5ga || isMlo) ? sig.band_combo : sig.band;
   var bandShort = bandVal ? (' · ' + bandVal) : '';
@@ -790,6 +790,9 @@ function _buildSigWaveCardHtml(sig, isWifi, curDbm, curSinr) {
 
   var minDbm = 0, maxDbm = 0, avgDbm = 0, sumDbm = 0, detHandover = 0;
   if (validPts.length) {
+    // 波形保留 10 分钟，变化按后端最后一次采样时间滚动统计 5 分钟。
+    // 以变化后的样本时间为准。手机和浏览器的时钟可能不同。
+    var asOf = num(sig.updated_at, 0) > 0 ? num(sig.updated_at) : validPts[validPts.length - 1].ts;
     minDbm = validPts[0].dbm;
     maxDbm = validPts[0].dbm;
     for (i = 0; i < validPts.length; i++) {
@@ -802,7 +805,7 @@ function _buildSigWaveCardHtml(sig, isWifi, curDbm, curSinr) {
         var withinGap = cur.ts > 0 && prev.ts > 0 && (cur.ts - prev.ts) <= 300;
         var pciChg = cur.has_pci && prev.has_pci && cur.pci !== prev.pci;
         var bandChg = cur.band && prev.band && cur.band !== prev.band;
-        if (withinGap && (pciChg || bandChg)) detHandover++;
+        if (withinGap && cur.ts >= asOf - 300 && cur.ts <= asOf && (pciChg || bandChg)) detHandover++;
       }
     }
     avgDbm = Math.round(sumDbm / validPts.length);
@@ -826,7 +829,7 @@ function _buildSigWaveCardHtml(sig, isWifi, curDbm, curSinr) {
       jitterDb: dispJitter,
       html: '<div class="sig-wave-card">' +
         '<div class="sig-chart-head">' +
-          '<span class="sig-live-badge"><i class="sig-live-dot"></i>2.5s 实时监测</span>' +
+          '<span class="sig-live-badge"><i class="sig-live-dot"></i>2.5s 刷新</span>' +
           '<span class="sig-chart-meta">' + esc(singleMeta) + '</span>' +
         '</div>' +
         '<div class="note" style="margin:6px 0 4px;padding:24px 12px;text-align:center;border-radius:12px;background:var(--ap-inset)">采样收集中（需至少 2 个采样点生成曲线）</div>' +
@@ -926,14 +929,14 @@ function _buildSigWaveCardHtml(sig, isWifi, curDbm, curSinr) {
   var metaTxt = '峰值 ' + dispMax + 'dBm' +
     ' · 均值 ' + dispAvg + 'dBm' +
     ' · 波动 Δ' + dispJitter + 'dB' +
-    (handoverCnt > 0 ? (' · 切换 ' + handoverCnt + ' 次') : '');
+    (handoverCnt > 0 ? (' · 参数变化 ' + handoverCnt + ' 次') : '');
 
   return {
     handoverCount: handoverCnt,
     jitterDb: dispJitter,
     html: '<div class="sig-wave-card">' +
       '<div class="sig-chart-head">' +
-        '<span class="sig-live-badge"><i class="sig-live-dot"></i>2.5s 实时监测</span>' +
+        '<span class="sig-live-badge"><i class="sig-live-dot"></i>2.5s 刷新</span>' +
         '<span class="sig-chart-meta">' + esc(metaTxt) + '</span>' +
       '</div>' +
       '<svg class="sig-wave-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="实时信号强度与抗干扰双轨波形">' +
@@ -1022,6 +1025,7 @@ function _buildSigIntfCardHtml(sig, isWifi) {
   '</div>';
 }
 
+var radioEntry = '<div class="btns" style="margin:10px 0"><button id="sig-radio" class="btn sec press">蜂窝网络 · 评估与偏好</button></div>';
 function signalSheetHtml() {
   var sig = S.signal;
   if (!sig || !sig.available) {
@@ -1029,8 +1033,8 @@ function signalSheetHtml() {
     var rDetail = (sig && (sig.reason_cn || sig.reason || sig.error || sig.diagnosis_cn))
       ? String(sig.reason_cn || sig.reason || sig.error || sig.diagnosis_cn).trim()
       : (SIG_REASON_ZH[rCode] || '当前暂无可用实时信号采样数据');
-    return '<h3>热点手机实时信号与频段诊断</h3>' +
-      '<div class="sub">开窗期间每 2.5 秒实时采样（关闭弹窗或页面隐藏后暂停）</div>' +
+    return '<h3>热点手机实时信号与频段诊断</h3>' + radioEntry +
+      '<div class="sub">每 2.5 秒刷新页面数据，系统采样可能更慢（关闭弹窗或页面隐藏后暂停）</div>' +
       '<div class="dbox" style="margin:12px 0;padding:16px 14px">' +
         '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">' +
           '<b style="font-size:14px">实时信号暂不可用</b>' +
@@ -1053,7 +1057,7 @@ function signalSheetHtml() {
   var sinr = Math.round(num(sig.sinr_db, 0)), rsrq = Math.round(num(sig.rsrq_db, 0));
   var reading = autorateRttReading(ar), rtt = reading.current, dRtt = reading.delta;
   var wGen = isWifi && sig.wifi_gen ? String(sig.wifi_gen) : '';
-  var dRat = sig.display_rat || (sig.is_5ga ? '5G-A' : (isWifi ? ((wGen || 'Wi-Fi 中继') + (isMlo && String(wGen).indexOf('MLO') < 0 ? ' MLO' : '')) : (sig.rat || '5G')));
+  var dRat = sig.display_rat || (sig.is_5ga ? '5G-A' : (isWifi ? ((wGen || 'Wi-Fi 中继') + (isMlo && String(wGen).indexOf('MLO') < 0 ? ' MLO' : '')) : (sig.rat || '制式未知')));
   var combo = sig.band_combo || sig.band || '';
   var totBw = num(sig.total_bw_mhz, num(sig.bw_mhz, num(sig.bandwidth_mhz, 0)));
   var wifiCh = isWifi ? num(sig.channel, num(sig.wifi_channel, 0)) : 0;
@@ -1064,10 +1068,10 @@ function signalSheetHtml() {
   var noSinrTxt = isWifi ? '网卡未上报底噪' : '基带未上报 SINR';
   var sinrLbl = !hasSinr ? noSinrTxt : (sig.sinr_label || (sinr >= 20 ? '极纯净' : sinr >= 13 ? '纯净' : sinr >= 3 ? '轻度干扰' : '嘈杂易跳Ping'));
   var wifiBandSummary = combo ? (combo + (wifiCh > 0 ? ' · CH' + Math.round(wifiCh) : '') + (totBw > 0 ? ' · ' + Math.round(totBw) + 'MHz' : '')) : (totBw > 0 ? (Math.round(totBw) + 'MHz') : '自动协商');
-  var rsrqLbl = isWifi ? wifiBandSummary : (sig.rsrq_label || (!hasRsrq ? '基带未上报' : (rsrq >= -10 ? '基站空闲' : rsrq >= -14 ? '负载正常' : rsrq >= -17 ? '晚高峰偏忙' : '基站拥塞')));
+  var rsrqLbl = isWifi ? wifiBandSummary : (sig.rsrq_label || (!hasRsrq ? '基带未上报' : (rsrq >= -10 ? '优良' : rsrq >= -14 ? '正常' : rsrq >= -17 ? '偏低' : '较差')));
   var hasSp = sig.speed_potential_pct != null || (sig.rf_ceiling_factor != null && num(sig.rf_ceiling_factor) > 0);
   var spPct = hasSp ? num(sig.speed_potential_pct, Math.round(num(sig.rf_ceiling_factor, 1) * 100)) : 0;
-  var spTxt = hasSp ? (sig.speed_potential_text || (spPct >= 95 ? '可跑满套餐峰值' : ('约发挥 ' + spPct + '% 潜力'))) : '待评估';
+  var spTxt = hasSp ? (sig.speed_potential_text || '仅供调速参考') : '待评估';
 
   var toneRsrp = rsrpTone(dbmRaw, isWifi);
   var toneSinr = !hasSinr ? '' : (sinr >= 13 ? 'is-ok' : (sinr >= 3 ? 'is-warn' : 'is-bad'));
@@ -1080,10 +1084,10 @@ function signalSheetHtml() {
     dispQualCn = dbm < -85 ? '信号极弱' : '信号偏弱';
   }
 
-  var quadTitle = isWifi ? '上游 Wi-Fi 信号通畅 · 中继链路稳定' : '手机信号通畅 · 可跑满物理网速';
+  var quadTitle = isWifi ? '上游 Wi-Fi 信号' : '当前蜂窝信号';
   var quadDesc = sig.diagnosis_cn || (isWifi
-    ? '当前上游 Wi-Fi 信道质量良好，热点中继转发可稳定发挥高速带宽。'
-    : '当前手机基站信号纯净、排队延迟平稳，连热点的设备可顺畅跑满高速带宽。');
+    ? '已读取上游 Wi-Fi 信号，实际中继速率请通过传输测试确认。'
+    : '信号指标仅供参考。实际速度和延迟需另行测量。');
   var quadCls = effQual === 'unknown' ? 'b-gray' : 'b-ok';
   if (effQual === 'weak' || effQual === 'critical' || sig.diagnosis === 'rf_weak') {
     if (isWifi) {
@@ -1093,31 +1097,32 @@ function signalSheetHtml() {
         : ('上游 Wi-Fi 接收信号较弱' + (validDbm ? '（' + dbm + ' dBm）' : '') + '，易产生空口重传与掉速；建议将热点手机移近上游路由器或切换穿墙更稳的频段。');
       quadCls = (effQual === 'critical' || (validDbm && dbm < -85)) ? 'b-red' : 'b-warn';
     } else {
-      quadTitle = '手机当前位置基站信号偏弱';
-      quadDesc = '手机接收信号较弱' + (hasSp ? '（网速发挥约 ' + spPct + '%）' : '') + '，建议将热点手机移至靠近窗户或开阔位置，并开启「5G 自适应总带宽」防止打游戏断流。';
+      quadTitle = '手机接收信号偏弱';
+      quadDesc = sig.diagnosis === 'rf_weak' && sig.diagnosis_cn
+        ? sig.diagnosis_cn : '建议将热点手机移至窗边或开阔处，复测延迟和丢包。';
       quadCls = effQual === 'critical' ? 'b-red' : 'b-warn';
     }
   } else if (sig.diagnosis === 'rf_interference' || (hasSinr && sinr < 13)) {
-    quadTitle = sinr < 3 ? '同频电磁干扰明显 · 易触发丢包跳 Ping' : '信号格数正常，但存在同频邻区轻度干扰';
+    quadTitle = hasSinr && sinr < 13 ? '信噪比偏低' : '连接参数变化较多';
     quadDesc = (sig.diagnosis === 'rf_interference' && sig.diagnosis_cn)
       ? sig.diagnosis_cn
-      : ('当前抗干扰信噪比 ' + (isWifi ? 'SNR' : 'SINR') + ' 为 ' + sinr + ' dB（低于 13 dB 纯净基线），多由墙体反射或同频信道重叠引起；建议移近窗边或开阔处，远离遮挡源。');
-    quadCls = sinr < 3 ? 'b-red' : 'b-warn';
+      : (hasSinr ? (isWifi ? 'SNR' : 'SINR') + ' 为 ' + sinr + ' dB。' : '') + '建议固定位置再测，比较实际延迟和丢包。';
+    quadCls = hasSinr && sinr < 3 ? 'b-red' : 'b-warn';
   } else if (sig.diagnosis === 'congestion' || dRtt > 25 || (hasRsrq && rsrq <= -17)) {
-    quadTitle = isWifi ? '上游 Wi-Fi 信道较忙 · 排队延迟升高' : '信号格数充足，但当前基站上网人数较多';
+    quadTitle = dRtt > 25 ? '链路延迟升高' : (hasRsrq && rsrq <= -17 ? '接收质量偏低' : '请检查上游链路');
     quadDesc = dRtt > 25
-      ? ('当前上游链路排队延迟升高 +' + Math.round(dRtt) + ' ms，处于高峰繁忙状态；HNC 智能带宽正在自动介入稳住延迟。')
-      : '手机信号强度充足，但基站信道负载偏忙（RSRQ ' + rsrq + ' dB），高峰期下载速度可能略有波动。';
+      ? ('延迟增加约 ' + Math.round(dRtt) + ' ms，建议在相同位置对比空闲和带载时的延迟。')
+      : (sig.diagnosis === 'congestion' && sig.diagnosis_cn ? sig.diagnosis_cn : '请结合延迟和丢包判断网络是否拥塞。');
     quadCls = 'b-warn';
   } else if (sig.diagnosis === 'lan_bottleneck') {
-    quadTitle = '上游网络信号良好，瓶颈在热点局域网侧';
-    quadDesc = sig.diagnosis_cn || '上游信号与延迟正常，但热点局域网信道拥挤或连接设备距离过远，建议切至 5GHz 热点频段或靠近热点手机。';
+    quadTitle = '请检查本机或热点链路';
+    quadDesc = sig.diagnosis_cn || '请检查手机温度、热点带宽使用情况和连接设备的信号。';
     quadCls = 'b-warn';
   }
 
   var carrierTitle = isWifi
     ? ('Wi-Fi 中继上网' + (sig.ssid ? ' · ' + sig.ssid : (sig.upstream_iface ? ' (' + sig.upstream_iface + ')' : '')))
-    : ('卡' + (sig.slot || 1) + ' · ' + (sig.carrier || '移动网络'));
+    : ((sig.slot ? '卡' + sig.slot : '上网卡未确认') + ' · ' + (sig.carrier || '移动网络'));
   var bandLine;
   if (isWifi) {
     var wfParts = [];
@@ -1173,8 +1178,8 @@ function signalSheetHtml() {
   var foldCls = 'v6-adv-fold' + (_sigTechFoldOpen ? ' open' : '');
   var foldAttr = _sigTechFoldOpen ? ' open' : '';
 
-  return '<h3>热点手机实时信号与频段诊断</h3>' +
-    '<div class="sub">开窗期间每 2.5 秒实时采样（关闭弹窗或页面隐藏后暂停） · 支持 5G-A 多载波与 Wi-Fi 7 MLO 诊断</div>' +
+  return '<h3>热点手机实时信号与频段诊断</h3>' + radioEntry +
+    '<div class="sub">每 2.5 秒刷新页面数据，系统采样可能更慢（关闭弹窗或页面隐藏后暂停） · 支持 5G-A 多载波与 Wi-Fi 7 MLO 诊断</div>' +
     '<div class="sig-hero-bar">' +
       '<div class="sig-hero-l">' +
         '<div class="sig-hero-carrier">' +
@@ -1191,8 +1196,8 @@ function signalSheetHtml() {
     '<div class="sig-4d-grid">' +
       '<div class="sig-4d-cell ' + toneRsrp + '"><span class="sig-4d-k">信号强度</span><div class="sig-4d-v"><span>' + esc(rsrpLbl) + '</span><small>' + (validDbm ? dbm + ' dBm' : '—') + '</small></div></div>' +
       '<div class="sig-4d-cell ' + cell2Tone + '"><span class="sig-4d-k">' + (isWifi && sig.wifi_link_mbps ? '连接速率' : '信号纯净度') + '</span><div class="sig-4d-v"><span>' + esc(isWifi && sig.wifi_link_mbps ? (Math.round(num(sig.wifi_link_mbps)) + ' Mbps') : sinrLbl) + '</span>' + cell2Sub + '</div></div>' +
-      '<div class="sig-4d-cell ' + toneRsrq + '"><span class="sig-4d-k">' + (isWifi ? '信道与频宽' : '基站空闲度') + '</span><div class="sig-4d-v"><span>' + esc(rsrqLbl) + '</span>' + (hasRsrq ? '<small>RSRQ ' + rsrq + ' dB</small>' : '') + '</div></div>' +
-      '<div class="sig-4d-cell ' + toneSp + '"><span class="sig-4d-k">网速发挥度</span><div class="sig-4d-v"><span>' + (hasSp ? (spPct + '%') : '—') + '</span><small>' + esc(spTxt) + '</small></div></div>' +
+      '<div class="sig-4d-cell ' + toneRsrq + '"><span class="sig-4d-k">' + (isWifi ? '信道与频宽' : '接收质量') + '</span><div class="sig-4d-v"><span>' + esc(rsrqLbl) + '</span>' + (hasRsrq ? '<small>RSRQ ' + rsrq + ' dB</small>' : '') + '</div></div>' +
+      '<div class="sig-4d-cell ' + toneSp + '"><span class="sig-4d-k">射频上限系数</span><div class="sig-4d-v"><span>' + (hasSp ? (spPct + '%') : '—') + '</span><small>' + esc(spTxt) + '</small></div></div>' +
     '</div>' +
     intfHtml +
     (traitTxt ? '<div class="sig-band-box"><b>当前频段解读：</b>' + esc(traitTxt) + '</div>' : '') +
@@ -1208,7 +1213,7 @@ function signalSheetHtml() {
           (pciSegs.length ? '<div class="row2"><span class="k">物理小区标识 (PCI)</span><span class="v mono">' + esc(pciSegs.join(' · ')) + '</span></div>' : '') +
           (!isWifi && sig.arfcn ? '<div class="row2"><span class="k">下行频点号 (ARFCN)</span><span class="v mono">' + sig.arfcn + (sig.freq_mhz ? ' (~' + sig.freq_mhz + ' MHz)' : '') + '</span></div>' : '') +
           (totalRssiTxt ? '<div class="row2"><span class="k">' + (isWifi ? '接收信号与底噪' : '总接收功率 (RSSI)') + '</span><span class="v mono">' + esc(totalRssiTxt) + '</span></div>' : '') +
-          '<div class="row2"><span class="k">近 5 分钟' + (isWifi ? '频段/漫游切换' : '基站切换') + '次数</span><span class="v mono">' + waveRes.handoverCount + ' 次</span></div>' +
+          '<div class="row2"><span class="k">近 5 分钟' + (isWifi ? '频段/漫游切换' : 'PCI 或主频段变化') + '次数</span><span class="v mono">' + waveRes.handoverCount + ' 次</span></div>' +
           (lteSegs.length ? '<div class="row2"><span class="k">4G 锚点信号 (NSA/LTE)</span><span class="v mono">' + esc(lteSegs.join(' · ')) + '</span></div>' : '') +
           (hasSp ? '<div class="row2"><span class="k">Autorate 射频上限系数</span><span class="v mono">' + Math.round(num(sig.rf_ceiling_factor, 1) * 100) + '%</span></div>' : '') +
           (rtt > 0 ? '<div class="row2"><span class="k">链路延迟 / 平滑增量</span><span class="v mono">' + rtt.toFixed(1) + ' ms' +
@@ -1334,7 +1339,35 @@ function startSignalSheetPoll() {
   if (document.hidden || !isSignalSheetOpen()) return;
   _sigPollT = setInterval(tickSignalSheetPoll, 2500);
 }
+// HTTP 延迟加载，管理器直接使用本地脚本。离开加载页后不能弹回旧面板。
+function openRadioPanel() {
+  if (hncControlBlocked()) return;
+  if (window.HNCRadio) return window.HNCRadio();
+  var stub = document.querySelector('script[data-hnc-src^="js/radio.js?"]');
+  if (!stub) return toast('缺少蜂窝面板，请刷新页面', 'err');
+  var js = document.createElement('script'), timer, closed = false;
+  function cancel() {
+    closed = true;
+    clearTimeout(timer);
+    js.onload = js.onerror = null;
+    js.remove();
+  }
+  sheet('<h3>蜂窝网络</h3><div class="note">正在加载…</div><div class="btns"><button class="btn sec" data-close>取消</button></div>',
+    { kind: 'radio-loading', onClose: cancel });
+  function done() {
+    if (closed || hncControlBlocked()) return;
+    if (window.HNCRadio) return window.HNCRadio();
+    signalSheet();
+    toast('蜂窝面板加载失败，请重试', 'err');
+  }
+  js.onload = js.onerror = done;
+  timer = setTimeout(done, 12000);
+  js.src = stub.getAttribute('data-hnc-src') + '&retry=' + Date.now();
+  document.head.appendChild(js);
+}
 function bindSignalSheetBtn() {
+  var radio = $('#sig-radio');
+  if (radio) radio.onclick = openRadioPanel;
   var nf = $('#sig-tech-fold');
   if (nf && !nf.__sigBound) {
     nf.__sigBound = true;

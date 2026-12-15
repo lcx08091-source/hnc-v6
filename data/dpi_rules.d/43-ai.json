@@ -1,7 +1,7 @@
 {
   "schema_version": "2.0",
   "subset": "43-ai",
-  "rules_version": "hnc-curated-v6.2.0#43-ai",
+  "rules_version": "hnc-curated-v6.3.0-alpha.1#43-ai",
   "rules": [
     {
       "id": "anthropic",
