@@ -81,4 +81,7 @@ func TestAutorateKbitBoundsSurviveRestart620(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("重启重放", restarted.autorate)
+	if snapshot := a.Snapshot(); snapshot.AutorateRawDownMbps != 5.006 || snapshot.AutorateRawUpMbps != 2.004 {
+		t.Fatalf("仲裁原始目标丢失精度: %+v", snapshot)
+	}
 }
