@@ -196,8 +196,8 @@ tc_ifb_path_ready() {
         class_exists "$IFB_IFACE" 1 && tc_has_ifb_redirect "$1"
 }
 
-# 旧版 tc 在 delay=0 时完全省略 jitter。只保护本次实际写入的弱网叶子，
-# 普通 netem 占位仍可按带宽调整。记录仅用于防覆盖，不是内核生效证明。
+# 旧版 tc 在 delay=0 时完全省略 jitter。pending 表示这次写入尚无回读，
+# 不能按占位叶子调整。数字记录也只用于防覆盖，不是内核生效证明。
 netem_remember() {
     local dev=$1 cid=$2 delay=$3 jitter=$4 loss=$5 idx="" marker
     tc_valid_iface "$dev" || return 1
@@ -221,6 +221,7 @@ netem_remembered() {
     [ -f "$marker" ] && read -r old delay jitter loss < "$marker" || return 1
     idx=$(tc_ifindex "$dev") || idx=-
     [ "$idx" = "$old" ] || return 1
+    if [ "$delay" = pending ]; then echo pending; return 0; fi
     case "$delay$jitter$loss" in ''|*[!0-9.]*) return 1 ;; esac
     printf '%s %s %s\n' "$delay" "$jitter" "$loss"
 }
@@ -237,7 +238,7 @@ leaf_has_active_netem() {
             if($i=="delay" && ($(i+1)+0>0 || ($(i+2) ~ /(ns|us|ms|s)$/ && $(i+2)+0>0))) exit 0
         }}
         {exit 1}'; then return 0; fi
-    netem_remembered "$dev" "$class_id" | awk '{if($1+0==0 && $2+0>0) hidden=1} END{exit !hidden}'
+    netem_remembered "$dev" "$class_id" | awk '{if($1=="pending" || ($1+0==0 && $2+0>0)) hidden=1} END{exit !hidden}'
 }
 
 # Linux 对同 handle 的不同 qdisc 类型返回 Invalid qdisc name。换类型时
@@ -1306,13 +1307,14 @@ netem_snapshot() {
             read -r delay jitter loss <<EOF
 $values
 EOF
-            if [ "$jitter" = - ]; then
-                jitter=0
-                if old=$(netem_remembered "$dev" "$cid") && ! gt0 "${old%% *}"; then
+            if [ -f "$HNC_DIR/run/tc_netem_$dev.$cid" ] && old=$(netem_remembered "$dev" "$cid"); then
+                if [ "$old" = pending ]; then echo uncertain; return 0; fi
+                if [ "$jitter" = - ] && ! gt0 "${old%% *}"; then
                     old=${old#* }
                     jitter=${old%% *}
                 fi
             fi
+            [ "$jitter" != - ] || jitter=0
             awk -v d="$delay" -v j="$jitter" -v l="$loss" 'BEGIN{printf "netem %.10g %.10g %.10g\n",d,j,l}'
             ;;
         *)
@@ -1326,6 +1328,7 @@ EOF
 
 netem_active() {
     case "$1" in
+        uncertain) return 0 ;;
         'netem '*) printf '%s\n' "$1" | awk '{exit !($2+0>0 || $3+0>0 || $4+0>0)}' ;;
         *) return 1 ;;
     esac
@@ -1360,28 +1363,45 @@ netem_same_port() {
 }
 
 set_netem_only() {
-    local prev force="" idx NETEM_WRITTEN_HANDLE=""
+    local prev force="" idx NETEM_WRITTEN_HANDLE="" NETEM_PREVIOUS_LEAF="" current d j l
     if [ -n "${6:-}" ]; then
         idx=$6
         tc_ifindex "$1" "$idx" || return 1
     else
         idx=$(tc_ifindex "$1") || return 1
     fi
-    # AOSP 在基础延迟为零时隐藏 jitter。清除时换 handle 后读回，
-    # 以排除原叶子保留旧参数而命令却返回 0 的情况。
-    if ! gt0 "$3" && ! gt0 "$4" && ! gt0 "$5" && prev=$(netem_remembered "$1" "$2") &&
-        printf '%s\n' "$prev" | awk '{exit !($1+0==0 && $2+0>0)}'; then
-        force=new
+    # AOSP 会隐藏零基础延迟下的抖动。开启、修改和撤下隐藏抖动都换句柄，
+    # 使未写入和写入后无法读回两种情况可区分。转纯丢包也必须撤下旧抖动。
+    if ! gt0 "$3"; then
+        prev=$(netem_remembered "$1" "$2") || prev="0 0 0"
+        if gt0 "$4" || [ "$prev" = pending ] ||
+            printf '%s\n' "$prev" | awk '{exit !($1+0==0 && $2+0>0)}'; then
+            force=new
+        fi
     fi
-    apply_netem_leaf "$1" "$2" "$3" "$4" "$5" "$force" "$idx" || return 1
-    netem_verify "$1" "$2" "$3" "$4" "$5" "$NETEM_WRITTEN_HANDLE" ||
-        { log_error "netem readback mismatch on $1 1:$2"; return 1; }
-    netem_remember "$1" "$2" "$3" "$4" "$5" "$idx"
+    if apply_netem_leaf "$1" "$2" "$3" "$4" "$5" "$force" "$idx" &&
+        netem_verify "$1" "$2" "$3" "$4" "$5" "$NETEM_WRITTEN_HANDLE"; then
+        netem_remember "$1" "$2" "$3" "$4" "$5" "$idx"
+        return $?
+    fi
+    # 只有本代仍归 HNC 且原叶子（包括句柄）完全未变时，才撤回写前保护。
+    # 其余情况保留 pending，让降级、补偿或下次清除实际重写该叶子。
+    if [ "$force" = new ] && [ -n "$NETEM_WRITTEN_HANDLE" ] && [ -n "$NETEM_PREVIOUS_LEAF" ] && [ "$prev" != pending ] &&
+        tc_ifindex "$1" "$idx" && tc_device_class_owned "$1" "$2" &&
+        current=$(tc_leaf "$1" "$2" strict) && [ "$current" = "$NETEM_PREVIOUS_LEAF" ]; then
+        read -r d j l <<EOF
+$prev
+EOF
+        netem_remember "$1" "$2" "$d" "$j" "$l" "$idx" || return 1
+    fi
+    log_error "netem write or readback failed on $1 1:$2"
+    return 1
 }
 
 netem_restore_leaf() {
-    local dev=$1 cid=$2 snapshot=$3 idx=${4:-} current kind d j l handle
+    local dev=$1 cid=$2 snapshot=$3 idx=${4:-} current kind d j l handle DELAY_VERIFY=verified
     netem_same_port "$dev" "$idx" || return 1
+    [ "$snapshot" != uncertain ] || return 1
     current=$(netem_snapshot "$dev" "$cid") && netem_same_port "$dev" "$idx" || return 1
     [ "$snapshot" != "$current" ] || return 0
     case "$snapshot" in
@@ -1389,7 +1409,7 @@ netem_restore_leaf() {
             read -r kind d j l <<EOF
 $snapshot
 EOF
-            set_netem_only "$dev" "$cid" "$d" "$j" "$l" "$idx"
+            set_netem_only "$dev" "$cid" "$d" "$j" "$l" "$idx" && [ "$DELAY_VERIFY" = verified ]
             ;;
         cake|fq_codel|fq|sfq)
             handle=$((cid+1000))
@@ -1468,6 +1488,15 @@ apply_netem_leaf() {
     # 幂等：优先 replace，兼容当前 leaf 不是 netem 的 v5.3 SQM 情况。
     local primary=$leaf_handle
     leaf_handle=$(tc_leaf_handle "$dev" "$class_id" "$primary" netem "${6:-}" "$idx" "$classes" "$leaves") || return 1
+    if [ "${6:-}" = new ]; then
+        # 预先标为未知，绝不把目标值当成实际值。若进程在写后退出，
+        # 下一次操作仍能识别可能存在的隐藏抖动。
+        NETEM_PREVIOUS_LEAF=$(tc_leaf_from_dump "$leaves" "$class_id" strict) || return 1
+        tc_ifindex "$dev" "$idx" &&
+            tc_save_marker "$HNC_DIR/run/tc_netem_$dev.$class_id" "$idx pending" || return 1
+        # 落盘期间若父类或候选句柄换主，不向新对象写入。
+        netem_retry_allowed "$dev" "$class_id" "$idx" "$primary" new "$leaf_handle" || return 1
+    fi
     netem_same_port "$dev" "$idx" || return 1
     NETEM_WRITTEN_HANDLE=$leaf_handle
     # shellcheck disable=SC2086
@@ -2888,6 +2917,11 @@ restore_device() {
     case "$rc" in
         0) if [ "$DELAY_MODE" = full ]; then
                restore_v6_up=1
+               # 不回显抖动属于观测能力限制。与原生恢复一样保留部分结果，
+               # 不为同一份不可见数据持续触发看门狗重放。
+               if [ "$DELAY_VERIFY" != verified ]; then
+                   restore_partial "$iface" "$mid" netem_unconfirmed
+               fi
            elif [ "$DELAY_MODE" = egress_only ]; then
                restore_partial "$iface" "$mid" egress_only
                if uplink_supported_runtime && [ "$ip" != - ]; then RESTORE_RETRY=1; fi
