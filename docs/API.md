@@ -243,8 +243,8 @@ RC3 对没有逐行 `last_seen` 的旧设备表使用 90 秒在线窗口。文�
 | `rule_clear` | `mac` | 小写 MAC | `apply_device_rule.sh clear <mac>` | `"limit cleared"` |
 | `bl_add` | `mac` | 小写 MAC + 受保护 MAC 检查 | `apply_device_rule.sh bl_add <mac>` | `"blacklisted"` |
 | `bl_del` | `mac` | 小写 MAC | `apply_device_rule.sh bl_del <mac>` | `"removed from blacklist"` |
-| `delay_set` | `mac`、`delay_ms`、`jitter_ms`、`loss_pct` | 真实设备的延迟为 0–10000 整数毫秒，抖动为 0–5000 整数毫秒，丢包为 0–100 的十进制百分比。三个数值全为零时按清除处理 | 检查父类占用、HTB 和 netem 能力，锁内核对当前设备与接口，按方向设置并读回，再保存目标 | 双向须看 `steps.down` 和 `steps.up`。仅下行返回 `partial`，上行显示 `unsupported` |
-| `delay_clear` | `mac` | 无标记时仍清零已保存的弱网参数 | 有限速、SQM 或应用子队列时保留父类，核验弱网解除并按需重挂 SQM。没有其他使用者时再核对移除及解除打标 | 完成为 `applied`。涉及其他队列的部分成功须核实相应步骤 |
+| `delay_set` | `mac`、`delay_ms`、`jitter_ms`、`loss_pct` | 真实设备的延迟为 0–10000 整数毫秒，抖动为 0–5000 整数毫秒，丢包为 0–100 的十进制百分比。三个数值全为零时按清除处理 | 检查父类占用、HTB 和 netem 能力，锁内核对当前设备与接口，按方向设置并读回，再保存目标 | 延迟为往返增量，双向平分，奇数多出的 1 ms 给下行。抖动、丢包率按方向设置。核对 `steps.down` 和 `steps.up`。仅下行时承担全部延迟，返回 `partial`，上行显示 `unsupported` |
+| `delay_clear` | `mac` | 无标记时仍清零已保存的弱网参数 | 有限速、SQM 或应用子队列时保留父类，核验弱网解除并按需重挂 SQM。没有其他使用者时再核对移除及解除打标 | 完成为 `applied`。弱网解除但 SQM 仅恢复下行时，整体为 `partial`，`steps.delay=verified`、`steps.sqm=partial`、`steps.up=unsupported` |
 | `rule_sqm` | `mac`、`enabled` | 开启接受 `true/1/on/yes`，关闭接受 `false/0/off/no` 或空值 | 检查应用队列冲突。弱网占用时只保存 SQM 偏好，清除弱网后再启用 | 等待返回 `pending_sync`。实际队列按方向核验，双向确认为 `verified`，仅下行为 `partial` |
 | `device_rename` | `mac`,`name`(可空) | `mac` 接受 `aa:bb…` 或 `aa-bb-…`,大小写均可(保存为小写冒号);`name` trim 后 ≤32 **字节**、无控制字符;空串 = 删除手动名 | 进程内互斥 + 读改写 `$HNC/data/device_names.json`(紧凑 JSON,tmp+rename)。文件损坏 → `read failed` 且**不覆盖** | `"set aa:… -> \"名字\""` / `"cleared name for …"` / `"no manual name set; nothing to clear"` |
 | `whitelist_set` | `enabled` | 仅 `"true"`/`"false"` | `json_set.sh top whitelist_mode <v>`(只写 JSON,生效依赖 watchdog/iptables 同步) | 无 detail |
