@@ -159,6 +159,18 @@ func normalizeAutorateConfig(c autorateConfig) autorateConfig {
 	return c
 }
 
+// 目标还会用来重放队列，须保留设置页和仲裁器的 1 kbit/s 精度。
+// 舍入后再裁剪，防止越过保底、峰值或当前的信号上限。
+func autorateTargetMbps(value, low, high, floor float64) float64 {
+	return math.Max(floor, math.Max(low, math.Min(high, round3(value))))
+}
+
+func (cfg autorateConfig) initialTargets(factor float64) (float64, float64) {
+	down := autorateTargetMbps((cfg.DownMinMbps+cfg.DownMaxMbps)*factor, cfg.DownMinMbps, cfg.DownMaxMbps, ArbiterAutoFloorDownMbps)
+	up := autorateTargetMbps((cfg.UpMinMbps+cfg.UpMaxMbps)*factor, cfg.UpMinMbps, cfg.UpMaxMbps, ArbiterAutoFloorUpMbps)
+	return down, up
+}
+
 func newAutorateCtl(hncDir string) *autorateCtl {
 	c := &autorateCtl{
 		hncDir: hncDir,
@@ -167,8 +179,7 @@ func newAutorateCtl(hncDir string) *autorateCtl {
 	cfg := c.loadConfigFromDisk()
 	c.cfg = cfg
 	c.syncStatusConfigLocked(cfg)
-	c.st.CurDownMbps = round2((cfg.DownMinMbps + cfg.DownMaxMbps) * 0.5)
-	c.st.CurUpMbps = round2((cfg.UpMinMbps + cfg.UpMaxMbps) * 0.5)
+	c.st.CurDownMbps, c.st.CurUpMbps = cfg.initialTargets(0.5)
 	if cfg.Enabled {
 		c.st.State = "sleeping"
 	} else {
@@ -343,8 +354,7 @@ func (c *autorateCtl) ApplyConfig(next autorateConfig, hotspotIface string) acti
 	if srv == nil {
 		return actionResp{Status: actionStatusFailed, Error: "controller unavailable", Detail: "整形控制器未绑定服务"}
 	}
-	initDown := math.Max(ArbiterAutoFloorDownMbps, math.Min(next.DownMaxMbps, round2((next.DownMinMbps+next.DownMaxMbps)*0.6)))
-	initUp := math.Max(ArbiterAutoFloorUpMbps, math.Min(next.UpMaxMbps, round2((next.UpMinMbps+next.UpMaxMbps)*0.6)))
+	initDown, initUp := next.initialTargets(0.6)
 	if hotspotIface != "" && globalShaperIface(srv.hncDir) != hotspotIface {
 		return actionResp{Status: actionStatusFailed, Error: "hotspot changed", Detail: "热点接口已变化，请刷新"}
 	}
@@ -763,8 +773,7 @@ func (s *server) AutorateLoop(stopCh <-chan struct{}) {
 				reason = "hotspot_off"
 			}
 			invalidateDP := false
-			idleMidDown := round2((cfg.DownMinMbps + cfg.DownMaxMbps) * 0.5)
-			idleMidUp := round2((cfg.UpMinMbps + cfg.UpMaxMbps) * 0.5)
+			idleMidDown, idleMidUp := cfg.initialTargets(0.5)
 			var resetIface string
 			var resetDown, resetUp float64
 			needIdleResetTune := false
@@ -1033,8 +1042,8 @@ func (s *server) autorateStep(cfg autorateConfig) {
 		calmTicks = 0
 	}
 
-	nextDown = math.Max(ArbiterAutoFloorDownMbps, math.Max(cfg.DownMinMbps, math.Min(effDownMax, nextDown)))
-	nextUp = math.Max(ArbiterAutoFloorUpMbps, math.Max(cfg.UpMinMbps, math.Min(effUpMax, nextUp)))
+	nextDown = autorateTargetMbps(nextDown, cfg.DownMinMbps, effDownMax, ArbiterAutoFloorDownMbps)
+	nextUp = autorateTargetMbps(nextUp, cfg.UpMinMbps, effUpMax, ArbiterAutoFloorUpMbps)
 
 	// 探测可能比一次用户操作更慢。等待动作期间发生过修改的样本一律丢弃，
 	// 包括参数先改再改回的情形。完成网络等待后才进入写队列。
@@ -1076,8 +1085,7 @@ func (s *server) autorateStep(cfg autorateConfig) {
 	ctl.st.SleepReason = ""
 	ctl.st.HotspotIface = hotspotIface
 	ctl.st.UpstreamIface = upstreamIface
-	ctl.st.CurDownMbps = round2(nextDown)
-	ctl.st.CurUpMbps = round2(nextUp)
+	ctl.st.CurDownMbps, ctl.st.CurUpMbps = nextDown, nextUp
 	ctl.st.ActualDownMbps = round2(actualDownMbps)
 	ctl.st.ActualUpMbps = round2(actualUpMbps)
 	ctl.st.LoadDown = round2(loadDown)
