@@ -1364,6 +1364,7 @@ netem_same_port() {
 
 set_netem_only() {
     local prev force="" idx NETEM_WRITTEN_HANDLE="" NETEM_PREVIOUS_LEAF="" current d j l
+    tc_lock_verify || return 14
     if [ -n "${6:-}" ]; then
         idx=$6
         tc_ifindex "$1" "$idx" || return 1
@@ -1381,6 +1382,7 @@ set_netem_only() {
     fi
     if apply_netem_leaf "$1" "$2" "$3" "$4" "$5" "$force" "$idx" &&
         netem_verify "$1" "$2" "$3" "$4" "$5" "$NETEM_WRITTEN_HANDLE"; then
+        tc_lock_verify || return 14
         netem_remember "$1" "$2" "$3" "$4" "$5" "$idx"
         return $?
     fi
@@ -1388,7 +1390,7 @@ set_netem_only() {
     # 其余情况保留 pending，让降级、补偿或下次清除实际重写该叶子。
     if [ "$force" = new ] && [ -n "$NETEM_WRITTEN_HANDLE" ] && [ -n "$NETEM_PREVIOUS_LEAF" ] && [ "$prev" != pending ] &&
         tc_ifindex "$1" "$idx" && tc_device_class_owned "$1" "$2" &&
-        current=$(tc_leaf "$1" "$2" strict) && [ "$current" = "$NETEM_PREVIOUS_LEAF" ]; then
+        current=$(tc_leaf "$1" "$2" strict) && [ "$current" = "$NETEM_PREVIOUS_LEAF" ] && tc_lock_verify; then
         read -r d j l <<EOF
 $prev
 EOF
@@ -1401,6 +1403,7 @@ EOF
 netem_restore_leaf() {
     local dev=$1 cid=$2 snapshot=$3 idx=${4:-} current kind d j l handle DELAY_VERIFY=verified
     netem_same_port "$dev" "$idx" || return 1
+    tc_lock_verify || return 14
     [ "$snapshot" != uncertain ] || return 1
     current=$(netem_snapshot "$dev" "$cid") && netem_same_port "$dev" "$idx" || return 1
     [ "$snapshot" != "$current" ] || return 0
@@ -1428,7 +1431,7 @@ EOF
 netem_retry_allowed() {
     local dev=$1 cid=$2 idx=$3 primary=$4 force=$5 handle=$6 chosen
     chosen=$(tc_fresh_leaf_handle "$dev" "$cid" "$primary" netem "$idx" "$force") || return 1
-    [ "$chosen" = "$handle" ] && tc_ifindex "$dev" "$idx"
+    [ "$chosen" = "$handle" ] && tc_ifindex "$dev" "$idx" && tc_lock_verify
 }
 
 apply_netem_leaf() {
@@ -1492,12 +1495,12 @@ apply_netem_leaf() {
         # 预先标为未知，绝不把目标值当成实际值。若进程在写后退出，
         # 下一次操作仍能识别可能存在的隐藏抖动。
         NETEM_PREVIOUS_LEAF=$(tc_leaf_from_dump "$leaves" "$class_id" strict) || return 1
-        tc_ifindex "$dev" "$idx" &&
+        tc_ifindex "$dev" "$idx" && tc_lock_verify &&
             tc_save_marker "$HNC_DIR/run/tc_netem_$dev.$class_id" "$idx pending" || return 1
         # 落盘期间若父类或候选句柄换主，不向新对象写入。
         netem_retry_allowed "$dev" "$class_id" "$idx" "$primary" new "$leaf_handle" || return 1
     fi
-    netem_same_port "$dev" "$idx" || return 1
+    netem_same_port "$dev" "$idx" && tc_lock_verify || return 1
     NETEM_WRITTEN_HANDLE=$leaf_handle
     # shellcheck disable=SC2086
     if tc qdisc replace dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem $args 2>/dev/null; then
@@ -2452,6 +2455,7 @@ delay_runtime_state() {
 delay_apply_leaves() {
     local iface=$1 cid=$2 delay=$3 jitter=$4 loss=$5 ip=$6 down_before=$7 up_before=$8 policy=$9
     local half eg ig ifb_ok=0 down_idx=${10} mid=${11} fresh
+    tc_lock_verify || return 14
     if ! gt0 "$delay" && ! gt0 "$jitter" && ! gt0 "$loss"; then
         tc_queue_address_sync "$iface" "$mid" "$cid" "$ip" "$down_before" "$down_idx" &&
             tc_queue_address_sync "$IFB_IFACE" "$mid" "$cid" "$ip" "$up_before" "$DELAY_UP_IDX" &&
@@ -2475,6 +2479,7 @@ delay_apply_leaves() {
             tc_ifindex "$IFB_IFACE" "$fresh" || return 1
         DELAY_UP_IDX=$fresh
     fi
+    tc_lock_verify || return 14
     ensure_device_class "$iface" "$cid" "$ip" keep_rate "" "$down_idx" || return $?
     # 升级到双向前需确认 IFB 已 UP、HTB 及来自当前 AP 的重定向都齐备。
     # 上传类别存在且可用时先装上传，再决定下行分配半程或全部 RTT。
@@ -2482,7 +2487,7 @@ delay_apply_leaves() {
     eg=${half% *}
     ig=${half#* }
     if [ "$policy" != strict_egress ] && [ "$DELAY_UP_IDX" != - ] && uplink_supported_runtime && tc_ifb_path_ready "$iface" &&
-        ensure_device_class "$IFB_IFACE" "$cid" "$ip" keep_rate "$iface" "$DELAY_UP_IDX" &&
+        tc_lock_verify && ensure_device_class "$IFB_IFACE" "$cid" "$ip" keep_rate "$iface" "$DELAY_UP_IDX" &&
         set_netem_only "$IFB_IFACE" "$cid" "$ig" "$jitter" "$loss" "$DELAY_UP_IDX"; then
         ifb_ok=1
     elif [ "$?" = 14 ]; then
@@ -2492,6 +2497,8 @@ delay_apply_leaves() {
     if [ "$ifb_ok" = 1 ]; then
         DELAY_MODE=full
     else
+        # 失去父进程借出的锁时，上行可能已属于下一笔操作。不能清除后降级。
+        tc_lock_verify || return 14
         # 上行安装失败可能遗留旧参数。先读回，残留清不掉则整体回滚。
         local up_now
         tc_queue_address_sync "$IFB_IFACE" "$mid" "$cid" "$ip" "$up_before" "$DELAY_UP_IDX" || return 14
@@ -2541,8 +2548,12 @@ set_delay() {
     DELAY_VERIFY=verified
     local rc=0
     delay_apply_leaves "$iface" "$cid" "$delay_ms" "$jitter_ms" "$loss" "$ip" "$down_before" "$up_before" "${7:-}" "$down_idx" "$mark_id" || rc=$?
+    # httpd 异常退出时，旧脚本可能仍存活。锁已换主后不可继续写回执、
+    # 重放旧快照或创建待恢复标记，即使设备编号和接口代次完全相同。
+    tc_lock_verify || return 14
     if [ "$rc" = 0 ] && netem_same_port "$IFB_IFACE" "$DELAY_UP_IDX" &&
         delay_runtime_state "$iface" "$mark_id" "$delay_ms" "$jitter_ms" "$loss" "$DELAY_MODE" "$down_idx"; then
+        tc_lock_verify || return 14
         echo "DELAY_APPLY_MODE=$DELAY_MODE"
         echo "DELAY_VERIFY=$DELAY_VERIFY"
         log "set_delay: $DELAY_MODE mark=$mark_id RTT=${delay_ms}ms jitter=${jitter_ms}ms loss=${loss}% ($DELAY_VERIFY)"
@@ -2552,9 +2563,11 @@ set_delay() {
     [ "$rc" != 14 ] || rollback=1
     netem_restore_leaf "$iface" "$cid" "$down_before" "$down_idx" || rollback=1
     netem_restore_leaf "$IFB_IFACE" "$cid" "$up_before" "$DELAY_UP_IDX" || rollback=1
+    tc_lock_verify || return 14
     netem_same_port "$iface" "$down_idx" && netem_same_port "$IFB_IFACE" "$DELAY_UP_IDX" || rollback=1
     if [ "$rollback" != 0 ]; then
         delay_runtime_state "$iface" "$mark_id" "$delay_ms" "$jitter_ms" "$loss" pending "$down_idx" || true
+        tc_lock_verify || return 14
         tc_save_marker "$HNC_DIR/run/tc_restore_pending" ""
         log_error "set_delay: rollback unverified $iface 1:$cid"
         return 14
@@ -3254,7 +3267,7 @@ case "$1" in
         tc_interactive_lock set_delay || exit 12
         set_delay "$2" "$3" "$4" "$5" "$6" "$7" "${8:-}"
         rc=$?
-        tc_snapshot_async "$2"
+        if tc_lock_verify; then tc_snapshot_async "$2"; else rc=14; fi
         tc_action_unlock
         exit $rc ;;
     set_sqm)
