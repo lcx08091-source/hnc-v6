@@ -38,7 +38,7 @@ func TestLimitIPv6Endpoint620(t *testing.T) {
 		defer listener.Close()
 		fmt.Println("IPV6_READY")
 		payload := bytes.Repeat([]byte{0x53}, ipv6LabSize)
-		for range 4 {
+		for range 5 {
 			c, err := listener.Accept()
 			if err != nil {
 				t.Fatal(err)
@@ -49,6 +49,19 @@ func TestLimitIPv6Endpoint620(t *testing.T) {
 			var trigger [1]byte
 			if _, err := io.ReadFull(c, trigger[:]); err != nil {
 				t.Fatal(err)
+			}
+			if trigger[0] == 'D' {
+				got := make([]byte, ipv6LabSize)
+				if _, err := io.ReadFull(c, got); err != nil || !bytes.Equal(got, payload) {
+					t.Fatalf("download payload: %v", err)
+				}
+				if _, err := c.Write([]byte{'K'}); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Close(); err != nil {
+					t.Fatal(err)
+				}
+				continue
 			}
 			if n, err := c.Write(payload); err != nil || n != len(payload) {
 				t.Fatal(n, err)
@@ -69,6 +82,22 @@ func TestLimitIPv6Endpoint620(t *testing.T) {
 		defer c.Close()
 		if err := c.SetDeadline(time.Now().Add(25 * time.Second)); err != nil {
 			t.Fatal(err)
+		}
+		if os.Getenv("HNC_IPV6_DOWNLOAD") == "1" {
+			payload := bytes.Repeat([]byte{0x53}, ipv6LabSize)
+			var ack [1]byte
+			start := time.Now()
+			if _, err := c.Write([]byte{'D'}); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := c.Write(payload); err != nil || n != len(payload) {
+				t.Fatal(n, err)
+			}
+			if _, err := io.ReadFull(c, ack[:]); err != nil || ack[0] != 'K' {
+				t.Fatal(ack, err)
+			}
+			fmt.Println("IPV6_ELAPSED_NS", time.Since(start).Nanoseconds())
+			return
 		}
 		buf := make([]byte, ipv6LabSize)
 		start := time.Now()
@@ -128,13 +157,19 @@ func TestLimitIPv6Upload620(t *testing.T) {
 	}
 	transfer := func(phase string) float64 {
 		t.Helper()
-		data, err := endpoint("upstream").CombinedOutput()
+		cmd := endpoint("upstream")
+		label := "IPV6_UP"
+		if phase == "down_only" {
+			label = "IPV6_DOWN"
+			cmd.Env = append(cmd.Env, "HNC_IPV6_DOWNLOAD=1")
+		}
+		data, err := cmd.CombinedOutput()
 		var ns int64
 		if n, e := fmt.Sscanf(string(data), "IPV6_ELAPSED_NS %d", &ns); err != nil || e != nil || n != 1 || ns <= 0 {
 			t.Fatalf("%s: %v %s", phase, err, data)
 		}
 		rate := ipv6LabSize * 8e3 / float64(ns)
-		t.Logf("IPV6_UP %s bytes=%d ns=%d Mbps=%.3f", phase, ipv6LabSize, ns, rate)
+		t.Logf("%s %s bytes=%d ns=%d Mbps=%.3f", label, phase, ipv6LabSize, ns, rate)
 		return rate
 	}
 	if transfer("baseline") <= 2.5 {
@@ -145,7 +180,7 @@ func TestLimitIPv6Upload620(t *testing.T) {
 	s.signalCtl = nil
 	srv := httptest.NewServer(s.handler())
 	defer srv.Close()
-	apply := func(action string) {
+	apply := func(action string, downOnly bool) {
 		t.Helper()
 		now := time.Now()
 		if err := os.Chtimes(filepath.Join(dir, "data/devices.json"), now, now); err != nil {
@@ -153,7 +188,10 @@ func TestLimitIPv6Upload620(t *testing.T) {
 		}
 		p := map[string]string{"mac": labMAC}
 		if action == "rule_set" {
-			p["rate_down"], p["rate_up"] = "2mbit", "1mbit"
+			p["rate_down"] = "2mbit"
+			if !downOnly {
+				p["rate_up"] = "1mbit"
+			}
 		}
 		body, err := json.Marshal(actionReq{Action: action, Params: p})
 		if err != nil {
@@ -179,7 +217,7 @@ func TestLimitIPv6Upload620(t *testing.T) {
 		if res.StatusCode != 200 || !a.OK || (a.Status != actionStatusApplied && a.Status != actionStatusVerified) {
 			t.Fatal("incomplete operation", a)
 		}
-		if action == "rule_set" && (a.Steps["readback"] != actionStepVerified || (a.Steps["up"] != actionStepApplied && a.Steps["up"] != actionStepVerified)) {
+		if action == "rule_set" && (a.Steps["readback"] != actionStepVerified || (!downOnly && a.Steps["up"] != actionStepApplied && a.Steps["up"] != actionStepVerified)) {
 			t.Fatal("missing uplink receipt", a)
 		}
 	}
@@ -233,7 +271,7 @@ func TestLimitIPv6Upload620(t *testing.T) {
 		return st.SentBytes, matches
 	}
 	for _, phase := range []string{"first", "repeat"} {
-		apply("rule_set")
+		apply("rule_set", false)
 		before, initial := read(ifb.Index, false)
 		_, dnStart := read(wlan.Index, false)
 		rate := transfer(phase)
@@ -248,7 +286,17 @@ func TestLimitIPv6Upload620(t *testing.T) {
 			t.Fatalf("%s: IPv6 upload disagrees with accepted rule", phase)
 		}
 	}
-	apply("rule_clear")
+	// 从双向切换到仅下行，原生路径仍需读回 /128，且不应残留 IFB 限制。
+	apply("rule_set", true)
+	read(ifb.Index, true)
+	start, initial := read(wlan.Index, false)
+	rate := transfer("down_only")
+	end, final := read(wlan.Index, false)
+	t.Logf("IPV6_AP down_only matches=%d/%d bytes=%d/%d", initial, final, start, end)
+	if initial != 1 || final != 1 || end < start+ipv6LabSize || rate < 1.4 || rate > 2.3 {
+		t.Fatal("IPv6 download did not match the accepted rule")
+	}
+	apply("rule_clear", false)
 	read(ifb.Index, true)
 	read(wlan.Index, true)
 	if transfer("cleared") <= 2.5 {

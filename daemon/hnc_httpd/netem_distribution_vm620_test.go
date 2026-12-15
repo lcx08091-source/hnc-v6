@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // 只从 TestHTTPTCKernel 的专用来宾进入。分别核对下行、上行计数，
@@ -53,6 +54,9 @@ func labNetemDistribution620(t *testing.T, ctx context.Context, act func(string,
 		for _, line := range strings.Split(raw, "\n") {
 			if strings.HasPrefix(line, "qdisc ") {
 				found = strings.HasPrefix(line, "qdisc netem ") && strings.Contains(line, "parent 1:5 ") && strings.Contains(line, "12.5%")
+				if found {
+					t.Logf("%s %s", dev, line)
+				}
 			} else if found {
 				if _, value, ok := strings.Cut(line, "(dropped "); ok {
 					var d int
@@ -76,6 +80,19 @@ func labNetemDistribution620(t *testing.T, ctx context.Context, act func(string,
 	}
 	base := fixed("baseline", 40)[20]
 	act("delay_set", "delay_ms", "120", "jitter_ms", "20", "loss_pct", "0")
+	for _, dev := range []string{"wlan2", "ifb0"} {
+		raw := command("tc", "qdisc", "show", "dev", dev)
+		var handle string
+		for _, line := range strings.Split(raw, "\n") {
+			if strings.HasPrefix(line, "qdisc netem ") && strings.Contains(line, "parent 1:5 ") {
+				t.Logf("%s %s", dev, line)
+				handle = strings.Fields(line)[2]
+			}
+		}
+		if handle == "" || !labDelayMatched(raw, handle, 20*time.Millisecond) {
+			t.Fatalf("unexpected 60ms/20ms leaf: %s", raw)
+		}
+	}
 	j := fixed("jitter", 150)
 	// 看中位数和低分位。只有正向调度噪声不能使 120ms 固定延迟提前到达。
 	if m := j[75] - base; m < 90 || m > 155 || j[15] >= 115 || j[135]-j[15] < 20 {

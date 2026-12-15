@@ -258,6 +258,10 @@ func labClassBytes(t *testing.T, ctx context.Context, minor string) uint64 {
 // AOSP tc 显示 60.0ms 15.0ms，较新的 iproute2 显示 60ms 15ms。
 // 只接受该方向的目标设备叶子。其它类的延迟不能充当补偿成功的证据。
 func labDelayRestored(raw, handle string) bool {
+	return labDelayMatched(raw, handle, 15*time.Millisecond)
+}
+
+func labDelayMatched(raw, handle string, jitter time.Duration) bool {
 	found := false
 	for _, line := range strings.Split(raw, "\n") {
 		fields := strings.Fields(line)
@@ -287,7 +291,7 @@ func labDelayRestored(raw, handle string) bool {
 				}
 				d, de := time.ParseDuration(fields[i+1])
 				j, je := time.ParseDuration(fields[i+2])
-				if de != nil || je != nil || d != 60*time.Millisecond || j != 15*time.Millisecond {
+				if de != nil || je != nil || d != 60*time.Millisecond || j != jitter {
 					return false
 				}
 				delay = true
@@ -330,6 +334,31 @@ func TestHTTPTCKernel(t *testing.T) {
 		t.Fatal("invalid lab", dir)
 	}
 	writeFileT(t, filepath.Join(dir, "run", "local_admin.secret"), testAdminHexSecret+"\n")
+	// 在隔离来宾保留真实持锁者变更，区分并行任务争用和未成功释放。仅记录操作名。
+	done := make(chan struct{})
+	stop := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(100 * time.Millisecond)
+		defer tick.Stop()
+		last := ""
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				b, _ := os.ReadFile(filepath.Join(dir, "run/tc_action.lock/owner"))
+				if owner := string(b); owner != last {
+					fields := strings.Fields(owner)
+					if len(fields) > 1 {
+						t.Logf("queue owner %s at %v", fields[1], time.Now().UTC())
+					}
+					last = owner
+				}
+			}
+		}
+	}()
+	defer func() { close(stop); <-done }()
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 	peer := exec.CommandContext(ctx, "ip", "netns", "exec", "peer", "/lab.test", "-test.run", "^TestHTTPTCPeer$", "-test.timeout", "6m")

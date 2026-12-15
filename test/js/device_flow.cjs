@@ -13,7 +13,7 @@ async function check(page, preview) {
   const base = 'http://hnc.invalid';
   const issues = [], posts = [];
   const ok = { ok: true, status: 'applied', steps: { down: 'applied', up: 'applied' } };
-  let answer = () => ok, devicesReply, flowReply, firewallReply;
+  let answer = () => ok, devicesReply, flowReply, firewallReply, deviceReads = 0;
   const cuts = [];
   page.setDefaultTimeout(8000);
   page.on('pageerror', e => issues.push(String(e)));
@@ -25,6 +25,7 @@ async function check(page, preview) {
       return route.fulfill({ json: firewallReply });
     }
     if (req.url() === base + '/api/devices' && devicesReply) {
+      deviceReads++;
       assert.equal(req.method(), 'GET');
       return route.fulfill({ json: devicesReply });
     }
@@ -213,6 +214,51 @@ async function check(page, preview) {
   const partial = { ok: true, status: 'partial', steps: { down: 'applied', up: 'unsupported' } };
   const pending = { ok: true, status: 'partial', steps: { down: 'pending', up: 'unsupported' } };
   const busy = { http: 409, ok: false, status: 'failed', error: 'tc_busy', detail: '队列正忙' };
+  // SQM 保留且限速刚撤销时，下一次弱网设置可能因 TC 锁冲突返回 409。
+  // 使用实际的设备读取路径，确认不自动重发，也不把刷新当作写入成功。
+  await setup({ dev: { sqm: true } }); await open(); await delayInputs();
+  await page.evaluate(() => {
+    window.busySavedReq = req;
+    window.busySavedLoad = loadDevices;
+    window.loadDevices = testLoadDevices;
+    window.req = function (method, url, data, options) {
+      if (url === '/api/devices') return fetchReq(method, url, data, options);
+      return busySavedReq(...arguments);
+    };
+  });
+  const activeRows = devs.map(d => ({ mac: d.mac, hostname: d.name, online: true, sqm_enabled: true }));
+  devicesReply = { devices_available: true, rules_available: true, devices: activeRows };
+  const weakFields = ['delay', 'jitter', 'loss'];
+  const weakDraft = ['40', '9', '1.25'];
+  for (const [i, name] of weakFields.entries()) await field(name).fill(weakDraft[i]);
+  answer = () => busy;
+  await action('apply-delay');
+  const [busyText, busyTone] = await finish();
+  assert.equal(busyTone, 'err');
+  assert.match(busyText, /队列正忙/);
+  assert.deepEqual(posts, [{ action: 'delay_set', params: {
+    mac: devs[0].mac, delay_ms: '40', jitter_ms: '9', loss_pct: '1.25'
+  } }]);
+  assert.equal(deviceReads, 1);
+  assert.deepEqual(await Promise.all(weakFields.map(name => field(name).inputValue())), weakDraft);
+  assert.equal(await page.evaluate(() => testUndo), null);
+  assert.equal(await page.evaluate(() => api.syncBusy), '');
+  assert.equal(await card(0).locator('[data-act="apply-delay"]').isEnabled(), true);
+
+  await setup({ batch: true, dev: { sqm: true, hasDelay: true, delay: 40 } });
+  devicesReply.devices = [{ ...activeRows[0], delay_enabled: true, delay_ms: 40 }, activeRows[1]];
+  answer = q => q.params.mac === devs[0].mac ? busy : ok;
+  await tap(page.locator('[data-act="b-cdelay"]')); await tap(page.locator('#cf-ok'));
+  const [mixText, mixTone] = await finish();
+  assert.equal(mixTone, 'warn');
+  assert.match(mixText, /清除弱网 1\/2 台完成.*1 台失败/);
+  assert.deepEqual(posts, devs.map(d => ({ action: 'delay_clear', params: { mac: d.mac } })));
+  assert.equal(deviceReads, 2);
+  assert.deepEqual(await page.evaluate(() => testDevices.map(d => devBy(d.mac).delay)), [40, 0]);
+  await page.evaluate(() => { window.req = busySavedReq; window.loadDevices = busySavedLoad; });
+  devicesReply = undefined;
+  console.log('PASS 弱网 409 保留草稿、仅刷新一次且无撤销，批量只计算完成的设备');
+
   await setup(); await open(); await delayInputs(); await field('jitter').fill('25');
   answer = () => partial;
   await action('apply-delay');
