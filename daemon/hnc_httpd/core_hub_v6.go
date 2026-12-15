@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -2012,17 +2013,63 @@ func classifyBenignShmFallback(err error) (reason string, benign bool, recordDia
 	}
 }
 
-// 当前名单的主地址优先（例如实时观测只见到 IPv6）。旧行恢复在线时，
-// 地址和时间必须来自同一次观测，避免给已转让的旧 IP 续期。仅修改响应副本。
-func mergeLiveDeviceAddress(dm map[string]any, ip string, seen, now int64) {
-	current := strings.TrimSpace(asString(dm["ip"]))
-	valid := isDeviceEntryOnline(dm, current, now, false)
-	if !valid || current == "" || current == "-" {
-		dm["ip"] = ip
+type liveDeviceAddress struct {
+	ip   string
+	seen int64
+}
+
+// 按 MAC 索引本次响应的副本，替代逐个客户端遍历名单。只用同一批有效观测
+// 判断换主，避免先处理 A 还是 B 改变结果。SHM 的活跃槽位可恢复明确离线的设备。
+func mergeLiveDeviceAddresses(devMap map[string]any, live map[string]liveDeviceAddress, now int64, shared bool) map[string]any {
+	if len(live) == 0 {
+		return devMap
 	}
-	if prev, _ := toInt64(dm["last_seen"]); !valid || seen > prev {
-		dm["last_seen"] = float64(seen)
+	copied := make(map[string]any, len(devMap)+len(live))
+	rows := make(map[string]map[string]any, len(devMap))
+	for key, raw := range devMap {
+		row, ok := raw.(map[string]any)
+		if !ok || row == nil {
+			copied[key] = raw
+			continue
+		}
+		dm := maps.Clone(row)
+		copied[key] = dm
+		mac := strings.ToLower(strings.TrimSpace(key))
+		rows[mac] = dm
+		if !shared && dm["online"] == false {
+			delete(live, mac)
+		}
 	}
+	owners := make(map[string]string, len(live))
+	for mac, obs := range live {
+		if prev, ok := owners[obs.ip]; ok && prev != mac {
+			owners[obs.ip] = "" // 冲突观测不能证明换主
+		} else {
+			owners[obs.ip] = mac
+		}
+	}
+	for mac, obs := range live {
+		dm := rows[mac]
+		if dm == nil {
+			copied[mac] = map[string]any{"mac": mac, "ip": obs.ip, "last_seen": float64(obs.seen)}
+			continue
+		}
+		current := strings.TrimSpace(asString(dm["ip"]))
+		prev, _ := toInt64(dm["last_seen"])
+		valid := isDeviceEntryOnline(dm, current, now, false)
+		// 新鲜主地址优先，例如设备只产生了一次 IPv6 流量。只有旧地址
+		// 已明确转给另一台设备、且自己有确定的新地址时才打破这个优先级。
+		other := owners[current]
+		moved := other != "" && other != mac && live[other].seen >= prev &&
+			obs.ip != "-" && owners[obs.ip] == mac
+		if !valid || current == "" || current == "-" || moved {
+			dm["ip"] = obs.ip
+		}
+		if !valid || obs.seen > prev {
+			dm["last_seen"] = float64(obs.seen)
+		}
+	}
+	return copied
 }
 
 // mergeDpiStateFallbackDevices 在 shm_vector.bin 处于 json_fallback 阶段时,
@@ -2037,19 +2084,7 @@ func mergeDpiStateFallbackDevices(devMap map[string]any, dpiRaw any, nowUnix int
 		return devMap
 	}
 
-	copied := make(map[string]any, len(devMap)+len(clients))
-	for k, v := range devMap {
-		if inner, ok := v.(map[string]any); ok {
-			cp := make(map[string]any, len(inner)+2)
-			for ik, iv := range inner {
-				cp[ik] = iv
-			}
-			copied[k] = cp
-		} else {
-			copied[k] = v
-		}
-	}
-
+	live := make(map[string]liveDeviceAddress, len(clients))
 	for _, cRaw := range clients {
 		cm, ok := cRaw.(map[string]any)
 		if !ok || cm == nil {
@@ -2076,29 +2111,11 @@ func mergeDpiStateFallbackDevices(devMap map[string]any, dpiRaw any, nowUnix int
 			continue
 		}
 
-		matchedKey := ""
-		for k := range copied {
-			if strings.EqualFold(strings.TrimSpace(k), mac) {
-				matchedKey = k
-				break
-			}
-		}
-		if matchedKey != "" {
-			if dm, ok := copied[matchedKey].(map[string]any); ok {
-				if dm["online"] == false {
-					continue
-				}
-				mergeLiveDeviceAddress(dm, bestIP, seenSec, nowUnix)
-			}
-		} else {
-			copied[mac] = map[string]any{
-				"mac":       mac,
-				"ip":        bestIP,
-				"last_seen": float64(seenSec),
-			}
+		if seenSec > live[mac].seen {
+			live[mac] = liveDeviceAddress{bestIP, seenSec}
 		}
 	}
-	return copied
+	return mergeLiveDeviceAddresses(devMap, live, nowUnix, false)
 }
 
 // readDpiShmSnapshotReadonly 无副作用只读获取当前 DPI SHM 活跃快照(若 CoreHub 已就绪则复用其 mmap 通道; 否则按需瞬时读取后立即释放 fd, 零驻留、零写盘)。
@@ -2212,18 +2229,7 @@ func (s *server) mergeLiveObservationsReadonly(devMap map[string]any, shmRes dpi
 		if len(shmRes.ByMAC) == 0 {
 			return devMap, shmOnline
 		}
-		copied := make(map[string]any, len(devMap)+len(shmRes.ByMAC))
-		for k, v := range devMap {
-			if inner, ok := v.(map[string]any); ok {
-				cp := make(map[string]any, len(inner)+2)
-				for ik, iv := range inner {
-					cp[ik] = iv
-				}
-				copied[k] = cp
-			} else {
-				copied[k] = v
-			}
-		}
+		live := make(map[string]liveDeviceAddress, len(shmRes.ByMAC))
 		nowSec := now.Unix()
 		for mac, obs := range shmRes.ByMAC {
 			macKey := strings.ToLower(strings.TrimSpace(mac))
@@ -2241,26 +2247,9 @@ func (s *server) mergeLiveObservationsReadonly(devMap map[string]any, shmRes dpi
 			if bestIP == "" {
 				bestIP = "-"
 			}
-			matchedKey := ""
-			for k := range copied {
-				if strings.EqualFold(strings.TrimSpace(k), macKey) {
-					matchedKey = k
-					break
-				}
-			}
-			if matchedKey != "" {
-				if dm, ok := copied[matchedKey].(map[string]any); ok {
-					mergeLiveDeviceAddress(dm, bestIP, nowSec, nowSec)
-				}
-			} else {
-				copied[macKey] = map[string]any{
-					"mac":       macKey,
-					"ip":        bestIP,
-					"last_seen": float64(nowSec),
-				}
-			}
+			live[macKey] = liveDeviceAddress{bestIP, nowSec}
 		}
-		return copied, shmOnline
+		return mergeLiveDeviceAddresses(devMap, live, nowSec, true), shmOnline
 	}
 	if s != nil && s.jsonCache != nil && s.hncDir != "" {
 		path := filepath.Join(s.hncDir, "run", "dpi_state.json")
