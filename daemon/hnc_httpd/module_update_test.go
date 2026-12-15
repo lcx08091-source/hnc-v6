@@ -156,7 +156,8 @@ func TestModuleUpdateReadback(t *testing.T) {
 	rc3 := strings.NewReplacer("v6.2.0-rc.1", "v6.2.0-rc.3", "6019301", "6019303", "v6_2_0-rc_1", "v6_2_0-rc_3").Replace(dev)
 	rc4 := strings.NewReplacer("v6.2.0-rc.1", "v6.2.0-rc.4", "6019301", "6019304", "v6_2_0-rc_1", "v6_2_0-rc_4").Replace(dev)
 	rc5 := strings.NewReplacer("v6.2.0-rc.1", "v6.2.0-rc.5", "6019301", "6019305", "v6_2_0-rc_1", "v6_2_0-rc_5").Replace(dev)
-	for tag, filename := range map[string]string{"v6.2.0-rc.4": "HNC-v6_2_0-rc_4", "v6.2.0-rc.5": "HNC-v6_2_0-rc_5"} {
+	final := strings.NewReplacer("v6.1.1", "v6.2.0", "6010001", "6020000", "v6_1_1", "v6_2_0").Replace(stable)
+	for tag, filename := range map[string]string{"v6.2.0": "HNC-v6_2_0", "v6.2.0-rc.4": "HNC-v6_2_0-rc_4", "v6.2.0-rc.5": "HNC-v6_2_0-rc_5"} {
 		for arch, suffix := range map[string]string{"arm": "armv7", "arm64": "arm64"} {
 			got := (moduleManifest{Version: tag}).packageURL(arch)
 			if got != hncReleases+"download/"+tag+"/"+filename+"-"+suffix+".zip" {
@@ -170,6 +171,20 @@ func TestModuleUpdateReadback(t *testing.T) {
 		current, tag  string
 		code, remote  int
 	}{
+		{"stable", final, 200, "v6.1.1", "v6.2.0", 6010001, 6020000},
+		{"stable", final, 200, "v6.2.0-rc.1", "v6.2.0", 6019301, 6020000},
+		{"stable", final, 200, "v6.2.0-rc.2", "v6.2.0", 6019302, 6020000},
+		{"stable", final, 200, "v6.2.0-rc.3", "v6.2.0", 6019303, 6020000},
+		{"stable", final, 200, "v6.2.0-rc.4", "v6.2.0", 6019304, 6020000},
+		{"stable", final, 200, "v6.2.0-rc.5", "v6.2.0", 6019305, 6020000},
+		{"stable", final, 200, "v6.2.0", "v6.2.0", 6020000, 6020000},
+		{"dev", final, 200, "v6.1.1", "v6.2.0", 6010001, 6020000},
+		{"dev", final, 200, "v6.2.0-rc.1", "v6.2.0", 6019301, 6020000},
+		{"dev", final, 200, "v6.2.0-rc.2", "v6.2.0", 6019302, 6020000},
+		{"dev", final, 200, "v6.2.0-rc.3", "v6.2.0", 6019303, 6020000},
+		{"dev", final, 200, "v6.2.0-rc.4", "v6.2.0", 6019304, 6020000},
+		{"dev", final, 200, "v6.2.0-rc.5", "v6.2.0", 6019305, 6020000},
+		{"dev", final, 200, "v6.2.0", "v6.2.0", 6020000, 6020000},
 		{"dev", dev, 200, "v6.1.1", "v6.2.0-rc.1", 6010001, 6019301},
 		{"dev", rc2, 200, "v6.1.1", "v6.2.0-rc.2", 6010001, 6019302},
 		{"dev", rc2, 200, "v6.2.0-rc.1", "v6.2.0-rc.2", 6019301, 6019302},
@@ -218,6 +233,8 @@ func TestModuleUpdateReadback(t *testing.T) {
 			version, versionCode = "v6.2.0-rc.4", "6019304"
 		} else if tc.code == 6019305 {
 			version, versionCode = "v6.2.0-rc.5", "6019305"
+		} else if tc.code == 6020000 {
+			version, versionCode = "v6.2.0", "6020000"
 		}
 		source := hncUpdateRaw + "main/update.json"
 		if tc.channel == "dev" {

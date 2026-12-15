@@ -2807,6 +2807,22 @@ cases['module-update-version-source'] = async function () {
     await answer(check(),{...stable,current:release.version,current_code:release.version_code,release_url:repo+'tag/'+stable.version});
     assert(/当前版本较新/.test(result()) && !el('#upd-result').button,release.version+' 检查稳定通道不得引导降级');
   }
+  for(const channel of ['dev','stable']){
+    choose(channel);
+    const final={channel,version:'v6.2.0',version_code:6020000,preview:false};
+    for(const from of [stable,dev,rc2,rc3,rc4,rc5]){
+      for(const abi of ['arm64','armv7']){
+        const url=repo+'download/v6.2.0/HNC-v6_2_0-'+abi+'.zip';
+        await answer(check(),{...final,current:from.version,current_code:from.version_code,download_url:url});
+        assert(result().includes('发现新版本 v6.2.0（正式版）'),from.version+' 应提示升级至正式版');
+        copied=null;
+        el('#upd-result').button.onclick();
+        assert(copied===url,channel+' 正式包链接必须匹配 '+abi);
+      }
+    }
+    await answer(check(),{...final,current:final.version,current_code:final.version_code});
+    assert(/已是最新版本/.test(result())&&!el('#upd-result').button,'已安装正式版时不可重复提示升级');
+  }
   const closed=check();
   close(); page.showModuleUpdate();
   const reopened=title();

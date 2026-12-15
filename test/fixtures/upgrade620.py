@@ -2,9 +2,9 @@
 """从仓库根运行 python3 -Bu ./test/fixtures/upgrade620.py /绝对路径/hnc_httpd。
 
 可在 hnc_httpd 后追加 Linux BusyBox 可执行文件路径，以其 timeout 复测。
-默认从 v6.1.1 升级。加 --from-rc1 至 --from-rc4 中的一个改用对应的发布提交。
-可组合 --via-rc1 至 --via-rc4，各自跟对应 Linux 助手路径，
-按发布顺序验证 v6.1.1 经指定候选到当前候选的连续升级与回退。
+默认从 v6.1.1 升级。加 --from-rc1 至 --from-rc5 中的一个改用对应的构建提交。
+可组合 --via-rc1 至 --via-rc5，各自跟对应 Linux 助手路径，
+按版本顺序验证 v6.1.1 经指定候选到当前版本的连续升级与回退。
 宿主 Linux 和 Python 3.12，需可读的原版提交和当前源码构建的 Linux hnc_httpd。
 在临时目录重放两版打包的相关文件、安装与引导脚本。老版及其他原生
 组件是不可工作的占位文件。只运行指定的 Linux httpd 离线命令。服务脚本只取
@@ -34,6 +34,8 @@ RC1 = ("45e4613181c15aa838dc2e71ff3b1177098ac57d", "6019301", "v6.2.0-rc.1")
 RC2 = ("4c64051f79d2c13220974aa1bd6b9b4624d61e0a", "6019302", "v6.2.0-rc.2")
 RC3 = ("9be65cfa8f960f2f0e045e74831a4184dfffeb93", "6019303", "v6.2.0-rc.3")
 RC4 = ("7c704a7d7fc4f39124396db951ca5be822986e0b", "6019304", "v6.2.0-rc.4")
+# RC5 仅作过手动构建，按最后的双架构审查包固定源码。
+RC5 = ("993a6aeb045cd1da916e338212d4c2e148bee802", "6019305", "v6.2.0-rc.5")
 HTTPD = Path("daemon/hnc_httpd/hnc_httpd")
 DEV = "https://raw.githubusercontent.com/lcx08091-source/hnc-v6/dev/update-dev.json"
 MAC = "02:00:00:00:00:11"
@@ -546,7 +548,7 @@ if __name__ == "__main__":
     parser.add_argument("httpd", type=Path)
     parser.add_argument("busybox", type=Path, nargs="?")
     history = parser.add_mutually_exclusive_group()
-    candidates = {"rc1": RC1, "rc2": RC2, "rc3": RC3, "rc4": RC4}
+    candidates = {"rc1": RC1, "rc2": RC2, "rc3": RC3, "rc4": RC4, "rc5": RC5}
     for name, rev in candidates.items():
         history.add_argument(f"--from-{name}", dest="source", action="store_const", const=rev,
                              help=f"从 {rev[2]} 的发布提交升级")

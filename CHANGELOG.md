@@ -14,6 +14,23 @@
 
 ---
 
+## [6.2.0] - 2026-12-15
+
+### v6.2.0 正式版
+
+- **限速**　改进 IPv4 和 IPv6 上下行限速、热点重开与设备换址后的恢复。手动限速与临时时段分开保存，撤销时恢复原设置。
+- **弱网与低延迟**　按方向核对延迟、抖动和丢包。仅下行生效、等待同步以及低延迟队列部分恢复时，页面分别提示。
+- **设备与统计**　改善设备重连和应用归属，区分零流量、暂无采样和采集失效。减少空闲巡检及重复请求。
+- **管理页面**　刷新时保留未提交的参数。改进浏览器重连、远程管理和升级失败后的配置恢复。
+
+升级前请备份配置和原安装包，关闭热点后安装并重启。稳定版和 Dev 均可直接升级，无需逐个安装候选版。
+
+已完成云端回归和隔离 Linux 网络测试。Android Root 真机验收尚未完成，热点硬件卸载、实际耗电和管理器兼容性仍需按机型确认。[兼容性说明](https://github.com/lcx08091-source/hnc-v6/blob/v6.2.0/COMPATIBILITY.md)
+
+### English
+
+Improved IPv4 and IPv6 rate limits, delay and packet loss simulation, device tracking and recovery after hotspot changes. The WebUI preserves edits and reports partial results. Back up your configuration and previous ZIP, turn off the hotspot, install and reboot. Android hardware compatibility and battery use still need on-device verification.
+
 ## [6.2.0-rc.5] - 2026-12-15
 
 ### Fixed
