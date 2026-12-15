@@ -25,18 +25,21 @@ func sessionCovers(session string, at int64) bool {
 	return err == nil && at >= id
 }
 
-// 服务端的全部实时 DPI 接口都要重新核验锁。锁失效时保留读数来源及独立的本机快照。
 func (s *server) observeDPI(raw any, now time.Time) map[string]any {
 	out := normalizeDPIState(s.simMergeDPIState(raw), now)
-	session := dpiSession(s.hncDir)
-	ready := sessionMatches(session, out["hotspot_session_ns"])
+	checkDPISession(s.hncDir, out)
+	return out
+}
+
+// 实时接口与自检均须核验锁。只修改归一化后的响应副本，保留独立的本机快照。
+func checkDPISession(root string, out map[string]any) {
+	ready := sessionMatches(dpiSession(root), out["hotspot_session_ns"])
 	out["hotspot_evidence_ready"] = ready
 	if !ready && out["mode"] == "ok" && (out["capture_status"] == "active" || out["capture_status"] == "waiting") {
 		out["capture_available"] = false
 		out["capture_status"] = "blind"
 		out["capture_reason"] = "热点采集会话尚未核实，等待恢复"
 	}
-	return out
 }
 
 // SHM 结构保持不变。用生产者已有的纳秒时间排除换代前发布但仍在短时有效窗口的旧帧。

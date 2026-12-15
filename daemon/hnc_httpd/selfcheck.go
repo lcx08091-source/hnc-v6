@@ -3201,6 +3201,9 @@ func scSectionIdent(c *scCtx) []scItem {
 	} else {
 		now := c.env.Now()
 		state := normalizeDPIState(st, now)
+		if c.isReal() {
+			checkDPISession(c.env.HNCDir, state)
+		}
 		sit.Value = asString(state["capture_reason"])
 		switch state["capture_status"] {
 		case "active":

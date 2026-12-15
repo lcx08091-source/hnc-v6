@@ -2012,6 +2012,19 @@ func classifyBenignShmFallback(err error) (reason string, benign bool, recordDia
 	}
 }
 
+// 当前名单的主地址优先（例如实时观测只见到 IPv6）。旧行恢复在线时，
+// 地址和时间必须来自同一次观测，避免给已转让的旧 IP 续期。仅修改响应副本。
+func mergeLiveDeviceAddress(dm map[string]any, ip string, seen, now int64) {
+	current := strings.TrimSpace(asString(dm["ip"]))
+	valid := isDeviceEntryOnline(dm, current, now, false)
+	if !valid || current == "" || current == "-" {
+		dm["ip"] = ip
+	}
+	if prev, _ := toInt64(dm["last_seen"]); !valid || seen > prev {
+		dm["last_seen"] = float64(seen)
+	}
+}
+
 // mergeDpiStateFallbackDevices 在 shm_vector.bin 处于 json_fallback 阶段时,
 // 纯内存融合 devices.json 与 run/dpi_state.json["clients"] 活跃客户端观测信息(零磁盘写入)。
 func mergeDpiStateFallbackDevices(devMap map[string]any, dpiRaw any, nowUnix int64) map[string]any {
@@ -2075,13 +2088,7 @@ func mergeDpiStateFallbackDevices(devMap map[string]any, dpiRaw any, nowUnix int
 				if dm["online"] == false {
 					continue
 				}
-				if asString(dm["ip"]) == "" {
-					dm["ip"] = bestIP
-				}
-				prevSeen, _ := toInt64(dm["last_seen"])
-				if seenSec > prevSeen {
-					dm["last_seen"] = float64(seenSec)
-				}
+				mergeLiveDeviceAddress(dm, bestIP, seenSec, nowUnix)
 			}
 		} else {
 			copied[mac] = map[string]any{
@@ -2217,7 +2224,7 @@ func (s *server) mergeLiveObservationsReadonly(devMap map[string]any, shmRes dpi
 				copied[k] = v
 			}
 		}
-		nowSecF := float64(now.Unix())
+		nowSec := now.Unix()
 		for mac, obs := range shmRes.ByMAC {
 			macKey := strings.ToLower(strings.TrimSpace(mac))
 			if macKey == "" {
@@ -2227,9 +2234,12 @@ func (s *server) mergeLiveObservationsReadonly(devMap map[string]any, shmRes dpi
 			if bestIP == "" {
 				bestIP = obs.IPv6
 			}
-			liveSlot := (obs.Flags&shm.FlagOnline) != 0 || obs.ActiveFlows > 0
-			if liveSlot {
-				shmOnline[macKey] = true
+			if obs.Flags&shm.FlagOnline == 0 && obs.ActiveFlows == 0 {
+				continue
+			}
+			shmOnline[macKey] = true
+			if bestIP == "" {
+				bestIP = "-"
 			}
 			matchedKey := ""
 			for k := range copied {
@@ -2240,23 +2250,13 @@ func (s *server) mergeLiveObservationsReadonly(devMap map[string]any, shmRes dpi
 			}
 			if matchedKey != "" {
 				if dm, ok := copied[matchedKey].(map[string]any); ok {
-					curIP := strings.TrimSpace(asString(dm["ip"]))
-					if (curIP == "" || curIP == "-") && bestIP != "" {
-						dm["ip"] = bestIP
-					}
-					if liveSlot {
-						dm["last_seen"] = nowSecF
-					}
+					mergeLiveDeviceAddress(dm, bestIP, nowSec, nowSec)
 				}
-			} else if liveSlot {
-				initIP := bestIP
-				if initIP == "" {
-					initIP = "-"
-				}
+			} else {
 				copied[macKey] = map[string]any{
 					"mac":       macKey,
-					"ip":        initIP,
-					"last_seen": nowSecF,
+					"ip":        bestIP,
+					"last_seen": float64(nowSec),
 				}
 			}
 		}
