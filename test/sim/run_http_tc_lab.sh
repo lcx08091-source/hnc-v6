@@ -90,6 +90,13 @@ done
 export HNC_HTTP_LAB=1
 case "${HNC_EXPRESS_LAB:-}" in
     '') /lab.test -test.v -test.run '^TestHTTPTCKernel$' -test.timeout 7m ;;
+    distribution)
+        /lab.test -test.v -test.run '^TestHTTPTCKernel$' -test.timeout 7m | tee /tmp/distribution.log
+        grep -q '^--- PASS: TestHTTPTCKernel (' /tmp/distribution.log
+        grep -q 'loss down=' /tmp/distribution.log
+        sh "$HNC_DIR/bin/iptables_manager.sh" cleanup wlan2
+        sh "$HNC_DIR/bin/iptables_manager.sh" cleanup wlan2
+        ;;
     ipv6)
         # 仅修改本次来宾 tmpfs 的副本。首次异步补装与独立写者争用，不能依赖它完成上行。
         ip -6 neigh replace 2001:db8:1::5 lladdr 02:5a:00:00:00:05 nud permanent dev wlan2

@@ -400,6 +400,13 @@ func TestHTTPTCKernel(t *testing.T) {
 		writeFileT(t, filepath.Join(dir, "data", "devices.json"), raw)
 	}
 	const live = `{"02:5a:00:00:00:05":{"mac":"02:5a:00:00:00:05","ip":"192.168.43.5","iface":"wlan2","online":true}}`
+	if os.Getenv("HNC_EXPRESS_LAB") == "distribution" {
+		labNetemDistribution620(t, ctx, func(action string, pairs ...string) actionResp {
+			refreshDevices(live)
+			return act(action, pairs...)
+		})
+		return
+	}
 	restore := func(count int) {
 		t.Helper()
 		var res struct {
