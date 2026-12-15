@@ -23,7 +23,7 @@ func limitV6Grace(dir, iface, mac string, idx, ifb, mid int, live []string, occu
 
 func limitV6GraceAt(dir, iface, mac string, idx, ifb, mid int, live []string, occupied map[string]bool, now int64) ([]string, error) {
 	mac = strings.ToLower(mac)
-	if dir == "" || !macRE.MatchString(mac) || !isValidHotspotIfaceName(iface) || mid < 1 || mid > 99 || idx <= 0 || ifb <= 0 || idx == ifb {
+	if dir == "" || !macRE.MatchString(mac) || !isValidHotspotIfaceName(iface) || mid < 1 || mid > 99 || idx <= 0 || ifb < 0 || idx == ifb {
 		return nil, errors.New("IPv6 宽限快照归属无效")
 	}
 	grace, err := strconv.ParseUint(cmp.Or(os.Getenv("HNC_V6_GRACE"), "300"), 10, 63)
@@ -78,7 +78,9 @@ func limitV6GraceAt(dir, iface, mac string, idx, ifb, mid int, live []string, oc
 	// 历史无索引快照和任一方向换代的快照都不能授权补回旧 /128。
 	both := fmt.Sprintf("#hnc_v6 iface=%s mark=%d ing=1 ifindex=%d ifbindex=%d", iface, mid, idx, ifb)
 	up := fmt.Sprintf("#hnc_v6 iface=%s mark=%d ing=1 ifindex=0 ifbindex=%d apindex=%d", iface, mid, ifb, idx)
-	if header != both && header != up {
+	// 纯下行快照没有该设备的 IFB 类。只接受同代热点口及明确的零上行索引。
+	down := fmt.Sprintf("#hnc_v6 iface=%s mark=%d ing=0 ifindex=%d ifbindex=0", iface, mid, idx)
+	if header != down && (ifb == 0 || header != both && header != up) {
 		return out, nil
 	}
 

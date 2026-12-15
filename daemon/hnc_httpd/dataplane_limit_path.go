@@ -109,6 +109,8 @@ func limitClassReadback(idx int, minor uint16, want uint64, shared bool) error {
 	return nil
 }
 
+var errLimitDownReadback = errors.New("下行读回不一致")
+
 // 下行和上行共用同一份判定。目标为零也需要读回，确认旧限速已消失。
 // IFB 与 police 不得同时约束一个设备，包括从 police 升级回 IFB 的情况。
 func checkLimitQueues(dir, iface, mac, ip string, mid, idx, ifb int, dn, up uint64, sharedDn, sharedUp bool) error {
@@ -120,7 +122,12 @@ func checkLimitQueues(dir, iface, mac, ip string, mid, idx, ifb int, dn, up uint
 		return errors.New("热点接口已变化")
 	}
 	if err := limitClassReadback(idx, minor, dn, sharedDn); err != nil {
-		return fmt.Errorf("下行读回不一致: %w", err)
+		return fmt.Errorf("%w: %w", errLimitDownReadback, err)
+	}
+	if dn > 0 && (ifb <= 0 || up == 0 && !sharedUp) {
+		if err := verifyLimitDownV6(dir, iface, mac, ip, idx, ifb, mid); err != nil {
+			return fmt.Errorf("%w: %w", errLimitDownReadback, err)
+		}
 	}
 	if current, _ := nlResolveIfaceIndexFn("ifb0"); current != ifb {
 		return errors.New("上行接口已变化")

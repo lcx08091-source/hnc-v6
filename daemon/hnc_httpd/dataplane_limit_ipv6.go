@@ -22,7 +22,7 @@ var (
 var limitV6CandidatesFn = dumpIPv6Candidates
 
 func limitLiveV6(dir, iface, mac string, idx, ifb, mid int) ([]string, bool, error) {
-	if idx <= 0 || ifb <= 0 || !isValidHotspotIfaceName(iface) || !macRE.MatchString(mac) {
+	if idx <= 0 || ifb < 0 || !isValidHotspotIfaceName(iface) || !macRE.MatchString(mac) {
 		return nil, false, errors.New("未确认 IPv6 接口或设备")
 	}
 	if current, err := nlResolveIfaceIndexFn(iface); err != nil || current != idx {
@@ -108,20 +108,18 @@ func syncLimitDeviceV6(dir string, idx, mid int, want []string, up bool, guard f
 	return err
 }
 
-type limitIFBV6Plan struct {
-	dir, iface, mac                    string
-	idx, ifb, mid                      int
-	before, want                       []string
-	needed, restore                    bool
-	down, previousDown, hasDownFilters bool
+type limitV6Plan struct {
+	dir, iface, mac            string
+	idx, ifb, mid              int
+	beforeUp, beforeDown, want []string
+	up, previousUp             bool
+	down, previousDown         bool
 }
 
-func (p *limitIFBV6Plan) prepare(ip string, needed, existed bool) error {
-	if p.ifb <= 0 || (!needed && !existed) {
-		return nil
-	}
-	p.needed, p.restore = needed, existed
-	if needed {
+// 下行依赖热点口，只有 IFB 上行依赖入口重定向。即使上行关闭、
+// 降级或由 police 处理，下行仍须独立核验当前地址与撤销前的基线。
+func (p *limitV6Plan) prepare(ip string) error {
+	if p.up || p.down {
 		var err error
 		var active bool
 		p.want, active, err = limitLiveV6(p.dir, p.iface, p.mac, p.idx, p.ifb, p.mid)
@@ -129,23 +127,25 @@ func (p *limitIFBV6Plan) prepare(ip string, needed, existed bool) error {
 			return err
 		}
 		if ip == "" && !active {
-			return errors.New("未确认设备上行源地址")
+			return errors.New("未确认设备地址")
 		}
+	}
+	if p.up {
 		if err := limitIFBReady(p.idx, p.ifb, len(p.want) > 0); err != nil {
 			return err
 		}
 	}
-	if existed || len(p.want) > 0 {
+	if p.previousUp || p.up && len(p.want) > 0 {
 		before, err := readLimitDeviceV6(p.ifb, p.mid, p.want, true)
 		if err != nil {
 			return err
 		}
-		if !existed && len(before) > 0 {
+		if !p.previousUp && len(before) > 0 {
 			return errors.New("未确认旧 IPv6 分类器的设备类")
 		}
-		p.before = before
+		p.beforeUp = before
 	}
-	if (needed && p.down) || (existed && p.previousDown) {
+	if p.previousDown || p.down && len(p.want) > 0 {
 		dn, err := readLimitDeviceV6(p.idx, p.mid, p.want, false)
 		if err != nil {
 			return err
@@ -153,22 +153,20 @@ func (p *limitIFBV6Plan) prepare(ip string, needed, existed bool) error {
 		if !p.previousDown && len(dn) > 0 {
 			return errors.New("未确认旧 IPv6 下行分类器的设备类")
 		}
-		p.hasDownFilters = len(dn) > 0
+		p.beforeDown = dn
 	}
 	return nil
 }
 
-func (p limitIFBV6Plan) apply(undo bool, guard func() error) error {
-	target, down := p.want, p.down
+func (p limitV6Plan) apply(undo bool, guard func() error) error {
+	target, up, down := p.want, p.up, p.down
 	if undo {
-		if !p.restore {
-			return nil
+		target, up, down = p.beforeUp, p.previousUp, p.previousDown
+		if !up {
+			target = p.beforeDown
 		}
-		target, down = p.before, p.previousDown
-	} else if !p.needed {
-		return nil
 	}
-	if len(p.before) == 0 && len(p.want) == 0 && !p.hasDownFilters {
+	if (!up && !down) || (len(p.beforeUp) == 0 && len(p.want) == 0 && len(p.beforeDown) == 0) {
 		return nil
 	}
 
@@ -181,7 +179,7 @@ func (p limitIFBV6Plan) apply(undo bool, guard func() error) error {
 		if err := guard(); err != nil {
 			return err
 		}
-		if !limitRootLive(p.dir, "ifb0", p.ifb) || !limitRootLive(p.dir, p.iface, p.idx) {
+		if !limitRootLive(p.dir, p.iface, p.idx) || up && !limitRootLive(p.dir, "ifb0", p.ifb) {
 			return errors.New("IPv6 设备类所属接口已变化")
 		}
 		return nil
@@ -196,9 +194,6 @@ func (p limitIFBV6Plan) apply(undo bool, guard func() error) error {
 	// 旧地址已经换主时不能重装。保留恢复记录交由完整对账处理。
 	if !slices.Equal(live, target) {
 		return errors.New("设备 IPv6 地址与待确认分类不一致")
-	}
-	if err := limitIFBReady(p.idx, p.ifb, len(target) > 0); err != nil {
-		return err
 	}
 	// 同一把锁内完成两个方向，不能让更新一个方向的回执早于另一个方向。
 	// 仅有上行类时无需假造下行类。
@@ -221,11 +216,41 @@ func (p limitIFBV6Plan) apply(undo bool, guard func() error) error {
 		}
 		return nil
 	}
-	if err := sync(p.ifb, true); err != nil {
-		return err
+	if up {
+		if err := limitIFBReady(p.idx, p.ifb, len(target) > 0); err != nil {
+			return err
+		}
+		if err := sync(p.ifb, true); err != nil {
+			return err
+		}
 	}
 	if down {
-		return sync(p.idx, false)
+		if err := sync(p.idx, false); err != nil {
+			return fmt.Errorf("%w: %w", errLimitDownReadback, err)
+		}
+	}
+	return nil
+}
+
+// 没有 IFB 上行类时也要在写后重新核对当前地址。初次采样时
+// 只有 IPv4 的设备可能刚刚取得 IPv6，纯 IPv6 设备则不能只剩宽限记录。
+func verifyLimitDownV6(dir, iface, mac, ipv4 string, idx, ifb, mid int) error {
+	if err := limitAddressCurrent(dir, iface, mac, ipv4); err != nil {
+		return err
+	}
+	ips, active, err := limitLiveV6(dir, iface, mac, idx, ifb, mid)
+	if err != nil {
+		return err
+	}
+	if ipv4 == "" && !active {
+		return errors.New("未确认设备下行目的地址")
+	}
+	got, err := readLimitDeviceV6(idx, mid, ips, false)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(got, ips) {
+		return errors.New("设备 IPv6 下行分类读回不一致")
 	}
 	return nil
 }
@@ -294,15 +319,18 @@ func limitAddressCurrent(dir, iface, mac, ipv4 string) error {
 
 // 删除可能在移除分类器后遇到仍被占用的类。此时类速率未变也必须核验匹配规则。
 // 只补回缺失且仍属于目标设备的源地址，遇到冲突、换代或证据缺失则保留恢复记录。
-func (p limitIFBV6Plan) verifyRollback(prev limitPrevKernel, guard func() error) error {
-	if prev.UpMode != limitUpModeIFB {
-		return nil
-	}
+func (p limitV6Plan) verifyRollback(prev limitPrevKernel, guard func() error) error {
 	want, rate := limitRestoreTarget(prev.UpExisted, prev.UpBps, prev.SharedUp)
-	if !want {
+	if prev.UpMode != limitUpModeIFB || !want {
+		if err := p.apply(true, guard); err != nil {
+			return err
+		}
+		if len(p.beforeDown) > 0 {
+			return verifyLimitDownV6(p.dir, p.iface, p.mac, prev.IP, p.idx, p.ifb, p.mid)
+		}
 		return nil
 	}
-	if err := p.apply(p.restore, guard); err != nil {
+	if err := p.apply(p.previousUp, guard); err != nil {
 		return err
 	}
 	verify := func() error { return verifyLimitIFBSources(p.dir, p.iface, p.mac, prev.IP, p.idx, p.ifb, p.mid) }
