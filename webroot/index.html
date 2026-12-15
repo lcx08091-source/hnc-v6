@@ -363,8 +363,12 @@
 }
 
 /* 8. Settings Page: Level Filter Bar & Collapsible Card Stack (.scard) */
-.set-top-bar{display:grid;gap:8px;margin-bottom:4px}
-.set-top-meta{display:flex;align-items:center;justify-content:space-between;padding:0 6px}
+.set-top-bar{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;margin-bottom:4px}
+.set-top-bar>*{min-width:0;max-width:100%}
+.set-top-bar .search input{width:0;text-overflow:ellipsis}
+.set-top-bar .seg button{min-width:0;white-space:normal;word-break:keep-all;height:auto;min-height:36px;line-height:1.22;padding:2px 4px}
+.set-top-meta{display:flex;align-items:center;justify-content:space-between;padding:0 6px;gap:8px}
+.set-top-meta .linkish{flex:none}
 .set-lv-sec{display:grid;gap:10px}
 .set-lv-hd{padding-top:10px!important;padding-bottom:2px!important;font-weight:650!important;letter-spacing:.2px}
 .scard-stack{display:grid;gap:11px}
@@ -413,6 +417,12 @@
 .scard-h small{font-size:11.5px;color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .scard>.fold .fold-in{padding-top:0!important;display:block}
 .scard>.fold .fold-in>div+div{margin-top:0}
+/* 快速编辑时，浏览器会把焦点滚入尚未展开的网格。先完成表单布局，避免按钮在触摸与 click 间滑动。 */
+#p-settings [data-foldkey="scard-alert"] .fold,
+#p-settings [data-foldkey="scard-alert"] .fold-in{transition:none!important}
+@media (prefers-reduced-motion:no-preference){
+  :root:not(.calm) #p-settings [data-foldkey="scard-alert"] .fold-in{transition:opacity .15s ease!important}
+}
 
 /* 9. iOS 27 Crystal Water-Droplet Switch (.toggle) */
 [data-glass="liquid"] .toggle{
@@ -633,12 +643,12 @@
 }
 
 /* 0. 顶栏品牌标识、SVG 设备图标尺寸与响应式分栏基座（清理旧过渡样式后保留必要布局契约） */
-[data-glass="liquid"] .header{height:calc(env(safe-area-inset-top,0px) + 62px);padding:calc(env(safe-area-inset-top,0px) + 9px) max(20px,calc((100vw - 1180px)/2)) 9px;gap:10px}
+[data-glass="liquid"] .header{height:calc(var(--hnc-safe-top) + 62px);padding:calc(var(--hnc-safe-top) + 9px) max(20px,calc((100vw - 1180px)/2)) 9px;gap:10px}
 [data-glass="liquid"] .brand{visibility:visible;display:flex;align-items:center;gap:9px}
 [data-glass="liquid"] .brand-title{font-size:20px;letter-spacing:-.6px;font-weight:750;color:var(--text-1);background:none;flex:none}
 [data-glass="liquid"] .brand-sub{font-size:8px;font-weight:550;line-height:1.5;letter-spacing:.6px;white-space:normal;max-width:82px;opacity:.8}
 [data-glass="liquid"] .htitle{bottom:20px;font-size:15px;letter-spacing:-.3px}
-[data-glass="liquid"] .page{padding:calc(env(safe-area-inset-top,0px) + 78px) 20px calc(148px + env(safe-area-inset-bottom,0px))}
+[data-glass="liquid"] .page{padding:calc(var(--hnc-safe-top) + 78px) 20px calc(148px + env(safe-area-inset-bottom,0px))}
 [data-glass="liquid"] .av,[data-glass="frosted"] .av{width:42px;height:42px;border-radius:14px;background:linear-gradient(145deg,rgba(255,255,255,.72),rgba(219,234,249,.38));box-shadow:inset 0 1px 0 rgba(255,255,255,.86),0 4px 10px -7px rgba(18,42,88,.18)}
 .av>svg{width:20px;height:20px;color:#1d6fd8;stroke-width:1.75}
 :root[data-theme="dark"] .av>svg{color:#60a5fa}
@@ -652,8 +662,8 @@
   [data-glass="liquid"] .header .brand-sub{max-width:none;font-size:9px;margin-left:4px}
 }
 @media (max-width:540px){
-  [data-glass="liquid"] .header{padding-left:18px;padding-right:18px;height:calc(env(safe-area-inset-top,0px) + 58px)}
-  [data-glass="liquid"] .page{padding-left:16px;padding-right:16px;padding-top:calc(env(safe-area-inset-top,0px) + 72px)}
+  [data-glass="liquid"] .header{padding-left:18px;padding-right:18px;height:calc(var(--hnc-safe-top) + 58px)}
+  [data-glass="liquid"] .page{padding-left:16px;padding-right:16px;padding-top:calc(var(--hnc-safe-top) + 72px)}
   [data-glass="liquid"] .av,[data-glass="frosted"] .av{width:42px;height:42px;border-radius:14px}
   .av>svg{width:20px;height:20px}
 }
@@ -2450,8 +2460,8 @@ html.has-wallpaper[data-glass] .tabbar::after{
 /* 壁纸态 #tabbar > .tabbar-bg 与顶层 .search / .seg / .qpill 统一由 8.6 与 10.6.4 双材质收口 */
 
 /* 7) 经典毛玻璃模式 (data-glass="frosted") 与极简默认壁纸态（补齐 .page 78/72px 顶距防撞顶栏） */
-:root[data-glass="frosted"] .header{height:calc(env(safe-area-inset-top,0px) + 62px);padding:calc(env(safe-area-inset-top,0px) + 9px) max(20px,calc((100vw - 1180px)/2)) 9px;gap:10px}
-:root[data-glass="frosted"] .page{padding-top:calc(env(safe-area-inset-top,0px) + 78px)}
+:root[data-glass="frosted"] .header{height:calc(var(--hnc-safe-top) + 62px);padding:calc(var(--hnc-safe-top) + 9px) max(20px,calc((100vw - 1180px)/2)) 9px;gap:10px}
+:root[data-glass="frosted"] .page{padding-top:calc(var(--hnc-safe-top) + 78px)}
 :root[data-glass="frosted"] .brand{visibility:visible;display:flex;align-items:center;gap:9px}
 :root[data-glass="frosted"] .brand-title{font-size:20px;letter-spacing:-.6px;font-weight:750;color:var(--text-1);background:none;flex:none}
 :root[data-glass="frosted"] .brand-sub{font-size:8px;font-weight:550;line-height:1.5;letter-spacing:.6px;white-space:normal;max-width:82px;opacity:.8}
@@ -2461,8 +2471,8 @@ html.has-wallpaper[data-glass] .tabbar::after{
 :root[data-glass="frosted"] .hero-div,:root[data-glass="frosted"] .ahero .stats>.hero-div{display:none}
 :root[data-glass="frosted"] .ahero .stats{grid-template-columns:repeat(4,minmax(0,1fr));gap:9px}
 @media (max-width:540px){
-  :root[data-glass="frosted"] .header{padding-left:18px;padding-right:18px;height:calc(env(safe-area-inset-top,0px) + 58px)}
-  :root[data-glass="frosted"] .page{padding-top:calc(env(safe-area-inset-top,0px) + 72px)}
+  :root[data-glass="frosted"] .header{padding-left:18px;padding-right:18px;height:calc(var(--hnc-safe-top) + 58px)}
+  :root[data-glass="frosted"] .page{padding-top:calc(var(--hnc-safe-top) + 72px)}
 }
 @media (max-width:440px){
   :root[data-glass="frosted"] .ahero .stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
@@ -4317,7 +4327,7 @@ html.has-wallpaper:not([data-style="cyber"]) .hbtn{
   font-family: var(--mono);
   color: var(--cy-accent, #38bdf8) !important;
 }
-#hnc-cy-scan { top: env(safe-area-inset-top, 0px); }
+#hnc-cy-scan { top: var(--hnc-safe-top); }
 
 /* ═══════════════════════════════════════════════════════════════════════════
    PART 10 · HNC v6.0.0 Master Frontend Architecture (A2UI Surface Token System)
