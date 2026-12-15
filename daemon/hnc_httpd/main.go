@@ -386,6 +386,9 @@ func main() {
 		}()
 	}
 
+	startLoop("usb_auto", srv.usbAutoLoop, true)
+	startLoop("hotspot_perf", srv.hotspotPerfLoop, true)
+	startLoop("radio_trial", srv.radioTrialLoop, true)
 	startLoop("tokens", srv.tokens.SaveLoop, true)
 	startLoop("rate_limiter_gc", srv.limiter.GCLoop, false)
 	startLoop("prune", srv.pruneLoop, false)

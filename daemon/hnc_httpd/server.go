@@ -52,6 +52,13 @@ type server struct {
 	notificationTestMu       sync.Mutex
 	notificationTestAt       time.Time
 	notificationTestSend     notify.Sender
+	usbAuto                  *usbAutoController
+	hotspotPerf              *hotspotPerfController
+	radioTrial               *radioTrialController
+	featureWriteMu           sync.Mutex
+	featureStatusHook        func(string) featureStatus
+	featureSetHook           func(string, bool) error
+	radioAPI                 radioAPIState
 
 	blackboxWakeOnce       sync.Once
 	blackboxWakeCh         chan struct{}
@@ -125,6 +132,9 @@ func newServer(hncDir string) *server {
 	s.limitCtl = newLimitCtl(hncDir, &s.actionMu)
 	s.autorate = newAutorateCtl(hncDir)
 	s.signalCtl = newSignalMonitor(hncDir)
+	s.usbAuto = newUSBAutoController(hncDir)
+	s.hotspotPerf = newHotspotPerfController(hncDir)
+	s.radioTrial = newRadioTrialController(hncDir)
 	ipOwnerConfigure(hncDir) // DPI v2: 离线 IP 归属库路径(ip_owner.go, 首次查询时懒加载)
 	v6ProvidersOnce.Do(registerDefaultV6VectorProviders)
 	return s
@@ -175,6 +185,10 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("/api/dpi_history", s.apiDPIHistory)
 	// rc30.5: alert log (unknown device detection)
 	mux.HandleFunc("/api/alert_config", s.apiAlertConfig)
+	mux.HandleFunc("/api/hotspot_features", s.apiHotspotFeatures)
+	mux.HandleFunc("/api/radio/assess", s.apiRadioAssess)
+	mux.HandleFunc("/api/radio/quality", s.apiRadioQuality)
+	mux.HandleFunc("/api/radio/preference", s.apiRadioPreference)
 	mux.HandleFunc("/api/notifications", s.apiNotifications)
 	mux.HandleFunc("/api/notifications/test", s.apiNotificationTest)
 	mux.HandleFunc("/api/online_hours", s.apiOnlineHours)
@@ -310,7 +324,7 @@ func (s *server) serveIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	index, err := s.readWebAsset("index.html")
 	if err == nil {
-		index = s.staticAssets.Index(index, webuiVersionedAssets, []string{"hyalite.js", "js/vector_v6.js", "js/settings_panel.js"}, s.readWebAsset)
+		index = s.staticAssets.Index(index, webuiVersionedAssets, []string{"hyalite.js", "js/vector_v6.js", "js/settings_panel.js", "js/radio.js"}, s.readWebAsset)
 		index.Serve(w, r, "index.html", "text/html; charset=utf-8", "private, no-cache")
 		return
 	}
@@ -356,7 +370,7 @@ var webrootDiskDir = "/data/adb/modules/hotspot_network_control/webroot/"
 var webuiAssets = []string{
 	"css/base.css", "css/apple.css", "css/liquid.css",
 	"js/core.js", "js/fx.js", "js/devices.js", "js/apps.js",
-	"js/stats.js", "js/settings.js", "js/settings_panel.js", "js/sheets.js", "js/vector_v6.js", "js/main.js",
+	"js/stats.js", "js/settings.js", "js/settings_panel.js", "js/sheets.js", "js/radio.js", "js/vector_v6.js", "js/main.js",
 }
 
 var webuiVersionedAssets = append([]string{"hyalite.js"}, webuiAssets...)

@@ -295,9 +295,9 @@ if [ "${mounted%%:*}" = tmpfs ]; then
         stop 1 "runtime still mounted or unmount not confirmed"
 fi
 safe_dir "$RUN" || stop 74 "unsafe runtime path after unmount"
-# 运行目录也可能是上次挂载前的普通目录。只移除已确认的临时凭据，
+# 运行目录也可能是上次挂载前的普通目录。只移除临时凭据和本机硬件授权，
 # 其余未知文件、活动锁及历史资料由原组件管理，绝不递归清空。
-for _file in "$RUN/local_admin.secret" "$RUN/pair_pending" "$DATA/hnc.paused"; do
+for _file in "$DATA/usb_enabled" "$DATA/perf_enabled" "$RUN/local_admin.secret" "$RUN/pair_pending" "$DATA/hnc.paused"; do
     safe_file "$_file" && rm -f "$_file" && [ ! -e "$_file" ] && [ ! -L "$_file" ] ||
         stop 1 "temporary state removal failed: $_file"
 done

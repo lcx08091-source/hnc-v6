@@ -366,16 +366,8 @@ func build4DSignalLabels(rsrp, sinr, rsrq int, hasSINR, hasRSRQ bool, alpha floa
 	if speedPct > 100 {
 		speedPct = 100
 	}
-	switch {
-	case speedPct >= 95:
-		speedTxt = "可跑满套餐峰值"
-	case speedPct >= 80:
-		speedTxt = "约发挥 " + strconv.Itoa(speedPct) + "% 潜力"
-	case speedPct >= 55:
-		speedTxt = "弱网保护上限 " + strconv.Itoa(speedPct) + "%"
-	default:
-		speedTxt = "保连接防断流 (" + strconv.Itoa(speedPct) + "%)"
-	}
+	// Compatibility fields expose the RF ceiling factor. It is not a speed test.
+	speedTxt = "仅供调速参考"
 
 	if isWifi {
 		switch {
@@ -440,13 +432,13 @@ func build4DSignalLabels(rsrp, sinr, rsrq int, hasSINR, hasRSRQ bool, alpha floa
 	} else {
 		switch {
 		case rsrq >= -10:
-			rsrqLbl = "基站空闲"
+			rsrqLbl = "优良"
 		case rsrq >= -14:
-			rsrqLbl = "负载正常"
+			rsrqLbl = "正常"
 		case rsrq >= -17:
-			rsrqLbl = "晚高峰偏忙"
+			rsrqLbl = "偏低"
 		default:
-			rsrqLbl = "基站拥塞"
+			rsrqLbl = "较差"
 		}
 	}
 	return rsrpLbl, sinrLbl, rsrqLbl, speedPct, speedTxt

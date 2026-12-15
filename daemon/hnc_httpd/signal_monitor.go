@@ -120,8 +120,8 @@ type hostSignalStatus struct {
 	WifiLinkMbps       int     `json:"wifi_link_mbps,omitempty"`      // Wi-Fi STA 协商速率
 	RSRPLabel          string  `json:"rsrp_label,omitempty"`          // 信号强度人话评级 ("极强"/"良好"/"一般"/"偏弱"/"极弱")
 	SINRLabel          string  `json:"sinr_label,omitempty"`          // 信号纯净度人话评级 ("极纯净"/"纯净"/"轻度干扰"/"嘈杂易跳Ping")
-	RSRQLabel          string  `json:"rsrq_label,omitempty"`          // 基站空闲度人话评级 ("基站空闲"/"负载正常"/"晚高峰偏忙"/"基站拥塞")
-	SpeedPotentialPct  int     `json:"speed_potential_pct,omitempty"` // 网速潜力百分比 (35..100)
+	RSRQLabel          string  `json:"rsrq_label,omitempty"`          // 参考信号接收质量，不能由 RSRQ 单独判断基站负载
+	SpeedPotentialPct  int     `json:"speed_potential_pct,omitempty"` // 射频上限系数百分比 (35..100)，非实测速率
 	SpeedPotentialText string  `json:"speed_potential_text,omitempty"`
 	Bars               int     `json:"bars"`              // 0..4
 	Quality            string  `json:"quality"`           // "excellent" | "good" | "fair" | "weak" | "critical" | "unknown"
@@ -156,6 +156,12 @@ type hostSignalStatus struct {
 	History             []SignalHistoryPoint       `json:"history,omitempty"`
 }
 
+// 历史只属于最后一次有效测量的来源。m.last 可能已经是一次失败的查询。
+type signalHistorySource struct {
+	mode, bssid string
+	slot, subID int
+}
+
 // signalMonitor 零阻塞异步信号监测器。
 // 铁律: 64 位原子字段置于结构体最开头(offset 0), 满足 32 位 ARMv7 原子对齐要求。
 type signalMonitor struct {
@@ -181,6 +187,7 @@ type signalMonitor struct {
 	lastAt      time.Time
 	lastForceAt time.Time
 	history     [sigHistoryCap]SignalHistoryPoint
+	histSource  signalHistorySource
 	histHead    int
 	histLen     int
 	handoverTs  []int64
@@ -465,35 +472,6 @@ func (m *signalMonitor) recordHistoryLocked(st *hostSignalStatus, curRTT float64
 	}
 	syncSignalPresenceFlags(st)
 
-	// 检测制式切换、双卡物理槽/订阅切换(Slot/SubID)或上游路由器切换(BSSIDTag): 一旦切换立即清空环形缓冲与切换记录, 根除假乒乓告警
-	if st.Mode == "cellular" || st.Mode == "wifi_sta" {
-		ctxSwitched := (m.last.Mode == "cellular" || m.last.Mode == "wifi_sta") && m.last.Mode != st.Mode
-		if !ctxSwitched && st.Mode == "cellular" && m.last.Mode == "cellular" {
-			if (st.Slot > 0 && m.last.Slot > 0 && st.Slot != m.last.Slot) ||
-				(st.SubID > 0 && m.last.SubID > 0 && st.SubID != m.last.SubID) {
-				ctxSwitched = true
-			}
-		}
-		if !ctxSwitched && st.Mode == "wifi_sta" && m.last.Mode == "wifi_sta" {
-			if st.BSSIDTag != "" && m.last.BSSIDTag != "" && st.BSSIDTag != m.last.BSSIDTag {
-				ctxSwitched = true
-			}
-		}
-		if !ctxSwitched && m.histLen > 0 {
-			lastIdx := (m.histHead - 1 + sigHistoryCap) % sigHistoryCap
-			prev := m.history[lastIdx]
-			if (st.Mode == "wifi_sta" && prev.RSRPdBm != 0) || (st.Mode == "cellular" && prev.WifiRSSIdBm != 0) {
-				ctxSwitched = true
-			}
-		}
-		if ctxSwitched {
-			m.history = [sigHistoryCap]SignalHistoryPoint{}
-			m.histHead = 0
-			m.histLen = 0
-			m.handoverTs = nil
-		}
-	}
-
 	if !st.Available {
 		return
 	}
@@ -502,6 +480,22 @@ func (m *signalMonitor) recordHistoryLocked(st *hostSignalStatus, curRTT float64
 		(st.Mode != "wifi_sta" && validRSRP(st.RSRPdBm))
 	if !hasValidLevel {
 		return
+	}
+
+	// 切卡、切换中继或有效样本丢失归属时，不能把上一条链路的
+	// 电平、PCI 或频段变化带入当前统计。暂时读不到样本则保留原归属。
+	src := signalHistorySource{mode: st.Mode}
+	switch st.Mode {
+	case "cellular":
+		src.slot, src.subID = st.Slot, st.SubID
+	case "wifi_sta":
+		src.bssid = st.BSSIDTag
+	}
+	if src != m.histSource {
+		m.history = [sigHistoryCap]SignalHistoryPoint{}
+		m.histHead, m.histLen = 0, 0
+		m.handoverTs = nil
+		m.histSource = src
 	}
 
 	// 蜂窝 PCI 或主频段跳变统计(近 300 秒滑窗, 且与上一采样点相邻间隔 <= 300s 才计切换, 排除长时间休眠后唤醒跨站)
@@ -886,7 +880,7 @@ func simSignalSnapshot(s *server) hostSignalStatus {
 		QualityCN:          "5G-A 极佳",
 		RFCeilingFactor:    1.0,
 		Diagnosis:          "ok",
-		DiagnosisCN:        "上游 5G-A 双载波 (n41+n28 · 130MHz) 满格低延迟，空口无拥塞",
+		DiagnosisCN:        "模拟信号样本（n41+n28 · 130MHz）",
 		UpdatedAt:          nowUnix,
 		HasSINR:            true,
 		HasRSRQ:            true,
@@ -1080,13 +1074,13 @@ func buildSignalInterferenceSources(st *hostSignalStatus, ar autorateStatus) []S
 		var coSum string
 		switch {
 		case coPct >= 75:
-			coSum = "邻区同频强串扰导致信噪比极低，易丢包跳Ping，建议移至靠窗开阔处"
+			coSum = "信噪比很低，建议在开阔处复测信号和延迟"
 		case coPct >= 50:
-			coSum = "周边基站同频与隔墙干扰明显，高阶调制受限，建议避开墙体遮挡"
+			coSum = "信噪比较低，可尝试避开墙体遮挡"
 		case coPct >= 25:
-			coSum = "存在轻度同频或隔墙环境底噪干扰，移至窗边可提升空口纯净度"
+			coSum = "信噪比一般，可比较不同位置的测量值"
 		default:
-			coSum = "主载波信噪比优良，同频串扰极低"
+			coSum = "信噪比较好"
 		}
 		sources[0] = SignalInterferenceSource{
 			ID:        "co_channel",
@@ -1110,7 +1104,7 @@ func buildSignalInterferenceSources(st *hostSignalStatus, ar autorateStatus) []S
 		}
 	}
 
-	// 2. cell_load: 基站扇区或无线信道负载 (仅依赖真实蜂窝 RSRQ 或真实 Wi-Fi 物理协商速率)
+	// 2. cell_load: 保留原 API 字段。实际观察到的是蜂窝 RSRQ 或 Wi-Fi 协商速率。
 	if st.Mode == "wifi_sta" {
 		if st.WifiLinkMbps > 0 {
 			var loadPct int
@@ -1133,7 +1127,7 @@ func buildSignalInterferenceSources(st *hostSignalStatus, ar autorateStatus) []S
 			}
 			sources[1] = SignalInterferenceSource{
 				ID:        "cell_load",
-				Name:      "基站信道负载",
+				Name:      "Wi-Fi 协商速率",
 				Available: true,
 				Pct:       loadPct,
 				Level:     loadLvl,
@@ -1143,7 +1137,7 @@ func buildSignalInterferenceSources(st *hostSignalStatus, ar autorateStatus) []S
 		} else {
 			sources[1] = SignalInterferenceSource{
 				ID:         "cell_load",
-				Name:       "基站信道负载",
+				Name:       "Wi-Fi 协商速率",
 				Available:  false,
 				ReasonCode: "metric_unavailable",
 				Pct:        0,
@@ -1170,17 +1164,17 @@ func buildSignalInterferenceSources(st *hostSignalStatus, ar autorateStatus) []S
 		var loadSum string
 		switch {
 		case loadPct >= 75:
-			loadSum = "当前基站扇区资源块重度拥塞，多用户密集争抢空口时隙"
+			loadSum = "接收质量较差，单凭 RSRQ 无法判断网络是否拥塞"
 		case loadPct >= 50:
-			loadSum = "基站扇区晚高峰负载偏忙，网速上限可能随并发波动"
+			loadSum = "接收质量偏低，可换个位置复测"
 		case loadPct >= 25:
-			loadSum = "基站存在日常共享负载，空口调度基本顺畅"
+			loadSum = "接收质量一般，建议结合延迟和丢包判断"
 		default:
-			loadSum = "基站扇区资源充裕，空口时隙空闲"
+			loadSum = "接收质量较好，实际速度还取决于网络负载"
 		}
 		sources[1] = SignalInterferenceSource{
 			ID:        "cell_load",
-			Name:      "基站信道负载",
+			Name:      "参考信号接收质量",
 			Available: true,
 			Pct:       loadPct,
 			Level:     loadLvl,
@@ -1190,13 +1184,13 @@ func buildSignalInterferenceSources(st *hostSignalStatus, ar autorateStatus) []S
 	} else {
 		sources[1] = SignalInterferenceSource{
 			ID:         "cell_load",
-			Name:       "基站信道负载",
+			Name:       "参考信号接收质量",
 			Available:  false,
 			ReasonCode: "metric_unavailable",
 			Pct:        0,
 			Level:      "unavailable",
 			Value:      "基带未上报",
-			Summary:    "当前基带未上报实时 RSRQ 接收质量，不作负载估算",
+			Summary:    "当前基带未上报 RSRQ，接收质量未知",
 		}
 	}
 
@@ -1252,13 +1246,13 @@ func buildSignalInterferenceSources(st *hostSignalStatus, ar autorateStatus) []S
 	if !hasMultiSample && fadeScore == 0 {
 		sources[2] = SignalInterferenceSource{
 			ID:         "multipath_fading",
-			Name:       "多径衰落与切换",
+			Name:       "电平与连接变化",
 			Available:  false,
 			ReasonCode: "metric_unavailable",
 			Pct:        0,
 			Level:      "unavailable",
 			Value:      "采样积累中",
-			Summary:    "需至少 2 次连续信号采样方可计算真实电平波动与乒乓切换",
+			Summary:    "至少需要两次连续采样才能比较电平与连接参数",
 		}
 	} else {
 		mpPct := jitterScore
@@ -1272,23 +1266,23 @@ func buildSignalInterferenceSources(st *hostSignalStatus, ar autorateStatus) []S
 		mpLvl, _ := interferenceLevelFromPct(mpPct)
 		var mpVal, mpSum string
 		if st.Mode == "cellular" {
-			mpVal = "波动 " + strconv.Itoa(st.JitterdB) + " dB · 切换 " + strconv.Itoa(st.HandoverCount) + " 次/5m"
+			mpVal = "波动 " + strconv.Itoa(st.JitterdB) + " dB · 参数变化 " + strconv.Itoa(st.HandoverCount) + " 次/5m"
 		} else {
 			mpVal = "波动 " + strconv.Itoa(st.JitterdB) + " dB"
 		}
 		switch {
 		case st.Mode == "cellular" && st.HandoverCount >= 3:
-			mpSum = "近 5 分钟发生 " + strconv.Itoa(st.HandoverCount) + " 次基站/频段乒乓切换，建议固定手机位置避免跨区摇摆"
+			mpSum = "近 5 分钟发生 " + strconv.Itoa(st.HandoverCount) + " 次 PCI 或主频段变化，建议固定手机位置再测"
 		case st.JitterdB >= 10:
-			mpSum = "信号电平起伏达 " + strconv.Itoa(st.JitterdB) + " dB，存在遮挡反射或移动多径衰落"
+			mpSum = "信号电平起伏达 " + strconv.Itoa(st.JitterdB) + " dB，可尝试固定位置或避开遮挡再测"
 		case mpPct >= 25:
-			mpSum = "存在墙体遮挡衰减或轻微多径波动，靠近窗边摆放更稳"
+			mpSum = "建议换到靠窗位置，对比接收电平及波动"
 		default:
-			mpSum = "驻留小区稳定，电平曲线平滑无乒乓切换"
+			mpSum = "近期样本的电平波动较小"
 		}
 		sources[2] = SignalInterferenceSource{
 			ID:        "multipath_fading",
-			Name:      "多径衰落与切换",
+			Name:      "电平与连接变化",
 			Available: true,
 			Pct:       mpPct,
 			Level:     mpLvl,
@@ -1459,55 +1453,55 @@ func enrichSignalDiagnosis(st *hostSignalStatus, s *server) {
 	switch {
 	case weakRF && bloated:
 		st.Diagnosis = "rf_weak"
-		st.DiagnosisCN = "热点机处于弱信号边缘区且空口排队膨胀，智能带宽已联动收紧上限稳住延迟"
+		st.DiagnosisCN = "接收信号偏弱，链路延迟也在升高。建议移至开阔处复测。"
 	case weakRF:
 		st.Diagnosis = "rf_weak"
-		st.DiagnosisCN = "热点机当前基站信号偏弱（建议移至窗边），已启用弱网防断流保护"
+		st.DiagnosisCN = "当前接收信号偏弱，建议移至开阔处后复测延迟和丢包"
 	case severeCellInterf:
 		st.Diagnosis = "rf_interference"
 		switch {
 		case st.HandoverCount >= 3 && hasSINR && sinrVal < 3:
-			st.DiagnosisCN = "手机信号格数尚可，但存在强同频干扰（SINR " + strconv.Itoa(sinrVal) + " dB）且近 5 分钟频繁切换基站 " + strconv.Itoa(st.HandoverCount) + " 次，建议移至靠窗固定位置"
+			st.DiagnosisCN = "信噪比较低（SINR " + strconv.Itoa(sinrVal) + " dB），近 5 分钟内 PCI 或主频段变化 " + strconv.Itoa(st.HandoverCount) + " 次。建议固定位置再测。"
 		case st.HandoverCount >= 3:
-			st.DiagnosisCN = "手机近 5 分钟发生 " + strconv.Itoa(st.HandoverCount) + " 次基站/频段乒乓切换，跨区摇摆易引起瞬时跳Ping，建议移至窗边固定摆放"
+			st.DiagnosisCN = "近 5 分钟内 PCI 或主频段变化 " + strconv.Itoa(st.HandoverCount) + " 次。建议固定手机位置，再对比延迟。"
 		default:
-			st.DiagnosisCN = "手机信号强度尚可，但同频与邻区强射频干扰严重（SINR " + strconv.Itoa(sinrVal) + " dB），空口重传率高易跳Ping，建议将热点机移至窗边开阔处"
+			st.DiagnosisCN = "信噪比较低（SINR " + strconv.Itoa(sinrVal) + " dB），建议将热点机移至窗边开阔处复测"
 		}
 	case bloated || cellBusy:
 		st.Diagnosis = "congestion"
 		if bloated {
-			st.DiagnosisCN = "手机信号强度充足，但基站当前上网人数多（排队延迟升高），智能带宽正在自动稳帧"
+			st.DiagnosisCN = "近期链路延迟升高。请在相同位置对比空闲和带载时的延迟。"
 		} else {
-			st.DiagnosisCN = "手机信号格数充足，但当前基站信道负载偏忙，高峰期网速可能略有波动"
+			st.DiagnosisCN = "接收质量偏低。仅凭 RSRQ 无法判断拥塞，请结合延迟和丢包评估。"
 		}
 	case thermo.Stage2ShaperActive || lanSat || wifiLinkLow:
 		st.Diagnosis = "lan_bottleneck"
 		switch {
 		case thermo.Stage2ShaperActive:
-			st.DiagnosisCN = "上游基站信号正常，当前受手机高温二阶温控保护限制热点总带宽"
+			st.DiagnosisCN = "手机已触发高温保护，热点总带宽受到限制"
 		case wifiLinkLow:
-			st.DiagnosisCN = "上游信号强度尚可，但本地 Wi-Fi 物理握手速率偏低，建议切换至 5GHz 频段"
+			st.DiagnosisCN = "本地 Wi-Fi 协商速率偏低，建议尝试 5GHz 频段"
 		default:
-			st.DiagnosisCN = "上游基站空口通畅，当前热点局域网带宽池已被连接设备跑满"
+			st.DiagnosisCN = "热点流量接近带宽上限，请检查连接设备的用量"
 		}
 	case mildModCellInterf:
 		st.Diagnosis = "rf_interference"
 		if sinrVal < 6 {
-			st.DiagnosisCN = "手机信号格数充足，但存在中度同频与隔墙多径干扰（SINR " + strconv.Itoa(sinrVal) + " dB），建议将热点机移至窗边开阔处以减少空口抖动"
+			st.DiagnosisCN = "信噪比偏低（SINR " + strconv.Itoa(sinrVal) + " dB），建议移至窗边开阔处复测"
 		} else {
-			st.DiagnosisCN = "手机信号强度良好，但存在轻度同频或隔墙多径干扰（SINR " + strconv.Itoa(sinrVal) + " dB），移至窗边开阔位置可提升信道纯净度与峰值网速"
+			st.DiagnosisCN = "信噪比一般（SINR " + strconv.Itoa(sinrVal) + " dB），可比较不同位置的实际延迟和吞吐量"
 		}
 	case st.Mode == "wifi_sta" && st.InterferencePct >= 50:
 		st.Diagnosis = "rf_interference"
-		st.DiagnosisCN = "上游 Wi-Fi 中继信道存在同频干扰或底噪偏高，建议切换至 5GHz 低拥挤信道并靠近主路由"
+		st.DiagnosisCN = "上游 Wi-Fi 中继链路可能受干扰，建议靠近主路由再测"
 	default:
 		st.Diagnosis = "ok"
 		if st.Mode == "wifi_sta" {
-			st.DiagnosisCN = "上游 Wi-Fi 中继链路通畅"
+			st.DiagnosisCN = "已读取上游 Wi-Fi 信号，实际中继速率请通过传输测试确认"
 		} else if st.Is5GA && st.BandCombo != "" {
-			st.DiagnosisCN = "5G-A 多载波通道（" + st.BandCombo + "）信号纯净、基站空闲，热点可跑满高速带宽"
+			st.DiagnosisCN = "已观察到多载波组合（" + st.BandCombo + "），实际速度和延迟需另行测量"
 		} else {
-			st.DiagnosisCN = "手机基站信号纯净、空口延迟平稳，热点可顺畅跑满物理网速"
+			st.DiagnosisCN = "当前信号指标未提示明显异常。实际速度和延迟需另行测量。"
 		}
 	}
 }
@@ -2849,12 +2843,12 @@ func scoreCellularSignal4D(rsrp, sinr, rsrq int, hasSINR, hasRSRQ, is5G, is5GA b
 		switch {
 		case rsrp >= -88:
 			if severeLoad {
-				return 3, "good", prefix + " 良好（基站繁忙）", 0.90
+				return 3, "good", prefix + " 良好（接收质量偏低）", 0.90
 			}
 			return 4, "excellent", prefix + " 极佳", 1.0
 		case rsrp >= -98:
 			if severeLoad {
-				return 2, "fair", "信号尚可（基站拥塞）", 0.78
+				return 2, "fair", "信号尚可（接收质量较差）", 0.78
 			}
 			return 3, "good", prefix + " 良好", 0.95
 		case rsrp >= -108:
@@ -2869,12 +2863,12 @@ func scoreCellularSignal4D(rsrp, sinr, rsrq int, hasSINR, hasRSRQ, is5G, is5GA b
 	switch {
 	case rsrp >= -88 && sinr >= 13:
 		if severeLoad {
-			return 3, "good", prefix + " 良好（基站繁忙）", 0.90
+			return 3, "good", prefix + " 良好（接收质量偏低）", 0.90
 		}
 		return 4, "excellent", prefix + " 极佳", 1.0
 	case rsrp >= -98 && sinr >= 6:
 		if severeLoad {
-			return 2, "fair", "信号尚可（基站拥塞）", 0.78
+			return 2, "fair", "信号尚可（接收质量较差）", 0.78
 		}
 		return 3, "good", prefix + " 良好", 0.95
 	case rsrp >= -108 && sinr >= 0:

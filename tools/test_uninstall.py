@@ -32,6 +32,8 @@ class Sandbox:
         (self.data / "remote_tokens.json").write_text('{"example":true}\n')
         (self.data / "limit_ctl_state.json").write_text('{"version":1,"devices":{}}\n')
         (self.data / "v6_extra.json").write_text('{}\n')
+        for name in ("usb_enabled", "perf_enabled"):
+            (self.data / name).write_text("1\n")
         (self.data / "hnc.paused").write_text("paused\n")
         (self.run / "local_admin.secret").write_text("temporary")
         (self.backup / "rules.json.last").write_text("prior")
@@ -143,6 +145,8 @@ def exercise(box, case):
         box.call(0, ["sh", box.script.relative_to(root)] if case == "relative" else None)
         assert (run / "foreign").read_text() == "keep" and not (run / "local_admin.secret").exists()
         assert not (data / "hnc.paused").exists()
+        for name in ("usb_enabled", "perf_enabled"):
+            assert not (data / name).exists() and not (backup / (name + ".last")).exists()
         assert ("umount" in log.read_text()) == (case == "tmpfs")
         assert backup.stat().st_mode & 0o777 == 0o700
         for name in ("rules.json", "remote_tokens.json", "limit_ctl_state.json", "v6_extra.json"):

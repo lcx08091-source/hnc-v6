@@ -13,18 +13,153 @@ net="$root/sys/class/net"
 state="$HNC_DIR/run/tc_tuning"
 mode=${1:-}
 case "$mode" in
-    apply) [ ! -f "$HNC_DIR/data/hnc.paused" ] || exit 1 ;;
-    restore) [ -d "$state" ] || exit 0 ;;
+    apply|perf-apply) [ ! -f "$HNC_DIR/data/hnc.paused" ] || exit 1 ;;
+    restore|perf-restore) [ -d "$state" ] || exit 0 ;;
     *) exit 2 ;;
 esac
 boot=$(cat "$root/proc/sys/kernel/random/boot_id" 2>/dev/null)
 case "$boot" in ''|*[!a-fA-F0-9-]*) exit 1 ;; esac
+[ ! -L "$state" ] && [ ! -L "$state/$boot" ] && mkdir -p "$state/$boot" || exit 1
 state="$state/$boot"
+# TC 优先，性能模式遇到占用即让出。缺少 flock 的旧机保留原 TC 功能。
+if command -v flock >/dev/null 2>&1; then
+    lock="$state/tuning.lock"
+    [ ! -L "$lock" ] && { [ ! -e "$lock" ] || [ -f "$lock" ]; } || exit 1
+    exec 8>> "$lock"
+    tries=0
+    while ! flock -n -x 8 8>&8; do
+        [ "$mode" != perf-apply ] && [ "$tries" -lt 10 ] || exit 11
+        tries=$((tries+1))
+        sleep 0.1 || exit 11
+    done
+elif [ "$mode" = perf-apply ]; then
+    exit 13
+fi
 failed=0
 
 save_original() {
     printf '%s\n' "$2" > "$1.tmp.$$" && mv -f "$1.tmp.$$" "$1"
 }
+
+# 旧 rx-N 保留 TC 的原值，perf.rx-N 临时叠在上面，先退性能模式再退 TC。
+# 系统 ff → TC 0 → 性能 70，关性能后恢复 0，停止 HNC 后再恢复 ff。
+# 部分失败或进程被杀时记录保留到下一次清理，外部改动不覆盖。
+perf_changed=0
+rps_mask() {
+    local value=$1
+    case "$value" in ''|*[!0-9a-fA-F,]*|,*|*,|*,,*) return 1 ;; esac
+    # 内核按 32 位分组输出；此轮只支持 CPU 0..31。
+    while [ "${value#*,}" != "$value" ]; do
+        case "${value%%,*}" in *[!0]*) return 1 ;; esac
+        value=${value#*,}
+    done
+    case "$value" in ?????????*) return 1 ;; esac
+    printf '%x' "$((0x$value))"
+}
+
+perf_instance() {
+    [ -n "$idx" ] && [ "$(cat "$net/$iface/ifindex" 2>/dev/null)" = "$idx" ]
+}
+
+perf_allowed() {
+    perf_instance && [ ! -f "$HNC_DIR/data/hnc.paused" ] &&
+        [ ! -L "$HNC_DIR/data/perf_enabled" ] &&
+        [ "$(cat "$HNC_DIR/data/perf_enabled" 2>/dev/null)" = 1 ] &&
+        [ "$(cat "$net/$iface/operstate" 2>/dev/null)" = up ] &&
+        [ "$(cat "$HNC_DIR/run/hnc_state" 2>/dev/null)" = "ACTIVE:$iface" ]
+}
+
+perf_write() {
+    local queue=$1 node="$1/rps_cpus" record="$dir/perf.${1##*/}" now seen
+    [ -d "$queue" ] && [ ! -L "$queue" ] && [ ! -L "$node" ] &&
+        [ -w "$node" ] && [ -f "$node" ] && [ ! -e "$record" ] && [ ! -L "$record" ] || return 1
+    now=$(cat "$node" 2>/dev/null) && seen=$(rps_mask "$now") || return 1
+    if [ -f "$dir/${queue##*/}" ] && [ "$seen" != 0 ]; then return 12; fi
+    # 与已有目标相同也保留占位，防止随后的 TC apply 重置为零。
+    save_original "$record" "$now $mask" || return 1
+    [ "$seen" != "$mask" ] || return 0
+    perf_allowed || return 1
+    [ "$(cat "$node" 2>/dev/null)" = "$now" ] || return 12
+    printf '%s\n' "$mask" 2>/dev/null > "$node" &&
+        [ "$(rps_mask "$(cat "$node" 2>/dev/null)")" = "$mask" ] && perf_instance
+}
+
+perf_undo() {
+    local record=$1 queue node now original target more before seen
+    queue=${record##*/perf.}
+    case "${queue#rx-}" in ''|*[!0-9]*) return 1 ;; esac
+    node="$net/$iface/queues/$queue/rps_cpus"
+    [ -f "$record" ] && [ ! -L "$record" ] &&
+        read -r original target more < "$record" && [ -z "$more" ] || return 1
+    before=$(rps_mask "$original") && [ "$(rps_mask "$target")" = "$target" ] || return 1
+    # TC 可能在性能模式生效之后才接管，此时先退到 TC 的目标。
+    if [ -f "$dir/$queue" ]; then before=0; original=0; fi
+    [ -f "$node" ] && [ ! -L "$node" ] && [ ! -L "${node%/*}" ] && perf_instance || return 1
+    now=$(cat "$node" 2>/dev/null) && seen=$(rps_mask "$now") || return 1
+    if [ "$seen" = "$target" ]; then
+        if [ "$before" != "$target" ]; then
+            perf_instance && [ "$(cat "$node" 2>/dev/null)" = "$now" ] &&
+                printf '%s\n' "$original" 2>/dev/null > "$node" &&
+                [ "$(rps_mask "$(cat "$node" 2>/dev/null)")" = "$before" ] && perf_instance || return 1
+        fi
+    elif [ "$seen" != "$before" ]; then
+        perf_changed=1
+    fi
+    rm -f "$record"
+}
+
+perf_undo_all() {
+    local rec current
+    for dir in "$state"/if.*; do
+        [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+        iface=${dir##*/if.}
+        iface=${iface%.*}
+        idx=${dir##*.}
+        case "$iface" in ''|.|..|*[!a-zA-Z0-9_.-]*) failed=1; continue ;; esac
+        case "$idx" in ''|0|*[!0-9]*) failed=1; continue ;; esac
+        for rec in "$dir"/perf.rx-*; do
+            [ -e "$rec" ] || continue
+            if [ -x "$net" ] && [ ! -e "$net/$iface" ] && [ ! -L "$net/$iface" ]; then
+                rm -f "$rec" || failed=1
+                continue
+            fi
+            current=$(cat "$net/$iface/ifindex" 2>/dev/null) || { failed=1; continue; }
+            case "$current" in ''|0|*[!0-9]*) failed=1; continue ;; esac
+            if [ "$idx" != "$current" ] ||
+                { [ -x "$net/$iface/queues" ] && [ ! -e "$net/$iface/queues/${rec##*/perf.}" ]; }; then
+                rm -f "$rec" || failed=1
+                continue
+            fi
+            perf_undo "$rec" || failed=1
+        done
+    done
+}
+
+case "$mode" in
+    perf-apply)
+        iface=$2 idx=$3 mask=$4
+        case "$iface" in wlan*|ap*|softap*|swlan*|wigig*) ;; *) exit 2 ;; esac
+        case "$iface" in *[!a-zA-Z0-9_]*) exit 2 ;; esac
+        case "$idx" in ''|0|*[!0-9]*) exit 2 ;; esac
+        case "$mask" in ''|0*|*[!0-9a-f]*|?????????*) exit 2 ;; esac
+        perf_allowed || exit 1
+        dir="$state/if.$iface.$idx"
+        [ ! -L "$dir" ] && mkdir -p "$dir" || exit 1
+        set -- "$net/$iface"/queues/rx-*
+        [ -d "$1" ] && [ "$#" -le 64 ] || exit 1
+        for q in "$@"; do
+            case "${q##*/rx-}" in ''|*[!0-9]*) exit 1 ;; esac
+            perf_write "$q" || exit $?
+        done
+        exit 0 ;;
+    perf-restore|restore)
+        perf_undo_all
+        if [ "$mode" = perf-restore ]; then
+            [ "$failed" = 0 ] || exit 1
+            [ "$perf_changed" = 0 ] || exit 12
+            exit 0
+        fi ;;
+esac
 
 # RPS 可能把 0 补齐为 00000000,00000000。
 is_target() {
@@ -123,10 +258,22 @@ tune_features() {
 }
 
 tune_iface() {
-    local q
+    local q rec original target more
     tune_features
     for q in "$net/$iface"/queues/rx-*; do
         [ -d "$q" ] || continue
+        # 性能模式正常接管时不可重置，未恢复的失败记录也要保留。
+        rec="$dir/perf.${q##*/}"
+        if [ -e "$rec" ]; then
+            if [ "$mode" = apply ] && [ ! -e "$dir/${q##*/}" ] &&
+               [ -f "$rec" ] && [ ! -L "$rec" ] && read -r original target more < "$rec" &&
+               [ -z "$more" ] && rps_mask "$original" >/dev/null &&
+               ! is_target rps "$original" 0 &&
+               [ "$(rps_mask "$(cat "$q/rps_cpus" 2>/dev/null)")" = "$target" ]; then
+                save_original "$dir/${q##*/}" "$original" || failed=1
+            fi
+            continue
+        fi
         tune_node rps "$q/rps_cpus" "$dir/${q##*/}" 0
     done
     tune_node mtu "$net/$iface/mtu" "$dir/mtu" 1500

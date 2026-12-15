@@ -109,7 +109,8 @@ func TestWebUIHTTPCompressionAndVersionedAssets(t *testing.T) {
 		corePath: "test content",
 		filepath.Join(dir, "webroot", "js", "vector_v6.js"):      "var vector = true;",
 		filepath.Join(dir, "webroot", "js", "settings_panel.js"): "var panel = true;",
-		filepath.Join(dir, "webroot", "index.html"):              `<script src="js/core.js"></script><script src="js/settings_panel.js"></script><script src="js/vector_v6.js"></script>`,
+		filepath.Join(dir, "webroot", "js", "radio.js"):          "var radio = true;",
+		filepath.Join(dir, "webroot", "index.html"):              `<script src="js/core.js"></script><script src="js/settings_panel.js"></script><script src="js/radio.js"></script><script src="js/vector_v6.js"></script>`,
 	} {
 		if err := os.WriteFile(path, []byte(contents), 0644); err != nil {
 			t.Fatal(err)
@@ -142,6 +143,13 @@ func TestWebUIHTTPCompressionAndVersionedAssets(t *testing.T) {
 	if !strings.Contains(string(html), `data-hnc-src="js/vector_v6.js?v=`) ||
 		strings.Contains(string(html), `<script src="js/vector_v6.js`) {
 		t.Fatalf("vector script was not deferred: %s", html)
+	}
+	radio := regexp.MustCompile(`data-hnc-src="(js/radio\.js\?v=[a-f0-9]+)"`).FindSubmatch(html)
+	if len(radio) != 2 || strings.Contains(string(html), `<script src="js/radio.js`) {
+		t.Fatalf("蜂窝面板应按需加载且附资源版本: %s", html)
+	}
+	if r := get("/"+string(radio[1]), "", ""); r.Code != 200 || r.Body.String() != "var radio = true;" {
+		t.Fatalf("蜂窝面板资源无法按版本加载: %v %s", r.Code, r.Body)
 	}
 	panel := regexp.MustCompile(`data-hnc-src="(js/settings_panel\.js\?v=[a-f0-9]+)"`).FindSubmatch(html)
 	if len(panel) != 2 || strings.Contains(string(html), `<script src="js/settings_panel.js`) {

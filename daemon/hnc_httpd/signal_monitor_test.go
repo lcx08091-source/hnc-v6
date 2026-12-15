@@ -88,7 +88,7 @@ mActiveDataSubId = 1
 }
 
 func TestNRAndLTEARFCNFallbackAndRSRQCongestion(t *testing.T) {
-	// China Broadnet (46015) sharing CMCC n41 via CellIdentityNr mNrArfcn fallback + heavy cell congestion (ssRsrq = -18)
+	// China Broadnet (46015) sharing CMCC n41 via CellIdentityNr mNrArfcn fallback + poor received quality (ssRsrq = -18)
 	sampleCBN := `
 mActiveDataSubId=1
   Phone Id=0
@@ -103,10 +103,10 @@ mActiveDataSubId=1
 		t.Fatalf("expected 中国广电 on n41 via ARFCN fallback, got avail=%v carrier=%q band=%q", st.Available, st.Carrier, st.Band)
 	}
 	if st.Quality != "good" || st.RFCeilingFactor > 0.92 {
-		t.Fatalf("expected RSRQ=-18 congestion downgrade from excellent to good (alpha<=0.92), got quality=%q alpha=%v", st.Quality, st.RFCeilingFactor)
+		t.Fatalf("expected RSRQ=-18 quality downgrade from excellent to good (alpha<=0.92), got quality=%q alpha=%v", st.Quality, st.RFCeilingFactor)
 	}
-	if st.RSRQLabel != "基站拥塞" {
-		t.Fatalf("expected RSRQLabel='基站拥塞', got %q", st.RSRQLabel)
+	if st.RSRQLabel != "较差" {
+		t.Fatalf("expected RSRQLabel='较差', got %q", st.RSRQLabel)
 	}
 
 	// LTE EARFCN 1650 -> B3 (1800MHz) for China Telecom (46011) + Autorate ratGeneration check
@@ -1057,5 +1057,69 @@ mActiveDataSubId=1
 	}
 	if ttl := signalTTLForActivity(screenOnActive); ttl != 8*time.Second {
 		t.Fatalf("expected 8s TTL when screen is ON and active, got %v", ttl)
+	}
+}
+
+func TestSignalMeasuredLabels(t *testing.T) {
+	s, _, _ := newV6TestMux(t)
+	for _, row := range []struct {
+		rsrq  int
+		label string
+	}{{-10, "优良"}, {-14, "正常"}, {-17, "偏低"}, {-18, "较差"}} {
+		_, _, label, pct, hint := build4DSignalLabels(-80, 21, row.rsrq, true, true, .95, false, 0)
+		if label != row.label || pct != 95 || hint != "仅供调速参考" {
+			t.Fatalf("RSRQ %d dB and RF coefficient mislabeled: %q %d %q", row.rsrq, label, pct, hint)
+		}
+		st := hostSignalStatus{Available: true, Mode: "cellular", RAT: "5G SA", Quality: "good", RSRPdBm: -80, RSRQdB: row.rsrq, HasRSRQ: true, HasSINR: true, SINRdB: 21}
+		enrichSignalDiagnosis(&st, s)
+		if st.InterferenceSources[1].ID != "cell_load" || st.InterferenceSources[1].Name != "参考信号接收质量" {
+			t.Fatalf("missing RSRQ measurement: %+v", st.InterferenceSources)
+		}
+		for _, claim := range []string{"基站空闲", "上网人数", "基站拥塞", "跑满", "已启用"} {
+			if strings.Contains(st.DiagnosisCN+st.InterferenceSources[1].Summary, claim) {
+				t.Errorf("unmeasured claim %q from RSRQ %d", claim, row.rsrq)
+			}
+		}
+		st.HandoverCount = 3
+		enrichSignalDiagnosis(&st, s)
+		if st.Diagnosis != "rf_interference" || !strings.Contains(st.DiagnosisCN, "PCI 或主频段变化 3 次") || strings.Contains(st.InterferenceSources[2].Summary, "基站") {
+			t.Fatalf("changes must not imply a count of physical towers: %+v", st)
+		}
+	}
+}
+
+// The most recent attempted sample may lack a SIM identity. The next valid
+// observation must still be checked against the owner of the retained points.
+func TestSignalHistoryAcrossReadFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		slot, sub               int
+		wantPoints, wantChanges int
+	}{
+		{"same subscription", 1, 7, 2, 1},
+		{"new slot", 2, 9, 1, 0},
+		{"new subscription in same slot", 1, 9, 1, 0},
+		{"unknown subscription", 1, 0, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newSignalMonitor(t.TempDir())
+			first := hostSignalStatus{Available: true, Mode: "cellular", Slot: 1, SubID: 7, UpdatedAt: 1800000000,
+				Band: "n78", PCI: 822, HasPCI: true, RSRPdBm: -75}
+			cur := first
+			m.sampleFn = func(*server) hostSignalStatus { return cur }
+			m.Refresh(nil)
+			cur = hostSignalStatus{Mode: "unknown", UpdatedAt: first.UpdatedAt + 5}
+			if m.Refresh(nil).Available {
+				t.Fatal("unexpected measurement during failure")
+			}
+			cur = first
+			cur.UpdatedAt += 10
+			cur.PCI, cur.RSRPdBm = 0, -108
+			cur.Slot, cur.SubID = tc.slot, tc.sub
+			got := m.Refresh(nil)
+			if len(got.History) != tc.wantPoints || got.HandoverCount != tc.wantChanges || tc.wantPoints == 1 && got.JitterdB != 0 {
+				t.Fatalf("got %d points, %d changes, %d dB swing after interrupted measurement", len(got.History), got.HandoverCount, got.JitterdB)
+			}
+		})
 	}
 }
