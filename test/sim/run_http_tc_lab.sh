@@ -90,6 +90,12 @@ done
 export HNC_HTTP_LAB=1
 case "${HNC_EXPRESS_LAB:-}" in
     '') /lab.test -test.v -test.run '^TestHTTPTCKernel$' -test.timeout 7m ;;
+    modes)
+        /lab.test -test.v -test.run '^TestNetemCapabilityChange620$' -test.timeout 4m | tee /tmp/modes.log
+        grep -q '^--- PASS: TestNetemCapabilityChange620 (' /tmp/modes.log
+        sh "$HNC_DIR/bin/iptables_manager.sh" cleanup wlan2
+        sh "$HNC_DIR/bin/iptables_manager.sh" cleanup wlan2
+        ;;
     distribution)
         /lab.test -test.v -test.run '^TestHTTPTCKernel$' -test.timeout 7m | tee /tmp/distribution.log
         grep -q '^--- PASS: TestHTTPTCKernel (' /tmp/distribution.log
