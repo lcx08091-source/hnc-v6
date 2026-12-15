@@ -205,6 +205,7 @@ func newFixture(t *testing.T) *ctlFixture {
 
 func (f *ctlFixture) newCtl() {
 	f.c = newLimitCtl(f.dir, nil)
+	f.c.emitNotify = nil // 测试夹具对每次重建均隔离真实系统通知。
 	f.c.apply = func(mac string, from, to limitRule) applyResult {
 		f.calls = append(f.calls, mac)
 		f.rules[mac] = to

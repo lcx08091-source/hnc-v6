@@ -3,8 +3,8 @@
 //
 // 核心工程保证:
 //   - 零外部第三方库, 纯字节编解码, 64 位 atomic 字段严格置于结构体 offset 0 (兼容 GOARCH=arm)。
-//   - Android 原生通知严格通过 exec.CommandContext 纯参数数组直调 /system/bin/cmd + 2s 硬超时 + 控制字符/元字符清洗。
-//   - 锁屏脱敏: lockscreen_mask=true 时对通知正文 raw_value 中间位打码; WebUI API 与 SSE 始终返回 100% 完整原文。
+//   - Android 通知只发送 security 类别信号。lockscreen_mask 仅保留配置兼容，
+//     无论旧值如何都不向系统提交设备或事件内容。WebUI API 与 SSE 保持原有详情。
 //   - 系统告警统一经由 hnc.io/dpid/alert.Append 原子落盘。
 //   - RC1 加固: 持久化忽略白名单、三级共享 CDN 防误杀守卫、10 条封禁一键撤销栈、0o600 最小权限与后台零唤醒停表。
 
@@ -13,7 +13,6 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
@@ -24,7 +23,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -32,10 +30,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 
 	"hnc.io/dpid/alert"
 	dpidlg "hnc.io/dpid/leakguard"
+	"hnc.io/dpid/notify"
 )
 
 // ── v6.0.0 统一挂载入口与按 server 隔离的运行时状态池（零侵入 server.go） ───────
@@ -174,8 +172,6 @@ const (
 	leakDefaultCooldownSec  = 300
 	leakMinCooldownSec      = 0
 	leakMaxCooldownSec      = 86400
-	leakNotifyTimeout       = 2 * time.Second
-	leakCmdBinPath          = "/system/bin/cmd"
 	leakMaxSSEClients       = 32
 	leakSSEHeartbeatDefault = 15 * time.Second
 	leakDefaultPollInterval = 3 * time.Second
@@ -183,7 +179,6 @@ const (
 	leakMaxCooldownEntries  = 4096
 	leakMaxTombstones       = 1024
 	leakTombstoneTTLSec     = 7 * 86400
-	leakMaxConcurrentNotify = 2
 	leakSSEWriteTimeout     = 10 * time.Second
 
 	leakOriginHotspot = "hotspot"
@@ -277,8 +272,6 @@ type leakGuardPersistFile struct {
 	ClearedAt      int64                `json:"cleared_at,omitempty"`
 }
 
-type leakNotifyFunc func(ctx context.Context, bin string, args ...string) error
-
 type leakGuardEngine struct {
 	// 64 位原子字段严格连续置于结构体最顶部 offset 0, 8, 16, 24, 32, 40, 48 (兼容 32 位 GOARCH=arm)
 	totalHits     atomic.Int64
@@ -310,19 +303,12 @@ type leakGuardEngine struct {
 	ignoreRules       []dpidlg.IgnoreRule
 	undoStack         []LeakBlockUndoEntry
 	subs              map[chan LeakEvent]struct{}
-	notifyExec        leakNotifyFunc
-	notifySem         chan struct{}
+	emitNotify        func(hncDir, category string)
 	sseHeartbeat      time.Duration
 	pollInterval      time.Duration
 	wakeOnce          sync.Once
 	wakeCh            chan struct{}
 	activityHook      func() (<-chan struct{}, Activity, bool)
-}
-
-func defaultLeakNotifyExec(ctx context.Context, bin string, args ...string) error {
-	// 安全铁律: 纯参数切片直调目标二进制 + hardenCmd 2s WaitDelay 防管道悬挂
-	cmd := hardenCmd(exec.CommandContext(ctx, bin, args...))
-	return cmd.Run()
 }
 
 var leakGuardWriteSeq atomic.Uint64
@@ -367,8 +353,7 @@ func newLeakGuardEngine(s *server) *leakGuardEngine {
 		tombstones:     make(map[string]bool),
 		tombstoneAt:    make(map[string]int64),
 		subs:           make(map[chan LeakEvent]struct{}),
-		notifyExec:     defaultLeakNotifyExec,
-		notifySem:      make(chan struct{}, leakMaxConcurrentNotify),
+		emitNotify:     notify.Emit,
 		sseHeartbeat:   leakSSEHeartbeatDefault,
 		pollInterval:   leakDefaultPollInterval,
 	}
@@ -697,72 +682,6 @@ func (e *leakGuardEngine) peerSelfFirewall() *selfFirewallEngine {
 	return nil
 }
 
-// ── 防注入参数清洗与防锁屏社死打码器 ─────────────────────────────────────────
-
-// sanitizeLeakNotifyArg 严格剥离所有控制字符、换行符、制表符、引号及危险元字符。
-func sanitizeLeakNotifyArg(in string, maxRunes int) string {
-	if maxRunes <= 0 {
-		maxRunes = 160
-	}
-	var b strings.Builder
-	b.Grow(len(in))
-	lastSpace := false
-	count := 0
-	for _, r := range in {
-		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
-			if !lastSpace && count > 0 {
-				b.WriteByte(' ')
-				lastSpace = true
-				count++
-			}
-			continue
-		}
-		switch r {
-		case '`', '$', ';', '|', '&', '<', '>', '\\', '"', '\'', '\u0000':
-			continue
-		}
-		if unicode.IsSpace(r) {
-			if !lastSpace && count > 0 {
-				b.WriteByte(' ')
-				lastSpace = true
-				count++
-			}
-		} else {
-			b.WriteRune(r)
-			lastSpace = false
-			count++
-		}
-		if count >= maxRunes {
-			break
-		}
-	}
-	return strings.TrimSpace(b.String())
-}
-
-// maskLeakRawValue 对敏感值中间位脱敏以防锁屏通知窥探（如 13812345678 -> 138****5678）。
-func maskLeakRawValue(raw string) string {
-	rs := []rune(strings.TrimSpace(raw))
-	n := len(rs)
-	switch {
-	case n == 0:
-		return "****"
-	case n <= 2:
-		return "****"
-	case n <= 5:
-		return string(rs[:1]) + "****" + string(rs[n-1:])
-	case n <= 10:
-		return string(rs[:2]) + "****" + string(rs[n-2:])
-	case n == 11:
-		return string(rs[:3]) + "****" + string(rs[7:])
-	default:
-		maskLen := n - 8
-		if maskLen > 8 {
-			maskLen = 8
-		}
-		return string(rs[:4]) + strings.Repeat("*", maskLen) + string(rs[n-4:])
-	}
-}
-
 func normalizeLeakOrigin(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case leakOriginHost, "local", "self":
@@ -802,72 +721,6 @@ func leakTypeDisplayName(leakType string) string {
 		}
 		return leakType
 	}
-}
-
-func formatLeakNotificationBody(ev LeakEvent, lockscreenMask bool) string {
-	dev := sanitizeLeakNotifyArg(ev.DeviceName, 40)
-	if normalizeLeakOrigin(ev.Origin) == leakOriginHost {
-		if ev.AppName != "" {
-			dev = sanitizeLeakNotifyArg("本机·"+ev.AppName, 44)
-		} else if ev.Pkg != "" {
-			dev = sanitizeLeakNotifyArg("本机·"+ev.Pkg, 44)
-		}
-	}
-	if dev == "" {
-		if ev.MAC != "" {
-			dev = sanitizeLeakNotifyArg(ev.MAC, 24)
-		} else {
-			dev = sanitizeLeakNotifyArg(ev.SrcIP, 40)
-		}
-	}
-	if dev == "" {
-		dev = "未知设备"
-	}
-	host := sanitizeLeakNotifyArg(ev.DstHost, 64)
-	if host == "" {
-		host = sanitizeLeakNotifyArg(ev.DstIP, 45)
-	}
-	if host == "" {
-		host = "未知目标"
-	}
-	lt := sanitizeLeakNotifyArg(ev.LeakType, 32)
-	if lt == "" {
-		lt = "sensitive"
-	}
-	val := ev.RawValue
-	if lockscreenMask {
-		val = maskLeakRawValue(val)
-	}
-	safeVal := sanitizeLeakNotifyArg(val, 80)
-	raw := fmt.Sprintf("[%s] 向 [%s] 明文泄露 [%s]: [%s]", dev, host, lt, safeVal)
-	return sanitizeLeakNotifyArg(raw, 220)
-}
-
-func (e *leakGuardEngine) postAndroidNotificationAsync(ev LeakEvent, lockscreenMask bool) {
-	execFn := e.notifyExec
-	if execFn == nil {
-		return
-	}
-	sem := e.notifySem
-	if sem != nil {
-		select {
-		case sem <- struct{}{}:
-		default:
-			// ColorOS Binder 卡死保护: 最多并发 2 个系统通知子进程, 满载时非阻塞丢弃
-			return
-		}
-	}
-	title := sanitizeLeakNotifyArg("HNC LeakGuard · 明文隐私泄露预警", 48)
-	tag := "hnc_leakguard"
-	body := formatLeakNotificationBody(ev, lockscreenMask)
-	go func() {
-		if sem != nil {
-			defer func() { <-sem }()
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), leakNotifyTimeout)
-		defer cancel()
-		_ = execFn(ctx, leakCmdBinPath, "notification", "post", "-t", title, tag, body)
-	}()
 }
 
 // ── 事件解析、设备名实时补齐与封锁状态联动 ──────────────────────────────────
@@ -2344,9 +2197,10 @@ func (e *leakGuardEngine) IngestEvents(incoming []LeakEvent) []LeakEvent {
 				Extra:  extra,
 			})
 		}
-		if cfg.NotifyEnabled {
-			e.postAndroidNotificationAsync(ev, cfg.LockscreenMask)
-		}
+	}
+	// 按批次合并，沿用事件冷却与模块开关。状态栏不接收任何事件字段。
+	if dir := e.srvHncDirSafe(); dir != "" && len(toNotify) > 0 && cfg.NotifyEnabled && e.emitNotify != nil {
+		e.emitNotify(dir, "security")
 	}
 	return added
 }

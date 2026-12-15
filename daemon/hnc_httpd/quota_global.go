@@ -180,26 +180,26 @@ func (c *limitCtl) monthUsageSplitLocked(monKey string, history map[string]rxTxP
 // alert 配置里的 monthly_quota 比较, 生成 kind=monthly_quota 告警。
 // ID/Detail 文案/档位沿用 quota.go 的写法; 去重用状态里的
 // GlobalAlertWarn/GlobalAlertOver(存计费月 key, 跨月自动重置)。
-// 系统通知统一返回待投递切片由调用方在释放 c.mu 后异步发出, 杜绝 10s cmd notification 阻塞锁。
-func (c *limitCtl) checkGlobalQuotaLocked(monKey string, ms time.Time, now time.Time) []quotaAsyncNotif {
+// 返回本轮是否需要系统通知。所有站内记录独立保存，系统通知在释放 c.mu 后合并发出。
+func (c *limitCtl) checkGlobalQuotaLocked(monKey string, ms time.Time, now time.Time) bool {
 	return c.checkGlobalQuotaCachedLocked(monKey, ms, now, false)
 }
 
-func (c *limitCtl) checkGlobalQuotaCachedLocked(monKey string, ms time.Time, now time.Time, useCache bool) []quotaAsyncNotif {
+func (c *limitCtl) checkGlobalQuotaCachedLocked(monKey string, ms time.Time, now time.Time, useCache bool) bool {
 	if useCache && !c.globalQuotaOnCached(true) {
-		return nil
+		return false
 	}
 	acfg := alert.NewConfig(c.hncDir)
 	uc := alert.LoadConfig(acfg.AlertsConfigPath)
 	q := uc.MonthlyQuota
 	if !q.Enabled || q.LimitBytes <= 0 || !uc.Enabled {
-		return nil
+		return false
 	}
 	used := c.monthUsageLocked(ms)
 	limit := uint64(q.LimitBytes)
 	warnBytes := limit * uint64(q.WarnAtPct) / 100
 	monthLabel := ms.Format("2006-01")
-	var notifs []quotaAsyncNotif
+	var pending bool
 	for mac, u := range used {
 		if limitSkipMAC(mac) || u < warnBytes {
 			continue
@@ -260,13 +260,10 @@ func (c *limitCtl) checkGlobalQuotaCachedLocked(monKey string, ms time.Time, now
 			c.st.GlobalAlertOver[mac] = monKey
 		}
 		c.dirty = true
-		// 通知(best-effort): 超档不受免打扰限制; 预警档遵守。收集至切片在 c.mu 锁外异步投递。
+		// 保留原有月度预警的免打扰检查。所有档位还须服从系统通知统一开关与静默时段。
 		if kind == "over" || !alert.InQuietHours(now, uc.UnknownDevice) {
-			notifs = append(notifs, quotaAsyncNotif{
-				title: "HNC · 月度配额",
-				body:  a.Detail,
-			})
+			pending = true
 		}
 	}
-	return notifs
+	return pending
 }

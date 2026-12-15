@@ -48,7 +48,7 @@
 //   action phone_usage_set {billing_day, plan_sim1_gb, plan_sim2_gb, warn_percent}
 //     全部可选, 只改传了的; 数值以字符串传(与其他 action 一致)。
 // 告警: 某卡本计费周期用量跨过 warn_percent 或 100% 套餐 → 往 run/alerts.jsonl 追加
-// 一条 kind="phone_quota"(每卡每档每周期一次)。
+// 一条 kind="phone_quota"(每卡每档每周期一次)。同轮成功写入后只发送一个配额通知信号。
 
 package main
 
@@ -70,6 +70,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/alert"
+	"hnc.io/dpid/notify"
 	"hnc.io/dpid/tzlocal"
 )
 
@@ -896,6 +897,7 @@ type puEnv struct {
 	simProbe     func() puSIMProbe // v6.1.0: 完整双卡在位与自定义名探测(优先于 sim)
 	bootID       func() string
 	emitAlert    func(a alert.Alert) error
+	emitNotify   func(hncDir, category string)
 	alertsOn     func() bool
 	// 模拟环境(sim_merge.go): 今天模拟设备的热点流量, 客户端视角 [下载, 上传] 按小时;
 	// ok=false 表示关闭。只在 report 里叠加到今天的副本上, 不进 e.day、不落盘、不参与告警。
@@ -932,6 +934,7 @@ type puEngine struct {
 	loaded      bool
 	bootID      string
 	fired       map[string]int64
+	alerting    bool // 仅内存中的本轮写入占位，不能被并发 flush 持久化为已发。
 
 	sim           puSIM
 	simSlots      map[int]puSIM
@@ -1707,7 +1710,6 @@ func puReconcileAndStripInvalidSlots(m map[int]*puSimAgg, maxSlots int, targetSl
 	return unattributed
 }
 
-// puAlertDecision 纯函数: 本周期各卡已用量 -> 需要新发的告警(按 fired 去重, 会写入 fired)
 type puAlertOut struct {
 	Slot    int
 	Level   string // warn | over
@@ -1717,7 +1719,8 @@ type puAlertOut struct {
 	Key     string
 }
 
-func puAlertDecision(cycleStart time.Time, used map[int]*puSimAgg, cfg puConfig, fired map[string]int64, nowTs int64) []puAlertOut {
+// puAlertDecision 只读取已成功追加的告警。写入失败的卡和档位留给下轮重试。
+func puAlertDecision(cycleStart time.Time, used map[int]*puSimAgg, cfg puConfig, fired map[string]int64) []puAlertOut {
 	var out []puAlertOut
 	cyc := cycleStart.Format("20060102")
 	for _, slot := range []int{1, 2} {
@@ -1739,11 +1742,6 @@ func puAlertDecision(cycleStart time.Time, used map[int]*puSimAgg, cfg puConfig,
 		key := fmt.Sprintf("%d|%s|%s", slot, cyc, level)
 		if _, done := fired[key]; done {
 			continue
-		}
-		fired[key] = nowTs
-		if level == "over" {
-			// 直接越过 100% 时预警档也视为已发, 避免之后再补一条"达到 80%"
-			fired[fmt.Sprintf("%d|%s|warn", slot, cyc)] = nowTs
 		}
 		out = append(out, puAlertOut{Slot: slot, Level: level, Used: u, Plan: plan, Carrier: a.Carrier, Key: key})
 	}
@@ -1793,9 +1791,19 @@ func (e *puEngine) checkAlerts(now time.Time) int {
 	if !e.loaded {
 		e.loadState()
 	}
-	outs := puAlertDecision(start, used, cfg, e.fired, now.Unix())
+	if e.alerting || e.env.emitAlert == nil {
+		e.mu.Unlock()
+		return 0
+	}
+	outs := puAlertDecision(start, used, cfg, e.fired)
+	e.alerting = len(outs) > 0
 	e.mu.Unlock()
-	n := 0
+	if len(outs) == 0 {
+		return 0
+	}
+
+	// 站内写入可能等待文件锁，不能阻塞采样或查询。
+	var written []puAlertOut
 	for _, o := range outs {
 		carrier := o.Carrier
 		if carrier == "" {
@@ -1821,20 +1829,30 @@ func (e *puEngine) checkAlerts(now time.Time) int {
 				"cycle_start": start.Unix(), "warn_percent": cfg.WarnPercent,
 			},
 		}
-		if e.env.emitAlert != nil {
-			if err := e.env.emitAlert(a); err != nil {
-				log.Printf("phone_usage: emit alert: %v", err)
-				continue
-			}
+		if err := e.env.emitAlert(a); err != nil {
+			log.Printf("phone_usage: emit alert: %v", err)
+			continue
 		}
-		n++
+		written = append(written, o)
 	}
-	if len(outs) > 0 {
-		e.mu.Lock()
+
+	e.mu.Lock()
+	e.alerting = false
+	for _, o := range written {
+		e.fired[o.Key] = now.Unix()
+		if o.Level == "over" {
+			// 直接超出套餐后不再补发预警。超限写失败时不应占用预警档。
+			e.fired[fmt.Sprintf("%d|%s|warn", o.Slot, start.Format("20060102"))] = now.Unix()
+		}
+	}
+	if len(written) > 0 {
 		e.saveStateLocked(now)
-		e.mu.Unlock()
 	}
-	return n
+	e.mu.Unlock()
+	if len(written) > 0 && e.env.emitNotify != nil {
+		e.env.emitNotify(e.hncDir, "quota")
+	}
+	return len(written)
 }
 
 // ─── API ──────────────────────────────────────────────────────────
@@ -2176,6 +2194,7 @@ func (s *server) phoneUsage() *puEngine {
 				b, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
 				return strings.TrimSpace(string(b))
 			},
+			emitNotify: notify.Emit,
 			emitAlert:  func(a alert.Alert) error { return alert.Append(acfg.AlertsJSONLPath, a) },
 			alertsOn:   func() bool { return alert.LoadConfig(acfg.AlertsConfigPath).Enabled },
 			simHotspot: s.simHotspotHours,

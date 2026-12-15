@@ -129,7 +129,7 @@ func TestLeakGuardWhitelistGuardrailsScopesPurgeAndConfigPreservation(t *testing
 	s, mux, dir := newV6TestMux(t)
 	filterStubConn(t, dir)
 	lg := s.v6State().leakGuard
-	lg.notifyExec = func(context.Context, string, ...string) error { return nil }
+	lg.emitNotify = nil
 
 	// 1. P0 anti-blinding guardrails
 	badTargets := []string{
@@ -353,7 +353,7 @@ func TestLeakGuardPerMACIsolationTombstoneAnd10StepUndoStack(t *testing.T) {
 	s, mux, dir := newV6TestMux(t)
 	filterStubConn(t, dir)
 	lg := s.v6State().leakGuard
-	lg.notifyExec = func(context.Context, string, ...string) error { return nil }
+	lg.emitNotify = nil
 
 	macA := "aa:bb:cc:dd:ee:01"
 	macB := "aa:bb:cc:dd:ee:02"
@@ -449,7 +449,7 @@ func TestLeakGuardPerMACIsolationTombstoneAnd10StepUndoStack(t *testing.T) {
 func TestLeakGuardStatShortCircuitAndZeroWakeupSleepResume(t *testing.T) {
 	s, mux, dir := newV6TestMux(t)
 	lg := s.v6State().leakGuard
-	lg.notifyExec = func(context.Context, string, ...string) error { return nil }
+	lg.emitNotify = nil
 	lg.pollInterval = 20 * time.Millisecond
 	lg.sseHeartbeat = 40 * time.Millisecond
 
@@ -608,48 +608,36 @@ func (w *rc2DeadlineSSEWriter) Flush() {
 	}
 }
 
-func TestLeakGuardRC2LedgerCapsNotifySemAndSSEDeadline(t *testing.T) {
+func TestLeakGuardRC2LedgerCapsNotifyBatchAndSSEDeadline(t *testing.T) {
 	srv, _, _ := newV6TestMux(t)
 	lg := srv.v6State().leakGuard
 
-	// 1. Notification concurrency semaphore cap = 2 (non-blocking drop on 3rd+ simultaneous hung Binder call)
-	var inFlight atomic.Int32
-	var maxInFlight atomic.Int32
-	blockCh := make(chan struct{})
-	lg.notifyExec = func(ctx context.Context, bin string, args ...string) error {
-		cur := inFlight.Add(1)
-		for {
-			old := maxInFlight.Load()
-			if cur <= old || maxInFlight.CompareAndSwap(old, cur) {
-				break
-			}
-		}
-		defer inFlight.Add(-1)
-		select {
-		case <-blockCh:
-		case <-ctx.Done():
-		}
-		return nil
-	}
+	// 1. 同批十条事件只派发一次，后台并发上限在 notify 包用阻塞发送器验证。
+	var events []LeakEvent
 	for i := 0; i < 10; i++ {
-		lg.postAndroidNotificationAsync(LeakEvent{
-			ID: fmt.Sprintf("n_%d", i), Ts: 1700000000 + int64(i),
-			DstHost: "example.org", LeakType: "phone", RawValue: "13812345678",
-		}, true)
+		events = append(events, LeakEvent{
+			ID: fmt.Sprintf("n_%d", i), Ts: 1700000000 + int64(i), MAC: "aa:bb:cc:dd:ee:01",
+			DstHost: fmt.Sprintf("n%d.example.org", i), LeakType: "phone", RawValue: "13812345678",
+		})
 	}
-	waitLeakGuardCond(t, time.Second, "2 concurrent notifications running", func() bool {
-		return inFlight.Load() == 2
-	})
-	time.Sleep(25 * time.Millisecond)
-	if got := maxInFlight.Load(); got > 2 {
-		close(blockCh)
-		t.Fatalf("concurrent notifications=%d exceeded semaphore cap 2", got)
+	signals := 0
+	lg.emitNotify = func(dir, category string) {
+		if dir != srv.hncDir || category != "security" {
+			t.Errorf("unexpected notification: %q %q", dir, category)
+		}
+		if !lg.mu.TryLock() {
+			t.Fatal("notification submitted under engine lock")
+		}
+		lg.mu.Unlock()
+		signals++
 	}
-	close(blockCh)
-	waitLeakGuardCond(t, time.Second, "notifications drained", func() bool {
-		return inFlight.Load() == 0
-	})
-	lg.notifyExec = func(ctx context.Context, bin string, args ...string) error { return nil }
+	if added := lg.IngestEvents(events); len(added) != len(events) || signals != 1 {
+		t.Fatalf("batch: %d events, %d signals", len(added), signals)
+	}
+	if added := lg.IngestEvents(events); len(added) != 0 || signals != 1 {
+		t.Fatalf("repeated batch: %d events, %d signals", len(added), signals)
+	}
+	lg.emitNotify = nil
 
 	// 2. cooldownLedger cap 4096 & tombstones cap 1024 + 7d TTL
 	baseTs := int64(1800000000)
@@ -822,7 +810,7 @@ func TestLeakGuardEmptyMACGuardUndoStackAlsoIPAndDNSSync(t *testing.T) {
 	s, mux, dir := newV6TestMux(t)
 	filterStubConn(t, dir)
 	lg := s.v6State().leakGuard
-	lg.notifyExec = func(context.Context, string, ...string) error { return nil }
+	lg.emitNotify = nil
 
 	// 1. 空 MAC 爆炸半径防呆: scope != "global" 时空 MAC 必须返回 HTTP 400 missing_mac, 严禁静默封锁全热点设备
 	for _, body := range []string{
@@ -1104,7 +1092,7 @@ func TestLeakGuardDualDomainEventsTargetScopeAndSelfFirewallClosedLoop(t *testin
 	filterStubConn(t, dir)
 	lg := s.v6State().leakGuard
 	sf := s.v6State().selfFirewall
-	lg.notifyExec = func(context.Context, string, ...string) error { return nil }
+	lg.emitNotify = nil
 
 	// 1. 验证 v6FeaturesSummary 挂载 self_firewall 且初始统计就绪
 	v6Sum0 := s.v6FeaturesSummary()
@@ -1292,7 +1280,7 @@ func TestRC7LeakGuardAlertsSyncDedupHostWhitelistSummaryAndHostIPBlock(t *testin
 	mux.HandleFunc("/api/alerts", s.apiAlerts)
 	lg := s.v6State().leakGuard
 	sf := s.v6State().selfFirewall
-	lg.notifyExec = func(context.Context, string, ...string) error { return nil }
+	lg.emitNotify = nil
 
 	acfg := alert.NewConfig(dir)
 	// 预置 1 条非 leakguard 告警 + 1 条历史脏 leakguard 告警

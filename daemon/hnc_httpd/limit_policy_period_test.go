@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -88,51 +87,36 @@ func TestPolicyBillingReadFailureDoesNotResetQuota(t *testing.T) {
 }
 
 func TestPolicyQuotaNotificationsBounded(t *testing.T) {
+	// 通知器负责限制并发。生产端两批 48 条告警逐条入站内记录，每批只提交一个类别信号。
 	const count = 48
-	started, done := make(chan struct{}, count), make(chan struct{}, count)
-	release := make(chan struct{})
-	reset := setQuotaNotifyExecFn(func(ctx context.Context, _, _ string) error {
-		started <- struct{}{}
-		select {
-		case <-release:
-		case <-ctx.Done():
+	f := gqSetup(t, 1000, 80)
+	signals := 0
+	f.c.emitNotify = func(dir, category string) {
+		if dir != f.dir || category != "quota" {
+			t.Errorf("unexpected notification: %q %q", dir, category)
 		}
-		done <- struct{}{}
-		return nil
-	})
-	defer reset()
-	items := make([]quotaAsyncNotif, count/2)
-	dispatchQuotaNotificationsAsync(items)
-	dispatchQuotaNotificationsAsync(items)
-	overflow := false
-	timeout := time.NewTimer(120 * time.Millisecond)
-	observed := 0
-waitLoop:
-	for {
-		select {
-		case <-started:
-			observed++
-			if observed > 2 {
-				overflow = true
-				break waitLoop
-			}
-		case <-timeout.C:
-			break waitLoop
+		signals++
+	}
+	now := nowBase()
+	devices := make(map[string][2]int64, count)
+	for i := range count {
+		devices[fmt.Sprintf("aa:bb:cc:01:02:%02x", i)] = [2]int64{}
+	}
+	f.writeDevices(devices)
+	f.c.tick(now)
+	for batch := 1; batch <= 2; batch++ {
+		for i := range batch * count / 2 {
+			devices[fmt.Sprintf("aa:bb:cc:01:02:%02x", i)] = [2]int64{1500, 0}
+		}
+		f.writeDevices(devices)
+		f.c.tick(now.Add(time.Duration(batch) * time.Minute))
+		if got := len(gqAlerts(f)); got != batch*count/2 || signals != batch {
+			t.Fatalf("batch %d: recorded %d alerts, sent %d signals", batch, got, signals)
 		}
 	}
-	timeout.Stop()
-	close(release)
-	stop := time.NewTimer(2 * time.Second)
-	defer stop.Stop()
-	for i := 0; i < count; i++ {
-		select {
-		case <-done:
-		case <-stop.C:
-			t.Fatalf("通知丢失，完成 %d/%d", i, count)
-		}
-	}
-	if overflow {
-		t.Fatal("多个设备同时超额不应启动无界的通知进程")
+	f.c.tick(now.Add(3 * time.Minute))
+	if len(gqAlerts(f)) != count || signals != 2 {
+		t.Fatal("同周期不应重复提醒")
 	}
 }
 

@@ -337,70 +337,50 @@ func TestSignalMonitorNeverBlocksHTTPThread(t *testing.T) {
 }
 
 func TestLimitPolicyNotificationOutsideActionLock(t *testing.T) {
-	dir := t.TempDir()
-	_ = os.MkdirAll(filepath.Join(dir, "data"), 0o755)
-	_ = os.MkdirAll(filepath.Join(dir, "run"), 0o755)
-	_ = os.WriteFile(filepath.Join(dir, "data", "rules.json"), []byte(`{"devices":{},"blacklist":[]}`), 0o644)
-
+	f := newFixture(t)
 	var actionMu sync.Mutex
-	c := newLimitCtl(dir, &actionMu)
-	c.apply = func(mac string, from, to limitRule) applyResult { return applyResult{Status: actionStatusApplied} }
+	c := f.c
+	c.actionMu = &actionMu
 
-	notifyEntered := make(chan struct{}, 1)
-	releaseNotify := make(chan struct{})
-	var notifyWG sync.WaitGroup
-	notifyWG.Add(1)
-	restoreExec := setQuotaNotifyExecFn(func(ctx context.Context, title, body string) error {
-		defer notifyWG.Done()
-		// 通知触发时如果 actionMu 仍被 tick 持有, 这里 TryLock 会失败(证明死锁风险)!
+	// 这里检查入队时的两个锁，阻塞命令的超时与并发由 notify 包独立验证。
+	signals := 0
+	c.emitNotify = func(hncDir, category string) {
+		if hncDir != f.dir || category != "quota" {
+			t.Fatalf("unexpected notification: %q %q", hncDir, category)
+		}
 		if !actionMu.TryLock() {
-			t.Errorf("CRITICAL: actionMu is STILL HELD while quota notification executes!")
-		} else {
-			actionMu.Unlock()
+			t.Fatal("actionMu is still held while enqueueing quota notification")
 		}
-		select {
-		case notifyEntered <- struct{}{}:
-		default:
+		actionMu.Unlock()
+		if !c.mu.TryLock() {
+			t.Fatal("controller lock is still held while enqueueing quota notification")
 		}
-		select {
-		case <-releaseNotify:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	})
-	t.Cleanup(func() {
-		close(releaseNotify)
-		notifyWG.Wait()
-		restoreExec()
-	})
+		c.mu.Unlock()
+		signals++
+	}
 
 	mac := "aa:bb:cc:dd:ee:99"
-	_ = c.actionQuotaSet(map[string]string{"mac": mac, "daily_gb": "1", "action": "throttle"})
+	if r := c.actionQuotaSet(map[string]string{"mac": mac, "daily_gb": "1", "action": "throttle"}); !r.OK {
+		t.Fatal(r)
+	}
 	now := time.Date(2026, 11, 19, 12, 0, 0, 0, time.Local)
-
-	devBytes, _ := json.Marshal(map[string]any{mac: map[string]any{"ip": "192.168.43.55", "rx_bytes": int64(0), "tx_bytes": int64(0)}})
-	_ = os.WriteFile(filepath.Join(dir, "data", "devices.json"), devBytes, 0o644)
+	f.writeDevices(map[string][2]int64{mac: {0, 0}})
 	c.tick(now)
 
 	// 超出 1GB 配额 → 触发异步通知, tick 必须立即返回且释放 actionMu
-	devBytes2, _ := json.Marshal(map[string]any{mac: map[string]any{"ip": "192.168.43.55", "rx_bytes": int64(2 << 30), "tx_bytes": int64(0)}})
-	_ = os.WriteFile(filepath.Join(dir, "data", "devices.json"), devBytes2, 0o644)
-
+	f.writeDevices(map[string][2]int64{mac: {2 << 30, 0}})
 	t0 := time.Now()
 	c.tick(now.Add(time.Minute))
 	if took := time.Since(t0); took > 200*time.Millisecond {
-		t.Fatalf("c.tick blocked on slow notification for %v", took)
+		t.Fatalf("c.tick blocked on notification dispatch for %v", took)
 	}
 	if !actionMu.TryLock() {
 		t.Fatal("actionMu still locked after c.tick returned")
 	}
 	actionMu.Unlock()
 
-	select {
-	case <-notifyEntered:
-	case <-time.After(time.Second):
-		t.Fatal("expected async quota notification to be invoked")
+	if signals != 1 {
+		t.Fatalf("expected 1 quota notification, got %d", signals)
 	}
 }
 
