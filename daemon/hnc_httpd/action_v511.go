@@ -130,22 +130,41 @@ func tplNum(s string, max float64) (string, bool) {
 	return strconv.FormatFloat(v, 'f', -1, 64), true
 }
 
+// 兼容省略的时长和旧客户端的 100.0 写法。毫秒值不先转浮点数，
+// 避免非零小数部分因舍入而绕过 delay_set 的整数检查。
+func tplMillis(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "0"
+	}
+	if whole, fraction, ok := strings.Cut(s, "."); ok && strings.Trim(fraction, "0") == "" {
+		return whole
+	}
+	return s
+}
+
 func actionTemplateSet(hncDir string, p map[string]string) actionResp {
 	name := strings.TrimSpace(p["name"])
 	if !validTemplateName(name) {
 		return actionResp{OK: false, Error: "bad params", Detail: "invalid template name"}
 	}
 	args := []string{"tpl_set", name}
-	for _, f := range []struct {
-		k   string
-		max float64
-	}{{"down_mbps", 10240}, {"up_mbps", 10240}, {"delay_ms", 10000}, {"jitter_ms", 5000}, {"loss_pct", 100}} {
-		v, ok := tplNum(p[f.k], f.max)
+	for _, k := range []string{"down_mbps", "up_mbps"} {
+		v, ok := tplNum(p[k], 10240)
 		if !ok {
-			return actionResp{OK: false, Error: "bad params", Detail: "invalid " + f.k}
+			return actionResp{Error: "bad params", Detail: "invalid " + k}
 		}
 		args = append(args, v)
 	}
+	loss, ok := tplNum(p["loss_pct"], 100)
+	if !ok {
+		return actionResp{Error: "bad params", Detail: "invalid loss_pct"}
+	}
+	target, err := parseDelayTarget(tplMillis(p["delay_ms"]), tplMillis(p["jitter_ms"]), loss)
+	if err != nil {
+		return actionResp{Error: "bad params", Detail: err.Error()}
+	}
+	args = append(args, strconv.Itoa(target.delay), strconv.Itoa(target.jitter), target.lossString())
 	rc, out := runBin(hncDir, "json_set.sh", args...)
 	if rc != 0 {
 		return actionResp{OK: false, Error: "write failed", Detail: strings.TrimSpace(out)}

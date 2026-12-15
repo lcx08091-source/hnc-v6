@@ -230,8 +230,9 @@ RC3 对没有逐行 `last_seen` 的旧设备表使用 90 秒在线窗口。文�
 { "游戏": {"down_mbps": 20, "up_mbps": 5, "delay_ms": 0, "jitter_ms": 0, "loss_pct": 0} }
 ```
 
-- 后端**没有**写模板的 HTTP 接口:旧 KSU 前端用 localStorage 存模板,并通过 `ksu.exec('sh $HNC/bin/json_set.sh tpl_set <name> …')` / `tpl_del <name>` 双写到 templates.json。
-  浏览器前端只能读。"应用模板"= 前端把模板展开后调 `rule_set`(或 `template_apply`,二者等价)。
+- WebUI 在本地保存模板，并经 `POST /api/action` 调用 `template_set` 或 `template_del`。失败时页面提示本地和服务端的差异。
+- `template_set` 使用 `name` 和上例的五个数值字段。延迟与抖动按整毫秒保存，允许旧客户端发送等值的 `100.0`。WebUI 的丢包步长为 0.01%，接口保留更精细的十进制值。
+- 应用模板时，页面分别设置或清除限速和弱网，再读取设备和规则快照核对结果。`template_apply` 只处理限速，不能代替整份模板。
 
 ### 2.3 设备写操作(均经 `POST /api/action`,详细请求格式见 §14)
 
