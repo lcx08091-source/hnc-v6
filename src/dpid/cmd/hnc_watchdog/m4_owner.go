@@ -206,8 +206,9 @@ type m4GoRunner struct {
 	stopMu                 sync.Mutex
 	writeGen               uint64
 	resyncCh               chan struct{}
-	hadClients             bool        // 上一次成功落盘的在线状态，由 m4WriteMu 保护
-	jsonSource, flatSource os.FileInfo // 两表均已提交的代次，由 m4WriteMu 保护
+	hadClients             bool         // 上一次成功落盘的在线状态，由 m4WriteMu 保护
+	jsonSource, flatSource os.FileInfo  // 两表均已提交的代次，由 m4WriteMu 保护
+	alertSyncIndex         atomic.Int32 // 最近完整同步的 ifindex，失败则暂停设备通知
 }
 
 // 写盘和刷新回执分别退避，设备表成功时不重复采集来弥补回执故障。
@@ -803,7 +804,10 @@ func (r *m4GoRunner) run() {
 				} else {
 					dumpErr = errors.New("ifindex unavailable")
 				}
-				if dumpErr == nil {
+				if dumpErr != nil {
+					r.alertSyncIndex.Store(0)
+				} else {
+					r.alertSyncIndex.Store(int32(curIdx))
 					r.table.EvictOffline(now)
 					var writeErr error
 					lastWritten, writeErr = r.writeOutErr(lastWritten, &lastStatsAt, &lastStatsMap, true)
@@ -836,6 +840,7 @@ func (r *m4GoRunner) run() {
 			}
 			if syncDue {
 				lastSyncAttempt = now
+				var synced int32
 				curIdx, _ := r.syncIfaceIndex()
 				if curIdx != 0 {
 					if es, dumpErr := r.dumpIfFn(curIdx); dumpErr == nil {
@@ -843,7 +848,8 @@ func (r *m4GoRunner) run() {
 						lastSync = now
 						syncRetryWait = time.Second
 						lastDumpErrMsg = ""
-						if r.table.FullSync(es, now) || !initialWritten {
+						synced = int32(curIdx)
+						if r.table.FullSync(es, now) || !initialWritten || r.alertSyncIndex.Load() != synced {
 							markDirty()
 						}
 					} else if isNetlinkPermErr(dumpErr) {
@@ -856,6 +862,7 @@ func (r *m4GoRunner) run() {
 						syncRetryWait = time.Second
 					}
 				}
+				r.alertSyncIndex.Store(synced)
 				if r.table.EvictOffline(now) > 0 {
 					dirty = true
 					if firstDirtyMs == 0 {
@@ -1001,18 +1008,25 @@ func (r *m4GoRunner) publishDevices(b []byte, unchanged bool) error {
 		return errM4StaleGen
 	}
 	if unchanged && r.currentFilesLocked() {
+		// A failed dump may have produced this exact table. Once a full
+		// resync confirms it, allow alerts without rewriting either file.
+		if r.table != nil && (alertLatest.index != r.alertSyncIndex.Load() || !seenFileEqual(alertLatest.source, r.jsonSource)) {
+			r.publishAlertsLocked(r.table.SnapshotLastSeen())
+		}
 		return nil
 	}
 	var flat []byte
 	if m4DevicesFlat != "" && r != nil && r.table != nil {
 		flat = r.table.RenderFlat()
 	}
+	var seen map[string]int64
 	track := r != nil && r.table != nil
 	if track {
 		m4Seen.paths(filepath.Dir(m4DevicesJSON), filepath.Dir(m4RefreshAckFile))
 		// 先保护已观测的设备。即使在发布两表之间退出，重启也不会丢失这次观测。
 		// 派生记录故障由 update 暂停清理，不能因此阻断在线状态更新。
-		_ = m4Seen.update(time.Now().Unix(), seenBootSec(), r.table.SnapshotLastSeen(), false)
+		seen = r.table.SnapshotLastSeen()
+		_ = m4Seen.update(time.Now().Unix(), seenBootSec(), seen, false)
 	}
 	if err := writeDevicesPayloadLocked(b, flat); err != nil {
 		if track {
@@ -1034,6 +1048,7 @@ func (r *m4GoRunner) publishDevices(b []byte, unchanged bool) error {
 	}
 	// 仅确认设备表已写入后通知，避免反复刷新流量或名称也唤醒巡检。
 	if r != nil && r.table != nil && (r.stopCtx == nil || r.stopCtx.Err() == nil) {
+		r.publishAlertsLocked(seen)
 		online := r.table.Count() > 0
 		if online != r.hadClients {
 			r.hadClients = online
@@ -1157,6 +1172,8 @@ func clearOnlineDevicesIfNonEmpty() {
 	if err := clearDeviceFilesLocked(); err != nil {
 		m4Seen.paths(filepath.Dir(m4DevicesJSON), filepath.Dir(m4RefreshAckFile))
 		m4Seen.suspend(seenBootSec(), err)
+	} else if !isWatchdogStopping() {
+		publishAlertsLocked(alertPublication{gen: m4CurrentWriteGen})
 	}
 }
 

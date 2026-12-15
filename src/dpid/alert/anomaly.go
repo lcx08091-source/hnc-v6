@@ -31,6 +31,7 @@ import (
 	"strings"
 	"time"
 
+	"hnc.io/dpid/runfs"
 	"hnc.io/dpid/tzlocal"
 )
 
@@ -164,13 +165,9 @@ func detectAnomalyTraffic(cfg Config, uc AlertConfig) (int, error) {
 			continue
 		}
 		emitted++
-
-		// Notification (best-effort, respects quiet hours).
-		if !cfg.DisableNotify && !inQuietHours(now, uc.UnknownDevice) {
-			title := "HNC · 异常流量"
-			body := a.Detail
-			_ = postNotification(title, body)
-		}
+	}
+	if emitted > 0 && !inQuietHours(now, uc.UnknownDevice) {
+		cfg.emit("anomaly")
 	}
 	return emitted, nil
 }
@@ -395,7 +392,7 @@ func jsonExtractUint(buf []byte, key string) uint64 {
 // lookupHostname best-effort reads hotspotd's devices.json and returns the
 // hostname for the given MAC. Used to make the alert text human-readable.
 func lookupHostname(devicesPath, mac string) string {
-	b, err := os.ReadFile(devicesPath)
+	b, err := runfs.ReadRegular(devicesPath, 4<<20)
 	if err != nil {
 		return ""
 	}
