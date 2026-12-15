@@ -323,6 +323,10 @@
     anomaly_traffic: { enabled: true, ratio_threshold: 3, min_bytes: 50 * MB },
     monthly_quota: { enabled: true, limit_bytes: 15 * GB, warn_at_pct: 80 }
   };
+  var NOTIFICATIONS = {
+    ok: true, local: true, revision: 'preview', last: null,
+    config: { enabled: true, mode: 'auto', unknown: true, anomaly: true, quota: true, online: false, offline: false, network: false, security: true, quiet_start: 23, quiet_end: 7 }
+  };
   var ALERTS = [
     { id: 'unknown_device_d26e4a8c15f3_' + (T - T % 3600), ts: T - 6 * 60, kind: 'unknown_device', mac: 'd2:6e:4a:8c:15:f3', ip: '192.168.43.96', detail: '新设备接入：没有上报主机名 · 随机 MAC', extra: { hostname: '' }, seen: false },
     { id: 'app_time_warn_1e52a80c773d_douyin_' + ymd(dayAt(0)), ts: T - 14 * 60, kind: 'app_time_warn', mac: '1e:52:a8:0c:77:3d', detail: '「抖音」今天已用 52 分钟，上限 60 分钟', extra: { app_id: 'douyin', app_name: '抖音', minutes: 60, used_sec: 3120 }, seen: false },
@@ -1326,6 +1330,7 @@
     '/api/app_limits': function () { return { ok: true, items: APP_LIMITS, include_shared_ips: APP_LIMIT_SHARED }; },
     '/api/alerts': function () { return { ok: true, alerts: ALERTS.slice().sort(function (a, b) { return b.ts - a.ts; }), unread: ALERTS.filter(function (a) { return !a.seen; }).length, total: ALERTS.length }; },
     '/api/alert_config': function () { return clone(ALERT_CFG); },
+    '/api/notifications': function () { return clone(NOTIFICATIONS); },
     '/api/offload_status': function () { return { active: false, detail: CFG.offload_guard.offload_state, offload_guard: CFG.offload_guard }; },
     '/api/online_hours': function (q) {
       var n = +q.days === 30 ? 30 : 7, om = {}, hrs = {};
@@ -2091,6 +2096,16 @@
   }
   var POST = {
     '/api/action': doAction,
+    '/api/notifications': function (b) {
+      if (b.revision !== NOTIFICATIONS.revision) throw HttpError('演示设置已更改', 409);
+      NOTIFICATIONS.config = clone(b.config);
+      NOTIFICATIONS.revision = 'preview-' + JSON.stringify(b.config);
+      return clone(NOTIFICATIONS);
+    },
+    '/api/notifications/test': function () {
+      NOTIFICATIONS.last = { category: 'test', status: 'unavailable', via: '', ts: now() };
+      return { ok: true, result: clone(NOTIFICATIONS.last) };
+    },
     '/api/export': function (b) {
       var t = new Date(), name = 'hnc-export-' + ymd(t) + '-' + p2(t.getHours()) + p2(t.getMinutes()) + p2(t.getSeconds()) + '.zip', size = 300000 + Math.floor(Math.random() * 500000);
       EXPORTS.unshift({ name: name, size: size, modified: ymdDash(t) + 'T' + p2(t.getHours()) + ':' + p2(t.getMinutes()) + ':' + p2(t.getSeconds()) + '+08:00' });
