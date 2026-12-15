@@ -144,6 +144,10 @@ func TestManualCleanup620Mixed(t *testing.T) {
 		t.Fatal(second)
 	}
 	next, after := f.get()
+	if named := after[cleanC]; named["delay_enabled"] != false || named["delay_apply_mode"] != "none" ||
+		named["delay_pending_sync"] != false || named["limit_pending_sync"] != false {
+		t.Fatalf("cannot verify an empty template on a name-only row: %+v", named)
+	}
 	if rev == next || after[cleanA]["down_mbps"] != float64(8) || after[cleanB]["down_mbps"] != float64(7) || after[cleanB]["status"] != "blocked" ||
 		after[cleanC]["hostname"] != "保留" || after[cleanC]["cleanup_has_entry"] != false || after[cleanE]["up_mbps"] != float64(4) ||
 		f.read("calls") != "tc "+cleanC+" remove lab620 7\nmarks unmark  "+cleanC+" 7\n" || names != f.read("data/device_names.json") || devices != f.read("data/devices.json") {

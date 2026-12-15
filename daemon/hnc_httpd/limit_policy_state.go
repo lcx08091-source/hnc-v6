@@ -253,12 +253,17 @@ func (c *limitCtl) annotateDevices(rows []map[string]interface{}, rulesOK ...boo
 		online, hasOnline := row["online"].(bool)
 		o := limitObservationFromRow(row)
 		v, exists := c.view[mac]
-		if !exists {
+		if !exists || v.Effective == nil {
 			reason := "manual"
 			if o.Rule.Blocked {
 				reason = "block"
 			}
 			v.goal = o.manualRule()
+			if !available || v.observation != o {
+				v.manual = nil
+			} else if v.manual != nil {
+				v.goal.DownKbit, v.goal.UpKbit = v.manual.DownKbit, v.manual.UpKbit
+			}
 			v.Effective = effView(effectiveResult{Rule: v.goal, Reason: reason})
 			if row["sim"] == true {
 				v.Effective["sim"], v.Effective["enforced"] = true, false

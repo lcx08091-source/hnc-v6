@@ -774,12 +774,11 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 			"rx_bps": int64(0),
 			"tx_bps": int64(0),
 		}
-		if rule != nil {
-			if ip, ok := rule["ip"]; ok {
-				merged["ip"] = ip
-			}
-			mergeDeviceRule(s.hncDir, mac, merged, rule, explicitInactive)
+		if ip, ok := rule["ip"]; ok {
+			merged["ip"] = ip
 		}
+		// 仅有备注或黑名单的离线行也要提供明确的空规则，供清除模板读回。
+		mergeDeviceRule(s.hncDir, mac, merged, rule, explicitInactive)
 		setOfflineTime(mac, merged, rule)
 		nmRaw, ok := namesMap[mac]
 		if !ok {

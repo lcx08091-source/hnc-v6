@@ -29,6 +29,13 @@ func TestManualRateEditor620(t *testing.T) {
 		}
 	}
 	check(read(2, 1, true), 10, 5)
+	// 重启后时钟尚未可信，第一轮调度前不能把磁盘上的临时限速当成手动值。
+	f.newCtl()
+	cold := read(2, 1, true)
+	check(cold, 10, 5)
+	if cold["applied"] == true || cold["verified"] == true || read(9, 3, true)["manual_limit"] != nil {
+		t.Fatalf("stale policy verdict after restart: %v", cold)
+	}
 	// 手动明确采纳与时段相同的值，规则没有变化，但旧基线应立即失效。
 	if r := f.c.manualResult("rule_set", map[string]string{"mac": tMAC, "rate_down": "2mbit", "rate_up": "1mbit"}, actionResp{OK: true}); !r.OK {
 		t.Fatal(r)

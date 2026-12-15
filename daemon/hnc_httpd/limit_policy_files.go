@@ -128,6 +128,22 @@ func (c *limitCtl) load() {
 	c.policies = policies
 	c.histAt = time.Time{}
 	c.setFileIssueLocked("")
+
+	// 启动时可能因校时等待很久才有首轮调度。只恢复可与规则核对的
+	// 编辑值，不从旧进程继承成功结论，也不在读取设备页时阻塞调度。
+	c.viewMu.Lock()
+	if len(c.view) == 0 {
+		for mac, s := range c.st.Devices {
+			if !s.Adopted || s.Applying != nil || limitSkipMAC(mac) {
+				continue
+			}
+			base := s.Base
+			c.view[mac] = limitView{manual: &base, observation: limitObservation{
+				Rule: s.LastObserved, TargetUpKbit: s.LastTargetUpKbit,
+			}}
+		}
+	}
+	c.viewMu.Unlock()
 }
 
 // 初次加载后路径也可能发生变化。拒绝覆盖未由控制器创建的特殊文件。
