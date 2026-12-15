@@ -1613,7 +1613,30 @@ function applyTemplate(targets, t) {
   freezeList(1500);
   var completed = [], pending = 0, partial = 0, downOnly = 0, unknown = 0, failed = 0, rejected = 0;
   var rejectWhy = '', errorText = '', simulated = 0, wantDelay = !!(t.delay || t.jitter || t.loss);
-  var appNotes = [];
+  var notes = [];
+  // 批量操作排队时可能收到新名单。别用旧设备或旧弱网配置覆盖刚刚看到的新状态。
+  function sameDevice(d) {
+    var current = devBy(d.mac);
+    return !S.devicesStale && !S.rulesStale && current && !!current.sim === !!d.sim &&
+      current.delay === d.delay && current.jitter === d.jitter && current.loss === d.loss &&
+      current.delayPending === d.delayPending;
+  }
+  function matches(value, target) {
+    return value === target || (typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value) && Number(value) === target);
+  }
+  function matchesTemplate(row) {
+    if (!row.sim && (row.limit_pending_sync !== false || row.delay_pending_sync !== false ||
+        row.delay_apply_mode !== (wantDelay ? 'full' : 'none'))) return false;
+    if (row.delay_enabled !== wantDelay || Number(row.limit_target_up_mbps) > 0) return false;
+    if (t.down || t.up) {
+      if (row.limit_enabled !== true || !matches(row.down_mbps, t.down) || !matches(row.up_mbps, t.up)) return false;
+    } else if (row.limit_enabled !== false) {
+      // 无规则时幂等清除不会新建条目。旧规则若省略开关且仍有速率，不能视作已清除。
+      if (row.limit_enabled !== undefined || (row.down_mbps !== undefined && !matches(row.down_mbps, 0)) ||
+          (row.up_mbps !== undefined && !matches(row.up_mbps, 0))) return false;
+    }
+    return !wantDelay || (matches(row.delay_ms, t.delay) && matches(row.jitter_ms, t.jitter) && matches(row.loss_pct, t.loss));
+  }
   var noteFailure = function (e) { return String(e && (e.limitNote || e.detail || e.message) || '操作失败').slice(0, 80); };
   var chain = Promise.resolve();
   targets.forEach(function (d) {
@@ -1622,6 +1645,7 @@ function applyTemplate(targets, t) {
       // 预检两个步骤，避免明知弱网不支持时先清除旧限速。
       var issue = (S.busy && S.busy[d.mac] && '设备还有操作在进行') ||
         rateIssue(t.down, t.up, 'template') || limitIssue(d, t.down, t.up) || delayControlIssue(d, t.delay, t.jitter, t.loss);
+      if (!issue && !sameDevice(d)) issue = '设备或弱网状态已变化，请刷新后重试';
       if (issue) { rejected++; rejectWhy = issue; return; }
       setBusy(d.mac, true); freezeList(1500);
       var steps = [], current = '';
@@ -1632,19 +1656,22 @@ function applyTemplate(targets, t) {
       var delay = function () {
         if (!wantDelay && !d.hasDelay && !d.delayPending) return;
         current = '弱网';
+        if (!sameDevice(d)) throw new Error('设备或弱网状态已变化，请刷新后重试');
         return doDelay(d, t.delay, t.jitter, t.loss).then(function (res) { steps.push(res); });
       };
       // 纯弱网先建立队列，失败时保留原限速。其他模板先设置限速，失败时不改原弱网。
       var delayFirst = wantDelay && !t.down && !t.up;
       var writes = delayFirst ? Promise.resolve().then(delay).then(limit) : Promise.resolve().then(limit).then(delay);
       return writes.then(function () {
-        steps.forEach(function (r) { if (r.appNote && appNotes.indexOf(r.appNote) < 0) appNotes.push(r.appNote); });
+        steps.forEach(function (r) {
+          [r.appNote, r.sqmNote].forEach(function (note) { if (note && notes.indexOf(note) < 0) notes.push(note); });
+        });
         if (steps.some(function (r) { return r.mode === 'pending'; })) pending++;
         else if (steps.some(function (r) { return r.mode === 'partial'; })) {
           partial++;
           if (steps.some(function (r) { return !r.clearing && r.down && !r.up && r.primaryMode === 'partial'; })) downOnly++;
         } else if (steps.some(function (r) { return !r.complete; })) unknown++;
-        else { completed.push({ mac: d.mac, acknowledge: acknowledge }); if (d.sim) simulated++; }
+        else completed.push({ mac: d.mac, sim: !!d.sim, acknowledge: acknowledge });
       }, function (e) {
         if (!steps.length && e.body && e.body.status === 'unsupported') { rejected++; rejectWhy = noteFailure(e); return; }
         failed++;
@@ -1654,20 +1681,39 @@ function applyTemplate(targets, t) {
     });
   });
   return chain.then(function () {
+    // rule_clear 会保留共享弱网。逐条回执正确仍不能证明整份模板成立。
+    // 只读回，不补写，避免清掉另一端刚刚设下的规则。
+    var gen = api.writeGen;
+    return loadDevices(gen, true).catch(function () { return null; }).then(function (raw) {
+      var fresh = raw && raw.devices_available === true && raw.rules_available === true &&
+        Array.isArray(raw.devices) && !S.devicesStale && !S.rulesStale && gen === api.writeGen && !api.writeInFlight;
+      var rows = Object.create(null), changed = 0;
+      if (fresh) raw.devices.forEach(function (row) {
+        var mac = String(row.mac).toLowerCase();
+        rows[mac] = rows[mac] === undefined ? row : null;
+      });
+      completed = completed.filter(function (it) {
+        var row = rows[it.mac];
+        if (!row || !!row.sim !== it.sim) { unknown++; return false; }
+        if (!matchesTemplate(row)) { changed++; return false; }
+        if (it.sim) simulated++;
+        it.acknowledge();
+        return true;
+      });
+      if (changed) notes.push(changed + ' 台状态已变化，请核对限速和弱网');
+      if (!fresh) notes.push('设备刷新未核实');
+    });
+  }).then(function () {
     var msg = '「' + t.name + '」已应用 ' + completed.length + '/' + targets.length + ' 台';
     if (simulated) msg += '（含 ' + simulated + ' 台模拟设备）';
     if (pending) msg += ' · ' + pending + ' 台待同步';
     if (downOnly) msg += ' · ' + downOnly + ' 台仅下行';
     if (partial > downOnly) msg += ' · ' + (partial - downOnly) + ' 台部分完成';
-    if (appNotes.length) msg += ' · ' + appNotes.join(' · ');
+    if (notes.length) msg += ' · ' + notes.join(' · ');
     if (unknown) msg += ' · ' + unknown + ' 台未核验';
     if (rejected) msg += ' · ' + rejected + ' 台未改动（' + rejectWhy + '）';
     if (failed) msg += ' · ' + failed + ' 台未完成（' + errorText + '）';
-    return loadDevices().then(function () {
-      if (S.devicesStale || S.rulesStale) { toast(msg + ' · 设备刷新失败', 'warn'); return; }
-      completed.forEach(function (it) { it.acknowledge(); });
-      toast(msg, completed.length === targets.length ? 'ok' : 'warn');
-    }, function () { toast(msg + ' · 设备刷新失败', 'warn'); });
+    toast(msg, completed.length === targets.length ? 'ok' : 'warn');
   }).then(function () {
     freezeList(1500);
     if (S.page === 'devices') renderDevList(false);

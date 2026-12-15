@@ -145,8 +145,12 @@ function controlOutcome(r, wantDown, wantUp, canUp, simulated) {
   var primaryMode = mode;
   if (appNote && (mode === 'verified' || mode === 'applied')) mode = steps.app_limits === 'pending' ? 'pending' : 'partial';
   var complete = mode === 'verified' || mode === 'applied';
+  // 清除弱网时的方向降级可能来自后续 SQM 恢复。老接口缺少步骤时仍仅提示部分完成。
+  var sqmNote = !wantDown && !wantUp && st === 'partial' && !failed && !pending && !unknown &&
+    steps.delay === 'verified' && steps.sqm === 'partial' && accepted(down) && up === 'unsupported'
+    ? '弱网已清除，低延迟仅恢复下行' : '';
   return {
-    mode: mode, primaryMode: primaryMode, appNote: appNote, complete: complete, tone: complete ? '' : 'warn', resp: r, simulated: !!simulated,
+    mode: mode, primaryMode: primaryMode, appNote: appNote, sqmNote: sqmNote, complete: complete, tone: complete ? '' : 'warn', resp: r, simulated: !!simulated,
     clearing: !wantDown && !wantUp, upDropped: up === 'unsupported',
     down: accepted(down) || (!down && wantDown && complete),
     up: accepted(up) || (!up && wantUp && complete)
@@ -158,6 +162,7 @@ function controlText(res, label, name) {
   var action = (res.clearing ? '清除' : '') + label;
   if (mode === 'pending') return action + '已保存，待同步' + (res.upDropped ? ' · 上行暂不可用' : '') + suffix;
   if (mode === 'partial') {
+    if (res.sqmNote) return res.sqmNote + suffix;
     if (!res.clearing && res.down && !res.up) return label + '仅下行已下发 · 上行未生效' + suffix;
     if (!res.clearing && res.up && !res.down) return label + '仅上行已下发 · 下行未生效' + suffix;
     return action + '仅部分完成，请检查设备状态' + suffix;

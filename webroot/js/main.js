@@ -1840,6 +1840,7 @@ function runBatch(act) {
           });
         }).then(function (res) {
           remember(res.appNote);
+          remember(res.sqmNote);
           counts[res.complete ? 'complete' : res.mode]++;
         }, function (e) {
           remember(e.limitNote);

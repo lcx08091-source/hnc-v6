@@ -39,6 +39,27 @@ func TestSQMDeferredAcrossDelay(t *testing.T) {
 	}
 }
 
+func TestClearDelayRestoresOnlyDownlinkSQM(t *testing.T) {
+	dir := delayHTTPEnv(t)
+	p := map[string]string{"mac": delayTestMAC, "enabled": "true"}
+	if r := actionDeviceSQMSet(dir, p); !r.OK || r.Status != actionStatusPendingSync {
+		t.Fatalf("defer SQM: %+v", r)
+	}
+	writeFileT(t, filepath.Join(dir, "tc-wlan2.no-redirect"), "")
+	r := delayRequest(t, newServer(dir), "delay_clear")
+	dm, _, err := rulesStore.GetDeviceMap(dir, delayTestMAC)
+	if err != nil || anyToRuleBool(dm["delay_enabled"]) || !anyToRuleBool(dm["sqm_enabled"]) ||
+		!strings.HasPrefix(delayRead(t, dir, "tc-wlan2.leaf"), "cake") ||
+		!strings.HasPrefix(delayRead(t, dir, "tc-ifb0.leaf"), "netem delay 0ms") {
+		t.Fatalf("unexpected queues after clear: %+v %v", dm, err)
+	}
+	if !r.OK || r.Status != actionStatusPartial || r.stepState("delay") != actionStepVerified ||
+		r.stepState("sqm") != actionStepPartial || r.stepState("down") != actionStepApplied ||
+		r.stepState("up") != actionStepUnsupported {
+		t.Fatalf("clear and SQM restoration must be reported separately: %+v", r)
+	}
+}
+
 func TestSQMHTTPPartialAndRecovery(t *testing.T) {
 	dir := delayHTTPEnv(t)
 	p := map[string]string{"mac": delayTestMAC, "enabled": "true"}

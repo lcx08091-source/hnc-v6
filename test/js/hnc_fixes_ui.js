@@ -287,7 +287,7 @@ for (const [name, file, args] of [
 // ── HNC-03-3: 模板附加延迟 / 批量入口 / 撤销 必须消费结构化结果 ──────────
 cases['hnc03-template-delay-batch-undo'] = async function () {
   const S = { caps: { tc_htb: true, uplink_supported: false, uplink_police_supported: false }, busy: {}, page: 'devices', devices: [] };
-  const core = load(js('core'), ['cap', 'htbOk', 'upOk', 'fmtRate', 'num', 'trim0', 'mbpsToMBs','rateIssue','delayIssue','controlOutcome','controlText'], { S });
+  const core = load(js('core'), ['devBy','cap', 'htbOk', 'upOk', 'fmtRate', 'num', 'trim0', 'mbpsToMBs','rateIssue','delayIssue','controlOutcome','controlText'], { S });
   const calls = [], messages = [], undos = [];
   const noop = () => {};
   const d = loadSafe(js('devices'), ['limitParams', 'limitIssue', 'delayControlIssue', 'doLimit', 'doDelay', 'applyTemplate', 'limitDoneText', 'devAct'], {
@@ -316,6 +316,11 @@ cases['hnc03-template-delay-batch-undo'] = async function () {
   calls.length = 0; messages.length = 0;
   const sim = { mac: '02:5e:00:00:00:01', name: '模拟', sim: true, limitOn: true, down: 10 };
   const real2 = { mac: '02:00:00:00:00:03', name: '真机2', limitOn: true, down: 10, hasDelay: true, delay: 40 };
+  S.devices = [sim, real2];
+  d.loadDevices = async () => ({ devices_available: true, rules_available: true, devices: [
+    { mac: sim.mac, sim: true, limit_enabled: true, down_mbps: 0, up_mbps: 2, delay_enabled: true, delay_ms: 30, jitter_ms: 0, loss_pct: 0 },
+    { mac: real2.mac, limit_enabled: true, down_mbps: 10, delay_enabled: true, delay_ms: 40 }
+  ] });
   await d.applyTemplate([sim, real2], { name: '仅上行+延迟', down: 0, up: 2, delay: 30, jitter: 0, loss: 0 });
   const ops = calls.map(([op]) => op);
   assert(ops.indexOf('rule_clear') < 0, '批量入口不得发 rule_clear: ' + JSON.stringify(calls));
@@ -402,6 +407,61 @@ cases['control-fields'] = function () {
   assert(h.delayIssue(5001, 0, 0, true) && h.delayIssue(0, 0, 0.001) && h.delayIssue(0, 0.01, 0), '禁止越界与隐式舍入');
 };
 
+cases['template-readback'] = async function () {
+  const a = { mac: '02:00:00:00:00:01', hasDelay: false }, b = { mac: '02:00:00:00:00:02', hasDelay: false };
+  const S = { caps: {}, busy: {}, devices: [a, b] };
+  const core = load(js('core'), ['devBy','cap','htbOk','upOk','netemOk','fmtRate','trim0','rateIssue','delayIssue','controlOutcome','controlText'], { S });
+  const off = { name: '解除全部', down: 0, up: 0, delay: 0, jitter: 0, loss: 0 };
+  const row = { mac: a.mac, limit_enabled: false, up_mbps: 0, down_mbps: 0, delay_enabled: false,
+    delay_pending_sync: false, limit_pending_sync: false, delay_apply_mode: 'none' };
+  const changed = { ...row, mac: b.mac, delay_enabled: true, delay_ms: 200, jitter_ms: 7, loss_pct: 1.25, delay_apply_mode: 'full' };
+  const snapshot = (...devices) => ({ devices_available: true, rules_available: true, devices });
+  const noop = () => {};
+  async function apply(targets, raw, tpl = off) {
+    const calls = [], ack = [];
+    let msg, tone, read;
+    const d = load(js('devices'), ['limitParams','limitIssue','delayControlIssue','doLimit','doDelay','applyTemplate'], {
+      ...core, S, _tplApplying: false, freezeList: noop, setBusy: noop, resetCleanDevInputs: noop,
+      api: { writeGen: 11, action: async (op, p) => {
+        calls.push([op, p.mac]);
+        return { ok: true, status: 'applied', steps: { down: 'verified', up: 'verified' } };
+      } },
+      templateDraft: mac => () => ack.push(mac),
+      loadDevices: async (gen, full) => { read = [gen, full]; if (raw instanceof Error) throw raw; return raw; },
+      toast: (m, k) => { msg = m; tone = k; }
+    });
+    await d.applyTemplate(targets, tpl);
+    return { calls, ack, msg, tone, read };
+  }
+  // 另一管理器在旧快照之后启用 B 的弱网。rule_clear 仅撤销限速，不会动共享的 netem。
+  const batch = await apply([a, b], snapshot(row, changed));
+  assert(batch.tone === 'warn' && /已应用 1\/2 台.*状态已变化/.test(batch.msg), '限速已清但弱网仍生效时不能报模板全部成功 ' + batch.msg);
+  assert(batch.read.join() === '11,true' && batch.ack.join() === a.mac, '仅确认本次完整回读一致的设备');
+  assert(batch.calls.map(x => x[0]).join() === 'rule_clear,rule_clear', '回读发现另一端的新策略后不应重写或补删');
+  // 原生清除无规则的设备时不会创建空规则，读取结果也没有限速开关或数值。
+  const empty = { ...row, limit_enabled: undefined, down_mbps: undefined, up_mbps: undefined };
+  const clear = await apply([a], snapshot(empty));
+  assert(clear.tone === 'ok' && clear.ack.join() === a.mac, '清除无规则设备应为幂等操作 ' + clear.msg);
+  S.devices = [a, { ...b, hasDelay: true, delay: 200 }];
+  const refreshed = await apply([b], snapshot(changed));
+  assert(!refreshed.calls.length && refreshed.tone === 'warn' && /未改动/.test(refreshed.msg), '排队时已看到新弱网时拒绝使用旧配置');
+  S.devices = [a, b];
+  for (const raw of [null, new Error('timeout'), snapshot(), snapshot(row, row), snapshot({ ...row, sim: true }),
+    { ...snapshot(row), rules_available: false }, { devices: [row] }]) {
+    const bad = await apply([a], raw);
+    assert(bad.tone === 'warn' && /已应用 0\/1 台.*未核验/.test(bad.msg) && !bad.ack.length, '完整回读失败或身份不符必须保留草稿 ' + bad.msg);
+  }
+  const custom = { ...off, down: 2.5, up: 0.064, delay: 200, jitter: 7, loss: 1.25 };
+  const applied = { ...changed, limit_enabled: true, down_mbps: '2.5', up_mbps: 0.064 };
+  const ok = await apply([b], snapshot(applied), custom);
+  assert(ok.tone === 'ok' && ok.ack.join() === b.mac, '双向限速和弱网全部匹配时应确认 ' + ok.msg);
+  for (const diff of [{ down_mbps: 0 }, { up_mbps: 0 }, { delay_ms: 201 }, { jitter_ms: 8 }, { loss_pct: 1.24 },
+    { delay_apply_mode: 'egress_only' }, { delay_pending_sync: true }, { limit_pending_sync: true }]) {
+    const bad = await apply([b], snapshot({ ...applied, ...diff }), custom);
+    assert(bad.tone === 'warn' && /已应用 0\/1 台/.test(bad.msg) && !bad.ack.length, '双向状态或数值变化 ' + JSON.stringify(diff));
+  }
+};
+
 cases['control-results'] = function () {
   const h = load(js('core'), ['controlOutcome', 'controlText']);
   function result(status, down, up) {
@@ -418,6 +478,14 @@ cases['control-results'] = function () {
     assert(!r.complete && r.tone === 'warn', '不应确认未下发的方向 ' + up);
   }
   assert(h.controlOutcome({ ok: true }, true, false, true).mode === 'unknown', '兼容旧版的应答');
+  const restore = steps => h.controlOutcome({ok:true,status:'partial',steps},false,false,false);
+  const downOnly = {down:'applied', up:'unsupported'};
+  const restored = restore({...downOnly,delay:'verified',sqm:'partial'});
+  assert(!restored.complete && restored.tone==='warn' && /弱网已清除.*低延迟.*仅.*下行/.test(h.controlText(restored,'弱网')),
+    '弱网已清除时，必须区分低延迟恢复的单向降级');
+  for (const steps of [downOnly, {...downOnly,delay:'failed',sqm:'partial'}, {...downOnly,delay:'verified',sqm:'failed'}]) {
+    assert(!/已清除/.test(h.controlText(restore(steps),'弱网')), '旧接口和失败回执无法确认弱网已清除');
+  }
   for (const [status, app, expected] of [['verified','pending',/已核验.*应用限速待同步/],['applied','failed',/已下发.*应用限速同步失败/]]) {
     const res=h.controlOutcome({ok:true,status,steps:{down:status,app_limits:app}},true,false,true);
     const text=h.controlText(res,'限速');

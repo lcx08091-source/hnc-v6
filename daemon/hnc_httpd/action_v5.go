@@ -307,7 +307,8 @@ func (window queueWindow) clearDelay(hncDir string, p map[string]string) actionR
 	}
 	if sqm.Status == actionStatusPartial {
 		sqm.Detail = "弱网模拟已清除。" + sqm.Detail
-		return sqm
+		// down/up 在此描述 SQM 恢复。弱网已核实清除并保存，客户端不能据此重试清除。
+		return sqm.withStep("delay", actionStepVerified).withStep("sqm", actionStepPartial)
 	}
 	return d.releaseResult(actionResp{OK: true, Status: actionStatusApplied, Detail: "delay cleared"})
 }
