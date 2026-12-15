@@ -655,6 +655,39 @@ async function check(page, preview) {
   assert.deepEqual(issues, []);
   console.log('PASS 设备或规则不可读保留上次完整值，恢复时仅更新未修改的表单');
 
+  // 轮询中新出现的规则读回差异、SQM 提示和 MAC 合并建议，均可能改变输入框前的节点数。
+  const other = { ...observed, mac: devs[1].mac, hostname: devs[1].name, ip: '192.168.1.6', down_mbps: 4 };
+  const fields = ['down', 'up', 'delay', 'jitter', 'loss'];
+  const drafts = ['2.375', '3.25', '101', '9', '3.75'];
+  const readDrafts = () => Promise.all(fields.map(f => field(f).inputValue()));
+  await refresh({ devices: [observed, other] });
+  await open(1);
+  await delayInputs();
+  for (const [i, f] of fields.entries()) await field(f).fill(drafts[i]);
+  const degraded = { ...observed, up_mbps: 0, limit_target_up_mbps: 4, limit_apply_mode: 'down_only', sqm_enabled: true,
+    effective: { reason: 'manual', down_mbps: 16, up_mbps: 4, apply_state: 'partial', observed: { down_mbps: 16, up_mbps: 0 } } };
+  await refresh({ devices: [degraded, other] });
+  assert.match(await card(0).locator('.bw-ctrl').innerText(), /规则读回/);
+  assert.match(await card(0).locator('[data-foldkey^="dly-"]').innerText(), /恢复 SQM/);
+  assert.deepEqual(await readDrafts(), drafts, '新增提示不能丢掉限速和弱网草稿');
+  await refresh({ devices: [observed, other] });
+  assert.deepEqual(await readDrafts(), drafts, '撤下提示也应保留草稿');
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.f), 'loss', '提示变化不能中断输入');
+  await refresh({ devices: [{ ...observed, merge_suggestion: { old_mac: '02:23:45:67:89:ab', score: 90 } }, other] });
+  assert.deepEqual(await readDrafts(), drafts, '合并建议不能替换设备表单');
+  assert.equal(await card(1).locator('[data-f="down"]').inputValue(), '0.5', '另一台设备不能继承草稿');
+  devicesReply = { devices: [{ ...observed, down_mbps: 19, up_mbps: 26 }, other] };
+  await action('apply-limit'); await finish();
+  assert.deepEqual(posts.at(-1), { action: 'rule_set', params: { mac: observed.mac, rate_down: '19mbit', rate_up: '26mbit' } });
+  await refresh({ devices: [observed] });
+  assert.deepEqual(await readDrafts(), ['2', '0.5', ...drafts.slice(2)], '限速已保存只释放带宽输入，弱网仍待提交');
+  devicesReply = { devices: [{ ...observed, delay_enabled: true, delay_ms: 101, jitter_ms: 9, loss_pct: 3.75 }] };
+  await action('apply-delay'); await finish();
+  assert.deepEqual(posts.at(-1), { action: 'delay_set', params: { mac: observed.mac, delay_ms: '101', jitter_ms: '9', loss_pct: '3.75' } });
+  await refresh({ devices: [observed] });
+  assert.deepEqual(await readDrafts(), ['2', '0.5', '', '', ''], '已提交的弱网参数应跟随最新回读');
+  console.log('PASS 读回差异、SQM 和合并建议变化保留同一设备的未提交输入');
+
   const sample = { scope: 'hotspot', mac: observed.mac, src_ip: observed.ip, sport: 49152,
     dst_ip: '198.51.100.1', dport: 443, proto: 'tcp' };
   flowReply = { ok: true, readable: false, flows: [] };

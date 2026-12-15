@@ -497,7 +497,7 @@ function devBody(d) {
   var noSqm = !d.sqm && queueConflict(d, 'sqm'), noAppQos = !d.appQos && queueConflict(d, 'appqos');
   var curTab = (S.devTab && S.devTab[d.mac]) || 'limit';
   if (curTab === 'quota') atNeed(d);
-  var h = '<div class="dev-body">';
+  var h = '<div class="dev-body"><div style="display:contents">';
   if (S.devicesStale || S.rulesStale) h += '<div class="note warn">当前为上次读取的设备和规则，状态可能已变化，请刷新后核对。</div>';
   if (d.sim) h += '<div class="note warn" style="padding:0 2px">这是模拟设备 · 各项操作只改模拟状态，不会碰 tc / iptables</div>';
   h += vpnNote(d);
@@ -509,7 +509,7 @@ function devBody(d) {
   }
 
   // 顶部紧凑 3 格 Bento 快捷开关 + 单行连接速览条 + 3-Tab 分段器
-  h += '<div class="cc-bento-row">' +
+  h += '</div><div class="cc-bento-row">' +
     '<button type="button" class="cc-tile sqm-tile press' + (d.sqm ? ' on sqm-on' : '') + '" data-cc-tog="sqm"' + (!d.sqm && (noSqm || !canHtb) ? ' disabled' : '') + '>' +
       '<span class="cc-orb">' + bentoSvg('sqm') + '</span>' +
       '<span class="cc-txt"><b>低延迟优先</b><small>' + (d.sqm ? d.hasDelay || d.delayPending ? '弱网优先' : '已配置 SQM' : noSqm ? '队列占用' : d.hasDelay || d.delayPending ? '可保存待同步' : '游戏/语音稳帧') + '</small></span>' +
@@ -535,22 +535,25 @@ function devBody(d) {
       '<button type="button" class="linkish" data-act="conns">封锁记录</button></div>';
   }
 
+  h += '<div style="display:contents">';
   if (noSqm || noAppQos) h += '<div class="note warn">' + esc(noSqm || noAppQos) + '，再开启' +
     (noSqm && noAppQos ? '低延迟模式或应用分流' : noSqm ? '低延迟模式' : '应用分流') + '</div>';
   if (typeof v6DeviceEscortStripHtml === 'function') h += v6DeviceEscortStripHtml(d);
-  h += seg('dev-tab', [['limit', '限速分流'], ['quota', '应用配额'], ['conn', '连接画像']], curTab, 'small');
+  h += '</div>' + seg('dev-tab', [['limit', '限速分流'], ['quota', '应用配额'], ['conn', '连接画像']], curTab, 'small');
 
-  // ── Pane 1: 限速分流 (默认首屏仅保留带宽限速 + 按需折叠弱网延迟，清爽一屏见底) ──
+  // 让会增减的提示始终占据同一个 DOM 位置。否则就地刷新可能把输入区复用为提示，
+  // 或在撤下提示时移动仍有焦点的输入框，中断编辑。草稿仍由各设备自己的表单管理。
   var dnStr = mbpsToMBs(d.down), upStr = mbpsToMBs(upTarget(d));
   var dnVal = parseFloat(dnStr) || 0, upVal = parseFloat(upStr) || 0;
   var dnEq = bwEq(dnVal);
   var upEq = !canUp ? (upVal > 0 ? '保留目标' : '当前不可用') : bwEq(upVal);
   var maxDelay = d.sim ? 5000 : 10000;
   h += '<div class="dev-pane" data-dev-pane="limit"' + (curTab === 'limit' ? '' : ' hidden') + '>' +
-    '<div class="ctrl lcc-ctrl bw-ctrl"><div class="ctrl-t" style="justify-content:space-between"><span style="display:flex;align-items:center;gap:7px"><i></i>设备带宽限速</span><button type="button" class="linkish" data-act="tpl">限速模板</button></div>' + effLine(d) +
+    '<div class="ctrl lcc-ctrl bw-ctrl"><div class="ctrl-t" style="justify-content:space-between"><span style="display:flex;align-items:center;gap:7px"><i></i>设备带宽限速</span><button type="button" class="linkish" data-act="tpl">限速模板</button></div>' +
+      '<div style="display:contents">' + effLine(d) +
       (d.applyError ? '<div class="note err">' + esc(d.applyError) + '</div>' : '') +
       (cap('probe_complete') === false ? '<div class="note warn">内核能力尚未确认，等待重测。实际下发结果以服务回包为准。</div>' : '') +
-      (canHtb ? '' : '<div class="note err">当前内核 / tc 不支持 HTB，限速不可用</div>') +
+      (canHtb ? '' : '<div class="note err">当前内核 / tc 不支持 HTB，限速不可用</div>') + '</div>' +
       '<div class="bw-cards">' +
         '<label class="bw-card dn' + (dnVal > 0 ? ' has-val' : '') + '">' +
           '<span class="bw-card-top"><span class="bw-dir"><i class="bw-dot dn"></i>↓ 下行上限</span><span class="bw-eq num" data-bw-eq="down">' + dnEq + '</span></span>' +
@@ -578,9 +581,9 @@ function devBody(d) {
     '</div>' +
     dFold('dly-' + d.mac, 'var(--purple)', '弱网延迟与丢包注入', d.hasDelay ? ('延迟 ' + (d.delay || 0) + 'ms' + (d.jitter ? ' · 抖动 ' + d.jitter + 'ms' : '') + ' · 丢包 ' + (d.loss || 0) + '%' + modeSuffix('delay', d)) : '默认关闭 · 测试用',
       '<div class="note">' + (d.sim ? '模拟设备只预览参数，不注入实际流量。' : '延迟按往返（RTT）填写。双向时下行与上行平分，奇数毫秒多出的 1 ms 分给下行。抖动和丢包率按方向设置。降级时仅作用于下行。') + '</div>' +
-      (canNetem ? '' : '<div class="note err">当前内核不支持 netem</div>') +
+      '<div style="display:contents">' + (canNetem ? '' : '<div class="note err">当前内核不支持 netem</div>') +
       (d.appQos ? '<div class="note warn">请先关闭应用分流</div>' :
-        d.sqm ? '<div class="note warn">弱网优先于低延迟模式，清除弱网后尝试恢复 SQM</div>' : '') +
+        d.sqm ? '<div class="note warn">弱网优先于低延迟模式，清除弱网后尝试恢复 SQM</div>' : '') + '</div>' +
       seg('delay-pre', [[0, '关闭'], [50, '50ms'], [100, '100ms'], [200, '200ms']], delayPreset(d.delay, d.jitter, d.loss), 'small') +
       '<div class="grid2" style="grid-template-columns:1fr 1fr 1fr;margin-top:8px"><label class="field">延迟<span class="box"><input type="number" min="0" max="' + maxDelay + '" placeholder="0" value="' + (d.delay || '') + '" data-f="delay"' + dlDis + '><span class="u">ms</span></span></label>' +
       '<label class="field">抖动<span class="box"><input type="number" min="0" max="5000" placeholder="0" value="' + (d.jitter || '') + '" data-f="jitter"' + dlDis + '><span class="u">ms</span></span></label>' +
@@ -957,7 +960,7 @@ function devCard(d) {
       '</span>' +
       (S.devicesStale || S.rulesStale ? '<span class="dev-rate"><span class="off">待刷新</span></span>' : d.online ? '<span class="dev-rate num"><span class="d">↓ <b data-rx>' + r.v + '</b> ' + r.u + '</span><span class="u">↑ <b data-tx>' + t.v + '</b> ' + t.u + '</span>' + ico(wide() ? 'right' : 'chev', 'chev') + '</span>'
         : '<span class="dev-rate"><span class="off">' + (d.blocked ? '已阻止' : '离线') + '</span>' + ico(wide() ? 'right' : 'chev', 'chev') + '</span>') +
-    '</button>' + mergeRowHtml(d) + (wide() ? '' : '<div class="fold"><div><div class="fold-in">' + (open || closing ? devBody(d) : '') + '</div></div></div>') +
+    '</button>' + (mergeRowHtml(d) || '<div hidden></div>') + (wide() ? '' : '<div class="fold"><div><div class="fold-in">' + (open || closing ? devBody(d) : '') + '</div></div></div>') +
   '</article>';
 }
 /* 「在用」= 此刻按实时速率排出来的应用(后端 conntrack 平滑); 没有实时数据时退回 DPI 的"最近识别" */
@@ -1002,7 +1005,7 @@ function devSide() {
   if (!d) return '<div class="glass empty">点左侧的设备查看和调整规则</div>';
   var macEsc = esc(d.mac);
   return '<div class="glass swap" data-side="' + macEsc + '"><div class="side-head"><span class="av">' + d.icon + '<span class="dot ' + (d.blocked ? 'blocked' : d.online ? 'online' : 'offline') + '"></span></span><div style="min-width:0"><div class="t">' + esc(d.name) + '</div><div class="s mono">' + esc(d.ip || '—') + ' · ' + macEsc + '</div></div></div>' +
-    '<div style="padding:10px 14px 12px" class="dev-name">' + (badges(d) || '<span class="badge b-ok">无规则</span>') + '</div>' + mergeRowHtml(d) + devBody(d) + '</div>';
+    '<div style="padding:10px 14px 12px" class="dev-name">' + (badges(d) || '<span class="badge b-ok">无规则</span>') + '</div>' + (mergeRowHtml(d) || '<div hidden></div>') + devBody(d) + '</div>';
 }
 /* 列表顺序冻结: 有卡片展开着 / 刚在列表里点过 / 刚做完操作的几秒内, 已在屏幕上的卡片保持原来的先后,
  * 新出现的排到后面。此前封锁一台设备、改个名字, 下一次轮询它就按「在线 / 封锁 / 名字」重排跳到别处,
