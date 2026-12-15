@@ -15,6 +15,7 @@ package main
 
 import (
 	"hnc.io/dpid/alert"
+	"hnc.io/dpid/notify"
 
 	"bytes"
 	"context"
@@ -1062,6 +1063,10 @@ func (s *server) SampleBlackboxOnce(now time.Time) (BlackboxFrame, *BlackboxInci
 }
 
 func (s *server) sampleBlackbox(now time.Time, force bool) (BlackboxFrame, *BlackboxIncident) {
+	return s.sampleBlackboxWithNotify(now, force, notify.Emit)
+}
+
+func (s *server) sampleBlackboxWithNotify(now time.Time, force bool, emit func(string, string)) (BlackboxFrame, *BlackboxIncident) {
 	var in BlackboxTickInput
 	in.Now = now
 	if s == nil {
@@ -1216,7 +1221,29 @@ func (s *server) sampleBlackbox(now time.Time, force bool) (BlackboxFrame, *Blac
 		}
 		in.Devices = samples
 	}
-	return globalJitterBlackbox.RecordSample(in)
+	// 仅处理本轮新定格的事件。手动抓帧和上面的空闲回放不能触发通知，
+	// 也不能把设备名、应用或诊断文本发到锁屏。
+	frame, incident := globalJitterBlackbox.RecordSample(in)
+	if !force && incident != nil && in.canNotifySpike(incident.Reason) {
+		emit(s.hncDir, "network")
+	}
+	return frame, incident
+}
+
+func (in BlackboxTickInput) canNotifySpike(reason string) bool {
+	// RecordSample 已对实测延迟做时效及去重检查。
+	if reason == "rtt_spike" || reason == "rtt_and_bw_spike" {
+		return in.rttSampledAtMs > 0
+	}
+	// 设备表读失败时 RateLoop 会保留上次速率。若带宽事件混入过时
+	// 或模拟的设备读数，仍保留黑匣子现场，但不作为系统提醒依据。
+	for _, d := range in.Devices {
+		age := in.Now.Sub(in.rateSamples[d.MAC].ts)
+		if age < 0 || age >= rateIdleZeroSec*time.Second || isSimMAC(d.MAC) {
+			return false
+		}
+	}
+	return reason == "bw_saturated"
 }
 
 // StartBlackboxFlightLoop 启动事件驱动四档休眠飞行记录仪协程:
@@ -1419,6 +1446,7 @@ var (
 		"limit_policies.json",
 		"autorate.json",
 		"alerts_config.json",
+		"notifications.json",
 		"app_controls.json",
 		"dns_takeover.json",
 		"encdns.json",
@@ -1752,6 +1780,10 @@ func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error
 	case "alerts_config.json":
 		_, _, err := alert.DecodeConfig(canon)
 		return err
+	case "notifications.json":
+		if _, err := notify.DecodeConfig(canon); err != nil {
+			return fmt.Errorf("notifications.json: %w", err)
+		}
 	case "rules.json":
 		if !validRuleContainers(rootObj) {
 			return errors.New("rules.json: invalid devices or access lists")
@@ -1979,7 +2011,7 @@ func ExportBackupBundle(hncDir string) (V6BackupBundle, error) {
 				return V6BackupBundle{}, fmt.Errorf("cannot sanitize rules: %w", err)
 			}
 		}
-		if name == "app_limits.json" {
+		if name == "app_limits.json" || name == "notifications.json" {
 			if err := validateBackupFileSemanticsWithDir(hncDir, name, canon); err != nil {
 				return V6BackupBundle{}, err
 			}

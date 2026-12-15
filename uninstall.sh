@@ -236,7 +236,7 @@ backup_config() (
     for _src in "$DATA"/rules.json "$DATA"/device_names.json "$DATA"/templates.json "$DATA"/remote_tokens.json \
                 "$DATA"/tokens.json "$DATA"/self_firewall.json "$DATA"/mac_aliases.json "$DATA"/conn_blocks.json \
                 "$DATA"/app_limits.json "$DATA"/limit_policies.json "$DATA"/limit_ctl_state.json \
-                "$DATA"/autorate.json "$DATA"/alerts_config.json \
+                "$DATA"/autorate.json "$DATA"/alerts_config.json "$DATA"/notifications.json \
                 "$DATA"/app_controls.json "$DATA"/dns_takeover.json "$DATA"/encdns.json "$DATA"/dpi_user_rules.json \
                 "$DATA"/phone_usage_config.json "$DATA"/dpi_experiment.json "$DATA"/device_ident_override.json \
                 "$DATA"/startup_fp.json "$DATA"/fp_prototypes.json "$DATA"/dpi_self_config.json \
