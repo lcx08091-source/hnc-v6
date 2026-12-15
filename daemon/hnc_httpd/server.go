@@ -370,7 +370,7 @@ var webrootDiskDir = "/data/adb/modules/hotspot_network_control/webroot/"
 var webuiAssets = []string{
 	"css/base.css", "css/apple.css", "css/liquid.css",
 	"js/core.js", "js/fx.js", "js/devices.js", "js/apps.js",
-	"js/stats.js", "js/settings.js", "js/settings_panel.js", "js/sheets.js", "js/radio.js", "js/vector_v6.js", "js/main.js",
+	"js/stats.js", "js/settings.js", "js/settings_panel.js", "js/sheets.js", "js/vector_v6.js", "js/radio.js", "js/main.js",
 }
 
 var webuiVersionedAssets = append([]string{"hyalite.js"}, webuiAssets...)
