@@ -138,6 +138,15 @@ func (c *limitCtl) manualResult(action string, p map[string]string, r actionResp
 	}
 	if s.observeRule(obs[mac], action) {
 		c.dirty = true
+		// 手动采纳了与临时策略相同的值时，规则读回也不会变化。
+		// 发布独立副本，避免在下一次 tick 前仍把旧基线交给编辑器。
+		c.viewMu.Lock()
+		if v, exists := c.view[mac]; exists {
+			base := s.Base
+			v.manual = &base
+			c.view[mac] = v
+		}
+		c.viewMu.Unlock()
 		if err := c.saveStateLocked(time.Now(), false); err != nil {
 			return failed(fmt.Sprintf("手动动作已执行，手动基线写入失败：%v", err))
 		}
@@ -260,6 +269,9 @@ func (c *limitCtl) annotateDevices(rows []map[string]interface{}, rulesOK ...boo
 		} else if row["sim"] != true && v.Effective["sim"] != true {
 			_, hasStatus := row["status"]
 			stale := hasStatus && o != v.observation
+			if stale {
+				v.manual = nil
+			}
 			lostOnline := hasOnline && !online && v.Effective["applied"] == true && !v.goal.Blocked
 			if !available || stale || lostOnline {
 				v.Effective = maps.Clone(v.Effective)
@@ -282,6 +294,15 @@ func (c *limitCtl) annotateDevices(rows []map[string]interface{}, rulesOK ...boo
 		}
 		if v.Schedule != nil {
 			row["schedule"] = v.Schedule
+		}
+		// 编辑和撤销需要原手动设置。只随同一轮可信规则发送，
+		// 保留顶层实际规则和 effective 的临时目标。
+		if v.manual != nil && available && issue == "" && row["sim"] != true {
+			v.Effective = maps.Clone(v.Effective)
+			v.Effective["manual_limit"] = map[string]any{
+				"down_mbps": kbitToMbps(v.manual.DownKbit),
+				"up_mbps":   kbitToMbps(v.manual.UpKbit),
+			}
 		}
 		row["effective"] = v.Effective
 	}

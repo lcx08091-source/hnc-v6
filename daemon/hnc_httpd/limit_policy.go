@@ -483,6 +483,7 @@ type ctlStateFile struct {
 type limitView struct {
 	goal        limitRule
 	observation limitObservation
+	manual      *limitRule             // 本次调度保存的手动值，独立于临时策略和内核读回
 	Quota       map[string]interface{} `json:"quota,omitempty"`
 	Schedule    map[string]interface{} `json:"schedule,omitempty"`
 	Effective   map[string]interface{} `json:"effective"`
@@ -1272,6 +1273,10 @@ func (c *limitCtl) tick(now time.Time) {
 		}
 
 		v := limitView{goal: eff.Rule, Effective: effView(eff)}
+		if !sim && rulesOK && s.Adopted && s.Applying == nil {
+			base := s.Base
+			v.manual = &base
+		}
 		triggered := exceeded && eff.Reason == "quota"
 		if q != nil {
 			v.Quota = map[string]interface{}{

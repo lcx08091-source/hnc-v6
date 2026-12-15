@@ -165,6 +165,24 @@ async function check(page, preview) {
     assert.deepEqual(posts, [{ action: 'rule_set', params: { mac: devs[0].mac, rate_down: expected, rate_up: '3600kbit' } }]);
   }
   console.log('PASS 修改上行保留下行千比特精度');
+  const night = { limitOn: true, down: 2, up: 1, eff: { reason: 'schedule', down_mbps: 2, up_mbps: 1,
+    manual_limit: { down_mbps: 10, up_mbps: 5 }, applied: true, observation_available: true } };
+  await setup({ dev: night }); await open();
+  assert.equal(await field('down').inputValue(), '1.25');
+  assert.equal(await field('up').inputValue(), '0.625');
+  await field('down').fill('1.5'); await action('apply-limit'); await finish();
+  assert.equal(posts[0].params.rate_up, '5mbit', '另一方向应保留手动值');
+  await setup({ dev: night }); await open();
+  await action('clear-limit'); await finish();
+  await tap(page.locator('#undo-btn'));
+  await page.waitForFunction(() => testToasts.length > 1);
+  await finish();
+  assert.deepEqual(posts.map(p => p.action), ['rule_clear', 'rule_set']);
+  assert.deepEqual(posts[1].params, { mac: devs[0].mac, rate_down: '10mbit', rate_up: '5mbit' });
+  await setup({ dev: { ...night, eff: { ...night.eff, reason: 'quota', manual_limit: null } } }); await open();
+  await action('clear-limit'); await finish();
+  assert.equal(await page.evaluate(() => window.testUndo), null, '缺少手动目标时不可用临时值撤销');
+  console.log('PASS 时段限速下只改一个方向及清除撤销不会带入临时目标');
   await setup({ caps: noUp, dev: { limitOn: true, up: 8 } }); await open();
   assert.equal(await field('up').inputValue(), '1');
   assert.equal(await card(0).locator('[data-lcc-preset="0"].on').count(), 0);

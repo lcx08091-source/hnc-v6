@@ -448,6 +448,16 @@ function appTimeSheet(d, id, name) {
   var del = $('#atm-del'); if (del) del.onclick = function () { closeSheet(); deviceFilterChange(d, 'app_time_limit_del', { app_id: id }, '取消「' + name + '」限时'); };
 }
 function upTarget(d) { return d.targetUp > 0 ? d.targetUp : d.up; }
+// 编辑器和撤销只使用手动值。保留卡片徽标和策略行上的实际规则与临时目标。
+function editableLimit(d) {
+  var e = d.eff || {}, m = e.manual_limit;
+  var temporary = !d.sim && (e.reason === 'quota' || e.reason === 'schedule');
+  if (!d.sim && e.observation_available !== false && m && !rateIssue(m.down_mbps, m.up_mbps)) {
+    return { down: m.down_mbps, up: m.up_mbps, temporary: temporary, known: true };
+  }
+  // 旧接口只返回临时值时，撤销会把临时值永久存为手动限速。
+  return { down: d.down, up: upTarget(d), temporary: temporary, known: !temporary };
+}
 function presetUp(down) { return down > 0 ? Math.max(0.2, +(down * 0.5).toFixed(1)) : 0; }
 function samePreset(v, down, up, canUp) {
   return down === v && (v && !canUp ? !up : up === presetUp(v));
@@ -543,7 +553,8 @@ function devBody(d) {
 
   // 让会增减的提示始终占据同一个 DOM 位置。否则就地刷新可能把输入区复用为提示，
   // 或在撤下提示时移动仍有焦点的输入框，中断编辑。草稿仍由各设备自己的表单管理。
-  var dnStr = mbpsToMBs(d.down), upStr = mbpsToMBs(upTarget(d));
+  var editor = editableLimit(d);
+  var dnStr = mbpsToMBs(editor.down), upStr = mbpsToMBs(editor.up);
   var dnVal = parseFloat(dnStr) || 0, upVal = parseFloat(upStr) || 0;
   var dnEq = bwEq(dnVal);
   var upEq = !canUp ? (upVal > 0 ? '保留目标' : '当前不可用') : bwEq(upVal);
@@ -551,6 +562,7 @@ function devBody(d) {
   h += '<div class="dev-pane" data-dev-pane="limit"' + (curTab === 'limit' ? '' : ' hidden') + '>' +
     '<div class="ctrl lcc-ctrl bw-ctrl"><div class="ctrl-t" style="justify-content:space-between"><span style="display:flex;align-items:center;gap:7px"><i></i>设备带宽限速</span><button type="button" class="linkish" data-act="tpl">限速模板</button></div>' +
       '<div style="display:contents">' + effLine(d) +
+      (editor.temporary ? '<div class="note">' + (editor.known ? '下方编辑手动限速，临时策略结束后恢复。' : '手动限速暂时无法读取。下方是当前规则，保存会替换手动设置。') + '</div>' : '') +
       (d.applyError ? '<div class="note err">' + esc(d.applyError) + '</div>' : '') +
       (cap('probe_complete') === false ? '<div class="note warn">内核能力尚未确认，等待重测。实际下发结果以服务回包为准。</div>' : '') +
       (canHtb ? '' : '<div class="note err">当前内核 / tc 不支持 HTB，限速不可用</div>') + '</div>' +
@@ -1344,7 +1356,7 @@ function rollNum(el, str, unit) {
 }
 function shapeOf() { return [S.devLoaded, S.devicesStale, S.rulesStale, S.appLimitsStale].join(':') + '|' + S.devices.map(function (d) { return [d.mac, S.hiddenOffline && S.hiddenOffline[d.mac] ? 1 : 0, d.ip, d.merge ? d.merge.old_mac + '/' + d.merge.score : '', d.vpn ? d.vpn.level : '', d.rmac ? 1 : 0, d.mergedInto, d.mergedFrom || '', d.mergedFromName || '', d.autoInhFrom || '', d.iface || '', d.online ? 1 : 0, d.blocked ? 1 : 0, d.down, d.up, d.targetUp, d.delay, d.jitter, d.loss, d.sqm ? 1 : 0, d.wl ? 1 : 0, d.appQos ? 1 : 0, d.name, d.limitMode, d.delayMode, d.limitPending, d.delayPending, d.applyError, d.sim ? 1 : 0,
   /* HNC-04: 新增的下发/核验状态也要进签名, 否则设备卡不会随状态变化重绘 */
-  d.eff ? [d.eff.reason, d.eff.blocked ? 1 : 0, d.eff.down_mbps, d.eff.up_mbps, d.eff.apply_error || '', d.eff.apply_state || '', d.eff.applied ? 1 : 0, d.eff.verified ? 1 : 0, d.eff.pending_sync ? 1 : 0, d.eff.blocked_pending_release, d.eff.observation_available, JSON.stringify(d.eff.observed), JSON.stringify(d.eff.steps)].join(',') : '', d.quota ? [d.quota.state, d.quota.applied ? 1 : 0, d.quota.daily_gb, d.quota.monthly_gb, d.quota.action, d.quota.throttle_mbps, d.quota.throttle_up_mbps, d.quota.triggered, d.quota.apply_state || '', d.quota.verified ? 1 : 0, d.quota.pending_sync ? 1 : 0,
+  d.eff ? [d.eff.reason, d.eff.blocked ? 1 : 0, d.eff.down_mbps, d.eff.up_mbps, d.eff.apply_error || '', d.eff.apply_state || '', d.eff.applied ? 1 : 0, d.eff.verified ? 1 : 0, d.eff.pending_sync ? 1 : 0, d.eff.blocked_pending_release, d.eff.observation_available, JSON.stringify(d.eff.observed), JSON.stringify(d.eff.manual_limit), JSON.stringify(d.eff.steps)].join(',') : '', d.quota ? [d.quota.state, d.quota.applied ? 1 : 0, d.quota.daily_gb, d.quota.monthly_gb, d.quota.action, d.quota.throttle_mbps, d.quota.throttle_up_mbps, d.quota.triggered, d.quota.apply_state || '', d.quota.verified ? 1 : 0, d.quota.pending_sync ? 1 : 0,
     d.quota.used_today, d.quota.used_month, d.quota.billing_day, d.quota.exceeded_period, d.quota.apply_error,
     d.quota.history_status, d.quota.history_reason, d.quota.preserved].join(',') : '',
   d.sched ? JSON.stringify(d.sched.windows) + ',' + d.sched.active_window_index : '', d.appControlsUnknown, d.appControlsPending,
@@ -1506,8 +1518,9 @@ function templateDraft(mac) {
 function deviceControl(d, box, button, delay, clear) {
   var target = d.mac, name = d.name, label = delay ? '弱网' : '限速';
   var scope = button.closest(delay ? '[data-foldkey]' : '.bw-ctrl') || box;
-  var original = delay ? [d.delay, d.jitter, d.loss] : [d.down, upTarget(d)];
-  var enabled = delay ? d.hasDelay : d.limitOn;
+  var editor = delay ? null : editableLimit(d);
+  var original = delay ? [d.delay, d.jitter, d.loss] : [editor.down, editor.up];
+  var enabled = delay ? d.hasDelay : !!(editor.down || editor.up);
   var values = delay ? ['delay', 'jitter', 'loss'] : ['down', 'up'];
   var input = values.map(function (f) {
     var v = clear ? 0 : readNum(box, f);
@@ -1526,7 +1539,7 @@ function deviceControl(d, box, button, delay, clear) {
     }, feedback);
   };
   return devAct(target, function () { return send(d, input).then(acknowledge); },
-    feedback, button, !clear || enabled ? { undo: undo } : null);
+    feedback, button, (delay || editor.known) && (!clear || enabled) ? { undo: undo } : null);
 }
 /* 网关保护: 看起来像路由器/网关的设备, 封锁前多问一句(旧版告警面板里的「拉黑」绕过了这一步) */
 function looksLikeGateway(d) {

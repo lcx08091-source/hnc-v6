@@ -1864,11 +1864,13 @@ GET `/api/sim`(仅 GET,其他方法 405):
 "effective": {                      // 每行都有
   "down_mbps": 1, "up_mbps": 0.5, "blocked": false,
   "reason": "manual|schedule|quota|block",
+  "manual_limit": {"down_mbps": 10, "up_mbps": 5}, // 可选，供手动编辑和撤销
   "apply_error": "…",               // 可选: 上次落地失败
   "sim": true, "enforced": false    // 仅模拟设备
 }
 ```
 
+- `effective.manual_limit` 只在控制器持有与设备行一致的手动基线时返回。临时策略生效期间，表单编辑和撤销使用这两个手动目标。卡片继续展示当前规则与临时目标。旧接口或基线不可用时，不能用临时目标执行撤销。
 - 没有策略的设备:`quota=null, schedule=null`,`effective` 由行内 `status/limit_enabled/down_mbps/up_mbps` 给出(reason `manual`/`block`)。
 - **模拟设备**:策略照常保存,控制器只算视图、**永不 apply、不落状态、不发告警**。基线 = 模拟设备自己的限速/拉黑状态;
   `used_today` = 模拟今日积分字节,`used_month` = 今日 + 本计费周期此前每天的估算(与 `/api/usage_month` 同一估算),
