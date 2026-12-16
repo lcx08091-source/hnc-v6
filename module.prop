@@ -1,7 +1,7 @@
 id=hotspot_net_ctl
 name=Hotspot Network Control (HNC)
-version=v6.3.0-alpha.1
-versionCode=6029101
+version=v6.3.0-alpha.2
+versionCode=6029102
 author=HNC Team
-description=HNC v6.3.0-alpha.1 · Dev 预发布。新增蜂窝评估、USB 自动共享、热点性能模式和系统通知。实验功能需真机验证。
+description=HNC v6.3.0-alpha.2 · Dev 预发布。第四版 WebUI，优化小屏输入、信号分级和设置入口。蜂窝锁定与应用内切换暂未开放。
 updateJson=https://raw.githubusercontent.com/lcx08091-source/hnc-v6/main/update.json

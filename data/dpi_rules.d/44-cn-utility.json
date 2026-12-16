@@ -1,7 +1,7 @@
 {
   "schema_version": "2.0",
   "subset": "44-cn-utility",
-  "rules_version": "hnc-curated-v6.3.0-alpha.1#44-cn-utility",
+  "rules_version": "hnc-curated-v6.3.0-alpha.2#44-cn-utility",
   "rules": [
     {
       "id": "coolapk",

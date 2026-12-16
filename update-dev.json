@@ -1,6 +1,6 @@
 {
-  "version": "v6.3.0-alpha.1",
-  "versionCode": 6029101,
-  "zipUrl": "https://github.com/lcx08091-source/hnc-v6/releases/download/v6.3.0-alpha.1/HNC-v6_3_0-alpha_1-arm64.zip",
-  "changelog": "https://raw.githubusercontent.com/lcx08091-source/hnc-v6/v6.3.0-alpha.1/CHANGELOG.md"
+  "version": "v6.3.0-alpha.2",
+  "versionCode": 6029102,
+  "zipUrl": "https://github.com/lcx08091-source/hnc-v6/releases/download/v6.3.0-alpha.2/HNC-v6_3_0-alpha_2-arm64.zip",
+  "changelog": "https://raw.githubusercontent.com/lcx08091-source/hnc-v6/v6.3.0-alpha.2/CHANGELOG.md"
 }
