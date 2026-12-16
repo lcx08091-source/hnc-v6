@@ -255,6 +255,26 @@ async function verify(page, html, call) {
   assert.match(await status.innerText(),/试发结果待确认/);
   console.log('PASS 并发版本冲突、回读不符、断连后只重读、拒绝残缺配置');
 
+  // 另一窗口切换了投递方式，旧面板不能按未展示的新方式直接发出通知。
+  await call('restart');
+  delivery='posted';
+  assert.equal(await mode.inputValue(), 'root');
+  const changed = await submit({...latest().config,mode:'shell'},latest().revision);
+  assert.equal(changed.status,200);
+  n=events.length;
+  await tap(test);
+  assert.equal(events[n].sends,changed.sends,'陈旧面板不应使用另一窗口设置的发送方式');
+  assert.deepEqual(methods(n),['POST','GET']);
+  assert.equal(events[n].status,409);
+  assert.match(await status.innerText(),/设置已变更/);
+  assert.equal(await mode.inputValue(),'shell');
+  await tap(test);
+  assert.equal(latest().status,200);
+  assert.equal(latest().sends,changed.sends+1);
+  assert.equal(latest().mode,'shell');
+  assert.match(await last.innerText(),/测试通知 [0-9]{4}.*Shell.*查到系统记录/);
+  console.log('PASS 试发前检查配置版本，过期面板不投递，刷新后可立即重试');
+
   // 暂存旧面板已经读到的本机结果，等新面板的远程结果先抵达。
   await close();
   await page.evaluate(()=>{

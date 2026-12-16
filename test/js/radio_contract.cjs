@@ -47,6 +47,10 @@ func TestWebUIRadioContract(t *testing.T) {
 			level := radioLevel{RAT: "NR", RSRP: &dbm}
 			a.Levels = []radioLevel{level}
 			a.Serving = []radioCell{{radioLevel: level, Band: "n78", ARFCN: 625000, PCI: 321, Role: "serving", Age: &age, Samples: 1}}
+			if in.Mode == "other" {
+				a.Slot = 2
+				a.Serving[0].PCI, a.Serving[0].Age = 0, nil
+			}
 			return a, nil
 		}
 		s.radioAPI.qualityHook = func(context.Context) (radioQualityResult, error) {
@@ -58,6 +62,9 @@ func TestWebUIRadioContract(t *testing.T) {
 		}
 		s.radioAPI.preferenceHook = func(_ context.Context, op, token string) (radioPreferenceStatus, error) {
 			p := radioPreferenceStatus{State: "readonly", Detail: "仅可查看用户偏好", Known: true, Slot: 1, NRAllowed: nr, CanSettings: true}
+			if in.Mode == "other" {
+				p.Slot = 2
+			}
 			if op == "settings" {
 				p.State, p.Detail = "settings", "已请求打开系统网络设置"
 				return p, nil
@@ -154,6 +161,18 @@ async function verify(page, html, call) {
       drop=false;
       return route.abort();
     }
+    // 模拟中间层返回残缺字段，不能从本次无效结果推断正常状态。
+    if (mode==='partial' && data.status===200) {
+      const response=JSON.parse(data.body);
+      if (response.assessment) delete response.assessment.serving[0].pci;
+      if (response.quality) delete response.quality.p90_ms;
+      data.body=JSON.stringify(response);
+    }
+    if (mode==='trialEnd' && event.op==='state') {
+      const response=JSON.parse(data.body);
+      response.preference.seconds=2;
+      data.body=JSON.stringify(response);
+    }
     return route.fulfill({status:data.status,body:data.body,contentType:'application/json'});
   });
   await page.addInitScript(()=>{window.testFetch=window.fetch.bind(window);});
@@ -223,6 +242,43 @@ async function verify(page, html, call) {
   assert.equal(latest().status,429);
   assert.doesNotMatch(await latency.textContent(),/32\.5|88\.5/);
   assert.match(await status.textContent(),/15 秒/);
+  // 刷新偏好确认换卡时，旧卡的服务小区及测量结果必须同时清空。
+  await call('restart');
+  await tap('quality');
+  mode='other';
+  await tap('state');
+  assert.match(await pref.textContent(),/卡 2/);
+  assert.doesNotMatch(await observation.textContent(),/625000/);
+  assert.doesNotMatch(await latency.textContent(),/32\.5/);
+  await tap('assess');
+  assert.match(await observation.innerText(),/n78.*625000.*PCI 0/);
+  assert.match(await observation.innerText(),/时效未知/);
+  mode='';
+  await call('restart');
+  await tap('quality');
+  assert.match(await latency.textContent(),/32\.5/);
+  assert.doesNotMatch(await observation.textContent(),/625000/);
+  assert.doesNotMatch(await pref.textContent(),/卡 2/);
+  await tap('state');
+  await tap('assess');
+  await call('restart');
+  await tap('quality');
+  assert.match(await observation.innerText(),/625000/);
+  assert.match(await latency.textContent(),/32\.5/);
+  await tap('settings');
+  assert.doesNotMatch(await observation.textContent(),/625000/);
+  assert.doesNotMatch(await latency.textContent(),/32\.5/);
+  assert.match(await pref.textContent(),/已请求打开系统网络设置/);
+  console.log('PASS 偏好换卡、测量换卡、跳系统设置清理旧读数，PCI 0 和时效未知保留');
+
+  await call('restart');
+  mode='partial';
+  await tap('assess');
+  assert.match(await observation.innerText(),/频点 625000.*PCI —/);
+  assert.doesNotMatch(await observation.textContent(),/undefined|null/);
+  await tap('quality');
+  assert.match(await status.textContent(),/结果不完整/);
+  assert.doesNotMatch(await latency.textContent(),/32\.5|同卡上轮比较|中位数/);
   await call('restart');
   mode='empty';
   await tap('quality');
@@ -250,19 +306,45 @@ async function verify(page, html, call) {
   await tap('state');
   assert.equal((await confirm('disable_nr')).nr,false);
   assert.match(await pref.textContent(),/临时偏好已回读/);
+  // 模拟试用最后两秒发起评估，网络回执在倒计时结束后才抵达。
+  mode='trialEnd';
+  await call('restart');
+  await tap('state');
+  let resume;
+  hold={op:'assess',until:new Promise(r=>{resume=r;})};
+  const trialRead=page.waitForRequest(base+prefix+'assess');
+  await button('assess').tap();
+  await trialRead;
+  try {
+    await page.waitForFunction(()=>document.querySelector('#radio-pref').textContent.includes('试用时间已到'));
+  } finally {
+    resume(); hold=null;
+  }
+  await idle();
+  assert.doesNotMatch(await observation.textContent(),/625000/);
+  assert.match(await status.textContent(),/重新采样/);
+  mode='ready';
+  await tap('state');
   assert.equal((await confirm('restore')).nr,true);
   await tap('state');
+  await call('restart');
+  await tap('assess');
+  await tap('quality');
+  assert.match(await observation.innerText(),/625000/);
+  assert.match(await latency.textContent(),/32\.5/);
   drop=true;
   const lost=await confirm('disable_nr');
   assert.equal(lost.trial,true);
   assert.equal(lost.changes,3);
+  assert.doesNotMatch(await observation.textContent(),/625000/);
+  assert.doesNotMatch(await latency.textContent(),/32\.5/);
   await tap('state');
   assert.equal(latest().changes,3);
   assert.equal((await confirm('keep')).trial,false);
   await tap('state');
   assert.equal((await confirm('allow_nr')).nr,true);
   assert.equal((await confirm('restore')).nr,false);
-  console.log('PASS 试用、保留、恢复、取消、冲突、回执中断只重读，电话服务为替身');
+  console.log('PASS 试用、到期迟到回执隔离、保留、恢复、取消、冲突、回执中断只重读，电话服务为替身');
 
   // 旧会话的敏感回执不得污染下一张面板。重新打开时模拟远程请求。
   await call('restart');
@@ -298,7 +380,19 @@ async function verify(page, html, call) {
   await page.locator('#p-settings [data-act="radio-open"]').tap();
   await idle();
   assert.deepEqual(ops(n),['state']);
+  // API 的空闲回执可能早于弹层首帧，额外核对按钮在打开动画内变为可见。
+  await button('assess').waitFor({state:'visible',timeout:1200});
   assert(await button('assess').isVisible());
+  const lock=panel.locator('.radio-lock summary');
+  await lock.locator('.badge').waitFor({state:'visible',timeout:1200});
+  assert.match(await lock.innerText(),/频段.*频点.*PCI[\s\S]*锁定未开放/);
+  assert(await lock.evaluate(el=>{
+    const box=el.getBoundingClientRect(), view=el.closest('#sheet-body').getBoundingClientRect();
+    return box.top>=view.top && box.bottom<=view.bottom;
+  }));
+  await lock.tap();
+  assert.match(await panel.innerText(),/锁频段、锁频点和锁 PCI/);
+  assert.deepEqual(ops(n),['state']);
   assert(events.every(e=>e.method==='POST'));
   assert.deepEqual(errors,[]);
   console.log('PASS 无信号入口、远程拒绝、旧评估回执隔离、窄屏');

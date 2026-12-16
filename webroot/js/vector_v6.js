@@ -2112,8 +2112,8 @@ function v6DevicesStripHtml() {
   }
 
   var goTarget = unreadLg > 0 ? 'go-privacy' : (!hsActive ? 'go-host' : 'go-vector');
-  var ctaLabel = !hsActive && unreadLg <= 0 ? '本机守护 ' : '护航中心 ';
-  return '<div class="glass v6-dev-banner press" data-mkey="v6-dev-banner" data-v6-act="' + goTarget + '" role="button" tabindex="0" aria-label="打开智能护航与本机守护">' +
+  var ctaLabel = unreadLg > 0 ? '隐私安检' : !hsActive ? '本机守护' : '护航中心';
+  return '<div class="v6-dev-banner press" data-mkey="v6-dev-banner" data-v6-act="' + goTarget + '" role="button" tabindex="0" aria-label="打开' + ctaLabel + '">' +
     '<div class="v6-dev-banner-l">' +
       '<span class="v6-dot ' + dotCls + '"></span>' +
       '<span class="txt">' + escapeHtml(parts.join(' · ')) + '</span>' +
@@ -2398,7 +2398,7 @@ function v6RenderArbiterBarHtml() {
     '<div class="v6-lat-top">' +
       '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
         '<span class="v6-dot warn"></span>' +
-        '<b>当前总带宽压速来源：' + escapeHtml(arb.sourceLabel) + '</b>' +
+        '<b>总带宽策略 · ' + escapeHtml(arb.sourceLabel) + '</b>' +
       '</div>' +
       (ceilParts.length ? '<span class="v6-mono-badge b-warn">' + escapeHtml(ceilParts.join(' · ')) + '</span>' : '<span class="v6-mono-badge b-warn">自动控速生效中</span>') +
     '</div>' +

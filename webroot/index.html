@@ -793,7 +793,7 @@
   background:rgba(12,20,34,.48);
   box-shadow:inset 0 1px 0 rgba(220,238,255,.16),0 0 0 .5px rgba(190,225,255,.12);
 }
-@media (max-width:440px){
+@media (max-width:540px){
   [data-glass="liquid"] .ahero .stats,
   [data-style="cyber"] .ahero .stats,
   :root:not([data-style]):not([data-glass="liquid"]) .ahero .stats{
@@ -2474,7 +2474,7 @@ html.has-wallpaper[data-glass] .tabbar::after{
   :root[data-glass="frosted"] .header{padding-left:18px;padding-right:18px;height:calc(var(--hnc-safe-top) + 58px)}
   :root[data-glass="frosted"] .page{padding-top:calc(var(--hnc-safe-top) + 72px)}
 }
-@media (max-width:440px){
+@media (max-width:540px){
   :root[data-glass="frosted"] .ahero .stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
 }
 :root[data-glass="frosted"] .glass{
@@ -4349,10 +4349,7 @@ html.has-wallpaper:not([data-style="cyber"]) .hbtn{
 /* 窄屏与宿主内嵌预览顶栏防拥挤排布：区分 3 列玻璃 Hero 与 5 列分割线 Hero */
 @media (max-width: 460px) {
   .header #sig-pill:not([hidden]) + #mode-pill { display: none !important; }
-  [data-glass] .hero:not(.v6-hero) { grid-template-columns: minmax(0, 1.12fr) minmax(0, 1.12fr) minmax(74px, .82fr) !important; gap: 8px !important; }
-  :root:not([data-glass]) .hero:not(.v6-hero) { grid-template-columns: minmax(0, 1.12fr) 1px minmax(0, 1.12fr) 1px minmax(72px, .82fr) !important; }
-  [data-glass] .hero:not(.v6-hero) > div:not(.hero-div):not(.hero-spark-hud) { padding: 10px 10px !important; }
-  .hero .hero-v { font-size: 23px !important; }
+
 }
 
 /* ───────────────────────────────────────────────────────────────────────────
@@ -6316,12 +6313,50 @@ html.has-wallpaper[data-theme="dark"] .undo-pill {
 </style>
 <!-- 首帧前按本地偏好设好主题/风格/玻璃浓度, 避免外链脚本加载期间先闪一下默认样式(与 fx.js applyTheme / applyGlassTint 一致, 之后由它接管) -->
 <script>(function () { try { var r = document.documentElement, g = function (k) { try { var v = localStorage.getItem(k); if (v !== null && v !== undefined) return v; } catch (_) {} var bp = window.__HNC_BOOT_PREFS__; return (bp && bp[k] !== undefined && bp[k] !== null) ? String(bp[k]) : null; }, t = g('hnc6.theme'), s = g('hnc6.style'), gm = (!window.__HNC_PREVIEW_VARIANT__ && g('hnc6.glass_mode') === 'frosted') ? 'frosted' : 'liquid', wp = g('hnc6.wp_id'); if (!s && window.__HNC_PREVIEW_VARIANT__) s = 'liquid'; var sysDk = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches; var resT = (t === 'light' || t === 'dark') ? t : (sysDk ? 'dark' : 'light'); r.setAttribute('data-theme', resT); r.setAttribute('data-theme-mode', (t === 'light' || t === 'dark') ? t : 'auto'); if (parseFloat(g('hnc6.wp_blur')) > 0) r.setAttribute('data-wp-blurred', '1'); var lv = window.__HNC_PREVIEW_VARIANT__ || g('hnc6.lg_variant'); r.setAttribute('data-lg-variant', (lv === 'prism' || lv === 'dew') ? lv : 'pure'); if (s === 'liquid') { r.setAttribute('data-style', 'apple'); r.setAttribute('data-glass', gm); } else if (s === 'cyber' || s === 'apple') r.setAttribute('data-style', 'cyber'); if (wp && wp !== 'none' && (wp !== 'custom' || g('hnc6.wp_custom'))) { r.setAttribute('data-has-wp', '1'); r.setAttribute('data-has-wallpaper', '1'); r.classList.add('has-wallpaper'); r.setAttribute('data-wp-text', g('hnc6.wp_text_v2') === 'capsule' ? 'capsule' : 'adaptive'); var wts = (g('hnc6.wp_tones') || '').split(','); if (wp === 'prism') wts = ['light', 'light', 'light']; else if (wts.length !== 3) wts = ['dark', 'light', 'dark']; r.setAttribute('data-wp-top', wts[0]); r.setAttribute('data-wp-tone', wts[1]); r.setAttribute('data-wp-bot', wts[2]); } if (g('hnc6.motion') === '0') r.classList.add('calm'); if (g('hnc6.lowfx') === '1' && g('hnc6.lowfx_manual') === '1') r.classList.add('lowfx'); var gt = parseFloat(g('hnc6.glass_tint')); if (isFinite(gt)) { gt = Math.max(0, Math.min(100, Math.round(gt))); if (gt > 50) r.style.setProperty('--gx-up', ((gt - 50) / 50).toFixed(3)); if (gt < 50) r.style.setProperty('--gx-dn', ((50 - gt) / 50).toFixed(3)); } } catch (_) {} })();</script>
+<link rel="stylesheet" href="css/dashboard.css">
 </head>
 <body>
 <div class="mesh" aria-hidden="true"></div><div id="hnc-wallpaper" aria-hidden="true"><div class="wp-img"></div><div class="wp-scrim"></div></div>
 
+<!-- 主页面和设置共用同一组入口。模板不挂载监听器，也不触发任何网络访问。 -->
+<template id="tool-rack">
+  <div class="tool-rack glass" role="group" aria-label="常用功能">
+    <button type="button" class="press" data-tool="radio">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 20l4-10 4 10m-6.5-3h5M7.6 13a6 6 0 0 1 0-8M16.4 5a6 6 0 0 1 0 8M4.4 15.5a10 10 0 0 1 0-13M19.6 2.5a10 10 0 0 1 0 13"/><circle cx="12" cy="9" r="1.65" fill="currentColor"/></svg>
+      蜂窝网络<small>4G / 5G · 频段、频点与 PCI · 锁定未开放</small>
+    </button>
+    <button type="button" class="press" data-tool="notify">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 17.5c-1 0-1.4-.8-.8-1.6C5.3 14.4 6 13 6 9a6 6 0 0 1 6-6m5.6 6.5c0 3.5.8 5 2.1 6.4.5.8.1 1.6-.9 1.6H5ZM10 20.2a2.3 2.3 0 0 0 4 0"/><circle cx="17.8" cy="4.8" r="2.7" fill="currentColor" stroke="none"/></svg>
+      系统通知<small>试发、提醒类别与免打扰</small>
+    </button>
+    <button type="button" class="press" data-tool="hotspot">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 18a9.5 9.5 0 1 1 17 0H3.5ZM12 14l5-5M5.5 13h1.2M8 8l.9 1M12 6v1.5"/><circle cx="12" cy="14" r="1.5" fill="currentColor"/></svg>
+      热点性能<small>USB 自动共享与接收队列调度</small>
+    </button>
+    <button type="button" class="press" data-tool="look">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11.3 21A9.2 9.2 0 1 1 21 11c0 3.8-2 4.6-5 4.6h-1.7c-1.6 0-1.8 1.2-1.1 2.5.8 1.6-.1 2.9-1.9 2.9Z"/><path d="M6.8 12h.1M9 7.5h.1M14 6.9h.1M17.1 10.4h.1" stroke-width="2.8"/></svg>
+      主题外观<small>四种风格与深浅模式</small>
+    </button>
+  </div>
+</template>
+<template id="look-picker">
+  <h3>主题外观</h3>
+  <div class="look-grid" role="group" aria-label="界面风格">
+    <button type="button" data-style-pick="liquid"><i></i>液态玻璃</button>
+    <button type="button" data-style-pick="frosted"><i></i>经典毛玻璃</button>
+    <button type="button" data-style-pick="default"><i></i>极简精密</button>
+    <button type="button" data-style-pick="cyber"><i></i>赛博机甲</button>
+  </div>
+  <div class="look-modes" role="group" aria-label="显示模式">
+    <button type="button" data-theme-pick="auto">跟随系统</button>
+    <button type="button" data-theme-pick="light">浅色</button>
+    <button type="button" data-theme-pick="dark">深色</button>
+  </div>
+  <button type="button" class="btn pri wide" data-close>完成</button>
+</template>
+
 <header class="header">
-  <div class="brand"><div class="brand-title">HNC</div><div class="brand-sub">HOTSPOT NETWORK CONTROL</div></div>
+  <div class="brand"><div class="brand-title"><svg aria-hidden="true" width="26" height="26" viewBox="0 0 26 26" fill="none"><path d="M4 10v7m6-12v16m6-13v10m6-7v4" stroke="currentColor" stroke-width="4" stroke-linecap="round"/></svg>HNC</div><div class="brand-sub">HOTSPOT NETWORK CONTROL</div></div>
   <div class="htitle" id="htitle" aria-hidden="true"></div>
   <button class="sig-pill press" id="sig-pill" type="button" hidden aria-label="热点本机实时信号"></button>
   <span class="sample" id="mode-pill" hidden></span>

@@ -1062,7 +1062,7 @@ var S = {
   devices: [], devLoaded: false, devicesStale: false, rulesStale: false, fullDevicesAt: 0, devRetryAt: 0,
   cfg: {}, caps: {}, capsLoaded: false,
   offload: { active: false, detail: '' }, alerts: { unread: 0, list: [] },
-  appLimits: [], templates: [], onlineMin: {}, spark: [],
+  appLimits: [], templates: [], onlineMin: {}, spark: [], sparkTx: [],
   filter: LS.get('hnc_device_filter', 'recent'), q: '', batch: false, picked: {}, open: {}, sel: null, busy: {},
   refreshMode: LS.get('hnc.refresh-mode', 'balanced'),
   statsRange: 'today', aseg: 'stats', appsSub: 'active', devTab: {}, puEditSlot: 0, signal: null,
@@ -1421,6 +1421,7 @@ function applyLive(l) {
   S.hotspot.ip = S.hotspot.active === false ? '' : (l.hotspot_ip || (oldIface !== S.hotspot.iface ? '' : oldIP));
   var changed = hotspotChanged(oldActive, oldIface, oldIP);
   if (changed) {
+    S.spark.length = S.sparkTx.length = 0;
     deviceRead = null;
     S.devicesStale = true;
     resetConnectionReads();
@@ -1450,7 +1451,10 @@ function applyLive(l) {
   }
   if (l.devices_available !== false && Number.isFinite(l.rx_bps) && l.rx_bps >= 0) {
     S.spark.push(l.rx_bps); if (S.spark.length > 30) S.spark.shift();
-  } else S.spark.length = 0;
+    if (Number.isFinite(l.tx_bps) && l.tx_bps >= 0) {
+      S.sparkTx.push(l.tx_bps); if (S.sparkTx.length > 30) S.sparkTx.shift();
+    } else S.sparkTx.length = 0;
+  } else S.spark.length = S.sparkTx.length = 0;
   if (typeof renderOffloadBanner === 'function') renderOffloadBanner();
 }
 function loadLive(guardGen, requireFresh) {

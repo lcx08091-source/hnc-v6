@@ -469,7 +469,7 @@ function closeDD() { $$('.dd.open').forEach(function (d) { d.classList.remove('o
   function form(data) {
     var c = data.config;
     function row(k, label) {
-      return '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:44px;font-weight:600;font-size:14px"><span>' + label + '</span>' +
+      return '<div class="notify-choice"><span>' + label + '</span>' +
         toggle(c[k], 'data-local="notify-' + k + '" aria-label="' + label + '"') + '</div>';
     }
     return (data.local ? '' : '<div class="note warn">远程只读。请在运行 HNC 的手机上修改或试发。</div>') +
@@ -477,7 +477,7 @@ function closeDD() { $$('.dd.open').forEach(function (d) { d.classList.remove('o
       '<label class="field">发送方式<select id="notify-mode" class="selbox">' + Object.keys(modes).map(function (k) {
         return '<option value="' + k + '"' + (c.mode === k ? ' selected' : '') + '>' + modes[k] + '</option>';
       }).join('') + '</select></label>' +
-      '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(144px,1fr));column-gap:16px">' +
+      '<div class="notify-categories">' +
         Object.keys(categories).map(function (k) { return row(k, categories[k]); }).join('') + '</div>' +
       '<div class="note">各项检测和原有免打扰规则仍然生效。网络卡顿来自黑匣子，最多每 15 分钟提醒一次。</div>' +
       '<div class="grid2">' + hourSelect('start', '免打扰开始', c.quiet_start) + hourSelect('end', '免打扰结束', c.quiet_end) + '</div>' +
@@ -488,7 +488,7 @@ function closeDD() { $$('.dd.open').forEach(function (d) { d.classList.remove('o
   }
   function open() {
     sheet('<h3>系统通知</h3><div class="sub">通知仅提示事件，不显示设备和隐私详情。来源可能显示为 Shell，横幅由系统决定。</div>' +
-      '<div id="notify-panel"><div id="notify-fields" style="display:grid;gap:10px"></div>' +
+      '<div id="notify-panel"><div id="notify-fields"></div>' +
       '<div class="note" role="status" id="notify-status" style="margin:10px 0"></div>' +
       '<div class="btns"><button class="btn sec press" data-close>关闭</button>' +
       '<button class="btn sec press" id="notify-read" hidden>重新读取</button></div></div>',
@@ -539,7 +539,7 @@ function closeDD() { $$('.dd.open').forEach(function (d) { d.classList.remove('o
       if (test && !same(c, state.config)) return status('请先保存更改，再试发通知。', true);
       lock(true);
       status(test ? '正在试发…' : '正在保存…');
-      writing = api.post(test ? path + '/test' : path, test ? {} : { revision: state.revision, config: c }, { maxTime: 12, timeout: 15000 })
+      writing = api.post(test ? path + '/test' : path, test ? { revision: state.revision } : { revision: state.revision, config: c }, { maxTime: 12, timeout: 15000 })
         .then(function (data) {
           if (!active()) return;
           if (test) {
@@ -574,7 +574,7 @@ function closeDD() { $$('.dd.open').forEach(function (d) { d.classList.remove('o
   }
   document.addEventListener('click', function (e) {
     var target = evEl(e);
-    if (target && target.closest && target.closest('[data-act="notifications-open"]')) open();
+    if (target && target.closest && target.closest('[data-act="notifications-open"],[data-tool="notify"]')) open();
   });
 })();
 
@@ -627,7 +627,7 @@ function renderAlertsSheet(keep) {
     ? '未读 ' + S.alerts.unread + ' · 共 ' + list.length + ' 条' + (groups.length < list.length ? ' · 已折叠为 ' + groups.length + ' 项' : '')
     : '暂时没有告警';
   var html = '<h3>告警</h3><div class="sub">' + subTxt +
-    ' · <button type="button" class="linkish press" style="min-height:36px" data-act="notifications-open">系统通知</button></div>' +
+    '</div><button type="button" class="btn sec wide press notify-entry" data-act="notifications-open">系统通知' + ico('right') + '</button>' +
     (groups.length ? '<div>' + groups.slice(0, 60).map(function (g) {
       var a = g.head, ex = a && a.extra && typeof a.extra === 'object' ? a.extra : null;
       var k = ALERT_KIND[a.kind] || ['告警', 'var(--blue)'], d = a.mac ? devBy(a.mac) : null, nm = d ? d.name : (a.mac || '');

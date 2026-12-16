@@ -174,6 +174,82 @@ async function optionalAssets(page, root, call) {
   } finally { release(); resumePreheat(); }
 }
 
+// 从设备页触发设置代码下载。脚本来自真实 Go 静态路由，业务只返回两项已有的不同状态。
+async function hotspotShortcut(page, root, call) {
+  const origin = 'http://shortcut.invalid', scripts = [], reads = [], issues = [];
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  page.setDefaultTimeout(8000);
+  page.on('pageerror', e => issues.push(e.message));
+  await page.route('**/*', async route => {
+    const req = route.request(), url = new URL(req.url()), f = url.pathname;
+    if (url.origin !== origin) { issues.push(url.origin); return route.abort(); }
+    if (f === '/api/hotspot_features') {
+      reads.push(req.method());
+      return route.fulfill({json:{ok:true, local:true, revision:'hotspot-1',
+        usb:{enabled:true, active:false, available:true, state:'armed', detail:'等待插线'},
+        perf:{enabled:false, active:false, available:true, state:'disabled', detail:'系统调度'}}});
+    }
+    if (f.startsWith('/api/')) {
+      if (f === '/api/selfcheck') issues.push('快捷操作不应加载设置自检');
+      if (req.resourceType() === 'eventsource') return eventFixture(route);
+      return route.fulfill({json:apiFixture(f)});
+    }
+    if (f !== '/' && !/^\/(css\/|js\/|hyalite\.js)/.test(f)) return route.abort();
+    const asset = await call(f + url.search, {root});
+    if (f === '/js/settings_panel.js') {
+      const attempt = scripts.push(url.search);
+      if (attempt === 2) return route.fulfill({status:503});
+      if (attempt === 3) await delayed;
+    }
+    return route.fulfill({body:Buffer.from(asset.body, 'base64'), status:asset.code, contentType:asset.mime});
+  });
+  const entry = page.locator('#p-devices [data-tool="hotspot"]');
+  const close = async () => {
+    await page.locator('#sheet.show [data-close]').tap();
+    await page.locator('#sheet.show, #sheet.closing').waitFor({state:'detached'});
+  };
+  const checkPanel = async () => {
+    await page.locator('#sheet.show #hf-panel[aria-busy="false"]').waitFor();
+    for (const key of ['usb','perf']) {
+      assert.equal(await page.locator('[data-hotspot-feature="' + key + '"]').getAttribute('aria-checked'), String(key === 'usb'));
+    }
+    assert.equal(await page.evaluate(() => window.__hnc6.S.page), 'devices');
+  };
+  try {
+    await page.goto(origin + '/');
+    await entry.waitFor();
+    assert.equal(scripts.length,0);
+    await entry.tap();
+    await checkPanel();
+    assert.deepEqual(reads,['GET']);
+    assert.equal(scripts.length,1);
+    await close();
+    await page.reload();
+    await entry.waitFor();
+    assert.equal(await page.evaluate(() => !!window.HNCSettingsPanel), false);
+    await entry.tap();
+    await page.locator('#sheet.show [role="status"]').filter({hasText:/加载失败/}).waitFor();
+    await close();
+    await page.locator('#q').fill('保留搜索');
+    await entry.tap();
+    await page.locator('#sheet.show[data-kind="hotspot-loading"]').waitFor();
+    await page.waitForFunction(() => !!document.querySelector('script[src*="settings_panel.js?"][src*="retry="]'));
+    await close();
+    release();
+    await page.waitForFunction(() => !!window.HNCSettingsPanel);
+    assert.equal(await page.locator('#sheet.show').count(),0);
+    assert.equal(await page.locator('#q').inputValue(),'保留搜索');
+    assert.deepEqual(reads,['GET']);
+    await entry.tap();
+    await checkPanel();
+    assert.deepEqual(reads,['GET','GET']);
+    assert.deepEqual(scripts,[scripts[0], scripts[0], scripts[0] + '&retry=1']);
+    assert.deepEqual(issues,[]);
+    console.log('通过 · 设备页热点性能冷启动、503 后重试、关闭后迟到不重开、保留搜索与已保存开关');
+  } finally { release(); }
+}
+
 async function localEntry(page, root) {
   // 直接使用未重写的索引及相对路径，检查管理器入口的脚本顺序，不模拟 file: 权限或 KSU。
   const origin = 'http://bundled.invalid';
@@ -382,11 +458,13 @@ const verify = async (page, _html, call, newMobilePage, finishGo) => {
     assert.deepEqual(issues,[]);
     console.log('通过 · 退出告警关闭后进入配对页，弹窗回退不能取消跳转');
   } finally { finishLogout(); late(); }
-  // 不在旧页面仍可能请求资源时撤下拦截器，三个入口各用独立浏览器上下文。
+  // 不在旧页面仍可能请求资源时撤下拦截器，各入口使用独立浏览器上下文。
   await page.close();
+  const shortcut = await newMobilePage();
+  try { await hotspotShortcut(shortcut, root, call); } finally { await shortcut.close(); }
   const optional = await newMobilePage();
   try { await optionalAssets(optional, root, call); } finally { await optional.close(); }
-  // 两个依赖 Go 的页面已关闭。先验证测试进程正常退出，本地入口不再占用其 90 秒预算。
+  // 依赖 Go 的页面已关闭。先验证测试进程正常退出，本地入口不再占用其 90 秒预算。
   await finishGo();
   const bundled = await newMobilePage();
   try { await localEntry(bundled, root); } finally { await bundled.close(); }

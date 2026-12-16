@@ -923,13 +923,26 @@ function renderSettings(anim1) {
   if (retry) retry.onclick = requestSettingsPanel;
 }
 
+var hotspotLoader = null;
+function quickHotspot() {
+  if (window.HNCSettingsPanel) return window.HNCSettingsPanel.openHotspot();
+  sheet('<h3>USB 共享与热点性能</h3><div class="note" role="status">正在加载…</div><button class="btn sec wide" data-close>关闭</button>',
+    { kind: 'hotspot-loading', onClose: function () { hotspotLoader = null; } });
+  hotspotLoader = function (message) {
+    hotspotLoader = null;
+    if ($('#sheet').dataset.kind !== 'hotspot-loading') return;
+    if (message) $('#sheet .note').textContent = message;
+    else window.HNCSettingsPanel.openHotspot();
+  };
+  requestSettingsPanel();
+}
 function requestSettingsPanel() {
-  if (settingsPanelPending || S.page !== 'settings' || hncControlBlocked()) return;
+  if (settingsPanelPending || (S.page !== 'settings' && !hotspotLoader) || hncControlBlocked()) return;
   if (window.HNCSettingsPanel) { renderSettings(true); if (S.booted) onEnter('settings'); return; }
   var stub = document.querySelector('script[data-hnc-src^="js/settings_panel.js?"]');
   settingsPanelError = stub ? '' : '设置资源缺失，请刷新页面或检查安装包。';
-  renderSettings(false);
-  if (!stub) return;
+  if (S.page === 'settings') renderSettings(false);
+  if (!stub) { if (hotspotLoader) hotspotLoader(settingsPanelError); return; }
   var script = document.createElement('script'), timer;
   settingsPanelPending = script;
   function finish(message) {
@@ -943,6 +956,7 @@ function requestSettingsPanel() {
       script.setAttribute('data-hnc-cancelled', '1');
       script.remove();
     }
+    if (hotspotLoader && !hncControlBlocked()) hotspotLoader(message);
     if (S.page !== 'settings' || hncControlBlocked()) return;
     renderSettings(true);
     if (!message && S.booted) onEnter('settings');

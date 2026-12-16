@@ -642,16 +642,18 @@ function paintSignalPill() {
   }
   if (!btn.classList.contains(wantQ)) btn.classList.add(wantQ);
 
+  var labelHtml = '<span class="sig-carrier">' + esc(cShort ? cShort + ' ' : '') + '</span>' + esc(dRat) + '<span class="sig-band">' + esc(bandShort) + '</span>';
+  btn.setAttribute('aria-label', '信号详情 · ' + labelMain + dbmTxt);
   var mainEl = btn.querySelector ? btn.querySelector('.sig-pill-txt') : null;
   var unitEl = btn.querySelector ? btn.querySelector('.sig-unit') : null;
   if (mainEl && unitEl && btn._sigIconKey === iconKey) {
-    if (mainEl.textContent !== labelMain) mainEl.textContent = labelMain;
+    if (mainEl.textContent !== labelMain) mainEl.innerHTML = labelHtml;
     if (unitEl.textContent !== dbmTxt) unitEl.textContent = dbmTxt;
     unitEl.hidden = !dbmTxt;
     return;
   }
   btn._sigIconKey = iconKey;
-  btn.innerHTML = cellSvg(barsNorm, sig.mode) + '<span><span class="sig-pill-txt">' + esc(labelMain) + '</span><span class="sig-unit"' + (dbmTxt ? '' : ' hidden') + '>' + esc(dbmTxt) + '</span></span>';
+  btn.innerHTML = cellSvg(barsNorm, sig.mode) + '<span><span class="sig-pill-txt">' + labelHtml + '</span><span class="sig-unit"' + (dbmTxt ? '' : ' hidden') + '>' + esc(dbmTxt) + '</span></span>';
 }
 
 function _buildSigCarrierStripHtml(sig, isWifi, combo) {
@@ -1378,9 +1380,12 @@ function bindSignalSheetBtn() {
   }
   var rb = $('#sig-refresh-btn');
   if (rb) rb.onclick = function () {
+    var previous = num(S.signal && S.signal.updated_at);
     busyWhile(rb, api.get('/api/signal', { refresh: 1 }, { timeout: 5000 }).then(function (r) {
-      _renderSignalSheetInPlace(r, true);
-      toast('实时信号与频段已刷新');
+      if (!isSignalSheetOpen() || !rb.isConnected) return;
+      if (r && num(r.updated_at) >= num(S.signal && S.signal.updated_at)) _renderSignalSheetInPlace(r, true);
+      toast(!r || !r.available ? '暂未读取到有效信号' :
+        num(r.updated_at) > previous ? '已收到新信号采样' : '已请求刷新，等待新采样');
     }).catch(function (e) { toast(errText(e), 'err'); }));
   };
 }
@@ -1765,6 +1770,12 @@ function setLgVariant(rawVal) {
 window.setLgVariant = setLgVariant;
 
 /* ═════════════════════ 主题(圆形扩散 / 战术瞬切) ═════════════════════ */
+function syncLookPicker() {
+  var style = S.style === 'liquid' ? S.glassMode : S.style;
+  $$('#sheet [data-style-pick],#sheet [data-theme-pick]').forEach(function (el) {
+    el.setAttribute('aria-pressed', String(el.dataset.stylePick === style || el.dataset.themePick === S.theme));
+  });
+}
 function setStyle(v, x, y) {
   if (v === 'frosted') {
     S.style = 'liquid';
@@ -1778,6 +1789,7 @@ function setStyle(v, x, y) {
     S.style = v === 'cyber' ? 'cyber' : 'default';
   }
   LS.set('hnc6.style', S.style);
+  syncLookPicker();
   var activeKey = S.style === 'liquid' ? (S.glassMode === 'frosted' ? 'frosted' : 'liquid') : S.style;
   revealApply(function () { applyTheme(); if (typeof navSync === 'function') navSync(); syncLookCardSub(); scheduleWpSceneSync(); }, x, y);
   $$('[data-style-pick]').forEach(function (b) { b.classList.toggle('on', b.getAttribute('data-style-pick') === activeKey); });
@@ -1803,6 +1815,7 @@ function syncLookCardSub() {
 }
 function setTheme(t, x, y) {
   S.theme = t; LS.set('hnc6.theme', t);
+  syncLookPicker();
   revealApply(function () {
     applyTheme();
     syncLookCardSub();
@@ -2011,6 +2024,18 @@ document.addEventListener('click', function (e) {
     return;
   }
   if ((q = t.closest('[data-filter]'))) { S.filter = q.getAttribute('data-filter'); LS.set('hnc_device_filter', S.filter); closeDD(); listFreezeUntil = 0; renderDevList(false); renderDevices(false); return; }
+  if ((q = t.closest('[data-tool]'))) {
+    if (hncControlBlocked()) return;
+    switch (q.dataset.tool) {
+      case 'radio': openRadioPanel(); break;
+      case 'hotspot': quickHotspot(); break;
+      case 'look':
+        sheet($('#look-picker').innerHTML, {kind:'appearance'});
+        syncLookPicker();
+        break;
+    }
+    return;
+  }
   if ((q = t.closest('[data-style-pick]'))) { var rs = q.getBoundingClientRect(); setStyle(q.getAttribute('data-style-pick'), rs.left + rs.width / 2, rs.top + rs.height / 2); return; }
   if ((q = t.closest('[data-theme-pick]'))) { var r = q.getBoundingClientRect(); setTheme(q.getAttribute('data-theme-pick'), r.left + r.width / 2, r.top + r.height / 2); return; }
   if ((q = t.closest('[data-lg-variant-pick]'))) { setLgVariant(q.dataset ? q.dataset.lgVariantPick : q.getAttribute('data-lg-variant-pick')); return; }
@@ -2090,6 +2115,7 @@ document.addEventListener('click', function (e) {
       a.textContent = !hasOpen ? '全部收起' : '展开常用';
       break;
     case 'fold': var key = a.getAttribute('data-key'), selKey = (window.CSS && CSS.escape) ? CSS.escape(key) : String(key || '').replace(/["\\]/g, '\\$&'), fw = a.closest('[data-foldkey="' + selKey + '"]') || document.getElementById(key); var opened = foldToggle(fw, key);
+      if (key === 'gops') a.setAttribute('aria-expanded', String(opened));
       if (opened && key === 'scard-dpv' && typeof dpvLoadSilent === 'function' && (!DPV_STATE.lastData || !DPV_STATE.lastData.sampled_ok)) dpvLoadSilent();
       if (opened && (key === 'logs' || key === 'scard-diag') && S.open.logs) loadLog();
       if (opened && (key === 'tokens' || key === 'scard-rem') && S.open.tokens) loadTokens();
@@ -3176,17 +3202,11 @@ function showRollbackBanner(rb) {
   if (typeof S === 'undefined') return;
 
   /* ── 新增状态字段：上行历史曲线、快捷胶囊筛选、液态阀门松手即生效、设置页搜索 ── */
-  S.sparkTx = S.sparkTx || [];
   S.qpill = S.qpill || 'all';
   S.lccAutoApply = S.lccAutoApply !== false;
   S.setQ = S.setQ || '';
 
-  // 初始化预置上行速率历史，与 S.spark (下行) 同步长度（零伪造基线）
-  if (!S.sparkTx.length && Array.isArray(S.spark)) {
-    S.sparkTx = S.spark.map(function () { return 0; });
-  }
-
-  // 钩住 applyLive：每次轮询同时记录上行速率 tx_bps，并在 sim 状态切换时立即清空客户端信号采样缓存
+  // 切换模拟状态时清空信号采样。
   var _lastLiveSim = null;
   var _origApplyLive = window.applyLive;
   if (typeof _origApplyLive === 'function') {
@@ -3197,60 +3217,8 @@ function showRollbackBanner(rb) {
       }
       _lastLiveSim = curSim;
       _origApplyLive(l);
-      S.sparkTx.push(num(l && l.tx_bps));
-      if (S.sparkTx.length > 30) S.sparkTx.shift();
     };
   }
-
-  /* ── 1. 重构顶部座舱曲线：支持 RX(下行) + TX(上行) 双通道三次贝塞尔流光曲线 ── */
-  window.drawSpark = function() {
-    var el = $('#spark');
-    if (!el) return;
-    var rx = S.spark.length > 1 ? S.spark : [0, 0];
-    var tx = S.sparkTx.length === rx.length ? S.sparkTx : rx.map(function(v, i){
-      return S.sparkTx[i] != null ? S.sparkTx[i] : 0;
-    });
-    var W = Math.round(el.clientWidth) || 320, H = 52;
-    var peakRx = Math.max.apply(null, rx), peakTx = Math.max.apply(null, tx);
-    var mx = Math.max(peakRx, peakTx) * 1.16 || 1;
-    var st = W / Math.max(1, rx.length - 1);
-
-    function bezierPath(arr) {
-      var pts = arr.map(function(v, i){ return [i * st, H - 4 - (v / mx) * (H - 10)]; });
-      var d = 'M' + pts[0][0].toFixed(1) + ' ' + pts[0][1].toFixed(1);
-      for (var i = 1; i < pts.length; i++) {
-        var cx = (pts[i - 1][0] + pts[i][0]) / 2;
-        d += ' C' + cx.toFixed(1) + ' ' + pts[i - 1][1].toFixed(1) + ',' +
-                    cx.toFixed(1) + ' ' + pts[i][1].toFixed(1) + ',' +
-                    pts[i][0].toFixed(1) + ' ' + pts[i][1].toFixed(1);
-      }
-      return { d: d, last: pts[pts.length - 1] };
-    }
-
-    var pr = bezierPath(rx), pt = bezierPath(tx);
-    el.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
-    el.innerHTML =
-      '<defs>' +
-        '<linearGradient id="sgRx" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--rx)" stop-opacity=".30"/><stop offset="1" stop-color="var(--rx)" stop-opacity="0"/></linearGradient>' +
-        '<linearGradient id="sgTx" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--tx)" stop-opacity=".24"/><stop offset="1" stop-color="var(--tx)" stop-opacity="0"/></linearGradient>' +
-      '</defs>' +
-      '<path d="' + pr.d + ' L' + W + ' ' + H + ' L0 ' + H + ' Z" fill="url(#sgRx)"/>' +
-      '<path d="' + pt.d + ' L' + W + ' ' + H + ' L0 ' + H + ' Z" fill="url(#sgTx)"/>' +
-      '<path d="' + pt.d + '" fill="none" stroke="var(--tx)" stroke-width="1.5" stroke-dasharray="3 2" opacity=".85"/>' +
-      '<path d="' + pr.d + '" fill="none" stroke="var(--rx)" stroke-width="2.2" stroke-linejoin="round"/>' +
-      '<circle cx="' + pr.last[0].toFixed(1) + '" cy="' + pr.last[1].toFixed(1) + '" r="3.5" fill="var(--rx)" stroke="var(--card-solid)" stroke-width="2"/>';
-
-    // 注入或更新曲线上方的双通道图例与峰值 HUD
-    var hud = $('#hero-spark-hud');
-    var peakBps = bps(peakRx);
-    var hudHtml = '<span class="leg"><span><i style="background:var(--rx)"></i>下行实时流</span><span><i style="background:var(--tx)"></i>上行实时流</span></span>' +
-                  '<span class="num">近60秒峰值 <b style="color:var(--text-1)">' + peakBps.v + ' ' + peakBps.u + '</b></span>';
-    if (!hud) {
-      el.insertAdjacentHTML('beforebegin', '<div class="hero-spark-hud" id="hero-spark-hud">' + hudHtml + '</div>');
-    } else {
-      hud.innerHTML = hudHtml;
-    }
-  };
 
   /* ── 2. 增强 visibleDevs 与快捷筛选胶囊栏 (.quick-pills) ── */
   var _origVisibleDevs = window.visibleDevs;
@@ -3292,7 +3260,6 @@ function showRollbackBanner(rb) {
   window.renderDevices = function(anim1) {
     _origRenderDevices(anim1);
     injectQuickPills();
-    drawSpark();
     if (typeof scheduleWpSceneSync === 'function') scheduleWpSceneSync();
   };
 
@@ -3342,6 +3309,15 @@ function showRollbackBanner(rb) {
   /* ── 6. 增强设置页：顶部实时搜索过滤框 (#set-q)，跨 12 张折叠卡片秒搜 ── */
   function applySetSearch() {
     var q = (S.setQ || '').trim().toLowerCase();
+    var rack = $('#p-settings .tool-rack'), empty = $('#set-empty');
+    var terms = {radio:'锁频 锁频段 锁频点 锁小区 锁pci 基站 邻区 频段锁定 小区锁定 信号 5g偏好 时延',notify:'消息 通知栏 提醒 shell',hotspot:'usb共享 usb自动共享 rps 热点增强 共享',look:'外观主题 深色 浅色 液态玻璃 毛玻璃 极简精密 赛博机甲'};
+    if (rack) {
+      rack.classList.toggle('searching', !!q);
+      $$('[data-tool]',rack).forEach(function (b) {
+        b.hidden = !!q && (b.textContent + terms[b.dataset.tool]).toLowerCase().replace(/\s/g,'').indexOf(q.replace(/\s/g,'')) < 0;
+      });
+      rack.hidden = !rack.querySelector('button:not([hidden])');
+    }
     $$('#p-settings .scard').forEach(function(card) {
       var match = !q || card.textContent.toLowerCase().indexOf(q) >= 0;
       card.hidden = !match;
@@ -3358,6 +3334,7 @@ function showRollbackBanner(rb) {
       if (q) sec.hidden = !$$('.scard:not([hidden])', sec).length;
       else sec.hidden = (S.setLv !== 'all' && sec.getAttribute('data-lv-sec') !== S.setLv);
     });
+    if (empty) empty.hidden = !q || !rack || !rack.hidden || !!$('#p-settings .scard:not([hidden])');
   }
   document.addEventListener('input', function(e) {
     if (e.target && e.target.id === 'app-q') {
@@ -3396,7 +3373,7 @@ function showRollbackBanner(rb) {
       if (bar && !$('#set-q')) {
         bar.insertAdjacentHTML('afterbegin',
           '<label class="glass search">' + ico('search') +
-            '<input id="set-q" type="search" aria-label="搜索设置项" placeholder="搜索设置项，如密码、限速" value="' + esc(S.setQ) + '" autocomplete="off">' +
+            '<input id="set-q" type="search" aria-label="搜索设置项" placeholder="搜索设置，如通知、频段、限速" value="' + esc(S.setQ) + '" autocomplete="off">' +
           '</label>'
         );
       }

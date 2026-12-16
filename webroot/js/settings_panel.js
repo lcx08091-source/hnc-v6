@@ -4,7 +4,7 @@
 if (window.HNCSettingsPanel || (document.currentScript && document.currentScript.hasAttribute('data-hnc-cancelled'))) return;
 
 /* 只在打开、手动刷新或提交后读状态。开关表示已保存的偏好，实际效果另看设备回读。 */
-(function () {
+var openHotspotPanel = (function () {
   var path = '/api/hotspot_features', pending = null;
   var names = { usb: 'USB 自动共享', perf: '热点性能模式' };
   var opts = { maxTime: 16, timeout: 20000 };
@@ -36,7 +36,7 @@ if (window.HNCSettingsPanel || (document.currentScript && document.currentScript
     } else if (v.state === 'thermal' || v.state === 'changed') label = usb ? '状态已变' : '已暂停';
     else if (v.state === 'armed') label = '等待插线';
     else if (v.state === 'skipped') label = '本次跳过';
-    return '<section style="padding:12px 0;border-top:1px solid var(--divider)">' +
+    return '<section class="tool-block">' +
       '<div class="row" style="padding:0;min-height:44px">' +
       (usb ? gi('blue', 'bolt') : gi('orange', 'rocket')) +
       '<span class="tx"><span class="t">' + names[k] + '</span></span>' +
@@ -144,6 +144,7 @@ if (window.HNCSettingsPanel || (document.currentScript && document.currentScript
     if (target.closest('[data-act="hotspot-features-open"]')) open();
     if (target.closest('[data-act="radio-open"]')) openRadioPanel();
   });
+  return open;
 })();
 
 function renderSettingsPanel(anim1) {
@@ -413,19 +414,20 @@ function renderSettingsPanel(anim1) {
       (gMap['模拟环境（调试）'] || '') + (gMap['关于'] || ''))
   ];
   var cols = function (list) { if (!wide()) return '<div class="scard-stack">' + list.join('') + '</div>'; var hf = Math.ceil(list.length / 2); return '<div class="cols"><div>' + list.slice(0, hf).join('') + '</div><div>' + list.slice(hf).join('') + '</div></div>'; };
-  var lvSec = function (id, title, sub, cards) {
+  var lvSec = function (id, title, cards) {
     var hide = S.setLv !== 'all' && S.setLv !== id ? ' hidden' : '';
     return '<div class="set-lv-sec" data-lv-sec="' + id + '"' + hide + '>' +
-      '<div class="sec set-lv-hd"><span>' + title + ' <small>' + sub + '</small></span><span class="r">' + cards.length + ' 项</span></div>' +
+      '<div class="sec set-lv-hd"><span>' + title + '</span><span class="r">' + cards.length + ' 项</span></div>' +
       cols(cards) + '</div>';
   };
   var anyOpen = ['scard-hs','scard-rem','scard-look','scard-alert','scard-v6','scard-dpi','scard-qos','scard-guard','scard-devm','scard-dpv','scard-diag','scard-stat','scard-maint','scard-about'].some(function (k) { return S.open[k]; });
   var h = '<div class="wrap">' +
-    '<div class="set-top-bar">' + seg('set-lv', [['all', '全部 (' + (basicCards.length + advCards.length + diagCards.length) + ')'], ['basic', '常用 (' + basicCards.length + ')'], ['adv', '进阶 (' + advCards.length + ')'], ['diag', '诊断 (' + diagCards.length + ')']], S.setLv) +
-    '<div class="set-top-meta"><span class="note">按级别分类折叠 · 点卡片展开对应设置</span><button class="linkish" data-act="set-fold-toggle">' + (anyOpen ? '全部收起' : '展开常用') + '</button></div></div>' +
-    lvSec('basic', '一、基础常用', '热点 · 远程 · 外观 · 告警', basicCards) +
-    lvSec('adv', '二、进阶与识别', '智能识别 · 带宽队列 · 加速兜底 · 设备合并', advCards) +
-    lvSec('diag', '三、诊断与系统', '自检日志 · 运行健康 · 维护备份 · 模拟与关于', diagCards) +
+    '<div class="set-top-bar">' + $('#tool-rack').innerHTML +
+    '<div id="set-empty" role="status" hidden>没有匹配的设置，试试“通知”或“频段”</div>' + seg('set-lv', [['all', '全部 (' + (basicCards.length + advCards.length + diagCards.length) + ')'], ['basic', '常用 (' + basicCards.length + ')'], ['adv', '进阶 (' + advCards.length + ')'], ['diag', '诊断 (' + diagCards.length + ')']], S.setLv) +
+    '<div class="set-top-meta"><span class="note">按功能浏览</span><button class="linkish" data-act="set-fold-toggle">' + (anyOpen ? '全部收起' : '展开常用') + '</button></div></div>' +
+    lvSec('basic', '常用设置', basicCards) +
+    lvSec('adv', '进阶与识别', advCards) +
+    lvSec('diag', '诊断与系统', diagCards) +
     '<div class="foot hnc-build-wm" id="hnc-build-wm">' + (/-alpha/i.test(bVer) ? '<span class="wm-chan">[ALPHA]</span>' : /-beta/i.test(bVer) ? '<span class="wm-chan">[BETA]</span>' : /-rc/i.test(bVer) ? '<span class="wm-chan">[RC]</span>' : '') + '<span>HNC · ' + (backend.known ? '' : '页面 ') + esc(bVer) + ' · VC ' + esc(bVc) + (bVer !== HNC_UI_VER ? ' · 页面 ' + esc(HNC_UI_VER) : '') + '</span></div></div>';
   var p = $('#p-settings');
   if (!anim1 && p.firstElementChild) morph(p, h); else p.innerHTML = h;
@@ -2600,7 +2602,7 @@ setVaultBindGlobalDelegate();
 window.DPV_STATE = DPV_STATE;
 window.dpvLoadSilent = dpvLoadSilent;
 window.HNCSettingsPanel = {
-  render: renderSettingsPanel, loadSelfcheck: loadSelfcheck,
+  openHotspot: openHotspotPanel, render: renderSettingsPanel, loadSelfcheck: loadSelfcheck,
   scSheet: scSheet, scRun: scRun, scExport: scExport, compatExport: compatExport,
   recStart: recStart, recStop: recStop, showModuleUpdate: showModuleUpdate, showChangelog: showChangelog
 };

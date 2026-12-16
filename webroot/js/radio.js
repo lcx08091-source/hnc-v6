@@ -4,14 +4,13 @@
   function button(id, title, primary) {
     return '<button type="button" id="radio-' + id + '" class="btn press ' + (primary ? 'pri' : 'sec') + '">' + esc(title) + '</button>';
   }
-  function group(body) { return body ? '<div class="btns" style="margin-top:9px">' + body + '</div>' : ''; }
-  function note(text) { return text ? '<div class="note" style="margin:6px 0">' + esc(text) + '</div>' : ''; }
-  function heading(title) {
-    return '<h4 style="margin:16px 0 6px;padding-top:14px;border-top:1px solid var(--divider)">' + esc(title) + '</h4>';
-  }
-  function card(n) { return n === 1 || n === 2 ? '卡 ' + n : '上网卡未确认'; }
+  function group(body) { return body ? '<div class="btns">' + body + '</div>' : ''; }
+  function note(text) { return text ? '<div class="note">' + esc(text) + '</div>' : ''; }
+  function validSlot(n) { return n === 1 || n === 2; }
+  function card(n) { return validSlot(n) ? '卡 ' + n : '上网卡未确认'; }
   function stamp(r) {
-    return card(r.slot) + (r.ts > 0 ? ' · ' + new Date(r.ts * 1000).toLocaleTimeString() + ' 采样' : '');
+    var date = new Date(r.ts * 1000);
+    return card(r.slot) + (r.ts > 0 && Number.isFinite(date.getTime()) ? ' · ' + date.toLocaleTimeString() + ' 采样' : ' · 采样时间未知');
   }
   function level(v) {
     var fields = [];
@@ -22,54 +21,86 @@
   }
   function cells(title, list) {
     if (!list || !list.length) return '';
-    return '<div style="margin:12px 0 5px;font-weight:600">' + esc(title) + '</div>' + list.map(function (v) {
-      var name = [v.rat, v.band, '频点 ' + v.arfcn, 'PCI ' + v.pci].filter(Boolean);
+    return '<div class="radio-cells"><strong>' + esc(title) + '</strong>' + list.map(function (v) {
+      if (!v || (v.rat !== 'NR' && v.rat !== 'LTE')) return note('小区记录不完整');
+      var nr = v.rat === 'NR';
+      var channel = Number.isInteger(v.arfcn) && v.arfcn >= (nr ? 1 : 0) && v.arfcn <= (nr ? 3279165 : 262143);
+      var pci = Number.isInteger(v.pci) && v.pci >= 0 && v.pci <= (nr ? 1007 : 503);
+      var name = [v.rat, v.band || '频段未知', '频点 ' + (channel ? v.arfcn : '—'), 'PCI ' + (pci ? v.pci : '—')];
       if (v.role === 'primary') name.push('主');
       if (v.role === 'secondary') name.push('辅');
-      var freshness = Number.isFinite(v.age_sec) ? v.age_sec + ' 秒前' : '时效未知';
+      var freshness = Number.isInteger(v.age_sec) && v.age_sec >= 0 ? '采样时已缓存 ' + v.age_sec + ' 秒' : '时效未知';
       return note(name.join(' · ')) + note([level(v), freshness, v.samples > 1 ? v.samples + ' 次读数' : ''].filter(Boolean).join(' · '));
-    }).join('');
+    }).join('') + '</div>';
   }
   function observation(a) {
     if (!a || typeof a.available !== 'boolean' || typeof a.detail !== 'string') throw Error('缺少评估结果');
-    var html = '<strong>' + esc(a.advice || '') + '</strong>' + note(a.detail);
+    var html = (a.advice ? '<strong>' + esc(a.advice) + '</strong>' : '') + note(a.detail);
     if (!a.available) return html;
-    html += note(stamp(a)) + (a.levels || []).map(function (v) { return note(v.rat + ' · ' + level(v)); }).join('');
-    if (a.history_samples > 1) html += note('近期 ' + a.history_samples + ' 个样本 · 连接特征变化 ' + a.changes + ' 次');
+    if (!validSlot(a.slot) || !Array.isArray(a.serving) || !Array.isArray(a.levels) ||
+        !Array.isArray(a.neighbors) || !Array.isArray(a.carriers)) throw Error('小区信息不完整，请重新评估。');
+    html = note(stamp(a)) + (cells('服务小区缓存', a.serving) || note('无可用的服务小区记录。')) +
+      a.levels.map(function (v) { return note([v.rat, level(v)].filter(Boolean).join(' · ')); }).join('') + html;
+    if (a.history_samples > 1 && Number.isInteger(a.changes)) html += note('近期 ' + a.history_samples + ' 个样本 · 连接特征变化 ' + a.changes + ' 次');
     if (a.swing_db > 0) html += note('信号波动 ' + a.swing_db + ' dB');
     html += cells('值得复测的邻区', a.candidates) +
-      note((a.neighbors || []).length ? '信号质量不能反映基站拥塞。' : '系统没有提供可用的邻区记录。');
-    return html + '<details><summary>查看小区与载波</summary>' + cells('服务小区', a.serving) +
+      note(a.neighbors.length ? '信号质量不能反映基站拥塞。' : '系统没有提供可用的邻区记录。');
+    return html + '<details><summary>载波与邻区详情</summary>' +
       cells('载波', a.carriers) + cells('邻区', a.neighbors) +
-      note('较早记录 ' + a.stale_count + ' 条 · 未能判定 ' + a.unknown_count + ' 条') +
+      note('较早记录 ' + (Number.isInteger(a.stale_count) ? a.stale_count : '—') + ' 条 · 未能判定 ' + (Number.isInteger(a.unknown_count) ? a.unknown_count : '—') + ' 条') +
       note('记录可能重叠。电平快照不能直接归到某个 PCI。') + '</details>';
   }
   function quality(q) {
     if (!q || typeof q.available !== 'boolean' || typeof q.detail !== 'string') throw Error('缺少测量结果');
     var html = note(q.detail);
-    if (q.attempts > 0) html += note(stamp(q)) + note('连接失败 ' + q.failed + ' / ' + q.attempts + ' 次');
-    if (q.available && Number.isFinite(q.p50_ms) && Number.isFinite(q.p90_ms)) {
-      html += note('中位数 ' + q.p50_ms + ' ms · P90 ' + q.p90_ms + ' ms');
+    if (q.attempts > 0 && (!Number.isInteger(q.attempts) || !Number.isInteger(q.failed) || q.failed < 0 || q.failed > q.attempts)) {
+      throw Error('连接次数不完整，请重新测量。');
     }
-    return html + note(q.comparison);
+    if (q.attempts > 0) html += note(stamp(q)) + note('连接失败 ' + q.failed + ' / ' + q.attempts + ' 次');
+    if (!q.available) return html;
+    if (!validSlot(q.slot) || q.attempts !== 10 || q.failed > 5 || !Number.isFinite(q.p50_ms) ||
+        !Number.isFinite(q.p90_ms) || q.p50_ms <= 0 || q.p90_ms < q.p50_ms) {
+      throw Error('测量结果不完整，请重新测量。');
+    }
+    return html + note('中位数 ' + q.p50_ms + ' ms · P90 ' + q.p90_ms + ' ms') + note(q.comparison);
   }
   window.HNCRadio = function () {
     var closed = false, pending = '', preference = null, timer, deadline;
+    var observationHint = note('按需读取上网卡缓存，不主动扫网或切网。');
     function clear() { clearInterval(timer); pending = ''; preference = null; }
     sheet('<h3>蜂窝网络</h3><div class="sub">仅限本机 · 小区参数可能透露位置，请勿公开截图。</div>' +
-      '<div id="radio-panel" style="overflow-wrap:anywhere">' +
-      '<div id="radio-observation">' + note('按需读取当前数据卡的系统缓存，不主动扫网或切换网络。') + '</div>' +
-      group(button('assess', '评估当前网络', true)) +
-      heading('网络偏好') + '<div id="radio-pref"></div>' + group(button('state', '刷新偏好')) +
-      '<div id="radio-prompt"></div>' +
-      heading('对比连接时延') + note('保持位置和负载相近，在调整前后 5 分钟内各测一次。每次会通过蜂窝网络向 223.5.5.5:443 发起 10 次 TCP 短连接，可能消耗流量。连接失败率不等于丢包率。') +
-      '<div id="radio-latency"></div>' + group(button('quality', '测一次时延')) +
-      '<details style="margin:16px 0"><summary>高级锁定 · 未开放</summary>' +
-      note('锁频段、锁频点、锁 PCI 均需逐机验证写入、驻留和解锁。读到小区信息不能证明可以锁定。') + '</details>' +
+      '<div id="radio-panel">' +
+      '<section class="tool-block"><h4>小区与信号</h4>' +
+      '<details class="radio-lock"><summary>频段 · 频点 · PCI <span class="badge b-gray">锁定未开放</span></summary>' +
+      note('仅可查看系统记录。锁频段、锁频点和锁 PCI 需逐机验证写入、驻留与解锁。') + '</details>' +
+      '<div id="radio-observation">' + observationHint + '</div>' +
+      group(button('assess', '评估当前网络', true)) + '</section>' +
+      '<section class="tool-block"><h4>网络偏好</h4><div id="radio-pref"></div>' + group(button('state', '刷新偏好')) +
+      '<div id="radio-prompt"></div></section>' +
+      '<section class="tool-block"><h4>对比连接时延</h4>' +
+      note('同卡、同位置和相近负载下，调整前后 5 分钟内各测一次。每次通过蜂窝网络向 223.5.5.5:443 发起 10 次 TCP 短连接，可能消耗流量。连接失败率不等于丢包率。') +
+      '<div id="radio-latency"></div>' + group(button('quality', '测一次时延')) + '</section>' +
       '<div class="note" id="radio-status" role="status"></div></div>' +
-      group(button('back', '返回信号') + '<button class="btn pri press" data-close>完成</button>'),
+      group(button('back', '信号详情') + '<button class="btn pri press" data-close>完成</button>'),
     { kind: 'radio', tall: true, onClose: function () { closed = true; clear(); if (root) root.textContent = ''; } });
     var root = $('#radio-panel'), status = $('#radio-status'), pref = $('#radio-pref'), prompt = $('#radio-prompt');
+    var observed = $('#radio-observation'), measured = $('#radio-latency'), sampleSlot;
+    function clearSamples() {
+      observed.innerHTML = observationHint;
+      measured.textContent = '';
+      sampleSlot = null;
+    }
+    function showSample(target, sample, html) {
+      if (!validSlot(sample.slot) || sampleSlot !== sample.slot) clearSamples();
+      if (validSlot(sample.slot)) {
+        sampleSlot = sample.slot;
+        if (preference && validSlot(preference.slot) && preference.slot !== sample.slot) {
+          clear();
+          pref.textContent = '上网卡已变化，请刷新偏好。';
+        }
+      }
+      target.innerHTML = html;
+    }
     $('#radio-back').onclick = signalSheet;
     function busy(on) {
       root.setAttribute('aria-busy', String(on));
@@ -77,10 +108,10 @@
     }
     function showPreference(p) {
       if (!p || typeof p.state !== 'string' || typeof p.detail !== 'string' || typeof p.known !== 'boolean' ||
-          (p.known && typeof p.nr_allowed !== 'boolean')) throw Error('偏好读数不完整');
+          (p.known && (!validSlot(p.slot) || typeof p.nr_allowed !== 'boolean'))) throw Error('偏好读数不完整');
       preference = p;
-      var html = note(card(p.slot) + ' · ' + (p.known ? (p.nr_allowed ? '允许 5G' : '未允许 5G') : '偏好未知')) +
-        note('偏好只表示允许的制式，实际连接由系统和运营商决定。') + note(p.detail);
+      var html = '<strong>' + card(p.slot) + ' · ' + (p.known ? (p.nr_allowed ? '允许 5G' : '未允许 5G') : '偏好未知') + '</strong>' +
+        note(p.detail) + (p.known ? note('实际连接制式由系统和运营商决定。') : '');
       if (p.can_settings === true) html += group(button('settings', '打开系统移动网络设置'));
       if (p.token && p.can_trial === true && p.known) html += group(p.nr_allowed ?
         button('disable_nr', '试用关闭 5G') : button('allow_nr', '试用允许 5G'));
@@ -94,7 +125,7 @@
         function tick() {
           var n = Math.ceil((deadline - Date.now()) / 1000);
           if (n > 0) { counter.textContent = '约 ' + n + ' 秒后尝试恢复'; return; }
-          clear();
+          clear(); clearSamples();
           prompt.textContent = '';
           pref.textContent = '试用时间已到，请刷新确认恢复结果。';
         }
@@ -110,23 +141,35 @@
         body.token = preference.token;
       }
       pending = ''; prompt.textContent = '';
-      if (!read) { clear(); pref.textContent = ''; }
-      if (read) $(op === 'assess' ? '#radio-observation' : '#radio-latency').textContent = '';
+      var previous = preference;
+      // 跳系统设置或写偏好后，即使回执丢失也不能沿用操作前的测量结果。
+      if (!read) {
+        if (op !== 'state') clearSamples();
+        clear();
+      }
       // 就地显示进度和失败原因，避免窄屏需要滚到页面底部才能看见。
-      var anchor = read ? $(op === 'assess' ? '#radio-observation' : '#radio-latency') : pref;
-      root.insertBefore(status, anchor);
+      var anchor = read ? (op === 'assess' ? observed : measured) : pref;
+      anchor.textContent = '';
+      anchor.parentNode.insertBefore(status, anchor);
       status.textContent = read ? '正在采样，请稍候…' : op === 'state' ? '正在读取偏好…' : '等待系统确认…';
       busy(true);
       var seconds = op === 'assess' ? 12 : op === 'quality' ? 23 : 21;
       api.post('/api/radio/' + kind, body, { maxTime: seconds, timeout: (seconds + 3) * 1000 }).then(function (r) {
         if (closed) return;
+        // 测量过程中试用到期，迟到的回执不能覆盖恢复提示。
+        if (read && preference !== previous) throw Error('网络偏好已变化，请重新采样。');
         if (!r || r.ok !== true) throw Error((r && r.detail) || '结果未确认');
-        if (op === 'assess') $('#radio-observation').innerHTML = observation(r.assessment);
-        else if (op === 'quality') $('#radio-latency').innerHTML = quality(r.quality);
-        else showPreference(r.preference);
+        if (op === 'assess') showSample(anchor, r.assessment, observation(r.assessment));
+        else if (op === 'quality') showSample(anchor, r.quality, quality(r.quality));
+        else {
+          showPreference(r.preference);
+          if (!preference.known || sampleSlot !== preference.slot ||
+              (previous && previous.nr_allowed !== preference.nr_allowed)) clearSamples();
+        }
         status.textContent = '';
       }).catch(function (e) {
         if (closed) return;
+        if (!read || e.status === 403) clearSamples();
         status.textContent = (e.status === 403 ? '仅限热点手机本机。' : errText(e)) +
           (!read ? ' 请刷新偏好核对当前状态。' : '');
       }).then(function () { if (!closed) busy(false); });

@@ -2128,7 +2128,8 @@
       NOTIFICATIONS.revision = 'preview-' + JSON.stringify(b.config);
       return clone(NOTIFICATIONS);
     },
-    '/api/notifications/test': function () {
+    '/api/notifications/test': function (b) {
+      if (b && b.revision !== undefined && b.revision !== NOTIFICATIONS.revision) throw HttpError('演示设置已更改', 409);
       NOTIFICATIONS.last = { category: 'test', status: 'unavailable', via: '', ts: now() };
       return { ok: true, result: clone(NOTIFICATIONS.last) };
     },
@@ -4745,9 +4746,16 @@
    * 这里先按同样的随机游走补上前 29 个点(S 是 core.js 的全局状态), 首屏就有起伏 */
   (function seedHistory() {
     try {
-      var hist = [];
-      for (var i = 0; i < 29; i++) { lastStep = 0; stepRates(); var rx = 0; DEVS.forEach(function (d) { rx += d.cur[0]; }); hist.push(rx); }
-      if (typeof S === 'object' && S && Array.isArray(S.spark) && !S.spark.length) S.spark = hist;
+      var hist = [], up = [];
+      for (var i = 0; i < 29; i++) {
+        lastStep = 0; stepRates();
+        var rx = 0, tx = 0;
+        DEVS.forEach(function (d) { rx += d.cur[0]; tx += d.cur[1]; });
+        hist.push(rx); up.push(tx);
+      }
+      if (typeof S === 'object' && S && Array.isArray(S.spark) && !S.spark.length) {
+        S.spark = hist; S.sparkTx = up;
+      }
     } catch (_) {}
   })();
   /* DPI 计数小曲线: 等第一次进「分析 → DPI 分析」时再补(前端只在这个子页轮询时攒点, 间隔约 15 秒),
@@ -4848,6 +4856,8 @@
     // 生产端有信号时会隐藏窄屏模式标签。预览首屏仍需明确数据为演示。
     '@media(max-width:460px){.header #sig-pill:not([hidden]) + #mode-pill.sample{display:inline-block!important;padding:4px 5px;font-size:10px;flex:0 0 auto}}' +
     '[data-style="apple"] .header #mode-pill.sample{opacity:calc(1 - var(--st,0))}' +
+    ':root .header #mode-pill.sample:not([hidden]) {font-weight:500;padding:4px 5px;letter-spacing:0;font-size:10px;color:#905108;background:#fff3d5}' +
+    ':root[data-theme="dark"] .header #mode-pill.sample:not([hidden]) {color:#ffcd7d;background:#352b20}' +
     '.header.hs-on #mode-pill.sample{opacity:0!important;pointer-events:none!important}';
   (document.head || document.documentElement).appendChild(st);
   function demoPill() {
