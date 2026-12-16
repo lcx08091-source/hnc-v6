@@ -416,3 +416,52 @@ func TestHotspotPerfDisableDuringRestore(t *testing.T) {
 	r.toggle(true)
 	r.status("active")
 }
+
+func TestHotspotPerfRefreshBeforeControlTick(t *testing.T) {
+	for _, event := range []struct{ file, value string }{
+		{perfTestAP + "ifindex", "9"},
+		{perfTestAP + "operstate", "down"},
+		{perfRX1, "4"},
+		{"run/hnc_state", "PENDING"},
+	} {
+		t.Run(event.file, func(t *testing.T) {
+			r := newPerfRig(t)
+			r.toggle(true)
+			before := readHotspotFeatureView(t, r.s)
+			if !before.Perf.Active {
+				t.Fatal(before.Perf)
+			}
+			r.write(event.file, event.value)
+			r.s.hotspotPerf.run = func(...string) int { t.Fatal("GET started a helper"); return 1 }
+			after := readHotspotFeatureView(t, r.s)
+			if after.Perf.Active || after.Perf.State == "active" || !after.Perf.Enabled || before.Revision != after.Revision {
+				t.Fatalf("refresh returned stale or inconsistent performance state: %+v", after.Perf)
+			}
+			r.expect(event.file, event.value)
+			r.expect(perfRX0, "70")
+		})
+	}
+}
+
+func TestHotspotPerfRevokedBeforeTick(t *testing.T) {
+	for _, optIn := range []string{"0", "?"} {
+		t.Run(optIn, func(t *testing.T) {
+			r := newPerfRig(t)
+			r.toggle(true)
+			before := readHotspotFeatureView(t, r.s)
+			r.write("data/perf_enabled", optIn)
+			after := readHotspotFeatureView(t, r.s)
+			if after.Perf.Enabled || after.Perf.Active || after.Perf.State != "restore_pending" || after.Revision == before.Revision {
+				t.Fatalf("revoked setting still reported as active: %+v", after.Perf)
+			}
+			r.expect(perfRX1, "70") // reads must not run a restore helper
+			r.tick()
+			r.expect(perfRX1, "3")
+			if optIn == "?" {
+				r.status("error")
+			} else {
+				r.status("off")
+			}
+		})
+	}
+}

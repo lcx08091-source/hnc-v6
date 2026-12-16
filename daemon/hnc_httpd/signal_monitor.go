@@ -154,6 +154,9 @@ type hostSignalStatus struct {
 	InterferenceLabel   string                     `json:"interference_label,omitempty"`
 	InterferenceSources []SignalInterferenceSource `json:"interference_sources,omitempty"`
 	History             []SignalHistoryPoint       `json:"history,omitempty"`
+	// 满环后前驱样本可能已淘汰，保留 5 分钟内的变化时间供本机评估。
+	// 与可写的监视器队列分离，快照内部只读，不传到客户端。
+	handoverEvents []int64
 }
 
 // 历史只属于最后一次有效测量的来源。m.last 可能已经是一次失败的查询。
@@ -599,6 +602,10 @@ func (m *signalMonitor) recordHistoryLocked(st *hostSignalStatus, curRTT float64
 		}
 	}
 	st.History = outHist
+	st.handoverEvents = nil
+	if m.histLen == sigHistoryCap && st.HandoverCount > 0 {
+		st.handoverEvents = append([]int64(nil), m.handoverTs...)
+	}
 	if cnt > 0 {
 		st.MinDbm = minDbm
 		st.MaxDbm = maxDbm

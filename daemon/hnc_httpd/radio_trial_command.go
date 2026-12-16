@@ -235,20 +235,24 @@ func radioRegistry(raw string) (active int, idle bool, calls, data [2]bool) {
 	idle = true
 	for row := range strings.SplitSeq(raw, "\n") {
 		line := strings.TrimSpace(row)
-		if puIsLocalLogsHeader(line) {
+		if puIsLocalLogsHeader(line) || strings.HasPrefix(line, "registrations:") || strings.HasPrefix(line, "mRecords:") {
 			break
 		}
-		if value, ok := strings.CutPrefix(line, "Phone Id="); ok {
-			n, err := strconv.Atoi(value)
-			if err != nil || n < 0 || n >= len(seen) || seen[n] {
+		// 与评估和时延采样使用同一套槽位和活跃订阅解析规则。
+		if m := radioPhoneStart.FindStringSubmatch(line); m != nil {
+			n := radioNumber(m[1])
+			if n < 0 || n >= len(seen) || seen[n] {
 				return 0, false, calls, data
 			}
 			idx, indent = n, sigLineIndent(row)
 			seen[n] = true
 			continue
 		}
-		if value, ok := strings.CutPrefix(line, "mActiveDataSubId="); ok {
-			id := puParseSubID(value)
+		if strings.HasPrefix(line, "Phone Id") || strings.HasPrefix(line, "PhoneId=") {
+			return 0, false, calls, data
+		}
+		if m := radioActiveSub.FindStringSubmatch(line); m != nil {
+			id := puParseSubID(m[1])
 			if !sigValidSubID(id) || active != 0 {
 				return 0, false, calls, data
 			}
@@ -261,12 +265,13 @@ func radioRegistry(raw string) (active int, idle bool, calls, data [2]bool) {
 			idx = -1
 			continue
 		}
-		if value, ok := strings.CutPrefix(line, "mCallState="); ok {
-			idle = idle && !calls[idx] && value == "0"
+		key, value, _ := strings.Cut(line, "=")
+		switch strings.TrimSpace(key) {
+		case "mCallState":
+			idle = idle && !calls[idx] && strings.TrimSpace(value) == "0"
 			calls[idx] = true
-		}
-		if value, ok := strings.CutPrefix(line, "mDataConnectionState="); ok {
-			data[idx] = value == "2" && !states[idx]
+		case "mDataConnectionState":
+			data[idx] = strings.TrimSpace(value) == "2" && !states[idx]
 			states[idx] = true
 		}
 	}

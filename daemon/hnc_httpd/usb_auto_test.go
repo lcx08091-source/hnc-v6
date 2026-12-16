@@ -526,3 +526,113 @@ func TestUSBAutoBoundedCommand(t *testing.T) {
 		t.Fatal("timeout/cancellation failed")
 	}
 }
+
+func TestUSBAutoRefreshBeforeCableSample(t *testing.T) {
+	for _, event := range []string{"unplug", "ifindex"} {
+		t.Run(event, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				f := &usbFixture{cable: usbDetached, idle: true, probe: "READY", link: 5, result: "REQUESTED"}
+				s := usbFake(t, dir, f)
+				if err := s.setUSBAutoContext(t.Context(), true); err != nil {
+					t.Fatal(err)
+				}
+				defer runFakeUSB(s)()
+				advanceUSB(usbSampleInterval)
+				f.plug(usbConnected)
+				advanceUSB(usbSampleInterval + time.Second)
+				before := readHotspotFeatureView(t, s)
+				if !before.USB.Active {
+					t.Fatal(before.USB)
+				}
+				if event == "unplug" {
+					f.plug(usbDetached)
+				} else {
+					f.mode(6, "REQUESTED")
+				}
+				counts := f.counts()
+				after := readHotspotFeatureView(t, s)
+				if after.USB.Active || after.USB.State == "verified" || !after.USB.Enabled || after.Revision != before.Revision {
+					t.Fatalf("refresh returned stale or inconsistent USB state: %+v", after.USB)
+				}
+				if current := f.counts(); current.attempts != counts.attempts || current.reads != counts.reads || current.probes != counts.probes {
+					t.Fatal("GET launched an Android command", current)
+				}
+			})
+		})
+	}
+}
+
+func TestUSBAutoRevokedWhileArmed(t *testing.T) {
+	for _, event := range []string{"disabled", "removed", "damaged", "during-check"} {
+		t.Run(event, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				f := &usbFixture{cable: usbDetached, idle: true, probe: "READY", link: 5, result: "REQUESTED"}
+				s := usbFake(t, dir, f)
+				if err := s.setUSBAutoContext(t.Context(), true); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(dir, "data", "usb_enabled")
+				if event == "during-check" {
+					tether := s.usbAuto.hw.tether
+					var once sync.Once
+					s.usbAuto.hw.tether = func(ctx context.Context) (string, bool) {
+						once.Do(func() {
+							if err := os.Remove(path); err != nil {
+								t.Error(err)
+							}
+						})
+						return tether(ctx)
+					}
+				}
+				halt := runFakeUSB(s)
+				defer halt()
+				advanceUSB(usbSampleInterval)
+				if st := s.usbAutoStatus(); st.State != "armed" {
+					t.Fatal(st)
+				}
+				var err error
+				switch event {
+				case "disabled":
+					err = saveFeatureFlag(dir, "usb", false)
+				case "removed":
+					err = os.Remove(path)
+				case "damaged":
+					err = os.WriteFile(path, []byte("?"), 0600)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.plug(usbConnected)
+				advanceUSB(10 * time.Second)
+				view := readHotspotFeatureView(t, s)
+				if f.counts().attempts != 0 || view.USB.Enabled || view.USB.Active {
+					t.Fatalf("USB opt-in revoked but attempts=%d, status=%+v", f.counts().attempts, view.USB)
+				}
+				if event == "damaged" && view.USB.State != "failed" {
+					t.Fatal("read error hidden", view.USB)
+				}
+				samples := f.counts().samples
+				advanceUSB(time.Minute)
+				if f.counts().samples != samples {
+					t.Fatal("watcher kept polling after revocation")
+				}
+				if err := s.setUSBAutoContext(t.Context(), true); err != nil {
+					t.Fatal(err)
+				}
+				advanceUSB(2 * usbSampleInterval)
+				if st := s.usbAutoStatus(); !st.Enabled || st.State != "connected" || f.counts().attempts != 0 {
+					t.Fatalf("re-enable with cable connected: %+v, %+v", st, f.counts())
+				}
+				f.plug(usbDetached)
+				advanceUSB(2 * usbSampleInterval)
+				f.plug(usbConnected)
+				advanceUSB(usbSampleInterval + time.Second)
+				if st := s.usbAutoStatus(); !st.Active || f.counts().attempts != 1 {
+					t.Fatalf("no recovery on new cable: %+v, %+v", st, f.counts())
+				}
+			})
+		})
+	}
+}

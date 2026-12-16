@@ -176,3 +176,43 @@ func TestNotificationsExplicit621(t *testing.T) {
 		t.Fatal("no cooldown", w.Code)
 	}
 }
+
+// Two open WebViews may retain different choices. Only test the mode the
+// requesting user has seen. Rejection must not deliver or start the cooldown.
+func TestNotificationTestRevision(t *testing.T) {
+	s := notifServer621(t)
+	cfg, seen, err := notify.Load(s.hncDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Mode = "root"
+	current, err := notify.Save(s.hncDir, seen, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var modes []string
+	s.notificationTestSend = func(_ context.Context, mode, tag, title, body string) notify.Result {
+		modes = append(modes, mode)
+		return notify.Result{Status: "posted", Via: mode}
+	}
+	h := s.handler()
+	send := func(body string, want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, notifReq621("POST", notificationURL+"/test", body))
+		if w.Code != want {
+			t.Fatalf("expected HTTP %d, got %d %s", want, w.Code, w.Body)
+		}
+	}
+	send(`{"revision":"`+seen+`"}`, http.StatusConflict)
+	for _, invalid := range []string{`{"revision":null}`, `{"revision":false}`, `{"revision":""}`, `{"revision":"` + current + `","mode":"shell"}`} {
+		send(invalid, http.StatusBadRequest)
+	}
+	if len(modes) != 0 || notify.Last(s.hncDir) != nil {
+		t.Fatalf("rejected request delivered unexpectedly: %v", modes)
+	}
+	send(`{"revision":"`+current+`"}`, http.StatusOK)
+	if len(modes) != 1 || modes[0] != "root" {
+		t.Fatalf("unexpected deliveries: %v", modes)
+	}
+}

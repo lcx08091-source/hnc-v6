@@ -92,14 +92,23 @@ func (s *server) testNotifications(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, err := io.ReadAll(r.Body)
-	var empty struct{}
-	if err != nil || json.Unmarshal(b, &empty, json.RejectUnknownMembers(true)) != nil {
+	// 旧版页面发送 {}。新版只带所见配置版本，不能指定投递方式或正文。
+	var p struct {
+		Revision jsontext.Value `json:"revision"`
+	}
+	var expected string
+	if err != nil || json.Unmarshal(b, &p, json.RejectUnknownMembers(true)) != nil ||
+		(len(p.Revision) != 0 && (json.Unmarshal(p.Revision, &expected) != nil || expected == "")) {
 		writeActionResp(w, 400, actionResp{Error: "bad params", Detail: "仅允许试发固定文案"})
 		return
 	}
-	c, _, err := notify.Load(s.hncDir)
+	c, revision, err := notify.Load(s.hncDir)
 	if err != nil || checkConfigWriteTarget(s.hncDir) != nil {
 		configReadUnavailable(w, "系统通知设置")
+		return
+	}
+	if expected != "" && revision != expected {
+		writeActionResp(w, http.StatusConflict, actionResp{Error: "conflict", Detail: "通知设置已变更，未试发，请核对后再操作"})
 		return
 	}
 	if !s.notificationTestMu.TryLock() {

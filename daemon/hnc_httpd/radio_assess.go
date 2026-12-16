@@ -217,8 +217,21 @@ func (a *radioAssessment) history(st hostSignalStatus) {
 	}
 	var prev SignalHistoryPoint
 	low, high := 0, 0
+	// 信号页可能 2.5 秒刷新一次，60 点曲线不足 5 分钟。若已轮转，
+	// 用该快照的事件时间重新过滤，不能直接沿用采样时的合计值。
+	for _, ts := range st.handoverEvents {
+		if ts <= st.UpdatedAt && a.TS-ts <= sigHandoverWindowS {
+			a.Changes++
+		}
+	}
 	for _, p := range st.History {
-		if !validRSRP(p.RSRPdBm) || p.Ts <= prev.Ts || p.Ts > st.UpdatedAt || a.TS-p.Ts > 300 {
+		if !validRSRP(p.RSRPdBm) || p.Ts <= prev.Ts || p.Ts > st.UpdatedAt {
+			continue
+		}
+		// 与信号页一致，按变化后一次读数的时间计数。窗外的前一条
+		// 只能用于判断相邻变化，不能计入当前样本数或电平波动。
+		if a.TS-p.Ts > sigHandoverWindowS {
+			prev = p
 			continue
 		}
 		if a.HistorySamples == 0 || p.RSRPdBm < low {
@@ -227,8 +240,12 @@ func (a *radioAssessment) history(st hostSignalStatus) {
 		if a.HistorySamples == 0 || p.RSRPdBm > high {
 			high = p.RSRPdBm
 		}
-		if prev.Ts > 0 && ((p.HasPCI && prev.HasPCI && p.PCI != prev.PCI) || (p.Band != "" && prev.Band != "" && p.Band != prev.Band)) {
-			a.Changes++
+		if len(st.handoverEvents) == 0 && prev.Ts > 0 && p.Ts-prev.Ts <= sigHandoverWindowS {
+			pciChanged := p.HasPCI && prev.HasPCI && p.PCI != prev.PCI
+			bandChanged := p.Band != "" && prev.Band != "" && p.Band != prev.Band
+			if pciChanged || bandChanged {
+				a.Changes++
+			}
 		}
 		prev = p
 		a.HistorySamples++

@@ -122,3 +122,16 @@ func TestHotspotFeatureHTTP630(t *testing.T) {
 		t.Fatal(w.Code, w.Body)
 	}
 }
+
+// Read the same endpoint as the sheet's refresh button, without advancing
+// either hardware polling loop or triggering writes through the UI.
+func readHotspotFeatureView(t *testing.T, s *server) featureView {
+	t.Helper()
+	w := httptest.NewRecorder()
+	s.apiHotspotFeatures(w, notifReq621("GET", "/api/hotspot_features", ""))
+	var view featureView
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &view) != nil || !view.OK {
+		t.Fatalf("feature refresh: %d %s", w.Code, w.Body)
+	}
+	return view
+}

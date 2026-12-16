@@ -326,6 +326,28 @@ func (c *hotspotPerfController) reconcile(s *server) {
 	}
 }
 
+// Storage can change between reconciliation ticks. Project a revoked
+// preference immediately while leaving queue restoration to the controller.
+func (c *hotspotPerfController) savedStatusLocked() featureStatus {
+	st := c.status
+	if !st.Enabled || c.suspended {
+		return st
+	}
+	enabled, err := loadFeatureFlag(c.dir, "perf")
+	if !enabled {
+		st.Enabled, st.Active = false, false
+		switch {
+		case c.owned:
+			st.State, st.Detail = "restore_pending", "性能模式开关已关闭或无法核实，等待接收队列恢复"
+		case err != nil:
+			st.State, st.Detail = "error", "无法确认性能模式设置，请重新保存"
+		default:
+			st.State, st.Detail = "off", "性能模式已关闭"
+		}
+	}
+	return st
+}
+
 func (s *server) hotspotPerfStatus() featureStatus {
 	c := s.hotspotPerf
 	if c == nil {
@@ -343,7 +365,12 @@ func (s *server) hotspotPerfStatus() featureStatus {
 			c.set("off", "性能模式已关闭")
 		}
 	}
-	return c.status
+	// Never tune on a GET, or present a previous interface or mask as active.
+	st := c.savedStatusLocked()
+	if st.Active && (c.hotspot() != c.active || !c.queuesMatch(c.active, c.mask)) {
+		st.Active, st.State, st.Detail = false, "waiting", "热点接口或接收队列已变化，等待重新核对"
+	}
+	return st
 }
 
 func (s *server) setHotspotPerf(enabled bool) error {
@@ -366,7 +393,7 @@ func (s *server) setHotspotPerf(enabled bool) error {
 		c.suspend("unsupported", "当前系统无法确认性能核组或调优能力")
 		return errors.New(c.status.Detail)
 	}
-	wasEnabled := c.status.Enabled
+	wasEnabled := c.savedStatusLocked().Enabled
 	if err := c.save(enabled); err != nil {
 		return err
 	}

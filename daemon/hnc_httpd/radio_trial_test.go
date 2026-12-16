@@ -472,3 +472,34 @@ func TestRadioTrialConcurrentConsent(t *testing.T) {
 	v := trialOp(t, s, "state", "", "trial")
 	trialOp(t, s, "restore", v.Token, "restored")
 }
+
+// The radio assessment already accepts ROMs that pad separators with spaces.
+func TestRadioPreferenceWithSpacedRegistry(t *testing.T) {
+	for _, tc := range []struct {
+		name, tail string
+		known      bool
+	}{
+		{"matching subscription", "", true},
+		{"duplicate active", "\nmActiveDataSubId=8", false},
+		{"truncated active", "\nmActiveDataSubId=", false},
+		{"registration history", "\nregistrations: count=1\nmActiveDataSubId=8", true},
+		{"duplicate slot", "\nPhone Id=0", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTrialDevice(t)
+			s := d.server()
+			s.radioTrial.profiles = nil
+			d.mutate = func(k, out string) string {
+				if k != "dumpsys telephony.registry" {
+					return out
+				}
+				current, _, _ := strings.Cut(out, "\nlocal logs:")
+				return strings.ReplaceAll(current, "=", " = ") + tc.tail + "\nlocal logs:\nmActiveDataSubId=8"
+			}
+			v, err := s.radioPreference(t.Context(), "state", "")
+			if err != nil || v.Known != tc.known || (tc.known && (!v.NRAllowed || v.Slot != 2)) || v.CanTrial || !v.CanSettings || len(d.writes) != 0 {
+				t.Fatalf("unexpected preference %+v %v", v, err)
+			}
+		})
+	}
+}

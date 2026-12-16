@@ -33,17 +33,19 @@ type usbHardware struct {
 }
 
 type usbAutoController struct {
-	dir       string
-	hw        usbHardware
-	saveMu    sync.Mutex
-	mu        sync.Mutex
-	wake      chan struct{}
-	ctx       context.Context
-	cancel    context.CancelFunc
-	status    featureStatus
-	ready     bool
-	suspended bool // flag save failed; keep the last persistent value visible, stop watching
-	stopped   bool
+	dir           string
+	hw            usbHardware
+	saveMu        sync.Mutex
+	mu            sync.Mutex
+	wake          chan struct{}
+	ctx           context.Context
+	cancel        context.CancelFunc
+	status        featureStatus
+	verifiedIface string
+	verifiedIndex int
+	ready         bool
+	suspended     bool // flag save failed; keep the last persistent value visible, stop watching
+	stopped       bool
 }
 
 func newUSBAutoController(dir string) *usbAutoController {
@@ -68,6 +70,21 @@ func (u *usbAutoController) disabled() featureStatus {
 	return featureStatus{Available: true, State: "disabled", Detail: "开启时会检查系统接口。只在下次解锁状态下插线时尝试一次。"}
 }
 
+// Under mu. Never arm a session on the strength of a file appearing; only
+// invalidate a previous opt-in. There is no recurring disk poll while idle.
+func (u *usbAutoController) savedStatusLocked() featureStatus {
+	if u.status.Enabled && !u.suspended {
+		enabled, err := loadFeatureFlag(u.dir, "usb")
+		if err != nil {
+			return featureStatus{State: "failed", Available: u.hw.supported(), Detail: "无法核实 USB 开关。请检查配置并重新保存。"}
+		}
+		if !enabled {
+			return u.disabled()
+		}
+	}
+	return u.status
+}
+
 func (s *server) usbAutoStatus() featureStatus {
 	u := s.usbAuto
 	if u == nil {
@@ -75,7 +92,12 @@ func (s *server) usbAutoStatus() featureStatus {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	st := u.status
+	st := u.savedStatusLocked()
+	// Validate positive results at refresh without invoking dumpsys or
+	// changing the listener's two-sample arming state.
+	if st.Active && (u.hw.cable() != usbConnected || u.hw.link(u.verifiedIface) != u.verifiedIndex) {
+		st.Active, st.State, st.Detail = false, "changed", "连接或共享接口已变化，请核对当前 USB 用途。"
+	}
 	if !st.Enabled {
 		switch st.State {
 		case "disabled", "unavailable":
@@ -108,7 +130,7 @@ func (s *server) setUSBAutoContext(request context.Context, enabled bool) error 
 		u.mu.Unlock()
 		return errors.New("服务正在停止")
 	}
-	if enabled && u.status.Enabled {
+	if enabled && u.savedStatusLocked().Enabled {
 		available := u.status.Available && !u.suspended
 		u.mu.Unlock()
 		if available {
@@ -220,7 +242,16 @@ func (u *usbAutoController) report(ctx context.Context, state, detail string) {
 	if ctx.Err() != nil {
 		return
 	}
-	u.status = featureStatus{Enabled: true, Available: state != "unavailable", Active: state == "verified", State: state, Detail: detail}
+	u.status = featureStatus{Enabled: true, Available: state != "unavailable", State: state, Detail: detail}
+}
+
+func (u *usbAutoController) reportVerified(ctx context.Context, iface string, index int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if ctx.Err() == nil {
+		u.verifiedIface, u.verifiedIndex = iface, index
+		u.status = featureStatus{Enabled: true, Available: true, Active: true, State: "verified", Detail: "已核实 USB 共享接口，未检测对端能否上网。"}
+	}
 }
 
 func waitUSB(ctx context.Context, delay time.Duration) bool {
@@ -303,7 +334,17 @@ func (u *usbAutoController) watch(ctx context.Context, ready bool) {
 }
 
 func (u *usbAutoController) allowed(ctx context.Context) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
 	if ctx.Err() != nil {
+		return false
+	}
+	// Check both sides of the slow Android capability reads. A missing,
+	// damaged or revoked flag retires this session until an explicit save.
+	if st := u.savedStatusLocked(); !st.Enabled {
+		u.status, u.ready = st, false
+		u.cancel()
+		u.ctx, u.cancel = context.WithCancel(context.Background())
 		return false
 	}
 	_, err := os.Lstat(filepath.Join(u.dir, "data", "hnc.paused"))
@@ -336,7 +377,7 @@ func (u *usbAutoController) attempt(ctx context.Context) (string, int) {
 			}
 			if iface, ok := u.hw.tether(ctx); ok && iface != "" && u.allowed(ctx) {
 				if idx := u.hw.link(iface); idx > 0 {
-					u.report(ctx, "verified", "已核实 USB 共享接口，未检测对端能否上网。")
+					u.reportVerified(ctx, iface, idx)
 					return iface, idx
 				}
 			}

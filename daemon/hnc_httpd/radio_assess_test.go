@@ -122,6 +122,7 @@ func TestRadioAssessAmbiguous(t *testing.T) {
 		{"iface conflicts with active SIM", raw, "rmnet_data1", "ambiguous", nil},
 		{"inactive data", strings.Replace(raw, "mDataConnectionState=2", "mDataConnectionState=0", 1), "rmnet_data2", "ambiguous", nil},
 		{"active unknown", strings.Replace(raw, "149727", "-1", 1), "", "ambiguous", nil},
+		{"active truncated", strings.Replace(raw, "149727", "", 1), "rmnet_data2", "ambiguous", nil},
 		{"cache conflicts with active", strings.Replace(raw, "mSubId=149727", "", 1), "rmnet_data2", "ambiguous", map[int]int{1: 99}},
 		{"default alone", strings.Replace(raw, "mActiveDataSubId", "mDefaultSubId", 1), "", "ambiguous", nil},
 		{"two matches", strings.Replace(raw, "rmnet_data1", "rmnet_data2", 1), "rmnet_data2", "ambiguous", nil},
@@ -270,5 +271,64 @@ func TestRadioAssessMissingLevels(t *testing.T) {
 	a.history(st)
 	if a.State != "incomplete" || a.Available || len(a.Levels) != 0 || !strings.Contains(a.Detail, "-95 dBm") || !strings.Contains(a.Detail, "5 秒前") {
 		t.Fatalf("history misrepresented as current: %+v", a)
+	}
+}
+
+// The signal sheet dates a PCI/band change by the later observation. Its
+// predecessor can fall outside the window without contributing its level.
+func TestRadioAssessmentMatchesSignalChangeWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		prev, moved  int64
+		want, points int
+	}{
+		{"crossing", 305, 299, 1, 2},
+		{"inclusive cutoff and gap", 600, 300, 1, 2},
+		{"long gap", 600, 299, 0, 2},
+		{"expired event", 305, 301, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := assessExample(100)
+			m := newSignalMonitor(t.TempDir())
+			sample := hostSignalStatus{Available: true, Mode: "cellular", Slot: a.Slot, SubID: a.sub, UpstreamIface: a.link, HasPCI: true, PCI: 0, Band: "n78", RSRPdBm: -132, UpdatedAt: a.TS - tc.prev}
+			m.sampleFn = func(*server) hostSignalStatus { return sample }
+			m.Refresh(nil)
+			sample.PCI, sample.Band, sample.RSRPdBm, sample.UpdatedAt = 301, "n41", -80, a.TS-tc.moved
+			m.Refresh(nil)
+			sample.UpdatedAt = a.TS
+			signal := m.Refresh(nil)
+			a.history(signal)
+			if signal.HandoverCount != tc.want || a.Changes != tc.want || a.SwingDB != 0 || a.HistorySamples != tc.points {
+				t.Fatalf("signal=%d assessment=%d want=%d samples=%d swing=%d dB", signal.HandoverCount, a.Changes, tc.want, a.HistorySamples, a.SwingDB)
+			}
+		})
+	}
+}
+
+// At the signal sheet's 2.5-second refresh cadence the 60-element chart can
+// rotate before the 5-minute event counter expires. Compare the same stream.
+func TestRadioAssessmentMatchesSignalAfterChartRollover(t *testing.T) {
+	a := assessExample(100)
+	m := newSignalMonitor(t.TempDir())
+	sample := hostSignalStatus{Available: true, Mode: "cellular", Slot: a.Slot, SubID: a.sub, UpstreamIface: a.link, HasPCI: true, PCI: 0, Band: "n78", RSRPdBm: -80}
+	m.sampleFn = func(*server) hostSignalStatus { return sample }
+	for i := 0; i <= 100; i++ {
+		sample.UpdatedAt = a.TS - 300 + int64(i*3)
+		if i == 1 || i == 100 {
+			sample.PCI++
+		}
+		m.Refresh(nil)
+	}
+	st := m.PeekCached(nil)
+	a.history(st)
+	if st.HandoverCount != 2 || a.Changes != 2 || a.HistorySamples != 60 {
+		t.Fatalf("signal=%d assessment=%d samples=%d", st.HandoverCount, a.Changes, a.HistorySamples)
+	}
+	// A recent snapshot can still include an event that expired by assessment time.
+	later := assessExample(101)
+	later.TS = a.TS + 4
+	later.history(st)
+	if later.Changes != 1 {
+		t.Fatalf("expired change counted in later assessment: %d", later.Changes)
 	}
 }

@@ -15,8 +15,10 @@ type radioPhone struct {
 }
 
 var (
-	radioPhoneStart  = regexp.MustCompile(`^Phone\s*Id\s*=\s*(\d+)\s*$`)
-	radioActiveSub   = regexp.MustCompile(`(?i)^(?:mActiveDataSubId|active\s*data\s*sub(?:scription)?\s*id)\s*[=:]\s*(-?\d+)\s*$`)
+	radioPhoneStart = regexp.MustCompile(`^Phone\s*Id\s*=\s*(\d+)\s*$`)
+	// 键已出现但内容截断或含杂项时仍匹配，以空捕获让各读取方拒绝本次归属。
+	// 否则残缺记录可能被当成字段缺失，继而误用另一条记录或单卡推断。
+	radioActiveSub   = regexp.MustCompile(`(?i)^(?:mActiveDataSubId|active\s*data\s*sub(?:scription)?\s*id)\s*[=:]\s*(?:(-?\d+)\s*|.*)$`)
 	radioField       = regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9_]*)\s*=\s*([^\s{},\[\]]+)`)
 	radioDumpFailure = regexp.MustCompile(`(?im)^\s*(?:DUMP (?:FAILED|TIMEOUT)|Unable to dump|Can't find service|Permission (?:Denied|Denial)|[a-z.]*SecurityException|\*+ SERVICE .*DUMP (?:FAILED|TIMEOUT))`)
 )
