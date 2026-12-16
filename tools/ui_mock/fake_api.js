@@ -1478,7 +1478,7 @@
         quic: { samples: round(212 * k), fp_with_qtp: { coverage: 0.72, accuracy: 0.93 }, fp_ja4_only: { coverage: 0.58, accuracy: 0.88 } },
         startup: { apps_learned: 7, days: 5, switch_rate: 0.64, event_accuracy: 0.9, switches: 52, switch_hit: 33 },
         discover: { samples: 412, purity: 0.88, completeness: 0.71, groups: 26, hubs: 3 },
-        flow_cls: { samples: 640, model_acc: 0.83, manual_acc: 0.71, classes: 7 },
+        flow_cls: { samples: 640, manual_samples: 500, model_acc: 0.83, manual_acc: 0.71, classes: 7 },
         lan_self_consistency: lan,
         top_wrong: [{ name: '淘宝', truth: 'taobao', pred_name: '支付宝', pred: 'alipay', n: 14 }, { name: '高德地图', truth: 'amap', pred_name: '阿里系 SDK', pred: 'ali_sdk', n: 6 }],
         top_unknown: [{ name: '番茄小说', truth: 'fanqie', n: 31, snis: ['api.fqnovel.com', 'p3-novel.snssdk-novel.com'] }, { name: '得物', truth: 'dewu', n: 22, snis: ['app.dewu.com'] }],

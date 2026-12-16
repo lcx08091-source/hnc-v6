@@ -1085,6 +1085,13 @@ cases['eval-history'] = async function () {
     ui.paintEval();
     return output();
   };
+  const flow = { samples: 1, classes: 0, model_acc: 0, manual_acc: 0, manual_samples: 0, note: '训练不足' };
+  const partialFlow = paint({ ...sample, flow_cls: flow });
+  assert(/训练不足/.test(partialFlow) && !/智能模型 0%|固定规则 0%/.test(partialFlow), '只有考题没有训练结果时不伪造零分');
+  const noManual = paint({ ...sample, flow_cls: { ...flow, samples: 60, classes: 2 } });
+  assert(/智能模型 0%/.test(noManual) && /固定规则 —/.test(noManual), '保留真实零分，缺少可比样本不报固定规则零分');
+  const measuredFlow = paint({ ...sample, flow_cls: { ...flow, samples: 60, classes: 2, manual_samples: 20, model_acc: 0.75 } });
+  assert(/智能模型 75%/.test(measuredFlow) && /固定规则 0%/.test(measuredFlow), '模型和固定规则按各自有效样本展示');
   let text = paint({ ...sample, history_status: 'unavailable', history_reason: 'read_failed', fg_truth: { ...fg, history_status: 'available' } });
   assert(/样本.*不可用/.test(sum.textContent) && /读取失败/.test(text) && /切换 3 次/.test(text) && /test\.app/.test(text) &&
     !/准确率|覆盖率|条样本|暂无评估/.test(text) && /data-act="eval-refresh"/.test(body.innerHTML), '标签失效要隐藏统计并单独保留可用前台样本和刷新');

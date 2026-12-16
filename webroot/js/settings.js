@@ -1310,8 +1310,14 @@ function paintEval() {
   }
   // 按流量特征猜应用类别
   var fc = r.flow_cls;
-  if (fc && num(fc.samples) > 0) {
-    h += '<div class="note">按流量特征猜应用类别：智能模型 ' + pct100(fc.model_acc) + '% · 固定规则 ' + pct100(fc.manual_acc) + '%（今日 ' + num(fc.samples) + ' 条样本 · ' + num(fc.classes) + ' 类）</div>';
+  if (fc) {
+    // 训练不足时后端保留今日样本数但不生成类别，准确率仍是 Go 零值。
+    var measured = num(fc.samples) > 0 && num(fc.classes) > 0;
+    var model = evalAcc({ judged: measured ? fc.samples : 0, accuracy: fc.model_acc });
+    var manual = evalAcc({ judged: measured ? fc.manual_samples : 0, accuracy: fc.manual_acc });
+    h += '<div class="note">按流量特征猜应用类别 · 仅供评估<br>' +
+      (measured ? '智能模型 ' + model + ' · 固定规则 ' + manual + '（今日 ' + num(fc.samples) + ' 条样本 · ' + num(fc.classes) + ' 类）' +
+        (manual === '—' ? ' · 固定规则暂无可比结果' : '') : esc(fc.note || '样本不足，暂无准确率')) + '</div>';
   }
   if (r.note) h += '<div class="note">' + esc(r.note) + '</div>';
   // 最常认错 / 最常认不出

@@ -93,6 +93,33 @@ async function verify(page, html) {
   assert.deepEqual(check, {acceptedInvalid:[],rejectedValid:[],tolerable:true,future:false,expired:false,unknown:false});
   assert.deepEqual(errors, []);
   console.log('PASS 服务器时间、过期与未来边界、双栈地址和窄屏显示');
+  // 受控回执。候选获批不等于识别服务已采用，保存部分特征仍可能 ok=true。
+  const detail = '已保存: 域名 media.hnc-sample.example; 局域网地址不保存 IP 规则';
+  await page.evaluate(detail => {
+    window.receiptCalls = [];
+    api.action = async (op, params) => {
+      receiptCalls.push(op);
+      if (op === 'candidate_promote') return {ok:true,detail:'approved ' + params.apex};
+      if (op === 'dpi_correct') return {ok:true,detail};
+      throw Error('意外写入 ' + op);
+    };
+    candAct('promote', 'hnc-sample.example');
+  }, detail);
+  await page.waitForFunction(()=>document.querySelector('#toast-t').textContent.includes('hnc-sample.example'));
+  assert.match(await page.locator('#toast-t').textContent(), /已批准.*等待/);
+  await page.evaluate(() => {
+    dpiFixSheet({live:[],apps:[],mac:'00:11:22:33:44:55'},
+      {dst:'192.168.10.5',dport:443,name:'media.hnc-sample.example'}, () => { window.fixReturned = true; });
+  });
+  await page.locator('#fix-name').fill('sample');
+  await page.locator('#fix-ok').tap();
+  await page.locator('#fix-detail').waitFor();
+  assert.equal(await page.locator('#fix-detail').textContent(), detail);
+  await page.locator('#fix-done').tap();
+  assert.equal(await page.evaluate(()=>window.fixReturned), true);
+  assert.deepEqual(await page.evaluate(()=>window.receiptCalls), ['candidate_promote','dpi_correct']);
+  assert.deepEqual(errors, []);
+  console.log('PASS 规则批准等待确认，纠正结果保留已保存与跳过项目，返回连接不重复写入');
 }
 
 (async () => {

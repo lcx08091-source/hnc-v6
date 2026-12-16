@@ -819,7 +819,7 @@ function connActSheet(mac, key) {
   $('#ca-back').onclick = back;
   var fx = $('#ca-fix'); if (fx) fx.onclick = function () { dpiFixSheet(d, c, back); };
 }
-/* 纠正识别: 选一个应用 → dpi_correct(按域名 + IP + TLS 指纹记一条用户规则, 之后所有设备的同类连接都按这个算) */
+/* 纠正识别：后端逐项判定可保存的特征，部分跳过也可能返回成功。 */
 function dpiFixSheet(d, c, back) {
   var cand = [], seen = {};
   var add = function (id, name) { if (!id || !name || id.charAt(0) === '_' || seen[id]) return; seen[id] = 1; cand.push([id, name]); };
@@ -833,7 +833,7 @@ function dpiFixSheet(d, c, back) {
   sheet('<h3>纠正识别</h3><div class="sub">' + esc(c.name || c.dst) + (c.app ? ' · 现在识别为「' + esc(c.app) + '」' : ' · 还没识别出来') + '</div>' +
     (cand.length ? '<div class="note" style="margin-bottom:6px">这条连接其实属于</div><div class="dchips" id="fix-pick">' + cand.map(function (x) { return '<button class="dchip cat" data-fix="' + esc(x[0]) + '">' + esc(x[1]) + '</button>'; }).join('') + '</div>' : '') +
     '<label class="field" style="margin-top:12px">或者填应用名' + inp('fix-name', '', '', 'maxlength="40" placeholder="例如 抖音"') + '</label>' +
-    '<div class="note" style="margin-top:8px">会同时记住这个域名、这个 IP（7 天）和这类 TLS 指纹，之后所有设备的同类连接都按你选的算，统计和按应用限速一起变准。可在「设置 → 应用识别 → 识别纠正记录」里撤销。</div>' +
+    '<div class="note" style="margin-top:8px">可用的域名、IP（7 天）和 TLS 指纹会用于所有设备的新连接。共享特征可能被跳过，可在设置中查看或撤销纠正记录。</div>' +
     '<div class="btns" style="margin-top:12px"><button class="btn sec press" id="fix-back">返回</button><button class="btn pri press" id="fix-ok">保存</button></div>');
   var pick = '';
   var pk = $('#fix-pick'); if (pk) pk.onclick = function (e) { var b = e.target.closest('[data-fix]'); if (!b) return; pick = pick === b.getAttribute('data-fix') ? '' : b.getAttribute('data-fix'); $$('#fix-pick [data-fix]').forEach(function (x) { x.classList.toggle('on', x.getAttribute('data-fix') === pick); }); };
@@ -845,7 +845,18 @@ function dpiFixSheet(d, c, back) {
     var p = { mac: d.mac, dst_ip: c.dst, dst_port: String(c.dport || ''), app_id: id };
     if (name) p.app_name = name; else { var hit = cand.filter(function (x) { return x[0] === id; })[0]; if (hit) p.app_name = hit[1]; }
     if (c.name) p.name = c.name; if (c.ja4) p.ja4 = c.ja4;
-    busyWhile(this, api.action('dpi_correct', p)).then(function () { toast('已纠正为「' + (p.app_name || id) + '」· 新连接立即生效'); return loadConns(d.mac); }).then(back).catch(function (e) { toast(errText(e), 'err'); });
+    var submit = this;
+    busyWhile(submit, api.action('dpi_correct', p)).then(function (r) {
+      // 用户已离开时不重开弹窗。保留完整回执，避免短提示截掉后端跳过的项目。
+      if (submit === $('#fix-ok') && $('#sheet').classList.contains('show')) {
+        var detail = typeof r.detail === 'string' && r.detail.trim() || '未返回保存明细，请在设置中核对识别纠正记录。';
+        sheet('<h3>识别纠正结果</h3><div class="sub">' + esc(p.app_name || id) + '</div>' +
+          '<div id="fix-detail" class="note" role="status" style="overflow-wrap:anywhere">' + esc(detail) + '</div>' +
+          '<button type="button" class="btn pri wide press" id="fix-done">返回连接</button>');
+        $('#fix-done').onclick = back;
+      }
+      return loadConns(d.mac);
+    }).catch(function (e) { toast(errText(e), 'err'); });
   };
 }
 function bpsTxt(v) { var b = bps(num(v)); return b.v + ' ' + b.u; }

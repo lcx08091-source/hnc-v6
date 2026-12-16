@@ -430,7 +430,7 @@ function appsSub() {
     '<div class="sec"><span>2. 本机应用转换候选规则 <small>单应用独占主域名飞轮</small></span><span class="r">' + cs.length + '</span></div>' +
     (cs.length
       ? candGrp('待确认晋级', cs.filter(function (c) { return !c.promoted && c.tier !== 'shared'; }), function () { return '<span style="display:flex;gap:6px"><button class="btn sec press" data-cand="reject">共享豁免</button><button class="btn pri press" data-cand="promote">晋级规则</button></span>'; }) +
-        candGrp('已晋级生效', cs.filter(function (c) { return c.promoted; }), function () { return '<button class="btn sec press" data-cand="reject">撤销</button>'; }) +
+        candGrp('已晋级记录', cs.filter(function (c) { return c.promoted; }), function () { return '<button class="btn sec press" data-cand="reject">撤销</button>'; }) +
         candGrp('已识别公共基础设施（自动隔离）', cs.filter(function (c) { return !c.promoted && c.tier === 'shared'; }), function () { return '<span class="badge b-gray">不绑单应用</span>'; })
       : '<div class="glass empty">' + (self ? '暂无待审本机候选域名' : '本机候选域名暂不可用') + '</div>') +
 
@@ -579,7 +579,7 @@ function selfToggle(el, path) {
 }
 function candAct(kind, apex) {
   api.action(kind === 'promote' ? 'candidate_promote' : 'candidate_reject', { apex: apex }).then(function () {
-    toast(kind === 'promote' ? apex + ' 已晋级为正式规则' : apex + ' 已标记为共享基础设施');
+    toast(kind === 'promote' ? apex + ' 已批准，等待识别服务确认' : apex + ' 已标记为共享基础设施');
     return loadApps();
   }).then(function () { if (S.page === 'apps') renderApps(false); }).catch(function (e) { toast(errText(e), 'err'); });
 }
