@@ -6317,24 +6317,28 @@ html.has-wallpaper[data-theme="dark"] .undo-pill {
 <body>
 <div class="mesh" aria-hidden="true"></div><div id="hnc-wallpaper" aria-hidden="true"><div class="wp-img"></div><div class="wp-scrim"></div></div>
 
-<!-- 主页面和设置共用同一组入口。模板不挂载监听器，也不触发任何网络访问。 -->
+<!-- 设置中的直达列表。模板不挂载监听器，也不触发任何网络访问。 -->
 <template id="tool-rack">
   <div class="tool-rack glass" role="group" aria-label="常用功能">
-    <button type="button" class="press" data-tool="radio">
+    <button type="button" class="press" data-act="radio-open" data-tool="radio">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 20l4-10 4 10m-6.5-3h5M7.6 13a6 6 0 0 1 0-8M16.4 5a6 6 0 0 1 0 8M4.4 15.5a10 10 0 0 1 0-13M19.6 2.5a10 10 0 0 1 0 13"/><circle cx="12" cy="9" r="1.65" fill="currentColor"/></svg>
-      蜂窝网络<small>4G / 5G · 频段、频点与 PCI · 锁定未开放</small>
+      <span class="tool-name">蜂窝网络</span><small>4G / 5G 偏好、频段、频点与 PCI</small>
+      <svg class="tool-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
     </button>
-    <button type="button" class="press" data-tool="notify">
+    <button type="button" class="press" data-act="notifications-open" data-tool="notify">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 17.5c-1 0-1.4-.8-.8-1.6C5.3 14.4 6 13 6 9a6 6 0 0 1 6-6m5.6 6.5c0 3.5.8 5 2.1 6.4.5.8.1 1.6-.9 1.6H5ZM10 20.2a2.3 2.3 0 0 0 4 0"/><circle cx="17.8" cy="4.8" r="2.7" fill="currentColor" stroke="none"/></svg>
-      系统通知<small>试发、提醒类别与免打扰</small>
+      <span class="tool-name">系统通知</span><small>通知栏、试发与免打扰</small>
+      <svg class="tool-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
     </button>
-    <button type="button" class="press" data-tool="hotspot">
+    <button type="button" class="press" data-act="hotspot-features-open" data-tool="hotspot">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 18a9.5 9.5 0 1 1 17 0H3.5ZM12 14l5-5M5.5 13h1.2M8 8l.9 1M12 6v1.5"/><circle cx="12" cy="14" r="1.5" fill="currentColor"/></svg>
-      热点性能<small>USB 自动共享与接收队列调度</small>
+      <span class="tool-name">共享与性能</span><small>USB 自动共享与热点性能</small>
+      <svg class="tool-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
     </button>
     <button type="button" class="press" data-tool="look">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11.3 21A9.2 9.2 0 1 1 21 11c0 3.8-2 4.6-5 4.6h-1.7c-1.6 0-1.8 1.2-1.1 2.5.8 1.6-.1 2.9-1.9 2.9Z"/><path d="M6.8 12h.1M9 7.5h.1M14 6.9h.1M17.1 10.4h.1" stroke-width="2.8"/></svg>
-      主题外观<small>四种风格与深浅模式</small>
+      <span class="tool-name">主题外观</span><small>四种风格、深浅模式与跟随系统</small>
+      <svg class="tool-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
     </button>
   </div>
 </template>

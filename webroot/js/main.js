@@ -48,14 +48,15 @@ function ensureVectorScript() {
 }
 
 var RENDER = {
-  devices: renderDevices,
+  // 筛选栏和设置搜索在脚本末尾装配。启动、跨页和断点重绘都要调用装配后的入口。
+  devices: function (anim1) { renderDevices(anim1); },
   apps: renderApps,
   vector: function (anim1) {
     if (!vectorReady) renderVectorPending();
     else if (typeof renderVectorPage === 'function') renderVectorPage(anim1);
   },
   stats: renderStats,
-  settings: renderSettings
+  settings: function (anim1) { renderSettings(anim1); }
 };
 function onEnter(name) {
   if (name === 'stats') {
@@ -576,29 +577,6 @@ function _sigIsWifiMlo(sig, isWifi) {
   return false;
 }
 
-function sigFallbackTrait(band, combo, bw, isWifi, sig) {
-  if (isWifi) {
-    var wGen = sig && sig.wifi_gen ? (String(sig.wifi_gen) + ' · ') : '';
-    var bwSuffix = bw > 0 ? ('（' + bw + 'MHz 频宽）') : '';
-    if (_sigIsWifiMlo(sig, true)) {
-      return wGen + 'MLO 多链路并发聚合 ' + (combo || band || '') + bwSuffix + ' · 高低频协同并发，兼顾超高速吞吐与穿墙抗抖动';
-    }
-    if (/6GHz/i.test(String(combo || band || ''))) return wGen + '6GHz 超宽信道' + bwSuffix + ' · 干扰极少网速快，隔墙衰减略明显';
-    if (/5GHz/i.test(String(combo || band || ''))) return wGen + '5GHz 高速频段' + bwSuffix + ' · 信道干净网速快，隔墙衰减略明显';
-    return wGen + '2.4GHz 穿墙频段' + bwSuffix + ' · 覆盖距离远，易受同频蓝牙或邻居家路由干扰';
-  }
-  var b = String(combo || band || '');
-  var bwTxt = bw > 0 ? ('（' + bw + 'MHz）') : '';
-  if (/n41.*n28|n28.*n41/.test(b)) return '5G-A 黄金高低频双载波聚合 ' + b + bwTxt + ' · 兼顾 2.6GHz 百兆极速与 700MHz 强穿墙稳连接';
-  if (/n78\+n78/.test(b)) return '5G-A 3.5GHz 双百兆载波聚合 ' + b + bwTxt + ' · 电联旗舰满血高速通道';
-  if (/n28|B28|B5|B8|n5|n8/.test(b)) return '700–900MHz 黄金低频穿墙频段' + bwTxt + ' · 室内深处与电梯信号稳，单载波峰值适中';
-  if (/n41/.test(b)) return '2.6GHz 移动/广电主力高速频段' + bwTxt + ' · 兼顾百兆大带宽吞吐与城区室内覆盖';
-  if (/n78|n77/.test(b)) return '3.5GHz 电信/联通主力高速频段' + bwTxt + ' · 容量大网速极快，隔两堵墙略有衰减';
-  if (/n79/.test(b)) return '4.9GHz 高频超大容量频段' + bwTxt + ' · 商圈场馆高速专道，穿墙能力偏弱';
-  if (/n1|B1|n3|B3/.test(b)) return '1.8–2.1GHz 中频均衡频段' + bwTxt + ' · 覆盖距离与上下行均衡稳定';
-  return b ? ('当前工作频段 ' + b + bwTxt) : '';
-}
-
 function _sigEffectiveQuality(sig, isWifi, dbm) {
   var q = (sig && sig.quality) ? String(sig.quality) : 'good';
   if (isWifi && _sigValidDbm(dbm)) {
@@ -656,106 +634,45 @@ function paintSignalPill() {
   btn.innerHTML = cellSvg(barsNorm, sig.mode) + '<span><span class="sig-pill-txt">' + labelHtml + '</span><span class="sig-unit"' + (dbmTxt ? '' : ' hidden') + '>' + esc(dbmTxt) + '</span></span>';
 }
 
+// 载波参数按行展示，长频点自动换行，不依赖横向手势或按序号猜测主载波。
 function _buildSigCarrierStripHtml(sig, isWifi, combo) {
-  if (isWifi) {
-    var mloLinks = Array.isArray(sig.mlo_links) && sig.mlo_links.length ? sig.mlo_links : null;
-    var wifiCarriers = !mloLinks && Array.isArray(sig.carriers) && sig.carriers.length ? sig.carriers : null;
-    var wGen = sig.wifi_gen ? String(sig.wifi_gen) : '';
-    if (mloLinks) {
-      var hasExplicitPri = mloLinks.some(function (lk) { return lk && lk.is_primary === true; });
-      var mloChips = mloLinks.map(function (lk, idx) {
-        if (!lk || typeof lk !== 'object') return '';
-        var isPri = lk.is_primary === true || (!hasExplicitPri && idx === 0);
-        var role = mloLinks.length >= 2
-          ? ('MLO ' + (isPri ? '主链' : ('辅链' + (mloLinks.length > 2 ? idx : ''))))
-          : ((wGen || 'Wi-Fi') + ' 主信道');
-        var segs = [role];
-        var lBand = lk.band || lk.net_type || (num(lk.freq_mhz) >= 5925 ? '6GHz' : (num(lk.freq_mhz) >= 4900 ? '5GHz' : (num(lk.freq_mhz) >= 2400 ? '2.4GHz' : '')));
-        if (lBand) segs.push(String(lBand));
-        var lCh = num(lk.channel, 0);
-        if (lCh > 0) segs.push('CH' + Math.round(lCh));
-        else if (num(lk.freq_mhz) > 0) segs.push(Math.round(num(lk.freq_mhz)) + 'MHz');
-        var lBw = num(lk.bw_mhz, num(lk.bandwidth_mhz, 0));
-        if (lBw > 0) segs.push(Math.round(lBw) + 'MHz');
-        var lRssi = _sigValidDbm(lk.rssi_dbm) ? lk.rssi_dbm : (_sigValidDbm(lk.wifi_rssi_dbm) ? lk.wifi_rssi_dbm : null);
-        if (lRssi != null) segs.push(Math.round(Number(lRssi)) + 'dBm');
-        var lRate = num(lk.link_mbps, num(lk.tx_mbps, num(lk.rx_mbps, 0)));
-        if (lRate > 0) segs.push(Math.round(lRate) + 'Mbps');
-        return '<span class="sig-ca-chip' + (isPri ? ' is-pcc' : '') + '">' + esc(segs.join(' · ')) + '</span>';
-      }).filter(Boolean).join('');
-      return mloChips ? ('<div class="sig-ca-strip">' + mloChips + '</div>') : '';
-    }
-    if (wifiCarriers) {
-      var hasWcPri = wifiCarriers.some(function (c) { return c && c.is_primary === true; });
-      var wcChips = wifiCarriers.map(function (c, idx) {
-        if (!c || typeof c !== 'object') return '';
-        var isPri = c.is_primary === true || (!hasWcPri && idx === 0);
-        var role = wifiCarriers.length >= 2
-          ? ('MLO ' + (isPri ? '主链' : ('辅链' + (wifiCarriers.length > 2 ? idx : ''))))
-          : ((wGen || 'Wi-Fi') + ' 主信道');
-        var segs = [role];
-        if (c.band || c.net_type) segs.push(String(c.band || c.net_type));
-        var cCh = num(c.channel, num(c.arfcn, 0));
-        if (cCh > 0) segs.push('CH' + Math.round(cCh));
-        else if (num(c.freq_mhz) > 0) segs.push(Math.round(num(c.freq_mhz)) + 'MHz');
-        var cBw = num(c.bw_mhz, num(c.bandwidth_mhz, isPri ? num(sig.bw_mhz, num(sig.bandwidth_mhz, 0)) : 0));
-        if (cBw > 0) segs.push(Math.round(cBw) + 'MHz');
-        if (_sigValidDbm(c.rssi_dbm)) segs.push(Math.round(Number(c.rssi_dbm)) + 'dBm');
-        if (num(c.link_mbps) > 0) segs.push(Math.round(num(c.link_mbps)) + 'Mbps');
-        else if (isPri && num(sig.wifi_link_mbps) > 0) segs.push(Math.round(num(sig.wifi_link_mbps)) + 'Mbps');
-        return '<span class="sig-ca-chip' + (isPri ? ' is-pcc' : '') + '">' + esc(segs.join(' · ')) + '</span>';
-      }).filter(Boolean).join('');
-      return wcChips ? ('<div class="sig-ca-strip">' + wcChips + '</div>') : '';
-    }
-    var topCh = num(sig.channel, num(sig.wifi_channel, 0));
-    var topBw = num(sig.bw_mhz, num(sig.bandwidth_mhz, num(sig.total_bw_mhz, 0)));
-    if (wGen || sig.band || topCh > 0 || topBw > 0 || num(sig.wifi_link_mbps) > 0) {
-      var wSegs = [(wGen || 'Wi-Fi') + ' 主信道'];
-      if (sig.band) wSegs.push(String(sig.band));
-      if (topCh > 0) wSegs.push('CH' + Math.round(topCh));
-      else if (num(sig.freq_mhz) > 0) wSegs.push(Math.round(num(sig.freq_mhz)) + 'MHz');
-      if (topBw > 0) wSegs.push(Math.round(topBw) + 'MHz');
-      if (num(sig.wifi_link_mbps) > 0) wSegs.push(Math.round(num(sig.wifi_link_mbps)) + 'Mbps');
-      return '<div class="sig-ca-strip"><span class="sig-ca-chip is-pcc">' + esc(wSegs.join(' · ')) + '</span></div>';
-    }
-    return '';
+  var list = isWifi && Array.isArray(sig.mlo_links) && sig.mlo_links.length ? sig.mlo_links : sig.carriers;
+  list = Array.isArray(list) ? list.filter(function (v) { return v && typeof v === 'object'; }) : [];
+  if (!list.length) {
+    // 没有逐载波记录时，组合名只用于顶部的概览，不能拆成多个实测小区。
+    list = [Object.assign({}, sig, { is_primary:true, band:sig.band || (combo.indexOf('+') < 0 ? combo : '') })];
   }
-
-  var list = Array.isArray(sig.carriers) && sig.carriers.length ? sig.carriers.slice() : [];
-  if (!list.length && combo) {
-    var parts = String(combo).split('+').map(function (s) { return s.trim(); }).filter(Boolean);
-    parts.forEach(function (b, idx) {
-      list.push({
-        is_primary: idx === 0,
-        band: b,
-        bw_mhz: idx === 0 ? num(sig.bandwidth_mhz, num(sig.bw_mhz, 0)) : 0,
-        arfcn: idx === 0 ? num(sig.arfcn, 0) : 0,
-        pci: idx === 0 ? num(sig.pci, 0) : 0,
-        has_pci: idx === 0 && (sig.has_pci === true || num(sig.pci, 0) > 0)
-      });
-    });
-  }
-  if (!list.length) return '';
-  var hasCellPri = list.some(function (c) { return c && c.is_primary === true; });
-  var chips = list.map(function (c, idx) {
-    var isPcc = c.is_primary === true || (!hasCellPri && idx === 0);
-    var role = isPcc ? 'PCC 主载波' : ('SCC' + (list.length > 2 ? idx : '') + ' 辅载波');
-    var segs = [role];
-    if (c.band || c.net_type) segs.push(String(c.band || c.net_type));
-    var bw = num(c.bw_mhz, num(c.bandwidth_mhz, 0));
-    if (bw > 0) segs.push(Math.round(bw) + 'MHz');
-    if (c.has_pci === true || (c.pci != null && c.pci !== '' && num(c.pci, 0) > 0)) {
-      segs.push('PCI ' + Math.round(num(c.pci, 0)));
+  var roles = list.some(function (v) { return typeof v.is_primary === 'boolean'; });
+  var rows = list.map(function (c, idx) {
+    var primary = roles ? c.is_primary === true : list.length === 1;
+    var role = isWifi ? (primary ? '主链路' : '辅链路') : (primary ? '主载波' : '辅载波');
+    if (!primary && c.is_primary !== false) role = (isWifi ? '链路 ' : '载波 ') + (idx + 1);
+    var band = c.band || c.net_type || (primary && sig.band) || '';
+    var width = num(c.bw_mhz || c.bandwidth_mhz, 0);
+    var meta = [];
+    if (width > 0) meta.push(Math.round(width) + ' MHz');
+    if (isWifi) {
+      var ch = num(c.channel || c.wifi_channel || c.arfcn || (primary && sig.channel), 0);
+      if (ch > 0) meta.push('CH' + Math.round(ch));
+      else if (num(c.freq_mhz) > 0) meta.push(Math.round(c.freq_mhz) + ' MHz');
+      var link = num(c.link_mbps || c.tx_mbps || c.rx_mbps, 0);
+      if (link > 0) meta.push(Math.round(link) + ' Mbps');
+    } else {
+      // Go 中 PCI 0 会省略数值但保留 has_pci，不能将二者都缺失当作 0。
+      var pci = c.has_pci == null && c.pci == null && primary ? sig : c;
+      if (pci.has_pci === true || (pci.has_pci !== false && num(pci.pci) > 0)) {
+        meta.push('PCI ' + Math.round(num(pci.pci, 0)));
+      }
+      var freq = num(c.arfcn || (primary && sig.arfcn), 0);
+      if (freq > 0) meta.push('ARFCN ' + Math.round(freq));
     }
-    if (num(c.arfcn, 0) > 0) {
-      segs.push('ARFCN ' + Math.round(num(c.arfcn, 0)));
-    }
-    if (_sigValidDbm(c.rsrp_dbm)) {
-      segs.push(Math.round(Number(c.rsrp_dbm)) + 'dBm');
-    }
-    return '<span class="sig-ca-chip' + (isPcc ? ' is-pcc' : '') + '">' + esc(segs.join(' · ')) + '</span>';
+    var power = isWifi ? (c.rssi_dbm || c.wifi_rssi_dbm) : c.rsrp_dbm;
+    if (list.length > 1 && _sigValidDbm(power)) meta.push(Math.round(power) + ' dBm');
+    if (!meta.length && list.length === 1) return '';
+    return '<div class="sg-link"><div><small>' + role + '</small><b>' + esc(band || '—') + '</b></div>' +
+      '<div class="sg-values">' + meta.map(function (value) { return '<span>' + esc(value) + '</span>'; }).join('') + '</div></div>';
   }).join('');
-  return '<div class="sig-ca-strip">' + chips + '</div>';
+  return rows ? '<div class="sg-links">' + rows + '</div>' : '';
 }
 
 function _buildSigWaveCardHtml(sig, isWifi, curDbm, curSinr) {
@@ -819,40 +736,21 @@ function _buildSigWaveCardHtml(sig, isWifi, curDbm, curSinr) {
     : (validPts.length >= 2 ? Math.max(0, Math.round(maxDbm - minDbm)) : 0);
   var handoverCnt = Math.max(detHandover, Math.round(num(sig.handover_count, num(sig.handover_count_5m, 0))));
 
-  var noSinrLegend = isWifi ? '网卡未上报底噪' : '基带未上报 SINR';
-  var sinrLegendHtml = hasSinrNow
-    ? '<span class="sig-leg-item"><i class="sig-leg-sw is-sinr"></i>' + (isWifi ? '抗干扰信噪比 SNR (dB)' : '抗干扰信噪比 SINR (dB)') + '</span>'
-    : '<span class="sig-leg-item" style="color:var(--text-3)"><i class="sig-leg-sw" style="background:var(--text-3);opacity:.38"></i>' + noSinrLegend + '</span>';
-
   if (validPts.length < 2) {
-    var singleMeta = validPts.length === 1 ? ('当前 ' + validPts[0].dbm + 'dBm · 待下一次采样') : '等待有效采样点';
     return {
-      handoverCount: handoverCnt,
-      jitterDb: dispJitter,
-      html: '<div class="sig-wave-card">' +
-        '<div class="sig-chart-head">' +
-          '<span class="sig-live-badge"><i class="sig-live-dot"></i>2.5s 刷新</span>' +
-          '<span class="sig-chart-meta">' + esc(singleMeta) + '</span>' +
-        '</div>' +
-        '<div class="note" style="margin:6px 0 4px;padding:24px 12px;text-align:center;border-radius:12px;background:var(--ap-inset)">采样收集中（需至少 2 个采样点生成曲线）</div>' +
-        '<div class="sig-chart-legend">' +
-          '<span class="sig-leg-item"><i class="sig-leg-sw is-rsrp"></i>信号强度 (dBm)</span>' +
-          sinrLegendHtml +
-        '</div>' +
-      '</div>'
+      handoverCount: handoverCnt, jitterDb: dispJitter,
+      html: '<div class="sg-wait">' + (validPts.length ? '再有一次采样即可查看趋势' : '等待有效信号采样') + '</div>'
     };
   }
 
-  var curSvgEl = typeof document !== 'undefined' ? $('#sheet-body .sig-wave-svg') : null;
+  var curSvgEl = typeof document !== 'undefined' ? $('#sheet-body .sg-chart') : null;
   var sbEl = typeof document !== 'undefined' ? $('#sheet-body') : null;
   var rawW = (curSvgEl && curSvgEl.clientWidth >= 200)
     ? curSvgEl.clientWidth
     : ((sbEl && sbEl.clientWidth >= 230) ? (sbEl.clientWidth - 28) : (((typeof window !== 'undefined' && window.innerWidth) || 390) - 58));
   var W = clamp(Math.round(rawW), 260, 460);
-  var H = clamp(Math.round(W * 0.34), 104, 136);
+  var H = clamp(Math.round(W * 0.23), 64, 90);
   var padL = 10, padR = 10, plotW = W - padL - padR, topY = 12, botY = H - 12, plotH = botY - topY;
-  var refStrong = isWifi ? -58 : -85;
-  var refWeak = isWifi ? -77 : -105;
   var domLo = Math.min(isWifi ? -90 : -120, minDbm - 4);
   var domHi = Math.max(isWifi ? -42 : -65, maxDbm + 4);
   var domSpan = Math.max(1, domHi - domLo);
@@ -866,36 +764,16 @@ function _buildSigWaveCardHtml(sig, isWifi, curDbm, curSinr) {
     return _svgCoord(padL + (idx / (total - 1)) * plotW, padL);
   };
 
-  var yRefStrong = yDbm(refStrong);
-  var yRefWeak = yDbm(refWeak);
-  var refLinesSvg =
-    '<line x1="' + padL + '" y1="' + yRefStrong + '" x2="' + (W - padR) + '" y2="' + yRefStrong + '" stroke="currentColor" stroke-opacity="0.16" stroke-width="1" stroke-dasharray="3 3"/>' +
-    '<text x="' + (padL + 2) + '" y="' + _svgCoord(Math.max(10, yRefStrong - 3), 12) + '" font-size="9" fill="currentColor" opacity="0.48">' + refStrong + 'dBm</text>' +
-    '<line x1="' + padL + '" y1="' + yRefWeak + '" x2="' + (W - padR) + '" y2="' + yRefWeak + '" stroke="currentColor" stroke-opacity="0.16" stroke-width="1" stroke-dasharray="3 3"/>' +
-    '<text x="' + (padL + 2) + '" y="' + _svgCoord(Math.min(H - 4, yRefWeak - 3), 90) + '" font-size="9" fill="currentColor" opacity="0.48">' + refWeak + 'dBm</text>';
-
-  var handoverSvg = '';
-  var rsrpCoords = [];
-  for (i = 0; i < validPts.length; i++) {
-    var cx = xIdx(i, validPts.length);
-    var cy = yDbm(validPts[i].dbm);
-    rsrpCoords.push([cx, cy]);
-    if (i > 0) {
-      var pv = validPts[i - 1], cv = validPts[i];
-      var pvWithin = cv.ts > 0 && pv.ts > 0 && (cv.ts - pv.ts) <= 300;
-      if (pvWithin && ((cv.has_pci && pv.has_pci && cv.pci !== pv.pci) || (cv.band && pv.band && cv.band !== pv.band))) {
-        handoverSvg += '<line x1="' + cx + '" y1="' + topY + '" x2="' + cx + '" y2="' + botY + '" stroke="#FF9500" stroke-width="1.25" stroke-dasharray="3 2" stroke-opacity="0.88"/>';
-      }
-    }
-  }
-
+  var rsrpCoords = validPts.map(function (pt, idx) {
+    return [xIdx(idx, validPts.length), yDbm(pt.dbm)];
+  });
   var firstC = rsrpCoords[0], lastC = rsrpCoords[rsrpCoords.length - 1];
   var rsrpSplineD = _sigMonotoneCubicD(rsrpCoords);
   var areaD = rsrpSplineD + ' L ' + lastC[0] + ',' + botY + ' L ' + firstC[0] + ',' + botY + ' Z';
   var rsrpSvg =
     '<path d="' + areaD + '" fill="url(#sigRsrpGrad)"/>' +
-    '<path fill="none" stroke="#007AFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="' + rsrpSplineD + '"/>' +
-    '<circle cx="' + lastC[0] + '" cy="' + lastC[1] + '" r="3.4" fill="#007AFF" stroke="#ffffff" stroke-width="1.5"/>';
+    '<path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="' + rsrpSplineD + '"/>' +
+    '<circle cx="' + lastC[0] + '" cy="' + lastC[1] + '" r="3.4" fill="currentColor" stroke="#ffffff" stroke-width="1.5"/>';
 
   var sinrPts = [];
   var sMin = 999, sMax = -999;
@@ -917,314 +795,137 @@ function _buildSigWaveCardHtml(sig, isWifi, curDbm, curSinr) {
       sr = clamp(isFinite(sr) ? sr : 0.5, 0, 1);
       return _svgCoord((botY - 6) - sr * (plotH - 12), 64);
     };
+    // 缺测区间断线，不把中间缺失的信噪比拼成连续记录。
     var sCoords = [];
-    for (i = 0; i < sinrPts.length; i++) {
-      sCoords.push([xIdx(sinrPts[i].idx, validPts.length), ySinr(sinrPts[i].val)]);
-    }
-    var sinrSplineD = _sigMonotoneCubicD(sCoords);
-    var sLast = sCoords[sCoords.length - 1];
-    sinrSvg =
-      '<path fill="none" stroke="#00C7BE" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" opacity="0.94" d="' + sinrSplineD + '"/>' +
-      '<circle cx="' + sLast[0] + '" cy="' + sLast[1] + '" r="2.7" fill="#00C7BE" stroke="#ffffff" stroke-width="1.1"/>';
+    sinrPts.forEach(function (pt, idx) {
+      if (idx && pt.idx !== sinrPts[idx - 1].idx + 1) sCoords = [];
+      sCoords.push([xIdx(pt.idx, validPts.length), ySinr(pt.val)]);
+      if (sCoords.length >= 2 && (!sinrPts[idx + 1] || sinrPts[idx + 1].idx !== pt.idx + 1)) {
+        sinrSvg += '<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="' + _sigMonotoneCubicD(sCoords) + '"/>';
+      }
+    });
   }
-
-  var metaTxt = '峰值 ' + dispMax + 'dBm' +
-    ' · 均值 ' + dispAvg + 'dBm' +
-    ' · 波动 Δ' + dispJitter + 'dB' +
-    (handoverCnt > 0 ? (' · 参数变化 ' + handoverCnt + ' 次') : '');
-
+  var powerLabel = isWifi ? 'RSSI' : 'RSRP', noiseLabel = isWifi ? 'SNR' : 'SINR';
   return {
     handoverCount: handoverCnt,
-    jitterDb: dispJitter,
-    html: '<div class="sig-wave-card">' +
-      '<div class="sig-chart-head">' +
-        '<span class="sig-live-badge"><i class="sig-live-dot"></i>2.5s 刷新</span>' +
-        '<span class="sig-chart-meta">' + esc(metaTxt) + '</span>' +
-      '</div>' +
-      '<svg class="sig-wave-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="实时信号强度与抗干扰双轨波形">' +
+    jitterDb: dispJitter, peak: dispMax, average: dispAvg,
+    html: '<div class="sg-trend">' +
+      '<svg class="sg-chart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="近期' +
+        powerLabel + (sinrSvg ? ' 与 ' + noiseLabel : '') + ' 变化趋势">' +
         '<defs><linearGradient id="sigRsrpGrad" x1="0" y1="0" x2="0" y2="1">' +
-          '<stop offset="0%" stop-color="#007AFF" stop-opacity="0.30"/>' +
-          '<stop offset="100%" stop-color="#007AFF" stop-opacity="0.02"/>' +
-        '</linearGradient></defs>' +
-        refLinesSvg +
-        handoverSvg +
-        rsrpSvg +
-        sinrSvg +
+          '<stop offset="0%" stop-color="currentColor" stop-opacity=".17"/>' +
+          '<stop offset="100%" stop-color="currentColor" stop-opacity="0"/>' +
+        '</linearGradient></defs>' + rsrpSvg +
+        (sinrSvg ? '<g class="sg-noise">' + sinrSvg + '</g>' : '') +
       '</svg>' +
-      '<div class="sig-chart-legend">' +
-        '<span class="sig-leg-item"><i class="sig-leg-sw is-rsrp"></i>信号强度 (dBm)</span>' +
-        sinrLegendHtml +
-      '</div>' +
-    '</div>'
+      '<div class="sg-legend"><span><i></i>' + powerLabel + '</span>' +
+        (sinrSvg ? '<span><i class="sg-noise"></i>' + noiseLabel + '</span>' : '') +
+        '<span>波动 ' + dispJitter + ' dB</span></div></div>'
   };
 }
 
-function _sigIntfRowTone(lv, pct) {
-  var s = String(lv || '').toLowerCase();
-  if (s === 'severe' || s === 'bad' || s === 'critical' || s === 'high' || s === 'is-bad') return 'is-bad';
-  if (s === 'moderate' || s === 'mild' || s === 'warn' || s === 'fair' || s === 'medium' || s === 'is-warn') return 'is-warn';
-  if (s === 'clean' || s === 'ok' || s === 'good' || s === 'low' || s === 'is-ok') return 'is-ok';
-  return pct >= 75 ? 'is-bad' : (pct >= 25 ? 'is-warn' : 'is-ok');
-}
-
-function _buildSigIntfCardHtml(sig, isWifi) {
-  var unavailFallback = isWifi ? '当前网卡/驱动未暴露' : '当前内核/基带未暴露';
-  var srcList = Array.isArray(sig.interference_sources) && sig.interference_sources.length ? sig.interference_sources : null;
-  if (!srcList) {
-    return '<div class="sig-intf-card">' +
-      '<div class="sig-intf-head"><b>实时多维干扰源拆解</b><span class="badge b-gray">' + unavailFallback + '</span></div>' +
-      '<div class="note" style="margin:4px 0 0">' + unavailFallback + '多维干扰源指标</div>' +
-    '</div>';
-  }
-
-  var availCount = 0;
-  var rowsHtml = srcList.map(function (it) {
-    if (!it || typeof it !== 'object') return '';
-    if (it.available === false) {
-      var unavailVal = (it.value && String(it.value).trim() && String(it.value).trim() !== '0%' && String(it.value).trim() !== '0')
-        ? String(it.value).trim()
-        : unavailFallback;
-      return '<div class="sig-intf-row is-unavail" style="opacity:.78">' +
-        '<div class="sig-intf-top">' +
-          '<span class="sig-intf-name">' + esc(it.name || it.id || '') + '</span>' +
-          '<span class="sig-intf-val" style="color:var(--text-3)">' + esc(unavailVal) + '</span>' +
-        '</div>' +
-        (it.summary ? '<div class="sig-intf-sub">' + esc(it.summary) + '</div>' : '') +
-      '</div>';
+// 只展示有依据的分项。不可用数据与零值分开，估算不再画成精确度量进度条。
+function _buildSigIntfCardHtml(sig) {
+  if (!Array.isArray(sig.interference_sources) || !sig.interference_sources.length) return '';
+  var rows = sig.interference_sources.map(function (item) {
+    if (!item || !item.name) return '';
+    var value = '未上报';
+    if (item.available !== false) {
+      if (item.value != null && item.value !== '') value = item.value;
+      else if (Number.isFinite(item.pct)) value = '估算 ' + Math.round(item.pct) + '%';
     }
-    availCount++;
-    var pct = clamp(Math.round(num(it.pct, 0)), 0, 100);
-    var tone = _sigIntfRowTone(it.level, pct);
-    return '<div class="sig-intf-row ' + tone + '">' +
-      '<div class="sig-intf-top">' +
-        '<span class="sig-intf-name">' + esc(it.name || it.id || '') + '</span>' +
-        '<span class="sig-intf-val mono">' + esc(it.value != null && it.value !== '' ? String(it.value) : (pct + '%')) + '</span>' +
-      '</div>' +
-      '<div class="sig-ibar"><i style="width:' + pct + '%"></i></div>' +
-      (it.summary ? '<div class="sig-intf-sub">' + esc(it.summary) + '</div>' : '') +
-    '</div>';
+    return '<div class="sg-row"><span>' + esc(item.name) + '</span><span>' + esc(String(value)) + '</span></div>';
   }).join('');
-
-  var headBadgeHtml;
-  if (!availCount || sig.interference_available === false) {
-    headBadgeHtml = '<span class="badge b-gray">' + unavailFallback + '</span>';
-  } else if (sig.interference_pct != null && num(sig.interference_pct, -1) >= 0) {
-    var intfPct = clamp(Math.round(num(sig.interference_pct)), 0, 100);
-    var intfTone = _sigIntfRowTone(sig.interference_level, intfPct);
-    var intfLbl = sig.interference_label || (intfPct >= 75 ? '强干扰' : (intfPct >= 50 ? '中度干扰' : (intfPct >= 25 ? '轻度干扰' : '信道纯净')));
-    var intfBadgeCls = intfTone === 'is-bad' ? 'b-red' : (intfTone === 'is-warn' ? 'b-warn' : 'b-ok');
-    headBadgeHtml = '<span class="badge ' + intfBadgeCls + '">干扰指数 ' + intfPct + '% · ' + esc(intfLbl) + '</span>';
-  } else {
-    headBadgeHtml = '<span class="badge b-gray">实测分项上报</span>';
-  }
-
-  return '<div class="sig-intf-card">' +
-    '<div class="sig-intf-head">' +
-      '<b>实时多维干扰源拆解</b>' +
-      headBadgeHtml +
-    '</div>' +
-    '<div class="sig-intf-list">' + rowsHtml + '</div>' +
-  '</div>';
+  if (!rows) return '';
+  var total = sig.interference_available !== false && sig.interference_sources.some(function (item) {
+    return item && item.available === true;
+  }) && Number.isFinite(sig.interference_pct) && sig.interference_pct >= 0 ? ' · ' + Math.round(sig.interference_pct) + '%' : '';
+  return '<h4>干扰估算' + total + '</h4>' + rows;
 }
 
-var radioEntry = '<div class="btns" style="margin:10px 0"><button id="sig-radio" class="btn sec press">蜂窝网络 · 评估与偏好</button></div>';
+var radioEntry = '<button type="button" id="sig-radio" class="press" aria-label="蜂窝网络，评估与偏好">蜂窝网络<span aria-hidden="true">›</span></button>';
 function signalSheetHtml() {
   var sig = S.signal;
+  var actions = '<div class="sg-actions"><button class="btn sec press" id="sig-refresh-btn">刷新信号</button>' +
+    '<button class="btn pri press" data-close>完成</button></div>';
   if (!sig || !sig.available) {
-    var rCode = sig && sig.reason_code ? String(sig.reason_code).trim() : '';
-    var rDetail = (sig && (sig.reason_cn || sig.reason || sig.error || sig.diagnosis_cn))
-      ? String(sig.reason_cn || sig.reason || sig.error || sig.diagnosis_cn).trim()
-      : (SIG_REASON_ZH[rCode] || '当前暂无可用实时信号采样数据');
-    return '<h3>热点手机实时信号与频段诊断</h3>' + radioEntry +
-      '<div class="sub">每 2.5 秒刷新页面数据，系统采样可能更慢（关闭弹窗或页面隐藏后暂停）</div>' +
-      '<div class="dbox" style="margin:12px 0;padding:16px 14px">' +
-        '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">' +
-          '<b style="font-size:14px">实时信号暂不可用</b>' +
-          '<span class="badge b-gray">' + esc(sig && sig.quality_cn ? sig.quality_cn : '未就绪') + '</span>' +
-        '</div>' +
-        '<div class="note" style="margin:0;color:var(--text-2)">' + esc(rDetail) + '</div>' +
-        (rCode ? '<div class="note mono" style="margin-top:6px">原因码：' + esc(rCode) + '</div>' : '') +
-      '</div>' +
-      '<div class="btns" style="margin-top:12px"><button class="btn sec press" id="sig-refresh-btn">立即刷新信号</button><button class="btn pri press" data-close>完成</button></div>';
+    var reason = sig && (sig.reason_cn || sig.reason || sig.error || sig.diagnosis_cn || SIG_REASON_ZH[sig.reason_code]);
+    return '<section class="sg-panel"><div class="sg-head"><h3>信号暂不可用</h3>' + radioEntry + '</div>' +
+      '<div class="sg-wait">' + esc(reason || '等待手机上报信号') +
+        (sig && sig.reason_code && sig.reason_code !== reason ? '<br><small>' + esc(sig.reason_code) + '</small>' : '') +
+      '</div>' + actions + '</section>';
   }
-  var arRaw = S.autorate || (S.cfg && S.cfg.autorate);
-  var ar = (arRaw && arRaw.enabled === true) ? arRaw : {};
   var isWifi = sig.mode === 'wifi_sta';
   var isMlo = _sigIsWifiMlo(sig, isWifi);
-  var dbmRaw = isWifi ? sig.wifi_rssi_dbm : sig.rsrp_dbm;
-  var validDbm = _sigValidDbm(dbmRaw);
-  var dbm = validDbm ? Math.round(Number(dbmRaw)) : 0;
-  var hasSinr = _sigHasSinr(sig, isWifi);
-  var hasRsrq = _sigHasRsrq(sig, isWifi);
-  var sinr = Math.round(num(sig.sinr_db, 0)), rsrq = Math.round(num(sig.rsrq_db, 0));
-  var reading = autorateRttReading(ar), rtt = reading.current, dRtt = reading.delta;
-  var wGen = isWifi && sig.wifi_gen ? String(sig.wifi_gen) : '';
-  var dRat = sig.display_rat || (sig.is_5ga ? '5G-A' : (isWifi ? ((wGen || 'Wi-Fi 中继') + (isMlo && String(wGen).indexOf('MLO') < 0 ? ' MLO' : '')) : (sig.rat || '制式未知')));
-  var combo = sig.band_combo || sig.band || '';
-  var totBw = num(sig.total_bw_mhz, num(sig.bw_mhz, num(sig.bandwidth_mhz, 0)));
-  var wifiCh = isWifi ? num(sig.channel, num(sig.wifi_channel, 0)) : 0;
-  var mloCnt = isWifi ? (Array.isArray(sig.mlo_links) && sig.mlo_links.length ? sig.mlo_links.length : (Array.isArray(sig.carriers) && sig.carriers.length >= 2 ? sig.carriers.length : 0)) : 0;
-  var caCnt = !isWifi ? num(sig.ca_count, combo.indexOf('+') > 0 ? combo.split('+').length : (combo ? 1 : 0)) : mloCnt;
-
-  var rsrpLbl = _sigRsrpLabel(dbmRaw, isWifi, sig.rsrp_label);
-  var noSinrTxt = isWifi ? '网卡未上报底噪' : '基带未上报 SINR';
-  var sinrLbl = !hasSinr ? noSinrTxt : (sig.sinr_label || (sinr >= 20 ? '极纯净' : sinr >= 13 ? '纯净' : sinr >= 3 ? '轻度干扰' : '嘈杂易跳Ping'));
-  var wifiBandSummary = combo ? (combo + (wifiCh > 0 ? ' · CH' + Math.round(wifiCh) : '') + (totBw > 0 ? ' · ' + Math.round(totBw) + 'MHz' : '')) : (totBw > 0 ? (Math.round(totBw) + 'MHz') : '自动协商');
-  var rsrqLbl = isWifi ? wifiBandSummary : (sig.rsrq_label || (!hasRsrq ? '基带未上报' : (rsrq >= -10 ? '优良' : rsrq >= -14 ? '正常' : rsrq >= -17 ? '偏低' : '较差')));
-  var hasSp = sig.speed_potential_pct != null || (sig.rf_ceiling_factor != null && num(sig.rf_ceiling_factor) > 0);
-  var spPct = hasSp ? num(sig.speed_potential_pct, Math.round(num(sig.rf_ceiling_factor, 1) * 100)) : 0;
-  var spTxt = hasSp ? (sig.speed_potential_text || '仅供调速参考') : '待评估';
-
-  var toneRsrp = rsrpTone(dbmRaw, isWifi);
-  var toneSinr = !hasSinr ? '' : (sinr >= 13 ? 'is-ok' : (sinr >= 3 ? 'is-warn' : 'is-bad'));
-  var toneRsrq = isWifi ? ((combo || totBw > 0) ? 'is-ok' : '') : (!hasRsrq ? '' : (rsrq >= -14 ? 'is-ok' : (rsrq >= -17 ? 'is-warn' : 'is-bad')));
-  var toneSp = !hasSp ? '' : (spPct >= 90 ? 'is-ok' : (spPct >= 75 ? 'is-warn' : 'is-bad'));
-
-  var effQual = _sigEffectiveQuality(sig, isWifi, dbmRaw);
-  var dispQualCn = sig.quality_cn || '待评估';
-  if (isWifi && validDbm && dbm < -77 && (sig.quality === 'good' || sig.quality === 'excellent' || !sig.quality_cn)) {
-    dispQualCn = dbm < -85 ? '信号极弱' : '信号偏弱';
+  var carrier = isWifi ? (sig.ssid || 'Wi-Fi 中继') : (sig.carrier || '移动网络');
+  var type = sig.display_rat || (isWifi ? sig.wifi_gen || 'Wi-Fi' : (sig.is_5ga ? '5G-A' : sig.rat || ''));
+  if (isMlo && type.indexOf('MLO') < 0) type += ' MLO';
+  var combo = String(sig.band_combo || sig.band || '');
+  var bandwidth = num(sig.total_bw_mhz || (combo.indexOf('+') < 0 && (sig.bw_mhz || sig.bandwidth_mhz)), 0);
+  var info = [isWifi ? '' : (sig.slot === 1 || sig.slot === 2 ? '卡 ' + sig.slot : '上网卡未确认'),
+    combo, bandwidth > 0 ? Math.round(bandwidth) + ' MHz' : ''].filter(Boolean).join(' · ');
+  var dbm = isWifi ? sig.wifi_rssi_dbm : sig.rsrp_dbm;
+  var sinr = _sigHasSinr(sig, isWifi) && Number.isFinite(sig.sinr_db) ? Math.round(sig.sinr_db) : null;
+  // 与 PCI 一样，RSRQ 为零时数值可能被后端省略，仍保留可用标记。
+  var rsrq = _sigHasRsrq(sig, isWifi) ? Math.round(num(sig.rsrq_db, 0)) : null;
+  var wave = _buildSigWaveCardHtml(sig, isWifi, dbm, sinr);
+  var ar = S.autorate || (S.cfg && S.cfg.autorate);
+  var reading = autorateRttReading(ar && ar.enabled ? ar : {});
+  var quality = _sigEffectiveQuality(sig, isWifi, dbm);
+  var warning = '';
+  if (quality === 'weak' || quality === 'critical' || sig.diagnosis === 'rf_weak') {
+    warning = isWifi ? '信号偏弱，试着靠近上游路由器。' : '信号偏弱，试着移到窗边后复测。';
+  } else if (sinr != null && sinr < 13) {
+    warning = '信噪比偏低，建议换个位置比较延迟和丢包。';
+  } else if (reading.delta > 25) {
+    warning = '链路延迟升高约 ' + Math.round(reading.delta) + ' ms，建议对比空闲和带载时的延迟。';
+  } else if (rsrq != null && rsrq <= -17) {
+    warning = '接收质量偏低，建议结合延迟和丢包判断。';
+  } else if (['rf_interference', 'congestion', 'lan_bottleneck'].indexOf(sig.diagnosis) >= 0) {
+    warning = sig.diagnosis_cn || '请检查上游及热点链路。';
   }
 
-  var quadTitle = isWifi ? '上游 Wi-Fi 信号' : '当前蜂窝信号';
-  var quadDesc = sig.diagnosis_cn || (isWifi
-    ? '已读取上游 Wi-Fi 信号，实际中继速率请通过传输测试确认。'
-    : '信号指标仅供参考。实际速度和延迟需另行测量。');
-  var quadCls = effQual === 'unknown' ? 'b-gray' : 'b-ok';
-  if (effQual === 'weak' || effQual === 'critical' || sig.diagnosis === 'rf_weak') {
-    if (isWifi) {
-      quadTitle = '当前连接的上游 Wi-Fi 信号偏弱';
-      quadDesc = (sig.diagnosis === 'rf_weak' && sig.diagnosis_cn)
-        ? sig.diagnosis_cn
-        : ('上游 Wi-Fi 接收信号较弱' + (validDbm ? '（' + dbm + ' dBm）' : '') + '，易产生空口重传与掉速；建议将热点手机移近上游路由器或切换穿墙更稳的频段。');
-      quadCls = (effQual === 'critical' || (validDbm && dbm < -85)) ? 'b-red' : 'b-warn';
-    } else {
-      quadTitle = '手机接收信号偏弱';
-      quadDesc = sig.diagnosis === 'rf_weak' && sig.diagnosis_cn
-        ? sig.diagnosis_cn : '建议将热点手机移至窗边或开阔处，复测延迟和丢包。';
-      quadCls = effQual === 'critical' ? 'b-red' : 'b-warn';
-    }
-  } else if (sig.diagnosis === 'rf_interference' || (hasSinr && sinr < 13)) {
-    quadTitle = hasSinr && sinr < 13 ? '信噪比偏低' : '连接参数变化较多';
-    quadDesc = (sig.diagnosis === 'rf_interference' && sig.diagnosis_cn)
-      ? sig.diagnosis_cn
-      : (hasSinr ? (isWifi ? 'SNR' : 'SINR') + ' 为 ' + sinr + ' dB。' : '') + '建议固定位置再测，比较实际延迟和丢包。';
-    quadCls = hasSinr && sinr < 3 ? 'b-red' : 'b-warn';
-  } else if (sig.diagnosis === 'congestion' || dRtt > 25 || (hasRsrq && rsrq <= -17)) {
-    quadTitle = dRtt > 25 ? '链路延迟升高' : (hasRsrq && rsrq <= -17 ? '接收质量偏低' : '请检查上游链路');
-    quadDesc = dRtt > 25
-      ? ('延迟增加约 ' + Math.round(dRtt) + ' ms，建议在相同位置对比空闲和带载时的延迟。')
-      : (sig.diagnosis === 'congestion' && sig.diagnosis_cn ? sig.diagnosis_cn : '请结合延迟和丢包判断网络是否拥塞。');
-    quadCls = 'b-warn';
-  } else if (sig.diagnosis === 'lan_bottleneck') {
-    quadTitle = '请检查本机或热点链路';
-    quadDesc = sig.diagnosis_cn || '请检查手机温度、热点带宽使用情况和连接设备的信号。';
-    quadCls = 'b-warn';
+  function metric(title, value, unit) {
+    return '<div><span>' + title + '</span><b>' + (value == null ? '—' : Math.round(value) + ' <small>' + unit + '</small>') + '</b></div>';
   }
-
-  var carrierTitle = isWifi
-    ? ('Wi-Fi 中继上网' + (sig.ssid ? ' · ' + sig.ssid : (sig.upstream_iface ? ' (' + sig.upstream_iface + ')' : '')))
-    : ((sig.slot ? '卡' + sig.slot : '上网卡未确认') + ' · ' + (sig.carrier || '移动网络'));
-  var bandLine;
-  if (isWifi) {
-    var wfParts = [];
-    if (wGen) wfParts.push(wGen);
-    if (combo) wfParts.push('频段 ' + combo);
-    if (wifiCh > 0) wfParts.push('信道 CH' + Math.round(wifiCh));
-    if (totBw > 0) wfParts.push((mloCnt >= 2 ? '聚合频宽 ' : '频宽 ') + Math.round(totBw) + 'MHz');
-    if (mloCnt >= 2) wfParts.push('MLO ' + mloCnt + ' 链并发');
-    bandLine = wfParts.length ? wfParts.join(' · ') : (sig.upstream_iface ? ('出口接口 ' + sig.upstream_iface) : '等待网卡上报信道参数');
-  } else {
-    bandLine = combo
-      ? ('频段 ' + combo + (totBw > 0 ? (' · ' + (caCnt >= 2 ? '聚合总带宽 ' : '带宽 ') + Math.round(totBw) + 'MHz') : '') + (caCnt >= 2 ? (' (' + caCnt + 'CC)') : ''))
-      : (sig.upstream_iface ? ('出口接口 ' + sig.upstream_iface) : '等待基带上报频段');
+  function row(label, value) {
+    return value ? '<div class="sg-row"><span>' + label + '</span><span>' + esc(String(value)) + '</span></div>' : '';
   }
-  var traitTxt = sig.band_trait || sigFallbackTrait(sig.band, combo, totBw, isWifi, sig);
-
-  var caStripHtml = _buildSigCarrierStripHtml(sig, isWifi, combo);
-  var waveRes = _buildSigWaveCardHtml(sig, isWifi, dbmRaw, sinr);
-  var intfHtml = _buildSigIntfCardHtml(sig, isWifi);
-
-  var pciSegs = [];
-  if (!isWifi && (sig.has_pci === true || (sig.pci != null && num(sig.pci, 0) > 0))) pciSegs.push('NR/主小区 PCI ' + Math.round(num(sig.pci, 0)));
-  if (!isWifi && (sig.has_lte_pci === true || (sig.lte_pci != null && num(sig.lte_pci, 0) > 0))) pciSegs.push('LTE 锚点 PCI ' + Math.round(num(sig.lte_pci, 0)));
-  var lteSegs = [];
-  if (!isWifi && _sigValidDbm(sig.lte_rsrp_dbm)) lteSegs.push('RSRP ' + Math.round(Number(sig.lte_rsrp_dbm)) + ' dBm');
-  var hasLteRsrq = !isWifi && (
-    sig.has_lte_rsrq === true
-      ? (sig.lte_rsrq_db === undefined || (sig.lte_rsrq_db != null && isFinite(Number(sig.lte_rsrq_db))))
-      : (sig.has_lte_rsrq !== false && typeof sig.lte_rsrq_db === 'number' && isFinite(sig.lte_rsrq_db) && sig.lte_rsrq_db !== 0)
-  );
-  if (hasLteRsrq) lteSegs.push('RSRQ ' + Math.round(num(sig.lte_rsrq_db, 0)) + ' dB');
-  var hasLteSinr = !isWifi && (
-    sig.has_lte_sinr === true
-      ? (sig.lte_sinr_db === undefined || (sig.lte_sinr_db != null && isFinite(Number(sig.lte_sinr_db))))
-      : (sig.has_lte_sinr !== false && typeof sig.lte_sinr_db === 'number' && isFinite(sig.lte_sinr_db) && (sig.lte_sinr_db !== 0 || sig.has_lte_sinr !== false))
-  );
-  if (hasLteSinr) lteSegs.push('SINR ' + Math.round(num(sig.lte_sinr_db, 0)) + ' dB');
-  var totalRssiTxt = isWifi
-    ? (_sigValidDbm(sig.wifi_rssi_dbm) ? (Math.round(Number(sig.wifi_rssi_dbm)) + ' dBm' + (_sigValidDbm(sig.wifi_noise_dbm) ? ' (底噪 ' + Math.round(Number(sig.wifi_noise_dbm)) + ' dBm)' : ' (网卡未上报底噪)')) : '')
-    : (_sigValidDbm(sig.rssi_dbm) ? (Math.round(Number(sig.rssi_dbm)) + ' dBm') : '');
-
-  var heroTechBadge = (sig.is_5ga || dRat === '5G-A')
-    ? '<span class="sig-5ga-tag">5G-A</span>'
-    : (isWifi && isMlo
-      ? '<span class="sig-5ga-tag">' + esc((wGen || 'Wi-Fi 7') + (String(wGen).indexOf('MLO') < 0 ? ' MLO' : '')) + '</span>'
-      : '<span class="badge b-acc">' + esc(dRat) + '</span>');
-
-  var cell2Tone = (isWifi && sig.wifi_link_mbps && !hasSinr) ? (num(sig.wifi_link_mbps) >= 300 ? 'is-ok' : '') : toneSinr;
-  var cell2Sub = hasSinr
-    ? ('<small>' + (isWifi ? 'SNR ' : 'SINR ') + sinr + ' dB</small>')
-    : (isWifi && sig.wifi_link_mbps ? '<small>网卡未上报底噪</small>' : '');
-
-  var foldCls = 'v6-adv-fold' + (_sigTechFoldOpen ? ' open' : '');
-  var foldAttr = _sigTechFoldOpen ? ' open' : '';
-
-  return '<h3>热点手机实时信号与频段诊断</h3>' + radioEntry +
-    '<div class="sub">每 2.5 秒刷新页面数据，系统采样可能更慢（关闭弹窗或页面隐藏后暂停） · 支持 5G-A 多载波与 Wi-Fi 7 MLO 诊断</div>' +
-    '<div class="sig-hero-bar">' +
-      '<div class="sig-hero-l">' +
-        '<div class="sig-hero-carrier">' +
-          '<span>' + esc(carrierTitle) + '</span>' +
-          heroTechBadge +
-          (sig.sharing_mode ? '<span class="badge b-pur">' + esc(sig.sharing_mode) + '</span>' : '') +
-        '</div>' +
-        '<div class="sig-hero-band">' + esc(bandLine) + '</div>' +
-      '</div>' +
-      '<span class="badge ' + quadCls + '" style="font-size:12px;padding:5px 10px">' + esc(dispQualCn) + '</span>' +
+  var lte = [];
+  if (!isWifi) {
+    if (sig.has_lte_pci || num(sig.lte_pci) > 0) lte.push('PCI ' + Math.round(num(sig.lte_pci, 0)));
+    if (_sigValidDbm(sig.lte_rsrp_dbm)) lte.push('RSRP ' + Math.round(sig.lte_rsrp_dbm) + ' dBm');
+    if (Number.isFinite(sig.lte_rsrq_db) && sig.lte_rsrq_db < 0) lte.push('RSRQ ' + Math.round(sig.lte_rsrq_db) + ' dB');
+    if (Number.isFinite(sig.lte_sinr_db) && (sig.has_lte_sinr || sig.lte_sinr_db !== 0)) lte.push('SINR ' + Math.round(sig.lte_sinr_db) + ' dB');
+  }
+  var factor = num(sig.rf_ceiling_factor, 0) > 0 ? 100 * sig.rf_ceiling_factor : num(sig.speed_potential_pct, 0);
+  var extra = row('协议与接口', [isWifi ? sig.wifi_gen : sig.rat, sig.upstream_iface].filter(Boolean).join(' · ')) +
+    row('运营商 PLMN', !isWifi && sig.mcc_mnc) + row('共建共享', !isWifi && sig.sharing_mode) +
+    row('接入点摘要', isWifi && sig.bssid_tag) +
+    row('中心频率', sig.freq_mhz > 0 && (isWifi ? '' : '约 ') + sig.freq_mhz + ' MHz') +
+    row('底噪', isWifi && _sigValidDbm(sig.wifi_noise_dbm) && sig.wifi_noise_dbm + ' dBm') +
+    row('接收功率 RSSI', !isWifi && _sigValidDbm(sig.rssi_dbm) && sig.rssi_dbm + ' dBm') +
+    row('4G 锚点', lte.join(' · ')) +
+    row('信号峰值 / 均值', wave.peak && wave.peak + ' / ' + wave.average + ' dBm') +
+    row('近 5 分钟' + (isWifi ? '频段变化' : 'PCI 或主频段变化') + '次数', wave.handoverCount + ' 次') +
+    row('射频上限系数（调速参考）', factor > 0 && Math.round(factor) + '%') +
+    row('链路延迟' + (reading.current ? '' : '（上次）'), reading.current ? reading.current.toFixed(1) + ' ms' +
+      (reading.delta == null ? '' : ' (Δ ' + reading.delta.toFixed(1) + ' ms)') : reading.last && reading.last.toFixed(1) + ' ms') +
+    _buildSigIntfCardHtml(sig) +
+    '<small>每 2.5 秒请求刷新，系统采样可能更慢。</small>';
+  var hasPower = _sigValidDbm(dbm);
+  return '<section class="sg-panel">' +
+    '<div class="sg-head"><div><h3>' + esc(carrier) + (type && type !== carrier ? ' <span>' + esc(type) + '</span>' : '') + '</h3>' +
+      (info ? '<small>' + esc(info) + '</small>' : '') + '</div>' + radioEntry + '</div>' +
+    '<div class="sg-readings">' +
+      metric(isWifi ? '信号 RSSI' : '信号 RSRP', hasPower ? dbm : null, 'dBm') +
+      metric(isWifi ? '信噪比 SNR' : '信噪比 SINR', sinr, 'dB') +
+      (isWifi ? metric('协商速率', sig.wifi_link_mbps > 0 ? sig.wifi_link_mbps : null, 'Mbps') : metric('质量 RSRQ', rsrq, 'dB')) +
     '</div>' +
-    caStripHtml +
-    waveRes.html +
-    '<div class="sig-4d-grid">' +
-      '<div class="sig-4d-cell ' + toneRsrp + '"><span class="sig-4d-k">信号强度</span><div class="sig-4d-v"><span>' + esc(rsrpLbl) + '</span><small>' + (validDbm ? dbm + ' dBm' : '—') + '</small></div></div>' +
-      '<div class="sig-4d-cell ' + cell2Tone + '"><span class="sig-4d-k">' + (isWifi && sig.wifi_link_mbps ? '连接速率' : '信号纯净度') + '</span><div class="sig-4d-v"><span>' + esc(isWifi && sig.wifi_link_mbps ? (Math.round(num(sig.wifi_link_mbps)) + ' Mbps') : sinrLbl) + '</span>' + cell2Sub + '</div></div>' +
-      '<div class="sig-4d-cell ' + toneRsrq + '"><span class="sig-4d-k">' + (isWifi ? '信道与频宽' : '接收质量') + '</span><div class="sig-4d-v"><span>' + esc(rsrqLbl) + '</span>' + (hasRsrq ? '<small>RSRQ ' + rsrq + ' dB</small>' : '') + '</div></div>' +
-      '<div class="sig-4d-cell ' + toneSp + '"><span class="sig-4d-k">射频上限系数</span><div class="sig-4d-v"><span>' + (hasSp ? (spPct + '%') : '—') + '</span><small>' + esc(spTxt) + '</small></div></div>' +
-    '</div>' +
-    intfHtml +
-    (traitTxt ? '<div class="sig-band-box"><b>当前频段解读：</b>' + esc(traitTxt) + '</div>' : '') +
-    '<div class="dbox" style="margin-bottom:10px"><div style="font-weight:750;margin-bottom:3px">' + esc(quadTitle) + '</div><div class="note" style="margin:0">' + esc(quadDesc) + '</div></div>' +
-    '<details class="' + foldCls + '" id="sig-tech-fold"' + foldAttr + '>' +
-      '<summary><span>底层射频工程参数（' + (isWifi ? '协议 / 信道 / 底噪 / 漫游' : 'PCI / RSSI / 频点 / 切换') + '）</span><span class="v6-adv-r"><span>展开详情</span></span></summary>' +
-      '<div class="v6-adv-body">' +
-        '<div class="dbox">' +
-          '<div class="row2"><span class="k">协议制式 / 出口网卡</span><span class="v mono">' + esc((wGen || sig.rat || '—') + (sig.is_5ga ? ' (NR_ADVANCED)' : (isMlo ? ' (MLO)' : '')) + (sig.upstream_iface ? ' · ' + sig.upstream_iface : '')) + '</span></div>' +
-          (sig.mcc_mnc ? '<div class="row2"><span class="k">运营商 PLMN 编码</span><span class="v mono">' + esc(sig.mcc_mnc) + '</span></div>' : '') +
-          (isWifi && sig.bssid_tag ? '<div class="row2"><span class="k">接入点标识摘要</span><span class="v mono">' + esc(sig.bssid_tag) + '</span></div>' : '') +
-          (isWifi && (wifiCh > 0 || num(sig.freq_mhz) > 0) ? '<div class="row2"><span class="k">工作信道 / 中心频率</span><span class="v mono">' + esc((wifiCh > 0 ? 'CH ' + Math.round(wifiCh) : '') + (wifiCh > 0 && num(sig.freq_mhz) > 0 ? ' · ' : '') + (num(sig.freq_mhz) > 0 ? Math.round(num(sig.freq_mhz)) + ' MHz' : '') + (totBw > 0 ? ' (' + Math.round(totBw) + ' MHz)' : '')) + '</span></div>' : '') +
-          (pciSegs.length ? '<div class="row2"><span class="k">物理小区标识 (PCI)</span><span class="v mono">' + esc(pciSegs.join(' · ')) + '</span></div>' : '') +
-          (!isWifi && sig.arfcn ? '<div class="row2"><span class="k">下行频点号 (ARFCN)</span><span class="v mono">' + sig.arfcn + (sig.freq_mhz ? ' (~' + sig.freq_mhz + ' MHz)' : '') + '</span></div>' : '') +
-          (totalRssiTxt ? '<div class="row2"><span class="k">' + (isWifi ? '接收信号与底噪' : '总接收功率 (RSSI)') + '</span><span class="v mono">' + esc(totalRssiTxt) + '</span></div>' : '') +
-          '<div class="row2"><span class="k">近 5 分钟' + (isWifi ? '频段/漫游切换' : 'PCI 或主频段变化') + '次数</span><span class="v mono">' + waveRes.handoverCount + ' 次</span></div>' +
-          (lteSegs.length ? '<div class="row2"><span class="k">4G 锚点信号 (NSA/LTE)</span><span class="v mono">' + esc(lteSegs.join(' · ')) + '</span></div>' : '') +
-          (hasSp ? '<div class="row2"><span class="k">Autorate 射频上限系数</span><span class="v mono">' + Math.round(num(sig.rf_ceiling_factor, 1) * 100) + '%</span></div>' : '') +
-          (rtt > 0 ? '<div class="row2"><span class="k">链路延迟 / 平滑增量</span><span class="v mono">' + rtt.toFixed(1) + ' ms' +
-            (dRtt == null ? '' : ' (Δ ' + dRtt.toFixed(1) + ' ms)') + '</span></div>' :
-            reading.last ? '<div class="row2"><span class="k">链路延迟 · 上次读数</span><span class="v mono">' + reading.last.toFixed(1) + ' ms</span></div>' : '') +
-        '</div>' +
-      '</div>' +
-    '</details>' +
-    '<div class="btns" style="margin-top:12px"><button class="btn sec press" id="sig-refresh-btn">立即刷新信号</button><button class="btn pri press" data-close>完成</button></div>';
+    (warning ? '<p class="sg-warning">' + esc(warning) + '</p>' : '') +
+    wave.html + _buildSigCarrierStripHtml(sig, isWifi, combo) +
+    '<details id="sig-tech-fold"' + (_sigTechFoldOpen ? ' open' : '') + '><summary>更多参数与干扰估算</summary>' + extra + '</details>' +
+    actions + '</section>';
 }
 
 function isSignalSheetOpen() {
@@ -1749,9 +1450,6 @@ function setLgVariant(rawVal) {
   var varLbl = typeof lgVariantLabel === 'function'
     ? lgVariantLabel(v)
     : (typeof resolveLgVariantLabel === 'function' ? resolveLgVariantLabel(v) : ({ pure: '纯透无框', prism: '棱镜色散', dew: '凝脂水滴' }[v] || '纯透无框'));
-  var varDesc = typeof lgVariantDesc === 'function'
-    ? lgVariantDesc(v)
-    : (typeof resolveLgVariantDesc === 'function' ? resolveLgVariantDesc(v) : '');
   $$('[data-lg-variant-pick]').forEach(function (b) {
     var on = b.getAttribute('data-lg-variant-pick') === v;
     b.classList.toggle('on', on);
@@ -1759,8 +1457,6 @@ function setLgVariant(rawVal) {
   });
   var vv = $('#lg-variant-v');
   if (vv) vv.textContent = varLbl;
-  var vd = $('#lg-variant-desc');
-  if (vd && varDesc) vd.textContent = varDesc;
   syncLookCardSub();
   if (v !== 'prism' && _prismDirtyEls.length) clearPrismInlineVars();
   if (typeof rebindHyaliteTargets === 'function') rebindHyaliteTargets(null, false, true);
@@ -1770,6 +1466,18 @@ function setLgVariant(rawVal) {
 window.setLgVariant = setLgVariant;
 
 /* ═════════════════════ 主题(圆形扩散 / 战术瞬切) ═════════════════════ */
+function visibleSettingsCards() {
+  return $$('#p-settings .scard[data-foldkey]').filter(function (c) {
+    var sec = c.closest('[data-lv-sec]');
+    return !c.hidden && (!sec || !sec.hidden);
+  });
+}
+function syncSetFoldLabel() {
+  var btn = $('#p-settings [data-act="set-fold-toggle"]');
+  if (!btn) return;
+  var anyOpen = visibleSettingsCards().some(function (c) { return c.classList.contains('open'); });
+  btn.textContent = anyOpen ? '全部收起' : S.setLv === 'all' ? '展开基础' : '全部展开';
+}
 function syncLookPicker() {
   var style = S.style === 'liquid' ? S.glassMode : S.style;
   $$('#sheet [data-style-pick],#sheet [data-theme-pick]').forEach(function (el) {
@@ -1807,11 +1515,6 @@ function syncLookCardSub() {
       })();
   var subEl = $('#appearance-sub') || $('#p-settings [data-foldkey="scard-look"] > .scard-h .tx small');
   if (subEl) subEl.textContent = subTxt;
-  var lookFoldSub = $('#p-settings [data-foldkey="look"] > .row-h .tx .s');
-  if (lookFoldSub) {
-    var stTitle = typeof appearanceStyleTitle === 'function' ? appearanceStyleTitle() : subTxt.split(' · ').slice(0, 2).join(' · ');
-    lookFoldSub.textContent = stTitle + ' · 浅色 / 深色 / 跟随系统 · 120fps 动态引擎';
-  }
 }
 function setTheme(t, x, y) {
   S.theme = t; LS.set('hnc6.theme', t);
@@ -1976,6 +1679,7 @@ document.addEventListener('click', function (e) {
       $$('#p-settings [data-lv-sec]').forEach(function (sec) {
         sec.hidden = (v !== 'all' && sec.getAttribute('data-lv-sec') !== v);
       });
+      syncSetFoldLabel();
     }
     else if (k === 'rmode') { S.refreshMode = v; LS.set('hnc.refresh-mode', v); toast('刷新模式：' + q.textContent); schedulePoll(50); }
     else if (k === 'encdns') changeEncdns(q, v);
@@ -2104,15 +1808,14 @@ document.addEventListener('click', function (e) {
   switch (act) {
     case 'dd': var dd = a.closest('.dd'), was = dd.classList.contains('open'); closeDD(); dd.classList.toggle('open', !was); break;
     case 'set-fold-toggle':
-      var allCards = $$('#p-settings .scard[data-foldkey]');
-      var visibleCards = allCards.filter(function (c) { var sec = c.closest('[data-lv-sec]'); return !sec || !sec.hidden; });
+      var visibleCards = visibleSettingsCards();
       var hasOpen = visibleCards.some(function (c) { return c.classList.contains('open'); });
-      visibleCards.forEach(function (c, idx) {
-        var k2 = c.getAttribute('data-foldkey'), shouldOpen = !hasOpen && (S.setLv !== 'all' || idx < 4);
+      visibleCards.forEach(function (c) {
+        var k2 = c.getAttribute('data-foldkey'), shouldOpen = !hasOpen && (S.setLv !== 'all' || !!c.closest('[data-lv-sec="basic"]'));
         c.classList.toggle('open', shouldOpen); S.open[k2] = shouldOpen; saveFolds(k2);
         if (shouldOpen) placeSegs(c);
       });
-      a.textContent = !hasOpen ? '全部收起' : '展开常用';
+      syncSetFoldLabel();
       break;
     case 'fold': var key = a.getAttribute('data-key'), selKey = (window.CSS && CSS.escape) ? CSS.escape(key) : String(key || '').replace(/["\\]/g, '\\$&'), fw = a.closest('[data-foldkey="' + selKey + '"]') || document.getElementById(key); var opened = foldToggle(fw, key);
       if (key === 'gops') a.setAttribute('aria-expanded', String(opened));
@@ -2124,11 +1827,7 @@ document.addEventListener('click', function (e) {
       if (opened && key === 'fgeng') loadFgEngine();
       if (opened && key === 'rpack') loadRulepack();
       if (opened && /^(at|cb)-/.test(key)) loadAppTime(key.slice(3));
-      var ftBtn = $('#p-settings [data-act="set-fold-toggle"]');
-      if (ftBtn) {
-        var anyOp = $$('#p-settings .scard.open').length > 0;
-        ftBtn.textContent = anyOp ? '全部收起' : '展开常用';
-      }
+      if (a.closest('#p-settings')) syncSetFoldLabel();
       break;
     case 'toggle-dev':
       if (!d) break;
@@ -3239,14 +2938,15 @@ function showRollbackBanner(rb) {
     var pills = [
       ['all', '全部', baseList.length],
       ['online', '在线', baseList.filter(function(d){ return d.online; }).length],
-      ['shaped', '限速中', baseList.filter(function(d){ return d.limitOn || d.down > 0 || d.up > 0; }).length],
-      ['sqm', '低延迟/分流', baseList.filter(function(d){ return d.sqm || d.appQos; }).length],
-      ['blocked', '已封锁', baseList.filter(function(d){ return d.blocked; }).length],
-      ['rmac', '随机MAC', baseList.filter(function(d){ return d.rmac; }).length]
+      ['shaped', '限速', baseList.filter(function(d){ return d.limitOn || d.down > 0 || d.up > 0; }).length],
+      ['sqm', '优先/分流', baseList.filter(function(d){ return d.sqm || d.appQos; }).length],
+      ['blocked', '封锁', baseList.filter(function(d){ return d.blocked; }).length],
+      ['rmac', '随机 MAC', baseList.filter(function(d){ return d.rmac; }).length]
     ];
     var html = pills.map(function(p){
-      return '<button type="button" class="qpill press' + (S.qpill === p[0] ? ' on' : '') + '" data-qpill="' + p[0] + '">' +
-               p[1] + '<b>' + p[2] + '</b></button>';
+      var title = (p[0] === 'sqm' ? '低延迟优先或应用分流' : p[1]) + ' ' + p[2] + ' 台';
+      return '<button type="button" class="qpill press' + (S.qpill === p[0] ? ' on' : '') + '" data-qpill="' + p[0] +
+        '" aria-pressed="' + (S.qpill === p[0]) + '" aria-label="' + title + '" title="' + title + '">' + p[1] + '<b>' + p[2] + '</b></button>';
     }).join('');
     var bar = $('#qpill-bar');
     if (!bar) {
@@ -3310,7 +3010,7 @@ function showRollbackBanner(rb) {
   function applySetSearch() {
     var q = (S.setQ || '').trim().toLowerCase();
     var rack = $('#p-settings .tool-rack'), empty = $('#set-empty');
-    var terms = {radio:'锁频 锁频段 锁频点 锁小区 锁pci 基站 邻区 频段锁定 小区锁定 信号 5g偏好 时延',notify:'消息 通知栏 提醒 shell',hotspot:'usb共享 usb自动共享 rps 热点增强 共享',look:'外观主题 深色 浅色 液态玻璃 毛玻璃 极简精密 赛博机甲'};
+    var terms = {radio:'锁频 锁频段 锁频点 锁小区 锁pci 基站 邻区 频段锁定 小区锁定 信号 5g偏好 时延 4g切换 5g切换',notify:'消息 通知栏 提醒 shell',hotspot:'usb共享 usb自动共享 rps 热点增强 共享',look:'外观主题 深色 浅色 液态玻璃 毛玻璃 极简精密 赛博机甲'};
     if (rack) {
       rack.classList.toggle('searching', !!q);
       $$('[data-tool]',rack).forEach(function (b) {
@@ -3334,6 +3034,7 @@ function showRollbackBanner(rb) {
       if (q) sec.hidden = !$$('.scard:not([hidden])', sec).length;
       else sec.hidden = (S.setLv !== 'all' && sec.getAttribute('data-lv-sec') !== S.setLv);
     });
+    syncSetFoldLabel();
     if (empty) empty.hidden = !q || !rack || !rack.hidden || !!$('#p-settings .scard:not([hidden])');
   }
   document.addEventListener('input', function(e) {

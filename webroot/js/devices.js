@@ -966,7 +966,7 @@ function devCard(d) {
     '<button class="dev-h" data-act="toggle-dev" aria-expanded="' + !!open + '"><span class="check">' + ico('check') + '</span>' +
       '<span class="av">' + d.icon + '<span class="dot ' + (d.blocked ? 'blocked' : d.online ? 'online' : 'offline') + '"></span></span>' +
       '<span class="dev-info"><span class="dev-name"><span class="nm">' + esc(d.name) + '</span>' + badges(d) + '</span>' +
-        '<span class="dev-meta mono" style="display:block">' + esc(d.ip || '—') + ' · ' + macEsc + '</span>' +
+        '<span class="dev-meta mono" style="display:block">' + esc(d.ip || '—') + '<span class="dev-address"> · ' + macEsc + '</span></span>' +
         '<span class="dev-meta' + (d.online ? ' extra' : '') + '" style="display:block">' + meta + '<span id="ct-' + macId + '">' + connCountText(d) + '</span><span id="oh-' + macId + '"></span><span id="mu-' + macId + '"></span></span>' +
         '<span class="dev-apps" data-apps' + (appsLine(d) ? '' : ' hidden') + '>' + appsLine(d) + '</span>' +
       '</span>' +
@@ -1092,7 +1092,7 @@ function freshText() {
   var age = Math.round((Date.now() - S.lastOk) / 1000);
   var mode = { realtime: '实时模式', balanced: '均衡模式', powersave: '省电模式' }[S.refreshMode];
   if (age > Math.max(8, typeof pollDelay === 'function' ? pollDelay() / 1000 + 3 : 8)) return { t: '数据可能已过期 · ' + age + ' 秒前 · 正在重试', c: 'stale' };
-  return { t: '已更新 · ' + (age <= 1 ? '刚刚' : age + ' 秒前') + ' · ' + mode, c: '' };
+  return { t: (age <= 1 ? '刚刚' : age + ' 秒前') + '更新 · ' + mode, c: '' };
 }
 function paintFresh() { var el = $('#fresh'); if (!el) return; var f = freshText(); el.textContent = f.t; el.className = 'fresh ' + f.c; }
 function bridgeBanner() {
@@ -1136,7 +1136,7 @@ function activeLimiterBarHtml() {
   var l = S.live || {};
   var r = String(l.active_limiter_reason || (l.arbiter && l.arbiter.active ? (l.arbiter.active_limiter_reason || l.arbiter.active_reason || '') : '') || '').trim();
   if (!r) return '';
-  var msg = '自动控速策略 · ' + r.replace(/^自动控速生效中[：:]?/, '');
+  var msg = r.replace(/^自动控速生效中[：:]?/, '');
   return '<div id="hero-limiter-bar">' +
     '<span class="v6-dot warn" style="flex-shrink:0"></span>' +
     '<span style="min-width:0;flex:1;font-weight:550">' + esc(msg) + '</span>' +
@@ -1170,27 +1170,31 @@ function renderDevices(anim1) {
   var fl = FILTERS.filter(function (f) { return f[0] === S.filter; })[0] || FILTERS[0];
   var h = '<div class="wrap' + (wide() ? ' dev-split' : '') + '"><div class="wrap" style="margin:0;max-width:none">' + bridgeBanner() + '<div id="sim-bn" style="display:contents">' + simBannerHtml() + '</div>' +
     '<div class="banner warn" id="offload-banner" hidden><span class="bi"><b>!</b></span><div style="min-width:0"><div class="bt">检测到硬件 offload 正在转发流量</div><div class="bm">系统的 BPF tether offload 可能绕过 tc，导致限速偏松。若限速失灵，可在系统设置里关闭热点硬件加速，或重开一次热点。</div></div><button class="bx" data-act="offload-dismiss" aria-label="忽略">×</button></div>' +
-    '<section class="net-overview" aria-label="热点概览">' +
-    '<div class="net-head"><span class="net-online"><i id="h-dot" class="breathe' + (heroOff ? ' off' : '') + '"></i><span id="h-state">' + heroSt + '</span> <b id="h-on">' + heroOn + '</b><span>/ <span id="h-total">' + Math.max(S.devices.length, num(l.total, S.devices.length)) + '</span> 台</span></span>' +
+    '<section class="net-overview glass" aria-label="热点概览">' +
+    '<div class="net-head"><span class="net-online"><i id="h-dot" class="breathe' + (heroOff ? ' off' : '') + '"></i><span id="h-state">' + heroSt + '</span> <b id="h-on">' + heroOn + '</b><span>/ <span id="h-total">' + Math.max(S.devices.length, num(l.total, S.devices.length)) + '</span> 台 · <span id="list-hs-flows">' + hsFlows + '</span> 连接</span></span>' +
     '<span class="fresh" id="fresh"></span></div>' +
     '<div class="net-rates">' + ['dn', 'up'].map(function (key) {
-      return '<div><span class="net-label">' + (key === 'dn' ? '↓ 下行' : '↑ 上行') + '</span>' +
+      return '<div><span class="net-label"><svg width="17" height="17" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v14M4 11l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>' + (key === 'dn' ? '下行' : '上行') + '</span>' +
         '<div class="net-readout"><b class="num" id="h-' + key + '">—</b> <small>MB/s</small></div></div>';
     }).join('') + '</div>' +
     '<svg class="net-chart" id="spark" role="img" aria-label="近期上下行速率曲线"></svg>' +
-    '<div id="hero-spark-hud"></div></section>' +
-    $('#tool-rack').innerHTML +
+    '<div id="hero-spark-hud"></div>' +
     '<div class="net-feedback"><div id="hero-limiter-slot">' + activeLimiterBarHtml() + '</div>' +
-    '<div id="v6-dev-strip-mount">' + (typeof v6DevicesStripHtml === 'function' ? v6DevicesStripHtml() : '') + '</div></div>' +
-    '<div class="device-heading"><h2>设备列表</h2><span class="r"><span id="list-on">' + on + '</span> 在线 · <span id="list-hs-flows">' + hsFlows + '</span> 连接 · <span id="list-count">' + devListCount() + '</span></span></div>' +
-    '<div class="device-query"><label class="glass search">' + ico('search') + '<input id="q" type="search" aria-label="搜索设备、IP、MAC" placeholder="搜索设备、IP、MAC" value="' + esc(S.q) + '" autocomplete="off"></label>' +
+    '<div id="v6-dev-strip-mount">' + (typeof v6DevicesStripHtml === 'function' ? v6DevicesStripHtml() : '') + '</div></div></section>' +
+    '<section class="device-console glass" aria-label="设备列表与筛选"><div class="device-heading"><h2>设备列表</h2>' +
+      '<div class="device-actions"><button type="button" class="press' + (S.batch ? ' on' : '') + '" data-act="batch">' + (S.batch ? '退出' : '批量') + '</button>' +
+      '<button type="button" class="press" data-act="tpl">模板</button>' +
+      '<button type="button" class="press" data-act="quick-health" aria-label="省电体检">体检</button>' +
+      '<button type="button" class="press" data-act="fold" data-key="gops" aria-label="全局操作" aria-controls="gops" aria-expanded="' + !!S.open.gops + '">操作' + ico('chev') + '</button></div></div>' +
+    '<div class="device-query"><label class="search">' + ico('search') + '<input id="q" type="search" aria-label="搜索设备、IP、MAC" placeholder="名称 / IP / MAC" value="' + esc(S.q) + '" autocomplete="off"></label>' +
       '<div class="dd"><button class="dd-btn press" data-act="dd" aria-label="设备过滤：' + esc(fl[2]) + '"><span>' + fl[1] + '</span>' + ico('chev') + '</button><div class="dd-menu">' +
       FILTERS.map(function (f) { return '<button data-filter="' + f[0] + '" class="' + (f[0] === S.filter ? 'on' : '') + '">' + f[1] + ico('check') + '</button>'; }).join('') + '</div></div></div>' +
-    '<div class="quick-pills" id="qpill-bar"></div>' +
-    '<div class="toolbar device-actions"><button class="chip press' + (S.batch ? ' on' : '') + '" data-act="batch">' + ico('box') + '批量</button><button class="chip press" data-act="tpl">' + ico('star') + '模板</button><button class="chip press" data-act="quick-health">' + ico('shield') + '省电体检</button><button class="chip press" data-act="fold" data-key="gops" aria-controls="gops" aria-expanded="' + !!S.open.gops + '">全局操作' + ico('chev') + '</button></div>' +
+    '<div class="quick-pills" id="qpill-bar" role="group" aria-label="筛选设备"></div>' +
+    '<div class="device-tally" aria-live="polite"><span id="list-on">' + on + '</span> 在线 · <span id="list-count">' + devListCount() + '</span></div></section>' +
     '<div class="glass gops' + (S.open.gops ? ' open' : '') + '" id="gops">' +
       '<div class="fold"><div><div class="fold-in rows">' +
         '<div class="row">' + gi('green', 'home') + '<span class="tx"><div class="t">白名单模式</div><div class="s">仅允许白名单内的设备联网（在设备卡里把设备加入白名单）</div></span>' + (S.cfgError || typeof S.cfg.whitelist_mode !== 'boolean' ? '<button class="linkish" data-act="cfg-retry">状态未确认 · 重读</button>' : toggle(S.cfg.whitelist_mode === true, 'data-act="wl-mode" aria-label="白名单模式"')) + '</div>' +
+        '<button type="button" class="row" data-tool="hotspot">' + gi('blue', 'wifi') + '<span class="tx"><span class="t">USB 共享与热点性能</span></span>' + ico('right') + '</button>' +
         '<button class="row" data-act="refresh">' + gi('blue', 'refresh') + '<span class="tx"><div class="t">刷新设备列表</div><div class="s">重新扫描热点连接设备</div></span><span class="hint-a">刷新</span></button>' +
         '<button class="row" data-act="clear-all">' + gi('orange', 'trash') + '<span class="tx"><div class="t">暂时撤销运行中的规则</div><div class="s">保留配置，10 分钟后可自动恢复</div></span><span class="hint-a warn">撤销</span></button>' +
         '<button class="row" data-act="clean-offline">' + gi('orange', 'trash') + '<span class="tx"><div class="t">清理离线设备</div><div class="s">只处理当前筛选的非模拟离线设备，默认仅本页隐藏</div></span><span class="hint-a warn">清理</span></button>' +
@@ -1315,9 +1319,9 @@ function drawSpark() {
   var el = $('#spark'), hud = $('#hero-spark-hud');
   if (!el || !hud) return;
   var rx = S.spark, tx = S.sparkTx || [];
-  if (!S.connected || S.devicesStale || (S.live && S.live.devices_available === false) || rx.length < 2) {
+  if (!S.connected || S.ratesStale || S.devicesStale || (S.live && S.live.devices_available === false) || rx.length < 2) {
     el.textContent = '';
-    hud.textContent = rx.length < 2 && S.connected && !S.devicesStale && S.live && S.live.devices_available !== false ? '等待连续采样' : '速率曲线暂不可用';
+    hud.textContent = rx.length < 2 && S.connected && !S.ratesStale && !S.devicesStale && S.live && S.live.devices_available !== false ? '等待连续采样' : '速率曲线暂不可用';
     return;
   }
   var w = Math.max(40, Math.round(el.clientWidth)), h = 60, dx = (w - 10) / (rx.length - 1);

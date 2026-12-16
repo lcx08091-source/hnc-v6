@@ -204,7 +204,8 @@ async function hotspotShortcut(page, root, call) {
     }
     return route.fulfill({body:Buffer.from(asset.body, 'base64'), status:asset.code, contentType:asset.mime});
   });
-  const entry = page.locator('#p-devices [data-tool="hotspot"]');
+  const globalActions = page.locator('#p-devices [data-act="fold"][data-key="gops"]');
+  const entry = page.locator('#p-devices #gops [data-tool="hotspot"]');
   const close = async () => {
     await page.locator('#sheet.show [data-close]').tap();
     await page.locator('#sheet.show, #sheet.closing').waitFor({state:'detached'});
@@ -218,7 +219,13 @@ async function hotspotShortcut(page, root, call) {
   };
   try {
     await page.goto(origin + '/');
+    await globalActions.waitFor();
+    assert.equal(await globalActions.getAttribute('aria-expanded'),'false');
+    assert.equal(await page.locator('#p-devices [data-tool="hotspot"]:visible').count(),0);
+    await globalActions.tap();
     await entry.waitFor();
+    assert.equal(await globalActions.getAttribute('aria-expanded'),'true');
+    assert.deepEqual(reads,[]);
     assert.equal(scripts.length,0);
     await entry.tap();
     await checkPanel();
@@ -226,7 +233,11 @@ async function hotspotShortcut(page, root, call) {
     assert.equal(scripts.length,1);
     await close();
     await page.reload();
+    // 全局操作的展开状态会保留，重新打开页面不应自动下载设置或读取开关。
     await entry.waitFor();
+    assert.equal(await globalActions.getAttribute('aria-expanded'),'true');
+    assert.equal(scripts.length,1);
+    assert.deepEqual(reads,['GET']);
     assert.equal(await page.evaluate(() => !!window.HNCSettingsPanel), false);
     await entry.tap();
     await page.locator('#sheet.show [role="status"]').filter({hasText:/加载失败/}).waitFor();
@@ -246,7 +257,7 @@ async function hotspotShortcut(page, root, call) {
     assert.deepEqual(reads,['GET','GET']);
     assert.deepEqual(scripts,[scripts[0], scripts[0], scripts[0] + '&retry=1']);
     assert.deepEqual(issues,[]);
-    console.log('通过 · 设备页热点性能冷启动、503 后重试、关闭后迟到不重开、保留搜索与已保存开关');
+    console.log('通过 · 设备页展开全局操作、热点性能冷启动、刷新保留展开、503 后重试、关闭后迟到不重开、保留搜索与已保存开关');
   } finally { release(); }
 }
 

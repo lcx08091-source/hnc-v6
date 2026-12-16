@@ -23,9 +23,9 @@ const WEB = path.join(ROOT, 'webroot');
 
 const VALID_VARIANTS = { pure: 1, prism: 1, dew: 1 };
 const VARIANT_TITLES = {
-  pure: 'HNC · 版本1 原生无框纯透版',
-  prism: 'HNC · 版本2 棱镜随景微色散版',
-  dew: 'HNC · 版本3 凝脂水滴张力柔光版',
+  pure: 'HNC · 交互预览 · 纯透无框 · 演示数据',
+  prism: 'HNC · 交互预览 · 棱镜色散 · 演示数据',
+  dew: 'HNC · 交互预览 · 凝脂水滴 · 演示数据',
 };
 
 function normVariant(v) {

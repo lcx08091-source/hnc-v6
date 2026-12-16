@@ -2057,13 +2057,12 @@ function v6DevicesStripHtml() {
   var escortCnt = (hsActive && onlineCnt > 0 && V6.express.enabled) ? v6UniqueEscortCount(V6.express) : 0;
   var leashCnt = v6ActiveLeashedCount();
   var unreadLg = v6UnreadLeakHits();
-  var curLgCnt = Array.isArray(V6.lg.events) ? V6.lg.events.length : 0;
   var sensorUnreadable = v6IsThermoSensorUnreadable(V6.thermo);
   var effTemp = v6EffectiveTempC(V6.thermo);
   var tempTxt = (!sensorUnreadable && effTemp > 0) ? (effTemp.toFixed(1) + '°C') : '';
   var arbInfo = hsActive ? v6ActiveLimiterInfo() : null;
 
-  var parts = [];
+  var parts = [], shownLimit = false;
   var dotCls = 'ok';
   var hv = v6BulkheadHumanHtml(true);
   if (hv.overall.state === 'bad') {
@@ -2084,7 +2083,11 @@ function v6DevicesStripHtml() {
   } else if (onlineCnt <= 0) {
     parts.push('热点已就绪 · 暂无接入设备');
   } else if (arbInfo && arbInfo.active) {
-    parts.push('总带宽压速：' + arbInfo.sourceLabel);
+    shownLimit = true;
+    var limits = [];
+    if (arbInfo.down_mbps > 0) limits.push('↓' + arbInfo.down_mbps);
+    if (arbInfo.up_mbps > 0) limits.push('↑' + arbInfo.up_mbps);
+    parts.push(arbInfo.sourceLabel + (limits.length ? '  ' + limits.join('  ') + ' Mbps' : ''));
     dotCls = 'warn';
   } else if (escortCnt > 0) {
     var view = v6ExpressReading(V6.express);
@@ -2094,31 +2097,21 @@ function v6DevicesStripHtml() {
     parts.push('智能护航值守中');
   }
 
-  if (leashCnt > 0) {
-    parts.push('已核验 ' + leashCnt + ' 项更新限幅规则');
+  // 首屏给出当前策略和异常提醒，详情入口各自到达对应页面。
+  if (leashCnt > 0 && !arbInfo) {
+    parts.push('已核验 ' + leashCnt + ' 项更新限幅');
     if (dotCls === 'ok') dotCls = 'acc';
-  } else if (tempTxt && V6.thermo.stage < 2) {
+  } else if (tempTxt && V6.thermo.stage < 2 && !arbInfo) {
     parts.push('机身 ' + tempTxt);
   }
-
-  if (V6.lg.readErr) {
-    parts.push('安检记录待刷新');
-    dotCls = 'warn';
-  } else if (unreadLg > 0) {
-    parts.push('新发现 ' + unreadLg + ' 次明文外发');
-    dotCls = 'warn';
-  } else if (curLgCnt > 0) {
-    parts.push('安检记录 ' + curLgCnt + ' 条');
-  }
-
-  var goTarget = unreadLg > 0 ? 'go-privacy' : (!hsActive ? 'go-host' : 'go-vector');
-  var ctaLabel = unreadLg > 0 ? '隐私安检' : !hsActive ? '本机守护' : '护航中心';
-  return '<div class="v6-dev-banner press" data-mkey="v6-dev-banner" data-v6-act="' + goTarget + '" role="button" tabindex="0" aria-label="打开' + ctaLabel + '">' +
-    '<div class="v6-dev-banner-l">' +
+  var privacy = V6.lg.readErr ? '安检待刷新' : unreadLg > 0 ? '明文外发 ' + unreadLg : '';
+  var primary = hsActive ? 'go-vector' : 'go-host';
+  return '<div class="v6-dev-banner' + (shownLimit ? ' shows-limit' : '') + '" data-mkey="v6-dev-banner">' +
+    '<button type="button" class="v6-dev-banner-l press" data-v6-act="' + primary + '">' +
       '<span class="v6-dot ' + dotCls + '"></span>' +
-      '<span class="txt">' + escapeHtml(parts.join(' · ')) + '</span>' +
-    '</div>' +
-    '<span class="v6-dev-banner-r">' + ctaLabel + ico('right') + '</span>' +
+      '<span class="txt">' + escapeHtml(parts.join(' · ')) + '</span>' + ico('right') + '</button>' +
+    (privacy ? '<button type="button" class="v6-dev-banner-r press" data-v6-act="go-privacy">' +
+      escapeHtml(privacy) + ico('right') + '</button>' : '') +
   '</div>';
 }
 

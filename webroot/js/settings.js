@@ -31,8 +31,7 @@ function appearanceStyleTitle() {
   return { frosted: '经典毛玻璃', cyber: '赛博机甲', default: '极简精密' }[sk] || '液态玻璃';
 }
 function appearanceSubLabel() {
-  var themeLbl = { auto: '跟随系统', light: '浅色', dark: '深色' }[S.theme] || '浅色';
-  return appearanceStyleTitle() + ' · ' + themeLbl + ' · 自定义壁纸与视觉引擎';
+  return (S.style === 'liquid' && S.glassMode !== 'frosted' ? '玻璃质感 · ' : '') + '壁纸 · 动画 · 顶部留白';
 }
 
 /* ═══ VPN / 代理检测 · 随机 MAC 合并建议 ═══ */

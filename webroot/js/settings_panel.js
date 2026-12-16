@@ -138,12 +138,6 @@ var openHotspotPanel = (function () {
       pending.then(function () { read(); });
     } else read();
   }
-  document.addEventListener('click', function (e) {
-    var target = evEl(e);
-    if (!target || !target.closest) return;
-    if (target.closest('[data-act="hotspot-features-open"]')) open();
-    if (target.closest('[data-act="radio-open"]')) openRadioPanel();
-  });
   return open;
 })();
 
@@ -154,9 +148,6 @@ function renderSettingsPanel(anim1) {
   var alertIssue = S.alertCfgError || (!S.alertCfg ? '告警配置尚未读取' : '');
   var retryConfig = cfgIssue ? sBtn(['orange', 'refresh'], '配置状态未确认', esc(cfgIssue), 'cfg-retry', '重新读取') : '';
   var retryAlerts = alertIssue ? sBtn(['orange', 'refresh'], '告警设置未确认', esc(alertIssue), 'alert-retry', '重新读取') : '';
-  var features = sBtn(['cyan', 'rocket'], 'USB 共享与热点性能', '插线自动共享 · 接收队列调度（RPS）', 'hotspot-features-open') +
-    sBtn(['blue', 'wifi'], '蜂窝网络', '评估小区 · 查看 5G 偏好 · 对比时延', 'radio-open');
-  var notifications = sBtn(['blue', 'gear'], '系统通知', 'Android 通知栏 · 提醒类型与免打扰', 'notifications-open');
   var gsOn = c.global_shaper_enabled === true, hsAuto = c.hotspot_autostart === true, lv = S.live || {};
   var flowSt = setDualFlowStats(lv, rs), tempSt = setDualTempStats(lv, rs);
   var groups = [];
@@ -176,13 +167,13 @@ function renderSettingsPanel(anim1) {
       '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t">只在充电时开热点</div><div class="s">拔掉充电器后自动关热点，插上后自动开（同时受时段限制）</div></span>' + toggle(c.hotspot_charging_only, 'data-local="sched-charge" aria-label="只在充电时开热点"') + '</div>' +
       '<div class="note">只在状态切换的那一刻动作：时段外你手动开的热点不会被反复关掉。开机自启也遵守这里的规则。</div>' +
       '<button class="btn pri press" data-act="sched-save">保存</button>') +
-    features + sItem(['blue', 'wifi'], '热点接口', '当前热点使用的接口（实时）' + (lv.iface_method ? ' · 识别方式：' + esc(IFM_T[lv.iface_method] || lv.iface_method) : ''), val(esc(S.hotspot.iface || '—') + (S.hotspot.active === false ? ' · 未开启' : ''))) + tetherNote(lv) +
+    sItem(['blue', 'wifi'], '热点接口', '当前热点使用的接口（实时）' + (lv.iface_method ? ' · 识别方式：' + esc(IFM_T[lv.iface_method] || lv.iface_method) : ''), val(esc(S.hotspot.iface || '—') + (S.hotspot.active === false ? ' · 未开启' : ''))) + tetherNote(lv) +
     sFold('iface', ['cyan', 'wifi'], '热点接口偏好', '默认自动识别；ColorOS 常见 wlan2', '<div style="display:flex;gap:8px">' + inp('iface-pref', c.hotspot_iface || 'auto', '', 'maxlength="15" placeholder="auto" style="font-family:var(--mono)"') + '<button class="btn pri press" data-act="iface-save">保存</button></div><div class="note">填 auto 让 HNC 自动识别；手动填接口名（如 wlan2 / ap0）用于识别不准的机型。</div>', val(esc(c.hotspot_iface || 'auto'))) +
     sItem(['orange', 'rocket'], '硬件 offload', '热点转发路径采样', val(esc(guardView.label), guardView.warning ? 'warn' : '')) +
     sItem(['red', 'shield'], '网站封锁 · DNS 层', '封锁网站时顺带拦掉该设备对这个域名的 DNS 查询，第一次连接就拦住', val({ available: '可用', unavailable: '内核不支持（只按 IP 拦）', unknown: '首次封锁时检测' }[c.conn_block_dns_layer] || '—', c.conn_block_dns_layer === 'unavailable' ? 'warn' : 'ok'))]);
   groups.push(['设备', rmacPolicyHtml(c) + mergeSettingsHtml()]);   // 随机 MAC 无感继承 + 防绕过护栏 + 合并建议
   // 系统通知和告警检测分别读取，任何一侧不可用时仍能操作另一侧。
-  groups.push(['告警', notifications + sItem(['red', 'bolt'], '告警总开关', '控制下方的告警检测，关闭后保留已有记录', toggle(ac.enabled !== false, 'data-set="amaster" aria-label="告警总开关"')) +
+  groups.push(['告警', sItem(['red', 'bolt'], '告警总开关', '控制下方的告警检测，关闭后保留已有记录', toggle(ac.enabled !== false, 'data-set="amaster" aria-label="告警总开关"')) +
     sFold('ud', ['blue', 'wifi'], '新设备接入提醒', '陌生设备连上热点时提醒；认识的设备可在告警里点「认识它」',
       '<div class="grid2"><label class="field">免打扰开始' + inp('ud-qs', ud.quiet_hour_start != null ? ud.quiet_hour_start : 23, '点', 'type="number" min="0" max="23"') + '</label><label class="field">免打扰结束' + inp('ud-qe', ud.quiet_hour_end != null ? ud.quiet_hour_end : 7, '点', 'type="number" min="0" max="23"') + '</label></div>' +
       '<label class="field">同一台设备最短提醒间隔' + inp('ud-iv', num(ud.min_interval_sec, 1800) / 60, '分钟', 'type="number" min="0" step="any"') + '</label>' +
@@ -257,51 +248,34 @@ function renderSettingsPanel(anim1) {
     '<div class="row" style="padding-top:0">' + seg('guard-mode', [['auto', '自动'], ['on', '始终'], ['off', '关闭']], gm, 'small') + '</div>' +
     '<div class="row">' + gi(guardView.warning ? 'orange' : guardView.taken ? 'green' : 'gray', 'layers') + '<span class="tx"><div class="t">当前状态</div><div class="s" id="guard-s">' + esc(ogS) + (og && og.detail && gm !== 'off' && S.hotspot.active !== false ? '<br>' + esc(og.detail) : '') + (og && og.last_check && S.hotspot.active !== false ? ' · ' + ago(og.last_check) + '检测' : '') + modeNote + '</div></span></div>' +
     (gm === 'on' ? '<div class="row">' + gi('gray', 'flask') + '<span class="tx"><div class="t">clsact 打标（附带）</div><div class="s" id="clsact-s">' + cs.label + '</div></span><button class="linkish" data-act="clsact-check">检查</button>' + (cs.repair ? '<button class="linkish danger" data-act="clsact-repair">修复</button>' : '') + '</div>' : '')]);
-  if (S.open.look === undefined) S.open.look = true;
-  var curStyleKey = S.style === 'liquid' ? (S.glassMode === 'frosted' ? 'frosted' : 'liquid') : (S.style === 'cyber' ? 'cyber' : 'default');
-  var curStyleName = appearanceStyleTitle();
   var gxLbl = glassTintLabel(S.glassTint);
   var curLgVar = resolveLgVariantId(S.lgVariant);
   var curVarLabel = resolveLgVariantLabel(curLgVar);
-  var curVarDesc = resolveLgVariantDesc(curLgVar);
+  var liquid = S.style === 'liquid' && S.glassMode !== 'frosted';
   var lgVarIcons = {
     pure: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;flex-shrink:0" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M8.5 9.5a4.5 4.5 0 0 1 4-2"/></svg>',
     prism: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;flex-shrink:0" aria-hidden="true"><path d="M12 4L3.5 19h17L12 4z"/><path d="M12 4l3.5 15"/></svg>',
     dew: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;flex-shrink:0" aria-hidden="true"><path d="M12 3.5C8 8.8 5.5 12.2 5.5 15.5a6.5 6.5 0 0 0 13 0c0-3.3-2.5-6.7-6.5-12z"/><path d="M9.2 15.2a3 3 0 0 0 2.6 2.6"/></svg>'
   };
-  groups.push(['外观', sFold('look', ['purple', 'palette'], '主题与动画', curStyleName + ' · 浅色 / 深色 / 跟随系统 · 120fps 动态引擎',
-    '<div class="note" style="margin-bottom:2px">四大独立视觉架构（点按即时切换，均支持浅色 / 纯正 OLED 暗夜双态）</div>' +
-    '<div class="style-pick style-pick-4">' + [
-      ['liquid', '液态折射', '光学棱镜边缘 · 水滴透镜', 'pv-liquid'],
-      ['frosted', '经典毛玻璃', '均匀柔雾缎面 · 零色散', 'pv-frosted'],
-      ['default', '极简精密', '微米级实心边框 · 零模糊', 'pv-default'],
-      ['cyber', '赛博机甲', '切角装甲遥测 · 等宽数显', 'pv-cyber']
-    ].map(function (t) {
-      return '<button type="button" class="style-card press' + (curStyleKey === t[0] ? ' on' : '') + '" data-style-pick="' + t[0] + '">' +
-        '<span class="pv ' + t[3] + '"><span class="pv-top"><i class="pv-pill"></i><i class="pv-dot"></i></span><span class="pv-body"><i class="pv-bar"></i><i class="pv-sub"></i></span></span>' +
-        '<span class="style-meta"><b>' + t[1] + '</b><small>' + t[2] + '</small></span>' +
-      '</button>';
-    }).join('') + '</div>' +
-    // 液态玻璃质感配方三档微晶按钮组 + 玻璃透光度五档离散胶囊(只在液态玻璃风格下显示, liquid.css .lg-only): 零滑条防展开手势误触
-    '<div class="lg-only">' +
-    '<div class="note" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:2px 0 0"><span>质感配方</span><span class="gx-val" id="lg-variant-v">' + esc(curVarLabel) + '</span></div>' +
-    '<div class="note" id="lg-variant-desc" style="margin:2px 0 8px;font-size:12px">' + esc(curVarDesc) + '</div>' +
+  // 风格和深浅色在顶部「主题外观」统一设置。本组直接显示壁纸、玻璃与动画，不再套一层「主题与动画」。
+  groups.push(['外观', '<div class="look-options">' +
+    '<div class="lg-only">' + (liquid ?
+    '<div class="note" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:2px 0 0"><span>液态玻璃质感</span><span class="gx-val" id="lg-variant-v">' + esc(curVarLabel) + '</span></div>' +
+    '<div class="note" style="margin:2px 0 8px">搭配壁纸可查看边缘和透光效果。</div>' +
     '<div class="gx-pills gx-pills-3" id="lg-variant" role="radiogroup" aria-label="液态玻璃质感配方">' +
       [['pure', '纯透无框'], ['prism', '棱镜色散'], ['dew', '凝脂水滴']].map(function (it) {
         var id = it[0], isOn = curLgVar === id;
         return '<button type="button" class="gx-btn press' + (isOn ? ' on' : '') + '" data-lg-variant-pick="' + id + '" role="radio" aria-checked="' + (isOn ? 'true' : 'false') + '">' + lgVarIcons[id] + it[1] + '</button>';
       }).join('') +
-    '</div>' +
-    '<div class="note" style="margin:8px 0 -2px">玻璃透光度微调 · <span id="glass-tint-v">' + gxLbl + '</span>' + (typeof PERF !== 'undefined' && PERF.low ? '（已手动简化特效）' : '') + '</div>' +
+    '</div>' : '') +
+    '<div class="note" style="margin:8px 0 -2px">透光度 · <span id="glass-tint-v">' + gxLbl + '</span>' + (typeof PERF !== 'undefined' && PERF.low ? '（已手动简化特效）' : '') + '</div>' +
     '<div class="gx-pills-5" id="glass-tint" role="group" aria-label="玻璃浓度">' +
       [[0, '清透'], [25, '偏清透'], [50, '标准'], [75, '偏着色'], [100, '着色']].map(function (g) {
         var isOn = gxLbl === g[1];
         return '<button type="button" class="gx-btn press' + (isOn ? ' on' : '') + '" data-gx-tint="' + g[0] + '" aria-pressed="' + isOn + '">' + g[1] + '</button>';
       }).join('') +
     '</div></div>' +
-    '<div class="note" style="margin-bottom:-2px">颜色</div><div class="theme-pick">' + [['auto', '跟随系统', 'linear-gradient(135deg,#F5F5F7 50%,#1c1c1e 50%)'], ['light', '浅色', '#F5F5F7'], ['dark', '深色', '#1c1c1e']].map(function (t) {
-      return '<button class="press' + (S.theme === t[0] ? ' on' : '') + '" data-theme-pick="' + t[0] + '"><span class="sw" style="background:' + t[2] + '"></span>' + t[1] + '</button>'; }).join('') + '</div>' +
-    (typeof wpSettingsHtml === 'function' ? wpSettingsHtml() : '') + '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t">界面动画</div><div class="s">弹簧切页、列表浮现、按压回弹</div></span>' + toggle(S.motion, 'data-set="motion" aria-label="界面动画"') + '</div>' + fxSettingsHtml())]);
+    (typeof wpSettingsHtml === 'function' ? wpSettingsHtml() : '') + '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t">界面动画</div><div class="s">弹簧切页、列表浮现、按压回弹</div></span>' + toggle(S.motion, 'data-set="motion" aria-label="界面动画"') + '</div>' + fxSettingsHtml() + '</div>']);
   groups.push(['模拟环境（调试）', simGroupHtml()]);
   var l = S.live || {};
   var wLabel = S.whoami && (S.whoami.session_label || S.whoami.label);
@@ -313,7 +287,7 @@ function renderSettingsPanel(anim1) {
     sBtn(['blue', 'refresh'], '模块更新', '稳定版 / Dev 开发版', 'module-update', '检查') +
     sBtn(['green', 'doc'], '更新日志', '查看完整变更记录', 'changelog', '查看') +
     (KSU || (S.whoami && S.whoami.authenticated === false) ? '' : '<button class="row" data-act="logout">' + gi('red', 'lock') + '<span class="tx"><div class="t">退出登录' + (wLabel ? '（' + esc(wLabel) + '）' : '') + '</div><div class="s">清除这台设备的远程访问凭据</div></span><span class="hint-a danger">退出</span></button>')]);
-  // 按级别分类 + 全部收拢为可折叠卡片(默认仅展开「热点」或全折叠，一屏清爽浏览)
+  // 每组用一个表面，展开不改变同组其他设置的顺序。
   S.setLv = S.setLv || LS.get('hnc6.set_lv', 'all');
   var gMap = {}; groups.forEach(function (g) { gMap[g[0]] = g[1]; });
   var mmCnt = S.mm && Array.isArray(S.mm.suggestions) ? S.mm.suggestions.length : 0;
@@ -323,10 +297,10 @@ function renderSettingsPanel(anim1) {
     if ((alerts && alertIssue) || (cfgIssue && /^scard-(hs|rem|qos|guard|devm)$/.test(key))) {
       sub = alerts ? '告警设置未确认' : '配置状态未确认';
       badgeHtml = '<span class="badge b-warn">待核验</span>';
-      rowsHtml = alerts ? retryAlerts + notifications : retryConfig + (key === 'scard-hs' ? features : key === 'scard-rem' ? tokenRows : key === 'scard-devm' ? mergeSettingsHtml() : '');
+      rowsHtml = alerts ? retryAlerts : retryConfig + (key === 'scard-rem' ? tokenRows : key === 'scard-devm' ? mergeSettingsHtml() : '');
     }
     var isOpen = !!S.open[key];
-    return '<div class="sgrp scard glass' + (isOpen ? ' open' : '') + '" data-foldkey="' + key + '" data-ic-color="' + ic[0] + '">' +
+    return '<div class="sgrp scard' + (isOpen ? ' open' : '') + '" data-foldkey="' + key + '" data-ic-color="' + ic[0] + '">' +
       '<button class="sgrp-h scard-h press" data-act="fold" data-key="' + key + '">' +
       gi(ic[0], ic[1]) +
       '<span class="tx"><b>' + title + '</b><small' + (key === 'scard-look' ? ' id="appearance-sub"' : '') + '>' + sub + '</small></span>' +
@@ -334,35 +308,34 @@ function renderSettingsPanel(anim1) {
       '<div class="fold"><div><div class="fold-in"><div class="rows scard-rows">' + rowsHtml + '</div></div></div></div></div>';
   };
   var basicCards = [
-    scard('scard-hs', ['blue', 'wifi'], '热点与接口设置',
-      '接口 ' + esc(S.hotspot.iface || '待确认') + ' · ' + (hsAuto ? '开机自启已开' : '手动开启') + ' · 定时与接口偏好',
+    scard('scard-hs', ['blue', 'wifi'], '热点管理',
+      '接口 ' + esc(S.hotspot.iface || '待确认') + ' · ' + (hsAuto ? '开机自启已开' : '手动开启') + ' · 定时',
       '<span class="badge ' + (S.hotspot.active === false ? 'b-gray' : 'b-ok') + '">' + (S.hotspot.active === false ? '未开启' : '运行中') + '</span>',
       gMap['热点'] || ''),
-    scard('scard-rem', ['indigo', 'globe'], '远程访问与设备授权',
-      (remOn ? esc(rUrl || ':8443 监听中') : '远程管理已关闭') + ' · 配对码 · 访问白名单',
+    scard('scard-rem', ['indigo', 'globe'], '远程访问与授权',
+      remOn ? esc(rUrl || ':8443 监听中') : '配对码 · 访问白名单',
       '<span class="badge ' + (remOn ? 'b-ok' : 'b-gray') + '">' + (remOn ? '已开启' : '已关闭') + '</span>',
       gMap['远程访问'] || ''),
-    scard('scard-look', ['purple', 'palette'], '外观、主题与动效',
-      appearanceSubLabel(),
-      '<span class="badge b-acc">' + curStyleName.split(' · ')[0] + '</span>',
+    scard('scard-look', ['purple', 'palette'], '壁纸与动效',
+      appearanceSubLabel(), '',
       gMap['外观'] || ''),
-    scard('scard-alert', ['orange', 'bolt'], '告警与配额提醒',
-      '系统通知 · 新设备接入 · 月度配额 · 异常流量',
+    scard('scard-alert', ['orange', 'bolt'], '告警与配额',
+      '新设备 · 月度配额 · 异常流量',
       '<span class="badge ' + (ac.enabled !== false ? 'b-ok' : 'b-gray') + '">' + (ac.enabled !== false ? '已开启' : '已关闭') + '</span>',
       gMap['告警'] || '')
   ];
   var v6LgHits = num(window.V6 && V6.lg && V6.lg.total_hits);
   var v6TempS = tempSt.hasTemp ? tempSt.shortText : '正常';
   var advCards = [
-    scard('scard-v6', ['blue', 'vector'], '智能护航与本机守护',
+    scard('scard-v6', ['blue', 'vector'], '智能护航',
       '游戏通话优先 · 本机管控 · 温控保护（' + esc(v6TempS) + '）· 隐私安检（' + v6LgHits + ' 条）',
-      (function(){ var _rv = cleanVer(l.backend_version, HNC_UI_VER); var _short = _rv.replace(/^(v\d+\.\d+)\.\d+-(alpha|beta|rc)\.?(\d+).*$/i, function(_, m, c, n){ return m + ' ' + (c.toLowerCase() === 'rc' ? 'RC' + n : c.charAt(0).toUpperCase() + n); }); return '<span class="badge b-acc" title="' + esc(_rv) + '">' + esc(_short) + '</span>'; })(),
+      '',
       typeof v6SettingsBodyHtml === 'function' ? v6SettingsBodyHtml() : ''),
-    scard('scard-dpi', ['purple', 'search'], '应用识别与 DNS 策略',
+    scard('scard-dpi', ['purple', 'search'], '应用识别与 DNS',
       (cfgIssue ? 'QUIC 状态待核验 · ' : c.quic_block === true ? 'QUIC 回落已开 · ' : '') + '加密 DNS（' + (ENC_T[(S.encdns && S.encdns.policy) || 'off'] || '关闭') + '）· ' + (S.fgcmp && S.fgcmp.engine === 'classic' ? '前台灵敏实时' : '前台智能防抖') + ' · 应用识别学习',
-      '<span class="badge b-pur">智能识别</span>',
+      '',
       gMap['应用识别'] || ''),
-    scard('scard-qos', ['cyan', 'layers'], '5G 自适应整形与全局队列',
+    scard('scard-qos', ['cyan', 'layers'], '带宽与队列',
       ((c.autorate && c.autorate.enabled) ? (gsOn ? '自适应与静态上限均已配置' : '已配置自适应控制') : gsOn ? '静态下行目标 ' + (rateToMbps(c.global_shaper_down) || '∞') + ' Mbps' : '未启用全局限速') + ' · 默认队列 AQM（' + sqmLabel() + '）',
       '<span class="badge ' + ((gsOn || (c.autorate && c.autorate.enabled)) ? 'b-acc' : 'b-gray') + '">' + ((c.autorate && c.autorate.enabled) ? '5G 自适应' : gsOn ? '静态整形' : '按设备') + '</span>',
       gMap['全局带宽整形'] || ''),
@@ -370,7 +343,7 @@ function renderSettingsPanel(anim1) {
       esc(ogS),
       '<span class="badge ' + (guardView.warning ? 'b-warn' : gm === 'off' || S.hotspot.active === false ? 'b-gray' : 'b-acc') + '">' + ({ auto: '自动模式', on: '始终模式', off: '配置为关闭' }[gm] || '模式未确认') + '</span>',
       gMap['硬件加速兜底'] || ''),
-    scard('scard-devm', ['green', 'merge'], '随机 MAC 继承、隔离与合并',
+    scard('scard-devm', ['green', 'merge'], '设备隔离与合并',
       '随机 MAC 策略 · 客户端隔离 · VPN 排除（' + fx.length + ' 个）',
       mmCnt ? '<span class="badge b-warn">' + mmCnt + ' 条建议</span>' : '<span class="badge b-gray">正常</span>',
       (gMap['设备'] || '') + (gMap['飞轮排除名单'] || ''))
@@ -388,49 +361,55 @@ function renderSettingsPanel(anim1) {
       var qhSub = qh && (qh.headline || qh.one_liner || qh.summary_text) ? String(qh.headline || qh.one_liner || qh.summary_text) : '热点转发 · 后台负载 · 限速防绕过 · 内存空间';
       if (qh && qhSt === 'ok' && qhPickCards(qh).some(qhAppPending)) { qhSt = 'warn'; qhSub = '应用限速待同步，请稍后复测'; }
       var qhBdg = qhSt === 'fail' ? '<span class="badge b-red">需修复</span>' : qhSt === 'warn' ? '<span class="badge b-warn">可优化</span>' : qh ? '<span class="badge b-ok">健康</span>' : '<span class="badge b-ok">秒检</span>';
-      return '<div class="sgrp scard glass" data-ic-color="green"><button type="button" class="sgrp-h scard-h press" data-act="quick-health">' +
-        gi('green', 'shield') + '<span class="tx"><b>一句话省电与健康体检</b><small>' + esc(qhSub) + '</small></span>' +
+      return '<div class="sgrp scard" data-ic-color="green"><button type="button" class="sgrp-h scard-h press" data-act="quick-health">' +
+        gi('green', 'shield') + '<span class="tx"><b>省电体检</b><small>' + esc(qhSub) + '</small></span>' +
         qhBdg + ico('right', 'chev') + '</button></div>';
     })(),
     scard('scard-dpv', [dpvHasErr ? 'orange' : 'green', 'shield'], '限速队列核验',
       esc(dpvSubTxt),
       dpvBadgeHtml,
       dpvRenderSettingsSlotHtml()),
-    scard('scard-diag', [scW === 'fail' ? 'red' : scW === 'warn' ? 'orange' : 'green', 'check'], '自检报告与运行日志',
+    scard('scard-diag', [scW === 'fail' ? 'red' : scW === 'warn' ? 'orange' : 'green', 'check'], '自检与日志',
       (scR ? '自检 ' + scSumTxt(scR.summary) : '一键兼容性自检') + ' · 14 类系统与守护日志',
       scR ? '<span class="badge ' + (scW === 'fail' ? 'b-red' : scW === 'warn' ? 'b-warn' : 'b-ok') + '">' + esc(scSumTxt(scR.summary)) + '</span>' : '<span class="badge b-gray">可自检</span>',
       gMap['诊断'] || ''),
-    scard('scard-stat', ['blue', 'heart'], '运行状态与统计健康',
+    scard('scard-stat', ['blue', 'heart'], '运行状态',
       esc(flowSt.text) + (tempSt.hasTemp ? ' · ' + esc(tempSt.label) : '') + ' · tc ' + num(rs.tc_rules) + ' / ipt ' + num(rs.ipt_rules),
       '<span class="badge ' + (rs.hotspotd === 'up' ? 'b-ok' : (S.hotspot.active === false && S.runStatus && num(rs.watchdog) > 0 ? 'b-ok' : 'b-gray')) + '">' + (rs.hotspotd === 'up' ? '运行正常' : (S.hotspot.active === false ? '待机省电' : '状态')) + '</span>',
       (gMap['运行状态'] || '') + (gMap['运行健康'] || '')),
-    scard('scard-maint', ['orange', 'tool'], '维护、配置保险箱与功耗',
+    scard('scard-maint', ['orange', 'tool'], '维护与备份',
       '配置保险箱（快照导出/恢复）· 刷新模式（' + ({ realtime: '实时', balanced: '均衡', powersave: '省电' }[S.refreshMode]) + '）· 诊断导出',
       '<span class="badge b-acc">' + ({ realtime: '实时', balanced: '均衡', powersave: '省电' }[S.refreshMode]) + '</span>',
       (gMap['刷新与功耗'] || '') + (gMap['维护'] || '')),
-    scard('scard-about', ['gray', 'info'], '模拟环境与关于本模块',
+    scard('scard-about', ['gray', 'info'], '关于与调试',
       '调试模拟设备 · ' + (backend.known ? '后端版本 ' : '页面版本 ') + esc(bVer) + ' · 模块更新与日志',
       '<span class="badge b-gray">' + esc(bVer) + '</span>',
       (gMap['模拟环境（调试）'] || '') + (gMap['关于'] || ''))
   ];
-  var cols = function (list) { if (!wide()) return '<div class="scard-stack">' + list.join('') + '</div>'; var hf = Math.ceil(list.length / 2); return '<div class="cols"><div>' + list.slice(0, hf).join('') + '</div><div>' + list.slice(hf).join('') + '</div></div>'; };
+  var stack = function (list) { return '<div class="scard-stack glass">' + list.join('') + '</div>'; };
+  var cols = function (list) {
+    if (!wide()) return stack(list);
+    var half = Math.ceil(list.length / 2);
+    return '<div class="cols">' + stack(list.slice(0, half)) + stack(list.slice(half)) + '</div>';
+  };
   var lvSec = function (id, title, cards) {
     var hide = S.setLv !== 'all' && S.setLv !== id ? ' hidden' : '';
     return '<div class="set-lv-sec" data-lv-sec="' + id + '"' + hide + '>' +
-      '<div class="sec set-lv-hd"><span>' + title + '</span><span class="r">' + cards.length + ' 项</span></div>' +
+      '<div class="sec set-lv-hd"><span>' + title + '</span></div>' +
       cols(cards) + '</div>';
   };
-  var anyOpen = ['scard-hs','scard-rem','scard-look','scard-alert','scard-v6','scard-dpi','scard-qos','scard-guard','scard-devm','scard-dpv','scard-diag','scard-stat','scard-maint','scard-about'].some(function (k) { return S.open[k]; });
   var h = '<div class="wrap">' +
     '<div class="set-top-bar">' + $('#tool-rack').innerHTML +
-    '<div id="set-empty" role="status" hidden>没有匹配的设置，试试“通知”或“频段”</div>' + seg('set-lv', [['all', '全部 (' + (basicCards.length + advCards.length + diagCards.length) + ')'], ['basic', '常用 (' + basicCards.length + ')'], ['adv', '进阶 (' + advCards.length + ')'], ['diag', '诊断 (' + diagCards.length + ')']], S.setLv) +
-    '<div class="set-top-meta"><span class="note">按功能浏览</span><button class="linkish" data-act="set-fold-toggle">' + (anyOpen ? '全部收起' : '展开常用') + '</button></div></div>' +
-    lvSec('basic', '常用设置', basicCards) +
-    lvSec('adv', '进阶与识别', advCards) +
-    lvSec('diag', '诊断与系统', diagCards) +
+    '<div id="set-empty" role="status" hidden>没有匹配的设置，试试“通知”或“频段”</div>' +
+    '<div class="set-top-meta">' + seg('set-lv', [['all', '全部'], ['basic', '基础'], ['adv', '进阶'], ['diag', '诊断']], S.setLv) +
+    '<button class="linkish" data-act="set-fold-toggle">展开基础</button></div></div>' +
+    lvSec('basic', '基础设置', basicCards) +
+    lvSec('adv', '网络与设备', advCards) +
+    lvSec('diag', '诊断与维护', diagCards) +
     '<div class="foot hnc-build-wm" id="hnc-build-wm">' + (/-alpha/i.test(bVer) ? '<span class="wm-chan">[ALPHA]</span>' : /-beta/i.test(bVer) ? '<span class="wm-chan">[BETA]</span>' : /-rc/i.test(bVer) ? '<span class="wm-chan">[RC]</span>' : '') + '<span>HNC · ' + (backend.known ? '' : '页面 ') + esc(bVer) + ' · VC ' + esc(bVc) + (bVer !== HNC_UI_VER ? ' · 页面 ' + esc(HNC_UI_VER) : '') + '</span></div></div>';
   var p = $('#p-settings');
   if (!anim1 && p.firstElementChild) morph(p, h); else p.innerHTML = h;
+  syncSetFoldLabel();
   placeSegs(p);
   if (S.open.logs) loadLog();
   if (S.open.tokens) loadTokens();

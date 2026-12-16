@@ -22,14 +22,82 @@ async function inspect(page, file, width) {
     await page.evaluate(() => closeSheet(0));
     await page.locator('#sheet.show').waitFor({state:'hidden'});
   };
-  const home = '#p-devices [data-tool=';
   const tools = ['radio','notify','hotspot','look'];
   const styles = ['liquid','frosted','default','cyber'];
   const rack = tab => page.locator('#p-'+tab+' .tool-rack button:visible').evaluateAll(nodes=>nodes.map(n=>n.dataset.tool));
-  assert.deepEqual(await rack('devices'),tools);
+  const fit = async (selector,ctx) => {
+    const bad = await page.locator(selector).evaluateAll(nodes=>nodes.filter(b=>{
+      const r=b.getBoundingClientRect();
+      return r.left < 0 || r.right > innerWidth || b.scrollWidth > b.clientWidth+1 ||
+        (b.matches('button') && (r.height<44 || r.width<44)) || (b.matches('b') && r.width<10);
+    }).map(b=>b.outerHTML.slice(0,120)));
+    assert.deepEqual(bad,[],JSON.stringify({width,ctx,bad}));
+  };
+  const settings = async () => {
+    await tap('#tabs [data-tab=settings]');
+    await page.locator('#set-q').waitFor();
+    assert.deepEqual(await rack('settings'),tools);
+  };
+  const home = async () => {
+    await page.locator('#p-devices.on .net-readout b').first().waitFor();
+    assert.equal(await page.locator('#p-devices .tool-rack, #p-devices [data-tool]:visible').count(),0);
+  };
+  await home();
+  if (width === 390) {
+    // 跨过双栏断点时必须保留增强渲染入口。旧的静态函数引用会清空筛选栏和设置搜索。
+    const resize = async w => {
+      await page.setViewportSize({width:w,height:844});
+      await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))));
+    };
+    await tap('#qpill-bar [data-qpill=online]');
+    for (const w of [1180,width]) {
+      await resize(w);
+      assert.equal(await page.locator('#qpill-bar button:visible').count(),6);
+      assert.equal(await page.locator('#qpill-bar [data-qpill=online]').getAttribute('aria-pressed'),'true');
+    }
+    await tap('#qpill-bar [data-qpill=all]');
+    await settings();
+    await page.fill('#set-q','PCI');
+    for (const w of [1180,width]) {
+      await resize(w);
+      assert.equal(await page.locator('#set-q:visible').count(),1);
+      assert.equal(await page.locator('#set-q').inputValue(),'PCI');
+      assert.deepEqual(await rack('settings'),['radio']);
+    }
+    await page.fill('#set-q','');
+    const fold = '#p-settings [data-act=set-fold-toggle]';
+    const group = key => tap('#p-settings [data-seg=set-lv] [data-v='+key+']');
+    await group('basic');
+    if (await page.locator(fold).innerText()==='全部收起') await tap(fold);
+    await tap(fold);
+    assert.equal(await page.locator(fold).innerText(),'全部收起');
+    await group('adv');
+    if (await page.locator('#p-settings [data-lv-sec=adv] .scard.open').count()) await tap(fold);
+    assert.equal(await page.locator(fold).innerText(),'全部展开');
+    await group('basic');
+    assert.equal(await page.locator(fold).innerText(),'全部收起');
+    await tap(fold);
+    await group('all');
+    // 通过真实文件选择器载入测试用双色 PNG，避免只检查无壁纸样式。
+    const png=await page.evaluate(()=>{
+      const el=document.createElement('canvas'), c=el.getContext('2d');
+      el.width=320; el.height=640;
+      c.fillStyle='#a6df32'; c.fillRect(0,0,320,320);
+      c.fillStyle='#2887ed'; c.fillRect(0,320,320,320);
+      return el.toDataURL().split(',')[1];
+    });
+    await page.locator('#wp-file').setInputFiles({name:'contrast.png',mimeType:'image/png',buffer:Buffer.from(png,'base64')});
+    await page.waitForFunction(()=>S.wpId==='custom' && document.documentElement.dataset.wpReady==='1',null,{timeout:8000});
+    await tap('#tabs [data-tab=devices]');
+    await home();
+    assert.equal(await page.locator('.net-overview .net-label').evaluateAll(ns=>new Set(ns.map(n=>getComputedStyle(n).color)).size),2);
+    console.log('PASS 跨屏重绘保留筛选、搜索和分组状态，启用自定义壁纸后上下行颜色分离');
+  }
   for (const style of styles) {
-    await tap(home+'look]');
     for (const tone of ['dark','light']) {
+      const ctx = style+' '+tone;
+      await settings();
+      await tap('#p-settings [data-tool=look]');
       await tap('#sheet [data-style-pick='+style+']');
       await tap('#sheet [data-theme-pick='+tone+']');
       await page.waitForFunction(([s,t])=>{
@@ -37,36 +105,52 @@ async function inspect(page, file, width) {
         return (d.glass || d.style || 'default') === s && d.theme === t;
       },[style,tone],{timeout:4500});
       assert.deepEqual(await page.locator('#sheet [aria-pressed=true]').evaluateAll(els => els.map(e=>e.dataset.stylePick||e.dataset.themePick)),[style,tone]);
-      const bad = await page.evaluate(()=>{
-        const errors=[];
-        for(const b of document.querySelectorAll('#p-devices [data-tool], #p-devices .net-readout b, #sheet .look-grid button, #sheet .look-modes button')){
-          const r=b.getBoundingClientRect();
-          if(r.left<0 || r.right>innerWidth || b.scrollWidth>b.clientWidth+1 ||
-            (b.matches('button') && (r.height<44 || r.width<44)) || (b.matches('b') && r.width<10)) errors.push(b.outerHTML.slice(0,120));
+      await fit('#sheet .look-grid button, #sheet .look-modes button',ctx);
+      await tap('#sheet [data-close]');
+      await page.locator('#sheet.show').waitFor({state:'hidden'});
+      await fit('#p-settings .tool-rack [data-tool]',ctx);
+      if (tone==='light') {
+        for (const [tool,selector] of [['radio','.radio-lock summary'],['hotspot','#hf-read'],['notify','#notify-save']]){
+          await tap('#p-settings [data-tool='+tool+']');
+          await page.locator('#sheet.show '+selector).waitFor({timeout:5000});
+          if (tool==='radio') {
+            await page.locator(selector+' .badge').waitFor({state:'visible',timeout:3000});
+            assert.match(await page.locator(selector).innerText(),/锁定未开放/);
+          }
+          await fit('#sheet, #sheet-body',ctx+' '+tool);
+          await close();
         }
-        return errors;
-      });
-      assert.deepEqual(bad,[],JSON.stringify({width,style,tone,bad}));
-    }
-    await tap('#sheet [data-close]');
-    await page.locator('#sheet.show').waitFor({state:'hidden'});
-    for (const [tool,selector] of [['radio','.radio-lock summary'],['hotspot','#hf-read'],['notify','#notify-save']]){
-      await tap(home+tool+']');
-      await page.locator('#sheet.show '+selector).waitFor({timeout:5000});
-      if (tool==='radio') await page.locator(selector+' .badge').waitFor({state:'visible',timeout:3000});
-      if (tool==='radio') assert.match(await page.locator(selector).innerText(),/锁定未开放/);
-      assert.ok(await page.evaluate(()=>{const s=document.querySelector('#sheet');return s.scrollWidth<=s.clientWidth+1;}),style+' '+tool);
+      }
+      await tap('#tabs [data-tab=devices]');
+      await home();
+      const rates = page.locator('#p-devices .net-readout b');
+      assert.equal(await rates.count(),2);
+      for(const rate of await rates.allTextContents()) assert.match(rate,/^\d+\.\d{2}$/,ctx);
+      await fit('#p-devices, #p-devices .net-readout b, #p-devices .device-query',ctx);
+      await tap('#sig-pill');
+      await page.locator('#sheet.show .sg-panel .sg-readings').waitFor({timeout:5000});
+      await fit('#sheet, #sheet-body, .sg-panel, .sg-readings, .sg-link, .sg-values',ctx+' signal');
       await close();
     }
   }
-  console.log('PASS', width, '四主题深浅模式、双列速率与首屏四个入口');
+  console.log('PASS', width, '四主题深浅模式、双列速率、设置直达四项、信号直达及宽度检查');
   await tap('[aria-controls=gops]');
-  await page.locator('#gops.open').waitFor();
+  await page.locator('#gops.open [data-tool=hotspot]').waitFor();
   await tap('[aria-controls=gops]');
   assert.equal(await page.locator('#gops').isVisible(),false);
-  await tap('#tabs [data-tab=settings]');
-  await page.locator('#set-q').waitFor();
-  assert.deepEqual(await rack('settings'),tools);
+  for (const key of ['online_only','recent']) {
+    await tap('#p-devices .device-query .dd-btn');
+    const choice = '#p-devices .device-query [data-filter='+key+']';
+    await page.locator('#p-devices .device-query .dd.open').waitFor({timeout:3000});
+    await fit('#p-devices .device-query .dd-menu','filter '+key);
+    await tap(choice);
+    await page.waitForFunction(()=>{
+      const menu=document.querySelector('#p-devices .device-query .dd-menu');
+      return !menu.closest('.dd.open') && getComputedStyle(menu).pointerEvents==='none' && getComputedStyle(menu).opacity==='0';
+    },null,{timeout:3000});
+    assert.equal(await page.locator('#p-devices .device-query .dd-btn span').innerText(),key==='recent'?'近 7 天活跃':'只看在线');
+  }
+  await settings();
   for (const [text,key] of [['锁频段','radio'],['锁频点','radio'],['PCI','radio'],['4G','radio'],['免打扰','notify'],['通知栏','notify'],['USB','hotspot'],['赛博','look']]) {
     await page.fill('#set-q',text);
     await page.locator('#p-settings .searching [data-tool='+key+']:visible').waitFor({timeout:3000});
@@ -98,7 +182,7 @@ async function inspect(page, file, width) {
   assert.match(results[4][3],/5 次采样/);
   assert.match(results[6][3],/不可用/);
   assert.deepEqual(errors,[]);
-  console.log('PASS', width, '收起全局操作、关键词与空结果、缺样、真实零值、切换接口时重置历史、未发起外部请求');
+  console.log('PASS', width, '展开和收起全局操作、切换设备过滤、关键词与空结果、缺样、真实零值、切换接口时重置历史、未发起外部请求');
 }
 
 (async()=>{
