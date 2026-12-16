@@ -415,6 +415,12 @@ function rsrpTone(val, isWifi) {
 }
 window.rsrpTone = rsrpTone;
 
+function signalPowerGrade(dbm, isWifi) {
+  if (!_sigValidDbm(dbm)) return 'unknown';
+  var tone = rsrpTone(dbm, isWifi);
+  return tone === 'is-ok' ? 'good' : tone === 'is-bad' ? 'poor' : 'fair';
+}
+
 function _sigRsrpLabel(val, isWifi, rawLbl) {
   if (!_sigValidDbm(val)) return rawLbl || '待采样';
   var v = Number(val);
@@ -424,21 +430,16 @@ function _sigRsrpLabel(val, isWifi, rawLbl) {
   return rawLbl || (v >= -85 ? '极强' : v >= -95 ? '良好' : v >= -105 ? '一般' : v >= -115 ? '偏弱' : '极弱');
 }
 
+// 与 Go 的 validSINR / validRSRQ 和 JSON 省略规则保持一致，拒绝异常哨兵数值。
 function _sigHasSinr(s, isWifi) {
-  if (!s || s.has_sinr === false) return false;
-  if (s.has_sinr === true) {
-    return s.sinr_db === undefined || (typeof s.sinr_db === 'number' && isFinite(s.sinr_db)) || (s.sinr_db != null && isFinite(Number(s.sinr_db)));
-  }
-  if (isWifi && !_sigValidDbm(s.wifi_noise_dbm) && s.sinr_db === 0) return false;
-  return typeof s.sinr_db === 'number' && isFinite(s.sinr_db) && (s.sinr_db !== 0 || s.has_sinr !== false);
+  if (!s || s.has_sinr === false || !Number.isFinite(s.sinr_db) || s.sinr_db < -25 || s.sinr_db > 50) return false;
+  return s.has_sinr === true || !isWifi || s.sinr_db !== 0 || _sigValidDbm(s.wifi_noise_dbm);
 }
 
 function _sigHasRsrq(s, isWifi) {
   if (!s || isWifi || s.has_rsrq === false) return false;
-  if (s.has_rsrq === true) {
-    return s.rsrq_db === undefined || (typeof s.rsrq_db === 'number' && isFinite(s.rsrq_db)) || (s.rsrq_db != null && isFinite(Number(s.rsrq_db)));
-  }
-  return typeof s.rsrq_db === 'number' && isFinite(s.rsrq_db) && (s.rsrq_db !== 0 || s.has_rsrq !== false);
+  if (s.has_rsrq === true && s.rsrq_db === undefined) return true;
+  return Number.isFinite(s.rsrq_db) && s.rsrq_db >= -30 && s.rsrq_db <= 0;
 }
 
 function _sigNormPoint(pt, isWifiFallback, rttFallback) {
@@ -447,11 +448,7 @@ function _sigNormPoint(pt, isWifiFallback, rttFallback) {
   if (!(ts > 0)) return null;
   var rsrp = _sigValidDbm(pt.rsrp_dbm) ? Math.round(Number(pt.rsrp_dbm)) : 0;
   var wrssi = _sigValidDbm(pt.wifi_rssi_dbm) ? Math.round(Number(pt.wifi_rssi_dbm)) : 0;
-  var hasSinr = pt.has_sinr === false
-    ? false
-    : (pt.has_sinr === true
-      ? (pt.sinr_db === undefined || (pt.sinr_db != null && isFinite(Number(pt.sinr_db))))
-      : ((!isWifiFallback || Number(pt.sinr_db) !== 0) && typeof pt.sinr_db === 'number' && isFinite(pt.sinr_db) && (pt.sinr_db !== 0 || pt.has_sinr !== false)));
+  var hasSinr = _sigHasSinr(pt, isWifiFallback);
   var hasPci = pt.has_pci === true || (pt.pci != null && Number(pt.pci) > 0);
   return {
     ts: ts,
@@ -579,7 +576,8 @@ function _sigIsWifiMlo(sig, isWifi) {
 }
 
 function _sigEffectiveQuality(sig, isWifi, dbm) {
-  var q = (sig && sig.quality) ? String(sig.quality) : 'good';
+  var q = sig && sig.quality;
+  if (typeof q !== 'string' || _SIG_PILL_Q_CLS.indexOf('q-' + q) < 0) q = 'unknown';
   if (isWifi && _sigValidDbm(dbm)) {
     var v = Number(dbm);
     if (v < -85) return 'critical';
@@ -668,10 +666,11 @@ function _buildSigCarrierStripHtml(sig, isWifi, combo) {
       if (freq > 0) meta.push('ARFCN ' + Math.round(freq));
     }
     var power = isWifi ? (c.rssi_dbm || c.wifi_rssi_dbm) : c.rsrp_dbm;
-    if (list.length > 1 && _sigValidDbm(power)) meta.push(Math.round(power) + ' dBm');
+    var powerHtml = list.length > 1 && _sigValidDbm(power) ?
+      '<span class="sg-power" data-grade="' + signalPowerGrade(power, isWifi) + '">' + Math.round(power) + ' dBm</span>' : '';
     if (!meta.length && list.length === 1) return '';
-    return '<div class="sg-link"><div><small>' + role + '</small><b>' + esc(band || '—') + '</b></div>' +
-      '<div class="sg-values">' + meta.map(function (value) { return '<span>' + esc(value) + '</span>'; }).join('') + '</div></div>';
+    return '<div class="sg-link" data-role="' + (primary ? 'primary' : c.is_primary === false ? 'secondary' : 'unknown') + '"><div><small>' + role + '</small><b>' + esc(band || '—') + '</b></div>' +
+      '<div class="sg-values">' + meta.map(function (value) { return '<span>' + esc(value) + '</span>'; }).join('') + powerHtml + '</div></div>';
   }).join('');
   return rows ? '<div class="sg-links">' + rows + '</div>' : '';
 }
@@ -866,17 +865,24 @@ function signalSheetHtml() {
   var info = [isWifi ? '' : (sig.slot === 1 || sig.slot === 2 ? '卡 ' + sig.slot : '上网卡未确认'),
     combo, bandwidth > 0 ? Math.round(bandwidth) + ' MHz' : ''].filter(Boolean).join(' · ');
   var dbm = isWifi ? sig.wifi_rssi_dbm : sig.rsrp_dbm;
-  var sinr = _sigHasSinr(sig, isWifi) && Number.isFinite(sig.sinr_db) ? Math.round(sig.sinr_db) : null;
+  var sinr = _sigHasSinr(sig, isWifi) ? Math.round(sig.sinr_db) : null;
   // 与 PCI 一样，RSRQ 为零时数值可能被后端省略，仍保留可用标记。
   var rsrq = _sigHasRsrq(sig, isWifi) ? Math.round(num(sig.rsrq_db, 0)) : null;
   var wave = _buildSigWaveCardHtml(sig, isWifi, dbm, sinr);
   var ar = S.autorate || (S.cfg && S.cfg.autorate);
   var reading = autorateRttReading(ar && ar.enabled ? ar : {});
   var quality = _sigEffectiveQuality(sig, isWifi, dbm);
+  // 分项按 signal_rf_tables.go 中的 build4DSignalLabels 分级，独立于顶栏综合质量。
+  var powerGrade = signalPowerGrade(dbm, isWifi);
+  var noiseGrade = sinr >= (isWifi ? 20 : 13) ? 'good' : sinr >= (isWifi ? 12 : 3) ? 'fair' : 'poor';
+  var noiseLabel = noiseGrade === 'good' ? (sinr >= (isWifi ? 30 : 20) ? '极纯净' : '纯净') :
+    noiseGrade === 'fair' ? '轻度干扰' : '干扰明显';
+  var rsrqGrade = rsrq >= -14 ? 'good' : rsrq >= -17 ? 'fair' : 'poor';
+  var rsrqLabel = rsrq >= -10 ? '优良' : rsrqGrade === 'good' ? '正常' : rsrqGrade === 'fair' ? '偏低' : '较差';
   var warning = '';
   if (quality === 'weak' || quality === 'critical' || sig.diagnosis === 'rf_weak') {
     warning = isWifi ? '信号偏弱，试着靠近上游路由器。' : '信号偏弱，试着移到窗边后复测。';
-  } else if (sinr != null && sinr < 13) {
+  } else if (sinr != null && noiseGrade !== 'good') {
     warning = '信噪比偏低，建议换个位置比较延迟和丢包。';
   } else if (reading.delta > 25) {
     warning = '链路延迟升高约 ' + Math.round(reading.delta) + ' ms，建议对比空闲和带载时的延迟。';
@@ -886,8 +892,11 @@ function signalSheetHtml() {
     warning = sig.diagnosis_cn || '请检查上游及热点链路。';
   }
 
-  function metric(title, value, unit) {
-    return '<div><span>' + title + '</span><b>' + (value == null ? '—' : Math.round(value) + ' <small>' + unit + '</small>') + '</b></div>';
+  function metric(title, value, unit, grade, label) {
+    if (value == null) { grade = 'unknown'; label = '未上报'; }
+    return '<div data-grade="' + grade + '"><span>' + title + '</span><b>' +
+      (value == null ? '—' : Math.round(value) + ' <small>' + unit + '</small>') +
+      '</b><em class="sg-grade">' + label + '</em></div>';
   }
   function row(label, value) {
     return value ? '<div class="sg-row"><span>' + label + '</span><span>' + esc(String(value)) + '</span></div>' : '';
@@ -897,7 +906,9 @@ function signalSheetHtml() {
     if (sig.has_lte_pci || num(sig.lte_pci) > 0) lte.push('PCI ' + Math.round(num(sig.lte_pci, 0)));
     if (_sigValidDbm(sig.lte_rsrp_dbm)) lte.push('RSRP ' + Math.round(sig.lte_rsrp_dbm) + ' dBm');
     if (Number.isFinite(sig.lte_rsrq_db) && sig.lte_rsrq_db < 0) lte.push('RSRQ ' + Math.round(sig.lte_rsrq_db) + ' dB');
-    if (Number.isFinite(sig.lte_sinr_db) && (sig.has_lte_sinr || sig.lte_sinr_db !== 0)) lte.push('SINR ' + Math.round(sig.lte_sinr_db) + ' dB');
+    if ((sig.lte_sinr_db !== 0 || sig.has_lte_sinr) && _sigHasSinr({sinr_db:sig.lte_sinr_db,has_sinr:sig.has_lte_sinr}, false)) {
+      lte.push('SINR ' + Math.round(sig.lte_sinr_db) + ' dB');
+    }
   }
   var factor = num(sig.rf_ceiling_factor, 0) > 0 ? 100 * sig.rf_ceiling_factor : num(sig.speed_potential_pct, 0);
   var extra = row('协议与接口', [isWifi ? sig.wifi_gen : sig.rat, sig.upstream_iface].filter(Boolean).join(' · ')) +
@@ -919,9 +930,10 @@ function signalSheetHtml() {
     '<div class="sg-head"><div><h3>' + esc(carrier) + (type && type !== carrier ? ' <span>' + esc(type) + '</span>' : '') + '</h3>' +
       (info ? '<small>' + esc(info) + '</small>' : '') + '</div>' + radioEntry + '</div>' +
     '<div class="sg-readings">' +
-      metric(isWifi ? '信号 RSSI' : '信号 RSRP', hasPower ? dbm : null, 'dBm') +
-      metric(isWifi ? '信噪比 SNR' : '信噪比 SINR', sinr, 'dB') +
-      (isWifi ? metric('协商速率', sig.wifi_link_mbps > 0 ? sig.wifi_link_mbps : null, 'Mbps') : metric('质量 RSRQ', rsrq, 'dB')) +
+      metric(isWifi ? '信号 RSSI' : '信号 RSRP', hasPower ? dbm : null, 'dBm', powerGrade, _sigRsrpLabel(dbm, isWifi)) +
+      metric(isWifi ? '信噪比 SNR' : '信噪比 SINR', sinr, 'dB', noiseGrade, noiseLabel) +
+      (isWifi ? metric('协商速率', Number.isFinite(sig.wifi_link_mbps) && sig.wifi_link_mbps > 0 ? sig.wifi_link_mbps : null, 'Mbps', 'unknown', '非实测速率') :
+        metric('质量 RSRQ', rsrq, 'dB', rsrqGrade, rsrqLabel)) +
     '</div>' +
     (warning ? '<p class="sg-warning">' + esc(warning) + '</p>' : '') +
     wave.html + _buildSigCarrierStripHtml(sig, isWifi, combo) +

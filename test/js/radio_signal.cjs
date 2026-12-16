@@ -5,11 +5,12 @@ const { load } = require('./extract_fns.js');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const view = load(path.join(__dirname, '../../webroot/js/main.js'), [
-  'clearSignalClientHistory', '_sigCtxKeyOf', '_sigSyncContext', '_sigValidDbm', 'rsrpTone', '_sigRsrpLabel',
+  'clearSignalClientHistory', '_sigCtxKeyOf', '_sigSyncContext', '_sigValidDbm', 'rsrpTone', 'signalPowerGrade', '_sigRsrpLabel',
   '_sigHasSinr', '_sigHasRsrq', '_sigNormPoint', 'ingestSignalSample', '_mergeSigHistory', '_svgCoord',
   '_sigMonotoneCubicD', 'sigShortCarrier', '_sigIsWifiMlo', '_sigEffectiveQuality',
   '_buildSigCarrierStripHtml', '_buildSigWaveCardHtml', '_buildSigIntfCardHtml', 'signalSheetHtml'
 ], {
+  _SIG_PILL_Q_CLS: ['q-excellent','q-good','q-fair','q-weak','q-critical','q-unknown'],
   _sigClientHist: [], _sigHistKey: '', _sigTechFoldOpen: false, S: {}, radioEntry: '', esc: String,
   num: (n, d = 0) => Number.isFinite(Number(n)) ? Number(n) : d,
   clamp: (n, l, h) => Math.max(l, Math.min(n, h)), autorateRttReading: () => ({current: null, delta: null})
@@ -76,3 +77,64 @@ assert.match(render({available:false,reason_cn:'请打开移动数据'}),/请打
 assert.match(render({available:false,reason_cn:'读取受限',reason_code:'permission_denied'}),/读取受限[\s\S]*?permission_denied/);
 assert.doesNotMatch(render({has_sinr:false,has_rsrq:false}),/PCI 0|ARFCN 0|0 dBm|0%/);
 console.log('PASS 主辅载波、PCI 0、信噪比 0、MLO 链路、未上报与估算分开呈现');
+
+// 直接检查三栏展示，单项分级不能来自顶栏综合质量或用户的主题颜色。
+function readings(values) {
+  const html = render(values).split('<div class="sg-readings">')[1];
+  const cells = [...html.matchAll(/<div data-grade="([^"]+)"><span>([^<]+)<\/span><b>(.*?)<\/b><em class="sg-grade">([^<]+)<\/em>/g)];
+  assert.equal(cells.length,3);
+  return cells.map(([,grade,title,number,label]) => [grade,label,number.replace(/<[^>]+>/g,''),title]);
+}
+for (const [dbm,grade,label] of [
+  [-85,'good','极强'],[-95,'good','良好'],[-96,'fair','一般'],[-105,'fair','一般'],
+  [-106,'fair','偏弱'],[-115,'fair','偏弱'],[-116,'poor','极弱']
+]) {
+  assert.deepEqual(readings({rsrp_dbm:dbm,quality:'critical'})[0],[grade,label,dbm+' dBm','信号 RSRP']);
+}
+for (const [value,grade] of [[20,'good'],[13,'good'],[12,'fair'],[3,'fair'],[2,'poor'],[0,'poor'],[-25,'poor']]) {
+  const sinr = readings({sinr_db:value,has_sinr:true})[1];
+  assert.equal(sinr[0],grade);
+  assert.equal(sinr[2],value+' dB');
+}
+for (const [value,grade,label] of [
+  [0,'good','优良'],[-10,'good','优良'],[-14,'good','正常'],[-15,'fair','偏低'],
+  [-17,'fair','偏低'],[-18,'poor','较差'],[-30,'poor','较差']
+]) {
+  assert.deepEqual(readings({rsrq_db:value,has_rsrq:true})[2],[grade,label,value+' dB','质量 RSRQ']);
+}
+for (const props of [{}, {rsrp_dbm:0,sinr_db:0,has_sinr:false,rsrq_db:0,has_rsrq:false},
+    {rsrp_dbm:2147483647,sinr_db:2147483647,has_sinr:true,rsrq_db:-999,has_rsrq:true}]) {
+  for (const cell of readings(props)) assert.deepEqual(cell.slice(0,3),['unknown','未上报','—']);
+}
+assert.deepEqual(readings({has_rsrq:true})[2].slice(0,3),['good','优良','0 dB']);
+console.log('PASS 蜂窝三指标沿用独立分级，合法零值、缺报、哨兵值和边界状态');
+
+for (const [dbm,snr,powerGrade,snrGrade] of [
+  [-68,20,'good','good'],[-69,19,'fair','fair'],[-77,12,'fair','fair'],
+  [-85,11,'fair','poor'],[-86,0,'poor','poor']
+]) {
+  const [power,noise,link] = readings({mode:'wifi_sta',wifi_rssi_dbm:dbm,sinr_db:snr,has_sinr:true,wifi_link_mbps:1200});
+  assert.equal(power[0],powerGrade);
+  assert.equal(noise[0],snrGrade);
+  assert.equal(noise[2],snr+' dB');
+  assert.deepEqual(link,['unknown','非实测速率','1200 Mbps','协商速率']);
+}
+assert.deepEqual(readings({mode:'wifi_sta',sinr_db:0})[1].slice(0,3),['unknown','未上报','—']);
+console.log('PASS Wi-Fi RSSI 和 SNR 使用 Wi-Fi 阈值，协商速率与实测吞吐分开显示');
+
+for (const quality of [undefined,null,'','okay','good weak','class name','constructor',['good']]) {
+  assert.equal(view._sigEffectiveQuality({quality},false,-82),'unknown');
+}
+for (const quality of ['excellent','good','fair','weak','critical','unknown']) {
+  assert.equal(view._sigEffectiveQuality({quality},false,-82),quality);
+}
+assert.equal(view._sigEffectiveQuality({quality:'good'},true,-88),'critical');
+for (const sinr_db of [undefined,null,'',false,NaN,2147483647,-26,51]) {
+  const sample = {sinr_db,has_sinr:true,ts:ref};
+  assert.deepEqual(readings(sample)[1].slice(0,3),['unknown','未上报','—']);
+  assert.equal(view._sigNormPoint(sample,false,0).has_sinr,false);
+}
+assert.equal(view._sigNormPoint({ts:ref,sinr_db:0,has_sinr:true},false,0).has_sinr,true);
+assert.doesNotMatch(render({has_lte_sinr:false,lte_sinr_db:12}),/4G 锚点/);
+assert.match(render({has_lte_sinr:true,lte_sinr_db:0}),/4G 锚点[\s\S]*?SINR 0 dB/);
+console.log('PASS 未知质量保持中性，非法 SINR 不制造零值曲线或 4G 锚点读数');

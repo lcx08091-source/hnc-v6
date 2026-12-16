@@ -992,6 +992,99 @@ function clearTabbarNavPop(tb) {
   }
 }
 
+/* WebView 可能缩放布局、只缩小可视区域，或让软键盘直接覆盖内容。
+   编辑时保留底栏几何尺寸以免打断透镜定位，不改变输入法或窗口的工作模式。 */
+(function bindEditingViewport() {
+  if (typeof window === 'undefined' || typeof document === 'undefined' ||
+      !window.addEventListener || !window.requestAnimationFrame) return;
+  var root = document.documentElement, vv = window.visualViewport;
+  var vk = window.navigator && window.navigator.virtualKeyboard;
+  var feedback = document.querySelector('.input-feedback');
+  var coarse = window.matchMedia && window.matchMedia('(pointer: coarse)');
+  var frame = 0, tracking = false, shrunk = false, hidden = false;
+  var width = window.innerWidth, baseline = height();
+
+  function height() {
+    return Math.min(window.innerHeight, vv && vv.height || window.innerHeight);
+  }
+  function editor(el) {
+    if (!el || el.readOnly || el.disabled || el.inputMode === 'none') return false;
+    return el.isContentEditable || el.tagName === 'TEXTAREA' ||
+      (el.tagName === 'INPUT' && /^(text|search|email|url|tel|password|number)$/.test(el.type));
+  }
+  function hide(on) {
+    if (hidden === on) return;
+    hidden = on;
+    root.classList.toggle('ime-open', on);
+    if (!on && feedback) {
+      feedback.classList.remove('below');
+      feedback.style.removeProperty('--ime-start');
+      feedback.style.removeProperty('--ime-end');
+    }
+  }
+  function reveal(el, bottom) {
+    var host = el.closest('#sheet-body, .page');
+    if (!host) return;
+    var rect = el.getBoundingClientRect(), area = host.getBoundingClientRect();
+    var head = host.id === 'sheet-body' ? null : document.querySelector('.header');
+    var top = Math.max(area.top, vv && vv.offsetTop || 0, head ? head.getBoundingClientRect().bottom : 0) + 16;
+    var limit = Math.min(area.bottom, bottom) - 18;
+    if (limit <= top) return;
+    var delta = rect.bottom > limit ? rect.bottom - limit : Math.min(0, rect.top - top);
+    if (Math.abs(delta) >= 1) host.scrollTop += delta;
+    if (feedback) {
+      var start = vv && vv.offsetTop || 0;
+      feedback.classList.toggle('below', (rect.top + rect.bottom) / 2 - delta < (start + bottom) / 2);
+      feedback.style.setProperty('--ime-start', start + 'px');
+      feedback.style.setProperty('--ime-end', Math.max(0, window.innerHeight - bottom) + 'px');
+    }
+  }
+  function sync() {
+    frame = 0;
+    var el = document.activeElement, h = height();
+    var rotated = Math.abs(width - window.innerWidth) > 40;
+    if (!editor(el) || rotated) {
+      tracking = shrunk = false;
+      width = window.innerWidth;
+      baseline = h;
+      hide(false);
+      return;
+    }
+    var box = vk && vk.boundingRect, overlay = box && box.height > 0;
+    if (vv && vv.scale > 1.05 && !overlay) return;
+    if (!tracking && !overlay) return;
+    if (overlay || baseline - h > Math.max(80, baseline * .15)) {
+      shrunk = true;
+      hide(true);
+      reveal(el, overlay ? box.top : (vv && vv.offsetTop || 0) + h);
+    } else if (shrunk && h >= baseline - 48) {
+      // 系统返回键通常只收键盘，输入框依旧有焦点。
+      shrunk = false;
+      hide(false);
+    }
+  }
+  function schedule() {
+    if (!frame) frame = window.requestAnimationFrame(sync);
+  }
+  function start(e) {
+    if (!editor(e.target)) return;
+    if (e.pointerType === 'touch' || (coarse && coarse.matches)) {
+      tracking = true;
+      hide(true);
+    }
+    schedule();
+  }
+  document.addEventListener('focusin', start);
+  document.addEventListener('focusout', schedule);
+  document.addEventListener('pointerdown', function (e) {
+    if (e.target === document.activeElement) start(e);
+  }, true);
+  window.addEventListener('resize', schedule);
+  window.addEventListener('pageshow', schedule);
+  if (vv && vv.addEventListener) vv.addEventListener('resize', schedule);
+  if (vk && vk.addEventListener) vk.addEventListener('geometrychange', schedule);
+})();
+
 (function initTabbarSettleAndLensSync() {
   if (typeof document === 'undefined') return;
   writeScrollVelVars(0, 0);
