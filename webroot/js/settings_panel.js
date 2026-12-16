@@ -197,7 +197,7 @@ function renderSettingsPanel(anim1) {
       '<div class="note">免打扰只静默陌生设备提醒，仍记录告警。起止相同可取消。点告警中的「认识它」可标记熟悉设备。</div><button class="btn pri press" data-act="ud-save">保存</button>',
       toggle(ud.enabled !== false, 'data-set="ud" aria-label="新设备接入提醒"')) +
     sFold('aq', ['orange', 'gauge'], '月度流量配额', quotaText,
-      '<div class="grid2"><label class="field">配额' + inp('aq-gb', alertQuotaGB(mq.limit_bytes), 'GB/台/月', 'type="number" min="0.01" max="10240" step="any"') + '</label><label class="field">预警' + inp('aq-pct', mq.warn_at_pct || 80, '%', 'type="number" min="1" max="99"') + '</label></div><div class="note">从计费日起算，与设备卡「本月」一致。已单独设置配额的设备，按各自配额提醒。</div><button class="btn pri press" data-act="aq-save">保存并启用</button>',
+      '<div class="grid2"><label class="field">配额' + inp('aq-gb', alertQuotaGB(mq.limit_bytes), 'GB/台/月', 'type="number" min="0.01" max="10240" step="any"') + '</label><label class="field">预警' + inp('aq-pct', mq.warn_at_pct || 80, '%', 'type="number" min="1" max="99"') + '</label></div><div class="note">按计费日起算，与设备卡「本月」一致。已单独设置配额的设备，按各自配额提醒。</div><button class="btn pri press" data-act="aq-save">保存并启用</button>',
       toggle(mq.enabled, 'data-set="aq" aria-label="月度流量配额"')) +
     sFold('aa', ['red', 'heart'], '异常流量检测', anomalyText,
       '<div class="grid2"><label class="field">倍数阈值' + inp('aa-ratio', an.ratio_threshold || 3, '倍', 'type="number" min="0" max="1000" step="any"') + '</label><label class="field">最低流量' + inp('aa-mb', num(an.min_bytes, 52 * 1048576) / 1048576, 'MB') + '</label></div><div class="note">本小时流量同时达到倍数阈值和最低流量时提醒。基线为近 7 天同时段均值，最低 4 MB。</div><button class="btn pri press" data-act="aa-save">保存并启用</button>',
