@@ -233,6 +233,8 @@ function sheet(html, opt) {
   opt = opt || {};
   var sh = $('#sheet'), sb = sheetBodyEl();
   sh.classList.toggle('tall', !!opt.tall); sh.dataset.kind = opt.kind || '';
+  // 关闭时立即失效业务标记，视觉布局保留至下次打开，避免收起前改变高度。
+  sh.classList.toggle('is-appearance', opt.kind === 'appearance');
   var already = sh.classList.contains('show') && !SM.closing;
   var prevClose = sheetOnClose; sheetOnClose = null;
   if (already && prevClose) { try { prevClose(); } catch (_) {} }

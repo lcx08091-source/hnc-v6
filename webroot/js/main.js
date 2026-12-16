@@ -96,9 +96,10 @@ function goDpiStudio() {
   if (here && !enterT) onEnter('stats');
 }
 function markTabBtn(name) {
-  $$('#tabs [data-tab]').forEach(function (el) {
+  $$('#tabs [data-tab], #lens-in [data-tab]').forEach(function (el) {
     var on = el.getAttribute('data-tab') === name;
     el.classList.toggle('on', on);
+    if (el.getAttribute('role') === 'presentation') return;
     el.setAttribute('aria-selected', String(on));
     el.tabIndex = on ? 0 : -1;
   });
@@ -1478,11 +1479,47 @@ function syncSetFoldLabel() {
   var anyOpen = visibleSettingsCards().some(function (c) { return c.classList.contains('open'); });
   btn.textContent = anyOpen ? '全部收起' : S.setLv === 'all' ? '展开基础' : '全部展开';
 }
+function setLookAccent(value) {
+  var raw = value.trim().replace(/^#/, '').toLowerCase();
+  if (raw && !/^[0-9a-f]{6}$/.test(raw)) {
+    toast('请输入六位颜色值，如 #2866CD', 'warn');
+    syncLookPicker();
+    return;
+  }
+  lookAccent = raw ? '#' + raw : '';
+  if (lookAccent) LS.set('hnc6.accent', lookAccent);
+  else LS.del('hnc6.accent');
+  applyLookAccent();
+  syncLookPicker();
+}
+document.addEventListener('change', function (e) {
+  if (e.target.id === 'look-picker-color' || e.target.id === 'look-hex') setLookAccent(e.target.value);
+});
+document.addEventListener('keydown', function (e) {
+  if (e.target.id === 'look-hex' && e.key === 'Enter') { e.preventDefault(); e.target.blur(); }
+});
 function syncLookPicker() {
   var style = S.style === 'liquid' ? S.glassMode : S.style;
   $$('#sheet [data-style-pick],#sheet [data-theme-pick]').forEach(function (el) {
     el.setAttribute('aria-pressed', String(el.dataset.stylePick === style || el.dataset.themePick === S.theme));
   });
+  var hex = $('#sheet #look-hex');
+  if (!hex) return;
+  hex.value = lookAccent.toUpperCase();
+  var fallback = { liquid:'#2157d4', frosted:'#5148c4', cyber:'#016492', 'default':'#2157d4' }[style];
+  hex.placeholder = fallback.toUpperCase();
+  $('#look-picker-color').value = lookAccent || fallback;
+  $$('#sheet [data-accent]').forEach(function (el) {
+    el.setAttribute('aria-pressed', String(el.dataset.accent === lookAccent));
+  });
+  var custom = !!lookAccent && !$('#sheet [data-accent="' + lookAccent + '"]');
+  $('#sheet .color-wheel').classList.toggle('picked', custom);
+  $('#sheet .look-glass').hidden = S.style !== 'liquid';
+  $$('#sheet [data-look-tint]').forEach(function (el) {
+    el.setAttribute('aria-pressed', String(glassTintLabel(+el.dataset.lookTint) === glassTintLabel(S.glassTint)));
+  });
+  $('#sheet .look-wp [data-wp-pick]').hidden = !S.wpId || S.wpId === 'none';
+  $('#sheet .look-wp [data-act="wp-upload"]').textContent = S.wpId && S.wpId !== 'none' ? '更换图片' : '选择图片';
 }
 function setStyle(v, x, y) {
   if (v === 'frosted') {
@@ -1648,7 +1685,16 @@ document.addEventListener('click', function (e) {
     else if (k === 'fxspring') { FX.spring = v; saveFx(); fxRefresh(); }
     else if (k === 'connv') { S.connView = v; paintConnSheet(); }
     else if (k === 'webacc-mode') { S.webaccMode = v; }
-    else if (k === 'dev-tab') { var d0 = ctxDev(q).d, b0 = ctxDev(q).box; if (d0 && b0) { S.devTab[d0.mac] = v; if (v === 'quota') atNeed(d0); $$('[data-dev-pane]', b0).forEach(function (pn) { pn.hidden = pn.getAttribute('data-dev-pane') !== v; }); placeSegs(b0); } }
+    else if (k === 'dev-tab') {
+      var ctx = ctxDev(q), d0 = ctx.d, b0 = ctx.box;
+      if (d0 && b0) {
+        S.devTab[d0.mac] = v;
+        if (v === 'quota') atNeed(d0);
+        $$('[data-dev-pane]', b0).forEach(function (pn) { pn.hidden = pn.getAttribute('data-dev-pane') !== v; });
+        placeSegs(b0);
+        if (v === 'conn') { paintConnMini(d0.mac); if (d0.online) refreshConnMini(d0.mac); }
+      }
+    }
     else if (k === 'studio-mode') {
       var prevStudioMode = typeof studioCurMode === 'function' ? studioCurMode() : 'off';
       busyWhile(sg, api.action('self_studio_start', { mode: v, auto_stop_min: '15' }, { timeout: 22000, maxTime: 20 })).then(function (r) {
@@ -1740,6 +1786,8 @@ document.addEventListener('click', function (e) {
     }
     return;
   }
+  if ((q = t.closest('#sheet [data-accent]'))) { setLookAccent(q.dataset.accent); return; }
+  if ((q = t.closest('#sheet [data-look-tint]'))) { setGlassTint(q.dataset.lookTint); syncLookPicker(); return; }
   if ((q = t.closest('[data-style-pick]'))) { var rs = q.getBoundingClientRect(); setStyle(q.getAttribute('data-style-pick'), rs.left + rs.width / 2, rs.top + rs.height / 2); return; }
   if ((q = t.closest('[data-theme-pick]'))) { var r = q.getBoundingClientRect(); setTheme(q.getAttribute('data-theme-pick'), r.left + r.width / 2, r.top + r.height / 2); return; }
   if ((q = t.closest('[data-lg-variant-pick]'))) { setLgVariant(q.dataset ? q.dataset.lgVariantPick : q.getAttribute('data-lg-variant-pick')); return; }
@@ -1835,12 +1883,12 @@ document.addEventListener('click', function (e) {
       if (wide()) {
         var same = S.sel === d.mac; S.sel = d.mac; $$('.dev.sel').forEach(function (x) { x.classList.remove('sel'); }); box.classList.add('sel');
         var sd = $('#dev-side'); if (same) morph(sd, devSide()); else sd.innerHTML = devSide();   // 换设备才播侧栏滑入; 点同一台只就地刷新
-        placeSegs(sd); if (d.online) refreshConnMini(d.mac);
+        placeSegs(sd); if (d.online && S.devTab[d.mac] === 'conn') refreshConnMini(d.mac);
       }
       else {
         var fi = $('.fold-in', box); if (!S.open[d.mac]) { fi.innerHTML = devBody(d); }
         foldToggle(box, d.mac); a.setAttribute('aria-expanded', String(!!S.open[d.mac])); placeSegs(box);
-        if (S.open[d.mac] && d.online) refreshConnMini(d.mac);
+        if (S.open[d.mac] && d.online && S.devTab[d.mac] === 'conn') refreshConnMini(d.mac);
         if (!S.open[d.mac]) { (S.closingAt = S.closingAt || {})[d.mac] = Date.now(); freezeList(900); }   // 收起动画期间后台刷新不清空卡片内容   // 收起后等折叠动画走完, 再把顺序过时的列表平滑重排
       }
       break;
@@ -2360,7 +2408,7 @@ function pollOnce() {
     // 设备页 —— 每 5 轮刷新各设备连接数; 展开着的在线设备卡每 3 轮刷新连接摘要(弹层开着时由弹层自己 2s 刷)
     if (S.page === 'devices' && !S.devicesStale && !S.rulesStale && (num((S.live || {}).online) > 0 || S.devices.some(function (x) { return x.online; }))) {
       if (tickN % 5 === 1) loadConnCounts();
-      if (tickN % 3 === 0 && !S.connMac) S.devices.forEach(function (x) { if (x.online && (wide() ? S.sel === x.mac : S.open[x.mac])) refreshConnMini(x.mac); });
+      if (tickN % 3 === 0 && !S.connMac) S.devices.forEach(function (x) { if (x.online && S.devTab[x.mac] === 'conn' && (wide() ? S.sel === x.mac : S.open[x.mac])) refreshConnMini(x.mac); });
     }
     if (S.page === 'apps' && tickN % 5 === 0) loadApps().then(function () {
       if (S.page === 'apps' && !stopped() && S.connected) paintAppsObservation();
@@ -2739,7 +2787,7 @@ function showRollbackBanner(rb) {
 (function(){
  /* Pointer-following radial-gradient disabled to avoid per-frame getBoundingClientRect style recalculation */
  /* The draggable original tab bar remains draggable; these semantics also make it keyboard-operable. */
- if (S.sel) refreshConnMini(S.sel);
+ if (S.sel && S.devTab[S.sel] === 'conn' && (devBy(S.sel) || {}).online) refreshConnMini(S.sel);
  var host=document.getElementById('tabs');host.setAttribute('role','tablist');
 
   /* ═══ Preset Pills & Control Center Bento Tiles (Zero-Slider Discrete Architecture) ═══ */
@@ -3010,7 +3058,7 @@ function showRollbackBanner(rb) {
   function applySetSearch() {
     var q = (S.setQ || '').trim().toLowerCase();
     var rack = $('#p-settings .tool-rack'), empty = $('#set-empty');
-    var terms = {radio:'锁频 锁频段 锁频点 锁小区 锁pci 基站 邻区 频段锁定 小区锁定 信号 5g偏好 时延 4g切换 5g切换',notify:'消息 通知栏 提醒 shell',hotspot:'usb共享 usb自动共享 rps 热点增强 共享',look:'外观主题 深色 浅色 液态玻璃 毛玻璃 极简精密 赛博机甲'};
+    var terms = {radio:'锁频 锁频段 锁频点 锁小区 锁pci 基站 邻区 频段锁定 小区锁定 信号 5g偏好 时延 4g切换 5g切换',notify:'消息 通知栏 提醒 shell',hotspot:'usb共享 usb自动共享 rps 热点增强 共享',look:'外观主题 自定义 强调色 配色 壁纸 深色 浅色 液态玻璃 毛玻璃 极简精密 赛博机甲'};
     if (rack) {
       rack.classList.toggle('searching', !!q);
       $$('[data-tool]',rack).forEach(function (b) {
@@ -3140,7 +3188,7 @@ function showRollbackBanner(rb) {
     el.classList.add('fx-rise');
   }
 
-  /* ── 1. 自定义背景壁纸引擎（内置高折射 SVG 壁纸 + 本地图片压缩导入 + URL + 景深模糊/护眼遮罩） ── */
+  /* ── 1. 背景壁纸引擎（内置高折射 SVG 壁纸 + 本地图片压缩导入 + URL + 景深模糊/护眼遮罩） ── */
   function svgDataUri(svg) {
     return 'url("data:image/svg+xml;utf8,' + encodeURIComponent(svg) + '")';
   }
@@ -3173,7 +3221,7 @@ function showRollbackBanner(rb) {
   S.wpCustom = LS.get('hnc6.wp_custom', '');
   S.wpBlur = num(LS.get('hnc6.wp_blur', '0'), 0);
   S.wpDim = num(LS.get('hnc6.wp_dim', '12'), 12);
-  // v5.36.0: 默认启用无界原生透字排版 ('adaptive')，消除实心白底膏药胶囊；用 wp_text_v2 平滑升级旧缓存
+  // v5.36.0: 默认启用无界自适应排版 ('adaptive')，消除实心白底膏药胶囊；用 wp_text_v2 平滑升级旧缓存
   S.wpTextMode = LS.get('hnc6.wp_text_v2', '') === 'capsule' ? 'capsule' : 'adaptive';
   S.hideSharedUnk = LS.get('hnc6.hide_shared_unk', '0') === '1';
 
@@ -3768,20 +3816,20 @@ function showRollbackBanner(rb) {
     var svgMinus = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/></svg>';
     var svgPlus = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
     return '<div class="wp-panel" id="wp-panel">' +
-      '<div class="note" style="margin-bottom:-2px">自定义背景壁纸' + customBadge + '（液态玻璃支持实时真光学边缘折射）</div>' +
+      '<div class="note" style="margin-bottom:-2px">背景壁纸' + customBadge + '</div>' +
       '<div class="wp-presets">' + preBtns + '</div>' +
       '<div class="wp-actions">' +
         '<input type="file" id="wp-file" accept="image/*" hidden>' +
         '<button type="button" class="btn sec press" data-act="wp-upload">导入本地图片</button>' +
-        '<span class="note" style="margin:0;flex:1">本机离线压缩存储 · 零外链请求</span>' +
+        '<span class="note" style="margin:0;flex:1">图片保存在本机</span>' +
       '</div>' +
       '<div class="wp-sliders" id="wp-sliders"' + (hasWp ? '' : ' hidden') + '>' +
-        '<div class="wp-mode-row"><span class="note" style="margin:0">标题与分组排版（无白边膏药感）</span>' +
+        '<div class="wp-mode-row"><span class="note" style="margin:0">标题背景</span>' +
           '<span class="wp-mode-pills">' +
-            '<button type="button" class="wp-mpill press' + (S.wpTextMode !== 'capsule' ? ' on' : '') + '" data-wp-tmode="adaptive">原生透字</button>' +
-            '<button type="button" class="wp-mpill press' + (S.wpTextMode === 'capsule' ? ' on' : '') + '" data-wp-tmode="capsule">轻纱托底</button>' +
+            '<button type="button" class="wp-mpill press' + (S.wpTextMode !== 'capsule' ? ' on' : '') + '" data-wp-tmode="adaptive">自适应</button>' +
+            '<button type="button" class="wp-mpill press' + (S.wpTextMode === 'capsule' ? ' on' : '') + '" data-wp-tmode="capsule">半透明</button>' +
           '</span></div>' +
-        '<div class="note" style="margin-bottom:-2px">背景景深模糊 · <span id="wp-blur-v">' + curBlur + ' px</span>（0 px 可最大化液态玻璃边缘折射细节）</div>' +
+        '<div class="note" style="margin-bottom:-2px">背景景深模糊 · <span id="wp-blur-v">' + curBlur + ' px</span></div>' +
         '<div class="gx-step-bar" id="wp-blur" role="group" aria-label="背景景深模糊">' +
           '<button type="button" class="gx-btn press" data-wp-step="blur:-2" aria-label="减弱背景模糊">' + svgMinus + '</button>' +
           [[0, '0px'], [8, '8px'], [14, '14px'], [24, '24px']].map(function (it) {
@@ -3804,6 +3852,7 @@ function showRollbackBanner(rb) {
   };
 
   function syncWpUi() {
+    if ($('#sheet #look-hex')) syncLookPicker();
     var hasWp = (S.wpId === 'custom' && !!S.wpCustom) || (S.wpId !== 'none' && !!WP_PRESETS[S.wpId]);
     $$('[data-wp-pick]').forEach(function(b) {
       b.classList.toggle('on', b.getAttribute('data-wp-pick') === S.wpId);

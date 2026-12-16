@@ -6336,25 +6336,74 @@ html.has-wallpaper[data-theme="dark"] .undo-pill {
     </button>
     <button type="button" class="press" data-tool="look">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11.3 21A9.2 9.2 0 1 1 21 11c0 3.8-2 4.6-5 4.6h-1.7c-1.6 0-1.8 1.2-1.1 2.5.8 1.6-.1 2.9-1.9 2.9Z"/><path d="M6.8 12h.1M9 7.5h.1M14 6.9h.1M17.1 10.4h.1" stroke-width="2.8"/></svg>
-      <span class="tool-name">主题外观</span><small>四种风格、深浅模式与跟随系统</small>
+      <span class="tool-name">主题外观</span><small>风格、深浅色、配色与壁纸</small>
       <svg class="tool-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
     </button>
   </div>
 </template>
 <template id="look-picker">
-  <h3>主题外观</h3>
+  <div class="look-title"><h3>主题外观</h3><button type="button" class="press" data-close>完成</button></div>
   <div class="look-grid" role="group" aria-label="界面风格">
-    <button type="button" data-style-pick="liquid"><i></i>液态玻璃</button>
-    <button type="button" data-style-pick="frosted"><i></i>经典毛玻璃</button>
-    <button type="button" data-style-pick="default"><i></i>极简精密</button>
-    <button type="button" data-style-pick="cyber"><i></i>赛博机甲</button>
+    <button type="button" data-style-pick="liquid"><i aria-hidden="true"><svg viewBox="0 0 130 48" fill="none">
+      <path d="M15 10h25m45 0h5m5 0h5m5 0h9" stroke="currentColor" stroke-opacity=".45" stroke-width="3.5" stroke-linecap="round"/>
+      <path d="M14 33c7-2 11 -10 21-9s11 8 21 7 14-12 23-12 12 8 19 7 12-5 17-5" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>
+      <circle cx="115" cy="21" r="2.8" fill="currentColor"/>
+      <path d="M14 39h101" stroke="currentColor" stroke-opacity=".25" stroke-linecap="round"/>
+    </svg></i><span>液态玻璃</span></button>
+    <button type="button" data-style-pick="frosted"><i aria-hidden="true"><svg viewBox="0 0 130 48" fill="none">
+      <path d="M15 10h25m45 0h5m5 0h5m5 0h9" stroke="currentColor" stroke-opacity=".45" stroke-width="3.5" stroke-linecap="round"/>
+      <path d="M14 33c7-2 11 -10 21-9s11 8 21 7 14-12 23-12 12 8 19 7 12-5 17-5" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>
+      <circle cx="115" cy="21" r="2.8" fill="currentColor"/>
+      <path d="M14 39h101" stroke="currentColor" stroke-opacity=".25" stroke-linecap="round"/>
+    </svg></i><span>经典毛玻璃</span></button>
+    <button type="button" data-style-pick="default"><i aria-hidden="true"><svg viewBox="0 0 130 48" fill="none">
+      <path d="M15 10h25m45 0h5m5 0h5m5 0h9" stroke="currentColor" stroke-opacity=".45" stroke-width="3.5" stroke-linecap="round"/>
+      <path d="M14 33c7-2 11 -10 21-9s11 8 21 7 14-12 23-12 12 8 19 7 12-5 17-5" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>
+      <circle cx="115" cy="21" r="2.8" fill="currentColor"/>
+      <path d="M14 39h101" stroke="currentColor" stroke-opacity=".25" stroke-linecap="round"/>
+    </svg></i><span>极简精密</span></button>
+    <button type="button" data-style-pick="cyber"><i aria-hidden="true"><svg viewBox="0 0 130 48" fill="none">
+      <path d="M15 10h25m45 0h5m5 0h5m5 0h9" stroke="currentColor" stroke-opacity=".45" stroke-width="3.5" stroke-linecap="round"/>
+      <path d="M14 33c7-2 11 -10 21-9s11 8 21 7 14-12 23-12 12 8 19 7 12-5 17-5" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>
+      <circle cx="115" cy="21" r="2.8" fill="currentColor"/>
+      <path d="M14 39h101" stroke="currentColor" stroke-opacity=".25" stroke-linecap="round"/>
+    </svg></i><span>赛博机甲</span></button>
   </div>
   <div class="look-modes" role="group" aria-label="显示模式">
     <button type="button" data-theme-pick="auto">跟随系统</button>
     <button type="button" data-theme-pick="light">浅色</button>
     <button type="button" data-theme-pick="dark">深色</button>
   </div>
-  <button type="button" class="btn pri wide" data-close>完成</button>
+  <div class="look-custom">
+    <div class="look-row">
+      <label for="look-hex">自定义强调色</label>
+      <input id="look-hex" spellcheck="false" maxlength="7" autocomplete="off" type="text" placeholder="#2157D4" aria-label="六位十六进制颜色">
+      <button type="button" data-accent="" class="press" aria-label="恢复主题配色">随主题</button>
+    </div>
+    <div class="look-colors" aria-label="强调色" role="group">
+      <button type="button" data-accent="#2271e8" style="--swatch:#2271e8" aria-label="湖蓝" aria-pressed="false"></button>
+      <button type="button" data-accent="#00887e" style="--swatch:#00887e" aria-label="青绿" aria-pressed="false"></button>
+      <button type="button" data-accent="#8055d9" style="--swatch:#8055d9" aria-label="鸢紫" aria-pressed="false"></button>
+      <button type="button" data-accent="#d33d75" style="--swatch:#d33d75" aria-label="玫红" aria-pressed="false"></button>
+      <button type="button" data-accent="#c46616" style="--swatch:#c46616" aria-label="琥珀" aria-pressed="false"></button>
+      <label class="color-wheel"><input type="color" id="look-picker-color" aria-label="选取自定义颜色"></label>
+    </div>
+    <div class="look-row look-glass">
+      <span>玻璃浓度</span>
+      <div class="look-tones" role="group" aria-label="玻璃浓度">
+        <button type="button" data-look-tint="0">清透</button>
+        <button type="button" data-look-tint="25">偏清</button>
+        <button type="button" data-look-tint="50">标准</button>
+        <button type="button" data-look-tint="75">偏浓</button>
+        <button type="button" data-look-tint="100">浓郁</button>
+      </div>
+    </div>
+    <div class="look-row look-wp">
+      <span>壁纸</span>
+      <button type="button" class="press" data-wp-pick="none">移除</button>
+      <button type="button" class="press" data-act="wp-upload">选择图片</button>
+    </div>
+  </div>
 </template>
 
 <header class="header">

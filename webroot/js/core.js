@@ -251,32 +251,16 @@ var I = {
 };
 function ico(k, cls) { return '<svg class="' + (cls || '') + '" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">' + (I[k] || '') + '</svg>'; }
 
-/* 底栏双态光学图标：默认轮廓态 (out) vs 液态透镜内实心镂空态 (fill) */
+/* 轮廓层和透镜层共用坐标，拖动时只改变填色。动效作用于图标内部，避开透镜的位移。 */
 var HNC_TAB_SVGS = {
-  dev: {
-    out: '<rect x="2.6" y="3.8" width="18.8" height="12.6" rx="2.6"/><path d="M8.5 20.2h7"/><path d="M12 16.4v3.8"/>',
-    fill: '<path fill="currentColor" stroke="none" fill-rule="evenodd" d="M5.2 3C3.65 3 2.4 4.25 2.4 5.8v8.4C2.4 15.75 3.65 17 5.2 17h5.85v2.3H8.4a.9.9 0 1 0 0 1.8h7.2a.9.9 0 1 0 0-1.8h-2.65V17h5.85c1.55 0 2.8-1.25 2.8-2.8V5.8C21.6 4.25 20.35 3 18.8 3H5.2Zm1.4 3.2a1 1 0 0 1 1-1h8.8a1 1 0 0 1 1 1v5.6a1 1 0 0 1-1 1H7.6a1 1 0 0 1-1-1V6.2Z"/>'
-  },
-  apps: {
-    out: '<rect x="3.3" y="3.3" width="7.2" height="7.2" rx="2.1"/><rect x="13.5" y="3.3" width="7.2" height="7.2" rx="2.1"/><rect x="3.3" y="13.5" width="7.2" height="7.2" rx="2.1"/><rect x="13.5" y="13.5" width="7.2" height="7.2" rx="2.1"/>',
-    fill: '<g fill="currentColor" stroke="none"><rect x="2.9" y="2.9" width="7.8" height="7.8" rx="2.4"/><rect x="13.3" y="2.9" width="7.8" height="7.8" rx="2.4"/><rect x="2.9" y="13.3" width="7.8" height="7.8" rx="2.4"/><rect x="13.3" y="13.3" width="7.8" height="7.8" rx="2.4" fill-opacity=".68"/></g>'
-  },
-  vector: {
-    out: '<polygon points="12 2.8 20.4 7.6 20.4 16.4 12 21.2 3.6 16.4 3.6 7.6"/><circle cx="12" cy="12" r="2.6"/><path d="M12 2.8v6.6M20.4 16.4l-5.8-3.2M3.6 16.4l5.8-3.2"/>',
-    fill: '<path fill="currentColor" stroke="none" fill-rule="evenodd" d="M11.15 2.3a1.7 1.7 0 0 1 1.7 0l7.4 4.28a1.7 1.7 0 0 1 .85 1.47v7.9a1.7 1.7 0 0 1-.85 1.47l-7.4 4.28a1.7 1.7 0 0 1-1.7 0l-7.4-4.28a1.7 1.7 0 0 1-.85-1.47v-7.9a1.7 1.7 0 0 1 .85-1.47l7.4-4.28ZM12 8.7a3.3 3.3 0 1 0 0 6.6 3.3 3.3 0 0 0 0-6.6Z"/>'
-  },
-  stats: {
-    out: '<rect x="4" y="12.4" width="3.8" height="7.6" rx="1.2"/><rect x="10.1" y="5.2" width="3.8" height="14.8" rx="1.2"/><rect x="16.2" y="9.4" width="3.8" height="10.6" rx="1.2"/>',
-    fill: '<g fill="currentColor" stroke="none"><rect x="3.6" y="12" width="4.4" height="8.4" rx="1.5"/><rect x="9.8" y="4.6" width="4.4" height="15.8" rx="1.5"/><rect x="16" y="8.8" width="4.4" height="11.6" rx="1.5"/></g>'
-  },
-  gear: {
-    out: I.gear,
-    fill: '<path fill="currentColor" stroke="none" fill-rule="evenodd" d="M10.4 2.2a1.8 1.8 0 0 1 3.2 0l.44 1.04a1.4 1.4 0 0 0 1.8.75l1.04-.44a1.8 1.8 0 0 1 2.26 2.26l-.44 1.04a1.4 1.4 0 0 0 .75 1.8l1.04.44a1.8 1.8 0 0 1 0 3.2l-1.04.44a1.4 1.4 0 0 0-.75 1.8l.44 1.04a1.8 1.8 0 0 1-2.26 2.26l-1.04-.44a1.4 1.4 0 0 0-1.8.75l-.44 1.04a1.8 1.8 0 0 1-3.2 0l-.44-1.04a1.4 1.4 0 0 0-1.8-.75l-1.04.44a1.8 1.8 0 0 1-2.26-2.26l.44-1.04a1.4 1.4 0 0 0-.75-1.8l-1.04-.44a1.8 1.8 0 0 1 0-3.2l1.04-.44a1.4 1.4 0 0 0 .75-1.8l-.44-1.04a1.8 1.8 0 0 1 2.26-2.26l1.04.44a1.4 1.4 0 0 0 1.8-.75l.44-1.04ZM12 8.7a3.3 3.3 0 1 0 0 6.6 3.3 3.3 0 0 0 0-6.6Z"/>'
-  }
+  dev: '<path d="M18 6.4V5.3A2.3 2.3 0 0 0 15.7 3H4.3A2.3 2.3 0 0 0 2 5.3v8.4A2.3 2.3 0 0 0 4.3 16h6.5V11c0-2.6 2-4.6 4.6-4.6Z"/><path d="M8.5 16v4M5.5 20h5.2"/><g class="nav-handset"><rect x="13.4" y="9" width="8.6" height="12.5" rx="2.1"/><path d="M17 18.7h1.4"/></g>',
+  apps: '<rect x="3" y="3" width="7" height="7" rx="2.2"/><rect x="3" y="14" width="7" height="7" rx="2.2"/><rect x="14" y="14" width="7" height="7" rx="2.2"/><rect class="nav-tile" x="14.1" y="3.1" width="6.8" height="6.8" rx="2"/>',
+  vector: '<path d="M11 2.6a3 3 0 0 1 2 0L20 5v6.3c0 4-2.9 7.7-8 10.2-5.1-2.5-8-6.2-8-10.2V5Z"/><path class="nav-pulse" d="M7 12h2.5l1.8-4.2 2.1 7 1.5-3.6H17" fill="none"/>',
+  stats: '<rect class="nav-bar" x="3" y="10" width="4" height="10" rx="1.8"/><rect class="nav-bar" x="10" y="3.5" width="4" height="16.5" rx="1.8"/><rect class="nav-bar" x="17" y="7" width="4" height="13" rx="1.8"/>',
+  gear: '<path class="nav-cog" fill-rule="evenodd" d="M10 2.5h4l.8 2.3 1.9 1.1 2.4-.5 2 3.5-1.6 1.8v2.6l1.6 1.8-2 3.5-2.4-.5-1.9 1.1-.8 2.3h-4l-.8-2.3-1.9-1.1-2.4.5-2-3.5 1.6-1.8v-2.6L2.9 8.9l2-3.5 2.4.5 1.9-1.1ZM15.5 12a3.5 3.5 0 1 0-7 0 3.5 3.5 0 1 0 7 0Z"/>'
 };
 function tabSvg(k, filled) {
-  var item = HNC_TAB_SVGS[k] || HNC_TAB_SVGS.dev;
-  return '<svg class="tab-ic' + (filled ? ' is-fill' : '') + '" width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (filled ? item.fill : item.out) + '</svg>';
+  return '<svg class="tab-ic' + (filled ? ' is-fill' : '') + '" width="23" height="23" viewBox="0 0 24 24" fill="' + (filled ? 'currentColor' : 'none') + '" fill-opacity=".18" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (HNC_TAB_SVGS[k] || HNC_TAB_SVGS.dev) + '</svg>';
 }
 
 /* 实时 0..4 格 5G / Wi-Fi 信号阶梯矢量图标 */
@@ -1167,20 +1151,20 @@ function offloadRisk() {
 }
 
 /* ═════════════════════ 数据加载 ═════════════════════ */
-/* HNC v5.36.0 Apple SF Symbols / Lucide Duotone Vector SVG System (Zero Bitmap · Zero Phone Emoji) */
+/* 设备类型。平板横置，电视双脚，电脑带底座，窄屏下也能区分。 */
 var HNC_DEV_SVGS = {
-  phone: '<rect x="6" y="2.5" width="12" height="19" rx="3" fill="currentColor" fill-opacity=".14"/><rect x="6" y="2.5" width="12" height="19" rx="3"/><path d="M10.5 5.5h3"/><path d="M10 18.5h4"/>',
-  tablet: '<rect x="4" y="2.5" width="16" height="19" rx="2.8" fill="currentColor" fill-opacity=".14"/><rect x="4" y="2.5" width="16" height="19" rx="2.8"/><circle cx="12" cy="5.2" r=".75" fill="currentColor" stroke="none"/><path d="M9.5 18.5h5"/>',
-  pc: '<path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5V16H4V5.5Z" fill="currentColor" fill-opacity=".14"/><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5V16H4V5.5Z"/><path d="M2 16h20l-1.2 2.4a1.5 1.5 0 0 1-1.34.83H4.54a1.5 1.5 0 0 1-1.34-.83L2 16Z"/><path d="M10 16h4"/>',
-  tv: '<rect x="2.5" y="4" width="19" height="12.5" rx="2.2" fill="currentColor" fill-opacity=".14"/><rect x="2.5" y="4" width="19" height="12.5" rx="2.2"/><path d="M8 20h8"/><path d="M12 16.5V20"/>',
-  console: '<path d="M6.2 6h11.6a4.2 4.2 0 0 1 4.12 5.02l-.96 4.8a3.2 3.2 0 0 1-5.6 1.42L13.8 15.3h-3.6l-1.56 1.94a3.2 3.2 0 0 1-5.6-1.42l-.96-4.8A4.2 4.2 0 0 1 6.2 6Z" fill="currentColor" fill-opacity=".14"/><path d="M6.2 6h11.6a4.2 4.2 0 0 1 4.12 5.02l-.96 4.8a3.2 3.2 0 0 1-5.6 1.42L13.8 15.3h-3.6l-1.56 1.94a3.2 3.2 0 0 1-5.6-1.42l-.96-4.8A4.2 4.2 0 0 1 6.2 6Z"/><path d="M6.5 11h3M8 9.5v3"/><circle cx="15.5" cy="10" r=".85" fill="currentColor" stroke="none"/><circle cx="17.5" cy="12" r=".85" fill="currentColor" stroke="none"/>',
-  iot: '<rect x="6" y="3" width="12" height="18" rx="5" fill="currentColor" fill-opacity=".14"/><rect x="6" y="3" width="12" height="18" rx="5"/><circle cx="12" cy="8.5" r="2"/><path d="M9.5 15.5a3.5 3.5 0 0 1 5 0"/><circle cx="12" cy="17.5" r=".75" fill="currentColor" stroke="none"/>',
-  watch: '<rect x="6.5" y="6" width="11" height="12" rx="3.2" fill="currentColor" fill-opacity=".14"/><path d="M9 6 9.8 2.5h4.4L15 6"/><path d="m9 18 .8 3.5h4.4L15 18"/><rect x="6.5" y="6" width="11" height="12" rx="3.2"/><path d="M17.5 10v2"/><path d="M12 9.5V12l1.8 1.2"/>',
-  router: '<rect x="3" y="13.5" width="18" height="6.5" rx="2.2" fill="currentColor" fill-opacity=".14"/><rect x="3" y="13.5" width="18" height="6.5" rx="2.2"/><path d="M7.5 13.5 6 6.5"/><path d="M16.5 13.5 18 6.5"/><path d="M9.5 8.5a3.8 3.8 0 0 1 5 0"/><circle cx="7.5" cy="16.8" r=".85" fill="currentColor" stroke="none"/><circle cx="11" cy="16.8" r=".85" fill="currentColor" stroke="none"/><path d="M15 16.8h2.5"/>'
+  phone: '<rect x="5.7" y="2.2" width="12.6" height="19.6" rx="3.3"/><path d="M11 5h2m-2.7 13.9h3.4"/>',
+  tablet: '<rect x="2" y="4.2" width="20" height="15.6" rx="2.8"/><path d="M9.6 16.8h4.8"/>',
+  pc: '<path d="M4 16V6.5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2V16M2 16h20l-1.1 2.3A2 2 0 0 1 19 19.5H5a2 2 0 0 1-1.9-1.2Z"/>',
+  tv: '<rect x="2" y="4" width="20" height="13.5" rx="2.3"/><path d="m7.2 17.5-2.3 2.7m11.9-2.7 2.3 2.7"/>',
+  console: '<path d="M7.6 5.6h8.8c2.5 0 3.9 1.6 4.4 4l1.3 6A2.9 2.9 0 0 1 17 18l-2.2-2.7H9.2L7 18a2.9 2.9 0 0 1-5.1-2.4l1.3-6c.5-2.4 1.9-4 4.4-4Z"/><path d="M5.9 10.7h3.6M7.7 8.9v3.6m7.6-.8h.1m1.8-2h.1"/>',
+  iot: '<rect x="5.1" y="2.5" width="13.8" height="19" rx="4"/><circle cx="12" cy="14.5" r="3.6"/><path d="M10.8 6.7h2.4"/>',
+  watch: '<rect x="5.5" y="5.5" width="13" height="13" rx="4"/><path d="M8.3 5.5 9 2h6l.7 3.5m-7.4 13L9 22h6l.7-3.5M12 8.8V12l2.1 1.5"/>',
+  router: '<rect x="2.5" y="13" width="19" height="7" rx="2.2"/><path d="M5.5 13 4 4.5M18.5 13 20 4.5M8.4 7a5.5 5.5 0 0 1 7.2 0m-5.1 2.8a2.2 2.2 0 0 1 3 0M6.2 16.5h.1m2.8 0h.1m5.1 0h3.4"/>'
 };
 function devSvg(k, cls) {
   var body = HNC_DEV_SVGS[k] || HNC_DEV_SVGS.router;
-  return '<svg class="dev-svg' + (cls ? ' ' + cls : '') + '" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + body + '</svg>';
+  return '<svg class="dev-svg' + (cls ? ' ' + cls : '') + '" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" fill-opacity=".1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + body + '</svg>';
 }
 
 var HNC_BENTO_SVGS = {

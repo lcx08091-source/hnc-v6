@@ -108,7 +108,7 @@ async function inspect(page, file, width) {
         const d=document.documentElement.dataset;
         return (d.glass || d.style || 'default') === s && d.theme === t;
       },[style,tone],{timeout:4500});
-      assert.deepEqual(await page.locator('#sheet [aria-pressed=true]').evaluateAll(els => els.map(e=>e.dataset.stylePick||e.dataset.themePick)),[style,tone]);
+      assert.deepEqual(await page.locator('#sheet [data-style-pick][aria-pressed=true], #sheet [data-theme-pick][aria-pressed=true]').evaluateAll(els => els.map(e=>e.dataset.stylePick||e.dataset.themePick)),[style,tone]);
       await fit('#sheet .look-grid button, #sheet .look-modes button',ctx);
       await tap('#sheet [data-close]');
       await page.locator('#sheet.show').waitFor({state:'hidden'});

@@ -487,6 +487,7 @@ function applyMotion() {
     if (sh) { sh.classList.remove('closing', 'is-spring', 'is-dragging'); sh.style.transform = ''; sh.style.opacity = ''; sh.style.transition = ''; }
     if (sc) sc.style.opacity = '';
   }
+  if (typeof navSync === 'function' && typeof NAV_T !== 'undefined') navSync();
 }
 S.glassMode = LS.get('hnc6.glass_mode', 'liquid') === 'frosted' ? 'frosted' : 'liquid';
 function currentGlassAttr() {
@@ -518,11 +519,37 @@ function lgVariantDesc(v) {
   }
   return LG_VARIANTS[0].desc;
 }
+// 用户选色只影响界面强调色，读数、错误和安全状态仍使用原本的语义色。
+// 根据当前明暗模式为控件派生可读色。保留用户选取的原始值，切换模式可逆。
+var lookAccent = LS.get('hnc6.accent', '');
+if (!/^#[0-9a-f]{6}$/i.test(lookAccent)) lookAccent = '';
+function applyLookAccent() {
+  var root = document.documentElement;
+  if (!lookAccent) {
+    root.style.removeProperty('--ink-brand');
+    root.removeAttribute('data-accent');
+    return;
+  }
+  var dark = root.getAttribute('data-theme') === 'dark';
+  var rgb = lookAccent.slice(1).match(/../g).map(function (s) { return parseInt(s, 16); });
+  function linear(n) {
+    var v = n / 255;
+    return v <= .04045 ? v / 12.92 : Math.pow((v + .055) / 1.055, 2.4);
+  }
+  for (var i = 0; i < 24; i++) {
+    var lum = .2126 * linear(rgb[0]) + .7152 * linear(rgb[1]) + .0722 * linear(rgb[2]);
+    if (dark ? lum >= .49 : lum <= .124) break;
+    rgb = rgb.map(function (v) { return Math.round(v * .92 + (dark ? 20.4 : 0)); });
+  }
+  root.style.setProperty('--ink-brand', 'rgb(' + rgb.join(',') + ')');
+  root.setAttribute('data-accent', 'custom');
+}
 function applyTheme() {
   var r = document.documentElement, ga = currentGlassAttr();
   var tMode = (S.theme === 'light' || S.theme === 'dark') ? S.theme : 'auto';
   r.setAttribute('data-theme', resolveEffectiveTheme(tMode));
   r.setAttribute('data-theme-mode', tMode);
+  if (typeof applyLookAccent === 'function') applyLookAccent();
   r.setAttribute('data-lg-variant', typeof normLgVariant === 'function' ? normLgVariant(S.lgVariant) : 'pure');
   if (S.style === 'liquid') r.setAttribute('data-style', 'apple');
   else if (S.style === 'cyber') r.setAttribute('data-style', 'cyber');
@@ -861,8 +888,11 @@ function navSync() {
   if (ht.textContent !== curTitle) ht.textContent = curTitle;
   var pg = document.getElementById('p-' + S.page), y = pg ? pg.scrollTop : 0, isAp = apple(), tOn = fxOn('title'), on = isAp && tOn;
   document.documentElement.classList.toggle('fx-notitle', isAp && !tOn);
-  var lt = on ? clamp((y - 2) / 24, 0, 1) : 1, st = on ? clamp((y - 30) / 14, 0, 1) : 1, hp = on ? clamp((y - 4) / 26, 0, 1) : 1;
-  var hs = clamp((y - (on ? 56 : 8)) / 20, 0, 1), sp = clamp(y / 72, 0, 1);
+  var travel = clamp(y / 72, 0, 1);
+  var smooth = on && (typeof motionOn !== 'function' || motionOn()) && !(typeof PERF !== 'undefined' && PERF.low);
+  var st = !on ? 1 : smooth ? travel * travel * (3 - 2 * travel) : (y >= 48 ? 1 : 0);
+  var lt = on ? clamp((y - 2) / 24, 0, 1) : 1, hp = on ? clamp((y - 4) / 26, 0, 1) : 1;
+  var hs = clamp((y - (on ? 56 : 8)) / 20, 0, 1), sp = travel;
   var ltS = lt.toFixed(3), stS = st.toFixed(3), hpS = hp.toFixed(3), hsS = hs.toFixed(3), spS = sp.toFixed(3);
   var nk = (S.page || '') + '|' + (on ? 1 : 0) + '|' + ltS + '|' + stS + '|' + hpS + '|' + hsS + '|' + spS;
   if (hdr._navKey === nk && (!pg || pg._ltVal === ltS)) return;

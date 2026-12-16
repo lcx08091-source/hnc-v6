@@ -61,6 +61,7 @@ async function check(page,html) {
     if(last.params.mac)assert.equal(last.params.mac,mac);
     return last.params;
   };
+  await tap(dev.locator('[data-seg="dev-tab"] [data-v="limit"]'));
   const wl=dev.locator('[data-cc-tog="wl"]');
   await action('partial',wl,/配置已保存.*仅部分/,'warn','device_whitelist_set');
   assert.equal(await page.evaluate(()=>devBy(targetMac).wl),true);
@@ -70,6 +71,7 @@ async function check(page,html) {
   await action('rejected',wl,/配置未保存/,'err','device_whitelist_set');
   assert(!(await wl.evaluate(e=>e.classList.contains('on'))));
   console.log('PASS 设备白名单部分同步、撤销回读和保存拒绝');
+  await tap(dev.locator('[data-seg="dev-tab"] [data-v="conn"]'));
   const enc=dev.locator('[data-seg="encdns-dev"]');
   await action('partial',enc.locator('[data-v="strict"]'),/配置已保存.*仅部分/,'warn','encdns_set');
   assert.match(await dev.innerText(),/防火墙待同步/);
