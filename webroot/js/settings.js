@@ -882,7 +882,7 @@ function setDualTempStats(lv, rs) {
       cls: effC >= 45 ? 'bad' : (effC >= 42 ? 'warn' : 'ok')
     };
   }
-  return { hasTemp: false, shortText: '正常', label: '待采样', sub: '温控传感器按需低功耗采样', cls: '' };
+  return { hasTemp: false, shortText: '待采样', label: '待采样', sub: '温控传感器按需低功耗采样', cls: '' };
 }
 function setVaultRowsHtml() {
   var vSha = SET_VAULT.lastSha || (window.V6 && V6.vault && V6.vault.last_sha256) || '';

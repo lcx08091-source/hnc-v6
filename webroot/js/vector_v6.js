@@ -2126,13 +2126,17 @@ function v6RefreshDevicesBannerDom() {
 }
 
 /* 设置页折叠行内部简洁面板（嵌入标准 scard('scard-v6')） */
+function v6SettingsPrivacyLabel() {
+  var lg = V6.lg;
+  if (lg.readErr) return '读取失败';
+  return !lg.loadedAt && !lg.events.length ? '待确认' : lg.events.length + ' 条';
+}
 function v6SettingsBodyHtml() {
-  var lgHits = V6.lg.readErr || (!V6.lg.loadedAt && !V6.lg.events.length) ? '—' : V6.lg.events.length;
   var hsConn = v6HotspotFlowCount();
   var hostConn = v6HostFlowCount();
   return '<div class="row">' +
       '<span class="tx"><div class="t">智能护航与本机守护中心</div>' +
-      '<div class="s">集中管理网速护航、本机应用联网防火墙与隐私安检记录（当前 ' + lgHits + ' 条）</div></span>' +
+      '<div class="s">集中管理网速护航、本机应用联网防火墙与隐私安检记录（当前 ' + v6SettingsPrivacyLabel() + '）</div></span>' +
       '<button type="button" class="v6-mini-btn pri press" data-v6-act="go-vector">打开护航页</button>' +
     '</div>' +
     '<div class="row">' +

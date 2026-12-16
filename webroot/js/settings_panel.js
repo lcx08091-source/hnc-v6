@@ -141,6 +141,12 @@ var openHotspotPanel = (function () {
   return open;
 })();
 
+function vectorSettingsRows() {
+  if (typeof v6SettingsBodyHtml === 'function') return v6SettingsBodyHtml();
+  return '<div class="row"><span class="tx" role="status">' +
+    (vectorError ? esc(vectorError) : '正在加载智能护航…') + '</span>' +
+    (vectorError ? '<button type="button" class="btn sec" data-act="settings-vector-retry">重新加载护航</button>' : '') + '</div>';
+}
 function renderSettingsPanel(anim1) {
   var c = S.cfg || {}, ac = S.alertCfg || {}, mq = ac.monthly_quota || {}, an = ac.anomaly_traffic || {}, ud = ac.unknown_device || {}, sla = S.sla || {}, rs = S.runStatus || {};
   var guardView = offloadPresentation();
@@ -321,7 +327,8 @@ function renderSettingsPanel(anim1) {
   var basicCards = [
     scard('scard-hs', ['blue', 'wifi'], '热点管理',
       '接口 ' + esc(S.hotspot.iface || '待确认') + ' · ' + (hsAuto ? '开机自启已开' : '手动开启') + ' · 定时',
-      '<span class="badge ' + (S.hotspot.active === false ? 'b-gray' : 'b-ok') + '">' + (S.hotspot.active === false ? '未开启' : '运行中') + '</span>',
+      '<span class="badge ' + (S.hotspot.active === true ? 'b-ok' : 'b-gray') + '">' +
+        (S.hotspot.active === true ? '运行中' : S.hotspot.active === false ? '未开启' : '待确认') + '</span>',
       gMap['热点'] || ''),
     scard('scard-rem', ['indigo', 'globe'], '远程访问与授权',
       remOn ? esc(rUrl || ':8443 监听中') : '配对码 · 访问白名单',
@@ -335,15 +342,15 @@ function renderSettingsPanel(anim1) {
       '<span class="badge ' + (ac.enabled !== false ? 'b-ok' : 'b-gray') + '">' + (ac.enabled !== false ? '已开启' : '已关闭') + '</span>',
       gMap['告警'] || '')
   ];
-  var v6LgHits = num(window.V6 && V6.lg && V6.lg.total_hits);
-  var v6TempS = tempSt.hasTemp ? tempSt.shortText : '正常';
+  var privacy = typeof v6SettingsPrivacyLabel === 'function' ? v6SettingsPrivacyLabel() : '待确认';
+  var v6TempS = tempSt.hasTemp ? tempSt.shortText : tempSt.label;
   var advCards = [
     scard('scard-v6', ['blue', 'vector'], '智能护航',
-      '游戏通话优先 · 本机管控 · 温控保护（' + esc(v6TempS) + '）· 隐私安检（' + v6LgHits + ' 条）',
+      '游戏通话优先 · 本机管控 · 温控保护（' + esc(v6TempS) + '）· 隐私安检（<span data-vector-privacy>' + privacy + '</span>）',
       '',
-      typeof v6SettingsBodyHtml === 'function' ? v6SettingsBodyHtml() : ''),
+      vectorSettingsRows()),
     scard('scard-dpi', ['purple', 'search'], '应用识别与 DNS',
-      (cfgIssue ? 'QUIC 状态待核验 · ' : c.quic_block === true ? 'QUIC 回落已开 · ' : '') + '加密 DNS（' + (ENC_T[(S.encdns && S.encdns.policy) || 'off'] || '关闭') + '）· ' + (S.fgcmp && S.fgcmp.engine === 'classic' ? '前台灵敏实时' : '前台智能防抖') + ' · 应用识别学习',
+      (cfgIssue ? 'QUIC 状态待核验 · ' : c.quic_block === true ? 'QUIC 回落已开 · ' : '') + '加密 DNS（' + (S.encdns && ENC_T[S.encdns.policy] || '待确认') + '）· ' + (S.fgcmp && S.fgcmp.engine === 'classic' ? '前台灵敏实时' : S.fgcmp && S.fgcmp.engine === 'hmm' ? '前台智能防抖' : '前台判断模式') + ' · 应用识别学习',
       '',
       gMap['应用识别'] || ''),
     scard('scard-qos', ['cyan', 'layers'], '带宽与队列',
@@ -2592,7 +2599,7 @@ setVaultBindGlobalDelegate();
 window.DPV_STATE = DPV_STATE;
 window.dpvLoadSilent = dpvLoadSilent;
 window.HNCSettingsPanel = {
-  openHotspot: openHotspotPanel, render: renderSettingsPanel, loadSelfcheck: loadSelfcheck,
+  vectorRows: vectorSettingsRows, openHotspot: openHotspotPanel, render: renderSettingsPanel, loadSelfcheck: loadSelfcheck,
   scSheet: scSheet, scRun: scRun, scExport: scExport, compatExport: compatExport,
   recStart: recStart, recStop: recStop, showModuleUpdate: showModuleUpdate, showChangelog: showChangelog
 };

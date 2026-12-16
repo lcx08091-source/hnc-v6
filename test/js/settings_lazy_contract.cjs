@@ -261,16 +261,89 @@ async function hotspotShortcut(page, root, call) {
   } finally { release(); }
 }
 
+// 护航与设置可按任意顺序到达。挂起真实脚本，再注入一次 503。
+async function vectorInSettings(page, root, call) {
+  const origin = 'http://settings.invalid', issues = [];
+  const vector = '/js/vector_v6.js', attempts = [];
+  let fail, resume;
+  const first = new Promise(done => { fail = done; });
+  const second = new Promise(done => { resume = done; });
+  page.setDefaultTimeout(8000);
+  page.on('pageerror', e => issues.push(e.message));
+  await page.route('**/*', async route => {
+    const u = new URL(route.request().url()), f = u.pathname;
+    if (u.origin !== origin) { issues.push(u.origin); return route.abort(); }
+    if (f.startsWith('/api/')) {
+      if (route.request().resourceType() === 'eventsource') return route.fulfill({contentType:'text/event-stream',body:': fixture\n\n'});
+      if (f === '/api/live') return route.fulfill({json:{hotspot_active:false,online:0,total:0,rx_bps:0,tx_bps:0}});
+      if (f === '/api/devices') return route.fulfill({json:{devices:[],devices_available:true,rules_available:true,hotspot_active:false}});
+      return route.fulfill({json:{}});
+    }
+    if (f !== '/' && !/^\/(css\/|js\/|hyalite\.js)/.test(f)) return route.abort();
+    if (f === vector) {
+      if (attempts.push(u.search) === 1) { await first; return route.fulfill({status:503}); }
+      await second;
+    }
+    const asset = await call(f + u.search, {root});
+    return route.fulfill({body:Buffer.from(asset.body, 'base64'), status:asset.code, contentType:asset.mime});
+  });
+
+  const card = page.locator('#p-settings [data-foldkey="scard-v6"]');
+  const query = page.locator('#set-q');
+  try {
+    const loading = page.waitForRequest(req => new URL(req.url()).pathname === vector);
+    await page.goto(origin + '/', {waitUntil:'domcontentloaded'});
+    await loading;
+    await page.locator('#tabs [data-tab="settings"]').tap();
+    await page.locator('#p-settings [data-seg="set-lv"] [data-v="adv"]').tap();
+    const other = page.locator('#p-settings [data-foldkey="scard-dpi"]');
+    await other.locator('[data-key="scard-dpi"]').tap();
+    assert.match(await other.locator('.scard-h small').innerText(), /加密 DNS（待确认）/);
+    await card.locator('[data-key="scard-v6"]').tap();
+    assert.match(await card.innerText(), /正在加载/, '护航脚本挂起时，已展开的设置卡必须有反馈');
+    assert.match(await card.innerText(), /隐私安检（待确认）/, '尚未取得安检记录时不能显示零条');
+    fail();
+    const retry = card.getByRole('button', {name:/重新加载|重试/});
+    await retry.waitFor();
+    assert.match(await card.innerText(), /失败|错误/);
+    await retry.tap();
+    await card.getByText(/正在加载/).waitFor();
+    // 搜索仅存在于脚本返回后的条目，加载成功后应重新匹配，并保留输入框本身。
+    await query.fill('管理连接');
+    await card.waitFor({state:'hidden'});
+    const input = await query.elementHandle();
+    resume();
+    await card.getByRole('button', {name:'管理连接'}).waitFor();
+    assert(await input.evaluate(el => el.isConnected && document.activeElement === el));
+    assert.equal(await query.inputValue(), '管理连接');
+    await query.fill('');
+    await card.getByRole('button', {name:'恢复备份'}).waitFor();
+    for (const panel of [card, other]) assert(await panel.evaluate(el => el.classList.contains('open')));
+    assert.equal(await page.locator('#p-settings [data-lv-sec="basic"]').isVisible(), false);
+    assert.equal(attempts.length, 2);
+    assert.deepEqual(issues, []);
+    console.log('通过 · 护航预热挂起、设置内重试、搜索重新匹配、输入焦点与进阶展开状态保留');
+  } finally { fail(); resume(); }
+}
+
 async function localEntry(page, root) {
   // 直接使用未重写的索引及相对路径，检查管理器入口的脚本顺序，不模拟 file: 权限或 KSU。
   const origin = 'http://bundled.invalid';
   const issues = [];
+  let active = null;
   page.setDefaultTimeout(8000);
   page.on('pageerror', e => issues.push(e.message));
   await page.route('**/*', r => {
     const url = new URL(r.request().url()), f = url.pathname;
     if (url.origin !== origin) { issues.push(url.origin); return r.abort(); }
     if (r.request().resourceType() === 'eventsource') return eventFixture(r);
+    if (f === '/api/config') return r.fulfill({json:{remote_enabled:false, hotspot_autostart:false,
+      whitelist_mode:false, global_shaper_enabled:false}});
+    if (f === '/api/live' || f === '/api/devices') {
+      const data = {...apiFixture(f), hotspot_active:active};
+      if (f === '/api/live' && active === true) data.thermo = {temp_c:36.5};
+      return r.fulfill({json:data});
+    }
     if (f.startsWith('/api/')) return r.fulfill({json:apiFixture(f)});
     if (!/^\/(index\.html|hyalite\.js|js\/[\w.-]+\.js|css\/[\w.-]+\.css)$/.test(f)) return r.abort();
     return r.fulfill({path:path.join(root,f)});
@@ -293,6 +366,20 @@ async function localEntry(page, root) {
   assert.equal(await page.locator('script[data-hnc-src]').count(),0);
   await page.waitForFunction(() => window.__hnc6.S.booted);
   await page.evaluate(() => window.__hnc6.go('settings'));
+  // 配置可读不等于已有热点和温控回读，重连后须展示实际状态。
+  const summary = () => page.evaluate(() => {
+    const badge = document.querySelector('#p-settings [data-key="scard-hs"] .badge');
+    const sub = document.querySelector('#p-settings [data-key="scard-v6"] small').textContent;
+    return [badge.textContent, badge.classList.contains('b-ok'), sub.match(/温控保护（([^）]+)）/)[1]];
+  });
+  assert.deepEqual(await summary(), ['待确认', false, '待采样']);
+  active = true;
+  await page.evaluate(() => window.__hnc6.boot(true));
+  assert.deepEqual(await summary(), ['运行中', true, '36.5°C']);
+  active = false;
+  await page.evaluate(() => window.__hnc6.boot(true));
+  assert.deepEqual(await summary(), ['未开启', false, '待采样']);
+  console.log('通过 · 设置摘要区分热点未知、开启与关闭，温度缺测和恢复均按回读显示');
   await page.locator('#p-settings [data-seg="set-lv"] [data-v="diag"]').tap();
   await page.locator('#v6-nav-btn').tap();
   await page.waitForFunction(() => window.HNCVectorV6.V6.subtab === 'privacy');
@@ -475,6 +562,8 @@ const verify = async (page, _html, call, newMobilePage, finishGo) => {
   try { await hotspotShortcut(shortcut, root, call); } finally { await shortcut.close(); }
   const optional = await newMobilePage();
   try { await optionalAssets(optional, root, call); } finally { await optional.close(); }
+  const vector = await newMobilePage();
+  try { await vectorInSettings(vector, root, call); } finally { await vector.close(); }
   // 依赖 Go 的页面已关闭。先验证测试进程正常退出，本地入口不再占用其 90 秒预算。
   await finishGo();
   const bundled = await newMobilePage();

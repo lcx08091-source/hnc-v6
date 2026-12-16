@@ -5,7 +5,9 @@
 var ORDER = ['devices', 'apps', 'vector', 'stats', 'settings'];
 var vectorPlaceholder = document.querySelector('script[data-hnc-src^="js/vector_v6.js?"]');
 var vectorLoad = null, vectorAttempts = 0, vectorError = '', vectorReady = !vectorPlaceholder;
+var refreshVectorSettings;
 function renderVectorPending() {
+  if (refreshVectorSettings) refreshVectorSettings();
   if (S.page !== 'vector' || hncControlBlocked()) return;
   $('#p-vector').innerHTML = '<div class="wrap" data-vector-placeholder><div class="note" role="status">' +
     (vectorError ? esc(vectorError) : '正在加载智能护航…') + '</div>' +
@@ -33,6 +35,7 @@ function ensureVectorScript() {
     }
     if (S.booted) v6BootInit();
     if (S.page === 'devices') v6RefreshDevicesBannerDom();
+    if (refreshVectorSettings) refreshVectorSettings();
     // 预热可能在切页后、延迟的 onEnter 之前完成。只从加载任务本身挂载一次。
     if (S.page === 'vector' && !hncControlBlocked()) {
       clearTimeout(enterT);
@@ -1879,6 +1882,7 @@ document.addEventListener('click', function (e) {
       break;
     case 'fold': var key = a.getAttribute('data-key'), selKey = (window.CSS && CSS.escape) ? CSS.escape(key) : String(key || '').replace(/["\\]/g, '\\$&'), fw = a.closest('[data-foldkey="' + selKey + '"]') || document.getElementById(key); var opened = foldToggle(fw, key);
       if (key === 'gops') a.setAttribute('aria-expanded', String(opened));
+      if (opened && key === 'scard-v6' && !vectorReady && !vectorError) ensureVectorScript();
       if (opened && key === 'scard-dpv' && typeof dpvLoadSilent === 'function' && (!DPV_STATE.lastData || !DPV_STATE.lastData.sampled_ok)) dpvLoadSilent();
       if (opened && (key === 'logs' || key === 'scard-diag') && S.open.logs) loadLog();
       if (opened && (key === 'tokens' || key === 'scard-rem') && S.open.tokens) loadTokens();
@@ -2052,6 +2056,7 @@ document.addEventListener('click', function (e) {
     case 'hs-start': busyWhile(a, hsStart()); break;
     case 'hs-stop': confirmSheet('关闭热点？', '已连接的设备会立即断开。', '关闭').then(function (ok) { if (ok) busyWhile(a, hsStart(true)); }); break;
     case 'iface-save': busyWhile(a, hsSaveIface()); break;
+    case 'settings-vector-retry': ensureVectorScript(); break;
     case 'cfg-retry': retrySettingsRead(a, false); break;
     case 'alert-retry': retrySettingsRead(a, true); break;
     case 'ud-save':
@@ -3067,6 +3072,15 @@ function showRollbackBanner(rb) {
   }
 
   /* ── 6. 增强设置页：顶部实时搜索过滤框 (#set-q)，跨 12 张折叠卡片秒搜 ── */
+  // HTTP 下两段脚本独立加载。只替换护航行，避免中断其他卡片中的输入或重复发出读取请求。
+  refreshVectorSettings = function () {
+    var card = $('#p-settings [data-foldkey="scard-v6"]');
+    if (!card || !window.HNCSettingsPanel || hncControlBlocked()) return;
+    var rows = $('.scard-rows', card), privacy = $('[data-vector-privacy]', card);
+    if (rows) rows.innerHTML = HNCSettingsPanel.vectorRows();
+    if (privacy && typeof v6SettingsPrivacyLabel === 'function') privacy.textContent = v6SettingsPrivacyLabel();
+    if (S.setQ) applySetSearch();
+  };
   function applySetSearch() {
     var q = (S.setQ || '').trim().toLowerCase();
     var rack = $('#p-settings .tool-rack'), empty = $('#set-empty');
