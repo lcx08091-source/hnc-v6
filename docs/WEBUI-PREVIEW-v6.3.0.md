@@ -1,8 +1,29 @@
-# HNC WebUI 交互预览与第二轮联审
+# HNC WebUI 交互预览与联审记录
 
 本轮基于 `77bb96eb`（v6.3.0-alpha.1），在 `codex/webui-preview-630` 验证设计。预览采用真实 WebUI 模板和独立演示数据。版本号、更新源和稳定版均未变更。HTML 可以离线打开，不控制手机，也不能用来测试真的系统通知。
 
-## 第二版交互预览
+## 第三版交互预览与复核
+
+从第二版 `d553d79c` 继续。`0bcc50a5` 包含最终网页和设备、动效测试，`e458bcea` 补充主题回归。两个提交中的 `webroot` 与 `tools/ui_mock` 完全相同。`HNC-WebUI-3.html` 是本轮交互稿，SHA-256 为 `ee49afd36e51d84cb87d7383b9d592ac44a9006c07385ea926654329aa78bd0d`。解压源码包后重新构建，仅两处构建时间不同。
+
+| 操作 | 本轮改动与复核发现 | 复验入口 |
+|---|---|---|
+| 玻璃主题上下滑动 | 前 72 个 CSS 像素按滚动位置收起品牌，信号向左移，页面标题错峰出现。修复短滑到 56 像素时演示标识与标题叠字、半途调整低配或减少动态效果后位置停留。 | `nav_motion.cjs`、`header_layout.cjs` |
+| 切换页面和展开设置 | 重绘 5 个导航 SVG 和 8 种设备图标。导航选中动效只播一次。设置详情共用行距、对齐和分隔线，二级弹层共用标题、动作与危险提示样式。 | `dashboard.cjs`、`layout621.cjs` |
+| 设置 → 主题外观 | 除四种主题和明暗模式，还可选强调色、输入色号、调五档玻璃浓度、导入或移除壁纸。颜色保存在当前浏览器，按明暗调整显示对比度，「随主题」移除覆盖。兼容旧的连续浓度值并保留原值。修复暗色选中栏残留蓝色和方角、收起时因丢失布局标识跳动 39 像素。 | `appearance.cjs`、`nav_motion.cjs` |
+| 展开设备 | 分为网络控制、应用与配额、连接详情。双向快捷档显示成对数值。修复停在限速页还拉取连接、进入连接页反而显示旧值的问题。IP 和 MAC 可在连接详情核对。 | `device_tabs.cjs`、`filter_ui.cjs` |
+| 延迟、抖动与丢包 | 移除未设置时写死的「测试用」。折叠时显示设置值或待刷新，展开后标明预览限制或实际联网影响。提交、清除和错误反馈沿用原有接口。 | `device_flow.cjs`、`netem_contract.cjs` |
+
+### 验证结果
+
+- Linux x86_64，Node 24.22.3、Playwright 1.62.1、Chromium 156.0.8078.79、Go 1.27.5。从 `0bcc50a5` 归档执行 Chromium 与 Go 联动，16 组全部通过。Go 测试处理函数使用临时配置与模拟系统回执。设备交互 39 项通过。压缩副本默认 HTTP 页面脚本为 682001 字节，预算 700000 字节。压缩后的设置懒加载、断线重连、超时、重试和旧脚本迟到均通过。
+- 顶栏静态检查覆盖 18 种宽度，动效在 320 和 390 像素下实测液态、磨砂、关闭动效和系统减少动态效果。离线无存储环境可启动、查看系统通知设置和切换主题。文件管理器临时浏览可能无法持久保存自定义外观。
+- 首轮 `filter_ui.cjs` 仍在连接页寻找已移到网络控制的白名单，已改为按新页签路径操作，原来对提交、撤销、拒绝和读回的断言保留。主题测试分别核对主题与明暗组，新增的强调色与玻璃档位单独断言。复核发现的短滑、弹层、减少动态效果和隐藏连接读取均在修正前复现，修正后通过。
+- 390 × 764 的绿叶蓝天壁纸样本用深浅模式分别测量。最初采样方式误收了文字本身和已淡出的品牌。修正后保留原布局、隐藏速率文字再读取背景，跳过已透明的目标。设备名称、地址、上下行读数等所采各组文字与背景对比度第 5 百分位最低约 5.04 比 1。只用于该场景对照，无法推定所有自选壁纸。
+- 预检和版本一致性检查均无失败，各有 4、2 条警告，涉及源码树未含构建产物、历史热修复文本及构建时替换的文档占位符。此次未重跑 Go 全量竞态测试，未构建或发布 Android 安装包。
+- 待真机核对管理器 WebView 安全区、文件选择器与持久化能力，检查低配设备帧率、键盘遮挡和大字体，再按下方指南单独核对真实通知投递与网络效果。
+
+## 第二版交互预览（历史）
 
 从 `a14d30ef` 继续改进。页面与交互在 `d5bce8ca` 调整，`6f6308e0` 修复设置页壁纸模式的样式覆盖并补充验证。沿用 v6.3.0-alpha.1 的数据契约。
 
@@ -52,6 +73,10 @@
 node tools/ui_mock/build.js /tmp/HNC-WebUI.html
 node test/js/dashboard.cjs /tmp/HNC-WebUI.html
 node test/js/header_layout.cjs /tmp/HNC-WebUI.html
+node test/js/nav_motion.cjs /tmp/HNC-WebUI.html
+node test/js/appearance.cjs /tmp/HNC-WebUI.html
+node test/js/device_tabs.cjs /tmp/HNC-WebUI.html
+node test/js/filter_ui.cjs /tmp/HNC-WebUI.html
 node test/js/layout621.cjs .
 node test/js/hnc_fixes_ui.js .
 node test/js/device_flow.cjs /tmp/HNC-WebUI.html
@@ -59,6 +84,8 @@ node test/js/express_roster.cjs
 node test/js/power_poll.js
 node test/js/radio_signal.cjs
 sh test/unit/test_webui_v6.sh
+node test/js/v530_frontend.js . nav_solid
+sh test/unit/test_v530_frontend.sh
 sh bin/ci_preflight.sh
 sh bin/version_consistency_check.sh
 python3 -Bu test/js/run_contracts.py --ref HEAD --out "$(mktemp -d)"
