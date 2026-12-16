@@ -709,7 +709,8 @@ async function check(page, preview) {
   assert.equal(await field('down').inputValue(), '1.125');
   assert.equal(await field('up').inputValue(), '0.25');
   await refresh({ devices: [observed], rules_available: true, devices_available: true });
-  assert.match(await page.locator('#fresh').innerText(), /已更新/);
+  assert.match(await page.locator('#fresh').innerText(), /^(刚刚|\d+ 秒前)更新 · 均衡模式$/);
+  assert.equal(await page.locator('#fresh.stale, #fresh.err').count(), 0);
   assert.equal(await page.locator('#h-on').innerText(), '1');
   assert.equal(await page.locator('#h-dn').innerText(), '0.00');
   assert.equal(await card(0).locator('.dev-rate .d').textContent(), '↓ 2.00 MB/s');

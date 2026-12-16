@@ -88,6 +88,10 @@ async function inspect(page, file, width) {
     });
     await page.locator('#wp-file').setInputFiles({name:'contrast.png',mimeType:'image/png',buffer:Buffer.from(png,'base64')});
     await page.waitForFunction(()=>S.wpId==='custom' && document.documentElement.dataset.wpReady==='1',null,{timeout:8000});
+    for (const selector of ['.set-top-meta', '.set-lv-hd']) {
+      const radius = await page.locator('#p-settings '+selector).first().evaluate(el=>parseFloat(getComputedStyle(el).borderTopLeftRadius));
+      assert.ok(radius > 0,'壁纸模式下设置分组的圆角消失 '+selector);
+    }
     await tap('#tabs [data-tab=devices]');
     await home();
     assert.equal(await page.locator('.net-overview .net-label').evaluateAll(ns=>new Set(ns.map(n=>getComputedStyle(n).color)).size),2);
