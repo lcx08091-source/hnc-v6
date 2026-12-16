@@ -4346,10 +4346,9 @@ html.has-wallpaper:not([data-style="cyber"]) .hbtn{
   --border: var(--stroke);
 }
 
-/* 窄屏与宿主内嵌预览顶栏防拥挤排布：区分 3 列玻璃 Hero 与 5 列分割线 Hero */
+/* 窄屏有信号时给顶栏操作留出空间。预览单独保留演示标识。 */
 @media (max-width: 460px) {
   .header #sig-pill:not([hidden]) + #mode-pill { display: none !important; }
-
 }
 
 /* ───────────────────────────────────────────────────────────────────────────

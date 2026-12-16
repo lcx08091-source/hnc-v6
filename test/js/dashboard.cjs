@@ -1,0 +1,120 @@
+// node test/js/dashboard.cjs [preview.html]
+// 拦截预览页的全部请求，验证四种外观、触控入口和速率缺样。真实 HTTP 契约另测。
+'use strict';
+const {chromium} = require('playwright');
+const {execFileSync} = require('node:child_process');
+const assert = require('node:assert/strict');
+const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+const pausePreview = require('./preview_idle.cjs');
+
+async function inspect(page, file, width) {
+  const errors = [], url = 'http://hnc.invalid/';
+  page.on('pageerror', e => errors.push(e.message));
+  await page.route('**/*', r => {
+    if (r.request().url() === url) return r.fulfill({path:file, contentType:'text/html;charset=utf-8'});
+    errors.push(r.request().url());
+    return r.abort();
+  });
+  await page.goto(url);
+  await pausePreview(page, 'signal');
+  const tap = sel => page.locator(sel).tap({timeout:5000});
+  const close = async () => {
+    await page.evaluate(() => closeSheet(0));
+    await page.locator('#sheet.show').waitFor({state:'hidden'});
+  };
+  const home = '#p-devices [data-tool=';
+  const tools = ['radio','notify','hotspot','look'];
+  const styles = ['liquid','frosted','default','cyber'];
+  const rack = tab => page.locator('#p-'+tab+' .tool-rack button:visible').evaluateAll(nodes=>nodes.map(n=>n.dataset.tool));
+  assert.deepEqual(await rack('devices'),tools);
+  for (const style of styles) {
+    await tap(home+'look]');
+    for (const tone of ['dark','light']) {
+      await tap('#sheet [data-style-pick='+style+']');
+      await tap('#sheet [data-theme-pick='+tone+']');
+      await page.waitForFunction(([s,t])=>{
+        const d=document.documentElement.dataset;
+        return (d.glass || d.style || 'default') === s && d.theme === t;
+      },[style,tone],{timeout:4500});
+      assert.deepEqual(await page.locator('#sheet [aria-pressed=true]').evaluateAll(els => els.map(e=>e.dataset.stylePick||e.dataset.themePick)),[style,tone]);
+      const bad = await page.evaluate(()=>{
+        const errors=[];
+        for(const b of document.querySelectorAll('#p-devices [data-tool], #p-devices .net-readout b, #sheet .look-grid button, #sheet .look-modes button')){
+          const r=b.getBoundingClientRect();
+          if(r.left<0 || r.right>innerWidth || b.scrollWidth>b.clientWidth+1 ||
+            (b.matches('button') && (r.height<44 || r.width<44)) || (b.matches('b') && r.width<10)) errors.push(b.outerHTML.slice(0,120));
+        }
+        return errors;
+      });
+      assert.deepEqual(bad,[],JSON.stringify({width,style,tone,bad}));
+    }
+    await tap('#sheet [data-close]');
+    await page.locator('#sheet.show').waitFor({state:'hidden'});
+    for (const [tool,selector] of [['radio','.radio-lock summary'],['hotspot','#hf-read'],['notify','#notify-save']]){
+      await tap(home+tool+']');
+      await page.locator('#sheet.show '+selector).waitFor({timeout:5000});
+      if (tool==='radio') await page.locator(selector+' .badge').waitFor({state:'visible',timeout:3000});
+      if (tool==='radio') assert.match(await page.locator(selector).innerText(),/锁定未开放/);
+      assert.ok(await page.evaluate(()=>{const s=document.querySelector('#sheet');return s.scrollWidth<=s.clientWidth+1;}),style+' '+tool);
+      await close();
+    }
+  }
+  console.log('PASS', width, '四主题深浅模式、双列速率与首屏四个入口');
+  await tap('[aria-controls=gops]');
+  await page.locator('#gops.open').waitFor();
+  await tap('[aria-controls=gops]');
+  assert.equal(await page.locator('#gops').isVisible(),false);
+  await tap('#tabs [data-tab=settings]');
+  await page.locator('#set-q').waitFor();
+  assert.deepEqual(await rack('settings'),tools);
+  for (const [text,key] of [['锁频段','radio'],['锁频点','radio'],['PCI','radio'],['4G','radio'],['免打扰','notify'],['通知栏','notify'],['USB','hotspot'],['赛博','look']]) {
+    await page.fill('#set-q',text);
+    await page.locator('#p-settings .searching [data-tool='+key+']:visible').waitFor({timeout:3000});
+    assert.deepEqual(await rack('settings'),[key]);
+  }
+  await page.fill('#set-q','没有这个设置XYZ');
+  await page.locator('#set-empty:visible').waitFor({timeout:3000});
+  await page.fill('#set-q','');
+  await page.locator('#p-settings .tool-rack:not(.searching) button:visible').first().waitFor();
+  assert.deepEqual(await rack('settings'),tools);
+  await tap('#p-settings [data-tool=notify]');
+  await page.locator('#sheet.show #notify-save').waitFor();
+  await close();
+  await tap('#tabs [data-tab=devices]');
+  await page.locator('#spark').waitFor();
+  const results = await page.evaluate(()=>{
+    function sample(rx,tx,iface,available=true){
+      applyLive({...S.live,hotspot_active:true,rx_bps:rx,tx_bps:tx,hotspot_iface:iface,devices_available:available});
+      S.devicesStale=false;
+      drawSpark(); paintHero(false);
+      return [!!$('#spark .line-rx'),!!$('#spark .line-tx'),$('#h-up').textContent,$('#hero-spark-hud').textContent];
+    }
+    return [sample(20,30,'test0'),sample(21,0,'test0'),sample(22,null,'test0'),sample(23,34,'test0'),
+      sample(24,35,'test0'),sample(25,36,'test1'),sample(0,0,'test1',false)];
+  });
+  assert.deepEqual(results.map(x=>x.slice(0,2)), [[false,false],[true,true],[true,false],[true,false],[true,true],[false,false],[false,false]]);
+  assert.equal(results[1][2],'0.00');
+  assert.equal(results[2][2],'—');
+  assert.match(results[4][3],/5 次采样/);
+  assert.match(results[6][3],/不可用/);
+  assert.deepEqual(errors,[]);
+  console.log('PASS', width, '收起全局操作、关键词与空结果、缺样、真实零值、切换接口时重置历史、未发起外部请求');
+}
+
+(async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dashboard-'));
+  const file=process.argv[2]||path.join(dir,'preview.html');
+  let browser;
+  try {
+    if (!process.argv[2]) execFileSync(process.execPath,[path.resolve(__dirname,'../../tools/ui_mock/build.js'),file]);
+    browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH});
+    for (const width of [320,390]){
+      const page=await browser.newPage({viewport:{width,height:844},isMobile:true,hasTouch:true,locale:'zh-CN',reducedMotion:'reduce'});
+      await inspect(page,file,width);
+      await page.close();
+    }
+  }finally{
+    if(browser)await browser.close();
+    fs.rmSync(dir,{recursive:true,force:true});
+  }
+})().catch(e=>{console.error(e);process.exitCode=1;});

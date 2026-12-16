@@ -389,6 +389,10 @@ cases['control-fields'] = function () {
   S.live = { rx_bps: 0, tx_bps: null };
   rates.paintHero(false);
   assert(els['#h-dn'].textContent === '0.00' && els['#h-up'].textContent === '—', '零流量与不可用必须区分');
+  S.ratesStale = true;
+  rates.paintHero(false);
+  assert(els['#h-dn'].textContent === '—', '切换接口后不得显示上一接口速率');
+  S.ratesStale = false;
   S.devicesStale = true;
   rates.paintHero(true);
   assert(els['#h-dn'].textContent === '—' && !frames.length, '过期数据不得显示速率动画');
@@ -1442,7 +1446,7 @@ cases['app-limits-snapshot'] = async function () {
 };
 
 cases['snapshot-read-order'] = async function () {
-  const S = { devices: [], devLoaded: false, hotspot: {}, spark: [], cfg: {} };
+  const S = { devices: [], devLoaded: false, hotspot: {}, spark: [], sparkTx: [], cfg: {} };
   const requests = [];
   const api = { writeGen: 0, writeInFlight: 0, get: path => new Promise((resolve, reject) => requests.push({ path, resolve, reject })) };
   const h = loadSafe(js('core'), [
@@ -1501,6 +1505,13 @@ cases['snapshot-read-order'] = async function () {
   requests[8].resolve({ ...full, devices: [] });
   await restored;
   assert(!S.devicesStale && !S.rulesStale && !S.devRetryAt && S.devices.length === 0, '可读的空列表应清除缓存');
+  h.applyLive({ ...live, hotspot_iface: 'ap0' });
+  assert(S.spark.length && S.sparkTx.length, '零上行仍是有效采样');
+  h.applyDevices({ ...full, hotspot_iface: 'ap1', devices: [] });
+  assert(!S.spark.length && !S.sparkTx.length, '完整列表先发现切换时清空旧接口速率');
+  h.applyLive({ ...live, hotspot_iface: 'ap1' });
+  assert(S.spark.length === 1 && S.sparkTx.length === 1, '新接口从首个采样开始');
+
   const recent = { live, seq: 5, healthy: true, generated_at: 91 };
   h.applyVectorSyncPayload(recent);
   S.coreSnap.observedAt -= 120000;
@@ -1540,6 +1551,14 @@ cases['snapshot-read-order'] = async function () {
   requests[base].resolve(summary);
   await lateSummary;
   assert(requests.length === base + 2 && S.devices[0].down === 2, '新列表已生效，旧汇总不应再发起回退查询');
+
+  const oldRate = h.loadLive(), currentInterface = h.loadDevices();
+  requests.at(-1).resolve({ ...full, hotspot_iface: 'ap2' });
+  await currentInterface;
+  requests.at(-2).resolve({ ...live, hotspot_iface: 'ap1', rx_bps: 6666 });
+  await oldRate;
+  assert(S.hotspot.iface === 'ap2' && !S.spark.length && S.live.rx_bps !== 6666, '迟到的汇总不能复活旧网卡');
+  h.applyLive({ ...live, hotspot_iface: 'ap2' });
 
   // 晚到的实时读与后发但仍命中旧缓存的聚合读都不能取代完整配置。
   const prior = h.loadLive(), read = h.loadConfig();
@@ -2549,7 +2568,7 @@ cases['settings-read-recovery'] = async function () {
     assert(!guard.canForceMerge({...allowed,body:{...allowed.body,status:'partial'}}),'部分执行或回滚失败必须核对现状');
     assert(guard.scBusy(e)===(error==='busy'),'长操作占用不得触发额外自检轮询');
   }
-  const S = { devices: [], hotspot: {}, spark: [], cfg: {} }, requests = [];
+  const S = { devices: [], hotspot: {}, spark: [], sparkTx: [], cfg: {} }, requests = [];
   const api = { writeGen: 0, writeInFlight: 0, get: path => new Promise((resolve, reject) => requests.push({ path, resolve, reject })) };
   const h = loadSafe(js('core'), [
     'statusReader', 'errText', 'configSnapshotValid', 'readSettingsSnapshot', 'loadConfig', 'loadAlertConfig', 'num', 'clearDeviceActivity', 'resetConnectionReads', 'hotspotChanged', 'applyLive', 'noteCoreSnap', 'applyVectorSyncPayload'

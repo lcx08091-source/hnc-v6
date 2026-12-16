@@ -1286,7 +1286,7 @@ function renderDevList(animate) {
 function paintHero(tw) {
   var isSim = simOn(), heroOff = S.hotspot.active === false && !isSim;
   var devOn = S.devices.filter(function (d) { return d.online; }).length;
-  var l = S.live || {}, unknown = !S.connected || S.devicesStale || l.devices_available === false;
+  var l = S.live || {}, unknown = !S.connected || S.ratesStale || S.devicesStale || l.devices_available === false;
   var speed = function (sel, value) {
     var el = $(sel);
     if (!el) return;

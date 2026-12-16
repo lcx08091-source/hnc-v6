@@ -1414,7 +1414,7 @@ function applyLive(l) {
   if (bv) l.backend_version = bv; else delete l.backend_version;
   var bvc = cleanVer(l.backend_version_code, '');
   if (bvc) l.backend_version_code = bvc; else delete l.backend_version_code;
-  S.live = l; S.lastOk = Date.now(); S.connected = true;
+  S.live = l; S.ratesStale = false; S.lastOk = Date.now(); S.connected = true;
   var oldIface = S.hotspot.iface, oldActive = S.hotspot.active, oldIP = S.hotspot.ip;
   var act = l.hotspot_active; S.hotspot.active = typeof act === 'boolean' ? act : S.hotspot.active;
   S.hotspot.iface = l.hotspot_iface || l.iface || (S.hotspot.active === false ? '' : S.hotspot.iface);
@@ -1515,7 +1515,13 @@ function applyDevices(r) {
     if (r.hotspot_ip) S.hotspot.ip = r.hotspot_ip;
     else if (oldIface !== S.hotspot.iface) S.hotspot.ip = '';
   }
-  if (hotspotChanged(oldActive, oldIface, oldIP)) resetConnectionReads();
+  if (hotspotChanged(oldActive, oldIface, oldIP)) {
+    // 完整列表也可能先于实时汇总发现切网。隔离上一接口的读数和在途响应。
+    S.liveReadSeq = Math.max(S.liveReadSeq || 0, S.devicesReadSeq || 0);
+    S.ratesStale = true;
+    S.spark.length = S.sparkTx.length = 0;
+    resetConnectionReads();
+  }
   S.devices = r.devices.map(mapDevice).sort(function (a, b) {
     // 稳定排序: 在线在前、封锁在后、再按名字 —— 不按实时速率, 否则每次轮询卡片都会跳来跳去
     return (b.online - a.online) || (a.blocked - b.blocked) || (a.online ? 0 : b.lastSeen - a.lastSeen) || a.name.localeCompare(b.name, 'zh-CN') || a.mac.localeCompare(b.mac);
