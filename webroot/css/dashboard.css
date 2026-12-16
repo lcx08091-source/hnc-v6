@@ -480,6 +480,11 @@
 }
 #sheet .sg-head,#sheet .sg-link,.sg-values,.sg-legend,.sg-row {display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
 #sheet .sg-head h3 {font:700 20px/1.4 var(--font);text-align:left;margin:0 0 2px;color:inherit}
+/* 减少动态效果使用极短的全局过渡，嵌套文字会逐层延后一帧。读数随背景同步换色。 */
+:root.calm .sg-panel,:root.calm .sg-panel :not(button),:root.calm #sig-pill * {transition-property:none!important}
+@media(prefers-reduced-motion:reduce) {
+  .sg-panel,.sg-panel :not(button),#sig-pill * {transition-property:none!important}
+}
 .sg-head h3 span {font-size:16px;color:var(--sg-color);white-space:nowrap}
 .sg-panel small,.sg-readings span,.sg-legend,.sg-row,.sg-wait {font:500 12px/1.5 var(--font);color:var(--text-2)}
 .sg-head #sig-radio {display:flex;align-items:center;gap:6px;color:var(--sg-color);flex:none;min-height:44px;font:600 14px var(--font);padding:0 3px}
@@ -503,7 +508,11 @@
   text-shadow:none!important;font-weight:650
 }
 :root[data-theme] .header #sig-pill .sig-ic {width:16px;height:16px}
-:root[data-theme] .header #sig-pill.q-critical .sig-ic rect {fill-opacity:.82}
+/* 减少动态效果使用极短的全局过渡，嵌套文字会逐层延后一帧。读数随背景同步换色。 */
+:root.calm .sg-panel,:root.calm .sg-panel :not(button),:root.calm #sig-pill * {transition-property:none!important}
+@media(prefers-reduced-motion:reduce) {
+  .sg-panel,.sg-panel :not(button),#sig-pill * {transition-property:none!important}
+}
 .sg-head h3 span {
   display:inline-block;font:700 13px/1.45 var(--font);padding:1px 7px;vertical-align:2px;
   border-radius:8px;background:linear-gradient(110deg,#328ffc26,#1ac4da26)

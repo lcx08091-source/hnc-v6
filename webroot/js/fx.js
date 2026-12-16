@@ -1042,13 +1042,18 @@ function clearTabbarNavPop(tb) {
   function sync() {
     frame = 0;
     var el = document.activeElement, h = height();
-    var rotated = Math.abs(width - window.innerWidth) > 40;
-    if (!editor(el) || rotated) {
+    if (!editor(el)) {
       tracking = shrunk = false;
       width = window.innerWidth;
       baseline = h;
       hide(false);
       return;
+    }
+    if (Math.abs(width - window.innerWidth) > 40) {
+      // 横竖切换后，宿主可能直接给出扣掉键盘的高度。保留本次编辑和原屏幕的短边/长边。
+      var turned = Math.abs(window.innerWidth - baseline) < Math.max(100, baseline * .18);
+      baseline = turned ? Math.max(width, h) : h;
+      width = window.innerWidth;
     }
     var box = vk && vk.boundingRect, overlay = box && box.height > 0;
     if (vv && vv.scale > 1.05 && !overlay) return;

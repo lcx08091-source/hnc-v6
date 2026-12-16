@@ -188,6 +188,15 @@ async function check(browser, html, touch) {
     await search.tap();
     await page.setViewportSize({ width:844, height:228 });
     await bar(false, '横屏编辑应避让底栏');
+    await page.setViewportSize(short);
+    await bar(false, '输入法保持打开切回竖屏，底栏不应出现');
+    assert(await focused(search));
+    await page.setViewportSize(portrait);
+    await bar(true, '旋转后保持焦点收起输入法，应恢复导航');
+    await page.setViewportSize({width:844,height:390});
+    await bar(true, '保持焦点转为横屏，不能误判为键盘');
+    await page.setViewportSize({width:844,height:228});
+    await bar(false, '转屏后原输入框再次唤起键盘也要避让');
     await search.blur();
     await page.setViewportSize(portrait);
     await bar(true, '旋转后应恢复底栏');
