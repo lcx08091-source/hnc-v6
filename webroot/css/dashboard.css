@@ -261,6 +261,8 @@
 #pages .dev:not(.open) .dev-apps .a {flex:0 1 auto;min-width:0;text-overflow:ellipsis;overflow:hidden;font-size:11px}
 #pages .dev-h .dev-apps .lb {color:var(--subtle)}
 :root[data-has-wp="1"] #pages #p-devices .dev-apps .a {color:var(--line-in)!important;background:var(--field)!important}
+/* 减少动态效果时全局极短时长会触发默认的 all 过渡。切换壁纸时让分组底色与圆角同帧生效。 */
+#p-settings .set-top-meta, #p-settings .set-lv-hd {transition-property:none}
 :root[data-has-wp="1"] #pages #p-settings .set-top-meta {
   background:var(--paper-top)!important;padding-inline:3px 12px!important;border-radius:24px;
   box-shadow:var(--glass-rim)!important

@@ -86,8 +86,20 @@ async function inspect(page, file, width) {
       c.fillStyle='#2887ed'; c.fillRect(0,320,320,320);
       return el.toDataURL().split(',')[1];
     });
+    // 在就绪标记变更时同步取样，避免 Playwright 的下一次往返错过首帧。
+    await page.evaluate(()=>{
+      const root=document.documentElement;
+      const observer=new MutationObserver(()=>{
+        if (root.dataset.wpReady!=='1') return;
+        observer.disconnect();
+        window.firstWallpaperRadii=['.set-top-meta','.set-lv-hd'].map(selector=>
+          getComputedStyle(document.querySelector('#p-settings '+selector)).borderTopLeftRadius);
+      });
+      observer.observe(root,{attributes:true,attributeFilter:['data-wp-ready']});
+    });
     await page.locator('#wp-file').setInputFiles({name:'contrast.png',mimeType:'image/png',buffer:Buffer.from(png,'base64')});
     await page.waitForFunction(()=>S.wpId==='custom' && document.documentElement.dataset.wpReady==='1',null,{timeout:8000});
+    assert.deepEqual(await page.evaluate(()=>window.firstWallpaperRadii),['24px','12px'],'壁纸就绪首帧应立即显示两处设置圆角');
     for (const selector of ['.set-top-meta', '.set-lv-hd']) {
       const radius = await page.locator('#p-settings '+selector).first().evaluate(el=>parseFloat(getComputedStyle(el).borderTopLeftRadius));
       assert.ok(radius > 0,'壁纸模式下设置分组的圆角消失 '+selector);
