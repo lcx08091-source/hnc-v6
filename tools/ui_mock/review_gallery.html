@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>HNC · 实拍对照</title>
+<style>
+*{box-sizing:border-box}
+body{--ink:#142436;--muted:#465a6a;--paper:#fff;--bg:#edf1f4;--accent:#1258bf;margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,"PingFang SC",sans-serif}
+header,nav,main{width:min(100%,1160px);margin:auto;padding-inline:14px}
+header{display:flex;justify-content:space-between;align-items:center;padding-top:max(env(safe-area-inset-top),16px);gap:6px}
+h1{font-size:18px;letter-spacing:-.04em;margin:0}
+small,aside{color:var(--muted);font-size:12px}
+nav{display:flex;gap:18px;overflow:auto;margin-block:14px;scrollbar-width:none}
+button,select{font:inherit;color:inherit;cursor:pointer}
+button{background:transparent;border:0;padding:7px 0;flex:none;border-bottom:2px solid transparent}
+button[aria-pressed=true]{border-color:var(--accent);color:var(--accent);font-weight:700}
+select{display:block;background:var(--paper);border:1px solid #8297a344;padding:7px 8px;width:100%;min-width:0;border-radius:8px}
+.menu{display:flex;gap:8px}
+.menu select{flex:1}
+main{max-width:730px;padding-bottom:calc(20px + env(safe-area-inset-bottom))}
+#stage{isolation:isolate;position:relative;width:min(100%,390px);margin:12px auto 0;aspect-ratio:390/844;background:var(--paper);box-shadow:0 2px 16px #19293224;--x:50%}
+img{display:block;width:100%;user-select:none;-webkit-user-drag:none}
+#stage img{position:absolute;inset:0;height:100%}
+#left{clip-path:inset(0 calc(100% - var(--x)) 0 0)}
+#bar{position:absolute;top:0;bottom:0;left:var(--x);width:2px;margin-left:-1px;background:white;box-shadow:0 0 4px #051a35a6;pointer-events:none}
+#bar:after{content:'‹  ›';white-space:pre;position:absolute;top:42%;left:1px;transform:translate(-50%,-50%);display:grid;place-content:center;background:#fff;color:#142436;box-shadow:0 1px 6px #051a3545;border-radius:40px;font:bold 19px/1 system-ui;width:34px;height:34px}
+#split{appearance:none;opacity:0;position:absolute;inset:0;width:100%;height:100%;margin:0;cursor:ew-resize;touch-action:pan-y pinch-zoom}
+#stage:focus-within{outline:2px solid var(--accent)}
+aside{margin:9px auto;text-align:center}
+#grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;justify-content:center}
+#grid img{box-shadow:0 3px 18px #14243614}
+figure{margin:0}figcaption{font-weight:630;text-align:center;margin:6px 0 9px}
+body:not(.compare) #compare,body.compare #grid,[hidden]{display:none}
+body:not(.compare) main{max-width:1160px}
+@media(min-width:840px){#grid{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:560px){#grid{grid-template-columns:minmax(0,390px)} nav{gap:14px} button,select{font-size:13px}}
+@media(prefers-color-scheme:dark){body{--ink:#e9eff2;--muted:#bccbd4;--bg:#141a21;--paper:#202d3a;--accent:#91c9ff;color-scheme:dark}}
+</style>
+</head>
+<body>
+<header><h1>HNC　实拍对照</h1><small>Chromium · 390 × 844</small></header>
+<nav aria-label="截图分组"></nav>
+<main>
+<div class="menu">
+<select id="scene" aria-label="页面或配方组合"></select>
+<select id="mode" aria-label="外观"><option value="light">浅色</option><option value="dark">深色</option></select>
+</div>
+<div id="compare">
+<aside id="tip"></aside>
+<div id="stage"><img id="right" alt=""><img id="left" alt=""><div id="bar"></div>
+<input type="range" aria-label="左右拖动比较截图" id="split" min="0" max="100" value="50" step="0.25"></div>
+</div>
+<div id="grid"></div>
+</main>
+<script>
+const source = {}; // Optional embedded review images.
+const byId=id=>document.getElementById(id);
+const scene=byId('scene'),mode=byId('mode'),grid=byId('grid'),split=byId('split');
+const pages={devices:'设备',apps:'应用',vector:'智能护航',stats:'分析',settings:'设置'};
+const themes={liquid:'液态玻璃',frosted:'经典毛玻璃',default:'极简精密',cyber:'赛博机甲'};
+const recipes={pure:'纯透无框',prism:'棱镜色散',dew:'凝脂水滴'};
+const walls={none:'默认背景',clouds:'蓝天白云',forest:'森林',night:'夜景',portrait:'人物',fern:'蕨叶',lake:'湖面',flat:'纯灰',grid:'黑白网格',bands:'彩色斜纹',vivid:'高饱和色'};
+const details={expanded:'设备详情',delay:'延迟与丢包',quota:'应用与配额',appearance:'主题外观',lab:'预览设置','lab-optics':'光学调试','json-panel':'配置健康检查'};
+const tabs=['三种配方','新旧对照','四套主题','壁纸','控件'];
+let tab=0;
+function picture(img,file,title){
+  img.alt=title;
+  img.src=source[file] || file;
+}
+function show(){
+  grid.replaceChildren();
+  const key=scene.value, tone=mode.value;
+  if(tab<2){
+    const [a,b]=key.split('-'),old=tab===1;
+    const titles=old?['旧版','新版']:[recipes[a],recipes[b]];
+    byId('tip').textContent='左侧 '+titles[0]+'　·　拖动分界线　·　右侧 '+titles[1];
+    picture(byId('left'),old?'before/'+key+'.png':'recipes/'+tone+'-'+a+'.png',titles[0]);
+    picture(byId('right'),old?'pages/liquid-light-'+key+'.png':'recipes/'+tone+'-'+b+'.png',titles[1]);
+    return;
+  }
+  const group=[null,null,themes,walls,details][tab];
+  for(const [id,label] of Object.entries(group)){
+    const fig=document.createElement('figure'),caption=document.createElement('figcaption');
+    const img=new Image();img.loading='lazy';img.width=390;img.style.aspectRatio='390/844';
+    caption.textContent=label;
+    picture(img,tab===2?'pages/'+id+'-'+tone+'-'+key+'.png':tab===3?'wallpapers/'+id+'-'+tone+'.png':'controls/'+id+'.png',label);
+    fig.append(caption,img);grid.appendChild(fig);
+  }
+}
+function select(i){
+  tab=i;document.body.classList.toggle('compare',i<2);
+  document.querySelectorAll('nav button').forEach((b,j)=>b.setAttribute('aria-pressed',i===j));
+  scene.hidden=i>2;mode.hidden=i===1||i===4;
+  const group=i===0?{'pure-prism':'纯透 / 棱镜','prism-dew':'棱镜 / 凝脂','pure-dew':'纯透 / 凝脂'}:pages;
+  scene.replaceChildren(...Object.entries(group).map(([k,title])=>new Option(title,k)));
+  show();
+}
+for(const [i,name] of tabs.entries()){
+  const b=document.createElement('button');b.textContent=name;b.onclick=()=>select(i);
+  document.querySelector('nav').append(b);
+}
+split.oninput=()=>byId('stage').style.setProperty('--x',split.value+'%');
+scene.onchange=mode.onchange=show;
+select(0);
+</script>
+</body></html>
