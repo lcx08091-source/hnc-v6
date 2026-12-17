@@ -35,6 +35,7 @@ func TestWebUIRadioContract(t *testing.T) {
 	}
 	var in request
 	nr, trial, before, changes := true, false, false, 0
+	dual, verifying := false, false
 	start := func() *http.ServeMux {
 		s := newServer(dir)
 		s.radioAPI.assessHook = func(context.Context) (radioAssessment, error) {
@@ -62,8 +63,27 @@ func TestWebUIRadioContract(t *testing.T) {
 		}
 		s.radioAPI.preferenceHook = func(_ context.Context, op, token string) (radioPreferenceStatus, error) {
 			p := radioPreferenceStatus{State: "readonly", Detail: "仅可查看用户偏好", Known: true, Slot: 1, NRAllowed: nr, CanSettings: true}
-			if in.Mode == "other" {
+			if dual || in.Mode == "other" {
 				p.Slot = 2
+			}
+			p.CanCheck = dual && !trial
+			if op == "check" && p.CanCheck && token == "" {
+				p.Check = &radioPreferenceCheck{
+					Slots: [2]radioSlotPreference{
+						{Slot: 1, Known: true, LTE: true},
+						{Slot: 2, Known: true, LTE: true, NR: nr},
+					},
+					Syntax: true, Idle: true, Paired: true, Exact: true,
+				}
+				if in.Mode == "singleRead" {
+					p.Known, p.NRAllowed, p.Slot = false, false, 0
+					p.Check.Slots[1] = radioSlotPreference{Slot: 2}
+					p.Check.Exact, p.Check.Paired = false, false
+				} else if in.Mode != "unqualified" {
+					p.Check.Qualified = true
+					p.CanVerify, p.State, p.Detail, p.Token = true, "ready", "可进行临时验证", "TEST_VERIFY"
+				}
+				return p, nil
 			}
 			if op == "settings" {
 				p.State, p.Detail = "settings", "已请求打开系统网络设置"
@@ -71,13 +91,16 @@ func TestWebUIRadioContract(t *testing.T) {
 			}
 			if op != "state" {
 				valid := (!trial && token == "TEST_OFFER" && ((op == "disable_nr" && nr) || (op == "allow_nr" && !nr))) ||
-					(trial && token == "TEST_TRIAL" && (op == "keep" || op == "restore"))
+					(!trial && dual && op == "verify_nr" && nr && token == "TEST_VERIFY") ||
+					(trial && token == "TEST_TRIAL" && ((!verifying && op == "keep") || op == "restore"))
 				if !valid || in.Mode == "conflict" {
 					return radioPreferenceStatus{State: "conflict", Detail: "条件已变化，请重读"}, errors.New("unconfirmed")
 				}
 				changes++
 				if trial {
-					trial = false
+					trial, verifying = false, false
+					// 与控制器 finish 一致，清除待恢复记录后再报告可用操作。
+					p.CanCheck = dual
 					p.State, p.Detail = "kept", "已保留临时偏好"
 					if op == "restore" {
 						nr, p.State, p.Detail = before, "restored", "已恢复原偏好"
@@ -85,11 +108,15 @@ func TestWebUIRadioContract(t *testing.T) {
 					p.NRAllowed = nr
 					return p, nil
 				}
-				trial, before, nr = true, nr, !nr
+				trial, before, nr, verifying = true, nr, !nr, op == "verify_nr"
 			}
 			if trial {
 				p.State, p.Detail, p.NRAllowed, p.Seconds = "trial", "临时偏好已回读", nr, 60
-				p.CanSettings, p.CanRestore, p.CanKeep, p.Token = false, true, true, "TEST_TRIAL"
+				p.CanSettings, p.CanRestore, p.CanKeep, p.Token = false, true, !verifying, "TEST_TRIAL"
+				p.CanCheck, p.Verifying = false, verifying
+				if verifying {
+					p.Seconds = 30
+				}
 			} else if in.Mode == "ready" {
 				p.State, p.Detail, p.CanTrial, p.Token = "ready", "只切换是否允许 5G", true, "TEST_OFFER"
 			}
@@ -111,6 +138,9 @@ func TestWebUIRadioContract(t *testing.T) {
 		out := map[string]any{"contract": true}
 		switch in.Op {
 		case "restart":
+			mux = start()
+		case "dual":
+			dual, nr = true, true
 			mux = start()
 		case "request":
 			r := httptest.NewRequest(in.Method, in.Path, strings.NewReader(in.Body))
@@ -173,6 +203,21 @@ async function verify(page, html, call) {
       response.preference.seconds=2;
       data.body=JSON.stringify(response);
     }
+    if (event.op==='check' && mode==='mismatch') {
+      const response=JSON.parse(data.body);
+      response.preference.check.slots[1].slot=1;
+      data.body=JSON.stringify(response);
+    }
+    if (event.op==='check' && mode==='notPaired') {
+      const response=JSON.parse(data.body);
+      response.preference.check.paired=false;
+      data.body=JSON.stringify(response);
+    }
+    if (mode==='invalidKeep' && event.op==='state') {
+      const response=JSON.parse(data.body);
+      response.preference.can_keep=true;
+      data.body=JSON.stringify(response);
+    }
     return route.fulfill({status:data.status,body:data.body,contentType:'application/json'});
   });
   await page.addInitScript(()=>{window.testFetch=window.fetch.bind(window);});
@@ -215,7 +260,7 @@ async function verify(page, html, call) {
     await tap('confirm');
     assert.equal(events[n].op,op);
     assert.equal(ops(n).filter(x=>x!=='state').length,1);
-    assert.doesNotMatch(await panel.textContent(),/TEST_OFFER|TEST_TRIAL/);
+    assert.doesNotMatch(await panel.textContent(),/TEST_OFFER|TEST_TRIAL|TEST_VERIFY/);
     return events[n];
   };
   await page.evaluate(async()=>{S.signal=await api.get('/api/signal');});
@@ -223,7 +268,7 @@ async function verify(page, html, call) {
   await open(false);
   assert.deepEqual(ops(0),['state']);
   assert.match(await pref.textContent(),/卡 1.*允许 5G.*仅可查看用户偏好/);
-  for (const op of ['disable_nr','allow_nr','keep','restore']) assert(await unavailable(op));
+  for (const op of ['disable_nr','allow_nr','keep','restore','check','verify_nr']) assert(await unavailable(op));
   await tap('assess');
   assert.match(await observation.textContent(),/不要仅凭强度切换制式/);
   assert.match(await observation.textContent(),/625000/);
@@ -393,9 +438,88 @@ async function verify(page, html, call) {
   await lock.tap();
   assert.match(await panel.innerText(),/锁频段、锁频点和锁 PCI/);
   assert.deepEqual(ops(n),['state']);
+  console.log('PASS 无信号入口、远程拒绝、旧评估回执隔离、窄屏');
+
+  // 双卡状态不会在开面板时自动采集。单槽缺读仍可查看另一槽，不将未知当成关闭。
+  const baseline=latest().changes;
+  await call('dual');
+  n=events.length;
+  await tap('state');
+  assert.deepEqual(ops(n),['state']);
+  assert(await button('check').isVisible());
+  mode='singleRead';
+  await tap('check');
+  assert.deepEqual(latest().input,{op:'check'});
+  assert.match(await pref.textContent(),/卡 1 · 允许 4G · 未允许 5G.*卡 2 · 偏好未知/);
+  assert.doesNotMatch(await pref.textContent(),/卡 2 · 未允许/);
+  assert(await unavailable('verify_nr'));
+  for (const testMode of ['unqualified','notPaired','mismatch']) {
+    mode=testMode;
+    await tap('check');
+    assert(await unavailable('verify_nr'));
+    if (mode==='mismatch') {
+      assert.match(await status.textContent(),/读数不完整/);
+      assert.doesNotMatch(await pref.textContent(),/卡 2/);
+      await tap('state');
+    } else {
+      assert.match(await pref.textContent(),/卡 2 · 允许 4G · 允许 5G/);
+    }
+  }
+  assert.equal(latest().changes,baseline);
+  assert(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth));
+  console.log('PASS 双卡手动核对、缺读、未验收、映射不一致和重复槽位均不开启验证');
+
+  mode='qualified';
+  await tap('check');
+  assert.match(await button('verify_nr').innerText(),/验证关闭 5G · 30 秒/);
+  assert(await unavailable('disable_nr'));
+  n=events.length;
+  await button('verify_nr').tap();
+  assert.match(await page.locator('#radio-prompt').textContent(),/卡 2.*30 秒.*无法保留/);
+  assert.doesNotMatch(await page.locator('#radio-prompt').textContent(),/60 秒/);
+  await button('cancel').tap();
+  assert.equal(events.length,n);
+  mode='conflict';
+  assert.equal((await confirm('verify_nr')).status,409);
+  assert.equal(latest().changes,baseline);
+  assert(await unavailable('verify_nr'));
+  mode='qualified';
+  await tap('state');
+  await tap('check');
+  const test=await confirm('verify_nr');
+  assert.deepEqual(test.input,{op:'verify_nr',token:'TEST_VERIFY'});
+  assert.equal(test.nr,false);
+  assert.equal(test.changes,baseline+1);
+  assert.match(await pref.textContent(),/卡 2.*未允许 5G.*秒后尝试恢复/);
+  for (const op of ['verify_nr','check','keep','allow_nr']) assert(await unavailable(op));
+  mode='invalidKeep';
+  await tap('state');
+  assert(await unavailable('keep'));
+  mode='qualified';
+  const restored=await confirm('restore');
+  assert.deepEqual(restored.input,{op:'restore',token:'TEST_TRIAL'});
+  assert.equal(restored.changes,baseline+2);
+  assert.equal(restored.nr,true);
+  assert.match(await pref.textContent(),/已恢复原偏好/);
+  assert(await unavailable('verify_nr'));
+  assert(await button('check').isVisible());
+  hold={op:'check',until:new Promise(r=>{release=r;})};
+  try {
+    const [checking]=await Promise.all([page.waitForRequest(base+prefix+'preference'),button('check').tap()]);
+    assert.deepEqual(checking.postDataJSON(),{op:'check'});
+    assert(await button('state').isDisabled());
+    await page.evaluate(()=>closeSheet(0));
+  } finally {
+    release(); hold=null;
+  }
+  await page.waitForFunction(()=>!api.writeInFlight);
+  await open(true);
+  assert.equal(latest().op,'state');
+  assert(await unavailable('verify_nr'));
+  assert.doesNotMatch(await pref.textContent(),/可进行临时验证/);
   assert(events.every(e=>e.method==='POST'));
   assert.deepEqual(errors,[]);
-  console.log('PASS 无信号入口、远程拒绝、旧评估回执隔离、窄屏');
+  console.log('PASS 30 秒验证二次确认、取消、冲突、仅恢复、迟到回执隔离，电话服务为替身');
 }
 
 runContract('Radio',source,verify).catch(e=>{console.error(e);process.exitCode=1;});

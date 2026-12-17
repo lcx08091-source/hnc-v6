@@ -8,6 +8,22 @@
   function note(text) { return text ? '<div class="note">' + esc(text) + '</div>' : ''; }
   function validSlot(n) { return n === 1 || n === 2; }
   function card(n) { return validSlot(n) ? '卡 ' + n : '上网卡未确认'; }
+  function slotPreferences(c) {
+    if (!c || !Array.isArray(c.slots) || c.slots.length !== 2) throw Error('双卡读数不完整');
+    return '<div class="radio-cells">' + c.slots.map(function (v, i) {
+      if (!v || v.slot !== i + 1 || typeof v.known !== 'boolean' ||
+          (v.known && (typeof v.lte !== 'boolean' || typeof v.nr !== 'boolean'))) throw Error('卡槽读数不完整');
+      return note(card(v.slot) + ' · ' + (v.known ?
+        (v.lte ? '允许 4G' : '未允许 4G') + ' · ' + (v.nr ? '允许 5G' : '未允许 5G') : '偏好未知'));
+    }).join('') + '</div>';
+  }
+  // 只有本次双卡核对签发的单次凭据可用于验证。卡槽展示顺序不决定上网卡。
+  function canVerify(p) {
+    var c = p.check;
+    return p.state === 'ready' && p.can_verify === true && p.known && p.nr_allowed &&
+      c.syntax === true && c.exact === true && c.idle === true && c.paired === true && c.qualified === true &&
+      c.slots.every(function (v) { return v.known; }) && c.slots[p.slot - 1].lte && c.slots[p.slot - 1].nr;
+  }
   function stamp(r) {
     var date = new Date(r.ts * 1000);
     return card(r.slot) + (r.ts > 0 && Number.isFinite(date.getTime()) ? ' · ' + date.toLocaleTimeString() + ' 采样' : ' · 采样时间未知');
@@ -67,7 +83,7 @@
   window.HNCRadio = function () {
     var closed = false, pending = '', preference = null, timer, deadline;
     var observationHint = note('按需读取上网卡缓存，不主动扫网或切网。');
-    function clear() { clearInterval(timer); pending = ''; preference = null; }
+    function clear() { clearInterval(timer); pending = ''; preference = null; if (check) check.hidden = true; }
     sheet('<h3>蜂窝网络</h3><div class="sub">仅限本机 · 小区参数可能透露位置，请勿公开截图。</div>' +
       '<div id="radio-panel">' +
       '<section class="tool-block"><h4>小区与信号</h4>' +
@@ -75,7 +91,8 @@
       note('仅可查看系统记录。锁频段、锁频点和锁 PCI 需逐机验证写入、驻留与解锁。') + '</details>' +
       '<div id="radio-observation">' + observationHint + '</div>' +
       group(button('assess', '评估当前网络', true)) + '</section>' +
-      '<section class="tool-block"><h4>网络偏好</h4><div id="radio-pref"></div>' + group(button('state', '刷新偏好')) +
+      '<section class="tool-block"><h4>网络偏好</h4><div id="radio-pref"></div>' +
+      group(button('state', '刷新偏好') + button('check', '核对双卡偏好')) +
       '<div id="radio-prompt"></div></section>' +
       '<section class="tool-block"><h4>对比连接时延</h4>' +
       note('同卡、同位置和相近负载下，调整前后 5 分钟内各测一次。每次通过蜂窝网络向 223.5.5.5:443 发起 10 次 TCP 短连接，可能消耗流量。连接失败率不等于丢包率。') +
@@ -84,7 +101,7 @@
       group(button('back', '信号详情') + '<button class="btn pri press" data-close>完成</button>'),
     { kind: 'radio', tall: true, onClose: function () { closed = true; clear(); if (root) root.textContent = ''; } });
     var root = $('#radio-panel'), status = $('#radio-status'), pref = $('#radio-pref'), prompt = $('#radio-prompt');
-    var observed = $('#radio-observation'), measured = $('#radio-latency'), sampleSlot;
+    var observed = $('#radio-observation'), measured = $('#radio-latency'), check = $('#radio-check'), sampleSlot;
     function clearSamples() {
       observed.innerHTML = observationHint;
       measured.textContent = '';
@@ -106,17 +123,23 @@
       root.setAttribute('aria-busy', String(on));
       Array.prototype.forEach.call(root.querySelectorAll('button'), function (b) { b.disabled = on; });
     }
-    function showPreference(p) {
+    function showPreference(p, op) {
       if (!p || typeof p.state !== 'string' || typeof p.detail !== 'string' || typeof p.known !== 'boolean' ||
           (p.known && (!validSlot(p.slot) || typeof p.nr_allowed !== 'boolean'))) throw Error('偏好读数不完整');
-      preference = p;
-      var html = '<strong>' + card(p.slot) + ' · ' + (p.known ? (p.nr_allowed ? '允许 5G' : '未允许 5G') : '偏好未知') + '</strong>' +
-        note(p.detail) + (p.known ? note('实际连接制式由系统和运营商决定。') : '');
+      var checked = op === 'check', token = typeof p.token === 'string' && p.token.length > 0 && p.token.length <= 256;
+      var html = checked ? slotPreferences(p.check) :
+        '<strong>' + card(p.slot) + ' · ' + (p.known ? (p.nr_allowed ? '允许 5G' : '未允许 5G') : '偏好未知') + '</strong>';
+      html += note(p.detail) + (checked || p.known ? note('实际连接制式由系统和运营商决定。') : '');
       if (p.can_settings === true) html += group(button('settings', '打开系统移动网络设置'));
-      if (p.token && p.can_trial === true && p.known) html += group(p.nr_allowed ?
+      if (checked && token && canVerify(p)) html += group(button('verify_nr', '验证关闭 5G · 30 秒'));
+      if (!checked && token && p.state === 'ready' && p.can_trial === true && p.known) html += group(p.nr_allowed ?
         button('disable_nr', '试用关闭 5G') : button('allow_nr', '试用允许 5G'));
-      if (p.token && p.can_restore === true) html += group(button('restore', '恢复原设置') +
-        (p.can_keep === true ? button('keep', '保留偏好') : ''));
+      if (token && p.can_restore === true && (p.state === 'trial' || p.state === 'recovering')) {
+        html += group(button('restore', '恢复原设置') +
+          (p.state === 'trial' && !p.verifying && op !== 'verify_nr' && p.can_keep === true ? button('keep', '保留偏好') : ''));
+      }
+      preference = p;
+      check.hidden = p.can_check !== true || p.state === 'trial' || p.state === 'recovering';
       pref.innerHTML = html;
       if (p.state === 'trial' && p.seconds > 0) {
         var counter = document.createElement('div');
@@ -136,7 +159,7 @@
     function send(op) {
       var read = op === 'assess' || op === 'quality', body = read ? {} : { op: op };
       var kind = read ? op : 'preference';
-      if (!read && op !== 'state' && op !== 'settings') {
+      if (!read && op !== 'state' && op !== 'settings' && op !== 'check') {
         if (!preference || !preference.token || pending !== op) return;
         body.token = preference.token;
       }
@@ -144,14 +167,15 @@
       var previous = preference;
       // 跳系统设置或写偏好后，即使回执丢失也不能沿用操作前的测量结果。
       if (!read) {
-        if (op !== 'state') clearSamples();
+        if (op !== 'state' && op !== 'check') clearSamples();
         clear();
       }
       // 就地显示进度和失败原因，避免窄屏需要滚到页面底部才能看见。
       var anchor = read ? (op === 'assess' ? observed : measured) : pref;
       anchor.textContent = '';
       anchor.parentNode.insertBefore(status, anchor);
-      status.textContent = read ? '正在采样，请稍候…' : op === 'state' ? '正在读取偏好…' : '等待系统确认…';
+      status.textContent = read ? '正在采样，请稍候…' : op === 'state' ? '正在读取偏好…' :
+        op === 'check' ? '正在核对双卡偏好…' : '等待系统确认…';
       busy(true);
       var seconds = op === 'assess' ? 12 : op === 'quality' ? 23 : 21;
       api.post('/api/radio/' + kind, body, { maxTime: seconds, timeout: (seconds + 3) * 1000 }).then(function (r) {
@@ -162,7 +186,7 @@
         if (op === 'assess') showSample(anchor, r.assessment, observation(r.assessment));
         else if (op === 'quality') showSample(anchor, r.quality, quality(r.quality));
         else {
-          showPreference(r.preference);
+          showPreference(r.preference, op);
           if (!preference.known || sampleSlot !== preference.slot ||
               (previous && previous.nr_allowed !== preference.nr_allowed)) clearSamples();
         }
@@ -174,7 +198,7 @@
           (!read ? ' 请刷新偏好核对当前状态。' : '');
       }).then(function () { if (!closed) busy(false); });
     }
-    var actions = { disable_nr: '关闭 5G', allow_nr: '允许 5G', restore: '恢复原设置', keep: '保留偏好' };
+    var actions = { disable_nr: '关闭 5G', allow_nr: '允许 5G', verify_nr: '验证关闭 5G', restore: '恢复原设置', keep: '保留偏好' };
     root.onclick = function (event) {
       var b = event.target.closest('button');
       if (!b || closed || hncControlBlocked() || root.getAttribute('aria-busy') === 'true') return;
@@ -185,10 +209,11 @@
       if (actions[op] && preference) {
         pending = op;
         prompt.innerHTML = note(card(preference.slot) + ' · ' + actions[op] +
-          (op === 'keep' ? '后不再自动恢复。' : op === 'restore' ? '可能短暂断网。' : '可能使热点短暂断网，60 秒内未保留将尝试恢复。')) +
+          (op === 'verify_nr' ? '可能短暂断网。30 秒后尝试恢复原偏好，无法保留。' :
+            op === 'keep' ? '后不再自动恢复。' : op === 'restore' ? '可能短暂断网。' : '可能使热点短暂断网，60 秒内未保留将尝试恢复。')) +
           group(button('cancel', '取消') + button('confirm', '确认' + actions[op], true));
         $('#radio-confirm').scrollIntoView({ block: 'nearest' });
-      } else if (['assess', 'quality', 'state', 'settings'].indexOf(op) >= 0) send(op);
+      } else if (['assess', 'quality', 'state', 'settings', 'check'].indexOf(op) >= 0) send(op);
     };
     send('state');
   };

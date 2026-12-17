@@ -83,9 +83,9 @@ func (s *server) changeRadioPreference(w http.ResponseWriter, r *http.Request) {
 	}
 	valid := false
 	switch p.Op {
-	case "state", "settings":
+	case "state", "settings", "check":
 		valid = p.Token == ""
-	case "allow_nr", "disable_nr", "restore", "keep":
+	case "allow_nr", "disable_nr", "restore", "keep", "verify_nr":
 		valid = len(p.Token) > 0 && len(p.Token) <= 256
 	}
 	if !valid {
